@@ -42,6 +42,7 @@ jobs:
           - frameworks.socket-mux
           - benchmarks.masstree.default
           - benchmarks.redis.default
+          - benchmarks.iperf.default
           - deps.dpdk
           - stacks.ix
           - stacks.mtcp
