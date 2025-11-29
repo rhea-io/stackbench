@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package evalsync;
+
+enum ServiceState {
+  INIT = 0;      // Initial state when service starts
+  READY = 1;     // Benchmark is ready to run
+  RUNNING = 2;   // Benchmark is currently running
+  DONE = 3;      // Benchmark is already done
+  ERROR = 4;     // Benchmark is in error state
+}
+
+message StateSync {
+  ServiceState state = 1;
+  string error_message = 2;
+  map<string, string> metadata = 3;
+}
+
+enum ExperimentCommand {
+  NONE = 0;
+  BEGIN = 1;
+  END = 2;
+  ABORT = 3;
+}
+
+message ManagerMessage {
+  ExperimentCommand command = 1;
+}

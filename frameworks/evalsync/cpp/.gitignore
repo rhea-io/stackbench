@@ -1,0 +1,8 @@
+build
+
+# clangd Index files
+.cache
+
+# Direnv
+.direnv
+.envrc

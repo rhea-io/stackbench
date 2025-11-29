@@ -1,0 +1,21 @@
+[package]
+name = "evalsync"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+once_cell = "1.20.2"
+prost = "0.13.4"
+prost-types = "0.13.4"
+zmq = "0.10.0"
+
+[build-dependencies]
+prost-build = "0.13.4"
+
+[dev-dependencies]
+# Add any test-specific dependencies here, e.g.:
+# assert_cmd = "2.0.8"
+
+[[test]]
+name = "normal_flow"
+path = "tests/normal_flow.rs"
