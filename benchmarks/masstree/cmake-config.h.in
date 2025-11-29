@@ -1,0 +1,69 @@
+#ifndef MASSTREE_CONFIG_H_INCLUDED
+#define MASSTREE_CONFIG_H_INCLUDED
+
+#cmakedefine CACHE_LINE_SIZE @CACHE_LINE_SIZE@
+#cmakedefine MASSTREE_MAXKEYLEN @MASSTREE_MAXKEYLEN@
+#cmakedefine01 PRECONDITIONS
+#cmakedefine01 INVARIANTS
+#cmakedefine01 ASSERTIONS
+#cmakedefine01 FORCE_ASSERTIONS
+
+#define HAVE___BUILTIN_CLZ 1
+#define HAVE___BUILTIN_CLZL 1
+#define HAVE___BUILTIN_CLZLL 1
+
+#define HAVE___BUILTIN_CTZ 1
+#define HAVE___BUILTIN_CTZL 1
+#define HAVE___BUILTIN_CTZLL 1
+
+#ifdef ENABLE_PRECONDITIONS
+#define ENABLE_PRECONDITIONS 1
+#else
+#define ENABLE_PRECONDITIONS 0
+#endif
+
+#if defined(ENABLE_INVARIANTS) && defined(ENABLE_PRECONDITIONS)
+#define ENABLE_INVARIANTS 1
+#else
+#define ENABLE_INVARIANTS 0
+#endif
+
+#ifdef ENABLE_ASSERTIONS
+#define ENABLE_ASSERTIONS 1
+#else
+#define ENABLE_ASSERTIONS 0
+#endif
+
+#if !FORCE_ENABLE_ASSERTIONS && !ENABLE_ASSERTIONS
+#define NDEBUG 1
+#endif
+
+/** @brief Assert macro that always runs. */
+extern void fail_always_assert(const char* file, int line, const char* assertion, const char* message = 0) __attribute__((noreturn));
+#define always_assert(x, ...) do { if (!(x)) fail_always_assert(__FILE__, __LINE__, #x, ## __VA_ARGS__); } while (0)
+#define mandatory_assert always_assert
+
+/** @brief Assert macro for invariants. */
+extern void fail_masstree_invariant(const char* file, int line, const char* assertion, const char* message = 0) __attribute__((noreturn));
+#if FORCE_ENABLE_ASSERTIONS || (!defined(ENABLE_INVARIANTS) && ENABLE_ASSERTIONS) || ENABLE_INVARIANTS
+#define masstree_invariant(x, ...) do { if (!(x)) fail_masstree_invariant(__FILE__, __LINE__, #x, ## __VA_ARGS__); } while (0)
+#else
+#define masstree_invariant(x, ...) do { } while (0)
+#endif
+
+/** @brief Assert macro for preconditions. */
+extern void fail_masstree_precondition(const char* file, int line, const char* assertion, const char* message = 0) __attribute__((noreturn));
+#if FORCE_ENABLE_ASSERTIONS || (!defined(ENABLE_PRECONDITIONS) && ENABLE_ASSERTIONS) || ENABLE_PRECONDITIONS
+#define masstree_precondition(x, ...) do { if (!(x)) fail_masstree_precondition(__FILE__, __LINE__, #x, ## __VA_ARGS__); } while (0)
+#else
+#define masstree_precondition(x, ...) do { } while (0)
+#endif
+
+#ifndef invariant
+#define invariant masstree_invariant
+#endif
+#ifndef precondition
+#define precondition masstree_precondition
+#endif
+
+#endif

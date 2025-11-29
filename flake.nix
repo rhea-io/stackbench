@@ -44,6 +44,9 @@
         # Socket multiplexer (depends on stacks)
         socket-mux = import ./frameworks/socket-mux { inherit pkgs libs ix mtcp tas; };
 
+        # Benchmarks
+        masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux; };
+
       in
       {
         # Use legacyPackages for nested structure (nix build .#stacks.ix, etc.)
@@ -73,6 +76,16 @@
           deps = {
             dpdk = libs.dpdk;
           };
+
+          benchmarks = {
+            masstree = {
+              default = masstree.default;
+              ix = masstree.ix;
+              mtcp = masstree.mtcp;
+              tas = masstree.tas;
+              linux = masstree.linux;
+            };
+          };
         };
 
         # packages must contain only derivations (for nix flake check)
@@ -90,7 +103,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas socket-mux;
+          inherit evalsync libs ix mtcp tas socket-mux masstree;
         };
 
         devShells.default = pkgs.mkShell {
@@ -112,8 +125,10 @@
             echo "  nix build .#frameworks.evalsync    # Combined evalsync (C++ + Python)"
             echo "  nix build .#frameworks.evalsync-cpp"
             echo "  nix build .#frameworks.evalsync-python"
-            echo "  nix build .#frameworks.socket-mux  # Socket multiplexer (linux backend)"
-            echo "  nix build .#frameworks.socket-mux-ix/mtcp/tas/linux"
+            echo "  nix build .#frameworks.socket-mux.default  # Socket multiplexer"
+            echo "  nix build .#frameworks.socket-mux.{ix,mtcp,tas,linux}"
+            echo "  nix build .#benchmarks.masstree.default  # Masstree benchmark"
+            echo "  nix build .#benchmarks.masstree.{ix,mtcp,tas,linux}"
             echo "  nix build .#deps.dpdk              # DPDK library"
             echo ""
             echo "Run 'pre-commit install' to set up git hooks"
