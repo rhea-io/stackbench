@@ -34,7 +34,7 @@
         };
 
         # Libs provides shared utilities (DPDK, stdenv selection, etc.)
-        libs = import ./frameworks/libs { inherit pkgs; };
+        libs = import ./deps/libs { inherit pkgs; };
 
         # IX network stack
         ix = import ./stacks/ix { inherit pkgs; inherit libs; };
@@ -42,17 +42,22 @@
       in
       {
         packages = {
-          # Evalsync packages
-          evalsync-combined = evalsync.combined;
-          evalsync-cpp = evalsync.cpp;
-          evalsync-python = evalsync.python;
+          # Nested structure: nix build .#stacks.ix, .#frameworks.evalsync, etc.
+          stacks = {
+            ix = ix.default;
+          };
 
-          # Libs packages
-          dpdk = libs.dpdk;
+          frameworks = {
+            evalsync = evalsync.combined;
+            evalsync-cpp = evalsync.cpp;
+            evalsync-python = evalsync.python;
+          };
 
-          # IX packages
-          ix-stack = ix.default;
+          deps = {
+            dpdk = libs.dpdk;
+          };
 
+          # Flat aliases for convenience
           default = evalsync.combined;
         };
 
@@ -82,11 +87,11 @@
             echo "Stackbench monorepo development environment"
             echo ""
             echo "Available packages:"
-            echo "  nix build .#evalsync-combined  # Combined evalsync (C++ + Python)"
-            echo "  nix build .#evalsync-cpp       # C++ library only"
-            echo "  nix build .#evalsync-python    # Python package only"
-            echo "  nix build .#dpdk               # DPDK library"
-            echo "  nix build .#ix-stack           # IX network stack"
+            echo "  nix build .#stacks.ix              # IX network stack"
+            echo "  nix build .#frameworks.evalsync    # Combined evalsync (C++ + Python)"
+            echo "  nix build .#frameworks.evalsync-cpp"
+            echo "  nix build .#frameworks.evalsync-python"
+            echo "  nix build .#deps.dpdk              # DPDK library"
             echo ""
             echo "Run 'pre-commit install' to set up git hooks"
           '';

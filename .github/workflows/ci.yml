@@ -38,11 +38,11 @@ jobs:
       fail-fast: false
       matrix:
         package:
-          - evalsync
-          - evalsync-cpp
-          - evalsync-python
-          - dpdk
-          - ix
+          - frameworks.evalsync
+          - frameworks.evalsync-cpp
+          - frameworks.evalsync-python
+          - deps.dpdk
+          - stacks.ix
     steps:
       - uses: actions/checkout@v4
 
