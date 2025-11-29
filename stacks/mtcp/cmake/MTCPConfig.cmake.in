@@ -1,0 +1,19 @@
+include(CMakeFindDependencyMacro)
+
+set(NIX_BUILD @NIX_BUILD@)
+set(TRACEPOINT @TRACEPOINT@)
+
+if (NIX_BUILD)
+set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${CMAKE_CURRENT_LIST_DIR})
+find_package(PkgConfig REQUIRED)
+find_package(Threads REQUIRED)
+find_package(GMP REQUIRED)
+
+if (TRACEPOINT)
+    find_package(LTTngUST REQUIRED)
+endif()
+
+pkg_check_modules(DPDK REQUIRED IMPORTED_TARGET libdpdk)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/MTCPTargets.cmake")

@@ -36,8 +36,9 @@
         # Libs provides shared utilities (DPDK, stdenv selection, etc.)
         libs = import ./deps/libs { inherit pkgs; };
 
-        # IX network stack
-        ix = import ./stacks/ix { inherit pkgs; inherit libs; };
+        # Network stacks
+        ix = import ./stacks/ix { inherit pkgs libs; };
+        mtcp = import ./stacks/mtcp { inherit pkgs libs; };
 
       in
       {
@@ -45,6 +46,7 @@
           # Nested structure: nix build .#stacks.ix, .#frameworks.evalsync, etc.
           stacks = {
             ix = ix.default;
+            mtcp = mtcp.default;
           };
 
           frameworks = {
@@ -71,7 +73,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix;
+          inherit evalsync libs ix mtcp;
         };
 
         devShells.default = pkgs.mkShell {
@@ -88,6 +90,7 @@
             echo ""
             echo "Available packages:"
             echo "  nix build .#stacks.ix              # IX network stack"
+            echo "  nix build .#stacks.mtcp            # mTCP network stack"
             echo "  nix build .#frameworks.evalsync    # Combined evalsync (C++ + Python)"
             echo "  nix build .#frameworks.evalsync-cpp"
             echo "  nix build .#frameworks.evalsync-python"

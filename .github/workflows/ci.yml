@@ -43,6 +43,7 @@ jobs:
           - frameworks.evalsync-python
           - deps.dpdk
           - stacks.ix
+          - stacks.mtcp
     steps:
       - uses: actions/checkout@v4
 
