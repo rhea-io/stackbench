@@ -41,6 +41,9 @@
         mtcp = import ./stacks/mtcp { inherit pkgs libs; };
         tas = import ./stacks/tas { inherit pkgs libs; };
 
+        # Socket multiplexer (depends on stacks)
+        socket-mux = import ./frameworks/socket-mux { inherit pkgs libs ix mtcp tas; };
+
       in
       {
         # Use legacyPackages for nested structure (nix build .#stacks.ix, etc.)
@@ -52,9 +55,19 @@
           };
 
           frameworks = {
-            evalsync = evalsync.combined;
-            evalsync-cpp = evalsync.cpp;
-            evalsync-python = evalsync.python;
+            evalsync = {
+              default = evalsync.combined;
+              cpp = evalsync.cpp;
+              python = evalsync.python;
+            };
+
+            socket-mux = {
+              default = socket-mux.default;
+              ix = socket-mux.ix;
+              mtcp = socket-mux.mtcp;
+              tas = socket-mux.tas;
+              linux = socket-mux.linux;
+            };
           };
 
           deps = {
@@ -77,7 +90,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas;
+          inherit evalsync libs ix mtcp tas socket-mux;
         };
 
         devShells.default = pkgs.mkShell {
@@ -99,6 +112,8 @@
             echo "  nix build .#frameworks.evalsync    # Combined evalsync (C++ + Python)"
             echo "  nix build .#frameworks.evalsync-cpp"
             echo "  nix build .#frameworks.evalsync-python"
+            echo "  nix build .#frameworks.socket-mux  # Socket multiplexer (linux backend)"
+            echo "  nix build .#frameworks.socket-mux-ix/mtcp/tas/linux"
             echo "  nix build .#deps.dpdk              # DPDK library"
             echo ""
             echo "Run 'pre-commit install' to set up git hooks"

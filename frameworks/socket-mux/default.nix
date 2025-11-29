@@ -1,0 +1,111 @@
+{ pkgs, libs, ix, mtcp, tas }:
+
+let
+  makeSocketMuxLib =
+    { profiling ? false
+    , tracepoint ? false
+    , sanitizer ? ""
+    , build_type ? "RelWithDebInfo"
+    , backend ? "linux"
+    , compiler ? "gcc"
+    }:
+    let
+      custom_dpdk = libs.makeDPDK {
+        inherit profiling build_type compiler sanitizer;
+      };
+
+      profilingArgs = if profiling then "-DPROFILING=ON" else "";
+      tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
+      sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
+
+      selectedStdenv = libs.selectStdenv {
+        inherit compiler profiling build_type sanitizer;
+      };
+
+      backendLibs =
+        if backend == "ix" then
+          ix.makeIX { inherit profiling tracepoint sanitizer build_type compiler; }
+        else if backend == "mtcp" then
+          mtcp.makeMTCP { inherit profiling tracepoint sanitizer build_type compiler; }
+        else if backend == "tas" then
+          tas.makeTAS { inherit profiling tracepoint sanitizer build_type compiler; }
+        else
+          "";
+    in
+    selectedStdenv.mkDerivation rec {
+      pname = "socket-mux-${backend}";
+      version = "0.0.1";
+
+      src = pkgs.lib.cleanSource ./.;
+
+      dontStrip = if backend == "ix" || pkgs.lib.strings.toLower build_type == "debug" then true else false;
+
+      NIX_ENFORCE_NO_NATIVE = 0;
+
+      inherit backendLibs;
+
+      stackbench_backend = backend;
+
+      buildInputs = [
+        backendLibs
+        pkgs.libpcap
+      ];
+
+      inherit custom_dpdk;
+
+      propagatedBuildInputs = [
+        pkgs.lttng-ust
+        backendLibs
+      ] ++ pkgs.lib.optional (backend == "linux") [ custom_dpdk ]
+      ++ pkgs.lib.optional profiling [ pkgs.likwid ];
+
+      nativeBuildInputs = [
+        pkgs.bash
+        pkgs.cmake
+        pkgs.ninja
+        pkgs.pkg-config
+      ];
+
+      configurePhase = ''
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend} -DNIX_BUILD=ON
+      '';
+
+      buildPhase = ''
+        cmake --build build -j
+      '';
+
+      installPhase = ''
+        cmake --install build
+      '';
+    };
+
+  makeSocketMux =
+    { profiling ? false
+    , tracepoint ? false
+    , sanitizer ? ""
+    , build_type ? "RelWithDebInfo"
+    , backend ? "linux"
+    , compiler ? "gcc"
+    }:
+    let
+      socketMuxLib = makeSocketMuxLib {
+        inherit profiling tracepoint sanitizer build_type backend compiler;
+      };
+    in
+    pkgs.symlinkJoin {
+      name = "socket-mux-${backend}";
+      paths = [
+        socketMuxLib
+        socketMuxLib.backendLibs
+      ];
+      inherit (socketMuxLib) backendLibs custom_dpdk;
+    };
+in
+{
+  inherit makeSocketMux;
+  default = makeSocketMux { };
+  ix = makeSocketMux { backend = "ix"; };
+  mtcp = makeSocketMux { backend = "mtcp"; };
+  tas = makeSocketMux { backend = "tas"; };
+  linux = makeSocketMux { backend = "linux"; };
+}
