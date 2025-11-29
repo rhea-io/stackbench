@@ -1,0 +1,120 @@
+#ifndef __CONFIG_H
+#define __CONFIG_H
+
+/* Redis version */
+#define REDIS_VERSION "@REDIS_VERSION@"
+
+/* Git SHA1 */
+#define REDIS_GIT_SHA1 "@REDIS_GIT_SHA1@"
+
+/* Git dirty status */
+#define REDIS_GIT_DIRTY "@REDIS_GIT_DIRTY@"
+
+/* Build configuration */
+#cmakedefine01 USE_JEMALLOC
+#cmakedefine01 USE_TCMALLOC
+#cmakedefine01 USE_SYSTEMD
+#cmakedefine01 BUILD_TLS
+#cmakedefine01 BUILD_MODULES
+#cmakedefine01 USE_BACKTRACE
+#cmakedefine01 PROFILING
+
+/* Feature availability */
+#cmakedefine01 HAVE_C11_ATOMIC
+#cmakedefine01 SKIP_VEC_SETS
+
+/* Platform detection */
+#define REDIS_TARGET_OS "@CMAKE_SYSTEM_NAME@"
+#define REDIS_TARGET_ARCH "@CMAKE_SYSTEM_PROCESSOR@"
+
+/* Allocator configuration */
+#define REDIS_MALLOC "@MALLOC_TYPE@"
+
+#if USE_JEMALLOC
+#define ZMALLOC_LIB "jemalloc"
+#elif USE_TCMALLOC
+#define ZMALLOC_LIB "tcmalloc"
+#else
+#define ZMALLOC_LIB "libc"
+#endif
+
+/* Cache line size for performance optimization */
+#ifndef CACHE_LINE_SIZE
+#define CACHE_LINE_SIZE 64
+#endif
+
+/* Redis specific defines */
+#ifndef REDIS_MAXKEYLEN
+#define REDIS_MAXKEYLEN 255
+#endif
+
+/* System feature checks */
+#include <sys/types.h>
+
+/* Include system headers for feature detection */
+#ifdef __linux__
+#include <sys/epoll.h>
+#define HAVE_EPOLL 1
+#endif
+
+#ifdef __FreeBSD__
+#include <sys/event.h>
+#define HAVE_KQUEUE 1
+#endif
+
+#ifdef __APPLE__
+#include <sys/event.h>
+#define HAVE_KQUEUE 1
+#endif
+
+/* C11 Atomics support */
+#if HAVE_C11_ATOMIC
+#include <stdatomic.h>
+#define REDIS_ATOMIC_VAR(name, type) _Atomic type name
+#define REDIS_ATOMIC_LOAD(var) atomic_load(&var)
+#define REDIS_ATOMIC_STORE(var, val) atomic_store(&var, val)
+#define REDIS_ATOMIC_CAS(var, old, new) atomic_compare_exchange_strong(&var, &old, new)
+#define REDIS_ATOMIC_ADD(var, val) atomic_fetch_add(&var, val)
+#define REDIS_ATOMIC_SUB(var, val) atomic_fetch_sub(&var, val)
+#else
+/* Fallback for systems without C11 atomics */
+#define REDIS_ATOMIC_VAR(name, type) type name
+#define REDIS_ATOMIC_LOAD(var) (var)
+#define REDIS_ATOMIC_STORE(var, val) ((var) = (val))
+#define REDIS_ATOMIC_CAS(var, old, new) (__sync_bool_compare_and_swap(&var, old, new))
+#define REDIS_ATOMIC_ADD(var, val) (__sync_fetch_and_add(&var, val))
+#define REDIS_ATOMIC_SUB(var, val) (__sync_fetch_and_sub(&var, val))
+#endif
+
+/* TLS support */
+#if BUILD_TLS
+#define USE_OPENSSL 1
+#endif
+
+/* Systemd support */
+#if USE_SYSTEMD
+#define HAVE_LIBSYSTEMD 1
+#endif
+
+/* Vector sets support */
+#if !SKIP_VEC_SETS
+#define INCLUDE_VEC_SETS 1
+#endif
+
+/* Profiling support */
+#if PROFILING
+#define REDIS_PROFILE 1
+#endif
+
+/* Backtrace support */
+#if USE_BACKTRACE
+#define USE_BACKTRACE 1
+#endif
+
+/* Redis build ID calculation helper */
+#define REDIS_BUILD_ID_RAW REDIS_VERSION "@CMAKE_BUILD_TYPE@" REDIS_GIT_DIRTY REDIS_GIT_SHA1
+
+/* Socket multiplexing configuration */
+#define SOCKET_MUX_ENABLED 1
+
+#endif /* __CONFIG_H */

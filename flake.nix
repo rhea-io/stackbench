@@ -46,6 +46,7 @@
 
         # Benchmarks
         masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux; };
+        redis = import ./benchmarks/redis { inherit pkgs evalsync; };
 
       in
       {
@@ -58,19 +59,8 @@
           };
 
           frameworks = {
-            evalsync = {
-              default = evalsync.combined;
-              cpp = evalsync.cpp;
-              python = evalsync.python;
-            };
-
-            socket-mux = {
-              default = socket-mux.default;
-              ix = socket-mux.ix;
-              mtcp = socket-mux.mtcp;
-              tas = socket-mux.tas;
-              linux = socket-mux.linux;
-            };
+            evalsync = evalsync.combined;
+            socket-mux = socket-mux.default;
           };
 
           deps = {
@@ -80,10 +70,11 @@
           benchmarks = {
             masstree = {
               default = masstree.default;
-              ix = masstree.ix;
-              mtcp = masstree.mtcp;
-              tas = masstree.tas;
-              linux = masstree.linux;
+              make = masstree.makeMasstree;
+            };
+            redis = {
+              default = redis.default;
+              make = redis.makeRedis;
             };
           };
         };
@@ -103,7 +94,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas socket-mux masstree;
+          inherit evalsync libs ix mtcp tas socket-mux masstree redis;
         };
 
         devShells.default = pkgs.mkShell {
@@ -119,17 +110,13 @@
             echo "Stackbench monorepo development environment"
             echo ""
             echo "Available packages:"
-            echo "  nix build .#stacks.ix              # IX network stack"
-            echo "  nix build .#stacks.mtcp            # mTCP network stack"
-            echo "  nix build .#stacks.tas             # TAS network stack"
-            echo "  nix build .#frameworks.evalsync    # Combined evalsync (C++ + Python)"
-            echo "  nix build .#frameworks.evalsync-cpp"
-            echo "  nix build .#frameworks.evalsync-python"
-            echo "  nix build .#frameworks.socket-mux.default  # Socket multiplexer"
-            echo "  nix build .#frameworks.socket-mux.{ix,mtcp,tas,linux}"
-            echo "  nix build .#benchmarks.masstree.default  # Masstree benchmark"
-            echo "  nix build .#benchmarks.masstree.{ix,mtcp,tas,linux}"
-            echo "  nix build .#deps.dpdk              # DPDK library"
+            echo "  nix build .#stacks.{ix,mtcp,tas}"
+            echo "  nix build .#frameworks.{evalsync,socket-mux}"
+            echo "  nix build .#deps.dpdk"
+            echo "  nix build .#benchmarks.{masstree,redis}.default"
+            echo ""
+            echo "Custom benchmark builds via .make function:"
+            echo "  nix build --impure --expr '(builtins.getFlake \"path:.\").legacyPackages.x86_64-linux.benchmarks.masstree.make { backend = \"ix\"; profiling = true; }'"
             echo ""
             echo "Run 'pre-commit install' to set up git hooks"
           '';

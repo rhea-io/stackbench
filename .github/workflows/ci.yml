@@ -38,15 +38,10 @@ jobs:
       fail-fast: false
       matrix:
         package:
-          - frameworks.evalsync.default
-          - frameworks.evalsync.cpp
-          - frameworks.evalsync.python
-          - frameworks.socket-mux.linux
-          - frameworks.socket-mux.ix
-          - frameworks.socket-mux.mtcp
-          - frameworks.socket-mux.tas
-          - benchmarks.masstree.linux
-          - benchmarks.masstree.ix
+          - frameworks.evalsync
+          - frameworks.socket-mux
+          - benchmarks.masstree.default
+          - benchmarks.redis.default
           - deps.dpdk
           - stacks.ix
           - stacks.mtcp
