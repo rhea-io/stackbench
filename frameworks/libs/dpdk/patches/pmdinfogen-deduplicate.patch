@@ -1,0 +1,24 @@
+--- a/buildtools/pmdinfogen.py
++++ b/buildtools/pmdinfogen.py
+@@ -261,11 +261,19 @@ def main():
+     if args.format == "elf" and "ELFFile" not in globals():
+         raise Exception("elftools module not found")
+
++    # Track seen driver names across all input files to avoid redefinition errors
++    # with sanitizers that may cause duplicate symbol definitions
++    seen_drivers = set()
+     output = open_output(args.output)
+     write_header(output)
+     for path in args.input:
+         image = load_image(args.format, path)
+         drivers = load_drivers(image)
+-        dump_drivers(drivers, output)
++        # Filter out empty-named drivers and deduplicate by name
++        # Empty names can occur with sanitizer instrumentation
++        valid_drivers = [d for d in drivers if d.name]
++        unique_drivers = [d for d in valid_drivers if d.name not in seen_drivers]
++        seen_drivers.update(d.name for d in unique_drivers)
++        dump_drivers(unique_drivers, output)
+
+
+ if __name__ == "__main__":

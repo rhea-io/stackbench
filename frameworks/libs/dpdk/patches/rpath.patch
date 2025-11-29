@@ -1,0 +1,24 @@
+diff --git a/drivers/meson.build b/drivers/meson.build
+index c4ff3ff1ba..6c16e487c3 100644
+--- a/drivers/meson.build
++++ b/drivers/meson.build
+@@ -255,6 +255,7 @@ foreach subpath:subdirs
+                 link_depends: lk_deps,
+                 version: abi_version,
+                 soversion: so_version,
++                install_rpath: '$ORIGIN/../../',
+                 install: true,
+                 install_dir: driver_install_path)
+
+diff --git a/lib/meson.build b/lib/meson.build
+index fd55925340..976a64ffdb 100644
+--- a/lib/meson.build
++++ b/lib/meson.build
+@@ -274,6 +274,7 @@ foreach l:libraries
+             link_depends: lk_deps,
+             version: abi_version,
+             soversion: so_version,
++            install_rpath: '$ORIGIN',
+             install: true)
+     shared_dep = declare_dependency(link_with: shared_lib,
+             include_directories: includes,

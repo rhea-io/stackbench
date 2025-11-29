@@ -41,6 +41,8 @@ jobs:
           - evalsync
           - evalsync-cpp
           - evalsync-python
+          - dpdk
+          - ix
     steps:
       - uses: actions/checkout@v4
 

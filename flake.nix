@@ -29,32 +29,44 @@
         pkgs = nixpkgs.legacyPackages.${system};
 
         # Import sub-project build functions
-        evalsyncLib = import ./frameworks/evalsync {
+        evalsync = import ./frameworks/evalsync {
           inherit pkgs pyproject-nix uv2nix pyproject-build-systems;
         };
+
+        # Libs provides shared utilities (DPDK, stdenv selection, etc.)
+        libs = import ./frameworks/libs { inherit pkgs; };
+
+        # IX network stack
+        ix = import ./stacks/ix { inherit pkgs; inherit libs; };
 
       in
       {
         packages = {
           # Evalsync packages
-          evalsync = evalsyncLib.combined;
-          evalsync-cpp = evalsyncLib.cpp;
-          evalsync-python = evalsyncLib.python;
+          evalsync-combined = evalsync.combined;
+          evalsync-cpp = evalsync.cpp;
+          evalsync-python = evalsync.python;
 
-          default = evalsyncLib.combined;
+          # Libs packages
+          dpdk = libs.dpdk;
+
+          # IX packages
+          ix-stack = ix.default;
+
+          default = evalsync.combined;
         };
 
         apps = {
           evalsyncli = {
             type = "app";
-            program = "${evalsyncLib.python}/bin/evalsyncli";
+            program = "${evalsync.python}/bin/evalsyncli";
           };
           default = self.apps.${system}.evalsyncli;
         };
 
         # Export library functions for potential external consumers
         lib = {
-          evalsync = evalsyncLib;
+          inherit evalsync libs ix;
         };
 
         devShells.default = pkgs.mkShell {
@@ -70,9 +82,11 @@
             echo "Stackbench monorepo development environment"
             echo ""
             echo "Available packages:"
-            echo "  nix build .#evalsync       # Combined evalsync (C++ + Python)"
-            echo "  nix build .#evalsync-cpp   # C++ library only"
-            echo "  nix build .#evalsync-python # Python package only"
+            echo "  nix build .#evalsync-combined  # Combined evalsync (C++ + Python)"
+            echo "  nix build .#evalsync-cpp       # C++ library only"
+            echo "  nix build .#evalsync-python    # Python package only"
+            echo "  nix build .#dpdk               # DPDK library"
+            echo "  nix build .#ix-stack           # IX network stack"
             echo ""
             echo "Run 'pre-commit install' to set up git hooks"
           '';
