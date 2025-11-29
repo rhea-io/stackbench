@@ -42,8 +42,8 @@
 
       in
       {
-        packages = {
-          # Nested structure: nix build .#stacks.ix, .#frameworks.evalsync, etc.
+        # Use legacyPackages for nested structure (nix build .#stacks.ix, etc.)
+        legacyPackages = {
           stacks = {
             ix = ix.default;
             mtcp = mtcp.default;
@@ -58,8 +58,10 @@
           deps = {
             dpdk = libs.dpdk;
           };
+        };
 
-          # Flat aliases for convenience
+        # packages must contain only derivations (for nix flake check)
+        packages = {
           default = evalsync.combined;
         };
 
