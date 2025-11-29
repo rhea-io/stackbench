@@ -1,0 +1,9 @@
+stages:
+  - build
+  - deploy
+
+build-kernel:
+  image: ghcr.io/minhuw/nix:master
+  stage: build
+  script:
+    - cd ./test/test-dpdk && ./test_standalone.sh

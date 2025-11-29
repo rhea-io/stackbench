@@ -1,0 +1,35 @@
+include(ExternalProject)
+
+file(CHMOD ${CMAKE_CURRENT_SOURCE_DIR}/configure_dpdk.sh FILE_PERMISSIONS OWNER_EXECUTE OWNER_READ OWNER_WRITE
+    GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+
+find_program(MESON meson HINTS $ENV{HOME}/.local/bin)
+
+if(NOT DEFINED CMAKE_BUILD_TYPE OR CMAKE_BUILD_TYPE STREQUAL "")
+    set(CMAKE_BUILD_TYPE RelWithDebInfo)
+    message("set CMAKE_BUILD_TYPE as ${CMAKE_BUILD_TYPE}")
+else()
+    message("use CMAKE_BUILD_TYPE as ${CMAKE_BUILD_TYPE}")
+endif()
+
+if (DPDK_SOURCE)
+message("use standalone DPDK source ${DPDK_SOURCE}")
+ExternalProject_Add(dpdk
+    PREFIX "dpdk"
+    SOURCE_DIR ${DPDK_SOURCE}
+    CONFIGURE_COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/configure_dpdk.sh ${MESON} <SOURCE_DIR> <BINARY_DIR> <INSTALL_DIR> <TMP_DIR> ${CMAKE_BUILD_TYPE} ${PROFILING} ${DPDK_OPTIONS}
+    BUILD_COMMAND ${MESON} compile -C <BINARY_DIR>
+    INSTALL_COMMAND ${MESON} install -C <BINARY_DIR>
+)
+else()
+ExternalProject_Add(dpdk
+    URL "http://fast.dpdk.org/rel/dpdk-22.11.1.tar.xz"
+    URL_MD5 "0594708fe42ce186a55b0235c6e20cfe"
+    DOWNLOAD_EXTRACT_TIMESTAMP true
+
+    PREFIX "dpdk"
+    CONFIGURE_COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/configure_dpdk.sh ${MESON} <SOURCE_DIR> <BINARY_DIR> <INSTALL_DIR> <TMP_DIR> ${CMAKE_BUILD_TYPE} ${PROFILING} ${DPDK_OPTIONS}
+    BUILD_COMMAND ${MESON} compile -C <BINARY_DIR>
+    INSTALL_COMMAND ${MESON} install -C <BINARY_DIR>
+)
+endif()

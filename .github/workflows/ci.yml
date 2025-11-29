@@ -44,6 +44,7 @@ jobs:
           - deps.dpdk
           - stacks.ix
           - stacks.mtcp
+          - stacks.tas
     steps:
       - uses: actions/checkout@v4
 

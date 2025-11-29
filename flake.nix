@@ -39,6 +39,7 @@
         # Network stacks
         ix = import ./stacks/ix { inherit pkgs libs; };
         mtcp = import ./stacks/mtcp { inherit pkgs libs; };
+        tas = import ./stacks/tas { inherit pkgs libs; };
 
       in
       {
@@ -47,6 +48,7 @@
           stacks = {
             ix = ix.default;
             mtcp = mtcp.default;
+            tas = tas.default;
           };
 
           frameworks = {
@@ -75,7 +77,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp;
+          inherit evalsync libs ix mtcp tas;
         };
 
         devShells.default = pkgs.mkShell {
@@ -93,6 +95,7 @@
             echo "Available packages:"
             echo "  nix build .#stacks.ix              # IX network stack"
             echo "  nix build .#stacks.mtcp            # mTCP network stack"
+            echo "  nix build .#stacks.tas             # TAS network stack"
             echo "  nix build .#frameworks.evalsync    # Combined evalsync (C++ + Python)"
             echo "  nix build .#frameworks.evalsync-cpp"
             echo "  nix build .#frameworks.evalsync-python"
