@@ -366,11 +366,8 @@ int init_do_spawn(void *arg)
 }
 
 static void init_fg(int fg_id, int cpu_id, int port) {
-	eth_fg_init(fgs[fg_id], fg_id);
-	eth_fg_init_cpu(fgs[fg_id]);
+	// eth_fg_init() already called in init_fgs(), just update CPU assignment
 	fgs[fg_id]->cur_cpu = cpu_id;
-	fgs[fg_id]->fg_id = fg_id;
-	fgs[fg_id]->eth = port;
 	tcp_init(fgs[fg_id]);
 	tcp_api_init_fg(fgs[fg_id]);
 	timer_init_fg();
@@ -458,6 +455,7 @@ static int init_fgs(void)
 
 		fg_id = port_id * ETH_MAX_NUM_FG;
 		for (j = 0; j < nr_flow_groups[port_id]; j++) {
+			eth_fg_init(&dev_fgs[port_id][j], fg_id);
 			eth_fg_init_cpu(&dev_fgs[port_id][j]);
 			fgs[fg_id] = &dev_fgs[port_id][j];
 			fgs[fg_id]->dev_idx = port_id;
