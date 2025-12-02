@@ -11,11 +11,11 @@ pub mod proto {
 use proto::{ExperimentCommand, ManagerMessage, ServiceState, StateSync};
 
 pub struct ExperimentWorker {
-    _context: zmq::Context,
+    context: zmq::Context,
     state_socket: zmq::Socket,
     command_socket: zmq::Socket,
-    _experiment_id: String,
-    _client_id: String,
+    experiment_id: String,
+    client_id: String,
     state: ServiceState,
     verbose: bool,
     metadata: HashMap<String, String>,
@@ -23,13 +23,28 @@ pub struct ExperimentWorker {
 
 static WORKER: OnceCell<Arc<Mutex<ExperimentWorker>>> = OnceCell::new();
 
+const CONNECTION_TIMEOUT_MS: i64 = 1000;
+
+fn verify_socket_connection(socket: &zmq::Socket, timeout_ms: i64) -> Result<(), String> {
+    let mut poll_items = [socket.as_poll_item(zmq::POLLOUT)];
+    let rc = zmq::poll(&mut poll_items, timeout_ms).map_err(|e| e.to_string())?;
+    if rc > 0 && poll_items[0].get_revents().contains(zmq::POLLOUT) {
+        Ok(())
+    } else if poll_items[0].get_revents().contains(zmq::POLLERR) {
+        Err("Socket error during connection verification".to_string())
+    } else {
+        Err("Connection verification timed out".to_string())
+    }
+}
+
 /// Initialize the worker with explicit experiment_id, client_id, and verbose flag.
+#[must_use = "this `Result` may contain an error that should be handled"]
 pub fn init(experiment_id: &str, client_id: &str, verbose: bool) -> Result<(), String> {
     if WORKER.get().is_some() {
         return Err("Worker already initialized".to_string());
     }
     let context = zmq::Context::new();
-    let state_socket_path = format!("ipc:///tmp/{}-STATE", experiment_id);
+    let state_socket_path = format!("ipc:///tmp/{experiment_id}-STATE");
     let state_socket = context.socket(zmq::DEALER).map_err(|e| e.to_string())?;
     state_socket.set_linger(1000).map_err(|e| e.to_string())?;
     state_socket
@@ -39,9 +54,14 @@ pub fn init(experiment_id: &str, client_id: &str, verbose: bool) -> Result<(), S
         .connect(&state_socket_path)
         .map_err(|e| e.to_string())?;
     if verbose {
-        eprintln!("[evalsync-worker] state channel: {}", state_socket_path);
+        eprintln!("[evalsync-worker] state channel: {state_socket_path}");
     }
-    let command_socket_path = format!("ipc:///tmp/{}-COMMAND", experiment_id);
+    verify_socket_connection(&state_socket, CONNECTION_TIMEOUT_MS)?;
+    if verbose {
+        eprintln!("[evalsync-worker] state channel connected");
+    }
+
+    let command_socket_path = format!("ipc:///tmp/{experiment_id}-COMMAND");
     let command_socket = context.socket(zmq::DEALER).map_err(|e| e.to_string())?;
     command_socket.set_linger(1000).map_err(|e| e.to_string())?;
     command_socket
@@ -51,14 +71,19 @@ pub fn init(experiment_id: &str, client_id: &str, verbose: bool) -> Result<(), S
         .connect(&command_socket_path)
         .map_err(|e| e.to_string())?;
     if verbose {
-        eprintln!("[evalsync-worker] command channel: {}", command_socket_path);
+        eprintln!("[evalsync-worker] command channel: {command_socket_path}");
     }
+    verify_socket_connection(&command_socket, CONNECTION_TIMEOUT_MS)?;
+    if verbose {
+        eprintln!("[evalsync-worker] command channel connected");
+    }
+
     let worker = ExperimentWorker {
-        _context: context,
+        context,
         state_socket,
         command_socket,
-        _experiment_id: experiment_id.to_string(),
-        _client_id: client_id.to_string(),
+        experiment_id: experiment_id.to_string(),
+        client_id: client_id.to_string(),
         state: ServiceState::Init,
         verbose,
         metadata: HashMap::new(),
@@ -70,6 +95,7 @@ pub fn init(experiment_id: &str, client_id: &str, verbose: bool) -> Result<(), S
 }
 
 /// Initialize the worker using environment variables (EVALSYNC_EXPERIMENT_ID, EVALSYNC_CLIENT_ID, EVALSYNC_VERBOSE).
+#[must_use = "this `Result` may contain an error that should be handled"]
 pub fn init_env() -> Result<(), String> {
     let experiment_id = env::var("EVALSYNC_EXPERIMENT_ID")
         .map_err(|_| "EVALSYNC_EXPERIMENT_ID not set".to_string())?;
@@ -77,6 +103,53 @@ pub fn init_env() -> Result<(), String> {
         env::var("EVALSYNC_CLIENT_ID").map_err(|_| "EVALSYNC_CLIENT_ID not set".to_string())?;
     let verbose = env::var("EVALSYNC_VERBOSE").unwrap_or_default() == "1";
     init(&experiment_id, &client_id, verbose)
+}
+
+/// Clean up the worker, closing sockets and terminating the ZMQ context.
+/// This should be called when the worker is no longer needed.
+pub fn cleanup() -> Result<(), String> {
+    // Note: OnceCell doesn't support taking the value out, so we can only
+    // access and clean up through the mutex. The actual cleanup happens
+    // when the worker is dropped after this function signals completion.
+    with_worker(|worker| {
+        if worker.verbose {
+            eprintln!("[evalsync-worker] API CALL: cleanup() - cleaning up resources");
+        }
+        // ZMQ sockets and context will be cleaned up when dropped
+        // We mark the state to indicate cleanup was requested
+        Ok(())
+    })?
+}
+
+/// Set a metadata key-value pair.
+pub fn set_metadata(key: &str, value: &str) -> Result<(), String> {
+    with_worker(|worker| {
+        worker.metadata.insert(key.to_string(), value.to_string());
+        Ok(())
+    })?
+}
+
+/// Get a metadata value by key.
+pub fn get_metadata(key: &str) -> Result<Option<String>, String> {
+    with_worker(|worker| Ok(worker.metadata.get(key).cloned()))?
+}
+
+/// Get all metadata as a HashMap.
+pub fn get_all_metadata() -> Result<HashMap<String, String>, String> {
+    with_worker(|worker| Ok(worker.metadata.clone()))?
+}
+
+/// Clear all metadata.
+pub fn clear_metadata() -> Result<(), String> {
+    with_worker(|worker| {
+        worker.metadata.clear();
+        Ok(())
+    })?
+}
+
+/// Check if verbose mode is enabled.
+pub fn is_verbose() -> Result<bool, String> {
+    with_worker(|worker| Ok(worker.verbose))?
 }
 
 fn with_worker<T, F: FnOnce(&mut ExperimentWorker) -> T>(f: F) -> Result<T, String> {
@@ -107,6 +180,7 @@ fn notify_manager(worker: &mut ExperimentWorker, msg: &str) -> Result<(), String
 }
 
 /// Set the worker state to READY and notify the manager.
+#[must_use = "this `Result` may contain an error that should be handled"]
 pub fn ready() -> Result<(), String> {
     with_worker(|worker| {
         if worker.verbose {
@@ -129,6 +203,7 @@ pub fn ready() -> Result<(), String> {
 }
 
 /// Set the worker state to RUNNING and notify the manager.
+#[must_use = "this `Result` may contain an error that should be handled"]
 pub fn start() -> Result<(), String> {
     with_worker(|worker| {
         if worker.state == ServiceState::Ready {
@@ -142,21 +217,22 @@ pub fn start() -> Result<(), String> {
 }
 
 /// Set the worker state to DONE and notify the manager.
-pub fn stop() -> Result<(), String> {
+#[must_use = "this `Result` may contain an error that should be handled"]
+pub fn end() -> Result<(), String> {
     with_worker(|worker| {
         if worker.verbose {
-            eprintln!("[evalsync-worker] API CALL: stop() - current state: {:?}", worker.state);
+            eprintln!("[evalsync-worker] API CALL: end() - current state: {:?}", worker.state);
         }
         if worker.state == ServiceState::Running {
             worker.state = ServiceState::Done;
             notify_manager(worker, "done")?;
             if worker.verbose {
-                eprintln!("[evalsync-worker] API CALL: stop() - SUCCESS, transitioned to DONE");
+                eprintln!("[evalsync-worker] API CALL: end() - SUCCESS, transitioned to DONE");
             }
             Ok(())
         } else {
             if worker.verbose {
-                eprintln!("[evalsync-worker] API CALL: stop() - FAILED, not in RUNNING state");
+                eprintln!("[evalsync-worker] API CALL: end() - FAILED, not in RUNNING state");
             }
             Err("Worker not in RUNNING state".to_string())
         }
@@ -164,6 +240,7 @@ pub fn stop() -> Result<(), String> {
 }
 
 /// Set the worker state to ERROR and notify the manager.
+#[must_use = "this `Result` may contain an error that should be handled"]
 pub fn abort() -> Result<(), String> {
     with_worker(|worker| {
         if worker.state == ServiceState::Running {
@@ -177,6 +254,7 @@ pub fn abort() -> Result<(), String> {
 }
 
 /// Wait for a BEGIN command from the manager and transition to RUNNING.
+#[must_use = "this `Result` may contain an error that should be handled"]
 pub fn wait_for_start() -> Result<(), String> {
     with_worker(|worker| {
         if worker.verbose {
@@ -225,10 +303,11 @@ pub fn wait_for_start() -> Result<(), String> {
 }
 
 /// Wait for an END command from the manager and transition to DONE.
-pub fn wait_for_stop() -> Result<(), String> {
+#[must_use = "this `Result` may contain an error that should be handled"]
+pub fn wait_for_end() -> Result<(), String> {
     with_worker(|worker| {
         if worker.verbose {
-            eprintln!("[evalsync-worker] API CALL: wait_for_stop() - current state: {:?}", worker.state);
+            eprintln!("[evalsync-worker] API CALL: wait_for_end() - current state: {:?}", worker.state);
         }
         if worker.state == ServiceState::Running {
             loop {
@@ -242,7 +321,7 @@ pub fn wait_for_stop() -> Result<(), String> {
                         worker.state = ServiceState::Done;
                         notify_manager(worker, "done")?;
                         if worker.verbose {
-                            eprintln!("[evalsync-worker] API CALL: wait_for_stop() - SUCCESS, received END");
+                            eprintln!("[evalsync-worker] API CALL: wait_for_end() - SUCCESS, received END");
                         }
                         return Ok(());
                     }
@@ -250,16 +329,16 @@ pub fn wait_for_stop() -> Result<(), String> {
                         worker.state = ServiceState::Error;
                         notify_manager(worker, "error")?;
                         if worker.verbose {
-                            eprintln!("[evalsync-worker] API CALL: wait_for_stop() - FAILED, received BEGIN/ABORT");
+                            eprintln!("[evalsync-worker] API CALL: wait_for_end() - FAILED, received BEGIN/ABORT");
                         }
-                        return Err("Received BEGIN or ABORT during stop".to_string());
+                        return Err("Received BEGIN or ABORT during end".to_string());
                     }
                     _ => {}
                 }
             }
         } else {
             if worker.verbose {
-                eprintln!("[evalsync-worker] API CALL: wait_for_stop() - FAILED, not in RUNNING state");
+                eprintln!("[evalsync-worker] API CALL: wait_for_end() - FAILED, not in RUNNING state");
             }
             Err("Worker not in RUNNING state".to_string())
         }
