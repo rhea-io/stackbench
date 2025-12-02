@@ -25,3 +25,5 @@ prost-build = "0.14.1"
 [[test]]
 name = "normal_flow"
 path = "tests/normal_flow.rs"
+
+include = ["src/**/*", "proto/**/*", "build.rs", "Cargo.toml", "README.md", "LICENSE"]

@@ -5,55 +5,21 @@ default:
     @just --list
 
 # Publish the Rust crate to crates.io
-publish-rust: _prepare-rust-publish
+publish-rust: sync-proto
     cd rust && cargo publish
-    @just _cleanup-rust-publish
 
 # Dry-run publish (verify package without actually publishing)
-publish-rust-dry: _prepare-rust-publish
+publish-rust-dry: sync-proto
     cd rust && cargo publish --dry-run --allow-dirty
-    @just _cleanup-rust-publish
 
-# Prepare rust crate for publishing (copy proto, update build.rs)
-_prepare-rust-publish:
-    #!/usr/bin/env bash
-    set -euo pipefail
+# Sync proto file from canonical source to rust crate
+sync-proto:
+    cp proto/sync.proto rust/proto/sync.proto
+    @echo "Proto files synced"
 
-    # Copy proto file into rust crate
-    mkdir -p rust/proto
-    cp proto/sync.proto rust/proto/
-
-    # Update build.rs to use local proto path
-    sed -i.bak \
-        -e 's|../proto/sync.proto|proto/sync.proto|g' \
-        -e 's|\["../proto"\]|["proto"]|g' \
-        rust/build.rs
-
-    # Add proto to Cargo.toml include if not already present
-    if ! grep -q 'include\s*=' rust/Cargo.toml; then
-        echo '' >> rust/Cargo.toml
-        echo 'include = ["src/**/*", "proto/**/*", "build.rs", "Cargo.toml", "README.md", "LICENSE"]' >> rust/Cargo.toml
-    fi
-
-    echo "Prepared rust crate for publishing"
-
-# Cleanup after publishing (revert build.rs, remove copied proto)
-_cleanup-rust-publish:
-    #!/usr/bin/env bash
-    set -euo pipefail
-
-    # Restore original build.rs
-    if [ -f rust/build.rs.bak ]; then
-        mv rust/build.rs.bak rust/build.rs
-    fi
-
-    # Remove copied proto directory
-    rm -rf rust/proto
-
-    # Remove include line from Cargo.toml (if we added it)
-    sed -i '/^include = \["src/d' rust/Cargo.toml
-
-    echo "Cleaned up rust crate after publishing"
+# Check if proto files are in sync
+check-proto:
+    diff -q proto/sync.proto rust/proto/sync.proto || (echo "Proto files are out of sync. Run: just sync-proto" && exit 1)
 
 # Build rust crate
 build-rust:

@@ -16,3 +16,10 @@ repos:
         language: system
         files: \.nix$
         pass_filenames: true
+
+      - id: evalsync-proto-sync
+        name: evalsync proto files must be identical
+        entry: frameworks/evalsync/scripts/check-proto-sync.sh
+        language: script
+        files: ^frameworks/evalsync/(proto|rust/proto)/sync\.proto$
+        pass_filenames: false
