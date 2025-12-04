@@ -1280,6 +1280,11 @@ void* tcp_threadfunc(void* x) {
         ti->index()
     };
     mux_thread_init(&thread_initializer);
+#elif defined (USE_LYCO)
+    BACKEND_THREAD_INITIALIZER thread_initializer = {
+        ti->index()
+    };
+    mux_thread_init(&thread_initializer);
 #endif
 
     int listen_fd = mux_socket(AF_INET, SOCK_STREAM, 0);

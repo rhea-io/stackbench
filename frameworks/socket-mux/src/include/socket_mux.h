@@ -28,7 +28,8 @@ enum MUX_BACKEND {
     MUX_BACKEND_LINUX,
     MUX_BACKEND_IX,
     MUX_BACKEND_MTCP,
-    MUX_BACKEND_TAS
+    MUX_BACKEND_TAS,
+    MUX_BACKEND_LYCO
 };
 
 struct mux_initializer {

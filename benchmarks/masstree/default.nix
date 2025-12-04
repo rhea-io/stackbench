@@ -83,4 +83,5 @@ in
   mtcp = makeMasstree { backend = "mtcp"; };
   tas = makeMasstree { backend = "tas"; };
   linux = makeMasstree { backend = "linux"; };
+  lyco = makeMasstree { backend = "lyco"; };
 }

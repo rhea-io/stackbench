@@ -6,4 +6,6 @@
 #include "tas.h"
 #elif defined (USE_LINUX)
 #include "linux.h"
+#elif defined (USE_LYCO)
+#include "lyco.h"
 #endif

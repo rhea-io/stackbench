@@ -56,7 +56,7 @@ let
       propagatedBuildInputs = [
         pkgs.lttng-ust
         backendLibs
-      ] ++ pkgs.lib.optional (backend == "linux") [ custom_dpdk ]
+      ] ++ pkgs.lib.optional (backend == "linux" || backend == "lyco") [ custom_dpdk ]
       ++ pkgs.lib.optional profiling [ pkgs.likwid ];
 
       nativeBuildInputs = [
@@ -108,4 +108,5 @@ in
   mtcp = makeSocketMux { backend = "mtcp"; };
   tas = makeSocketMux { backend = "tas"; };
   linux = makeSocketMux { backend = "linux"; };
+  lyco = makeSocketMux { backend = "lyco"; };
 }
