@@ -5,7 +5,6 @@ include(cmake/configure.cmake)
 
 set(BACKEND "mtcp" CACHE STRING "stack backend to use")
 option(PROFILING "compile binary for profiling" OFF)
-option(NIX_BUILD "It's a nix build" OFF)
 
 
 if (PROFILING)

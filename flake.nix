@@ -55,14 +55,31 @@
         # Use legacyPackages for nested structure (nix build .#stacks.ix, etc.)
         legacyPackages = {
           stacks = {
-            ix = ix.default;
-            mtcp = mtcp.default;
-            tas = tas.default;
+            ix = {
+              default = ix.default;
+              make = ix.makeIX;
+            };
+            mtcp = {
+              default = mtcp.default;
+              make = mtcp.makeMTCP;
+            };
+            tas = {
+              default = tas.default;
+              make = tas.makeTAS;
+            };
           };
 
           frameworks = {
             evalsync = evalsync.combined;
-            socket-mux = socket-mux.default;
+            socket-mux = {
+              default = socket-mux.default;
+              ix = socket-mux.ix;
+              mtcp = socket-mux.mtcp;
+              tas = socket-mux.tas;
+              linux = socket-mux.linux;
+              lyco = socket-mux.lyco;
+              make = socket-mux.makeSocketMux;
+            };
           };
 
           deps = {
@@ -72,6 +89,11 @@
           benchmarks = {
             masstree = {
               default = masstree.default;
+              ix = masstree.ix;
+              mtcp = masstree.mtcp;
+              tas = masstree.tas;
+              linux = masstree.linux;
+              lyco = masstree.lyco;
               make = masstree.makeMasstree;
             };
             redis = {
@@ -80,6 +102,11 @@
             };
             iperf = {
               default = iperf.default;
+              ix = iperf.ix;
+              mtcp = iperf.mtcp;
+              tas = iperf.tas;
+              linux = iperf.linux;
+              lyco = iperf.lyco;
               make = iperf.makeIperf;
             };
             memtier = {

@@ -5,10 +5,13 @@ result-*
 
 # Build artifacts
 build/
+build_nix/
 _build/
 *.o
 *.a
 *.so
+compile_commands.json
+.cache/
 
 # Python
 __pycache__/

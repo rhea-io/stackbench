@@ -8,6 +8,7 @@ let
     , build_type ? "RelWithDebInfo"
     , backend ? "linux"
     , compiler ? "gcc"
+    , local_dev ? false
     }:
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
@@ -28,7 +29,7 @@ let
       });
 
       socketMuxPkg = socket-mux.makeSocketMux {
-        inherit tracepoint sanitizer build_type backend compiler profiling;
+        inherit tracepoint sanitizer build_type backend compiler profiling local_dev;
       };
     in
     selectedStdenv.mkDerivation {
@@ -64,15 +65,22 @@ let
       ];
 
       configurePhase = ''
-        cmake -S . -B build_nix -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DNIX_BUILD=ON
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out
       '';
 
       buildPhase = ''
-        cmake --build build_nix -j
+        cmake --build build -j
       '';
 
       installPhase = ''
-        cmake --install build_nix
+        cmake --install build
+      '' + pkgs.lib.optionalString local_dev ''
+        mkdir -p $out/share/masstree
+        cp -r build $out/share/masstree/build
+        # Copy socket-mux build artifacts if available
+        if [ -d "${socketMuxPkg}/share" ]; then
+          cp -r ${socketMuxPkg}/share/* $out/share/
+        fi
       '';
     };
 in

@@ -7,6 +7,7 @@ let
     , build_type ? "RelWithDebInfo"
     , use_systemd ? false
     , build_tls ? false
+    , local_dev ? false
     }:
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
@@ -44,7 +45,7 @@ let
       ];
 
       configurePhase = ''
-        cmake -S . -B build_nix -G Ninja \
+        cmake -S . -B build -G Ninja \
           -DCMAKE_BUILD_TYPE=${build_type} \
           ${profilingArgs} \
           ${sanitizerArgs} \
@@ -55,11 +56,11 @@ let
       '';
 
       buildPhase = ''
-        cmake --build build_nix -j$NIX_BUILD_CORES
+        cmake --build build -j$NIX_BUILD_CORES
       '';
 
       installPhase = ''
-        cmake --install build_nix
+        cmake --install build
 
         # Create symlinks for redis tools that are copies of redis-server
         ln -sf $out/bin/redis-server $out/bin/redis-sentinel
@@ -73,6 +74,9 @@ let
               --prefix LD_LIBRARY_PATH : ${evalsync.combined}/lib
           fi
         done
+      '' + pkgs.lib.optionalString local_dev ''
+        mkdir -p $out/share/redis
+        cp -r build $out/share/redis/build
       '';
 
       doCheck = false;

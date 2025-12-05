@@ -7,6 +7,7 @@ let
     , build_type ? "RelWithDebInfo"
     , use_tls ? true
     , compiler ? "gcc"
+    , local_dev ? false
     }:
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
@@ -52,21 +53,23 @@ let
       ];
 
       configurePhase = ''
-        cmake -S . -B build_nix -G Ninja \
+        cmake -S . -B build -G Ninja \
           -DCMAKE_BUILD_TYPE=${build_type} \
           ${profilingArgs} \
           ${sanitizerArgs} \
           ${tlsArgs} \
-          -DCMAKE_INSTALL_PREFIX=$out \
-          -DNIX_BUILD=ON
+          -DCMAKE_INSTALL_PREFIX=$out
       '';
 
       buildPhase = ''
-        cmake --build build_nix -j$NIX_BUILD_CORES
+        cmake --build build -j$NIX_BUILD_CORES
       '';
 
       installPhase = ''
-        cmake --install build_nix
+        cmake --install build
+      '' + pkgs.lib.optionalString local_dev ''
+        mkdir -p $out/share/memtier
+        cp -r build $out/share/memtier/build
       '';
 
       meta = with pkgs.lib; {

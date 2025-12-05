@@ -1,14 +1,9 @@
 include(CMakeFindDependencyMacro)
 
-set(NIX_BUILD @NIX_BUILD@)
 set(TRACEPOINT @TRACEPOINT@)
-
-if (NIX_BUILD)
 
 if (TRACEPOINT)
     find_package(LTTngUST REQUIRED)
-endif()
-
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/TASTargets.cmake")

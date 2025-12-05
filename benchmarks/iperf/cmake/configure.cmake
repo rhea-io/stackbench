@@ -38,6 +38,7 @@ else ()
 endif ()
 
 check_include_file(poll.h HAVE_POLL_H)
+check_include_file(pthread.h HAVE_PTHREAD)
 check_include_file(endian.h HAVE_ENDIAN_H)
 check_include_file("sys/endian.h" HAVE_SYS_ENDIAN_H)
 check_include_file("sys/socket.h" HAVE_SYS_SOCKET_H)

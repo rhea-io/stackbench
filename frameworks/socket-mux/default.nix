@@ -8,6 +8,7 @@ let
     , build_type ? "RelWithDebInfo"
     , backend ? "linux"
     , compiler ? "gcc"
+    , local_dev ? false
     }:
     let
       custom_dpdk = libs.makeDPDK {
@@ -67,7 +68,7 @@ let
       ];
 
       configurePhase = ''
-        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend} -DNIX_BUILD=ON
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend}
       '';
 
       buildPhase = ''
@@ -76,6 +77,9 @@ let
 
       installPhase = ''
         cmake --install build
+      '' + pkgs.lib.optionalString local_dev ''
+        mkdir -p $out/share/socket-mux
+        cp -r build $out/share/socket-mux/build
       '';
     };
 
@@ -86,10 +90,11 @@ let
     , build_type ? "RelWithDebInfo"
     , backend ? "linux"
     , compiler ? "gcc"
+    , local_dev ? false
     }:
     let
       socketMuxLib = makeSocketMuxLib {
-        inherit profiling tracepoint sanitizer build_type backend compiler;
+        inherit profiling tracepoint sanitizer build_type backend compiler local_dev;
       };
     in
     pkgs.symlinkJoin {

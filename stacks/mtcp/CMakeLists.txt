@@ -8,29 +8,10 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 
 option(PROFILING "enable global profiling mode" OFF)
 option(TRACEPOINT "enable tracing" OFF)
-option(NIX_BUILD "It's a NIX build" OFF)
 set(SANITIZER "" CACHE STRING "enable sanitizer (address, thread, or empty for none)")
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
 
-set(DPDK_SOURCE CACHE STRING "custom DPDK path")
-
 message(STATUS "Profiling: ${PROFILING}")
-
-if (NOT EXISTS ${CMAKE_CURRENT_BINARY_DIR}/deps)
-    file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/deps)
-endif()
-
-if (NOT NIX_BUILD)
-    execute_process(
-        COMMAND ${CMAKE_COMMAND} ${CMAKE_CURRENT_SOURCE_DIR}/deps -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE} -DPROFILING=${PROFILING} -DDPDK_SOURCE=${DPDK_SOURCE}
-        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/deps
-    )
-
-    execute_process(
-        COMMAND ${CMAKE_COMMAND} --build . -j
-        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/deps
-    )
-endif()
 
 set(CMAKE_PREFIX_PATH ${CMAKE_PREFIX_PATH} ${CMAKE_CURRENT_BINARY_DIR}/deps/deps)
 
@@ -46,10 +27,6 @@ message($ENV{PKG_CONFIG_PATH})
 pkg_check_modules(DPDK REQUIRED IMPORTED_TARGET libdpdk)
 
 include(GNUInstallDirs)
-
-if (NOT NIX_BUILD)
-    install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/deps/cmake/dpdk/dpdk/lib/ DESTINATION ${CMAKE_INSTALL_LIBDIR})
-endif()
 
 configure_file(${CMAKE_CURRENT_LIST_DIR}/cmake/MTCPConfig.cmake.in MTCPConfig.cmake @ONLY)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/MTCPConfig.cmake"

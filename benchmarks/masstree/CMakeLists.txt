@@ -13,16 +13,11 @@ set(SANITIZER "" CACHE STRING "enable sanitizer (address, thread, or empty for n
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
 option(PROFILING "compile binary for profiling" OFF)
 option(TRACEPOINT "compile lttng tracepoint" OFF)
-option(NIX_BUILD "It's a nix build" OFF)
-option(IO_URING "It's a nix build" OFF)
+option(IO_URING "enable io_uring support" OFF)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-if (NOT NIX_BUILD)
-    add_subdirectory(socket_mux)
-else()
-    find_package(SocketMux REQUIRED)
-endif()
+find_package(SocketMux REQUIRED)
 
 find_package(evalsync CONFIG REQUIRED)
 

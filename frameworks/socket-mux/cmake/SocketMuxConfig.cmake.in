@@ -1,21 +1,18 @@
 include(CMakeFindDependencyMacro)
 
 set(TRACEPOINT @TRACEPOINT@)
-set(NIX_BUILD @NIX_BUILD@)
 set(BACKEND @BACKEND@)
 
-if (NIX_BUILD)
-    if (BACKEND STREQUAL "mtcp")
-        find_package(MTCP REQUIRED)
-    elseif (BACKEND STREQUAL "ix")
-        find_package(IX REQUIRED)
-    elseif (BACKEND STREQUAL "tas")
-        find_package(TAS REQUIRED)
-    endif()
-
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(DPDK REQUIRED IMPORTED_TARGET libdpdk)
+if (BACKEND STREQUAL "mtcp")
+    find_package(MTCP REQUIRED)
+elseif (BACKEND STREQUAL "ix")
+    find_package(IX REQUIRED)
+elseif (BACKEND STREQUAL "tas")
+    find_package(TAS REQUIRED)
 endif()
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(DPDK REQUIRED IMPORTED_TARGET libdpdk)
 
 if (TRACEPOINT)
     find_package(LTTngUST REQUIRED)

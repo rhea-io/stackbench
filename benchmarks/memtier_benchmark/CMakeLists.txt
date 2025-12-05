@@ -4,7 +4,6 @@ project(memtier_benchmark VERSION 2.1.4 LANGUAGES CXX C)
 # Options
 option(USE_TLS "Enable TLS/SSL support" ON)
 option(PROFILING "compile binary for profiling" OFF)
-option(NIX_BUILD "It's a nix build" OFF)
 
 # Set C++ standard
 set(CMAKE_CXX_STANDARD 11)
@@ -199,15 +198,3 @@ endif()
 # Installation
 install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION bin)
 install(FILES memtier_benchmark.1 DESTINATION share/man/man1)
-
-# Bash completion
-if(NOT NIX_BUILD)
-    # For non-Nix builds, try to find bash-completion
-    pkg_check_modules(BASH_COMPLETION bash-completion>=2.0)
-    if(BASH_COMPLETION_FOUND)
-        pkg_get_variable(BASH_COMPLETION_DIR bash-completion completionsdir)
-    else()
-        set(BASH_COMPLETION_DIR "${CMAKE_INSTALL_PREFIX}/share/bash-completion/completions")
-    endif()
-    install(FILES bash-completion/memtier_benchmark DESTINATION ${BASH_COMPLETION_DIR})
-endif()

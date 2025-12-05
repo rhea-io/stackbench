@@ -7,6 +7,7 @@ let
     , sanitizer ? ""
     , build_type ? "RelWithDebInfo"
     , compiler ? "gcc"
+    , local_dev ? false
     }:
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
@@ -53,7 +54,7 @@ let
       ];
 
       configurePhase = ''
-        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DNIX_BUILD=ON
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out
       '';
 
       buildPhase = ''
@@ -62,6 +63,9 @@ let
 
       installPhase = ''
         cmake --install build
+      '' + pkgs.lib.optionalString local_dev ''
+        mkdir -p $out/share/mtcp
+        cp -r build $out/share/mtcp/build
       '';
     };
 in
