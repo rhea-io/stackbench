@@ -30,7 +30,6 @@ int timestamp_enabled = 0;
 int bpf_loaded = 0;
 int portreuse_map = 0;
 int raw_syscall_enabled = 0;
-int lyco_enabled = 0;
 int dpdk_enabled = 0;
 
 int create_perfect_locality_map() {
@@ -134,7 +133,6 @@ int linux_init_global(int argc, char **argv) {
     {"enable-busy-polling", 0, NULL, 0},
     {"enable-timestamp-tracking", 0, NULL, 0},
     {"enable-raw-syscall", 0, NULL, 0},
-    {"enable-lyco", 0, NULL, 0},
     {"enable-dpdk", 0, NULL, 0},
 		{NULL, 0, NULL, 0}
 	};
@@ -167,10 +165,6 @@ int linux_init_global(int argc, char **argv) {
         raw_syscall_enabled = 1;
         break;
       case 4:
-        printf("enable lyco\n");
-        lyco_enabled = 1;
-        break;
-      case 5:
         printf("enable dpdk\n");
         dpdk_enabled = 1;
         break;
@@ -230,27 +224,7 @@ int mux_thread_init(BACKEND_THREAD_INITIALIZER *initializer) {
 }
 
 int mux_listen_epoll_postprocess(int listenfd, int epollfd, BACKEND_THREAD_INITIALIZER* initializer) {
-    int ret = 0;
-    if (lyco_enabled) {
-      int ifindex = if_nametoindex("data0");
-      struct lyco_bind_request lyco = {
-        .ifindex = ifindex,
-        .rx_queue = initializer->index,
-        .tx_queue = initializer->index
-      };
-      ret = mux_setsockopt(listenfd, SOL_SOCKET, SO_LYCO_BIND, &lyco, sizeof(lyco));
-      if (ret < 0) {
-        fprintf(stderr, "fail to bind lyco socket, ret: %d, errno: %d\n", ret, errno);
-        return ret;
-      }
-
-      ret = ioctl(epollfd, FIOLYCO, &listenfd);
-      if (ret < 0) {
-        fprintf(stderr, "fail to enable lyco on epollfd, ret: %d, errno: %d\n", ret, errno);
-        return ret;
-      }
-    }
-    return ret;
+    return 0;
 }
 
 int mux_listen_postprocess(int sockfd) {
