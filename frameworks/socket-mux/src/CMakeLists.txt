@@ -1,5 +1,6 @@
 add_library(socket_mux
     ix.c
+    io_uring.c
     linux.c
     lyco.c
     mtcp.c
@@ -69,6 +70,7 @@ target_include_directories(socket_mux PUBLIC
 if (BACKEND STREQUAL "mtcp")
     target_compile_definitions(socket_mux PUBLIC
         USE_MTCP
+        SOCKET_MUX_USE_NOTIFICATION
     )
     target_link_libraries(socket_mux PUBLIC
         mtcp
@@ -81,6 +83,7 @@ if (BACKEND STREQUAL "mtcp")
 elseif (BACKEND STREQUAL "ix")
     target_compile_definitions(socket_mux PUBLIC
         USE_IX
+        SOCKET_MUX_USE_NOTIFICATION
     )
     target_link_libraries(socket_mux PUBLIC
         ix_socket
@@ -88,6 +91,7 @@ elseif (BACKEND STREQUAL "ix")
 elseif (BACKEND STREQUAL "tas")
     target_compile_definitions(socket_mux PUBLIC
         USE_TAS
+        SOCKET_MUX_USE_NOTIFICATION
     )
     target_link_libraries(socket_mux PUBLIC
         tas_sockets
@@ -95,14 +99,36 @@ elseif (BACKEND STREQUAL "tas")
 elseif (BACKEND STREQUAL "linux")
     target_compile_definitions(socket_mux PUBLIC
         USE_LINUX
+        SOCKET_MUX_USE_NOTIFICATION
     )
 elseif (BACKEND STREQUAL "lyco")
     target_compile_definitions(socket_mux PUBLIC
         USE_LYCO
+        SOCKET_MUX_USE_NOTIFICATION
+    )
+elseif (BACKEND STREQUAL "io_uring")
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(URING REQUIRED liburing)
+
+    target_compile_definitions(socket_mux PUBLIC
+        USE_IO_URING
+        SOCKET_MUX_USE_COMPLETION
+    )
+
+    target_link_libraries(socket_mux PUBLIC
+        ${URING_LINK_LIBRARIES}
+    )
+
+    target_link_directories(socket_mux PUBLIC
+        ${URING_LIBRARY_DIRS}
+    )
+
+    target_include_directories(socket_mux PUBLIC
+        ${URING_INCLUDE_DIRS}
     )
 endif()
 
-set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h")
+set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/io_uring.h")
 
 install(TARGETS socket_mux
     EXPORT SocketMuxTargets

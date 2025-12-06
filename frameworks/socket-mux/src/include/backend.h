@@ -8,4 +8,6 @@
 #include "linux.h"
 #elif defined (USE_LYCO)
 #include "lyco.h"
+#elif defined (USE_IO_URING)
+#include "io_uring.h"
 #endif

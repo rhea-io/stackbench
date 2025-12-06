@@ -12,11 +12,11 @@ extern "C" {
 #include "backend.h"
 
 #include <poll.h>
+#include <stdint.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
 #include <sched.h>
-
 
 extern int backend_argc;
 extern char** backend_argv;
@@ -29,7 +29,8 @@ enum MUX_BACKEND {
     MUX_BACKEND_IX,
     MUX_BACKEND_MTCP,
     MUX_BACKEND_TAS,
-    MUX_BACKEND_LYCO
+    MUX_BACKEND_LYCO,
+    MUX_BACKEND_IO_URING
 };
 
 struct mux_initializer {
@@ -40,6 +41,10 @@ struct mux_initializer {
 
 int construct_argv(struct mux_initializer* initializer);
 
+/* ============================================================
+ * Lifecycle and configuration
+ * ============================================================ */
+
 void pin_control_thread();
 int mux_init(struct mux_initializer* initializer);
 int mux_fini(void);
@@ -49,13 +54,16 @@ int mux_listen_epoll_postprocess(int listenfd, int epollfd, BACKEND_THREAD_INITI
 int mux_epoll_timeout(int timeout);
 int mux_sync(void);
 
+/* ============================================================
+ * Socket operations
+ * ============================================================ */
+
 int mux_socket(int domain, int type, int protocol);
 int mux_close(int sockfd);
 int mux_shutdown(int sockfd, int how);
 int mux_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 int mux_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 int mux_listen(int sockfd, int backlog);
-
 int mux_accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
 
 int mux_fcntl(int sockfd, int cmd, ...);
@@ -66,7 +74,22 @@ int mux_getsockname(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
 int mux_remote_getsockname(int core, int sockfd, struct sockaddr *addr, socklen_t *addrlen);
 int mux_getpeername(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
 
+int mux_getcpu_index(void);
+int mux_getcpu(void);
+int mux_setport_affinity(int cpu, int port);
+
+/* ============================================================
+ * Notification-based API (reactor pattern)
+ *
+ * Backends: linux, lyco, ix, mtcp, tas
+ * ============================================================ */
+
+int mux_epoll_create(int size);
+int mux_epoll_create1(int flags);
+int mux_epoll_ctl(int epfd, int op, int fd, EPOLL_EVENT_TYPE *event);
+int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeout);
 int mux_socket_process_error(int fd);
+
 ssize_t mux_read(int fd, void *buf, size_t count);
 ssize_t mux_recv(int sockfd, void *buf, size_t len, int flags);
 ssize_t mux_readv(int fd, const struct iovec *iov, int iovcnt);
@@ -78,14 +101,65 @@ ssize_t mux_send(int sockfd, const void *buf, size_t len, int flags);
 ssize_t mux_sendto(int sockfd, const void *buf, size_t len, int flags, const struct sockaddr *dest_addr, socklen_t addrlen);
 ssize_t mux_sendmsg(int sockfd, const struct msghdr *msg, int flags);
 
-int mux_epoll_create(int size);
-int mux_epoll_create1(int flags);
-int mux_epoll_ctl(int epfd, int op, int fd, EPOLL_EVENT_TYPE *event);
-int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeout);
+/* ============================================================
+ * Completion-based API (proactor pattern)
+ *
+ * Backends: io_uring
+ *
+ * Usage:
+ *   1. Create ring: mux_ring_create()
+ *   2. Register fds: mux_ring_register_files() (optional)
+ *   3. Submit ops: mux_submit_recv/send/accept()
+ *   4. Flush: mux_ring_submit()
+ *   5. Poll: mux_ring_poll() or mux_ring_wait()
+ *   6. Advance: mux_ring_cq_advance()
+ * ============================================================ */
 
-int mux_getcpu_index(void);
-int mux_getcpu(void);
-int mux_setport_affinity(int cpu, int port);
+struct mux_ring;
+
+struct mux_cqe {
+    void *user_data;
+    int32_t res;
+    uint32_t flags;
+};
+
+enum mux_op {
+    MUX_OP_NOP = 0,
+    MUX_OP_RECV = 1,
+    MUX_OP_SEND = 2,
+    MUX_OP_ACCEPT = 3,
+    MUX_OP_CONNECT = 4,
+    MUX_OP_CLOSE = 5,
+};
+
+enum mux_ring_flags {
+    MUX_RING_DEFAULT         = 0,
+    MUX_RING_SINGLE_THREAD   = (1 << 0),
+    MUX_RING_LOW_LATENCY     = (1 << 1),
+    MUX_RING_HIGH_THROUGHPUT = (1 << 2),
+};
+
+struct mux_ring *mux_ring_create(unsigned entries, unsigned flags);
+void mux_ring_destroy(struct mux_ring *ring);
+
+int mux_ring_register_files(struct mux_ring *ring, unsigned nr_files);
+int mux_ring_update_file(struct mux_ring *ring, unsigned index, int fd);
+
+int mux_submit_recv(struct mux_ring *ring, int fd, void *buf, size_t len,
+                    int flags, void *user_data, int fixed_file);
+int mux_submit_send(struct mux_ring *ring, int fd, const void *buf, size_t len,
+                    int flags, void *user_data, int fixed_file);
+int mux_submit_accept(struct mux_ring *ring, int fd,
+                      struct sockaddr *addr, socklen_t *addrlen,
+                      int flags, void *user_data);
+int mux_ring_submit(struct mux_ring *ring);
+
+int mux_ring_poll(struct mux_ring *ring, struct mux_cqe *cqes, unsigned max_cqes);
+int mux_ring_wait(struct mux_ring *ring, struct mux_cqe *cqes, unsigned max_cqes);
+void mux_ring_cq_advance(struct mux_ring *ring, unsigned n);
+
+unsigned mux_ring_sq_pending(struct mux_ring *ring);
+unsigned mux_ring_cq_ready(struct mux_ring *ring);
 
 #ifdef __cplusplus
 }
