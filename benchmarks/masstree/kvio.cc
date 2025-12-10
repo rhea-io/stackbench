@@ -35,8 +35,8 @@
 #endif
 
 // API to allocate a new kvout.
-#if defined(USE_LIBURING) && defined(USE_LINUX)
-kvout* new_kvout(int fd, int buflen, struct io_uring* ring, int ring_offset)
+#if defined(USE_IO_URING)
+kvout* new_kvout(int fd, int buflen, struct mux_ring* ring, int ring_offset)
 #else
 kvout* new_kvout(int fd, int buflen)
 #endif
@@ -46,11 +46,11 @@ kvout* new_kvout(int fd, int buflen)
     memset(kv, 0, sizeof(*kv));
     kv->capacity = buflen;
     kv->buf = (char*) malloc(kv->capacity);
-#if defined(USE_LIBURING) && defined(USE_LINUX)
+#if defined(USE_IO_URING)
     kv->ring = ring;
     kv->ring_offset = ring_offset;
     kv->state = FLOW_URING_STATE::FLOW_URING_STATE_NONE;
-    kv->opc = IORING_OP_SEND;
+    kv->opc = MUX_OP_SEND;
     kv->sent = 0;
 #endif
     assert(kv->buf);
@@ -89,7 +89,7 @@ void free_kvout(kvout* kv) {
 int kvflush(kvout* kv) {
     assert(kv->fd >= 0);
 
-#if defined(USE_LIBURING) && defined(USE_LINUX)
+#if defined(USE_IO_URING)
     if (kv->n == 0) {
         return 0;
     }
@@ -99,12 +99,8 @@ int kvflush(kvout* kv) {
         kv->state = FLOW_URING_STATE::FLOW_URING_STATE_PENDING;
         return 0;
     }
-    struct io_uring_sqe* sqe = io_uring_get_sqe(kv->ring);
     // printf("[tid %d] [fd %d] issue send, sent: %d, len: %d, n: %d\n", gettid(), kv->fd, kv->sent, kv->n - kv->sent, kv->n);
-    io_uring_prep_send(sqe, kv->ring_offset, kv->buf + kv->sent, kv->n - kv->sent, 0);
-    sqe->flags |= IOSQE_FIXED_FILE;
-
-    io_uring_sqe_set_data(sqe, &kv->opc);
+    mux_submit_send(kv->ring, kv->ring_offset, kv->buf + kv->sent, kv->n - kv->sent, 0, &kv->opc, 1);
     kv->state = FLOW_URING_STATE::FLOW_URING_STATE_SUBMIT;
     return 0;
 #else

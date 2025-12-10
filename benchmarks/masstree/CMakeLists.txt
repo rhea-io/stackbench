@@ -13,7 +13,6 @@ set(SANITIZER "" CACHE STRING "enable sanitizer (address, thread, or empty for n
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
 option(PROFILING "compile binary for profiling" OFF)
 option(TRACEPOINT "compile lttng tracepoint" OFF)
-option(IO_URING "enable io_uring support" OFF)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -69,16 +68,6 @@ add_executable(mtd
     kvio.cc
     masstree_tp.cc
 )
-
-if (IO_URING)
-    target_link_libraries(mtd PRIVATE
-        uring
-    )
-
-    target_compile_definitions(mtd PRIVATE
-        USE_LIBURING
-    )
-endif()
 
 if (TRACEPOINT)
     find_package(LTTngUST REQUIRED)

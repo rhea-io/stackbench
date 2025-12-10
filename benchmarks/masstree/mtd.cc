@@ -65,8 +65,8 @@
 #include "msgpack.hh"
 #include "masstree_tp.h"
 
-#if defined(USE_LIBURING) && defined(USE_LINUX)
-#include <liburing.h>
+#if defined(USE_IO_URING)
+// io_uring support via socket-mux abstraction layer
 #endif
 
 #include <algorithm>
@@ -84,7 +84,7 @@ static inline constexpr T* owner_of( M *ptr, const M T::*member ) {
     return reinterpret_cast< T* >( reinterpret_cast< intptr_t >( ptr ) - offset_of( member ) );
 }
 
-#if defined(USE_LIBURING) && defined(USE_LINUX)
+#if defined(USE_IO_URING)
     constexpr int RING_SIZE = 1024;
 #endif
 
@@ -506,17 +506,17 @@ static inline char* utils_datetime(char* full, size_t len)
 
 struct conn {
     int fd;
-#if defined(USE_LIBURING) && defined(USE_LINUX)
-    struct io_uring *ring;
+#if defined(USE_IO_URING)
+    struct mux_ring *ring;
     int ring_offset;
     int opc;
     FLOW_URING_STATE state;
 #endif
     enum { inbufsz = 20 * 1024, inbufrefill = 16 * 1024 };
 
-#if defined(USE_LIBURING) && defined(USE_LINUX)
-    conn(int s, struct io_uring *ring, int offset)
-        : fd(s), ring(ring), ring_offset(offset), inbuf_(new char[inbufsz]), opc(IORING_OP_RECV),
+#if defined(USE_IO_URING)
+    conn(int s, struct mux_ring *ring, int offset)
+        : fd(s), ring(ring), ring_offset(offset), inbuf_(new char[inbufsz]), opc(MUX_OP_RECV),
           state(FLOW_URING_STATE::FLOW_URING_STATE_NONE),
           inbufpos_(0), inbuflen_(0), kvout(new_kvout(s, 20 * 1024, ring, ring_offset)),
           inbuftotal_(0), handshake_done(false) {
@@ -593,8 +593,8 @@ struct conn {
         handshake_done = true;
     }
 
-#if defined(USE_LIBURING) && defined(USE_LINUX)
-    void handle_recv(struct io_uring_cqe* cqe);
+#if defined(USE_IO_URING)
+    void handle_recv(struct mux_cqe* cqe);
     void issue_recv();
 #endif
 
@@ -616,7 +616,7 @@ struct conn {
 void conn::hard_check(int tryhard) {
     masstree_precondition(inbufpos_ == inbuflen_);
 
-#if defined(USE_LIBURING) && defined(USE_LINUX)
+#if defined(USE_IO_URING)
     if (this->state != FLOW_URING_STATE_NONE)
         return;
 #endif
@@ -653,7 +653,7 @@ void conn::hard_check(int tryhard) {
         inbuflen_ += r;
 }
 
-#if defined(USE_LIBURING) && defined(USE_LINUX)
+#if defined(USE_IO_URING)
 void conn::issue_recv() {
     if (this->state == FLOW_URING_STATE_SUBMIT || this->state == FLOW_URING_STATE_PENDING) {
         this->state = FLOW_URING_STATE_PENDING;
@@ -671,14 +671,11 @@ void conn::issue_recv() {
     }
 
     // printf("[tid %d] [fd %d] issue recv, pos: %d, len: %d\n", gettid(), this->fd, inbufpos_, inbuflen_);
-    struct io_uring_sqe* sqe = io_uring_get_sqe(ring);
-    io_uring_prep_recv(sqe, ring_offset, inbuf_ + inbuflen_, inbufsz - inbuflen_, 0);
-    sqe->flags |= IOSQE_FIXED_FILE;
-    io_uring_sqe_set_data(sqe, &this->opc);
+    mux_submit_recv(ring, ring_offset, inbuf_ + inbuflen_, inbufsz - inbuflen_, 0, &this->opc, 1);
     this->state = FLOW_URING_STATE_SUBMIT;
 }
 
-void conn::handle_recv(struct io_uring_cqe* cqe) {
+void conn::handle_recv(struct mux_cqe* cqe) {
     if (cqe->res < 0) {
         printf("[fd %d] recv error!\n", fd);
         return;
@@ -1285,6 +1282,11 @@ void* tcp_threadfunc(void* x) {
         ti->index()
     };
     mux_thread_init(&thread_initializer);
+#elif defined (USE_IO_URING)
+    BACKEND_THREAD_INITIALIZER thread_initializer = {
+        ti->index()
+    };
+    mux_thread_init(&thread_initializer);
 #endif
 
     int listen_fd = mux_socket(AF_INET, SOCK_STREAM, 0);
@@ -1332,14 +1334,13 @@ void* tcp_threadfunc(void* x) {
     std::deque<conn*> ready;
     query<row_type> q;
 
-#if defined(USE_LIBURING) && defined(USE_LINUX)
-    struct io_uring ring = {};
-    struct io_uring_cqe **cqes = (struct io_uring_cqe **) calloc(RING_SIZE, sizeof(struct io_uring_cqe*));
-    err = io_uring_queue_init(RING_SIZE, &ring, IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_DEFER_TASKRUN);
+#if defined(USE_IO_URING)
+    struct mux_ring *ring = mux_ring_create(RING_SIZE, MUX_RING_SINGLE_THREAD | MUX_RING_LOW_LATENCY);
+    struct mux_cqe *cqes = (struct mux_cqe *) calloc(RING_SIZE, sizeof(struct mux_cqe));
 
-    if (err < 0)
-        printf("io_uring_queue_init failed due to %d\n", err);
-    io_uring_register_files_sparse(&ring, 8192);
+    if (!ring)
+        printf("mux_ring_create failed\n");
+    mux_ring_register_files(ring, 8192);
     int num_files = 0;
 #endif
 
@@ -1358,7 +1359,7 @@ void* tcp_threadfunc(void* x) {
                 if (c == (conn *) 1) {
                     ready.push_back(c);
                 } else {
-#if defined(USE_LIBURING) && defined(USE_LINUX)
+#if defined(USE_IO_URING)
                     c->issue_recv();
 #else
                     ready.push_back(c);
@@ -1366,9 +1367,9 @@ void* tcp_threadfunc(void* x) {
                 }
             }
 
-#if defined(USE_LIBURING) && defined(USE_LINUX)
-        int submitted = io_uring_submit(&ring);
-        int completed = io_uring_peek_batch_cqe(&ring, cqes, RING_SIZE);
+#if defined(USE_IO_URING)
+        int submitted = mux_ring_submit(ring);
+        int completed = mux_ring_poll(ring, cqes, RING_SIZE);
 
 #if defined (TRACEPOINT_ENABLED)
         if (lttng_ust_tracepoint_enabled(masstree, io_uring) && (submitted != 0 || completed != 0)) {
@@ -1379,21 +1380,21 @@ void* tcp_threadfunc(void* x) {
         // if (submitted != 0 || completed != 0)
         //     printf("submitted: %d, completed: %d\n", submitted, completed);
         for (int i = 0; i < completed; i++) {
-            int* opc = (int*)cqes[i]->user_data;
+            int* opc = (int*)cqes[i].user_data;
 
-            if (*opc == IORING_OP_SEND) {
+            if (*opc == MUX_OP_SEND) {
                 struct kvout *out = owner_of<struct kvout, int>(opc, &kvout::opc);
-                if (cqes[i]->res >= 0) {
-                    out->sent += cqes[i]->res;
-                    if (out->sent == out->n) {
+                if (cqes[i].res >= 0) {
+                    out->sent += cqes[i].res;
+                    if (out->sent == (int)out->n) {
                         if (out->state == FLOW_URING_STATE_PENDING) {
                             printf("[fd %d] got buggy pending state because there is not more to send\n", out->fd);
                         }
                         out->sent = out->n = 0;
                     }
-                    // printf("[tid %d] [fd %d] send done: %d, offset: %d, n: %d\n", gettid(), out->fd, cqes[i]->res, out->sent, out->n);
+                    // printf("[tid %d] [fd %d] send done: %d, offset: %d, n: %d\n", gettid(), out->fd, cqes[i].res, out->sent, out->n);
                 } else {
-                    printf("[fd %d] send error %d\n", out->fd, cqes[i]->res);
+                    printf("[fd %d] send error %d\n", out->fd, cqes[i].res);
                 }
                 if (out->state == FLOW_URING_STATE::FLOW_URING_STATE_SUBMIT) {
                     out->state = FLOW_URING_STATE::FLOW_URING_STATE_NONE;
@@ -1401,15 +1402,15 @@ void* tcp_threadfunc(void* x) {
                     out->state = FLOW_URING_STATE::FLOW_URING_STATE_NONE;
                     kvflush(out);
                 }
-            } else if (*opc == IORING_OP_RECV) {
+            } else if (*opc == MUX_OP_RECV) {
                 struct conn *conn = owner_of<struct conn, int>(opc, &conn::opc);
-                // printf("[fd %d] recv %d\n", conn->fd, cqes[i]->res);
-                conn->handle_recv(cqes[i]);
-                if (cqes[i]->res > 0)
+                // printf("[fd %d] recv %d\n", conn->fd, cqes[i].res);
+                conn->handle_recv(&cqes[i]);
+                if (cqes[i].res > 0)
                     ready.push_back(conn);
             }
-            io_uring_cqe_seen(&ring, cqes[i]);
         }
+        mux_ring_cq_advance(ring, completed);
 #endif
 
         while (!ready.empty()) {
@@ -1440,14 +1441,14 @@ void* tcp_threadfunc(void* x) {
                     perror("fcntl");
                 }
 
-#if defined(USE_LIBURING) && defined(USE_LINUX)
-                int ret = io_uring_register_files_update(&ring, num_files, &new_fd, 1);
-                if (ret != 1) {
-                    printf("io_uring_register_files_update failed\n");
+#if defined(USE_IO_URING)
+                int ret = mux_ring_update_file(ring, num_files, new_fd);
+                if (ret != 0) {
+                    printf("mux_ring_update_file failed\n");
                 }
                 num_files += 1;
 
-                struct conn *c = new conn(new_fd, &ring, num_files - 1);
+                struct conn *c = new conn(new_fd, ring, num_files - 1);
 #else
                 struct conn *c = new conn(new_fd);
 #endif
@@ -1526,9 +1527,9 @@ void* tcp_threadfunc(void* x) {
             }
         }
 
-#if defined(USE_LIBURING) && defined(USE_LINUX)
-        submitted = io_uring_submit(&ring);
-        completed = io_uring_peek_batch_cqe(&ring, cqes, RING_SIZE);
+#if defined(USE_IO_URING)
+        submitted = mux_ring_submit(ring);
+        completed = mux_ring_poll(ring, cqes, RING_SIZE);
         // if (submitted != 0 || completed != 0)
         //     printf("submitted: %d, completed: %d\n", submitted, completed);
 #if defined (TRACEPOINT_ENABLED)
@@ -1537,21 +1538,21 @@ void* tcp_threadfunc(void* x) {
         }
 #endif
         for (int i = 0; i < completed; i++) {
-            int* opc = (int*)cqes[i]->user_data;
+            int* opc = (int*)cqes[i].user_data;
 
-            if (*opc == IORING_OP_SEND) {
+            if (*opc == MUX_OP_SEND) {
                 struct kvout *out = owner_of<struct kvout, int>(opc, &kvout::opc);
-                if (cqes[i]->res >= 0) {
-                    out->sent += cqes[i]->res;
-                    if (out->sent == out->n) {
+                if (cqes[i].res >= 0) {
+                    out->sent += cqes[i].res;
+                    if (out->sent == (int)out->n) {
                         if (out->state == FLOW_URING_STATE_PENDING) {
                             printf("[fd %d] got buggy pending state because there is not more to send\n", out->fd);
                         }
                         out->sent = out->n = 0;
                     }
-                    // printf("[tid %d] [fd %d] send done: %d, offset: %d, n: %d\n", gettid(), out->fd, cqes[i]->res, out->sent, out->n);
+                    // printf("[tid %d] [fd %d] send done: %d, offset: %d, n: %d\n", gettid(), out->fd, cqes[i].res, out->sent, out->n);
                 } else {
-                    printf("[fd %d] send error %d\n", out->fd, cqes[i]->res);
+                    printf("[fd %d] send error %d\n", out->fd, cqes[i].res);
                 }
                 if (out->state == FLOW_URING_STATE::FLOW_URING_STATE_SUBMIT) {
                     out->state = FLOW_URING_STATE::FLOW_URING_STATE_NONE;
@@ -1559,15 +1560,15 @@ void* tcp_threadfunc(void* x) {
                     out->state = FLOW_URING_STATE::FLOW_URING_STATE_NONE;
                     kvflush(out);
                 }
-            } else if (*opc == IORING_OP_RECV) {
+            } else if (*opc == MUX_OP_RECV) {
                 struct conn *conn = owner_of<struct conn, int>(opc, &conn::opc);
-                // printf("[fd %d] recv %d\n", conn->fd, cqes[i]->res);
-                conn->handle_recv(cqes[i]);
-                if (cqes[i]->res > 0)
+                // printf("[fd %d] recv %d\n", conn->fd, cqes[i].res);
+                conn->handle_recv(&cqes[i]);
+                if (cqes[i].res > 0)
                     ready.push_back(conn);
             }
-            io_uring_cqe_seen(&ring, cqes[i]);
         }
+        mux_ring_cq_advance(ring, completed);
 #endif
     }
 

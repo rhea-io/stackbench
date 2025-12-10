@@ -21,8 +21,8 @@
 #include "string.hh"
 #include "str.hh"
 
-#if defined(USE_LIBURING) && defined(USE_LINUX)
-#include <liburing.h>
+#if defined(USE_IO_URING)
+#include <socket_mux.h>
 
 enum FLOW_URING_STATE {
     FLOW_URING_STATE_NONE,
@@ -37,8 +37,8 @@ struct kvout {
     unsigned capacity; // allocated size of buf
     unsigned n;   // # of chars we've written to buf
 
-#if defined(USE_LIBURING) && defined(USE_LINUX)
-    struct io_uring* ring;
+#if defined(USE_IO_URING)
+    struct mux_ring* ring;
     int ring_offset;
     FLOW_URING_STATE state;
     int opc;
@@ -52,8 +52,8 @@ struct kvout {
     void grow(unsigned want);
 };
 
-#if defined(USE_LIBURING) && defined(USE_LINUX)
-kvout* new_kvout(int fd, int buflen, struct io_uring* ring = NULL, int ring_offset = 0);
+#if defined(USE_IO_URING)
+kvout* new_kvout(int fd, int buflen, struct mux_ring* ring = NULL, int ring_offset = 0);
 #else
 kvout* new_kvout(int fd, int buflen);
 #endif
