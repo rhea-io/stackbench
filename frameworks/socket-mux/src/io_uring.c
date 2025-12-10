@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <getopt.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -20,10 +21,44 @@ struct mux_ring {
     struct io_uring ring;
 };
 
+int lyco_enabled = 0;
+
+int io_uring_init_global(int argc, char **argv) {
+    char c;
+    int option_index = 0;
+
+    static struct option long_options[] = {
+        {"enable-lyco", 0, NULL, 0},
+        {NULL, 0, NULL, 0}
+    };
+    static const char *optstring = "";
+
+    optind = 0;
+    while (1) {
+        c = getopt_long(argc, argv, optstring, long_options, &option_index);
+        if (c == -1)
+            break;
+        if (c != 0) {
+            perror("unrecognized argument");
+        }
+        switch (option_index) {
+            case 0:
+                printf("enable lyco\n");
+                lyco_enabled = 1;
+                break;
+            default:
+                perror("unrecognized argument");
+        }
+    }
+
+    return 0;
+}
+
 int mux_init(struct mux_initializer *initializer) {
     printf("use io_uring backend\n");
     mux_backend = MUX_BACKEND_IO_URING;
-    return 0;
+    construct_argv(initializer);
+    return io_uring_init_global(backend_argc, backend_argv);
 }
 
 int mux_fini(void) {
@@ -39,7 +74,27 @@ int mux_listen_postprocess(int sockfd) {
 }
 
 int mux_listen_epoll_postprocess(int listenfd, int epollfd, BACKEND_THREAD_INITIALIZER *initializer) {
-    return 0;
+    int ret = 0;
+    if (lyco_enabled) {
+        int ifindex = if_nametoindex("data0");
+        struct lyco_bind_request lyco = {
+            .ifindex = ifindex,
+            .rx_queue = initializer->index,
+            .tx_queue = initializer->index
+        };
+        ret = mux_setsockopt(listenfd, SOL_SOCKET, SO_LYCO_BIND, &lyco, sizeof(lyco));
+        if (ret < 0) {
+            fprintf(stderr, "fail to bind lyco socket, ret: %d, errno: %d\n", ret, errno);
+            return ret;
+        }
+
+        ret = ioctl(epollfd, FIOLYCO, &listenfd);
+        if (ret < 0) {
+            fprintf(stderr, "fail to enable lyco on epollfd, ret: %d, errno: %d\n", ret, errno);
+            return ret;
+        }
+    }
+    return ret;
 }
 
 int mux_epoll_timeout(int timeout) {
