@@ -1220,12 +1220,20 @@ class tcpfds {
 
 void prepare_thread(threadinfo *ti) {
 #if __linux__
-#if defined (USE_LINUX) || defined (USE_TAS)
+#if defined (USE_LINUX) || defined (USE_TAS) || defined (USE_IO_URING)
     if (pinthreads) {
         cpu_set_t cs;
         CPU_ZERO(&cs);
         CPU_SET(cores[ti->index()], &cs);
         always_assert(sched_setaffinity(0, sizeof(cs), &cs) == 0);
+
+        // Wait for the thread to actually migrate to the target CPU
+        // sched_setaffinity is asynchronous, so we must verify migration completed
+        int target_cpu = cores[ti->index()];
+        while (sched_getcpu() != target_cpu) {
+            // Yield to allow scheduler to migrate us
+            sched_yield();
+        }
     }
 #endif
 #else
