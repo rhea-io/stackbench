@@ -681,6 +681,7 @@ int mux_epoll_create(int size) {
   LIKWID_SWITCH_TO_STACK_REGION;
   int rc = epoll_create(size);
   LIKWID_EXIT_FROM_STACK_REGION;
+  return rc;
 }
 
 int mux_epoll_create1(int flags) {

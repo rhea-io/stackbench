@@ -12,6 +12,10 @@
 #include <sys/socket.h>
 #include <sys/epoll.h>
 #include <netinet/in.h>
+#include <syscall.h>
+#include <sched.h>
+#include <linux/bpf.h>
+#include <linux/filter.h>
 
 #include <liburing.h>
 
@@ -21,13 +25,88 @@ struct mux_ring {
     struct io_uring ring;
 };
 
+int perfect_locality_enabled = 0;
+int busy_polling_enabled = 0;
+int bpf_loaded = 0;
+int portreuse_map = 0;
 int lyco_enabled = 0;
+
+int create_perfect_locality_map() {
+    union bpf_attr map_create_attr;
+    memset(&map_create_attr, 0, sizeof(map_create_attr));
+    map_create_attr.map_type = BPF_MAP_TYPE_REUSEPORT_SOCKARRAY;
+    map_create_attr.key_size = sizeof(__u32);
+    map_create_attr.value_size = sizeof(__u64);
+    map_create_attr.max_entries = 128;
+    portreuse_map = syscall(__NR_bpf, BPF_MAP_CREATE, &map_create_attr,
+                            sizeof(map_create_attr));
+    if (portreuse_map < 0) {
+        fprintf(stderr, "fail to create a REUSEPORT_SOCKARRAY: %d\n", portreuse_map);
+    }
+    printf("set up reuse port sockarray %d\n", portreuse_map);
+    return 0;
+}
+
+int insert_locality_bpf_program(int sockfd) {
+    static char bpf_log_buf[65536];
+    static const char bpf_license[] = "";
+    struct bpf_insn prog[] = {
+        {BPF_ALU64 | BPF_MOV | BPF_X, BPF_REG_6, BPF_REG_1, 0, 0},
+        {BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_get_smp_processor_id},
+        {BPF_ALU64 | BPF_MOV | BPF_X, BPF_REG_1, BPF_REG_6, 0, 0},
+        {BPF_ALU64 | BPF_MOV | BPF_K, BPF_REG_4, 0, 0, 0},
+        {BPF_MEM | BPF_W | BPF_STX, BPF_REG_10, BPF_REG_0, -4, 0},
+        {BPF_ALU64 | BPF_MOV | BPF_X, BPF_REG_3, BPF_REG_10, 0, 0},
+        {BPF_ALU64 | BPF_ADD | BPF_K, BPF_REG_3, 0, 0, -4},
+        {BPF_LD | BPF_DW | BPF_IMM, BPF_REG_2, BPF_PSEUDO_MAP_FD, 0,
+         portreuse_map},
+        {0, 0, 0, 0, 0},
+        {BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_sk_select_reuseport},
+        {BPF_JMP | BPF_JEQ | BPF_K, BPF_REG_0, 0, 2, 0},
+        {BPF_ALU64 | BPF_MOV | BPF_K, BPF_REG_0, 0, 0, 0},
+        {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+        {BPF_ALU64 | BPF_MOV | BPF_K, BPF_REG_0, 0, 0, 1},
+        {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+    };
+
+    size_t prog_size = sizeof(prog) / sizeof(prog[0]);
+    union bpf_attr attr;
+    int bpf_fd;
+
+    memset(&attr, 0, sizeof(attr));
+    attr.prog_type = BPF_PROG_TYPE_SK_REUSEPORT;
+    attr.insn_cnt = prog_size;
+    attr.insns = (unsigned long)prog;
+    attr.license = (unsigned long)&bpf_license;
+    attr.log_buf = (unsigned long)&bpf_log_buf;
+    attr.log_size = sizeof(bpf_log_buf);
+    attr.log_level = 1;
+
+    bpf_fd = syscall(__NR_bpf, BPF_PROG_LOAD, &attr, sizeof(attr));
+    if (bpf_fd < 0)
+        printf("syscall BPF_PROG_LOAD failed with errno %d, %s\n", errno, bpf_log_buf);
+
+    if (setsockopt(sockfd, SOL_SOCKET, SO_ATTACH_REUSEPORT_EBPF, &bpf_fd,
+                   sizeof(bpf_fd)) == -1)
+        fprintf(stderr, "SO_ATTACH_REUSEPORT_EBPF on %d failed with errno %d\n", sockfd, errno);
+
+    close(bpf_fd);
+
+    return 0;
+}
+
+int io_uring_init_perfect_locality() {
+    create_perfect_locality_map();
+    return 0;
+}
 
 int io_uring_init_global(int argc, char **argv) {
     char c;
     int option_index = 0;
 
     static struct option long_options[] = {
+        {"enable-perfect-locality", 0, NULL, 0},
+        {"enable-busy-polling", 0, NULL, 0},
         {"enable-lyco", 0, NULL, 0},
         {NULL, 0, NULL, 0}
     };
@@ -43,6 +122,15 @@ int io_uring_init_global(int argc, char **argv) {
         }
         switch (option_index) {
             case 0:
+                printf("enable eBPF-based perfect locality\n");
+                perfect_locality_enabled = 1;
+                io_uring_init_perfect_locality();
+                break;
+            case 1:
+                printf("enable epoll busy polling\n");
+                busy_polling_enabled = 1;
+                break;
+            case 2:
                 printf("enable lyco\n");
                 lyco_enabled = 1;
                 break;
@@ -70,6 +158,33 @@ int mux_thread_init(BACKEND_THREAD_INITIALIZER *initializer) {
 }
 
 int mux_listen_postprocess(int sockfd) {
+    if (perfect_locality_enabled) {
+        // Only the first socket in the SO_REUSEPORT group needs the BPF program
+        // The program is shared across all sockets in the group
+        if (!bpf_loaded) {
+            insert_locality_bpf_program(sockfd);
+            bpf_loaded = 1;
+        }
+
+        __u32 current_cpu = sched_getcpu();
+        __u64 socket = sockfd;
+
+        fprintf(stderr, "[thread %d] assign cpu %u to socket %llu\n", gettid(), current_cpu,
+                socket);
+
+        union bpf_attr attr;
+        memset(&attr, 0, sizeof(attr));
+
+        attr.map_fd = portreuse_map;
+        attr.key = (__u64)(&current_cpu);
+        attr.value = (__u64)(&socket);
+        attr.flags = BPF_ANY;
+        int ret = syscall(__NR_bpf, BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr));
+        if (ret < 0) {
+            fprintf(stderr, "fail to update the SOCKARRAY map %d: ret: %d, errno: %d\n", portreuse_map, ret, errno);
+            return ret;
+        }
+    }
     return 0;
 }
 
@@ -98,7 +213,11 @@ int mux_listen_epoll_postprocess(int listenfd, int epollfd, BACKEND_THREAD_INITI
 }
 
 int mux_epoll_timeout(int timeout) {
-    return timeout;
+    if (busy_polling_enabled) {
+        return 0;
+    } else {
+        return timeout;
+    }
 }
 
 int mux_sync(void) {
@@ -147,6 +266,9 @@ int mux_getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *
 }
 
 int mux_setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen) {
+    if ((level == SOL_SOCKET) && (optname == SO_RCVLOWAT) && (*(int *)optval == 1)) {
+        return 0;
+    }
     return setsockopt(sockfd, level, optname, optval, optlen);
 }
 
@@ -187,7 +309,7 @@ int mux_epoll_ctl(int epfd, int op, int fd, EPOLL_EVENT_TYPE *event) {
 }
 
 int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeout) {
-    return epoll_wait(epfd, events, maxevents, timeout);
+    return epoll_wait(epfd, events, maxevents, busy_polling_enabled ? 0 : timeout);
 }
 
 int mux_socket_process_error(int fd) {
