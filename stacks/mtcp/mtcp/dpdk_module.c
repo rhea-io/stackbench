@@ -806,8 +806,7 @@ dpdk_load_module(void)
 	if (!CONFIG.multi_process || (CONFIG.multi_process && CONFIG.multi_process_is_master)) {
 		rxlcore_id = 0;
 		while (rxlcore_id != RTE_MAX_LCORE) {
-			if (!rte_lcore_is_enabled(rxlcore_id) || rxlcore_id == 0) {
-				printf("lcore %d is not enabled, skip...\n", rxlcore_id);
+			if (!rte_lcore_is_enabled(rxlcore_id)) {
 				rxlcore_id = rte_get_next_lcore(rxlcore_id, 0, 0);
 				continue;
 			}
@@ -881,7 +880,7 @@ dpdk_load_module(void)
 
 			/* init one RX queue per CPU */
 			RTE_LCORE_FOREACH(rxlcore_id) {
-				if (rte_lcore_is_enabled(rxlcore_id) && rxlcore_id != 0) {
+				if (rte_lcore_is_enabled(rxlcore_id)) {
 					ret = rte_eth_rx_queue_setup(portid, rte_lcore_index(rxlcore_id), CONFIG.rx_descriptor,
 									rte_eth_dev_socket_id(portid), &rx_conf,
 									pktmbuf_pool[rte_lcore_index(rxlcore_id)]);
@@ -896,7 +895,7 @@ dpdk_load_module(void)
 			fflush(stdout);
 
 			RTE_LCORE_FOREACH(rxlcore_id) {
-				if (rte_lcore_is_enabled(rxlcore_id) && rxlcore_id != 0) {
+				if (rte_lcore_is_enabled(rxlcore_id)) {
 					ret = rte_eth_tx_queue_setup(portid, rte_lcore_index(rxlcore_id), CONFIG.tx_descriptor,
 									rte_eth_dev_socket_id(portid), &tx_conf);
 					if (ret < 0)
