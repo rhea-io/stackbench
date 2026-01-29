@@ -92,4 +92,5 @@ in
   tas = makeMasstree { backend = "tas"; };
   linux = makeMasstree { backend = "linux"; };
   lyco = makeMasstree { backend = "lyco"; };
+  epoll_uring = makeMasstree { backend = "epoll_uring"; };
 }

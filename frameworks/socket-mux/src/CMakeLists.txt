@@ -1,6 +1,6 @@
 add_library(socket_mux
     ix.c
-    io_uring.c
+    epoll_uring.c
     linux.c
     lyco.c
     mtcp.c
@@ -106,12 +106,12 @@ elseif (BACKEND STREQUAL "lyco")
         USE_LYCO
         SOCKET_MUX_USE_NOTIFICATION
     )
-elseif (BACKEND STREQUAL "io_uring")
+elseif (BACKEND STREQUAL "epoll_uring")
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(URING REQUIRED liburing)
 
     target_compile_definitions(socket_mux PUBLIC
-        USE_IO_URING
+        USE_EPOLL_URING
         SOCKET_MUX_USE_COMPLETION
     )
 
@@ -128,7 +128,7 @@ elseif (BACKEND STREQUAL "io_uring")
     )
 endif()
 
-set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/io_uring.h")
+set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/epoll_uring.h")
 
 install(TARGETS socket_mux
     EXPORT SocketMuxTargets

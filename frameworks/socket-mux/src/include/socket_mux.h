@@ -30,7 +30,7 @@ enum MUX_BACKEND {
     MUX_BACKEND_MTCP,
     MUX_BACKEND_TAS,
     MUX_BACKEND_LYCO,
-    MUX_BACKEND_IO_URING
+    MUX_BACKEND_EPOLL_URING
 };
 
 struct mux_initializer {
@@ -104,7 +104,7 @@ ssize_t mux_sendmsg(int sockfd, const struct msghdr *msg, int flags);
 /* ============================================================
  * Completion-based API (proactor pattern)
  *
- * Backends: io_uring
+ * Backends: epoll_uring
  *
  * Usage:
  *   1. Create ring: mux_ring_create()

@@ -1,4 +1,4 @@
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -95,12 +95,12 @@ int insert_locality_bpf_program(int sockfd) {
     return 0;
 }
 
-int io_uring_init_perfect_locality() {
+int epoll_uring_init_perfect_locality() {
     create_perfect_locality_map();
     return 0;
 }
 
-int io_uring_init_global(int argc, char **argv) {
+int epoll_uring_init_global(int argc, char **argv) {
     char c;
     int option_index = 0;
 
@@ -124,7 +124,7 @@ int io_uring_init_global(int argc, char **argv) {
             case 0:
                 printf("enable eBPF-based perfect locality\n");
                 perfect_locality_enabled = 1;
-                io_uring_init_perfect_locality();
+                epoll_uring_init_perfect_locality();
                 break;
             case 1:
                 printf("enable epoll busy polling\n");
@@ -143,10 +143,10 @@ int io_uring_init_global(int argc, char **argv) {
 }
 
 int mux_init(struct mux_initializer *initializer) {
-    printf("use io_uring backend\n");
-    mux_backend = MUX_BACKEND_IO_URING;
+    printf("use epoll_uring backend\n");
+    mux_backend = MUX_BACKEND_EPOLL_URING;
     construct_argv(initializer);
-    return io_uring_init_global(backend_argc, backend_argv);
+    return epoll_uring_init_global(backend_argc, backend_argv);
 }
 
 int mux_fini(void) {

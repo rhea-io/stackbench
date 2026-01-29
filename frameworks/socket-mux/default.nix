@@ -50,16 +50,16 @@ let
       buildInputs = [
         backendLibs
         pkgs.libpcap
-      ] ++ pkgs.lib.optional (backend == "io_uring") pkgs.liburing;
+      ] ++ pkgs.lib.optional (backend == "epoll_uring") pkgs.liburing;
 
       inherit custom_dpdk;
 
       propagatedBuildInputs = [
         pkgs.lttng-ust
         backendLibs
-      ] ++ pkgs.lib.optional (backend == "linux" || backend == "lyco" || backend == "io_uring") [ custom_dpdk ]
+      ] ++ pkgs.lib.optional (backend == "linux" || backend == "lyco" || backend == "epoll_uring") [ custom_dpdk ]
       ++ pkgs.lib.optional profiling [ pkgs.likwid ]
-      ++ pkgs.lib.optional (backend == "io_uring") pkgs.liburing;
+      ++ pkgs.lib.optional (backend == "epoll_uring") pkgs.liburing;
 
       nativeBuildInputs = [
         pkgs.bash
@@ -115,5 +115,5 @@ in
   tas = makeSocketMux { backend = "tas"; };
   linux = makeSocketMux { backend = "linux"; };
   lyco = makeSocketMux { backend = "lyco"; };
-  io_uring = makeSocketMux { backend = "io_uring"; };
+  epoll_uring = makeSocketMux { backend = "epoll_uring"; };
 }

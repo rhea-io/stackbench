@@ -35,7 +35,7 @@
 #endif
 
 // API to allocate a new kvout.
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
 kvout* new_kvout(int fd, int buflen, struct mux_ring* ring, int ring_offset)
 #else
 kvout* new_kvout(int fd, int buflen)
@@ -46,7 +46,7 @@ kvout* new_kvout(int fd, int buflen)
     memset(kv, 0, sizeof(*kv));
     kv->capacity = buflen;
     kv->buf = (char*) malloc(kv->capacity);
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
     kv->ring = ring;
     kv->ring_offset = ring_offset;
     kv->state = FLOW_URING_STATE::FLOW_URING_STATE_NONE;
@@ -89,7 +89,7 @@ void free_kvout(kvout* kv) {
 int kvflush(kvout* kv) {
     assert(kv->fd >= 0);
 
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
     if (kv->n == 0) {
         return 0;
     }

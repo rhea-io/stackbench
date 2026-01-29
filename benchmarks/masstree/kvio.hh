@@ -21,7 +21,7 @@
 #include "string.hh"
 #include "str.hh"
 
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
 #include <socket_mux.h>
 
 enum FLOW_URING_STATE {
@@ -37,7 +37,7 @@ struct kvout {
     unsigned capacity; // allocated size of buf
     unsigned n;   // # of chars we've written to buf
 
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
     struct mux_ring* ring;
     int ring_offset;
     FLOW_URING_STATE state;
@@ -52,7 +52,7 @@ struct kvout {
     void grow(unsigned want);
 };
 
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
 kvout* new_kvout(int fd, int buflen, struct mux_ring* ring = NULL, int ring_offset = 0);
 #else
 kvout* new_kvout(int fd, int buflen);

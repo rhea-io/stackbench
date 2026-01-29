@@ -1,17 +1,17 @@
-#ifndef SOCKET_MUX_IO_URING_H
-#define SOCKET_MUX_IO_URING_H
+#ifndef SOCKET_MUX_EPOLL_URING_H
+#define SOCKET_MUX_EPOLL_URING_H
 
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
 
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <net/if.h>
 
-struct io_uring_thread_initializer {
+struct epoll_uring_thread_initializer {
     int index;
 };
 
-#define BACKEND_THREAD_INITIALIZER struct io_uring_thread_initializer
+#define BACKEND_THREAD_INITIALIZER struct epoll_uring_thread_initializer
 
 #define EPOLL_EVENT_TYPE struct epoll_event
 

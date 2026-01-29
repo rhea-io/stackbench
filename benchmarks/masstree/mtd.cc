@@ -65,9 +65,6 @@
 #include "msgpack.hh"
 #include "masstree_tp.h"
 
-#if defined(USE_IO_URING)
-// io_uring support via socket-mux abstraction layer
-#endif
 
 #include <algorithm>
 #include <deque>
@@ -84,7 +81,7 @@ static inline constexpr T* owner_of( M *ptr, const M T::*member ) {
     return reinterpret_cast< T* >( reinterpret_cast< intptr_t >( ptr ) - offset_of( member ) );
 }
 
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
     constexpr int RING_SIZE = 1024;
 #endif
 
@@ -506,7 +503,7 @@ static inline char* utils_datetime(char* full, size_t len)
 
 struct conn {
     int fd;
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
     struct mux_ring *ring;
     int ring_offset;
     int opc;
@@ -514,7 +511,7 @@ struct conn {
 #endif
     enum { inbufsz = 20 * 1024, inbufrefill = 16 * 1024 };
 
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
     conn(int s, struct mux_ring *ring, int offset)
         : fd(s), ring(ring), ring_offset(offset), inbuf_(new char[inbufsz]), opc(MUX_OP_RECV),
           state(FLOW_URING_STATE::FLOW_URING_STATE_NONE),
@@ -593,7 +590,7 @@ struct conn {
         handshake_done = true;
     }
 
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
     void handle_recv(struct mux_cqe* cqe);
     void issue_recv();
 #endif
@@ -616,7 +613,7 @@ struct conn {
 void conn::hard_check(int tryhard) {
     masstree_precondition(inbufpos_ == inbuflen_);
 
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
     if (this->state != FLOW_URING_STATE_NONE)
         return;
 #endif
@@ -653,7 +650,7 @@ void conn::hard_check(int tryhard) {
         inbuflen_ += r;
 }
 
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
 void conn::issue_recv() {
     if (this->state == FLOW_URING_STATE_SUBMIT || this->state == FLOW_URING_STATE_PENDING) {
         this->state = FLOW_URING_STATE_PENDING;
@@ -1220,7 +1217,7 @@ class tcpfds {
 
 void prepare_thread(threadinfo *ti) {
 #if __linux__
-#if defined (USE_LINUX) || defined (USE_TAS) || defined (USE_IO_URING)
+#if defined (USE_LINUX) || defined (USE_TAS) || defined (USE_EPOLL_URING)
     if (pinthreads) {
         cpu_set_t cs;
         CPU_ZERO(&cs);
@@ -1290,7 +1287,7 @@ void* tcp_threadfunc(void* x) {
         ti->index()
     };
     mux_thread_init(&thread_initializer);
-#elif defined (USE_IO_URING)
+#elif defined (USE_EPOLL_URING)
     BACKEND_THREAD_INITIALIZER thread_initializer = {
         ti->index()
     };
@@ -1342,7 +1339,7 @@ void* tcp_threadfunc(void* x) {
     std::deque<conn*> ready;
     query<row_type> q;
 
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
     struct mux_ring *ring = mux_ring_create(RING_SIZE, MUX_RING_SINGLE_THREAD | MUX_RING_LOW_LATENCY);
     struct mux_cqe *cqes = (struct mux_cqe *) calloc(RING_SIZE, sizeof(struct mux_cqe));
 
@@ -1367,7 +1364,7 @@ void* tcp_threadfunc(void* x) {
                 if (c == (conn *) 1) {
                     ready.push_back(c);
                 } else {
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
                     c->issue_recv();
 #else
                     ready.push_back(c);
@@ -1375,7 +1372,7 @@ void* tcp_threadfunc(void* x) {
                 }
             }
 
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
         int submitted = mux_ring_submit(ring);
         int completed = mux_ring_poll(ring, cqes, RING_SIZE);
 
@@ -1449,7 +1446,7 @@ void* tcp_threadfunc(void* x) {
                     perror("fcntl");
                 }
 
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
                 int ret = mux_ring_update_file(ring, num_files, new_fd);
                 if (ret != 0) {
                     printf("mux_ring_update_file failed\n");
@@ -1535,7 +1532,7 @@ void* tcp_threadfunc(void* x) {
             }
         }
 
-#if defined(USE_IO_URING)
+#if defined(USE_EPOLL_URING)
         submitted = mux_ring_submit(ring);
         completed = mux_ring_poll(ring, cqes, RING_SIZE);
         // if (submitted != 0 || completed != 0)
