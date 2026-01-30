@@ -35,6 +35,10 @@ class _ServiceStateEnumTypeWrapper(google.protobuf.internal.enum_type_wrapper._E
     """Benchmark is already done"""
     ERROR: _ServiceState.ValueType  # 4
     """Benchmark is in error state"""
+    MEASURING: _ServiceState.ValueType  # 5
+    """Benchmark is actively measuring (past warmup)"""
+    MEASURE_DONE: _ServiceState.ValueType  # 6
+    """Measurement completed; cleanup may still be running"""
 
 class ServiceState(_ServiceState, metaclass=_ServiceStateEnumTypeWrapper): ...
 
@@ -48,7 +52,11 @@ DONE: ServiceState.ValueType  # 3
 """Benchmark is already done"""
 ERROR: ServiceState.ValueType  # 4
 """Benchmark is in error state"""
-global___ServiceState = ServiceState
+MEASURING: ServiceState.ValueType  # 5
+"""Benchmark is actively measuring (past warmup)"""
+MEASURE_DONE: ServiceState.ValueType  # 6
+"""Measurement completed; cleanup may still be running"""
+Global___ServiceState: typing_extensions.TypeAlias = ServiceState
 
 class _ExperimentCommand:
     ValueType = typing.NewType("ValueType", builtins.int)
@@ -67,7 +75,7 @@ NONE: ExperimentCommand.ValueType  # 0
 BEGIN: ExperimentCommand.ValueType  # 1
 END: ExperimentCommand.ValueType  # 2
 ABORT: ExperimentCommand.ValueType  # 3
-global___ExperimentCommand = ExperimentCommand
+Global___ExperimentCommand: typing_extensions.TypeAlias = ExperimentCommand
 
 @typing.final
 class StateSync(google.protobuf.message.Message):
@@ -92,32 +100,32 @@ class StateSync(google.protobuf.message.Message):
     STATE_FIELD_NUMBER: builtins.int
     ERROR_MESSAGE_FIELD_NUMBER: builtins.int
     METADATA_FIELD_NUMBER: builtins.int
-    state: global___ServiceState.ValueType
+    state: Global___ServiceState.ValueType
     error_message: builtins.str
     @property
     def metadata(self) -> google.protobuf.internal.containers.ScalarMap[builtins.str, builtins.str]: ...
     def __init__(
         self,
         *,
-        state: global___ServiceState.ValueType = ...,
+        state: Global___ServiceState.ValueType = ...,
         error_message: builtins.str = ...,
         metadata: collections.abc.Mapping[builtins.str, builtins.str] | None = ...,
     ) -> None: ...
     def ClearField(self, field_name: typing.Literal["error_message", b"error_message", "metadata", b"metadata", "state", b"state"]) -> None: ...
 
-global___StateSync = StateSync
+Global___StateSync: typing_extensions.TypeAlias = StateSync
 
 @typing.final
 class ManagerMessage(google.protobuf.message.Message):
     DESCRIPTOR: google.protobuf.descriptor.Descriptor
 
     COMMAND_FIELD_NUMBER: builtins.int
-    command: global___ExperimentCommand.ValueType
+    command: Global___ExperimentCommand.ValueType
     def __init__(
         self,
         *,
-        command: global___ExperimentCommand.ValueType = ...,
+        command: Global___ExperimentCommand.ValueType = ...,
     ) -> None: ...
     def ClearField(self, field_name: typing.Literal["command", b"command"]) -> None: ...
 
-global___ManagerMessage = ManagerMessage
+Global___ManagerMessage: typing_extensions.TypeAlias = ManagerMessage

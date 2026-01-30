@@ -40,7 +40,7 @@ class WorkerTimingInfo:
         """Time from INIT to READY state."""
         init_time = self._get_transition_time(ServiceState.INIT)
         ready_time = self._get_transition_time(ServiceState.READY)
-        if init_time and ready_time:
+        if init_time is not None and ready_time is not None:
             return ready_time - init_time
         return None
 
@@ -49,7 +49,7 @@ class WorkerTimingInfo:
         """Time from READY to RUNNING state (sync wait time)."""
         ready_time = self._get_transition_time(ServiceState.READY)
         running_time = self._get_transition_time(ServiceState.RUNNING)
-        if ready_time and running_time:
+        if ready_time is not None and running_time is not None:
             return running_time - ready_time
         return None
 
@@ -58,8 +58,37 @@ class WorkerTimingInfo:
         """Time from RUNNING to DONE state (execution time)."""
         running_time = self._get_transition_time(ServiceState.RUNNING)
         done_time = self._get_transition_time(ServiceState.DONE)
-        if running_time and done_time:
+        if running_time is not None and done_time is not None:
             return done_time - running_time
+        return None
+
+    @property
+    def measurement_start_time(self) -> Optional[float]:
+        """Timestamp when worker entered MEASURING state."""
+        return self._get_transition_time(ServiceState.MEASURING)
+
+    @property
+    def measurement_end_time(self) -> Optional[float]:
+        """Timestamp when worker exited MEASURING (to MEASURE_DONE or DONE)."""
+        for transition in self.transitions:
+            if transition.from_state == ServiceState.MEASURING and transition.to_state in (
+                ServiceState.MEASURE_DONE,
+                ServiceState.DONE,
+            ):
+                return transition.timestamp
+        return None
+
+    @property
+    def measurement_duration(self) -> Optional[float]:
+        """Duration of the measurement phase (MEASURING state).
+
+        This is the most precise timing for benchmarks that use measurement events,
+        as it excludes warmup time.
+        """
+        start = self.measurement_start_time
+        end = self.measurement_end_time
+        if start is not None and end is not None:
+            return end - start
         return None
 
     @property
@@ -127,6 +156,36 @@ class ExperimentManager:
 
         # Use asyncio.Condition instead of threading.Condition
         self.state_cond = asyncio.Condition()
+
+    @staticmethod
+    def _is_invalid_transition(
+        current_state: ServiceState.ValueType, new_state: ServiceState.ValueType
+    ) -> bool:
+        """Check if a state transition is invalid.
+
+        The valid state flow is:
+
+            INIT → READY → RUNNING → MEASURING → MEASURE_DONE → DONE
+                                   ↘──────────────→ DONE
+
+        ERROR can be reached from READY, RUNNING, MEASURING, or MEASURE_DONE.
+        """
+        if current_state == new_state:
+            return False
+        allowed_next = {
+            ServiceState.INIT: {ServiceState.READY},
+            ServiceState.READY: {ServiceState.RUNNING, ServiceState.ERROR},
+            ServiceState.RUNNING: {ServiceState.MEASURING, ServiceState.ERROR},
+            ServiceState.MEASURING: {
+                ServiceState.MEASURE_DONE,
+                ServiceState.DONE,
+                ServiceState.ERROR,
+            },
+            ServiceState.MEASURE_DONE: {ServiceState.DONE, ServiceState.ERROR},
+            ServiceState.DONE: set(),
+            ServiceState.ERROR: set(),
+        }
+        return new_state not in allowed_next.get(current_state, set())
 
     async def start(self):
         """Start the async state tracking task."""
@@ -251,10 +310,10 @@ class ExperimentManager:
                 raise ValueError("Accept more workers than expected")
             elif (
                 client_id in self.connected_workers
-                and self.connected_workers[client_id] > message.state
+                and self._is_invalid_transition(self.connected_workers[client_id], message.state)
             ):
                 raise ValueError(
-                    f"Worker {client_id} has gone backwards in state "
+                    f"Worker {client_id} has invalid state transition "
                     f"from {self.connected_workers[client_id]} to {message.state}"
                 )
             else:
@@ -310,7 +369,7 @@ class ExperimentManager:
                 await asyncio.wait_for(
                     self.state_cond.wait_for(
                         lambda: all(
-                            state >= ServiceState.DONE
+                            state in (ServiceState.DONE, ServiceState.ERROR)
                             for state in self.connected_workers.values()
                         )
                         and len(self.connected_workers) == self.num_workers
@@ -330,7 +389,8 @@ class ExperimentManager:
                     self.state_cond.wait_for(
                         lambda: all(
                             worker_id in self.connected_workers
-                            and self.connected_workers[worker_id] >= ServiceState.DONE
+                            and self.connected_workers[worker_id]
+                            in (ServiceState.DONE, ServiceState.ERROR)
                             for worker_id in worker_ids
                         )
                     ),
@@ -344,6 +404,88 @@ class ExperimentManager:
     ):
         """Wait for a specific worker to reach DONE or ERROR state."""
         await self.wait_for_end_of_workers([worker_id], timeout)
+
+    async def wait_for_all_measuring(self, timeout: float | None = None):
+        """Wait for all workers to enter MEASURING state.
+
+        Uses transition history to detect if workers have entered MEASURING,
+        so it works even if some workers have already advanced past MEASURING.
+
+        Workers that reach MEASURE_DONE/DONE/ERROR without entering MEASURING
+        are treated as having satisfied the condition (they won't block forever).
+
+        Raises:
+            RuntimeError: If timing is not enabled for this manager.
+        """
+        if not self.enable_timing:
+            raise RuntimeError(
+                "wait_for_all_measuring requires enable_timing=True"
+            )
+
+        def _worker_entered_measuring_or_finished(worker_id: str) -> bool:
+            timing = self.worker_timings.get(worker_id)
+            if timing and timing.measurement_start_time is not None:
+                return True
+            state = self.connected_workers.get(worker_id, ServiceState.INIT)
+            return state in (
+                ServiceState.MEASURE_DONE,
+                ServiceState.DONE,
+                ServiceState.ERROR,
+            )
+
+        async with self.state_cond:
+            try:
+                await asyncio.wait_for(
+                    self.state_cond.wait_for(
+                        lambda: len(self.connected_workers) == self.num_workers
+                        and all(
+                            _worker_entered_measuring_or_finished(worker_id)
+                            for worker_id in self.connected_workers
+                        )
+                    ),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                pass
+
+    async def wait_for_measuring_done(self, timeout: float | None = None):
+        """Wait for any worker to exit MEASURING state (transition to MEASURE_DONE/DONE or ERROR).
+
+        Returns as soon as any worker that was previously MEASURING transitions out,
+        or any worker reaches MEASURE_DONE/DONE/ERROR without entering MEASURING.
+
+        Raises:
+            RuntimeError: If timing is not enabled for this manager.
+        """
+        if not self.enable_timing:
+            raise RuntimeError(
+                "wait_for_measuring_done requires enable_timing=True"
+            )
+
+        def _worker_finished_measuring_or_done(worker_id: str) -> bool:
+            timing = self.worker_timings.get(worker_id)
+            if timing and timing.measurement_end_time is not None:
+                return True
+            state = self.connected_workers.get(worker_id, ServiceState.INIT)
+            return state in (
+                ServiceState.MEASURE_DONE,
+                ServiceState.DONE,
+                ServiceState.ERROR,
+            )
+
+        async with self.state_cond:
+            try:
+                await asyncio.wait_for(
+                    self.state_cond.wait_for(
+                        lambda: any(
+                            _worker_finished_measuring_or_done(worker_id)
+                            for worker_id in self.connected_workers
+                        )
+                    ),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                pass
 
     async def _send(self, client_id: str, message: Message):
         """Send a message to a specific worker."""
@@ -369,7 +511,10 @@ class ExperimentManager:
         """Start a specific worker."""
         if worker_id not in self.connected_workers:
             raise ValueError(f"Worker {worker_id} is not connected to the manager")
-        if self.connected_workers[worker_id] >= ServiceState.RUNNING:
+        if self.connected_workers[worker_id] not in (
+            ServiceState.INIT,
+            ServiceState.READY,
+        ):
             raise ValueError(f"Worker {worker_id} has already started")
         await self._send(
             worker_id,
@@ -389,7 +534,10 @@ class ExperimentManager:
         """Stop a specific worker."""
         if worker_id not in self.connected_workers:
             raise ValueError(f"Worker {worker_id} is not connected to the manager")
-        if self.connected_workers[worker_id] < ServiceState.RUNNING:
+        if self.connected_workers[worker_id] in (
+            ServiceState.INIT,
+            ServiceState.READY,
+        ):
             raise ValueError(f"Worker {worker_id} has not started")
         await self._send(worker_id, ManagerMessage(command=ExperimentCommand.END))
 
@@ -427,6 +575,9 @@ class ExperimentManager:
                 "init_to_ready_duration": timing_info.init_to_ready_duration,
                 "ready_to_running_duration": timing_info.ready_to_running_duration,
                 "running_to_done_duration": timing_info.running_to_done_duration,
+                "measurement_start_time": timing_info.measurement_start_time,
+                "measurement_end_time": timing_info.measurement_end_time,
+                "measurement_duration": timing_info.measurement_duration,
                 "total_duration": timing_info.total_duration,
                 "transitions": [
                     {
@@ -446,3 +597,17 @@ class ExperimentManager:
         if not self.enable_timing:
             return None
         return self.worker_timings.get(worker_id)
+
+    def is_worker_measuring(self, worker_id: str) -> bool:
+        """Check if a specific worker is currently in MEASURING state."""
+        return self.connected_workers.get(worker_id) == ServiceState.MEASURING
+
+    def any_worker_measuring(self) -> bool:
+        """Check if any worker is currently in MEASURING state."""
+        return any(state == ServiceState.MEASURING for state in self.connected_workers.values())
+
+    def all_workers_measuring(self) -> bool:
+        """Check if all connected workers are in MEASURING state."""
+        if not self.connected_workers:
+            return False
+        return all(state == ServiceState.MEASURING for state in self.connected_workers.values())

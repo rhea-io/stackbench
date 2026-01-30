@@ -8,6 +8,8 @@ enum ServiceState {
   RUNNING = 2;   // Benchmark is currently running
   DONE = 3;      // Benchmark is already done
   ERROR = 4;     // Benchmark is in error state
+  MEASURING = 5; // Benchmark is actively measuring (past warmup)
+  MEASURE_DONE = 6; // Measurement completed; cleanup may still be running
 }
 
 message StateSync {

@@ -103,21 +103,20 @@ class ExperimentManager:
                 and len(self.connected_workers) >= self.num_workers
             ):
                 raise ValueError("Accept more workers than expected")
-            elif (
-                client_id in self.connected_workers
-                and self.connected_workers[client_id] > message.state
-            ):
-                raise ValueError(
-                    f"Worker {client_id} has gone backwards in state "
-                    f"from {self.connected_workers[client_id]} to {message.state}"
-                )
-            else:
-                if client_id not in self.connected_workers:
-                    logger.info(f"Worker {client_id} connected")
+            if client_id in self.connected_workers:
+                current_state = self.connected_workers[client_id]
+                if self._is_invalid_transition(current_state, message.state):
+                    raise ValueError(
+                        f"Worker {client_id} has invalid state transition "
+                        f"from {self.connected_workers[client_id]} to {message.state}"
+                    )
 
-                async with self.state_cond:
-                    self.connected_workers[client_id] = message.state
-                    self.state_cond.notify_all()
+            if client_id not in self.connected_workers:
+                logger.info(f"Worker {client_id} connected")
+
+            async with self.state_cond:
+                self.connected_workers[client_id] = message.state
+                self.state_cond.notify_all()
 
     async def wait_for_all_workers(self, timeout: float | None = None):
         """Wait for all expected workers to connect."""
@@ -164,7 +163,7 @@ class ExperimentManager:
                 await asyncio.wait_for(
                     self.state_cond.wait_for(
                         lambda: all(
-                            state >= ServiceState.DONE
+                            state in (ServiceState.DONE, ServiceState.ERROR)
                             for state in self.connected_workers.values()
                         )
                         and len(self.connected_workers) == self.num_workers
@@ -184,7 +183,8 @@ class ExperimentManager:
                     self.state_cond.wait_for(
                         lambda: all(
                             worker_id in self.connected_workers
-                            and self.connected_workers[worker_id] >= ServiceState.DONE
+                            and self.connected_workers[worker_id]
+                            in (ServiceState.DONE, ServiceState.ERROR)
                             for worker_id in worker_ids
                         )
                     ),
@@ -223,7 +223,10 @@ class ExperimentManager:
         """Start a specific worker."""
         if worker_id not in self.connected_workers:
             raise ValueError(f"Worker {worker_id} is not connected to the manager")
-        if self.connected_workers[worker_id] >= ServiceState.RUNNING:
+        if self.connected_workers[worker_id] not in (
+            ServiceState.INIT,
+            ServiceState.READY,
+        ):
             raise ValueError(f"Worker {worker_id} has already started")
         await self._send(
             worker_id,
@@ -243,9 +246,33 @@ class ExperimentManager:
         """Stop a specific worker."""
         if worker_id not in self.connected_workers:
             raise ValueError(f"Worker {worker_id} is not connected to the manager")
-        if self.connected_workers[worker_id] < ServiceState.RUNNING:
+        if self.connected_workers[worker_id] in (
+            ServiceState.INIT,
+            ServiceState.READY,
+        ):
             raise ValueError(f"Worker {worker_id} has not started")
         await self._send(worker_id, ManagerMessage(command=ExperimentCommand.END))
+
+    @staticmethod
+    def _is_invalid_transition(
+        current_state: ServiceState.ValueType, new_state: ServiceState.ValueType
+    ) -> bool:
+        if current_state == new_state:
+            return False
+        allowed_next = {
+            ServiceState.INIT: {ServiceState.READY},
+            ServiceState.READY: {ServiceState.RUNNING, ServiceState.ERROR},
+            ServiceState.RUNNING: {ServiceState.MEASURING, ServiceState.ERROR},
+            ServiceState.MEASURING: {
+                ServiceState.MEASURE_DONE,
+                ServiceState.DONE,
+                ServiceState.ERROR,
+            },
+            ServiceState.MEASURE_DONE: {ServiceState.DONE, ServiceState.ERROR},
+            ServiceState.DONE: set(),
+            ServiceState.ERROR: set(),
+        }
+        return new_state not in allowed_next.get(current_state, set())
 
     async def stop_workers(self, worker_ids: Sequence[str]):
         """Stop multiple specific workers."""
