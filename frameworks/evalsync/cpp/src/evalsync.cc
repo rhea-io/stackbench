@@ -37,7 +37,7 @@ int evalsync_ready() {
   }
   int result = worker->ready();
   if (worker->is_verbose()) {
-    std::cout << "[evalsync-worker] API CALL: evalsync_ready() - " 
+    std::cout << "[evalsync-worker] API CALL: evalsync_ready() - "
               << (result == 0 ? "SUCCESS" : "FAILED") << std::endl;
   }
   return result;
@@ -61,7 +61,7 @@ int evalsync_stop() {
   }
   int result = worker->stop();
   if (worker->is_verbose()) {
-    std::cout << "[evalsync-worker] API CALL: evalsync_stop() - " 
+    std::cout << "[evalsync-worker] API CALL: evalsync_stop() - "
               << (result == 0 ? "SUCCESS" : "FAILED") << std::endl;
   }
   return result;
@@ -85,7 +85,7 @@ int evalsync_wait_for_start() {
   }
   int result = worker->wait_for_start();
   if (worker->is_verbose()) {
-    std::cout << "[evalsync-worker] API CALL: evalsync_wait_for_start() - " 
+    std::cout << "[evalsync-worker] API CALL: evalsync_wait_for_start() - "
               << (result == 0 ? "SUCCESS" : "FAILED") << std::endl;
   }
   return result;
@@ -101,7 +101,39 @@ int evalsync_wait_for_stop() {
   }
   int result = worker->wait_for_end();
   if (worker->is_verbose()) {
-    std::cout << "[evalsync-worker] API CALL: evalsync_wait_for_stop() - " 
+    std::cout << "[evalsync-worker] API CALL: evalsync_wait_for_stop() - "
+              << (result == 0 ? "SUCCESS" : "FAILED") << std::endl;
+  }
+  return result;
+}
+
+int evalsync_measure_start() {
+  if (worker == nullptr) {
+    return -1;
+  }
+
+  if (worker->is_verbose()) {
+    std::cout << "[evalsync-worker] API CALL: evalsync_measure_start()" << std::endl;
+  }
+  int result = worker->measure_start();
+  if (worker->is_verbose()) {
+    std::cout << "[evalsync-worker] API CALL: evalsync_measure_start() - "
+              << (result == 0 ? "SUCCESS" : "FAILED") << std::endl;
+  }
+  return result;
+}
+
+int evalsync_measure_end() {
+  if (worker == nullptr) {
+    return -1;
+  }
+
+  if (worker->is_verbose()) {
+    std::cout << "[evalsync-worker] API CALL: evalsync_measure_end()" << std::endl;
+  }
+  int result = worker->measure_end();
+  if (worker->is_verbose()) {
+    std::cout << "[evalsync-worker] API CALL: evalsync_measure_end() - "
               << (result == 0 ? "SUCCESS" : "FAILED") << std::endl;
   }
   return result;

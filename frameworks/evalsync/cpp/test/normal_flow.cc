@@ -57,6 +57,8 @@ TEST_F(SyncTest, Normal) {
     evalsync_init("testtest", "client", true);
     ASSERT_EQ(evalsync_ready(), 0);
     ASSERT_EQ(evalsync_wait_for_start(), 0);
+    ASSERT_EQ(evalsync_measure_start(), 0);
+    ASSERT_EQ(evalsync_measure_end(), 0);
     auto start = std::chrono::high_resolution_clock::now();
     ASSERT_EQ(evalsync_wait_for_stop(), 0);
     auto end = std::chrono::high_resolution_clock::now();
@@ -69,6 +71,8 @@ TEST_F(SyncEnvTest, Normal) {
     evalsync_init_env();
     ASSERT_EQ(evalsync_ready(), 0);
     ASSERT_EQ(evalsync_wait_for_start(), 0);
+    ASSERT_EQ(evalsync_measure_start(), 0);
+    ASSERT_EQ(evalsync_measure_end(), 0);
     auto start = std::chrono::high_resolution_clock::now();
     ASSERT_EQ(evalsync_wait_for_stop(), 0);
     auto end = std::chrono::high_resolution_clock::now();

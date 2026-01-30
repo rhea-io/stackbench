@@ -49,6 +49,8 @@ class ExperimentWorker:
             )
 
         self.metadata: dict[str, Any] = {}
+        self.measurement_started = False
+        self.measurement_completed = False
 
     def cleanup(self):
         self.state_socket.close()
@@ -128,12 +130,84 @@ class ExperimentWorker:
 
         return False
 
+    def measure_start(self) -> bool:
+        if self.verbose:
+            logger.info(
+                f"[evalsync-worker] API CALL: measure_start() - current state: {self.state}"
+            )
+        if self.state == ServiceState.READY:
+            self.state = ServiceState.RUNNING
+            self.notify_manager("running")
+            if self.verbose:
+                logger.info(
+                    "[evalsync-worker] API CALL: measure_start() - auto-transitioned to RUNNING"
+                )
+        if self.state == ServiceState.RUNNING:
+            self.state = ServiceState.MEASURING
+            self.measurement_started = True
+            self.measurement_completed = False
+            self.notify_manager("measuring")
+            if self.verbose:
+                logger.info(
+                    "[evalsync-worker] API CALL: measure_start() - SUCCESS, transitioned to MEASURING"
+                )
+            return True
+        else:
+            if self.verbose:
+                logger.warning(
+                    "[evalsync-worker] API CALL: measure_start() - FAILED, not in READY or RUNNING state"
+                )
+            return False
+
+    def measure_end(self) -> bool:
+        if self.verbose:
+            logger.info(
+                f"[evalsync-worker] API CALL: measure_end() - current state: {self.state}"
+            )
+        if self.state == ServiceState.MEASURING:
+            self.state = ServiceState.MEASURE_DONE
+            self.measurement_completed = True
+            self.notify_manager("measure_done")
+            if self.verbose:
+                logger.info(
+                    "[evalsync-worker] API CALL: measure_end() - SUCCESS, transitioned to MEASURE_DONE"
+                )
+            return True
+        else:
+            if self.verbose:
+                logger.warning(
+                    "[evalsync-worker] API CALL: measure_end() - FAILED, not in MEASURING state"
+                )
+            return False
+
     def end(self):
         if self.verbose:
             logger.info(
                 f"[evalsync-worker] API CALL: end() - current state: {self.state}"
             )
-        if self.state == ServiceState.RUNNING:
+        if self.state == ServiceState.DONE:
+            if self.verbose:
+                logger.info(
+                    "[evalsync-worker] API CALL: end() - already DONE (no-op)"
+                )
+            return True
+        if self.state == ServiceState.MEASURING:
+            # Merge measurement end and workload end into a single transition.
+            self.measurement_completed = True
+            self.state = ServiceState.DONE
+            self.notify_manager("done")
+            if self.verbose:
+                logger.info(
+                    "[evalsync-worker] API CALL: end() - SUCCESS, transitioned to DONE (measurement_end merged)"
+                )
+            return True
+        if self.state == ServiceState.MEASURE_DONE:
+            if not self.measurement_completed:
+                if self.verbose:
+                    logger.warning(
+                        "[evalsync-worker] API CALL: end() - FAILED, measurement_end() required before end()"
+                    )
+                return False
             self.state = ServiceState.DONE
             self.notify_manager("done")
             if self.verbose:
@@ -144,7 +218,7 @@ class ExperimentWorker:
         else:
             if self.verbose:
                 logger.warning(
-                    "[evalsync-worker] API CALL: end() - FAILED, not in RUNNING state"
+                    "[evalsync-worker] API CALL: end() - FAILED, not in MEASURING or MEASURE_DONE state"
                 )
             return False
 
@@ -153,7 +227,7 @@ class ExperimentWorker:
             logger.info(
                 f"[evalsync-worker] API CALL: wait_for_stop() - current state: {self.state}"
             )
-        if self.state == ServiceState.RUNNING:
+        if self.state in (ServiceState.MEASURING, ServiceState.MEASURE_DONE):
             while self.state != ServiceState.DONE:
                 _, raw_message = self.command_socket.recv_multipart()
                 message = ManagerMessage()
@@ -165,6 +239,8 @@ class ExperimentWorker:
 
                 match message.command:
                     case ExperimentCommand.END:
+                        if self.state == ServiceState.MEASURING:
+                            self.measurement_completed = True
                         self.state = ServiceState.DONE
                         self.notify_manager("done")
                         if self.verbose:
@@ -183,6 +259,6 @@ class ExperimentWorker:
         else:
             if self.verbose:
                 logger.warning(
-                    "[evalsync-worker] API CALL: wait_for_stop() - FAILED, not in RUNNING state"
+                    "[evalsync-worker] API CALL: wait_for_stop() - FAILED, not in MEASURING or MEASURE_DONE state"
                 )
         return False

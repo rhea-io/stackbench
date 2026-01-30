@@ -20,6 +20,8 @@ def test_normal_flow():
     manager.wait_for_all_workers()
     manager.start_all()
     worker.wait_for_start()
+    worker.measure_start()
+    worker.measure_end()
     manager.stop_all()
     worker.wait_for_stop()
 
@@ -48,6 +50,10 @@ def test_multiple_workers():
 
     for worker in workers:
         worker.wait_for_start()
+        worker.measure_start()
+
+    for worker in workers:
+        worker.measure_end()
 
     manager.stop_all()
 
@@ -83,6 +89,10 @@ def test_multiple_group_of_workers():
 
     for worker in workers[:NUM_GROUP1]:
         worker.wait_for_start()
+        worker.measure_start()
+
+    for worker in workers[:NUM_GROUP1]:
+        worker.measure_end()
 
     manager.stop_workers(GROUP1)
     for worker in workers[:NUM_GROUP1]:
@@ -95,6 +105,10 @@ def test_multiple_group_of_workers():
     manager.start_workers(GROUP2)
     for worker in workers[NUM_GROUP1:]:
         worker.wait_for_start()
+        worker.measure_start()
+
+    for worker in workers[NUM_GROUP1:]:
+        worker.measure_end()
 
     manager.stop_workers(GROUP2)
     for worker in workers[NUM_GROUP1:]:

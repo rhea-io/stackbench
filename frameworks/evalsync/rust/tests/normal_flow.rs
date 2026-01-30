@@ -1,6 +1,6 @@
 use std::{process::{Command, Child}, thread, time::Duration};
 
-use evalsync::{init, ready, wait_for_start, wait_for_end};
+use evalsync::{init, ready, measure_start, measure_end, wait_for_start, wait_for_end};
 
 fn launch_python_manager(experiment_id: &str, num_workers: usize, duration: usize, verbose: bool) -> Child {
     let num_workers_str = num_workers.to_string();
@@ -36,6 +36,8 @@ fn normal_flow() {
     assert!(init(experiment_id, client_id, verbose).is_ok());
     assert!(ready().is_ok());
     assert!(wait_for_start().is_ok());
+    assert!(measure_start().is_ok());
+    assert!(measure_end().is_ok());
     assert!(wait_for_end().is_ok());
 
     let _ = manager.kill();

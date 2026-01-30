@@ -19,6 +19,8 @@ pub struct ExperimentWorker {
     state: ServiceState,
     verbose: bool,
     metadata: HashMap<String, String>,
+    measurement_started: bool,
+    measurement_completed: bool,
 }
 
 static WORKER: OnceCell<Arc<Mutex<ExperimentWorker>>> = OnceCell::new();
@@ -87,6 +89,8 @@ pub fn init(experiment_id: &str, client_id: &str, verbose: bool) -> Result<(), S
         state: ServiceState::Init,
         verbose,
         metadata: HashMap::new(),
+        measurement_started: false,
+        measurement_completed: false,
     };
     WORKER
         .set(Arc::new(Mutex::new(worker)))
@@ -217,24 +221,47 @@ pub fn start() -> Result<(), String> {
 }
 
 /// Set the worker state to DONE and notify the manager.
+/// If still in MEASURING, this will merge measurement end with workload end.
+/// Idempotent if already DONE.
 #[must_use = "this `Result` may contain an error that should be handled"]
 pub fn end() -> Result<(), String> {
     with_worker(|worker| {
         if worker.verbose {
             eprintln!("[evalsync-worker] API CALL: end() - current state: {:?}", worker.state);
         }
-        if worker.state == ServiceState::Running {
+        if worker.state == ServiceState::Measuring {
+            // Merge measurement end with workload end.
+            worker.measurement_completed = true;
+            worker.state = ServiceState::Done;
+            notify_manager(worker, "done")?;
+            if worker.verbose {
+                eprintln!("[evalsync-worker] API CALL: end() - SUCCESS, transitioned to DONE (measurement_end merged)");
+            }
+            Ok(())
+        } else if worker.state == ServiceState::MeasureDone {
+            if !worker.measurement_completed {
+                if worker.verbose {
+                    eprintln!("[evalsync-worker] API CALL: end() - FAILED, measurement_end() required before end()");
+                }
+                return Err("measurement_end() required before end()".to_string());
+            }
             worker.state = ServiceState::Done;
             notify_manager(worker, "done")?;
             if worker.verbose {
                 eprintln!("[evalsync-worker] API CALL: end() - SUCCESS, transitioned to DONE");
             }
             Ok(())
+        } else if worker.state == ServiceState::Done {
+            // Already done - idempotent success
+            if worker.verbose {
+                eprintln!("[evalsync-worker] API CALL: end() - already DONE (no-op)");
+            }
+            Ok(())
         } else {
             if worker.verbose {
-                eprintln!("[evalsync-worker] API CALL: end() - FAILED, not in RUNNING state");
+                eprintln!("[evalsync-worker] API CALL: end() - FAILED, not in MEASURING or MEASURE_DONE state");
             }
-            Err("Worker not in RUNNING state".to_string())
+            Err("Worker not in MEASURING or MEASURE_DONE state".to_string())
         }
     })?
 }
@@ -243,12 +270,76 @@ pub fn end() -> Result<(), String> {
 #[must_use = "this `Result` may contain an error that should be handled"]
 pub fn abort() -> Result<(), String> {
     with_worker(|worker| {
-        if worker.state == ServiceState::Running {
+        if worker.state == ServiceState::Running
+            || worker.state == ServiceState::Measuring
+            || worker.state == ServiceState::MeasureDone
+        {
             worker.state = ServiceState::Error;
             notify_manager(worker, "error")?;
             Ok(())
         } else {
-            Err("Worker not in RUNNING state".to_string())
+            Err("Worker not in RUNNING, MEASURING, or MEASURE_DONE state".to_string())
+        }
+    })?
+}
+
+/// Transition to MEASURING state (after warmup, before actual measurement).
+/// Call this after warmup is complete to enable precise timing.
+/// For servers with no warmup, this can be called directly from READY state
+/// (will auto-transition through RUNNING).
+#[must_use = "this `Result` may contain an error that should be handled"]
+pub fn measure_start() -> Result<(), String> {
+    with_worker(|worker| {
+        if worker.verbose {
+            eprintln!("[evalsync-worker] API CALL: measure_start() - current state: {:?}", worker.state);
+        }
+        // Allow transition from READY (for servers with no warmup)
+        if worker.state == ServiceState::Ready {
+            worker.state = ServiceState::Running;
+            notify_manager(worker, "running")?;
+            if worker.verbose {
+                eprintln!("[evalsync-worker] API CALL: measure_start() - auto-transitioned to RUNNING");
+            }
+        }
+        if worker.state == ServiceState::Running {
+            worker.state = ServiceState::Measuring;
+            worker.measurement_started = true;
+            worker.measurement_completed = false;
+            notify_manager(worker, "measuring")?;
+            if worker.verbose {
+                eprintln!("[evalsync-worker] API CALL: measure_start() - SUCCESS, transitioned to MEASURING");
+            }
+            Ok(())
+        } else {
+            if worker.verbose {
+                eprintln!("[evalsync-worker] API CALL: measure_start() - FAILED, not in READY or RUNNING state");
+            }
+            Err("Worker not in READY or RUNNING state".to_string())
+        }
+    })?
+}
+
+/// Transition from MEASURING to MEASURE_DONE (measurement complete).
+/// Call this after measurement is complete and cleanup work remains.
+#[must_use = "this `Result` may contain an error that should be handled"]
+pub fn measure_end() -> Result<(), String> {
+    with_worker(|worker| {
+        if worker.verbose {
+            eprintln!("[evalsync-worker] API CALL: measure_end() - current state: {:?}", worker.state);
+        }
+        if worker.state == ServiceState::Measuring && worker.measurement_started {
+            worker.state = ServiceState::MeasureDone;
+            worker.measurement_completed = true;
+            notify_manager(worker, "measure_done")?;
+            if worker.verbose {
+                eprintln!("[evalsync-worker] API CALL: measure_end() - SUCCESS, transitioned to MEASURE_DONE");
+            }
+            Ok(())
+        } else {
+            if worker.verbose {
+                eprintln!("[evalsync-worker] API CALL: measure_end() - FAILED, not in MEASURING state");
+            }
+            Err("Worker not in MEASURING state".to_string())
         }
     })?
 }
@@ -303,13 +394,16 @@ pub fn wait_for_start() -> Result<(), String> {
 }
 
 /// Wait for an END command from the manager and transition to DONE.
+/// If still in MEASURING, this will merge measurement end with workload end.
 #[must_use = "this `Result` may contain an error that should be handled"]
 pub fn wait_for_end() -> Result<(), String> {
     with_worker(|worker| {
         if worker.verbose {
             eprintln!("[evalsync-worker] API CALL: wait_for_end() - current state: {:?}", worker.state);
         }
-        if worker.state == ServiceState::Running {
+        if worker.state == ServiceState::Measuring
+            || (worker.state == ServiceState::MeasureDone && worker.measurement_completed)
+        {
             loop {
                 let msgs = worker
                     .command_socket
@@ -318,6 +412,9 @@ pub fn wait_for_end() -> Result<(), String> {
                 let msg = ManagerMessage::decode(&*msgs[1]).map_err(|e| e.to_string())?;
                 match ExperimentCommand::try_from(msg.command) {
                     Ok(ExperimentCommand::End) => {
+                        if worker.state == ServiceState::Measuring {
+                            worker.measurement_completed = true;
+                        }
                         worker.state = ServiceState::Done;
                         notify_manager(worker, "done")?;
                         if worker.verbose {
@@ -338,9 +435,9 @@ pub fn wait_for_end() -> Result<(), String> {
             }
         } else {
             if worker.verbose {
-                eprintln!("[evalsync-worker] API CALL: wait_for_end() - FAILED, not in RUNNING state");
+                eprintln!("[evalsync-worker] API CALL: wait_for_end() - FAILED, not in MEASURING or MEASURE_DONE state");
             }
-            Err("Worker not in RUNNING state".to_string())
+            Err("Worker not in MEASURING or MEASURE_DONE state".to_string())
         }
     })?
 }

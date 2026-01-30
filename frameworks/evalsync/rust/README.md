@@ -5,7 +5,7 @@ Experiment synchronization library for benchmark coordination via ZeroMQ.
 ## Usage
 
 ```rust
-use evalsync::{init, ready, wait_for_start, wait_for_end};
+use evalsync::{init, ready, measure_start, measure_end, wait_for_start, wait_for_end};
 
 fn main() -> Result<(), String> {
     // Initialize with experiment ID and client ID
@@ -17,10 +17,17 @@ fn main() -> Result<(), String> {
     // Wait for manager to signal start
     wait_for_start()?;
 
-    // ... run benchmark workload ...
+    // ... warmup ...
+    measure_start()?;
+    // ... measured workload ...
+    measure_end()?;
+    // ... cleanup ...
 
     // Wait for manager to signal end
     wait_for_end()?;
+
+    // If measurement end coincides with workload end, you can skip measure_end()
+    // and let wait_for_end() transition MEASURING → DONE on END.
 
     Ok(())
 }

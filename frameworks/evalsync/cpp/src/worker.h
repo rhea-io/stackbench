@@ -106,9 +106,21 @@ public:
   }
 
   int stop() {
-    if (this->state == evalsync::ServiceState::RUNNING) {
+    if (this->state == evalsync::ServiceState::MEASURING) {
+      // Merge measurement end with workload end.
+      this->measurement_completed = true;
       this->state = evalsync::ServiceState::DONE;
       this->notify_manager();
+      return 0;
+    } else if (this->state == evalsync::ServiceState::MEASURE_DONE) {
+      if (!this->measurement_completed) {
+        return -1;
+      }
+      this->state = evalsync::ServiceState::DONE;
+      this->notify_manager();
+      return 0;
+    } else if (this->state == evalsync::ServiceState::DONE) {
+      // Already done - idempotent success
       return 0;
     } else {
       return -1;
@@ -116,8 +128,39 @@ public:
   }
 
   int abort() {
-    if (this->state == evalsync::ServiceState::RUNNING) {
+    if (this->state == evalsync::ServiceState::RUNNING ||
+        this->state == evalsync::ServiceState::MEASURING ||
+        this->state == evalsync::ServiceState::MEASURE_DONE) {
       this->state = evalsync::ServiceState::ERROR;
+      this->notify_manager();
+      return 0;
+    } else {
+      return -1;
+    }
+  }
+
+  int measure_start() {
+    // Allow transition from READY (for servers with no warmup) or RUNNING
+    if (this->state == evalsync::ServiceState::READY) {
+      // Auto-transition through RUNNING for servers with no warmup
+      this->state = evalsync::ServiceState::RUNNING;
+      this->notify_manager();
+    }
+    if (this->state == evalsync::ServiceState::RUNNING) {
+      this->state = evalsync::ServiceState::MEASURING;
+      this->measurement_started = true;
+      this->measurement_completed = false;
+      this->notify_manager();
+      return 0;
+    } else {
+      return -1;
+    }
+  }
+
+  int measure_end() {
+    if (this->state == evalsync::ServiceState::MEASURING) {
+      this->state = evalsync::ServiceState::MEASURE_DONE;
+      this->measurement_completed = true;
       this->notify_manager();
       return 0;
     } else {
@@ -183,7 +226,9 @@ public:
   }
 
   int wait_for_end() {
-    if (this->state == evalsync::ServiceState::RUNNING) {
+    if (this->state == evalsync::ServiceState::MEASURING ||
+        (this->state == evalsync::ServiceState::MEASURE_DONE &&
+         this->measurement_completed)) {
       while (this->state != evalsync::ServiceState::DONE) {
         while (true) {
           try {
@@ -203,6 +248,9 @@ public:
             }
 
             if (manager_message.command() == evalsync::ExperimentCommand::END) {
+              if (this->state == evalsync::ServiceState::MEASURING) {
+                this->measurement_completed = true;
+              }
               this->state = evalsync::ServiceState::DONE;
               this->notify_manager();
               return 0;
@@ -238,6 +286,8 @@ private:
   std::string client_id;
   std::string experiment_id;
   bool verbose{false};
+  bool measurement_started{false};
+  bool measurement_completed{false};
 };
 
 #endif

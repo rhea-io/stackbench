@@ -57,9 +57,11 @@ evalsyncli client -e "test-001" -c "worker-1" --verbose
 The wrap command automatically handles the evalsync protocol:
 1. Sends READY signal to manager
 2. Waits for START signal
-3. Executes the wrapped command
-4. Sends DONE signal when complete
-5. Cleans up resources
+3. Marks measurement start
+4. Executes the wrapped command
+5. Marks measurement end
+6. Sends DONE signal when complete
+7. Cleans up resources
 
 #### Signal Handling
 
@@ -112,9 +114,16 @@ from evalsync.manager import ExperimentManager
 worker = ExperimentWorker("experiment-1", "client-1", verbose=True)
 worker.ready()
 worker.wait_for_start()
-# ... do work ...
+# ... warmup ...
+worker.measure_start()
+# ... measured work ...
+worker.measure_end()
+# ... cleanup ...
 worker.wait_for_stop()
 worker.cleanup()
+
+# If measurement end coincides with workload end, you can skip measure_end()
+# and let wait_for_stop() transition MEASURING → DONE on END.
 
 # Manager usage
 manager = ExperimentManager("experiment-1", num_workers=2, verbose=True)

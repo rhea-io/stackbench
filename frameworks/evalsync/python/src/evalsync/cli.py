@@ -45,10 +45,12 @@ def demo(
         worker = ExperimentWorker(experiment_id, client_id, verbose)
         worker.ready()
         worker.wait_for_start()
+        worker.measure_start()
         # Simulate some work
         if verbose:
             logger.info(f"[demo-client] Simulating work for {duration} seconds")
         time.sleep(duration)
+        worker.measure_end()
         worker.wait_for_stop()
         worker.cleanup()
     else:
@@ -81,9 +83,11 @@ def wrap(
     This command automatically provides evalsync functionality for any CLI program:
     1. Sends READY signal to evalsync manager
     2. Waits for START signal from manager
-    3. Executes the wrapped command
-    4. Sends DONE signal when command completes
-    5. Cleans up evalsync resources
+    3. Marks measurement start
+    4. Executes the wrapped command
+    5. Marks measurement end
+    6. Sends DONE signal when command completes
+    7. Cleans up evalsync resources
 
     Examples:
         evalsyncli wrap -e "test-001" -c "client-1" -- whoami
@@ -128,11 +132,11 @@ def wrap(
         if verbose:
             signal_name = "SIGINT" if signum == signal.SIGINT else "SIGTERM"
             logger.info(f"[evalsync-wrapper] Received {signal_name}")
-        
+
         if process and process.poll() is None:
             if verbose:
                 logger.info(f"[evalsync-wrapper] Terminating child process {process.pid}")
-            
+
             try:
                 with open(f"/proc/{process.pid}/stat", "r") as f:
                     stat_fields = f.read().split()
@@ -146,7 +150,7 @@ def wrap(
                             pass
             except (OSError, IndexError):
                 pass
-            
+
             try:
                 process.terminate()
                 process.wait(timeout=5)
@@ -157,13 +161,14 @@ def wrap(
                     process.kill()
                 except ProcessLookupError:
                     pass
-        
+
         sys.exit(130 if signum == signal.SIGINT else 143)
 
     # Install signal handlers early
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
+    measurement_started = False
     try:
         # Phase 1: Send READY signal
         if verbose:
@@ -184,6 +189,11 @@ def wrap(
             )
             raise typer.Exit(1)
 
+        if verbose:
+            logger.info("[evalsync-wrapper] Marking measurement start")
+        if worker.measure_start():
+            measurement_started = True
+
         # Phase 3: Execute the wrapped command
         if verbose:
             logger.info(f"[evalsync-wrapper] Executing command: {' '.join(command)}")
@@ -203,6 +213,11 @@ def wrap(
         if verbose:
             logger.error(f"[evalsync-wrapper] Error executing command: {e}")
         exit_code = 1
+    finally:
+        if measurement_started:
+            if verbose:
+                logger.info("[evalsync-wrapper] Marking measurement end")
+            worker.measure_end()
 
     try:
         # Phase 4: Send DONE signal (wait_for_stop handles this) with timeout
