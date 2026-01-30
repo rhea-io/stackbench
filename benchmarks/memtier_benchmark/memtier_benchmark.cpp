@@ -1297,6 +1297,7 @@ run_stats run_benchmark(int run_id, benchmark_config* cfg, object_generator* obj
 
     // Wait for synchronized start signal
     evalsync_wait_for_start();
+    evalsync_measure_start();
 
     // prepare threads data
     std::vector<cg_thread*> threads;
@@ -1415,7 +1416,8 @@ run_stats run_benchmark(int run_id, benchmark_config* cfg, object_generator* obj
         delete t;
     }
 
-    // Signal benchmark completion
+    // Signal measurement and benchmark completion
+    evalsync_measure_end();
     evalsync_stop();
 
     return stats;

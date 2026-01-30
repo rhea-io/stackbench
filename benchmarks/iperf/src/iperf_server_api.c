@@ -512,6 +512,8 @@ iperf_run_server(struct iperf_test *test)
     int64_t t_usecs;
     int64_t timeout_us;
     int64_t rcv_timeout_us;
+    int evalsync_measure_started = 0;
+    int evalsync_measure_ended = 0;
 
     if (test->logfile)
         if (iperf_open_logfile(test) < 0)
@@ -868,6 +870,10 @@ iperf_run_server(struct iperf_test *test)
 			cleanup_server(test);
                         return -1;
 		    }
+		    if (!evalsync_measure_started) {
+		        evalsync_measure_start();
+		        evalsync_measure_started = 1;
+		    }
 
             pthread_attr_t attr;
             /* Create and spin up threads */
@@ -899,14 +905,17 @@ iperf_run_server(struct iperf_test *test)
             }
         }
 
-	evalsync_stop();
-
 	if (result == 0 ||
 	    (timeout != NULL && timeout->tv_sec == 0 && timeout->tv_usec == 0)) {
 	    /* Run the timers. */
 	    iperf_time_now(&now);
 	    tmr_run(&now);
 	}
+    }
+
+    if (evalsync_measure_started && !evalsync_measure_ended) {
+        evalsync_measure_end();
+        evalsync_measure_ended = 1;
     }
 
     if (test->json_output) {
@@ -920,6 +929,8 @@ iperf_run_server(struct iperf_test *test)
     if (test->server_affinity != -1)
 	if (iperf_clearaffinity(test) != 0)
 	    return -1;
+
+    evalsync_stop();
 
     return 0;
 }

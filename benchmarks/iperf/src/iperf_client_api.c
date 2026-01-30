@@ -585,6 +585,9 @@ iperf_run_client(struct iperf_test * test)
     /* Wait for coordinated start signal */
     evalsync_wait_for_start();
 
+    /* Start measurement immediately */
+    evalsync_measure_start();
+
     /* Start the client and connect to the server */
     if (iperf_connect(test) < 0)
         goto cleanup_and_fail;
@@ -755,6 +758,7 @@ iperf_run_client(struct iperf_test * test)
                     iperf_printf(test, "Sender threads stopped\n");
                 }
 
+        evalsync_measure_end();
         evalsync_stop();
 		/* Yes, done!  Send TEST_END. */
 		test->done = 1;

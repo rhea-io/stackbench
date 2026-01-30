@@ -955,6 +955,7 @@ main(int argc, char *argv[])
   pthread_mutex_unlock(&initialization_mutex);
 
   evalsync_ready();
+  evalsync_measure_start();
 
   // Create a canceling thread.
   ret = pipe(quit_pipe);
@@ -973,6 +974,7 @@ catchint(int)
     char cmd = 0;
     char buf[128];
 
+    evalsync_measure_end();
     evalsync_stop();
     utils_datetime(buf, sizeof(buf));
     printf("[%s] Caught SIGINT, quitting...\n", buf);

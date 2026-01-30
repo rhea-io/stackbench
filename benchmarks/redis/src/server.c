@@ -7799,10 +7799,12 @@ int main(int argc, char **argv) {
 
     /* Signal evalsync that Redis is ready to serve */
     evalsync_ready();
+    evalsync_measure_start();
 
     aeMain(server.el);
 
     /* Signal evalsync that Redis is stopping */
+    evalsync_measure_end();
     evalsync_stop();
 
     aeDeleteEventLoop(server.el);
