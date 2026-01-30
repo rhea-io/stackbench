@@ -1,6 +1,6 @@
 [project]
 name = "evalsync"
-version = "0.6.0"
+version = "0.7.0"
 description = "evalsync is a library used to synchronize applications under benchmark with an external manager"
 authors = [
     { name = "minhuw", email = "wangmh15@gmail.com" }
