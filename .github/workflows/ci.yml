@@ -39,15 +39,15 @@ jobs:
       matrix:
         package:
           - frameworks.evalsync
-          - frameworks.socket-mux
+          - frameworks.socket-mux.default
           - benchmarks.masstree.default
           - benchmarks.redis.default
           - benchmarks.iperf.default
           - benchmarks.memtier.default
           - deps.dpdk
-          - stacks.ix
-          - stacks.mtcp
-          - stacks.tas
+          - stacks.ix.default
+          - stacks.mtcp.default
+          - stacks.tas.default
     steps:
       - uses: actions/checkout@v4
 
