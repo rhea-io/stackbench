@@ -30,7 +30,7 @@ int timestamp_enabled = 0;
 int bpf_loaded = 0;
 int portreuse_map = 0;
 int raw_syscall_enabled = 0;
-int lyco_enabled = 0;
+const char *lyco_nic = NULL;
 int dpdk_enabled = 0;
 
 int create_perfect_locality_map() {
@@ -134,7 +134,7 @@ int linux_init_global(int argc, char **argv) {
     {"enable-busy-polling", 0, NULL, 0},
     {"enable-timestamp-tracking", 0, NULL, 0},
     {"enable-raw-syscall", 0, NULL, 0},
-    {"enable-lyco", 0, NULL, 0},
+    {"enable-lyco", 1, NULL, 0},
     {"enable-dpdk", 0, NULL, 0},
 		{NULL, 0, NULL, 0}
 	};
@@ -167,8 +167,8 @@ int linux_init_global(int argc, char **argv) {
         raw_syscall_enabled = 1;
         break;
       case 4:
-        printf("enable lyco\n");
-        lyco_enabled = 1;
+        printf("enable lyco on %s\n", optarg);
+        lyco_nic = optarg;
         break;
       case 5:
         printf("enable dpdk\n");
@@ -231,8 +231,8 @@ int mux_thread_init(BACKEND_THREAD_INITIALIZER *initializer) {
 
 int mux_listen_epoll_postprocess(int listenfd, int epollfd, BACKEND_THREAD_INITIALIZER* initializer) {
     int ret = 0;
-    if (lyco_enabled) {
-      int ifindex = if_nametoindex("data0");
+    if (lyco_nic) {
+      int ifindex = if_nametoindex(lyco_nic);
       struct lyco_bind_request lyco = {
         .ifindex = ifindex,
         .rx_queue = initializer->index,

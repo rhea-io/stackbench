@@ -29,7 +29,7 @@ int perfect_locality_enabled = 0;
 int busy_polling_enabled = 0;
 int bpf_loaded = 0;
 int portreuse_map = 0;
-int lyco_enabled = 0;
+const char *lyco_nic = NULL;
 
 int create_perfect_locality_map() {
     union bpf_attr map_create_attr;
@@ -107,7 +107,7 @@ int epoll_uring_init_global(int argc, char **argv) {
     static struct option long_options[] = {
         {"enable-perfect-locality", 0, NULL, 0},
         {"enable-busy-polling", 0, NULL, 0},
-        {"enable-lyco", 0, NULL, 0},
+        {"enable-lyco", 1, NULL, 0},
         {NULL, 0, NULL, 0}
     };
     static const char *optstring = "";
@@ -131,8 +131,8 @@ int epoll_uring_init_global(int argc, char **argv) {
                 busy_polling_enabled = 1;
                 break;
             case 2:
-                printf("enable lyco\n");
-                lyco_enabled = 1;
+                printf("enable lyco on %s\n", optarg);
+                lyco_nic = optarg;
                 break;
             default:
                 perror("unrecognized argument");
@@ -190,8 +190,8 @@ int mux_listen_postprocess(int sockfd) {
 
 int mux_listen_epoll_postprocess(int listenfd, int epollfd, BACKEND_THREAD_INITIALIZER *initializer) {
     int ret = 0;
-    if (lyco_enabled) {
-        int ifindex = if_nametoindex("data0");
+    if (lyco_nic) {
+        int ifindex = if_nametoindex(lyco_nic);
         struct lyco_bind_request lyco = {
             .ifindex = ifindex,
             .rx_queue = initializer->index,
