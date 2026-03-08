@@ -31,7 +31,7 @@
 
 
 #define CFG_MAX_PORTS    			16
-#define CFG_MAX_CPU     			128
+#define CFG_MAX_CPU     			256
 #define CFG_MAX_ETHDEV   			16
 #define CFG_DEFAULT_SEND_BUFFER 	262144
 #define CFG_DEFAULT_RECV_BUFFER 	262144

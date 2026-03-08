@@ -33,7 +33,7 @@
 #include <asm/cpu.h>
 
 
-#define NCPU	128
+#define NCPU	256
 #define MAX_RUNNERS 1024
 
 extern int cpu_count; /* the number of available CPUs */
