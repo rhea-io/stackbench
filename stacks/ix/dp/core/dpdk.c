@@ -164,6 +164,18 @@ int dpdk_init(void)
 		port_conf.rxmode.offloads &= dev_info.rx_offload_capa;
 		port_conf.txmode.offloads &= dev_info.tx_offload_capa;
 
+		// Adjust RSS key length to match what the NIC expects.
+		// MLX5 expects 40 bytes (matches our default key), but other drivers
+		// (e.g. ICE) may require a different length. Let those drivers use
+		// their own default key by passing NULL.
+		if (dev_info.hash_key_size > 0 &&
+		    dev_info.hash_key_size != sizeof(mlx5_rss_hash_default_key)) {
+			port_conf.rx_adv_conf.rss_conf.rss_key = NULL;
+			port_conf.rx_adv_conf.rss_conf.rss_key_len = 0;
+		} else {
+			port_conf.rx_adv_conf.rss_conf.rss_key = mlx5_rss_hash_default_key;
+			port_conf.rx_adv_conf.rss_conf.rss_key_len = sizeof(mlx5_rss_hash_default_key);
+		}
 
 		if (strcmp("net_ena", dev_info.driver_name) == 0) {
 			port_conf.rx_adv_conf.rss_conf.rss_hf = 0;
