@@ -49,6 +49,7 @@
         redis = import ./benchmarks/redis { inherit pkgs evalsync; };
         iperf = import ./benchmarks/iperf { inherit pkgs libs evalsync socket-mux; };
         memtier = import ./benchmarks/memtier_benchmark { inherit pkgs libs evalsync; };
+        nginx = import ./benchmarks/nginx { inherit pkgs evalsync; };
 
       in
       {
@@ -113,6 +114,10 @@
               default = memtier.default;
               make = memtier.makeMemtierBenchmark;
             };
+            nginx = {
+              default = nginx.default;
+              make = nginx.makeNginx;
+            };
           };
         };
 
@@ -131,7 +136,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas socket-mux masstree redis iperf memtier;
+          inherit evalsync libs ix mtcp tas socket-mux masstree redis iperf memtier nginx;
         };
 
         devShells.default = pkgs.mkShell {
@@ -150,7 +155,7 @@
             echo "  nix build .#stacks.{ix,mtcp,tas}"
             echo "  nix build .#frameworks.{evalsync,socket-mux}"
             echo "  nix build .#deps.dpdk"
-            echo "  nix build .#benchmarks.{masstree,redis,iperf,memtier}.default"
+            echo "  nix build .#benchmarks.{masstree,redis,iperf,memtier,nginx}.default"
             echo ""
             echo "Custom benchmark builds via .make function:"
             echo "  nix build --impure --expr '(builtins.getFlake \"path:.\").legacyPackages.x86_64-linux.benchmarks.masstree.make { backend = \"ix\"; profiling = true; }'"
