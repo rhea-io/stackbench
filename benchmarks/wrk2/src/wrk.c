@@ -101,6 +101,8 @@ int main(int argc, char **argv) {
     }
 
     evalsync_init_env();
+    evalsync_ready();
+    evalsync_wait_for_start();
 
     thread *threads = zcalloc(cfg.num_urls * cfg.threads * sizeof(thread));
     uint64_t connections = cfg.connections / cfg.threads;
@@ -213,8 +215,6 @@ int main(int argc, char **argv) {
 
     }
 
-    evalsync_ready();
-    evalsync_wait_for_start();
     evalsync_measure_start();
 
     struct sigaction sa = {
