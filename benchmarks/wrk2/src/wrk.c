@@ -30,6 +30,7 @@ static struct config {
     bool     record_all_responses;
     bool     print_all_responses;
     bool     print_realtime_latency;
+    bool     closed_loop;
     char    *script;
     SSL_CTX *ctx; //https://www.openssl.org/docs/man3.0/man3/SSL_CTX_new.html
 } cfg;
@@ -81,8 +82,7 @@ static void usage() {
            "    -v, --version          Print version details                 \n"
            "    -R, --rate        <T>  work rate (throughput)                \n"
            "                           in requests/sec (total)               \n"
-           "                           [Required Parameter]                  \n"
-           "                                                                 \n"
+           "                           [omit for closed-loop mode]           \n"
            "                                                                 \n"
            "  Numeric arguments may include a SI unit (1k, 1M, 1G)           \n"
            "  Time arguments may include a time unit (2s, 2m, 2h)            \n");
@@ -420,7 +420,8 @@ void *thread_main(void *arg) {
 
     // thread->throughput: request/thread/sec
     // c->throughput = throughput: request/connection/us
-    double throughput = (thread->throughput / 1000000.0) / thread->connections;
+    double throughput = cfg.closed_loop ? 0
+        : (thread->throughput / 1000000.0) / thread->connections;
 
     connection *c = thread->cs;
     // connection *pc = thread->cs;
@@ -429,7 +430,8 @@ void *thread_main(void *arg) {
         c->ssl        = cfg.ctx ? SSL_new(cfg.ctx) : NULL;
         c->request    = request;
         c->length     = length;
-        c->interval   = 1000000*thread->connections/thread->throughput;
+        c->interval   = cfg.closed_loop ? 0
+            : 1000000*thread->connections/thread->throughput;
         c->throughput = throughput;
         c->complete   = 0;
         c->estimate   = 0;
@@ -439,10 +441,12 @@ void *thread_main(void *arg) {
         aeCreateTimeEvent(loop, i, delayed_initial_connect, c, NULL);
     }
 
-    uint64_t calibrate_delay = CALIBRATE_DELAY_MS + (thread->connections);
     uint64_t timeout_delay = TIMEOUT_INTERVAL_MS + (thread->connections);
 
-    aeCreateTimeEvent(loop, calibrate_delay, calibrate, thread, NULL);
+    if (!cfg.closed_loop) {
+        uint64_t calibrate_delay = CALIBRATE_DELAY_MS + (thread->connections);
+        aeCreateTimeEvent(loop, calibrate_delay, calibrate, thread, NULL);
+    }
     aeCreateTimeEvent(loop, timeout_delay, check_timeouts, thread, NULL);
 
     thread->start = time_us();
@@ -746,6 +750,10 @@ static int response_complete(http_parser *parser) {
 
     http_parser_init(parser, HTTP_RESPONSE);
 
+    if (cfg.closed_loop) {
+        aeCreateFileEvent(thread->loop, c->fd, AE_WRITABLE, socket_writeable, c);
+    }
+
   done:
     return 0;
 }
@@ -777,7 +785,7 @@ static void socket_connected(aeEventLoop *loop, int fd, void *data, int mask) {
 static void socket_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
     connection *c = data;
     thread *thread = c->thread;
-    if (!c->written) {
+    if (!c->written && !cfg.closed_loop) {
         uint64_t time_usec_to_wait = usec_to_next_send(c);
         if (time_usec_to_wait) {
             int msec_to_wait = round((time_usec_to_wait / 1000.0L) + 0.5);
@@ -814,7 +822,11 @@ static void socket_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
         c->thread->sent ++;
 
         aeDeleteFileEvent(loop, fd, AE_WRITABLE);
-        aeCreateFileEvent(thread->loop, c->fd, AE_WRITABLE, socket_writeable, c);
+        if (!cfg.closed_loop) {
+            // Open-loop: re-arm writable to send next request on schedule.
+            aeCreateFileEvent(thread->loop, c->fd, AE_WRITABLE, socket_writeable, c);
+        }
+        // Closed-loop: wait for response_complete to re-arm writable.
     }
     return;
 
@@ -975,11 +987,7 @@ static int parse_args(struct config *cfg, char ***urls, struct http_parser_url *
         return -1;
     }
 
-    if (cfg->rate == 0) {
-        fprintf(stderr,
-                "Throughput MUST be specified with the --rate or -R option\n");
-        return -1;
-    }
+    cfg->closed_loop = (cfg->rate == 0);
 
     for(int i = optind; i<argc; i++)
     {
