@@ -1057,7 +1057,7 @@ static void print_hdr_latency(struct hdr_histogram* histogram, const char* descr
         printf("\n");
     }
     printf("\n%s\n", "  Detailed Percentile spectrum:");
-    hdr_percentiles_print(histogram, stdout, 5, 1000.0, CLASSIC);
+    hdr_percentiles_print(histogram, stdout, 10, 1000.0, CLASSIC);
 }
 
 static void print_stats_latency(stats *stats) {
