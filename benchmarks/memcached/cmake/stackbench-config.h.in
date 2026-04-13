@@ -1,0 +1,26 @@
+/* Generated for stackbench CMake build (memcached upstream expects autoconf config.h). */
+#ifndef STACKBENCH_MEMCACHED_CONFIG_H
+#define STACKBENCH_MEMCACHED_CONFIG_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define PACKAGE_VERSION "@MC_VERSION@"
+#define VERSION "@MC_VERSION@"
+#define PACKAGE "memcached"
+
+/* jenkins_hash.c (autoconf sets ENDIAN_*); stackbench targets are little-endian. */
+#define ENDIAN_LITTLE 1
+#define ENDIAN_BIG 0
+
+#define HAVE_GETOPT_LONG 1
+#define HAVE_ACCEPT4 1
+#define HAVE_MLOCKALL 1
+#define HAVE_CLOCK_GETTIME 1
+#define HAVE_EVENTFD 1
+
+/* Seccomp / linux_priv.c — disabled for portable stackbench builds */
+#define HAVE_DROP_PRIVILEGES 0
+#define HAVE_DROP_WORKER_PRIVILEGES 0
+
+#endif
