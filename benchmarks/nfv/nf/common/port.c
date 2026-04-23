@@ -151,6 +151,7 @@ static void get_port_ether_address(const uint16_t port_id) {
 
 static int init_mem(uint16_t portid, unsigned int nb_mbuf) {
     int socketid;
+    int ret;
     unsigned lcore_id;
     char s[64];
     int64_t i, j;
@@ -175,12 +176,27 @@ static int init_mem(uint16_t portid, unsigned int nb_mbuf) {
                 s, nb_mbuf, MEMPOOL_CACHE_SIZE, 0, RTE_MBUF_DEFAULT_BUF_SIZE,
                 socketid, "stack");
 
+            if (pktmbuf_pool[portid][socketid] == NULL) {
+                RTE_LOG(ERR, COMMON, "cannot initialize memory pool due to %s",
+                        rte_strerror(rte_errno));
+                rte_exit(EXIT_FAILURE, "Cannot init mbuf pool on socket %d\n",
+                         socketid);
+            }
+
             RTE_LOG(WARNING, COMMON, "Shuffle rte_mbuf!\n");
 
             struct rte_mbuf** shuffle_buffer = rte_malloc(
                 "struct rte_mbuf*", sizeof(struct rte_mbuf*) * nb_mbuf, 0);
-            rte_pktmbuf_alloc_bulk(pktmbuf_pool[portid][socketid],
-                                   shuffle_buffer, nb_mbuf);
+            if (shuffle_buffer == NULL)
+                rte_exit(EXIT_FAILURE, "Cannot allocate shuffle buffer\n");
+
+            ret = rte_pktmbuf_alloc_bulk(pktmbuf_pool[portid][socketid],
+                                         shuffle_buffer, nb_mbuf);
+            if (ret < 0) {
+                rte_free(shuffle_buffer);
+                rte_exit(EXIT_FAILURE,
+                         "Cannot populate shuffle buffer: err=%d\n", ret);
+            }
             rte_srand((uint64_t)time(NULL));
             for (i = (int64_t)nb_mbuf - 1; i >= 0; --i) {
                 j = rte_rand() % (i + 1);
@@ -192,14 +208,8 @@ static int init_mem(uint16_t portid, unsigned int nb_mbuf) {
             rte_pktmbuf_free_bulk(shuffle_buffer, nb_mbuf);
             rte_free(shuffle_buffer);
 
-            if (pktmbuf_pool[portid][socketid] == NULL) {
-                RTE_LOG(ERR, COMMON, "cannot initialize memory pool due to %s",
-                        rte_strerror(rte_errno));
-                rte_exit(EXIT_FAILURE, "Cannot init mbuf pool on socket %d\n",
-                         socketid);
-            } else
-                RTE_LOG(INFO, COMMON, "Allocate mbuf pool on socket %d\n",
-                        socketid);
+            RTE_LOG(INFO, COMMON, "Allocate mbuf pool on socket %d\n",
+                    socketid);
         }
 
         if (stats_pool[socketid] == NULL) {
