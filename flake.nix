@@ -52,6 +52,7 @@
         nginx = import ./benchmarks/nginx { inherit pkgs evalsync; };
         wrk2 = import ./benchmarks/wrk2 { inherit pkgs evalsync; };
         memcached = import ./benchmarks/memcached { inherit pkgs evalsync; };
+        cache-distractor = import ./benchmarks/cache-distractor { inherit pkgs; };
         nfv = import ./benchmarks/nfv { inherit pkgs libs evalsync; };
 
       in
@@ -129,6 +130,11 @@
               default = memcached.default;
               make = memcached.makeMemcached;
             };
+            cache-distractor = {
+              default = cache-distractor.default;
+              debug = cache-distractor.debug;
+              make = cache-distractor.makeCacheDistractor;
+            };
             nfv = {
               default = nfv.default;
               debug = nfv.debug;
@@ -153,7 +159,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas socket-mux masstree redis iperf memtier nginx wrk2 memcached nfv;
+          inherit evalsync libs ix mtcp tas socket-mux masstree redis iperf memtier nginx wrk2 memcached cache-distractor nfv;
         };
 
         devShells.default = pkgs.mkShell {
@@ -172,7 +178,7 @@
             echo "  nix build .#stacks.{ix,mtcp,tas}"
             echo "  nix build .#frameworks.{evalsync,socket-mux}"
             echo "  nix build .#deps.dpdk"
-            echo "  nix build .#benchmarks.{masstree,redis,iperf,memtier,nginx,wrk2,memcached,nfv}.default"
+            echo "  nix build .#benchmarks.{masstree,redis,iperf,memtier,nginx,wrk2,memcached,cache-distractor,nfv}.default"
             echo ""
             echo "Custom benchmark builds via .make function:"
             echo "  nix build --impure --expr '(builtins.getFlake \"path:.\").legacyPackages.x86_64-linux.benchmarks.masstree.make { backend = \"ix\"; profiling = true; }'"
