@@ -55,6 +55,7 @@ selectedStdenv.mkDerivation {
   ];
 
   propagatedBuildInputs = with pkgs; [
+    (import ../intel-ipsec-mb { inherit pkgs; })
     rdma-core
     libarchive
     libbsd
