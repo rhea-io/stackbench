@@ -253,10 +253,6 @@ static int parse_args(int argc, char** argv) {
         hash_entry_number = HASH_ENTRY_NUMBER_DEFAULT;
     }
 
-    if (l3fwd_em_on) {
-        hash_entry_number = 8 * 1024 * 1024;
-    }
-
     if (optind >= 0) argv[optind - 1] = prgname;
 
     ret = optind - 1;
