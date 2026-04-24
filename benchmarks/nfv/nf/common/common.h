@@ -203,13 +203,13 @@ static __rte_always_inline int send_packet(struct lcore_conf* qconf,
     }
 
     qconf->tx_mbufs[port].len = len;
-    return 0;
+    return 1;
 }
 
-static __rte_always_inline void send_packet_bulk(struct lcore_conf* qconf,
-                                                 uint16_t port,
-                                                 struct rte_mbuf* m[],
-                                                 uint32_t num) {
+static __rte_always_inline int send_packet_bulk(struct lcore_conf* qconf,
+                                                uint16_t port,
+                                                struct rte_mbuf* m[],
+                                                uint32_t num) {
     uint32_t len, j, n;
 
     len = qconf->tx_mbufs[port].len;
@@ -225,7 +225,7 @@ static __rte_always_inline void send_packet_bulk(struct lcore_conf* qconf,
                 rte_pktmbuf_free(m[n]);
             } while (++n < num);
         }
-        return;
+        return num;
     }
 
     /*
@@ -287,6 +287,7 @@ static __rte_always_inline void send_packet_bulk(struct lcore_conf* qconf,
     }
 
     qconf->tx_mbufs[port].len = len;
+    return num;
 }
 #else
 static __rte_always_inline int drain_tx_buffer(

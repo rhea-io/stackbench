@@ -13,6 +13,7 @@ endif()
 
 set(USE_SANITIZER "" CACHE STRING "Sanitizer: address, thread, undefined, memory, or empty for off")
 option(PROFILING "Enable profiling-friendly compile flags" OFF)
+option(SEND_BATCH "Buffer packets and transmit them in bursts" ON)
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra")
 set(CMAKE_C_FLAGS_RELEASE "-O3")
@@ -53,6 +54,10 @@ if(PROFILING)
     -fno-optimize-sibling-calls
     -fno-shrink-wrap
   )
+endif()
+
+if(SEND_BATCH)
+  list(APPEND VNF_EXTRA_COMPILE_OPTIONS -DSEND_BATCH)
 endif()
 
 option(MLX5 "enable mlx5 driver support" ON)
