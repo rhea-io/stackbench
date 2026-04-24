@@ -195,7 +195,7 @@ void setup_lpm(const int socketid) {
         }
 
         in.s_addr = htonl(ipv4_l3fwd_lpm_route_array[i].ip);
-        RTE_LOG(INFO, COMMON, "LPM: Adding route %s / %d (%d)\n",
+        RTE_LOG(DEBUG, COMMON, "LPM: Adding route %s / %d (%d)\n",
                 inet_ntop(AF_INET, &in, abuf, sizeof(abuf)),
                 ipv4_l3fwd_lpm_route_array[i].depth,
                 ipv4_l3fwd_lpm_route_array[i].if_out);
@@ -233,7 +233,7 @@ void setup_lpm(const int socketid) {
                 i, socketid);
         }
 
-        RTE_LOG(INFO, COMMON, "LPM: Adding route %s / %d (%d)\n",
+        RTE_LOG(DEBUG, COMMON, "LPM: Adding route %s / %d (%d)\n",
                 inet_ntop(AF_INET6, ipv6_l3fwd_lpm_route_array[i].ip, abuf,
                           sizeof(abuf)),
                 ipv6_l3fwd_lpm_route_array[i].depth,

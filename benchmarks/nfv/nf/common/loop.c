@@ -366,7 +366,6 @@ int nf_run(int argc, char** argv) {
     RTE_LOG(WARNING, COMMON, "use %d working cores \n", num_worker);
 
     evalsync_ready();
-    evalsync_measure_start();
 
     used_worker = 0;
     RTE_LCORE_FOREACH_WORKER(lcore_id) {
@@ -375,6 +374,8 @@ int nf_run(int argc, char** argv) {
             used_worker++;
         }
     }
+
+    evalsync_measure_start();
 
     main_loop_dispatcher(NULL);
 
