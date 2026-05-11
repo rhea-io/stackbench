@@ -6,7 +6,7 @@ index c4ff3ff1ba..6c16e487c3 100644
                  link_depends: lk_deps,
                  version: abi_version,
                  soversion: so_version,
-+                install_rpath: '$ORIGIN/../../',
++                install_rpath: '$ORIGIN:$ORIGIN/../../',
                  install: true,
                  install_dir: driver_install_path)
 
