@@ -98,7 +98,7 @@ int main(int argc, char** argv) {
     }
 
     auto buffer = std::make_unique<double[]>(options.bufferSize);
-    auto rawBuffer = buffer.get();
+    volatile double* rawBuffer = buffer.get();
     const size_t readOffset = (options.bufferSize - (options.writeGap % options.bufferSize)) % options.bufferSize;
 
     while(true) {
