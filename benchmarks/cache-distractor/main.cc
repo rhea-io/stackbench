@@ -7,12 +7,12 @@
 
 constexpr size_t CACHE_LINE_BYTES = 64;
 constexpr size_t CACHE_LINE_DOUBLES = CACHE_LINE_BYTES / sizeof(double);
-constexpr size_t DEFAULT_BUFFER_SIZE = 256 * 1024;
+constexpr size_t DEFAULT_BUFFER_SIZE = 2 * 1024 * 1024;
 constexpr size_t DEFAULT_WRITE_GAP = 8;
 constexpr size_t LOOP_UNROLL = 8;
 
 struct Options {
-    size_t bufferSize = DEFAULT_BUFFER_SIZE;
+    size_t bufferSizeBytes = DEFAULT_BUFFER_SIZE;
     size_t writeGap = DEFAULT_WRITE_GAP;
 };
 
@@ -20,8 +20,7 @@ void printUsage(const char* program) {
     std::cout << "Usage: " << program << " [options]\n"
               << "\n"
               << "Options:\n"
-              << "  --buffer-size N  Number of double elements in the buffer (default: "
-              << DEFAULT_BUFFER_SIZE << ")\n"
+              << "  --buffer-size N  Buffer size in bytes (default: " << DEFAULT_BUFFER_SIZE << ")\n"
               << "  --write-gap N    Read N elements behind each write (default: "
               << DEFAULT_WRITE_GAP << ")\n"
               << "  -h, --help       Show this help message\n";
@@ -75,7 +74,7 @@ bool parseOptions(int argc, char** argv, Options& options) {
             }
 
             if (arg == "--buffer-size") {
-                options.bufferSize = parsed;
+                options.bufferSizeBytes = parsed;
             } else {
                 options.writeGap = parsed;
             }
@@ -86,7 +85,7 @@ bool parseOptions(int argc, char** argv, Options& options) {
         return false;
     }
 
-    if (options.bufferSize == 0) {
+    if (options.bufferSizeBytes == 0) {
         std::cerr << "--buffer-size must be greater than zero\n";
         return false;
     }
@@ -153,22 +152,28 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (options.bufferSize > std::numeric_limits<size_t>::max() / sizeof(double)) {
+    const size_t bufferSize = options.bufferSizeBytes / sizeof(double);
+    if (bufferSize == 0) {
+        std::cerr << "--buffer-size must be at least " << sizeof(double) << " bytes\n";
+        return 1;
+    }
+
+    if (bufferSize > std::numeric_limits<size_t>::max() / sizeof(double)) {
         std::cerr << "--buffer-size is too large\n";
         return 1;
     }
 
     void* allocation = nullptr;
-    if (posix_memalign(&allocation, CACHE_LINE_BYTES, options.bufferSize * sizeof(double)) != 0) {
+    if (posix_memalign(&allocation, CACHE_LINE_BYTES, bufferSize * sizeof(double)) != 0) {
         std::cerr << "failed to allocate cache-line-aligned buffer\n";
         return 1;
     }
 
     std::unique_ptr<double, decltype(&std::free)> buffer(static_cast<double*>(allocation), &std::free);
-    std::fill_n(buffer.get(), options.bufferSize, 0.0);
+    std::fill_n(buffer.get(), bufferSize, 0.0);
 
     volatile double* rawBuffer = buffer.get();
-    const size_t readOffset = (options.bufferSize - (options.writeGap % options.bufferSize)) % options.bufferSize;
+    const size_t readOffset = (bufferSize - (options.writeGap % bufferSize)) % bufferSize;
 
-    runDistractor(rawBuffer, options.bufferSize, readOffset);
+    runDistractor(rawBuffer, bufferSize, readOffset);
 }
