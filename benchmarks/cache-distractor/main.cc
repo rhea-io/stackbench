@@ -1,11 +1,15 @@
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <string>
 
+constexpr size_t CACHE_LINE_BYTES = 64;
+constexpr size_t CACHE_LINE_DOUBLES = CACHE_LINE_BYTES / sizeof(double);
 constexpr size_t DEFAULT_BUFFER_SIZE = 256 * 1024;
 constexpr size_t DEFAULT_WRITE_GAP = 8;
+constexpr size_t LOOP_UNROLL = 8;
 
 struct Options {
     size_t bufferSize = DEFAULT_BUFFER_SIZE;
@@ -90,6 +94,58 @@ bool parseOptions(int argc, char** argv, Options& options) {
     return true;
 }
 
+inline void touchCacheLine(volatile double* rawBuffer, size_t writeIndex, size_t readIndex) {
+    rawBuffer[writeIndex] = 1.0 + rawBuffer[readIndex];
+}
+
+inline void touchCacheLinesUnrolled(volatile double* rawBuffer, size_t writeIndex, size_t readIndex) {
+    touchCacheLine(rawBuffer, writeIndex, readIndex);
+    touchCacheLine(rawBuffer, writeIndex + CACHE_LINE_DOUBLES, readIndex + CACHE_LINE_DOUBLES);
+    touchCacheLine(rawBuffer, writeIndex + 2 * CACHE_LINE_DOUBLES, readIndex + 2 * CACHE_LINE_DOUBLES);
+    touchCacheLine(rawBuffer, writeIndex + 3 * CACHE_LINE_DOUBLES, readIndex + 3 * CACHE_LINE_DOUBLES);
+    touchCacheLine(rawBuffer, writeIndex + 4 * CACHE_LINE_DOUBLES, readIndex + 4 * CACHE_LINE_DOUBLES);
+    touchCacheLine(rawBuffer, writeIndex + 5 * CACHE_LINE_DOUBLES, readIndex + 5 * CACHE_LINE_DOUBLES);
+    touchCacheLine(rawBuffer, writeIndex + 6 * CACHE_LINE_DOUBLES, readIndex + 6 * CACHE_LINE_DOUBLES);
+    touchCacheLine(rawBuffer, writeIndex + 7 * CACHE_LINE_DOUBLES, readIndex + 7 * CACHE_LINE_DOUBLES);
+}
+
+void runDistractor(volatile double* rawBuffer, size_t bufferSize, size_t readOffset) {
+    constexpr size_t unrolledElements = CACHE_LINE_DOUBLES * LOOP_UNROLL;
+
+    while (true) {
+        size_t writeIndex = 0;
+        size_t readIndex = readOffset;
+
+        while (writeIndex + unrolledElements <= bufferSize && readIndex + unrolledElements <= bufferSize) {
+            touchCacheLinesUnrolled(rawBuffer, writeIndex, readIndex);
+            writeIndex += unrolledElements;
+            readIndex += unrolledElements;
+        }
+
+        while (writeIndex < bufferSize && readIndex < bufferSize) {
+            touchCacheLine(rawBuffer, writeIndex, readIndex);
+            writeIndex += CACHE_LINE_DOUBLES;
+            readIndex += CACHE_LINE_DOUBLES;
+        }
+
+        if (readIndex >= bufferSize) {
+            readIndex -= bufferSize;
+        }
+
+        while (writeIndex + unrolledElements <= bufferSize && readIndex + unrolledElements <= bufferSize) {
+            touchCacheLinesUnrolled(rawBuffer, writeIndex, readIndex);
+            writeIndex += unrolledElements;
+            readIndex += unrolledElements;
+        }
+
+        while (writeIndex < bufferSize) {
+            touchCacheLine(rawBuffer, writeIndex, readIndex);
+            writeIndex += CACHE_LINE_DOUBLES;
+            readIndex += CACHE_LINE_DOUBLES;
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     Options options;
     if (!parseOptions(argc, argv, options)) {
@@ -97,13 +153,22 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    auto buffer = std::make_unique<double[]>(options.bufferSize);
+    if (options.bufferSize > std::numeric_limits<size_t>::max() / sizeof(double)) {
+        std::cerr << "--buffer-size is too large\n";
+        return 1;
+    }
+
+    void* allocation = nullptr;
+    if (posix_memalign(&allocation, CACHE_LINE_BYTES, options.bufferSize * sizeof(double)) != 0) {
+        std::cerr << "failed to allocate cache-line-aligned buffer\n";
+        return 1;
+    }
+
+    std::unique_ptr<double, decltype(&std::free)> buffer(static_cast<double*>(allocation), &std::free);
+    std::fill_n(buffer.get(), options.bufferSize, 0.0);
+
     volatile double* rawBuffer = buffer.get();
     const size_t readOffset = (options.bufferSize - (options.writeGap % options.bufferSize)) % options.bufferSize;
 
-    while(true) {
-        for (size_t i = 0; i < options.bufferSize; i += 8) {
-            rawBuffer[i] = 1.0 + rawBuffer[(i + readOffset) % options.bufferSize];
-        }
-    }
+    runDistractor(rawBuffer, options.bufferSize, readOffset);
 }
