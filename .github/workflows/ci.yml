@@ -44,7 +44,15 @@ jobs:
           - benchmarks.redis.default
           - benchmarks.iperf.default
           - benchmarks.h2o.default
+          - benchmarks.h2o.ix
+          - benchmarks.h2o.mtcp
+          - benchmarks.h2o.tas
+          - benchmarks.h2o.lyco
           - benchmarks.spdk.default
+          - benchmarks.spdk.ix
+          - benchmarks.spdk.mtcp
+          - benchmarks.spdk.tas
+          - benchmarks.spdk.lyco
           - benchmarks.memtier.default
           - deps.dpdk
           - stacks.ix.default
@@ -68,6 +76,16 @@ jobs:
       - name: Build ${{ matrix.package }}
         run: nix build .#${{ matrix.package }}
 
+      - name: Check TAS epoll migration rollback
+        if: matrix.package == 'stacks.tas.default'
+        run: |
+          sh stacks/tas/tests/libtas/test-epoll-ctl.sh
+          CFLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer -g' sh stacks/tas/tests/libtas/test-epoll-ctl.sh
+
+      - name: Check bounded evalsync cleanup
+        if: matrix.package == 'frameworks.evalsync'
+        run: timeout 15s python3 frameworks/evalsync/cpp/test/cleanup.py result/lib/libevalsync.so
+
       - name: Smoke-test H2O HTTP and evalsync
         if: matrix.package == 'benchmarks.h2o.default'
         run: |
@@ -79,3 +97,4 @@ jobs:
         run: |
           nix build .#frameworks.evalsync -o result-evalsync
           result-evalsync/bin/python result/libexec/spdk/runtime_smoke.py --evalsync
+          result-evalsync/bin/python result/libexec/spdk/runtime_smoke.py --external-eal --evalsync
