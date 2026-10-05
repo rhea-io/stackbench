@@ -1,0 +1,2 @@
+- Never mix changes from `frameworks/`, `stacks/`, and `benchmarks/` in the same commit; split cross-layer work into separate, dependency-ordered commits.
+- Write commit messages using [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/): `<type>[optional scope]: <description>` (for example, `fix(spdk): correct reactor placement`); use `feat` for new features, `fix` for bug fixes, and mark breaking changes with `!` or a `BREAKING CHANGE:` footer.
