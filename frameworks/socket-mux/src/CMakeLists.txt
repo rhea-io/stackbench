@@ -54,6 +54,7 @@ if (TRACEPOINT)
     )
 endif()
 
+target_compile_options(socket_mux PRIVATE -Werror=return-type)
 target_compile_options(socket_mux PUBLIC ${SANITIZER_FLAGS})
 
 target_link_options(socket_mux PUBLIC ${SANITIZER_FLAGS})

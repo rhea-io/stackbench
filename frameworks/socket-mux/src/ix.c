@@ -24,6 +24,7 @@ int mux_init(struct mux_initializer *initializer) {
 
 int mux_fini() {
     ix_fini();
+    return 0;
 }
 
 int mux_thread_init(BACKEND_THREAD_INITIALIZER *initializer) {
