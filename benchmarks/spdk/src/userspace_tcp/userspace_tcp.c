@@ -141,6 +141,19 @@ static int utcp_sock_impl_get_opts(struct spdk_sock_impl_opts *opts,
     return 0;
 }
 
+/* utcp has no TLS or zero-copy setup/completion implementation.  Reject
+ * requests rather than reporting success while sending plaintext/copied data. */
+static int utcp_validate_impl_opts(const struct spdk_sock_impl_opts *opts) {
+    if (opts->enable_zerocopy_send || opts->enable_zerocopy_send_server ||
+        opts->enable_zerocopy_send_client || opts->tls_version ||
+        opts->enable_ktls || opts->psk_key || opts->psk_key_size ||
+        opts->psk_identity || opts->get_key || opts->tls_cipher_suites) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    return 0;
+}
+
 static int utcp_sock_impl_set_opts(const struct spdk_sock_impl_opts *opts,
                                    size_t len) {
     if (!opts) {
@@ -149,7 +162,12 @@ static int utcp_sock_impl_set_opts(const struct spdk_sock_impl_opts *opts,
     }
 
     assert(sizeof(*opts) >= len);
-    utcp_sock_copy_impl_opts(&g_spdk_utcp_sock_impl_opts, opts, len);
+    struct spdk_sock_impl_opts candidate = g_spdk_utcp_sock_impl_opts;
+    utcp_sock_copy_impl_opts(&candidate, opts, len);
+    if (utcp_validate_impl_opts(&candidate) != 0) {
+        return -1;
+    }
+    g_spdk_utcp_sock_impl_opts = candidate;
 
     return 0;
 }
@@ -389,6 +407,7 @@ utcp_sock_alloc(int fd, struct spdk_sock_impl_opts *impl_opts,
 
     sock->fd = fd;
     sock->accept_epfd = -1;
+    sock->placement_id = -1;
     memcpy(&sock->base.impl_opts, impl_opts, sizeof(*impl_opts));
     utcp_sock_init(sock, enable_zero_copy);
 
@@ -404,6 +423,11 @@ static int utcp_fd_create(struct addrinfo *res, struct spdk_sock_opts *opts,
     int to;
 #endif
 
+    /* is_ipv4/is_ipv6 and the userspace backends only implement IPv4. */
+    if (res->ai_family != AF_INET) {
+        errno = EAFNOSUPPORT;
+        return -1;
+    }
     fd = mux_socket(res->ai_family, res->ai_socktype, res->ai_protocol);
     if (fd < 0) {
         /* error */
@@ -473,6 +497,15 @@ static __thread int spdk_thread_index = 0;
 static __thread BACKEND_THREAD_INITIALIZER thread_initializer;
 
 static int ensure_thread_init_barrier(void) {
+    /* Upstream NVMe/TCP accepts on one reactor and distributes sockets to
+     * others. IX/mTCP descriptors belong to their creating context; the mux
+     * has no migration hook. Do not use a foreign context's descriptor. */
+    if ((mux_backend == MUX_BACKEND_IX || mux_backend == MUX_BACKEND_MTCP) &&
+        spdk_env_get_core_count() > 1) {
+        SPDK_ERRLOG("utcp: multicore IX/mTCP requires per-reactor accept or descriptor migration; unsupported\n");
+        errno = ENOTSUP;
+        return -1;
+    }
     if (thread_initialized) {
         return 0;
     }
@@ -510,8 +543,6 @@ static struct spdk_sock *utcp_sock_create(const char *ip, int port,
     struct addrinfo hints, *res, *res0;
     int fd, flag;
     int rc;
-    bool enable_zcopy_user_opts = true;
-    bool enable_zcopy_impl_opts = true;
 
     if (ensure_thread_init_barrier() < 0) {
         return NULL;
@@ -519,6 +550,9 @@ static struct spdk_sock *utcp_sock_create(const char *ip, int port,
 
     assert(opts != NULL);
     utcp_opts_get_impl_opts(opts, &impl_opts);
+    if (utcp_validate_impl_opts(&impl_opts) != 0) {
+        return NULL;
+    }
 
     if (ip == NULL) {
         return NULL;
@@ -579,7 +613,9 @@ static struct spdk_sock *utcp_sock_create(const char *ip, int port,
             }
             /* bind OK */
             rc = mux_listen(fd, 512);
-            mux_listen_postprocess(fd);
+            if (rc == 0) {
+                rc = mux_listen_postprocess(fd);
+            }
 
             if (rc != 0) {
                 SPDK_ERRLOG("listen() failed, errno = %d\n", errno);
@@ -587,7 +623,6 @@ static struct spdk_sock *utcp_sock_create(const char *ip, int port,
                 fd = -1;
                 break;
             }
-            enable_zcopy_impl_opts = impl_opts.enable_zerocopy_send_server;
         } else if (type == SPDK_SOCK_CREATE_CONNECT) {
             rc = mux_connect(fd, res->ai_addr, res->ai_addrlen);
             if (rc != 0) {
@@ -597,11 +632,10 @@ static struct spdk_sock *utcp_sock_create(const char *ip, int port,
                 fd = -1;
                 continue;
             }
-            enable_zcopy_impl_opts = impl_opts.enable_zerocopy_send_client;
         }
 
         flag = mux_fcntl(fd, F_GETFL, 0UL);
-        if (mux_fcntl(fd, F_SETFL, flag | O_NONBLOCK) < 0) {
+        if (flag < 0 || mux_fcntl(fd, F_SETFL, flag | O_NONBLOCK) < 0) {
             SPDK_ERRLOG(
                 "fcntl can't set nonblocking mode for socket, fd: %d (%d)\n",
                 fd, errno);
@@ -617,11 +651,7 @@ static struct spdk_sock *utcp_sock_create(const char *ip, int port,
         return NULL;
     }
 
-    /* Only enable zero copy for non-loopback and non-ssl sockets. */
-    enable_zcopy_user_opts = opts->zcopy && !sock_is_loopback(fd);
-
-    sock = utcp_sock_alloc(fd, &impl_opts,
-                           enable_zcopy_user_opts && enable_zcopy_impl_opts);
+    sock = utcp_sock_alloc(fd, &impl_opts, false);
     if (sock == NULL) {
         SPDK_ERRLOG("sock allocation failed\n");
         mux_close(fd);
@@ -668,6 +698,9 @@ static struct spdk_sock *utcp_sock_accept(struct spdk_sock *_sock) {
     int flag;
     EPOLL_EVENT_TYPE events[16];
 
+    if (ensure_thread_init_barrier() < 0) {
+        return NULL;
+    }
     memset(&sa, 0, sizeof(sa));
     salen = sizeof(sa);
 
@@ -697,8 +730,8 @@ static struct spdk_sock *utcp_sock_accept(struct spdk_sock *_sock) {
     fd = rc;
 
     flag = mux_fcntl(fd, F_GETFL, 0UL);
-    if ((!(flag & O_NONBLOCK)) &&
-        (mux_fcntl(fd, F_SETFL, flag | O_NONBLOCK) < 0)) {
+    if (flag < 0 || ((!(flag & O_NONBLOCK)) &&
+        (mux_fcntl(fd, F_SETFL, flag | O_NONBLOCK) < 0))) {
         SPDK_ERRLOG(
             "fcntl can't set nonblocking mode for socket, fd: %d (%d)\n", fd,
             errno);
@@ -1214,7 +1247,9 @@ utcp_sock_group_impl_get_optimal(struct spdk_sock *_sock,
     struct spdk_utcp_sock *sock = __utcp_sock(_sock);
     struct spdk_sock_group_impl *group_impl;
 
-    return sock->group_impl ? &sock->group_impl->base : hint;
+    /* Returning the hint marks it as an affinity decision and prevents NVMe/TCP
+     * from advancing its round-robin cursor. No assigned group means no preference. */
+    return sock->group_impl ? &sock->group_impl->base : NULL;
 }
 
 static struct spdk_sock_group_impl *utcp_sock_group_impl_create(void) {

@@ -267,7 +267,7 @@ static int g_file_optind; /* Index of first filename in argv */
 
 static inline void task_complete(struct perf_task *task);
 
-static void perf_set_sock_opts(const char *impl_name, const char *field,
+static int perf_set_sock_opts(const char *impl_name, const char *field,
                                uint32_t val, const char *valstr) {
     struct spdk_sock_impl_opts sock_opts = {};
     size_t opts_size = sizeof(sock_opts);
@@ -282,7 +282,7 @@ static void perf_set_sock_opts(const char *impl_name, const char *field,
                     "Failed to get opts for sock impl %s: error %d (%s)\n",
                     impl_name, errno, strerror(errno));
         }
-        return;
+        return -1;
     }
 
     if (opts_size != sizeof(sock_opts)) {
@@ -295,7 +295,7 @@ static void perf_set_sock_opts(const char *impl_name, const char *field,
 
     if (!field) {
         fprintf(stderr, "Warning: no socket opts field specified\n");
-        return;
+        return -1;
     } else if (strcmp(field, "enable_zerocopy_send_client") == 0) {
         sock_opts.enable_zerocopy_send_client = val;
     } else if (strcmp(field, "tls_version") == 0) {
@@ -305,27 +305,27 @@ static void perf_set_sock_opts(const char *impl_name, const char *field,
     } else if (strcmp(field, "psk_path") == 0) {
         if (!valstr) {
             fprintf(stderr, "No socket opts value specified\n");
-            return;
+            return -1;
         }
         g_psk = calloc(1, SPDK_TLS_PSK_MAX_LEN + 1);
         if (g_psk == NULL) {
             fprintf(stderr, "Failed to allocate memory for psk\n");
-            return;
+            return -1;
         }
         FILE *psk_file = fopen(valstr, "r");
         if (psk_file == NULL) {
             fprintf(stderr, "Could not open PSK file\n");
-            return;
+            return -1;
         }
         if (fscanf(psk_file, "%" SPDK_STRINGIFY(SPDK_TLS_PSK_MAX_LEN) "s",
                    g_psk) != 1) {
             fprintf(stderr, "Could not retrieve PSK from file\n");
             fclose(psk_file);
-            return;
+            return -1;
         }
         if (fclose(psk_file)) {
             fprintf(stderr, "Failed to close PSK file\n");
-            return;
+            return -1;
         }
     } else if (strcmp(field, "zerocopy_threshold") == 0) {
         sock_opts.zerocopy_threshold = val;
@@ -333,14 +333,16 @@ static void perf_set_sock_opts(const char *impl_name, const char *field,
         fprintf(stderr,
                 "Warning: invalid or unprocessed socket opts field: %s\n",
                 field);
-        return;
+        return -1;
     }
 
     if (spdk_sock_impl_set_opts(impl_name, &sock_opts, opts_size)) {
         fprintf(stderr,
                 "Failed to set %s: %d for sock impl %s : error %d (%s)\n",
                 field, val, impl_name, errno, strerror(errno));
+        return -1;
     }
+    return 0;
 }
 
 static void nvme_perf_reset_sgl(void *ref, uint32_t sgl_offset) {
@@ -2288,11 +2290,15 @@ static int parse_args(int argc, char **argv, struct spdk_env_opts *env_opts) {
             break;
         case PERF_DISABLE_KTLS:
             ssl_used = true;
-            perf_set_sock_opts("ssl", "ktls", 0, NULL);
+            if (perf_set_sock_opts("ssl", "ktls", 0, NULL) != 0) {
+                return 1;
+            }
             break;
         case PERF_ENABLE_KTLS:
             ssl_used = true;
-            perf_set_sock_opts("ssl", "ktls", 1, NULL);
+            if (perf_set_sock_opts("ssl", "ktls", 1, NULL) != 0) {
+                return 1;
+            }
             break;
         case PERF_TLS_VERSION:
             ssl_used = true;
@@ -2301,21 +2307,31 @@ static int parse_args(int argc, char **argv, struct spdk_env_opts *env_opts) {
                 fprintf(stderr, "Illegal tls version value %s\n", optarg);
                 return val;
             }
-            perf_set_sock_opts("ssl", "tls_version", val, NULL);
+            if (perf_set_sock_opts("ssl", "tls_version", val, NULL) != 0) {
+                return 1;
+            }
             break;
         case PERF_PSK_PATH:
             ssl_used = true;
-            perf_set_sock_opts("ssl", "psk_path", 0, optarg);
+            if (perf_set_sock_opts("ssl", "psk_path", 0, optarg) != 0) {
+                return 1;
+            }
             break;
         case PERF_PSK_IDENTITY:
             ssl_used = true;
-            perf_set_sock_opts("ssl", "psk_identity", 0, optarg);
+            if (perf_set_sock_opts("ssl", "psk_identity", 0, optarg) != 0) {
+                return 1;
+            }
             break;
         case PERF_DISABLE_ZCOPY:
-            perf_set_sock_opts(optarg, "enable_zerocopy_send_client", 0, NULL);
+            if (perf_set_sock_opts(optarg, "enable_zerocopy_send_client", 0, NULL) != 0) {
+                return 1;
+            }
             break;
         case PERF_ENABLE_ZCOPY:
-            perf_set_sock_opts(optarg, "enable_zerocopy_send_client", 1, NULL);
+            if (perf_set_sock_opts(optarg, "enable_zerocopy_send_client", 1, NULL) != 0) {
+                return 1;
+            }
             break;
         case PERF_USE_EVERY_CORE:
             g_use_every_core = true;
@@ -2441,8 +2457,10 @@ static int parse_args(int argc, char **argv, struct spdk_env_opts *env_opts) {
             return 1;
         }
 
-        perf_set_sock_opts(g_sock_threshold_impl, "zerocopy_threshold",
-                           g_sock_zcopy_threshold, NULL);
+        if (perf_set_sock_opts(g_sock_threshold_impl, "zerocopy_threshold",
+                           g_sock_zcopy_threshold, NULL) != 0) {
+            return 1;
+        }
     }
 
     if (g_number_ios && g_warmup_time_in_sec) {
@@ -2759,20 +2777,20 @@ static void *nvme_poll_ctrlrs(void *arg) {
 
 static void sig_handler(int signo) {
     static volatile bool signal_received = false;
-    
+
     if (signal_received) {
         /* Second signal - force exit immediately */
         exit(-1);
     }
-    
+
     signal_received = true;
     g_exit = true;
-    
+
     /* Try to print stats immediately if we have valid data */
     if (g_tsc_rate > 0 && g_num_workers > 0) {
         /* Calculate elapsed time from signal reception time */
         uint64_t current_tsc = spdk_get_ticks();
-        
+
         /* If we don't have a start time recorded, it means warmup period hasn't ended yet
          * In this case, exit directly without printing misleading warmup results */
         if (g_experiment_start_tsc == 0) {
@@ -2963,6 +2981,7 @@ cleanup:
     unregister_controllers();
     unregister_workers();
 
+    evalsync_fini();
     spdk_env_fini();
     mux_fini();
 

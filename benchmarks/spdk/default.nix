@@ -37,7 +37,7 @@ let
         propagatedBuildInputs = with pkgs; [ libuuid openssl liburing libaio ];
         nativeBuildInputs = with pkgs; [ git yasm pkg-config python3 ];
         dontStrip = true;
-        postPatch = "patchShebangs ." + pkgs.lib.optionalString (compiler == "clang") ''
+        postPatch = "patchShebangs .\n" + pkgs.lib.optionalString (compiler == "clang") ''
           substituteInPlace mk/spdk.common.mk --replace-fail " -fno-shrink-wrap" ""
         '';
         enableParallelBuilding = true;

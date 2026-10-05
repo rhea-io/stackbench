@@ -74,7 +74,7 @@ int main(int argc, char **argv) {
                                             required_argument, NULL,
                                             SOCKET_MUX_OPTION_EXTRA_MAGIC_VAL},
                                            {0, 0, 0, 0}};
-    
+
     evalsync_init_env();
 
     /* default value in opts */
@@ -98,6 +98,7 @@ int main(int argc, char **argv) {
     /* Blocks until the application is exiting */
     rc = spdk_app_start(&opts, nvmf_tgt_started, NULL);
     spdk_app_fini();
+    evalsync_fini();
     mux_fini();
     return rc;
 }
