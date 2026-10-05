@@ -29,6 +29,10 @@
 #include "h2o/multithread.h"
 
 struct st_h2o_multithread_queue_t {
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    h2o_loop_t *loop;
+    h2o_timer_t timer;
+#endif
 #if H2O_USE_LIBUV
     uv_async_t async;
 #else
@@ -123,13 +127,26 @@ static void init_async(h2o_multithread_queue_t *queue, h2o_loop_t *loop)
 
 #endif
 
-#if !defined (H2O_USE_SOCKET_MUX_POLL)
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+static void on_queue_timer(h2o_timer_t *timer)
+{
+    h2o_multithread_queue_t *queue = H2O_STRUCT_FROM_MEMBER(h2o_multithread_queue_t, timer, timer);
+    queue_cb(queue);
+    /* ponytail: 10ms notification latency; replace with a mux-native wakeup when available. */
+    h2o_timer_link(queue->loop, 10, &queue->timer);
+}
+#endif
+
 h2o_multithread_queue_t *h2o_multithread_create_queue(h2o_loop_t *loop)
 {
     h2o_multithread_queue_t *queue = h2o_mem_alloc(sizeof(*queue));
     memset(queue, 0, sizeof(*queue));
 
-#if H2O_USE_LIBUV
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    queue->loop = loop;
+    queue->timer.cb = on_queue_timer;
+    h2o_timer_link(loop, 10, &queue->timer);
+#elif H2O_USE_LIBUV
     uv_async_init(loop, &queue->async, (uv_async_cb)queue_cb);
 #else
     init_async(queue, loop);
@@ -140,7 +157,6 @@ h2o_multithread_queue_t *h2o_multithread_create_queue(h2o_loop_t *loop)
 
     return queue;
 }
-#endif
 
 #if H2O_USE_LIBUV
 static void libuv_destroy_delayed(uv_handle_t *handle)
@@ -150,14 +166,16 @@ static void libuv_destroy_delayed(uv_handle_t *handle)
 }
 #endif
 
-#if !defined (H2O_USE_SOCKET_MUX_POLL)
 void h2o_multithread_destroy_queue(h2o_multithread_queue_t *queue)
 {
     assert(h2o_linklist_is_empty(&queue->receivers.active));
     assert(h2o_linklist_is_empty(&queue->receivers.inactive));
     pthread_mutex_destroy(&queue->mutex);
 
-#if H2O_USE_LIBUV
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    h2o_timer_unlink(&queue->timer);
+    free(queue);
+#elif H2O_USE_LIBUV
     uv_close((uv_handle_t *)&queue->async, libuv_destroy_delayed);
 #else
     h2o_socket_read_stop(queue->async.read);
@@ -169,7 +187,6 @@ void h2o_multithread_destroy_queue(h2o_multithread_queue_t *queue)
     free(queue);
 #endif
 }
-#endif
 
 void h2o_multithread_register_receiver(h2o_multithread_queue_t *queue, h2o_multithread_receiver_t *receiver,
                                        h2o_multithread_receiver_cb cb)
@@ -213,7 +230,9 @@ void h2o_multithread_send_message(h2o_multithread_receiver_t *receiver, h2o_mult
     pthread_mutex_unlock(&receiver->queue->mutex);
 
     if (do_send) {
-#if H2O_USE_LIBUV
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+        /* The owning loop drains messages on its timer; do not write a native FD. */
+#elif H2O_USE_LIBUV
         uv_async_send(&receiver->queue->async);
 #else
 #ifdef __linux__
@@ -240,7 +259,9 @@ h2o_loop_t *h2o_multithread_get_loop(h2o_multithread_queue_t *queue)
 {
     if (queue == NULL)
         return NULL;
-#if H2O_USE_LIBUV
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    return queue->loop;
+#elif H2O_USE_LIBUV
     return ((uv_handle_t *)&queue->async)->loop;
 #else
     return h2o_socket_get_loop(queue->async.read);

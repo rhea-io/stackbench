@@ -302,6 +302,7 @@ static struct {
     volatile sig_atomic_t shutdown_requested;
     h2o_barrier_t startup_sync_barrier_init;
     h2o_barrier_t startup_sync_barrier_post;
+    h2o_barrier_t shutdown_sync_barrier;
     struct {
         /* unused buffers exist to avoid false sharing of the cache line */
         char _unused1_avoir_false_sharing[32];
@@ -354,7 +355,11 @@ static struct {
     .state = {{0}},
     .crash_handler = "share/h2o/annotate-backtrace-symbols",
     .crash_handler_wait_pipe_close = 0,
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    .tcp_reuseport = 1,
+#else
     .tcp_reuseport = 0,
+#endif
     .ssl_zerocopy = 0,
     .ocsp_updater = {.capacity = H2O_DEFAULT_OCSP_UPDATER_MAX_THREADS},
 };
@@ -1898,6 +1903,14 @@ static int listener_setup_ssl(h2o_configurator_command_t *cmd, h2o_configurator_
     }
     if (neverbleed_node != NULL && (use_neverbleed = (int)h2o_configurator_get_one_of(cmd, *neverbleed_node, "off,on")) == -1)
         return -1;
+#if defined(H2O_USE_SOCKET_MUX_POLL) && !defined(USE_LINUX)
+    if (use_neverbleed) {
+        h2o_configurator_errprintf(cmd, neverbleed_node != NULL ? *neverbleed_node : *ssl_node,
+                                   "neverbleed is not supported by this socket-mux backend; "
+                                   "explicit neverbleed: OFF is required to opt into in-process private keys");
+        return -1;
+    }
+#endif
     if (http2_origin_frame_node != NULL) {
         switch ((*http2_origin_frame_node)->type) {
         case YOML_TYPE_SCALAR:
@@ -2665,6 +2678,12 @@ static int on_config_listen_element(h2o_configurator_command_t *cmd, h2o_configu
         return -1;
     }
 
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    if (strcmp(type, "tcp") != 0) {
+        h2o_configurator_errprintf(cmd, node, "socket-mux supports only TCP listeners (no UNIX or QUIC)");
+        return -1;
+    }
+#endif
     if (strcmp(type, "unix") == 0) {
 
         if (cc_node != NULL)
@@ -3298,11 +3317,24 @@ static int on_config_crash_handler_wait_pipe_close(h2o_configurator_command_t *c
 
 static int on_tcp_reuseport(h2o_configurator_command_t *cmd, h2o_configurator_context_t *ctx, yoml_t *node)
 {
-    return on_config_onoff(cmd, node, &conf.tcp_reuseport);
+    int ret = on_config_onoff(cmd, node, &conf.tcp_reuseport);
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    if (ret == 0 && !conf.tcp_reuseport) {
+        h2o_configurator_errprintf(cmd, node, "socket-mux requires tcp-reuseport: ON (per-worker listeners)");
+        return -1;
+    }
+#endif
+    return ret;
 }
 
 static int on_config_ssl_offload(h2o_configurator_command_t *cmd, h2o_configurator_context_t *ctx, yoml_t *node)
 {
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    if (h2o_configurator_get_one_of(cmd, node, "OFF") != 0) {
+        h2o_configurator_errprintf(cmd, node, "socket-mux requires ssl-offload: OFF");
+        return -1;
+    }
+#endif
     switch (h2o_configurator_get_one_of(cmd, node, "OFF,kernel,zerocopy")) {
     case 0:
         h2o_socket_use_ktls = 0;
@@ -3482,7 +3514,7 @@ static void on_sigterm(int notify_threads)
 {
     if (conf.shutdown_requested) {
         fprintf(stderr, "received SIGTERM again, exits directly\n");
-        exit(-1);
+        _exit(1);
     }
     conf.shutdown_requested = 1;
     if (notify_threads)
@@ -4187,13 +4219,10 @@ H2O_NORETURN static void *run_loop(void *_thread_index)
     /* and start listening */
     update_listener_state(listeners);
 
-    /* Wait for all threads to become ready but before letting any of them serve connections, swap the signal handler for graceful
-     * shutdown, check (and exit) if SIGTERM has been received already. */
+    /* Wait for all threads before serving; an early SIGTERM follows the same coordinated drain path. */
     h2o_barrier_wait(&conf.startup_sync_barrier_init);
     if (thread_index == 0) {
         h2o_set_signal_handler(SIGTERM, on_sigterm_set_flag_notify_threads);
-        if (conf.shutdown_requested)
-            exit(0);
         fprintf(stderr, "h2o server (pid:%d) is ready to serve requests with %zu threads\n", (int)getpid(), conf.thread_map.size);
 #if defined (H2O_USE_SOCKET_MUX_POLL)
         /* Every worker has initialized its listeners before the barrier above. */
@@ -4208,6 +4237,11 @@ H2O_NORETURN static void *run_loop(void *_thread_index)
         h2o_context_t *ctx = &conf.threads[thread_index].ctx;
         uint32_t max_wait = h2o_cleanup_thread(h2o_now(ctx->loop), ctx);
         update_listener_state(listeners);
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+        /* No native FD wakeup is safe on every mux backend. */
+        if (max_wait > 100)
+            max_wait = 100;
+#endif
         h2o_evloop_run(ctx->loop, max_wait);
     }
 
@@ -4229,16 +4263,21 @@ H2O_NORETURN static void *run_loop(void *_thread_index)
         }
     }
     h2o_context_request_shutdown(&conf.threads[thread_index].ctx);
+    h2o_context_close_idle_connections(&conf.threads[thread_index].ctx, SIZE_MAX, 0);
 
-    /* Wait until all the connections get closed. At least one worker thread that closed the last connection, turning
-     * `num_connections(0)` to zero, will exit from this loop. Other worker threads might get stuck, as `h2o_evloop_run` does not
-     * return when a different worker thread closes a connection. */
+    /* Poll even when another worker owns the remaining connections. */
     while (num_connections(0) != 0)
-        h2o_evloop_run(conf.threads[thread_index].ctx.loop, INT32_MAX);
-
-    /* More than one thread might reach here; take a lock so that the first thread does the cleanup. */
-    static pthread_mutex_t cleanup_lock = PTHREAD_MUTEX_INITIALIZER;
-    pthread_mutex_lock(&cleanup_lock);
+        h2o_evloop_run(conf.threads[thread_index].ctx.loop, 100);
+    /* Flush deferred socket disposal before reporting this worker drained. */
+    h2o_evloop_run(conf.threads[thread_index].ctx.loop, 0);
+    h2o_barrier_wait(&conf.shutdown_sync_barrier);
+    if (thread_index != 0)
+        pthread_exit(NULL);
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    /* Only the process-scoped evalsync owner may report completion. */
+    evalsync_stop();
+    evalsync_fini();
+#endif
 
     /* remove the pid file */
     if (conf.pid_file != NULL)
@@ -4828,6 +4867,11 @@ int main(int argc, char **argv)
     }
 
 #if defined (H2O_USE_SOCKET_MUX_POLL)
+    /* Server::Starter passes kernel FDs, not backend-owned mux listeners. */
+    if (conf.run_mode == RUN_MODE_MASTER || conf.run_mode == RUN_MODE_DAEMON || getenv(SERVER_STARTER_PORT) != NULL) {
+        fprintf(stderr, "socket-mux does not support master/daemon mode or inherited Server::Starter listeners\n");
+        return EX_CONFIG;
+    }
     fprintf(stderr, "remain %d arguments \n", argc);
 
     struct mux_initializer mux_initializer = {
@@ -5062,6 +5106,7 @@ int main(int argc, char **argv)
     assert(conf.thread_map.size != 0);
     h2o_barrier_init(&conf.startup_sync_barrier_init, conf.thread_map.size);
     h2o_barrier_init(&conf.startup_sync_barrier_post, conf.thread_map.size);
+    h2o_barrier_init(&conf.shutdown_sync_barrier, conf.thread_map.size);
 
     /* launch threads that fetch OCSP responses for stapling */
     h2o_sem_set_capacity(&conf.ocsp_updater.semaphore, conf.ocsp_updater.capacity);

@@ -848,7 +848,11 @@ static void on_connection_ready(struct st_h2o_http1client_t *client)
 
     client->super._cb.on_head = client->super._cb.on_connect(&client->super, NULL, &method, &url, (const h2o_header_t **)&headers,
                                                              &num_headers, &body, &client->proceed_req, &props, client->_origin);
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    client->_app_prefers_pipe_reader = 0; /* splice requires native FDs */
+#else
     client->_app_prefers_pipe_reader = props.prefer_pipe_reader;
+#endif
 
     if (client->super._cb.on_head == NULL) {
         close_client(client);

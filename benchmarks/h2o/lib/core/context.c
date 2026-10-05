@@ -89,10 +89,8 @@ void h2o_context_init(h2o_context_t *ctx, h2o_loop_t *loop, h2o_globalconf_t *co
     memset(ctx, 0, sizeof(*ctx));
     ctx->loop = loop;
     ctx->globalconf = config;
-#if !defined (H2O_USE_SOCKET_MUX_POLL)
     ctx->queue = h2o_multithread_create_queue(loop);
     h2o_multithread_register_receiver(ctx->queue, &ctx->receivers.hostinfo_getaddr, h2o_hostinfo_getaddr_receiver);
-#endif
     ctx->filecache = h2o_filecache_create(config->filecache.capacity);
 
     h2o_linklist_init_anchor(&ctx->_conns.active);
@@ -103,9 +101,7 @@ void h2o_context_init(h2o_context_t *ctx, h2o_loop_t *loop, h2o_globalconf_t *co
     ctx->proxy.client_ctx.connect_timeout = ctx->globalconf->proxy.connect_timeout;
     ctx->proxy.client_ctx.first_byte_timeout = ctx->globalconf->proxy.first_byte_timeout;
     ctx->proxy.client_ctx.keepalive_timeout = ctx->globalconf->proxy.keepalive_timeout;
-#if !defined (H2O_USE_SOCKET_MUX_POLL)
     ctx->proxy.client_ctx.getaddr_receiver = &ctx->receivers.hostinfo_getaddr;
-#endif
     ctx->proxy.client_ctx.http2.latency_optimization = ctx->globalconf->http2.latency_optimization;
     ctx->proxy.client_ctx.max_buffer_size = ctx->globalconf->proxy.max_buffer_size;
     ctx->proxy.client_ctx.http2.max_concurrent_streams = ctx->globalconf->proxy.http2.max_concurrent_streams;
@@ -165,11 +161,9 @@ void h2o_context_dispose(h2o_context_t *ctx)
     }
     free(ctx->storage.entries);
 
-#if !defined (H2O_USE_SOCKET_MUX_POLL)
     /* TODO assert that the all the getaddrinfo threads are idle */
     h2o_multithread_unregister_receiver(ctx->queue, &ctx->receivers.hostinfo_getaddr);
     h2o_multithread_destroy_queue(ctx->queue);
-#endif
 
     if (ctx->_timestamp_cache.value != NULL)
         h2o_mem_release_shared(ctx->_timestamp_cache.value);

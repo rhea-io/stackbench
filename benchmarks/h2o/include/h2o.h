@@ -634,7 +634,6 @@ struct st_h2o_context_t {
      */
     h2o_globalconf_t *globalconf;
 
-#if !defined(H2O_USE_SOCKET_MUX_POLL)
     /**
      * queue for receiving messages from other contexts
      */
@@ -645,7 +644,6 @@ struct st_h2o_context_t {
     struct {
         h2o_multithread_receiver_t hostinfo_getaddr;
     } receivers;
-#endif
 
     /**
      * open file cache

@@ -574,6 +574,12 @@ void h2o_socketpool_cancel_connect(h2o_socketpool_connect_request_t *req)
 
 int h2o_socketpool_return(h2o_socketpool_t *pool, h2o_socket_t *sock)
 {
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    /* Backend FDs cannot migrate through the shared cross-worker pool.
+     * ponytail: reconnect upstreams; add per-worker pools if reuse is needed. */
+    h2o_socket_close(sock);
+    return 0;
+#endif
     struct pool_entry_t *entry;
     struct on_close_data_t *close_data;
     size_t target;
