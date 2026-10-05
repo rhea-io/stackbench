@@ -43,6 +43,8 @@
   } while (0)
 //#define EPOLL_DEBUG(x...) fprintf(stderr, x)
 
+static uint64_t next_registration_id;
+
 static inline void es_add_inactive(struct epoll_socket *es);
 static inline void es_activate(struct epoll_socket *es);
 static inline void es_deactivate(struct epoll_socket *es);
@@ -82,13 +84,38 @@ int tas_epoll_create1(int flags) {
   return fd;
 }
 
+/* The unlocked move may allow DEL/re-ADD or fd reuse. Only undo our ADD,
+ * never a replacement binding, and never retain the old binding pointer. */
+static void epoll_rollback_add(int epfd, int fd, uint64_t registration_id) {
+  struct epoll *ep;
+  struct socket *s;
+  struct epoll_socket *es;
+
+  if (flextcp_fd_elookup(epfd, &ep) != 0)
+    return;
+  if (flextcp_fd_slookup(fd, &s) == 0) {
+    for (es = s->eps; es != NULL; es = es->so_next) {
+      if (es->ep == ep && es->registration_id == registration_id) {
+        es_remove_sock(es);
+        es_remove_ep(es);
+        free(es);
+        ep->num_tas--;
+        break;
+      }
+    }
+    flextcp_fd_srelease(fd, s);
+  }
+  flextcp_fd_erelease(epfd, ep);
+}
+
 int tas_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
   struct epoll *ep;
   struct socket *s;
   struct epoll_socket *es;
   int ret = 0;
   uint32_t em;
-  int linux_fd = 0;
+  int move_conn = 0;
+  uint64_t registration_id = 0;
 
   EPOLL_DEBUG("flextcp_epoll_ctl(%d, %d, %d, {events=%x})\n", epfd, op, fd,
               (event != NULL ? event->events : -1));
@@ -100,7 +127,6 @@ int tas_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
 
   /* handle linux fds */
   if (flextcp_fd_slookup(fd, &s) != 0) {
-    linux_fd = 1;
     /* this is a linux fd */
     if ((ret = tas_libc_epoll_ctl(epfd, op, fd, event)) != 0) {
       goto out;
@@ -135,11 +161,9 @@ int tas_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
 
   /* execute operation */
   if (op == EPOLL_CTL_ADD) {
-    ep->num_tas++;
-
     /* add fd to epoll */
     if (es != NULL) {
-      /* socket not on this epoll */
+      /* socket already on this epoll */
       errno = EEXIST;
       ret = -1;
       goto out_sock;
@@ -176,6 +200,11 @@ int tas_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
     if ((s->ep_events & es->mask) != 0) {
       es_activate(es);
     }
+    ep->num_tas++;
+    es->registration_id = registration_id =
+        __atomic_add_fetch(&next_registration_id, 1, __ATOMIC_RELAXED);
+    move_conn = s->type == SOCK_CONNECTION &&
+                s->data.connection.status == SOC_CONNECTED;
   } else if (op == EPOLL_CTL_MOD) {
     /* modify fd in epoll */
 
@@ -192,7 +221,6 @@ int tas_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
     }
   } else if (op == EPOLL_CTL_DEL) {
     /* remove fd from epoll */
-    ep->num_tas--;
 
     if (es == NULL) {
       /* socket not on this epoll */
@@ -204,6 +232,7 @@ int tas_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
     es_remove_sock(es);
     es_remove_ep(es);
     free(es);
+    ep->num_tas--;
   } else {
     /* unknown operation */
     errno = EINVAL;
@@ -216,8 +245,13 @@ out_sock:
 out:
   flextcp_fd_erelease(epfd, ep);
 
-  if (!linux_fd)
-    tas_move_conn(fd);
+  /* Moving polls callbacks: neither the epoll nor socket lock may be held.
+   * Listeners and connections still opening have nothing to migrate. */
+  if (move_conn && (ret = tas_move_conn(fd)) != 0) {
+    int move_errno = errno;
+    epoll_rollback_add(epfd, fd, registration_id);
+    errno = move_errno;
+  }
 
   return ret;
 }

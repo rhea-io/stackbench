@@ -149,6 +149,7 @@ struct epoll_socket {
   struct epoll_socket *so_prev;
   struct epoll_socket *so_next;
 
+  uint64_t registration_id;
   epoll_data_t data;
   uint32_t mask;
   uint8_t active;

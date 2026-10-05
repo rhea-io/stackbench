@@ -1011,9 +1011,12 @@ int tas_sock_move(struct socket *s)
     socket_lock(s);
   } while (s->data.connection.move_status == INT_MIN);
   ret = s->data.connection.move_status;
-  if (ret == 0) {
-    s->data.connection.ctx = ctx;
+  if (ret != 0) {
+    /* Asynchronous status is success/failure, not an encoded errno. */
+    errno = EIO;
+    return -1;
   }
+  s->data.connection.ctx = ctx;
 
-  return ret;
+  return 0;
 }
