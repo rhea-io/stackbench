@@ -5,11 +5,11 @@ let
 in
 let
   makeNfv =
-    {
-      mlx5 ? true,
-      profiling ? false,
-      sanitizer ? null,
-      build_type ? "RelWithDebInfo",
+    { mlx5 ? true
+    , profiling ? false
+    , sanitizer ? null
+    , build_type ? "RelWithDebInfo"
+    ,
     }:
     let
       profilingArgs = if profiling then [ "-DPROFILING=ON" ] else [ ];
