@@ -147,6 +147,7 @@
         # packages must contain only derivations (for nix flake check)
         packages = {
           default = evalsync.combined;
+          evalsync-java = evalsync.java;
         };
 
         apps = {
