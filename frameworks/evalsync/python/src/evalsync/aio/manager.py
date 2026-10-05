@@ -124,6 +124,8 @@ class ExperimentManager:
         self.verbose = verbose
         self.enable_timing = enable_timing
         self.connected_workers: dict[str, ServiceState.ValueType] = {}
+        self.measuring_workers: set[str] = set()
+        self.measurement_done_workers: set[str] = set()
 
         # Built-in timing tracking
         if self.enable_timing:
@@ -241,11 +243,11 @@ class ExperimentManager:
             client_id = raw_client_id.decode()
             message = StateSync()
             StateSync.ParseFromString(message, raw_content)
+            old_state = self.connected_workers.get(client_id, ServiceState.INIT)
 
             # Capture timing information if enabled
             if self.enable_timing:
                 current_time = time.time()
-                old_state = self.connected_workers.get(client_id, ServiceState.INIT)
 
                 # Initialize worker timing if first time seen
                 if client_id not in self.worker_timings:
@@ -322,6 +324,16 @@ class ExperimentManager:
 
                 async with self.state_cond:
                     self.connected_workers[client_id] = message.state
+                    if message.state == ServiceState.MEASURING:
+                        self.measuring_workers.add(client_id)
+                    elif message.state == ServiceState.MEASURE_DONE:
+                        self.measuring_workers.add(client_id)
+                        self.measurement_done_workers.add(client_id)
+                    elif message.state == ServiceState.DONE and old_state in (
+                        ServiceState.MEASURING,
+                        ServiceState.MEASURE_DONE,
+                    ):
+                        self.measurement_done_workers.add(client_id)
                     self.state_cond.notify_all()
 
     async def wait_for_all_workers(self, timeout: float | None = None):
@@ -405,26 +417,26 @@ class ExperimentManager:
         """Wait for a specific worker to reach DONE or ERROR state."""
         await self.wait_for_end_of_workers([worker_id], timeout)
 
+    def all_workers_entered_measurement(self) -> bool:
+        """Return whether every expected worker has entered measurement."""
+        return (
+            len(self.connected_workers) == self.num_workers
+            and len(self.measuring_workers) == self.num_workers
+        )
+
     async def wait_for_all_measuring(self, timeout: float | None = None):
         """Wait for all workers to enter MEASURING state.
 
-        Uses transition history to detect if workers have entered MEASURING,
+        Uses measurement history to detect if workers have entered MEASURING,
         so it works even if some workers have already advanced past MEASURING.
 
         Workers that reach MEASURE_DONE/DONE/ERROR without entering MEASURING
         are treated as having satisfied the condition (they won't block forever).
 
-        Raises:
-            RuntimeError: If timing is not enabled for this manager.
+        Measurement history is tracked even when timing is disabled.
         """
-        if not self.enable_timing:
-            raise RuntimeError(
-                "wait_for_all_measuring requires enable_timing=True"
-            )
-
         def _worker_entered_measuring_or_finished(worker_id: str) -> bool:
-            timing = self.worker_timings.get(worker_id)
-            if timing and timing.measurement_start_time is not None:
+            if worker_id in self.measuring_workers:
                 return True
             state = self.connected_workers.get(worker_id, ServiceState.INIT)
             return state in (
@@ -454,17 +466,10 @@ class ExperimentManager:
         Returns as soon as any worker that was previously MEASURING transitions out,
         or any worker reaches MEASURE_DONE/DONE/ERROR without entering MEASURING.
 
-        Raises:
-            RuntimeError: If timing is not enabled for this manager.
+        Measurement history is tracked even when timing is disabled.
         """
-        if not self.enable_timing:
-            raise RuntimeError(
-                "wait_for_measuring_done requires enable_timing=True"
-            )
-
         def _worker_finished_measuring_or_done(worker_id: str) -> bool:
-            timing = self.worker_timings.get(worker_id)
-            if timing and timing.measurement_end_time is not None:
+            if worker_id in self.measurement_done_workers:
                 return True
             state = self.connected_workers.get(worker_id, ServiceState.INIT)
             return state in (

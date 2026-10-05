@@ -25,6 +25,8 @@ class ExperimentManager:
         self.num_workers = num_workers
         self.verbose = verbose
         self.connected_workers: dict[str, ServiceState.ValueType] = {}
+        self.measuring_workers: set[str] = set()
+        self.measurement_done_workers: set[str] = set()
 
         self.state_socket_path = f"ipc:///tmp/{experiment_id}-STATE"
         self.state_socket = self.context.socket(zmq.ROUTER)
@@ -91,6 +93,7 @@ class ExperimentManager:
             client_id = raw_client_id.decode()
             message = StateSync()
             StateSync.ParseFromString(message, raw_content)
+            old_state = self.connected_workers.get(client_id, ServiceState.INIT)
 
             if self.verbose:
                 msg_str = text_format.MessageToString(message, as_one_line=True)
@@ -116,6 +119,16 @@ class ExperimentManager:
 
             async with self.state_cond:
                 self.connected_workers[client_id] = message.state
+                if message.state == ServiceState.MEASURING:
+                    self.measuring_workers.add(client_id)
+                elif message.state == ServiceState.MEASURE_DONE:
+                    self.measuring_workers.add(client_id)
+                    self.measurement_done_workers.add(client_id)
+                elif message.state == ServiceState.DONE and old_state in (
+                    ServiceState.MEASURING,
+                    ServiceState.MEASURE_DONE,
+                ):
+                    self.measurement_done_workers.add(client_id)
                 self.state_cond.notify_all()
 
     async def wait_for_all_workers(self, timeout: float | None = None):
@@ -198,6 +211,35 @@ class ExperimentManager:
     ):
         """Wait for a specific worker to reach DONE or ERROR state."""
         await self.wait_for_end_of_workers([worker_id], timeout)
+
+    def all_workers_entered_measurement(self) -> bool:
+        """Return whether every expected worker has entered measurement."""
+        return (
+            len(self.connected_workers) == self.num_workers
+            and len(self.measuring_workers) == self.num_workers
+        )
+
+    async def wait_for_all_measuring(self, timeout: float | None = None):
+        """Wait until every expected worker has entered measurement."""
+        async with self.state_cond:
+            try:
+                await asyncio.wait_for(
+                    self.state_cond.wait_for(self.all_workers_entered_measurement),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                pass
+
+    async def wait_for_measuring_done(self, timeout: float | None = None):
+        """Wait until any worker has completed its measured phase."""
+        async with self.state_cond:
+            try:
+                await asyncio.wait_for(
+                    self.state_cond.wait_for(lambda: bool(self.measurement_done_workers)),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                pass
 
     async def _send(self, client_id: str, message: Message):
         """Send a message to a specific worker."""
