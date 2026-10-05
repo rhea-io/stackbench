@@ -43,6 +43,8 @@ jobs:
           - benchmarks.masstree.default
           - benchmarks.redis.default
           - benchmarks.iperf.default
+          - benchmarks.h2o.default
+          - benchmarks.spdk.default
           - benchmarks.memtier.default
           - deps.dpdk
           - stacks.ix.default
@@ -65,3 +67,15 @@ jobs:
 
       - name: Build ${{ matrix.package }}
         run: nix build .#${{ matrix.package }}
+
+      - name: Smoke-test H2O HTTP and evalsync
+        if: matrix.package == 'benchmarks.h2o.default'
+        run: |
+          nix build .#frameworks.evalsync -o result-evalsync
+          result-evalsync/bin/python benchmarks/h2o/smoke-test.py result/bin/h2o --evalsync
+
+      - name: Smoke-test SPDK NVMe/TCP and evalsync
+        if: matrix.package == 'benchmarks.spdk.default'
+        run: |
+          nix build .#frameworks.evalsync -o result-evalsync
+          result-evalsync/bin/python result/libexec/spdk/runtime_smoke.py --evalsync

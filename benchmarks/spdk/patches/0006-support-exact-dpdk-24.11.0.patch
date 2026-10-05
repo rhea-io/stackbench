@@ -1,0 +1,20 @@
+--- a/lib/env_dpdk/pci_dpdk.c
++++ b/lib/env_dpdk/pci_dpdk.c
+@@ -39,7 +39,16 @@
+ 		}
+ 	}
+ 
+-	/* Anything 24.x or higher is not supported. */
++	/* Backport the exact shared DPDK version from SPDK v25.05: its 22.11
++	 * private PCI headers are identical and it uses fn_table_2211 for 24.11.
++	 * Do not accept other minor releases or development suffixes implicitly.
++	 */
++	if (year == 24 && month == 11 && minor == 0 && release[0] == '\0') {
++		g_dpdk_fn_table = &fn_table_2211;
++		return 0;
++	}
++
++	/* Anything else 24.x or higher is not supported. */
+ 	if (year > 23) {
+ 		SPDK_ERRLOG("DPDK version %d.%02d.%d not supported.\n", year, month, minor);
+ 		return -EINVAL;

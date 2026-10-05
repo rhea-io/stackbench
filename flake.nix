@@ -48,6 +48,8 @@
         masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux; };
         redis = import ./benchmarks/redis { inherit pkgs evalsync; };
         iperf = import ./benchmarks/iperf { inherit pkgs libs evalsync socket-mux; };
+        h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux; };
+        spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux; };
         memtier = import ./benchmarks/memtier_benchmark { inherit pkgs libs evalsync; };
         nginx = import ./benchmarks/nginx { inherit pkgs evalsync; };
         wrk2 = import ./benchmarks/wrk2 { inherit pkgs evalsync; };
@@ -114,6 +116,24 @@
               lyco = iperf.lyco;
               make = iperf.makeIperf;
             };
+            h2o = {
+              default = h2o.default;
+              linux = h2o.linux;
+              ix = h2o.ix;
+              mtcp = h2o.mtcp;
+              tas = h2o.tas;
+              lyco = h2o.lyco;
+              make = h2o.makeH2O;
+            };
+            spdk = {
+              default = spdk.default;
+              linux = spdk.linux;
+              ix = spdk.ix;
+              mtcp = spdk.mtcp;
+              tas = spdk.tas;
+              lyco = spdk.lyco;
+              make = spdk.makeSpdk;
+            };
             memtier = {
               default = memtier.default;
               make = memtier.makeMemtierBenchmark;
@@ -160,7 +180,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas socket-mux masstree redis iperf memtier nginx wrk2 memcached cache-distractor nfv;
+          inherit evalsync libs ix mtcp tas socket-mux masstree redis iperf h2o spdk memtier nginx wrk2 memcached cache-distractor nfv;
         };
 
         devShells.default = pkgs.mkShell {
@@ -179,7 +199,7 @@
             echo "  nix build .#stacks.{ix,mtcp,tas}"
             echo "  nix build .#frameworks.{evalsync,socket-mux}"
             echo "  nix build .#deps.dpdk"
-            echo "  nix build .#benchmarks.{masstree,redis,iperf,memtier,nginx,wrk2,memcached,cache-distractor,nfv}.default"
+            echo "  nix build .#benchmarks.{masstree,redis,iperf,h2o,spdk,memtier,nginx,wrk2,memcached,cache-distractor,nfv}.default"
             echo ""
             echo "Custom benchmark builds via .make function:"
             echo "  nix build --impure --expr '(builtins.getFlake \"path:.\").legacyPackages.x86_64-linux.benchmarks.masstree.make { backend = \"ix\"; profiling = true; }'"

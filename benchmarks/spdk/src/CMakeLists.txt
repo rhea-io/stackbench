@@ -1,0 +1,70 @@
+add_subdirectory(userspace_tcp)
+
+add_library(spdk_combined INTERFACE)
+
+set(SPDK_MODULES
+    PkgConfig::SPDK_BDEV_MALLOC
+    PkgConfig::SPDK_BDEV_NULL
+    PkgConfig::SPDK_SOCK_POSIX
+    PkgConfig::SPDK_ACCEL_IOAT
+    PkgConfig::SPDK_IOAT
+
+    PkgConfig::SPDK_EVENT
+    PkgConfig::SPDK_EVENT_NVMF
+    PkgConfig::SPDK_EVENT_NBD
+
+    PkgConfig::SPDK_ENV_DPDK
+    PkgConfig::SPDK_ENV_DPDK_RPC
+)
+
+# Keep SPDK module constructors and the utcp registration constructor.
+target_link_libraries(spdk_combined INTERFACE
+    -Wl,--whole-archive -Wl,--no-as-needed
+    ${SPDK_MODULES} sock_userspace_tcp
+    -Wl,--no-whole-archive
+    evalsync::evalsync socket_mux m uuid ssl crypto aio
+)
+target_compile_definitions(spdk_combined INTERFACE SOCKET_MUX)
+
+add_executable(nvmf_tgt_userspace
+    nvmf_main.c
+)
+
+target_compile_options(nvmf_tgt_userspace PUBLIC
+    ${PROFILING_FLAGS}
+)
+
+target_link_libraries(nvmf_tgt_userspace PUBLIC
+    spdk_combined
+)
+
+target_link_options(nvmf_tgt_userspace PUBLIC
+
+)
+
+install(TARGETS nvmf_tgt_userspace)
+
+add_executable(spdk_nvmf_perf
+    nvmf_perf.c
+)
+
+target_compile_options(spdk_nvmf_perf PUBLIC
+    ${PROFILING_FLAGS}
+)
+
+target_link_libraries(spdk_nvmf_perf PUBLIC
+    spdk_combined
+)
+
+install(TARGETS spdk_nvmf_perf)
+
+if(BUILD_TESTING)
+    add_executable(spdk_mux_smoke ../tests/mux_smoke.c)
+    target_link_libraries(spdk_mux_smoke PRIVATE spdk_combined)
+    install(TARGETS spdk_mux_smoke RUNTIME DESTINATION libexec/spdk)
+    add_test(NAME mux-loopback COMMAND spdk_mux_smoke)
+    set_tests_properties(mux-loopback PROPERTIES TIMEOUT 15)
+endif()
+
+# Runtime EAL/network checks are run explicitly outside the Nix sandbox.
+install(FILES ../tests/runtime_smoke.py DESTINATION libexec/spdk)

@@ -1,0 +1,88 @@
+{ pkgs, libs, evalsync, socket-mux }:
+let
+  makeSpdk =
+    { profiling ? false
+    , tracepoint ? false
+    , sanitizer ? ""
+    , build_type ? "RelWithDebInfo"
+    , backend ? "linux"
+    , compiler ? "gcc"
+    , local_dev ? false
+    }:
+    let
+      stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
+      socketMuxPkg = socket-mux.makeSocketMux {
+        inherit profiling tracepoint sanitizer build_type backend compiler local_dev;
+      };
+      dpdk = socketMuxPkg.custom_dpdk;
+      spdk = stdenv.mkDerivation {
+        pname = "spdk";
+        version = "23.05";
+        src = pkgs.fetchFromGitHub {
+          owner = "spdk";
+          repo = "spdk";
+          rev = "v23.05";
+          hash = "sha256-9fcmPx6PS5KlrHa+wL8SaCkK5mENmBDHir9X5ohiKHE=";
+          fetchSubmodules = true;
+        };
+        patches = [
+          ./patches/0001-add-support-for-profiling-build.patch
+          ./patches/0002-replace-spdk_init-with-spdk_env_dpdk_post_init.patch
+          ./patches/0004-add-support-for-external-DPDK-initialization-in.patch
+          ./patches/0005-current-dpdk-and-external-init.patch
+          ./patches/0006-support-exact-dpdk-24.11.0.patch
+        ];
+        NIX_ENFORCE_NO_NATIVE = 0;
+        buildInputs = with pkgs; [ cunit dpdk libbsd numactl ncurses ];
+        propagatedBuildInputs = with pkgs; [ libuuid openssl liburing libaio ];
+        nativeBuildInputs = with pkgs; [ git yasm pkg-config python3 ];
+        dontStrip = true;
+        postPatch = "patchShebangs ." + pkgs.lib.optionalString (compiler == "clang") ''
+          substituteInPlace mk/spdk.common.mk --replace-fail " -fno-shrink-wrap" ""
+        '';
+        enableParallelBuilding = true;
+        configureFlags = [ "--with-dpdk=${dpdk}" "--disable-unit-tests" ]
+          ++ pkgs.lib.optional (pkgs.lib.toLower build_type == "debug") "--enable-debug"
+          ++ pkgs.lib.optional profiling "--enable-profiling"
+          ++ pkgs.lib.optional (sanitizer == "address") "--enable-asan"
+          ++ pkgs.lib.optional (sanitizer == "undefined") "--enable-ubsan"
+          ++ pkgs.lib.optional (sanitizer == "thread") "--enable-tsan";
+      };
+    in
+    stdenv.mkDerivation {
+      pname = "spdk-userspace-${backend}";
+      version = "0.0.1";
+      src = pkgs.lib.cleanSource ./.;
+      dontStrip = backend == "ix" || pkgs.lib.toLower build_type == "debug" || profiling;
+      stackbenchBackend = backend;
+      socketMuxPkgs = socketMuxPkg;
+      passthru = { inherit spdk; };
+      NIX_ENFORCE_NO_NATIVE = 0;
+      buildInputs = [ pkgs.openssl spdk evalsync.cpp socketMuxPkg ];
+      propagatedBuildInputs = [ socketMuxPkg.custom_dpdk spdk ];
+      nativeBuildInputs = with pkgs; [ pkg-config bash cmake ninja ];
+      cmakeFlags = [
+        "-DCMAKE_BUILD_TYPE=${build_type}"
+        "-DPROFILING=${if profiling then "ON" else "OFF"}"
+        "-DSANITIZER=${sanitizer}"
+      ];
+      doCheck = backend == "linux";
+      checkPhase = "ctest --output-on-failure";
+      postInstall = pkgs.lib.optionalString local_dev ''
+        mkdir -p $out/share/spdk
+        cp -r . $out/share/spdk/build
+        if [ -d "${socketMuxPkg}/share" ]; then
+          cp -r ${socketMuxPkg}/share/* $out/share/
+        fi
+      '';
+    };
+in
+{
+  inherit makeSpdk;
+  default = makeSpdk { };
+  linux = makeSpdk { backend = "linux"; };
+  ix = makeSpdk { backend = "ix"; };
+  mtcp = makeSpdk { backend = "mtcp"; };
+  tas = makeSpdk { backend = "tas"; };
+  lyco = makeSpdk { backend = "lyco"; };
+}

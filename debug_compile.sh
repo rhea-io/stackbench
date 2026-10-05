@@ -100,6 +100,8 @@ for db in $COMPILE_DBS; do
         masstree) SRC_PATH="$SCRIPT_DIR/benchmarks/masstree" ;;
         socket-mux) SRC_PATH="$SCRIPT_DIR/frameworks/socket-mux" ;;
         iperf) SRC_PATH="$SCRIPT_DIR/benchmarks/iperf" ;;
+        h2o) SRC_PATH="$SCRIPT_DIR/benchmarks/h2o" ;;
+        spdk) SRC_PATH="$SCRIPT_DIR/benchmarks/spdk" ;;
         redis) SRC_PATH="$SCRIPT_DIR/benchmarks/redis" ;;
         memtier) SRC_PATH="$SCRIPT_DIR/benchmarks/memtier_benchmark" ;;
         ix) SRC_PATH="$SCRIPT_DIR/stacks/ix" ;;

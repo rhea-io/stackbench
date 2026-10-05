@@ -1,0 +1,48 @@
+From 1c40a899521f2be64dbc7305085e70c864bf2b30 Mon Sep 17 00:00:00 2001
+From: minhuw <wangmh15@gmail.com>
+Date: Sat, 19 Jul 2025 13:40:59 +0000
+Subject: [PATCH] Feat: add support for external DPDK initialization in app
+ setup
+
+---
+ include/spdk/event.h | 3 ++-
+ lib/event/app.c      | 7 ++++++-
+ 2 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/include/spdk/event.h b/include/spdk/event.h
+index 26d434b9a..23f0ec866 100644
+--- a/include/spdk/event.h
++++ b/include/spdk/event.h
+@@ -88,9 +88,10 @@ struct spdk_app_opts {
+ 	bool			no_pci;
+ 	bool			hugepage_single_segments;
+ 	bool			unlink_hugepage;
++	bool			external_dpdk_init;
+ 
+ 	/* Hole at bytes 83-85. */
+-	uint8_t			reserved83[5];
++	uint8_t			reserved83[4];
+ 
+ 	const char		*hugedir;
+ 	enum spdk_log_level	print_level;
+diff --git a/lib/event/app.c b/lib/event/app.c
+index a2f12d995..e08be49bf 100644
+--- a/lib/event/app.c
++++ b/lib/event/app.c
+@@ -370,7 +370,12 @@ app_setup_env(struct spdk_app_opts *opts)
+ 	env_opts.iova_mode = opts->iova_mode;
+ 	env_opts.vf_token = opts->vf_token;
+ 
+-	rc = spdk_env_dpdk_post_init(false);
++	if (opts->external_dpdk_init) {
++		rc = spdk_env_dpdk_post_init(false);
++	} else {
++		rc = spdk_env_init(&env_opts);
++	}
++
+ 	free(env_opts.pci_blocked);
+ 	free(env_opts.pci_allowed);
+ 
+-- 
+2.43.0
+

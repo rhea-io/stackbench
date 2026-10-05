@@ -1,0 +1,2 @@
+CompileFlags:                     # Tweak the parse settings
+  Add: [-D_GNU_SOURCE]             # treat all files as C++, enable more warnings
