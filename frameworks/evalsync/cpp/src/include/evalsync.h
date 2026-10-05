@@ -9,6 +9,9 @@ extern "C" {
 
 int evalsync_init(const char* experiment_id, const char* client_id, bool verbose);
 int evalsync_init_env();
+// Close on the owning thread before _exit; drain pending sends with the
+// existing 1000ms socket linger. Idempotent; not a manager acknowledgement.
+int evalsync_fini();
 int evalsync_ready();
 int evalsync_start();
 int evalsync_stop();  // Transition to DONE (requires measurement_end)

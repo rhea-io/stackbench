@@ -27,6 +27,13 @@ int evalsync_init_env() {
   return evalsync_init(experiment_id, client_id, verbose);
 }
 
+int evalsync_fini() {
+  // Socket members close before their context, which waits for bounded linger.
+  delete worker;
+  worker = nullptr;
+  return 0;
+}
+
 int evalsync_ready() {
   if (worker == nullptr) {
     return -1;
