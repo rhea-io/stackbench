@@ -29,14 +29,15 @@
 #include <assert.h>
 #include <errno.h>
 #include "kvio.hh"
-#include "caladan_support.hh"
 
 #ifdef SOCKET_MUX_ENABLED
 #include <socket_mux.h>
+#include <socket_mux_worker.h>
+extern "C" int masstree_worker_stopping();
 #endif
 
 // API to allocate a new kvout.
-#if defined(USE_EPOLL_URING)
+#if defined(SOCKET_MUX_USE_COMPLETION)
 kvout* new_kvout(int fd, int buflen, struct mux_ring* ring, int ring_offset)
 #else
 kvout* new_kvout(int fd, int buflen)
@@ -47,7 +48,7 @@ kvout* new_kvout(int fd, int buflen)
     memset(kv, 0, sizeof(*kv));
     kv->capacity = buflen;
     kv->buf = (char*) malloc(kv->capacity);
-#if defined(USE_EPOLL_URING)
+#if defined(SOCKET_MUX_USE_COMPLETION)
     kv->ring = ring;
     kv->ring_offset = ring_offset;
     kv->state = FLOW_URING_STATE::FLOW_URING_STATE_NONE;
@@ -90,7 +91,7 @@ void free_kvout(kvout* kv) {
 int kvflush(kvout* kv) {
     assert(kv->fd >= 0);
 
-#if defined(USE_EPOLL_URING)
+#if defined(SOCKET_MUX_USE_COMPLETION)
     if (kv->n == 0) {
         return 0;
     }
@@ -121,16 +122,16 @@ int kvflush(kvout* kv) {
             int error = errno;
 #endif
             if (error == EWOULDBLOCK || error == EAGAIN) {
-#ifdef USE_CALADAN
+#ifdef SOCKET_MUX_ENABLED
                 if (masstree_worker_stopping()) return -1;
-                masstree_yield();
+                mux_worker_yield();
 #else
                 usleep(1);
 #endif
                 continue;
             }
-#ifdef USE_CALADAN
-            caladan_guard guard;
+#ifdef SOCKET_MUX_ENABLED
+            mux_worker_guard guard;
 #endif
             printf("write error! %d: %s\n", error, strerror(error));
             return -1;
