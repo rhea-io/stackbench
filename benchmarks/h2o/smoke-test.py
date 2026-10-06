@@ -226,8 +226,8 @@ with tempfile.TemporaryDirectory(prefix="h2o-smoke-") as directory:
         assert result.returncode == 0 and "configuration OK" in result.stdout, result
         result = subprocess.run([binary, "-c", str(config)], env=dict(env, SERVER_STARTER_PORT="invalid"),
                                 capture_output=True, text=True, timeout=5, cwd=root)
-        assert result.returncode != 0 and "inherited Server::Starter listeners" in result.stderr, result
-        print("PASS: unsupported master/daemon, inherited FDs, reuseport OFF, SSL offload and UNIX/QUIC rejected; Linux neverbleed ON accepted")
+        assert result.returncode != 0 and "invalid $SERVER_STARTER_PORT" in result.stderr, result
+        print("PASS: unsupported master/daemon, malformed inherited FDs, reuseport OFF, SSL offload and UNIX/QUIC rejected; Linux neverbleed ON accepted")
     finally:
         upstream.release.set()
         upstream.shutdown()

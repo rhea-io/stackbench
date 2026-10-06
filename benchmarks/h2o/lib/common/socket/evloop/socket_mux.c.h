@@ -36,6 +36,11 @@ struct st_h2o_evloop_epoll_t {
     int ep;
 };
 
+static int socket_epoll_ctl(int ep, int op, int fd, EPOLL_EVENT_TYPE *event)
+{
+    return mux_fd_kind(fd) == 0 ? mux_epoll_ctl_native(ep, op, fd, event) : mux_epoll_ctl(ep, op, fd, event);
+}
+
 static int change_epoll_mode(struct st_h2o_evloop_socket_t *sock, uint32_t events)
 {
     struct st_h2o_evloop_epoll_t *loop = (void *)sock->loop;
@@ -48,7 +53,7 @@ static int change_epoll_mode(struct st_h2o_evloop_socket_t *sock, uint32_t event
     } else {
         op = EPOLL_CTL_MOD;
     }
-    while ((ret = mux_epoll_ctl(loop->ep, op, sock->fd, &ev)) != 0 && errno == EINTR)
+    while ((ret = socket_epoll_ctl(loop->ep, op, sock->fd, &ev)) != 0 && mux_errno() == EINTR)
         ;
     return ret == 0;
 }
@@ -60,7 +65,7 @@ static int delete_from_epoll_on_close(struct st_h2o_evloop_socket_t *sock)
 
     if ((sock->_flags & H2O_SOCKET_FLAG__EPOLL_IS_REGISTERED) == 0)
         return 1;
-    while ((ret = mux_epoll_ctl(loop->ep, EPOLL_CTL_DEL, sock->fd, NULL)) != 0 && errno == EINTR)
+    while ((ret = socket_epoll_ctl(loop->ep, EPOLL_CTL_DEL, sock->fd, NULL)) != 0 && mux_errno() == EINTR)
         ;
     return ret == 0;
 }
@@ -144,7 +149,7 @@ static int update_status(struct st_h2o_evloop_epoll_t *loop)
                 }
                 if (sock->fd != -1) {
                     if (!delete_from_epoll_on_close(sock))
-                        h2o_error_printf("update_status: epoll(DEL) returned error %d (fd=%d)\n", errno, sock->fd);
+                        h2o_error_printf("update_status: epoll(DEL) returned error %d (fd=%d)\n", mux_errno(), sock->fd);
                     mux_close(sock->fd);
                 }
                 free(sock);
@@ -221,10 +226,10 @@ int evloop_do_proceed(h2o_evloop_t *_loop, int32_t max_wait)
             !(sock->super._zerocopy != NULL && (sock->_flags & H2O_SOCKET_FLAG_IS_DISPOSED) != 0)) {
             assert((sock->_flags & H2O_SOCKET_FLAG__EPOLL_IS_REGISTERED) != 0);
             int ret;
-            while ((ret = mux_epoll_ctl(loop->ep, EPOLL_CTL_DEL, sock->fd, NULL)) != 0 && errno == EINTR)
+            while ((ret = socket_epoll_ctl(loop->ep, EPOLL_CTL_DEL, sock->fd, NULL)) != 0 && mux_errno() == EINTR)
                 ;
             if (ret != 0)
-                h2o_error_printf("failed to unregister socket (fd:%d) that raised HUP; errno=%d\n", sock->fd, errno);
+                h2o_error_printf("failed to unregister socket (fd:%d) that raised HUP; errno=%d\n", sock->fd, mux_errno());
             sock->_flags &= ~H2O_SOCKET_FLAG__EPOLL_IS_REGISTERED;
             notified = 1;
         }
@@ -253,6 +258,7 @@ int evloop_do_proceed(h2o_evloop_t *_loop, int32_t max_wait)
          * closed, as there will be misfires due to the nature of edge triggers (race between us draining between events queued up).
          */
         if (!notified && (sock->_flags & H2O_SOCKET_FLAG_IS_DISPOSED) == 0) {
+            H2O_WORKER_GUARD;
             static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
             static time_t last_reported = 0;
             time_t now = time(NULL);
@@ -284,12 +290,12 @@ static int evloop_do_on_socket_close(struct st_h2o_evloop_socket_t *sock)
     /* If zero copy is in action, disconnect using shutdown(). Then, poll the socket until all zero copy buffers are reclaimed, at
      * which point we dispose of the socket. Edge trigger is used, as in level trigger EPOLLHUP will be notified continuously. */
     if (sock->super._zerocopy != NULL && !zerocopy_buffers_is_empty(sock->super._zerocopy)) {
-        while ((ret = mux_shutdown(sock->fd, SHUT_RDWR)) == -1 && errno == EINTR)
+        while ((ret = mux_shutdown(sock->fd, SHUT_RDWR)) == -1 && mux_errno() == EINTR)
             ;
-        if (ret != 0 && errno != ENOTCONN)
-            h2o_error_printf("socket_close: shutdown(SHUT_RDWR) failed; errno=%d, fd=%d\n", errno, sock->fd);
+        if (ret != 0 && mux_errno() != ENOTCONN)
+            h2o_error_printf("socket_close: shutdown(SHUT_RDWR) failed; errno=%d, fd=%d\n", mux_errno(), sock->fd);
         if (!change_epoll_mode(sock, EPOLLET))
-            h2o_fatal("socket_close: epoll_ctl(MOD) failed; errno=%d, fd=%d\n", errno, sock->fd);
+            h2o_fatal("socket_close: epoll_ctl(MOD) failed; errno=%d, fd=%d\n", mux_errno(), sock->fd);
         /* drain error notifications after registering the edge trigger, otherwise there's chance of stall */
         handle_zerocopy_notification(sock);
         return 1;
@@ -297,7 +303,7 @@ static int evloop_do_on_socket_close(struct st_h2o_evloop_socket_t *sock)
 
     /* Unregister from epoll. */
     if (!delete_from_epoll_on_close(sock))
-        h2o_error_printf("socket_close: epoll(DEL) returned error %d (fd=%d)\n", errno, sock->fd);
+        h2o_error_printf("socket_close: epoll(DEL) returned error %d (fd=%d)\n", mux_errno(), sock->fd);
 
     return 0;
 }
@@ -305,7 +311,7 @@ static int evloop_do_on_socket_close(struct st_h2o_evloop_socket_t *sock)
 static void evloop_do_on_socket_export(struct st_h2o_evloop_socket_t *sock)
 {
     if (!delete_from_epoll_on_close(sock))
-        h2o_error_printf("socket_export: epoll(DEL) returned error %d (fd=%d)\n", errno, sock->fd);
+        h2o_error_printf("socket_export: epoll(DEL) returned error %d (fd=%d)\n", mux_errno(), sock->fd);
 }
 
 static void evloop_do_dispose(h2o_evloop_t *_loop)
@@ -320,14 +326,14 @@ h2o_evloop_t *h2o_evloop_create(void)
 
     if ((loop->ep = mux_epoll_create(1024)) == -1) {
         char buf[128];
-        h2o_fatal("h2o_evloop_create: epoll_create1 failed:%d:%s\n", errno, h2o_strerror_r(errno, buf, sizeof(buf)));
+        h2o_fatal("h2o_evloop_create: epoll_create1 failed:%d:%s\n", mux_errno(), h2o_strerror_r(mux_errno(), buf, sizeof(buf)));
     }
 
     return &loop->super;
 }
 
-int h2o_evloop_socket_mux_setup_listener(h2o_evloop_t *_loop, int fd, BACKEND_THREAD_INITIALIZER *initializer)
+int h2o_evloop_socket_mux_setup_listener(h2o_evloop_t *_loop, int fd, struct mux_worker *worker)
 {
     struct st_h2o_evloop_epoll_t *loop = (void *)_loop;
-    return mux_listen_epoll_postprocess(fd, loop->ep, initializer);
+    return mux_worker_listen_epoll(worker, fd, loop->ep);
 }

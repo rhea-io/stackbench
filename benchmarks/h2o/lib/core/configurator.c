@@ -25,6 +25,7 @@
 #include <inttypes.h>
 #include <sys/types.h>
 #include <netinet/udp.h>
+#include "h2o/worker.h"
 #include "h2o.h"
 #include "h2o/configurator.h"
 
@@ -174,6 +175,21 @@ int h2o_configurator_apply_commands(h2o_configurator_context_t *ctx, yoml_t *nod
                 h2o_configurator_errprintf(NULL, key, "unknown command: %s", key->data.scalar);
                 goto Exit;
             }
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+            if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS)) {
+                const char *name = cmd->name;
+                if (strncmp(name, "proxy.", 6) == 0 || strncmp(name, "fastcgi.", 8) == 0 ||
+                    strncmp(name, "mruby.", 6) == 0 || strncmp(name, "compress", 8) == 0 ||
+                    strcmp(name, "reproxy") == 0 || strcmp(name, "access-log") == 0 ||
+                    strcmp(name, "error-log") == 0 || strncmp(name, "crash-handler", 13) == 0 ||
+                    strcmp(name, "usdt-selective-tracing") == 0 ||
+                    strcmp(name, "file.dirlisting") == 0 || strcmp(name, "file.send-gzip") == 0 ||
+                    strcmp(name, "file.send-compressed") == 0) {
+                    h2o_configurator_errprintf(cmd, key, "directive requires native TLS / blocking worker capability");
+                    goto Exit;
+                }
+            }
+#endif
             if ((cmd->flags & flags_mask) == 0) {
                 h2o_configurator_errprintf(cmd, key, "the command cannot be used at this level");
                 goto Exit;

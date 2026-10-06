@@ -125,6 +125,7 @@
             };
             h2o = {
               default = h2o.default;
+              caladan = h2o.caladan;
               linux = h2o.linux;
               ix = h2o.ix;
               mtcp = h2o.mtcp;

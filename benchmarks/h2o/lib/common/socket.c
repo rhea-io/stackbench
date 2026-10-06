@@ -39,6 +39,7 @@
 #include "picotls/fusion.h"
 #endif
 #include "quicly.h"
+#include "h2o/worker.h"
 #include "h2o/socket.h"
 #include "h2o/multithread.h"
 #include "../probes_.h"
@@ -57,7 +58,7 @@
 #endif
 
 #if defined(H2O_USE_SOCKET_MUX_POLL)
-#undef TCP_NOTSENT_LOWAT 
+#undef TCP_NOTSENT_LOWAT
 #endif
 
 #if H2O_USE_DTRACE && defined(__linux__)
@@ -204,9 +205,40 @@ h2o_mem_recycle_conf_t h2o_socket_ssl_buffer_conf = {.memsize = H2O_SOCKET_DEFAU
                                                          0
 #endif
 };
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+h2o_mem_recycle_t *h2o_socket_ssl_buffer_allocator_local(void)
+{
+    static const char key;
+    h2o_mem_recycle_t *value = h2o_worker_local(&key, sizeof(*value));
+    if (value->conf == NULL)
+        *value = (h2o_mem_recycle_t){&h2o_socket_ssl_buffer_conf};
+    return value;
+}
+#else
 __thread h2o_mem_recycle_t h2o_socket_ssl_buffer_allocator = {&h2o_socket_ssl_buffer_conf};
+#endif
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+h2o_mem_recycle_t *h2o_socket_zerocopy_buffer_allocator_local(void)
+{
+    static const char key;
+    h2o_mem_recycle_t *value = h2o_worker_local(&key, sizeof(*value));
+    if (value->conf == NULL)
+        *value = (h2o_mem_recycle_t){&h2o_socket_ssl_buffer_conf};
+    return value;
+}
+#else
 __thread h2o_mem_recycle_t h2o_socket_zerocopy_buffer_allocator = {&h2o_socket_ssl_buffer_conf};
+#endif
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+size_t *h2o_socket_num_zerocopy_buffers_inflight_local(void)
+{
+    static const char key;
+    size_t *value = h2o_worker_local(&key, sizeof(*value));
+    return value;
+}
+#else
 __thread size_t h2o_socket_num_zerocopy_buffers_inflight;
+#endif
 
 int h2o_socket_use_ktls = 0;
 
@@ -2737,6 +2769,11 @@ static h2o_error_reporter_t track_ebpf_lookup = H2O_ERROR_REPORTER_INITIALIZER(r
 uint64_t h2o_socket_ebpf_lookup_flags(h2o_loop_t *loop, int (*init_key)(h2o_ebpf_map_key_t *key, void *cbdata), void *cbdata)
 {
     uint64_t flags = 0;
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    /* Kernel tracing maps and their thread IDs do not describe migrating workers. */
+    if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS))
+        return flags;
+#endif
 
     int tracing_map_fd = get_tracing_map_fd(loop);
     h2o_ebpf_map_key_t key;

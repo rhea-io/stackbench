@@ -72,7 +72,8 @@ void h2o_evloop_socket_set_max_read_size(h2o_socket_t *sock, size_t max_size);
 
 #if defined(H2O_USE_SOCKET_MUX_POLL)
 #include <socket_mux.h>
-int h2o_evloop_socket_mux_setup_listener(h2o_evloop_t *loop, int fd, BACKEND_THREAD_INITIALIZER *initializer);
+#include <socket_mux_worker.h>
+int h2o_evloop_socket_mux_setup_listener(h2o_evloop_t *loop, int fd, struct mux_worker *worker);
 #endif
 
 h2o_evloop_t *h2o_evloop_create(void);

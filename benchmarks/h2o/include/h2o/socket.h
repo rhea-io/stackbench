@@ -254,9 +254,24 @@ extern h2o_buffer_prototype_t h2o_socket_buffer_prototype;
  * see H2O_SOCKET_DEFAULT_SSL_BUFFER_SIZE
  */
 extern h2o_mem_recycle_conf_t h2o_socket_ssl_buffer_conf;
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+h2o_mem_recycle_t *h2o_socket_ssl_buffer_allocator_local(void);
+#define h2o_socket_ssl_buffer_allocator (*h2o_socket_ssl_buffer_allocator_local())
+#else
 extern __thread h2o_mem_recycle_t h2o_socket_ssl_buffer_allocator;
+#endif
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+h2o_mem_recycle_t *h2o_socket_zerocopy_buffer_allocator_local(void);
+#define h2o_socket_zerocopy_buffer_allocator (*h2o_socket_zerocopy_buffer_allocator_local())
+#else
 extern __thread h2o_mem_recycle_t h2o_socket_zerocopy_buffer_allocator;
+#endif
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+size_t *h2o_socket_num_zerocopy_buffers_inflight_local(void);
+#define h2o_socket_num_zerocopy_buffers_inflight (*h2o_socket_num_zerocopy_buffers_inflight_local())
+#else
 extern __thread size_t h2o_socket_num_zerocopy_buffers_inflight;
+#endif
 
 /**
  * boolean flag indicating if kTLS should be used (when preferable)

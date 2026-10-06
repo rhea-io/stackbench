@@ -26,6 +26,7 @@
 #include <sys/eventfd.h>
 #endif
 #include "cloexec.h"
+#include "h2o/worker.h"
 #include "h2o/multithread.h"
 
 struct st_h2o_multithread_queue_t {
@@ -50,6 +51,7 @@ struct st_h2o_multithread_queue_t {
 
 static void queue_cb(h2o_multithread_queue_t *queue)
 {
+    int guard = mux_worker_critical_enter();
     pthread_mutex_lock(&queue->mutex);
 
     while (!h2o_linklist_is_empty(&queue->receivers.active)) {
@@ -65,12 +67,15 @@ static void queue_cb(h2o_multithread_queue_t *queue)
 
         /* dispatch the messages */
         pthread_mutex_unlock(&queue->mutex);
+        mux_worker_critical_exit(guard);
         receiver->cb(receiver, &messages);
         assert(h2o_linklist_is_empty(&messages));
+        guard = mux_worker_critical_enter();
         pthread_mutex_lock(&queue->mutex);
     }
 
     pthread_mutex_unlock(&queue->mutex);
+    mux_worker_critical_exit(guard);
 }
 
 #ifdef H2O_NO_64BIT_ATOMICS
@@ -191,6 +196,7 @@ void h2o_multithread_destroy_queue(h2o_multithread_queue_t *queue)
 void h2o_multithread_register_receiver(h2o_multithread_queue_t *queue, h2o_multithread_receiver_t *receiver,
                                        h2o_multithread_receiver_cb cb)
 {
+    H2O_WORKER_GUARD;
     receiver->queue = queue;
     receiver->_link = (h2o_linklist_t){NULL};
     h2o_linklist_init_anchor(&receiver->_messages);
@@ -203,6 +209,7 @@ void h2o_multithread_register_receiver(h2o_multithread_queue_t *queue, h2o_multi
 
 void h2o_multithread_unregister_receiver(h2o_multithread_queue_t *queue, h2o_multithread_receiver_t *receiver)
 {
+    H2O_WORKER_GUARD;
     assert(queue == receiver->queue);
     assert(h2o_linklist_is_empty(&receiver->_messages));
     pthread_mutex_lock(&queue->mutex);
@@ -214,6 +221,7 @@ void h2o_multithread_send_message(h2o_multithread_receiver_t *receiver, h2o_mult
 {
     int do_send = 0;
 
+    int guard = mux_worker_critical_enter();
     pthread_mutex_lock(&receiver->queue->mutex);
     if (message != NULL) {
         assert(!h2o_linklist_is_linked(&message->link));
@@ -228,6 +236,7 @@ void h2o_multithread_send_message(h2o_multithread_receiver_t *receiver, h2o_mult
             do_send = 1;
     }
     pthread_mutex_unlock(&receiver->queue->mutex);
+    mux_worker_critical_exit(guard);
 
     if (do_send) {
 #if defined(H2O_USE_SOCKET_MUX_POLL)

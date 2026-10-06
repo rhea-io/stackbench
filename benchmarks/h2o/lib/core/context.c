@@ -22,6 +22,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <sys/time.h>
+#include "h2o/worker.h"
 #include "h2o.h"
 #include "h2o/memcached.h"
 
@@ -82,6 +83,7 @@ void h2o_context_dispose_pathconf_context(h2o_context_t *ctx, h2o_pathconf_t *pa
 
 void h2o_context_init(h2o_context_t *ctx, h2o_loop_t *loop, h2o_globalconf_t *config)
 {
+    H2O_WORKER_GUARD;
     size_t i, j;
 
     assert(config->hosts[0] != NULL);
@@ -116,7 +118,10 @@ void h2o_context_init(h2o_context_t *ctx, h2o_loop_t *loop, h2o_globalconf_t *co
     static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mutex);
 
-    h2o_socketpool_register_loop(&ctx->globalconf->proxy.global_socketpool, loop);
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    if (mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS)
+#endif
+        h2o_socketpool_register_loop(&ctx->globalconf->proxy.global_socketpool, loop);
 
     for (i = 0; config->hosts[i] != NULL; ++i) {
         h2o_hostconf_t *hostconf = config->hosts[i];
@@ -182,6 +187,7 @@ void h2o_context_request_shutdown(h2o_context_t *ctx)
 
 void h2o_context_update_timestamp_string_cache(h2o_context_t *ctx)
 {
+    H2O_WORKER_GUARD;
     struct tm gmt;
     if (ctx->_timestamp_cache.value != NULL)
         h2o_mem_release_shared(ctx->_timestamp_cache.value);

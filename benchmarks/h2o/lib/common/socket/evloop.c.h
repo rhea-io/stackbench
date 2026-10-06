@@ -131,6 +131,12 @@ void link_to_statechanged(struct st_h2o_evloop_socket_t *sock)
     }
 }
 
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+#define socket_errno() mux_errno()
+#else
+#define socket_errno() errno
+#endif
+
 static const char *on_read_core(int fd, h2o_buffer_t **input, size_t max_bytes)
 {
     ssize_t read_so_far = 0;
@@ -146,14 +152,14 @@ static const char *on_read_core(int fd, h2o_buffer_t **input, size_t max_bytes)
         if (read_size > max_bytes)
             read_size = max_bytes;
 #ifdef H2O_USE_SOCKET_MUX_POLL
-        while ((rret = mux_read(fd, buf.base, read_size)) == -1 && errno == EINTR)
+        while ((rret = mux_read(fd, buf.base, read_size)) == -1 && mux_errno() == EINTR)
             ;
 #else
         while ((rret = read(fd, buf.base, read_size)) == -1 && errno == EINTR)
             ;
 #endif
         if (rret == -1) {
-            if (errno == EAGAIN)
+            if (socket_errno() == EAGAIN)
                 break;
             else
                 return h2o_socket_error_io;
@@ -183,7 +189,7 @@ static size_t write_vecs(struct st_h2o_evloop_socket_t *sock, h2o_iovec_t **bufs
 #ifdef H2O_USE_SOCKET_MUX_POLL
         do {
             msg = (struct msghdr){.msg_iov = (struct iovec *)*bufs, .msg_iovlen = iovcnt};
-        } while ((wret = mux_sendmsg(sock->fd, &msg, sendmsg_flags)) == -1 && errno == EINTR);
+        } while ((wret = mux_sendmsg(sock->fd, &msg, sendmsg_flags)) == -1 && mux_errno() == EINTR);
 #else
         do {
             msg = (struct msghdr){.msg_iov = (struct iovec *)*bufs, .msg_iovlen = iovcnt};
@@ -192,7 +198,7 @@ static size_t write_vecs(struct st_h2o_evloop_socket_t *sock, h2o_iovec_t **bufs
         SOCKET_PROBE(WRITEV, &sock->super, wret);
 
         if (wret == -1)
-            return errno == EAGAIN ? 0 : SIZE_MAX;
+            return socket_errno() == EAGAIN ? 0 : SIZE_MAX;
 
         /* adjust the buffer, doing the write once again only if all IOV_MAX buffers being supplied were fully written */
         while ((*bufs)->len <= wret) {
@@ -793,18 +799,18 @@ h2o_socket_t *h2o_socket_connect(h2o_loop_t *loop, struct sockaddr *addr, sockle
     }
     mux_fcntl(fd, F_SETFL, O_NONBLOCK);
 
-    if (!((connect_ret = mux_connect(fd, addr, addrlen)) == 0 || errno == EINPROGRESS)) {
+    if (!((connect_ret = mux_connect(fd, addr, addrlen)) == 0 || mux_errno() == EINPROGRESS)) {
         if (err != NULL)
-            *err = h2o_socket_get_error_string(errno, h2o_socket_error_conn_fail);
+            *err = h2o_socket_get_error_string(mux_errno(), h2o_socket_error_conn_fail);
         mux_close(fd);
         return NULL;
     }
 
     struct linger linger = {1, 0};
     if (mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(struct linger)) < 0) {
-        fprintf(stderr, "fail to set SO_LINGER:%s\n", strerror(errno));
+        fprintf(stderr, "fail to set SO_LINGER:%s\n", strerror(mux_errno()));
         if (err != NULL)
-            *err = h2o_socket_get_error_string(errno, h2o_socket_error_conn_fail);
+            *err = h2o_socket_get_error_string(mux_errno(), h2o_socket_error_conn_fail);
         mux_close(fd);
         return NULL;
     }

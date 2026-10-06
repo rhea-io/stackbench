@@ -22,6 +22,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include "h2o/worker.h"
 #include "h2o/time_.h"
 
 static char *emit_wday(char *dst, int wday)
@@ -156,6 +157,7 @@ static int calc_gmt_offset(time_t t, struct tm *local)
 
 void h2o_time2str_log(char *buf, time_t time)
 {
+    H2O_WORKER_GUARD;
     struct tm localt;
     localtime_r(&time, &localt);
     int gmt_off = calc_gmt_offset(time, &localt);

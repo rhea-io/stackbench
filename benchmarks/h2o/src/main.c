@@ -105,6 +105,7 @@
 
 #ifdef H2O_USE_SOCKET_MUX_POLL
 #include <socket_mux.h>
+#include "h2o/worker.h"
 #include <evalsync.h>
 #endif
 
@@ -364,7 +365,17 @@ static struct {
     .ocsp_updater = {.capacity = H2O_DEFAULT_OCSP_UPDATER_MAX_THREADS},
 };
 
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+static size_t *worker_thread_index(void)
+{
+    static const char key;
+    return h2o_worker_local(&key, sizeof(size_t));
+}
+#define thread_index (*worker_thread_index())
+static int workers_serving;
+#else
 static __thread size_t thread_index;
+#endif
 
 static neverbleed_t *neverbleed = NULL;
 
@@ -1903,8 +1914,10 @@ static int listener_setup_ssl(h2o_configurator_command_t *cmd, h2o_configurator_
     }
     if (neverbleed_node != NULL && (use_neverbleed = (int)h2o_configurator_get_one_of(cmd, *neverbleed_node, "off,on")) == -1)
         return -1;
-#if defined(H2O_USE_SOCKET_MUX_POLL) && !defined(USE_LINUX)
-    if (use_neverbleed) {
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    if (use_neverbleed &&
+        (mux_worker_capabilities() & (MUX_WORKER_FORK | MUX_WORKER_NATIVE_SOCKETS)) !=
+            (MUX_WORKER_FORK | MUX_WORKER_NATIVE_SOCKETS)) {
         h2o_configurator_errprintf(cmd, neverbleed_node != NULL ? *neverbleed_node : *ssl_node,
                                    "neverbleed is not supported by this socket-mux backend; "
                                    "explicit neverbleed: OFF is required to opt into in-process private keys");
@@ -2445,7 +2458,9 @@ static int open_listener(int domain, int type, int protocol, struct sockaddr *ad
         /* TCP: set SO_REUSEADDR flag to avoid TIME_WAIT after shutdown */
         int on = 1;
 #if defined (H2O_USE_SOCKET_MUX_POLL)
-        if (mux_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0)
+        /* Reuse-address is a kernel TIME_WAIT hint, not required by every stack. */
+        if (mux_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0 &&
+            mux_errno() != ENOPROTOOPT && mux_errno() != EOPNOTSUPP)
             goto Error;
 #else
         if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) != 0)
@@ -2519,6 +2534,9 @@ static int open_listener(int domain, int type, int protocol, struct sockaddr *ad
     return fd;
 
 Error:
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    fprintf(stderr, "listener setup failed: mux error %d\n", mux_errno());
+#endif
     if (fd != -1)
 #if defined (H2O_USE_SOCKET_MUX_POLL)
         mux_close(fd);
@@ -2679,6 +2697,17 @@ static int on_config_listen_element(h2o_configurator_command_t *cmd, h2o_configu
     }
 
 #if defined(H2O_USE_SOCKET_MUX_POLL)
+    if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS) && ssl_node != NULL) {
+        h2o_configurator_errprintf(cmd, node, "TLS listeners require native TLS worker capability");
+        return -1;
+    }
+    if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS)) {
+        struct in_addr address;
+        if (hostname == NULL || inet_pton(AF_INET, hostname, &address) != 1) {
+            h2o_configurator_errprintf(cmd, node, "this worker backend requires an explicit IPv4 listen host");
+            return -1;
+        }
+    }
     if (strcmp(type, "tcp") != 0) {
         h2o_configurator_errprintf(cmd, node, "socket-mux supports only TCP listeners (no UNIX or QUIC)");
         return -1;
@@ -2762,11 +2791,17 @@ static int on_config_listen_element(h2o_configurator_command_t *cmd, h2o_configu
                             return -1;
                         }
                     } else {
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+                        if (mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) {
+#endif
                         if ((fd = open_inet_listener(cmd, node, hostname, servname, ai->ai_family, ai->ai_socktype, ai->ai_protocol,
                                                      ai->ai_addr, ai->ai_addrlen)) == -1) {
                             freeaddrinfo(res);
                             return -1;
                         }
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+                        }
+#endif
                     }
                     break;
                 default:
@@ -3281,6 +3316,12 @@ static int on_config_temp_buffer_threshold(h2o_configurator_command_t *cmd, h2o_
         return 0;
     }
 
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    if (!(mux_worker_capabilities() & MUX_WORKER_BLOCKING_CALLS)) {
+        h2o_configurator_errprintf(cmd, node, "temporary-file buffering requires blocking worker capability; use OFF");
+        return -1;
+    }
+#endif
     /* if not "OFF", it could be a number */
     if (h2o_configurator_scanf(cmd, node, "%zu", &h2o_socket_buffer_mmap_settings.threshold) != 0)
         return -1;
@@ -3593,6 +3634,11 @@ static void setup_signal_handlers(void)
     h2o_set_signal_handler(SIGTERM, on_sigterm_set_flag_only);
     h2o_set_signal_handler(SIGPIPE, SIG_IGN);
 #ifdef LIBC_HAS_BACKTRACE
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    /* Crash helpers fork and use libc backtraces; do not install them on migrating workers. */
+    if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS))
+        return;
+#endif
     if ((crash_handler_fd = popen_crash_handler()) == -1)
         crash_handler_fd = 2;
     h2o_set_signal_handler(SIGABRT, on_sigfatal);
@@ -4092,31 +4138,19 @@ static void create_per_thread_listeners(int index);
 #endif
 
 #if defined(H2O_USE_SOCKET_MUX_POLL)
-static BACKEND_THREAD_INITIALIZER mux_thread_config(size_t index)
-{
-#if defined(USE_TAS)
-    return (BACKEND_THREAD_INITIALIZER){.context_opaque = NULL};
-#elif defined(USE_IX)
-    return (BACKEND_THREAD_INITIALIZER){.index = (int)index, .batch_depth = 1024};
+static void run_loop(struct mux_worker *worker, void *_thread_index)
 #else
-    return (BACKEND_THREAD_INITIALIZER){.index = (int)index};
+static void *run_loop(void *_thread_index)
 #endif
-}
-
-static void init_mux_thread(size_t index)
-{
-    BACKEND_THREAD_INITIALIZER initializer = mux_thread_config(index);
-    if (mux_thread_init(&initializer) != 0)
-        h2o_fatal("socket-mux thread initialization failed");
-}
-#endif
-
-H2O_NORETURN static void *run_loop(void *_thread_index)
 {
     thread_index = (size_t)_thread_index;
     struct listener_ctx_t *listeners = alloca(sizeof(*listeners) * conf.num_listeners);
     size_t i;
 
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS))
+        create_per_thread_listeners(thread_index);
+#else
     if (conf.thread_map.entries[thread_index] >= 0) {
 #if H2O_HAS_PTHREAD_SETAFFINITY_NP
         int r;
@@ -4149,13 +4183,6 @@ H2O_NORETURN static void *run_loop(void *_thread_index)
         h2o_fatal("internal error; thread pinning not available even though specified");
 #endif
     }
-
-#if defined (H2O_USE_SOCKET_MUX_POLL)
-    if (thread_index != 0) {
-        init_mux_thread(thread_index);
-
-        create_per_thread_listeners(thread_index);
-    }
 #endif
 
     h2o_context_init(&conf.threads[thread_index].ctx, h2o_evloop_create(), &conf.globalconf);
@@ -4186,8 +4213,7 @@ H2O_NORETURN static void *run_loop(void *_thread_index)
         listeners[i].sock = h2o_evloop_socket_create(conf.threads[thread_index].ctx.loop, fd, H2O_SOCKET_FLAG_DONT_READ);
         listeners[i].sock->data = listeners + i;
 #if defined(H2O_USE_SOCKET_MUX_POLL)
-        BACKEND_THREAD_INITIALIZER initializer = mux_thread_config(thread_index);
-        if (h2o_evloop_socket_mux_setup_listener(conf.threads[thread_index].ctx.loop, fd, &initializer) != 0)
+        if (h2o_evloop_socket_mux_setup_listener(conf.threads[thread_index].ctx.loop, fd, worker) != 0)
             h2o_fatal("socket-mux listener initialization failed");
 #endif
         /* setup quic context and the unix socket to receive forwarded packets */
@@ -4219,18 +4245,18 @@ H2O_NORETURN static void *run_loop(void *_thread_index)
     /* and start listening */
     update_listener_state(listeners);
 
-    /* Wait for all threads before serving; an early SIGTERM follows the same coordinated drain path. */
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    mux_worker_ready(worker);
+    while (!__atomic_load_n(&workers_serving, __ATOMIC_ACQUIRE) && !conf.shutdown_requested)
+        mux_worker_yield();
+#else
     h2o_barrier_wait(&conf.startup_sync_barrier_init);
     if (thread_index == 0) {
         h2o_set_signal_handler(SIGTERM, on_sigterm_set_flag_notify_threads);
         fprintf(stderr, "h2o server (pid:%d) is ready to serve requests with %zu threads\n", (int)getpid(), conf.thread_map.size);
-#if defined (H2O_USE_SOCKET_MUX_POLL)
-        /* Every worker has initialized its listeners before the barrier above. */
-        evalsync_ready();
-        evalsync_measure_start();
-#endif
     }
     h2o_barrier_wait(&conf.startup_sync_barrier_post);
+#endif
 
     /* the main loop */
     while (!conf.shutdown_requested) {
@@ -4270,13 +4296,16 @@ H2O_NORETURN static void *run_loop(void *_thread_index)
         h2o_evloop_run(conf.threads[thread_index].ctx.loop, 100);
     /* Flush deferred socket disposal before reporting this worker drained. */
     h2o_evloop_run(conf.threads[thread_index].ctx.loop, 0);
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    h2o_loop_t *loop = conf.threads[thread_index].ctx.loop;
+    h2o_context_dispose(&conf.threads[thread_index].ctx);
+    h2o_evloop_destroy(loop);
+    h2o_cleanup_thread(0, NULL);
+    return;
+#else
     h2o_barrier_wait(&conf.shutdown_sync_barrier);
     if (thread_index != 0)
-        pthread_exit(NULL);
-#if defined(H2O_USE_SOCKET_MUX_POLL)
-    /* Only the process-scoped evalsync owner may report completion. */
-    evalsync_stop();
-    evalsync_fini();
+        return NULL;
 #endif
 
     /* remove the pid file */
@@ -4614,103 +4643,59 @@ static void setup_configurators(void)
     h2o_config_register_status_handler(&conf.globalconf, &extra_status_handler);
 }
 
+#if !defined(H2O_USE_SOCKET_MUX_POLL)
 static int dup_listener(struct listener_config_t *config)
 {
+    int fd = -1, reuseport = 0;
 #if H2O_USE_REUSEPORT
-#if !defined (H2O_USE_SOCKET_MUX_POLL)
-    int reuseport = 0;
-
     socklen_t reuseportlen = sizeof(reuseport);
     if (getsockopt(config->fds.entries[0], SOL_SOCKET, H2O_SO_REUSEPORT, &reuseport, &reuseportlen) != 0) {
-        perror("gestockopt(SO_REUSEPORT) failed");
+        perror("getsockopt(SO_REUSEPORT) failed");
         abort();
     }
     assert(reuseportlen == sizeof(reuseport));
-#else
-    int reuseport = 1;
-#endif
-#endif
-
-    int fd = -1;
-
-#if H2O_USE_REUSEPORT
     if (reuseport) {
-#if defined (H2O_USE_SOCKET_MUX_POLL)
-        struct sockaddr_storage ss;
-        socklen_t sslen = sizeof(ss);
-
-#if defined (USE_MTCP)
-        if (mux_remote_getsockname(0, config->fds.entries[0], (struct sockaddr *)&ss, &sslen) != 0) {
-            perror("failed to obtain local address of a listening socket");
-            abort();
-        }
-#else
-        if (mux_getsockname(config->fds.entries[0], (struct sockaddr *)&ss, &sslen) != 0) {
-            perror("failed to obtain local address of a listening socket");
-            abort();
-        }
-#endif
-
-        if ((fd = open_listener(ss.ss_family, SOCK_STREAM, IPPROTO_TCP, (struct sockaddr *)&ss,
-                                sslen)) != -1) {
-        } else {
-            char hbuf[NI_MAXHOST], sbuf[NI_MAXSERV];
-            if (getnameinfo((struct sockaddr *)&ss, sslen, hbuf, sizeof(hbuf), sbuf, sizeof(sbuf), NI_NUMERICHOST | NI_NUMERICSERV) == 0)
-                printf("fail to bind listener %s:%s\n", hbuf, sbuf);
-            perror("failed to bind additional listener");
-            abort();
-        }
-#else
         int type;
         socklen_t typelen = sizeof(type);
         struct sockaddr_storage ss;
         socklen_t sslen = sizeof(ss);
-        if (getsockopt(config->fds.entries[0], SOL_SOCKET, SO_TYPE, &type, &typelen) != 0) {
-            perror("failed to obtain the type of a listening socket");
+        if (getsockopt(config->fds.entries[0], SOL_SOCKET, SO_TYPE, &type, &typelen) != 0 ||
+            getsockname(config->fds.entries[0], (struct sockaddr *)&ss, &sslen) != 0) {
+            perror("failed to inspect listening socket");
             abort();
         }
         assert(type == SOCK_DGRAM || type == SOCK_STREAM);
-
-        if (getsockname(config->fds.entries[0], (struct sockaddr *)&ss, &sslen) != 0) {
-            perror("failed to obtain local address of a listening socket");
-            abort();
-        }
-
-        if ((fd = open_listener(ss.ss_family, type, type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP, (struct sockaddr *)&ss,
-                                sslen)) != -1) {
-            if (type == SOCK_DGRAM)
-                set_quic_sockopts(fd, ss.ss_family, config->sndbuf, config->rcvbuf);
-        } else {
+        fd = open_listener(ss.ss_family, type, type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP,
+                           (struct sockaddr *)&ss, sslen);
+        if (fd == -1) {
             perror("failed to bind additional listener");
             abort();
         }
-#endif
+        if (type == SOCK_DGRAM)
+            set_quic_sockopts(fd, ss.ss_family, config->sndbuf, config->rcvbuf);
     }
 #endif
-
-#if !defined (H2O_USE_SOCKET_MUX_POLL)
     if (!reuseport && (fd = dup(config->fds.entries[0])) == -1) {
         perror("failed to dup listening socket");
         abort();
     }
     set_cloexec(fd);
-#endif
-
     return fd;
 }
 
+#endif
+
 #if defined (H2O_USE_SOCKET_MUX_POLL)
-static pthread_mutex_t listener_create_mutex = PTHREAD_MUTEX_INITIALIZER;
 static void create_per_thread_listeners(int index)
 {
-    pthread_mutex_lock(&listener_create_mutex);
     for (size_t i = 0; i != conf.num_listeners; ++i) {
-        struct listener_config_t *listener_config = conf.listeners[i];
-        h2o_vector_reserve(NULL, &listener_config->fds, conf.thread_map.size);
-        int fd = dup_listener(listener_config);
-        listener_config->fds.entries[index] = fd;
+        struct listener_config_t *config = conf.listeners[i];
+        int fd = open_listener(config->addr.ss_family, SOCK_STREAM, IPPROTO_TCP,
+                               (struct sockaddr *)&config->addr, config->addrlen);
+        if (fd == -1)
+            h2o_fatal("worker %d: listener setup failed: %d", index, mux_errno());
+        config->fds.entries[index] = fd;
     }
-    pthread_mutex_unlock(&listener_create_mutex);
 }
 #else
 static void create_per_thread_listeners(void)
@@ -4867,9 +4852,8 @@ int main(int argc, char **argv)
     }
 
 #if defined (H2O_USE_SOCKET_MUX_POLL)
-    /* Server::Starter passes kernel FDs, not backend-owned mux listeners. */
-    if (conf.run_mode == RUN_MODE_MASTER || conf.run_mode == RUN_MODE_DAEMON || getenv(SERVER_STARTER_PORT) != NULL) {
-        fprintf(stderr, "socket-mux does not support master/daemon mode or inherited Server::Starter listeners\n");
+    if (conf.run_mode == RUN_MODE_MASTER || conf.run_mode == RUN_MODE_DAEMON) {
+        fprintf(stderr, "socket-mux does not support master/daemon mode\n");
         return EX_CONFIG;
     }
     fprintf(stderr, "remain %d arguments \n", argc);
@@ -4881,9 +4865,12 @@ int main(int argc, char **argv)
     };
     if (mux_init(&mux_initializer) < 0)
         h2o_fatal("socket-mux initialization failed");
-
-    init_mux_thread(0);
-
+    if (getenv(SERVER_STARTER_PORT) != NULL && !(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS)) {
+        fprintf(stderr, "inherited Server::Starter listeners require native socket worker capability\n");
+        return EX_CONFIG;
+    }
+    if (!(mux_worker_capabilities() & MUX_WORKER_BLOCKING_CALLS))
+        h2o_socket_buffer_mmap_settings.threshold = SIZE_MAX;
 #endif
 
     /* setup conf.server_starter */
@@ -5065,7 +5052,24 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IOLBF, 0);
     setvbuf(stderr, NULL, _IOLBF, 0);
 
-#if !defined(H2O_USE_SOCKET_MUX_POLL)
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    if (mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) {
+        /* Keep privileged and inherited listeners; never rebind after setuid. */
+        for (size_t i = 0; i != conf.num_listeners; ++i) {
+            struct listener_config_t *listener = conf.listeners[i];
+            h2o_vector_reserve(NULL, &listener->fds, conf.thread_map.size);
+            while (listener->fds.size < conf.thread_map.size) {
+                int fd = dup(listener->fds.entries[0]);
+                if (fd == -1) {
+                    perror("failed to dup listening socket");
+                    return EX_OSERR;
+                }
+                set_cloexec(fd);
+                listener->fds.entries[listener->fds.size++] = fd;
+            }
+        }
+    }
+#else
     /* call `bind()` before setuid(), different uids can't bind the same address */
     create_per_thread_listeners();
 #endif
@@ -5179,6 +5183,34 @@ int main(int argc, char **argv)
     /* evalsync owns process-scoped sockets; only thread 0 uses them. */
     evalsync_init_env();
 
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    conf.threads = calloc(conf.thread_map.size, sizeof(conf.threads[0]));
+    for (size_t i = 0; i != conf.num_listeners; ++i)
+        h2o_vector_reserve(NULL, &conf.listeners[i]->fds, conf.thread_map.size);
+    struct mux_worker_config *configs = calloc(conf.thread_map.size, sizeof(*configs));
+    for (size_t i = 0; i != conf.thread_map.size; ++i)
+        configs[i] = (struct mux_worker_config){.index = i, .cpu = conf.thread_map.entries[i], .arg = (void *)i};
+    struct mux_worker_group *workers = NULL;
+    int ret = mux_workers_start(&workers, conf.thread_map.size, configs, run_loop);
+    free(configs);
+    if (ret != 0) {
+        conf.shutdown_requested = 1;
+        fprintf(stderr, "socket-mux worker startup failed: %d\n", ret);
+    } else {
+        fprintf(stderr, "h2o server (pid:%d) is ready to serve requests with %zu threads\n", (int)getpid(), conf.thread_map.size);
+        evalsync_ready();
+        evalsync_measure_start();
+    }
+    __atomic_store_n(&workers_serving, 1, __ATOMIC_RELEASE);
+    if (workers != NULL && mux_workers_join(workers) != 0)
+        ret = -1;
+    evalsync_stop();
+    evalsync_fini();
+    if (conf.pid_file != NULL)
+        unlink(conf.pid_file);
+    /* TLS ticket updaters may still exist on native backends. */
+    _exit(ret == 0 ? 0 : EX_OSERR);
+#else
     /* start the threads */
     conf.threads = malloc(sizeof(conf.threads[0]) * conf.thread_map.size);
     for (size_t i = 1; i != conf.thread_map.size; ++i) {
@@ -5191,4 +5223,5 @@ int main(int argc, char **argv)
 
     /* notreached */
     return 0;
+#endif
 }

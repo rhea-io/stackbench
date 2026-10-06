@@ -25,6 +25,7 @@
 #include <stddef.h>
 #include <unistd.h>
 #include "khash.h"
+#include "h2o/worker.h"
 #include "h2o/memory.h"
 #include "h2o/filecache.h"
 
@@ -82,6 +83,7 @@ void h2o_filecache_clear(h2o_filecache_t *cache)
 
 h2o_filecache_ref_t *h2o_filecache_open_file(h2o_filecache_t *cache, const char *path, int oflag)
 {
+    H2O_WORKER_GUARD;
     khiter_t iter = kh_get(opencache_set, cache->hash, path);
     h2o_filecache_ref_t *ref;
     int dummy;
@@ -129,8 +131,9 @@ h2o_filecache_ref_t *h2o_filecache_open_file(h2o_filecache_t *cache, const char 
 Exit:
     /* if the cache entry retains an error, return it instead of the reference */
     if (ref->fd == -1) {
-        errno = ref->open_err;
+        int error = ref->open_err;
         h2o_filecache_close_file(ref);
+        errno = error;
         ref = NULL;
     }
     return ref;
@@ -150,6 +153,7 @@ void h2o_filecache_close_file(h2o_filecache_ref_t *ref)
 
 struct tm *h2o_filecache_get_last_modified(h2o_filecache_ref_t *ref, char *outbuf)
 {
+    H2O_WORKER_GUARD;
     assert(ref->fd != -1);
     if (ref->_last_modified.str[0] == '\0') {
         gmtime_r(&ref->st.st_mtime, &ref->_last_modified.gm);

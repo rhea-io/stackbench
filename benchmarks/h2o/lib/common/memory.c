@@ -30,6 +30,7 @@
 #include <stdarg.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include "h2o/worker.h"
 #include "h2o/memory.h"
 #include "h2o/file.h"
 
@@ -80,7 +81,18 @@ struct st_h2o_mem_pool_shared_ref_t {
 void *(*volatile h2o_mem__set_secure)(void *, int, size_t) = memset;
 
 static const h2o_mem_recycle_conf_t mem_pool_allocator_conf = {.memsize = sizeof(union un_h2o_mem_pool_chunk_t)};
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+h2o_mem_recycle_t *h2o_mem_pool_allocator_local(void)
+{
+    static const char key;
+    h2o_mem_recycle_t *value = h2o_worker_local(&key, sizeof(*value));
+    if (value->conf == NULL)
+        *value = (h2o_mem_recycle_t){&mem_pool_allocator_conf};
+    return value;
+}
+#else
 __thread h2o_mem_recycle_t h2o_mem_pool_allocator = {&mem_pool_allocator_conf};
+#endif
 size_t h2o_mmap_errors = 0;
 
 void h2o__fatal(const char *file, int line, const char *msg, ...)
@@ -256,7 +268,7 @@ static const h2o_mem_recycle_conf_t buffer_recycle_bins_zero_sized_conf = {.mems
 /**
  * Retains recycle bins for `h2o_buffer_t`.
  */
-static __thread struct {
+struct buffer_recycle_bins_t {
     /**
      * Holds recycle bins for `h2o_buffer_t`. Bin for capacity 2^x is located at x - H2O_BUFFER_MIN_ALLOC_POWER.
      */
@@ -272,7 +284,20 @@ static __thread struct {
      * Bin containing chunks of sizeof(h2o_buffer_t). This is used by empties buffers to retain the previous capacity.
      */
     h2o_mem_recycle_t zero_sized;
-} buffer_recycle_bins = {NULL, H2O_BUFFER_MIN_ALLOC_POWER - 1, {&buffer_recycle_bins_zero_sized_conf}};
+};
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+static struct buffer_recycle_bins_t *worker_buffer_recycle_bins(void)
+{
+    static const char key;
+    struct buffer_recycle_bins_t *value = h2o_worker_local(&key, sizeof(*value));
+    if (value->zero_sized.conf == NULL)
+        *value = (struct buffer_recycle_bins_t){NULL, H2O_BUFFER_MIN_ALLOC_POWER - 1, {&buffer_recycle_bins_zero_sized_conf}};
+    return value;
+}
+#define buffer_recycle_bins (*worker_buffer_recycle_bins())
+#else
+static __thread struct buffer_recycle_bins_t buffer_recycle_bins = {NULL, H2O_BUFFER_MIN_ALLOC_POWER - 1, {&buffer_recycle_bins_zero_sized_conf}};
+#endif
 
 static unsigned buffer_size_to_power(size_t sz)
 {
@@ -406,6 +431,7 @@ AllocDone:
 
 h2o_iovec_t h2o_buffer_try_reserve(h2o_buffer_t **_inbuf, size_t min_guarantee)
 {
+    H2O_WORKER_GUARD;
     h2o_buffer_t *inbuf = *_inbuf;
     h2o_iovec_t ret;
 
@@ -602,6 +628,7 @@ void h2o_append_to_null_terminated_list(void ***list, void *element)
 
 char *h2o_strerror_r(int err, char *buf, size_t len)
 {
+    H2O_WORKER_GUARD;
 #if !(defined(_GNU_SOURCE) && defined(__gnu_linux__))
     strerror_r(err, buf, len);
     return buf;

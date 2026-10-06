@@ -22,6 +22,7 @@
 
 #include <openssl/rand.h>
 #include <inttypes.h>
+#include "h2o/worker.h"
 #include "h2o/rand.h"
 #include "h2o/string_.h"
 #include "picotls/openssl.h"
@@ -29,10 +30,15 @@
 #if H2O_DEFINE_RAND
 int h2o_rand(void)
 {
-    static __thread struct {
-        unsigned seed;
-        unsigned initialized;
-    } state;
+    struct rand_state { unsigned seed, initialized; };
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    static const char key;
+    struct rand_state *local_state = h2o_worker_local(&key, sizeof(*local_state));
+#define state (*local_state)
+#else
+    static __thread struct rand_state state;
+#endif
+    H2O_WORKER_GUARD;
 
     if (!state.initialized) {
         ptls_openssl_random_bytes(&state.seed, sizeof(state.seed));
@@ -40,6 +46,9 @@ int h2o_rand(void)
     }
 
     return rand_r(&state.seed);
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+#undef state
+#endif
 }
 #endif
 
@@ -87,6 +96,7 @@ static void format_uuid_rfc4122(char *dst, uint8_t *octets, uint8_t version)
 
 void h2o_generate_uuidv4(char *dst)
 {
+    H2O_WORKER_GUARD;
     // RFC-4122 "A Universally Unique IDentifier (UUID) URN Namespace"
     // 4.4. Algorithms for Creating a UUID from Truly Random or Pseudo-Random Numbers
 

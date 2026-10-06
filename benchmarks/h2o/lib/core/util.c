@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include "h2o/worker.h"
 #include "h2o.h"
 #include "h2o/http1.h"
 #include "h2o/http2.h"
@@ -949,13 +950,22 @@ uint32_t h2o_cleanup_thread(uint64_t now, h2o_context_t *ctx_optional)
     //     h2o_filecache_clear(ctx_optional->filecache);
 
     /* recycle either fully, or partially if at least 1 second has elasped since previous gc */
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    static const char key;
+    uint64_t *next_gc = h2o_worker_local(&key, sizeof(*next_gc));
+#define next_gc_at (*next_gc)
+#else
     static __thread uint64_t next_gc_at;
+#endif
     if (now >= next_gc_at) {
         int full = now == 0;
         h2o_buffer_clear_recycle(full);
         h2o_socket_clear_recycle(full);
         h2o_mem_clear_recycle(&h2o_mem_pool_allocator, full);
         next_gc_at = now + 1000;
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+#undef next_gc_at
+#endif
     }
 
     /* if all the recyclers are empty, we can sleep forever; otherwise request to be invoked again within no more than one second */

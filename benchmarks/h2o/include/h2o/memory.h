@@ -408,7 +408,12 @@ void h2o_dump_memory(FILE *fp, const char *buf, size_t len);
  */
 void h2o_append_to_null_terminated_list(void ***list, void *element);
 
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+h2o_mem_recycle_t *h2o_mem_pool_allocator_local(void);
+#define h2o_mem_pool_allocator (*h2o_mem_pool_allocator_local())
+#else
 extern __thread h2o_mem_recycle_t h2o_mem_pool_allocator;
+#endif
 extern size_t h2o_mmap_errors;
 
 /* inline defs */

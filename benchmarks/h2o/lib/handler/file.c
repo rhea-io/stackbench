@@ -35,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "h2o/worker.h"
 #include "h2o.h"
 
 #define MAX_BUF_SIZE 65000
@@ -129,6 +130,7 @@ static void on_generator_dispose(void *_self)
 
 static int do_pread(h2o_sendvec_t *src, void *dst, size_t len)
 {
+    H2O_WORKER_GUARD;
     struct st_h2o_sendfile_generator_t *self = (void *)src->cb_arg[0];
     uint64_t *file_chunk_at = &src->cb_arg[1];
     size_t bytes_read = 0;
@@ -253,8 +255,11 @@ static void do_multirange_proceed(h2o_generator_t *_self, h2o_req_t *req)
     rlen = self->bytesleft;
     if (rlen + used_buf > MAX_BUF_SIZE)
         rlen = MAX_BUF_SIZE - used_buf;
-    while ((rret = pread(self->file.ref->fd, self->ranged.multirange_buf + used_buf, rlen, self->file.off)) == -1 && errno == EINTR)
-        ;
+    {
+        H2O_WORKER_GUARD;
+        while ((rret = pread(self->file.ref->fd, self->ranged.multirange_buf + used_buf, rlen, self->file.off)) == -1 && errno == EINTR)
+            ;
+    }
     if (rret == -1)
         goto Error;
     self->file.off += rret;
@@ -280,8 +285,9 @@ Error:
 }
 
 static struct st_h2o_sendfile_generator_t *create_generator(h2o_req_t *req, const char *path, size_t path_len, int *is_dir,
-                                                            int flags)
+                                                            int flags, int *file_error)
 {
+    H2O_WORKER_GUARD;
     struct st_h2o_sendfile_generator_t *self;
     h2o_filecache_ref_t *fileref;
     h2o_iovec_t content_encoding = (h2o_iovec_t){NULL};
@@ -319,6 +325,7 @@ static struct st_h2o_sendfile_generator_t *create_generator(h2o_req_t *req, cons
             goto Opened;
         }
     }
+    *file_error = errno;
     return NULL;
 
 Opened:
@@ -444,10 +451,13 @@ static void do_send_file(struct st_h2o_sendfile_generator_t *self, h2o_req_t *re
 int h2o_file_send(h2o_req_t *req, int status, const char *reason, const char *path, h2o_iovec_t mime_type, int flags)
 {
     struct st_h2o_sendfile_generator_t *self;
-    int is_dir;
+    int is_dir, file_error = 0;
 
-    if ((self = create_generator(req, path, strlen(path), &is_dir, flags)) == NULL)
+    if ((self = create_generator(req, path, strlen(path), &is_dir, flags, &file_error)) == NULL) {
+        H2O_WORKER_GUARD;
+        errno = file_error;
         return -1;
+    }
     /* note: is_dir is not handled */
     do_send_file(self, req, status, reason, mime_type, NULL, 1);
     return 0;
@@ -807,7 +817,7 @@ static int on_req(h2o_handler_t *_self, h2o_req_t *req)
     char *rpath;
     size_t rpath_len, req_path_prefix;
     struct st_h2o_sendfile_generator_t *generator = NULL;
-    int is_dir;
+    int is_dir, file_error = 0;
 
     if (req->path_normalized.len < self->conf_path.len) {
         h2o_iovec_t dest = h2o_uri_escape(&req->pool, self->conf_path.base, self->conf_path.len, "/");
@@ -836,7 +846,7 @@ static int on_req(h2o_handler_t *_self, h2o_req_t *req)
         for (index_file = self->index_files; index_file->base != NULL; ++index_file) {
             memcpy(rpath + rpath_len, index_file->base, index_file->len);
             rpath[rpath_len + index_file->len] = '\0';
-            if ((generator = create_generator(req, rpath, rpath_len + index_file->len, &is_dir, self->flags)) != NULL) {
+            if ((generator = create_generator(req, rpath, rpath_len + index_file->len, &is_dir, self->flags, &file_error)) != NULL) {
                 rpath_len += index_file->len;
                 resolved_path = h2o_concat(&req->pool, req->path_normalized, *index_file);
                 goto Opened;
@@ -851,7 +861,7 @@ static int on_req(h2o_handler_t *_self, h2o_req_t *req)
                 h2o_send_redirect(req, 301, "Moved Permantently", dest.base, dest.len);
                 return 0;
             }
-            if (errno != ENOENT)
+            if (file_error != ENOENT)
                 break;
         }
         if (index_file->base == NULL && (self->flags & H2O_FILE_FLAG_DIR_LISTING) != 0) {
@@ -867,10 +877,12 @@ static int on_req(h2o_handler_t *_self, h2o_req_t *req)
             }
             if (send_dir_listing(req, rpath, rpath_len, is_get) == 0)
                 return 0;
+            /* Directory listing is gated to native workers. */
+            file_error = errno;
         }
     } else {
         rpath[rpath_len] = '\0';
-        if ((generator = create_generator(req, rpath, rpath_len, &is_dir, self->flags)) != NULL)
+        if ((generator = create_generator(req, rpath, rpath_len, &is_dir, self->flags, &file_error)) != NULL)
             goto Opened;
         if (is_dir) {
             h2o_iovec_t dest = h2o_concat(&req->pool, req->path_normalized, h2o_iovec_init(H2O_STRLIT("/")));
@@ -883,12 +895,12 @@ static int on_req(h2o_handler_t *_self, h2o_req_t *req)
     }
     /* failed to open */
 
-    if (errno == ENFILE || errno == EMFILE) {
+    if (file_error == ENFILE || file_error == EMFILE) {
         h2o_send_error_503(req, "Service Unavailable", "please try again later", 0);
     } else {
         if (h2o_mimemap_has_dynamic_type(self->mimemap) && try_dynamic_request(self, req, rpath, rpath_len) == 0)
             return 0;
-        if (errno == ENOENT || errno == ENOTDIR) {
+        if (file_error == ENOENT || file_error == ENOTDIR) {
             return -1;
         } else {
             h2o_send_error_403(req, "Access Forbidden", "access forbidden", 0);
@@ -1000,15 +1012,15 @@ static int specific_handler_on_req(h2o_handler_t *_self, h2o_req_t *req)
 {
     struct st_h2o_specific_file_handler_t *self = (void *)_self;
     struct st_h2o_sendfile_generator_t *generator;
-    int is_dir;
+    int is_dir, file_error = 0;
 
     /* open file (or send error or return -1) */
-    if ((generator = create_generator(req, self->real_path.base, self->real_path.len, &is_dir, self->flags)) == NULL) {
+    if ((generator = create_generator(req, self->real_path.base, self->real_path.len, &is_dir, self->flags, &file_error)) == NULL) {
         if (is_dir) {
             h2o_send_error_403(req, "Access Forbidden", "access forbidden", 0);
-        } else if (errno == ENOENT) {
+        } else if (file_error == ENOENT) {
             return -1;
-        } else if (errno == ENFILE || errno == EMFILE) {
+        } else if (file_error == ENFILE || file_error == EMFILE) {
             h2o_send_error_503(req, "Service Unavailable", "please try again later", 0);
         } else {
             h2o_send_error_403(req, "Access Forbidden", "access forbidden", 0);
