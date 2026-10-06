@@ -2,8 +2,11 @@ repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.5.0
     hooks:
+      # Preserve the vendored Caladan source and upstream patch bytes.
       - id: trailing-whitespace
+        exclude: ^stacks/caladan/
       - id: end-of-file-fixer
+        exclude: ^stacks/caladan/
       - id: check-yaml
       - id: check-added-large-files
         args: ['--maxkb=1024']
