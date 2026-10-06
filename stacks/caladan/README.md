@@ -31,15 +31,27 @@ explicitly excluded. Native DPDK networking is supported; disabling DirectPath
 does not disable the native scheduler or datapath. This build configuration is
 not a reproduction of every configuration or result in the original paper.
 
-IAS is required and is the IOKernel default, just as upstream. Nix fetches
-`opcm/pcm` at the upstream `deps/pcm` gitlink
-`5cb70ffdb6ef6bb5e614a916812526a8104e377a`, applies the unchanged upstream
-`build/patches/pcm/0001-PCM-for-Caladan.patch`, and builds only `PCM_STATIC`.
-The IOKernel links that archive, `libstdc++` and `libm`. A standalone CMake build
-must supply the same patched archive with `-DPCM_LIBRARY=/path/to/libpcm.a`.
-Missing PCM fails the build; there is no stub or implicit `simple` fallback.
+IAS is required and is the IOKernel default, just as upstream. By default,
+`pmu = false` (CMake `CONFIG_PMU=OFF`) disables only IAS memory-bandwidth
+measurement and control: queue-based core allocation, HT interference management,
+timesharing, KSCHED and the runtime scheduler remain intact. This build excludes
+`ias_bw.c`, does not fetch/build/link PCM or link its C++ dependency, defaults to
+`nobw`, and rejects `bwlimit`. There are no fake measurements or `simple` fallback.
 The upstream `simple` testing and experimental `numa` policies remain explicit
 CLI choices. Native tests are built, not automatically run by Nix.
+
+To opt into the original IAS bandwidth controller:
+
+```sh
+nix build --impure --expr "(builtins.getFlake \"path:$PWD\").legacyPackages.x86_64-linux.stacks.caladan.make { pmu = true; }" -L --out-link /tmp/caladan-pmu-result
+```
+
+Only this configuration fetches `opcm/pcm` at the upstream `deps/pcm` gitlink
+`5cb70ffdb6ef6bb5e614a916812526a8104e377a`, applies the unchanged upstream
+`build/patches/pcm/0001-PCM-for-Caladan.patch`, and builds `PCM_STATIC`.
+It links that archive and `libstdc++`. A standalone CMake PMU build requires
+`-DCONFIG_PMU=ON -DPCM_LIBRARY=/path/to/libpcm.a` with the same patched archive;
+missing PCM fails configuration. The upstream Makefile behavior is unchanged.
 
 ## Native application model
 
@@ -68,9 +80,17 @@ and `tests/test_runtime_threads.c` for configuration and native API usage.
 Building userspace does not build/load KSCHED or configure a NIC. A live run needs
 matching kernel build sources/configuration, a compatible KSCHED module and
 accessible `/dev/ksched`, suitable hugepages/shared memory, reserved cores, and
-a supported DPDK NIC/driver. IAS/PCM additionally needs compatible performance
+a supported DPDK NIC/driver. Opt-in IAS/PCM additionally needs compatible performance
 counters and the necessary MSR/PCI access. Check CPU topology, NUMA placement,
 permissions and application IP configuration on an isolated test host first.
+
+KSCHED defaults to the read-only load-time parameter `enable_pmu=0`, disabling
+PMU setup and sampling. For the PMU-enabled userspace build, the operator must
+load KSCHED with `enable_pmu=1`. Matching userspace/module settings are the
+operator's responsibility; there is no new capability negotiation or ioctl/API
+change. Disabled KSCHED sampling requests remain unacknowledged, not answered
+with fake zero measurements. This does not prohibit unrelated MSR accesses,
+such as those used by optional UINTR.
 
 To build only the module, copy the installed sources out of the read-only store:
 
@@ -100,7 +120,14 @@ uses simulated kernel/syscall boundaries and intercepted IP handoff:
 nix develop "path:$PWD#stacks.caladan.default" -c sh stacks/caladan/tests/unit/run_native.sh /tmp/caladan-result/lib
 ```
 
-Installed upstream runtime tests require a prepared host; build success and
+The PMU CLI check intercepts `getuid` without acquiring privileges and terminates
+at `uname`, before subsystem initialization:
+
+```sh
+nix develop "path:$PWD#stacks.caladan.default" -c sh stacks/caladan/tests/unit/run_pmu_cli.sh /tmp/caladan-result/bin/iokerneld /tmp/caladan-pmu-result/bin/iokerneld
+```
+
+The second (PMU-enabled) binary is optional. Installed upstream runtime tests require a prepared host; build success and
 simulated regression success are not live scheduling or networking tests.
 
 No native NIC traffic, IAS hardware-counter operation, throughput, latency or

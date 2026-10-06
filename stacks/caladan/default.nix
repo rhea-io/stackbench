@@ -7,6 +7,7 @@ let
     , sanitizer ? ""
     , directpath ? false
     , ias ? true
+    , pmu ? false
     , spdk ? false
     , hw_timestamp ? false
     , uintr ? false
@@ -49,15 +50,15 @@ let
         version = "0-unstable-bdb4dde";
         src = pkgs.lib.cleanSource ./.;
         nativeBuildInputs = with pkgs; [ cmake ninja pkg-config ];
-        buildInputs = [ dpdk pcm ];
+        buildInputs = [ dpdk ] ++ pkgs.lib.optional pmu pcm;
         propagatedBuildInputs = [ pkgs.numactl ];
         cmakeBuildType = build_type;
         cmakeFlags = [
           "-DCONFIG_IAS=ON"
-          "-DPCM_LIBRARY=${pcm}/lib/libpcm.a"
+          "-DCONFIG_PMU=${if pmu then "ON" else "OFF"}"
           "-DCONFIG_NO_UINTR=${if uintr then "OFF" else "ON"}"
           "-DCALADAN_BUILD_TESTS=${if build_tests then "ON" else "OFF"}"
-        ];
+        ] ++ pkgs.lib.optional pmu "-DPCM_LIBRARY=${pcm}/lib/libpcm.a";
         # Upstream uses custom stacks, GS state and assembly; match its unhardened build.
         hardeningDisable = [ "all" ];
         dontStrip = profiling || pkgs.lib.toLower build_type == "debug";

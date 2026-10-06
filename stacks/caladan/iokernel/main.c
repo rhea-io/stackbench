@@ -18,7 +18,11 @@
 #include "sched.h"
 
 #define LOG_INTERVAL_US		(1000 * 1000)
-struct iokernel_cfg cfg;
+struct iokernel_cfg cfg = {
+#ifdef CALADAN_NO_PMU
+	.nobw = true,
+#endif
+};
 struct dataplane dp;
 
 int dataplane_mode;
@@ -250,12 +254,17 @@ int main(int argc, char *argv[])
 #endif
 			cfg.vfio_directpath = true;
 		} else if (!strcmp(argv[i], "bwlimit")) {
+#ifdef CALADAN_NO_PMU
+			fprintf(stderr, "bwlimit requires IAS bandwidth control; rebuild with CONFIG_PMU=ON\n");
+			return -ENOTSUP;
+#else
 			if (i == argc - 1) {
 				fprintf(stderr, "missing bwlimit argument\n");
 				return -EINVAL;
 			}
 			cfg.ias_bw_limit = atof(argv[++i]);
 			log_info("setting bwlimit to %.5f", cfg.ias_bw_limit);
+#endif
 		} else if (!strcmp(argv[i], "nicpci")) {
 			if (i == argc - 1) {
 				fprintf(stderr, "missing nicpci argument\n");
