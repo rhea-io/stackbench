@@ -141,11 +141,11 @@ static void assoc_expand(void) {
 }
 
 void assoc_start_expand(uint64_t curr_items) {
-    if (pthread_mutex_trylock(&maintenance_lock) == 0) {
+    if (mutex_trylock(&maintenance_lock) == 0) {
         if (curr_items > (hashsize(hashpower) * 3) / 2 && hashpower < HASHPOWER_MAX) {
             pthread_cond_signal(&maintenance_cond);
         }
-        pthread_mutex_unlock(&maintenance_lock);
+        mutex_unlock(&maintenance_lock);
     }
 }
 
@@ -264,6 +264,7 @@ static void *assoc_maintenance_thread(void *arg) {
 }
 
 static pthread_t maintenance_tid;
+static bool maintenance_started;
 
 int start_assoc_maintenance_thread(void) {
     int ret;
@@ -280,18 +281,20 @@ int start_assoc_maintenance_thread(void) {
         fprintf(stderr, "Can't create thread: %s\n", strerror(ret));
         return -1;
     }
+    maintenance_started = true;
     thread_setname(maintenance_tid, "mc-assocmaint");
     return 0;
 }
 
 void stop_assoc_maintenance_thread(void) {
+    if (!maintenance_started) return;
     mutex_lock(&maintenance_lock);
     do_run_maintenance_thread = 0;
     pthread_cond_signal(&maintenance_cond);
     mutex_unlock(&maintenance_lock);
 
     /* Wait for the maintenance thread to stop */
-    pthread_join(maintenance_tid, NULL);
+    mc_thread_join(maintenance_tid, NULL);
 }
 
 struct assoc_iterator {

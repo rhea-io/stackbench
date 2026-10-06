@@ -138,9 +138,9 @@ void complete_nread_ascii(conn *c) {
     bool is_valid = false;
     int nbytes = 0;
 
-    pthread_mutex_lock(&c->thread->stats.mutex);
+    mutex_lock(&c->thread->stats.mutex);
     c->thread->stats.slab_stats[ITEM_clsid(it)].set_cmds++;
-    pthread_mutex_unlock(&c->thread->stats.mutex);
+    mutex_unlock(&c->thread->stats.mutex);
 
     if ((it->it_flags & ITEM_CHUNKED) == 0) {
         if (strncmp(ITEM_data(it) + it->nbytes - 2, "\r\n", 2) == 0) {
@@ -428,15 +428,15 @@ int try_read_command_asciiauth(conn *c) {
         out_string(c, "STORED");
         c->authenticated = true;
         c->try_read_command = try_read_command_ascii;
-        pthread_mutex_lock(&c->thread->stats.mutex);
+        mutex_lock(&c->thread->stats.mutex);
         c->thread->stats.auth_cmds++;
-        pthread_mutex_unlock(&c->thread->stats.mutex);
+        mutex_unlock(&c->thread->stats.mutex);
     } else {
         out_string(c, "CLIENT_ERROR authentication failure");
-        pthread_mutex_lock(&c->thread->stats.mutex);
+        mutex_lock(&c->thread->stats.mutex);
         c->thread->stats.auth_cmds++;
         c->thread->stats.auth_errors++;
-        pthread_mutex_unlock(&c->thread->stats.mutex);
+        mutex_unlock(&c->thread->stats.mutex);
     }
 
     return 1;
@@ -604,9 +604,9 @@ static inline void process_get_command(conn *c, token_t *tokens, size_t ntokens,
 #ifdef EXTSTORE
                   if (it->it_flags & ITEM_HDR) {
                       if (storage_get_item(c, it, resp) != 0) {
-                          pthread_mutex_lock(&c->thread->stats.mutex);
+                          mutex_lock(&c->thread->stats.mutex);
                           c->thread->stats.get_oom_extstore++;
-                          pthread_mutex_unlock(&c->thread->stats.mutex);
+                          mutex_unlock(&c->thread->stats.mutex);
 
                           item_remove(it);
                           goto stop;
@@ -635,7 +635,7 @@ static inline void process_get_command(conn *c, token_t *tokens, size_t ntokens,
                 }
 
                 /* item_get() has incremented it->refcount for us */
-                pthread_mutex_lock(&c->thread->stats.mutex);
+                mutex_lock(&c->thread->stats.mutex);
                 if (should_touch) {
                     c->thread->stats.touch_cmds++;
                     c->thread->stats.slab_stats[ITEM_clsid(it)].touch_hits++;
@@ -643,7 +643,7 @@ static inline void process_get_command(conn *c, token_t *tokens, size_t ntokens,
                     c->thread->stats.lru_hits[it->slabs_clsid]++;
                     c->thread->stats.get_cmds++;
                 }
-                pthread_mutex_unlock(&c->thread->stats.mutex);
+                mutex_unlock(&c->thread->stats.mutex);
 #ifdef EXTSTORE
                 /* If ITEM_HDR, an io_wrap owns the reference. */
                 if ((it->it_flags & ITEM_HDR) == 0) {
@@ -653,7 +653,7 @@ static inline void process_get_command(conn *c, token_t *tokens, size_t ntokens,
                 resp->item = it;
 #endif
             } else {
-                pthread_mutex_lock(&c->thread->stats.mutex);
+                mutex_lock(&c->thread->stats.mutex);
                 if (should_touch) {
                     c->thread->stats.touch_cmds++;
                     c->thread->stats.touch_misses++;
@@ -662,7 +662,7 @@ static inline void process_get_command(conn *c, token_t *tokens, size_t ntokens,
                     c->thread->stats.get_cmds++;
                 }
                 MEMCACHED_COMMAND_GET(c->sfd, key, nkey, -1, 0);
-                pthread_mutex_unlock(&c->thread->stats.mutex);
+                mutex_unlock(&c->thread->stats.mutex);
             }
 
             key_token++;
@@ -899,9 +899,9 @@ static void process_meta_command(conn *c, token_t *tokens, const size_t ntokens)
     } else {
         out_string(c, "EN");
     }
-    pthread_mutex_lock(&c->thread->stats.mutex);
+    mutex_lock(&c->thread->stats.mutex);
     c->thread->stats.meta_cmds++;
-    pthread_mutex_unlock(&c->thread->stats.mutex);
+    mutex_unlock(&c->thread->stats.mutex);
 }
 
 #define MFLAG_MAX_OPT_LENGTH 20
@@ -1280,9 +1280,9 @@ static void process_mget_command(conn *c, token_t *tokens, const size_t ntokens)
 #ifdef EXTSTORE
             if (it->it_flags & ITEM_HDR) {
                 if (storage_get_item(c, it, resp) != 0) {
-                    pthread_mutex_lock(&c->thread->stats.mutex);
+                    mutex_lock(&c->thread->stats.mutex);
                     c->thread->stats.get_oom_extstore++;
-                    pthread_mutex_unlock(&c->thread->stats.mutex);
+                    mutex_unlock(&c->thread->stats.mutex);
 
                     failed = true;
                 }
@@ -1335,7 +1335,7 @@ static void process_mget_command(conn *c, token_t *tokens, const size_t ntokens)
     // we count this command as a normal one if we've gotten this far.
     // TODO: for autovivify case, miss never happens. Is this okay?
     if (!failed) {
-        pthread_mutex_lock(&c->thread->stats.mutex);
+        mutex_lock(&c->thread->stats.mutex);
         if (ttl_set) {
             c->thread->stats.touch_cmds++;
             c->thread->stats.slab_stats[ITEM_clsid(it)].touch_hits++;
@@ -1343,11 +1343,11 @@ static void process_mget_command(conn *c, token_t *tokens, const size_t ntokens)
             c->thread->stats.lru_hits[it->slabs_clsid]++;
             c->thread->stats.get_cmds++;
         }
-        pthread_mutex_unlock(&c->thread->stats.mutex);
+        mutex_unlock(&c->thread->stats.mutex);
 
         conn_set_state(c, conn_new_cmd);
     } else {
-        pthread_mutex_lock(&c->thread->stats.mutex);
+        mutex_lock(&c->thread->stats.mutex);
         if (ttl_set) {
             c->thread->stats.touch_cmds++;
             c->thread->stats.touch_misses++;
@@ -1356,7 +1356,7 @@ static void process_mget_command(conn *c, token_t *tokens, const size_t ntokens)
             c->thread->stats.get_cmds++;
         }
         MEMCACHED_COMMAND_GET(c->sfd, key, nkey, -1, 0);
-        pthread_mutex_unlock(&c->thread->stats.mutex);
+        mutex_unlock(&c->thread->stats.mutex);
 
         // This gets elided in noreply mode.
         if (c->noreply)
@@ -1546,15 +1546,15 @@ static void process_mset_command(conn *c, token_t *tokens, const size_t ntokens)
         if (! item_size_ok(nkey, of.client_flags, vlen)) {
             errstr = "SERVER_ERROR object too large for cache";
             status = TOO_LARGE;
-            pthread_mutex_lock(&c->thread->stats.mutex);
+            mutex_lock(&c->thread->stats.mutex);
             c->thread->stats.store_too_large++;
-            pthread_mutex_unlock(&c->thread->stats.mutex);
+            mutex_unlock(&c->thread->stats.mutex);
         } else {
             errstr = "SERVER_ERROR out of memory storing object";
             status = NO_MEMORY;
-            pthread_mutex_lock(&c->thread->stats.mutex);
+            mutex_lock(&c->thread->stats.mutex);
             c->thread->stats.store_no_memory++;
-            pthread_mutex_unlock(&c->thread->stats.mutex);
+            mutex_unlock(&c->thread->stats.mutex);
         }
         // FIXME: LOGGER_LOG specific to mset, include options.
         LOGGER_LOG(c->thread->l, LOG_MUTATIONS, LOGGER_ITEM_STORE,
@@ -1675,9 +1675,9 @@ static void process_mdelete_command(conn *c, token_t *tokens, const size_t ntoke
 
         // allow only deleting/marking if a CAS value matches.
         if (of.has_cas && ITEM_get_cas(it) != of.req_cas_id) {
-            pthread_mutex_lock(&c->thread->stats.mutex);
+            mutex_lock(&c->thread->stats.mutex);
             c->thread->stats.delete_misses++;
-            pthread_mutex_unlock(&c->thread->stats.mutex);
+            mutex_unlock(&c->thread->stats.mutex);
 
             memcpy(resp->wbuf, "EX", 2);
             goto cleanup;
@@ -1721,9 +1721,9 @@ static void process_mdelete_command(conn *c, token_t *tokens, const size_t ntoke
 
             memcpy(resp->wbuf, "HD", 2);
         } else {
-            pthread_mutex_lock(&c->thread->stats.mutex);
+            mutex_lock(&c->thread->stats.mutex);
             c->thread->stats.slab_stats[ITEM_clsid(it)].delete_hits++;
-            pthread_mutex_unlock(&c->thread->stats.mutex);
+            mutex_unlock(&c->thread->stats.mutex);
 
             LOGGER_LOG(NULL, LOG_DELETIONS, LOGGER_DELETIONS, it, LOG_TYPE_META_DELETE);
             if (!of.remove_val) {
@@ -1736,9 +1736,9 @@ static void process_mdelete_command(conn *c, token_t *tokens, const size_t ntoke
         }
         goto cleanup;
     } else {
-        pthread_mutex_lock(&c->thread->stats.mutex);
+        mutex_lock(&c->thread->stats.mutex);
         c->thread->stats.delete_misses++;
-        pthread_mutex_unlock(&c->thread->stats.mutex);
+        mutex_unlock(&c->thread->stats.mutex);
 
         memcpy(resp->wbuf, "NF", 2);
         goto cleanup;
@@ -1876,13 +1876,13 @@ static void process_marithmetic_command(conn *c, token_t *tokens, const size_t n
                 goto error;
             }
         } else {
-            pthread_mutex_lock(&c->thread->stats.mutex);
+            mutex_lock(&c->thread->stats.mutex);
             if (incr) {
                 c->thread->stats.incr_misses++;
             } else {
                 c->thread->stats.decr_misses++;
             }
-            pthread_mutex_unlock(&c->thread->stats.mutex);
+            mutex_unlock(&c->thread->stats.mutex);
             // won't have a valid it here.
             memcpy(p, "NF", 2);
             p += 2;
@@ -2051,15 +2051,15 @@ static void process_update_command(conn *c, token_t *tokens, const size_t ntoken
         if (! item_size_ok(nkey, flags, vlen)) {
             out_string(c, "SERVER_ERROR object too large for cache");
             status = TOO_LARGE;
-            pthread_mutex_lock(&c->thread->stats.mutex);
+            mutex_lock(&c->thread->stats.mutex);
             c->thread->stats.store_too_large++;
-            pthread_mutex_unlock(&c->thread->stats.mutex);
+            mutex_unlock(&c->thread->stats.mutex);
         } else {
             out_of_memory(c, "SERVER_ERROR out of memory storing object");
             status = NO_MEMORY;
-            pthread_mutex_lock(&c->thread->stats.mutex);
+            mutex_lock(&c->thread->stats.mutex);
             c->thread->stats.store_no_memory++;
-            pthread_mutex_unlock(&c->thread->stats.mutex);
+            mutex_unlock(&c->thread->stats.mutex);
         }
         LOGGER_LOG(c->thread->l, LOG_MUTATIONS, LOGGER_ITEM_STORE,
                 NULL, status, comm, key, nkey, 0, 0, c->sfd);
@@ -2124,18 +2124,18 @@ static void process_touch_command(conn *c, token_t *tokens, const size_t ntokens
     exptime = realtime(EXPTIME_TO_POSITIVE_TIME(exptime_int));
     it = item_touch(key, nkey, exptime, c->thread);
     if (it) {
-        pthread_mutex_lock(&c->thread->stats.mutex);
+        mutex_lock(&c->thread->stats.mutex);
         c->thread->stats.touch_cmds++;
         c->thread->stats.slab_stats[ITEM_clsid(it)].touch_hits++;
-        pthread_mutex_unlock(&c->thread->stats.mutex);
+        mutex_unlock(&c->thread->stats.mutex);
 
         out_string(c, "TOUCHED");
         item_remove(it);
     } else {
-        pthread_mutex_lock(&c->thread->stats.mutex);
+        mutex_lock(&c->thread->stats.mutex);
         c->thread->stats.touch_cmds++;
         c->thread->stats.touch_misses++;
-        pthread_mutex_unlock(&c->thread->stats.mutex);
+        mutex_unlock(&c->thread->stats.mutex);
 
         out_string(c, "NOT_FOUND");
     }
@@ -2175,13 +2175,13 @@ static void process_arithmetic_command(conn *c, token_t *tokens, const size_t nt
         out_of_memory(c, "SERVER_ERROR out of memory");
         break;
     case DELTA_ITEM_NOT_FOUND:
-        pthread_mutex_lock(&c->thread->stats.mutex);
+        mutex_lock(&c->thread->stats.mutex);
         if (incr) {
             c->thread->stats.incr_misses++;
         } else {
             c->thread->stats.decr_misses++;
         }
-        pthread_mutex_unlock(&c->thread->stats.mutex);
+        mutex_unlock(&c->thread->stats.mutex);
 
         out_string(c, "NOT_FOUND");
         break;
@@ -2228,18 +2228,18 @@ static void process_delete_command(conn *c, token_t *tokens, const size_t ntoken
     if (it) {
         MEMCACHED_COMMAND_DELETE(c->sfd, ITEM_key(it), it->nkey);
 
-        pthread_mutex_lock(&c->thread->stats.mutex);
+        mutex_lock(&c->thread->stats.mutex);
         c->thread->stats.slab_stats[ITEM_clsid(it)].delete_hits++;
-        pthread_mutex_unlock(&c->thread->stats.mutex);
+        mutex_unlock(&c->thread->stats.mutex);
         LOGGER_LOG(NULL, LOG_DELETIONS, LOGGER_DELETIONS, it, LOG_TYPE_DELETE);
         do_item_unlink(it, hv);
         STORAGE_delete(c->thread->storage, it);
         do_item_remove(it);      /* release our reference */
         out_string(c, "DELETED");
     } else {
-        pthread_mutex_lock(&c->thread->stats.mutex);
+        mutex_lock(&c->thread->stats.mutex);
         c->thread->stats.delete_misses++;
-        pthread_mutex_unlock(&c->thread->stats.mutex);
+        mutex_unlock(&c->thread->stats.mutex);
 
         out_string(c, "NOT_FOUND");
     }
@@ -2390,6 +2390,10 @@ static void process_slabs_automove_command(conn *c, token_t *tokens, const size_
 
 /* TODO: decide on syntax for sampling? */
 static void process_watch_command(conn *c, token_t *tokens, const size_t ntokens) {
+    if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS)) {
+        out_string(c, "CLIENT_ERROR watch requires native sockets");
+        return;
+    }
     uint16_t f = 0;
     int x;
     assert(c != NULL);
@@ -2603,9 +2607,9 @@ static void process_flush_all_command(conn *c, token_t *tokens, const size_t nto
 
     set_noreply_maybe(c, tokens, ntokens);
 
-    pthread_mutex_lock(&c->thread->stats.mutex);
+    mutex_lock(&c->thread->stats.mutex);
     c->thread->stats.flush_cmds++;
-    pthread_mutex_unlock(&c->thread->stats.mutex);
+    mutex_unlock(&c->thread->stats.mutex);
 
     if (!settings.flush_enabled) {
         // flush_all is not allowed but we log it on stats
@@ -2709,6 +2713,11 @@ static void process_slabs_command(conn *c, token_t *tokens, const size_t ntokens
 }
 
 static void process_lru_crawler_command(conn *c, token_t *tokens, const size_t ntokens) {
+    if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) && ntokens > 2 &&
+            (!strcmp(tokens[1].value, "metadump") || !strcmp(tokens[1].value, "mgdump"))) {
+        out_string(c, "CLIENT_ERROR lru_crawler dump requires native sockets");
+        return;
+    }
     if (ntokens == 4 && strcmp(tokens[COMMAND_TOKEN + 1].value, "crawl") == 0) {
         int rv;
         if (settings.lru_crawler == false) {
@@ -3093,5 +3102,3 @@ void process_command_ascii(conn *c, char *command) {
     }
     return;
 }
-
-

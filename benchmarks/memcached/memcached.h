@@ -16,6 +16,9 @@
 #include <event.h>
 #include <netdb.h>
 #include <pthread.h>
+#include "socket_mux.h"
+#include "socket_mux_worker.h"
+#include "mux.h"
 #include <unistd.h>
 #include <assert.h>
 #include <grp.h>
@@ -716,6 +719,7 @@ struct thread_notify {
 
 typedef struct _mc_resp_bundle mc_resp_bundle;
 typedef struct {
+    struct mux_worker *worker;
     pthread_t thread_id;        /* unique ID of this thread */
     struct event_base *base;    /* libevent handle this thread uses */
     struct thread_notify n;     /* for thread notification */
@@ -960,9 +964,9 @@ conn *conn_new(const int sfd, const enum conn_states init_state, const int event
 void conn_worker_readd(conn *c);
 extern int daemonize(int nochdir, int noclose);
 
-#define mutex_lock(x) pthread_mutex_lock(x)
-#define mutex_trylock(x) pthread_mutex_trylock(x)
-#define mutex_unlock(x) pthread_mutex_unlock(x)
+#define mutex_lock(x) mc_mutex_lock(x)
+#define mutex_trylock(x) mc_mutex_trylock(x)
+#define mutex_unlock(x) mc_mutex_unlock(x)
 
 #include "stats_prefix.h"
 #include "slabs.h"
@@ -997,6 +1001,7 @@ enum delta_result_type add_delta(LIBEVENT_THREAD *t, const char *key,
 void accept_new_conns(const bool do_accept);
 void  conn_close_idle(conn *c);
 void  conn_close_all(void);
+void  conn_close_worker(LIBEVENT_THREAD *thread);
 item *item_alloc(const char *key, size_t nkey, client_flags_t flags, rel_time_t exptime, int nbytes);
 #define DO_UPDATE true
 #define DONT_UPDATE false
@@ -1019,8 +1024,8 @@ int stop_conn_timeout_thread(void);
 #define refcount_decr(it) --(it->refcount)
 void STATS_LOCK(void);
 void STATS_UNLOCK(void);
-#define THR_STATS_LOCK(t) pthread_mutex_lock(&t->stats.mutex)
-#define THR_STATS_UNLOCK(t) pthread_mutex_unlock(&t->stats.mutex)
+#define THR_STATS_LOCK(t) mutex_lock(&t->stats.mutex)
+#define THR_STATS_UNLOCK(t) mutex_unlock(&t->stats.mutex)
 void threadlocal_stats_reset(void);
 void threadlocal_stats_aggregate(struct thread_stats *stats);
 void slab_stats_aggregate(struct thread_stats *stats, struct slab_stats *out);

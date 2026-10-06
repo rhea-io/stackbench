@@ -1,18 +1,41 @@
-{ pkgs, evalsync }:
+{ pkgs, libs, evalsync, socket-mux }:
 
 let
   makeMemcached =
-    { profiling ? false
+    { backend ? "linux"
+    , profiling ? false
     , sanitizer ? null
     , build_type ? "RelWithDebInfo"
     , local_dev ? false
     }:
     let
+      socketMuxPkg = socket-mux.makeSocketMux { inherit backend build_type profiling local_dev; };
+      selectedStdenv = libs.selectStdenv { inherit profiling build_type; compiler = "gcc"; sanitizer = if sanitizer == null then "" else sanitizer; };
+      muxEvent = (pkgs.libevent.override { sslSupport = false; static = true; }).overrideAttrs (old: {
+        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
+        buildInputs = (old.buildInputs or [ ]) ++ [ socketMuxPkg ];
+        patches = (old.patches or [ ]) ++ [ ./libevent-mux.patch ];
+        postPatch = (old.postPatch or "") + ''
+          cat ${./cmake/libevent-mux.cmake} >> CMakeLists.txt
+        '';
+        postFixup = (old.postFixup or "") + ''
+          substituteInPlace "$dev/lib/pkgconfig/"*.pc \
+            --replace-fail "includedir=$out/include" "includedir=$dev/include"
+        '';
+        cmakeFlags = [
+          "-DEVENT__LIBRARY_TYPE=STATIC"
+          "-DEVENT__DISABLE_OPENSSL=ON"
+          "-DEVENT__DISABLE_TESTS=ON"
+          "-DEVENT__DISABLE_SAMPLES=ON"
+          "-DEVENT__DISABLE_BENCHMARK=ON"
+        ];
+      });
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       sanitizerArgs = if sanitizer != null then "-DUSE_SANITIZER=${sanitizer}" else "";
     in
-    pkgs.stdenv.mkDerivation rec {
-      pname = "memcached";
+    selectedStdenv.mkDerivation rec {
+      pname = "memcached-${backend}";
+      stackbenchBackend = backend;
       version = "1.6.39";
 
       src = pkgs.lib.cleanSource ./.;
@@ -24,16 +47,18 @@ let
 
       buildInputs = [
         evalsync.combined
-        pkgs.libevent
+        muxEvent
+        socketMuxPkg
       ];
 
-      propagatedBuildInputs = [ evalsync.combined ];
+      propagatedBuildInputs = [ evalsync.combined socketMuxPkg ];
 
       nativeBuildInputs = with pkgs; [
         pkg-config
         cmake
         ninja
         makeWrapper
+        python3
       ];
 
       configurePhase = ''
@@ -58,7 +83,11 @@ let
         cp -r build $out/share/memcached/build
       '';
 
-      doCheck = false;
+      # Caladan protocol tests need an externally provisioned runtime/NIC.
+      doCheck = backend == "linux";
+      checkPhase = ''
+        ctest --test-dir build --output-on-failure
+      '';
 
       meta = with pkgs.lib; {
         description = "Memcached in-memory cache daemon with evalsync support (stackbench CMake build)";
@@ -72,6 +101,7 @@ in
 {
   inherit makeMemcached;
   default = makeMemcached { };
+  caladan = makeMemcached { backend = "caladan"; };
   debug = makeMemcached { build_type = "Debug"; };
   profile = makeMemcached { profiling = true; };
 }

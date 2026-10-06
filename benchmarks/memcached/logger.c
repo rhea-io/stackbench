@@ -34,7 +34,12 @@ static pthread_t logger_tid;
 pthread_mutex_t logger_stack_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t logger_stack_cond = PTHREAD_COND_INITIALIZER;
 
-pthread_key_t logger_key;
+static const char logger_key;
+logger **logger_local(void) {
+    logger **slot = mux_worker_local(&logger_key, sizeof(*slot));
+    if (slot == NULL) abort();
+    return slot;
+}
 
 #if !defined(HAVE_GCC_64ATOMICS) && !defined(__sun)
 pthread_mutex_t logger_atomics_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -594,7 +599,7 @@ void logger_set_gid(uint64_t gid) {
  */
 /* Add to the list of threads with a logger object */
 static void logger_link_q(logger *l) {
-    pthread_mutex_lock(&logger_stack_lock);
+    mutex_lock(&logger_stack_lock);
     assert(l != logger_stack_head);
 
     l->prev = 0;
@@ -603,13 +608,13 @@ static void logger_link_q(logger *l) {
     logger_stack_head = l;
     if (logger_stack_tail == 0) logger_stack_tail = l;
     logger_count++;
-    pthread_mutex_unlock(&logger_stack_lock);
+    mutex_unlock(&logger_stack_lock);
     return;
 }
 
 /* Remove from the list of threads with a logger object */
 /*static void logger_unlink_q(logger *l) {
-    pthread_mutex_lock(&logger_stack_lock);
+    mutex_lock(&logger_stack_lock);
     if (logger_stack_head == l) {
         assert(l->prev == 0);
         logger_stack_head = l->next;
@@ -624,7 +629,7 @@ static void logger_link_q(logger *l) {
     if (l->next) l->next->prev = l->prev;
     if (l->prev) l->prev->next = l->next;
     logger_count--;
-    pthread_mutex_unlock(&logger_stack_lock);
+    mutex_unlock(&logger_stack_lock);
     return;
 }*/
 
@@ -644,9 +649,9 @@ static void logger_set_flags(void) {
         f |= w->eflags;
     }
     for (l = logger_stack_head; l != NULL; l=l->next) {
-        pthread_mutex_lock(&l->mutex);
+        mutex_lock(&l->mutex);
         l->eflags = f;
-        pthread_mutex_unlock(&l->mutex);
+        mutex_unlock(&l->mutex);
     }
     return;
 }
@@ -739,9 +744,9 @@ static int logger_thread_read(logger *l, struct logger_stats *ls) {
     unsigned char *data;
     char scratch[LOGGER_PARSE_SCRATCH];
     logentry *e;
-    pthread_mutex_lock(&l->mutex);
+    mutex_lock(&l->mutex);
     data = bipbuf_peek_all(l->buf, &size);
-    pthread_mutex_unlock(&l->mutex);
+    mutex_unlock(&l->mutex);
 
     if (data == NULL) {
         return 0;
@@ -764,13 +769,13 @@ static int logger_thread_read(logger *l, struct logger_stats *ls) {
     }
     assert(pos <= size);
 
-    pthread_mutex_lock(&l->mutex);
+    mutex_lock(&l->mutex);
     data = bipbuf_poll(l->buf, size);
     ls->worker_written += l->written;
     ls->worker_dropped += l->dropped;
     l->written = 0;
     l->dropped = 0;
-    pthread_mutex_unlock(&l->mutex);
+    mutex_unlock(&l->mutex);
     if (data == NULL) {
         fprintf(stderr, "LOGGER: unexpectedly couldn't advance buf pointer\n");
         assert(0);
@@ -915,7 +920,7 @@ static void *logger_thread(void *arg) {
             usleep(to_sleep);
 
         /* Call function to iterate each logger. */
-        pthread_mutex_lock(&logger_stack_lock);
+        mutex_lock(&logger_stack_lock);
         if (watcher_count == 0) {
             // Not bothering to loop on the condition here since it's fine to
             // walk through with zero watchers.
@@ -931,7 +936,7 @@ static void *logger_thread(void *arg) {
         /* capture the current count within mutual exclusion of the lock */
         ls.watcher_count = watcher_count;
 
-        pthread_mutex_unlock(&logger_stack_lock);
+        mutex_unlock(&logger_stack_lock);
 
         /* TODO: abstract into a function and share with lru_crawler */
         if (!found_logs) {
@@ -965,11 +970,11 @@ static int start_logger_thread(void) {
 static int stop_logger_thread(void) {
     // Guarantees that the logger thread is waiting on 'logger_stack_cond'
     // before we signal it.
-    pthread_mutex_lock(&logger_stack_lock);
+    mutex_lock(&logger_stack_lock);
     do_run_logger_thread = 0;
     pthread_cond_signal(&logger_stack_cond);
-    pthread_mutex_unlock(&logger_stack_lock);
-    pthread_join(logger_tid, NULL);
+    mutex_unlock(&logger_stack_lock);
+    mc_thread_join(logger_tid, NULL);
     return 0;
 }
 
@@ -985,7 +990,7 @@ void logger_init(void) {
     /* init stack for iterating loggers */
     logger_stack_head = 0;
     logger_stack_tail = 0;
-    pthread_key_create(&logger_key, NULL);
+
 
     if (start_logger_thread() != 0) {
         abort();
@@ -1020,7 +1025,7 @@ logger *logger_create(void) {
     l->entry_map = default_entries;
 
     pthread_mutex_init(&l->mutex, NULL);
-    pthread_setspecific(logger_key, l);
+    *logger_local() = l;
 
     /* add to list of loggers */
     logger_link_q(l);
@@ -1040,12 +1045,12 @@ enum logger_ret_type logger_log(logger *l, const enum log_entry_type event, cons
     const entry_details *d = &l->entry_map[event];
     int reqlen = d->reqlen;
 
-    pthread_mutex_lock(&l->mutex);
+    mutex_lock(&l->mutex);
     /* Request a maximum length of data to write to */
     e = (logentry *) bipbuf_request(buf, (sizeof(logentry) + reqlen));
     if (e == NULL) {
         l->dropped++;
-        pthread_mutex_unlock(&l->mutex);
+        mutex_unlock(&l->mutex);
         return LOGGER_RET_NOSPACE;
     }
     e->event = event;
@@ -1074,14 +1079,14 @@ enum logger_ret_type logger_log(logger *l, const enum log_entry_type event, cons
     /* Push pointer forward by the actual amount required */
     if (bipbuf_push(buf, (sizeof(logentry) + e->size + e->pad)) == 0) {
         fprintf(stderr, "LOGGER: Failed to bipbuf push a text entry\n");
-        pthread_mutex_unlock(&l->mutex);
+        mutex_unlock(&l->mutex);
         return LOGGER_RET_ERR;
     }
     l->written++;
     L_DEBUG("LOGGER: Requested %d bytes, wrote %lu bytes\n", reqlen,
             (sizeof(logentry) + e->size));
 
-    pthread_mutex_unlock(&l->mutex);
+    mutex_unlock(&l->mutex);
 
     if (nospace) {
         return LOGGER_RET_NOSPACE;
@@ -1097,9 +1102,9 @@ enum logger_ret_type logger_log(logger *l, const enum log_entry_type event, cons
 enum logger_add_watcher_ret logger_add_watcher(void *c, const int sfd, uint16_t f) {
     int x;
     logger_watcher *w = NULL;
-    pthread_mutex_lock(&logger_stack_lock);
+    mutex_lock(&logger_stack_lock);
     if (watcher_count >= WATCHER_LIMIT) {
-        pthread_mutex_unlock(&logger_stack_lock);
+        mutex_unlock(&logger_stack_lock);
         return LOGGER_ADD_WATCHER_TOO_MANY;
     }
 
@@ -1110,7 +1115,7 @@ enum logger_add_watcher_ret logger_add_watcher(void *c, const int sfd, uint16_t 
 
     w = calloc(1, sizeof(logger_watcher));
     if (w == NULL) {
-        pthread_mutex_unlock(&logger_stack_lock);
+        mutex_unlock(&logger_stack_lock);
         return LOGGER_ADD_WATCHER_FAILED;
     }
     w->c = c;
@@ -1126,7 +1131,7 @@ enum logger_add_watcher_ret logger_add_watcher(void *c, const int sfd, uint16_t 
     w->buf = bipbuf_new(settings.logger_watcher_buf_size);
     if (w->buf == NULL) {
         free(w);
-        pthread_mutex_unlock(&logger_stack_lock);
+        mutex_unlock(&logger_stack_lock);
         return LOGGER_ADD_WATCHER_FAILED;
     }
     bipbuf_offer(w->buf, (unsigned char *) "OK\r\n", 4);
@@ -1137,6 +1142,6 @@ enum logger_add_watcher_ret logger_add_watcher(void *c, const int sfd, uint16_t 
     logger_set_flags();
     pthread_cond_signal(&logger_stack_cond);
 
-    pthread_mutex_unlock(&logger_stack_lock);
+    mutex_unlock(&logger_stack_lock);
     return LOGGER_ADD_WATCHER_OK;
 }

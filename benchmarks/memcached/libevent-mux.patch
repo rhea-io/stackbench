@@ -1,0 +1,104 @@
+--- a/epoll.c
++++ b/epoll.c
+@@ -53,0 +54,3 @@
++#include "socket_mux.h"
++#include "socket_mux_worker.h"
++
+@@ -86,0 +90 @@
++	int use_mux; /* Fixed at creation: native background bases stay native. */
+@@ -94,0 +99,15 @@
++static int
++epoll_error(const struct epollop *epollop)
++{
++    return epollop->use_mux ? mux_errno() : errno;
++}
++
++static int
++epoll_control(struct epollop *epollop, int op, int fd, struct epoll_event *ev)
++{
++    if (!epollop->use_mux)
++        return epoll_ctl(epollop->epfd, op, fd, ev);
++    return mux_fd_kind(fd) == 0 ? mux_epoll_ctl_native(epollop->epfd, op, fd, ev) :
++        mux_epoll_ctl(epollop->epfd, op, fd, ev);
++}
++
+@@ -143,0 +163 @@
++	int use_mux = mux_worker_active();
+@@ -148 +168 @@
+-	epfd = epoll_create1(EPOLL_CLOEXEC);
++	epfd = use_mux ? mux_epoll_create1(EPOLL_CLOEXEC) : epoll_create1(EPOLL_CLOEXEC);
+@@ -153,3 +173,5 @@
+-		if ((epfd = epoll_create(32000)) == -1) {
+-			if (errno != ENOSYS)
+-				event_warn("epoll_create");
++		epfd = use_mux ? mux_epoll_create(32000) : epoll_create(32000);
++        if (epfd == -1) {
++            int error = use_mux ? mux_errno() : errno;
++            if (error != ENOSYS)
++                event_warnx("epoll_create: %s", strerror(error));
+@@ -158 +180 @@
+-		evutil_make_socket_closeonexec(epfd);
++		if (!use_mux) evutil_make_socket_closeonexec(epfd);
+@@ -162 +184 @@
+-		close(epfd);
++		if (use_mux) mux_close(epfd); else close(epfd);
+@@ -166,0 +189 @@
++	epollop->use_mux = use_mux;
+@@ -172 +195 @@
+-		close(epfd);
++		if (use_mux) mux_close(epfd); else close(epfd);
+@@ -200,2 +223,2 @@
+-			if (epoll_ctl(epollop->epfd, EPOLL_CTL_ADD, fd, &epev) < 0) {
+-				event_warn("epoll_ctl(timerfd)");
++			if (epoll_control(epollop, EPOLL_CTL_ADD, fd, &epev) < 0) {
++				event_warnx("epoll_ctl(timerfd): %s", strerror(epoll_error(epollop)));
+@@ -290 +313 @@
+-	if (epoll_ctl(epollop->epfd, op, ch->fd, &epev) == 0) {
++	if (epoll_control(epollop, op, ch->fd, &epev) == 0) {
+@@ -297 +320 @@
+-		if (errno == ENOENT) {
++		if (epoll_error(epollop) == ENOENT) {
+@@ -302,3 +325,3 @@
+-			if (epoll_ctl(epollop->epfd, EPOLL_CTL_ADD, ch->fd, &epev) == -1) {
+-				event_warn("Epoll MOD(%d) on %d retried as ADD; that failed too",
+-				    (int)epev.events, ch->fd);
++			if (epoll_control(epollop, EPOLL_CTL_ADD, ch->fd, &epev) == -1) {
++				event_warnx("Epoll MOD(%d) on %d retried as ADD: %s",
++                    (int)epev.events, ch->fd, strerror(epoll_error(epollop)));
+@@ -315 +338 @@
+-		if (errno == EEXIST) {
++		if (epoll_error(epollop) == EEXIST) {
+@@ -323,3 +346,3 @@
+-			if (epoll_ctl(epollop->epfd, EPOLL_CTL_MOD, ch->fd, &epev) == -1) {
+-				event_warn("Epoll ADD(%d) on %d retried as MOD; that failed too",
+-				    (int)epev.events, ch->fd);
++			if (epoll_control(epollop, EPOLL_CTL_MOD, ch->fd, &epev) == -1) {
++				event_warnx("Epoll ADD(%d) on %d retried as MOD: %s",
++                    (int)epev.events, ch->fd, strerror(epoll_error(epollop)));
+@@ -336 +359 @@
+-		if (errno == ENOENT || errno == EBADF || errno == EPERM) {
++		if (epoll_error(epollop) == ENOENT || epoll_error(epollop) == EBADF || epoll_error(epollop) == EPERM) {
+@@ -343 +366 @@
+-				strerror(errno)));
++				strerror(epoll_error(epollop))));
+@@ -351 +374,2 @@
+-	event_warn(PRINT_CHANGES(op, epev.events, ch, "failed"));
++	event_warnx(PRINT_CHANGES(op, epev.events, ch, "failed: %s"),
++        strerror(epoll_error(epollop)));
+@@ -465 +489,3 @@
+-	res = epoll_wait(epollop->epfd, events, epollop->nevents, timeout);
++	res = epollop->use_mux ?
++        mux_epoll_wait(epollop->epfd, events, epollop->nevents, timeout) :
++        epoll_wait(epollop->epfd, events, epollop->nevents, timeout);
+@@ -470,2 +496,2 @@
+-		if (errno != EINTR) {
+-			event_warn("epoll_wait");
++		if (epoll_error(epollop) != EINTR) {
++			event_warnx("epoll_wait: %s", strerror(epoll_error(epollop)));
+@@ -534,2 +560,4 @@
+-	if (epollop->epfd >= 0)
+-		close(epollop->epfd);
++	if (epollop->epfd >= 0) {
++        if (epollop->use_mux) mux_close(epollop->epfd);
++        else close(epollop->epfd);
++    }

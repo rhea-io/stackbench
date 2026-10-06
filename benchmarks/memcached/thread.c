@@ -41,6 +41,7 @@ enum conn_queue_item_modes {
 typedef struct conn_queue_item CQ_ITEM;
 struct conn_queue_item {
     int               sfd;
+    struct mux_socket_transfer *transfer;
     enum conn_states  init_state;
     int               event_flags;
     int               read_buffer_size;
@@ -76,7 +77,9 @@ pthread_mutex_t atomics_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t stats_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Lock to cause worker threads to hang up after being woken */
-static pthread_mutex_t worker_hang_lock;
+/* Odd generations pause workers. A generation change releases an old pause
+ * even if the controller has already started the next one (e.g. shutdown). */
+static unsigned pause_generation;
 
 static pthread_mutex_t *item_locks;
 /* size of the item lock hash table */
@@ -95,8 +98,7 @@ static LIBEVENT_THREAD *threads;
  * Number of worker threads that have finished setting themselves up.
  */
 static int init_count = 0;
-static pthread_mutex_t init_lock;
-static pthread_cond_t init_cond;
+
 
 static void notify_worker(LIBEVENT_THREAD *t, CQ_ITEM *item);
 static void notify_worker_fd(LIBEVENT_THREAD *t, int sfd, enum conn_queue_item_modes mode);
@@ -120,7 +122,7 @@ void item_lock(uint32_t hv) {
 
 void *item_trylock(uint32_t hv) {
     pthread_mutex_t *lock = &item_locks[hv & hashmask(item_lock_hashpower)];
-    if (pthread_mutex_trylock(lock) == 0) {
+    if (mutex_trylock(lock) == 0) {
         return lock;
     }
     return NULL;
@@ -135,19 +137,16 @@ void item_unlock(uint32_t hv) {
 }
 
 static void wait_for_thread_registration(int nthreads) {
-    while (init_count < nthreads) {
-        pthread_cond_wait(&init_cond, &init_lock);
-    }
+    while (__atomic_load_n(&init_count, __ATOMIC_ACQUIRE) < nthreads)
+        mux_worker_yield();
 }
 
 static void register_thread_initialized(void) {
-    pthread_mutex_lock(&init_lock);
-    init_count++;
-    pthread_cond_signal(&init_cond);
-    pthread_mutex_unlock(&init_lock);
-    /* Force worker threads to pile up if someone wants us to */
-    pthread_mutex_lock(&worker_hang_lock);
-    pthread_mutex_unlock(&worker_hang_lock);
+    unsigned generation = __atomic_load_n(&pause_generation, __ATOMIC_ACQUIRE);
+    __atomic_add_fetch(&init_count, 1, __ATOMIC_RELEASE);
+    while ((generation & 1) &&
+            __atomic_load_n(&pause_generation, __ATOMIC_ACQUIRE) == generation)
+        mux_worker_yield();
 }
 
 /* Must not be called with any deeper locks held */
@@ -166,7 +165,7 @@ void pause_threads(enum pause_thread_types type) {
 #endif
         case PAUSE_WORKER_THREADS:
             pause_workers = true;
-            pthread_mutex_lock(&worker_hang_lock);
+            __atomic_add_fetch(&pause_generation, 1, __ATOMIC_RELEASE);
             break;
         case RESUME_ALL_THREADS:
             slab_maintenance_resume(settings.slab_rebal);
@@ -177,7 +176,7 @@ void pause_threads(enum pause_thread_types type) {
             storage_write_resume();
 #endif
         case RESUME_WORKER_THREADS:
-            pthread_mutex_unlock(&worker_hang_lock);
+            __atomic_add_fetch(&pause_generation, 1, __ATOMIC_RELEASE);
             break;
         default:
             fprintf(stderr, "Unknown lock type: %d\n", type);
@@ -190,13 +189,11 @@ void pause_threads(enum pause_thread_types type) {
         return;
     }
 
-    pthread_mutex_lock(&init_lock);
-    init_count = 0;
+    __atomic_store_n(&init_count, 0, __ATOMIC_RELEASE);
     for (i = 0; i < settings.num_threads; i++) {
         notify_worker_fd(&threads[i], 0, queue_pause);
     }
     wait_for_thread_registration(settings.num_threads);
-    pthread_mutex_unlock(&init_lock);
 }
 
 // MUST not be called with any deeper locks held
@@ -214,14 +211,12 @@ void stop_threads(void) {
     if (settings.verbose > 0)
         fprintf(stderr, "asking workers to stop\n");
 
-    pthread_mutex_lock(&worker_hang_lock);
-    pthread_mutex_lock(&init_lock);
-    init_count = 0;
+    __atomic_add_fetch(&pause_generation, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&init_count, 0, __ATOMIC_RELEASE);
     for (i = 0; i < settings.num_threads; i++) {
         notify_worker_fd(&threads[i], 0, queue_stop);
     }
     wait_for_thread_registration(settings.num_threads);
-    pthread_mutex_unlock(&init_lock);
 
     // All of the workers are hung but haven't done cleanup yet.
 
@@ -253,13 +248,14 @@ void stop_threads(void) {
     // Close all connections then let the workers finally exit.
     if (settings.verbose > 0)
         fprintf(stderr, "closing connections\n");
-    conn_close_all();
-    pthread_mutex_unlock(&worker_hang_lock);
+    __atomic_add_fetch(&pause_generation, 1, __ATOMIC_RELEASE);
     if (settings.verbose > 0)
         fprintf(stderr, "reaping worker threads\n");
     for (i = 0; i < settings.num_threads; i++) {
-        pthread_join(threads[i].thread_id, NULL);
+        if (mux_worker_join(threads[i].worker) != 0) abort();
     }
+
+    conn_close_all(); /* Root owns only listeners now. */
 
     if (settings.verbose > 0)
         fprintf(stderr, "all background threads stopped\n");
@@ -288,12 +284,12 @@ static void cq_init(CQ *cq) {
 static CQ_ITEM *cq_pop(CQ *cq) {
     CQ_ITEM *item;
 
-    pthread_mutex_lock(&cq->lock);
+    mutex_lock(&cq->lock);
     item = STAILQ_FIRST(&cq->head);
     if (item != NULL) {
         STAILQ_REMOVE_HEAD(&cq->head, i_next);
     }
-    pthread_mutex_unlock(&cq->lock);
+    mutex_unlock(&cq->lock);
 
     return item;
 }
@@ -302,9 +298,9 @@ static CQ_ITEM *cq_pop(CQ *cq) {
  * Adds an item to a connection queue.
  */
 static void cq_push(CQ *cq, CQ_ITEM *item) {
-    pthread_mutex_lock(&cq->lock);
+    mutex_lock(&cq->lock);
     STAILQ_INSERT_TAIL(&cq->head, item, i_next);
-    pthread_mutex_unlock(&cq->lock);
+    mutex_unlock(&cq->lock);
 }
 
 /*
@@ -317,6 +313,7 @@ static CQ_ITEM *cqi_new(CQ *cq) {
         stats.malloc_fails++;
         STATS_UNLOCK();
     }
+    if (item != NULL) item->transfer = NULL;
     return item;
 }
 
@@ -370,30 +367,12 @@ static void notify_worker_fd(LIBEVENT_THREAD *t, int sfd, enum conn_queue_item_m
 }
 
 /*
- * Creates a worker thread.
- */
-static void create_worker(void *(*func)(void *), void *arg) {
-    pthread_attr_t  attr;
-    int             ret;
-
-    pthread_attr_init(&attr);
-
-    if ((ret = pthread_create(&((LIBEVENT_THREAD*)arg)->thread_id, &attr, func, arg)) != 0) {
-        fprintf(stderr, "Can't create thread: %s\n",
-                strerror(ret));
-        exit(1);
-    }
-
-    thread_setname(((LIBEVENT_THREAD*)arg)->thread_id, "mc-worker");
-}
-
-/*
  * Sets whether or not we accept new connections.
  */
 void accept_new_conns(const bool do_accept) {
-    pthread_mutex_lock(&conn_lock);
+    mutex_lock(&conn_lock);
     do_accept_new_conns(do_accept);
-    pthread_mutex_unlock(&conn_lock);
+    mutex_unlock(&conn_lock);
 }
 /****************************** LIBEVENT THREADS *****************************/
 
@@ -422,6 +401,8 @@ static void setup_thread(LIBEVENT_THREAD *me) {
     struct event_config *ev_config;
     ev_config = event_config_new();
     event_config_set_flag(ev_config, EVENT_BASE_FLAG_NOLOCK);
+    event_config_avoid_method(ev_config, "select");
+    event_config_avoid_method(ev_config, "poll");
     me->base = event_base_new_with_config(ev_config);
     event_config_free(ev_config);
 #else
@@ -504,8 +485,13 @@ static void setup_thread(LIBEVENT_THREAD *me) {
 /*
  * Worker thread: main event loop
  */
-static void *worker_libevent(void *arg) {
+static void worker_libevent(struct mux_worker *worker, void *arg) {
     LIBEVENT_THREAD *me = arg;
+    if (mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS) {
+        me->thread_id = pthread_self();
+        thread_setname(me->thread_id, "mc-worker");
+    }
+    setup_thread(me); /* The event base and epoll belong to this worker. */
 
     /* Any per-thread setup can happen here; memcached_thread_init() will block until
      * all threads have finished initializing.
@@ -520,9 +506,13 @@ static void *worker_libevent(void *arg) {
         drop_worker_privileges();
     }
 
+    mux_worker_ready(worker);
     register_thread_initialized();
     while (!event_base_got_exit(me->base)) {
-        event_base_loop(me->base, EVLOOP_ONCE);
+        if (event_base_loop(me->base, EVLOOP_ONCE) < 0) {
+            fprintf(stderr, "Worker event loop failed\n");
+            abort();
+        }
         // Run IO queues after the event loop to catch things like
         // re-submissions from proxy callbacks.
         thread_io_queue_submit(me);
@@ -535,8 +525,25 @@ static void *worker_libevent(void *arg) {
     // same mechanism used to watch for all threads exiting.
     register_thread_initialized();
 
+    CQ_ITEM *item;
+    while ((item = cq_pop(me->ev_queue)) != NULL) {
+        if (item->transfer && mux_socket_discard(item->transfer) != 0) abort();
+        if (item->mode == queue_new_conn && item->ssl) ssl_conn_close(item->ssl);
+        cqi_free(me->ev_queue, item);
+    }
+    conn_close_worker(me);
     event_base_free(me->base);
-    return NULL;
+#ifdef HAVE_EVENTFD
+    close(me->n.notify_event_fd);
+    close(me->ion.notify_event_fd);
+#else
+    close(me->n.notify_receive_fd);
+    close(me->n.notify_send_fd);
+    close(me->ion.notify_receive_fd);
+    close(me->ion.notify_send_fd);
+#endif
+    cache_destroy(me->ev_queue->cache);
+    free(me->ev_queue);
 }
 
 // Syscalls can be expensive enough that handling a few of them once here can
@@ -570,9 +577,9 @@ static void thread_libevent_ionotify(evutil_socket_t fd, short which, void *arg)
     // pull entire queue and zero the thread head.
     // need to do this after reading a syscall as we are only guaranteed to
     // get syscalls if the queue is empty.
-    pthread_mutex_lock(&me->ion_lock);
+    mutex_lock(&me->ion_lock);
     STAILQ_CONCAT(&head, &me->ion_head);
-    pthread_mutex_unlock(&me->ion_lock);
+    mutex_unlock(&me->ion_lock);
 
     while (!STAILQ_EMPTY(&head)) {
         io_pending_t *io = STAILQ_FIRST(&head);
@@ -618,6 +625,13 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
 
         switch (item->mode) {
             case queue_new_conn:
+                item->sfd = mux_socket_acquire(item->transfer);
+                if (item->sfd < 0) {
+                    if (mux_socket_discard(item->transfer) != 0) abort();
+                    if (item->ssl) ssl_conn_close(item->ssl);
+                    break;
+                }
+                item->transfer = NULL;
                 c = conn_new(item->sfd, item->init_state, item->event_flags,
                                    item->read_buffer_size, item->transport,
                                    me->base, item->ssl, item->conntag, item->bproto);
@@ -634,7 +648,7 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
                             ssl_conn_close(item->ssl);
                             item->ssl = NULL;
                         }
-                        close(item->sfd);
+                        mux_close(item->sfd);
                     }
                 } else {
                     c->thread = me;
@@ -730,7 +744,7 @@ static LIBEVENT_THREAD *select_thread_by_napi_id(int sfd)
     int tid = -1;
 
     len = sizeof(socklen_t);
-    err = getsockopt(sfd, SOL_SOCKET, SO_INCOMING_NAPI_ID, &napi_id, &len);
+    err = mux_getsockopt(sfd, SOL_SOCKET, SO_INCOMING_NAPI_ID, &napi_id, &len);
     if ((err == -1) || (napi_id == 0)) {
         STATS_LOCK();
         stats.round_robin_fallback++;
@@ -782,12 +796,20 @@ void dispatch_conn_new(int sfd, enum conn_states init_state, int event_flags,
 
     item = cqi_new(thread->ev_queue);
     if (item == NULL) {
-        close(sfd);
+        if (ssl) ssl_conn_close(ssl);
+        mux_close(sfd);
         /* given that malloc failed this may also fail, but let's try */
         fprintf(stderr, "Failed to allocate memory for connection object\n");
         return;
     }
 
+    if (mux_socket_release(sfd, &item->transfer) != 0) {
+        if (ssl) ssl_conn_close(ssl);
+        mux_close(sfd);
+        cqi_free(thread->ev_queue, item);
+        fprintf(stderr, "Failed to transfer accepted socket\n");
+        return;
+    }
     item->sfd = sfd;
     item->init_state = init_state;
     item->event_flags = event_flags;
@@ -822,12 +844,12 @@ void proxy_reload_notify(LIBEVENT_THREAD *t) {
 void return_io_pending(io_pending_t *io) {
     bool do_notify = false;
     LIBEVENT_THREAD *t = io->thread;
-    pthread_mutex_lock(&t->ion_lock);
+    mutex_lock(&t->ion_lock);
     if (STAILQ_EMPTY(&t->ion_head)) {
         do_notify = true;
     }
     STAILQ_INSERT_TAIL(&t->ion_head, io, iop_next);
-    pthread_mutex_unlock(&t->ion_lock);
+    mutex_unlock(&t->ion_lock);
 
     // skip the syscall if there was already data in the queue, as it's
     // already been notified.
@@ -973,17 +995,17 @@ enum store_item_type store_item(item *item, int comm, LIBEVENT_THREAD *t, int *n
 /******************************* GLOBAL STATS ******************************/
 
 void STATS_LOCK(void) {
-    pthread_mutex_lock(&stats_lock);
+    mutex_lock(&stats_lock);
 }
 
 void STATS_UNLOCK(void) {
-    pthread_mutex_unlock(&stats_lock);
+    mutex_unlock(&stats_lock);
 }
 
 void threadlocal_stats_reset(void) {
     int ii;
     for (ii = 0; ii < settings.num_threads; ++ii) {
-        pthread_mutex_lock(&threads[ii].stats.mutex);
+        mutex_lock(&threads[ii].stats.mutex);
 #define X(name) threads[ii].stats.name = 0;
         THREAD_STATS_FIELDS
 #ifdef EXTSTORE
@@ -999,7 +1021,7 @@ void threadlocal_stats_reset(void) {
         memset(&threads[ii].stats.lru_hits, 0,
                 sizeof(uint64_t) * POWER_LARGEST);
 
-        pthread_mutex_unlock(&threads[ii].stats.mutex);
+        mutex_unlock(&threads[ii].stats.mutex);
     }
 }
 
@@ -1011,7 +1033,7 @@ void threadlocal_stats_aggregate(struct thread_stats *stats) {
     memset(stats, 0, sizeof(*stats));
 
     for (ii = 0; ii < settings.num_threads; ++ii) {
-        pthread_mutex_lock(&threads[ii].stats.mutex);
+        mutex_lock(&threads[ii].stats.mutex);
 #define X(name) stats->name += threads[ii].stats.name;
         THREAD_STATS_FIELDS
 #ifdef EXTSTORE
@@ -1040,7 +1062,7 @@ void threadlocal_stats_aggregate(struct thread_stats *stats) {
         stats->read_buf_count += threads[ii].rbuf_cache->total;
         stats->read_buf_bytes += threads[ii].rbuf_cache->total * READ_BUFFER_SIZE;
         stats->read_buf_bytes_free += threads[ii].rbuf_cache->freecurr * READ_BUFFER_SIZE;
-        pthread_mutex_unlock(&threads[ii].stats.mutex);
+        mutex_unlock(&threads[ii].stats.mutex);
     }
 }
 
@@ -1087,10 +1109,6 @@ void memcached_thread_init(int nthreads, void *arg) {
     for (i = 0; i < POWER_LARGEST; i++) {
         pthread_mutex_init(&lru_locks[i], NULL);
     }
-    pthread_mutex_init(&worker_hang_lock, NULL);
-
-    pthread_mutex_init(&init_lock, NULL);
-    pthread_cond_init(&init_cond, NULL);
 
     /* Want a wide lock table, but don't waste memory */
     if (nthreads < 3) {
@@ -1140,19 +1158,20 @@ void memcached_thread_init(int nthreads, void *arg) {
         threads[i].storage = arg;
 #endif
         threads[i].thread_baseid = i;
-        setup_thread(&threads[i]);
         /* Reserve three fds for the libevent base, and two for the pipe */
         stats_state.reserved_fds += 5;
     }
 
     /* Create threads after we've done all the libevent setup. */
     for (i = 0; i < nthreads; i++) {
-        create_worker(worker_libevent, &threads[i]);
+        struct mux_worker_config config = { .index = i + 1, .cpu = -1, .arg = &threads[i] };
+        int ret = mux_worker_spawn(&threads[i].worker, &config, worker_libevent);
+        if (ret != 0) {
+            fprintf(stderr, "Can't create worker: %s\n", strerror(-ret));
+            exit(EXIT_FAILURE);
+        }
     }
 
     /* Wait for all the threads to set themselves up before returning. */
-    pthread_mutex_lock(&init_lock);
     wait_for_thread_registration(nthreads);
-    pthread_mutex_unlock(&init_lock);
 }
-

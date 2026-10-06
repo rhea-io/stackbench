@@ -8,7 +8,7 @@
 #define LOGGER_BUF_SIZE 1024 * 64
 #define LOGGER_WATCHER_BUF_SIZE 1024 * 256
 #define LOGGER_ENTRY_MAX_SIZE 2048
-#define GET_LOGGER() ((logger *) pthread_getspecific(logger_key));
+#define GET_LOGGER() (*logger_local());
 
 /* Inlined from memcached.h - should go into sub header */
 typedef unsigned int rel_time_t;
@@ -221,7 +221,7 @@ struct logger_stats {
     uint64_t watcher_count;
 };
 
-extern pthread_key_t logger_key;
+logger **logger_local(void);
 
 /* public functions */
 

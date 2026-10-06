@@ -20,6 +20,7 @@ pkg_check_modules(LIBEVENT REQUIRED IMPORTED_TARGET libevent)
 
 find_package(Threads REQUIRED)
 find_package(evalsync CONFIG REQUIRED)
+find_package(SocketMux CONFIG REQUIRED)
 
 set(MC_VERSION ${PROJECT_VERSION})
 configure_file(
@@ -78,6 +79,7 @@ endif()
 
 set(MC_SOURCES
   memcached.c
+  mux.c
   hash.c
   jenkins_hash.c
   murmur3_hash.c
@@ -102,21 +104,34 @@ set(MC_SOURCES
   proto_bin.c
 )
 
-add_executable(memcached ${MC_SOURCES})
+add_library(memcached_objects OBJECT ${MC_SOURCES})
+add_executable(memcached $<TARGET_OBJECTS:memcached_objects>)
 
-target_compile_options(memcached PRIVATE ${MC_CFLAGS})
-target_include_directories(memcached PRIVATE
+target_compile_options(memcached_objects PRIVATE ${MC_CFLAGS})
+target_include_directories(memcached_objects PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_BINARY_DIR}
 )
-target_link_libraries(memcached PRIVATE
+target_link_libraries(memcached_objects PUBLIC
   PkgConfig::LIBEVENT
   Threads::Threads
   evalsync
   m
 )
+target_link_libraries(memcached PRIVATE memcached_objects)
+socket_mux_configure_workers(memcached_objects)
+socket_mux_configure_workers(memcached)
+
 if(MC_SAN_LDFLAGS)
   target_link_options(memcached PRIVATE ${MC_SAN_LDFLAGS})
 endif()
 
 install(TARGETS memcached RUNTIME DESTINATION bin)
+
+include(CTest)
+if(BUILD_TESTING)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME memcached-native COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol.py $<TARGET_FILE:memcached>)
+  set_tests_properties(memcached-native PROPERTIES TIMEOUT 90)
+endif()

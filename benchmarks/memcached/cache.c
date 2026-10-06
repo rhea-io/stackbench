@@ -9,6 +9,7 @@
 #endif
 
 #include "cache.h"
+#include "mux.h"
 
 #ifndef NDEBUG
 const uint64_t redzone_pattern = 0xdeadbeefcafedeed;
@@ -39,9 +40,9 @@ cache_t* cache_create(const char *name, size_t bufsize, size_t align) {
 }
 
 void cache_set_limit(cache_t *cache, int limit) {
-    pthread_mutex_lock(&cache->mutex);
+    mc_mutex_lock(&cache->mutex);
     cache->limit = limit;
-    pthread_mutex_unlock(&cache->mutex);
+    mc_mutex_unlock(&cache->mutex);
 }
 
 static inline void* get_object(void *ptr) {
@@ -66,9 +67,9 @@ void cache_destroy(cache_t *cache) {
 
 void* cache_alloc(cache_t *cache) {
     void *ret;
-    pthread_mutex_lock(&cache->mutex);
+    mc_mutex_lock(&cache->mutex);
     ret = do_cache_alloc(cache);
-    pthread_mutex_unlock(&cache->mutex);
+    mc_mutex_unlock(&cache->mutex);
     return ret;
 }
 
@@ -106,9 +107,9 @@ void* do_cache_alloc(cache_t *cache) {
 }
 
 void cache_free(cache_t *cache, void *ptr) {
-    pthread_mutex_lock(&cache->mutex);
+    mc_mutex_lock(&cache->mutex);
     do_cache_free(cache, ptr);
-    pthread_mutex_unlock(&cache->mutex);
+    mc_mutex_unlock(&cache->mutex);
 }
 
 void do_cache_free(cache_t *cache, void *ptr) {
@@ -137,4 +138,3 @@ void do_cache_free(cache_t *cache, void *ptr) {
         cache->freecurr++;
     }
 }
-

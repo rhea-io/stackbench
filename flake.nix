@@ -54,7 +54,7 @@
         memtier = import ./benchmarks/memtier_benchmark { inherit pkgs libs evalsync; };
         nginx = import ./benchmarks/nginx { inherit pkgs evalsync; };
         wrk2 = import ./benchmarks/wrk2 { inherit pkgs evalsync; };
-        memcached = import ./benchmarks/memcached { inherit pkgs evalsync; };
+        memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync socket-mux; };
         cache-distractor = import ./benchmarks/cache-distractor { inherit pkgs; };
         nfv = import ./benchmarks/nfv { inherit pkgs libs evalsync; };
 
@@ -157,6 +157,7 @@
             };
             memcached = {
               default = memcached.default;
+              caladan = memcached.caladan;
               make = memcached.makeMemcached;
             };
             cache-distractor = {

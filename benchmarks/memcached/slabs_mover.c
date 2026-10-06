@@ -697,21 +697,21 @@ static enum reassign_result_type do_slabs_reassign(struct slab_rebal_thread *t, 
 
 enum reassign_result_type slabs_reassign(struct slab_rebal_thread *t, int src, int dst, int flags) {
     enum reassign_result_type ret;
-    if (pthread_mutex_trylock(&t->lock) != 0) {
+    if (mutex_trylock(&t->lock) != 0) {
         return REASSIGN_RUNNING;
     }
     ret = do_slabs_reassign(t, src, dst, flags);
-    pthread_mutex_unlock(&t->lock);
+    mutex_unlock(&t->lock);
     return ret;
 }
 
 /* If we hold this lock, rebalancer can't wake up or move */
 void slab_maintenance_pause(struct slab_rebal_thread *t) {
-    pthread_mutex_lock(&t->lock);
+    mutex_lock(&t->lock);
 }
 
 void slab_maintenance_resume(struct slab_rebal_thread *t) {
-    pthread_mutex_unlock(&t->lock);
+    mutex_unlock(&t->lock);
 }
 
 struct slab_rebal_thread *start_slab_maintenance_thread(void *storage) {
@@ -749,13 +749,13 @@ struct slab_rebal_thread *start_slab_maintenance_thread(void *storage) {
 /* The maintenance thread is on a sleep/loop cycle, so it should join after a
  * short wait */
 void stop_slab_maintenance_thread(struct slab_rebal_thread *t) {
-    pthread_mutex_lock(&t->lock);
+    mutex_lock(&t->lock);
     t->run_thread = false;
     pthread_cond_signal(&t->cond);
-    pthread_mutex_unlock(&t->lock);
+    mutex_unlock(&t->lock);
 
     /* Wait for the maintenance thread to stop */
-    pthread_join(t->tid, NULL);
+    mc_thread_join(t->tid, NULL);
 
     pthread_mutex_destroy(&t->lock);
     pthread_cond_destroy(&t->cond);

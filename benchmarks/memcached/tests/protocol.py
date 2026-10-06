@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Real TCP text/binary, feature boundary, concurrency, and signal-stop smoke test.
+
+--backend-args must be last; use --restricted with a non-native-socket runtime.
+"""
+import argparse
+import concurrent.futures
+import os
+import signal
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+
+
+def exact(s, n):
+    result = b""
+    while len(result) < n:
+        part = s.recv(n - len(result))
+        assert part, (n, result)
+        result += part
+    return result
+
+
+def line(s, ending=b"\r\n"):
+    result = b""
+    while not result.endswith(ending):
+        result += exact(s, 1)
+    return result
+
+
+def connect(host, port):
+    return socket.create_connection((host, port), timeout=5)
+
+
+def text(s, key, value):
+    s.sendall(b"set " + key + b" 7 0 " + str(len(value)).encode() + b"\r\n" + value + b"\r\n")
+    assert line(s) == b"STORED\r\n"
+    s.sendall(b"get " + key + b"\r\n")
+    assert line(s) == b"VALUE " + key + b" 7 " + str(len(value)).encode() + b"\r\n"
+    assert exact(s, len(value) + 2) == value + b"\r\n"
+    assert line(s) == b"END\r\n"
+
+
+def binary(s, key, value):
+    for opcode in (1, 0):  # SET, GET
+        extras = struct.pack("!II", 9, 0) if opcode == 1 else b""
+        body = extras + key + (value if opcode == 1 else b"")
+        s.sendall(struct.pack("!BBHBBHIIQ", 0x80, opcode, len(key), len(extras), 0, 0,
+                             len(body), 0x12345678, 0) + body)
+        magic, op, keylen, extlen, datatype, status, size, opaque, cas = struct.unpack("!BBHBBHIIQ", exact(s, 24))
+        assert (magic, op, keylen, status, opaque) == (0x81, opcode, 0, 0, 0x12345678)
+        response = exact(s, size)
+        assert response == (b"" if opcode == 1 else struct.pack("!I", 9) + value)
+        assert extlen == (0 if opcode == 1 else 4)
+
+
+def features(host, port, restricted):
+    commands = (b"watch", b"lru_crawler metadump all", b"lru_crawler mgdump all")
+    for cmd in commands:
+        with connect(host, port) as s:
+            s.sendall(cmd + b"\r\n")
+            if restricted:
+                response = line(s)
+                expected = b"CLIENT_ERROR " + (b"watch" if cmd == b"watch" else b"lru_crawler dump") + b" requires native sockets\r\n"
+                assert response == expected, (cmd, response)
+                # Rejection must leave the connection usable, not handed off.
+                text(s, b"after-reject", b"still-owned")
+            elif cmd == b"watch":
+                assert line(s) == b"OK\r\n"
+            else:
+                metadump = b"metadump" in cmd
+                terminator = b"END\r\n" if metadump else b"EN\r\n"
+                seen = set()
+                while True:
+                    response = line(s, b"\n" if metadump else b"\r\n")
+                    if response == terminator:
+                        break
+                    if metadump:
+                        assert response.startswith(b"key=") and response.endswith(b" \n"), response
+                        fields = dict(part.split(b"=", 1) for part in response.split())
+                        assert fields[b"exp"] == b"-1" and fields[b"fetch"] == b"yes", fields
+                        assert int(fields[b"cas"]) > 0 and int(fields[b"size"]) > 0, fields
+                        key = fields[b"key"]
+                        if key.startswith((b"text-", b"binary-")):
+                            assert fields[b"flags"] == (b"7" if key.startswith(b"text-") else b"9"), fields
+                    else:
+                        assert response.startswith(b"mg ") and response.endswith(b"\r\n"), response
+                        key = response[3:-2]
+                    assert key not in seen, (cmd, "duplicate key", key)
+                    seen.add(key)
+                expected_keys = {f"{protocol}-{i}-{j}".encode()
+                                 for protocol in ("text", "binary") for i in range(16) for j in range(12)}
+                if not metadump:
+                    expected_keys.add(b"after-dump")
+                assert seen == expected_keys, (cmd, "missing", expected_keys - seen, "extra", seen - expected_keys)
+                text(s, b"after-dump", b"redispatched")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--restricted", action="store_true")
+    parser.add_argument("--backend-args", nargs=argparse.REMAINDER, default=[])
+    args = parser.parse_args()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        port = args.port
+        if not port:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+        command = [args.binary, "-l", args.host, "-p", str(port), "-U", "0", "-t", "4", "-m", "32", "-o", "hashpower=13"]
+        if os.geteuid() == 0:
+            command += ["-u", "root"]
+        command += ["--"] + args.backend_args
+        with tempfile.TemporaryFile() as log:
+            proc = subprocess.Popen(command, stdout=log, stderr=log)
+            pending = []
+            try:
+                deadline = time.monotonic() + 20
+                while True:
+                    assert proc.poll() is None, "server exited during startup"
+                    try:
+                        with connect(args.host, port):
+                            break
+                    except OSError:
+                        assert time.monotonic() < deadline, "listener did not start"
+                        time.sleep(0.05)
+
+                def client(i):
+                    value = (b"value\x00\xff\r\n" * 128) + str(i).encode()
+                    with connect(args.host, port) as s:
+                        for j in range(12):
+                            text(s, f"text-{i}-{j}".encode(), value)
+                    with connect(args.host, port) as s:
+                        for j in range(12):
+                            binary(s, f"binary-{i}-{j}".encode(), value)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                    list(pool.map(client, range(16)))
+                features(args.host, port, args.restricted)
+                # Exercise native hash maintenance and its cooperative pause /
+                # resume handshake before shutting down with sockets queued.
+                with connect(args.host, port) as s:
+                    s.sendall(b"".join(f"set growth-{i} 0 0 1\r\nx\r\n".encode() for i in range(13000)))
+                    assert exact(s, 8 * 13000) == b"STORED\r\n" * 13000
+                    deadline = time.monotonic() + 10
+                    while True:
+                        s.sendall(b"stats\r\n")
+                        stats = {}
+                        while (response := line(s)) != b"END\r\n":
+                            prefix, key, value = response[:-2].split()
+                            assert prefix == b"STAT", response
+                            stats[key] = value
+                        if int(stats[b"hash_power_level"]) > 13:
+                            break
+                        assert time.monotonic() < deadline, "hash expansion stalled"
+                        time.sleep(0.01)
+                    text(s, b"after-growth", b"maintenance-completed")
+                # Leave both accepted/incomplete connections and an accept burst
+                # outstanding when shutdown begins. Never require clients to QUIT.
+                for _ in range(64):
+                    s = connect(args.host, port)
+                    s.sendall(b"set unfinished 0 0 10000\r\npartial")
+                    pending.append(s)
+                proc.send_signal(sig)
+                assert proc.wait(timeout=15) == 0, "unclean signal exit"
+            except BaseException:
+                log.seek(0)
+                print(log.read().decode(errors="replace"))
+                raise
+            finally:
+                for s in pending:
+                    s.close()
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+    print("PASS: text/binary TCP, concurrent clients, capability gates, TERM/INT")
+
+
+if __name__ == "__main__":
+    main()
