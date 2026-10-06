@@ -47,7 +47,6 @@
 
         # Benchmarks
         masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux; };
-        redis = import ./benchmarks/redis { inherit pkgs libs evalsync socket-mux; };
         iperf = import ./benchmarks/iperf { inherit pkgs libs evalsync socket-mux; };
         h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux; };
         spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux; };
@@ -105,11 +104,6 @@
               lyco = masstree.lyco;
               make = masstree.makeMasstree;
             };
-            redis = {
-              default = redis.default;
-              caladan = redis.caladan;
-              make = redis.makeRedis;
-            };
             iperf = {
               default = iperf.default;
               caladan = iperf.caladan;
@@ -162,7 +156,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas caladan socket-mux masstree redis iperf h2o spdk memcached;
+          inherit evalsync libs ix mtcp tas caladan socket-mux masstree iperf h2o spdk memcached;
         };
 
         devShells.default = pkgs.mkShell {
@@ -181,7 +175,7 @@
             echo "  nix build .#stacks.{ix,mtcp,tas,caladan}.default"
             echo "  nix build .#frameworks.{evalsync,socket-mux}"
             echo "  nix build .#deps.dpdk"
-            echo "  nix build .#benchmarks.{masstree,redis,iperf,h2o,spdk,memcached}.default"
+            echo "  nix build .#benchmarks.{masstree,iperf,h2o,spdk,memcached}.default"
             echo ""
             echo "Custom benchmark builds via .make function:"
             echo "  nix build --impure --expr '(builtins.getFlake \"path:.\").legacyPackages.x86_64-linux.benchmarks.masstree.make { backend = \"ix\"; profiling = true; }'"

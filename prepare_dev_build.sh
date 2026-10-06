@@ -102,7 +102,6 @@ for db in $COMPILE_DBS; do
         iperf) SRC_PATH="$SCRIPT_DIR/benchmarks/iperf" ;;
         h2o) SRC_PATH="$SCRIPT_DIR/benchmarks/h2o" ;;
         spdk) SRC_PATH="$SCRIPT_DIR/benchmarks/spdk" ;;
-        redis) SRC_PATH="$SCRIPT_DIR/benchmarks/redis" ;;
         ix) SRC_PATH="$SCRIPT_DIR/stacks/ix" ;;
         mtcp) SRC_PATH="$SCRIPT_DIR/stacks/mtcp" ;;
         tas) SRC_PATH="$SCRIPT_DIR/stacks/tas" ;;
