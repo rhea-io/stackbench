@@ -7,6 +7,7 @@ add_library(socket_mux
     mtcp.c
     socket_bench.c
     socket_mux.c
+    socket_mux_worker.c
     socket_mux_tp.c
     tas.c
     latency_diag.c
@@ -62,6 +63,7 @@ target_link_options(socket_mux PUBLIC ${SANITIZER_FLAGS})
 
 target_link_libraries(socket_mux PUBLIC
     PkgConfig::DPDK
+    Threads::Threads
 )
 
 target_include_directories(socket_mux PUBLIC
@@ -133,12 +135,37 @@ elseif (BACKEND STREQUAL "epoll_uring")
     )
 endif()
 
-set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/caladan.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/epoll_uring.h")
+set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/socket_mux_worker.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/caladan.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/epoll_uring.h")
 
 install(TARGETS socket_mux
     EXPORT SocketMuxTargets
     INCLUDES DESTINATION
 )
+
+# Opt-in executable safety: low-level socket_mux consumers remain unchanged.
+add_library(socket_mux_workers INTERFACE)
+target_link_libraries(socket_mux_workers INTERFACE socket_mux)
+if(BACKEND STREQUAL "caladan")
+    enable_language(CXX)
+    add_library(socket_mux_worker_libc STATIC worker_libc.cc)
+    target_link_libraries(socket_mux_worker_libc PUBLIC socket_mux stdc++)
+    target_compile_options(socket_mux_worker_libc PRIVATE -fno-builtin)
+    target_link_libraries(socket_mux_workers INTERFACE socket_mux_worker_libc)
+    target_compile_options(socket_mux_workers INTERFACE -fno-builtin)
+    foreach(symbol malloc calloc realloc free posix_memalign
+            strdup fopen fclose getaddrinfo freeaddrinfo
+            _Znwm _Znam _ZdlPv _ZdaPv _ZdlPvm _ZdaPvm
+            fflush puts fputs fwrite fputc putchar perror
+            strtod strtol strtoll strtoul strtoull
+            printf fprintf sprintf snprintf vsnprintf vsprintf vfprintf vprintf
+            __isoc23_strtol __isoc23_strtoll __isoc23_strtoul __isoc23_strtoull
+            __printf_chk __fprintf_chk __sprintf_chk __snprintf_chk
+            __vfprintf_chk __vsprintf_chk __vsnprintf_chk)
+        target_link_options(socket_mux_workers INTERFACE "LINKER:--wrap=${symbol}")
+    endforeach()
+    install(TARGETS socket_mux_worker_libc EXPORT SocketMuxTargets)
+endif()
+install(TARGETS socket_mux_workers EXPORT SocketMuxTargets)
 
 install(EXPORT SocketMuxTargets DESTINATION ${CMAKE_INSTALL_LIBDIR}/socketmux)
 

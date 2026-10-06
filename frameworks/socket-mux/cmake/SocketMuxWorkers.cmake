@@ -1,0 +1,10 @@
+# Also apply compile safety to separately compiled application object/libraries.
+function(socket_mux_configure_workers target)
+    target_link_libraries(${target} PRIVATE socket_mux_workers)
+    get_target_property(worker_options socket_mux_workers INTERFACE_COMPILE_OPTIONS)
+    if(worker_options)
+        foreach(object_target IN LISTS ARGN)
+            target_compile_options(${object_target} PRIVATE ${worker_options})
+        endforeach()
+    endif()
+endfunction()

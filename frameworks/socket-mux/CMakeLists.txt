@@ -27,6 +27,8 @@ endif()
 
 include(CMakePrintHelpers)
 
+find_package(Threads REQUIRED)
+
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(DPDK REQUIRED IMPORTED_TARGET libdpdk)
 
@@ -37,3 +39,6 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/SocketMuxConfig.cmake"
 )
 
 add_subdirectory(src)
+
+include(cmake/SocketMuxWorkers.cmake)
+install(FILES cmake/SocketMuxWorkers.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/socketmux)

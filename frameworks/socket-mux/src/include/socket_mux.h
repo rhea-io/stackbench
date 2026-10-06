@@ -17,6 +17,7 @@ extern "C" {
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
+#include <sys/select.h>
 #include <sched.h>
 
 extern int backend_argc;
@@ -70,6 +71,19 @@ static inline int mux_errno(void) { return errno; }
 
 int mux_socket(int domain, int type, int protocol);
 int mux_close(int sockfd);
+/* Queue-owned, single-use tokens. Release detaches; acquire returns the fd and
+ * consumes the token. Discard returns 0/-1 and consumes after successful acquire,
+ * even if close reports an error. NULL tokens give EINVAL; missing Caladan worker
+ * gives EPERM without consuming. Release gives EBUSY for Caladan epoll membership;
+ * failures leave *out NULL. No token use after consumption, no concurrent users.
+ * Caladan acquire/discard require an initialized worker. Drain before shutdown. */
+struct mux_socket_transfer;
+int mux_socket_release(int fd, struct mux_socket_transfer **out);
+int mux_socket_acquire(struct mux_socket_transfer *token);
+int mux_socket_discard(struct mux_socket_transfer *token);
+/* 1 owned socket, 2 owned epoll, 0 native/unmanaged, -EXDEV foreign/released.
+ * Native-fd backends return 0; unsupported classifiers return -ENOTSUP. */
+int mux_fd_kind(int fd);
 int mux_shutdown(int sockfd, int how);
 int mux_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 int mux_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
@@ -98,6 +112,15 @@ int mux_epoll_create(int size);
 int mux_epoll_create1(int flags);
 int mux_epoll_ctl(int epfd, int op, int fd, EPOLL_EVENT_TYPE *event);
 int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeout);
+int mux_epoll_ctl_native(int epfd, int op, int fd, EPOLL_EVENT_TYPE *event);
+/* Caladan: IN/OUT/RDHUP only (plus unconditional ERR/HUP/NVAL); priority/OOB
+ * requests fail EOPNOTSUPP. select exception interests likewise unsupported.
+ * select validates nfds <= FD_SETSIZE; Caladan leaves timeout unchanged and rounds
+ * up to milliseconds. Linux/native-fd backends use native poll/select semantics.
+ * IX/mTCP/TAS currently fail these new APIs with ENOTSUP (no safe fd classifier). */
+int mux_poll(struct pollfd *fds, nfds_t nfds, int timeout);
+int mux_select(int nfds, fd_set *readfds, fd_set *writefds,
+               fd_set *exceptfds, struct timeval *timeout);
 int mux_socket_process_error(int fd);
 
 ssize_t mux_read(int fd, void *buf, size_t count);

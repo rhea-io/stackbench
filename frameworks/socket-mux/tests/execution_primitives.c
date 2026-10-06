@@ -1,0 +1,127 @@
+/* Installed-package check: the same root/child/local/token API on both stacks. */
+#include "socket_mux.h"
+#include "socket_mux_worker.h"
+#include <assert.h>
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <time.h>
+
+static const char key;
+struct message { struct mux_socket_transfer *token; int fd; };
+static void producer(struct mux_worker *worker, void *arg)
+{
+    struct message *m = arg;
+    assert(mux_worker_join(worker) == -EDEADLK);
+    int *local = mux_worker_local(&key, sizeof(int));
+    assert(local && !*local);
+    *local = 17;
+    mux_worker_ready(worker);
+    m->fd = mux_socket(AF_INET, SOCK_STREAM, 0);
+    assert(m->fd >= 0);
+    assert(!mux_socket_release(m->fd, &m->token));
+    mux_worker_yield();
+    assert(local == mux_worker_local(&key, sizeof(int)) && *local == 17);
+}
+static void early(struct mux_worker *worker, void *arg) { (void)worker; (void)arg; }
+static uint64_t now_us(void)
+{
+    struct timespec t;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &t));
+    return (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+#ifdef USE_LINUX
+static void native_tcp(void)
+{
+    int listener = mux_socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(listener >= 0 && !mux_bind(listener, (void *)&addr, sizeof(addr)));
+    assert(!mux_listen(listener, 1));
+    socklen_t len = sizeof(addr);
+    assert(!mux_getsockname(listener, (void *)&addr, &len));
+    int client = mux_socket(AF_INET, SOCK_STREAM, 0);
+    assert(client >= 0 && !mux_connect(client, (void *)&addr, sizeof(addr)));
+    int server = mux_accept(listener, NULL, NULL), p[2];
+    assert(server >= 0 && !pipe(p));
+    assert(mux_write(client, "x", 1) == 1 && write(p[1], "y", 1) == 1);
+    struct pollfd fds[] = {{server, POLLIN, 0}, {p[0], POLLIN, 0}, {-1, POLLIN, 0}};
+    assert(mux_poll(fds, 3, 100) == 2);
+    assert(fds[0].revents == POLLIN && fds[1].revents == POLLIN && !fds[2].revents);
+    fd_set rd; FD_ZERO(&rd); FD_SET(server, &rd); FD_SET(p[0], &rd);
+    struct timeval tv = {0};
+    assert(mux_select((server > p[0] ? server : p[0]) + 1, &rd, NULL, NULL, &tv) == 2);
+    assert(!close(p[0]) && !close(p[1]));
+    assert(!mux_close(server) && !mux_close(client) && !mux_close(listener));
+}
+#endif
+static int entry(int argc, char **argv)
+{
+    assert(argc == 2 && !strcmp(argv[1], "payload") && !argv[argc]);
+    assert(mux_worker_active());
+    int *local = mux_worker_local(&key, sizeof(int));
+    assert(local && !*local);
+    *local = 9;
+    assert(!mux_worker_local(&key, sizeof(int) + 1) && mux_errno() == EINVAL);
+    struct mux_worker *children[4];
+    struct message messages[4] = {0};
+    for (unsigned i = 0; i < 4; ++i) {
+        struct mux_worker_config config = {.index = i + 1, .cpu = -1, .arg = &messages[i]};
+        assert(!mux_worker_spawn(&children[i], &config, producer));
+    }
+    for (unsigned i = 0; i < 4; ++i)
+        assert(!mux_worker_join(children[i])); /* all sources gone; no fd reuse */
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(fcntl(messages[i].fd, F_GETFD) >= 0);
+        if (i & 1) assert(!mux_socket_discard(messages[i].token));
+        else {
+            int fd = mux_socket_acquire(messages[i].token);
+            assert(fd == messages[i].fd && !mux_close(fd));
+        }
+        assert(fcntl(messages[i].fd, F_GETFD) == -1);
+    }
+    struct mux_worker_config config = {.cpu = -1};
+    assert(!mux_worker_spawn(&children[0], &config, early));
+    assert(mux_worker_join(children[0]) == -ECANCELED);
+    assert(local == mux_worker_local(&key, sizeof(int)) && *local == 9);
+    int p[2]; assert(!pipe2(p, O_NONBLOCK | O_CLOEXEC));
+    int ep = mux_epoll_create1(0); assert(ep >= 0);
+    struct epoll_event ev = {.events = EPOLLIN, .data.u64 = 123}, out;
+    assert(!mux_epoll_ctl_native(ep, EPOLL_CTL_ADD, p[0], &ev));
+    assert(write(p[1], "x", 1) == 1);
+    assert(mux_epoll_wait(ep, &out, 1, 0) == 1 && out.data.u64 == 123);
+    assert(!mux_close(ep));
+    char byte; assert(read(p[0], &byte, 1) == 1);
+    struct pollfd fd = {p[0], POLLIN, 0};
+    uint64_t start = now_us();
+    assert(!mux_poll(&fd, 1, 4));
+    assert(now_us() - start >= 3000);
+    assert(!close(p[1]));
+    /* poll returns unconditional HUP, but select must not report writable. */
+    for (int wait_ms = 4; wait_ms <= 30; wait_ms += 26) {
+        fd_set wr; FD_ZERO(&wr); FD_SET(p[0], &wr);
+        struct timeval wait = {.tv_usec = wait_ms * 1000};
+        start = now_us();
+        assert(!mux_select(p[0] + 1, NULL, &wr, NULL, &wait));
+        assert(now_us() - start >= (uint64_t)wait_ms * 1000);
+        assert(!FD_ISSET(p[0], &wr));
+    }
+    assert(!close(p[0]));
+    assert(mux_poll(&fd, 1, 0) == 1 && fd.revents == POLLNVAL);
+    fd_set rd; FD_ZERO(&rd); FD_SET(fd.fd, &rd);
+    struct timeval tv = {0};
+    assert(mux_select(fd.fd + 1, &rd, NULL, NULL, &tv) == -1 && mux_errno() == EBADF);
+    assert(mux_select(FD_SETSIZE + 1, NULL, NULL, NULL, &tv) == -1 && mux_errno() == EINVAL);
+#ifdef USE_LINUX
+    native_tcp();
+#endif
+    return 23;
+}
+int main(int argc, char **argv)
+{
+    int *local = mux_worker_local(&key, sizeof(int)); /* native fallback */
+    assert(local && !*local); *local = 11;
+    assert(mux_worker_run(argc, argv, entry) == 23);
+    assert(local == mux_worker_local(&key, sizeof(int)) && *local == 11);
+    return 0;
+}
