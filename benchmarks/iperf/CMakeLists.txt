@@ -3,7 +3,7 @@ project(iperf VERSION 3.9 LANGUAGES C)
 
 include(cmake/configure.cmake)
 
-set(BACKEND "mtcp" CACHE STRING "stack backend to use")
+set(BACKEND "linux" CACHE STRING "stack backend to use")
 option(PROFILING "compile binary for profiling" OFF)
 
 
@@ -39,7 +39,7 @@ list(APPEND LIBIPERF_SRCS
     src/iperf_sctp.c src/iperf_server_api.c src/iperf_tcp.c
     src/iperf_time.c src/iperf_udp.c src/iperf_util.c src/net.c
     src/t_api.c src/t_timer.c src/t_units.c src/t_uuid.c
-    src/tcp_info.c src/timer.c src/units.c
+    src/tcp_info.c src/timer.c src/units.c src/iperf_worker.c
 )
 list(APPEND LIBIPERF_HDRS src/iperf_api.h)
 
@@ -58,7 +58,8 @@ if (TRACEPOINT)
 endif ()
 
 add_executable(iperf3 src/main.c)
-target_link_libraries(iperf3 ${PROJECT_NAME})
+target_link_libraries(iperf3 PRIVATE ${PROJECT_NAME})
+socket_mux_configure_workers(iperf3 ${PROJECT_NAME})
 
 install(TARGETS ${PROJECT_NAME}
         ARCHIVE DESTINATION lib

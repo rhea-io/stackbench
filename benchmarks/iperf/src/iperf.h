@@ -62,6 +62,8 @@
 #endif // HAVE_SSL
 
 #include "iperf_pthread.h"
+#include <socket_mux_worker.h>
+#include <stdatomic.h>
 
 /*
  * Atomic types highly desired, but if not, we approximate what we need
@@ -185,8 +187,11 @@ struct iperf_stream
 {
     struct iperf_test* test;
 
-    pthread_t thr;
-    int       done;
+    struct mux_worker *worker;
+    struct mux_socket_transfer *transfer;
+    int worker_error;
+    int socket_closed;
+    atomic_int done;
 
     /* configurable members */
     int       local_port;
@@ -287,7 +292,7 @@ struct iperf_test
     int       sender_has_retransmits;
     int       other_side_has_retransmits;       /* used if mode == BIDIRECTIONAL */
     struct protocol *protocol;
-    signed char state;
+    _Atomic signed char state;
     char     *server_hostname;                  /* -c option */
     char     *tmp_template;
     char     *bind_address;                     /* first -B option */
@@ -361,7 +366,7 @@ struct iperf_test
     void      (*reporter_callback) (struct iperf_test *);
     Timer     *omit_timer;
     Timer     *timer;
-    int        done;
+    atomic_int done;
     Timer     *stats_timer;
     Timer     *reporter_timer;
 

@@ -73,6 +73,7 @@
 
 #include "net.h"
 #include "iperf.h"
+#include "iperf_worker.h"
 #include "iperf_api.h"
 #include "iperf_udp.h"
 #include "iperf_tcp.h"
@@ -963,7 +964,7 @@ iperf_on_connect(struct iperf_test *test)
 	}
     } else {
         len = sizeof(sa);
-        getpeername(test->ctrl_sck, (struct sockaddr *) &sa, &len);
+        mux_getpeername(test->ctrl_sck, (struct sockaddr *) &sa, &len);
         if (getsockdomain(test->ctrl_sck) == AF_INET) {
 	    sa_inP = (struct sockaddr_in *) &sa;
             inet_ntop(AF_INET, &sa_inP->sin_addr, ipr, sizeof(ipr));
@@ -1687,6 +1688,17 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
 
 #if defined(HAVE_SSL)
 
+    if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS) &&
+        (client_username || client_rsa_public_key || server_rsa_private_key ||
+         test->server_authorized_users || test->server_skew_threshold || test->use_pkcs1_padding)) {
+        fprintf(stderr, "iperf: authentication requires native TLS workers\n");
+        free(client_username);
+        free(client_rsa_public_key);
+        free(server_rsa_private_key);
+        i_errno = IEUNIMP;
+        return -1;
+    }
+
     if (test->role == 's' && (client_username || client_rsa_public_key)){
         i_errno = IECLIENTONLY;
         return -1;
@@ -1823,15 +1835,6 @@ iperf_parse_arguments(struct iperf_test *test, int argc, char **argv)
         i_errno = IEENDCONDITIONS;
         return -1;
     }
-
-    fprintf(stdout, "parsed %d arguments\n", optind);
-	fprintf(stderr, "parsed %d arguments\n", optind);
-	struct mux_initializer initializer = {
-		.program = argv[0],
-		.argc = argc - optind,
-		.argv = argv + optind,
-	};
-	mux_init(&initializer);
 
     /* For subsequent calls to getopt */
 #ifdef __APPLE__
@@ -1981,6 +1984,7 @@ iperf_send_mt(struct iperf_stream *sp)
     no_throttle_check = test->settings->rate != 0 && test->settings->burst == 0;
 
     for (; multisend > 0; --multisend) {
+        if (sp->done || test->done) break;
 	if (no_throttle_check)
 	    iperf_time_now(&now);
 	streams_active = 0;
@@ -2149,6 +2153,8 @@ iperf_exchange_parameters(struct iperf_test *test)
     } else {
 
         if (get_parameters(test) < 0)
+            return -1;
+        if (iperf_worker_validate(test) < 0)
             return -1;
 
 #if defined(HAVE_SSL)
@@ -2759,7 +2765,7 @@ JSON_read(int fd)
      * Then read the JSON into a buffer and parse it.  Return a parsed JSON
      * structure, NULL if there was an error.
      */
-    if (Nread(fd, (char*) &nsize, sizeof(nsize), Ptcp) >= 0) {
+    if (Nread(fd, (char*) &nsize, sizeof(nsize), Ptcp) == sizeof(nsize)) {
 	hsize = ntohl(nsize);
 	/* Allocate a buffer to hold the JSON */
 	strsize = hsize + 1;              /* +1 for trailing NULL */
@@ -2807,6 +2813,7 @@ JSONStream_Output(struct iperf_test * test, const char * event_name, cJSON * obj
     char *str = cJSON_PrintUnformatted(event);
     if (str == NULL)
         return -1;
+    int print_guard = mux_worker_critical_enter();
     if (pthread_mutex_lock(&(test->print_mutex)) != 0) {
         perror("iperf_json_finish: pthread_mutex_lock");
     }
@@ -2814,6 +2821,7 @@ JSONStream_Output(struct iperf_test * test, const char * event_name, cJSON * obj
     if (pthread_mutex_unlock(&(test->print_mutex)) != 0) {
         perror("iperf_json_finish: pthread_mutex_unlock");
     }
+    mux_worker_critical_exit(print_guard);
     iflush(test);
     cJSON_free(str);
     cJSON_Delete(event);
@@ -4396,6 +4404,8 @@ iperf_free_stream(struct iperf_stream *sp)
 {
     struct iperf_interval_results *irp, *nirp;
 
+    iperf_stream_close(sp);
+
     /* XXX: need to free interval list too! */
     munmap(sp->buffer, sp->test->settings->blksize);
     close(sp->buffer_fd);
@@ -4540,7 +4550,8 @@ iperf_common_sockopts(struct iperf_test *test, int s)
     if ((opt = test->settings->tos)) {
 	if (getsockdomain(s) == AF_INET6) {
 #ifdef IPV6_TCLASS
-	    if (setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, &opt, sizeof(opt)) < 0) {
+	    if (mux_setsockopt(s, IPPROTO_IPV6, IPV6_TCLASS, &opt, sizeof(opt)) < 0) {
+                errno = mux_errno();
                 i_errno = IESETCOS;
                 return -1;
             }
@@ -4548,7 +4559,8 @@ iperf_common_sockopts(struct iperf_test *test, int s)
 	    /* if the control connection was established with a mapped v4 address
 	       then set IP_TOS on v6 stream socket as well */
 	    if (iperf_get_mapped_v4(test)) {
-		if (setsockopt(s, IPPROTO_IP, IP_TOS, &opt, sizeof(opt)) < 0) {
+		if (mux_setsockopt(s, IPPROTO_IP, IP_TOS, &opt, sizeof(opt)) < 0) {
+                    errno = mux_errno();
                     /* ignore any failure of v4 TOS in IPv6 case */
                 }
             }
@@ -4557,7 +4569,8 @@ iperf_common_sockopts(struct iperf_test *test, int s)
             return -1;
 #endif
         } else {
-            if (setsockopt(s, IPPROTO_IP, IP_TOS, &opt, sizeof(opt)) < 0) {
+            if (mux_setsockopt(s, IPPROTO_IP, IP_TOS, &opt, sizeof(opt)) < 0) {
+                errno = mux_errno();
                 i_errno = IESETTOS;
                 return -1;
             }
@@ -4575,18 +4588,21 @@ iperf_init_stream(struct iperf_stream *sp, struct iperf_test *test)
     socklen_t len;
 
     len = sizeof(struct sockaddr_storage);
-    if (getsockname(sp->socket, (struct sockaddr *) &sp->local_addr, &len) < 0) {
+    if (mux_getsockname(sp->socket, (struct sockaddr *) &sp->local_addr, &len) < 0) {
+        errno = mux_errno();
         i_errno = IEINITSTREAM;
         return -1;
     }
     len = sizeof(struct sockaddr_storage);
-    if (getpeername(sp->socket, (struct sockaddr *) &sp->remote_addr, &len) < 0) {
+    if (mux_getpeername(sp->socket, (struct sockaddr *) &sp->remote_addr, &len) < 0) {
+        errno = mux_errno();
         i_errno = IEINITSTREAM;
         return -1;
     }
 
     if ((opt = test->settings->rcv_lowat)) {
-        if (setsockopt(sp->socket, SOL_SOCKET, SO_RCVLOWAT, &opt, sizeof(opt)) < 0) {
+        if (mux_setsockopt(sp->socket, SOL_SOCKET, SO_RCVLOWAT, &opt, sizeof(opt)) < 0) {
+            errno = mux_errno();
             i_errno = IESETRCVLOWAT;
             return -1;
         }
@@ -4605,21 +4621,24 @@ iperf_init_stream(struct iperf_stream *sp, struct iperf_test *test)
          */
 #if defined(IP_MTU_DISCOVER) /* Linux version of IP_DONTFRAG */
         opt = IP_PMTUDISC_DO;
-        if (setsockopt(sp->socket, IPPROTO_IP, IP_MTU_DISCOVER, &opt, sizeof(opt)) < 0) {
+        if (mux_setsockopt(sp->socket, IPPROTO_IP, IP_MTU_DISCOVER, &opt, sizeof(opt)) < 0) {
+            errno = mux_errno();
             i_errno = IESETDONTFRAGMENT;
             return -1;
         }
 #else
 #if defined(IP_DONTFRAG) /* UNIX does IP_DONTFRAG */
         opt = 1;
-        if (setsockopt(sp->socket, IPPROTO_IP, IP_DONTFRAG, &opt, sizeof(opt)) < 0) {
+        if (mux_setsockopt(sp->socket, IPPROTO_IP, IP_DONTFRAG, &opt, sizeof(opt)) < 0) {
+            errno = mux_errno();
             i_errno = IESETDONTFRAGMENT;
             return -1;
         }
 #else
 #if defined(IP_DONTFRAGMENT) /* Windows does IP_DONTFRAGMENT */
         opt = 1;
-        if (setsockopt(sp->socket, IPPROTO_IP, IP_DONTFRAGMENT, &opt, sizeof(opt)) < 0) {
+        if (mux_setsockopt(sp->socket, IPPROTO_IP, IP_DONTFRAGMENT, &opt, sizeof(opt)) < 0) {
+            errno = mux_errno();
             i_errno = IESETDONTFRAGMENT;
             return -1;
         }
@@ -4681,8 +4700,9 @@ diskfile_send(struct iperf_stream *sp)
 
     /* if needed, read enough data from the disk to fill up the buffer */
     if (sp->diskfile_left < sp->test->settings->blksize && !sp->test->done) {
-    	r = read(sp->diskfile_fd, sp->buffer, sp->test->settings->blksize -
-    		 sp->diskfile_left);
+        r = read(sp->diskfile_fd, sp->buffer + sp->diskfile_left,
+                 sp->test->settings->blksize - sp->diskfile_left);
+        if (r < 0) return NET_HARDERROR;
         buffer_left += r;
     	rtot += r;
     	if (sp->test->debug) {
@@ -4718,6 +4738,7 @@ diskfile_send(struct iperf_stream *sp)
         return 0;
     }
 
+    sp->pending_size = buffer_left;
     r = sp->snd2(sp);
     if (r < 0) {
 	return r;
@@ -4730,11 +4751,9 @@ diskfile_send(struct iperf_stream *sp)
      */
     sp->diskfile_left = buffer_left - r;
     if (sp->diskfile_left && sp->diskfile_left < sp->test->settings->blksize) {
-	memcpy(sp->buffer,
-	       sp->buffer + (sp->test->settings->blksize - sp->diskfile_left),
-	       sp->diskfile_left);
+	memmove(sp->buffer, sp->buffer + r, sp->diskfile_left);
 	if (sp->test->debug)
-	    printf("Shifting %d bytes by %d\n", sp->diskfile_left, (sp->test->settings->blksize - sp->diskfile_left));
+	    printf("Shifting %d bytes by %d\n", sp->diskfile_left, r);
     }
     return r;
 }
@@ -4964,6 +4983,7 @@ iperf_json_finish(struct iperf_test *test)
             if (test->json_output_string == NULL) {
                 return -1;
             }
+            int print_guard = mux_worker_critical_enter();
             if (pthread_mutex_lock(&(test->print_mutex)) != 0) {
                 perror("iperf_json_finish: pthread_mutex_lock");
             }
@@ -4971,6 +4991,7 @@ iperf_json_finish(struct iperf_test *test)
             if (pthread_mutex_unlock(&(test->print_mutex)) != 0) {
                 perror("iperf_json_finish: pthread_mutex_unlock");
             }
+            mux_worker_critical_exit(print_guard);
             iflush(test);
         }
         cJSON_Delete(test->json_top);
@@ -5077,8 +5098,10 @@ iperf_printf(struct iperf_test *test, const char* format, ...)
     va_list argp;
     int r = 0, r0;
     time_t now;
-    struct tm *ltm = NULL;
+    struct tm local_tm, *ltm = NULL;
     char *ct = NULL;
+
+    int print_guard = mux_worker_critical_enter();
 
     if (pthread_mutex_lock(&(test->print_mutex)) != 0) {
         perror("iperf_print: pthread_mutex_lock");
@@ -5087,7 +5110,7 @@ iperf_printf(struct iperf_test *test, const char* format, ...)
     /* Timestamp if requested */
     if (iperf_get_test_timestamps(test)) {
 	time(&now);
-	ltm = localtime(&now);
+	ltm = localtime_r(&now, &local_tm);
 	strftime(iperf_timestr, sizeof(iperf_timestr), iperf_get_test_timestamp_format(test), ltm);
 	ct = iperf_timestr;
     }
@@ -5163,6 +5186,7 @@ iperf_printf(struct iperf_test *test, const char* format, ...)
     if (pthread_mutex_unlock(&(test->print_mutex)) != 0) {
         perror("iperf_print: pthread_mutex_unlock");
     }
+    mux_worker_critical_exit(print_guard);
 
     return r;
 }
@@ -5173,6 +5197,7 @@ iflush(struct iperf_test *test)
     int rc2;
 
     int rc;
+    int print_guard = mux_worker_critical_enter();
     rc = pthread_mutex_lock(&(test->print_mutex));
     if (rc != 0) {
         errno = rc;
@@ -5186,6 +5211,7 @@ iflush(struct iperf_test *test)
         errno = rc;
         perror("iflush: pthread_mutex_unlock");
     }
+    mux_worker_critical_exit(print_guard);
 
     return rc2;
 }

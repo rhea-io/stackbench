@@ -40,6 +40,7 @@
 #include <zlib.h>
 
 #include "iperf.h"
+#include "iperf_worker.h"
 #include "iperf_api.h"
 #include "iperf_tcp.h"
 #include "net.h"
@@ -100,7 +101,9 @@ iperf_tcp_send(struct iperf_stream *sp)
     if (sp->test->zerocopy)
 	r = Nsendfile(sp->buffer_fd, sp->socket, sp->buffer, sp->pending_size);
     else
-	r = Nwrite(sp->socket, sp->buffer, sp->pending_size, Ptcp);
+	/* File sends compact unsent bytes to the beginning of the buffer. */
+	r = Nwrite(sp->socket, sp->buffer + (sp->diskfile_fd >= 0 ? 0 :
+	    sp->settings->blksize - sp->pending_size), sp->pending_size, Ptcp);
 
     if (r < 0)
         return r;
@@ -131,7 +134,8 @@ iperf_tcp_accept(struct iperf_test * test)
     struct sockaddr_storage addr;
 
     len = sizeof(addr);
-    if ((s = accept(test->listener, (struct sockaddr *) &addr, &len)) < 0) {
+    if ((s = mux_accept(test->listener, (struct sockaddr *) &addr, &len)) < 0) {
+        errno = mux_errno();
         i_errno = IESTREAMCONNECT;
         return -1;
     }
@@ -145,16 +149,20 @@ iperf_tcp_accept(struct iperf_test * test)
 	    if (test->debug) {
 		printf("Setting fair-queue socket pacing to %u\n", fqrate);
 	    }
-	    if (setsockopt(s, SOL_SOCKET, SO_MAX_PACING_RATE, &fqrate, sizeof(fqrate)) < 0) {
-		warning("Unable to set socket pacing");
+	    if (mux_setsockopt(s, SOL_SOCKET, SO_MAX_PACING_RATE, &fqrate, sizeof(fqrate)) < 0) {
+                int error = mux_errno();
+                mux_close(s);
+                errno = error;
+                i_errno = IESETPACING;
+                return -1;
 	    }
 	}
     }
 #endif /* HAVE_SO_MAX_PACING_RATE */
 
-    if (Nread(s, cookie, COOKIE_SIZE, Ptcp) < 0) {
+    if (Nread(s, cookie, COOKIE_SIZE, Ptcp) != COOKIE_SIZE) {
         i_errno = IERECVCOOKIE;
-        close(s);
+        mux_close(s);
         return -1;
     }
 
@@ -162,7 +170,7 @@ iperf_tcp_accept(struct iperf_test * test)
         if (Nwrite(s, (char*) &rbuf, sizeof(rbuf), Ptcp) < 0) {
             iperf_err(test, "failed to send access denied from busy server to new connecting client, errno = %d\n", errno);
         }
-        close(s);
+        mux_close(s);
     }
 
     return s;
@@ -197,7 +205,7 @@ iperf_tcp_listen(struct iperf_test *test)
 	char portstr[6];
 
         FD_CLR(s, &test->read_set);
-        close(s);
+        mux_close(s);
 
         snprintf(portstr, 6, "%d", test->server_port);
         memset(&hints, 0, sizeof(hints));
@@ -220,7 +228,8 @@ iperf_tcp_listen(struct iperf_test *test)
             return -1;
         }
 
-        if ((s = socket(res->ai_family, SOCK_STREAM, 0)) < 0) {
+        if ((s = mux_socket(res->ai_family, SOCK_STREAM, 0)) < 0) {
+	    errno = mux_errno();
 	    freeaddrinfo(res);
             i_errno = IESTREAMLISTEN;
             return -1;
@@ -228,9 +237,9 @@ iperf_tcp_listen(struct iperf_test *test)
 
         if (test->no_delay) {
             opt = 1;
-            if (setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) < 0) {
-		saved_errno = errno;
-		close(s);
+            if (mux_setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) < 0) {
+		saved_errno = mux_errno();
+		mux_close(s);
 		freeaddrinfo(res);
 		errno = saved_errno;
                 i_errno = IESETNODELAY;
@@ -239,9 +248,9 @@ iperf_tcp_listen(struct iperf_test *test)
         }
         // XXX: Setting MSS is very buggy!
         if ((opt = test->settings->mss)) {
-            if (setsockopt(s, IPPROTO_TCP, TCP_MAXSEG, &opt, sizeof(opt)) < 0) {
-		saved_errno = errno;
-		close(s);
+            if (mux_setsockopt(s, IPPROTO_TCP, TCP_MAXSEG, &opt, sizeof(opt)) < 0) {
+		saved_errno = mux_errno();
+		mux_close(s);
 		freeaddrinfo(res);
 		errno = saved_errno;
                 i_errno = IESETMSS;
@@ -249,17 +258,17 @@ iperf_tcp_listen(struct iperf_test *test)
             }
         }
         if ((opt = test->settings->socket_bufsize)) {
-            if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, &opt, sizeof(opt)) < 0) {
-		saved_errno = errno;
-		close(s);
+            if (mux_setsockopt(s, SOL_SOCKET, SO_RCVBUF, &opt, sizeof(opt)) < 0) {
+		saved_errno = mux_errno();
+		mux_close(s);
 		freeaddrinfo(res);
 		errno = saved_errno;
                 i_errno = IESETBUF;
                 return -1;
             }
-            if (setsockopt(s, SOL_SOCKET, SO_SNDBUF, &opt, sizeof(opt)) < 0) {
-		saved_errno = errno;
-		close(s);
+            if (mux_setsockopt(s, SOL_SOCKET, SO_SNDBUF, &opt, sizeof(opt)) < 0) {
+		saved_errno = mux_errno();
+		mux_close(s);
 		freeaddrinfo(res);
 		errno = saved_errno;
                 i_errno = IESETBUF;
@@ -275,9 +284,9 @@ iperf_tcp_listen(struct iperf_test *test)
 	}
     }
         opt = 1;
-        if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
-	    saved_errno = errno;
-            close(s);
+        if (iperf_optional_sockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
+	    saved_errno = mux_errno();
+            mux_close(s);
 	    freeaddrinfo(res);
 	    errno = saved_errno;
             i_errno = IEREUSEADDR;
@@ -295,10 +304,10 @@ iperf_tcp_listen(struct iperf_test *test)
 		opt = 0;
 	    else
 		opt = 1;
-	    if (setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY,
+	    if (mux_setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY,
 			   (char *) &opt, sizeof(opt)) < 0) {
-		saved_errno = errno;
-		close(s);
+		saved_errno = mux_errno();
+		mux_close(s);
 		freeaddrinfo(res);
 		errno = saved_errno;
 		i_errno = IEV6ONLY;
@@ -307,9 +316,9 @@ iperf_tcp_listen(struct iperf_test *test)
 	}
 #endif /* IPV6_V6ONLY */
 
-        if (bind(s, (struct sockaddr *) res->ai_addr, res->ai_addrlen) < 0) {
-	    saved_errno = errno;
-            close(s);
+        if (mux_bind(s, (struct sockaddr *) res->ai_addr, res->ai_addrlen) < 0) {
+	    saved_errno = mux_errno();
+            mux_close(s);
 	    freeaddrinfo(res);
 	    errno = saved_errno;
             i_errno = IESTREAMLISTEN;
@@ -318,9 +327,10 @@ iperf_tcp_listen(struct iperf_test *test)
 
         freeaddrinfo(res);
 
-        if (listen(s, INT_MAX) < 0) {
+        if (mux_listen(s, INT_MAX) < 0) {
+            errno = mux_errno();
             i_errno = IESTREAMLISTEN;
-            close(s);
+            mux_close(s);
             return -1;
         }
 
@@ -329,9 +339,9 @@ iperf_tcp_listen(struct iperf_test *test)
 
     /* Read back and verify the sender socket buffer size */
     optlen = sizeof(sndbuf_actual);
-    if (getsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndbuf_actual, &optlen) < 0) {
-	saved_errno = errno;
-	close(s);
+    if (iperf_socket_buffer(s, SO_SNDBUF, test->settings->socket_bufsize, &sndbuf_actual) < 0) {
+	saved_errno = mux_errno();
+	mux_close(s);
 	errno = saved_errno;
 	i_errno = IESETBUF;
 	return -1;
@@ -341,15 +351,15 @@ iperf_tcp_listen(struct iperf_test *test)
     }
     if (test->settings->socket_bufsize && test->settings->socket_bufsize > sndbuf_actual) {
 	i_errno = IESETBUF2;
-    close(s);
+    mux_close(s);
 	return -1;
     }
 
     /* Read back and verify the receiver socket buffer size */
     optlen = sizeof(rcvbuf_actual);
-    if (getsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf_actual, &optlen) < 0) {
-	saved_errno = errno;
-	close(s);
+    if (iperf_socket_buffer(s, SO_RCVBUF, test->settings->socket_bufsize, &rcvbuf_actual) < 0) {
+	saved_errno = mux_errno();
+	mux_close(s);
 	errno = saved_errno;
 	i_errno = IESETBUF;
 	return -1;
@@ -359,7 +369,7 @@ iperf_tcp_listen(struct iperf_test *test)
     }
     if (test->settings->socket_bufsize && test->settings->socket_bufsize > rcvbuf_actual) {
 	i_errno = IESETBUF2;
-    close(s);
+    mux_close(s);
 	return -1;
     }
 
@@ -397,9 +407,9 @@ iperf_tcp_connect(struct iperf_test *test)
 
     if (test->linger) {
         struct linger opt = { 1, 0 };
-        if (setsockopt(s, SOL_SOCKET, SO_LINGER, &opt, sizeof(opt)) < 0) {
-                saved_errno = errno;
-                close(s);
+        if (mux_setsockopt(s, SOL_SOCKET, SO_LINGER, &opt, sizeof(opt)) < 0) {
+                saved_errno = mux_errno();
+                mux_close(s);
                 freeaddrinfo(server_res);
                 errno = saved_errno;
                 return -1;
@@ -409,9 +419,9 @@ iperf_tcp_connect(struct iperf_test *test)
     /* Set socket options */
     if (test->no_delay) {
         opt = 1;
-        if (setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) < 0) {
-	    saved_errno = errno;
-	    close(s);
+        if (mux_setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) < 0) {
+	    saved_errno = mux_errno();
+	    mux_close(s);
 	    freeaddrinfo(server_res);
 	    errno = saved_errno;
             i_errno = IESETNODELAY;
@@ -419,9 +429,9 @@ iperf_tcp_connect(struct iperf_test *test)
         }
     }
     if ((opt = test->settings->mss)) {
-        if (setsockopt(s, IPPROTO_TCP, TCP_MAXSEG, &opt, sizeof(opt)) < 0) {
-	    saved_errno = errno;
-	    close(s);
+        if (mux_setsockopt(s, IPPROTO_TCP, TCP_MAXSEG, &opt, sizeof(opt)) < 0) {
+	    saved_errno = mux_errno();
+	    mux_close(s);
 	    freeaddrinfo(server_res);
 	    errno = saved_errno;
             i_errno = IESETMSS;
@@ -429,17 +439,17 @@ iperf_tcp_connect(struct iperf_test *test)
         }
     }
     if ((opt = test->settings->socket_bufsize)) {
-        if (setsockopt(s, SOL_SOCKET, SO_RCVBUF, &opt, sizeof(opt)) < 0) {
-	    saved_errno = errno;
-	    close(s);
+        if (mux_setsockopt(s, SOL_SOCKET, SO_RCVBUF, &opt, sizeof(opt)) < 0) {
+	    saved_errno = mux_errno();
+	    mux_close(s);
 	    freeaddrinfo(server_res);
 	    errno = saved_errno;
             i_errno = IESETBUF;
             return -1;
         }
-        if (setsockopt(s, SOL_SOCKET, SO_SNDBUF, &opt, sizeof(opt)) < 0) {
-	    saved_errno = errno;
-	    close(s);
+        if (mux_setsockopt(s, SOL_SOCKET, SO_SNDBUF, &opt, sizeof(opt)) < 0) {
+	    saved_errno = mux_errno();
+	    mux_close(s);
 	    freeaddrinfo(server_res);
 	    errno = saved_errno;
             i_errno = IESETBUF;
@@ -448,9 +458,9 @@ iperf_tcp_connect(struct iperf_test *test)
     }
 #if defined(HAVE_TCP_USER_TIMEOUT)
     if ((opt = test->settings->snd_timeout)) {
-        if (setsockopt(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &opt, sizeof(opt)) < 0) {
-	    saved_errno = errno;
-	    close(s);
+        if (mux_setsockopt(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &opt, sizeof(opt)) < 0) {
+	    saved_errno = mux_errno();
+	    mux_close(s);
 	    freeaddrinfo(server_res);
 	    errno = saved_errno;
             i_errno = IESETUSERTIMEOUT;
@@ -461,9 +471,9 @@ iperf_tcp_connect(struct iperf_test *test)
 
     /* Read back and verify the sender socket buffer size */
     optlen = sizeof(sndbuf_actual);
-    if (getsockopt(s, SOL_SOCKET, SO_SNDBUF, &sndbuf_actual, &optlen) < 0) {
-	saved_errno = errno;
-	close(s);
+    if (iperf_socket_buffer(s, SO_SNDBUF, test->settings->socket_bufsize, &sndbuf_actual) < 0) {
+	saved_errno = mux_errno();
+	mux_close(s);
 	freeaddrinfo(server_res);
 	errno = saved_errno;
 	i_errno = IESETBUF;
@@ -474,14 +484,16 @@ iperf_tcp_connect(struct iperf_test *test)
     }
     if (test->settings->socket_bufsize && test->settings->socket_bufsize > sndbuf_actual) {
 	i_errno = IESETBUF2;
+        mux_close(s);
+        freeaddrinfo(server_res);
 	return -1;
     }
 
     /* Read back and verify the receiver socket buffer size */
     optlen = sizeof(rcvbuf_actual);
-    if (getsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf_actual, &optlen) < 0) {
-	saved_errno = errno;
-	close(s);
+    if (iperf_socket_buffer(s, SO_RCVBUF, test->settings->socket_bufsize, &rcvbuf_actual) < 0) {
+	saved_errno = mux_errno();
+	mux_close(s);
 	freeaddrinfo(server_res);
 	errno = saved_errno;
 	i_errno = IESETBUF;
@@ -492,6 +504,8 @@ iperf_tcp_connect(struct iperf_test *test)
     }
     if (test->settings->socket_bufsize && test->settings->socket_bufsize > rcvbuf_actual) {
 	i_errno = IESETBUF2;
+        mux_close(s);
+        freeaddrinfo(server_res);
 	return -1;
     }
 
@@ -515,8 +529,8 @@ iperf_tcp_connect(struct iperf_test *test)
 #if defined(HAVE_FLOWLABEL)
     if (test->settings->flowlabel) {
         if (server_res->ai_addr->sa_family != AF_INET6) {
-	    saved_errno = errno;
-	    close(s);
+	    saved_errno = mux_errno();
+	    mux_close(s);
 	    freeaddrinfo(server_res);
 	    errno = saved_errno;
             i_errno = IESETFLOW;
@@ -534,9 +548,9 @@ iperf_tcp_connect(struct iperf_test *test)
             freq->flr_share = IPV6_FL_S_ANY;
             memcpy(&freq->flr_dst, &sa6P->sin6_addr, 16);
 
-            if (setsockopt(s, IPPROTO_IPV6, IPV6_FLOWLABEL_MGR, freq, freq_len) < 0) {
-		saved_errno = errno;
-                close(s);
+            if (mux_setsockopt(s, IPPROTO_IPV6, IPV6_FLOWLABEL_MGR, freq, freq_len) < 0) {
+		saved_errno = mux_errno();
+                mux_close(s);
                 freeaddrinfo(server_res);
 		errno = saved_errno;
                 i_errno = IESETFLOW;
@@ -545,9 +559,9 @@ iperf_tcp_connect(struct iperf_test *test)
             sa6P->sin6_flowinfo = freq->flr_label;
 
             opt = 1;
-            if (setsockopt(s, IPPROTO_IPV6, IPV6_FLOWINFO_SEND, &opt, sizeof(opt)) < 0) {
-		saved_errno = errno;
-                close(s);
+            if (mux_setsockopt(s, IPPROTO_IPV6, IPV6_FLOWINFO_SEND, &opt, sizeof(opt)) < 0) {
+		saved_errno = mux_errno();
+                mux_close(s);
                 freeaddrinfo(server_res);
 		errno = saved_errno;
                 i_errno = IESETFLOW;
@@ -566,8 +580,13 @@ iperf_tcp_connect(struct iperf_test *test)
 	    if (test->debug) {
 		printf("Setting fair-queue socket pacing to %u\n", fqrate);
 	    }
-	    if (setsockopt(s, SOL_SOCKET, SO_MAX_PACING_RATE, &fqrate, sizeof(fqrate)) < 0) {
-		warning("Unable to set socket pacing");
+	    if (mux_setsockopt(s, SOL_SOCKET, SO_MAX_PACING_RATE, &fqrate, sizeof(fqrate)) < 0) {
+                int error = mux_errno();
+                mux_close(s);
+                freeaddrinfo(server_res);
+                errno = error;
+                i_errno = IESETPACING;
+                return -1;
 	    }
 	}
     }
@@ -582,11 +601,17 @@ iperf_tcp_connect(struct iperf_test *test)
     }
 
     /* Set common socket options */
-    iperf_common_sockopts(test, s);
+    if (iperf_common_sockopts(test, s) < 0) {
+        saved_errno = errno;
+        mux_close(s);
+        freeaddrinfo(server_res);
+        errno = saved_errno;
+        return -1;
+    }
 
-    if (connect(s, (struct sockaddr *) server_res->ai_addr, server_res->ai_addrlen) < 0 && errno != EINPROGRESS) {
+    if (timeout_connect(s, (struct sockaddr *) server_res->ai_addr, server_res->ai_addrlen, test->settings->connect_timeout) < 0) {
 	saved_errno = errno;
-	close(s);
+	mux_close(s);
 	freeaddrinfo(server_res);
 	errno = saved_errno;
         i_errno = IESTREAMCONNECT;
@@ -598,7 +623,7 @@ iperf_tcp_connect(struct iperf_test *test)
     /* Send cookie for verification */
     if (Nwrite(s, test->cookie, COOKIE_SIZE, Ptcp) < 0) {
 	saved_errno = errno;
-	close(s);
+	mux_close(s);
 	errno = saved_errno;
         i_errno = IESENDCOOKIE;
         return -1;

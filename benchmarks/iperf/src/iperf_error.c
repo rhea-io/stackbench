@@ -32,6 +32,7 @@
 #include <stdarg.h>
 #include "iperf.h"
 #include "iperf_api.h"
+#include "iperf_worker.h"
 
 int gerror;
 
@@ -44,15 +45,17 @@ iperf_err(struct iperf_test *test, const char *format, ...)
     va_list argp;
     char str[1000];
     time_t now;
-    struct tm *ltm = NULL;
+    struct tm local_tm, *ltm = NULL;
     char *ct = NULL;
 
     /* Timestamp if requested */
     if (test != NULL && test->timestamps) {
+        int time_guard = mux_worker_critical_enter();
 	time(&now);
-	ltm = localtime(&now);
+	ltm = localtime_r(&now, &local_tm);
 	strftime(iperf_timestrerr, sizeof(iperf_timestrerr), test->timestamp_format, ltm);
 	ct = iperf_timestrerr;
+        mux_worker_critical_exit(time_guard);
     }
 
     va_start(argp, format);
@@ -60,7 +63,8 @@ iperf_err(struct iperf_test *test, const char *format, ...)
     if (test != NULL && test->json_output && test->json_top != NULL)
 	cJSON_AddStringToObject(test->json_top, "error", str);
     else {
-        if (pthread_mutex_lock(&(test->print_mutex)) != 0) {
+        int print_guard = mux_worker_critical_enter();
+        if (test && pthread_mutex_lock(&(test->print_mutex)) != 0) {
             perror("iperf_err: pthread_mutex_lock");
         }
 
@@ -77,9 +81,10 @@ iperf_err(struct iperf_test *test, const char *format, ...)
 	    fprintf(stderr, "iperf3: %s\n", str);
 	}
 
-        if (pthread_mutex_unlock(&(test->print_mutex)) != 0) {
+        if (test && pthread_mutex_unlock(&(test->print_mutex)) != 0) {
             perror("iperf_err: pthread_mutex_unlock");
         }
+        mux_worker_critical_exit(print_guard);
 
     }
     va_end(argp);
@@ -92,15 +97,17 @@ iperf_errexit(struct iperf_test *test, const char *format, ...)
     va_list argp;
     char str[1000];
     time_t now;
-    struct tm *ltm = NULL;
+    struct tm local_tm, *ltm = NULL;
     char *ct = NULL;
 
     /* Timestamp if requested */
     if (test != NULL && test->timestamps) {
+        int time_guard = mux_worker_critical_enter();
 	time(&now);
-	ltm = localtime(&now);
+	ltm = localtime_r(&now, &local_tm);
 	strftime(iperf_timestrerr, sizeof(iperf_timestrerr), "%c ", ltm);
 	ct = iperf_timestrerr;
+        mux_worker_critical_exit(time_guard);
     }
 
     va_start(argp, format);
@@ -111,7 +118,8 @@ iperf_errexit(struct iperf_test *test, const char *format, ...)
         }
 	iperf_json_finish(test);
     } else {
-        if (pthread_mutex_lock(&(test->print_mutex)) != 0) {
+        int print_guard = mux_worker_critical_enter();
+        if (test && pthread_mutex_lock(&(test->print_mutex)) != 0) {
             perror("iperf_errexit: pthread_mutex_lock");
         }
 
@@ -128,9 +136,10 @@ iperf_errexit(struct iperf_test *test, const char *format, ...)
 	    fprintf(stderr, "iperf3: %s\n", str);
 	}
 
-        if (pthread_mutex_unlock(&(test->print_mutex)) != 0) {
+        if (test && pthread_mutex_unlock(&(test->print_mutex)) != 0) {
             perror("iperf_errexit: pthread_mutex_unlock");
         }
+        mux_worker_critical_exit(print_guard);
     }
 
     va_end(argp);

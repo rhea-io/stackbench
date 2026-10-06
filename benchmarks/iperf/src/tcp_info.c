@@ -53,6 +53,7 @@
 #include <errno.h>
 
 #include "iperf.h"
+#include "iperf_worker.h"
 #include "iperf_api.h"
 #include "iperf_locale.h"
 
@@ -60,6 +61,7 @@
 int
 has_tcpinfo(void)
 {
+    if (!iperf_native_sockets) return 0;
 #if (defined(linux) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)) \
 	&& defined(TCP_INFO)
     return 1;
@@ -72,6 +74,7 @@ has_tcpinfo(void)
 int
 has_tcpinfo_retransmits(void)
 {
+    if (!iperf_native_sockets) return 0;
 #if defined(linux) && defined(TCP_MD5SIG)
     /* TCP_MD5SIG doesn't actually have anything to do with TCP
     ** retransmits, it just showed up in the same rev of the header
@@ -98,8 +101,8 @@ save_tcpinfo(struct iperf_stream *sp, struct iperf_interval_results *irp)
 	defined(TCP_INFO)
     socklen_t tcp_info_length = sizeof(struct tcp_info);
 
-    if (getsockopt(sp->socket, IPPROTO_TCP, TCP_INFO, (void *)&irp->tcpInfo, &tcp_info_length) < 0)
-	iperf_err(sp->test, "getsockopt - %s", strerror(errno));
+    if (mux_getsockopt(sp->socket, IPPROTO_TCP, TCP_INFO, (void *)&irp->tcpInfo, &tcp_info_length) < 0)
+	iperf_err(sp->test, "getsockopt - %s", strerror(mux_errno()));
 
     if (sp->test->debug) {
 	printf("tcpi_snd_cwnd %u tcpi_snd_mss %u tcpi_rtt %u\n",

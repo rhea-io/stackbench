@@ -116,6 +116,7 @@
             };
             iperf = {
               default = iperf.default;
+              caladan = iperf.caladan;
               ix = iperf.ix;
               mtcp = iperf.mtcp;
               tas = iperf.tas;

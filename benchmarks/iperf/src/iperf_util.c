@@ -48,6 +48,7 @@
 
 #include "cjson.h"
 #include "iperf.h"
+#include "iperf_worker.h"
 #include "iperf_api.h"
 
 /*
@@ -145,8 +146,8 @@ is_closed(int fd)
     tv.tv_sec = 0;
     tv.tv_usec = 0;
 
-    if (select(fd+1, &readset, NULL, NULL, &tv) < 0) {
-        if (errno == EBADF)
+    if (mux_select(fd+1, &readset, NULL, NULL, &tv) < 0) {
+        if (mux_errno() == EBADF)
             return 1;
     }
     return 0;

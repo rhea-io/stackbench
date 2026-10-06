@@ -38,6 +38,7 @@
 #include <string.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <time.h>
 
 #ifdef HAVE_SENDFILE
 #ifdef linux
@@ -61,12 +62,36 @@
 #endif /* HAVE_POLL_H */
 
 #include "iperf.h"
+#include "iperf_api.h"
+#include "iperf_worker.h"
 #include "iperf_util.h"
 #include "net.h"
 #include "timer.h"
 
-static int nread_read_timeout = 10;
-static int nread_overall_timeout = 30;
+static int64_t socket_msec(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static int socket_wait(int fd, short events, int64_t deadline)
+{
+    for (;;) {
+        if (iperf_interrupted) { errno = EINTR; return -1; }
+        int64_t left = deadline - socket_msec();
+        if (left <= 0) { errno = ETIMEDOUT; return -1; }
+        struct pollfd pfd = { .fd = fd, .events = events };
+        int rc = mux_poll(&pfd, 1, left > 100 ? 100 : (int)left);
+        if (rc > 0) return 0; /* Read/write reports HUP/ERR precisely. */
+        if (rc < 0) {
+            int error = mux_errno();
+            if (error == EINTR) continue;
+            errno = error;
+            return -1;
+        }
+    }
+}
 
 /*
  * Declaration of gerror in iperf_error.c.  Most other files in iperf3 can get this
@@ -80,42 +105,22 @@ extern int gerror;
  * Copyright (c) 2001 Eric Jackson <ericj@monkey.org>
  */
 int
-timeout_connect(int s, const struct sockaddr *name, socklen_t namelen,
-    int timeout)
+timeout_connect(int s, const struct sockaddr *name, socklen_t namelen, int timeout)
 {
-	struct pollfd pfd;
-	socklen_t optlen;
-	int flags, optval;
-	int ret;
-
-	flags = 0;
-	if (timeout != -1) {
-		flags = fcntl(s, F_GETFL, 0);
-		if (fcntl(s, F_SETFL, flags | O_NONBLOCK) == -1)
-			return -1;
-	}
-
-	if ((ret = connect(s, name, namelen)) != 0 && errno == EINPROGRESS) {
-		pfd.fd = s;
-		pfd.events = POLLOUT;
-		if ((ret = poll(&pfd, 1, timeout)) == 1) {
-			optlen = sizeof(optval);
-			if ((ret = getsockopt(s, SOL_SOCKET, SO_ERROR,
-			    &optval, &optlen)) == 0) {
-				errno = optval;
-				ret = optval == 0 ? 0 : -1;
-			}
-		} else if (ret == 0) {
-			errno = ETIMEDOUT;
-			ret = -1;
-		} else
-			ret = -1;
-	}
-
-	if (timeout != -1 && fcntl(s, F_SETFL, flags) == -1)
-		ret = -1;
-
-	return (ret);
+    if (setnonblocking(s, 1) < 0) return -1;
+    if (mux_connect(s, name, namelen) == 0) return 0;
+    int error = mux_errno();
+    if (error != EINPROGRESS) { errno = error; return -1; }
+    /* The old unlimited default becomes a bounded control-plane wait. */
+    int64_t deadline = socket_msec() + (timeout < 0 ? 30000 : timeout);
+    if (socket_wait(s, POLLOUT, deadline) < 0) return -1;
+    socklen_t len = sizeof(error);
+    if (mux_getsockopt(s, SOL_SOCKET, SO_ERROR, &error, &len) < 0) {
+        errno = mux_errno();
+        return -1;
+    }
+    errno = error;
+    return error ? -1 : 0;
 }
 
 /* netdial and netannouce code comes from libtask: http://swtch.com/libtask/
@@ -150,22 +155,30 @@ create_socket(int domain, int proto, const char *local, const char *bind_dev, in
         return -1;
     }
 
-    s = socket(server_res->ai_family, proto, 0);
+    s = mux_socket(server_res->ai_family, proto, 0);
     if (s < 0) {
+	errno = mux_errno();
 	if (local)
 	    freeaddrinfo(local_res);
 	freeaddrinfo(server_res);
         return -1;
     }
 
+    if (setnonblocking(s, 1) < 0) {
+        mux_close(s);
+        freeaddrinfo(server_res);
+        if (local_res) freeaddrinfo(local_res);
+        return -1;
+    }
+
     if (bind_dev) {
 #if defined(HAVE_SO_BINDTODEVICE)
-        if (setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE,
+        if (mux_setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE,
                        bind_dev, IFNAMSIZ) < 0)
 #endif // HAVE_SO_BINDTODEVICE
         {
-            saved_errno = errno;
-            close(s);
+            saved_errno = mux_errno();
+            mux_close(s);
             freeaddrinfo(local_res);
             freeaddrinfo(server_res);
             errno = saved_errno;
@@ -181,9 +194,9 @@ create_socket(int domain, int proto, const char *local, const char *bind_dev, in
             lcladdr->sin_port = htons(local_port);
         }
 
-        if (bind(s, (struct sockaddr *) local_res->ai_addr, local_res->ai_addrlen) < 0) {
-	    saved_errno = errno;
-	    close(s);
+        if (mux_bind(s, (struct sockaddr *) local_res->ai_addr, local_res->ai_addrlen) < 0) {
+	    saved_errno = mux_errno();
+	    mux_close(s);
 	    freeaddrinfo(local_res);
 	    freeaddrinfo(server_res);
 	    errno = saved_errno;
@@ -214,15 +227,15 @@ create_socket(int domain, int proto, const char *local, const char *bind_dev, in
 	}
 	/* Unknown protocol */
 	else {
-	    close(s);
+	    mux_close(s);
 	    freeaddrinfo(server_res);
 	    errno = EAFNOSUPPORT;
             return -1;
 	}
 
-        if (bind(s, (struct sockaddr *) &lcl, addrlen) < 0) {
-	    saved_errno = errno;
-	    close(s);
+        if (mux_bind(s, (struct sockaddr *) &lcl, addrlen) < 0) {
+	    saved_errno = mux_errno();
+	    mux_close(s);
 	    freeaddrinfo(server_res);
 	    errno = saved_errno;
             return -1;
@@ -245,15 +258,21 @@ netdial(int domain, int proto, const char *local, const char *bind_dev, int loca
       return -1;
     }
 
-    if (timeout_connect(s, (struct sockaddr *) server_res->ai_addr, server_res->ai_addrlen, timeout) < 0 && errno != EINPROGRESS) {
+    if (timeout_connect(s, (struct sockaddr *) server_res->ai_addr, server_res->ai_addrlen, timeout) < 0) {
 	saved_errno = errno;
-	close(s);
+	mux_close(s);
 	freeaddrinfo(server_res);
 	errno = saved_errno;
         return -1;
     }
 
     freeaddrinfo(server_res);
+    /* Native UDP's existing handshake uses SO_RCVTIMEO and recv(). Data
+     * workers switch it back to nonblocking before ownership transfer. */
+    if (proto == SOCK_DGRAM && iperf_native_sockets && setnonblocking(s, 0) < 0) {
+        mux_close(s);
+        return -1;
+    }
     return s;
 }
 
@@ -291,20 +310,21 @@ netannounce(int domain, int proto, const char *local, const char *bind_dev, int 
     if ((gerror = getaddrinfo(local, portstr, &hints, &res)) != 0)
         return -1;
 
-    s = socket(res->ai_family, proto, 0);
+    s = mux_socket(res->ai_family, proto, 0);
     if (s < 0) {
+	errno = mux_errno();
 	freeaddrinfo(res);
         return -1;
     }
 
     if (bind_dev) {
 #if defined(HAVE_SO_BINDTODEVICE)
-        if (setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE,
+        if (mux_setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE,
                        bind_dev, IFNAMSIZ) < 0)
 #endif // HAVE_SO_BINDTODEVICE
         {
-            saved_errno = errno;
-            close(s);
+            saved_errno = mux_errno();
+            mux_close(s);
             freeaddrinfo(res);
             errno = saved_errno;
             return -1;
@@ -312,10 +332,10 @@ netannounce(int domain, int proto, const char *local, const char *bind_dev, int 
     }
 
     opt = 1;
-    if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
+    if (iperf_optional_sockopt(s, SOL_SOCKET, SO_REUSEADDR,
 		   (char *) &opt, sizeof(opt)) < 0) {
-	saved_errno = errno;
-	close(s);
+	saved_errno = mux_errno();
+	mux_close(s);
 	freeaddrinfo(res);
 	errno = saved_errno;
 	return -1;
@@ -334,10 +354,10 @@ netannounce(int domain, int proto, const char *local, const char *bind_dev, int 
 	    opt = 0;
 	else
 	    opt = 1;
-	if (setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY,
+	if (mux_setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY,
 		       (char *) &opt, sizeof(opt)) < 0) {
-	    saved_errno = errno;
-	    close(s);
+	    saved_errno = mux_errno();
+	    mux_close(s);
 	    freeaddrinfo(res);
 	    errno = saved_errno;
 	    return -1;
@@ -345,9 +365,9 @@ netannounce(int domain, int proto, const char *local, const char *bind_dev, int 
     }
 #endif /* IPV6_V6ONLY */
 
-    if (bind(s, (struct sockaddr *) res->ai_addr, res->ai_addrlen) < 0) {
-        saved_errno = errno;
-        close(s);
+    if (mux_bind(s, (struct sockaddr *) res->ai_addr, res->ai_addrlen) < 0) {
+        saved_errno = mux_errno();
+        mux_close(s);
 	freeaddrinfo(res);
         errno = saved_errno;
         return -1;
@@ -356,9 +376,9 @@ netannounce(int domain, int proto, const char *local, const char *bind_dev, int 
     freeaddrinfo(res);
 
     if (proto == SOCK_STREAM) {
-        if (listen(s, INT_MAX) < 0) {
-	    saved_errno = errno;
-	    close(s);
+        if (mux_listen(s, INT_MAX) < 0) {
+	    saved_errno = mux_errno();
+	    mux_close(s);
 	    errno = saved_errno;
             return -1;
         }
@@ -375,130 +395,69 @@ netannounce(int domain, int proto, const char *local, const char *bind_dev, int 
 int
 Nread(int fd, char *buf, size_t count, int prot)
 {
-    register ssize_t r;
-    register size_t nleft = count;
-    struct iperf_time ftimeout = { 0, 0 };
-
-    fd_set rfdset;
-    struct timeval timeout = { nread_read_timeout, 0 };
-
-    /*
-     * fd might not be ready for reading on entry. Check for this
-     * (with timeout) first.
-     *
-     * This check could go inside the while() loop below, except we're
-     * currently considering whether it might make sense to support a
-     * codepath that bypassese this check, for situations where we
-     * already know that fd has data on it (for example if we'd gotten
-     * to here as the result of a select() call.
-     */
-    {
-        FD_ZERO(&rfdset);
-        FD_SET(fd, &rfdset);
-        r = select(fd + 1, &rfdset, NULL, NULL, &timeout);
-        if (r < 0) {
-            return NET_HARDERROR;
+    struct iperf_stream *sp = iperf_worker_stream();
+    size_t done = 0;
+    int64_t deadline = sp ? 0 : socket_msec() + 30000;
+    if (!sp && setnonblocking(fd, 1) < 0) return NET_HARDERROR;
+    while (done < count) {
+        if (!sp && socket_msec() >= deadline) { errno = ETIMEDOUT; return NET_HARDERROR; }
+        ssize_t r = prot == Ptrunc ? mux_recv(fd, buf + done, count - done, MSG_TRUNC)
+                                  : mux_read(fd, buf + done, count - done);
+        if (r > 0) {
+            done += r;
+            if (sp || prot == Pudp) break;
+            continue;
         }
         if (r == 0) {
-            return 0;
-        }
-    }
-
-    while (nleft > 0) {
-        if (prot != 255) {
-            r = read(fd, buf, nleft);
-        } else {
-            r = recv(fd, buf, nleft, MSG_TRUNC);
-        }
-        if (r < 0) {
-            /* XXX EWOULDBLOCK can't happen without non-blocking sockets */
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-                break;
-            else
-                return NET_HARDERROR;
-        } else if (r == 0)
+            if (sp) sp->done = 1;
             break;
-
-        nleft -= r;
-        buf += r;
-
-        /*
-         * We need some more bytes but don't want to wait around
-         * forever for them. In the case of partial results, we need
-         * to be able to read some bytes every nread_timeout seconds.
-         */
-        if (nleft > 0) {
-            struct iperf_time now;
-
-            /*
-             * Also, we have an approximate upper limit for the total time
-             * that a Nread call is supposed to take. We trade off accuracy
-             * of this timeout for a hopefully lower performance impact.
-             */
-            iperf_time_now(&now);
-            if (ftimeout.secs == 0) {
-                ftimeout = now;
-                iperf_time_add_usecs(&ftimeout, nread_overall_timeout * 1000000L);
-            }
-            if (iperf_time_compare(&ftimeout, &now) < 0) {
-                break;
-            }
-
-            FD_ZERO(&rfdset);
-            FD_SET(fd, &rfdset);
-            r = select(fd + 1, &rfdset, NULL, NULL, &timeout);
-            if (r < 0) {
-                return NET_HARDERROR;
-            }
-            if (r == 0) {
-                break;
-            }
         }
+        int error = mux_errno();
+        if (error != EINTR && error != EAGAIN && error != EWOULDBLOCK) {
+            if (sp) sp->worker_error = error;
+            errno = error;
+            return NET_HARDERROR;
+        }
+        if (sp) break; /* Its worker loop polls with a stop-aware 100ms bound. */
+        if (socket_wait(fd, POLLIN, deadline) < 0) return NET_HARDERROR;
     }
-    return count - nleft;
+    /* Never report a truncated control frame as a successful read. */
+    if (!sp && done && done != count) { errno = ECONNRESET; return NET_HARDERROR; }
+    return done;
 }
-
-
-/*
- *                      N W R I T E
- */
 
 int
 Nwrite(int fd, const char *buf, size_t count, int prot)
 {
-    register ssize_t r;
-    register size_t nleft = count;
-
-    while (nleft > 0) {
-	r = write(fd, buf, nleft);
-	if (r < 0) {
-	    switch (errno) {
-		case EINTR:
-		case EAGAIN:
-#if (EAGAIN != EWOULDBLOCK)
-                    /* XXX EWOULDBLOCK can't happen without non-blocking sockets */
-		case EWOULDBLOCK:
-#endif
-		return count - nleft;
-
-		case ENOBUFS:
-		return NET_SOFTERROR;
-
-		default:
-		return NET_HARDERROR;
-	    }
-	} else if (r == 0)
-	    return NET_SOFTERROR;
-	nleft -= r;
-	buf += r;
+    struct iperf_stream *sp = iperf_worker_stream();
+    size_t done = 0;
+    int64_t deadline = sp ? 0 : socket_msec() + 30000;
+    if (!sp && setnonblocking(fd, 1) < 0) return NET_HARDERROR;
+    while (done < count) {
+        if (!sp && socket_msec() >= deadline) { errno = ETIMEDOUT; return NET_HARDERROR; }
+        ssize_t r = mux_write(fd, buf + done, count - done);
+        if (r > 0) {
+            done += r;
+            if (sp || prot == Pudp) break;
+            continue;
+        }
+        int error = r < 0 ? mux_errno() : EPIPE;
+        if (error != EINTR && error != EAGAIN && error != EWOULDBLOCK) {
+            if (sp && error != ENOBUFS) sp->worker_error = error;
+            errno = error;
+            return error == ENOBUFS ? NET_SOFTERROR : NET_HARDERROR;
+        }
+        if (sp) break;
+        if (socket_wait(fd, POLLOUT, deadline) < 0) return NET_HARDERROR;
     }
-    return count;
+    return done;
 }
 
 
 int
 has_sendfile(void)
 {
+    if (!iperf_native_sockets) return 0;
 #if defined(HAVE_SENDFILE)
     return 1;
 #else /* HAVE_SENDFILE */
@@ -581,8 +540,9 @@ setnonblocking(int fd, int nonblocking)
 {
     int flags, newflags;
 
-    flags = fcntl(fd, F_GETFL, 0);
+    flags = mux_fcntl(fd, F_GETFL, 0);
     if (flags < 0) {
+        errno = mux_errno();
         perror("fcntl(F_GETFL)");
         return -1;
     }
@@ -591,7 +551,8 @@ setnonblocking(int fd, int nonblocking)
     else
 	newflags = flags & ~((int) O_NONBLOCK);
     if (newflags != flags)
-	if (fcntl(fd, F_SETFL, newflags) < 0) {
+	if (mux_fcntl(fd, F_SETFL, newflags) < 0) {
+	    errno = mux_errno();
 	    perror("fcntl(F_SETFL)");
 	    return -1;
 	}
@@ -606,7 +567,8 @@ getsockdomain(int sock)
     struct sockaddr_storage sa;
     socklen_t len = sizeof(sa);
 
-    if (getsockname(sock, (struct sockaddr *)&sa, &len) < 0) {
+    if (mux_getsockname(sock, (struct sockaddr *)&sa, &len) < 0) {
+        errno = mux_errno();
         return -1;
     }
     return ((struct sockaddr *) &sa)->sa_family;

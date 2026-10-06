@@ -46,6 +46,7 @@
 #include "iperf_locale.h"
 #include "net.h"
 #include "units.h"
+#include "iperf_worker.h"
 
 
 static int run(struct iperf_test *test);
@@ -53,7 +54,7 @@ static int run(struct iperf_test *test);
 
 /**************************************************************************/
 int
-main(int argc, char **argv)
+iperf_main(int argc, char **argv)
 {
     struct iperf_test *test;
 
@@ -121,6 +122,11 @@ main(int argc, char **argv)
         exit(1);
     }
 
+    if (iperf_worker_validate(test) < 0) {
+        iperf_free_test(test);
+        return 1;
+    }
+
     if (run(test) < 0)
         iperf_errexit(test, "error - %s", iperf_strerror(i_errno));
 
@@ -130,12 +136,11 @@ main(int argc, char **argv)
 }
 
 
-static jmp_buf sigend_jmp_buf;
-
-static void __attribute__ ((noreturn))
+static void
 sigend_handler(int sig)
 {
-    longjmp(sigend_jmp_buf, 1);
+    (void)sig;
+    iperf_interrupted = 1;
 }
 
 /**************************************************************************/
@@ -144,8 +149,6 @@ run(struct iperf_test *test)
 {
     /* Termination signals. */
     iperf_catch_sigend(sigend_handler);
-    if (setjmp(sigend_jmp_buf))
-	iperf_got_sigend(test);
 
     /* Ignore SIGPIPE to simplify error handling */
     signal(SIGPIPE, SIG_IGN);
@@ -209,4 +212,14 @@ run(struct iperf_test *test)
     signal(SIGPIPE, SIG_DFL);
 
     return 0;
+}
+
+int main(int argc, char **argv)
+{
+    int rc = mux_worker_run(argc, argv, iperf_main);
+    if (rc < 0) {
+        fprintf(stderr, "iperf: worker runtime: %s\n", strerror(-rc));
+        return 1;
+    }
+    return rc;
 }

@@ -103,5 +103,6 @@ in
   ix = makeIperf { backend = "ix"; };
   mtcp = makeIperf { backend = "mtcp"; };
   tas = makeIperf { backend = "tas"; };
+  caladan = makeIperf { backend = "caladan"; };
   linux = makeIperf { backend = "linux"; };
 }

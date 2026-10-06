@@ -47,6 +47,7 @@
 #include <setjmp.h>
 
 #include "iperf.h"
+#include "iperf_worker.h"
 #include "iperf_api.h"
 #include "iperf_udp.h"
 #include "iperf_tcp.h"
@@ -67,32 +68,6 @@
 #endif /* TCP_CA_NAME_MAX */
 #endif /* HAVE_TCP_CONGESTION */
 
-void *
-iperf_server_worker_run(void *s) {
-    struct iperf_stream *sp = (struct iperf_stream *) s;
-    struct iperf_test *test = sp->test;
-
-    /* Allow this thread to be cancelled even if it's in a syscall */
-    pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
-    pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
-
-    while (! (test->done) && ! (sp->done)) {
-        if (sp->sender) {
-            if (iperf_send_mt(sp) < 0) {
-                goto cleanup_and_fail;
-            }
-        }
-        else {
-            if (iperf_recv_mt(sp) < 0) {
-                goto cleanup_and_fail;
-            }
-        }
-    }
-    return NULL;
-
-  cleanup_and_fail:
-    return NULL;
-}
 
 int
 iperf_server_listen(struct iperf_test *test)
@@ -143,7 +118,8 @@ iperf_accept(struct iperf_test *test)
     struct sockaddr_storage addr;
 
     len = sizeof(addr);
-    if ((s = accept(test->listener, (struct sockaddr *) &addr, &len)) < 0) {
+    if ((s = mux_accept(test->listener, (struct sockaddr *) &addr, &len)) < 0) {
+        errno = mux_errno();
         i_errno = IEACCEPT;
         return -1;
     }
@@ -153,7 +129,7 @@ iperf_accept(struct iperf_test *test)
         test->ctrl_sck = s;
         // set TCP_NODELAY for lower latency on control messages
         int flag = 1;
-        if (setsockopt(test->ctrl_sck, IPPROTO_TCP, TCP_NODELAY, (char *) &flag, sizeof(int))) {
+        if (iperf_optional_sockopt(test->ctrl_sck, IPPROTO_TCP, TCP_NODELAY, (char *) &flag, sizeof(int))) {
             i_errno = IESETNODELAY;
             return -1;
         }
@@ -161,7 +137,8 @@ iperf_accept(struct iperf_test *test)
 #if defined(HAVE_TCP_USER_TIMEOUT)
         int opt;
         if ((opt = test->settings->snd_timeout)) {
-            if (setsockopt(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &opt, sizeof(opt)) < 0) {
+            if (mux_setsockopt(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &opt, sizeof(opt)) < 0) {
+                errno = mux_errno();
                 i_errno = IESETUSERTIMEOUT;
                 return -1;
             }
@@ -203,7 +180,7 @@ iperf_accept(struct iperf_test *test)
             if (test->debug)
                 printf("successfully sent ACCESS_DENIED to an unsolicited connection request during active test\n");
         }
-        close(s);
+        mux_close(s);
     }
 
     return 0;
@@ -215,10 +192,11 @@ int
 iperf_handle_message_server(struct iperf_test *test)
 {
     int rval;
+    signed char state;
     struct iperf_stream *sp;
 
     // XXX: Need to rethink how this behaves to fit API
-    if ((rval = Nread(test->ctrl_sck, (char*) &test->state, sizeof(signed char), Ptcp)) <= 0) {
+    if ((rval = Nread(test->ctrl_sck, (char*) &state, sizeof(state), Ptcp)) <= 0) {
         if (rval == 0) {
 	    iperf_err(test, "the client has unexpectedly closed the connection");
             i_errno = IECTRLCLOSE;
@@ -230,17 +208,19 @@ iperf_handle_message_server(struct iperf_test *test)
         }
     }
 
+    test->state = state;
+
     switch(test->state) {
         case TEST_START:
             break;
         case TEST_END:
 	    test->done = 1;
             cpu_util(test->cpu_util);
+            SLIST_FOREACH(sp, &test->streams, streams)
+                iperf_worker_stop(sp);
             test->stats_callback(test);
             SLIST_FOREACH(sp, &test->streams, streams) {
-                FD_CLR(sp->socket, &test->read_set);
-                FD_CLR(sp->socket, &test->write_set);
-                close(sp->socket);
+                iperf_stream_close(sp);
             }
             test->reporter_callback(test);
 	    if (iperf_set_send_state(test, EXCHANGE_RESULTS) != 0)
@@ -255,6 +235,10 @@ iperf_handle_message_server(struct iperf_test *test)
         case IPERF_DONE:
             break;
         case CLIENT_TERMINATE:
+            test->done = 1;
+            SLIST_FOREACH(sp, &test->streams, streams)
+                iperf_worker_stop(sp);
+            test->stats_callback(test);
             i_errno = IECLIENTTERM;
 
 	    // Temporarily be in DISPLAY_RESULTS phase so we can get
@@ -268,9 +252,7 @@ iperf_handle_message_server(struct iperf_test *test)
             // XXX: Remove this line below!
 	    iperf_err(test, "the client has terminated");
             SLIST_FOREACH(sp, &test->streams, streams) {
-                FD_CLR(sp->socket, &test->read_set);
-                FD_CLR(sp->socket, &test->write_set);
-                close(sp->socket);
+                iperf_stream_close(sp);
             }
             test->state = IPERF_DONE;
             break;
@@ -296,10 +278,10 @@ server_timer_proc(TimerClientData client_data, struct iperf_time *nowP)
     while (!SLIST_EMPTY(&test->streams)) {
         sp = SLIST_FIRST(&test->streams);
         SLIST_REMOVE_HEAD(&test->streams, streams);
-        close(sp->socket);
+        iperf_stream_close(sp);
         iperf_free_stream(sp);
     }
-    close(test->ctrl_sck);
+    mux_close(test->ctrl_sck);
     test->ctrl_sck = -1;
 }
 
@@ -416,22 +398,15 @@ cleanup_server(struct iperf_test *test)
 {
     struct iperf_stream *sp;
 
-    /* Cancel outstanding threads */
+    /* Stop outstanding threads */
     int i_errno_save = i_errno;
     SLIST_FOREACH(sp, &test->streams, streams) {
         int rc;
         sp->done = 1;
-        rc = pthread_cancel(sp->thr);
-        if (rc != 0 && rc != ESRCH) {
-            i_errno = IEPTHREADCANCEL;
-            errno = rc;
-            iperf_err(test, "cleanup_server in pthread_cancel - %s", iperf_strerror(i_errno));
-        }
-        rc = pthread_join(sp->thr, NULL);
-        if (rc != 0 && rc != ESRCH) {
+        rc = iperf_worker_stop(sp);
+        if (rc < 0) {
             i_errno = IEPTHREADJOIN;
-            errno = rc;
-            iperf_err(test, "cleanup_server in pthread_join - %s", iperf_strerror(i_errno));
+            iperf_err(test, "cleanup_server in mux_worker_join - %s", iperf_strerror(i_errno));
         }
         if (test->debug_level >= DEBUG_LEVEL_INFO) {
             iperf_printf(test, "Thread FD %d stopped\n", sp->socket);
@@ -446,24 +421,26 @@ cleanup_server(struct iperf_test *test)
     /* Close open streams */
     SLIST_FOREACH(sp, &test->streams, streams) {
 	if (sp->socket > -1) {
-            FD_CLR(sp->socket, &test->read_set);
-            FD_CLR(sp->socket, &test->write_set);
-            close(sp->socket);
+            iperf_stream_close(sp);
             sp->socket = -1;
 	}
     }
 
+    /* The protocol listener can alias the control listener on setup errors. */
+    if (test->prot_listener == test->listener)
+        test->prot_listener = -1;
+
     /* Close open test sockets */
     if (test->ctrl_sck > -1) {
-	close(test->ctrl_sck);
+	mux_close(test->ctrl_sck);
         test->ctrl_sck = -1;
     }
     if (test->listener > -1) {
-	close(test->listener);
+	mux_close(test->listener);
         test->listener = -1;
     }
     if (test->prot_listener > -1) {     // May remain open if create socket failed
-	close(test->prot_listener);
+	mux_close(test->prot_listener);
         test->prot_listener = -1;
     }
 
@@ -598,8 +575,8 @@ iperf_run_server(struct iperf_test *test)
             timeout = &used_timeout;
         }
 
-        result = select(test->max_fd + 1, &read_set, &write_set, NULL, timeout);
-        if (result < 0 && errno != EINTR) {
+        result = iperf_control_select(test, &read_set, &write_set, timeout);
+        if (result < 0 && mux_errno() != EINTR) {
             cleanup_server(test);
             i_errno = IESELECT;
             return -1;
@@ -681,12 +658,12 @@ iperf_run_server(struct iperf_test *test)
                     }
                 }
             }
-            if (FD_ISSET(test->ctrl_sck, &read_set)) {
+            if (test->ctrl_sck >= 0 && FD_ISSET(test->ctrl_sck, &read_set)) {
                 if (iperf_handle_message_server(test) < 0) {
 		    cleanup_server(test);
                     return -1;
 		}
-                FD_CLR(test->ctrl_sck, &read_set);
+                if (test->ctrl_sck >= 0) FD_CLR(test->ctrl_sck, &read_set);
             }
 
             if (test->state == CREATE_STREAMS) {
@@ -700,6 +677,7 @@ iperf_run_server(struct iperf_test *test)
 		    /* apply other common socket options */
                     if (iperf_common_sockopts(test, s) < 0)
                     {
+                        mux_close(s);
                         cleanup_server(test);
                         return -1;
                     }
@@ -710,9 +688,9 @@ iperf_run_server(struct iperf_test *test)
 		    if (test->protocol->id == Ptcp) {
                         int opt;
                         if ((opt = test->settings->snd_timeout)) {
-                            if (setsockopt(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &opt, sizeof(opt)) < 0) {
-                                saved_errno = errno;
-                                close(s);
+                            if (mux_setsockopt(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &opt, sizeof(opt)) < 0) {
+                                saved_errno = mux_errno();
+                                mux_close(s);
                                 cleanup_server(test);
                                 errno = saved_errno;
                                 i_errno = IESETUSERTIMEOUT;
@@ -725,7 +703,8 @@ iperf_run_server(struct iperf_test *test)
 #if defined(HAVE_TCP_CONGESTION)
 		    if (test->protocol->id == Ptcp) {
 			if (test->congestion) {
-			    if (setsockopt(s, IPPROTO_TCP, TCP_CONGESTION, test->congestion, strlen(test->congestion)) < 0) {
+			    if (mux_setsockopt(s, IPPROTO_TCP, TCP_CONGESTION, test->congestion, strlen(test->congestion)) < 0) {
+				errno = mux_errno();
 				/*
 				 * ENOENT means we tried to set the
 				 * congestion algorithm but the algorithm
@@ -735,12 +714,12 @@ iperf_run_server(struct iperf_test *test)
 				 * case, print a warning, but otherwise
 				 * continue.
 				 */
-				if (errno == ENOENT) {
+				if (mux_errno() == ENOENT) {
 				    warning("TCP congestion control algorithm not supported");
 				}
 				else {
-				    saved_errno = errno;
-				    close(s);
+				    saved_errno = mux_errno();
+				    mux_close(s);
 				    cleanup_server(test);
 				    errno = saved_errno;
 				    i_errno = IESETCONGESTION;
@@ -752,10 +731,10 @@ iperf_run_server(struct iperf_test *test)
 			    socklen_t len = TCP_CA_NAME_MAX;
 			    char ca[TCP_CA_NAME_MAX + 1];
                             int rc;
-			    rc = getsockopt(s, IPPROTO_TCP, TCP_CONGESTION, ca, &len);
+			    rc = mux_getsockopt(s, IPPROTO_TCP, TCP_CONGESTION, ca, &len);
                             if (rc < 0 && test->congestion) {
-				saved_errno = errno;
-				close(s);
+				saved_errno = mux_errno();
+				mux_close(s);
 				cleanup_server(test);
 				errno = saved_errno;
 				i_errno = IESETCONGESTION;
@@ -793,6 +772,7 @@ iperf_run_server(struct iperf_test *test)
                         if (flag != -1) {
                             sp = iperf_new_stream(test, s, flag);
                             if (!sp) {
+                                mux_close(s);
                                 cleanup_server(test);
                                 return -1;
                             }
@@ -812,12 +792,12 @@ iperf_run_server(struct iperf_test *test)
                 if (rec_streams_accepted == streams_to_rec && send_streams_accepted == streams_to_send) {
                     if (test->protocol->id != Ptcp) {
                         FD_CLR(test->prot_listener, &test->read_set);
-                        close(test->prot_listener);
+                        mux_close(test->prot_listener);
                         test->prot_listener = -1;
                     } else {
                         if (test->no_delay || test->settings->mss || test->settings->socket_bufsize) {
                             FD_CLR(test->listener, &test->read_set);
-                            close(test->listener);
+                            mux_close(test->listener);
 			    test->listener = -1;
                             if ((s = netannounce(test->settings->domain, Ptcp, test->bind_address, test->bind_dev, test->server_port)) < 0) {
 				cleanup_server(test);
@@ -874,16 +854,10 @@ iperf_run_server(struct iperf_test *test)
 		        evalsync_measure_start();
 		        evalsync_measure_started = 1;
 		    }
-
-            pthread_attr_t attr;
-            /* Create and spin up threads */
-                    if (pthread_attr_init(&attr) != 0) {
-                        i_errno = IEPTHREADATTRINIT;
-                        cleanup_server(test);
-                    };
+            /* Transfer each stream into its own worker. */
 
                     SLIST_FOREACH(sp, &test->streams, streams) {
-                        if (pthread_create(&(sp->thr), &attr, &iperf_server_worker_run, sp) != 0) {
+                        if (iperf_worker_start(sp) != 0) {
                             i_errno = IEPTHREADCREATE;
                             cleanup_server(test);
                             return -1;
@@ -897,10 +871,6 @@ iperf_run_server(struct iperf_test *test)
                     if (test->debug_level >= DEBUG_LEVEL_INFO) {
                         iperf_printf(test, "All threads created\n");
                     }
-                    if (pthread_attr_destroy(&attr) != 0) {
-                        i_errno = IEPTHREADATTRDESTROY;
-                        cleanup_server(test);
-                    };
                 }
             }
         }
