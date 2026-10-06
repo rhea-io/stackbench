@@ -5,6 +5,9 @@ result-*
 
 # Build artifacts
 build/
+# Caladan keeps tracked build definitions and patches in this directory.
+!stacks/caladan/build/
+!stacks/caladan/build/**
 build_nix/
 _build/
 *.o
