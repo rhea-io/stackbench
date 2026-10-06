@@ -51,9 +51,7 @@
         iperf = import ./benchmarks/iperf { inherit pkgs libs evalsync socket-mux; };
         h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux; };
         spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux; };
-        memtier = import ./benchmarks/memtier_benchmark { inherit pkgs libs evalsync; };
         nginx = import ./benchmarks/nginx { inherit pkgs libs evalsync socket-mux; };
-        wrk2 = import ./benchmarks/wrk2 { inherit pkgs evalsync; };
         memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync socket-mux; };
 
       in
@@ -141,18 +139,10 @@
               lyco = spdk.lyco;
               make = spdk.makeSpdk;
             };
-            memtier = {
-              default = memtier.default;
-              make = memtier.makeMemtierBenchmark;
-            };
             nginx = {
               default = nginx.default;
               caladan = nginx.caladan;
               make = nginx.makeNginx;
-            };
-            wrk2 = {
-              default = wrk2.default;
-              make = wrk2.makeWrk2;
             };
             memcached = {
               default = memcached.default;
@@ -178,7 +168,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas caladan socket-mux masstree redis iperf h2o spdk memtier nginx wrk2 memcached;
+          inherit evalsync libs ix mtcp tas caladan socket-mux masstree redis iperf h2o spdk nginx memcached;
         };
 
         devShells.default = pkgs.mkShell {
@@ -197,7 +187,7 @@
             echo "  nix build .#stacks.{ix,mtcp,tas,caladan}.default"
             echo "  nix build .#frameworks.{evalsync,socket-mux}"
             echo "  nix build .#deps.dpdk"
-            echo "  nix build .#benchmarks.{masstree,redis,iperf,h2o,spdk,memtier,nginx,wrk2,memcached}.default"
+            echo "  nix build .#benchmarks.{masstree,redis,iperf,h2o,spdk,nginx,memcached}.default"
             echo ""
             echo "Custom benchmark builds via .make function:"
             echo "  nix build --impure --expr '(builtins.getFlake \"path:.\").legacyPackages.x86_64-linux.benchmarks.masstree.make { backend = \"ix\"; profiling = true; }'"
