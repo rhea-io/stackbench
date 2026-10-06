@@ -55,8 +55,6 @@
         nginx = import ./benchmarks/nginx { inherit pkgs libs evalsync socket-mux; };
         wrk2 = import ./benchmarks/wrk2 { inherit pkgs evalsync; };
         memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync socket-mux; };
-        cache-distractor = import ./benchmarks/cache-distractor { inherit pkgs; };
-        nfv = import ./benchmarks/nfv { inherit pkgs libs evalsync; };
 
       in
       {
@@ -162,17 +160,6 @@
               caladan = memcached.caladan;
               make = memcached.makeMemcached;
             };
-            cache-distractor = {
-              default = cache-distractor.default;
-              debug = cache-distractor.debug;
-              make = cache-distractor.makeCacheDistractor;
-            };
-            nfv = {
-              default = nfv.default;
-              debug = nfv.debug;
-              profile = nfv.profile;
-              make = nfv.makeNfv;
-            };
           };
         };
 
@@ -192,7 +179,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas caladan socket-mux masstree redis iperf h2o spdk memtier nginx wrk2 memcached cache-distractor nfv;
+          inherit evalsync libs ix mtcp tas caladan socket-mux masstree redis iperf h2o spdk memtier nginx wrk2 memcached;
         };
 
         devShells.default = pkgs.mkShell {
@@ -211,14 +198,12 @@
             echo "  nix build .#stacks.{ix,mtcp,tas,caladan}.default"
             echo "  nix build .#frameworks.{evalsync,socket-mux}"
             echo "  nix build .#deps.dpdk"
-            echo "  nix build .#benchmarks.{masstree,redis,iperf,h2o,spdk,memtier,nginx,wrk2,memcached,cache-distractor,nfv}.default"
+            echo "  nix build .#benchmarks.{masstree,redis,iperf,h2o,spdk,memtier,nginx,wrk2,memcached}.default"
             echo ""
             echo "Custom benchmark builds via .make function:"
             echo "  nix build --impure --expr '(builtins.getFlake \"path:.\").legacyPackages.x86_64-linux.benchmarks.masstree.make { backend = \"ix\"; profiling = true; }'"
             echo "  nix build --impure --expr '(builtins.getFlake \"path:.\").legacyPackages.x86_64-linux.benchmarks.memcached.make { profiling = true; }'"
             echo "  nix build --impure --expr '(builtins.getFlake \"path:.\").legacyPackages.x86_64-linux.benchmarks.memcached.make { sanitizer = \"address\"; }'"
-            echo "  nix build --impure --expr '(builtins.getFlake \"path:.\").legacyPackages.x86_64-linux.benchmarks.nfv.make { profiling = true; }'"
-            echo "  nix build --impure --expr '(builtins.getFlake \"path:.\").legacyPackages.x86_64-linux.benchmarks.nfv.make { sanitizer = \"address\"; build_type = \"Debug\"; }'"
             echo ""
             echo "Run 'pre-commit install' to set up git hooks"
           '';
