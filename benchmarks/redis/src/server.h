@@ -4363,4 +4363,12 @@ int iAmMaster(void);
 #define STRINGIFY_(x) #x
 #define STRINGIFY(x) STRINGIFY_(x)
 
+#include "redis_mux.h"
+const char *redisMuxInitEvalsync(void);
+int redisMuxRestricted(void);
+int redisIsMainThread(void);
+const char *redisMuxConfigError(void);
+void redisMuxCloseClientsForShutdown(void);
+int redisMuxCommandAllowed(const char *name);
+
 #endif

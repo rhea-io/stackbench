@@ -38,7 +38,10 @@ ssize_t syncWrite(int fd, char *ptr, ssize_t size, long long timeout) {
 
         /* Optimistically try to write before checking if the file descriptor
          * is actually writable. At worst we get EAGAIN. */
-        nwritten = write(fd,ptr,size);
+        int kind = mux_fd_kind(fd);
+        if (kind < 0) { errno = -kind; return -1; }
+        nwritten = kind ? mux_write(fd,ptr,size) : write(fd,ptr,size);
+        if (kind && nwritten < 0) errno = mux_errno();
         if (nwritten == -1) {
             if (errno != EAGAIN) return -1;
         } else {
@@ -75,7 +78,10 @@ ssize_t syncRead(int fd, char *ptr, ssize_t size, long long timeout) {
 
         /* Optimistically try to read before checking if the file descriptor
          * is actually readable. At worst we get EAGAIN. */
-        nread = read(fd,ptr,size);
+        int kind = mux_fd_kind(fd);
+        if (kind < 0) { errno = -kind; return -1; }
+        nread = kind ? mux_read(fd,ptr,size) : read(fd,ptr,size);
+        if (kind && nread < 0) errno = mux_errno();
         if (nread == 0) return -1; /* short read. */
         if (nread == -1) {
             if (errno != EAGAIN) return -1;

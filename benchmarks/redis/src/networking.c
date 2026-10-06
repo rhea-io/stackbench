@@ -38,9 +38,15 @@ static pendingCommand *acquirePendingCommand(void);
 static void reclaimPendingCommand(client *c, pendingCommand *pcmd);
 
 int ProcessingEventsWhileBlocked = 0; /* See processEventsWhileBlocked(). */
-__thread sds thread_reusable_qb = NULL;
-__thread int thread_reusable_qb_used = 0; /* Avoid multiple clients using reusable query
-                                         * buffer due to nested command execution. */
+struct redisQueryBufferLocal { sds buffer; int used; };
+static struct redisQueryBufferLocal *queryBufferLocal(void) {
+    static const char key;
+    struct redisQueryBufferLocal *local = mux_worker_local(&key, sizeof(*local));
+    if (!local) abort();
+    return local;
+}
+#define thread_reusable_qb (queryBufferLocal()->buffer)
+#define thread_reusable_qb_used (queryBufferLocal()->used)
 
 /* Return the size consumed from the allocator, for the specified SDS string,
  * including internal fragmentation. This function is used in order to compute
@@ -1959,7 +1965,7 @@ void freeClient(client *c) {
  * should be valid for the continuation of the flow of the program. */
 void freeClientAsync(client *c) {
     if (c->running_tid != IOTHREAD_MAIN_THREAD_ID) {
-        int main_thread = pthread_equal(pthread_self(), server.main_thread_id);
+        int main_thread = redisIsMainThread();
         /* Make sure the main thread can access IO thread data safely. */
         if (main_thread) pauseIOThread(c->tid);
         if (!(c->flags & CLIENT_IO_CLOSE_ASAP)) {
@@ -3375,7 +3381,7 @@ sds catClientInfoString(sds s, client *client) {
     /* Pause IO thread to access data of the client safely. */
     int paused = 0;
     if (client->running_tid != IOTHREAD_MAIN_THREAD_ID &&
-        pthread_equal(server.main_thread_id, pthread_self()) &&
+        redisIsMainThread() &&
         !isCrashing())
     {
         paused = 1;
@@ -3485,7 +3491,7 @@ sds getAllClientsInfoString(int type) {
      * specific IO thread will not repeatedly execute in catClientInfoString. */
     int allpaused = 0;
     if (server.io_threads_num > 1 && !isCrashing() &&
-        pthread_equal(server.main_thread_id, pthread_self()))
+        redisIsMainThread())
     {
         allpaused = 1;
         pauseAllIOThreads();

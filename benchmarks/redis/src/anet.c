@@ -27,6 +27,7 @@
 #include <stdio.h>
 
 #include "anet.h"
+#include "redis_mux.h"
 #include "config.h"
 #include "util.h"
 
@@ -46,8 +47,8 @@ int anetGetError(int fd) {
     int sockerr = 0;
     socklen_t errlen = sizeof(sockerr);
 
-    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &sockerr, &errlen) == -1)
-        sockerr = errno;
+    if (mux_getsockopt(fd, SOL_SOCKET, SO_ERROR, &sockerr, &errlen) == -1)
+        sockerr = mux_errno();
     return sockerr;
 }
 
@@ -57,7 +58,7 @@ int anetSetBlock(char *err, int fd, int non_block) {
     /* Set the socket blocking (if non_block is zero) or non-blocking.
      * Note that fcntl(2) for F_GETFL and F_SETFL can't be
      * interrupted by a signal. */
-    if ((flags = fcntl(fd, F_GETFL)) == -1) {
+    if ((flags = redisFdFcntl(fd, F_GETFL, 0)) == -1) {
         anetSetError(err, "fcntl(F_GETFL): %s", strerror(errno));
         return ANET_ERR;
     }
@@ -72,7 +73,7 @@ int anetSetBlock(char *err, int fd, int non_block) {
     else
         flags &= ~O_NONBLOCK;
 
-    if (fcntl(fd, F_SETFL, flags) == -1) {
+    if (redisFdFcntl(fd, F_SETFL, flags) == -1) {
         anetSetError(err, "fcntl(F_SETFL,O_NONBLOCK): %s", strerror(errno));
         return ANET_ERR;
     }
@@ -95,7 +96,7 @@ int anetCloexec(int fd) {
     int flags;
 
     do {
-        r = fcntl(fd, F_GETFD);
+        r = redisFdFcntl(fd, F_GETFD, 0);
     } while (r == -1 && errno == EINTR);
 
     if (r == -1 || (r & FD_CLOEXEC))
@@ -104,7 +105,7 @@ int anetCloexec(int fd) {
     flags = r | FD_CLOEXEC;
 
     do {
-        r = fcntl(fd, F_SETFD, flags);
+        r = redisFdFcntl(fd, F_SETFD, flags);
     } while (r == -1 && errno == EINTR);
 
     return r;
@@ -115,9 +116,9 @@ int anetCloexec(int fd) {
 int anetKeepAlive(char *err, int fd, int interval)
 {
     int enabled = 1;
-    if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled)))
+    if (mux_setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled)))
     {
-        anetSetError(err, "setsockopt SO_KEEPALIVE: %s", strerror(errno));
+        anetSetError(err, "setsockopt SO_KEEPALIVE: %s", strerror(mux_errno()));
         return ANET_ERR;
     }
 
@@ -168,20 +169,20 @@ int anetKeepAlive(char *err, int fd, int interval)
     /* `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, and `TCP_KEEPCNT` were not available on Solaris
      * until version 11.4, but let's take a chance here. */
 #if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
-    if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle))) {
-        anetSetError(err, "setsockopt TCP_KEEPIDLE: %s\n", strerror(errno));
+    if (mux_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle))) {
+        anetSetError(err, "setsockopt TCP_KEEPIDLE: %s\n", strerror(mux_errno()));
         return ANET_ERR;
     }
 
     intvl = idle/3;
-    if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl))) {
-        anetSetError(err, "setsockopt TCP_KEEPINTVL: %s\n", strerror(errno));
+    if (mux_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl))) {
+        anetSetError(err, "setsockopt TCP_KEEPINTVL: %s\n", strerror(mux_errno()));
         return ANET_ERR;
     }
 
     cnt = 3;
-    if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt))) {
-        anetSetError(err, "setsockopt TCP_KEEPCNT: %s\n", strerror(errno));
+    if (mux_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt))) {
+        anetSetError(err, "setsockopt TCP_KEEPCNT: %s\n", strerror(mux_errno()));
         return ANET_ERR;
     }
 #else
@@ -189,8 +190,8 @@ int anetKeepAlive(char *err, int fd, int interval)
      * simulate the tcp-alive mechanism on other platforms via `TCP_KEEPALIVE_THRESHOLD` + `TCP_KEEPALIVE_ABORT_THRESHOLD`.
      */
     idle *= 1000; // kernel expects milliseconds
-    if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE_THRESHOLD, &idle, sizeof(idle))) {
-        anetSetError(err, "setsockopt TCP_KEEPINTVL: %s\n", strerror(errno));
+    if (mux_setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE_THRESHOLD, &idle, sizeof(idle))) {
+        anetSetError(err, "setsockopt TCP_KEEPINTVL: %s\n", strerror(mux_errno()));
         return ANET_ERR;
     }
 
@@ -199,8 +200,8 @@ int anetKeepAlive(char *err, int fd, int interval)
     intvl = idle/3;
     cnt = 3;
     int time_to_abort = intvl * cnt;
-    if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE_ABORT_THRESHOLD, &time_to_abort, sizeof(time_to_abort))) {
-        anetSetError(err, "setsockopt TCP_KEEPCNT: %s\n", strerror(errno));
+    if (mux_setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE_ABORT_THRESHOLD, &time_to_abort, sizeof(time_to_abort))) {
+        anetSetError(err, "setsockopt TCP_KEEPCNT: %s\n", strerror(mux_errno()));
         return ANET_ERR;
     }
 #endif
@@ -216,15 +217,15 @@ int anetKeepAlive(char *err, int fd, int interval)
 
     /* Send first probe after interval. */
     idle = interval;
-    if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle))) {
-        anetSetError(err, "setsockopt TCP_KEEPIDLE: %s\n", strerror(errno));
+    if (mux_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle))) {
+        anetSetError(err, "setsockopt TCP_KEEPIDLE: %s\n", strerror(mux_errno()));
         return ANET_ERR;
     }
 #elif defined(TCP_KEEPALIVE)
     /* Darwin/macOS uses TCP_KEEPALIVE in place of TCP_KEEPIDLE. */
     idle = interval;
-    if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle))) {
-        anetSetError(err, "setsockopt TCP_KEEPALIVE: %s\n", strerror(errno));
+    if (mux_setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle))) {
+        anetSetError(err, "setsockopt TCP_KEEPALIVE: %s\n", strerror(mux_errno()));
         return ANET_ERR;
     }
 #endif
@@ -235,8 +236,8 @@ int anetKeepAlive(char *err, int fd, int interval)
      * an error (see the next setsockopt call). */
     intvl = interval/3;
     if (intvl == 0) intvl = 1;
-    if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl))) {
-        anetSetError(err, "setsockopt TCP_KEEPINTVL: %s\n", strerror(errno));
+    if (mux_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl))) {
+        anetSetError(err, "setsockopt TCP_KEEPINTVL: %s\n", strerror(mux_errno()));
         return ANET_ERR;
     }
 #endif
@@ -245,8 +246,8 @@ int anetKeepAlive(char *err, int fd, int interval)
     /* Consider the socket in error state after three we send three ACK
      * probes without getting a reply. */
     cnt = 3;
-    if (setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt))) {
-        anetSetError(err, "setsockopt TCP_KEEPCNT: %s\n", strerror(errno));
+    if (mux_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt))) {
+        anetSetError(err, "setsockopt TCP_KEEPCNT: %s\n", strerror(mux_errno()));
         return ANET_ERR;
     }
 #endif
@@ -256,9 +257,9 @@ int anetKeepAlive(char *err, int fd, int interval)
 
 static int anetSetTcpNoDelay(char *err, int fd, int val)
 {
-    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &val, sizeof(val)) == -1)
+    if (mux_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &val, sizeof(val)) == -1)
     {
-        anetSetError(err, "setsockopt TCP_NODELAY: %s", strerror(errno));
+        anetSetError(err, "setsockopt TCP_NODELAY: %s", strerror(mux_errno()));
         return ANET_ERR;
     }
     return ANET_OK;
@@ -281,8 +282,8 @@ int anetSendTimeout(char *err, int fd, long long ms) {
 
     tv.tv_sec = ms/1000;
     tv.tv_usec = (ms%1000)*1000;
-    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == -1) {
-        anetSetError(err, "setsockopt SO_SNDTIMEO: %s", strerror(errno));
+    if (mux_setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == -1) {
+        anetSetError(err, "setsockopt SO_SNDTIMEO: %s", strerror(mux_errno()));
         return ANET_ERR;
     }
     return ANET_OK;
@@ -295,8 +296,8 @@ int anetRecvTimeout(char *err, int fd, long long ms) {
 
     tv.tv_sec = ms/1000;
     tv.tv_usec = (ms%1000)*1000;
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == -1) {
-        anetSetError(err, "setsockopt SO_RCVTIMEO: %s", strerror(errno));
+    if (mux_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == -1) {
+        anetSetError(err, "setsockopt SO_RCVTIMEO: %s", strerror(mux_errno()));
         return ANET_ERR;
     }
     return ANET_OK;
@@ -354,8 +355,14 @@ static int anetSetReuseAddr(char *err, int fd) {
     int yes = 1;
     /* Make sure connection-intensive things like the redis benchmark
      * will be able to close/open sockets a zillion of times */
-    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == -1) {
-        anetSetError(err, "setsockopt SO_REUSEADDR: %s", strerror(errno));
+    if (mux_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == -1) {
+        /* This is a best-effort listener restart hint, not a Redis setting.
+         * Keep the failure visible; never claim the backend enabled it. */
+        if (mux_errno() == ENOPROTOOPT) {
+            fprintf(stderr, "Warning: socket backend does not support the SO_REUSEADDR restart hint\n");
+            return ANET_OK;
+        }
+        anetSetError(err, "setsockopt SO_REUSEADDR: %s", strerror(mux_errno()));
         return ANET_ERR;
     }
     return ANET_OK;
@@ -363,15 +370,15 @@ static int anetSetReuseAddr(char *err, int fd) {
 
 static int anetCreateSocket(char *err, int domain) {
     int s;
-    if ((s = socket(domain, SOCK_STREAM, 0)) == -1) {
-        anetSetError(err, "creating socket: %s", strerror(errno));
+    if ((s = mux_socket(domain, SOCK_STREAM, 0)) == -1) {
+        anetSetError(err, "creating socket: %s", strerror(mux_errno()));
         return ANET_ERR;
     }
 
     /* Make sure connection-intensive things like the redis benchmark
      * will be able to close/open sockets a zillion of times */
     if (anetSetReuseAddr(err,s) == ANET_ERR) {
-        close(s);
+        mux_close(s);
         return ANET_ERR;
     }
     return s;
@@ -398,9 +405,9 @@ static int anetTcpGenericConnect(char *err, const char *addr, int port,
     }
     for (p = servinfo; p != NULL; p = p->ai_next) {
         /* Try to create the socket and to connect it.
-         * If we fail in the socket() call, or on connect(), we retry with
+         * If we fail in the mux_socket() call, or on mux_connect(), we retry with
          * the next entry in servinfo. */
-        if ((s = socket(p->ai_family,p->ai_socktype,p->ai_protocol)) == -1)
+        if ((s = mux_socket(p->ai_family,p->ai_socktype,p->ai_protocol)) == -1)
             continue;
         if (anetSetReuseAddr(err,s) == ANET_ERR) goto error;
         if (flags & ANET_CONNECT_NONBLOCK && anetNonBlock(err,s) != ANET_OK)
@@ -414,23 +421,23 @@ static int anetTcpGenericConnect(char *err, const char *addr, int port,
                 goto error;
             }
             for (b = bservinfo; b != NULL; b = b->ai_next) {
-                if (bind(s,b->ai_addr,b->ai_addrlen) != -1) {
+                if (mux_bind(s,b->ai_addr,b->ai_addrlen) != -1) {
                     bound = 1;
                     break;
                 }
             }
             freeaddrinfo(bservinfo);
             if (!bound) {
-                anetSetError(err, "bind: %s", strerror(errno));
+                anetSetError(err, "bind: %s", strerror(mux_errno()));
                 goto error;
             }
         }
-        if (connect(s,p->ai_addr,p->ai_addrlen) == -1) {
-            /* If the socket is non-blocking, it is ok for connect() to
+        if (mux_connect(s,p->ai_addr,p->ai_addrlen) == -1) {
+            /* If the socket is non-blocking, it is ok for mux_connect() to
              * return an EINPROGRESS error here. */
-            if (errno == EINPROGRESS && flags & ANET_CONNECT_NONBLOCK)
+            if (mux_errno() == EINPROGRESS && flags & ANET_CONNECT_NONBLOCK)
                 goto end;
-            close(s);
+            mux_close(s);
             s = ANET_ERR;
             continue;
         }
@@ -440,11 +447,11 @@ static int anetTcpGenericConnect(char *err, const char *addr, int port,
         goto end;
     }
     if (p == NULL)
-        anetSetError(err, "creating socket: %s", strerror(errno));
+        anetSetError(err, "creating socket: %s", strerror(mux_errno()));
 
 error:
     if (s != ANET_ERR) {
-        close(s);
+        mux_close(s);
         s = ANET_ERR;
     }
 
@@ -484,35 +491,35 @@ int anetUnixGenericConnect(char *err, const char *path, int flags)
     redis_strlcpy(sa.sun_path,path,sizeof(sa.sun_path));
     if (flags & ANET_CONNECT_NONBLOCK) {
         if (anetNonBlock(err,s) != ANET_OK) {
-            close(s);
+            mux_close(s);
             return ANET_ERR;
         }
     }
-    if (connect(s,(struct sockaddr*)&sa,sizeof(sa)) == -1) {
-        if (errno == EINPROGRESS &&
+    if (mux_connect(s,(struct sockaddr*)&sa,sizeof(sa)) == -1) {
+        if (mux_errno() == EINPROGRESS &&
             flags & ANET_CONNECT_NONBLOCK)
             return s;
 
-        anetSetError(err, "connect: %s", strerror(errno));
-        close(s);
+        anetSetError(err, "connect: %s", strerror(mux_errno()));
+        mux_close(s);
         return ANET_ERR;
     }
     return s;
 }
 
 static int anetListen(char *err, int s, struct sockaddr *sa, socklen_t len, int backlog, mode_t perm) {
-    if (bind(s,sa,len) == -1) {
-        anetSetError(err, "bind: %s", strerror(errno));
-        close(s);
+    if (mux_bind(s,sa,len) == -1) {
+        anetSetError(err, "bind: %s", strerror(mux_errno()));
+        mux_close(s);
         return ANET_ERR;
     }
 
     if (sa->sa_family == AF_LOCAL && perm)
         chmod(((struct sockaddr_un *) sa)->sun_path, perm);
 
-    if (listen(s, backlog) == -1) {
-        anetSetError(err, "listen: %s", strerror(errno));
-        close(s);
+    if (mux_listen(s, backlog) == -1) {
+        anetSetError(err, "listen: %s", strerror(mux_errno()));
+        mux_close(s);
         return ANET_ERR;
     }
     return ANET_OK;
@@ -520,8 +527,8 @@ static int anetListen(char *err, int s, struct sockaddr *sa, socklen_t len, int 
 
 static int anetV6Only(char *err, int s) {
     int yes = 1;
-    if (setsockopt(s,IPPROTO_IPV6,IPV6_V6ONLY,&yes,sizeof(yes)) == -1) {
-        anetSetError(err, "setsockopt: %s", strerror(errno));
+    if (mux_setsockopt(s,IPPROTO_IPV6,IPV6_V6ONLY,&yes,sizeof(yes)) == -1) {
+        anetSetError(err, "setsockopt: %s", strerror(mux_errno()));
         return ANET_ERR;
     }
     return ANET_OK;
@@ -548,7 +555,7 @@ static int _anetTcpServer(char *err, int port, char *bindaddr, int af, int backl
         return ANET_ERR;
     }
     for (p = servinfo; p != NULL; p = p->ai_next) {
-        if ((s = socket(p->ai_family,p->ai_socktype,p->ai_protocol)) == -1)
+        if ((s = mux_socket(p->ai_family,p->ai_socktype,p->ai_protocol)) == -1)
             continue;
 
         if (af == AF_INET6 && anetV6Only(err,s) == ANET_ERR) goto error;
@@ -557,12 +564,12 @@ static int _anetTcpServer(char *err, int port, char *bindaddr, int af, int backl
         goto end;
     }
     if (p == NULL) {
-        anetSetError(err, "unable to bind socket, errno: %d", errno);
+        anetSetError(err, "unable to bind socket, errno: %d", mux_errno());
         goto error;
     }
 
 error:
-    if (s != -1) close(s);
+    if (s != -1) mux_close(s);
     s = ANET_ERR;
 end:
     freeaddrinfo(servinfo);
@@ -604,29 +611,27 @@ int anetUnixServer(char *err, char *path, mode_t perm, int backlog)
 static int anetGenericAccept(char *err, int s, struct sockaddr *sa, socklen_t *len) {
     int fd;
     do {
-        /* Use the accept4() call on linux to simultaneously accept and
-         * set a socket as non-blocking. */
+        /* Explicitly set flags below: not every backend has accept4. */
 #ifdef HAVE_ACCEPT4
-        fd = accept4(s, sa, len,  SOCK_NONBLOCK | SOCK_CLOEXEC);
-#else
-        fd = accept(s,sa,len);
+        if (mux_fd_kind(s) == 0)
+            fd = accept4(s, sa, len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        else
 #endif
-    } while(fd == -1 && errno == EINTR);
+            fd = mux_accept(s,sa,len);
+    } while(fd == -1 && mux_errno() == EINTR);
     if (fd == -1) {
-        anetSetError(err, "accept: %s", strerror(errno));
+        anetSetError(err, "accept: %s", strerror(mux_errno()));
         return ANET_ERR;
     }
-#ifndef HAVE_ACCEPT4
     if (anetCloexec(fd) == -1) {
-        anetSetError(err, "anetCloexec: %s", strerror(errno));
-        close(fd);
+        anetSetError(err, "anetCloexec: %s", strerror(mux_errno()));
+        mux_close(fd);
         return ANET_ERR;
     }
     if (anetNonBlock(err, fd) != ANET_OK) {
-        close(fd);
+        mux_close(fd);
         return ANET_ERR;
     }
-#endif
     return fd;
 }
 
@@ -668,9 +673,9 @@ int anetFdToString(int fd, char *ip, size_t ip_len, int *port, int remote) {
     socklen_t salen = sizeof(sa);
 
     if (remote) {
-        if (getpeername(fd, (struct sockaddr *)&sa, &salen) == -1) goto error;
+        if (mux_getpeername(fd, (struct sockaddr *)&sa, &salen) == -1) goto error;
     } else {
-        if (getsockname(fd, (struct sockaddr *)&sa, &salen) == -1) goto error;
+        if (mux_getsockname(fd, (struct sockaddr *)&sa, &salen) == -1) goto error;
     }
 
     if (sa.ss_family == AF_INET) {
@@ -769,8 +774,8 @@ error:
 
 int anetSetSockMarkId(char *err, int fd, uint32_t id) {
 #ifdef HAVE_SOCKOPTMARKID
-    if (setsockopt(fd, SOL_SOCKET, SOCKOPTMARKID, (void *)&id, sizeof(id)) == -1) {
-        anetSetError(err, "setsockopt: %s", strerror(errno));
+    if (mux_setsockopt(fd, SOL_SOCKET, SOCKOPTMARKID, (void *)&id, sizeof(id)) == -1) {
+        anetSetError(err, "setsockopt: %s", strerror(mux_errno()));
         return ANET_ERR;
     }
     return ANET_OK;
@@ -791,7 +796,7 @@ int anetIsFifo(char *filepath) {
 /* This function must be called after accept4() fails. It returns 1 if 'err'
  * indicates accepted connection faced an error, and it's okay to continue
  * accepting next connection by calling accept4() again. Other errors either
- * indicate programming errors, e.g. calling accept() on a closed fd or indicate
+ * indicate programming errors, e.g. calling mux_accept() on a closed fd or indicate
  * a resource limit has been reached, e.g. -EMFILE, open fd limit has been
  * reached. In the latter case, caller might wait until resources are available.
  * See accept4() documentation for details. */

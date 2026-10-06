@@ -57,6 +57,8 @@ void ThreadsManager_init(void) {
 
 __attribute__ ((noinline))
 int ThreadsManager_runOnThreads(pid_t *tids, size_t tids_len, run_on_thread_cb callback) {
+    /* SIGUSR2 belongs to the execution runtime without native TLS. */
+    if (redisMuxRestricted()) return 0;
     /* Check if it is safe to start running. If not - return */
     if(test_and_start() == IN_PROGRESS) {
         return 0;

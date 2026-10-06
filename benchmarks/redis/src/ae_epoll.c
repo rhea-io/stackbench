@@ -10,6 +10,7 @@
 
 
 #include <sys/epoll.h>
+#include "redis_mux.h"
 
 typedef struct aeApiState {
     int epfd;
@@ -25,13 +26,12 @@ static int aeApiCreate(aeEventLoop *eventLoop) {
         zfree(state);
         return -1;
     }
-    state->epfd = epoll_create(1024); /* 1024 is just a hint for the kernel */
+    state->epfd = mux_epoll_create1(EPOLL_CLOEXEC);
     if (state->epfd == -1) {
         zfree(state->events);
         zfree(state);
         return -1;
     }
-    anetCloexec(state->epfd);
     eventLoop->apidata = state;
     return 0;
 }
@@ -46,7 +46,7 @@ static int aeApiResize(aeEventLoop *eventLoop, int setsize) {
 static void aeApiFree(aeEventLoop *eventLoop) {
     aeApiState *state = eventLoop->apidata;
 
-    close(state->epfd);
+    mux_close(state->epfd);
     zfree(state->events);
     zfree(state);
 }
@@ -64,7 +64,7 @@ static int aeApiAddEvent(aeEventLoop *eventLoop, int fd, int mask) {
     if (mask & AE_READABLE) ee.events |= EPOLLIN;
     if (mask & AE_WRITABLE) ee.events |= EPOLLOUT;
     ee.data.fd = fd;
-    if (epoll_ctl(state->epfd,op,fd,&ee) == -1) return -1;
+    if (redisEpollCtl(state->epfd,op,fd,&ee) == -1) return -1;
     return 0;
 }
 
@@ -78,11 +78,11 @@ static void aeApiDelEvent(aeEventLoop *eventLoop, int fd, int delmask) {
     if (mask & AE_WRITABLE) ee.events |= EPOLLOUT;
     ee.data.fd = fd;
     if (mask != AE_NONE) {
-        epoll_ctl(state->epfd,EPOLL_CTL_MOD,fd,&ee);
+        redisEpollCtl(state->epfd,EPOLL_CTL_MOD,fd,&ee);
     } else {
         /* Note, Kernel < 2.6.9 requires a non null event pointer even for
          * EPOLL_CTL_DEL. */
-        epoll_ctl(state->epfd,EPOLL_CTL_DEL,fd,&ee);
+        redisEpollCtl(state->epfd,EPOLL_CTL_DEL,fd,&ee);
     }
 }
 
@@ -90,7 +90,7 @@ static int aeApiPoll(aeEventLoop *eventLoop, struct timeval *tvp) {
     aeApiState *state = eventLoop->apidata;
     int retval, numevents = 0;
 
-    retval = epoll_wait(state->epfd,state->events,eventLoop->setsize,
+    retval = mux_epoll_wait(state->epfd,state->events,eventLoop->setsize,
             tvp ? (tvp->tv_sec*1000 + (tvp->tv_usec + 999)/1000) : -1);
     if (retval > 0) {
         int j;
@@ -107,8 +107,8 @@ static int aeApiPoll(aeEventLoop *eventLoop, struct timeval *tvp) {
             eventLoop->fired[j].fd = e->data.fd;
             eventLoop->fired[j].mask = mask;
         }
-    } else if (retval == -1 && errno != EINTR) {
-        panic("aeApiPoll: epoll_wait, %s", strerror(errno));
+    } else if (retval == -1 && mux_errno() != EINTR) {
+        panic("aeApiPoll: epoll_wait, %s", strerror(mux_errno()));
     }
 
     return numevents;

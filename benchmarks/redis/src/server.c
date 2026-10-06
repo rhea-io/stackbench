@@ -1062,7 +1062,7 @@ int updateClientMemUsageAndBucket(client *c) {
      * running_tid is the main thread. The true main thread is allowed to call
      * this function on clients handled by IO-threads as it makes sure the
      * IO-threads are paused, f.e see cleintsCron() and evictClients(). */
-    serverAssert((pthread_equal(pthread_self(), server.main_thread_id) ||
+    serverAssert((redisIsMainThread() ||
                   c->running_tid == IOTHREAD_MAIN_THREAD_ID) && c->conn);
     int allow_eviction = clientEvictionAllowed(c);
     removeClientFromMemUsageBucket(c, allow_eviction);
@@ -2632,7 +2632,7 @@ void closeListener(connListener *sfd) {
         if (sfd->fd[j] == -1) continue;
 
         aeDeleteFileEvent(server.el, sfd->fd[j], AE_READABLE);
-        close(sfd->fd[j]);
+        mux_close(sfd->fd[j]);
     }
 
     sfd->count = 0;
@@ -2798,8 +2798,10 @@ void initServer(void) {
     signal(SIGHUP, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
     setupSignalHandlers();
-    ThreadsManager_init();
-    makeThreadKillable();
+    if (!redisMuxRestricted()) {
+        ThreadsManager_init();
+        makeThreadKillable();
+    }
 
     if (server.syslog_enabled) {
         openlog(server.syslog_ident, LOG_PID | LOG_NDELAY | LOG_NOWAIT,
@@ -3751,6 +3753,11 @@ static bool commandVisibleForClient(client *c, struct redisCommand *cmd) {
  *
  */
 void call(client *c, int flags) {
+    if (!redisMuxCommandAllowed(c->cmd->fullname) ||
+        (redisMuxRestricted() && (c->cmd->flags & CMD_MODULE))) {
+        addReplyError(c, "command unsupported by mux worker capabilities");
+        return;
+    }
     long long dirty;
     uint64_t client_old_flags = c->flags;
     struct redisCommand *real_cmd = c->realcmd;
@@ -4228,6 +4235,12 @@ int processCommand(client *c) {
         }
 
 
+        if (!redisMuxCommandAllowed(c->cmd->fullname) ||
+            (redisMuxRestricted() && (c->cmd->flags & CMD_MODULE))) {
+            rejectCommandFormat(c, "command unsupported by mux worker capabilities");
+            return C_OK;
+        }
+
         /* Check if the command is marked as protected and the relevant configuration allows it */
         if (c->cmd->flags & CMD_PROTECTED) {
             if ((c->cmd->proc == debugCommand && !allowProtectedAction(server.enable_debug_cmd, c)) ||
@@ -4645,11 +4658,11 @@ void closeListeningSockets(int unlink_unix_socket) {
         if (listener->ct == NULL)
             continue;
 
-        for (j = 0; j < listener->count; j++) close(listener->fd[j]);
+        for (j = 0; j < listener->count; j++) mux_close(listener->fd[j]);
     }
 
     if (server.cluster_enabled)
-        for (j = 0; j < server.clistener.count; j++) close(server.clistener.fd[j]);
+        for (j = 0; j < server.clistener.count; j++) mux_close(server.clistener.fd[j]);
     if (unlink_unix_socket && server.unixsocket) {
         serverLog(LL_NOTICE,"Removing the unix socket file.");
         if (unlink(server.unixsocket) != 0)
@@ -4681,6 +4694,7 @@ void closeListeningSockets(int unlink_unix_socket) {
  *
  * On success, this function returns C_OK and then it's OK to call exit(0). */
 int prepareForShutdown(int flags) {
+    if (redisMuxRestricted() && (flags & SHUTDOWN_SAVE)) return C_ERR;
     if (isShutdownInitiated()) return C_ERR;
 
     /* When SHUTDOWN is called while the server is loading a dataset in
@@ -4912,6 +4926,9 @@ int finishShutdown(void) {
     }
 #endif /* __sun */
 
+
+    /* All successful callers exit or exec; no request processing resumes. */
+    redisMuxCloseClientsForShutdown();
 
     serverLog(LL_WARNING,"%s is now ready to exit, bye bye...",
         server.sentinel_mode ? "Sentinel" : "Redis");
@@ -6990,6 +7007,7 @@ void closeChildUnusedResourceAfterFork(void) {
 
 /* purpose is one of CHILD_TYPE_ types */
 int redisFork(int purpose) {
+    if (redisMuxRestricted()) { errno = ENOTSUP; return -1; }
     if (isMutuallyExclusiveChildType(purpose)) {
         if (hasActiveChildProcess()) {
             errno = EEXIST;
@@ -7453,13 +7471,17 @@ redisTestProc *getTestProcByName(const char *name) {
 }
 #endif
 
-int main(int argc, char **argv) {
+static int redisMain(int argc, char **argv) {
     struct timeval tv;
     int j;
     char config_from_stdin = 0;
 
     /* Initialize evalsync benchmarking */
-    evalsync_init_env();
+    const char *evalsync_error = redisMuxInitEvalsync();
+    if (evalsync_error) {
+        fprintf(stderr, "Redis: %s\n", evalsync_error);
+        return 1;
+    }
 
 #ifdef REDIS_TEST
     monotonicInit(); /* Required for dict tests, that are relying on monotime during dict rehashing. */
@@ -7680,6 +7702,11 @@ int main(int argc, char **argv) {
         if (server.sentinel_mode) loadSentinelConfigFromQueue();
         sdsfree(options);
     }
+    const char *mux_error = redisMuxConfigError();
+    if (mux_error) {
+        fprintf(stderr, "Unsupported execution configuration: %s\n", mux_error);
+        return 1;
+    }
     if (server.sentinel_mode) sentinelCheckConfigFile();
 
     /* Do system checks */
@@ -7812,3 +7839,12 @@ int main(int argc, char **argv) {
 }
 
 /* The End */
+
+int main(int argc, char **argv) {
+    int result = mux_worker_run(argc, argv, redisMain);
+    if (result < 0) {
+        fprintf(stderr, "mux worker launch failed: %s\n", strerror(-result));
+        return 1;
+    }
+    return result;
+}

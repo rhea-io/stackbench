@@ -2457,7 +2457,7 @@ void RM_Yield(RedisModuleCtx *ctx, int flags, const char *busy_reply) {
                 server.busy_module_yield_flags |= BUSY_MODULE_YIELD_CLIENTS;
 
             /* Let redis process events */
-            if (!pthread_equal(server.main_thread_id, pthread_self())) {
+            if (!redisIsMainThread()) {
                 /* If we are not in the main thread, we defer event loop processing to the main thread
                  * after the main thread enters acquiring GIL state in order to protect the event
                  * loop (ae.c) and avoid potential race conditions. */
@@ -8544,6 +8544,7 @@ void RM_SetDisconnectCallback(RedisModuleBlockedClient *bc, RedisModuleDisconnec
  * When this happens the RedisModuleBlockedClient structure in the queue
  * will have the 'client' field set to NULL. */
 void moduleHandleBlockedClients(void) {
+    if (redisMuxRestricted()) return; /* Module execution is rejected. */
     listNode *ln;
     RedisModuleBlockedClient *bc;
 
@@ -8863,15 +8864,18 @@ void RM_ThreadSafeContextUnlock(RedisModuleCtx *ctx) {
 }
 
 void moduleAcquireGIL(void) {
-    pthread_mutex_lock(&moduleGIL);
+    /* Restricted workers reject module commands and external modules. There
+     * are no module threads to exclude, and a pthread GIL cannot span task
+     * migration / the event-loop wait. */
+    if (!redisMuxRestricted()) pthread_mutex_lock(&moduleGIL);
 }
 
 int moduleTryAcquireGIL(void) {
-    return pthread_mutex_trylock(&moduleGIL);
+    return redisMuxRestricted() ? 0 : pthread_mutex_trylock(&moduleGIL);
 }
 
 void moduleReleaseGIL(void) {
-    pthread_mutex_unlock(&moduleGIL);
+    if (!redisMuxRestricted()) pthread_mutex_unlock(&moduleGIL);
 }
 
 
@@ -9892,6 +9896,7 @@ int RM_EventLoopAddOneShot(RedisModuleEventLoopOneShotFunc func, void *user_data
 /* This function will check the moduleEventLoopOneShots queue in order to
  * call the callback for the registered oneshot events. */
 static void eventLoopHandleOneShotEvents(void) {
+    if (redisMuxRestricted()) return; /* No native module producers. */
     pthread_mutex_lock(&moduleEventLoopMutex);
     if (moduleEventLoopOneShots) {
         while (listLength(moduleEventLoopOneShots)) {
@@ -12566,7 +12571,7 @@ void moduleInitModulesSystem(void) {
 
     /* Our thread-safe contexts GIL must start with already locked:
      * it is just unlocked when it's safe. */
-    pthread_mutex_lock(&moduleGIL);
+    moduleAcquireGIL();
 }
 
 void modulesCron(void) {

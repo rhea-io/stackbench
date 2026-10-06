@@ -29,6 +29,7 @@ find_package(PkgConfig QUIET)
 
 # Find evalsync package (required for benchmarking)
 find_package(evalsync CONFIG REQUIRED)
+find_package(SocketMux CONFIG REQUIRED)
 
 # Platform detection
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -215,6 +216,7 @@ endif()
 
 # Redis server sources
 set(REDIS_SERVER_SOURCES
+    src/redis_mux.c
     src/threads_mngr.c
     src/memory_prefetch.c
     src/adlist.c
@@ -383,6 +385,9 @@ target_link_libraries(redis-server PRIVATE
     ${REDIS_LIBS}
 )
 
+target_compile_definitions(redis-server PRIVATE REDIS_SOCKET_MUX=1)
+socket_mux_configure_workers(redis-server lua hdr_histogram fpconv fast_float xxhash)
+
 # Redis CLI executable
 add_executable(redis-cli ${REDIS_CLI_SOURCES})
 target_compile_options(redis-cli PRIVATE ${REDIS_CFLAGS})
@@ -443,6 +448,8 @@ install(PROGRAMS
     ${CMAKE_BINARY_DIR}/redis-check-aof
     DESTINATION bin
 )
+
+install(FILES worker.conf DESTINATION share/redis)
 
 # Testing
 enable_testing()

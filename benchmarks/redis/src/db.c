@@ -1977,6 +1977,10 @@ void shutdownCommand(client *c) {
         return;
     }
 
+    if (redisMuxRestricted() && (flags & SHUTDOWN_SAVE)) {
+        addReplyError(c, "saving on shutdown unsupported by mux worker capabilities");
+        return;
+    }
     if (abort) {
         if (abortShutdown() == C_OK)
             addReply(c, shared.ok);

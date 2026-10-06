@@ -181,11 +181,13 @@ void bioInit(void) {
 void bioSubmitJob(int type, bio_job *job) {
     job->header.type = type;
     unsigned long worker = bio_job_to_worker[type];
+    int guard = mux_worker_critical_enter();
     pthread_mutex_lock(&bio_mutex[worker]);
     listAddNodeTail(bio_jobs[worker],job);
     bio_jobs_counter[type]++;
     pthread_cond_signal(&bio_newjob_cond[worker]);
     pthread_mutex_unlock(&bio_mutex[worker]);
+    mux_worker_critical_exit(guard);
 }
 
 void bioCreateLazyFreeJob(lazy_free_fn free_fn, int arg_count, ...) {
@@ -372,9 +374,11 @@ void *bioProcessBackgroundJobs(void *arg) {
 unsigned long bioPendingJobsOfType(int type) {
     unsigned int worker = bio_job_to_worker[type];
 
+    int guard = mux_worker_critical_enter();
     pthread_mutex_lock(&bio_mutex[worker]);
     unsigned long val = bio_jobs_counter[type];
     pthread_mutex_unlock(&bio_mutex[worker]);
+    mux_worker_critical_exit(guard);
 
     return val;
 }
@@ -383,6 +387,17 @@ unsigned long bioPendingJobsOfType(int type) {
 void bioDrainWorker(int job_type) {
     unsigned long worker = bio_job_to_worker[job_type];
 
+    if (redisMuxRestricted() && mux_worker_active()) {
+        for (;;) {
+            int guard = mux_worker_critical_enter();
+            pthread_mutex_lock(&bio_mutex[worker]);
+            int pending = listLength(bio_jobs[worker]) != 0;
+            pthread_mutex_unlock(&bio_mutex[worker]);
+            mux_worker_critical_exit(guard);
+            if (!pending) return;
+            mux_worker_yield();
+        }
+    }
     pthread_mutex_lock(&bio_mutex[worker]);
     while (listLength(bio_jobs[worker]) > 0) {
         pthread_cond_wait(&bio_newjob_cond[worker], &bio_mutex[worker]);
@@ -423,13 +438,16 @@ void bioPipeReadJobCompList(aeEventLoop *el, int fd, void *privdata, int mask) {
 
     while (read(fd, buf, sizeof(buf)) == sizeof(buf));
 
-    /* Handle event loop events if pipe was written from event loop API */
+    /* Do not migrate while owning a native queue mutex. Callbacks and the
+     * native pipe read stay outside this short critical section. */
+    int guard = mux_worker_critical_enter();
     pthread_mutex_lock(&bio_mutex_comp);
     if (listLength(bio_comp_list)) {
         tmp_list = bio_comp_list;
         bio_comp_list = listCreate();
     }
     pthread_mutex_unlock(&bio_mutex_comp);
+    mux_worker_critical_exit(guard);
 
     if (!tmp_list) return;
 

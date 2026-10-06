@@ -769,7 +769,7 @@ static int configNeedsApply(standardConfig *config) {
            config->interface.apply;
 }
 
-static void restoreBackupConfig(standardConfig **set_configs, sds *old_values, int count) {
+static void restoreBackupConfig(standardConfig **set_configs, sds *old_values, int count, int apply) {
     int i;
     const char *errstr = "unknown error";
     /* Set all backup values */
@@ -778,6 +778,9 @@ static void restoreBackupConfig(standardConfig **set_configs, sds *old_values, i
             serverLog(LL_WARNING, "Failed restoring failed CONFIG SET command. Error setting %s to '%s': %s",
                       set_configs[i]->name, old_values[i], errstr);
     }
+
+    /* Pre-apply rejection must not touch listeners or other live resources. */
+    if (!apply) return;
 
     for (i = 0; i < count; i++) {
         if (!configNeedsApply(set_configs[i])) continue;
@@ -887,12 +890,23 @@ void configSetCommand(client *c) {
     for (i = 0; i < config_count; i++) {
         int res = performInterfaceSet(set_configs[i], new_values[i], &errstr);
         if (!res) {
-            restoreBackupConfig(set_configs, old_values, i+1);
+            /* No apply callback has run. Restricted workers must not rebuild
+             * listeners merely because a setter rejected malformed input. */
+            restoreBackupConfig(set_configs, old_values, i+1, !redisMuxRestricted());
             err_arg_name = set_configs[i]->name;
             goto err;
         }
         if (res == 1) config_changed[i] = 1;
         else config_changed[i] = 0;
+    }
+
+    /* Validate the proposed state before apply callbacks can open sockets,
+     * start AOF, etc. Restore every value atomically on a capability failure. */
+    errstr = redisMuxConfigError();
+    if (errstr) {
+        restoreBackupConfig(set_configs, old_values, config_count, 0);
+        err_arg_name = "mux worker capabilities";
+        goto err;
     }
 
     /* Apply all configs that need it */
@@ -910,7 +924,7 @@ void configSetCommand(client *c) {
             res = set_configs[i]->interface.apply(&errstr);
 
         if (!res) {
-            restoreBackupConfig(set_configs, old_values, config_count);
+            restoreBackupConfig(set_configs, old_values, config_count, 1);
             err_arg_name = set_configs[i]->name;
             goto err;
         }
@@ -3593,7 +3607,7 @@ static int configApply(standardConfig *config, sds old_value, const char **err) 
 
     /* Apply failed - restore old value and apply it again since we don't know
      * the side effects of the failed apply. */
-    restoreBackupConfig(&config, &old_value, 1);
+    restoreBackupConfig(&config, &old_value, 1, 1);
 
     return res;
 }
@@ -3612,7 +3626,7 @@ int moduleSetBoolConfig(client *c, sds name, int val, const char **err) {
     /* We can't be sure if value was changed but setting still failed so we need
      * to restore the old value */
     if (!res)
-        restoreBackupConfig(&config, &old_value, 1);
+        restoreBackupConfig(&config, &old_value, 1, 1);
     else
         res = configApply(config, old_value, err);
 
@@ -3639,7 +3653,7 @@ int moduleSetStringConfig(client *c, sds name, const char *val, const char **err
     /* We can't be sure if value was changed but setting still failed so we need
      * to restore the old value */
     if (!res)
-        restoreBackupConfig(&config, &old_value, 1);
+        restoreBackupConfig(&config, &old_value, 1, 1);
     else
         res = configApply(config, old_value, err);
 
@@ -3659,7 +3673,7 @@ int moduleSetEnumConfig(client *c, sds name, sds *vals, int vals_cnt, const char
     /* We can't be sure if value was changed but setting still failed so we need
      * to restore the old value */
     if (!res)
-        restoreBackupConfig(&config, &old_value, 1);
+        restoreBackupConfig(&config, &old_value, 1, 1);
     else
         res = configApply(config, old_value, err);
 
@@ -3678,7 +3692,7 @@ int moduleSetNumericConfig(client *c, sds name, long long val, const char **err)
     /* We can't be sure if value was changed but setting still failed so we need
      * to restore the old value */
     if (!res)
-        restoreBackupConfig(&config, &old_value, 1);
+        restoreBackupConfig(&config, &old_value, 1, 1);
     else
         res = configApply(config, old_value, err);
 

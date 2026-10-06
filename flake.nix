@@ -47,7 +47,7 @@
 
         # Benchmarks
         masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux; };
-        redis = import ./benchmarks/redis { inherit pkgs evalsync; };
+        redis = import ./benchmarks/redis { inherit pkgs libs evalsync socket-mux; };
         iperf = import ./benchmarks/iperf { inherit pkgs libs evalsync socket-mux; };
         h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux; };
         spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux; };
@@ -112,6 +112,7 @@
             };
             redis = {
               default = redis.default;
+              caladan = redis.caladan;
               make = redis.makeRedis;
             };
             iperf = {

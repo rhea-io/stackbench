@@ -89,7 +89,23 @@ typedef struct used_memory_entry {
 
 static __attribute__((aligned(CACHE_LINE_SIZE))) used_memory_entry used_memory[MAX_THREADS];
 static redisAtomic size_t num_active_threads = 0;
+#ifdef REDIS_SOCKET_MUX
+#include "redis_mux.h"
+static long *workerMemoryIndex(void) {
+    static const char key;
+    struct memoryIndex { long index; int initialized; };
+    struct memoryIndex *local = mux_worker_local(&key, sizeof(*local));
+    if (!local) abort();
+    if (!local->initialized) {
+        local->index = -1;
+        local->initialized = 1;
+    }
+    return &local->index;
+}
+#define my_thread_index (*workerMemoryIndex())
+#else
 static __thread long my_thread_index = -1;
+#endif
 
 static inline void init_my_thread_index(void) {
     if (unlikely(my_thread_index == -1)) {

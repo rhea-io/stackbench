@@ -1,8 +1,9 @@
-{ pkgs, evalsync }:
+{ pkgs, libs, evalsync, socket-mux }:
 
 let
   makeRedis =
-    { profiling ? false
+    { backend ? "linux"
+    , profiling ? false
     , sanitizer ? null
     , build_type ? "RelWithDebInfo"
     , use_systemd ? false
@@ -10,13 +11,16 @@ let
     , local_dev ? false
     }:
     let
+      socketMuxPkg = socket-mux.makeSocketMux { inherit backend build_type profiling local_dev; };
+      selectedStdenv = libs.selectStdenv { inherit profiling build_type; compiler = "gcc"; sanitizer = if sanitizer == null then "" else sanitizer; };
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       sanitizerArgs = if sanitizer != null then "-DUSE_SANITIZER=${sanitizer}" else "";
       systemdArgs = if use_systemd then "-DUSE_SYSTEMD=ON" else "-DUSE_SYSTEMD=OFF";
       tlsArgs = if build_tls then "-DBUILD_TLS=ON" else "-DBUILD_TLS=OFF";
     in
-    pkgs.stdenv.mkDerivation rec {
-      pname = "redis";
+    selectedStdenv.mkDerivation rec {
+      pname = "redis-${backend}";
+      stackbenchBackend = backend;
       version = "8.4.0";
 
       src = pkgs.lib.cleanSource ./.;
@@ -27,12 +31,13 @@ let
 
       buildInputs = with pkgs; [
         evalsync.combined
+        socketMuxPkg
         openssl
         pkg-config
         tcl
       ] ++ pkgs.lib.optionals use_systemd [ pkgs.systemd ];
 
-      propagatedBuildInputs = [ evalsync.combined ];
+      propagatedBuildInputs = [ evalsync.combined socketMuxPkg ];
 
       nativeBuildInputs = with pkgs; [
         pkg-config
@@ -79,8 +84,6 @@ let
         cp -r build $out/share/redis/build
       '';
 
-      doCheck = false;
-
       meta = with pkgs.lib; {
         description = "Advanced key-value cache and store";
         homepage = "https://redis.io/";
@@ -91,6 +94,7 @@ in
 {
   inherit makeRedis;
   default = makeRedis { };
+  caladan = makeRedis { backend = "caladan"; };
   debug = makeRedis { build_type = "Debug"; };
   profile = makeRedis { profiling = true; };
   with-tls = makeRedis { build_tls = true; };

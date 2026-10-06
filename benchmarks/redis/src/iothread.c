@@ -233,7 +233,7 @@ static int PausedIOThreads[IO_THREADS_MAX_NUM] = {0};
 void pauseIOThreadsRange(int start, int end) {
     if (!server.io_threads_active) return;
     serverAssert(start >= 1 && end < server.io_threads_num && start <= end);
-    serverAssert(pthread_equal(pthread_self(), server.main_thread_id));
+    serverAssert(redisIsMainThread());
 
     /* Try to make all io threads paused in parallel */
     for (int i = start; i <= end; i++) {
@@ -265,7 +265,7 @@ void pauseIOThreadsRange(int start, int end) {
 void resumeIOThreadsRange(int start, int end) {
     if (!server.io_threads_active) return;
     serverAssert(start >= 1 && end < server.io_threads_num && start <= end);
-    serverAssert(pthread_equal(pthread_self(), server.main_thread_id));
+    serverAssert(redisIsMainThread());
 
     for (int i = start; i <= end; i++) {
         serverAssert(PausedIOThreads[i] > 0);

@@ -9,6 +9,7 @@
 
 #include "server.h"
 #include "connhelpers.h"
+#include "redis_mux.h"
 
 /* The connections module provides a lean abstraction of network connections
  * to avoid direct socket and async event management across the Redis code base.
@@ -87,7 +88,7 @@ static int connSocketConnect(connection *conn, const char *addr, int port, const
     int fd = anetTcpNonBlockBestEffortBindConnect(NULL,addr,port,src_addr);
     if (fd == -1) {
         conn->state = CONN_STATE_ERROR;
-        conn->last_errno = errno;
+        conn->last_errno = mux_errno();
         return C_ERR;
     }
 
@@ -110,14 +111,14 @@ static int connSocketConnect(connection *conn, const char *addr, int port, const
 static void connSocketShutdown(connection *conn) {
     if (conn->fd == -1) return;
 
-    shutdown(conn->fd, SHUT_RDWR);
+    mux_shutdown(conn->fd, SHUT_RDWR);
 }
 
 /* Close the connection and free resources. */
 static void connSocketClose(connection *conn) {
     if (conn->fd != -1) {
         if (conn->el) aeDeleteFileEvent(conn->el, conn->fd, AE_READABLE | AE_WRITABLE);
-        close(conn->fd);
+        mux_close(conn->fd);
         conn->fd = -1;
     }
 
@@ -133,14 +134,14 @@ static void connSocketClose(connection *conn) {
 }
 
 static int connSocketWrite(connection *conn, const void *data, size_t data_len) {
-    int ret = write(conn->fd, data, data_len);
-    if (ret < 0 && errno != EAGAIN) {
-        conn->last_errno = errno;
+    int ret = mux_write(conn->fd, data, data_len);
+    if (ret < 0 && mux_errno() != EAGAIN) {
+        conn->last_errno = mux_errno();
 
         /* Don't overwrite the state of a connection that is not already
          * connected, not to mess with handler callbacks.
          */
-        if (errno != EINTR && conn->state == CONN_STATE_CONNECTED)
+        if (mux_errno() != EINTR && conn->state == CONN_STATE_CONNECTED)
             conn->state = CONN_STATE_ERROR;
     }
 
@@ -148,14 +149,14 @@ static int connSocketWrite(connection *conn, const void *data, size_t data_len) 
 }
 
 static int connSocketWritev(connection *conn, const struct iovec *iov, int iovcnt) {
-    int ret = writev(conn->fd, iov, iovcnt);
-    if (ret < 0 && errno != EAGAIN) {
-        conn->last_errno = errno;
+    int ret = mux_writev(conn->fd, iov, iovcnt);
+    if (ret < 0 && mux_errno() != EAGAIN) {
+        conn->last_errno = mux_errno();
 
         /* Don't overwrite the state of a connection that is not already
          * connected, not to mess with handler callbacks.
          */
-        if (errno != EINTR && conn->state == CONN_STATE_CONNECTED)
+        if (mux_errno() != EINTR && conn->state == CONN_STATE_CONNECTED)
             conn->state = CONN_STATE_ERROR;
     }
 
@@ -163,16 +164,16 @@ static int connSocketWritev(connection *conn, const struct iovec *iov, int iovcn
 }
 
 static int connSocketRead(connection *conn, void *buf, size_t buf_len) {
-    int ret = read(conn->fd, buf, buf_len);
+    int ret = mux_read(conn->fd, buf, buf_len);
     if (!ret) {
         conn->state = CONN_STATE_CLOSED;
-    } else if (ret < 0 && errno != EAGAIN) {
-        conn->last_errno = errno;
+    } else if (ret < 0 && mux_errno() != EAGAIN) {
+        conn->last_errno = mux_errno();
 
         /* Don't overwrite the state of a connection that is not already
          * connected, not to mess with handler callbacks.
          */
-        if (errno != EINTR && conn->state == CONN_STATE_CONNECTED)
+        if (mux_errno() != EINTR && conn->state == CONN_STATE_CONNECTED)
             conn->state = CONN_STATE_ERROR;
     }
 
@@ -308,9 +309,9 @@ static void connSocketAcceptHandler(aeEventLoop *el, int fd, void *privdata, int
     while(max--) {
         cfd = anetTcpAccept(server.neterr, fd, cip, sizeof(cip), &cport);
         if (cfd == ANET_ERR) {
-            if (anetAcceptFailureNeedsRetry(errno))
+            if (anetAcceptFailureNeedsRetry(mux_errno()))
                 continue;
-            if (errno != EWOULDBLOCK)
+            if (mux_errno() != EWOULDBLOCK)
                 serverLog(LL_WARNING,
                     "Accepting client connection: %s", server.neterr);
             return;
@@ -324,7 +325,7 @@ static int connSocketAddr(connection *conn, char *ip, size_t ip_len, int *port, 
     if (anetFdToString(conn->fd, ip, ip_len, port, remote) == 0)
         return C_OK;
 
-    conn->last_errno = errno;
+    conn->last_errno = mux_errno();
     return C_ERR;
 }
 
@@ -345,7 +346,7 @@ static int connSocketBlockingConnect(connection *conn, const char *addr, int por
     int fd = anetTcpNonBlockConnect(NULL,addr,port);
     if (fd == -1) {
         conn->state = CONN_STATE_ERROR;
-        conn->last_errno = errno;
+        conn->last_errno = mux_errno();
         return C_ERR;
     }
 
