@@ -120,7 +120,6 @@
               mtcp = iperf.mtcp;
               tas = iperf.tas;
               linux = iperf.linux;
-              lyco = iperf.lyco;
               make = iperf.makeIperf;
             };
             h2o = {
