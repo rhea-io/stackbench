@@ -1,165 +1,108 @@
-# Caladan
+# Caladan in Stackbench
 
-Caladan is a system that enables servers in datacenters to
-simultaneously provide low tail latency and high CPU efficiency, by
-rapidly reallocating cores across applications.
+Imported from <https://github.com/shenango/caladan> at
+`bdb4ddebc2198cd95991079ed20e44a5f210d6d3` (Apache-2.0; see `LICENSE`).
+This package uses the native user-level runtime and upstream IAS scheduler with
+Stackbench's shared DPDK 24.11 datapath. Local changes provide Nix/CMake packaging,
+feature guards, shared-DPDK compatibility and TCP correctness fixes.
 
-### Contact
+## Build and consume
 
-For any questions about Caladan, please email <caladan@csail.mit.edu>.
+From the Stackbench repository root (`path:` includes untracked files):
 
-## How to Run Caladan
-
-1) Clone the Caladan repository.
-
-2) Install dependencies.
-
-```
-sudo apt install \
-  make gcc cmake pkg-config \
-  libnl-3-dev libnl-route-3-dev libnuma-dev uuid-dev libssl-dev \
-  libaio-dev libcunit1-dev libclang-dev libncurses-dev meson \
-  python3-pyelftools libarchive-dev
+```sh
+nix build "path:$PWD#stacks.caladan.default" -L --out-link /tmp/caladan-result
+nix develop "path:$PWD#stacks.caladan.default" -c sh stacks/caladan/cmake/verify-installed.sh /tmp/caladan-result
 ```
 
-3) Set up submodules (e.g., DPDK, SPDK, and rdma-core).
+The package installs `bin/iokerneld`, `lib{runtime,net,base}.a`, headers under
+`include/caladan`, the required `lib/caladan/base.ld` linker script, native test
+binaries under `libexec/caladan/tests`, and KSCHED sources under
+`share/caladan/ksched`. CMake consumers use `find_package(Caladan CONFIG REQUIRED)`
+and `target_link_libraries(app PRIVATE Caladan::runtime)`; pkg-config consumers
+use `pkg-config --cflags --libs caladan`. Both propagate NUMA, pthread, CPU flags
+and the linker script. Set `CMAKE_PREFIX_PATH` or `PKG_CONFIG_PATH` to the install.
+C applications do not require the optional upstream C++ runtime bindings.
 
-```
-make submodules
-```
+Requires x86-64 Linux and CPU support for the emitted instructions (including
+FSGSBASE/XSAVEC). UINTR is disabled by default (`uintr = true` enables the optional
+experimental instructions). DirectPath, SPDK/storage and hardware timestamps are
+explicitly excluded. Native DPDK networking is supported; disabling DirectPath
+does not disable the native scheduler or datapath. This build configuration is
+not a reproduction of every configuration or result in the original paper.
 
-4) Build the scheduler (IOKernel), the Caladan runtime, and Ksched, and perform machine setup.
-Before building, optionally set parameters in build/config (e.g., `CONFIG_SPDK=y` to enable
-storage support). To enable debugging, set `CONFIG_DEBUG=y`.
-```
-make clean && make
-pushd ksched
-make clean && make
-popd
-sudo ./scripts/setup_machine.sh
-```
+IAS is required and is the IOKernel default, just as upstream. Nix fetches
+`opcm/pcm` at the upstream `deps/pcm` gitlink
+`5cb70ffdb6ef6bb5e614a916812526a8104e377a`, applies the unchanged upstream
+`build/patches/pcm/0001-PCM-for-Caladan.patch`, and builds only `PCM_STATIC`.
+The IOKernel links that archive, `libstdc++` and `libm`. A standalone CMake build
+must supply the same patched archive with `-DPCM_LIBRARY=/path/to/libpcm.a`.
+Missing PCM fails the build; there is no stub or implicit `simple` fallback.
+The upstream `simple` testing and experimental `numa` policies remain explicit
+CLI choices. Native tests are built, not automatically run by Nix.
 
-5) Install Rust and build the loadgen client-server application.
+## Native application model
 
-```
-curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain=nightly
-```
-```
-cd apps/loadgen
-cargo build --release
-```
+Call `runtime_init(config_path, main_handler, arg)` from the application entry
+point. Within the runtime, create application workers with
+`thread_spawn(worker_handler, arg)` and use native Caladan TCP and synchronization
+APIs. These workers are Caladan user-level threads, not application-owned
+pthreads: leave them unpinned and migratable so the runtime can schedule them
+across its kernel threads. There is no external attach/poll API or fixed policy.
 
-6) Run the loadgen application with a client and server. The client
-sends requests to the server, which performs a specified amount of
-fake work (e.g., computing square roots for 10us), before responding.
+Application worker count is independent of the runtime's configurable CPU
+budget. `runtime_kthreads` sets the maximum kernel-thread count;
+`runtime_guaranteed_kthreads` sets the guaranteed allocation and
+`runtime_spinning_kthreads` controls spinning. Choose these within the upstream
+configuration constraints rather than making all three equal to the number of
+application workers. IAS dynamically allocates cores and manages interference;
+workers may outnumber the currently allocated cores.
 
-On the server:
-```
-sudo ./iokerneld
-./apps/loadgen/target/release/loadgen 192.168.1.3:5000 --config server.config --mode spawner-server
-```
+On an already prepared host, start `iokerneld ias [core_list]` (or omit the policy
+for IAS defaults), then launch the application with its runtime configuration.
+The `noht` option is available for non-SMT hosts. See upstream `sample.config`
+and `tests/test_runtime_threads.c` for configuration and native API usage.
 
-On the client:
-```
-sudo ./iokerneld
-./apps/loadgen/target/release/loadgen 192.168.1.3:5000 --config client.config --mode runtime-client
-```
+## Host preparation (operator-managed)
 
-## Supported Platforms
+Building userspace does not build/load KSCHED or configure a NIC. A live run needs
+matching kernel build sources/configuration, a compatible KSCHED module and
+accessible `/dev/ksched`, suitable hugepages/shared memory, reserved cores, and
+a supported DPDK NIC/driver. IAS/PCM additionally needs compatible performance
+counters and the necessary MSR/PCI access. Check CPU topology, NUMA placement,
+permissions and application IP configuration on an isolated test host first.
 
-This code was originally developed and tested on Ubuntu 18.04 with kernel
-5.2.0 and Ubuntu 20.04 with kernel 5.4.0. Most recently it has been confirmed
-to run on Ubuntu 22.04 (kernel 5.15) and Ubuntu 24.04 (kernel 6.8).
+To build only the module, copy the installed sources out of the read-only store:
 
-### NICs
-
-Caladan performs best using its own mlx5 driver which is compatible with
-ConnectX-4 and newer NVIDIA/Mellanox NICs. However, it can also use DPDK for
-networking in a lower performance configuration. Recently tested and confirmed
-working DPDK pmds include: ixgbe, i40e, ice, bnxt, mana, failsafe, mlx5, and
-tap; mlx4 is not supported. Please contact us if there is another PMD which you
-need help enabling.
-
-To enable Jumbo Frames for higher throughput, first enable them in Linux on the
-relevant interface like so:
-```
-ip link set eth0 mtu 9000
-```
-Then use the (`host_mtu`) option in the config file of each runtime to set the
-MTU to the value you'd like, up to the size of the MTU set for the interface.
-
-#### Directpath
-Directpath allows runtime cores to directly send packets to/receive packets
-from the NIC, enabling higher throughput than when the IOKernel handles all
-packets. Directpath is currently only supported with Mellanox ConnectX-4
-using Mellanox OFED v4.6 or newer. For best performance, NIC firmware
-must include support for User Context Objects (DEVX) and Software Managed
-Steering Tables. For the ConnectX-5, the firmware version must be at least
-16.26.1040. Additionally, directpath requires Linux kernel version 5.0.0 or
-newer.
-
-To enable directpath, add `enable_directpath` to the config file for all
-runtimes that should use directpath, and inform the IOKernel of the NIC's
-PCI address by starting it with the extra arguments `nicpci <pci address>`.
-Each runtime launched with directpath must currently run as root and have a
-unique IP address.
-
-### Storage
-This code has been tested with an Intel Optane SSD 900P Series NVMe device.
-If your device has op latencies that are greater than 10us, consider updating the device_latency_us
-variable (or the known_devices list) in runtime/storage.c.
-
-## More Examples
-
-#### Running a simple block storage server
-Ensure that you have compiled Caladan with storage support by setting the appropriate flag in build/config,
-and that you have built the loadgen client application.
-
-Compile the C++ bindings and the storage server:
-```
-make -C bindings/cc
-make -C apps/storage_service
+```sh
+cp -R /tmp/caladan-result/share/caladan/ksched /tmp/caladan-ksched
+chmod -R u+w /tmp/caladan-ksched
+cd /tmp/caladan-ksched
+make KDIR=/lib/modules/"$(uname -r)"/build
 ```
 
-On the server:
-```
-sudo ./iokerneld
-sudo spdk/scripts/setup.sh
-sudo apps/storage_service/storage_server storage_server.config
+`KDIR` must point to the prepared build tree for the **running kernel**, including
+its generated headers/config and, when required, `Module.symvers`; a generic
+headers-only tree or unrelated nixpkgs kernel is not sufficient. On NixOS obtain
+the matching kernel development/build tree from the host configuration. Module
+API compatibility must be checked against that kernel. No module installation,
+loading, setup script, sysctl modification, or hardware rebinding is performed
+by these instructions or the package.
+
+## Verification limits
+
+`cmake/verify-installed.sh` builds and runs tiny consumers through both installed
+exports, forcing linkage of `runtime_init` and `thread_spawn` without initializing
+the runtime or touching hardware. The hardware-free native runtime/TCP regression
+uses simulated kernel/syscall boundaries and intercepted IP handoff:
+
+```sh
+nix develop "path:$PWD#stacks.caladan.default" -c sh stacks/caladan/tests/unit/run_native.sh /tmp/caladan-result/lib
 ```
 
-On the client:
-```
-sudo ./iokerneld
-sudo apps/loadgen/target/release/loadgen --config=storage_client.config --mode=runtime-client --mpps=0.55 --protocol=reflex --runtime=10 --samples=10 --threads=20 --transport=tcp 192.168.1.3:5000
-```
+Installed upstream runtime tests require a prepared host; build success and
+simulated regression success are not live scheduling or networking tests.
 
-#### Running with interference
-
-Ensure that you have built the loadgen application on client and server.
-
-Compile the C++ bindings and the memory/cache antagonist:
-```
-make -C bindings/cc
-make -C apps/netbench
-```
-
-On the server, run the IOKernel with the interference-aware scheduler (ias),
-the loadgen application, and the cache antagonist:
-```
-sudo ./iokerneld ias
-./apps/loadgen/target/release/loadgen 192.168.1.8:5000 --config victim.config --mode spawner-server
-./apps/netbench/stress antagonist.config 20 10 cacheantagonist:4090880
-```
-
-On the client:
-```
-sudo ./iokerneld
-./apps/loadgen/target/release/loadgen 192.168.1.8:5000 --config client.config --mode runtime-client
-```
-
-You should observe that you can stop and start the antagonist and that the
-loadgen application's latency is not impacted. In contrast, if you use
-Shenango's default scheduler (`sudo ./iokerneld`) on the server, when you run
-the antagonist with the loadgen application, the loadgen application's
-latency degrades.
+No native NIC traffic, IAS hardware-counter operation, throughput, latency or
+live KSCHED behavior has been verified here. Hardware-free regression checks
+cannot establish those properties.

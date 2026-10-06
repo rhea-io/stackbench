@@ -322,6 +322,7 @@ static struct rte_mempool *rx_pktmbuf_pool_create_in_shm(const char *name,
 	unsigned elt_size;
 	struct rte_pktmbuf_pool_private mbp_priv = {0};
 	struct rte_mempool *mp;
+	struct rte_mempool_ops *ops;
 	int ret;
 	size_t pg_size, pg_shift, min_chunk_size, align, len;
 	void *shbuf;
@@ -351,7 +352,12 @@ static struct rte_mempool *rx_pktmbuf_pool_create_in_shm(const char *name,
 	/* check necessary size and map shared memory */
 	pg_size = PGSIZE_2MB;
 	pg_shift = rte_bsf32(pg_size);
-	len = rte_mempool_ops_calc_mem_size(mp, n, pg_shift, &min_chunk_size, &align);
+	/* The wrapper is not exported by shared DPDK 24.11. */
+	ops = rte_mempool_get_ops(mp->ops_index);
+	len = ops->calc_mem_size ?
+		ops->calc_mem_size(mp, n, pg_shift, &min_chunk_size, &align) :
+		rte_mempool_op_calc_mem_size_default(mp, n, pg_shift,
+						   &min_chunk_size, &align);
 	if (len > INGRESS_MBUF_SHM_SIZE) {
 		log_err("rx: shared memory is too small for number of mbufs");
 		goto fail_free_mempool;

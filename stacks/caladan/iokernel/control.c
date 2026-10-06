@@ -28,7 +28,9 @@
 #include <iokernel/control.h>
 #include <iokernel/directpath.h>
 
+#ifndef CALADAN_NO_HW_TIMESTAMP
 #include "hw_timestamp.h"
+#endif
 #include "defs.h"
 #include "sched.h"
 
@@ -266,6 +268,10 @@ static struct proc *control_create_proc(int mem_fd, size_t len,
 		goto fail;
 	memset(&p->runtime_info->congestion, 0, sizeof(p->runtime_info->congestion));
 	if (hdr.request_directpath_queues != DIRECTPATH_REQUEST_NONE) {
+#ifndef DIRECTPATH
+		log_err("control: DirectPath is not supported by this build");
+		goto fail;
+#endif
 		p->has_vfio_directpath = p->has_directpath = true;
 		if (hdr.request_directpath_queues == DIRECTPATH_REQUEST_STRIDED_RMP)
 			p->vfio_directpath_rmp = true;
@@ -313,6 +319,13 @@ static struct proc *control_create_proc(int mem_fd, size_t len,
 		p->has_directpath |= th->directpath_hwq.enabled;
 		p->has_storage |= th->storage_hwq.enabled;
 	}
+
+#ifndef DIRECTPATH
+	if (p->has_directpath) {
+		log_err("control: DirectPath queues are not supported by this build");
+		goto fail;
+	}
+#endif
 
 	if (cfg.azure_arp_mode && !p->has_directpath) {
 		log_err("control: runtimes must use directpath when running on Azure");

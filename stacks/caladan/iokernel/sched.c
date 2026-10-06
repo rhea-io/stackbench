@@ -18,7 +18,9 @@
 #include "defs.h"
 #include "sched.h"
 #include "ksched.h"
+#ifndef CALADAN_NO_HW_TIMESTAMP
 #include "hw_timestamp.h"
+#endif
 
 #define PROC_TIMER_WHEEL_THRESH_US 100
 #define PROC_TIMER_WHEEL_ENABLE_THRESH 200
@@ -380,6 +382,7 @@ static uint32_t hwq_find_head(struct hwq *h, uint32_t cur_tail, uint32_t last_he
 	return i + start_idx;
 }
 
+#ifndef CALADAN_NO_HW_TIMESTAMP
 static uint64_t sched_measure_mlx5_delay(struct hwq *h)
 {
 	uint32_t cur_tail;
@@ -403,17 +406,22 @@ static bool sched_queue_has_hw_timestamp(struct hwq *h)
 	return h->hwq_type == HWQ_MLX5 || h->hwq_type == HWQ_MLX5_QSTEER;
 }
 
+#endif
+
 static void
 sched_measure_hardware_delay(struct thread *th, struct hwq *h,
 			     bool update_pointers, bool *has_work,
 			     bool *standing_queue, uint64_t *delay_cycles)
 {
 	uint32_t cur_tail, cur_head, last_head, last_tail;
+#ifndef CALADAN_NO_HW_TIMESTAMP
 	uint64_t delay;
+#endif
 
 	if (!h->enabled)
 		return;
 
+#ifndef CALADAN_NO_HW_TIMESTAMP
 	/* fast way to measuring queueing in MLX hardware queues */
 	if (sched_queue_has_hw_timestamp(h)) {
 		delay = sched_measure_mlx5_delay(h);
@@ -427,6 +435,8 @@ sched_measure_hardware_delay(struct thread *th, struct hwq *h,
 		*delay_cycles = delay;
 		return;
 	}
+
+#endif
 
 	/*
 	 * slow path - will use hwq_find_head() to scan the queue
@@ -786,8 +796,10 @@ void sched_poll(void)
 
 		STAT_INC(SCHED_RUN, 1);
 
+#ifndef CALADAN_NO_HW_TIMESTAMP
 		/* retrieve current network device tick */
 		hw_timestamp_update();
+#endif
 
 		proc_timer_run(now);
 

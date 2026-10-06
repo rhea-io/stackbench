@@ -40,6 +40,7 @@
         ix = import ./stacks/ix { inherit pkgs libs; };
         mtcp = import ./stacks/mtcp { inherit pkgs libs; };
         tas = import ./stacks/tas { inherit pkgs libs; };
+        caladan = import ./stacks/caladan { inherit pkgs libs; };
 
         # Socket multiplexer (depends on stacks)
         socket-mux = import ./frameworks/socket-mux { inherit pkgs libs ix mtcp tas; };
@@ -73,6 +74,10 @@
             tas = {
               default = tas.default;
               make = tas.makeTAS;
+            };
+            caladan = {
+              default = caladan.default;
+              make = caladan.makeCaladan;
             };
           };
 
@@ -180,7 +185,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas socket-mux masstree redis iperf h2o spdk memtier nginx wrk2 memcached cache-distractor nfv;
+          inherit evalsync libs ix mtcp tas caladan socket-mux masstree redis iperf h2o spdk memtier nginx wrk2 memcached cache-distractor nfv;
         };
 
         devShells.default = pkgs.mkShell {
@@ -196,7 +201,7 @@
             echo "Stackbench monorepo development environment"
             echo ""
             echo "Available packages:"
-            echo "  nix build .#stacks.{ix,mtcp,tas}"
+            echo "  nix build .#stacks.{ix,mtcp,tas,caladan}.default"
             echo "  nix build .#frameworks.{evalsync,socket-mux}"
             echo "  nix build .#deps.dpdk"
             echo "  nix build .#benchmarks.{masstree,redis,iperf,h2o,spdk,memtier,nginx,wrk2,memcached,cache-distractor,nfv}.default"
