@@ -11,6 +11,7 @@ extern "C" {
 
 #include "backend.h"
 
+#include <errno.h>
 #include <poll.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -30,7 +31,8 @@ enum MUX_BACKEND {
     MUX_BACKEND_MTCP,
     MUX_BACKEND_TAS,
     MUX_BACKEND_LYCO,
-    MUX_BACKEND_EPOLL_URING
+    MUX_BACKEND_EPOLL_URING,
+    MUX_BACKEND_CALADAN
 };
 
 struct mux_initializer {
@@ -53,6 +55,14 @@ int mux_listen_postprocess(int sockfd);
 int mux_listen_epoll_postprocess(int listenfd, int epollfd, BACKEND_THREAD_INITIALIZER* initializer);
 int mux_epoll_timeout(int timeout);
 int mux_sync(void);
+
+/* Caladan errors follow the logical worker, not libc's kthread-local errno.
+ * Read after a failed mux operation, before another mux operation fails. */
+#if defined(USE_CALADAN)
+int mux_errno(void);
+#else
+static inline int mux_errno(void) { return errno; }
+#endif
 
 /* ============================================================
  * Socket operations
@@ -81,7 +91,7 @@ int mux_setport_affinity(int cpu, int port);
 /* ============================================================
  * Notification-based API (reactor pattern)
  *
- * Backends: linux, lyco, ix, mtcp, tas
+ * Backends: linux, lyco, ix, mtcp, tas, caladan
  * ============================================================ */
 
 int mux_epoll_create(int size);

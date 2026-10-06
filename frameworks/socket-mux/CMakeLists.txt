@@ -9,13 +9,15 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set(BACKEND "mtcp" CACHE STRING "applied stack backend, currently supports mtcp, ix, tas, linux, lyco")
+set(BACKEND "mtcp" CACHE STRING "applied stack backend, currently supports mtcp, ix, tas, linux, lyco, epoll_uring, caladan")
 set(SANITIZER "" CACHE STRING "enable sanitizer (address, thread, or empty for none)")
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
 option(TRACEPOINT "compile lttng tracepoint" OFF)
 option(PROFILING "whether compile binary for profiling" OFF)
 
-if (BACKEND STREQUAL "mtcp")
+if (BACKEND STREQUAL "caladan")
+    find_package(Caladan CONFIG REQUIRED)
+elseif (BACKEND STREQUAL "mtcp")
     find_package(MTCP REQUIRED)
 elseif (BACKEND STREQUAL "ix")
     find_package(IX REQUIRED)

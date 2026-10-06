@@ -1,4 +1,6 @@
-#if defined (USE_IX)
+#if defined (USE_CALADAN)
+#include "caladan.h"
+#elif defined (USE_IX)
 #include "ix.h"
 #elif defined (USE_MTCP)
 #include "mtcp.h"

@@ -1,4 +1,4 @@
-{ pkgs, libs, ix, mtcp, tas }:
+{ pkgs, libs, ix, mtcp, tas, caladan }:
 
 let
   makeSocketMuxLib =
@@ -24,7 +24,9 @@ let
       };
 
       backendLibs =
-        if backend == "ix" then
+        if backend == "caladan" then
+          caladan.makeCaladan { inherit profiling sanitizer build_type compiler; }
+        else if backend == "ix" then
           ix.makeIX { inherit profiling tracepoint sanitizer build_type compiler; }
         else if backend == "mtcp" then
           mtcp.makeMTCP { inherit profiling tracepoint sanitizer build_type compiler; }
@@ -57,7 +59,7 @@ let
       propagatedBuildInputs = [
         pkgs.lttng-ust
         backendLibs
-      ] ++ pkgs.lib.optional (backend == "linux" || backend == "lyco" || backend == "epoll_uring") [ custom_dpdk ]
+      ] ++ pkgs.lib.optional (backend == "linux" || backend == "lyco" || backend == "epoll_uring" || backend == "caladan") [ custom_dpdk ]
       ++ pkgs.lib.optional profiling [ pkgs.likwid ]
       ++ pkgs.lib.optional (backend == "epoll_uring") pkgs.liburing;
 
@@ -115,5 +117,6 @@ in
   tas = makeSocketMux { backend = "tas"; };
   linux = makeSocketMux { backend = "linux"; };
   lyco = makeSocketMux { backend = "lyco"; };
+  caladan = makeSocketMux { backend = "caladan"; };
   epoll_uring = makeSocketMux { backend = "epoll_uring"; };
 }

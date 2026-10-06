@@ -43,7 +43,7 @@
         caladan = import ./stacks/caladan { inherit pkgs libs; };
 
         # Socket multiplexer (depends on stacks)
-        socket-mux = import ./frameworks/socket-mux { inherit pkgs libs ix mtcp tas; };
+        socket-mux = import ./frameworks/socket-mux { inherit pkgs libs ix mtcp tas caladan; };
 
         # Benchmarks
         masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux; };
@@ -88,6 +88,7 @@
               ix = socket-mux.ix;
               mtcp = socket-mux.mtcp;
               tas = socket-mux.tas;
+              caladan = socket-mux.caladan;
               linux = socket-mux.linux;
               lyco = socket-mux.lyco;
               make = socket-mux.makeSocketMux;
