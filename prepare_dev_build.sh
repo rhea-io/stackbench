@@ -99,7 +99,6 @@ for db in $COMPILE_DBS; do
     case "$PKG_NAME" in
         masstree) SRC_PATH="$SCRIPT_DIR/benchmarks/masstree" ;;
         socket-mux) SRC_PATH="$SCRIPT_DIR/frameworks/socket-mux" ;;
-        iperf) SRC_PATH="$SCRIPT_DIR/benchmarks/iperf" ;;
         h2o) SRC_PATH="$SCRIPT_DIR/benchmarks/h2o" ;;
         spdk) SRC_PATH="$SCRIPT_DIR/benchmarks/spdk" ;;
         ix) SRC_PATH="$SCRIPT_DIR/stacks/ix" ;;
