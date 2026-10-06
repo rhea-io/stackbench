@@ -76,7 +76,7 @@ int send_fd(int controlfd, int shared_fd)
 	cmptr->cmsg_type = SCM_RIGHTS;
 	*(int *)CMSG_DATA(cmptr) = shared_fd;
 
-	if (sendmsg(controlfd, &msg, 0) != sizeof(iobuf)) {
+	if (sendmsg(controlfd, &msg, MSG_NOSIGNAL) != sizeof(iobuf)) {
 		log_err("failed to send cmsg");
 		return -1;
 	}

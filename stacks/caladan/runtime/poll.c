@@ -67,6 +67,7 @@ unsigned long poll_wait(poll_waiter_t *w)
 		spin_lock_np(&w->lock);
 		t = list_pop(&w->triggered, poll_trigger_t, link);
 		if (t) {
+			t->triggered = false;
 			spin_unlock_np(&w->lock);
 			return t->data;
 		}

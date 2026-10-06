@@ -143,6 +143,9 @@ int runtime_set_initializers(initializer_fn_t global_fn,
 			     initializer_fn_t perthread_fn,
 			     initializer_fn_t late_fn)
 {
+	/* Initializers have one owner and must be installed before startup. */
+	if (base_init_done || global_init_hook || perthread_init_hook || late_init_hook)
+		return -EBUSY;
 	global_init_hook = global_fn;
 	perthread_init_hook = perthread_fn;
 	late_init_hook = late_fn;

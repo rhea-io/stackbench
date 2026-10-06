@@ -254,11 +254,14 @@ void tcp_conn_set_state(tcpconn_t *c, int new_state)
 	if (c->pcb.state < TCP_STATE_ESTABLISHED &&
 	    new_state >= TCP_STATE_ESTABLISHED) {
 		waitq_release(&c->tx_wq, &c->lock);
-		poll_set(&c->poll_src, POLLOUT);
 	}
 
 	tcp_debug_state_change(c, c->pcb.state, new_state);
 	c->pcb.state = new_state;
+	if (tcp_can_write(c))
+		poll_set(&c->poll_src, POLLOUT);
+	else
+		poll_clear(&c->poll_src, POLLOUT);
 	tcp_timer_update(c);
 }
 
@@ -1264,8 +1267,7 @@ static int tcp_write_wait(tcpconn_t *c, size_t *winlen, bool nonblocking,
 	nonblocking |= c->nonblocking;
 
 	/* block until there is an actionable event */
-	while (!c->tx_closed && (c->pcb.state < TCP_STATE_ESTABLISHED ||
-	                         c->tx_exclusive || tcp_is_snd_full(c))) {
+	while (!c->tx_closed && !tcp_can_write(c)) {
 		/* arm window probing if needed */
 		if (!c->zero_wnd && tcp_is_snd_full(c)) {
 			c->zero_wnd = true;
@@ -1298,6 +1300,7 @@ static int tcp_write_wait(tcpconn_t *c, size_t *winlen, bool nonblocking,
 
 	/* drop the lock to allow concurrent RX processing */
 	c->tx_exclusive = true;
+	poll_clear(&c->poll_src, POLLOUT);
 
 	c->acks_delayed_cnt = 0;
 	c->ack_delayed = false;
@@ -1338,7 +1341,9 @@ static void tcp_write_finish(tcpconn_t *c)
 	tcp_timer_update(c);
 	waitq_release_start(&c->tx_wq, &waiters, &c->lock);
 
-	if (tcp_is_snd_full(c))
+	if (tcp_can_write(c))
+		poll_set(&c->poll_src, POLLOUT);
+	else
 		poll_clear(&c->poll_src, POLLOUT);
 
 	spin_unlock_np(&c->lock);
@@ -1396,6 +1401,12 @@ ssize_t tcp_writev2(tcpconn_t *c, const struct iovec *iov, int iovcnt,
 	ssize_t sent = 0, ret;
 	int i;
 
+	if (iovcnt < 0)
+		return -EINVAL;
+	for (i = 0; i < iovcnt && !iov[i].iov_len; i++);
+	if (i == iovcnt)
+		return 0;
+
 	/* block until the data can be sent */
 	ret = tcp_write_wait(c, &winlen, nonblocking, 0);
 	if (ret)
@@ -1407,12 +1418,23 @@ ssize_t tcp_writev2(tcpconn_t *c, const struct iovec *iov, int iovcnt,
 			break;
 		if (!iov->iov_len)
 			continue;
-		ret = tcp_tx_send(c, iov->iov_base, MIN(iov->iov_len, winlen),
-		                  i == iovcnt - 1 && iov->iov_len <= winlen);
+		size_t chunk = MIN(iov->iov_len, winlen);
+		ret = tcp_tx_send(c, iov->iov_base, chunk, false);
 		if (ret <= 0)
 			break;
 		winlen -= ret;
 		sent += ret;
+		/* A short allocation-limited send must not skip to the next iov. */
+		if (ret < chunk)
+			break;
+	}
+
+	/* Flush the accepted prefix even if the window ended mid-vector or
+	 * empty vectors followed it. Reuses tx_pending without allocating. */
+	if (c->tx_pending) {
+		int flush_ret = tcp_tx_send(c, "", 0, true);
+		if (!sent)
+			ret = flush_ret;
 	}
 
 	/* catch up on any pending work */
@@ -1433,6 +1455,7 @@ static void tcp_retransmit(void *arg)
 
 	if (c->pcb.state != TCP_STATE_CLOSED) {
 		c->tx_exclusive = true;
+		poll_clear(&c->poll_src, POLLOUT);
 		spin_unlock_np(&c->lock);
 		tcp_tx_retransmit(c);
 		tcp_write_finish(c);
@@ -1540,6 +1563,7 @@ static int tcp_conn_shutdown_tx(tcpconn_t *c, bool interruptible)
 
 	poll_set(&c->poll_src, POLLHUP);
 	c->tx_closed = true;
+	poll_clear(&c->poll_src, POLLOUT);
 	waitq_release(&c->tx_wq, &c->lock);
 
 	return 0;
@@ -1662,7 +1686,7 @@ void tcp_poll_install_cb(tcpconn_t *c, poll_notif_fn_t setfn,
 	c->poll_src.clear_fn = clearfn;
 	c->poll_src.poller_data = data;
 
-	if (c->pcb.state == TCP_STATE_ESTABLISHED && !tcp_is_snd_full(c))
+	if (tcp_can_write(c))
 		flags |= POLLOUT;
 
 	if (!list_empty(&c->rxq))
