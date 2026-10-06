@@ -21,7 +21,6 @@ jobs:
           - benchmarks.h2o.caladan
           - benchmarks.masstree.caladan
           - benchmarks.memcached.caladan
-          - benchmarks.nginx.caladan
           - benchmarks.redis.caladan
           - benchmarks.masstree.default
           - benchmarks.redis.default
