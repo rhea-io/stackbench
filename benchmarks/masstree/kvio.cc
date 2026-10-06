@@ -29,6 +29,7 @@
 #include <assert.h>
 #include <errno.h>
 #include "kvio.hh"
+#include "caladan_support.hh"
 
 #ifdef SOCKET_MUX_ENABLED
 #include <socket_mux.h>
@@ -114,11 +115,24 @@ int kvflush(kvout* kv) {
         ssize_t cc = write(kv->fd, kv->buf + sent, kv->n - sent);
 #endif
         if (cc <= 0) {
-            if (errno == EWOULDBLOCK) {
+#ifdef SOCKET_MUX_ENABLED
+            int error = mux_errno();
+#else
+            int error = errno;
+#endif
+            if (error == EWOULDBLOCK || error == EAGAIN) {
+#ifdef USE_CALADAN
+                if (masstree_worker_stopping()) return -1;
+                masstree_yield();
+#else
                 usleep(1);
+#endif
                 continue;
             }
-            printf("write error! %d: %s\n", errno, strerror(errno));
+#ifdef USE_CALADAN
+            caladan_guard guard;
+#endif
+            printf("write error! %d: %s\n", error, strerror(error));
             return -1;
         }
         sent += cc;

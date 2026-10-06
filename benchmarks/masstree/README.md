@@ -161,3 +161,60 @@ gets: n 2, total 15244502, average 7622251, min 7612501, max 7632001, stddev 137
 puts/s: n 2, total 1524707, average 762354, min 761423, max 763284, stddev 1316
 gets/s: n 2, total 2523396, average 1261698, min 1259847, max 1263548, stddev 2617
 ```
+
+## Native Caladan (in-memory TCP)
+
+Build from the Stackbench root (the root need not export a named variant):
+
+```sh
+nix build --impure --expr '(builtins.getFlake "path:'"$PWD"'").legacyPackages.x86_64-linux.benchmarks.masstree.make { backend = "caladan"; }'
+./result/bin/mtd --no-log --threads=8 --port=2117 -- --config /path/to/caladan.config
+```
+
+A separately running Caladan IOKernel and its normal host prerequisites are
+required for live traffic. `--no-log` (`-n`) is mandatory because logging defaults
+to enabled. Logging/checkpoint directories, recovery (`--no-run`), checkpoint
+options, tests, `--pin` and `--cores` are rejected, including their negated forms.
+A checkpoint protocol request gets the existing unsupported-command response
+(`[sequence, -1]`) and the connection remains usable; it never takes a native mutex.
+Tracepoint-enabled server builds are rejected at startup.
+
+One explicit bootstrap pthread starts the native runtime. Each configured TCP
+worker is one migratable green task with its original `threadinfo`, logical
+handshake index, query state, and multiplexed connection reactor. Worker count
+is independent of runtime core count; there is no per-connection task or CPU
+pinning. All workers listen on the same port using native `SO_REUSEPORT`.
+`SO_REUSEADDR`, `TCP_NODELAY`, and `SO_LINGER` are not applied or claimed supported.
+
+Main, evalsync/ZeroMQ, and the stop controller remain native. Readiness and
+completion cross that boundary through atomics; SIGINT requests shutdown on a
+native thread. Workers finish their reactor, release connections and mux context,
+and publish completion. The runtime main task stays parked until the native
+controller exits the process. Network errors use task-local `mux_errno()`.
+
+Allocation/libc link wrappers guard only the individual calls, including
+libstdc++ new/delete and glibc fortified entry points. In-memory transactions
+and deferred RCU layer-removal callbacks have separate guards so a preempted
+tree-lock owner cannot strand another
+worker on the same kthread. No guard spans the reactor, mux wait, close, or yield;
+no pthread shim is linked. These wrappers audit the current GCC14/jemalloc build,
+not arbitrary plugins, replacement allocators, or sanitizer instrumentation.
+Diagnostic stdio calls can still block their kthread on a slow output sink.
+
+Hardware-free integration check, from the Stackbench root:
+
+```sh
+nix develop --impure --expr '(builtins.getFlake "path:'"$PWD"'").legacyPackages.x86_64-linux.benchmarks.masstree.make { backend = "caladan"; }' \
+  --command bash benchmarks/masstree/tests/run-native.sh
+```
+
+This executes the real application lifecycle, native scheduler, listener queues,
+and queries with 64 workers on two kthreads, including forced signal-driven
+migration, logical identity, allocation/parser stress, unsupported options,
+checkpoint rejection and shutdown. Injected interrupted waits verify reactor
+continuation and stop-flag rechecking. One synthetic connection exercises actual
+handshake/checkpoint parsing and response flushing, including partial sends and
+a second checkpoint on the same connection. Evalsync, device/IOKernel boundaries,
+and that connection's accept/receive/send calls are mocked; the reactor is real.
+It does **not** validate packet delivery, real TCP active-connection teardown,
+or live-hardware throughput; `/dev/ksched` is not needed for this check.

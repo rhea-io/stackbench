@@ -70,6 +70,11 @@
 #include <deque>
 #include <socket_mux.h>
 #include <evalsync.h>
+#include <atomic>
+#ifdef USE_CALADAN
+#include <map>
+#endif
+#include "caladan_support.hh"
 
 template< class T, class M >
 static inline constexpr ptrdiff_t offset_of( const M T::*member ) {
@@ -134,12 +139,34 @@ kvtimestamp_t initial_timestamp;
 static pthread_cond_t checkpoint_cond;
 static pthread_mutex_t checkpoint_mu;
 
+static void* tcp_threadfunc(void* ti);
+#ifdef USE_CALADAN
+static std::atomic<int> workers_ready{0}, workers_done{0};
+static std::atomic<bool> workers_stopping{false};
+extern "C" int masstree_worker_stopping() { return workers_stopping.load(std::memory_order_acquire); }
+static void caladan_worker(void* arg) {
+    tcp_threadfunc(arg);
+    if (mux_caladan_worker_fini() != 0) _Exit(EXIT_FAILURE);
+    workers_done.fetch_add(1, std::memory_order_release);
+}
+static void caladan_main(void* arg) {
+    threadinfo** workers = static_cast<threadinfo**>(arg);
+    for (int i = 0; i < tcpthreads; ++i)
+        if (masstree_spawn(caladan_worker, workers[i]) != 0) _Exit(EXIT_FAILURE);
+    masstree_runtime_park();
+}
+static void* caladan_bootstrap(void* arg) {
+    mux_caladan_run(caladan_main, arg);
+    perror("mux_caladan_run"); // Native bootstrap pthread: native errno.
+    exit(EXIT_FAILURE);
+}
+#endif
+
 static int initialized_threads = 0;
 static pthread_mutex_t initialization_mutex;
 static pthread_cond_t initialization_cond;
 
 static void prepare_thread(threadinfo *ti);
-static void* tcp_threadfunc(void* ti);
 static void* udp_threadfunc(void* ti);
 
 static void log_init();
@@ -488,17 +515,29 @@ void runtest(const char *testname, int nthreads) {
 
 static inline char* utils_datetime(char* full, size_t len)
 {
+#ifdef USE_CALADAN
+    caladan_guard guard;
+#endif
+    struct tm tm;
     struct tm * timeinfo;
     char buffer[100];
 
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
 
-    timeinfo = gmtime(&ts.tv_sec);
+    timeinfo = gmtime_r(&ts.tv_sec, &tm);
     strftime(buffer, sizeof(buffer), "%FT%T", timeinfo);
     snprintf(full, len, "%s.%09ldZ", buffer, ts.tv_nsec);
 
     return full;
+}
+
+static void network_error(const char* operation) {
+    int error = mux_errno();
+#ifdef USE_CALADAN
+    caladan_guard guard;
+#endif
+    fprintf(stderr, "%s: %s (%d)\n", operation, strerror(error), error);
 }
 
 struct conn {
@@ -526,7 +565,11 @@ struct conn {
     }
 #endif
     ~conn() {
+#ifdef USE_CALADAN
+        if (mux_close(fd)) { network_error("close"); _Exit(EXIT_FAILURE); }
+#else
         mux_close(fd);
+#endif
         free_kvout(kvout);
         delete[] inbuf_;
         for (char* x : oldinbuf_)
@@ -642,7 +685,7 @@ void conn::hard_check(int tryhard) {
         kvflush(kvout);
 
     ssize_t r = mux_recv(fd, inbuf_ + inbufpos_, inbufsz - inbufpos_, 0);
-    if (r == -1 && errno != EAGAIN) {
+    if (r == -1 && mux_errno() != EAGAIN) {
         // printf("read error! %d: %s\n", errno, strerror(errno));
         // fflush(stdout);
     }
@@ -741,8 +784,19 @@ main(int argc, char *argv[])
   Clp_Parser *clp = Clp_NewParser(argc, argv, (int) arraysize(options), options);
   Clp_AddType(clp, clp_val_suffixdouble, Clp_DisallowOptions, clp_parse_suffixdouble, 0);
   int opt;
+#ifdef USE_CALADAN
+  bool mux_initialized = false;
+#endif
   double epoch_interval_ms = 1000;
   while ((opt = Clp_Next(clp)) >= 0) {
+#ifdef USE_CALADAN
+      if (opt == opt_pin || opt == opt_cores || opt == opt_logdir
+          || opt == opt_ckpdir || opt == opt_checkpoint || opt == opt_norun
+          || opt == opt_test || opt == opt_test_name) {
+          fprintf(stderr, "Caladan supports in-memory TCP only: pin/cores, logging paths, recovery, checkpoint and test options are unsupported\n");
+          return EXIT_FAILURE;
+      }
+#endif
       switch (opt) {
       case opt_nolog:
           logging = false;
@@ -833,7 +887,13 @@ main(int argc, char *argv[])
                 remain,
                 argv + argc - remain
             };
-            mux_init(&initializer);
+            if (mux_init(&initializer) < 0) {
+                network_error("mux_init");
+                return EXIT_FAILURE;
+            }
+#ifdef USE_CALADAN
+            mux_initialized = true;
+#endif
             break;
           }
           fprintf(stderr, "Usage: mtd [-np] [--ld dir1[,dir2,...]] [--cd dir1[,dir2,...]]\n");
@@ -844,6 +904,18 @@ main(int argc, char *argv[])
   }
   Clp_DeleteParser(clp);
 
+#ifdef USE_CALADAN
+  if (logging || !mux_initialized || tcpthreads <= 0 || port <= 0 || port > 65535) {
+      fprintf(stderr, "Caladan requires --no-log (or -n), positive --threads, valid --port, and: -- --config FILE\n");
+      return EXIT_FAILURE;
+  }
+#ifdef TRACEPOINT_ENABLED
+  fprintf(stderr, "Caladan tracepoints are not supported (native library TLS)\n");
+  return EXIT_FAILURE;
+#endif
+  ret = pipe(quit_pipe);
+  always_assert(ret == 0);
+#endif
   evalsync_init_env();
 
   if (logdirs.empty())
@@ -937,6 +1009,21 @@ main(int argc, char *argv[])
   threadinfo **tcpti = new threadinfo *[tcpthreads];
   printf("%d tcp threads (port %d)\n", tcpthreads, port);
 
+#ifdef USE_CALADAN
+  // Construct the complete immutable worker list before publishing it.
+  for (i = 0; i < tcpthreads; ++i)
+      tcpti[i] = threadinfo::make(threadinfo::TI_PROCESS, i);
+  sigset_t blocked, previous;
+  sigemptyset(&blocked);
+  sigaddset(&blocked, SIGINT);
+  sigaddset(&blocked, SIGALRM);
+  always_assert(pthread_sigmask(SIG_BLOCK, &blocked, &previous) == 0);
+  pthread_t bootstrap;
+  ret = pthread_create(&bootstrap, NULL, caladan_bootstrap, tcpti);
+  always_assert(ret == 0);
+  always_assert(pthread_sigmask(SIG_SETMASK, &previous, NULL) == 0);
+  while (workers_ready.load(std::memory_order_acquire) < tcpthreads) usleep(1000);
+#else
   pthread_cond_init(&initialization_cond, NULL);
   pthread_mutex_init(&initialization_mutex, NULL);
 
@@ -954,12 +1041,16 @@ main(int argc, char *argv[])
   }
   pthread_mutex_unlock(&initialization_mutex);
 
+#endif
+
   evalsync_ready();
   evalsync_measure_start();
 
   // Create a canceling thread.
+#ifndef USE_CALADAN
   ret = pipe(quit_pipe);
   always_assert(ret == 0);
+#endif
   pthread_t canceling_tid;
   ret = pthread_create(&canceling_tid, NULL, canceling, NULL);
   always_assert(ret == 0);
@@ -972,14 +1063,16 @@ catchint(int)
 {
     go_quit = 1;
     char cmd = 0;
-    char buf[128];
 
+#ifndef USE_CALADAN
+    char buf[128];
     evalsync_measure_end();
     evalsync_stop();
     utils_datetime(buf, sizeof(buf));
     printf("[%s] Caught SIGINT, quitting...\n", buf);
     fflush(stdout);
 
+#endif
     // Does not matter if the write fails (when the pipe is full)
     int r = write(quit_pipe[1], &cmd, sizeof(cmd));
     (void)r;
@@ -1008,6 +1101,11 @@ canceling(void *)
     int r = read(quit_pipe[0], &cmd, sizeof(cmd));
     (void) r;
     assert(r == sizeof(cmd) && cmd == 0);
+#ifdef USE_CALADAN
+    workers_stopping.store(true, std::memory_order_release);
+    evalsync_measure_end();
+    evalsync_stop();
+#endif
     // Cancel wake up checkpointing threads
     pthread_mutex_lock(&checkpoint_mu);
     pthread_cond_signal(&checkpoint_cond);
@@ -1024,6 +1122,9 @@ canceling(void *)
             // always_assert(r == 0);
         }
 
+#ifdef USE_CALADAN
+    while (workers_done.load(std::memory_order_acquire) < tcpthreads) usleep(1000);
+#else
     // join canceled threads
     for (threadinfo *ti = threadinfo::allthreads; ti; ti = ti->next())
         if (ti->purpose() != threadinfo::TI_MAIN) {
@@ -1033,6 +1134,7 @@ canceling(void *)
             int r = pthread_join(ti->pthread(), 0);
             always_assert(r == 0);
         }
+#endif
     tree->stats(stderr);
     exit(0);
 }
@@ -1067,13 +1169,24 @@ int handshake(Json& request, threadinfo& ti) {
 
 // execute command, return result.
 int onego(query<row_type>& q, Json& request, Str request_str, threadinfo& ti) {
+#ifdef USE_CALADAN
+    // In-memory query only: no network/parking calls or native mutexes here.
+    // Protect lock owners as well as waiters when workers outnumber kthreads.
+    caladan_guard transaction;
+#endif
     int command = request[1].as_i();
     if (command == Cmd_Checkpoint) {
+#ifdef USE_CALADAN
+        request[1] = -1; // Existing unsupported-command protocol response.
+        request.resize(2);
+        return 1; // Handled rejection: let the reactor flush the response.
+#else
         // force checkpoint
         pthread_mutex_lock(&checkpoint_mu);
         pthread_cond_broadcast(&checkpoint_cond);
         pthread_mutex_unlock(&checkpoint_mu);
         request.resize(2);
+#endif
     } else if (command == Cmd_Get) {
         q.run_get(tree->table(), request, ti);
     } else if (command == Cmd_Put && request.size() > 3
@@ -1118,11 +1231,18 @@ int onego(query<row_type>& q, Json& request, Str request_str, threadinfo& ti) {
 #if HAVE_SYS_EPOLL_H
 struct tcpfds {
     int epollfd;
+#ifdef USE_CALADAN
+    std::map<int, conn*> connections;
+    ~tcpfds() {
+        // Destructors close TCP connections, which can park: no preempt guard.
+        for (auto& entry : connections) delete entry.second;
+    }
+#endif
 
     tcpfds(int first_fd) {
         epollfd = mux_epoll_create(1024);
         if (epollfd < 0) {
-            perror("epoll_create");
+            network_error("epoll_create");
             exit(EXIT_FAILURE);
         }
         EPOLL_EVENT_TYPE ev;
@@ -1142,6 +1262,7 @@ struct tcpfds {
         struct conn* conn;
         conn = (struct conn *)es[i].data.ptr;
 
+        if (conn == (struct conn*)1) return conn;
         if ((es[i].events & EPOLLERR) == EPOLLERR) {
             if (mux_socket_process_error(conn->fd)) {
                 // printf("got EPOLLERR, remove connection %d\n", conn->fd);
@@ -1154,6 +1275,9 @@ struct tcpfds {
     }
 
     void add(int fd, conn *c) {
+#ifdef USE_CALADAN
+        connections.emplace(fd, c);
+#endif
         EPOLL_EVENT_TYPE ev;
         ev.events = EPOLLIN;
         ev.data.ptr = c;
@@ -1162,10 +1286,16 @@ struct tcpfds {
     }
 
     void remove(int fd) {
+#ifdef USE_CALADAN
+        connections.erase(fd);
+#endif
         int r = mux_epoll_ctl(epollfd, EPOLL_CTL_DEL, fd, NULL);
         // always_assert(r == 0);
         if (r != 0) {
-            printf("mux_epoll_ctl on fd: %d err %d\n", fd, r);
+            network_error("epoll_ctl DEL");
+#ifdef USE_CALADAN
+            _Exit(EXIT_FAILURE);
+#endif
         }
     }
 };
@@ -1253,6 +1383,7 @@ void* tcp_threadfunc(void* x) {
     uint64_t transactions = 0, response = 0;
     struct linger linger_opt = {1, 0};
 
+#ifndef USE_CALADAN
     pthread_mutex_lock(&initialization_mutex);
     while (initialized_threads < ti->index()) {
         pthread_cond_wait(&initialization_cond, &initialization_mutex);
@@ -1260,10 +1391,19 @@ void* tcp_threadfunc(void* x) {
     pthread_mutex_unlock(&initialization_mutex);
 
     ti->pthread() = pthread_self();
+#endif
     prepare_thread(ti);
 
 
-#if defined(USE_IX)
+#if defined(USE_CALADAN)
+    BACKEND_THREAD_INITIALIZER thread_initializer = {static_cast<unsigned>(ti->index())};
+    int init_error = mux_thread_init(&thread_initializer);
+    if (init_error) {
+        caladan_guard guard;
+        fprintf(stderr, "mux_thread_init: %s (%d)\n", strerror(-init_error), -init_error);
+        _Exit(EXIT_FAILURE);
+    }
+#elif defined(USE_IX)
     BACKEND_THREAD_INITIALIZER thread_initializer = {
         ti->index(),
         1024,
@@ -1297,6 +1437,7 @@ void* tcp_threadfunc(void* x) {
 #endif
 
     int listen_fd = mux_socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd < 0) { network_error("socket"); exit(EXIT_FAILURE); }
     listen_addr.sin_family = AF_INET;
     listen_addr.sin_addr.s_addr = INADDR_ANY;
     listen_addr.sin_port = htons(port);
@@ -1306,37 +1447,62 @@ void* tcp_threadfunc(void* x) {
     fprintf(stderr, "[%s] listen to %d \n", buffer, port);
 
     int flags = mux_fcntl(listen_fd, F_GETFL, 0);
+    if (flags < 0) { network_error("fcntl"); exit(EXIT_FAILURE); }
     if ((err = mux_fcntl(listen_fd, F_SETFL, flags | O_NONBLOCK))) {
-        perror("fcntl");
+        network_error("fcntl");
         exit(EXIT_FAILURE);
     }
 
+#ifndef USE_CALADAN
     mux_setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &enable, sizeof(enable));
+#endif
+#ifdef USE_CALADAN
+    if (mux_setsockopt(listen_fd, SOL_SOCKET, SO_REUSEPORT, &enable, sizeof(enable))) {
+        network_error("SO_REUSEPORT"); _Exit(EXIT_FAILURE);
+    }
+#else
     mux_setsockopt(listen_fd, SOL_SOCKET, SO_REUSEPORT, &enable, sizeof(enable));
+#endif
 
     if ((err = mux_bind(listen_fd, (struct sockaddr *) &listen_addr, sizeof(listen_addr)))) {
-        perror("bind");
+        network_error("bind");
         exit(EXIT_FAILURE);
     }
 
     if ((err = mux_listen(listen_fd, 4096))) {
-        perror("listen");
+        network_error("listen");
         exit(EXIT_FAILURE);
     }
 
+#ifdef USE_CALADAN
+    if (mux_listen_postprocess(listen_fd)) { network_error("listen postprocess"); _Exit(EXIT_FAILURE); }
+#else
     mux_listen_postprocess(listen_fd);
+#endif
 
+#ifndef USE_CALADAN
     mux_setsockopt(listen_fd, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable));
+#endif
 
     tcpfds sloop(listen_fd);
 
+#ifdef USE_CALADAN
+    if (mux_listen_epoll_postprocess(listen_fd, sloop.epollfd, &thread_initializer)) {
+        network_error("listen epoll postprocess"); _Exit(EXIT_FAILURE);
+    }
+#else
     mux_listen_epoll_postprocess(listen_fd, sloop.epollfd, &thread_initializer);
+#endif
+#ifdef USE_CALADAN
+    workers_ready.fetch_add(1, std::memory_order_release);
+#else
 
     pthread_mutex_lock(&initialization_mutex);
     initialized_threads++;
     pthread_cond_broadcast(&initialization_cond);
     pthread_mutex_unlock(&initialization_mutex);
 
+#endif
     tcpfds::eventset events;
     std::deque<conn*> ready;
     query<row_type> q;
@@ -1354,6 +1520,11 @@ void* tcp_threadfunc(void* x) {
     while (ti->is_running()) {
 
         int nev = sloop.wait(events);
+        if (nev < 0) {
+            if (mux_errno() == EINTR) continue; // Recheck the worker stop flag.
+            network_error("epoll_wait");
+            exit(EXIT_FAILURE);
+        }
 
 #if defined (TRACEPOINT_ENABLED)
         if (lttng_ust_tracepoint_enabled(masstree, epoll_wait) && (nev != 0)) {
@@ -1420,32 +1591,37 @@ void* tcp_threadfunc(void* x) {
         mux_ring_cq_advance(ring, completed);
 #endif
 
-        while (!ready.empty()) {
+        while (!ready.empty() && ti->is_running()) {
             conn* c = ready.front();
             ready.pop_front();
 
             if (c == (conn *) 1) {
                 // new connections
+                addr_len = sizeof(new_addr);
                 int new_fd = mux_accept(listen_fd, (struct sockaddr*) &new_addr, &addr_len);
 
                 if (new_fd == -1) {
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    if (mux_errno() == EAGAIN || mux_errno() == EWOULDBLOCK) {
                         continue;
                     } else {
-                        perror("accept");
+                        network_error("accept");
                         exit(-1);
                     }
                 }
 
+#ifndef USE_CALADAN
                 mux_setsockopt(new_fd, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable));
                 mux_setsockopt(new_fd, SOL_SOCKET, SO_LINGER, (void *)&linger_opt, sizeof(linger));
+#endif
 
                 int flags = mux_fcntl(new_fd, F_GETFL, 0);
                 if (flags == -1) {
-                    flags = 0;
+                    network_error("fcntl");
+                    exit(EXIT_FAILURE);
                 }
                 if (mux_fcntl(new_fd, F_SETFL, flags | O_NONBLOCK)) {
-                    perror("fcntl");
+                    network_error("fcntl");
+                    exit(EXIT_FAILURE);
                 }
 
 #if defined(USE_EPOLL_URING)
@@ -1471,9 +1647,7 @@ void* tcp_threadfunc(void* x) {
 
                 int ret;
                 if (unlikely(!request)) {
-                    char buffer[128];
-                    utils_datetime(buffer, sizeof(buffer));
-                    printf("[%s] request receive error: (%d, %s), remove connection\n", buffer, errno, strerror(errno));
+                    network_error("request receive");
                     goto closed;
                 }
 
@@ -1505,17 +1679,22 @@ void* tcp_threadfunc(void* x) {
                     lttng_ust_do_tracepoint(masstree, operation, ti->index(), end - start);
                 }
 #endif
+#ifdef USE_CALADAN
+                {
+                    // Deferred layer-removal callbacks also acquire tree locks.
+                    caladan_guard gc;
+                    ti->rcu_stop();
+                }
+#else
                 ti->rcu_stop();
-
+#endif
 
                 msgpack::unparse(*c->kvout, request);
                 request.clear();
                 if (likely(ret >= 0)) {
                     ret = kvflush(c->kvout);
                     if (ret < 0) {
-                        char buffer[128];
-                        utils_datetime(buffer, sizeof(buffer));
-                        printf("[%s] socket write error: (%d, %s), remove connection\n", buffer, errno, strerror(errno));
+                        network_error("socket write");
                         goto closed;
                     }
                     response++;

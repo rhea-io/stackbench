@@ -105,6 +105,7 @@
               ix = masstree.ix;
               mtcp = masstree.mtcp;
               tas = masstree.tas;
+              caladan = masstree.caladan;
               linux = masstree.linux;
               lyco = masstree.lyco;
               make = masstree.makeMasstree;

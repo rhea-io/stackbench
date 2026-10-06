@@ -104,12 +104,12 @@ class threadinfo {
     }
 
     bool is_running() const {
-        return running_;
+        return __atomic_load_n(&running_, __ATOMIC_ACQUIRE);
     }
 
     bool stop() {
-        running_ = false;
-        return running_;
+        __atomic_store_n(&running_, false, __ATOMIC_RELEASE);
+        return false;
     }
 
     static threadinfo* make(int purpose, int index);

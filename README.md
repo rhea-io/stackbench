@@ -68,3 +68,13 @@ The original repositories, including their branch history, are archived at
 | IX            | A unikernel-inspired kernel-bypass network stack   |
 | mTCP          | An exokernel-inspired kernel-bypass network stack  |
 | TAS           | A microkernel-inspired kernel-bypass network stack |
+| Caladan       | Experimental native green-worker TCP backend; see [runtime](stacks/caladan/README.md) and [socket-mux](frameworks/socket-mux/README.md) |
+
+Caladan packages are exposed as `stacks.caladan.default` and
+`frameworks.socket-mux.caladan`. Application workers run as migratable green
+threads under Caladan's native runtime and IAS IOKernel, rather than being pinned
+one per core. A compatible KSCHED module is required for live operation;
+live NIC/TCP and dynamic core-allocation validation remain pending.
+`benchmarks.masstree.caladan` is the first experimental application port, retaining
+one green task per logical TCP worker and its existing multiplexed event loop.
+See [Masstree's Caladan usage and restrictions](benchmarks/masstree/README.md).

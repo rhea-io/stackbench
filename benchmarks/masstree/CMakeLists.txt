@@ -167,3 +167,41 @@ target_link_libraries(mttest PRIVATE
 set_property(TARGET mttest PROPERTY CXX_STANDARD 17)
 
 install(TARGETS mttest mtclient mtd)
+
+# The native C API is propagated by socket_mux; never link Caladan's pthread shim.
+if(TARGET Caladan::runtime)
+    target_sources(mtd PRIVATE caladan_support.c caladan_libc.cc)
+    set_source_files_properties(caladan_support.c PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    # Prevent compiler builtin rewrites; libc fortify redirects are wrapped too.
+    target_compile_options(mtd PRIVATE -fno-builtin)
+    target_compile_options(json PRIVATE -fno-builtin)
+    foreach(symbol malloc calloc realloc free posix_memalign
+            _Znwm _Znam _ZdlPv _ZdaPv _ZdlPvm _ZdaPvm
+            fflush puts fputs fwrite fputc putchar perror
+            strtod strtol strtoll strtoul strtoull
+            printf fprintf sprintf snprintf vsnprintf vsprintf vfprintf vprintf
+            __isoc23_strtol __isoc23_strtoll __isoc23_strtoul __isoc23_strtoull
+            __printf_chk __fprintf_chk __sprintf_chk __snprintf_chk
+            __vfprintf_chk __vsprintf_chk __vsnprintf_chk)
+        target_link_options(mtd PRIVATE "LINKER:--wrap=${symbol}")
+    endforeach()
+endif()
+
+option(MASSTREE_CALADAN_NATIVE_TEST "Replace device/IOKernel and evalsync boundaries for hardware-free tests" OFF)
+if(MASSTREE_CALADAN_NATIVE_TEST)
+    if(NOT TARGET Caladan::runtime)
+        message(FATAL_ERROR "Native test requires the Caladan backend")
+    endif()
+    set(caladan_source "${CMAKE_CURRENT_SOURCE_DIR}/../../stacks/caladan")
+    target_sources(mtd PRIVATE tests/native.cc tests/cede.c
+        "${caladan_source}/tests/unit/native_syscalls.c")
+    set_source_files_properties(tests/cede.c
+        "${caladan_source}/tests/unit/native_syscalls.c" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    target_include_directories(mtd PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    foreach(symbol mem_map_shm_rdonly connect open ioctl syscall_ioctl memfd_create
+            evalsync_init_env evalsync_ready evalsync_measure_start evalsync_measure_end evalsync_stop
+            masstree_spawn mux_epoll_wait mux_errno mux_accept mux_epoll_ctl mux_recv mux_send
+            mux_caladan_worker_fini exit)
+        target_link_options(mtd PRIVATE "LINKER:--wrap=${symbol}")
+    endforeach()
+endif()

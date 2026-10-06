@@ -88,6 +88,7 @@ in
   inherit makeMasstree;
   default = makeMasstree { };
   ix = makeMasstree { backend = "ix"; };
+  caladan = makeMasstree { backend = "caladan"; };
   mtcp = makeMasstree { backend = "mtcp"; };
   tas = makeMasstree { backend = "tas"; };
   linux = makeMasstree { backend = "linux"; };
