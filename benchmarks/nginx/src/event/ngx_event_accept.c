@@ -62,10 +62,10 @@ ngx_event_accept(ngx_event_t *ev)
         if (use_accept4) {
             s = accept4(lc->fd, &sa.sockaddr, &socklen, SOCK_NONBLOCK);
         } else {
-            s = accept(lc->fd, &sa.sockaddr, &socklen);
+            s = mux_accept(lc->fd, &sa.sockaddr, &socklen);
         }
 #else
-        s = accept(lc->fd, &sa.sockaddr, &socklen);
+        s = mux_accept(lc->fd, &sa.sockaddr, &socklen);
 #endif
 
         if (s == (ngx_socket_t) -1) {
@@ -208,7 +208,7 @@ ngx_event_accept(ngx_event_t *ev)
         /* Darwin doesn't inherit TCP_KEEPALIVE from a listening socket */
 
         if (ls->keepidle) {
-            if (setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE,
+            if (mux_setsockopt(s, IPPROTO_TCP, TCP_KEEPALIVE,
                            (const void *) &ls->keepidle, sizeof(int))
                 == -1)
             {

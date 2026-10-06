@@ -193,8 +193,60 @@ static char        *ngx_signal;
 static char **ngx_os_environ;
 
 
+static int ngx_mux_main(int argc, char **argv);
+static sigset_t ngx_mux_sigmask;
+
+
 int ngx_cdecl
-main(int argc, char *const *argv)
+main(int argc, char **argv)
+{
+    int       rc;
+    sigset_t  set;
+
+    if (!(mux_worker_capabilities() & MUX_WORKER_BLOCKING_CALLS)
+        && getenv("EVALSYNC_EXPERIMENT_ID") && getenv("EVALSYNC_CLIENT_ID"))
+    {
+        fprintf(stderr, "nginx: configured evalsync requires blocking-call workers\n");
+        return 1;
+    }
+
+    /* The native master uses sigsuspend: its signals must not be consumed
+     * by the launcher pthread waiting for this entry to return. */
+    if (mux_worker_capabilities() & MUX_WORKER_FORK) {
+        sigemptyset(&set);
+        sigaddset(&set, ngx_signal_value(NGX_RECONFIGURE_SIGNAL));
+        sigaddset(&set, ngx_signal_value(NGX_REOPEN_SIGNAL));
+        sigaddset(&set, ngx_signal_value(NGX_NOACCEPT_SIGNAL));
+        sigaddset(&set, ngx_signal_value(NGX_TERMINATE_SIGNAL));
+        sigaddset(&set, ngx_signal_value(NGX_SHUTDOWN_SIGNAL));
+        sigaddset(&set, ngx_signal_value(NGX_CHANGEBIN_SIGNAL));
+        sigaddset(&set, SIGALRM);
+        sigaddset(&set, SIGINT);
+        sigaddset(&set, SIGIO);
+        sigaddset(&set, SIGCHLD);
+        rc = pthread_sigmask(SIG_BLOCK, &set, &ngx_mux_sigmask);
+        if (rc != 0) {
+            fprintf(stderr, "nginx: signal mask failed: %d\n", rc);
+            return 1;
+        }
+    }
+
+    rc = mux_worker_run(argc, argv, ngx_mux_main);
+
+    if (mux_worker_capabilities() & MUX_WORKER_FORK) {
+        (void) pthread_sigmask(SIG_SETMASK, &ngx_mux_sigmask, NULL);
+    }
+
+    if (rc < 0) {
+        fprintf(stderr, "nginx: mux worker startup failed: %d\n", rc);
+        return 1;
+    }
+    return rc;
+}
+
+
+static int
+ngx_mux_main(int argc, char **argv)
 {
     ngx_buf_t        *b;
     ngx_log_t        *log;
@@ -202,6 +254,12 @@ main(int argc, char *const *argv)
     ngx_cycle_t      *cycle, init_cycle;
     ngx_conf_dump_t  *cd;
     ngx_core_conf_t  *ccf;
+
+    if (mux_worker_capabilities() & MUX_WORKER_FORK) {
+        if (pthread_sigmask(SIG_SETMASK, &ngx_mux_sigmask, NULL) != 0) {
+            return 1;
+        }
+    }
 
     ngx_debug_init();
 
@@ -282,6 +340,13 @@ main(int argc, char *const *argv)
 
     ngx_slab_sizes_init();
 
+    if (!(mux_worker_capabilities() & MUX_WORKER_FORK)
+        && getenv(NGINX_VAR) != NULL)
+    {
+        ngx_log_stderr(0, "mux does not support inherited sockets");
+        return 1;
+    }
+
     if (ngx_add_inherited_sockets(&init_cycle) != NGX_OK) {
         return 1;
     }
@@ -327,6 +392,12 @@ main(int argc, char *const *argv)
     }
 
     if (ngx_signal) {
+        if (!(mux_worker_capabilities() & MUX_WORKER_FORK)
+            && ngx_strcmp(ngx_signal, "reopen") == 0)
+        {
+            ngx_log_stderr(0, "mux does not support the reopen user signal");
+            return 1;
+        }
         return ngx_signal_process(cycle, ngx_signal);
     }
 
@@ -1142,6 +1213,15 @@ ngx_core_module_init_conf(ngx_cycle_t *cycle, void *conf)
 
     ngx_conf_init_value(ccf->daemon, 1);
     ngx_conf_init_value(ccf->master, 1);
+
+    if (!(mux_worker_capabilities() & MUX_WORKER_FORK)
+        && (ccf->daemon || ccf->master || ngx_inherited))
+    {
+        ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
+                      "mux requires daemon off, master_process off, "
+                      "and no inherited sockets");
+        return NGX_CONF_ERROR;
+    }
     ngx_conf_init_msec_value(ccf->timer_resolution, 0);
     ngx_conf_init_msec_value(ccf->shutdown_timeout, 0);
 

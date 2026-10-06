@@ -101,6 +101,17 @@ typedef struct {
 } ngx_epoll_conf_t;
 
 
+static int
+ngx_mux_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
+{
+    /* Foreign handles must reach mux validation, never native epoll. */
+    if (mux_fd_kind(fd) == 0) {
+        return mux_epoll_ctl_native(epfd, op, fd, event);
+    }
+    return mux_epoll_ctl(epfd, op, fd, event);
+}
+
+
 static ngx_int_t ngx_epoll_init(ngx_cycle_t *cycle, ngx_msec_t timer);
 #if (NGX_HAVE_EVENTFD)
 static ngx_int_t ngx_epoll_notify_init(ngx_log_t *log);
@@ -113,9 +124,6 @@ static void ngx_epoll_done(ngx_cycle_t *cycle);
 static ngx_int_t ngx_epoll_add_event(ngx_event_t *ev, ngx_int_t event,
     ngx_uint_t flags);
 static ngx_int_t ngx_epoll_del_event(ngx_event_t *ev, ngx_int_t event,
-    ngx_uint_t flags);
-static ngx_int_t ngx_epoll_add_connection(ngx_connection_t *c);
-static ngx_int_t ngx_epoll_del_connection(ngx_connection_t *c,
     ngx_uint_t flags);
 #if (NGX_HAVE_EVENTFD)
 static ngx_int_t ngx_epoll_notify(ngx_event_handler_pt handler);
@@ -186,8 +194,8 @@ static ngx_event_module_t  ngx_epoll_module_ctx = {
         ngx_epoll_del_event,             /* delete an event */
         ngx_epoll_add_event,             /* enable an event */
         ngx_epoll_del_event,             /* disable an event */
-        ngx_epoll_add_connection,        /* add an connection */
-        ngx_epoll_del_connection,        /* delete an connection */
+        NULL,                            /* level-triggered per-event interest */
+        NULL,                            /* delete per-event interest */
 #if (NGX_HAVE_EVENTFD)
         ngx_epoll_notify,                /* trigger a notify */
 #else
@@ -289,14 +297,14 @@ ngx_epoll_aio_init(ngx_cycle_t *cycle, ngx_epoll_conf_t *epcf)
     ngx_eventfd_conn.read = &ngx_eventfd_event;
     ngx_eventfd_conn.log = cycle->log;
 
-    ee.events = EPOLLIN|EPOLLET;
+    ee.events = EPOLLIN;
     ee.data.ptr = &ngx_eventfd_conn;
 
-    if (epoll_ctl(ep, EPOLL_CTL_ADD, ngx_eventfd, &ee) != -1) {
+    if (ngx_mux_epoll_ctl(ep, EPOLL_CTL_ADD, ngx_eventfd, &ee) != -1) {
         return;
     }
 
-    ngx_log_error(NGX_LOG_EMERG, cycle->log, ngx_errno,
+    ngx_log_error(NGX_LOG_EMERG, cycle->log, mux_errno(),
                   "epoll_ctl(EPOLL_CTL_ADD, eventfd) failed");
 
     if (io_destroy(ngx_aio_ctx) == -1) {
@@ -327,10 +335,10 @@ ngx_epoll_init(ngx_cycle_t *cycle, ngx_msec_t timer)
     epcf = ngx_event_get_conf(cycle->conf_ctx, ngx_epoll_module);
 
     if (ep == -1) {
-        ep = epoll_create(cycle->connection_n / 2);
+        ep = mux_epoll_create(cycle->connection_n / 2);
 
         if (ep == -1) {
-            ngx_log_error(NGX_LOG_EMERG, cycle->log, ngx_errno,
+            ngx_log_error(NGX_LOG_EMERG, cycle->log, mux_errno(),
                           "epoll_create() failed");
             return NGX_ERROR;
         }
@@ -368,13 +376,8 @@ ngx_epoll_init(ngx_cycle_t *cycle, ngx_msec_t timer)
 
     ngx_event_actions = ngx_epoll_module_ctx.actions;
 
-#if (NGX_HAVE_CLEAR_EVENT)
-    ngx_event_flags = NGX_USE_CLEAR_EVENT
-#else
-    ngx_event_flags = NGX_USE_LEVEL_EVENT
-#endif
-                      |NGX_USE_GREEDY_EVENT
-                      |NGX_USE_EPOLL_EVENT;
+    ngx_event_flags = NGX_USE_LEVEL_EVENT | NGX_USE_GREEDY_EVENT
+                      | NGX_USE_EPOLL_EVENT;
 
     return NGX_OK;
 }
@@ -398,6 +401,13 @@ ngx_epoll_notify_init(ngx_log_t *log)
         return NGX_ERROR;
     }
 
+    if (fcntl(notify_fd, F_SETFL, O_NONBLOCK) == -1) {
+        ngx_log_error(NGX_LOG_EMERG, log, ngx_errno,
+                      "eventfd nonblocking setup failed");
+        (void) close(notify_fd);
+        return NGX_ERROR;
+    }
+
     ngx_log_debug1(NGX_LOG_DEBUG_EVENT, log, 0,
                    "notify eventfd: %d", notify_fd);
 
@@ -409,11 +419,11 @@ ngx_epoll_notify_init(ngx_log_t *log)
     notify_conn.read = &notify_event;
     notify_conn.log = log;
 
-    ee.events = EPOLLIN|EPOLLET;
+    ee.events = EPOLLIN;
     ee.data.ptr = &notify_conn;
 
-    if (epoll_ctl(ep, EPOLL_CTL_ADD, notify_fd, &ee) == -1) {
-        ngx_log_error(NGX_LOG_EMERG, log, ngx_errno,
+    if (ngx_mux_epoll_ctl(ep, EPOLL_CTL_ADD, notify_fd, &ee) == -1) {
+        ngx_log_error(NGX_LOG_EMERG, log, mux_errno(),
                       "epoll_ctl(EPOLL_CTL_ADD, eventfd) failed");
 
         if (close(notify_fd) == -1) {
@@ -436,19 +446,23 @@ ngx_epoll_notify_handler(ngx_event_t *ev)
     ngx_err_t             err;
     ngx_event_handler_pt  handler;
 
-    if (++ev->index == NGX_MAX_UINT32_VALUE) {
-        ev->index = 0;
-
+    /* Level-triggered eventfd must be drained on every notification. */
+    for ( ;; ) {
+        int token = mux_worker_critical_enter();
         n = read(notify_fd, &count, sizeof(uint64_t));
+        err = (n == -1) ? ngx_errno : 0;
+        mux_worker_critical_exit(token);
 
-        err = ngx_errno;
-
-        ngx_log_debug3(NGX_LOG_DEBUG_EVENT, ev->log, 0,
-                       "read() eventfd %d: %z count:%uL", notify_fd, n, count);
-
+        if (n == -1 && err == NGX_EINTR) {
+            continue;
+        }
+        if (n == -1 && err == NGX_EAGAIN) {
+            break;
+        }
         if ((size_t) n != sizeof(uint64_t)) {
             ngx_log_error(NGX_LOG_ALERT, ev->log, err,
                           "read() eventfd %d failed", notify_fd);
+            break;
         }
     }
 
@@ -473,10 +487,10 @@ ngx_epoll_test_rdhup(ngx_cycle_t *cycle)
         return;
     }
 
-    ee.events = EPOLLET|EPOLLIN|EPOLLRDHUP;
+    ee.events = EPOLLIN|EPOLLRDHUP;
 
-    if (epoll_ctl(ep, EPOLL_CTL_ADD, s[0], &ee) == -1) {
-        ngx_log_error(NGX_LOG_ALERT, cycle->log, ngx_errno,
+    if (ngx_mux_epoll_ctl(ep, EPOLL_CTL_ADD, s[0], &ee) == -1) {
+        ngx_log_error(NGX_LOG_ALERT, cycle->log, mux_errno(),
                       "epoll_ctl() failed");
         goto failed;
     }
@@ -490,10 +504,10 @@ ngx_epoll_test_rdhup(ngx_cycle_t *cycle)
 
     s[1] = -1;
 
-    events = epoll_wait(ep, &ee, 1, 5000);
+    events = mux_epoll_wait(ep, &ee, 1, 5000);
 
     if (events == -1) {
-        ngx_log_error(NGX_LOG_ALERT, cycle->log, ngx_errno,
+        ngx_log_error(NGX_LOG_ALERT, cycle->log, mux_errno(),
                       "epoll_wait() failed");
         goto failed;
     }
@@ -517,6 +531,8 @@ failed:
                       "close() failed");
     }
 
+    (void) ngx_mux_epoll_ctl(ep, EPOLL_CTL_DEL, s[0], NULL);
+
     if (close(s[0]) == -1) {
         ngx_log_error(NGX_LOG_ALERT, cycle->log, ngx_errno,
                       "close() failed");
@@ -529,8 +545,8 @@ failed:
 static void
 ngx_epoll_done(ngx_cycle_t *cycle)
 {
-    if (close(ep) == -1) {
-        ngx_log_error(NGX_LOG_ALERT, cycle->log, ngx_errno,
+    if (mux_close(ep) == -1) {
+        ngx_log_error(NGX_LOG_ALERT, cycle->log, mux_errno(),
                       "epoll close() failed");
     }
 
@@ -624,8 +640,8 @@ ngx_epoll_add_event(ngx_event_t *ev, ngx_int_t event, ngx_uint_t flags)
                    "epoll add event: fd:%d op:%d ev:%08XD",
                    c->fd, op, ee.events);
 
-    if (epoll_ctl(ep, op, c->fd, &ee) == -1) {
-        ngx_log_error(NGX_LOG_ALERT, ev->log, ngx_errno,
+    if (ngx_mux_epoll_ctl(ep, op, c->fd, &ee) == -1) {
+        ngx_log_error(NGX_LOG_ALERT, ev->log, mux_errno(),
                       "epoll_ctl(%d, %d) failed", op, c->fd);
         return NGX_ERROR;
     }
@@ -685,75 +701,13 @@ ngx_epoll_del_event(ngx_event_t *ev, ngx_int_t event, ngx_uint_t flags)
                    "epoll del event: fd:%d op:%d ev:%08XD",
                    c->fd, op, ee.events);
 
-    if (epoll_ctl(ep, op, c->fd, &ee) == -1) {
-        ngx_log_error(NGX_LOG_ALERT, ev->log, ngx_errno,
+    if (ngx_mux_epoll_ctl(ep, op, c->fd, &ee) == -1) {
+        ngx_log_error(NGX_LOG_ALERT, ev->log, mux_errno(),
                       "epoll_ctl(%d, %d) failed", op, c->fd);
         return NGX_ERROR;
     }
 
     ev->active = 0;
-
-    return NGX_OK;
-}
-
-
-static ngx_int_t
-ngx_epoll_add_connection(ngx_connection_t *c)
-{
-    struct epoll_event  ee;
-
-    ee.events = EPOLLIN|EPOLLOUT|EPOLLET|EPOLLRDHUP;
-    ee.data.ptr = (void *) ((uintptr_t) c | c->read->instance);
-
-    ngx_log_debug2(NGX_LOG_DEBUG_EVENT, c->log, 0,
-                   "epoll add connection: fd:%d ev:%08XD", c->fd, ee.events);
-
-    if (epoll_ctl(ep, EPOLL_CTL_ADD, c->fd, &ee) == -1) {
-        ngx_log_error(NGX_LOG_ALERT, c->log, ngx_errno,
-                      "epoll_ctl(EPOLL_CTL_ADD, %d) failed", c->fd);
-        return NGX_ERROR;
-    }
-
-    c->read->active = 1;
-    c->write->active = 1;
-
-    return NGX_OK;
-}
-
-
-static ngx_int_t
-ngx_epoll_del_connection(ngx_connection_t *c, ngx_uint_t flags)
-{
-    int                 op;
-    struct epoll_event  ee;
-
-    /*
-     * when the file descriptor is closed the epoll automatically deletes
-     * it from its queue so we do not need to delete explicitly the event
-     * before the closing the file descriptor
-     */
-
-    if (flags & NGX_CLOSE_EVENT) {
-        c->read->active = 0;
-        c->write->active = 0;
-        return NGX_OK;
-    }
-
-    ngx_log_debug1(NGX_LOG_DEBUG_EVENT, c->log, 0,
-                   "epoll del connection: fd:%d", c->fd);
-
-    op = EPOLL_CTL_DEL;
-    ee.events = 0;
-    ee.data.ptr = NULL;
-
-    if (epoll_ctl(ep, op, c->fd, &ee) == -1) {
-        ngx_log_error(NGX_LOG_ALERT, c->log, ngx_errno,
-                      "epoll_ctl(%d, %d) failed", op, c->fd);
-        return NGX_ERROR;
-    }
-
-    c->read->active = 0;
-    c->write->active = 0;
 
     return NGX_OK;
 }
@@ -797,9 +751,17 @@ ngx_epoll_process_events(ngx_cycle_t *cycle, ngx_msec_t timer, ngx_uint_t flags)
     ngx_log_debug1(NGX_LOG_DEBUG_EVENT, cycle->log, 0,
                    "epoll timer: %M", timer);
 
-    events = epoll_wait(ep, event_list, (int) nevents, timer);
+    /* ponytail: poll process-signal flags at 100ms on non-forking runtimes;
+     * a native notification fd could replace this bounded idle wakeup. */
+    if (!(mux_worker_capabilities() & MUX_WORKER_FORK)
+        && (timer == NGX_TIMER_INFINITE || timer > 100))
+    {
+        timer = 100;
+    }
 
-    err = (events == -1) ? ngx_errno : 0;
+    events = mux_epoll_wait(ep, event_list, (int) nevents, timer);
+
+    err = (events == -1) ? mux_errno() : 0;
 
     if (flags & NGX_UPDATE_TIME || ngx_event_timer_alarm) {
         ngx_time_update();

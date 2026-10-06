@@ -52,7 +52,7 @@
         h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux; };
         spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux; };
         memtier = import ./benchmarks/memtier_benchmark { inherit pkgs libs evalsync; };
-        nginx = import ./benchmarks/nginx { inherit pkgs evalsync; };
+        nginx = import ./benchmarks/nginx { inherit pkgs libs evalsync socket-mux; };
         wrk2 = import ./benchmarks/wrk2 { inherit pkgs evalsync; };
         memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync socket-mux; };
         cache-distractor = import ./benchmarks/cache-distractor { inherit pkgs; };
@@ -149,6 +149,7 @@
             };
             nginx = {
               default = nginx.default;
+              caladan = nginx.caladan;
               make = nginx.makeNginx;
             };
             wrk2 = {

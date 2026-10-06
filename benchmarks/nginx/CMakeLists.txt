@@ -20,6 +20,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(PCRE2 REQUIRED libpcre2-8)
 find_package(ZLIB REQUIRED)
 find_package(evalsync CONFIG REQUIRED)
+find_package(SocketMux CONFIG REQUIRED)
 
 include(CheckCSourceCompiles)
 
@@ -290,6 +291,7 @@ set(NGX_SOURCES
 )
 
 add_executable(nginx ${NGX_SOURCES})
+socket_mux_configure_workers(nginx)
 
 target_compile_options(nginx PRIVATE ${NGX_CFLAGS} ${PCRE2_CFLAGS_OTHER})
 target_link_options(nginx PRIVATE ${NGX_LDFLAGS} ${PCRE2_LDFLAGS_OTHER})

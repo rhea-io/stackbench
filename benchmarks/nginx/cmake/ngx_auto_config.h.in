@@ -221,7 +221,7 @@
 
 
 #ifndef NGX_HAVE_ACCEPT4
-#define NGX_HAVE_ACCEPT4  1
+#define NGX_HAVE_ACCEPT4  0
 #endif
 
 
@@ -356,7 +356,7 @@
 
 
 #ifndef NGX_HAVE_FIONREAD
-#define NGX_HAVE_FIONREAD  1
+#define NGX_HAVE_FIONREAD  0
 #endif
 
 

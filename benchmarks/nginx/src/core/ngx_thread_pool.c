@@ -423,6 +423,16 @@ ngx_thread_pool_init_conf(ngx_cycle_t *cycle, void *conf)
     ngx_uint_t           i;
     ngx_thread_pool_t  **tpp;
 
+    if (tcf->pools.nelts
+        && (mux_worker_capabilities()
+            & (MUX_WORKER_NATIVE_TLS | MUX_WORKER_BLOCKING_CALLS))
+           != (MUX_WORKER_NATIVE_TLS | MUX_WORKER_BLOCKING_CALLS))
+    {
+        ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,
+                      "mux does not support nginx thread pools");
+        return NGX_CONF_ERROR;
+    }
+
     tpp = tcf->pools.elts;
 
     for (i = 0; i < tcf->pools.nelts; i++) {

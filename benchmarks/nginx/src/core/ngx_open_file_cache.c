@@ -24,10 +24,11 @@
 static void ngx_open_file_cache_cleanup(void *data);
 #if (NGX_HAVE_OPENAT)
 static ngx_fd_t ngx_openat_file_owner(ngx_fd_t at_fd, const u_char *name,
-    ngx_int_t mode, ngx_int_t create, ngx_int_t access, ngx_log_t *log);
+    ngx_int_t mode, ngx_int_t create, ngx_int_t access, ngx_log_t *log,
+    ngx_err_t *error);
 #if (NGX_HAVE_O_PATH)
 static ngx_int_t ngx_file_o_path_info(ngx_fd_t fd, ngx_file_info_t *fi,
-    ngx_log_t *log);
+    ngx_log_t *log, ngx_err_t *error);
 #endif
 #endif
 static ngx_fd_t ngx_open_file_wrapper(ngx_str_t *name,
@@ -490,10 +491,11 @@ failed:
 
 static ngx_fd_t
 ngx_openat_file_owner(ngx_fd_t at_fd, const u_char *name,
-    ngx_int_t mode, ngx_int_t create, ngx_int_t access, ngx_log_t *log)
+    ngx_int_t mode, ngx_int_t create, ngx_int_t access, ngx_log_t *log,
+    ngx_err_t *error)
 {
     ngx_fd_t         fd;
-    ngx_err_t        err;
+    ngx_err_t        err, close_err;
     ngx_file_info_t  fi, atfi;
 
     /*
@@ -508,27 +510,27 @@ ngx_openat_file_owner(ngx_fd_t at_fd, const u_char *name,
      * symlink during openat() or not).
      */
 
-    fd = ngx_openat_file(at_fd, name, mode, create, access);
+    fd = ngx_file_call(*error, ngx_openat_file(at_fd, name, mode, create, access));
 
     if (fd == NGX_INVALID_FILE) {
         return NGX_INVALID_FILE;
     }
 
-    if (ngx_file_at_info(at_fd, name, &atfi, AT_SYMLINK_NOFOLLOW)
+    if (ngx_file_call(*error, ngx_file_at_info(at_fd, name, &atfi, AT_SYMLINK_NOFOLLOW))
         == NGX_FILE_ERROR)
     {
-        err = ngx_errno;
+        err = *error;
         goto failed;
     }
 
 #if (NGX_HAVE_O_PATH)
-    if (ngx_file_o_path_info(fd, &fi, log) == NGX_ERROR) {
-        err = ngx_errno;
+    if (ngx_file_o_path_info(fd, &fi, log, error) == NGX_ERROR) {
+        err = *error;
         goto failed;
     }
 #else
-    if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR) {
-        err = ngx_errno;
+    if (ngx_file_call(*error, ngx_fd_info(fd, &fi)) == NGX_FILE_ERROR) {
+        err = *error;
         goto failed;
     }
 #endif
@@ -542,12 +544,12 @@ ngx_openat_file_owner(ngx_fd_t at_fd, const u_char *name,
 
 failed:
 
-    if (ngx_close_file(fd) == NGX_FILE_ERROR) {
-        ngx_log_error(NGX_LOG_ALERT, log, ngx_errno,
+    if (ngx_file_call(close_err, ngx_close_file(fd)) == NGX_FILE_ERROR) {
+        ngx_log_error(NGX_LOG_ALERT, log, close_err,
                       ngx_close_file_n " \"%s\" failed", name);
     }
 
-    ngx_set_errno(err);
+    *error = err;
 
     return NGX_INVALID_FILE;
 }
@@ -556,7 +558,8 @@ failed:
 #if (NGX_HAVE_O_PATH)
 
 static ngx_int_t
-ngx_file_o_path_info(ngx_fd_t fd, ngx_file_info_t *fi, ngx_log_t *log)
+ngx_file_o_path_info(ngx_fd_t fd, ngx_file_info_t *fi, ngx_log_t *log,
+    ngx_err_t *error)
 {
     static ngx_uint_t  use_fstat = 1;
 
@@ -583,11 +586,11 @@ ngx_file_o_path_info(ngx_fd_t fd, ngx_file_info_t *fi, ngx_log_t *log)
      */
 
     if (use_fstat) {
-        if (ngx_fd_info(fd, fi) != NGX_FILE_ERROR) {
+        if (ngx_file_call(*error, ngx_fd_info(fd, fi)) != NGX_FILE_ERROR) {
             return NGX_OK;
         }
 
-        if (ngx_errno != NGX_EBADF) {
+        if (*error != NGX_EBADF) {
             return NGX_ERROR;
         }
 
@@ -598,7 +601,7 @@ ngx_file_o_path_info(ngx_fd_t fd, ngx_file_info_t *fi, ngx_log_t *log)
         use_fstat = 0;
     }
 
-    if (ngx_file_at_info(fd, "", fi, AT_EMPTY_PATH) != NGX_FILE_ERROR) {
+    if (ngx_file_call(*error, ngx_file_at_info(fd, "", fi, AT_EMPTY_PATH)) != NGX_FILE_ERROR) {
         return NGX_OK;
     }
 
@@ -618,10 +621,9 @@ ngx_open_file_wrapper(ngx_str_t *name, ngx_open_file_info_t *of,
 
 #if !(NGX_HAVE_OPENAT)
 
-    fd = ngx_open_file(name->data, mode, create, access);
+    fd = ngx_file_call(of->err, ngx_open_file(name->data, mode, create, access));
 
     if (fd == NGX_INVALID_FILE) {
-        of->err = ngx_errno;
         of->failed = ngx_open_file_n;
         return NGX_INVALID_FILE;
     }
@@ -633,12 +635,12 @@ ngx_open_file_wrapper(ngx_str_t *name, ngx_open_file_info_t *of,
     u_char           *p, *cp, *end;
     ngx_fd_t          at_fd;
     ngx_str_t         at_name;
+    ngx_err_t         close_err;
 
     if (of->disable_symlinks == NGX_DISABLE_SYMLINKS_OFF) {
-        fd = ngx_open_file(name->data, mode, create, access);
+        fd = ngx_file_call(of->err, ngx_open_file(name->data, mode, create, access));
 
         if (fd == NGX_INVALID_FILE) {
-            of->err = ngx_errno;
             of->failed = ngx_open_file_n;
             return NGX_INVALID_FILE;
         }
@@ -657,13 +659,12 @@ ngx_open_file_wrapper(ngx_str_t *name, ngx_open_file_info_t *of,
 
         *cp = '\0';
 
-        at_fd = ngx_open_file(p, NGX_FILE_SEARCH|NGX_FILE_NONBLOCK,
-                              NGX_FILE_OPEN, 0);
+        at_fd = ngx_file_call(of->err, ngx_open_file(p, NGX_FILE_SEARCH|NGX_FILE_NONBLOCK,
+                              NGX_FILE_OPEN, 0));
 
         *cp = '/';
 
         if (at_fd == NGX_INVALID_FILE) {
-            of->err = ngx_errno;
             of->failed = ngx_open_file_n;
             return NGX_INVALID_FILE;
         }
@@ -673,12 +674,11 @@ ngx_open_file_wrapper(ngx_str_t *name, ngx_open_file_info_t *of,
 
     } else if (*p == '/') {
 
-        at_fd = ngx_open_file("/",
+        at_fd = ngx_file_call(of->err, ngx_open_file("/",
                               NGX_FILE_SEARCH|NGX_FILE_NONBLOCK,
-                              NGX_FILE_OPEN, 0);
+                              NGX_FILE_OPEN, 0));
 
         if (at_fd == NGX_INVALID_FILE) {
-            of->err = ngx_errno;
             of->failed = ngx_openat_file_n;
             return NGX_INVALID_FILE;
         }
@@ -706,24 +706,23 @@ ngx_open_file_wrapper(ngx_str_t *name, ngx_open_file_info_t *of,
         if (of->disable_symlinks == NGX_DISABLE_SYMLINKS_NOTOWNER) {
             fd = ngx_openat_file_owner(at_fd, p,
                                        NGX_FILE_SEARCH|NGX_FILE_NONBLOCK,
-                                       NGX_FILE_OPEN, 0, log);
+                                       NGX_FILE_OPEN, 0, log, &of->err);
 
         } else {
-            fd = ngx_openat_file(at_fd, p,
+            fd = ngx_file_call(of->err, ngx_openat_file(at_fd, p,
                            NGX_FILE_SEARCH|NGX_FILE_NONBLOCK|NGX_FILE_NOFOLLOW,
-                           NGX_FILE_OPEN, 0);
+                           NGX_FILE_OPEN, 0));
         }
 
         *cp = '/';
 
         if (fd == NGX_INVALID_FILE) {
-            of->err = ngx_errno;
             of->failed = ngx_openat_file_n;
             goto failed;
         }
 
-        if (at_fd != NGX_AT_FDCWD && ngx_close_file(at_fd) == NGX_FILE_ERROR) {
-            ngx_log_error(NGX_LOG_ALERT, log, ngx_errno,
+        if (at_fd != NGX_AT_FDCWD && ngx_file_call(close_err, ngx_close_file(at_fd)) == NGX_FILE_ERROR) {
+            ngx_log_error(NGX_LOG_ALERT, log, close_err,
                           ngx_close_file_n " \"%V\" failed", &at_name);
         }
 
@@ -745,30 +744,29 @@ ngx_open_file_wrapper(ngx_str_t *name, ngx_open_file_info_t *of,
          * reopening a directory, we don't depend on it at all.
          */
 
-        fd = ngx_openat_file(at_fd, ".", mode, create, access);
+        fd = ngx_file_call(of->err, ngx_openat_file(at_fd, ".", mode, create, access));
         goto done;
     }
 
     if (of->disable_symlinks == NGX_DISABLE_SYMLINKS_NOTOWNER
         && !(create & (NGX_FILE_CREATE_OR_OPEN|NGX_FILE_TRUNCATE)))
     {
-        fd = ngx_openat_file_owner(at_fd, p, mode, create, access, log);
+        fd = ngx_openat_file_owner(at_fd, p, mode, create, access, log, &of->err);
 
     } else {
-        fd = ngx_openat_file(at_fd, p, mode|NGX_FILE_NOFOLLOW, create, access);
+        fd = ngx_file_call(of->err, ngx_openat_file(at_fd, p, mode|NGX_FILE_NOFOLLOW, create, access));
     }
 
 done:
 
     if (fd == NGX_INVALID_FILE) {
-        of->err = ngx_errno;
         of->failed = ngx_openat_file_n;
     }
 
 failed:
 
-    if (at_fd != NGX_AT_FDCWD && ngx_close_file(at_fd) == NGX_FILE_ERROR) {
-        ngx_log_error(NGX_LOG_ALERT, log, ngx_errno,
+    if (at_fd != NGX_AT_FDCWD && ngx_file_call(close_err, ngx_close_file(at_fd)) == NGX_FILE_ERROR) {
+        ngx_log_error(NGX_LOG_ALERT, log, close_err,
                       ngx_close_file_n " \"%V\" failed", &at_name);
     }
 
@@ -785,10 +783,9 @@ ngx_file_info_wrapper(ngx_str_t *name, ngx_open_file_info_t *of,
 
 #if !(NGX_HAVE_OPENAT)
 
-    rc = ngx_file_info(name->data, fi);
+    rc = ngx_file_call(of->err, ngx_file_info(name->data, fi));
 
     if (rc == NGX_FILE_ERROR) {
-        of->err = ngx_errno;
         of->failed = ngx_file_info_n;
         return NGX_FILE_ERROR;
     }
@@ -797,14 +794,14 @@ ngx_file_info_wrapper(ngx_str_t *name, ngx_open_file_info_t *of,
 
 #else
 
-    ngx_fd_t  fd;
+    ngx_fd_t   fd;
+    ngx_err_t  close_err;
 
     if (of->disable_symlinks == NGX_DISABLE_SYMLINKS_OFF) {
 
-        rc = ngx_file_info(name->data, fi);
+        rc = ngx_file_call(of->err, ngx_file_info(name->data, fi));
 
         if (rc == NGX_FILE_ERROR) {
-            of->err = ngx_errno;
             of->failed = ngx_file_info_n;
             return NGX_FILE_ERROR;
         }
@@ -819,15 +816,14 @@ ngx_file_info_wrapper(ngx_str_t *name, ngx_open_file_info_t *of,
         return NGX_FILE_ERROR;
     }
 
-    rc = ngx_fd_info(fd, fi);
+    rc = ngx_file_call(of->err, ngx_fd_info(fd, fi));
 
     if (rc == NGX_FILE_ERROR) {
-        of->err = ngx_errno;
         of->failed = ngx_fd_info_n;
     }
 
-    if (ngx_close_file(fd) == NGX_FILE_ERROR) {
-        ngx_log_error(NGX_LOG_ALERT, log, ngx_errno,
+    if (ngx_file_call(close_err, ngx_close_file(fd)) == NGX_FILE_ERROR) {
+        ngx_log_error(NGX_LOG_ALERT, log, close_err,
                       ngx_close_file_n " \"%V\" failed", name);
     }
 
@@ -841,6 +837,7 @@ ngx_open_and_stat_file(ngx_str_t *name, ngx_open_file_info_t *of,
     ngx_log_t *log)
 {
     ngx_fd_t         fd;
+    ngx_err_t        close_err;
     ngx_file_info_t  fi;
 
     if (of->fd != NGX_INVALID_FILE) {
@@ -887,12 +884,13 @@ ngx_open_and_stat_file(ngx_str_t *name, ngx_open_file_info_t *of,
         return NGX_ERROR;
     }
 
-    if (ngx_fd_info(fd, &fi) == NGX_FILE_ERROR) {
-        ngx_log_error(NGX_LOG_CRIT, log, ngx_errno,
+    if (ngx_file_call(of->err, ngx_fd_info(fd, &fi)) == NGX_FILE_ERROR) {
+        of->failed = ngx_fd_info_n;
+        ngx_log_error(NGX_LOG_CRIT, log, of->err,
                       ngx_fd_info_n " \"%V\" failed", name);
 
-        if (ngx_close_file(fd) == NGX_FILE_ERROR) {
-            ngx_log_error(NGX_LOG_ALERT, log, ngx_errno,
+        if (ngx_file_call(close_err, ngx_close_file(fd)) == NGX_FILE_ERROR) {
+            ngx_log_error(NGX_LOG_ALERT, log, close_err,
                           ngx_close_file_n " \"%V\" failed", name);
         }
 
@@ -902,8 +900,8 @@ ngx_open_and_stat_file(ngx_str_t *name, ngx_open_file_info_t *of,
     }
 
     if (ngx_is_dir(&fi)) {
-        if (ngx_close_file(fd) == NGX_FILE_ERROR) {
-            ngx_log_error(NGX_LOG_ALERT, log, ngx_errno,
+        if (ngx_file_call(close_err, ngx_close_file(fd)) == NGX_FILE_ERROR) {
+            ngx_log_error(NGX_LOG_ALERT, log, close_err,
                           ngx_close_file_n " \"%V\" failed", name);
         }
 
@@ -913,15 +911,15 @@ ngx_open_and_stat_file(ngx_str_t *name, ngx_open_file_info_t *of,
         of->fd = fd;
 
         if (of->read_ahead && ngx_file_size(&fi) > NGX_MIN_READ_AHEAD) {
-            if (ngx_read_ahead(fd, of->read_ahead) == NGX_ERROR) {
-                ngx_log_error(NGX_LOG_ALERT, log, ngx_errno,
+            if (ngx_file_call(close_err, ngx_read_ahead(fd, of->read_ahead)) == NGX_ERROR) {
+                ngx_log_error(NGX_LOG_ALERT, log, close_err,
                               ngx_read_ahead_n " \"%V\" failed", name);
             }
         }
 
         if (of->directio <= ngx_file_size(&fi)) {
-            if (ngx_directio_on(fd) == NGX_FILE_ERROR) {
-                ngx_log_error(NGX_LOG_ALERT, log, ngx_errno,
+            if (ngx_file_call(close_err, ngx_directio_on(fd)) == NGX_FILE_ERROR) {
+                ngx_log_error(NGX_LOG_ALERT, log, close_err,
                               ngx_directio_on_n " \"%V\" failed", name);
 
             } else {

@@ -10,6 +10,8 @@
 
 
 #include <ngx_config.h>
+#include <socket_mux.h>
+#include <socket_mux_worker.h>
 
 
 #define NGX_WRITE_SHUTDOWN SHUT_WR
@@ -18,27 +20,15 @@
 
 typedef int  ngx_socket_t;
 
-#define ngx_socket          socket
+#define ngx_socket          mux_socket
 #define ngx_socket_n        "socket()"
 
-
-#if (NGX_HAVE_FIONBIO)
 
 int ngx_nonblocking(ngx_socket_t s);
 int ngx_blocking(ngx_socket_t s);
 
-#define ngx_nonblocking_n   "ioctl(FIONBIO)"
-#define ngx_blocking_n      "ioctl(!FIONBIO)"
-
-#else
-
-#define ngx_nonblocking(s)  fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK)
 #define ngx_nonblocking_n   "fcntl(O_NONBLOCK)"
-
-#define ngx_blocking(s)     fcntl(s, F_SETFL, fcntl(s, F_GETFL) & ~O_NONBLOCK)
 #define ngx_blocking_n      "fcntl(!O_NONBLOCK)"
-
-#endif
 
 #if (NGX_HAVE_FIONREAD)
 
@@ -63,10 +53,10 @@ int ngx_tcp_push(ngx_socket_t s);
 #endif
 
 
-#define ngx_shutdown_socket    shutdown
+#define ngx_shutdown_socket    mux_shutdown
 #define ngx_shutdown_socket_n  "shutdown()"
 
-#define ngx_close_socket    close
+#define ngx_close_socket    mux_close
 #define ngx_close_socket_n  "close() socket"
 
 

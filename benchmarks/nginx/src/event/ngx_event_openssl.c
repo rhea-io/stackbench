@@ -4896,7 +4896,7 @@ ngx_ssl_session_ticket_keys(ngx_conf_t *cf, ngx_ssl_t *ssl, ngx_array_t *paths)
         n = ngx_read_file(&file, buf, size, 0);
 
         if (n == NGX_ERROR) {
-            ngx_conf_log_error(NGX_LOG_CRIT, cf, ngx_errno,
+            ngx_conf_log_error(NGX_LOG_CRIT, cf, 0,
                                ngx_read_file_n " \"%V\" failed", &file.name);
             goto failed;
         }

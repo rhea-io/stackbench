@@ -47,6 +47,10 @@ ngx_os_specific_init(ngx_log_t *log)
                        sizeof(ngx_linux_kern_osrelease));
 
     ngx_os_io = ngx_linux_io;
+    if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS)) {
+        ngx_os_io.send_chain = ngx_writev_chain;
+        ngx_os_io.flags &= ~NGX_IO_SENDFILE;
+    }
 
     return NGX_OK;
 }

@@ -84,7 +84,7 @@ ngx_event_recvmsg(ngx_event_t *ev)
         }
 #endif
 
-        n = recvmsg(lc->fd, &msg, 0);
+        n = mux_recvmsg(lc->fd, &msg, 0);
 
         if (n == -1) {
             err = ngx_socket_errno;

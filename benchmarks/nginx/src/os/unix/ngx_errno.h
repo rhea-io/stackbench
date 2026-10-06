@@ -11,6 +11,7 @@
 
 #include <ngx_config.h>
 #include <ngx_core.h>
+#include <socket_mux_worker.h>
 
 
 typedef int               ngx_err_t;
@@ -68,9 +69,22 @@ typedef int               ngx_err_t;
 
 
 #define ngx_errno                  errno
-#define ngx_socket_errno           errno
+#define ngx_socket_errno           mux_errno()
 #define ngx_set_errno(err)         errno = err
 #define ngx_set_socket_errno(err)  errno = err
+
+
+/* Short synchronous local-file calls only. Snapshot native errno before
+ * migration resumes; callers (including log writers) run outside the guard.
+ */
+#define ngx_file_call(err, call)                                          \
+    __extension__ ({                                                     \
+        int ngx_file_token = mux_worker_critical_enter();                 \
+        __typeof__(call) ngx_file_result = (call);                        \
+        (err) = (ngx_file_result == -1) ? ngx_errno : 0;                   \
+        mux_worker_critical_exit(ngx_file_token);                         \
+        ngx_file_result;                                                 \
+    })
 
 
 u_char *ngx_strerror(ngx_err_t err, u_char *errstr, size_t size);

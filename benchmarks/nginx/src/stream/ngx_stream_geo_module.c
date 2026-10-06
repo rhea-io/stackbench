@@ -1424,7 +1424,7 @@ ngx_stream_geo_include_binary_base(ngx_conf_t *cf,
     n = ngx_read_file(&file, base, size, 0);
 
     if (n == NGX_ERROR) {
-        ngx_conf_log_error(NGX_LOG_CRIT, cf, ngx_errno,
+        ngx_conf_log_error(NGX_LOG_CRIT, cf, 0,
                            ngx_read_file_n " \"%s\" failed", name->data);
         goto failed;
     }

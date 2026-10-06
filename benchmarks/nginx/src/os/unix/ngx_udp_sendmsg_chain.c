@@ -396,10 +396,10 @@ ngx_sendmsg(ngx_connection_t *c, struct msghdr *msg, int flags)
 
 eintr:
 
-    n = sendmsg(c->fd, msg, flags);
+    n = mux_sendmsg(c->fd, msg, flags);
 
     if (n == -1) {
-        err = ngx_errno;
+        err = mux_errno();
 
         switch (err) {
         case NGX_EAGAIN:

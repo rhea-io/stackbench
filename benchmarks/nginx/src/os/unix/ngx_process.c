@@ -288,6 +288,13 @@ ngx_init_signals(ngx_log_t *log)
     struct sigaction   sa;
 
     for (sig = signals; sig->signo != 0; sig++) {
+        /* Non-forking execution runtimes may own the user signals. */
+        if (!(mux_worker_capabilities() & MUX_WORKER_FORK)
+            && (sig->signo == SIGUSR1 || sig->signo == SIGUSR2))
+        {
+            continue;
+        }
+
         ngx_memzero(&sa, sizeof(struct sigaction));
 
         if (sig->handler) {

@@ -356,7 +356,7 @@ ngx_http_quic_host_key(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
     n = ngx_read_file(&file, buf, size, 0);
 
     if (n == NGX_ERROR) {
-        ngx_conf_log_error(NGX_LOG_CRIT, cf, ngx_errno,
+        ngx_conf_log_error(NGX_LOG_CRIT, cf, 0,
                            ngx_read_file_n " \"%V\" failed", &file.name);
         goto failed;
     }

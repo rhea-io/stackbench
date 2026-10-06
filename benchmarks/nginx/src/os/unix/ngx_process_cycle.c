@@ -301,9 +301,24 @@ ngx_single_process_cycle(ngx_cycle_t *cycle)
     for ( ;; ) {
         ngx_log_debug0(NGX_LOG_DEBUG_EVENT, cycle->log, 0, "worker cycle");
 
-        ngx_process_events_and_timers(cycle);
+        if (!ngx_exiting || ngx_event_no_timers_left() != NGX_OK) {
+            ngx_process_events_and_timers(cycle);
+        }
 
-        if (ngx_terminate || ngx_quit) {
+        if (ngx_quit) {
+            ngx_quit = 0;
+            if (!ngx_exiting) {
+                ngx_exiting = 1;
+                ngx_set_shutdown_timer(cycle);
+                ngx_close_listening_sockets(cycle);
+                ngx_close_idle_connections(cycle);
+                ngx_event_process_posted(cycle, &ngx_posted_events);
+            }
+        }
+
+        if (ngx_terminate
+            || (ngx_exiting && ngx_event_no_timers_left() == NGX_OK))
+        {
 
             ngx_evalsync_worker_stopping();
 

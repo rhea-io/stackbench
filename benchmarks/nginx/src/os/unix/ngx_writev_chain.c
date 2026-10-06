@@ -186,13 +186,13 @@ ngx_writev(ngx_connection_t *c, ngx_iovec_t *vec)
 
 eintr:
 
-    n = writev(c->fd, vec->iovs, vec->count);
+    n = mux_writev(c->fd, vec->iovs, vec->count);
 
     ngx_log_debug2(NGX_LOG_DEBUG_EVENT, c->log, 0,
                    "writev: %z of %uz", n, vec->size);
 
     if (n == -1) {
-        err = ngx_errno;
+        err = mux_errno();
 
         switch (err) {
         case NGX_EAGAIN:

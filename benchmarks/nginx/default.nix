@@ -1,18 +1,29 @@
-{ pkgs, evalsync }:
+{ pkgs, libs, evalsync, socket-mux }:
 
 let
   makeNginx =
     { profiling ? false
     , sanitizer ? null
     , build_type ? "RelWithDebInfo"
+    , backend ? "linux"
+    , compiler ? "gcc"
     , local_dev ? false
     }:
     let
+      socketMuxPkg = socket-mux.makeSocketMux {
+        inherit backend compiler profiling build_type local_dev;
+        sanitizer = if sanitizer == null then "" else sanitizer;
+      };
+      selectedStdenv = libs.selectStdenv {
+        inherit compiler profiling build_type;
+        sanitizer = if sanitizer == null then "" else sanitizer;
+      };
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       sanitizerArgs = if sanitizer != null then "-DUSE_SANITIZER=${sanitizer}" else "";
     in
-    pkgs.stdenv.mkDerivation rec {
-      pname = "nginx";
+    selectedStdenv.mkDerivation rec {
+      pname = "nginx-${backend}";
+      stackbenchBackend = backend;
       version = "1.29.8";
 
       src = pkgs.lib.cleanSource ./.;
@@ -23,13 +34,14 @@ let
       NIX_ENFORCE_NO_NATIVE = 0;
 
       buildInputs = with pkgs; [
+        socketMuxPkg
         evalsync.combined
         pcre2
         zlib
         libxcrypt
       ];
 
-      propagatedBuildInputs = [ evalsync.combined ];
+      propagatedBuildInputs = [ evalsync.combined socketMuxPkg ];
 
       nativeBuildInputs = with pkgs; [
         pkg-config
@@ -73,6 +85,7 @@ in
 {
   inherit makeNginx;
   default = makeNginx { };
+  caladan = makeNginx { backend = "caladan"; };
   debug = makeNginx { build_type = "Debug"; };
   profile = makeNginx { profiling = true; };
 }

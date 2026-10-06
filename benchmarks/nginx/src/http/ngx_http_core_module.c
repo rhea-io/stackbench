@@ -3894,6 +3894,16 @@ ngx_http_core_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_conf_merge_value(conf->tcp_nopush, prev->tcp_nopush, 0);
     ngx_conf_merge_value(conf->tcp_nodelay, prev->tcp_nodelay, 1);
 
+    if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS)
+        && (conf->sendfile || conf->aio != NGX_HTTP_AIO_OFF
+            || conf->tcp_nopush || conf->tcp_nodelay))
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                          "mux requires sendfile off, aio off, "
+                          "tcp_nopush off, tcp_nodelay off");
+        return NGX_CONF_ERROR;
+    }
+
     ngx_conf_merge_msec_value(conf->send_timeout, prev->send_timeout, 60000);
     ngx_conf_merge_size_value(conf->send_lowat, prev->send_lowat, 0);
     ngx_conf_merge_size_value(conf->postpone_output, prev->postpone_output,
@@ -3950,6 +3960,13 @@ ngx_http_core_merge_loc_conf(ngx_conf_t *cf, void *parent, void *child)
 
     ngx_conf_merge_value(conf->reset_timedout_connection,
                               prev->reset_timedout_connection, 0);
+    if (conf->reset_timedout_connection
+        && !(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS))
+    {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                          "mux requires reset_timedout_connection off");
+        return NGX_CONF_ERROR;
+    }
     ngx_conf_merge_value(conf->absolute_redirect,
                               prev->absolute_redirect, 1);
     ngx_conf_merge_value(conf->server_name_in_redirect,

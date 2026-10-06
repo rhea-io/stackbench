@@ -9,42 +9,24 @@
 #include <ngx_core.h>
 
 
-/*
- * ioctl(FIONBIO) sets a non-blocking mode with the single syscall
- * while fcntl(F_SETFL, O_NONBLOCK) needs to learn the current state
- * using fcntl(F_GETFL).
- *
- * ioctl() and fcntl() are syscalls at least in FreeBSD 2.x, Linux 2.2
- * and Solaris 7.
- *
- * ioctl() in Linux 2.4 and 2.6 uses BKL, however, fcntl(F_SETFL) uses it too.
- */
-
-
-#if (NGX_HAVE_FIONBIO)
-
 int
 ngx_nonblocking(ngx_socket_t s)
 {
-    int  nb;
-
-    nb = 1;
-
-    return ioctl(s, FIONBIO, &nb);
+    if (mux_fd_kind(s) == 0) {
+        return fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
+    }
+    return mux_fcntl(s, F_SETFL, O_RDWR | O_NONBLOCK);
 }
 
 
 int
 ngx_blocking(ngx_socket_t s)
 {
-    int  nb;
-
-    nb = 0;
-
-    return ioctl(s, FIONBIO, &nb);
+    if (mux_fd_kind(s) == 0) {
+        return fcntl(s, F_SETFL, fcntl(s, F_GETFL) & ~O_NONBLOCK);
+    }
+    return mux_fcntl(s, F_SETFL, O_RDWR);
 }
-
-#endif
 
 
 #if (NGX_FREEBSD)
@@ -56,7 +38,7 @@ ngx_tcp_nopush(ngx_socket_t s)
 
     tcp_nopush = 1;
 
-    return setsockopt(s, IPPROTO_TCP, TCP_NOPUSH,
+    return mux_setsockopt(s, IPPROTO_TCP, TCP_NOPUSH,
                       (const void *) &tcp_nopush, sizeof(int));
 }
 
@@ -68,7 +50,7 @@ ngx_tcp_push(ngx_socket_t s)
 
     tcp_nopush = 0;
 
-    return setsockopt(s, IPPROTO_TCP, TCP_NOPUSH,
+    return mux_setsockopt(s, IPPROTO_TCP, TCP_NOPUSH,
                       (const void *) &tcp_nopush, sizeof(int));
 }
 
@@ -82,7 +64,7 @@ ngx_tcp_nopush(ngx_socket_t s)
 
     cork = 1;
 
-    return setsockopt(s, IPPROTO_TCP, TCP_CORK,
+    return mux_setsockopt(s, IPPROTO_TCP, TCP_CORK,
                       (const void *) &cork, sizeof(int));
 }
 
@@ -94,7 +76,7 @@ ngx_tcp_push(ngx_socket_t s)
 
     cork = 0;
 
-    return setsockopt(s, IPPROTO_TCP, TCP_CORK,
+    return mux_setsockopt(s, IPPROTO_TCP, TCP_CORK,
                       (const void *) &cork, sizeof(int));
 }
 

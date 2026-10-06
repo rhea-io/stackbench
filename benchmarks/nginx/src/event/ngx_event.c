@@ -921,7 +921,7 @@ ngx_event_process_init(ngx_cycle_t *cycle)
 #if (NGX_HAVE_EPOLLEXCLUSIVE)
 
         if ((ngx_event_flags & NGX_USE_EPOLL_EVENT)
-            && ccf->worker_processes > 1)
+            && ccf->master && ccf->worker_processes > 1)
         {
             ngx_use_exclusive_accept = 1;
 
@@ -968,7 +968,7 @@ ngx_send_lowat(ngx_connection_t *c, size_t lowat)
 
     sndlowat = (int) lowat;
 
-    if (setsockopt(c->fd, SOL_SOCKET, SO_SNDLOWAT,
+    if (mux_setsockopt(c->fd, SOL_SOCKET, SO_SNDLOWAT,
                    (const void *) &sndlowat, sizeof(int))
         == -1)
     {
@@ -1301,13 +1301,13 @@ ngx_event_core_init_conf(ngx_cycle_t *cycle, void *conf)
 
 #if (NGX_HAVE_EPOLL) && !(NGX_TEST_BUILD_EPOLL)
 
-    fd = epoll_create(100);
+    fd = mux_epoll_create(100);
 
     if (fd != -1) {
-        (void) close(fd);
+        (void) mux_close(fd);
         module = &ngx_epoll_module;
 
-    } else if (ngx_errno != NGX_ENOSYS) {
+    } else if (mux_errno() != NGX_ENOSYS) {
         module = &ngx_epoll_module;
     }
 
