@@ -287,6 +287,8 @@ int ix_init_thread(int batch_depth)
     uint64_t gs_base = sys_query_gsbase(index);
 
 #if defined (NO_DUNE)
+    if (!gs_base)
+        return -EINVAL;
     log_is_early_boot = false;
     if (gs_base) {
         syscall(SYS_arch_prctl, ARCH_SET_GS, gs_base);
@@ -344,8 +346,12 @@ int ix_init_thread(int batch_depth)
 }
 
 void ix_fini() {
+    if (!karr)
+        return;
     log_info("finish IX processing.\n");
     ix_loop();
+    /* Submit commands queued by the final event callbacks. */
+    ix_flush();
 }
 
 int ix_init_global(int argc, char *argv[]) {

@@ -431,6 +431,8 @@ int kern_sys_timer_ctl(int timer_id, uint64_t delay)
 
 #if defined (NO_DUNE)
 uint64_t kern_sys_query_gsbase(int core) {
+	if (core < 0 || core >= CFG.num_cpus)
+		return 0;
 	return (uint64_t) percpu_offsets[CFG.cpu[core]];
 }
 #endif

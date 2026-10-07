@@ -67,6 +67,7 @@ int ix_sock_epoll_ctl(struct socket* s, struct epoll* e, int op, struct epoll_ev
             es_activate(es);
         }
     } else if (op == EPOLL_CTL_MOD) {
+        es->data = event->data;
         es->mask = event->events | EPOLLERR;
         if ((s->ep_events & es->mask)) {
             es_activate(es);
