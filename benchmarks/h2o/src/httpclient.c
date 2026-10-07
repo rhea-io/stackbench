@@ -553,7 +553,7 @@ h2o_socket_t *create_udp_socket(h2o_loop_t *loop, uint16_t port)
         perror("failed to bind bind UDP socket");
         exit(EXIT_FAILURE);
     }
-    return h2o_evloop_socket_create(loop, fd, H2O_SOCKET_FLAG_DONT_READ);
+    return h2o_evloop_socket_create(loop, fd, H2O_SOCKET_FLAG_DONT_READ | H2O_SOCKET_FLAG_IS_NATIVE);
 }
 #endif
 
@@ -638,7 +638,7 @@ int main(int argc, char **argv)
             perror("failed to bind bind UDP socket");
             exit(EXIT_FAILURE);
         }
-        h2o_socket_t *sock = h2o_evloop_socket_create(ctx.loop, fd, H2O_SOCKET_FLAG_DONT_READ);
+        h2o_socket_t *sock = h2o_evloop_socket_create(ctx.loop, fd, H2O_SOCKET_FLAG_DONT_READ | H2O_SOCKET_FLAG_IS_NATIVE);
         h2o_quic_init_context(&h3ctx.h3, ctx.loop, sock, &h3ctx.quic, NULL, h2o_httpclient_http3_notify_connection_update,
                               1 /* use_gso */, NULL);
     }
@@ -856,7 +856,7 @@ int main(int argc, char **argv)
 #if H2O_USE_LIBUV
         std_in.sock = h2o_uv__poll_create(ctx.loop, 0, (uv_close_cb)free);
 #else
-        std_in.sock = h2o_evloop_socket_create(ctx.loop, 0, 0);
+        std_in.sock = h2o_evloop_socket_create(ctx.loop, 0, H2O_SOCKET_FLAG_IS_NATIVE);
 #endif
         h2o_socket_read_start(std_in.sock, stdin_on_read);
     }

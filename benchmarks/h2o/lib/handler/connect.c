@@ -877,7 +877,7 @@ static int udp_connect(struct st_connect_generator_t *self, struct st_server_add
 #if H2O_USE_LIBUV
     self->sock = h2o_uv__poll_create(get_loop(self), fd, (uv_close_cb)free);
 #else
-    self->sock = h2o_evloop_socket_create(get_loop(self), fd, H2O_SOCKET_FLAG_DONT_READ);
+    self->sock = h2o_evloop_socket_create(get_loop(self), fd, H2O_SOCKET_FLAG_DONT_READ | H2O_SOCKET_FLAG_IS_NATIVE);
 #endif
     assert(self->sock != NULL);
     self->sock->data = self;
@@ -957,21 +957,12 @@ static int on_req(h2o_handler_t *_handler, h2o_req_t *req)
     char port_str[sizeof(H2O_UINT16_LONGEST_STR)];
     int port_strlen = sprintf(port_str, "%" PRIu16, port);
 
-#if !defined(H2O_USE_SOCKET_MUX_POLL)
     self->getaddr_req.v6 = h2o_hostinfo_getaddr(
         &self->src_req->conn->ctx->receivers.hostinfo_getaddr, host, h2o_iovec_init(port_str, port_strlen), AF_INET6,
         is_tcp ? SOCK_STREAM : SOCK_DGRAM, is_tcp ? IPPROTO_TCP : IPPROTO_UDP, AI_ADDRCONFIG | AI_NUMERICSERV, on_getaddr, self);
     self->getaddr_req.v4 = h2o_hostinfo_getaddr(
         &self->src_req->conn->ctx->receivers.hostinfo_getaddr, host, h2o_iovec_init(port_str, port_strlen), AF_INET,
         is_tcp ? SOCK_STREAM : SOCK_DGRAM, is_tcp ? IPPROTO_TCP : IPPROTO_UDP, AI_ADDRCONFIG | AI_NUMERICSERV, on_getaddr, self);
-#else
-    self->getaddr_req.v6 = h2o_hostinfo_getaddr(
-        NULL, host, h2o_iovec_init(port_str, port_strlen), AF_INET6,
-        is_tcp ? SOCK_STREAM : SOCK_DGRAM, is_tcp ? IPPROTO_TCP : IPPROTO_UDP, AI_ADDRCONFIG | AI_NUMERICSERV, on_getaddr, self);
-    self->getaddr_req.v4 = h2o_hostinfo_getaddr(
-        NULL, host, h2o_iovec_init(port_str, port_strlen), AF_INET,
-        is_tcp ? SOCK_STREAM : SOCK_DGRAM, is_tcp ? IPPROTO_TCP : IPPROTO_UDP, AI_ADDRCONFIG | AI_NUMERICSERV, on_getaddr, self);
-#endif
 
     return 0;
 }

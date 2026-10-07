@@ -26,6 +26,7 @@ struct st_h2o_hostinfo_getaddr_req_t {
     h2o_hostinfo_getaddr_cb _cb;
     void *cbdata;
     h2o_linklist_t _pending;
+    h2o_linklist_t _outstanding;
     union {
         struct {
             char *name;
@@ -44,9 +45,15 @@ static struct {
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     h2o_linklist_t pending; /* anchor of h2o_hostinfo_getaddr_req_t::_pending */
+    h2o_linklist_t outstanding; /* queued and executing requests, protected by mutex */
     size_t num_threads;
     size_t num_threads_idle;
-} queue = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {&queue.pending, &queue.pending}, 0, 0};
+} queue = {PTHREAD_MUTEX_INITIALIZER,
+           PTHREAD_COND_INITIALIZER,
+           {&queue.pending, &queue.pending},
+           {&queue.outstanding, &queue.outstanding},
+           0,
+           0};
 
 size_t h2o_hostinfo_max_threads = 1;
 
@@ -116,7 +123,18 @@ static void lookup_and_respond(h2o_hostinfo_getaddr_req_t *req)
         req->_out.ai = res;
     }
 
-    h2o_multithread_send_message(req->_receiver, &req->_out.message);
+    pthread_mutex_lock(&queue.mutex);
+    h2o_linklist_unlink(&req->_outstanding);
+    if (req->_receiver != NULL && req->_cb != NULL) {
+        /* Serialize the entire send, including the native wakeup, with receiver teardown.
+         * The owner may free req as soon as the message is queued; do not touch it after sending. */
+        h2o_multithread_send_message(req->_receiver, &req->_out.message);
+    } else {
+        if (req->_out.ai != NULL)
+            freeaddrinfo(req->_out.ai);
+        free(req);
+    }
+    pthread_mutex_unlock(&queue.mutex);
 }
 
 static void *lookup_thread_main(void *_unused)
@@ -174,6 +192,7 @@ static void dispatch_hostinfo_getaddr(h2o_hostinfo_getaddr_req_t *req)
     pthread_mutex_lock(&queue.mutex);
 
     h2o_linklist_insert(&queue.pending, &req->_pending);
+    h2o_linklist_insert(&queue.outstanding, &req->_outstanding);
 
     create_lookup_thread_if_necessary();
 
@@ -185,11 +204,13 @@ h2o_hostinfo_getaddr_req_t *h2o_hostinfo_getaddr(h2o_multithread_receiver_t *rec
                                                  int family, int socktype, int protocol, int flags, h2o_hostinfo_getaddr_cb cb,
                                                  void *cbdata)
 {
+    assert(receiver != NULL);
     h2o_hostinfo_getaddr_req_t *req = h2o_mem_alloc(sizeof(*req) + name.len + 1 + serv.len + 1);
     req->_receiver = receiver;
     req->_cb = cb;
     req->cbdata = cbdata;
     req->_pending = (h2o_linklist_t){NULL};
+    req->_outstanding = (h2o_linklist_t){NULL};
     req->_in.name = (char *)req + sizeof(*req);
     memcpy(req->_in.name, name.base, name.len);
     req->_in.name[name.len] = '\0';
@@ -215,6 +236,7 @@ void h2o_hostinfo_getaddr_cancel(h2o_hostinfo_getaddr_req_t *req)
 
     if (h2o_linklist_is_linked(&req->_pending)) {
         h2o_linklist_unlink(&req->_pending);
+        h2o_linklist_unlink(&req->_outstanding);
         should_free = 1;
     } else {
         req->_cb = NULL;
@@ -240,6 +262,41 @@ void h2o_hostinfo_getaddr_receiver(h2o_multithread_receiver_t *receiver, h2o_lin
             freeaddrinfo(req->_out.ai);
         free(req);
     }
+}
+
+void h2o_hostinfo_getaddr_unregister_receiver(h2o_multithread_receiver_t *receiver)
+{
+    assert(receiver->cb == h2o_hostinfo_getaddr_receiver);
+
+    pthread_mutex_lock(&queue.mutex);
+    for (h2o_linklist_t *node = queue.outstanding.next, *next; node != &queue.outstanding; node = next) {
+        h2o_hostinfo_getaddr_req_t *req = H2O_STRUCT_FROM_MEMBER(h2o_hostinfo_getaddr_req_t, _outstanding, node);
+        next = node->next;
+        if (req->_receiver != receiver)
+            continue;
+        req->_receiver = NULL;
+        req->_cb = NULL;
+        if (h2o_linklist_is_linked(&req->_pending)) {
+            h2o_linklist_unlink(&req->_pending);
+            h2o_linklist_unlink(&req->_outstanding);
+            free(req);
+        }
+        /* Executing requests remain tracked and are freed by their resolver, without sending. */
+    }
+    pthread_mutex_unlock(&queue.mutex);
+
+    /* Owner-thread only, outside receiver callbacks: producers are detached, so queued responses
+     * can be discarded without invoking callbacks into disposed context state. The existing
+     * unregister removes the receiver from either the active or inactive list. */
+    while (!h2o_linklist_is_empty(&receiver->_messages)) {
+        h2o_hostinfo_getaddr_req_t *req =
+            H2O_STRUCT_FROM_MEMBER(h2o_hostinfo_getaddr_req_t, _out.message.link, receiver->_messages.next);
+        h2o_linklist_unlink(&req->_out.message.link);
+        if (req->_out.ai != NULL)
+            freeaddrinfo(req->_out.ai);
+        free(req);
+    }
+    h2o_multithread_unregister_receiver(receiver->queue, receiver);
 }
 
 static const char *fetch_aton_digit(const char *p, const char *end, unsigned char *value)

@@ -403,7 +403,7 @@ static void attach_loop(redisAsyncContext *ac, h2o_loop_t *loop)
 #if H2O_USE_LIBUV
     p->socket = h2o_uv__poll_create(loop, c->fd, (uv_close_cb)free);
 #else
-    p->socket = h2o_evloop_socket_create(loop, c->fd, H2O_SOCKET_FLAG_DONT_READ);
+    p->socket = h2o_evloop_socket_create(loop, c->fd, H2O_SOCKET_FLAG_DONT_READ | H2O_SOCKET_FLAG_IS_NATIVE);
 #endif
 
     p->socket->data = p;

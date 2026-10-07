@@ -54,7 +54,7 @@ typedef void (*h2o_hostinfo_getaddr_cb)(h2o_hostinfo_getaddr_req_t *req, const c
 extern size_t h2o_hostinfo_max_threads;
 
 /**
- * dispatches a (possibly) asynchronous hostname lookup
+ * dispatches a (possibly) asynchronous hostname lookup to a non-NULL live receiver
  */
 h2o_hostinfo_getaddr_req_t *h2o_hostinfo_getaddr(h2o_multithread_receiver_t *receiver, h2o_iovec_t name, h2o_iovec_t serv,
                                                  int family, int socktype, int protocol, int flags, h2o_hostinfo_getaddr_cb cb,
@@ -68,6 +68,13 @@ void h2o_hostinfo_getaddr_cancel(h2o_hostinfo_getaddr_req_t *req);
  * function that receives and dispatches the responses
  */
 void h2o_hostinfo_getaddr_receiver(h2o_multithread_receiver_t *receiver, h2o_linklist_t *messages);
+
+/**
+ * Detaches outstanding lookups, discards queued responses without callbacks, and unregisters a DNS-only receiver.
+ * Call on the receiver owner thread, outside receiver callbacks, after stopping new lookups and request cancellation.
+ * Executing resolvers free their own results later; this does not wait for DNS.
+ */
+void h2o_hostinfo_getaddr_unregister_receiver(h2o_multithread_receiver_t *receiver);
 
 /**
  * select one entry at random from the response

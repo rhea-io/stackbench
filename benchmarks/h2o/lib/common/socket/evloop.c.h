@@ -132,13 +132,14 @@ void link_to_statechanged(struct st_h2o_evloop_socket_t *sock)
 }
 
 #if defined(H2O_USE_SOCKET_MUX_POLL)
-#define socket_errno() mux_errno()
+#define socket_errno() evloop_socket_errno(sock)
 #else
 #define socket_errno() errno
 #endif
 
-static const char *on_read_core(int fd, h2o_buffer_t **input, size_t max_bytes)
+static const char *on_read_core(struct st_h2o_evloop_socket_t *sock, h2o_buffer_t **input, size_t max_bytes)
 {
+    int fd = sock->fd;
     ssize_t read_so_far = 0;
 
     while (1) {
@@ -152,7 +153,8 @@ static const char *on_read_core(int fd, h2o_buffer_t **input, size_t max_bytes)
         if (read_size > max_bytes)
             read_size = max_bytes;
 #ifdef H2O_USE_SOCKET_MUX_POLL
-        while ((rret = mux_read(fd, buf.base, read_size)) == -1 && mux_errno() == EINTR)
+        while ((rret = (sock->_flags & H2O_SOCKET_FLAG_IS_NATIVE) ? read(fd, buf.base, read_size)
+                                                               : mux_read(fd, buf.base, read_size)) == -1 && socket_errno() == EINTR)
             ;
 #else
         while ((rret = read(fd, buf.base, read_size)) == -1 && errno == EINTR)
@@ -189,7 +191,8 @@ static size_t write_vecs(struct st_h2o_evloop_socket_t *sock, h2o_iovec_t **bufs
 #ifdef H2O_USE_SOCKET_MUX_POLL
         do {
             msg = (struct msghdr){.msg_iov = (struct iovec *)*bufs, .msg_iovlen = iovcnt};
-        } while ((wret = mux_sendmsg(sock->fd, &msg, sendmsg_flags)) == -1 && mux_errno() == EINTR);
+        } while ((wret = (sock->_flags & H2O_SOCKET_FLAG_IS_NATIVE) ? sendmsg(sock->fd, &msg, sendmsg_flags)
+                                                                  : mux_sendmsg(sock->fd, &msg, sendmsg_flags)) == -1 && socket_errno() == EINTR);
 #else
         do {
             msg = (struct msghdr){.msg_iov = (struct iovec *)*bufs, .msg_iovlen = iovcnt};
@@ -369,7 +372,7 @@ static void read_on_ready(struct st_h2o_evloop_socket_t *sock)
     if ((sock->_flags & H2O_SOCKET_FLAG_DONT_READ) != 0)
         goto Notify;
 
-    if ((err = on_read_core(sock->fd, sock->super.ssl == NULL ? &sock->super.input : &sock->super.ssl->input.encrypted,
+    if ((err = on_read_core(sock, sock->super.ssl == NULL ? &sock->super.input : &sock->super.ssl->input.encrypted,
                             sock->max_read_size)) != NULL)
         goto Notify;
 
@@ -391,7 +394,7 @@ void do_dispose_socket(h2o_socket_t *_sock)
 
     dispose_write_buf(&sock->super);
 
-    sock->_flags = H2O_SOCKET_FLAG_IS_DISPOSED | (sock->_flags & H2O_SOCKET_FLAG__EPOLL_IS_REGISTERED);
+    sock->_flags = H2O_SOCKET_FLAG_IS_DISPOSED | (sock->_flags & (H2O_SOCKET_FLAG__EPOLL_IS_REGISTERED | H2O_SOCKET_FLAG_IS_NATIVE));
 
     /* Give backends chance to do the necessary cleanup, as well as giving them chance to switch to their own disposal method; e.g.,
      * shutdown(SHUT_RDWR) with delays to reclaim all zero copy buffers. */
@@ -401,7 +404,7 @@ void do_dispose_socket(h2o_socket_t *_sock)
     /* immediate close */
     if (sock->fd != -1) {
 #ifdef H2O_USE_SOCKET_MUX_POLL
-        mux_close(sock->fd);
+        evloop_socket_close_fd(sock);
 #else
         close(sock->fd);
 #endif
@@ -635,9 +638,14 @@ int do_export(h2o_socket_t *_sock, h2o_socket_export_t *info)
 {
     struct st_h2o_evloop_socket_t *sock = (void *)_sock;
 
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    /* Exports can be imported or disposed by another worker; local handles cannot migrate. */
+    if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) || (sock->_flags & H2O_SOCKET_FLAG_IS_NATIVE))
+        return -1;
+#endif
     assert((sock->_flags & H2O_SOCKET_FLAG_IS_DISPOSED) == 0);
     evloop_do_on_socket_export(sock);
-    sock->_flags = H2O_SOCKET_FLAG_IS_DISPOSED | (sock->_flags & H2O_SOCKET_FLAG__EPOLL_IS_REGISTERED);
+    sock->_flags = H2O_SOCKET_FLAG_IS_DISPOSED | (sock->_flags & (H2O_SOCKET_FLAG__EPOLL_IS_REGISTERED | H2O_SOCKET_FLAG_IS_NATIVE));
 
     info->fd = sock->fd;
     sock->fd = -1;
@@ -661,7 +669,7 @@ socklen_t get_sockname_uncached(h2o_socket_t *_sock, struct sockaddr *sa)
     struct st_h2o_evloop_socket_t *sock = (void *)_sock;
     socklen_t len = sizeof(struct sockaddr_storage);
 #ifdef H2O_USE_SOCKET_MUX_POLL
-    if (mux_getsockname(sock->fd, sa, &len) != 0)
+    if (((sock->_flags & H2O_SOCKET_FLAG_IS_NATIVE) ? getsockname(sock->fd, sa, &len) : mux_getsockname(sock->fd, sa, &len)) != 0)
 #else
     if (getsockname(sock->fd, sa, &len) != 0)
 #endif
@@ -674,7 +682,7 @@ socklen_t get_peername_uncached(h2o_socket_t *_sock, struct sockaddr *sa)
     struct st_h2o_evloop_socket_t *sock = (void *)_sock;
     socklen_t len = sizeof(struct sockaddr_storage);
 #ifdef H2O_USE_SOCKET_MUX_POLL
-    if (mux_getpeername(sock->fd, sa, &len) != 0)
+    if (((sock->_flags & H2O_SOCKET_FLAG_IS_NATIVE) ? getpeername(sock->fd, sa, &len) : mux_getpeername(sock->fd, sa, &len)) != 0)
 #else
     if (getpeername(sock->fd, sa, &len) != 0)
 #endif
@@ -721,6 +729,14 @@ static void set_nodelay_if_likely_tcp(int fd, struct sockaddr *sa)
 
 h2o_socket_t *h2o_evloop_socket_create(h2o_evloop_t *loop, int fd, int flags)
 {
+    if (flags & H2O_SOCKET_FLAG_IS_NATIVE) {
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+        if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS))
+            h2o_fatal("native descriptor wrappers require native socket worker capability");
+#endif
+        fcntl(fd, F_SETFL, O_NONBLOCK);
+        return &create_socket(loop, fd, flags)->super;
+    }
     /* It is the reponsibility of the event loop to modify the properties of a socket for its use (e.g., set O_NONBLOCK). */
 #ifdef H2O_USE_SOCKET_MUX_POLL
     mux_fcntl(fd, F_SETFL, O_NONBLOCK);
@@ -858,6 +874,9 @@ h2o_evloop_t *create_evloop(size_t sz)
 
     memset(loop, 0, sz);
     loop->_statechanged.tail_ref = &loop->_statechanged.head;
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    h2o_linklist_init_anchor(&loop->_multithread_queues);
+#endif
     update_now(loop);
     /* 3 levels * 32-slots => 1 second goes into 2nd, becomes O(N) above approx. 31 seconds */
     loop->_timeouts = h2o_timerwheel_create(3, loop->_now_millisec);
@@ -1004,7 +1023,10 @@ int h2o_evloop_run(h2o_evloop_t *loop, int32_t max_wait)
     if (evloop_do_proceed(loop, max_wait) != 0)
         return -1;
 
-    /* run the pending callbacks */
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    h2o_multithread_run_pending(loop);
+#endif
+    /* Run pending callbacks, including queue-generated work, before the next disposal pass. */
     run_pending(loop);
 
     /* run the expired timers at the same time invoking pending callbacks for every timer callback. This is an locality

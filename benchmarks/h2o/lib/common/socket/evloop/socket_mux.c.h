@@ -38,7 +38,22 @@ struct st_h2o_evloop_epoll_t {
 
 static int socket_epoll_ctl(int ep, int op, int fd, EPOLL_EVENT_TYPE *event)
 {
-    return mux_fd_kind(fd) == 0 ? mux_epoll_ctl_native(ep, op, fd, event) : mux_epoll_ctl(ep, op, fd, event);
+    /* Native workers use the native event loop for both network and control descriptors. */
+    return (mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) ? epoll_ctl(ep, op, fd, event)
+                                                               : mux_epoll_ctl(ep, op, fd, event);
+}
+
+static int evloop_socket_errno(struct st_h2o_evloop_socket_t *sock)
+{
+    return (sock->_flags & H2O_SOCKET_FLAG_IS_NATIVE) ? errno : mux_errno();
+}
+
+static void evloop_socket_close_fd(struct st_h2o_evloop_socket_t *sock)
+{
+    if (sock->_flags & H2O_SOCKET_FLAG_IS_NATIVE)
+        close(sock->fd);
+    else
+        mux_close(sock->fd);
 }
 
 static int change_epoll_mode(struct st_h2o_evloop_socket_t *sock, uint32_t events)
@@ -150,7 +165,7 @@ static int update_status(struct st_h2o_evloop_epoll_t *loop)
                 if (sock->fd != -1) {
                     if (!delete_from_epoll_on_close(sock))
                         h2o_error_printf("update_status: epoll(DEL) returned error %d (fd=%d)\n", mux_errno(), sock->fd);
-                    mux_close(sock->fd);
+                    evloop_socket_close_fd(sock);
                 }
                 free(sock);
             }
@@ -204,7 +219,11 @@ int evloop_do_proceed(h2o_evloop_t *_loop, int32_t max_wait)
 
     /* poll */
     max_wait = adjust_max_wait(&loop->super, max_wait);
-    nevents = mux_epoll_wait(loop->ep, events, sizeof(events) / sizeof(events[0]), max_wait);
+    if (mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS)
+        nevents = epoll_wait(loop->ep, events, sizeof(events) / sizeof(events[0]), max_wait);
+    else
+        nevents = mux_epoll_wait(loop->ep, events, sizeof(events) / sizeof(events[0]),
+                                (mux_worker_capabilities() & MUX_WORKER_BUSY_POLL) ? 0 : max_wait);
     update_now(&loop->super);
     if (nevents == -1)
         return -1;
@@ -317,14 +336,18 @@ static void evloop_do_on_socket_export(struct st_h2o_evloop_socket_t *sock)
 static void evloop_do_dispose(h2o_evloop_t *_loop)
 {
     struct st_h2o_evloop_epoll_t *loop = (struct st_h2o_evloop_epoll_t *)_loop;
-    mux_close(loop->ep);
+    if (mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS)
+        close(loop->ep);
+    else
+        mux_close(loop->ep);
 }
 
 h2o_evloop_t *h2o_evloop_create(void)
 {
     struct st_h2o_evloop_epoll_t *loop = (struct st_h2o_evloop_epoll_t *)create_evloop(sizeof(*loop));
 
-    if ((loop->ep = mux_epoll_create(1024)) == -1) {
+    loop->ep = (mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) ? epoll_create1(EPOLL_CLOEXEC) : mux_epoll_create(1024);
+    if (loop->ep == -1) {
         char buf[128];
         h2o_fatal("h2o_evloop_create: epoll_create1 failed:%d:%s\n", mux_errno(), h2o_strerror_r(mux_errno(), buf, sizeof(buf)));
     }

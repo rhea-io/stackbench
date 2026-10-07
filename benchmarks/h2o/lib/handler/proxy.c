@@ -102,7 +102,7 @@ static h2o_http3client_ctx_t *create_http3_context(h2o_context_t *ctx, int use_g
         perror("failed to bind default address to UDP socket");
         abort();
     }
-    h2o_socket_t *sock = h2o_evloop_socket_create(ctx->loop, sockfd, H2O_SOCKET_FLAG_DONT_READ);
+    h2o_socket_t *sock = h2o_evloop_socket_create(ctx->loop, sockfd, H2O_SOCKET_FLAG_DONT_READ | H2O_SOCKET_FLAG_IS_NATIVE);
     h2o_http3_server_init_context(ctx, &h3ctx->h3, ctx->loop, sock, &h3ctx->quic, NULL,
                                   h2o_httpclient_http3_notify_connection_update, use_gso);
 
@@ -144,7 +144,7 @@ static void on_context_init(h2o_handler_t *_self, h2o_context_t *ctx)
     h2o_httpclient_ctx_t *client_ctx = h2o_mem_alloc(sizeof(*ctx));
     *client_ctx = (h2o_httpclient_ctx_t){
         .loop = ctx->loop,
-        // .getaddr_receiver = &ctx->receivers.hostinfo_getaddr,
+        .getaddr_receiver = &ctx->receivers.hostinfo_getaddr,
         .io_timeout = self->config.io_timeout,
         .connect_timeout = self->config.connect_timeout,
         .first_byte_timeout = self->config.first_byte_timeout,

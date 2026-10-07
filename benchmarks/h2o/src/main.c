@@ -299,6 +299,10 @@ static struct {
         h2o_context_t ctx;
         h2o_multithread_receiver_t server_notifications;
         h2o_multithread_receiver_t memcached;
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+        /* Controller-owned duplicate survives queue teardown until all workers join. */
+        int wake_fd;
+#endif
     } * threads;
     volatile sig_atomic_t shutdown_requested;
     h2o_barrier_t startup_sync_barrier_init;
@@ -448,6 +452,7 @@ struct async_nb_queue_t {
 
 static __thread struct {
     h2o_socket_t *sock;
+    int original_fd;
     struct async_nb_queue_t write_queue;
     struct async_nb_queue_t read_queue;
 } async_nb = {NULL};
@@ -639,7 +644,7 @@ static void async_nb_transaction(neverbleed_iobuf_t *buf, int reponseless)
     ASYNC_JOB *job;
     if ((job = ASYNC_get_current_job()) != NULL) {
         assert(!reponseless);
-        assert(h2o_socket_get_fd(async_nb.sock) == neverbleed_get_fd(neverbleed));
+        assert(async_nb.sock != NULL && async_nb.original_fd == neverbleed_get_fd(neverbleed));
         async_nb_do_async_transaction(job, buf);
         return;
     }
@@ -2623,7 +2628,23 @@ static void notify_all_threads(void)
         h2o_multithread_send_message(&conf.threads[i].server_notifications, NULL);
 }
 #else
-static void notify_all_threads(void) {}
+static void notify_all_threads(void)
+{
+    int saved_errno = errno;
+    /* Also called by SIGTERM: only async-signal-safe writes, never queue locks or mux calls.
+     * Memory-only workers observe shutdown_requested and the connection count between batches. */
+    if (conf.threads != NULL) {
+        for (size_t i = 0; i != conf.thread_map.size; ++i) {
+            int fd = __atomic_load_n(&conf.threads[i].wake_fd, __ATOMIC_ACQUIRE);
+            if (fd != -1) {
+                uint64_t value = 1;
+                while (write(fd, &value, sizeof(value)) == -1 && errno == EINTR)
+                    ;
+            }
+        }
+    }
+    errno = saved_errno;
+}
 #endif
 
 static int num_connections(int delta)
@@ -4189,12 +4210,24 @@ static void *run_loop(void *_thread_index)
 #if !defined (H2O_USE_SOCKET_MUX_POLL)
     h2o_multithread_register_receiver(conf.threads[thread_index].ctx.queue, &conf.threads[thread_index].server_notifications,
                                       on_server_notification);
+#endif
     h2o_multithread_register_receiver(conf.threads[thread_index].ctx.queue, &conf.threads[thread_index].memcached,
                                       h2o_memcached_receiver);
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    int wake_fd = h2o_multithread_get_wake_fd(conf.threads[thread_index].ctx.queue);
+    if (wake_fd != -1) {
+        if ((wake_fd = fcntl(wake_fd, F_DUPFD_CLOEXEC, 0)) == -1)
+            h2o_fatal("failed to duplicate native queue wake fd");
+        __atomic_store_n(&conf.threads[thread_index].wake_fd, wake_fd, __ATOMIC_RELEASE);
+    }
 #endif
     if (neverbleed != NULL) {
-        int fd = neverbleed_get_fd(neverbleed);
-        async_nb.sock = h2o_evloop_socket_create(conf.threads[thread_index].ctx.loop, fd, H2O_SOCKET_FLAG_DONT_READ);
+        async_nb.original_fd = neverbleed_get_fd(neverbleed);
+        int fd = fcntl(async_nb.original_fd, F_DUPFD_CLOEXEC, 0);
+        if (fd == -1)
+            h2o_fatal("failed to duplicate neverbleed fd: %s", strerror(errno));
+        async_nb.sock = h2o_evloop_socket_create(conf.threads[thread_index].ctx.loop, fd,
+                                               H2O_SOCKET_FLAG_DONT_READ | H2O_SOCKET_FLAG_IS_NATIVE);
         h2o_linklist_init_anchor(&async_nb.read_queue.anchor);
         h2o_linklist_init_anchor(&async_nb.write_queue.anchor);
     }
@@ -4235,7 +4268,8 @@ static void *run_loop(void *_thread_index)
             set_cloexec(fds[0]);
             set_cloexec(fds[1]);
             listeners[i].http3.forwarded_sock =
-                h2o_evloop_socket_create(conf.threads[thread_index].ctx.loop, fds[0], H2O_SOCKET_FLAG_DONT_READ);
+                h2o_evloop_socket_create(conf.threads[thread_index].ctx.loop, fds[0],
+                                        H2O_SOCKET_FLAG_DONT_READ | H2O_SOCKET_FLAG_IS_NATIVE);
             listeners[i].http3.forwarded_sock->data = listeners + i;
             h2o_socket_read_start(listeners[i].http3.forwarded_sock, forwarded_quic_socket_on_read);
             fcntl(fds[1], F_SETFL, O_NONBLOCK);
@@ -4263,11 +4297,6 @@ static void *run_loop(void *_thread_index)
         h2o_context_t *ctx = &conf.threads[thread_index].ctx;
         uint32_t max_wait = h2o_cleanup_thread(h2o_now(ctx->loop), ctx);
         update_listener_state(listeners);
-#if defined(H2O_USE_SOCKET_MUX_POLL)
-        /* No native FD wakeup is safe on every mux backend. */
-        if (max_wait > 100)
-            max_wait = 100;
-#endif
         h2o_evloop_run(ctx->loop, max_wait);
     }
 
@@ -4298,6 +4327,11 @@ static void *run_loop(void *_thread_index)
     h2o_evloop_run(conf.threads[thread_index].ctx.loop, 0);
 #if defined(H2O_USE_SOCKET_MUX_POLL)
     h2o_loop_t *loop = conf.threads[thread_index].ctx.loop;
+    if (async_nb.sock != NULL) {
+        h2o_socket_close(async_nb.sock);
+        async_nb.sock = NULL;
+    }
+    h2o_multithread_unregister_receiver(conf.threads[thread_index].ctx.queue, &conf.threads[thread_index].memcached);
     h2o_context_dispose(&conf.threads[thread_index].ctx);
     h2o_evloop_destroy(loop);
     h2o_cleanup_thread(0, NULL);
@@ -4863,7 +4897,7 @@ int main(int argc, char **argv)
         .argc = argc,
         .argv = argv
     };
-    if (mux_init(&mux_initializer) < 0)
+    if (conf.run_mode == RUN_MODE_WORKER && mux_init(&mux_initializer) < 0)
         h2o_fatal("socket-mux initialization failed");
     if (getenv(SERVER_STARTER_PORT) != NULL && !(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS)) {
         fprintf(stderr, "inherited Server::Starter listeners require native socket worker capability\n");
@@ -5185,6 +5219,8 @@ int main(int argc, char **argv)
 
 #if defined(H2O_USE_SOCKET_MUX_POLL)
     conf.threads = calloc(conf.thread_map.size, sizeof(conf.threads[0]));
+    for (size_t i = 0; i != conf.thread_map.size; ++i)
+        conf.threads[i].wake_fd = -1;
     for (size_t i = 0; i != conf.num_listeners; ++i)
         h2o_vector_reserve(NULL, &conf.listeners[i]->fds, conf.thread_map.size);
     struct mux_worker_config *configs = calloc(conf.thread_map.size, sizeof(*configs));
@@ -5201,9 +5237,15 @@ int main(int argc, char **argv)
         evalsync_ready();
         evalsync_measure_start();
     }
+    h2o_set_signal_handler(SIGTERM, on_sigterm_set_flag_notify_threads);
     __atomic_store_n(&workers_serving, 1, __ATOMIC_RELEASE);
     if (workers != NULL && mux_workers_join(workers) != 0)
         ret = -1;
+    h2o_set_signal_handler(SIGTERM, on_sigterm_set_flag_only);
+    for (size_t i = 0; i != conf.thread_map.size; ++i) {
+        if (conf.threads[i].wake_fd != -1)
+            close(conf.threads[i].wake_fd);
+    }
     evalsync_stop();
     evalsync_fini();
     if (conf.pid_file != NULL)

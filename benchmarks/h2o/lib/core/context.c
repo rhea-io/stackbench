@@ -166,8 +166,7 @@ void h2o_context_dispose(h2o_context_t *ctx)
     }
     free(ctx->storage.entries);
 
-    /* TODO assert that the all the getaddrinfo threads are idle */
-    h2o_multithread_unregister_receiver(ctx->queue, &ctx->receivers.hostinfo_getaddr);
+    h2o_hostinfo_getaddr_unregister_receiver(&ctx->receivers.hostinfo_getaddr);
     h2o_multithread_destroy_queue(ctx->queue);
 
     if (ctx->_timestamp_cache.value != NULL)

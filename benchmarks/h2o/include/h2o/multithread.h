@@ -106,6 +106,10 @@ void h2o_multithread_create_thread(pthread_t *tid, const pthread_attr_t *attr, v
  * returns the event loop associated with provided queue
  */
 h2o_loop_t *h2o_multithread_get_loop(h2o_multithread_queue_t *);
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+/* Borrowed native wake fd, or -1 for memory-only queues. */
+int h2o_multithread_get_wake_fd(h2o_multithread_queue_t *queue);
+#endif
 
 /**
  * a variant of pthread_once, that does not require you to declare a callback, nor have a global variable

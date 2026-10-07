@@ -1719,7 +1719,7 @@ void h2o_socket_start_async_handshake(h2o_loop_t *loop, int async_fd, void *data
 #if H2O_USE_LIBUV
     h2o_socket_t *async_sock = h2o_uv__poll_create(loop, async_fd, (uv_close_cb)free);
 #else
-    h2o_socket_t *async_sock = h2o_evloop_socket_create(loop, async_fd, H2O_SOCKET_FLAG_DONT_READ);
+    h2o_socket_t *async_sock = h2o_evloop_socket_create(loop, async_fd, H2O_SOCKET_FLAG_DONT_READ | H2O_SOCKET_FLAG_IS_NATIVE);
 #endif
     async_sock->data = data;
     h2o_socket_read_start(async_sock, cb);
