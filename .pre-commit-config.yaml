@@ -6,7 +6,7 @@ repos:
       - id: trailing-whitespace
         exclude: ^stacks/caladan/|\.patch$
       - id: end-of-file-fixer
-        exclude: ^stacks/caladan/
+        exclude: ^stacks/caladan/|\.patch$
       - id: check-yaml
       - id: check-added-large-files
         args: ['--maxkb=1024']
