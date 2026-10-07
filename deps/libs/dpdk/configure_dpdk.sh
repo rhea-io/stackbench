@@ -58,7 +58,7 @@ if [[ ${SANITIZER} != "" ]]; then
     fi
 fi
 
-DPDK_DRIVERS="bus bus/pci bus/vdev bus/auxiliary mempool/ring mempool/stack common/mlx5 net/mlx5 common/iavf common/idpf net/i40e net/ice net/iavf net/idpf net/ixgbe net/e1000 net/igc net/fm10k net/ena net/pcap net/tap crypto/ipsec_mb"
+DPDK_DRIVERS="bus bus/pci bus/vdev bus/auxiliary mempool/ring mempool/stack common/mlx5 net/mlx5 net/intel/i40e net/intel/ice net/intel/iavf net/intel/idpf net/intel/ixgbe net/intel/e1000 net/intel/fm10k net/ena net/pcap net/tap net/virtio crypto/ipsec_mb"
 DPDK_ENABLED_DRIVERS=$(echo "${DPDK_DRIVERS}" | sed -E "s/ +/,/g")
 
 DPDK_ALL_APPS=$(find "$SRC_DIR/app" -mindepth 1 -maxdepth 1 -type d | sort | tr "\n" " ")

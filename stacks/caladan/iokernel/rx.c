@@ -406,10 +406,11 @@ int rx_init(void)
 	if (cfg.vfio_directpath)
 		return 0;
 
-	/* create a mempool in shared memory to hold the rx mbufs */
+	/* Leave room for PMD header overhead without requiring scattered RX. */
 	dp.rx_mbuf_pool = rx_pktmbuf_pool_create_in_shm("RX_MBUF_POOL",
 			IOKERNEL_NUM_MBUFS, MBUF_CACHE_SIZE,
-			sizeof(struct rx_priv_data), ETH_MAX_LEN_JUMBO + RTE_PKTMBUF_HEADROOM,
+			sizeof(struct rx_priv_data),
+			RTE_ALIGN_CEIL(ETH_MAX_LEN_JUMBO + RTE_PKTMBUF_HEADROOM, 1024),
 			rte_socket_id());
 
 	if (dp.rx_mbuf_pool == NULL) {

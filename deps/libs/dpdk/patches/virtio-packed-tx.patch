@@ -1,0 +1,24 @@
+Reserve the largest negotiated virtio header before the aligned indirect
+array. Packed TX indirect descriptors are device-readable, including the
+header descriptor that is initialized once and retained during enqueue.
+
+--- a/drivers/net/virtio/virtqueue.h
++++ b/drivers/net/virtio/virtqueue.h
+@@ -281,7 +281,7 @@
+ /* Region reserved to allow for transmit header and indirect ring */
+ #define VIRTIO_MAX_TX_INDIRECT 8
+ struct virtio_tx_region {
+-	struct virtio_net_hdr_mrg_rxbuf tx_hdr;
++	struct virtio_net_hdr_hash_report tx_hdr;
+ 	union __rte_aligned(16) {
+ 		struct vring_desc tx_indir[VIRTIO_MAX_TX_INDIRECT];
+ 		struct vring_packed_desc
+@@ -330,7 +330,7 @@
+ 	int i;
+ 	for (i = 0; i < n; i++) {
+ 		dp[i].id = (uint16_t)i;
+-		dp[i].flags = VRING_DESC_F_WRITE;
++		dp[i].flags = 0;
+ 	}
+ }
+ 

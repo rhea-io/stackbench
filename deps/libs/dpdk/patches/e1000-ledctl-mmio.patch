@@ -1,0 +1,16 @@
+Backport the compiler barrier in upstream e1000_id_led_init_generic.
+GCC can combine the register read and adjacent stores into a SIMD MMIO
+access that KVM cannot emulate (DPDK bug 1691).
+https://bugs.dpdk.org/show_bug.cgi?id=1691
+https://github.com/DPDK/dpdk/blob/main/drivers/net/intel/e1000/base/e1000_mac.c
+
+--- a/drivers/net/intel/e1000/base/e1000_mac.c
++++ b/drivers/net/intel/e1000/base/e1000_mac.c
+@@ -1841,6 +1841,7 @@
+ 		return ret_val;
+ 
+ 	mac->ledctl_default = E1000_READ_REG(hw, E1000_LEDCTL);
++	rte_compiler_barrier();
+ 	mac->ledctl_mode1 = mac->ledctl_default;
+ 	mac->ledctl_mode2 = mac->ledctl_default;
+ 

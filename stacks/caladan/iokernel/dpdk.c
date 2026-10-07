@@ -67,7 +67,7 @@ bool rss_conf_present;
 static const struct rte_eth_conf port_conf_default = {
 	.rxmode = {
 		.mtu = IOKERNEL_MAX_MTU,
-		.offloads = RTE_ETH_RX_OFFLOAD_IPV4_CKSUM,
+		.offloads = RTE_ETH_RX_OFFLOAD_IPV4_CKSUM | RTE_ETH_RX_OFFLOAD_RSS_HASH,
 		.mq_mode = RTE_ETH_MQ_RX_RSS | RTE_ETH_MQ_RX_RSS_FLAG,
 	},
 	.rx_adv_conf = {
@@ -104,7 +104,9 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 		log_err("dpdk_port_init: failed to get eth dev info");
 		return retval;
 	}
+	port_conf.rxmode.offloads &= dev_info.rx_offload_capa;
 	rxconf = &dev_info.default_rxconf;
+	rxconf->offloads = port_conf.rxmode.offloads;
 	rxconf->rx_free_thresh = 64;
 
 	bool is_mlx5 =
@@ -112,6 +114,7 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 	                strlen("mlx5_pci")) ||
 	       !strncmp(dev_info.driver_name, "net_mlx5", strlen("net_mlx5"));
 
+	dp.dataplane_mode = IOK_NET_MODE_DPDK_GENERIC;
 	if (is_mlx5) {
 		dp.dataplane_mode = IOK_NET_MODE_DPDK_MLX5;
 	} else if (!strncmp(dev_info.driver_name, "net_tap", strlen("net_tap"))) {
@@ -147,6 +150,11 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 		cfg.tx_offloads_disabled = iok_info->no_tx_offloads = true;
 	}
 
+	if (port_conf.txmode.offloads & ~dev_info.tx_offload_capa)
+		cfg.tx_offloads_disabled = iok_info->no_tx_offloads = true;
+	if (cfg.tx_offloads_disabled)
+		port_conf.txmode.offloads = 0;
+
 	// bnxt requires packets to be at least 52 bytes.
 	if (dp.dataplane_mode == IOK_NET_MODE_DPDK_BNXT)
 		iok_info->min_pkt_size = 52;
@@ -170,6 +178,7 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 
 	/* Enable TX offloading */
 	txconf = &dev_info.default_txconf;
+	txconf->offloads = port_conf.txmode.offloads;
 	txconf->tx_rs_thresh = 64;
 	txconf->tx_free_thresh = 64;
 

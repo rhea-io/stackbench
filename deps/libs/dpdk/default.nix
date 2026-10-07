@@ -27,13 +27,15 @@ selectedStdenv.mkDerivation {
   src = pkgs.fetchFromGitHub {
     repo = "dpdk";
     owner = "DPDK";
-    rev = "v24.11";
-    sha256 = "sha256-KN7OKulZIfj+juo8TxYrMvGqsdL2tW/nEGkKjAB9HBY=";
+    rev = "v25.07";
+    sha256 = "sha256-AXEQ2R+S/MrdEkYGwfiKN4sPWlzn6vyE+ZA4wqOqf4k=";
   };
 
   patches = [
     ./patches/rpath.patch
     ./patches/pmdinfogen-deduplicate.patch
+    ./patches/e1000-ledctl-mmio.patch
+    ./patches/virtio-packed-tx.patch
   ];
 
   # disable all hardening and enable native binary for performance benchmarking

@@ -29,10 +29,7 @@ endif()
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(NUMA REQUIRED IMPORTED_TARGET numa)
-pkg_check_modules(DPDK REQUIRED IMPORTED_TARGET libdpdk>=24.11)
-if(NOT DPDK_VERSION VERSION_LESS 25)
-  message(FATAL_ERROR "This package targets shared DPDK 24.11, not ${DPDK_VERSION}")
-endif()
+pkg_check_modules(DPDK REQUIRED IMPORTED_TARGET libdpdk>=25.07)
 
 # Match upstream Makefile source groups; DirectPath files retain upstream guards.
 file(GLOB base_sources CONFIGURE_DEPENDS base/*.c base/*.S)
