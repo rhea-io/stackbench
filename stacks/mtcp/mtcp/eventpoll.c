@@ -404,6 +404,22 @@ mtcp_epoll_ctl(mctx_t mctx, int epid,
 	return 0;
 }
 /*----------------------------------------------------------------------------*/
+static void
+RearmLevelTriggeredEvents(mctx_t mctx, int epid, mtcp_manager_t mtcp,
+		struct mtcp_epoll *ep, socket_map_t socket)
+{
+	if (socket->epoll & (MTCP_EPOLLET | MTCP_EPOLLONESHOT))
+		return;
+
+	if (socket->socktype == MTCP_SOCK_STREAM) {
+		RaisePendingStreamEvents(mtcp, ep, socket);
+	} else if (socket->socktype == MTCP_SOCK_LISTENER) {
+		RaisePendingListenerEvents(mtcp, ep, socket);
+	} else if (socket->socktype == MTCP_SOCK_PIPE) {
+		RaisePendingPipeEvents(mctx, epid, socket->id);
+	}
+}
+/*----------------------------------------------------------------------------*/
 int
 mtcp_epoll_wait(mctx_t mctx, int epid,
 		struct mtcp_epoll_event *events, int maxevents, int timeout)
@@ -415,7 +431,7 @@ mtcp_epoll_wait(mctx_t mctx, int epid,
 	socket_map_t event_socket;
 	int validity;
 	int i, cnt, ret;
-	int num_events;
+	int num_events, num_shadow_events;
 
 	mtcp = GetMTCPManager(mctx);
 	if (!mtcp) {
@@ -528,9 +544,12 @@ wait:
 
 	}
 
+	/* Snapshot both queues before rearming adds events for the next wait. */
+	num_events = eq->num_events;
+	num_shadow_events = eq_shadow->num_events;
+
 	/* fetch events from the user event queue */
 	cnt = 0;
-	num_events = eq->num_events;
 	for (i = 0; i < num_events && cnt < maxevents; i++) {
 		event_socket = &mtcp->smap[eq->events[eq->start].sockid];
 		validity = TRUE;
@@ -570,11 +589,15 @@ wait:
 		if (eq->start >= eq->size) {
 			eq->start = 0;
 		}
+
+		/* Clear the marker and pop before reusing shadow queue capacity. */
+		if (validity)
+			RearmLevelTriggeredEvents(mctx, epid, mtcp, ep, event_socket);
 	}
 
 	/* fetch eventes from user shadow event queue */
 	eq = ep->usr_shadow_queue;
-	num_events = eq->num_events;
+	num_events = num_shadow_events;
 	for (i = 0; i < num_events && cnt < maxevents; i++) {
 		event_socket = &mtcp->smap[eq->events[eq->start].sockid];
 		validity = TRUE;
@@ -614,6 +637,10 @@ wait:
 		if (eq->start >= eq->size) {
 			eq->start = 0;
 		}
+
+		/* Clear the marker and pop before reusing shadow queue capacity. */
+		if (validity)
+			RearmLevelTriggeredEvents(mctx, epid, mtcp, ep, event_socket);
 	}
 
 	if (cnt == 0 && timeout != 0)
