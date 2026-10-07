@@ -1183,15 +1183,22 @@ int onego(query<row_type>& q, Json& request, Str request_str, threadinfo& ti) {
 #if HAVE_SYS_EPOLL_H
 struct tcpfds {
     int epollfd;
+    int listenerfd;
 #ifndef SOCKET_MUX_USE_COMPLETION
     std::map<int, conn*> connections;
+#endif
     ~tcpfds() {
+#ifndef SOCKET_MUX_USE_COMPLETION
         // Destructors close TCP connections, which can park: no preempt guard.
         for (auto& entry : connections) delete entry.second;
-    }
 #endif
+        if (mux_close(listenerfd) || mux_close(epollfd)) {
+            network_error("close TCP event loop");
+            _Exit(EXIT_FAILURE);
+        }
+    }
 
-    tcpfds(int first_fd) {
+    tcpfds(int first_fd) : listenerfd(first_fd) {
         epollfd = mux_epoll_create(1024);
         if (epollfd < 0) {
             network_error("epoll_create");
