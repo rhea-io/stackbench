@@ -84,7 +84,7 @@ int ix_fd_slookup(int fd, struct socket** socket, bool released) {
     struct socket *s;
     int ret = 0;
 
-    if (fd >= MAX_SOCKS) {
+    if (fd < 0 || fd >= MAX_SOCKS) {
         errno = EBADF;
         return -1;
     }
@@ -156,7 +156,7 @@ int ix_fd_elookup(int fd, struct epoll** epoll) {
     int ret = 0;
     struct epoll* e;
 
-    if (fd > MAX_SOCKS) {
+    if (fd < 0 || fd >= MAX_SOCKS) {
         errno = EBADF;
         return -1;
     }
@@ -166,6 +166,7 @@ int ix_fd_elookup(int fd, struct epoll** epoll) {
 #endif
 
     if (fds[fd].type != FD_EPOLL) {
+        errno = EBADF;
         ret = -1;
         goto out;
     }
@@ -178,7 +179,7 @@ out:
 #if defined(SOCK_LOCK)
     spin_unlock(&fds[fd].lock);
 #endif
-    return 0;
+    return ret;
 }
 
 void ix_fd_srelease(struct socket* s) {
@@ -221,7 +222,7 @@ int ix_fd_close(int fd) {
     struct epoll* e;
     int ret = 0, no_release = 0;
 
-    if (fd > MAX_SOCKS) {
+    if (fd < 0 || fd >= MAX_SOCKS) {
         errno = EBADF;
         return -1;
     }

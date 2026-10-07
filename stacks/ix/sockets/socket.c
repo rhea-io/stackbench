@@ -39,8 +39,7 @@ int ix_socket(int domain, int type, int protocol) {
 }
 
 int ix_close(int sockfd) {
-    ix_fd_close(sockfd);
-    return 0;
+    return ix_fd_close(sockfd);
 }
 
 int ix_shutdown(int sockfd, int how) {
@@ -219,7 +218,6 @@ ssize_t ix_read(int fd, void *buf, size_t count) {
     ssize_t ret = 0;
 
     if (ix_fd_slookup(fd, &sock, 0)) {
-        errno = -EBADF;
         return -1;
     }
 
@@ -235,7 +233,6 @@ ssize_t ix_recv(int sockfd, void *buf, size_t len, int flags) {
     ssize_t ret = 0;
 
     if (ix_fd_slookup(sockfd, &sock, 0)) {
-        errno = -EBADF;
         return -1;
     }
 
@@ -250,7 +247,6 @@ ssize_t ix_recvmsg(int sockfd, struct msghdr *msg, int flags) {
     ssize_t ret = 0;
 
     if (ix_fd_slookup(sockfd, &sock, 0)) {
-        errno = -EBADF;
         return -1;
     }
 
@@ -265,7 +261,6 @@ ssize_t ix_recvfrom(int sockfd, void *buf, size_t len, int flags, struct sockadd
     ssize_t ret = 0;
 
     if (ix_fd_slookup(sockfd, &sock, 0)) {
-        errno = -EBADF;
         return -1;
     }
 
@@ -280,7 +275,6 @@ ssize_t ix_write(int fd, void *buf, size_t count) {
     ssize_t ret = 0;
 
     if (ix_fd_slookup(fd, &sock, 0)) {
-        errno = -EBADF;
         return -1;
     }
 
@@ -295,7 +289,6 @@ ssize_t ix_writev(int fd, const struct iovec *iov, int iovcnt) {
     ssize_t ret = 0;
 
     if (ix_fd_slookup(fd, &sock, 0)) {
-        errno = -EBADF;
         return -1;
     }
 
@@ -310,7 +303,6 @@ ssize_t ix_send(int sockfd, void *buf, size_t len, int flags) {
     ssize_t ret = 0;
 
     if (ix_fd_slookup(sockfd, &sock, 0)) {
-        errno = -EBADF;
         return -1;
     }
 
@@ -325,7 +317,6 @@ ssize_t ix_sendmsg(int sockfd, struct msghdr *msg, int flags) {
     ssize_t ret = 0;
 
     if (ix_fd_slookup(sockfd, &sock, 0)) {
-        errno = -EBADF;
         return -1;
     }
 
@@ -340,7 +331,6 @@ ssize_t ix_sendto(int sockfd, void *buf, size_t len, int flags, struct sockaddr 
     ssize_t ret = 0;
 
     if (ix_fd_slookup(sockfd, &sock, 0)) {
-        errno = -EBADF;
         return -1;
     }
 
