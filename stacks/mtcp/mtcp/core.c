@@ -1202,7 +1202,9 @@ MTCPRunThread(void *arg)
 
 	/* remember this context pointer for signal processing */
 	g_pctx[cpu] = ctx;
-	mlockall(MCL_CURRENT);
+	/* Do not fault in DPDK's unused virtual-address reservations. */
+	if (mlockall(MCL_CURRENT | MCL_ONFAULT) != 0)
+		perror("mlockall");
 
 #if USE_CCP
 	setup_ccp_connection(mtcp);
