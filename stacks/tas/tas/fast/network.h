@@ -190,7 +190,8 @@ static inline int network_buf_flowgroup(struct network_buf_handle *bh,
     uint16_t *fg)
 {
   struct rte_mbuf *mb = (struct rte_mbuf *) bh;
-  if (!(mb->ol_flags & RTE_MBUF_F_RX_RSS_HASH )) {
+  /* A single software flow group needs no (possibly undefined) RSS hash. */
+  if (rss_reta_size <= 1 || !(mb->ol_flags & RTE_MBUF_F_RX_RSS_HASH )) {
     *fg = 0;
     return 0;
   }

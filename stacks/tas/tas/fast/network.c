@@ -151,6 +151,19 @@ int network_init(unsigned n_threads)
     goto error_exit;
   }
 
+  /* Without a hardware RETA, only one fixed fast-path queue is supported. */
+  if (eth_devinfo.reta_size == 0) {
+    if (n_threads != 1 || config.fp_autoscale) {
+      fprintf(stderr, "Error: NIC without a hardware RETA requires "
+          "--fp-cores-max=1 and --fp-no-autoscale\n");
+      goto error_exit;
+    }
+    port_conf.rxmode.mq_mode = RTE_ETH_MQ_RX_NONE;
+    port_conf.rx_adv_conf.rss_conf.rss_hf = 0;
+    port_conf.rx_adv_conf.rss_conf.rss_key = NULL;
+    port_conf.rx_adv_conf.rss_conf.rss_key_len = 0;
+  }
+
   /* mask unsupported RSS hash functions */
   if ((port_conf.rx_adv_conf.rss_conf.rss_hf &
        eth_devinfo.flow_type_rss_offloads) !=
@@ -160,6 +173,9 @@ int network_init(unsigned n_threads)
         "hash functions.\n");
     port_conf.rx_adv_conf.rss_conf.rss_hf &= eth_devinfo.flow_type_rss_offloads;
   }
+
+  port_conf.rxmode.offloads =
+    RTE_ETH_RX_OFFLOAD_RSS_HASH & eth_devinfo.rx_offload_capa;
 
   /* enable per port checksum offload if requested */
   if (config.fp_xsumoffload)
@@ -189,7 +205,7 @@ int network_init(unsigned n_threads)
 #if RTE_VER_YEAR < 18
   eth_devinfo.default_txconf.txq_flags = ETH_TXQ_FLAGS_IGNORE;
 #endif
-  eth_devinfo.default_rxconf.offloads = 0;
+  eth_devinfo.default_rxconf.offloads = port_conf.rxmode.offloads;
 
   /* enable per-queue checksum offload if requested */
   eth_devinfo.default_txconf.offloads = 0;
@@ -377,8 +393,14 @@ static inline uint16_t core_max(uint16_t num)
 
 int network_scale_up(uint16_t old, uint16_t new)
 {
-  uint16_t i, j, k, c, share = rss_reta_size / new;
+  uint16_t i, j, k, c, share;
   uint16_t outer, inner;
+
+  if (port_conf.rxmode.mq_mode == RTE_ETH_MQ_RX_NONE) {
+    fprintf(stderr, "network_scale_up: scaling requires a hardware RETA\n");
+    return -1;
+  }
+  share = rss_reta_size / new;
 
   /* clear mask */
   for (k = 0; k < rss_reta_size; k += RTE_ETH_RETA_GROUP_SIZE) {
@@ -418,6 +440,11 @@ int network_scale_down(uint16_t old, uint16_t new)
 {
   uint16_t i, o_c, n_c, outer, inner;
 
+  if (port_conf.rxmode.mq_mode == RTE_ETH_MQ_RX_NONE) {
+    fprintf(stderr, "network_scale_down: scaling requires a hardware RETA\n");
+    return -1;
+  }
+
   /* clear mask */
   for (i = 0; i < rss_reta_size; i += RTE_ETH_RETA_GROUP_SIZE) {
     rss_reta[i / RTE_ETH_RETA_GROUP_SIZE].mask = 0;
@@ -454,7 +481,9 @@ static int reta_setup()
   uint16_t i, c;
 
   /* allocate RSS redirection table and core-bucket count table */
-  rss_reta_size = eth_devinfo.reta_size;
+  /* The no-RSS path uses one software flow group, owned by core 0. */
+  rss_reta_size = (port_conf.rxmode.mq_mode == RTE_ETH_MQ_RX_NONE ?
+      1 : eth_devinfo.reta_size);
   fprintf(stderr, "reta_setup: rss_reta setups with %d entries table to %d cores\n", rss_reta_size, fp_cores_cur);
   rss_reta = rte_calloc("rss reta", ((rss_reta_size + RTE_ETH_RETA_GROUP_SIZE - 1) /
         RTE_ETH_RETA_GROUP_SIZE), sizeof(*rss_reta), 0);
@@ -481,7 +510,8 @@ static int reta_setup()
     c = (c + 1) % fp_cores_cur;
   }
 
-  if (rte_eth_dev_rss_reta_update(net_port_id, rss_reta, rss_reta_size) != 0) {
+  if (port_conf.rxmode.mq_mode != RTE_ETH_MQ_RX_NONE &&
+      rte_eth_dev_rss_reta_update(net_port_id, rss_reta, rss_reta_size) != 0) {
     fprintf(stderr, "reta_setup: rte_eth_dev_rss_reta_update failed\n");
     return -1;
   }
