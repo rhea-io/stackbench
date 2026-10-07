@@ -108,7 +108,17 @@ struct stats stats;
 struct stats_state stats_state;
 struct settings settings;
 time_t process_started;     /* when the process was started */
-conn **conns;
+/* Each executor (plus the native controller) owns its descriptor namespace.
+ * Published connection objects live until process exit, including closed slots. */
+struct conn_table {
+    pthread_mutex_t lock; /* protects table growth and enumeration */
+    conn **slots;
+    size_t size;
+};
+static struct conn_table *conn_tables;
+static struct conn_table *conn_table_for(LIBEVENT_THREAD *owner) {
+    return &conn_tables[owner ? owner->thread_baseid + 1 : 0];
+}
 
 #ifdef EXTSTORE
 /* hoping this is temporary; I'd prefer to cut globals, but will complete this
@@ -120,12 +130,9 @@ void *ext_storage = NULL;
 static conn *listen_conn = NULL;
 /* Protected by STATS_LOCK, including reservations before accept. */
 static unsigned pending_accepts;
-static int max_fds;
 static struct event_base *main_base;
 
-/* Run on the controller before dropping privileges, with workers at the serve
- * gate. UDP queue entries must already have become conns. Mux sockets reserve
- * real kernel fd numbers too, so count them without backend-specific estimates. */
+/* Count native process resources separately from logical stack sockets. */
 static void account_startup_fds(void) {
     DIR *dir = opendir("/proc/self/fd");
     if (dir == NULL) {
@@ -146,16 +153,28 @@ static void account_startup_fds(void) {
         exit(EXIT_FAILURE);
     }
     STATS_LOCK();
-    if (count < stats_state.curr_conns) {
+    bool native = mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS;
+    if (native && count < stats_state.curr_conns) {
         fprintf(stderr, "Startup descriptor count is smaller than connection count\n");
         exit(EXIT_FAILURE);
     }
-    stats_state.reserved_fds = count - stats_state.curr_conns;
+    stats_state.reserved_fds = native ? count - stats_state.curr_conns : count;
     STATS_UNLOCK();
-    if (count >= settings.maxconns - 1) {
+    if (native && count >= settings.maxconns - 1) {
         fprintf(stderr, "Maxconns setting is too low, use -c to increase.\n");
         exit(EXIT_FAILURE);
     }
+}
+
+static uint64_t admission_used(void) {
+    return (mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) ?
+        stats_state.curr_conns + stats_state.reserved_fds + pending_accepts :
+        stats_state.curr_conns - stats_state.listener_conns + pending_accepts;
+}
+
+static uint64_t admission_limit(void) {
+    return settings.maxconns -
+        !!(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS);
 }
 
 enum transmit_result {
@@ -327,71 +346,16 @@ static int do_run_conn_timeout_thread;
 static pthread_cond_t conn_timeout_cond = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t conn_timeout_lock = PTHREAD_MUTEX_INITIALIZER;
 
-#define CONNS_PER_SLICE 100
 static void *conn_timeout_thread(void *arg) {
-    int i;
-    conn *c;
-    rel_time_t oldest_last_cmd;
-    int sleep_time;
-    int sleep_slice = max_fds / CONNS_PER_SLICE;
-    if (sleep_slice == 0)
-        sleep_slice = CONNS_PER_SLICE;
-
-    useconds_t timeslice = 1000000 / sleep_slice;
-
     mutex_lock(&conn_timeout_lock);
-    while(do_run_conn_timeout_thread) {
-        if (settings.verbose > 2)
-            fprintf(stderr, "idle timeout thread at top of connection list\n");
-
-        oldest_last_cmd = current_time;
-
-        for (i = 0; i < max_fds; i++) {
-            if ((i % CONNS_PER_SLICE) == 0) {
-                if (settings.verbose > 2)
-                    fprintf(stderr, "idle timeout thread sleeping for %ulus\n",
-                        (unsigned int)timeslice);
-                usleep(timeslice);
-            }
-
-            if (!conns[i])
-                continue;
-
-            c = conns[i];
-
-            if (!IS_TCP(c->transport))
-                continue;
-
-            if (c->state != conn_new_cmd && c->state != conn_read)
-                continue;
-
-            if ((current_time - c->last_cmd_time) > settings.idle_timeout) {
-                timeout_conn(c);
-            } else {
-                if (c->last_cmd_time < oldest_last_cmd)
-                    oldest_last_cmd = c->last_cmd_time;
-            }
-        }
-
-        /* This is the soonest we could have another connection time out */
-        sleep_time = settings.idle_timeout - (current_time - oldest_last_cmd) + 1;
-        if (sleep_time <= 0)
-            sleep_time = 1;
-
-        if (settings.verbose > 2)
-            fprintf(stderr,
-                    "idle timeout thread finished pass, sleeping for %ds\n",
-                    sleep_time);
-
-        struct timeval now;
-        struct timespec to_sleep;
-        gettimeofday(&now, NULL);
-        to_sleep.tv_sec = now.tv_sec + sleep_time;
-        to_sleep.tv_nsec = 0;
-
-        pthread_cond_timedwait(&conn_timeout_cond, &conn_timeout_lock, &to_sleep);
+    while (do_run_conn_timeout_thread) {
+        /* Socket state and idle decisions belong to each owning executor. */
+        timeout_conns();
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec++;
+        pthread_cond_timedwait(&conn_timeout_cond, &conn_timeout_lock, &deadline);
     }
-
     mutex_unlock(&conn_timeout_lock);
     return NULL;
 }
@@ -476,43 +440,11 @@ bool rbuf_switch_to_malloc(conn *c) {
     return true;
 }
 
-/*
- * Initializes the connections array. We don't actually allocate connection
- * structures until they're needed, so as to avoid wasting memory when the
- * maximum connection count is much higher than the actual number of
- * connections.
- *
- * This does end up wasting a few pointers' worth of memory for FDs that are
- * used for things other than connections, but that's worth it in exchange for
- * being able to directly index the conns array by FD.
- */
 static void conn_init(void) {
-    /* We're unlikely to see an FD much higher than maxconns. */
-    int next_fd = dup(1);
-    if (next_fd < 0) {
-        perror("Failed to duplicate file descriptor\n");
-        exit(1);
-    }
-    int headroom = 10;      /* account for extra unexpected open FDs */
-    struct rlimit rl;
-
-    max_fds = settings.maxconns + headroom + next_fd;
-
-    /* But if possible, get the actual highest FD we can possibly ever see. */
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
-        max_fds = rl.rlim_max;
-    } else {
-        fprintf(stderr, "Failed to query maximum file descriptor; "
-                        "falling back to maxconns\n");
-    }
-
-    close(next_fd);
-
-    if ((conns = calloc(max_fds, sizeof(conn *))) == NULL) {
-        fprintf(stderr, "Failed to allocate connection structures\n");
-        /* This is unrecoverable so bail out early. */
-        exit(1);
-    }
+    conn_tables = calloc(settings.num_threads + 1, sizeof(*conn_tables));
+    if (!conn_tables) abort();
+    for (int i = 0; i <= settings.num_threads; i++)
+        pthread_mutex_init(&conn_tables[i].lock, NULL);
 }
 
 static const char *prot_text(enum protocol prot) {
@@ -650,11 +582,27 @@ conn *conn_new(const int sfd, enum conn_states init_state,
                 const int event_flags,
                 const int read_buffer_size, enum network_transport transport,
                 struct event_base *base, void *ssl, uint64_t conntag,
-                enum protocol bproto, bool reserved) {
+                enum protocol bproto, bool reserved, LIBEVENT_THREAD *owner) {
     conn *c;
-
-    assert(sfd >= 0 && sfd < max_fds);
-    c = conns[sfd];
+    struct conn_table *table = conn_table_for(owner);
+    if (sfd < 0) return NULL;
+    mutex_lock(&table->lock);
+    if ((size_t)sfd >= table->size) {
+        size_t size = (size_t)sfd + 1;
+        if (size < 64) size = 64;
+        if (table->size <= SIZE_MAX / 2 && size < table->size * 2)
+            size = table->size * 2;
+        conn **slots = size <= SIZE_MAX / sizeof(*slots) ?
+            realloc(table->slots, size * sizeof(*slots)) : NULL;
+        if (!slots) {
+            mutex_unlock(&table->lock);
+            return NULL;
+        }
+        memset(slots + table->size, 0, (size - table->size) * sizeof(*slots));
+        table->slots = slots;
+        table->size = size;
+    }
+    c = table->slots[sfd];
 
     if (NULL == c) {
         if (!(c = (conn *)calloc(1, sizeof(conn)))) {
@@ -662,6 +610,7 @@ conn *conn_new(const int sfd, enum conn_states init_state,
             stats.malloc_fails++;
             STATS_UNLOCK();
             fprintf(stderr, "Failed to allocate connection object\n");
+            mutex_unlock(&table->lock);
             return NULL;
         }
         MEMCACHED_CONN_CREATE(c);
@@ -683,6 +632,7 @@ conn *conn_new(const int sfd, enum conn_states init_state,
             stats.malloc_fails++;
             STATS_UNLOCK();
             fprintf(stderr, "Failed to allocate buffers for connection\n");
+            mutex_unlock(&table->lock);
             return NULL;
         }
 
@@ -692,10 +642,12 @@ conn *conn_new(const int sfd, enum conn_states init_state,
         STATS_UNLOCK();
 
         c->sfd = sfd;
-        conns[sfd] = c;
+        table->slots[sfd] = c;
     }
 
-    c->thread = NULL;
+    /* An old queued redispatch must never affect a reused local slot. */
+    if (++c->generation == 0) abort();
+    c->thread = owner;
     c->transport = transport;
     c->protocol = bproto;
     c->tag = conntag;
@@ -828,6 +780,7 @@ conn *conn_new(const int sfd, enum conn_states init_state,
         c->ssl = NULL;
         c->ssl_enabled = false;
         fprintf(stderr, "event_add failed\n");
+        mutex_unlock(&table->lock);
         return NULL;
     }
 
@@ -841,6 +794,7 @@ conn *conn_new(const int sfd, enum conn_states init_state,
 
     MEMCACHED_CONN_ALLOCATE(c->sfd);
 
+    mutex_unlock(&table->lock);
     return c;
 }
 
@@ -905,10 +859,8 @@ static void conn_cleanup(conn *c) {
 void conn_free(conn *c) {
     if (c) {
         assert(c != NULL);
-        assert(c->sfd >= 0 && c->sfd < max_fds);
 
         MEMCACHED_CONN_DESTROY(c);
-        conns[c->sfd] = NULL;
         if (c->rbuf)
             free(c->rbuf);
 #ifdef TLS
@@ -967,9 +919,18 @@ static void conn_close(conn *c) {
 // Background threads are stopped before cleanup; each worker closes its own
 // connections. The root closes listeners only after joining every worker.
 void conn_close_worker(LIBEVENT_THREAD *thread) {
-    for (int i = 0; i < max_fds; i++) {
-        if (conns[i] && conns[i]->thread == thread && conns[i]->state != conn_closed)
-            conn_close(conns[i]);
+    struct conn_table *table = conn_table_for(thread);
+    for (size_t i = 0; i < table->size; i++) {
+        conn *c = table->slots[i];
+        if (c && c->state != conn_closed) conn_close(c);
+    }
+}
+
+void conn_timeout_worker(LIBEVENT_THREAD *thread) {
+    struct conn_table *table = conn_table_for(thread);
+    for (size_t i = 0; i < table->size; i++) {
+        conn *c = table->slots[i];
+        if (c && IS_TCP(c->transport)) conn_close_idle(c);
     }
 }
 
@@ -2189,7 +2150,6 @@ static void conn_to_str(const conn *c, char *addr, char *svr_addr) {
 }
 
 void process_stats_conns(ADD_STAT add_stats, void *c) {
-    int i;
     char key_str[STAT_KEY_LEN];
     char val_str[STAT_VAL_LEN];
     size_t extras_len = sizeof(":unix:") + sizeof("65535");
@@ -2201,34 +2161,38 @@ void process_stats_conns(ADD_STAT add_stats, void *c) {
 
     assert(add_stats);
 
-    for (i = 0; i < max_fds; i++) {
-        if (conns[i]) {
-            /* This is safe to do unlocked because conns are never freed; the
-             * worst that'll happen will be a minor inconsistency in the
-             * output -- not worth the complexity of the locking that'd be
-             * required to prevent it.
-             */
-            if (IS_UDP(conns[i]->transport)) {
-                APPEND_NUM_STAT(i, "UDP", "%s", "UDP");
+    for (int owner = 0; owner <= settings.num_threads; owner++) {
+        struct conn_table *table = &conn_tables[owner];
+        mutex_lock(&table->lock);
+        for (size_t slot = 0; slot < table->size; slot++) {
+            conn *sc = table->slots[slot];
+            if (!sc) continue;
+            char identity[48];
+            if (mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS)
+                snprintf(identity, sizeof(identity), "%d", sc->sfd);
+            else
+                snprintf(identity, sizeof(identity), "%d:%d", owner, sc->sfd);
+            if (IS_UDP(sc->transport)) {
+                APPEND_NUM_FMT_STAT("%s:%s", identity, "UDP", "%s", "UDP");
             }
-            if (conns[i]->state != conn_closed) {
-                conn *sc = conns[i];
+            if (sc->state != conn_closed) {
                 conn_to_str(sc, addr, svr_addr);
 
-                APPEND_NUM_STAT(i, "addr", "%s", addr);
+                APPEND_NUM_FMT_STAT("%s:%s", identity, "addr", "%s", addr);
                 if (sc->state != conn_listening &&
                     !(IS_UDP(sc->transport) && sc->state == conn_read)) {
-                    APPEND_NUM_STAT(i, "listen_addr", "%s", svr_addr);
+                    APPEND_NUM_FMT_STAT("%s:%s", identity, "listen_addr", "%s", svr_addr);
                 }
-                APPEND_NUM_STAT(i, "state", "%s",
+                APPEND_NUM_FMT_STAT("%s:%s", identity, "state", "%s",
                         state_text(sc->state));
                 if (sc->resps_suspended) {
-                    APPEND_NUM_STAT(i, "resps_waiting", "%d", sc->resps_suspended);
+                    APPEND_NUM_FMT_STAT("%s:%s", identity, "resps_waiting", "%d", sc->resps_suspended);
                 }
-                APPEND_NUM_STAT(i, "secs_since_last_cmd", "%d",
+                APPEND_NUM_FMT_STAT("%s:%s", identity, "secs_since_last_cmd", "%d",
                         current_time - sc->last_cmd_time);
             }
         }
+        mutex_unlock(&table->lock);
     }
 }
 
@@ -2608,7 +2572,7 @@ static unsigned disabled_listeners;
 static bool worker_conn_limit(void) {
     bool full;
     STATS_LOCK();
-    full = stats_state.curr_conns + stats_state.reserved_fds + pending_accepts >= settings.maxconns - 1;
+    full = admission_used() >= admission_limit();
     STATS_UNLOCK();
     return full;
 }
@@ -3077,7 +3041,7 @@ static void drive_machine(conn *c) {
             bool reserved = false;
             if (c->thread && !settings.maxconns_fast) {
                 STATS_LOCK();
-                if (stats_state.curr_conns + stats_state.reserved_fds + pending_accepts < settings.maxconns - 1) {
+                if (admission_used() < admission_limit()) {
                     pending_accepts++;
                     reserved = true;
                 }
@@ -3111,7 +3075,7 @@ static void drive_machine(conn *c) {
             bool reject = false;
             if (c->thread && !reserved) {
                 STATS_LOCK();
-                reject = stats_state.curr_conns + stats_state.reserved_fds + pending_accepts >= settings.maxconns - 1;
+                reject = admission_used() >= admission_limit();
                 if (reject) stats.rejected_conns++;
                 else {
                     pending_accepts++;
@@ -3143,7 +3107,7 @@ static void drive_machine(conn *c) {
                 } else if (c->thread) {
                     conn *client = conn_new(sfd, conn_new_cmd, EV_READ | EV_PERSIST,
                             READ_BUFFER_CACHED, c->transport, c->thread->base,
-                            ssl_v, c->tag, c->protocol, reserved);
+                            ssl_v, c->tag, c->protocol, reserved, c->thread);
                     if (client) {
                         reserved = false;
                         client->thread = c->thread;
@@ -3742,7 +3706,7 @@ static int server_socket_addresses(struct addrinfo *ai,
             }
             if (!(listen_conn_add = conn_new(sfd, conn_listening,
                                              EV_READ | EV_PERSIST, 0,
-                                             transport, owner->base, NULL, conntag, bproto, false))) {
+                                             transport, owner->base, NULL, conntag, bproto, false, owner))) {
                 fprintf(stderr, "failed to create listening connection\n");
                 mux_close(sfd);
                 return 1;
@@ -4106,7 +4070,7 @@ static int server_socket_unix(const char *path, int access_mask) {
     }
     if (!(listen_conn = conn_new(sfd, conn_listening,
                                  EV_READ | EV_PERSIST, 1,
-                                 local_transport, main_base, NULL, 0, settings.binding_protocol, false))) {
+                                 local_transport, main_base, NULL, 0, settings.binding_protocol, false, NULL))) {
         fprintf(stderr, "failed to create listening connection\n");
         exit(EXIT_FAILURE);
     }
@@ -5862,10 +5826,10 @@ static int memcached_main(int argc, char **argv) {
     if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS)) {
         if (settings.udpport || settings.socketpath || settings.ssl_enabled ||
                 settings.memory_file || settings.num_napi_ids || settings.sock_cookie_id ||
-                settings.idle_timeout || settings.sasl || settings.auth_file ||
+                settings.sasl || settings.auth_file ||
                 settings.drop_privileges || (username && !keep_root) || lock_memory) {
             fprintf(stderr, "mux worker supports TCP cache only: UDP, Unix sockets, TLS, "
-                    "persistence, NAPI/socket marks, idle timeout, authentication, "
+                    "persistence, NAPI/socket marks, authentication, "
                     "privilege changes and mlock are unsupported\n");
             return EX_USAGE;
         }
@@ -6068,17 +6032,19 @@ static int memcached_main(int argc, char **argv) {
      * as needed.
      */
 
-    if (getrlimit(RLIMIT_NOFILE, &rlim) != 0) {
-        fprintf(stderr, "failed to getrlimit number of files\n");
-        exit(EX_OSERR);
-    } else {
-        rlim.rlim_cur = settings.maxconns;
-        rlim.rlim_max = settings.maxconns;
-        if (setrlimit(RLIMIT_NOFILE, &rlim) != 0) {
-#ifndef MEMCACHED_DEBUG
-            fprintf(stderr, "failed to set rlimit for open files. Try starting as root or requesting smaller maxconns value.\n");
+    if (mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) {
+        if (getrlimit(RLIMIT_NOFILE, &rlim) != 0) {
+            fprintf(stderr, "failed to getrlimit number of files\n");
             exit(EX_OSERR);
+        } else {
+            rlim.rlim_cur = settings.maxconns;
+            rlim.rlim_max = settings.maxconns;
+            if (setrlimit(RLIMIT_NOFILE, &rlim) != 0) {
+#ifndef MEMCACHED_DEBUG
+                fprintf(stderr, "failed to set rlimit for open files. Try starting as root or requesting smaller maxconns value.\n");
+                exit(EX_OSERR);
 #endif
+            }
         }
     }
 

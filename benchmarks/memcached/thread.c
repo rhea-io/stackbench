@@ -49,6 +49,7 @@ struct conn_queue_item {
     enum network_transport     transport;
     enum conn_queue_item_modes mode;
     conn *c;
+    uint64_t generation;
     void    *ssl;
     uint64_t conntag;
     enum protocol bproto;
@@ -104,7 +105,7 @@ static bool serve_connections;
 
 
 static void notify_worker(LIBEVENT_THREAD *t, CQ_ITEM *item);
-static void notify_worker_fd(LIBEVENT_THREAD *t, int sfd, enum conn_queue_item_modes mode);
+static void notify_worker_command(LIBEVENT_THREAD *t, conn *c, enum conn_queue_item_modes mode);
 static CQ_ITEM *cqi_new(CQ *cq);
 static void cq_push(CQ *cq, CQ_ITEM *item);
 
@@ -194,7 +195,7 @@ void pause_threads(enum pause_thread_types type) {
 
     __atomic_store_n(&init_count, 0, __ATOMIC_RELEASE);
     for (i = 0; i < settings.num_threads; i++) {
-        notify_worker_fd(&threads[i], 0, queue_pause);
+        notify_worker_command(&threads[i], 0, queue_pause);
     }
     wait_for_thread_registration(settings.num_threads);
 }
@@ -217,7 +218,7 @@ void stop_threads(void) {
     __atomic_add_fetch(&pause_generation, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&init_count, 0, __ATOMIC_RELEASE);
     for (i = 0; i < settings.num_threads; i++) {
-        notify_worker_fd(&threads[i], 0, queue_stop);
+        notify_worker_command(&threads[i], 0, queue_stop);
     }
     wait_for_thread_registration(settings.num_threads);
 
@@ -334,6 +335,10 @@ static void cqi_free(CQ *cq, CQ_ITEM *item) {
 // much that will transfer from a synthetic benchmark.
 static void notify_worker(LIBEVENT_THREAD *t, CQ_ITEM *item) {
     cq_push(t->ev_queue, item);
+    if (!t->native_notify) {
+        __atomic_fetch_add(&t->n.pending, 1, __ATOMIC_RELEASE);
+        return;
+    }
 #ifdef HAVE_EVENTFD
     uint64_t u = 1;
     if (write(t->n.notify_event_fd, &u, sizeof(uint64_t)) != sizeof(uint64_t)) {
@@ -349,8 +354,7 @@ static void notify_worker(LIBEVENT_THREAD *t, CQ_ITEM *item) {
 #endif
 }
 
-// NOTE: An external func that takes a conn *c might be cleaner overall.
-static void notify_worker_fd(LIBEVENT_THREAD *t, int sfd, enum conn_queue_item_modes mode) {
+static void notify_worker_command(LIBEVENT_THREAD *t, conn *c, enum conn_queue_item_modes mode) {
     CQ_ITEM *item;
     while ( (item = cqi_new(t->ev_queue)) == NULL ) {
         // NOTE: most callers of this function cannot fail, but mallocs in
@@ -364,7 +368,8 @@ static void notify_worker_fd(LIBEVENT_THREAD *t, int sfd, enum conn_queue_item_m
     }
 
     item->mode = mode;
-    item->sfd = sfd;
+    item->c = c;
+    item->generation = c ? c->generation : 0;
     notify_worker(t, item);
 }
 
@@ -398,7 +403,14 @@ static void setup_thread_notify(LIBEVENT_THREAD *me, struct thread_notify *tn,
 /*
  * Set up a thread's information.
  */
+static void memcached_thread_notify_init(struct thread_notify *tn);
+
 static void setup_thread(LIBEVENT_THREAD *me) {
+    me->native_notify = mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS;
+    if (me->native_notify) {
+        memcached_thread_notify_init(&me->n);
+        memcached_thread_notify_init(&me->ion);
+    }
 #if defined(LIBEVENT_VERSION_NUMBER) && LIBEVENT_VERSION_NUMBER >= 0x02000101
     struct event_config *ev_config;
     ev_config = event_config_new();
@@ -417,8 +429,10 @@ static void setup_thread(LIBEVENT_THREAD *me) {
     }
 
     /* Listen for notifications from other threads */
-    setup_thread_notify(me, &me->n, thread_libevent_process);
-    setup_thread_notify(me, &me->ion, thread_libevent_ionotify);
+    if (me->native_notify) {
+        setup_thread_notify(me, &me->n, thread_libevent_process);
+        setup_thread_notify(me, &me->ion, thread_libevent_ionotify);
+    }
     pthread_mutex_init(&me->ion_lock, NULL);
     STAILQ_INIT(&me->ion_head);
 
@@ -484,6 +498,11 @@ static void setup_thread(LIBEVENT_THREAD *me) {
     thread_io_queue_add(me, IO_QUEUE_NONE, NULL, NULL);
 }
 
+/* EVLOOP_ONCE only returns after an active callback, not an empty epoll
+ * timeout. This libevent timer bounds control latency without a native fd. */
+static void worker_control_tick(evutil_socket_t fd, short which, void *arg) {
+}
+
 /*
  * Worker thread: main event loop
  */
@@ -495,6 +514,13 @@ static void worker_libevent(struct mux_worker *worker, void *arg) {
         thread_setname(me->thread_id, "mc-worker");
     }
     setup_thread(me); /* The event base and epoll belong to this worker. */
+    bool busy = mux_worker_capabilities() & MUX_WORKER_BUSY_POLL;
+    struct event control_tick;
+    if (!me->native_notify && !busy) {
+        struct timeval interval = { .tv_sec = 0, .tv_usec = 1000 };
+        event_assign(&control_tick, me->base, -1, EV_PERSIST, worker_control_tick, NULL);
+        if (event_add(&control_tick, &interval) != 0) abort();
+    }
 
     /* Any per-thread setup can happen here; memcached_thread_init() will block until
      * all threads have finished initializing.
@@ -510,10 +536,25 @@ static void worker_libevent(struct mux_worker *worker, void *arg) {
     mux_worker_ready(worker);
     register_thread_initialized();
     while (!event_base_got_exit(me->base)) {
-        if (event_base_loop(me->base, EVLOOP_ONCE) < 0) {
+        if (!me->native_notify) {
+            if (__atomic_load_n(&me->n.pending, __ATOMIC_ACQUIRE))
+                thread_libevent_process(-1, 0, me);
+            if (__atomic_load_n(&me->ion.pending, __ATOMIC_ACQUIRE))
+                thread_libevent_ionotify(-1, 0, me);
+        }
+        int flags = EVLOOP_ONCE;
+        if (!me->native_notify && (busy ||
+                __atomic_load_n(&me->n.pending, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&me->ion.pending, __ATOMIC_ACQUIRE)))
+            flags |= EVLOOP_NONBLOCK;
+        int result = event_base_loop(me->base, flags);
+        if (result < 0) {
             fprintf(stderr, "Worker event loop failed\n");
             abort();
         }
+        /* With no registered network events (startup), let runtime workers
+         * schedule normally rather than forcing a continuous busy loop. */
+        if (result == 1 && !me->native_notify && !busy) mux_worker_yield();
         // Run IO queues after the event loop to catch things like
         // re-submissions from proxy callbacks.
         thread_io_queue_submit(me);
@@ -534,7 +575,9 @@ static void worker_libevent(struct mux_worker *worker, void *arg) {
     }
     if (me->listeners) event_del(&me->listen_retry);
     conn_close_worker(me);
+    if (!me->native_notify && !busy) event_del(&control_tick);
     event_base_free(me->base);
+    if (me->native_notify) {
 #ifdef HAVE_EVENTFD
     close(me->n.notify_event_fd);
     close(me->ion.notify_event_fd);
@@ -544,6 +587,7 @@ static void worker_libevent(struct mux_worker *worker, void *arg) {
     close(me->ion.notify_receive_fd);
     close(me->ion.notify_send_fd);
 #endif
+    }
     cache_destroy(me->ev_queue->cache);
     free(me->ev_queue);
 }
@@ -552,37 +596,40 @@ static void worker_libevent(struct mux_worker *worker, void *arg) {
 // save both throughput and overall latency.
 #define MAX_PIPE_EVENTS 32
 
-// dedicated worker thread notify system for IO objects.
-static void thread_libevent_ionotify(evutil_socket_t fd, short which, void *arg) {
-    LIBEVENT_THREAD *me = arg;
-    uint64_t ev_count = 0;
-    iop_head_t head;
-
-    STAILQ_INIT(&head);
+/* Reading a native wakeup is separate from draining in-memory work. */
+static uint64_t notification_count(evutil_socket_t fd) {
+    if (fd < 0) return MAX_PIPE_EVENTS;
 #ifdef HAVE_EVENTFD
-    if (read(fd, &ev_count, sizeof(uint64_t)) != sizeof(uint64_t)) {
-        if (settings.verbose > 0)
-            fprintf(stderr, "Can't read from libevent pipe\n");
-        return;
-    }
+    uint64_t count;
+    if (read(fd, &count, sizeof(count)) == sizeof(count)) return count;
 #else
     char buf[MAX_PIPE_EVENTS];
-
-    ev_count = read(fd, buf, MAX_PIPE_EVENTS);
-    if (ev_count == 0) {
-        if (settings.verbose > 0)
-            fprintf(stderr, "Can't read from libevent pipe\n");
-        return;
-    }
+    ssize_t count = read(fd, buf, sizeof(buf));
+    if (count > 0) return count;
 #endif
+    if (settings.verbose > 0)
+        fprintf(stderr, "Cannot read worker notification\n");
+    return 0;
+}
 
-    // pull entire queue and zero the thread head.
-    // need to do this after reading a syscall as we are only guaranteed to
-    // get syscalls if the queue is empty.
+static void thread_libevent_ionotify(evutil_socket_t fd, short which, void *arg) {
+    LIBEVENT_THREAD *me = arg;
+    iop_head_t head;
+    STAILQ_INIT(&head);
+    if (!notification_count(fd)) return;
+
     mutex_lock(&me->ion_lock);
-    STAILQ_CONCAT(&head, &me->ion_head);
+    if (me->native_notify) {
+        STAILQ_CONCAT(&head, &me->ion_head);
+    } else {
+        for (int n = 0; n < MAX_PIPE_EVENTS && !STAILQ_EMPTY(&me->ion_head); n++) {
+            io_pending_t *io = STAILQ_FIRST(&me->ion_head);
+            STAILQ_REMOVE_HEAD(&me->ion_head, iop_next);
+            STAILQ_INSERT_TAIL(&head, io, iop_next);
+        }
+        __atomic_store_n(&me->ion.pending, !STAILQ_EMPTY(&me->ion_head), __ATOMIC_RELEASE);
+    }
     mutex_unlock(&me->ion_lock);
-
     while (!STAILQ_EMPTY(&head)) {
         io_pending_t *io = STAILQ_FIRST(&head);
         STAILQ_REMOVE_HEAD(&head, iop_next);
@@ -598,33 +645,20 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
     LIBEVENT_THREAD *me = arg;
     CQ_ITEM *item;
     conn *c;
-    uint64_t ev_count = 0; // max number of events to loop through this run.
-#ifdef HAVE_EVENTFD
-    // NOTE: unlike pipe we aren't limiting the number of events per read.
-    // However we do limit the number of queue pulls to what the count was at
-    // the time of this function firing.
-    if (read(fd, &ev_count, sizeof(uint64_t)) != sizeof(uint64_t)) {
-        if (settings.verbose > 0)
-            fprintf(stderr, "Can't read from libevent pipe\n");
-        return;
+    uint64_t ev_count = notification_count(fd);
+    if (!me->native_notify) {
+        unsigned pending = __atomic_load_n(&me->n.pending, __ATOMIC_ACQUIRE);
+        if (ev_count > pending) ev_count = pending;
     }
-#else
-    char buf[MAX_PIPE_EVENTS];
 
-    ev_count = read(fd, buf, MAX_PIPE_EVENTS);
-    if (ev_count == 0) {
-        if (settings.verbose > 0)
-            fprintf(stderr, "Can't read from libevent pipe\n");
-        return;
-    }
-#endif
-
-    for (int x = 0; x < ev_count; x++) {
+    for (uint64_t x = 0; x < ev_count; x++) {
         item = cq_pop(me->ev_queue);
         if (item == NULL) {
             return;
         }
 
+        if (!me->native_notify)
+            __atomic_fetch_sub(&me->n.pending, 1, __ATOMIC_ACQ_REL);
         switch (item->mode) {
             case queue_new_conn:
                 item->sfd = mux_socket_acquire(item->transfer);
@@ -636,7 +670,7 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
                 item->transfer = NULL;
                 c = conn_new(item->sfd, item->init_state, item->event_flags,
                                    item->read_buffer_size, item->transport,
-                                   me->base, item->ssl, item->conntag, item->bproto, false);
+                                   me->base, item->ssl, item->conntag, item->bproto, false, me);
                 if (c == NULL) {
                     if (IS_UDP(item->transport)) {
                         fprintf(stderr, "Can't listen for events on UDP socket\n");
@@ -679,12 +713,14 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
                 register_thread_initialized();
                 break;
             case queue_timeout:
-                /* a client socket timed out */
-                conn_close_idle(conns[item->sfd]);
+                /* Evaluate current objects on their owner, not stale fd snapshots. */
+                conn_timeout_worker(me);
                 break;
             case queue_redispatch:
                 /* a side thread redispatched a client connection */
-                conn_worker_readd(conns[item->sfd]);
+                if (item->c->generation == item->generation &&
+                        item->c->state != conn_closed)
+                    conn_worker_readd(item->c);
                 break;
             case queue_stop:
                 /* asked to stop */
@@ -843,15 +879,16 @@ void dispatch_conn_new(int sfd, enum conn_states init_state, int event_flags,
  * any side thread borrowing a connection.
  */
 void redispatch_conn(conn *c) {
-    notify_worker_fd(c->thread, c->sfd, queue_redispatch);
+    notify_worker_command(c->thread, c, queue_redispatch);
 }
 
-void timeout_conn(conn *c) {
-    notify_worker_fd(c->thread, c->sfd, queue_timeout);
+void timeout_conns(void) {
+    for (int i = 0; i < settings.num_threads; i++)
+        notify_worker_command(&threads[i], NULL, queue_timeout);
 }
 #ifdef PROXY
 void proxy_reload_notify(LIBEVENT_THREAD *t) {
-    notify_worker_fd(t, 0, queue_proxy_reload);
+    notify_worker_command(t, 0, queue_proxy_reload);
 }
 #endif
 
@@ -863,7 +900,10 @@ void return_io_pending(io_pending_t *io) {
         do_notify = true;
     }
     STAILQ_INSERT_TAIL(&t->ion_head, io, iop_next);
+    if (!t->native_notify)
+        __atomic_store_n(&t->ion.pending, 1, __ATOMIC_RELEASE);
     mutex_unlock(&t->ion_lock);
+    if (!t->native_notify) return;
 
     // skip the syscall if there was already data in the queue, as it's
     // already been notified.
@@ -1166,8 +1206,6 @@ void memcached_thread_init(int nthreads, void *arg) {
     }
 
     for (i = 0; i < nthreads; i++) {
-        memcached_thread_notify_init(&threads[i].n);
-        memcached_thread_notify_init(&threads[i].ion);
 #ifdef EXTSTORE
         threads[i].storage = arg;
 #endif
@@ -1197,7 +1235,7 @@ void memcached_thread_init(int nthreads, void *arg) {
  * later executor must bind those same addresses and ports or startup fails. */
 int memcached_thread_listen(void) {
     for (int i = 0; i < settings.num_threads; i++) {
-        notify_worker_fd(&threads[i], 0, queue_listen);
+        notify_worker_command(&threads[i], 0, queue_listen);
         int result;
         while (!(result = __atomic_load_n(&threads[i].listener_result, __ATOMIC_ACQUIRE)))
             mux_worker_yield();

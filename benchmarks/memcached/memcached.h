@@ -709,6 +709,7 @@ typedef struct io_queue_s {
 } io_queue_t;
 
 struct thread_notify {
+    unsigned pending; /* atomic queue length/indicator for userspace workers */
     struct event notify_event;  /* listen event for notify pipe or eventfd */
 #ifdef HAVE_EVENTFD
     int notify_event_fd;        /* notify counter */
@@ -720,6 +721,7 @@ struct thread_notify {
 
 typedef struct _mc_resp_bundle mc_resp_bundle;
 typedef struct {
+    bool native_notify;
     struct mux_worker *worker;
     pthread_t thread_id;        /* unique ID of this thread */
     struct event_base *base;    /* libevent handle this thread uses */
@@ -837,6 +839,7 @@ struct _io_pending_t {
  * The structure representing a connection into memcached.
  */
 struct conn {
+    uint64_t generation; /* owner-only reuse counter; queued commands carry a snapshot */
     sasl_conn_t *sasl_conn;
     int    sfd;
     bool sasl_started;
@@ -920,9 +923,6 @@ struct conn {
     ssize_t (*write)(conn *c, void *buf, size_t count);
 };
 
-/* array of conn structures, indexed by file descriptor */
-extern conn **conns;
-
 /* current time of day (updated periodically) */
 extern volatile rel_time_t current_time;
 
@@ -966,7 +966,7 @@ void conn_io_queue_return(io_pending_t *io);
 
 conn *conn_new(const int sfd, const enum conn_states init_state, const int event_flags, const int read_buffer_size,
     enum network_transport transport, struct event_base *base, void *ssl, uint64_t conntag, enum protocol bproto,
-    bool reserved); /* Consumed on success only; caller releases on failure. */
+    bool reserved, LIBEVENT_THREAD *owner); /* Consumed on success only; caller releases on failure. */
 
 void conn_worker_readd(conn *c);
 extern int daemonize(int nochdir, int noclose);
@@ -994,7 +994,8 @@ int memcached_thread_listen(void);
 void memcached_thread_start(void);
 int server_sockets_worker(LIBEVENT_THREAD *thread);
 void redispatch_conn(conn *c);
-void timeout_conn(conn *c);
+void timeout_conns(void);
+void conn_timeout_worker(LIBEVENT_THREAD *thread);
 #ifdef PROXY
 void proxy_reload_notify(LIBEVENT_THREAD *t);
 #endif

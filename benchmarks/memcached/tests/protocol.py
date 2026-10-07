@@ -100,7 +100,7 @@ def features(host, port, restricted):
                 text(s, b"after-dump", b"redispatched")
 
 
-def near_limit(host, port, fast):
+def near_limit(host, port, fast, restricted):
     """Race eight clients for the last slots; then exceed the limit."""
     sockets = []
 
@@ -139,7 +139,9 @@ def near_limit(host, port, fast):
         while (response := line(control)) != b"END\r\n":
             listeners += response.endswith(b":state conn_listening\r\n")
         assert listeners == 4, listeners
-        capacity = initial[b"max_connections"] - 1 - initial[b"reserved_fds"] - listeners
+        capacity = initial[b"max_connections"]
+        if not restricted:
+            capacity -= 1 + initial[b"reserved_fds"] + listeners
         width = 8
         assert capacity > width + 1, capacity
         for _ in range(capacity - width - 1):
@@ -268,7 +270,7 @@ def main():
                         time.sleep(0.05)
 
                 if args.near_limit:
-                    near_limit(args.host, port, fast=sig == signal.SIGTERM)
+                    near_limit(args.host, port, fast=sig == signal.SIGTERM, restricted=args.restricted)
                     proc.send_signal(sig)
                     assert proc.wait(timeout=15) == 0, "unclean signal exit"
                     continue
