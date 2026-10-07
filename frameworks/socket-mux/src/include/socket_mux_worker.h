@@ -23,7 +23,9 @@ enum {
     /* Backend initialization permits subsequent process fork/daemonization. */
     MUX_WORKER_FORK = 1u << 3,
     /* Network descriptors may be passed to native socket syscalls/sendfile. */
-    MUX_WORKER_NATIVE_SOCKETS = 1u << 4
+    MUX_WORKER_NATIVE_SOCKETS = 1u << 4,
+    /* Native busy-poll network execution (not control-plane notifications). */
+    MUX_WORKER_BUSY_POLL = 1u << 5
 };
 /* Native control threads only. Configs are copied, args remain caller-owned.
  * On partial failure *out is joinable: stop callbacks before joining.

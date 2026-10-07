@@ -119,6 +119,9 @@ unsigned mux_worker_capabilities(void)
 #if defined(USE_LINUX) || defined(USE_EPOLL_URING)
         | MUX_WORKER_FORK | MUX_WORKER_NATIVE_SOCKETS
 #endif
+#if defined(USE_IX) || defined(USE_MTCP) || defined(USE_TAS)
+        | MUX_WORKER_BUSY_POLL
+#endif
         ;
 #endif
 }
