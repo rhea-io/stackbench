@@ -4,7 +4,7 @@ repos:
     hooks:
       # Preserve the vendored Caladan source and upstream patch bytes.
       - id: trailing-whitespace
-        exclude: ^stacks/caladan/
+        exclude: ^stacks/caladan/|\.patch$
       - id: end-of-file-fixer
         exclude: ^stacks/caladan/
       - id: check-yaml
