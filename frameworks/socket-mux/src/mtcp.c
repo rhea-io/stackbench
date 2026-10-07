@@ -15,9 +15,21 @@
 #include "mtcp.h"
 #include "socket_profile.h"
 #include "socket_mux.h"
-#include "owned_fd.h"
+#include "backend_context.h"
+
+_Static_assert(EPOLL_CTL_ADD == (uint32_t)MTCP_EPOLL_CTL_ADD &&
+               EPOLL_CTL_DEL == (uint32_t)MTCP_EPOLL_CTL_DEL &&
+               EPOLL_CTL_MOD == (uint32_t)MTCP_EPOLL_CTL_MOD &&
+               EPOLLIN == (uint32_t)MTCP_EPOLLIN && EPOLLOUT == (uint32_t)MTCP_EPOLLOUT &&
+               EPOLLERR == (uint32_t)MTCP_EPOLLERR && EPOLLHUP == (uint32_t)MTCP_EPOLLHUP &&
+               EPOLLRDHUP == (uint32_t)MTCP_EPOLLRDHUP && EPOLLPRI == (uint32_t)MTCP_EPOLLPRI &&
+               EPOLLRDNORM == (uint32_t)MTCP_EPOLLRDNORM && EPOLLRDBAND == (uint32_t)MTCP_EPOLLRDBAND &&
+               EPOLLWRNORM == (uint32_t)MTCP_EPOLLWRNORM && EPOLLWRBAND == (uint32_t)MTCP_EPOLLWRBAND &&
+               EPOLLMSG == (uint32_t)MTCP_EPOLLMSG && EPOLLONESHOT == (uint32_t)MTCP_EPOLLONESHOT &&
+               EPOLLET == (uint32_t)MTCP_EPOLLET, "mTCP epoll values differ");
 
 __thread mctx_t mtcp_context;
+static _Thread_local int network_epoll = -1;
 
 int mux_init(struct mux_initializer* initializer) {
     printf("use mTCP backend\n");
@@ -28,6 +40,7 @@ int mux_init(struct mux_initializer* initializer) {
 }
 
 int mux_fini() {
+    mux_context_fini();
     return 0;
 }
 
@@ -36,22 +49,22 @@ int mux_thread_init(BACKEND_THREAD_INITIALIZER* initializer) {
     if (!initializer || initializer->index < 0) { errno = EINVAL; return -1; }
     if (mtcp_getconf(&conf)) return -1;
     if (initializer->index >= conf.num_cores) { errno = EINVAL; return -1; }
-    if (mux_owned_thread_index() >= 0) {
-        if (mux_owned_thread_index() == initializer->index) return 0;
+    if (mux_context_index() >= 0) {
+        if (mux_context_index() == initializer->index) return 0;
         errno = EBUSY;
         return -1;
     }
-    if (mux_owned_thread_init(initializer->index)) return -1;
+    if (mux_context_init(initializer->index)) return -1;
     mtcp_context = mtcp_create_context(initializer->index);
     if (!mtcp_context) {
         int error = errno < 0 ? -errno : errno ? errno : EIO;
-        mux_owned_thread_fini();
+        mux_context_fini();
         errno = error;
         return -1;
     }
     if (mtcp_core_affinitize(initializer->index)) {
         int error = errno < 0 ? -errno : errno ? errno : EIO;
-        mux_owned_thread_fini();
+        mux_context_fini();
         errno = error;
         return -1;
     }
@@ -60,14 +73,11 @@ int mux_thread_init(BACKEND_THREAD_INITIALIZER* initializer) {
 }
 
 int mux_listen_epoll_postprocess(int listenfd, int epollfd, BACKEND_THREAD_INITIALIZER* initializer) {
-    if (mux_owned_socket(listenfd) < 0) return -1;
-    int kind = mux_owned_kind(epollfd);
-    if (kind != 2) { errno = kind < 0 ? -kind : EBADF; return -1; }
     return 0;
 }
 
 int mux_listen_postprocess(int sockfd) {
-    return mux_owned_socket(sockfd) < 0 ? -1 : 0;
+    return 0;
 }
 
 int mux_epoll_timeout(int timeout) {
@@ -79,11 +89,11 @@ int mux_sync() {
 }
 
 int mux_socket_process_error(int fd) {
-    return mux_owned_socket(fd) < 0 ? -1 : 1;
+    return 1;
 }
 
 int mux_socket(int domain, int type, int protocol) {
-    if (mux_owned_thread_index() < 0) { errno = EPERM; return -1; }
+    if (mux_context_index() < 0) { errno = EPERM; return -1; }
     LIKWID_SWITCH_TO_STACK_REGION;
     int rc = mtcp_socket(mtcp_context, domain, type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC), protocol);
     if (rc >= 0 && (type & SOCK_NONBLOCK) && mtcp_setsock_nonblock(mtcp_context, rc)) {
@@ -93,82 +103,83 @@ int mux_socket(int domain, int type, int protocol) {
         rc = -1;
     }
     LIKWID_EXIT_FROM_STACK_REGION;
-    return mux_owned_wrap(rc, 1, type & SOCK_CLOEXEC);
+    return rc;
 }
 
 int mux_close(int sockfd) {
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mux_owned_close(sockfd);
+    int rc;
+    if (network_epoll >= 0 && sockfd == network_epoll) {
+        /* Interests live on native sockets, not on the mTCP epoll object. */
+        struct mtcp_conf conf;
+        if (mtcp_getconf(&conf)) { rc = -1; goto out; }
+        for (int fd = 0; fd < conf.max_concurrency; ++fd)
+            if (fd != sockfd) mtcp_epoll_ctl(mtcp_context, sockfd, MTCP_EPOLL_CTL_DEL, fd, NULL);
+        network_epoll = -1;
+    } else if (mtcp_getsock_abort(mtcp_context, sockfd) > 0) {
+        rc = mtcp_abort(mtcp_context, sockfd);
+        if (!rc || (errno != ENOTCONN && errno != ENOTSOCK)) goto out;
+    }
+    rc = mtcp_close(mtcp_context, sockfd);
+out:
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
 
 int mux_shutdown(int sockfd, int how) {
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) return -1;
     errno = ENOTSUP;
     return -1;
 }
 
 int mux_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) return -1;
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mtcp_bind(mtcp_context, backend_fd, addr, addrlen);
+    int rc = mtcp_bind(mtcp_context, sockfd, addr, addrlen);
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
 
 int mux_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) return -1;
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mtcp_connect(mtcp_context, backend_fd, addr, addrlen);
+    int rc = mtcp_connect(mtcp_context, sockfd, addr, addrlen);
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
 
 int mux_listen(int sockfd, int backlog) {
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) return -1;
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mtcp_listen(mtcp_context, backend_fd, backlog);
+    int rc = mtcp_listen(mtcp_context, sockfd, backlog);
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
 
 int mux_accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) return -1;
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mtcp_accept(mtcp_context, backend_fd, addr, addrlen);
+    int rc = mtcp_accept(mtcp_context, sockfd, addr, addrlen);
     LIKWID_EXIT_FROM_STACK_REGION;
-    return mux_owned_wrap(rc, 1, 0);
+    return rc;
 }
 
 int mux_fcntl(int sockfd, int cmd, ...) {
-    int kind = mux_owned_kind(sockfd);
-    if (kind != 1 && kind != 2) { errno = kind < 0 ? -kind : EBADF; return -1; }
-    if (cmd == F_GETFD) return fcntl(sockfd, cmd);
     va_list args;
     va_start(args, cmd);
-    if (cmd == F_SETFD) {
-        int flags = va_arg(args, int);
-        va_end(args);
-        return fcntl(sockfd, cmd, flags);
-    }
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) { va_end(args); return -1; }
     LIKWID_SWITCH_TO_STACK_REGION;
     int rc = -1;
-    if (cmd == F_GETFL) {
-        rc = mtcp_getsock_nonblock(mtcp_context, backend_fd);
+    /* Engine-local handles do not survive exec. */
+    if (cmd == F_GETFD) {
+        rc = mtcp_getsock_nonblock(mtcp_context, sockfd);
+        if (rc >= 0) rc = FD_CLOEXEC;
+    } else if (cmd == F_SETFD) {
+        int flags = va_arg(args, int);
+        if (flags != FD_CLOEXEC) errno = ENOTSUP;
+        else { rc = mtcp_getsock_nonblock(mtcp_context, sockfd); if (rc >= 0) rc = 0; }
+    } else if (cmd == F_GETFL) {
+        rc = mtcp_getsock_nonblock(mtcp_context, sockfd);
         if (rc >= 0) rc = O_RDWR | (rc ? O_NONBLOCK : 0);
     } else if (cmd == F_SETFL) {
         int flags = va_arg(args, int);
         if ((flags & ~(O_NONBLOCK | O_ACCMODE)) || !(flags & O_NONBLOCK))
             errno = ENOTSUP;
-        else rc = mtcp_setsock_nonblock(mtcp_context, backend_fd);
+        else rc = mtcp_setsock_nonblock(mtcp_context, sockfd);
     } else errno = ENOTSUP;
     va_end(args);
     LIKWID_EXIT_FROM_STACK_REGION;
@@ -176,18 +187,14 @@ int mux_fcntl(int sockfd, int cmd, ...) {
 }
 
 int mux_getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen) {
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) return -1;
 
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mtcp_getsockopt(mtcp_context, backend_fd, level, optname, optval, optlen);
+    int rc = mtcp_getsockopt(mtcp_context, sockfd, level, optname, optval, optlen);
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
 
 int mux_setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen) {
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) return -1;
     if (!optval) { errno = EFAULT; return -1; }
     if (level == SOL_SOCKET && optname == SO_REUSEPORT) {
         if (optlen < sizeof(int)) { errno = EINVAL; return -1; }
@@ -205,52 +212,43 @@ int mux_setsockopt(int sockfd, int level, int optname, const void *optval, sockl
         memcpy(&linger, optval, sizeof(linger));
         /* The backend implements abort-on-close only, not timed linger. */
         if (linger.l_onoff && !linger.l_linger)
-            return mtcp_setsockopt(mtcp_context, backend_fd, level, optname, optval, optlen);
-        if (!linger.l_onoff && !mtcp_getsock_abort(mtcp_context, backend_fd)) return 0;
+            return mtcp_setsockopt(mtcp_context, sockfd, level, optname, optval, optlen);
+        if (!linger.l_onoff && !mtcp_getsock_abort(mtcp_context, sockfd)) return 0;
     }
     errno = ENOTSUP;
     return -1;
 }
 
 int mux_remote_getsockname(int core, int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
-    if (mux_owned_socket(sockfd) < 0) return -1;
-    if (core != mux_owned_thread_index()) { errno = EXDEV; return -1; }
+    if (core != mux_context_index()) { errno = EXDEV; return -1; }
     return mux_getsockname(sockfd, addr, addrlen);
 }
 
 int mux_getsockname(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) return -1;
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mtcp_getsockname(mtcp_context, backend_fd, addr, addrlen);
+    int rc = mtcp_getsockname(mtcp_context, sockfd, addr, addrlen);
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
 
 int mux_getpeername(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) return -1;
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mtcp_getpeername(mtcp_context, backend_fd, addr, addrlen);
+    int rc = mtcp_getpeername(mtcp_context, sockfd, addr, addrlen);
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
 
 ssize_t mux_read(int fd, void *buf, size_t count) {
-    int backend_fd = mux_owned_socket(fd);
-    if (backend_fd < 0) return -1;
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mtcp_read(mtcp_context, backend_fd, buf, count);
+    int rc = mtcp_read(mtcp_context, fd, buf, count);
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
 
 ssize_t mux_readv(int fd, const struct iovec *iov, int iovcnt) {
-    int backend_fd = mux_owned_socket(fd);
-    if (backend_fd < 0) return -1;
     int len = 0, ret = 0, i;
     for (i = 0; i < iovcnt; i++) {
-        ret = mtcp_read(mtcp_context, backend_fd, iov[i].iov_base, iov[i].iov_len);
+        ret = mtcp_read(mtcp_context, fd, iov[i].iov_base, iov[i].iov_len);
         if (ret > 0)
             len += ret;
         if (ret != iov[i].iov_len)
@@ -265,65 +263,49 @@ ssize_t mux_readv(int fd, const struct iovec *iov, int iovcnt) {
 }
 
 ssize_t mux_recv(int sockfd, void *buf, size_t len, int flags) {
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) return -1;
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mtcp_recv(mtcp_context, backend_fd, buf, len, flags);
+    int rc = mtcp_recv(mtcp_context, sockfd, buf, len, flags);
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
 
 ssize_t mux_recvfrom(int sockfd, void *buf, size_t len, int flags, struct sockaddr *src_addr, socklen_t *addrlen) {
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) return -1;
     errno = ENOTSUP;
     return -1;
 }
 
 ssize_t mux_recvmsg(int sockfd, struct msghdr *msg, int flags) {
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) return -1;
     errno = ENOTSUP;
     return -1;
 }
 
 ssize_t mux_write(int fd, const void *buf, size_t count) {
-    int backend_fd = mux_owned_socket(fd);
-    if (backend_fd < 0) return -1;
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mtcp_write(mtcp_context, backend_fd, buf, count);
+    int rc = mtcp_write(mtcp_context, fd, buf, count);
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
 
 ssize_t mux_writev(int fd, const struct iovec *iov, int iovcnt) {
-    int backend_fd = mux_owned_socket(fd);
-    if (backend_fd < 0) return -1;
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mtcp_writev(mtcp_context, backend_fd, iov, iovcnt);
+    int rc = mtcp_writev(mtcp_context, fd, iov, iovcnt);
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
 
 ssize_t mux_send(int sockfd, const void *buf, size_t len, int flags) {
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) return -1;
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mtcp_write(mtcp_context, backend_fd, buf, len);
+    int rc = mtcp_write(mtcp_context, sockfd, buf, len);
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
 
 ssize_t mux_sendto(int sockfd, const void *buf, size_t len, int flags, const struct sockaddr *dest_addr, socklen_t addrlen) {
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) return -1;
     errno = ENOTSUP;
     return -1;
 }
 
 ssize_t mux_sendmsg(int sockfd, const struct msghdr *msg, int flags) {
-    int backend_fd = mux_owned_socket(sockfd);
-    if (backend_fd < 0) return -1;
     int len = 0, ret = 0, i;
     for (i = 0; i < msg->msg_iovlen; i++) {
         ret = mux_send(sockfd, msg->msg_iov[i].iov_base, msg->msg_iov[i].iov_len, flags);
@@ -345,27 +327,48 @@ int mux_epoll_create(int size) {
 }
 
 int mux_epoll_create1(int flags) {
+    if (flags & ~EPOLL_CLOEXEC) { errno = EINVAL; return -1; }
+    if (!mtcp_context) { errno = EPERM; return -1; }
+    if (network_epoll >= 0) { errno = EOPNOTSUPP; return -1; }
     struct mtcp_conf conf;
     if (mtcp_getconf(&conf)) return -1;
     if (conf.max_concurrency <= 0 || conf.max_concurrency > INT_MAX / 3) {
         errno = EINVAL; return -1;
     }
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mux_owned_epoll_create(conf.max_concurrency * 3, flags);
+    int rc = mtcp_epoll_create(mtcp_context, conf.max_concurrency * 3);
+    if (rc >= 0) network_epoll = rc;
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
 
 int mux_epoll_ctl(int epfd, int op, int fd, EPOLL_EVENT_TYPE *event) {
+    if (op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD && op != EPOLL_CTL_DEL) {
+        errno = EINVAL; return -1;
+    }
+    if (op != EPOLL_CTL_DEL && !event) { errno = EFAULT; return -1; }
+    struct mtcp_epoll_event copy = {0};
+    if (event) { copy.events = event->events; copy.data.u64 = event->data.u64; }
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mux_owned_epoll_ctl(epfd, op, fd, event);
+    int rc = mtcp_epoll_ctl(mtcp_context, epfd, op, fd, &copy);
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
 
 int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeout) {
+    if (maxevents <= 0 || maxevents > INT_MAX / (int)sizeof(*events)) {
+        errno = EINVAL; return -1;
+    }
+    if (!events) { errno = EFAULT; return -1; }
+    /* Bounded stack conversion: mTCP's event layout differs from Linux's. */
+    struct mtcp_epoll_event batch[64];
+    if (maxevents > 64) maxevents = 64;
     LIKWID_SWITCH_TO_STACK_REGION;
-    int rc = mux_owned_epoll_wait(epfd, events, maxevents, timeout);
+    int rc = mtcp_epoll_wait(mtcp_context, epfd, batch, maxevents, timeout);
+    for (int i = 0; i < rc; ++i) {
+        events[i].events = batch[i].events;
+        events[i].data.u64 = batch[i].data.u64;
+    }
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }

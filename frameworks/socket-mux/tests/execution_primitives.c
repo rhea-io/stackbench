@@ -42,16 +42,29 @@ static void native_tcp(void)
     assert(!mux_getsockname(listener, (void *)&addr, &len));
     int client = mux_socket(AF_INET, SOCK_STREAM, 0);
     assert(client >= 0 && !mux_connect(client, (void *)&addr, sizeof(addr)));
-    int server = mux_accept(listener, NULL, NULL), p[2];
-    assert(server >= 0 && !pipe(p));
-    assert(mux_write(client, "x", 1) == 1 && write(p[1], "y", 1) == 1);
-    struct pollfd fds[] = {{server, POLLIN, 0}, {p[0], POLLIN, 0}, {-1, POLLIN, 0}};
+    int server = mux_accept(listener, NULL, NULL);
+    assert(server >= 0);
+    assert(mux_write(client, "x", 1) == 1);
+    struct pollfd fds[] = {{server, POLLIN, 0}, {server, POLLIN, 0}, {-1, POLLIN, 0}};
     assert(mux_poll(fds, 3, 100) == 2);
     assert(fds[0].revents == POLLIN && fds[1].revents == POLLIN && !fds[2].revents);
-    fd_set rd; FD_ZERO(&rd); FD_SET(server, &rd); FD_SET(p[0], &rd);
+    fd_set rd; FD_ZERO(&rd); FD_SET(server, &rd);
     struct timeval tv = {0};
-    assert(mux_select((server > p[0] ? server : p[0]) + 1, &rd, NULL, NULL, &tv) == 2);
-    assert(!close(p[0]) && !close(p[1]));
+    assert(mux_select(server + 1, &rd, NULL, NULL, &tv) == 1);
+    int ep = mux_epoll_create1(0);
+    assert(ep >= 0);
+    struct epoll_event ev = {.events = EPOLLIN, .data.u64 = UINT64_C(0xfedcba9876543210)}, out;
+    assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, server, &ev));
+    assert(mux_epoll_wait(ep, &out, 1, 100) == 1 && out.data.u64 == ev.data.u64);
+    char byte;
+    assert(mux_read(server, &byte, 1) == 1 && byte == 'x');
+    uint64_t start = now_us();
+    assert(!mux_poll(fds, 3, 4));
+    assert(now_us() - start >= 3000);
+    assert(!mux_shutdown(client, SHUT_WR));
+    assert(mux_epoll_wait(ep, &out, 1, 100) == 1 && out.data.u64 == ev.data.u64);
+    assert(!mux_read(server, &byte, 1)); /* TCP EOF remains readable. */
+    assert(!mux_close(ep));
     assert(!mux_close(server) && !mux_close(client) && !mux_close(listener));
 }
 #endif
@@ -70,43 +83,41 @@ static int entry(int argc, char **argv)
         assert(!mux_worker_spawn(&children[i], &config, producer));
     }
     for (unsigned i = 0; i < 4; ++i)
-        assert(!mux_worker_join(children[i])); /* all sources gone; no fd reuse */
+        assert(!mux_worker_join(children[i])); /* tokens outlive their source workers */
     for (unsigned i = 0; i < 4; ++i) {
+#ifdef USE_LINUX
         assert(fcntl(messages[i].fd, F_GETFD) >= 0);
+#endif
         if (i & 1) assert(!mux_socket_discard(messages[i].token));
         else {
             int fd = mux_socket_acquire(messages[i].token);
-            assert(fd == messages[i].fd && !mux_close(fd));
+            assert(fd >= 0);
+#ifdef USE_LINUX
+            assert(fd == messages[i].fd);
+#endif
+            assert(!mux_close(fd));
         }
+#ifdef USE_LINUX
         assert(fcntl(messages[i].fd, F_GETFD) == -1);
+#endif
     }
     struct mux_worker_config config = {.cpu = -1};
     assert(!mux_worker_spawn(&children[0], &config, early));
     assert(mux_worker_join(children[0]) == -ECANCELED);
     assert(local == mux_worker_local(&key, sizeof(int)) && *local == 9);
-    int p[2]; assert(!pipe2(p, O_NONBLOCK | O_CLOEXEC));
-    int ep = mux_epoll_create1(0); assert(ep >= 0);
-    struct epoll_event ev = {.events = EPOLLIN, .data.u64 = 123}, out;
-    assert(!mux_epoll_ctl_native(ep, EPOLL_CTL_ADD, p[0], &ev));
-    assert(write(p[1], "x", 1) == 1);
-    assert(mux_epoll_wait(ep, &out, 1, 0) == 1 && out.data.u64 == 123);
-    assert(!mux_close(ep));
-    char byte; assert(read(p[0], &byte, 1) == 1);
-    struct pollfd fd = {p[0], POLLIN, 0};
+    assert(!(mux_worker_capabilities() & MUX_WORKER_BUSY_POLL));
     uint64_t start = now_us();
-    assert(!mux_poll(&fd, 1, 4));
+    assert(!mux_poll(NULL, 0, 4));
     assert(now_us() - start >= 3000);
-    assert(!close(p[1]));
-    /* poll returns unconditional HUP, but select must not report writable. */
     for (int wait_ms = 4; wait_ms <= 30; wait_ms += 26) {
-        fd_set wr; FD_ZERO(&wr); FD_SET(p[0], &wr);
         struct timeval wait = {.tv_usec = wait_ms * 1000};
         start = now_us();
-        assert(!mux_select(p[0] + 1, NULL, &wr, NULL, &wait));
+        assert(!mux_select(0, NULL, NULL, NULL, &wait));
         assert(now_us() - start >= (uint64_t)wait_ms * 1000);
-        assert(!FD_ISSET(p[0], &wr));
     }
-    assert(!close(p[0]));
+    int closed = mux_socket(AF_INET, SOCK_STREAM, 0);
+    assert(closed >= 0 && !mux_close(closed));
+    struct pollfd fd = {closed, POLLIN, 0};
     assert(mux_poll(&fd, 1, 0) == 1 && fd.revents == POLLNVAL);
     fd_set rd; FD_ZERO(&rd); FD_SET(fd.fd, &rd);
     struct timeval tv = {0};

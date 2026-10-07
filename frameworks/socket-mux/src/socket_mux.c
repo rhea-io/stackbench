@@ -1,5 +1,4 @@
 #include "socket_mux.h"
-#include "owned_fd.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,28 +66,6 @@ static int api_error(int error) { errno = error; return -1; }
 #define MUX_NATIVE_FDS 1
 #endif
 #if !defined(USE_CALADAN)
-int mux_fd_kind(int fd)
-{
-    (void)fd;
-#ifdef MUX_NATIVE_FDS
-    return 0;
-#elif defined(USE_IX) || defined(USE_MTCP)
-    return mux_owned_kind(fd);
-#else
-    return -ENOTSUP;
-#endif
-}
-int mux_epoll_ctl_native(int epfd, int op, int fd, EPOLL_EVENT_TYPE *event)
-{
-#ifdef MUX_NATIVE_FDS
-    return epoll_ctl(epfd, op, fd, event);
-#elif defined(USE_IX) || defined(USE_MTCP)
-    return mux_owned_epoll_ctl_native(epfd, op, fd, event);
-#else
-    (void)epfd; (void)op; (void)fd; (void)event;
-    return api_error(ENOTSUP);
-#endif
-}
 struct mux_socket_transfer { int fd; };
 int mux_socket_release(int fd, struct mux_socket_transfer **out)
 {
@@ -146,12 +123,10 @@ int mux_poll(struct pollfd *fds, nfds_t nfds, int timeout)
     for (nfds_t i = 0; i < nfds; ++i) {
         fds[i].revents = 0;
         if (fds[i].fd < 0) continue;
-        int kind = mux_fd_kind(fds[i].fd);
-        if (kind == 2) return api_error(EOPNOTSUPP);
-        int guard = critical_enter();
-        int invalid = kind < 0 || (kind == 0 && fcntl(fds[i].fd, F_GETFD) < 0);
-        critical_exit(guard);
-        if (invalid) { fds[i].revents = POLLNVAL; ++ready; continue; }
+        if (mux_fcntl(fds[i].fd, F_GETFL) < 0) {
+            if (mux_errno() != EBADF) return -1;
+            fds[i].revents = POLLNVAL; ++ready; continue;
+        }
         if (fds[i].events & ~(POLLIN | POLLOUT | POLLRDHUP | POLLERR | POLLHUP | POLLNVAL))
             return api_error(EOPNOTSUPP);
     }
@@ -171,10 +146,8 @@ int mux_poll(struct pollfd *fds, nfds_t nfds, int timeout)
         for (j = i; j < nfds; ++j)
             if (fds[j].fd == fds[i].fd)
                 ev.events |= fds[j].events & (POLLIN | POLLOUT | POLLRDHUP);
-        int ret = mux_fd_kind(fds[i].fd) == 0 ?
-            mux_epoll_ctl_native(ep, EPOLL_CTL_ADD, fds[i].fd, &ev) :
-            mux_epoll_ctl(ep, EPOLL_CTL_ADD, fds[i].fd, &ev);
-        if (ret) error = mux_errno();
+        int ret = mux_epoll_ctl(ep, EPOLL_CTL_ADD, fds[i].fd, &ev);
+        if (ret) error = mux_errno() == ENOTSOCK ? EOPNOTSUPP : mux_errno();
     }
     if (!error) {
         int remaining = timeout;

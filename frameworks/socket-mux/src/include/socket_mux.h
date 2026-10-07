@@ -71,7 +71,7 @@ static inline int mux_errno(void) { return errno; }
 
 int mux_socket(int domain, int type, int protocol);
 int mux_close(int sockfd);
-/* Queue-owned, single-use tokens. Release detaches; acquire returns the fd and
+/* Queue-owned, single-use tokens. Release detaches; acquire returns a destination-local handle and
  * consumes the token. Discard returns 0/-1 and consumes after successful acquire,
  * even if close reports an error. NULL tokens give EINVAL; missing Caladan worker
  * gives EPERM without consuming. Release gives EBUSY for Caladan epoll membership;
@@ -81,13 +81,9 @@ struct mux_socket_transfer;
 int mux_socket_release(int fd, struct mux_socket_transfer **out);
 int mux_socket_acquire(struct mux_socket_transfer *token);
 int mux_socket_discard(struct mux_socket_transfer *token);
-/* 1 owned socket, 2 owned epoll, 0 native/unmanaged, -EXDEV foreign/released.
- * Native-fd backends return 0; unsupported classifiers return -ENOTSUP.
- * IX/mTCP reserve kernel fd numbers for sockets/epolls, but only the owning
- * native thread may operate on them. Never use native close/dup/I/O on these
- * reservations. Foreign operations fail EXDEV; unmanaged/invalid ones EBADF.
- * Worker exit closes owned descriptors while its backend context is still live. */
-int mux_fd_kind(int fd);
+/* Handles belong to the selected network engine's local namespace. Native
+ * control/file descriptors must never be passed to userspace-stack operations.
+ * Applications close their sockets and epolls before their worker returns. */
 int mux_shutdown(int sockfd, int how);
 int mux_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 int mux_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
@@ -115,15 +111,12 @@ int mux_setport_affinity(int cpu, int port);
  * Backends: linux, lyco, ix, mtcp, tas, caladan
  * ============================================================ */
 
-/* IX/mTCP events use standard epoll_event, preserving all 64 user-data bits.
- * Network ctl is owner-only; ctl_native adds real Linux fds to the same wait.
- * Wait polls both domains without blocking userspace-stack progress. mTCP
- * supports one concurrent epoll per context; a second fails EOPNOTSUPP. */
+/* Standard epoll_event preserves all 64 userdata bits. Only handles from the
+ * owning network engine may be registered. mTCP supports one epoll per context. */
 int mux_epoll_create(int size);
 int mux_epoll_create1(int flags);
 int mux_epoll_ctl(int epfd, int op, int fd, EPOLL_EVENT_TYPE *event);
 int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeout);
-int mux_epoll_ctl_native(int epfd, int op, int fd, EPOLL_EVENT_TYPE *event);
 /* Caladan: IN/OUT/RDHUP only (plus unconditional ERR/HUP/NVAL); priority/OOB
  * requests fail EOPNOTSUPP. select exception interests likewise unsupported.
  * select validates nfds <= FD_SETSIZE; Caladan leaves timeout unchanged and rounds

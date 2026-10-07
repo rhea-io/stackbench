@@ -1,6 +1,6 @@
 #include "socket_mux.h"
 #include "socket_mux_worker.h"
-#include "owned_fd.h"
+#include "backend_context.h"
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -205,13 +205,18 @@ static void worker_entry(void *arg)
         w->fn(w, w->config.arg);
         local_free(w->locals);
         w->locals = NULL;
+#if defined(USE_TAS)
+        /* Publish FIN updates queued after the final event-loop batch.
+         * ponytail: one poll; backpressured shutdown needs a native drain. */
+        mux_sync();
+#endif
 #if defined(USE_CALADAN)
         mux_caladan_set_execution_worker(NULL);
         if (mux_caladan_worker_fini()) ret = -mux_errno();
 #endif
     }
 #if defined(USE_IX) || defined(USE_MTCP)
-    mux_owned_thread_fini();
+    mux_context_fini();
 #endif
     if (ret) w->error = ret;
     int pending = 0;

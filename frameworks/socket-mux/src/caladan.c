@@ -10,8 +10,6 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
-#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #include <runtime/runtime.h>
@@ -36,18 +34,21 @@ struct handle {
     struct netaddr local;
     atomic_uint ready;
     struct registration *regs;
-    struct handle *next, *global_next;
-    int native_ep, native_count;
-    bool native_first;
+    struct handle *next;
 };
 struct registration {
     struct handle *socket;
-    int native_fd;
     struct epoll_event event;
     struct registration *next;
 };
+struct handle_slot {
+    struct handle *handle;
+    int next_free;
+};
 struct worker_context {
     struct handle *handles;
+    struct handle_slot *slots;
+    int slot_count, free_slot;
     unsigned int index;
     int last_error;
     void *execution_worker;
@@ -58,36 +59,7 @@ struct worker_context {
 static _Thread_local bool runtime_member;
 static char *config;
 static bool run_started;
-/* ponytail: process-wide O(n) registry; index it if connection counts require it.
- * Never call TCP, allocate, or park under this short preemption-safe lock. */
 static struct worker_context *context(void);
-static atomic_flag registry_lock = ATOMIC_FLAG_INIT;
-static struct handle *registry;
-static bool registry_enter(void)
-{
-    bool green = mux_caladan_in_runtime();
-    if (green) preempt_disable();
-    while (atomic_flag_test_and_set_explicit(&registry_lock, memory_order_acquire)) {}
-    return green;
-}
-static void registry_leave(bool green)
-{
-    atomic_flag_clear_explicit(&registry_lock, memory_order_release);
-    if (green) preempt_enable();
-}
-int mux_fd_kind(int fd)
-{
-    struct worker_context *w = context();
-    int kind = 0;
-    bool green = registry_enter();
-    for (struct handle *h = registry; h; h = h->global_next)
-        if (h->fd == fd) {
-            kind = h->owner && h->owner == w ? (h->epoll ? 2 : 1) : -EXDEV;
-            break;
-        }
-    registry_leave(green);
-    return kind;
-}
 
 int mux_caladan_in_runtime(void)
 {
@@ -141,15 +113,52 @@ static void worker_free(void *p)
     preempt_enable();
 }
 
-/* ponytail: O(n) owner-local handle/registration scans; use indexed tables if
- * large connection sets matter. Real reserved fds prevent cross-owner aliases. */
 static struct handle *lookup(int fd)
 {
     if (worker()) return NULL;
-    for (struct handle *h = context()->handles; h; h = h->next)
-        if (h->fd == fd) return h;
-    fail(EBADF); /* Includes foreign workers and all native kernel fds. */
+    struct worker_context *w = context();
+    if (fd >= 0 && fd < w->slot_count && w->slots[fd].handle)
+        return w->slots[fd].handle;
+    fail(EBADF);
     return NULL;
+}
+/* Slots are local to the green worker; callbacks retain stable handle pointers. */
+static int attach(struct handle *h)
+{
+    struct worker_context *w = context();
+    if (w->free_slot < 0) {
+        if (w->slot_count > INT_MAX / 2) return fail(EMFILE);
+        int count = w->slot_count ? w->slot_count * 2 : 64;
+        preempt_disable();
+        struct handle_slot *slots = reallocarray(w->slots, count, sizeof(*slots));
+        int error = slots ? 0 : errno;
+        preempt_enable();
+        if (!slots) return fail(error);
+        for (int i = w->slot_count; i < count; ++i)
+            slots[i] = (struct handle_slot){.next_free = i + 1};
+        slots[count - 1].next_free = -1;
+        w->free_slot = w->slot_count;
+        w->slot_count = count;
+        w->slots = slots;
+    }
+    h->fd = w->free_slot;
+    w->free_slot = w->slots[h->fd].next_free;
+    w->slots[h->fd].handle = h;
+    h->owner = w;
+    h->next = w->handles;
+    w->handles = h;
+    return h->fd;
+}
+static void detach(struct handle *h)
+{
+    struct worker_context *w = context();
+    struct handle **p = &w->handles;
+    while (*p != h) p = &(*p)->next;
+    *p = h->next;
+    w->slots[h->fd] = (struct handle_slot){.next_free = w->free_slot};
+    w->free_slot = h->fd;
+    h->next = NULL;
+    h->owner = NULL;
 }
 static struct handle *socket_handle(int fd)
 {
@@ -168,21 +177,9 @@ static struct handle *allocate(bool epoll)
     if (worker()) return NULL;
     struct handle *h = worker_alloc(sizeof(*h), NULL);
     if (!h) return NULL;
-    preempt_disable();
-    h->fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    int error = h->fd < 0 ? errno : 0;
-    preempt_enable();
-    if (h->fd < 0) { worker_free(h); fail(error); return NULL; }
     atomic_init(&h->ready, 0);
     h->epoll = epoll;
-    h->native_ep = -1;
-    h->owner = context();
-    h->next = h->owner->handles;
-    h->owner->handles = h;
-    bool green = registry_enter();
-    h->global_next = registry;
-    registry = h;
-    registry_leave(green);
+    if (attach(h) < 0) { worker_free(h); return NULL; }
     return h;
 }
 static void ready_set(unsigned long data, unsigned int mask)
@@ -213,13 +210,7 @@ int mux_socket_release(int fd, struct mux_socket_transfer **out)
         for (struct registration *r = e->regs; r; r = r->next)
             if (r->socket == h) return fail(EBUSY);
     callbacks(h, false); /* TCP lock joins all callbacks before owner detaches. */
-    struct handle **p = &context()->handles;
-    while (*p != h) p = &(*p)->next;
-    *p = h->next;
-    h->next = NULL;
-    bool green = registry_enter();
-    h->owner = NULL;
-    registry_leave(green);
+    detach(h);
     *out = (struct mux_socket_transfer *)h;
     return 0;
 }
@@ -228,12 +219,8 @@ int mux_socket_acquire(struct mux_socket_transfer *token)
     if (worker()) return -1;
     if (!token) return fail(EINVAL);
     struct handle *h = (struct handle *)token;
-    bool green = registry_enter();
-    /* Token is single-owner; use after consumption is not a valid operation. */
-    h->owner = context();
-    registry_leave(green);
-    h->next = h->owner->handles;
-    h->owner->handles = h;
+    /* Single-owner token remains unconsumed if slot allocation fails. */
+    if (attach(h) < 0) return -1;
     atomic_store_explicit(&h->ready, 0, memory_order_relaxed);
     callbacks(h, true); /* Installation snapshots current readiness. */
     return h->fd;
@@ -282,6 +269,7 @@ int mux_thread_init(struct caladan_thread_initializer *init)
     struct worker_context *w = worker_alloc(sizeof(*w), &error);
     if (!w) return -error;
     w->index = init->index;
+    w->free_slot = -1;
     poll_init(&w->waiter);
     poll_trigger_init(&w->wake);
     poll_arm(&w->waiter, &w->wake, 0);
@@ -296,6 +284,7 @@ int mux_caladan_worker_fini(void)
         if (mux_close(w->handles->fd)) return -1;
     poll_disarm(&w->wake);
     set_uthread_specific(0);
+    worker_free(w->slots);
     worker_free(w);
     return 0;
 }
@@ -361,21 +350,9 @@ int mux_close(int fd)
             else p = &r->next;
         }
     }
-    struct handle **p = &context()->handles;
-    while (*p != h) p = &(*p)->next;
-    *p = h->next;
-    bool green = registry_enter();
-    struct handle **g = &registry;
-    while (*g != h) g = &(*g)->global_next;
-    *g = h->global_next;
-    registry_leave(green);
-    preempt_disable();
-    if (h->native_ep >= 0) syscall(SYS_close, h->native_ep);
-    int ret = close(h->fd);
-    int error = ret < 0 ? errno : 0;
-    preempt_enable();
+    detach(h);
     worker_free(h);
-    return ret < 0 ? fail(error) : ret;
+    return 0;
 }
 static int address_in(const struct sockaddr *addr, socklen_t len, struct netaddr *out)
 {
@@ -645,55 +622,6 @@ int mux_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
     } else (*p)->event = *event;
     return 0;
 }
-int mux_epoll_ctl_native(int epfd, int op, int fd, struct epoll_event *event)
-{
-    struct handle *e = lookup(epfd);
-    if (!e) return -1;
-    if (!e->epoll) return fail(EINVAL);
-    int kind = mux_fd_kind(fd);
-    if (kind) return fail(kind < 0 ? -kind : EINVAL);
-    if (op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD && op != EPOLL_CTL_DEL)
-        return fail(EINVAL);
-    if (op != EPOLL_CTL_DEL) {
-        if (!event) return fail(EFAULT);
-        if (event->events & ~(EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP))
-            return fail(EOPNOTSUPP);
-    }
-    struct registration **p = &e->regs;
-    while (*p && ((*p)->socket || (*p)->native_fd != fd)) p = &(*p)->next;
-    struct registration *fresh = NULL;
-    if (op == EPOLL_CTL_ADD && !*p) {
-        fresh = worker_alloc(sizeof(*fresh), NULL);
-        if (!fresh) return -1;
-        fresh->native_fd = fd;
-    }
-    preempt_disable();
-    int ret = syscall(SYS_fcntl, fd, F_GETFD);
-    if (ret >= 0) {
-        if (e->native_ep < 0) e->native_ep = syscall(SYS_epoll_create1, EPOLL_CLOEXEC);
-        ret = e->native_ep < 0 ? -1 : syscall(SYS_epoll_ctl, e->native_ep, op, fd, event);
-    }
-    int error = ret < 0 ? errno : 0;
-    preempt_enable();
-    if (ret < 0) { worker_free(fresh); return fail(error); }
-    if (fresh) { *p = fresh; ++e->native_count; }
-    if (op == EPOLL_CTL_DEL && *p) {
-        struct registration *r = *p;
-        *p = r->next;
-        worker_free(r);
-        --e->native_count;
-    }
-    return 0;
-}
-static int native_ready(struct handle *e, struct epoll_event *events, int count)
-{
-    if (e->native_ep < 0 || !count) return 0;
-    preempt_disable();
-    int n = syscall(SYS_epoll_wait, e->native_ep, events, count, 0);
-    int error = n < 0 ? errno : 0;
-    preempt_enable();
-    return n < 0 ? fail(error) : n;
-}
 static void timeout_wake(unsigned long arg)
 {
     struct worker_context *w = (void *)arg;
@@ -713,12 +641,9 @@ int mux_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int time
     thread_yield();
     if (timeout > 0) deadline = microtime() + (uint64_t)timeout * 1000;
     for (;;) {
-        e->native_first = !e->native_first;
-        int n = e->native_first ? native_ready(e, events, maxevents) : 0;
-        if (n < 0) return -1;
+        int n = 0;
         struct registration *r = e->regs, *last = NULL;
         while (r && n < maxevents) {
-            if (!r->socket) { last = r; r = r->next; continue; }
             unsigned int mask = atomic_load_explicit(&r->socket->ready, memory_order_acquire);
             /* Installation reports RDHUP but not IN on an already empty EOF.
              * Preserve readable EOF even after TCP clears POLLIN while draining. */
@@ -740,23 +665,15 @@ int mux_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int time
             e->regs = r;
             last->next = NULL;
         }
-        if (!e->native_first && n < maxevents) {
-            int extra = native_ready(e, events + n, maxevents - n);
-            if (extra < 0) return -1;
-            n += extra;
-        }
         if (n || timeout == 0 || (timeout > 0 && microtime() >= deadline)) {
             return n;
         }
         /* Armed for the worker's entire lifetime: events between the snapshot
          * and this wait remain queued. No TCP call holds the waiter lock. */
-        bool timed = timeout > 0 || e->native_count;
+        bool timed = timeout > 0;
         if (timed) {
-            uint64_t next = deadline;
-            uint64_t tick = microtime() + 1000;
-            if (e->native_count && (timeout < 0 || tick < next)) next = tick;
             timer_init(&timer, timeout_wake, (unsigned long)w);
-            timer_start(&timer, next);
+            timer_start(&timer, deadline);
         }
         poll_wait(&w->waiter);
         if (timed) timer_cancel(&timer); /* joins expiry races */
