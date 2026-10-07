@@ -131,7 +131,7 @@ static struct rte_eth_conf port_conf = {
 #if RTE_VERSION < RTE_VERSION_NUM(21, 11, 0, 0)
 					 DEV_RX_OFFLOAD_CHECKSUM
 #else
-					 RTE_ETH_RX_OFFLOAD_CHECKSUM
+					 RTE_ETH_RX_OFFLOAD_CHECKSUM | RTE_ETH_RX_OFFLOAD_RSS_HASH
 #endif
 #ifdef ENABLELRO
 					 | DEV_RX_OFFLOAD_TCP_LRO
@@ -620,8 +620,9 @@ dpdk_get_rptr(struct mtcp_thread_context *ctxt, int ifidx, int index, uint16_t *
 	/* enqueue the pkt ptr in mbuf */
 	dpc->rmbufs[ifidx].m_table[index] = m;
 
-	/* verify checksum values from ol_flags */
-	if ((m->ol_flags & (RTE_MBUF_F_RX_L4_CKSUM_BAD | RTE_MBUF_F_RX_IP_CKSUM_BAD)) != 0) {
+	/* Check the encoded status: NONE includes the BAD bit but is not BAD. */
+	if ((m->ol_flags & RTE_MBUF_F_RX_L4_CKSUM_MASK) == RTE_MBUF_F_RX_L4_CKSUM_BAD ||
+	    (m->ol_flags & RTE_MBUF_F_RX_IP_CKSUM_MASK) == RTE_MBUF_F_RX_IP_CKSUM_BAD) {
 		TRACE_ERROR("%s(%p, %d, %d): mbuf with invalid checksum: "
 			    "%p(%lu);\n",
 			    __func__, ctxt, ifidx, index, m, m->ol_flags);
@@ -854,6 +855,8 @@ dpdk_load_module(void)
 		/* Initialise each port */
 		int i;
 		for (i = 0; i < num_devices_attached; ++i) {
+			struct rte_eth_conf conf = port_conf;
+
 			/* get portid form the index of attached devices */
 			portid = devices_attached[i];
 
@@ -861,7 +864,9 @@ dpdk_load_module(void)
 			rte_eth_dev_info_get(portid, &dev_info[portid]);
 #if RTE_VERSION >= RTE_VERSION_NUM(18, 5, 0, 0)
 			/* re-adjust rss_hf */
-			port_conf.rx_adv_conf.rss_conf.rss_hf &= dev_info[portid].flow_type_rss_offloads;
+			conf.rx_adv_conf.rss_conf.rss_hf &= dev_info[portid].flow_type_rss_offloads;
+			conf.rxmode.offloads &= dev_info[portid].rx_offload_capa;
+			conf.txmode.offloads &= dev_info[portid].tx_offload_capa;
 #endif
 			/* init port */
 			printf("Initializing port %u, with driver %s...", (unsigned) portid, dev_info[portid].driver_name);
@@ -869,7 +874,7 @@ dpdk_load_module(void)
 			// if (!strncmp(dev_info[portid].driver_name, "mlx", 3))
 			// 		port_conf.rx_adv_conf.rss_conf.rss_key_len = 40;
 
-			ret = rte_eth_dev_configure(portid, CONFIG.num_cores, CONFIG.num_cores, &port_conf);
+			ret = rte_eth_dev_configure(portid, CONFIG.num_cores, CONFIG.num_cores, &conf);
 			if (ret < 0)
 				rte_exit(EXIT_FAILURE, "Cannot configure device: err=%d, port=%u, cores: %d\n",
 					 ret, (unsigned) portid, CONFIG.num_cores);
