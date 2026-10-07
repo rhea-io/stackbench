@@ -34,6 +34,7 @@ enum conn_queue_item_modes {
     queue_timeout,    /* socket sfd timed out */
     queue_redispatch, /* return conn from side thread */
     queue_stop,       /* exit thread */
+    queue_listen,     /* create TCP listeners on their owning executor */
 #ifdef PROXY
     queue_proxy_reload, /* signal proxy to reload worker VM */
 #endif
@@ -93,11 +94,13 @@ static unsigned int item_lock_hashpower;
  * can use to signal that they've put a new connection on its queue.
  */
 static LIBEVENT_THREAD *threads;
+static struct mux_worker_group *worker_group;
 
 /*
  * Number of worker threads that have finished setting themselves up.
  */
 static int init_count = 0;
+static bool serve_connections;
 
 
 static void notify_worker(LIBEVENT_THREAD *t, CQ_ITEM *item);
@@ -251,9 +254,8 @@ void stop_threads(void) {
     __atomic_add_fetch(&pause_generation, 1, __ATOMIC_RELEASE);
     if (settings.verbose > 0)
         fprintf(stderr, "reaping worker threads\n");
-    for (i = 0; i < settings.num_threads; i++) {
-        if (mux_worker_join(threads[i].worker) != 0) abort();
-    }
+    if (mux_workers_join(worker_group) != 0) abort();
+    worker_group = NULL;
 
     conn_close_all(); /* Root owns only listeners now. */
 
@@ -487,6 +489,7 @@ static void setup_thread(LIBEVENT_THREAD *me) {
  */
 static void worker_libevent(struct mux_worker *worker, void *arg) {
     LIBEVENT_THREAD *me = arg;
+    me->worker = worker;
     if (mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS) {
         me->thread_id = pthread_self();
         thread_setname(me->thread_id, "mc-worker");
@@ -502,10 +505,8 @@ static void worker_libevent(struct mux_worker *worker, void *arg) {
         abort();
     }
 
-    if (settings.drop_privileges) {
-        drop_worker_privileges();
-    }
-
+    /* The control plane may now enqueue listener setup. Serving remains gated
+     * separately until every executor's listeners and shared state are ready. */
     mux_worker_ready(worker);
     register_thread_initialized();
     while (!event_base_got_exit(me->base)) {
@@ -531,6 +532,7 @@ static void worker_libevent(struct mux_worker *worker, void *arg) {
         if (item->mode == queue_new_conn && item->ssl) ssl_conn_close(item->ssl);
         cqi_free(me->ev_queue, item);
     }
+    if (me->listeners) event_del(&me->listen_retry);
     conn_close_worker(me);
     event_base_free(me->base);
 #ifdef HAVE_EVENTFD
@@ -634,7 +636,7 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
                 item->transfer = NULL;
                 c = conn_new(item->sfd, item->init_state, item->event_flags,
                                    item->read_buffer_size, item->transport,
-                                   me->base, item->ssl, item->conntag, item->bproto);
+                                   me->base, item->ssl, item->conntag, item->bproto, false);
                 if (c == NULL) {
                     if (IS_UDP(item->transport)) {
                         fprintf(stderr, "Can't listen for events on UDP socket\n");
@@ -659,6 +661,18 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
                     }
 #endif
                 }
+                break;
+            case queue_listen:
+                if (server_sockets_worker(me) != 0) {
+                    __atomic_store_n(&me->listener_result, -1, __ATOMIC_RELEASE);
+                } else {
+                    __atomic_store_n(&me->listener_result, 1, __ATOMIC_RELEASE);
+                }
+                /* No listener callback can run until all shared state and all
+                 * executors' listeners have been initialized by the controller. */
+                while (!__atomic_load_n(&serve_connections, __ATOMIC_ACQUIRE))
+                    mux_worker_yield();
+                if (settings.drop_privileges) drop_worker_privileges();
                 break;
             case queue_pause:
                 /* we were told to pause and report in */
@@ -1158,20 +1172,40 @@ void memcached_thread_init(int nthreads, void *arg) {
         threads[i].storage = arg;
 #endif
         threads[i].thread_baseid = i;
-        /* Reserve three fds for the libevent base, and two for the pipe */
-        stats_state.reserved_fds += 5;
     }
 
-    /* Create threads after we've done all the libevent setup. */
+    struct mux_worker_config *configs = calloc(nthreads, sizeof(*configs));
+    if (!configs) {
+        perror("Can't allocate worker configurations");
+        exit(EXIT_FAILURE);
+    }
     for (i = 0; i < nthreads; i++) {
-        struct mux_worker_config config = { .index = i + 1, .cpu = -1, .arg = &threads[i] };
-        int ret = mux_worker_spawn(&threads[i].worker, &config, worker_libevent);
-        if (ret != 0) {
-            fprintf(stderr, "Can't create worker: %s\n", strerror(-ret));
-            exit(EXIT_FAILURE);
-        }
+        configs[i] = (struct mux_worker_config){ .index = i, .cpu = -1, .arg = &threads[i] };
+    }
+    int ret = mux_workers_start(&worker_group, nthreads, configs, worker_libevent);
+    free(configs);
+    if (ret != 0) {
+        fprintf(stderr, "Can't create workers: %s\n", strerror(-ret));
+        exit(EXIT_FAILURE);
     }
 
     /* Wait for all the threads to set themselves up before returning. */
     wait_for_thread_registration(nthreads);
+}
+
+/* Serialize listener setup: executor zero chooses ephemeral ports once; every
+ * later executor must bind those same addresses and ports or startup fails. */
+int memcached_thread_listen(void) {
+    for (int i = 0; i < settings.num_threads; i++) {
+        notify_worker_fd(&threads[i], 0, queue_listen);
+        int result;
+        while (!(result = __atomic_load_n(&threads[i].listener_result, __ATOMIC_ACQUIRE)))
+            mux_worker_yield();
+        if (result < 0) return -1;
+    }
+    return 0;
+}
+
+void memcached_thread_start(void) {
+    __atomic_store_n(&serve_connections, true, __ATOMIC_RELEASE);
 }

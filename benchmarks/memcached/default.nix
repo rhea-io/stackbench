@@ -32,7 +32,7 @@ let
       });
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       sanitizerArgs = if sanitizer != null then "-DUSE_SANITIZER=${sanitizer}" else "";
-      inlineDebugInfo = pkgs.lib.strings.toLower build_type == "debug" || profiling;
+      inlineDebugInfo = backend == "ix" || pkgs.lib.strings.toLower build_type == "debug" || profiling;
     in
     selectedStdenv.mkDerivation rec {
       pname = "memcached-${backend}";
@@ -41,6 +41,7 @@ let
 
       src = pkgs.lib.cleanSource ./.;
 
+      # GNU strip corrupts the custom IX ELF layout; match the other IX consumers.
       dontStrip = inlineDebugInfo;
       separateDebugInfo = !inlineDebugInfo;
 
@@ -102,6 +103,10 @@ in
 {
   inherit makeMemcached;
   default = makeMemcached { };
+  linux = makeMemcached { backend = "linux"; };
+  ix = makeMemcached { backend = "ix"; };
+  mtcp = makeMemcached { backend = "mtcp"; };
+  tas = makeMemcached { backend = "tas"; };
   caladan = makeMemcached { backend = "caladan"; };
   debug = makeMemcached { build_type = "Debug"; };
   profile = makeMemcached { profiling = true; };

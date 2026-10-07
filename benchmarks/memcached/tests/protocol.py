@@ -7,10 +7,12 @@ import argparse
 import concurrent.futures
 import os
 import signal
+import select
 import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 
@@ -98,12 +100,145 @@ def features(host, port, restricted):
                 text(s, b"after-dump", b"redispatched")
 
 
+def near_limit(host, port, fast):
+    """Race eight clients for the last slots; then exceed the limit."""
+    sockets = []
+
+    def opened():
+        s = connect(host, port)
+        sockets.append(s)
+        return s
+
+    def version(s):
+        s.sendall(b"version\r\n")
+        assert line(s).startswith(b"VERSION "), "unexpected near-limit rejection"
+
+    def stats(control):
+        control.sendall(b"stats\r\n")
+        result = {}
+        while (response := line(control)) != b"END\r\n":
+            prefix, key, value = response.split()
+            assert prefix == b"STAT", response
+            result[key] = int(value) if value.isdigit() else value
+        return result
+
+    def wait_count(control, expected):
+        deadline = time.monotonic() + 5
+        while True:
+            current = stats(control)
+            if current[b"curr_connections"] == expected:
+                return current
+            assert time.monotonic() < deadline, (expected, current)
+            time.sleep(0.01)
+
+    try:
+        control = opened()
+        initial = wait_count(control, 1)
+        control.sendall(b"stats conns\r\n")
+        listeners = 0
+        while (response := line(control)) != b"END\r\n":
+            listeners += response.endswith(b":state conn_listening\r\n")
+        assert listeners == 4, listeners
+        capacity = initial[b"max_connections"] - 1 - initial[b"reserved_fds"] - listeners
+        width = 8
+        assert capacity > width + 1, capacity
+        for _ in range(capacity - width - 1):
+            version(opened())
+        wait_count(control, capacity - width)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=width) as pool:
+            for _ in range(30):
+                barrier = threading.Barrier(width)
+
+                def race(_):
+                    barrier.wait(timeout=5)
+                    s = opened()
+                    version(s)
+                    return s
+
+                batch = list(pool.map(race, range(width)))
+                full = wait_count(control, capacity)
+                if fast:
+                    assert full[b"rejected_connections"] == initial[b"rejected_connections"]
+                # Race an oversized burst for the last slot in slow mode.
+                # Fast mode must reject only the overflow, never the exact fill.
+                if not fast:
+                    released = batch.pop()
+                    released.close()
+                    sockets.remove(released)
+                    wait_count(control, capacity - 1)
+
+                def overflow(_):
+                    barrier.wait(timeout=5)
+                    try:
+                        return opened()
+                    except ConnectionResetError:
+                        if not fast:
+                            raise
+                        return None
+
+                extra = list(pool.map(overflow, range(width)))
+                if fast:
+                    # Immediate rejection may close a not-yet-established TCP
+                    # connection. The error line is best effort; verify that
+                    # every overflow was rejected, not silently admitted.
+                    for s in extra:
+                        response = b""
+                        if s is not None:
+                            try:
+                                while not response.endswith(b"\r\n"):
+                                    part = s.recv(128)
+                                    if not part:
+                                        break
+                                    response += part
+                            except ConnectionResetError:
+                                pass
+                        assert response in (b"", b"ERROR Too many open connections\r\n"), response
+                    initial[b"rejected_connections"] += width
+                    deadline = time.monotonic() + 5
+                    while True:
+                        current = stats(control)
+                        assert current[b"curr_connections"] == capacity, current
+                        rejected = current[b"rejected_connections"]
+                        if rejected == initial[b"rejected_connections"]:
+                            break
+                        assert rejected < initial[b"rejected_connections"] and time.monotonic() < deadline, current
+                        time.sleep(0.01)
+                else:
+                    for s in extra:
+                        s.sendall(b"version\r\n")
+                    ready = select.select(extra, [], [], 5)[0]
+                    assert ready, "last available slot was not admitted"
+                    admitted = ready[0]
+                    assert line(admitted).startswith(b"VERSION "), "last-slot client rejected"
+                    queued = [s for s in extra if s is not admitted]
+                    assert not select.select(queued, [], [], 0.1)[0], "slow mode rejected/over-admitted"
+                    assert stats(control)[b"curr_connections"] == capacity
+                for s in batch:
+                    s.close()
+                    sockets.remove(s)
+                if not fast:
+                    for s in queued:
+                        assert line(s).startswith(b"VERSION "), "queued client rejected"
+                    wait_count(control, capacity)
+                for s in extra:
+                    if s is not None:
+                        s.close()
+                        sockets.remove(s)
+                wait_count(control, capacity - width)
+    finally:
+        for s in sockets:
+            s.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--restricted", action="store_true")
+    parser.add_argument("--near-limit", action="store_true",
+                        help="run concurrent capacity/recovery regression in fast and slow modes")
     parser.add_argument("--backend-args", nargs=argparse.REMAINDER, default=[])
     args = parser.parse_args()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -113,6 +248,8 @@ def main():
                 probe.bind(("127.0.0.1", 0))
                 port = probe.getsockname()[1]
         command = [args.binary, "-l", args.host, "-p", str(port), "-U", "0", "-t", "4", "-m", "32", "-o", "hashpower=13"]
+        if args.near_limit:
+            command += ["-c", "64", "-o", "maxconns_fast" if sig == signal.SIGTERM else "no_maxconns_fast"]
         if os.geteuid() == 0:
             command += ["-u", "root"]
         command += ["--"] + args.backend_args
@@ -129,6 +266,12 @@ def main():
                     except OSError:
                         assert time.monotonic() < deadline, "listener did not start"
                         time.sleep(0.05)
+
+                if args.near_limit:
+                    near_limit(args.host, port, fast=sig == signal.SIGTERM)
+                    proc.send_signal(sig)
+                    assert proc.wait(timeout=15) == 0, "unclean signal exit"
+                    continue
 
                 def client(i):
                     value = (b"value\x00\xff\r\n" * 128) + str(i).encode()
@@ -178,7 +321,8 @@ def main():
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
-    print("PASS: text/binary TCP, concurrent clients, capability gates, TERM/INT")
+    print("PASS: concurrent near-limit fast/slow admission and recovery" if args.near_limit else
+          "PASS: text/binary TCP, concurrent clients, capability gates, TERM/INT")
 
 
 if __name__ == "__main__":

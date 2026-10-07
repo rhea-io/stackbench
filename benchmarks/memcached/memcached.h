@@ -435,6 +435,7 @@ struct stats_state {
     uint64_t      curr_items;
     uint64_t      curr_bytes;
     uint64_t      curr_conns;
+    uint64_t      listener_conns;
     uint64_t      hash_bytes;       /* size used for hash tables */
     float         extstore_memory_pressure; /* when extstore might memory evict */
     unsigned int  conn_structs;
@@ -722,6 +723,10 @@ typedef struct {
     struct mux_worker *worker;
     pthread_t thread_id;        /* unique ID of this thread */
     struct event_base *base;    /* libevent handle this thread uses */
+    struct conn *listeners;     /* TCP sockets owned by this executor */
+    struct event listen_retry;
+    int listener_result;        /* atomic startup result: 0 pending, 1 ready, -1 failed */
+    bool accept_disabled;
     struct thread_notify n;     /* for thread notification */
     struct thread_notify ion;   /* for thread IO object notification */
     pthread_mutex_t ion_lock;   /* mutex for ion_head */
@@ -889,6 +894,7 @@ struct conn {
     int    request_id; /* Incoming UDP request ID, if this is a UDP "connection" */
     struct sockaddr_in6 request_addr; /* udp: Who sent the most recent request */
     socklen_t request_addr_size;
+    struct sockaddr_storage local_addr; /* captured by owner for stats conns */
 
     bool   noreply;   /* True if the reply should not be sent. */
     /* current stats command */
@@ -959,7 +965,8 @@ void conn_io_queue_return(io_pending_t *io);
     } while (0)
 
 conn *conn_new(const int sfd, const enum conn_states init_state, const int event_flags, const int read_buffer_size,
-    enum network_transport transport, struct event_base *base, void *ssl, uint64_t conntag, enum protocol bproto);
+    enum network_transport transport, struct event_base *base, void *ssl, uint64_t conntag, enum protocol bproto,
+    bool reserved); /* Consumed on success only; caller releases on failure. */
 
 void conn_worker_readd(conn *c);
 extern int daemonize(int nochdir, int noclose);
@@ -983,6 +990,9 @@ extern int daemonize(int nochdir, int noclose);
  * also #define-d to directly call the underlying code in singlethreaded mode.
  */
 void memcached_thread_init(int nthreads, void *arg);
+int memcached_thread_listen(void);
+void memcached_thread_start(void);
+int server_sockets_worker(LIBEVENT_THREAD *thread);
 void redispatch_conn(conn *c);
 void timeout_conn(conn *c);
 #ifdef PROXY

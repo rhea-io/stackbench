@@ -124,6 +124,10 @@
             };
             memcached = {
               default = memcached.default;
+              linux = memcached.linux;
+              ix = memcached.ix;
+              mtcp = memcached.mtcp;
+              tas = memcached.tas;
               caladan = memcached.caladan;
               make = memcached.makeMemcached;
             };

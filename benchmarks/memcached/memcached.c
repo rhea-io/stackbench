@@ -26,6 +26,7 @@
 #include <sys/resource.h>
 #include <sys/uio.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <stdarg.h>
 
 /* some POSIX systems need the following definition
@@ -117,8 +118,45 @@ void *ext_storage = NULL;
 #endif
 /** file scope variables **/
 static conn *listen_conn = NULL;
+/* Protected by STATS_LOCK, including reservations before accept. */
+static unsigned pending_accepts;
 static int max_fds;
 static struct event_base *main_base;
+
+/* Run on the controller before dropping privileges, with workers at the serve
+ * gate. UDP queue entries must already have become conns. Mux sockets reserve
+ * real kernel fd numbers too, so count them without backend-specific estimates. */
+static void account_startup_fds(void) {
+    DIR *dir = opendir("/proc/self/fd");
+    if (dir == NULL) {
+        perror("Cannot enumerate startup descriptors");
+        exit(EXIT_FAILURE);
+    }
+    unsigned int count = 0;
+    struct dirent *entry;
+    errno = 0;
+    while ((entry = readdir(dir)) != NULL) {
+        if (entry->d_name[0] != '.' && atoi(entry->d_name) != dirfd(dir))
+            count++;
+    }
+    int error = errno;
+    if (closedir(dir) != 0 && error == 0) error = errno;
+    if (error != 0) {
+        fprintf(stderr, "Cannot enumerate startup descriptors: %s\n", strerror(error));
+        exit(EXIT_FAILURE);
+    }
+    STATS_LOCK();
+    if (count < stats_state.curr_conns) {
+        fprintf(stderr, "Startup descriptor count is smaller than connection count\n");
+        exit(EXIT_FAILURE);
+    }
+    stats_state.reserved_fds = count - stats_state.curr_conns;
+    STATS_UNLOCK();
+    if (count >= settings.maxconns - 1) {
+        fprintf(stderr, "Maxconns setting is too low, use -c to increase.\n");
+        exit(EXIT_FAILURE);
+    }
+}
 
 enum transmit_result {
     TRANSMIT_COMPLETE,   /** All done writing. */
@@ -612,7 +650,7 @@ conn *conn_new(const int sfd, enum conn_states init_state,
                 const int event_flags,
                 const int read_buffer_size, enum network_transport transport,
                 struct event_base *base, void *ssl, uint64_t conntag,
-                enum protocol bproto) {
+                enum protocol bproto, bool reserved) {
     conn *c;
 
     assert(sfd >= 0 && sfd < max_fds);
@@ -657,6 +695,7 @@ conn *conn_new(const int sfd, enum conn_states init_state,
         conns[sfd] = c;
     }
 
+    c->thread = NULL;
     c->transport = transport;
     c->protocol = bproto;
     c->tag = conntag;
@@ -669,6 +708,12 @@ conn *conn_new(const int sfd, enum conn_states init_state,
     } else {
         c->request_addr_size = 0;
     }
+
+    /* Stats may run on another executor, which must not query this socket. */
+    memset(&c->local_addr, 0, sizeof(c->local_addr));
+    socklen_t local_addr_size = sizeof(c->local_addr);
+    if (mux_getsockname(sfd, (struct sockaddr *)&c->local_addr, &local_addr_size) != 0)
+        mc_socket_error("getsockname");
 
     if (transport == tcp_transport && init_state == conn_new_cmd) {
         if (mux_getpeername(sfd, (struct sockaddr *) &c->request_addr,
@@ -787,7 +832,10 @@ conn *conn_new(const int sfd, enum conn_states init_state,
     }
 
     STATS_LOCK();
+    /* Consume the reservation atomically; on failure the caller releases it. */
+    if (reserved) pending_accepts--;
     stats_state.curr_conns++;
+    if (init_state == conn_listening) stats_state.listener_conns++;
     stats.total_conns++;
     STATS_UNLOCK();
 
@@ -874,6 +922,7 @@ void conn_free(conn *c) {
 
 static void conn_close(conn *c) {
     assert(c != NULL);
+    bool listening = c->state == conn_listening;
 
     if (c->thread) {
         LOGGER_LOG(c->thread->l, LOG_CONNEVENTS, LOGGER_CONNECTION_CLOSE, NULL,
@@ -897,10 +946,9 @@ static void conn_close(conn *c) {
 
     MEMCACHED_CONN_RELEASE(c->sfd);
     conn_set_state(c, conn_closed);
-    if (c->ssl_enabled) {
+    if (c->ssl) {
         ssl_conn_close(c->ssl);
     }
-    mux_close(c->sfd);
     c->close_reason = 0;
     mutex_lock(&conn_lock);
     allow_new_conns = true;
@@ -908,7 +956,10 @@ static void conn_close(conn *c) {
 
     STATS_LOCK();
     stats_state.curr_conns--;
+    if (listening) stats_state.listener_conns--;
     STATS_UNLOCK();
+    /* The fd (and cached conn slot) can be reused immediately after close. */
+    mux_close(c->sfd);
 
     return;
 }
@@ -1792,7 +1843,7 @@ void server_stats(ADD_STAT add_stats, void *c) {
 #endif /* !WIN32 */
 
     APPEND_STAT("max_connections", "%d", settings.maxconns);
-    APPEND_STAT("curr_connections", "%llu", (unsigned long long)stats_state.curr_conns - 1);
+    APPEND_STAT("curr_connections", "%llu", (unsigned long long)(stats_state.curr_conns - stats_state.listener_conns));
     APPEND_STAT("total_connections", "%llu", (unsigned long long)stats.total_conns);
     if (settings.maxconns_fast) {
         APPEND_STAT("rejected_connections", "%llu", (unsigned long long)stats.rejected_conns);
@@ -2119,31 +2170,20 @@ static void conn_to_str(const conn *c, char *addr, char *svr_addr) {
     } else if (c->state == conn_closed) {
         memcpy(addr, "<closed>", 8);
     } else {
-        struct sockaddr_in6 local_addr;
         struct sockaddr *sock_addr = (void *)&c->request_addr;
 
         /* For listen ports and idle UDP ports, show listen address */
         if (c->state == conn_listening ||
                 (IS_UDP(c->transport) &&
                  c->state == conn_read)) {
-            memset(&local_addr, 0, sizeof(local_addr));
-            socklen_t local_addr_len = sizeof(local_addr);
-
-            if (mux_getsockname(c->sfd,
-                        (struct sockaddr *)&local_addr,
-                        &local_addr_len) == 0) {
-                sock_addr = (struct sockaddr *)&local_addr;
-            }
+            sock_addr = (struct sockaddr *)&c->local_addr;
         }
         get_conn_text(c, sock_addr->sa_family, addr, sock_addr);
 
         if (c->state != conn_listening && !(IS_UDP(c->transport) &&
                  c->state == conn_read)) {
-            struct sockaddr_storage svr_sock_addr;
-            memset(&svr_sock_addr, 0, sizeof(svr_sock_addr));
-            socklen_t svr_addr_len = sizeof(svr_sock_addr);
-            mux_getsockname(c->sfd, (struct sockaddr *)&svr_sock_addr, &svr_addr_len);
-            get_conn_text(c, svr_sock_addr.ss_family, svr_addr, (struct sockaddr *)&svr_sock_addr);
+            get_conn_text(c, c->local_addr.ss_family, svr_addr,
+                    (struct sockaddr *)&c->local_addr);
         }
     }
 }
@@ -2560,6 +2600,56 @@ void do_accept_new_conns(const bool do_accept) {
         allow_new_conns = false;
         maxconns_handler(-42, 0, 0);
     }
+}
+
+/* Protected by STATS_LOCK. */
+static unsigned disabled_listeners;
+
+static bool worker_conn_limit(void) {
+    bool full;
+    STATS_LOCK();
+    full = stats_state.curr_conns + stats_state.reserved_fds + pending_accepts >= settings.maxconns - 1;
+    STATS_UNLOCK();
+    return full;
+}
+
+static void worker_accept_retry(const evutil_socket_t fd, const short which, void *arg) {
+    LIBEVENT_THREAD *thread = arg;
+    if (!settings.maxconns_fast && worker_conn_limit()) {
+        struct timeval delay = { .tv_usec = 10000 };
+        if (evtimer_add(&thread->listen_retry, &delay) != 0) abort();
+        return;
+    }
+    for (conn *c = thread->listeners; c; c = c->next) {
+        if (!update_event(c, EV_READ | EV_PERSIST)) abort();
+    }
+    thread->accept_disabled = false;
+    STATS_LOCK();
+    if (--disabled_listeners == 0) {
+        struct timeval now;
+        gettimeofday(&now, NULL);
+        stats.time_in_listen_disabled_us +=
+            (now.tv_sec - stats.maxconns_entered.tv_sec) * 1000000 +
+            now.tv_usec - stats.maxconns_entered.tv_usec;
+        stats_state.accepting_conns = true;
+    }
+    STATS_UNLOCK();
+}
+
+static void worker_accept_pause(LIBEVENT_THREAD *thread) {
+    if (thread->accept_disabled) return;
+    for (conn *c = thread->listeners; c; c = c->next) {
+        if (!update_event(c, 0)) abort();
+    }
+    thread->accept_disabled = true;
+    STATS_LOCK();
+    if (disabled_listeners++ == 0) gettimeofday(&stats.maxconns_entered, NULL);
+    stats_state.accepting_conns = false;
+    stats.listen_disabled_num++;
+    STATS_UNLOCK();
+    /* Retry even without a connection close: EMFILE may involve non-client fds. */
+    struct timeval delay = { .tv_usec = 10000 };
+    if (evtimer_add(&thread->listen_retry, &delay) != 0) abort();
 }
 
 #define TRANSMIT_ONE_RESP true
@@ -2983,29 +3073,52 @@ static void drive_machine(conn *c) {
     while (!stop) {
 
         switch(c->state) {
-        case conn_listening:
+        case conn_listening: {
+            bool reserved = false;
+            if (c->thread && !settings.maxconns_fast) {
+                STATS_LOCK();
+                if (stats_state.curr_conns + stats_state.reserved_fds + pending_accepts < settings.maxconns - 1) {
+                    pending_accepts++;
+                    reserved = true;
+                }
+                STATS_UNLOCK();
+                if (!reserved) {
+                    worker_accept_pause(c->thread);
+                    stop = true;
+                    break;
+                }
+            }
             addrlen = sizeof(addr);
             sfd = mux_accept(c->sfd, (struct sockaddr *)&addr, &addrlen);
             if (sfd == -1) {
                 int error = mux_errno();
-                if (error == EMFILE) {
+                if (error == EMFILE || error == ENFILE) {
                     if (settings.verbose > 0)
                         fprintf(stderr, "Too many open connections\n");
-                    accept_new_conns(false);
+                    if (c->thread) worker_accept_pause(c->thread);
+                    else accept_new_conns(false);
                 } else if (error != EAGAIN && error != EWOULDBLOCK) {
                     fprintf(stderr, "accept: %s\n", strerror(error));
                 }
-                stop = true;
-                break;
+                goto accept_done;
             }
             if (mux_fcntl(sfd, F_SETFL, mux_fcntl(sfd, F_GETFL) | O_NONBLOCK) < 0) {
                 fprintf(stderr, "setting O_NONBLOCK: %s\n", strerror(mux_errno()));
                 mux_close(sfd);
-                break;
+                goto accept_done;
             }
 
-            bool reject;
-            if (settings.maxconns_fast) {
+            bool reject = false;
+            if (c->thread && !reserved) {
+                STATS_LOCK();
+                reject = stats_state.curr_conns + stats_state.reserved_fds + pending_accepts >= settings.maxconns - 1;
+                if (reject) stats.rejected_conns++;
+                else {
+                    pending_accepts++;
+                    reserved = true;
+                }
+                STATS_UNLOCK();
+            } else if (!c->thread && settings.maxconns_fast) {
                 reject = sfd >= settings.maxconns - 1;
                 if (reject) {
                     STATS_LOCK();
@@ -3018,23 +3131,44 @@ static void drive_machine(conn *c) {
 
             if (reject) {
                 str = "ERROR Too many open connections\r\n";
-                res = mux_write(sfd, str, strlen(str));
+                struct iovec iov = { .iov_base = (void *)str, .iov_len = strlen(str) };
+                struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+                res = mux_sendmsg(sfd, &msg, 0);
                 mux_close(sfd);
             } else {
-                // run accept routine if ssl is compiled + enabled
                 bool fail = false;
                 void *ssl_v = ssl_accept(c, sfd, &fail);
                 if (fail) {
                     mux_close(sfd);
-                    break;
+                } else if (c->thread) {
+                    conn *client = conn_new(sfd, conn_new_cmd, EV_READ | EV_PERSIST,
+                            READ_BUFFER_CACHED, c->transport, c->thread->base,
+                            ssl_v, c->tag, c->protocol, reserved);
+                    if (client) {
+                        reserved = false;
+                        client->thread = c->thread;
+#ifdef TLS
+                        if (ssl_v) client->ssl_wbuf = c->thread->ssl_wbuf;
+#endif
+                    } else {
+                        if (ssl_v) ssl_conn_close(ssl_v);
+                        mux_close(sfd);
+                    }
+                } else {
+                    dispatch_conn_new(sfd, conn_new_cmd, EV_READ | EV_PERSIST,
+                            READ_BUFFER_CACHED, c->transport, ssl_v, c->tag, c->protocol);
                 }
-
-                dispatch_conn_new(sfd, conn_new_cmd, EV_READ | EV_PERSIST,
-                                     READ_BUFFER_CACHED, c->transport, ssl_v, c->tag, c->protocol);
             }
 
+accept_done:
+            if (reserved) {
+                STATS_LOCK();
+                pending_accepts--;
+                STATS_UNLOCK();
+            }
             stop = true;
             break;
+        }
 
         case conn_waiting:
             rbuf_release(c);
@@ -3426,57 +3560,39 @@ static void maximize_sndbuf(const int sfd) {
         fprintf(stderr, "<%d send buffer was %d, now %d\n", sfd, old_size, last_good);
 }
 
-/**
- * Create a socket and bind it to a specific port number
- * @param interface the interface to bind to
- * @param port the port number to bind to
- * @param transport the transport protocol (TCP / UDP)
- * @param portnumber_file A filepointer to write the port numbers to
- *        when they are successfully added to the list of ports we
- *        listen on.
- */
-static int server_socket(const char *interface,
-                         int port,
-                         enum network_transport transport,
-                         FILE *portnumber_file, uint8_t ssl_enabled,
-                         uint64_t conntag,
-                         enum protocol bproto) {
-    int sfd;
-    struct linger ling = {0, 0};
-    struct addrinfo *ai;
-    struct addrinfo *next;
-    struct addrinfo hints = { .ai_flags = AI_PASSIVE,
-                              .ai_family = AF_UNSPEC };
-    char port_buf[NI_MAXSERV];
-    int error;
+/* Parsed/resolved once off the executors. Executor zero selects supported
+ * addresses and ephemeral ports; subsequent executors use that exact set. */
+struct listener_config {
+    struct addrinfo *addresses;
+    bool *bound;
+    uint8_t ssl_enabled;
+    uint64_t conntag;
+    enum protocol bproto;
+    struct listener_config *next;
+};
+static struct listener_config *tcp_listeners;
+
+static int server_socket_addresses(struct addrinfo *ai,
+        enum network_transport transport, FILE *portnumber_file,
+        uint8_t ssl_enabled, uint64_t conntag, enum protocol bproto,
+        LIBEVENT_THREAD *owner, bool *bound) {
+    int sfd, error;
+    int flags = 1;
     int success = 0;
-    int flags =1;
-
-    hints.ai_socktype = IS_UDP(transport) ? SOCK_DGRAM : SOCK_STREAM;
-
-    if (port == -1) {
-        port = 0;
-    }
-    snprintf(port_buf, sizeof(port_buf), "%d", port);
-    error= getaddrinfo(interface, port_buf, &hints, &ai);
-    if (error != 0) {
-        if (error != EAI_SYSTEM)
-          fprintf(stderr, "getaddrinfo(): %s\n", gai_strerror(error));
-        else
-          perror("getaddrinfo()");
-        return 1;
-    }
-
-    for (next= ai; next; next= next->ai_next) {
+    struct linger ling = {0, 0};
+    struct addrinfo *next;
+    int address_index = 0;
+    for (next = ai; next; next = next->ai_next, address_index++) {
+        bool first = owner == NULL || owner->thread_baseid == 0;
+        if (!first && !bound[address_index]) continue;
         conn *listen_conn_add;
         if ((sfd = new_socket(next)) == -1) {
             /* getaddrinfo can return "junk" addresses,
              * we make sure at least one works before erroring.
              */
-            if (mux_errno() == EMFILE) {
-                /* ...unless we're out of fds */
+            if (!first || mux_errno() == EMFILE || mux_errno() == ENFILE) {
                 mc_socket_error("server_socket");
-                exit(EX_OSERR);
+                return 1;
             }
             continue;
         }
@@ -3497,6 +3613,7 @@ static int server_socket(const char *interface,
             if (error != 0) {
                 mc_socket_error("setsockopt");
                 mux_close(sfd);
+                if (!first) return 1;
                 continue;
             }
         }
@@ -3508,6 +3625,13 @@ static int server_socket(const char *interface,
                 mc_socket_error("setsockopt");
         }
 #endif
+
+        if (owner && mux_setsockopt(sfd, SOL_SOCKET, SO_REUSEPORT,
+                    &flags, sizeof(flags)) != 0) {
+            mc_socket_error("setsockopt(SO_REUSEPORT)");
+            mux_close(sfd);
+            return 1;
+        }
 
         if (mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) {
             mux_setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, (void *)&flags, sizeof(flags));
@@ -3530,10 +3654,9 @@ static int server_socket(const char *interface,
         } /* native socket tuning */
 
         if (mux_bind(sfd, next->ai_addr, next->ai_addrlen) == -1) {
-            if (mux_errno() != EADDRINUSE) {
+            if (!first || mux_errno() != EADDRINUSE) {
                 mc_socket_error("mux_bind()");
                 mux_close(sfd);
-                freeaddrinfo(ai);
                 return 1;
             }
             mux_close(sfd);
@@ -3543,8 +3666,25 @@ static int server_socket(const char *interface,
             if (!IS_UDP(transport) && mux_listen(sfd, settings.backlog) == -1) {
                 mc_socket_error("mux_listen()");
                 mux_close(sfd);
-                freeaddrinfo(ai);
                 return 1;
+            }
+            if (owner && first) {
+                /* Preserve one ephemeral port per resolved address, as before,
+                 * but reuse that exact port on every executor. */
+                socklen_t len = next->ai_addrlen;
+                if (mux_getsockname(sfd, next->ai_addr, &len) != 0) {
+                    mc_socket_error("getsockname(listener)");
+                    mux_close(sfd);
+                    return 1;
+                }
+                if ((next->ai_family == AF_INET &&
+                            ((struct sockaddr_in *)next->ai_addr)->sin_port == 0) ||
+                        (next->ai_family == AF_INET6 &&
+                            ((struct sockaddr_in6 *)next->ai_addr)->sin6_port == 0)) {
+                    fprintf(stderr, "listener did not publish its assigned port\n");
+                    mux_close(sfd);
+                    return 1;
+                }
             }
             if (portnumber_file != NULL &&
                 (next->ai_addr->sa_family == AF_INET ||
@@ -3595,26 +3735,105 @@ static int server_socket(const char *interface,
                                   UDP_READ_BUFFER_SIZE, transport, NULL, conntag, bproto);
             }
         } else {
-            if (!(listen_conn_add = conn_new(sfd, conn_listening,
-                                             EV_READ | EV_PERSIST, 1,
-                                             transport, main_base, NULL, conntag, bproto))) {
-                fprintf(stderr, "failed to create listening connection\n");
-                exit(EXIT_FAILURE);
+            if (mux_listen_postprocess(sfd) != 0) {
+                mc_socket_error("listen postprocess");
+                mux_close(sfd);
+                return 1;
             }
+            if (!(listen_conn_add = conn_new(sfd, conn_listening,
+                                             EV_READ | EV_PERSIST, 0,
+                                             transport, owner->base, NULL, conntag, bproto, false))) {
+                fprintf(stderr, "failed to create listening connection\n");
+                mux_close(sfd);
+                return 1;
+            }
+            listen_conn_add->thread = owner;
 #ifdef TLS
             listen_conn_add->ssl_enabled = ssl_enabled;
 #else
             assert(ssl_enabled == false);
 #endif
-            listen_conn_add->next = listen_conn;
-            listen_conn = listen_conn_add;
+            listen_conn_add->next = owner->listeners;
+            owner->listeners = listen_conn_add;
+            int ret = event_base_mux_listener(owner->base, sfd, owner->worker);
+            if (ret != 0) {
+                fprintf(stderr, "worker listener epoll setup: %s\n", strerror(-ret));
+                return 1;
+            }
+            bound[address_index] = true;
         }
     }
 
-    freeaddrinfo(ai);
-
-    /* Return zero iff we detected no errors in starting up connections */
     return success == 0;
+}
+
+static int server_socket(const char *interface, int port,
+        enum network_transport transport, FILE *portnumber_file,
+        uint8_t ssl_enabled, uint64_t conntag, enum protocol bproto) {
+    struct addrinfo *ai;
+    struct addrinfo hints = { .ai_flags = AI_PASSIVE, .ai_family = AF_UNSPEC,
+        .ai_socktype = IS_UDP(transport) ? SOCK_DGRAM : SOCK_STREAM };
+    char port_buf[NI_MAXSERV];
+    snprintf(port_buf, sizeof(port_buf), "%d", port == -1 ? 0 : port);
+    int error = getaddrinfo(interface, port_buf, &hints, &ai);
+    if (error != 0) {
+        fprintf(stderr, "getaddrinfo(): %s\n", gai_strerror(error));
+        return 1;
+    }
+    if (IS_UDP(transport)) {
+        int ret = server_socket_addresses(ai, transport, portnumber_file,
+                ssl_enabled, conntag, bproto, NULL, NULL);
+        freeaddrinfo(ai);
+        return ret;
+    }
+    struct listener_config *config = calloc(1, sizeof(*config));
+    int count = 0;
+    for (struct addrinfo *a = ai; a; a = a->ai_next) count++;
+    if (!config || !(config->bound = calloc(count, sizeof(bool)))) {
+        free(config);
+        freeaddrinfo(ai);
+        return 1;
+    }
+    config->addresses = ai;
+    config->ssl_enabled = ssl_enabled;
+    config->conntag = conntag;
+    config->bproto = bproto;
+    struct listener_config **tail = &tcp_listeners;
+    while (*tail) tail = &(*tail)->next;
+    *tail = config;
+    return 0;
+}
+
+int server_sockets_worker(LIBEVENT_THREAD *thread) {
+    evtimer_set(&thread->listen_retry, worker_accept_retry, thread);
+    event_base_set(thread->base, &thread->listen_retry);
+    for (struct listener_config *c = tcp_listeners; c; c = c->next) {
+        if (server_socket_addresses(c->addresses, tcp_transport, NULL,
+                    c->ssl_enabled, c->conntag, c->bproto, thread, c->bound))
+            return -1;
+    }
+    return 0;
+}
+
+/* Only the controller accesses the port file, after every listener succeeds. */
+static void report_tcp_ports(FILE *file) {
+    struct listener_config *c = tcp_listeners;
+    while (c) {
+        int i = 0;
+        for (struct addrinfo *a = c->addresses; a; a = a->ai_next, i++) {
+            if (!file || !c->bound[i]) continue;
+            if (a->ai_family == AF_INET)
+                fprintf(file, "TCP INET: %u\n", ntohs(((struct sockaddr_in *)a->ai_addr)->sin_port));
+            else if (a->ai_family == AF_INET6)
+                fprintf(file, "TCP INET6: %u\n", ntohs(((struct sockaddr_in6 *)a->ai_addr)->sin6_port));
+        }
+        struct listener_config *next = c->next;
+        freeaddrinfo(c->addresses);
+        free(c->bound);
+        free(c);
+        c = next;
+    }
+    tcp_listeners = NULL;
 }
 
 static int server_sockets(int port, enum network_transport transport,
@@ -3796,6 +4015,26 @@ static int server_sockets(int port, enum network_transport transport,
     }
 }
 
+static void *prepare_tcp_listeners(void *arg) {
+    int *result = arg;
+    *result = server_sockets(settings.port, tcp_transport, NULL);
+    return NULL;
+}
+
+static int prepare_tcp_sockets(void) {
+    if (mux_worker_capabilities() & MUX_WORKER_BLOCKING_CALLS)
+        return server_sockets(settings.port, tcp_transport, NULL);
+    pthread_t resolver;
+    int result = 1;
+    int ret = pthread_create(&resolver, NULL, prepare_tcp_listeners, &result);
+    if (ret != 0) {
+        fprintf(stderr, "cannot start listener resolver: %s\n", strerror(ret));
+        return 1;
+    }
+    if (mc_thread_join(resolver, NULL) != 0) abort();
+    return result;
+}
+
 #ifndef DISABLE_UNIX_SOCKET
 static int new_socket_unix(void) {
     int sfd;
@@ -3867,7 +4106,7 @@ static int server_socket_unix(const char *path, int access_mask) {
     }
     if (!(listen_conn = conn_new(sfd, conn_listening,
                                  EV_READ | EV_PERSIST, 1,
-                                 local_transport, main_base, NULL, 0, settings.binding_protocol))) {
+                                 local_transport, main_base, NULL, 0, settings.binding_protocol, false))) {
         fprintf(stderr, "failed to create listening connection\n");
         exit(EXIT_FAILURE);
     }
@@ -5642,11 +5881,11 @@ static int memcached_main(int argc, char **argv) {
             return EX_USAGE;
         }
 #endif
-        struct in_addr addr;
-        if (settings.inter == NULL || inet_pton(AF_INET, settings.inter, &addr) != 1) {
-            fprintf(stderr, "mux worker requires one explicit numeric IPv4 address (-l ADDRESS)\n");
-            return EX_USAGE;
-        }
+    }
+
+    if (settings.num_napi_ids && settings.port && !settings.socketpath) {
+        fprintf(stderr, "NAPI redispatch is incompatible with executor-owned TCP listeners\n");
+        return EX_USAGE;
     }
 
     if (settings.num_napi_ids > settings.num_threads) {
@@ -6114,6 +6353,7 @@ static int memcached_main(int argc, char **argv) {
             fprintf(stderr, "failed to listen on UNIX socket: %s\n", settings.socketpath);
             exit(EX_OSERR);
         }
+        if (memcached_thread_listen() != 0) exit(EX_OSERR);
     }
 
     /* create the listening socket, bind it, and init */
@@ -6141,18 +6381,6 @@ static int memcached_main(int argc, char **argv) {
             }
         }
 
-        errno = 0;
-        if (settings.port && server_sockets(settings.port, tcp_transport,
-                                           portnumber_file)) {
-            if (settings.inter == NULL) {
-                fprintf(stderr, "failed to listen on TCP port %d\n", settings.port);
-            } else {
-                fprintf(stderr, "failed to listen on one of interface(s) %s\n", settings.inter);
-            }
-            free(temp_portnumber_filename);
-            exit(EX_OSERR);
-        }
-
         /*
          * initialization order: first create the listening sockets
          * (may need root on low ports), then drop root if needed,
@@ -6173,6 +6401,21 @@ static int memcached_main(int argc, char **argv) {
             exit(EX_OSERR);
         }
 
+        /* FIFO worker queues classify every UDP fd before queue_listen
+         * reports readiness and parks the worker at the serve gate. */
+        errno = 0;
+        if ((settings.port && prepare_tcp_sockets()) || memcached_thread_listen()) {
+            if (settings.inter == NULL) {
+                fprintf(stderr, "failed to listen on TCP port %d\n", settings.port);
+            } else {
+                fprintf(stderr, "failed to listen on one of interface(s) %s\n", settings.inter);
+            }
+            free(temp_portnumber_filename);
+            exit(EX_OSERR);
+        }
+
+        report_tcp_ports(portnumber_file);
+
         if (portnumber_file) {
             fclose(portnumber_file);
             rename(temp_portnumber_filename, portnumber_filename);
@@ -6181,18 +6424,11 @@ static int memcached_main(int argc, char **argv) {
             free(temp_portnumber_filename);
     }
 
-    /* Give the sockets a moment to open. I know this is dumb, but the error
-     * is only an advisory.
-     */
-    usleep(1000);
-    if (stats_state.curr_conns + stats_state.reserved_fds >= settings.maxconns - 1) {
-        fprintf(stderr, "Maxconns setting is too low, use -c to increase.\n");
-        exit(EXIT_FAILURE);
-    }
-
     if (pid_file != NULL) {
         save_pid(pid_file);
     }
+
+    account_startup_fds();
 
     /* Drop privileges no longer needed */
     if (settings.drop_privileges) {
@@ -6205,6 +6441,7 @@ static int memcached_main(int argc, char **argv) {
     /* enter the event loop */
     evalsync_ready();
     evalsync_measure_start();
+    memcached_thread_start();
     while (!stop_main_loop) {
         if (event_base_loop(main_base, EVLOOP_ONCE) != 0) {
             retval = EXIT_FAILURE;
@@ -6261,13 +6498,8 @@ error:
 
 /* Application options precede --; runtime/backend options follow it. */
 int main(int argc, char **argv) {
-    if (!(mux_worker_capabilities() & MUX_WORKER_BLOCKING_CALLS) &&
-        getenv("EVALSYNC_EXPERIMENT_ID") && getenv("EVALSYNC_CLIENT_ID")) {
-        fprintf(stderr, "memcached: configured evalsync requires blocking-call workers\n");
-        return EXIT_FAILURE;
-    }
     evalsync_init_env();
-    int ret = mux_worker_run(argc, argv, memcached_main);
+    int ret = mux_controller_run(argc, argv, memcached_main);
     if (ret < 0) {
         fprintf(stderr, "memcached worker startup failed: %s\n", strerror(-ret));
         return EXIT_FAILURE;

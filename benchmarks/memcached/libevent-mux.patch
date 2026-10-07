@@ -85,17 +85,38 @@
 -	event_warn(PRINT_CHANGES(op, epev.events, ch, "failed"));
 +	event_warnx(PRINT_CHANGES(op, epev.events, ch, "failed: %s"),
 +        strerror(epoll_error(epollop)));
-@@ -465 +489,3 @@
+@@ -373,0 +398,20 @@
++int
++event_base_mux_listener(struct event_base *base, int fd,
++    struct mux_worker *worker)
++{
++    struct epollop *epollop;
++    if (!base || (base->evsel != &epollops &&
++                  base->evsel != &epollops_changelist))
++        return -ENOTSUP;
++    epollop = base->evbase;
++    if (!epollop || !epollop->use_mux)
++        return -EINVAL;
++    if (epoll_apply_changes(base) < 0) {
++        int error = epoll_error(epollop);
++        return error ? -error : -EIO;
++    }
++    event_changelist_remove_all_(&base->changelist, base);
++    return mux_worker_listen_epoll(worker, fd, epollop->epfd);
++}
++
++
+@@ -465 +509,3 @@
 -	res = epoll_wait(epollop->epfd, events, epollop->nevents, timeout);
 +	res = epollop->use_mux ?
 +        mux_epoll_wait(epollop->epfd, events, epollop->nevents, timeout) :
 +        epoll_wait(epollop->epfd, events, epollop->nevents, timeout);
-@@ -470,2 +496,2 @@
+@@ -470,2 +516,2 @@
 -		if (errno != EINTR) {
 -			event_warn("epoll_wait");
 +		if (epoll_error(epollop) != EINTR) {
 +			event_warnx("epoll_wait: %s", strerror(epoll_error(epollop)));
-@@ -534,2 +560,4 @@
+@@ -534,2 +580,4 @@
 -	if (epollop->epfd >= 0)
 -		close(epollop->epfd);
 +	if (epollop->epfd >= 0) {

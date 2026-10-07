@@ -20,6 +20,9 @@ jobs:
           - benchmarks.h2o.caladan
           - benchmarks.masstree.caladan
           - benchmarks.memcached.caladan
+          - benchmarks.memcached.ix
+          - benchmarks.memcached.mtcp
+          - benchmarks.memcached.tas
           - benchmarks.masstree.default
           - benchmarks.h2o.default
           - benchmarks.h2o.ix

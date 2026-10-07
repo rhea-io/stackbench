@@ -8,7 +8,7 @@ use MemcachedTest;
 
 ## First make sure we report UNIX-domain sockets correctly
 if (supports_unix_socket()) {
-    plan tests => 12;
+    plan tests => 14;
 
     my $filename = "/tmp/memcachetest$$";
 
@@ -52,12 +52,12 @@ if (supports_unix_socket()) {
     $server->stop;
     unlink($filename);
 } else {
-    plan tests => 4;
+    plan tests => 6;
 }
 
 ## Now look at TCP
 
-my $server = new_memcached("-l 0.0.0.0");
+my $server = new_memcached("-l 0.0.0.0 -t 2");
 my $sock = $server->sock;
 my $stats_sock = $server->new_sock;
 
@@ -79,3 +79,12 @@ is($1, $server->port, "tcp port number is correct");
 
 $stats =~ m/STAT \d+:listen_addr tcp:0.0.0.0:(\d+)/;
 is($1, $server->port, "listen_addr is correct for the tcp port");
+
+my @listeners = $stats =~ /^STAT (\d+):state conn_listening\r$/mg;
+is(scalar @listeners, 2, "one TCP listener per executor");
+my $matching_ports = 0;
+my $port = $server->port;
+for my $fd (@listeners) {
+    $matching_ports++ if $stats =~ /^STAT $fd:addr tcp:0\.0\.0\.0:$port\r$/m;
+}
+is($matching_ports, 2, "every executor listens on the reported TCP port");
