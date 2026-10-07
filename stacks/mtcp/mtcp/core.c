@@ -1658,7 +1658,7 @@ mtcp_parsearg(int argc, char* argv[], struct mtcp_arg* config)
 /*----------------------------------------------------------------------------*/
 int
 mtcp_init_main(int argc, char* argv[]) {
-	struct mtcp_arg config;
+	struct mtcp_arg config = {0};
 	mtcp_parsearg(argc, argv, &config);
 	return mtcp_init(config.config_file, config.arp_file, config.route_file);
 }
