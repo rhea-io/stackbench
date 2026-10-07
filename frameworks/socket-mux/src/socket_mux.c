@@ -1,4 +1,5 @@
 #include "socket_mux.h"
+#include "owned_fd.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,6 +72,8 @@ int mux_fd_kind(int fd)
     (void)fd;
 #ifdef MUX_NATIVE_FDS
     return 0;
+#elif defined(USE_IX) || defined(USE_MTCP)
+    return mux_owned_kind(fd);
 #else
     return -ENOTSUP;
 #endif
@@ -79,6 +82,8 @@ int mux_epoll_ctl_native(int epfd, int op, int fd, EPOLL_EVENT_TYPE *event)
 {
 #ifdef MUX_NATIVE_FDS
     return epoll_ctl(epfd, op, fd, event);
+#elif defined(USE_IX) || defined(USE_MTCP)
+    return mux_owned_epoll_ctl_native(epfd, op, fd, event);
 #else
     (void)epfd; (void)op; (void)fd; (void)event;
     return api_error(ENOTSUP);

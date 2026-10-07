@@ -5,6 +5,7 @@ add_library(socket_mux
     linux.c
     lyco.c
     mtcp.c
+    owned_fd.c
     socket_bench.c
     socket_mux.c
     socket_mux_worker.c

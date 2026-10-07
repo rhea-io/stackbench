@@ -1,5 +1,6 @@
 #include "socket_mux.h"
 #include "socket_mux_worker.h"
+#include "owned_fd.h"
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -206,6 +207,9 @@ static void worker_entry(void *arg)
         if (mux_caladan_worker_fini()) ret = -mux_errno();
 #endif
     }
+#if defined(USE_IX) || defined(USE_MTCP)
+    mux_owned_thread_fini();
+#endif
     if (ret) w->error = ret;
     int pending = 0;
     atomic_compare_exchange_strong(&w->ready, &pending,
@@ -398,7 +402,7 @@ static void root_run(struct mux_worker *worker, void *arg)
     mux_worker_ready(worker);
     root->status = root->fn(root->argc, root->argv);
 }
-int mux_worker_run(int argc, char **argv, int (*entry)(int, char **))
+static int run_entry(int argc, char **argv, int (*entry)(int, char **), int controller)
 {
     if (mux_worker_active()) return -EPERM;
     if (argc < 1 || !argv || !argv[0] || !entry) return -EINVAL;
@@ -409,12 +413,17 @@ int mux_worker_run(int argc, char **argv, int (*entry)(int, char **))
         init.argc = argc - split - 1; init.argv = argv + split + 1;
     }
     int ret = mux_init(&init);
-    if (ret) return ret == -1 ? -mux_errno() : ret;
+    if (ret < 0) return ret == -1 ? -mux_errno() : ret;
     int app_argc = split;
     char **app_argv = calloc((size_t)app_argc + 1, sizeof(*app_argv));
     if (!app_argv) return -ENOMEM;
     app_argv[0] = argv[0];
     for (int i = 1; i < app_argc; ++i) app_argv[i] = argv[i];
+    if (controller) {
+        ret = entry(app_argc, app_argv);
+        free(app_argv);
+        return ret;
+    }
     struct root_entry root = {app_argc, app_argv, entry, 0};
     struct mux_worker_config cfg = {.cpu = -1, .arg = &root};
     struct mux_worker_group *g = NULL;
@@ -425,4 +434,14 @@ int mux_worker_run(int argc, char **argv, int (*entry)(int, char **))
     }
     free(app_argv);
     return ret ? ret : root.status;
+}
+
+int mux_worker_run(int argc, char **argv, int (*entry)(int, char **))
+{
+    return run_entry(argc, argv, entry, 0);
+}
+
+int mux_controller_run(int argc, char **argv, int (*entry)(int, char **))
+{
+    return run_entry(argc, argv, entry, 1);
 }

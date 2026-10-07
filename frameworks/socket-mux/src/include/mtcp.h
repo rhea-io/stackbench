@@ -11,7 +11,8 @@ struct mtcp_thread_initializer {
     int index;
 };
 
-#define EPOLL_EVENT_TYPE struct mtcp_epoll_event
+#include <sys/epoll.h>
+#define EPOLL_EVENT_TYPE struct epoll_event
 #define BACKEND_THREAD_INITIALIZER struct mtcp_thread_initializer
 #endif
 

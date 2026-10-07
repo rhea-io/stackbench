@@ -27,7 +27,10 @@ enum {
 };
 /* Native control threads only. Configs are copied, args remain caller-owned.
  * On partial failure *out is joinable: stop callbacks before joining.
- * Returning before ready reports -ECANCELED. Ready follows listener setup. */
+ * Returning before ready reports -ECANCELED. Ready marks callback-defined
+ * initialization; callers must gate advertised service readiness separately
+ * when listener setup is performed in a subsequent control-plane phase.
+ * IX/mTCP context indices cannot be reused or shared by native threads. */
 int mux_workers_start(struct mux_worker_group **out, unsigned count,
                       const struct mux_worker_config *configs, mux_worker_fn fn);
 void mux_worker_ready(struct mux_worker *worker);
@@ -43,6 +46,10 @@ int mux_worker_join(struct mux_worker *worker);
  * Root readiness means execution entry, NOT listener readiness. Returns entry
  * status, or negative errno for launch/cleanup failures. */
 int mux_worker_run(int argc, char **argv, int (*entry)(int, char **));
+/* Same argument split and global initialization, but entry runs on the native
+ * controller without consuming a stack context. Entry owns group start/join;
+ * N network executors use indices 0..N-1. Controller I/O must remain native. */
+int mux_controller_run(int argc, char **argv, int (*entry)(int, char **));
 /* Stable, max_align_t-aligned, zeroed storage per static-object key. Repeated
  * requests must use the same size. Freed at worker exit; native nonworkers use
  * pthread-local storage freed at thread exit. Returns NULL on error. */

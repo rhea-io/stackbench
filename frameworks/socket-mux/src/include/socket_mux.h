@@ -82,7 +82,11 @@ int mux_socket_release(int fd, struct mux_socket_transfer **out);
 int mux_socket_acquire(struct mux_socket_transfer *token);
 int mux_socket_discard(struct mux_socket_transfer *token);
 /* 1 owned socket, 2 owned epoll, 0 native/unmanaged, -EXDEV foreign/released.
- * Native-fd backends return 0; unsupported classifiers return -ENOTSUP. */
+ * Native-fd backends return 0; unsupported classifiers return -ENOTSUP.
+ * IX/mTCP reserve kernel fd numbers for sockets/epolls, but only the owning
+ * native thread may operate on them. Never use native close/dup/I/O on these
+ * reservations. Foreign operations fail EXDEV; unmanaged/invalid ones EBADF.
+ * Worker exit closes owned descriptors while its backend context is still live. */
 int mux_fd_kind(int fd);
 int mux_shutdown(int sockfd, int how);
 int mux_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
@@ -92,9 +96,12 @@ int mux_accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
 
 int mux_fcntl(int sockfd, int cmd, ...);
 int mux_getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *optlen);
+/* IX/mTCP support enabling SO_REUSEPORT for per-context listeners; disabling
+ * it is unsupported. This does not grant cross-thread descriptor access. */
 int mux_setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen);
 
 int mux_getsockname(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
+/* IX/mTCP: core is the configured context index and must name this owner. */
 int mux_remote_getsockname(int core, int sockfd, struct sockaddr *addr, socklen_t *addrlen);
 int mux_getpeername(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
 
@@ -108,6 +115,10 @@ int mux_setport_affinity(int cpu, int port);
  * Backends: linux, lyco, ix, mtcp, tas, caladan
  * ============================================================ */
 
+/* IX/mTCP events use standard epoll_event, preserving all 64 user-data bits.
+ * Network ctl is owner-only; ctl_native adds real Linux fds to the same wait.
+ * Wait polls both domains without blocking userspace-stack progress. mTCP
+ * supports one concurrent epoll per context; a second fails EOPNOTSUPP. */
 int mux_epoll_create(int size);
 int mux_epoll_create1(int flags);
 int mux_epoll_ctl(int epfd, int op, int fd, EPOLL_EVENT_TYPE *event);
@@ -117,7 +128,7 @@ int mux_epoll_ctl_native(int epfd, int op, int fd, EPOLL_EVENT_TYPE *event);
  * requests fail EOPNOTSUPP. select exception interests likewise unsupported.
  * select validates nfds <= FD_SETSIZE; Caladan leaves timeout unchanged and rounds
  * up to milliseconds. Linux/native-fd backends use native poll/select semantics.
- * IX/mTCP/TAS currently fail these new APIs with ENOTSUP (no safe fd classifier). */
+ * IX/mTCP/TAS currently fail poll/select with ENOTSUP. */
 int mux_poll(struct pollfd *fds, nfds_t nfds, int timeout);
 int mux_select(int nfds, fd_set *readfds, fd_set *writefds,
                fd_set *exceptfds, struct timeval *timeout);
