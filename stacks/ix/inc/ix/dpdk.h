@@ -31,6 +31,7 @@
 #include <rte_malloc.h>
 
 extern struct rte_mempool *dpdk_pool;
+extern uint64_t dpdk_tx_offloads[RTE_MAX_ETHPORTS];
 #if !defined (NO_DUNE)
 extern uint64_t iomap_addr;
 extern uint64_t dpdk_pool_iomap_offset;

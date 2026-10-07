@@ -53,6 +53,7 @@
 #include <ix/cpu.h>
 
 struct rte_mempool *dpdk_pool;
+uint64_t dpdk_tx_offloads[RTE_MAX_ETHPORTS];
 
 #if !defined (NO_DUNE)
 uint64_t dpdk_pool_iomap_offset;
@@ -71,7 +72,8 @@ enum {
 	DEV_ATTACHED
 };
 
-#define DPDK_MBUF_SIZE (9036 + RTE_PKTMBUF_HEADROOM)
+/* Leave room for PMD header overhead without requiring scattered RX. */
+#define DPDK_MBUF_SIZE RTE_ALIGN_CEIL(9036 + RTE_PKTMBUF_HEADROOM, 1024)
 
 // Default RSS key for initial configuration (MLX5 key)
 // Actual key will be queried from hardware after device start
@@ -94,7 +96,7 @@ static struct rte_eth_conf port_conf = {
 	.rxmode = {
 		.mq_mode	=	RTE_ETH_MQ_RX_RSS,
       		.mtu 		= 	RTE_ETHER_HDR_LEN + RTE_ETHER_CRC_LEN + 9000,
-		.offloads	=	RTE_ETH_RX_OFFLOAD_CHECKSUM,
+		.offloads	=	RTE_ETH_RX_OFFLOAD_CHECKSUM | RTE_ETH_RX_OFFLOAD_RSS_HASH,
 	},
 	.rx_adv_conf = {
 		.rss_conf = {
@@ -184,6 +186,7 @@ int dpdk_init(void)
 		if ((ret = rte_eth_dev_configure(port_id, CFG.num_cpus,  CFG.num_cpus, &port_conf)) < 0) {
 			panic("dpdk: fail to configure ethernet device %d (driver: %s), rx queue: %d, tx_queue: %d due to %s (%d)", port_id, dev_info.driver_name, CFG.num_cpus, CFG.num_cpus, rte_strerror(-ret), -ret);
 		}
+		dpdk_tx_offloads[port_id] = port_conf.txmode.offloads;
 	}
 
 	if ((runners_mempool = rte_mempool_create("cpu_runners", MAX_RUNNERS, sizeof(struct cpu_runner), 32, 0, NULL, NULL, NULL, NULL, -1, 0)) == NULL) {

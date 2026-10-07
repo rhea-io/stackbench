@@ -26,6 +26,7 @@
  */
 
 #include <rte_ethdev.h>
+#include <rte_ip.h>
 #include <ix/dpdk.h>
 #include <ix/stddef.h>
 #include <ix/kstats.h>
@@ -300,6 +301,30 @@ int eth_tx_xmit(struct eth_tx_queue *tx)
 
 int eth_send(struct eth_tx_queue *txq, struct rte_mbuf *mbuf)
 {
+	if ((mbuf->ol_flags & RTE_MBUF_F_TX_IP_CKSUM) &&
+	    !(dpdk_tx_offloads[txq->dev] & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM)) {
+		struct rte_ipv4_hdr *iphdr;
+		uint16_t hdrlen;
+
+		/* Only access a complete IPv4 header in the first segment.
+		 * On error the caller retains ownership of the packet. */
+		if (unlikely(!(mbuf->ol_flags & RTE_MBUF_F_TX_IPV4) ||
+			     (mbuf->ol_flags & RTE_MBUF_F_TX_IPV6) ||
+			     mbuf->l2_len < RTE_ETHER_HDR_LEN ||
+			     mbuf->data_len < mbuf->l2_len + sizeof(*iphdr)))
+			return -EINVAL;
+
+		iphdr = rte_pktmbuf_mtod_offset(mbuf, struct rte_ipv4_hdr *, mbuf->l2_len);
+		hdrlen = rte_ipv4_hdr_len(iphdr);
+		if (unlikely((iphdr->version_ihl >> 4) != 4 ||
+			     hdrlen < sizeof(*iphdr) ||
+			     mbuf->data_len < mbuf->l2_len + hdrlen))
+			return -EINVAL;
+
+		iphdr->hdr_checksum = 0;
+		iphdr->hdr_checksum = rte_ipv4_cksum(iphdr);
+		mbuf->ol_flags &= ~RTE_MBUF_F_TX_IP_CKSUM;
+	}
 
 	txq->added += 1;
 #if defined (TRACEPOINT_ENABLED)
