@@ -233,6 +233,22 @@ def near_limit(host, port, fast, restricted):
             s.close()
 
 
+def wait_closed(sockets):
+    pending = set(sockets)
+    deadline = time.monotonic() + 10
+    while pending:
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, f"{len(pending)} clients received neither EOF nor RST"
+        ready, _, _ = select.select(list(pending), [], [], remaining)
+        for s in ready:
+            try:
+                data = s.recv(4096)
+            except ConnectionResetError:
+                data = b""
+            assert not data, ("unexpected shutdown response", data)
+            pending.remove(s)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
@@ -313,6 +329,7 @@ def main():
                     pending.append(s)
                 proc.send_signal(sig)
                 assert proc.wait(timeout=15) == 0, "unclean signal exit"
+                wait_closed(pending)
             except BaseException:
                 log.seek(0)
                 print(log.read().decode(errors="replace"))
