@@ -763,6 +763,120 @@ InterruptApplication(mtcp_manager_t mtcp)
 	}
 }
 /*----------------------------------------------------------------------------*/
+struct listener_command {
+	struct tcp_listener *listener;
+	int close_listener;
+	int done;
+	int error;
+};
+
+/* Called only by the NIC owner, between packet/timer processing rounds. */
+static int
+ApplyListenerCommand(mtcp_manager_t mtcp, struct tcp_listener *listener,
+		int close_listener)
+{
+	tcp_stream *stream;
+
+	if (!close_listener) {
+		if (ListenerHTSearch(mtcp->listeners, &listener->socket->saddr.sin_port))
+			return EADDRINUSE;
+		ListenerHTInsert(mtcp->listeners, listener);
+		return 0;
+	}
+
+	assert(ListenerHTSearch(mtcp->listeners,
+			&listener->socket->saddr.sin_port) == listener);
+	ListenerHTRemove(mtcp->listeners, listener);
+	pthread_mutex_lock(&listener->accept_lock);
+	listener->closed = TRUE;
+	while (StreamDequeue(listener->acceptq))
+		;
+	/* Close walks only this listener's flows, including incomplete handshakes. */
+	while ((stream = TAILQ_FIRST(&listener->streams))) {
+		TAILQ_REMOVE(&listener->streams, stream, listener_link);
+		stream->listener = NULL;
+		stream->on_acceptq = FALSE;
+		/* Accepted streams may already be on application close/reset queues. */
+		if (!stream->accepted) {
+			assert(!stream->socket);
+			stream->state = TCP_ST_CLOSED;
+			stream->close_reason = TCP_NOT_ACCEPTED;
+			DestroyTCPStream(mtcp, stream);
+		}
+	}
+	pthread_cond_broadcast(&listener->accept_cond);
+	pthread_mutex_unlock(&listener->accept_lock);
+	return 0;
+}
+
+int
+SubmitListenerCommand(mtcp_manager_t mtcp, struct tcp_listener *listener,
+		int close_listener)
+{
+	struct listener_command command = { .listener = listener,
+		.close_listener = close_listener };
+	int error;
+
+	pthread_mutex_lock(&mtcp->listener_cmd_lock);
+	if (mtcp->listener_cmd_stopped) {
+		error = ESHUTDOWN;
+	} else if (pthread_equal(pthread_self(), mtcp->ctx->thread)) {
+		/* Never wait for ourselves to run the NIC loop. */
+		error = ApplyListenerCommand(mtcp, listener, close_listener);
+	} else if (__atomic_load_n(&mtcp->listener_cmd, __ATOMIC_RELAXED)) {
+		/* Native contexts have one application owner, not concurrent callers. */
+		error = EBUSY;
+	} else {
+		__atomic_store_n(&mtcp->listener_cmd, &command, __ATOMIC_RELEASE);
+		while (!command.done)
+			pthread_cond_wait(&mtcp->listener_cmd_cond, &mtcp->listener_cmd_lock);
+		error = command.error;
+	}
+	pthread_mutex_unlock(&mtcp->listener_cmd_lock);
+	if (error) {
+		errno = error;
+		return -1;
+	}
+	return 0;
+}
+
+static void
+HandleListenerCommand(mtcp_manager_t mtcp, int stopping)
+{
+	struct listener_command *command;
+
+	if (!stopping && !__atomic_load_n(&mtcp->listener_cmd, __ATOMIC_ACQUIRE))
+		return;
+	pthread_mutex_lock(&mtcp->listener_cmd_lock);
+	mtcp->listener_cmd_stopped = stopping;
+	command = __atomic_load_n(&mtcp->listener_cmd, __ATOMIC_RELAXED);
+	if (command) {
+		/* Complete a queued close before teardown; never publish on shutdown. */
+		command->error = stopping && !command->close_listener ? ESHUTDOWN :
+			ApplyListenerCommand(mtcp, command->listener, command->close_listener);
+		command->done = TRUE;
+		__atomic_store_n(&mtcp->listener_cmd, NULL, __ATOMIC_RELEASE);
+		pthread_cond_broadcast(&mtcp->listener_cmd_cond);
+	}
+	pthread_mutex_unlock(&mtcp->listener_cmd_lock);
+}
+/* Stop accepting before waiting for flow_cnt to drain. Pending accepts have
+ * no application socket owner and must not keep graceful shutdown alive. */
+static void
+StopListeners(mtcp_manager_t mtcp)
+{
+	struct tcp_listener *listener;
+	int i;
+
+	HandleListenerCommand(mtcp, TRUE);
+	for (i = 0; i < NUM_BINS_LISTENERS; i++) {
+		while ((listener = TAILQ_FIRST(&mtcp->listeners->lt_table[i])))
+			ApplyListenerCommand(mtcp, listener, TRUE);
+	}
+	/* Listener allocations stay alive for any accept waiter, as at teardown
+	 * before this repair; only their engine-owned flows/hash entries retire. */
+}
+/*----------------------------------------------------------------------------*/
 void
 RunMainLoop(struct mtcp_thread_context *ctx)
 {
@@ -773,6 +887,7 @@ RunMainLoop(struct mtcp_thread_context *ctx)
 	struct timeval cur_ts = {0};
 	uint32_t ts, ts_prev;
 	int thresh;
+	int listeners_stopped = FALSE;
 
 	gettimeofday(&cur_ts, NULL);
 	TRACE_DBG("CPU %d: mtcp thread running.\n", ctx->cpu);
@@ -786,6 +901,14 @@ RunMainLoop(struct mtcp_thread_context *ctx)
 		gettimeofday(&cur_ts, NULL);
 		ts = TIMEVAL_TO_TS(&cur_ts);
 		mtcp->cur_ts = ts;
+
+		/* Listener commands must progress even without any TCP flows. */
+		if (ctx->done && !listeners_stopped) {
+			StopListeners(mtcp);
+			listeners_stopped = TRUE;
+		} else if (!listeners_stopped) {
+			HandleListenerCommand(mtcp, FALSE);
+		}
 
 		for (rx_inf = 0; rx_inf < CONFIG.eths_num; rx_inf++) {
 
@@ -869,6 +992,10 @@ RunMainLoop(struct mtcp_thread_context *ctx)
 		}
 	}
 
+	/* Close the submission gate before the engine destroys its context. */
+	if (!listeners_stopped)
+		StopListeners(mtcp);
+
 #if TESTING
 	DestroyRemainingFlows(mtcp);
 #endif
@@ -946,6 +1073,11 @@ InitializeMTCPManager(struct mtcp_thread_context* ctx)
 	}
 
 	mtcp->ctx = ctx;
+	if (pthread_mutex_init(&mtcp->listener_cmd_lock, NULL) ||
+			pthread_cond_init(&mtcp->listener_cmd_cond, NULL)) {
+		CTRACE_ERROR("Failed to initialize listener control synchronization.\n");
+		return NULL;
+	}
 
 	char pool_name[RTE_MEMPOOL_NAMESIZE];
 	sprintf(pool_name, "flow_pool_%d", ctx->cpu);

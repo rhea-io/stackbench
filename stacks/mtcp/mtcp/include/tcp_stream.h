@@ -163,6 +163,11 @@ struct tcp_send_vars
 typedef struct tcp_stream
 {
 	socket_map_t socket;
+	/* Only the engine changes membership; accept_lock protects handoff. */
+	struct tcp_listener *listener;
+	TAILQ_ENTRY(tcp_stream) listener_link;
+	uint8_t on_acceptq;
+	uint8_t accepted;
 
 	uint32_t id:24,
 			 stream_type:8;
@@ -255,6 +260,10 @@ CreateTCPStream(mtcp_manager_t mtcp, socket_map_t socket, int type,
 
 void
 DestroyTCPStream(mtcp_manager_t mtcp, tcp_stream *stream);
+
+/* NIC-owner exceptional cleanup; never retires a stream handed to accept. */
+void
+DestroyUnacceptedTCPStream(mtcp_manager_t mtcp, tcp_stream *stream);
 
 void
 DumpStream(mtcp_manager_t mtcp, tcp_stream *stream);

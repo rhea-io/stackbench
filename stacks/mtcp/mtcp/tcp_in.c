@@ -73,6 +73,10 @@ HandlePassiveOpen(mtcp_manager_t mtcp, uint32_t cur_ts, const struct iphdr *iph,
 		fprintf(stderr, "INFO: Could not allocate tcp_stream!\n");
 		return FALSE;
 	}
+	/* Bind this handshake to this listener, never a later listener on the port. */
+	cur_stream->listener = ListenerHTSearch(mtcp->listeners, &tcph->dest);
+	assert(cur_stream->listener);
+	TAILQ_INSERT_TAIL(&cur_stream->listener->streams, cur_stream, listener_link);
 	cur_stream->rcvvar->irs = seq;
 	cur_stream->sndvar->peer_wnd = window;
 	cur_stream->rcv_nxt = cur_stream->rcvvar->irs;
@@ -248,6 +252,7 @@ ProcessRST(mtcp_manager_t mtcp, tcp_stream *cur_stream, uint32_t ack_seq)
 		cur_stream->state = TCP_ST_CLOSED;
 		cur_stream->close_reason = TCP_RESET;
 		RaiseCloseEvent(mtcp, cur_stream);
+		DestroyUnacceptedTCPStream(mtcp, cur_stream);
 	}
 
 	return TRUE;
@@ -878,9 +883,18 @@ Handle_TCP_ST_SYN_RCVD (mtcp_manager_t mtcp, uint32_t cur_ts,
 		TRACE_STATE("Stream %d: TCP_ST_ESTABLISHED\n", cur_stream->id);
 
 		/* update listening socket */
-		listener = (struct tcp_listener *)ListenerHTSearch(mtcp->listeners, &tcph->dest);
-
-		ret = StreamEnqueue(listener->acceptq, cur_stream);
+		listener = cur_stream->listener;
+		if (listener) {
+			pthread_mutex_lock(&listener->accept_lock);
+			ret = StreamEnqueue(listener->acceptq, cur_stream);
+			if (ret == 0) {
+				cur_stream->on_acceptq = TRUE;
+				pthread_cond_signal(&listener->accept_cond);
+			}
+			pthread_mutex_unlock(&listener->accept_lock);
+		} else {
+			ret = -1;
+		}
 
 		#if defined (TRACEPOINT_ENABLED)
 		if (lttng_ust_tracepoint_enabled(mTCP, new_conn)) {
@@ -895,6 +909,7 @@ Handle_TCP_ST_SYN_RCVD (mtcp_manager_t mtcp, uint32_t cur_ts,
 			cur_stream->state = TCP_ST_CLOSED;
 			TRACE_STATE("Stream %d: TCP_ST_CLOSED\n", cur_stream->id);
 			AddtoControlList(mtcp, cur_stream, cur_ts);
+			return;
 		}
 		//TRACE_DBG("Stream %d inserted into acceptq.\n", cur_stream->id);
 		if (CONFIG.tcp_timeout > 0)
@@ -940,8 +955,14 @@ Handle_TCP_ST_ESTABLISHED (mtcp_manager_t mtcp, uint32_t cur_ts,
 	}
 
 	if (payloadlen > 0) {
-		if (ProcessTCPPayload(mtcp, cur_stream,
-				cur_ts, payload, seq, payloadlen)) {
+		int ret = ProcessTCPPayload(mtcp, cur_stream,
+				cur_ts, payload, seq, payloadlen);
+		if (ret == ERROR) {
+			/* A failed receive-buffer allocation must retire an unaccepted flow. */
+			DestroyUnacceptedTCPStream(mtcp, cur_stream);
+			return;
+		}
+		if (ret) {
 			/* if return is TRUE, send ACK */
 			EnqueueACK(mtcp, cur_stream, cur_ts, ACK_OPT_AGGREGATE);
 		} else {

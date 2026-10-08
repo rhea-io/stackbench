@@ -556,6 +556,7 @@ mtcp_listen(mctx_t mctx, int sockid, int backlog)
 {
 	mtcp_manager_t mtcp;
 	struct tcp_listener *listener;
+	int error, oldtype;
 
 	mtcp = GetMTCPManager(mctx);
 	if (!mtcp) {
@@ -574,20 +575,16 @@ mtcp_listen(mctx_t mctx, int sockid, int backlog)
 		return -1;
 	}
 
-	if (mtcp->smap[sockid].socktype == MTCP_SOCK_STREAM) {
-		mtcp->smap[sockid].socktype = MTCP_SOCK_LISTENER;
-	}
-
-	if (mtcp->smap[sockid].socktype != MTCP_SOCK_LISTENER) {
+	oldtype = mtcp->smap[sockid].socktype;
+	if (oldtype != MTCP_SOCK_STREAM && oldtype != MTCP_SOCK_LISTENER) {
 		TRACE_API("Not a listening socket. id: %d\n", sockid);
 		errno = ENOTSOCK;
 		return -1;
 	}
 
 
-	/* check whether we are not already listening on the same port */
-	if (ListenerHTSearch(mtcp->listeners,
-			     &mtcp->smap[sockid].saddr.sin_port)) {
+	/* Port conflicts are checked by the engine, not by a concurrent HT reader. */
+	if (oldtype == MTCP_SOCK_LISTENER && mtcp->smap[sockid].listener) {
 		errno = EADDRINUSE;
 		return -1;
 	}
@@ -601,15 +598,19 @@ mtcp_listen(mctx_t mctx, int sockid, int backlog)
 	listener->sockid = sockid;
 	listener->backlog = backlog;
 	listener->socket = &mtcp->smap[sockid];
+	TAILQ_INIT(&listener->streams);
 
-	if (pthread_cond_init(&listener->accept_cond, NULL)) {
-		/* errno set internally */
+	error = pthread_cond_init(&listener->accept_cond, NULL);
+	if (error) {
+		errno = error;
 		perror("pthread_cond_init of ctx->accept_cond\n");
 		free(listener);
 		return -1;
 	}
-	if (pthread_mutex_init(&listener->accept_lock, NULL)) {
-		/* errno set internally */
+	error = pthread_mutex_init(&listener->accept_lock, NULL);
+	if (error) {
+		pthread_cond_destroy(&listener->accept_cond);
+		errno = error;
 		perror("pthread_mutex_init of ctx->accept_lock\n");
 		free(listener);
 		return -1;
@@ -617,15 +618,24 @@ mtcp_listen(mctx_t mctx, int sockid, int backlog)
 
 	listener->acceptq = CreateStreamQueue(backlog);
 	if (!listener->acceptq) {
-		free(listener);
-		errno = ENOMEM;
-		return -1;
+		error = ENOMEM;
+		goto fail;
 	}
 
+	mtcp->smap[sockid].socktype = MTCP_SOCK_LISTENER;
 	mtcp->smap[sockid].listener = listener;
-	ListenerHTInsert(mtcp->listeners, listener);
-
-	return 0;
+	if (SubmitListenerCommand(mtcp, listener, FALSE) == 0)
+		return 0;
+	error = errno;
+	mtcp->smap[sockid].listener = NULL;
+	mtcp->smap[sockid].socktype = oldtype;
+fail:
+	DestroyStreamQueue(listener->acceptq);
+	pthread_mutex_destroy(&listener->accept_lock);
+	pthread_cond_destroy(&listener->accept_cond);
+	free(listener);
+	errno = error;
+	return -1;
 }
 /*----------------------------------------------------------------------------*/
 int
@@ -655,49 +665,56 @@ mtcp_accept(mctx_t mctx, int sockid, struct sockaddr *addr, socklen_t *addrlen)
 
 	listener = mtcp->smap[sockid].listener;
 
-	/* dequeue from the acceptq without lock first */
-	/* if nothing there, acquire lock and cond_wait */
-	accepted = StreamDequeue(listener->acceptq);
-	if (!accepted) {
+	if (!listener) {
+		errno = EINVAL;
+		return -1;
+	}
+	/* Serialize queue ownership and socket handoff with engine reclamation. */
+	pthread_mutex_lock(&listener->accept_lock);
+	if (listener->closed) {
+		pthread_mutex_unlock(&listener->accept_lock);
+		errno = EINTR;
+		return -1;
+	}
+	while (StreamQueueIsEmpty(listener->acceptq)) {
 		if (listener->socket->opts & MTCP_NONBLOCK) {
+			pthread_mutex_unlock(&listener->accept_lock);
 			errno = EAGAIN;
 			return -1;
-
-		} else {
-			pthread_mutex_lock(&listener->accept_lock);
-			while ((accepted = StreamDequeue(listener->acceptq)) == NULL) {
-				pthread_cond_wait(&listener->accept_cond, &listener->accept_lock);
-
-				if (mtcp->ctx->done || mtcp->ctx->exit) {
-					pthread_mutex_unlock(&listener->accept_lock);
-					errno = EINTR;
-					return -1;
-				}
-			}
-			pthread_mutex_unlock(&listener->accept_lock);
 		}
-	}
-
-	if (!accepted) {
-		TRACE_ERROR("[NEVER HAPPEN] Empty accept queue!\n");
-	}
-
-	if (!accepted->socket) {
-		socket = AllocateSocket(mctx, MTCP_SOCK_STREAM, FALSE);
-		if (!socket) {
-			TRACE_ERROR("Failed to create new socket!\n");
-			/* TODO: destroy the stream */
-			errno = ENFILE;
+		pthread_cond_wait(&listener->accept_cond, &listener->accept_lock);
+		if (listener->closed) {
+			pthread_mutex_unlock(&listener->accept_lock);
+			errno = EINTR;
 			return -1;
 		}
-		socket->stream = accepted;
-		accepted->socket = socket;
-
-		/* set socket parameters */
-		socket->saddr.sin_family = AF_INET;
-		socket->saddr.sin_port = accepted->dport;
-		socket->saddr.sin_addr.s_addr = accepted->daddr;
 	}
+
+	/* Failure sets CLOSED before the engine acquires accept_lock to retire it.
+	 * Do not hand that terminal entry to a new socket while retirement waits. */
+	if (StreamQueuePeek(listener->acceptq)->state == TCP_ST_CLOSED) {
+		pthread_mutex_unlock(&listener->accept_lock);
+		errno = ECONNABORTED;
+		return -1;
+	}
+
+	/* Reserve the descriptor before dequeueing so ENFILE preserves the backlog. */
+	socket = AllocateSocket(mctx, MTCP_SOCK_STREAM, FALSE);
+	if (!socket) {
+		pthread_mutex_unlock(&listener->accept_lock);
+		errno = ENFILE;
+		return -1;
+	}
+	accepted = StreamDequeue(listener->acceptq);
+	assert(accepted && accepted->on_acceptq && !accepted->socket);
+	socket->stream = accepted;
+	accepted->socket = socket;
+	accepted->accepted = TRUE;
+	accepted->on_acceptq = FALSE;
+	socket->saddr.sin_family = AF_INET;
+	socket->saddr.sin_port = accepted->dport;
+	socket->saddr.sin_addr.s_addr = accepted->daddr;
+	pthread_mutex_unlock(&listener->accept_lock);
 
 	if (!(listener->socket->epoll & MTCP_EPOLLET) &&
 	    !StreamQueueIsEmpty(listener->acceptq)) {
@@ -1027,15 +1044,11 @@ CloseListeningSocket(mctx_t mctx, int sockid)
 		return -1;
 	}
 
-	if (listener->acceptq) {
-		DestroyStreamQueue(listener->acceptq);
-		listener->acceptq = NULL;
-	}
+	/* The engine removes the hash entry and all unaccepted streams first. */
+	if (SubmitListenerCommand(mtcp, listener, TRUE) < 0)
+		return -1;
 
-	pthread_mutex_lock(&listener->accept_lock);
-	pthread_cond_signal(&listener->accept_cond);
-	pthread_mutex_unlock(&listener->accept_lock);
-
+	DestroyStreamQueue(listener->acceptq);
 	pthread_cond_destroy(&listener->accept_cond);
 	pthread_mutex_destroy(&listener->accept_lock);
 
@@ -1077,6 +1090,8 @@ mtcp_close(mctx_t mctx, int sockid)
 
 	case MTCP_SOCK_LISTENER:
 		ret = CloseListeningSocket(mctx, sockid);
+		if (ret < 0)
+			return ret; /* Do not recycle a descriptor still owned by the engine. */
 		break;
 
 	case MTCP_SOCK_EPOLL:

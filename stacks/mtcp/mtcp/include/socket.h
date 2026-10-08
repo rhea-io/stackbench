@@ -54,7 +54,10 @@ struct tcp_listener
 	socket_map_t socket;
 
 	int backlog;
+	int closed; /* Protected by accept_lock, including shutdown wakeups. */
 	stream_queue_t acceptq;
+	/* Engine-owned membership, including accepted streams until detach. */
+	TAILQ_HEAD(, tcp_stream) streams;
 
 	pthread_mutex_t accept_lock;
 	pthread_cond_t accept_cond;

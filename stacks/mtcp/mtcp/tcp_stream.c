@@ -411,6 +411,49 @@ CreateTCPStream(mtcp_manager_t mtcp, socket_map_t socket, int type,
 	return stream;
 }
 /*---------------------------------------------------------------------------*/
+/* NIC owner only, with listener->accept_lock held. */
+static void
+DetachListenerStream(mtcp_manager_t mtcp, struct tcp_listener *listener,
+		tcp_stream *stream)
+{
+	/* Retire failed backlog entries, rather than retaining dead streams
+	 * with no timers or socket owner to reclaim them. */
+	if (stream->on_acceptq) {
+		int removed = StreamQueueRemove(listener->acceptq, stream);
+		assert(removed);
+		UNUSED(removed);
+		stream->on_acceptq = FALSE;
+		/* An accept racing retirement may have consumed the old event. */
+		if (!StreamQueueIsEmpty(listener->acceptq) &&
+				(listener->socket->epoll & MTCP_EPOLLIN))
+			AddEpollEvent(mtcp, mtcp->ep, MTCP_EVENT_QUEUE,
+					listener->socket, MTCP_EPOLLIN);
+	}
+	TAILQ_REMOVE(&listener->streams, stream, listener_link);
+	stream->listener = NULL;
+}
+/*---------------------------------------------------------------------------*/
+void
+DestroyUnacceptedTCPStream(mtcp_manager_t mtcp, tcp_stream *stream)
+{
+	struct tcp_listener *listener = stream->listener;
+
+	if (!listener)
+		return;
+	pthread_mutex_lock(&listener->accept_lock);
+	/* accepted is monotonic and published under this lock. socket == NULL
+	 * is not ownership: an accepted stream may already be on closeq/resetq. */
+	if (stream->accepted) {
+		pthread_mutex_unlock(&listener->accept_lock);
+		return;
+	}
+	assert(!stream->socket);
+	DetachListenerStream(mtcp, listener, stream);
+	pthread_mutex_unlock(&listener->accept_lock);
+	/* Detached before unlocking: accept can no longer acquire this stream. */
+	DestroyTCPStream(mtcp, stream);
+}
+/*---------------------------------------------------------------------------*/
 void
 DestroyTCPStream(mtcp_manager_t mtcp, tcp_stream *stream)
 {
@@ -515,6 +558,21 @@ DestroyTCPStream(mtcp_manager_t mtcp, tcp_stream *stream)
 
 	if (CONFIG.tcp_timeout > 0)
 		RemoveFromTimeoutList(mtcp, stream);
+
+	if (stream->listener) {
+		struct tcp_listener *listener = stream->listener;
+		pthread_mutex_lock(&listener->accept_lock);
+
+		/* Accept may have won the lock: hand the error to its live socket. */
+		if (stream->accepted && stream->socket) {
+			stream->state = TCP_ST_CLOSED;
+			RaiseErrorEvent(mtcp, stream);
+			pthread_mutex_unlock(&listener->accept_lock);
+			return;
+		}
+		DetachListenerStream(mtcp, listener, stream);
+		pthread_mutex_unlock(&listener->accept_lock);
+	}
 
 #if BLOCKING_SUPPORT
 	if (stream->on_snd_br_list) {

@@ -75,4 +75,11 @@ int
 StreamQueueIsEmpty(stream_queue_t sq);
 /*---------------------------------------------------------------------------*/
 
+/* These operations require external producer/consumer exclusion. */
+int
+StreamQueueRemove(stream_queue_t sq, struct tcp_stream *stream);
+struct tcp_stream *
+StreamQueuePeek(stream_queue_t sq);
+/*---------------------------------------------------------------------------*/
+
 #endif /* TCP_STREAM_QUEUE */

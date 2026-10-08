@@ -212,3 +212,30 @@ StreamDequeue(stream_queue_t sq)
 	return NULL;
 }
 /*---------------------------------------------------------------------------*/
+/* Caller must exclude both producer and consumer (listener accept_lock).
+ * ponytail: O(backlog) exceptional removal; use an intrusive queue if frequent. */
+int
+StreamQueueRemove(stream_queue_t sq, tcp_stream *stream)
+{
+	index_type i, next, tail = sq->_tail;
+
+	for (i = sq->_head; i != tail; i = NextIndex(sq, i)) {
+		if (sq->_q[i] != stream)
+			continue;
+		for (next = NextIndex(sq, i); next != tail;
+				i = next, next = NextIndex(sq, next))
+			sq->_q[i] = sq->_q[next];
+		sq->_q[i] = NULL;
+		sq->_tail = i;
+		return TRUE;
+	}
+	return FALSE;
+}
+/*---------------------------------------------------------------------------*/
+/* Requires the same exclusion as StreamQueueRemove when used with removal. */
+tcp_stream *
+StreamQueuePeek(stream_queue_t sq)
+{
+	return StreamQueueIsEmpty(sq) ? NULL : sq->_q[sq->_head];
+}
+/*---------------------------------------------------------------------------*/

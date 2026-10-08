@@ -289,6 +289,13 @@ struct mtcp_manager
 
 	struct hashtable *listeners;
 
+	/* Single outstanding listener control call per application owner.
+	 * The gate lives with the manager, beyond ctx teardown, for waiters. */
+	pthread_mutex_t listener_cmd_lock;
+	pthread_cond_t listener_cmd_cond;
+	struct listener_command *listener_cmd;
+	int listener_cmd_stopped;
+
 	stream_queue_t connectq;				/* streams need to connect */
 	stream_queue_t sendq;				/* streams need to send data */
 	stream_queue_t ackq;					/* streams need to send ack */
@@ -349,6 +356,10 @@ typedef struct mtcp_manager* mtcp_manager_t;
 /*----------------------------------------------------------------------------*/
 mtcp_manager_t
 GetMTCPManager(mctx_t mctx);
+/* Synchronous control-plane handoff, never used by stream read/write. */
+int
+SubmitListenerCommand(mtcp_manager_t mtcp, struct tcp_listener *listener,
+		int close_listener);
 /*----------------------------------------------------------------------------*/
 struct mtcp_thread_context
 {
