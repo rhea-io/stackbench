@@ -174,6 +174,7 @@ enum flextcp_event_type {
   FLEXTCP_EV_CONN_TXCLOSED,
   /** Connection moved to new context */
   FLEXTCP_EV_CONN_MOVED,
+  FLEXTCP_EV_LISTEN_CLOSED,
 };
 
 /** Events that can occur on flextcp contexts. */
@@ -185,6 +186,10 @@ struct flextcp_event {
       int16_t status;
       struct flextcp_listener *listener;
     } listen_open;
+    struct {
+      int16_t status;
+      struct flextcp_listener *listener;
+    } listen_close;
     /** For #FLEXTCP_EV_LISTEN_NEWCONN */
     struct {
       uint16_t remote_port;
@@ -296,6 +301,14 @@ int flextcp_context_wait(struct flextcp_context *ctx, int timeout_ms);
 int flextcp_listen_open(struct flextcp_context *ctx,
     struct flextcp_listener *lst, uint16_t port, uint32_t backlog,
     uint32_t flags);
+
+/* Completion is delivered on the listen-open context, after its last listener
+ * notification (errors for unknown listeners go to the submitting context).
+ * Do not free/reuse the listener until CLOSE and every outstanding ACCEPT have
+ * completed. Keep each accept cookie alive until its own completion. Other
+ * contexts must continue polling their own completions. */
+int flextcp_listen_close(struct flextcp_context *ctx,
+    struct flextcp_listener *lst);
 
 /** Accept connections on a listening socket (asynchronous). This can be called
  * more than once to register multiple connection handles. */

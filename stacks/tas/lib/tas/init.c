@@ -142,6 +142,10 @@ static int kernel_poll(struct flextcp_context *ctx, int num,
     } else if (type == KERNEL_APPIN_ACCEPTED_CONN) {
       j = event_kappin_accept_conn(&kout->data.accept_connection, &events[i],
           num - i);
+    } else if (type == KERNEL_APPIN_STATUS_LISTEN_CLOSE) {
+      events[i].event_type = FLEXTCP_EV_LISTEN_CLOSED;
+      events[i].ev.listen_close.listener = OPAQUE_PTR(kout->data.status.opaque);
+      events[i].ev.listen_close.status = kout->data.status.status;
     } else if (type == KERNEL_APPIN_STATUS_LISTEN_OPEN) {
       event_kappin_st_listen_open(&kout->data.status, &events[i]);
     } else if (type == KERNEL_APPIN_STATUS_CONN_MOVE) {

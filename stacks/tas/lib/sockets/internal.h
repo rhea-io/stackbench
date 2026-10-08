@@ -63,6 +63,8 @@ enum listen_status {
   SOL_OPENING = 0,
   SOL_OPEN = 1,
   SOL_FAILED = 2,
+  SOL_CLOSING = 3,
+  SOL_CLOSED = 4,
 };
 
 enum conn_stflags {
@@ -97,6 +99,8 @@ struct socket_listen {
   struct socket_pending *pending;
   int backlog;
   int pend_cnt;
+  unsigned active_ops;
+  int close_status;
   uint8_t status;
 };
 

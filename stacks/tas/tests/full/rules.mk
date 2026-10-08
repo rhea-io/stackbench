@@ -10,8 +10,8 @@ FULLTESTS := \
   tests/full/tas_linux
 
 
-tests/full/%.o: CPPFLAGS+=-Ilib/tas/include
-tests/full/tas_linux: tests/full/tas_linux.o tests/full/fulltest.o lib/libtas.so
+tests/full/%.o: CPPFLAGS+=-Ilib/tas/include -Ilib/sockets/include
+tests/full/tas_linux: tests/full/tas_linux.o tests/full/fulltest.o lib/libtas_sockets.so lib/libtas.so
 
 tests-full: $(FULLTESTS) $(FTWRAP)
 

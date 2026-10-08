@@ -86,6 +86,24 @@ int flextcp_listen_open(struct flextcp_context *ctx,
 
 }
 
+int flextcp_listen_close(struct flextcp_context *ctx,
+    struct flextcp_listener *lst)
+{
+  struct kernel_appout *kin = ctx->kin_base;
+  uint32_t pos = ctx->kin_head;
+
+  kin += pos;
+  if (kin->type != KERNEL_APPOUT_INVALID)
+    return -1;
+  kin->data.listen_close.opaque = OPAQUE(lst);
+  kin->data.listen_close.local_port = lst->local_port;
+  MEM_BARRIER();
+  kin->type = KERNEL_APPOUT_LISTEN_CLOSE;
+  ctx->kin_head = (pos + 1) % ctx->kin_len;
+  flextcp_kernel_kick();
+  return 0;
+}
+
 int flextcp_listen_accept(struct flextcp_context *ctx,
     struct flextcp_listener *lst, struct flextcp_connection *conn)
 {

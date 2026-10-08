@@ -334,7 +334,7 @@ void appif_conn_closed(struct connection *c, int status);
  * @param c       Connection
  * @param status  Status: 0 if successful
 */
-void appif_conn_reset(struct connection *c);
+int appif_conn_reset(struct connection *c);
 
 /**
  * Callback from TCP module: New connection request received on listener.
@@ -352,7 +352,7 @@ void appif_listen_newconn(struct listener *l, uint32_t remote_ip,
  * @param c       Connection passed to tcp_accept
  * @param status  Status: 0 if successful
  */
-void appif_accept_conn(struct connection *c, int status);
+int appif_accept_conn(struct connection *c, int status);
 
 /** @} */
 
@@ -380,7 +380,11 @@ enum connection_status {
   /** Connection failed. */
   CONN_FAILED,
   /** Conection reset */
-  CONN_RESET
+  CONN_RESET,
+  /* Reset received before the deferred ACCEPT notification. */
+  CONN_REG_SYNACK_RST,
+  /* ACCEPT published; RESET notification still needs ring space. */
+  CONN_REG_RESET_NOTIFY
 };
 
 /** Congestion control data for window-based DCTCP */
@@ -432,6 +436,7 @@ struct connection_cc_timely {
 
 /** TCP connection state */
 struct connection {
+  struct listener *accept_listener;
   /**
    * @name Application interface
    * @{
@@ -602,6 +607,8 @@ struct listener {
 
   /** List of waiting connections from accept calls */
   struct connection *wait_conns;
+  uint32_t registering;
+  uint8_t closing;
   /** Listener port */
   uint16_t port;
   /** Flags: see #nicif_connection_flags */
@@ -663,6 +670,9 @@ int tcp_listen(struct app_context *ctx, uint64_t opaque, uint16_t local_port,
  *
  * @return 0 on success, <0 else
  */
+/* Detach, then drain accepts: 0 drained, 1 blocked, 2 made progress. */
+int tcp_listen_close(struct listener *l);
+
 int tcp_accept(struct app_context *ctx, uint64_t opaque,
                struct listener *listen, uint32_t db_id);
 

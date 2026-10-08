@@ -122,6 +122,16 @@ int flextcp_sockctx_poll(struct flextcp_context *ctx)
         ev_listen_open(ctx, &evs[i]);
         break;
 
+      case FLEXTCP_EV_LISTEN_CLOSED: {
+        struct socket *s = (struct socket *) ((uint8_t *)
+            evs[i].ev.listen_close.listener -
+            offsetof(struct socket, data.listener.l));
+        socket_lock(s);
+        s->data.listener.close_status = evs[i].ev.listen_close.status;
+        s->data.listener.status = SOL_CLOSED;
+        socket_unlock(s);
+        break;
+      }
       case FLEXTCP_EV_LISTEN_NEWCONN:
         ev_listen_newconn(ctx, &evs[i]);
         break;

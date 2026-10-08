@@ -139,10 +139,14 @@ void tcp_poll(void) {
       if ((ret = conn->comp.status) != 0 || (ret = conn_arp_done(conn)) != 0) {
         conn_failed(conn, ret);
       }
-    } else if (conn->status == CONN_REG_SYNACK) {
-      if ((ret = conn->comp.status) != 0 ||
-          (ret = conn_reg_synack(conn)) != 0) {
-        conn_failed(conn, ret);
+    } else if (conn->status == CONN_REG_SYNACK ||
+        conn->status == CONN_REG_SYNACK_RST ||
+        conn->status == CONN_REG_RESET_NOTIFY) {
+      /* Registration is synchronous; this queue defers only notification. */
+      assert(conn->comp.status == 0);
+      if (conn_reg_synack(conn) != 0) {
+        nbqueue_enq(&conn_async_q, &conn->comp.el);
+        break;
       }
     } else {
       fprintf(stderr, "tcp_poll: unexpected conn state %u\n", conn->status);
@@ -231,6 +235,9 @@ int tcp_listen(struct app_context *ctx, uint64_t opaque, uint16_t local_port,
   struct backlog_slot *bls;
   struct listen_multi *lm = NULL, *lm_new = NULL;
   uint8_t type;
+
+  if (backlog == 0)
+    return -1;
 
   /* make sure port is unused */
   type = ports[local_port] & PORT_TYPE_MASK;
@@ -330,6 +337,43 @@ int tcp_listen(struct app_context *ctx, uint64_t opaque, uint16_t local_port,
   return 0;
 }
 
+int tcp_listen_close(struct listener *l) {
+  struct listen_multi *lm;
+  struct connection *c, *next;
+  uint32_t i;
+
+  if (!l->closing) {
+    l->closing = 1;
+    if ((ports[l->port] & PORT_TYPE_MASK) == PORT_TYPE_LMULTI) {
+      lm = (struct listen_multi *) (ports[l->port] & ~PORT_TYPE_MASK);
+      for (i = 0; i < lm->num && lm->ls[i] != l; i++);
+      assert(i < lm->num);
+      memmove(&lm->ls[i], &lm->ls[i + 1],
+          (lm->num - i - 1) * sizeof(lm->ls[0]));
+      if (--lm->num == 0) {
+        ports[l->port] = PORT_TYPE_UNUSED;
+        free(lm);
+      }
+    } else {
+      assert(ports[l->port] == ((uintptr_t) l | PORT_TYPE_LISTEN));
+      ports[l->port] = PORT_TYPE_UNUSED;
+    }
+    /* Backlogged SYNs have no registered flow or completion cookie. */
+    l->backlog_used = 0;
+  }
+
+  if ((c = l->wait_conns) != NULL) {
+    next = c->ht_next;
+    c->status = CONN_FAILED;
+    if (appif_accept_conn(c, -1) != 0)
+      return 1;
+    l->wait_conns = next;
+    /* The callback advanced a completion ring; retry using its new head. */
+    return 2;
+  }
+  return l->registering != 0;
+}
+
 int tcp_accept(struct app_context *ctx, uint64_t opaque,
                struct listener *listen, uint32_t db_id) {
   struct connection *conn;
@@ -343,6 +387,7 @@ int tcp_accept(struct app_context *ctx, uint64_t opaque,
   conn->ctx = ctx;
   conn->opaque = opaque;
   conn->status = CONN_SYN_WAIT;
+  conn->accept_listener = listen;
   conn->local_port = listen->port;
   conn->db_id = db_id;
   conn->flags = listen->flags;
@@ -523,6 +568,12 @@ static void conn_packet(struct connection *c, const struct pkt_tcp *p,
     /* silently ignore a FIN for an already closed connection: TODO figure out
      * why necessary*/
     send_control(c, TCP_ACK, 1, 0, 0, 0);
+  } else if (c->status == CONN_REG_SYNACK ||
+      c->status == CONN_REG_SYNACK_RST || c->status == CONN_REG_RESET_NOTIFY) {
+    /* Never replace a queued registration's state with an unqueued RESET.
+     * Deliver ACCEPT first, then RESET, retaining the listener until both fit. */
+    if (c->status == CONN_REG_SYNACK && (TCPH_FLAGS(&p->tcp) & TCP_RST))
+      c->status = CONN_REG_SYNACK_RST;
   } else if (c->status != CONN_RESET && (TCPH_FLAGS(&p->tcp) & TCP_RST) == TCP_RST) {
     appif_conn_reset(c);
     c->status = CONN_RESET;
@@ -617,7 +668,28 @@ static int conn_syn_sent_packet(struct connection *c, const struct pkt_tcp *p,
 static int conn_reg_synack(struct connection *c) {
   uint32_t ecn_flags = 0;
 
-  c->status = CONN_OPEN;
+  int reset = c->status != CONN_REG_SYNACK;
+  int status = c->status;
+
+  if (c->status != CONN_REG_RESET_NOTIFY) {
+    c->status = CONN_OPEN;
+    if (appif_accept_conn(c, 0) != 0) {
+      c->status = status;
+      return 1;
+    }
+    if (reset)
+      c->status = CONN_REG_RESET_NOTIFY;
+  }
+  if (reset) {
+    if (appif_conn_reset(c) != 0)
+      return 1;
+    c->status = CONN_RESET;
+  }
+  assert(c->accept_listener->registering > 0);
+  c->accept_listener->registering--;
+  c->accept_listener = NULL;
+  if (reset)
+    return 0;
 
   if ((c->flags & NICIF_CONN_ECN) == NICIF_CONN_ECN) {
     ecn_flags = TCP_ECE;
@@ -625,8 +697,6 @@ static int conn_reg_synack(struct connection *c) {
 
   /* send ACK */
   send_control(c, TCP_SYN | TCP_ACK | ecn_flags, 1, c->syn_ts, TCP_MSS, c->rx_win_scale);
-
-  appif_accept_conn(c, 0);
 
   return 0;
 }
@@ -778,7 +848,7 @@ static void conn_timeout_disarm(struct connection *c) {
 
 static void conn_close_timeout(struct connection *c) {
   /* free port */
-  if ((ports[c->local_port] & PORT_TYPE_MASK) == PORT_TYPE_CONN) {
+  if (ports[c->local_port] == ((uintptr_t) c | PORT_TYPE_CONN)) {
     ports[c->local_port] = 0;
   }
 
@@ -793,7 +863,7 @@ static void conn_close_timeout(struct connection *c) {
   nicif_connection_free(c->flow_id);
 
   /* free ephemeral port */
-  if ((ports[c->local_port] & PORT_TYPE_MASK) == PORT_TYPE_CONN) {
+  if (ports[c->local_port] == ((uintptr_t) c | PORT_TYPE_CONN)) {
     ports[c->local_port] = PORT_TYPE_UNUSED;
   }
 
@@ -995,6 +1065,7 @@ static void listener_accept(struct listener *l) {
   }
 
   l->wait_conns = c->ht_next;
+  l->registering++;
   conn_register(c);
   nbqueue_enq(&conn_async_q, &c->comp.el);
 
