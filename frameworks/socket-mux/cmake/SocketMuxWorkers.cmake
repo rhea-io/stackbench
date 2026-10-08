@@ -1,7 +1,7 @@
 # Also apply compile safety to separately compiled application object/libraries.
 function(socket_mux_configure_workers target)
     target_link_libraries(${target} PRIVATE socket_mux_workers)
-    get_target_property(worker_options socket_mux_workers INTERFACE_COMPILE_OPTIONS)
+    get_target_property(worker_options StackExecutor::workers INTERFACE_COMPILE_OPTIONS)
     if(worker_options)
         foreach(object_target IN LISTS ARGN)
             target_compile_options(${object_target} PRIVATE ${worker_options})
@@ -12,7 +12,7 @@ endfunction()
 # Restricted native-libc errno bridge; use INSTEAD OF configure_workers.
 function(socket_mux_configure_workers_errno target)
     target_link_libraries(${target} PRIVATE socket_mux_workers_errno)
-    get_target_property(worker_options socket_mux_workers_errno INTERFACE_COMPILE_OPTIONS)
+    get_target_property(worker_options StackExecutor::workers_errno INTERFACE_COMPILE_OPTIONS)
     if(worker_options)
         foreach(object_target IN LISTS ARGN)
             target_compile_options(${object_target} PRIVATE ${worker_options})

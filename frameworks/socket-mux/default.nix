@@ -1,4 +1,4 @@
-{ pkgs, libs, ix, mtcp, tas, caladan }:
+{ pkgs, libs, ix, mtcp, tas, caladan, stack-executor }:
 
 let
   makeSocketMuxLib =
@@ -11,6 +11,10 @@ let
     , local_dev ? false
     }:
     let
+      executor = stack-executor.makeStackExecutor {
+        inherit backend profiling build_type local_dev sanitizer compiler;
+      };
+
       custom_dpdk = libs.makeDPDK {
         inherit profiling build_type compiler sanitizer;
       };
@@ -59,6 +63,7 @@ let
       inherit custom_dpdk;
 
       propagatedBuildInputs = [
+        executor
         pkgs.lttng-ust
         backendLibs
       ] ++ pkgs.lib.optional (backend == "linux" || backend == "lyco" || backend == "epoll_uring" || backend == "caladan") [ custom_dpdk ]
@@ -73,7 +78,7 @@ let
       ];
 
       configurePhase = ''
-        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend}
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend} -DStackExecutor_DIR=${executor}/lib/cmake/StackExecutor
       '';
 
       buildPhase = ''

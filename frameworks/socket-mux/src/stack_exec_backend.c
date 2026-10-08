@@ -1,0 +1,60 @@
+#include "socket_mux.h"
+#include "stack_exec_backend.h"
+#include "backend_context.h"
+
+static BACKEND_THREAD_INITIALIZER initializer(const struct stack_worker_config *config)
+{
+    BACKEND_THREAD_INITIALIZER init = {0};
+#if defined(USE_TAS)
+    (void)config;
+    init.context_opaque = NULL;
+#else
+    init.index = config->index;
+#endif
+#if defined(USE_IX)
+    init.batch_depth = config->batch_depth ? config->batch_depth : 1024;
+#endif
+    return init;
+}
+
+int stack_exec_backend_init(const char *program, int argc, char **argv)
+{
+    struct mux_initializer init = {.program = (char *)program, .argc = argc, .argv = argv};
+    return mux_init(&init);
+}
+int stack_exec_backend_thread_init(const struct stack_worker_config *config)
+{
+    BACKEND_THREAD_INITIALIZER init = initializer(config);
+    return mux_thread_init(&init);
+}
+int stack_exec_backend_listen(int listenfd, int eventfd,
+                              const struct stack_worker_config *config)
+{
+    BACKEND_THREAD_INITIALIZER init = initializer(config);
+    return mux_listen_epoll_postprocess(listenfd, eventfd, &init);
+}
+int stack_exec_backend_errno(void) { return mux_errno(); }
+int stack_exec_backend_thread_fini(void)
+{
+#if defined(USE_TAS)
+    /* Publish FIN updates queued after the final event-loop batch.
+     * ponytail: one poll; backpressured shutdown needs a native drain. */
+    mux_sync();
+#elif defined(USE_IX) || defined(USE_MTCP)
+    if (mux_context_fini()) return errno ? -errno : -EIO;
+#elif defined(USE_CALADAN)
+    stack_exec_backend_set_worker(NULL);
+    if (mux_caladan_worker_fini()) return -mux_errno();
+#endif
+    return 0;
+}
+#if defined(USE_CALADAN)
+extern void *mux_caladan_execution_worker(void);
+extern void mux_caladan_set_execution_worker(void *);
+extern int mux_caladan_error(int);
+int stack_exec_backend_in_runtime(void) { return mux_caladan_in_runtime(); }
+void *stack_exec_backend_current_worker(void) { return mux_caladan_execution_worker(); }
+void stack_exec_backend_set_worker(void *worker) { mux_caladan_set_execution_worker(worker); }
+int stack_exec_backend_error(int error) { return mux_caladan_error(error); }
+int stack_exec_backend_run(void (*fn)(void *), void *arg) { return mux_caladan_run(fn, arg); }
+#endif

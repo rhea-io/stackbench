@@ -1,0 +1,30 @@
+#ifndef STACK_EXEC_BACKEND_H
+#define STACK_EXEC_BACKEND_H
+
+#include "stack_exec.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* One frontend provider per executable; resolved directly at link time. */
+int stack_exec_backend_init(const char *program, int argc, char **argv);
+int stack_exec_backend_thread_init(const struct stack_worker_config *config);
+/* Return zero or negative errno. IX/mTCP also clean up after failed init;
+ * Caladan clears current-worker membership before releasing its task context. */
+int stack_exec_backend_thread_fini(void);
+int stack_exec_backend_listen(int listenfd, int eventfd,
+                              const struct stack_worker_config *config);
+int stack_exec_backend_errno(void);
+#if defined(USE_CALADAN)
+int stack_exec_backend_in_runtime(void);
+void *stack_exec_backend_current_worker(void);
+void stack_exec_backend_set_worker(void *worker);
+int stack_exec_backend_error(int error);
+int stack_exec_backend_run(void (*fn)(void *), void *arg);
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+#endif

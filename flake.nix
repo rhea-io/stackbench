@@ -42,8 +42,9 @@
         tas = import ./stacks/tas { inherit pkgs libs; };
         caladan = import ./stacks/caladan { inherit pkgs libs; };
 
-        # Socket multiplexer (depends on stacks)
-        socket-mux = import ./frameworks/socket-mux { inherit pkgs libs ix mtcp tas caladan; };
+        # Independent network interfaces share only executor support.
+        stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan; };
+        socket-mux = import ./frameworks/socket-mux { inherit pkgs libs ix mtcp tas caladan stack-executor; };
         libevent-mux = import ./frameworks/libevent-mux { inherit pkgs socket-mux; };
 
         # Benchmarks
@@ -77,6 +78,15 @@
 
           frameworks = {
             evalsync = evalsync.combined;
+            stack-executor = {
+              default = stack-executor.default;
+              linux = stack-executor.linux;
+              ix = stack-executor.ix;
+              mtcp = stack-executor.mtcp;
+              tas = stack-executor.tas;
+              caladan = stack-executor.caladan;
+              make = stack-executor.makeStackExecutor;
+            };
             libevent-mux = {
               default = libevent-mux.default;
               linux = libevent-mux.linux;
@@ -161,7 +171,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas caladan socket-mux libevent-mux masstree h2o spdk memcached;
+          inherit evalsync libs ix mtcp tas caladan stack-executor socket-mux libevent-mux masstree h2o spdk memcached;
         };
 
         devShells.default = pkgs.mkShell {

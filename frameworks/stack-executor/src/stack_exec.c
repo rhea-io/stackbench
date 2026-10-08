@@ -1,6 +1,11 @@
-#include "socket_mux.h"
-#include "socket_mux_worker.h"
-#include "backend_context.h"
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "stack_exec.h"
+#include "stack_exec_backend.h"
+#include <errno.h>
+#include <stdint.h>
+#include <sched.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -18,10 +23,9 @@ struct worker_local {
     size_t size;
     max_align_t data[];
 };
-struct mux_worker {
-    struct mux_worker_config config;
-    BACKEND_THREAD_INITIALIZER initializer;
-    mux_worker_fn fn;
+struct stack_worker {
+    struct stack_worker_config config;
+    stack_worker_fn fn;
     pthread_t thread;
     atomic_int ready; /* 0 pending, 1 ready, negative errno */
     atomic_int done;
@@ -30,59 +34,56 @@ struct mux_worker {
     int standalone;
     struct worker_local *locals;
 };
-struct mux_worker_group {
+struct stack_worker_group {
     unsigned count;
     atomic_int spawned;
-    struct mux_worker workers[];
+    struct stack_worker workers[];
 };
 #if defined(USE_CALADAN)
-extern void *mux_caladan_execution_worker(void);
-extern void mux_caladan_set_execution_worker(void *);
-extern int mux_caladan_error(int);
 static atomic_flag runtime_claimed = ATOMIC_FLAG_INIT;
 #else
-static _Thread_local struct mux_worker *current;
+static _Thread_local struct stack_worker *current;
 #endif
 
-static struct mux_worker *current_worker(void)
+static struct stack_worker *current_worker(void)
 {
 #if defined(USE_CALADAN)
-    return mux_caladan_execution_worker();
+    return stack_exec_backend_current_worker();
 #else
     return current;
 #endif
 }
-int *mux_worker_errno_location(void)
+int *stack_worker_errno_location(void)
 {
-    if (mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS) return NULL;
-    struct mux_worker *w = current_worker();
+    if (stack_worker_capabilities() & STACK_WORKER_NATIVE_TLS) return NULL;
+    struct stack_worker *w = current_worker();
     return w ? &w->libc_error : NULL;
 }
 
 static void local_free(void *arg)
 {
     struct worker_local *p = arg;
-    int guard = mux_worker_critical_enter();
+    int guard = stack_worker_critical_enter();
     while (p) {
         struct worker_local *next = p->next;
         free(p);
         p = next;
     }
-    mux_worker_critical_exit(guard);
+    stack_worker_critical_exit(guard);
 }
 static pthread_key_t local_key;
 static pthread_once_t local_once = PTHREAD_ONCE_INIT;
 static int local_key_error;
 static void local_key_init(void) { local_key_error = pthread_key_create(&local_key, local_free); }
-void *mux_worker_local(const void *key, size_t size)
+void *stack_worker_local(const void *key, size_t size)
 {
     int error = 0;
-    struct mux_worker *w = current_worker();
+    struct stack_worker *w = current_worker();
     struct worker_local *head = NULL;
     if (!key || !size) error = EINVAL;
     else if (size > SIZE_MAX - sizeof(struct worker_local)) error = EOVERFLOW;
 #if defined(USE_CALADAN)
-    else if (mux_caladan_in_runtime() && !w) error = EPERM;
+    else if (stack_exec_backend_in_runtime() && !w) error = EPERM;
 #endif
     if (!error && !w) {
         pthread_once(&local_once, local_key_init);
@@ -95,7 +96,7 @@ void *mux_worker_local(const void *key, size_t size)
             error = EINVAL;
         }
     if (!error) {
-        int guard = mux_worker_critical_enter();
+        int guard = stack_worker_critical_enter();
         struct worker_local *p = calloc(1, sizeof(*p) + size);
         error = p ? 0 : ENOMEM;
         if (p) {
@@ -104,58 +105,58 @@ void *mux_worker_local(const void *key, size_t size)
             else error = pthread_setspecific(local_key, p);
             if (error) free(p);
         }
-        mux_worker_critical_exit(guard);
+        stack_worker_critical_exit(guard);
         if (!error) return p->data;
     }
 #if defined(USE_CALADAN)
-    mux_caladan_error(error);
+    stack_exec_backend_error(error);
 #else
     errno = error;
 #endif
     return NULL;
 }
 
-unsigned mux_worker_capabilities(void)
+unsigned stack_worker_capabilities(void)
 {
 #if defined(USE_CALADAN)
     return 0;
 #else
-    return MUX_WORKER_BLOCKING_CALLS | MUX_WORKER_NATIVE_TLS
+    return STACK_WORKER_BLOCKING_CALLS | STACK_WORKER_NATIVE_TLS
 #if defined(USE_LINUX) || defined(USE_TAS) || defined(USE_EPOLL_URING)
-        | MUX_WORKER_THREAD_AFFINITY
+        | STACK_WORKER_THREAD_AFFINITY
 #endif
 #if defined(USE_LINUX) || defined(USE_EPOLL_URING)
-        | MUX_WORKER_FORK | MUX_WORKER_NATIVE_SOCKETS
+        | STACK_WORKER_FORK | STACK_WORKER_NATIVE_SOCKETS
 #endif
 #if defined(USE_IX) || defined(USE_MTCP) || defined(USE_TAS)
-        | MUX_WORKER_BUSY_POLL
+        | STACK_WORKER_BUSY_POLL
 #endif
         ;
 #endif
 }
-int mux_worker_active(void)
+int stack_worker_active(void)
 {
 #if defined(USE_CALADAN)
-    return mux_caladan_in_runtime();
+    return stack_exec_backend_in_runtime();
 #else
     return current != NULL;
 #endif
 }
 #if defined(USE_CALADAN)
-int mux_worker_critical_enter(void)
+int stack_worker_critical_enter(void)
 {
-    if (!mux_caladan_in_runtime()) return 0;
+    if (!stack_exec_backend_in_runtime()) return 0;
     preempt_disable();
     return 1;
 }
-void mux_worker_critical_exit(int token)
+void stack_worker_critical_exit(int token)
 {
     if (token) preempt_enable();
 }
 #endif
-int mux_worker_set_affinity(int cpu)
+int stack_worker_set_affinity(int cpu)
 {
-    if (!(mux_worker_capabilities() & MUX_WORKER_THREAD_AFFINITY))
+    if (!(stack_worker_capabilities() & STACK_WORKER_THREAD_AFFINITY))
         return -ENOTSUP;
     if (cpu == -1) return 0;
     if (cpu < 0 || cpu >= CPU_SETSIZE) return -EINVAL;
@@ -164,26 +165,26 @@ int mux_worker_set_affinity(int cpu)
     CPU_SET(cpu, &set);
     return sched_setaffinity(0, sizeof(set), &set) ? -errno : 0;
 }
-void mux_worker_yield(void)
+void stack_worker_yield(void)
 {
 #if defined(USE_CALADAN)
-    if (mux_caladan_in_runtime()) { thread_yield(); return; }
+    if (stack_exec_backend_in_runtime()) { thread_yield(); return; }
 #endif
     usleep(1);
 }
-static int owns(struct mux_worker *w) { return w && current_worker() == w; }
-void mux_worker_ready(struct mux_worker *w)
+static int owns(struct stack_worker *w) { return w && current_worker() == w; }
+void stack_worker_ready(struct stack_worker *w)
 {
     if (!owns(w)) return;
     int pending = 0;
     atomic_compare_exchange_strong(&w->ready, &pending, 1);
 }
-int mux_worker_listen_epoll(struct mux_worker *w, int listenfd, int epollfd)
+int stack_worker_listen_epoll(struct stack_worker *w, int listenfd, int epollfd)
 {
     if (!owns(w)) return -EPERM;
-    int ret = mux_listen_epoll_postprocess(listenfd, epollfd, &w->initializer);
+    int ret = stack_exec_backend_listen(listenfd, epollfd, &w->config);
     if (ret) {
-        ret = ret == -1 ? -mux_errno() : ret;
+        ret = ret == -1 ? -stack_exec_backend_errno() : ret;
         if (ret >= 0) ret = -EIO;
         w->error = ret;
         int pending = 0;
@@ -193,14 +194,14 @@ int mux_worker_listen_epoll(struct mux_worker *w, int listenfd, int epollfd)
 }
 static void worker_entry(void *arg)
 {
-    struct mux_worker *w = arg;
+    struct stack_worker *w = arg;
 #if !defined(USE_CALADAN)
     current = w;
 #endif
     int ret = 0;
-    if (w->config.cpu != -1) ret = mux_worker_set_affinity(w->config.cpu);
+    if (w->config.cpu != -1) ret = stack_worker_set_affinity(w->config.cpu);
     if (!ret) {
-        ret = mux_thread_init(&w->initializer);
+        ret = stack_exec_backend_thread_init(&w->config);
 #if !defined(USE_CALADAN)
         if (ret == -1) ret = errno ? -errno : -EIO;
 #endif
@@ -208,23 +209,18 @@ static void worker_entry(void *arg)
     }
     if (!ret) {
 #if defined(USE_CALADAN)
-        mux_caladan_set_execution_worker(w);
+        stack_exec_backend_set_worker(w);
 #endif
         w->fn(w, w->config.arg);
         local_free(w->locals);
         w->locals = NULL;
-#if defined(USE_TAS)
-        /* Publish FIN updates queued after the final event-loop batch.
-         * ponytail: one poll; backpressured shutdown needs a native drain. */
-        mux_sync();
-#endif
-#if defined(USE_CALADAN)
-        mux_caladan_set_execution_worker(NULL);
-        if (mux_caladan_worker_fini()) ret = -mux_errno();
+#if !defined(USE_IX) && !defined(USE_MTCP)
+        ret = stack_exec_backend_thread_fini();
 #endif
     }
 #if defined(USE_IX) || defined(USE_MTCP)
-    if (mux_context_fini() && !ret) ret = errno ? -errno : -EIO;
+    int cleanup = stack_exec_backend_thread_fini();
+    if (cleanup && !ret) ret = cleanup;
 #endif
     if (ret) w->error = ret;
     int pending = 0;
@@ -239,7 +235,7 @@ static void worker_entry(void *arg)
 #if defined(USE_CALADAN)
 static void runtime_main(void *arg)
 {
-    struct mux_worker_group *g = arg;
+    struct stack_worker_group *g = arg;
     for (unsigned i = 0; i < g->count; ++i)
         if (thread_spawn(worker_entry, &g->workers[i])) abort();
     atomic_store_explicit(&g->spawned, 1, memory_order_release);
@@ -248,7 +244,7 @@ static void runtime_main(void *arg)
 }
 static void *bootstrap(void *arg)
 {
-    mux_caladan_run(runtime_main, arg);
+    stack_exec_backend_run(runtime_main, arg);
     /* Runtime initialization can leave live kthreads even on failure. */
     abort();
 }
@@ -256,38 +252,30 @@ static void *bootstrap(void *arg)
 static void *native_entry(void *arg) { worker_entry(arg); return NULL; }
 #endif
 
-int mux_workers_start(struct mux_worker_group **out, unsigned count,
-                      const struct mux_worker_config *configs, mux_worker_fn fn)
+int stack_workers_start(struct stack_worker_group **out, unsigned count,
+                      const struct stack_worker_config *configs, stack_worker_fn fn)
 {
     if (!out) return -EINVAL;
     *out = NULL;
-    if (mux_worker_active()) return -EPERM;
+    if (stack_worker_active()) return -EPERM;
     if (!count || !configs || !fn) return -EINVAL;
     for (unsigned i = 0; i < count; ++i) {
         if (configs[i].index > INT_MAX || configs[i].batch_depth > INT_MAX ||
             configs[i].cpu < -1 || configs[i].cpu >= CPU_SETSIZE) return -EINVAL;
         if (configs[i].cpu != -1 &&
-            !(mux_worker_capabilities() & MUX_WORKER_THREAD_AFFINITY)) return -ENOTSUP;
+            !(stack_worker_capabilities() & STACK_WORKER_THREAD_AFFINITY)) return -ENOTSUP;
     }
-    if (sizeof(struct mux_worker) > (SIZE_MAX - sizeof(struct mux_worker_group)) / count)
+    if (sizeof(struct stack_worker) > (SIZE_MAX - sizeof(struct stack_worker_group)) / count)
         return -EOVERFLOW;
-    struct mux_worker_group *g = calloc(1, sizeof(*g) + count * sizeof(g->workers[0]));
+    struct stack_worker_group *g = calloc(1, sizeof(*g) + count * sizeof(g->workers[0]));
     if (!g) return -ENOMEM;
     atomic_init(&g->spawned, 0);
     for (unsigned i = 0; i < count; ++i) {
-        struct mux_worker *w = &g->workers[i];
+        struct stack_worker *w = &g->workers[i];
         w->config = configs[i];
         w->fn = fn;
         atomic_init(&w->ready, 0);
         atomic_init(&w->done, 0);
-#if defined(USE_TAS)
-        w->initializer.context_opaque = NULL;
-#else
-        w->initializer.index = configs[i].index;
-#endif
-#if defined(USE_IX)
-        w->initializer.batch_depth = configs[i].batch_depth ? configs[i].batch_depth : 1024;
-#endif
     }
 #if defined(USE_CALADAN)
     if (atomic_flag_test_and_set(&runtime_claimed)) { free(g); return -EALREADY; }
@@ -324,16 +312,16 @@ int mux_workers_start(struct mux_worker_group **out, unsigned count,
     return 0;
 #endif
 }
-int mux_workers_join(struct mux_worker_group *g)
+int stack_workers_join(struct stack_worker_group *g)
 {
-    if (mux_worker_active()) return -EPERM;
+    if (stack_worker_active()) return -EPERM;
     if (!g) return -EINVAL;
     int error = 0;
 #if defined(USE_CALADAN)
     while (!atomic_load_explicit(&g->spawned, memory_order_acquire)) usleep(1);
 #endif
     for (unsigned i = 0; i < g->count; ++i) {
-        struct mux_worker *w = &g->workers[i];
+        struct stack_worker *w = &g->workers[i];
 #if defined(USE_CALADAN)
         while (!atomic_load_explicit(&w->done, memory_order_acquire)) usleep(1);
 #else
@@ -347,39 +335,31 @@ int mux_workers_join(struct mux_worker_group *g)
     return error;
 }
 
-static int child_configure(struct mux_worker *w, const struct mux_worker_config *c,
-                           mux_worker_fn fn)
+static int child_configure(struct stack_worker *w, const struct stack_worker_config *c,
+                           stack_worker_fn fn)
 {
     if (!c || !fn || c->index > INT_MAX || c->batch_depth > INT_MAX ||
         c->cpu < -1 || c->cpu >= CPU_SETSIZE) return -EINVAL;
-    if (c->cpu != -1 && !(mux_worker_capabilities() & MUX_WORKER_THREAD_AFFINITY))
+    if (c->cpu != -1 && !(stack_worker_capabilities() & STACK_WORKER_THREAD_AFFINITY))
         return -ENOTSUP;
     w->config = *c;
     w->fn = fn;
     w->standalone = 1;
     atomic_init(&w->ready, 0);
     atomic_init(&w->done, 0);
-#if defined(USE_TAS)
-    w->initializer.context_opaque = NULL;
-#else
-    w->initializer.index = c->index;
-#endif
-#if defined(USE_IX)
-    w->initializer.batch_depth = c->batch_depth ? c->batch_depth : 1024;
-#endif
     return 0;
 }
-int mux_worker_spawn(struct mux_worker **out, const struct mux_worker_config *config,
-                     mux_worker_fn fn)
+int stack_worker_spawn(struct stack_worker **out, const struct stack_worker_config *config,
+                     stack_worker_fn fn)
 {
     if (!out) return -EINVAL;
     *out = NULL;
 #if defined(USE_CALADAN)
-    if (!mux_caladan_in_runtime()) return -EPERM;
+    if (!stack_exec_backend_in_runtime()) return -EPERM;
 #endif
-    int guard = mux_worker_critical_enter();
-    struct mux_worker *w = calloc(1, sizeof(*w));
-    mux_worker_critical_exit(guard);
+    int guard = stack_worker_critical_enter();
+    struct stack_worker *w = calloc(1, sizeof(*w));
+    stack_worker_critical_exit(guard);
     if (!w) return -ENOMEM;
     int ret = child_configure(w, config, fn);
     if (!ret) {
@@ -390,46 +370,44 @@ int mux_worker_spawn(struct mux_worker **out, const struct mux_worker_config *co
 #endif
     }
     if (ret) {
-        guard = mux_worker_critical_enter(); free(w); mux_worker_critical_exit(guard);
+        guard = stack_worker_critical_enter(); free(w); stack_worker_critical_exit(guard);
         return ret;
     }
     *out = w;
     return 0;
 }
-int mux_worker_join(struct mux_worker *w)
+int stack_worker_join(struct stack_worker *w)
 {
     if (!w || !w->standalone) return -EINVAL;
     if (owns(w)) return -EDEADLK;
 #if defined(USE_CALADAN)
-    while (!atomic_load_explicit(&w->done, memory_order_acquire)) mux_worker_yield();
+    while (!atomic_load_explicit(&w->done, memory_order_acquire)) stack_worker_yield();
 #else
     int ret = pthread_join(w->thread, NULL);
     if (ret) return -ret;
 #endif
     int ready = atomic_load(&w->ready);
     int error = w->error ? w->error : ready < 0 ? ready : 0;
-    int guard = mux_worker_critical_enter(); free(w); mux_worker_critical_exit(guard);
+    int guard = stack_worker_critical_enter(); free(w); stack_worker_critical_exit(guard);
     return error;
 }
 struct root_entry { int argc; char **argv; int (*fn)(int, char **); int status; };
-static void root_run(struct mux_worker *worker, void *arg)
+static void root_run(struct stack_worker *worker, void *arg)
 {
     struct root_entry *root = arg;
-    mux_worker_ready(worker);
+    stack_worker_ready(worker);
     root->status = root->fn(root->argc, root->argv);
 }
 static int run_entry(int argc, char **argv, int (*entry)(int, char **), int controller)
 {
-    if (mux_worker_active()) return -EPERM;
+    if (stack_worker_active()) return -EPERM;
     if (argc < 1 || !argv || !argv[0] || !entry) return -EINVAL;
     int split = 1;
     while (split < argc && strcmp(argv[split], "--")) ++split;
-    struct mux_initializer init = {.program = argv[0]};
-    if (split < argc) {
-        init.argc = argc - split - 1; init.argv = argv + split + 1;
-    }
-    int ret = mux_init(&init);
-    if (ret < 0) return ret == -1 ? -mux_errno() : ret;
+    int backend_argc = split < argc ? argc - split - 1 : 0;
+    char **backend_argv = split < argc ? argv + split + 1 : NULL;
+    int ret = stack_exec_backend_init(argv[0], backend_argc, backend_argv);
+    if (ret < 0) return ret == -1 ? -stack_exec_backend_errno() : ret;
     int app_argc = split;
     char **app_argv = calloc((size_t)app_argc + 1, sizeof(*app_argv));
     if (!app_argv) return -ENOMEM;
@@ -441,23 +419,23 @@ static int run_entry(int argc, char **argv, int (*entry)(int, char **), int cont
         return ret;
     }
     struct root_entry root = {app_argc, app_argv, entry, 0};
-    struct mux_worker_config cfg = {.cpu = -1, .arg = &root};
-    struct mux_worker_group *g = NULL;
-    ret = mux_workers_start(&g, 1, &cfg, root_run);
+    struct stack_worker_config cfg = {.cpu = -1, .arg = &root};
+    struct stack_worker_group *g = NULL;
+    ret = stack_workers_start(&g, 1, &cfg, root_run);
     if (g) {
-        int joined = mux_workers_join(g);
+        int joined = stack_workers_join(g);
         if (!ret) ret = joined;
     }
     free(app_argv);
     return ret ? ret : root.status;
 }
 
-int mux_worker_run(int argc, char **argv, int (*entry)(int, char **))
+int stack_worker_run(int argc, char **argv, int (*entry)(int, char **))
 {
     return run_entry(argc, argv, entry, 0);
 }
 
-int mux_controller_run(int argc, char **argv, int (*entry)(int, char **))
+int stack_controller_run(int argc, char **argv, int (*entry)(int, char **))
 {
     return run_entry(argc, argv, entry, 1);
 }

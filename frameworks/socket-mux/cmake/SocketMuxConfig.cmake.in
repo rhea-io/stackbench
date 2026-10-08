@@ -1,5 +1,6 @@
 include(CMakeFindDependencyMacro)
 find_dependency(Threads)
+find_dependency(StackExecutor CONFIG)
 
 set(TRACEPOINT @TRACEPOINT@)
 set(BACKEND @BACKEND@)

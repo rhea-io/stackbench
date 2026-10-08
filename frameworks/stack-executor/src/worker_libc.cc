@@ -1,9 +1,9 @@
 /* Worker-executable link wrappers, not a pthread/TLS shim. Guard the entire
  * library call, including allocator calls internal to libc/libstdc++. Native
- * control threads never touch GS. Nothing here may call a parking mux API.
+ * control threads never touch GS. Nothing here may call a parking backend API.
  * Ordinary new/delete wrappers are required: --wrap=malloc alone does NOT
  * intercept allocation inside the dynamically linked C++ runtime. */
-#include "socket_mux_worker.h"
+#include "stack_exec.h"
 #include <cstdlib>
 #include <cstdio>
 #include <cstdarg>
@@ -11,15 +11,15 @@
 #include <ctime>
 #include <netdb.h>
 
-#ifdef SOCKET_MUX_WORKER_ERRNO
+#ifdef STACK_EXEC_WORKER_ERRNO
 extern "C" int *__real___errno_location(void);
 class worker_libc_guard {
     // Construct first, destroy last: both errno transfers must be pinned.
-    mux_worker_guard critical_;
+    stack_worker_guard critical_;
     int *logical_;
     int *native_;
 public:
-    worker_libc_guard() : logical_(mux_worker_errno_location()),
+    worker_libc_guard() : logical_(stack_worker_errno_location()),
                           native_(__real___errno_location()) {
         if (logical_) *native_ = *logical_;
     }
@@ -27,12 +27,12 @@ public:
 };
 extern "C" int *__wrap___errno_location(void)
 {
-    mux_worker_guard guard;
-    int *slot = mux_worker_errno_location();
+    stack_worker_guard guard;
+    int *slot = stack_worker_errno_location();
     return slot ? slot : __real___errno_location();
 }
 #else
-using worker_libc_guard = mux_worker_guard;
+using worker_libc_guard = stack_worker_guard;
 #endif
 
 #define WRAP(ret, name, args, call) \
@@ -72,7 +72,7 @@ WRAP(int, vsnprintf, (char* s, size_t n, const char* f, va_list a), (s, n, f, a)
 WRAP(int, vsprintf, (char* s, const char* f, va_list a), (s, f, a))
 
 // Do not nest errno bridges around the v-form: call libc directly once.
-#ifdef SOCKET_MUX_WORKER_ERRNO
+#ifdef STACK_EXEC_WORKER_ERRNO
 #define VFORM(name) __real_##name
 #else
 #define VFORM(name) name
@@ -101,7 +101,7 @@ VARIADIC(__fprintf_chk, (FILE* s, int flag, const char* f, ...), f, __real___vfp
 VARIADIC(__sprintf_chk, (char* s, int flag, size_t size, const char* f, ...), f, __real___vsprintf_chk(s, flag, size, f, a))
 VARIADIC(__snprintf_chk, (char* s, size_t n, int flag, size_t size, const char* f, ...), f, __real___vsnprintf_chk(s, n, flag, size, f, a))
 
-#ifdef SOCKET_MUX_WORKER_ERRNO
+#ifdef STACK_EXEC_WORKER_ERRNO
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
@@ -120,7 +120,7 @@ VARIADIC(__snprintf_chk, (char* s, size_t n, int flag, size_t size, const char* 
 #include <ksched/ksched.h>
 #undef __user
 
-/* Native descriptors ONLY, never mux dispatch. The opt-in profile requires
+/* Native descriptors ONLY, never backend dispatch. The opt-in profile requires
  * nonblocking sockets/control fds, epoll timeout 0, and local control files.
  * No poll/select/sleep, TLS socket, NBD, or blocking-lock support is enabled.
  * ioctl supports only the pointer/no-argument commands inventoried below;

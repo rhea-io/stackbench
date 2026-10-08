@@ -28,6 +28,7 @@ endif()
 include(CMakePrintHelpers)
 
 find_package(Threads REQUIRED)
+find_package(StackExecutor CONFIG REQUIRED)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(DPDK REQUIRED IMPORTED_TARGET libdpdk)

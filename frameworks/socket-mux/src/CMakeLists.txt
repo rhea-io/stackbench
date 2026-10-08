@@ -8,7 +8,7 @@ add_library(socket_mux
     backend_context.c
     socket_bench.c
     socket_mux.c
-    socket_mux_worker.c
+    stack_exec_backend.c
     socket_mux_tp.c
     tas.c
     latency_diag.c
@@ -143,51 +143,14 @@ install(TARGETS socket_mux
     INCLUDES DESTINATION
 )
 
-# Opt-in executable safety: low-level socket_mux consumers remain unchanged.
+# Force the single provider translation unit out of the archive even when an
+# application references only stack_controller_run in the neutral runtime.
+target_link_options(socket_mux INTERFACE "LINKER:--undefined=stack_exec_backend_init")
+target_link_libraries(socket_mux PUBLIC StackExecutor::executor)
 add_library(socket_mux_workers INTERFACE)
-target_link_libraries(socket_mux_workers INTERFACE socket_mux)
+target_link_libraries(socket_mux_workers INTERFACE StackExecutor::workers socket_mux)
 add_library(socket_mux_workers_errno INTERFACE)
-target_link_libraries(socket_mux_workers_errno INTERFACE socket_mux)
-# Refuse accidental transitive linkage of both wrapper variants.
-set_property(TARGET socket_mux_workers PROPERTY INTERFACE_MUX_WORKER_LIBC_VARIANT ordinary)
-set_property(TARGET socket_mux_workers_errno PROPERTY INTERFACE_MUX_WORKER_LIBC_VARIANT errno)
-set_property(TARGET socket_mux_workers socket_mux_workers_errno APPEND PROPERTY
-    COMPATIBLE_INTERFACE_STRING MUX_WORKER_LIBC_VARIANT)
-if(BACKEND STREQUAL "caladan")
-    enable_language(CXX)
-    add_library(socket_mux_worker_libc STATIC worker_libc.cc)
-    target_link_libraries(socket_mux_worker_libc PUBLIC socket_mux stdc++)
-    target_compile_options(socket_mux_worker_libc PRIVATE -fno-builtin)
-    target_link_libraries(socket_mux_workers INTERFACE socket_mux_worker_libc)
-    target_compile_options(socket_mux_workers INTERFACE -fno-builtin)
-    add_library(socket_mux_worker_libc_errno STATIC worker_libc.cc)
-    target_link_libraries(socket_mux_worker_libc_errno PUBLIC socket_mux stdc++)
-    target_compile_definitions(socket_mux_worker_libc_errno PRIVATE SOCKET_MUX_WORKER_ERRNO)
-    target_compile_options(socket_mux_worker_libc_errno PRIVATE -fno-builtin)
-    target_link_libraries(socket_mux_workers_errno INTERFACE socket_mux_worker_libc_errno)
-    target_compile_options(socket_mux_workers_errno INTERFACE -fno-builtin)
-    foreach(symbol malloc calloc realloc free posix_memalign
-            strdup fopen fclose getaddrinfo freeaddrinfo
-            _Znwm _Znam _ZdlPv _ZdaPv _ZdlPvm _ZdaPvm
-            fflush puts fputs fwrite fputc putchar perror
-            strtod strtol strtoll strtoul strtoull
-            printf fprintf sprintf snprintf vsnprintf vsprintf vfprintf vprintf
-            __isoc23_strtol __isoc23_strtoll __isoc23_strtoul __isoc23_strtoull
-            __printf_chk __fprintf_chk __sprintf_chk __snprintf_chk
-            __vfprintf_chk __vsprintf_chk __vsnprintf_chk)
-        target_link_options(socket_mux_workers INTERFACE "LINKER:--wrap=${symbol}")
-        target_link_options(socket_mux_workers_errno INTERFACE "LINKER:--wrap=${symbol}")
-    endforeach()
-    foreach(symbol __errno_location
-            read write readv writev recv send recvmsg sendmsg accept accept4
-            socket socketpair bind connect listen getpeername getsockname getsockopt setsockopt
-            close fcntl ioctl epoll_create epoll_create1 epoll_ctl epoll_wait
-            open __open_2 access opendir readdir closedir readlink unlink flock ftruncate lseek stat fstat mmap munmap
-            fread fgets __read_chk __fread_chk aligned_alloc reallocarray strndup)
-        target_link_options(socket_mux_workers_errno INTERFACE "LINKER:--wrap=${symbol}")
-    endforeach()
-    install(TARGETS socket_mux_worker_libc socket_mux_worker_libc_errno EXPORT SocketMuxTargets)
-endif()
+target_link_libraries(socket_mux_workers_errno INTERFACE StackExecutor::workers_errno socket_mux)
 install(TARGETS socket_mux_workers socket_mux_workers_errno EXPORT SocketMuxTargets)
 
 install(EXPORT SocketMuxTargets DESTINATION ${CMAKE_INSTALL_LIBDIR}/socketmux)

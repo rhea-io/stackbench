@@ -1,0 +1,8 @@
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+set(STACK_EXECUTOR_BACKEND "@BACKEND@")
+if(STACK_EXECUTOR_BACKEND STREQUAL "caladan")
+    find_dependency(Caladan CONFIG)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/StackExecutorTargets.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/StackExecutorWorkers.cmake")
