@@ -25,6 +25,7 @@
 #include "sock_kernel.h"
 
 #include "socket_mux.h"
+#include "socket_mux_worker.h"
 
 #define MAX_TMPBUF 1024
 #define PORTNUMLEN 32
@@ -45,7 +46,8 @@ struct spdk_utcp_sock {
     bool zcopy;
 
     int placement_id;
-    int accept_epfd;
+    bool listener;
+    struct utcp_poller *poller;
 
     struct spdk_utcp_sock_group_impl *group_impl;
 
@@ -56,10 +58,103 @@ TAILQ_HEAD(spdk_has_data_list, spdk_utcp_sock);
 
 struct spdk_utcp_sock_group_impl {
     struct spdk_sock_group_impl base;
-    int fd;
+    struct utcp_poller *poller;
     struct spdk_has_data_list socks_with_data;
     int placement_id;
 };
+
+/* One network epoll per execution owner, including ungrouped listeners. */
+struct utcp_poller {
+    int fd;
+    unsigned refs;
+    int error; /* A failed final close makes the descriptor unsafe to reuse. */
+};
+
+static const char utcp_poller_key;
+
+static struct utcp_poller *utcp_poller_get(void) {
+    struct utcp_poller *poller =
+        mux_worker_local(&utcp_poller_key, sizeof(*poller));
+
+    if (poller == NULL) {
+        errno = mux_errno();
+        return NULL;
+    }
+    if (poller->error != 0) {
+        errno = poller->error;
+        return NULL;
+    }
+    if (poller->refs == 0) {
+        poller->fd = mux_epoll_create1(0);
+        if (poller->fd < 0) {
+            errno = mux_errno();
+            return NULL;
+        }
+    }
+    poller->refs++;
+    return poller;
+}
+
+static int utcp_poller_put(struct utcp_poller *poller) {
+    assert(poller->refs > 0);
+    if (--poller->refs == 0 && mux_close(poller->fd) < 0) {
+        /* No owner remains. Never retry an ambiguous close or reuse this epoll. */
+        poller->error = mux_errno();
+        errno = poller->error;
+        return -1;
+    }
+    return 0;
+}
+
+static int utcp_poller_poll(struct utcp_poller *poller, int max_events) {
+    EPOLL_EVENT_TYPE events[MAX_EVENTS_PER_POLL];
+    int count = mux_epoll_wait(poller->fd, events,
+                              spdk_min(max_events, MAX_EVENTS_PER_POLL), 0);
+
+    if (count < 0) {
+        errno = mux_errno();
+        return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        struct spdk_utcp_sock *sock = events[i].data.ptr;
+        struct spdk_utcp_sock_group_impl *group;
+
+        /* Ungrouped listeners accept directly; route all grouped readiness. */
+        if (!(events[i].events & EPOLLIN) ||
+            sock->base.group_impl == NULL) {
+            continue;
+        }
+        group = (struct spdk_utcp_sock_group_impl *)sock->base.group_impl;
+        if (!sock->socket_has_data && !sock->pipe_has_data) {
+            TAILQ_INSERT_TAIL(&group->socks_with_data, sock, link);
+        }
+        sock->socket_has_data = true;
+    }
+    return 0;
+}
+
+/* Remove the listener's stored pointer before freeing it. If both operations
+ * fail, retain the socket and its epoll reference rather than leave a UAF. */
+static int utcp_listener_close(struct spdk_utcp_sock *sock) {
+    EPOLL_EVENT_TYPE event = {0};
+    int removed = mux_epoll_ctl(sock->poller->fd, EPOLL_CTL_DEL, sock->fd, &event);
+    int rc = mux_close(sock->fd);
+
+    if (removed < 0 && rc < 0) {
+        errno = mux_errno();
+        return -1;
+    }
+    int error = rc < 0 ? mux_errno() : 0;
+    if (utcp_poller_put(sock->poller) < 0) {
+        error = errno;
+    }
+    sock->poller = NULL; /* No epoll callback can reference this socket now. */
+    if (error != 0) {
+        errno = error;
+        return -1;
+    }
+    return 0;
+}
 
 static struct spdk_sock_impl_opts g_spdk_utcp_sock_impl_opts = {
     .recv_buf_size = DEFAULT_SO_RCVBUF_SIZE,
@@ -90,7 +185,6 @@ __attribute((destructor)) static void _sock_map_cleanup(void) {
 #define __utcp_sock(sock) (struct spdk_utcp_sock *)sock
 #define __utcp_group_impl(group) (struct spdk_utcp_sock_group_impl *)group
 
-static __thread int thread_initialized = 0;
 
 static void utcp_sock_copy_impl_opts(struct spdk_sock_impl_opts *dest,
                                      const struct spdk_sock_impl_opts *src,
@@ -406,7 +500,6 @@ utcp_sock_alloc(int fd, struct spdk_sock_impl_opts *impl_opts,
     }
 
     sock->fd = fd;
-    sock->accept_epfd = -1;
     sock->placement_id = -1;
     memcpy(&sock->base.impl_opts, impl_opts, sizeof(*impl_opts));
     utcp_sock_init(sock, enable_zero_copy);
@@ -446,12 +539,9 @@ static int utcp_fd_create(struct addrinfo *res, struct spdk_sock_opts *opts,
         /* Not fatal */
     }
 
-    rc = mux_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &val, sizeof val);
-    if (rc != 0) {
-        mux_close(fd);
-        /* error */
-        return -1;
-    }
+    /* Advisory: stacks with native per-executor sharing may not implement
+     * SO_REUSEADDR. SO_REUSEPORT and the actual bind remain mandatory. */
+    mux_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &val, sizeof val);
 
     rc = mux_setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &val, sizeof val);
     if (rc != 0) {
@@ -492,22 +582,23 @@ static int utcp_fd_create(struct addrinfo *res, struct spdk_sock_opts *opts,
     return fd;
 }
 
-static __thread int spdk_thread_index = 0;
+struct utcp_thread_state {
+    bool initialized;
+    unsigned index;
+    BACKEND_THREAD_INITIALIZER initializer;
+};
 
-static __thread BACKEND_THREAD_INITIALIZER thread_initializer;
+static const char utcp_thread_state_key;
 
-static int ensure_thread_init_barrier(void) {
-    /* Upstream NVMe/TCP accepts on one reactor and distributes sockets to
-     * others. IX/mTCP descriptors belong to their creating context; the mux
-     * has no migration hook. Do not use a foreign context's descriptor. */
-    if ((mux_backend == MUX_BACKEND_IX || mux_backend == MUX_BACKEND_MTCP) &&
-        spdk_env_get_core_count() > 1) {
-        SPDK_ERRLOG("utcp: multicore IX/mTCP requires per-reactor accept or descriptor migration; unsupported\n");
-        errno = ENOTSUP;
-        return -1;
+static struct utcp_thread_state *ensure_thread_init_barrier(void) {
+    struct utcp_thread_state *state =
+        mux_worker_local(&utcp_thread_state_key, sizeof(*state));
+    if (state == NULL) {
+        errno = mux_errno();
+        return NULL;
     }
-    if (thread_initialized) {
-        return 0;
+    if (state->initialized) {
+        return state;
     }
     unsigned index = 0;
     for (uint32_t core = spdk_env_get_first_core(); index < spdk_env_get_core_count();
@@ -517,19 +608,21 @@ static int ensure_thread_init_barrier(void) {
         }
         index++;
     }
-    spdk_thread_index = index;
+    state->index = index;
 #if !defined(USE_TAS)
-    thread_initializer.index = index;
+    state->initializer.index = index;
 #endif
 #if defined(USE_IX)
-    thread_initializer.batch_depth = 1024;
+    state->initializer.batch_depth = 1024;
 #endif
-    int rc = mux_thread_init(&thread_initializer);
-    if (rc < 0) {
-        return rc;
+    /* Worker entry has already initialized its native engine context. Native
+     * EAL threads still initialize lazily, once per execution owner. */
+    if (!mux_worker_active() && mux_thread_init(&state->initializer) < 0) {
+        errno = mux_errno();
+        return NULL;
     }
-    thread_initialized = 1;
-    return 0;
+    state->initialized = true;
+    return state;
 }
 
 static struct spdk_sock *utcp_sock_create(const char *ip, int port,
@@ -544,7 +637,8 @@ static struct spdk_sock *utcp_sock_create(const char *ip, int port,
     int fd, flag;
     int rc;
 
-    if (ensure_thread_init_barrier() < 0) {
+    struct utcp_thread_state *state = ensure_thread_init_barrier();
+    if (state == NULL) {
         return NULL;
     }
 
@@ -658,19 +752,36 @@ static struct spdk_sock *utcp_sock_create(const char *ip, int port,
         return NULL;
     }
 
-    /* SPDK polls listeners directly, without adding them to a sock group.
-     * Give listeners their own mux epoll for cooperative stacks and Lyco. */
+    /* SPDK accepts outside sock groups, but listeners share their owner's
+     * epoll with all network groups (mTCP permits only one per context). */
     if (type == SPDK_SOCK_CREATE_LISTEN) {
-        EPOLL_EVENT_TYPE event = {.events = EPOLLIN};
-        sock->accept_epfd = mux_epoll_create1(0);
-        if (sock->accept_epfd < 0 ||
-            mux_epoll_ctl(sock->accept_epfd, EPOLL_CTL_ADD, fd, &event) < 0 ||
-            mux_listen_epoll_postprocess(fd, sock->accept_epfd, &thread_initializer) < 0) {
-            if (sock->accept_epfd >= 0) {
-                mux_close(sock->accept_epfd);
-            }
+        EPOLL_EVENT_TYPE event = {.events = EPOLLIN, .data.ptr = sock};
+        sock->listener = true;
+        sock->poller = utcp_poller_get();
+        if (sock->poller == NULL) {
+            int error = errno;
             mux_close(fd);
             free(sock);
+            errno = error;
+            return NULL;
+        }
+        rc = mux_epoll_ctl(sock->poller->fd, EPOLL_CTL_ADD, fd, &event);
+        if (rc < 0) {
+            int error = mux_errno();
+            mux_close(fd);
+            utcp_poller_put(sock->poller);
+            free(sock);
+            errno = error;
+            return NULL;
+        }
+        rc = mux_listen_epoll_postprocess(fd, sock->poller->fd, &state->initializer);
+        if (rc < 0) {
+            int error = rc < -1 ? -rc : mux_errno();
+            utcp_listener_close(sock);
+            if (sock->poller == NULL) {
+                free(sock);
+            }
+            errno = error;
             return NULL;
         }
     }
@@ -696,19 +807,22 @@ static struct spdk_sock *utcp_sock_accept(struct spdk_sock *_sock) {
     int rc, fd;
     struct spdk_utcp_sock *new_sock;
     int flag;
-    EPOLL_EVENT_TYPE events[16];
 
-    if (ensure_thread_init_barrier() < 0) {
+    struct utcp_thread_state *state = ensure_thread_init_barrier();
+    if (state == NULL) {
         return NULL;
     }
     memset(&sa, 0, sizeof(sa));
     salen = sizeof(sa);
 
     assert(sock != NULL);
+    if (!sock->listener) {
+        errno = EINVAL;
+        return NULL;
+    }
 
     /* Drive cooperative backends before trying accept. */
-    rc = mux_epoll_wait(sock->accept_epfd, events, sizeof(events) / sizeof(events[0]),
-                        0);
+    rc = utcp_poller_poll(sock->poller, 16);
     if (rc == -1) {
         SPDK_ERRLOG("epoll_wait() failed\n");
         return NULL;
@@ -717,6 +831,13 @@ static struct spdk_sock *utcp_sock_accept(struct spdk_sock *_sock) {
     rc = mux_accept(sock->fd, (struct sockaddr *)&sa, &salen);
 
     if (rc == -1) {
+        errno = mux_errno();
+        if (sock->socket_has_data) {
+            sock->socket_has_data = false;
+            if (!sock->pipe_has_data) {
+                TAILQ_REMOVE(&group->socks_with_data, sock, link);
+            }
+        }
         return NULL;
     }
 
@@ -724,18 +845,20 @@ static struct spdk_sock *utcp_sock_accept(struct spdk_sock *_sock) {
     socklen_t peerAddressLength = sizeof(peer);
     mux_getpeername(rc, (struct sockaddr *)&peer, &peerAddressLength);
     fprintf(stderr,
-            "accept one connection (source port: %d) on thread %u, index %d \n",
-            ntohs(peer.sin_port), gettid(), spdk_thread_index);
+            "accept one connection (source port: %d) on thread %u, index %u \n",
+            ntohs(peer.sin_port), gettid(), state->index);
 
     fd = rc;
 
     flag = mux_fcntl(fd, F_GETFL, 0UL);
     if (flag < 0 || ((!(flag & O_NONBLOCK)) &&
         (mux_fcntl(fd, F_SETFL, flag | O_NONBLOCK) < 0))) {
+        int error = mux_errno();
         SPDK_ERRLOG(
             "fcntl can't set nonblocking mode for socket, fd: %d (%d)\n", fd,
-            errno);
+            error);
         mux_close(fd);
+        errno = error;
         return NULL;
     }
 
@@ -752,21 +875,32 @@ static struct spdk_sock *utcp_sock_accept(struct spdk_sock *_sock) {
 
 static int utcp_sock_close(struct spdk_sock *_sock) {
     struct spdk_utcp_sock *sock = __utcp_sock(_sock);
+    int error = 0;
 
     assert(TAILQ_EMPTY(&_sock->pending_reqs));
 
     /* If the socket fails to close, the best choice is to
      * leak the fd but continue to free the rest of the sock
      * memory. */
-    mux_close(sock->fd);
-    if (sock->accept_epfd >= 0) {
-        mux_close(sock->accept_epfd);
+    if (sock->listener) {
+        if (utcp_listener_close(sock) < 0) {
+            if (sock->poller != NULL) {
+                return -1; /* Both DEL and close failed: retain the callback object. */
+            }
+            error = errno;
+        }
+    } else {
+        mux_close(sock->fd);
     }
 
     spdk_pipe_destroy(sock->recv_pipe);
     free(sock->recv_buf);
     free(sock);
 
+    if (error != 0) {
+        errno = error;
+        return -1;
+    }
     return 0;
 }
 
@@ -1254,25 +1388,22 @@ utcp_sock_group_impl_get_optimal(struct spdk_sock *_sock,
 
 static struct spdk_sock_group_impl *utcp_sock_group_impl_create(void) {
     struct spdk_utcp_sock_group_impl *group_impl;
-    int fd;
 
-    if (ensure_thread_init_barrier() < 0) {
-        return NULL;
-    }
-
-    fd = mux_epoll_create1(0);
-    if (fd == -1) {
+    struct utcp_thread_state *state = ensure_thread_init_barrier();
+    if (state == NULL) {
         return NULL;
     }
 
     group_impl = calloc(1, sizeof(*group_impl));
     if (group_impl == NULL) {
         SPDK_ERRLOG("group_impl allocation failed\n");
-        mux_close(fd);
         return NULL;
     }
-
-    group_impl->fd = fd;
+    group_impl->poller = utcp_poller_get();
+    if (group_impl->poller == NULL) {
+        free(group_impl);
+        return NULL;
+    }
     TAILQ_INIT(&group_impl->socks_with_data);
     group_impl->placement_id = -1;
 
@@ -1350,10 +1481,18 @@ static int utcp_sock_group_impl_add_sock(struct spdk_sock_group_impl *_group,
     event.events = EPOLLIN | EPOLLERR;
     event.data.ptr = sock;
 
-    rc = mux_epoll_ctl(group->fd, EPOLL_CTL_ADD, sock->fd, &event);
-
-    if (rc != 0) {
-        return rc;
+    if (sock->listener) {
+        if (sock->poller != group->poller) {
+            errno = EXDEV;
+            return -1;
+        }
+        rc = 0; /* The listener is already registered until socket close. */
+    } else {
+        rc = mux_epoll_ctl(group->poller->fd, EPOLL_CTL_ADD, sock->fd, &event);
+        if (rc != 0) {
+            errno = mux_errno();
+            return rc;
+        }
     }
     sock->group_impl = group;
 
@@ -1375,6 +1514,16 @@ static int utcp_sock_group_impl_remove_sock(struct spdk_sock_group_impl *_group,
     struct spdk_utcp_sock *sock = __utcp_sock(_sock);
     int rc;
 
+    EPOLL_EVENT_TYPE event = {0};
+
+    /* SPDK retains membership on failure; leave our readiness state intact. */
+    rc = sock->listener ? 0 :
+        mux_epoll_ctl(group->poller->fd, EPOLL_CTL_DEL, sock->fd, &event);
+    if (rc != 0) {
+        errno = mux_errno();
+        return rc;
+    }
+
     if (sock->pipe_has_data || sock->socket_has_data) {
         TAILQ_REMOVE(&group->socks_with_data, sock, link);
         sock->pipe_has_data = false;
@@ -1384,12 +1533,6 @@ static int utcp_sock_group_impl_remove_sock(struct spdk_sock_group_impl *_group,
     if (sock->placement_id != -1) {
         spdk_sock_map_release(&g_map, sock->placement_id);
     }
-
-    EPOLL_EVENT_TYPE event;
-
-    /* Event parameter is ignored but some old kernel version still require it.
-     */
-    rc = mux_epoll_ctl(group->fd, EPOLL_CTL_DEL, sock->fd, &event);
 
     sock->group_impl = NULL;
     spdk_sock_abort_requests(_sock);
@@ -1401,10 +1544,8 @@ static int utcp_sock_group_impl_poll(struct spdk_sock_group_impl *_group,
                                      int max_events, struct spdk_sock **socks) {
     struct spdk_utcp_sock_group_impl *group = __utcp_group_impl(_group);
     struct spdk_sock *sock, *tmp;
-    int num_events, i, rc;
+    int num_events, rc;
     struct spdk_utcp_sock *psock, *ptmp;
-
-    EPOLL_EVENT_TYPE events[MAX_EVENTS_PER_POLL];
 
 #ifdef SPDK_ZEROCOPY
     /* When all of the following conditions are met
@@ -1461,32 +1602,8 @@ static int utcp_sock_group_impl_poll(struct spdk_sock_group_impl *_group,
         }
     }
 
-#if defined(USE_MTCP)
-    num_events = mux_epoll_wait(group->fd, events, max_events, 0);
-#elif defined(USE_TAS)
-    num_events = mux_epoll_wait(group->fd, events, max_events, 0);
-#else
-    num_events = mux_epoll_wait(group->fd, events, max_events, 0);
-#endif
-
-    if (num_events == -1) {
+    if (utcp_poller_poll(group->poller, max_events) < 0) {
         return -1;
-    }
-
-    for (i = 0; i < num_events; i++) {
-
-        sock = events[i].data.ptr;
-        psock = __utcp_sock(sock);
-
-        if ((events[i].events & EPOLLIN) == 0) {
-            continue;
-        }
-
-        /* If the socket is not already in the list, add it now */
-        if (!psock->socket_has_data && !psock->pipe_has_data) {
-            TAILQ_INSERT_TAIL(&group->socks_with_data, psock, link);
-        }
-        psock->socket_has_data = true;
     }
 
     num_events = 0;
@@ -1554,7 +1671,8 @@ static int utcp_sock_group_impl_close(struct spdk_sock_group_impl *_group) {
         spdk_sock_map_release(&g_map, spdk_env_get_current_core());
     }
 
-    rc = mux_close(group->fd);
+    assert(TAILQ_EMPTY(&group->socks_with_data));
+    rc = utcp_poller_put(group->poller);
     free(group);
     return rc;
 }

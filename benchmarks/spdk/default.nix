@@ -29,9 +29,11 @@ let
         patches = [
           ./patches/0001-add-support-for-profiling-build.patch
           ./patches/0002-replace-spdk_init-with-spdk_env_dpdk_post_init.patch
+          ./patches/0003-nvmf-tcp-add-one-accept-poller-per-qpair.patch
           ./patches/0004-add-support-for-external-DPDK-initialization-in.patch
           ./patches/0005-current-dpdk-and-external-init.patch
           ./patches/0006-support-exact-dpdk-24.11.0-and-25.07.0.patch
+          ./patches/0007-count-enabled-eal-cores.patch
         ];
         NIX_ENFORCE_NO_NATIVE = 0;
         buildInputs = with pkgs; [ cunit dpdk libbsd numactl ncurses ];

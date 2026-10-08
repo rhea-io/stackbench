@@ -1,157 +1,359 @@
-From 40302587d62609cd2f3e5b5a3384613923f5284a Mon Sep 17 00:00:00 2001
-From: minhuw <wangmh15@gmail.com>
-Date: Sun, 8 Oct 2023 16:26:33 +0800
-Subject: [PATCH 3/3] nvmf/tcp: add one accept poller per qpair
+From: Stackbench <stackbench@localhost>
+Subject: [PATCH] nvmf/tcp: own listeners and accepted qpairs per poll group
 
----
- .gitignore                    |   2 +
- include/spdk/nvmf.h           |  13 +-
- include/spdk/nvmf_transport.h |  10 +
- lib/nvmf/nvmf.c               |  11 +-
- lib/nvmf/nvmf_rpc.c           |  33 +++-
- lib/nvmf/tcp.c                | 346 +++++++++++++++++++++++++++-------
- lib/nvmf/transport.c          |  61 ++++--
- lib/sock/sock.c               |   2 +
- module/sock/posix/posix.c     |   6 +
- 9 files changed, 379 insertions(+), 105 deletions(-)
-
-diff --git a/.gitignore b/.gitignore
-index 23fffb081..0dc975843 100644
---- a/.gitignore
-+++ b/.gitignore
-@@ -40,3 +40,5 @@ test_completions.txt
- timing.txt
- test/common/build_config.sh
- .coredump_path
-+compile_commands.json
-+.cache
-\ No newline at end of file
 diff --git a/include/spdk/nvmf.h b/include/spdk/nvmf.h
-index ccaafafd7..23d5ce41f 100644
 --- a/include/spdk/nvmf.h
 +++ b/include/spdk/nvmf.h
-@@ -237,7 +237,7 @@ void spdk_nvmf_tgt_write_config_json(struct spdk_json_write_ctx *w, struct spdk_
+@@ -236,8 +236,16 @@
+  *
   * \return 0 on success or a negated errno on failure.
   */
++/* TCP requires spdk_nvmf_tgt_listen_ext_async(); this entry returns -ENOTSUP
++ * for transports without a synchronous listen operation. */
  int spdk_nvmf_tgt_listen_ext(struct spdk_nvmf_tgt *tgt, const struct spdk_nvme_transport_id *trid,
--			     struct spdk_nvmf_listen_opts *opts);
-+			     struct spdk_nvmf_listen_opts *opts, spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg);
+ 			     struct spdk_nvmf_listen_opts *opts);
++
++/* Completion is called exactly once, on the calling thread, after all owner
++ * listeners are ready or rolled back. The caller retains opts only until return. */
++void spdk_nvmf_tgt_listen_ext_async(struct spdk_nvmf_tgt *tgt,
++		const struct spdk_nvme_transport_id *trid, struct spdk_nvmf_listen_opts *opts,
++		spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg);
  
  /**
   * Stop accepting new connections at the provided address.
-@@ -1164,12 +1164,15 @@ int spdk_nvmf_tgt_resume_polling(struct spdk_nvmf_tgt *tgt,
-  * \param transport The transport to add listener to.
-  * \param trid The address to listen at.
-  * \param opts Listener options.
-- *
-- * \return int. 0 if it completed successfully, or negative errno if it failed.
-+ * \param cb_fn The function to call on completion.
-+ * \param cb_arg The argument to pass to the cb_fn.
-+
-+ * \return void. The callback will be called instead.
-  */
--int
-+void
+@@ -1171,6 +1179,10 @@
  spdk_nvmf_transport_listen(struct spdk_nvmf_transport *transport,
--			   const struct spdk_nvme_transport_id *trid, struct spdk_nvmf_listen_opts *opts);
-+			   const struct spdk_nvme_transport_id *trid, struct spdk_nvmf_listen_opts *opts, spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg);
-+
+ 			   const struct spdk_nvme_transport_id *trid, struct spdk_nvmf_listen_opts *opts);
  
++void spdk_nvmf_transport_listen_async(struct spdk_nvmf_transport *transport,
++		const struct spdk_nvme_transport_id *trid, struct spdk_nvmf_listen_opts *opts,
++		spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg);
++
  /**
   * Remove listener from transport and stop accepting new connections.
+  *
 diff --git a/include/spdk/nvmf_transport.h b/include/spdk/nvmf_transport.h
-index c596ed45b..f1b08dee3 100644
 --- a/include/spdk/nvmf_transport.h
 +++ b/include/spdk/nvmf_transport.h
-@@ -217,6 +217,7 @@ struct spdk_nvmf_transport {
+@@ -165,6 +165,7 @@
+ 	/* Statistics */
+ 	struct spdk_nvmf_poll_group_stat		stat;
+ 
++	bool						destroying;
+ 	spdk_nvmf_poll_group_destroy_done_fn		destroy_cb_fn;
+ 	void						*destroy_cb_arg;
+ 
+@@ -178,6 +179,7 @@
+ struct spdk_nvmf_listener {
+ 	struct spdk_nvme_transport_id	trid;
+ 	uint32_t			ref;
++	bool				pending;
+ 
+ 	TAILQ_ENTRY(spdk_nvmf_listener)	link;
  };
+@@ -204,6 +206,7 @@
+ #define MAX_MEMPOOL_NAME_LENGTH 40
  
- typedef void (*spdk_nvmf_transport_qpair_fini_cb)(void *cb_arg);
-+typedef void (*spdk_nvmf_transport_listen_async_done_fn)(void *cb_arg, int status);
- 
- struct spdk_nvmf_transport_ops {
- 	/**
-@@ -261,6 +262,15 @@ struct spdk_nvmf_transport_ops {
+ struct spdk_nvmf_transport {
++	uint32_t				listen_ops;
+ 	struct spdk_nvmf_tgt			*tgt;
+ 	const struct spdk_nvmf_transport_ops	*ops;
+ 	struct spdk_nvmf_transport_opts		opts;
+@@ -260,6 +263,16 @@
+ 	  */
  	int (*listen)(struct spdk_nvmf_transport *transport, const struct spdk_nvme_transport_id *trid,
  		      struct spdk_nvmf_listen_opts *opts);
- 
-+	/**
-+	  * Instruct the transport to accept new connections at the address
-+	  * provided asynchronously. This may be called multiple times.
-+	  */
-+	int (*listen_async)(struct spdk_nvmf_transport *transport, 
-+			    const struct spdk_nvme_transport_id *trid,
-+		      	    struct spdk_nvmf_listen_opts *opts,
-+			    spdk_nvmf_transport_listen_async_done_fn cb_fn, void *cb_arg);
 +
++	/* Asynchronous transports call cb_fn exactly once, including on failure.
++	 * Options must be consumed or copied before returning. */
++	void (*listen_async)(struct spdk_nvmf_transport *transport,
++			     const struct spdk_nvme_transport_id *trid,
++			     struct spdk_nvmf_listen_opts *opts,
++			     spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg);
++	void (*stop_listen_async)(struct spdk_nvmf_transport *transport,
++				 const struct spdk_nvme_transport_id *trid,
++				 spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg);
+ 
  	/**
  	 * Dump transport-specific listen opts into JSON
- 	 */
 diff --git a/lib/nvmf/nvmf.c b/lib/nvmf/nvmf.c
-index db32fc523..788efe3d5 100644
 --- a/lib/nvmf/nvmf.c
 +++ b/lib/nvmf/nvmf.c
-@@ -656,10 +656,9 @@ spdk_nvmf_listen_opts_init(struct spdk_nvmf_listen_opts *opts, size_t opts_size)
- 
- int
- spdk_nvmf_tgt_listen_ext(struct spdk_nvmf_tgt *tgt, const struct spdk_nvme_transport_id *trid,
--			 struct spdk_nvmf_listen_opts *opts)
-+			 struct spdk_nvmf_listen_opts *opts, spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg)
- {
- 	struct spdk_nvmf_transport *transport;
--	int rc;
- 	struct spdk_nvmf_listen_opts opts_local = {};
- 
- 	if (!opts) {
-@@ -680,12 +679,8 @@ spdk_nvmf_tgt_listen_ext(struct spdk_nvmf_tgt *tgt, const struct spdk_nvme_trans
- 	}
- 
- 	nvmf_listen_opts_copy(&opts_local, opts, opts->opts_size);
--	rc = spdk_nvmf_transport_listen(transport, trid, &opts_local);
--	if (rc < 0) {
--		SPDK_ERRLOG("Unable to listen on address '%s'\n", trid->traddr);
--	}
--
--	return rc;
-+	spdk_nvmf_transport_listen(transport, trid, &opts_local, cb_fn, cb_arg);
-+	return 0;
+@@ -390,6 +390,28 @@
+ 	_nvmf_tgt_destroy_next_transport(tgt);
  }
  
- int
-diff --git a/lib/nvmf/nvmf_rpc.c b/lib/nvmf/nvmf_rpc.c
-index e1dd9777b..9cfbb262d 100644
---- a/lib/nvmf/nvmf_rpc.c
-+++ b/lib/nvmf/nvmf_rpc.c
-@@ -744,6 +744,28 @@ nvmf_rpc_set_ana_state_done(void *cb_arg, int status)
- 	}
- }
- 
-+static void nvmf_rpc_add_listener_async_done(void *cb_arg, int status)
++static void
++nvmf_tgt_wait_listener_ops(void *arg)
 +{
-+	struct nvmf_rpc_listener_ctx *ctx = cb_arg;
-+	if (status == 0) {
-+		spdk_nvmf_subsystem_add_listener(ctx->subsystem, &ctx->trid, nvmf_rpc_subsystem_listen, ctx);
++	struct spdk_nvmf_tgt *tgt = arg;
++	struct spdk_nvmf_subsystem *subsystem;
++
++	/* A deleting subsystem can still be stopping, before its first listener
++	 * operation, or waiting for controller destruction after its last one. */
++	for (subsystem = spdk_nvmf_subsystem_get_first(tgt); subsystem;
++	     subsystem = spdk_nvmf_subsystem_get_next(subsystem)) {
++		if (subsystem->deleting || subsystem->destroying) {
++			goto wait;
++		}
++	}
++	if (!__atomic_load_n(&tgt->listen_ops, __ATOMIC_ACQUIRE)) {
++		spdk_io_device_unregister(tgt, nvmf_tgt_destroy_cb);
 +		return;
 +	}
-+
-+	spdk_jsonrpc_send_error_response(ctx->request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
-+						"Invalid parameters");
-+	ctx->response_sent = true;
-+
-+	if (spdk_nvmf_subsystem_resume(ctx->subsystem, nvmf_rpc_listen_resumed, ctx)) {
-+		if (!ctx->response_sent) {
-+			spdk_jsonrpc_send_error_response(ctx->request, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
-+							 "Internal error");
-+		}
-+		nvmf_rpc_listener_ctx_free(ctx);
-+		/* Can't really do anything to recover here - subsystem will remain paused. */
-+	}
++wait:
++	spdk_thread_send_msg(spdk_get_thread(), nvmf_tgt_wait_listener_ops, tgt);
 +}
 +
+ void
+ spdk_nvmf_tgt_destroy(struct spdk_nvmf_tgt *tgt,
+ 		      spdk_nvmf_tgt_destroy_done_fn cb_fn,
+@@ -402,7 +424,7 @@
+ 
+ 	TAILQ_REMOVE(&g_nvmf_tgts, tgt, link);
+ 
+-	spdk_io_device_unregister(tgt, nvmf_tgt_destroy_cb);
++	nvmf_tgt_wait_listener_ops(tgt);
+ }
+ 
+ const char *
+@@ -686,6 +708,27 @@
+ 	}
+ 
+ 	return rc;
++}
++
++void
++spdk_nvmf_tgt_listen_ext_async(struct spdk_nvmf_tgt *tgt,
++		const struct spdk_nvme_transport_id *trid, struct spdk_nvmf_listen_opts *opts,
++		spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg)
++{
++	struct spdk_nvmf_transport *transport;
++	struct spdk_nvmf_listen_opts local = {};
++
++	if (!opts || !opts->opts_size) {
++		cb_fn(cb_arg, -EINVAL);
++		return;
++	}
++	transport = spdk_nvmf_tgt_get_transport(tgt, trid->trstring);
++	if (!transport) {
++		cb_fn(cb_arg, -EINVAL);
++		return;
++	}
++	nvmf_listen_opts_copy(&local, opts, opts->opts_size);
++	spdk_nvmf_transport_listen_async(transport, trid, &local, cb_fn, cb_arg);
+ }
+ 
+ int
+@@ -1019,7 +1062,13 @@
+ 	group->current_unassociated_qpairs++;
+ 	pthread_mutex_unlock(&group->mutex);
+ 
+-	spdk_thread_send_msg(group->thread, _nvmf_poll_group_add, ctx);
++	if (group->thread == spdk_get_thread()) {
++		/* Owner-local acceptance must finish registration before group
++		 * teardown can run; do not leave a queued message borrowing group. */
++		_nvmf_poll_group_add(ctx);
++	} else {
++		spdk_thread_send_msg(group->thread, _nvmf_poll_group_add, ctx);
++	}
+ }
+ 
+ struct spdk_nvmf_poll_group *
+@@ -1042,6 +1091,7 @@
+ 			     void *cb_arg)
+ {
+ 	assert(group->destroy_cb_fn == NULL);
++	group->destroying = true;
+ 	group->destroy_cb_fn = cb_fn;
+ 	group->destroy_cb_arg = cb_arg;
+ 
+diff --git a/lib/nvmf/nvmf_internal.h b/lib/nvmf/nvmf_internal.h
+--- a/lib/nvmf/nvmf_internal.h
++++ b/lib/nvmf/nvmf_internal.h
+@@ -47,6 +47,9 @@
+ RB_HEAD(subsystem_tree, spdk_nvmf_subsystem);
+ 
+ struct spdk_nvmf_tgt {
++	/* Atomic control-plane references: keep the io_device registered across
++	 * asynchronous listener start/rollback/stop channel iterations. */
++	uint32_t				listen_ops;
+ 	char					name[NVMF_TGT_NAME_MAX_LENGTH];
+ 
+ 	pthread_mutex_t				mutex;
+@@ -276,6 +279,9 @@
+ 	/* boolean for state change synchronization */
+ 	bool						changing_state;
+ 
++	/* Owner-thread RPC deletion admission, held across stop and listener drain.
++	 * Separate from destroying, which is acquired by subsystem_destroy(). */
++	bool						deleting;
+ 	bool						destroying;
+ 	bool						async_destroy;
+ 
+@@ -386,6 +392,8 @@
+ 				 struct spdk_nvmf_ctrlr *ctrlr);
+ void nvmf_subsystem_remove_all_listeners(struct spdk_nvmf_subsystem *subsystem,
+ 		bool stop);
++void nvmf_subsystem_remove_all_listeners_async(struct spdk_nvmf_subsystem *subsystem,
++		spdk_nvmf_subsystem_state_change_done cb_fn, void *cb_arg);
+ struct spdk_nvmf_ctrlr *nvmf_subsystem_get_ctrlr(struct spdk_nvmf_subsystem *subsystem,
+ 		uint16_t cntlid);
+ struct spdk_nvmf_subsystem_listener *nvmf_subsystem_find_listener(
+diff --git a/lib/nvmf/nvmf_rpc.c b/lib/nvmf/nvmf_rpc.c
+--- a/lib/nvmf/nvmf_rpc.c
++++ b/lib/nvmf/nvmf_rpc.c
+@@ -19,6 +19,19 @@
+ #include "nvmf_internal.h"
+ 
+ static bool g_tls_log = false;
++
++/* Mutating RPCs must not retain a subsystem borrowed by a pending delete.
++ * Read-only queries can still report it until destruction removes it. */
++static struct spdk_nvmf_subsystem *
++nvmf_rpc_find_mutable_subsystem(struct spdk_nvmf_tgt *tgt, const char *nqn)
++{
++	struct spdk_nvmf_subsystem *subsystem = spdk_nvmf_tgt_find_subsystem(tgt, nqn);
++
++	if (subsystem && (subsystem->deleting || subsystem->destroying)) {
++		return NULL;
++	}
++	return subsystem;
++}
+ 
+ static int
+ json_write_hex_str(struct spdk_json_write_ctx *w, const void *data, size_t size)
+@@ -493,13 +506,21 @@
+ }
+ 
  static void
+-rpc_nvmf_subsystem_stopped(struct spdk_nvmf_subsystem *subsystem,
++rpc_nvmf_subsystem_listeners_removed(struct spdk_nvmf_subsystem *subsystem,
+ 			   void *cb_arg, int status)
+ {
+ 	struct spdk_jsonrpc_request *request = cb_arg;
+ 	int rc;
+ 
+-	nvmf_subsystem_remove_all_listeners(subsystem, true);
++	if (status) {
++		subsystem->deleting = false;
++		spdk_jsonrpc_send_error_response_fmt(request, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
++						     "Subsystem listener removal failed, rc %d", status);
++		return;
++	}
++	/* No yield between releasing admission and subsystem_destroy acquiring
++	 * destroying. That flag continues to reject duplicate RPCs during -EINPROGRESS. */
++	subsystem->deleting = false;
+ 	rc = spdk_nvmf_subsystem_destroy(subsystem, rpc_nvmf_subsystem_destroy_complete_cb, request);
+ 	if (rc) {
+ 		if (rc == -EINPROGRESS) {
+@@ -515,6 +536,20 @@
+ 	spdk_jsonrpc_send_bool_response(request, true);
+ }
+ 
++static void
++rpc_nvmf_subsystem_stopped(struct spdk_nvmf_subsystem *subsystem,
++			   void *cb_arg, int status)
++{
++	if (status) {
++		subsystem->deleting = false;
++		spdk_jsonrpc_send_error_response_fmt(cb_arg, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
++						     "Subsystem stop failed, rc %d", status);
++		return;
++	}
++	nvmf_subsystem_remove_all_listeners_async(subsystem,
++			rpc_nvmf_subsystem_listeners_removed, cb_arg);
++}
++
+ static const struct spdk_json_object_decoder rpc_delete_subsystem_decoders[] = {
+ 	{"nqn", offsetof(struct rpc_delete_subsystem, nqn), spdk_json_decode_string},
+ 	{"tgt_name", offsetof(struct rpc_delete_subsystem, tgt_name), spdk_json_decode_string, true},
+@@ -553,11 +588,22 @@
+ 		goto invalid;
+ 	}
+ 
++	/* changing_state is released before the stopped callback: it cannot
++	 * serialize deletion across the subsequent asynchronous listener drain. */
++	if (subsystem->deleting || subsystem->destroying) {
++		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
++						 "Subsystem deletion already in progress");
++		goto invalid_custom_response;
++	}
++	subsystem->deleting = true;
+ 	free_rpc_delete_subsystem(&req);
+ 
+ 	rc = spdk_nvmf_subsystem_stop(subsystem,
+ 				      rpc_nvmf_subsystem_stopped,
+ 				      request);
++	if (rc) {
++		subsystem->deleting = false;
++	}
+ 	if (rc == -EBUSY) {
+ 		SPDK_ERRLOG("Subsystem currently in another state change try again later.\n");
+ 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
+@@ -676,19 +722,24 @@
+ 	spdk_jsonrpc_send_bool_response(request, true);
+ }
+ 
++static void nvmf_rpc_stop_listen_async_done(void *cb_arg, int status);
++
+ static void
+ nvmf_rpc_subsystem_listen(void *cb_arg, int status)
+ {
+ 	struct nvmf_rpc_listener_ctx *ctx = cb_arg;
++	int rc;
+ 
+ 	if (status) {
+-		/* Destroy the listener that we just created. Ignore the error code because
+-		 * the RPC is failing already anyway. */
+-		spdk_nvmf_tgt_stop_listen(ctx->tgt, &ctx->trid);
+-
+ 		spdk_jsonrpc_send_error_response(ctx->request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
+ 						 "Invalid parameters");
+ 		ctx->response_sent = true;
++		rc = spdk_nvmf_transport_stop_listen_async(ctx->transport, &ctx->trid,
++				ctx->subsystem, nvmf_rpc_stop_listen_async_done, ctx);
++		if (rc) {
++			nvmf_rpc_stop_listen_async_done(ctx, rc);
++		}
++		return;
+ 	}
+ 
+ 	if (spdk_nvmf_subsystem_resume(ctx->subsystem, nvmf_rpc_listen_resumed, ctx)) {
+@@ -705,7 +756,7 @@
+ {
+ 	struct nvmf_rpc_listener_ctx *ctx = cb_arg;
+ 
+-	if (status) {
++	if (status && !ctx->response_sent) {
+ 		SPDK_ERRLOG("Unable to stop listener.\n");
+ 		spdk_jsonrpc_send_error_response_fmt(ctx->request, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
+ 						     "error stopping listener: %d", status);
+@@ -745,6 +796,23 @@
+ }
+ 
+ static void
++nvmf_rpc_listener_started(void *arg, int status)
++{
++	struct nvmf_rpc_listener_ctx *ctx = arg;
++
++	if (status) {
++		spdk_jsonrpc_send_error_response_fmt(ctx->request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
++					     "Unable to listen: %d", status);
++		ctx->response_sent = true;
++		nvmf_rpc_stop_listen_async_done(ctx, 0);
++		return;
++	}
++	ctx->transport = spdk_nvmf_tgt_get_transport(ctx->tgt, ctx->trid.trstring);
++	assert(ctx->transport != NULL);
++	spdk_nvmf_subsystem_add_listener(ctx->subsystem, &ctx->trid, nvmf_rpc_subsystem_listen, ctx);
++}
++
++static void
  nvmf_rpc_listen_paused(struct spdk_nvmf_subsystem *subsystem,
  		       void *cb_arg, int status)
-@@ -753,15 +775,8 @@ nvmf_rpc_listen_paused(struct spdk_nvmf_subsystem *subsystem,
+ {
+@@ -753,21 +821,18 @@
  
  	if (ctx->op == NVMF_RPC_LISTEN_ADD) {
  		if (!nvmf_subsystem_find_listener(subsystem, &ctx->trid)) {
@@ -164,96 +366,311 @@ index e1dd9777b..9cfbb262d 100644
 -			spdk_jsonrpc_send_error_response(ctx->request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
 -							 "Invalid parameters");
 -			ctx->response_sent = true;
-+			spdk_nvmf_tgt_listen_ext(ctx->tgt, &ctx->trid, &ctx->opts, nvmf_rpc_add_listener_async_done, ctx);
++			spdk_nvmf_tgt_listen_ext_async(ctx->tgt, &ctx->trid, &ctx->opts,
++						   nvmf_rpc_listener_started, ctx);
 +			return;
  		}
  	} else if (ctx->op == NVMF_RPC_LISTEN_REMOVE) {
  		rc = spdk_nvmf_subsystem_remove_listener(subsystem, &ctx->trid);
+ 		if (rc == 0) {
+-			spdk_nvmf_transport_stop_listen_async(ctx->transport, &ctx->trid, subsystem,
++			rc = spdk_nvmf_transport_stop_listen_async(ctx->transport, &ctx->trid, subsystem,
+ 							      nvmf_rpc_stop_listen_async_done, ctx);
++			if (rc) {
++				nvmf_rpc_stop_listen_async_done(ctx, rc);
++			}
+ 			return;
+ 		}
+ 		SPDK_ERRLOG("Unable to remove listener, rc %d\n", rc);
+@@ -877,7 +942,7 @@
+ 	}
+ 	ctx->tgt = tgt;
+ 
+-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx->nqn);
++	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx->nqn);
+ 	if (!subsystem) {
+ 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx->nqn);
+ 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
+@@ -959,7 +1024,7 @@
+ 	}
+ 	ctx->tgt = tgt;
+ 
+-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx->nqn);
++	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx->nqn);
+ 	if (!subsystem) {
+ 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx->nqn);
+ 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
+@@ -1068,7 +1133,7 @@
+ 
+ 	ctx->tgt = tgt;
+ 
+-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx->nqn);
++	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx->nqn);
+ 	if (!subsystem) {
+ 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx->nqn);
+ 		spdk_jsonrpc_send_error_response_fmt(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
+@@ -1296,7 +1361,7 @@
+ 		return;
+ 	}
+ 
+-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx->nqn);
++	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx->nqn);
+ 	if (!subsystem) {
+ 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx->nqn);
+ 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
+@@ -1416,7 +1481,7 @@
+ 	ctx->request = request;
+ 	ctx->response_sent = false;
+ 
+-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx->nqn);
++	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx->nqn);
+ 	if (!subsystem) {
+ 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx->nqn);
+ 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
+@@ -1486,7 +1551,7 @@
+ 		return;
+ 	}
+ 
+-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx.nqn);
++	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx.nqn);
+ 	if (!subsystem) {
+ 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx.nqn);
+ 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
+@@ -1554,7 +1619,7 @@
+ 		return;
+ 	}
+ 
+-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx->nqn);
++	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx->nqn);
+ 	if (!subsystem) {
+ 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx->nqn);
+ 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
+@@ -1618,7 +1683,7 @@
+ 		return;
+ 	}
+ 
+-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx.nqn);
++	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx.nqn);
+ 	if (!subsystem) {
+ 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx.nqn);
+ 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS, "Invalid parameters");
+@@ -1763,6 +1828,7 @@
+ {
+ 	struct nvmf_rpc_target_ctx	ctx = {0};
+ 	struct spdk_nvmf_tgt		*tgt;
++	struct spdk_nvmf_subsystem	*subsystem;
+ 
+ 	/* Decode parameters the first time to get the transport type */
+ 	if (spdk_json_decode_object(params, nvmf_rpc_destroy_target_decoder,
+@@ -1781,6 +1847,16 @@
+ 						 "The specified target doesn't exist, cannot delete it.");
+ 		free(ctx.name);
+ 		return;
++	}
++
++	for (subsystem = spdk_nvmf_subsystem_get_first(tgt); subsystem;
++	     subsystem = spdk_nvmf_subsystem_get_next(subsystem)) {
++		if (subsystem->deleting || subsystem->destroying) {
++			spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INTERNAL_ERROR,
++							 "Subsystem deletion already in progress");
++			free(ctx.name);
++			return;
++		}
+ 	}
+ 
+ 	spdk_nvmf_tgt_destroy(tgt, nvmf_rpc_destroy_target_done, request);
+@@ -2472,7 +2548,7 @@
+ 		return;
+ 	}
+ 
+-	subsystem = spdk_nvmf_tgt_find_subsystem(tgt, ctx->nqn);
++	subsystem = nvmf_rpc_find_mutable_subsystem(tgt, ctx->nqn);
+ 	if (!subsystem) {
+ 		SPDK_ERRLOG("Unable to find subsystem with NQN %s\n", ctx->nqn);
+ 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
+diff --git a/lib/nvmf/spdk_nvmf.map b/lib/nvmf/spdk_nvmf.map
+--- a/lib/nvmf/spdk_nvmf.map
++++ b/lib/nvmf/spdk_nvmf.map
+@@ -11,6 +11,7 @@
+ 	spdk_nvmf_tgt_write_config_json;
+ 	spdk_nvmf_listen_opts_init;
+ 	spdk_nvmf_tgt_listen_ext;
++	spdk_nvmf_tgt_listen_ext_async;
+ 	spdk_nvmf_tgt_stop_listen;
+ 	spdk_nvmf_poll_group_create;
+ 	spdk_nvmf_get_optimal_poll_group;
+@@ -79,6 +80,7 @@
+         spdk_nvmf_tgt_pause_polling;
+         spdk_nvmf_tgt_resume_polling;
+ 	spdk_nvmf_transport_listen;
++	spdk_nvmf_transport_listen_async;
+ 	spdk_nvmf_transport_stop_listen;
+ 	spdk_nvmf_transport_stop_listen_async;
+ 	spdk_nvmf_poll_group_dump_stat;
+diff --git a/lib/nvmf/subsystem.c b/lib/nvmf/subsystem.c
+--- a/lib/nvmf/subsystem.c
++++ b/lib/nvmf/subsystem.c
+@@ -431,6 +431,11 @@
+ 	SPDK_DTRACE_PROBE1(nvmf_subsystem_destroy, subsystem->subnqn);
+ 
+ 	assert(spdk_get_thread() == subsystem->thread);
++
++	/* A delete RPC still owns listener associations until its drain finishes. */
++	if (subsystem->deleting) {
++		return -EBUSY;
++	}
+ 
+ 	if (subsystem->state != SPDK_NVMF_SUBSYSTEM_INACTIVE) {
+ 		SPDK_ERRLOG("Subsystem can only be destroyed in inactive state, %s state %d\n",
+@@ -1191,6 +1196,63 @@
+ 	TAILQ_FOREACH_SAFE(listener, &subsystem->listeners, link, listener_tmp) {
+ 		_nvmf_subsystem_remove_listener(subsystem, listener, stop);
+ 	}
++}
++
++struct nvmf_remove_listeners_ctx {
++	struct spdk_nvmf_subsystem *subsystem;
++	struct spdk_nvmf_subsystem_listener *listener;
++	spdk_nvmf_subsystem_state_change_done cb_fn;
++	void *cb_arg;
++};
++
++static void
++nvmf_subsystem_remove_next_listener(void *arg, int status)
++{
++	struct nvmf_remove_listeners_ctx *ctx = arg;
++	struct spdk_nvmf_subsystem *subsystem = ctx->subsystem;
++	struct spdk_nvmf_subsystem_listener *listener;
++	int rc;
++
++	if (!status && ctx->listener) {
++		/* The transport may already have freed listener->trid. Remove by
++		 * association, without looking up or dereferencing that address. */
++		_nvmf_subsystem_remove_listener(subsystem, ctx->listener, false);
++	}
++	if (!status && (listener = TAILQ_FIRST(&subsystem->listeners))) {
++		ctx->listener = listener;
++		rc = spdk_nvmf_transport_stop_listen_async(listener->transport, listener->trid,
++				subsystem, nvmf_subsystem_remove_next_listener, ctx);
++		if (!rc) {
++			return;
++		}
++		status = rc;
++	}
++	/* On either initiation or completion failure the association still owns
++	 * its transport reference. Do not destroy the subsystem or report success. */
++	ctx->cb_fn(subsystem, ctx->cb_arg, status);
++	free(ctx);
++}
++
++void
++nvmf_subsystem_remove_all_listeners_async(struct spdk_nvmf_subsystem *subsystem,
++		spdk_nvmf_subsystem_state_change_done cb_fn, void *cb_arg)
++{
++	struct nvmf_remove_listeners_ctx *ctx;
++
++	assert(spdk_get_thread() == subsystem->thread);
++	if (subsystem->state != SPDK_NVMF_SUBSYSTEM_INACTIVE) {
++		cb_fn(subsystem, cb_arg, -EAGAIN);
++		return;
++	}
++	ctx = calloc(1, sizeof(*ctx));
++	if (!ctx) {
++		cb_fn(subsystem, cb_arg, -ENOMEM);
++		return;
++	}
++	ctx->subsystem = subsystem;
++	ctx->cb_fn = cb_fn;
++	ctx->cb_arg = cb_arg;
++	nvmf_subsystem_remove_next_listener(ctx, 0);
+ }
+ 
+ bool
 diff --git a/lib/nvmf/tcp.c b/lib/nvmf/tcp.c
-index c9aef5406..2414678d0 100644
 --- a/lib/nvmf/tcp.c
 +++ b/lib/nvmf/tcp.c
-@@ -319,23 +319,27 @@ struct spdk_nvmf_tcp_control_msg_list {
+@@ -289,7 +289,7 @@
+ 	uint32_t				resource_count;
+ 	uint32_t				recv_buf_size;
+ 
+-	struct spdk_nvmf_tcp_port		*port;
++	struct spdk_nvmf_tcp_poll_group		*accept_group;
+ 
+ 	/* IP address */
+ 	char					initiator_addr[SPDK_NVMF_TRADDR_MAX_LEN];
+@@ -319,6 +319,21 @@
  	STAILQ_HEAD(, spdk_nvmf_tcp_control_msg) free_msgs;
  };
  
-+struct spdk_nvmf_tcp_port {
-+	const struct spdk_nvme_transport_id 		*trid;
-+	struct spdk_sock				*listen_sock;
-+	struct spdk_nvmf_tcp_poll_group			*pg;
-+	TAILQ_ENTRY(spdk_nvmf_tcp_port)			link;
++/* Control-plane record, protected by transport.mutex. Ports own their trid:
++ * neither group teardown nor an in-flight qpair borrows this record. */
++struct nvmf_tcp_listener {
++	struct spdk_nvme_transport_id trid;
++	struct spdk_nvmf_transport *transport;
++	bool secure_channel;
++	bool tls;
++	bool stopping;
++	bool active;
++	int status;
++	spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn;
++	void *cb_arg;
++	TAILQ_ENTRY(nvmf_tcp_listener) link;
 +};
 +
  struct spdk_nvmf_tcp_poll_group {
--	struct spdk_nvmf_transport_poll_group	group;
--	struct spdk_sock_group			*sock_group;
-+	struct spdk_nvmf_transport_poll_group		group;
-+	struct spdk_sock_group				*sock_group;
+ 	struct spdk_nvmf_transport_poll_group	group;
+ 	struct spdk_sock_group			*sock_group;
+@@ -329,11 +344,16 @@
+ 	struct spdk_io_channel			*accel_channel;
+ 	struct spdk_nvmf_tcp_control_msg_list	*control_msg_list;
  
--	TAILQ_HEAD(, spdk_nvmf_tcp_qpair)	qpairs;
--	TAILQ_HEAD(, spdk_nvmf_tcp_qpair)	await_req;
-+	TAILQ_HEAD(, spdk_nvmf_tcp_qpair)		qpairs;
-+	TAILQ_HEAD(, spdk_nvmf_tcp_qpair)		await_req;
++	TAILQ_HEAD(, spdk_nvmf_tcp_port)	ports;
++	struct spdk_poller			*accept_poller;
++
+ 	TAILQ_ENTRY(spdk_nvmf_tcp_poll_group)	link;
+ };
  
--	struct spdk_io_channel			*accel_channel;
--	struct spdk_nvmf_tcp_control_msg_list	*control_msg_list;
-+	struct spdk_io_channel				*accel_channel;
-+	struct spdk_nvmf_tcp_control_msg_list		*control_msg_list;
- 
--	TAILQ_ENTRY(spdk_nvmf_tcp_poll_group)	link;
--};
-+	TAILQ_HEAD(, spdk_nvmf_tcp_port)		ports;
-+	struct spdk_poller				*accept_poller;
- 
--struct spdk_nvmf_tcp_port {
+ struct spdk_nvmf_tcp_port {
 -	const struct spdk_nvme_transport_id	*trid;
--	struct spdk_sock			*listen_sock;
--	TAILQ_ENTRY(spdk_nvmf_tcp_port)		link;
-+	TAILQ_ENTRY(spdk_nvmf_tcp_poll_group)		link;
++	struct spdk_nvme_transport_id		trid;
++	struct spdk_nvmf_tcp_poll_group		*pg;
++	bool					active;
+ 	struct spdk_sock			*listen_sock;
+ 	TAILQ_ENTRY(spdk_nvmf_tcp_port)		link;
  };
+@@ -361,11 +381,7 @@
+ 	struct spdk_nvmf_transport		transport;
+ 	struct tcp_transport_opts               tcp_opts;
  
- struct tcp_transport_opts {
-@@ -358,17 +362,15 @@ struct tcp_psk_entry {
- };
- 
- struct spdk_nvmf_tcp_transport {
--	struct spdk_nvmf_transport		transport;
--	struct tcp_transport_opts               tcp_opts;
--
 -	struct spdk_nvmf_tcp_poll_group		*next_pg;
-+	struct spdk_nvmf_transport			transport;
-+	struct tcp_transport_opts               	tcp_opts;
- 
+-
 -	struct spdk_poller			*accept_poller;
-+	struct spdk_nvmf_tcp_poll_group			*next_pg;
- 
+-
 -	TAILQ_HEAD(, spdk_nvmf_tcp_port)	ports;
--	TAILQ_HEAD(, spdk_nvmf_tcp_poll_group)	poll_groups;
-+	uint32_t 					acceptor_poll_rate;
-+	TAILQ_HEAD(, spdk_nvmf_tcp_poll_group)		poll_groups;
++	TAILQ_HEAD(, nvmf_tcp_listener)	listeners;
+ 	TAILQ_HEAD(, spdk_nvmf_tcp_poll_group)	poll_groups;
  
--	TAILQ_HEAD(, tcp_psk_entry)		psks;
-+	TAILQ_HEAD(, tcp_psk_entry)			psks;
- };
- 
- static const struct spdk_json_object_decoder tcp_transport_opts_decoder[] = {
-@@ -611,7 +613,6 @@ nvmf_tcp_destroy(struct spdk_nvmf_transport *transport,
+ 	TAILQ_HEAD(, tcp_psk_entry)		psks;
+@@ -611,7 +627,8 @@
  		free(entry);
  	}
  
 -	spdk_poller_unregister(&ttransport->accept_poller);
++	assert(TAILQ_EMPTY(&ttransport->poll_groups));
++	assert(TAILQ_EMPTY(&ttransport->listeners));
  	free(ttransport);
  
  	if (cb_fn) {
-@@ -634,7 +635,6 @@ nvmf_tcp_create(struct spdk_nvmf_transport_opts *opts)
+@@ -634,7 +651,7 @@
  		return NULL;
  	}
  
 -	TAILQ_INIT(&ttransport->ports);
++	TAILQ_INIT(&ttransport->listeners);
  	TAILQ_INIT(&ttransport->poll_groups);
  	TAILQ_INIT(&ttransport->psks);
  
-@@ -741,12 +741,7 @@ nvmf_tcp_create(struct spdk_nvmf_transport_opts *opts)
+@@ -741,13 +758,6 @@
  		}
  	}
  
@@ -263,538 +680,813 @@ index c9aef5406..2414678d0 100644
 -		free(ttransport);
 -		return NULL;
 -	}
-+	ttransport->acceptor_poll_rate = opts->acceptor_poll_rate;
- 
+-
  	return &ttransport->transport;
  }
-@@ -793,6 +788,26 @@ nvmf_tcp_canon_listen_trid(struct spdk_nvme_transport_id *canon_trid,
+ 
+@@ -793,27 +803,43 @@
  	return 0;
  }
  
-+static struct spdk_nvmf_tcp_port *
-+nvmf_tcp_pool_group_find_port(struct spdk_nvmf_tcp_poll_group *poll_group,
-+			      const struct spdk_nvme_transport_id *trid) 
-+{
-+	struct spdk_nvme_transport_id canon_trid;
-+	struct spdk_nvmf_tcp_port *port;
-+
-+	if (nvmf_tcp_canon_listen_trid(&canon_trid, trid) != 0) {
-+		return NULL;
-+	}
-+
-+	TAILQ_FOREACH(port, &poll_group->ports, link) {
-+		if (spdk_nvme_transport_id_compare(&canon_trid, port->trid) == 0) {
-+			return port;
-+		}
-+	}
-+
-+	return NULL;
-+}
-+
- /**
-  * Find an existing listening port.
-  */
-@@ -801,13 +816,16 @@ nvmf_tcp_find_port(struct spdk_nvmf_tcp_transport *ttransport,
- 		   const struct spdk_nvme_transport_id *trid)
+-/**
+- * Find an existing listening port.
+- */
+-static struct spdk_nvmf_tcp_port *
+-nvmf_tcp_find_port(struct spdk_nvmf_tcp_transport *ttransport,
+-		   const struct spdk_nvme_transport_id *trid)
++static struct nvmf_tcp_listener *
++nvmf_tcp_find_listener(struct spdk_nvmf_tcp_transport *ttransport,
++		      const struct spdk_nvme_transport_id *trid)
  {
  	struct spdk_nvme_transport_id canon_trid;
-+	struct spdk_nvmf_tcp_poll_group *tgroup;
- 	struct spdk_nvmf_tcp_port *port;
+-	struct spdk_nvmf_tcp_port *port;
++	struct nvmf_tcp_listener *listener;
  
  	if (nvmf_tcp_canon_listen_trid(&canon_trid, trid) != 0) {
  		return NULL;
  	}
- 
+-
 -	TAILQ_FOREACH(port, &ttransport->ports, link) {
-+	tgroup = TAILQ_FIRST(&ttransport->poll_groups);
+-		if (spdk_nvme_transport_id_compare(&canon_trid, port->trid) == 0) {
++	TAILQ_FOREACH(listener, &ttransport->listeners, link) {
++		if (spdk_nvme_transport_id_compare(&canon_trid, &listener->trid) == 0) {
++			return listener;
++		}
++	}
++	return NULL;
++}
 +
-+	TAILQ_FOREACH(port, &tgroup->ports, link) {
- 		if (spdk_nvme_transport_id_compare(&canon_trid, port->trid) == 0) {
++static struct spdk_nvmf_tcp_port *
++nvmf_tcp_find_port(struct spdk_nvmf_tcp_poll_group *group,
++		  const struct spdk_nvme_transport_id *trid)
++{
++	struct spdk_nvmf_tcp_port *port;
++
++	TAILQ_FOREACH(port, &group->ports, link) {
++		if (!spdk_nvme_transport_id_compare(trid, &port->trid)) {
  			return port;
  		}
-@@ -865,30 +883,21 @@ tcp_sock_get_key(uint8_t *out, int out_len, const char **cipher, const char *psk
+ 	}
+-
+ 	return NULL;
++}
++
++/* The owner accept poller drains listeners. Real membership lets socket
++ * implementations share their owner epoll without fabricating group_impl. */
++static void
++nvmf_tcp_listen_sock_cb(void *ctx, struct spdk_sock_group *group, struct spdk_sock *sock)
++{
+ }
+ 
+ static int
+@@ -865,12 +891,14 @@
  }
  
  static int
 -nvmf_tcp_listen(struct spdk_nvmf_transport *transport, const struct spdk_nvme_transport_id *trid,
 -		struct spdk_nvmf_listen_opts *listen_opts)
-+nvmf_tcp_poll_group_listen(struct spdk_nvmf_transport_poll_group *group,
-+			   const struct spdk_nvme_transport_id *trid,
-+			   struct spdk_nvmf_listen_opts *listen_opts)
++nvmf_tcp_poll_group_listen(struct spdk_nvmf_tcp_poll_group *group,
++			   struct nvmf_tcp_listener *listener)
  {
--	struct spdk_nvmf_tcp_transport *ttransport;
+ 	struct spdk_nvmf_tcp_transport *ttransport;
  	struct spdk_nvmf_tcp_port *port;
-+	struct spdk_nvmf_tcp_poll_group *tgroup;
-+	struct spdk_nvmf_tcp_transport *ttransport;
-+	struct spdk_sock_group_impl *group_impl = NULL;
- 	int trsvcid_int;
+-	int trsvcid_int;
++	struct spdk_nvmf_transport *transport = listener->transport;
++	const struct spdk_nvme_transport_id *trid = &listener->trid;
++	int rc, trsvcid_int;
  	uint8_t adrfam;
  	const char *sock_impl_name;
--	struct spdk_sock_impl_opts impl_opts;
--	size_t impl_opts_size = sizeof(impl_opts);
- 	struct spdk_sock_opts opts;
+ 	struct spdk_sock_impl_opts impl_opts;
+@@ -890,20 +918,25 @@
+ 		return -EINVAL;
+ 	}
  
--	if (!strlen(trid->trsvcid)) {
--		SPDK_ERRLOG("Service id is required\n");
--		return -EINVAL;
--	}
--
--	ttransport = SPDK_CONTAINEROF(transport, struct spdk_nvmf_tcp_transport, transport);
--
--	trsvcid_int = nvmf_tcp_trsvcid_to_int(trid->trsvcid);
--	if (trsvcid_int < 0) {
--		SPDK_ERRLOG("Invalid trsvcid '%s'\n", trid->trsvcid);
--		return -EINVAL;
--	}
-+	tgroup = SPDK_CONTAINEROF(group, struct spdk_nvmf_tcp_poll_group, group);
-+	ttransport = SPDK_CONTAINEROF(group->transport, struct spdk_nvmf_tcp_transport, transport);
- 
++	if (nvmf_tcp_find_port(group, trid)) {
++		return 0;
++	}
  	port = calloc(1, sizeof(*port));
  	if (!port) {
-@@ -900,22 +909,18 @@ nvmf_tcp_listen(struct spdk_nvmf_transport *transport, const struct spdk_nvme_tr
+ 		SPDK_ERRLOG("Port allocation failed\n");
+ 		return -ENOMEM;
+ 	}
+ 
+-	port->trid = trid;
++	port->trid = *trid;
++	port->pg = group;
++	port->active = listener->active;
  
  	sock_impl_name = NULL;
  
-+	trsvcid_int = nvmf_tcp_trsvcid_to_int(trid->trsvcid);
-+	if (trsvcid_int < 0) {
-+		SPDK_ERRLOG("Invalid trsvcid '%s'\n", trid->trsvcid);
-+		return -EINVAL;
-+	}
  	opts.opts_size = sizeof(opts);
  	spdk_sock_get_default_opts(&opts);
  	opts.priority = ttransport->tcp_opts.sock_priority;
 -	if (listen_opts->secure_channel) {
--		sock_impl_name = "ssl";
--		spdk_sock_impl_get_opts(sock_impl_name, &impl_opts, &impl_opts_size);
--		impl_opts.tls_version = SPDK_TLS_VERSION_1_3;
--		impl_opts.get_key = tcp_sock_get_key;
--		impl_opts.get_key_ctx = ttransport;
--		impl_opts.tls_cipher_suites = "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256";
--		opts.impl_opts = &impl_opts;
--		opts.impl_opts_size = sizeof(impl_opts);
--	}
- 
- 	port->listen_sock = spdk_sock_listen_ext(trid->traddr, trsvcid_int,
--			    sock_impl_name, &opts);
-+			sock_impl_name, &opts);	
-+
- 	if (port->listen_sock == NULL) {
++	if (listener->secure_channel) {
+ 		sock_impl_name = "ssl";
+ 		spdk_sock_impl_get_opts(sock_impl_name, &impl_opts, &impl_opts_size);
+ 		impl_opts.tls_version = SPDK_TLS_VERSION_1_3;
+@@ -920,8 +953,9 @@
  		SPDK_ERRLOG("spdk_sock_listen(%s, %d) failed: %s (%d)\n",
  			    trid->traddr, trsvcid_int,
-@@ -943,28 +948,220 @@ nvmf_tcp_listen(struct spdk_nvmf_transport *transport, const struct spdk_nvme_tr
+ 			    spdk_strerror(errno), errno);
++		rc = -errno;
+ 		free(port);
+-		return -errno;
++		return rc;
+ 	}
+ 
+ 	if (spdk_sock_is_ipv4(port->listen_sock)) {
+@@ -943,27 +977,212 @@
  	SPDK_NOTICELOG("*** NVMe/TCP Target Listening on %s port %s ***\n",
  		       trid->traddr, trid->trsvcid);
  
 -	TAILQ_INSERT_TAIL(&ttransport->ports, port, link);
-+	STAILQ_FOREACH_FROM(group_impl, &tgroup->sock_group->group_impls, link) {
-+		if (port->listen_sock->net_impl == group_impl->net_impl) {
-+			port->listen_sock->group_impl = group_impl;
-+			break;
-+		}
++	rc = spdk_sock_group_add_sock(group->sock_group, port->listen_sock,
++				      nvmf_tcp_listen_sock_cb, port);
++	if (rc) {
++		rc = -errno;
++		spdk_sock_close(&port->listen_sock);
++		free(port);
++		return rc;
 +	}
-+
-+	TAILQ_INSERT_TAIL(&tgroup->ports, port, link);
++	listener->tls = strcmp(spdk_sock_get_impl_name(port->listen_sock), "ssl") == 0;
++	TAILQ_INSERT_TAIL(&group->ports, port, link);
  	return 0;
  }
  
--static void
--nvmf_tcp_stop_listen(struct spdk_nvmf_transport *transport,
--		     const struct spdk_nvme_transport_id *trid)
-+static int
-+nvmf_tcp_poll_group_stop_listen(struct spdk_nvmf_transport_poll_group *group,
-+				const struct spdk_nvme_transport_id *trid,
-+				struct spdk_nvmf_listen_opts *listen_opts)
++static void
++nvmf_tcp_close_port(struct spdk_nvmf_tcp_port *port)
++{
++	int rc __attribute__((unused));
++
++	rc = spdk_sock_group_remove_sock(port->pg->sock_group, port->listen_sock);
++	assert(rc == 0);
++	rc = spdk_sock_close(&port->listen_sock);
++	assert(rc == 0);
++	TAILQ_REMOVE(&port->pg->ports, port, link);
++	free(port);
++}
++
++static void
++nvmf_tcp_listener_channel(struct spdk_io_channel_iter *i)
++{
++	struct nvmf_tcp_listener *listener = spdk_io_channel_iter_get_ctx(i);
++	struct spdk_nvmf_poll_group *group = spdk_io_channel_get_ctx(spdk_io_channel_iter_get_channel(i));
++	struct spdk_nvmf_transport_poll_group *tg;
++	struct spdk_nvmf_tcp_poll_group *pg;
++	struct spdk_nvmf_tcp_port *port;
++	int rc = 0;
++
++	pthread_mutex_lock(&listener->transport->mutex);
++	TAILQ_FOREACH(tg, &group->tgroups, link) {
++		if (tg->transport != listener->transport) {
++			continue;
++		}
++		pg = SPDK_CONTAINEROF(tg, struct spdk_nvmf_tcp_poll_group, group);
++		if (listener->stopping) {
++			port = nvmf_tcp_find_port(pg, &listener->trid);
++			if (port) {
++				nvmf_tcp_close_port(port);
++			}
++		} else if (listener->active) {
++			port = nvmf_tcp_find_port(pg, &listener->trid);
++			if (port) {
++				port->active = true;
++			}
++		} else {
++			rc = nvmf_tcp_poll_group_listen(pg, listener);
++		}
++		break;
++	}
++	pthread_mutex_unlock(&listener->transport->mutex);
++	spdk_for_each_channel_continue(i, rc);
++}
++
++static void nvmf_tcp_listener_done(struct spdk_io_channel_iter *i, int status);
++
++static void
++nvmf_tcp_listener_finish(struct nvmf_tcp_listener *listener, int status)
++{
++	struct spdk_nvmf_tcp_transport *ttransport = SPDK_CONTAINEROF(listener->transport,
++			struct spdk_nvmf_tcp_transport, transport);
++	spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn = listener->cb_fn;
++	void *cb_arg = listener->cb_arg;
++
++	pthread_mutex_lock(&listener->transport->mutex);
++	listener->cb_fn = NULL;
++	listener->cb_arg = NULL;
++	if (listener->stopping) {
++		TAILQ_REMOVE(&ttransport->listeners, listener, link);
++	}
++	pthread_mutex_unlock(&listener->transport->mutex);
++	if (listener->stopping) {
++		free(listener);
++	}
++	cb_fn(cb_arg, status);
++}
++
++static void
++nvmf_tcp_listener_done(struct spdk_io_channel_iter *i, int status)
++{
++	struct nvmf_tcp_listener *listener = spdk_io_channel_iter_get_ctx(i);
++	struct spdk_nvmf_tcp_transport *ttransport = SPDK_CONTAINEROF(listener->transport,
++			struct spdk_nvmf_tcp_transport, transport);
++	bool empty;
++
++	pthread_mutex_lock(&listener->transport->mutex);
++	empty = TAILQ_EMPTY(&ttransport->poll_groups);
++	if (!listener->stopping && (status || empty)) {
++		listener->status = status ? status : -ENODEV;
++		listener->stopping = true;
++		pthread_mutex_unlock(&listener->transport->mutex);
++		/* Group destruction closes its own ports. Do not iterate an already
++		 * unregistered target if all groups disappeared during startup. */
++		if (empty) {
++			nvmf_tcp_listener_finish(listener, listener->status);
++		} else {
++			spdk_for_each_channel(listener->transport->tgt, nvmf_tcp_listener_channel,
++					      listener, nvmf_tcp_listener_done);
++		}
++		return;
++	}
++	if (!listener->stopping && !listener->active) {
++		/* Do not accept on an early owner before every bind has succeeded. */
++		listener->active = true;
++		pthread_mutex_unlock(&listener->transport->mutex);
++		spdk_for_each_channel(listener->transport->tgt, nvmf_tcp_listener_channel,
++				      listener, nvmf_tcp_listener_done);
++		return;
++	}
++	pthread_mutex_unlock(&listener->transport->mutex);
++	nvmf_tcp_listener_finish(listener, listener->status ? listener->status : status);
++}
++
++static void
++nvmf_tcp_listen_async(struct spdk_nvmf_transport *transport,
++		      const struct spdk_nvme_transport_id *trid,
++		      struct spdk_nvmf_listen_opts *opts,
++		      spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg)
++{
++	struct spdk_nvmf_tcp_transport *ttransport = SPDK_CONTAINEROF(transport,
++			struct spdk_nvmf_tcp_transport, transport);
++	struct nvmf_tcp_listener *listener;
++	int rc;
++
++	listener = calloc(1, sizeof(*listener));
++	if (!listener) {
++		cb_fn(cb_arg, -ENOMEM);
++		return;
++	}
++	rc = nvmf_tcp_canon_listen_trid(&listener->trid, trid);
++	if (rc || !trid->trsvcid[0] || nvmf_tcp_trsvcid_to_int(trid->trsvcid) < 0) {
++		free(listener);
++		cb_fn(cb_arg, -EINVAL);
++		return;
++	}
++	listener->transport = transport;
++	/* TCP consumes only secure_channel; never retain a stack opts pointer or
++	 * the RPC parser's transport_specific JSON buffer. */
++	listener->secure_channel = opts->secure_channel;
++	listener->cb_fn = cb_fn;
++	listener->cb_arg = cb_arg;
++	pthread_mutex_lock(&transport->mutex);
++	if (nvmf_tcp_find_listener(ttransport, trid)) {
++		pthread_mutex_unlock(&transport->mutex);
++		free(listener);
++		cb_fn(cb_arg, -EEXIST);
++		return;
++	}
++	TAILQ_INSERT_TAIL(&ttransport->listeners, listener, link);
++	pthread_mutex_unlock(&transport->mutex);
++	spdk_for_each_channel(transport->tgt, nvmf_tcp_listener_channel,
++			      listener, nvmf_tcp_listener_done);
++}
++
++static void
++nvmf_tcp_stop_listen_async(struct spdk_nvmf_transport *transport,
++			   const struct spdk_nvme_transport_id *trid,
++			   spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg)
++{
++	struct spdk_nvmf_tcp_transport *ttransport = SPDK_CONTAINEROF(transport,
++			struct spdk_nvmf_tcp_transport, transport);
++	struct nvmf_tcp_listener *listener;
++	bool empty;
++
++	pthread_mutex_lock(&transport->mutex);
++	listener = nvmf_tcp_find_listener(ttransport, trid);
++	if (!listener || listener->cb_fn) {
++		pthread_mutex_unlock(&transport->mutex);
++		cb_fn(cb_arg, listener ? -EBUSY : -ENOENT);
++		return;
++	}
++	listener->stopping = true;
++	listener->cb_fn = cb_fn;
++	listener->cb_arg = cb_arg;
++	empty = TAILQ_EMPTY(&ttransport->poll_groups);
++	pthread_mutex_unlock(&transport->mutex);
++	if (empty) {
++		nvmf_tcp_listener_finish(listener, 0);
++	} else {
++		spdk_for_each_channel(transport->tgt, nvmf_tcp_listener_channel,
++				      listener, nvmf_tcp_listener_done);
++	}
++}
++
++/* Transport destruction follows channel destruction, so this path needs no
++ * messages and must not use the target's now-unregistered io_device. */
+ static void
+ nvmf_tcp_stop_listen(struct spdk_nvmf_transport *transport,
+ 		     const struct spdk_nvme_transport_id *trid)
  {
 -	struct spdk_nvmf_tcp_transport *ttransport;
- 	struct spdk_nvmf_tcp_port *port;
-+	struct spdk_nvmf_tcp_poll_group *tgroup;
- 
+-	struct spdk_nvmf_tcp_port *port;
+-
 -	ttransport = SPDK_CONTAINEROF(transport, struct spdk_nvmf_tcp_transport, transport);
-+	tgroup = SPDK_CONTAINEROF(group, struct spdk_nvmf_tcp_poll_group, group);
- 
- 	SPDK_DEBUGLOG(nvmf_tcp, "Removing listen address %s port %s\n",
- 		      trid->traddr, trid->trsvcid);
- 
+-
+-	SPDK_DEBUGLOG(nvmf_tcp, "Removing listen address %s port %s\n",
+-		      trid->traddr, trid->trsvcid);
+-
 -	port = nvmf_tcp_find_port(ttransport, trid);
-+	port = nvmf_tcp_pool_group_find_port(tgroup, trid);
- 	if (port) {
+-	if (port) {
 -		TAILQ_REMOVE(&ttransport->ports, port, link);
-+		TAILQ_REMOVE(&tgroup->ports, port, link);
- 		spdk_sock_close(&port->listen_sock);
- 		free(port);
+-		spdk_sock_close(&port->listen_sock);
+-		free(port);
++	struct spdk_nvmf_tcp_transport *ttransport = SPDK_CONTAINEROF(transport,
++			struct spdk_nvmf_tcp_transport, transport);
++	struct nvmf_tcp_listener *listener = nvmf_tcp_find_listener(ttransport, trid);
++
++	assert(TAILQ_EMPTY(&ttransport->poll_groups));
++	if (listener) {
++		assert(listener->cb_fn == NULL);
++		TAILQ_REMOVE(&ttransport->listeners, listener, link);
++		free(listener);
  	}
-+	return 0;
-+}
-+
-+typedef void (*nvmf_tcp_tgt_listen_done_fn)(void *ctx, int status);
-+
-+struct nvmf_tcp_tgt_listen_ctx {
-+	struct spdk_nvmf_transport *transport;
-+	const struct spdk_nvme_transport_id *trid;
-+	struct spdk_nvmf_listen_opts *listen_opts;
-+	nvmf_tcp_tgt_listen_done_fn cb_fn;
-+	void *cb_arg;
-+};
-+
-+static void _nvmf_tcp_poll_group_listen(struct spdk_io_channel_iter *i)
-+{
-+	struct nvmf_tcp_tgt_listen_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
-+	struct spdk_io_channel *ch = spdk_io_channel_iter_get_channel(i);
-+	struct spdk_nvmf_poll_group *group = spdk_io_channel_get_ctx(ch);
-+	struct spdk_nvmf_transport_poll_group *tgroup = NULL;
-+	int rc = -1;
-+
-+	TAILQ_FOREACH(tgroup, &group->tgroups, link) {
-+		if (tgroup->transport == ctx->transport) {
-+			break;
-+		}
-+	}
-+
-+	if (tgroup)
-+		rc = nvmf_tcp_poll_group_listen(tgroup, ctx->trid, ctx->listen_opts);
-+
-+	spdk_for_each_channel_continue(i, rc);
-+}
-+
-+static void nvmf_tcp_tgt_listen_done(struct spdk_io_channel_iter *i, int status) 
-+{
-+	struct nvmf_tcp_tgt_listen_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
-+
-+	ctx->cb_fn(ctx->cb_arg, status);
-+	free(ctx);
-+}
-+
-+static void 
-+nvmf_tcp_tgt_listen_async(struct spdk_nvmf_transport *transport, 
-+			  const struct spdk_nvme_transport_id *trid, 
-+			  struct spdk_nvmf_listen_opts *listen_opts,
-+			  nvmf_tcp_tgt_listen_done_fn cb_fn, void *cb_arg) {
-+	struct spdk_nvmf_tgt *tgt;
-+	struct nvmf_tcp_tgt_listen_ctx *ctx;
-+
-+	tgt = transport->tgt;
-+
-+	ctx = calloc(1, sizeof(*ctx));
-+	ctx->transport = transport;
-+	ctx->trid = trid;
-+	ctx->listen_opts = listen_opts;
-+	ctx->cb_fn = cb_fn;
-+	ctx->cb_arg = cb_arg;
-+
-+	spdk_for_each_channel(tgt, _nvmf_tcp_poll_group_listen, ctx, nvmf_tcp_tgt_listen_done);
-+}
-+
-+static void _nvmf_tcp_poll_group_stop_listen(struct spdk_io_channel_iter *i)
-+{
-+	struct nvmf_tcp_tgt_listen_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
-+	struct spdk_io_channel *ch = spdk_io_channel_iter_get_channel(i);
-+	struct spdk_nvmf_poll_group *group = spdk_io_channel_get_ctx(ch);
-+	struct spdk_nvmf_transport_poll_group *tgroup = NULL;
-+	int rc = -1;
-+
-+	TAILQ_FOREACH(tgroup, &group->tgroups, link) {
-+		if (tgroup->transport == ctx->transport) {
-+			break;
-+		}
-+	}
-+
-+	if (tgroup)
-+		rc = nvmf_tcp_poll_group_stop_listen(tgroup, ctx->trid, ctx->listen_opts);
-+
-+	spdk_for_each_channel_continue(i, rc);
-+}
-+
-+static void nvmf_tcp_tgt_stop_listen_done(struct spdk_io_channel_iter *i, int status) 
-+{
-+	struct nvmf_tcp_tgt_listen_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
-+
-+	if (ctx->cb_fn)
-+		ctx->cb_fn(ctx->cb_arg, status);
-+	free(ctx);
-+}
-+
-+static void
-+nvmf_tcp_tgt_stop_listen_async(struct spdk_nvmf_transport *transport, 
-+					   const struct spdk_nvme_transport_id *trid, 
-+					   nvmf_tcp_tgt_listen_done_fn cb_fn, void *cb_arg) {
-+	struct spdk_nvmf_tgt *tgt;
-+	struct nvmf_tcp_tgt_listen_ctx *ctx;
-+
-+	tgt = transport->tgt;
-+
-+	ctx = calloc(1, sizeof(*ctx));
-+	ctx->transport = transport;
-+	ctx->trid = trid;
-+	ctx->cb_fn = cb_fn;
-+	ctx->cb_arg = cb_arg;
-+
-+	spdk_for_each_channel(tgt, _nvmf_tcp_poll_group_stop_listen, ctx, nvmf_tcp_tgt_stop_listen_done);
-+}
-+
-+struct nvmf_tcp_listen_ctx {
-+	struct spdk_nvmf_transport *transport;
-+	spdk_nvmf_transport_listen_async_done_fn cb_fn;
-+	void *cb_arg;
-+};
-+
-+static void
-+nvmf_tcp_listen_done(void* ctx, int status)
-+{
-+	struct nvmf_tcp_listen_ctx *listen_ctx = ctx;
-+
-+	listen_ctx->cb_fn(listen_ctx->cb_arg, status);
-+	free(ctx);
-+}
-+
-+static int
-+nvmf_tcp_listen_async(struct spdk_nvmf_transport *transport, const struct spdk_nvme_transport_id *trid,
-+		      struct spdk_nvmf_listen_opts *listen_opts, spdk_nvmf_transport_listen_async_done_fn cb_fn, void *cb_arg)
-+{
-+	struct spdk_nvmf_tcp_transport *ttransport;
-+	int trsvcid_int;
-+	const char *sock_impl_name;
-+	struct spdk_sock_impl_opts impl_opts;
-+	size_t impl_opts_size = sizeof(impl_opts);
-+	struct spdk_sock_opts opts;
-+	struct nvmf_tcp_listen_ctx *ctx;
-+
-+	ctx = calloc(1, sizeof(*ctx));
-+	if (!ctx) {
-+		SPDK_ERRLOG("Context allocation failed\n");
-+		return -ENOMEM;
-+	}
-+
-+	if (!strlen(trid->trsvcid)) {
-+		SPDK_ERRLOG("Service id is required\n");
-+		return -EINVAL;
-+	}
-+
-+	ttransport = SPDK_CONTAINEROF(transport, struct spdk_nvmf_tcp_transport, transport);
-+
-+	trsvcid_int = nvmf_tcp_trsvcid_to_int(trid->trsvcid);
-+	if (trsvcid_int < 0) {
-+		SPDK_ERRLOG("Invalid trsvcid '%s'\n", trid->trsvcid);
-+		return -EINVAL;
-+	}
-+
-+	sock_impl_name = NULL;
-+
-+	opts.opts_size = sizeof(opts);
-+	spdk_sock_get_default_opts(&opts);
-+	opts.priority = ttransport->tcp_opts.sock_priority;
-+	if (listen_opts->secure_channel) {
-+		sock_impl_name = "ssl";
-+		spdk_sock_impl_get_opts(sock_impl_name, &impl_opts, &impl_opts_size);
-+		impl_opts.tls_version = SPDK_TLS_VERSION_1_3;
-+		impl_opts.get_key = tcp_sock_get_key;
-+		impl_opts.get_key_ctx = ttransport;
-+		impl_opts.tls_cipher_suites = "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256";
-+		opts.impl_opts = &impl_opts;
-+		opts.impl_opts_size = sizeof(impl_opts);
-+	}
-+
-+	ctx->transport = transport;
-+	ctx->cb_fn = cb_fn;
-+	ctx->cb_arg = cb_arg;
-+
-+	nvmf_tcp_tgt_listen_async(transport, trid, listen_opts, nvmf_tcp_listen_done, ctx);
-+
-+	return 0;
-+}
-+
-+static void
-+nvmf_tcp_stop_listen(struct spdk_nvmf_transport *transport,
-+		     const struct spdk_nvme_transport_id *trid)
-+{
-+	nvmf_tcp_tgt_stop_listen_async(transport, trid, NULL, NULL);
  }
  
- static void nvmf_tcp_qpair_set_recv_state(struct spdk_nvmf_tcp_qpair *tqpair,
-@@ -1331,6 +1528,7 @@ static uint32_t
- nvmf_tcp_port_accept(struct spdk_nvmf_transport *transport, struct spdk_nvmf_tcp_port *port)
- {
- 	struct spdk_sock *sock;
-+
- 	uint32_t count = 0;
- 	int i;
+@@ -1300,7 +1519,7 @@
+ 	int rc;
  
-@@ -1349,15 +1547,13 @@ nvmf_tcp_port_accept(struct spdk_nvmf_transport *transport, struct spdk_nvmf_tcp
+ 	SPDK_DEBUGLOG(nvmf_tcp, "New connection accepted on %s port %s\n",
+-		      port->trid->traddr, port->trid->trsvcid);
++		      port->trid.traddr, port->trid.trsvcid);
+ 
+ 	tqpair = calloc(1, sizeof(struct spdk_nvmf_tcp_qpair));
+ 	if (tqpair == NULL) {
+@@ -1311,7 +1530,7 @@
+ 
+ 	tqpair->sock = sock;
+ 	tqpair->state_cntr[TCP_REQUEST_STATE_FREE] = 0;
+-	tqpair->port = port;
++	tqpair->accept_group = port->pg;
+ 	tqpair->qpair.transport = transport;
+ 
+ 	rc = spdk_sock_getaddr(tqpair->sock, tqpair->target_addr,
+@@ -1349,15 +1568,17 @@
  static int
  nvmf_tcp_accept(void *ctx)
  {
 -	struct spdk_nvmf_transport *transport = ctx;
 -	struct spdk_nvmf_tcp_transport *ttransport;
-+	struct spdk_nvmf_tcp_poll_group *tgroup = ctx;
++	struct spdk_nvmf_tcp_poll_group *group = ctx;
  	struct spdk_nvmf_tcp_port *port;
  	uint32_t count = 0;
  
 -	ttransport = SPDK_CONTAINEROF(transport, struct spdk_nvmf_tcp_transport, transport);
- 
+-
 -	TAILQ_FOREACH(port, &ttransport->ports, link) {
 -		count += nvmf_tcp_port_accept(transport, port);
-+	TAILQ_FOREACH(port, &tgroup->ports, link) {
-+		count += nvmf_tcp_port_accept(tgroup->group.transport, port);
++	if (group->group.group->destroying) {
++		return SPDK_POLLER_IDLE;
++	}
++	TAILQ_FOREACH(port, &group->ports, link) {
++		if (port->active) {
++			count += nvmf_tcp_port_accept(group->group.transport, port);
++		}
  	}
  
  	return count > 0 ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
-@@ -1451,6 +1647,7 @@ nvmf_tcp_poll_group_create(struct spdk_nvmf_transport *transport,
- 		goto cleanup;
+@@ -1368,8 +1589,9 @@
+ 		  struct spdk_nvme_transport_id *trid,
+ 		  struct spdk_nvmf_discovery_log_page_entry *entry)
+ {
+-	struct spdk_nvmf_tcp_port *port;
++	struct nvmf_tcp_listener *listener;
+ 	struct spdk_nvmf_tcp_transport *ttransport;
++	bool tls;
+ 
+ 	entry->trtype = SPDK_NVMF_TRTYPE_TCP;
+ 	entry->adrfam = trid->adrfam;
+@@ -1378,11 +1600,13 @@
+ 	spdk_strcpy_pad(entry->traddr, trid->traddr, sizeof(entry->traddr), ' ');
+ 
+ 	ttransport = SPDK_CONTAINEROF(transport, struct spdk_nvmf_tcp_transport, transport);
+-	port = nvmf_tcp_find_port(ttransport, trid);
+-
+-	assert(port != NULL);
+-
+-	if (strcmp(spdk_sock_get_impl_name(port->listen_sock), "ssl") == 0) {
++	pthread_mutex_lock(&transport->mutex);
++	listener = nvmf_tcp_find_listener(ttransport, trid);
++	assert(listener != NULL);
++	tls = listener->tls;
++	pthread_mutex_unlock(&transport->mutex);
++
++	if (tls) {
+ 		entry->treq.secure_channel = SPDK_NVMF_TREQ_SECURE_CHANNEL_REQUIRED;
+ 		entry->tsas.tcp.sectype = SPDK_NVME_TCP_SECURITY_TLS_1_3;
+ 	} else {
+@@ -1440,12 +1664,14 @@
+ {
+ 	struct spdk_nvmf_tcp_transport	*ttransport;
+ 	struct spdk_nvmf_tcp_poll_group *tgroup;
++	struct nvmf_tcp_listener *listener;
+ 
+ 	tgroup = calloc(1, sizeof(*tgroup));
+ 	if (!tgroup) {
+ 		return NULL;
  	}
  
 +	TAILQ_INIT(&tgroup->ports);
- 	TAILQ_INIT(&tgroup->qpairs);
- 	TAILQ_INIT(&tgroup->await_req);
- 
-@@ -1477,6 +1674,12 @@ nvmf_tcp_poll_group_create(struct spdk_nvmf_transport *transport,
- 		ttransport->next_pg = tgroup;
+ 	tgroup->sock_group = spdk_sock_group_create(&tgroup->group);
+ 	if (!tgroup->sock_group) {
+ 		goto cleanup;
+@@ -1472,10 +1698,17 @@
+ 		goto cleanup;
  	}
  
-+	tgroup->accept_poller = SPDK_POLLER_REGISTER(nvmf_tcp_accept, tgroup, ttransport->acceptor_poll_rate);
-+
++	TAILQ_FOREACH(listener, &ttransport->listeners, link) {
++		if (!listener->stopping && nvmf_tcp_poll_group_listen(tgroup, listener)) {
++			goto cleanup;
++		}
++	}
++	tgroup->accept_poller = SPDK_POLLER_REGISTER(nvmf_tcp_accept, tgroup,
++						    transport->opts.acceptor_poll_rate);
 +	if (!tgroup->accept_poller) {
 +		goto cleanup;
 +	}
-+
+ 	TAILQ_INSERT_TAIL(&ttransport->poll_groups, tgroup, link);
+-	if (ttransport->next_pg == NULL) {
+-		ttransport->next_pg = tgroup;
+-	}
+ 
  	return &tgroup->group;
  
- cleanup:
-@@ -1555,6 +1758,7 @@ nvmf_tcp_poll_group_destroy(struct spdk_nvmf_transport_poll_group *group)
- 		ttransport->next_pg = next_tgroup;
- 	}
+@@ -1487,47 +1720,25 @@
+ static struct spdk_nvmf_transport_poll_group *
+ nvmf_tcp_get_optimal_poll_group(struct spdk_nvmf_qpair *qpair)
+ {
++	struct spdk_nvmf_tcp_qpair *tqpair = SPDK_CONTAINEROF(qpair, struct spdk_nvmf_tcp_qpair, qpair);
++
++	/* An engine-local descriptor cannot be handed to a different owner. */
++	assert(tqpair->accept_group != NULL);
++	return &tqpair->accept_group->group;
++}
++
++static void
++nvmf_tcp_poll_group_destroy(struct spdk_nvmf_transport_poll_group *group)
++{
++	struct spdk_nvmf_tcp_poll_group *tgroup;
++	struct spdk_nvmf_tcp_port *port, *tmp;
+ 	struct spdk_nvmf_tcp_transport *ttransport;
+-	struct spdk_nvmf_tcp_poll_group **pg;
+-	struct spdk_nvmf_tcp_qpair *tqpair;
+-	struct spdk_sock_group *group = NULL, *hint = NULL;
+-	int rc;
+-
+-	ttransport = SPDK_CONTAINEROF(qpair->transport, struct spdk_nvmf_tcp_transport, transport);
+-
+-	if (TAILQ_EMPTY(&ttransport->poll_groups)) {
+-		return NULL;
+-	}
+-
+-	pg = &ttransport->next_pg;
+-	assert(*pg != NULL);
+-	hint = (*pg)->sock_group;
+-
+-	tqpair = SPDK_CONTAINEROF(qpair, struct spdk_nvmf_tcp_qpair, qpair);
+-	rc = spdk_sock_get_optimal_sock_group(tqpair->sock, &group, hint);
+-	if (rc != 0) {
+-		return NULL;
+-	} else if (group != NULL) {
+-		/* Optimal poll group was found */
+-		return spdk_sock_group_get_ctx(group);
+-	}
+-
+-	/* The hint was used for optimal poll group, advance next_pg. */
+-	*pg = TAILQ_NEXT(*pg, link);
+-	if (*pg == NULL) {
+-		*pg = TAILQ_FIRST(&ttransport->poll_groups);
+-	}
+-
+-	return spdk_sock_group_get_ctx(hint);
+-}
+-
+-static void
+-nvmf_tcp_poll_group_destroy(struct spdk_nvmf_transport_poll_group *group)
+-{
+-	struct spdk_nvmf_tcp_poll_group *tgroup, *next_tgroup;
+-	struct spdk_nvmf_tcp_transport *ttransport;
  
+ 	tgroup = SPDK_CONTAINEROF(group, struct spdk_nvmf_tcp_poll_group, group);
 +	spdk_poller_unregister(&tgroup->accept_poller);
++	TAILQ_FOREACH_SAFE(port, &tgroup->ports, link, tmp) {
++		nvmf_tcp_close_port(port);
++	}
+ 	spdk_sock_group_close(&tgroup->sock_group);
+ 	if (tgroup->control_msg_list) {
+ 		nvmf_tcp_control_msg_list_free(tgroup->control_msg_list);
+@@ -1546,14 +1757,7 @@
+ 
+ 	ttransport = SPDK_CONTAINEROF(tgroup->group.transport, struct spdk_nvmf_tcp_transport, transport);
+ 
+-	next_tgroup = TAILQ_NEXT(tgroup, link);
+ 	TAILQ_REMOVE(&ttransport->poll_groups, tgroup, link);
+-	if (next_tgroup == NULL) {
+-		next_tgroup = TAILQ_FIRST(&ttransport->poll_groups);
+-	}
+-	if (ttransport->next_pg == tgroup) {
+-		ttransport->next_pg = next_tgroup;
+-	}
+ 
  	free(tgroup);
  }
+@@ -3209,6 +3413,7 @@
+ 	tgroup = SPDK_CONTAINEROF(group, struct spdk_nvmf_tcp_poll_group, group);
+ 	tqpair = SPDK_CONTAINEROF(qpair, struct spdk_nvmf_tcp_qpair, qpair);
  
-@@ -3754,7 +3958,7 @@ const struct spdk_nvmf_transport_ops spdk_nvmf_transport_tcp = {
++	assert(tqpair->accept_group == tgroup);
+ 	rc =  nvmf_tcp_qpair_sock_init(tqpair);
+ 	if (rc != 0) {
+ 		SPDK_ERRLOG("Cannot set sock opt for tqpair=%p\n", tqpair);
+@@ -3754,7 +3959,8 @@
  	.dump_opts = nvmf_tcp_dump_opts,
  	.destroy = nvmf_tcp_destroy,
  
 -	.listen = nvmf_tcp_listen,
 +	.listen_async = nvmf_tcp_listen_async,
++	.stop_listen_async = nvmf_tcp_stop_listen_async,
  	.stop_listen = nvmf_tcp_stop_listen,
  
  	.listener_discover = nvmf_tcp_discover,
 diff --git a/lib/nvmf/transport.c b/lib/nvmf/transport.c
-index ea061c787..51c260960 100644
 --- a/lib/nvmf/transport.c
 +++ b/lib/nvmf/transport.c
-@@ -389,36 +389,73 @@ nvmf_transport_find_listener(struct spdk_nvmf_transport *transport,
- 	return NULL;
+@@ -354,11 +354,31 @@
+ 	return TAILQ_NEXT(transport, link);
  }
  
--int
-+
-+struct spdk_nvmf_transport_listen_ctx {
-+	struct spdk_nvmf_transport *transport;
-+	struct spdk_nvmf_listener *listener;
-+	spdk_nvmf_transport_listen_async_done_fn cb_fn;
-+	void *cb_arg;
-+};
-+
 +static void
-+spdk_nvmf_transport_listen_done(void* cb_args, int status)
++nvmf_listener_op_get(struct spdk_nvmf_transport *transport)
 +{
-+	struct spdk_nvmf_transport_listen_ctx *ctx = cb_args;
-+
-+	if (status != 0) {
-+		TAILQ_REMOVE(&ctx->transport->listeners, ctx->listener, link);
-+		free(ctx->listener);
-+	}
-+	ctx->cb_fn(ctx->cb_arg, status);
-+	free(ctx);
++	__atomic_add_fetch(&transport->tgt->listen_ops, 1, __ATOMIC_RELAXED);
++	__atomic_add_fetch(&transport->listen_ops, 1, __ATOMIC_RELAXED);
 +}
 +
-+void
- spdk_nvmf_transport_listen(struct spdk_nvmf_transport *transport,
--			   const struct spdk_nvme_transport_id *trid, struct spdk_nvmf_listen_opts *opts)
-+			   const struct spdk_nvme_transport_id *trid, 
-+			   struct spdk_nvmf_listen_opts *opts, 
-+			   spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg)
++static void
++nvmf_listener_op_put(struct spdk_nvmf_transport *transport)
++{
++	struct spdk_nvmf_tgt *tgt = transport->tgt;
++
++	__atomic_sub_fetch(&transport->listen_ops, 1, __ATOMIC_RELEASE);
++	__atomic_sub_fetch(&tgt->listen_ops, 1, __ATOMIC_RELEASE);
++}
++
+ int
+ spdk_nvmf_transport_destroy(struct spdk_nvmf_transport *transport,
+ 			    spdk_nvmf_transport_destroy_done_cb cb_fn, void *cb_arg)
+ {
+ 	struct spdk_nvmf_listener *listener, *listener_tmp;
++
++	if (__atomic_load_n(&transport->listen_ops, __ATOMIC_ACQUIRE)) {
++		return -EBUSY;
++	}
+ 
+ 	TAILQ_FOREACH_SAFE(listener, &transport->listeners, link, listener_tmp) {
+ 		TAILQ_REMOVE(&transport->listeners, listener, link);
+@@ -395,6 +415,10 @@
  {
  	struct spdk_nvmf_listener *listener;
-+	struct spdk_nvmf_transport_listen_ctx *ctx;
  	int rc;
++
++	if (!transport->ops->listen) {
++		return -ENOTSUP;
++	}
  
  	listener = nvmf_transport_find_listener(transport, trid);
  	if (!listener) {
- 		listener = calloc(1, sizeof(*listener));
- 		if (!listener) {
--			return -ENOMEM;
-+			cb_fn(cb_arg, -ENOMEM);
- 		}
- 
- 		listener->ref = 1;
- 		listener->trid = *trid;
- 		TAILQ_INSERT_TAIL(&transport->listeners, listener, link);
--		pthread_mutex_lock(&transport->mutex);
--		rc = transport->ops->listen(transport, &listener->trid, opts);
--		pthread_mutex_unlock(&transport->mutex);
--		if (rc != 0) {
--			TAILQ_REMOVE(&transport->listeners, listener, link);
--			free(listener);
-+
-+		if (transport->ops->listen_async) {
-+			ctx = calloc(1, sizeof(struct spdk_nvmf_transport_listen_ctx));
-+			ctx->transport = transport;
-+			ctx->listener = listener;
-+			ctx->cb_fn = cb_fn;
-+			ctx->cb_arg = cb_arg;
-+
-+			rc = transport->ops->listen_async(transport, trid, opts, spdk_nvmf_transport_listen_done, ctx);
-+			if (rc < 0)
-+				cb_fn(cb_arg, rc);
-+			return;
-+		} else {
-+			pthread_mutex_lock(&transport->mutex);
-+			rc = transport->ops->listen(transport, &listener->trid, opts);
-+			pthread_mutex_unlock(&transport->mutex);
-+			if (rc != 0) {
-+				TAILQ_REMOVE(&transport->listeners, listener, link);
-+				free(listener);
-+			}
-+			cb_fn(cb_arg, rc);
- 		}
--		return rc;
+@@ -416,22 +440,122 @@
+ 		return rc;
  	}
  
++	if (listener->pending) {
++		return -EBUSY;
++	}
  	++listener->ref;
--
--	return 0;
-+	cb_fn(cb_arg, 0);
+ 
+ 	return 0;
  }
  
- int
-diff --git a/lib/sock/sock.c b/lib/sock/sock.c
-index 26374510a..0761c2d8a 100644
---- a/lib/sock/sock.c
-+++ b/lib/sock/sock.c
-@@ -358,6 +358,8 @@ spdk_sock_listen(const char *ip, int port, const char *impl_name)
- 
- 	opts.opts_size = sizeof(opts);
- 	spdk_sock_get_default_opts(&opts);
+-int
+-spdk_nvmf_transport_stop_listen(struct spdk_nvmf_transport *transport,
+-				const struct spdk_nvme_transport_id *trid)
+-{
++struct nvmf_listener_op {
++	struct spdk_nvmf_transport *transport;
+ 	struct spdk_nvmf_listener *listener;
++	spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn;
++	void *cb_arg;
++	bool stopping;
++};
 +
-+	SPDK_NOTICELOG("try to listen on %s:%d\n", ip, port);
- 	return spdk_sock_listen_ext(ip, port, impl_name, &opts);
++static void
++nvmf_listener_op_done(void *arg, int status)
++{
++	struct nvmf_listener_op *op = arg;
++	struct spdk_nvmf_listener *listener = op->listener;
++	struct spdk_nvmf_transport *transport = op->transport;
++
++	listener->pending = false;
++	if ((!op->stopping && status) || (op->stopping && !status)) {
++		TAILQ_REMOVE(&op->transport->listeners, listener, link);
++		free(listener);
++	} else if (op->stopping) {
++		listener->ref = 1;
++	}
++	if (op->cb_fn) {
++		op->cb_fn(op->cb_arg, status);
++	}
++	nvmf_listener_op_put(transport);
++	free(op);
++}
++
++void
++spdk_nvmf_transport_listen_async(struct spdk_nvmf_transport *transport,
++		const struct spdk_nvme_transport_id *trid, struct spdk_nvmf_listen_opts *opts,
++		spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg)
++{
++	struct spdk_nvmf_listener *listener;
++	struct nvmf_listener_op *op;
++
++	if (!transport->ops->listen_async) {
++		cb_fn(cb_arg, spdk_nvmf_transport_listen(transport, trid, opts));
++		return;
++	}
++	if (!transport->tgt) {
++		cb_fn(cb_arg, -EINVAL);
++		return;
++	}
++	listener = nvmf_transport_find_listener(transport, trid);
++	if (listener) {
++		if (listener->pending) {
++			cb_fn(cb_arg, -EBUSY);
++		} else {
++			listener->ref++;
++			cb_fn(cb_arg, 0);
++		}
++		return;
++	}
++	op = calloc(1, sizeof(*op));
++	listener = calloc(1, sizeof(*listener));
++	if (!op || !listener) {
++		free(op);
++		free(listener);
++		cb_fn(cb_arg, -ENOMEM);
++		return;
++	}
++	listener->trid = *trid;
++	listener->ref = 1;
++	listener->pending = true;
++	TAILQ_INSERT_TAIL(&transport->listeners, listener, link);
++	op->transport = transport;
++	op->listener = listener;
++	op->cb_fn = cb_fn;
++	op->cb_arg = cb_arg;
++	nvmf_listener_op_get(transport);
++	transport->ops->listen_async(transport, &listener->trid, opts, nvmf_listener_op_done, op);
++}
++
++/* The synchronous entry point still initiates stop. Async users wait for the
++ * final owner to close its socket before releasing the listener record. */
++static int
++nvmf_transport_stop_listener(struct spdk_nvmf_transport *transport,
++		const struct spdk_nvme_transport_id *trid,
++		spdk_nvmf_tgt_subsystem_listen_done_fn cb_fn, void *cb_arg)
++{
++	struct spdk_nvmf_listener *listener;
++	struct nvmf_listener_op *op;
+ 
+ 	listener = nvmf_transport_find_listener(transport, trid);
+ 	if (!listener) {
+ 		return -ENOENT;
+ 	}
+-
++	if (listener->pending) {
++		return -EBUSY;
++	}
++	if (listener->ref == 1 && transport->ops->stop_listen_async) {
++		op = calloc(1, sizeof(*op));
++		if (!op) {
++			return -ENOMEM;
++		}
++		listener->pending = true;
++		listener->ref = 0;
++		op->transport = transport;
++		op->listener = listener;
++		op->cb_fn = cb_fn;
++		op->cb_arg = cb_arg;
++		op->stopping = true;
++		nvmf_listener_op_get(transport);
++		transport->ops->stop_listen_async(transport, &listener->trid, nvmf_listener_op_done, op);
++		return 0;
++	}
+ 	if (--listener->ref == 0) {
+ 		TAILQ_REMOVE(&transport->listeners, listener, link);
+ 		pthread_mutex_lock(&transport->mutex);
+@@ -439,8 +563,17 @@
+ 		pthread_mutex_unlock(&transport->mutex);
+ 		free(listener);
+ 	}
+-
++	if (cb_fn) {
++		cb_fn(cb_arg, 0);
++	}
+ 	return 0;
++}
++
++int
++spdk_nvmf_transport_stop_listen(struct spdk_nvmf_transport *transport,
++				const struct spdk_nvme_transport_id *trid)
++{
++	return nvmf_transport_stop_listener(transport, trid, NULL, NULL);
  }
+ 
+ struct nvmf_stop_listen_ctx {
+@@ -452,25 +585,31 @@
+ };
+ 
+ static void
++nvmf_stop_listen_done(void *arg, int status)
++{
++	struct nvmf_stop_listen_ctx *ctx = arg;
++	struct spdk_nvmf_transport *transport = ctx->transport;
++
++	if (ctx->cb_fn) {
++		ctx->cb_fn(ctx->cb_arg, status);
++	}
++	nvmf_listener_op_put(transport);
++	free(ctx);
++}
++
++static void
+ nvmf_stop_listen_fini(struct spdk_io_channel_iter *i, int status)
+ {
+-	struct nvmf_stop_listen_ctx *ctx;
+-	struct spdk_nvmf_transport *transport;
++	struct nvmf_stop_listen_ctx *ctx = spdk_io_channel_iter_get_ctx(i);
+ 	int rc = status;
+ 
+-	ctx = spdk_io_channel_iter_get_ctx(i);
+-	transport = ctx->transport;
+-	assert(transport != NULL);
+-
+-	rc = spdk_nvmf_transport_stop_listen(transport, &ctx->trid);
++	if (!rc) {
++		rc = nvmf_transport_stop_listener(ctx->transport, &ctx->trid,
++						  nvmf_stop_listen_done, ctx);
++	}
+ 	if (rc) {
+-		SPDK_ERRLOG("Failed to stop listening on address '%s'\n", ctx->trid.traddr);
+-	}
+-
+-	if (ctx->cb_fn) {
+-		ctx->cb_fn(ctx->cb_arg, rc);
+-	}
+-	free(ctx);
++		nvmf_stop_listen_done(ctx, rc);
++	}
+ }
+ 
+ static void nvmf_stop_listen_disconnect_qpairs(struct spdk_io_channel_iter *i);
+@@ -544,6 +683,7 @@
+ 	ctx->cb_fn = cb_fn;
+ 	ctx->cb_arg = cb_arg;
+ 
++	nvmf_listener_op_get(transport);
+ 	spdk_for_each_channel(transport->tgt, nvmf_stop_listen_disconnect_qpairs, ctx,
+ 			      nvmf_stop_listen_fini);
  
 diff --git a/module/sock/posix/posix.c b/module/sock/posix/posix.c
-index 5aa8ffbc3..204098fcf 100644
 --- a/module/sock/posix/posix.c
 +++ b/module/sock/posix/posix.c
-@@ -477,6 +477,12 @@ posix_fd_create(struct addrinfo *res, struct spdk_sock_opts *opts,
+@@ -475,6 +475,11 @@
+ 	if (rc != 0) {
+ 		close(fd);
  		/* error */
- 		return -1;
- 	}
++		return -1;
++	}
 +	rc = setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &val, sizeof val);
 +	if (rc != 0) {
 +		close(fd);
-+		/* error */
-+		return -1;
-+	}
+ 		return -1;
+ 	}
  	rc = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &val, sizeof val);
- 	if (rc != 0) {
- 		close(fd);
--- 
-2.34.1
-

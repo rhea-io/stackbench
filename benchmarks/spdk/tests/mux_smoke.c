@@ -78,12 +78,107 @@ static void unsupported_options(void) {
     CHECK(!opts.tls_version && !opts.enable_ktls && !opts.enable_zerocopy_send_client);
 }
 
+struct acceptor {
+    struct spdk_sock_group *group;
+    struct spdk_sock *accepted;
+    unsigned callbacks;
+};
+
+static void accept_readable(void *arg, struct spdk_sock_group *group,
+                            struct spdk_sock *sock) {
+    struct acceptor *acceptor = arg;
+    CHECK(group == acceptor->group);
+    CHECK(acceptor->accepted == NULL);
+    acceptor->callbacks++;
+    acceptor->accepted = spdk_sock_accept(sock);
+    CHECK(acceptor->accepted != NULL);
+    CHECK(spdk_sock_accept(sock) == NULL); /* Drain and clear cached readiness. */
+    CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
+static struct spdk_sock *connect_listener(struct spdk_sock *listener) {
+    char addr[64];
+    uint16_t port;
+    CHECK(spdk_sock_getaddr(listener, addr, sizeof(addr), &port, NULL, 0, NULL) == 0);
+    struct spdk_sock *client = spdk_sock_connect(addr, port, "utcp");
+    CHECK(client != NULL);
+    return client;
+}
+
+static void shared_poller(void) {
+    struct spdk_sock *idle = spdk_sock_listen("127.0.0.1", 0, "utcp");
+    struct spdk_sock *listeners[2], *clients[2];
+    struct spdk_sock_group *groups[2];
+    struct acceptor acceptors[2] = {0};
+    CHECK(idle != NULL);
+    for (int i = 0; i < 2; i++) {
+        groups[i] = spdk_sock_group_create(NULL);
+        listeners[i] = spdk_sock_listen("127.0.0.1", 0, "utcp");
+        CHECK(groups[i] != NULL && listeners[i] != NULL);
+        acceptors[i].group = groups[i];
+        CHECK(spdk_sock_group_add_sock(groups[i], listeners[i], accept_readable,
+                                       &acceptors[i]) == 0);
+    }
+    CHECK(groups[0] != groups[1]);
+    for (unsigned round = 1; round <= 2; round++) {
+        for (int i = 0; i < 2; i++) clients[i] = connect_listener(listeners[i]);
+        /* Accept on an unrelated listener must cache, not discard, both groups. */
+        CHECK(spdk_sock_accept(idle) == NULL);
+        CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+        for (int i = 0; i < 2; i++) {
+            for (int n = 0; n < 2000 && acceptors[i].accepted == NULL; n++) {
+                CHECK(spdk_sock_group_poll(groups[i]) >= 0);
+                usleep(1000);
+            }
+            CHECK(acceptors[i].accepted != NULL);
+            CHECK(acceptors[i].callbacks == round);
+            if (i == 0) CHECK(acceptors[1].callbacks == round - 1);
+            /* A drained listener must not keep firing without another connect. */
+            for (int n = 0; n < 8; n++) CHECK(spdk_sock_group_poll(groups[i]) == 0);
+        }
+        struct receiver receivers[2] = {0};
+        for (int i = 0; i < 2; i++) {
+            CHECK(spdk_sock_group_add_sock(groups[i], acceptors[i].accepted,
+                                           readable, &receivers[i]) == 0);
+            struct iovec iov = {.iov_base = "mux!", .iov_len = 4};
+            CHECK(spdk_sock_writev(clients[i], &iov, 1) == 4);
+        }
+        CHECK(spdk_sock_accept(idle) == NULL);
+        CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+        for (int i = 0; i < 2; i++) {
+            for (int n = 0; n < 2000 && receivers[i].received < 4; n++) {
+                CHECK(spdk_sock_group_poll(groups[i]) >= 0);
+                usleep(1000);
+            }
+            CHECK(receivers[i].received == 4);
+            if (i == 0) CHECK(receivers[1].received == 0);
+            CHECK(spdk_sock_group_remove_sock(groups[i], acceptors[i].accepted) == 0);
+            CHECK(spdk_sock_close(&acceptors[i].accepted) == 0);
+            CHECK(spdk_sock_close(&clients[i]) == 0);
+        }
+    }
+    CHECK(spdk_sock_close(&idle) == 0);
+    CHECK(spdk_sock_group_remove_sock(groups[0], listeners[0]) == 0);
+    CHECK(spdk_sock_close(&listeners[0]) == 0); /* Listener before group. */
+    CHECK(spdk_sock_group_close(&groups[0]) == 0);
+    CHECK(spdk_sock_group_remove_sock(groups[1], listeners[1]) == 0);
+    CHECK(spdk_sock_group_close(&groups[1]) == 0); /* Group before listener. */
+    clients[1] = connect_listener(listeners[1]);
+    struct spdk_sock *server = spdk_sock_accept(listeners[1]);
+    CHECK(server != NULL); /* Last listener still owns a working epoll. */
+    CHECK(spdk_sock_close(&server) == 0);
+    CHECK(spdk_sock_close(&clients[1]) == 0);
+    CHECK(spdk_sock_close(&listeners[1]) == 0);
+}
+
 int main(void) {
     struct mux_initializer init = {.program = "spdk-mux-smoke", .argc = 0, .argv = NULL};
     CHECK(mux_init(&init) >= 0);
     CHECK(spdk_sock_set_default_impl("utcp") == 0);
     CHECK(strcmp(spdk_sock_get_default_impl(), "utcp") == 0);
     unsupported_options();
+    shared_poller();
+    shared_poller(); /* A clean final close allows a fresh owner-local epoll. */
     struct spdk_sock *listener = spdk_sock_listen("127.0.0.1", 0, NULL);
     CHECK(listener != NULL);
     CHECK(strcmp(spdk_sock_get_impl_name(listener), "utcp") == 0);

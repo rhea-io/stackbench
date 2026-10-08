@@ -1,0 +1,18 @@
+--- a/lib/env_dpdk/threads.c
++++ b/lib/env_dpdk/threads.c
+@@ -13,7 +13,14 @@
+ uint32_t
+ spdk_env_get_core_count(void)
+ {
+-	return rte_lcore_count();
++	uint32_t core, count = 0;
++
++	/* Registered non-EAL helper threads are not SPDK reactor cores.
++	 * Match the enabled-core iteration used by the rest of this API. */
++	RTE_LCORE_FOREACH(core) {
++		count++;
++	}
++	return count;
+ }
+ 
+ uint32_t

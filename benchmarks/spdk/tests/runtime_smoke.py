@@ -22,11 +22,14 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def rpc(path, method):
+def rpc(path, method, params=None, expect_error=False):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(5)
         sock.connect(str(path))
-        sock.sendall(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method}).encode() + b"\n")
+        request = {"jsonrpc": "2.0", "id": 1, "method": method}
+        if params is not None:
+            request["params"] = params
+        sock.sendall(json.dumps(request).encode() + b"\n")
         data = b""
         while True:
             chunk = sock.recv(65536)
@@ -37,8 +40,38 @@ def rpc(path, method):
                 break
             except json.JSONDecodeError:
                 continue
-        require("error" not in response, str(response))
-        return response["result"]
+        if expect_error is None:
+            return response  # Concurrent requests can legitimately win or lose admission.
+        require(("error" in response) == expect_error, str(response))
+        return response["error" if expect_error else "result"]
+
+
+def concurrent_deletes(path, nqn, count=8):
+    # Pipeline real requests in one write: dispatch them before an asynchronous
+    # deletion completes, rather than depending on Python thread scheduling.
+    requests = [{"jsonrpc": "2.0", "id": i, "method": "nvmf_delete_subsystem",
+                 "params": {"nqn": nqn}} for i in range(count)]
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(5)
+        sock.connect(str(path))
+        sock.sendall(b"".join(json.dumps(request).encode() + b"\n" for request in requests))
+        replies, data = [], ""
+        decoder = json.JSONDecoder()
+        while len(replies) < count:
+            chunk = sock.recv(65536)
+            require(chunk, "RPC connection closed during duplicate deletes")
+            data += chunk.decode()
+            while data.strip():
+                data = data.lstrip()
+                try:
+                    reply, end = decoder.raw_decode(data)
+                except json.JSONDecodeError:
+                    break
+                replies.append(reply)
+                data = data[end:]
+        require(sorted(reply["id"] for reply in replies) == list(range(count)),
+                f"unexpected duplicate-delete response IDs: {replies}")
+        return replies
 
 
 def main():
@@ -110,7 +143,7 @@ def main():
             (tmp / "config.json").write_text(json.dumps(config))
             target_program = str(helpers / "spdk_external_eal") if args.external_eal else "nvmf_tgt_userspace"
             target, log = launch("target", [target_program, "--no-pci", "--mem-size", str(max(256, 128 + 64 * args.cores)),
-                "--lcores", lcores, "--env-context=--no-huge --legacy-mem", "--num-trace-entries", "0",
+                "--lcores", lcores, "--env-context=--no-huge --legacy-mem", "--iova-mode", "va", "--num-trace-entries", "0",
                 "--disable-cpumask-locks", "--rpc-socket", str(tmp / "rpc.sock"), "--config", str(tmp / "config.json")])
             deadline = time.monotonic() + 20
             while True:
@@ -123,8 +156,70 @@ def main():
             ready("target")
             require(rpc(tmp / "rpc.sock", "nvmf_get_subsystems"), "target has no NVMe subsystems")
             if not args.startup_only:
+                address = {"trtype": "TCP", "adrfam": "IPv4", "traddr": "127.0.0.1",
+                           "trsvcid": str(port)}
+                listener = {"nqn": nqn, "listen_address": address}
+                # Completion must mean every owner has closed: immediately
+                # rebind the same address, then exercise it with real NVMe I/O.
+                rpc(tmp / "rpc.sock", "nvmf_subsystem_remove_listener", listener)
+                rpc(tmp / "rpc.sock", "nvmf_subsystem_add_listener", listener)
+                # A failed bind must not leave a transport listener/ref behind.
+                with socket.socket() as blocker:
+                    blocker.bind(("127.0.0.1", 0))
+                    blocker.listen(1)
+                    retry = {"nqn": nqn, "listen_address": dict(
+                        address, trsvcid=str(blocker.getsockname()[1]))}
+                    rpc(tmp / "rpc.sock", "nvmf_subsystem_add_listener", retry, expect_error=True)
+                rpc(tmp / "rpc.sock", "nvmf_subsystem_add_listener", retry)
+                with socket.create_connection(
+                        ("127.0.0.1", int(retry["listen_address"]["trsvcid"])), timeout=5):
+                    pass  # A stale refcount without a real listener must fail here.
+                rpc(tmp / "rpc.sock", "nvmf_subsystem_remove_listener", retry)
+                # Removing one association must not close a shared listener.
+                shared_nqn = nqn + "-shared"
+                rpc(tmp / "rpc.sock", "nvmf_create_subsystem",
+                    {"nqn": shared_nqn, "serial_number": "LISTENERREF", "allow_any_host": True})
+                shared = {"nqn": shared_nqn, "listen_address": address}
+                rpc(tmp / "rpc.sock", "nvmf_subsystem_add_listener", shared)
+                rpc(tmp / "rpc.sock", "nvmf_delete_subsystem", {"nqn": shared_nqn})
+                with socket.create_connection(("127.0.0.1", port), timeout=5):
+                    pass  # Deleting a shared association must retain the listener.
+                # Delete WITH listeners attached: success must await every reference
+                # release/owner close. No sleep or retry may hide an early response.
+                rpc(tmp / "rpc.sock", "nvmf_subsystem_add_listener", retry)
+                rpc(tmp / "rpc.sock", "nvmf_delete_subsystem", {"nqn": nqn})
+                rpc(tmp / "rpc.sock", "nvmf_create_subsystem",
+                    {"nqn": nqn, "serial_number": "STACKBENCHSMOKE", "allow_any_host": True})
+                rpc(tmp / "rpc.sock", "nvmf_subsystem_add_listener", listener)
+                rpc(tmp / "rpc.sock", "nvmf_subsystem_add_listener", retry)
+                rpc(tmp / "rpc.sock", "nvmf_subsystem_remove_listener", retry)
+                rpc(tmp / "rpc.sock", "nvmf_subsystem_add_ns",
+                    {"nqn": nqn, "namespace": {"bdev_name": "Malloc0"}})
+                # Overlap real RPC requests with asynchronous deletion. Wait for
+                # all replies before reusing the NQN, keeping the survivor live.
+                admission_rejections = 0
+                for _ in range(8):
+                    rpc(tmp / "rpc.sock", "nvmf_create_subsystem",
+                        {"nqn": shared_nqn, "serial_number": "DELETE RACE", "allow_any_host": True})
+                    rpc(tmp / "rpc.sock", "nvmf_subsystem_add_listener", shared)
+                    replies = concurrent_deletes(tmp / "rpc.sock", shared_nqn)
+                    require(sum(reply.get("result") is True for reply in replies) == 1,
+                            f"duplicate deletion succeeded or no deletion completed: {replies}")
+                    require(sum("error" in reply for reply in replies) == 7,
+                            f"missing duplicate-delete errors: {replies}")
+                    admission_rejections += sum(
+                        reply.get("error", {}).get("message") == "Subsystem deletion already in progress"
+                        for reply in replies)
+                    with socket.create_connection(("127.0.0.1", port), timeout=5):
+                        pass  # Duplicate deletion must not consume the survivor's ref.
+                require(admission_rejections > 0,
+                        "duplicate-delete requests never overlapped deletion admission")
+                # The surviving subsystem is NOT recreated: real NVMe I/O below
+                # must still work through its original shared listener reference.
+                print("NVMe/TCP listener add/remove, failed-bind rollback, shared refcount, "
+                      "delete/recreate/rebind and concurrent duplicate-delete: PASS")
                 rejected, rejected_log = launch("unsupported-zcopy", ["spdk_nvmf_perf", "--no-pci",
-                    "--env-context=--no-huge --legacy-mem", "--lcores", lcores,
+                    "--env-context=--no-huge --legacy-mem", "--iova-mode", "va", "--lcores", lcores,
                     "-s", "128", "-q", "4", "-o", "4096", "-w", "read", "-t", "1",
                     "-S", "utcp", "--enable-zcopy", "utcp", "-r",
                     f"trtype:TCP adrfam:IPv4 traddr:127.0.0.1 trsvcid:{port} subnqn:{nqn}"],
@@ -135,7 +230,7 @@ def main():
                         "zero-copy did not fail at the capability check")
                 for pattern in ("write", "read"):
                     client, _ = launch(pattern, ["spdk_nvmf_perf", "--no-pci",
-                        "--env-context=--no-huge --legacy-mem", "--lcores", lcores,
+                        "--env-context=--no-huge --legacy-mem", "--iova-mode", "va", "--lcores", lcores,
                         "-s", "128", "-q", "4", "-o", "4096", "-w", pattern,
                         "-t", "1", "-a", "1" if pattern == "read" else "0", "-S", "utcp", "-r",
                         f"trtype:TCP adrfam:IPv4 traddr:127.0.0.1 trsvcid:{port} subnqn:{nqn}"])
@@ -147,12 +242,17 @@ def main():
                         manager.wait_for_end_of_worker(pattern, timeout=5)
                         require(manager.connected_workers.get(pattern) == ServiceState.DONE,
                                 f"evalsync measurement/DONE missing: {pattern}")
-                integrity, _ = launch("integrity", [str(helpers / "spdk_nvme_integrity"),
-                                                   lcores, str(port)], coordinated=False)
-                require(integrity.wait(timeout=20) == 0, "NVMe payload integrity failed")
-                groups = rpc(tmp / "rpc.sock", "nvmf_get_stats")["poll_groups"]
+                # Reuseport hashes connections, not client core IDs. Exercise
+                # new real sessions until every owner has I/O, with a hard bound.
+                for attempt in range(8 * args.cores):
+                    integrity, _ = launch(f"integrity-{attempt}",
+                        [str(helpers / "spdk_nvme_integrity"), lcores, str(port)], coordinated=False)
+                    require(integrity.wait(timeout=20) == 0, "NVMe payload integrity failed")
+                    groups = rpc(tmp / "rpc.sock", "nvmf_get_stats")["poll_groups"]
+                    active = [g for g in groups if g["io_qpairs"] > 0 and g["completed_nvme_io"] > 0]
+                    if len(active) >= args.cores:
+                        break
                 (tmp / "poll-groups.json").write_text(json.dumps(groups, indent=2))
-                active = [g for g in groups if g["io_qpairs"] > 0 and g["completed_nvme_io"] > 0]
                 require(len(active) >= args.cores, f"traffic did not reach every reactor: {groups}")
                 print(f"NVMe/TCP ownership: {len(active)} reactor poll groups completed I/O")
                 stats = rpc(tmp / "rpc.sock", "bdev_get_iostat")

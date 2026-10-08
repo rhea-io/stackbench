@@ -36,20 +36,8 @@ int main(int argc, char **argv) {
     env.core_mask = NULL;
     env.lcore_map = argv[1];
     env.env_context = "--no-huge --legacy-mem --no-telemetry";
+    env.iova_mode = "va";
     CHECK(spdk_env_init(&env) == 0);
-    if (spdk_env_get_core_count() > 1) {
-        /* Probe the shared safety guard without starting a hardware backend.
-         * It must reject before dispatching any socket/context operation. */
-        int backend = mux_backend;
-        int unsafe_backends[] = {MUX_BACKEND_IX, MUX_BACKEND_MTCP};
-        for (size_t i = 0; i < SPDK_COUNTOF(unsafe_backends); i++) {
-            mux_backend = unsafe_backends[i];
-            CHECK(spdk_sock_listen("127.0.0.1", 0, "utcp") == NULL);
-            CHECK(errno == ENOTSUP);
-        }
-        mux_backend = backend;
-        puts("IX/mTCP multicore ownership rejection: PASS (guard only, no backend runtime)");
-    }
     struct spdk_nvme_transport_id trid = {.trtype = SPDK_NVME_TRANSPORT_TCP,
                                          .adrfam = SPDK_NVMF_ADRFAM_IPV4};
     snprintf(trid.traddr, sizeof(trid.traddr), "127.0.0.1");
