@@ -13,6 +13,9 @@
 #include <socket_mux.h>
 #endif
 #include <evalsync.h>
+#ifdef SPDK_WORKER_EXECUTION
+#include "worker_execution.h"
+#endif
 
 static void nvmf_usage(void) {}
 
@@ -93,6 +96,14 @@ int main(int argc, char **argv) {
     }
     /* The mux may own EAL (IX/TAS); Linux/Lyco normally leave it to SPDK. */
     opts.external_dpdk_init = rte_lcore_count() != 0;
+#endif
+
+#ifdef SPDK_WORKER_EXECUTION
+    if (spdk_mux_worker_register(&opts) != 0) {
+        mux_fini();
+        evalsync_fini();
+        return 1;
+    }
 #endif
 
     /* Blocks until the application is exiting */

@@ -119,6 +119,7 @@
               ix = spdk.ix;
               mtcp = spdk.mtcp;
               tas = spdk.tas;
+              caladan = spdk.caladan;
               lyco = spdk.lyco;
               make = spdk.makeSpdk;
             };

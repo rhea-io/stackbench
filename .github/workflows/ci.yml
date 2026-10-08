@@ -33,6 +33,7 @@ jobs:
           - benchmarks.spdk.ix
           - benchmarks.spdk.mtcp
           - benchmarks.spdk.tas
+          - benchmarks.spdk.caladan
           - benchmarks.spdk.lyco
           - deps.dpdk
           - stacks.ix.default

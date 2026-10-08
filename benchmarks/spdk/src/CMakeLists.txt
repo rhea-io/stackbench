@@ -42,6 +42,13 @@ target_link_options(nvmf_tgt_userspace PUBLIC
 
 )
 
+if(SPDK_WORKER_EXECUTION)
+    target_sources(nvmf_tgt_userspace PRIVATE worker_execution.c)
+    target_compile_definitions(nvmf_tgt_userspace PRIVATE SPDK_WORKER_EXECUTION)
+    target_compile_definitions(sock_userspace_tcp PRIVATE SPDK_WORKER_EXECUTION)
+    socket_mux_configure_workers_errno(nvmf_tgt_userspace sock_userspace_tcp)
+endif()
+
 install(TARGETS nvmf_tgt_userspace)
 
 add_executable(spdk_nvmf_perf

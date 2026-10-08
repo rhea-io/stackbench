@@ -4,6 +4,7 @@ project(spdk-userspace-nvmf-target LANGUAGES C)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(PROFILING "Enable profiling" OFF)
+option(SPDK_WORKER_EXECUTION "Enable optional socket-mux reactor execution" OFF)
 set(SANITIZER "" CACHE STRING "Sanitizer")
 if(SANITIZER)
     add_compile_options(-fsanitize=${SANITIZER} -fno-omit-frame-pointer)
