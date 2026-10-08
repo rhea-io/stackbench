@@ -1,4 +1,4 @@
-{ pkgs, libs, evalsync, socket-mux }:
+{ pkgs, libs, evalsync, socket-mux, libevent-mux }:
 
 let
   makeMemcached =
@@ -11,25 +11,9 @@ let
     let
       socketMuxPkg = socket-mux.makeSocketMux { inherit backend build_type profiling local_dev; };
       selectedStdenv = libs.selectStdenv { inherit profiling build_type; compiler = "gcc"; sanitizer = if sanitizer == null then "" else sanitizer; };
-      muxEvent = (pkgs.libevent.override { sslSupport = false; static = true; }).overrideAttrs (old: {
-        nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
-        buildInputs = (old.buildInputs or [ ]) ++ [ socketMuxPkg ];
-        patches = (old.patches or [ ]) ++ [ ./libevent-mux.patch ];
-        postPatch = (old.postPatch or "") + ''
-          cat ${./cmake/libevent-mux.cmake} >> CMakeLists.txt
-        '';
-        postFixup = (old.postFixup or "") + ''
-          substituteInPlace "$dev/lib/pkgconfig/"*.pc \
-            --replace-fail "includedir=$out/include" "includedir=$dev/include"
-        '';
-        cmakeFlags = [
-          "-DEVENT__LIBRARY_TYPE=STATIC"
-          "-DEVENT__DISABLE_OPENSSL=ON"
-          "-DEVENT__DISABLE_TESTS=ON"
-          "-DEVENT__DISABLE_SAMPLES=ON"
-          "-DEVENT__DISABLE_BENCHMARK=ON"
-        ];
-      });
+      muxEvent = libevent-mux.makeLibeventMux {
+        inherit backend profiling build_type local_dev socketMuxPkg;
+      };
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       sanitizerArgs = if sanitizer != null then "-DUSE_SANITIZER=${sanitizer}" else "";
       inlineDebugInfo = backend == "ix" || pkgs.lib.strings.toLower build_type == "debug" || profiling;

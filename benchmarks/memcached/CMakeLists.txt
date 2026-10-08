@@ -15,8 +15,7 @@ endif()
 set(USE_SANITIZER "" CACHE STRING "Sanitizer: address, thread, undefined, memory, or empty for off")
 option(PROFILING "Enable profiling-friendly compile flags" OFF)
 
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(LIBEVENT REQUIRED IMPORTED_TARGET libevent)
+find_package(LibeventMux CONFIG REQUIRED)
 
 find_package(Threads REQUIRED)
 find_package(evalsync CONFIG REQUIRED)
@@ -113,7 +112,7 @@ target_include_directories(memcached_objects PRIVATE
   ${CMAKE_CURRENT_BINARY_DIR}
 )
 target_link_libraries(memcached_objects PUBLIC
-  PkgConfig::LIBEVENT
+  LibeventMux::event
   Threads::Threads
   evalsync
   m

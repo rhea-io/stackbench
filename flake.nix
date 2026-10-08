@@ -44,12 +44,13 @@
 
         # Socket multiplexer (depends on stacks)
         socket-mux = import ./frameworks/socket-mux { inherit pkgs libs ix mtcp tas caladan; };
+        libevent-mux = import ./frameworks/libevent-mux { inherit pkgs socket-mux; };
 
         # Benchmarks
         masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux; };
         h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux; };
         spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux; };
-        memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync socket-mux; };
+        memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync socket-mux libevent-mux; };
 
       in
       {
@@ -76,6 +77,15 @@
 
           frameworks = {
             evalsync = evalsync.combined;
+            libevent-mux = {
+              default = libevent-mux.default;
+              linux = libevent-mux.linux;
+              ix = libevent-mux.ix;
+              mtcp = libevent-mux.mtcp;
+              tas = libevent-mux.tas;
+              caladan = libevent-mux.caladan;
+              make = libevent-mux.makeLibeventMux;
+            };
             socket-mux = {
               default = socket-mux.default;
               ix = socket-mux.ix;
@@ -151,7 +161,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas caladan socket-mux masstree h2o spdk memcached;
+          inherit evalsync libs ix mtcp tas caladan socket-mux libevent-mux masstree h2o spdk memcached;
         };
 
         devShells.default = pkgs.mkShell {
