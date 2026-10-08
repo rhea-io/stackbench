@@ -270,7 +270,6 @@ void tcp_rx_conn(struct trans_entry *e, struct mbuf *m)
 	/* should we wake a thread */
 	if (!list_empty(&c->rxq) || (tcphdr->flags & TCP_PUSH) > 0) {
 		rx_th = waitq_signal(&c->rx_wq, &c->lock);
-		poll_set(&c->poll_src, POLLIN);
 	}
 
 	/* handle delayed acks */
@@ -285,6 +284,8 @@ void tcp_rx_conn(struct trans_entry *e, struct mbuf *m)
 	}
 
 	list_add_tail(&c->rxq, &m->link);
+	/* Read readiness follows buffered bytes, not blocking-reader batching. */
+	poll_set(&c->poll_src, POLLIN);
 	tcp_debug_ingress_pkt(c, m);
 	spin_unlock_np(&c->lock);
 
@@ -564,8 +565,9 @@ __tcp_rx_conn(tcpconn_t *c, struct mbuf *m, uint32_t ack, uint32_t snd_nxt,
 			assert(!list_empty(&c->rxq));
 			assert(do_drop == false);
 			rx_th = waitq_signal(&c->rx_wq, &c->lock);
-			poll_set(&c->poll_src, POLLIN);
 		}
+		if (!list_empty(&c->rxq))
+			poll_set(&c->poll_src, POLLIN);
 		if (++c->acks_delayed_cnt >= 2) {
 			do_ack = true;
 		} else if (!c->ack_delayed) {
