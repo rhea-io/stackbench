@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netinet/tcp.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -27,7 +28,7 @@ struct worker_context;
 struct handle {
     int fd;
     struct worker_context *owner;
-    bool epoll, reuseport;
+    bool epoll, reuseport, abort_on_close;
     tcpconn_t *c;
     tcpqueue_t *q;
     bind_token_t *token;
@@ -337,9 +338,12 @@ int mux_close(int fd)
     struct handle *h = lookup(fd);
     if (!h) return -1;
     callbacks(h, false);
-    /* Native close may park: never disable preemption around it. Removing
-     * callbacks synchronizes with any callback still holding the TCP lock. */
-    if (h->c) tcp_close(h->c);
+    /* Native abort/close may park: never disable preemption around them.
+     * Callback removal joins callbacks before abort; keep the handle alive. */
+    if (h->c) {
+        if (h->abort_on_close) tcp_abort(h->c);
+        tcp_close(h->c);
+    }
     if (h->q) tcp_qclose(h->q);
     if (h->token) tcp_release_port(h->token);
     for (struct handle *e = context()->handles; e; e = e->next) {
@@ -431,6 +435,7 @@ int mux_accept(int fd, struct sockaddr *addr, socklen_t *len)
     if (!c) return -1;
     int ret = tcp_accept(h->q, &c->c);
     if (ret) { c->c = NULL; mux_close(c->fd); return result(ret); }
+    c->abort_on_close = h->abort_on_close;
     tcp_set_nonblocking(c->c, true);
     callbacks(c, true);
     if (addr) address_out(tcp_remote_addr(c->c), addr, len);
@@ -482,17 +487,27 @@ int mux_getsockopt(int fd, int level, int option, void *value, socklen_t *len)
 {
     struct handle *h = socket_handle(fd);
     if (!h) return -1;
-    if (level != SOL_SOCKET) return fail(ENOPROTOOPT);
+    if (level != SOL_SOCKET && !(level == IPPROTO_TCP && option == TCP_NODELAY))
+        return fail(ENOPROTOOPT);
     if (!value || !len) return fail(EFAULT);
+    if (level == SOL_SOCKET && option == SO_LINGER) {
+        if (*len < sizeof(struct linger)) return fail(EINVAL);
+        struct linger v = {.l_onoff = h->abort_on_close, .l_linger = 0};
+        memcpy(value, &v, sizeof(v));
+        *len = sizeof(v);
+        return 0;
+    }
     if (*len < sizeof(int)) return fail(EINVAL);
     int v;
-    switch (option) {
+    if (level == IPPROTO_TCP) v = 1;
+    else switch (option) {
     case SO_ERROR: v = h->c ? -tcp_get_status(h->c) : 0; break;
     case SO_TYPE: v = SOCK_STREAM; break;
     case SO_DOMAIN: v = AF_INET; break;
     case SO_PROTOCOL: v = IPPROTO_TCP; break;
     case SO_ACCEPTCONN: v = !!h->q; break;
     case SO_REUSEPORT: v = h->reuseport; break;
+    case SO_RCVLOWAT: v = 1; break;
     default: return fail(ENOPROTOOPT);
     }
     memcpy(value, &v, sizeof(v));
@@ -503,12 +518,25 @@ int mux_setsockopt(int fd, int level, int option, const void *value, socklen_t l
 {
     struct handle *h = socket_handle(fd);
     if (!h) return -1;
-    if (level != SOL_SOCKET || option != SO_REUSEPORT) return fail(ENOPROTOOPT);
+    if (!(level == SOL_SOCKET && (option == SO_REUSEPORT || option == SO_LINGER ||
+                                 option == SO_RCVLOWAT)) &&
+        !(level == IPPROTO_TCP && option == TCP_NODELAY)) return fail(ENOPROTOOPT);
     if (!value) return fail(EFAULT);
+    if (level == SOL_SOCKET && option == SO_LINGER) {
+        if (len != sizeof(struct linger)) return fail(EINVAL);
+        struct linger v;
+        memcpy(&v, value, sizeof(v));
+        if (v.l_onoff && v.l_linger != 0) return fail(EOPNOTSUPP);
+        h->abort_on_close = !!v.l_onoff;
+        return 0;
+    }
     if (len != sizeof(int)) return fail(EINVAL);
-    if (h->token || h->c || h->q) return fail(EOPNOTSUPP);
     int v;
     memcpy(&v, value, sizeof(v));
+    /* Native writev2 flushes tx_pending before write_finish, without Nagle. */
+    if (level == IPPROTO_TCP || option == SO_RCVLOWAT)
+        return v == 1 ? 0 : fail(EOPNOTSUPP);
+    if (h->token || h->c || h->q) return fail(EOPNOTSUPP);
     h->reuseport = !!v;
     return 0;
 }

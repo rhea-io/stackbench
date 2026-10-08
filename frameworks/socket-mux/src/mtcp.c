@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <limits.h>
+#include <netinet/tcp.h>
 
 #include <mtcp_api.h>
 #include <mtcp_epoll.h>
@@ -196,15 +197,21 @@ int mux_getsockopt(int sockfd, int level, int optname, void *optval, socklen_t *
 
 int mux_setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen) {
     if (!optval) { errno = EFAULT; return -1; }
-    if (level == SOL_SOCKET && optname == SO_REUSEPORT) {
+    if ((level == SOL_SOCKET && (optname == SO_REUSEPORT ||
+            optname == SO_REUSEADDR || optname == SO_RCVLOWAT)) ||
+        (level == IPPROTO_TCP && optname == TCP_NODELAY)) {
         if (optlen < sizeof(int)) { errno = EINVAL; return -1; }
-        int enabled;
-        memcpy(&enabled, optval, sizeof(enabled));
-        /* mTCP's listener hash is per-context: the same address/port can be
-         * bound on distinct owners, never twice in one context. Sharing is
-         * intrinsic, so disabling it cannot promise exclusive ownership. */
-        if (!enabled) { errno = ENOTSUP; return -1; }
-        return 0;
+        int value;
+        memcpy(&value, optval, sizeof(value));
+        /* mTCP has per-context listener sharing, sends without Nagle, and
+         * signals read readiness for any buffered byte. Accept only these
+         * intrinsic settings, not unsupported attempts to change them. */
+        if (!value || (optname == SO_RCVLOWAT && level == SOL_SOCKET && value != 1)) {
+            errno = ENOTSUP;
+            return -1;
+        }
+        /* The native call validates both the descriptor and socket type. */
+        return mtcp_setsockopt(mtcp_context, sockfd, level, optname, optval, optlen);
     }
     if (level == SOL_SOCKET && optname == SO_LINGER) {
         if (optlen < sizeof(struct linger)) { errno = EINVAL; return -1; }
