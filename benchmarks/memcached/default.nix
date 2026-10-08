@@ -1,4 +1,4 @@
-{ pkgs, libs, evalsync, socket-mux, libevent-mux }:
+{ pkgs, libs, evalsync, libevent-mux }:
 
 let
   makeMemcached =
@@ -9,10 +9,9 @@ let
     , local_dev ? false
     }:
     let
-      socketMuxPkg = socket-mux.makeSocketMux { inherit backend build_type profiling local_dev; };
       selectedStdenv = libs.selectStdenv { inherit profiling build_type; compiler = "gcc"; sanitizer = if sanitizer == null then "" else sanitizer; };
       muxEvent = libevent-mux.makeLibeventMux {
-        inherit backend profiling build_type local_dev socketMuxPkg;
+        inherit backend profiling build_type local_dev;
       };
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       sanitizerArgs = if sanitizer != null then "-DUSE_SANITIZER=${sanitizer}" else "";
@@ -34,10 +33,9 @@ let
       buildInputs = [
         evalsync.combined
         muxEvent
-        socketMuxPkg
       ];
 
-      propagatedBuildInputs = [ evalsync.combined socketMuxPkg ];
+      propagatedBuildInputs = [ evalsync.combined ];
 
       nativeBuildInputs = with pkgs; [
         pkg-config

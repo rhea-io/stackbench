@@ -2390,7 +2390,7 @@ static void process_slabs_automove_command(conn *c, token_t *tokens, const size_
 
 /* TODO: decide on syntax for sampling? */
 static void process_watch_command(conn *c, token_t *tokens, const size_t ntokens) {
-    if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS)) {
+    if (!(stack_worker_capabilities() & STACK_WORKER_NATIVE_SOCKETS)) {
         out_string(c, "CLIENT_ERROR watch requires native sockets");
         return;
     }
@@ -2713,7 +2713,7 @@ static void process_slabs_command(conn *c, token_t *tokens, const size_t ntokens
 }
 
 static void process_lru_crawler_command(conn *c, token_t *tokens, const size_t ntokens) {
-    if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) && ntokens > 2 &&
+    if (!(stack_worker_capabilities() & STACK_WORKER_NATIVE_SOCKETS) && ntokens > 2 &&
             (!strcmp(tokens[1].value, "metadump") || !strcmp(tokens[1].value, "mgdump"))) {
         out_string(c, "CLIENT_ERROR lru_crawler dump requires native sockets");
         return;

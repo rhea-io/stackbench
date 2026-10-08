@@ -36,7 +36,7 @@ pthread_cond_t logger_stack_cond = PTHREAD_COND_INITIALIZER;
 
 static const char logger_key;
 logger **logger_local(void) {
-    logger **slot = mux_worker_local(&logger_key, sizeof(*slot));
+    logger **slot = stack_worker_local(&logger_key, sizeof(*slot));
     if (slot == NULL) abort();
     return slot;
 }

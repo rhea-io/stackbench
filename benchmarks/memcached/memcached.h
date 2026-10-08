@@ -16,8 +16,6 @@
 #include <event.h>
 #include <netdb.h>
 #include <pthread.h>
-#include "socket_mux.h"
-#include "socket_mux_worker.h"
 #include "mux.h"
 #include <unistd.h>
 #include <assert.h>
@@ -722,7 +720,7 @@ struct thread_notify {
 typedef struct _mc_resp_bundle mc_resp_bundle;
 typedef struct {
     bool native_notify;
-    struct mux_worker *worker;
+    struct stack_worker *worker;
     pthread_t thread_id;        /* unique ID of this thread */
     struct event_base *base;    /* libevent handle this thread uses */
     struct conn *listeners;     /* TCP sockets owned by this executor */

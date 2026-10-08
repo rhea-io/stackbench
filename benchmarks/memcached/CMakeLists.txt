@@ -19,7 +19,6 @@ find_package(LibeventMux CONFIG REQUIRED)
 
 find_package(Threads REQUIRED)
 find_package(evalsync CONFIG REQUIRED)
-find_package(SocketMux CONFIG REQUIRED)
 
 set(MC_VERSION ${PROJECT_VERSION})
 configure_file(
@@ -118,8 +117,8 @@ target_link_libraries(memcached_objects PUBLIC
   m
 )
 target_link_libraries(memcached PRIVATE memcached_objects)
-socket_mux_configure_workers(memcached_objects)
-socket_mux_configure_workers(memcached)
+libevent_mux_configure_workers(memcached_objects)
+libevent_mux_configure_workers(memcached)
 
 if(MC_SAN_LDFLAGS)
   target_link_options(memcached PRIVATE ${MC_SAN_LDFLAGS})

@@ -42,7 +42,7 @@ enum conn_queue_item_modes {
 typedef struct conn_queue_item CQ_ITEM;
 struct conn_queue_item {
     int               sfd;
-    struct mux_socket_transfer *transfer;
+    struct lem_socket_transfer *transfer;
     enum conn_states  init_state;
     int               event_flags;
     int               read_buffer_size;
@@ -95,7 +95,7 @@ static unsigned int item_lock_hashpower;
  * can use to signal that they've put a new connection on its queue.
  */
 static LIBEVENT_THREAD *threads;
-static struct mux_worker_group *worker_group;
+static struct stack_worker_group *worker_group;
 
 /*
  * Number of worker threads that have finished setting themselves up.
@@ -142,7 +142,7 @@ void item_unlock(uint32_t hv) {
 
 static void wait_for_thread_registration(int nthreads) {
     while (__atomic_load_n(&init_count, __ATOMIC_ACQUIRE) < nthreads)
-        mux_worker_yield();
+        stack_worker_yield();
 }
 
 static void register_thread_initialized(void) {
@@ -150,7 +150,7 @@ static void register_thread_initialized(void) {
     __atomic_add_fetch(&init_count, 1, __ATOMIC_RELEASE);
     while ((generation & 1) &&
             __atomic_load_n(&pause_generation, __ATOMIC_ACQUIRE) == generation)
-        mux_worker_yield();
+        stack_worker_yield();
 }
 
 /* Must not be called with any deeper locks held */
@@ -255,7 +255,7 @@ void stop_threads(void) {
     __atomic_add_fetch(&pause_generation, 1, __ATOMIC_RELEASE);
     if (settings.verbose > 0)
         fprintf(stderr, "reaping worker threads\n");
-    if (mux_workers_join(worker_group) != 0) abort();
+    if (stack_workers_join(worker_group) != 0) abort();
     worker_group = NULL;
 
     conn_close_all(); /* Root owns only listeners now. */
@@ -406,7 +406,7 @@ static void setup_thread_notify(LIBEVENT_THREAD *me, struct thread_notify *tn,
 static void memcached_thread_notify_init(struct thread_notify *tn);
 
 static void setup_thread(LIBEVENT_THREAD *me) {
-    me->native_notify = mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS;
+    me->native_notify = stack_worker_capabilities() & STACK_WORKER_NATIVE_SOCKETS;
     if (me->native_notify) {
         memcached_thread_notify_init(&me->n);
         memcached_thread_notify_init(&me->ion);
@@ -506,15 +506,15 @@ static void worker_control_tick(evutil_socket_t fd, short which, void *arg) {
 /*
  * Worker thread: main event loop
  */
-static void worker_libevent(struct mux_worker *worker, void *arg) {
+static void worker_libevent(struct stack_worker *worker, void *arg) {
     LIBEVENT_THREAD *me = arg;
     me->worker = worker;
-    if (mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS) {
+    if (stack_worker_capabilities() & STACK_WORKER_NATIVE_TLS) {
         me->thread_id = pthread_self();
         thread_setname(me->thread_id, "mc-worker");
     }
     setup_thread(me); /* The event base and epoll belong to this worker. */
-    bool busy = mux_worker_capabilities() & MUX_WORKER_BUSY_POLL;
+    bool busy = stack_worker_capabilities() & STACK_WORKER_BUSY_POLL;
     struct event control_tick;
     if (!me->native_notify && !busy) {
         struct timeval interval = { .tv_sec = 0, .tv_usec = 1000 };
@@ -533,7 +533,7 @@ static void worker_libevent(struct mux_worker *worker, void *arg) {
 
     /* The control plane may now enqueue listener setup. Serving remains gated
      * separately until every executor's listeners and shared state are ready. */
-    mux_worker_ready(worker);
+    stack_worker_ready(worker);
     register_thread_initialized();
     while (!event_base_got_exit(me->base)) {
         if (!me->native_notify) {
@@ -554,7 +554,7 @@ static void worker_libevent(struct mux_worker *worker, void *arg) {
         }
         /* With no registered network events (startup), let runtime workers
          * schedule normally rather than forcing a continuous busy loop. */
-        if (result == 1 && !me->native_notify && !busy) mux_worker_yield();
+        if (result == 1 && !me->native_notify && !busy) stack_worker_yield();
         // Run IO queues after the event loop to catch things like
         // re-submissions from proxy callbacks.
         thread_io_queue_submit(me);
@@ -569,7 +569,7 @@ static void worker_libevent(struct mux_worker *worker, void *arg) {
 
     CQ_ITEM *item;
     while ((item = cq_pop(me->ev_queue)) != NULL) {
-        if (item->transfer && mux_socket_discard(item->transfer) != 0) abort();
+        if (item->transfer && lem_socket_discard(item->transfer) != 0) abort();
         if (item->mode == queue_new_conn && item->ssl) ssl_conn_close(item->ssl);
         cqi_free(me->ev_queue, item);
     }
@@ -661,9 +661,9 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
             __atomic_fetch_sub(&me->n.pending, 1, __ATOMIC_ACQ_REL);
         switch (item->mode) {
             case queue_new_conn:
-                item->sfd = mux_socket_acquire(item->transfer);
+                item->sfd = lem_socket_acquire(item->transfer);
                 if (item->sfd < 0) {
-                    if (mux_socket_discard(item->transfer) != 0) abort();
+                    if (lem_socket_discard(item->transfer) != 0) abort();
                     if (item->ssl) ssl_conn_close(item->ssl);
                     break;
                 }
@@ -684,7 +684,7 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
                             ssl_conn_close(item->ssl);
                             item->ssl = NULL;
                         }
-                        mux_close(item->sfd);
+                        lem_close(item->sfd);
                     }
                 } else {
                     c->thread = me;
@@ -705,7 +705,7 @@ static void thread_libevent_process(evutil_socket_t fd, short which, void *arg) 
                 /* No listener callback can run until all shared state and all
                  * executors' listeners have been initialized by the controller. */
                 while (!__atomic_load_n(&serve_connections, __ATOMIC_ACQUIRE))
-                    mux_worker_yield();
+                    stack_worker_yield();
                 if (settings.drop_privileges) drop_worker_privileges();
                 break;
             case queue_pause:
@@ -794,7 +794,7 @@ static LIBEVENT_THREAD *select_thread_by_napi_id(int sfd)
     int tid = -1;
 
     len = sizeof(socklen_t);
-    err = mux_getsockopt(sfd, SOL_SOCKET, SO_INCOMING_NAPI_ID, &napi_id, &len);
+    err = lem_getsockopt(sfd, SOL_SOCKET, SO_INCOMING_NAPI_ID, &napi_id, &len);
     if ((err == -1) || (napi_id == 0)) {
         STATS_LOCK();
         stats.round_robin_fallback++;
@@ -847,15 +847,15 @@ void dispatch_conn_new(int sfd, enum conn_states init_state, int event_flags,
     item = cqi_new(thread->ev_queue);
     if (item == NULL) {
         if (ssl) ssl_conn_close(ssl);
-        mux_close(sfd);
+        lem_close(sfd);
         /* given that malloc failed this may also fail, but let's try */
         fprintf(stderr, "Failed to allocate memory for connection object\n");
         return;
     }
 
-    if (mux_socket_release(sfd, &item->transfer) != 0) {
+    if (lem_socket_release(sfd, &item->transfer) != 0) {
         if (ssl) ssl_conn_close(ssl);
-        mux_close(sfd);
+        lem_close(sfd);
         cqi_free(thread->ev_queue, item);
         fprintf(stderr, "Failed to transfer accepted socket\n");
         return;
@@ -1212,15 +1212,15 @@ void memcached_thread_init(int nthreads, void *arg) {
         threads[i].thread_baseid = i;
     }
 
-    struct mux_worker_config *configs = calloc(nthreads, sizeof(*configs));
+    struct stack_worker_config *configs = calloc(nthreads, sizeof(*configs));
     if (!configs) {
         perror("Can't allocate worker configurations");
         exit(EXIT_FAILURE);
     }
     for (i = 0; i < nthreads; i++) {
-        configs[i] = (struct mux_worker_config){ .index = i, .cpu = -1, .arg = &threads[i] };
+        configs[i] = (struct stack_worker_config){ .index = i, .cpu = -1, .arg = &threads[i] };
     }
-    int ret = mux_workers_start(&worker_group, nthreads, configs, worker_libevent);
+    int ret = stack_workers_start(&worker_group, nthreads, configs, worker_libevent);
     free(configs);
     if (ret != 0) {
         fprintf(stderr, "Can't create workers: %s\n", strerror(-ret));
@@ -1238,7 +1238,7 @@ int memcached_thread_listen(void) {
         notify_worker_command(&threads[i], 0, queue_listen);
         int result;
         while (!(result = __atomic_load_n(&threads[i].listener_result, __ATOMIC_ACQUIRE)))
-            mux_worker_yield();
+            stack_worker_yield();
         if (result < 0) return -1;
     }
     return 0;

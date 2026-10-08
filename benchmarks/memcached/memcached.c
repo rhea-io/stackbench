@@ -153,7 +153,7 @@ static void account_startup_fds(void) {
         exit(EXIT_FAILURE);
     }
     STATS_LOCK();
-    bool native = mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS;
+    bool native = stack_worker_capabilities() & STACK_WORKER_NATIVE_SOCKETS;
     if (native && count < stats_state.curr_conns) {
         fprintf(stderr, "Startup descriptor count is smaller than connection count\n");
         exit(EXIT_FAILURE);
@@ -167,14 +167,14 @@ static void account_startup_fds(void) {
 }
 
 static uint64_t admission_used(void) {
-    return (mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) ?
+    return (stack_worker_capabilities() & STACK_WORKER_NATIVE_SOCKETS) ?
         stats_state.curr_conns + stats_state.reserved_fds + pending_accepts :
         stats_state.curr_conns - stats_state.listener_conns + pending_accepts;
 }
 
 static uint64_t admission_limit(void) {
     return settings.maxconns -
-        !!(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS);
+        !!(stack_worker_capabilities() & STACK_WORKER_NATIVE_SOCKETS);
 }
 
 enum transmit_result {
@@ -187,17 +187,17 @@ enum transmit_result {
 /* Default methods to read from/ write to a socket */
 ssize_t tcp_read(conn *c, void *buf, size_t count) {
     assert (c != NULL);
-    return mux_read(c->sfd, buf, count);
+    return lem_read(c->sfd, buf, count);
 }
 
 ssize_t tcp_sendmsg(conn *c, struct msghdr *msg, int flags) {
     assert (c != NULL);
-    return mux_sendmsg(c->sfd, msg, flags);
+    return lem_sendmsg(c->sfd, msg, flags);
 }
 
 ssize_t tcp_write(conn *c, void *buf, size_t count) {
     assert (c != NULL);
-    return mux_write(c->sfd, buf, count);
+    return lem_write(c->sfd, buf, count);
 }
 
 static enum transmit_result transmit(conn *c);
@@ -664,11 +664,11 @@ conn *conn_new(const int sfd, enum conn_states init_state,
     /* Stats may run on another executor, which must not query this socket. */
     memset(&c->local_addr, 0, sizeof(c->local_addr));
     socklen_t local_addr_size = sizeof(c->local_addr);
-    if (mux_getsockname(sfd, (struct sockaddr *)&c->local_addr, &local_addr_size) != 0)
+    if (lem_getsockname(sfd, (struct sockaddr *)&c->local_addr, &local_addr_size) != 0)
         mc_socket_error("getsockname");
 
     if (transport == tcp_transport && init_state == conn_new_cmd) {
-        if (mux_getpeername(sfd, (struct sockaddr *) &c->request_addr,
+        if (lem_getpeername(sfd, (struct sockaddr *) &c->request_addr,
                         &c->request_addr_size)) {
             mc_socket_error("getpeername");
             memset(&c->request_addr, 0, sizeof(c->request_addr));
@@ -911,7 +911,7 @@ static void conn_close(conn *c) {
     if (listening) stats_state.listener_conns--;
     STATS_UNLOCK();
     /* The fd (and cached conn slot) can be reused immediately after close. */
-    mux_close(c->sfd);
+    lem_close(c->sfd);
 
     return;
 }
@@ -2168,7 +2168,7 @@ void process_stats_conns(ADD_STAT add_stats, void *c) {
             conn *sc = table->slots[slot];
             if (!sc) continue;
             char identity[48];
-            if (mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS)
+            if (stack_worker_capabilities() & STACK_WORKER_NATIVE_SOCKETS)
                 snprintf(identity, sizeof(identity), "%d", sc->sfd);
             else
                 snprintf(identity, sizeof(identity), "%d:%d", owner, sc->sfd);
@@ -2402,7 +2402,7 @@ static enum try_read_result try_read_udp(conn *c) {
     assert(c != NULL);
 
     c->request_addr_size = sizeof(c->request_addr);
-    res = mux_recvfrom(c->sfd, c->rbuf, c->rsize,
+    res = lem_recvfrom(c->sfd, c->rbuf, c->rsize,
                    0, (struct sockaddr *)&c->request_addr,
                    &c->request_addr_size);
     if (res > 8) {
@@ -2498,7 +2498,7 @@ static enum try_read_result try_read_network(conn *c) {
             return READ_ERROR;
         }
         if (res == -1) {
-            if (mux_errno() == EAGAIN || mux_errno() == EWOULDBLOCK) {
+            if (lem_errno() == EAGAIN || lem_errno() == EWOULDBLOCK) {
                 break;
             }
             return READ_ERROR;
@@ -2530,15 +2530,15 @@ void do_accept_new_conns(const bool do_accept) {
     for (next = listen_conn; next; next = next->next) {
         if (do_accept) {
             update_event(next, EV_READ | EV_PERSIST);
-            if ((mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) &&
-                    mux_listen(next->sfd, settings.backlog) != 0) {
+            if ((stack_worker_capabilities() & STACK_WORKER_NATIVE_SOCKETS) &&
+                    lem_listen(next->sfd, settings.backlog) != 0) {
                 mc_socket_error("listen");
             }
         }
         else {
             update_event(next, 0);
-            if ((mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) &&
-                    mux_listen(next->sfd, 0) != 0) {
+            if ((stack_worker_capabilities() & STACK_WORKER_NATIVE_SOCKETS) &&
+                    lem_listen(next->sfd, 0) != 0) {
                 mc_socket_error("listen");
             }
         }
@@ -2783,7 +2783,7 @@ static enum transmit_result transmit(conn *c) {
         }
     }
 
-    if (res == -1 && (mux_errno() == EAGAIN || mux_errno() == EWOULDBLOCK)) {
+    if (res == -1 && (lem_errno() == EAGAIN || lem_errno() == EWOULDBLOCK)) {
         if (!update_event(c, EV_WRITE | EV_PERSIST)) {
             if (settings.verbose > 0)
                 fprintf(stderr, "Couldn't update event\n");
@@ -2903,7 +2903,7 @@ static enum transmit_result transmit_udp(conn *c) {
     ssize_t res;
     msg.msg_iovlen = iovused;
     // UDP is accepted only on backends with native sockets.
-    res = mux_sendmsg(c->sfd, &msg, 0);
+    res = lem_sendmsg(c->sfd, &msg, 0);
     if (res >= 0) {
         mutex_lock(&c->thread->stats.mutex);
         c->thread->stats.bytes_written += res;
@@ -2922,7 +2922,7 @@ static enum transmit_result transmit_udp(conn *c) {
         }
     }
 
-    if (res == -1 && (mux_errno() == EAGAIN || mux_errno() == EWOULDBLOCK)) {
+    if (res == -1 && (lem_errno() == EAGAIN || lem_errno() == EWOULDBLOCK)) {
         if (!update_event(c, EV_WRITE | EV_PERSIST)) {
             if (settings.verbose > 0)
                 fprintf(stderr, "Couldn't update event\n");
@@ -3053,9 +3053,9 @@ static void drive_machine(conn *c) {
                 }
             }
             addrlen = sizeof(addr);
-            sfd = mux_accept(c->sfd, (struct sockaddr *)&addr, &addrlen);
+            sfd = lem_accept(c->sfd, (struct sockaddr *)&addr, &addrlen);
             if (sfd == -1) {
-                int error = mux_errno();
+                int error = lem_errno();
                 if (error == EMFILE || error == ENFILE) {
                     if (settings.verbose > 0)
                         fprintf(stderr, "Too many open connections\n");
@@ -3066,9 +3066,9 @@ static void drive_machine(conn *c) {
                 }
                 goto accept_done;
             }
-            if (mux_fcntl(sfd, F_SETFL, mux_fcntl(sfd, F_GETFL) | O_NONBLOCK) < 0) {
-                fprintf(stderr, "setting O_NONBLOCK: %s\n", strerror(mux_errno()));
-                mux_close(sfd);
+            if (lem_fcntl(sfd, F_SETFL, lem_fcntl(sfd, F_GETFL) | O_NONBLOCK) < 0) {
+                fprintf(stderr, "setting O_NONBLOCK: %s\n", strerror(lem_errno()));
+                lem_close(sfd);
                 goto accept_done;
             }
 
@@ -3097,13 +3097,13 @@ static void drive_machine(conn *c) {
                 str = "ERROR Too many open connections\r\n";
                 struct iovec iov = { .iov_base = (void *)str, .iov_len = strlen(str) };
                 struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
-                res = mux_sendmsg(sfd, &msg, 0);
-                mux_close(sfd);
+                res = lem_sendmsg(sfd, &msg, 0);
+                lem_close(sfd);
             } else {
                 bool fail = false;
                 void *ssl_v = ssl_accept(c, sfd, &fail);
                 if (fail) {
-                    mux_close(sfd);
+                    lem_close(sfd);
                 } else if (c->thread) {
                     conn *client = conn_new(sfd, conn_new_cmd, EV_READ | EV_PERSIST,
                             READ_BUFFER_CACHED, c->transport, c->thread->base,
@@ -3116,7 +3116,7 @@ static void drive_machine(conn *c) {
 #endif
                     } else {
                         if (ssl_v) ssl_conn_close(ssl_v);
-                        mux_close(sfd);
+                        lem_close(sfd);
                     }
                 } else {
                     dispatch_conn_new(sfd, conn_new_cmd, EV_READ | EV_PERSIST,
@@ -3277,7 +3277,7 @@ accept_done:
                 break;
             }
 
-            if (res == -1 && (mux_errno() == EAGAIN || mux_errno() == EWOULDBLOCK)) {
+            if (res == -1 && (lem_errno() == EAGAIN || lem_errno() == EWOULDBLOCK)) {
                 if (!update_event(c, EV_READ | EV_PERSIST)) {
                     if (settings.verbose > 0)
                         fprintf(stderr, "Couldn't update event\n");
@@ -3305,7 +3305,7 @@ accept_done:
                 fprintf(stderr, "Failed to read, and not due to blocking:\n"
                         "errno: %d %s \n"
                         "rcurr=%p ritem=%p rbuf=%p rlbytes=%d rsize=%d\n",
-                        mux_errno(), strerror(mux_errno()),
+                        lem_errno(), strerror(lem_errno()),
                         (void *)c->rcurr, (void *)c->ritem, (void *)c->rbuf,
                         (int)c->rlbytes, (int)c->rsize);
             }
@@ -3342,7 +3342,7 @@ accept_done:
                 conn_set_state(c, conn_closing);
                 break;
             }
-            if (res == -1 && (mux_errno() == EAGAIN || mux_errno() == EWOULDBLOCK)) {
+            if (res == -1 && (lem_errno() == EAGAIN || lem_errno() == EWOULDBLOCK)) {
                 if (!update_event(c, EV_READ | EV_PERSIST)) {
                     if (settings.verbose > 0)
                         fprintf(stderr, "Couldn't update event\n");
@@ -3472,14 +3472,14 @@ static int new_socket(struct addrinfo *ai) {
     int sfd;
     int flags;
 
-    if ((sfd = mux_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol)) == -1) {
+    if ((sfd = lem_socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol)) == -1) {
         return -1;
     }
 
-    if ((flags = mux_fcntl(sfd, F_GETFL, 0)) < 0 ||
-        mux_fcntl(sfd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    if ((flags = lem_fcntl(sfd, F_GETFL, 0)) < 0 ||
+        lem_fcntl(sfd, F_SETFL, flags | O_NONBLOCK) < 0) {
         mc_socket_error("setting O_NONBLOCK");
-        mux_close(sfd);
+        lem_close(sfd);
         return -1;
     }
     return sfd;
@@ -3497,12 +3497,12 @@ static void maximize_sndbuf(const int sfd) {
 
     /* Start with the default size. */
 #ifdef _WIN32
-    if (mux_getsockopt((SOCKET)sfd, SOL_SOCKET, SO_SNDBUF, (char *)&old_size, &intsize) != 0) {
+    if (lem_getsockopt((SOCKET)sfd, SOL_SOCKET, SO_SNDBUF, (char *)&old_size, &intsize) != 0) {
 #else
-    if (mux_getsockopt(sfd, SOL_SOCKET, SO_SNDBUF, &old_size, &intsize) != 0) {
+    if (lem_getsockopt(sfd, SOL_SOCKET, SO_SNDBUF, &old_size, &intsize) != 0) {
 #endif /* #ifdef _WIN32 */
         if (settings.verbose > 0)
-            mc_socket_error("mux_getsockopt(SO_SNDBUF)");
+            mc_socket_error("lem_getsockopt(SO_SNDBUF)");
         return;
     }
 
@@ -3512,7 +3512,7 @@ static void maximize_sndbuf(const int sfd) {
 
     while (min <= max) {
         avg = ((unsigned int)(min + max)) / 2;
-        if (mux_setsockopt(sfd, SOL_SOCKET, SO_SNDBUF, (void *)&avg, intsize) == 0) {
+        if (lem_setsockopt(sfd, SOL_SOCKET, SO_SNDBUF, (void *)&avg, intsize) == 0) {
             last_good = avg;
             min = avg + 1;
         } else {
@@ -3554,7 +3554,7 @@ static int server_socket_addresses(struct addrinfo *ai,
             /* getaddrinfo can return "junk" addresses,
              * we make sure at least one works before erroring.
              */
-            if (!first || mux_errno() == EMFILE || mux_errno() == ENFILE) {
+            if (!first || lem_errno() == EMFILE || lem_errno() == ENFILE) {
                 mc_socket_error("server_socket");
                 return 1;
             }
@@ -3564,7 +3564,7 @@ static int server_socket_addresses(struct addrinfo *ai,
         if (settings.num_napi_ids) {
             socklen_t len = sizeof(socklen_t);
             int napi_id;
-            error = mux_getsockopt(sfd, SOL_SOCKET, SO_INCOMING_NAPI_ID, &napi_id, &len);
+            error = lem_getsockopt(sfd, SOL_SOCKET, SO_INCOMING_NAPI_ID, &napi_id, &len);
             if (error != 0) {
                 fprintf(stderr, "-N <num_napi_ids> option not supported\n");
                 exit(EXIT_FAILURE);
@@ -3573,10 +3573,10 @@ static int server_socket_addresses(struct addrinfo *ai,
 
 #ifdef IPV6_V6ONLY
         if (next->ai_family == AF_INET6) {
-            error = mux_setsockopt(sfd, IPPROTO_IPV6, IPV6_V6ONLY, (char *) &flags, sizeof(flags));
+            error = lem_setsockopt(sfd, IPPROTO_IPV6, IPV6_V6ONLY, (char *) &flags, sizeof(flags));
             if (error != 0) {
                 mc_socket_error("setsockopt");
-                mux_close(sfd);
+                lem_close(sfd);
                 if (!first) return 1;
                 continue;
             }
@@ -3584,61 +3584,61 @@ static int server_socket_addresses(struct addrinfo *ai,
 #endif
 #ifdef SOCK_COOKIE_ID
         if (settings.sock_cookie_id != 0) {
-            error = mux_setsockopt(sfd, SOL_SOCKET, SOCK_COOKIE_ID, (void *)&settings.sock_cookie_id, sizeof(uint32_t));
+            error = lem_setsockopt(sfd, SOL_SOCKET, SOCK_COOKIE_ID, (void *)&settings.sock_cookie_id, sizeof(uint32_t));
             if (error != 0)
                 mc_socket_error("setsockopt");
         }
 #endif
 
-        if (owner && mux_setsockopt(sfd, SOL_SOCKET, SO_REUSEPORT,
+        if (owner && lem_setsockopt(sfd, SOL_SOCKET, SO_REUSEPORT,
                     &flags, sizeof(flags)) != 0) {
             mc_socket_error("setsockopt(SO_REUSEPORT)");
-            mux_close(sfd);
+            lem_close(sfd);
             return 1;
         }
 
-        if (mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) {
-            mux_setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, (void *)&flags, sizeof(flags));
+        if (stack_worker_capabilities() & STACK_WORKER_NATIVE_SOCKETS) {
+            lem_setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, (void *)&flags, sizeof(flags));
             if (IS_UDP(transport)) {
                 maximize_sndbuf(sfd);
             } else {
-                error = mux_setsockopt(sfd, SOL_SOCKET, SO_KEEPALIVE, (void *)&flags, sizeof(flags));
+                error = lem_setsockopt(sfd, SOL_SOCKET, SO_KEEPALIVE, (void *)&flags, sizeof(flags));
                 if (error != 0)
                     mc_socket_error("setsockopt");
 
-                error = mux_setsockopt(sfd, SOL_SOCKET, SO_LINGER, (void *)&ling, sizeof(ling));
+                error = lem_setsockopt(sfd, SOL_SOCKET, SO_LINGER, (void *)&ling, sizeof(ling));
                 if (error != 0)
                     mc_socket_error("setsockopt");
 
-                error = mux_setsockopt(sfd, IPPROTO_TCP, TCP_NODELAY, (void *)&flags, sizeof(flags));
+                error = lem_setsockopt(sfd, IPPROTO_TCP, TCP_NODELAY, (void *)&flags, sizeof(flags));
                 if (error != 0)
                     mc_socket_error("setsockopt");
             }
 
         } /* native socket tuning */
 
-        if (mux_bind(sfd, next->ai_addr, next->ai_addrlen) == -1) {
-            if (!first || mux_errno() != EADDRINUSE) {
-                mc_socket_error("mux_bind()");
-                mux_close(sfd);
+        if (lem_bind(sfd, next->ai_addr, next->ai_addrlen) == -1) {
+            if (!first || lem_errno() != EADDRINUSE) {
+                mc_socket_error("lem_bind()");
+                lem_close(sfd);
                 return 1;
             }
-            mux_close(sfd);
+            lem_close(sfd);
             continue;
         } else {
             success++;
-            if (!IS_UDP(transport) && mux_listen(sfd, settings.backlog) == -1) {
-                mc_socket_error("mux_listen()");
-                mux_close(sfd);
+            if (!IS_UDP(transport) && lem_listen(sfd, settings.backlog) == -1) {
+                mc_socket_error("lem_listen()");
+                lem_close(sfd);
                 return 1;
             }
             if (owner && first) {
                 /* Preserve one ephemeral port per resolved address, as before,
                  * but reuse that exact port on every executor. */
                 socklen_t len = next->ai_addrlen;
-                if (mux_getsockname(sfd, next->ai_addr, &len) != 0) {
+                if (lem_getsockname(sfd, next->ai_addr, &len) != 0) {
                     mc_socket_error("getsockname(listener)");
-                    mux_close(sfd);
+                    lem_close(sfd);
                     return 1;
                 }
                 if ((next->ai_family == AF_INET &&
@@ -3646,7 +3646,7 @@ static int server_socket_addresses(struct addrinfo *ai,
                         (next->ai_family == AF_INET6 &&
                             ((struct sockaddr_in6 *)next->ai_addr)->sin6_port == 0)) {
                     fprintf(stderr, "listener did not publish its assigned port\n");
-                    mux_close(sfd);
+                    lem_close(sfd);
                     return 1;
                 }
             }
@@ -3658,7 +3658,7 @@ static int server_socket_addresses(struct addrinfo *ai,
                     struct sockaddr_in6 in6;
                 } my_sockaddr;
                 socklen_t len = sizeof(my_sockaddr);
-                if (mux_getsockname(sfd, (struct sockaddr*)&my_sockaddr, &len)==0) {
+                if (lem_getsockname(sfd, (struct sockaddr*)&my_sockaddr, &len)==0) {
                     if (next->ai_addr->sa_family == AF_INET) {
                         fprintf(portnumber_file, "%s INET: %u\n",
                                 IS_UDP(transport) ? "UDP" : "TCP",
@@ -3699,16 +3699,16 @@ static int server_socket_addresses(struct addrinfo *ai,
                                   UDP_READ_BUFFER_SIZE, transport, NULL, conntag, bproto);
             }
         } else {
-            if (mux_listen_postprocess(sfd) != 0) {
+            if (lem_listen_postprocess(sfd) != 0) {
                 mc_socket_error("listen postprocess");
-                mux_close(sfd);
+                lem_close(sfd);
                 return 1;
             }
             if (!(listen_conn_add = conn_new(sfd, conn_listening,
                                              EV_READ | EV_PERSIST, 0,
                                              transport, owner->base, NULL, conntag, bproto, false, owner))) {
                 fprintf(stderr, "failed to create listening connection\n");
-                mux_close(sfd);
+                lem_close(sfd);
                 return 1;
             }
             listen_conn_add->thread = owner;
@@ -3986,7 +3986,7 @@ static void *prepare_tcp_listeners(void *arg) {
 }
 
 static int prepare_tcp_sockets(void) {
-    if (mux_worker_capabilities() & MUX_WORKER_BLOCKING_CALLS)
+    if (stack_worker_capabilities() & STACK_WORKER_BLOCKING_CALLS)
         return server_sockets(settings.port, tcp_transport, NULL);
     pthread_t resolver;
     int result = 1;
@@ -4004,15 +4004,15 @@ static int new_socket_unix(void) {
     int sfd;
     int flags;
 
-    if ((sfd = mux_socket(AF_UNIX, SOCK_STREAM, 0)) == -1) {
-        mc_socket_error("mux_socket()");
+    if ((sfd = lem_socket(AF_UNIX, SOCK_STREAM, 0)) == -1) {
+        mc_socket_error("lem_socket()");
         return -1;
     }
 
-    if ((flags = mux_fcntl(sfd, F_GETFL, 0)) < 0 ||
-        mux_fcntl(sfd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    if ((flags = lem_fcntl(sfd, F_GETFL, 0)) < 0 ||
+        lem_fcntl(sfd, F_SETFL, flags | O_NONBLOCK) < 0) {
         mc_socket_error("setting O_NONBLOCK");
-        mux_close(sfd);
+        lem_close(sfd);
         return -1;
     }
     return sfd;
@@ -4042,9 +4042,9 @@ static int server_socket_unix(const char *path, int access_mask) {
             unlink(path);
     }
 
-    mux_setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, (void *)&flags, sizeof(flags));
-    mux_setsockopt(sfd, SOL_SOCKET, SO_KEEPALIVE, (void *)&flags, sizeof(flags));
-    mux_setsockopt(sfd, SOL_SOCKET, SO_LINGER, (void *)&ling, sizeof(ling));
+    lem_setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, (void *)&flags, sizeof(flags));
+    lem_setsockopt(sfd, SOL_SOCKET, SO_KEEPALIVE, (void *)&flags, sizeof(flags));
+    lem_setsockopt(sfd, SOL_SOCKET, SO_LINGER, (void *)&ling, sizeof(ling));
 
     /*
      * the memset call clears nonstandard fields in some implementations
@@ -4056,16 +4056,16 @@ static int server_socket_unix(const char *path, int access_mask) {
     strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
     assert(strcmp(addr.sun_path, path) == 0);
     old_umask = umask( ~(access_mask&0777));
-    if (mux_bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) == -1) {
-        mc_socket_error("mux_bind()");
-        mux_close(sfd);
+    if (lem_bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) == -1) {
+        mc_socket_error("lem_bind()");
+        lem_close(sfd);
         umask(old_umask);
         return 1;
     }
     umask(old_umask);
-    if (mux_listen(sfd, settings.backlog) == -1) {
-        mc_socket_error("mux_listen()");
-        mux_close(sfd);
+    if (lem_listen(sfd, settings.backlog) == -1) {
+        mc_socket_error("lem_listen()");
+        lem_close(sfd);
         return 1;
     }
     if (!(listen_conn = conn_new(sfd, conn_listening,
@@ -5045,7 +5045,7 @@ static int memcached_main(int argc, char **argv) {
     signal(SIGTERM, sig_handler);
     signal(SIGHUP, sighup_handler);
     /* Non-native runtimes may reserve user signals for scheduling. */
-    if (mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS)
+    if (stack_worker_capabilities() & STACK_WORKER_NATIVE_TLS)
         signal(SIGUSR1, sig_usrhandler);
 
     /* init settings */
@@ -5817,13 +5817,13 @@ static int memcached_main(int argc, char **argv) {
 
     /* -u root is an explicit acknowledgement, not an identity change, when
      * the process is already root. Do not call setuid/setgroups in a runtime. */
-    bool keep_root = !(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) &&
+    bool keep_root = !(stack_worker_capabilities() & STACK_WORKER_NATIVE_SOCKETS) &&
         username && !strcmp(username, "root") && getuid() == 0 && geteuid() == 0;
-    if (do_daemonize && !(mux_worker_capabilities() & MUX_WORKER_FORK)) {
+    if (do_daemonize && !(stack_worker_capabilities() & STACK_WORKER_FORK)) {
         fprintf(stderr, "daemonization requires fork capability\n");
         return EX_USAGE;
     }
-    if (!(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS)) {
+    if (!(stack_worker_capabilities() & STACK_WORKER_NATIVE_SOCKETS)) {
         if (settings.udpport || settings.socketpath || settings.ssl_enabled ||
                 settings.memory_file || settings.num_napi_ids || settings.sock_cookie_id ||
                 settings.sasl || settings.auth_file ||
@@ -6032,7 +6032,7 @@ static int memcached_main(int argc, char **argv) {
      * as needed.
      */
 
-    if (mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS) {
+    if (stack_worker_capabilities() & STACK_WORKER_NATIVE_SOCKETS) {
         if (getrlimit(RLIMIT_NOFILE, &rlim) != 0) {
             fprintf(stderr, "failed to getrlimit number of files\n");
             exit(EX_OSERR);
@@ -6445,7 +6445,7 @@ static int memcached_main(int argc, char **argv) {
     /* remove the PID file if we're a daemon */
     if (do_daemonize)
         remove_pidfile(pid_file);
-    /* Clean up strdup() call for mux_bind() address */
+    /* Clean up strdup() call for lem_bind() address */
     if (settings.inter)
       free(settings.inter);
 
@@ -6465,7 +6465,7 @@ error:
 /* Application options precede --; runtime/backend options follow it. */
 int main(int argc, char **argv) {
     evalsync_init_env();
-    int ret = mux_controller_run(argc, argv, memcached_main);
+    int ret = stack_controller_run(argc, argv, memcached_main);
     if (ret < 0) {
         fprintf(stderr, "memcached worker startup failed: %s\n", strerror(-ret));
         return EXIT_FAILURE;

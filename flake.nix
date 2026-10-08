@@ -51,7 +51,7 @@
         masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux; };
         h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux; };
         spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux; };
-        memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync socket-mux libevent-mux; };
+        memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync libevent-mux; };
 
       in
       {
