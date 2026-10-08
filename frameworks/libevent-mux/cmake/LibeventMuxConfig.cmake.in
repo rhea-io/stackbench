@@ -1,0 +1,35 @@
+# Reject an already imported dependency from another package/runtime.
+function(_libevent_mux_check_archive target archive)
+  get_filename_component(expected "${archive}" REALPATH)
+  get_target_property(configurations ${target} IMPORTED_CONFIGURATIONS)
+  if(NOT configurations)
+    message(FATAL_ERROR "LibeventMux requires an imported static target: ${target}")
+  endif()
+  foreach(configuration IN LISTS configurations)
+    string(TOUPPER "${configuration}" configuration)
+    get_target_property(location ${target} IMPORTED_LOCATION_${configuration})
+    get_filename_component(actual "${location}" REALPATH)
+    if(NOT actual STREQUAL expected)
+      message(FATAL_ERROR "LibeventMux dependency conflict: ${target} uses ${location}, expected ${archive}")
+    endif()
+  endforeach()
+endfunction()
+
+include(CMakeFindDependencyMacro)
+# Pin the exact mux dependency even if the consumer has another prefix/cache entry.
+set(SocketMux_DIR "@LIBEVENT_MUX_SOCKET_PREFIX@/lib/socketmux")
+find_dependency(SocketMux CONFIG)
+_libevent_mux_check_archive(socket_mux "@LIBEVENT_MUX_SOCKET_PREFIX@/lib/libsocket_mux.a")
+
+# Use this package's static exports directly, never a system LibeventConfig.
+include("${CMAKE_CURRENT_LIST_DIR}/../libevent/LibeventTargets-static.cmake")
+foreach(component core extra pthreads)
+  _libevent_mux_check_archive(libevent::${component}
+    "@CMAKE_INSTALL_PREFIX@/lib/libevent_${component}.a")
+endforeach()
+
+if(NOT TARGET LibeventMux::event)
+  add_library(LibeventMux::event INTERFACE IMPORTED)
+  set_target_properties(LibeventMux::event PROPERTIES
+    INTERFACE_LINK_LIBRARIES "libevent::extra;libevent::core;socket_mux_workers")
+endif()
