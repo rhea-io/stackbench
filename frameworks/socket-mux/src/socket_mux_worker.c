@@ -26,6 +26,7 @@ struct mux_worker {
     atomic_int ready; /* 0 pending, 1 ready, negative errno */
     atomic_int done;
     int error;
+    int libc_error;
     int standalone;
     struct worker_local *locals;
 };
@@ -51,6 +52,13 @@ static struct mux_worker *current_worker(void)
     return current;
 #endif
 }
+int *mux_worker_errno_location(void)
+{
+    if (mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS) return NULL;
+    struct mux_worker *w = current_worker();
+    return w ? &w->libc_error : NULL;
+}
+
 static void local_free(void *arg)
 {
     struct worker_local *p = arg;

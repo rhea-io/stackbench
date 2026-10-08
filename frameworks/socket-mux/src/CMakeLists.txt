@@ -146,6 +146,13 @@ install(TARGETS socket_mux
 # Opt-in executable safety: low-level socket_mux consumers remain unchanged.
 add_library(socket_mux_workers INTERFACE)
 target_link_libraries(socket_mux_workers INTERFACE socket_mux)
+add_library(socket_mux_workers_errno INTERFACE)
+target_link_libraries(socket_mux_workers_errno INTERFACE socket_mux)
+# Refuse accidental transitive linkage of both wrapper variants.
+set_property(TARGET socket_mux_workers PROPERTY INTERFACE_MUX_WORKER_LIBC_VARIANT ordinary)
+set_property(TARGET socket_mux_workers_errno PROPERTY INTERFACE_MUX_WORKER_LIBC_VARIANT errno)
+set_property(TARGET socket_mux_workers socket_mux_workers_errno APPEND PROPERTY
+    COMPATIBLE_INTERFACE_STRING MUX_WORKER_LIBC_VARIANT)
 if(BACKEND STREQUAL "caladan")
     enable_language(CXX)
     add_library(socket_mux_worker_libc STATIC worker_libc.cc)
@@ -153,6 +160,12 @@ if(BACKEND STREQUAL "caladan")
     target_compile_options(socket_mux_worker_libc PRIVATE -fno-builtin)
     target_link_libraries(socket_mux_workers INTERFACE socket_mux_worker_libc)
     target_compile_options(socket_mux_workers INTERFACE -fno-builtin)
+    add_library(socket_mux_worker_libc_errno STATIC worker_libc.cc)
+    target_link_libraries(socket_mux_worker_libc_errno PUBLIC socket_mux stdc++)
+    target_compile_definitions(socket_mux_worker_libc_errno PRIVATE SOCKET_MUX_WORKER_ERRNO)
+    target_compile_options(socket_mux_worker_libc_errno PRIVATE -fno-builtin)
+    target_link_libraries(socket_mux_workers_errno INTERFACE socket_mux_worker_libc_errno)
+    target_compile_options(socket_mux_workers_errno INTERFACE -fno-builtin)
     foreach(symbol malloc calloc realloc free posix_memalign
             strdup fopen fclose getaddrinfo freeaddrinfo
             _Znwm _Znam _ZdlPv _ZdaPv _ZdlPvm _ZdaPvm
@@ -163,10 +176,19 @@ if(BACKEND STREQUAL "caladan")
             __printf_chk __fprintf_chk __sprintf_chk __snprintf_chk
             __vfprintf_chk __vsprintf_chk __vsnprintf_chk)
         target_link_options(socket_mux_workers INTERFACE "LINKER:--wrap=${symbol}")
+        target_link_options(socket_mux_workers_errno INTERFACE "LINKER:--wrap=${symbol}")
     endforeach()
-    install(TARGETS socket_mux_worker_libc EXPORT SocketMuxTargets)
+    foreach(symbol __errno_location
+            read write readv writev recv send recvmsg sendmsg accept accept4
+            socket socketpair bind connect listen getpeername getsockname getsockopt setsockopt
+            close fcntl ioctl epoll_create epoll_create1 epoll_ctl epoll_wait
+            open __open_2 access opendir readdir closedir readlink unlink flock ftruncate lseek stat fstat mmap munmap
+            fread fgets __read_chk __fread_chk aligned_alloc reallocarray strndup)
+        target_link_options(socket_mux_workers_errno INTERFACE "LINKER:--wrap=${symbol}")
+    endforeach()
+    install(TARGETS socket_mux_worker_libc socket_mux_worker_libc_errno EXPORT SocketMuxTargets)
 endif()
-install(TARGETS socket_mux_workers EXPORT SocketMuxTargets)
+install(TARGETS socket_mux_workers socket_mux_workers_errno EXPORT SocketMuxTargets)
 
 install(EXPORT SocketMuxTargets DESTINATION ${CMAKE_INSTALL_LIBDIR}/socketmux)
 

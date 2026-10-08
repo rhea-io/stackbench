@@ -7,6 +7,51 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <time.h>
+#ifdef MUX_TEST_ERRNO
+#include <stdlib.h>
+#include <stdio.h>
+#include <limits.h>
+#include <sys/ioctl.h>
+
+static void native_errno_check(int sentinel)
+{
+    int *slot = mux_worker_errno_location();
+    assert((slot == NULL) == !!(mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS));
+    assert(!slot || slot == &errno);
+    int *saved = &errno;
+    char byte;
+    errno = 0;
+    assert(read(-1, &byte, 1) == -1 && errno == EBADF);
+    errno = 0;
+    assert(fcntl(-1, F_GETFL) == -1 && errno == EBADF); /* no third argument */
+    errno = 0;
+    assert(ioctl(-1, FIOCLEX) == -1 && errno == EBADF); /* no third argument */
+    errno = 0;
+    assert(open("/dev/null/socket-mux-no-such-file", O_RDONLY) == -1 && errno == ENOTDIR);
+    errno = 0;
+    assert(strtol("999999999999999999999999999999999", NULL, 10) == LONG_MAX && errno == ERANGE);
+    char message[128];
+    errno = ENOENT;
+    assert(snprintf(message, sizeof(message), "%m") > 0);
+    assert(!strcmp(message, strerror(ENOENT)) && errno == ENOENT);
+    volatile size_t impossible = SIZE_MAX;
+    errno = 0;
+    assert(malloc(impossible) == NULL && errno == ENOMEM);
+    int fd = open("/dev/null", O_RDONLY);
+    assert(fd >= 0 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
+    assert(!close(fd));
+    int pair[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
+    errno = 0;
+    assert(recv(pair[0], &byte, 1, 0) == -1 && errno == EAGAIN);
+    assert(!close(pair[0]) && !close(pair[1]));
+    for (int i = 0; i < 100; ++i) {
+        errno = sentinel;
+        mux_worker_yield();
+        assert(&errno == saved && errno == sentinel);
+    }
+}
+#endif
 
 static const char key;
 struct message { struct mux_socket_transfer *token; int fd; };
@@ -18,6 +63,9 @@ static void producer(struct mux_worker *worker, void *arg)
     assert(local && !*local);
     *local = 17;
     mux_worker_ready(worker);
+#ifdef MUX_TEST_ERRNO
+    native_errno_check((int)((uintptr_t)worker & INT_MAX));
+#endif
     m->fd = mux_socket(AF_INET, SOCK_STREAM, 0);
     assert(m->fd >= 0);
     assert(!mux_socket_release(m->fd, &m->token));
@@ -72,6 +120,9 @@ static int entry(int argc, char **argv)
 {
     assert(argc == 2 && !strcmp(argv[1], "payload") && !argv[argc]);
     assert(mux_worker_active());
+#ifdef MUX_TEST_ERRNO
+    native_errno_check(EDOM);
+#endif
     int *local = mux_worker_local(&key, sizeof(int));
     assert(local && !*local);
     *local = 9;
@@ -130,6 +181,7 @@ static int entry(int argc, char **argv)
 }
 int main(int argc, char **argv)
 {
+    assert(mux_worker_errno_location() == NULL);
     int *local = mux_worker_local(&key, sizeof(int)); /* native fallback */
     assert(local && !*local); *local = 11;
     assert(mux_worker_run(argc, argv, entry) == 23);

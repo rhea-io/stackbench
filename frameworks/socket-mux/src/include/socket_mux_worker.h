@@ -62,6 +62,10 @@ unsigned mux_worker_capabilities(void);
 int mux_worker_set_affinity(int cpu);
 void mux_worker_yield(void);
 int mux_worker_active(void);
+/* Allocation-free logical libc errno slot; NULL outside managed non-native-TLS
+ * workers. Separate from mux_errno(); libc bridging requires linking
+ * socket_mux_workers_errno instead of socket_mux_workers. */
+int *mux_worker_errno_location(void);
 #if defined(USE_CALADAN)
 int mux_worker_critical_enter(void);
 void mux_worker_critical_exit(int token);
