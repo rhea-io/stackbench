@@ -41,8 +41,7 @@ int mux_init(struct mux_initializer* initializer) {
 }
 
 int mux_fini() {
-    mux_context_fini();
-    return 0;
+    return mux_context_fini();
 }
 
 int mux_thread_init(BACKEND_THREAD_INITIALIZER* initializer) {

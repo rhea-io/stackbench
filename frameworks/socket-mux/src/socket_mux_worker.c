@@ -224,7 +224,7 @@ static void worker_entry(void *arg)
 #endif
     }
 #if defined(USE_IX) || defined(USE_MTCP)
-    mux_context_fini();
+    if (mux_context_fini() && !ret) ret = errno ? -errno : -EIO;
 #endif
     if (ret) w->error = ret;
     int pending = 0;

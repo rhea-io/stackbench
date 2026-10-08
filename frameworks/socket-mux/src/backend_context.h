@@ -3,6 +3,6 @@
 #if defined(USE_IX) || defined(USE_MTCP)
 int mux_context_init(int index);
 int mux_context_index(void);
-void mux_context_fini(void);
+int mux_context_fini(void);
 #endif
 #endif

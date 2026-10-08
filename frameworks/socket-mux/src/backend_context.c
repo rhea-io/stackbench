@@ -3,6 +3,7 @@
 #include "backend_context.h"
 #include <pthread.h>
 #include <stdlib.h>
+#include <stdio.h>
 #if defined(USE_IX)
 #define NO_DUNE
 #include <ix_socket.h>
@@ -21,7 +22,11 @@ static pthread_once_t cleanup_once = PTHREAD_ONCE_INIT;
 static int cleanup_error;
 
 static int fail(int error) { errno = error; return -1; }
-static void thread_cleanup(void *unused) { (void)unused; mux_context_fini(); }
+static void thread_cleanup(void *unused)
+{
+    (void)unused;
+    if (mux_context_fini()) perror("socket-mux context shutdown");
+}
 static void cleanup_init(void) { cleanup_error = pthread_key_create(&cleanup_key, thread_cleanup); }
 
 int mux_context_index(void) { return owner ? owner->index : -1; }
@@ -50,15 +55,19 @@ int mux_context_init(int index)
     return 0;
 }
 
-void mux_context_fini(void)
+int mux_context_fini(void)
 {
-    if (!owner) return;
+    if (!owner) return 0;
     int saved = errno;
+    int ret = 0;
 #if defined(USE_IX)
     ix_fini();
 #else
     if (mtcp_context) {
-        mtcp_destroy_context(mtcp_context);
+        /* Close requests are asynchronous; keep the process alive until the
+         * engine confirms delivery, without waiting for peer close/TIME_WAIT. */
+        ret = mtcp_destroy_context_wait(mtcp_context, 5000);
+        if (ret) saved = errno;
         mtcp_context = NULL;
     }
 #endif
@@ -66,5 +75,6 @@ void mux_context_fini(void)
     owner = NULL;
     pthread_setspecific(cleanup_key, NULL);
     errno = saved;
+    return ret;
 }
 #endif
