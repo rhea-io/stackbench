@@ -120,22 +120,26 @@ int ix_sock_close(struct socket* s) {
 
     if (s->type == SOCK_CONNECTION) {
 
-        if (s->data.conn.status == SOC_CLOSED) {
-            log_warn("bad smell, try to close a closed socket");
+        if (s->data.conn.flags & CONN_CLOSE_QUEUED) {
+            socket_unlock(s);
+            return 1; /* The outstanding close return owns fd/socket cleanup. */
         }
 
-        // There are unsent data, socket cannot be closed now
-        if ((s->data.conn.status == SOC_FAILED) || (s->data.conn.send_buf_len == 0)) {
-            if (s->data.conn.handle != -1) {
-                ix_tcp_close(s->data.conn.handle, (s->flags & SOF_LINGER) ? 1 : 0);
-            } else {
-                ret = 0;
-            }
+        bool close_now = s->data.conn.status == SOC_FAILED || s->data.conn.send_buf_len == 0;
+        s->data.conn.status = s->data.conn.status == SOC_FAILED ? SOC_FAILED : SOC_CLOSED;
+
+        if (close_now && s->data.conn.handle != -1) {
+            hid_t handle = s->data.conn.handle;
+            int force = (s->flags & SOF_LINGER) ? 1 : 0;
+
+            s->data.conn.flags |= CONN_CLOSE_QUEUED;
+            socket_unlock(s);
+            ix_tcp_close(handle, force);
         } else {
+            if (close_now)
+                ret = 0;
             socket_unlock(s);
         }
-
-        s->data.conn.status = s->data.conn.status == SOC_FAILED ? SOC_FAILED : SOC_CLOSED;
 
     } else if (s->type == SOCK_SOCKET) {
     } else if (s->type == SOCK_LISTENER) {
@@ -174,8 +178,17 @@ int ix_sock_shutdown(struct socket* sock, int how) {
         return -1;
     }
 
-    if (sock->data.conn.handle != -1)
-        ix_tcp_close(sock->data.conn.handle, (sock->flags & SOF_LINGER) ? 1 : 0);
+    /* This API currently queues a full native close, not tcp_shutdown().
+     * Consume that close once without changing its existing wire semantics. */
+    if (!(sock->data.conn.flags & CONN_CLOSE_QUEUED) && sock->data.conn.handle != -1) {
+        hid_t handle = sock->data.conn.handle;
+        int force = (sock->flags & SOF_LINGER) ? 1 : 0;
+
+        sock->data.conn.flags |= CONN_CLOSE_QUEUED;
+        socket_unlock(sock);
+        ix_tcp_close(handle, force);
+        socket_lock(sock);
+    }
 
     return 0;
 }

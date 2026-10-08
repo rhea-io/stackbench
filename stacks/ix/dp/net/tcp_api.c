@@ -268,8 +268,7 @@ static DEFINE_PERCPU(int, total_connections_made);
  * a seperate pcb. Otherwise, we'd be plagued by use-after-free problems.
  */
 struct tcpapi_pcb {
-	unsigned long alive; /* FIXME: this overlaps with mempool_hdr so
-			      * we can tell if this pcb is allocated or not. */
+	unsigned long alive;
 	union {
 		struct tcp_pcb *pcb;
 		struct tcp_pcb_listen* lpcb;
@@ -302,29 +301,33 @@ uint64_t id_mempool_iomap_offset;
  */
 static inline struct tcpapi_pcb *handle_to_tcpapi(hid_t handle, struct eth_fg **new_cur_fg)
 {
-	struct mempool *p;
 	struct tcpapi_pcb *api;
 	int fg = ((handle >> 48) & 0xffff);
 	unsigned long idx = (handle & 0xffffffffffff);
 
 	if (unlikely(fg >= ETH_MAX_TOTAL_FG + NCPU))
-		return NULL;
+		goto invalid;
 	if (unlikely(idx >= MAX_PCBS))
-		return NULL;
+		goto invalid;
 
 	*new_cur_fg = fgs[fg];
 
 	api = id_to_pcb[idx];
 
 	/* check if the handle is actually allocated */
-	if (unlikely(api->alive > 1))
-		return NULL;
+	if (unlikely(!api->allocated))
+		goto invalid;
 
 	// BUG: api->cookie is updated by ksys_tcp_accept, and later than this
 	// assignment.
 	percpu_get(syscall_cookie) = api->cookie;
 
 	return api;
+
+invalid:
+	/* Invalid handles must not inherit the previous syscall's fd cookie. */
+	percpu_get(syscall_cookie) = -1;
+	return NULL;
 }
 
 /**
@@ -548,22 +551,27 @@ long bsys_tcp_close(hid_t handle, int force)
 
 	KSTATS_VECTOR(bsys_tcp_close);
 
-	log_debug("tcpapi: bsys_tcp_close - handle %lx, api: %p, pcb: %p\n", handle, api, api->pcb);
-
 	if (unlikely(!api)) {
 		log_debug("tcpapi: invalid handle\n");
 		return -RET_BADH;
 	}
 
+	log_debug("tcpapi: bsys_tcp_close - handle %lx, api: %p, pcb: %p\n", handle, api, api->pcb);
+
 	api->cookie = -1;
+	api->alive = false;
 
 	if (api->pcb) {
-		api->alive = false;
-		api->pcb->callback_arg = NULL;
+		struct tcp_pcb *pcb = api->pcb;
+
+		/* Native close consumes ownership; callbacks cannot retain this API. */
+		api->pcb = NULL;
+		pcb->callback_arg = NULL;
 		if (force) {
-			tcp_close_with_reset(cur_fg, api->pcb);
-		} else {
-			tcp_close(cur_fg, api->pcb);
+			tcp_close_with_reset(cur_fg, pcb);
+		} else if (tcp_close(cur_fg, pcb) != ERR_OK) {
+			/* On failure lwIP retains the PCB. The API close is final. */
+			tcp_abort(cur_fg, pcb);
 		}
 	}
 
@@ -744,6 +752,9 @@ static void on_err(void *arg, err_t err)
 		mark_dead(api, cookie, 1);
 		api->pcb = NULL;
 	} else if (err == ERR_CLSD) {
+		/* Unlike receive-FIN, this event precedes native PCB deallocation. */
+		api->pcb = NULL;
+		api->alive = false;
 		mark_dead(api, cookie, 0);
 	}
 }
@@ -1106,6 +1117,7 @@ rte_mempool_memchunk_mz_free(__rte_unused struct rte_mempool_memhdr *memhdr,
 static void init_tcpapi_pcb(struct rte_mempool *mp, void *opaque, void *obj, unsigned obj_idx) {
 	struct tcpapi_pcb** tcpapi_map = (struct tcpapi_pcb**) opaque;
 	struct tcpapi_pcb* object = (struct tcpapi_pcb*) obj;
+	memset(object, 0, sizeof(*object));
 	tcpapi_map[obj_idx] = obj;
 	object->index = obj_idx;
 }

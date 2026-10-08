@@ -112,6 +112,7 @@ void on_tcp_close_return(int fd, struct socket* s, long ret) {
     if (ix_fd_remove(fd)) {
         log_err("fail to close fd (%d) from on_tcp_close_return\n", fd);
     }
+    ix_fd_srelease(s);
     free_socket(s);
 
     return;
@@ -148,8 +149,13 @@ void on_tcp_connected(hid_t handle, unsigned long cookie, long ret, struct ip_tu
     struct socket* sock;
 
     fd = cookie;
-    if (ix_fd_slookup(fd, &sock, 0)) {
+    if (ix_fd_slookup(fd, &sock, 1)) {
         ix_tcp_close(handle, 1);
+        return;
+    }
+
+    if ((sock->data.conn.flags & CONN_CLOSE_QUEUED) || sock->data.conn.status == SOC_CLOSED) {
+        ix_fd_srelease(sock);
         return;
     }
 
@@ -223,8 +229,13 @@ void on_tcp_recv(hid_t handle, unsigned long cookie, void* addr, size_t len) {
     }
 
     fd = cookie;
-    if (ix_fd_slookup(fd, &sock, 0)) {
+    if (ix_fd_slookup(fd, &sock, 1)) {
         ix_tcp_close(handle, 1);
+        return;
+    }
+
+    if ((sock->data.conn.flags & CONN_CLOSE_QUEUED) || sock->data.conn.status == SOC_CLOSED) {
+        ix_fd_srelease(sock);
         return;
     }
 
@@ -258,6 +269,11 @@ void on_tcp_sent(hid_t handle, unsigned long cookie, size_t win_size) {
         return;
     }
 
+    if (sock->data.conn.flags & CONN_CLOSE_QUEUED) {
+        ix_fd_srelease(sock);
+        return;
+    }
+
     assert(sock->type == SOCK_CONNECTION);
     assert(sock->data.conn.handle == handle);
 
@@ -279,14 +295,16 @@ void on_tcp_sent(hid_t handle, unsigned long cookie, size_t win_size) {
 
     check_seq_invaraince(sock);
 
-    ix_fd_srelease(sock);
+    if ((sock->data.conn.status == SOC_CLOSED) && (sock->data.conn.send_buf_len == 0)) {
+        int force = (sock->flags & SOF_LINGER) ? 1 : 0;
 
-   if ((sock->data.conn.status == SOC_CLOSED) && (sock->data.conn.send_buf_len == 0)) {
-        if (sock->data.conn.handle != -1) {
-            ix_tcp_close(sock->data.conn.handle, (sock->flags & SOF_LINGER) ? 1 : 0);
-            sock->data.conn.handle = -1;
-        }
+        sock->data.conn.flags |= CONN_CLOSE_QUEUED;
+        ix_fd_srelease(sock);
+        ix_tcp_close(handle, force);
+        return;
     }
+
+    ix_fd_srelease(sock);
 }
 
 
@@ -301,14 +319,18 @@ void on_tcp_dead(hid_t handle, unsigned long cookie, bool rst) {
         return;
     }
 
+    if (sock->data.conn.flags & CONN_CLOSE_QUEUED) {
+        ix_fd_srelease(sock);
+        return;
+    }
+
     assert(sock->type == SOCK_CONNECTION);
     assert(sock->data.conn.handle == handle);
 
     if (sock->data.conn.status == SOC_CLOSED) {
-        if (sock->data.conn.handle != -1) {
-            ix_tcp_close(sock->data.conn.handle, 1);
-            sock->data.conn.handle = -1;
-        }
+        sock->data.conn.flags |= CONN_CLOSE_QUEUED;
+        ix_fd_srelease(sock);
+        ix_tcp_close(handle, 1);
         return;
     }
 

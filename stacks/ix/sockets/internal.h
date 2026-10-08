@@ -53,7 +53,8 @@ enum conn_close_flags {
 	CONN_DUPLEX = 0,
 	CONN_RX_CLOSED = 1,
 	CONN_TX_CLOSED = 2,
-	CONN_TX_CLOSED_ACK = 4
+	CONN_TX_CLOSED_ACK = 4,
+	CONN_CLOSE_QUEUED = 8
 };
 
 struct sock_buf {

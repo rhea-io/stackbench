@@ -95,7 +95,7 @@ void ix_handle_return(struct bsys_ret * r) {
             return;
         }
         on_tcp_close_return(fd, s, r->ret);
-        break;
+        return; /* The close return released and freed s. */
     case KSYS_TCP_LISTEN:
         on_tcp_listen_return(fd, s, r->ret);
     }
