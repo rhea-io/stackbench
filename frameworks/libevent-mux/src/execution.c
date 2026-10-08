@@ -1,0 +1,179 @@
+#define _GNU_SOURCE
+#include "native.h"
+#include <limits.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#if defined(USE_TAS)
+#include <rte_eal.h>
+#endif
+
+#if defined(USE_MTCP)
+_Thread_local mctx_t lem_mctx;
+_Thread_local int lem_network_epoll = -1;
+#endif
+#if defined(USE_IX) || defined(USE_MTCP)
+struct context_claim { struct context_claim *next; unsigned index; };
+static struct context_claim *claims;
+static pthread_mutex_t claims_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local struct context_claim *current_claim;
+static pthread_key_t cleanup_key;
+static pthread_once_t cleanup_once = PTHREAD_ONCE_INIT;
+static int cleanup_error;
+static void cleanup(void *unused)
+{
+    (void)unused;
+    if (stack_exec_backend_thread_fini()) perror("libevent-mux context shutdown");
+}
+static void make_cleanup_key(void) { cleanup_error = pthread_key_create(&cleanup_key, cleanup); }
+int lem_context_index(void) { return current_claim ? (int)current_claim->index : -1; }
+static int claim(unsigned index)
+{
+    pthread_once(&cleanup_once, make_cleanup_key);
+    if (cleanup_error) { errno = cleanup_error; return -1; }
+    struct context_claim *c = malloc(sizeof(*c));
+    if (!c) return -1;
+    int error = pthread_setspecific(cleanup_key, c);
+    if (error) { free(c); errno = error; return -1; }
+    pthread_mutex_lock(&claims_lock);
+    for (struct context_claim *p = claims; p; p = p->next) {
+        if (p->index == index) {
+            pthread_mutex_unlock(&claims_lock);
+            pthread_setspecific(cleanup_key, NULL);
+            free(c);
+            errno = EBUSY;
+            return -1;
+        }
+    }
+    c->index = index;
+    c->next = claims;
+    claims = current_claim = c;
+    pthread_mutex_unlock(&claims_lock);
+    return 0;
+}
+#endif
+
+int stack_exec_backend_errno(void) { return lem_errno(); }
+int stack_exec_backend_init(const char *program, int argc, char **argv)
+{
+#if defined(USE_IX) || defined(USE_MTCP)
+    /* Native argument parsers retain argv. Preserve the program + post-- args. */
+    static char **native_argv;
+    if (native_argv) { errno = EALREADY; return -1; }
+    if (argc < 0 || argc == INT_MAX || (argc && !argv)) { errno = EINVAL; return -1; }
+    native_argv = calloc((size_t)argc + 2, sizeof(*native_argv));
+    if (!native_argv) return -1;
+    native_argv[0] = (char *)program;
+    for (int i = 0; i < argc; ++i) native_argv[i + 1] = argv[i];
+#if defined(USE_IX)
+    return ix_init_global(argc + 1, native_argv);
+#else
+    cpu_set_t cpus;
+    CPU_ZERO(&cpus);
+    CPU_SET(0, &cpus);
+    if (sched_setaffinity(0, sizeof(cpus), &cpus)) return -1;
+    return mtcp_init_main(argc + 1, native_argv);
+#endif
+#elif defined(USE_TAS)
+    (void)program; (void)argc; (void)argv;
+    int rc = tas_init();
+    if (rc) return rc;
+    cpu_set_t cpus;
+    if (sched_getaffinity(0, sizeof(cpus), &cpus)) return -1;
+    CPU_CLR(0, &cpus);
+    /* Keep the native secondary EAL initialization, including CPUs above 63. */
+    char mask[CPU_SETSIZE / 4 + 1];
+    for (int i = 0; i < CPU_SETSIZE / 4; ++i) {
+        unsigned nibble = 0;
+        for (int bit = 0; bit < 4; ++bit)
+            if (CPU_ISSET(i * 4 + bit, &cpus)) nibble |= 1u << bit;
+        mask[CPU_SETSIZE / 4 - 1 - i] = "0123456789abcdef"[nibble];
+    }
+    mask[CPU_SETSIZE / 4] = 0;
+    char *args[] = { "tas", "--no-pci", "--proc-type", "secondary", "-c", mask, NULL };
+    rc = rte_eal_init(6, args);
+    return rc < 0 ? -1 : 0;
+#else
+    (void)program; (void)argc; (void)argv;
+    return 0;
+#endif
+}
+int stack_exec_backend_thread_init(const struct stack_worker_config *config)
+{
+    if (!config || config->index > INT_MAX || config->batch_depth > INT_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+#if defined(USE_IX) || defined(USE_MTCP)
+    if (current_claim) {
+        if (current_claim->index == config->index) return 0;
+        errno = EBUSY;
+        return -1;
+    }
+#if defined(USE_MTCP)
+    struct mtcp_conf conf;
+    if (mtcp_getconf(&conf)) return -1;
+    if (config->index >= (unsigned)conf.num_cores) { errno = EINVAL; return -1; }
+#endif
+    if (claim(config->index)) return -1;
+    int error = 0;
+#if defined(USE_IX)
+    int rc = ix_init_thread(config->batch_depth ? config->batch_depth : 1024, config->index);
+    if (rc) error = rc < 0 ? -rc : rc;
+    if (!error) {
+        int cpu = ix_get_coreid();
+        if (cpu < 0 || cpu >= CPU_SETSIZE) error = EINVAL;
+        else {
+            cpu_set_t cpus;
+            CPU_ZERO(&cpus);
+            CPU_SET(cpu, &cpus);
+            if (sched_setaffinity(0, sizeof(cpus), &cpus)) error = errno;
+        }
+    }
+#else
+    lem_mctx = mtcp_create_context(config->index);
+    if (!lem_mctx || mtcp_core_affinitize(config->index)) error = lem_errno() ? lem_errno() : EIO;
+#endif
+    if (error) {
+        stack_exec_backend_thread_fini();
+        errno = error;
+        return -1;
+    }
+#endif
+    return 0;
+}
+int stack_exec_backend_thread_fini(void)
+{
+    int rc = 0;
+#if defined(USE_IX) || defined(USE_MTCP)
+    if (!current_claim) return 0;
+    int saved = errno;
+#if defined(USE_IX)
+    ix_fini(); /* Final loop + flush submits the last callbacks' commands. */
+#else
+    if (lem_mctx) {
+        rc = mtcp_destroy_context_wait(lem_mctx, 5000);
+        if (rc) saved = lem_errno();
+        lem_mctx = NULL;
+        lem_network_epoll = -1;
+    }
+#endif
+    /* Claims deliberately stay reserved for the lifetime of the process. */
+    current_claim = NULL;
+    pthread_setspecific(cleanup_key, NULL);
+    errno = saved;
+#elif defined(USE_TAS)
+    /* ponytail: one final poll; backpressured teardown needs a native drain. */
+    tas_sync();
+#endif
+    return rc;
+}
+int stack_exec_backend_listen(int listenfd, int eventfd,
+                              const struct stack_worker_config *config)
+{
+    (void)listenfd; (void)eventfd; (void)config;
+    /* IX/mTCP/TAS install listeners in listen(), not in the event queue. */
+    return 0;
+}

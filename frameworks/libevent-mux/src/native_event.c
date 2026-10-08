@@ -1,0 +1,145 @@
+#define _GNU_SOURCE
+#include "event2/event-config.h"
+#include "event-internal.h"
+#include "evmap-internal.h"
+#include "backend.h"
+#include "native.h"
+#include <limits.h>
+#include <pthread.h>
+#include <stdlib.h>
+
+struct raw_base {
+    int epfd;
+    int context;
+    pthread_t owner;
+};
+static int owned(struct raw_base *state)
+{
+    if (!state || !stack_worker_active() || !pthread_equal(state->owner, pthread_self())) {
+        errno = EPERM;
+        return 0;
+    }
+#if defined(USE_IX) || defined(USE_MTCP)
+    if (state->context != lem_context_index()) { errno = EXDEV; return 0; }
+#endif
+    return 1;
+}
+void *lem_backend_init(struct event_base *base)
+{
+    (void)base;
+    struct raw_base *state = calloc(1, sizeof(*state));
+    if (!state) return NULL;
+    state->owner = pthread_self();
+#if defined(USE_IX) || defined(USE_MTCP)
+    state->context = lem_context_index();
+    if (state->context < 0) { free(state); errno = EPERM; return NULL; }
+#endif
+#if defined(USE_IX)
+    state->epfd = ix_epoll_create(1024);
+#elif defined(USE_MTCP)
+    if (lem_network_epoll >= 0) { free(state); errno = EOPNOTSUPP; return NULL; }
+    struct mtcp_conf conf;
+    if (mtcp_getconf(&conf)) { free(state); return NULL; }
+    if (conf.max_concurrency <= 0 || conf.max_concurrency > INT_MAX / 3) {
+        free(state); errno = EINVAL; return NULL;
+    }
+    state->epfd = mtcp_epoll_create(lem_mctx, conf.max_concurrency * 3);
+    if (state->epfd >= 0) lem_network_epoll = state->epfd;
+#elif defined(USE_TAS)
+    state->epfd = tas_epoll_create(1024);
+#endif
+    if (state->epfd < 0) { free(state); return NULL; }
+    return state;
+}
+static int control(struct raw_base *state, int op, int fd, short mask)
+{
+    /* Carry the complete event userdata union, never cast event layouts. */
+#if defined(USE_MTCP)
+    struct mtcp_epoll_event event = {0};
+#else
+    struct epoll_event event = {0};
+#endif
+    event.data.u64 = (uint64_t)fd;
+    if (mask & EV_READ) event.events |= EPOLLIN;
+    if (mask & EV_WRITE) event.events |= EPOLLOUT;
+#if defined(USE_IX)
+    return ix_epoll_ctl(state->epfd, op, fd, &event);
+#elif defined(USE_MTCP)
+    return mtcp_epoll_ctl(lem_mctx, state->epfd, op, fd, &event);
+#elif defined(USE_TAS)
+    return tas_epoll_ctl(state->epfd, op, fd, &event);
+#endif
+}
+static int update(struct event_base *base, int fd, short old, short mask)
+{
+    struct raw_base *state = base->evbase;
+    if (!owned(state)) return -1;
+    int op = !mask ? EPOLL_CTL_DEL : !old ? EPOLL_CTL_ADD : EPOLL_CTL_MOD;
+    if (!control(state, op, fd, mask)) return 0;
+    int error = lem_errno();
+    if (op == EPOLL_CTL_ADD && error == EEXIST)
+        return control(state, EPOLL_CTL_MOD, fd, mask);
+    if (op == EPOLL_CTL_MOD && error == ENOENT)
+        return control(state, EPOLL_CTL_ADD, fd, mask);
+    if (op == EPOLL_CTL_DEL && (error == ENOENT || error == EBADF)) return 0;
+    return -1;
+}
+int lem_backend_add(struct event_base *base, evutil_socket_t fd,
+                    short old, short events, void *info)
+{
+    (void)info;
+    if (events & ~(EV_READ | EV_WRITE)) { errno = ENOTSUP; return -1; }
+    return update(base, fd, old & (EV_READ | EV_WRITE), (old | events) & (EV_READ | EV_WRITE));
+}
+int lem_backend_del(struct event_base *base, evutil_socket_t fd,
+                    short old, short events, void *info)
+{
+    (void)info;
+    return update(base, fd, old & (EV_READ | EV_WRITE), (old & ~events) & (EV_READ | EV_WRITE));
+}
+int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
+{
+    (void)timeout;
+    struct raw_base *state = base->evbase;
+    if (!owned(state)) return -1;
+    /* These three engines require their native busy-poll execution model. */
+#if defined(USE_MTCP)
+    struct mtcp_epoll_event events[64];
+    int n = mtcp_epoll_wait(lem_mctx, state->epfd, events, 64, 0);
+#elif defined(USE_IX)
+    struct epoll_event events[64];
+    int n = ix_epoll_wait(state->epfd, events, 64, 0);
+#elif defined(USE_TAS)
+    struct epoll_event events[64];
+    int n = tas_epoll_wait(state->epfd, events, 64, 0);
+#endif
+    if (n < 0) return lem_errno() == EINTR ? 0 : -1;
+    for (int i = 0; i < n; ++i) {
+        short active = 0;
+        if (events[i].events & (EPOLLIN | EPOLLERR | EPOLLHUP)) active |= EV_READ;
+        if (events[i].events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) active |= EV_WRITE;
+        evmap_io_active_(base, (int)events[i].data.u64, active);
+    }
+    return 0;
+}
+void lem_backend_dealloc(struct event_base *base)
+{
+    struct raw_base *state = base->evbase;
+    if (!owned(state)) return;
+    lem_close(state->epfd);
+    free(state);
+}
+int lem_backend_listener(struct event_base *base, int fd, struct stack_worker *worker)
+{
+    struct raw_base *state = base->evbase;
+    if (!owned(state)) return -lem_errno();
+    return stack_worker_listen_epoll(worker, fd, state->epfd);
+}
+
+#if defined(USE_MTCP)
+_Static_assert(EPOLL_CTL_ADD == MTCP_EPOLL_CTL_ADD &&
+    EPOLL_CTL_MOD == MTCP_EPOLL_CTL_MOD && EPOLL_CTL_DEL == MTCP_EPOLL_CTL_DEL &&
+    EPOLLIN == MTCP_EPOLLIN && EPOLLOUT == MTCP_EPOLLOUT &&
+    EPOLLERR == MTCP_EPOLLERR && EPOLLHUP == MTCP_EPOLLHUP,
+    "mTCP event constants must match the native eventop");
+#endif

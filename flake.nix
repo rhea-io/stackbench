@@ -45,7 +45,7 @@
         # Independent network interfaces share only executor support.
         stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan; };
         socket-mux = import ./frameworks/socket-mux { inherit pkgs libs ix mtcp tas caladan stack-executor; };
-        libevent-mux = import ./frameworks/libevent-mux { inherit pkgs socket-mux; };
+        libevent-mux = import ./frameworks/libevent-mux { inherit pkgs libs ix mtcp tas caladan stack-executor; };
 
         # Benchmarks
         masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux; };

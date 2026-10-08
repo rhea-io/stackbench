@@ -1,4 +1,4 @@
-{ pkgs, socket-mux }:
+{ pkgs, libs, ix, mtcp, tas, caladan, stack-executor }:
 
 let
   makeLibeventMux =
@@ -8,18 +8,31 @@ let
     , local_dev ? false
     , sanitizer ? ""
     , compiler ? "gcc"
-    , socketMuxPkg ? socket-mux.makeSocketMux {
-        inherit backend profiling build_type local_dev sanitizer compiler;
-      }
     }:
-    (pkgs.libevent.override { sslSupport = false; static = true; }).overrideAttrs (old: {
+    let
+      executor = stack-executor.makeStackExecutor {
+        inherit backend profiling build_type local_dev sanitizer compiler;
+      };
+      raw =
+        if backend == "ix" then ix.makeIX { inherit profiling build_type sanitizer compiler; }
+        else if backend == "mtcp" then mtcp.makeMTCP { inherit profiling build_type sanitizer compiler; }
+        else if backend == "tas" then tas.makeTAS { inherit profiling build_type sanitizer compiler; }
+        else if backend == "caladan" then caladan.makeCaladan { inherit profiling build_type sanitizer compiler; }
+        else if backend == "linux" then null
+        else throw "Unsupported libevent-mux raw backend: ${backend}";
+      stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
+      deps = [ executor ] ++ pkgs.lib.optional (raw != null) raw;
+    in
+    (pkgs.libevent.override { inherit stdenv; sslSupport = false; static = true; }).overrideAttrs (old: {
       pname = "libevent-mux-${backend}";
       nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
-      buildInputs = (old.buildInputs or [ ]) ++ [ socketMuxPkg ];
-      propagatedBuildInputs = (old.propagatedBuildInputs or [ ]) ++ [ socketMuxPkg ];
+      buildInputs = (old.buildInputs or [ ]) ++ deps;
+      propagatedBuildInputs = (old.propagatedBuildInputs or [ ]) ++ deps;
       patches = (old.patches or [ ]) ++ [ ./libevent-mux.patch ];
       postPatch = (old.postPatch or "") + ''
         cp ${./include/libevent_mux.h} include/libevent_mux.h
+        cp -r ${./src} lem
+        chmod -R u+w lem
         cp ${./cmake/LibeventMuxConfig.cmake.in} cmake/LibeventMuxConfig.cmake.in
         cat ${./cmake/libevent-mux.cmake} >> CMakeLists.txt
       '';
@@ -29,15 +42,19 @@ let
         substituteInPlace "$dev/lib/cmake/libevent/LibeventTargets-static.cmake" \
           --replace-fail "\''${_IMPORT_PREFIX}/include" "$dev/include"
       '';
+      NIX_ENFORCE_NO_NATIVE = 0;
+      dontStrip = backend == "ix" || pkgs.lib.toLower build_type == "debug";
+      cmakeBuildType = build_type;
       cmakeFlags = [
         "-DEVENT__LIBRARY_TYPE=STATIC"
         "-DEVENT__DISABLE_OPENSSL=ON"
         "-DEVENT__DISABLE_TESTS=ON"
         "-DEVENT__DISABLE_SAMPLES=ON"
         "-DEVENT__DISABLE_BENCHMARK=ON"
-        "-DLIBEVENT_MUX_SOCKET_PREFIX=${socketMuxPkg}"
+        "-DLIBEVENT_MUX_BACKEND=${backend}"
+        "-DLIBEVENT_MUX_EXECUTOR_PREFIX=${executor}"
       ];
-      passthru = (old.passthru or { }) // { inherit socketMuxPkg; };
+      passthru = (old.passthru or { }) // { inherit executor; backendLibs = raw; };
     });
 in
 {

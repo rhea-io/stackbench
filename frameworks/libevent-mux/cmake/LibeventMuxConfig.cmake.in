@@ -1,4 +1,4 @@
-# Reject an already imported dependency from another package/runtime.
+include(CMakeFindDependencyMacro)
 function(_libevent_mux_check_archive target archive)
   get_filename_component(expected "${archive}" REALPATH)
   get_target_property(configurations ${target} IMPORTED_CONFIGURATIONS)
@@ -10,26 +10,43 @@ function(_libevent_mux_check_archive target archive)
     get_target_property(location ${target} IMPORTED_LOCATION_${configuration})
     get_filename_component(actual "${location}" REALPATH)
     if(NOT actual STREQUAL expected)
-      message(FATAL_ERROR "LibeventMux dependency conflict: ${target} uses ${location}, expected ${archive}")
+      message(FATAL_ERROR "LibeventMux dependency conflict: ${target}")
     endif()
   endforeach()
 endfunction()
+set(StackExecutor_DIR "@LIBEVENT_MUX_EXECUTOR_PREFIX@/lib/cmake/StackExecutor")
+find_dependency(StackExecutor CONFIG)
+_libevent_mux_check_archive(StackExecutor::executor
+  "@LIBEVENT_MUX_EXECUTOR_PREFIX@/lib/libstack_executor.a")
+if(NOT STACK_EXECUTOR_BACKEND STREQUAL "@LIBEVENT_MUX_BACKEND@")
+  message(FATAL_ERROR "LibeventMux and StackExecutor backends differ")
+endif()
+if("@LIBEVENT_MUX_BACKEND@" STREQUAL "caladan")
+  find_dependency(Caladan CONFIG)
+elseif("@LIBEVENT_MUX_BACKEND@" STREQUAL "ix")
+  find_dependency(IX CONFIG)
+elseif("@LIBEVENT_MUX_BACKEND@" STREQUAL "mtcp")
+  find_dependency(MTCP CONFIG)
+elseif("@LIBEVENT_MUX_BACKEND@" STREQUAL "tas")
+  find_dependency(TAS CONFIG)
+  find_dependency(PkgConfig)
+  pkg_check_modules(DPDK REQUIRED IMPORTED_TARGET libdpdk)
+endif()
 
-include(CMakeFindDependencyMacro)
-# Pin the exact mux dependency even if the consumer has another prefix/cache entry.
-set(SocketMux_DIR "@LIBEVENT_MUX_SOCKET_PREFIX@/lib/socketmux")
-find_dependency(SocketMux CONFIG)
-_libevent_mux_check_archive(socket_mux "@LIBEVENT_MUX_SOCKET_PREFIX@/lib/libsocket_mux.a")
-
-# Use this package's static exports directly, never a system LibeventConfig.
+# Import our static libevent, not a system LibeventConfig.
 include("${CMAKE_CURRENT_LIST_DIR}/../libevent/LibeventTargets-static.cmake")
 foreach(component core extra pthreads)
   _libevent_mux_check_archive(libevent::${component}
     "@CMAKE_INSTALL_PREFIX@/lib/libevent_${component}.a")
 endforeach()
-
 if(NOT TARGET LibeventMux::event)
   add_library(LibeventMux::event INTERFACE IMPORTED)
+  # Resolve the frontend-owned executor hooks even for worker-only consumers.
   set_target_properties(LibeventMux::event PROPERTIES
-    INTERFACE_LINK_LIBRARIES "libevent::extra;libevent::core;socket_mux_workers")
+    INTERFACE_LINK_LIBRARIES "libevent::extra;libevent::core;StackExecutor::workers"
+    INTERFACE_LINK_OPTIONS "LINKER:--undefined=stack_exec_backend_init")
 endif()
+function(libevent_mux_configure_workers target)
+  target_link_libraries(${target} PRIVATE LibeventMux::event)
+  stack_executor_configure_workers(${target} ${ARGN})
+endfunction()

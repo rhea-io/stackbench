@@ -1,0 +1,20 @@
+#ifndef LEM_NATIVE_H
+#define LEM_NATIVE_H
+#include "libevent_mux.h"
+#include "stack_exec_backend.h"
+#include <errno.h>
+#include <sys/epoll.h>
+#if defined(USE_IX)
+#define NO_DUNE
+#include <ix_socket.h>
+#elif defined(USE_MTCP)
+#include <mtcp_api.h>
+#include <mtcp_epoll.h>
+extern _Thread_local mctx_t lem_mctx;
+extern _Thread_local int lem_network_epoll;
+#elif defined(USE_TAS)
+#include <tas_sockets.h>
+#endif
+/* Context indices are permanently claimed: neither IX nor mTCP supports reuse. */
+int lem_context_index(void);
+#endif
