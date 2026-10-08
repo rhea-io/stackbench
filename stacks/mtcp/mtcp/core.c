@@ -77,6 +77,15 @@ static pthread_t ccp_recv_thread[MAX_CPUS] = {0};
 /*----------------------------------------------------------------------------*/
 static sem_t g_init_sem[MAX_CPUS];
 static int running[MAX_CPUS] = {0};
+/* Cold-path state survives both waiter timeout and native context teardown.
+ * Native contexts have one application owner; teardown consumes its handle. */
+static pthread_mutex_t shutdown_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t shutdown_cond = PTHREAD_COND_INITIALIZER;
+static struct {
+	int started;
+	int result;
+} shutdown_state[MAX_CPUS];
+
 /*----------------------------------------------------------------------------*/
 mtcp_sighandler_t app_signal_handler;
 static int sigint_cnt[MAX_CPUS] = {0};
@@ -876,6 +885,48 @@ StopListeners(mtcp_manager_t mtcp)
 	/* Listener allocations stay alive for any accept waiter, as at teardown
 	 * before this repair; only their engine-owned flows/hash entries retire. */
 }
+/* Only the engine calls this, after application queues and TX submission.
+ * ponytail: shutdown-only table scan; add an index only if shutdown cost matters. */
+static int
+PendingLocalCloses(mtcp_manager_t mtcp)
+{
+	tcp_stream *stream;
+	unsigned i;
+
+	if (!StreamQueueIsEmpty(mtcp->closeq) ||
+			!StreamQueueIsEmpty(mtcp->resetq) ||
+			!StreamQueueIsEmpty(mtcp->destroyq) ||
+			mtcp->closeq_int->count || mtcp->resetq_int->count)
+		return TRUE;
+	for (i = 0; i < mtcp->tcp_flow_table->bins; i++) {
+		TAILQ_FOREACH(stream, &mtcp->tcp_flow_table->ht_table[i], rcvvar->he_link) {
+			struct tcp_send_vars *snd = stream->sndvar;
+			if (snd->on_closeq || snd->on_closeq_int ||
+					snd->on_resetq || snd->on_resetq_int ||
+					(stream->state == TCP_ST_CLOSED && snd->on_control_list))
+				return TRUE;
+			/* These states are entered only after the peer ACKs our FIN;
+			 * LAST_ACK instead removes the stream on that ACK. */
+			if (stream->state != TCP_ST_FIN_WAIT_2 &&
+					stream->state != TCP_ST_TIME_WAIT && (stream->closed ||
+					stream->state == TCP_ST_FIN_WAIT_1 ||
+					stream->state == TCP_ST_CLOSING ||
+					stream->state == TCP_ST_LAST_ACK))
+				return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+static void
+CompleteShutdown(struct mtcp_thread_context *ctx, int error)
+{
+	pthread_mutex_lock(&shutdown_lock);
+	shutdown_state[ctx->cpu].result = ctx->exit ? ECANCELED :
+			(ctx->drain_error ? ctx->drain_error : error);
+	pthread_cond_broadcast(&shutdown_cond);
+	pthread_mutex_unlock(&shutdown_lock);
+}
 /*----------------------------------------------------------------------------*/
 void
 RunMainLoop(struct mtcp_thread_context *ctx)
@@ -888,6 +939,7 @@ RunMainLoop(struct mtcp_thread_context *ctx)
 	uint32_t ts, ts_prev;
 	int thresh;
 	int listeners_stopped = FALSE;
+	int drain_reported = FALSE;
 
 	gettimeofday(&cur_ts, NULL);
 	TRACE_DBG("CPU %d: mtcp thread running.\n", ctx->cpu);
@@ -903,9 +955,15 @@ RunMainLoop(struct mtcp_thread_context *ctx)
 		mtcp->cur_ts = ts;
 
 		/* Listener commands must progress even without any TCP flows. */
-		if (ctx->done && !listeners_stopped) {
-			StopListeners(mtcp);
-			listeners_stopped = TRUE;
+		if (ctx->done) {
+			if (!listeners_stopped) {
+				StopListeners(mtcp);
+				listeners_stopped = TRUE;
+			} else if (!drain_reported && !PendingLocalCloses(mtcp)) {
+				/* The previous iteration submitted TX after processing closes. */
+				CompleteShutdown(ctx, 0);
+				drain_reported = TRUE;
+			}
 		} else if (!listeners_stopped) {
 			HandleListenerCommand(mtcp, FALSE);
 		}
@@ -975,6 +1033,7 @@ RunMainLoop(struct mtcp_thread_context *ctx)
 			dpdk_send_pkts(ctx, tx_inf);
 		}
 
+
 		if (ts != ts_prev) {
 			ts_prev = ts;
 			if (ctx->cpu == mtcp_master) {
@@ -995,6 +1054,14 @@ RunMainLoop(struct mtcp_thread_context *ctx)
 	/* Close the submission gate before the engine destroys its context. */
 	if (!listeners_stopped)
 		StopListeners(mtcp);
+	if (!ctx->exit) {
+		/* Also flush when shutdown began with no flows. */
+		WritePacketsToChunks(mtcp, ts);
+		for (tx_inf = 0; tx_inf < CONFIG.eths_num; tx_inf++)
+			dpdk_send_pkts(ctx, tx_inf);
+	}
+	CompleteShutdown(ctx, ctx->exit ? ECANCELED :
+			(PendingLocalCloses(mtcp) ? EIO : 0));
 
 #if TESTING
 	DestroyRemainingFlows(mtcp);
@@ -1333,7 +1400,11 @@ MTCPRunThread(void *arg)
 	SQ_LOCK_INIT(&ctx->destroyq_lock, "ctx->destroyq_lock", exit(-1));
 
 	/* remember this context pointer for signal processing */
+	pthread_mutex_lock(&shutdown_lock);
+	shutdown_state[cpu].started = TRUE;
+	shutdown_state[cpu].result = EINPROGRESS;
 	g_pctx[cpu] = ctx;
+	pthread_mutex_unlock(&shutdown_lock);
 	/* Do not fault in DPDK's unused virtual-address reservations. */
 	if (mlockall(MCL_CURRENT | MCL_ONFAULT) != 0)
 		perror("mlockall");
@@ -1377,7 +1448,7 @@ MTCPRunThread(void *arg)
 #endif
 	DestroyHashtable(g_mtcp[cpu]->listeners);
 
-	TRACE_DBG("MTCP thread %d finished.\n", ctx->cpu);
+	TRACE_DBG("MTCP thread %d finished.\n", cpu);
 
 	return 0;
 }
@@ -1540,10 +1611,63 @@ mtcp_create_context(int cpu)
 void
 mtcp_destroy_context(mctx_t mctx)
 {
-  	struct mtcp_thread_context *ctx = g_pctx[mctx->cpu];
-  	if (ctx != NULL)
-    		ctx->done = 1;
+	pthread_mutex_lock(&shutdown_lock);
+	struct mtcp_thread_context *ctx = g_pctx[mctx->cpu];
+	if (ctx != NULL)
+		ctx->done = 1;
+	pthread_mutex_unlock(&shutdown_lock);
 	free(mctx);
+}
+/*----------------------------------------------------------------------------*/
+int
+mtcp_destroy_context_wait(mctx_t mctx, unsigned timeout_ms)
+{
+	struct mtcp_thread_context *ctx;
+	struct timespec deadline = {0};
+	int cpu, error = 0;
+
+	if (!mctx || !timeout_ms || mctx->cpu < 0 || mctx->cpu >= MAX_CPUS) {
+		errno = EINVAL;
+		return -1;
+	}
+	cpu = mctx->cpu;
+	if (clock_gettime(CLOCK_MONOTONIC, &deadline) < 0)
+		error = errno;
+	deadline.tv_sec += timeout_ms / 1000;
+	deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000;
+	if (deadline.tv_nsec >= 1000000000) {
+		deadline.tv_sec++;
+		deadline.tv_nsec -= 1000000000;
+	}
+
+	pthread_mutex_lock(&shutdown_lock);
+	ctx = g_pctx[cpu];
+	if (!shutdown_state[cpu].started) {
+		pthread_mutex_unlock(&shutdown_lock);
+		errno = EINVAL;
+		return -1;
+	}
+	if (ctx) {
+		ctx->done = 1;
+		if (pthread_equal(pthread_self(), ctx->thread))
+			error = EDEADLK;
+	}
+	while (!error && shutdown_state[cpu].result == EINPROGRESS) {
+		error = pthread_cond_clockwait(&shutdown_cond, &shutdown_lock,
+				CLOCK_MONOTONIC, &deadline);
+	}
+	if (!error)
+		error = shutdown_state[cpu].result;
+	/* Force-exit is never evidence of a successful drain. */
+	if (g_pctx[cpu] && g_pctx[cpu]->exit)
+		error = ECANCELED;
+	pthread_mutex_unlock(&shutdown_lock);
+	free(mctx);
+	if (error) {
+		errno = error;
+		return -1;
+	}
+	return 0;
 }
 /*----------------------------------------------------------------------------*/
 void
@@ -1663,12 +1787,17 @@ mtcp_free_context(mctx_t mctx)
 
 	//TRACE_INFO("MTCP thread %d destroyed.\n", mctx->cpu);
 	dpdk_destroy_handle(ctx);
+	pthread_mutex_lock(&shutdown_lock);
+	if (ctx->exit)
+		shutdown_state[mctx->cpu].result = ECANCELED;
+	g_pctx[mctx->cpu] = NULL;
+	pthread_cond_broadcast(&shutdown_cond);
 	free(ctx);
+	pthread_mutex_unlock(&shutdown_lock);
 	if (g_logctx[mctx->cpu]) {
 		free(g_logctx[mctx->cpu]);
 		g_logctx[mctx->cpu] = NULL;
 	}
-	g_pctx[mctx->cpu] = NULL;
 }
 /*----------------------------------------------------------------------------*/
 mtcp_sighandler_t

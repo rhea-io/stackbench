@@ -365,9 +365,9 @@ struct mtcp_thread_context
 {
 	int cpu;
 	pthread_t thread;
-	uint8_t done:1,
-			exit:1,
-			interrupt:1;
+	_Atomic uint8_t done, exit;
+	uint8_t interrupt:1;
+	int drain_error; /* Engine-owned, sticky failure during shutdown. */
 
 	struct mtcp_manager* mtcp_manager;
 

@@ -69,6 +69,13 @@ mtcp_create_context(int cpu);
 void
 mtcp_destroy_context(mctx_t mctx);
 
+/* Consume a valid context, waiting only for pending local closes, not peer FIN.
+ * Returns 0 after drain, or -1/errno (ETIMEDOUT, ECANCELED on force-exit).
+ * Invalid arguments (including timeout_ms == 0) leave the handle untouched.
+ * Already-stopped contexts return their recorded drain result. */
+int
+mtcp_destroy_context_wait(mctx_t mctx, unsigned timeout_ms);
+
 typedef void (*mtcp_sighandler_t)(int);
 
 mtcp_sighandler_t

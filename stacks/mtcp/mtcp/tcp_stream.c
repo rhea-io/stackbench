@@ -1,4 +1,5 @@
 #include "tcp_stream.h"
+#include <errno.h>
 #include "fhash.h"
 #include "tcp_in.h"
 #include "tcp_out.h"
@@ -461,6 +462,13 @@ DestroyTCPStream(mtcp_manager_t mtcp, tcp_stream *stream)
 	int bound_addr = FALSE;
 	uint8_t *sa, *da;
 	int ret;
+
+	/* Retirement on loss is not proof that the peer received our FIN. */
+	if (mtcp->ctx->done && stream->closed &&
+			(stream->close_reason == TCP_CONN_FAIL ||
+			 stream->close_reason == TCP_CONN_LOST ||
+			 stream->close_reason == TCP_TIMEDOUT))
+		mtcp->ctx->drain_error = ETIMEDOUT;
 
 #ifdef DUMP_STREAM
 	if (stream->close_reason != TCP_ACTIVE_CLOSE &&
