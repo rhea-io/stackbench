@@ -2419,7 +2419,7 @@ static void socket_reuseport(int fd)
 #if defined (H2O_USE_SOCKET_MUX_POLL)
     int opt = 1;
     if (mux_setsockopt(fd, SOL_SOCKET, H2O_SO_REUSEPORT, &opt, sizeof(opt)) != 0)
-        fprintf(stderr, "[warning] setsockopt(SO_REUSEPORT) failed:%s\n", strerror(errno));
+        fprintf(stderr, "[warning] setsockopt(SO_REUSEPORT) failed:%s\n", strerror(mux_errno()));
 #else
     int opt = 1;
     if (setsockopt(fd, SOL_SOCKET, H2O_SO_REUSEPORT, &opt, sizeof(opt)) != 0)
@@ -4745,13 +4745,20 @@ static void create_per_thread_listeners(void)
 }
 #endif
 
+static int run_server(int argc, char **argv);
+static int configure_and_run(int argc, char **argv);
+static struct {
+    const char *cmd;
+    const char *config_file;
+} startup;
+
 int main(int argc, char **argv)
 {
     cmd_argc = argc;
     cmd_argv = argv;
 
     const char *cmd = argv[0], *opt_config_file = H2O_CONFIG_PATH;
-    int n, error_log_fd = -1;
+    int n;
     size_t num_procs = h2o_numproc();
 
     h2o_vector_reserve(NULL, &conf.thread_map, num_procs);
@@ -4892,13 +4899,6 @@ int main(int argc, char **argv)
     }
     fprintf(stderr, "remain %d arguments \n", argc);
 
-    struct mux_initializer mux_initializer = {
-        .program = "h2o",
-        .argc = argc,
-        .argv = argv
-    };
-    if (conf.run_mode == RUN_MODE_WORKER && mux_init(&mux_initializer) < 0)
-        h2o_fatal("socket-mux initialization failed");
     if (getenv(SERVER_STARTER_PORT) != NULL && !(mux_worker_capabilities() & MUX_WORKER_NATIVE_SOCKETS)) {
         fprintf(stderr, "inherited Server::Starter listeners require native socket worker capability\n");
         return EX_CONFIG;
@@ -4906,6 +4906,34 @@ int main(int argc, char **argv)
     if (!(mux_worker_capabilities() & MUX_WORKER_BLOCKING_CALLS))
         h2o_socket_buffer_mmap_settings.threshold = SIZE_MAX;
 #endif
+
+    startup.cmd = cmd;
+    startup.config_file = opt_config_file;
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    if (conf.run_mode == RUN_MODE_WORKER) {
+        char **controller_argv = h2o_mem_alloc(((size_t)argc + 3) * sizeof(*controller_argv));
+        controller_argv[0] = cmd_argv[0];
+        controller_argv[1] = "--";
+        for (int i = 0; i != argc; ++i)
+            controller_argv[i + 2] = argv[i];
+        controller_argv[argc + 2] = NULL;
+        int ret = mux_controller_run(argc + 2, controller_argv, configure_and_run);
+        free(controller_argv);
+        if (ret < 0) {
+            fprintf(stderr, "socket-mux controller failed: %d\n", ret);
+            return EX_OSERR;
+        }
+        return ret;
+    }
+#endif
+    return configure_and_run(0, NULL);
+}
+
+static int configure_and_run(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    const char *cmd = startup.cmd, *opt_config_file = startup.config_file;
 
     /* setup conf.server_starter */
     if ((conf.server_starter.num_fds = h2o_server_starter_get_fds(&conf.server_starter.fds)) == SIZE_MAX)
@@ -5014,6 +5042,15 @@ int main(int argc, char **argv)
         printf("configuration OK\n");
         return 0;
     }
+
+    return run_server(0, NULL);
+}
+
+static int run_server(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    int error_log_fd = -1;
 
     if (getenv("H2O_VIA_MASTER") != NULL) {
         /* pid_file and error_log are the directives that are handled by the master process (invoking start_server) */

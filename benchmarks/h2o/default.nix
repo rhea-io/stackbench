@@ -57,6 +57,7 @@ in
   default = makeH2O { };
   linux = makeH2O { backend = "linux"; };
   caladan = makeH2O { backend = "caladan"; };
+  seastar = makeH2O { backend = "seastar"; };
   ix = makeH2O { backend = "ix"; };
   mtcp = makeH2O { backend = "mtcp"; };
   tas = makeH2O { backend = "tas"; };
