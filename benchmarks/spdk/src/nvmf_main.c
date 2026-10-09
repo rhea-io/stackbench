@@ -15,7 +15,11 @@
 #include <evalsync.h>
 #ifdef SPDK_WORKER_EXECUTION
 #include "worker_execution.h"
+#include <socket_mux_worker.h>
 #endif
+
+static struct spdk_app_opts opts;
+static int nvmf_run(int argc, char **argv);
 
 static void nvmf_usage(void) {}
 
@@ -24,16 +28,21 @@ enum { SOCKET_MUX_OPTION_EXTRA_MAGIC_VAL = 317 };
 #ifdef SOCKET_MUX
 static char *socket_mux_option_str = NULL;
 
-static int init_socket_mux() {
+static int run_socket_mux(void) {
     enum { kMaxArgs = 64 };
-    int argc = 0;
-    char *argv[kMaxArgs];
+    int argc = 2;
+    char *argv[kMaxArgs + 2] = {"spdk-nvmf", "--"};
     char *p2;
 
     if (socket_mux_option_str != NULL) {
         p2 = strtok(socket_mux_option_str, " ");
 
-        while (p2 != NULL && argc < kMaxArgs - 1) {
+        while (p2 != NULL) {
+            if (argc == kMaxArgs + 1) {
+                fprintf(stderr, "Too many --socket-mux-extras arguments\n");
+                errno = E2BIG;
+                return 1;
+            }
             argv[argc++] = p2;
             p2 = strtok(NULL, " ");
         }
@@ -41,10 +50,18 @@ static int init_socket_mux() {
 
     argv[argc] = NULL;
 
+#ifdef SPDK_WORKER_EXECUTION
+    int rc = mux_controller_run(argc, argv, nvmf_run);
+    return rc < 0 ? 1 : rc;
+#else
     struct mux_initializer mux_initializer = {
-        .program = "spdk-nvmf", .argc = argc, .argv = argv
+        .program = argv[0], .argc = argc - 2, .argv = argv + 2
     };
-    return mux_init(&mux_initializer);
+    if (mux_init(&mux_initializer) < 0) {
+        return 1;
+    }
+    return nvmf_run(1, argv);
+#endif
 }
 
 static int nvmf_parse_arg(int ch, char *arg) {
@@ -71,7 +88,6 @@ static void nvmf_tgt_started(void *arg1) {
 
 int main(int argc, char **argv) {
     int rc;
-    struct spdk_app_opts opts = {};
 
     static struct option long_options[] = {{"socket-mux-extras",
                                             required_argument, NULL,
@@ -91,7 +107,19 @@ int main(int argc, char **argv) {
     }
 
 #ifdef SOCKET_MUX
-    if (init_socket_mux() < 0 || spdk_sock_set_default_impl("utcp") != 0) {
+    return run_socket_mux();
+#else
+    return nvmf_run(argc, argv);
+#endif
+}
+
+static int nvmf_run(int argc, char **argv) {
+    int rc;
+    (void)argc;
+    (void)argv;
+
+#ifdef SOCKET_MUX
+    if (spdk_sock_set_default_impl("utcp") != 0) {
         return 1;
     }
     /* The mux may own EAL (IX/TAS); Linux/Lyco normally leave it to SPDK. */

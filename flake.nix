@@ -150,6 +150,7 @@
               mtcp = spdk.mtcp;
               tas = spdk.tas;
               caladan = spdk.caladan;
+              seastar = spdk.seastar;
               lyco = spdk.lyco;
               make = spdk.makeSpdk;
             };

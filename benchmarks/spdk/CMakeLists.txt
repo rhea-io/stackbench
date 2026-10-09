@@ -32,7 +32,7 @@ if (PROFILING)
     SET(PROFILING_FLAGS -g -ggdb -gdwarf -fno-omit-frame-pointer -fno-optimize-sibling-calls "$<$<C_COMPILER_ID:GNU>:-fno-shrink-wrap>")
 endif()
 
-find_package(evalsync REQUIRED)
 find_package(SocketMux REQUIRED)
+find_package(evalsync REQUIRED)
 
 add_subdirectory(src)

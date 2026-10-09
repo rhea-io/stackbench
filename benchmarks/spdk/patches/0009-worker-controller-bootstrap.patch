@@ -1,0 +1,33 @@
+--- a/lib/event/app.c
++++ b/lib/event/app.c
+@@ -19,6 +19,7 @@
+ #include "spdk/scheduler.h"
+ #include "spdk/rpc.h"
+ #include "spdk/util.h"
++#include "spdk/worker.h"
+ 
+ #define SPDK_APP_DEFAULT_LOG_LEVEL		SPDK_LOG_NOTICE
+ #define SPDK_APP_DEFAULT_LOG_PRINT_LEVEL	SPDK_LOG_INFO
+@@ -771,7 +772,9 @@
+ 		return 1;
+ 	}
+ 
+-	spdk_cpuset_set_cpu(&tmp_cpumask, spdk_env_get_current_core(), true);
++	/* A managed runtime may own EAL on a different thread than this controller. */
++	spdk_cpuset_set_cpu(&tmp_cpumask, g_spdk_worker_ops ?
++			   spdk_env_get_main_core() : spdk_env_get_current_core(), true);
+ 
+ 	/* Now that the reactors have been initialized, we can create the app thread. */
+ 	spdk_thread_create("app_thread", &tmp_cpumask);
+--- a/lib/event/reactor.c
++++ b/lib/event/reactor.c
+@@ -260,7 +260,8 @@
+ 		reactor_construct(&g_reactors[i], i);
+ 	}
+ 
+-	current_core = spdk_env_get_current_core();
++	/* Select the bootstrap reactor without assigning the controller an EAL ID. */
++	current_core = g_spdk_worker_ops ? spdk_env_get_main_core() : spdk_env_get_current_core();
+ 	reactor = spdk_reactor_get(current_core);
+ 	assert(reactor != NULL);
+ 	g_scheduling_reactor = reactor;

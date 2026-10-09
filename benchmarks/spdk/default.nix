@@ -34,7 +34,10 @@ let
           ./patches/0005-current-dpdk-and-external-init.patch
           ./patches/0006-support-exact-dpdk-24.11.0-and-25.07.0.patch
           ./patches/0007-count-enabled-eal-cores.patch
-        ] ++ pkgs.lib.optional (backend == "caladan") ./patches/0008-worker-execution.patch;
+        ] ++ pkgs.lib.optionals socketMuxPkg.requiresWorkerExecution [
+          ./patches/0008-worker-execution.patch
+          ./patches/0009-worker-controller-bootstrap.patch
+        ];
         NIX_ENFORCE_NO_NATIVE = 0;
         buildInputs = with pkgs; [ cunit dpdk libbsd numactl ncurses ];
         propagatedBuildInputs = with pkgs; [ libuuid openssl liburing libaio ];
@@ -69,7 +72,7 @@ let
         "-DCMAKE_BUILD_TYPE=${build_type}"
         "-DPROFILING=${if profiling then "ON" else "OFF"}"
         "-DSANITIZER=${sanitizer}"
-        "-DSPDK_WORKER_EXECUTION=${if backend == "caladan" then "ON" else "OFF"}"
+        "-DSPDK_WORKER_EXECUTION=${if socketMuxPkg.requiresWorkerExecution then "ON" else "OFF"}"
       ];
       doCheck = backend == "linux";
       checkPhase = "ctest --output-on-failure";
@@ -90,5 +93,6 @@ in
   mtcp = makeSpdk { backend = "mtcp"; };
   tas = makeSpdk { backend = "tas"; };
   caladan = makeSpdk { backend = "caladan"; };
+  seastar = makeSpdk { backend = "seastar"; };
   lyco = makeSpdk { backend = "lyco"; };
 }
