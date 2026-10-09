@@ -1,0 +1,12 @@
+--- a/src/net/dpdk.cc
++++ b/src/net/dpdk.cc
+@@ -1519,6 +1519,9 @@
+         }
+ 
+         port_conf.rxmode.mq_mode = RTE_ETH_MQ_RX_RSS;
++        // Queue steering alone does not request per-packet RSS hash metadata.
++        port_conf.rxmode.offloads |=
++            _dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_RSS_HASH;
+         /* enable all supported rss offloads */
+         port_conf.rx_adv_conf.rss_conf.rss_hf = _dev_info.flow_type_rss_offloads;
+         if (_dev_info.hash_key_size) {

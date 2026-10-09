@@ -1,0 +1,14 @@
+--- a/src/net/dpdk.cc
++++ b/src/net/dpdk.cc
+@@ -1586,8 +1586,9 @@
+         _hw_features.tx_csum_ip_offload = 1;
+     }
+ 
+-    // TSO is supported starting from DPDK v1.8
+-    if (_dev_info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_TSO) {
++    // This packet builder requires IPv4 checksum offload for TSO. Otherwise
++    // retain native TCP's software segmentation and IPv4 checksum generation.
++    if ((_dev_info.tx_offload_capa & RTE_ETH_TX_OFFLOAD_TCP_TSO) && _hw_features.tx_csum_ip_offload) {
+         printf("TSO is supported\n");
+         _hw_features.tx_tso = 1;
+     }

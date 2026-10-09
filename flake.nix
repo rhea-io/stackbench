@@ -41,6 +41,7 @@
         mtcp = import ./stacks/mtcp { inherit pkgs libs; };
         tas = import ./stacks/tas { inherit pkgs libs; };
         caladan = import ./stacks/caladan { inherit pkgs libs; };
+        seastar = import ./stacks/seastar { inherit pkgs libs; };
 
         # Independent network interfaces share only executor support.
         stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan; };
@@ -73,6 +74,10 @@
             caladan = {
               default = caladan.default;
               make = caladan.makeCaladan;
+            };
+            seastar = {
+              default = seastar.default;
+              make = seastar.makeSeastar;
             };
           };
 
@@ -171,7 +176,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas caladan stack-executor socket-mux libevent-mux masstree h2o spdk memcached;
+          inherit evalsync libs ix mtcp tas caladan seastar stack-executor socket-mux libevent-mux masstree h2o spdk memcached;
         };
 
         devShells.default = pkgs.mkShell {
