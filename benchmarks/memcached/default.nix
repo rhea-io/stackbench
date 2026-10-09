@@ -90,6 +90,7 @@ in
   mtcp = makeMemcached { backend = "mtcp"; };
   tas = makeMemcached { backend = "tas"; };
   caladan = makeMemcached { backend = "caladan"; };
+  seastar = makeMemcached { backend = "seastar"; };
   debug = makeMemcached { build_type = "Debug"; };
   profile = makeMemcached { profiling = true; };
 }

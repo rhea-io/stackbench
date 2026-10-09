@@ -160,6 +160,7 @@
               mtcp = memcached.mtcp;
               tas = memcached.tas;
               caladan = memcached.caladan;
+              seastar = memcached.seastar;
               make = memcached.makeMemcached;
             };
           };
