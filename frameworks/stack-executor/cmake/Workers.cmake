@@ -8,7 +8,7 @@ set_property(TARGET stack_executor_workers PROPERTY INTERFACE_STACK_WORKER_LIBC_
 set_property(TARGET stack_executor_workers_errno PROPERTY INTERFACE_STACK_WORKER_LIBC_VARIANT errno)
 set_property(TARGET stack_executor_workers stack_executor_workers_errno APPEND PROPERTY
     COMPATIBLE_INTERFACE_STRING STACK_WORKER_LIBC_VARIANT)
-if(BACKEND STREQUAL "caladan")
+if(BACKEND STREQUAL "caladan" OR BACKEND STREQUAL "seastar")
     enable_language(CXX)
     add_library(stack_executor_worker_libc STATIC src/worker_libc.cc)
     target_link_libraries(stack_executor_worker_libc PUBLIC stack_executor stdc++)

@@ -7,11 +7,17 @@
 extern "C" {
 #endif
 
-/* One frontend provider per executable; resolved directly at link time. */
+/* One frontend provider per executable; resolved directly at link time.
+ * Seastar: init runs on the native controller before executor-owned runtime
+ * startup. Do not start app_template here; argv is forwarded by the executor.
+ * Seastar thread_init/fini return negative errno directly (including -EPERM),
+ * not syscall-style -1 plus errno. Init/listen retain syscall-style support. */
 int stack_exec_backend_init(const char *program, int argc, char **argv);
 int stack_exec_backend_thread_init(const struct stack_worker_config *config);
 /* Return zero or negative errno. IX/mTCP also clean up after failed init;
- * Caladan clears current-worker membership before releasing its task context. */
+ * Caladan clears current-worker membership before releasing its task context.
+ * Seastar calls fini even after failed init, inside its managed worker; drain
+ * owned futures here. Worker-local storage is freed only after fini returns. */
 int stack_exec_backend_thread_fini(void);
 int stack_exec_backend_listen(int listenfd, int eventfd,
                               const struct stack_worker_config *config);

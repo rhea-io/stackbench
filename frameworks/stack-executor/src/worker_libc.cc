@@ -115,10 +115,12 @@ VARIADIC(__snprintf_chk, (char* s, size_t n, int flag, size_t size, const char* 
 #include <linux/fs.h>
 #include <linux/sockios.h>
 #include <linux/vfio.h>
+#if defined(USE_CALADAN)
 #include <base/compiler.h>
 #define __user
 #include <ksched/ksched.h>
 #undef __user
+#endif
 
 /* Native descriptors ONLY, never backend dispatch. The opt-in profile requires
  * nonblocking sockets/control fds, epoll timeout 0, and local control files.
@@ -226,13 +228,18 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...)
 {
     worker_libc_guard guard;
     switch (request) {
-    case FIOCLEX: case FIONCLEX: case KSCHED_IOC_GET_USER_API_VER:
+    case FIOCLEX: case FIONCLEX:
+#if defined(USE_CALADAN)
+    case KSCHED_IOC_GET_USER_API_VER:
+#endif
         return __real_ioctl(fd, request);
+#if defined(USE_CALADAN)
     case KSCHED_IOC_UINTR_SETUP_USER: {
         va_list a; va_start(a, request);
         auto handler = va_arg(a, void (*)(void)); va_end(a);
         return __real_ioctl(fd, request, handler);
     }
+#endif
     case FIONBIO: case FIONREAD: case SIOCGIFFLAGS:
     case BLKGETSIZE64: case BLKSSZGET:
     case VFIO_IOMMU_MAP_DMA: case VFIO_IOMMU_UNMAP_DMA: {

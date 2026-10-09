@@ -1,4 +1,4 @@
-{ pkgs, libs, caladan }:
+{ pkgs, libs, caladan, seastar }:
 let
   makeStackExecutor =
     { backend ? "linux"
@@ -12,7 +12,9 @@ let
     let
       stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
       backendLibs = pkgs.lib.optional (backend == "caladan")
-        (caladan.makeCaladan { inherit profiling sanitizer build_type compiler; });
+        (caladan.makeCaladan { inherit profiling sanitizer build_type compiler; })
+      ++ pkgs.lib.optional (backend == "seastar")
+        (seastar.makeSeastar { inherit profiling sanitizer build_type compiler; });
     in
     stdenv.mkDerivation {
       pname = "stack-executor-${backend}";
@@ -21,6 +23,7 @@ let
       nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
       propagatedBuildInputs = backendLibs;
       stackbench_backend = backend;
+      passthru.requiresWorkerExecution = builtins.elem backend [ "caladan" "seastar" ];
       NIX_ENFORCE_NO_NATIVE = 0;
       dontStrip = backend == "ix" || pkgs.lib.toLower build_type == "debug";
       cmakeBuildType = build_type;
@@ -43,4 +46,5 @@ in
   mtcp = makeStackExecutor { backend = "mtcp"; };
   tas = makeStackExecutor { backend = "tas"; };
   caladan = makeStackExecutor { backend = "caladan"; };
+  seastar = makeStackExecutor { backend = "seastar"; };
 }

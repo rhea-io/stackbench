@@ -32,13 +32,17 @@ enum {
  * Returning before ready reports -ECANCELED. Ready marks callback-defined
  * initialization; callers must gate advertised service readiness separately
  * when listener setup is performed in a subsequent control-plane phase.
- * IX/mTCP context indices cannot be reused or shared by native threads. */
+ * IX/mTCP context indices cannot be reused or shared by native threads.
+ * Seastar requires an active run() lifecycle on this native controller;
+ * indices name distinct shards, cpu must be -1. See stack_exec_seastar.h. */
 int stack_workers_start(struct stack_worker_group **out, unsigned count,
                       const struct stack_worker_config *configs, stack_worker_fn fn);
 void stack_worker_ready(struct stack_worker *worker);
 /* Incremental, immediately returning spawn. Child must call ready; init/early
  * exit errors are returned by join. Single joiner, no use after join.
  * Caladan spawn requires a running runtime; join cooperatively yields there.
+ * Seastar spawn requires an unused shard; occupied shards return -EBUSY.
+ * Its managed join yields cooperatively (never blocks the reactor).
  * Errors are negative errno; joining self returns -EDEADLK. */
 int stack_worker_spawn(struct stack_worker **out, const struct stack_worker_config *config,
                      stack_worker_fn fn);
@@ -70,6 +74,9 @@ int *stack_worker_errno_location(void);
 int stack_worker_critical_enter(void);
 void stack_worker_critical_exit(int token);
 #else
+/* Seastar has no preemptive worker scheduling to disable. These guards do NOT
+ * prevent cooperative yields or future waits; never hold a non-yield-safe
+ * invariant across such operations. */
 static inline int stack_worker_critical_enter(void) { return 0; }
 static inline void stack_worker_critical_exit(int token) { (void)token; }
 #endif
