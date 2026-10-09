@@ -5,6 +5,7 @@ find_dependency(StackExecutor CONFIG)
 set(TRACEPOINT @TRACEPOINT@)
 set(BACKEND @BACKEND@)
 
+# The Seastar implementation dependency is already provided by StackExecutor.
 if (BACKEND STREQUAL "caladan")
     find_package(Caladan CONFIG REQUIRED)
 elseif (BACKEND STREQUAL "mtcp")

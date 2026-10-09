@@ -42,6 +42,8 @@ int stack_exec_backend_thread_fini(void)
     mux_sync();
 #elif defined(USE_IX) || defined(USE_MTCP)
     if (mux_context_fini()) return errno ? -errno : -EIO;
+#elif defined(USE_SEASTAR)
+    if (mux_seastar_worker_fini()) return -mux_errno();
 #elif defined(USE_CALADAN)
     stack_exec_backend_set_worker(NULL);
     if (mux_caladan_worker_fini()) return -mux_errno();

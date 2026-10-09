@@ -1,4 +1,6 @@
-#if defined (USE_CALADAN)
+#if defined (USE_SEASTAR)
+#include "seastar.h"
+#elif defined (USE_CALADAN)
 #include "caladan.h"
 #elif defined (USE_IX)
 #include "ix.h"

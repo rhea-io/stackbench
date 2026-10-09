@@ -58,6 +58,10 @@ static int critical_enter(void)
     return green;
 }
 static void critical_exit(int green) { if (green) preempt_enable(); }
+#elif defined(USE_SEASTAR)
+static int api_error(int error) { return mux_seastar_error(error); }
+static int critical_enter(void) { return 0; }
+static void critical_exit(int token) { (void)token; }
 #else
 static int api_error(int error) { errno = error; return -1; }
 #endif
@@ -102,7 +106,7 @@ int mux_socket_discard(struct mux_socket_transfer *token)
 }
 #endif
 
-#if defined(USE_CALADAN)
+#if defined(USE_CALADAN) || defined(USE_SEASTAR)
 static uint64_t monotonic_ns(void)
 {
     struct timespec ts;
@@ -114,7 +118,7 @@ int mux_poll(struct pollfd *fds, nfds_t nfds, int timeout)
 {
 #ifdef MUX_NATIVE_FDS
     return poll(fds, nfds, timeout);
-#elif defined(USE_CALADAN)
+#elif defined(USE_CALADAN) || defined(USE_SEASTAR)
     if (nfds && !fds) return api_error(EFAULT);
     if (nfds > INT_MAX / sizeof(struct epoll_event)) return api_error(EINVAL);
     if (timeout < 0) timeout = -1;
@@ -201,13 +205,13 @@ int mux_select(int nfds, fd_set *readfds, fd_set *writefds,
         if (value > INT_MAX) return api_error(EOVERFLOW);
         ms = value;
     }
-#if defined(USE_CALADAN)
+#if defined(USE_CALADAN) || defined(USE_SEASTAR)
     uint64_t deadline = timeout ? monotonic_ns() +
         (uint64_t)timeout->tv_sec * 1000000000 + timeout->tv_usec * 1000 : 0;
 #endif
     /* fds[].events retains the original interests when poll reports only HUP. */
     for (;;) {
-#if defined(USE_CALADAN)
+#if defined(USE_CALADAN) || defined(USE_SEASTAR)
         if (timeout) {
             uint64_t now = monotonic_ns();
             ms = now >= deadline ? 0 : (int)((deadline - now + 999999) / 1000000);
@@ -229,7 +233,7 @@ int mux_select(int nfds, fd_set *readfds, fd_set *writefds,
                 FD_SET(fds[i].fd, writefds); ++ret;
             }
         }
-#if defined(USE_CALADAN)
+#if defined(USE_CALADAN) || defined(USE_SEASTAR)
         if (ret || (timeout && monotonic_ns() >= deadline)) return ret;
         /* An unconditional HUP need not be select-visible (write-only interest).
          * Park on the timer rather than spin on the persistently ready fd.

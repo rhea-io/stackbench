@@ -1,4 +1,4 @@
-{ pkgs, libs, ix, mtcp, tas, caladan, stack-executor }:
+{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor }:
 
 let
   makeSocketMuxLib =
@@ -28,7 +28,9 @@ let
       };
 
       backendLibs =
-        if backend == "caladan" then
+        if backend == "seastar" then
+          seastar.makeSeastar { inherit profiling sanitizer build_type compiler; }
+        else if backend == "caladan" then
           caladan.makeCaladan { inherit profiling sanitizer build_type compiler; }
         else if backend == "ix" then
           ix.makeIX { inherit profiling tracepoint sanitizer build_type compiler; }
@@ -54,6 +56,7 @@ let
       inherit backendLibs;
 
       stackbench_backend = backend;
+      passthru.requiresWorkerExecution = executor.requiresWorkerExecution;
 
       buildInputs = [
         backendLibs
@@ -66,7 +69,7 @@ let
         executor
         pkgs.lttng-ust
         backendLibs
-      ] ++ pkgs.lib.optional (backend == "linux" || backend == "lyco" || backend == "epoll_uring" || backend == "caladan") [ custom_dpdk ]
+      ] ++ pkgs.lib.optional (backend == "linux" || backend == "lyco" || backend == "epoll_uring" || backend == "caladan" || backend == "seastar") [ custom_dpdk ]
       ++ pkgs.lib.optional profiling [ pkgs.likwid ]
       ++ pkgs.lib.optional (backend == "epoll_uring") pkgs.liburing;
 
@@ -113,7 +116,7 @@ let
         socketMuxLib
         socketMuxLib.backendLibs
       ];
-      inherit (socketMuxLib) backendLibs custom_dpdk;
+      inherit (socketMuxLib) backendLibs custom_dpdk requiresWorkerExecution;
     };
 in
 {
@@ -124,6 +127,7 @@ in
   tas = makeSocketMux { backend = "tas"; };
   linux = makeSocketMux { backend = "linux"; };
   lyco = makeSocketMux { backend = "lyco"; };
+  seastar = makeSocketMux { backend = "seastar"; };
   caladan = makeSocketMux { backend = "caladan"; };
   epoll_uring = makeSocketMux { backend = "epoll_uring"; };
 }

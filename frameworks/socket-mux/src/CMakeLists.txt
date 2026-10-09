@@ -72,7 +72,11 @@ target_include_directories(socket_mux PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_FULL_INCLUDEDIR}>
 )
 
-if (BACKEND STREQUAL "caladan")
+if (BACKEND STREQUAL "seastar")
+    target_sources(socket_mux PRIVATE seastar.cc)
+    target_compile_definitions(socket_mux PUBLIC USE_SEASTAR SOCKET_MUX_USE_NOTIFICATION)
+    target_link_libraries(socket_mux PRIVATE Seastar::seastar)
+elseif (BACKEND STREQUAL "caladan")
     target_compile_definitions(socket_mux PUBLIC USE_CALADAN SOCKET_MUX_USE_NOTIFICATION)
     target_link_libraries(socket_mux PUBLIC Caladan::runtime)
 elseif (BACKEND STREQUAL "mtcp")
@@ -136,7 +140,7 @@ elseif (BACKEND STREQUAL "epoll_uring")
     )
 endif()
 
-set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/socket_mux_worker.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/caladan.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/epoll_uring.h")
+set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/socket_mux_worker.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/caladan.h;${CMAKE_CURRENT_LIST_DIR}/include/seastar.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/epoll_uring.h")
 
 install(TARGETS socket_mux
     EXPORT SocketMuxTargets

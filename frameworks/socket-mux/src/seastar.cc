@@ -1,0 +1,610 @@
+#include "socket_mux.h"
+#include <stack_exec.h>
+#include <stack_exec_seastar.h>
+
+#include <seastar/core/condition-variable.hh>
+#include <seastar/core/reactor.hh>
+#include <seastar/core/thread.hh>
+#include <seastar/net/api.hh>
+#include <seastar/net/inet_address.hh>
+#include <algorithm>
+#include <climits>
+#include <cstdarg>
+#include <cstring>
+#include <fcntl.h>
+#include <map>
+#include <memory>
+#include <netinet/tcp.h>
+#include <optional>
+#include <system_error>
+#include <sys/uio.h>
+#include <vector>
+
+namespace ss = seastar;
+namespace {
+struct owner;
+struct handle {
+    owner& worker;
+    bool epoll = false, bound = false, reuseport = false;
+    bool connecting = false, reading = false, accepting = false, writing = false;
+    bool eof = false, read_shutdown = false, write_shutdown = false, closing = false;
+    bool abort_on_close = false;
+    int error = 0, socket_error = 0, cursor = -1;
+    ss::socket_address local = ss::make_ipv4_address(0, 0);
+    std::optional<ss::socket> dial;
+    std::optional<ss::server_socket> listener;
+    std::optional<ss::connected_socket> connection;
+    std::optional<ss::data_source> source;
+    std::optional<ss::data_sink> sink;
+    ss::temporary_buffer<char> received;
+    std::optional<ss::accept_result> accepted;
+    std::optional<ss::future<>> connect_done, read_done, accept_done, write_done;
+    std::map<int, epoll_event> registrations;
+    explicit handle(owner& w) : worker(w) {}
+};
+struct owner {
+    ss::condition_variable changed;
+    std::vector<std::unique_ptr<handle>> slots;
+};
+static const char owner_key = 0;
+static bool native_configured = false;
+
+int fail(int error) noexcept {
+    if (int* slot = stack_worker_errno_location()) *slot = error;
+    errno = error;
+    return -1;
+}
+[[noreturn]] void reject(int error) { throw std::system_error(error, std::generic_category()); }
+int exception_error() noexcept {
+    try { throw; }
+    catch (const std::system_error& e) { return e.code().value(); }
+    catch (const std::bad_alloc&) { return ENOMEM; }
+    catch (...) { return EIO; }
+}
+#define API_CATCH catch (...) { return fail(exception_error()); }
+owner*& owner_slot() {
+    if (!stack_exec_seastar_current_worker()) reject(EPERM);
+    auto p = static_cast<owner**>(stack_worker_local(&owner_key, sizeof(owner*)));
+    if (!p) reject(ENOMEM);
+    return *p;
+}
+owner& current() {
+    auto p = owner_slot();
+    if (!p) reject(EPERM);
+    return *p;
+}
+handle& lookup(int fd) {
+    auto& w = current();
+    if (fd < 0 || size_t(fd) >= w.slots.size() || !w.slots[fd]) reject(EBADF);
+    return *w.slots[fd];
+}
+handle& socket_handle(int fd) {
+    auto& h = lookup(fd);
+    if (h.epoll) reject(ENOTSOCK);
+    return h;
+}
+handle& connection(int fd) {
+    auto& h = socket_handle(fd);
+    if (!h.connection) reject(ENOTCONN);
+    return h;
+}
+int allocate(bool epoll) {
+    auto& w = current();
+    auto h = std::make_unique<handle>(w);
+    h->epoll = epoll;
+    // ponytail: O(n) cold-path slot allocation; add a free list if churn matters.
+    size_t fd = 0;
+    while (fd < w.slots.size() && w.slots[fd]) ++fd;
+    if (fd == INT_MAX) reject(EMFILE);
+    if (fd == w.slots.size()) w.slots.emplace_back();
+    w.slots[fd] = std::move(h);
+    return int(fd);
+}
+void failed(handle& h, int error) noexcept {
+    h.error = h.socket_error = error;
+}
+void receive_start(handle& h) {
+    if (h.reading || h.received.size() || h.eof || h.read_shutdown || h.closing || h.error) return;
+    h.reading = true;
+    h.read_done = h.source->get().then_wrapped([&h](ss::future<ss::temporary_buffer<char>> f) {
+        h.reading = false;
+        try {
+            h.received = f.get();
+            h.eof = !h.received.size();
+        } catch (...) { if (!h.read_shutdown && !h.closing) failed(h, exception_error()); }
+        h.worker.changed.signal();
+    });
+}
+void connected(handle& h, ss::connected_socket c) {
+    h.connection.emplace(std::move(c));
+    h.local = h.connection->local_address();
+    // Detach unused streams: source retains packet fragments, sink takes ownership
+    // synchronously. No stream buffering, periodic flush, or borrowed caller memory.
+    h.source.emplace(h.connection->input().detach());
+    h.sink.emplace(h.connection->output().detach());
+    receive_start(h);
+}
+void accept_start(handle& h) {
+    if (h.accepting || h.accepted || h.closing || h.error) return;
+    h.accepting = true;
+    h.accept_done = h.listener->accept().then_wrapped([&h](ss::future<ss::accept_result> f) {
+        h.accepting = false;
+        try { h.accepted.emplace(f.get()); }
+        catch (...) { if (!h.closing) failed(h, exception_error()); }
+        h.worker.changed.signal();
+    });
+}
+void drain(std::optional<ss::future<>>& f) {
+    if (f) { f->get(); f.reset(); }
+}
+int close_handle(handle& h) {
+    h.closing = true;
+    int error = 0;
+    auto abort = [&error](ss::connected_socket& c) {
+        try { c.abort(); }
+        catch (...) {
+            // Native cancellation precedes best-effort RST allocation. Join
+            // the canceled operations even if emitting that RST failed.
+            if (!error) error = exception_error();
+        }
+    };
+    if (h.listener) h.listener->abort_accept();
+    if (h.connecting) h.dial->shutdown();
+    if (h.connection) {
+        if (h.abort_on_close) abort(*h.connection);
+        else {
+            h.connection->shutdown_input();
+            h.connection->shutdown_output();
+        }
+    }
+    drain(h.connect_done);
+    drain(h.accept_done);
+    drain(h.read_done);
+    // Native close cancels the capacity waiter locally while retaining accepted
+    // TX data for ACK/FIN; joining does not wait for the peer's receive window.
+    drain(h.write_done);
+    // Dropping the final native connection starts its idempotent graceful FIN.
+    // The TCP engine retains admitted bytes independently of these wrappers.
+    if (h.accepted) abort(h.accepted->connection);
+    h.accepted.reset();
+    h.source.reset();
+    h.sink.reset();
+    h.connection.reset();
+    h.dial.reset();
+    h.listener.reset();
+    return error;
+}
+ss::socket_address address_in(const sockaddr* addr, socklen_t len) {
+    if (!addr) reject(EFAULT);
+    if (len != sizeof(sockaddr_in)) reject(EINVAL);
+    sockaddr_in in;
+    std::memcpy(&in, addr, sizeof(in));
+    if (in.sin_family != AF_INET) reject(EAFNOSUPPORT);
+    return ss::socket_address(in);
+}
+int address_out(const ss::socket_address& a, sockaddr* addr, socklen_t* len) {
+    if (!addr || !len) reject(EFAULT);
+    std::memcpy(addr, &a.as_posix_sockaddr(), std::min(*len, a.length()));
+    *len = a.length();
+    return 0;
+}
+unsigned readiness(const handle& h) {
+    unsigned mask = 0;
+    if (h.received.size() || h.accepted || h.eof || h.read_shutdown) mask |= EPOLLIN;
+    if (h.eof || h.read_shutdown) mask |= EPOLLRDHUP;
+    if (h.connection && h.sink && !h.connecting && !h.writing && !h.write_shutdown && !h.error) mask |= EPOLLOUT;
+    if (h.error) mask |= EPOLLERR | EPOLLHUP;
+    return mask;
+}
+ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write) {
+    auto& h = connection(fd);
+    if (flags & ~(MSG_DONTWAIT | (write ? MSG_NOSIGNAL : MSG_PEEK))) reject(EOPNOTSUPP);
+    if (count > IOV_MAX) reject(EINVAL);
+    if (count && !iov) reject(EFAULT);
+    size_t total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (iov[i].iov_len && !iov[i].iov_base) reject(EFAULT);
+        if (iov[i].iov_len > size_t(SSIZE_MAX) - total) reject(EINVAL);
+        total += iov[i].iov_len;
+    }
+    if (!total) return 0;
+    if (write) {
+        if (h.error) reject(h.error);
+        if (!h.sink || h.write_shutdown) reject(EPIPE);
+        if (h.writing) reject(EAGAIN);
+        // One bounded owned copy per socket; future completion restores OUT.
+        total = std::min(total, size_t(64 * 1024));
+        ss::temporary_buffer<char> buffer(total);
+        size_t offset = 0;
+        for (size_t i = 0; i < count && offset < total; ++i) {
+            size_t n = std::min(iov[i].iov_len, total - offset);
+            if (n) std::memcpy(buffer.get_write() + offset, iov[i].iov_base, n);
+            offset += n;
+        }
+        h.writing = true;
+        h.write_done = h.sink->put(std::move(buffer)).then_wrapped([&h](ss::future<> f) {
+            h.writing = false;
+            try { f.get(); }
+            catch (...) {
+                int error = exception_error();
+                if (!h.closing && !(h.write_shutdown && error == ESHUTDOWN)) failed(h, error);
+            }
+            h.worker.changed.signal();
+        });
+        if (h.error) reject(h.error);
+        return total;
+    }
+    if (!h.received.size()) {
+        if (h.read_shutdown || h.eof) return 0;
+        if (h.error) reject(h.error);
+        receive_start(h);
+        if (!h.received.size()) {
+            if (h.eof) return 0;
+            if (h.error) reject(h.error);
+            reject(EAGAIN);
+        }
+    }
+    total = std::min(total, h.received.size());
+    size_t offset = 0;
+    for (size_t i = 0; i < count && offset < total; ++i) {
+        size_t n = std::min(iov[i].iov_len, total - offset);
+        if (n) std::memcpy(iov[i].iov_base, h.received.get() + offset, n);
+        offset += n;
+    }
+    if (!(flags & MSG_PEEK)) {
+        h.received.trim_front(total);
+        receive_start(h);
+    }
+    return total;
+}
+} // namespace
+
+extern "C" {
+int mux_seastar_error(int error) { return fail(error); }
+int mux_errno(void) {
+    int* slot = stack_worker_errno_location();
+    return slot ? *slot : errno;
+}
+int mux_init(mux_initializer* init) {
+    if (native_configured) return fail(EALREADY);
+    if (!init || init->argc < 0 || (init->argc && !init->argv)) return fail(EINVAL);
+    // POSIX also reports per-core namespaces when SO_REUSEPORT works. Require
+    // an explicit native selection in the exact argv the executor will run.
+    int selections = 0;
+    for (int i = 0; i < init->argc; ++i) {
+        if (!init->argv[i] || !std::strcmp(init->argv[i], "--")) return fail(EINVAL);
+        const char* value = nullptr;
+        if (!std::strcmp(init->argv[i], "--network-stack")) {
+            if (++i == init->argc || !init->argv[i]) return fail(EINVAL);
+            value = init->argv[i];
+        } else if (!std::strncmp(init->argv[i], "--network-stack=", 16)) {
+            value = init->argv[i] + 16;
+        }
+        if (value && (std::strcmp(value, "native") || ++selections != 1))
+            return fail(EPROTONOSUPPORT);
+    }
+    if (selections != 1) return fail(EPROTONOSUPPORT);
+    // The executor copies/parses backend argv and starts app_template itself.
+    native_configured = true;
+    mux_backend = MUX_BACKEND_SEASTAR;
+    return 0;
+}
+int mux_thread_init(seastar_thread_initializer* init) try {
+    if (!init) return -EINVAL;
+    if (!native_configured || !stack_exec_seastar_current_worker()) return -EPERM;
+    if (init->index != ss::this_shard_id()) return -EINVAL;
+    if (!ss::engine().net().has_per_core_namespace()) return -EPROTONOSUPPORT;
+    auto& p = owner_slot();
+    if (p) return -EBUSY;
+    p = new owner;
+    return 0;
+} catch (...) { return -exception_error(); }
+int mux_seastar_worker_fini(void) try {
+    auto p = owner_slot();
+    if (!p) return 0;
+    auto& w = *p;
+    int error = 0;
+    for (size_t fd = 0; fd < w.slots.size(); ++fd) {
+        if (!w.slots[fd]) continue;
+        // Returning a worker is a shutdown boundary, not an orphaned graceful
+        // drain. Cancel all still-owned connections before reactor teardown.
+        w.slots[fd]->abort_on_close = true;
+        if (mux_close(int(fd))) {
+            if (!error) error = mux_errno();
+            // A failure before cancellation leaves a live handle for retry.
+            // Never destroy its callback targets merely to finish teardown.
+            if (w.slots[fd]) return fail(error);
+        }
+    }
+    delete &w;
+    owner_slot() = nullptr;
+    return error ? fail(error) : 0;
+} API_CATCH
+int mux_fini(void) { return 0; }
+int mux_sync(void) try { current(); ss::thread::yield(); return 0; } API_CATCH
+int mux_getcpu_index(void) try { current(); return int(ss::this_shard_id()); } API_CATCH
+int mux_getcpu(void) try { current(); return sched_getcpu(); } API_CATCH
+int mux_setport_affinity(int, int) { return fail(EOPNOTSUPP); }
+int mux_epoll_timeout(int timeout) { return timeout; }
+int mux_listen_postprocess(int fd) try {
+    if (!socket_handle(fd).listener) reject(EINVAL);
+    return 0;
+} API_CATCH
+int mux_listen_epoll_postprocess(int fd, int epfd, seastar_thread_initializer*) try {
+    if (!lookup(epfd).epoll) reject(EINVAL);
+    return mux_listen_postprocess(fd);
+} API_CATCH
+int mux_socket(int domain, int type, int protocol) try {
+    if (domain != AF_INET) reject(EAFNOSUPPORT);
+    if ((type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) != SOCK_STREAM) reject(EPROTOTYPE);
+    if (protocol && protocol != IPPROTO_TCP) reject(EPROTONOSUPPORT);
+    return allocate(false);
+} API_CATCH
+int mux_close(int fd) try {
+    auto& h = lookup(fd);
+    int error = close_handle(h);
+    auto& w = current();
+    for (auto& e : w.slots) if (e && e->epoll) e->registrations.erase(fd);
+    w.slots[fd].reset();
+    return error ? fail(error) : 0;
+} API_CATCH
+int mux_bind(int fd, const sockaddr* addr, socklen_t len) try {
+    auto& h = socket_handle(fd);
+    if (h.bound || h.dial || h.connection || h.listener) reject(EINVAL);
+    auto a = address_in(addr, len);
+    if (!a.port()) reject(EOPNOTSUPP);
+    // Native TCP binds a port, not an IP filter. Its one configured local IPv4
+    // address is equivalent to ANY; reject other addresses on this cold path.
+    if (a.as_posix_sockaddr_in().sin_addr.s_addr != INADDR_ANY) {
+        bool local = false;
+        for (const auto& interface : ss::engine().net().network_interfaces())
+            for (const auto& address : interface.addresses())
+                if (address.is_ipv4() && address == a.addr()) local = true;
+        if (!local) reject(EADDRNOTAVAIL);
+    }
+    for (const auto& p : current().slots)
+        if (p && p->bound && p->local.port() == a.port()) reject(EADDRINUSE);
+    h.local = a;
+    h.bound = true;
+    return 0;
+} API_CATCH
+int mux_listen(int fd, int backlog) try {
+    auto& h = socket_handle(fd);
+    if (backlog <= 0) reject(EINVAL);
+    if (!h.bound || h.listener || h.dial || h.connection) reject(EINVAL);
+    ss::listen_options options;
+    options.listen_backlog = backlog;
+    h.listener.emplace(ss::engine().net().listen(h.local, options));
+    accept_start(h);
+    return 0;
+} API_CATCH
+int mux_connect(int fd, const sockaddr* addr, socklen_t len) try {
+    auto& h = socket_handle(fd);
+    if (h.connecting) reject(EALREADY);
+    if (h.connection) reject(EISCONN);
+    if (h.error) reject(h.error);
+    if (h.bound || h.listener || h.dial) reject(EOPNOTSUPP);
+    auto a = address_in(addr, len);
+    if (!a.port() || a.as_posix_sockaddr_in().sin_addr.s_addr == INADDR_ANY) reject(EINVAL);
+    h.dial.emplace(ss::engine().net().socket());
+    h.connecting = true;
+    h.connect_done = h.dial->connect(a).then_wrapped([&h](ss::future<ss::connected_socket> f) {
+        h.connecting = false;
+        try {
+            auto c = f.get();
+            if (!h.closing) connected(h, std::move(c));
+            else c.abort();
+        } catch (...) { if (!h.closing) failed(h, exception_error()); }
+        h.worker.changed.signal();
+    });
+    if (h.error) reject(h.error);
+    return h.connecting ? fail(EINPROGRESS) : 0;
+} API_CATCH
+int mux_accept(int fd, sockaddr* addr, socklen_t* len) try {
+    auto& h = socket_handle(fd);
+    if (!h.listener) reject(EINVAL);
+    if (addr && !len) reject(EFAULT);
+    if (!h.accepted) {
+        if (h.error) reject(h.error);
+        reject(EAGAIN);
+    }
+    int child = allocate(false);
+    try {
+        auto& c = lookup(child);
+        c.abort_on_close = h.abort_on_close;
+        connected(c, std::move(h.accepted->connection));
+        if (addr) address_out(h.accepted->remote_address, addr, len);
+        h.accepted.reset();
+        accept_start(h);
+    } catch (...) {
+        h.accepted.reset();
+        mux_close(child);
+        accept_start(h);
+        throw;
+    }
+    return child;
+} API_CATCH
+int mux_shutdown(int fd, int how) try {
+    auto& h = connection(fd);
+    if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) reject(EINVAL);
+    if (how != SHUT_RD && !h.write_shutdown) {
+        // Native close_write is idempotent and arranges FIN after queued data.
+        // An outstanding put still owns its future until completion or abort.
+        h.write_shutdown = true;
+        h.connection->shutdown_output();
+    }
+    if (how != SHUT_WR && !h.read_shutdown) {
+        h.read_shutdown = true;
+        h.connection->shutdown_input();
+        drain(h.read_done);
+        h.received = {};
+    }
+    h.worker.changed.signal();
+    return 0;
+} API_CATCH
+int mux_getsockname(int fd, sockaddr* addr, socklen_t* len) try {
+    return address_out(socket_handle(fd).local, addr, len);
+} API_CATCH
+int mux_remote_getsockname(int core, int fd, sockaddr* addr, socklen_t* len) try {
+    current();
+    if (core != int(ss::this_shard_id())) reject(EOPNOTSUPP);
+    return mux_getsockname(fd, addr, len);
+} API_CATCH
+int mux_getpeername(int fd, sockaddr* addr, socklen_t* len) try {
+    return address_out(connection(fd).connection->remote_address(), addr, len);
+} API_CATCH
+int mux_fcntl(int fd, int cmd, ...) try {
+    lookup(fd);
+    if (cmd == F_GETFL) return O_RDWR | O_NONBLOCK;
+    if (cmd == F_GETFD) return FD_CLOEXEC;
+    if (cmd != F_SETFL && cmd != F_SETFD) reject(EOPNOTSUPP);
+    va_list ap;
+    va_start(ap, cmd);
+    int value = va_arg(ap, int);
+    va_end(ap);
+    if (cmd == F_SETFD) return value == FD_CLOEXEC ? 0 : fail(EOPNOTSUPP);
+    return (value & O_NONBLOCK) && !(value & ~(O_RDWR | O_NONBLOCK)) ? 0 : fail(EOPNOTSUPP);
+} API_CATCH
+int mux_getsockopt(int fd, int level, int option, void* value, socklen_t* len) try {
+    auto& h = socket_handle(fd);
+    if (!value || !len) reject(EFAULT);
+    if (level == SOL_SOCKET && option == SO_LINGER) {
+        if (*len < sizeof(linger)) reject(EINVAL);
+        linger v{h.abort_on_close, 0};
+        std::memcpy(value, &v, sizeof(v));
+        *len = sizeof(v);
+        return 0;
+    }
+    if (*len < sizeof(int)) reject(EINVAL);
+    int v;
+    if (level == IPPROTO_TCP && option == TCP_NODELAY) v = 1;
+    else if (level == SOL_SOCKET) switch (option) {
+    case SO_TYPE: v = SOCK_STREAM; break;
+    case SO_DOMAIN: v = AF_INET; break;
+    case SO_PROTOCOL: v = IPPROTO_TCP; break;
+    case SO_ACCEPTCONN: v = h.listener.has_value(); break;
+    case SO_REUSEPORT: v = h.reuseport; break;
+    case SO_RCVLOWAT: v = 1; break;
+    case SO_ERROR: v = h.socket_error; h.socket_error = 0; break;
+    default: reject(ENOPROTOOPT);
+    } else reject(ENOPROTOOPT);
+    std::memcpy(value, &v, sizeof(v));
+    *len = sizeof(v);
+    return 0;
+} API_CATCH
+int mux_setsockopt(int fd, int level, int option, const void* value, socklen_t len) try {
+    auto& h = socket_handle(fd);
+    if (level == SOL_SOCKET && option == SO_LINGER) {
+        if (!value) reject(EFAULT);
+        if (len != sizeof(linger)) reject(EINVAL);
+        linger v;
+        std::memcpy(&v, value, sizeof(v));
+        if (v.l_onoff && v.l_linger != 0) reject(EOPNOTSUPP);
+        h.abort_on_close = bool(v.l_onoff);
+        return 0;
+    }
+    if (!(level == SOL_SOCKET && (option == SO_REUSEPORT || option == SO_RCVLOWAT)) &&
+        !(level == IPPROTO_TCP && option == TCP_NODELAY)) reject(ENOPROTOOPT);
+    if (!value) reject(EFAULT);
+    if (len != sizeof(int)) reject(EINVAL);
+    int v;
+    std::memcpy(&v, value, sizeof(v));
+    // Native TCP always transmits without Nagle. Other options are not implemented.
+    if (level == IPPROTO_TCP || option == SO_RCVLOWAT) return v == 1 ? 0 : fail(EOPNOTSUPP);
+    if (h.bound || h.listener || h.dial || h.connection) reject(EINVAL);
+    if (v != 1) reject(EOPNOTSUPP);
+    h.reuseport = true; // Independent shard namespaces, not same-shard load balancing.
+    return 0;
+} API_CATCH
+int mux_socket_process_error(int fd) try {
+    auto& h = socket_handle(fd);
+    return h.error ? fail(h.error) : h.connecting ? fail(EINPROGRESS) : 0;
+} API_CATCH
+ssize_t mux_readv(int fd, const iovec* iov, int n) try { return vector_io(fd, iov, n, 0, false); } API_CATCH
+ssize_t mux_writev(int fd, const iovec* iov, int n) try { return vector_io(fd, iov, n, 0, true); } API_CATCH
+ssize_t mux_recv(int fd, void* buf, size_t len, int flags) try {
+    iovec v{buf, len}; return vector_io(fd, &v, 1, flags, false);
+} API_CATCH
+ssize_t mux_send(int fd, const void* buf, size_t len, int flags) try {
+    iovec v{const_cast<void*>(buf), len}; return vector_io(fd, &v, 1, flags, true);
+} API_CATCH
+ssize_t mux_read(int fd, void* buf, size_t len) { return mux_recv(fd, buf, len, 0); }
+ssize_t mux_write(int fd, const void* buf, size_t len) { return mux_send(fd, buf, len, 0); }
+ssize_t mux_recvfrom(int fd, void* buf, size_t len, int flags, sockaddr* addr, socklen_t* addrlen) try {
+    auto& h = connection(fd);
+    if (addr && !addrlen) reject(EFAULT);
+    auto n = mux_recv(fd, buf, len, flags);
+    if (n >= 0 && addr) address_out(h.connection->remote_address(), addr, addrlen);
+    return n;
+} API_CATCH
+ssize_t mux_sendto(int fd, const void* buf, size_t len, int flags, const sockaddr* addr, socklen_t addrlen) {
+    if (addr || addrlen) return fail(EOPNOTSUPP);
+    return mux_send(fd, buf, len, flags);
+}
+ssize_t mux_recvmsg(int fd, msghdr* msg, int flags) try {
+    auto& h = connection(fd);
+    if (!msg) reject(EFAULT);
+    if (msg->msg_controllen) reject(EOPNOTSUPP);
+    auto n = vector_io(fd, msg->msg_iov, msg->msg_iovlen, flags, false);
+    if (msg->msg_name) address_out(h.connection->remote_address(), static_cast<sockaddr*>(msg->msg_name), &msg->msg_namelen);
+    else msg->msg_namelen = 0;
+    msg->msg_flags = 0;
+    msg->msg_controllen = 0;
+    return n;
+} API_CATCH
+ssize_t mux_sendmsg(int fd, const msghdr* msg, int flags) try {
+    if (!msg) reject(EFAULT);
+    if (msg->msg_name || msg->msg_namelen || msg->msg_controllen) reject(EOPNOTSUPP);
+    return vector_io(fd, msg->msg_iov, msg->msg_iovlen, flags, true);
+} API_CATCH
+int mux_epoll_create1(int flags) try {
+    if (flags & ~EPOLL_CLOEXEC) reject(EINVAL);
+    return allocate(true);
+} API_CATCH
+int mux_epoll_create(int size) { return size > 0 ? mux_epoll_create1(0) : fail(EINVAL); }
+int mux_epoll_ctl(int epfd, int op, int fd, epoll_event* event) try {
+    auto& e = lookup(epfd);
+    socket_handle(fd);
+    if (!e.epoll) reject(EINVAL);
+    if (op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD && op != EPOLL_CTL_DEL) reject(EINVAL);
+    if (op != EPOLL_CTL_DEL) {
+        if (!event) reject(EFAULT);
+        if (event->events & ~(EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) reject(EOPNOTSUPP);
+    }
+    auto p = e.registrations.find(fd);
+    if (op == EPOLL_CTL_ADD) {
+        if (p != e.registrations.end()) reject(EEXIST);
+        e.registrations.emplace(fd, *event);
+    } else {
+        if (p == e.registrations.end()) reject(ENOENT);
+        if (op == EPOLL_CTL_DEL) e.registrations.erase(p);
+        else p->second = *event;
+    }
+    return 0;
+} API_CATCH
+int mux_epoll_wait(int epfd, epoll_event* events, int maxevents, int timeout) try {
+    auto& e = lookup(epfd);
+    if (!e.epoll || maxevents <= 0 || timeout < -1) reject(EINVAL);
+    if (!events) reject(EFAULT);
+    auto& w = current();
+    auto deadline = ss::steady_clock_type::now() + std::chrono::milliseconds(std::max(timeout, 0));
+    // Even continuously-ready application workers must service native TCP/timers.
+    ss::thread::yield();
+    for (;;) {
+        int n = 0;
+        auto p = e.registrations.upper_bound(e.cursor);
+        for (size_t scanned = 0; scanned < e.registrations.size() && n < maxevents; ++scanned) {
+            if (p == e.registrations.end()) p = e.registrations.begin();
+            e.cursor = p->first;
+            unsigned mask = readiness(lookup(p->first)) & (p->second.events | EPOLLERR | EPOLLHUP);
+            if (mask) { events[n] = p->second; events[n++].events = mask; }
+            ++p;
+        }
+        if (n || !timeout || (timeout > 0 && ss::steady_clock_type::now() >= deadline)) return n;
+        try {
+            if (timeout < 0) w.changed.wait().get();
+            else w.changed.wait(deadline).get();
+        } catch (const ss::condition_variable_timed_out&) { return 0; }
+    }
+} API_CATCH
+} // extern C

@@ -33,7 +33,8 @@ enum MUX_BACKEND {
     MUX_BACKEND_TAS,
     MUX_BACKEND_LYCO,
     MUX_BACKEND_EPOLL_URING,
-    MUX_BACKEND_CALADAN
+    MUX_BACKEND_CALADAN,
+    MUX_BACKEND_SEASTAR
 };
 
 struct mux_initializer {
@@ -59,7 +60,7 @@ int mux_sync(void);
 
 /* Caladan errors follow the logical worker, not libc's kthread-local errno.
  * Read after a failed mux operation, before another mux operation fails. */
-#if defined(USE_CALADAN)
+#if defined(USE_CALADAN) || defined(USE_SEASTAR)
 int mux_errno(void);
 #else
 static inline int mux_errno(void) { return errno; }
