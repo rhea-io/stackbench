@@ -743,6 +743,9 @@ static const Clp_Option options[] = {
     { "epoch-interval", 0, opt_epoch_interval, Clp_ValDouble, 0 }
 };
 
+static sigset_t controller_signal_mask;
+static int run_server(int argc, char **argv);
+
 int
 main(int argc, char *argv[])
 {
@@ -753,7 +756,6 @@ main(int argc, char *argv[])
   Clp_Parser *clp = Clp_NewParser(argc, argv, (int) arraysize(options), options);
   Clp_AddType(clp, clp_val_suffixdouble, Clp_DisallowOptions, clp_parse_suffixdouble, 0);
   int opt;
-  bool mux_initialized = false;
   const unsigned capabilities = mux_worker_capabilities();
   double epoch_interval_ms = 1000;
   while ((opt = Clp_Next(clp)) >= 0) {
@@ -853,16 +855,6 @@ main(int argc, char *argv[])
             remain = Clp_Remain(clp);
             fprintf(stderr, "remain %d arguments for socket-mux\n", remain);
             fflush(stderr);
-            struct mux_initializer initializer = {
-                argv[0],
-                remain,
-                argv + argc - remain
-            };
-            if (mux_init(&initializer) < 0) {
-                network_error("mux_init");
-                return EXIT_FAILURE;
-            }
-            mux_initialized = true;
             break;
           }
           fprintf(stderr, "Usage: mtd [-np] [--ld dir1[,dir2,...]] [--cd dir1[,dir2,...]]\n");
@@ -880,14 +872,6 @@ main(int argc, char *argv[])
   if (logging && !(capabilities & MUX_WORKER_BLOCKING_CALLS)) {
       fprintf(stderr, "selected socket-mux execution backend requires --no-log (or -n)\n");
       return EXIT_FAILURE;
-  }
-  if (!dotest && !mux_initialized) {
-      struct mux_initializer initializer = {argv[0], 0, nullptr};
-      if (mux_init(&initializer) < 0) {
-          network_error("mux_init");
-          return EXIT_FAILURE;
-      }
-      mux_initialized = true;
   }
 #ifdef TRACEPOINT_ENABLED
   if (!(capabilities & MUX_WORKER_NATIVE_TLS)) {
@@ -989,25 +973,48 @@ main(int argc, char *argv[])
       exit(0);
   }
 
+  std::vector<char*> controller_argv{argv[0], const_cast<char*>("--")};
+  controller_argv.insert(controller_argv.end(), argv + argc - remain, argv + argc);
+  controller_argv.push_back(nullptr);
+  // Runtime threads, as well as workers, must inherit the blocked signals.
+  sigset_t blocked;
+  sigemptyset(&blocked);
+  sigaddset(&blocked, SIGINT);
+  sigaddset(&blocked, SIGALRM);
+  always_assert(pthread_sigmask(SIG_BLOCK, &blocked, &controller_signal_mask) == 0);
+  ret = mux_controller_run(remain + 2, controller_argv.data(), run_server);
+  always_assert(pthread_sigmask(SIG_SETMASK, &controller_signal_mask, NULL) == 0);
+  if (ret < 0) {
+      fprintf(stderr, "mux_controller_run: %s (%d)\n", strerror(-ret), -ret);
+      return EXIT_FAILURE;
+  }
+  return ret;
+}
+
+static int run_server(int, char **)
+{
+  const unsigned capabilities = mux_worker_capabilities();
+  int ret;
   std::vector<mux_worker_config> configs(tcpthreads);
   printf("%d tcp threads (port %d)\n", tcpthreads, port);
   // Publish only after every threadinfo and configuration has been constructed.
-  for (i = 0; i < tcpthreads; ++i) {
+  for (int i = 0; i < tcpthreads; ++i) {
       threadinfo* ti = threadinfo::make(threadinfo::TI_PROCESS, i);
       configs[i] = {static_cast<unsigned>(i),
                     pinthreads && (capabilities & MUX_WORKER_THREAD_AFFINITY) ? cores[i] : -1,
                     1024, ti};
   }
-  sigset_t blocked, previous;
-  sigemptyset(&blocked);
-  sigaddset(&blocked, SIGINT);
-  sigaddset(&blocked, SIGALRM);
-  always_assert(pthread_sigmask(SIG_BLOCK, &blocked, &previous) == 0);
   mux_worker_group* workers = nullptr;
   ret = mux_workers_start(&workers, tcpthreads, configs.data(), tcp_threadfunc);
-  always_assert(pthread_sigmask(SIG_SETMASK, &previous, NULL) == 0);
+  always_assert(pthread_sigmask(SIG_SETMASK, &controller_signal_mask, NULL) == 0);
   if (ret) {
       fprintf(stderr, "mux_workers_start: %s (%d)\n", strerror(-ret), -ret);
+      workers_stopping.store(true, std::memory_order_release);
+      go_quit = 1;
+      for (const auto& config : configs)
+          static_cast<threadinfo*>(config.arg)->stop();
+      if (workers)
+          mux_workers_join(workers);
       return EXIT_FAILURE;
   }
 
@@ -1020,6 +1027,7 @@ main(int argc, char *argv[])
   always_assert(ret == 0);
 
   pthread_join(canceling_tid, NULL);
+  return 0;
 }
 
 void
@@ -1092,7 +1100,7 @@ canceling(void *arg)
             always_assert(r == 0);
         }
     tree->stats(stderr);
-    exit(0);
+    return NULL;
 }
 
 void

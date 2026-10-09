@@ -127,6 +127,7 @@
               mtcp = masstree.mtcp;
               tas = masstree.tas;
               caladan = masstree.caladan;
+              seastar = masstree.seastar;
               linux = masstree.linux;
               lyco = masstree.lyco;
               make = masstree.makeMasstree;
