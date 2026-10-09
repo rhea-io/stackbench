@@ -1,4 +1,4 @@
-{ pkgs, libs, ix, mtcp, tas, caladan, stack-executor }:
+{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor }:
 
 let
   makeLibeventMux =
@@ -18,6 +18,7 @@ let
         else if backend == "mtcp" then mtcp.makeMTCP { inherit profiling build_type sanitizer compiler; }
         else if backend == "tas" then tas.makeTAS { inherit profiling build_type sanitizer compiler; }
         else if backend == "caladan" then caladan.makeCaladan { inherit profiling build_type sanitizer compiler; }
+        else if backend == "seastar" then seastar.makeSeastar { inherit profiling build_type sanitizer compiler; }
         else if backend == "linux" then null
         else throw "Unsupported libevent-mux raw backend: ${backend}";
       stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
@@ -65,4 +66,5 @@ in
   mtcp = makeLibeventMux { backend = "mtcp"; };
   tas = makeLibeventMux { backend = "tas"; };
   caladan = makeLibeventMux { backend = "caladan"; };
+  seastar = makeLibeventMux { backend = "seastar"; };
 }

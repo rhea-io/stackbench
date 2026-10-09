@@ -1,3 +1,43 @@
+#if defined(USE_SEASTAR)
+#include "backend.h"
+#include "stack_exec_backend.h"
+#include "stack_exec_seastar.h"
+#include <errno.h>
+#include <string.h>
+int stack_exec_backend_init(const char *program, int argc, char **argv)
+{
+    (void)program;
+    if (argc < 0 || (argc && !argv)) return -EINVAL;
+    /* POSIX also supports per-core namespaces; it is not this native backend. */
+    int selections = 0;
+    for (int i = 0; i < argc; ++i) {
+        if (!argv[i] || !strcmp(argv[i], "--")) return -EINVAL;
+        const char *value = NULL;
+        if (!strcmp(argv[i], "--network-stack")) {
+            if (++i == argc || !argv[i]) return -EINVAL;
+            value = argv[i];
+        } else if (!strncmp(argv[i], "--network-stack=", 16)) {
+            value = argv[i] + 16;
+        }
+        if (value && (strcmp(value, "native") || ++selections != 1)) return -EPROTONOSUPPORT;
+    }
+    return selections == 1 ? 0 : -EPROTONOSUPPORT;
+}
+int stack_exec_backend_thread_init(const struct stack_worker_config *config)
+{
+    if (!config) return -EINVAL;
+    if (!stack_exec_seastar_current_worker()) return -EPERM;
+    return lem_seastar_thread_init();
+}
+int stack_exec_backend_thread_fini(void) { return lem_seastar_thread_fini(); }
+int stack_exec_backend_errno(void) { return lem_errno(); }
+int stack_exec_backend_listen(int fd, int eventfd, const struct stack_worker_config *config)
+{
+    (void)config;
+    if (eventfd != -1) return -EINVAL;
+    return lem_listen_postprocess(fd);
+}
+#else
 #define _GNU_SOURCE
 #include "native.h"
 #include <limits.h>
@@ -177,3 +217,5 @@ int stack_exec_backend_listen(int listenfd, int eventfd,
     /* IX/mTCP/TAS install listeners in listen(), not in the event queue. */
     return 0;
 }
+
+#endif

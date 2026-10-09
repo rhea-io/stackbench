@@ -59,3 +59,12 @@ int event_base_mux_listener(struct event_base *base, int fd,
 #endif
     return stack_worker_listen_epoll(worker, fd, -1);
 }
+
+#if defined(USE_SEASTAR)
+/* Keep libevent's private C structs out of the native C++ adapter. */
+#include "evmap-internal.h"
+void *lem_seastar_base_state(struct event_base *base) { return base->evbase; }
+void lem_seastar_base_clear(struct event_base *base) { base->evbase = NULL; }
+void lem_seastar_activate(struct event_base *base, int fd, short events)
+{ evmap_io_active_(base, fd, events); }
+#endif
