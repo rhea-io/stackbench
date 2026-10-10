@@ -171,6 +171,8 @@
               tas = spdk.tas;
               caladan = spdk.caladan;
               seastar = spdk.seastar;
+              vpp = spdk.vpp;
+              iip = spdk.iip;
               lyco = spdk.lyco;
               make = spdk.makeSpdk;
             };

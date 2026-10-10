@@ -5,6 +5,12 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(PROFILING "Enable profiling" OFF)
 option(SPDK_WORKER_EXECUTION "Enable optional socket-mux reactor execution" OFF)
+option(SPDK_NATIVE_EXECUTION "Enable native reactor lifecycle hooks" OFF)
+option(SPDK_NATIVE_BATCH "Launch all native reactors through the batch executor" OFF)
+if((SPDK_WORKER_EXECUTION AND SPDK_NATIVE_EXECUTION) OR
+   (SPDK_NATIVE_BATCH AND NOT SPDK_NATIVE_EXECUTION))
+    message(FATAL_ERROR "Invalid SPDK execution mode combination")
+endif()
 set(SANITIZER "" CACHE STRING "Sanitizer")
 if(SANITIZER)
     add_compile_options(-fsanitize=${SANITIZER} -fno-omit-frame-pointer)

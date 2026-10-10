@@ -49,6 +49,14 @@ if(SPDK_WORKER_EXECUTION)
     socket_mux_configure_workers_errno(nvmf_tgt_userspace sock_userspace_tcp)
 endif()
 
+if(SPDK_NATIVE_EXECUTION)
+    target_sources(nvmf_tgt_userspace PRIVATE native_execution.c)
+    target_compile_definitions(nvmf_tgt_userspace PRIVATE SPDK_NATIVE_EXECUTION)
+    if(SPDK_NATIVE_BATCH)
+        target_compile_definitions(nvmf_tgt_userspace PRIVATE SPDK_NATIVE_BATCH)
+    endif()
+endif()
+
 install(TARGETS nvmf_tgt_userspace)
 
 add_executable(spdk_nvmf_perf

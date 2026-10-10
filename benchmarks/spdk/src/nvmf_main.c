@@ -15,7 +15,12 @@
 #include <evalsync.h>
 #ifdef SPDK_WORKER_EXECUTION
 #include "worker_execution.h"
+#endif
+#if defined(SPDK_WORKER_EXECUTION) || defined(SPDK_NATIVE_BATCH)
 #include <socket_mux_worker.h>
+#endif
+#ifdef SPDK_NATIVE_EXECUTION
+int spdk_mux_native_register(struct spdk_app_opts *opts);
 #endif
 
 static struct spdk_app_opts opts;
@@ -50,7 +55,7 @@ static int run_socket_mux(void) {
 
     argv[argc] = NULL;
 
-#ifdef SPDK_WORKER_EXECUTION
+#if defined(SPDK_WORKER_EXECUTION) || defined(SPDK_NATIVE_BATCH)
     int rc = mux_controller_run(argc, argv, nvmf_run);
     return rc < 0 ? 1 : rc;
 #else
@@ -134,10 +139,26 @@ static int nvmf_run(int argc, char **argv) {
     }
 #endif
 
+#ifdef SPDK_NATIVE_EXECUTION
+    rc = spdk_mux_native_register(&opts);
+    if (rc != 0) goto native_done;
+#endif
+
     /* Blocks until the application is exiting */
     rc = spdk_app_start(&opts, nvmf_tgt_started, NULL);
     spdk_app_fini();
+#ifdef SPDK_NATIVE_EXECUTION
+native_done:
+#endif
     evalsync_fini();
-    mux_fini();
+#ifndef SPDK_NATIVE_BATCH
+    /* Batch global cleanup belongs to the original EAL-main executor. */
+    int cleanup = mux_fini();
+#ifdef SPDK_NATIVE_EXECUTION
+    if (!rc && cleanup) rc = -1;
+#else
+    (void)cleanup;
+#endif
+#endif
     return rc;
 }

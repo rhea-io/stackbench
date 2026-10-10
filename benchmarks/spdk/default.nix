@@ -14,6 +14,9 @@ let
       socketMuxPkg = socket-mux.makeSocketMux {
         inherit profiling tracepoint sanitizer build_type backend compiler local_dev;
       };
+      nativeBatch = backend == "iip";
+      nativeExecution = nativeBatch || backend == "vpp";
+      greenExecution = socketMuxPkg.requiresWorkerExecution && !nativeExecution;
       dpdk = socketMuxPkg.custom_dpdk;
       inlineDebugInfo = backend == "ix" || pkgs.lib.toLower build_type == "debug" || profiling;
       spdk = stdenv.mkDerivation {
@@ -34,9 +37,11 @@ let
           ./patches/0005-current-dpdk-and-external-init.patch
           ./patches/0006-support-exact-dpdk-24.11.0-and-25.07.0.patch
           ./patches/0007-count-enabled-eal-cores.patch
-        ] ++ pkgs.lib.optionals socketMuxPkg.requiresWorkerExecution [
+        ] ++ pkgs.lib.optionals greenExecution [
           ./patches/0008-worker-execution.patch
           ./patches/0009-worker-controller-bootstrap.patch
+        ] ++ pkgs.lib.optionals nativeExecution [
+          ./patches/0010-native-reactor-lifecycle.patch
         ];
         NIX_ENFORCE_NO_NATIVE = 0;
         buildInputs = with pkgs; [ cunit dpdk libbsd numactl ncurses ];
@@ -72,7 +77,9 @@ let
         "-DCMAKE_BUILD_TYPE=${build_type}"
         "-DPROFILING=${if profiling then "ON" else "OFF"}"
         "-DSANITIZER=${sanitizer}"
-        "-DSPDK_WORKER_EXECUTION=${if socketMuxPkg.requiresWorkerExecution then "ON" else "OFF"}"
+        "-DSPDK_WORKER_EXECUTION=${if greenExecution then "ON" else "OFF"}"
+        "-DSPDK_NATIVE_EXECUTION=${if nativeExecution then "ON" else "OFF"}"
+        "-DSPDK_NATIVE_BATCH=${if nativeBatch then "ON" else "OFF"}"
       ];
       doCheck = backend == "linux";
       checkPhase = "ctest --output-on-failure";
@@ -94,5 +101,7 @@ in
   tas = makeSpdk { backend = "tas"; };
   caladan = makeSpdk { backend = "caladan"; };
   seastar = makeSpdk { backend = "seastar"; };
+  vpp = makeSpdk { backend = "vpp"; };
+  iip = makeSpdk { backend = "iip"; };
   lyco = makeSpdk { backend = "lyco"; };
 }
