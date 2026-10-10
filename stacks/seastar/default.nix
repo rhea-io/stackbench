@@ -17,22 +17,9 @@ let
       stdenv.mkDerivation {
         pname = "seastar";
         version = "0-unstable-282fa2a";
-        src = pkgs.fetchFromGitHub {
-          owner = "scylladb";
-          repo = "seastar";
-          rev = "282fa2a0ff0048f690bd767dca210715fedd71f0";
-          hash = "sha256-nFJe1hrWoJQy+gSbQKXgMmECQUo7LsFKAfwYTUSpkpY=";
-        };
-        patches = [
-          ./patches/external-shared-dpdk.patch
-          ./patches/native-close.patch
-          ./patches/epoll-timer-eintr.patch
-          ./patches/dpdk-start-before-barrier.patch
-          ./patches/partial-rx-checksum.patch
-          ./patches/tso-checksum-capabilities.patch
-          ./patches/rx-owned-headroom.patch
-          ./patches/rss-hash-report.patch
-        ];
+        # Vendored scylladb/seastar 282fa2a0ff0048f690bd767dca210715fedd71f0; pristine
+        # sha256-nFJe1hrWoJQy+gSbQKXgMmECQUo7LsFKAfwYTUSpkpY= (local fixes applied).
+        src = pkgs.lib.cleanSource ./.;
         nativeBuildInputs = with pkgs; [ cmake ninja pkg-config ragel python3 ];
         buildInputs = [ pkgs.xfsprogs ];
         # The installed CMake config discovers these even for shared consumers.
