@@ -43,6 +43,7 @@
         caladan = import ./stacks/caladan { inherit pkgs libs; };
         seastar = import ./stacks/seastar { inherit pkgs libs; };
         iip = import ./stacks/iip { inherit pkgs libs; };
+        vpp = import ./stacks/vpp { inherit pkgs libs; };
 
         # Independent network interfaces share only executor support.
         stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar; };
@@ -83,6 +84,10 @@
             iip = {
               default = iip.default;
               make = iip.makeIIP;
+            };
+            vpp = {
+              default = vpp.default;
+              make = vpp.makeVPP;
             };
           };
 
@@ -188,7 +193,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas caladan seastar iip stack-executor socket-mux libevent-mux masstree h2o spdk memcached;
+          inherit evalsync libs ix mtcp tas caladan seastar iip vpp stack-executor socket-mux libevent-mux masstree h2o spdk memcached;
         };
 
         devShells.default = pkgs.mkShell {
