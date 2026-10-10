@@ -11,7 +11,10 @@ extern "C" {
  * Seastar: init runs on the native controller before executor-owned runtime
  * startup. Do not start app_template here; argv is forwarded by the executor.
  * Seastar thread_init/fini return negative errno directly (including -EPERM),
- * not syscall-style -1 plus errno. Init/listen retain syscall-style support. */
+ * not syscall-style -1 plus errno. Init/listen retain syscall-style support.
+ * IIP follows the same direct-error convention for thread_init/fini; init
+ * establishes EAL on its calling thread, which must remain the main lcore.
+ * The executor alone launches/reaps lcores. See stack_exec_iip.h for cleanup. */
 int stack_exec_backend_init(const char *program, int argc, char **argv);
 int stack_exec_backend_thread_init(const struct stack_worker_config *config);
 /* Return zero or negative errno. IX/mTCP also clean up after failed init;

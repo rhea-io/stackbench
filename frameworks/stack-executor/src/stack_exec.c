@@ -122,13 +122,13 @@ unsigned stack_worker_capabilities(void)
     return 0;
 #else
     return STACK_WORKER_BLOCKING_CALLS | STACK_WORKER_NATIVE_TLS
-#if defined(USE_LINUX) || defined(USE_TAS) || defined(USE_EPOLL_URING)
+#if defined(USE_LINUX) || defined(USE_TAS) || defined(USE_EPOLL_URING) || defined(USE_VPP)
         | STACK_WORKER_THREAD_AFFINITY
 #endif
 #if defined(USE_LINUX) || defined(USE_EPOLL_URING)
         | STACK_WORKER_FORK | STACK_WORKER_NATIVE_SOCKETS
 #endif
-#if defined(USE_IX) || defined(USE_MTCP) || defined(USE_TAS)
+#if defined(USE_IX) || defined(USE_MTCP) || defined(USE_TAS) || defined(USE_VPP)
         | STACK_WORKER_BUSY_POLL
 #endif
         ;

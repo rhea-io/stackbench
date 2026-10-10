@@ -101,6 +101,8 @@
               tas = stack-executor.tas;
               caladan = stack-executor.caladan;
               seastar = stack-executor.seastar;
+              vpp = stack-executor.vpp;
+              iip = stack-executor.iip;
               make = stack-executor.makeStackExecutor;
             };
             libevent-mux = {

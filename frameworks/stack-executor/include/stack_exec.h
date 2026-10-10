@@ -34,7 +34,12 @@ enum {
  * when listener setup is performed in a subsequent control-plane phase.
  * IX/mTCP context indices cannot be reused or shared by native threads.
  * Seastar requires an active run() lifecycle on this native controller;
- * indices name distinct shards, cpu must be -1. See stack_exec_seastar.h. */
+ * indices name distinct shards, cpu must be -1. See stack_exec_seastar.h.
+ * USE_IIP: batch-only, exactly all enabled EAL owners once per group; index is
+ * rte_lcore_index(lcore_id), cpu must be -1. Only the controller entry pthread
+ * may start/join; one outstanding group, including completed unjoined groups.
+ * EAL main is an owner, not the controller. Failed fini prevents owner reuse.
+ * Stop live callbacks and join before returning; no forced cancellation. */
 int stack_workers_start(struct stack_worker_group **out, unsigned count,
                       const struct stack_worker_config *configs, stack_worker_fn fn);
 void stack_worker_ready(struct stack_worker *worker);
@@ -43,21 +48,27 @@ void stack_worker_ready(struct stack_worker *worker);
  * Caladan spawn requires a running runtime; join cooperatively yields there.
  * Seastar spawn requires an unused shard; occupied shards return -EBUSY.
  * Its managed join yields cooperatively (never blocks the reactor).
- * Errors are negative errno; joining self returns -EDEADLK. */
+ * Errors are negative errno; joining self returns -EDEADLK.
+ * USE_IIP: spawn and individual join return -ENOTSUP (spawn clears *out). */
 int stack_worker_spawn(struct stack_worker **out, const struct stack_worker_config *config,
                      stack_worker_fn fn);
 int stack_worker_join(struct stack_worker *worker);
 /* Native-control entrypoint. Before first standalone --: entry arguments;
  * after it: backend initialization arguments. Without --: all args to entry.
  * Root readiness means execution entry, NOT listener readiness. Returns entry
- * status, or negative errno for launch/cleanup failures. */
+ * status, or negative errno for launch/cleanup failures.
+ * USE_IIP: worker_run requires exactly one enabled EAL owner. */
 int stack_worker_run(int argc, char **argv, int (*entry)(int, char **));
 /* Same argument split and global initialization, but entry runs on the native
  * controller without consuming a stack context. Entry owns group start/join;
- * N network executors use indices 0..N-1. Controller I/O must remain native. */
+ * N network executors use indices 0..N-1. Controller I/O must remain native.
+ * USE_IIP: one lifecycle per process, init on original/EAL-main thread, entry
+ * on a separate native pthread. Native TLS/blocking capability promises neither
+ * incremental spawn nor network progress while an owner blocks. */
 int stack_controller_run(int argc, char **argv, int (*entry)(int, char **));
 /* Stable, max_align_t-aligned, zeroed storage per static-object key. Repeated
- * requests must use the same size. Freed at worker exit; native nonworkers use
+ * requests must use the same size. USE_IIP storage remains valid through provider
+ * fini. Freed at worker exit; native nonworkers use
  * pthread-local storage freed at thread exit. Returns NULL on error. */
 void *stack_worker_local(const void *key, size_t size);
 int stack_workers_join(struct stack_worker_group *group);
