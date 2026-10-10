@@ -50,6 +50,30 @@ int stack_exec_backend_listen(int fd, int eventfd, const struct stack_worker_con
 #include <rte_eal.h>
 #endif
 
+#if defined(USE_VPP)
+#include <stdatomic.h>
+static pthread_t vpp_controller;
+static int vpp_initialized;
+static atomic_uint vpp_workers;
+static _Thread_local int vpp_registered;
+static pthread_key_t vpp_cleanup_key;
+static void vpp_cleanup(void *unused)
+{
+    (void)unused;
+    stack_exec_backend_thread_fini();
+}
+static void vpp_destroy(void)
+{
+    /* No global executor fini hook: process exit must follow worker joins and
+     * run on the app_create owner. Never detach a live worker from another CPU. */
+    if (vpp_initialized && pthread_equal(vpp_controller, pthread_self()) &&
+        !atomic_load(&vpp_workers)) {
+        vppcom_app_destroy();
+        vpp_initialized = 0;
+    }
+}
+#endif
+
 #if defined(USE_MTCP)
 _Thread_local mctx_t lem_mctx;
 _Thread_local int lem_network_epoll = -1;
@@ -116,6 +140,30 @@ int stack_exec_backend_init(const char *program, int argc, char **argv)
     if (sched_setaffinity(0, sizeof(cpus), &cpus)) return -1;
     return mtcp_init_main(argc + 1, native_argv);
 #endif
+#elif defined(USE_VPP)
+    (void)argv;
+    if (!program || argc) { errno = EINVAL; return -1; }
+    if (vpp_initialized) { errno = EALREADY; return -1; }
+    int error = pthread_key_create(&vpp_cleanup_key, vpp_cleanup);
+    if (error) { errno = error; return -1; }
+    int rc = vppcom_app_create(program);
+    if (rc < 0) { pthread_key_delete(vpp_cleanup_key); return lem_vpp_result(rc); }
+    vpp_controller = pthread_self();
+    vpp_initialized = 1;
+    /* With eventfd enabled, even timeout zero enters Linux epoll_wait. */
+    if (vppcom_worker_mqs_epfd() >= 0) {
+        vpp_destroy();
+        pthread_key_delete(vpp_cleanup_key);
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    if (atexit(vpp_destroy)) {
+        vpp_destroy();
+        pthread_key_delete(vpp_cleanup_key);
+        errno = ENOMEM;
+        return -1;
+    }
+    return 0;
 #elif defined(USE_TAS)
     (void)program; (void)argc; (void)argv;
     int rc = tas_init();
@@ -181,6 +229,29 @@ int stack_exec_backend_thread_init(const struct stack_worker_config *config)
         errno = error;
         return -1;
     }
+#elif defined(USE_VPP)
+    if (!vpp_initialized) { errno = EPERM; return -1; }
+    if (vppcom_worker_index() >= 0) return 0; /* app_create owns worker 0 */
+    int rc = vppcom_worker_register();
+    if (rc < 0) {
+        /* Registration can fail after allocating the native worker. */
+        if (vppcom_worker_index() >= 0) vppcom_worker_unregister();
+        return lem_vpp_result(rc);
+    }
+    /* libevent's evutil_socket_t is signed int; do not alias sign-bit handles. */
+    if (vppcom_worker_index() > 127) {
+        vppcom_worker_unregister();
+        errno = EOVERFLOW;
+        return -1;
+    }
+    vpp_registered = 1;
+    atomic_fetch_add(&vpp_workers, 1);
+    int error = pthread_setspecific(vpp_cleanup_key, (void *)1);
+    if (error) {
+        stack_exec_backend_thread_fini();
+        errno = error;
+        return -1;
+    }
 #endif
     return 0;
 }
@@ -204,6 +275,13 @@ int stack_exec_backend_thread_fini(void)
     current_claim = NULL;
     pthread_setspecific(cleanup_key, NULL);
     errno = saved;
+#elif defined(USE_VPP)
+    if (vpp_registered) {
+        if (vppcom_worker_index() >= 0) vppcom_worker_unregister();
+        vpp_registered = 0;
+        pthread_setspecific(vpp_cleanup_key, NULL);
+        atomic_fetch_sub(&vpp_workers, 1);
+    }
 #elif defined(USE_TAS)
     /* ponytail: one final poll; backpressured teardown needs a native drain. */
     tas_sync();

@@ -12,6 +12,12 @@
 #include <mtcp_epoll.h>
 extern _Thread_local mctx_t lem_mctx;
 extern _Thread_local int lem_network_epoll;
+#elif defined(USE_VPP)
+#include <stdint.h>
+#include <vcl/vppcom.h>
+static inline int lem_vpp_result(int rc)
+{ if (rc < 0) { errno = -rc; return -1; } return rc; }
+int lem_vpp_owner(int fd);
 #elif defined(USE_TAS)
 #include <tas_sockets.h>
 #endif

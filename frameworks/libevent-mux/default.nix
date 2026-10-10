@@ -1,4 +1,4 @@
-{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor }:
+{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null }:
 
 let
   makeLibeventMux =
@@ -19,10 +19,17 @@ let
         else if backend == "tas" then tas.makeTAS { inherit profiling build_type sanitizer compiler; }
         else if backend == "caladan" then caladan.makeCaladan { inherit profiling build_type sanitizer compiler; }
         else if backend == "seastar" then seastar.makeSeastar { inherit profiling build_type sanitizer compiler; }
+        else if backend == "vpp" then
+          if vpp == null then throw "libevent-mux: VPP dependency not supplied"
+          else vpp.makeVPP { inherit profiling build_type sanitizer compiler; }
+        else if backend == "iip" then
+          if iip == null then throw "libevent-mux: IIP dependency not supplied"
+          else iip.makeIIP { inherit profiling build_type sanitizer compiler; }
         else if backend == "linux" then null
         else throw "Unsupported libevent-mux raw backend: ${backend}";
       stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
-      deps = [ executor ] ++ pkgs.lib.optional (raw != null) raw;
+      deps = [ executor ] ++ pkgs.lib.optional (raw != null) raw
+        ++ pkgs.lib.optional (backend == "iip") pkgs.numactl;
     in
     (pkgs.libevent.override { inherit stdenv; sslSupport = false; static = true; }).overrideAttrs (old: {
       pname = "libevent-mux-${backend}";
@@ -67,4 +74,6 @@ in
   tas = makeLibeventMux { backend = "tas"; };
   caladan = makeLibeventMux { backend = "caladan"; };
   seastar = makeLibeventMux { backend = "seastar"; };
+  vpp = makeLibeventMux { backend = "vpp"; };
+  iip = makeLibeventMux { backend = "iip"; };
 }

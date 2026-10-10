@@ -8,6 +8,11 @@
 #include <pthread.h>
 #include <stdlib.h>
 
+#if defined(USE_VPP)
+/* VCL pending events and level-triggered lists belong to the worker, not epoll. */
+static _Thread_local int vpp_base_claimed;
+#endif
+
 struct raw_base {
     int epfd;
     int context;
@@ -22,11 +27,18 @@ static int owned(struct raw_base *state)
 #if defined(USE_IX) || defined(USE_MTCP)
     if (state->context != lem_context_index()) { errno = EXDEV; return 0; }
 #endif
+#if defined(USE_VPP)
+    if (lem_vpp_owner(state->epfd)) return 0;
+#endif
     return 1;
 }
 void *lem_backend_init(struct event_base *base)
 {
     (void)base;
+#if defined(USE_VPP)
+    if (!stack_worker_active() || vppcom_worker_index() < 0) { errno = EPERM; return NULL; }
+    if (vpp_base_claimed) { errno = EOPNOTSUPP; return NULL; }
+#endif
     struct raw_base *state = calloc(1, sizeof(*state));
     if (!state) return NULL;
     state->owner = pthread_self();
@@ -45,6 +57,10 @@ void *lem_backend_init(struct event_base *base)
     }
     state->epfd = mtcp_epoll_create(lem_mctx, conf.max_concurrency * 3);
     if (state->epfd >= 0) lem_network_epoll = state->epfd;
+#elif defined(USE_VPP)
+    state->epfd = lem_vpp_result(vppcom_epoll_create());
+    /* Claim only after success, so failed initialization can be retried. */
+    if (state->epfd >= 0) vpp_base_claimed = 1;
 #elif defined(USE_TAS)
     state->epfd = tas_epoll_create(1024);
 #endif
@@ -66,6 +82,9 @@ static int control(struct raw_base *state, int op, int fd, short mask)
     return ix_epoll_ctl(state->epfd, op, fd, &event);
 #elif defined(USE_MTCP)
     return mtcp_epoll_ctl(lem_mctx, state->epfd, op, fd, &event);
+#elif defined(USE_VPP)
+    if (lem_vpp_owner(fd)) return -1;
+    return lem_vpp_result(vppcom_epoll_ctl(state->epfd, op, fd, &event));
 #elif defined(USE_TAS)
     return tas_epoll_ctl(state->epfd, op, fd, &event);
 #endif
@@ -102,13 +121,16 @@ int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
     (void)timeout;
     struct raw_base *state = base->evbase;
     if (!owned(state)) return -1;
-    /* These three engines require their native busy-poll execution model. */
+    /* Preserve each engine's native busy-poll execution model. */
 #if defined(USE_MTCP)
     struct mtcp_epoll_event events[64];
     int n = mtcp_epoll_wait(lem_mctx, state->epfd, events, 64, 0);
 #elif defined(USE_IX)
     struct epoll_event events[64];
     int n = ix_epoll_wait(state->epfd, events, 64, 0);
+#elif defined(USE_VPP)
+    struct epoll_event events[64];
+    int n = lem_vpp_result(vppcom_epoll_wait(state->epfd, events, 64, 0));
 #elif defined(USE_TAS)
     struct epoll_event events[64];
     int n = tas_epoll_wait(state->epfd, events, 64, 0);
@@ -126,7 +148,13 @@ void lem_backend_dealloc(struct event_base *base)
 {
     struct raw_base *state = base->evbase;
     if (!owned(state)) return;
+#if defined(USE_VPP)
+    if (lem_close(state->epfd) < 0) return;
+    vpp_base_claimed = 0;
+    base->evbase = NULL;
+#else
     lem_close(state->epfd);
+#endif
     free(state);
 }
 int lem_backend_listener(struct event_base *base, int fd, struct stack_worker *worker)

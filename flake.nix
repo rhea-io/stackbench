@@ -48,7 +48,7 @@
         # Independent network interfaces share only executor support.
         stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar; };
         socket-mux = import ./frameworks/socket-mux { inherit pkgs libs ix mtcp tas caladan seastar iip vpp stack-executor; };
-        libevent-mux = import ./frameworks/libevent-mux { inherit pkgs libs ix mtcp tas caladan seastar stack-executor; };
+        libevent-mux = import ./frameworks/libevent-mux { inherit pkgs libs ix mtcp tas caladan seastar iip vpp stack-executor; };
 
         # Benchmarks
         masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux; };
@@ -113,6 +113,8 @@
               tas = libevent-mux.tas;
               caladan = libevent-mux.caladan;
               seastar = libevent-mux.seastar;
+              vpp = libevent-mux.vpp;
+              iip = libevent-mux.iip;
               make = libevent-mux.makeLibeventMux;
             };
             socket-mux = {
