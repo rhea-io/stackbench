@@ -171,12 +171,91 @@ static void shared_poller(void) {
     CHECK(spdk_sock_close(&listeners[1]) == 0);
 }
 
+struct disconnect_receiver {
+    struct spdk_sock_group *group;
+    struct spdk_sock *sock;
+    unsigned callbacks;
+    int expected_error;
+};
+
+static void disconnected(void *arg, struct spdk_sock_group *group,
+                         struct spdk_sock *sock) {
+    struct disconnect_receiver *receiver = arg;
+    char byte;
+    CHECK(group == receiver->group && sock == receiver->sock);
+    CHECK(++receiver->callbacks == 1);
+    ssize_t bytes = spdk_sock_recv(sock, &byte, sizeof(byte));
+    if (receiver->expected_error) {
+        CHECK(bytes == -1 && errno == receiver->expected_error);
+    } else {
+        CHECK(bytes == 0);
+    }
+    CHECK(spdk_sock_group_remove_sock(group, sock) == 0);
+    CHECK(spdk_sock_close(&receiver->sock) == 0);
+    CHECK(receiver->sock == NULL);
+}
+
+static void peer_disconnect(void) {
+    /* Real Linux TCP peers: FIN, write-half-close and abortive RST. Linux may
+     * also report EPOLLIN, so this does not prove the VCL HUP-only case. */
+    for (int mode = 0; mode < 3; mode++) {
+        struct spdk_sock *listener = spdk_sock_listen("127.0.0.1", 0, "utcp");
+        struct disconnect_receiver receiver = {
+            .group = spdk_sock_group_create(NULL),
+            .expected_error = mode == 2 ? ECONNRESET : 0,
+        };
+        CHECK(listener != NULL && receiver.group != NULL);
+        char addr[64];
+        uint16_t port;
+        CHECK(spdk_sock_getaddr(listener, addr, sizeof(addr), &port, NULL, 0, NULL) == 0);
+        struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(port)};
+        CHECK(inet_pton(AF_INET, addr, &address.sin_addr) == 1);
+        int peer = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(peer >= 0);
+        CHECK(connect(peer, (struct sockaddr *)&address, sizeof(address)) == 0);
+        for (int n = 0; n < 2000 && receiver.sock == NULL; n++) {
+            receiver.sock = spdk_sock_accept(listener);
+            if (receiver.sock == NULL) {
+                CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+                usleep(1000);
+            }
+        }
+        CHECK(receiver.sock != NULL);
+        CHECK(spdk_sock_group_add_sock(receiver.group, receiver.sock,
+                                       disconnected, &receiver) == 0);
+        CHECK(spdk_sock_group_poll(receiver.group) == 0);
+        if (mode == 1) {
+            CHECK(shutdown(peer, SHUT_WR) == 0);
+        } else {
+            if (mode == 2) {
+                struct linger reset = {.l_onoff = 1, .l_linger = 0};
+                CHECK(setsockopt(peer, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
+            }
+            CHECK(close(peer) == 0);
+        }
+        for (int n = 0; n < 2000 && receiver.callbacks == 0; n++) {
+            CHECK(spdk_sock_group_poll(receiver.group) >= 0);
+            usleep(1000);
+        }
+        CHECK(receiver.callbacks == 1 && receiver.sock == NULL);
+        /* Removal inside the callback must clear both epoll and cached readiness. */
+        for (int n = 0; n < 8; n++) CHECK(spdk_sock_group_poll(receiver.group) == 0);
+        CHECK(receiver.callbacks == 1);
+        if (mode == 1) CHECK(close(peer) == 0);
+        CHECK(spdk_sock_group_close(&receiver.group) == 0);
+        CHECK(spdk_sock_close(&listener) == 0);
+        printf("SPDK utcp disconnect %s: PASS\n",
+               mode == 0 ? "close/EOF" : mode == 1 ? "half-close/EOF" : "reset/ECONNRESET");
+    }
+}
+
 int main(void) {
     struct mux_initializer init = {.program = "spdk-mux-smoke", .argc = 0, .argv = NULL};
     CHECK(mux_init(&init) >= 0);
     CHECK(spdk_sock_set_default_impl("utcp") == 0);
     CHECK(strcmp(spdk_sock_get_default_impl(), "utcp") == 0);
     unsupported_options();
+    peer_disconnect();
     shared_poller();
     shared_poller(); /* A clean final close allows a fresh owner-local epoll. */
     struct spdk_sock *listener = spdk_sock_listen("127.0.0.1", 0, NULL);

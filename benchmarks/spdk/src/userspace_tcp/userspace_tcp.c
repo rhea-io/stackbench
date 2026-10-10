@@ -119,8 +119,9 @@ static int utcp_poller_poll(struct utcp_poller *poller, int max_events) {
         struct spdk_utcp_sock *sock = events[i].data.ptr;
         struct spdk_utcp_sock_group_impl *group;
 
-        /* Ungrouped listeners accept directly; route all grouped readiness. */
-        if (!(events[i].events & EPOLLIN) ||
+        /* EOF/errors must reach recv even when the backend reports no EPOLLIN.
+         * Ungrouped listeners accept directly; route grouped readiness. */
+        if (!(events[i].events & (EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP)) ||
             sock->base.group_impl == NULL) {
             continue;
         }
