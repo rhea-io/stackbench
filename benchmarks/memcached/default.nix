@@ -91,6 +91,8 @@ in
   tas = makeMemcached { backend = "tas"; };
   caladan = makeMemcached { backend = "caladan"; };
   seastar = makeMemcached { backend = "seastar"; };
+  vpp = makeMemcached { backend = "vpp"; };
+  iip = makeMemcached { backend = "iip"; };
   debug = makeMemcached { build_type = "Debug"; };
   profile = makeMemcached { profiling = true; };
 }

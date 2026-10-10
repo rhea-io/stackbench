@@ -182,6 +182,8 @@
               tas = memcached.tas;
               caladan = memcached.caladan;
               seastar = memcached.seastar;
+              vpp = memcached.vpp;
+              iip = memcached.iip;
               make = memcached.makeMemcached;
             };
           };
