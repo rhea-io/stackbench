@@ -1,0 +1,39 @@
+--- a/main.c
++++ b/main.c
+@@ -350,11 +350,17 @@
+ 	return iip_ops_nic_offload_tcp_rx_checksum(m, opaque);
+ }
+ 
++static inline void iip_dpdk_tx_ipv4_metadata(struct rte_mbuf *m, void *opaque)
++{
++	m->ol_flags |= RTE_MBUF_F_TX_IPV4;
++	m->l2_len = sizeof(struct rte_ether_hdr);
++	m->l3_len = (PB_IP4(rte_pktmbuf_mtod(m, uint8_t *))->vl & 0x0f) * 4;
++}
++
+ static void iip_ops_nic_offload_ip4_tx_checksum_mark(void *m, void *opaque __attribute__((unused)))
+ {
+-	((struct rte_mbuf *) m)->ol_flags |= RTE_MBUF_F_TX_IP_CKSUM | RTE_MBUF_F_TX_IPV4;
+-	((struct rte_mbuf *) m)->l2_len = sizeof(struct rte_ether_hdr);
+-	((struct rte_mbuf *) m)->l3_len = (PB_IP4(rte_pktmbuf_mtod((struct rte_mbuf *) m, uint8_t *))->vl & 0x0f) * 4;
++	iip_dpdk_tx_ipv4_metadata(m, opaque);
++	((struct rte_mbuf *) m)->ol_flags |= RTE_MBUF_F_TX_IP_CKSUM;
+ }
+ 
+ static uint8_t iip_ops_nic_feature_offload_tcp_rx_checksum(void *opaque)
+@@ -378,6 +384,7 @@
+ 
+ static void iip_ops_nic_offload_tcp_tx_checksum_mark(void *m, void *opaque __attribute__((unused)))
+ {
++	iip_dpdk_tx_ipv4_metadata(m, opaque);
+ 	((struct rte_mbuf *) m)->ol_flags |= RTE_MBUF_F_TX_TCP_CKSUM;
+ }
+ 
+@@ -414,6 +421,7 @@
+ 
+ static void iip_ops_nic_offload_udp_tx_checksum_mark(void *m, void *opaque __attribute__((unused)))
+ {
++	iip_dpdk_tx_ipv4_metadata(m, opaque);
+ 	((struct rte_mbuf *) m)->ol_flags |= RTE_MBUF_F_TX_UDP_CKSUM;
+ }
+ 

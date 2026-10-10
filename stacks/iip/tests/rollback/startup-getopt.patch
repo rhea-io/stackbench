@@ -1,0 +1,11 @@
+--- a/main.c
++++ b/main.c
+@@ -689,6 +689,8 @@
+ {
+ 	{ /* parse arguments */
+ 		int ch;
++		/* GNU full reset: do not inherit application getopt state or nextchar. */
++		optind = 0;
+ 		while ((ch = getopt(argc, argv, "a:e:")) != -1) {
+ 			switch (ch) {
+ 				case 'a':

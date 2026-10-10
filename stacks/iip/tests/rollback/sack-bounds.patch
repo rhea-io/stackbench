@@ -1,0 +1,50 @@
+--- a/iip/main.c
++++ b/iip/main.c
+@@ -1399,8 +1399,14 @@
+ 													}
+ 													break;
+ 												case 5: /* sack */
+-													if (PB_TCP_OPT(p->buf)[l + 1] >= (2 + 8))
+-														p->tcp.opt.sack_opt_off = l + 1; /* pointing to the length, to diffrenciate sack starting at opt[0] */
++													if (PB_TCP_OPT(p->buf)[l + 1] < (2 + 8)
++															|| PB_TCP_OPT(p->buf)[l + 1] > PB_TCP_OPTLEN(p->buf) - l
++															|| (PB_TCP_OPT(p->buf)[l + 1] - 2) % 8) {
++														/* A malformed SACK cannot supply complete blocks. */
++														l = PB_TCP_OPTLEN(p->buf);
++														continue;
++													}
++													p->tcp.opt.sack_opt_off = l + 1; /* pointing to the length, to diffrenciate sack starting at opt[0] */
+ 													if (p->tcp.opt.sack_opt_off) { /* debug */
+ 														uint16_t c = 2;
+ 														while (c < PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off]) {
+@@ -2684,7 +2690,10 @@
+ 												__iip_memcpy(rx_sackbuf, &(PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off - 1]), PB_TCP_OPT(p->buf)[p->tcp.opt.sack_opt_off]);
+ 												while (c <= rx_sackbuf[1]) {
+ 													uint8_t do_skip = 0;
+-													if ((__iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 4]))) - __iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 0]))) >= 2147483648U)
++													if (c == rx_sackbuf[1]) {
++														/* Sentinel: process only the final missing interval. */
++														do_skip = 1;
++													} else if ((__iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 4]))) - __iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 0]))) >= 2147483648U)
+ 															|| (__iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 4]))) == __iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 0]))))) {
+ 														/* invalid entry  */
+ 														do_skip = 1;
+@@ -2695,7 +2704,7 @@
+ 															 * d-sack pattern 1
+ 															 */
+ 															do_skip = 1;
+-														} else if ((10 <= rx_sackbuf[1])
++														} else if ((18 <= rx_sackbuf[1])
+ 																/*
+ 																 *  2: ...--|
+ 																 * 10:  ...---|
+@@ -3062,7 +3071,8 @@
+ 															}
+ 														}
+ 													}
+-													__ex = __iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 0])));
++													if (c < rx_sackbuf[1])
++														__ex = __iip_ntohl(*((uint32_t *)(&rx_sackbuf[c + 0])));
+ 													c += 8;
+ 												}
+ 											}

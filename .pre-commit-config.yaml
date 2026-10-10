@@ -4,9 +4,9 @@ repos:
     hooks:
       # Preserve vendored source and upstream patch bytes.
       - id: trailing-whitespace
-        exclude: ^stacks/(caladan|seastar)/|\.patch$
+        exclude: ^stacks/(caladan|seastar|iip)/|\.patch$
       - id: end-of-file-fixer
-        exclude: ^stacks/(caladan|seastar)/|\.patch$
+        exclude: ^stacks/(caladan|seastar|iip)/|\.patch$
       - id: check-yaml
       - id: check-added-large-files
         args: ['--maxkb=1024']
