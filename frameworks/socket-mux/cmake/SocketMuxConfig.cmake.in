@@ -6,7 +6,10 @@ set(TRACEPOINT @TRACEPOINT@)
 set(BACKEND @BACKEND@)
 
 # The Seastar implementation dependency is already provided by StackExecutor.
-if (BACKEND STREQUAL "caladan")
+if (BACKEND STREQUAL "vpp")
+    list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
+    find_dependency(VPPCom)
+elseif (BACKEND STREQUAL "caladan")
     find_package(Caladan CONFIG REQUIRED)
 elseif (BACKEND STREQUAL "mtcp")
     find_package(MTCP REQUIRED)
@@ -18,6 +21,9 @@ endif()
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(DPDK REQUIRED IMPORTED_TARGET libdpdk)
+if (BACKEND STREQUAL "iip")
+    pkg_check_modules(IIP REQUIRED IMPORTED_TARGET iip)
+endif()
 
 if (TRACEPOINT)
     find_package(LTTngUST REQUIRED)

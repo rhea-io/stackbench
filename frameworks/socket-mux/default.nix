@@ -1,4 +1,4 @@
-{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor }:
+{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null }:
 
 let
   makeSocketMuxLib =
@@ -15,7 +15,8 @@ let
         inherit backend profiling build_type local_dev sanitizer compiler;
       };
 
-      custom_dpdk = libs.makeDPDK {
+      custom_dpdk = if backend == "vpp" then backendLibs.dpdk else
+      libs.makeDPDK {
         inherit profiling build_type compiler sanitizer;
       };
 
@@ -28,7 +29,13 @@ let
       };
 
       backendLibs =
-        if backend == "seastar" then
+        if backend == "iip" then
+          assert iip != null;
+          iip.makeIIP { inherit profiling sanitizer build_type compiler; }
+        else if backend == "vpp" then
+          assert vpp != null;
+          vpp.makeVPP { inherit profiling sanitizer build_type compiler; }
+        else if backend == "seastar" then
           seastar.makeSeastar { inherit profiling sanitizer build_type compiler; }
         else if backend == "caladan" then
           caladan.makeCaladan { inherit profiling sanitizer build_type compiler; }
@@ -69,7 +76,8 @@ let
         executor
         pkgs.lttng-ust
         backendLibs
-      ] ++ pkgs.lib.optional (backend == "linux" || backend == "lyco" || backend == "epoll_uring" || backend == "caladan" || backend == "seastar") [ custom_dpdk ]
+      ] ++ pkgs.lib.optional (backend == "vpp" || backend == "linux" || backend == "lyco" || backend == "epoll_uring" || backend == "caladan" || backend == "seastar") [ custom_dpdk ]
+      ++ pkgs.lib.optional (backend == "iip") pkgs.numactl
       ++ pkgs.lib.optional profiling [ pkgs.likwid ]
       ++ pkgs.lib.optional (backend == "epoll_uring") pkgs.liburing;
 
@@ -125,6 +133,8 @@ in
   ix = makeSocketMux { backend = "ix"; };
   mtcp = makeSocketMux { backend = "mtcp"; };
   tas = makeSocketMux { backend = "tas"; };
+  vpp = makeSocketMux { backend = "vpp"; };
+  iip = makeSocketMux { backend = "iip"; };
   linux = makeSocketMux { backend = "linux"; };
   lyco = makeSocketMux { backend = "lyco"; };
   seastar = makeSocketMux { backend = "seastar"; };

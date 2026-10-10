@@ -1,4 +1,8 @@
-#if defined (USE_SEASTAR)
+#if defined (USE_IIP)
+#include "iip.h"
+#elif defined (USE_VPP)
+#include "vpp.h"
+#elif defined (USE_SEASTAR)
 #include "seastar.h"
 #elif defined (USE_CALADAN)
 #include "caladan.h"

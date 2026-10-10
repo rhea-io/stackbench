@@ -25,7 +25,11 @@ int stack_exec_backend_init(const char *program, int argc, char **argv)
 int stack_exec_backend_thread_init(const struct stack_worker_config *config)
 {
     BACKEND_THREAD_INITIALIZER init = initializer(config);
+#if defined(USE_IIP)
+    return mux_thread_init(&init) ? -mux_errno() : 0;
+#else
     return mux_thread_init(&init);
+#endif
 }
 int stack_exec_backend_listen(int listenfd, int eventfd,
                               const struct stack_worker_config *config)
@@ -40,6 +44,10 @@ int stack_exec_backend_thread_fini(void)
     /* Publish FIN updates queued after the final event-loop batch.
      * ponytail: one poll; backpressured shutdown needs a native drain. */
     mux_sync();
+#elif defined(USE_IIP)
+    if (mux_iip_worker_fini()) return -mux_errno();
+#elif defined(USE_VPP)
+    if (mux_vpp_worker_fini()) return -errno;
 #elif defined(USE_IX) || defined(USE_MTCP)
     if (mux_context_fini()) return errno ? -errno : -EIO;
 #elif defined(USE_SEASTAR)

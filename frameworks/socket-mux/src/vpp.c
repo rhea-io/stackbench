@@ -1,0 +1,409 @@
+#if defined(USE_VPP)
+#include "socket_mux.h"
+#include <vcl/vppcom.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <string.h>
+#include <sys/uio.h>
+
+static atomic_int initialized;
+static atomic_uint workers;
+static pthread_t controller;
+static _Thread_local int worker_index = -1;
+static _Thread_local int registered;
+
+static int fail(int error) { errno = error; return -1; }
+static int result(int rv) { return rv < 0 ? fail(-rv) : rv; }
+static int ready(void)
+{
+    if (!atomic_load(&initialized) || vppcom_worker_index() < 0) return fail(EPERM);
+    /* VCL's int return value cannot distinguish these handles from errors. */
+    if (vppcom_worker_index() >= 128) return fail(EOVERFLOW);
+    return 0;
+}
+static int owner(int fd)
+{
+    if (ready()) return -1;
+    if (fd < 0) return fail(EBADF);
+    if (vppcom_session_worker((uint32_t)fd) != vppcom_worker_index()) return fail(EXDEV);
+    return 0;
+}
+static int attr(int fd, unsigned op, void *value, uint32_t size)
+{
+    if (owner(fd)) return -1;
+    return result(vppcom_session_attr(fd, op, value, &size));
+}
+
+int mux_init(struct mux_initializer *init)
+{
+    if (!init || !init->program || init->argc < 0) return fail(EINVAL);
+    if (init->argc) return fail(EOPNOTSUPP);
+    if (atomic_load(&initialized)) return fail(EALREADY);
+    int rv = result(vppcom_app_create(init->program));
+    if (rv) return rv;
+    controller = pthread_self();
+    atomic_store(&initialized, 1);
+    mux_backend = MUX_BACKEND_VPP;
+    return 0;
+}
+int mux_fini(void)
+{
+    if (!atomic_load(&initialized)) return 0;
+    if (!pthread_equal(controller, pthread_self())) return fail(EPERM);
+    if (atomic_load(&workers)) return fail(EBUSY);
+    /* VCL resets its worker pool; its registered atexit handler then no-ops. */
+    vppcom_app_destroy();
+    atomic_store(&initialized, 0);
+    worker_index = -1;
+    return 0;
+}
+int mux_thread_init(BACKEND_THREAD_INITIALIZER *init)
+{
+    if (!init || init->index < 0) return fail(EINVAL);
+    if (!atomic_load(&initialized)) return fail(EPERM);
+    if (worker_index >= 0) return worker_index == init->index ? 0 : fail(EBUSY);
+    /* app_create already registered worker 0 on the controller pthread. */
+    if (vppcom_worker_index() < 0) {
+        int rv = vppcom_worker_register();
+        if (rv < 0) {
+            /* Registration can fail after VCL allocated the TLS worker. */
+            if (vppcom_worker_index() >= 0) vppcom_worker_unregister();
+            return result(rv);
+        }
+        registered = 1;
+    }
+    if (ready()) {
+        if (registered) vppcom_worker_unregister();
+        registered = 0;
+        return -1;
+    }
+    worker_index = init->index;
+    atomic_fetch_add(&workers, 1);
+    return 0;
+}
+int mux_vpp_worker_fini(void)
+{
+    if (worker_index < 0) return 0;
+    /* TLS, not stack_worker_local: executor frees locals before this hook.
+     * Native unregister releases resources; it does not confirm TCP drain. */
+    if (registered) vppcom_worker_unregister();
+    registered = 0;
+    worker_index = -1;
+    atomic_fetch_sub(&workers, 1);
+    return 0;
+}
+int mux_getcpu_index(void) { return worker_index; }
+int mux_getcpu(void) { return sched_getcpu(); }
+int mux_setport_affinity(int cpu, int port) { (void)cpu; (void)port; return fail(EOPNOTSUPP); }
+int mux_sync(void) { return fail(EOPNOTSUPP); }
+int mux_epoll_timeout(int timeout) { return timeout; }
+int mux_listen_postprocess(int fd) { int flags; return attr(fd, VPPCOM_ATTR_GET_FLAGS, &flags, sizeof(flags)); }
+int mux_listen_epoll_postprocess(int fd, int ep, BACKEND_THREAD_INITIALIZER *init)
+{
+    if (!init || init->index != worker_index) return fail(EINVAL);
+    if (owner(ep)) return -1;
+    return mux_listen_postprocess(fd);
+}
+int mux_socket_process_error(int fd)
+{
+    if (owner(fd)) return -1;
+    return result(vppcom_session_get_error(fd));
+}
+int mux_socket(int domain, int type, int protocol)
+{
+    if (domain != AF_INET && domain != AF_INET6) return fail(EAFNOSUPPORT);
+    if ((type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) != SOCK_STREAM) return fail(ESOCKTNOSUPPORT);
+    if (protocol && protocol != IPPROTO_TCP) return fail(EPROTONOSUPPORT);
+    if (ready()) return -1;
+    int fd = result(vppcom_session_create(VPPCOM_PROTO_TCP, !!(type & SOCK_NONBLOCK)));
+    if (fd < 0) return -1;
+    uint8_t ip[16] = {0};
+    vppcom_endpt_t ep = {.is_ip4 = domain == AF_INET, .ip = ip};
+    if (attr(fd, VPPCOM_ATTR_SET_LCL_ADDR, &ep, sizeof(ep))) {
+        int error = errno;
+        vppcom_session_close(fd);
+        return fail(error);
+    }
+    return fd;
+}
+int mux_close(int fd) { return owner(fd) ? -1 : result(vppcom_session_close(fd)); }
+int mux_shutdown(int fd, int how)
+{
+    if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) return fail(EINVAL);
+    return owner(fd) ? -1 : result(vppcom_session_shutdown(fd, how));
+}
+static int endpoint(const struct sockaddr *addr, socklen_t len, vppcom_endpt_t *ep, uint8_t ip[16])
+{
+    if (!addr) return fail(EFAULT);
+    if (len < sizeof(sa_family_t)) return fail(EINVAL);
+    sa_family_t family;
+    memcpy(&family, addr, sizeof(family));
+    memset(ep, 0, sizeof(*ep));
+    ep->ip = ip;
+    if (family == AF_INET) {
+        struct sockaddr_in a;
+        if (len < sizeof(a)) return fail(EINVAL);
+        memcpy(&a, addr, sizeof(a));
+        ep->is_ip4 = 1; ep->port = a.sin_port;
+        memcpy(ip, &a.sin_addr, 4);
+    } else if (family == AF_INET6) {
+        struct sockaddr_in6 a;
+        if (len < sizeof(a)) return fail(EINVAL);
+        memcpy(&a, addr, sizeof(a));
+        if (a.sin6_scope_id || a.sin6_flowinfo) return fail(EOPNOTSUPP);
+        ep->port = a.sin6_port;
+        memcpy(ip, &a.sin6_addr, 16);
+    } else return fail(EAFNOSUPPORT);
+    return 0;
+}
+static void address(const vppcom_endpt_t *ep, struct sockaddr *addr, socklen_t *len)
+{
+    struct sockaddr_storage storage = {0};
+    socklen_t size;
+    if (ep->is_ip4) {
+        struct sockaddr_in *a = (void *)&storage;
+        a->sin_family = AF_INET; a->sin_port = ep->port;
+        memcpy(&a->sin_addr, ep->ip, 4);
+        size = sizeof(*a);
+    } else {
+        struct sockaddr_in6 *a = (void *)&storage;
+        a->sin6_family = AF_INET6; a->sin6_port = ep->port;
+        memcpy(&a->sin6_addr, ep->ip, 16);
+        size = sizeof(*a);
+    }
+    memcpy(addr, &storage, *len < size ? *len : size);
+    *len = size;
+}
+int mux_bind(int fd, const struct sockaddr *addr, socklen_t len)
+{
+    uint8_t ip[16]; vppcom_endpt_t ep;
+    if (endpoint(addr, len, &ep, ip) || owner(fd)) return -1;
+    return result(vppcom_session_bind(fd, &ep));
+}
+int mux_connect(int fd, const struct sockaddr *addr, socklen_t len)
+{
+    uint8_t ip[16]; vppcom_endpt_t ep;
+    if (endpoint(addr, len, &ep, ip) || owner(fd)) return -1;
+    return result(vppcom_session_connect(fd, &ep));
+}
+int mux_listen(int fd, int backlog)
+{
+    return owner(fd) ? -1 : result(vppcom_session_listen(fd, backlog < 0 ? 0 : backlog));
+}
+int mux_accept(int fd, struct sockaddr *addr, socklen_t *len)
+{
+    if (addr && !len) return fail(EFAULT);
+    if (owner(fd)) return -1;
+    uint8_t ip[16]; vppcom_endpt_t ep = {.ip = ip};
+    /* Accepted reactor sockets are nonblocking, like other userspace backends. */
+    int accepted = result(vppcom_session_accept(fd, addr ? &ep : NULL, O_NONBLOCK));
+    if (accepted >= 0 && addr) address(&ep, addr, len);
+    return accepted;
+}
+static int getname(int fd, struct sockaddr *addr, socklen_t *len, unsigned op)
+{
+    if (!addr || !len) return fail(EFAULT);
+    uint8_t ip[16]; vppcom_endpt_t ep = {.ip = ip};
+    if (attr(fd, op, &ep, sizeof(ep))) return -1;
+    address(&ep, addr, len);
+    return 0;
+}
+int mux_getsockname(int fd, struct sockaddr *addr, socklen_t *len) { return getname(fd, addr, len, VPPCOM_ATTR_GET_LCL_ADDR); }
+int mux_getpeername(int fd, struct sockaddr *addr, socklen_t *len) { return getname(fd, addr, len, VPPCOM_ATTR_GET_PEER_ADDR); }
+int mux_remote_getsockname(int core, int fd, struct sockaddr *addr, socklen_t *len)
+{
+    if (core != worker_index) return fail(EXDEV);
+    return mux_getsockname(fd, addr, len);
+}
+int mux_fcntl(int fd, int cmd, ...)
+{
+    int flags;
+    if (attr(fd, VPPCOM_ATTR_GET_FLAGS, &flags, sizeof(flags))) return -1;
+    if (cmd == F_GETFL) return flags;
+    if (cmd == F_GETFD) return FD_CLOEXEC;
+    if (cmd != F_SETFL && cmd != F_SETFD) return fail(EOPNOTSUPP);
+    va_list ap; va_start(ap, cmd); int value = va_arg(ap, int); va_end(ap);
+    if (cmd == F_SETFD) return value == FD_CLOEXEC ? 0 : fail(EOPNOTSUPP);
+    if (value & ~(O_NONBLOCK | O_ACCMODE)) return fail(EOPNOTSUPP);
+    return attr(fd, VPPCOM_ATTR_SET_FLAGS, &value, sizeof(value));
+}
+int mux_setsockopt(int fd, int level, int opt, const void *value, socklen_t len)
+{
+    if (!value) return fail(EFAULT);
+    if (level == SOL_SOCKET && opt == SO_LINGER) {
+        if (len < sizeof(struct linger)) return fail(EINVAL);
+        struct linger linger;
+        memcpy(&linger, value, sizeof(linger));
+        if (linger.l_onoff && linger.l_linger) return fail(EOPNOTSUPP);
+        int abort_on_close = !!linger.l_onoff;
+        return attr(fd, VPPCOM_ATTR_SET_ABORT_ON_CLOSE, &abort_on_close,
+                    sizeof(abort_on_close));
+    }
+    if (len < sizeof(int)) return fail(EINVAL);
+    int v; memcpy(&v, value, sizeof(v));
+    int flags;
+    if (attr(fd, VPPCOM_ATTR_GET_FLAGS, &flags, sizeof(flags))) return -1;
+    /* Sharing belongs to the VPP application listener, not these VCL bits.
+     * Only accept the intrinsic sharing/read-readiness settings. */
+    if (level == SOL_SOCKET && ((opt == SO_REUSEADDR || opt == SO_REUSEPORT) ? v != 0 :
+                               opt == SO_RCVLOWAT && v == 1)) return 0;
+    if (level == IPPROTO_TCP && opt == TCP_NODELAY) {
+        int protocol;
+        if (attr(fd, VPPCOM_ATTR_GET_PROTOCOL, &protocol, sizeof(protocol))) return -1;
+        if (protocol != VPPCOM_PROTO_TCP) return fail(ENOTSOCK);
+        /* Native session TX sends sub-MSS data without waiting for an ACK;
+         * VCL's NODELAY attribute is only a placeholder, not transport config. */
+        return v == 1 ? 0 : fail(EOPNOTSUPP);
+    }
+    return fail(ENOPROTOOPT);
+}
+int mux_getsockopt(int fd, int level, int opt, void *value, socklen_t *len)
+{
+    if (!value || !len) return fail(EFAULT);
+    if (level == SOL_SOCKET && opt == SO_LINGER) {
+        if (*len < sizeof(struct linger)) return fail(EINVAL);
+        int abort_on_close;
+        if (attr(fd, VPPCOM_ATTR_GET_ABORT_ON_CLOSE, &abort_on_close,
+                 sizeof(abort_on_close))) return -1;
+        struct linger linger = {.l_onoff = abort_on_close, .l_linger = 0};
+        memcpy(value, &linger, sizeof(linger));
+        *len = sizeof(linger);
+        return 0;
+    }
+    if (*len < sizeof(int)) return fail(EINVAL);
+    int v, rv;
+    if (owner(fd)) return -1;
+    if (level == IPPROTO_TCP && opt == TCP_NODELAY) {
+        if (attr(fd, VPPCOM_ATTR_GET_PROTOCOL, &v, sizeof(v))) return -1;
+        if (v != VPPCOM_PROTO_TCP) return fail(ENOTSOCK);
+        v = 1;
+        memcpy(value, &v, sizeof(v)); *len = sizeof(v);
+        return 0;
+    }
+    if (level != SOL_SOCKET) return fail(ENOPROTOOPT);
+    switch (opt) {
+    case SO_ERROR:
+        rv = vppcom_session_get_error(fd);
+        if (rv == VPPCOM_EBADFD) return result(rv);
+        v = rv < 0 ? -rv : rv;
+        break;
+    case SO_TYPE:
+        if (attr(fd, VPPCOM_ATTR_GET_PROTOCOL, &v, sizeof(v))) return -1;
+        if (v != VPPCOM_PROTO_TCP) return fail(ENOTSOCK);
+        v = SOCK_STREAM; break;
+    case SO_ACCEPTCONN:
+        if (attr(fd, VPPCOM_ATTR_GET_LISTEN, &v, sizeof(v))) return -1;
+        break;
+    default: return fail(ENOPROTOOPT);
+    }
+    memcpy(value, &v, sizeof(v)); *len = sizeof(v);
+    return 0;
+}
+static int io_check(int fd, const void *buf, size_t len, int flags, int allowed)
+{
+    if (len > INT_MAX) return fail(EINVAL); /* Native I/O returns int. */
+    if (len && !buf) return fail(EFAULT);
+    if (flags & ~allowed) return fail(EOPNOTSUPP);
+    if (owner(fd)) return -1;
+    if (flags & MSG_DONTWAIT) {
+        int mode;
+        if (attr(fd, VPPCOM_ATTR_GET_FLAGS, &mode, sizeof(mode))) return -1;
+        if (!(mode & O_NONBLOCK)) return fail(EOPNOTSUPP);
+    }
+    return 0;
+}
+ssize_t mux_recv(int fd, void *buf, size_t len, int flags)
+{
+    if (io_check(fd, buf, len, flags & ~MSG_DONTWAIT, MSG_PEEK)) return -1;
+    if (!len) return 0;
+    return result(vppcom_session_recvfrom(fd, buf, len, flags, NULL));
+}
+ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
+{
+    if (io_check(fd, buf, len, flags, MSG_DONTWAIT | MSG_NOSIGNAL)) return -1;
+    if (!len) return 0;
+    return result(vppcom_session_write(fd, (void *)buf, len));
+}
+ssize_t mux_read(int fd, void *buf, size_t len) { return mux_recv(fd, buf, len, 0); }
+ssize_t mux_write(int fd, const void *buf, size_t len) { return mux_send(fd, buf, len, 0); }
+static ssize_t vector_io(int fd, const struct iovec *iov, int count, int flags, int writing)
+{
+    if (count < 0 || count > IOV_MAX) return fail(EINVAL);
+    if (count && !iov) return fail(EFAULT);
+    size_t length = 0;
+    for (int i = 0; i < count; ++i) {
+        if (iov[i].iov_len > INT_MAX - length) return fail(EINVAL);
+        if (iov[i].iov_len && !iov[i].iov_base) return fail(EFAULT);
+        length += iov[i].iov_len;
+    }
+    if (io_check(fd, iov, 0, writing ? flags : flags & ~MSG_DONTWAIT,
+                 MSG_DONTWAIT | (writing ? MSG_NOSIGNAL : 0))) return -1;
+    ssize_t total = 0;
+    for (int i = 0; i < count; ++i) {
+        if (!iov[i].iov_len) continue;
+        ssize_t n = writing ? mux_send(fd, iov[i].iov_base, iov[i].iov_len, flags) :
+                              mux_recv(fd, iov[i].iov_base, iov[i].iov_len,
+                                       flags | (total ? MSG_DONTWAIT : 0));
+        if (n < 0) return total ? total : -1;
+        total += n;
+        if ((size_t)n < iov[i].iov_len) break;
+    }
+    return total;
+}
+ssize_t mux_readv(int fd, const struct iovec *iov, int count) { return vector_io(fd, iov, count, 0, 0); }
+ssize_t mux_writev(int fd, const struct iovec *iov, int count) { return vector_io(fd, iov, count, 0, 1); }
+ssize_t mux_sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *addr, socklen_t addrlen)
+{
+    if (addr || addrlen) return fail(EOPNOTSUPP);
+    return mux_send(fd, buf, len, flags);
+}
+ssize_t mux_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *addr, socklen_t *addrlen)
+{
+    if (addr && !addrlen) return fail(EFAULT);
+    if (addr && mux_getpeername(fd, addr, addrlen)) return -1;
+    return mux_recv(fd, buf, len, flags);
+}
+ssize_t mux_sendmsg(int fd, const struct msghdr *msg, int flags)
+{
+    if (!msg) return fail(EFAULT);
+    if (msg->msg_name || msg->msg_namelen || msg->msg_controllen) return fail(EOPNOTSUPP);
+    if (msg->msg_iovlen > IOV_MAX) return fail(EINVAL);
+    return vector_io(fd, msg->msg_iov, msg->msg_iovlen, flags, 1);
+}
+ssize_t mux_recvmsg(int fd, struct msghdr *msg, int flags)
+{
+    if (!msg) return fail(EFAULT);
+    if (msg->msg_name || msg->msg_namelen || msg->msg_controllen) return fail(EOPNOTSUPP);
+    if (msg->msg_iovlen > IOV_MAX) return fail(EINVAL);
+    ssize_t rv = vector_io(fd, msg->msg_iov, msg->msg_iovlen, flags, 0);
+    if (rv >= 0) { msg->msg_flags = 0; msg->msg_controllen = 0; }
+    return rv;
+}
+int mux_epoll_create1(int flags)
+{
+    if (flags & ~EPOLL_CLOEXEC) return fail(EINVAL);
+    return ready() ? -1 : result(vppcom_epoll_create());
+}
+int mux_epoll_create(int size) { return size <= 0 ? fail(EINVAL) : mux_epoll_create1(0); }
+int mux_epoll_ctl(int ep, int op, int fd, struct epoll_event *event)
+{
+    if (op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD && op != EPOLL_CTL_DEL) return fail(EINVAL);
+    if (op != EPOLL_CTL_DEL && !event) return fail(EFAULT);
+    if (owner(ep) || owner(fd)) return -1;
+    return result(vppcom_epoll_ctl(ep, op, fd, event));
+}
+int mux_epoll_wait(int ep, struct epoll_event *events, int maxevents, int timeout)
+{
+    if (maxevents <= 0 || maxevents > INT_MAX / (int)sizeof(*events)) return fail(EINVAL);
+    if (!events) return fail(EFAULT);
+    if (owner(ep)) return -1;
+    /* Native timeout is milliseconds. Zero without use-mq-eventfd polls FIFOs;
+     * no Linux descriptor or secondary poller is added by this adapter. */
+    return result(vppcom_epoll_wait(ep, events, maxevents, timeout < 0 ? -1 : timeout));
+}
+#endif

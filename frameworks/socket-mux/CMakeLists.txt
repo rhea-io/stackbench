@@ -9,13 +9,15 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set(BACKEND "mtcp" CACHE STRING "applied stack backend, currently supports mtcp, ix, tas, linux, lyco, epoll_uring, caladan, seastar")
+set(BACKEND "mtcp" CACHE STRING "applied stack backend, currently supports mtcp, ix, tas, linux, lyco, epoll_uring, caladan, seastar, vpp, iip")
 set(SANITIZER "" CACHE STRING "enable sanitizer (address, thread, or empty for none)")
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
 option(TRACEPOINT "compile lttng tracepoint" OFF)
 option(PROFILING "whether compile binary for profiling" OFF)
 
-if (BACKEND STREQUAL "seastar")
+if (BACKEND STREQUAL "vpp")
+    find_package(VPPCom REQUIRED)
+elseif (BACKEND STREQUAL "seastar")
     enable_language(CXX)
     set(CMAKE_CXX_STANDARD 23)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -37,6 +39,9 @@ find_package(StackExecutor CONFIG REQUIRED)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(DPDK REQUIRED IMPORTED_TARGET libdpdk)
+if (BACKEND STREQUAL "iip")
+    pkg_check_modules(IIP REQUIRED IMPORTED_TARGET iip)
+endif()
 
 include(GNUInstallDirs)
 configure_file(${CMAKE_CURRENT_LIST_DIR}/cmake/SocketMuxConfig.cmake.in SocketMuxConfig.cmake @ONLY)
@@ -47,4 +52,4 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/SocketMuxConfig.cmake"
 add_subdirectory(src)
 
 include(cmake/SocketMuxWorkers.cmake)
-install(FILES cmake/SocketMuxWorkers.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/socketmux)
+install(FILES cmake/SocketMuxWorkers.cmake cmake/FindVPPCom.cmake DESTINATION ${CMAKE_INSTALL_LIBDIR}/socketmux)
