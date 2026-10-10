@@ -1021,12 +1021,8 @@ static int run_server(int, char **)
   evalsync_ready();
   evalsync_measure_start();
 
-  // Create a canceling thread.
-  pthread_t canceling_tid;
-  ret = pthread_create(&canceling_tid, NULL, canceling, workers);
-  always_assert(ret == 0);
-
-  pthread_join(canceling_tid, NULL);
+  // Keep group join on its native controller (required by batch executors).
+  canceling(workers);
   return 0;
 }
 
