@@ -144,6 +144,8 @@
               tas = masstree.tas;
               caladan = masstree.caladan;
               seastar = masstree.seastar;
+              vpp = masstree.vpp;
+              iip = masstree.iip;
               linux = masstree.linux;
               lyco = masstree.lyco;
               make = masstree.makeMasstree;

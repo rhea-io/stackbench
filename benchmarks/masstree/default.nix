@@ -92,6 +92,8 @@ in
   ix = makeMasstree { backend = "ix"; };
   caladan = makeMasstree { backend = "caladan"; };
   seastar = makeMasstree { backend = "seastar"; };
+  vpp = makeMasstree { backend = "vpp"; };
+  iip = makeMasstree { backend = "iip"; };
   mtcp = makeMasstree { backend = "mtcp"; };
   tas = makeMasstree { backend = "tas"; };
   linux = makeMasstree { backend = "linux"; };
