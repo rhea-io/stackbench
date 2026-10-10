@@ -154,6 +154,8 @@
               default = h2o.default;
               caladan = h2o.caladan;
               seastar = h2o.seastar;
+              vpp = h2o.vpp;
+              iip = h2o.iip;
               linux = h2o.linux;
               ix = h2o.ix;
               mtcp = h2o.mtcp;
