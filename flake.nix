@@ -44,11 +44,13 @@
         seastar = import ./stacks/seastar { inherit pkgs libs; };
         iip = import ./stacks/iip { inherit pkgs libs; };
         vpp = import ./stacks/vpp { inherit pkgs libs; };
+        fstack = import ./stacks/fstack { inherit pkgs libs; };
+        demikernel = import ./stacks/demikernel { inherit pkgs libs; };
 
         # Independent network interfaces share only executor support.
-        stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar; };
-        socket-mux = import ./frameworks/socket-mux { inherit pkgs libs ix mtcp tas caladan seastar iip vpp stack-executor; };
-        libevent-mux = import ./frameworks/libevent-mux { inherit pkgs libs ix mtcp tas caladan seastar iip vpp stack-executor; };
+        stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar fstack demikernel; };
+        socket-mux = import ./frameworks/socket-mux { inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel stack-executor; };
+        libevent-mux = import ./frameworks/libevent-mux { inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel stack-executor; };
 
         # Benchmarks
         masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux; };
@@ -89,6 +91,14 @@
               default = vpp.default;
               make = vpp.makeVPP;
             };
+            fstack = {
+              default = fstack.default;
+              make = fstack.makeFStack;
+            };
+            demikernel = {
+              default = demikernel.default;
+              make = demikernel.makeDemikernel;
+            };
           };
 
           frameworks = {
@@ -103,6 +113,8 @@
               seastar = stack-executor.seastar;
               vpp = stack-executor.vpp;
               iip = stack-executor.iip;
+              fstack = stack-executor.fstack;
+              demikernel = stack-executor.demikernel;
               make = stack-executor.makeStackExecutor;
             };
             libevent-mux = {
@@ -115,6 +127,8 @@
               seastar = libevent-mux.seastar;
               vpp = libevent-mux.vpp;
               iip = libevent-mux.iip;
+              fstack = libevent-mux.fstack;
+              demikernel = libevent-mux.demikernel;
               make = libevent-mux.makeLibeventMux;
             };
             socket-mux = {
@@ -126,6 +140,8 @@
               seastar = socket-mux.seastar;
               vpp = socket-mux.vpp;
               iip = socket-mux.iip;
+              fstack = socket-mux.fstack;
+              demikernel = socket-mux.demikernel;
               linux = socket-mux.linux;
               lyco = socket-mux.lyco;
               make = socket-mux.makeSocketMux;
@@ -146,6 +162,8 @@
               seastar = masstree.seastar;
               vpp = masstree.vpp;
               iip = masstree.iip;
+              fstack = masstree.fstack;
+              demikernel = masstree.demikernel;
               linux = masstree.linux;
               lyco = masstree.lyco;
               make = masstree.makeMasstree;
@@ -156,6 +174,8 @@
               seastar = h2o.seastar;
               vpp = h2o.vpp;
               iip = h2o.iip;
+              fstack = h2o.fstack;
+              demikernel = h2o.demikernel;
               linux = h2o.linux;
               ix = h2o.ix;
               mtcp = h2o.mtcp;
@@ -173,6 +193,8 @@
               seastar = spdk.seastar;
               vpp = spdk.vpp;
               iip = spdk.iip;
+              fstack = spdk.fstack;
+              demikernel = spdk.demikernel;
               lyco = spdk.lyco;
               make = spdk.makeSpdk;
             };
@@ -186,6 +208,8 @@
               seastar = memcached.seastar;
               vpp = memcached.vpp;
               iip = memcached.iip;
+              fstack = memcached.fstack;
+              demikernel = memcached.demikernel;
               make = memcached.makeMemcached;
             };
           };
@@ -207,7 +231,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas caladan seastar iip vpp stack-executor socket-mux libevent-mux masstree h2o spdk memcached;
+          inherit evalsync libs ix mtcp tas caladan seastar iip vpp fstack demikernel stack-executor socket-mux libevent-mux masstree h2o spdk memcached;
         };
 
         devShells.default = pkgs.mkShell {
