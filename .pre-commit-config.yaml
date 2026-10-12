@@ -4,15 +4,26 @@ repos:
     hooks:
       # Preserve vendored source and upstream patch bytes.
       - id: trailing-whitespace
-        exclude: ^stacks/(caladan|seastar|iip|vpp)/|\.patch$
+        exclude: ^stacks/(caladan|seastar|iip|vpp|fstack|demikernel)/|\.patch$
       - id: end-of-file-fixer
-        exclude: ^stacks/(caladan|seastar|iip|vpp)/|\.patch$
+        exclude: ^stacks/(caladan|seastar|iip|vpp|fstack|demikernel)/|\.patch$
       - id: check-yaml
         args: ['--allow-multiple-documents']
-        exclude: ^stacks/vpp/extras/hs-test/resources/envoy/proxy\.yaml$
+        # Preserve upstream examples, including placeholders and legacy YAML.
+        exclude: ^stacks/(vpp/extras/hs-test/resources/envoy/proxy\.yaml|demikernel/scripts/config/default\.yaml|fstack/freebsd/contrib/openzfs/\.github/codecov\.yml)$
       - id: check-added-large-files
         args: ['--maxkb=1024']
-        exclude: ^stacks/vpp/docs/_images/(fib20fig[35]|buildVerRTD|importRTDManually)\.png$
+        # Existing upstream source/data files, not generated build outputs.
+        exclude: >-
+          (?x)^stacks/(vpp/docs/_images/(fib20fig[35]|buildVerRTD|importRTDManually)\.png|
+          fstack/(dpdk/drivers/(common/sfc_efx/base/efx_regs_mcdi\.h|
+          net/bnxt/(hsi_struct_def_dpdk\.h|tf_ulp/generic_templates/ulp_template_db_(class|thor_class)\.c))|
+          freebsd/(crypto/openssl/i386/ecp_nistz256-x86\.S|
+          contrib/(libsodium/test/default/sign\.c|
+          openzfs/(module/zstd/lib/zstd\.c|include/sys/u8_textprep_data\.h|tests/zfs-tests/tests/functional/rsend/dedup_encrypted_zvol\.bz2)|
+          dev/(iwm/iwm-(9000-34|9260-34|7260-16|7260-17|7265-16|7265-17|7265D-17|7265D-22|3168-22|8000C-22|8000C-16|8000C-17|3160-16|3160-17|8265-22)\.fw\.uu|
+          liquidio/lio_23xx_nic\.bin\.uu|iwn/(iwlwifi-6000g2a-18\.168\.6\.1|iwnwifi-2030-18\.168\.6\.1)\.fw\.uu|
+          ath/ath_hal/ar9300/(scorpion|osprey)_reg_map_macro\.h)))))$
 
   - repo: local
     hooks:
