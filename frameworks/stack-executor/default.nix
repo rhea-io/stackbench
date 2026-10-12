@@ -1,4 +1,4 @@
-{ pkgs, libs, caladan, seastar }:
+{ pkgs, libs, caladan, seastar, fstack ? null, demikernel ? null }:
 let
   makeStackExecutor =
     { backend ? "linux"
@@ -16,7 +16,17 @@ let
       ++ pkgs.lib.optional (backend == "seastar")
         (seastar.makeSeastar { inherit profiling sanitizer build_type compiler; })
       ++ pkgs.lib.optional (backend == "iip")
-        (libs.makeDPDK { inherit profiling sanitizer build_type compiler; });
+        (libs.makeDPDK { inherit profiling sanitizer build_type compiler; })
+      ++ pkgs.lib.optional (backend == "fstack")
+        (
+          assert fstack != null;
+          (fstack.makeFStack { inherit profiling sanitizer build_type compiler; }).dpdk
+        )
+      ++ pkgs.lib.optional (backend == "demikernel")
+        (
+          assert demikernel != null;
+          (demikernel.makeDemikernel { inherit profiling sanitizer build_type compiler; }).dpdk
+        );
     in
     stdenv.mkDerivation {
       pname = "stack-executor-${backend}";
@@ -25,7 +35,7 @@ let
       nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
       propagatedBuildInputs = backendLibs;
       stackbench_backend = backend;
-      passthru.requiresWorkerExecution = builtins.elem backend [ "caladan" "seastar" "iip" ];
+      passthru.requiresWorkerExecution = builtins.elem backend [ "caladan" "seastar" "iip" "fstack" "demikernel" ];
       NIX_ENFORCE_NO_NATIVE = 0;
       dontStrip = backend == "ix" || pkgs.lib.toLower build_type == "debug";
       cmakeBuildType = build_type;
@@ -50,5 +60,7 @@ in
   caladan = makeStackExecutor { backend = "caladan"; };
   seastar = makeStackExecutor { backend = "seastar"; };
   iip = makeStackExecutor { backend = "iip"; };
+  fstack = makeStackExecutor { backend = "fstack"; };
+  demikernel = makeStackExecutor { backend = "demikernel"; };
   vpp = makeStackExecutor { backend = "vpp"; };
 }

@@ -3,7 +3,15 @@
 #endif
 #include "stack_exec.h"
 #include "stack_exec_backend.h"
+#if defined(USE_FSTACK)
+#include "stack_exec_fstack.h"
+#elif defined(USE_DEMIKERNEL)
+#include "stack_exec_demikernel.h"
+#elif defined(USE_IIP)
 #include "stack_exec_iip.h"
+#else
+#error "DPDK executor requires USE_IIP, USE_FSTACK or USE_DEMIKERNEL"
+#endif
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
@@ -289,12 +297,18 @@ static int run_entry(int argc, char **argv, int (*entry)(int, char **), int sing
     if (rte_lcore_id() != rte_get_main_lcore()) { ret = -EPERM; goto cleanup; }
     owner_count = rte_lcore_count();
     if (!owner_count || owner_count > RTE_MAX_LCORE) { ret = -EINVAL; goto cleanup; }
+#if defined(USE_FSTACK) || defined(USE_DEMIKERNEL)
+    if (owner_count != 1) { ret = -ENOTSUP; goto cleanup; }
+#endif
     unsigned lcore;
     RTE_LCORE_FOREACH(lcore) {
         int index = rte_lcore_index(lcore);
         if (index < 0 || (unsigned)index >= owner_count) { ret = -EINVAL; goto cleanup; }
         owners[index] = lcore;
     }
+    /* Fresh application argv: discard backend getopt state, including glibc's
+     * unfinished short-option cursor, before publishing it to another thread. */
+    optind = 0;
     struct entry_args a = {split, app_argv, entry, single, 0};
     pthread_mutex_lock(&lock);
     running = 1;
@@ -323,7 +337,13 @@ static int run_entry(int argc, char **argv, int (*entry)(int, char **), int sing
     if (group) { free(group); group = NULL; if (!ret) ret = -ECANCELED; }
 cleanup:
     {
+#if defined(USE_FSTACK)
+        int fini = stack_exec_fstack_global_fini();
+#elif defined(USE_DEMIKERNEL)
+        int fini = stack_exec_demikernel_global_fini();
+#else
         int fini = stack_exec_iip_global_fini();
+#endif
         if (!ret) ret = fini;
     }
     free(app_argv);
