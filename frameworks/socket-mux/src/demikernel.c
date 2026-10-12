@@ -1,0 +1,615 @@
+#if defined(USE_DEMIKERNEL)
+#include "socket_mux.h"
+#include <demi/libos.h>
+#include <demi/sga.h>
+#include <demi/wait.h>
+#include <rte_lcore.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <netinet/tcp.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/uio.h>
+#include <time.h>
+#include <unistd.h>
+
+/* Native runtime/queue/mod.rs BASE_QD=500. These are auxiliary qd-indexed
+ * records, never substitute descriptors. Original close does not reclaim qds.
+ * ponytail: bounded scans; use active lists if measured polling cost warrants. */
+#define QBASE 500
+#define QLIMIT 1524
+#define EP_COUNT 64
+struct token { demi_qtoken_t qt; int pending, quarantined; };
+struct socket_state {
+    int used, connected, listener, accepted, error, terminal, eof, cloexec;
+    int closing, close_attempted, tx_uncertain, tx_retry, tx_accepted;
+    struct token accept, connect, pop, push;
+    demi_sgarray_t rx, tx;
+    size_t offset;
+};
+static struct socket_state sockets[QLIMIT];
+static struct {
+    int used, cloexec, cursor;
+    unsigned char member[QLIMIT];
+    struct epoll_event interest[QLIMIT];
+} epolls[EP_COUNT];
+static atomic_int phase;
+static _Thread_local int is_owner, worker, worker_used;
+static unsigned admitted; /* Includes accept reservations and unreturned children. */
+static int fail(int e) { errno = e; return -1; }
+static int result(int e) { return e ? fail(e) : 0; }
+static int owner(void)
+{
+    if (atomic_load(&phase) != 2) return fail(ENODEV);
+    return is_owner ? 0 : fail(EPERM);
+}
+static int ready(void) { return owner() ? -1 : worker ? 0 : fail(EPERM); }
+static struct socket_state *lookup(int fd)
+{
+    if (ready()) return NULL;
+    if (fd < QBASE || fd >= QLIMIT || !sockets[fd].used || sockets[fd].closing) { fail(EBADF); return NULL; }
+    return &sockets[fd];
+}
+static void terminal(struct socket_state *s, int e)
+{
+    /* Preserve the first terminal cause without re-latching cleared SO_ERROR. */
+    if (!s->terminal) s->error = s->terminal = e;
+}
+static int free_sga(demi_sgarray_t *sga)
+{
+    if (!sga->sga_buf) return 0;
+    if (owner()) return -1;
+    int e = demi_sgafree(sga);
+    if (e) return fail(e);
+    memset(sga, 0, sizeof(*sga));
+    return 0;
+}
+static int adopt(int fd)
+{
+    if (fd < QBASE || fd >= QLIMIT || sockets[fd].used) return fail(EOVERFLOW);
+    sockets[fd].used = 1;
+    sockets[fd].accepted = -1;
+    return fd;
+}
+int mux_init(struct mux_initializer *init)
+{
+    if (!init || !init->program || init->argc < 0 || init->argc == INT_MAX ||
+        (init->argc && !init->argv)) return fail(EINVAL);
+    for (int i = 0; i < init->argc; ++i) if (!init->argv[i]) return fail(EINVAL);
+    if (gettid() != getpid()) return fail(EPERM);
+    const char *libos = getenv("LIBOS"), *config = getenv("CONFIG_PATH");
+    if (libos && strcmp(libos, "catnip")) return fail(EINVAL);
+    if (!config || !*config) return fail(EINVAL);
+    char **argv = calloc((size_t)init->argc + 2, sizeof(*argv));
+    if (!argv) return -1;
+    argv[0] = init->program;
+    for (int i = 0; i < init->argc; ++i) argv[i + 1] = init->argv[i];
+    int fresh = 0;
+    if (!atomic_compare_exchange_strong(&phase, &fresh, 1)) { free(argv); return fail(EALREADY); }
+    if (setenv("LIBOS", "catnip", 1)) { free(argv); return -1; }
+    int e = demi_init(init->argc + 1, argv);
+    free(argv);
+    /* Unlike the other native APIs, demi_init returns negative errno. */
+    if (e) return fail(-e);
+    if (rte_lcore_count() != 1 || rte_lcore_id() != rte_get_main_lcore()) return fail(ENOTSUP);
+    is_owner = 1;
+    atomic_store(&phase, 2);
+    mux_backend = MUX_BACKEND_DEMIKERNEL;
+    return 0;
+}
+int mux_thread_init(BACKEND_THREAD_INITIALIZER *init)
+{
+    if (!init || init->index) return fail(EINVAL);
+    if (owner()) return -1;
+    if (worker_used) return fail(EALREADY);
+    worker = worker_used = 1;
+    return 0;
+}
+static int close_native(int fd)
+{
+    struct socket_state *s = &sockets[fd];
+    /* Accepted TX (including proven-EBUSY retries) must precede FIN. Unknown
+     * submission/completion ownership may defer this attempt until exit. */
+    if (s->close_attempted || s->tx_accepted || s->tx_uncertain) return 0;
+    s->close_attempted = 1;
+    int e = demi_close(fd);
+    if (e) terminal(s, e);
+    return result(e);
+}
+static int close_socket(int fd)
+{
+    struct socket_state *s = &sockets[fd];
+    /* Native close can mutate a listener before returning ENOTSUP. Never
+     * resurrect the public handle, retry close, or infer qd reclamation. */
+    s->closing = 1;
+    for (int i = 0; i < EP_COUNT; ++i) epolls[i].member[fd] = 0;
+    return close_native(fd);
+}
+int mux_demikernel_worker_fini(void)
+{
+    if (ready()) return -1;
+    /* The caller owns epoll handles; do not hide live external resources. */
+    for (int i = 0; i < EP_COUNT; ++i) if (epolls[i].used) return fail(EBUSY);
+    /* Process-terminal handoff, not an in-process destructor: leave native
+     * tasks, tokens and buffers alive until process/VM exit. */
+    worker = 0;
+    return 0;
+}
+int stack_exec_demikernel_global_fini(void)
+{
+    if (owner()) return -errno;
+    if (worker) return -EBUSY;
+    for (int i = 0; i < EP_COUNT; ++i) if (epolls[i].used) return -EBUSY;
+    atomic_store(&phase, 3); /* Disable adapter reuse; no native cleanup. */
+    return 0;
+}
+int mux_fini(void) { int rc = stack_exec_demikernel_global_fini(); return rc ? fail(-rc) : 0; }
+int mux_socket(int domain, int type, int protocol)
+{
+    if (domain != AF_INET) return fail(EAFNOSUPPORT);
+    if ((type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) != SOCK_STREAM) return fail(ESOCKTNOSUPPORT);
+    if (protocol && protocol != IPPROTO_TCP) return fail(EPROTONOSUPPORT);
+    if (ready()) return -1;
+    if (admitted == QLIMIT - QBASE) return fail(EMFILE);
+    int fd, e = demi_socket(&fd, domain, SOCK_STREAM, protocol);
+    if (e) return fail(e);
+    ++admitted;
+    if (adopt(fd) < 0) return -1;
+    sockets[fd].cloexec = !!(type & SOCK_CLOEXEC);
+    return fd;
+}
+/* Returns 1 for a consumed completion, 0 for pending. Failed waits retain
+ * ownership: only an actual result authorizes clearing the token. */
+static int completion(int fd, struct token *t, demi_opcode_t op, demi_qresult_t *qr)
+{
+    if (!t->pending || t->quarantined) return 0;
+    if (owner()) return -1;
+    const struct timespec zero = {0};
+    int e = demi_wait(qr, t->qt, &zero);
+    if (e == ETIMEDOUT) return 0;
+    if (e || qr->qr_qd != fd || qr->qr_qt != t->qt ||
+        (qr->qr_opcode != op && qr->qr_opcode != DEMI_OPC_FAILED)) {
+        /* No proof of this token's result: retain ownership, never wait on a
+         * possibly consumed/stale token again. Runtime reclamation stays blocked. */
+        t->quarantined = 1;
+        return fail(e ? e : EPROTO);
+    }
+    t->pending = 0;
+    return 1;
+}
+static void progress(int fd)
+{
+    if (owner()) return;
+    struct socket_state *s = &sockets[fd];
+    demi_qresult_t qr;
+    int rc = completion(fd, &s->connect, DEMI_OPC_CONNECT, &qr);
+    if (rc < 0) terminal(s, errno);
+    if (rc > 0) {
+        if (qr.qr_opcode == DEMI_OPC_FAILED) terminal(s, qr.qr_ret > 0 ? qr.qr_ret : EIO);
+        else s->connected = 1;
+    }
+    rc = completion(fd, &s->accept, DEMI_OPC_ACCEPT, &qr);
+    if (rc < 0) terminal(s, errno);
+    if (rc > 0) {
+        if (qr.qr_opcode == DEMI_OPC_FAILED) { --admitted; terminal(s, qr.qr_ret > 0 ? qr.qr_ret : EIO); }
+        else if (adopt(qr.qr_value.ares.qd) < 0) terminal(s, errno);
+        else {
+            s->accepted = qr.qr_value.ares.qd;
+            sockets[s->accepted].connected = 1;
+        }
+    }
+    rc = completion(fd, &s->pop, DEMI_OPC_POP, &qr);
+    if (rc < 0) terminal(s, errno);
+    if (rc > 0) {
+        if (qr.qr_opcode == DEMI_OPC_FAILED) terminal(s, qr.qr_ret > 0 ? qr.qr_ret : EIO);
+        else {
+            s->rx = qr.qr_value.sga;
+            s->offset = 0;
+            if (s->rx.sga_numsegs != 1 || !s->rx.sga_buf) terminal(s, EPROTO);
+            else if (!s->rx.sga_segs[0].sgaseg_len) {
+                s->eof = 1;
+                if (free_sga(&s->rx)) terminal(s, errno);
+            }
+        }
+    }
+    rc = completion(fd, &s->push, DEMI_OPC_PUSH, &qr);
+    if (rc < 0) terminal(s, errno);
+    if (rc > 0) {
+        if (qr.qr_opcode == DEMI_OPC_FAILED && qr.qr_ret == EBUSY && !s->close_attempted) {
+            /* Native EBUSY completion precedes admission; only this failure
+             * permits retry, also while draining a deferred graceful close. */
+            s->tx_retry = 1;
+        } else {
+            s->tx_retry = s->tx_accepted = 0;
+            if (qr.qr_opcode == DEMI_OPC_FAILED) terminal(s, qr.qr_ret > 0 ? qr.qr_ret : EIO);
+            if (free_sga(&s->tx)) terminal(s, errno);
+        }
+    }
+    if (!s->close_attempted && (!s->terminal || s->closing) && s->tx_retry &&
+        !s->tx_uncertain && !s->push.pending) {
+        s->tx_retry = 0;
+        int e = demi_push(&s->push.qt, fd, &s->tx);
+        if (e) { s->tx_uncertain = 1; terminal(s, e); } /* Not safe to retry/free. */
+        else s->push.pending = 1;
+    }
+}
+/* Free only proven adapter-owned buffers; closed qds and unresolved tokens
+ * retain their slots/reservations until process exit, even after close=0. */
+static int drain_closed(int fd)
+{
+    struct socket_state *s = &sockets[fd];
+    int error = 0;
+    if (free_sga(&s->rx)) error = errno;
+    if (!s->push.pending && !s->tx_uncertain && !s->tx_retry &&
+        free_sga(&s->tx) && !error) error = errno;
+    if (close_native(fd) && !error) error = errno;
+    return result(error);
+}
+int mux_sync(void)
+{
+    if (ready()) return -1;
+    int error = demi_poll();
+    /* Even a poll/operation error must not strand independent completions. */
+    for (int fd = QBASE; fd < QLIMIT; ++fd) if (sockets[fd].used) progress(fd);
+    /* Late accepted children remain admitted, but must not escape a closed
+     * listener. Close them once, retaining state even when native close fails. */
+    for (int fd = QBASE; fd < QLIMIT; ++fd) {
+        struct socket_state *s = &sockets[fd];
+        if (!s->used || !s->closing || s->accepted < 0) continue;
+        int child = s->accepted;
+        s->accepted = -1;
+        if (close_socket(child) && !error) error = errno;
+    }
+    for (int fd = QBASE; fd < QLIMIT; ++fd)
+        if (sockets[fd].used && sockets[fd].closing && drain_closed(fd) && !error) error = errno;
+    return result(error);
+}
+static int arm(struct socket_state *s, int fd)
+{
+    if (s->closing) return fail(EBADF);
+    if (s->terminal) return fail(s->terminal);
+    int e = 0;
+    if (s->listener && s->accepted < 0 && !s->accept.pending) {
+        if (admitted == QLIMIT - QBASE) return fail(EMFILE);
+        /* Original accept allocates a child before scheduling. A submission
+         * error does not prove reclamation: retain its reservation, no retry. */
+        ++admitted;
+        e = demi_accept(&s->accept.qt, fd);
+        if (e) terminal(s, e);
+        else s->accept.pending = 1;
+    } else if (s->connected && !s->rx.sga_buf && !s->eof && !s->pop.pending) {
+        e = demi_pop(&s->pop.qt, fd);
+        if (!e) s->pop.pending = 1;
+    }
+    return result(e);
+}
+static int address(const struct sockaddr *addr, socklen_t len)
+{
+    if (!addr) return fail(EFAULT);
+    if (len != sizeof(struct sockaddr_in)) return fail(EINVAL);
+    sa_family_t family; memcpy(&family, addr, sizeof(family));
+    return family == AF_INET ? 0 : fail(EAFNOSUPPORT);
+}
+int mux_bind(int fd, const struct sockaddr *addr, socklen_t len)
+{
+    if (address(addr, len) || !lookup(fd)) return -1;
+    /* Cold-path progress: close acceptance alone does not release a route. */
+    if (mux_sync() || !lookup(fd)) return -1;
+    return result(demi_bind(fd, addr, len));
+}
+int mux_listen(int fd, int backlog)
+{
+    struct socket_state *s = lookup(fd); if (!s) return -1;
+    int e = demi_listen(fd, backlog);
+    if (!e) s->listener = 1;
+    return result(e);
+}
+int mux_connect(int fd, const struct sockaddr *addr, socklen_t len)
+{
+    if (address(addr, len)) return -1;
+    struct socket_state *s = lookup(fd); if (!s) return -1;
+    progress(fd);
+    if (s->terminal) return fail(s->terminal);
+    if (s->connected) return fail(EISCONN);
+    if (s->connect.pending) return fail(EALREADY);
+    int e = demi_connect(&s->connect.qt, fd, addr, len);
+    if (e) return fail(e);
+    s->connect.pending = 1;
+    return fail(EINPROGRESS);
+}
+int mux_accept(int fd, struct sockaddr *addr, socklen_t *len)
+{
+    if (addr && !len) return fail(EFAULT);
+    struct socket_state *s = lookup(fd); if (!s) return -1;
+    if (!s->listener) return fail(EINVAL);
+    if (arm(s, fd)) return -1;
+    progress(fd);
+    if (s->accepted < 0) return fail(s->terminal ? s->terminal : EAGAIN);
+    int child = s->accepted;
+    if (addr && result(demi_getpeername(child, addr, len))) return -1;
+    s->accepted = -1;
+    return child;
+}
+static int getname(int fd, struct sockaddr *addr, socklen_t *len, int peer)
+{
+    if (!addr || !len) return fail(EFAULT);
+    if (!lookup(fd)) return -1;
+    return result(peer ? demi_getpeername(fd, addr, len) : demi_getsockname(fd, addr, len));
+}
+int mux_getsockname(int fd, struct sockaddr *a, socklen_t *n) { return getname(fd, a, n, 0); }
+int mux_getpeername(int fd, struct sockaddr *a, socklen_t *n) { return getname(fd, a, n, 1); }
+int mux_remote_getsockname(int cpu, int fd, struct sockaddr *a, socklen_t *n)
+{ return cpu ? fail(EXDEV) : mux_getsockname(fd, a, n); }
+int mux_close(int fd)
+{
+    if (ready()) return -1;
+    if (fd >= 0 && fd < EP_COUNT && epolls[fd].used) { memset(&epolls[fd], 0, sizeof(epolls[fd])); return 0; }
+    struct socket_state *s = lookup(fd); if (!s) return -1;
+    return close_socket(fd);
+}
+int mux_shutdown(int fd, int how)
+{
+    if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) return fail(EINVAL);
+    return lookup(fd) ? fail(EOPNOTSUPP) : -1;
+}
+int mux_fcntl(int fd, int cmd, ...)
+{
+    if (ready()) return -1;
+    int *cloexec;
+    if (fd >= 0 && fd < EP_COUNT && epolls[fd].used) cloexec = &epolls[fd].cloexec;
+    else { struct socket_state *s = lookup(fd); if (!s) return -1; cloexec = &s->cloexec; }
+    if (cmd == F_GETFL) return O_RDWR | O_NONBLOCK;
+    if (cmd == F_GETFD) return *cloexec ? FD_CLOEXEC : 0;
+    if (cmd != F_SETFL && cmd != F_SETFD) return fail(EOPNOTSUPP);
+    va_list ap; va_start(ap, cmd); int value = va_arg(ap, int); va_end(ap);
+    if (cmd == F_SETFL) return (value & O_NONBLOCK) && !(value & ~(O_NONBLOCK | O_ACCMODE)) ? 0 : fail(EOPNOTSUPP);
+    if (value & ~FD_CLOEXEC) return fail(EOPNOTSUPP);
+    *cloexec = !!value; return 0;
+}
+int mux_getsockopt(int fd, int level, int opt, void *value, socklen_t *len)
+{
+    if (!value || !len) return fail(EFAULT);
+    struct socket_state *s = lookup(fd); if (!s) return -1;
+    if (level == SOL_SOCKET && opt == SO_LINGER) {
+        const struct linger disabled = {0};
+        size_t n = *len < sizeof(disabled) ? *len : sizeof(disabled);
+        memcpy(value, &disabled, n); *len = sizeof(disabled);
+        return 0;
+    }
+    int v;
+    if (level == IPPROTO_TCP && opt == TCP_NODELAY) v = 1;
+    else {
+        if (level != SOL_SOCKET) return fail(ENOPROTOOPT);
+        progress(fd);
+        switch (opt) {
+        case SO_ERROR: v = s->error; break;
+        case SO_TYPE: v = SOCK_STREAM; break;
+        case SO_ACCEPTCONN: v = s->listener; break;
+        case SO_RCVLOWAT: v = 1; break;
+        default: return fail(ENOPROTOOPT);
+        }
+    }
+    size_t n = *len < sizeof(v) ? *len : sizeof(v);
+    memcpy(value, &v, n); *len = sizeof(v);
+    if (opt == SO_ERROR) s->error = 0;
+    return 0;
+}
+int mux_setsockopt(int fd, int level, int opt, const void *value, socklen_t len)
+{
+    if (!value) return fail(EFAULT);
+    struct socket_state *s = lookup(fd); if (!s) return -1;
+    if (level == SOL_SOCKET && opt == SO_LINGER) {
+        if (len != sizeof(struct linger)) return fail(EINVAL);
+        struct linger v; memcpy(&v, value, sizeof(v));
+        if (v.l_onoff < 0 || v.l_linger < 0) return fail(EINVAL);
+        if (v.l_onoff) return fail(EOPNOTSUPP);
+        return 0;
+    }
+    if ((level == SOL_SOCKET && opt == SO_RCVLOWAT) ||
+        (level == IPPROTO_TCP && opt == TCP_NODELAY)) {
+        if (len != sizeof(int)) return fail(EINVAL);
+        int v; memcpy(&v, value, sizeof(v));
+        /* Catnip's native sender has no Nagle algorithm to enable. */
+        return (level == IPPROTO_TCP ? v != 0 : v == 1) ? 0 : fail(EOPNOTSUPP);
+    }
+    return fail(ENOPROTOOPT);
+}
+int mux_socket_process_error(int fd)
+{
+    int e; socklen_t n = sizeof(e);
+    return mux_getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &n) ? -1 : result(e);
+}
+static ssize_t vectors(const struct iovec *iov, size_t count)
+{
+    if (count > IOV_MAX) return fail(EINVAL);
+    if (count && !iov) return fail(EFAULT);
+    size_t total = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (iov[i].iov_len > (size_t)SSIZE_MAX - total) return fail(EINVAL);
+        if (iov[i].iov_len && !iov[i].iov_base) return fail(EFAULT);
+        total += iov[i].iov_len;
+    }
+    return total;
+}
+static ssize_t io(int fd, const struct iovec *iov, size_t count, int flags, int sending)
+{
+    int allowed = MSG_DONTWAIT | (sending ? MSG_NOSIGNAL : MSG_PEEK);
+    if (flags & ~allowed) return fail(EOPNOTSUPP);
+    ssize_t total = vectors(iov, count);
+    if (total < 0) return -1;
+    struct socket_state *s = lookup(fd); if (!s) return -1;
+    progress(fd);
+    if (s->terminal) return fail(s->terminal);
+    if (!s->connected) return fail(s->connect.pending ? EAGAIN : ENOTCONN);
+    if (!total) return 0;
+    size_t n = total;
+    void *data;
+    if (sending) {
+        if (s->tx.sga_buf || s->push.pending) return fail(EAGAIN);
+        size_t mss;
+        if (result(demi_tcp_mss(fd, &mss))) return -1;
+        if (!mss || mss > 65535) return fail(EPROTO);
+        if (n > mss) n = mss;
+        s->tx = demi_sgaalloc(n);
+        if (!s->tx.sga_buf) return fail(ENOMEM);
+        data = s->tx.sga_segs[0].sgaseg_buf;
+    } else {
+        if (arm(s, fd)) return -1;
+        progress(fd);
+        if (s->terminal) return fail(s->terminal);
+        if (s->eof) return 0;
+        if (!s->rx.sga_buf) return fail(EAGAIN);
+        size_t available = s->rx.sga_segs[0].sgaseg_len - s->offset;
+        if (n > available) n = available;
+        data = (char *)s->rx.sga_segs[0].sgaseg_buf + s->offset;
+    }
+    size_t done = 0;
+    for (size_t i = 0; i < count && done < n; ++i) {
+        size_t bytes = iov[i].iov_len < n - done ? iov[i].iov_len : n - done;
+        if (bytes) {
+            if (sending) memcpy((char *)data + done, iov[i].iov_base, bytes);
+            else memcpy(iov[i].iov_base, (char *)data + done, bytes);
+        }
+        done += bytes;
+    }
+    if (sending) {
+        int e = demi_push(&s->push.qt, fd, &s->tx);
+        if (e) {
+            /* A submission error can occur after send: preserve ownership,
+             * mark terminal, never retry or report bytes completed. */
+            s->tx_uncertain = 1;
+            terminal(s, e);
+            return fail(e);
+        }
+        s->push.pending = s->tx_accepted = 1;
+        /* Accepted into one bounded adapter buffer, not native completion. */
+    } else if (!(flags & MSG_PEEK)) {
+        s->offset += n;
+        if (s->offset == s->rx.sga_segs[0].sgaseg_len && free_sga(&s->rx)) terminal(s, errno);
+    }
+    return n;
+}
+ssize_t mux_recv(int fd, void *buf, size_t n, int flags)
+{ struct iovec iov = {buf, n}; return io(fd, &iov, 1, flags, 0); }
+ssize_t mux_send(int fd, const void *buf, size_t n, int flags)
+{ struct iovec iov = {(void *)buf, n}; return io(fd, &iov, 1, flags, 1); }
+ssize_t mux_read(int fd, void *buf, size_t n) { return mux_recv(fd, buf, n, 0); }
+ssize_t mux_write(int fd, const void *buf, size_t n) { return mux_send(fd, buf, n, 0); }
+ssize_t mux_readv(int fd, const struct iovec *iov, int count)
+{ return count < 0 ? fail(EINVAL) : io(fd, iov, count, 0, 0); }
+ssize_t mux_writev(int fd, const struct iovec *iov, int count)
+{ return count < 0 ? fail(EINVAL) : io(fd, iov, count, 0, 1); }
+ssize_t mux_sendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *addr, socklen_t len)
+{
+    if (addr || len) return fail(EOPNOTSUPP);
+    return mux_send(fd, buf, n, flags);
+}
+ssize_t mux_recvfrom(int fd, void *buf, size_t n, int flags, struct sockaddr *addr, socklen_t *len)
+{
+    if (addr && !len) return fail(EFAULT);
+    if (addr && mux_getpeername(fd, addr, len)) return -1;
+    return mux_recv(fd, buf, n, flags);
+}
+static ssize_t message(int fd, struct msghdr *msg, int flags, int sending)
+{
+    if (!msg) return fail(EFAULT);
+    if (msg->msg_control || msg->msg_controllen) return fail(EOPNOTSUPP);
+    if (!msg->msg_name && msg->msg_namelen) return fail(EINVAL);
+    if (sending && msg->msg_name) return fail(EOPNOTSUPP);
+    if (vectors(msg->msg_iov, msg->msg_iovlen) < 0) return -1;
+    if (!sending && msg->msg_name && mux_getpeername(fd, msg->msg_name, &msg->msg_namelen)) return -1;
+    ssize_t rc = io(fd, msg->msg_iov, msg->msg_iovlen, flags, sending);
+    if (rc >= 0 && !sending) { msg->msg_flags = 0; msg->msg_controllen = 0; }
+    return rc;
+}
+ssize_t mux_sendmsg(int fd, const struct msghdr *msg, int flags)
+{
+    if (!msg) return fail(EFAULT);
+    struct msghdr copy = *msg; return message(fd, &copy, flags, 1);
+}
+ssize_t mux_recvmsg(int fd, struct msghdr *msg, int flags) { return message(fd, msg, flags, 0); }
+static int epoll_fd(int ep)
+{
+    if (ready()) return -1;
+    return ep >= 0 && ep < EP_COUNT && epolls[ep].used ? 0 : fail(EBADF);
+}
+int mux_epoll_create1(int flags)
+{
+    if (flags & ~EPOLL_CLOEXEC) return fail(EINVAL);
+    if (ready()) return -1;
+    for (int i = 0; i < EP_COUNT; ++i) if (!epolls[i].used) {
+        epolls[i].used = 1; epolls[i].cloexec = !!flags; return i;
+    }
+    return fail(EMFILE);
+}
+int mux_epoll_create(int size) { return size <= 0 ? fail(EINVAL) : mux_epoll_create1(0); }
+int mux_epoll_ctl(int ep, int op, int fd, struct epoll_event *event)
+{
+    if (op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD && op != EPOLL_CTL_DEL) return fail(EINVAL);
+    if (op != EPOLL_CTL_DEL && !event) return fail(EFAULT);
+    if (op != EPOLL_CTL_DEL && (event->events & ~(EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)))
+        return fail(EOPNOTSUPP);
+    if (epoll_fd(ep) || !lookup(fd)) return -1;
+    int member = epolls[ep].member[fd];
+    if (op == EPOLL_CTL_ADD && member) return fail(EEXIST);
+    if (op != EPOLL_CTL_ADD && !member) return fail(ENOENT);
+    epolls[ep].member[fd] = op != EPOLL_CTL_DEL;
+    if (op != EPOLL_CTL_DEL) epolls[ep].interest[fd] = *event;
+    return 0;
+}
+static uint32_t readiness(struct socket_state *s)
+{
+    uint32_t events = s->terminal ? EPOLLERR | EPOLLHUP : 0;
+    if (s->listener) return events | (s->accepted >= 0 ? EPOLLIN : 0);
+    if (s->rx.sga_buf || s->eof) events |= EPOLLIN;
+    if (s->eof) events |= EPOLLRDHUP; /* Peer FIN does not disable our TX. */
+    if (s->connected && !s->terminal && !s->tx.sga_buf && !s->push.pending) events |= EPOLLOUT;
+    return events;
+}
+static uint64_t now_ms(void)
+{
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+int mux_epoll_wait(int ep, struct epoll_event *events, int count, int timeout)
+{
+    if (count <= 0 || count > INT_MAX / (int)sizeof(*events)) return fail(EINVAL);
+    if (!events) return fail(EFAULT);
+    if (epoll_fd(ep)) return -1;
+    uint64_t start = now_ms();
+    do {
+        if (mux_sync()) return -1;
+        int found = 0, cursor = epolls[ep].cursor;
+        for (int i = 0; i < QLIMIT - QBASE && found < count; ++i) {
+            int fd = QBASE + (cursor + i) % (QLIMIT - QBASE);
+            if (!epolls[ep].member[fd]) continue;
+            struct socket_state *s = &sockets[fd];
+            uint32_t interest = epolls[ep].interest[fd].events;
+            /* Local accept admission exhaustion must not starve existing qds. */
+            int accept_full = s->listener && s->accepted < 0 && !s->accept.pending &&
+                              admitted == QLIMIT - QBASE;
+            if ((interest & (EPOLLIN | EPOLLRDHUP)) && !accept_full &&
+                arm(s, fd) && !s->terminal) return -1;
+            progress(fd);
+            uint32_t mask = readiness(s) & (interest | EPOLLERR | EPOLLHUP);
+            if (!mask) continue;
+            events[found] = epolls[ep].interest[fd]; events[found++].events = mask;
+            epolls[ep].cursor = (fd - QBASE + 1) % (QLIMIT - QBASE);
+        }
+        if (found) return found;
+    } while (timeout < 0 || now_ms() - start < (uint64_t)timeout);
+    return 0;
+}
+int mux_listen_postprocess(int fd) { return lookup(fd) ? 0 : -1; }
+int mux_listen_epoll_postprocess(int fd, int ep, BACKEND_THREAD_INITIALIZER *init)
+{
+    if (!init || init->index) return fail(EINVAL);
+    return epoll_fd(ep) ? -1 : mux_listen_postprocess(fd);
+}
+int mux_epoll_timeout(int timeout) { return timeout; }
+int mux_getcpu_index(void) { return ready() ? -1 : 0; }
+int mux_getcpu(void) { return ready() ? -1 : sched_getcpu(); }
+int mux_setport_affinity(int cpu, int port) { (void)cpu; (void)port; return fail(EOPNOTSUPP); }
+#endif

@@ -1,4 +1,8 @@
-#if defined (USE_IIP)
+#if defined (USE_DEMIKERNEL)
+#include "demikernel.h"
+#elif defined (USE_FSTACK)
+#include "fstack.h"
+#elif defined (USE_IIP)
 #include "iip.h"
 #elif defined (USE_VPP)
 #include "vpp.h"

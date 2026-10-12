@@ -9,7 +9,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set(BACKEND "mtcp" CACHE STRING "applied stack backend, currently supports mtcp, ix, tas, linux, lyco, epoll_uring, caladan, seastar, vpp, iip")
+set(BACKEND "mtcp" CACHE STRING "applied stack backend, currently supports mtcp, ix, tas, linux, lyco, epoll_uring, caladan, seastar, vpp, iip, fstack")
 set(SANITIZER "" CACHE STRING "enable sanitizer (address, thread, or empty for none)")
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
 option(TRACEPOINT "compile lttng tracepoint" OFF)
@@ -39,7 +39,11 @@ find_package(StackExecutor CONFIG REQUIRED)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(DPDK REQUIRED IMPORTED_TARGET libdpdk)
-if (BACKEND STREQUAL "iip")
+if (BACKEND STREQUAL "demikernel")
+    pkg_check_modules(DEMIKERNEL REQUIRED IMPORTED_TARGET demikernel)
+elseif (BACKEND STREQUAL "fstack")
+    pkg_check_modules(FSTACK REQUIRED IMPORTED_TARGET fstack)
+elseif (BACKEND STREQUAL "iip")
     pkg_check_modules(IIP REQUIRED IMPORTED_TARGET iip)
 endif()
 

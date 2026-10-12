@@ -20,12 +20,19 @@ static BACKEND_THREAD_INITIALIZER initializer(const struct stack_worker_config *
 int stack_exec_backend_init(const char *program, int argc, char **argv)
 {
     struct mux_initializer init = {.program = (char *)program, .argc = argc, .argv = argv};
+#if defined(USE_FSTACK) || defined(USE_DEMIKERNEL)
+    return mux_init(&init) ? -mux_errno() : 0;
+#else
     return mux_init(&init);
+#endif
 }
 int stack_exec_backend_thread_init(const struct stack_worker_config *config)
 {
+#if defined(USE_FSTACK) || defined(USE_DEMIKERNEL)
+    if (!config || config->index != 0 || config->cpu != -1) return -EINVAL;
+#endif
     BACKEND_THREAD_INITIALIZER init = initializer(config);
-#if defined(USE_IIP)
+#if defined(USE_IIP) || defined(USE_FSTACK) || defined(USE_DEMIKERNEL)
     return mux_thread_init(&init) ? -mux_errno() : 0;
 #else
     return mux_thread_init(&init);
@@ -34,8 +41,15 @@ int stack_exec_backend_thread_init(const struct stack_worker_config *config)
 int stack_exec_backend_listen(int listenfd, int eventfd,
                               const struct stack_worker_config *config)
 {
+#if defined(USE_FSTACK) || defined(USE_DEMIKERNEL)
+    if (!config || config->index != 0 || config->cpu != -1) return -EINVAL;
+#endif
     BACKEND_THREAD_INITIALIZER init = initializer(config);
+#if defined(USE_FSTACK) || defined(USE_DEMIKERNEL)
+    return mux_listen_epoll_postprocess(listenfd, eventfd, &init) ? -mux_errno() : 0;
+#else
     return mux_listen_epoll_postprocess(listenfd, eventfd, &init);
+#endif
 }
 int stack_exec_backend_errno(void) { return mux_errno(); }
 int stack_exec_backend_thread_fini(void)
@@ -44,6 +58,10 @@ int stack_exec_backend_thread_fini(void)
     /* Publish FIN updates queued after the final event-loop batch.
      * ponytail: one poll; backpressured shutdown needs a native drain. */
     mux_sync();
+#elif defined(USE_DEMIKERNEL)
+    if (mux_demikernel_worker_fini()) return -mux_errno();
+#elif defined(USE_FSTACK)
+    if (mux_fstack_worker_fini()) return -mux_errno();
 #elif defined(USE_IIP)
     if (mux_iip_worker_fini()) return -mux_errno();
 #elif defined(USE_VPP)

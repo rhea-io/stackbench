@@ -1,0 +1,259 @@
+/* SIMULATED completions, not native transport/DPDK proof. Compile the actual
+ * adapter with link-local C ABI doubles; no native init or devices accessed. */
+#include "../src/demikernel.c"
+#include <assert.h>
+#include <pthread.h>
+#define ERROR(call, e) do { errno = 0; assert((call) == -1); assert(errno == (e)); } while (0)
+int mux_backend;
+static int forbid_native_cleanup;
+static int next_fd = QBASE, allocs, frees, accepts, pops, pushes, connects;
+static int push_submit_error, accept_submit_error, native_poll_error, free_error;
+static int close_error[QLIMIT], close_calls[QLIMIT];
+/* Original listening close removes its binding, then returns ENOTSUP. */
+static unsigned short bound_port[QLIMIT];
+static int polled, bind_calls;
+static unsigned next_token;
+static struct {
+    int fd, ready, consumed, wait_error, waits;
+    demi_opcode_t op;
+    demi_qresult_t qr;
+} fake[256];
+static int submit(demi_qtoken_t *qt, int fd, demi_opcode_t op)
+{
+    assert(is_owner);
+    *qt = ++next_token;
+    assert(next_token < 256);
+    fake[*qt].fd = fd; fake[*qt].op = op;
+    return 0;
+}
+static void finish(struct token *t, int error)
+{
+    assert(t->pending && !fake[t->qt].consumed);
+    fake[t->qt].ready = 1;
+    fake[t->qt].qr = (demi_qresult_t){.qr_qd = fake[t->qt].fd, .qr_qt = t->qt,
+        .qr_opcode = error ? DEMI_OPC_FAILED : fake[t->qt].op, .qr_ret = error};
+}
+int demi_wait(demi_qresult_t *qr, demi_qtoken_t qt, const struct timespec *timeout)
+{
+    assert(!forbid_native_cleanup);
+    assert(is_owner && !timeout->tv_sec && !timeout->tv_nsec);
+    assert(qt && qt <= next_token && !fake[qt].consumed);
+    ++fake[qt].waits;
+    if (fake[qt].wait_error) return fake[qt].wait_error;
+    if (!fake[qt].ready) return ETIMEDOUT;
+    *qr = fake[qt].qr; fake[qt].consumed = 1; return 0;
+}
+int demi_init(int argc, char *const argv[]) { (void)argc; (void)argv; abort(); }
+int demi_poll(void)
+{
+    assert(!forbid_native_cleanup);
+    assert(is_owner); ++polled;
+    return native_poll_error;
+}
+int demi_close(int fd)
+{
+    assert(!forbid_native_cleanup);
+    assert(is_owner && fd >= QBASE && fd < QLIMIT && !close_calls[fd]);
+    assert(!sockets[fd].tx_accepted && !sockets[fd].tx_uncertain);
+    ++close_calls[fd];
+    if (close_error[fd]) return close_error[fd];
+    if (sockets[fd].listener) { bound_port[fd] = 0; return ENOTSUP; }
+    if (sockets[fd].connect.pending) return ENOTSUP;
+    if (!sockets[fd].connected) bound_port[fd] = 0;
+    return 0; /* Retains the native qd, even for an inactive socket. */
+}
+int demi_socket(int *fd, int domain, int type, int protocol)
+{
+    assert(is_owner && domain == AF_INET && type == SOCK_STREAM); (void)protocol;
+    *fd = next_fd++;
+    return 0;
+}
+int demi_bind(int fd, const struct sockaddr *a, socklen_t n)
+{
+    assert(is_owner && n == sizeof(struct sockaddr_in)); ++bind_calls;
+    unsigned short port = ((const struct sockaddr_in *)a)->sin_port;
+    for (int i = QBASE; port && i < QLIMIT; ++i)
+        if (bound_port[i] == port) return EADDRINUSE;
+    bound_port[fd] = port;
+    return 0;
+}
+int demi_listen(int fd, int backlog) { (void)fd; (void)backlog; assert(is_owner); return 0; }
+int demi_accept(demi_qtoken_t *qt, int fd)
+{
+    ++accepts;
+    if (accept_submit_error) { ++next_fd; return accept_submit_error; }
+    return submit(qt, fd, DEMI_OPC_ACCEPT);
+}
+int demi_connect(demi_qtoken_t *qt, int fd, const struct sockaddr *a, socklen_t n)
+{ (void)a; (void)n; ++connects; return submit(qt, fd, DEMI_OPC_CONNECT); }
+int demi_pop(demi_qtoken_t *qt, int fd) { ++pops; return submit(qt, fd, DEMI_OPC_POP); }
+int demi_push(demi_qtoken_t *qt, int fd, const demi_sgarray_t *sga)
+{
+    assert(!close_calls[fd]);
+    assert(sga->sga_buf && sga->sga_segs[0].sgaseg_len <= 3);
+    ++pushes;
+    if (push_submit_error) return push_submit_error;
+    return submit(qt, fd, DEMI_OPC_PUSH);
+}
+int demi_tcp_mss(int fd, size_t *mss) { (void)fd; assert(is_owner); *mss = 3; return 0; }
+int demi_getsockname(int fd, struct sockaddr *a, socklen_t *n)
+{
+    (void)fd; assert(is_owner);
+    struct sockaddr_in addr = {.sin_family = AF_INET};
+    memcpy(a, &addr, *n < sizeof(addr) ? *n : sizeof(addr)); *n = sizeof(addr); return 0;
+}
+int demi_getpeername(int fd, struct sockaddr *a, socklen_t *n) { return demi_getsockname(fd, a, n); }
+demi_sgarray_t demi_sgaalloc(size_t n)
+{
+    assert(is_owner); ++allocs;
+    void *p = malloc(n ? n : 1); assert(p);
+    return (demi_sgarray_t){.sga_buf = p, .sga_numsegs = 1, .sga_segs = {{p, n}}};
+}
+int demi_sgafree(demi_sgarray_t *sga)
+{
+    assert(!forbid_native_cleanup);
+    assert(is_owner && sga->sga_buf);
+    if (free_error) return free_error;
+    ++frees; free(sga->sga_buf); return 0;
+}
+static void nodelay(int fd)
+{
+    int value = 0; socklen_t len = sizeof(value);
+    assert(!mux_getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, &len));
+    assert(value == 1 && len == sizeof(value));
+    for (int v = -1; v <= 1; ++v) {
+        if (v) assert(!mux_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &v, sizeof(v)));
+        else ERROR(mux_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &v, sizeof(v)), EOPNOTSUPP);
+    }
+    ERROR(mux_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, NULL, sizeof(value)), EFAULT);
+    ERROR(mux_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, 1), EINVAL);
+    ERROR(mux_getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, NULL), EFAULT);
+    ERROR(mux_setsockopt(fd, IPPROTO_UDP, TCP_NODELAY, &value, sizeof(value)), ENOPROTOOPT);
+    ERROR(mux_getsockopt(fd, IPPROTO_UDP, TCP_NODELAY, &value, &len), ENOPROTOOPT);
+    ERROR(mux_setsockopt(499, IPPROTO_TCP, TCP_NODELAY, &value, sizeof(value)), EBADF);
+    value = 0; len = sizeof(value);
+    assert(!mux_getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, &len) && value == 1);
+}
+static void *foreign(void *arg)
+{
+    int fd = *(int *)arg;
+    ERROR(mux_read(fd, NULL, 0), EPERM);
+    ERROR(mux_close(fd), EPERM);
+    ERROR(mux_sync(), EPERM);
+    int one = 1;
+    ERROR(mux_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)), EPERM);
+    ERROR(mux_demikernel_worker_fini(), EPERM);
+    assert(stack_exec_demikernel_global_fini() == -EPERM);
+    return NULL;
+}
+int main(void)
+{
+    /* Test-only owner setup, not a substitute for native init. */
+    atomic_store(&phase, 2); is_owner = worker = worker_used = 1;
+    int listener = mux_socket(AF_INET, SOCK_STREAM, 0);
+    assert(listener == 500 && !mux_listen(listener, 4));
+    ERROR(mux_accept(listener, NULL, NULL), EAGAIN);
+    demi_qtoken_t accept_qt = sockets[listener].accept.qt;
+    ERROR(mux_accept(listener, NULL, NULL), EAGAIN);
+    assert(accepts == 1 && sockets[listener].accept.qt == accept_qt);
+    finish(&sockets[listener].accept, 0);
+    fake[accept_qt].qr.qr_value.ares.qd = next_fd++;
+    int fd = mux_accept(listener, NULL, NULL);
+    assert(fd == 501 && accepts == 1);
+    nodelay(listener); nodelay(fd);
+    struct socket_state *s = &sockets[fd];
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, foreign, &fd));
+    assert(!pthread_join(thread, NULL));
+    char out[8] = {0};
+    ERROR(mux_read(fd, out, sizeof(out)), EAGAIN);
+    ERROR(mux_read(fd, out, sizeof(out)), EAGAIN);
+    assert(pops == 1);
+    finish(&s->pop, 0);
+    demi_sgarray_t rx = demi_sgaalloc(5); memcpy(rx.sga_buf, "ABCDE", 5);
+    fake[s->pop.qt].qr.qr_value.sga = rx;
+    struct iovec iov[] = {{out, 1}, {out + 1, 2}};
+    struct msghdr msg = {.msg_iov = iov, .msg_iovlen = 2};
+    assert(mux_recvmsg(fd, &msg, MSG_PEEK) == 3 && !memcmp(out, "ABC", 3));
+    assert(!s->offset && frees == 0);
+    assert(mux_read(fd, out, 2) == 2 && !memcmp(out, "AB", 2));
+    assert(s->offset == 2 && frees == 0);
+    assert(mux_readv(fd, iov, 2) == 3 && !memcmp(out, "CDE", 3));
+    assert(frees == 1 && !s->rx.sga_buf && pops == 1);
+    char a[] = "ab", b[] = "cdef";
+    struct iovec tx[] = {{a, 2}, {b, 4}}, saved[2]; memcpy(saved, tx, sizeof(tx));
+    assert(mux_writev(fd, tx, 2) == 3); /* actual queried MSS prefix */
+    assert(!memcmp(tx, saved, sizeof(tx)) && !memcmp(s->tx.sga_buf, "abc", 3));
+    a[0] = 'X';
+    ERROR(mux_write(fd, b, 1), EAGAIN);
+    assert(pushes == 1);
+    demi_qtoken_t first_push = s->push.qt;
+    finish(&s->push, EBUSY);
+    assert(!mux_sync());
+    assert(pushes == 2 && s->push.qt != first_push && fake[first_push].consumed);
+    assert(!memcmp(s->tx.sga_buf, "abc", 3) && frees == 1);
+    ERROR(mux_write(fd, b, 1), EAGAIN);
+    finish(&s->push, 0); assert(!mux_sync());
+    assert(frees == 2 && !s->tx.sga_buf);
+    int ep = mux_epoll_create1(EPOLL_CLOEXEC); assert(ep == 0);
+    struct epoll_event ev = {.events = EPOLLOUT, .data.u64 = UINT64_C(0xfedcba9876543210)};
+    assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev));
+    for (int i = 0; i < 2; ++i) {
+        assert(mux_epoll_wait(ep, &ev, 1, 0) == 1);
+        assert(ev.events == EPOLLOUT && ev.data.u64 == UINT64_C(0xfedcba9876543210));
+    }
+    ev.data.u64 = 0; assert(!mux_epoll_ctl(ep, EPOLL_CTL_MOD, fd, &ev));
+    assert(mux_epoll_wait(ep, &ev, 1, 0) == 1 && !ev.data.u64);
+    ev.events = EPOLLET; ERROR(mux_epoll_ctl(ep, EPOLL_CTL_MOD, fd, &ev), EOPNOTSUPP);
+    assert(!mux_epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL));
+    uint64_t start = now_ms(); assert(!mux_epoll_wait(ep, &ev, 1, 3)); assert(now_ms() - start >= 3);
+    /* EOF SGA is freed exactly once and remains level-triggered. */
+    ERROR(mux_read(fd, out, 1), EAGAIN); finish(&s->pop, 0);
+    fake[s->pop.qt].qr.qr_value.sga = demi_sgaalloc(0);
+    assert(mux_read(fd, out, 1) == 0 && frees == 3);
+    assert(mux_read(fd, out, 1) == 0 && pops == 2 && frees == 3);
+    assert(mux_write(fd, "z", 1) == 1); finish(&s->push, ECONNRESET);
+    int error = 0; socklen_t len = sizeof(error);
+    assert(!mux_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) && error == ECONNRESET);
+    assert(!mux_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) && !error);
+    ERROR(mux_write(fd, "z", 1), ECONNRESET);
+    ERROR(mux_read(fd, out, 1), ECONNRESET);
+    ev.events = EPOLLIN; assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev));
+    assert(mux_epoll_wait(ep, &ev, 1, 0) == 1 && (ev.events & EPOLLERR));
+    int client = mux_socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET};
+    ERROR(mux_connect(client, (void *)&addr, sizeof(addr)), EINPROGRESS);
+    ERROR(mux_connect(client, (void *)&addr, sizeof(addr)), EALREADY);
+    assert(connects == 1);
+    finish(&sockets[client].connect, 0); assert(!mux_sync());
+    ERROR(mux_connect(client, (void *)&addr, sizeof(addr)), EISCONN);
+    /* Submission EBUSY is not completion EBUSY: never resubmit. */
+    push_submit_error = EBUSY;
+    ERROR(mux_write(client, "x", 1), EBUSY);
+    int submissions = pushes; assert(!mux_sync()); assert(pushes == submissions);
+    ERROR(mux_shutdown(fd, SHUT_RDWR), EOPNOTSUPP);
+    ERROR(mux_demikernel_worker_fini(), EBUSY);
+    assert(stack_exec_demikernel_global_fini() == -EBUSY);
+    int one = 1;
+    ERROR(mux_setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)), ENOPROTOOPT);
+    assert(!mux_close(fd));
+    ERROR(mux_read(fd, out, 1), EBADF);
+    assert(!epolls[ep].member[fd]);
+    assert(!mux_close(ep));
+    for (int i = 0; i < EP_COUNT; ++i) assert(mux_epoll_create(1) == i);
+    ERROR(mux_epoll_create(1), EMFILE);
+    for (int i = 0; i < EP_COUNT; ++i) assert(!mux_close(i));
+    /* Completion identity is checked before state transitions. */
+    int bad = mux_socket(AF_INET, SOCK_STREAM, 0);
+    ERROR(mux_connect(bad, (void *)&addr, sizeof(addr)), EINPROGRESS);
+    finish(&sockets[bad].connect, 0);
+    fake[sockets[bad].connect.qt].qr.qr_qd = fd;
+    assert(!mux_sync());
+    assert(sockets[bad].terminal == EPROTO && !sockets[bad].connected);
+    assert(!mux_getsockopt(bad, SOL_SOCKET, SO_ERROR, &error, &len) && error == EPROTO);
+    assert(!mux_getsockopt(bad, SOL_SOCKET, SO_ERROR, &error, &len) && !error);
+    /* Deliberately retained terminal TX is owned, not a retry/free candidate. */
+    assert(allocs == frees + 1);
+    assert(!free_sga(&sockets[client].tx)); /* Test cleanup, never production fini. */
+    return 0;
+}

@@ -2,6 +2,8 @@ add_library(socket_mux
     caladan.c
     ix.c
     iip.c
+    demikernel.c
+    fstack.c
     epoll_uring.c
     linux.c
     lyco.c
@@ -74,7 +76,15 @@ target_include_directories(socket_mux PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_FULL_INCLUDEDIR}>
 )
 
-if (BACKEND STREQUAL "iip")
+if (BACKEND STREQUAL "demikernel")
+    target_compile_definitions(socket_mux PUBLIC USE_DEMIKERNEL SOCKET_MUX_USE_NOTIFICATION)
+    target_link_libraries(socket_mux PUBLIC PkgConfig::DEMIKERNEL)
+elseif (BACKEND STREQUAL "fstack")
+    target_compile_definitions(socket_mux PUBLIC USE_FSTACK SOCKET_MUX_USE_NOTIFICATION)
+    # The native archive is a link option; legacy consumers (e.g. H2O) do
+    # not propagate options through PRIVATE static dependencies (CMP0099).
+    target_link_libraries(socket_mux PUBLIC PkgConfig::FSTACK)
+elseif (BACKEND STREQUAL "iip")
     target_compile_definitions(socket_mux PUBLIC USE_IIP SOCKET_MUX_USE_NOTIFICATION)
     target_link_libraries(socket_mux PRIVATE PkgConfig::IIP numa)
 elseif (BACKEND STREQUAL "vpp")
@@ -148,7 +158,7 @@ elseif (BACKEND STREQUAL "epoll_uring")
     )
 endif()
 
-set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/socket_mux_worker.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/caladan.h;${CMAKE_CURRENT_LIST_DIR}/include/seastar.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/vpp.h;${CMAKE_CURRENT_LIST_DIR}/include/iip.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/epoll_uring.h")
+set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/socket_mux_worker.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/caladan.h;${CMAKE_CURRENT_LIST_DIR}/include/seastar.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/vpp.h;${CMAKE_CURRENT_LIST_DIR}/include/iip.h;${CMAKE_CURRENT_LIST_DIR}/include/fstack.h;${CMAKE_CURRENT_LIST_DIR}/include/demikernel.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/epoll_uring.h")
 
 install(TARGETS socket_mux
     EXPORT SocketMuxTargets

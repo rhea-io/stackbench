@@ -1,4 +1,4 @@
-{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null }:
+{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null }:
 
 let
   makeSocketMuxLib =
@@ -15,7 +15,7 @@ let
         inherit backend profiling build_type local_dev sanitizer compiler;
       };
 
-      custom_dpdk = if backend == "vpp" then backendLibs.dpdk else
+      custom_dpdk = if backend == "vpp" || backend == "fstack" || backend == "demikernel" then backendLibs.dpdk else
       libs.makeDPDK {
         inherit profiling build_type compiler sanitizer;
       };
@@ -29,7 +29,13 @@ let
       };
 
       backendLibs =
-        if backend == "iip" then
+        if backend == "demikernel" then
+          assert demikernel != null;
+          demikernel.makeDemikernel { inherit profiling sanitizer build_type compiler; }
+        else if backend == "fstack" then
+          assert fstack != null;
+          fstack.makeFStack { inherit profiling sanitizer build_type compiler; }
+        else if backend == "iip" then
           assert iip != null;
           iip.makeIIP { inherit profiling sanitizer build_type compiler; }
         else if backend == "vpp" then
@@ -93,7 +99,7 @@ let
       '';
 
       buildPhase = ''
-        cmake --build build -j
+        cmake --build build -j$NIX_BUILD_CORES
       '';
 
       installPhase = ''
@@ -135,6 +141,8 @@ in
   tas = makeSocketMux { backend = "tas"; };
   vpp = makeSocketMux { backend = "vpp"; };
   iip = makeSocketMux { backend = "iip"; };
+  demikernel = makeSocketMux { backend = "demikernel"; };
+  fstack = makeSocketMux { backend = "fstack"; };
   linux = makeSocketMux { backend = "linux"; };
   lyco = makeSocketMux { backend = "lyco"; };
   seastar = makeSocketMux { backend = "seastar"; };
