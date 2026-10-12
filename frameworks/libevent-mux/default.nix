@@ -1,4 +1,4 @@
-{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null }:
+{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null }:
 
 let
   makeLibeventMux =
@@ -25,6 +25,12 @@ let
         else if backend == "iip" then
           if iip == null then throw "libevent-mux: IIP dependency not supplied"
           else iip.makeIIP { inherit profiling build_type sanitizer compiler; }
+        else if backend == "fstack" then
+          if fstack == null then throw "libevent-mux: F-Stack dependency not supplied"
+          else fstack.makeFStack { inherit profiling build_type sanitizer compiler; }
+        else if backend == "demikernel" then
+          if demikernel == null then throw "libevent-mux: Demikernel dependency not supplied"
+          else demikernel.makeDemikernel { inherit profiling build_type sanitizer compiler; }
         else if backend == "linux" then null
         else throw "Unsupported libevent-mux raw backend: ${backend}";
       stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
@@ -76,4 +82,6 @@ in
   seastar = makeLibeventMux { backend = "seastar"; };
   vpp = makeLibeventMux { backend = "vpp"; };
   iip = makeLibeventMux { backend = "iip"; };
+  fstack = makeLibeventMux { backend = "fstack"; };
+  demikernel = makeLibeventMux { backend = "demikernel"; };
 }

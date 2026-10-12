@@ -30,6 +30,9 @@ static int owned(struct raw_base *state)
 #if defined(USE_VPP)
     if (lem_vpp_owner(state->epfd)) return 0;
 #endif
+#if defined(USE_FSTACK)
+    if (lem_fstack_owner()) return 0;
+#endif
     return 1;
 }
 void *lem_backend_init(struct event_base *base)
@@ -38,6 +41,10 @@ void *lem_backend_init(struct event_base *base)
 #if defined(USE_VPP)
     if (!stack_worker_active() || vppcom_worker_index() < 0) { errno = EPERM; return NULL; }
     if (vpp_base_claimed) { errno = EOPNOTSUPP; return NULL; }
+#endif
+#if defined(USE_FSTACK)
+    if (lem_fstack_owner()) return NULL;
+    if (!stack_worker_active()) { errno = EPERM; return NULL; }
 #endif
     struct raw_base *state = calloc(1, sizeof(*state));
     if (!state) return NULL;
@@ -61,6 +68,8 @@ void *lem_backend_init(struct event_base *base)
     state->epfd = lem_vpp_result(vppcom_epoll_create());
     /* Claim only after success, so failed initialization can be retried. */
     if (state->epfd >= 0) vpp_base_claimed = 1;
+#elif defined(USE_FSTACK)
+    state->epfd = ff_epoll_create(1024);
 #elif defined(USE_TAS)
     state->epfd = tas_epoll_create(1024);
 #endif
@@ -85,6 +94,8 @@ static int control(struct raw_base *state, int op, int fd, short mask)
 #elif defined(USE_VPP)
     if (lem_vpp_owner(fd)) return -1;
     return lem_vpp_result(vppcom_epoll_ctl(state->epfd, op, fd, &event));
+#elif defined(USE_FSTACK)
+    return ff_epoll_ctl(state->epfd, op, fd, &event);
 #elif defined(USE_TAS)
     return tas_epoll_ctl(state->epfd, op, fd, &event);
 #endif
@@ -131,6 +142,11 @@ int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
 #elif defined(USE_VPP)
     struct epoll_event events[64];
     int n = lem_vpp_result(vppcom_epoll_wait(state->epfd, events, 64, 0));
+#elif defined(USE_FSTACK)
+    int rc = ff_run_once();
+    if (rc < 0) { errno = -rc; return -1; }
+    struct epoll_event events[64];
+    int n = ff_epoll_wait(state->epfd, events, 64, 0);
 #elif defined(USE_TAS)
     struct epoll_event events[64];
     int n = tas_epoll_wait(state->epfd, events, 64, 0);
@@ -151,6 +167,9 @@ void lem_backend_dealloc(struct event_base *base)
 #if defined(USE_VPP)
     if (lem_close(state->epfd) < 0) return;
     vpp_base_claimed = 0;
+    base->evbase = NULL;
+#elif defined(USE_FSTACK)
+    if (lem_close(state->epfd) < 0) return;
     base->evbase = NULL;
 #else
     lem_close(state->epfd);

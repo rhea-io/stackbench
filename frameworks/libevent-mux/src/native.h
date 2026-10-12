@@ -18,6 +18,11 @@ extern _Thread_local int lem_network_epoll;
 static inline int lem_vpp_result(int rc)
 { if (rc < 0) { errno = -rc; return -1; } return rc; }
 int lem_vpp_owner(int fd);
+#elif defined(USE_FSTACK)
+#include <ff_api.h>
+#include <ff_epoll.h>
+int lem_fstack_owner(void);
+int stack_exec_fstack_global_fini(void);
 #elif defined(USE_TAS)
 #include <tas_sockets.h>
 #endif
