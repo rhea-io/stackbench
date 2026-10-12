@@ -93,6 +93,8 @@ in
   seastar = makeMemcached { backend = "seastar"; };
   vpp = makeMemcached { backend = "vpp"; };
   iip = makeMemcached { backend = "iip"; };
+  fstack = makeMemcached { backend = "fstack"; };
+  demikernel = makeMemcached { backend = "demikernel"; };
   debug = makeMemcached { build_type = "Debug"; };
   profile = makeMemcached { profiling = true; };
 }

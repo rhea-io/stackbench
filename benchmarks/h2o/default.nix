@@ -60,6 +60,8 @@ in
   seastar = makeH2O { backend = "seastar"; };
   vpp = makeH2O { backend = "vpp"; };
   iip = makeH2O { backend = "iip"; };
+  fstack = makeH2O { backend = "fstack"; };
+  demikernel = makeH2O { backend = "demikernel"; };
   ix = makeH2O { backend = "ix"; };
   mtcp = makeH2O { backend = "mtcp"; };
   tas = makeH2O { backend = "tas"; };

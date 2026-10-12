@@ -14,7 +14,7 @@ let
       socketMuxPkg = socket-mux.makeSocketMux {
         inherit profiling tracepoint sanitizer build_type backend compiler local_dev;
       };
-      nativeBatch = backend == "iip";
+      nativeBatch = builtins.elem backend [ "iip" "fstack" "demikernel" ];
       nativeExecution = nativeBatch || backend == "vpp";
       greenExecution = socketMuxPkg.requiresWorkerExecution && !nativeExecution;
       dpdk = socketMuxPkg.custom_dpdk;
@@ -103,5 +103,7 @@ in
   seastar = makeSpdk { backend = "seastar"; };
   vpp = makeSpdk { backend = "vpp"; };
   iip = makeSpdk { backend = "iip"; };
+  fstack = makeSpdk { backend = "fstack"; };
+  demikernel = makeSpdk { backend = "demikernel"; };
   lyco = makeSpdk { backend = "lyco"; };
 }

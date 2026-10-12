@@ -71,7 +71,7 @@ let
       '';
 
       buildPhase = ''
-        cmake --build build -j
+        cmake --build build -j$NIX_BUILD_CORES
       '';
 
       installPhase = ''
@@ -94,6 +94,8 @@ in
   seastar = makeMasstree { backend = "seastar"; };
   vpp = makeMasstree { backend = "vpp"; };
   iip = makeMasstree { backend = "iip"; };
+  fstack = makeMasstree { backend = "fstack"; };
+  demikernel = makeMasstree { backend = "demikernel"; };
   mtcp = makeMasstree { backend = "mtcp"; };
   tas = makeMasstree { backend = "tas"; };
   linux = makeMasstree { backend = "linux"; };
