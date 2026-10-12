@@ -4921,9 +4921,11 @@ int main(int argc, char **argv)
         free(controller_argv);
         if (ret < 0) {
             fprintf(stderr, "socket-mux controller failed: %d\n", ret);
-            return EX_OSERR;
+            ret = EX_OSERR;
         }
-        return ret;
+        /* Let the controller finish provider cleanup before exiting. Avoid atexit (OpenSSL_cleanup):
+         * TLS ticket updater threads may still be using OpenSSL on native backends. */
+        _exit(ret);
     }
 #endif
     return configure_and_run(0, NULL);
@@ -5287,8 +5289,7 @@ static int run_server(int argc, char **argv)
     evalsync_fini();
     if (conf.pid_file != NULL)
         unlink(conf.pid_file);
-    /* TLS ticket updaters may still exist on native backends. */
-    _exit(ret == 0 ? 0 : EX_OSERR);
+    return ret == 0 ? 0 : EX_OSERR;
 #else
     /* start the threads */
     conf.threads = malloc(sizeof(conf.threads[0]) * conf.thread_map.size);
