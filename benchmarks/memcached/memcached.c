@@ -3590,7 +3590,9 @@ static int server_socket_addresses(struct addrinfo *ai,
         }
 #endif
 
-        if (owner && lem_setsockopt(sfd, SOL_SOCKET, SO_REUSEPORT,
+        /* Only a verified single owner needs no cross-owner port sharing. */
+        if (owner && settings.num_threads != 1 &&
+                lem_setsockopt(sfd, SOL_SOCKET, SO_REUSEPORT,
                     &flags, sizeof(flags)) != 0) {
             mc_socket_error("setsockopt(SO_REUSEPORT)");
             lem_close(sfd);

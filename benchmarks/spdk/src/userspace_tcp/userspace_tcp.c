@@ -541,14 +541,17 @@ static int utcp_fd_create(struct addrinfo *res, struct spdk_sock_opts *opts,
     }
 
     /* Advisory: stacks with native per-executor sharing may not implement
-     * SO_REUSEADDR. SO_REUSEPORT and the actual bind remain mandatory. */
+     * SO_REUSEADDR. The actual bind remains mandatory. */
     mux_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &val, sizeof val);
 
-    rc = mux_setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &val, sizeof val);
-    if (rc != 0) {
-        mux_close(fd);
-        /* error */
-        return -1;
+    /* Only a verified single owner needs no cross-owner port sharing. */
+    if (spdk_env_get_core_count() != 1) {
+        rc = mux_setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &val, sizeof val);
+        if (rc != 0) {
+            mux_close(fd);
+            /* error */
+            return -1;
+        }
     }
 
     rc = mux_setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &val, sizeof val);
@@ -558,15 +561,18 @@ static int utcp_fd_create(struct addrinfo *res, struct spdk_sock_opts *opts,
         return -1;
     }
 
-    struct linger linger = {
-        .l_onoff = 1,
-        .l_linger = 0,
-    };
-    rc = mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
-    if (rc != 0) {
-        mux_close(fd);
-        /* error */
-        return -1;
+    /* Catnip v1.5 has no abortive close; retain its native close policy. */
+    if (mux_backend != MUX_BACKEND_DEMIKERNEL) {
+        struct linger linger = {
+            .l_onoff = 1,
+            .l_linger = 0,
+        };
+        rc = mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
+        if (rc != 0) {
+            mux_close(fd);
+            /* error */
+            return -1;
+        }
     }
 
     if (opts->priority) {
