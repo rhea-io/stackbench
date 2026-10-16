@@ -313,7 +313,6 @@ private:
         tcp& _tcp;
         connection* _conn = nullptr;
         promise<> _connect_done;
-        bool _active_open = false;
         std::optional<promise<>> _fin_recvd_promise = promise<>();
         ipaddr _local_ip;
         ipaddr _foreign_ip;
@@ -437,20 +436,30 @@ private:
         void connect();
         packet read();
         void close() noexcept;
-        void abort_connection();
         void remove_from_tcbs() {
             auto id = connid{_local_ip, _foreign_ip, _local_port, _foreign_port};
-            auto it = _tcp._tcbs.find(id);
-            if (it != _tcp._tcbs.end() && it->second.get() == this) {
-                _tcp._tcbs.erase(it);
-            }
+            _tcp._tcbs.erase(id);
         }
         std::optional<typename InetTraits::l4packet> get_packet();
         void output() {
             if (!_poll_active) {
                 _poll_active = true;
                 // FIXME: future is discarded
-                (void)_tcp.poll_tcb(_foreign_ip, this->shared_from_this());
+                (void)_tcp.poll_tcb(_foreign_ip, this->shared_from_this()).then_wrapped([this] (auto&& f) {
+                    try {
+                        f.get();
+                    } catch(arp_queue_full_error& ex) {
+                        // retry later
+                        _poll_active = false;
+                        this->start_retransmit_timer();
+                    } catch(arp_timeout_error& ex) {
+                        if (this->in_state(SYN_SENT)) {
+                            _connect_done.set_exception(ex);
+                            this->cleanup();
+                        }
+                        // in other states connection should time out
+                    }
+                });
             }
         }
         future<> connect_done() {
@@ -590,14 +599,10 @@ private:
             update_rto(_snd.syn_tx_time);
             _connect_done.set_value();
         }
-        void do_reset(std::exception_ptr ex = std::make_exception_ptr(tcp_reset_error())) {
-            auto zis = this->shared_from_this();
-            if (syn_needs_on() && _active_open) {
-                _connect_done.set_exception(ex);
-            }
+        void do_reset() {
+            auto zis = this->shared_from_this(); // cleanup can drop the last map reference.
             _state = CLOSED;
             cleanup();
-            // This is a disconnect notification, including on reset.
             if (_fin_recvd_promise) {
                 _fin_recvd_promise->set_value();
                 _fin_recvd_promise.reset();
@@ -658,7 +663,6 @@ private:
         uint32_t data_segment_acked(tcp_seq seg_ack);
         bool segment_acceptable(tcp_seq seg_seq, unsigned seg_len);
         void init_from_options(tcp_hdr* th, uint8_t* opt_start, uint8_t* opt_end);
-        friend class tcp;
         friend class connection;
     };
     inet_type& _inet;
@@ -723,7 +727,6 @@ public:
         void shutdown_connect();
         void close_read() noexcept;
         void close_write() noexcept;
-        void abort() { _tcb->abort_connection(); }
     };
     class listener {
         tcp& _tcp;
@@ -824,21 +827,8 @@ tcp<InetTraits>::tcp(inet_type& inet)
 
 template <typename InetTraits>
 future<> tcp<InetTraits>::poll_tcb(ipaddr to, lw_shared_ptr<tcb> tcb) {
-    return _inet.get_l2_dst_address(to).then_wrapped([this, tcb = std::move(tcb)] (future<ethernet_address> f) mutable {
-        try {
-            auto dst = f.get();
+    return  _inet.get_l2_dst_address(to).then([this, tcb = std::move(tcb)] (ethernet_address dst) {
             _poll_tcbs.emplace_back(std::move(tcb), dst);
-        } catch (arp_queue_full_error& ex) {
-            tcb->_poll_active = false;
-            if (!tcb->in_state(tcp_state::CLOSED)) {
-                tcb->start_retransmit_timer();
-            }
-        } catch (arp_timeout_error& ex) {
-            if (tcb->in_state(tcp_state::SYN_SENT)) {
-                tcb->do_reset(std::make_exception_ptr(ex));
-            }
-            // In other states the connection should time out.
-        }
     });
 }
 
@@ -970,7 +960,6 @@ void tcp<InetTraits>::send_packet_without_tcb(ipaddr from, ipaddr to, packet p) 
         (void)_inet.get_l2_dst_address(to).then([this, to, p = std::move(p)] (ethernet_address e_dst) mutable {
                 _packetq.emplace_back(ipv4_traits::l4packet{to, std::move(p), e_dst, ip_protocol_num::tcp});
         }).handle_exception([this, len] (std::exception_ptr) {
-            // Reset transmission is best-effort, but must release its queue space.
             _queue_space.signal(len);
         });
     }
@@ -1192,7 +1181,8 @@ void tcp<InetTraits>::tcb::input_handle_syn_sent_state(tcp_hdr* th, packet p) {
         // reset", drop the segment, enter CLOSED state, delete TCB, and
         // return.  Otherwise (no ACK) drop the segment and return.
         if (acceptable) {
-            return do_reset(std::make_exception_ptr(tcp_refused_error()));
+            _connect_done.set_exception(tcp_refused_error());
+            return do_reset();
         } else {
             return;
         }
@@ -1279,7 +1269,8 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
             // on the retransmission queue should be removed.  And in the
             // active OPEN case, enter the CLOSED state and delete the TCB,
             // and return.
-            return do_reset(std::make_exception_ptr(tcp_refused_error()));
+            _connect_done.set_exception(tcp_refused_error());
+            return do_reset();
         }
         if (in_state(ESTABLISHED | FIN_WAIT_1 | FIN_WAIT_2 | CLOSE_WAIT)) {
             // If the RST bit is set then, any outstanding RECEIVEs and SEND
@@ -1781,7 +1772,6 @@ future<> tcp<InetTraits>::tcb::wait_for_all_data_acked() {
 
 template <typename InetTraits>
 void tcp<InetTraits>::tcb::connect() {
-    _active_open = true;
     // An initial send sequence number (ISS) is selected.  A SYN segment of the
     // form <SEQ=ISS><CTL=SYN> is sent.  Set SND.UNA to ISS, SND.NXT to ISS+1,
     // enter SYN-SENT state, and return.
@@ -1836,8 +1826,6 @@ future<> tcp<InetTraits>::tcb::send(std::span<temporary_buffer<char>> data) {
         output();
     }
 
-    // Ownership is transferred above; this future reports capacity, not ACK
-    // or acceptance. Graceful close can fail it without dropping these buffers.
     return wait_send_available();
 }
 
@@ -1846,23 +1834,9 @@ void tcp<InetTraits>::tcb::close() noexcept {
     if (in_state(CLOSED) || _snd.closed) {
         return;
     }
-    // Claim the close before waiting: there is only one ACK promise.
-    _snd.closed = true;
-    if (_snd._send_available_promise) {
-        // send() already owns the buffers. Cancel only the capacity waiter;
-        // accepted data stays queued for transmission and the graceful FIN.
-        _snd._send_available_promise->set_exception(tcp_error(ESHUTDOWN));
-        _snd._send_available_promise.reset();
-    }
-    (void)wait_for_all_data_acked().then_wrapped([this, zis = this->shared_from_this()] (future<> f) {
-        if (f.failed()) {
-            f.ignore_ready_future(); // Reset has already completed local cleanup.
-            return;
-        }
-        f.get();
-        if (in_state(CLOSED)) {
-            return;
-        }
+    // TODO: We should return a future to upper layer
+    (void)wait_for_all_data_acked().then([this, zis = this->shared_from_this()] () mutable {
+        _snd.closed = true;
         tcp_debug("close: unsent_len=%d\n", _snd.unsent_len);
         if (in_state(CLOSE_WAIT)) {
             tcp_debug("close: CLOSE_WAIT -> LAST_ACK\n");
@@ -1877,27 +1851,7 @@ void tcp<InetTraits>::tcb::close() noexcept {
         // tcp::tcb::get_packet(), packet with FIN will not be generated.
         output_one();
         output();
-    }).handle_exception([zis = this->shared_from_this()] (std::exception_ptr) {
-        zis->do_reset();
     });
-}
-
-template <typename InetTraits>
-void tcp<InetTraits>::tcb::abort_connection() {
-    if (in_state(CLOSED)) {
-        return;
-    }
-    // Reuse the reset builder with a synthetic incoming ACK.
-    auto h = tcp_hdr{};
-    h.src_port = _foreign_port;
-    h.dst_port = _local_port;
-    h.f_ack = true;
-    // FIN consumes a sequence number. A zero-window probe may have advanced
-    // next beyond the peer's window: cap the RST at the advertised window end.
-    auto seq = _snd.next + int(fin_needs_on());
-    h.ack = in_state(SYN_SENT) ? seq : std::min(seq, _snd.unacknowledged + _snd.window);
-    do_reset(); // Cancel locally even if allocating the RST fails.
-    respond_with_reset(&h);
 }
 
 template <typename InetTraits>
@@ -2012,7 +1966,8 @@ void tcp<InetTraits>::tcb::retransmit() {
         if (_snd.syn_retransmit++ < _max_nr_retransmit) {
             output_update_rto();
         } else {
-            do_reset(std::make_exception_ptr(tcp_connect_error()));
+            _connect_done.set_exception(tcp_connect_error());
+            cleanup();
             return;
         }
     }
@@ -2022,7 +1977,7 @@ void tcp<InetTraits>::tcb::retransmit() {
         if (_snd.fin_retransmit++ < _max_nr_retransmit) {
             output_update_rto();
         } else {
-            do_reset();
+            cleanup();
             return;
         }
     }
@@ -2111,10 +2066,6 @@ void tcp<InetTraits>::tcb::update_cwnd(uint32_t acked_bytes) {
 
 template <typename InetTraits>
 void tcp<InetTraits>::tcb::cleanup() {
-    auto zis = this->shared_from_this();
-    _packetq.clear();
-    _snd.unsent_len = 0;
-    _snd.current_queue_space = 0;
     _snd.unsent.clear();
     _snd.data.clear();
     _rcv.out_of_order.map.clear();
@@ -2186,7 +2137,8 @@ void tcp<InetTraits>::connection::close_write() noexcept {
 template <typename InetTraits>
 void tcp<InetTraits>::connection::shutdown_connect() {
     if (_tcb->syn_needs_on()) {
-        _tcb->do_reset(std::make_exception_ptr(tcp_refused_error()));
+      _tcb->_connect_done.set_exception(tcp_refused_error());
+      _tcb->cleanup();
     } else {
         close_read();
         close_write();

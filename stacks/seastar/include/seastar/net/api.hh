@@ -259,10 +259,6 @@ public:
     /// operations on a socket that is not making progress due to a
     /// peer failure.
     void shutdown_output();
-    /// Abort the connection and cancel pending native reads and writes.
-    /// Keep streams alive until their outstanding operation futures settle.
-    /// Other network stacks may throw std::system_error(EOPNOTSUPP).
-    void abort();
     /// Disables input from the socket.
     ///
     /// Current or future reads will immediately fail with an error.

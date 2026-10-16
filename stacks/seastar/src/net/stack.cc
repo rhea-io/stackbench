@@ -21,8 +21,6 @@
 
 
 #include <memory>
-#include <cerrno>
-#include <system_error>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -158,14 +156,6 @@ socket_address connected_socket::remote_address() const noexcept {
 
 void connected_socket::shutdown_output() {
     _csi->shutdown_output();
-}
-
-void connected_socket::abort() {
-    _csi->abort();
-}
-
-void net::connected_socket_impl::abort() {
-    throw std::system_error(EOPNOTSUPP, std::system_category());
 }
 
 void connected_socket::shutdown_input() {

@@ -109,7 +109,6 @@ public:
     virtual data_sink sink() override;
     virtual void shutdown_input() override;
     virtual void shutdown_output() override;
-    void abort() override { _conn->abort(); }
     virtual void set_nodelay(bool nodelay) override;
     virtual bool get_nodelay() const override;
     void set_keepalive(bool keepalive) override;
