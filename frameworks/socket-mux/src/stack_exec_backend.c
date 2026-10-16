@@ -20,7 +20,7 @@ static BACKEND_THREAD_INITIALIZER initializer(const struct stack_worker_config *
 int stack_exec_backend_init(const char *program, int argc, char **argv)
 {
     struct mux_initializer init = {.program = (char *)program, .argc = argc, .argv = argv};
-#if defined(USE_FSTACK) || defined(USE_DEMIKERNEL)
+#if defined(USE_FSTACK) || defined(USE_DEMIKERNEL) || defined(USE_GVISOR)
     return mux_init(&init) ? -mux_errno() : 0;
 #else
     return mux_init(&init);
@@ -32,7 +32,7 @@ int stack_exec_backend_thread_init(const struct stack_worker_config *config)
     if (!config || config->index != 0 || config->cpu != -1) return -EINVAL;
 #endif
     BACKEND_THREAD_INITIALIZER init = initializer(config);
-#if defined(USE_IIP) || defined(USE_FSTACK) || defined(USE_DEMIKERNEL)
+#if defined(USE_IIP) || defined(USE_FSTACK) || defined(USE_DEMIKERNEL) || defined(USE_GVISOR)
     return mux_thread_init(&init) ? -mux_errno() : 0;
 #else
     return mux_thread_init(&init);
@@ -45,7 +45,7 @@ int stack_exec_backend_listen(int listenfd, int eventfd,
     if (!config || config->index != 0 || config->cpu != -1) return -EINVAL;
 #endif
     BACKEND_THREAD_INITIALIZER init = initializer(config);
-#if defined(USE_FSTACK) || defined(USE_DEMIKERNEL)
+#if defined(USE_FSTACK) || defined(USE_DEMIKERNEL) || defined(USE_GVISOR)
     return mux_listen_epoll_postprocess(listenfd, eventfd, &init) ? -mux_errno() : 0;
 #else
     return mux_listen_epoll_postprocess(listenfd, eventfd, &init);
@@ -64,6 +64,8 @@ int stack_exec_backend_thread_fini(void)
     if (mux_fstack_worker_fini()) return -mux_errno();
 #elif defined(USE_IIP)
     if (mux_iip_worker_fini()) return -mux_errno();
+#elif defined(USE_GVISOR)
+    if (mux_gvisor_worker_fini()) return -errno;
 #elif defined(USE_VPP)
     if (mux_vpp_worker_fini()) return -errno;
 #elif defined(USE_IX) || defined(USE_MTCP)

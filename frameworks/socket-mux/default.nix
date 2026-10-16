@@ -1,4 +1,4 @@
-{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null }:
+{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null, gvisor ? null }:
 
 let
   makeSocketMuxLib =
@@ -29,7 +29,10 @@ let
       };
 
       backendLibs =
-        if backend == "demikernel" then
+        if backend == "gvisor" then
+          assert gvisor != null;
+          gvisor.makeGvisor { inherit profiling sanitizer build_type compiler; }
+        else if backend == "demikernel" then
           assert demikernel != null;
           demikernel.makeDemikernel { inherit profiling sanitizer build_type compiler; }
         else if backend == "fstack" then
@@ -82,7 +85,7 @@ let
         executor
         pkgs.lttng-ust
         backendLibs
-      ] ++ pkgs.lib.optional (backend == "vpp" || backend == "linux" || backend == "lyco" || backend == "epoll_uring" || backend == "caladan" || backend == "seastar") [ custom_dpdk ]
+      ] ++ pkgs.lib.optional (backend == "gvisor" || backend == "vpp" || backend == "linux" || backend == "lyco" || backend == "epoll_uring" || backend == "caladan" || backend == "seastar") [ custom_dpdk ]
       ++ pkgs.lib.optional (backend == "iip") pkgs.numactl
       ++ pkgs.lib.optional profiling [ pkgs.likwid ]
       ++ pkgs.lib.optional (backend == "epoll_uring") pkgs.liburing;
@@ -136,6 +139,7 @@ in
 {
   inherit makeSocketMux;
   default = makeSocketMux { };
+  gvisor = makeSocketMux { backend = "gvisor"; };
   ix = makeSocketMux { backend = "ix"; };
   mtcp = makeSocketMux { backend = "mtcp"; };
   tas = makeSocketMux { backend = "tas"; };

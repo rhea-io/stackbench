@@ -35,7 +35,7 @@ let
       nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
       propagatedBuildInputs = backendLibs;
       stackbench_backend = backend;
-      passthru.requiresWorkerExecution = builtins.elem backend [ "caladan" "seastar" "iip" "fstack" "demikernel" ];
+      passthru.requiresWorkerExecution = builtins.elem backend [ "caladan" "seastar" "iip" "fstack" "demikernel" "gvisor" ];
       NIX_ENFORCE_NO_NATIVE = 0;
       dontStrip = backend == "ix" || pkgs.lib.toLower build_type == "debug";
       cmakeBuildType = build_type;
@@ -53,6 +53,7 @@ in
 {
   inherit makeStackExecutor;
   default = makeStackExecutor { };
+  gvisor = makeStackExecutor { backend = "gvisor"; };
   linux = makeStackExecutor { backend = "linux"; };
   ix = makeStackExecutor { backend = "ix"; };
   mtcp = makeStackExecutor { backend = "mtcp"; };

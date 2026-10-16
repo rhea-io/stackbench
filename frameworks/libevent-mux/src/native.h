@@ -12,6 +12,11 @@
 #include <mtcp_epoll.h>
 extern _Thread_local mctx_t lem_mctx;
 extern _Thread_local int lem_network_epoll;
+#elif defined(USE_GVISOR)
+#include <gvisor_netstack.h>
+int lem_gvisor_owner(void);
+static inline int lem_gvisor_result(int rc)
+{ if (rc < 0) { errno = -rc; return -1; } return rc; }
 #elif defined(USE_VPP)
 #include <stdint.h>
 #include <vcl/vppcom.h>

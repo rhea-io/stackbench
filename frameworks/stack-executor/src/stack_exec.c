@@ -122,7 +122,7 @@ unsigned stack_worker_capabilities(void)
     return 0;
 #else
     return STACK_WORKER_BLOCKING_CALLS | STACK_WORKER_NATIVE_TLS
-#if defined(USE_LINUX) || defined(USE_TAS) || defined(USE_EPOLL_URING) || defined(USE_VPP)
+#if defined(USE_LINUX) || defined(USE_TAS) || defined(USE_EPOLL_URING) || defined(USE_VPP) || defined(USE_GVISOR)
         | STACK_WORKER_THREAD_AFFINITY
 #endif
 #if defined(USE_LINUX) || defined(USE_EPOLL_URING)

@@ -1,4 +1,6 @@
-#if defined (USE_DEMIKERNEL)
+#if defined (USE_GVISOR)
+#include "gvisor.h"
+#elif defined (USE_DEMIKERNEL)
 #include "demikernel.h"
 #elif defined (USE_FSTACK)
 #include "fstack.h"

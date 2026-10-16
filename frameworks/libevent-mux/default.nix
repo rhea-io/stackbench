@@ -1,4 +1,4 @@
-{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null }:
+{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null, gvisor ? null }:
 
 let
   makeLibeventMux =
@@ -14,7 +14,10 @@ let
         inherit backend profiling build_type local_dev sanitizer compiler;
       };
       raw =
-        if backend == "ix" then ix.makeIX { inherit profiling build_type sanitizer compiler; }
+        if backend == "gvisor" then
+          assert gvisor != null;
+          gvisor.makeGvisor { inherit profiling build_type sanitizer compiler; }
+        else if backend == "ix" then ix.makeIX { inherit profiling build_type sanitizer compiler; }
         else if backend == "mtcp" then mtcp.makeMTCP { inherit profiling build_type sanitizer compiler; }
         else if backend == "tas" then tas.makeTAS { inherit profiling build_type sanitizer compiler; }
         else if backend == "caladan" then caladan.makeCaladan { inherit profiling build_type sanitizer compiler; }
@@ -74,6 +77,7 @@ in
 {
   inherit makeLibeventMux;
   default = makeLibeventMux { };
+  gvisor = makeLibeventMux { backend = "gvisor"; };
   linux = makeLibeventMux { backend = "linux"; };
   ix = makeLibeventMux { backend = "ix"; };
   mtcp = makeLibeventMux { backend = "mtcp"; };

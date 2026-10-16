@@ -50,8 +50,8 @@
 
         # Independent network interfaces share only executor support.
         stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar fstack demikernel; };
-        socket-mux = import ./frameworks/socket-mux { inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel stack-executor; };
-        libevent-mux = import ./frameworks/libevent-mux { inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel stack-executor; };
+        socket-mux = import ./frameworks/socket-mux { inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor; };
+        libevent-mux = import ./frameworks/libevent-mux { inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor; };
 
         # Benchmarks
         masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux; };
@@ -110,6 +110,7 @@
             evalsync = evalsync.combined;
             stack-executor = {
               default = stack-executor.default;
+              gvisor = stack-executor.gvisor;
               linux = stack-executor.linux;
               ix = stack-executor.ix;
               mtcp = stack-executor.mtcp;
@@ -124,6 +125,7 @@
             };
             libevent-mux = {
               default = libevent-mux.default;
+              gvisor = libevent-mux.gvisor;
               linux = libevent-mux.linux;
               ix = libevent-mux.ix;
               mtcp = libevent-mux.mtcp;
@@ -138,6 +140,7 @@
             };
             socket-mux = {
               default = socket-mux.default;
+              gvisor = socket-mux.gvisor;
               ix = socket-mux.ix;
               mtcp = socket-mux.mtcp;
               tas = socket-mux.tas;

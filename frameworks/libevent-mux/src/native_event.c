@@ -30,6 +30,9 @@ static int owned(struct raw_base *state)
 #if defined(USE_VPP)
     if (lem_vpp_owner(state->epfd)) return 0;
 #endif
+#if defined(USE_GVISOR)
+    if (lem_gvisor_owner()) return 0;
+#endif
 #if defined(USE_FSTACK)
     if (lem_fstack_owner()) return 0;
 #endif
@@ -46,6 +49,10 @@ void *lem_backend_init(struct event_base *base)
     if (lem_fstack_owner()) return NULL;
     if (!stack_worker_active()) { errno = EPERM; return NULL; }
 #endif
+#if defined(USE_GVISOR)
+    if (!stack_worker_active()) { errno = EPERM; return NULL; }
+    if (lem_gvisor_owner()) return NULL;
+#endif
     struct raw_base *state = calloc(1, sizeof(*state));
     if (!state) return NULL;
     state->owner = pthread_self();
@@ -53,7 +60,9 @@ void *lem_backend_init(struct event_base *base)
     state->context = lem_context_index();
     if (state->context < 0) { free(state); errno = EPERM; return NULL; }
 #endif
-#if defined(USE_IX)
+#if defined(USE_GVISOR)
+    state->epfd = lem_gvisor_result(gvisor_epoll_create(0));
+#elif defined(USE_IX)
     state->epfd = ix_epoll_create(1024);
 #elif defined(USE_MTCP)
     if (lem_network_epoll >= 0) { free(state); errno = EOPNOTSUPP; return NULL; }
@@ -87,7 +96,9 @@ static int control(struct raw_base *state, int op, int fd, short mask)
     event.data.u64 = (uint64_t)fd;
     if (mask & EV_READ) event.events |= EPOLLIN;
     if (mask & EV_WRITE) event.events |= EPOLLOUT;
-#if defined(USE_IX)
+#if defined(USE_GVISOR)
+    return lem_gvisor_result(gvisor_epoll_ctl(state->epfd, op, fd, &event));
+#elif defined(USE_IX)
     return ix_epoll_ctl(state->epfd, op, fd, &event);
 #elif defined(USE_MTCP)
     return mtcp_epoll_ctl(lem_mctx, state->epfd, op, fd, &event);
@@ -133,7 +144,14 @@ int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
     struct raw_base *state = base->evbase;
     if (!owned(state)) return -1;
     /* Preserve each engine's native busy-poll execution model. */
-#if defined(USE_MTCP)
+#if defined(USE_GVISOR)
+    int ms = 10;
+    if (timeout && timeout->tv_sec == 0 && timeout->tv_usec < 10000)
+        ms = (timeout->tv_usec + 999) / 1000;
+    struct epoll_event events[64];
+    /* C signals cannot interrupt cgo waits; bound them to revisit shutdown/control planes. */
+    int n = lem_gvisor_result(gvisor_epoll_wait(state->epfd, events, 64, ms));
+#elif defined(USE_MTCP)
     struct mtcp_epoll_event events[64];
     int n = mtcp_epoll_wait(lem_mctx, state->epfd, events, 64, 0);
 #elif defined(USE_IX)
@@ -168,7 +186,7 @@ void lem_backend_dealloc(struct event_base *base)
     if (lem_close(state->epfd) < 0) return;
     vpp_base_claimed = 0;
     base->evbase = NULL;
-#elif defined(USE_FSTACK)
+#elif defined(USE_FSTACK) || defined(USE_GVISOR)
     if (lem_close(state->epfd) < 0) return;
     base->evbase = NULL;
 #else

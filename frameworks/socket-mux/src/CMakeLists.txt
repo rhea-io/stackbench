@@ -1,5 +1,6 @@
 add_library(socket_mux
     caladan.c
+    gvisor.c
     ix.c
     iip.c
     demikernel.c
@@ -76,7 +77,10 @@ target_include_directories(socket_mux PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_FULL_INCLUDEDIR}>
 )
 
-if (BACKEND STREQUAL "demikernel")
+if (BACKEND STREQUAL "gvisor")
+    target_compile_definitions(socket_mux PUBLIC USE_GVISOR SOCKET_MUX_USE_NOTIFICATION)
+    target_link_libraries(socket_mux PUBLIC PkgConfig::GVISOR)
+elseif (BACKEND STREQUAL "demikernel")
     target_compile_definitions(socket_mux PUBLIC USE_DEMIKERNEL SOCKET_MUX_USE_NOTIFICATION)
     target_link_libraries(socket_mux PUBLIC PkgConfig::DEMIKERNEL)
 elseif (BACKEND STREQUAL "fstack")
@@ -158,7 +162,7 @@ elseif (BACKEND STREQUAL "epoll_uring")
     )
 endif()
 
-set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/socket_mux_worker.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/caladan.h;${CMAKE_CURRENT_LIST_DIR}/include/seastar.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/vpp.h;${CMAKE_CURRENT_LIST_DIR}/include/iip.h;${CMAKE_CURRENT_LIST_DIR}/include/fstack.h;${CMAKE_CURRENT_LIST_DIR}/include/demikernel.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/epoll_uring.h")
+set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/gvisor.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux_worker.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/caladan.h;${CMAKE_CURRENT_LIST_DIR}/include/seastar.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/vpp.h;${CMAKE_CURRENT_LIST_DIR}/include/iip.h;${CMAKE_CURRENT_LIST_DIR}/include/fstack.h;${CMAKE_CURRENT_LIST_DIR}/include/demikernel.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/epoll_uring.h")
 
 install(TARGETS socket_mux
     EXPORT SocketMuxTargets

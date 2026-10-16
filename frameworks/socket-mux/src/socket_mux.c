@@ -75,8 +75,12 @@ int mux_socket_release(int fd, struct mux_socket_transfer **out)
 {
     if (!out) return api_error(EFAULT);
     *out = NULL;
-#ifdef MUX_NATIVE_FDS
+#if defined(MUX_NATIVE_FDS) || defined(USE_GVISOR)
+#if defined(USE_GVISOR)
+    if (mux_fcntl(fd, F_GETFD) < 0) return -1;
+#else
     if (fcntl(fd, F_GETFD) < 0) return -1;
+#endif
     struct mux_socket_transfer *t = malloc(sizeof(*t));
     if (!t) return -1;
     t->fd = fd;
@@ -89,7 +93,10 @@ int mux_socket_release(int fd, struct mux_socket_transfer **out)
 }
 int mux_socket_acquire(struct mux_socket_transfer *token)
 {
-#ifdef MUX_NATIVE_FDS
+#if defined(MUX_NATIVE_FDS) || defined(USE_GVISOR)
+#if defined(USE_GVISOR)
+    if (mux_getcpu_index() < 0) return -1;
+#endif
     if (!token) return api_error(EINVAL);
     int fd = token->fd;
     free(token);
