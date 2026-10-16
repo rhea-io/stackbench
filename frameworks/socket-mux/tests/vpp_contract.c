@@ -29,6 +29,8 @@ static int live(const char *host)
     assert(inet_pton(AF_INET, host, &addr.sin_addr) == 1);
     assert(mux_bind(listener, (void *)&addr, sizeof(addr)) == 0);
     struct linger linger = {.l_onoff = 1};
+    ERROR(mux_setsockopt(listener, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)), EOPNOTSUPP);
+    linger.l_onoff = 0;
     assert(mux_setsockopt(listener, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)) == 0);
     assert(mux_listen(listener, 4) == 0);
     puts("live listener ready"); fflush(stdout);
@@ -37,7 +39,7 @@ static int live(const char *host)
     socklen_t linger_len = sizeof(linger);
     linger.l_onoff = 0;
     assert(mux_getsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, &linger_len) == 0);
-    assert(linger.l_onoff == 1 && linger.l_linger == 0);
+    assert(linger.l_onoff == 0 && linger.l_linger == 0);
     linger.l_onoff = 0;
     assert(mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)) == 0);
     assert(mux_fcntl(fd, F_SETFL, O_RDWR) == 0);
@@ -107,9 +109,11 @@ int main(int argc, char **argv)
     int value = 1;
     ERROR(mux_setsockopt(0, IPPROTO_TCP, TCP_NODELAY, &value, 1), EINVAL);
     struct linger linger = {.l_onoff = 1};
-    ERROR(mux_setsockopt(0, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)), EPERM);
+    ERROR(mux_setsockopt(0, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)), EOPNOTSUPP);
     linger.l_linger = 1;
     ERROR(mux_setsockopt(0, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)), EOPNOTSUPP);
+    linger.l_onoff = 0;
+    ERROR(mux_setsockopt(0, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)), EPERM);
     ERROR(mux_getsockopt(0, SOL_SOCKET, SO_ERROR, &value, NULL), EFAULT);
     char byte = 0;
     ERROR(mux_read(0, &byte, (size_t)INT_MAX + 1), EINVAL);

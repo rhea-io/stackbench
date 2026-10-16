@@ -29,6 +29,15 @@ static int integer(int fd, int op)
     uint32_t len = sizeof(value);
     return attr(fd, op, &value, &len) < 0 ? -1 : value;
 }
+static int tcp_socket(int fd)
+{
+    int protocol = integer(fd, VPPCOM_ATTR_GET_PROTOCOL);
+    if (protocol < 0) return -1;
+    /* Epoll pseudo-sessions also report TCP. Connection errors are not bad fds. */
+    if (protocol != VPPCOM_PROTO_TCP || vppcom_session_get_error(fd) == VPPCOM_EBADFD)
+        return fail(EOPNOTSUPP);
+    return 0;
+}
 int lem_socket(int domain, int type, int protocol)
 {
     if (vppcom_worker_index() < 0) return fail(EPERM);
@@ -129,27 +138,27 @@ int lem_getsockopt(int fd, int level, int name, void *value, socklen_t *len)
     if (!value || !len) return fail(EFAULT);
     if (level == SOL_SOCKET && name == SO_LINGER) {
         if (*len < sizeof(struct linger)) return fail(EINVAL);
-        int abort_on_close = integer(fd, VPPCOM_ATTR_GET_ABORT_ON_CLOSE);
-        if (abort_on_close < 0) return -1;
-        struct linger linger = {.l_onoff = abort_on_close, .l_linger = 0};
+        if (tcp_socket(fd)) return -1;
+        struct linger linger = {0};
         memcpy(value, &linger, sizeof(linger));
         *len = sizeof(linger);
         return 0;
     }
-    int protocol = integer(fd, VPPCOM_ATTR_GET_PROTOCOL);
-    if (protocol < 0) return -1;
     int result;
-    if (level == IPPROTO_TCP && name == TCP_NODELAY && protocol == VPPCOM_PROTO_TCP)
-        result = 1; /* Native TCP sends sub-MSS data; Nagle is not implemented. */
-    else if (level == SOL_SOCKET && name == SO_REUSEPORT) {
-        /* This real TCP-only getter also rejects epoll pseudo-sessions. */
-        if (integer(fd, VPPCOM_ATTR_GET_ABORT_ON_CLOSE) < 0) return -1;
+    if (level == SOL_SOCKET && name == SO_REUSEPORT) {
+        if (tcp_socket(fd)) return -1;
         result = 1;
-    } else if (level == SOL_SOCKET && name == SO_TYPE) result = SOCK_STREAM;
-    else if (level == SOL_SOCKET && name == SO_ACCEPTCONN) {
-        result = integer(fd, VPPCOM_ATTR_GET_LISTEN);
-        if (result < 0) return -1;
-    } else return fail(ENOPROTOOPT);
+    } else {
+        int protocol = integer(fd, VPPCOM_ATTR_GET_PROTOCOL);
+        if (protocol < 0) return -1;
+        if (level == IPPROTO_TCP && name == TCP_NODELAY && protocol == VPPCOM_PROTO_TCP)
+            result = 1; /* Native TCP sends sub-MSS data; Nagle is not implemented. */
+        else if (level == SOL_SOCKET && name == SO_TYPE) result = SOCK_STREAM;
+        else if (level == SOL_SOCKET && name == SO_ACCEPTCONN) {
+            result = integer(fd, VPPCOM_ATTR_GET_LISTEN);
+            if (result < 0) return -1;
+        } else return fail(ENOPROTOOPT);
+    }
     socklen_t size = sizeof(result);
     memcpy(value, &result, *len < size ? *len : size);
     *len = size;
@@ -162,7 +171,7 @@ int lem_setsockopt(int fd, int level, int name, const void *value, socklen_t len
         int enabled;
         if (len < sizeof(enabled)) return fail(EINVAL);
         /* Validate a native TCP socket, including excluding epoll sessions. */
-        if (integer(fd, VPPCOM_ATTR_GET_ABORT_ON_CLOSE) < 0) return -1;
+        if (tcp_socket(fd)) return -1;
         memcpy(&enabled, value, sizeof(enabled));
         /* Listener sharing is intrinsic between workers of the same VPP
          * application, not Linux independent-process SO_REUSEPORT semantics. */
@@ -172,10 +181,8 @@ int lem_setsockopt(int fd, int level, int name, const void *value, socklen_t len
         if (len < sizeof(struct linger)) return fail(EINVAL);
         struct linger linger;
         memcpy(&linger, value, sizeof(linger));
-        if (linger.l_onoff && linger.l_linger) return fail(EOPNOTSUPP);
-        int abort_on_close = !!linger.l_onoff;
-        uint32_t size = sizeof(abort_on_close);
-        return attr(fd, VPPCOM_ATTR_SET_ABORT_ON_CLOSE, &abort_on_close, &size);
+        if (linger.l_onoff) return fail(EOPNOTSUPP);
+        return tcp_socket(fd);
     }
     int protocol = integer(fd, VPPCOM_ATTR_GET_PROTOCOL);
     if (protocol < 0) return -1;

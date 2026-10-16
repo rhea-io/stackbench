@@ -30,7 +30,6 @@ struct handle {
     context *owner;
     sockaddr_in local{.sin_family = AF_INET};
     bool bound = false, reuseport = false, eof = false, closing = false;
-    bool abort_on_close = false;
     bool reading = false, writing = false, accepting = false;
     int error = 0;
     ss::connected_socket connection;
@@ -83,7 +82,7 @@ handle *lookup(int fd)
 {
     auto w = current();
     if (!w) { fail(EPERM); return nullptr; }
-    if (fd < 0 || size_t(fd) >= w->sockets.size() || !w->sockets[fd]) {
+    if (fd < 0 || size_t(fd) >= w->sockets.size() || !w->sockets[fd] || w->sockets[fd]->closing) {
         fail(EBADF); return nullptr;
     }
     return w->sockets[fd].get();
@@ -97,9 +96,9 @@ handle *connection(int fd)
 int attach(std::unique_ptr<handle> h)
 {
     auto w = h->owner;
-    for (size_t i = 0; i < w->sockets.size(); ++i)
-        if (!w->sockets[i]) { w->sockets[i] = std::move(h); return int(i); }
-    if (w->sockets.size() >= INT_MAX) return fail(EMFILE);
+    // ponytail: retain closed slots until process exit; bounded workloads only.
+    // Reclamation needs a separate native lifetime contract before slot reuse.
+    if (w->sockets.size() >= 65536) return fail(EMFILE);
     w->sockets.push_back(std::move(h));
     return int(w->sockets.size() - 1);
 }
@@ -177,13 +176,12 @@ extern "C" int lem_seastar_thread_fini(void)
     while (!w->bases.empty()) lem_backend_dealloc(w->bases.back()->base);
     int error = 0;
     for (size_t i = 0; i < w->sockets.size(); ++i) {
-        if (!w->sockets[i]) continue;
-        // Finalization must not wait for peer window/ACK progress.
-        w->sockets[i]->abort_on_close = true;
+        if (!w->sockets[i] || w->sockets[i]->closing) continue;
         if (lem_close(int(i)) && !error) error = lem_errno();
     }
+    // Callbacks capture handle::owner, not executor worker-local storage.
+    // Detach that storage but retain the context and sockets until process exit.
     *context_slot() = nullptr;
-    delete w;
     return -error;
 }
 extern "C" int lem_errno(void) { auto w = current(); return w ? w->error : errno; }
@@ -219,7 +217,7 @@ extern "C" int lem_bind(int fd, const sockaddr *addr, socklen_t len) try
         if (!configured) return fail(EADDRNOTAVAIL);
     }
     for (auto &other : h->owner->sockets)
-        if (other && other.get() != h && other->bound && other->local.sin_port == a.sin_port)
+        if (other && !other->closing && other.get() != h && other->bound && other->local.sin_port == a.sin_port)
             return fail(EADDRINUSE);
     h->local = a;
     h->bound = true;
@@ -258,7 +256,6 @@ extern "C" int lem_accept(int fd, sockaddr *addr, socklen_t *len)
         if (accepted_fd < 0) return -1;
         try {
             p->connection = std::move(h->accepted->connection);
-            p->abort_on_close = h->abort_on_close;
             p->input.emplace(p->connection.input());
             // The native sink takes ownership synchronously, before write returns.
             p->output.emplace(p->connection.output().detach());
@@ -269,7 +266,6 @@ extern "C" int lem_accept(int fd, sockaddr *addr, socklen_t *len)
         } catch (...) {
             int error = exception_error();
             h->accepted.reset();
-            p->abort_on_close = true;
             lem_close(accepted_fd);
             accept_start(h);
             return fail(error);
@@ -287,25 +283,20 @@ extern "C" int lem_close(int fd)
     auto finish = [&error](auto fn) {
         try { fn(); } catch (...) { if (!error) error = exception_error(); }
     };
-    if (h->listener) finish([h] { h->listener.abort_accept(); });
+    if (h->listener) finish([h] {
+        h->listener.abort_accept();
+        // The native queue continuation borrows the listener until accept completes.
+        h->accept_task.get();
+        h->listener = {};
+    });
     if (h->connection) {
-        if (h->abort_on_close) finish([h] { h->connection.abort(); });
-        else {
-            finish([h] { h->connection.shutdown_input(); });
-            finish([h] { h->connection.shutdown_output(); });
-        }
+        finish([h] { h->connection.shutdown_input(); });
+        finish([h] { h->connection.shutdown_output(); });
     }
-    // Native close cancels capacity waiters while retaining accepted TX for
-    // ACK/FIN. Join local completion, not the peer's receive-window progress.
-    // Join every task even if another operation failed, before freeing captures.
-    finish([h] { h->accept_task.get(); });
-    // A previously completed accept may publish its result during the join.
-    if (h->accepted) finish([h] { h->accepted->connection.abort(); });
-    finish([h] { h->read_task.get(); });
-    finish([h] { h->write_task.get(); });
-    if (h->output) finish([h] { h->output->close().get(); });
-    if (h->input) finish([h] { h->input->close().get(); });
-    h->owner->sockets[fd].reset();
+    // lookup rejects a second close. Never close streams too: upstream close
+    // can replace the ACK promise on repeated FIN initiation. Retain futures,
+    // accepted results and all callback targets; no peer-dependent joins.
+    // The process must end before reactor teardown.
     return error ? fail(error) : 0;
 }
 extern "C" int lem_getsockname(int fd, sockaddr *addr, socklen_t *len)
@@ -341,7 +332,7 @@ extern "C" int lem_getsockopt(int fd, int level, int option, void *value, sockle
     if (!value || !len) return fail(EFAULT);
     if (level == SOL_SOCKET && option == SO_LINGER) {
         if (*len < sizeof(linger)) return fail(EINVAL);
-        linger v{.l_onoff = h->abort_on_close, .l_linger = 0};
+        linger v{.l_onoff = 0, .l_linger = 0};
         memcpy(value, &v, sizeof(v)); *len = sizeof(v); return 0;
     }
     if (*len < sizeof(int)) return fail(EINVAL);
@@ -369,8 +360,7 @@ extern "C" int lem_setsockopt(int fd, int level, int option, const void *value, 
         if (len != sizeof(linger)) return fail(EINVAL);
         linger v;
         memcpy(&v, value, sizeof(v));
-        if (v.l_onoff && v.l_linger != 0) return fail(EOPNOTSUPP);
-        h->abort_on_close = !!v.l_onoff;
+        if (v.l_onoff) return fail(EOPNOTSUPP);
         return 0;
     }
     if (!(level == SOL_SOCKET && (option == SO_REUSEPORT || option == SO_RCVLOWAT)) &&

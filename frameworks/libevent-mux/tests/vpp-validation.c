@@ -37,7 +37,9 @@ static void preattachment(void)
     ERROR(lem_getsockopt(0, SOL_SOCKET, SO_LINGER, &linger, NULL), EFAULT);
     ERROR(lem_setsockopt(0, SOL_SOCKET, SO_LINGER, &linger, len), EINVAL);
     ERROR(lem_setsockopt(0, SOL_SOCKET, SO_LINGER, NULL, sizeof(linger)), EFAULT);
-    linger = (struct linger){1, 1};
+    linger = (struct linger){1, 0};
+    ERROR(lem_setsockopt(0, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)), EOPNOTSUPP);
+    linger.l_linger = 1;
     ERROR(lem_setsockopt(0, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)), EOPNOTSUPP);
     linger = (struct linger){0, 0};
     len = sizeof(linger);
@@ -96,19 +98,17 @@ static void options(void)
     assert(epfd >= 0);
     ERROR(lem_setsockopt(epfd, SOL_SOCKET, SO_REUSEPORT, &enabled, len), ENOTSUP);
     ERROR(lem_getsockopt(epfd, SOL_SOCKET, SO_REUSEPORT, &got, &len), ENOTSUP);
+    /* Epoll close frees synchronously. Check before another allocation can
+     * reuse this slot; ordinary unconnected TCP close need not reclaim it. */
     assert(lem_close(epfd) == 0);
+    ERROR(lem_setsockopt(epfd, SOL_SOCKET, SO_REUSEPORT, &enabled, len), -VPPCOM_EBADFD);
+    ERROR(lem_getsockopt(epfd, SOL_SOCKET, SO_REUSEPORT, &got, &len), -VPPCOM_EBADFD);
     int udp = vppcom_session_create(VPPCOM_PROTO_UDP, 1);
     assert(udp >= 0);
     ERROR(lem_setsockopt(udp, SOL_SOCKET, SO_REUSEPORT, &enabled, len), ENOTSUP);
     ERROR(lem_getsockopt(udp, SOL_SOCKET, SO_REUSEPORT, &got, &len), ENOTSUP);
     assert(lem_close(udp) == 0);
-    /* Ordinary VCL close retains an unconnected CLOSED session. Use the
-     * native abort path to reclaim it before testing an actually freed slot. */
-    struct linger abortive = {.l_onoff = 1, .l_linger = 0};
-    assert(lem_setsockopt(fd, SOL_SOCKET, SO_LINGER, &abortive, sizeof(abortive)) == 0);
     assert(lem_close(fd) == 0);
-    ERROR(lem_setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &enabled, len), -VPPCOM_EBADFD);
-    ERROR(lem_getsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &got, &len), -VPPCOM_EBADFD);
     puts("real VCL SO_REUSEPORT option checks passed");
 }
 
@@ -135,10 +135,11 @@ static int live(int argc, char **argv)
     assert(listener >= 0);
     struct linger linger = {.l_onoff = 1};
     socklen_t len = sizeof(linger);
-    assert(lem_setsockopt(listener, SOL_SOCKET, SO_LINGER, &linger, len) == 0);
+    ERROR(lem_setsockopt(listener, SOL_SOCKET, SO_LINGER, &linger, len), EOPNOTSUPP);
     linger.l_onoff = 0;
+    assert(lem_setsockopt(listener, SOL_SOCKET, SO_LINGER, &linger, len) == 0);
     assert(lem_getsockopt(listener, SOL_SOCKET, SO_LINGER, &linger, &len) == 0);
-    assert(len == sizeof(linger) && linger.l_onoff == 1 && linger.l_linger == 0);
+    assert(len == sizeof(linger) && linger.l_onoff == 0 && linger.l_linger == 0);
     struct linger timed = {1, 1};
     ERROR(lem_setsockopt(listener, SOL_SOCKET, SO_LINGER, &timed, sizeof(timed)), EOPNOTSUPP);
 
@@ -147,15 +148,16 @@ static int live(int argc, char **argv)
     ERROR(lem_setsockopt(epfd, SOL_SOCKET, SO_LINGER, &linger, len), ENOTSUP);
     ERROR(lem_getsockopt(epfd, SOL_SOCKET, SO_LINGER, &linger, &len), ENOTSUP);
     assert(lem_close(epfd) == 0);
+    /* No intervening allocation: this native epoll slot is actually free. */
+    ERROR(lem_getsockopt(epfd, SOL_SOCKET, SO_LINGER, &linger, &len), -VPPCOM_EBADFD);
+    ERROR(lem_setsockopt(epfd, SOL_SOCKET, SO_LINGER, &linger, len), -VPPCOM_EBADFD);
+    struct msghdr msg = {0};
+    ERROR(lem_sendmsg(epfd, &msg, 0), -VPPCOM_EBADFD);
     int udp = vppcom_session_create(VPPCOM_PROTO_UDP, 1);
     assert(udp >= 0);
     ERROR(lem_setsockopt(udp, SOL_SOCKET, SO_LINGER, &linger, len), ENOTSUP);
     ERROR(lem_getsockopt(udp, SOL_SOCKET, SO_LINGER, &linger, &len), ENOTSUP);
     assert(lem_close(udp) == 0);
-    ERROR(lem_getsockopt(udp, SOL_SOCKET, SO_LINGER, &linger, &len), -VPPCOM_EBADFD);
-    ERROR(lem_setsockopt(udp, SOL_SOCKET, SO_LINGER, &linger, len), -VPPCOM_EBADFD);
-    struct msghdr msg = {0};
-    ERROR(lem_sendmsg(udp, &msg, 0), -VPPCOM_EBADFD);
     assert(lem_sendmsg(listener, &msg, 0) == 0);
     struct iovec empty[2] = {{0}, {0}};
     msg.msg_iov = empty; msg.msg_iovlen = 2;
@@ -172,7 +174,7 @@ static int live(int argc, char **argv)
     assert(fd >= 0);
     linger.l_onoff = 0;
     assert(lem_getsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, &len) == 0);
-    assert(linger.l_onoff == 1 && linger.l_linger == 0); /* Native inheritance. */
+    assert(linger.l_onoff == 0 && linger.l_linger == 0);
     linger = (struct linger){0, 42}; /* Disabled linger ignores the timeout. */
     assert(lem_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)) == 0);
     assert(lem_getsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, &len) == 0);

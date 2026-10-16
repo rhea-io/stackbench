@@ -232,6 +232,15 @@ int mux_fcntl(int fd, int cmd, ...)
     if (value & ~(O_NONBLOCK | O_ACCMODE)) return fail(EOPNOTSUPP);
     return attr(fd, VPPCOM_ATTR_SET_FLAGS, &value, sizeof(value));
 }
+static int tcp_socket(int fd)
+{
+    int protocol;
+    if (attr(fd, VPPCOM_ATTR_GET_PROTOCOL, &protocol, sizeof(protocol))) return -1;
+    /* Epoll pseudo-sessions also report TCP. Connection errors are not bad fds. */
+    if (protocol != VPPCOM_PROTO_TCP || vppcom_session_get_error(fd) == VPPCOM_EBADFD)
+        return fail(EOPNOTSUPP);
+    return 0;
+}
 int mux_setsockopt(int fd, int level, int opt, const void *value, socklen_t len)
 {
     if (!value) return fail(EFAULT);
@@ -239,10 +248,8 @@ int mux_setsockopt(int fd, int level, int opt, const void *value, socklen_t len)
         if (len < sizeof(struct linger)) return fail(EINVAL);
         struct linger linger;
         memcpy(&linger, value, sizeof(linger));
-        if (linger.l_onoff && linger.l_linger) return fail(EOPNOTSUPP);
-        int abort_on_close = !!linger.l_onoff;
-        return attr(fd, VPPCOM_ATTR_SET_ABORT_ON_CLOSE, &abort_on_close,
-                    sizeof(abort_on_close));
+        if (linger.l_onoff) return fail(EOPNOTSUPP);
+        return tcp_socket(fd);
     }
     if (len < sizeof(int)) return fail(EINVAL);
     int v; memcpy(&v, value, sizeof(v));
@@ -267,10 +274,8 @@ int mux_getsockopt(int fd, int level, int opt, void *value, socklen_t *len)
     if (!value || !len) return fail(EFAULT);
     if (level == SOL_SOCKET && opt == SO_LINGER) {
         if (*len < sizeof(struct linger)) return fail(EINVAL);
-        int abort_on_close;
-        if (attr(fd, VPPCOM_ATTR_GET_ABORT_ON_CLOSE, &abort_on_close,
-                 sizeof(abort_on_close))) return -1;
-        struct linger linger = {.l_onoff = abort_on_close, .l_linger = 0};
+        if (tcp_socket(fd)) return -1;
+        struct linger linger = {0};
         memcpy(value, &linger, sizeof(linger));
         *len = sizeof(linger);
         return 0;

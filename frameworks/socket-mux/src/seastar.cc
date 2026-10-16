@@ -28,7 +28,6 @@ struct handle {
     bool epoll = false, bound = false, reuseport = false;
     bool connecting = false, reading = false, accepting = false, writing = false;
     bool eof = false, read_shutdown = false, write_shutdown = false, closing = false;
-    bool abort_on_close = false;
     int error = 0, socket_error = 0, cursor = -1;
     ss::socket_address local = ss::make_ipv4_address(0, 0);
     std::optional<ss::socket> dial;
@@ -75,7 +74,7 @@ owner& current() {
 }
 handle& lookup(int fd) {
     auto& w = current();
-    if (fd < 0 || size_t(fd) >= w.slots.size() || !w.slots[fd]) reject(EBADF);
+    if (fd < 0 || size_t(fd) >= w.slots.size() || !w.slots[fd] || w.slots[fd]->closing) reject(EBADF);
     return *w.slots[fd];
 }
 handle& socket_handle(int fd) {
@@ -90,15 +89,13 @@ handle& connection(int fd) {
 }
 int allocate(bool epoll) {
     auto& w = current();
+    // ponytail: retain closed slots until process exit; bounded workloads only.
+    // Reclamation needs a separate native lifetime contract before slot reuse.
+    if (w.slots.size() >= 65536) reject(EMFILE);
     auto h = std::make_unique<handle>(w);
     h->epoll = epoll;
-    // ponytail: O(n) cold-path slot allocation; add a free list if churn matters.
-    size_t fd = 0;
-    while (fd < w.slots.size() && w.slots[fd]) ++fd;
-    if (fd == INT_MAX) reject(EMFILE);
-    if (fd == w.slots.size()) w.slots.emplace_back();
-    w.slots[fd] = std::move(h);
-    return int(fd);
+    w.slots.push_back(std::move(h));
+    return int(w.slots.size() - 1);
 }
 void failed(handle& h, int error) noexcept {
     h.error = h.socket_error = error;
@@ -140,38 +137,29 @@ void drain(std::optional<ss::future<>>& f) {
 int close_handle(handle& h) {
     h.closing = true;
     int error = 0;
-    auto abort = [&error](ss::connected_socket& c) {
-        try { c.abort(); }
-        catch (...) {
-            // Native cancellation precedes best-effort RST allocation. Join
-            // the canceled operations even if emitting that RST failed.
-            if (!error) error = exception_error();
-        }
+    auto finish = [&error](auto fn) {
+        try { fn(); } catch (...) { if (!error) error = exception_error(); }
     };
-    if (h.listener) h.listener->abort_accept();
-    if (h.connecting) h.dial->shutdown();
+    if (h.listener) finish([&h] {
+        h.listener->abort_accept();
+        // The native queue continuation borrows the listener until accept completes.
+        drain(h.accept_done);
+        h.listener.reset();
+    });
     if (h.connection) {
-        if (h.abort_on_close) abort(*h.connection);
-        else {
-            h.connection->shutdown_input();
-            h.connection->shutdown_output();
+        if (!h.read_shutdown) {
+            h.read_shutdown = true;
+            finish([&h] { h.connection->shutdown_input(); });
+        }
+        if (!h.write_shutdown) {
+            // Upstream close can replace the ACK promise on a second call.
+            h.write_shutdown = true;
+            finish([&h] { h.connection->shutdown_output(); });
         }
     }
-    drain(h.connect_done);
-    drain(h.accept_done);
-    drain(h.read_done);
-    // Native close cancels the capacity waiter locally while retaining accepted
-    // TX data for ACK/FIN; joining does not wait for the peer's receive window.
-    drain(h.write_done);
-    // Dropping the final native connection starts its idempotent graceful FIN.
-    // The TCP engine retains admitted bytes independently of these wrappers.
-    if (h.accepted) abort(h.accepted->connection);
-    h.accepted.reset();
-    h.source.reset();
-    h.sink.reset();
-    h.connection.reset();
-    h.dial.reset();
-    h.listener.reset();
+    // No peer-dependent joins, dial cancellation, or stream destruction: callbacks and
+    // accepted TX may still borrow these objects. Pending accept/connect results
+    // stay in this closed slot too. The process must end before reactor teardown.
     return error;
 }
 ss::socket_address address_in(const sockaddr* addr, socklen_t len) {
@@ -305,18 +293,11 @@ int mux_seastar_worker_fini(void) try {
     auto& w = *p;
     int error = 0;
     for (size_t fd = 0; fd < w.slots.size(); ++fd) {
-        if (!w.slots[fd]) continue;
-        // Returning a worker is a shutdown boundary, not an orphaned graceful
-        // drain. Cancel all still-owned connections before reactor teardown.
-        w.slots[fd]->abort_on_close = true;
-        if (mux_close(int(fd))) {
-            if (!error) error = mux_errno();
-            // A failure before cancellation leaves a live handle for retry.
-            // Never destroy its callback targets merely to finish teardown.
-            if (w.slots[fd]) return fail(error);
-        }
+        if (!w.slots[fd] || w.slots[fd]->closing) continue;
+        if (mux_close(int(fd)) && !error) error = mux_errno();
     }
-    delete &w;
+    // Callbacks capture handle::worker, not executor worker-local storage.
+    // Detach that storage but retain the owner and its slots until process exit.
     owner_slot() = nullptr;
     return error ? fail(error) : 0;
 } API_CATCH
@@ -342,10 +323,10 @@ int mux_socket(int domain, int type, int protocol) try {
 } API_CATCH
 int mux_close(int fd) try {
     auto& h = lookup(fd);
-    int error = close_handle(h);
     auto& w = current();
     for (auto& e : w.slots) if (e && e->epoll) e->registrations.erase(fd);
-    w.slots[fd].reset();
+    h.registrations.clear();
+    int error = close_handle(h);
     return error ? fail(error) : 0;
 } API_CATCH
 int mux_bind(int fd, const sockaddr* addr, socklen_t len) try {
@@ -363,7 +344,7 @@ int mux_bind(int fd, const sockaddr* addr, socklen_t len) try {
         if (!local) reject(EADDRNOTAVAIL);
     }
     for (const auto& p : current().slots)
-        if (p && p->bound && p->local.port() == a.port()) reject(EADDRINUSE);
+        if (p && !p->closing && p->bound && p->local.port() == a.port()) reject(EADDRINUSE);
     h.local = a;
     h.bound = true;
     return 0;
@@ -392,8 +373,8 @@ int mux_connect(int fd, const sockaddr* addr, socklen_t len) try {
         h.connecting = false;
         try {
             auto c = f.get();
-            if (!h.closing) connected(h, std::move(c));
-            else c.abort();
+            if (h.closing) h.connection.emplace(std::move(c));
+            else connected(h, std::move(c));
         } catch (...) { if (!h.closing) failed(h, exception_error()); }
         h.worker.changed.signal();
     });
@@ -411,7 +392,6 @@ int mux_accept(int fd, sockaddr* addr, socklen_t* len) try {
     int child = allocate(false);
     try {
         auto& c = lookup(child);
-        c.abort_on_close = h.abort_on_close;
         connected(c, std::move(h.accepted->connection));
         if (addr) address_out(h.accepted->remote_address, addr, len);
         h.accepted.reset();
@@ -428,8 +408,8 @@ int mux_shutdown(int fd, int how) try {
     auto& h = connection(fd);
     if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) reject(EINVAL);
     if (how != SHUT_RD && !h.write_shutdown) {
-        // Native close_write is idempotent and arranges FIN after queued data.
-        // An outstanding put still owns its future until completion or abort.
+        // Issue FIN only once, including a later mux_close. Retain the put
+        // future: upstream close does not cancel its capacity waiter.
         h.write_shutdown = true;
         h.connection->shutdown_output();
     }
@@ -470,7 +450,7 @@ int mux_getsockopt(int fd, int level, int option, void* value, socklen_t* len) t
     if (!value || !len) reject(EFAULT);
     if (level == SOL_SOCKET && option == SO_LINGER) {
         if (*len < sizeof(linger)) reject(EINVAL);
-        linger v{h.abort_on_close, 0};
+        linger v{0, 0};
         std::memcpy(value, &v, sizeof(v));
         *len = sizeof(v);
         return 0;
@@ -499,8 +479,7 @@ int mux_setsockopt(int fd, int level, int option, const void* value, socklen_t l
         if (len != sizeof(linger)) reject(EINVAL);
         linger v;
         std::memcpy(&v, value, sizeof(v));
-        if (v.l_onoff && v.l_linger != 0) reject(EOPNOTSUPP);
-        h.abort_on_close = bool(v.l_onoff);
+        if (v.l_onoff) reject(EOPNOTSUPP);
         return 0;
     }
     if (!(level == SOL_SOCKET && (option == SO_REUSEPORT || option == SO_RCVLOWAT)) &&
