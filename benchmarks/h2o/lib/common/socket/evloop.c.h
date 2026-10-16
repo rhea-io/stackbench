@@ -822,13 +822,16 @@ h2o_socket_t *h2o_socket_connect(h2o_loop_t *loop, struct sockaddr *addr, sockle
         return NULL;
     }
 
-    struct linger linger = {1, 0};
-    if (mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(struct linger)) < 0) {
-        fprintf(stderr, "fail to set SO_LINGER:%s\n", strerror(mux_errno()));
-        if (err != NULL)
-            *err = h2o_socket_get_error_string(mux_errno(), h2o_socket_error_conn_fail);
-        mux_close(fd);
-        return NULL;
+    /* Use native close where abortive linger needs an engine extension. */
+    if (mux_backend != MUX_BACKEND_DEMIKERNEL && mux_backend != MUX_BACKEND_SEASTAR && mux_backend != MUX_BACKEND_VPP) {
+        struct linger linger = {1, 0};
+        if (mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(struct linger)) < 0) {
+            fprintf(stderr, "fail to set SO_LINGER:%s\n", strerror(mux_errno()));
+            if (err != NULL)
+                *err = h2o_socket_get_error_string(mux_errno(), h2o_socket_error_conn_fail);
+            mux_close(fd);
+            return NULL;
+        }
     }
 
 #else
