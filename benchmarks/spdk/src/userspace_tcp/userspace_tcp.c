@@ -561,8 +561,9 @@ static int utcp_fd_create(struct addrinfo *res, struct spdk_sock_opts *opts,
         return -1;
     }
 
-    /* Catnip v1.5 has no abortive close; retain its native close policy. */
-    if (mux_backend != MUX_BACKEND_DEMIKERNEL) {
+    /* Use native close where abortive linger needs an engine extension. */
+    if (mux_backend != MUX_BACKEND_DEMIKERNEL &&
+        mux_backend != MUX_BACKEND_SEASTAR && mux_backend != MUX_BACKEND_VPP) {
         struct linger linger = {
             .l_onoff = 1,
             .l_linger = 0,

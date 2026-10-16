@@ -139,7 +139,8 @@ int main(void) {
 '''
 
 spdk = r'''
-enum { MUX_BACKEND_LINUX, MUX_BACKEND_DEMIKERNEL, MUX_BACKEND_OTHER };
+enum { MUX_BACKEND_LINUX, MUX_BACKEND_DEMIKERNEL, MUX_BACKEND_SEASTAR,
+       MUX_BACKEND_VPP, MUX_BACKEND_FSTACK, MUX_BACKEND_GVISOR, MUX_BACKEND_OTHER };
 static int mux_backend;
 #define MAX_TMPBUF 1024
 #define PORTNUMLEN 32
@@ -195,7 +196,9 @@ static void check(int owners, bool connecting, bool collision, int reject) {
     struct spdk_sock *sock = connecting ? utcp_sock_connect("127.0.0.1", ntohs(addr.sin_port), &opts)
         : utcp_sock_listen("127.0.0.1", collision ? ntohs(addr.sin_port) : 0, &opts);
     bool required = owners != 1;
-    bool abortive = mux_backend != MUX_BACKEND_DEMIKERNEL;
+    bool abortive = mux_backend == MUX_BACKEND_LINUX ||
+                    mux_backend == MUX_BACKEND_FSTACK || mux_backend == MUX_BACKEND_GVISOR ||
+                    mux_backend == MUX_BACKEND_OTHER;
     bool option_failed = (required && reject == SO_REUSEPORT) || reject == TCP_NODELAY ||
                          (abortive && reject == SO_LINGER);
     assert(reuse_calls == required);
@@ -220,7 +223,7 @@ int main(void) {
         check(-1, false, false, SO_REUSEPORT); /* UINT_MAX/unknown is not single owner. */
         check(1, false, true, SO_REUSEPORT);
     }
-    puts("PASS SPDK unit: native Catnip close; other backends require abortive linger; owner/NODELAY/bind guards preserved");
+    puts("PASS SPDK unit: native Catnip/Seastar/VPP close; other backends require abortive linger; owner/NODELAY/bind guards preserved");
 }
 '''
 
