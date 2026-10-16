@@ -163,10 +163,7 @@ vcl_send_session_disconnect (vcl_worker_t * wrk, vcl_session_t * s)
 
   /* Send to thread that owns the session */
   mq = s->vpp_evt_q;
-  app_alloc_ctrl_evt_to_vpp (mq, app_evt,
-			     (s->flags & VCL_SESSION_F_ABORTING) ?
-			       SESSION_CTRL_EVT_APP_RESET :
-			       SESSION_CTRL_EVT_DISCONNECT);
+  app_alloc_ctrl_evt_to_vpp (mq, app_evt, SESSION_CTRL_EVT_DISCONNECT);
   mp = (session_disconnect_msg_t *) app_evt->evt->data;
   memset (mp, 0, sizeof (*mp));
   mp->client_index = wrk->api_client_handle;
@@ -374,8 +371,6 @@ vcl_session_accepted_handler (vcl_worker_t * wrk, session_accepted_msg_t * mp,
   session->transport.lcl_port = mp->lcl.port;
   session->transport.lcl_ip = mp->lcl.ip;
   session->session_type = listen_session->session_type;
-  if (vcl_session_has_attr (listen_session, VCL_SESS_ATTR_ABORT_ON_CLOSE))
-    vcl_session_set_attr (session, VCL_SESS_ATTR_ABORT_ON_CLOSE);
   session->is_dgram = vcl_proto_is_dgram (session->session_type);
   if (session->is_dgram)
     session->flags |= (listen_session->flags & VCL_SESSION_F_CONNECTED);
@@ -428,12 +423,6 @@ vcl_session_connected_handler (vcl_worker_t * wrk,
     {
       VDBG (0, "session %u: connect failed! %U", session_index,
 	    format_session_error, mp->retval);
-      /* A failed connect has no native session left to acknowledge close. */
-      if (session->flags & VCL_SESSION_F_ABORTING)
-	{
-	  vcl_session_free (wrk, session);
-	  return VCL_INVALID_SESSION_INDEX;
-	}
       session->session_state = VCL_STATE_DETACHED;
       session->vpp_handle = VCL_INVALID_SESSION_HANDLE;
       session->vpp_error = mp->retval;
@@ -453,17 +442,9 @@ vcl_session_connected_handler (vcl_worker_t * wrk,
     {
       VDBG (0, "session %u [0x%llx]: failed to attach fifos",
 	    session->session_index, session->vpp_handle);
-      session->session_state = (session->flags & VCL_SESSION_F_ABORTING) ?
-				 VCL_STATE_CLOSED :
-				 VCL_STATE_UPDATED;
-      if ((session->flags & VCL_SESSION_F_ABORTING) && !session->vpp_evt_q)
-	vcl_segment_attach_mq (vcl_vpp_worker_segment_handle (0),
-			       mp->vpp_event_queue_address, mp->mq_index,
-			       &session->vpp_evt_q);
+      session->session_state = VCL_STATE_UPDATED;
       vcl_send_session_disconnect (wrk, session);
-      return (session->flags & VCL_SESSION_F_ABORTING) ?
-	       VCL_INVALID_SESSION_INDEX :
-	       session_index;
+      return session_index;
     }
 
   if (mp->ct_rx_fifo)
@@ -474,13 +455,9 @@ vcl_session_connected_handler (vcl_worker_t * wrk,
 	{
 	  VDBG (0, "session %u [0x%llx]: failed to attach ct fifos",
 		session->session_index, session->vpp_handle);
-	  session->session_state = (session->flags & VCL_SESSION_F_ABORTING) ?
-				     VCL_STATE_CLOSED :
-				     VCL_STATE_UPDATED;
+	  session->session_state = VCL_STATE_UPDATED;
 	  vcl_send_session_disconnect (wrk, session);
-	  return (session->flags & VCL_SESSION_F_ABORTING) ?
-		   VCL_INVALID_SESSION_INDEX :
-		   session_index;
+	  return session_index;
 	}
     }
 
@@ -490,13 +467,8 @@ vcl_session_connected_handler (vcl_worker_t * wrk,
   session->transport.lcl_port = mp->lcl.port;
 
   /* Application closed session before connect reply */
-  if (session->flags & VCL_SESSION_F_ABORTING)
-    {
-      vcl_send_session_disconnect (wrk, session);
-      return VCL_INVALID_SESSION_INDEX;
-    }
-  if (vcl_session_has_attr (session, VCL_SESS_ATTR_NONBLOCK) &&
-      session->session_state == VCL_STATE_CLOSED)
+  if (vcl_session_has_attr (session, VCL_SESS_ATTR_NONBLOCK)
+      && session->session_state == VCL_STATE_CLOSED)
     vcl_send_session_disconnect (wrk, session);
   else
     session->session_state = VCL_STATE_READY;
@@ -797,25 +769,11 @@ vppcom_session_shutdown (uint32_t session_handle, int how)
   return VPPCOM_OK;
 }
 
-static void
-vcl_session_untrack_accepted (vcl_worker_t *wrk, vcl_session_t *session)
-{
-  vcl_session_t *listener;
-
-  if (session->listener_index == VCL_INVALID_SESSION_INDEX ||
-      (session->flags & VCL_SESSION_F_ACCEPTED_CLOSED))
-    return;
-  listener = vcl_session_get (wrk, session->listener_index);
-  if (listener)
-    listener->n_accepted_sessions--;
-  session->flags |= VCL_SESSION_F_ACCEPTED_CLOSED;
-}
-
 static int
 vppcom_session_disconnect (u32 session_handle)
 {
   vcl_worker_t *wrk = vcl_worker_get_current ();
-  vcl_session_t *session;
+  vcl_session_t *session, *listen_session;
   vcl_session_state_t state;
   u64 vpp_handle;
 
@@ -835,8 +793,7 @@ vppcom_session_disconnect (u32 session_handle)
       return VPPCOM_EBADFD;
     }
 
-  if (state == VCL_STATE_VPP_CLOSING &&
-      !(session->flags & VCL_SESSION_F_ABORTING))
+  if (state == VCL_STATE_VPP_CLOSING)
     {
       vcl_send_session_disconnected_reply (wrk, session, 0);
       VDBG (1, "session %u [0x%llx]: sending disconnect REPLY...",
@@ -854,7 +811,12 @@ vppcom_session_disconnect (u32 session_handle)
       vcl_send_session_disconnect (wrk, session);
     }
 
-  vcl_session_untrack_accepted (wrk, session);
+  if (session->listener_index != VCL_INVALID_SESSION_INDEX)
+    {
+      listen_session = vcl_session_get (wrk, session->listener_index);
+      if (listen_session)
+	listen_session->n_accepted_sessions--;
+    }
 
   return VPPCOM_OK;
 }
@@ -1689,25 +1651,9 @@ vcl_session_cleanup (vcl_worker_t * wrk, vcl_session_t * s,
 
   if (!do_disconnect)
     {
-      VDBG (1, "session %u [0x%llx] disconnect skipped", s->session_index,
-	    s->vpp_handle);
+      VDBG (1, "session %u [0x%llx] disconnect skipped",
+	    s->session_index, s->vpp_handle);
       goto cleanup;
-    }
-
-  if (vcl_session_has_attr (s, VCL_SESS_ATTR_ABORT_ON_CLOSE) &&
-      s->session_state != VCL_STATE_LISTEN)
-    {
-      if (s->flags & VCL_SESSION_F_ABORTING)
-	return rv;
-      s->flags |= VCL_SESSION_F_ABORTING;
-      /* Reset/detached sessions skip disconnect, but still count as closed.
-       * A transport cleanup may already have accounted for this session. */
-      vcl_session_untrack_accepted (wrk, s);
-      /* Never connected: there is no native cleanup notification to wait for.
-       */
-      if (s->session_state == VCL_STATE_CLOSED &&
-	  !(s->flags & VCL_SESSION_F_CONNECTED))
-	goto free_session;
     }
 
   if (s->session_state == VCL_STATE_LISTEN)
@@ -4252,30 +4198,6 @@ vppcom_session_attr (uint32_t session_handle, uint32_t op,
 	}
       else
 	rv = VPPCOM_EINVAL;
-      break;
-
-    case VPPCOM_ATTR_GET_ABORT_ON_CLOSE:
-    case VPPCOM_ATTR_SET_ABORT_ON_CLOSE:
-      if (!buffer || !buflen || *buflen < sizeof (int))
-	return VPPCOM_EINVAL;
-      if (session->session_type != VPPCOM_PROTO_TCP ||
-	  (session->flags & VCL_SESSION_F_IS_VEP))
-	return VPPCOM_ENOTSUP;
-      if (op == VPPCOM_ATTR_GET_ABORT_ON_CLOSE)
-	{
-	  *(int *) buffer =
-	    vcl_session_has_attr (session, VCL_SESS_ATTR_ABORT_ON_CLOSE);
-	  *buflen = sizeof (int);
-	}
-      else
-	{
-	  if (*(int *) buffer != 0 && *(int *) buffer != 1)
-	    return VPPCOM_EINVAL;
-	  if (*(int *) buffer)
-	    vcl_session_set_attr (session, VCL_SESS_ATTR_ABORT_ON_CLOSE);
-	  else
-	    vcl_session_clear_attr (session, VCL_SESS_ATTR_ABORT_ON_CLOSE);
-	}
       break;
 
     case VPPCOM_ATTR_GET_KEEPALIVE:

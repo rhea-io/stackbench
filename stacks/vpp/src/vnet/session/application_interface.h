@@ -296,10 +296,8 @@ session_error_t vnet_connect (vnet_connect_args_t *a);
 session_error_t vnet_unlisten (vnet_unlisten_args_t *a);
 session_error_t vnet_shutdown_session (vnet_shutdown_args_t *a);
 session_error_t vnet_disconnect_session (vnet_disconnect_args_t *a);
-/* Caller must own the session thread or hold the worker barrier. */
-session_error_t vnet_reset_session (vnet_disconnect_args_t *a);
 
-int vnet_app_add_cert_key_pair (vnet_app_add_cert_key_pair_args_t *a);
+int vnet_app_add_cert_key_pair (vnet_app_add_cert_key_pair_args_t * a);
 int vnet_app_del_cert_key_pair (u32 index);
 /** Ask for app cb on pair deletion */
 int vnet_app_add_cert_key_interest (u32 index, u32 app_index);
@@ -476,9 +474,6 @@ typedef struct session_disconnect_msg_
   u32 context;
   session_handle_t handle;
 } __clib_packed session_disconnect_msg_t;
-
-/* App-requested abort; distinct from transport RESET and its reply. */
-typedef session_disconnect_msg_t session_app_reset_msg_t;
 
 typedef struct session_disconnected_msg_
 {

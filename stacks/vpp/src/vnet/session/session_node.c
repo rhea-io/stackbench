@@ -381,27 +381,6 @@ session_mq_disconnect_handler (void *data)
 }
 
 static void
-session_mq_app_reset_handler (session_worker_t *wrk, session_evt_elt_t *elt)
-{
-  session_app_reset_msg_t *mp = session_evt_ctrl_data (wrk, elt);
-  vnet_disconnect_args_t a;
-  application_t *app;
-
-  /* As with accept replies, main-thread sessions may be polled by a worker.
-   * Do not mutate another thread's session or FIFO without the barrier. */
-  if (session_thread_from_handle (mp->handle) != vlib_get_thread_index ())
-    {
-      app_check_thread_and_barrier (wrk, elt);
-    }
-
-  if (!(app = application_lookup (mp->client_index)))
-    return;
-  a.app_index = app->app_index;
-  a.handle = mp->handle;
-  vnet_reset_session (&a);
-}
-
-static void
 app_mq_detach_handler (session_worker_t *wrk, session_evt_elt_t *elt)
 {
   vnet_app_detach_args_t _a, *a = &_a;
@@ -831,9 +810,6 @@ session_wrk_handle_evts_main_rpc (void *args)
 	  break;
 	case SESSION_CTRL_EVT_ACCEPTED_REPLY:
 	  session_mq_accepted_reply_handler (fwrk, elt);
-	  break;
-	case SESSION_CTRL_EVT_APP_RESET:
-	  session_mq_app_reset_handler (fwrk, elt);
 	  break;
 	case SESSION_CTRL_EVT_CONNECT:
 	  session_mq_connect_handler (fwrk, elt);
@@ -1758,9 +1734,6 @@ session_event_dispatch_ctrl (session_worker_t * wrk, session_evt_elt_t * elt)
       break;
     case SESSION_CTRL_EVT_DISCONNECT:
       session_mq_disconnect_handler (session_evt_ctrl_data (wrk, elt));
-      break;
-    case SESSION_CTRL_EVT_APP_RESET:
-      session_mq_app_reset_handler (wrk, elt);
       break;
     case SESSION_CTRL_EVT_DISCONNECTED:
       session_mq_disconnected_handler (session_evt_ctrl_data (wrk, elt));

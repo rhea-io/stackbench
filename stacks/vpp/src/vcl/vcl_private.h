@@ -130,7 +130,6 @@ typedef enum
   VCL_SESS_ATTR_TCP_KEEPIDLE,  // SOL_TCP,TCP_KEEPIDLE
   VCL_SESS_ATTR_TCP_KEEPINTVL, // SOL_TCP,TCP_KEEPINTVL
   VCL_SESS_ATTR_IP_PKTINFO,    /* IPPROTO_IP, IP_PKTINFO */
-  VCL_SESS_ATTR_ABORT_ON_CLOSE,
   VCL_SESS_ATTR_MAX
 } vppcom_session_attr_t;
 
@@ -147,8 +146,6 @@ typedef enum vcl_session_flags_
   VCL_SESSION_F_PENDING_LISTEN = 1 << 8,
   VCL_SESSION_F_APP_CLOSING = 1 << 9,
   VCL_SESSION_F_LISTEN_NO_MQ = 1 << 10,
-  VCL_SESSION_F_ABORTING = 1 << 11,
-  VCL_SESSION_F_ACCEPTED_CLOSED = 1 << 12,
 } __clib_packed vcl_session_flags_t;
 
 typedef enum vcl_worker_wait_

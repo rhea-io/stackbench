@@ -389,7 +389,6 @@ typedef enum
   SESSION_CTRL_EVT_TRANSPORT_ATTR_REPLY,
   SESSION_CTRL_EVT_TRANSPORT_CLOSED,
   SESSION_CTRL_EVT_HALF_CLEANUP,
-  SESSION_CTRL_EVT_APP_RESET,
 } session_evt_type_t;
 
 #define foreach_session_ctrl_evt                                              \
@@ -405,7 +404,6 @@ typedef enum
   _ (CONNECTED, connected)                                                    \
   _ (SHUTDOWN, shutdown)                                                      \
   _ (DISCONNECT, disconnect)                                                  \
-  _ (APP_RESET, app_reset)                                                    \
   _ (DISCONNECTED, disconnected)                                              \
   _ (DISCONNECTED_REPLY, disconnected_reply)                                  \
   _ (RESET_REPLY, reset_reply)                                                \

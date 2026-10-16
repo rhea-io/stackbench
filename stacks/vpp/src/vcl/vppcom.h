@@ -187,10 +187,6 @@ typedef enum
   VPPCOM_ATTR_GET_ORIGINAL_DST,
   VPPCOM_ATTR_GET_NWRITEQ,
   VPPCOM_ATTR_GET_EXT_ENDPT,
-  /* TCP only, int 0/1. Accepted sessions inherit the listener setting.
-   * Abort on close has no timeout; listeners still close by unbinding. */
-  VPPCOM_ATTR_GET_ABORT_ON_CLOSE,
-  VPPCOM_ATTR_SET_ABORT_ON_CLOSE,
 } vppcom_attr_op_t;
 
 typedef struct _vcl_poll

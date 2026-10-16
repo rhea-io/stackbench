@@ -1500,8 +1500,8 @@ vnet_shutdown_session (vnet_shutdown_args_t *a)
   return 0;
 }
 
-static session_error_t
-vnet_close_session (vnet_disconnect_args_t *a, u8 reset)
+session_error_t
+vnet_disconnect_session (vnet_disconnect_args_t *a)
 {
   app_worker_t *app_wrk;
   session_t *s;
@@ -1510,46 +1510,19 @@ vnet_close_session (vnet_disconnect_args_t *a, u8 reset)
   if (!s)
     return SESSION_E_NOSESSION;
 
-  app_wrk = app_worker_get_if_valid (s->app_wrk_index);
-  if (!app_wrk || app_wrk->app_index != a->app_index)
+  app_wrk = app_worker_get (s->app_wrk_index);
+  if (app_wrk->app_index != a->app_index)
     return SESSION_E_OWNER;
 
   /* We're peeking into another's thread pool. Make sure */
   ASSERT (s->session_index == session_index_from_handle (a->handle));
 
-  if (reset)
-    {
-      ASSERT (vlib_thread_is_main_w_barrier () ||
-	      s->thread_index == vlib_get_thread_index ());
-      /* Listeners and half-opens have separate cleanup paths. VCL sends
-       * the accept reply before close on the same queue; connected sessions
-       * are READY before the connect notification is delivered. */
-      if (s->session_state < SESSION_STATE_READY ||
-	  (s->flags & SESSION_F_HALF_OPEN))
-	return SESSION_E_INVALID;
-      /* A duplicate abort must not restart an already acknowledged close.
-       * Reset first: close first would suppress reset at CLOSING. */
-      if (!(s->flags & SESSION_F_APP_CLOSED))
-	session_reset (s);
-    }
   session_close (s);
   return 0;
 }
 
-session_error_t
-vnet_disconnect_session (vnet_disconnect_args_t *a)
-{
-  return vnet_close_session (a, 0);
-}
-
-session_error_t
-vnet_reset_session (vnet_disconnect_args_t *a)
-{
-  return vnet_close_session (a, 1);
-}
-
 int
-application_change_listener_owner (session_t *s, app_worker_t *app_wrk)
+application_change_listener_owner (session_t * s, app_worker_t * app_wrk)
 {
   app_worker_t *old_wrk = app_worker_get (s->app_wrk_index);
   app_listener_t *app_listener;
