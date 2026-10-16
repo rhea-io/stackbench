@@ -1,0 +1,2561 @@
+{
+  "schema_version": 1,
+  "source": {
+    "module": "gvisor.dev/gvisor",
+    "version": "v0.0.0-20240305031246-d272e9e5524d",
+    "commit": "d272e9e5524ddd39132d71d4d1adee26d72426db",
+    "proxy": "https://repo.huaweicloud.com/repository/goproxy",
+    "archive_url": "https://repo.huaweicloud.com/repository/goproxy/gvisor.dev/gvisor/@v/v0.0.0-20240305031246-d272e9e5524d.zip",
+    "archive_sha256": "108383ae1bede0501a18868621444a7af413de569eae70565157525eaf5fbfe8",
+    "proxy_info": {
+      "Version": "v0.0.0-20240305031246-d272e9e5524d",
+      "Time": "2024-03-05T03:12:46Z",
+      "Origin": {
+        "VCS": "git",
+        "URL": "https://github.com/google/gvisor",
+        "Hash": "d272e9e5524ddd39132d71d4d1adee26d72426db"
+      }
+    }
+  },
+  "generation": {
+    "go_version": "go1.24.9",
+    "tool_build_commands": [
+      [
+        "build",
+        "-mod=readonly",
+        "-o",
+        "go_generics",
+        "./tools/go_generics"
+      ],
+      [
+        "build",
+        "-mod=readonly",
+        "-o",
+        "go_merge",
+        "./tools/go_generics/go_merge"
+      ]
+    ],
+    "commands": [
+      {
+        "tool": "go_merge",
+        "argv": [
+          "-o=pkg/ilist/generic_list_template.go",
+          "pkg/ilist/list.go"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/ilist/generic_list_template.go",
+          "-o=pkg/tcpip/sock_err_list.go",
+          "-p=tcpip",
+          "-prefix=sockError",
+          "-t=Element=*SockError",
+          "-t=Linker=*SockError"
+        ]
+      },
+      {
+        "tool": "go_merge",
+        "argv": [
+          "-o=pkg/refs/refs_template_template.go",
+          "pkg/refs/refs_template.go"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/refs/refs_template_template.go",
+          "-o=pkg/buffer/chunk_refs.go",
+          "-p=buffer",
+          "-prefix=chunk",
+          "-t=T=chunk"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/ilist/generic_list_template.go",
+          "-o=pkg/buffer/view_list.go",
+          "-p=buffer",
+          "-prefix=view",
+          "-t=Element=*View",
+          "-t=Linker=*View"
+        ]
+      },
+      {
+        "tool": "go_merge",
+        "argv": [
+          "-o=pkg/bits/bits_template_template.go",
+          "pkg/bits/bits_template.go"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/bits/bits_template_template.go",
+          "-o=pkg/bits/bits32.go",
+          "-p=bits",
+          "-suffix=32",
+          "-t=T=uint32"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/bits/bits_template_template.go",
+          "-o=pkg/bits/bits64.go",
+          "-p=bits",
+          "-suffix=64",
+          "-t=T=uint64"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/ilist/generic_list_template.go",
+          "-o=pkg/waiter/waiter_list.go",
+          "-p=waiter",
+          "-prefix=waiter",
+          "-t=Element=*Entry",
+          "-t=Linker=*Entry"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/ilist/generic_list_template.go",
+          "-o=pkg/ilist/interface_list.go",
+          "-p=ilist"
+        ]
+      },
+      {
+        "tool": "go_merge",
+        "argv": [
+          "-o=pkg/sync/locking/generic_rwmutex_template.go",
+          "pkg/sync/locking/generic_rwmutex.go"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/address_state_mutex.go",
+          "-p=stack",
+          "-prefix=addressState",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/refs/refs_template_template.go",
+          "-o=pkg/tcpip/stack/address_state_refs.go",
+          "-p=stack",
+          "-prefix=addressState",
+          "-t=T=addressState"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/addressable_endpoint_state_mutex.go",
+          "-p=stack",
+          "-prefix=addressableEndpointState",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/bucket_mutex.go",
+          "-p=stack",
+          "-prefix=bucket",
+          "-in-substr=genericMark=prefix",
+          "-in-substr=func initLockNames() {}=func initLockNames() { lockNames = []string{\"otherTuple\"} }",
+          "-in-substr=// LOCK_NAME_INDEX_CONSTANTS=const (\n\tLockOthertuple = lockNameIndex(0)\n)"
+        ]
+      },
+      {
+        "tool": "go_merge",
+        "argv": [
+          "-o=pkg/sync/locking/generic_mutex_template.go",
+          "pkg/sync/locking/generic_mutex.go"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_mutex_template.go",
+          "-o=pkg/tcpip/stack/cleanup_endpoints_mutex.go",
+          "-p=stack",
+          "-prefix=cleanupEndpoints",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/conn_mutex.go",
+          "-p=stack",
+          "-prefix=conn",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/conn_track_mutex.go",
+          "-p=stack",
+          "-prefix=connTrack",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/endpoints_by_nic_mutex.go",
+          "-p=stack",
+          "-prefix=endpointsByNIC",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/ilist/generic_list_template.go",
+          "-o=pkg/tcpip/stack/gro_packet_list.go",
+          "-p=stack",
+          "-prefix=groPacket",
+          "-t=Element=*groPacket",
+          "-t=Linker=*groPacket"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/iptables_mutex.go",
+          "-p=stack",
+          "-prefix=ipTables",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/multi_port_endpoint_mutex.go",
+          "-p=stack",
+          "-prefix=multiPortEndpoint",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/neighbor_cache_mutex.go",
+          "-p=stack",
+          "-prefix=neighborCache",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/ilist/generic_list_template.go",
+          "-o=pkg/tcpip/stack/neighbor_entry_list.go",
+          "-p=stack",
+          "-prefix=neighborEntry",
+          "-t=Element=*neighborEntry",
+          "-t=Linker=*neighborEntry"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/neighbor_entry_mutex.go",
+          "-p=stack",
+          "-prefix=neighborEntry",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/nic_mutex.go",
+          "-p=stack",
+          "-prefix=nic",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/refs/refs_template_template.go",
+          "-o=pkg/tcpip/stack/packet_buffer_refs.go",
+          "-p=stack",
+          "-prefix=packetBuffer",
+          "-t=T=PacketBuffer"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/packet_endpoint_list_mutex.go",
+          "-p=stack",
+          "-prefix=packetEndpointList",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/packet_eps_mutex.go",
+          "-p=stack",
+          "-prefix=packetEPs",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_mutex_template.go",
+          "-o=pkg/tcpip/stack/packets_pending_link_resolution_mutex.go",
+          "-p=stack",
+          "-prefix=packetsPendingLinkResolution",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/route_mutex.go",
+          "-p=stack",
+          "-prefix=route",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/route_stack_mutex.go",
+          "-p=stack",
+          "-prefix=routeStack",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/stack_mutex.go",
+          "-p=stack",
+          "-prefix=stack",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/state_conn_mutex.go",
+          "-p=stack",
+          "-prefix=stateConn",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/locking/generic_rwmutex_template.go",
+          "-o=pkg/tcpip/stack/transport_endpoints_mutex.go",
+          "-p=stack",
+          "-prefix=transportEndpoints",
+          "-in-substr=genericMark=prefix"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/ilist/generic_list_template.go",
+          "-o=pkg/tcpip/stack/tuple_list.go",
+          "-p=stack",
+          "-prefix=tuple",
+          "-t=Element=*tuple",
+          "-t=Linker=*tuple"
+        ]
+      },
+      {
+        "tool": "go_merge",
+        "argv": [
+          "-o=pkg/sync/atomicptrmap/generic_atomicptrmap_template.go",
+          "pkg/sync/atomicptrmap/generic_atomicptrmap_unsafe.go"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/atomicptrmap/generic_atomicptrmap_template.go",
+          "-o=pkg/sync/locking/atomicptrmap_ancestors_unsafe.go",
+          "-p=locking",
+          "-prefix=ancestors",
+          "-t=Key=*MutexClass",
+          "-t=Value=string",
+          "-import=reflect=reflect"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/sync/atomicptrmap/generic_atomicptrmap_template.go",
+          "-o=pkg/sync/locking/atomicptrmap_goroutine_unsafe.go",
+          "-p=locking",
+          "-prefix=goroutineLocks",
+          "-t=Key=int64",
+          "-t=Value=goroutineLocks"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/ilist/generic_list_template.go",
+          "-o=pkg/tcpip/transport/tcp/tcp_endpoint_list.go",
+          "-p=tcp",
+          "-prefix=endpoint",
+          "-t=Element=*endpoint",
+          "-t=Linker=*endpoint"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/ilist/generic_list_template.go",
+          "-o=pkg/tcpip/transport/tcp/tcp_segment_list.go",
+          "-p=tcp",
+          "-prefix=segment",
+          "-t=Element=*segment",
+          "-t=Linker=*segment"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/refs/refs_template_template.go",
+          "-o=pkg/tcpip/transport/tcp/tcp_segment_refs.go",
+          "-p=tcp",
+          "-prefix=segment",
+          "-t=T=segment"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/ilist/generic_list_template.go",
+          "-o=pkg/tcpip/transport/raw/raw_packet_list.go",
+          "-p=raw",
+          "-prefix=rawPacket",
+          "-t=Element=*rawPacket",
+          "-t=Linker=*rawPacket"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/ilist/generic_list_template.go",
+          "-o=pkg/tcpip/transport/packet/packet_list.go",
+          "-p=packet",
+          "-prefix=packet",
+          "-t=Element=*packet",
+          "-t=Linker=*packet"
+        ]
+      },
+      {
+        "tool": "go_generics",
+        "argv": [
+          "-i=pkg/ilist/generic_list_template.go",
+          "-o=pkg/tcpip/network/internal/fragmentation/reassembler_list.go",
+          "-p=fragmentation",
+          "-prefix=reassembler",
+          "-t=Element=*reassembler",
+          "-t=Linker=*reassembler"
+        ]
+      }
+    ],
+    "inputs_sha256": {
+      "AUTHORS": "16818597d03ff1b20e9a5e6eeedb3108acde75ec30c3edba534892b1a66b1e71",
+      "LICENSE": "5af94223052169198cfa2195455b7d87209d9aa0fff4705822f328b4b272facb",
+      "go.mod": "5e5db6b91acc33248371e3a48ebd5ee60b0588cc7262ccdb06cee8558c84b5d1",
+      "go.sum": "f9cac6e0983fd0f61ae82d2266774973f97e96018bc781d92d3cfbc9be89667e",
+      "pkg/atomicbitops/32b_32bit.go": "9384559a22c6cc5c29127f6f6d4e32adca84d1b97df2e73d8e724ae224ae03da",
+      "pkg/atomicbitops/32b_64bit.go": "8bee1db6044c8de8c3d5d8f7320d53077733207d03367c1e4ca936b525f4f278",
+      "pkg/atomicbitops/BUILD": "9be7256dcd809e8d88f0e079d9d145ffcfc7ef8aef989769a340d21d3cc93748",
+      "pkg/atomicbitops/aligned_32bit_unsafe.go": "b173b297a4e82859625cb7827cf8dd361b90b4908d770311bdbb39b004d02beb",
+      "pkg/atomicbitops/aligned_64bit.go": "63fa1f433eb11cbdb591d796ac372bf6116387369b9f1802383a2dc9a4391253",
+      "pkg/atomicbitops/atomicbitops.go": "1e939c178d0dd42c37ac6d52923c44efcab5e5396d68bff1009f74800ca1be5f",
+      "pkg/atomicbitops/atomicbitops_amd64.s": "41592d7ce28b95b62e1afe42f8157c8212a270f0ede2bcb91bc842631faff219",
+      "pkg/atomicbitops/atomicbitops_arm64.go": "319a98827aaa2be9662455c6a0e3f28bfac1998a960ea665310254abe7767ccd",
+      "pkg/atomicbitops/atomicbitops_arm64.s": "af335fbf3e05b13071d9ab7a5f5bd6a6aa201cd7942b54fc24cee030df08d443",
+      "pkg/atomicbitops/atomicbitops_float64.go": "699483d9f838f882ccb7ad23f683bf16bc72c7c51078854740684f9941db56f7",
+      "pkg/atomicbitops/atomicbitops_noasm.go": "8146066041fdeaa5d7cedfb490e24523499c98d536a797859d03b35449f909c9",
+      "pkg/bits/BUILD": "899b6b57269a5e44132ebc9ab474753458fab5a31ffbd8135e0770db4954e557",
+      "pkg/bits/bits.go": "3f64d63d0a535189a5280afda1f8fb0ef9241aaf2f06f5119cb0a10cdc147fac",
+      "pkg/bits/bits_template.go": "4cb802ed14aba641752a7bc788c3bf0d029fd7c93132cbb6c7eddd1f6666f465",
+      "pkg/bits/uint64_arch.go": "01cbaa56705e55f5fe41b0a993f496571f293c7f6fa9c9d18818b3b97c82c395",
+      "pkg/bits/uint64_arch_amd64_asm.s": "780e0dd7d9719e99561ddf3f6d7f3d73e3f1dc02cea5dbfb5390b415a8f4ad66",
+      "pkg/bits/uint64_arch_arm64_asm.s": "7fd7ac7cc1d9df1e8ba86602755c2f0668f45436ccdcd0daa924970ecf369db7",
+      "pkg/bits/uint64_arch_generic.go": "d0f7da3f33a9634b4ab37b2b3a750e6de4cbc55405697e5c3689e3251f95aa1b",
+      "pkg/buffer/BUILD": "2d58c5ae247d6bb1ab49782e54e2cf17e4841eb65d16cb9d905637b528e9f47e",
+      "pkg/buffer/buffer.go": "0e3bfc284db3bafebfbc78119543dfbcb2a93e8ab2ac56a5ce615886fdb91100",
+      "pkg/buffer/buffer_state.go": "271542c4c6ace05dd149237343d155689720f0c389b3b47a8682d8475e673d5e",
+      "pkg/buffer/chunk.go": "3ae0d4ca7facc4a7322df650b60788c392ffe6cc499c52a4f098778dfacda0fe",
+      "pkg/buffer/view.go": "a76ab196370f1758bfc84018e302c2fdadbc28f016a94ccfa160bf3110413594",
+      "pkg/buffer/view_unsafe.go": "8282f3f52ced142e563fc9f328be4f4e0acc0668a29041b6fff0626bd20986f7",
+      "pkg/context/BUILD": "b002a33e8c95f4dd6a018d51822bbafeb0f20a52a0c34c138a189c2f36881827",
+      "pkg/context/context.go": "4b1dac7b4bbc31f6f992e8b9be28b9e30a6055f96e701108590e713e7dcccd08",
+      "pkg/cpuid/BUILD": "b910e5a90cac1433ec66e367c2e6b349c22ded5b669c5a477774352f895f8d38",
+      "pkg/cpuid/cpuid.go": "034d23799e8b8af13b7a41114e1a03ad1f9519f78d4a5669b879258349d40148",
+      "pkg/cpuid/cpuid_amd64.go": "31dce35be473087ef841bfa7aed1c6301e7bdc9d32ad116ed49141aafadd6481",
+      "pkg/cpuid/cpuid_arm64.go": "a03466cbc9f196a4d0ede678598898121e959cef0b942921b87539d8db49381e",
+      "pkg/cpuid/features_amd64.go": "9c5870a3555179885ebc8c732decd042ccbbab507de006d5df4224ff879e3297",
+      "pkg/cpuid/features_arm64.go": "211311a7490826e2691ab6c8e175e8e61ff3a2a381193960dbdd450a56ff9166",
+      "pkg/cpuid/native_amd64.go": "66f1dc6ba176fa52717f35b6c45c9b21fcaabd4aaa9bbc862339e377c178e464",
+      "pkg/cpuid/native_amd64.s": "7e9a33b42b42364d980e1e495cb66c37c070267dc71d4d54ede647070d38e121",
+      "pkg/cpuid/native_arm64.go": "fae2c9aaf4ef4465aef07382968ed64570eb285730d2f36486adf42f2e0b45bf",
+      "pkg/cpuid/static_amd64.go": "6b01642ac37e78205e901b246328b4aef97681219a710718b068706d8689f40c",
+      "pkg/gohacks/BUILD": "67767548bf7cd194f6463b5892f14ff071bc961dc8d2bff0c17be8aecc2f41a1",
+      "pkg/gohacks/linkname_go113_unsafe.go": "5997b1e83bf0fe9a0c9b9ba607309218ebd122d2ce4c0fb22cfce650b517f09e",
+      "pkg/gohacks/noescape_unsafe.go": "2d62217b702f389e231a42e0e07c9c57445f09c6e918c2c9f69c7562bca26641",
+      "pkg/gohacks/slice_go113_unsafe.go": "0a73d45485aa9f7bbef3b218531d97136095678c4633edbe1f2f34d3195c88c6",
+      "pkg/gohacks/slice_go120_unsafe.go": "daf7a1073e70bd2ed7ea8d6af6d38beae1d112c28583e11cb223c085adf31a3e",
+      "pkg/gohacks/string_go113_unsafe.go": "c4ff02190c2a812ec8191474603015f774f849183ac0138e3c84acfb39f80be2",
+      "pkg/gohacks/string_go120_unsafe.go": "719762ea9c95cfb6148e590cf62e1e142bf454c658fbc61cfc64fdbf7a6a50ef",
+      "pkg/goid/BUILD": "ff9d41c9105d3d4746efff00a4f89774f122399ad01a042cf1084cd1d657315d",
+      "pkg/goid/goid.go": "f547babe7fcd7385c49191bcf2b72389945aad4178011d72b6a13bd8babd9804",
+      "pkg/goid/goid_amd64.s": "c6483e3cd2343e03e2b46371935a3963fa2372d63882a247334748f67c9cfea3",
+      "pkg/goid/goid_arm64.s": "5120518442b4ff904df4b4cd2a84db1474b3db02832c665e5c77d91e67a0ca2c",
+      "pkg/ilist/BUILD": "4e514c377c9f48e63aed3c3dae349379690a3abae53b99eee0a6632a8e1068f2",
+      "pkg/ilist/list.go": "241b3a6c9618e851bcc8281e6ca9cd652e57b3ca05e01d7e0a2247114fe7ff2f",
+      "pkg/linewriter/BUILD": "d4a510430160f254c9df44ba459d02e1342121c0b4bce961b2d84ee28eca0c5f",
+      "pkg/linewriter/linewriter.go": "eb8dc2586a3ec095487304a345a65dee6e8a9a6dfdfe6716a2c399d5ed9df01b",
+      "pkg/log/BUILD": "b8d47484b5fbf46435b95c59722f35f6884aa64d2c0b3bd0cebbd13eb46e1779",
+      "pkg/log/glog.go": "ab484afc51494b398ad94c6d109a088a5e14564f54eb2d6fa2669eff6b2d0e01",
+      "pkg/log/json.go": "06518c8a3bf589ff37348d7a6dddde3a6a921dbe1321d6d83aeb22982f40fb11",
+      "pkg/log/json_k8s.go": "98aa2e2e011762732faf68badc9da8627f18156f4e66ac5ca2a93583affd04ba",
+      "pkg/log/log.go": "aef3e1a1d9d1b6adc1e4a48537a72ee3feae1e8fa43d9364146421ac697654cf",
+      "pkg/log/rate_limited.go": "a5c18f46096bec012918b7f636abc251eca6873ddf1529d137f9d8b2e2935149",
+      "pkg/pool/BUILD": "38d0fc85f752481092a05a3ec2fead4ebe36a3541762abdde9163683f766da34",
+      "pkg/pool/pool.go": "85d769308c68948ba668ff7db341ebb9606e543d5fc81f35bb59652cfda19833",
+      "pkg/rand/BUILD": "6136e5854ebfcbd60a4dd156384ae80ffb0ec8bd2f25df759d7f2591fda69d35",
+      "pkg/rand/rand.go": "570816447e554ac7bfa021a2a1a980a5952100fd13dc5bfd7e29e10b6f38984d",
+      "pkg/rand/rand_linux.go": "274b3992da1395554a9a382210f5ef7002baf1dac89d7329e1a4512e7f461fd6",
+      "pkg/rand/rng.go": "5687b82dec350f40da0a33d9cfc605438b516c894859d34d99edb27a44d54ee9",
+      "pkg/refs/BUILD": "b8c661a84e285577bef46e0deafb133073b2a5576cf06f1b3f5ae7422fce3a87",
+      "pkg/refs/refcounter.go": "de5ab3accb95e86d36c226f0f8be351da10a078329821dcac49b838ff222cb7c",
+      "pkg/refs/refs_map.go": "d1b381b6f35f29f1bd28771d6a25200916e6f7b45f408a355e2de6992255f097",
+      "pkg/refs/refs_template.go": "aa5e33122dcc5f2c46f7edee7fbcc922d6a926a763e8e33f1998533d1e058946",
+      "pkg/sleep/BUILD": "f2757d0a89fbaa45981a0660c2ddb255f5ed95e7b7a69cbdb9a0fb0517ea6fcd",
+      "pkg/sleep/sleep_unsafe.go": "3cecc0bb7389dc9e47743e6bec0c59e4fcf126215a0cf240a759015bbc378af4",
+      "pkg/sync/BUILD": "9829b17bb0619e65c1b93aae4078428a0a0baba47c53ed777135b0b71e36b9bf",
+      "pkg/sync/aliases.go": "c0a88ecb6b1300eab1c02ce63d4b90aa9eeb32032a8a45f5c409d60aa74807eb",
+      "pkg/sync/atomicptrmap/BUILD": "1295e81cb8d374bfa27c361d962b0d251c1a5224611d69fb826b36b4f9646955",
+      "pkg/sync/atomicptrmap/generic_atomicptrmap_unsafe.go": "c26b72da3b3a28face7f12dad1a746d799fd46b98fd990daee49e6afbe683493",
+      "pkg/sync/checklocks_off_unsafe.go": "a0e2a3cc3e336640567e66be101bb8997e7b37c131bee893057b1982033df144",
+      "pkg/sync/checklocks_on_unsafe.go": "a17d9bf4b717d7462a0ac54de1c60b34c9faef1b027599536fa43325dff8c74b",
+      "pkg/sync/fence.go": "0ead0344e97a04eb0403d138dac8f0f29f74514738a9c719a7281e22fdea7e07",
+      "pkg/sync/fence_amd64.s": "e92158bd82381dc485991ba6baacad6d03dcdb9b34a8b5f85ecbe6e6682e4fdb",
+      "pkg/sync/fence_arm64.s": "b2eecf84b2d75012c1527db550e6baf28b029db04bcf0d591b986797f56bef3e",
+      "pkg/sync/gate_unsafe.go": "c26b122f45dd0e0ab468da5ae391ba13818a4d22c9c479ec55e6f04e0bbd0302",
+      "pkg/sync/goyield_go113_unsafe.go": "a733ef4cc08954d67468836cc40c37b84a00e30639703ba2ed080fbf67e158ba",
+      "pkg/sync/goyield_unsafe.go": "48caf5e34957ab0e939130ff1cfdd2ace451c7e9e26b1942e79ae17dc37dc0c2",
+      "pkg/sync/locking/BUILD": "d8c7fc3b55d39e97063ae45c2ee8a00258b6a6e7c7aecc1a40efdd01bd8e42c0",
+      "pkg/sync/locking/generic_mutex.go": "2787c0ef7ef6f0c3b9a6e2dfa2db4b4a0f8f6fc3baececaf8f2c50a7952f49d7",
+      "pkg/sync/locking/generic_rwmutex.go": "6b88577de03229c918416e1cd5e1f1d5a8f225e49944692327b5b446ee0f3fc7",
+      "pkg/sync/locking/lockdep.go": "7e0b66ecce238eaf20dd6ab9335d775ed3bb1c880b3198380710f308397d2692",
+      "pkg/sync/locking/lockdep_norace.go": "083bd2cd937d93b3b588a0abab100ebf8c3efd265e585064ec9a075285052832",
+      "pkg/sync/locking/locking.bzl": "4aaa49ba6acd494ad0a2cc2cf68da07e3d9c58f5e2ddc29fa801c3ceafc0b1bb",
+      "pkg/sync/locking/locking.go": "07ae15ee93031d98a2970808a8288a69789548f2d321c7b7293ef4d6e1e937a3",
+      "pkg/sync/mutex_unsafe.go": "8eb50c1af8b5854e80229ee0ae5c477babe173f4476a16606f3c74e6bc57e477",
+      "pkg/sync/nocopy.go": "e3f1b208bba6fcc498507aa7539f9e63ca7439070a44059580d081272da7da04",
+      "pkg/sync/norace_unsafe.go": "caaf1b27d86699c1f2f9181eb05c3639ab1dc8005b7c15e2f0edc7dd6c698e6a",
+      "pkg/sync/race_amd64.s": "b7345228c6aa5672b32e81a987068fa4319451ee89d91bc61c58c54805f464e2",
+      "pkg/sync/race_arm64.s": "57f050dbe524b2c9bb4f4de2d2d34299dccee5af6655c94afc8e1d821671c396",
+      "pkg/sync/race_unsafe.go": "d052400c786f6784ade9fdaa6238a9e592d1fd74458686de8da766504efe18a5",
+      "pkg/sync/runtime.go": "2c996d63adfb521d67c382a78a303a87b3633baed65ae332189de6f2673c3a58",
+      "pkg/sync/runtime_amd64.go": "04e4b2d762e9dfd3309f1c3c8c4fea7d27cb0d14f5cc2d73f6dfa5136da92857",
+      "pkg/sync/runtime_constants.go": "4914971803fca9a2e41e806bc1198cbca3c8639a813425b88122d88a7a3941e4",
+      "pkg/sync/runtime_exectracer1.go": "be6538b0374e4c6bba442fd9eacac670e40cc287807610b6199c13b8e62845aa",
+      "pkg/sync/runtime_exectracer2.go": "ec3cb475ef0e57e64dfb5a88bce62c88cb327b42a19584cebaa2c8034b42cc2f",
+      "pkg/sync/runtime_go121_unsafe.go": "4023d0a2294ff3d4d6f9fd1a28636584ff6069c43ccca203aaee36bf77d7dc81",
+      "pkg/sync/runtime_not_go121_unsafe.go": "ee26e045c7106c3909c24e44fd402abc91d733b9632b1420bddd94b5914f47a8",
+      "pkg/sync/runtime_other.go": "2049e16f84725300e20dc766ba6664c208973970258fc372f25546e3398f047c",
+      "pkg/sync/runtime_spinning_amd64.s": "cee11f83fba8c386747dffeed2bad652027ec4d58471b08863bd2392ebae2b5f",
+      "pkg/sync/runtime_spinning_other.s": "79dc1b0ce6521763e82c888b4bacfe75077fadb68648bffbed638c384548b439",
+      "pkg/sync/runtime_unsafe.go": "8eb46caf42a80edeef295830ecca7722f24d6cef9ff386ba68258d755f928288",
+      "pkg/sync/rwmutex_unsafe.go": "edddc4e424b4229ddf182d5eb585c163e233eca6960315ccdd8402a89f8be21e",
+      "pkg/sync/seqcount.go": "05a1f8a29eab03974808e2d6ef18823c2677325a3064b56943bd7d7ae81cb1ea",
+      "pkg/sync/sync.go": "b7c98d3a866594e83d52b98a95837eb1f2d59ce716ccd5b136d202711d2c851e",
+      "pkg/tcpip/BUILD": "561235b35d0b988face67e1b744830d8ac2830609134bea26f78da5f578b25e8",
+      "pkg/tcpip/checksum/BUILD": "a7c7d58baf9d5b95531c5509aab2706f59d677b68fe65eb4229aef3b92df0d1b",
+      "pkg/tcpip/checksum/checksum.go": "4c4d009336c6c743d222a89352a1e2d5b25df02c7562057fccc3c7ca479aa5d8",
+      "pkg/tcpip/checksum/checksum_unsafe.go": "eb2727c336dedcf62af474ec8a1b77710116680e2de92532745bfafcad5a0f4c",
+      "pkg/tcpip/errors.go": "fd3ed226c48bf482c821e78d5bf757fe1f2448f52fced79268847d33a59ad8ed",
+      "pkg/tcpip/hash/jenkins/BUILD": "8825b62bf460fcd09a2fe36a8bb89f1ce3d0c75381c49a5ab1bd2840e7ce9b60",
+      "pkg/tcpip/hash/jenkins/jenkins.go": "4998879404feab2d7c98fa16a3974f392384881994f07297d4716236c465322f",
+      "pkg/tcpip/header/BUILD": "8cdd21544bcc9e84e35916f456ae15b7c6f6f4aab3a4ea8f958fa8ebaff7c6f2",
+      "pkg/tcpip/header/arp.go": "af1950bf2c4a20aae4466909c8fd14fead8346b1bb22b32feee8b4db1cfe7255",
+      "pkg/tcpip/header/checksum.go": "c77705c9fcdc2ae0b0b31ece4d0e851665d8d8a54568ad0c41df145360ce3c26",
+      "pkg/tcpip/header/datagram.go": "6bf99adf259caf950d5e9f3833d1d6dd7c43053610e605fead3e668029b80dc2",
+      "pkg/tcpip/header/eth.go": "bd9b69ff6dc922b1734d3dc5cf6724ed4a8dc5296ec3a2dbe15153755615a367",
+      "pkg/tcpip/header/gue.go": "f39e9299cc035a51fa5e344a0626c3853a1292eb263fffc044bb8ef339517e5d",
+      "pkg/tcpip/header/icmpv4.go": "4729a3cb834d0883916c45158ecf56822db8848ec9e59217a5288c68f5844058",
+      "pkg/tcpip/header/icmpv6.go": "3c16dd0380e5bd55f081ab669f0b2ece2848d3a1521b00f3fa3decf9da552ba9",
+      "pkg/tcpip/header/igmp.go": "179eff74ac41122f242ff69949fc9be9ad4dac487365bbb111ac7d9d0c3172ca",
+      "pkg/tcpip/header/igmpv3.go": "90338a2c560ffb5230d6feac84ca5983bdc0deb2e8f2f7170811d38f5a95239a",
+      "pkg/tcpip/header/interfaces.go": "d8fc8fa602e6d204d3b960d3bf36732c967463549a63e02e87a55d6a6fa79ef3",
+      "pkg/tcpip/header/ipv4.go": "219cf119c1ff29246a638a3b3494bd1958f788f7c6c0a55e274a3c5422062b18",
+      "pkg/tcpip/header/ipv6.go": "eba8dfa20b57608c87f8e3c0cb3882373ccdbea465a33c7438e36346f144ec68",
+      "pkg/tcpip/header/ipv6_extension_headers.go": "10a6f97c8a0daa5916f06ff8ceae973879b1ec34ab388247a56acabd513d4c63",
+      "pkg/tcpip/header/ipv6_fragment.go": "654ebd2c5a3d7e386b3e8c9f03e967fe887e0c855081c4da4ebf41c9f54e1b2b",
+      "pkg/tcpip/header/mld.go": "88596229f0e72dd33bfc90a9cd578756623dcf29046d64a2a01ec1c465a761f4",
+      "pkg/tcpip/header/mldv2.go": "ed14a73af3817a657260d86c181300f2a7a0d2131444227d30bd1833aad916e2",
+      "pkg/tcpip/header/mldv2_igmpv3_common.go": "b98b2183aa1ce925ee5e4985bd1e24796d39fd55b7090a777d1b15d7ac6fb5a3",
+      "pkg/tcpip/header/ndp_neighbor_advert.go": "1c204843b50b3e7f9a901f023c37a3e0a4a4c9da825b0a21cbfbad4b1113d620",
+      "pkg/tcpip/header/ndp_neighbor_solicit.go": "aefc11829be25af010c5f6b642fda987d707641448e6e8e63367139055f1eddc",
+      "pkg/tcpip/header/ndp_options.go": "112bb15194c86be27ae23fda135b2499f2d6313d75279b7f74a2bef611006f00",
+      "pkg/tcpip/header/ndp_router_advert.go": "12c858e286adddf483ba780433fc26e4a5b34b7c382bc1cbe32e3fb72e472f4c",
+      "pkg/tcpip/header/ndp_router_solicit.go": "d990077bb73645fd07a7645fd8d7c206f7f5485facf10675740bdadada583974",
+      "pkg/tcpip/header/ndpoptionidentifier_string.go": "279d5a33f5ab06a784385be2aef49677e90fbf86d307adf484d44b584bae0a97",
+      "pkg/tcpip/header/parse/BUILD": "9b80e5d12958b835886af99e5a4107ae21a568996f55e9cbbe42810acd697070",
+      "pkg/tcpip/header/parse/parse.go": "1f3ded87a84dc9a754a495c6315b7d0a3d6ba00217a0d3c9db50cff98d55a99d",
+      "pkg/tcpip/header/tcp.go": "fb2230aae4e0bd2bd8937cdcc0355b96b189f77f40ca70fa65abe4bddd9ffefc",
+      "pkg/tcpip/header/udp.go": "953b3473ec1e2f72188cc5f98851647f1aaacf738c5da9c93279401e2cd40090",
+      "pkg/tcpip/header/virtionet.go": "cc8220bbccc70764d2d0b043e6314abd0d0bfb976adb36a18806056c7316e973",
+      "pkg/tcpip/internal/tcp/BUILD": "32c51d8160a7ebbff7a4ef3bb15ac53b02fe33714dcd6c1deacddff2d72a0a0b",
+      "pkg/tcpip/internal/tcp/tcp.go": "25efd81764be01c0254b607311056cf63bf18cb0665f4baa345768295dfae106",
+      "pkg/tcpip/link/channel/BUILD": "cd1e1a32f812f311cd133fe8a96b95b1c3b822872ca33c43b700b5f1d49a4eab",
+      "pkg/tcpip/link/channel/channel.go": "fc45bfb0bb219ed24696cc9b67f499a235dba3359f07706b1ded96d73f25d071",
+      "pkg/tcpip/link/fdbased/BUILD": "309126ba2bba8530ffda45b24aac44f1b750ce98f4f7e935d16112f94b439825",
+      "pkg/tcpip/link/fdbased/endpoint.go": "d311eeac8b0d693602795148d6a643e7fccd43f99ee0c9cb9e0ca6df53b47eac",
+      "pkg/tcpip/link/fdbased/endpoint_unsafe.go": "a57c74d7808a72b5c076f929921e3987679c26859c5ae0162b63e0d3006dc041",
+      "pkg/tcpip/link/fdbased/mmap.go": "24f0f98ad6d082438d3d571b733745b806e40e3b75cfaafb1fea09209de03509",
+      "pkg/tcpip/link/fdbased/mmap_stub.go": "d398b134b5b84723fd1b33e1d2bf0881b30ada7bdaf466539c442def874430fd",
+      "pkg/tcpip/link/fdbased/mmap_unsafe.go": "7aa617171fb476d9075033414deadde10fe7559f410772ccf6298a1dff1afaea",
+      "pkg/tcpip/link/fdbased/packet_dispatchers.go": "583997959522ee6e387323388e79f9cc13e8338cad08da890589102af98a53c7",
+      "pkg/tcpip/link/loopback/BUILD": "2d9920b555d12d2aebc1bec8fefcdfd5f3f5e9e7cc0693f19370cb4d4d8d7ecc",
+      "pkg/tcpip/link/loopback/loopback.go": "bddd788d5d61591902a772ae4393f94d90d216b5affdd3599159b474cb5c9e93",
+      "pkg/tcpip/link/rawfile/BUILD": "ca0006ab1d1f4aa77e2bf20bfdb50f847465331857bd87a829cecf8b96f9cca8",
+      "pkg/tcpip/link/rawfile/blockingpoll_amd64.s": "88c1cb50f241a2d827a40fd34a2ba1d60e74e662527d7b542d5c791a64348f1c",
+      "pkg/tcpip/link/rawfile/blockingpoll_arm64.s": "385389588b5cee1f6b06f6cccd0a6a37d2131bab6aa298c72da94626835ffb5a",
+      "pkg/tcpip/link/rawfile/blockingpoll_noyield_unsafe.go": "92c677a1b1e321aa657a8ef311cd9ff0ec302f2003aec5016a52400474738334",
+      "pkg/tcpip/link/rawfile/blockingpoll_yield_unsafe.go": "252e88ebfd47da9e32010a5d6b9d5398bdf1c8884c2ab7fd7cef8b8d49a4d981",
+      "pkg/tcpip/link/rawfile/errors.go": "ddcd8e8e5db520265de185a26ad69c08dc2c7ad198ddd5d5507da682776ff405",
+      "pkg/tcpip/link/rawfile/rawfile_unsafe.go": "98fa09ba3f364acc01fbb667570d3beaa123cc7e5543e73e8cfb8f06a7699f3a",
+      "pkg/tcpip/link/stopfd/BUILD": "e695987791230effb9230d6c942f0551e0fbdf41612cc9431dde736795d216b3",
+      "pkg/tcpip/link/stopfd/stopfd.go": "3321449154c7e9f77565c94b8fb98d9adeaf96a544d93206f94d4d054b8c247b",
+      "pkg/tcpip/network/arp/BUILD": "26ab4f79dd0c01f14ad011e36cfe64eca3870f8a4bf24e07e21c5cc5503e60db",
+      "pkg/tcpip/network/arp/arp.go": "ab70bf33acf4d84f83de85553f163ba899d22ae386bf349ae3221f50601e7990",
+      "pkg/tcpip/network/arp/stats.go": "6a5d7332e0321176aded07bd5115fc8cbb12ee760c230be7d5eb18a5fcdb51ec",
+      "pkg/tcpip/network/hash/BUILD": "89cb824ab31c06e1b87f0f6188c708783d99e1791589830ac4433ec8d05bbf90",
+      "pkg/tcpip/network/hash/hash.go": "fde27ecd0318f674744ca2c7943d325c33acdfe0639d1a1ed9c87b0f6f15dea9",
+      "pkg/tcpip/network/internal/fragmentation/BUILD": "4e95faafa489e256114d9c4fdc36e30c5c85cdb4a5d6d0674a192c89cea949c4",
+      "pkg/tcpip/network/internal/fragmentation/fragmentation.go": "63971b6f8c8ad48b9152c43e96163c05b6b8ec0aa44562efe4dc32a02e0dd15a",
+      "pkg/tcpip/network/internal/fragmentation/reassembler.go": "a57fb7e505db8f35f308773d476213bc6bc4aad30bab41e0a7c5ec6b86bc48eb",
+      "pkg/tcpip/network/internal/ip/BUILD": "055c81aeb83cac2b332a4dd2a138e89594c357058ce6d4d85ff5a2c2bf7d16d5",
+      "pkg/tcpip/network/internal/ip/duplicate_address_detection.go": "50c1964f9edc61062d26f758e00c976109187424960b8477271d659b2726a6ba",
+      "pkg/tcpip/network/internal/ip/errors.go": "6216e984360ff21637824c1ec7b9cfd4a07916797d34c49d1d42c0d21fd76178",
+      "pkg/tcpip/network/internal/ip/generic_multicast_protocol.go": "e67eb59e9be0e11cffdfae2415e01a1632d049ab2f826585897b1830ebb60f2f",
+      "pkg/tcpip/network/internal/ip/stats.go": "9060f460ce570c858a406c0a23dac26ee4d4be3a02ce50c5820d027e64d16bff",
+      "pkg/tcpip/network/internal/multicast/BUILD": "7be614d23ef409ba8e82254b71b7f991f37d86d2256a6bcbae4cf8688e0b9915",
+      "pkg/tcpip/network/internal/multicast/route_table.go": "5d0f4cd41f4354b118fbb5213152d5d47d828d3272b0fe580087ca61f472431f",
+      "pkg/tcpip/network/ipv4/BUILD": "c9dff0978d8195aa0cd9405475f6fa6e40d8f8acac7fa41c84a0d829e7dcb9c6",
+      "pkg/tcpip/network/ipv4/icmp.go": "d2fa2a006d9a2099c7e17e5ba105b8a434854f9885df346673fc9c6597a6d2e2",
+      "pkg/tcpip/network/ipv4/igmp.go": "8a367f3afad6d9d79e3d73d563abba16eea89cb263e888d753545799258f2021",
+      "pkg/tcpip/network/ipv4/ipv4.go": "6cec1075e98d558165b343b59131c6cbd7fbfcb0b0f92d46120cf6a451079847",
+      "pkg/tcpip/network/ipv4/stats.go": "336435d6b65e01141ec4920e24627519866f44289442927a1f0ae36b1bb6d8bb",
+      "pkg/tcpip/ports/BUILD": "82807059b4eead262b9be51310418ad04b1926c353cac09b2d864f0a341bd3a0",
+      "pkg/tcpip/ports/flags.go": "ea159c8162bca0635e042c3911ea556182f20c6eb317d71cb7765711765fab76",
+      "pkg/tcpip/ports/ports.go": "53e656d3e2e3c48472a7c0a28b478cc40a47ec07670af18ee61e34702a736875",
+      "pkg/tcpip/seqnum/BUILD": "e29346062217ccb1460d329dd91defa16764acf9d833165dd0728416bec88231",
+      "pkg/tcpip/seqnum/seqnum.go": "b9c830adb9cb3aebc470d0039a59bcbab03b7bfa926d3b779630f48c2a15cc62",
+      "pkg/tcpip/socketops.go": "e968b33c63d1bdcfe25cf98f7af700338856dbdb4d787ea7f5e2ddd78d89d480",
+      "pkg/tcpip/stack/BUILD": "ddcffd968b6728959721700fd2ac8952fd5616c0f5fc8084138acb59e9e0b20c",
+      "pkg/tcpip/stack/addressable_endpoint_state.go": "b0ef7a2c17dddb1619c095011c6aaa96ad2b640d76094056ba14b5b33da3a046",
+      "pkg/tcpip/stack/conntrack.go": "4a02407f9a3c03de7fba09e6cd7a3f288e68f0dbf3a8042f85e06078ec8c1cf3",
+      "pkg/tcpip/stack/gro.go": "43a4ce7cce2239d3c021cf03b4b01b8993479e9516c1c38bc6135156c2a6aa08",
+      "pkg/tcpip/stack/headertype_string.go": "a95a31edf6dd4dd36a75bf3b16354d3875b7ebb31f722a2023caecadaf0c6883",
+      "pkg/tcpip/stack/hook_string.go": "eb470720d6b52a3a8538d9233cfb4b0f191f5d5ca5852a4a96fddf068471f721",
+      "pkg/tcpip/stack/icmp_rate_limit.go": "5527e09cd3120f9322dd57dc2d19e1d2c9917c2d5742eecff06dba25592dadd5",
+      "pkg/tcpip/stack/iptables.go": "9ae49dcb1b20e9da2dfc716d8bbba2673028437b94f579cc776e9f8127335ede",
+      "pkg/tcpip/stack/iptables_targets.go": "7e18fc1d72559f7d253974bdce7be91b2103c8761a9ffb3517a729734a165f99",
+      "pkg/tcpip/stack/iptables_types.go": "7464b1ca30ab07e36e0f268056c2234e0fa489029a0bd0d2fef598667196b3e8",
+      "pkg/tcpip/stack/neighbor_cache.go": "3323e6e3b7c1e1461dc6986bd021b26b5efb691c971b2a5467246f5fbf159fba",
+      "pkg/tcpip/stack/neighbor_entry.go": "4008cd2da48547a1a21668d7164e45bbd959beea417ed363fe1219abe1fc38b2",
+      "pkg/tcpip/stack/neighborstate_string.go": "3490d836ffab4ae55ef24cc93af07cbcc2967c49dfe4be6e082e6c75599c0dd2",
+      "pkg/tcpip/stack/nic.go": "eb81f7022a11fcd06f82322b7fccf7001c7fca039d1c610773c3b031781cb90d",
+      "pkg/tcpip/stack/nic_stats.go": "6450cb3e390e1220719e4b9726e6ae6b0f08414648220eddf2902488f342956c",
+      "pkg/tcpip/stack/nud.go": "e23024342d02297869dd0da4bcb3d68a42f6a8c95fc740a91e0ee023be594408",
+      "pkg/tcpip/stack/packet_buffer.go": "096d59dd065c199f07bbe13d81971f2adae254aa907bf566fd6b1ef16738d533",
+      "pkg/tcpip/stack/packet_buffer_list.go": "16e5ec1a24a68cc74bf9a2c436aac927f31d8caf3994451f35b16d0e996a271a",
+      "pkg/tcpip/stack/packet_buffer_unsafe.go": "08f8cec210e3028dd7e865dcd2ffef95bcc5771c17fe9212fa08b39c2cecb5fe",
+      "pkg/tcpip/stack/pending_packets.go": "c369ccc19eabe84865d48b9574fa31ba488ad684446e0c1d905ab43bea03b38a",
+      "pkg/tcpip/stack/rand.go": "2bb71782f5c1f6264f65d3c464fb9b8405865231c9404a320f780c19f86930d1",
+      "pkg/tcpip/stack/registration.go": "fd33324fee2afc6eddeb0187bab890748c48382a1aec76a243c23efa752ab62a",
+      "pkg/tcpip/stack/route.go": "082a82d9ee52f017b4a31217bd5a9c81b36aeb8a5015461de717c023e234b507",
+      "pkg/tcpip/stack/stack.go": "409a480929f9cd4a47d35030914792275fa24d718f0ae66a7d051221a85c17b8",
+      "pkg/tcpip/stack/stack_global_state.go": "e43e57b56a98179469d6a19dc75bbe6dff0df8cf996d70f04b8f62acc1561d10",
+      "pkg/tcpip/stack/stack_options.go": "bc14a1aa90e104172ade1c752eb6b1cbc5eaf711cf6d4f3658e47a780f8cfa2f",
+      "pkg/tcpip/stack/tcp.go": "9d1c73ee10ec520b6bb0483958c3b8191f51fbdc719f06472a1cdf3738a968a6",
+      "pkg/tcpip/stack/transport_demuxer.go": "c0b708c918581515df343288e4edd409a16f050d6df377f11971cdecf3411548",
+      "pkg/tcpip/stdclock.go": "93ae7236a7de199082ac788eb1b083bd189d7598cf2091304b3cbddafe08ef9f",
+      "pkg/tcpip/stdclock_state.go": "7a293b1d54f79031f970fb5c042b04ef7315868afd875690971cb5259c02ddb0",
+      "pkg/tcpip/tcpip.go": "12a5b05a68ba9528a2876be25c2d25505342f176674a1fcf6511e6441e58ebe4",
+      "pkg/tcpip/tcpip_state.go": "df9a7915e4a2360b293948b47c2d391a2c7d21e56191396ff67cddd20d802b21",
+      "pkg/tcpip/timer.go": "23979e60c9279e83819abaaf75d55dd97b3ec3f258b210dd4c8374a53892432c",
+      "pkg/tcpip/transport/BUILD": "a2aa55841060a2ff413fb73e7763d3f0a7e7d7a53e3c46acb0050e252e2dd893",
+      "pkg/tcpip/transport/datagram.go": "4c4ec6f385da381fa24e514a3b29b1e5b929cb9ddffd7cb2d5f607bdf43408fe",
+      "pkg/tcpip/transport/internal/network/BUILD": "146428fc1bc20d03d519be162975e1ba7ddb4d0a0f60fd3d8b58e31c896dcf40",
+      "pkg/tcpip/transport/internal/network/endpoint.go": "0c0c06ec9cec4af8e16c2f81989c95b2e371cdba6f0d2dad3e1b5b3c10ece33f",
+      "pkg/tcpip/transport/internal/network/endpoint_state.go": "e24c0ba015590fab30e874da92b1e1f5d914bed1cebfc90b26d2ff8f22737b5a",
+      "pkg/tcpip/transport/internal/noop/BUILD": "09ca65ec356b1320fde679bc667977cd4d13b9e7dbf83d6a241b0c009e7d7a1d",
+      "pkg/tcpip/transport/internal/noop/endpoint.go": "ea41d2aa97f2f652950161a8d436416069c213711156bf81c58402ea9ece03d3",
+      "pkg/tcpip/transport/packet/BUILD": "187aaff0a7e5f4a3c274b6f9bbd76e8948ccc6f5c991eeccb33f05f9501db82a",
+      "pkg/tcpip/transport/packet/endpoint.go": "d285317404b52405a88ba8c43d2087834dad98d7c672ace2c1dde8e74dda8ea1",
+      "pkg/tcpip/transport/packet/endpoint_state.go": "60b63f35e52ce76197b8bdcbd4963887d3756577899851ce3e8e03f2acb6baad",
+      "pkg/tcpip/transport/raw/BUILD": "15e6d503167fc8e7eedc4189373a77bf93de6862e7c66994c71790b98529ffcd",
+      "pkg/tcpip/transport/raw/endpoint.go": "8aa4b6bdecdd98c2e843808332d27fa02f2651b7b0a7c2236a1bdd6608073a9e",
+      "pkg/tcpip/transport/raw/endpoint_state.go": "a729537fec58063d6d233808ea6b3ae08ad75f212a4f3c32dab7cc941cc56915",
+      "pkg/tcpip/transport/raw/protocol.go": "9d9c79cacd877178a43cabe474267b81001c27f121bfc7fdecb9790ddc14b77f",
+      "pkg/tcpip/transport/tcp/BUILD": "7c8c3cd2f12c6e8ca2bae10350f8ff9cd490e07d04b8d54dcf2f3e1f93361350",
+      "pkg/tcpip/transport/tcp/accept.go": "a7c8100ebc72265656d3410a0d49c4f5545e1355752daf3ad11aaa81e83817b1",
+      "pkg/tcpip/transport/tcp/connect.go": "d83d0af7b6398a12627d9435885ba28b72fe8ed70861ddfd94d01adae6aefde8",
+      "pkg/tcpip/transport/tcp/connect_unsafe.go": "c92654c3dc3a1db47eb1f5eaae2d972c9e9db839e9018aab2f861432b6efb8ce",
+      "pkg/tcpip/transport/tcp/cubic.go": "6c63bee3d9498dd03176b0b549667fcd2ab4ff0baed305313c49011fad8f3a78",
+      "pkg/tcpip/transport/tcp/dispatcher.go": "8c502b4a9c05b36faf193fc48e0f47852b20f586534e121b54f16bb8b3d8fc4a",
+      "pkg/tcpip/transport/tcp/endpoint.go": "1b049f2ef30386f0da4b353d71bcb9c125315adf6112e08bd6348de1908966a8",
+      "pkg/tcpip/transport/tcp/endpoint_state.go": "5870b2403486c79b5377e22b4bd2eb16dd5952ee60b08c13a8265d1786420658",
+      "pkg/tcpip/transport/tcp/forwarder.go": "9d4adc0aee164d15bd92cc2f7ddb66a95846e66ec76ddf6b6c8b87d499c96162",
+      "pkg/tcpip/transport/tcp/protocol.go": "68012804b325eac9eaa8eab09cb11d994424d9630608986a9b4c7883027f9ce7",
+      "pkg/tcpip/transport/tcp/rack.go": "4ede4ee27fbf35c709e7dc1aeca4a3f98916b17e8879426f44cc5f81fc93a99f",
+      "pkg/tcpip/transport/tcp/rcv.go": "fa4d46af18b30f8409e56e3cc427b394b14c76f51d01896d5c533217717f706f",
+      "pkg/tcpip/transport/tcp/reno.go": "e4e7f63fb25b131a81ecdb001e373383881de1f15742f330c2192badd8db2a9a",
+      "pkg/tcpip/transport/tcp/reno_recovery.go": "d3efb50ba458432a0926cd775221e4b42b35b0906444d454d1d775f8979f8a77",
+      "pkg/tcpip/transport/tcp/sack.go": "6657232d172fe184164f982c88d6870bb1152d7c1e9c4a36998a9c4fde36b3a0",
+      "pkg/tcpip/transport/tcp/sack_recovery.go": "4f8380eb4728c433e141321a8fcd8612be8f7d80b003b6f66ea2c6a82c55496d",
+      "pkg/tcpip/transport/tcp/sack_scoreboard.go": "dbef16ab2ab455d203e9c100b6ba11e50d7eb4ddce6f8d6e04c96965acc2d198",
+      "pkg/tcpip/transport/tcp/segment.go": "190375aaea206b82291a76887e54cbb0263ed62432b0586567954867df9dccd1",
+      "pkg/tcpip/transport/tcp/segment_heap.go": "660ded65b5e290981fac0077c56d668273fac5c71d31e34cd119ce0e3165cb96",
+      "pkg/tcpip/transport/tcp/segment_queue.go": "d01d865f15e8fc388f1e7dcac5815fe4275774df9c1051ee1ad13f6f36a38c8f",
+      "pkg/tcpip/transport/tcp/segment_state.go": "998a1c8d7092d21a22fc2bcf3220ecb3f1e585de9a6c519384833ddac498a3fb",
+      "pkg/tcpip/transport/tcp/segment_unsafe.go": "f5809fc5357ae5d55da4de2a764191250fe980ade84787bf160bbd066c3f270a",
+      "pkg/tcpip/transport/tcp/snd.go": "3538fcf06f3b7d6f726677942888de62a734288f676b631cea250d9128518638",
+      "pkg/tcpip/transport/tcp/timer.go": "a1d8c227529e284b7c9d01f7784b7815e710a6ee8cb3ca0c0174b64fb46797f0",
+      "pkg/tcpip/transport/tcpconntrack/BUILD": "9f359532ff9dc7f7e45b0cf69a5d5902879cc97691e81219e6db1e22c2f20bd9",
+      "pkg/tcpip/transport/tcpconntrack/tcp_conntrack.go": "147c063767f142c98ad2bfbcdecf3e462e84bcf2d34a27b5d9ca0ac29190d761",
+      "pkg/tcpip/transport/transport.go": "bb7bb859026819790b96d4e387266287f05dd7cda107cb76dc9de6ac36032e88",
+      "pkg/waiter/BUILD": "288b520ce572e4ae708e563f9e2aefe6cf9c63364fa15af2b088352f47625abf",
+      "pkg/waiter/waiter.go": "cb7877c4cbbe9f6de7bd6ef4d7fde0c95e845180dfbf0110bf509f69240e3d3c",
+      "tools/constraintutil/constraintutil.go": "57c37cbd62c4359dda0655684cf1fcaf5d720336794963695a03dc0ced32e2c1",
+      "tools/go_generics/defs.bzl": "78bc8febc8b985201b8319330ad816832dda74a06f18ff719b34ba6982cf7eed",
+      "tools/go_generics/globals/globals_visitor.go": "de4dd8d433b50853f9d5244c49fb22a0e6bf9421fb2219b4e373f33863fff3a6",
+      "tools/go_generics/globals/scope.go": "ee3d5bfb2890e36362b8bf7122b40a4c8ec170af37173e99a726e4c7f1c2bbd1",
+      "tools/go_generics/go_merge/main.go": "81fb3f21d168ec5083286b02b88de8d715eeb4690c1b573129fc3ba7f8daedff",
+      "tools/go_generics/imports.go": "9874a00c2a60fbcddf5ac0885eef327e24b8ff849bf828a9937133ccfead5d28",
+      "tools/go_generics/main.go": "b4da2728a3b567b9f43cbb2d8ae4c5aa117db869c7329116badd8503aea44496",
+      "tools/go_generics/remove.go": "dd7cdf0db8bb97f0cb58416416a06cb2de078128ed5dc7118eb51f34a0a7b8c2"
+    },
+    "root_imports": [
+      "gvisor.dev/gvisor/pkg/tcpip",
+      "gvisor.dev/gvisor/pkg/tcpip/stack",
+      "gvisor.dev/gvisor/pkg/tcpip/header",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp",
+      "gvisor.dev/gvisor/pkg/tcpip/network/ipv4",
+      "gvisor.dev/gvisor/pkg/tcpip/network/arp",
+      "gvisor.dev/gvisor/pkg/tcpip/link/fdbased",
+      "gvisor.dev/gvisor/pkg/tcpip/link/loopback",
+      "gvisor.dev/gvisor/pkg/tcpip/link/channel",
+      "gvisor.dev/gvisor/pkg/waiter"
+    ],
+    "library_targets": [
+      "//pkg/atomicbitops:atomicbitops",
+      "//pkg/bits:bits",
+      "//pkg/buffer:buffer",
+      "//pkg/context:context",
+      "//pkg/cpuid:cpuid",
+      "//pkg/gohacks:gohacks",
+      "//pkg/goid:goid",
+      "//pkg/ilist:ilist",
+      "//pkg/linewriter:linewriter",
+      "//pkg/log:log",
+      "//pkg/pool:pool",
+      "//pkg/rand:rand",
+      "//pkg/refs:refs",
+      "//pkg/sleep:sleep",
+      "//pkg/sync:sync",
+      "//pkg/sync/locking:locking",
+      "//pkg/tcpip:tcpip",
+      "//pkg/tcpip/checksum:checksum",
+      "//pkg/tcpip/hash/jenkins:jenkins",
+      "//pkg/tcpip/header:header",
+      "//pkg/tcpip/header/parse:parse",
+      "//pkg/tcpip/internal/tcp:tcp",
+      "//pkg/tcpip/link/channel:channel",
+      "//pkg/tcpip/link/fdbased:fdbased",
+      "//pkg/tcpip/link/loopback:loopback",
+      "//pkg/tcpip/link/rawfile:rawfile",
+      "//pkg/tcpip/link/stopfd:stopfd",
+      "//pkg/tcpip/network/arp:arp",
+      "//pkg/tcpip/network/hash:hash",
+      "//pkg/tcpip/network/internal/fragmentation:fragmentation",
+      "//pkg/tcpip/network/internal/ip:ip",
+      "//pkg/tcpip/network/internal/multicast:multicast",
+      "//pkg/tcpip/network/ipv4:ipv4",
+      "//pkg/tcpip/ports:ports",
+      "//pkg/tcpip/seqnum:seqnum",
+      "//pkg/tcpip/stack:stack",
+      "//pkg/tcpip/transport:transport",
+      "//pkg/tcpip/transport/internal/network:network",
+      "//pkg/tcpip/transport/internal/noop:noop",
+      "//pkg/tcpip/transport/packet:packet",
+      "//pkg/tcpip/transport/raw:raw",
+      "//pkg/tcpip/transport/tcp:tcp",
+      "//pkg/tcpip/transport/tcpconntrack:tcpconntrack",
+      "//pkg/waiter:waiter"
+    ],
+    "reproduce_argv": [
+      "python3",
+      "upstream/stackbench/regenerate.py",
+      "PINNED_MODULE_SOURCE_DIRECTORY",
+      "NEW_OUTPUT_DIRECTORY",
+      "--go",
+      "go"
+    ]
+  },
+  "upstream_files": {
+    "AUTHORS": {
+      "sha256": "16818597d03ff1b20e9a5e6eeedb3108acde75ec30c3edba534892b1a66b1e71",
+      "origin": "upstream"
+    },
+    "LICENSE": {
+      "sha256": "5af94223052169198cfa2195455b7d87209d9aa0fff4705822f328b4b272facb",
+      "origin": "upstream"
+    },
+    "go.mod": {
+      "sha256": "5e5db6b91acc33248371e3a48ebd5ee60b0588cc7262ccdb06cee8558c84b5d1",
+      "origin": "upstream"
+    },
+    "go.sum": {
+      "sha256": "f9cac6e0983fd0f61ae82d2266774973f97e96018bc781d92d3cfbc9be89667e",
+      "origin": "upstream"
+    },
+    "pkg/atomicbitops/32b_32bit.go": {
+      "sha256": "9384559a22c6cc5c29127f6f6d4e32adca84d1b97df2e73d8e724ae224ae03da",
+      "origin": "upstream"
+    },
+    "pkg/atomicbitops/32b_64bit.go": {
+      "sha256": "8bee1db6044c8de8c3d5d8f7320d53077733207d03367c1e4ca936b525f4f278",
+      "origin": "upstream"
+    },
+    "pkg/atomicbitops/aligned_32bit_unsafe.go": {
+      "sha256": "b173b297a4e82859625cb7827cf8dd361b90b4908d770311bdbb39b004d02beb",
+      "origin": "upstream"
+    },
+    "pkg/atomicbitops/aligned_64bit.go": {
+      "sha256": "63fa1f433eb11cbdb591d796ac372bf6116387369b9f1802383a2dc9a4391253",
+      "origin": "upstream"
+    },
+    "pkg/atomicbitops/atomicbitops.go": {
+      "sha256": "1e939c178d0dd42c37ac6d52923c44efcab5e5396d68bff1009f74800ca1be5f",
+      "origin": "upstream"
+    },
+    "pkg/atomicbitops/atomicbitops_amd64.s": {
+      "sha256": "41592d7ce28b95b62e1afe42f8157c8212a270f0ede2bcb91bc842631faff219",
+      "origin": "upstream"
+    },
+    "pkg/atomicbitops/atomicbitops_arm64.go": {
+      "sha256": "319a98827aaa2be9662455c6a0e3f28bfac1998a960ea665310254abe7767ccd",
+      "origin": "upstream"
+    },
+    "pkg/atomicbitops/atomicbitops_arm64.s": {
+      "sha256": "af335fbf3e05b13071d9ab7a5f5bd6a6aa201cd7942b54fc24cee030df08d443",
+      "origin": "upstream"
+    },
+    "pkg/atomicbitops/atomicbitops_float64.go": {
+      "sha256": "699483d9f838f882ccb7ad23f683bf16bc72c7c51078854740684f9941db56f7",
+      "origin": "upstream"
+    },
+    "pkg/atomicbitops/atomicbitops_noasm.go": {
+      "sha256": "8146066041fdeaa5d7cedfb490e24523499c98d536a797859d03b35449f909c9",
+      "origin": "upstream"
+    },
+    "pkg/bits/bits.go": {
+      "sha256": "3f64d63d0a535189a5280afda1f8fb0ef9241aaf2f06f5119cb0a10cdc147fac",
+      "origin": "upstream"
+    },
+    "pkg/bits/bits32.go": {
+      "sha256": "f311494f47a01d63a9dd26bd82e2cb0fd48622bfd0609f5565385e3fd59f3979",
+      "origin": "generated"
+    },
+    "pkg/bits/bits64.go": {
+      "sha256": "a97b04d645200eab976ad64a4f4a57c7637f87ac5098406f3f4e1d84fdd5ffd2",
+      "origin": "generated"
+    },
+    "pkg/bits/uint64_arch.go": {
+      "sha256": "01cbaa56705e55f5fe41b0a993f496571f293c7f6fa9c9d18818b3b97c82c395",
+      "origin": "upstream"
+    },
+    "pkg/bits/uint64_arch_amd64_asm.s": {
+      "sha256": "780e0dd7d9719e99561ddf3f6d7f3d73e3f1dc02cea5dbfb5390b415a8f4ad66",
+      "origin": "upstream"
+    },
+    "pkg/bits/uint64_arch_arm64_asm.s": {
+      "sha256": "7fd7ac7cc1d9df1e8ba86602755c2f0668f45436ccdcd0daa924970ecf369db7",
+      "origin": "upstream"
+    },
+    "pkg/bits/uint64_arch_generic.go": {
+      "sha256": "d0f7da3f33a9634b4ab37b2b3a750e6de4cbc55405697e5c3689e3251f95aa1b",
+      "origin": "upstream"
+    },
+    "pkg/buffer/buffer.go": {
+      "sha256": "0e3bfc284db3bafebfbc78119543dfbcb2a93e8ab2ac56a5ce615886fdb91100",
+      "origin": "upstream"
+    },
+    "pkg/buffer/buffer_state.go": {
+      "sha256": "271542c4c6ace05dd149237343d155689720f0c389b3b47a8682d8475e673d5e",
+      "origin": "upstream"
+    },
+    "pkg/buffer/chunk.go": {
+      "sha256": "3ae0d4ca7facc4a7322df650b60788c392ffe6cc499c52a4f098778dfacda0fe",
+      "origin": "upstream"
+    },
+    "pkg/buffer/chunk_refs.go": {
+      "sha256": "9bcba423886226158eb01c751025d28181260b1c1428b281e066f39afe9bc312",
+      "origin": "generated"
+    },
+    "pkg/buffer/view.go": {
+      "sha256": "a76ab196370f1758bfc84018e302c2fdadbc28f016a94ccfa160bf3110413594",
+      "origin": "upstream"
+    },
+    "pkg/buffer/view_list.go": {
+      "sha256": "5ecb20556b2f81e2991e7cc0d1d479a2f4606cf6b316221ba86c56c2e9967278",
+      "origin": "generated"
+    },
+    "pkg/buffer/view_unsafe.go": {
+      "sha256": "8282f3f52ced142e563fc9f328be4f4e0acc0668a29041b6fff0626bd20986f7",
+      "origin": "upstream"
+    },
+    "pkg/context/context.go": {
+      "sha256": "4b1dac7b4bbc31f6f992e8b9be28b9e30a6055f96e701108590e713e7dcccd08",
+      "origin": "upstream"
+    },
+    "pkg/cpuid/cpuid.go": {
+      "sha256": "034d23799e8b8af13b7a41114e1a03ad1f9519f78d4a5669b879258349d40148",
+      "origin": "upstream"
+    },
+    "pkg/cpuid/cpuid_amd64.go": {
+      "sha256": "31dce35be473087ef841bfa7aed1c6301e7bdc9d32ad116ed49141aafadd6481",
+      "origin": "upstream"
+    },
+    "pkg/cpuid/cpuid_arm64.go": {
+      "sha256": "a03466cbc9f196a4d0ede678598898121e959cef0b942921b87539d8db49381e",
+      "origin": "upstream"
+    },
+    "pkg/cpuid/features_amd64.go": {
+      "sha256": "9c5870a3555179885ebc8c732decd042ccbbab507de006d5df4224ff879e3297",
+      "origin": "upstream"
+    },
+    "pkg/cpuid/features_arm64.go": {
+      "sha256": "211311a7490826e2691ab6c8e175e8e61ff3a2a381193960dbdd450a56ff9166",
+      "origin": "upstream"
+    },
+    "pkg/cpuid/native_amd64.go": {
+      "sha256": "66f1dc6ba176fa52717f35b6c45c9b21fcaabd4aaa9bbc862339e377c178e464",
+      "origin": "upstream"
+    },
+    "pkg/cpuid/native_amd64.s": {
+      "sha256": "7e9a33b42b42364d980e1e495cb66c37c070267dc71d4d54ede647070d38e121",
+      "origin": "upstream"
+    },
+    "pkg/cpuid/native_arm64.go": {
+      "sha256": "fae2c9aaf4ef4465aef07382968ed64570eb285730d2f36486adf42f2e0b45bf",
+      "origin": "upstream"
+    },
+    "pkg/cpuid/static_amd64.go": {
+      "sha256": "6b01642ac37e78205e901b246328b4aef97681219a710718b068706d8689f40c",
+      "origin": "upstream"
+    },
+    "pkg/gohacks/linkname_go113_unsafe.go": {
+      "sha256": "5997b1e83bf0fe9a0c9b9ba607309218ebd122d2ce4c0fb22cfce650b517f09e",
+      "origin": "upstream"
+    },
+    "pkg/gohacks/noescape_unsafe.go": {
+      "sha256": "2d62217b702f389e231a42e0e07c9c57445f09c6e918c2c9f69c7562bca26641",
+      "origin": "upstream"
+    },
+    "pkg/gohacks/slice_go113_unsafe.go": {
+      "sha256": "0a73d45485aa9f7bbef3b218531d97136095678c4633edbe1f2f34d3195c88c6",
+      "origin": "upstream"
+    },
+    "pkg/gohacks/slice_go120_unsafe.go": {
+      "sha256": "daf7a1073e70bd2ed7ea8d6af6d38beae1d112c28583e11cb223c085adf31a3e",
+      "origin": "upstream"
+    },
+    "pkg/gohacks/string_go113_unsafe.go": {
+      "sha256": "c4ff02190c2a812ec8191474603015f774f849183ac0138e3c84acfb39f80be2",
+      "origin": "upstream"
+    },
+    "pkg/gohacks/string_go120_unsafe.go": {
+      "sha256": "719762ea9c95cfb6148e590cf62e1e142bf454c658fbc61cfc64fdbf7a6a50ef",
+      "origin": "upstream"
+    },
+    "pkg/goid/goid.go": {
+      "sha256": "f547babe7fcd7385c49191bcf2b72389945aad4178011d72b6a13bd8babd9804",
+      "origin": "upstream"
+    },
+    "pkg/goid/goid_amd64.s": {
+      "sha256": "c6483e3cd2343e03e2b46371935a3963fa2372d63882a247334748f67c9cfea3",
+      "origin": "upstream"
+    },
+    "pkg/goid/goid_arm64.s": {
+      "sha256": "5120518442b4ff904df4b4cd2a84db1474b3db02832c665e5c77d91e67a0ca2c",
+      "origin": "upstream"
+    },
+    "pkg/ilist/interface_list.go": {
+      "sha256": "c9bbea02f18f497c8959fb3d3b3b8abea84a55008d580a90ee6c36ee179e25f5",
+      "origin": "generated"
+    },
+    "pkg/linewriter/linewriter.go": {
+      "sha256": "eb8dc2586a3ec095487304a345a65dee6e8a9a6dfdfe6716a2c399d5ed9df01b",
+      "origin": "upstream"
+    },
+    "pkg/log/glog.go": {
+      "sha256": "ab484afc51494b398ad94c6d109a088a5e14564f54eb2d6fa2669eff6b2d0e01",
+      "origin": "upstream"
+    },
+    "pkg/log/json.go": {
+      "sha256": "06518c8a3bf589ff37348d7a6dddde3a6a921dbe1321d6d83aeb22982f40fb11",
+      "origin": "upstream"
+    },
+    "pkg/log/json_k8s.go": {
+      "sha256": "98aa2e2e011762732faf68badc9da8627f18156f4e66ac5ca2a93583affd04ba",
+      "origin": "upstream"
+    },
+    "pkg/log/log.go": {
+      "sha256": "aef3e1a1d9d1b6adc1e4a48537a72ee3feae1e8fa43d9364146421ac697654cf",
+      "origin": "upstream"
+    },
+    "pkg/log/rate_limited.go": {
+      "sha256": "a5c18f46096bec012918b7f636abc251eca6873ddf1529d137f9d8b2e2935149",
+      "origin": "upstream"
+    },
+    "pkg/pool/pool.go": {
+      "sha256": "85d769308c68948ba668ff7db341ebb9606e543d5fc81f35bb59652cfda19833",
+      "origin": "upstream"
+    },
+    "pkg/rand/rand.go": {
+      "sha256": "570816447e554ac7bfa021a2a1a980a5952100fd13dc5bfd7e29e10b6f38984d",
+      "origin": "upstream"
+    },
+    "pkg/rand/rand_linux.go": {
+      "sha256": "274b3992da1395554a9a382210f5ef7002baf1dac89d7329e1a4512e7f461fd6",
+      "origin": "upstream"
+    },
+    "pkg/rand/rng.go": {
+      "sha256": "5687b82dec350f40da0a33d9cfc605438b516c894859d34d99edb27a44d54ee9",
+      "origin": "upstream"
+    },
+    "pkg/refs/refcounter.go": {
+      "sha256": "de5ab3accb95e86d36c226f0f8be351da10a078329821dcac49b838ff222cb7c",
+      "origin": "upstream"
+    },
+    "pkg/refs/refs_map.go": {
+      "sha256": "d1b381b6f35f29f1bd28771d6a25200916e6f7b45f408a355e2de6992255f097",
+      "origin": "upstream"
+    },
+    "pkg/sleep/sleep_unsafe.go": {
+      "sha256": "3cecc0bb7389dc9e47743e6bec0c59e4fcf126215a0cf240a759015bbc378af4",
+      "origin": "upstream"
+    },
+    "pkg/sync/aliases.go": {
+      "sha256": "c0a88ecb6b1300eab1c02ce63d4b90aa9eeb32032a8a45f5c409d60aa74807eb",
+      "origin": "upstream"
+    },
+    "pkg/sync/checklocks_off_unsafe.go": {
+      "sha256": "a0e2a3cc3e336640567e66be101bb8997e7b37c131bee893057b1982033df144",
+      "origin": "upstream"
+    },
+    "pkg/sync/checklocks_on_unsafe.go": {
+      "sha256": "a17d9bf4b717d7462a0ac54de1c60b34c9faef1b027599536fa43325dff8c74b",
+      "origin": "upstream"
+    },
+    "pkg/sync/fence.go": {
+      "sha256": "0ead0344e97a04eb0403d138dac8f0f29f74514738a9c719a7281e22fdea7e07",
+      "origin": "upstream"
+    },
+    "pkg/sync/fence_amd64.s": {
+      "sha256": "e92158bd82381dc485991ba6baacad6d03dcdb9b34a8b5f85ecbe6e6682e4fdb",
+      "origin": "upstream"
+    },
+    "pkg/sync/fence_arm64.s": {
+      "sha256": "b2eecf84b2d75012c1527db550e6baf28b029db04bcf0d591b986797f56bef3e",
+      "origin": "upstream"
+    },
+    "pkg/sync/gate_unsafe.go": {
+      "sha256": "c26b122f45dd0e0ab468da5ae391ba13818a4d22c9c479ec55e6f04e0bbd0302",
+      "origin": "upstream"
+    },
+    "pkg/sync/goyield_go113_unsafe.go": {
+      "sha256": "a733ef4cc08954d67468836cc40c37b84a00e30639703ba2ed080fbf67e158ba",
+      "origin": "upstream"
+    },
+    "pkg/sync/goyield_unsafe.go": {
+      "sha256": "48caf5e34957ab0e939130ff1cfdd2ace451c7e9e26b1942e79ae17dc37dc0c2",
+      "origin": "upstream"
+    },
+    "pkg/sync/locking/atomicptrmap_ancestors_unsafe.go": {
+      "sha256": "bf6fc7a17ec76231809908efcfd273ed7c33c8137fe8fa869055495893798cf0",
+      "origin": "generated"
+    },
+    "pkg/sync/locking/atomicptrmap_goroutine_unsafe.go": {
+      "sha256": "433f6d9a1d03d29ab0e49855ef44e8f3461d30ce1bc1578421c8adab08d07fd4",
+      "origin": "generated"
+    },
+    "pkg/sync/locking/lockdep.go": {
+      "sha256": "7e0b66ecce238eaf20dd6ab9335d775ed3bb1c880b3198380710f308397d2692",
+      "origin": "upstream"
+    },
+    "pkg/sync/locking/lockdep_norace.go": {
+      "sha256": "083bd2cd937d93b3b588a0abab100ebf8c3efd265e585064ec9a075285052832",
+      "origin": "upstream"
+    },
+    "pkg/sync/locking/locking.go": {
+      "sha256": "07ae15ee93031d98a2970808a8288a69789548f2d321c7b7293ef4d6e1e937a3",
+      "origin": "upstream"
+    },
+    "pkg/sync/mutex_unsafe.go": {
+      "sha256": "8eb50c1af8b5854e80229ee0ae5c477babe173f4476a16606f3c74e6bc57e477",
+      "origin": "upstream"
+    },
+    "pkg/sync/nocopy.go": {
+      "sha256": "e3f1b208bba6fcc498507aa7539f9e63ca7439070a44059580d081272da7da04",
+      "origin": "upstream"
+    },
+    "pkg/sync/norace_unsafe.go": {
+      "sha256": "caaf1b27d86699c1f2f9181eb05c3639ab1dc8005b7c15e2f0edc7dd6c698e6a",
+      "origin": "upstream"
+    },
+    "pkg/sync/race_amd64.s": {
+      "sha256": "b7345228c6aa5672b32e81a987068fa4319451ee89d91bc61c58c54805f464e2",
+      "origin": "upstream"
+    },
+    "pkg/sync/race_arm64.s": {
+      "sha256": "57f050dbe524b2c9bb4f4de2d2d34299dccee5af6655c94afc8e1d821671c396",
+      "origin": "upstream"
+    },
+    "pkg/sync/race_unsafe.go": {
+      "sha256": "d052400c786f6784ade9fdaa6238a9e592d1fd74458686de8da766504efe18a5",
+      "origin": "upstream"
+    },
+    "pkg/sync/runtime.go": {
+      "sha256": "2c996d63adfb521d67c382a78a303a87b3633baed65ae332189de6f2673c3a58",
+      "origin": "upstream"
+    },
+    "pkg/sync/runtime_amd64.go": {
+      "sha256": "04e4b2d762e9dfd3309f1c3c8c4fea7d27cb0d14f5cc2d73f6dfa5136da92857",
+      "origin": "upstream"
+    },
+    "pkg/sync/runtime_constants.go": {
+      "sha256": "4914971803fca9a2e41e806bc1198cbca3c8639a813425b88122d88a7a3941e4",
+      "origin": "upstream"
+    },
+    "pkg/sync/runtime_exectracer1.go": {
+      "sha256": "be6538b0374e4c6bba442fd9eacac670e40cc287807610b6199c13b8e62845aa",
+      "origin": "upstream"
+    },
+    "pkg/sync/runtime_exectracer2.go": {
+      "sha256": "ec3cb475ef0e57e64dfb5a88bce62c88cb327b42a19584cebaa2c8034b42cc2f",
+      "origin": "upstream"
+    },
+    "pkg/sync/runtime_go121_unsafe.go": {
+      "sha256": "4023d0a2294ff3d4d6f9fd1a28636584ff6069c43ccca203aaee36bf77d7dc81",
+      "origin": "upstream"
+    },
+    "pkg/sync/runtime_not_go121_unsafe.go": {
+      "sha256": "ee26e045c7106c3909c24e44fd402abc91d733b9632b1420bddd94b5914f47a8",
+      "origin": "upstream"
+    },
+    "pkg/sync/runtime_other.go": {
+      "sha256": "2049e16f84725300e20dc766ba6664c208973970258fc372f25546e3398f047c",
+      "origin": "upstream"
+    },
+    "pkg/sync/runtime_spinning_amd64.s": {
+      "sha256": "cee11f83fba8c386747dffeed2bad652027ec4d58471b08863bd2392ebae2b5f",
+      "origin": "upstream"
+    },
+    "pkg/sync/runtime_spinning_other.s": {
+      "sha256": "79dc1b0ce6521763e82c888b4bacfe75077fadb68648bffbed638c384548b439",
+      "origin": "upstream"
+    },
+    "pkg/sync/runtime_unsafe.go": {
+      "sha256": "8eb46caf42a80edeef295830ecca7722f24d6cef9ff386ba68258d755f928288",
+      "origin": "upstream"
+    },
+    "pkg/sync/rwmutex_unsafe.go": {
+      "sha256": "edddc4e424b4229ddf182d5eb585c163e233eca6960315ccdd8402a89f8be21e",
+      "origin": "upstream"
+    },
+    "pkg/sync/seqcount.go": {
+      "sha256": "05a1f8a29eab03974808e2d6ef18823c2677325a3064b56943bd7d7ae81cb1ea",
+      "origin": "upstream"
+    },
+    "pkg/sync/sync.go": {
+      "sha256": "b7c98d3a866594e83d52b98a95837eb1f2d59ce716ccd5b136d202711d2c851e",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/checksum/checksum.go": {
+      "sha256": "4c4d009336c6c743d222a89352a1e2d5b25df02c7562057fccc3c7ca479aa5d8",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/checksum/checksum_unsafe.go": {
+      "sha256": "eb2727c336dedcf62af474ec8a1b77710116680e2de92532745bfafcad5a0f4c",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/errors.go": {
+      "sha256": "fd3ed226c48bf482c821e78d5bf757fe1f2448f52fced79268847d33a59ad8ed",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/hash/jenkins/jenkins.go": {
+      "sha256": "4998879404feab2d7c98fa16a3974f392384881994f07297d4716236c465322f",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/arp.go": {
+      "sha256": "af1950bf2c4a20aae4466909c8fd14fead8346b1bb22b32feee8b4db1cfe7255",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/checksum.go": {
+      "sha256": "c77705c9fcdc2ae0b0b31ece4d0e851665d8d8a54568ad0c41df145360ce3c26",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/datagram.go": {
+      "sha256": "6bf99adf259caf950d5e9f3833d1d6dd7c43053610e605fead3e668029b80dc2",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/eth.go": {
+      "sha256": "bd9b69ff6dc922b1734d3dc5cf6724ed4a8dc5296ec3a2dbe15153755615a367",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/gue.go": {
+      "sha256": "f39e9299cc035a51fa5e344a0626c3853a1292eb263fffc044bb8ef339517e5d",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/icmpv4.go": {
+      "sha256": "4729a3cb834d0883916c45158ecf56822db8848ec9e59217a5288c68f5844058",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/icmpv6.go": {
+      "sha256": "3c16dd0380e5bd55f081ab669f0b2ece2848d3a1521b00f3fa3decf9da552ba9",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/igmp.go": {
+      "sha256": "179eff74ac41122f242ff69949fc9be9ad4dac487365bbb111ac7d9d0c3172ca",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/igmpv3.go": {
+      "sha256": "90338a2c560ffb5230d6feac84ca5983bdc0deb2e8f2f7170811d38f5a95239a",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/interfaces.go": {
+      "sha256": "d8fc8fa602e6d204d3b960d3bf36732c967463549a63e02e87a55d6a6fa79ef3",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/ipv4.go": {
+      "sha256": "219cf119c1ff29246a638a3b3494bd1958f788f7c6c0a55e274a3c5422062b18",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/ipv6.go": {
+      "sha256": "eba8dfa20b57608c87f8e3c0cb3882373ccdbea465a33c7438e36346f144ec68",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/ipv6_extension_headers.go": {
+      "sha256": "10a6f97c8a0daa5916f06ff8ceae973879b1ec34ab388247a56acabd513d4c63",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/ipv6_fragment.go": {
+      "sha256": "654ebd2c5a3d7e386b3e8c9f03e967fe887e0c855081c4da4ebf41c9f54e1b2b",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/mld.go": {
+      "sha256": "88596229f0e72dd33bfc90a9cd578756623dcf29046d64a2a01ec1c465a761f4",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/mldv2.go": {
+      "sha256": "ed14a73af3817a657260d86c181300f2a7a0d2131444227d30bd1833aad916e2",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/mldv2_igmpv3_common.go": {
+      "sha256": "b98b2183aa1ce925ee5e4985bd1e24796d39fd55b7090a777d1b15d7ac6fb5a3",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/ndp_neighbor_advert.go": {
+      "sha256": "1c204843b50b3e7f9a901f023c37a3e0a4a4c9da825b0a21cbfbad4b1113d620",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/ndp_neighbor_solicit.go": {
+      "sha256": "aefc11829be25af010c5f6b642fda987d707641448e6e8e63367139055f1eddc",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/ndp_options.go": {
+      "sha256": "112bb15194c86be27ae23fda135b2499f2d6313d75279b7f74a2bef611006f00",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/ndp_router_advert.go": {
+      "sha256": "12c858e286adddf483ba780433fc26e4a5b34b7c382bc1cbe32e3fb72e472f4c",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/ndp_router_solicit.go": {
+      "sha256": "d990077bb73645fd07a7645fd8d7c206f7f5485facf10675740bdadada583974",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/ndpoptionidentifier_string.go": {
+      "sha256": "279d5a33f5ab06a784385be2aef49677e90fbf86d307adf484d44b584bae0a97",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/parse/parse.go": {
+      "sha256": "1f3ded87a84dc9a754a495c6315b7d0a3d6ba00217a0d3c9db50cff98d55a99d",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/tcp.go": {
+      "sha256": "fb2230aae4e0bd2bd8937cdcc0355b96b189f77f40ca70fa65abe4bddd9ffefc",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/udp.go": {
+      "sha256": "953b3473ec1e2f72188cc5f98851647f1aaacf738c5da9c93279401e2cd40090",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/header/virtionet.go": {
+      "sha256": "cc8220bbccc70764d2d0b043e6314abd0d0bfb976adb36a18806056c7316e973",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/internal/tcp/tcp.go": {
+      "sha256": "25efd81764be01c0254b607311056cf63bf18cb0665f4baa345768295dfae106",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/channel/channel.go": {
+      "sha256": "fc45bfb0bb219ed24696cc9b67f499a235dba3359f07706b1ded96d73f25d071",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/fdbased/endpoint.go": {
+      "sha256": "d311eeac8b0d693602795148d6a643e7fccd43f99ee0c9cb9e0ca6df53b47eac",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/fdbased/endpoint_unsafe.go": {
+      "sha256": "a57c74d7808a72b5c076f929921e3987679c26859c5ae0162b63e0d3006dc041",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/fdbased/mmap.go": {
+      "sha256": "24f0f98ad6d082438d3d571b733745b806e40e3b75cfaafb1fea09209de03509",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/fdbased/mmap_stub.go": {
+      "sha256": "d398b134b5b84723fd1b33e1d2bf0881b30ada7bdaf466539c442def874430fd",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/fdbased/mmap_unsafe.go": {
+      "sha256": "7aa617171fb476d9075033414deadde10fe7559f410772ccf6298a1dff1afaea",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/fdbased/packet_dispatchers.go": {
+      "sha256": "583997959522ee6e387323388e79f9cc13e8338cad08da890589102af98a53c7",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/loopback/loopback.go": {
+      "sha256": "bddd788d5d61591902a772ae4393f94d90d216b5affdd3599159b474cb5c9e93",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/rawfile/blockingpoll_amd64.s": {
+      "sha256": "88c1cb50f241a2d827a40fd34a2ba1d60e74e662527d7b542d5c791a64348f1c",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/rawfile/blockingpoll_arm64.s": {
+      "sha256": "385389588b5cee1f6b06f6cccd0a6a37d2131bab6aa298c72da94626835ffb5a",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/rawfile/blockingpoll_noyield_unsafe.go": {
+      "sha256": "92c677a1b1e321aa657a8ef311cd9ff0ec302f2003aec5016a52400474738334",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/rawfile/blockingpoll_yield_unsafe.go": {
+      "sha256": "252e88ebfd47da9e32010a5d6b9d5398bdf1c8884c2ab7fd7cef8b8d49a4d981",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/rawfile/errors.go": {
+      "sha256": "ddcd8e8e5db520265de185a26ad69c08dc2c7ad198ddd5d5507da682776ff405",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/rawfile/rawfile_unsafe.go": {
+      "sha256": "98fa09ba3f364acc01fbb667570d3beaa123cc7e5543e73e8cfb8f06a7699f3a",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/link/stopfd/stopfd.go": {
+      "sha256": "3321449154c7e9f77565c94b8fb98d9adeaf96a544d93206f94d4d054b8c247b",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/network/arp/arp.go": {
+      "sha256": "ab70bf33acf4d84f83de85553f163ba899d22ae386bf349ae3221f50601e7990",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/network/arp/stats.go": {
+      "sha256": "6a5d7332e0321176aded07bd5115fc8cbb12ee760c230be7d5eb18a5fcdb51ec",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/network/hash/hash.go": {
+      "sha256": "fde27ecd0318f674744ca2c7943d325c33acdfe0639d1a1ed9c87b0f6f15dea9",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/network/internal/fragmentation/fragmentation.go": {
+      "sha256": "63971b6f8c8ad48b9152c43e96163c05b6b8ec0aa44562efe4dc32a02e0dd15a",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/network/internal/fragmentation/reassembler.go": {
+      "sha256": "a57fb7e505db8f35f308773d476213bc6bc4aad30bab41e0a7c5ec6b86bc48eb",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/network/internal/fragmentation/reassembler_list.go": {
+      "sha256": "6e6b0288eefe36636b4ca466324268d7f5a1dc16ec728998f1f586c8f6c60d1e",
+      "origin": "generated"
+    },
+    "pkg/tcpip/network/internal/ip/duplicate_address_detection.go": {
+      "sha256": "50c1964f9edc61062d26f758e00c976109187424960b8477271d659b2726a6ba",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/network/internal/ip/errors.go": {
+      "sha256": "6216e984360ff21637824c1ec7b9cfd4a07916797d34c49d1d42c0d21fd76178",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/network/internal/ip/generic_multicast_protocol.go": {
+      "sha256": "e67eb59e9be0e11cffdfae2415e01a1632d049ab2f826585897b1830ebb60f2f",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/network/internal/ip/stats.go": {
+      "sha256": "9060f460ce570c858a406c0a23dac26ee4d4be3a02ce50c5820d027e64d16bff",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/network/internal/multicast/route_table.go": {
+      "sha256": "5d0f4cd41f4354b118fbb5213152d5d47d828d3272b0fe580087ca61f472431f",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/network/ipv4/icmp.go": {
+      "sha256": "d2fa2a006d9a2099c7e17e5ba105b8a434854f9885df346673fc9c6597a6d2e2",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/network/ipv4/igmp.go": {
+      "sha256": "8a367f3afad6d9d79e3d73d563abba16eea89cb263e888d753545799258f2021",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/network/ipv4/ipv4.go": {
+      "sha256": "6cec1075e98d558165b343b59131c6cbd7fbfcb0b0f92d46120cf6a451079847",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/network/ipv4/stats.go": {
+      "sha256": "336435d6b65e01141ec4920e24627519866f44289442927a1f0ae36b1bb6d8bb",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/ports/flags.go": {
+      "sha256": "ea159c8162bca0635e042c3911ea556182f20c6eb317d71cb7765711765fab76",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/ports/ports.go": {
+      "sha256": "53e656d3e2e3c48472a7c0a28b478cc40a47ec07670af18ee61e34702a736875",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/seqnum/seqnum.go": {
+      "sha256": "b9c830adb9cb3aebc470d0039a59bcbab03b7bfa926d3b779630f48c2a15cc62",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/sock_err_list.go": {
+      "sha256": "c8c60359a2000f58e8add5f323343b4f9dbd41dcf46934718e9620a06c86d7c9",
+      "origin": "generated"
+    },
+    "pkg/tcpip/socketops.go": {
+      "sha256": "e968b33c63d1bdcfe25cf98f7af700338856dbdb4d787ea7f5e2ddd78d89d480",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/address_state_mutex.go": {
+      "sha256": "398ae22b6315c9b8dc585047c06d56514ce19e880abaed00551a2f8d21750dd5",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/address_state_refs.go": {
+      "sha256": "8d14613bc01e5e2c215f1396377b84ebebc453f6f8ac9112baf9f7dc0578c6e8",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/addressable_endpoint_state.go": {
+      "sha256": "b0ef7a2c17dddb1619c095011c6aaa96ad2b640d76094056ba14b5b33da3a046",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/addressable_endpoint_state_mutex.go": {
+      "sha256": "353c57056b5b0696bf7bd70080ce86e7bd358bb44a4d10a02fbd6e6fe0833310",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/bucket_mutex.go": {
+      "sha256": "e357ff291c2aed22bace238fbdc4d02ec49a1f2519a1169874f97c2e9ac064c5",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/cleanup_endpoints_mutex.go": {
+      "sha256": "d4a253987be68b71130faa362b12d959d052038496ece5d8b361a778e3b590ba",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/conn_mutex.go": {
+      "sha256": "17dda508a245170792605135efb38e096c5d6913d02c1799bfade779046e771e",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/conn_track_mutex.go": {
+      "sha256": "19f37f76024527272926cbfbad117a2e9926a709bbe1c3b848f1fc14b9cffa79",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/conntrack.go": {
+      "sha256": "4a02407f9a3c03de7fba09e6cd7a3f288e68f0dbf3a8042f85e06078ec8c1cf3",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/endpoints_by_nic_mutex.go": {
+      "sha256": "4a7ef74e06b5b35c6b21be66a3e7306699bf874a1d2e82887ba78accc6aff3a3",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/gro.go": {
+      "sha256": "43a4ce7cce2239d3c021cf03b4b01b8993479e9516c1c38bc6135156c2a6aa08",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/gro_packet_list.go": {
+      "sha256": "6615c656aba885989e752c71ba6df578c04d43d3f8e0a6925aa527ba00e243ba",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/headertype_string.go": {
+      "sha256": "a95a31edf6dd4dd36a75bf3b16354d3875b7ebb31f722a2023caecadaf0c6883",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/hook_string.go": {
+      "sha256": "eb470720d6b52a3a8538d9233cfb4b0f191f5d5ca5852a4a96fddf068471f721",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/icmp_rate_limit.go": {
+      "sha256": "5527e09cd3120f9322dd57dc2d19e1d2c9917c2d5742eecff06dba25592dadd5",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/iptables.go": {
+      "sha256": "9ae49dcb1b20e9da2dfc716d8bbba2673028437b94f579cc776e9f8127335ede",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/iptables_mutex.go": {
+      "sha256": "2a1e60f9fe8db6a34ad7a67ecf5e5e866278179461fa9ff470f7ac62b7c24a4c",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/iptables_targets.go": {
+      "sha256": "7e18fc1d72559f7d253974bdce7be91b2103c8761a9ffb3517a729734a165f99",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/iptables_types.go": {
+      "sha256": "7464b1ca30ab07e36e0f268056c2234e0fa489029a0bd0d2fef598667196b3e8",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/multi_port_endpoint_mutex.go": {
+      "sha256": "9f53155ea8637997b0cac40d3650db957c18a980bc56245816fea100966e98c1",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/neighbor_cache.go": {
+      "sha256": "3323e6e3b7c1e1461dc6986bd021b26b5efb691c971b2a5467246f5fbf159fba",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/neighbor_cache_mutex.go": {
+      "sha256": "0aaf5e4656d74889ef143fb4ba56db125249cd932e5dd1dd5e597f963955ef5b",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/neighbor_entry.go": {
+      "sha256": "4008cd2da48547a1a21668d7164e45bbd959beea417ed363fe1219abe1fc38b2",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/neighbor_entry_list.go": {
+      "sha256": "3a53670e0dcfbd47ca57a620042ff2acff10118bdb62051ed01d626e3cb17ad3",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/neighbor_entry_mutex.go": {
+      "sha256": "bd4d113c770df70f3f436c742e6273b32bd55fb0c7514063f44c0ac814a1029d",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/neighborstate_string.go": {
+      "sha256": "3490d836ffab4ae55ef24cc93af07cbcc2967c49dfe4be6e082e6c75599c0dd2",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/nic.go": {
+      "sha256": "eb81f7022a11fcd06f82322b7fccf7001c7fca039d1c610773c3b031781cb90d",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/nic_mutex.go": {
+      "sha256": "e4758e3e62493773c5b5f6df4bd9d66bbadc00258ab4302c5d392489c9f61a98",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/nic_stats.go": {
+      "sha256": "6450cb3e390e1220719e4b9726e6ae6b0f08414648220eddf2902488f342956c",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/nud.go": {
+      "sha256": "e23024342d02297869dd0da4bcb3d68a42f6a8c95fc740a91e0ee023be594408",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/packet_buffer.go": {
+      "sha256": "096d59dd065c199f07bbe13d81971f2adae254aa907bf566fd6b1ef16738d533",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/packet_buffer_list.go": {
+      "sha256": "16e5ec1a24a68cc74bf9a2c436aac927f31d8caf3994451f35b16d0e996a271a",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/packet_buffer_refs.go": {
+      "sha256": "6996e71b17c0938725cc579366aa5d48a4e7417efa72a2294292d58acc5aedbc",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/packet_buffer_unsafe.go": {
+      "sha256": "08f8cec210e3028dd7e865dcd2ffef95bcc5771c17fe9212fa08b39c2cecb5fe",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/packet_endpoint_list_mutex.go": {
+      "sha256": "d8c817ef485a0f774a8b6b652527d9bbb3026d536a8a082940775ea5df2b44be",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/packet_eps_mutex.go": {
+      "sha256": "33120a6848190b78099b8c8a4e636ff379aedd0aaa67e19a857e7d2812cf9444",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/packets_pending_link_resolution_mutex.go": {
+      "sha256": "370a9dd76ef47c0be51199eefef827fcd56d9d6f8eae170d85b153d262503096",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/pending_packets.go": {
+      "sha256": "c369ccc19eabe84865d48b9574fa31ba488ad684446e0c1d905ab43bea03b38a",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/rand.go": {
+      "sha256": "2bb71782f5c1f6264f65d3c464fb9b8405865231c9404a320f780c19f86930d1",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/registration.go": {
+      "sha256": "fd33324fee2afc6eddeb0187bab890748c48382a1aec76a243c23efa752ab62a",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/route.go": {
+      "sha256": "082a82d9ee52f017b4a31217bd5a9c81b36aeb8a5015461de717c023e234b507",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/route_mutex.go": {
+      "sha256": "1f1fe6084ea055d66f5e682c153d675e11f7077f8eb6925a313d9128cba56d86",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/route_stack_mutex.go": {
+      "sha256": "70f193b4ad6cdec6581d7d3a71a0c000888f42acd6a96b3eccb57050cc4a74c2",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/stack.go": {
+      "sha256": "409a480929f9cd4a47d35030914792275fa24d718f0ae66a7d051221a85c17b8",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/stack_global_state.go": {
+      "sha256": "e43e57b56a98179469d6a19dc75bbe6dff0df8cf996d70f04b8f62acc1561d10",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/stack_mutex.go": {
+      "sha256": "912eaf19473e8813cf4735cf25a3ece6c740614504a0517dcd96497f74dd1be6",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/stack_options.go": {
+      "sha256": "bc14a1aa90e104172ade1c752eb6b1cbc5eaf711cf6d4f3658e47a780f8cfa2f",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/state_conn_mutex.go": {
+      "sha256": "ee047a00364b3eb0c2dfcfca403ba786a55950cc8acb7a3797c782b23b6212ef",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/tcp.go": {
+      "sha256": "9d1c73ee10ec520b6bb0483958c3b8191f51fbdc719f06472a1cdf3738a968a6",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/transport_demuxer.go": {
+      "sha256": "c0b708c918581515df343288e4edd409a16f050d6df377f11971cdecf3411548",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stack/transport_endpoints_mutex.go": {
+      "sha256": "524c3b0d5d033dffa0548eda429706d8bda48b70b8a766f14dedd1d7e04c5844",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stack/tuple_list.go": {
+      "sha256": "ee892dec572cb4b7362638235084c3bf09d4f3179806f0283264d1ae9aa1e3ce",
+      "origin": "generated"
+    },
+    "pkg/tcpip/stdclock.go": {
+      "sha256": "93ae7236a7de199082ac788eb1b083bd189d7598cf2091304b3cbddafe08ef9f",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/stdclock_state.go": {
+      "sha256": "7a293b1d54f79031f970fb5c042b04ef7315868afd875690971cb5259c02ddb0",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/tcpip.go": {
+      "sha256": "12a5b05a68ba9528a2876be25c2d25505342f176674a1fcf6511e6441e58ebe4",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/tcpip_state.go": {
+      "sha256": "df9a7915e4a2360b293948b47c2d391a2c7d21e56191396ff67cddd20d802b21",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/timer.go": {
+      "sha256": "23979e60c9279e83819abaaf75d55dd97b3ec3f258b210dd4c8374a53892432c",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/datagram.go": {
+      "sha256": "4c4ec6f385da381fa24e514a3b29b1e5b929cb9ddffd7cb2d5f607bdf43408fe",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/internal/network/endpoint.go": {
+      "sha256": "0c0c06ec9cec4af8e16c2f81989c95b2e371cdba6f0d2dad3e1b5b3c10ece33f",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/internal/network/endpoint_state.go": {
+      "sha256": "e24c0ba015590fab30e874da92b1e1f5d914bed1cebfc90b26d2ff8f22737b5a",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/internal/noop/endpoint.go": {
+      "sha256": "ea41d2aa97f2f652950161a8d436416069c213711156bf81c58402ea9ece03d3",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/packet/endpoint.go": {
+      "sha256": "d285317404b52405a88ba8c43d2087834dad98d7c672ace2c1dde8e74dda8ea1",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/packet/endpoint_state.go": {
+      "sha256": "60b63f35e52ce76197b8bdcbd4963887d3756577899851ce3e8e03f2acb6baad",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/packet/packet_list.go": {
+      "sha256": "671a80dad3402c887af3bd819de30911a4b63d151c8dbd059358ed46bd1491d3",
+      "origin": "generated"
+    },
+    "pkg/tcpip/transport/raw/endpoint.go": {
+      "sha256": "8aa4b6bdecdd98c2e843808332d27fa02f2651b7b0a7c2236a1bdd6608073a9e",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/raw/endpoint_state.go": {
+      "sha256": "a729537fec58063d6d233808ea6b3ae08ad75f212a4f3c32dab7cc941cc56915",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/raw/protocol.go": {
+      "sha256": "9d9c79cacd877178a43cabe474267b81001c27f121bfc7fdecb9790ddc14b77f",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/raw/raw_packet_list.go": {
+      "sha256": "0910e6f596d13f6a0f031f7cbe5b8ebd47c860972e4fc3ad2a291b503ffe177a",
+      "origin": "generated"
+    },
+    "pkg/tcpip/transport/tcp/accept.go": {
+      "sha256": "a7c8100ebc72265656d3410a0d49c4f5545e1355752daf3ad11aaa81e83817b1",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/connect.go": {
+      "sha256": "d83d0af7b6398a12627d9435885ba28b72fe8ed70861ddfd94d01adae6aefde8",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/connect_unsafe.go": {
+      "sha256": "c92654c3dc3a1db47eb1f5eaae2d972c9e9db839e9018aab2f861432b6efb8ce",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/cubic.go": {
+      "sha256": "6c63bee3d9498dd03176b0b549667fcd2ab4ff0baed305313c49011fad8f3a78",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/dispatcher.go": {
+      "sha256": "8c502b4a9c05b36faf193fc48e0f47852b20f586534e121b54f16bb8b3d8fc4a",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/endpoint.go": {
+      "sha256": "1b049f2ef30386f0da4b353d71bcb9c125315adf6112e08bd6348de1908966a8",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/endpoint_state.go": {
+      "sha256": "5870b2403486c79b5377e22b4bd2eb16dd5952ee60b08c13a8265d1786420658",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/forwarder.go": {
+      "sha256": "9d4adc0aee164d15bd92cc2f7ddb66a95846e66ec76ddf6b6c8b87d499c96162",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/protocol.go": {
+      "sha256": "68012804b325eac9eaa8eab09cb11d994424d9630608986a9b4c7883027f9ce7",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/rack.go": {
+      "sha256": "4ede4ee27fbf35c709e7dc1aeca4a3f98916b17e8879426f44cc5f81fc93a99f",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/rcv.go": {
+      "sha256": "fa4d46af18b30f8409e56e3cc427b394b14c76f51d01896d5c533217717f706f",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/reno.go": {
+      "sha256": "e4e7f63fb25b131a81ecdb001e373383881de1f15742f330c2192badd8db2a9a",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/reno_recovery.go": {
+      "sha256": "d3efb50ba458432a0926cd775221e4b42b35b0906444d454d1d775f8979f8a77",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/sack.go": {
+      "sha256": "6657232d172fe184164f982c88d6870bb1152d7c1e9c4a36998a9c4fde36b3a0",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/sack_recovery.go": {
+      "sha256": "4f8380eb4728c433e141321a8fcd8612be8f7d80b003b6f66ea2c6a82c55496d",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/sack_scoreboard.go": {
+      "sha256": "dbef16ab2ab455d203e9c100b6ba11e50d7eb4ddce6f8d6e04c96965acc2d198",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/segment.go": {
+      "sha256": "190375aaea206b82291a76887e54cbb0263ed62432b0586567954867df9dccd1",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/segment_heap.go": {
+      "sha256": "660ded65b5e290981fac0077c56d668273fac5c71d31e34cd119ce0e3165cb96",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/segment_queue.go": {
+      "sha256": "d01d865f15e8fc388f1e7dcac5815fe4275774df9c1051ee1ad13f6f36a38c8f",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/segment_state.go": {
+      "sha256": "998a1c8d7092d21a22fc2bcf3220ecb3f1e585de9a6c519384833ddac498a3fb",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/segment_unsafe.go": {
+      "sha256": "f5809fc5357ae5d55da4de2a764191250fe980ade84787bf160bbd066c3f270a",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/snd.go": {
+      "sha256": "3538fcf06f3b7d6f726677942888de62a734288f676b631cea250d9128518638",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcp/tcp_endpoint_list.go": {
+      "sha256": "eb345886988f0b2bdc614a3d69572b6f732c6ee787f8eca4fb5307cbe0c8f8cd",
+      "origin": "generated"
+    },
+    "pkg/tcpip/transport/tcp/tcp_segment_list.go": {
+      "sha256": "979fca46f3b79ddc62c73f95aca70d6c336d9365e80a34f43bd009edbd708fe7",
+      "origin": "generated"
+    },
+    "pkg/tcpip/transport/tcp/tcp_segment_refs.go": {
+      "sha256": "0f58f9003e611202a0506cfa5fc659cbf78a157b77d80d09f826237da3306348",
+      "origin": "generated"
+    },
+    "pkg/tcpip/transport/tcp/timer.go": {
+      "sha256": "a1d8c227529e284b7c9d01f7784b7815e710a6ee8cb3ca0c0174b64fb46797f0",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/tcpconntrack/tcp_conntrack.go": {
+      "sha256": "147c063767f142c98ad2bfbcdecf3e462e84bcf2d34a27b5d9ca0ac29190d761",
+      "origin": "upstream"
+    },
+    "pkg/tcpip/transport/transport.go": {
+      "sha256": "bb7bb859026819790b96d4e387266287f05dd7cda107cb76dc9de6ac36032e88",
+      "origin": "upstream"
+    },
+    "pkg/waiter/waiter.go": {
+      "sha256": "cb7877c4cbbe9f6de7bd6ef4d7fde0c95e845180dfbf0110bf509f69240e3d3c",
+      "origin": "upstream"
+    },
+    "pkg/waiter/waiter_list.go": {
+      "sha256": "7cacc1da655d2bbd6112825a07c92bff6087b3fa6a86a6372996318cf7e4a3df",
+      "origin": "generated"
+    }
+  },
+  "vendor": {
+    "go_version": "go1.24.9",
+    "external_modules": [
+      {
+        "module": "github.com/google/btree",
+        "version": "v1.1.2",
+        "upstream_go_sum_entries": [
+          "github.com/google/btree v1.1.2 h1:xf4v41cLI2Z6FxbKm+8Bu+m8ifhj15JuZ9sa0jZCMUU=",
+          "github.com/google/btree v1.1.2/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl761Gm4="
+        ]
+      },
+      {
+        "module": "golang.org/x/sys",
+        "version": "v0.17.0",
+        "upstream_go_sum_entries": [
+          "golang.org/x/sys v0.17.0 h1:25cE3gD+tdBA7lp7QfhuV+rJiE9YXTcS3VG1SqssI/Y=",
+          "golang.org/x/sys v0.17.0/go.mod h1:/VUhepiaJMQUp4+oa/7Zr1D23ma6VTLIYjOOTFZPUcA="
+        ]
+      },
+      {
+        "module": "golang.org/x/time",
+        "version": "v0.5.0",
+        "upstream_go_sum_entries": [
+          "golang.org/x/time v0.5.0 h1:o7cqy6amK/52YcAKIPlM3a+Fpj35zvRj2TP+e1xFSfk=",
+          "golang.org/x/time v0.5.0/go.mod h1:3BpzKBy/shNhVucY/MWOyx10tF3SFh9QdLuxbVysPQM="
+        ]
+      }
+    ],
+    "module_files": [
+      "go.mod",
+      "go.sum"
+    ],
+    "probe_source": "package main\nimport (\n_ \"gvisor.dev/gvisor/pkg/tcpip\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/stack\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/header\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/transport/tcp\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/network/ipv4\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/network/arp\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/link/fdbased\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/link/loopback\"\n_ \"gvisor.dev/gvisor/pkg/tcpip/link/channel\"\n_ \"gvisor.dev/gvisor/pkg/waiter\"\n)\nfunc main() {}\n",
+    "prepare": "Create a temporary module using the local go.mod, go.sum, probe_source as probe.go, and a symlink named upstream to the local upstream directory.",
+    "command": [
+      "go",
+      "mod",
+      "vendor",
+      "-o",
+      "VENDOR_OUTPUT_DIRECTORY"
+    ],
+    "excluded_globs": [
+      "**/*.md"
+    ],
+    "files_sha256": {
+      "github.com/google/btree/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "github.com/google/btree/btree.go": "e925a945eafec891f20fa89fd33530d6333666ad90251c0365c5d26115658532",
+      "github.com/google/btree/btree_generic.go": "b142f61abc330e951155eb476dbda696849808b26fa97005c1609daedcc1e48f",
+      "golang.org/x/sys/LICENSE": "2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067",
+      "golang.org/x/sys/PATENTS": "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc",
+      "golang.org/x/sys/cpu/asm_aix_ppc64.s": "5a50f8f52ea89a7c638bdd6798f576523ecfc1e4ec2cb657d445f1a7dc0dfab2",
+      "golang.org/x/sys/cpu/byteorder.go": "825146fd4557b1cbd8161fa28bb4be8820089848d695316edeecb7fd5a551f8a",
+      "golang.org/x/sys/cpu/cpu.go": "2cde798de4d6010a7faf9bd5e0c6abcd9a57b9ca0bdd82ca58d38b7c8027cf65",
+      "golang.org/x/sys/cpu/cpu_aix.go": "1e9265c7703fe4b8b2bd6813e05f2fc15a83eb60e237dcafa0911b5b19a7e25f",
+      "golang.org/x/sys/cpu/cpu_arm.go": "23e6d65d2ba6bf988f6413643cb336b49b438b2b15659c0b22c2d0c63a25e3c0",
+      "golang.org/x/sys/cpu/cpu_arm64.go": "7af15eb3d3f406ce6ac3cfe027295dc8485e7630c8214d7172969f8426649827",
+      "golang.org/x/sys/cpu/cpu_arm64.s": "6fc0c6ee0dcf741981018271639085f94e91cd955207ff6acc03a1ebbdc16c83",
+      "golang.org/x/sys/cpu/cpu_gc_arm64.go": "6316b8b49d85239203bc4b8e60617a4420bb3f4769a30017128fd62293688e9e",
+      "golang.org/x/sys/cpu/cpu_gc_s390x.go": "9af08f2d1f95402635813d6303faae72ddd1218fc27115252002282da415f7e8",
+      "golang.org/x/sys/cpu/cpu_gc_x86.go": "21711aec00bd43881cbf8b233763adea3db57f17631eb303ec706b6948c43263",
+      "golang.org/x/sys/cpu/cpu_gccgo_arm64.go": "db9c59162435505021c13a5f0a3c78cb4acbf611032746fa5c637e487789511b",
+      "golang.org/x/sys/cpu/cpu_gccgo_s390x.go": "89f09aa36fdb1fef1a4ec171178cc12daf4f49e6ee368fec496c482d04ddf145",
+      "golang.org/x/sys/cpu/cpu_gccgo_x86.c": "50585132982aa1dda61a887bb62f468a1a843cf1993d59a4b0fe6ca2e8a5c8f7",
+      "golang.org/x/sys/cpu/cpu_gccgo_x86.go": "63076f1a1b8669db58e902ddd9653fcccce44fe046f0c62574224c2a2d2d6729",
+      "golang.org/x/sys/cpu/cpu_linux.go": "cf0f4c7211c4cc912689fecbd30bd4747b6dadf577b065ac03823d74ae1ac870",
+      "golang.org/x/sys/cpu/cpu_linux_arm.go": "5c2f68fd8e53218eb96b8d67375564242a6bf825021a4ecbc8347af6f47898c0",
+      "golang.org/x/sys/cpu/cpu_linux_arm64.go": "ee480c4f8102228249f8389f96b2f6b869504e09fbf80b245cd9144df9ae3050",
+      "golang.org/x/sys/cpu/cpu_linux_mips64x.go": "2527fa939ae3ba4ff7a7a5190c865cdde199d079e5f25b7aa52b1b56e4e11016",
+      "golang.org/x/sys/cpu/cpu_linux_noinit.go": "7dc9069abfc5566ac4a0c2642cce5650d86fea693f62af356ef536915e1573ec",
+      "golang.org/x/sys/cpu/cpu_linux_ppc64x.go": "01d1a98f48bec3bbb204e88898ba6b5441d30671cb502790e9091471d25d304a",
+      "golang.org/x/sys/cpu/cpu_linux_s390x.go": "290f658b0d8e7e9dd93d3b908cd202f13b3a4f228071d4211f4e1947050dbbcc",
+      "golang.org/x/sys/cpu/cpu_loong64.go": "9e9698be08b0bd12c6f33f9e470c8214b0c597d339e211f4432292a8fcaad76a",
+      "golang.org/x/sys/cpu/cpu_mips64x.go": "77a333aebca444ef9f718d27df30422a9ac88cba29add1029c30d3dc1c6dc781",
+      "golang.org/x/sys/cpu/cpu_mipsx.go": "35bb6ba0d168ee41f3763110d65e39e8f6271995b59e6422dc65690fb69e2a9a",
+      "golang.org/x/sys/cpu/cpu_netbsd_arm64.go": "b250e2406e45f0c972605266c3d67dd7a6ad614cb0fba5467d87facf62464436",
+      "golang.org/x/sys/cpu/cpu_openbsd_arm64.go": "681c260436ffe0d3d591bc99e9e08a3218e0017589552a7f6a374fcd4a54aad8",
+      "golang.org/x/sys/cpu/cpu_openbsd_arm64.s": "5ab9396eff64294fd703389dfae36d4d794f6261c79b6cbfc347699b38f361cc",
+      "golang.org/x/sys/cpu/cpu_other_arm.go": "54da156f719d6aee6e14693c79a062680db425f5580d6222d56e57c53e228ca6",
+      "golang.org/x/sys/cpu/cpu_other_arm64.go": "615305a105429a427461329ee47fe30ac1e0e7db93edb3a624a2d43069224290",
+      "golang.org/x/sys/cpu/cpu_other_mips64x.go": "f0ff8ddcebee1e3652369ff24d1f09c22702048266e0c64e0ebac908247c0829",
+      "golang.org/x/sys/cpu/cpu_other_ppc64x.go": "0baab277f0a08d9b958cd1dc3c06f35ebd63c453bfff47adb65e7bbdbf94cb97",
+      "golang.org/x/sys/cpu/cpu_other_riscv64.go": "f4595d128c37d0b779b788170d6e7976b0b488644b3df07774c0ffbfb4fac28c",
+      "golang.org/x/sys/cpu/cpu_ppc64x.go": "63aa31373ef16a2ca856ca2a1e54496d4cc91602ebf64bf5df99fbdfc334a896",
+      "golang.org/x/sys/cpu/cpu_riscv64.go": "04d8fc187abb0d1caea131cd5d49bff0aff2fa4174d19f05f9daba1b4c7a3c1c",
+      "golang.org/x/sys/cpu/cpu_s390x.go": "0abc36c54a82044ad48a406a2828e522f24b70247c922a79330cf8f616debbef",
+      "golang.org/x/sys/cpu/cpu_s390x.s": "2ab869aa3b38626aba388fa6db352a3be80f1efdfd2085bdf97c2ef594a5e777",
+      "golang.org/x/sys/cpu/cpu_wasm.go": "0da8add0ce546dfed3a844f94ce693137b6833712c016561f598e6d8b08c474e",
+      "golang.org/x/sys/cpu/cpu_x86.go": "ec2bf2e0967876cbb696c364160f7697a904b243e8160f4afc2f471e4ce0d37a",
+      "golang.org/x/sys/cpu/cpu_x86.s": "5ba35bcee387a818c370484f8e3a09b6eef842d7b5b110615dd758cf5e29f30b",
+      "golang.org/x/sys/cpu/cpu_zos.go": "ff82e534d4d81726e13f34919386becdcb65cb9fc24c0f5835314e00fe13070d",
+      "golang.org/x/sys/cpu/cpu_zos_s390x.go": "53b684a51586ff413570961780bea6526a6eab2568dce27c15efdf0d8e421d05",
+      "golang.org/x/sys/cpu/endian_big.go": "005d2761cef8d501304f73be92a7f43174bf738a380c9d5d7bc0cac926075f57",
+      "golang.org/x/sys/cpu/endian_little.go": "c6bc70c372d9e1fe86fcf295f406b17bf04bf8d1af25c2456f58520cdaef3be9",
+      "golang.org/x/sys/cpu/hwcap_linux.go": "4101df793fddf76dfae477f917928008bc4a797446cd4ad44cde6e906c3f8713",
+      "golang.org/x/sys/cpu/parse.go": "2a7609201edd3538f89942ea8a32307c377d7937f6623bcba98d328986010e27",
+      "golang.org/x/sys/cpu/proc_cpuinfo_linux.go": "dfdf71a1c8d94e7cc44117cadb1cf6f66fa2e8cdfb873dd5f1d85831d19841aa",
+      "golang.org/x/sys/cpu/runtime_auxv.go": "d898ace395866bed261d403c8cd0ea6eab6d6d77f52042204957e389c38938cf",
+      "golang.org/x/sys/cpu/runtime_auxv_go121.go": "6eee9d1a593dce53d22545dc5d5f6ed9127a43e6568ef5f5521920946510d445",
+      "golang.org/x/sys/cpu/syscall_aix_gccgo.go": "a384f5e0e1f961a15295f30078e8c8cf16ec28672b659b7ff80829ccf8a2a848",
+      "golang.org/x/sys/cpu/syscall_aix_ppc64_gc.go": "33f76a8da28ee51d3db32944949fc2ddcb9870ba0f2d22d29732dfcf2a6ba119",
+      "golang.org/x/sys/unix/.gitignore": "cc0a4a6efa79e7f971f329717482d436e7f02657d0409c07fb476d698eee8d11",
+      "golang.org/x/sys/unix/affinity_linux.go": "fec0be0ae3217f48c812af387e8763f915ed129745f9d12711a95eeba505e1be",
+      "golang.org/x/sys/unix/aliases.go": "60a3395df41d847f89d96121d796eb2c87bedace2caaf3bafd7f71281b87b69a",
+      "golang.org/x/sys/unix/asm_aix_ppc64.s": "5a50f8f52ea89a7c638bdd6798f576523ecfc1e4ec2cb657d445f1a7dc0dfab2",
+      "golang.org/x/sys/unix/asm_bsd_386.s": "790fd7c184c61a23c71b47ca48c3c8ce8ea7b305be61e0c59f737c5e8672ce3a",
+      "golang.org/x/sys/unix/asm_bsd_amd64.s": "1fecd01932d872c0d4ec06178a1860ae12bfab8490056dcf0a9d7a16cd455531",
+      "golang.org/x/sys/unix/asm_bsd_arm.s": "aee4126e4b15f53515db886192f7ace1cce06c36b8b7956751ba3d08c3ecc92b",
+      "golang.org/x/sys/unix/asm_bsd_arm64.s": "f7740a9d925eccd280e54e7971a36508a7d2856d9ef996a394ad5cfd80bec8c3",
+      "golang.org/x/sys/unix/asm_bsd_ppc64.s": "7680b5f4d70dba1d2654b31e42b7d32d759991c41f733a294791b3b37e840323",
+      "golang.org/x/sys/unix/asm_bsd_riscv64.s": "706ba6d0c95ce47dcdbe2a5442d65777ef1b7c0e55280609060e78e2fadacb5e",
+      "golang.org/x/sys/unix/asm_linux_386.s": "9a114d3e93e4eb61429a28c38af9dbd7685c2aacf0bcf3bd85d02c945dbd0a8a",
+      "golang.org/x/sys/unix/asm_linux_amd64.s": "14c826e5d2db337e49c32e0b5a66317b58da198874a0eb950c33aac571e9573c",
+      "golang.org/x/sys/unix/asm_linux_arm.s": "31b76d65dc3f98d14bd6d8952161476fe6d79bd7c630243e1974f54e7586e5da",
+      "golang.org/x/sys/unix/asm_linux_arm64.s": "9d1514c08da093cd38b77f03ff5fe265c16500a42295b32c66509dc828a34045",
+      "golang.org/x/sys/unix/asm_linux_loong64.s": "e15e4ee47b7871b4dad52c86a33b4ee31116cbf593260b02b116215c68507c69",
+      "golang.org/x/sys/unix/asm_linux_mips64x.s": "ad37fe507bb5fe75649c60f438dbea75a9e67dfd87b013ba57eaa9eafc8e165c",
+      "golang.org/x/sys/unix/asm_linux_mipsx.s": "7f98956068f3f7687b3853b7308df8fc97ab5642ca2ccd7202313cd9f7a7093b",
+      "golang.org/x/sys/unix/asm_linux_ppc64x.s": "5a83d8878d016ac6dbc7f528669e9568697960f89ee89e62828f7c6274ed36cf",
+      "golang.org/x/sys/unix/asm_linux_riscv64.s": "cd59298164685165e72b5d3a92d744f14d41aa308c72d7ad2ad9aa2b4e2f59ee",
+      "golang.org/x/sys/unix/asm_linux_s390x.s": "f9205625a4e32073588696dda6e8971f2f19998b4bc076bce6ec08ee6d6eb26f",
+      "golang.org/x/sys/unix/asm_openbsd_mips64.s": "aebaf02e3dbc94f7969f085ce1708a33c653d1134929931b3db743ee324ab034",
+      "golang.org/x/sys/unix/asm_solaris_amd64.s": "fb0c083f4b4f98ed0654d6104bb5bcef5be5c6c4f3e53129246b33e82aa3babe",
+      "golang.org/x/sys/unix/asm_zos_s390x.s": "83674c8e8f51bcce2ad48e88872bb4b3fa0c51d7a9a84489ae51abce9ba1fc0e",
+      "golang.org/x/sys/unix/bluetooth_linux.go": "72ce84a68d3647cd34f04e9040861333ac9e9f9ac5b00008d41514c79da664d8",
+      "golang.org/x/sys/unix/cap_freebsd.go": "ee66b772df1a3a4502973ca9512dede096a91289330c377d562ebce014b1b2aa",
+      "golang.org/x/sys/unix/constants.go": "f3405abc7484992964143eac589b951132d8e3a90f8359fc1a6e9ddcc201aa8a",
+      "golang.org/x/sys/unix/dev_aix_ppc.go": "260c626e3d43587d50d577ca7387eb2d5b3470e9d092c99b984e4ace7a0ec5e5",
+      "golang.org/x/sys/unix/dev_aix_ppc64.go": "180e30bed1e9fc2a01617127f35eb0f45bfe01271f47508521be8377d13fda48",
+      "golang.org/x/sys/unix/dev_darwin.go": "9a0bc8af77b4325bb10b651e00b8f7974cc972d0e5456a370f2c46a56181ada7",
+      "golang.org/x/sys/unix/dev_dragonfly.go": "125802ffd01c98daddf86bd57960f51f7dadccb15b530c48e6a24f4f1c697fba",
+      "golang.org/x/sys/unix/dev_freebsd.go": "c246eb43233fd2e714c85e84407a084da2823d5a64e61313fd393d34589ef0f3",
+      "golang.org/x/sys/unix/dev_linux.go": "eec381cf025f58965728544dae5df9394d6bebc7e68572e429814c87ee6dd284",
+      "golang.org/x/sys/unix/dev_netbsd.go": "f712a720bab3f9598c897c45e389c6666998899b963c05892fc2e12179cf1ca4",
+      "golang.org/x/sys/unix/dev_openbsd.go": "bc0456ed97d8bb58bed6b4b70959e04215d3393596d92b33a7aa515238349dd1",
+      "golang.org/x/sys/unix/dev_zos.go": "387b8e9ec6361dd3176e279ef086a0aa6f3c47f1059250b319edbb2939dc9cb8",
+      "golang.org/x/sys/unix/dirent.go": "03e3b15a8428e2f1520386291052fd30e5d74ecb4d78c724bae7953d71425be1",
+      "golang.org/x/sys/unix/endian_big.go": "e3301465531d68ae0625eb52b10d0056dcbeb55f02c275af76a423e70c0b684e",
+      "golang.org/x/sys/unix/endian_little.go": "bc06276262c57cf21e35c13ff2f5fdc96c18feb32a055c6201edfa76e95c967f",
+      "golang.org/x/sys/unix/env_unix.go": "bcb73ccfc5a8dae1f59e4debba69e0f600155b947f358c939bc753443a7a8007",
+      "golang.org/x/sys/unix/epoll_zos.go": "7a9837f5092c0e9fedbff6d141e6a724add1e0986080369109803238893c5bce",
+      "golang.org/x/sys/unix/fcntl.go": "e8d84df0c6ed38a56014cc73d431aa973f1d298169735eaf9f7d42cbb26f7768",
+      "golang.org/x/sys/unix/fcntl_darwin.go": "fb6aa54ed72a392548bcd7c79a10ce16e9ed70da90492ef13346e2419fa52d3f",
+      "golang.org/x/sys/unix/fcntl_linux_32bit.go": "012288300cc487e655953e6c18adb05252b3ab97f655b30f282fb27ecb9375f5",
+      "golang.org/x/sys/unix/fdset.go": "730a0d9937b101605965406f3671cbf2b812210f5681b829ef80ba04e85675cb",
+      "golang.org/x/sys/unix/fstatfs_zos.go": "eccfc3e7fb5eab56ee4443225d5cc87fe73cc93ceed629e068d1479c1cacd396",
+      "golang.org/x/sys/unix/gccgo.go": "e2fa0c806b04a17e3e3c42865d85d825c391871dc6517e5aef10a13f4c7dc977",
+      "golang.org/x/sys/unix/gccgo_c.c": "3bea4e48ed46901e180e143da42b8380392f50f5ac428022a64bc31899ec1a81",
+      "golang.org/x/sys/unix/gccgo_linux_amd64.go": "f958825fc376f98f51562efa821ef42d35abd47d05a99a12c59a0b5756bc1ce6",
+      "golang.org/x/sys/unix/ifreq_linux.go": "732132edefa39962b6329286afcf187b8c25cfcd8140691079776922804320dc",
+      "golang.org/x/sys/unix/ioctl_linux.go": "92077ae06dab77329e5d7d6ed876e745497cce67554ad5e86145d7471eaa9a9b",
+      "golang.org/x/sys/unix/ioctl_signed.go": "41979a4113d03024368c7415ea941d032cba902735a046bf9f31d51ecce53faf",
+      "golang.org/x/sys/unix/ioctl_unsigned.go": "ff4db0e00a889cab526a1fd70694f8063d72f885b0a8ae3b3ff5483a63ae8df8",
+      "golang.org/x/sys/unix/ioctl_zos.go": "5b92dfbd38c982b63a7c71e4291d20176501f7c1117df19721c1cbc14de86266",
+      "golang.org/x/sys/unix/mkall.sh": "c81aa86e5c8f168f0281b9d0db94ed9e4f1a8e1b6ea1267f1c356d0e594d5537",
+      "golang.org/x/sys/unix/mkerrors.sh": "68b19521c18269f9b65c08b76439c317ccfd04dd5f6eb51d88c0920b25ab56e1",
+      "golang.org/x/sys/unix/mmap_nomremap.go": "60ca2363c00c17e2d4d014cff79ba7d34423726717fd9be71ffd5d440760d1e2",
+      "golang.org/x/sys/unix/mremap.go": "d625f8710f0cec15eac4558e6a4fc3bff85bb0dd7718195d72a476c4e0b12638",
+      "golang.org/x/sys/unix/pagesize_unix.go": "2e8d31305cf11a86e96b5f3013d65451a259f39436e1ef75c4d7b5722ce5ca71",
+      "golang.org/x/sys/unix/pledge_openbsd.go": "e90f0adacfae47941c205d45c8fc04ef2095530850f966f9a074fd794a250d33",
+      "golang.org/x/sys/unix/ptrace_darwin.go": "61eab9ab1e3d5d24b8e3545352e97afa0f76a77a578f75fb078026617444052c",
+      "golang.org/x/sys/unix/ptrace_ios.go": "3a02dde1da1081aee268293d7f8bc6742e5dbeb4cf77fa44bdab52c0217c47ff",
+      "golang.org/x/sys/unix/race.go": "08df3ead4ae451092de5c3c04b4c2054376426f79a987e2dbe73a646dda13646",
+      "golang.org/x/sys/unix/race0.go": "8a78192af2b20cd177f78e3761e10d66567373cef3b7671aa3c7912d65de4c90",
+      "golang.org/x/sys/unix/readdirent_getdents.go": "50e29bed47a256b79cb3754f43d0f8c1a5ea762e400bf809d0eb44d16ddd4714",
+      "golang.org/x/sys/unix/readdirent_getdirentries.go": "14a17eb224e3d21156334bb9eb9ed6d246d7b955b5886c24fa8bbdcb2269d0d0",
+      "golang.org/x/sys/unix/sockcmsg_dragonfly.go": "ca6c99e3061644a02a28d20b6b8e6eb4aa50490511528a6b34cf7070f0f44e2c",
+      "golang.org/x/sys/unix/sockcmsg_linux.go": "51d948aa226aa043c2760288aa883f9dbd53b9d65cf8bc20215146fc016dde6f",
+      "golang.org/x/sys/unix/sockcmsg_unix.go": "7863093bfa7ec9e564c36992fbf2b7c97244c84d406e5fdc60b72c56a23af396",
+      "golang.org/x/sys/unix/sockcmsg_unix_other.go": "73f23d4f0c002e24160530515a45f46bb6fbe8728cc79b135a8c6956d5c8458c",
+      "golang.org/x/sys/unix/syscall.go": "41abaa37d079eee890fb7803dde876a19ba3acdbadf41f269ae8ed0d73ca0e37",
+      "golang.org/x/sys/unix/syscall_aix.go": "e0eb80bf5d4fef30966c73521a39d5504d80adc7788990d0c9e74e197efcf99b",
+      "golang.org/x/sys/unix/syscall_aix_ppc.go": "4bb1d071cf56d0f31a9018d9dfbe96d268a8da5f5b00a227cdbb688c21717a80",
+      "golang.org/x/sys/unix/syscall_aix_ppc64.go": "105ad1ebe5dabeafad78d102afcc6231e674e81dbe157f4a48e7c3373e23dec0",
+      "golang.org/x/sys/unix/syscall_bsd.go": "53d6db23c6307444ad18512ee160159c175608c0d424a86ec22dec6b28eeda65",
+      "golang.org/x/sys/unix/syscall_darwin.go": "f61acf04434e51e95d004b487e4899fb123547abd913a54236b2f884f5529811",
+      "golang.org/x/sys/unix/syscall_darwin_amd64.go": "7a180893c051cc50d668414ce2ae60da968b7303aa3b1ebb816fcb0619b7faa5",
+      "golang.org/x/sys/unix/syscall_darwin_arm64.go": "ca9f22a90e5e81a736c0ad500f015b139cbb05a23ffdbc39906c6feb6975244e",
+      "golang.org/x/sys/unix/syscall_darwin_libSystem.go": "c91ca1aacbd9f95471cff68d8b88f86506c2919e04125b97565449c3e2e1741d",
+      "golang.org/x/sys/unix/syscall_dragonfly.go": "c80e592d527f7e27840509603059731990a0242f19f37f51f2908c87b82bf6dd",
+      "golang.org/x/sys/unix/syscall_dragonfly_amd64.go": "edbdb3562f740dcdcbadc0e8a651841429d5c7342e67b8063c6cea0edf871754",
+      "golang.org/x/sys/unix/syscall_freebsd.go": "cbeb77dec79fac093c4d384ad6f330f132d129edcbf0ef0c4c7321a345381fcb",
+      "golang.org/x/sys/unix/syscall_freebsd_386.go": "2ad1792d561743e033461fdfe16e29756318baf5f4d0ffb76b04f8cca00ae8de",
+      "golang.org/x/sys/unix/syscall_freebsd_amd64.go": "d57c9f92d30c8cef868ec6ef999bc57ea7e244e9324cd230b2deb5ff0c49bfb3",
+      "golang.org/x/sys/unix/syscall_freebsd_arm.go": "3cf2893961f37c2368365b6e89b586bdf3ec73becfe0c4c4f6d0bc702d61d731",
+      "golang.org/x/sys/unix/syscall_freebsd_arm64.go": "f3016c9d290e207f21023e6afe743e981dfcf3218418db2e62808dc3f52e32de",
+      "golang.org/x/sys/unix/syscall_freebsd_riscv64.go": "6d5edb901717e9316090f160657eed229dd5674e9ce619350dd97fee75c5fccb",
+      "golang.org/x/sys/unix/syscall_hurd.go": "1deff496d06247a591b292fb32bb0f5ec9c1f4a53f76bd5a97653bca5f195a06",
+      "golang.org/x/sys/unix/syscall_hurd_386.go": "bfe9660fd2a5a19be10df94c096fcbc1bcf63908b118c22d990df834297999f8",
+      "golang.org/x/sys/unix/syscall_illumos.go": "883dd53a9104fa6ea5dbc3363349d8465ed32663e63f2907d34f59f48dcb4e75",
+      "golang.org/x/sys/unix/syscall_linux.go": "497862dd30c9be4c5f3bf980d7ce0d76a838dc45b1dee04049baa6a958baa3a2",
+      "golang.org/x/sys/unix/syscall_linux_386.go": "5ebff619b691fdf91ac27519af156c4864d5bb780da5febc38a9b7bc101e86c3",
+      "golang.org/x/sys/unix/syscall_linux_alarm.go": "eede15c54c7c4dfc0691ae0e646fd31aca15bfd72f53783081e829cd150b19e0",
+      "golang.org/x/sys/unix/syscall_linux_amd64.go": "726898c3fc94154dfb2e0d1f96ff112821fe748bff1c3ed5b55f58aefc404729",
+      "golang.org/x/sys/unix/syscall_linux_amd64_gc.go": "6c5b86f3c4aa3dcf8619c5d444491414f72e014767e57fd9ad62f57653f4d837",
+      "golang.org/x/sys/unix/syscall_linux_arm.go": "e56137fb527f9ccfca6d63caabf621383f97fc7300ccb8aadd0d38816f374736",
+      "golang.org/x/sys/unix/syscall_linux_arm64.go": "d17ef10bdd9203e9edbe248633e0bcb6cd60fc2cfe37c5cd82dc37585376a87d",
+      "golang.org/x/sys/unix/syscall_linux_gc.go": "41a54001d221205e9f1538066105b46c08cd329e85d4529426063961daa86235",
+      "golang.org/x/sys/unix/syscall_linux_gc_386.go": "4b7f4eb1f9ecf86005b6aafbe0aed40dd9a0eef685ed86bb808afb25f15cfb7e",
+      "golang.org/x/sys/unix/syscall_linux_gc_arm.go": "91a8f7ff35117a087e3cf4a1ed21474d58294f36ba339ecc1fce4e0b955181f4",
+      "golang.org/x/sys/unix/syscall_linux_gccgo_386.go": "d0ba74e31927265f5a40fe5f331d3c68a012a87c4ad3cbe459c474f96bbc5537",
+      "golang.org/x/sys/unix/syscall_linux_gccgo_arm.go": "1e235d97c691118af96a10ef1271e0eab2e77a8e70b329be2a798517825b6952",
+      "golang.org/x/sys/unix/syscall_linux_loong64.go": "cd4467cbe2b0b9b117ca6e1e4b2d871bc592c579d2a547df60446f2d7fe76c45",
+      "golang.org/x/sys/unix/syscall_linux_mips64x.go": "f9d7288743218b0cc5077844164087f7c2c124c592036f116f991ea62f47c8bc",
+      "golang.org/x/sys/unix/syscall_linux_mipsx.go": "1222512a8caceb2c82273cede87622c66b7beff1de9e1d200968ab1f73fb0f61",
+      "golang.org/x/sys/unix/syscall_linux_ppc.go": "c51528b4811277557f3f0f4a9b69b9d938e6b7adcfe66cc465c61e12762f1f48",
+      "golang.org/x/sys/unix/syscall_linux_ppc64x.go": "bcd37d7547c7f2038eaf1a70bb5084e79bbdc12f6e83a27f4c8b4438e5db9f0e",
+      "golang.org/x/sys/unix/syscall_linux_riscv64.go": "9afb6bc5ea5ab652c6ed0ed4d89b958e163b38ec1e10c4977cfce4b836f20519",
+      "golang.org/x/sys/unix/syscall_linux_s390x.go": "639bb4b84919ced0a37a6adcf2c650faca22c2047469c6be49ceea41b889e59f",
+      "golang.org/x/sys/unix/syscall_linux_sparc64.go": "0b3ec8e477c2f7944cbf8803379902e38e8cd4827f4f37bbad821be5d456fbaa",
+      "golang.org/x/sys/unix/syscall_netbsd.go": "f7bc86b8a1d4b9fe4ca3cca33150e5e6490592849306fceb7dcc549e8b613b27",
+      "golang.org/x/sys/unix/syscall_netbsd_386.go": "d3172691c063016fb6c22284085f61e59cb44bd9f705a6c8ad610f960db7215b",
+      "golang.org/x/sys/unix/syscall_netbsd_amd64.go": "36e0dc5f9f9b24f6bdaabc811f444e4c226325ac67332699027884b4de429b1d",
+      "golang.org/x/sys/unix/syscall_netbsd_arm.go": "92883018b17ec95c903cc1204498f24eb3e54bffed060963e907666e8edae23f",
+      "golang.org/x/sys/unix/syscall_netbsd_arm64.go": "0c78cdd9794b69d4936425b6296ee9945d56cdc42a2dcdd7f632db7ad6f82312",
+      "golang.org/x/sys/unix/syscall_openbsd.go": "27e16e5e97daa0d01b256c9a7d68f8076fc9c6e46be05465179a327ee997a3ce",
+      "golang.org/x/sys/unix/syscall_openbsd_386.go": "cb655debbaf5b4e3a1e4097542c82c80021d85ae789eda1a021f369afc081828",
+      "golang.org/x/sys/unix/syscall_openbsd_amd64.go": "0c9ce3bd3a1ef3e3ebfe138dc118711f0bae444a4a6b875c65bcdce98e758abe",
+      "golang.org/x/sys/unix/syscall_openbsd_arm.go": "844a7e43d9ff569b7c77c1216adc94662afcd25934a82249be35cea34a8ca400",
+      "golang.org/x/sys/unix/syscall_openbsd_arm64.go": "f899973d6beaef91ebf443c48825b44ad013816ff61d521f1efb79f73fbfb60d",
+      "golang.org/x/sys/unix/syscall_openbsd_libc.go": "8f249670f3576e501a7d9d9efb839e8dff2f3f5b4cd1b0811d512517c682f219",
+      "golang.org/x/sys/unix/syscall_openbsd_mips64.go": "bc6f44bc01d924993cca7bacf74486598b71c2aa3a6b82357c51ecb36b2a569d",
+      "golang.org/x/sys/unix/syscall_openbsd_ppc64.go": "0c6873a1bd84d6fde93cfda412e16c8a67ad00d42fe11afc4a429954d379a98d",
+      "golang.org/x/sys/unix/syscall_openbsd_riscv64.go": "b37288a7b7d1c3e8d947af473c1d438bba8c33af933524d82116261b5d1cda1f",
+      "golang.org/x/sys/unix/syscall_solaris.go": "34d8ce5f072384850072d8ec7585ee97bc2d72434eaea8ef1fb40262809a3abb",
+      "golang.org/x/sys/unix/syscall_solaris_amd64.go": "e9d156d6665945ff7f5fe2b6602d31923664e260ef7b8e8cf2063ab6d2ecf8a7",
+      "golang.org/x/sys/unix/syscall_unix.go": "52f58b3668985f333ae02c677b460963db74f68ceb5d43af6567fbdd79b5ccaf",
+      "golang.org/x/sys/unix/syscall_unix_gc.go": "8b7592bca0fff629f9bb6f2c78c4ec8810f989e04b29d76ebd1ff81efd34db5b",
+      "golang.org/x/sys/unix/syscall_unix_gc_ppc64x.go": "eccdc8f6dfce151bea174bb9bcb14bd3ace20c96b893cdf34a419d52052227b7",
+      "golang.org/x/sys/unix/syscall_zos_s390x.go": "9bb315992c31aaff0066fbef6c277f42bebda2cd635549e739e5950c5eb9b309",
+      "golang.org/x/sys/unix/sysvshm_linux.go": "8f932aac3521059ca3b4156c78b1ec45f1976972d1f70dee14375a1b7a507e44",
+      "golang.org/x/sys/unix/sysvshm_unix.go": "cb87f9393281dcbba9b5724bf0c529e6fcae1a1ac8657ab7f7acb15fd2b709b2",
+      "golang.org/x/sys/unix/sysvshm_unix_other.go": "2d4d3650fce82f476a6e7445fe4810c2603cd661cdfb984430288d8c5e3f9223",
+      "golang.org/x/sys/unix/timestruct.go": "d0d07c2481ce2692f4e5728d65ccab1d105ecf64f52ac6b9a923ef106088a249",
+      "golang.org/x/sys/unix/unveil_openbsd.go": "b195b18022ffb7f5120c89b2e874ebaae9425ee73bd15e5d6e172cd4daaaf086",
+      "golang.org/x/sys/unix/xattr_bsd.go": "b6f5db793b511dab8b925b61165983980b7679d897d39f9e44a2277e61e00ac8",
+      "golang.org/x/sys/unix/zerrors_aix_ppc.go": "e05dab83828668d3732014abe9f1e11f62c218990fb9be4f598425c0c1cd49db",
+      "golang.org/x/sys/unix/zerrors_aix_ppc64.go": "630c6a0a9f909c1138f6008a045affe5df1a3308f2fc1b321fb4fe3916265e69",
+      "golang.org/x/sys/unix/zerrors_darwin_amd64.go": "fab8f5a86e8c84502a7978327a57b65423e84cc50da33c0cdb5020e23411d7ec",
+      "golang.org/x/sys/unix/zerrors_darwin_arm64.go": "73c5828ef7f395531381fc908e8869b21564d2cc9c02382ae6714a2d2f46a2ac",
+      "golang.org/x/sys/unix/zerrors_dragonfly_amd64.go": "3884e33b8c394639bc8ef32d436df7a1520ecffbcc4ce2f4fab77eb1c3cb97ca",
+      "golang.org/x/sys/unix/zerrors_freebsd_386.go": "007480fe44b8d12f4048903351e35d4d6a3eab0889aac620dcd33cfde0b36faa",
+      "golang.org/x/sys/unix/zerrors_freebsd_amd64.go": "ac896c1e7c7714ba8ab2087bc827a601a6c8a92dd0420c9c56744d2ab88bff4d",
+      "golang.org/x/sys/unix/zerrors_freebsd_arm.go": "42373bf5c7521282ee975bf8797b6e47dcc6b9685e213e185021c1789adca8c2",
+      "golang.org/x/sys/unix/zerrors_freebsd_arm64.go": "7b0db98e291065f74f491fbb408c99f7af7f99208a6e3fd2ccca8f6bccb04b56",
+      "golang.org/x/sys/unix/zerrors_freebsd_riscv64.go": "00b371a983b3502c066b0c0d75a911f79f84aeac30923f7a7a5283ca94755bea",
+      "golang.org/x/sys/unix/zerrors_linux.go": "50e7097feb7fa5937297dd6bfd595c9a07f39f08001639c703d1e7fdec8cef02",
+      "golang.org/x/sys/unix/zerrors_linux_386.go": "d3143c7950c35d0eec316669d48dd3a236aee3e4656e872cfca3977119f04a37",
+      "golang.org/x/sys/unix/zerrors_linux_amd64.go": "936bece89ab23dac161963f936a79dfc00b2353e047eaa5d4f1ab7c18e2ab803",
+      "golang.org/x/sys/unix/zerrors_linux_arm.go": "b293bd54a62f2d9104b0244f2b4140b23da73902916b5c79091a34ab6831477d",
+      "golang.org/x/sys/unix/zerrors_linux_arm64.go": "017fab9dc772e94ce579c5b076ccfe09bf56cad7c3b7de776abb7462df86c7c4",
+      "golang.org/x/sys/unix/zerrors_linux_loong64.go": "cc4951318b238e1f90fa665432eb89ad1cf6b9d5288abdf80b33fa382a98adb3",
+      "golang.org/x/sys/unix/zerrors_linux_mips.go": "f433bb64c948dfb04b844f79b6f6e18c640214d45e7abaaa8b19b6556b1b05c1",
+      "golang.org/x/sys/unix/zerrors_linux_mips64.go": "19125ecf94a0721ad4bcd33d851472136d8ad4f178c5935e1879a18f544cf7a0",
+      "golang.org/x/sys/unix/zerrors_linux_mips64le.go": "057848a397460f5fa1a24ae063f49ae0e97ceaa216430dfc2954ec52d4036cda",
+      "golang.org/x/sys/unix/zerrors_linux_mipsle.go": "93839c371461c65ccf18827098fa759d7256c80b2690adcdcabb277c04c009dc",
+      "golang.org/x/sys/unix/zerrors_linux_ppc.go": "8eb4060a172ffd1557719048fced10473f948c2ecae28e06050edb5d2705c9c1",
+      "golang.org/x/sys/unix/zerrors_linux_ppc64.go": "4b34dd8ed1524ff65e590cc4a53f3a3d3993cf33953e15e36228b0dcc11990f7",
+      "golang.org/x/sys/unix/zerrors_linux_ppc64le.go": "b19a5ff257ba5b7a6ce14397a296b9303bf5d37d6fc78fa4c7851e0d462b5b0e",
+      "golang.org/x/sys/unix/zerrors_linux_riscv64.go": "741aa1edfbab398bb993265f132237d62da031a43ccd857f7eda6043262790c1",
+      "golang.org/x/sys/unix/zerrors_linux_s390x.go": "cd3d6cfd063c58be4cf85428cb75d6df798b5146f9786b4f17e30cfc4100cc0d",
+      "golang.org/x/sys/unix/zerrors_linux_sparc64.go": "2c00483904faa427868af63e5b2c03b7eb46fe9b50575721d1087f8f0a63baf4",
+      "golang.org/x/sys/unix/zerrors_netbsd_386.go": "443453636ba638badcf6e2127bcfaec61ad70cfa9b98647badfdda81b9516adc",
+      "golang.org/x/sys/unix/zerrors_netbsd_amd64.go": "091c5337f22379bdf944f9bf6b639f2b20b0781c465879f6aff2965f8928b700",
+      "golang.org/x/sys/unix/zerrors_netbsd_arm.go": "b4a08e2cd9ac780dfa4e5eee2c9a08a34db6077fb84f2cb95c5fff3b82d808a2",
+      "golang.org/x/sys/unix/zerrors_netbsd_arm64.go": "65397af71c94e188e4dbaa8d31fd811c3c3ae2f1bde8c9506ff41e8c3525d98f",
+      "golang.org/x/sys/unix/zerrors_openbsd_386.go": "ef763a308139bb402c2c802bc9d63c903f34288264b33bf7b7b14153dae562cf",
+      "golang.org/x/sys/unix/zerrors_openbsd_amd64.go": "0a7627470dce06b95a13b99ed321b89a9b9665e871f500e9ef9a07dd9186e824",
+      "golang.org/x/sys/unix/zerrors_openbsd_arm.go": "37663f6c7d26928fb53c78397eed495133c971df42b3f5f29c9ce03207d09e6f",
+      "golang.org/x/sys/unix/zerrors_openbsd_arm64.go": "1cfd33d63b136a00da86ea1b4bf3d46ca0f1e6f6eb4a71c03075a51fcfb2998b",
+      "golang.org/x/sys/unix/zerrors_openbsd_mips64.go": "ed990700f0194f8bc9b2f030365848c09ae8a9bc33a00028935ff26724caa8a7",
+      "golang.org/x/sys/unix/zerrors_openbsd_ppc64.go": "cdea7b2a72bfd4097983492ed13b2ca161f9685c446c6de720bed246898d811a",
+      "golang.org/x/sys/unix/zerrors_openbsd_riscv64.go": "997f75783bed55c60e65a356139d616ed0da2bee276ccdbfeea255f6786c5ddc",
+      "golang.org/x/sys/unix/zerrors_solaris_amd64.go": "e2ba0e91f4560ea11c6317f5e3da7d8aa30e09022e1533045028ebaa975643f0",
+      "golang.org/x/sys/unix/zerrors_zos_s390x.go": "8731110ae69c18fbb77b7bb9cdba7cf265c7fe33c5e69b023b9aed2b9b09142c",
+      "golang.org/x/sys/unix/zptrace_armnn_linux.go": "11dbfe9592da41fdb9689aed2903977c61f22a480bb054f4c9e3c8202df284b4",
+      "golang.org/x/sys/unix/zptrace_linux_arm64.go": "3148ef332ae164e19e447a3859d35c96dd56de0833f22f622d5e73f9a0d1c009",
+      "golang.org/x/sys/unix/zptrace_mipsnn_linux.go": "e9be9bf128adc6660fbb4680b449a4ed9fcda027f5ebf35cd42df4065ffc79a2",
+      "golang.org/x/sys/unix/zptrace_mipsnnle_linux.go": "9869c8980e2f50432e76f44ff2681bd62ec524db1828551da2f9f2761262a05d",
+      "golang.org/x/sys/unix/zptrace_x86_linux.go": "dc4b1c692caaaab1e50e386776a08ce44e3a4d2def73513bb4fa8d04332ac631",
+      "golang.org/x/sys/unix/zsyscall_aix_ppc.go": "d097275c6bb77738a93bf819430a440fd17968bb57b969cd28932c9ae03ff978",
+      "golang.org/x/sys/unix/zsyscall_aix_ppc64.go": "d66e0f51215071990de1968d52e80be0d57c2d49b3ad0ca9cd9448859d04fff8",
+      "golang.org/x/sys/unix/zsyscall_aix_ppc64_gc.go": "5a806c7a1368edba0adb4f7c029c8b4e1c7f4ce3e2053608f8546bb358fd8282",
+      "golang.org/x/sys/unix/zsyscall_aix_ppc64_gccgo.go": "6dfa24c210eb72c021e67ec6a4735ae42b3b94907867f45e9a36e3ee78a8e729",
+      "golang.org/x/sys/unix/zsyscall_darwin_amd64.go": "8014176dd3f2f2168a6e8974334e212132be5db3ff1ea6a3da228a9e07cf643a",
+      "golang.org/x/sys/unix/zsyscall_darwin_amd64.s": "e3596801ec146257ea91a052675e611d7ac1da51357a2227274502864b24c4fe",
+      "golang.org/x/sys/unix/zsyscall_darwin_arm64.go": "71862378b71749a93b24739265351cc06dcfb4cda9208a9d6faf81561940f96b",
+      "golang.org/x/sys/unix/zsyscall_darwin_arm64.s": "ae3ccba6d2b0a9899cc56242805f379967dec365a81e1e518a648738e490024c",
+      "golang.org/x/sys/unix/zsyscall_dragonfly_amd64.go": "a732dabec53544123755d2f6da0dcb19600ec126f532b27322a01a5eedb41a82",
+      "golang.org/x/sys/unix/zsyscall_freebsd_386.go": "5dd36e95f2d0ccfab556cae4c281f53ea0ad04e71826cdfe95e94cf6c63f3560",
+      "golang.org/x/sys/unix/zsyscall_freebsd_amd64.go": "25b3b0394494814dc7e52c37ac2f319606cdb46ac4abfab55e14ecac60c5428b",
+      "golang.org/x/sys/unix/zsyscall_freebsd_arm.go": "70d3d252dc6bbfde7871192caa80963b8f1f934d4332c903a74426c8c71cfaaa",
+      "golang.org/x/sys/unix/zsyscall_freebsd_arm64.go": "a3045fd79c8c8d1fc5ffd48d5dc6a0fe27dd8daab2cf22053479acfaf39b002b",
+      "golang.org/x/sys/unix/zsyscall_freebsd_riscv64.go": "03821551530bdbce9e731b861fc58079289c4e0086b06856c1077b2220ffadd6",
+      "golang.org/x/sys/unix/zsyscall_illumos_amd64.go": "6dbad6fb56bf5533b9a5a75edca9a37d7b1a2740155fc9db4761ee39422f77a8",
+      "golang.org/x/sys/unix/zsyscall_linux.go": "e043ca9abf435774e50e93b2f091ff5a22e7e276892f87a0000c538ebe992807",
+      "golang.org/x/sys/unix/zsyscall_linux_386.go": "37f6a41a316e9c47fb26b3c061595b00e84b30a400d7c8f5f2f7963688b08781",
+      "golang.org/x/sys/unix/zsyscall_linux_amd64.go": "eb26e476e74bffd32e69b33f8c2bb9e692820a073f92570085af78916f33b30a",
+      "golang.org/x/sys/unix/zsyscall_linux_arm.go": "c4a25887c53992f81198498d47f20d2cae52b4360da4b352c1a25205809d5605",
+      "golang.org/x/sys/unix/zsyscall_linux_arm64.go": "5bc1e5b29d17c5423726ee837eed7643dd309dfb3a72d45fee532465137e4f40",
+      "golang.org/x/sys/unix/zsyscall_linux_loong64.go": "9424fd15862ada70540d53a931b05690f773938ada9b98e2bde7120945bde76a",
+      "golang.org/x/sys/unix/zsyscall_linux_mips.go": "f8e7a9ce6754b932449e4046b3a781c7c1df7a873611850921f3a2ccc30a10fe",
+      "golang.org/x/sys/unix/zsyscall_linux_mips64.go": "0bed5391ecbb1d3a06665c5dfa641c25b5a49dce852dedc9317df8407ebadb85",
+      "golang.org/x/sys/unix/zsyscall_linux_mips64le.go": "f237cf9da6a4d63cf6db2c1dec56123169bc731d4cdd4cdea4dca3a8518e3c2e",
+      "golang.org/x/sys/unix/zsyscall_linux_mipsle.go": "c4a50583e5433b10214c58c5f77ab9a041b1d300a2d9761c537281a7e3f197bc",
+      "golang.org/x/sys/unix/zsyscall_linux_ppc.go": "f95142c4a7908767565e7cc5ee25865156e507e25570d2bcf472b566d6c51aa8",
+      "golang.org/x/sys/unix/zsyscall_linux_ppc64.go": "9a6132b9950cd5c0c5e5779e22a5921a9ded48510d9c8035bf9cf7d23b51f907",
+      "golang.org/x/sys/unix/zsyscall_linux_ppc64le.go": "c30be495ffe50ccc73d0d441bd47341db237d0bf18945358efdc1af031e7ea0e",
+      "golang.org/x/sys/unix/zsyscall_linux_riscv64.go": "07d914525c484b31d8e8766c2f5f899c29aac1830a4232a32d2834d863848c5f",
+      "golang.org/x/sys/unix/zsyscall_linux_s390x.go": "65e81bfa10bea8041af51304a960c30b810ce935cd560521434647aad49caace",
+      "golang.org/x/sys/unix/zsyscall_linux_sparc64.go": "1cee09448d5ec7dbdc2df4aa752a8320155f15476355af437fff1b2b3ed93ab1",
+      "golang.org/x/sys/unix/zsyscall_netbsd_386.go": "1afde75a0285d44e60306ef59a47b194eb02f174aa9798ac0ff7838f99f07df9",
+      "golang.org/x/sys/unix/zsyscall_netbsd_amd64.go": "78a3e84de88d1840e46872b0b07c04e0b05aca1e0517ae41e1d44d204e93007e",
+      "golang.org/x/sys/unix/zsyscall_netbsd_arm.go": "4bc2f501601b9afe42ec05caf640af236e85512d60957178b2529f03529f9d00",
+      "golang.org/x/sys/unix/zsyscall_netbsd_arm64.go": "51a8535b3d6d1688c278cd04057c672af6bec3ce4ba267626e45be4095fbc555",
+      "golang.org/x/sys/unix/zsyscall_openbsd_386.go": "9d0aaf469d2f9e5165c8c39ba7cf5c3c9fef0414c8041e0c6ba4dd47ced819fd",
+      "golang.org/x/sys/unix/zsyscall_openbsd_386.s": "ca68e168d9b4450505d4b561bc1086ba2c41b5652108d86b968e24028f2000de",
+      "golang.org/x/sys/unix/zsyscall_openbsd_amd64.go": "5c85c582775d15a88f2915818c4216df0ae269bdbad6414d169d0a1b9b024397",
+      "golang.org/x/sys/unix/zsyscall_openbsd_amd64.s": "395c6c30cb254891c975694c362ae83717427301771a1f893df5175f93bba0cb",
+      "golang.org/x/sys/unix/zsyscall_openbsd_arm.go": "37e7c1d7412bc18ae8561c3f3ad0c352440e31895fce72d8c82753aafe22636e",
+      "golang.org/x/sys/unix/zsyscall_openbsd_arm.s": "53c7335b9b6469141c4bf3280e6bc8088d9715d5b13f0d5cc3d4b9ebcf67e226",
+      "golang.org/x/sys/unix/zsyscall_openbsd_arm64.go": "d58e01a7290be1751fba4e72dcc654e8c9c1bf4084fea702ea67a41b04cb3c31",
+      "golang.org/x/sys/unix/zsyscall_openbsd_arm64.s": "6a0a8d0164171909ddbd3e99626299825b8d72f644c705ed0b34986ce5ec1832",
+      "golang.org/x/sys/unix/zsyscall_openbsd_mips64.go": "8ff29aece504b5c178f734f3ce9bc601b104bab136d81aabb9e9cad8fe39c901",
+      "golang.org/x/sys/unix/zsyscall_openbsd_mips64.s": "0c3088fab2f5c8bc92288a75e0e3e290287df039f4a709ee87201133c62e31c1",
+      "golang.org/x/sys/unix/zsyscall_openbsd_ppc64.go": "628ca02ce3e9447a92f39cd9ea81efb1dcaea96e9c82ba580a0efcf0687f2f46",
+      "golang.org/x/sys/unix/zsyscall_openbsd_ppc64.s": "212bd4931f1bc13ffa7572e9ce0d0841b90390f521d59e6d5214550c2087aa5e",
+      "golang.org/x/sys/unix/zsyscall_openbsd_riscv64.go": "d2cd42ee1d36628ed7624e85a3a150ba360143a50f0f49ca8513a9f5328fc3a9",
+      "golang.org/x/sys/unix/zsyscall_openbsd_riscv64.s": "dab7c6dbca02297e513ff0c8965425fa4c2be333d628d07fa3049920816165f2",
+      "golang.org/x/sys/unix/zsyscall_solaris_amd64.go": "6bd52aae75b37d228dda7e633a0b96c598e944ed9ccf436045becf3b78a26dde",
+      "golang.org/x/sys/unix/zsyscall_zos_s390x.go": "469b62379eb8347d45b1f1cde79d70d74324262de046370eb50eea56696d0a5c",
+      "golang.org/x/sys/unix/zsysctl_openbsd_386.go": "fe83841f74f78d5a4dfa0f27d7ec176309b0f35cce550d5c437031281a9c698d",
+      "golang.org/x/sys/unix/zsysctl_openbsd_amd64.go": "02aae16ad0cfd0f0c7619faa57b645c77a4d29e0accd5421d96dc8ce8fdece70",
+      "golang.org/x/sys/unix/zsysctl_openbsd_arm.go": "d3288c57ed415e241ff252c531a501d30d311323f63aee630a9bc4af2efaf923",
+      "golang.org/x/sys/unix/zsysctl_openbsd_arm64.go": "98bcd5efc831b3ea2a9018e74ba73a5c91bf70c99dcc6535d488384b6e5631ce",
+      "golang.org/x/sys/unix/zsysctl_openbsd_mips64.go": "0f23078edcb76a7ea146dc4a733dab86a26faa972e62c581e11287b19fee6ab7",
+      "golang.org/x/sys/unix/zsysctl_openbsd_ppc64.go": "dd0bc67bf9c9f136dc41aa88a90680648b2aa1f95b1dbf238f2d77556a409baf",
+      "golang.org/x/sys/unix/zsysctl_openbsd_riscv64.go": "1676b925d522477e4e7fd676824bda93fb59b6137dfe664e5e0b2185562e1c50",
+      "golang.org/x/sys/unix/zsysnum_darwin_amd64.go": "4b5206af23653e05e1387725e20213ff7c9792ab60aaa9298eab7a148394fd1b",
+      "golang.org/x/sys/unix/zsysnum_darwin_arm64.go": "3153f86ca570545e32a352b93289a5e5353cb32902c8ba0e8135d2dc26a10312",
+      "golang.org/x/sys/unix/zsysnum_dragonfly_amd64.go": "72a8b1f6889157965cd4d35d4b2053dff3ca194c1b54184b13fd7e4358ddd92a",
+      "golang.org/x/sys/unix/zsysnum_freebsd_386.go": "3633274e0b4ce8b1c8a2d0a13377b302afe093c027338d776e9ce905fc5fc566",
+      "golang.org/x/sys/unix/zsysnum_freebsd_amd64.go": "f2cf398c41711963500d9f40e3d9eec5ac5f7873ac0a6a8a347acfcf5694bdee",
+      "golang.org/x/sys/unix/zsysnum_freebsd_arm.go": "58d9c373407b0b2f2586880c821abb4b226addb5ddded76231a3100aa257dffb",
+      "golang.org/x/sys/unix/zsysnum_freebsd_arm64.go": "779583884bd496fcd157cb3d4cc5fa14ef1f079b168d0602d4a1483140657fae",
+      "golang.org/x/sys/unix/zsysnum_freebsd_riscv64.go": "67d27d478fc096d1a1bc958216ad4e956cb8b35a8e778e72471369d0809cfff3",
+      "golang.org/x/sys/unix/zsysnum_linux_386.go": "2254cb31a6c4545258df0d58670393989a64c73eb989bb177fb8f09bf24749bf",
+      "golang.org/x/sys/unix/zsysnum_linux_amd64.go": "16a6abf7d306f086566fbb179bfe8e416992094c928469eb37bbae13a4f45047",
+      "golang.org/x/sys/unix/zsysnum_linux_arm.go": "d9190bcb36ad5c5f4ebf8fc5425d1f89e19901803b86e1cd42c47667bc86f3c6",
+      "golang.org/x/sys/unix/zsysnum_linux_arm64.go": "bc349f66874cb686284ce6f90bffb9a7cad2abcd9c33b9df71d5aab69cb6f15a",
+      "golang.org/x/sys/unix/zsysnum_linux_loong64.go": "e34e6d8f017c5ab8f2837b982ab28338e504308feb121412fb75611cc0ca8c86",
+      "golang.org/x/sys/unix/zsysnum_linux_mips.go": "8c058e504f88ac25e02054e211ceaf0ea3862ba641a8b2c2a75c7f4a20e92308",
+      "golang.org/x/sys/unix/zsysnum_linux_mips64.go": "f532c38d506cf43e45787eb7bfc765580a914f9cd02d31301a2562e848d1e184",
+      "golang.org/x/sys/unix/zsysnum_linux_mips64le.go": "f3153176e190b206276b98e3568f6821c8df62c3da55bc077cda72d1cce86108",
+      "golang.org/x/sys/unix/zsysnum_linux_mipsle.go": "65f57a5b56f024496906c509e8ad7b50ab6141ffb0c9712dbd27d226577c472a",
+      "golang.org/x/sys/unix/zsysnum_linux_ppc.go": "158084184da29012d4c5ffd7f1142d05c90c0c922f74d0487e213a4a4b84ab87",
+      "golang.org/x/sys/unix/zsysnum_linux_ppc64.go": "5939c07f5fcf3f0a0be2d7c29afd2f2b2a6129b6f054d7ed44b577af015d6dc4",
+      "golang.org/x/sys/unix/zsysnum_linux_ppc64le.go": "77fbbe7cb740abd380bead4831388b8553124f0c29702b3baa49ec2f14d7cc3e",
+      "golang.org/x/sys/unix/zsysnum_linux_riscv64.go": "cff99c3882b94c1685252c40a1869e78014b627460c095323dc682551973ef44",
+      "golang.org/x/sys/unix/zsysnum_linux_s390x.go": "940cc0a0bd1fec20f57ebf5b9b20cc30c6a1863c8c61909ea823cdff9573dc29",
+      "golang.org/x/sys/unix/zsysnum_linux_sparc64.go": "9b789287502edc96324726a72be8a19f22871626b578eefbb5f6bb3ce3347e02",
+      "golang.org/x/sys/unix/zsysnum_netbsd_386.go": "248162a04517fd9f5076d8e14aba165c44579fac8f72f30fe53599d02d163e45",
+      "golang.org/x/sys/unix/zsysnum_netbsd_amd64.go": "b7dcf17be14bcb342222f5af8aa4645014673bfd972da0f597ef8a4dce3f4c20",
+      "golang.org/x/sys/unix/zsysnum_netbsd_arm.go": "eb431dca837d55447ffb0d5dcd3e7a198d3077b1a0c71d010c3abb7b01210616",
+      "golang.org/x/sys/unix/zsysnum_netbsd_arm64.go": "2f133810ec7a871f96eb09c90c01323b32ef6d9ff1e489145f2ef879f70dc85c",
+      "golang.org/x/sys/unix/zsysnum_openbsd_386.go": "938e2818ede93c15a376677ff997482eedc6a5264f15f90c16f62d432ed7e9f3",
+      "golang.org/x/sys/unix/zsysnum_openbsd_amd64.go": "8153c5fbf8dcc2af5aba6a08a072a3fbcef6eb712f63ce5dbba679b47bd21c95",
+      "golang.org/x/sys/unix/zsysnum_openbsd_arm.go": "ff951a51a836fb7c910f4bd5692ecd3de7a2128e028f77f4ec73c6e5b8212d47",
+      "golang.org/x/sys/unix/zsysnum_openbsd_arm64.go": "bc9b53c4a014787ef672ff936f22081414c0d5fc17ab047bfbd0958882577b30",
+      "golang.org/x/sys/unix/zsysnum_openbsd_mips64.go": "a51aa0ef1d1a00512782f0972cb3363f10bf91243eb8ae12e47e72828f53aebd",
+      "golang.org/x/sys/unix/zsysnum_openbsd_ppc64.go": "85ae531da3a8ebed54bb6b84d95d8682f47632dbc64a7c6dc7ca90dbba89591c",
+      "golang.org/x/sys/unix/zsysnum_openbsd_riscv64.go": "e7dc9f3757d7e3e0dc2f72cfad57e3bb14e2affe2f7a7d7a011c08a6d3026c40",
+      "golang.org/x/sys/unix/zsysnum_zos_s390x.go": "53383cebe840081d4501e69a637838f9ff09ddee869b8508892c46ed6712cf79",
+      "golang.org/x/sys/unix/ztypes_aix_ppc.go": "ca03c228be88ccd7f0611da395ad644ed6a3f9309d14c283f2b1ed4f401537b7",
+      "golang.org/x/sys/unix/ztypes_aix_ppc64.go": "81723afa671a0adece188f2d1d791f1147d3e0b7d8b15f294a2d88d25032ee32",
+      "golang.org/x/sys/unix/ztypes_darwin_amd64.go": "dc9400c63804e1a58e4c22ab67d85537429c5c8f4ef26393c060152a8f79ab1f",
+      "golang.org/x/sys/unix/ztypes_darwin_arm64.go": "03463d936e6f235b475c83d9e92b9f29ee9d5d42c4559580bcca92c0e488413e",
+      "golang.org/x/sys/unix/ztypes_dragonfly_amd64.go": "f42b56162bdd809632c82f00b8827f3191b36dc2a0503cd5c24cc0287dd22d40",
+      "golang.org/x/sys/unix/ztypes_freebsd_386.go": "dc4dba53a028985e3cf8355dc9e2b57d7565d46c60900fe495800f3348a913cc",
+      "golang.org/x/sys/unix/ztypes_freebsd_amd64.go": "9a94f9e11d51671ca24c0131bbecdd2f721eae0945e51c59617f77b2bd32262f",
+      "golang.org/x/sys/unix/ztypes_freebsd_arm.go": "c5838185757d09f249afdb0d3d9a98a4db808c5035b5f34d4c3910300c6e9ec6",
+      "golang.org/x/sys/unix/ztypes_freebsd_arm64.go": "87173066b52875e607ae94b463d380d31c4bd643242544bae1e87afd7c2eb132",
+      "golang.org/x/sys/unix/ztypes_freebsd_riscv64.go": "9d683587b7857d8ff1b2b870c0d4628b1887cc3525b8452e919ab79e1b094363",
+      "golang.org/x/sys/unix/ztypes_linux.go": "6423c7b6d0bd6ce1595b618dd9b4ff954dc0171a51ae6ac28d533c6d011bd212",
+      "golang.org/x/sys/unix/ztypes_linux_386.go": "f5fae2367d2fb4c55bd86760f857ffa54336d81ec777d43743fc27bf4aa2600c",
+      "golang.org/x/sys/unix/ztypes_linux_amd64.go": "87c2b8450c5625d7ec541736291cbe921df95b839c8e4a5c21d8eb099e56a05f",
+      "golang.org/x/sys/unix/ztypes_linux_arm.go": "b37a1dbd44a0fadd85bdfa70231369f0f4944ea61d5afd679385f1dcce413cb5",
+      "golang.org/x/sys/unix/ztypes_linux_arm64.go": "1d8431880bec68b3e3f2e69a01dd5bc012aece8332825f74c07a635dbf4957bb",
+      "golang.org/x/sys/unix/ztypes_linux_loong64.go": "ced3b0c165e2e98afb4e391c369d0832a48cd1fc0973e5caf28811cf1823e9f1",
+      "golang.org/x/sys/unix/ztypes_linux_mips.go": "3657402ce613490deacbe287fbb464287705c51878d96601dc49d7c7924d5dc0",
+      "golang.org/x/sys/unix/ztypes_linux_mips64.go": "1648703e1fa02cf0395b71357a763729ab9a75ae75c82c81e7683335e0a96f34",
+      "golang.org/x/sys/unix/ztypes_linux_mips64le.go": "2481fef37efd10b48ab0b2fe107e6d7ac571abf8d83e9d6bd0f61b07ffcbdefb",
+      "golang.org/x/sys/unix/ztypes_linux_mipsle.go": "5708fd73f457ee3b13c206bb7efbe45ad319965e1311a1647de6993b31f61a8f",
+      "golang.org/x/sys/unix/ztypes_linux_ppc.go": "b154dd660ed888855a2b5667f45b090f5652e032c93d3897a96cd1f86b154f0c",
+      "golang.org/x/sys/unix/ztypes_linux_ppc64.go": "43a154e84688053ac4a9796151c7f3934503bcf9ecb565bbf6f179b91613d807",
+      "golang.org/x/sys/unix/ztypes_linux_ppc64le.go": "f403e71fad94e0011129778eb7e66d1d1c766d5a41455b92b6ddb6854e8a9f51",
+      "golang.org/x/sys/unix/ztypes_linux_riscv64.go": "c944e14ff4cb5be45cc2d872130bed236628739d1d381fa40ba90712820d071b",
+      "golang.org/x/sys/unix/ztypes_linux_s390x.go": "6dec489a314684bc5a299dadae6684bd79363d0d3198c6267344de198f6ce9fe",
+      "golang.org/x/sys/unix/ztypes_linux_sparc64.go": "04f02ff296cadfde21f204cd481acddc247bdfec2a7565b8b61b3bbe0579aa6f",
+      "golang.org/x/sys/unix/ztypes_netbsd_386.go": "14029cc86620b576fa25d86df35615275d5d6822e43e32fd709522856e92a105",
+      "golang.org/x/sys/unix/ztypes_netbsd_amd64.go": "347516a7d89bbb8981eee55d11108eb576abcd22214fdfc67fca3bcd894a74be",
+      "golang.org/x/sys/unix/ztypes_netbsd_arm.go": "7da6f90827bfe30eebca2c6842057d77ebe4bcb5b1a1b1a9f2990c4ea48fac86",
+      "golang.org/x/sys/unix/ztypes_netbsd_arm64.go": "d4616b0ed08e79c1e946600e92a36b46c1fcb1762391c7362b7ddd195ebce332",
+      "golang.org/x/sys/unix/ztypes_openbsd_386.go": "4645835e4288ef10383d66b258ab363d6f95c47b05530e5460cd76b6a0917296",
+      "golang.org/x/sys/unix/ztypes_openbsd_amd64.go": "59c2cba459e6adcbc0633207918962e7b2cb9ab4b5e46601241a2fcf5030f748",
+      "golang.org/x/sys/unix/ztypes_openbsd_arm.go": "c47dbdd515f42c58307c3b4ea330340cb93385fb4ee84864b7e945c32e8b0d49",
+      "golang.org/x/sys/unix/ztypes_openbsd_arm64.go": "1a9e0f84ebaeb44d6b85c0c04bbfdb984211e55dd0edd330e4bc5968d278887b",
+      "golang.org/x/sys/unix/ztypes_openbsd_mips64.go": "7c630ca5f1a98246d4f9a47d2e79e795e4734fcf557a8a4ce0219e7b2dadfc3c",
+      "golang.org/x/sys/unix/ztypes_openbsd_ppc64.go": "619a499350ae9dca653b75d57c6440a6be245f50a37391103d9ba93149ce3cb4",
+      "golang.org/x/sys/unix/ztypes_openbsd_riscv64.go": "7e01f3951c4328c4bd228d5f2c6b7f78e5ed6102c36e227283b283b67da4fd3b",
+      "golang.org/x/sys/unix/ztypes_solaris_amd64.go": "8be6e25c48202114da5c04e530ee67bf870c7773e1d8ffb3a36e7a5d34d1fc1f",
+      "golang.org/x/sys/unix/ztypes_zos_s390x.go": "6486d882e7c38e735b5f02bed9e7569a4e0a2ecd9aa596536efc2cb3aa78193d",
+      "golang.org/x/time/LICENSE": "2d36597f7117c38b006835ae7f537487207d8ec407aa9d9980794b2030cbc067",
+      "golang.org/x/time/PATENTS": "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc",
+      "golang.org/x/time/rate/rate.go": "25f80a4c5af4734c1831c906eec88c4e5026ae2cc3c726013c151689a1b2feb4",
+      "golang.org/x/time/rate/sometimes.go": "9a986c9fc76eff7214d2dae2612bd48f98298578e56cf1938f965a9125dfc37c",
+      "gvisor.dev/gvisor/AUTHORS": "16818597d03ff1b20e9a5e6eeedb3108acde75ec30c3edba534892b1a66b1e71",
+      "gvisor.dev/gvisor/LICENSE": "5af94223052169198cfa2195455b7d87209d9aa0fff4705822f328b4b272facb",
+      "gvisor.dev/gvisor/pkg/atomicbitops/32b_32bit.go": "9384559a22c6cc5c29127f6f6d4e32adca84d1b97df2e73d8e724ae224ae03da",
+      "gvisor.dev/gvisor/pkg/atomicbitops/32b_64bit.go": "8bee1db6044c8de8c3d5d8f7320d53077733207d03367c1e4ca936b525f4f278",
+      "gvisor.dev/gvisor/pkg/atomicbitops/aligned_32bit_unsafe.go": "b173b297a4e82859625cb7827cf8dd361b90b4908d770311bdbb39b004d02beb",
+      "gvisor.dev/gvisor/pkg/atomicbitops/aligned_64bit.go": "63fa1f433eb11cbdb591d796ac372bf6116387369b9f1802383a2dc9a4391253",
+      "gvisor.dev/gvisor/pkg/atomicbitops/atomicbitops.go": "1e939c178d0dd42c37ac6d52923c44efcab5e5396d68bff1009f74800ca1be5f",
+      "gvisor.dev/gvisor/pkg/atomicbitops/atomicbitops_amd64.s": "41592d7ce28b95b62e1afe42f8157c8212a270f0ede2bcb91bc842631faff219",
+      "gvisor.dev/gvisor/pkg/atomicbitops/atomicbitops_arm64.go": "319a98827aaa2be9662455c6a0e3f28bfac1998a960ea665310254abe7767ccd",
+      "gvisor.dev/gvisor/pkg/atomicbitops/atomicbitops_arm64.s": "af335fbf3e05b13071d9ab7a5f5bd6a6aa201cd7942b54fc24cee030df08d443",
+      "gvisor.dev/gvisor/pkg/atomicbitops/atomicbitops_float64.go": "699483d9f838f882ccb7ad23f683bf16bc72c7c51078854740684f9941db56f7",
+      "gvisor.dev/gvisor/pkg/atomicbitops/atomicbitops_noasm.go": "8146066041fdeaa5d7cedfb490e24523499c98d536a797859d03b35449f909c9",
+      "gvisor.dev/gvisor/pkg/bits/bits.go": "3f64d63d0a535189a5280afda1f8fb0ef9241aaf2f06f5119cb0a10cdc147fac",
+      "gvisor.dev/gvisor/pkg/bits/bits32.go": "f311494f47a01d63a9dd26bd82e2cb0fd48622bfd0609f5565385e3fd59f3979",
+      "gvisor.dev/gvisor/pkg/bits/bits64.go": "a97b04d645200eab976ad64a4f4a57c7637f87ac5098406f3f4e1d84fdd5ffd2",
+      "gvisor.dev/gvisor/pkg/bits/uint64_arch.go": "01cbaa56705e55f5fe41b0a993f496571f293c7f6fa9c9d18818b3b97c82c395",
+      "gvisor.dev/gvisor/pkg/bits/uint64_arch_amd64_asm.s": "780e0dd7d9719e99561ddf3f6d7f3d73e3f1dc02cea5dbfb5390b415a8f4ad66",
+      "gvisor.dev/gvisor/pkg/bits/uint64_arch_arm64_asm.s": "7fd7ac7cc1d9df1e8ba86602755c2f0668f45436ccdcd0daa924970ecf369db7",
+      "gvisor.dev/gvisor/pkg/bits/uint64_arch_generic.go": "d0f7da3f33a9634b4ab37b2b3a750e6de4cbc55405697e5c3689e3251f95aa1b",
+      "gvisor.dev/gvisor/pkg/buffer/buffer.go": "0e3bfc284db3bafebfbc78119543dfbcb2a93e8ab2ac56a5ce615886fdb91100",
+      "gvisor.dev/gvisor/pkg/buffer/buffer_state.go": "271542c4c6ace05dd149237343d155689720f0c389b3b47a8682d8475e673d5e",
+      "gvisor.dev/gvisor/pkg/buffer/chunk.go": "3ae0d4ca7facc4a7322df650b60788c392ffe6cc499c52a4f098778dfacda0fe",
+      "gvisor.dev/gvisor/pkg/buffer/chunk_refs.go": "9bcba423886226158eb01c751025d28181260b1c1428b281e066f39afe9bc312",
+      "gvisor.dev/gvisor/pkg/buffer/view.go": "a76ab196370f1758bfc84018e302c2fdadbc28f016a94ccfa160bf3110413594",
+      "gvisor.dev/gvisor/pkg/buffer/view_list.go": "5ecb20556b2f81e2991e7cc0d1d479a2f4606cf6b316221ba86c56c2e9967278",
+      "gvisor.dev/gvisor/pkg/buffer/view_unsafe.go": "8282f3f52ced142e563fc9f328be4f4e0acc0668a29041b6fff0626bd20986f7",
+      "gvisor.dev/gvisor/pkg/context/context.go": "4b1dac7b4bbc31f6f992e8b9be28b9e30a6055f96e701108590e713e7dcccd08",
+      "gvisor.dev/gvisor/pkg/cpuid/cpuid.go": "034d23799e8b8af13b7a41114e1a03ad1f9519f78d4a5669b879258349d40148",
+      "gvisor.dev/gvisor/pkg/cpuid/cpuid_amd64.go": "31dce35be473087ef841bfa7aed1c6301e7bdc9d32ad116ed49141aafadd6481",
+      "gvisor.dev/gvisor/pkg/cpuid/cpuid_arm64.go": "a03466cbc9f196a4d0ede678598898121e959cef0b942921b87539d8db49381e",
+      "gvisor.dev/gvisor/pkg/cpuid/features_amd64.go": "9c5870a3555179885ebc8c732decd042ccbbab507de006d5df4224ff879e3297",
+      "gvisor.dev/gvisor/pkg/cpuid/features_arm64.go": "211311a7490826e2691ab6c8e175e8e61ff3a2a381193960dbdd450a56ff9166",
+      "gvisor.dev/gvisor/pkg/cpuid/native_amd64.go": "66f1dc6ba176fa52717f35b6c45c9b21fcaabd4aaa9bbc862339e377c178e464",
+      "gvisor.dev/gvisor/pkg/cpuid/native_amd64.s": "7e9a33b42b42364d980e1e495cb66c37c070267dc71d4d54ede647070d38e121",
+      "gvisor.dev/gvisor/pkg/cpuid/native_arm64.go": "fae2c9aaf4ef4465aef07382968ed64570eb285730d2f36486adf42f2e0b45bf",
+      "gvisor.dev/gvisor/pkg/cpuid/static_amd64.go": "6b01642ac37e78205e901b246328b4aef97681219a710718b068706d8689f40c",
+      "gvisor.dev/gvisor/pkg/gohacks/linkname_go113_unsafe.go": "5997b1e83bf0fe9a0c9b9ba607309218ebd122d2ce4c0fb22cfce650b517f09e",
+      "gvisor.dev/gvisor/pkg/gohacks/noescape_unsafe.go": "2d62217b702f389e231a42e0e07c9c57445f09c6e918c2c9f69c7562bca26641",
+      "gvisor.dev/gvisor/pkg/gohacks/slice_go113_unsafe.go": "0a73d45485aa9f7bbef3b218531d97136095678c4633edbe1f2f34d3195c88c6",
+      "gvisor.dev/gvisor/pkg/gohacks/slice_go120_unsafe.go": "daf7a1073e70bd2ed7ea8d6af6d38beae1d112c28583e11cb223c085adf31a3e",
+      "gvisor.dev/gvisor/pkg/gohacks/string_go113_unsafe.go": "c4ff02190c2a812ec8191474603015f774f849183ac0138e3c84acfb39f80be2",
+      "gvisor.dev/gvisor/pkg/gohacks/string_go120_unsafe.go": "719762ea9c95cfb6148e590cf62e1e142bf454c658fbc61cfc64fdbf7a6a50ef",
+      "gvisor.dev/gvisor/pkg/goid/goid.go": "f547babe7fcd7385c49191bcf2b72389945aad4178011d72b6a13bd8babd9804",
+      "gvisor.dev/gvisor/pkg/goid/goid_amd64.s": "c6483e3cd2343e03e2b46371935a3963fa2372d63882a247334748f67c9cfea3",
+      "gvisor.dev/gvisor/pkg/goid/goid_arm64.s": "5120518442b4ff904df4b4cd2a84db1474b3db02832c665e5c77d91e67a0ca2c",
+      "gvisor.dev/gvisor/pkg/linewriter/linewriter.go": "eb8dc2586a3ec095487304a345a65dee6e8a9a6dfdfe6716a2c399d5ed9df01b",
+      "gvisor.dev/gvisor/pkg/log/glog.go": "ab484afc51494b398ad94c6d109a088a5e14564f54eb2d6fa2669eff6b2d0e01",
+      "gvisor.dev/gvisor/pkg/log/json.go": "06518c8a3bf589ff37348d7a6dddde3a6a921dbe1321d6d83aeb22982f40fb11",
+      "gvisor.dev/gvisor/pkg/log/json_k8s.go": "98aa2e2e011762732faf68badc9da8627f18156f4e66ac5ca2a93583affd04ba",
+      "gvisor.dev/gvisor/pkg/log/log.go": "aef3e1a1d9d1b6adc1e4a48537a72ee3feae1e8fa43d9364146421ac697654cf",
+      "gvisor.dev/gvisor/pkg/log/rate_limited.go": "a5c18f46096bec012918b7f636abc251eca6873ddf1529d137f9d8b2e2935149",
+      "gvisor.dev/gvisor/pkg/rand/rand.go": "570816447e554ac7bfa021a2a1a980a5952100fd13dc5bfd7e29e10b6f38984d",
+      "gvisor.dev/gvisor/pkg/rand/rand_linux.go": "274b3992da1395554a9a382210f5ef7002baf1dac89d7329e1a4512e7f461fd6",
+      "gvisor.dev/gvisor/pkg/rand/rng.go": "5687b82dec350f40da0a33d9cfc605438b516c894859d34d99edb27a44d54ee9",
+      "gvisor.dev/gvisor/pkg/refs/refcounter.go": "de5ab3accb95e86d36c226f0f8be351da10a078329821dcac49b838ff222cb7c",
+      "gvisor.dev/gvisor/pkg/refs/refs_map.go": "d1b381b6f35f29f1bd28771d6a25200916e6f7b45f408a355e2de6992255f097",
+      "gvisor.dev/gvisor/pkg/sleep/sleep_unsafe.go": "3cecc0bb7389dc9e47743e6bec0c59e4fcf126215a0cf240a759015bbc378af4",
+      "gvisor.dev/gvisor/pkg/sync/aliases.go": "c0a88ecb6b1300eab1c02ce63d4b90aa9eeb32032a8a45f5c409d60aa74807eb",
+      "gvisor.dev/gvisor/pkg/sync/checklocks_off_unsafe.go": "a0e2a3cc3e336640567e66be101bb8997e7b37c131bee893057b1982033df144",
+      "gvisor.dev/gvisor/pkg/sync/checklocks_on_unsafe.go": "a17d9bf4b717d7462a0ac54de1c60b34c9faef1b027599536fa43325dff8c74b",
+      "gvisor.dev/gvisor/pkg/sync/fence.go": "0ead0344e97a04eb0403d138dac8f0f29f74514738a9c719a7281e22fdea7e07",
+      "gvisor.dev/gvisor/pkg/sync/fence_amd64.s": "e92158bd82381dc485991ba6baacad6d03dcdb9b34a8b5f85ecbe6e6682e4fdb",
+      "gvisor.dev/gvisor/pkg/sync/fence_arm64.s": "b2eecf84b2d75012c1527db550e6baf28b029db04bcf0d591b986797f56bef3e",
+      "gvisor.dev/gvisor/pkg/sync/gate_unsafe.go": "c26b122f45dd0e0ab468da5ae391ba13818a4d22c9c479ec55e6f04e0bbd0302",
+      "gvisor.dev/gvisor/pkg/sync/goyield_go113_unsafe.go": "a733ef4cc08954d67468836cc40c37b84a00e30639703ba2ed080fbf67e158ba",
+      "gvisor.dev/gvisor/pkg/sync/goyield_unsafe.go": "48caf5e34957ab0e939130ff1cfdd2ace451c7e9e26b1942e79ae17dc37dc0c2",
+      "gvisor.dev/gvisor/pkg/sync/locking/atomicptrmap_ancestors_unsafe.go": "bf6fc7a17ec76231809908efcfd273ed7c33c8137fe8fa869055495893798cf0",
+      "gvisor.dev/gvisor/pkg/sync/locking/atomicptrmap_goroutine_unsafe.go": "433f6d9a1d03d29ab0e49855ef44e8f3461d30ce1bc1578421c8adab08d07fd4",
+      "gvisor.dev/gvisor/pkg/sync/locking/lockdep.go": "7e0b66ecce238eaf20dd6ab9335d775ed3bb1c880b3198380710f308397d2692",
+      "gvisor.dev/gvisor/pkg/sync/locking/lockdep_norace.go": "083bd2cd937d93b3b588a0abab100ebf8c3efd265e585064ec9a075285052832",
+      "gvisor.dev/gvisor/pkg/sync/locking/locking.go": "07ae15ee93031d98a2970808a8288a69789548f2d321c7b7293ef4d6e1e937a3",
+      "gvisor.dev/gvisor/pkg/sync/mutex_unsafe.go": "8eb50c1af8b5854e80229ee0ae5c477babe173f4476a16606f3c74e6bc57e477",
+      "gvisor.dev/gvisor/pkg/sync/nocopy.go": "e3f1b208bba6fcc498507aa7539f9e63ca7439070a44059580d081272da7da04",
+      "gvisor.dev/gvisor/pkg/sync/norace_unsafe.go": "caaf1b27d86699c1f2f9181eb05c3639ab1dc8005b7c15e2f0edc7dd6c698e6a",
+      "gvisor.dev/gvisor/pkg/sync/race_amd64.s": "b7345228c6aa5672b32e81a987068fa4319451ee89d91bc61c58c54805f464e2",
+      "gvisor.dev/gvisor/pkg/sync/race_arm64.s": "57f050dbe524b2c9bb4f4de2d2d34299dccee5af6655c94afc8e1d821671c396",
+      "gvisor.dev/gvisor/pkg/sync/race_unsafe.go": "d052400c786f6784ade9fdaa6238a9e592d1fd74458686de8da766504efe18a5",
+      "gvisor.dev/gvisor/pkg/sync/runtime.go": "2c996d63adfb521d67c382a78a303a87b3633baed65ae332189de6f2673c3a58",
+      "gvisor.dev/gvisor/pkg/sync/runtime_amd64.go": "04e4b2d762e9dfd3309f1c3c8c4fea7d27cb0d14f5cc2d73f6dfa5136da92857",
+      "gvisor.dev/gvisor/pkg/sync/runtime_constants.go": "4914971803fca9a2e41e806bc1198cbca3c8639a813425b88122d88a7a3941e4",
+      "gvisor.dev/gvisor/pkg/sync/runtime_exectracer1.go": "be6538b0374e4c6bba442fd9eacac670e40cc287807610b6199c13b8e62845aa",
+      "gvisor.dev/gvisor/pkg/sync/runtime_exectracer2.go": "ec3cb475ef0e57e64dfb5a88bce62c88cb327b42a19584cebaa2c8034b42cc2f",
+      "gvisor.dev/gvisor/pkg/sync/runtime_go121_unsafe.go": "4023d0a2294ff3d4d6f9fd1a28636584ff6069c43ccca203aaee36bf77d7dc81",
+      "gvisor.dev/gvisor/pkg/sync/runtime_not_go121_unsafe.go": "ee26e045c7106c3909c24e44fd402abc91d733b9632b1420bddd94b5914f47a8",
+      "gvisor.dev/gvisor/pkg/sync/runtime_other.go": "2049e16f84725300e20dc766ba6664c208973970258fc372f25546e3398f047c",
+      "gvisor.dev/gvisor/pkg/sync/runtime_spinning_amd64.s": "cee11f83fba8c386747dffeed2bad652027ec4d58471b08863bd2392ebae2b5f",
+      "gvisor.dev/gvisor/pkg/sync/runtime_spinning_other.s": "79dc1b0ce6521763e82c888b4bacfe75077fadb68648bffbed638c384548b439",
+      "gvisor.dev/gvisor/pkg/sync/runtime_unsafe.go": "8eb46caf42a80edeef295830ecca7722f24d6cef9ff386ba68258d755f928288",
+      "gvisor.dev/gvisor/pkg/sync/rwmutex_unsafe.go": "edddc4e424b4229ddf182d5eb585c163e233eca6960315ccdd8402a89f8be21e",
+      "gvisor.dev/gvisor/pkg/sync/seqcount.go": "05a1f8a29eab03974808e2d6ef18823c2677325a3064b56943bd7d7ae81cb1ea",
+      "gvisor.dev/gvisor/pkg/sync/sync.go": "b7c98d3a866594e83d52b98a95837eb1f2d59ce716ccd5b136d202711d2c851e",
+      "gvisor.dev/gvisor/pkg/tcpip/checksum/checksum.go": "4c4d009336c6c743d222a89352a1e2d5b25df02c7562057fccc3c7ca479aa5d8",
+      "gvisor.dev/gvisor/pkg/tcpip/checksum/checksum_unsafe.go": "eb2727c336dedcf62af474ec8a1b77710116680e2de92532745bfafcad5a0f4c",
+      "gvisor.dev/gvisor/pkg/tcpip/errors.go": "fd3ed226c48bf482c821e78d5bf757fe1f2448f52fced79268847d33a59ad8ed",
+      "gvisor.dev/gvisor/pkg/tcpip/hash/jenkins/jenkins.go": "4998879404feab2d7c98fa16a3974f392384881994f07297d4716236c465322f",
+      "gvisor.dev/gvisor/pkg/tcpip/header/arp.go": "af1950bf2c4a20aae4466909c8fd14fead8346b1bb22b32feee8b4db1cfe7255",
+      "gvisor.dev/gvisor/pkg/tcpip/header/checksum.go": "c77705c9fcdc2ae0b0b31ece4d0e851665d8d8a54568ad0c41df145360ce3c26",
+      "gvisor.dev/gvisor/pkg/tcpip/header/datagram.go": "6bf99adf259caf950d5e9f3833d1d6dd7c43053610e605fead3e668029b80dc2",
+      "gvisor.dev/gvisor/pkg/tcpip/header/eth.go": "bd9b69ff6dc922b1734d3dc5cf6724ed4a8dc5296ec3a2dbe15153755615a367",
+      "gvisor.dev/gvisor/pkg/tcpip/header/gue.go": "f39e9299cc035a51fa5e344a0626c3853a1292eb263fffc044bb8ef339517e5d",
+      "gvisor.dev/gvisor/pkg/tcpip/header/icmpv4.go": "4729a3cb834d0883916c45158ecf56822db8848ec9e59217a5288c68f5844058",
+      "gvisor.dev/gvisor/pkg/tcpip/header/icmpv6.go": "3c16dd0380e5bd55f081ab669f0b2ece2848d3a1521b00f3fa3decf9da552ba9",
+      "gvisor.dev/gvisor/pkg/tcpip/header/igmp.go": "179eff74ac41122f242ff69949fc9be9ad4dac487365bbb111ac7d9d0c3172ca",
+      "gvisor.dev/gvisor/pkg/tcpip/header/igmpv3.go": "90338a2c560ffb5230d6feac84ca5983bdc0deb2e8f2f7170811d38f5a95239a",
+      "gvisor.dev/gvisor/pkg/tcpip/header/interfaces.go": "d8fc8fa602e6d204d3b960d3bf36732c967463549a63e02e87a55d6a6fa79ef3",
+      "gvisor.dev/gvisor/pkg/tcpip/header/ipv4.go": "219cf119c1ff29246a638a3b3494bd1958f788f7c6c0a55e274a3c5422062b18",
+      "gvisor.dev/gvisor/pkg/tcpip/header/ipv6.go": "eba8dfa20b57608c87f8e3c0cb3882373ccdbea465a33c7438e36346f144ec68",
+      "gvisor.dev/gvisor/pkg/tcpip/header/ipv6_extension_headers.go": "10a6f97c8a0daa5916f06ff8ceae973879b1ec34ab388247a56acabd513d4c63",
+      "gvisor.dev/gvisor/pkg/tcpip/header/ipv6_fragment.go": "654ebd2c5a3d7e386b3e8c9f03e967fe887e0c855081c4da4ebf41c9f54e1b2b",
+      "gvisor.dev/gvisor/pkg/tcpip/header/mld.go": "88596229f0e72dd33bfc90a9cd578756623dcf29046d64a2a01ec1c465a761f4",
+      "gvisor.dev/gvisor/pkg/tcpip/header/mldv2.go": "ed14a73af3817a657260d86c181300f2a7a0d2131444227d30bd1833aad916e2",
+      "gvisor.dev/gvisor/pkg/tcpip/header/mldv2_igmpv3_common.go": "b98b2183aa1ce925ee5e4985bd1e24796d39fd55b7090a777d1b15d7ac6fb5a3",
+      "gvisor.dev/gvisor/pkg/tcpip/header/ndp_neighbor_advert.go": "1c204843b50b3e7f9a901f023c37a3e0a4a4c9da825b0a21cbfbad4b1113d620",
+      "gvisor.dev/gvisor/pkg/tcpip/header/ndp_neighbor_solicit.go": "aefc11829be25af010c5f6b642fda987d707641448e6e8e63367139055f1eddc",
+      "gvisor.dev/gvisor/pkg/tcpip/header/ndp_options.go": "112bb15194c86be27ae23fda135b2499f2d6313d75279b7f74a2bef611006f00",
+      "gvisor.dev/gvisor/pkg/tcpip/header/ndp_router_advert.go": "12c858e286adddf483ba780433fc26e4a5b34b7c382bc1cbe32e3fb72e472f4c",
+      "gvisor.dev/gvisor/pkg/tcpip/header/ndp_router_solicit.go": "d990077bb73645fd07a7645fd8d7c206f7f5485facf10675740bdadada583974",
+      "gvisor.dev/gvisor/pkg/tcpip/header/ndpoptionidentifier_string.go": "279d5a33f5ab06a784385be2aef49677e90fbf86d307adf484d44b584bae0a97",
+      "gvisor.dev/gvisor/pkg/tcpip/header/parse/parse.go": "1f3ded87a84dc9a754a495c6315b7d0a3d6ba00217a0d3c9db50cff98d55a99d",
+      "gvisor.dev/gvisor/pkg/tcpip/header/tcp.go": "fb2230aae4e0bd2bd8937cdcc0355b96b189f77f40ca70fa65abe4bddd9ffefc",
+      "gvisor.dev/gvisor/pkg/tcpip/header/udp.go": "953b3473ec1e2f72188cc5f98851647f1aaacf738c5da9c93279401e2cd40090",
+      "gvisor.dev/gvisor/pkg/tcpip/header/virtionet.go": "cc8220bbccc70764d2d0b043e6314abd0d0bfb976adb36a18806056c7316e973",
+      "gvisor.dev/gvisor/pkg/tcpip/internal/tcp/tcp.go": "25efd81764be01c0254b607311056cf63bf18cb0665f4baa345768295dfae106",
+      "gvisor.dev/gvisor/pkg/tcpip/link/channel/channel.go": "fc45bfb0bb219ed24696cc9b67f499a235dba3359f07706b1ded96d73f25d071",
+      "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/endpoint.go": "d311eeac8b0d693602795148d6a643e7fccd43f99ee0c9cb9e0ca6df53b47eac",
+      "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/endpoint_unsafe.go": "a57c74d7808a72b5c076f929921e3987679c26859c5ae0162b63e0d3006dc041",
+      "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/mmap.go": "24f0f98ad6d082438d3d571b733745b806e40e3b75cfaafb1fea09209de03509",
+      "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/mmap_stub.go": "d398b134b5b84723fd1b33e1d2bf0881b30ada7bdaf466539c442def874430fd",
+      "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/mmap_unsafe.go": "7aa617171fb476d9075033414deadde10fe7559f410772ccf6298a1dff1afaea",
+      "gvisor.dev/gvisor/pkg/tcpip/link/fdbased/packet_dispatchers.go": "583997959522ee6e387323388e79f9cc13e8338cad08da890589102af98a53c7",
+      "gvisor.dev/gvisor/pkg/tcpip/link/loopback/loopback.go": "bddd788d5d61591902a772ae4393f94d90d216b5affdd3599159b474cb5c9e93",
+      "gvisor.dev/gvisor/pkg/tcpip/link/rawfile/blockingpoll_amd64.s": "88c1cb50f241a2d827a40fd34a2ba1d60e74e662527d7b542d5c791a64348f1c",
+      "gvisor.dev/gvisor/pkg/tcpip/link/rawfile/blockingpoll_arm64.s": "385389588b5cee1f6b06f6cccd0a6a37d2131bab6aa298c72da94626835ffb5a",
+      "gvisor.dev/gvisor/pkg/tcpip/link/rawfile/blockingpoll_noyield_unsafe.go": "92c677a1b1e321aa657a8ef311cd9ff0ec302f2003aec5016a52400474738334",
+      "gvisor.dev/gvisor/pkg/tcpip/link/rawfile/blockingpoll_yield_unsafe.go": "252e88ebfd47da9e32010a5d6b9d5398bdf1c8884c2ab7fd7cef8b8d49a4d981",
+      "gvisor.dev/gvisor/pkg/tcpip/link/rawfile/errors.go": "ddcd8e8e5db520265de185a26ad69c08dc2c7ad198ddd5d5507da682776ff405",
+      "gvisor.dev/gvisor/pkg/tcpip/link/rawfile/rawfile_unsafe.go": "98fa09ba3f364acc01fbb667570d3beaa123cc7e5543e73e8cfb8f06a7699f3a",
+      "gvisor.dev/gvisor/pkg/tcpip/link/stopfd/stopfd.go": "3321449154c7e9f77565c94b8fb98d9adeaf96a544d93206f94d4d054b8c247b",
+      "gvisor.dev/gvisor/pkg/tcpip/network/arp/arp.go": "ab70bf33acf4d84f83de85553f163ba899d22ae386bf349ae3221f50601e7990",
+      "gvisor.dev/gvisor/pkg/tcpip/network/arp/stats.go": "6a5d7332e0321176aded07bd5115fc8cbb12ee760c230be7d5eb18a5fcdb51ec",
+      "gvisor.dev/gvisor/pkg/tcpip/network/hash/hash.go": "fde27ecd0318f674744ca2c7943d325c33acdfe0639d1a1ed9c87b0f6f15dea9",
+      "gvisor.dev/gvisor/pkg/tcpip/network/internal/fragmentation/fragmentation.go": "63971b6f8c8ad48b9152c43e96163c05b6b8ec0aa44562efe4dc32a02e0dd15a",
+      "gvisor.dev/gvisor/pkg/tcpip/network/internal/fragmentation/reassembler.go": "a57fb7e505db8f35f308773d476213bc6bc4aad30bab41e0a7c5ec6b86bc48eb",
+      "gvisor.dev/gvisor/pkg/tcpip/network/internal/fragmentation/reassembler_list.go": "6e6b0288eefe36636b4ca466324268d7f5a1dc16ec728998f1f586c8f6c60d1e",
+      "gvisor.dev/gvisor/pkg/tcpip/network/internal/ip/duplicate_address_detection.go": "50c1964f9edc61062d26f758e00c976109187424960b8477271d659b2726a6ba",
+      "gvisor.dev/gvisor/pkg/tcpip/network/internal/ip/errors.go": "6216e984360ff21637824c1ec7b9cfd4a07916797d34c49d1d42c0d21fd76178",
+      "gvisor.dev/gvisor/pkg/tcpip/network/internal/ip/generic_multicast_protocol.go": "e67eb59e9be0e11cffdfae2415e01a1632d049ab2f826585897b1830ebb60f2f",
+      "gvisor.dev/gvisor/pkg/tcpip/network/internal/ip/stats.go": "9060f460ce570c858a406c0a23dac26ee4d4be3a02ce50c5820d027e64d16bff",
+      "gvisor.dev/gvisor/pkg/tcpip/network/internal/multicast/route_table.go": "5d0f4cd41f4354b118fbb5213152d5d47d828d3272b0fe580087ca61f472431f",
+      "gvisor.dev/gvisor/pkg/tcpip/network/ipv4/icmp.go": "d2fa2a006d9a2099c7e17e5ba105b8a434854f9885df346673fc9c6597a6d2e2",
+      "gvisor.dev/gvisor/pkg/tcpip/network/ipv4/igmp.go": "8a367f3afad6d9d79e3d73d563abba16eea89cb263e888d753545799258f2021",
+      "gvisor.dev/gvisor/pkg/tcpip/network/ipv4/ipv4.go": "6cec1075e98d558165b343b59131c6cbd7fbfcb0b0f92d46120cf6a451079847",
+      "gvisor.dev/gvisor/pkg/tcpip/network/ipv4/stats.go": "336435d6b65e01141ec4920e24627519866f44289442927a1f0ae36b1bb6d8bb",
+      "gvisor.dev/gvisor/pkg/tcpip/ports/flags.go": "ea159c8162bca0635e042c3911ea556182f20c6eb317d71cb7765711765fab76",
+      "gvisor.dev/gvisor/pkg/tcpip/ports/ports.go": "53e656d3e2e3c48472a7c0a28b478cc40a47ec07670af18ee61e34702a736875",
+      "gvisor.dev/gvisor/pkg/tcpip/seqnum/seqnum.go": "b9c830adb9cb3aebc470d0039a59bcbab03b7bfa926d3b779630f48c2a15cc62",
+      "gvisor.dev/gvisor/pkg/tcpip/sock_err_list.go": "c8c60359a2000f58e8add5f323343b4f9dbd41dcf46934718e9620a06c86d7c9",
+      "gvisor.dev/gvisor/pkg/tcpip/socketops.go": "e968b33c63d1bdcfe25cf98f7af700338856dbdb4d787ea7f5e2ddd78d89d480",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/address_state_mutex.go": "398ae22b6315c9b8dc585047c06d56514ce19e880abaed00551a2f8d21750dd5",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/address_state_refs.go": "8d14613bc01e5e2c215f1396377b84ebebc453f6f8ac9112baf9f7dc0578c6e8",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/addressable_endpoint_state.go": "b0ef7a2c17dddb1619c095011c6aaa96ad2b640d76094056ba14b5b33da3a046",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/addressable_endpoint_state_mutex.go": "353c57056b5b0696bf7bd70080ce86e7bd358bb44a4d10a02fbd6e6fe0833310",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/bucket_mutex.go": "e357ff291c2aed22bace238fbdc4d02ec49a1f2519a1169874f97c2e9ac064c5",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/cleanup_endpoints_mutex.go": "d4a253987be68b71130faa362b12d959d052038496ece5d8b361a778e3b590ba",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/conn_mutex.go": "17dda508a245170792605135efb38e096c5d6913d02c1799bfade779046e771e",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/conn_track_mutex.go": "19f37f76024527272926cbfbad117a2e9926a709bbe1c3b848f1fc14b9cffa79",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/conntrack.go": "4a02407f9a3c03de7fba09e6cd7a3f288e68f0dbf3a8042f85e06078ec8c1cf3",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/endpoints_by_nic_mutex.go": "4a7ef74e06b5b35c6b21be66a3e7306699bf874a1d2e82887ba78accc6aff3a3",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/gro.go": "43a4ce7cce2239d3c021cf03b4b01b8993479e9516c1c38bc6135156c2a6aa08",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/gro_packet_list.go": "6615c656aba885989e752c71ba6df578c04d43d3f8e0a6925aa527ba00e243ba",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/headertype_string.go": "a95a31edf6dd4dd36a75bf3b16354d3875b7ebb31f722a2023caecadaf0c6883",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/hook_string.go": "eb470720d6b52a3a8538d9233cfb4b0f191f5d5ca5852a4a96fddf068471f721",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/icmp_rate_limit.go": "5527e09cd3120f9322dd57dc2d19e1d2c9917c2d5742eecff06dba25592dadd5",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/iptables.go": "9ae49dcb1b20e9da2dfc716d8bbba2673028437b94f579cc776e9f8127335ede",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/iptables_mutex.go": "2a1e60f9fe8db6a34ad7a67ecf5e5e866278179461fa9ff470f7ac62b7c24a4c",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/iptables_targets.go": "7e18fc1d72559f7d253974bdce7be91b2103c8761a9ffb3517a729734a165f99",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/iptables_types.go": "7464b1ca30ab07e36e0f268056c2234e0fa489029a0bd0d2fef598667196b3e8",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/multi_port_endpoint_mutex.go": "9f53155ea8637997b0cac40d3650db957c18a980bc56245816fea100966e98c1",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/neighbor_cache.go": "3323e6e3b7c1e1461dc6986bd021b26b5efb691c971b2a5467246f5fbf159fba",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/neighbor_cache_mutex.go": "0aaf5e4656d74889ef143fb4ba56db125249cd932e5dd1dd5e597f963955ef5b",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/neighbor_entry.go": "4008cd2da48547a1a21668d7164e45bbd959beea417ed363fe1219abe1fc38b2",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/neighbor_entry_list.go": "3a53670e0dcfbd47ca57a620042ff2acff10118bdb62051ed01d626e3cb17ad3",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/neighbor_entry_mutex.go": "bd4d113c770df70f3f436c742e6273b32bd55fb0c7514063f44c0ac814a1029d",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/neighborstate_string.go": "3490d836ffab4ae55ef24cc93af07cbcc2967c49dfe4be6e082e6c75599c0dd2",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/nic.go": "eb81f7022a11fcd06f82322b7fccf7001c7fca039d1c610773c3b031781cb90d",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/nic_mutex.go": "e4758e3e62493773c5b5f6df4bd9d66bbadc00258ab4302c5d392489c9f61a98",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/nic_stats.go": "6450cb3e390e1220719e4b9726e6ae6b0f08414648220eddf2902488f342956c",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/nud.go": "e23024342d02297869dd0da4bcb3d68a42f6a8c95fc740a91e0ee023be594408",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/packet_buffer.go": "096d59dd065c199f07bbe13d81971f2adae254aa907bf566fd6b1ef16738d533",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/packet_buffer_list.go": "16e5ec1a24a68cc74bf9a2c436aac927f31d8caf3994451f35b16d0e996a271a",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/packet_buffer_refs.go": "6996e71b17c0938725cc579366aa5d48a4e7417efa72a2294292d58acc5aedbc",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/packet_buffer_unsafe.go": "08f8cec210e3028dd7e865dcd2ffef95bcc5771c17fe9212fa08b39c2cecb5fe",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/packet_endpoint_list_mutex.go": "d8c817ef485a0f774a8b6b652527d9bbb3026d536a8a082940775ea5df2b44be",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/packet_eps_mutex.go": "33120a6848190b78099b8c8a4e636ff379aedd0aaa67e19a857e7d2812cf9444",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/packets_pending_link_resolution_mutex.go": "370a9dd76ef47c0be51199eefef827fcd56d9d6f8eae170d85b153d262503096",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/pending_packets.go": "c369ccc19eabe84865d48b9574fa31ba488ad684446e0c1d905ab43bea03b38a",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/rand.go": "2bb71782f5c1f6264f65d3c464fb9b8405865231c9404a320f780c19f86930d1",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/registration.go": "fd33324fee2afc6eddeb0187bab890748c48382a1aec76a243c23efa752ab62a",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/route.go": "082a82d9ee52f017b4a31217bd5a9c81b36aeb8a5015461de717c023e234b507",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/route_mutex.go": "1f1fe6084ea055d66f5e682c153d675e11f7077f8eb6925a313d9128cba56d86",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/route_stack_mutex.go": "70f193b4ad6cdec6581d7d3a71a0c000888f42acd6a96b3eccb57050cc4a74c2",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/stack.go": "409a480929f9cd4a47d35030914792275fa24d718f0ae66a7d051221a85c17b8",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/stack_global_state.go": "e43e57b56a98179469d6a19dc75bbe6dff0df8cf996d70f04b8f62acc1561d10",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/stack_mutex.go": "912eaf19473e8813cf4735cf25a3ece6c740614504a0517dcd96497f74dd1be6",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/stack_options.go": "bc14a1aa90e104172ade1c752eb6b1cbc5eaf711cf6d4f3658e47a780f8cfa2f",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/state_conn_mutex.go": "ee047a00364b3eb0c2dfcfca403ba786a55950cc8acb7a3797c782b23b6212ef",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/tcp.go": "9d1c73ee10ec520b6bb0483958c3b8191f51fbdc719f06472a1cdf3738a968a6",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/transport_demuxer.go": "c0b708c918581515df343288e4edd409a16f050d6df377f11971cdecf3411548",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/transport_endpoints_mutex.go": "524c3b0d5d033dffa0548eda429706d8bda48b70b8a766f14dedd1d7e04c5844",
+      "gvisor.dev/gvisor/pkg/tcpip/stack/tuple_list.go": "ee892dec572cb4b7362638235084c3bf09d4f3179806f0283264d1ae9aa1e3ce",
+      "gvisor.dev/gvisor/pkg/tcpip/stdclock.go": "93ae7236a7de199082ac788eb1b083bd189d7598cf2091304b3cbddafe08ef9f",
+      "gvisor.dev/gvisor/pkg/tcpip/stdclock_state.go": "7a293b1d54f79031f970fb5c042b04ef7315868afd875690971cb5259c02ddb0",
+      "gvisor.dev/gvisor/pkg/tcpip/tcpip.go": "12a5b05a68ba9528a2876be25c2d25505342f176674a1fcf6511e6441e58ebe4",
+      "gvisor.dev/gvisor/pkg/tcpip/tcpip_state.go": "df9a7915e4a2360b293948b47c2d391a2c7d21e56191396ff67cddd20d802b21",
+      "gvisor.dev/gvisor/pkg/tcpip/timer.go": "23979e60c9279e83819abaaf75d55dd97b3ec3f258b210dd4c8374a53892432c",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/datagram.go": "4c4ec6f385da381fa24e514a3b29b1e5b929cb9ddffd7cb2d5f607bdf43408fe",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/internal/network/endpoint.go": "0c0c06ec9cec4af8e16c2f81989c95b2e371cdba6f0d2dad3e1b5b3c10ece33f",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/internal/network/endpoint_state.go": "e24c0ba015590fab30e874da92b1e1f5d914bed1cebfc90b26d2ff8f22737b5a",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/internal/noop/endpoint.go": "ea41d2aa97f2f652950161a8d436416069c213711156bf81c58402ea9ece03d3",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/packet/endpoint.go": "d285317404b52405a88ba8c43d2087834dad98d7c672ace2c1dde8e74dda8ea1",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/packet/endpoint_state.go": "60b63f35e52ce76197b8bdcbd4963887d3756577899851ce3e8e03f2acb6baad",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/packet/packet_list.go": "671a80dad3402c887af3bd819de30911a4b63d151c8dbd059358ed46bd1491d3",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/raw/endpoint.go": "8aa4b6bdecdd98c2e843808332d27fa02f2651b7b0a7c2236a1bdd6608073a9e",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/raw/endpoint_state.go": "a729537fec58063d6d233808ea6b3ae08ad75f212a4f3c32dab7cc941cc56915",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/raw/protocol.go": "9d9c79cacd877178a43cabe474267b81001c27f121bfc7fdecb9790ddc14b77f",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/raw/raw_packet_list.go": "0910e6f596d13f6a0f031f7cbe5b8ebd47c860972e4fc3ad2a291b503ffe177a",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/accept.go": "a7c8100ebc72265656d3410a0d49c4f5545e1355752daf3ad11aaa81e83817b1",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/connect.go": "d83d0af7b6398a12627d9435885ba28b72fe8ed70861ddfd94d01adae6aefde8",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/connect_unsafe.go": "c92654c3dc3a1db47eb1f5eaae2d972c9e9db839e9018aab2f861432b6efb8ce",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/cubic.go": "6c63bee3d9498dd03176b0b549667fcd2ab4ff0baed305313c49011fad8f3a78",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/dispatcher.go": "8c502b4a9c05b36faf193fc48e0f47852b20f586534e121b54f16bb8b3d8fc4a",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/endpoint.go": "1b049f2ef30386f0da4b353d71bcb9c125315adf6112e08bd6348de1908966a8",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/endpoint_state.go": "5870b2403486c79b5377e22b4bd2eb16dd5952ee60b08c13a8265d1786420658",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/forwarder.go": "9d4adc0aee164d15bd92cc2f7ddb66a95846e66ec76ddf6b6c8b87d499c96162",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/protocol.go": "68012804b325eac9eaa8eab09cb11d994424d9630608986a9b4c7883027f9ce7",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/rack.go": "4ede4ee27fbf35c709e7dc1aeca4a3f98916b17e8879426f44cc5f81fc93a99f",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/rcv.go": "fa4d46af18b30f8409e56e3cc427b394b14c76f51d01896d5c533217717f706f",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/reno.go": "e4e7f63fb25b131a81ecdb001e373383881de1f15742f330c2192badd8db2a9a",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/reno_recovery.go": "d3efb50ba458432a0926cd775221e4b42b35b0906444d454d1d775f8979f8a77",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/sack.go": "6657232d172fe184164f982c88d6870bb1152d7c1e9c4a36998a9c4fde36b3a0",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/sack_recovery.go": "4f8380eb4728c433e141321a8fcd8612be8f7d80b003b6f66ea2c6a82c55496d",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/sack_scoreboard.go": "dbef16ab2ab455d203e9c100b6ba11e50d7eb4ddce6f8d6e04c96965acc2d198",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment.go": "190375aaea206b82291a76887e54cbb0263ed62432b0586567954867df9dccd1",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_heap.go": "660ded65b5e290981fac0077c56d668273fac5c71d31e34cd119ce0e3165cb96",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_queue.go": "d01d865f15e8fc388f1e7dcac5815fe4275774df9c1051ee1ad13f6f36a38c8f",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_state.go": "998a1c8d7092d21a22fc2bcf3220ecb3f1e585de9a6c519384833ddac498a3fb",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/segment_unsafe.go": "f5809fc5357ae5d55da4de2a764191250fe980ade84787bf160bbd066c3f270a",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/snd.go": "3538fcf06f3b7d6f726677942888de62a734288f676b631cea250d9128518638",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/tcp_endpoint_list.go": "eb345886988f0b2bdc614a3d69572b6f732c6ee787f8eca4fb5307cbe0c8f8cd",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/tcp_segment_list.go": "979fca46f3b79ddc62c73f95aca70d6c336d9365e80a34f43bd009edbd708fe7",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/tcp_segment_refs.go": "0f58f9003e611202a0506cfa5fc659cbf78a157b77d80d09f826237da3306348",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/timer.go": "a1d8c227529e284b7c9d01f7784b7815e710a6ee8cb3ca0c0174b64fb46797f0",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/tcpconntrack/tcp_conntrack.go": "147c063767f142c98ad2bfbcdecf3e462e84bcf2d34a27b5d9ca0ac29190d761",
+      "gvisor.dev/gvisor/pkg/tcpip/transport/transport.go": "bb7bb859026819790b96d4e387266287f05dd7cda107cb76dc9de6ac36032e88",
+      "gvisor.dev/gvisor/pkg/waiter/waiter.go": "cb7877c4cbbe9f6de7bd6ef4d7fde0c95e845180dfbf0110bf509f69240e3d3c",
+      "gvisor.dev/gvisor/pkg/waiter/waiter_list.go": "7cacc1da655d2bbd6112825a07c92bff6087b3fa6a86a6372996318cf7e4a3df",
+      "modules.txt": "5a38df820368fc2def8ca6f806bec1c25791d63e27a97eccd4c3a44725328cc5"
+    }
+  }
+}

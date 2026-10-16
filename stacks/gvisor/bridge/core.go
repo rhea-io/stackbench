@@ -1,0 +1,325 @@
+package main
+
+import (
+	"math"
+	"sync"
+	"sync/atomic"
+	"syscall"
+
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/waiter"
+)
+
+type socket struct {
+	ep         tcpip.Endpoint
+	q          *waiter.Queue
+	nonblock   atomic.Bool
+	cloexec    atomic.Bool
+	shutdownMu sync.RWMutex
+	shutdown   tcpip.ShutdownFlags
+	done       chan struct{}
+}
+
+var registry = struct {
+	sync.Mutex
+	s        *stack.Stack
+	sockets  map[int]*socket
+	pollers  map[int]*poller
+	stopping bool
+	rawFD    int
+}{rawFD: -1}
+
+func newStack() *stack.Stack {
+	return stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol}, TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol}, HandleLocal: true})
+}
+
+// publishLocked keeps exactly the native TCP endpoint's identifier, never a surrogate.
+func publishLocked(ep tcpip.Endpoint, q *waiter.Queue, flags int) int {
+	id := ep.(interface{ UniqueID() uint64 }).UniqueID()
+	if id > math.MaxInt32 {
+		ep.Close()
+		return -int(syscall.EMFILE)
+	}
+	fd := int(id)
+	s := &socket{ep: ep, q: q, done: make(chan struct{})}
+	s.nonblock.Store(flags&syscall.SOCK_NONBLOCK != 0)
+	s.cloexec.Store(flags&syscall.SOCK_CLOEXEC != 0)
+	registry.sockets[fd] = s
+	return fd
+}
+
+func getSocket(fd int) (*socket, int) {
+	registry.Lock()
+	defer registry.Unlock()
+	s := registry.sockets[fd]
+	if s == nil {
+		return nil, -int(syscall.EBADF)
+	}
+	return s, 0
+}
+
+func socketNew(domain, typ, protocol int) int {
+	if domain != syscall.AF_INET {
+		return -int(syscall.EAFNOSUPPORT)
+	}
+	if typ & ^(syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC) != syscall.SOCK_STREAM {
+		return -int(syscall.ESOCKTNOSUPPORT)
+	}
+	if protocol != 0 && protocol != syscall.IPPROTO_TCP {
+		return -int(syscall.EPROTONOSUPPORT)
+	}
+	registry.Lock()
+	defer registry.Unlock()
+	if registry.s == nil || registry.stopping {
+		return -int(syscall.ENETDOWN)
+	}
+	q := new(waiter.Queue)
+	ep, err := registry.s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, q)
+	if err != nil {
+		return errno(err)
+	}
+	return publishLocked(ep, q, typ)
+}
+
+func closeSocket(fd int) int {
+	registry.Lock()
+	s := registry.sockets[fd]
+	if s == nil {
+		registry.Unlock()
+		return -int(syscall.EBADF)
+	}
+	delete(registry.sockets, fd)
+	close(s.done)
+	ps := make([]*poller, 0, len(registry.pollers))
+	for _, p := range registry.pollers {
+		ps = append(ps, p)
+	}
+	registry.Unlock()
+	for _, p := range ps {
+		p.remove(fd, false)
+	}
+	s.ep.Close()
+	return 0
+}
+
+// Blocking calls register before trying the operation to avoid missed wakes.
+func (s *socket) retry(mask waiter.EventMask, dontwait bool, fn func() int64) int64 {
+	select {
+	case <-s.done:
+		return -int64(syscall.EBADF)
+	default:
+	}
+	if dontwait || s.nonblock.Load() {
+		return fn()
+	}
+	e, ch := waiter.NewChannelEntry(mask | waiter.EventErr | waiter.EventHUp)
+	s.q.EventRegister(&e)
+	defer s.q.EventUnregister(&e)
+	for {
+		select {
+		case <-s.done:
+			return -int64(syscall.EBADF)
+		default:
+		}
+		n := fn()
+		if n != -int64(syscall.EAGAIN) || s.nonblock.Load() {
+			return n
+		}
+		select {
+		case <-ch:
+		case <-s.done:
+			return -int64(syscall.EBADF)
+		}
+	}
+}
+
+func shutdownSocket(s *socket, flags tcpip.ShutdownFlags) int {
+	s.shutdownMu.Lock()
+	defer s.shutdownMu.Unlock()
+	if err := s.ep.Shutdown(flags); err != nil {
+		return errno(err)
+	}
+	s.shutdown |= flags
+	return 0
+}
+
+func (s *socket) readiness(mask waiter.EventMask) waiter.EventMask {
+	s.shutdownMu.RLock()
+	defer s.shutdownMu.RUnlock()
+	ready := s.ep.Readiness(mask | waiter.ReadableEvents)
+	// Native Readiness loses RDHUP when both directions are closed. Native
+	// TCP state and successful local shutdowns still identify receive EOF.
+	state := tcp.EndpointState(s.ep.State())
+	peerEOF := state == tcp.StateCloseWait || state == tcp.StateLastAck || state == tcp.StateClosing || state == tcp.StateTimeWait
+	if peerEOF || s.shutdown&tcpip.ShutdownRead != 0 {
+		ready |= waiter.EventRdHUp
+	}
+	if (peerEOF && s.shutdown&tcpip.ShutdownWrite != 0) || s.shutdown == tcpip.ShutdownRead|tcpip.ShutdownWrite || state == tcp.StateLastAck || state == tcp.StateClosing || state == tcp.StateTimeWait {
+		ready |= waiter.EventHUp
+	}
+	return ready & mask
+}
+
+func connectSocket(s *socket, addr tcpip.FullAddress) int {
+	e, ch := waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventErr | waiter.EventHUp)
+	s.q.EventRegister(&e)
+	defer s.q.EventUnregister(&e)
+	err := s.ep.Connect(addr)
+	if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+		return errno(err)
+	}
+	if s.nonblock.Load() {
+		return -int(syscall.EINPROGRESS)
+	}
+	for {
+		if s.ep.Readiness(waiter.WritableEvents|waiter.EventErr|waiter.EventHUp) != 0 {
+			return errno(s.ep.LastError())
+		}
+		select {
+		case <-ch:
+		case <-s.done:
+			return -int(syscall.EBADF)
+		}
+	}
+}
+
+func acceptSocket(s *socket) (int, tcpip.FullAddress) {
+	var addr tcpip.FullAddress
+	var accepted tcpip.Endpoint
+	var q *waiter.Queue
+	n := s.retry(waiter.ReadableEvents, false, func() int64 {
+		var err tcpip.Error
+		accepted, q, err = s.ep.Accept(&addr)
+		return int64(errno(err))
+	})
+	if n < 0 {
+		return int(n), addr
+	}
+	registry.Lock()
+	defer registry.Unlock()
+	if registry.s == nil || registry.stopping {
+		accepted.Close()
+		return -int(syscall.ENETDOWN), addr
+	}
+	// Like Linux accept(), the accepted socket starts in blocking mode.
+	return publishLocked(accepted, q, 0), addr
+}
+
+func errno(err tcpip.Error) int {
+	switch err.(type) {
+	case nil:
+		return 0
+	case *tcpip.ErrWouldBlock:
+		return -int(syscall.EAGAIN)
+	case *tcpip.ErrConnectStarted:
+		return -int(syscall.EINPROGRESS)
+	case *tcpip.ErrAlreadyConnecting:
+		return -int(syscall.EALREADY)
+	case *tcpip.ErrAlreadyConnected:
+		return -int(syscall.EISCONN)
+	case *tcpip.ErrClosedForSend:
+		return -int(syscall.EPIPE)
+	case *tcpip.ErrClosedForReceive:
+		return 0
+	case *tcpip.ErrConnectionRefused:
+		return -int(syscall.ECONNREFUSED)
+	case *tcpip.ErrConnectionReset:
+		return -int(syscall.ECONNRESET)
+	case *tcpip.ErrConnectionAborted, *tcpip.ErrAborted:
+		return -int(syscall.ECONNABORTED)
+	case *tcpip.ErrNotConnected:
+		return -int(syscall.ENOTCONN)
+	case *tcpip.ErrTimeout:
+		return -int(syscall.ETIMEDOUT)
+	case *tcpip.ErrPortInUse, *tcpip.ErrDuplicateAddress:
+		return -int(syscall.EADDRINUSE)
+	case *tcpip.ErrBadLocalAddress:
+		return -int(syscall.EADDRNOTAVAIL)
+	case *tcpip.ErrNoPortAvailable:
+		return -int(syscall.EADDRNOTAVAIL)
+	case *tcpip.ErrBadAddress, *tcpip.ErrBadBuffer:
+		return -int(syscall.EFAULT)
+	case *tcpip.ErrAddressFamilyNotSupported:
+		return -int(syscall.EAFNOSUPPORT)
+	case *tcpip.ErrNetworkUnreachable, *tcpip.ErrNoNet:
+		return -int(syscall.ENETUNREACH)
+	case *tcpip.ErrHostUnreachable:
+		return -int(syscall.EHOSTUNREACH)
+	case *tcpip.ErrHostDown:
+		return -int(syscall.EHOSTDOWN)
+	case *tcpip.ErrNoBufferSpace:
+		return -int(syscall.ENOBUFS)
+	case *tcpip.ErrMessageTooLong:
+		return -int(syscall.EMSGSIZE)
+	case *tcpip.ErrDestinationRequired:
+		return -int(syscall.EDESTADDRREQ)
+	case *tcpip.ErrNotPermitted, *tcpip.ErrBroadcastDisabled:
+		return -int(syscall.EACCES)
+	case *tcpip.ErrUnknownProtocolOption:
+		return -int(syscall.ENOPROTOOPT)
+	case *tcpip.ErrUnknownProtocol:
+		return -int(syscall.EPROTONOSUPPORT)
+	case *tcpip.ErrNotSupported:
+		return -int(syscall.EOPNOTSUPP)
+	case *tcpip.ErrUnknownDevice, *tcpip.ErrUnknownNICID:
+		return -int(syscall.ENODEV)
+	case *tcpip.ErrNoSuchFile:
+		return -int(syscall.ENOENT)
+	case *tcpip.ErrInvalidEndpointState, *tcpip.ErrInvalidOptionValue, *tcpip.ErrAlreadyBound, *tcpip.ErrInvalidPortRange, *tcpip.ErrMalformedHeader, *tcpip.ErrMissingRequiredFields, *tcpip.ErrDuplicateNICID, *tcpip.ErrQueueSizeNotSupported, *tcpip.ErrMulticastInputCannotBeOutput:
+		return -int(syscall.EINVAL)
+	default:
+		return -int(syscall.EIO)
+	}
+}
+
+func main() {}
+
+func fcntl(fd, command, value int) int {
+	if command == syscall.F_GETFD || command == syscall.F_SETFD {
+		registry.Lock()
+		var cloexec *atomic.Bool
+		if s := registry.sockets[fd]; s != nil {
+			cloexec = &s.cloexec
+		} else if p := registry.pollers[fd]; p != nil && !p.closing {
+			cloexec = &p.cloexec
+		}
+		registry.Unlock()
+		if cloexec == nil {
+			return -int(syscall.EBADF)
+		}
+		if command == syscall.F_GETFD {
+			if cloexec.Load() {
+				return syscall.FD_CLOEXEC
+			}
+			return 0
+		}
+		if value & ^syscall.FD_CLOEXEC != 0 {
+			return -int(syscall.EINVAL)
+		}
+		cloexec.Store(value&syscall.FD_CLOEXEC != 0)
+		return 0
+	}
+	s, e := getSocket(fd)
+	if e != 0 {
+		return e
+	}
+	switch command {
+	case syscall.F_GETFL:
+		if s.nonblock.Load() {
+			return syscall.O_RDWR | syscall.O_NONBLOCK
+		}
+		return syscall.O_RDWR
+	case syscall.F_SETFL:
+		if value & ^(syscall.O_NONBLOCK|syscall.O_ACCMODE) != 0 {
+			return -int(syscall.EINVAL)
+		}
+		s.nonblock.Store(value&syscall.O_NONBLOCK != 0)
+		return 0
+	default:
+		return -int(syscall.EINVAL)
+	}
+}

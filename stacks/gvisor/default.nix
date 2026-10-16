@@ -1,0 +1,78 @@
+{ pkgs, libs }:
+let
+  makeGvisor =
+    { profiling ? false
+    , sanitizer ? ""
+    , build_type ? "RelWithDebInfo"
+    , compiler ? "gcc"
+    }:
+      assert pkgs.lib.assertMsg (builtins.elem compiler [ "gcc" "clang" ])
+        "gVisor: compiler must be gcc or clang";
+      assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
+        "gVisor: build_type must be Debug, Release or RelWithDebInfo";
+      assert pkgs.lib.assertMsg (sanitizer == "")
+        "gVisor: sanitizer builds are not supported";
+      let
+        stdenv = libs.selectStdenv { inherit compiler profiling sanitizer build_type; };
+        buildGoModule = pkgs.buildGo124Module.override { inherit stdenv; };
+      in
+      buildGoModule {
+        pname = "gvisor-netstack";
+        version = "0-unstable-2024-03-05";
+        src = pkgs.lib.cleanSource ./.;
+        vendorHash = null;
+        env.CGO_ENABLED = "1";
+        env.CGO_CFLAGS = (if build_type == "Debug" then "-O0 -g" else "-O2 -g")
+          + pkgs.lib.optionalString profiling " -fno-omit-frame-pointer -fno-optimize-sibling-calls";
+        buildPhase = ''
+          runHook preBuild
+          go build -mod=vendor -buildmode=c-shared -ldflags="-buildid=" \
+            ${pkgs.lib.optionalString (build_type == "Debug") "-gcflags='all=-N -l'"} \
+            -o libgvisor_netstack.so ./bridge
+          runHook postBuild
+        '';
+        doCheck = true;
+        checkPhase = ''
+          runHook preCheck
+          go test -mod=vendor -tags bridge_test -count=1 ./bridge
+          runHook postCheck
+        '';
+        installPhase = ''
+          runHook preInstall
+          install -Dm755 libgvisor_netstack.so "$out/lib/libgvisor_netstack.so"
+          install -Dm644 include/gvisor_netstack.h "$out/include/gvisor_netstack.h"
+          install -Dm644 upstream/LICENSE "$out/share/licenses/gvisor-netstack/LICENSE"
+          install -Dm644 upstream/AUTHORS "$out/share/licenses/gvisor-netstack/AUTHORS"
+          for dep in github.com/google/btree golang.org/x/sys golang.org/x/time; do
+            install -Dm644 "vendor/$dep/LICENSE" "$out/share/licenses/gvisor-netstack/$dep/LICENSE"
+            if [ -f "vendor/$dep/PATENTS" ]; then
+              install -Dm644 "vendor/$dep/PATENTS" "$out/share/licenses/gvisor-netstack/$dep/PATENTS"
+            fi
+          done
+          mkdir -p "$out/lib/pkgconfig"
+          cat > "$out/lib/pkgconfig/gvisor-netstack.pc" <<PC
+          prefix=$out
+          libdir=\''${prefix}/lib
+          includedir=\''${prefix}/include
+          Name: gvisor-netstack
+          Description: Standalone native gVisor Netstack
+          Version: $version
+          Libs: -L\''${libdir} -lgvisor_netstack
+          Cflags: -I\''${includedir}
+          PC
+          runHook postInstall
+        '';
+        hardeningDisable = pkgs.lib.optional (build_type == "Debug") "fortify";
+        dontStrip = profiling || build_type == "Debug";
+        meta = {
+          description = "Standalone native gVisor Netstack C shared library";
+          homepage = "https://gvisor.dev";
+          license = pkgs.lib.licenses.asl20;
+          platforms = [ "x86_64-linux" ];
+        };
+      };
+in
+{
+  inherit makeGvisor;
+  default = makeGvisor { };
+}

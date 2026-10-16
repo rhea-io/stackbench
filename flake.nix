@@ -45,6 +45,7 @@
         iip = import ./stacks/iip { inherit pkgs libs; };
         vpp = import ./stacks/vpp { inherit pkgs libs; };
         fstack = import ./stacks/fstack { inherit pkgs libs; };
+        gvisor = import ./stacks/gvisor { inherit pkgs libs; };
         demikernel = import ./stacks/demikernel { inherit pkgs libs; };
 
         # Independent network interfaces share only executor support.
@@ -63,6 +64,10 @@
         # Use legacyPackages for nested structure (nix build .#stacks.ix, etc.)
         legacyPackages = {
           stacks = {
+            gvisor = {
+              default = gvisor.default;
+              make = gvisor.makeGvisor;
+            };
             ix = {
               default = ix.default;
               make = ix.makeIX;
@@ -231,7 +236,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas caladan seastar iip vpp fstack demikernel stack-executor socket-mux libevent-mux masstree h2o spdk memcached;
+          inherit evalsync libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor socket-mux libevent-mux masstree h2o spdk memcached;
         };
 
         devShells.default = pkgs.mkShell {

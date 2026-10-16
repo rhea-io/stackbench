@@ -4,9 +4,9 @@ repos:
     hooks:
       # Preserve vendored source and upstream patch bytes.
       - id: trailing-whitespace
-        exclude: ^stacks/(caladan|seastar|iip|vpp|fstack|demikernel)/|\.patch$
+        exclude: ^stacks/(caladan|seastar|iip|vpp|fstack|demikernel|gvisor)/|\.patch$
       - id: end-of-file-fixer
-        exclude: ^stacks/(caladan|seastar|iip|vpp|fstack|demikernel)/|\.patch$
+        exclude: ^stacks/(caladan|seastar|iip|vpp|fstack|demikernel|gvisor)/|\.patch$
       - id: check-yaml
         args: ['--allow-multiple-documents']
         # Preserve upstream examples, including placeholders and legacy YAML.

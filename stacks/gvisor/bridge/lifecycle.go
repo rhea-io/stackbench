@@ -1,0 +1,177 @@
+package main
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+)
+
+func configure(s *stack.Stack, link stack.LinkEndpoint, prefix netip.Prefix, gateway netip.Addr) int {
+	if e := s.CreateNIC(1, link); e != nil {
+		return errno(e)
+	}
+	addr := tcpip.AddrFrom4(prefix.Addr().As4())
+	if e := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: header.IPv4ProtocolNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: addr, PrefixLen: prefix.Bits()}}, stack.AddressProperties{}); e != nil {
+		return errno(e)
+	}
+	routes := []tcpip.Route{{Destination: (tcpip.AddressWithPrefix{Address: addr, PrefixLen: prefix.Bits()}).Subnet(), NIC: 1}}
+	if gateway.IsValid() {
+		routes = append(routes, tcpip.Route{Destination: header.IPv4EmptySubnet, Gateway: tcpip.AddrFrom4(gateway.As4()), NIC: 1})
+	}
+	s.SetRouteTable(routes)
+	return 0
+}
+
+func aggregationOffloadError(value, mask uint32) int {
+	if value&mask != 0 {
+		return -int(syscall.EOPNOTSUPP)
+	}
+	return 0
+}
+
+// NIC configuration belongs to the operator; raw frames require aggregation off.
+func checkOffloads(name string) int {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return -int(err.(syscall.Errno))
+	}
+	defer unix.Close(fd)
+	// ethtool_value and ifreq have stable Linux UAPI layouts on our 64-bit ABI.
+	for _, command := range []uint32{0x1e, 0x23, 0x2b} { // GTSO, GGSO, GGRO
+		value := struct{ Cmd, Data uint32 }{Cmd: command}
+		req := struct {
+			Name [16]byte
+			Data unsafe.Pointer
+			Pad  [16]byte
+		}{Data: unsafe.Pointer(&value)}
+		copy(req.Name[:], name)
+		_, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCETHTOOL, uintptr(unsafe.Pointer(&req)))
+		if e != 0 {
+			fmt.Fprintf(os.Stderr, "gvisor: ethtool query %#x on %s: %v\n", command, name, e)
+			return -int(e)
+		}
+		if n := aggregationOffloadError(value.Data, ^uint32(0)); n != 0 {
+			fmt.Fprintf(os.Stderr, "gvisor: aggregation feature %#x is enabled on %s\n", command, name)
+			return n
+		}
+	}
+	// LRO is a bit in ETHTOOL_GFLAGS/SFLAGS rather than an ethtool_value toggle.
+	value := struct{ Cmd, Data uint32 }{Cmd: 0x25}
+	req := struct {
+		Name [16]byte
+		Data unsafe.Pointer
+		Pad  [16]byte
+	}{Data: unsafe.Pointer(&value)}
+	copy(req.Name[:], name)
+	_, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCETHTOOL, uintptr(unsafe.Pointer(&req)))
+	if e != 0 {
+		return -int(e)
+	}
+	return aggregationOffloadError(value.Data, 1<<15)
+}
+
+func initDevice(device, address, gateway string) int {
+	prefix, err := netip.ParsePrefix(address)
+	if err != nil || !prefix.Addr().Is4() {
+		return -int(syscall.EINVAL)
+	}
+	var gw netip.Addr
+	if gateway != "" {
+		gw, err = netip.ParseAddr(gateway)
+		if err != nil || !gw.Is4() {
+			return -int(syscall.EINVAL)
+		}
+	}
+	if device == "" || len(device) >= unix.IFNAMSIZ {
+		return -int(syscall.EINVAL)
+	}
+	registry.Lock()
+	defer registry.Unlock()
+	if registry.s != nil || registry.stopping {
+		return -int(syscall.EBUSY)
+	}
+	iface, err := net.InterfaceByName(device)
+	if err != nil {
+		return -int(syscall.ENODEV)
+	}
+	if iface.MTU != 1500 || len(iface.HardwareAddr) != 6 {
+		return -int(syscall.EINVAL)
+	}
+	if n := checkOffloads(device); n != 0 {
+		return n
+	}
+	protocol := int((uint16(unix.ETH_P_ALL)<<8)&0xff00 | uint16(unix.ETH_P_ALL)>>8)
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, protocol)
+	if err != nil {
+		return -int(err.(syscall.Errno))
+	}
+	fail := func(n int) int { unix.Close(fd); return n }
+	if err = unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: uint16(protocol), Ifindex: iface.Index}); err != nil {
+		return fail(-int(err.(syscall.Errno)))
+	}
+	if err = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_IGNORE_OUTGOING, 1); err != nil {
+		return fail(-int(err.(syscall.Errno)))
+	}
+	link, err := fdbased.New(&fdbased.Options{FDs: []int{fd}, MTU: 1500, EthernetHeader: true, Address: tcpip.LinkAddress(iface.HardwareAddr)})
+	if err != nil {
+		return fail(-int(syscall.EIO))
+	}
+	s := newStack()
+	if n := configure(s, link, prefix, gw); n != 0 {
+		s.Close()
+		link.Attach(nil)
+		s.Wait()
+		return fail(n)
+	}
+	registry.s = s
+	registry.sockets = make(map[int]*socket)
+	registry.pollers = make(map[int]*poller)
+	registry.rawFD = fd
+	return 0
+}
+
+func fini() int {
+	registry.Lock()
+	if registry.s == nil || registry.stopping {
+		registry.Unlock()
+		return -int(syscall.ENETDOWN)
+	}
+	registry.stopping = true
+	s := registry.s
+	sockets := registry.sockets
+	pollers := registry.pollers
+	registry.sockets = make(map[int]*socket)
+	registry.pollers = make(map[int]*poller)
+	for _, so := range sockets {
+		close(so.done)
+	}
+	registry.Unlock()
+	for _, p := range pollers {
+		p.close()
+	}
+	for _, so := range sockets {
+		so.ep.Close()
+	}
+	s.Close()
+	// Removing the NIC stops fdbased's dispatchers before Stack.Wait joins them.
+	s.RemoveNIC(1)
+	s.Wait()
+	registry.Lock()
+	if registry.rawFD >= 0 {
+		unix.Close(registry.rawFD)
+		registry.rawFD = -1
+	}
+	registry.s = nil
+	registry.stopping = false
+	registry.Unlock()
+	return 0
+}
