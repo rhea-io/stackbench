@@ -99,6 +99,7 @@ in
   mtcp = makeMasstree { backend = "mtcp"; };
   tas = makeMasstree { backend = "tas"; };
   linux = makeMasstree { backend = "linux"; };
+  gvisor = makeMasstree { backend = "gvisor"; };
   lyco = makeMasstree { backend = "lyco"; };
   epoll_uring = makeMasstree { backend = "epoll_uring"; };
 }

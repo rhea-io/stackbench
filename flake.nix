@@ -163,6 +163,7 @@
           benchmarks = {
             masstree = {
               default = masstree.default;
+              gvisor = masstree.gvisor;
               ix = masstree.ix;
               mtcp = masstree.mtcp;
               tas = masstree.tas;
@@ -178,6 +179,7 @@
             };
             h2o = {
               default = h2o.default;
+              gvisor = h2o.gvisor;
               caladan = h2o.caladan;
               seastar = h2o.seastar;
               vpp = h2o.vpp;
@@ -193,6 +195,7 @@
             };
             spdk = {
               default = spdk.default;
+              gvisor = spdk.gvisor;
               linux = spdk.linux;
               ix = spdk.ix;
               mtcp = spdk.mtcp;
@@ -208,6 +211,7 @@
             };
             memcached = {
               default = memcached.default;
+              gvisor = memcached.gvisor;
               linux = memcached.linux;
               ix = memcached.ix;
               mtcp = memcached.mtcp;

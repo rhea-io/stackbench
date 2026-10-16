@@ -86,6 +86,7 @@ in
   inherit makeMemcached;
   default = makeMemcached { };
   linux = makeMemcached { backend = "linux"; };
+  gvisor = makeMemcached { backend = "gvisor"; };
   ix = makeMemcached { backend = "ix"; };
   mtcp = makeMemcached { backend = "mtcp"; };
   tas = makeMemcached { backend = "tas"; };

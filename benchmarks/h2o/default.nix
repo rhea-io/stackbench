@@ -56,6 +56,7 @@ in
   inherit makeH2O;
   default = makeH2O { };
   linux = makeH2O { backend = "linux"; };
+  gvisor = makeH2O { backend = "gvisor"; };
   caladan = makeH2O { backend = "caladan"; };
   seastar = makeH2O { backend = "seastar"; };
   vpp = makeH2O { backend = "vpp"; };

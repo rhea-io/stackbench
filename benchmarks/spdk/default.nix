@@ -15,7 +15,7 @@ let
         inherit profiling tracepoint sanitizer build_type backend compiler local_dev;
       };
       nativeBatch = builtins.elem backend [ "iip" "fstack" "demikernel" ];
-      nativeExecution = nativeBatch || backend == "vpp";
+      nativeExecution = nativeBatch || builtins.elem backend [ "vpp" "gvisor" ];
       greenExecution = socketMuxPkg.requiresWorkerExecution && !nativeExecution;
       dpdk = socketMuxPkg.custom_dpdk;
       inlineDebugInfo = backend == "ix" || pkgs.lib.toLower build_type == "debug" || profiling;
@@ -96,6 +96,7 @@ in
   inherit makeSpdk;
   default = makeSpdk { };
   linux = makeSpdk { backend = "linux"; };
+  gvisor = makeSpdk { backend = "gvisor"; };
   ix = makeSpdk { backend = "ix"; };
   mtcp = makeSpdk { backend = "mtcp"; };
   tas = makeSpdk { backend = "tas"; };
