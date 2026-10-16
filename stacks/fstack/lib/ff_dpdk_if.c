@@ -2468,15 +2468,25 @@ int
 ff_run_once(void)
 {
     struct loop_routine lr = { .loop = NULL, .arg = NULL };
-    int ret = manual_run_check();
-    if (ret)
-        return ret;
-    if (stop_loop)
-        return -ESHUTDOWN;
-    if (atomic_load(&run_state) == RUN_READY) {
+    int ret;
+    if (atomic_load(&run_state) == RUN_MANUAL) {
+        /* Eligibility and main-lcore affiliation were checked on entry.
+         * Owner TLS is not inherited by other pthreads. */
+        if (!is_run_owner || !run_thread || pcurthread != run_thread)
+            return -EPERM;
+        if (iteration_active)
+            return -EBUSY;
+    } else {
+        ret = manual_run_check();
+        if (ret)
+            return ret;
+        if (stop_loop)
+            return -ESHUTDOWN;
         loop_state_init(&manual_state);
         atomic_store(&run_state, RUN_MANUAL);
     }
+    if (stop_loop)
+        return -ESHUTDOWN;
     iteration_active = 1;
     ret = loop_iteration(&manual_state, &lr);
     iteration_active = 0;
