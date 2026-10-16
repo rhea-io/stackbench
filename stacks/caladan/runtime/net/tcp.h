@@ -224,14 +224,6 @@ static inline bool tcp_is_snd_full(tcpconn_t *c)
 	return wraps_lte(c->pcb.snd_una + c->pcb.snd_wnd, c->pcb.snd_nxt);
 }
 
-/* Same readiness conditions as tcp_write_wait(), including peer half-close. */
-static inline bool tcp_can_write(tcpconn_t *c)
-{
-	assert_spin_lock_held(&c->lock);
-	return c->pcb.state >= TCP_STATE_ESTABLISHED && !c->tx_closed &&
-	       !c->tx_exclusive && !tcp_is_snd_full(c);
-}
-
 
 /*
  * debugging

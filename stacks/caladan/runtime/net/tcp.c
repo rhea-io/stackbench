@@ -254,14 +254,11 @@ void tcp_conn_set_state(tcpconn_t *c, int new_state)
 	if (c->pcb.state < TCP_STATE_ESTABLISHED &&
 	    new_state >= TCP_STATE_ESTABLISHED) {
 		waitq_release(&c->tx_wq, &c->lock);
+		poll_set(&c->poll_src, POLLOUT);
 	}
 
 	tcp_debug_state_change(c, c->pcb.state, new_state);
 	c->pcb.state = new_state;
-	if (tcp_can_write(c))
-		poll_set(&c->poll_src, POLLOUT);
-	else
-		poll_clear(&c->poll_src, POLLOUT);
 	tcp_timer_update(c);
 }
 
@@ -1267,7 +1264,8 @@ static int tcp_write_wait(tcpconn_t *c, size_t *winlen, bool nonblocking,
 	nonblocking |= c->nonblocking;
 
 	/* block until there is an actionable event */
-	while (!c->tx_closed && !tcp_can_write(c)) {
+	while (!c->tx_closed && (c->pcb.state < TCP_STATE_ESTABLISHED ||
+	                         c->tx_exclusive || tcp_is_snd_full(c))) {
 		/* arm window probing if needed */
 		if (!c->zero_wnd && tcp_is_snd_full(c)) {
 			c->zero_wnd = true;
@@ -1300,7 +1298,6 @@ static int tcp_write_wait(tcpconn_t *c, size_t *winlen, bool nonblocking,
 
 	/* drop the lock to allow concurrent RX processing */
 	c->tx_exclusive = true;
-	poll_clear(&c->poll_src, POLLOUT);
 
 	c->acks_delayed_cnt = 0;
 	c->ack_delayed = false;
@@ -1341,9 +1338,7 @@ static void tcp_write_finish(tcpconn_t *c)
 	tcp_timer_update(c);
 	waitq_release_start(&c->tx_wq, &waiters, &c->lock);
 
-	if (tcp_can_write(c))
-		poll_set(&c->poll_src, POLLOUT);
-	else
+	if (tcp_is_snd_full(c))
 		poll_clear(&c->poll_src, POLLOUT);
 
 	spin_unlock_np(&c->lock);
@@ -1455,7 +1450,6 @@ static void tcp_retransmit(void *arg)
 
 	if (c->pcb.state != TCP_STATE_CLOSED) {
 		c->tx_exclusive = true;
-		poll_clear(&c->poll_src, POLLOUT);
 		spin_unlock_np(&c->lock);
 		tcp_tx_retransmit(c);
 		tcp_write_finish(c);
@@ -1563,7 +1557,6 @@ static int tcp_conn_shutdown_tx(tcpconn_t *c, bool interruptible)
 
 	poll_set(&c->poll_src, POLLHUP);
 	c->tx_closed = true;
-	poll_clear(&c->poll_src, POLLOUT);
 	waitq_release(&c->tx_wq, &c->lock);
 
 	return 0;
@@ -1686,7 +1679,7 @@ void tcp_poll_install_cb(tcpconn_t *c, poll_notif_fn_t setfn,
 	c->poll_src.clear_fn = clearfn;
 	c->poll_src.poller_data = data;
 
-	if (tcp_can_write(c))
+	if (c->pcb.state == TCP_STATE_ESTABLISHED && !tcp_is_snd_full(c))
 		flags |= POLLOUT;
 
 	if (!list_empty(&c->rxq))
