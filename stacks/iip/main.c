@@ -37,6 +37,9 @@
 #include <rte_ethdev.h>
 #include <rte_mempool.h>
 #include <rte_mbuf.h>
+#include <rte_ip.h>
+#include <rte_tcp.h>
+#include <rte_udp.h>
 #include <rte_bus_pci.h>
 #include <rte_thash.h>
 
@@ -335,19 +338,80 @@ static uint8_t iip_ops_nic_feature_offload_ip4_tx_checksum(void *opaque)
 	return (nic_conf[iop->portid].txmode.offloads & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM ? 1 : 0);
 }
 
+static const struct rte_ipv4_hdr *iip_dpdk_rx_ipv4_header(const struct rte_mbuf *m)
+{
+	const uint32_t l2_len = sizeof(struct rte_ether_hdr);
+	if (rte_pktmbuf_data_len(m) < l2_len + sizeof(struct rte_ipv4_hdr)
+			|| rte_pktmbuf_pkt_len(m) < l2_len + sizeof(struct rte_ipv4_hdr))
+		return NULL;
+	const struct rte_ether_hdr *eth = rte_pktmbuf_mtod(m, const struct rte_ether_hdr *);
+	if (eth->ether_type != rte_cpu_to_be_16(RTE_ETHER_TYPE_IPV4))
+		return NULL;
+	const struct rte_ipv4_hdr *ip = rte_pktmbuf_mtod_offset(m, const struct rte_ipv4_hdr *, l2_len);
+	uint16_t ihl = rte_ipv4_hdr_len(ip);
+	uint16_t len = rte_be_to_cpu_16(ip->total_length);
+	if ((ip->version_ihl >> 4) != 4 || ihl < sizeof(*ip)
+			|| l2_len + ihl > rte_pktmbuf_data_len(m) || len < ihl
+			|| l2_len + len > rte_pktmbuf_data_len(m)
+			|| l2_len + len > rte_pktmbuf_pkt_len(m))
+		return NULL;
+	return ip;
+}
+
 static uint8_t iip_ops_nic_offload_ip4_rx_checksum(void *m, void *opaque __attribute__((unused)))
 {
-	return ((((struct rte_mbuf *) m)->ol_flags & RTE_MBUF_F_RX_IP_CKSUM_GOOD) ? 1 : 0);
+	/* NONE includes GOOD: integrity was verified even if the field differs. */
+	if (((struct rte_mbuf *) m)->ol_flags & RTE_MBUF_F_RX_IP_CKSUM_GOOD)
+		return 1;
+	if (((struct rte_mbuf *) m)->ol_flags & RTE_MBUF_F_RX_IP_CKSUM_BAD)
+		return 0;
+	const struct rte_ipv4_hdr *ip = iip_dpdk_rx_ipv4_header(m);
+	return ip && rte_ipv4_cksum(ip) == 0;
+}
+
+static inline uint8_t iip_dpdk_rx_l4_checksum(struct rte_mbuf *m, uint8_t protocol)
+{
+	/* Keep hardware GOOD/NONE on the original one-bit fast path. */
+	if (m->ol_flags & RTE_MBUF_F_RX_L4_CKSUM_GOOD)
+		return 1;
+	if (m->ol_flags & RTE_MBUF_F_RX_L4_CKSUM_BAD)
+		return 0;
+	const struct rte_ipv4_hdr *ip = iip_dpdk_rx_ipv4_header(m);
+	if (!ip || ip->next_proto_id != protocol
+			|| (ip->fragment_offset & rte_cpu_to_be_16(RTE_IPV4_HDR_MF_FLAG | RTE_IPV4_HDR_OFFSET_MASK)))
+		return 0;
+	uint16_t l4_off = sizeof(struct rte_ether_hdr) + rte_ipv4_hdr_len(ip);
+	uint16_t l4_len = rte_be_to_cpu_16(ip->total_length) - rte_ipv4_hdr_len(ip);
+	if (protocol == IPPROTO_UDP) {
+		if (l4_len < sizeof(struct rte_udp_hdr)
+				|| l4_off + sizeof(struct rte_udp_hdr) > rte_pktmbuf_data_len(m))
+			return 0;
+		const struct rte_udp_hdr *udp = rte_pktmbuf_mtod_offset(m, const struct rte_udp_hdr *, l4_off);
+		if (rte_be_to_cpu_16(udp->dgram_len) != l4_len)
+			return 0;
+		/* RFC 768: zero means no IPv4 UDP checksum (DPDK caller check). */
+		if (!udp->dgram_cksum)
+			return 1;
+	} else {
+		if (l4_len < sizeof(struct rte_tcp_hdr)
+				|| l4_off + sizeof(struct rte_tcp_hdr) > rte_pktmbuf_data_len(m))
+			return 0;
+		const struct rte_tcp_hdr *tcp = rte_pktmbuf_mtod_offset(m, const struct rte_tcp_hdr *, l4_off);
+		if ((tcp->data_off >> 4) * 4 < sizeof(*tcp) || (tcp->data_off >> 4) * 4 > l4_len)
+			return 0;
+	}
+	return rte_ipv4_udptcp_cksum_verify(ip,
+		rte_pktmbuf_mtod_offset(m, const void *, l4_off)) == 0;
 }
 
 static uint8_t iip_ops_nic_offload_tcp_rx_checksum(void *m, void *opaque __attribute__((unused)))
 {
-	return ((((struct rte_mbuf *) m)->ol_flags & RTE_MBUF_F_RX_L4_CKSUM_GOOD) ? 1 : 0);
+	return iip_dpdk_rx_l4_checksum(m, IPPROTO_TCP);
 }
 
 static uint8_t iip_ops_nic_offload_udp_rx_checksum(void *m, void *opaque __attribute__((unused)))
 {
-	return iip_ops_nic_offload_tcp_rx_checksum(m, opaque);
+	return iip_dpdk_rx_l4_checksum(m, IPPROTO_UDP);
 }
 
 static inline void iip_dpdk_tx_ipv4_metadata(struct rte_mbuf *m, void *opaque)
@@ -757,8 +821,21 @@ static void iip_dpdk_init(int *argcp, char *const **argvp)
 				{
 					char mempool_name[32] = { 0 };
 					snprintf(mempool_name, sizeof(mempool_name), "mem-%u", i);
+					/* The per-socket pool is shared by every engine lcore on
+					 * this socket, and each engine workspace privately owns
+					 * NUM_NETSTACK_PB packet buffers. Sizing only from the
+					 * descriptor rings left the 8192-unit floor far below the
+					 * aggregate PB capacity, so multi-owner bulk traffic
+					 * exhausted the shared pool and every allocation after
+					 * that failed. Keep at least one mbuf per PB for all
+					 * engine lcores on the socket. */
+					uint32_t ring_mbufs = rte_eth_dev_count_avail() * rte_lcore_count()
+							* (NUM_RX_DESC + NUM_TX_DESC) * 2;
+					uint32_t owner_mbufs = NUM_NETSTACK_PB * rte_lcore_count();
+					uint32_t nb_mbufs = RTE_MAX(ring_mbufs, owner_mbufs);
+					printf("mbuf pool for socket %u: %u entries\n", i, nb_mbufs);
 					assert((pktmbuf_pool[i] = rte_pktmbuf_pool_create(mempool_name,
-									RTE_MAX(rte_eth_dev_count_avail() * rte_lcore_count() * (NUM_RX_DESC + NUM_TX_DESC) * 2, 8192U),
+									nb_mbufs,
 									512, 0,
 									0xffff /* large buffer */,
 									rte_socket_id_by_idx(i))) != NULL);

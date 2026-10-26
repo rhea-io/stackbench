@@ -266,14 +266,18 @@ int main(int argc, char **argv)
 	run_case("tcp-only/IP-UNKNOWN", tcp, lg, 0, 0, 1, opaque);
 	run_case("tcp-only/bad-IP", tcp, lg, 1, 0, 0, opaque);
 	run_case("tcp-only/L4-BAD", tcp, RTE_MBUF_F_RX_L4_CKSUM_BAD, 0, 1, 0, opaque);
-	run_case("tcp-only/L4-UNKNOWN", tcp, 0, 0, 0, 0, opaque);
+	/* UNKNOWN metadata requires software verification of the actual packet. */
+	run_case("tcp-only/L4-UNKNOWN", tcp, 0, 0, 0, 1, opaque);
+	run_case("tcp-only/L4-UNKNOWN-bad-TCP", tcp, 0, 0, 1, 0, opaque);
 	run_case("virtio-tcp-udp/IP-UNKNOWN", tcp | udp, lg, 0, 0, 1, opaque);
 	run_case("virtio-tcp-udp/bad-IP", tcp | udp, lg, 1, 0, 0, opaque);
 	run_case("full/good", full, ig | lg, 0, 0, 1, opaque);
 	run_case("full/IP-BAD", full, RTE_MBUF_F_RX_IP_CKSUM_BAD | lg, 1, 0, 0, opaque);
 	run_case("full/L4-BAD", full, ig | RTE_MBUF_F_RX_L4_CKSUM_BAD, 0, 1, 0, opaque);
-	run_case("full/IP-UNKNOWN", full, lg, 0, 0, 0, opaque);
-	run_case("full/L4-UNKNOWN", full, ig, 0, 0, 0, opaque);
+	run_case("full/IP-UNKNOWN", full, lg, 0, 0, 1, opaque);
+	run_case("full/IP-UNKNOWN-bad-IP", full, lg, 1, 0, 0, opaque);
+	run_case("full/L4-UNKNOWN", full, ig, 0, 0, 1, opaque);
+	run_case("full/L4-UNKNOWN-bad-TCP", full, ig, 0, 1, 0, opaque);
 	run_case("software/good", 0, 0, 0, 0, 1, opaque);
 	run_case("software/bad-IP", 0, 0, 1, 0, 0, opaque);
 	run_case("software/bad-TCP", 0, 0, 0, 1, 0, opaque);
@@ -302,7 +306,7 @@ int main(int argc, char **argv)
 	raw_mark_cases(opaque);
 	rte_mempool_free(pktmbuf_pool[0]);
 	assert(!rte_eal_cleanup());
-	puts("native checksum: 17 RX cases, 8 RX masks, 6 native TX SYNACK/RST cases, 9 raw TX marks passed");
+	puts("native checksum: 20 RX cases, 8 RX masks, 6 native TX SYNACK/RST cases, 9 raw TX marks passed");
 	return 0;
 }
 #endif
