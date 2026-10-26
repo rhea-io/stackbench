@@ -26,6 +26,7 @@
 #include <vppinfra/format.h>
 #include <vppinfra/cache.h>
 #include <svm/queue.h>
+#include <svm/timedwait.h>
 #include <vppinfra/time.h>
 #include <vppinfra/lock.h>
 
@@ -177,9 +178,7 @@ svm_queue_wait (svm_queue_t * q)
 static inline int
 svm_queue_timedwait_inline (svm_queue_t * q, double timeout)
 {
-  struct timespec ts;
-  ts.tv_sec = unix_time_now () + (u32) timeout;
-  ts.tv_nsec = (timeout - (u32) timeout) * 1e9;
+  struct timespec ts = svm_timedwait_deadline (timeout);
 
   if (q->producer_evtfd == -1)
     {

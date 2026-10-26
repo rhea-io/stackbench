@@ -14,6 +14,7 @@
  */
 
 #include <svm/message_queue.h>
+#include <svm/timedwait.h>
 #include <vppinfra/mem.h>
 #include <vppinfra/format.h>
 #include <vppinfra/time.h>
@@ -620,8 +621,7 @@ svm_msg_q_timedwait (svm_msg_q_t *mq, double timeout)
 	  return 0;
 	}
 
-      ts.tv_sec = unix_time_now () + (u32) timeout;
-      ts.tv_nsec = (timeout - (u32) timeout) * 1e9;
+      ts = svm_timedwait_deadline (timeout);
       rv = pthread_cond_timedwait (&sq->condvar, &sq->mutex, &ts);
 
       pthread_mutex_unlock (&sq->mutex);
