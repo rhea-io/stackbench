@@ -582,6 +582,22 @@ DestroyTCPStream(mtcp_manager_t mtcp, tcp_stream *stream)
 		pthread_mutex_unlock(&listener->accept_lock);
 	}
 
+	/* A write that raced the send-list retirement can publish a notification
+	 * after this round's sendq pass, so close/RST would free the stream while
+	 * sendq still points at it. Consume that notification first; earlier
+	 * entries keep their FIFO order on the send list. */
+	if (__atomic_load_n(&stream->sndvar->on_sendq, __ATOMIC_ACQUIRE)) {
+		tcp_stream *pending;
+
+		while ((pending = StreamDequeue(mtcp->sendq))) {
+			__atomic_store_n(&pending->sndvar->on_sendq, FALSE,
+					__ATOMIC_RELEASE);
+			if (pending == stream)
+				break;
+			AddtoSendList(mtcp, pending);
+		}
+	}
+
 #if BLOCKING_SUPPORT
 	if (stream->on_snd_br_list) {
 		stream->on_snd_br_list = FALSE;
@@ -712,7 +728,8 @@ DumpStream(mtcp_manager_t mtcp, tcp_stream *stream)
 			sndvar->on_ack_list, sndvar->is_wack, sndvar->ack_cnt,
 			stream->on_rto_idx, stream->on_timewait_list, stream->on_timeout_list,
 			stream->on_rcv_br_list, stream->on_snd_br_list,
-			sndvar->on_sendq, sndvar->on_ackq,
+			__atomic_load_n(&sndvar->on_sendq, __ATOMIC_ACQUIRE),
+			sndvar->on_ackq,
 			stream->closed, sndvar->on_closeq, sndvar->on_closeq_int,
 			sndvar->on_resetq, sndvar->on_resetq_int,
 			stream->have_reset, sndvar->is_fin_sent,

@@ -1660,9 +1660,12 @@ mtcp_write(mctx_t mctx, int sockid, const char *buf, size_t len)
 
 	SBUF_UNLOCK(&sndvar->write_lock);
 
-	if (ret > 0 && !(sndvar->on_sendq || sndvar->on_send_list)) {
+	/* The engine retires on_send_list without the application's knowledge, so a
+	 * write made while that list is active would otherwise be stranded. Claim
+	 * one pending notification per stream and publish it through sendq. */
+	if (ret > 0 && !__atomic_exchange_n(&sndvar->on_sendq, TRUE,
+			__ATOMIC_ACQ_REL)) {
 		SQ_LOCK(&mtcp->ctx->sendq_lock);
-		sndvar->on_sendq = TRUE;
 		StreamEnqueue(mtcp->sendq, cur_stream);		/* this always success */
 		SQ_UNLOCK(&mtcp->ctx->sendq_lock);
 		mtcp->wakeup_flag = TRUE;
@@ -1770,9 +1773,11 @@ mtcp_writev(mctx_t mctx, int sockid, const struct iovec *iov, int numIOV)
 	}
 	SBUF_UNLOCK(&sndvar->write_lock);
 
-	if (to_write > 0 && !(sndvar->on_sendq || sndvar->on_send_list)) {
+	/* See mtcp_write: a write that raced the send-list retirement still needs
+	 * one pending notification through sendq. */
+	if (to_write > 0 && !__atomic_exchange_n(&sndvar->on_sendq, TRUE,
+			__ATOMIC_ACQ_REL)) {
 		SQ_LOCK(&mtcp->ctx->sendq_lock);
-		sndvar->on_sendq = TRUE;
 		StreamEnqueue(mtcp->sendq, cur_stream);		/* this always success */
 		SQ_UNLOCK(&mtcp->ctx->sendq_lock);
 		mtcp->wakeup_flag = TRUE;

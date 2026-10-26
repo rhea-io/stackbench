@@ -30,6 +30,7 @@
 #include "ip_out.h"
 #include "timer.h"
 #include "debug.h"
+#include "mtcp_signal.h"
 
 #if USE_CCP
 #include "ccp.h"
@@ -110,31 +111,27 @@ HandleSignal(int signal)
 		core = sched_getcpu();
 		clock_gettime(CLOCK_REALTIME, &cur_ts);
 
-
 		if (CONFIG.multi_process) {
 			for (i = 0; i < num_cpus; i++)
 				if (running[i] == TRUE)
 					g_pctx[i]->exit = TRUE;
 		} else {
 			if (sigint_cnt[core] > 0 && cur_ts.tv_sec > sigint_ts[core].tv_sec) {
-				if (!app_signal_handler) {
+				if (!mtcp_signal_has_application_handler(app_signal_handler, HandleSignal))
 					exit(-SIGINT);
-				}
 				for (i = 0; i < num_cpus; i++) {
-					if (running[i]) {
+					if (running[i])
 						g_pctx[i]->exit = TRUE;
-					}
 				}
 			} else {
 				for (i = 0; i < num_cpus; i++) {
 					if (running[i])
 						g_pctx[i]->interrupt = TRUE;
 				}
-				if (!app_signal_handler) {
+				if (!mtcp_signal_has_application_handler(app_signal_handler, HandleSignal)) {
 					for (i = 0; i < num_cpus; i++) {
-						if (running[i]) {
+						if (running[i])
 							g_pctx[i]->exit = TRUE;
-						}
 					}
 				}
 			}
@@ -143,11 +140,8 @@ HandleSignal(int signal)
 		}
 	}
 
-	if (signal != SIGUSR1) {
-		if (app_signal_handler) {
-			app_signal_handler(signal);
-		}
-	}
+	if (signal != SIGUSR1)
+		mtcp_dispatch_application_signal(app_signal_handler, signal, HandleSignal);
 }
 /*----------------------------------------------------------------------------*/
 static int
@@ -514,7 +508,7 @@ HandleApplicationCalls(mtcp_manager_t mtcp, uint32_t cur_ts)
 
 	/* send queue handling */
 	while ((stream = StreamDequeue(mtcp->sendq))) {
-		stream->sndvar->on_sendq = FALSE;
+		__atomic_store_n(&stream->sndvar->on_sendq, FALSE, __ATOMIC_RELEASE);
 		AddtoSendList(mtcp, stream);
 	}
 
@@ -1988,15 +1982,10 @@ mtcp_init(const char *config_file, const char *arp_file, const char *route_file)
 	LoadARPTable(arp_file);
 	PrintARPTable();
 
-	if (signal(SIGUSR1, HandleSignal) == SIG_ERR) {
-		perror("signal, SIGUSR1");
+	if (mtcp_install_signal_handlers(HandleSignal, &app_signal_handler) < 0) {
+		perror("signal handler installation");
 		return -1;
 	}
-	if (signal(SIGINT, HandleSignal) == SIG_ERR) {
-		perror("signal, SIGINT");
-		return -1;
-	}
-	app_signal_handler = NULL;
 
 	/* load system-wide io module specs */
 	dpdk_load_module();
