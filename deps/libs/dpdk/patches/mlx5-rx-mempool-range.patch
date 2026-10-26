@@ -1,0 +1,355 @@
+diff --git a/drivers/common/mlx5/mlx5_common_mr.c b/drivers/common/mlx5/mlx5_common_mr.c
+--- a/drivers/common/mlx5/mlx5_common_mr.c
++++ b/drivers/common/mlx5/mlx5_common_mr.c
+@@ -50,6 +50,8 @@
+ 	unsigned int mrs_n;
+ 	/** Whether the MR were created for external pinned memory. */
+ 	bool is_extmem;
++	/** Explicit payload arena, or zero for automatic registration. */
++	struct mlx5_range explicit_range;
+ };
+ 
+ RTE_EXPORT_INTERNAL_SYMBOL(mlx5_mprq_buf_free_cb)
+@@ -1680,7 +1682,8 @@
+ static int
+ mlx5_mr_mempool_register_primary(struct mlx5_mr_share_cache *share_cache,
+ 				 void *pd, struct rte_mempool *mp,
+-				 bool is_extmem)
++				 bool is_extmem,
++				 const struct mlx5_range *explicit_range)
+ {
+ 	struct mlx5_range *ranges = NULL;
+ 	struct mlx5_mempool_reg *mpr, *old_mpr, *new_mpr;
+@@ -1691,6 +1694,16 @@
+ 	/* Early check to avoid unnecessary creation of MRs. */
+ 	rte_rwlock_read_lock(&share_cache->rwlock);
+ 	old_mpr = mlx5_mempool_reg_lookup(share_cache, mp);
++	if (explicit_range != NULL && old_mpr != NULL &&
++	    old_mpr->explicit_range.end != 0) {
++		if (old_mpr->explicit_range.start == explicit_range->start &&
++		    old_mpr->explicit_range.end == explicit_range->end)
++			ret = 0;
++		else
++			rte_errno = EEXIST;
++		rte_rwlock_read_unlock(&share_cache->rwlock);
++		goto exit;
++	}
+ 	rte_rwlock_read_unlock(&share_cache->rwlock);
+ 	if (old_mpr != NULL && (!is_extmem || old_mpr->is_extmem)) {
+ 		DRV_LOG(DEBUG, "Mempool %s is already registered for PD %p",
+@@ -1698,8 +1711,18 @@
+ 		rte_errno = EEXIST;
+ 		goto exit;
+ 	}
+-	if (mlx5_mempool_reg_analyze(mp, is_extmem, &ranges, &ranges_n,
+-				     &share_hugepage) < 0) {
++	if (explicit_range != NULL) {
++		/* One private MR for the entire arena, never header chunks. */
++		ranges = malloc(sizeof(*ranges));
++		if (ranges == NULL) {
++			rte_errno = ENOMEM;
++			goto exit;
++		}
++		ranges[0] = *explicit_range;
++		ranges_n = 1;
++		share_hugepage = false;
++	} else if (mlx5_mempool_reg_analyze(mp, is_extmem, &ranges, &ranges_n,
++					 &share_hugepage) < 0) {
+ 		DRV_LOG(ERR, "Cannot get mempool %s memory ranges", mp->name);
+ 		rte_errno = ENOMEM;
+ 		goto exit;
+@@ -1712,6 +1735,8 @@
+ 		rte_errno = ENOMEM;
+ 		goto exit;
+ 	}
++	if (explicit_range != NULL)
++		new_mpr->explicit_range = *explicit_range;
+ 	/*
+ 	 * If the entire mempool fits in a single hugepage, the MR for this
+ 	 * hugepage can be shared across mempools that also fit in it.
+@@ -1719,7 +1744,8 @@
+ 	if (share_hugepage) {
+ 		rte_rwlock_write_lock(&share_cache->rwlock);
+ 		LIST_FOREACH(mpr, &share_cache->mempool_reg_list, next) {
+-			if (mpr->mrs[0].pmd_mr.addr == (void *)ranges[0].start)
++			if (mpr->explicit_range.end == 0 &&
++			    mpr->mrs[0].pmd_mr.addr == (void *)ranges[0].start)
+ 				break;
+ 		}
+ 		if (mpr != NULL) {
+@@ -1821,12 +1847,42 @@
+ 	case RTE_PROC_PRIMARY:
+ 		return mlx5_mr_mempool_register_primary(&cdev->mr_scache,
+ 							cdev->pd, mp,
+-							is_extmem);
++							is_extmem, NULL);
+ 	case RTE_PROC_SECONDARY:
+ 		return mlx5_mr_mempool_register_secondary(cdev, mp, is_extmem);
+ 	default:
+ 		return -1;
+ 	}
++}
++
++/*
++ * The net driver must exclude all Rx queue users and serialize pool lifetime
++ * and registration before replacing an automatic header-storage registration.
++ */
++RTE_EXPORT_INTERNAL_SYMBOL(mlx5_mr_mempool_register_range)
++int
++mlx5_mr_mempool_register_range(struct mlx5_common_device *cdev,
++			       struct rte_mempool *mp, void *addr, size_t len)
++{
++	struct mlx5_range range;
++	size_t page_size = rte_mem_page_size();
++
++	if (rte_eal_process_type() != RTE_PROC_PRIMARY) {
++		rte_errno = ENOTSUP;
++		return -1;
++	}
++	if (cdev == NULL || mp == NULL ||
++	    (mp->flags & RTE_MEMPOOL_F_NON_IO) || addr == NULL || len == 0 ||
++	    len > UINTPTR_MAX - (uintptr_t)addr || page_size == 0 ||
++	    (uintptr_t)addr % page_size != 0 || len % page_size != 0) {
++		rte_errno = EINVAL;
++		return -1;
++	}
++	range.start = (uintptr_t)addr;
++	range.end = range.start + len;
++	/* is_extmem prevents subsequent automatic registration from narrowing it. */
++	return mlx5_mr_mempool_register_primary(&cdev->mr_scache, cdev->pd,
++						mp, true, &range);
+ }
+ 
+ static int
+diff --git a/drivers/common/mlx5/mlx5_common_mr.h b/drivers/common/mlx5/mlx5_common_mr.h
+--- a/drivers/common/mlx5/mlx5_common_mr.h
++++ b/drivers/common/mlx5/mlx5_common_mr.h
+@@ -262,6 +262,12 @@
+ int
+ mlx5_mr_mempool_register(struct mlx5_common_device *cdev,
+ 			 struct rte_mempool *mp, bool is_extmem);
++/* Caller must exclude queue users and serialize registration/pool lifetime. */
++__rte_internal
++int
++mlx5_mr_mempool_register_range(struct mlx5_common_device *cdev,
++			       struct rte_mempool *mp, void *addr, size_t len);
++
+ __rte_internal
+ int
+ mlx5_mr_mempool_unregister(struct mlx5_common_device *cdev,
+diff --git a/drivers/net/mlx5/mlx5_rxq.c b/drivers/net/mlx5/mlx5_rxq.c
+--- a/drivers/net/mlx5/mlx5_rxq.c
++++ b/drivers/net/mlx5/mlx5_rxq.c
+@@ -3311,6 +3311,138 @@
+ 	return &priv->ext_rxqs[dpdk_idx - RTE_PMD_MLX5_EXTERNAL_RX_QUEUE_ID_MIN];
+ }
+ 
++/* Check identity before interpreting the driver's private data. */
++static bool
++mlx5_rx_mempool_port_is_mlx5(const struct rte_eth_dev *dev)
++{
++	return dev->dev_ops == &mlx5_dev_ops ||
++	       dev->dev_ops == &mlx5_dev_ops_isolate;
++}
++
++struct mlx5_rx_mempool_range_check {
++	uintptr_t start;
++	uintptr_t end;
++	bool invalid;
++};
++
++static void
++mlx5_rx_mempool_range_check_cb(struct rte_mempool *mp, void *opaque,
++			     void *obj, unsigned int idx __rte_unused)
++{
++	struct mlx5_rx_mempool_range_check *check = opaque;
++	const struct rte_mbuf *mb = obj;
++	uintptr_t start = (uintptr_t)mb->buf_addr;
++
++	/* Pools have no type tag: check packet-pool metadata and every object. */
++	if (mb->pool != mp || mb->priv_size != rte_pktmbuf_priv_size(mp) ||
++	    (mb->ol_flags & (RTE_MBUF_F_EXTERNAL | RTE_MBUF_F_INDIRECT)) ||
++	    mb->buf_len == 0 || start < check->start || start >= check->end ||
++	    mb->buf_len > check->end - start)
++		check->invalid = true;
++}
++
++RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_pmd_mlx5_rx_mempool_register_range, 25.07)
++int
++rte_pmd_mlx5_rx_mempool_register_range(uint16_t port_id, struct rte_mempool *mp,
++				     void *addr, size_t len)
++{
++	struct mlx5_rx_mempool_range_check check;
++	struct rte_eth_dev *dev;
++	struct mlx5_common_device *cdev;
++	struct mlx5_priv *priv;
++	size_t page_size = rte_mem_page_size();
++	uint16_t p;
++	int ret;
++
++	if (rte_eal_process_type() != RTE_PROC_PRIMARY) {
++		rte_errno = ENOTSUP;
++		return -rte_errno;
++	}
++	if (!rte_eth_dev_is_valid_port(port_id)) {
++		rte_errno = ENODEV;
++		return -rte_errno;
++	}
++	dev = &rte_eth_devices[port_id];
++	if (!mlx5_rx_mempool_port_is_mlx5(dev)) {
++		rte_errno = ENOTSUP;
++		return -rte_errno;
++	}
++	if (mp == NULL || (mp->flags & RTE_MEMPOOL_F_NON_IO) ||
++	    mp->private_data_size < sizeof(struct rte_pktmbuf_pool_private) ||
++	    mp->elt_size < sizeof(struct rte_mbuf) || mp->size == 0 ||
++	    mp->populated_size != mp->size || addr == NULL || len == 0 ||
++	    len > UINTPTR_MAX - (uintptr_t)addr || page_size == 0 ||
++	    (uintptr_t)addr % page_size != 0 || len % page_size != 0) {
++		rte_errno = EINVAL;
++		return -rte_errno;
++	}
++	if (rte_pktmbuf_priv_flags(mp) & RTE_PKTMBUF_POOL_F_PINNED_EXT_BUF) {
++		rte_errno = ENOTSUP;
++		return -rte_errno;
++	}
++	if (rte_pktmbuf_priv_flags(mp) != 0 ||
++	    rte_pktmbuf_data_room_size(mp) == 0 ||
++	    rte_pktmbuf_priv_size(mp) % RTE_MBUF_PRIV_ALIGN != 0 ||
++	    mp->elt_size < sizeof(struct rte_mbuf) + rte_pktmbuf_priv_size(mp)) {
++		rte_errno = EINVAL;
++		return -rte_errno;
++	}
++	priv = dev->data->dev_private;
++	cdev = priv->sh->cdev;
++	/* Include owned ports and stopped queues, including shared/split RxQs. */
++	for (p = 0; p < RTE_MAX_ETHPORTS; p++) {
++		struct rte_eth_dev *peer = &rte_eth_devices[p];
++		struct mlx5_priv *peer_priv;
++		uint16_t q;
++
++		if (!rte_eth_dev_is_valid_port(p) ||
++		    !mlx5_rx_mempool_port_is_mlx5(peer))
++			continue;
++		peer_priv = peer->data->dev_private;
++		if (peer_priv->sh->cdev != cdev)
++			continue;
++		if (peer->data->dev_started) {
++			rte_errno = EBUSY;
++			return -rte_errno;
++		}
++		if (peer_priv->config.mprq.enabled) {
++			rte_errno = ENOTSUP;
++			return -rte_errno;
++		}
++		for (q = 0; q < peer_priv->rxqs_n; q++) {
++			struct mlx5_rxq_ctrl *ctrl = mlx5_rxq_ctrl_get(peer, q);
++			uint32_t s;
++
++			if (ctrl == NULL || ctrl->is_hairpin)
++				continue;
++			if (ctrl->rxq.mp == mp || ctrl->rxq.mprq_mp == mp) {
++				rte_errno = EBUSY;
++				return -rte_errno;
++			}
++			for (s = 0; s < ctrl->rxq.rxseg_n; s++) {
++				if (ctrl->rxq.rxseg[s].mp != mp)
++					continue;
++				rte_errno = EBUSY;
++				return -rte_errno;
++			}
++		}
++	}
++	check.start = (uintptr_t)addr;
++	check.end = check.start + len;
++	check.invalid = false;
++	if (rte_mempool_obj_iter(mp, mlx5_rx_mempool_range_check_cb, &check) !=
++	    mp->size || check.invalid) {
++		rte_errno = EINVAL;
++		return -rte_errno;
++	}
++	/* Also track DESTROY when automatic mempool registration is disabled. */
++	ret = mlx5_dev_ctx_shared_mempool_subscribe(dev);
++	if (ret != 0)
++		return -rte_errno;
++	ret = mlx5_mr_mempool_register_range(cdev, mp, addr, len);
++	return ret == 0 ? 0 : -rte_errno;
++}
++
+ RTE_EXPORT_EXPERIMENTAL_SYMBOL(rte_pmd_mlx5_external_rx_queue_id_map, 22.03)
+ int
+ rte_pmd_mlx5_external_rx_queue_id_map(uint16_t port_id, uint16_t dpdk_idx,
+diff --git a/drivers/net/mlx5/rte_pmd_mlx5.h b/drivers/net/mlx5/rte_pmd_mlx5.h
+--- a/drivers/net/mlx5/rte_pmd_mlx5.h
++++ b/drivers/net/mlx5/rte_pmd_mlx5.h
+@@ -4,6 +4,9 @@
+ 
+ #ifndef RTE_PMD_PRIVATE_MLX5_H_
+ #define RTE_PMD_PRIVATE_MLX5_H_
++
++#include <stddef.h>
++#include <stdint.h>
+ 
+ #include <rte_compat.h>
+ 
+@@ -18,6 +21,60 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
++
++struct rte_mempool;
++
++/**
++ * @warning
++ * @b EXPERIMENTAL: this API may change without prior notice.
++ *
++ * Register one immutable payload arena for an Rx packet mbuf pool.
++ *
++ * This primary-process-only, cold API associates the pool with one MR covering
++ * exactly [addr, addr + len) in the port's common device protection domain.
++ * It may replace automatic READY registration of the pool's header storage.
++ * Automatic registration will not narrow the arena afterward. No mbuf fields,
++ * ownership flags, or memory-pool chunks are changed.
++ *
++ * Call before any I/O using this pool and before attaching it to any Rx queue
++ * on any port sharing the same common device. All such ports must be stopped
++ * and have MPRQ disabled. Even stopped Rx queues using the pool cause EBUSY.
++ * The caller must serialize calls for the same pool, pool destruction, and
++ * all queue setup/release, port start/stop/close, and device removal operations
++ * on this common device, including operations in secondary processes.
++ *
++ * The pool must be fully populated, have packet-mbuf metadata, be I/O capable,
++ * and have no pinned external buffers or attached external/indirect mbufs.
++ * Every current [mbuf.buf_addr, mbuf.buf_addr + mbuf.buf_len) must fit the
++ * arena. Future replacement payload buffers must also stay wholly inside it;
++ * this is a caller obligation and adds no per-packet checks. Keep the arena
++ * mapped and valid until pool destruction or common-device removal has
++ * released the registration, with all I/O quiesced and queues released first.
++ * No explicit unregister is provided; existing mempool/device cleanup owns it.
++ *
++ * An identical request for an already declared arena succeeds while these
++ * cold preconditions hold; a different arena for that pool is rejected.
++ *
++ * @param port_id
++ *   mlx5 Ethernet port selecting the common device/protection domain.
++ * @param mp
++ *   Fully populated packet mbuf pool whose payload addresses use the arena.
++ * @param addr
++ *   Non-NULL arena base, aligned to the system page size.
++ * @param len
++ *   Nonzero system-page-size multiple, with no address arithmetic overflow.
++ * @return
++ *   0 on success, a negative errno value on failure and rte_errno is set:
++ *   ENODEV for an invalid port; ENOTSUP for a non-mlx5 port, a non-primary
++ *   process, MPRQ, or a pinned-external pool; EINVAL for invalid pool, range,
++ *   or current mbuf payloads; EBUSY for a running sibling port or an attached
++ *   Rx queue; EEXIST for a conflicting registration; ENOMEM for allocation
++ *   failure. MR creation and lifecycle subscription errors are propagated.
++ */
++__rte_experimental
++int rte_pmd_mlx5_rx_mempool_register_range(uint16_t port_id,
++					 struct rte_mempool *mp,
++					 void *addr, size_t len);
+ 
+ #define RTE_PMD_MLX5_FINE_GRANULARITY_INLINE "mlx5_fine_granularity_inline"
+ 

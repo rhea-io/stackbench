@@ -36,7 +36,9 @@ selectedStdenv.mkDerivation {
     ./patches/pmdinfogen-deduplicate.patch
     ./patches/e1000-ledctl-mmio.patch
     ./patches/virtio-packed-tx.patch
+    ./patches/packed-indirect-id.patch
     ./patches/vfio-user-map-capacity.patch
+    ./patches/mlx5-rx-mempool-range.patch
   ];
 
   # disable all hardening and enable native binary for performance benchmarking

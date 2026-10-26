@@ -1,0 +1,14 @@
+--- a/drivers/net/virtio/virtqueue.h
++++ b/drivers/net/virtio/virtqueue.h
+@@ -686,9 +686,8 @@
+ 		 */
+ 		start_dp[idx].addr = txvq->hdr_mem + RTE_PTR_DIFF(&txr[idx].tx_packed_indir, txr);
+ 		start_dp[idx].len = (seg_num + 1) * sizeof(struct vring_packed_desc);
+-		/* Packed descriptor id needs to be restored when inorder. */
+-		if (in_order)
+-			start_dp[idx].id = idx;
++		/* The device returns the main-ring ID, not an indirect ID. */
++		start_dp[idx].id = id;
+ 		/* reset flags for indirect desc */
+ 		head_flags = VRING_DESC_F_INDIRECT;
+ 		head_flags |= vq->vq_packed.cached_flags;
