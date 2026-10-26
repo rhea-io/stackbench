@@ -115,10 +115,15 @@ static void init(void)
 {
   void *handle;
 
+#ifdef TAS_EXPLICIT_API
+  /* Native callers may deliberately disable dlopen in the executable. */
+  handle = RTLD_NEXT;
+#else
   if ((handle = dlopen("libc.so.6", RTLD_LAZY)) == NULL) {
     perror("tas libc lookup: dlopen on libc failed");
     abort();
   }
+#endif
 
   libc_close = bind_symbol(handle, "close");
   libc_epoll_create1 = bind_symbol(handle, "epoll_create1");

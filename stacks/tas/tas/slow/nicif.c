@@ -586,14 +586,10 @@ ktx_try_alloc(uint32_t core, struct nic_buffer **pbuf, uint32_t *new_tail)
 static inline uint32_t flow_hash(ip_addr_t lip, beui16_t lp, ip_addr_t rip,
                                  beui16_t rp)
 {
-  struct {
-    ip_addr_t lip;
-    ip_addr_t rip;
-    beui16_t lp;
-    beui16_t rp;
-  } __attribute__((packed)) hk = {.lip = lip, .rip = rip, .lp = lp, .rp = rp};
-  MEM_BARRIER();
-  return rte_hash_crc(&hk, sizeof(hk), 0);
+  /* Match fast-path key order without aliasing packed 16-bit port fields
+   * through the wider reads performed by rte_hash_crc(). */
+  return crc32c_sse42_u32(lp.x | (((uint32_t) rp.x) << 16),
+      crc32c_sse42_u64(lip.x | (((uint64_t) rip.x) << 32), 0));
 }
 
 static inline int flow_slot_alloc(uint32_t h, uint32_t *pi, uint32_t *pd)
