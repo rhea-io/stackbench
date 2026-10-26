@@ -199,7 +199,7 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
     if (write) {
         if (h.error) reject(h.error);
         if (!h.sink || h.write_shutdown) reject(EPIPE);
-        if (h.writing) reject(EAGAIN);
+        if (h.writing) return fail(EAGAIN);
         // One bounded owned copy per socket; future completion restores OUT.
         total = std::min(total, size_t(64 * 1024));
         ss::temporary_buffer<char> buffer(total);
@@ -229,7 +229,7 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
         if (!h.received.size()) {
             if (h.eof) return 0;
             if (h.error) reject(h.error);
-            reject(EAGAIN);
+            return fail(EAGAIN);
         }
     }
     total = std::min(total, h.received.size());
@@ -387,7 +387,7 @@ int mux_accept(int fd, sockaddr* addr, socklen_t* len) try {
     if (addr && !len) reject(EFAULT);
     if (!h.accepted) {
         if (h.error) reject(h.error);
-        reject(EAGAIN);
+        return fail(EAGAIN);
     }
     int child = allocate(false);
     try {
