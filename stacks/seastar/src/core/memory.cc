@@ -283,12 +283,60 @@ using aligned_alloc_type = void * (*)(size_t alignment, size_t size);
 using malloc_trim_type = int (*)(size_t);
 using malloc_usable_size_type = size_t (*)(void *);
 
-malloc_func_type original_malloc_func = reinterpret_cast<malloc_func_type>(dlsym(RTLD_NEXT, "malloc"));
-free_func_type original_free_func = reinterpret_cast<free_func_type>(dlsym(RTLD_NEXT, "free"));
-realloc_func_type original_realloc_func = reinterpret_cast<realloc_func_type>(dlsym(RTLD_NEXT, "realloc"));
-aligned_alloc_type original_aligned_alloc_func = reinterpret_cast<aligned_alloc_type>(dlsym(RTLD_NEXT, "aligned_alloc"));
-malloc_trim_type original_malloc_trim_func = reinterpret_cast<malloc_trim_type>(dlsym(RTLD_NEXT, "malloc_trim"));
-malloc_usable_size_type original_malloc_usable_size_func = reinterpret_cast<malloc_usable_size_type>(dlsym(RTLD_NEXT, "malloc_usable_size"));
+// Only used while initializing the original callbacks, including the early
+// constructor retry below. Never change providers after allocations are live.
+static void* resolve_original_allocator_symbol(const char* symbol) {
+    // dlsym may allocate before the callbacks have been initialized. Let a
+    // reentrant constructor retry retain the existing null-callback pool fallback.
+    static bool resolving = false;
+    if (resolving) {
+        return nullptr;
+    }
+    resolving = true;
+
+    Dl_info self{};
+    bool use_default = dladdr(reinterpret_cast<void*>(&resolve_original_allocator_symbol), &self)
+            && self.dli_fbase;
+    void* provider = nullptr;
+    const char* const group[] = {"malloc", "free", "realloc", "aligned_alloc", "malloc_usable_size"};
+    for (const char* name : group) {
+        if (!use_default) {
+            break;
+        }
+        void* address = dlsym(RTLD_DEFAULT, name);
+        Dl_info owner{};
+        if (!address || !dladdr(address, &owner) || !owner.dli_fbase
+                || owner.dli_fbase == self.dli_fbase
+                || (provider && owner.dli_fbase != provider)) {
+            use_default = false;
+        } else {
+            provider = owner.dli_fbase;
+        }
+    }
+
+    void* address = nullptr;
+    if (use_default) {
+        address = dlsym(RTLD_DEFAULT, symbol);
+        Dl_info owner{};
+        // malloc_trim need not be supplied by the foreign allocator. In
+        // particular, DEFAULT may find our own wrapper and recurse forever.
+        if (!address || !dladdr(address, &owner) || owner.dli_fbase != provider) {
+            address = nullptr;
+        }
+    }
+    if (!address) {
+        address = dlsym(RTLD_NEXT, symbol);
+    }
+    resolving = false;
+    return address;
+}
+
+malloc_func_type original_malloc_func = reinterpret_cast<malloc_func_type>(resolve_original_allocator_symbol("malloc"));
+free_func_type original_free_func = reinterpret_cast<free_func_type>(resolve_original_allocator_symbol("free"));
+realloc_func_type original_realloc_func = reinterpret_cast<realloc_func_type>(resolve_original_allocator_symbol("realloc"));
+aligned_alloc_type original_aligned_alloc_func = reinterpret_cast<aligned_alloc_type>(resolve_original_allocator_symbol("aligned_alloc"));
+malloc_trim_type original_malloc_trim_func = reinterpret_cast<malloc_trim_type>(resolve_original_allocator_symbol("malloc_trim"));
+malloc_usable_size_type original_malloc_usable_size_func = reinterpret_cast<malloc_usable_size_type>(resolve_original_allocator_symbol("malloc_usable_size"));
 
 using allocate_system_memory_fn
         = std::function<mmap_area (void* where, size_t how_much)>;
@@ -1753,12 +1801,12 @@ void *allocate_slowpath(size_t size) {
         if (!double_checked) {
             double_checked = true;
 
-            original_malloc_func = reinterpret_cast<malloc_func_type>(dlsym(RTLD_NEXT, "malloc"));
-            original_free_func = reinterpret_cast<free_func_type>(dlsym(RTLD_NEXT, "free"));
-            original_realloc_func = reinterpret_cast<realloc_func_type>(dlsym(RTLD_NEXT, "realloc"));
-            original_aligned_alloc_func = reinterpret_cast<aligned_alloc_type>(dlsym(RTLD_NEXT, "aligned_alloc"));
-            original_malloc_trim_func = reinterpret_cast<malloc_trim_type>(dlsym(RTLD_NEXT, "malloc_trim"));
-            original_malloc_usable_size_func = reinterpret_cast<malloc_usable_size_type>(dlsym(RTLD_NEXT, "malloc_usable_size"));
+            original_malloc_func = reinterpret_cast<malloc_func_type>(resolve_original_allocator_symbol("malloc"));
+            original_free_func = reinterpret_cast<free_func_type>(resolve_original_allocator_symbol("free"));
+            original_realloc_func = reinterpret_cast<realloc_func_type>(resolve_original_allocator_symbol("realloc"));
+            original_aligned_alloc_func = reinterpret_cast<aligned_alloc_type>(resolve_original_allocator_symbol("aligned_alloc"));
+            original_malloc_trim_func = reinterpret_cast<malloc_trim_type>(resolve_original_allocator_symbol("malloc_trim"));
+            original_malloc_usable_size_func = reinterpret_cast<malloc_usable_size_type>(resolve_original_allocator_symbol("malloc_usable_size"));
 
             if (original_malloc_func) {
                 return allocate_slowpath(size);
@@ -2763,6 +2811,10 @@ extern "C++"
 void operator delete[](void* ptr, std::align_val_t a, const std::nothrow_t&) noexcept {
     seastar::memory::free(ptr);
 }
+
+#ifdef SEASTAR_PRIVATE_ALLOCATOR
+#include "native_allocator_aliases.inc"
+#endif
 
 namespace seastar {
 

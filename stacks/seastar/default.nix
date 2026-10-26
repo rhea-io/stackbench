@@ -5,7 +5,12 @@ let
     , compiler ? "gcc"
     , profiling ? false
     , sanitizer ? ""
+    , privateAllocator ? false
     }:
+      assert pkgs.lib.assertMsg
+        (!privateAllocator ||
+          (sanitizer == "" && builtins.elem build_type [ "Release" "RelWithDebInfo" ]))
+        "Seastar: private allocator requires a native release build";
       assert pkgs.lib.assertMsg (builtins.elem compiler [ "gcc" "clang" ])
         "Seastar: compiler must be gcc or clang";
       assert pkgs.lib.assertMsg (builtins.elem sanitizer [ "" "address" ])
@@ -49,6 +54,7 @@ let
           "-DSeastar_LTTNG=OFF"
           "-DSeastar_TESTING=OFF"
           "-DSeastar_INSTALL=ON"
+          "-DSeastar_PRIVATE_ALLOCATOR=${if privateAllocator then "ON" else "OFF"}"
           "-DSeastar_SANITIZE=${if sanitizer == "" then "OFF" else "ON"}"
         ] ++ pkgs.lib.optional profiling
           "-DSeastar_CXX_FLAGS=-fno-omit-frame-pointer;-fno-optimize-sibling-calls";
@@ -57,7 +63,11 @@ let
         hardeningDisable = [ "all" ];
         dontStrip = profiling || pkgs.lib.toLower build_type == "debug";
         doCheck = false; # Native execution requires configured hugepages and NICs.
-        passthru = { inherit dpdk; cxxStandard = 23; };
+        passthru = {
+          inherit dpdk;
+          cxxStandard = 23;
+          nativeAllocatorSymbols = ./native-allocator-symbols.map;
+        };
         meta = {
           description = "Seastar native reactor and TCP/IP stack using shared DPDK";
           homepage = "https://seastar.io";

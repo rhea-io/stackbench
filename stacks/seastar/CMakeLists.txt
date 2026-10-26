@@ -1098,6 +1098,16 @@ endif ()
 target_compile_definitions (seastar
   PUBLIC SEASTAR_SCHEDULING_GROUPS_COUNT=${Seastar_SCHEDULING_GROUPS_COUNT})
 
+option (Seastar_PRIVATE_ALLOCATOR "Isolate allocator symbols for native C ABI consumers" OFF)
+if (Seastar_PRIVATE_ALLOCATOR)
+  if (NOT BUILD_SHARED_LIBS OR CMAKE_BUILD_TYPE MATCHES "^(Debug|Sanitize|Fuzz)$")
+    message (FATAL_ERROR "The private allocator requires a native shared release build")
+  endif ()
+  target_compile_definitions (seastar PRIVATE SEASTAR_PRIVATE_ALLOCATOR)
+  target_link_options (seastar PRIVATE
+    "LINKER:--version-script,${CMAKE_CURRENT_SOURCE_DIR}/native-allocator-exports.map")
+endif ()
+
 if (Seastar_CXX_FLAGS)
   list (APPEND Seastar_PRIVATE_CXX_FLAGS ${Seastar_CXX_FLAGS})
 endif ()
