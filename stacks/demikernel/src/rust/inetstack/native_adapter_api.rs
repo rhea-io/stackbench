@@ -226,3 +226,60 @@ fn transfer_data(
         result => panic!("unexpected pop result: {:?}", result),
     }
 }
+
+#[test]
+fn native_adapter_api_accept_timeout_releases_queue() {
+    let (mut client, client_rt) = stack(ALICE_IPV4, ALICE_MAC, 1200);
+    let (mut server, server_rt) = stack(BOB_IPV4, BOB_MAC, 1000);
+    let listener = server.socket(AF_INET_VALUE, SOCK_STREAM, 0).unwrap();
+    let address = SocketAddrV4::new(BOB_IPV4, 2117);
+    server.bind(listener, address).unwrap();
+    server.listen(listener, 8).unwrap();
+    let accept = server.accept(listener).unwrap();
+    let handle = server.scheduler.from_raw_handle(accept.into()).unwrap();
+    let connection = client.socket(AF_INET_VALUE, SOCK_STREAM, 0).unwrap();
+    let _connect = client.connect(connection, address).unwrap();
+
+    // Deliver only the SYN. Withhold SYN+ACK from the client so the real
+    // passive-open task times out and poll_accept must free its reserved qd.
+    client.poll_bg_work();
+    transfer(&client_rt, &server_rt);
+    for _ in 0..4 {
+        server.poll_bg_work();
+    }
+    assert!(!handle.has_completed());
+    let timeout = server_rt.tcp_config.get_handshake_timeout();
+    for _ in 0..=server_rt.tcp_config.get_handshake_retries() {
+        server_rt.clock.advance_clock(server_rt.clock.now() + timeout);
+        for _ in 0..4 {
+            server.poll_bg_work();
+        }
+    }
+    assert!(handle.has_completed(), "passive handshake did not time out");
+    match server.take_operation(handle).1 {
+        OperationResult::Failed(error) => assert_eq!(error.errno, libc::ETIMEDOUT),
+        result => panic!("unexpected accept timeout result: {:?}", result),
+    }
+    server.close(listener).unwrap();
+}
+
+#[test]
+fn native_adapter_api_close_listener_releases_address() {
+    for ip in [BOB_IPV4, Ipv4Addr::UNSPECIFIED] {
+        let (mut server, _) = stack(BOB_IPV4, BOB_MAC, 1000);
+        let address = SocketAddrV4::new(ip, 2117);
+        let listener = server.socket(AF_INET_VALUE, SOCK_STREAM, 0).unwrap();
+        let replacement = server.socket(AF_INET_VALUE, SOCK_STREAM, 0).unwrap();
+        server.bind(listener, address).unwrap();
+        server.listen(listener, 8).unwrap();
+        assert_eq!(server.bind(replacement, address).unwrap_err().errno, libc::EADDRINUSE);
+        // Synchronous close already removes the passive endpoint. It must report
+        // that success, including when an accept operation is outstanding.
+        let _accept = server.accept(listener).unwrap();
+        server.close(listener).unwrap();
+        server.bind(replacement, address).unwrap();
+        server.listen(replacement, 8).unwrap();
+        server.close(replacement).unwrap();
+        assert_eq!(server.close(QDesc::from(0)).unwrap_err().errno, libc::EBADF);
+    }
+}

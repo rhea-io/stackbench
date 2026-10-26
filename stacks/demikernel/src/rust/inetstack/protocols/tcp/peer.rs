@@ -304,21 +304,23 @@ impl TcpPeer {
     ) -> Poll<Result<(QDesc, SocketAddrV4), Fail>> {
         let mut inner: RefMut<Inner> = self.inner.borrow_mut();
 
-        let cb: ControlBlock = match inner.qtable.borrow_mut().get_mut(&qd) {
-            Some(InetQueue::Tcp(queue)) => match queue.get_mut_socket() {
-                Socket::Listening(socket) => match socket.poll_accept(ctx) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(result) => match result {
-                        Ok(cb) => cb,
-                        Err(err) => {
-                            inner.qtable.borrow_mut().free(&new_qd);
-                            return Poll::Ready(Err(err));
-                        },
-                    },
+        let accept_result = {
+            let mut qtable: RefMut<IoQueueTable<InetQueue>> = inner.qtable.borrow_mut();
+            match qtable.get_mut(&qd) {
+                Some(InetQueue::Tcp(queue)) => match queue.get_mut_socket() {
+                    Socket::Listening(socket) => socket.poll_accept(ctx),
+                    _ => return Poll::Ready(Err(Fail::new(libc::EOPNOTSUPP, "socket not listening"))),
                 },
-                _ => return Poll::Ready(Err(Fail::new(libc::EOPNOTSUPP, "socket not listening"))),
+                _ => return Poll::Ready(Err(Fail::new(libc::EBADF, "invalid queue descriptor"))),
+            }
+        };
+        let cb: ControlBlock = match accept_result {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(cb)) => cb,
+            Poll::Ready(Err(err)) => {
+                inner.qtable.borrow_mut().free(&new_qd);
+                return Poll::Ready(Err(err));
             },
-            _ => return Poll::Ready(Err(Fail::new(libc::EBADF, "invalid queue descriptor"))),
         };
 
         let established: EstablishedSocket = EstablishedSocket::new(cb, new_qd, inner.dead_socket_tx.clone());
@@ -457,11 +459,7 @@ impl TcpPeer {
                     // Closing a bound socket.
                     Socket::Inactive(Some(addr)) => (addr.clone(), Ok(())),
                     // Closing a listening socket.
-                    Socket::Listening(socket) => {
-                        let cause: String = format!("cannot close a listening socket (qd={:?})", qd);
-                        error!("do_close(): {}", &cause);
-                        (socket.endpoint(), Err(Fail::new(libc::ENOTSUP, &cause)))
-                    },
+                    Socket::Listening(socket) => (socket.endpoint(), Ok(())),
                     // Closing a connecting socket.
                     Socket::Connecting(_) => {
                         let cause: String = format!("cannot close a connecting socket (qd={:?})", qd);
