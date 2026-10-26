@@ -1516,14 +1516,14 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
             _rcv.data_size += p.len();
             _rcv.data.push_back(std::move(p));
             _rcv.next += seg_len;
-            auto merged = merge_out_of_order();
+            auto filling_gap = merge_out_of_order();
             _rcv.window = get_modified_receive_window_size();
             signal_data_received();
             // Send an acknowledgment of the form:
             // <SEQ=SND.NXT><ACK=RCV.NXT><CTL=ACK>
             // This acknowledgment should be piggybacked on a segment being
             // transmitted if possible without incurring undue delay.
-            if (merged) {
+            if (filling_gap) {
                 // TCP receiver SHOULD send an immediate ACK when the
                 // incoming segment fills in all or part of a gap in the
                 // sequence space.
@@ -1891,9 +1891,10 @@ void tcp<InetTraits>::tcb::clear_delayed_ack() noexcept {
 
 template <typename InetTraits>
 bool tcp<InetTraits>::tcb::merge_out_of_order() {
-    bool merged = false;
+    // Report whether out-of-order entries existed on entry, including
+    // when the incoming data only partially fills a gap.
     if (_rcv.out_of_order.map.empty()) {
-        return merged;
+        return false;
     }
     for (auto it = _rcv.out_of_order.map.begin(); it != _rcv.out_of_order.map.end();) {
         auto& p = it->second;
@@ -1913,7 +1914,6 @@ bool tcp<InetTraits>::tcb::merge_out_of_order() {
             _rcv.data.push_back(std::move(p));
             // Since c++11, erase() always returns the value of the following element
             it = _rcv.out_of_order.map.erase(it);
-            merged = true;
         } else if (_rcv.next >= seg_end) {
             // This segment has been receive already, drop it
             it = _rcv.out_of_order.map.erase(it);
@@ -1924,7 +1924,7 @@ bool tcp<InetTraits>::tcb::merge_out_of_order() {
             break;
         }
     }
-    return merged;
+    return true;
 }
 
 template <typename InetTraits>
