@@ -256,6 +256,8 @@ public:
     void register_packet_provider(packet_provider_type func) {
         _pkt_providers.push_back(std::move(func));
     }
+    // Cold shutdown only; call on the owning shard before stopping DMA.
+    void quiesce_tx_poller();
     bool poll_tx();
     friend class device;
 };

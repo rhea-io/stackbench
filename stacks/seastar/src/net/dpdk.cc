@@ -25,6 +25,15 @@
 #include <queue>
 #include <getopt.h>
 #include <malloc.h>
+#include <cstring>
+#include <dlfcn.h>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+
+#include <rte_dev.h>
+#include <rte_errno.h>
+#include <rte_memory.h>
 
 #include <cinttypes>
 #include <rte_config.h>
@@ -119,11 +128,6 @@ namespace dpdk {
 /******************* Net device related constatns *****************************/
 static constexpr uint16_t default_ring_size      = 512;
 
-//
-// We need 2 times the ring size of buffers because of the way PMDs
-// refill the ring.
-//
-static constexpr uint16_t mbufs_per_queue_rx     = 2 * default_ring_size;
 static constexpr uint16_t rx_gc_thresh           = 64;
 
 //
@@ -351,6 +355,22 @@ class dpdk_device : public device {
     bool _is_vmxnet3_device = false;
     dpdk_xstats _xstats;
 
+    // Only the mlx5 cold path uses these fields. Reserve before shard startup.
+    using rx_pool_range_fn = int (*)(uint16_t, rte_mempool*, void*, size_t);
+    struct arena_registration {
+        uintptr_t start;
+        size_t len;
+        rte_iova_t iova;
+        bool mapped = false;
+    };
+    bool _is_mlx5 = false;
+    bool _mlx5_cold_enabled = false;
+    uint16_t _rx_ring_size = default_ring_size;
+    std::mutex _mlx5_cold_mutex;
+    rx_pool_range_fn _mlx5_rx_pool_range = nullptr;
+    std::vector<arena_registration> _mlx5_arenas;
+    std::vector<rte_mempool*> _mlx5_pools;
+
 public:
     rte_eth_dev_info _dev_info = {};
     promise<> _link_ready_promise;
@@ -384,6 +404,9 @@ private:
      *       initialized.
      */
     void init_port_fini();
+    void mlx5_register_local_arena();
+    void mlx5_release_dma();
+    future<> mlx5_shutdown();
 
     /**
      * Check the link status of out port in up to 9s, and print them finally.
@@ -507,6 +530,33 @@ public:
     }
     bool is_vmxnet3_device() const {
         return _is_vmxnet3_device;
+    }
+
+    bool is_mlx5() const { return _mlx5_cold_enabled; }
+    uint16_t rx_ring_size() const { return _rx_ring_size; }
+
+    // These helpers are only used while constructing a queue, under the mutex.
+    void remember_mlx5_pool(rte_mempool* pool) {
+        if (_mlx5_cold_enabled && pool) {
+            _mlx5_pools.push_back(pool);
+        }
+    }
+    [[noreturn]] void queue_setup_failure(const char* message) {
+        // Preserve the existing process-fatal startup contract. In particular,
+        // do not unwind queue backing while another shard's GC poller is live.
+        rte_exit(EXIT_FAILURE, "%s\n", message);
+    }
+    void mlx5_register_rx_pool(rte_mempool* pool) {
+        auto m = memory::get_memory_layout();
+        int ret = _mlx5_rx_pool_range(_port_idx, pool,
+                reinterpret_cast<void*>(m.start), m.end - m.start);
+        if (ret != 0) {
+            rte_exit(EXIT_FAILURE, "mlx5 RX arena registration failed: port=%u shard=%u rc=%d rte_errno=%d\n",
+                    _port_idx, this_shard_id(), ret, rte_errno);
+        }
+        printf("mlx5 cold RX pool range: port=%u shard=%u start=%p end=%p len=%zu\n",
+                _port_idx, this_shard_id(), reinterpret_cast<void*>(m.start),
+                reinterpret_cast<void*>(m.end), size_t(m.end - m.start));
     }
 
     virtual rss_key_type rss_key() const override { return _rss_key; }
@@ -1088,7 +1138,7 @@ build_mbuf_cluster:
         //
         static constexpr int gc_count = 1;
     public:
-        tx_buf_factory(uint16_t qid) {
+        tx_buf_factory(uint16_t qid, dpdk_device* dev) {
             using namespace memory;
 
             sstring name = sstring(pktmbuf_pool_name) + to_sstring(qid) + "_tx";
@@ -1102,8 +1152,7 @@ build_mbuf_cluster:
                                                         inline_mbuf_size,
                                                         xmem_size));
                 if (!_xmem.get()) {
-                    printf("Can't allocate a memory for Tx buffers\n");
-                    exit(1);
+                    dev->queue_setup_failure("Can't allocate a memory for Tx buffers");
                 }
 
                 //
@@ -1118,14 +1167,14 @@ build_mbuf_cluster:
                                              mbuf_cache_size,
                                              sizeof(struct rte_pktmbuf_pool_private),
                                              rte_socket_id(), 0);
+                dev->remember_mlx5_pool(_pool);
                 if (_pool) {
                     rte_pktmbuf_pool_init(_pool, nullptr);
 
                     if (rte_mempool_populate_virt(_pool, (char*)(_xmem.get()),
                                                   xmem_size, page_size,
                                                   nullptr, nullptr) <= 0) {
-                        printf("Failed to populate mempool for Tx\n");
-                        exit(1);
+                        dev->queue_setup_failure("Failed to populate mempool for Tx");
                     }
 
                     rte_mempool_obj_iter(_pool, rte_pktmbuf_init, nullptr);
@@ -1143,8 +1192,7 @@ build_mbuf_cluster:
             }
 
             if (!_pool) {
-                printf("Failed to create mempool for Tx\n");
-                exit(1);
+                dev->queue_setup_failure("Failed to create mempool for Tx");
             }
 
             //
@@ -1241,6 +1289,13 @@ build_mbuf_cluster:
 public:
     explicit dpdk_qp(dpdk_device* dev, uint16_t qid, std::string port_name);
 
+    // Keep all backing storage alive until the ordinary at_destroy callback.
+    void quiesce_pollers() {
+        quiesce_tx_poller();
+        _rx_poller.reset();
+        _rx_gc_poller.reset();
+        _tx_gc_poller.reset();
+    }
     virtual void rx_start() override;
     virtual future<> send(packet p) override {
         abort();
@@ -1405,21 +1460,140 @@ private:
     std::vector<fragment> _frags;
     std::vector<char*> _bufs;
     size_t _num_rx_free_segs = 0;
-    internal::poller _rx_gc_poller;
+    std::optional<internal::poller> _rx_gc_poller;
     std::unique_ptr<void, free_deleter> _rx_xmem;
     tx_buf_factory _tx_buf_factory;
     std::optional<reactor::poller> _rx_poller;
-    internal::poller _tx_gc_poller;
+    std::optional<internal::poller> _tx_gc_poller;
     std::vector<rte_mbuf*> _tx_burst;
     uint16_t _tx_burst_idx = 0;
     static constexpr phys_addr_t page_mask = ~(memory::page_size - 1);
 };
+
+void dpdk_device::mlx5_register_local_arena()
+{
+    auto m = memory::get_memory_layout();
+    constexpr size_t page_size = memory::huge_page_size;
+    if (!m.start || m.end <= m.start || m.start % page_size || (m.end - m.start) % page_size) {
+        rte_exit(EXIT_FAILURE,"mlx5 requires a hugepage-aligned local arena\n");
+    }
+    for (const auto& a : _mlx5_arenas) {
+        if (a.start == m.start && a.len == m.end - m.start) {
+            return; // This ledger belongs to exactly one rte_device.
+        }
+        if (m.start < a.start + a.len && a.start < m.end) {
+            rte_exit(EXIT_FAILURE,"mlx5 local shard arenas overlap\n");
+        }
+    }
+    const size_t nr_pages = (m.end - m.start) / page_size;
+    if (nr_pages > std::numeric_limits<unsigned>::max()) {
+        rte_exit(EXIT_FAILURE,"mlx5 arena has too many hugepages\n");
+    }
+    std::vector<rte_iova_t> pages(nr_pages);
+    for (size_t i = 0; i < nr_pages; ++i) {
+        // Fault each owned hugepage in before reading its actual pagemap IOVA.
+        (void)*reinterpret_cast<volatile const char*>(m.start + i * page_size);
+        pages[i] = rte_mem_virt2phy(reinterpret_cast<void*>(m.start + i * page_size));
+        if (pages[i] == RTE_BAD_IOVA || pages[i] % page_size) {
+            rte_exit(EXIT_FAILURE,"mlx5 cannot translate a hugepage to an aligned physical IOVA\n");
+        }
+    }
+    auto addr = reinterpret_cast<void*>(m.start);
+    size_t len = m.end - m.start;
+    if (rte_extmem_register(addr, len, pages.data(), unsigned(nr_pages), page_size) != 0) {
+        rte_exit(EXIT_FAILURE,"mlx5 rte_extmem_register failed: rte_errno=%d\n",rte_errno);
+    }
+    // The reserved ledger permits allocation-free commit after registration.
+    // The complete page table describes noncontiguous backing; the mlx5
+    // generic map uses the VA range, with the first page IOVA as its API token.
+    _mlx5_arenas.push_back({m.start, len, pages.front()});
+    if (rte_dev_dma_map(_dev_info.device, addr, pages.front(), len) != 0) {
+        int error = rte_errno;
+        (void)rte_extmem_unregister(addr, len);
+        _mlx5_arenas.pop_back();
+        rte_exit(EXIT_FAILURE,"mlx5 rte_dev_dma_map failed: rte_errno=%d\n",error);
+    }
+    _mlx5_arenas.back().mapped = true;
+    printf("mlx5 cold arena mapped: port=%u shard=%u start=%p end=%p len=%zu page_size=%zu pages=%zu iova=%" PRIx64 "\n",
+            _port_idx, this_shard_id(), addr, reinterpret_cast<void*>(m.end),
+            len, page_size, nr_pages, uint64_t(pages.front()));
+}
+
+// Normal shutdown only: hold the cold mutex after every queue poller has
+// been quiesced. Startup keeps the original process-fatal failure contract.
+void dpdk_device::mlx5_release_dma()
+{
+    int ret = rte_eth_dev_stop(_port_idx);
+    if (ret != 0) {
+        rte_exit(EXIT_FAILURE,"mlx5 stop failed: rc=%d; refusing arena teardown\n",ret);
+    }
+    printf("mlx5 cold stop: port=%u\n", _port_idx);
+    for (auto& a : _mlx5_arenas) {
+        if (a.mapped) {
+            ret = rte_dev_dma_unmap(_dev_info.device, reinterpret_cast<void*>(a.start), a.iova, a.len);
+            if (ret != 0) {
+                rte_exit(EXIT_FAILURE,"mlx5 DMA unmap failed: rc=%d rte_errno=%d\n",ret,rte_errno);
+            }
+            a.mapped = false;
+            printf("mlx5 cold unmap: port=%u start=%p len=%zu\n",
+                    _port_idx, reinterpret_cast<void*>(a.start), a.len);
+        }
+    }
+    ret = rte_eth_dev_close(_port_idx);
+    if (ret != 0) {
+        rte_exit(EXIT_FAILURE,"mlx5 close failed: rc=%d\n",ret);
+    }
+    printf("mlx5 cold close: port=%u\n", _port_idx);
+    // Close releases queue references, but automatic mempool MR subscriptions
+    // can outlive the port. DESTROY releases those registrations as well. These
+    // pools use external chunks with null free callbacks: retain all actual
+    // header/payload storage in the qps until their normal at_destroy lifetime.
+    for (auto* pool : _mlx5_pools) {
+        rte_mempool_free(pool);
+    }
+    _mlx5_pools.clear();
+    printf("mlx5 cold pool metadata released: port=%u\n", _port_idx);
+    for (auto& a : _mlx5_arenas) {
+        if (rte_extmem_unregister(reinterpret_cast<void*>(a.start), a.len) != 0) {
+            rte_exit(EXIT_FAILURE,"mlx5 extmem unregister failed: rte_errno=%d\n",rte_errno);
+        }
+        printf("mlx5 cold unregister: port=%u start=%p len=%zu\n",
+                _port_idx, reinterpret_cast<void*>(a.start), a.len);
+    }
+    _mlx5_arenas.clear();
+}
+
+future<> dpdk_device::mlx5_shutdown()
+{
+    SEASTAR_ASSERT(this_shard_id() == _home_cpu);
+    _stats_collector.cancel();
+    return smp::invoke_on_all([this] {
+        // Proxy queues have only the base TX poller; hardware queues use the
+        // hugepage specialization, enforced before mlx5 queue construction.
+        local_queue().quiesce_tx_poller();
+        if (this_shard_id() < _num_queues) {
+            static_cast<dpdk_qp<true>&>(local_queue()).quiesce_pollers();
+        }
+        printf("mlx5 cold pollers quiesced: port=%u shard=%u\n", _port_idx, this_shard_id());
+    }).then([this] {
+        // Poller destruction installs dummy callbacks immediately. Completion
+        // on all shards is the barrier before hardware stop and arena unmap.
+        std::lock_guard<std::mutex> guard(_mlx5_cold_mutex);
+        mlx5_release_dma();
+    });
+}
 
 int dpdk_device::init_port_start()
 {
     SEASTAR_ASSERT(_port_idx < rte_eth_dev_count_avail());
 
     rte_eth_dev_info_get(_port_idx, &_dev_info);
+
+    _is_mlx5 = _dev_info.driver_name && std::strstr(_dev_info.driver_name, "mlx5");
+    if (_is_mlx5) {
+        _mlx5_arenas.reserve(_num_queues);
+        _mlx5_pools.reserve(2 * size_t(_num_queues));
+    }
 
     //
     // This is a workaround for a missing handling of a HW limitation in the
@@ -1666,7 +1840,12 @@ void dpdk_device::init_port_fini()
     set_hw_flow_control();
 
     if (rte_eth_dev_start(_port_idx) < 0) {
-        rte_exit(EXIT_FAILURE, "Cannot start port %d\n", _port_idx);
+        queue_setup_failure("Cannot start DPDK port");
+    }
+    if (_mlx5_cold_enabled) {
+        // The device and queue storage survive until at_destroy. Register once,
+        // on the home reactor, before any subsequent startup step can fail.
+        engine().at_exit([this] { return mlx5_shutdown(); });
     }
 
     /* need to defer initialize xstats since NIC specific xstat entries
@@ -1746,6 +1925,9 @@ template <bool HugetlbfsMemBackend>
 bool dpdk_qp<HugetlbfsMemBackend>::init_rx_mbuf_pool()
 {
     using namespace memory;
+    // PMDs may refill a ring while its previous buffers are still in flight.
+    // Both sizing and allocation happen only during queue construction.
+    const uint16_t mbufs_per_queue_rx = 2 * _dev->rx_ring_size();
     sstring name = sstring(pktmbuf_pool_name) + to_sstring(_qid) + "_rx";
 
     printf("Creating Rx mbuf pool '%s' [%u mbufs] ...\n",
@@ -1779,9 +1961,9 @@ bool dpdk_qp<HugetlbfsMemBackend>::init_rx_mbuf_pool()
                                      mbuf_cache_size,
                                      sizeof(struct rte_pktmbuf_pool_private),
                                      rte_socket_id(), 0);
+        _dev->remember_mlx5_pool(_pktmbuf_pool_rx);
         if (!_pktmbuf_pool_rx) {
-            printf("Failed to create mempool for Rx\n");
-            exit(1);
+            _dev->queue_setup_failure("Failed to create mempool for Rx");
         }
 
         rte_pktmbuf_pool_init(_pktmbuf_pool_rx, as_cookie(roomsz));
@@ -1790,8 +1972,7 @@ bool dpdk_qp<HugetlbfsMemBackend>::init_rx_mbuf_pool()
                                       (char*)(_rx_xmem.get()), xmem_size,
                                       page_size,
                                       nullptr, nullptr) < 0) {
-            printf("Failed to populate mempool for Rx\n");
-            exit(1);
+            _dev->queue_setup_failure("Failed to populate mempool for Rx");
         }
 
         rte_mempool_obj_iter(_pktmbuf_pool_rx, rte_pktmbuf_init, nullptr);
@@ -1813,9 +1994,8 @@ bool dpdk_qp<HugetlbfsMemBackend>::init_rx_mbuf_pool()
 
         for (auto&& m : _rx_free_bufs) {
             if (!init_noninline_rx_mbuf(m)) {
-                printf("Failed to allocate data buffers for Rx ring. "
-                       "Consider increasing the amount of memory.\n");
-                exit(1);
+                _dev->queue_setup_failure("Failed to allocate data buffers for Rx ring. "
+                       "Consider increasing the amount of memory.");
             }
         }
 
@@ -1896,14 +2076,17 @@ template <bool HugetlbfsMemBackend>
 dpdk_qp<HugetlbfsMemBackend>::dpdk_qp(dpdk_device* dev, uint16_t qid, std::string port_name)
      : qp(true, port_name, qid), _dev(dev), _qid(qid),
        _rx_gc_poller(reactor::poller::simple([&] { return rx_gc(); })),
-       _tx_buf_factory(qid),
+       _tx_buf_factory(qid, dev),
        _tx_gc_poller(reactor::poller::simple([&] { return _tx_buf_factory.gc(); }))
 {
     if (!init_rx_mbuf_pool()) {
-        rte_exit(EXIT_FAILURE, "Cannot initialize mbuf pools\n");
+        _dev->queue_setup_failure("Cannot initialize mbuf pools");
     }
 
-    if (HugetlbfsMemBackend && !map_dma()) {
+    if (HugetlbfsMemBackend && _dev->is_mlx5()) {
+        // Payload addresses are valid now; the pool must not be attached yet.
+        _dev->mlx5_register_rx_pool(_pktmbuf_pool_rx);
+    } else if (HugetlbfsMemBackend && !map_dma()) {
         rte_exit(EXIT_FAILURE, "Cannot map DMA\n");
     }
 
@@ -1917,15 +2100,15 @@ dpdk_qp<HugetlbfsMemBackend>::dpdk_qp(dpdk_device* dev, uint16_t qid, std::strin
     static_assert((inline_mbuf_data_size & (inline_mbuf_data_size - 1)) == 0,
                   "inline_mbuf_data_size has to be a power of two!");
 
-    if (rte_eth_rx_queue_setup(_dev->port_idx(), _qid, default_ring_size,
+    if (rte_eth_rx_queue_setup(_dev->port_idx(), _qid, _dev->rx_ring_size(),
             rte_eth_dev_socket_id(_dev->port_idx()),
             _dev->def_rx_conf(), _pktmbuf_pool_rx) < 0) {
-        rte_exit(EXIT_FAILURE, "Cannot initialize rx queue\n");
+        _dev->queue_setup_failure("Cannot initialize rx queue");
     }
 
     if (rte_eth_tx_queue_setup(_dev->port_idx(), _qid, default_ring_size,
             rte_eth_dev_socket_id(_dev->port_idx()), _dev->def_tx_conf()) < 0) {
-        rte_exit(EXIT_FAILURE, "Cannot initialize tx queue\n");
+        _dev->queue_setup_failure("Cannot initialize tx queue");
     }
 
     // Register error statistics: Rx total and checksum errors
@@ -2221,6 +2404,28 @@ void dpdk_device::set_rss_table()
 std::unique_ptr<qp> dpdk_device::init_local_queue(const program_options::option_group& opts, uint16_t qid) {
     auto net_opts = dynamic_cast<const net::native_stack_options*>(&opts);
     SEASTAR_ASSERT(net_opts);
+
+    // Serialize only mlx5 hugepage queue bootstrap. Packet polling and worker
+    // execution remain unchanged after initialization.
+    std::unique_lock<std::mutex> cold_lock(_mlx5_cold_mutex, std::defer_lock);
+    if (_is_mlx5 && net_opts->_hugepages) {
+        cold_lock.lock();
+        if (_num_queues != this_smp_shard_count()) {
+            rte_exit(EXIT_FAILURE,"mlx5 zero-copy arena registration requires one hardware queue per shard\n");
+        }
+        _mlx5_cold_enabled = true;
+        // Cover the bursts observed with the zero-copy mlx5 receive path.
+        // Other PMDs and mlx5 copy mode retain their existing ring budget.
+        _rx_ring_size = 4096;
+        if (!_mlx5_rx_pool_range) {
+            _mlx5_rx_pool_range = reinterpret_cast<rx_pool_range_fn>(
+                    dlsym(RTLD_DEFAULT, "rte_pmd_mlx5_rx_mempool_register_range"));
+            if (!_mlx5_rx_pool_range) {
+                rte_exit(EXIT_FAILURE,"mlx5 requires DPDK cold RX arena registration API\n");
+            }
+        }
+        mlx5_register_local_arena();
+    }
 
     std::unique_ptr<qp> qp;
     if (net_opts->_hugepages) {

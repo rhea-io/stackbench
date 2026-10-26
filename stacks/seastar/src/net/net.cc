@@ -195,6 +195,10 @@ qp::qp(bool register_copy_stats, std::string port_name, uint8_t qid)
 qp::~qp() {
 }
 
+void qp::quiesce_tx_poller() {
+    _tx_poller.reset();
+}
+
 void qp::configure_proxies(const std::map<unsigned, float>& cpu_weights) {
     SEASTAR_ASSERT(!cpu_weights.empty());
     if ((cpu_weights.size() == 1 && cpu_weights.begin()->first == this_shard_id())) {
