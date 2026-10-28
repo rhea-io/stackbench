@@ -43,7 +43,8 @@
 #include <rte_bus_pci.h>
 #include <rte_thash.h>
 
-#define NUM_RX_DESC (128)
+/* A pipelined response burst must fit until NIC completions are reclaimed. */
+#define NUM_RX_DESC (1024)
 #define NUM_TX_DESC NUM_RX_DESC
 #define NUM_NETSTACK_PB (8192)
 #define NUM_NETSTACK_TCP_CONN (512)
@@ -821,18 +822,16 @@ static void iip_dpdk_init(int *argcp, char *const **argvp)
 				{
 					char mempool_name[32] = { 0 };
 					snprintf(mempool_name, sizeof(mempool_name), "mem-%u", i);
-					/* The per-socket pool is shared by every engine lcore on
-					 * this socket, and each engine workspace privately owns
-					 * NUM_NETSTACK_PB packet buffers. Sizing only from the
-					 * descriptor rings left the 8192-unit floor far below the
-					 * aggregate PB capacity, so multi-owner bulk traffic
-					 * exhausted the shared pool and every allocation after
-					 * that failed. Keep at least one mbuf per PB for all
-					 * engine lcores on the socket. */
+					/* A retained TCP PB can own both a header and payload mbuf;
+					 * transmission clones both segments while the originals stay
+					 * alive until ACK. Budget these concurrent objects for every
+					 * engine, plus NIC ring ownership. Taking max(rings, PBs)
+					 * allowed a valid queued burst to exhaust the pool before TX
+					 * could allocate its clones. This is startup capacity only. */
 					uint32_t ring_mbufs = rte_eth_dev_count_avail() * rte_lcore_count()
 							* (NUM_RX_DESC + NUM_TX_DESC) * 2;
-					uint32_t owner_mbufs = NUM_NETSTACK_PB * rte_lcore_count();
-					uint32_t nb_mbufs = RTE_MAX(ring_mbufs, owner_mbufs);
+					uint32_t owner_mbufs = NUM_NETSTACK_PB * rte_lcore_count() * 4;
+					uint32_t nb_mbufs = ring_mbufs + owner_mbufs;
 					printf("mbuf pool for socket %u: %u entries\n", i, nb_mbufs);
 					assert((pktmbuf_pool[i] = rte_pktmbuf_pool_create(mempool_name,
 									nb_mbufs,
