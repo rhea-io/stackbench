@@ -58,6 +58,7 @@
         h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux; };
         spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux; };
         memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync libevent-mux; };
+        fluent-bit = import ./benchmarks/fluent-bit { inherit pkgs libs evalsync socket-mux; };
         clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux; };
 
       in
@@ -178,6 +179,11 @@
               gvisor = clickhouse.gvisor;
               make = clickhouse.makeClickHouse;
             };
+            fluent-bit = {
+              default = fluent-bit.default;
+              linux = fluent-bit.linux;
+              make = fluent-bit.makeFluentBit;
+            };
             masstree = {
               default = masstree.default;
               gvisor = masstree.gvisor;
@@ -260,7 +266,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor socket-mux libevent-mux masstree h2o spdk memcached clickhouse;
+          inherit evalsync libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor socket-mux libevent-mux masstree h2o spdk memcached fluent-bit clickhouse;
         };
 
         devShells.default = pkgs.mkShell {
