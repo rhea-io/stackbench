@@ -658,7 +658,7 @@ impl InetStack {
     pub fn take_operation(&mut self, handle: SchedulerHandle) -> (QDesc, OperationResult) {
         let task: OperationTask = OperationTask::from(self.scheduler.take(handle).as_any());
 
-        task.get_result().expect("Coroutine not finished")
+        task.into_result().expect("Coroutine not finished")
     }
 
     /// New incoming data has arrived. Route it to the correct parse out the Ethernet header and

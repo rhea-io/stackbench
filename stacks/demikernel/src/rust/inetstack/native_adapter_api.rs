@@ -283,3 +283,113 @@ fn native_adapter_api_close_listener_releases_address() {
         assert_eq!(server.close(QDesc::from(0)).unwrap_err().errno, libc::EBADF);
     }
 }
+
+
+// Complete a real scheduler operation, then transfer its owned receive buffer
+// through the same take_operation path used by Catnip's demi_wait completion.
+fn take_completed_pop(server: &mut InetStack, qd: QDesc, buf: DemiBuffer) -> DemiBuffer {
+    let task = OperationTask::new(
+        String::from("owned receive completion"),
+        Box::pin(async move { (qd, OperationResult::Pop(None, buf)) }),
+    );
+    let handle = server.scheduler.insert(task).unwrap();
+    server.scheduler.poll();
+    assert!(handle.has_completed());
+    let (result_qd, result) = server.take_operation(handle);
+    assert_eq!(result_qd, qd);
+    match result {
+        OperationResult::Pop(None, buf) => buf,
+        other => panic!("unexpected receive completion: {:?}", other),
+    }
+}
+
+#[test]
+fn native_adapter_api_completion_moves_buffer() {
+    let (mut server, _) = stack(BOB_IPV4, BOB_MAC, 1200);
+    let qd = server.socket(AF_INET_VALUE, SOCK_STREAM, 0).unwrap();
+    let mut buf = DemiBuffer::new(32);
+    buf.fill(0xa5);
+    let original = buf.into_raw();
+    // Reconstitute the same owned buffer, without cloning its metadata.
+    let buf = unsafe { DemiBuffer::from_raw(original) };
+    let received = take_completed_pop(&mut server, qd, buf);
+    let returned = received.into_raw();
+    let received = unsafe { DemiBuffer::from_raw(returned) };
+    assert_eq!(returned, original, "taking an owned result must not clone the buffer");
+    assert_eq!(&received[..], &[0xa5; 32]);
+}
+
+#[cfg(feature = "libdpdk")]
+#[test]
+#[ignore = "requires EAL CPU topology outside the Nix build sandbox"]
+fn native_dpdk_completion_drains_full_pool() {
+    use crate::runtime::libdpdk::{
+        rte_eal_init, rte_mempool, rte_mempool_avail_count, rte_mempool_free,
+        rte_pktmbuf_alloc, rte_pktmbuf_pool_create, RTE_MBUF_DEFAULT_BUF_SIZE,
+    };
+    use std::{ffi::CString, mem};
+    extern "C" { fn rte_eal_cleanup() -> libc::c_int; }
+    struct EalGuard;
+    impl Drop for EalGuard {
+        fn drop(&mut self) { unsafe { rte_eal_cleanup(); } }
+    }
+    struct PoolGuard(*mut rte_mempool);
+    impl Drop for PoolGuard {
+        fn drop(&mut self) { unsafe { rte_mempool_free(self.0); } }
+    }
+
+    // This test owns a separate process invocation, with no NICs, hugepages or
+    // shared EAL state. Select an allowed CPU rather than assuming CPU zero.
+    let mut cpus: libc::cpu_set_t = unsafe { mem::zeroed() };
+    assert_eq!(unsafe { libc::sched_getaffinity(0, mem::size_of_val(&cpus), &mut cpus) }, 0);
+    let cpu = (0..libc::CPU_SETSIZE as usize)
+        .find(|&cpu| unsafe { libc::CPU_ISSET(cpu, &cpus) })
+        .unwrap();
+    let args = [
+        String::from("native-completion-test"), format!("--lcores=0@{}", cpu),
+        String::from("--no-pci"), String::from("--no-huge"), String::from("--no-shconf"),
+        String::from("--no-telemetry"), format!("--file-prefix=demi-completion-{}", std::process::id()),
+        String::from("-m"), String::from("64"),
+    ];
+    let args: Vec<CString> = args.iter().map(|arg| CString::new(arg.as_str()).unwrap()).collect();
+    let argv: Vec<_> = args.iter().map(|arg| arg.as_ptr() as *mut u8).collect();
+    assert!(unsafe { rte_eal_init(argv.len() as i32, argv.as_ptr() as *mut _) } >= 0);
+    let _eal_guard = EalGuard;
+    let name = CString::new("completion_pool").unwrap();
+    let pool = unsafe { rte_pktmbuf_pool_create(name.as_ptr(), 255, 0, 0, RTE_MBUF_DEFAULT_BUF_SIZE as u16, -1) };
+    assert!(!pool.is_null());
+    let _pool_guard = PoolGuard(pool);
+    let capacity = unsafe { (*pool).size };
+    let (mut server, _) = stack(BOB_IPV4, BOB_MAC, 1200);
+    let qd = server.socket(AF_INET_VALUE, SOCK_STREAM, 0).unwrap();
+    let mut held = Vec::new();
+    for i in 0..capacity {
+        let mbuf = unsafe { rte_pktmbuf_alloc(pool) };
+        assert!(!mbuf.is_null());
+        unsafe {
+            (*mbuf).__bindgen_anon_2.__bindgen_anon_1.data_len = 32;
+            (*mbuf).__bindgen_anon_2.__bindgen_anon_1.pkt_len = 32;
+        }
+        let mut buf = unsafe { DemiBuffer::from_mbuf(mbuf) };
+        buf.fill(i as u8);
+        held.push(buf);
+    }
+    assert_eq!(unsafe { rte_mempool_avail_count(pool) }, 0);
+    let payload = held.pop().unwrap();
+    let original = payload.into_raw();
+    let payload = unsafe { DemiBuffer::from_raw(original) };
+    // A completed receive already owns its mbuf. Taking that result must work
+    // with zero spare mbufs, so the application can drain and free the pool.
+    let received = take_completed_pop(&mut server, qd, payload);
+    let returned = received.into_raw();
+    let received = unsafe { DemiBuffer::from_raw(returned) };
+    assert_eq!(returned, original);
+    assert_eq!(&received[..], &[(capacity - 1) as u8; 32]);
+    assert_eq!(unsafe { rte_mempool_avail_count(pool) }, 0);
+    drop(received);
+    assert_eq!(unsafe { rte_mempool_avail_count(pool) }, 1);
+    drop(held);
+    assert_eq!(unsafe { rte_mempool_avail_count(pool) }, capacity);
+    drop(server);
+    // Guards also release the isolated pool/EAL resources if a regression panics.
+}

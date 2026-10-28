@@ -62,6 +62,11 @@ impl<R: Unpin + Clone + Any> TaskWithResult<R> {
     pub fn get_result(&self) -> Option<<Self as TaskWith>::ResultType> {
         self.result.clone()
     }
+
+    /// Transfers the result out of an owned task without cloning its resources.
+    pub fn into_result(self) -> Option<<Self as TaskWith>::ResultType> {
+        self.result
+    }
 }
 
 //==============================================================================
