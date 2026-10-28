@@ -45,7 +45,12 @@ static void __app_exit(void *opaque);
 #define HANDLE_COUNT 1024
 /* Emergency slots keep rejected handshakes owned until native close completes. */
 #define SLOT_COUNT (HANDLE_COUNT + NUM_NETSTACK_TCP_CONN)
-#define TX_LIMIT 64
+/* Room for pipelined small writes while their buffers await native ACKs.
+ * The shared PB/mbuf reserve below still bounds aggregate admission. */
+#define TX_LIMIT 256
+/* Each admitted TX PB can need a recovery PB. Also leave three urgent
+ * control PBs per native connection and one RX burst inside the engine. */
+#define TX_PB_RESERVE ((NUM_NETSTACK_PB + 3 * NUM_NETSTACK_TCP_CONN + ETH_RX_BATCH) / 2)
 #define TX_CHUNK 512 /* below minimum native MSS minus timestamp options */
 enum slot_kind { FREE, SOCKET, LISTENER, CONNECTION, EPOLL, CLOSING };
 struct rx_packet {
@@ -153,6 +158,13 @@ static bool capacity(struct slot *s)
     struct workspace *w = current->engine.workspace;
     struct io_opaque *io = s->io;
     return io && w->pool.p_cnt > 64 &&
+        rte_mempool_avail_count(pktmbuf_pool[io->socketid]) > 64;
+}
+static bool tx_capacity(struct slot *s)
+{
+    struct workspace *w = current->engine.workspace;
+    struct io_opaque *io = s->io;
+    return io && w->pool.p_cnt > TX_PB_RESERVE &&
         rte_mempool_avail_count(pktmbuf_pool[io->socketid]) > 64;
 }
 static uint32_t readiness(struct slot *s)
@@ -346,10 +358,13 @@ int mux_sync(void)
             int rc = iip_tcp_abort(current->engine.workspace, s->conn, current->engine.opaque);
             if (rc >= 0) unblock(s); /* Native closed callback releases the slot. */
             else if (rc == IIP_TCP_ABORT_INVALID) s->error = EINVAL;
-        } else if (capacity(s)) {
-            unblock(s);
-            if (s->kind == CLOSING || s->shut || s->error) close_native(s);
-            ready(s);
+        } else {
+            bool terminal = s->kind == CLOSING || s->shut || s->error;
+            if (terminal ? capacity(s) : tx_capacity(s)) {
+                unblock(s);
+                if (terminal) close_native(s);
+                ready(s);
+            }
         }
     }
     return 0;
@@ -740,8 +755,8 @@ ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
     for (;;) {
         if (s->error) return fail(s->error);
         if (s->shut || !s->conn || s->conn->state != __IIP_TCP_STATE_ESTABLISHED) return fail(EPIPE);
-        if (s->tx_pending < TX_LIMIT && capacity(s)) break;
-        if (!capacity(s)) block_tx(s);
+        if (s->tx_pending < TX_LIMIT && tx_capacity(s)) break;
+        if (!tx_capacity(s)) block_tx(s);
         ready(s);
         mux_sync();
         if ((s->flags & O_NONBLOCK) || (flags & MSG_DONTWAIT)) return fail(EAGAIN);

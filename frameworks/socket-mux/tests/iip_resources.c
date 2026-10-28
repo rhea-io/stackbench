@@ -723,12 +723,73 @@ static void shutdown_case(bool graceful, bool reserve)
     assert(!current && !owners[rte_lcore_id()] && !iip_dpdk_engine_active[rte_lcore_id()]);
 }
 
+static void send_budget(void)
+{
+    /* Leave one TX allocation above the budget for one recovery PB per
+     * admitted write, three control PBs per native connection, and RX. */
+    const unsigned reserve = (NUM_NETSTACK_PB + 3 * NUM_NETSTACK_TCP_CONN + ETH_RX_BATCH) / 2;
+    const unsigned count = reserve + 1;
+    struct workspace *w = calloc(1, sizeof(*w));
+    struct pb *packets = calloc(count, sizeof(*packets));
+    struct iip_tcp_conn conn;
+    struct io_opaque io = {0};
+    assert(!current && w && packets && rte_mempool_full(pktmbuf_pool[0]));
+    current = calloc(1, sizeof(*current));
+    assert(current);
+    current->blocked_head = -1;
+    current->reserve_head = HANDLE_COUNT;
+    for (int i = 0; i < SLOT_COUNT; ++i) current->slots[i].next_free = i + 1;
+    current->slots[HANDLE_COUNT - 1].next_free = current->slots[SLOT_COUNT - 1].next_free = -1;
+    current->engine.workspace = w;
+    current->engine.lcore_id = rte_lcore_id();
+    current->engine.opaque[0] = &io;
+    for (unsigned i = 0; i < count; ++i) iip_add_pb(w, &packets[i]);
+    init_conn(w, &conn, __IIP_TCP_STATE_ESTABLISHED, 12348);
+    int fd = allocate(CONNECTION);
+    assert(fd >= 0);
+    struct slot *s = &current->slots[fd];
+    s->conn = &conn;
+    s->io = &io;
+    conn.opaque = s;
+    assert(!mux_fcntl(fd, F_SETFL, O_NONBLOCK));
+    assert(mux_send(fd, "a", 1, MSG_DONTWAIT) == 1);
+    assert(w->pool.p_cnt == reserve && s->tx_pending == 1);
+    assert(mux_send(fd, "b", 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    assert(s->blocked && !(readiness(s) & EPOLLOUT));
+    assert(!mux_sync() && s->blocked); /* Control capacity must not re-enable data. */
+    assert(w->pool.p_cnt == reserve && s->tx_pending == 1);
+    struct pb returned = {0};
+    iip_add_pb(w, &returned);
+    assert(!mux_sync() && !s->blocked && (readiness(s) & EPOLLOUT));
+    assert(mux_send(fd, "b", 1, MSG_DONTWAIT) == 1);
+    assert(mux_send(fd, "c", 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    assert(s->blocked && w->pool.p_cnt == reserve && s->tx_pending == 2);
+    /* Reserved native capacity remains usable by FIN and abortive close. */
+    assert(capacity(s));
+    close_native(s);
+    assert(conn.state == __IIP_TCP_STATE_FIN_WAIT1 && w->pool.p_cnt == reserve - 1);
+    assert(!s->blocked);
+    struct linger linger = {1, 0};
+    assert(!mux_setsockopt(fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)));
+    assert(!mux_close(fd) && !mux_sync());
+    uint32_t next;
+    void *opaque = current->engine.opaque;
+    iip_run(w, local_mac, htonl(0x0a000001), NULL, 0, &next, opaque);
+    assert(s->kind == FREE && !s->conn && current->blocked_head == -1);
+    assert(w->pool.p_cnt == count + 1 && rte_mempool_full(pktmbuf_pool[0]));
+    free(current);
+    current = NULL;
+    free(packets);
+    free(w);
+}
+
 int main(int argc, char **argv)
 {
     assert(rte_eal_init(argc, argv) >= 0);
     pktmbuf_pool[0] = rte_pktmbuf_pool_create("iip-resources", 255, 0, 0,
                                             RTE_MBUF_DEFAULT_BUF_SIZE, SOCKET_ID_ANY);
     assert(pktmbuf_pool[0]);
+    send_budget();
     current = calloc(1, sizeof(*current));
     assert(current);
     current->blocked_head = -1;
