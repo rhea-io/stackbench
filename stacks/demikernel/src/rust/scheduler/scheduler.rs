@@ -159,11 +159,9 @@ impl Scheduler {
             if dropped != 0 {
                 // Handle dropped tasks only.
                 for subpage_ix in BitIter::from(dropped) {
-                    if subpage_ix != 0 {
-                        let ix: usize = (page_ix << WAKER_BIT_LENGTH_SHIFT) + subpage_ix;
-                        inner.slab.remove(ix);
-                        inner.pages[page_ix].clear(subpage_ix);
-                    }
+                    let ix: usize = (page_ix << WAKER_BIT_LENGTH_SHIFT) + subpage_ix;
+                    inner.slab.remove(ix);
+                    inner.pages[page_ix].clear(subpage_ix);
                 }
             }
         }
@@ -302,6 +300,56 @@ mod tests {
         crate::ensure_eq!(handle.has_completed(), true);
 
         Ok(())
+    }
+
+    #[test]
+    fn native_adapter_api_scheduler_cancels_every_page_slot() {
+        use std::{cell::Cell, rc::Rc};
+        struct DropMarker(Rc<Cell<usize>>);
+        impl Drop for DropMarker {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let scheduler = Scheduler::default();
+        let dropped = Rc::new(Cell::new(0));
+        let mut handles = Vec::new();
+        // Cover the first slot of three waker pages: task indices 0, 64, 128.
+        for _ in 0..129 {
+            let marker = DropMarker(dropped.clone());
+            let task = DummyTask::new(String::from("cancel every slot"), Box::pin(async move {
+                let _marker = marker;
+                std::future::pending::<()>().await;
+            }));
+            handles.push(scheduler.insert(task).unwrap());
+        }
+        scheduler.poll();
+        assert_eq!(dropped.get(), 0);
+        drop(handles);
+        scheduler.poll();
+        assert_eq!(dropped.get(), 129, "cancelled tasks at page boundaries retained resources");
+    }
+
+    #[test]
+    fn native_adapter_api_scheduler_cancelled_timer_cannot_complete() {
+        use std::{cell::Cell, rc::Rc};
+        let scheduler = Scheduler::default();
+        let completed = Rc::new(Cell::new(false));
+        let result = completed.clone();
+        let (wake, wait) = futures::channel::oneshot::channel::<()>();
+        let task = DummyTask::new(String::from("cancelled handshake timer"), Box::pin(async move {
+            if wait.await.is_ok() {
+                result.set(true);
+            }
+        }));
+        let handle = scheduler.insert(task).unwrap();
+        scheduler.poll();
+        drop(handle);
+        scheduler.poll();
+        let sent = wake.send(());
+        scheduler.poll();
+        assert!(!completed.get(), "cancelled handshake timer completed later");
+        assert!(sent.is_err(), "cancelled task retained its timer receiver");
     }
 
     #[bench]
