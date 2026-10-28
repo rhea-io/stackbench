@@ -534,35 +534,21 @@ impl ControlBlock {
             // TODO: RFC 5961 "Blind Reset Attack Using the RST Bit" prevention would have us ACK and drop if the new
             // segment doesn't start precisely on RCV.NXT.
 
-            // Our peer has given up.  Shut the connection down hard.
+            // Our peer has given up. Shut the connection down hard.
             info!("Received RST");
-            match self.state.get() {
-                // Data transfer states.
-                State::Established | State::FinWait1 | State::FinWait2 | State::CloseWait => {
-                    // TODO: Return all outstanding user Receive and Send requests with "reset" responses.
-                    // TODO: Flush all segment queues.
+            self.state.set(State::Closed);
 
-                    // Enter Closed state.
-                    self.state.set(State::Closed);
+            // The peer table can retain closed control blocks. Release receive
+            // buffers now, including on repeated resets, rather than pinning
+            // the shared RX pool until the process exits.
+            self.receiver.recv_queue.borrow_mut().clear();
+            self.receiver.reader_next.set(self.receiver.receive_next.get());
+            self.out_of_order.borrow_mut().clear();
+            self.out_of_order_fin.set(None);
 
-                    // TODO: Delete the ControlBlock.
-                    return;
-                },
-
-                // Closing states.
-                State::Closing | State::LastAck | State::TimeWait => {
-                    // Enter Closed state.
-                    self.state.set(State::Closed);
-
-                    // TODO: Delete the ControlBlock.
-                    return;
-                },
-
-                // Should never happen.
-                state => panic!("Bad TCP state {:?}", state),
-            }
-
-            // Note: We should never get here.
+            // TODO: Return outstanding user requests with reset responses.
+            // TODO: Coordinate sender teardown before flushing its queues.
+            return;
         }
 
         // Note: RFC 793 says to check security/compartment and precedence next, but those are largely deprecated.
@@ -1130,5 +1116,61 @@ impl ControlBlock {
         }
 
         false
+    }
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::*;
+    use super::congestion_control::CongestionControl;
+    use crate::inetstack::test_helpers::{new_bob2, ALICE_IPV4, BOB_IPV4, BOB_MAC};
+
+    #[test]
+    fn native_adapter_api_reset_reclaims_receive_queues() {
+        for state in [
+            State::Established, State::FinWait1, State::FinWait2, State::CloseWait,
+            State::Closing, State::LastAck, State::TimeWait, State::Closed,
+        ] {
+            let engine = new_bob2(Instant::now());
+            let cb = ControlBlock::new(
+                SocketAddrV4::new(BOB_IPV4, 2117),
+                SocketAddrV4::new(ALICE_IPV4, 1234),
+                engine.rt.clone(),
+                engine.rt.scheduler.clone(),
+                engine.clock.clone(),
+                BOB_MAC,
+                engine.rt.tcp_config.clone(),
+                engine.arp.clone(),
+                SeqNumber::from(100),
+                Duration::from_millis(10),
+                1024,
+                0,
+                SeqNumber::from(1000),
+                1024,
+                0,
+                1200,
+                congestion_control::None::new,
+                None,
+            );
+            cb.receiver.push(DemiBuffer::new(32));
+            cb.store_out_of_order_segment(SeqNumber::from(164), SeqNumber::from(179), DemiBuffer::new(16));
+            cb.store_out_of_order_fin(SeqNumber::from(180));
+            cb.state.set(state);
+            assert_eq!(cb.receiver.recv_queue.borrow().len(), 1);
+            assert_eq!(cb.out_of_order.borrow().len(), 1);
+
+            let mut reset = TcpHeader::new(1234, 2117);
+            reset.seq_num = cb.receiver.receive_next.get();
+            reset.rst = true;
+            for _ in 0..2 {
+                cb.receive(&mut reset, DemiBuffer::new(0));
+                assert_eq!(cb.state.get(), State::Closed);
+                assert!(cb.receiver.recv_queue.borrow().is_empty(), "reset retained unread data");
+                assert!(cb.out_of_order.borrow().is_empty(), "reset retained out-of-order data");
+                assert!(cb.out_of_order_fin.get().is_none());
+                assert_eq!(cb.receiver.reader_next.get(), cb.receiver.receive_next.get());
+                assert_eq!(cb.get_receive_window_size(), 1024);
+            }
+        }
     }
 }

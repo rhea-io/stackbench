@@ -393,3 +393,57 @@ fn native_dpdk_completion_drains_full_pool() {
     drop(server);
     // Guards also release the isolated pool/EAL resources if a regression panics.
 }
+
+
+#[test]
+fn native_adapter_api_duplicate_reset_of_closed_connection() {
+    use crate::inetstack::protocols::{ip::IpProtocol, tcp::segment::{TcpHeader, TcpSegment}};
+    let (mut client, client_rt) = stack(ALICE_IPV4, ALICE_MAC, 1200);
+    let (mut server, server_rt) = stack(BOB_IPV4, BOB_MAC, 1200);
+    let listener = server.socket(AF_INET_VALUE, SOCK_STREAM, 0).unwrap();
+    server.bind(listener, SocketAddrV4::new(BOB_IPV4, 2117)).unwrap();
+    server.listen(listener, 8).unwrap();
+    let accept = server.accept(listener).unwrap();
+    let c = client.socket(AF_INET_VALUE, SOCK_STREAM, 0).unwrap();
+    let connect = client.connect(c, SocketAddrV4::new(BOB_IPV4, 2117)).unwrap();
+    let ch = client.scheduler.from_raw_handle(connect.into()).unwrap();
+    let sh = server.scheduler.from_raw_handle(accept.into()).unwrap();
+    for _ in 0..100 {
+        exchange(&mut client, &client_rt, &mut server, &server_rt);
+        if ch.has_completed() && sh.has_completed() { break; }
+    }
+    assert!(ch.has_completed() && sh.has_completed());
+    assert!(matches!(client.take_operation(ch).1, OperationResult::Connect));
+    assert!(matches!(server.take_operation(sh).1, OperationResult::Accept(_)));
+
+    // Obtain the actual in-window sequence/ACK from the native sender. Its
+    // data is deliberately not delivered; use the header for a peer reset.
+    let mut payload = DemiBuffer::new(1);
+    payload.fill(0x44);
+    let push = client.do_push(c, payload).unwrap();
+    let _push = client.scheduler.insert(push).unwrap();
+    client.poll_bg_work();
+    let frame = client_rt.pop_frame_unchecked().expect("native sender produced no frame");
+    let (_, payload) = Ethernet2Header::parse(frame).unwrap();
+    let (ip, payload) = Ipv4Header::parse(payload).unwrap();
+    let (mut tcp, payload) = TcpHeader::parse(&ip, payload, false).unwrap();
+    assert_eq!(payload.len(), 1);
+    tcp.rst = true;
+    tcp.syn = false;
+    tcp.fin = false;
+    tcp.psh = false;
+    let reset = TcpSegment {
+        ethernet2_hdr: Ethernet2Header::new(BOB_MAC, ALICE_MAC, EtherType2::Ipv4),
+        ipv4_hdr: Ipv4Header::new(ALICE_IPV4, BOB_IPV4, IpProtocol::TCP),
+        tcp_hdr: tcp,
+        data: None,
+        tx_checksum_offload: false,
+    };
+    client_rt.transmit(Box::new(reset));
+    let reset = client_rt.pop_frame_unchecked().unwrap();
+    // Both are consumed within one poll, before teardown can remove the closed CB.
+    server_rt.push_frame(reset.clone());
+    server_rt.push_frame(reset);
+    server.poll_bg_work();
+    assert!(server_rt.pop_frame_unchecked().is_none(), "a reset must not elicit another reset");
+}
