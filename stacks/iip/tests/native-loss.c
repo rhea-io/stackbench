@@ -327,6 +327,31 @@ static void recovery_case(uint32_t iss, int sack, void *opaque)
 	finish(&f, 2, opaque);
 }
 
+static void batched_recovery_case(uint32_t iss, int sack, unsigned count, void *opaque)
+{
+	struct fixture f;
+	start(&f, iss, 65535, sack, 1, opaque);
+	send_data(&f, opaque);
+	send_data(&f, opaque);
+	run(&f, NULL, 0, opaque);
+	REQUIRE(tx_data == 2 && f.c.head[2][0] && f.c.head[2][1]);
+	uint32_t ack = f.c.acked_seq, end = ntohl(f.c.seq_be);
+	void *rx[7];
+	REQUIRE(count <= sizeof(rx) / sizeof(rx[0]));
+	for (unsigned i = 0; i < count; i++)
+		rx[i] = packet(RTE_TCP_ACK_FLAG, ack, 65535, sack, end - 32, end, opaque);
+	/* RX batching may cross the three-ACK threshold before recovery runs.
+	 * Frozen time requires immediate fast retransmission, not RTO rescue. */
+	run(&f, rx, count, opaque);
+	REQUIRE(f.s.monitor.tcp.rx_pkt_dupack == count);
+	REQUIRE(tx_data == 3 && !f.c.dup_ack_received);
+	REQUIRE(f.c.flags & __IIP_TCP_CONN_FLAGS_PEER_RX_FAILED);
+	REQUIRE(f.c.cc.ssthresh == 8 && f.c.cc.win == (sack ? 9 : 8));
+	receive(&f, end, 65535, 0, 0, 0, opaque);
+	REQUIRE(acked == 2 && !f.c.head[2][0] && !f.c.head[3][0]);
+	finish(&f, 2, opaque);
+}
+
 static void control_case(uint32_t iss, int syn, void *opaque)
 {
 	struct fixture f;
@@ -449,6 +474,14 @@ int main(int argc, char **argv)
 #define CASE(name, call) do { if (!filter || !strcmp(filter, name)) { \
 	printf("case %s\n", name); call; cases++; puts("PASS " name); \
 } } while (0)
+	CASE("three-dupack-batch", batched_recovery_case(1000, 0, 3, opaque));
+	CASE("four-dupack-batch", batched_recovery_case(1000, 0, 4, opaque));
+	CASE("seven-dupack-batch", batched_recovery_case(1000, 0, 7, opaque));
+	CASE("three-sack-batch", batched_recovery_case(1000, 1, 3, opaque));
+	CASE("four-sack-batch", batched_recovery_case(1000, 1, 4, opaque));
+	CASE("seven-sack-batch", batched_recovery_case(1000, 1, 7, opaque));
+	CASE("wrap-seven-dupack-batch", batched_recovery_case(UINT32_MAX - 15, 0, 7, opaque));
+	CASE("wrap-seven-sack-batch", batched_recovery_case(UINT32_MAX - 15, 1, 7, opaque));
 	CASE("current-payload", stale_payload_case(1000, 0, 1, opaque));
 	CASE("stale-payload-batch", stale_payload_case(1000, 1, 1, opaque));
 	CASE("stale-payload-single", stale_payload_case(1000, 1, 0, opaque));

@@ -3200,7 +3200,8 @@ received_payload:
 										}
 									}
 								}
-								if (conn->dup_ack_received != 3) { /* TODO: this is inefficient, and to be removed by reorganization of this loop */
+								/* A single RX batch can cross the duplicate-ACK threshold. */
+								if (conn->dup_ack_received < 3) { /* TODO: this is inefficient, and to be removed by reorganization of this loop */
 									struct pb *p, *_n;
 									__iip_q_for_each_safe(conn->head[3], p, _n, 0) {
 										__iip_dequeue_obj(conn->head[3], p, 0);
@@ -3209,7 +3210,7 @@ received_payload:
 								}
 							}
 						}
-					} else if (conn->dup_ack_received == 3) { /* 3 dup acks are received, we do retransmission for fast recovery, or sack */
+					} else if (conn->dup_ack_received >= 3) { /* 3+ dup acks are received, we do retransmission for fast recovery, or sack */
 						__iip_assert(!(!conn->head[2][0] && conn->head[2][1]));
 						__iip_assert(!(conn->head[2][0] && !conn->head[2][1]));
 						if (conn->head[2][0]) {
@@ -3273,7 +3274,7 @@ received_payload:
 							/* we have received an ack telling the receiver successfully got the data  */
 						}
 					}
-					if (conn->dup_ack_received == 3)
+					if (conn->dup_ack_received >= 3)
 						conn->dup_ack_received = 0;
 					{ /* release unchecked received sack packets */
 						struct pb *p, *_n;
