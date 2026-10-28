@@ -546,10 +546,13 @@ struct conn {
     }
 
     Json& receive() {
-        while (!parser_.done() && check(2))
-            inbufpos_ += parser_.consume(inbuf_ + inbufpos_,
-                                         inbuflen_ - inbufpos_,
+        while (!parser_.done()) {
+            int available = check(2);
+            if (available <= 0)
+                break;
+            inbufpos_ += parser_.consume(inbuf_ + inbufpos_, available,
                                          String::make_stable(inbuf_, inbufsz));
+        }
         if (parser_.success() && parser_.result().is_a())
             parser_.reset();
         else
@@ -557,15 +560,22 @@ struct conn {
         return parser_.result();
     }
 
-    bool try_receive() {
-        while (!parser_.done() && check(2))
-            inbufpos_ += parser_.consume(inbuf_ + inbufpos_,
-                                         inbuflen_ - inbufpos_,
+    // One complete request, zero for would-block, or -1 for a terminal receive.
+    int try_receive() {
+        while (!parser_.done()) {
+            int available = check(2);
+            if (available <= 0)
+                return available;
+            inbufpos_ += parser_.consume(inbuf_ + inbufpos_, available,
                                          String::make_stable(inbuf_, inbufsz));
-        if (parser_.success() && parser_.result().is_a()) {
-            return true;
         }
-        return false;
+#if defined(SOCKET_MUX_USE_COMPLETION)
+        // Pending completions can still own this connection's send storage.
+        return parser_.success() && parser_.result().is_a();
+#else
+        // A completed invalid request also reaches fetch() and connection cleanup.
+        return 1;
+#endif
     }
 
     Json& fetch() {
@@ -579,7 +589,7 @@ struct conn {
     int check(int tryhard) {
         // printf("[fd %d]: check inbufpos: %d, inbuflen: %d\n", fd, inbufpos_, inbuflen_);
         if (inbufpos_ == inbuflen_ && tryhard)
-            hard_check(tryhard);
+            return hard_check(tryhard);
         return inbuflen_ - inbufpos_;
     }
 
@@ -619,15 +629,16 @@ struct conn {
   private:
     uint64_t inbuftotal_;
 
-    void hard_check(int tryhard);
+    // Positive bytes, zero for would-block, or -1 for a terminal receive.
+    int hard_check(int tryhard);
 };
 
-void conn::hard_check(int tryhard) {
+int conn::hard_check(int tryhard) {
     masstree_precondition(inbufpos_ == inbuflen_);
 
 #if defined(SOCKET_MUX_USE_COMPLETION)
     if (this->state != FLOW_URING_STATE_NONE)
-        return;
+        return 0;
 #endif
 
     if (parser_.empty()) {
@@ -649,17 +660,25 @@ void conn::hard_check(int tryhard) {
         FD_SET(fd, &rfds);
         struct timeval tv = {0, 0};
         if (select(fd + 1, &rfds, NULL, NULL, &tv) <= 0)
-            return;
+            return 0;
     } else
         kvflush(kvout);
 
     ssize_t r = mux_recv(fd, inbuf_ + inbufpos_, inbufsz - inbufpos_, 0);
-    if (r == -1 && mux_errno() != EAGAIN) {
-        // printf("read error! %d: %s\n", errno, strerror(errno));
-        // fflush(stdout);
-    }
-    if (r != -1)
+    if (r > 0) {
         inbuflen_ += r;
+        return r;
+    }
+    if (r == 0 || (mux_errno() != EAGAIN && mux_errno() != EWOULDBLOCK
+                   && mux_errno() != EINTR)) {
+#if defined(SOCKET_MUX_USE_COMPLETION)
+        // Preserve completion ownership until its existing CQE path reaps it.
+        return 0;
+#else
+        return -1;
+#endif
+    }
+    return 0;
 }
 
 #if defined(SOCKET_MUX_USE_COMPLETION)
@@ -1330,7 +1349,7 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
     socklen_t addr_len;
     uint64_t start, end;
     uint64_t transactions = 0, response = 0;
-    struct linger linger_opt = {1, 0};
+    struct linger linger_opt = {0, 0};
 
     prepare_thread(ti);
 
@@ -1474,7 +1493,9 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                 int new_fd = mux_accept(listen_fd, (struct sockaddr*) &new_addr, &addr_len);
 
                 if (new_fd == -1) {
-                    if (mux_errno() == EAGAIN || mux_errno() == EWOULDBLOCK) {
+                    const int error = mux_errno();
+                    if (error == EAGAIN || error == EWOULDBLOCK
+                        || error == EINTR || error == ECONNABORTED) {
                         continue;
                     } else {
                         network_error("accept");
@@ -1510,15 +1531,16 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
             } else if (c) {
                 // Should not block as suggested by epoll
                 uint64_t xposition = c->xposition();
-                bool done = c->try_receive();
-                if (!done) {
+                int received = c->try_receive();
+                if (received == 0) {
                     continue;
                 }
                 Json& request = c->fetch();
 
                 int ret;
                 if (unlikely(!request)) {
-                    network_error("request receive");
+                    if (received > 0)
+                        network_error("request receive");
                     goto closed;
                 }
 
