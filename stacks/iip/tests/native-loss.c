@@ -4,6 +4,7 @@
 #define iip_ops_tcp_accept test_accept
 #define iip_ops_tcp_accepted test_accepted
 #define iip_ops_tcp_acked test_acked
+#define iip_ops_tcp_payload test_payload
 #define iip_ops_tcp_closed test_closed
 #define iip_ops_l2_flush test_flush
 #define iip_ops_util_now_ns test_now
@@ -11,6 +12,7 @@
 #undef iip_ops_tcp_accept
 #undef iip_ops_tcp_accepted
 #undef iip_ops_tcp_acked
+#undef iip_ops_tcp_payload
 #undef iip_ops_tcp_closed
 #undef iip_ops_l2_flush
 #undef iip_ops_util_now_ns
@@ -33,6 +35,8 @@ static uint8_t local_mac[6] = {2, 0, 0, 0, 0, 1};
 static uint8_t peer_mac[6] = {2, 0, 0, 0, 0, 2};
 static unsigned accepted, acked, closed, tx_data, tx_syn, tx_fin;
 static int cookie;
+static unsigned packet_size = 32, received_bytes;
+static uint8_t received[32];
 #ifdef NATIVE_SACK_TEST
 static uint32_t tx_seq[64];
 #endif
@@ -54,10 +58,21 @@ static void *test_accepted(void *s, void *handle, void *m, void *opaque)
 static void test_acked(void *s, void *c, void *m, void *app, void *opaque)
 {
 	(void)s; (void)c;
-	REQUIRE(app == &cookie && iip_ops_pkt_get_len(m, opaque) == 32);
+	REQUIRE(app == &cookie && iip_ops_pkt_get_len(m, opaque) == packet_size);
 	uint8_t *data = iip_ops_pkt_get_data(m, opaque);
-	for (unsigned i = 0; i < 32; i++) REQUIRE(data[i] == 0xa5);
+	for (unsigned i = 0; i < packet_size; i++) REQUIRE(data[i] == 0xa5);
 	acked++;
+}
+
+static void test_payload(void *s, void *c, void *m, void *app,
+                         uint16_t head, uint16_t tail, void *opaque)
+{
+	uint8_t *data = iip_ops_pkt_get_data(m, opaque);
+	unsigned length = PB_TCP_PAYLOAD_LEN(data) - head - tail;
+	REQUIRE(app == &cookie && received_bytes + length <= sizeof(received));
+	memcpy(received + received_bytes, PB_TCP_PAYLOAD(data) + head, length);
+	received_bytes += length;
+	iip_tcp_rxbuf_consumed(s, c, 1, opaque);
 }
 
 static void test_closed(void *handle, uint8_t lm[], uint32_t li, uint16_t lp,
@@ -77,8 +92,8 @@ static void test_flush(void *opaque)
 		tx_syn += PB_TCP_HDR_HAS_SYN(buf);
 		tx_fin += PB_TCP_HDR_HAS_FIN(buf);
 		if (PB_TCP_PAYLOAD_LEN(buf)) {
-			REQUIRE(PB_TCP_PAYLOAD_LEN(buf) == 32);
-			for (unsigned j = 0; j < 32; j++) REQUIRE(PB_TCP_PAYLOAD(buf)[j] == 0xa5);
+			REQUIRE(PB_TCP_PAYLOAD_LEN(buf) == packet_size);
+			for (unsigned j = 0; j < packet_size; j++) REQUIRE(PB_TCP_PAYLOAD(buf)[j] == 0xa5);
 			#ifdef NATIVE_SACK_TEST
 			REQUIRE(tx_data < sizeof(tx_seq) / sizeof(tx_seq[0]));
 			tx_seq[tx_data] = ntohl(PB_TCP(buf)->seq_be);
@@ -163,7 +178,8 @@ static void start(struct fixture *f, uint32_t iss, uint16_t win,
 {
 	memset(f, 0, sizeof(*f));
 	f->available = rte_mempool_avail_count(pktmbuf_pool[0]);
-	accepted = acked = closed = tx_data = tx_syn = tx_fin = 0;
+	accepted = acked = closed = tx_data = tx_syn = tx_fin = received_bytes = 0;
+	packet_size = 32;
 	for (unsigned i = 0; i < 64; i++) iip_add_pb(&f->s, &f->p[i]);
 	iip_add_tcp_conn(&f->s, &f->c);
 	f->s.tcp.iss = iss; /* native initial sequence seed, including wrap cases */
@@ -180,20 +196,26 @@ static void start(struct fixture *f, uint32_t iss, uint16_t win,
 	}
 }
 
-static struct pb *send_data(struct fixture *f, void *opaque)
+static struct pb *send_sized_data(struct fixture *f, unsigned size, void *opaque)
 {
+	packet_size = size;
 	struct rte_mbuf *m = iip_ops_pkt_alloc(opaque);
 	REQUIRE(m);
-	void *data = rte_pktmbuf_append(m, 32);
+	void *data = rte_pktmbuf_append(m, size);
 	REQUIRE(data);
-	memset(data, 0xa5, 32);
+	memset(data, 0xa5, size);
 	uint32_t seq = ntohl(f->c.seq_be);
 	REQUIRE(!iip_tcp_send(&f->s, &f->c, m, 0, opaque));
-	REQUIRE(ntohl(f->c.seq_be) == seq + 32);
+	REQUIRE(ntohl(f->c.seq_be) == seq + size);
 	struct pb *p = f->c.head[1][1];
 	REQUIRE(p && p->ack_cb_pkt == m && p->orig_pkt == m);
 	REQUIRE(rte_mbuf_refcnt_read(m) == 1);
 	return p;
+}
+
+static struct pb *send_data(struct fixture *f, void *opaque)
+{
+	return send_sized_data(f, 32, opaque);
 }
 
 static void no_loss(struct fixture *f, unsigned cwnd)
@@ -330,6 +352,87 @@ static void control_case(uint32_t iss, int syn, void *opaque)
 }
 
 
+static void *payload_packet(uint32_t seq, uint32_t ack, const char *data, void *opaque)
+{
+	struct rte_mbuf *m = packet(RTE_TCP_ACK_FLAG, ack, 65535, 0, 0, 0, opaque);
+	uint8_t *buf = iip_ops_pkt_get_data(m, opaque);
+	REQUIRE(rte_pktmbuf_append(m, 3));
+	struct rte_ipv4_hdr *ip = (void *)(buf + 14);
+	struct rte_tcp_hdr *tcp = (void *)(buf + 34);
+	ip->total_length = htons(43);
+	tcp->sent_seq = htonl(seq);
+	memcpy(buf + 54, data, 3);
+	ip->hdr_checksum = tcp->cksum = 0;
+	ip->hdr_checksum = rte_ipv4_cksum(ip);
+	tcp->cksum = rte_ipv4_udptcp_cksum(ip, tcp);
+	return m;
+}
+
+static void stale_payload_case(uint32_t iss, int stale, int batch, void *opaque)
+{
+	struct fixture f;
+	start(&f, iss, 65535, 0, 1, opaque);
+	send_data(&f, opaque);
+	run(&f, NULL, 0, opaque);
+	uint32_t end = ntohl(f.c.seq_be);
+	receive(&f, end, 65535, 0, 0, 0, opaque);
+	REQUIRE(acked == 1 && !f.c.head[2][0]);
+	void *rx[] = {payload_packet(101, stale ? end - 32 : end, "abc", opaque),
+	              payload_packet(104, end, "def", opaque)};
+	if (batch) run(&f, rx, 2, opaque);
+	else { run(&f, rx, 1, opaque); run(&f, rx + 1, 1, opaque); }
+	REQUIRE(received_bytes == 6 && !memcmp(received, "abcdef", 6));
+	REQUIRE(f.c.acked_seq == end && ntohl(f.c.ack_seq_be) == 107);
+	REQUIRE(f.c.seq_next_expected == 107 && !f.c.rx_buf_cnt.used);
+	finish(&f, 1, opaque);
+}
+
+static void future_payload_case(uint32_t iss, uint32_t ahead, void *opaque)
+{
+	struct fixture f;
+	start(&f, iss, 65535, 0, 1, opaque);
+	send_data(&f, opaque);
+	run(&f, NULL, 0, opaque);
+	uint32_t end = ntohl(f.c.seq_be);
+	receive(&f, end, 65535, 0, 0, 0, opaque);
+	REQUIRE(acked == 1 && !f.c.head[2][0]);
+	uint32_t received_ack = ntohl(f.c.ack_seq_be);
+	/* ACKing unsent data must not deliver or acknowledge new RX payload. */
+	void *rx = payload_packet(101, end + ahead, "abc", opaque);
+	run(&f, &rx, 1, opaque);
+	REQUIRE(!received_bytes && ntohl(f.c.ack_seq_be) == received_ack);
+	REQUIRE(f.c.acked_seq == end && !f.c.rx_buf_cnt.used);
+	REQUIRE(f.c.seq_next_expected == received_ack);
+	/* The rejected packet must not consume RX sequence space. */
+	rx = payload_packet(101, end, "abc", opaque);
+	run(&f, &rx, 1, opaque);
+	REQUIRE(received_bytes == 3 && !memcmp(received, "abc", 3));
+	REQUIRE(ntohl(f.c.ack_seq_be) == 104 && f.c.seq_next_expected == 104);
+	finish(&f, 1, opaque);
+}
+
+static void stale_window_case(uint32_t iss, int stale, void *opaque)
+{
+	struct fixture f;
+	start(&f, iss, 65535, 0, 1, opaque);
+	send_sized_data(&f, 1024, opaque);
+	run(&f, NULL, 0, opaque);
+	uint32_t end = ntohl(f.c.seq_be);
+	receive(&f, end, 65535, 0, 0, 0, opaque);
+	REQUIRE(acked == 1 && !f.c.head[2][0] && f.c.cc.win == 32);
+	/* A changed receive window does not make an old ACK acknowledge new bytes.
+	 * Regressing SND.UNA strands this tiny write behind fictitious in-flight
+	 * data, with no sent packet left to arm a retransmission timer. */
+	receive(&f, stale ? end - 1024 : end, 65534, 0, 0, 0, opaque);
+	send_sized_data(&f, 6, opaque);
+	run(&f, NULL, 0, opaque);
+	REQUIRE(tx_data == 2 && f.c.acked_seq == end);
+	REQUIRE(!f.c.head[1][0] && f.c.head[2][0]);
+	receive(&f, end + 6, 65534, 0, 0, 0, opaque);
+	finish(&f, 2, opaque);
+}
+
+
 #ifndef NATIVE_SACK_TEST
 int main(int argc, char **argv)
 {
@@ -346,6 +449,16 @@ int main(int argc, char **argv)
 #define CASE(name, call) do { if (!filter || !strcmp(filter, name)) { \
 	printf("case %s\n", name); call; cases++; puts("PASS " name); \
 } } while (0)
+	CASE("current-payload", stale_payload_case(1000, 0, 1, opaque));
+	CASE("stale-payload-batch", stale_payload_case(1000, 1, 1, opaque));
+	CASE("stale-payload-single", stale_payload_case(1000, 1, 0, opaque));
+	CASE("wrap-stale-payload", stale_payload_case(UINT32_MAX - 15, 1, 1, opaque));
+	CASE("future-payload", future_payload_case(1000, 1, opaque));
+	CASE("wrap-future-payload", future_payload_case(UINT32_MAX - 33, 1, opaque));
+	CASE("ambiguous-ack-payload", future_payload_case(1000, 2147483648U, opaque));
+	CASE("current-window-progress", stale_window_case(1000, 0, opaque));
+	CASE("stale-window-progress", stale_window_case(1000, 1, opaque));
+	CASE("wrap-stale-window-progress", stale_window_case(UINT32_MAX - 512, 1, opaque));
 	CASE("empty-dupack", empty_case(1000, 0, 1, opaque));
 	CASE("empty-sack", empty_case(1000, 1, 0, opaque));
 	CASE("queued-sack", empty_case(1000, 1, 1, opaque));

@@ -1355,6 +1355,17 @@ static uint16_t iip_run(void *_mem, uint8_t mac[], uint32_t ip4_be, void *pkt[],
 										conn->seq_next_expected = __iip_ntohl(PB_TCP(p->buf)->seq_be);
 								}
 								if (conn) {
+									/* Reject ACKs for unsent data before accepting RX sequence
+									 * space. Late rejection leaves seq_next_expected ahead
+									 * of the payload delivered to the application. */
+									if (PB_TCP_HDR_HAS_ACK(p->buf) && !PB_TCP_HDR_HAS_SYN(p->buf)
+											&& !PB_TCP_HDR_HAS_FIN(p->buf) && !PB_TCP_HDR_HAS_RST(p->buf)) {
+										uint32_t beyond = __iip_ntohl(PB_TCP(p->buf)->ack_seq_be) - __iip_ntohl(conn->seq_be);
+										if (beyond && beyond <= 2147483648U) {
+											conn->do_ack_cnt++;
+											break;
+										}
+									}
 									pkt_used = 1; /* we release p by ourselves */
 									if (!conn->a_cnt)
 										conn->a_cnt = 1;
@@ -2308,7 +2319,8 @@ static uint16_t iip_run(void *_mem, uint8_t mac[], uint32_t ip4_be, void *pkt[],
 										/* 2. no payload */
 										if (!PB_TCP_PAYLOAD_LEN(p->buf)) {
 											/* 3. window size isn't updated */
-											if (conn->peer_win == __iip_ntohs(PB_TCP(p->buf)->win_be)) {
+											if (conn->peer_win == __iip_ntohs(PB_TCP(p->buf)->win_be)
+													|| conn->acked_seq != __iip_ntohl(PB_TCP(p->buf)->ack_seq_be)) {
 												/* 4. sent sequence space is not acked yet */
 												if (__iip_tcp_has_sent_unacked(conn, opaque)) {
 													/*
@@ -2399,9 +2411,15 @@ static uint16_t iip_run(void *_mem, uint8_t mac[], uint32_t ip4_be, void *pkt[],
 										} else { /* packet has the payload */
 											if (__iip_ntohl(PB_TCP(p->buf)->ack_seq_be) == conn->acked_seq) { /* pattern B */
 												/* this is valid */
-											} else {
+											} else if (conn->acked_seq - __iip_ntohl(PB_TCP(p->buf)->ack_seq_be) < 2147483648U) {
 												IIP_OPS_DEBUG_PRINTF("%p Weird, ack to already acked packet (acked %u pkt-ack %u)\n",
 														(void *) conn, conn->acked_seq, __iip_ntohl(PB_TCP(p->buf)->ack_seq_be));
+												/* The reverse-direction ACK can be stale while this
+												 * in-order payload is new. RX sequence space was
+												 * already accepted; deliver it without updating TX. */
+												goto received_payload;
+											} else {
+												/* A future ACK must not validate this payload. */
 												out_of_order = 1;
 											}
 										}
@@ -2462,8 +2480,9 @@ static uint16_t iip_run(void *_mem, uint8_t mac[], uint32_t ip4_be, void *pkt[],
 									}
 									if (PB_TCP_HDR_HAS_ACK(p->buf))
 										conn->retrans_cnt = 0;
-									conn->ack_seq_be = __iip_htonl(__iip_ntohl(PB_TCP(p->buf)->seq_be) + PB_TCP_HDR_HAS_SYN(p->buf) + PB_TCP_HDR_HAS_FIN(p->buf) + PB_TCP_PAYLOAD_LEN(p->buf) - p->tcp.dec_tail);
 									conn->acked_seq = __iip_ntohl(PB_TCP(p->buf)->ack_seq_be);
+received_payload:
+									conn->ack_seq_be = __iip_htonl(__iip_ntohl(PB_TCP(p->buf)->seq_be) + PB_TCP_HDR_HAS_SYN(p->buf) + PB_TCP_HDR_HAS_FIN(p->buf) + PB_TCP_PAYLOAD_LEN(p->buf) - p->tcp.dec_tail);
 									/*IIP_OPS_DEBUG_PRINTF("tcp-in I src-ip %u.%u.%u.%u dst-ip %u.%u.%u.%u src-port %u dst-port %u syn %u ack %u fin %u rst %u seq %u ack %u len %u\n",
 									  (PB_IP4(p->buf)->src_be >>  0) & 0x0ff,
 									  (PB_IP4(p->buf)->src_be >>  8) & 0x0ff,
