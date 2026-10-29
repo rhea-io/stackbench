@@ -1,0 +1,207 @@
+/*  Copyright (C) CZ.NIC, z.s.p.o. and contributors
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ *  For more information, see <https://www.knot-dns.cz/>
+ */
+
+#include <string.h>
+#include <urcu.h>
+
+#include "knot/common/log.h"
+#include "knot/zone/reverse.h"
+
+static const uint8_t *reverse4postfix = (const uint8_t *)"\x07""in-addr""\x04""arpa";
+static const uint8_t *reverse6postfix = (const uint8_t *)"\x03""ip6""\x04""arpa";
+static const size_t reverse4pf_len = 14;
+static const size_t reverse6pf_len = 10;
+
+static const uint8_t hex_chars[] = {
+	'0', '1', '2', '3', '4', '5', '6', '7',
+	'8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+};
+
+static void reverse_owner4(knot_dname_storage_t out, uint8_t *in_addr_raw)
+{
+	uint8_t *pos = out;
+	uint8_t *end = pos + sizeof(knot_dname_storage_t) - 1;
+	for (int i = 3; i >= 0; i--) {
+		pos[0] = snprintf((char *)(pos + 1), end - pos, "%d", (int)in_addr_raw[i]);
+		pos += pos[0] + 1;
+		assert(pos[0] <= 3);
+	}
+	memcpy(pos, reverse4postfix, reverse4pf_len);
+}
+
+static void reverse_owner6(knot_dname_storage_t out, uint8_t *in6_addr_raw)
+{
+	uint8_t *pos = out;
+	for (int i = 15; i >= 0; i--) {
+		uint8_t ip6_byte = in6_addr_raw[i];
+		pos[0] = 1;
+		pos[1] = hex_chars[ip6_byte & 0xF];
+		pos[2] = 1;
+		pos[3] = hex_chars[ip6_byte >> 4];
+		pos += 4;
+	}
+	memcpy(pos, reverse6postfix, reverse6pf_len);
+}
+
+typedef struct {
+	const knot_dname_t *rev_zone;
+	zone_contents_t *rev_conts;
+	zone_update_t *rev_upd;
+	bool upd_rem;
+	bool ipv6;
+} rev_ctx_t;
+
+static int reverse_from_node(zone_node_t *node, void *data)
+{
+	rev_ctx_t *ctx = data;
+
+	knot_rrset_t forw = node_rrset(node, ctx->ipv6 ? KNOT_RRTYPE_AAAA : KNOT_RRTYPE_A);
+	size_t node_owner_len = knot_dname_size(node->owner);
+
+	uint8_t buf[KNOT_RRSET_STATIC_BUFSIZE(KNOT_DNAME_MAXLEN)];
+	knot_dname_storage_t rev_owner;
+
+	int ret = KNOT_EOK;
+
+	knot_rdata_t *rd = forw.rrs.rdata;
+	for (int i = 0; i < forw.rrs.count && ret == KNOT_EOK; i++) {
+		if (ctx->ipv6) {
+			reverse_owner6(rev_owner, rd->data);
+		} else {
+			reverse_owner4(rev_owner, rd->data);
+		}
+
+		if (knot_dname_in_bailiwick(rev_owner, ctx->rev_zone) < 0) {
+			rd = knot_rdataset_next(rd);
+			continue;
+		}
+
+		knot_rrset_t *revrr = knot_rrset_static(buf, sizeof(buf), rev_owner, KNOT_RRTYPE_PTR, forw.ttl,
+		                                        node->owner, node_owner_len, false);
+		assert(revrr != NULL);
+
+		if (ctx->rev_upd != NULL) {
+			if (ctx->upd_rem) {
+				ret = zone_update_remove(ctx->rev_upd, revrr);
+			} else {
+				ret = zone_update_add(ctx->rev_upd, revrr);
+			}
+		} else {
+			zone_node_t *unused = NULL;
+			ret = zone_contents_add_rr(ctx->rev_conts, revrr, &unused);
+		}
+
+		rd = knot_rdataset_next(rd);
+	}
+
+	return ret;
+}
+
+static bool flatten_apex_nocopy(uint16_t type)
+{
+	return type == KNOT_RRTYPE_SOA ||
+	       type == KNOT_RRTYPE_NS ||
+	       type == KNOT_RRTYPE_DNSKEY ||
+	       type == KNOT_RRTYPE_NSEC3PARAM ||
+	       type == KNOT_RRTYPE_CDNSKEY ||
+	       type == KNOT_RRTYPE_CDS;
+}
+
+static int flatten_from_node(zone_node_t *node, void *data)
+{
+	rev_ctx_t *ctx = data;
+
+	bool apex = node_rrtype_exists(node, KNOT_RRTYPE_SOA);
+
+	int ret = KNOT_EOK;
+
+	assert(ctx->rev_upd == NULL); // not implemented with update in mind
+
+	if (apex) {
+		ret = zone_tree_del_subtree(ctx->rev_conts->nodes, node->owner, false);
+	}
+
+	zone_node_t *target_node = NULL;
+	for (int i = 0; i < node->rrset_count && ret == KNOT_EOK; i++) {
+		knot_rrset_t rrset = node_rrset_at(node, i);
+		if (apex && flatten_apex_nocopy(rrset.type)) {
+			continue;
+		}
+
+		ret = zone_contents_add_rr(ctx->rev_conts, &rrset, &target_node);
+	}
+
+	return ret;
+}
+
+int zone_reverse(zone_contents_t *from, zone_contents_t *to_conts,
+                 zone_update_t *to_upd, bool to_upd_rem,
+                 zone_include_method_t method)
+{
+	assert((to_conts != NULL) != (to_upd != NULL));
+
+	const knot_dname_t *to_name;
+	if (to_upd != NULL) {
+		to_name = to_upd->zone->name;
+	} else {
+		to_name = to_conts->apex->owner;
+	}
+
+	rev_ctx_t ctx = {
+		.rev_zone = to_name,
+		.rev_conts = to_conts,
+		.rev_upd = to_upd,
+		.upd_rem = to_upd_rem,
+		.ipv6 = (knot_dname_in_bailiwick(to_name, reverse6postfix) >= 0)
+	};
+
+	switch (method) {
+	case ZONE_INCLUDE_REVERSE:
+		return zone_contents_apply(from, reverse_from_node, &ctx);
+	case ZONE_INCLUDE_FLATTEN:
+		assert(to_upd == NULL && to_conts != NULL); // flattening from changeset is problematic since SOA is no present in changeset's zone_contents
+		return zone_contents_apply(from, flatten_from_node, &ctx);
+	default:
+		assert(0);
+		return KNOT_ERROR;
+	}
+}
+
+int zones_reverse(list_t *zones, zone_contents_t *to_conts, const knot_dname_t **fail_fwd)
+{
+	int ret = KNOT_EOK;
+	zone_include_t *n;
+	WALK_LIST(n, *zones) {
+		zone_t *z = n->include;
+		rcu_read_lock();
+		if (z->contents == NULL) {
+			ret = KNOT_ETRYAGAIN;
+		} else {
+			ret = zone_reverse(z->contents, to_conts, NULL, false, n->method);
+		}
+		rcu_read_unlock();
+		if (ret != KNOT_EOK) {
+			if (fail_fwd != NULL) {
+				*fail_fwd = z->name;
+			}
+			break;
+		}
+	}
+	return ret;
+}
+
+int zones_reverse_log(zone_t *zone, zone_contents_t *to_conts)
+{
+	const knot_dname_t *fail_fwd = NULL;
+	int ret = zones_reverse(&zone->include_from, to_conts, &fail_fwd);
+	if (ret == KNOT_ETRYAGAIN) {
+		knot_dname_txt_storage_t forw_str;
+		(void)knot_dname_to_str(forw_str, fail_fwd, sizeof(forw_str));
+		log_zone_warning(zone->name, "waiting for source forward zone '%s'", forw_str);
+	} else if (ret != KNOT_EOK) {
+		log_zone_error(zone->name, "failed to generate reverse records (%s)", knot_strerror(ret));
+	}
+	return ret;
+}
