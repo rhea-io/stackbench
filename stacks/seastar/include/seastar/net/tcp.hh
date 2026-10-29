@@ -337,6 +337,7 @@ private:
             std::deque<unacked_segment> data;
             std::deque<temporary_buffer<char>> unsent;
             uint32_t unsent_len = 0;
+            bool close_requested = false;
             bool closed = false;
             promise<> _window_opened;
             // Wait for all data are acked
@@ -442,24 +443,10 @@ private:
         }
         std::optional<typename InetTraits::l4packet> get_packet();
         void output() {
-            if (!_poll_active) {
+            if (!in_state(CLOSED) && !_poll_active) {
                 _poll_active = true;
                 // FIXME: future is discarded
-                (void)_tcp.poll_tcb(_foreign_ip, this->shared_from_this()).then_wrapped([this] (auto&& f) {
-                    try {
-                        f.get();
-                    } catch(arp_queue_full_error& ex) {
-                        // retry later
-                        _poll_active = false;
-                        this->start_retransmit_timer();
-                    } catch(arp_timeout_error& ex) {
-                        if (this->in_state(SYN_SENT)) {
-                            _connect_done.set_exception(ex);
-                            this->cleanup();
-                        }
-                        // in other states connection should time out
-                    }
-                });
+                (void)_tcp.poll_tcb(_foreign_ip, this->shared_from_this());
             }
         }
         future<> connect_done() {
@@ -620,6 +607,17 @@ private:
                 _snd._send_available_promise = std::nullopt;
             }
         }
+        template <typename Exception>
+        void fail_connect(Exception&& ex) {
+            if (!syn_needs_on()) {
+                return;
+            }
+            // Keep the native context alive through cleanup and result delivery.
+            auto zis = this->shared_from_this();
+            _packetq.clear();
+            do_reset();
+            _connect_done.set_exception(std::forward<Exception>(ex));
+        }
         void do_time_wait() {
             // FIXME: Implement TIME_WAIT state timer
             _state = TIME_WAIT;
@@ -664,6 +662,7 @@ private:
         bool segment_acceptable(tcp_seq seg_seq, unsigned seg_len);
         void init_from_options(tcp_hdr* th, uint8_t* opt_start, uint8_t* opt_end);
         friend class connection;
+        friend class tcp;
     };
     inet_type& _inet;
     std::unordered_map<connid, lw_shared_ptr<tcb>, connid_hash> _tcbs;
@@ -827,8 +826,25 @@ tcp<InetTraits>::tcp(inet_type& inet)
 
 template <typename InetTraits>
 future<> tcp<InetTraits>::poll_tcb(ipaddr to, lw_shared_ptr<tcb> tcb) {
-    return  _inet.get_l2_dst_address(to).then([this, tcb = std::move(tcb)] (ethernet_address dst) {
-            _poll_tcbs.emplace_back(std::move(tcb), dst);
+    return _inet.get_l2_dst_address(to).then_wrapped([this, tcb = std::move(tcb)] (auto&& f) mutable {
+        // This callback owns the TCB until both resolution and error handling finish.
+        try {
+            auto dst = f.get();
+            if (!tcb->in_state(tcp_state::CLOSED)) {
+                _poll_tcbs.emplace_back(std::move(tcb), dst);
+            }
+        } catch(arp_queue_full_error& ex) {
+            if (!tcb->in_state(tcp_state::CLOSED)) {
+                // retry later
+                tcb->_poll_active = false;
+                tcb->start_retransmit_timer();
+            }
+        } catch(arp_timeout_error& ex) {
+            if (tcb->in_state(tcp_state::SYN_SENT)) {
+                tcb->fail_connect(ex);
+            }
+            // in other states connection should time out
+        }
     });
 }
 
@@ -1181,8 +1197,7 @@ void tcp<InetTraits>::tcb::input_handle_syn_sent_state(tcp_hdr* th, packet p) {
         // reset", drop the segment, enter CLOSED state, delete TCB, and
         // return.  Otherwise (no ACK) drop the segment and return.
         if (acceptable) {
-            _connect_done.set_exception(tcp_refused_error());
-            return do_reset();
+            return fail_connect(tcp_refused_error());
         } else {
             return;
         }
@@ -1269,8 +1284,7 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
             // on the retransmission queue should be removed.  And in the
             // active OPEN case, enter the CLOSED state and delete the TCB,
             // and return.
-            _connect_done.set_exception(tcp_refused_error());
-            return do_reset();
+            return fail_connect(tcp_refused_error());
         }
         if (in_state(ESTABLISHED | FIN_WAIT_1 | FIN_WAIT_2 | CLOSE_WAIT)) {
             // If the RST bit is set then, any outstanding RECEIVEs and SEND
@@ -1831,9 +1845,11 @@ future<> tcp<InetTraits>::tcb::send(std::span<temporary_buffer<char>> data) {
 
 template <typename InetTraits>
 void tcp<InetTraits>::tcb::close() noexcept {
-    if (in_state(CLOSED) || _snd.closed) {
+    if (in_state(CLOSED) || _snd.closed || _snd.close_requested) {
         return;
     }
+    // Repeated close must not replace the pending ACK waiter.
+    _snd.close_requested = true;
     // TODO: We should return a future to upper layer
     (void)wait_for_all_data_acked().then([this, zis = this->shared_from_this()] () mutable {
         _snd.closed = true;
@@ -1964,12 +1980,15 @@ void tcp<InetTraits>::tcb::retransmit() {
     // Retransmit SYN
     if (syn_needs_on()) {
         if (_snd.syn_retransmit++ < _max_nr_retransmit) {
-            output_update_rto();
+            // Resolution may fail inline. Set up the retry before output so
+            // terminal cleanup cancels it, and do not touch the TCB afterwards.
+            _rto = std::min(_rto * 2, _rto_max);
+            start_retransmit_timer();
+            output();
         } else {
-            _connect_done.set_exception(tcp_connect_error());
-            cleanup();
-            return;
+            fail_connect(tcp_connect_error());
         }
+        return;
     }
 
     // Retransmit FIN
@@ -2137,8 +2156,7 @@ void tcp<InetTraits>::connection::close_write() noexcept {
 template <typename InetTraits>
 void tcp<InetTraits>::connection::shutdown_connect() {
     if (_tcb->syn_needs_on()) {
-      _tcb->_connect_done.set_exception(tcp_refused_error());
-      _tcb->cleanup();
+        _tcb->fail_connect(tcp_refused_error());
     } else {
         close_read();
         close_write();
