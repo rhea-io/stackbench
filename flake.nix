@@ -58,6 +58,7 @@
         h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux; };
         spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux; };
         memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync libevent-mux; };
+        knot = import ./benchmarks/knot { inherit pkgs libs evalsync socket-mux; };
         clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux; };
 
       in
@@ -162,6 +163,10 @@
           };
 
           benchmarks = {
+            knot = {
+              inherit (knot) default linux ix mtcp tas caladan seastar vpp iip fstack demikernel gvisor tests;
+              make = knot.makeKnot;
+            };
             clickhouse = {
               default = clickhouse.default;
               stock = clickhouse.stockReference;
@@ -260,7 +265,7 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor socket-mux libevent-mux masstree h2o spdk memcached clickhouse;
+          inherit evalsync libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor socket-mux libevent-mux masstree h2o spdk memcached clickhouse knot;
         };
 
         devShells.default = pkgs.mkShell {

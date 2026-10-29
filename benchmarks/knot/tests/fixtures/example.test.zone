@@ -1,0 +1,9 @@
+$ORIGIN example.test.
+$TTL 300
+@ IN SOA ns.example.test. hostmaster.example.test. ( 2026102801 3600 600 86400 300 )
+@ IN NS ns.example.test.
+ns IN A 192.0.2.53
+www IN A 192.0.2.80
+alias IN CNAME www.example.test.
+text IN TXT "Knot authoritative TCP"
+*.wild IN A 192.0.2.99

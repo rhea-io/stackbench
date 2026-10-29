@@ -125,6 +125,26 @@ def check_source():
         if len(problems) > 20:
             details += f'\n... {len(problems) - 20} more problems'
         raise ValueError(details)
+    patch_root = BENCHMARK / 'patches'
+    series = json.loads((patch_root / 'series.json').read_text())
+    if (series['upstream_version'] != provenance['version']
+            or series['release_sha256'] != provenance['release']['sha256']
+            or series['apply_to_build_copy_only'] is not True):
+        raise ValueError('local patch provenance targets a different release')
+    listed = set()
+    for patch in series['patches']:
+        name = patch['path']
+        if Path(name).name != name or name in listed:
+            raise ValueError('invalid or duplicate patch path')
+        listed.add(name)
+        path = patch_root / name
+        if not stat.S_ISREG(path.lstat().st_mode) or sha256_file(path) != patch['sha256']:
+            raise ValueError(f'local patch checksum mismatch: {name}')
+        for source, checksum in patch['upstream_paths'].items():
+            if source not in retained or retained[source]['sha256'] != checksum:
+                raise ValueError(f'local patch base mismatch: {source}')
+    if listed != {path.name for path in patch_root.glob('*.patch')}:
+        raise ValueError('unlisted local patch')
     print(f"PASS Knot DNS {provenance['version']}: {len(retained)} pristine files, "
           f'{excluded} inventoried exclusions')
     print(f"release SHA-256: {provenance['release']['sha256']}")

@@ -1,0 +1,15 @@
+diff --git a/src/knot/nameserver/process_query.c b/src/knot/nameserver/process_query.c
+--- a/src/knot/nameserver/process_query.c
++++ b/src/knot/nameserver/process_query.c
+@@ -70,6 +70,12 @@ static int process_query_begin(knot_layer_t *ctx, void *params)
+ 	ctx->data = mm_alloc(ctx->mm, sizeof(knotd_qdata_t));
+ 	knotd_qdata_extra_t *extra = mm_alloc(ctx->mm, sizeof(*extra));
+ 
++	if (ctx->data == NULL || extra == NULL) {
++		mm_free(ctx->mm, ctx->data);
++		mm_free(ctx->mm, extra);
++		ctx->data = NULL;
++		return KNOT_STATE_NOOP;
++	}
+ 	/* Initialize persistent data. */
+ 	query_data_init(ctx, params, extra);
