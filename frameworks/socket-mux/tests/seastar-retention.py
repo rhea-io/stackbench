@@ -36,10 +36,12 @@ for adapter, prefix, table, access, fini in (
     join = "drain(h.accept_done);" if prefix == "mux" else "h->accept_task.get();"
     release = "h.listener.reset();" if prefix == "mux" else "h->listener = {};"
     assert native_close.index("abort_accept()") < native_close.index(join) < native_close.index(release)
-    # Closed slots keep native streams, pending results, other futures and owners.
-    for block in (native_close, close, body(source, f"{fini}(void)")):
-        block = block.replace(join, "").replace(release, "")
-        assert not re.search(r"\b(?:delete|drain)\b|\.reset\(|\.get\(|->close\(", block), adapter
+    # libevent-mux deliberately retains closed slots; it is an independent,
+    # unchanged adapter. Keep its original lifetime contract checks intact.
+    if prefix == "lem":
+        for block in (native_close, close, body(source, f"{fini}(void)")):
+            block = block.replace(join, "").replace(release, "")
+            assert not re.search(r"\b(?:delete|drain)\b|\.reset\(|\.get\(|->close\(", block), adapter
     bind = body(source, f"{prefix}_bind(int fd")
     assert ("!p->closing" if prefix == "mux" else "!other->closing") in bind
     assert f"!w{access}{table}" in body(source, f"{fini}(void)")
@@ -47,7 +49,33 @@ for adapter, prefix, table, access, fini in (
     assert "slot() = nullptr" in body(source, f"{fini}(void)")
     allocate = body(source, "allocate(bool epoll)" if prefix == "mux" else "attach(std::unique_ptr<handle> h)")
     assert ".size() >= 65536" in allocate and "EMFILE" in allocate
-    assert ".push_back(std::move(h))" in allocate  # Never reuse a retained fd.
+    assert ".push_back(std::move(h))" in allocate
+    if prefix == "mux":
+        assert "w.free_slots.back()" in allocate and "w.free_slots.pop_back()" in allocate
+        assert "w.slots[fd] = std::move(h)" in allocate
+        assert "w.free_slots.reserve" in allocate
+        assert close.index("erase(fd)") < close.index("std::move(w.slots[fd])")
+        assert "w.free_slots.push_back(fd)" in close and "retire(std::move(closed))" in close
+        assert close.index("close_handle(*closed)") < close.index("retire(std::move(closed))")
+        retirement = body(source, "retire(std::unique_ptr<handle> h)")
+        assert "h->worker = nullptr" in retirement and "h = std::move(h)" in retirement
+        assert retirement.index("pending->reset()") < retirement.index("done.available()")
+        assert "then_wrapped" in retirement and "retire(std::move(h))" in retirement
+        for operation in ("accept", "read", "write", "connect"):
+            assert f"&h->{operation}_done" in retirement
+        assert "try { f.get(); } catch (...) {}" in retirement
+        assert "try { done.get(); } catch (...) {}" in retirement
+        assert not re.search(r"quarantined|dial_succeeded|h\.release\(\)", source)
+        connect = body(source, "mux_connect(int fd")
+        assert connect.index("auto c = f.get()") < connect.index("connected(h, std::move(c))")
+        assert not re.search(r"\b(?:drain|delete)\b|\.get\(", close)
+        teardown = body(source, f"{fini}(void)")
+        assert teardown.index("owner_slot() = nullptr") < teardown.index("delete p")
+        assert not re.search(r"\bdrain\b|\.get\(", teardown)
+        assert "if (h.worker) h.worker->changed.signal();" in source
+        assert "h.worker.changed" not in source and "shared_ptr" not in source
+    else:
+        assert "free_slots" not in allocate  # Never reuse a retained libevent fd.
     options = body(source, f"{prefix}_setsockopt(int fd")
     assert re.search(r"if \(v.l_onoff\) (?:return fail|reject)\(EOPNOTSUPP\)", options)
     assert "accepted.emplace" in body(source, "accept_start(")  # Late accepts remain owned.
@@ -56,8 +84,11 @@ for adapter, prefix, table, access, fini in (
             assert "!h.write_shutdown" in block and "!h.read_shutdown" in block
             assert block.index("h.write_shutdown = true") < block.index("shutdown_output()")
         assert "h.dial->shutdown()" not in source
+        assert "drain(" not in body(source, "mux_shutdown(int fd")
+        assert "if (!h.read_shutdown && !h.closing)" in body(source, "receive_start(handle& h)")
         assert "if (h.closing) h.connection.emplace(std::move(c));" in source
-    print(f"{adapter}: closed-fd rejection, single close, bounded retention, late results, linger: PASS")
+    behavior = "slot reuse and asynchronous retirement" if prefix == "mux" else "bounded retention"
+    print(f"{adapter}: closed-fd rejection, single close, {behavior}, late results, linger: PASS")
 
 native = ROOT / "stacks/seastar"
 for path in ("include/seastar/net/api.hh", "include/seastar/net/stack.hh", "src/net/stack.cc"):

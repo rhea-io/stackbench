@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Compile actual bounded Seastar function bodies against deterministic C++ stubs.
+"""Compile actual Seastar adapter/native code against deterministic C++ doubles.
 
-No native runtime/link required. Stubs model deferred accept/ARP completion, not
-Seastar scheduling or TCP traffic; seastar-retention.py covers retained objects.
+Deferred completions exercise native borrows, slot reuse and worker teardown;
+these tests do not establish native scheduling or real TCP/hardware behavior.
 """
 from pathlib import Path
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 
@@ -330,16 +331,61 @@ def main():
                              ("WAIT_INPUT", "future<> tcp<InetTraits>::tcb::wait_input_shutdown()"),
                              ("SEND", "void tcp<InetTraits>::send_packet_without_tcb")):
         native = native.replace(token, body(TCP, signature))
+    tests = Path(__file__).resolve().parent
+    source = (ROOT / "frameworks/socket-mux/src/seastar.cc").read_text()
+    # Compile the complete adapter, including its real handle/owner definitions.
+    # Only native/executor includes are supplied by the deferred API fixture.
+    source = re.sub(r"^#include <(?:seastar/[^>]+|stack_exec(?:_seastar)?\.h)>\n", "", source, flags=re.M)
+    native_connect = (tests / "seastar-connect-native.hh").read_text()
+    signatures = {
+        "NATIVE_STATE": "enum class tcp_state",
+        "NATIVE_IN_STATE": "bool in_state(",
+        "NATIVE_START_TIMER": "void start_retransmit_timer()",
+        "NATIVE_START_TIMER_AT": "void start_retransmit_timer(clock_type::time_point now)",
+        "NATIVE_REMOVE": "void remove_from_tcbs()",
+        "NATIVE_RESET": "void do_reset()",
+        "NATIVE_FAIL": "void fail_connect(",
+        "NATIVE_POLL": "future<> tcp<InetTraits>::poll_tcb(",
+        "NATIVE_SHUTDOWN": "void tcp<InetTraits>::connection::shutdown_connect()",
+        "NATIVE_ESTABLISHED": "void do_established()",
+        "NATIVE_SYN_RECEIVED": "void do_syn_received()",
+        "NATIVE_SYN_INPUT": "void tcp<InetTraits>::tcb::input_handle_syn_sent_state(",
+        "NATIVE_SYN_NEEDS": "bool syn_needs_on()",
+        "NATIVE_FIN_NEEDS": "bool fin_needs_on()",
+        "NATIVE_ACK_NEEDS": "bool ack_needs_on()",
+        "NATIVE_OUTPUT_ONE": "void tcp<InetTraits>::tcb::output_one(",
+        "NATIVE_OUTPUT": "void output()",
+        "NATIVE_CLEANUP": "void tcp<InetTraits>::tcb::cleanup()",
+        "NATIVE_RETRANSMIT": "void tcp<InetTraits>::tcb::retransmit()",
+        "NATIVE_ABORT_READER": "tcp<InetTraits>::tcb::abort_reader()",
+        "NATIVE_WAIT_ACK": "future<> tcp<InetTraits>::tcb::wait_for_all_data_acked()",
+        "NATIVE_CLOSE": "void tcp<InetTraits>::tcb::close()",
+        "NATIVE_DESTRUCTOR": "tcp<InetTraits>::connection::~connection()",
+        "NATIVE_CLOSE_READ": "void tcp<InetTraits>::connection::close_read()",
+        "NATIVE_CLOSE_WRITE": "void tcp<InetTraits>::connection::close_write()",
+    }
+    replacements = {token: body(TCP, signature) for token, signature in signatures.items()}
+    native_connect = re.sub(r"\b(?:" + "|".join(replacements) + r")\b",
+                            lambda match: replacements[match.group()], native_connect)
+    lifecycle = ((tests / "seastar-deferred.hh").read_text() + native_connect + source
+                 + (tests / "seastar-lifecycle.cc").read_text())
+    cases = [(a, adapter_test(a)) for a in ("socket-mux", "libevent-mux")]
+    cases += [("native", COMMON + native), ("socket-mux-lifecycle", lifecycle)]
     with tempfile.TemporaryDirectory(prefix="seastar-correctness-") as temp:
-        for name, code in [(a, adapter_test(a)) for a in ("socket-mux", "libevent-mux")] + [("native", COMMON + native)]:
+        for name, code in cases:
             path = Path(temp) / f"{name}.cc"
             path.write_text(code)
             binary = path.with_suffix("")
-            subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-Wall", "-Wextra",
+            print(f"{name}: compiling extracted source", flush=True)
+            subprocess.run(shlex.split(os.environ.get("CXX", "c++")) + ["-std=c++20", "-Wall", "-Wextra",
                             "-Wno-unused-parameter", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                            "-DUSE_SEASTAR", "-DSEASTAR_ASSERT=assert", "-I", str(tests.parent / "src/include"),
                             "-g", str(path), "-o", str(binary)], check=True)
+            print(f"{name}: running ASan/UBSan checks", flush=True)
             subprocess.run([str(binary)], check=True)
             print(f"{name}: extracted-code behavioral tests PASS")
+            if name == "socket-mux-lifecycle":
+                print("Adapter/native: completed success and failure reclaimed; late native callbacks own TCBs")
 
 
 if __name__ == "__main__":

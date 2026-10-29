@@ -24,7 +24,8 @@ namespace ss = seastar;
 namespace {
 struct owner;
 struct handle {
-    owner& worker;
+    // Cleared before retirement; closed callbacks never access worker storage.
+    owner* worker;
     bool epoll = false, bound = false, reuseport = false;
     bool connecting = false, reading = false, accepting = false, writing = false;
     bool eof = false, read_shutdown = false, write_shutdown = false, closing = false;
@@ -39,11 +40,12 @@ struct handle {
     std::optional<ss::accept_result> accepted;
     std::optional<ss::future<>> connect_done, read_done, accept_done, write_done;
     std::map<int, epoll_event> registrations;
-    explicit handle(owner& w) : worker(w) {}
+    explicit handle(owner& w) : worker(&w) {}
 };
 struct owner {
     ss::condition_variable changed;
     std::vector<std::unique_ptr<handle>> slots;
+    std::vector<int> free_slots;
 };
 static const char owner_key = 0;
 static bool native_configured = false;
@@ -89,11 +91,18 @@ handle& connection(int fd) {
 }
 int allocate(bool epoll) {
     auto& w = current();
-    // ponytail: retain closed slots until process exit; bounded workloads only.
-    // Reclamation needs a separate native lifetime contract before slot reuse.
-    if (w.slots.size() >= 65536) reject(EMFILE);
     auto h = std::make_unique<handle>(w);
     h->epoll = epoll;
+    if (!w.free_slots.empty()) {
+        int fd = w.free_slots.back();
+        w.free_slots.pop_back();
+        w.slots[fd] = std::move(h);
+        return fd;
+    }
+    if (w.slots.size() >= 65536) reject(EMFILE);
+    // Reserve before publishing a new descriptor so close never needs to allocate.
+    if (w.free_slots.capacity() < w.slots.size() + 1)
+        w.free_slots.reserve(std::max(w.slots.size() + 1, w.free_slots.capacity() * 2));
     w.slots.push_back(std::move(h));
     return int(w.slots.size() - 1);
 }
@@ -106,10 +115,13 @@ void receive_start(handle& h) {
     h.read_done = h.source->get().then_wrapped([&h](ss::future<ss::temporary_buffer<char>> f) {
         h.reading = false;
         try {
-            h.received = f.get();
-            h.eof = !h.received.size();
+            auto received = f.get();
+            if (!h.read_shutdown && !h.closing) {
+                h.received = std::move(received);
+                h.eof = !h.received.size();
+            }
         } catch (...) { if (!h.read_shutdown && !h.closing) failed(h, exception_error()); }
-        h.worker.changed.signal();
+        if (h.worker) h.worker->changed.signal();
     });
 }
 void connected(handle& h, ss::connected_socket c) {
@@ -128,11 +140,41 @@ void accept_start(handle& h) {
         h.accepting = false;
         try { h.accepted.emplace(f.get()); }
         catch (...) { if (!h.closing) failed(h, exception_error()); }
-        h.worker.changed.signal();
+        if (h.worker) h.worker->changed.signal();
     });
 }
 void drain(std::optional<ss::future<>>& f) {
-    if (f) { f->get(); f.reset(); }
+    if (f) {
+        auto done = std::move(*f);
+        f.reset();
+        done.get();
+    }
+}
+void retire(std::unique_ptr<handle> h) noexcept {
+    // Each continuation owns this closed handle until all earlier borrowers
+    // (including native source::get and sink put-debug cleanup) have returned.
+    // Moving the future out first also permits inline-ready continuations.
+    // An incomplete native future retains only its own handle, independently
+    // of the reusable descriptor and the worker owner's lifetime.
+    h->worker = nullptr;
+    for (auto pending : {&h->accept_done, &h->read_done, &h->write_done, &h->connect_done}) {
+        if (!*pending) continue;
+        auto done = std::move(**pending);
+        pending->reset();
+        if (done.available()) {
+            try { done.get(); } catch (...) {}
+        } else {
+            (void)std::move(done).then_wrapped([h = std::move(h)](ss::future<> f) mutable noexcept {
+                try { f.get(); } catch (...) {}
+                retire(std::move(h));
+            });
+            return;
+        }
+    }
+    // All adapter borrowers have returned. Native fail_connect enters CLOSED
+    // before delivering failure, and pending native address callbacks own their
+    // TCB separately. Both successful and failed wrappers can now be destroyed;
+    // native TCP's idempotent output close also permits destruction before ACKs.
 }
 int close_handle(handle& h) {
     h.closing = true;
@@ -152,14 +194,12 @@ int close_handle(handle& h) {
             finish([&h] { h.connection->shutdown_input(); });
         }
         if (!h.write_shutdown) {
-            // Upstream close can replace the ACK promise on a second call.
             h.write_shutdown = true;
             finish([&h] { h.connection->shutdown_output(); });
         }
     }
-    // No peer-dependent joins, dial cancellation, or stream destruction: callbacks and
-    // accepted TX may still borrow these objects. Pending accept/connect results
-    // stay in this closed slot too. The process must end before reactor teardown.
+    // Never join peer-dependent reads, puts or connects. Retirement keeps their
+    // borrowed objects alive until each native operation delivers its result.
     return error;
 }
 ss::socket_address address_in(const sockaddr* addr, socklen_t len) {
@@ -217,7 +257,7 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
                 int error = exception_error();
                 if (!h.closing && !(h.write_shutdown && error == ESHUTDOWN)) failed(h, error);
             }
-            h.worker.changed.signal();
+            if (h.worker) h.worker->changed.signal();
         });
         if (h.error) reject(h.error);
         return total;
@@ -296,9 +336,11 @@ int mux_seastar_worker_fini(void) try {
         if (!w.slots[fd] || w.slots[fd]->closing) continue;
         if (mux_close(int(fd)) && !error) error = mux_errno();
     }
-    // Callbacks capture handle::worker, not executor worker-local storage.
-    // Detach that storage but retain the owner and its slots until process exit.
+    // mux_close transfers every pending handle to a native future continuation
+    // and clears its worker pointer. None can access this owner or worker-local
+    // storage after fini, even if a peer never releases a send-capacity waiter.
     owner_slot() = nullptr;
+    delete p;
     return error ? fail(error) : 0;
 } API_CATCH
 int mux_fini(void) { return 0; }
@@ -326,7 +368,10 @@ int mux_close(int fd) try {
     auto& w = current();
     for (auto& e : w.slots) if (e && e->epoll) e->registrations.erase(fd);
     h.registrations.clear();
-    int error = close_handle(h);
+    auto closed = std::move(w.slots[fd]);
+    w.free_slots.push_back(fd);
+    int error = close_handle(*closed);
+    retire(std::move(closed));
     return error ? fail(error) : 0;
 } API_CATCH
 int mux_bind(int fd, const sockaddr* addr, socklen_t len) try {
@@ -376,7 +421,7 @@ int mux_connect(int fd, const sockaddr* addr, socklen_t len) try {
             if (h.closing) h.connection.emplace(std::move(c));
             else connected(h, std::move(c));
         } catch (...) { if (!h.closing) failed(h, exception_error()); }
-        h.worker.changed.signal();
+        if (h.worker) h.worker->changed.signal();
     });
     if (h.error) reject(h.error);
     return h.connecting ? fail(EINPROGRESS) : 0;
@@ -416,10 +461,9 @@ int mux_shutdown(int fd, int how) try {
     if (how != SHUT_WR && !h.read_shutdown) {
         h.read_shutdown = true;
         h.connection->shutdown_input();
-        drain(h.read_done);
         h.received = {};
     }
-    h.worker.changed.signal();
+    if (h.worker) h.worker->changed.signal();
     return 0;
 } API_CATCH
 int mux_getsockname(int fd, sockaddr* addr, socklen_t* len) try {
