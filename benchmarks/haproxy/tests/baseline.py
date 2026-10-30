@@ -23,8 +23,8 @@ active_signal_guard = None
 
 def check_cancellation():
     guard = active_signal_guard
-    # Let an existing exception finish unwinding through worker cleanup; the
-    # proxy guard will replay later signals after the child has been reaped.
+    # Let an existing exception finish unwinding; the fixture guard replays
+    # later signals after all registered resources have been cleaned up.
     if (guard is not None and not guard.protected and guard.pending and
             threading.current_thread() is threading.main_thread() and sys.exc_info()[0] is None):
         guard.deliver_pending()
@@ -35,12 +35,32 @@ def require(condition, message):
         raise AssertionError(message)
 
 
+class CaseDeadline:
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self.startup_deadline = time.monotonic() + 20
+        self.started = None
+
+    def start(self):
+        if self.started is None:
+            self.started = time.monotonic()
+
+    def expires(self):
+        return self.startup_deadline if self.started is None else self.started + self.seconds
+
+
 def remaining(deadline):
     check_cancellation()
+    if isinstance(deadline, CaseDeadline):
+        deadline = deadline.expires()
     left = deadline - time.monotonic()
     if left <= 0:
         raise TimeoutError("case deadline expired")
     return left
+
+
+def limited_deadline(deadline, seconds):
+    return time.monotonic() + min(remaining(deadline), seconds)
 
 
 def ready(sock, deadline, write=False):
@@ -118,7 +138,7 @@ def wait_event(event, deadline, name, stop=None):
 
 
 class Task:
-    def __init__(self, name, function):
+    def __init__(self, name, function, start=True):
         self.name = name
         self.error = None
 
@@ -131,6 +151,10 @@ class Task:
                 self.error = exc
 
         self.thread = threading.Thread(target=run, name=name, daemon=True)
+        if start:
+            self.start()
+
+    def start(self):
         # The new thread must inherit the blocked mask before it can execute
         # any Python code, including the first pthread_sigmask call in run().
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, CANCELLATION_SIGNALS)
@@ -147,32 +171,96 @@ class Task:
             raise RuntimeError(f"{self.name} failed: {self.error}") from self.error
 
 
+def join_writer(task, deadline, sock):
+    error = sys.exc_info()[1]
+    if error is not None:
+        close_socket(sock)
+    try:
+        task.join(deadline)
+    except BaseException as join_error:
+        # Cancellation can arrive in join itself, before its caller has had
+        # a chance to close the socket. Unblock and account for the writer.
+        close_socket(sock)
+        try:
+            task.join(time.monotonic() + 5)
+        except BaseException as cleanup_error:
+            if task.thread.is_alive():
+                raise
+            if error is not None:
+                print(f"{task.name} cleanup: {cleanup_error}", flush=True)
+        if error is None:
+            raise
+        if task.thread.is_alive():
+            raise join_error
+
+
+class SocketGroup:
+    def __init__(self, stop=None):
+        self.lock = threading.Lock()
+        self.stop = stop
+        self.stopped = False
+        self.connections = []
+
+    def add(self, conn):
+        with self.lock:
+            if not self.stopped:
+                self.connections.append(conn)
+                return True
+        conn.close()
+        return False
+
+    def close(self):
+        with self.lock:
+            self.stopped = True
+            if self.stop is not None:
+                self.stop.set()
+            for conn in self.connections:
+                close_socket(conn)
+
+
+def close_socket(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    sock.close()
+
+
 class Origin:
     def __init__(self, handler, deadline, listener=None, receive_buffer=None):
         self.deadline = deadline
-        self.listener = listener or socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        if receive_buffer is not None:
-            self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
-        if listener is None:
-            self.listener.bind((HOST, 0))
-            self.listener.listen(32)
-        self.listener.setblocking(False)
-        self.port = self.listener.getsockname()[1]
-        self.connections = []
+        self.listener = listener
+        self.task = None
         self.stop = threading.Event()
+        self.sockets = SocketGroup(self.stop)
+        self.connections = self.sockets.connections
+        self.guard, self.guard_owner = acquire_guard()
+        self.guard.protected = True
+        try:
+            if self.listener is None:
+                self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if receive_buffer is not None:
+                self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
+            if listener is None:
+                self.listener.bind((HOST, 0))
+                self.listener.listen(32)
+            self.listener.setblocking(False)
+            self.port = self.listener.getsockname()[1]
 
-        def run():
-            try:
-                handler(self)
-            except BaseException:
-                for conn in self.connections:
-                    try:
-                        conn.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-                raise
+            def run():
+                try:
+                    handler(self)
+                except BaseException:
+                    self.sockets.close()
+                    raise
 
-        self.task = Task("upstream", run)
+            # Publish the handle before Thread.start can dispatch cancellation.
+            self.task = Task("upstream", run, start=False)
+            self.task.start()
+            self.guard.finish_startup()
+        except BaseException as exc:
+            self.__exit__(type(exc), exc, exc.__traceback__)
+            raise
 
     def accept(self):
         while True:
@@ -182,28 +270,33 @@ class Origin:
                 break
             except BlockingIOError:
                 continue
-        conn.setblocking(False)
-        self.connections.append(conn)
+        try:
+            conn.setblocking(False)
+            if not self.sockets.add(conn):
+                raise OSError(errno.EBADF, "upstream is stopping")
+        except BaseException:
+            conn.close()
+            raise
         return conn
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc, traceback):
-        self.stop.set()
-        for conn in self.connections:
-            try:
-                conn.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            conn.close()
-        self.listener.close()
+        mask = self.guard.begin_cleanup()
         try:
-            self.task.join(time.monotonic() + 5)
-        except BaseException as error:
-            if exc_type is None or self.task.thread.is_alive():
-                raise
-            print(f"upstream cleanup: {error}", flush=True)
+            self.sockets.close()
+            if self.listener is not None:
+                self.listener.close()
+            if self.task is not None and self.task.thread.ident is not None:
+                try:
+                    self.task.join(time.monotonic() + 5)
+                except BaseException as error:
+                    if exc_type is None or self.task.thread.is_alive():
+                        raise
+                    print(f"upstream cleanup: {error}", flush=True)
+        finally:
+            self.guard.end_cleanup(mask, self.guard_owner, exc)
         return False
 
 
@@ -222,13 +315,56 @@ def signal_group(pid, sig):
         pass
 
 
+class ManagedProcess:
+    def __init__(self):
+        self.proc = None
+        self.closed = False
+
+    def start(self, popen, *args, **kwargs):
+        self.proc = popen(*args, **kwargs)
+        return self.proc
+
+    def close(self):
+        proc = self.proc
+        if proc is None or self.closed:
+            return
+        try:
+            signal_group(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                signal_group(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=3)
+            deadline = time.monotonic() + 3
+            while group_exists(proc.pid) and time.monotonic() < deadline:
+                signal_group(proc.pid, signal.SIGKILL)
+                time.sleep(0.02)
+            require(not group_exists(proc.pid), "competitor process group survived cleanup")
+            self.closed = True
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except BrokenPipeError:
+                        pass
+
+
+class DeferredCancellation(InterruptedError):
+    pass
+
+
 class DeferredSignals:
-    def __init__(self, proxy):
-        self.proxy = proxy
+    def __init__(self):
         self.handlers = {}
         self.pending = []
         self.previous_guard = None
         self.protected = True
+        self.processes = []
+        self.interruption = None
+
+    def register_process(self, process):
+        self.processes.append(process)
 
     def record(self, signum, frame):
         # Python can dispatch a handler already queued by another thread even
@@ -241,11 +377,15 @@ class DeferredSignals:
             signum, frame = self.pending.pop(0)
             handler = self.handlers[signum]
             if handler == signal.SIG_DFL:
-                # Preserve the default action after cleaning up the child.
+                # Unwind the fixtures before performing the default action.
                 self.pending.insert(0, (signum, frame))
-                self.proxy.__exit__(InterruptedError, None, None)
-                raise InterruptedError("HAProxy was cancelled")
-            handler(signum, frame)
+                raise DeferredCancellation("fixture was cancelled")
+            try:
+                handler(signum, frame)
+            except BaseException as error:
+                if self.interruption is None:
+                    self.interruption = error
+                raise
 
     def __enter__(self):
         global active_signal_guard
@@ -269,9 +409,27 @@ class DeferredSignals:
 
     def finish_startup(self):
         if self.pending:
-            self.proxy.__exit__(InterruptedError, None, None)
-            raise InterruptedError("HAProxy startup was cancelled")
+            raise DeferredCancellation("fixture startup was cancelled")
         self.protected = False
+
+    def begin_cleanup(self):
+        self.protected = True
+        return signal.pthread_sigmask(signal.SIG_BLOCK, CANCELLATION_SIGNALS)
+
+    def end_cleanup(self, mask, owner, exc):
+        if not owner:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            return
+        existing = exc if (exc is self.interruption or
+                           isinstance(exc, (KeyboardInterrupt, InterruptedError)) and
+                           not isinstance(exc, DeferredCancellation)) else None
+        try:
+            for process in reversed(self.processes):
+                process.close()
+        finally:
+            interruption = self.restore(mask, existing)
+        if interruption is not None and interruption is not existing:
+            raise interruption.with_traceback(interruption.__traceback__)
 
     def restore(self, mask, interruption):
         global active_signal_guard
@@ -282,6 +440,7 @@ class DeferredSignals:
                 if signal.sigtimedwait({signum}, 0) is not None:
                     self.pending.append((signum, sys._getframe()))
 
+        release_interruption = None
         try:
             drain()
             for sig, handler in self.handlers.items():
@@ -290,7 +449,10 @@ class DeferredSignals:
             drain()
         finally:
             active_signal_guard = self.previous_guard
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            except BaseException as error:
+                release_interruption = error
 
         for signum, frame in self.pending:
             handler = self.handlers[signum]
@@ -302,29 +464,53 @@ class DeferredSignals:
                 except BaseException as error:
                     if interruption is None:
                         interruption = error
-        return interruption
+        return interruption if interruption is not None else release_interruption
+
+
+def acquire_guard():
+    if active_signal_guard is not None:
+        return active_signal_guard, False
+    guard = DeferredSignals()
+    guard.__enter__()
+    return guard, True
+
+
+class FixtureScope:
+    def __enter__(self):
+        self.guard, self.owner = acquire_guard()
+        self.guard.protected = True
+        return self.guard
+
+    def __exit__(self, exc_type, exc, traceback):
+        mask = self.guard.begin_cleanup()
+        self.guard.end_cleanup(mask, self.owner, exc)
+        return False
 
 
 class Proxy:
-    def __init__(self, binary, threads, upstream_port, mode="tcp", server_timeout="30s", small_buffers=False):
+    readiness_timeout = 12
+
+    def __init__(self, binary, threads, upstream_port, mode="tcp", server_timeout="30s", small_buffers=False,
+                 clock=None):
         self.binary = binary
         self.threads = threads
         self.upstream_port = upstream_port
         self.mode = mode
         self.server_timeout = server_timeout
         self.small_buffers = small_buffers
+        self.clock = clock
         self.proc = None
         self.listener = None
+        self.readiness_listener = None
         self.directory = None
         self.log = None
         self.closed = False
         self.guard = None
+        self.guard_owner = False
 
     def __enter__(self):
-        # Install the cleanup guard before creating the child, and leave it in
-        # place until the child and its process group have been reaped.
-        self.guard = DeferredSignals(self)
-        self.guard.__enter__()
+        self.guard, self.guard_owner = acquire_guard()
+        self.guard.protected = True
         try:
             self.directory = tempfile.TemporaryDirectory(prefix="haproxy-linux-baseline-")
             self.log = tempfile.TemporaryFile()
@@ -335,6 +521,10 @@ class Proxy:
             self.listener.listen(128)
             self.port = self.listener.getsockname()[1]
             require(self.port != self.upstream_port, "frontend and upstream ports coincide")
+            self.readiness_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.readiness_listener.bind((HOST, 0))
+            self.readiness_listener.listen(8)
+            self.readiness_port = self.readiness_listener.getsockname()[1]
             config = Path(self.directory.name) / "haproxy.cfg"
             buffers = "".join(f"    tune.{kind}.{side} 65536\n"
                               for kind in ("rcvbuf", "sndbuf") for side in ("client", "server"))
@@ -350,23 +540,50 @@ class Proxy:
 frontend incoming
     bind fd@{self.listener.fileno()}
     default_backend upstream
+frontend readiness
+    mode http
+    bind fd@{self.readiness_listener.fileno()}
+    http-request return status 200 content-type text/plain string stackbench-ready
 backend upstream
     server origin {HOST}:{self.upstream_port}
 """)
             # Defer cancellation until Popen has returned the child handle.
             self.proc = subprocess.Popen([self.binary, "-db", "-f", str(config)],
                                          stdout=self.log, stderr=subprocess.STDOUT,
-                                         pass_fds=(self.listener.fileno(),),
+                                         pass_fds=(self.listener.fileno(), self.readiness_listener.fileno()),
                                          start_new_session=True)
+            self.await_ready()
             self.guard.finish_startup()
+            if self.clock is not None:
+                self.clock.start()
             return self
         except BaseException as exc:
             if not self.closed:
                 self.__exit__(type(exc), exc, exc.__traceback__)
             raise
 
+    def await_ready(self):
+        deadline = time.monotonic() + self.readiness_timeout
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(1)
+            probe.connect((HOST, self.readiness_port))
+            probe.sendall(b"GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            probe.setblocking(False)
+            response = bytearray()
+            while b"\r\n\r\nstackbench-ready" not in response:
+                if self.guard.pending:
+                    raise DeferredCancellation("HAProxy startup was cancelled")
+                require(self.proc.poll() is None, "HAProxy exited before readiness")
+                readable, _, _ = select.select([probe], [], [], min(0.1, remaining(deadline)))
+                if readable:
+                    data = probe.recv(4096)
+                    require(data, "HAProxy closed the readiness connection without a response")
+                    response.extend(data)
+                    require(len(response) <= 8192, "HAProxy readiness response was too large")
+            require(response.startswith(b"HTTP/1.1 200 "), "unexpected HAProxy readiness response")
+
     def connect(self, deadline, receive_buffer=None):
-        startup = min(deadline, time.monotonic() + 8)
+        startup = limited_deadline(deadline, 8)
         while True:
             require(self.proc.poll() is None, "HAProxy exited before accepting a connection")
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -377,28 +594,21 @@ backend upstream
                 sock.connect((HOST, self.port))
                 sock.setblocking(False)
                 return sock
-            except OSError as exc:
+            except BaseException as exc:
                 sock.close()
+                if not isinstance(exc, OSError):
+                    raise
                 if not isinstance(exc, TimeoutError) and exc.errno not in (errno.ECONNREFUSED, errno.EINTR):
                     raise
                 remaining(startup)
                 time.sleep(min(0.02, remaining(startup)))
 
     def __exit__(self, exc_type, exc, traceback):
-        # The installed guard also defers handlers already queued by Python.
-        # Fetch the old mask and block cancellation in one operation, without
-        # an unprotected transition between querying and blocking it.
-        existing_interruption = exc if isinstance(exc, (KeyboardInterrupt, InterruptedError)) else None
-        interruption = existing_interruption
-        self.guard.protected = True
-        mask = signal.pthread_sigmask(signal.SIG_BLOCK, CANCELLATION_SIGNALS)
+        mask = self.guard.begin_cleanup()
         try:
-            result = self._exit(exc_type, exc, traceback)
+            return self._exit(exc_type, exc, traceback)
         finally:
-            interruption = self.guard.restore(mask, interruption)
-        if interruption is not None and interruption is not existing_interruption:
-            raise interruption.with_traceback(interruption.__traceback__)
-        return result
+            self.guard.end_cleanup(mask, self.guard_owner, exc)
 
     def _exit(self, exc_type, exc, traceback):
         failure = None
@@ -433,6 +643,8 @@ backend upstream
             try:
                 if self.listener is not None:
                     self.listener.close()
+                if self.readiness_listener is not None:
+                    self.readiness_listener.close()
             finally:
                 try:
                     if self.log is not None:
@@ -447,7 +659,7 @@ backend upstream
 
 
 def tcp_bidirectional(binary, threads):
-    deadline = time.monotonic() + 35
+    deadline = CaseDeadline(35)
     request = payload(17, 3 * 1024 * 1024 + 123)
     response = payload(91, 2 * 1024 * 1024 + 57)
     fragments = (1, 13, 257, 4093, 8191)
@@ -463,9 +675,9 @@ def tcp_bidirectional(binary, threads):
         try:
             require(receive_eof(conn, len(request), deadline) == request, "upstream request bytes differ")
         finally:
-            task.join(deadline)
+            join_writer(task, deadline, conn)
 
-    with Origin(upstream, deadline) as origin, Proxy(binary, threads, origin.port) as proxy:
+    with Origin(upstream, deadline) as origin, Proxy(binary, threads, origin.port, clock=deadline) as proxy:
         with proxy.connect(deadline) as client:
             def writer():
                 send_bytes(client, request, deadline, fragments)
@@ -475,14 +687,15 @@ def tcp_bidirectional(binary, threads):
             try:
                 require(receive_eof(client, len(response), deadline) == response, "client response bytes differ")
             finally:
-                task.join(deadline)
+                join_writer(task, deadline, client)
         origin.task.join(deadline)
 
 
 def concurrent_clients(binary, threads):
-    deadline = time.monotonic() + 20
+    deadline = CaseDeadline(20)
     count = 8
     start = threading.Barrier(count)
+    clients = SocketGroup()
 
     def upstream(origin):
         # No response is sent until all clients have established upstream sessions.
@@ -495,24 +708,43 @@ def concurrent_clients(binary, threads):
             send_bytes(conn, b"reply:" + request, deadline)
         require(seen == {f"{i:08d}".encode() for i in range(count)}, "concurrent requests differ")
 
-    with Origin(upstream, deadline) as origin, Proxy(binary, threads, origin.port) as proxy:
+    with Origin(upstream, deadline) as origin, Proxy(binary, threads, origin.port, clock=deadline) as proxy:
         def client_case(index):
             start.wait(timeout=remaining(deadline))
             with proxy.connect(deadline) as client:
+                if not clients.add(client):
+                    raise OSError(errno.EBADF, "clients are stopping")
                 request = f"{index:08d}".encode()
                 send_bytes(client, request, deadline)
                 require(receive_exact(client, 14, deadline) == b"reply:" + request,
                         f"client {index} received wrong reply")
 
-        tasks = [Task(f"client {i}", lambda i=i: client_case(i)) for i in range(count)]
+        tasks = []
         try:
+            for i in range(count):
+                task = Task(f"client {i}", lambda i=i: client_case(i), start=False)
+                tasks.append(task)
+                task.start()
             for task in tasks:
                 task.join(deadline)
             origin.task.join(deadline)
         finally:
-            # All operations have the same absolute deadline, including failed cases.
-            for task in tasks:
-                task.thread.join(max(0, deadline - time.monotonic()))
+            error = sys.exc_info()[1]
+            mask = origin.guard.begin_cleanup()
+            try:
+                if error is not None:
+                    start.abort()
+                    clients.close()
+                # The traffic deadline may already have expired; teardown gets
+                # its own bounded budget and accounts for every started worker.
+                cleanup_deadline = time.monotonic() + 5
+                for task in tasks:
+                    if task.thread.ident is not None:
+                        task.thread.join(max(0, cleanup_deadline - time.monotonic()))
+                survivors = [task.name for task in tasks if task.thread.is_alive()]
+                require(not survivors, f"client workers survived cleanup: {survivors}")
+            finally:
+                origin.guard.end_cleanup(mask, False, error)
 
 
 def send_until_blocked(sock, data, deadline):
@@ -538,7 +770,7 @@ def send_until_blocked(sock, data, deadline):
 
 
 def backpressure(binary, threads):
-    deadline = time.monotonic() + 40
+    deadline = CaseDeadline(40)
     request = payload(43, 8 * 1024 * 1024 + 11)
     response = b"drained after backpressure\x00\xff"
     connected = threading.Event()
@@ -556,7 +788,7 @@ def backpressure(binary, threads):
         conn.shutdown(socket.SHUT_WR)
 
     with Origin(upstream, deadline, receive_buffer=65536) as origin, \
-            Proxy(binary, threads, origin.port, small_buffers=True) as proxy:
+            Proxy(binary, threads, origin.port, small_buffers=True, clock=deadline) as proxy:
         with proxy.connect(deadline) as client:
             client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
             wait_event(connected, deadline, "upstream connection")
@@ -569,7 +801,7 @@ def backpressure(binary, threads):
 
 
 def reverse_backpressure(binary, threads, before_start=None):
-    deadline = time.monotonic() + 40
+    deadline = CaseDeadline(40)
     response = payload(59, 8 * 1024 * 1024 + 29)
     start = threading.Event()
     blocked = threading.Event()
@@ -586,7 +818,8 @@ def reverse_backpressure(binary, threads, before_start=None):
         conn.shutdown(socket.SHUT_WR)
         require(receive_eof(conn, 3, deadline) == b"ack", "backpressure acknowledgement differs")
 
-    with Origin(upstream, deadline) as origin, Proxy(binary, threads, origin.port, small_buffers=True) as proxy:
+    with Origin(upstream, deadline) as origin, \
+            Proxy(binary, threads, origin.port, small_buffers=True, clock=deadline) as proxy:
         with proxy.connect(deadline, receive_buffer=65536) as client:
             if before_start is not None:
                 before_start(origin, proxy, start)
@@ -599,7 +832,7 @@ def reverse_backpressure(binary, threads, before_start=None):
 
 
 def half_close(binary, threads, client_first):
-    deadline = time.monotonic() + 20
+    deadline = CaseDeadline(20)
     request = payload(137, 256 * 1024 + 19)
     response = payload(201, 32768 + 7)
 
@@ -614,7 +847,7 @@ def half_close(binary, threads, client_first):
             conn.shutdown(socket.SHUT_WR)
             require(receive_eof(conn, len(request), deadline) == request, "request after upstream FIN differs")
 
-    with Origin(upstream, deadline) as origin, Proxy(binary, threads, origin.port) as proxy:
+    with Origin(upstream, deadline) as origin, Proxy(binary, threads, origin.port, clock=deadline) as proxy:
         with proxy.connect(deadline) as client:
             if client_first:
                 send_bytes(client, request, deadline, (7, 401, 8192))
@@ -659,7 +892,7 @@ class HttpReader:
 
 
 def http_keepalive(binary, threads):
-    deadline = time.monotonic() + 20
+    deadline = CaseDeadline(20)
     bodies = (payload(23, 513), payload(71, 4097))
     post_body = b"post body\x00\xff"
 
@@ -679,7 +912,7 @@ def http_keepalive(binary, threads):
                         f"X-Origin-Case: {index}\r\n\r\n").encode() + bodies[index]
             send_bytes(conn, response, deadline, (1, 11, 257, 4096))
 
-    with Origin(upstream, deadline) as origin, Proxy(binary, threads, origin.port, mode="http") as proxy:
+    with Origin(upstream, deadline) as origin, Proxy(binary, threads, origin.port, mode="http", clock=deadline) as proxy:
         with proxy.connect(deadline) as client:
             reader = HttpReader(client, deadline)
             for index in range(2):
@@ -713,13 +946,13 @@ def reply_to_recovery(origin, deadline):
 
 
 def refused_upstream(binary, threads):
-    deadline = time.monotonic() + 15
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+    deadline = CaseDeadline(15)
+    with FixtureScope(), socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind((HOST, 0))  # Bound but not listening: the kernel refuses the connection.
-        with Proxy(binary, threads, listener.getsockname()[1]) as proxy:
+        with Proxy(binary, threads, listener.getsockname()[1], clock=deadline) as proxy:
             with proxy.connect(deadline) as client:
                 send_bytes(client, b"refused", deadline)
-                expect_closed(client, min(deadline, time.monotonic() + 4))
+                expect_closed(client, limited_deadline(deadline, 4))
             listener.listen(8)
             with Origin(lambda origin: reply_to_recovery(origin, deadline), deadline, listener) as origin:
                 exchange_after_failure(proxy, deadline)
@@ -727,7 +960,7 @@ def refused_upstream(binary, threads):
 
 
 def reset_upstream(binary, threads):
-    deadline = time.monotonic() + 15
+    deadline = CaseDeadline(15)
 
     def upstream(origin):
         conn = origin.accept()
@@ -736,16 +969,16 @@ def reset_upstream(binary, threads):
         conn.close()
         reply_to_recovery(origin, deadline)
 
-    with Origin(upstream, deadline) as origin, Proxy(binary, threads, origin.port) as proxy:
+    with Origin(upstream, deadline) as origin, Proxy(binary, threads, origin.port, clock=deadline) as proxy:
         with proxy.connect(deadline) as client:
             send_bytes(client, b"reset", deadline)
-            expect_closed(client, min(deadline, time.monotonic() + 4))
+            expect_closed(client, limited_deadline(deadline, 4))
         exchange_after_failure(proxy, deadline)
         origin.task.join(deadline)
 
 
 def reset_client(binary, threads):
-    deadline = time.monotonic() + 15
+    deadline = CaseDeadline(15)
     received = threading.Event()
 
     def upstream(origin):
@@ -755,7 +988,7 @@ def reset_client(binary, threads):
         expect_closed(conn, deadline)
         reply_to_recovery(origin, deadline)
 
-    with Origin(upstream, deadline) as origin, Proxy(binary, threads, origin.port) as proxy:
+    with Origin(upstream, deadline) as origin, Proxy(binary, threads, origin.port, clock=deadline) as proxy:
         with proxy.connect(deadline) as client:
             send_bytes(client, b"reset", deadline)
             wait_event(received, deadline, "request before client reset")
@@ -765,7 +998,7 @@ def reset_client(binary, threads):
 
 
 def server_timeout(binary, threads):
-    deadline = time.monotonic() + 15
+    deadline = CaseDeadline(15)
     received = threading.Event()
     release = threading.Event()
 
@@ -778,12 +1011,13 @@ def server_timeout(binary, threads):
             release.wait(min(0.05, remaining(deadline)))
         reply_to_recovery(origin, deadline)
 
-    with Origin(upstream, deadline) as origin, Proxy(binary, threads, origin.port, server_timeout="500ms") as proxy:
+    with Origin(upstream, deadline) as origin, \
+            Proxy(binary, threads, origin.port, server_timeout="500ms", clock=deadline) as proxy:
         with proxy.connect(deadline) as client:
             start = time.monotonic()
             send_bytes(client, b"wait", deadline)
             wait_event(received, deadline, "request before timeout")
-            expect_closed(client, min(deadline, start + 4))
+            expect_closed(client, limited_deadline(deadline, max(0, start + 4 - time.monotonic())))
             elapsed = time.monotonic() - start
             require(elapsed >= 0.2, f"connection closed prematurely after {elapsed:.3f}s")
         release.set()
@@ -791,11 +1025,70 @@ def server_timeout(binary, threads):
         origin.task.join(deadline)
 
 
+def delayed_startup(binary, threads):
+    original_popen = subprocess.Popen
+    children = []
+
+    def launch_delayed(args, **kwargs):
+        wrapper = "import os, sys, time; time.sleep(5); os.execv(sys.argv[1], sys.argv[1:])"
+        child = original_popen([sys.executable, "-c", wrapper, *args], **kwargs)
+        children.append(child)
+        return child
+
+    subprocess.Popen = launch_delayed
+    started = time.monotonic()
+    try:
+        server_timeout(binary, threads)
+        elapsed = time.monotonic() - started
+        require(len(children) == 1 and elapsed >= 5, "real HAProxy exec was not delayed")
+        require(elapsed < 29, f"delayed startup and timeout took {elapsed:.3f}s")
+        require(children[0].returncode is not None and not group_exists(children[0].pid),
+                "delayed HAProxy survived cleanup")
+    finally:
+        subprocess.Popen = original_popen
+        for child in children:
+            reap_test_child(child)
+
+
+def readiness_timeout(binary, threads):
+    original_popen = subprocess.Popen
+    children = []
+
+    def launch_stalled(args, **kwargs):
+        child = original_popen([sys.executable, "-c", "import time; time.sleep(30)", *args], **kwargs)
+        children.append(child)
+        return child
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind((HOST, 0))
+        proxy = Proxy(binary, threads, listener.getsockname()[1])
+        proxy.readiness_timeout = 0.5
+        subprocess.Popen = launch_stalled
+        started = time.monotonic()
+        try:
+            try:
+                with proxy:
+                    raise AssertionError("stalled HAProxy reported readiness")
+            except TimeoutError:
+                pass
+            else:
+                raise AssertionError("stalled HAProxy did not time out")
+            require(time.monotonic() - started < 8, "readiness timeout did not bound startup")
+            require(len(children) == 1 and children[0].returncode is not None and
+                    not group_exists(children[0].pid), "stalled child survived readiness timeout")
+            require(proxy.closed and proxy.listener.fileno() == -1 and proxy.readiness_listener.fileno() == -1,
+                    "readiness timeout left listeners open")
+        finally:
+            subprocess.Popen = original_popen
+            for child in children:
+                reap_test_child(child)
+
+
 def cleanup_on_failure(binary, threads):
     class InjectedFailure(Exception):
         pass
 
-    deadline = time.monotonic() + 15
+    deadline = CaseDeadline(15)
 
     def waiting_upstream(origin):
         try:
@@ -805,7 +1098,7 @@ def cleanup_on_failure(binary, threads):
 
     try:
         with Origin(waiting_upstream, deadline) as origin:
-            with Proxy(binary, threads, origin.port) as proxy:
+            with Proxy(binary, threads, origin.port, clock=deadline) as proxy:
                 raise InjectedFailure("exercise cleanup before a connection")
     except InjectedFailure:
         pass
@@ -816,7 +1109,7 @@ def cleanup_on_failure(binary, threads):
     require(not group_exists(proxy.proc.pid), "HAProxy process group survived startup failure")
 
     for failure in ("exception", "sigterm"):
-        deadline = time.monotonic() + 15
+        deadline = CaseDeadline(15)
         connected = threading.Event()
 
         def upstream(origin):
@@ -827,7 +1120,7 @@ def cleanup_on_failure(binary, threads):
 
         with Origin(upstream, deadline) as origin:
             try:
-                with Proxy(binary, threads, origin.port) as proxy:
+                with Proxy(binary, threads, origin.port, clock=deadline) as proxy:
                     with proxy.connect(deadline) as client:
                         send_bytes(client, b"active", deadline)
                         wait_event(connected, deadline, "active connection before injected failure")
@@ -847,6 +1140,61 @@ def cleanup_on_failure(binary, threads):
 
 class InjectedCancellation(InterruptedError):
     pass
+
+
+def fixtures_closed(origin, proxy):
+    return (origin.listener.fileno() == -1 and not origin.task.thread.is_alive() and
+            all(conn.fileno() == -1 for conn in origin.connections) and proxy.closed and
+            proxy.listener.fileno() == -1 and proxy.readiness_listener.fileno() == -1 and
+            proxy.proc.returncode is not None and not group_exists(proxy.proc.pid))
+
+
+class SignalPair:
+    def __init__(self, first, second, cleanup_check, interruption_type=InjectedCancellation):
+        self.first = first
+        self.second = second
+        self.cleanup_check = cleanup_check
+        self.calls = []
+        self.cleaned = False
+        self.interruption = interruption_type("first interruption")
+
+        def handle(signum, frame):
+            self.calls.append(signum)
+            if signum == self.first:
+                raise self.interruption
+            if signum == self.second:
+                self.cleaned = self.cleanup_check()
+            raise InjectedCancellation("later interruption")
+
+        self.handler = handle
+
+    def __enter__(self):
+        self.mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        self.previous = {sig: signal.signal(sig, self.handler) for sig in CANCELLATION_SIGNALS}
+        return self
+
+    def first_signal(self):
+        os.kill(os.getpid(), self.first)
+        check_cancellation()
+        raise AssertionError("first interruption was not delivered")
+
+    def second_signal(self):
+        os.kill(os.getpid(), self.second)
+        require(self.calls == [self.first], "later signal escaped during teardown")
+
+    def verify(self, error):
+        require(error is self.interruption, "cleanup replaced the first interruption")
+        require(self.calls == [self.first, self.second] and self.cleaned,
+                "later signal was not replayed after fixture cleanup")
+        require(all(signal.getsignal(sig) is self.handler for sig in CANCELLATION_SIGNALS),
+                "cleanup did not restore handlers")
+        require(signal.pthread_sigmask(signal.SIG_BLOCK, set()) == self.mask,
+                "cleanup did not restore the mask")
+
+    def __exit__(self, exc_type, exc, traceback):
+        for sig, handler in self.previous.items():
+            signal.signal(sig, handler)
+        return False
 
 
 def cancellation_handler(proxy, child, signum, calls):
@@ -944,11 +1292,11 @@ def signal_during_cleanup(binary, threads):
     for signum in (signal.SIGINT, signal.SIGTERM):
         for failure in (None, InjectedFailure, KeyboardInterrupt, InterruptedError):
             original_error = failure("exercise cleanup with an existing error") if failure else None
-            deadline = time.monotonic() + 15
+            deadline = CaseDeadline(15)
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
                 listener.bind((HOST, 0))
                 listener.listen(1)
-                proxy = Proxy(binary, threads, listener.getsockname()[1])
+                proxy = Proxy(binary, threads, listener.getsockname()[1], clock=deadline)
                 calls = []
 
                 def handle(received, frame):
@@ -995,7 +1343,7 @@ def signal_during_cleanup(binary, threads):
 
 def signals_during_cleanup(binary, threads):
     for already_interrupted in (False, True):
-        deadline = time.monotonic() + 15
+        deadline = CaseDeadline(15)
         accepted = threading.Event()
         calls = []
         errors = []
@@ -1017,9 +1365,9 @@ def signals_during_cleanup(binary, threads):
 
         previous = {sig: signal.signal(sig, handle) for sig in CANCELLATION_SIGNALS}
         try:
-            with Origin(upstream, deadline) as origin:
-                proxy = Proxy(binary, threads, origin.port)
-                try:
+            try:
+                with Origin(upstream, deadline) as origin:
+                    proxy = Proxy(binary, threads, origin.port, clock=deadline)
                     with proxy:
                         with proxy.connect(deadline):
                             wait_event(accepted, deadline, "upstream before multiple signals")
@@ -1038,15 +1386,15 @@ def signals_during_cleanup(binary, threads):
                         proxy.proc.wait = wait_and_interrupt
                         if already_interrupted:
                             raise original_error
-                except InjectedCancellation as error:
-                    expected = original_error if already_interrupted else errors[0]
-                    require(error is expected, "multiple signals replaced the first interruption")
-                else:
-                    raise AssertionError("multiple signals did not interrupt cleanup")
-                require(injected and set(calls) == CANCELLATION_SIGNALS and len(calls) == 2,
-                        "both cleanup signals were not delivered after reaping")
-                require(proxy.proc.returncode is not None and not group_exists(proxy.proc.pid),
-                        "HAProxy survived multiple cleanup signals")
+            except InjectedCancellation as error:
+                expected = original_error if already_interrupted else errors[0]
+                require(error is expected, "multiple signals replaced the first interruption")
+            else:
+                raise AssertionError("multiple signals did not interrupt cleanup")
+            require(injected and set(calls) == CANCELLATION_SIGNALS and len(calls) == 2,
+                    "both cleanup signals were not delivered after reaping")
+            require(proxy.proc.returncode is not None and not group_exists(proxy.proc.pid),
+                    "HAProxy survived multiple cleanup signals")
             require(not origin.task.thread.is_alive(), "upstream survived multiple cleanup signals")
         finally:
             for sig, handler in previous.items():
@@ -1060,7 +1408,7 @@ def signals_during_cleanup(binary, threads):
 def signal_before_cleanup_guard(binary, threads):
     for signum in (signal.SIGINT, signal.SIGTERM):
         for already_interrupted in (False, True):
-            deadline = time.monotonic() + 15
+            deadline = CaseDeadline(15)
             accepted = threading.Event()
             calls = []
             original_mask = signal.pthread_sigmask
@@ -1100,9 +1448,9 @@ def signal_before_cleanup_guard(binary, threads):
 
             previous = signal.signal(signum, handle)
             try:
-                with Origin(upstream, deadline) as origin:
-                    proxy = Proxy(binary, threads, origin.port)
-                    try:
+                try:
+                    with Origin(upstream, deadline) as origin:
+                        proxy = Proxy(binary, threads, origin.port, clock=deadline)
                         with proxy:
                             with proxy.connect(deadline):
                                 wait_event(accepted, deadline, "upstream before cleanup")
@@ -1121,19 +1469,19 @@ def signal_before_cleanup_guard(binary, threads):
                             signal.pthread_sigmask = block_and_interrupt
                             if already_interrupted:
                                 raise original_error
-                    except InjectedCancellation as error:
-                        expected = original_error if already_interrupted else calls[0]
-                        require(error is expected, "cleanup lost the first interruption")
-                    else:
-                        raise AssertionError(f"{signal.Signals(signum).name} did not cancel cleanup")
-                    require(injected and injected_during_wait and len(calls) == 3,
-                            "cleanup did not defer both pre-mask signals and the masked signal")
-                    require(proxy.proc.returncode is not None, "HAProxy child survived cleanup setup cancellation")
-                    require(not group_exists(proxy.proc.pid), "HAProxy group survived cleanup setup cancellation")
-                    require(proxy.closed and proxy.log.closed and proxy.listener.fileno() == -1,
-                            "cleanup setup cancellation left proxy resources open")
-                    require(not os.path.exists(proxy.directory.name), "cleanup setup cancellation left its directory")
-                    require(original_mask(signal.SIG_BLOCK, set()) == initial_mask, "cleanup did not restore the mask")
+                except InjectedCancellation as error:
+                    expected = original_error if already_interrupted else calls[0]
+                    require(error is expected, "cleanup lost the first interruption")
+                else:
+                    raise AssertionError(f"{signal.Signals(signum).name} did not cancel cleanup")
+                require(injected and injected_during_wait and len(calls) == 3,
+                        "cleanup did not defer both pre-mask signals and the masked signal")
+                require(proxy.proc.returncode is not None, "HAProxy child survived cleanup setup cancellation")
+                require(not group_exists(proxy.proc.pid), "HAProxy group survived cleanup setup cancellation")
+                require(proxy.closed and proxy.log.closed and proxy.listener.fileno() == -1,
+                        "cleanup setup cancellation left proxy resources open")
+                require(not os.path.exists(proxy.directory.name), "cleanup setup cancellation left its directory")
+                require(original_mask(signal.SIG_BLOCK, set()) == initial_mask, "cleanup did not restore the mask")
                 require(not origin.task.thread.is_alive(), "upstream survived cleanup setup cancellation")
             finally:
                 signal.pthread_sigmask = original_mask
@@ -1146,7 +1494,7 @@ def signal_before_cleanup_guard(binary, threads):
 
 def signal_during_worker_start(binary, threads):
     for first_signal, queued_signal in ((signal.SIGINT, signal.SIGTERM), (signal.SIGTERM, signal.SIGINT)):
-        deadline = time.monotonic() + 15
+        deadline = CaseDeadline(15)
         accepted = threading.Event()
         paused = threading.Event()
         first_sent = threading.Event()
@@ -1179,8 +1527,9 @@ def signal_during_worker_start(binary, threads):
                 raise original_error
             require(signum == queued_signal, "unexpected queued signal")
             state["queued_after_cleanup"] = (proxy.closed and proxy.proc.returncode is not None and
-                                             not group_exists(proxy.proc.pid))
-            require(state["queued_after_cleanup"], "queued handler ran before HAProxy was reaped")
+                                             not group_exists(proxy.proc.pid) and
+                                             not origin.task.thread.is_alive() and origin.listener.fileno() == -1)
+            require(state["queued_after_cleanup"], "queued handler ran before fixture cleanup")
             raise InjectedCancellation("queued cancellation during cleanup")
 
         def cancel_startup():
@@ -1216,50 +1565,53 @@ def signal_during_worker_start(binary, threads):
 
         previous = {sig: signal.signal(sig, handle) for sig in CANCELLATION_SIGNALS}
         try:
-            with Origin(upstream, deadline) as origin:
-                proxy = Proxy(binary, threads, origin.port)
-                try:
-                    with proxy:
-                        with proxy.connect(deadline):
-                            wait_event(accepted, deadline, "upstream before worker startup")
-                        require(proxy.proc.poll() is None, "HAProxy exited before worker startup")
-                        driver = Task("startup canceller", cancel_startup)
-                        helper = Task("queued signal helper", queue_python_handler)
-                        original_wait = proxy.proc.wait
+            try:
+                with Origin(upstream, deadline) as origin:
+                    proxy = Proxy(binary, threads, origin.port, clock=deadline)
+                    try:
+                        with proxy:
+                            with proxy.connect(deadline):
+                                wait_event(accepted, deadline, "upstream before worker startup")
+                            require(proxy.proc.poll() is None, "HAProxy exited before worker startup")
+                            driver = Task("startup canceller", cancel_startup)
+                            helper = Task("queued signal helper", queue_python_handler)
+                            original_wait = proxy.proc.wait
 
-                        def wait_and_queue(*args, **kwargs):
-                            signal.pthread_kill(state["worker"].ident, first_signal)
-                            queue_signal.set()
-                            require(queued.wait(5), "Python signal was not queued during cleanup")
-                            require(calls == [first_signal], "a signal interrupted cleanup")
-                            require(any(sig == queued_signal for sig, _ in proxy.guard.pending),
-                                    "queued Python handler did not reach the cleanup guard")
-                            return original_wait(*args, **kwargs)
+                            def wait_and_queue(*args, **kwargs):
+                                signal.pthread_kill(state["worker"].ident, first_signal)
+                                queue_signal.set()
+                                require(queued.wait(5), "Python signal was not queued during cleanup")
+                                require(calls == [first_signal], "a signal interrupted cleanup")
+                                require(any(sig == queued_signal for sig, _ in proxy.guard.pending),
+                                        "queued Python handler did not reach the cleanup guard")
+                                return original_wait(*args, **kwargs)
 
-                        proxy.proc.wait = wait_and_queue
-                        signal.pthread_sigmask = pause_before_worker_mask
-                        threading.Thread.start = start_and_wait_for_cancellation
-                        task = Task("starting worker", worker_done.set)
-                        require(first_sent.is_set() and paused.is_set(), "worker did not pause during startup")
-                        check_cancellation()
-                        raise AssertionError("startup cancellation was not delivered")
-                except InjectedCancellation as error:
-                    require(error is original_error, "queued signal replaced the startup interruption")
-                else:
-                    raise AssertionError("worker startup was not cancelled")
-                require(CANCELLATION_SIGNALS <= state["inherited_mask"],
-                        "worker started without inheriting the cancellation mask")
-                require(calls == [first_signal, queued_signal] and state.get("queued_after_cleanup"),
-                        "queued handler was not replayed after cleanup")
-                require(proxy.closed and proxy.proc.returncode is not None and not group_exists(proxy.proc.pid),
-                        "HAProxy survived cancellation during worker startup")
-                require(original_mask(signal.SIG_BLOCK, set()) == initial_mask, "startup did not restore the mask")
-                release.set()
-                task.join(deadline)
-                driver.join(deadline)
-                helper.join(deadline)
-                require(worker_done.is_set() and first_signal in state["worker_pending"],
-                        "the paused worker did not retain the targeted signal until it exited")
+                            proxy.proc.wait = wait_and_queue
+                            signal.pthread_sigmask = pause_before_worker_mask
+                            threading.Thread.start = start_and_wait_for_cancellation
+                            task = Task("starting worker", worker_done.set, start=False)
+                            task.start()
+                            require(first_sent.is_set() and paused.is_set(), "worker did not pause during startup")
+                            check_cancellation()
+                            raise AssertionError("startup cancellation was not delivered")
+                    finally:
+                        release.set()
+                        for candidate in (task, driver, helper):
+                            if candidate is not None:
+                                candidate.join(deadline)
+            except InjectedCancellation as error:
+                require(error is original_error, "queued signal replaced the startup interruption")
+            else:
+                raise AssertionError("worker startup was not cancelled")
+            require(CANCELLATION_SIGNALS <= state["inherited_mask"],
+                    "worker started without inheriting the cancellation mask")
+            require(calls == [first_signal, queued_signal] and state.get("queued_after_cleanup"),
+                    "queued handler was not replayed after cleanup")
+            require(proxy.closed and proxy.proc.returncode is not None and not group_exists(proxy.proc.pid),
+                    "HAProxy survived cancellation during worker startup")
+            require(original_mask(signal.SIG_BLOCK, set()) == initial_mask, "startup did not restore the mask")
+            require(worker_done.is_set() and first_signal in state["worker_pending"],
+                    "the paused worker did not retain the targeted signal until it exited")
             require(not origin.task.thread.is_alive(), "upstream survived worker startup cancellation")
         finally:
             signal.pthread_sigmask = original_mask
@@ -1280,9 +1632,418 @@ def signal_during_worker_start(binary, threads):
                 reap_test_child(proxy.proc)
 
 
+def signal_during_origin_start(binary, threads):
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        deadline = CaseDeadline(15)
+        entered = threading.Event()
+        state = {}
+        calls = []
+        original_init = Origin.__init__
+        original_start = Task.start
+        original_ready = ready
+        initial_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        cancellation = InjectedCancellation("origin startup cancelled")
+
+        def upstream(origin):
+            try:
+                origin.accept()
+            except (OSError, ValueError):
+                require(origin.stop.is_set(), "upstream accept failed before cleanup")
+
+        def observe_ready(sock, ready_deadline, write=False):
+            if sock is state["origin"].listener and threading.current_thread().name == "upstream":
+                entered.set()
+            return original_ready(sock, ready_deadline, write)
+
+        def observe_init(origin, *args, **kwargs):
+            state["origin"] = origin
+            return original_init(origin, *args, **kwargs)
+
+        def interrupt_start(task):
+            original_start(task)
+            if task.name == "upstream":
+                require(entered.wait(5), "upstream did not start")
+                origin = state["origin"]
+                require(origin.task is task and task.thread.is_alive() and origin.listener.fileno() != -1,
+                        "origin worker or listener was not registered before cancellation")
+                os.kill(os.getpid(), signum)
+                require(not calls and any(sig == signum for sig, _ in origin.guard.pending),
+                        "origin startup signal was not deferred")
+
+        def handle(received, frame):
+            origin = state["origin"]
+            calls.append(received)
+            require(received == signum and origin.listener.fileno() == -1 and
+                    not origin.task.thread.is_alive(), "startup signal preceded origin cleanup")
+            raise cancellation
+
+        previous = signal.signal(signum, handle)
+        Origin.__init__ = observe_init
+        Task.start = interrupt_start
+        globals()["ready"] = observe_ready
+        try:
+            try:
+                with Origin(upstream, deadline):
+                    raise AssertionError("origin startup was not cancelled")
+            except InjectedCancellation as error:
+                require(error is cancellation, "origin startup lost its cancellation")
+            else:
+                raise AssertionError("origin startup did not deliver cancellation")
+            require(calls == [signum], "origin startup signal was not replayed once")
+            require(signal.getsignal(signum) is handle, "origin startup did not restore the handler")
+            require(signal.pthread_sigmask(signal.SIG_BLOCK, set()) == initial_mask,
+                    "origin startup did not restore the mask")
+        finally:
+            Origin.__init__ = original_init
+            Task.start = original_start
+            globals()["ready"] = original_ready
+            signal.signal(signum, previous)
+            if "origin" in state and state["origin"].task is not None:
+                state["origin"].listener.close()
+                state["origin"].task.thread.join(5)
+
+
+def signal_during_origin_cleanup(binary, threads):
+    for first_signal, second_signal, interruption_type in (
+            (signal.SIGINT, signal.SIGTERM, InjectedCancellation),
+            (signal.SIGTERM, signal.SIGINT, InjectedCancellation),
+            (signal.SIGINT, signal.SIGTERM, RuntimeError),
+            (signal.SIGTERM, signal.SIGINT, RuntimeError)):
+        deadline = CaseDeadline(15)
+        accepted = threading.Event()
+        origin = None
+        proxy = None
+        injected = False
+
+        def upstream(fixture):
+            fixture.accept()
+            accepted.set()
+            fixture.stop.wait(10)
+
+        with SignalPair(first_signal, second_signal, lambda: fixtures_closed(origin, proxy),
+                        interruption_type) as signals:
+            try:
+                try:
+                    with Origin(upstream, deadline) as origin:
+                        with Proxy(binary, threads, origin.port, clock=deadline) as proxy:
+                            with proxy.connect(deadline):
+                                wait_event(accepted, deadline, "upstream before cancellation")
+                            original_join = origin.task.join
+
+                            def join_and_signal(join_deadline):
+                                nonlocal injected
+                                require(proxy.closed and proxy.proc.returncode is not None and origin.stop.is_set(),
+                                        "upstream teardown began before proxy cleanup")
+                                injected = True
+                                signals.second_signal()
+                                return original_join(join_deadline)
+
+                            origin.task.join = join_and_signal
+                            signals.first_signal()
+                except BaseException as error:
+                    signals.verify(error)
+                else:
+                    raise AssertionError("upstream teardown did not interrupt")
+                require(injected, "upstream teardown signal was not injected")
+            finally:
+                if proxy is not None and proxy.proc is not None:
+                    reap_test_child(proxy.proc)
+
+
+def signal_during_refusal_cleanup(binary, threads):
+    for first_signal, second_signal in ((signal.SIGINT, signal.SIGTERM), (signal.SIGTERM, signal.SIGINT)):
+        state = {}
+        original_bind = socket.socket.bind
+        original_close = socket.socket.close
+        original_enter = Proxy.__enter__
+        original_expect_closed = expect_closed
+
+        def cleaned():
+            proxy = state["proxy"]
+            return (state["listener"].fileno() == -1 and proxy.closed and
+                    proxy.proc.returncode is not None and not group_exists(proxy.proc.pid) and
+                    proxy.listener.fileno() == -1 and proxy.readiness_listener.fileno() == -1)
+
+        with SignalPair(first_signal, second_signal, cleaned) as signals:
+            def capture_listener(sock, address):
+                result = original_bind(sock, address)
+                if "listener" not in state:
+                    state["listener"] = sock
+                return result
+
+            def capture_proxy(proxy):
+                result = original_enter(proxy)
+                state["proxy"] = proxy
+                return result
+
+            def interrupt_after_refusal(sock, deadline):
+                original_expect_closed(sock, deadline)
+                state["interrupted"] = True
+                signals.first_signal()
+
+            def interrupt_close(sock):
+                if (sock is state.get("listener") and state.get("interrupted") and
+                        not state.get("injected")):
+                    state["injected"] = True
+                    require(state["proxy"].closed and sock.fileno() != -1,
+                            "refusal listener was not open after proxy cleanup")
+                    signals.second_signal()
+                return original_close(sock)
+
+            socket.socket.bind = capture_listener
+            socket.socket.close = interrupt_close
+            Proxy.__enter__ = capture_proxy
+            globals()["expect_closed"] = interrupt_after_refusal
+            try:
+                try:
+                    refused_upstream(binary, threads)
+                except BaseException as error:
+                    signals.verify(error)
+                else:
+                    raise AssertionError("refusal cleanup did not interrupt")
+                require(state.get("injected") and cleaned(), "refusal cleanup left resources open")
+            finally:
+                socket.socket.bind = original_bind
+                socket.socket.close = original_close
+                Proxy.__enter__ = original_enter
+                globals()["expect_closed"] = original_expect_closed
+                if "listener" in state:
+                    original_close(state["listener"])
+                if "proxy" in state and state["proxy"].proc is not None:
+                    reap_test_child(state["proxy"].proc)
+
+
+def signal_during_expired_clients_cleanup(binary, threads):
+    for first_signal, second_signal in ((signal.SIGINT, signal.SIGTERM), (signal.SIGTERM, signal.SIGINT)):
+        state = {"workers": [], "sockets": [], "releases": {}}
+        registered = threading.Event()
+        lock = threading.Lock()
+        original_add = SocketGroup.add
+        original_close = SocketGroup.close
+        original_join = Task.join
+        original_thread_join = threading.Thread.join
+        original_origin_init = Origin.__init__
+        original_origin_exit = Origin.__exit__
+        original_proxy_enter = Proxy.__enter__
+
+        def cleaned():
+            return (fixtures_closed(state["origin"], state["proxy"]) and
+                    all(not worker.is_alive() for worker in state["workers"]) and
+                    all(sock.fileno() == -1 for sock in state["sockets"]))
+
+        def release_all():
+            with lock:
+                for event in state["releases"].values():
+                    event.set()
+
+        with SignalPair(first_signal, second_signal, cleaned) as signals:
+            def capture_origin(origin, *args, **kwargs):
+                state["origin"] = origin
+                return original_origin_init(origin, *args, **kwargs)
+
+            def capture_proxy(proxy):
+                result = original_proxy_enter(proxy)
+                state["proxy"] = proxy
+                return result
+
+            def pause_client(group, conn):
+                result = original_add(group, conn)
+                if threading.current_thread().name.startswith("client "):
+                    require(result, "client socket was not registered")
+                    worker = threading.current_thread()
+                    release = threading.Event()
+                    with lock:
+                        state["group"] = group
+                        state["workers"].append(worker)
+                        state["sockets"].append(conn)
+                        state["releases"][worker] = release
+                        if len(state["workers"]) == 8:
+                            registered.set()
+                    require(release.wait(10), "client worker was not released")
+                return result
+
+            def interrupt_join(task, deadline):
+                if task.name == "client 0" and not state.get("interrupted"):
+                    require(registered.wait(8), "client workers did not all register their sockets")
+                    deadline.started = time.monotonic() - deadline.seconds - 1
+                    state["interrupted"] = True
+                    signals.first_signal()
+                return original_join(task, deadline)
+
+            def interrupt_close(group):
+                original_close(group)
+                if group is state.get("group") and not state.get("injected"):
+                    state["injected"] = True
+                    require(all(worker.is_alive() for worker in state["workers"]) and
+                            all(sock.fileno() == -1 for sock in state["sockets"]),
+                            "client sockets were not closed while their workers were paused")
+                    signals.second_signal()
+
+            def release_on_bounded_join(worker, timeout=None):
+                # Each paused worker can finish only when teardown gives it a
+                # positive join budget, so skipping any join is observable.
+                event = state["releases"].get(worker)
+                if state.get("injected") and event is not None and timeout is not None and timeout > 0:
+                    event.set()
+                return original_thread_join(worker, timeout)
+
+            def release_after_origin(origin, *args):
+                try:
+                    return original_origin_exit(origin, *args)
+                finally:
+                    release_all()
+
+            SocketGroup.add = pause_client
+            SocketGroup.close = interrupt_close
+            Task.join = interrupt_join
+            threading.Thread.join = release_on_bounded_join
+            Origin.__init__ = capture_origin
+            Origin.__exit__ = release_after_origin
+            Proxy.__enter__ = capture_proxy
+            try:
+                try:
+                    concurrent_clients(binary, threads)
+                except BaseException as error:
+                    signals.verify(error)
+                else:
+                    raise AssertionError("expired client cleanup did not interrupt")
+                require(state.get("interrupted") and state.get("injected") and cleaned(),
+                        "expired client cleanup left resources open")
+            finally:
+                release_all()
+                SocketGroup.add = original_add
+                SocketGroup.close = original_close
+                Task.join = original_join
+                threading.Thread.join = original_thread_join
+                Origin.__init__ = original_origin_init
+                Origin.__exit__ = original_origin_exit
+                Proxy.__enter__ = original_proxy_enter
+                for worker in state["workers"]:
+                    original_thread_join(worker, 5)
+                if "proxy" in state and state["proxy"].proc is not None:
+                    reap_test_child(state["proxy"].proc)
+
+
+def accept_during_origin_stop(binary, threads):
+    deadline = CaseDeadline(15)
+    deadline.start()
+    accepted = threading.Event()
+    release = threading.Event()
+    state = {}
+    original_add = SocketGroup.add
+    original_close = SocketGroup.close
+
+    def upstream(origin):
+        try:
+            origin.accept()
+            raise AssertionError("accepted socket escaped a stopped origin")
+        except OSError:
+            require(origin.stop.is_set(), "accept failed before origin stopped")
+
+    def pause_registration(group, conn):
+        if group is state["origin"].sockets:
+            state["connection"] = conn
+            accepted.set()
+            require(release.wait(5), "accepted socket was not released")
+        return original_add(group, conn)
+
+    def stop_and_release(group):
+        original_close(group)
+        if state.get("origin") is not None and group is state["origin"].sockets:
+            release.set()
+
+    SocketGroup.add = pause_registration
+    SocketGroup.close = stop_and_release
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+            with Origin(upstream, deadline) as origin:
+                state["origin"] = origin
+                client.connect((HOST, origin.port))
+                wait_event(accepted, deadline, "accepted socket before stop")
+                require(state["connection"].fileno() != -1 and origin.task.thread.is_alive(),
+                        "accept did not pause with a live socket")
+            require(state["connection"].fileno() == -1 and not origin.task.thread.is_alive(),
+                    "accepted socket or worker survived stop")
+            client.setblocking(False)
+            expect_closed(client, limited_deadline(deadline, 2))
+    finally:
+        release.set()
+        SocketGroup.add = original_add
+        SocketGroup.close = original_close
+
+
+def blocked_writer_cancellation(binary, threads):
+    for during_join in (False, True):
+        deadline = CaseDeadline(15)
+        deadline.start()
+        blocked = threading.Event()
+        calls = []
+        cancellation = InjectedCancellation("blocked writer cancelled")
+        task = None
+        initial_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+
+        def handle(signum, frame):
+            calls.append(signum)
+            raise cancellation
+
+        def interrupt():
+            os.kill(os.getpid(), signal.SIGINT)
+            check_cancellation()
+            raise AssertionError("writer cancellation was not delivered")
+
+        previous = signal.signal(signal.SIGINT, handle)
+        started = time.monotonic()
+        try:
+            try:
+                with Origin(lambda origin: origin.stop.wait(10), deadline) as origin:
+                    sender, peer = socket.socketpair()
+                    with sender, peer:
+                        sender.setblocking(False)
+                        sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+
+                        def writer():
+                            send_until_blocked(sender, b"x" * (4 * 1024 * 1024), deadline)
+                            blocked.set()
+                            send_bytes(sender, b"x", deadline)
+
+                        task = Task("blocked writer", writer)
+                        try:
+                            wait_event(blocked, deadline, "blocked writer")
+                            if during_join:
+                                original_join = task.join
+                                injected = False
+
+                                def join_and_interrupt(join_deadline):
+                                    nonlocal injected
+                                    if not injected:
+                                        injected = True
+                                        interrupt()
+                                    return original_join(join_deadline)
+
+                                task.join = join_and_interrupt
+                            else:
+                                interrupt()
+                        finally:
+                            join_writer(task, deadline, sender)
+            except InjectedCancellation as error:
+                require(error is cancellation, "writer cleanup replaced the interruption")
+            else:
+                raise AssertionError("blocked writer was not cancelled")
+            require(calls == [signal.SIGINT] and not task.thread.is_alive(), "blocked writer survived cancellation")
+            require(time.monotonic() - started < 5, "blocked writer cleanup took too long")
+            require(not origin.task.thread.is_alive(), "origin survived blocked writer cancellation")
+            require(signal.getsignal(signal.SIGINT) is handle and
+                    signal.pthread_sigmask(signal.SIG_BLOCK, set()) == initial_mask,
+                    "writer cancellation did not restore signal state")
+        finally:
+            signal.signal(signal.SIGINT, previous)
+            if task is not None:
+                task.thread.join(5)
+
+
 def signal_during_worker_join(binary, threads):
     for first_signal, second_signal in ((signal.SIGINT, signal.SIGTERM), (signal.SIGTERM, signal.SIGINT)):
-        deadline = time.monotonic() + 15
+        deadline = CaseDeadline(15)
         accepted = threading.Event()
         release = threading.Event()
         worker_done = threading.Event()
@@ -1306,15 +2067,16 @@ def signal_during_worker_join(binary, threads):
             if signum == first_signal:
                 raise original_error
             second_after_cleanup.append(signum == second_signal and proxy.closed and
-                                        proxy.proc.returncode is not None and not group_exists(proxy.proc.pid))
+                                        proxy.proc.returncode is not None and not group_exists(proxy.proc.pid) and
+                                        not origin.task.thread.is_alive() and origin.listener.fileno() == -1)
             require(second_after_cleanup[-1], "second cancellation was delivered before cleanup")
             raise InjectedCancellation("cancellation during worker join")
 
         previous = {sig: signal.signal(sig, handle) for sig in CANCELLATION_SIGNALS}
         try:
-            with Origin(upstream, deadline) as origin:
-                proxy = Proxy(binary, threads, origin.port)
-                try:
+            try:
+                with Origin(upstream, deadline) as origin:
+                    proxy = Proxy(binary, threads, origin.port, clock=deadline)
                     with proxy:
                         with proxy.connect(deadline):
                             wait_event(accepted, deadline, "upstream before worker join")
@@ -1329,14 +2091,14 @@ def signal_during_worker_join(binary, threads):
                                     "second cancellation was not queued")
                             release.set()
                             task.join(deadline)
-                except InjectedCancellation as error:
-                    require(error is original_error, "worker join replaced the caller's interruption")
-                else:
-                    raise AssertionError("worker join was not cancelled")
-                require(calls == [first_signal, second_signal] and second_after_cleanup == [True] and
-                        worker_done.is_set(), "worker join did not defer and replay the second cancellation")
-                require(proxy.closed and proxy.proc.returncode is not None and not group_exists(proxy.proc.pid),
-                        "HAProxy survived cancellation during worker join")
+            except InjectedCancellation as error:
+                require(error is original_error, "worker join replaced the caller's interruption")
+            else:
+                raise AssertionError("worker join was not cancelled")
+            require(calls == [first_signal, second_signal] and second_after_cleanup == [True] and
+                    worker_done.is_set(), "worker join did not defer and replay the second cancellation")
+            require(proxy.closed and proxy.proc.returncode is not None and not group_exists(proxy.proc.pid),
+                    "HAProxy survived cancellation during worker join")
             require(not origin.task.thread.is_alive(), "upstream survived worker join cancellation")
         finally:
             release.set()
@@ -1350,16 +2112,14 @@ def signal_during_worker_join(binary, threads):
 
 def signal_during_handler_restore(binary, threads):
     for signum in (signal.SIGINT, signal.SIGTERM):
-        deadline = time.monotonic() + 15
         calls = []
         injected = False
         original_signal = signal.signal
 
-        def upstream(origin):
-            origin.stop.wait(10)
-
-        with Origin(upstream, deadline) as origin:
-            proxy = Proxy(binary, threads, origin.port)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind((HOST, 0))
+            listener.listen(1)
+            proxy = Proxy(binary, threads, listener.getsockname()[1])
 
             def handle(received, frame):
                 cancellation_handler(proxy, proxy.proc, signum, calls)(received, frame)
@@ -1389,13 +2149,12 @@ def signal_during_handler_restore(binary, threads):
                 original_signal(signum, previous)
                 if proxy.proc is not None:
                     reap_test_child(proxy.proc)
-        require(not origin.task.thread.is_alive(), "upstream survived handler restoration cancellation")
 
 
 def ignored_or_blocked_signal_during_cleanup(binary, threads):
     signum = signal.SIGINT
     for disposition in ("ignored", "blocked"):
-        deadline = time.monotonic() + 15
+        deadline = CaseDeadline(15)
         original_mask = signal.pthread_sigmask
         initial_mask = original_mask(signal.SIG_BLOCK, set())
         calls = []
@@ -1415,7 +2174,7 @@ def ignored_or_blocked_signal_during_cleanup(binary, threads):
             original_mask(signal.SIG_BLOCK, {signum})
         try:
             with Origin(upstream, deadline) as origin:
-                proxy = Proxy(binary, threads, origin.port)
+                proxy = Proxy(binary, threads, origin.port, clock=deadline)
                 with proxy:
                     original_wait = proxy.proc.wait
 
@@ -1447,16 +2206,14 @@ def ignored_or_blocked_signal_during_cleanup(binary, threads):
 
 def signal_during_guard_install(binary, threads):
     for signum in (signal.SIGINT, signal.SIGTERM):
-        deadline = time.monotonic() + 15
         calls = []
         injected = False
         original_signal = signal.signal
 
-        def upstream(origin):
-            origin.stop.wait(10)
-
-        with Origin(upstream, deadline) as origin:
-            proxy = Proxy(binary, threads, origin.port)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind((HOST, 0))
+            listener.listen(1)
+            proxy = Proxy(binary, threads, listener.getsockname()[1])
 
             def handle(received, frame):
                 cancellation_handler(proxy, proxy.proc, signum, calls)(received, frame)
@@ -1490,7 +2247,6 @@ def signal_during_guard_install(binary, threads):
                 original_signal(signum, previous)
                 if proxy.proc is not None:
                     reap_test_child(proxy.proc)
-        require(not origin.task.thread.is_alive(), "upstream survived guard installation cancellation")
 
 
 def reverse_backpressure_cancellation(binary, threads):
@@ -1514,13 +2270,13 @@ def reverse_backpressure_cancellation(binary, threads):
             original_wait_event(waiting, time.monotonic() + 8, "upstream start wait")
             require(origin.connections and origin.task.thread.is_alive() and not start.is_set(),
                     "upstream was not waiting before cancellation")
+            state["started"] = time.monotonic()
             os.kill(os.getpid(), signum)
             check_cancellation()
             raise AssertionError("cancellation signal was not delivered")
 
         previous = signal.signal(signum, handle)
         globals()["wait_event"] = observe_wait
-        started = time.monotonic()
         try:
             try:
                 reverse_backpressure(binary, threads, interrupt_before_start)
@@ -1529,7 +2285,7 @@ def reverse_backpressure_cancellation(binary, threads):
             else:
                 raise AssertionError("reverse backpressure was not cancelled")
             origin, proxy = state["origin"], state["proxy"]
-            require(time.monotonic() - started < 6, "upstream cancellation cleanup took too long")
+            require(time.monotonic() - state["started"] < 6, "upstream cancellation cleanup took too long")
             require(not origin.task.thread.is_alive(), "upstream start waiter survived cancellation")
             require(proxy.closed and proxy.proc.returncode is not None and not group_exists(proxy.proc.pid),
                     "HAProxy survived reverse backpressure cancellation")
@@ -1543,13 +2299,13 @@ def reverse_backpressure_cancellation(binary, threads):
                 reap_test_child(state["proxy"].proc)
 
 
-def frontend_port_collision(binary, threads):
+def frontend_port_collision(binary, threads, before_shutdown=None):
     class ChildStopped(Exception):
         pass
 
-    deadline = time.monotonic() + 15
+    deadline = CaseDeadline(15)
     original_popen = subprocess.Popen
-    competitor = None
+    competitor = ManagedProcess()
     script = '''
 import errno, socket, sys
 port = int(sys.argv[1])
@@ -1570,23 +2326,23 @@ for command in sys.stdin:
 '''
 
     def probe():
-        competitor.stdin.write("probe\n")
-        competitor.stdin.flush()
-        readable, _, _ = select.select([competitor.stdout], [], [], remaining(deadline))
+        competitor.proc.stdin.write("probe\n")
+        competitor.proc.stdin.flush()
+        readable, _, _ = select.select([competitor.proc.stdout], [], [], remaining(deadline))
         require(readable, "port contender did not respond")
-        result = competitor.stdout.readline().strip()
+        result = competitor.proc.stdout.readline().strip()
         require(result == "occupied", f"frontend port contender reported {result!r}")
 
     def start_with_contender(*args, **kwargs):
-        nonlocal competitor
-        competitor = original_popen([sys.executable, "-u", "-c", script, str(proxy.port)],
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        proxy.guard.register_process(competitor)
+        competitor.start(original_popen, [sys.executable, "-u", "-c", script, str(proxy.port)],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True, start_new_session=True)
         probe()  # The exact point where the old harness released its reservation.
         return original_popen(*args, **kwargs)
 
     with Origin(lambda origin: reply_to_recovery(origin, deadline), deadline) as origin:
-        proxy = Proxy(binary, threads, origin.port)
+        proxy = Proxy(binary, threads, origin.port, clock=deadline)
         subprocess.Popen = start_with_contender
         try:
             try:
@@ -1597,6 +2353,8 @@ for command in sys.stdin:
                     origin.task.join(deadline)
                     probe()
                     require(proxy.proc.poll() is None, "HAProxy exited during port contention")
+                    if before_shutdown is not None:
+                        before_shutdown(origin, proxy, competitor.proc)
                     signal_group(proxy.proc.pid, signal.SIGKILL)
                     proxy.proc.wait(timeout=3)
                     probe()  # The parent still owns the port after the child exits.
@@ -1613,14 +2371,85 @@ for command in sys.stdin:
             require(not group_exists(proxy.proc.pid), "HAProxy group survived port contention")
         finally:
             subprocess.Popen = original_popen
-            if competitor is not None:
+            if competitor.proc is not None:
                 try:
-                    competitor.communicate("quit\n", timeout=3)
+                    competitor.proc.communicate("quit\n", timeout=3)
                 except subprocess.TimeoutExpired:
-                    signal_group(competitor.pid, signal.SIGKILL)
-                    competitor.communicate(timeout=3)
+                    pass
+                finally:
+                    competitor.close()
             if proxy.proc is not None:
                 reap_test_child(proxy.proc)
+
+
+def competitor_communicate_failure(binary, threads):
+    class InjectedFailure(Exception):
+        pass
+
+    state = {}
+    failure = InjectedFailure("competitor communicate failed")
+
+    def fail_communicate(origin, proxy, competitor):
+        state.update(origin=origin, proxy=proxy, competitor=competitor)
+
+        def fail(*args, **kwargs):
+            raise failure
+
+        competitor.communicate = fail
+
+    try:
+        try:
+            frontend_port_collision(binary, threads, fail_communicate)
+        except InjectedFailure as error:
+            require(error is failure, "competitor cleanup replaced the communicate failure")
+        else:
+            raise AssertionError("competitor communicate failure was not delivered")
+        competitor = state["competitor"]
+        require(fixtures_closed(state["origin"], state["proxy"]) and competitor.returncode is not None and
+                not group_exists(competitor.pid) and competitor.stdin.closed and competitor.stdout.closed,
+                "communicate failure left fixture resources open")
+    finally:
+        if "competitor" in state:
+            reap_test_child(state["competitor"])
+        if "proxy" in state and state["proxy"].proc is not None:
+            reap_test_child(state["proxy"].proc)
+
+
+def signal_during_competitor_cleanup(binary, threads):
+    for first_signal, second_signal in ((signal.SIGINT, signal.SIGTERM), (signal.SIGTERM, signal.SIGINT)):
+        state = {}
+
+        def cleaned():
+            origin, proxy, competitor = state["origin"], state["proxy"], state["competitor"]
+            return (fixtures_closed(origin, proxy) and competitor.returncode is not None and
+                    not group_exists(competitor.pid) and competitor.stdin.closed and competitor.stdout.closed)
+
+        with SignalPair(first_signal, second_signal, cleaned) as signals:
+            def interrupt_competitor(origin, proxy, competitor):
+                state.update(origin=origin, proxy=proxy, competitor=competitor)
+                original_communicate = competitor.communicate
+
+                def communicate_and_signal(*args, **kwargs):
+                    state["injected"] = True
+                    signals.second_signal()
+                    return original_communicate(*args, **kwargs)
+
+                competitor.communicate = communicate_and_signal
+                signals.first_signal()
+
+            try:
+                try:
+                    frontend_port_collision(binary, threads, interrupt_competitor)
+                except InjectedCancellation as error:
+                    signals.verify(error)
+                else:
+                    raise AssertionError("competitor cleanup did not interrupt")
+                require(state.get("injected"), "competitor cleanup signal was not injected")
+            finally:
+                if "competitor" in state:
+                    reap_test_child(state["competitor"])
+                if "proxy" in state and state["proxy"].proc is not None:
+                    reap_test_child(state["proxy"].proc)
 
 
 def main():
@@ -1645,18 +2474,28 @@ def main():
         "upstream-reset-recovery": reset_upstream,
         "client-reset-recovery": reset_client,
         "server-timeout-recovery": server_timeout,
+        "delayed-startup": delayed_startup,
+        "readiness-timeout": readiness_timeout,
         "cleanup-on-failure": cleanup_on_failure,
         "signal-during-spawn": signal_during_spawn,
         "signal-during-cleanup": signal_during_cleanup,
         "signals-during-cleanup": signals_during_cleanup,
         "signal-before-cleanup-guard": signal_before_cleanup_guard,
         "signal-during-worker-start": signal_during_worker_start,
+        "signal-during-origin-start": signal_during_origin_start,
+        "signal-during-origin-cleanup": signal_during_origin_cleanup,
+        "signal-during-refusal-cleanup": signal_during_refusal_cleanup,
+        "signal-during-expired-clients-cleanup": signal_during_expired_clients_cleanup,
+        "accept-during-origin-stop": accept_during_origin_stop,
+        "blocked-writer-cancellation": blocked_writer_cancellation,
         "signal-during-worker-join": signal_during_worker_join,
         "signal-during-handler-restore": signal_during_handler_restore,
         "ignored-or-blocked-signal-during-cleanup": ignored_or_blocked_signal_during_cleanup,
         "signal-during-guard-install": signal_during_guard_install,
         "reverse-backpressure-cancellation": reverse_backpressure_cancellation,
         "frontend-port-collision": frontend_port_collision,
+        "competitor-communicate-failure": competitor_communicate_failure,
+        "signal-during-competitor-cleanup": signal_during_competitor_cleanup,
     }
     unknown = set(args.case or ()) - cases.keys()
     require(not unknown, f"unknown cases: {sorted(unknown)}")
