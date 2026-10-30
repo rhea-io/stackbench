@@ -1,0 +1,30 @@
+--- a/src/proto_tcp.c
++++ b/src/proto_tcp.c
+@@ -14,6 +14,7 @@
+  * library, such as Alpine Linux.
+  */
+ #define _GNU_SOURCE
++/* stackbench patch probe: transport */
+ 
+ #include <ctype.h>
+ #include <errno.h>
+--- a/src/ev_epoll.c
++++ b/src/ev_epoll.c
+@@ -9,6 +9,7 @@
+  * 2 of the License, or (at your option) any later version.
+  */
+ 
++/* stackbench patch probe: poller */
+ #include <unistd.h>
+ #include <sys/epoll.h>
+ #include <sys/time.h>
+--- a/src/mworker.c
++++ b/src/mworker.c
+@@ -11,6 +11,7 @@
+  */
+ 
+ #define _GNU_SOURCE
++/* stackbench patch probe: worker */
+ 
+ #include <errno.h>
+ #include <fcntl.h>
