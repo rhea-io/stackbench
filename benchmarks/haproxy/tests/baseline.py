@@ -10,12 +10,24 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 
 
 HOST = "127.0.0.1"
+CANCELLATION_SIGNALS = {signal.SIGINT, signal.SIGTERM}
+active_signal_guard = None
+
+
+def check_cancellation():
+    guard = active_signal_guard
+    # Let an existing exception finish unwinding through worker cleanup; the
+    # proxy guard will replay later signals after the child has been reaped.
+    if (guard is not None and not guard.protected and guard.pending and
+            threading.current_thread() is threading.main_thread() and sys.exc_info()[0] is None):
+        guard.deliver_pending()
 
 
 def require(condition, message):
@@ -24,6 +36,7 @@ def require(condition, message):
 
 
 def remaining(deadline):
+    check_cancellation()
     left = deadline - time.monotonic()
     if left <= 0:
         raise TimeoutError("case deadline expired")
@@ -96,8 +109,12 @@ def payload(seed, size):
     return (pattern * (size // len(pattern) + 1))[:size]
 
 
-def wait_event(event, deadline, name):
-    require(event.wait(remaining(deadline)), f"timed out waiting for {name}")
+def wait_event(event, deadline, name, stop=None):
+    while not event.is_set():
+        if stop is not None:
+            require(not stop.is_set(), f"stopped waiting for {name}")
+        event.wait(min(0.05, remaining(deadline)))
+    check_cancellation()
 
 
 class Task:
@@ -107,16 +124,25 @@ class Task:
 
         def run():
             try:
+                # Process-directed cancellation must only reach the main thread.
+                signal.pthread_sigmask(signal.SIG_BLOCK, CANCELLATION_SIGNALS)
                 function()
             except BaseException as exc:
                 self.error = exc
 
         self.thread = threading.Thread(target=run, name=name, daemon=True)
-        self.thread.start()
+        # The new thread must inherit the blocked mask before it can execute
+        # any Python code, including the first pthread_sigmask call in run().
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, CANCELLATION_SIGNALS)
+        try:
+            self.thread.start()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
     def join(self, deadline):
-        self.thread.join(remaining(deadline))
-        require(not self.thread.is_alive(), f"{self.name} did not finish")
+        while self.thread.is_alive():
+            self.thread.join(min(0.05, remaining(deadline)))
+        check_cancellation()
         if self.error is not None:
             raise RuntimeError(f"{self.name} failed: {self.error}") from self.error
 
@@ -197,48 +223,86 @@ def signal_group(pid, sig):
 
 
 class DeferredSignals:
-    def __init__(self, before_replay=None):
-        self.before_replay = before_replay
+    def __init__(self, proxy):
+        self.proxy = proxy
         self.handlers = {}
         self.pending = []
+        self.previous_guard = None
+        self.protected = True
 
     def record(self, signum, frame):
+        # Python can dispatch a handler already queued by another thread even
+        # while the main thread's OS mask is blocked. Never raise here: in
+        # particular, a signal can arrive just before cleanup starts.
         self.pending.append((signum, frame))
 
+    def deliver_pending(self):
+        while self.pending:
+            signum, frame = self.pending.pop(0)
+            handler = self.handlers[signum]
+            if handler == signal.SIG_DFL:
+                # Preserve the default action after cleaning up the child.
+                self.pending.insert(0, (signum, frame))
+                self.proxy.__exit__(InterruptedError, None, None)
+                raise InterruptedError("HAProxy was cancelled")
+            handler(signum, frame)
+
     def __enter__(self):
+        global active_signal_guard
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, CANCELLATION_SIGNALS)
         try:
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                handler = signal.getsignal(sig)
-                if handler != signal.SIG_IGN:
-                    self.handlers[sig] = handler
-                    signal.signal(sig, self.record)
-        except BaseException:
-            for sig, handler in self.handlers.items():
-                signal.signal(sig, handler)
-            raise
+            try:
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    handler = signal.getsignal(sig)
+                    if handler != signal.SIG_IGN:
+                        self.handlers[sig] = handler
+                        signal.signal(sig, self.record)
+            except BaseException:
+                for sig, handler in self.handlers.items():
+                    signal.signal(sig, handler)
+                raise
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        self.previous_guard = active_signal_guard
+        active_signal_guard = self
         return self
 
-    def __exit__(self, exc_type, exc, traceback):
-        replay_cleanup_started = False
+    def finish_startup(self):
+        if self.pending:
+            self.proxy.__exit__(InterruptedError, None, None)
+            raise InterruptedError("HAProxy startup was cancelled")
+        self.protected = False
+
+    def restore(self, mask, interruption):
+        global active_signal_guard
+        active = CANCELLATION_SIGNALS - mask
+
+        def drain():
+            for signum in signal.sigpending() & active & self.handlers.keys():
+                if signal.sigtimedwait({signum}, 0) is not None:
+                    self.pending.append((signum, sys._getframe()))
+
         try:
-            if self.pending and self.before_replay is not None:
-                replay_cleanup_started = True
-                self.before_replay()
-        finally:
+            drain()
             for sig, handler in self.handlers.items():
                 signal.signal(sig, handler)
-            try:
-                # A signal may have arrived while the handlers were being restored.
-                if self.pending and self.before_replay is not None and not replay_cleanup_started:
-                    self.before_replay()
-            finally:
-                for signum, frame in self.pending:
-                    handler = self.handlers[signum]
-                    if handler == signal.SIG_DFL:
-                        signal.raise_signal(signum)
-                    else:
-                        handler(signum, frame)
-        return False
+            # A signal may have arrived while handlers were being restored.
+            drain()
+        finally:
+            active_signal_guard = self.previous_guard
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+        for signum, frame in self.pending:
+            handler = self.handlers[signum]
+            if handler == signal.SIG_DFL:
+                signal.raise_signal(signum)
+            else:
+                try:
+                    handler(signum, frame)
+                except BaseException as error:
+                    if interruption is None:
+                        interruption = error
+        return interruption
 
 
 class Proxy:
@@ -250,23 +314,31 @@ class Proxy:
         self.server_timeout = server_timeout
         self.small_buffers = small_buffers
         self.proc = None
+        self.listener = None
         self.directory = None
         self.log = None
         self.closed = False
+        self.guard = None
 
     def __enter__(self):
+        # Install the cleanup guard before creating the child, and leave it in
+        # place until the child and its process group have been reaped.
+        self.guard = DeferredSignals(self)
+        self.guard.__enter__()
         try:
             self.directory = tempfile.TemporaryDirectory(prefix="haproxy-linux-baseline-")
             self.log = tempfile.TemporaryFile()
-            # Keep both ports reserved while writing the configuration.
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
-                reservation.bind((HOST, 0))
-                self.port = reservation.getsockname()[1]
-                require(self.port != self.upstream_port, "frontend and upstream ports coincide")
-                config = Path(self.directory.name) / "haproxy.cfg"
-                buffers = "".join(f"    tune.{kind}.{side} 65536\n"
-                                  for kind in ("rcvbuf", "sndbuf") for side in ("client", "server"))
-                config.write_text(f"""global
+            # The Linux baseline passes the bound listener to HAProxy and keeps
+            # its own reference until cleanup, so the port cannot be stolen.
+            self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.listener.bind((HOST, 0))
+            self.listener.listen(128)
+            self.port = self.listener.getsockname()[1]
+            require(self.port != self.upstream_port, "frontend and upstream ports coincide")
+            config = Path(self.directory.name) / "haproxy.cfg"
+            buffers = "".join(f"    tune.{kind}.{side} 65536\n"
+                              for kind in ("rcvbuf", "sndbuf") for side in ("client", "server"))
+            config.write_text(f"""global
     nbthread {self.threads}
     maxconn 1024
 {buffers if self.small_buffers else ''}defaults
@@ -276,21 +348,17 @@ class Proxy:
     timeout client 30s
     timeout server {self.server_timeout}
 frontend incoming
-    bind {HOST}:{self.port}
+    bind fd@{self.listener.fileno()}
     default_backend upstream
 backend upstream
     server origin {HOST}:{self.upstream_port}
 """)
-                reservation.close()
-                # Popen can be interrupted after creating the child but before
-                # returning its handle. Do not deliver cancellation until it
-                # is registered and, if necessary, reaped.
-                with DeferredSignals(lambda: self.__exit__(InterruptedError, None, None)):
-                    self.proc = subprocess.Popen([self.binary, "-db", "-f", str(config)],
-                                                 stdout=self.log, stderr=subprocess.STDOUT,
-                                                 start_new_session=True)
-            if self.closed:
-                raise InterruptedError("HAProxy startup was cancelled")
+            # Defer cancellation until Popen has returned the child handle.
+            self.proc = subprocess.Popen([self.binary, "-db", "-f", str(config)],
+                                         stdout=self.log, stderr=subprocess.STDOUT,
+                                         pass_fds=(self.listener.fileno(),),
+                                         start_new_session=True)
+            self.guard.finish_startup()
             return self
         except BaseException as exc:
             if not self.closed:
@@ -317,45 +385,54 @@ backend upstream
                 time.sleep(min(0.02, remaining(startup)))
 
     def __exit__(self, exc_type, exc, traceback):
+        # The installed guard also defers handlers already queued by Python.
+        # Fetch the old mask and block cancellation in one operation, without
+        # an unprotected transition between querying and blocking it.
+        existing_interruption = exc if isinstance(exc, (KeyboardInterrupt, InterruptedError)) else None
+        interruption = existing_interruption
+        self.guard.protected = True
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, CANCELLATION_SIGNALS)
         try:
-            return self._exit(exc_type, exc, traceback)
-        except BaseException as error:
-            # A signal can interrupt installation of the cleanup handlers.
-            # Retry cleanup once before allowing that exception to escape.
-            if not self.closed:
-                self._exit(type(error), error, error.__traceback__)
-            raise
+            result = self._exit(exc_type, exc, traceback)
+        finally:
+            interruption = self.guard.restore(mask, interruption)
+        if interruption is not None and interruption is not existing_interruption:
+            raise interruption.with_traceback(interruption.__traceback__)
+        return result
 
     def _exit(self, exc_type, exc, traceback):
-        with DeferredSignals():
-            failure = None
+        failure = None
+        try:
+            if self.proc is not None:
+                exited_early = self.proc.poll() is not None
+                signal_group(self.proc.pid, signal.SIGTERM)
+                try:
+                    self.proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    signal_group(self.proc.pid, signal.SIGKILL)
+                    self.proc.wait(timeout=3)
+                    failure = "HAProxy did not terminate on SIGTERM"
+                deadline = time.monotonic() + 3
+                while group_exists(self.proc.pid) and time.monotonic() < deadline:
+                    signal_group(self.proc.pid, signal.SIGKILL)
+                    time.sleep(0.02)
+                if group_exists(self.proc.pid):
+                    failure = "HAProxy process group still exists after cleanup"
+                elif exited_early and exc_type is None:
+                    failure = f"HAProxy exited unexpectedly with status {self.proc.returncode}"
+                elif self.proc.returncode not in (0, -signal.SIGTERM) and exc_type is None:
+                    failure = f"HAProxy exited with status {self.proc.returncode}"
+                if exc_type is not None or failure:
+                    self.log.seek(0)
+                    log = self.log.read().decode(errors="replace")
+                    if log:
+                        print(f"HAProxy output:\n{log}", flush=True)
+                if failure:
+                    raise RuntimeError(failure)
+        finally:
             try:
-                if self.proc is not None:
-                    exited_early = self.proc.poll() is not None
-                    signal_group(self.proc.pid, signal.SIGTERM)
-                    try:
-                        self.proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        signal_group(self.proc.pid, signal.SIGKILL)
-                        self.proc.wait(timeout=3)
-                        failure = "HAProxy did not terminate on SIGTERM"
-                    deadline = time.monotonic() + 3
-                    while group_exists(self.proc.pid) and time.monotonic() < deadline:
-                        signal_group(self.proc.pid, signal.SIGKILL)
-                        time.sleep(0.02)
-                    if group_exists(self.proc.pid):
-                        failure = "HAProxy process group still exists after cleanup"
-                    elif exited_early and exc_type is None:
-                        failure = f"HAProxy exited unexpectedly with status {self.proc.returncode}"
-                    elif self.proc.returncode not in (0, -signal.SIGTERM) and exc_type is None:
-                        failure = f"HAProxy exited with status {self.proc.returncode}"
-                    if exc_type is not None or failure:
-                        self.log.seek(0)
-                        log = self.log.read().decode(errors="replace")
-                        if log:
-                            print(f"HAProxy output:\n{log}", flush=True)
-                    if failure:
-                        raise RuntimeError(failure)
+                if self.listener is not None:
+                    self.listener.close()
             finally:
                 try:
                     if self.log is not None:
@@ -491,7 +568,7 @@ def backpressure(binary, threads):
         origin.task.join(deadline)
 
 
-def reverse_backpressure(binary, threads):
+def reverse_backpressure(binary, threads, before_start=None):
     deadline = time.monotonic() + 40
     response = payload(59, 8 * 1024 * 1024 + 29)
     start = threading.Event()
@@ -500,7 +577,7 @@ def reverse_backpressure(binary, threads):
     def upstream(origin):
         conn = origin.accept()
         conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
-        wait_event(start, deadline, "client ready for upstream send")
+        wait_event(start, deadline, "client ready for upstream send", origin.stop)
         try:
             offset = send_until_blocked(conn, response, deadline)
         finally:
@@ -511,6 +588,8 @@ def reverse_backpressure(binary, threads):
 
     with Origin(upstream, deadline) as origin, Proxy(binary, threads, origin.port, small_buffers=True) as proxy:
         with proxy.connect(deadline, receive_buffer=65536) as client:
+            if before_start is not None:
+                before_start(origin, proxy, start)
             start.set()
             wait_event(blocked, deadline, "upstream backpressure")
             require(receive_eof(client, len(response), deadline) == response, "backpressured response bytes differ")
@@ -754,6 +833,7 @@ def cleanup_on_failure(binary, threads):
                         wait_event(connected, deadline, "active connection before injected failure")
                         if failure == "sigterm":
                             os.kill(os.getpid(), signal.SIGTERM)
+                            check_cancellation()
                         raise InjectedFailure("exercise failure cleanup")
             except (InjectedFailure, InterruptedError) as exc:
                 require(isinstance(exc, InterruptedError) == (failure == "sigterm"),
@@ -765,7 +845,7 @@ def cleanup_on_failure(binary, threads):
             origin.task.join(deadline)
 
 
-class InjectedCancellation(Exception):
+class InjectedCancellation(InterruptedError):
     pass
 
 
@@ -790,7 +870,7 @@ def reap_test_child(child):
         child.wait(timeout=3)
 
 
-def spawn_signal_case(binary, threads, signum, during_restore):
+def spawn_signal_case(binary, threads, signum, during_finish):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind((HOST, 0))
         listener.listen(1)
@@ -799,7 +879,7 @@ def spawn_signal_case(binary, threads, signum, during_restore):
         calls = []
         injected = False
         original_popen = subprocess.Popen
-        original_signal = signal.signal
+        original_finish = DeferredSignals.finish_startup
 
         def inject():
             nonlocal injected
@@ -811,7 +891,7 @@ def spawn_signal_case(binary, threads, signum, during_restore):
             child = original_popen(*args, **kwargs)
             children.append(child)
             require(child.poll() is None, "HAProxy exited before spawn interruption")
-            if not during_restore:
+            if not during_finish:
                 inject()
             return child
 
@@ -819,15 +899,14 @@ def spawn_signal_case(binary, threads, signum, during_restore):
             require(len(children) == 1, "signal arrived before the HAProxy child was created")
             cancellation_handler(proxy, children[0], signum, calls)(received, frame)
 
-        def restore_and_interrupt(sig, handler):
-            if sig == signum and handler is handle and not injected:
-                inject()
-            return original_signal(sig, handler)
+        def finish_and_interrupt(guard):
+            inject()
+            return original_finish(guard)
 
-        previous = original_signal(signum, handle)
+        previous = signal.signal(signum, handle)
         subprocess.Popen = popen_and_interrupt
-        if during_restore:
-            signal.signal = restore_and_interrupt
+        if during_finish:
+            DeferredSignals.finish_startup = finish_and_interrupt
         try:
             try:
                 with proxy:
@@ -842,19 +921,19 @@ def spawn_signal_case(binary, threads, signum, during_restore):
             require(signal.getsignal(signum) is handle, "startup did not restore the signal handler")
         finally:
             subprocess.Popen = original_popen
-            signal.signal = original_signal
-            original_signal(signum, previous)
+            DeferredSignals.finish_startup = original_finish
+            signal.signal(signum, previous)
             for child in children:
                 reap_test_child(child)
 
 
 def signal_during_spawn(binary, threads):
     for signum in (signal.SIGINT, signal.SIGTERM):
-        for during_restore in (False, True):
+        for during_finish in (False, True):
             try:
-                spawn_signal_case(binary, threads, signum, during_restore)
+                spawn_signal_case(binary, threads, signum, during_finish)
             except Exception as exc:
-                phase = "handler restoration" if during_restore else "Popen"
+                phase = "startup completion" if during_finish else "Popen"
                 raise RuntimeError(f"{signal.Signals(signum).name} during {phase}: {exc}") from exc
 
 
@@ -863,7 +942,8 @@ def signal_during_cleanup(binary, threads):
         pass
 
     for signum in (signal.SIGINT, signal.SIGTERM):
-        for failing in (False, True):
+        for failure in (None, InjectedFailure, KeyboardInterrupt, InterruptedError):
+            original_error = failure("exercise cleanup with an existing error") if failure else None
             deadline = time.monotonic() + 15
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
                 listener.bind((HOST, 0))
@@ -893,12 +973,16 @@ def signal_during_cleanup(binary, threads):
                                 return original_wait(*args, **kwargs)
 
                             proxy.proc.wait = wait_and_interrupt
-                            if failing:
-                                raise InjectedFailure("exercise cancellation during failure cleanup")
-                    except InjectedCancellation as error:
-                        if failing:
-                            require(isinstance(error.__context__, InjectedFailure),
-                                    "cleanup cancellation lost the original failure")
+                            if original_error is not None:
+                                raise original_error
+                    except BaseException as error:
+                        if isinstance(original_error, (KeyboardInterrupt, InterruptedError)):
+                            require(error is original_error, "cleanup replaced the caller's interruption")
+                        else:
+                            require(isinstance(error, InjectedCancellation), f"unexpected cleanup error: {error}")
+                            if original_error is not None:
+                                require(error.__context__ is original_error,
+                                        "cleanup cancellation lost the original failure")
                     else:
                         raise AssertionError(f"{signal.Signals(signum).name} did not cancel cleanup")
                     require(calls == [signum], f"{signal.Signals(signum).name} was not replayed once")
@@ -909,51 +993,634 @@ def signal_during_cleanup(binary, threads):
                         reap_test_child(proxy.proc)
 
 
+def signals_during_cleanup(binary, threads):
+    for already_interrupted in (False, True):
+        deadline = time.monotonic() + 15
+        accepted = threading.Event()
+        calls = []
+        errors = []
+        original_error = InjectedCancellation("original interruption")
+        proxy = None
+        original_wait = None
+
+        def upstream(origin):
+            origin.accept()
+            accepted.set()
+            origin.stop.wait(10)
+
+        def handle(signum, frame):
+            try:
+                cancellation_handler(proxy, proxy.proc, signum, calls)(signum, frame)
+            except InjectedCancellation as error:
+                errors.append(error)
+                raise
+
+        previous = {sig: signal.signal(sig, handle) for sig in CANCELLATION_SIGNALS}
+        try:
+            with Origin(upstream, deadline) as origin:
+                proxy = Proxy(binary, threads, origin.port)
+                try:
+                    with proxy:
+                        with proxy.connect(deadline):
+                            wait_event(accepted, deadline, "upstream before multiple signals")
+                        original_wait = proxy.proc.wait
+                        injected = False
+
+                        def wait_and_interrupt(*args, **kwargs):
+                            nonlocal injected
+                            if not injected:
+                                injected = True
+                                os.kill(os.getpid(), signal.SIGINT)
+                                os.kill(os.getpid(), signal.SIGTERM)
+                                require(not calls, "multiple signals bypassed the cleanup mask")
+                            return original_wait(*args, **kwargs)
+
+                        proxy.proc.wait = wait_and_interrupt
+                        if already_interrupted:
+                            raise original_error
+                except InjectedCancellation as error:
+                    expected = original_error if already_interrupted else errors[0]
+                    require(error is expected, "multiple signals replaced the first interruption")
+                else:
+                    raise AssertionError("multiple signals did not interrupt cleanup")
+                require(injected and set(calls) == CANCELLATION_SIGNALS and len(calls) == 2,
+                        "both cleanup signals were not delivered after reaping")
+                require(proxy.proc.returncode is not None and not group_exists(proxy.proc.pid),
+                        "HAProxy survived multiple cleanup signals")
+            require(not origin.task.thread.is_alive(), "upstream survived multiple cleanup signals")
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+            if proxy is not None and proxy.proc is not None:
+                if original_wait is not None:
+                    proxy.proc.wait = original_wait
+                reap_test_child(proxy.proc)
+
+
 def signal_before_cleanup_guard(binary, threads):
     for signum in (signal.SIGINT, signal.SIGTERM):
-        deadline = time.monotonic() + 15
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-            listener.bind((HOST, 0))
-            listener.listen(1)
-            proxy = Proxy(binary, threads, listener.getsockname()[1])
+        for already_interrupted in (False, True):
+            deadline = time.monotonic() + 15
+            accepted = threading.Event()
             calls = []
+            original_mask = signal.pthread_sigmask
+            initial_mask = original_mask(signal.SIG_BLOCK, set())
+            original_error = InjectedCancellation("original interruption")
             injected = False
-            original_signal = signal.signal
+            injected_during_wait = False
+            original_wait = None
+            proxy = None
+
+            def upstream(origin):
+                origin.accept()
+                accepted.set()
+                origin.stop.wait(10)
 
             def handle(received, frame):
-                calls.append(received)
-                raise InjectedCancellation(f"received signal {received}")
+                require(received == signum, "unexpected cleanup signal")
+                require(proxy.closed and proxy.proc.returncode is not None,
+                        "cleanup signal was delivered before the child was reaped")
+                require(not group_exists(proxy.proc.pid), "cleanup signal preceded group removal")
+                error = InjectedCancellation(f"cleanup signal {len(calls) + 1}")
+                calls.append(error)
+                raise error
 
-            def install_and_interrupt(sig, handler):
+            def block_and_interrupt(how, signals):
                 nonlocal injected
-                if sig == signum and isinstance(getattr(handler, "__self__", None), DeferredSignals) and not injected:
+                if (not injected and threading.current_thread() is threading.main_thread() and
+                        how == signal.SIG_BLOCK and set(signals) == CANCELLATION_SIGNALS):
+                    injected = True
+                    # Reproduce the old query/block gap: one signal immediately
+                    # after the query and another immediately before the block.
+                    require(original_mask(signal.SIG_BLOCK, set()) == initial_mask, "mask changed before cleanup")
+                    os.kill(os.getpid(), signum)
+                    os.kill(os.getpid(), signum)
+                    require(not calls, "signal escaped before the cleanup mask")
+                return original_mask(how, signals)
+
+            previous = signal.signal(signum, handle)
+            try:
+                with Origin(upstream, deadline) as origin:
+                    proxy = Proxy(binary, threads, origin.port)
+                    try:
+                        with proxy:
+                            with proxy.connect(deadline):
+                                wait_event(accepted, deadline, "upstream before cleanup")
+                            require(proxy.proc.poll() is None, "HAProxy exited before cleanup interruption")
+                            original_wait = proxy.proc.wait
+
+                            def wait_and_interrupt(*args, **kwargs):
+                                nonlocal injected_during_wait
+                                if not injected_during_wait:
+                                    injected_during_wait = True
+                                    os.kill(os.getpid(), signum)
+                                    require(not calls, "signal escaped while reaping HAProxy")
+                                return original_wait(*args, **kwargs)
+
+                            proxy.proc.wait = wait_and_interrupt
+                            signal.pthread_sigmask = block_and_interrupt
+                            if already_interrupted:
+                                raise original_error
+                    except InjectedCancellation as error:
+                        expected = original_error if already_interrupted else calls[0]
+                        require(error is expected, "cleanup lost the first interruption")
+                    else:
+                        raise AssertionError(f"{signal.Signals(signum).name} did not cancel cleanup")
+                    require(injected and injected_during_wait and len(calls) == 3,
+                            "cleanup did not defer both pre-mask signals and the masked signal")
+                    require(proxy.proc.returncode is not None, "HAProxy child survived cleanup setup cancellation")
+                    require(not group_exists(proxy.proc.pid), "HAProxy group survived cleanup setup cancellation")
+                    require(proxy.closed and proxy.log.closed and proxy.listener.fileno() == -1,
+                            "cleanup setup cancellation left proxy resources open")
+                    require(not os.path.exists(proxy.directory.name), "cleanup setup cancellation left its directory")
+                    require(original_mask(signal.SIG_BLOCK, set()) == initial_mask, "cleanup did not restore the mask")
+                require(not origin.task.thread.is_alive(), "upstream survived cleanup setup cancellation")
+            finally:
+                signal.pthread_sigmask = original_mask
+                signal.signal(signum, previous)
+                if proxy is not None and proxy.proc is not None:
+                    if original_wait is not None:
+                        proxy.proc.wait = original_wait
+                    reap_test_child(proxy.proc)
+
+
+def signal_during_worker_start(binary, threads):
+    for first_signal, queued_signal in ((signal.SIGINT, signal.SIGTERM), (signal.SIGTERM, signal.SIGINT)):
+        deadline = time.monotonic() + 15
+        accepted = threading.Event()
+        paused = threading.Event()
+        first_sent = threading.Event()
+        release = threading.Event()
+        queue_signal = threading.Event()
+        queued = threading.Event()
+        abort = threading.Event()
+        worker_done = threading.Event()
+        state = {}
+        calls = []
+        original_error = InjectedCancellation("cancellation during worker startup")
+        original_mask = signal.pthread_sigmask
+        original_start = threading.Thread.start
+        initial_mask = original_mask(signal.SIG_BLOCK, set())
+        original_wait = None
+        proxy = None
+        driver = None
+        helper = None
+        task = None
+
+        def upstream(origin):
+            origin.accept()
+            accepted.set()
+            origin.stop.wait(10)
+
+        def handle(signum, frame):
+            calls.append(signum)
+            if signum == first_signal:
+                require(len(calls) == 1, "worker signal reached the original handler")
+                raise original_error
+            require(signum == queued_signal, "unexpected queued signal")
+            state["queued_after_cleanup"] = (proxy.closed and proxy.proc.returncode is not None and
+                                             not group_exists(proxy.proc.pid))
+            require(state["queued_after_cleanup"], "queued handler ran before HAProxy was reaped")
+            raise InjectedCancellation("queued cancellation during cleanup")
+
+        def cancel_startup():
+            if paused.wait(5) and not abort.is_set():
+                os.kill(os.getpid(), first_signal)
+                first_sent.set()
+
+        def queue_python_handler():
+            if queue_signal.wait(5) and not abort.is_set():
+                # Deliberately simulate a Python handler queued by an unmasked
+                # thread even though the main thread is blocked in cleanup.
+                mask = original_mask(signal.SIG_UNBLOCK, {queued_signal})
+                try:
+                    signal.pthread_kill(threading.get_ident(), queued_signal)
+                    queued.set()
+                finally:
+                    original_mask(signal.SIG_SETMASK, mask)
+
+        def pause_before_worker_mask(how, signals):
+            if (threading.current_thread().name == "starting worker" and
+                    how == signal.SIG_BLOCK and set(signals) == CANCELLATION_SIGNALS):
+                state["worker"] = threading.current_thread()
+                state["inherited_mask"] = original_mask(signal.SIG_BLOCK, set())
+                paused.set()
+                require(release.wait(10), "starting worker was not released")
+                state["worker_pending"] = signal.sigpending()
+            return original_mask(how, signals)
+
+        def start_and_wait_for_cancellation(thread):
+            original_start(thread)
+            if thread.name == "starting worker":
+                require(first_sent.wait(5), "startup cancellation was not sent")
+
+        previous = {sig: signal.signal(sig, handle) for sig in CANCELLATION_SIGNALS}
+        try:
+            with Origin(upstream, deadline) as origin:
+                proxy = Proxy(binary, threads, origin.port)
+                try:
+                    with proxy:
+                        with proxy.connect(deadline):
+                            wait_event(accepted, deadline, "upstream before worker startup")
+                        require(proxy.proc.poll() is None, "HAProxy exited before worker startup")
+                        driver = Task("startup canceller", cancel_startup)
+                        helper = Task("queued signal helper", queue_python_handler)
+                        original_wait = proxy.proc.wait
+
+                        def wait_and_queue(*args, **kwargs):
+                            signal.pthread_kill(state["worker"].ident, first_signal)
+                            queue_signal.set()
+                            require(queued.wait(5), "Python signal was not queued during cleanup")
+                            require(calls == [first_signal], "a signal interrupted cleanup")
+                            require(any(sig == queued_signal for sig, _ in proxy.guard.pending),
+                                    "queued Python handler did not reach the cleanup guard")
+                            return original_wait(*args, **kwargs)
+
+                        proxy.proc.wait = wait_and_queue
+                        signal.pthread_sigmask = pause_before_worker_mask
+                        threading.Thread.start = start_and_wait_for_cancellation
+                        task = Task("starting worker", worker_done.set)
+                        require(first_sent.is_set() and paused.is_set(), "worker did not pause during startup")
+                        check_cancellation()
+                        raise AssertionError("startup cancellation was not delivered")
+                except InjectedCancellation as error:
+                    require(error is original_error, "queued signal replaced the startup interruption")
+                else:
+                    raise AssertionError("worker startup was not cancelled")
+                require(CANCELLATION_SIGNALS <= state["inherited_mask"],
+                        "worker started without inheriting the cancellation mask")
+                require(calls == [first_signal, queued_signal] and state.get("queued_after_cleanup"),
+                        "queued handler was not replayed after cleanup")
+                require(proxy.closed and proxy.proc.returncode is not None and not group_exists(proxy.proc.pid),
+                        "HAProxy survived cancellation during worker startup")
+                require(original_mask(signal.SIG_BLOCK, set()) == initial_mask, "startup did not restore the mask")
+                release.set()
+                task.join(deadline)
+                driver.join(deadline)
+                helper.join(deadline)
+                require(worker_done.is_set() and first_signal in state["worker_pending"],
+                        "the paused worker did not retain the targeted signal until it exited")
+            require(not origin.task.thread.is_alive(), "upstream survived worker startup cancellation")
+        finally:
+            signal.pthread_sigmask = original_mask
+            threading.Thread.start = original_start
+            abort.set()
+            release.set()
+            queue_signal.set()
+            for candidate in (task, driver, helper):
+                if candidate is not None:
+                    candidate.thread.join(6)
+            if "worker" in state:
+                state["worker"].join(6)
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+            if proxy is not None and proxy.proc is not None:
+                if original_wait is not None:
+                    proxy.proc.wait = original_wait
+                reap_test_child(proxy.proc)
+
+
+def signal_during_worker_join(binary, threads):
+    for first_signal, second_signal in ((signal.SIGINT, signal.SIGTERM), (signal.SIGTERM, signal.SIGINT)):
+        deadline = time.monotonic() + 15
+        accepted = threading.Event()
+        release = threading.Event()
+        worker_done = threading.Event()
+        calls = []
+        second_after_cleanup = []
+        original_error = InjectedCancellation("cancellation before worker join")
+        proxy = None
+        task = None
+
+        def upstream(origin):
+            origin.accept()
+            accepted.set()
+            origin.stop.wait(10)
+
+        def worker():
+            require(release.wait(10), "worker was not released")
+            worker_done.set()
+
+        def handle(signum, frame):
+            calls.append(signum)
+            if signum == first_signal:
+                raise original_error
+            second_after_cleanup.append(signum == second_signal and proxy.closed and
+                                        proxy.proc.returncode is not None and not group_exists(proxy.proc.pid))
+            require(second_after_cleanup[-1], "second cancellation was delivered before cleanup")
+            raise InjectedCancellation("cancellation during worker join")
+
+        previous = {sig: signal.signal(sig, handle) for sig in CANCELLATION_SIGNALS}
+        try:
+            with Origin(upstream, deadline) as origin:
+                proxy = Proxy(binary, threads, origin.port)
+                try:
+                    with proxy:
+                        with proxy.connect(deadline):
+                            wait_event(accepted, deadline, "upstream before worker join")
+                        task = Task("joining worker", worker)
+                        try:
+                            os.kill(os.getpid(), first_signal)
+                            check_cancellation()
+                            raise AssertionError("first cancellation was not delivered")
+                        finally:
+                            os.kill(os.getpid(), second_signal)
+                            require(any(sig == second_signal for sig, _ in proxy.guard.pending),
+                                    "second cancellation was not queued")
+                            release.set()
+                            task.join(deadline)
+                except InjectedCancellation as error:
+                    require(error is original_error, "worker join replaced the caller's interruption")
+                else:
+                    raise AssertionError("worker join was not cancelled")
+                require(calls == [first_signal, second_signal] and second_after_cleanup == [True] and
+                        worker_done.is_set(), "worker join did not defer and replay the second cancellation")
+                require(proxy.closed and proxy.proc.returncode is not None and not group_exists(proxy.proc.pid),
+                        "HAProxy survived cancellation during worker join")
+            require(not origin.task.thread.is_alive(), "upstream survived worker join cancellation")
+        finally:
+            release.set()
+            if task is not None:
+                task.thread.join(5)
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+            if proxy is not None and proxy.proc is not None:
+                reap_test_child(proxy.proc)
+
+
+def signal_during_handler_restore(binary, threads):
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        deadline = time.monotonic() + 15
+        calls = []
+        injected = False
+        original_signal = signal.signal
+
+        def upstream(origin):
+            origin.stop.wait(10)
+
+        with Origin(upstream, deadline) as origin:
+            proxy = Proxy(binary, threads, origin.port)
+
+            def handle(received, frame):
+                cancellation_handler(proxy, proxy.proc, signum, calls)(received, frame)
+
+            def restore_and_interrupt(sig, handler):
+                nonlocal injected
+                if sig == signum and handler is handle and not injected:
                     injected = True
                     os.kill(os.getpid(), signum)
+                    require(not calls, "signal escaped during handler restoration")
                 return original_signal(sig, handler)
 
             previous = original_signal(signum, handle)
             try:
                 try:
                     with proxy:
-                        with proxy.connect(deadline):
-                            pass
-                        require(proxy.proc.poll() is None, "HAProxy exited before cleanup interruption")
-                        signal.signal = install_and_interrupt
+                        require(proxy.proc.poll() is None, "HAProxy exited before handler restoration")
+                        signal.signal = restore_and_interrupt
                 except InjectedCancellation:
                     pass
                 else:
-                    raise AssertionError(f"{signal.Signals(signum).name} did not cancel cleanup")
-                require(injected and calls == [signum], "cleanup setup signal was not handled once")
-                require(proxy.proc.returncode is not None, "HAProxy child survived cleanup setup cancellation")
-                require(not group_exists(proxy.proc.pid), "HAProxy group survived cleanup setup cancellation")
-                require(proxy.closed and proxy.log.closed, "cleanup setup cancellation left proxy resources open")
-                require(not os.path.exists(proxy.directory.name), "cleanup setup cancellation left its directory")
-                require(signal.getsignal(signum) is handle, "cleanup setup did not restore the signal handler")
+                    raise AssertionError("handler restoration did not deliver cancellation")
+                require(injected and calls == [signum], "restoration signal was not replayed once")
+                require(signal.getsignal(signum) is handle, "cleanup did not restore the signal handler")
             finally:
                 signal.signal = original_signal
                 original_signal(signum, previous)
                 if proxy.proc is not None:
                     reap_test_child(proxy.proc)
+        require(not origin.task.thread.is_alive(), "upstream survived handler restoration cancellation")
+
+
+def ignored_or_blocked_signal_during_cleanup(binary, threads):
+    signum = signal.SIGINT
+    for disposition in ("ignored", "blocked"):
+        deadline = time.monotonic() + 15
+        original_mask = signal.pthread_sigmask
+        initial_mask = original_mask(signal.SIG_BLOCK, set())
+        calls = []
+        injected = False
+        proxy = None
+        original_wait = None
+
+        def handle(received, frame):
+            calls.append(received)
+            raise InjectedCancellation("unexpected signal delivery")
+
+        def upstream(origin):
+            origin.stop.wait(10)
+
+        previous = signal.signal(signum, signal.SIG_IGN if disposition == "ignored" else handle)
+        if disposition == "blocked":
+            original_mask(signal.SIG_BLOCK, {signum})
+        try:
+            with Origin(upstream, deadline) as origin:
+                proxy = Proxy(binary, threads, origin.port)
+                with proxy:
+                    original_wait = proxy.proc.wait
+
+                    def wait_and_signal(*args, **kwargs):
+                        nonlocal injected
+                        if not injected:
+                            injected = True
+                            os.kill(os.getpid(), signum)
+                            require(signum in signal.sigpending(), "signal was not pending during cleanup")
+                        return original_wait(*args, **kwargs)
+
+                    proxy.proc.wait = wait_and_signal
+                require(injected and not calls, f"{disposition} signal was delivered")
+                require(proxy.closed and proxy.proc.returncode is not None and not group_exists(proxy.proc.pid),
+                        f"HAProxy survived an {disposition} signal")
+                require((signum in signal.sigpending()) == (disposition == "blocked"),
+                        f"cleanup changed the {disposition} signal's pending state")
+            require(not origin.task.thread.is_alive(), "upstream survived signal disposition test")
+        finally:
+            if signum in signal.sigpending():
+                signal.sigtimedwait({signum}, 0)
+            original_mask(signal.SIG_SETMASK, initial_mask)
+            signal.signal(signum, previous)
+            if proxy is not None and proxy.proc is not None:
+                if original_wait is not None:
+                    proxy.proc.wait = original_wait
+                reap_test_child(proxy.proc)
+
+
+def signal_during_guard_install(binary, threads):
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        deadline = time.monotonic() + 15
+        calls = []
+        injected = False
+        original_signal = signal.signal
+
+        def upstream(origin):
+            origin.stop.wait(10)
+
+        with Origin(upstream, deadline) as origin:
+            proxy = Proxy(binary, threads, origin.port)
+
+            def handle(received, frame):
+                cancellation_handler(proxy, proxy.proc, signum, calls)(received, frame)
+
+            def install_and_interrupt(sig, handler):
+                nonlocal injected
+                if sig == signum and isinstance(getattr(handler, "__self__", None), DeferredSignals):
+                    injected = True
+                    # Standard signals may coalesce while blocked; neither may
+                    # reach an unmasked worker during handler installation.
+                    os.kill(os.getpid(), signum)
+                    os.kill(os.getpid(), signum)
+                    require(not calls, "signal bypassed the installation mask")
+                return original_signal(sig, handler)
+
+            previous = original_signal(signum, handle)
+            signal.signal = install_and_interrupt
+            try:
+                try:
+                    with proxy:
+                        raise AssertionError("guard installation did not cancel startup")
+                except InjectedCancellation:
+                    pass
+                require(injected and calls == [signum], "installation cancellation was not replayed")
+                require(proxy.proc.returncode is not None and not group_exists(proxy.proc.pid),
+                        "HAProxy survived guard installation cancellation")
+                require(proxy.listener.fileno() == -1, "listener survived guard installation cancellation")
+                require(signal.getsignal(signum) is handle, "installation did not restore the handler")
+            finally:
+                signal.signal = original_signal
+                original_signal(signum, previous)
+                if proxy.proc is not None:
+                    reap_test_child(proxy.proc)
+        require(not origin.task.thread.is_alive(), "upstream survived guard installation cancellation")
+
+
+def reverse_backpressure_cancellation(binary, threads):
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        waiting = threading.Event()
+        original_wait_event = wait_event
+        cancellation = InjectedCancellation(f"received signal {signum}")
+        state = {}
+
+        def observe_wait(event, deadline, name, stop=None):
+            if name == "client ready for upstream send":
+                waiting.set()
+            return original_wait_event(event, deadline, name, stop)
+
+        def handle(received, frame):
+            require(received == signum, "unexpected cancellation signal")
+            raise cancellation
+
+        def interrupt_before_start(origin, proxy, start):
+            state.update(origin=origin, proxy=proxy, start=start)
+            original_wait_event(waiting, time.monotonic() + 8, "upstream start wait")
+            require(origin.connections and origin.task.thread.is_alive() and not start.is_set(),
+                    "upstream was not waiting before cancellation")
+            os.kill(os.getpid(), signum)
+            check_cancellation()
+            raise AssertionError("cancellation signal was not delivered")
+
+        previous = signal.signal(signum, handle)
+        globals()["wait_event"] = observe_wait
+        started = time.monotonic()
+        try:
+            try:
+                reverse_backpressure(binary, threads, interrupt_before_start)
+            except BaseException as error:
+                require(error is cancellation, f"upstream cleanup masked cancellation: {error}")
+            else:
+                raise AssertionError("reverse backpressure was not cancelled")
+            origin, proxy = state["origin"], state["proxy"]
+            require(time.monotonic() - started < 6, "upstream cancellation cleanup took too long")
+            require(not origin.task.thread.is_alive(), "upstream start waiter survived cancellation")
+            require(proxy.closed and proxy.proc.returncode is not None and not group_exists(proxy.proc.pid),
+                    "HAProxy survived reverse backpressure cancellation")
+        finally:
+            globals()["wait_event"] = original_wait_event
+            signal.signal(signum, previous)
+            if "start" in state:
+                state["start"].set()
+                state["origin"].task.thread.join(1)
+            if "proxy" in state and state["proxy"].proc is not None:
+                reap_test_child(state["proxy"].proc)
+
+
+def frontend_port_collision(binary, threads):
+    class ChildStopped(Exception):
+        pass
+
+    deadline = time.monotonic() + 15
+    original_popen = subprocess.Popen
+    competitor = None
+    script = '''
+import errno, socket, sys
+port = int(sys.argv[1])
+stolen = None
+for command in sys.stdin:
+    if command.strip() == "quit":
+        break
+    candidate = socket.socket()
+    try:
+        candidate.bind(("127.0.0.1", port))
+        candidate.listen(1)
+    except OSError as error:
+        candidate.close()
+        print("occupied" if error.errno == errno.EADDRINUSE else f"error:{error}", flush=True)
+    else:
+        stolen = candidate
+        print("stolen", flush=True)
+'''
+
+    def probe():
+        competitor.stdin.write("probe\n")
+        competitor.stdin.flush()
+        readable, _, _ = select.select([competitor.stdout], [], [], remaining(deadline))
+        require(readable, "port contender did not respond")
+        result = competitor.stdout.readline().strip()
+        require(result == "occupied", f"frontend port contender reported {result!r}")
+
+    def start_with_contender(*args, **kwargs):
+        nonlocal competitor
+        competitor = original_popen([sys.executable, "-u", "-c", script, str(proxy.port)],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        probe()  # The exact point where the old harness released its reservation.
+        return original_popen(*args, **kwargs)
+
+    with Origin(lambda origin: reply_to_recovery(origin, deadline), deadline) as origin:
+        proxy = Proxy(binary, threads, origin.port)
+        subprocess.Popen = start_with_contender
+        try:
+            try:
+                with proxy:
+                    subprocess.Popen = original_popen
+                    probe()
+                    exchange_after_failure(proxy, deadline)
+                    origin.task.join(deadline)
+                    probe()
+                    require(proxy.proc.poll() is None, "HAProxy exited during port contention")
+                    signal_group(proxy.proc.pid, signal.SIGKILL)
+                    proxy.proc.wait(timeout=3)
+                    probe()  # The parent still owns the port after the child exits.
+                    try:
+                        with proxy.connect(deadline):
+                            raise AssertionError("connected after HAProxy exited")
+                    except AssertionError as error:
+                        require(str(error) == "HAProxy exited before accepting a connection", str(error))
+                    raise ChildStopped()
+            except ChildStopped:
+                pass
+            require(proxy.listener.fileno() == -1 and proxy.proc.returncode is not None,
+                    "port contention cleanup left the listener or child open")
+            require(not group_exists(proxy.proc.pid), "HAProxy group survived port contention")
+        finally:
+            subprocess.Popen = original_popen
+            if competitor is not None:
+                try:
+                    competitor.communicate("quit\n", timeout=3)
+                except subprocess.TimeoutExpired:
+                    signal_group(competitor.pid, signal.SIGKILL)
+                    competitor.communicate(timeout=3)
+            if proxy.proc is not None:
+                reap_test_child(proxy.proc)
 
 
 def main():
@@ -981,7 +1648,15 @@ def main():
         "cleanup-on-failure": cleanup_on_failure,
         "signal-during-spawn": signal_during_spawn,
         "signal-during-cleanup": signal_during_cleanup,
+        "signals-during-cleanup": signals_during_cleanup,
         "signal-before-cleanup-guard": signal_before_cleanup_guard,
+        "signal-during-worker-start": signal_during_worker_start,
+        "signal-during-worker-join": signal_during_worker_join,
+        "signal-during-handler-restore": signal_during_handler_restore,
+        "ignored-or-blocked-signal-during-cleanup": ignored_or_blocked_signal_during_cleanup,
+        "signal-during-guard-install": signal_during_guard_install,
+        "reverse-backpressure-cancellation": reverse_backpressure_cancellation,
+        "frontend-port-collision": frontend_port_collision,
     }
     unknown = set(args.case or ()) - cases.keys()
     require(not unknown, f"unknown cases: {sorted(unknown)}")
