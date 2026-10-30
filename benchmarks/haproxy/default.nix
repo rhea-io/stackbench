@@ -74,6 +74,10 @@ let
   });
   rejectedBackends = [ "iip" "ix" "mtcp" "tas" "caladan" "seastar" "vpp" "fstack" "demikernel" "gvisor" "unknown" ];
   tests = {
+    baseline = pkgs.runCommand "haproxy-linux-baseline" { } ''
+      ${pkgs.python3}/bin/python3 ${./tests/baseline.py} ${linux}/bin/haproxy
+      touch "$out"
+    '';
     sanity = pkgs.runCommand "haproxy-linux-sanity" { } ''
       bash ${./tests/sanity.sh} ${linux}/bin/haproxy ${./tests/fixtures}
       touch "$out"
