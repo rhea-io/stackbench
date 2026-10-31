@@ -7,6 +7,7 @@
  */
 #include <assert.h>
 #include <errno.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,7 +54,12 @@ static tcp_stream *later;
 static tcp_stream *publisher;
 
 mtcp_manager_t GetMTCPManager(mctx_t ctx){(void)ctx;return &manager;}
-static int CopyFromUser(mtcp_manager_t m,tcp_stream *s,const char *b,size_t n){(void)m;(void)s;(void)b;return (int)n;}
+struct tcp_send_buffer *SBInit(sb_manager_t m,uint32_t seq){
+	(void)m;
+	struct tcp_send_buffer *b=calloc(1,sizeof(*b));
+	b->data=b->head=calloc(1,4096);b->size=4096;b->head_seq=b->init_seq=seq;
+	return b;
+}
 static void DetachListenerStream(mtcp_manager_t m,struct tcp_listener *l,tcp_stream *s){(void)m;(void)l;(void)s;abort();}
 int PipeWrite(mctx_t c,int s,const char*b,int n){(void)c;(void)s;(void)b;(void)n;abort();}
 
@@ -78,7 +84,7 @@ void stub_hash(void*h,void*s){(void)h;(void)s;}
 void stub_mp(void*p,void*s) __asm__("MPFreeChunk");
 void stub_mp(void*p,void*s){(void)p;if(s==subject)freed++;free(s);}
 void stub_sb(void*p,void*s) __asm__("SBFree");
-void stub_sb(void*p,void*s){(void)p;free(s);}
+void stub_sb(void*p,void*s){(void)p;struct tcp_send_buffer*b=s;free(b->data);free(b);}
 void stub_rb(void*p,void*s) __asm__("RBFree");
 void stub_rb(void*p,void*s){(void)p;free(s);}
 int stub_address(void*p,void*s) __asm__("FreeAddress");
@@ -104,7 +110,13 @@ void stub_send(void*m,void*p){
 	if (s==later){assert(dispatched==1);dispatched=2;}
 }
 
+#define MIN(a,b) ((a)<(b)?(a):(b))
 #include "queue.inc"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#include "put.inc"
+#pragma GCC diagnostic pop
+#include "copy.inc"
 #include "write.inc"
 #include "close.inc"
 #include "appcalls.inc"
@@ -168,22 +180,58 @@ static void publication(void){
 }
 
 static void lifetime(void){
-	subject->sndvar->on_send_list=1;
+	/* The engine has retired the old send-list entry before the late write. */
 	manager.smap[0].socktype=MTCP_SOCK_STREAM;
 	manager.smap[0].opts=MTCP_NONBLOCK;
 	manager.smap[0].stream=subject;
 
 	inject=1;
 	HandleApplicationCalls(&manager,1);
-	assert(subject->state==TCP_ST_FIN_WAIT_1 && subject->sndvar->on_sendq && subject->closed);
-	/* The receive path destroys the stream before the next queue pass. */
+	assert(subject->state==TCP_ST_FIN_WAIT_1 && !subject->sndvar->on_sendq && subject->closed);
+	assert(subject->sndvar->on_send_list && subject->control_list_waiting);
+	assert(subject->sndvar->fss==118 && dispatched==1);
+	assert(subject->sndvar->sndbuf->len==18 && subject->sndvar->sndbuf->data[17]=='x');
+	/* Exercise the independent destruction guard with a queued notification.
+	 * The close pass consumed the original late publication above. */
+	__atomic_store_n(&subject->sndvar->on_sendq,1,__ATOMIC_RELEASE);
+	assert(StreamEnqueue(manager.sendq,subject)==0);
 	assert(ProcessRST(&manager,subject,0)==1);
 	assert(freed==1);
 	HandleApplicationCalls(&manager,2);
 	assert(StreamQueueIsEmpty(manager.sendq));
 	assert(!earlier->sndvar->on_sendq && !later->sndvar->on_sendq);
 	assert(dispatched==2);
-	puts("PASS close and RST consume the pending write notification; FIFO preserved");
+	puts("PASS late close publication is dispatched before FIN; RST drains pending notifications");
+}
+
+#define QUEUE_ITEMS 50000
+static tcp_stream *queue_items;
+
+static void *queue_producer(void *unused){
+	(void)unused;
+	for(unsigned i=0;i<QUEUE_ITEMS;i++){
+		queue_items[i].id=i;
+		while(StreamEnqueue(manager.sendq,&queue_items[i])<0)
+			sched_yield();
+	}
+	return NULL;
+}
+
+static void queue_concurrency(void){
+	pthread_t thread;
+	queue_items=calloc(QUEUE_ITEMS,sizeof(*queue_items));
+	assert(queue_items);
+	assert(pthread_create(&thread,NULL,queue_producer,NULL)==0);
+	for(unsigned i=0;i<QUEUE_ITEMS;i++){
+		tcp_stream *s;
+		while(!(s=StreamDequeue(manager.sendq)))
+			sched_yield();
+		assert(s==&queue_items[i] && s->id==i);
+	}
+	assert(pthread_join(thread,NULL)==0);
+	assert(StreamQueueIsEmpty(manager.sendq));
+	free(queue_items);
+	puts("PASS concurrent queue publication preserves entries and FIFO");
 }
 
 int main(int argc,char **argv){
@@ -201,10 +249,15 @@ int main(int argc,char **argv){
 	manager.closeq_int=CreateInternalStreamQueue(16);
 	manager.resetq_int=CreateInternalStreamQueue(16);
 	subject=new_stream(1);earlier=new_stream(2);later=new_stream(3);publisher=new_stream(4);
+	subject->sndvar->sndbuf=SBInit(NULL,100);
+	subject->sndvar->sndbuf->len=17;
+	subject->sndvar->sndbuf->tail_off=17;
 	manager.flow_cnt=4;
 	if(argc<2 || !strcmp(argv[1],"publication"))
 		publication();
 	if(argc<2 || !strcmp(argv[1],"lifetime"))
 		lifetime();
+	if(argc<2 || !strcmp(argv[1],"queue-concurrency"))
+		queue_concurrency();
 	return 0;
 }

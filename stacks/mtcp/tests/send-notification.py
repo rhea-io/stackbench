@@ -3,7 +3,8 @@
 
 The engine functions under test are extracted verbatim from mtcp/{api.c,core.c,
 tcp_in.c,tcp_stream.c} and the real stream queue implementation from
-mtcp/tcp_stream_queue.c. The test starts no EAL, NIC, peer or VM.
+mtcp/tcp_stream_queue.c. Packet and timer paths are simulated; the test starts
+no EAL, NIC, peer or VM.
 
 Three binaries are built from that single extraction:
   fixed              publication and lifetime scenarios (must pass)
@@ -34,6 +35,8 @@ HISTORICAL_GUARD = """\tif (ret > 0 && !(sndvar->on_sendq || sndvar->on_send_lis
 
 GUARD_START = "\t/* A write that raced the send-list retirement can publish a notification"
 GUARD_END = "\n#if BLOCKING_SUPPORT\n"
+LATE_CLOSE_START = "\t\t/* The owner publishes every successful write before enqueueing close."
+LATE_CLOSE_END = "\n\t\tif (sndvar->sndbuf) {"
 
 
 def section(text, signature):
@@ -47,6 +50,7 @@ def extract(mutation):
     tcp_in = (ROOT / "mtcp/tcp_in.c").read_text()
     tcp_stream = (ROOT / "mtcp/tcp_stream.c").read_text()
     queue = (ROOT / "mtcp/tcp_stream_queue.c").read_text()
+    sendbuf = (ROOT / "mtcp/tcp_send_buffer.c").read_text()
     write = section(api, "ssize_t\nmtcp_write(")
     if "on_sendq" not in write:
         raise SystemExit("mtcp_write no longer publishes a send notification")
@@ -59,6 +63,10 @@ def extract(mutation):
     drain = section(core, "void\nHandleApplicationCalls(")
     if "__atomic_store_n(&stream->sndvar->on_sendq, FALSE" not in drain:
         raise SystemExit("HandleApplicationCalls must clear on_sendq atomically")
+    if mutation == "old-close-order":
+        start = drain.index(LATE_CLOSE_START)
+        end = drain.index(LATE_CLOSE_END, start)
+        drain = (drain[:start] + drain[end:]).replace("\t\ttcp_stream *pending;\n", "", 1)
     destroy = section(tcp_stream, "void\nDestroyTCPStream(")
     start = destroy.index(GUARD_START)
     end = destroy.index(GUARD_END, start)
@@ -68,6 +76,8 @@ def extract(mutation):
         destroy = destroy[:start] + destroy[end + 1:]
     return dict(
         queue=queue.replace("StreamDequeue(stream_queue_t sq)", "NativeStreamDequeue(stream_queue_t sq)"),
+        put=section(sendbuf, "size_t\nSBPut("),
+        copy=section(api, "static inline int\nCopyFromUser("),
         write=write,
         close=section(api, "static inline int\nCloseStreamSocket("),
         appcalls=drain,
@@ -109,9 +119,10 @@ def main():
     includes = [str(args.dpdk_sdk / "include")]
     sanitize = not args.no_sanitize
     with tempfile.TemporaryDirectory(prefix="mtcp-send-notification-") as tmp:
+        print("SIMULATION: packet/timer paths, no NIC or peer")
         tmp = Path(tmp)
         fixed = compile(extract("fixed"), tmp, "fixed", args.cc, includes, sanitize)
-        for scenario in ("publication", "lifetime"):
+        for scenario in ("publication", "lifetime", "queue-concurrency"):
             result = run(fixed, scenario)
             assert result.returncode == 0 and "PASS" in result.stdout, (scenario, result.stdout)
             print(result.stdout.strip())
@@ -120,6 +131,11 @@ def main():
         result = run(stranded, "publication")
         assert result.returncode == 23 and "STRANDED" in result.stdout, ("historical publication", result.returncode, result.stdout)
         print("PASS historical guard strands the write (negative control)")
+
+        early_fin = compile(extract("old-close-order"), tmp, "old-close-order", args.cc, includes, sanitize)
+        result = run(early_fin, "lifetime")
+        assert result.returncode != 0 and "Assertion" in result.stdout, ("historical close order", result.returncode, result.stdout)
+        print("PASS historical close ordering misses the late write (negative control)")
 
         if not sanitize:
             print("SKIP lifetime negative control: needs AddressSanitizer")

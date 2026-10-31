@@ -453,10 +453,12 @@ FlushReadEvents(mtcp_manager_t mtcp, int thresh)
 void
 FlushEpollEvents(mtcp_manager_t mtcp, uint32_t cur_ts)
 {
-	struct mtcp_epoll *ep = mtcp->ep;
+	struct mtcp_epoll *ep;
 
 	pthread_mutex_lock(&mtcp->epoll_lock);
-	if (mtcp->ep == NULL) {
+	ep = mtcp->ep;
+	if (ep == NULL) {
+		pthread_mutex_unlock(&mtcp->epoll_lock);
 		return;
 	}
 
@@ -467,6 +469,12 @@ FlushEpollEvents(mtcp_manager_t mtcp, uint32_t cur_ts)
 		/* while mtcp_queue have events */
 		/* and usr_queue is not full */
 		while (mtcpq->num_events > 0 && usrq->num_events < usrq->size) {
+			socket_map_t socket = &mtcp->smap[mtcpq->events[mtcpq->start].sockid];
+			socket->queued_in_mtcp = FALSE;
+			if (socket->app_visible) {
+				ep->app_visible_mtcp--;
+				socket->app_visible = FALSE;
+			}
 			/* copy the event from mtcp_queue to usr_queue */
 			usrq->events[usrq->end++] = mtcpq->events[mtcpq->start++];
 
@@ -482,7 +490,8 @@ FlushEpollEvents(mtcp_manager_t mtcp, uint32_t cur_ts)
 
 	/* if there are pending events, wake up user */
 	if (ep->waiting && (ep->usr_queue->num_events > 0 ||
-				ep->usr_shadow_queue->num_events > 0)) {
+				ep->usr_shadow_queue->num_events > 0 ||
+				ep->overflow_queue->num_events > 0)) {
 		STAT_COUNT(mtcp->runstat.rounds_epoll);
 		TRACE_EPOLL("Broadcasting events. num: %d, cur_ts: %u, prev_ts: %u\n",
 				ep->usr_queue->num_events, cur_ts, mtcp->ts_last_event);
@@ -523,7 +532,21 @@ HandleApplicationCalls(mtcp_manager_t mtcp, uint32_t cur_ts)
 	control = send = ack = 0;
 	while ((stream = StreamDequeue(mtcp->closeq))) {
 		struct tcp_send_vars *sndvar = stream->sndvar;
+		tcp_stream *pending;
 		sndvar->on_closeq = FALSE;
+
+		/* The owner publishes every successful write before enqueueing close.
+		 * A notification can still have arrived after this round's sendq pass.
+		 * Dispatch through this stream before deciding whether FIN can run. */
+		if (__atomic_load_n(&sndvar->on_sendq, __ATOMIC_ACQUIRE)) {
+			while ((pending = StreamDequeue(mtcp->sendq))) {
+				__atomic_store_n(&pending->sndvar->on_sendq, FALSE,
+						__ATOMIC_RELEASE);
+				AddtoSendList(mtcp, pending);
+				if (pending == stream)
+					break;
+			}
+		}
 
 		if (sndvar->sndbuf) {
 			sndvar->fss = sndvar->sndbuf->head_seq + sndvar->sndbuf->len;
@@ -902,7 +925,8 @@ PendingLocalCloses(mtcp_manager_t mtcp)
 			/* These states are entered only after the peer ACKs our FIN;
 			 * LAST_ACK instead removes the stream on that ACK. */
 			if (stream->state != TCP_ST_FIN_WAIT_2 &&
-					stream->state != TCP_ST_TIME_WAIT && (stream->closed ||
+					stream->state != TCP_ST_TIME_WAIT &&
+					(__atomic_load_n(&stream->closed, __ATOMIC_ACQUIRE) ||
 					stream->state == TCP_ST_FIN_WAIT_1 ||
 					stream->state == TCP_ST_CLOSING ||
 					stream->state == TCP_ST_LAST_ACK))

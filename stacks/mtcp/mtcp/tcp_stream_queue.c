@@ -32,13 +32,14 @@ typedef uint32_t index_type;
 typedef int32_t signed_index_type;
 #endif
 /*---------------------------------------------------------------------------*/
+/* Single producer and consumer; removal requires external exclusion. */
 struct stream_queue
 {
 	index_type _capacity;
-	volatile index_type _head;
-	volatile index_type _tail;
+	index_type _head;
+	index_type _tail;
 
-	struct tcp_stream * volatile * _q;
+	struct tcp_stream **_q;
 };
 /*----------------------------------------------------------------------------*/
 stream_queue_int *
@@ -133,13 +134,8 @@ PrevIndex(stream_queue_t sq, index_type i)
 int
 StreamQueueIsEmpty(stream_queue_t sq)
 {
-	return (sq->_head == sq->_tail);
-}
-/*---------------------------------------------------------------------------*/
-static inline void
-StreamMemoryBarrier(tcp_stream * volatile stream, volatile index_type index)
-{
-	__asm__ volatile("" : : "m" (stream), "m" (index));
+	return __atomic_load_n(&sq->_head, __ATOMIC_ACQUIRE) ==
+			__atomic_load_n(&sq->_tail, __ATOMIC_ACQUIRE);
 }
 /*---------------------------------------------------------------------------*/
 stream_queue_t
@@ -180,14 +176,14 @@ DestroyStreamQueue(stream_queue_t sq)
 int
 StreamEnqueue(stream_queue_t sq, tcp_stream *stream)
 {
-	index_type h = sq->_head;
-	index_type t = sq->_tail;
+	index_type h = __atomic_load_n(&sq->_head, __ATOMIC_ACQUIRE);
+	index_type t = __atomic_load_n(&sq->_tail, __ATOMIC_RELAXED);
 	index_type nt = NextIndex(sq, t);
 
 	if (nt != h) {
 		sq->_q[t] = stream;
-		StreamMemoryBarrier(sq->_q[t], sq->_tail);
-		sq->_tail = nt;
+		/* Publish the entry and all producer writes before it. */
+		__atomic_store_n(&sq->_tail, nt, __ATOMIC_RELEASE);
 		return 0;
 	}
 
@@ -198,13 +194,12 @@ StreamEnqueue(stream_queue_t sq, tcp_stream *stream)
 tcp_stream *
 StreamDequeue(stream_queue_t sq)
 {
-	index_type h = sq->_head;
-	index_type t = sq->_tail;
+	index_type h = __atomic_load_n(&sq->_head, __ATOMIC_RELAXED);
+	index_type t = __atomic_load_n(&sq->_tail, __ATOMIC_ACQUIRE);
 
 	if (h != t) {
 		tcp_stream *stream = sq->_q[h];
-		StreamMemoryBarrier(sq->_q[h], sq->_head);
-		sq->_head = NextIndex(sq, h);
+		__atomic_store_n(&sq->_head, NextIndex(sq, h), __ATOMIC_RELEASE);
 		assert(stream);
 		return stream;
 	}
@@ -217,16 +212,17 @@ StreamDequeue(stream_queue_t sq)
 int
 StreamQueueRemove(stream_queue_t sq, tcp_stream *stream)
 {
-	index_type i, next, tail = sq->_tail;
+	index_type i, next, tail = __atomic_load_n(&sq->_tail, __ATOMIC_RELAXED);
 
-	for (i = sq->_head; i != tail; i = NextIndex(sq, i)) {
+	for (i = __atomic_load_n(&sq->_head, __ATOMIC_RELAXED);
+			i != tail; i = NextIndex(sq, i)) {
 		if (sq->_q[i] != stream)
 			continue;
 		for (next = NextIndex(sq, i); next != tail;
 				i = next, next = NextIndex(sq, next))
 			sq->_q[i] = sq->_q[next];
 		sq->_q[i] = NULL;
-		sq->_tail = i;
+		__atomic_store_n(&sq->_tail, i, __ATOMIC_RELEASE);
 		return TRUE;
 	}
 	return FALSE;
@@ -236,6 +232,7 @@ StreamQueueRemove(stream_queue_t sq, tcp_stream *stream)
 tcp_stream *
 StreamQueuePeek(stream_queue_t sq)
 {
-	return StreamQueueIsEmpty(sq) ? NULL : sq->_q[sq->_head];
+	return StreamQueueIsEmpty(sq) ? NULL :
+			sq->_q[__atomic_load_n(&sq->_head, __ATOMIC_RELAXED)];
 }
 /*---------------------------------------------------------------------------*/

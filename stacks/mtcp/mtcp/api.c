@@ -707,8 +707,7 @@ mtcp_accept(mctx_t mctx, int sockid, struct sockaddr *addr, socklen_t *addrlen)
 	}
 	accepted = StreamDequeue(listener->acceptq);
 	assert(accepted && accepted->on_acceptq && !accepted->socket);
-	socket->stream = accepted;
-	accepted->socket = socket;
+	AttachStreamSocket(mtcp, socket, accepted);
 	accepted->accepted = TRUE;
 	accepted->on_acceptq = FALSE;
 	socket->saddr.sin_family = AF_INET;
@@ -975,16 +974,16 @@ CloseStreamSocket(mctx_t mctx, int sockid)
 		return -1;
 	}
 
-	if (cur_stream->closed) {
+	if (__atomic_load_n(&cur_stream->closed, __ATOMIC_ACQUIRE)) {
 		TRACE_API("Socket %d (Stream %u): already closed stream\n",
 				sockid, cur_stream->id);
 		return 0;
 	}
-	cur_stream->closed = TRUE;
+	__atomic_store_n(&cur_stream->closed, TRUE, __ATOMIC_RELEASE);
 
 	TRACE_API("Stream %d: closing the stream.\n", cur_stream->id);
 
-	cur_stream->socket = NULL;
+	__atomic_store_n(&cur_stream->socket, NULL, __ATOMIC_RELEASE);
 
 	if (cur_stream->state == TCP_ST_CLOSED) {
 		TRACE_API("Stream %d at TCP_ST_CLOSED. destroying the stream.\n",
@@ -1153,7 +1152,7 @@ mtcp_abort(mctx_t mctx, int sockid)
 	TRACE_API("Socket %d: mtcp_abort()\n", sockid);
 
 	FreeSocket(mctx, sockid, FALSE);
-	cur_stream->socket = NULL;
+	__atomic_store_n(&cur_stream->socket, NULL, __ATOMIC_RELEASE);
 
 	if (cur_stream->state == TCP_ST_CLOSED) {
 		TRACE_API("Stream %d: connection already reset.\n", sockid);
@@ -1298,19 +1297,19 @@ mtcp_recv(mctx_t mctx, int sockid, char *buf, size_t len, int flags)
 		return -1;
 	}
 
-	/* stream should be in ESTABLISHED, FIN_WAIT_1, FIN_WAIT_2, CLOSE_WAIT */
+	/* FIN_WAIT keeps the read side open; later states can still hold data. */
 	cur_stream = socket->stream;
         if (!cur_stream ||
 	    !(cur_stream->state >= TCP_ST_ESTABLISHED &&
-	      cur_stream->state <= TCP_ST_CLOSE_WAIT)) {
+	      cur_stream->state <= TCP_ST_TIME_WAIT)) {
 		errno = ENOTCONN;
 		return -1;
 	}
 
 	rcvvar = cur_stream->rcvvar;
 
-	/* if CLOSE_WAIT, return 0 if there is no payload */
-	if (cur_stream->state == TCP_ST_CLOSE_WAIT) {
+	/* The peer's FIN is EOF only after all buffered payload is read. */
+	if (TCPPeerFinished(cur_stream->state)) {
 		if (!rcvvar->rcvbuf)
 			return 0;
 
@@ -1363,7 +1362,8 @@ mtcp_recv(mctx_t mctx, int sockid, char *buf, size_t len, int flags)
 		}
 	}
         /* if waiting for close, notify it if no remaining data */
-	if (cur_stream->state == TCP_ST_CLOSE_WAIT &&
+	if ((socket->epoll & MTCP_EPOLLIN) && !(socket->epoll & MTCP_EPOLLET) &&
+	    TCPPeerFinished(cur_stream->state) &&
 	    rcvvar->rcvbuf->merged_len == 0 && ret > 0) {
 		event_remaining = TRUE;
 	}
@@ -1441,19 +1441,19 @@ mtcp_readv(mctx_t mctx, int sockid, const struct iovec *iov, int numIOV)
 		return -1;
 	}
 
-	/* stream should be in ESTABLISHED, FIN_WAIT_1, FIN_WAIT_2, CLOSE_WAIT */
+	/* FIN_WAIT keeps the read side open; later states can still hold data. */
 	cur_stream = socket->stream;
 	if (!cur_stream ||
 			!(cur_stream->state >= TCP_ST_ESTABLISHED &&
-			  cur_stream->state <= TCP_ST_CLOSE_WAIT)) {
+			  cur_stream->state <= TCP_ST_TIME_WAIT)) {
 		errno = ENOTCONN;
 		return -1;
 	}
 
 	rcvvar = cur_stream->rcvvar;
 
-	/* if CLOSE_WAIT, return 0 if there is no payload */
-	if (cur_stream->state == TCP_ST_CLOSE_WAIT) {
+	/* The peer's FIN is EOF only after all buffered payload is read. */
+	if (TCPPeerFinished(cur_stream->state)) {
 		if (!rcvvar->rcvbuf)
 			return 0;
 
@@ -1508,7 +1508,7 @@ mtcp_readv(mctx_t mctx, int sockid, const struct iovec *iov, int numIOV)
 		}
 	}
 	/* if waiting for close, notify it if no remaining data */
-	if (cur_stream->state == TCP_ST_CLOSE_WAIT &&
+	if (TCPPeerFinished(cur_stream->state) &&
 			rcvvar->rcvbuf->merged_len == 0 && bytes_read > 0) {
 		event_remaining = TRUE;
 	}

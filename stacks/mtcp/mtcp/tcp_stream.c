@@ -145,24 +145,32 @@ EqualSID(const void *f1, const void *f2) {
 inline void
 RaiseReadEvent(mtcp_manager_t mtcp, tcp_stream *stream)
 {
-	if (stream->socket) {
-		if (stream->socket->epoll & MTCP_EPOLLIN) {
-			AddEpollEvent(mtcp, mtcp->ep,
-					MTCP_EVENT_QUEUE, stream->socket, MTCP_EPOLLIN);
-			#if defined (TRACEPOINT_ENABLED)
-				if (lttng_ust_tracepoint_enabled(mTCP, raise_epollin)) {
-					lttng_ust_do_tracepoint(mTCP, raise_epollin, stream->id, stream->socket->id);
-				}
-			#endif
+	socket_map_t socket = __atomic_load_n(&stream->socket, __ATOMIC_ACQUIRE);
+	if (socket) {
+		uint64_t generation = stream->socket_generation;
+#if defined (TRACEPOINT_ENABLED)
+		uint32_t stream_id = stream->id;
+		int socket_id = socket->id;
+		int published;
+#endif
 #if BLOCKING_SUPPORT
-		} else if (!(stream->socket->opts & MTCP_NONBLOCK)) {
+		if (!(socket->epoll & MTCP_EPOLLIN) && !(socket->opts & MTCP_NONBLOCK)) {
 			if (!stream->on_rcv_br_list) {
 				stream->on_rcv_br_list = TRUE;
 				TAILQ_INSERT_TAIL(&mtcp->rcv_br_list, stream, rcvvar->rcv_br_link);
 				mtcp->rcv_br_list_cnt++;
 			}
-#endif
 		}
+#endif
+#if defined (TRACEPOINT_ENABLED)
+		published =
+#endif
+		AddEpollStreamEvent(mtcp, socket, (uintptr_t)stream, generation, MTCP_EPOLLIN);
+#if defined (TRACEPOINT_ENABLED)
+		if (published && lttng_ust_tracepoint_enabled(mTCP, raise_epollin)) {
+			lttng_ust_do_tracepoint(mTCP, raise_epollin, stream_id, socket_id);
+		}
+#endif
 	} else {
 		TRACE_EPOLL("Stream %d: Raising read without a socket!\n", stream->id);
 	}
@@ -171,19 +179,19 @@ RaiseReadEvent(mtcp_manager_t mtcp, tcp_stream *stream)
 inline void
 RaiseWriteEvent(mtcp_manager_t mtcp, tcp_stream *stream)
 {
-	if (stream->socket) {
-		if (stream->socket->epoll & MTCP_EPOLLOUT) {
-			AddEpollEvent(mtcp, mtcp->ep,
-					MTCP_EVENT_QUEUE, stream->socket, MTCP_EPOLLOUT);
+	socket_map_t socket = __atomic_load_n(&stream->socket, __ATOMIC_ACQUIRE);
+	if (socket) {
+		uint64_t generation = stream->socket_generation;
 #if BLOCKING_SUPPORT
-		} else if (!(stream->socket->opts & MTCP_NONBLOCK)) {
+		if (!(socket->epoll & MTCP_EPOLLOUT) && !(socket->opts & MTCP_NONBLOCK)) {
 			if (!stream->on_snd_br_list) {
 				stream->on_snd_br_list = TRUE;
 				TAILQ_INSERT_TAIL(&mtcp->snd_br_list, stream, sndvar->snd_br_link);
 				mtcp->snd_br_list_cnt++;
 			}
-#endif
 		}
+#endif
+		AddEpollStreamEvent(mtcp, socket, (uintptr_t)stream, generation, MTCP_EPOLLOUT);
 	} else {
 		TRACE_EPOLL("Stream %d: Raising write without a socket!\n", stream->id);
 	}
@@ -192,17 +200,16 @@ RaiseWriteEvent(mtcp_manager_t mtcp, tcp_stream *stream)
 inline void
 RaiseCloseEvent(mtcp_manager_t mtcp, tcp_stream *stream)
 {
-	if (stream->socket) {
-		if (stream->socket->epoll & MTCP_EPOLLRDHUP) {
-			AddEpollEvent(mtcp, mtcp->ep,
-					MTCP_EVENT_QUEUE, stream->socket, MTCP_EPOLLRDHUP);
-		} else if (stream->socket->epoll & MTCP_EPOLLIN) {
-			AddEpollEvent(mtcp, mtcp->ep,
-					MTCP_EVENT_QUEUE, stream->socket, MTCP_EPOLLIN);
+	/* Snapshot before taking the queue lock. The engine owns stream here, but
+	 * the application may close and recycle its socket while publication waits. */
+	socket_map_t socket = __atomic_load_n(&stream->socket, __ATOMIC_ACQUIRE);
+	if (socket) {
+		uint64_t generation = stream->socket_generation;
+		int peer_finished = TCPPeerFinished(atomic_load_explicit(&stream->state,
+				memory_order_acquire));
 #if BLOCKING_SUPPORT
-		} else if (!(stream->socket->opts & MTCP_NONBLOCK)) {
-			//pthread_cond_signal(&stream->rcvvar->read_cond);
-			//pthread_cond_signal(&stream->sndvar->write_cond);
+		if (!(socket->epoll & (MTCP_EPOLLIN | MTCP_EPOLLRDHUP)) &&
+				!(socket->opts & MTCP_NONBLOCK)) {
 			if (!stream->on_rcv_br_list) {
 				stream->on_rcv_br_list = TRUE;
 				TAILQ_INSERT_TAIL(&mtcp->rcv_br_list, stream, rcvvar->rcv_br_link);
@@ -213,22 +220,20 @@ RaiseCloseEvent(mtcp_manager_t mtcp, tcp_stream *stream)
 				TAILQ_INSERT_TAIL(&mtcp->snd_br_list, stream, sndvar->snd_br_link);
 				mtcp->snd_br_list_cnt++;
 			}
-#endif
 		}
-	} else {
-		TRACE_EPOLL("Stream %d: Raising close without a socket!\n", stream->id);
+#endif
+		AddEpollStreamCloseEvent(mtcp, socket, (uintptr_t)stream, generation, peer_finished);
 	}
 }
 /*---------------------------------------------------------------------------*/
 inline void
 RaiseErrorEvent(mtcp_manager_t mtcp, tcp_stream *stream)
 {
-	if (stream->socket) {
-		if (stream->socket->epoll & MTCP_EPOLLERR) {
-			AddEpollEvent(mtcp, mtcp->ep,
-					MTCP_EVENT_QUEUE, stream->socket, MTCP_EPOLLERR);
+	socket_map_t socket = __atomic_load_n(&stream->socket, __ATOMIC_ACQUIRE);
+	if (socket) {
+		uint64_t generation = stream->socket_generation;
 #if BLOCKING_SUPPORT
-		} else if (!(stream->socket->opts & MTCP_NONBLOCK)) {
+		if (!(socket->epoll & MTCP_EPOLLERR) && !(socket->opts & MTCP_NONBLOCK)) {
 			if (!stream->on_rcv_br_list) {
 				stream->on_rcv_br_list = TRUE;
 				TAILQ_INSERT_TAIL(&mtcp->rcv_br_list, stream, rcvvar->rcv_br_link);
@@ -239,8 +244,9 @@ RaiseErrorEvent(mtcp_manager_t mtcp, tcp_stream *stream)
 				TAILQ_INSERT_TAIL(&mtcp->snd_br_list, stream, sndvar->snd_br_link);
 				mtcp->snd_br_list_cnt++;
 			}
-#endif
 		}
+#endif
+		AddEpollStreamEvent(mtcp, socket, (uintptr_t)stream, generation, MTCP_EPOLLERR);
 	} else {
 		TRACE_EPOLL("Stream %d: Raising error without a socket!\n", stream->id);
 	}
@@ -316,10 +322,8 @@ CreateTCPStream(mtcp_manager_t mtcp, socket_map_t socket, int type,
 
 	pthread_mutex_unlock(&mtcp->ctx->flow_pool_lock);
 
-	if (socket) {
-		stream->socket = socket;
-		socket->stream = stream;
-	}
+	if (socket)
+		AttachStreamSocket(mtcp, socket, stream);
 
 	stream->stream_type = type;
 	stream->state = TCP_ST_LISTEN;
@@ -464,7 +468,7 @@ DestroyTCPStream(mtcp_manager_t mtcp, tcp_stream *stream)
 	int ret;
 
 	/* Retirement on loss is not proof that the peer received our FIN. */
-	if (mtcp->ctx->done && stream->closed &&
+	if (mtcp->ctx->done && __atomic_load_n(&stream->closed, __ATOMIC_ACQUIRE) &&
 			(stream->close_reason == TCP_CONN_FAIL ||
 			 stream->close_reason == TCP_CONN_LOST ||
 			 stream->close_reason == TCP_TIMEDOUT))
@@ -730,7 +734,8 @@ DumpStream(mtcp_manager_t mtcp, tcp_stream *stream)
 			stream->on_rcv_br_list, stream->on_snd_br_list,
 			__atomic_load_n(&sndvar->on_sendq, __ATOMIC_ACQUIRE),
 			sndvar->on_ackq,
-			stream->closed, sndvar->on_closeq, sndvar->on_closeq_int,
+			__atomic_load_n(&stream->closed, __ATOMIC_ACQUIRE),
+			sndvar->on_closeq, sndvar->on_closeq_int,
 			sndvar->on_resetq, sndvar->on_resetq_int,
 			stream->have_reset, sndvar->is_fin_sent,
 			sndvar->is_fin_ackd, stream->saw_timestamp, stream->sack_permit,

@@ -4,6 +4,7 @@
 #include <netinet/ip.h>
 #include <linux/tcp.h>
 #include <sys/queue.h>
+#include <stdatomic.h>
 
 #include "mtcp.h"
 #if RATE_LIMIT_ENABLED || PACING_ENABLED
@@ -163,6 +164,7 @@ struct tcp_send_vars
 typedef struct tcp_stream
 {
 	socket_map_t socket;
+	uint64_t socket_generation;	/* allocation associated with socket */
 	/* Only the engine changes membership; accept_lock protects handoff. */
 	struct tcp_listener *listener;
 	TAILQ_ENTRY(tcp_stream) listener_link;
@@ -177,7 +179,7 @@ typedef struct tcp_stream
 	uint16_t sport;			/* in network order */
 	uint16_t dport;			/* in network order */
 
-	uint8_t state;			/* tcp state */
+	_Atomic uint8_t state;		/* tcp state, observed by registration */
 	uint8_t close_reason;	/* close reason */
 	uint8_t on_hash_table;
 	uint8_t on_timewait_list;

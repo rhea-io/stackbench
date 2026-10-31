@@ -649,10 +649,11 @@ ProcessTCPPayload(mtcp_manager_t mtcp, tcp_stream *cur_stream,
 		TRACE_ERROR("Cannot merge payload. reason: %d\n", ret);
 	}
 
-	/* discard the buffer if the state is FIN_WAIT_1 or FIN_WAIT_2,
-	   meaning that the connection is already closed by the application */
-	if (cur_stream->state == TCP_ST_FIN_WAIT_1 ||
-			cur_stream->state == TCP_ST_FIN_WAIT_2) {
+	/* A full close has no reader. A write-side shutdown still owns its
+	 * descriptor and must retain the peer's response. */
+	if ((cur_stream->state == TCP_ST_FIN_WAIT_1 ||
+			cur_stream->state == TCP_ST_FIN_WAIT_2) &&
+			__atomic_load_n(&cur_stream->closed, __ATOMIC_ACQUIRE)) {
 		RBRemove(mtcp->rbm_rcv,
 				rcvvar->rcvbuf, rcvvar->rcvbuf->merged_len, AT_MTCP);
 	}
@@ -677,7 +678,10 @@ ProcessTCPPayload(mtcp_manager_t mtcp, tcp_stream *cur_stream,
 			cur_stream->socket? cur_stream->socket->epoll & MTCP_EPOLLIN : 0,
 			cur_stream->socket? cur_stream->socket->epoll & MTCP_EPOLLOUT : 0);
 
-	if (cur_stream->state == TCP_ST_ESTABLISHED) {
+	if (cur_stream->state == TCP_ST_ESTABLISHED ||
+			((cur_stream->state == TCP_ST_FIN_WAIT_1 ||
+			  cur_stream->state == TCP_ST_FIN_WAIT_2) &&
+			 !__atomic_load_n(&cur_stream->closed, __ATOMIC_ACQUIRE))) {
 		RaiseReadEvent(mtcp, cur_stream);
 	}
 
@@ -981,13 +985,13 @@ Handle_TCP_ST_ESTABLISHED (mtcp_manager_t mtcp, uint32_t cur_ts,
 		/* process the FIN only if the sequence is valid */
 		/* FIN packet is allowed to push payload (should we check for PSH flag)? */
 		if (seq + payloadlen == cur_stream->rcv_nxt) {
-			cur_stream->state = TCP_ST_CLOSE_WAIT;
+			atomic_store_explicit(&cur_stream->state, TCP_ST_CLOSE_WAIT, memory_order_release);
 			TRACE_STATE("Stream %d: TCP_ST_CLOSE_WAIT\n", cur_stream->id);
 			cur_stream->rcv_nxt++;
 			AddtoControlList(mtcp, cur_stream, cur_ts);
 
 			/* notify FIN to application */
-			RaiseReadEvent(mtcp, cur_stream);
+			RaiseCloseEvent(mtcp, cur_stream);
 		} else {
 			EnqueueACK(mtcp, cur_stream, cur_ts, ACK_OPT_NOW);
 			return;
@@ -1116,8 +1120,11 @@ Handle_TCP_ST_FIN_WAIT_1 (mtcp_manager_t mtcp, uint32_t cur_ts,
 	}
 
 	if (payloadlen > 0) {
-		if (ProcessTCPPayload(mtcp, cur_stream,
-				cur_ts, payload, seq, payloadlen)) {
+		int ret = ProcessTCPPayload(mtcp, cur_stream,
+				cur_ts, payload, seq, payloadlen);
+		if (ret == ERROR)
+			return;
+		if (ret) {
 			/* if return is TRUE, send ACK */
 			EnqueueACK(mtcp, cur_stream, cur_ts, ACK_OPT_AGGREGATE);
 		} else {
@@ -1132,15 +1139,16 @@ Handle_TCP_ST_FIN_WAIT_1 (mtcp_manager_t mtcp, uint32_t cur_ts,
 			cur_stream->rcv_nxt++;
 
 			if (cur_stream->state == TCP_ST_FIN_WAIT_1) {
-				cur_stream->state = TCP_ST_CLOSING;
+				atomic_store_explicit(&cur_stream->state, TCP_ST_CLOSING, memory_order_release);
 				TRACE_STATE("Stream %d: TCP_ST_CLOSING\n", cur_stream->id);
 
 			} else if (cur_stream->state == TCP_ST_FIN_WAIT_2) {
-				cur_stream->state = TCP_ST_TIME_WAIT;
+				atomic_store_explicit(&cur_stream->state, TCP_ST_TIME_WAIT, memory_order_release);
 				TRACE_STATE("Stream %d: TCP_ST_TIME_WAIT\n", cur_stream->id);
 				AddtoTimewaitList(mtcp, cur_stream, cur_ts);
 			}
 			AddtoControlList(mtcp, cur_stream, cur_ts);
+			RaiseCloseEvent(mtcp, cur_stream);
 		}
 	}
 }
@@ -1162,8 +1170,11 @@ Handle_TCP_ST_FIN_WAIT_2 (mtcp_manager_t mtcp, uint32_t cur_ts,
 	}
 
 	if (payloadlen > 0) {
-		if (ProcessTCPPayload(mtcp, cur_stream,
-				cur_ts, payload, seq, payloadlen)) {
+		int ret = ProcessTCPPayload(mtcp, cur_stream,
+				cur_ts, payload, seq, payloadlen);
+		if (ret == ERROR)
+			return;
+		if (ret) {
 			/* if return is TRUE, send ACK */
 			EnqueueACK(mtcp, cur_stream, cur_ts, ACK_OPT_AGGREGATE);
 		} else {
@@ -1175,12 +1186,13 @@ Handle_TCP_ST_FIN_WAIT_2 (mtcp_manager_t mtcp, uint32_t cur_ts,
 		/* process the FIN only if the sequence is valid */
 		/* FIN packet is allowed to push payload (should we check for PSH flag)? */
 		if (seq + payloadlen == cur_stream->rcv_nxt) {
-			cur_stream->state = TCP_ST_TIME_WAIT;
+			atomic_store_explicit(&cur_stream->state, TCP_ST_TIME_WAIT, memory_order_release);
 			cur_stream->rcv_nxt++;
 			TRACE_STATE("Stream %d: TCP_ST_TIME_WAIT\n", cur_stream->id);
 
 			AddtoTimewaitList(mtcp, cur_stream, cur_ts);
 			AddtoControlList(mtcp, cur_stream, cur_ts);
+			RaiseCloseEvent(mtcp, cur_stream);
 		}
 #if 0
 	} else {

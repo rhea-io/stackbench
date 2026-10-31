@@ -87,6 +87,14 @@ enum tcp_state
 	TCP_ST_TIME_WAIT	= 10
 };
 
+/* States entered after the peer's FIN has been accepted in sequence. */
+static inline int
+TCPPeerFinished(uint8_t state)
+{
+	return state == TCP_ST_CLOSE_WAIT || state == TCP_ST_CLOSING ||
+			state == TCP_ST_LAST_ACK || state == TCP_ST_TIME_WAIT;
+}
+
 enum tcp_option
 {
 	TCP_OPT_END			= 0,

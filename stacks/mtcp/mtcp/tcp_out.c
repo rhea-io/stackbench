@@ -276,7 +276,8 @@ SendTCPPacket(struct mtcp_manager *mtcp, tcp_stream *cur_stream,
 
 		if (cur_stream->sndvar->fss == 0) {
 			TRACE_ERROR("Stream %u: not fss set. closed: %u\n",
-					cur_stream->id, cur_stream->closed);
+					cur_stream->id,
+					__atomic_load_n(&cur_stream->closed, __ATOMIC_ACQUIRE));
 		}
 		tcph->seq = htonl(cur_stream->sndvar->fss);
 		cur_stream->sndvar->is_fin_sent = TRUE;
@@ -654,19 +655,25 @@ SendControlPacket(mtcp_manager_t mtcp, tcp_stream *cur_stream, uint32_t cur_ts)
 		ret = SendTCPPacket(mtcp, cur_stream, cur_ts, TCP_FLAG_ACK, NULL, 0);
 
 	} else if (cur_stream->state == TCP_ST_CLOSING) {
-		if (sndvar->is_fin_sent) {
-			/* if the sequence is for FIN, send FIN */
-			if (cur_stream->snd_nxt == sndvar->fss) {
-				ret = SendTCPPacket(mtcp, cur_stream, cur_ts,
-						TCP_FLAG_FIN | TCP_FLAG_ACK, NULL, 0);
-			} else {
-				ret = SendTCPPacket(mtcp, cur_stream, cur_ts,
-						TCP_FLAG_ACK, NULL, 0);
-			}
-		} else {
-			/* if FIN is not sent, send fin with ack */
+		/* A peer FIN can arrive before our queued data has been sent. ACK it
+		 * without putting our FIN ahead of that data; the send-list completion
+		 * (or retransmission timer) schedules the FIN afterwards. */
+		if (TCP_SEQ_LT(cur_stream->snd_nxt, sndvar->fss) ||
+				(!sndvar->is_fin_sent &&
+				 (sndvar->on_send_list || sndvar->on_ack_list))) {
+			/* This ACK consumes the control entry. Preserve the pending FIN
+			 * until both the data and ACK lists have drained, including when
+			 * close was deferred through closeq_int. */
+			cur_stream->control_list_waiting = TRUE;
+			if (TCP_SEQ_LT(cur_stream->snd_nxt, sndvar->fss) &&
+					!sndvar->on_send_list)
+				AddtoSendList(mtcp, cur_stream);
+			ret = SendTCPPacket(mtcp, cur_stream, cur_ts, TCP_FLAG_ACK, NULL, 0);
+		} else if (!sndvar->is_fin_sent || cur_stream->snd_nxt == sndvar->fss) {
 			ret = SendTCPPacket(mtcp, cur_stream, cur_ts,
 					TCP_FLAG_FIN | TCP_FLAG_ACK, NULL, 0);
+		} else {
+			ret = SendTCPPacket(mtcp, cur_stream, cur_ts, TCP_FLAG_ACK, NULL, 0);
 		}
 
 	} else if (cur_stream->state == TCP_ST_TIME_WAIT) {
@@ -784,6 +791,7 @@ WriteTCPDataList(mtcp_manager_t mtcp,
 				}
 			} else if (cur_stream->state == TCP_ST_CLOSE_WAIT ||
 					cur_stream->state == TCP_ST_FIN_WAIT_1 ||
+					cur_stream->state == TCP_ST_CLOSING ||
 					cur_stream->state == TCP_ST_LAST_ACK) {
 				ret = FlushTCPSendingBuffer(mtcp, cur_stream, cur_ts);
 			} else {
@@ -866,10 +874,14 @@ WriteTCPACKList(mtcp_manager_t mtcp,
 					cur_stream->state == TCP_ST_CLOSE_WAIT ||
 					cur_stream->state == TCP_ST_FIN_WAIT_1 ||
 					cur_stream->state == TCP_ST_FIN_WAIT_2 ||
+					cur_stream->state == TCP_ST_CLOSING ||
+					cur_stream->state == TCP_ST_LAST_ACK ||
 					cur_stream->state == TCP_ST_TIME_WAIT) {
-				/* TIMEWAIT is possible since the ack is queued
-				   at FIN_WAIT_2 */
-				if (cur_stream->rcvvar->rcvbuf) {
+				/* A zero-window probe is valid even after the peer's FIN,
+				 * when rcv_nxt is one past the end of the receive buffer. */
+				if (cur_stream->sndvar->is_wack) {
+					to_ack = TRUE;
+				} else if (cur_stream->rcvvar->rcvbuf) {
 					if (TCP_SEQ_LEQ(cur_stream->rcv_nxt,
 								cur_stream->rcvvar->rcvbuf->head_seq +
 								cur_stream->rcvvar->rcvbuf->merged_len)) {
@@ -925,7 +937,8 @@ WriteTCPACKList(mtcp_manager_t mtcp,
 			}
 
 			if (cur_stream->control_list_waiting) {
-				if (!cur_stream->sndvar->on_send_list) {
+				if (!cur_stream->sndvar->on_send_list &&
+						!cur_stream->sndvar->on_ack_list) {
 					cur_stream->control_list_waiting = FALSE;
 					AddtoControlList(mtcp, cur_stream, cur_ts);
 				}
@@ -1079,7 +1092,9 @@ EnqueueACK(mtcp_manager_t mtcp,
 	if (!(cur_stream->state == TCP_ST_ESTABLISHED ||
 			cur_stream->state == TCP_ST_CLOSE_WAIT ||
 			cur_stream->state == TCP_ST_FIN_WAIT_1 ||
-			cur_stream->state == TCP_ST_FIN_WAIT_2)) {
+			cur_stream->state == TCP_ST_FIN_WAIT_2 ||
+			cur_stream->state == TCP_ST_CLOSING ||
+			cur_stream->state == TCP_ST_LAST_ACK)) {
 		TRACE_DBG("Stream %u: Enqueueing ack at state %s\n",
 				cur_stream->id, TCPStateToString(cur_stream));
 	}

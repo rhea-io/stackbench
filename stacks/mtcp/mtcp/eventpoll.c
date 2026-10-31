@@ -51,7 +51,7 @@ EventToString(uint32_t event)
 			return event_str[6];
 			break;
 		default:
-			assert(0);
+			return "MULTIPLE";
 	}
 
 	assert(0);
@@ -169,12 +169,20 @@ mtcp_epoll_create(mctx_t mctx, int size)
 		return -1;
 	}
 
+	ep->overflow_queue = CreateEventQueue(CONFIG.max_concurrency);
+	if (!ep->overflow_queue) {
+		DestroyEventQueue(ep->mtcp_queue);
+		DestroyEventQueue(ep->usr_shadow_queue);
+		DestroyEventQueue(ep->usr_queue);
+		FreeSocket(mctx, epsocket->id, FALSE);
+		free(ep);
+		return -1;
+	}
+
 	TRACE_EPOLL("epoll structure of size %d created.\n", size);
 
-	mtcp->ep = ep;
-	epsocket->ep = ep;
-
 	if (pthread_mutex_init(&mtcp->epoll_lock, NULL)) {
+		DestroyEventQueue(ep->overflow_queue);
 		DestroyEventQueue(ep->mtcp_queue);
 		DestroyEventQueue(ep->usr_shadow_queue);
 		DestroyEventQueue(ep->usr_queue);
@@ -183,6 +191,8 @@ mtcp_epoll_create(mctx_t mctx, int size)
 		return -1;
 	}
 	if (pthread_cond_init(&ep->epoll_cond, NULL)) {
+		pthread_mutex_destroy(&mtcp->epoll_lock);
+		DestroyEventQueue(ep->overflow_queue);
 		DestroyEventQueue(ep->mtcp_queue);
 		DestroyEventQueue(ep->usr_shadow_queue);
 		DestroyEventQueue(ep->usr_queue);
@@ -191,6 +201,8 @@ mtcp_epoll_create(mctx_t mctx, int size)
 		return -1;
 	}
 
+	mtcp->ep = ep;
+	epsocket->ep = ep;
 	return epsocket->id;
 }
 /*----------------------------------------------------------------------------*/
@@ -199,6 +211,7 @@ CloseEpollSocket(mctx_t mctx, int epid)
 {
 	mtcp_manager_t mtcp;
 	struct mtcp_epoll *ep;
+	int i;
 
 	mtcp = GetMTCPManager(mctx);
 	if (!mtcp) {
@@ -216,6 +229,15 @@ CloseEpollSocket(mctx_t mctx, int epid)
 	DestroyEventQueue(ep->usr_queue);
 	DestroyEventQueue(ep->usr_shadow_queue);
 	DestroyEventQueue(ep->mtcp_queue);
+	DestroyEventQueue(ep->overflow_queue);
+	for (i = 0; i < CONFIG.max_concurrency; i++) {
+		mtcp->smap[i].epoll = MTCP_EPOLLNONE;
+		mtcp->smap[i].events = 0;
+		mtcp->smap[i].fin_events = 0;
+		mtcp->smap[i].epoll_queued = FALSE;
+		mtcp->smap[i].queued_in_mtcp = FALSE;
+		mtcp->smap[i].app_visible = FALSE;
+	}
 
 	mtcp->ep = NULL;
 	mtcp->smap[epid].ep = NULL;
@@ -240,11 +262,15 @@ RaisePendingStreamEvents(mtcp_manager_t mtcp,
 		struct mtcp_epoll *ep, socket_map_t socket)
 {
 	tcp_stream *stream = socket->stream;
+	uint8_t state;
+	int peer_finished;
 
 	if (!stream)
 		return -1;
-	if (stream->state < TCP_ST_ESTABLISHED)
+	state = atomic_load_explicit(&stream->state, memory_order_acquire);
+	if (state < TCP_ST_ESTABLISHED)
 		return -1;
+	peer_finished = TCPPeerFinished(state);
 
 	TRACE_EPOLL("Stream %d at state %s\n",
 			stream->id, TCPStateToString(stream));
@@ -254,21 +280,29 @@ RaisePendingStreamEvents(mtcp_manager_t mtcp,
 		struct tcp_recv_vars *rcvvar = stream->rcvvar;
 		if (rcvvar->rcvbuf && rcvvar->rcvbuf->merged_len > 0) {
 			TRACE_EPOLL("Socket %d: Has existing payloads\n", socket->id);
-			AddEpollEvent(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLIN);
+			AddEpollEventLocked(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLIN);
 			#if defined (TRACEPOINT_ENABLED)
 				if (lttng_ust_tracepoint_enabled(mTCP, raise_epollin)) {
-					lttng_ust_do_tracepoint(mTCP, raise_epollin, stream->id, stream->socket->id);
+					lttng_ust_do_tracepoint(mTCP, raise_epollin, stream->id, socket->id);
 				}
 			#endif
-		} else if (stream->state == TCP_ST_CLOSE_WAIT) {
+		} else if (peer_finished) {
 			TRACE_EPOLL("Socket %d: Waiting for close\n", socket->id);
-			AddEpollEvent(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLIN);
+			AddEpollEventLocked(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLIN);
 			#if defined (TRACEPOINT_ENABLED)
 				if (lttng_ust_tracepoint_enabled(mTCP, raise_epollin)) {
-					lttng_ust_do_tracepoint(mTCP, raise_epollin, stream->id, stream->socket->id);
+					lttng_ust_do_tracepoint(mTCP, raise_epollin, stream->id, socket->id);
 				}
 			#endif
 		}
+	}
+
+	if (peer_finished) {
+		uint32_t fin_events = socket->epoll & (MTCP_EPOLLIN | MTCP_EPOLLRDHUP);
+		if (fin_events & MTCP_EPOLLRDHUP)
+			AddEpollEventLocked(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLRDHUP);
+		/* The producer may still be waiting to publish this same FIN. */
+		socket->fin_events |= fin_events;
 	}
 
 	/* same thing to the write event */
@@ -277,7 +311,7 @@ RaisePendingStreamEvents(mtcp_manager_t mtcp,
 		if (!sndvar->sndbuf || (sndvar->sndbuf && sndvar->snd_wnd > 0)) {
 			if (!(socket->events & MTCP_EPOLLOUT)) {
 				TRACE_EPOLL("Socket %d: Adding write event\n", socket->id);
-				AddEpollEvent(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLOUT);
+				AddEpollEventLocked(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLOUT);
 			}
 		}
 	}
@@ -296,13 +330,27 @@ RaisePendingListenerEvents(mtcp_manager_t mtcp,
 	if (socket->epoll & MTCP_EPOLLIN) {
 		if (!(socket->epoll & MTCP_EPOLLET) &&
 			!StreamQueueIsEmpty(listener->acceptq)) {
-			AddEpollEvent(mtcp, mtcp->ep,
+			AddEpollEventLocked(mtcp, mtcp->ep,
 					USR_SHADOW_EVENT_QUEUE,
 					listener->socket, MTCP_EPOLLIN);
 		}
 	}
 
 	return 0;
+}
+/*----------------------------------------------------------------------------*/
+/* An app-raised bit must make an existing engine entry visible to waiters. */
+static void
+MakeEpollEventAppVisible(struct mtcp_epoll *ep, socket_map_t socket)
+{
+	if (!(socket->events & socket->epoll))
+		return;
+	if (socket->queued_in_mtcp && !socket->app_visible) {
+		socket->app_visible = TRUE;
+		ep->app_visible_mtcp++;
+	}
+	if (ep->waiting)
+		pthread_cond_signal(&ep->epoll_cond);
 }
 /*----------------------------------------------------------------------------*/
 int
@@ -347,9 +395,11 @@ mtcp_epoll_ctl(mctx_t mctx, int epid,
 		return -1;
 	}
 	socket = &mtcp->smap[sockid];
+	pthread_mutex_lock(&mtcp->epoll_lock);
 
 	if (op == MTCP_EPOLL_CTL_ADD) {
 		if (socket->epoll) {
+			pthread_mutex_unlock(&mtcp->epoll_lock);
 			errno = EEXIST;
 			return -1;
 		}
@@ -359,6 +409,7 @@ mtcp_epoll_ctl(mctx_t mctx, int epid,
 		events |= (MTCP_EPOLLERR | MTCP_EPOLLHUP);
 		socket->ep_data = event->data;
 		socket->epoll = events;
+		socket->fin_events = 0;
 
 		TRACE_EPOLL("Adding epoll socket %d(type %d, data: %lx) ET: %u, IN: %u, OUT: %u\n",
 				socket->id, socket->socktype, event->data.u64, socket->epoll & MTCP_EPOLLET,
@@ -383,6 +434,8 @@ mtcp_epoll_ctl(mctx_t mctx, int epid,
 		events |= (MTCP_EPOLLERR | MTCP_EPOLLHUP);
 		socket->ep_data = event->data;
 		socket->epoll = events;
+		socket->events &= events;
+		socket->fin_events = 0;
 
 		if (socket->socktype == MTCP_SOCK_STREAM) {
 			RaisePendingStreamEvents(mtcp, ep, socket);
@@ -391,16 +444,23 @@ mtcp_epoll_ctl(mctx_t mctx, int epid,
 		} else if (socket->socktype == MTCP_SOCK_LISTENER) {
 			RaisePendingListenerEvents(mtcp, ep, socket);
 		}
+		/* MOD rearms even a bit already pending in the engine queue. */
+		if (socket->epoll_queued)
+			MakeEpollEventAppVisible(ep, socket);
 
 	} else if (op == MTCP_EPOLL_CTL_DEL) {
 		if (!socket->epoll) {
+			pthread_mutex_unlock(&mtcp->epoll_lock);
 			errno = ENOENT;
 			return -1;
 		}
 
 		socket->epoll = MTCP_EPOLLNONE;
+		socket->events = 0;
+		socket->fin_events = 0;
 	}
 
+	pthread_mutex_unlock(&mtcp->epoll_lock);
 	return 0;
 }
 /*----------------------------------------------------------------------------*/
@@ -420,6 +480,53 @@ RearmLevelTriggeredEvents(mctx_t mctx, int epid, mtcp_manager_t mtcp,
 	}
 }
 /*----------------------------------------------------------------------------*/
+static int
+ConsumeEpollQueue(mctx_t mctx, int epid, mtcp_manager_t mtcp,
+		struct mtcp_epoll *ep, struct event_queue *eq, int *remaining,
+		struct mtcp_epoll_event *events, int maxevents)
+{
+	int delivered = 0;
+
+	while (*remaining > 0 && delivered < maxevents) {
+		socket_map_t socket = &mtcp->smap[eq->events[eq->start].sockid];
+		uint32_t ready = socket->events & socket->epoll;
+		int valid = socket->socktype != MTCP_SOCK_UNUSED && ready;
+
+		/* Every queued socket has one entry, even if more bits arrived on
+		 * another queue. Clear it before level-triggered rearming. */
+		(*remaining)--;
+		if (eq == ep->mtcp_queue) {
+			socket->queued_in_mtcp = FALSE;
+			if (socket->app_visible) {
+				ep->app_visible_mtcp--;
+				socket->app_visible = FALSE;
+			}
+		}
+		socket->events = 0;
+		socket->epoll_queued = FALSE;
+		eq->start = (eq->start + 1) % eq->size;
+		eq->num_events--;
+		if (!valid) {
+			ep->stat.invalidated++;
+			continue;
+		}
+
+		events[delivered].events = ready;
+		events[delivered].data = socket->ep_data;
+		delivered++;
+		ep->stat.handled++;
+#if defined (TRACEPOINT_ENABLED)
+		if (lttng_ust_tracepoint_enabled(mTCP, consume_epollin)) {
+			lttng_ust_do_tracepoint(mTCP, consume_epollin, ready,
+					socket->socktype == MTCP_SOCK_LISTENER ? 0 : socket->stream->id,
+					socket->id);
+		}
+#endif
+		RearmLevelTriggeredEvents(mctx, epid, mtcp, ep, socket);
+	}
+	return delivered;
+}
+/*----------------------------------------------------------------------------*/
 int
 mtcp_epoll_wait(mctx_t mctx, int epid,
 		struct mtcp_epoll_event *events, int maxevents, int timeout)
@@ -428,10 +535,10 @@ mtcp_epoll_wait(mctx_t mctx, int epid,
 	struct mtcp_epoll *ep;
 	struct event_queue *eq;
 	struct event_queue *eq_shadow;
-	socket_map_t event_socket;
-	int validity;
-	int i, cnt, ret;
-	int num_events, num_shadow_events;
+	struct event_queue *eq_overflow;
+	struct event_queue *queues[4];
+	int remaining[4];
+	int cnt, ret, i, next;
 
 	mtcp = GetMTCPManager(mctx);
 	if (!mtcp) {
@@ -478,9 +585,12 @@ mtcp_epoll_wait(mctx_t mctx, int epid,
 wait:
 	eq = ep->usr_queue;
 	eq_shadow = ep->usr_shadow_queue;
+	eq_overflow = ep->overflow_queue;
 
 	/* wait until event occurs */
-	while (eq->num_events == 0 && eq_shadow->num_events == 0 && timeout != 0) {
+	while (eq->num_events == 0 && eq_shadow->num_events == 0 &&
+			eq_overflow->num_events == 0 && ep->app_visible_mtcp == 0 &&
+			timeout != 0) {
 
 #if INTR_SLEEPING_MTCP
 		/* signal to mtcp thread if it is sleeping */
@@ -544,103 +654,25 @@ wait:
 
 	}
 
-	/* Snapshot both queues before rearming adds events for the next wait. */
-	num_events = eq->num_events;
-	num_shadow_events = eq_shadow->num_events;
-
-	/* fetch events from the user event queue */
+	/* Snapshot before rearming and rotate among queues so continuously ready
+	 * level-triggered sockets cannot starve retained edge-triggered events. */
+	queues[0] = eq;
+	queues[1] = eq_shadow;
+	queues[2] = eq_overflow;
+	queues[3] = ep->mtcp_queue;
+	for (i = 0; i < 3; i++)
+		remaining[i] = queues[i]->num_events;
+	/* A visible entry can be behind engine-only entries in the FIFO. */
+	remaining[3] = ep->app_visible_mtcp ? queues[3]->num_events : 0;
 	cnt = 0;
-	for (i = 0; i < num_events && cnt < maxevents; i++) {
-		event_socket = &mtcp->smap[eq->events[eq->start].sockid];
-		validity = TRUE;
-		if (event_socket->socktype == MTCP_SOCK_UNUSED)
-			validity = FALSE;
-		if (!(event_socket->epoll & eq->events[eq->start].ev.events))
-			validity = FALSE;
-		if (!(event_socket->events & eq->events[eq->start].ev.events))
-			validity = FALSE;
-
-		if (validity) {
-			events[cnt++] = eq->events[eq->start].ev;
-			assert(eq->events[eq->start].sockid >= 0);
-
-			TRACE_EPOLL("Socket %d: Handled event. event: %s (data: %lx), "
-					"start: %u, end: %u, num: %u\n",
-					event_socket->id,
-					EventToString(eq->events[eq->start].ev.events),
-					eq->events[eq->start].ev.data.u64,
-					eq->start, eq->end, eq->num_events);
-	#if defined (TRACEPOINT_ENABLED)
-			if (lttng_ust_tracepoint_enabled(mTCP, consume_epollin)) {
-				lttng_ust_do_tracepoint(mTCP, consume_epollin, eq->events[eq->start].ev.events, event_socket->socktype == MTCP_SOCK_LISTENER ? 0 : event_socket->stream->id, event_socket->id);
-			}
-	#endif
-			ep->stat.handled++;
-		} else {
-			TRACE_EPOLL("Socket %d: event %s invalidated.\n",
-					eq->events[eq->start].sockid,
-					EventToString(eq->events[eq->start].ev.events));
-			ep->stat.invalidated++;
-		}
-		event_socket->events &= (~eq->events[eq->start].ev.events);
-
-		eq->start++;
-		eq->num_events--;
-		if (eq->start >= eq->size) {
-			eq->start = 0;
-		}
-
-		/* Clear the marker and pop before reusing shadow queue capacity. */
-		if (validity)
-			RearmLevelTriggeredEvents(mctx, epid, mtcp, ep, event_socket);
-	}
-
-	/* fetch eventes from user shadow event queue */
-	eq = ep->usr_shadow_queue;
-	num_events = num_shadow_events;
-	for (i = 0; i < num_events && cnt < maxevents; i++) {
-		event_socket = &mtcp->smap[eq->events[eq->start].sockid];
-		validity = TRUE;
-		if (event_socket->socktype == MTCP_SOCK_UNUSED)
-			validity = FALSE;
-		if (!(event_socket->epoll & eq->events[eq->start].ev.events))
-			validity = FALSE;
-		if (!(event_socket->events & eq->events[eq->start].ev.events))
-			validity = FALSE;
-
-		if (validity) {
-			events[cnt++] = eq->events[eq->start].ev;
-			assert(eq->events[eq->start].sockid >= 0);
-
-			TRACE_EPOLL("Socket %d: Handled event. event: %s (data: %lx), "
-					"start: %u, end: %u, num: %u\n",
-					event_socket->id,
-					EventToString(eq->events[eq->start].ev.events),
-					eq->events[eq->start].ev.data.u64,
-					eq->start, eq->end, eq->num_events);
-	#if defined (TRACEPOINT_ENABLED)
-			if (lttng_ust_tracepoint_enabled(mTCP, consume_epollin)) {
-				lttng_ust_do_tracepoint(mTCP, consume_epollin, eq->events[eq->start].ev.events, event_socket->socktype == MTCP_SOCK_LISTENER ? 0 : event_socket->stream->id, event_socket->id);
-			}
-	#endif
-			ep->stat.handled++;
-		} else {
-			TRACE_EPOLL("Socket %d: event %s invalidated.\n",
-					eq->events[eq->start].sockid,
-					EventToString(eq->events[eq->start].ev.events));
-			ep->stat.invalidated++;
-		}
-		event_socket->events &= (~eq->events[eq->start].ev.events);
-
-		eq->start++;
-		eq->num_events--;
-		if (eq->start >= eq->size) {
-			eq->start = 0;
-		}
-
-		/* Clear the marker and pop before reusing shadow queue capacity. */
-		if (validity)
-			RearmLevelTriggeredEvents(mctx, epid, mtcp, ep, event_socket);
+	while (cnt < maxevents && (remaining[0] || remaining[1] ||
+			remaining[2] || remaining[3])) {
+		next = ep->next_queue;
+		for (i = 0; i < 4 && !remaining[next]; i++)
+			next = (next + 1) % 4;
+		cnt += ConsumeEpollQueue(mctx, epid, mtcp, ep, queues[next],
+				&remaining[next], events + cnt, 1);
+		ep->next_queue = (next + 1) % 4;
 	}
 
 	if (cnt == 0 && timeout != 0)
@@ -652,7 +684,7 @@ wait:
 }
 /*----------------------------------------------------------------------------*/
 int
-AddEpollEvent(mtcp_manager_t mtcp, struct mtcp_epoll *ep,
+AddEpollEventLocked(mtcp_manager_t mtcp, struct mtcp_epoll *ep,
 		int queue_type, socket_map_t socket, uint32_t event)
 {
 	struct event_queue *eq;
@@ -662,8 +694,16 @@ AddEpollEvent(mtcp_manager_t mtcp, struct mtcp_epoll *ep,
 		return -1;
 
 	ep->stat.issued++;
+	event &= socket->epoll;
+	if (!event)
+		return 0;
 
-	if (socket->events & event) {
+	/* One queue entry represents all pending bits for this socket, including
+	 * readiness raised by different producers before the entry is consumed. */
+	if (socket->epoll_queued) {
+		socket->events |= event;
+		if (queue_type != MTCP_EVENT_QUEUE)
+			MakeEpollEventAppVisible(ep, socket);
 		return 0;
 	}
 
@@ -671,7 +711,6 @@ AddEpollEvent(mtcp_manager_t mtcp, struct mtcp_epoll *ep,
 		eq = ep->mtcp_queue;
 	} else if (queue_type == USR_EVENT_QUEUE) {
 		eq = ep->usr_queue;
-		pthread_mutex_lock(&mtcp->epoll_lock);
 	} else if (queue_type == USR_SHADOW_EVENT_QUEUE) {
 		eq = ep->usr_shadow_queue;
 	} else {
@@ -680,23 +719,22 @@ AddEpollEvent(mtcp_manager_t mtcp, struct mtcp_epoll *ep,
 	}
 
 	if (eq->num_events >= eq->size) {
-		TRACE_ERROR("Exceeded epoll event queue! num_events: %d, size: %d\n",
-				eq->num_events, eq->size);
-		if (queue_type == USR_EVENT_QUEUE)
-			pthread_mutex_unlock(&mtcp->epoll_lock);
-		return -1;
+		/* There cannot be more queued sockets than the socket map size. */
+		eq = ep->overflow_queue;
+		assert(eq->num_events < eq->size);
 	}
 
 	index = eq->end++;
-
-	socket->events |= event;
+	socket->events = event;
+	socket->epoll_queued = TRUE;
+	socket->queued_in_mtcp = (eq == ep->mtcp_queue);
+	socket->app_visible = FALSE;
 	eq->events[index].sockid = socket->id;
 	eq->events[index].ev.events = event;
 	eq->events[index].ev.data = socket->ep_data;
 
-	if (eq->end >= eq->size) {
+	if (eq->end >= eq->size)
 		eq->end = 0;
-	}
 	eq->num_events++;
 
 	TRACE_EPOLL("Socket %d New event: %s, start: %u, end: %u, num: %u\n",
@@ -704,11 +742,70 @@ AddEpollEvent(mtcp_manager_t mtcp, struct mtcp_epoll *ep,
 			EventToString(eq->events[index].ev.events),
 			eq->start, eq->end, eq->num_events);
 
-
-	if (queue_type == USR_EVENT_QUEUE)
-		pthread_mutex_unlock(&mtcp->epoll_lock);
-
+	if (ep->waiting && eq != ep->mtcp_queue)
+		pthread_cond_signal(&ep->epoll_cond);
 	ep->stat.registered++;
-
 	return 0;
+}
+/*----------------------------------------------------------------------------*/
+int
+AddEpollStreamEvent(mtcp_manager_t mtcp, socket_map_t socket,
+		uintptr_t stream_identity, uint64_t generation, uint32_t event)
+{
+	struct mtcp_epoll *ep = mtcp->ep;
+	int published = FALSE;
+
+	if (!ep)
+		return FALSE;
+	pthread_mutex_lock(&mtcp->epoll_lock);
+	/* The engine's old stream may already have been retired. */
+	if (mtcp->ep == ep && socket->socktype == MTCP_SOCK_STREAM &&
+			socket->generation == generation &&
+			(uintptr_t)socket->stream == stream_identity &&
+			(socket->epoll & event)) {
+		AddEpollEventLocked(mtcp, ep, MTCP_EVENT_QUEUE, socket, event);
+		published = TRUE;
+	}
+	pthread_mutex_unlock(&mtcp->epoll_lock);
+	return published;
+}
+/*----------------------------------------------------------------------------*/
+void
+AddEpollStreamCloseEvent(mtcp_manager_t mtcp, socket_map_t socket,
+		uintptr_t stream_identity, uint64_t generation, int peer_finished)
+{
+	struct mtcp_epoll *ep = mtcp->ep;
+	uint32_t events;
+
+	if (!ep)
+		return;
+	pthread_mutex_lock(&mtcp->epoll_lock);
+	/* Do not dereference the old stream: close can retire it while we wait. */
+	if (mtcp->ep == ep && socket->socktype == MTCP_SOCK_STREAM &&
+			socket->generation == generation &&
+			(uintptr_t)socket->stream == stream_identity) {
+		events = socket->epoll & (MTCP_EPOLLIN | MTCP_EPOLLRDHUP);
+		if (peer_finished) {
+			events &= ~socket->fin_events;
+			socket->fin_events |= events;
+		}
+		if (events)
+			AddEpollEventLocked(mtcp, ep, MTCP_EVENT_QUEUE, socket, events);
+	}
+	pthread_mutex_unlock(&mtcp->epoll_lock);
+}
+/*----------------------------------------------------------------------------*/
+int
+AddEpollEvent(mtcp_manager_t mtcp, struct mtcp_epoll *ep,
+		int queue_type, socket_map_t socket, uint32_t event)
+{
+	int ret;
+
+	if (!ep || !socket || !event)
+		return -1;
+	pthread_mutex_lock(&mtcp->epoll_lock);
+	ret = mtcp->ep == ep ?
+			AddEpollEventLocked(mtcp, ep, queue_type, socket, event) : -1;
+	pthread_mutex_unlock(&mtcp->epoll_lock);
+	return ret;
 }

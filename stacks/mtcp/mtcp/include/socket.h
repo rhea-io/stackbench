@@ -31,6 +31,12 @@ struct socket_map
 
 	uint32_t epoll;			/* registered events */
 	uint32_t events;		/* available events */
+	uint32_t fin_events;		/* FIN readiness published for this registration */
+	uint64_t generation;		/* incremented on every allocation */
+	uint8_t epoll_queued;		/* one queue entry owns all available events */
+	/* Queue ownership survives close/reuse until the entry is retired. */
+	uint8_t queued_in_mtcp;
+	uint8_t app_visible;
 	mtcp_epoll_data_t ep_data;
 
 	TAILQ_ENTRY (socket_map) free_smap_link;
@@ -38,6 +44,12 @@ struct socket_map
 };
 /*----------------------------------------------------------------------------*/
 typedef struct socket_map * socket_map_t;
+struct mtcp_manager;
+struct tcp_stream;
+/*----------------------------------------------------------------------------*/
+void
+AttachStreamSocket(struct mtcp_manager *mtcp, socket_map_t socket,
+		struct tcp_stream *stream);
 /*----------------------------------------------------------------------------*/
 socket_map_t
 AllocateSocket(mctx_t mctx, int socktype, int need_lock);

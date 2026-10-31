@@ -347,16 +347,16 @@ RaisePendingPipeEvents(mctx_t mctx, int epid, int pipeid)
 	/* generate read event */
 	if (socket->epoll & MTCP_EPOLLIN) {
 		if (pp->buf_len > 0) {
-			AddEpollEvent(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLIN);
+			AddEpollEventLocked(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLIN);
 		} else if (pp->state == PIPE_CLOSE_WAIT) {
-			AddEpollEvent(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLIN);
+			AddEpollEventLocked(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLIN);
 		}
 	}
 
 	/* same thing to the write event */
 	if (socket->epoll & MTCP_EPOLLOUT) {
 		if (pp->buf_len < pp->buf_size) {
-			AddEpollEvent(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLOUT);
+			AddEpollEventLocked(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLOUT);
 		}
 	}
 
