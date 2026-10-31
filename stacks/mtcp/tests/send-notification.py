@@ -16,10 +16,10 @@ import argparse
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tempfile
 
-DEFAULT_DPDK = "/nix/store/f4hf6srld3f96i7z49vrw125pyd2qk2s-dpdk"
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent
 SEPARATOR = "/*---"
@@ -86,12 +86,12 @@ def extract(mutation):
     )
 
 
-def compile(parts, tmp, name, cc, includes, sanitize):
+def compile(parts, tmp, name, compiler, includes, sanitize):
     directory = tmp / name
     directory.mkdir()
     for key, text in parts.items():
         (directory / (key + ".inc")).write_text(text)
-    command = shlex.split(cc) + [
+    command = compiler + [
         "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
         "-I" + str(directory), "-I" + str(ROOT / "mtcp/include"),
         "-I" + str(ROOT / "util/include"),
@@ -109,30 +109,39 @@ def run(binary, scenario):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dpdk-sdk", type=Path,
-                        default=Path(os.environ.get("DPDK_SDK", DEFAULT_DPDK)))
-    parser.add_argument("--cc", default=os.environ.get("CC", "cc"))
+    parser.add_argument("--dpdk-sdk", type=Path, default=os.environ.get("DPDK_SDK") or None)
+    parser.add_argument("--cc", default=os.environ.get("CC"))
     parser.add_argument("--no-sanitize", action="store_true")
     args = parser.parse_args()
+    if not args.dpdk_sdk:
+        parser.error("DPDK SDK required; pass --dpdk-sdk or set DPDK_SDK")
     if not (args.dpdk_sdk / "include/rte_config.h").is_file():
-        raise SystemExit(f"DPDK SDK headers not found under {args.dpdk_sdk}; pass --dpdk-sdk")
+        parser.error(f"DPDK SDK headers not found under {args.dpdk_sdk}; pass --dpdk-sdk or set DPDK_SDK")
+    if not args.cc:
+        parser.error("C compiler required; pass --cc or set CC")
+    try:
+        compiler = shlex.split(args.cc)
+    except ValueError as error:
+        parser.error(f"invalid C compiler command: {error}")
+    if not compiler or not shutil.which(compiler[0]):
+        parser.error(f"C compiler not found: {args.cc!r}; pass --cc or set CC")
     includes = [str(args.dpdk_sdk / "include")]
     sanitize = not args.no_sanitize
     with tempfile.TemporaryDirectory(prefix="mtcp-send-notification-") as tmp:
         print("SIMULATION: packet/timer paths, no NIC or peer")
         tmp = Path(tmp)
-        fixed = compile(extract("fixed"), tmp, "fixed", args.cc, includes, sanitize)
+        fixed = compile(extract("fixed"), tmp, "fixed", compiler, includes, sanitize)
         for scenario in ("publication", "lifetime", "queue-concurrency"):
             result = run(fixed, scenario)
             assert result.returncode == 0 and "PASS" in result.stdout, (scenario, result.stdout)
             print(result.stdout.strip())
 
-        stranded = compile(extract("old-publication"), tmp, "old-publication", args.cc, includes, sanitize)
+        stranded = compile(extract("old-publication"), tmp, "old-publication", compiler, includes, sanitize)
         result = run(stranded, "publication")
         assert result.returncode == 23 and "STRANDED" in result.stdout, ("historical publication", result.returncode, result.stdout)
         print("PASS historical guard strands the write (negative control)")
 
-        early_fin = compile(extract("old-close-order"), tmp, "old-close-order", args.cc, includes, sanitize)
+        early_fin = compile(extract("old-close-order"), tmp, "old-close-order", compiler, includes, sanitize)
         result = run(early_fin, "lifetime")
         assert result.returncode != 0 and "Assertion" in result.stdout, ("historical close order", result.returncode, result.stdout)
         print("PASS historical close ordering misses the late write (negative control)")
@@ -140,7 +149,7 @@ def main():
         if not sanitize:
             print("SKIP lifetime negative control: needs AddressSanitizer")
             return 0
-        broken = compile(extract("old-lifetime"), tmp, "old-lifetime", args.cc, includes, sanitize)
+        broken = compile(extract("old-lifetime"), tmp, "old-lifetime", compiler, includes, sanitize)
         result = run(broken, "lifetime")
         assert result.returncode != 0 and "heap-use-after-free" in result.stdout, ("historical lifetime", result.returncode, result.stdout)
         print("PASS historical destroy frees a still-queued stream (negative control)")

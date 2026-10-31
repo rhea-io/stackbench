@@ -78,6 +78,7 @@
             mtcp = {
               default = mtcp.default;
               make = mtcp.makeMTCP;
+              tests = mtcp.tests;
             };
             tas = {
               default = tas.default;

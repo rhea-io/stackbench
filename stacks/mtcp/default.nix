@@ -68,8 +68,48 @@ let
         cp -r build $out/share/mtcp/build
       '';
     };
+
+  defaultMTCP = makeMTCP { };
+
+  offlineTests =
+    let
+      selectedStdenv = defaultMTCP.stdenv;
+      dpdk = libs.makeDPDK {
+        profiling = false;
+        build_type = "RelWithDebInfo";
+        compiler = "gcc";
+        sanitizer = "";
+      };
+    in
+    selectedStdenv.mkDerivation {
+      pname = "mtcp-offline-tests";
+      version = "0.0.1";
+
+      src = pkgs.lib.cleanSource ./.;
+      nativeBuildInputs = [ pkgs.python3 ];
+      buildInputs = defaultMTCP.buildInputs;
+      dontConfigure = true;
+
+      buildPhase = ''
+        runHook preBuild
+        export TMPDIR="$NIX_BUILD_TOP/mtcp-tests-tmp"
+        mkdir -p "$TMPDIR"
+        for script in send-notification closing-send fin-wait-rx fin-epoll signal-handlers; do
+          echo "Running $script"
+          timeout --kill-after=10s 300s python3 -u "tests/$script.py" \
+            --dpdk-sdk ${dpdk} --cc ${selectedStdenv.cc}/bin/cc
+        done
+        runHook postBuild
+      '';
+
+      installPhase = ''
+        mkdir -p "$out"
+        touch "$out/passed"
+      '';
+    };
 in
 {
   inherit makeMTCP;
-  default = makeMTCP { };
+  default = defaultMTCP;
+  tests.offline = offlineTests;
 }
