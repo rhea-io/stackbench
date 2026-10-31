@@ -261,35 +261,8 @@ impl DemiBuffer {
     // propagate actual allocation failures outward, if we determine that would be helpful.  For now, we stick to the
     // status quo, and assume this allocation never fails.
     pub fn new(capacity: u16) -> Self {
-        // Allocate some memory off the heap.
-        let mut temp: NonNull<MetaData> = allocate_metadata_data(capacity);
-
-        // Initialize the MetaData.
-        {
-            // Safety: This is safe, as temp is aligned, dereferenceable, and metadata isn't aliased in this block.
-            let metadata: &mut MetaData = unsafe { temp.as_mut() };
-
-            // Point buf_addr at the newly allocated data space (if any).
-            if capacity == 0 {
-                // No direct data, so don't point buf_addr at anything.
-                metadata.buf_addr = null_mut();
-            } else {
-                // The direct data immediately follows the MetaData struct.
-                let address: *mut u8 = temp.cast::<u8>().as_ptr();
-                // Safety: The call to offset is safe, as the provided offset is known to be within the allocation.
-                metadata.buf_addr = unsafe { address.offset(size_of::<MetaData>() as isize) };
-            }
-
-            // Set field values as appropriate.
-            metadata.data_off = 0;
-            metadata.refcnt = 1;
-            metadata.nb_segs = 1;
-            metadata.ol_flags = 0;
-            metadata.pkt_len = capacity as u32;
-            metadata.data_len = capacity;
-            metadata.buf_len = capacity;
-            metadata.next = None;
-        }
+        // Allocate and initialize the metadata and any directly attached data space.
+        let temp: NonNull<MetaData> = allocate_metadata_data(capacity);
 
         // Embed the buffer type into the lower bits of the pointer.
         let tagged: NonNull<MetaData> = temp.with_addr(temp.addr() | Tag::Heap);
@@ -603,7 +576,8 @@ impl DemiBuffer {
     fn data_ptr(&self) -> *mut u8 {
         let metadata: &mut MetaData = self.as_metadata();
         let buf_ptr: *mut u8 = metadata.buf_addr;
-        // Safety: The call to offset is safe, as its argument is known to remain within the allocated region.
+        // Safety: The offset remains within the allocated region for nonempty allocations.  For zero-capacity
+        // buffers, buf_ptr is non-null and dangling, and data_off is always zero.
         unsafe { buf_ptr.offset(metadata.data_off as isize) }
     }
 
@@ -665,17 +639,41 @@ fn allocate_metadata_data(direct_data_size: u16) -> NonNull<MetaData> {
     }
 
     let metadata: *mut MetaData = allocation.cast::<MetaData>();
+    let buf_addr: *mut u8 = if direct_data_size == 0 {
+        // Empty slices and zero-offset pointer arithmetic still require a non-null, aligned pointer.
+        NonNull::<u8>::dangling().as_ptr()
+    } else {
+        // Safety: The directly attached data immediately follows the metadata within the allocation.
+        unsafe { allocation.add(size_of::<MetaData>()) }
+    };
 
-    // Initialize select MetaData fields in debug builds for sanity checking.
-    // We check in debug builds that they aren't accidentally messed with.
-    // Safety: The `metadata` dereferences in this block are safe, as it is known to be aligned and dereferenceable.
-    #[cfg(debug_assertions)]
+    // Initialize every field before forming a reference to the metadata, including fields unused by heap buffers.
+    // Safety: The allocation is aligned and large enough for MetaData, and writing does not read the old contents.
     unsafe {
-        // This field should only be non-null for DPDK-allocated DemiBuffers.
-        (*metadata)._pool = 0;
-
-        // We don't currently use a "private data" feature akin to DPDK's.
-        (*metadata)._priv_size = 0;
+        metadata.write(MetaData {
+            buf_addr,
+            _buf_iova: 0,
+            data_off: 0,
+            refcnt: 1,
+            nb_segs: 1,
+            _port: 0,
+            ol_flags: 0,
+            _packet_type: 0,
+            pkt_len: direct_data_size as u32,
+            data_len: direct_data_size,
+            _vlan_tci: 0,
+            _various1: 0,
+            _various2: 0,
+            _vlan_tci_outer: 0,
+            buf_len: direct_data_size,
+            _pool: 0,
+            next: None,
+            _tx_offload: 0,
+            _shinfo: 0,
+            _priv_size: 0,
+            _timesync: 0,
+            _dynfield: [0; 9],
+        });
     }
 
     // Convert to NonNull<MetaData> type and return.
@@ -761,7 +759,7 @@ impl Clone for DemiBuffer {
                         // Special case for zero-length buffers.
                         if original.buf_len == 0 {
                             debug_assert_eq!(clone.buf_len, 0);
-                            debug_assert_eq!(clone.buf_addr, ptr::null_mut());
+                            debug_assert_eq!(clone.buf_addr, NonNull::<u8>::dangling().as_ptr());
                             // Since there is no data to clone, we don't need to make this an indirect buffer or
                             // increment any reference counts.  Instead we just create a new zero-length direct buffer.
                             clone.ol_flags = original.ol_flags;
@@ -830,9 +828,8 @@ impl Deref for DemiBuffer {
         // TODO: Review having this "match", since MetaData and MBuf are laid out the same, these are equivalent cases.
         match self.get_tag() {
             Tag::Heap => {
-                // Safety: the call to from_raw_parts is safe, as its arguments refer to a valid readable memory region
-                // of the size specified (which is guaranteed to be smaller than isize::MAX) and is contained within
-                // a single allocated object.  Also, since the data type is u8, proper alignment is not an issue.
+                // Safety: The pointer is non-null and aligned.  For nonzero lengths, it refers to a readable region
+                // within one allocation, with a length smaller than isize::MAX.
                 unsafe { slice::from_raw_parts(self.data_ptr(), self.len()) }
             },
             #[cfg(feature = "libdpdk")]
@@ -852,9 +849,8 @@ impl DerefMut for DemiBuffer {
         // TODO: Review having this "match", since MetaData and MBuf are laid out the same, these are equivalent cases.
         match self.get_tag() {
             Tag::Heap => {
-                // Safety: the call to from_raw_parts_mut is safe, as its args refer to a valid readable memory region
-                // of the size specified (which is guaranteed to be smaller than isize::MAX) and is contained within
-                // a single allocated object.  Also, since the data type is u8, proper alignment is not an issue.
+                // Safety: The pointer is non-null and aligned.  For nonzero lengths, it refers to a writable region
+                // within one allocation, with a length smaller than isize::MAX.
                 unsafe { slice::from_raw_parts_mut(self.data_ptr(), self.len()) }
             },
             #[cfg(feature = "libdpdk")]
@@ -890,12 +886,15 @@ impl Drop for DemiBuffer {
                         if metadata.ol_flags & METADATA_F_INDIRECT != 0 {
                             // This is an indirect buffer.  Find the direct buffer that holds the actual data.
                             let offset: isize = -(size_of::<MetaData>() as isize);
+                            // Keep the original allocation provenance for deallocation.  A pointer derived from
+                            // `direct` would only cover the MetaData, not its directly attached data.
+                            // Safety: buf_addr points immediately after the direct MetaData in the same allocation.
+                            let direct_ptr: *mut MetaData =
+                                unsafe { metadata.buf_addr.offset(offset).cast::<MetaData>() };
                             let direct: &mut MetaData = unsafe {
-                                // Safety: The offset call is safe as `offset` is known to be "in bounds" for buf_addr.
-                                // Safety: The as_mut call is safe as the pointer is aligned, dereferenceable, and
-                                // points to an initialized MetaData instance.
-                                // The returned address is known to be non-Null, so the unwrap call will never panic.
-                                metadata.buf_addr.offset(offset).cast::<MetaData>().as_mut().unwrap()
+                                // Safety: direct_ptr points to initialized, aligned MetaData.  It is known to be
+                                // non-null, so the unwrap will never panic.
+                                direct_ptr.as_mut().unwrap()
                             };
 
                             // Restore buf_addr and buf_len to their unattached values.
@@ -909,8 +908,8 @@ impl Drop for DemiBuffer {
                                 debug_assert_eq!(direct.ol_flags & METADATA_F_INDIRECT, 0);
 
                                 // Convert to NonNull<MetaData> type.
-                                // Safety: The NonNull::new_unchecked call is safe, as `direct` is known to be non-null.
-                                let allocation: NonNull<MetaData> = unsafe { NonNull::new_unchecked(direct as *mut _) };
+                                // Safety: The NonNull::new_unchecked call is safe, as `direct_ptr` is known to be non-null.
+                                let allocation: NonNull<MetaData> = unsafe { NonNull::new_unchecked(direct_ptr) };
 
                                 // Free the direct buffer.
                                 free_metadata_data(allocation);
@@ -947,49 +946,13 @@ impl TryFrom<&[u8]> for DemiBuffer {
             return Err(Fail::new(libc::EINVAL, "slice is larger than a DemiBuffer can hold"));
         };
 
-        // Allocate some memory off the heap.
-        let mut temp: NonNull<MetaData> = allocate_metadata_data(size);
+        let buffer: DemiBuffer = DemiBuffer::new(size);
 
-        // Initialize the MetaData.
-        {
-            // Safety: This is safe, as temp is aligned, dereferenceable, and metadata isn't aliased in this block.
-            let metadata: &mut MetaData = unsafe { temp.as_mut() };
+        // Copy the data from the slice into the DemiBuffer, including the zero-length case.
+        // Safety: Both pointers are non-null and aligned; their regions are valid for `size` bytes and do not overlap.
+        unsafe { ptr::copy_nonoverlapping(slice.as_ptr(), buffer.data_ptr(), size as usize) };
 
-            // Point buf_addr at the newly allocated data space (if any).
-            if size == 0 {
-                // No direct data, so don't point buf_addr at anything.
-                metadata.buf_addr = null_mut();
-            } else {
-                // The direct data immediately follows the MetaData struct.
-                let address: *mut u8 = temp.cast::<u8>().as_ptr();
-                // Safety: The call to offset is safe, as the provided offset is known to be within the allocation.
-                metadata.buf_addr = unsafe { address.offset(size_of::<MetaData>() as isize) };
-
-                // Copy the data from the slice into the DemiBuffer.
-                // Safety: This is safe, as the src/dst argument pointers are valid for reads/writes of `size` bytes,
-                // are aligned (trivial for u8 pointers), and the regions they specify do not overlap one another.
-                unsafe { ptr::copy_nonoverlapping(slice.as_ptr(), metadata.buf_addr, size as usize) };
-            }
-
-            // Set field values as appropriate.
-            metadata.data_off = 0;
-            metadata.refcnt = 1;
-            metadata.nb_segs = 1;
-            metadata.ol_flags = 0;
-            metadata.pkt_len = size as u32;
-            metadata.data_len = size;
-            metadata.buf_len = size;
-            metadata.next = None;
-        }
-
-        // Embed the buffer type into the lower bits of the pointer.
-        let tagged: NonNull<MetaData> = temp.with_addr(temp.addr() | Tag::Heap);
-
-        // Return the new DemiBuffer.
-        Ok(DemiBuffer {
-            tagged_ptr: tagged,
-            _phantom: PhantomData,
-        })
+        Ok(buffer)
     }
 }
 
@@ -1000,6 +963,155 @@ mod tests {
     use super::DemiBuffer;
     use ::anyhow::Result;
     use std::ptr::NonNull;
+
+    fn assert_empty(buf: &mut DemiBuffer) {
+        assert!(buf.is_heap_allocated());
+        assert_eq!(buf.len(), 0);
+        let data: *const u8 = buf.as_ptr();
+        assert!(!data.is_null());
+        // Safety: Adding zero is valid for the non-null dangling pointer of a zero-capacity buffer.
+        assert_eq!(unsafe { data.add(0) }, data);
+
+        let readable: &[u8] = buf;
+        assert!(readable.is_empty());
+        assert_eq!(readable.as_ptr(), data);
+
+        let writable: &mut [u8] = buf;
+        assert!(writable.is_empty());
+        assert_eq!(writable.as_mut_ptr(), data as *mut u8);
+        writable.copy_from_slice(&[]);
+        writable.reverse();
+    }
+
+    #[test]
+    fn heap_metadata_is_initialized() -> Result<()> {
+        let empty_new: DemiBuffer = DemiBuffer::new(0);
+        let empty_slice: DemiBuffer = DemiBuffer::from_slice(&[])?;
+        let nonempty_new: DemiBuffer = DemiBuffer::new(4);
+        let nonempty_slice: DemiBuffer = DemiBuffer::from_slice(b"data")?;
+
+        for buf in [empty_new, empty_slice, nonempty_new, nonempty_slice] {
+            for view in [&buf, &buf.clone()] {
+                let metadata = view.as_metadata();
+                assert_eq!(metadata._buf_iova, 0);
+                assert_eq!(metadata._port, 0);
+                assert_eq!(metadata._packet_type, 0);
+                assert_eq!(metadata._vlan_tci, 0);
+                assert_eq!(metadata._various1, 0);
+                assert_eq!(metadata._various2, 0);
+                assert_eq!(metadata._vlan_tci_outer, 0);
+                assert_eq!(metadata._pool, 0);
+                assert_eq!(metadata._tx_offload, 0);
+                assert_eq!(metadata._shinfo, 0);
+                assert_eq!(metadata._priv_size, 0);
+                assert_eq!(metadata._timesync, 0);
+                assert_eq!(metadata._dynfield, [0; 9]);
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn zero_capacity_views() -> Result<()> {
+        for mut buf in [DemiBuffer::new(0), DemiBuffer::from_slice(&[])?] {
+            assert_empty(&mut buf);
+            buf.adjust(0)?;
+            buf.trim(0)?;
+            assert!(buf.adjust(1).is_err());
+            assert!(buf.trim(1).is_err());
+            assert!(buf.split_front(1).is_err());
+            assert!(buf.split_back(1).is_err());
+
+            let mut front: DemiBuffer = buf.split_front(0)?;
+            let mut back: DemiBuffer = buf.split_back(0)?;
+            let mut clone: DemiBuffer = buf.clone();
+            assert_empty(&mut buf);
+            assert_empty(&mut front);
+            assert_empty(&mut back);
+            assert_empty(&mut clone);
+
+            let token: NonNull<u8> = front.into_raw();
+            drop(buf);
+            drop(back);
+            let mut restored: DemiBuffer = unsafe { DemiBuffer::from_raw(token) };
+            let mut clone_of_clone: DemiBuffer = clone.clone();
+            drop(clone);
+            assert_empty(&mut restored);
+            assert_empty(&mut clone_of_clone);
+            drop(restored);
+            assert_empty(&mut clone_of_clone);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn empty_views_of_nonempty_buffers() -> Result<()> {
+        for split_front in [false, true] {
+            for offset in [0, 4] {
+                let mut original: DemiBuffer = DemiBuffer::from_slice(b"data")?;
+                let split: DemiBuffer = if split_front {
+                    original.split_front(offset)?
+                } else {
+                    original.split_back(offset)?
+                };
+                let (mut empty, mut data): (DemiBuffer, DemiBuffer) = if original.len() == 0 {
+                    (original, split)
+                } else {
+                    (split, original)
+                };
+                assert_empty(&mut empty);
+                let mut clone: DemiBuffer = empty.clone();
+                drop(empty);
+                assert_empty(&mut clone);
+
+                assert_eq!(&*data, b"data");
+                data.copy_from_slice(b"DATA");
+                assert_eq!(&*data, b"DATA");
+                let token: NonNull<u8> = clone.into_raw();
+                drop(data);
+                let mut restored: DemiBuffer = unsafe { DemiBuffer::from_raw(token) };
+                assert_empty(&mut restored);
+            }
+        }
+
+        for adjust in [false, true] {
+            let mut buf: DemiBuffer = DemiBuffer::from_slice(b"data")?;
+            if adjust {
+                buf.adjust(4)?;
+            } else {
+                buf.trim(4)?;
+            }
+            assert_empty(&mut buf);
+            let mut clone: DemiBuffer = buf.clone();
+            drop(buf);
+            clone.adjust(0)?;
+            clone.trim(0)?;
+            assert_empty(&mut clone);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn indirect_views_outlive_original() -> Result<()> {
+        let original: DemiBuffer = DemiBuffer::from_slice(b"data")?;
+        let mut front: DemiBuffer = original.clone();
+        let mut back: DemiBuffer = front.split_back(2)?;
+        drop(original);
+
+        assert_eq!(&*front, b"da");
+        assert_eq!(&*back, b"ta");
+        front.copy_from_slice(b"DA");
+        drop(front);
+        assert_eq!(&*back, b"ta");
+        back.copy_from_slice(b"TA");
+        assert_eq!(&*back, b"TA");
+        drop(back);
+
+        Ok(())
+    }
 
     // Test basic allocation, len, adjust, and trim.
     #[test]

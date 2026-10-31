@@ -70,6 +70,8 @@ let
             target/${profile}/.fingerprint/demikernel-*/lib-demikernel.json
           cargo test --frozen --offline --no-default-features --features catnip-libos,mlx4 --lib \
             -j "$NIX_BUILD_CORES" ${pkgs.lib.optionalString (profile == "release") "--release"} native_adapter_api
+          cargo test --frozen --offline --no-default-features --features catnip-libos,mlx4 --lib \
+            -j "$NIX_BUILD_CORES" ${pkgs.lib.optionalString (profile == "release") "--release"} runtime::memory::demibuffer::tests
           runHook postBuild
         '';
         installPhase = ''
