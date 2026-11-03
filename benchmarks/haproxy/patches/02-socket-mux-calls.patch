@@ -630,8 +630,8 @@
 +#ifdef USE_SOCKET_MUX
 +		if (unlikely(!fd_owned(cfd))) {
 +			send_log(p, LOG_EMERG,
-+				 "Proxy %s: the network engine returned descriptor %d, outside of this owner's table (%d entries). Connection rejected.\n",
-+				 p->id, cfd, fd_tab_size);
++				 "Proxy %s: the network engine returned descriptor %d, outside of this owner's table (descriptors %d to %d). Connection rejected.\n",
++				 p->id, cfd, fd_tab_base, fd_tab_base + (fd_tab_size - 1));
 +			goto fail_conn;
 +		}
 +#else
@@ -674,8 +674,8 @@
  	/* now perform some runtime condition checks */
 +#ifdef USE_SOCKET_MUX
 +	if (!fd_owned(sock_fd)) {
-+		ha_alert("socket(): the network engine returned descriptor %d, outside of this owner's table (%d entries). Giving up.\n", sock_fd, fd_tab_size);
-+		send_log(be, LOG_EMERG, "socket(): the network engine returned descriptor %d, outside of this owner's table (%d entries). Giving up.\n", sock_fd, fd_tab_size);
++		ha_alert("socket(): the network engine returned descriptor %d, outside of this owner's table (descriptors %d to %d). Giving up.\n", sock_fd, fd_tab_base, fd_tab_base + (fd_tab_size - 1));
++		send_log(be, LOG_EMERG, "socket(): the network engine returned descriptor %d, outside of this owner's table (descriptors %d to %d). Giving up.\n", sock_fd, fd_tab_base, fd_tab_base + (fd_tab_size - 1));
 +#else
  	if (sock_fd >= global.maxsock) {
  		/* do not log anything there, it's a normal condition when this option
@@ -809,7 +809,27 @@
  	fd_delete(conn->handle.fd);
  	conn->handle.fd = DEAD_FD_MAGIC;
  }
-@@ -980,6 +1039,21 @@
+@@ -938,6 +997,7 @@
+ 	 * SO_ERROR would clear the error after reporting it!
+ 	 */
+ 	if (cur_poller.flags & HAP_POLL_F_ERRHUP) {
++#ifndef USE_SOCKET_MUX
+ 		/* modern poller, able to report ERR/HUP */
+ 		if ((fdtab[fd].state & (FD_POLL_IN|FD_POLL_ERR|FD_POLL_HUP)) == FD_POLL_IN)
+ 			goto done;
+@@ -945,6 +1005,11 @@
+ 			goto done;
+ 		if (!(fdtab[fd].state & (FD_POLL_ERR|FD_POLL_HUP)))
+ 			goto wait;
++#else
++		/* the engines disagree on the events reporting a completed
++		 * connection: only SO_ERROR decides, below.
++		 */
++#endif
+ 
+ 		/* Removing HUP if there is no ERR reported.
+ 		 *
+@@ -980,6 +1045,21 @@
  	 *  - connecting (EALREADY, EINPROGRESS)
  	 *  - connected (EISCONN, 0)
  	 */
@@ -831,7 +851,7 @@
  	addr = conn->dst;
  	if ((conn->flags & CO_FL_SOCKS4) && obj_type(conn->target) == OBJ_TYPE_SERVER)
  		addr = &objt_server(conn->target)->socks4_addr;
-@@ -993,6 +1067,7 @@
+@@ -993,6 +1073,7 @@
  			goto out_error;
  		}
  	}
@@ -839,7 +859,7 @@
  
   done:
  	/* The FD is ready now, we'll mark the connection as complete and
-@@ -1136,6 +1211,9 @@
+@@ -1136,6 +1217,9 @@
  	int len;
  
  	BUG_ON(conn->flags & CO_FL_FDLESS);
@@ -849,7 +869,7 @@
  
  	if (fdtab[fd].state & (FD_POLL_ERR|FD_POLL_HUP))
  		goto shut;
-@@ -1146,11 +1224,18 @@
+@@ -1146,11 +1230,18 @@
  	/* no drain function defined, use the generic one */
  
  	while (turns) {
@@ -979,7 +999,7 @@
 +#ifdef USE_SOCKET_MUX
 +	if (!fd_owned(fd)) {
 +		err |= ERR_FATAL | ERR_ABORT | ERR_ALERT;
-+		memprintf(errmsg, "the network engine returned descriptor %d, outside of this owner's table (%d entries)", fd, fd_tab_size);
++		memprintf(errmsg, "the network engine returned descriptor %d, outside of this owner's table (descriptors %d to %d)", fd, fd_tab_base, fd_tab_base + (fd_tab_size - 1));
 +		goto bind_close_return;
 +	}
 +

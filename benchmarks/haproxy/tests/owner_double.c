@@ -21,6 +21,9 @@
  * - Receive flags other than MSG_DONTWAIT/MSG_PEEK, send flags other than
  *   MSG_DONTWAIT/MSG_NOSIGNAL, edge-triggered registrations and network
  *   waits longer than the 1 ms doorbell slice are violations too.
+ * - TEST OVERRIDE (net_mux.c NET_MUX_TEST_FD_RANGE): each owner's descriptor
+ *   range is the handle range, which does not start at 0, so the owners'
+ *   tables are reserved for it alone and indexed from its base, as on VPP.
  *
  * Violations print a message and exit with status 86. The trace file named
  * by HAPTEST_TRACE receives one line per owner-visible event.
@@ -32,6 +35,8 @@
  *   HAPTEST_OVER_HANDLE  first accept on owner 0 returns this integer
  *   HAPTEST_STALE_EVENTS replay the last event of a closed handle once its
  *                        integer is reused by the same owner
+ *   HAPTEST_START_DELAY_MS once every owner is ready, wait this long before
+ *                        reporting the start to the controller
  */
 
 #define _GNU_SOURCE
@@ -106,7 +111,7 @@ struct stack_worker_group {
 static struct dbl_owner owners[DBL_MAX_OWNERS];
 static __thread int self = -1;
 static __thread struct stack_worker *current;
-static int base = 64, slots = 256, over_handle = -1, stale_events;
+static int base = 64, slots = 256, over_handle = -1, stale_events, start_delay;
 static atomic_int over_used;
 static FILE *trace;
 static pthread_mutex_t trace_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -459,6 +464,12 @@ int mux_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
 	return ret;
 }
 
+int mux_epoll_timeout(int timeout)
+{
+	/* like the kernel: waits are honoured */
+	return timeout;
+}
+
 int mux_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
 {
 	struct dbl_slot *ep = own("epoll_wait", epfd, DBL_EPOLL);
@@ -487,6 +498,18 @@ int mux_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int time
 	if (ret < 0)
 		return injected ? injected : ret;
 	return ret + injected;
+}
+
+/* TEST OVERRIDE of net_fd_range(): the handle range of the calling owner.
+ * HAPTEST_OVER_HANDLE lies outside of it.
+ */
+int haptest_fd_range(int *first, int *count)
+{
+	caller("fd_range", -1);
+	*first = base;
+	*count = slots;
+	tracef("fd-range owner=%d first=%d count=%d", self, base, slots);
+	return 0;
 }
 
 /* stack-executor operations */
@@ -546,6 +569,10 @@ int stack_workers_start(struct stack_worker_group **out, unsigned count,
 			usleep(100);
 		if (ret < 0)
 			return ret;
+	}
+	if (start_delay) {
+		tracef("start-delay ms=%d", start_delay);
+		usleep(start_delay * 1000);
 	}
 	return 0;
 }
@@ -653,6 +680,7 @@ int stack_controller_run(int argc, char **argv, int (*entry)(int, char **))
 	slots = env_int("HAPTEST_SLOTS", 256);
 	over_handle = env_int("HAPTEST_OVER_HANDLE", -1);
 	stale_events = env_int("HAPTEST_STALE_EVENTS", 0);
+	start_delay = env_int("HAPTEST_START_DELAY_MS", 0);
 	if (base < 16 || slots < 8 || slots > DBL_MAX_SLOTS)
 		violation("bad handle range %d+%d", base, slots);
 	if (over_handle >= 0 && over_handle < base + slots)

@@ -40,6 +40,7 @@
 /* private data, all owner-local */
 static THREAD_LOCAL EPOLL_EVENT_TYPE *mux_events = NULL;
 static THREAD_LOCAL int mux_epoll_fd = -1;
+static THREAD_LOCAL int mux_wait_polls; /* the engine never waits (busy-polling) */
 
 /* Unregisters <fd> from the owner's engine epoll before it is closed. Engines
  * are not required to drop registrations on close.
@@ -184,7 +185,7 @@ static inline int mux_doorbell(void)
  */
 static void _do_poll(struct poller *p, int exp, int wake)
 {
-	int busy = !!(global.tune.options & GTUNE_BUSY_POLLING);
+	int busy = mux_wait_polls || (global.tune.options & GTUNE_BUSY_POLLING);
 	int status = 0;
 	int fd;
 	int count;
@@ -299,6 +300,12 @@ static int init_mux_per_thread()
 		ha_alert("thread %u: cannot create the socket-mux epoll (%s).\n", tid, strerror(mux_errno()));
 		goto fail_fd;
 	}
+
+	/* Engines which busy-poll return from every wait at once (F-Stack,
+	 * Linux with busy polling): the time spent is then measured instead
+	 * of assuming that each slice was waited for.
+	 */
+	mux_wait_polls = mux_epoll_timeout(MUX_POLL_SLICE_MS) == 0;
 	return 1;
 
  fail_fd:

@@ -1,6 +1,17 @@
 --- a/src/haproxy.c
 +++ b/src/haproxy.c
-@@ -98,6 +98,7 @@
+@@ -58,6 +58,10 @@
+ #include <assert.h>
+ #endif
+ 
++#ifdef USE_SOCKET_MUX
++#include <evalsync.h>
++#endif
++
+ #include <import/sha1.h>
+ 
+ #include <haproxy/acl.h>
+@@ -98,6 +102,7 @@
  #include <haproxy/mworker.h>
  #include <haproxy/namespace.h>
  #include <haproxy/net_helper.h>
@@ -8,7 +19,7 @@
  #include <haproxy/openssl-compat.h>
  #include <haproxy/quic_conn.h>
  #include <haproxy/quic_tp-t.h>
-@@ -117,6 +118,7 @@
+@@ -117,6 +122,7 @@
  #include <haproxy/signal.h>
  #include <haproxy/sock.h>
  #include <haproxy/sock_inet.h>
@@ -16,7 +27,7 @@
  #include <haproxy/ssl_sock.h>
  #include <haproxy/stats-file.h>
  #include <haproxy/stats-t.h>
-@@ -174,7 +176,12 @@
+@@ -174,7 +180,12 @@
  		 }
  	},
  	.tune = {
@@ -29,7 +40,7 @@
  		.bufsize = (BUFSIZE + 2*sizeof(void *) - 1) & -(2*sizeof(void *)),
  		.bufsize_small = BUFSIZE_SMALL,
  		.maxrewrite = MAXREWRITE,
-@@ -1421,7 +1428,9 @@
+@@ -1421,7 +1432,9 @@
  	/* pre-fill in the global tuning options before we let the cmdline
  	 * change them.
  	 */
@@ -39,7 +50,7 @@
  #if defined(USE_POLL)
  	global.tune.options |= GTUNE_USE_POLL;
  #endif
-@@ -1440,7 +1449,8 @@
+@@ -1440,7 +1453,8 @@
  #if defined(USE_GETADDRINFO)
  	global.tune.options |= GTUNE_USE_GAI;
  #endif
@@ -49,7 +60,7 @@
  	global.tune.options |= GTUNE_IDLE_POOL_SHARED;
  #endif
  	global.tune.options |= GTUNE_STRICT_LIMITS;
-@@ -2049,6 +2059,9 @@
+@@ -2049,6 +2063,9 @@
  	struct pre_check_fct *prcf;
  	const char *cc, *cflags, *opts;
  
@@ -59,7 +70,7 @@
  	/* destroy unreferenced defaults proxies  */
  	proxy_destroy_all_unref_defaults();
  
-@@ -2086,11 +2099,25 @@
+@@ -2086,11 +2103,25 @@
  	cpu_refine_cpusets();
  #endif
  
@@ -85,7 +96,7 @@
  	if (*initial_cwd && chdir(initial_cwd) == -1) {
  		ha_alert("Impossible to get back to initial directory '%s' : %s\n", initial_cwd, strerror(errno));
  		exit(1);
-@@ -2408,6 +2435,13 @@
+@@ -2408,6 +2439,13 @@
  	signal_register_fct(SIGUSR1, sig_soft_stop, SIGUSR1);
  	signal_register_fct(SIGHUP, sig_dump_state, SIGHUP);
  	signal_register_fct(SIGUSR2, NULL, 0);
@@ -99,7 +110,7 @@
  
  	/* Always catch SIGPIPE even on platforms which define MSG_NOSIGNAL.
  	 * Some recent FreeBSD setups report broken pipes, and MSG_NOSIGNAL
-@@ -2690,6 +2724,12 @@
+@@ -2690,6 +2728,12 @@
  	 */
  	protocol_unbind_all();
  
@@ -112,7 +123,7 @@
  	for (cur_fd = 0; cur_fd < global.maxsock; cur_fd++) {
  		if (!fdtab || !fdtab[cur_fd].owner)
  			continue;
-@@ -2846,6 +2886,9 @@
+@@ -2846,6 +2890,9 @@
  void run_poll_loop()
  {
  	int next, wake;
@@ -122,7 +133,7 @@
  
  	_HA_ATOMIC_OR(&th_ctx->flags, TH_FL_IN_LOOP);
  
-@@ -2890,6 +2933,16 @@
+@@ -2890,6 +2937,16 @@
  			int i;
  
  			if (stopping) {
@@ -139,7 +150,7 @@
  				/* stop muxes/quic-conns before acknowledging stopping */
  				if (!(tg_ctx->stopping_threads & ti->ltid_bit)) {
  					task_wakeup(mux_stopping_data[tid].task, TASK_WOKEN_OTHER);
-@@ -3096,6 +3149,210 @@
+@@ -3096,6 +3153,272 @@
  	return NULL;
  }
  
@@ -292,12 +303,41 @@
 +		_HA_ATOMIC_AND(&stopping_tgroup_mask, ~tg->tgid_bit);
 +}
 +
-+/* Runs the rest of main() on the native controller: starts the owners, waits
-+ * for them to stop, then exits.
++/* Returns non-zero if a stop was requested while the owners started: a stop
++ * signal still blocked on the controller, or one already queued or processed
++ * by thread 0.
 + */
-+static __attribute__((noreturn)) void socket_mux_run_controller(void)
++static int socket_mux_stop_requested(void)
++{
++	sigset_t pending;
++
++	if (sigpending(&pending) == 0 &&
++	    (sigismember(&pending, SIGTERM) == 1 || sigismember(&pending, SIGINT) == 1 ||
++	     sigismember(&pending, SIGUSR1) == 1))
++		return 1;
++	return _HA_ATOMIC_LOAD(&signal_state[SIGTERM].count) ||
++	       _HA_ATOMIC_LOAD(&signal_state[SIGINT].count) ||
++	       _HA_ATOMIC_LOAD(&signal_state[SIGUSR1].count) ||
++	       _HA_ATOMIC_LOAD(&stopping);
++}
++
++/* Runs the rest of main() on the native controller: starts the owners, waits
++ * for them to stop, then releases what remains and returns the exit status,
++ * so that the engine's executor cleans up after it.
++ *
++ * With EVALSYNC_EXPERIMENT_ID and EVALSYNC_CLIENT_ID set, the controller also
++ * reports to the benchmark coordinator: ready and measuring once every owner
++ * serves its listeners, then the end of the measurement once all of them
++ * stopped, or an abort if one of them failed meanwhile. A failure or a stop
++ * request before the owners serve is never reported as ready. The coordinator
++ * is a control-plane library of the controller only: no owner and no engine
++ * poll ever sees it.
++ */
++static int socket_mux_run_controller(void)
 +{
 +	sigset_t blocked_sig, old_sig;
++	const char *sync_error = NULL;
++	int coordinated, measuring = 0;
 +	int ret;
 +
 +	/* the owners inherit a mask blocking the signals the controller
@@ -317,40 +357,73 @@
 +	socket_mux_flush_local_pools();
 +	ret = net_mux_start_owners(global.nbthread, socket_mux_run_owner);
 +
-+	/* only the controller handles signals */
-+	haproxy_unblock_signals();
-+
 +	if (ret < 0) {
 +		_HA_ATOMIC_STORE(&socket_mux_owners_abort, 1);
 +		net_mux_join_owners();
 +		ha_alert("[%s.main()] failed to start the network owners (%s).\n",
 +		         progname, strerror(-ret));
-+		exit(1);
++		return 1;
 +	}
 +
 +	/* as in main(), once the owners run; no allocation here */
 +	global.mode &= ~MODE_STARTING;
 +	reset_usermsgs_ctx();
 +
-+	/* Controller hook point: every owner has bound its listeners and
-+	 * handed them to its engine. Evalsync readiness and measurement
-+	 * belong here, and their end after the join below.
++	/* Every owner has bound and enabled its listeners and handed them to
++	 * its engine: the benchmark may start. Signals stay blocked while the
++	 * coordinator is called, so that none interrupts it; a pending one is
++	 * handled right after.
 +	 */
-+
-+	ret = net_mux_join_owners();
-+	if (ret < 0) {
-+		ha_alert("[%s.main()] a network owner failed (%s).\n", progname, strerror(-ret));
-+		exit(1);
++	coordinated = getenv("EVALSYNC_EXPERIMENT_ID") && getenv("EVALSYNC_CLIENT_ID");
++	if (socket_mux_stop_requested()) {
++		ha_notice("[%s.main()] stop requested while the network owners started: readiness not reported.\n",
++		          progname);
++		coordinated = 0;
++	}
++	if (coordinated) {
++		if (evalsync_init_env() != 0)
++			sync_error = "cannot connect to the benchmark coordinator";
++		else if (evalsync_ready() != 0 || evalsync_measure_start() != 0)
++			sync_error = "cannot report readiness to the benchmark coordinator";
++		else
++			measuring = 1;
 +	}
 +
-+	deinit_and_exit(0);
++	/* only the controller handles signals */
++	haproxy_unblock_signals();
++
++	/* stop the owners as SIGTERM does, then report the failure */
++	if (sync_error)
++		raise(SIGTERM);
++
++	ret = net_mux_join_owners();
++	pthread_sigmask(SIG_SETMASK, &blocked_sig, NULL);
++	if (ret < 0)
++		ha_alert("[%s.main()] a network owner failed (%s).\n", progname, strerror(-ret));
++
++	if (measuring) {
++		if (ret < 0)
++			evalsync_abort();
++		else if (evalsync_measure_end() != 0 || evalsync_stop() != 0)
++			sync_error = "cannot report the end of the measurement to the benchmark coordinator";
++	}
++	if (coordinated)
++		evalsync_fini();
++	if (sync_error)
++		ha_alert("[%s.main()] %s.\n", progname, sync_error);
++	if (ret < 0 || sync_error)
++		return 1;
++
++	global.mode |= MODE_STOPPING;
++	deinit();
++	return 0;
 +}
 +#endif /* USE_SOCKET_MUX */
 +
  /* set uid/gid depending on global settings */
  static void set_identity(const char *program_name)
  {
-@@ -3136,6 +3393,27 @@
+@@ -3136,6 +3459,27 @@
  #endif
  }
  
@@ -378,7 +451,7 @@
  int main(int argc, char **argv)
  {
  	int devnullfd = -1;
-@@ -3255,6 +3533,14 @@
+@@ -3255,6 +3599,14 @@
  	 */
  	set_verbosity();
  
@@ -393,7 +466,7 @@
  	/* Add entries for master and worker in proc_list, create sockpair,
  	 * that will be copied to both processes after master-worker fork to
  	 * enable the master CLI at worker side (worker can send messages to master),
-@@ -3343,7 +3629,12 @@
+@@ -3343,7 +3695,12 @@
  	if (!master && old_unixsocket)
  		get_listeners_fd();
  
@@ -406,7 +479,7 @@
  
  	/* worker context: now listeners fds were transferred from the previous
  	 * worker, all listeners fd are bound. So we can close ipc_fd[0]s of all
-@@ -3379,9 +3670,15 @@
+@@ -3379,9 +3736,15 @@
  	 */
  	sock_drop_unused_old_sockets();
  
@@ -422,15 +495,15 @@
  
  	/* Apply verbosity modes, check the process current nofile limit,
  	 * update the ready date and close the pidfile.
-@@ -3595,6 +3892,13 @@
+@@ -3595,6 +3958,13 @@
  	}
  
  
 +#ifdef USE_SOCKET_MUX
-+	/* Start the network owners and wait for all of them to be ready to
-+	 * serve. Never returns.
++	/* Start the network owners, serve until they all stopped, then return
++	 * the exit status.
 +	 */
-+	socket_mux_run_controller();
++	return socket_mux_run_controller();
 +#endif
 +
  	/* start threads 2 and above */

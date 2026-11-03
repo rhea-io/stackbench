@@ -18,6 +18,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 
@@ -41,10 +43,11 @@ ssize_t mux_send(int sockfd, const void *buf, size_t len, int flags);
 
 /* engine error of the last failed call, see mux_errno() */
 int net_errno(void);
-/* exclusive upper bound of the descriptor values this backend hands to an
- * owner, or -1 if unknown; it sizes the owner's descriptor tables.
+/* Sets the range of descriptor values this backend may hand to the calling
+ * owner: <count> values from <first>. It sizes the owner's descriptor tables,
+ * which are indexed directly by these values. Returns 0, or -1 if unknown.
  */
-int net_fd_limit(void);
+int net_fd_range(int *first, int *count);
 int net_set_nonblock(int fd);
 /* accept() returning a non-blocking descriptor (there is no accept4) */
 int net_accept(int fd, struct sockaddr *addr, socklen_t *len);
@@ -92,6 +95,16 @@ static inline int net_getsockopt(int fd, int level, int name, void *val, socklen
 
 static inline int net_setsockopt(int fd, int level, int name, const void *val, socklen_t len)
 {
+#if defined(TCP_QUICKACK) && !defined(USE_LINUX)
+	/* A Linux delayed-ACK hint which the userspace engines do not
+	 * implement (TAS also prints every attempt). Its callers ignore the
+	 * result.
+	 */
+	if (level == IPPROTO_TCP && name == TCP_QUICKACK) {
+		errno = ENOPROTOOPT;
+		return -1;
+	}
+#endif
 	return NET_MUX_ERRNO(mux_setsockopt(fd, level, name, val, len));
 }
 
@@ -107,6 +120,15 @@ static inline int net_getpeername(int fd, struct sockaddr *addr, socklen_t *len)
 
 static inline ssize_t net_recv(int fd, void *buf, size_t len, int flags)
 {
+	/* Owner descriptors are never peeked at: some engines ignore receive
+	 * flags (TAS would consume the data). The features peeking at their
+	 * input (accept-proxy, NetScaler CIP, socks4) are rejected at
+	 * configuration time; any other attempt fails here.
+	 */
+	if (flags & MSG_PEEK) {
+		errno = EOPNOTSUPP;
+		return -1;
+	}
 	return NET_MUX_ERRNO(mux_recv(fd, buf, len, flags));
 }
 

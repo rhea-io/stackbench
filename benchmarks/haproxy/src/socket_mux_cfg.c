@@ -33,6 +33,32 @@
 #include <haproxy/tools.h>
 
 #define SMUX_PREFIX "socket-mux"
+#define SMUX_STR2(x) #x
+#define SMUX_STR(x) SMUX_STR2(x)
+
+/* Network owners the backend runs at most, 0 for no other limit than one
+ * thread group per owner. F-Stack runs exactly one: its executor only starts
+ * worker 0 (stack-executor stack_exec_dpdk.c). A build may set it to check
+ * the rule on a backend which runs anywhere.
+ */
+#ifndef SOCKET_MUX_MAX_OWNERS
+# ifdef USE_FSTACK
+#  define SOCKET_MUX_MAX_OWNERS 1
+# else
+#  define SOCKET_MUX_MAX_OWNERS 0
+# endif
+#endif
+#if defined(USE_FSTACK) && SOCKET_MUX_MAX_OWNERS != 1
+#error "F-Stack runs exactly one network owner"
+#endif
+
+/* TEST OVERRIDE for the simulation-only build on the socket-mux test double
+ * (default.nix ownerDouble): keeps HAProxy's implicit HTTP/2 upgrade, the only
+ * path to sock_drain(), so that the contract tests can check the drain.
+ */
+#if defined(SOCKET_MUX_TEST_KEEP_H2_UPGRADE) && !defined(NET_MUX_TEST_FD_RANGE)
+#error "SOCKET_MUX_TEST_KEEP_H2_UPGRADE is only for the socket-mux test double"
+#endif
 
 /* A rejected feature: <hit> returns non-zero when <obj> uses it. */
 struct smux_rule {
@@ -46,6 +72,11 @@ struct smux_rule {
 static int g_threads(const void *obj)
 {
 	return global.nbthread != global.nbtgroups;
+}
+
+static int g_owners(const void *obj)
+{
+	return SOCKET_MUX_MAX_OWNERS && global.nbthread > SOCKET_MUX_MAX_OWNERS;
 }
 
 static int g_stats_socket(const void *obj)
@@ -168,6 +199,7 @@ static int g_gid(const void *obj)
 
 static const struct smux_rule smux_global_rules[] = {
 	{ "threads",              "'nbthread' different from 'thread-groups' (each network owner is one thread group)", g_threads },
+	{ "owners",               "'nbthread' above " SMUX_STR(SOCKET_MUX_MAX_OWNERS) " (the number of network owners this backend runs)", g_owners },
 	{ "stats-socket",         "'stats socket' (the CLI indexes other owners' descriptors)", g_stats_socket },
 	{ "peers",                "'peers' sections",              g_peers },
 	{ "mailers",              "'mailers' sections",            g_mailers },
@@ -267,6 +299,13 @@ static int p_external_check(const void *obj)
 	return (((const struct proxy *)obj)->options2 & PR_O2_CHK_ANY) == PR_O2_EXT_CHK;
 }
 
+static int p_h2_upgrade(const void *obj)
+{
+	const struct proxy *px = obj;
+
+	return (px->cap & PR_CAP_FE) && (px->no_options2 & PR_O2_NO_H2_UPGRADE);
+}
+
 static int p_spoe(const void *obj)
 {
 	const struct proxy *px = obj;
@@ -288,6 +327,7 @@ static const struct smux_rule smux_proxy_rules[] = {
 	{ "source",             "'source'",                          p_source },
 	{ "stats",              "'stats enable'",                    p_stats },
 	{ "external-check",     "external health checks",            p_external_check },
+	{ "h2-upgrade",         "'no option disable-h2-upgrade' (HTTP/2 is not supported)", p_h2_upgrade },
 	{ "spoe",               "SPOE filters",                      p_spoe },
 	{ NULL }
 };
@@ -310,6 +350,9 @@ static const char *smux_rule_action(const struct act_rule *rule)
 		return "expect-netscaler-cip";
 	if (!rule->kw)
 		return NULL;
+	/* an explicit multiplexer, e.g. HTTP/2 */
+	if (strcmp(rule->kw->kw, "switch-mode") == 0 && rule->arg.act.p[1])
+		return "switch-mode-proto";
 	for (name = smux_actions; *name; name++)
 		if (strncmp(rule->kw->kw, *name, strlen(*name)) == 0)
 			return *name;
@@ -486,6 +529,14 @@ static int smux_check_proxy(struct proxy *px)
 
 	memprintf(&where, "%s '%s'", proxy_type_str(px), px->id);
 	hits += smux_apply(smux_proxy_rules, px, where ? where : px->id, px->conf.file, px->conf.line);
+#ifndef SOCKET_MUX_TEST_KEEP_H2_UPGRADE
+	/* HTTP/2 is not supported: HTTP/1 clients of a frontend, including a
+	 * TCP one switching to HTTP, never upgrade to it, as with 'option
+	 * disable-h2-upgrade'.
+	 */
+	if (px->cap & PR_CAP_FE)
+		px->options2 |= PR_O2_NO_H2_UPGRADE;
+#endif
 	hits += smux_check_loggers(&px->loggers, where ? where : px->id);
 	ha_free(&where);
 

@@ -1,6 +1,6 @@
 --- a/include/haproxy/fd.h
 +++ b/include/haproxy/fd.h
-@@ -38,13 +38,26 @@
+@@ -38,13 +38,27 @@
  extern struct poller cur_poller; /* the current poller */
  extern int nbpollers;
  extern struct poller pollers[MAX_POLLERS];   /* all registered pollers */
@@ -10,6 +10,7 @@
 + */
 +extern THREAD_LOCAL struct fdtab *fdtab;
 +extern THREAD_LOCAL struct fdinfo *fdinfo;
++extern THREAD_LOCAL int fd_tab_base;    /* first descriptor value of this owner's tables */
 +extern THREAD_LOCAL int fd_tab_size;    /* entries reserved in this owner's tables */
 +#else
  extern struct fdtab *fdtab;             /* array of all the file descriptors */
@@ -27,18 +28,19 @@
  
  extern THREAD_LOCAL int *fd_updt;  // FD updates list
  extern THREAD_LOCAL int fd_nbupdt; // number of updates in the list
-@@ -128,6 +141,29 @@
+@@ -128,6 +142,30 @@
  int fd_update_events(int fd, uint evts);
  void fd_reregister_all(int tgrp, ulong mask);
  
 +/* Returns non-zero if <fd> may index the calling thread's descriptor tables.
-+ * In socket-mux builds this is the owner's reserved range; any descriptor an
-+ * engine returns outside of it is rejected explicitly by the callers.
++ * In socket-mux builds this is the owner's reserved range, fd_tab_size values
++ * from fd_tab_base; any descriptor an engine returns outside of it is rejected
++ * explicitly by the callers.
 + */
 +static inline int fd_owned(int fd)
 +{
 +#ifdef USE_SOCKET_MUX
-+	return (uint)fd < (uint)fd_tab_size;
++	return (uint)fd - (uint)fd_tab_base < (uint)fd_tab_size;
 +#else
 +	return fd >= 0 && fd < global.maxsock;
 +#endif
@@ -57,7 +59,7 @@
  /* Called from the poller to acknowledge we read an entry from the global
   * update list, to remove our bit from the update_mask, and remove it from
   * the list if we were the last one.
-@@ -523,7 +559,7 @@
+@@ -523,7 +561,7 @@
  	 * addition to overwriting some unexpected memory areas.
  	 */
  	BUG_ON(fd < 0);
@@ -66,7 +68,7 @@
  	BUG_ON(fdtab[fd].owner != NULL);
  	BUG_ON(fdtab[fd].state != 0);
  	BUG_ON(tgid < 1 || tgid > MAX_TGROUPS);
-@@ -579,10 +615,19 @@
+@@ -579,10 +617,19 @@
  {
  	struct thread_ctx *ctx = &ha_thread_ctx[thr];
  
@@ -98,7 +100,7 @@
  
  #if defined(USE_POLL)
  #include <poll.h>
-@@ -93,14 +96,27 @@
+@@ -93,14 +96,28 @@
  #include <haproxy/fd.h>
  #include <haproxy/global.h>
  #include <haproxy/log.h>
@@ -117,6 +119,7 @@
 +THREAD_LOCAL struct fdtab *fdtab             = NULL;
 +THREAD_LOCAL struct polled_mask *polled_mask = NULL;
 +THREAD_LOCAL struct fdinfo *fdinfo           = NULL;
++THREAD_LOCAL int fd_tab_base                 = 0;
 +THREAD_LOCAL int fd_tab_size                 = 0;
 +#else
  struct fdtab *fdtab             __read_mostly = NULL;  /* array of all the file descriptors */
@@ -126,7 +129,7 @@
  int totalconn;                  /* total # of terminated sessions */
  int actconn;                    /* # of active sessions */
  
-@@ -309,7 +325,7 @@
+@@ -309,7 +326,7 @@
  	fd_disown = fdtab[fd].state & FD_DISOWN;
  	if (fdtab[fd].state & FD_LINGER_RISK) {
  		/* this is generally set when connecting to servers */
@@ -135,7 +138,7 @@
  			   (struct linger *) &nolinger, sizeof(struct linger)));
  	}
  
-@@ -333,8 +349,13 @@
+@@ -333,8 +350,13 @@
  	while (_HA_ATOMIC_LOAD(&fdtab[fd].refc_tgid) != 0) // refc==0 ?
  		__ha_cpu_relax();
  
@@ -149,7 +152,7 @@
  
  	/* no more updates on this FD are relevant anymore */
  	HA_ATOMIC_STORE(&fdtab[fd].update_mask, 0);
-@@ -357,7 +378,7 @@
+@@ -357,7 +379,7 @@
  	 */
  	if (!fd_disown) {
  		fdtab[fd].generation++;
@@ -158,7 +161,7 @@
  	}
  	_HA_ATOMIC_DEC(&ha_used_fds);
  }
-@@ -374,7 +395,7 @@
+@@ -374,7 +396,7 @@
  	/* This must never happen and would definitely indicate a bug, in
  	 * addition to overwriting some unexpected memory areas.
  	 */
@@ -167,7 +170,7 @@
  
  	/* NOTE: The master when going into reexec mode re-closes all FDs after
  	 * they were already dispatched. But we know we didn't start the polling
-@@ -396,6 +417,12 @@
+@@ -396,6 +418,12 @@
  	if (unlikely(fd_tgid(fd) != ti->tgid)) {
  		int must_isolate = !thread_isolated() && !(global.mode & MODE_STOPPING);
  
@@ -180,7 +183,7 @@
  		if (must_isolate)
  			thread_isolate();
  
-@@ -477,6 +504,10 @@
+@@ -477,6 +505,10 @@
  {
  	struct thread_info *new_ti = &ha_thread_info[new_tid];
  
@@ -191,7 +194,7 @@
  	/* we must be alone to work on this idle FD. If not, it means that its
  	 * poller is currently waking up and is about to use it, likely to
  	 * close it on shut/error, but maybe also to process any unexpectedly
-@@ -515,6 +546,11 @@
+@@ -515,6 +547,11 @@
  	int changing_tgid = 0;
  	int old_ltid, old_tgid;
  
@@ -203,7 +206,7 @@
  	/* protect ourself against a delete then an insert for the same fd,
  	 * if it happens, then the owner will no longer be the expected
  	 * connection.
-@@ -599,6 +635,10 @@
+@@ -599,6 +636,10 @@
  		unsigned long update_mask = fdtab[fd].update_mask;
  		int thr;
  
@@ -214,7 +217,7 @@
  		while (!_HA_ATOMIC_CAS(&fdtab[fd].update_mask, &update_mask,
  		                       _HA_ATOMIC_LOAD(&ha_tgroup_info[tgrp - 1].threads_enabled)))
  			__ha_cpu_relax();
-@@ -623,6 +663,11 @@
+@@ -623,6 +664,11 @@
  		fd_updt[fd_nbupdt++] = fd;
  	} else {
  		unsigned long update_mask = fdtab[fd].update_mask;
@@ -226,7 +229,7 @@
  		do {
  			if (update_mask == fdtab[fd].thread_mask) // FIXME: this works only on thread-groups 1
  				return;
-@@ -942,6 +987,27 @@
+@@ -942,6 +988,27 @@
  	 * up.
  	 */
  
@@ -254,7 +257,7 @@
  	while (HA_ATOMIC_BTS(&fdtab[fd].state, FD_EXCL_SYSCALL_BIT)) {
  		if (++attempts >= 200) {
  			/* so that the caller knows the message couldn't be delivered */
-@@ -959,6 +1025,7 @@
+@@ -959,6 +1026,7 @@
  	}
  	sent = writev(fd, iovec, vec);
  	HA_ATOMIC_BTR(&fdtab[fd].state, FD_EXCL_SYSCALL_BIT);
@@ -262,43 +265,88 @@
  
   leave:
  	/* sent > 0 if the message was delivered */
-@@ -1109,14 +1176,74 @@
+@@ -1109,14 +1177,119 @@
  	fd_cant_recv(fd);
  }
  
 +#ifdef USE_SOCKET_MUX
-+/* Reserves address space for <nmemb> entries of <size> bytes. Anonymous pages
-+ * are only committed when first touched, so memory follows the descriptor
-+ * values an engine actually hands out, not the size of its range. Returns
-+ * NULL on failure.
++/* The address-space reservations behind the owner's four tables, as mapped. */
++static THREAD_LOCAL struct { void *addr; size_t len; } fd_area[4];
++
++/* Reports why reserving <len> bytes for table <name> failed with <err>. The
++ * reservation is MAP_NORESERVE, which only a strict overcommit policy (2) or
++ * an address-space limit refuses.
 + */
-+static void *fd_reserve(size_t nmemb, size_t size)
++static void fd_reserve_failed(const char *name, size_t len, int err)
 +{
-+	void *area;
++	char policy[16] = "unknown";
++	char as_limit[32] = "unlimited";
++	struct rlimit lim;
++	FILE *f;
 +
-+	if (!nmemb || nmemb > SIZE_MAX / size)
++	f = fopen("/proc/sys/vm/overcommit_memory", "r");
++	if (f) {
++		if (!fgets(policy, sizeof(policy), f))
++			strcpy(policy, "unknown");
++		policy[strcspn(policy, "\n")] = 0;
++		fclose(f);
++	}
++	if (getrlimit(RLIMIT_AS, &lim) != 0)
++		strcpy(as_limit, "unknown");
++	else if (lim.rlim_cur != RLIM_INFINITY)
++		snprintf(as_limit, sizeof(as_limit), "%llu MiB", (ullong)lim.rlim_cur >> 20);
++	ha_alert("thread %u: cannot reserve %llu MiB of address space for the %s table of descriptors %d to %d: %s "
++	         "(vm.overcommit_memory=%s, RLIMIT_AS=%s; a strict overcommit policy or an address-space limit "
++	         "refuses this lazily committed reservation).\n",
++	         tid, (ullong)len >> 20, name, fd_tab_base, fd_tab_base + (fd_tab_size - 1),
++	         strerror(err), policy, as_limit);
++}
++
++/* Reserves address space for <fd_tab_size> entries of <size> bytes as table
++ * <area> named <name>. Anonymous pages are only committed when first touched,
++ * so memory follows the descriptor values an engine actually hands out, not
++ * the size of its range. The returned pointer is biased by <bias> entries so
++ * that entry <bias> is the first reserved one: the table is indexed directly
++ * by the engine's own values, from <bias>. Returns NULL on failure, which is
++ * reported.
++ */
++static void *fd_reserve(int area, const char *name, size_t size, int bias)
++{
++	size_t len;
++	void *addr;
++
++	if ((size_t)fd_tab_size > SIZE_MAX / size) {
++		fd_reserve_failed(name, SIZE_MAX, EOVERFLOW);
 +		return NULL;
-+	area = mmap(NULL, nmemb * size, PROT_READ | PROT_WRITE,
++	}
++	len = (size_t)fd_tab_size * size;
++	addr = mmap(NULL, len, PROT_READ | PROT_WRITE,
 +	            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-+	return area == MAP_FAILED ? NULL : area;
++	if (addr == MAP_FAILED) {
++		fd_reserve_failed(name, len, errno);
++		return NULL;
++	}
++	fd_area[area].addr = addr;
++	fd_area[area].len = len;
++	return (void *)((uintptr_t)addr - (uintptr_t)bias * size);
 +}
 +
-+static void fd_unreserve(void *area, size_t nmemb, size_t size)
-+{
-+	if (area)
-+		munmap(area, nmemb * size);
-+}
-+
++/* Releases exactly what fd_reserve() reserved. */
 +static void free_owner_tables(void)
 +{
-+	fd_unreserve(fdtab, fd_tab_size, sizeof(*fdtab));
-+	fd_unreserve(polled_mask, fd_tab_size, sizeof(*polled_mask));
-+	fd_unreserve(fdinfo, fd_tab_size, sizeof(*fdinfo));
-+	fd_unreserve(fd_updt, fd_tab_size, sizeof(*fd_updt));
++	int i;
++
++	for (i = 0; i < 4; i++) {
++		if (fd_area[i].addr)
++			munmap(fd_area[i].addr, fd_area[i].len);
++		fd_area[i].addr = NULL;
++		fd_area[i].len = 0;
++	}
 +	fdtab = NULL;
 +	polled_mask = NULL;
 +	fdinfo = NULL;
 +	fd_updt = NULL;
++	fd_tab_base = 0;
 +	fd_tab_size = 0;
 +}
 +#endif
@@ -310,21 +358,21 @@
  {
 +#ifdef USE_SOCKET_MUX
 +	/* The owner's tables are indexed directly by its engine's descriptor
-+	 * values, so they cover the backend's whole descriptor range.
++	 * values, so they cover every value the backend may hand to this owner
++	 * (net_fd_range()). fd_updt is a list of descriptors, not a table.
 +	 */
-+	int limit = net_fd_limit();
++	int first, count;
 +
-+	if (limit <= 0) {
-+		ha_alert("thread %u: the socket-mux backend reports no descriptor range.\n", tid);
++	if (net_fd_range(&first, &count) != 0 || first < 0 || count <= 0 || count > INT_MAX - first) {
++		ha_alert("thread %u: the socket-mux backend reports no descriptor range for this owner.\n", tid);
 +		return 0;
 +	}
-+	fd_tab_size = limit;
-+	fdtab = fd_reserve(limit, sizeof(*fdtab));
-+	polled_mask = fd_reserve(limit, sizeof(*polled_mask));
-+	fdinfo = fd_reserve(limit, sizeof(*fdinfo));
-+	fd_updt = fd_reserve(limit, sizeof(*fd_updt));
-+	if (!fdtab || !polled_mask || !fdinfo || !fd_updt) {
-+		ha_alert("thread %u: cannot reserve descriptor tables for %d entries.\n", tid, limit);
++	fd_tab_base = first;
++	fd_tab_size = count;
++	if (!(fdtab = fd_reserve(0, "fdtab", sizeof(*fdtab), first)) ||
++	    !(polled_mask = fd_reserve(1, "polled_mask", sizeof(*polled_mask), first)) ||
++	    !(fdinfo = fd_reserve(2, "fdinfo", sizeof(*fdinfo), first)) ||
++	    !(fd_updt = fd_reserve(3, "fd_updt", sizeof(*fd_updt), 0))) {
 +		free_owner_tables();
 +		return 0;
 +	}
@@ -337,7 +385,7 @@
  }
  
  /* Initialize the pollers per thread.*/
-@@ -1124,6 +1251,10 @@
+@@ -1124,6 +1297,10 @@
  {
  	int mypipe[2];
  
@@ -348,7 +396,7 @@
  	if (pipe(mypipe) < 0)
  		return 0;
  
-@@ -1154,7 +1285,11 @@
+@@ -1154,7 +1331,11 @@
  static void free_pollers_per_thread()
  {
  	fd_nbupdt = 0;
@@ -360,7 +408,7 @@
  }
  
  /*
-@@ -1166,6 +1301,12 @@
+@@ -1166,6 +1347,12 @@
  	int p;
  	struct poller *bp;
  
@@ -373,7 +421,7 @@
  	if ((fdtab_addr = calloc(1, global.maxsock * sizeof(*fdtab) + 64)) == NULL) {
  		ha_alert("Not enough memory to allocate %d entries for fdtab!\n", global.maxsock);
  		goto fail_tab;
-@@ -1195,6 +1336,9 @@
+@@ -1195,6 +1382,9 @@
  		fdtab[p].update.next = -3;
  	}
  

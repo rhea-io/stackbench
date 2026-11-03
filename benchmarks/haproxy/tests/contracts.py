@@ -8,8 +8,19 @@
         for any real backend.
     contracts.py smoke <haproxy socket-mux linux variant>
         Real traffic through the Linux socket-mux backend over loopback.
+    contracts.py h2 <haproxy socket-mux linux variant> <stock haproxy>
+        HTTP/2 is not supported: an HTTP/2 preface sent to an HTTP/1
+        frontend of the socket-mux variant never reaches mux_h2, while stock
+        HAProxy (the control) upgrades the same connection.
     contracts.py reject <haproxy socket-mux linux variant>
         AC-8: every rejected configuration family fails before traffic.
+    contracts.py owners <haproxy with SOCKET_MUX_MAX_OWNERS=1> <rule text>
+        AC-5: the F-Stack network-owner limit. TEST BUILD: the Linux variant
+        compiled with F-Stack's limit, since F-Stack cannot run here; the
+        fstack variant's build checks that it carries the same rule.
+    contracts.py reservation <haproxy with NET_MUX_TEST_FD_LIMIT=INT_MAX>
+        TEST BUILD: the Linux variant whose owners reserve their descriptor
+        tables for INT_MAX values, as gVisor's do; real loopback traffic.
 
 Everything runs on 127.0.0.1 with bounded waits.
 """
@@ -98,6 +109,7 @@ class Upstream:
     def __init__(self, kind):
         self.kind = kind
         self.eofs = 0
+        self.accepted = 0
         self.lock = threading.Lock()
         self.sock = socket.socket()
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -112,6 +124,8 @@ class Upstream:
                 conn, _ = self.sock.accept()
             except OSError:
                 return
+            with self.lock:
+                self.accepted += 1
             threading.Thread(target=getattr(self, "_" + self.kind), args=(conn,), daemon=True).start()
 
     def _echo(self, conn):
@@ -318,7 +332,8 @@ class OwnershipSuite:
         self.dir = workdir
 
     def run(self, name, config, env=None):
-        # every case: 'ulimit-n 4096' bounds the owners' descriptor tables
+        # the owners' descriptor tables cover the double's handle range only
+        # (TEST OVERRIDE of net_fd_range())
         return HAProxy(self.binary, self.dir, name, config, env, nofile=1024).start()
 
     def finish(self, hap, code=None):
@@ -509,7 +524,10 @@ class OwnershipSuite:
         p0, p1 = free_port(), free_port()
         # sock_drain() is only reached by HTTP/2 releasing its connection
         # (CO_FL_WANT_DRAIN): owner 0's HTTP/1 frontend upgrades on the
-        # HTTP/2 preface. Owner 1 holds an echo connection on the same handle.
+        # HTTP/2 preface, which only this simulation-only build allows (TEST
+        # OVERRIDE SOCKET_MUX_TEST_KEEP_H2_UPGRADE; production variants never
+        # upgrade, see contracts.py h2). Owner 1 holds an echo connection on
+        # the same handle.
         hap = self.run("drain", owners_config(
             {"f0": (0, p0, "web", "    mode http\n"), "f1": (1, p1, "echo", "")},
             {"web": (web.port, "    mode http\n"), "echo": (echo.port, "")}))
@@ -552,7 +570,8 @@ class OwnershipSuite:
             owner1 = next(l for l in trace if l.startswith("close owner=1 h=%d " % self.N))
             check(re.search(r" rx=25 .* drains=0$", owner1), "owner 1 handle %d did not carry only its own 25 bytes: %s" % (
                 self.N, owner1))
-            return ("HTTP/2 release drained owner 0 handle %d before closing it: %d drain read(s) through "
+            return ("TEST OVERRIDE (implicit HTTP/2 upgrade kept in this simulation build only): "
+                    "HTTP/2 release drained owner 0 handle %d before closing it: %d drain read(s) through "
                     "socket-mux with MSG_DONTWAIT only, %d bytes; %d of %d client bytes still unread at close; "
                     "owner 1 handle %d kept its own 25 bytes, no drain; canary bytes unread" % (
                         self.N, len(drains), drained, len(request) - consumed, len(request), self.N))
@@ -674,8 +693,12 @@ class OwnershipSuite:
             b.close()
             trace = self.finish(hap)
             check(trace.count("accept owner=0 h=%d" % over) == 1, "out-of-table handle reused")
-            return ("engine handle %d (above the process descriptor limit 4096 and the table) rejected and closed; "
-                    "handles %d on both owners, far above native descriptors, served traffic" % (over, base + 2))
+            for owner in (0, 1):
+                check("fd-range owner=%d first=%d count=64" % (owner, base) in trace,
+                      "owner %d tables not reserved for handles %d-%d only" % (owner, base, base + 63))
+            return ("owner tables reserved for handles %d-%d only and indexed from %d; engine handle %d (outside "
+                    "of them) rejected and closed; handles %d on both owners served traffic" % (
+                        base, base + 63, base, over, base + 2))
         finally:
             hap.kill()
 
@@ -740,6 +763,24 @@ class OwnershipSuite:
             code = hap.wait_exit()
             self.finish(hap, code)
             return "each owner unbound its own listener; process exited 0 after its connections ended"
+        finally:
+            hap.kill()
+
+    def case_stop_during_startup(self):
+        echo = Upstream("echo")
+        p0, p1 = free_port(), free_port()
+        hap = self.run("stop-starting", owners_config(
+            {"f0": (0, p0, "be", ""), "f1": (1, p1, "be", "")}, {"be": (echo.port, "")}),
+            env={"HAPTEST_START_DELAY_MS": "1000"})
+        try:
+            # every owner is ready, the controller does not know it yet
+            hap.wait_trace("start-delay ms=1000")
+            hap.proc.send_signal(signal.SIGTERM)
+            code = hap.wait_exit()
+            out = hap.output()
+            check("readiness not reported" in out, "the stop during startup was not noticed:\n" + out)
+            self.finish(hap, code)
+            return "SIGTERM before the controller learnt that the owners started: readiness not reported, exit 0"
         finally:
             hap.kill()
 
@@ -857,6 +898,62 @@ backend web
             hap.kill()
 
 
+H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+H2_SETTINGS = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00"  # empty SETTINGS frame
+
+
+def h2(binary, stock, workdir):
+    """The client preface of HTTP/2 on an HTTP/1 frontend: stock HAProxy
+    upgrades the connection (mux_h2 answers with its SETTINGS frame), the
+    socket-mux variant handles it as an HTTP/1 request and rejects it."""
+    for name, path, upgrades in (("stock HAProxy (control)", stock, True),
+                                 ("socket-mux linux variant", binary, False)):
+        web = Upstream("http")
+        port = free_port()
+        config = """global
+    nbthread 1
+defaults
+    mode http
+    timeout connect 2s
+    timeout client 5s
+    timeout server 5s
+frontend fe
+    bind 127.0.0.1:%d
+    default_backend origin
+backend origin
+    server s1 127.0.0.1:%d
+""" % (port, web.port)
+        hap = HAProxy(path, workdir, "h2-" + ("stock" if upgrades else "mux"), config).start()
+        try:
+            hap.wait_ports([port])
+            with connect(port, timeout=5) as s:
+                s.sendall(H2_PREFACE + H2_SETTINGS)
+                reply = b""
+                try:
+                    while len(reply) < 9 or (not upgrades and b"\r\n\r\n" not in reply):
+                        data = s.recv(65536)
+                        if not data:
+                            break
+                        reply += data
+                except socket.timeout:
+                    pass
+            h2_frame = len(reply) >= 9 and reply[3] == 0x04 and reply[5:9] == b"\x00\x00\x00\x00"
+            if upgrades:
+                check(h2_frame, "%s: no HTTP/2 SETTINGS frame in %r" % (name, reply[:64]))
+                detail = "answered with an HTTP/2 SETTINGS frame (mux_h2)"
+            else:
+                check(not h2_frame and reply.startswith(b"HTTP/1.") and reply[9:10] in (b"4", b"5"),
+                      "%s: the HTTP/2 preface was not rejected as HTTP/1: %r" % (name, reply[:64]))
+                detail = "rejected as HTTP/1 (%s), no HTTP/2 frame" % reply.split(b"\r\n", 1)[0].decode()
+            check(web.accepted == 0, "%s: the preface reached the upstream" % name)
+            # stock HAProxy only soft-stops on SIGUSR1 outside master-worker mode
+            code = hap.stop(signal.SIGUSR1 if upgrades else signal.SIGTERM)
+            check(code == 0, "%s: exit status %s:\n%s" % (name, code, hap.output()))
+            print("  ok   %-26s HTTP/2 preface on an HTTP/1 frontend %s; upstream untouched" % (name, detail))
+        finally:
+            hap.kill()
+
+
 # ---------------------------------------------------------------------------
 # AC-8: rejected configurations
 # ---------------------------------------------------------------------------
@@ -932,6 +1029,9 @@ backend be
         ("dispatch-address", config(sections="backend bd\n    dispatch sockpair@3\n")),
         ("dispatch-address", config(sections="backend bd\n    dispatch [::1]:%d\n" % uport)),
         ("stats", config(mode="http", fe=S + "stats enable")),
+        ("h2-upgrade", config(mode="http", fe=S + "no option disable-h2-upgrade")),
+        ("h2-upgrade", config(mode="http", sections="defaults d2\n    mode http\n    timeout connect 1s\n"
+                              "    timeout client 1s\n    timeout server 1s\n    no option disable-h2-upgrade\n")),
         ("external-check", config(glob=S + "external-check\n    insecure-fork-wanted",
                                   be=S + "option external-check\n    external-check command /bin/true")),
         ("spoe", config(fe=S + "filter spoe engine e config %s" % spoe,
@@ -942,6 +1042,7 @@ backend be
         ("action-set-src", config(mode="http", fe=S + "http-request set-src hdr(x-forwarded-for)")),
         ("action-set-dst", config(fe=S + "tcp-request content set-dst ipv4(127.0.0.1)")),
         ("action-expect-proxy", config(fe=S + "tcp-request connection expect-proxy layer4")),
+        ("action-switch-mode-proto", config(fe=S + "tcp-request content switch-mode http proto h2", be=S + "mode http")),
         ("action-do-resolve", config(mode="http", sections=dns,
                                      fe=S + "http-request do-resolve(txn.ip,dns) hdr(host)")),
         # listeners
@@ -1043,17 +1144,187 @@ backend be
         len(cases), len(unknown), len(modes)))
 
 
+# ---------------------------------------------------------------------------
+# AC-5: the F-Stack network-owner limit
+# ---------------------------------------------------------------------------
+
+def owners(binary, workdir, rule_text):
+    port, uport = free_port(), free_port()
+
+    def config(threads, groups=None):
+        return """global
+    nbthread %d
+%s    hard-stop-after 5s
+defaults
+    mode tcp
+    timeout connect 1s
+    timeout client 5s
+    timeout server 5s
+frontend fe
+    bind 127.0.0.1:%d
+    default_backend be
+backend be
+    server s1 127.0.0.1:%d
+""" % (threads, "    thread-groups %d\n" % groups if groups else "", port, uport)
+
+    def check_only(name, cfg):
+        path = os.path.join(workdir, name + ".cfg")
+        with open(path, "w") as f:
+            f.write(cfg)
+        return subprocess.run([binary, "-c", "-f", path], capture_output=True, text=True, timeout=WAIT)
+
+    tag = "[socket-mux:owners]"
+    res = check_only("one", config(1))
+    check(res.returncode == 0, "one owner is rejected:\n%s%s" % (res.stdout, res.stderr))
+    print("  ok   one network owner is accepted")
+    for threads, groups in ((2, None), (2, 2), (4, None)):
+        res = check_only("many", config(threads, groups))
+        line = next((l for l in res.stderr.splitlines() if tag in l), "")
+        check(res.returncode != 0 and rule_text in line,
+              "nbthread %d accepted or not rejected by the owner rule:\n%s" % (threads, res.stderr))
+        print("  ok   nbthread %d%s rejected: %s" % (
+            threads, " thread-groups %d" % groups if groups else "", line.split(": ", 1)[-1][:110]))
+
+    # Started for real: rejected with the configuration, before any owner
+    # starts (owners report their own failures as 'thread <n>:').
+    echo = Upstream("echo")
+    uport = echo.port
+    hap = HAProxy(binary, workdir, "two-owners", config(2)).start()
+    try:
+        code = hap.wait_exit()
+        out = hap.output()
+        check(code != 0 and tag in out, "2 owners started:\n" + out)
+        before = out[:out.index(tag)]
+        check(not re.search(r"thread \d+:|Starting \[", before), "an owner started before the rejection:\n" + out)
+        check(echo.accepted == 0, "a connection reached the upstream")
+        print("  ok   nbthread 2 rejected with the configuration (exit %d), before any owner started" % code)
+    finally:
+        hap.kill()
+
+    # One owner serves.
+    hap = HAProxy(binary, workdir, "one-owner", config(1)).start()
+    try:
+        hap.wait_ports([port])
+        with connect(port) as s:
+            s.sendall(b"one-owner")
+            s.shutdown(socket.SHUT_WR)
+            check(recv_eof(s) == b"one-owner<EOF-SEEN>", "one owner did not proxy")
+        code = hap.stop()
+        check(code == 0, "exit status %s:\n%s" % (code, hap.output()))
+        print("  ok   one owner proxies a half-closed exchange and stops cleanly")
+    finally:
+        hap.kill()
+
+
+# ---------------------------------------------------------------------------
+# Descriptor tables reserved for INT_MAX values (TEST BUILD)
+# ---------------------------------------------------------------------------
+
+def proc_status(pid):
+    status = {}
+    with open("/proc/%d/status" % pid) as f:
+        for line in f:
+            name, _, value = line.partition(":")
+            status[name] = value.split()
+    return status
+
+
+def reservation(binary, workdir):
+    GiB, MiB = 1 << 30, 1 << 20
+    for owners in (1, 2):
+        echo, web = Upstream("echo"), Upstream("http")
+        tcp_port, http_port = free_port(), free_port()
+        config = """global
+    nbthread %d
+    hard-stop-after 5s
+defaults
+    timeout connect 2s
+    timeout client 10s
+    timeout server 10s
+frontend tcp
+    mode tcp
+    bind 127.0.0.1:%d
+    default_backend echo
+frontend web
+    mode http
+    bind 127.0.0.1:%d
+    default_backend web
+backend echo
+    mode tcp
+    server s1 127.0.0.1:%d
+backend web
+    mode http
+    server s1 127.0.0.1:%d
+""" % (owners, tcp_port, http_port, echo.port, web.port)
+        hap = HAProxy(binary, workdir, "reservation-%d" % owners, config).start()
+        try:
+            hap.wait_ports([tcp_port, http_port])
+            for i in range(8):
+                data = (b"reserve-%02d-" % i) * 500
+                with connect(tcp_port) as s:
+                    s.sendall(data)
+                    s.shutdown(socket.SHUT_WR)
+                    check(recv_eof(s) == data + b"<EOF-SEEN>", "TCP half-close failed")
+            with connect(http_port) as s:
+                for i in range(8):
+                    check(http_get(s, b"/r-%d" % i) == (200, b"echo:/r-%d" % i), "HTTP keep-alive failed")
+            status = proc_status(hap.proc.pid)
+            vm_size = int(status["VmSize"][0]) * 1024
+            vm_rss = int(status["VmRSS"][0]) * 1024
+            # fdtab alone is 64 bytes per entry: 128 GiB per owner
+            check(vm_size >= owners * 128 * GiB,
+                  "%d MiB of address space for %d owner(s): tables not reserved for INT_MAX descriptors" % (
+                      vm_size // MiB, owners))
+            check(vm_rss < 128 * MiB, "%d MiB resident: the reservations were committed" % (vm_rss // MiB))
+            code = hap.stop()
+            out = hap.output()
+            check(code == 0, "exit status %s:\n%s" % (code, out))
+            check("ALERT" not in out, "alerts:\n" + out)
+            print("  ok   %d owner(s): tables for INT_MAX descriptors each, %d GiB of address space, %d MiB "
+                  "resident after traffic, clean SIGTERM exit" % (owners, vm_size // GiB, vm_rss // MiB))
+        finally:
+            hap.kill()
+
+    # Without the address space, the owner reports which reservation failed
+    # and why, and the process stops.
+    path = os.path.join(workdir, "reservation-as.cfg")
+    with open(path, "w") as f:
+        f.write("global\n    nbthread 1\ndefaults\n    mode tcp\n    timeout connect 1s\n    timeout client 1s\n"
+                "    timeout server 1s\nfrontend fe\n    bind 127.0.0.1:%d\n    default_backend be\n"
+                "backend be\n    server s1 127.0.0.1:%d\n" % (free_port(), free_port()))
+    start = time.monotonic()
+    res = subprocess.run(["sh", "-c", 'ulimit -v 4194304 && exec "$0" "$@"', binary, "-f", path],
+                         capture_output=True, text=True, timeout=WAIT)
+    line = next((l for l in res.stderr.splitlines() if "cannot reserve" in l), "")
+    check(res.returncode != 0 and "fdtab table" in line and "RLIMIT_AS=4096 MiB" in line,
+          "a 4 GiB address-space limit was not reported:\n" + res.stdout + res.stderr)
+    print("  ok   with RLIMIT_AS 4 GiB: exit %d after %.2fs: %s" % (
+        res.returncode, time.monotonic() - start, line.split("] : ", 1)[-1][:200]))
+
+
 def main():
-    if len(sys.argv) < 3 or sys.argv[1] not in ("ownership", "smoke", "reject") or (
-            len(sys.argv) > 3 and sys.argv[1] != "ownership"):
+    if len(sys.argv) < 3 or sys.argv[1] not in ("ownership", "smoke", "h2", "reject", "owners", "reservation") or (
+            len(sys.argv) > 3 and sys.argv[1] not in ("ownership", "owners", "h2")) or (
+            sys.argv[1] in ("owners", "h2") and len(sys.argv) != 4):
         sys.exit(__doc__)
     mode, binary = sys.argv[1], sys.argv[2]
     with tempfile.TemporaryDirectory(prefix="haproxy-contracts-") as workdir:
         if mode == "smoke":
             smoke(binary, workdir)
+        elif mode == "h2":
+            print("HTTP/2 preface on HTTP/1 frontends: socket-mux linux variant against stock HAProxy (control)")
+            h2(binary, sys.argv[3], workdir)
+        elif mode == "reservation":
+            print("Descriptor tables reserved for INT_MAX values. TEST BUILD: the Linux socket-mux variant "
+                  "compiled with gVisor's descriptor range (NET_MUX_TEST_FD_LIMIT=INT_MAX), not gVisor itself")
+            reservation(binary, workdir)
         elif mode == "reject":
             print("AC-8: configurations rejected by HAProxy on socket-mux owners")
             reject(binary, workdir)
+        elif mode == "owners":
+            print("AC-5: F-Stack network-owner limit. TEST BUILD: the Linux socket-mux variant compiled with "
+                  "F-Stack's limit (SOCKET_MUX_MAX_OWNERS=1), not F-Stack itself")
+            owners(binary, workdir, sys.argv[3])
         else:
             print("AC-6 ownership cases. SIMULATION: real patched HAProxy (DEBUG_STRICT=2) on the hermetic "
                   "socket-mux test double, not a network engine; not evidence for any real backend.")

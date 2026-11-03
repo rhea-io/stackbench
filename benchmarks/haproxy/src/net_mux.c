@@ -21,11 +21,50 @@
 
 #include <haproxy/net_mux.h>
 
-#if !defined(USE_LINUX)
-/* The descriptor range below and the listener/connect semantics have only
- * been validated for the Linux backend so far.
+/* What differs between the backends HAProxy is offered on:
+ *  - net_fd_range(): the descriptor values the engine may hand to an owner,
+ *    NET_MUX_FD_LIMIT values from 0 unless stated otherwise. The owner's
+ *    tables are reserved for exactly this range and indexed directly by these
+ *    values; any value outside of it is rejected where the descriptor is
+ *    created.
+ *  - NET_MUX_ACCEPT_BLOCKS: accept() returns a blocking socket.
  */
-#error "this socket-mux backend is not supported by the HAProxy port yet"
+#if defined(USE_LINUX)
+/* kernel descriptors, see net_fd_range() */
+#define NET_MUX_ACCEPT_BLOCKS 1
+#elif defined(USE_GVISOR)
+/* One process-wide counter numbers sockets and epolls, is never reused and
+ * stops at INT32_MAX (bridge/core.go, bridge/poll.go).
+ */
+#define NET_MUX_FD_LIMIT      INT_MAX
+#define NET_MUX_ACCEPT_BLOCKS 1
+#elif defined(USE_TAS)
+/* Kernel eventfd numbers reserved by TAS, below its MAXSOCK of 1024 * 1024
+ * (lib/sockets/manage_fd.c).
+ */
+#define NET_MUX_FD_LIMIT      (1024 * 1024)
+#define NET_MUX_ACCEPT_BLOCKS 1
+#elif defined(USE_VPP)
+/* VCL handles are worker << 24 | session index (vcl_private.h), and the
+ * adapter only accepts the calling worker's own handles. An owner's range is
+ * the first NET_MUX_VPP_SESSIONS session indexes of its own VCL worker, which
+ * bounds its live sessions (listeners, connections, its epoll and the closed
+ * sessions VCL has not freed yet). It is kept small on purpose: VCL maps
+ * VPP's shared-memory segments with MAP_FIXED at addresses VPP chose, which
+ * would replace any part of a reservation they overlap.
+ */
+#define NET_MUX_VPP_SESSIONS  (1 << 20)
+#define NET_MUX_ACCEPT_BLOCKS 0
+int vppcom_worker_index(void);
+#elif defined(USE_FSTACK)
+/* Indexes into the FreeBSD file table, lowest free first from its
+ * fd_reserve, below ff_getmaxfd(): kern.maxfilesperproc, or the descriptor
+ * limit if lower, as configured for the stack.
+ */
+#define NET_MUX_ACCEPT_BLOCKS 0
+int ff_getmaxfd(void);
+#else
+#error "this socket-mux backend is not supported by the HAProxy port"
 #endif
 
 int net_errno(void)
@@ -33,8 +72,21 @@ int net_errno(void)
 	return mux_errno();
 }
 
-int net_fd_limit(void)
+#if defined(NET_MUX_TEST_FD_RANGE)
+/* TEST BUILDS ONLY: the range comes from the socket-mux test double. */
+int NET_MUX_TEST_FD_RANGE(int *first, int *count);
+#endif
+
+int net_fd_range(int *first, int *count)
 {
+#if defined(NET_MUX_TEST_FD_RANGE)
+	return NET_MUX_TEST_FD_RANGE(first, count);
+#elif defined(USE_LINUX) && defined(NET_MUX_TEST_FD_LIMIT)
+	/* TEST BUILDS ONLY: a forced range, e.g. as large as gVisor's */
+	*first = 0;
+	*count = NET_MUX_TEST_FD_LIMIT;
+	return 0;
+#elif defined(USE_LINUX)
 	struct rlimit lim;
 
 	/* Linux engine descriptors are kernel descriptors, which always stay
@@ -43,9 +95,30 @@ int net_fd_limit(void)
 	 */
 	if (getrlimit(RLIMIT_NOFILE, &lim) != 0)
 		return -1;
+	*first = 0;
 	if (lim.rlim_cur == RLIM_INFINITY || lim.rlim_cur > INT_MAX)
-		return INT_MAX;
-	return (int)lim.rlim_cur;
+		*count = INT_MAX;
+	else
+		*count = (int)lim.rlim_cur;
+	return 0;
+#elif defined(USE_VPP)
+	int worker = vppcom_worker_index();
+
+	/* the adapter refuses workers 128 and above */
+	if (worker < 0 || worker >= 128)
+		return -1;
+	*first = worker << 24;
+	*count = NET_MUX_VPP_SESSIONS;
+	return 0;
+#elif defined(USE_FSTACK)
+	*first = 0;
+	*count = ff_getmaxfd();
+	return *count > 0 ? 0 : -1;
+#else
+	*first = 0;
+	*count = NET_MUX_FD_LIMIT;
+	return 0;
+#endif
 }
 
 int net_set_nonblock(int fd)
@@ -62,12 +135,16 @@ int net_accept(int fd, struct sockaddr *addr, socklen_t *len)
 		errno = mux_errno();
 		return -1;
 	}
+#if NET_MUX_ACCEPT_BLOCKS
 	if (mux_fcntl(cfd, F_SETFL, O_NONBLOCK) < 0) {
 		err = mux_errno();
 		mux_close(cfd);
 		errno = err;
 		return -1;
 	}
+#else
+	(void)err;
+#endif
 	return cfd;
 }
 

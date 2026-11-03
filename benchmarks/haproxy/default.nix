@@ -1,4 +1,4 @@
-{ pkgs, libs, socket-mux }:
+{ pkgs, libs, evalsync, socket-mux }:
 
 let
   lib = pkgs.lib;
@@ -11,8 +11,8 @@ let
 
   # Socket-mux backends by HAProxy port status. Only network engines with a
   # socket-mux adapter that can carry a TCP proxy are ever offered.
-  implementedBackends = [ "linux" ];
-  plannedBackends = [ "gvisor" "tas" "vpp" "fstack" "seastar" ];
+  implementedBackends = [ "linux" "gvisor" "tas" "vpp" "fstack" ];
+  plannedBackends = [ "seastar" ];
   unsupportedBackends = [ "iip" "mtcp" "ix" "demikernel" "caladan" ];
   backendStatus = backend:
     if builtins.elem backend implementedBackends then "implemented"
@@ -89,59 +89,126 @@ let
   socketMuxMakeFlags = makeFlags ++ [ "USE_LINUX_SPLICE=" "USE_EPOLL=" "USE_POLL=" ];
   socketMuxDefine = backend: "-DUSE_SOCKET_MUX -DUSE_${lib.toUpper backend} -DSOCKET_MUX_USE_NOTIFICATION";
 
-  makeSocketMuxHaproxy = backend:
+  # The F-Stack network-owner limit, as reported by the validator.
+  fstackOwnerRule = "'nbthread' above 1 (the number of network owners this backend runs)";
+
+  # HAProxy's Makefile compiles everything with the socket-mux flags; the
+  # final link (link/CMakeLists.txt) takes the backend libraries and link
+  # options from the socket-mux package, as Knot and SPDK do. <define> adds
+  # macros to test builds.
+  makeSocketMuxHaproxy = { backend, compiler, define ? "", pname ? "haproxy-socket-mux-${backend}" }:
     let
-      mux = socket-mux.makeSocketMux { inherit backend; };
+      stdenv = libs.selectStdenv { inherit compiler; build_type = "RelWithDebInfo"; };
+      mux = socket-mux.makeSocketMux { inherit backend compiler; };
+      # Older stacks expose their actual DPDK as an input rather than passthru.
+      # Select by the mux's DPDK identity, including backend-specific options.
+      nativeDpdkInputs = lib.unique (lib.filter
+        (dep: lib.isDerivation dep && lib.getName dep == lib.getName mux.custom_dpdk)
+        ((mux.backendLibs.buildInputs or []) ++ (mux.backendLibs.propagatedBuildInputs or [])));
+      custom_dpdk = if mux.backendLibs ? dpdk then mux.backendLibs.dpdk
+        else if nativeDpdkInputs == [] then mux.custom_dpdk
+        else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
+      buildInfo = {
+        schema_version = 1;
+        inherit backend version;
+        release_sha256 = builtins.convertHash { hash = source.outputHash; toHashFormat = "base16"; };
+        backendLibs = if backend == "linux" then null else toString mux.backendLibs;
+        custom_dpdk = toString custom_dpdk;
+      };
     in
-    pkgs.stdenv.mkDerivation {
-      pname = "haproxy-socket-mux-${backend}";
-      inherit version;
+    stdenv.mkDerivation {
+      inherit pname version;
       src = source;
       patches = socketMuxPatches;
       postPatch = socketMuxSources;
 
-      nativeBuildInputs = [ pkgs.pkg-config ];
+      nativeBuildInputs = [ pkgs.cmake pkgs.pkg-config ];
+      dontUseCmakeConfigure = true;
       # The joined socket-mux package propagates the executor and DPDK.
-      buildInputs = [ mux ];
+      buildInputs = [ mux evalsync.cpp ];
 
       makeFlags = socketMuxMakeFlags;
       preBuild = ''
         makeFlagsArray+=(
-          "DEFINE=${socketMuxDefine backend}"
+          "DEFINE=${socketMuxDefine backend}${lib.optionalString (define != "") " ${define}"}"
           "EXTRA_OBJS=${socketMuxObjs}"
-          "ADDLIB=-Wl,--undefined=stack_exec_backend_init -Wl,--start-group -lsocket_mux -lstack_executor -Wl,--end-group $(pkg-config --libs libdpdk) -lpthread"
         )
       '';
-      buildFlags = [ "haproxy" ];
-      installTargets = [ "install-bin" ];
-      installFlags = [ "SBINDIR=${placeholder "out"}/bin" ];
-      enableParallelBuilding = true;
+      buildPhase = ''
+        runHook preBuild
+        local flagsArray=(-j$NIX_BUILD_CORES SHELL=$SHELL)
+        concatTo flagsArray makeFlags makeFlagsArray
+        # every object, without HAProxy's own final link
+        make "''${flagsArray[@]}" LD=true haproxy
+        eval "$(make -s "''${flagsArray[@]}" opts | grep -E '^(LDOPTS|OPTIONS_OBJS|OBJS)=')"
+        cmake -S ${./link} -B link -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+          -DHAPROXY_BACKEND=${backend} -DHAPROXY_SOURCE_DIR="$PWD" \
+          -DHAPROXY_OBJS="$OPTIONS_OBJS $OBJS" -DHAPROXY_LDOPTS="$LDOPTS"
+        cmake --build link -j$NIX_BUILD_CORES
+        runHook postBuild
+      '';
+      installPhase = ''
+        runHook preInstall
+        install -Dm755 link/haproxy "$out/bin/haproxy"
+        mkdir -p "$out/share/haproxy"
+        printf '%s\n' ${lib.escapeShellArg (builtins.toJSON buildInfo)} > "$out/share/haproxy/build.json"
+        runHook postInstall
+      '';
       NIX_ENFORCE_NO_NATIVE = 0;
 
-      postInstall = licensePostInstall;
+      postInstall = licensePostInstall + lib.optionalString (backend == "fstack") ''
+        # the F-Stack build runs exactly one network owner
+        grep -qaF ${lib.escapeShellArg fstackOwnerRule} "$out/bin/haproxy"
+      '';
 
       passthru = {
-        inherit backend source;
+        inherit backend source custom_dpdk;
         inherit (mux) backendLibs;
         stackbenchBackend = backend;
       };
       meta = meta // { description = "HAProxy running as socket-mux network owners (${backend} backend)"; };
     };
 
-  makeHaproxy = { backend ? "linux" }:
+  makeHaproxy = { backend ? "linux", compiler ? (if backend == "seastar" then "clang" else "gcc") }:
     assert lib.assertMsg pkgs.stdenv.hostPlatform.isLinux "The HAProxy benchmark currently requires Linux";
     let status = backendStatus backend; in
     if status == "not-implemented" then
       throw "HAProxy on the '${backend}' socket-mux backend is not implemented yet (implemented: ${lib.concatStringsSep ", " implementedBackends})"
     else if status == "unsupported" then
       throw "'${backend}' is an unsupported HAProxy backend; HAProxy is never offered on ${lib.concatStringsSep ", " unsupportedBackends} or unknown backends (implemented: ${lib.concatStringsSep ", " implementedBackends}; planned: ${lib.concatStringsSep ", " plannedBackends})"
-    else makeSocketMuxHaproxy backend;
+    else
+      assert lib.assertMsg (compiler == "gcc" || backend != "fstack") "HAProxy on F-Stack requires GCC";
+      makeSocketMuxHaproxy { inherit backend compiler; };
 
-  linux = makeHaproxy { };
+  variants = lib.genAttrs implementedBackends (backend: makeHaproxy { inherit backend; });
+  linux = variants.linux;
+
+  # TEST BUILD: the Linux variant with the F-Stack network-owner limit, so
+  # that the rule runs where F-Stack cannot (contracts "owners").
+  ownerLimitProbe = makeSocketMuxHaproxy {
+    backend = "linux";
+    compiler = "gcc";
+    define = "-DSOCKET_MUX_MAX_OWNERS=1";
+    pname = "haproxy-socket-mux-linux-owner-limit-probe";
+  };
+
+  # TEST BUILD: the Linux variant whose owners reserve their descriptor tables
+  # for INT_MAX values, as on gVisor, so that the reservation, its lazy commit
+  # and its release run where gVisor cannot (contracts "reservation").
+  reservationProbe = makeSocketMuxHaproxy {
+    backend = "linux";
+    compiler = "gcc";
+    define = "-DNET_MUX_TEST_FD_LIMIT=INT_MAX";
+    pname = "haproxy-socket-mux-linux-reservation-probe";
+  };
 
   # SIMULATION ONLY: the same patched HAProxy linked against a hermetic
   # socket-mux double instead of an engine, with ownership assertions
-  # (DEBUG_STRICT=2) enabled. Used by the contract tests only.
+  # (DEBUG_STRICT=2) enabled. Used by the contract tests only. Two TEST
+  # OVERRIDES exist for this build alone: the owners' descriptor range is the
+  # double's handle range (tables indexed from a non-zero base, as on VPP),
+  # and the implicit HTTP/2 upgrade stays enabled, being the only path to
+  # sock_drain().
   wrappedLibcCalls = [
     "close" "shutdown" "bind" "connect" "listen" "accept" "accept4" "recv" "recvfrom" "recvmsg"
     "send" "sendto" "sendmsg" "setsockopt" "getsockopt" "getsockname" "getpeername" "read" "write"
@@ -155,15 +222,16 @@ let
     postPatch = socketMuxSources + ''
       cp ${./tests/owner_double.c} src/owner_double.c
     '';
-    # headers only: the double replaces every socket-mux and executor symbol
-    buildInputs = [ (socket-mux.makeSocketMux { backend = "linux"; }) ];
+    # socket-mux headers only: the double replaces every socket-mux and
+    # executor symbol
+    buildInputs = [ (socket-mux.makeSocketMux { backend = "linux"; }) evalsync.cpp ];
     makeFlags = socketMuxMakeFlags;
     preBuild = ''
       makeFlagsArray+=(
-        "DEFINE=${socketMuxDefine "linux"}"
+        "DEFINE=${socketMuxDefine "linux"} -DNET_MUX_TEST_FD_RANGE=haptest_fd_range -DSOCKET_MUX_TEST_KEEP_H2_UPGRADE"
         "DEBUG=-DDEBUG_STRICT=2"
         "EXTRA_OBJS=${socketMuxObjs} src/owner_double.o"
-        "ADDLIB=${lib.concatMapStringsSep " " (call: "-Wl,--wrap=${call}") wrappedLibcCalls} -lpthread"
+        "ADDLIB=${lib.concatMapStringsSep " " (call: "-Wl,--wrap=${call}") wrappedLibcCalls} -levalsync -lpthread"
       )
     '';
     buildFlags = [ "haproxy" ];
@@ -193,8 +261,11 @@ let
   evaluates = backend: (builtins.tryEval (makeHaproxy { inherit backend; }).drvPath).success;
   backendChecks =
     assert (makeHaproxy { }).drvPath == linux.drvPath;
-    assert (makeHaproxy { backend = "linux"; }).drvPath == linux.drvPath;
     assert linux.drvPath != stock.drvPath;
+    assert lib.all (backend: backendStatus backend == "implemented"
+      && (makeHaproxy { inherit backend; }).drvPath == variants.${backend}.drvPath
+      && variants.${backend}.backend == backend) implementedBackends;
+    assert !(builtins.tryEval (makeHaproxy { backend = "fstack"; compiler = "clang"; }).drvPath).success;
     assert lib.all (backend: backendStatus backend == "not-implemented" && !(evaluates backend)) plannedBackends;
     assert lib.all (backend: backendStatus backend == "unsupported" && !(evaluates backend)) (unsupportedBackends ++ [ "unknown" "lyco" "epoll_uring" ]);
     lib.concatMapStringsSep "\n" (backend: "${backend}: ${backendStatus backend}, evaluates=${lib.boolToString (evaluates backend)}")
@@ -218,12 +289,23 @@ let
       printf '%s\n' ${lib.escapeShellArg backendChecks}
       timeout 600 python3 -B ${./tests/contracts.py} ownership ${ownerDouble}/bin/haproxy
       timeout 300 python3 -B ${./tests/contracts.py} smoke ${linux}/bin/haproxy
+      timeout 120 python3 -B ${./tests/contracts.py} h2 ${linux}/bin/haproxy ${stock}/bin/haproxy
       timeout 300 python3 -B ${./tests/contracts.py} reject ${linux}/bin/haproxy
+      timeout 120 python3 -B ${./tests/contracts.py} owners ${ownerLimitProbe}/bin/haproxy ${lib.escapeShellArg fstackOwnerRule}
+      timeout 300 python3 -B ${./tests/contracts.py} reservation ${reservationProbe}/bin/haproxy
+      touch "$out"
+    '';
+    # Real Linux socket-mux variant with evalsync coordination; the gVisor
+    # build only shows its engine initialization failing without a device.
+    linux = pkgs.runCommand "haproxy-linux-runtime" {
+      nativeBuildInputs = [ pkgs.coreutils ];
+    } ''
+      timeout 900 ${evalsync.python}/bin/python -B ${./tests}/linux.py ${linux}/bin/haproxy ${variants.gvisor}/bin/haproxy
       touch "$out"
     '';
   };
 in
-{
-  inherit linux stock source makeHaproxy tests ownerDouble;
+variants // {
+  inherit stock source makeHaproxy tests ownerDouble ownerLimitProbe reservationProbe;
   default = linux;
 }
