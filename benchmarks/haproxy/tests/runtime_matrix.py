@@ -254,7 +254,7 @@ def matrix_plan(profile, selected, workers, timeout):
                 unsupported_requested=unsupported,
                 unsupported_owner_checks=[c for c in UNSUPPORTED_OWNER_CHECKS if c["backend"] in selected],
                 traffic_cases=[c["name"] for c in runtime_peer.plan()] + [runtime_peer.RESTART_CASE[0]],
-                seconds=seconds)
+                half_close=runtime_peer.half_close_plan(), seconds=seconds)
 
 
 def describe_plan(plan):
@@ -284,6 +284,12 @@ def describe_plan(plan):
                  f"{per_backend(d['budget'])} per guest, never counted in a phase; HAProxy at its first "
                  f"lifecycle timeout, a watched daemon ({', '.join(WATCHED)}) after a {d['stall']} s slow-path "
                  "stall and at the first failing case or lifecycle timeout")
+    h = plan["half_close"]
+    lines.append("half-close timers: VPP " + ", ".join(f"{name} {value} s" for name, value in h["vpp_tcp"].items())
+                 + " (defaults " + ", ".join(f"{value} s" for value in h["vpp_tcp_defaults"].values())
+                 + ") in HAProxy's copy of VPP's startup.conf, the shortest VPP accepts; "
+                 + " and ".join(h["cases"]) + f" (every backend) trickle {h['slow_bytes']} bytes over "
+                 f"{h['slow_seconds']} s after the client's half-close, outlasting both")
     lines.append(f"traffic: {len(traffic['cases'])} cases with deadlines of {min(deadlines)}-{max(deadlines)} s "
                  f"(sum {sum(deadlines)} s), each with {traffic['client_grace']} s of client grace and "
                  f"{traffic['case_overhead']} s around it, plus 2 x {traffic['case_tail']} s for overruns: "

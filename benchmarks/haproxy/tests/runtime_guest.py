@@ -139,6 +139,40 @@ def not_run(case, reason):
     return dict(name=case["name"], mode=case["mode"], passed=False, run=False, error="not run: " + reason)
 
 
+# How 'show tcp config' prints VPP's half-close timers (format_tcp_cfg,
+# stacks/vpp/src/vnet/tcp/tcp_cli.c).
+VPP_TCP_SHOWN = {"closewait-time": "close_wait time", "finwait2-time": "fin_wait2 time"}
+
+
+def vpp_startup(daemon, out):
+    """HAProxy's own copy of the startup.conf that Knot's configure() wrote
+    for VPP (left unchanged), with VPP's half-close timers set to
+    runtime_peer.VPP_TCP_TIMERS, and the daemon's argv using the copy.
+    Returns (argv, record)."""
+    require("-c" in daemon[:-1], f"no startup configuration in VPP's argv {daemon}")
+    index = daemon.index("-c") + 1
+    knot = Path(daemon[index])
+    text = knot.read_text()
+    require(not re.search(r"^\s*tcp\s*\{", text, re.M), f"{knot} already configures VPP's TCP")
+    timers = " ".join(f"{name} {seconds}" for name, seconds in runtime_peer.VPP_TCP_TIMERS.items())
+    path = Path(out) / "haproxy-vpp-startup.conf"
+    path.write_text(text + f"tcp {{ {timers} }}\n")
+    argv = [*daemon[:index], str(path), *daemon[index + 1:]]
+    return argv, dict(startup=str(path), startup_sha256=sha(path), knot_startup=str(knot),
+                      knot_startup_sha256=sha(knot), configured=dict(runtime_peer.VPP_TCP_TIMERS),
+                      defaults=dict(runtime_peer.VPP_TCP_DEFAULTS), reason=runtime_peer.VPP_TCP_REASON)
+
+
+def vpp_tcp_in_force(text):
+    """VPP's half-close timers in seconds, as 'show tcp config' prints them
+    (None if missing)."""
+    found = {}
+    for name, label in VPP_TCP_SHOWN.items():
+        match = re.search(rf"^\s*{label}:\s*(\d+)\s*sec\b", text, re.M)
+        found[name] = int(match.group(1)) if match else None
+    return found
+
+
 # ---------------------------------------------------------------------------
 # Diagnostics
 # ---------------------------------------------------------------------------
@@ -972,6 +1006,13 @@ class HaproxyGuest(mlx5_guest.Guest):
                 reply = self.call([build["backendLibs"] + "/bin/vppctl", "-s", str(self.out / "cli.sock"),
                                    *command.split()])
                 require(not re.search("unknown input|not found|error:", reply, re.I), "VPP CLI failed")
+            # the half-close timers in force (vpp_startup)
+            record = self.result["native"]["vpp_tcp"]
+            text = self.query([build["backendLibs"] + "/bin/vppctl", "-s", str(self.out / "cli.sock"),
+                               "show", "tcp", "config"])
+            record.update(show_tcp_config=text[-4000:], in_force=vpp_tcp_in_force(text))
+            require(record["in_force"] == record["configured"], f"VPP's half-close timers in force "
+                    f"{record['in_force']} instead of {record['configured']}")
         # taskset executes the daemon: the same process
         self.daemon = dict(pid=daemon.pid, log=log)
         self.result["daemon"] = dict(argv=argv, log=str(log), pid=daemon.pid)
@@ -1011,6 +1052,9 @@ class HaproxyGuest(mlx5_guest.Guest):
         cpu = roles(self.backend, self.workers)
         self.result["cpu_roles"] = dict(cpu, client=CLIENT_CPUS, upstream=UPSTREAM_CPUS)
         self.result["native"] = dict(env=extra_env, args=extra)
+        if self.backend == "vpp":
+            # VPP's half-close timers, which the slow-response cases outlast
+            daemon, self.result["native"]["vpp_tcp"] = vpp_startup(daemon, self.out)
         if daemon:
             self.start_daemon(daemon, cpu, env, build)
         # the debugger of the diagnostic captures, in the staged closure

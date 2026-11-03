@@ -13,7 +13,10 @@ build_matrix.py's link and failure records, and the guest's diagnostics: the
 slow-path watcher, the bound and isolation of captures (with fake debuggers,
 a fake TAS daemon and a fake stuck HAProxy), the session log receiver, and
 how an interrupted phase is reported. They use fake profiles, records,
-clocks, Nix results, processes and debuggers.
+clocks, Nix results, processes and debuggers. The slow-response half-close
+cases also run against a SIMULATION of VPP's half-close timers (a relay
+standing in for HAProxy, no VPP): they must fail when a CLOSE_WAIT or
+FIN_WAIT_2 timer ends a connection still in use, and pass without timers.
 
 With --debugger (the staged gdb), one capture of a local Python process
 runs with the real debugger: not a stuck HAProxy or TAS daemon.
@@ -35,10 +38,13 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -47,7 +53,7 @@ import runtime_matrix as matrix
 import runtime_guest as guest
 import runtime_peer as peer
 import build_matrix
-from mlx5_backends import MODULE_HASHES
+from mlx5_backends import MODULE_HASHES, configure
 from mlx5_common import Commands, Failure, sha
 
 ARGS = None
@@ -194,10 +200,13 @@ class PolicyTests(Checkout):
         self.assertEqual(matrix.REJECTING, guest.SINGLE_OWNER)
         text = matrix.describe_plan(plan)
         for line in ("worst case", "guest phases", "unsupported-owners 35 (fstack only)",
-                     "traffic: 21 cases", "never shortens a later one",
+                     "traffic: 23 cases", "never shortens a later one",
+                     "half-close timers: VPP closewait-time 1 s, finwait2-time 1 s (defaults 2 s, 30 s)",
                      f"diagnostics: captures of <= {peer.CAPTURE_SECONDS} s each",
                      f"{peer.CAPTURE_SECONDS} s (tas {3 * peer.CAPTURE_SECONDS} s) per guest"):
             self.assertIn(line, text)
+        self.assertEqual(plan["half_close"], peer.half_close_plan())
+        self.assertEqual(plan["half_close"]["vpp_tcp"], {"closewait-time": 1, "finwait2-time": 1})
         with self.assertRaisesRegex(Failure, "leaves"):
             matrix.matrix_plan(self.derived(), list(matrix.BACKENDS), [1, 2], 10000)
         with self.assertRaisesRegex(Failure, "exceeds"):
@@ -791,6 +800,66 @@ class StagingTests(unittest.TestCase):
             if line.startswith("    log "):
                 self.assertNotRegex(line, r"stdout|stderr|fd@|ring@|backend@|tcp@")
 
+    def test_slow_responses_outlast_the_vpp_timers_before_any_haproxy_timeout(self):
+        timers = peer.VPP_TCP_TIMERS
+        self.assertEqual(set(timers), {"closewait-time", "finwait2-time"})
+        self.assertEqual(set(peer.VPP_TCP_DEFAULTS), set(timers))
+        for name, seconds in timers.items():
+            # whole seconds of at least one timer tick (tcp_cli.c, tw_timer_template.c), below VPP's default
+            self.assertIs(type(seconds), int)
+            self.assertGreaterEqual(seconds, 1)
+            self.assertLess(seconds, peer.VPP_TCP_DEFAULTS[name])
+        # the slow response clearly outlasts both timers
+        self.assertGreaterEqual(peer.SLOW_SECONDS, 3 * max(timers.values()))
+        self.assertEqual(peer.SLOW_SECONDS, (peer.SLOW_CHUNKS - 1) * peer.SLOW_PAUSE)
+        # HAProxy's timeouts: only these, so 'timeout client-fin', 'server-fin', 'tunnel' and 'http-request'
+        # fall back to them
+        text = peer.haproxy_config(2, "198.18.0.1", "198.18.0.2", log="127.0.0.1:5514")
+        timeouts = {name: int(value) for name, value in re.findall(r"^    timeout (\S+) (\d+)s$", text, re.M)}
+        self.assertEqual(set(timeouts), {"connect", "client", "server"})
+        self.assertEqual(len(re.findall(r"timeout", text)), 3)
+        inactivity = min(timeouts["client"], timeouts["server"])
+        deadlines = {name: seconds for name, _, seconds in peer.CASES}
+        for name in peer.SLOW_CASES:
+            # twice the slow response, and a stuck exchange ends by the client's deadline before any
+            # HAProxy timeout could end it
+            self.assertGreaterEqual(deadlines[name], 2 * peer.SLOW_SECONDS)
+            self.assertLess(deadlines[name] + peer.CLIENT_GRACE, inactivity)
+        self.assertLess(peer.SLOW_PAUSE * 10, inactivity)
+        # with the half-closes, before the backpressure cases
+        order = [c["name"] for c in peer.plan()]
+        self.assertEqual(order[order.index("http-client-half-close") + 1:][:2], list(peer.SLOW_CASES))
+        self.assertEqual([dict(c, seconds=None) for c in peer.plan() if c["name"] in peer.SLOW_CASES],
+                         [dict(name=peer.SLOW_CASES[0], mode="tcp", seconds=None),
+                          dict(name=peer.SLOW_CASES[1], mode="http", seconds=None)])
+
+    def test_vpp_startup_copy_sets_the_half_close_timers(self):
+        with tempfile.TemporaryDirectory(prefix="hm-vpp-") as directory:
+            out = Path(directory)
+            # Knot's configuration, unchanged (a fake runtime path: nothing runs)
+            _, _, daemon = configure("vpp", 2, out, dict(backendLibs="/nix/store/unit-test-vpp"))
+            knot = out / "startup.conf"
+            before = knot.read_text()
+            argv, record = guest.vpp_startup(daemon, out)
+            self.assertEqual(knot.read_text(), before)
+            copy = out / "haproxy-vpp-startup.conf"
+            self.assertEqual(argv, [daemon[0], "-c", str(copy)])
+            self.assertEqual(copy.read_text(), before + "tcp { closewait-time 1 finwait2-time 1 }\n")
+            self.assertEqual((record["configured"], record["defaults"]), (peer.VPP_TCP_TIMERS, peer.VPP_TCP_DEFAULTS))
+            self.assertEqual((record["startup_sha256"], record["knot_startup_sha256"]), (sha(copy), sha(knot)))
+            self.assertIn("1 s is the shortest", record["reason"])
+            with self.assertRaisesRegex(Failure, "already configures VPP's TCP"):
+                guest.vpp_startup([daemon[0], "-c", str(copy)], out)
+            with self.assertRaisesRegex(Failure, "no startup configuration"):
+                guest.vpp_startup([daemon[0]], out)
+        # 'show tcp config' as format_tcp_cfg (tcp_cli.c) prints it
+        shown = ("-----------\ntcp config\n-----------\nmax rx fifo size: 32m\n"
+                 "close_wait time: {} sec\ntime_wait time: 10 sec\nfin_wait1 time: 60 sec\n"
+                 "fin_wait2 time: {} sec\nlast_ack time: 30 sec\nfin_ack time: 30 sec\n")
+        self.assertEqual(guest.vpp_tcp_in_force(shown.format(1, 1)), peer.VPP_TCP_TIMERS)
+        self.assertEqual(guest.vpp_tcp_in_force(shown.format(2, 30)), peer.VPP_TCP_DEFAULTS)
+        self.assertEqual(guest.vpp_tcp_in_force("unknown input"), {"closewait-time": None, "finwait2-time": None})
+
     def test_fstack_owner_rule_matches_the_build(self):
         if ARGS.fstack_rule is None:
             self.skipTest("--fstack-rule not given")
@@ -1318,6 +1387,168 @@ class BuildMatrixTests(unittest.TestCase):
         self.assertEqual(record["durations"]["total"], 1.3)
 
 
+class TimerRelay:
+    """SIMULATION (unit tests only; no HAProxy, no VPP): a TCP relay standing
+    in for HAProxy on a VPP whose half-close timers end connections the
+    application still holds. It relays both directions of the 'tcp' and
+    'http' frontends to the upstream and forwards each half-close. With
+    <closewait>, it ends the client's connection that many seconds after the
+    client's FIN (CLOSE_WAIT expiry); with <finwait2>, it resets the upstream
+    connection that many seconds after it forwarded that FIN (FIN_WAIT_2
+    expiry), then ends the client's connection, as HAProxy does once its
+    server connection failed."""
+
+    def __init__(self, ports, closewait=None, finwait2=None):
+        self.closewait, self.finwait2 = closewait, finwait2
+        self.stop = threading.Event()
+        self.events, self.threads, self.listeners = [], [], []
+        for name in ("tcp", "http"):
+            listener = socket.socket()
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", ports["frontend"][name]))
+            listener.listen(16)
+            listener.settimeout(0.1)
+            self.listeners.append(listener)
+            self.spawn(self.accept, listener, ports["upstream"][name])
+
+    def spawn(self, function, *args):
+        thread = threading.Thread(target=function, args=args, daemon=True)
+        self.threads.append(thread)
+        thread.start()
+
+    def accept(self, listener, port):
+        while not self.stop.is_set():
+            try:
+                client, _ = listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            self.spawn(self.relay, client, port)
+
+    def relay(self, client, port):
+        try:
+            server = socket.create_connection(("127.0.0.1", port), timeout=5)
+        except OSError:
+            client.close()
+            return
+        sockets = (client, server)
+        other = {client: server, server: client}
+        outgoing = {client: bytearray(), server: bytearray()}
+        reading = {client: True, server: True}
+        shut = {client: False, server: False}
+        client_fin = None
+        try:
+            for sock in sockets:
+                sock.setblocking(False)
+            while not self.stop.is_set():
+                now = time.monotonic()
+                if client_fin is not None and self.closewait is not None and now >= client_fin + self.closewait:
+                    self.events.append("closewait")
+                    return
+                if client_fin is not None and self.finwait2 is not None and now >= client_fin + self.finwait2:
+                    server.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.events.append("finwait2")
+                    return
+                if not any(reading.values()) and not any(outgoing.values()):
+                    return
+                readable, writable, _ = select.select([s for s in sockets if reading[s]],
+                                                      [s for s in sockets if outgoing[s]], [], 0.05)
+                for sock in readable:
+                    try:
+                        data = sock.recv(1 << 16)
+                    except BlockingIOError:
+                        continue
+                    if data:
+                        outgoing[other[sock]].extend(data)
+                    else:
+                        reading[sock] = False
+                        if sock is client:
+                            client_fin = now
+                for sock in writable:
+                    try:
+                        del outgoing[sock][:sock.send(outgoing[sock])]
+                    except BlockingIOError:
+                        pass
+                for sock in sockets:
+                    if not reading[other[sock]] and not outgoing[sock] and not shut[sock]:
+                        sock.shutdown(socket.SHUT_WR)
+                        shut[sock] = True
+        except OSError:
+            return
+        finally:
+            client.close()
+            server.close()
+
+    def close(self):
+        self.stop.set()
+        for listener in self.listeners:
+            listener.close()
+        for thread in self.threads:
+            thread.join(5)
+
+
+class HalfCloseTimerTests(unittest.TestCase):
+    """The slow-response half-close cases (runtime_peer.SLOW_CASES), with the
+    real upstream and client logic, through a SIMULATION of VPP's half-close
+    timers (TimerRelay) at the values the guest configures: they fail when a
+    timer ends a connection still in use, and pass without timers."""
+
+    def exchange(self, name, closewait=None, finwait2=None):
+        """(details, error, seconds, relay events) of case <name>."""
+        with tempfile.TemporaryDirectory(prefix="hm-timers-") as directory:
+            ports = free_ports()
+            upstream = peer.Upstream("127.0.0.1", "127.0.0.1", ports, Path(directory) / "upstream.sock")
+            serving = threading.Thread(target=upstream.serve, daemon=True)
+            serving.start()
+            relay = TimerRelay(ports, closewait, finwait2)
+            try:
+                client = peer.Client(argparse.Namespace(
+                    case=name, case_id=name, control=str(upstream.control_path), address="127.0.0.1",
+                    haproxy_address="127.0.0.1", ports=json.dumps(ports), owners=1, seconds=10))
+                started = time.monotonic()
+                details, error = None, None
+                try:
+                    details = peer.CASE_FUNCTIONS[name](client)
+                except Exception as failure:
+                    error = peer.describe(failure)
+                return details, error, time.monotonic() - started, list(relay.events)
+            finally:
+                relay.close()
+                upstream.stop.set()
+                serving.join(10)
+
+    def test_the_cases_pass_through_a_relay_without_timers(self):
+        for name in peer.SLOW_CASES:
+            with self.subTest(name=name):
+                details, error, seconds, events = self.exchange(name)
+                self.assertIsNone(error)
+                self.assertEqual(events, [])
+                self.assertGreaterEqual(details["half_close_to_eof"], peer.SLOW_SECONDS)
+                self.assertLess(seconds, 10)
+
+    def test_a_close_wait_timeout_fails_both_cases(self):
+        for name in peer.SLOW_CASES:
+            with self.subTest(name=name):
+                details, error, seconds, events = self.exchange(name, closewait=peer.VPP_TCP_TIMERS["closewait-time"])
+                self.assertEqual(events, ["closewait"])
+                self.assertIsNone(details)
+                self.assertRegex(error, r"response after the client's half-close: "
+                                        r"(\d+ bytes instead of \d+|ConnectionResetError)")
+                # the early end itself, not the deadline
+                self.assertLess(seconds, peer.SLOW_SECONDS)
+
+    def test_a_fin_wait_2_reset_fails_the_tcp_case(self):
+        # only TCP mode forwards the client's half-close to the server
+        details, error, seconds, events = self.exchange(peer.SLOW_CASES[0],
+                                                        finwait2=peer.VPP_TCP_TIMERS["finwait2-time"])
+        self.assertEqual(events, ["finwait2"])
+        self.assertIsNone(details)
+        self.assertRegex(error, r"response after the client's half-close: "
+                                r"(\d+ bytes instead of \d+|ConnectionResetError)")
+        self.assertLess(seconds, peer.SLOW_SECONDS)
+
+
 def free_ports():
     sockets = []
     try:
@@ -1374,10 +1605,17 @@ def rehearse(binary, owners):
               f"{(owners_case.get('details') or {}).get('owners')} (not VF or userspace-stack evidence)", flush=True)
         logged, text = session_log_evidence(result.get("session_log") or {})
         print(f"{'PASS' if logged else 'FAIL'} loopback session log over UDP, owners={owners}: {text}", flush=True)
+        slow = [c for c in result["cases"] if c["name"] in peer.SLOW_CASES]
+        held = {c["name"]: (c.get("details") or {}).get("half_close_to_eof") for c in slow}
+        slow_ok = (len(slow) == len(peer.SLOW_CASES) and all(c["passed"] for c in slow)
+                   and all((seconds or 0) >= peer.SLOW_SECONDS for seconds in held.values()))
+        print(f"{'PASS' if slow_ok else 'FAIL'} loopback slow responses after the client's half-close, "
+              f"owners={owners}: complete by digest, then EOF, {held} s after the half-close (at least "
+              f"{peer.SLOW_SECONDS} s; real Linux socket-mux HAProxy on loopback, no VPP timer involved)", flush=True)
         captures = result["diagnostics"]["records"]
         print(f"{'PASS' if not captures else 'FAIL'} loopback rehearsal took no diagnostic capture: "
               f"{[c.get('reasons') for c in captures]}", flush=True)
-        return passed and logged and not captures
+        return passed and logged and slow_ok and not captures
 
 
 # A process the real debugger may attach to (PR_SET_PTRACER_ANY), as
