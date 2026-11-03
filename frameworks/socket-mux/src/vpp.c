@@ -409,6 +409,52 @@ int mux_epoll_wait(int ep, struct epoll_event *events, int maxevents, int timeou
     if (owner(ep)) return -1;
     /* Native timeout is milliseconds. Zero without use-mq-eventfd polls FIFOs;
      * no Linux descriptor or secondary poller is added by this adapter. */
-    return result(vppcom_epoll_wait(ep, events, maxevents, timeout < 0 ? -1 : timeout));
+    int n = result(vppcom_epoll_wait(ep, events, maxevents, timeout < 0 ? -1 : timeout));
+    /* VCL (stacks/vpp vppcom.c) reports per registered interest:
+     * - Peer FIN while we can still send (half-closed, vppcom.c:3023-3028):
+     *   EPOLLIN|EPOLLRDHUP, never HUP, nothing with OUT-only interest. The
+     *   registration stays armed: TX dequeues still report EPOLLOUT and an
+     *   EPOLL_CTL_MOD adding EPOLLIN reports EOF again (vppcom.c:3208-3231,
+     *   3419-3437, 3714-3725).
+     * - Peer FIN after our SHUT_WR: RDHUP|HUP with RDHUP interest, else bare
+     *   HUP, without EPOLLIN (vppcom.c:3438-3455). In FIN_WAIT_2 VPP notifies
+     *   the FIN before its segment's RX event, which the disarm below drops
+     *   (vppcom.c:3340), so the FIFO data gets no EPOLLIN of its own.
+     * - Reset: ERR|HUP, adding EPOLLIN/RDHUP per interest only with
+     *   RD_SHUTDOWN, which a session reset before accept lacks
+     *   (vppcom.c:1949-1950, 3478-3491). Failed connect: OUT|HUP (3392-3397).
+     * - LT rescan of a reset session, or of a fully closed one with nothing
+     *   to read or write: HUP|RDHUP without EPOLLIN (vppcom.c:3700-3711,
+     *   3726-3731).
+     * Every HUP result disarms the registration (vppcom.c:3397, 3454, 3491,
+     * 3739-3740). Those HUP paths are why EPOLLIN is still added to every
+     * RDHUP or HUP result: callers drain FIFO data to EOF, as on Linux,
+     * instead of treating HUP as the end. Half-close results already carry
+     * EPOLLIN when it is registered. Not Linux-equivalent; this loop cannot
+     * fix the rest:
+     * - Only data.u64 reaches us, no interest mask, so EPOLLIN is added even
+     *   without EPOLLIN interest, which Linux masks out; LT rescans also
+     *   report RDHUP without RDHUP interest.
+     * - A disarmed registration leaves the LT list (vppcom.c:3695-3698) and
+     *   later RX/TX events are dropped (vppcom.c:3340, 3356); we cannot
+     *   re-arm. An LT consumer gets one HUP report and stalls if it reads a
+     *   bounded amount (EPOLL_CTL_MOD reports reads again only while the FIFO
+     *   holds data, vppcom.c:3209-3213). Linux keeps reporting until drained.
+     * - The LT rescan reports a half-closed session's EOF only when nothing
+     *   else is ready (vppcom.c:3700-3725): EPOLLIN without RDHUP while RX
+     *   holds data, EPOLLOUT alone while writable with OUT interest. A FIN
+     *   arriving while the session is listed is left to that rescan
+     *   (vppcom.c:3313-3319), so an LT consumer that keeps EPOLLOUT registered
+     *   while writable sees no EOF readiness. Linux reports EPOLLIN|EPOLLRDHUP
+     *   on every wait after the FIN.
+     * - An MQ event reports only its own condition: the FIN report has no
+     *   EPOLLOUT, full closes and resets never report EPOLLOUT, a failed
+     *   connect has no EPOLLERR and a reset before accept no RDHUP. Linux
+     *   reports the whole ready mask.
+     * Fixing these needs per-descriptor adapter state or further VCL changes;
+     * neither is among the approved costs. */
+    for (int i = 0; i < n; ++i)
+        if (events[i].events & (EPOLLRDHUP | EPOLLHUP)) events[i].events |= EPOLLIN;
+    return n;
 }
 #endif
