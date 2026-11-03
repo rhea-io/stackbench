@@ -582,6 +582,15 @@ int socket_mux_check_config(void)
 		         hits, hits > 1 ? "s" : "");
 		return ERR_ALERT | ERR_FATAL;
 	}
+#ifdef USE_SEASTAR
+	/* Seastar's native TCP has no operation sending a reset, and its
+	 * adapter accepts SO_LINGER off only: the abortive closes HAProxy
+	 * makes with SO_LINGER {1,0} (server connections it closes before the
+	 * server did, connections refused by 'tcp-request connection reject')
+	 * end with an orderly FIN.
+	 */
+	ha_notice("abortive closes end with an orderly FIN instead of a reset: the Seastar network engine cannot send one [" SMUX_PREFIX ":fin-for-reset].\n");
+#endif
 	return ERR_NONE;
 }
 

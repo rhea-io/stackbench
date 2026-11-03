@@ -11,13 +11,10 @@ let
 
   # Socket-mux backends by HAProxy port status. Only network engines with a
   # socket-mux adapter that can carry a TCP proxy are ever offered.
-  implementedBackends = [ "linux" "gvisor" "tas" "vpp" "fstack" ];
-  plannedBackends = [ "seastar" ];
+  implementedBackends = [ "linux" "gvisor" "tas" "vpp" "fstack" "seastar" ];
   unsupportedBackends = [ "iip" "mtcp" "ix" "demikernel" "caladan" ];
   backendStatus = backend:
-    if builtins.elem backend implementedBackends then "implemented"
-    else if builtins.elem backend plannedBackends then "not-implemented"
-    else "unsupported";
+    if builtins.elem backend implementedBackends then "implemented" else "unsupported";
 
   makeFlags = [
     "TARGET=linux-glibc"
@@ -91,6 +88,9 @@ let
 
   # The F-Stack network-owner limit, as reported by the validator.
   fstackOwnerRule = "'nbthread' above 1 (the number of network owners this backend runs)";
+  # The owner identity check and the reset downgrade notice of Seastar owners.
+  seastarOwnerRule = "[socket-mux:owner-identity]";
+  seastarResetNotice = "[socket-mux:fin-for-reset]";
 
   # HAProxy's Makefile compiles everything with the socket-mux flags; the
   # final link (link/CMakeLists.txt) takes the backend libraries and link
@@ -99,7 +99,16 @@ let
   makeSocketMuxHaproxy = { backend, compiler, define ? "", pname ? "haproxy-socket-mux-${backend}" }:
     let
       stdenv = libs.selectStdenv { inherit compiler; build_type = "RelWithDebInfo"; };
-      mux = socket-mux.makeSocketMux { inherit backend compiler; };
+      mux = socket-mux.makeSocketMux {
+        inherit backend compiler;
+        # as Knot: Seastar's allocator stays private to Seastar and its
+        # adapter, HAProxy keeps the C library's
+        seastarPrivateAllocator = backend == "seastar";
+      };
+      # Seastar workers run behind the executor's libc wrappers, which need
+      # every HAProxy object compiled without implicit builtins; the link
+      # (link/CMakeLists.txt) checks them against the executor's options.
+      workerCflags = lib.optionalString (backend == "seastar") "-fno-builtin";
       # Older stacks expose their actual DPDK as an input rather than passthru.
       # Select by the mux's DPDK identity, including backend-specific options.
       nativeDpdkInputs = lib.unique (lib.filter
@@ -122,7 +131,7 @@ let
       patches = socketMuxPatches;
       postPatch = socketMuxSources;
 
-      nativeBuildInputs = [ pkgs.cmake pkgs.pkg-config ];
+      nativeBuildInputs = [ pkgs.cmake pkgs.pkg-config ] ++ lib.optional (backend == "seastar") pkgs.python3;
       dontUseCmakeConfigure = true;
       # The joined socket-mux package propagates the executor and DPDK.
       buildInputs = [ mux evalsync.cpp ];
@@ -131,7 +140,7 @@ let
       preBuild = ''
         makeFlagsArray+=(
           "DEFINE=${socketMuxDefine backend}${lib.optionalString (define != "") " ${define}"}"
-          "EXTRA_OBJS=${socketMuxObjs}"
+          "EXTRA_OBJS=${socketMuxObjs}"${lib.optionalString (workerCflags != "") " \"CFLAGS=${workerCflags}\""}
         )
       '';
       buildPhase = ''
@@ -140,10 +149,10 @@ let
         concatTo flagsArray makeFlags makeFlagsArray
         # every object, without HAProxy's own final link
         make "''${flagsArray[@]}" LD=true haproxy
-        eval "$(make -s "''${flagsArray[@]}" opts | grep -E '^(LDOPTS|OPTIONS_OBJS|OBJS)=')"
+        eval "$(make -s "''${flagsArray[@]}" opts | grep -E '^(COPTS|LDOPTS|OPTIONS_OBJS|OBJS)=')"
         cmake -S ${./link} -B link -DCMAKE_BUILD_TYPE=RelWithDebInfo \
           -DHAPROXY_BACKEND=${backend} -DHAPROXY_SOURCE_DIR="$PWD" \
-          -DHAPROXY_OBJS="$OPTIONS_OBJS $OBJS" -DHAPROXY_LDOPTS="$LDOPTS"
+          -DHAPROXY_OBJS="$OPTIONS_OBJS $OBJS" -DHAPROXY_LDOPTS="$LDOPTS" -DHAPROXY_COPTS="$COPTS"
         cmake --build link -j$NIX_BUILD_CORES
         runHook postBuild
       '';
@@ -159,6 +168,14 @@ let
       postInstall = licensePostInstall + lib.optionalString (backend == "fstack") ''
         # the F-Stack build runs exactly one network owner
         grep -qaF ${lib.escapeShellArg fstackOwnerRule} "$out/bin/haproxy"
+      '' + lib.optionalString (backend == "seastar") ''
+        # glibc allocation for HAProxy, Seastar's allocator private, the
+        # executor's libc wrappers linked (static inspection, nothing runs)
+        python3 -I ${./tests/check_allocator.py} "$out/bin/haproxy" src/*.o --private-seastar ${mux.backendLibs}
+        # owners check that each one is the worker of its own shard, and
+        # the reset downgrade is reported at startup
+        grep -qaF ${lib.escapeShellArg seastarOwnerRule} "$out/bin/haproxy"
+        grep -qaF ${lib.escapeShellArg seastarResetNotice} "$out/bin/haproxy"
       '';
 
       passthru = {
@@ -171,11 +188,8 @@ let
 
   makeHaproxy = { backend ? "linux", compiler ? (if backend == "seastar" then "clang" else "gcc") }:
     assert lib.assertMsg pkgs.stdenv.hostPlatform.isLinux "The HAProxy benchmark currently requires Linux";
-    let status = backendStatus backend; in
-    if status == "not-implemented" then
-      throw "HAProxy on the '${backend}' socket-mux backend is not implemented yet (implemented: ${lib.concatStringsSep ", " implementedBackends})"
-    else if status == "unsupported" then
-      throw "'${backend}' is an unsupported HAProxy backend; HAProxy is never offered on ${lib.concatStringsSep ", " unsupportedBackends} or unknown backends (implemented: ${lib.concatStringsSep ", " implementedBackends}; planned: ${lib.concatStringsSep ", " plannedBackends})"
+    if backendStatus backend == "unsupported" then
+      throw "'${backend}' is an unsupported HAProxy backend; HAProxy is never offered on ${lib.concatStringsSep ", " unsupportedBackends} or unknown backends (implemented: ${lib.concatStringsSep ", " implementedBackends})"
     else
       assert lib.assertMsg (compiler == "gcc" || backend != "fstack") "HAProxy on F-Stack requires GCC";
       makeSocketMuxHaproxy { inherit backend compiler; };
@@ -200,6 +214,16 @@ let
     compiler = "gcc";
     define = "-DNET_MUX_TEST_FD_LIMIT=INT_MAX";
     pname = "haproxy-socket-mux-linux-reservation-probe";
+  };
+
+  # TEST BUILD: the Linux variant whose owner 1 reports that it runs on
+  # another shard, so that the abort of a Seastar owner which is not the
+  # worker of its own shard runs where Seastar cannot (tests.linux).
+  ownerIdentityProbe = makeSocketMuxHaproxy {
+    backend = "linux";
+    compiler = "gcc";
+    define = "-DNET_MUX_TEST_OWNER_MISMATCH=1";
+    pname = "haproxy-socket-mux-linux-owner-identity-probe";
   };
 
   # SIMULATION ONLY: the same patched HAProxy linked against a hermetic
@@ -266,10 +290,12 @@ let
       && (makeHaproxy { inherit backend; }).drvPath == variants.${backend}.drvPath
       && variants.${backend}.backend == backend) implementedBackends;
     assert !(builtins.tryEval (makeHaproxy { backend = "fstack"; compiler = "clang"; }).drvPath).success;
-    assert lib.all (backend: backendStatus backend == "not-implemented" && !(evaluates backend)) plannedBackends;
+    # Seastar as Knot builds it: clang and Seastar's private allocator
+    assert (makeHaproxy { backend = "seastar"; compiler = "clang"; }).drvPath == variants.seastar.drvPath;
+    assert builtins.elem "-DSeastar_PRIVATE_ALLOCATOR=ON" variants.seastar.backendLibs.cmakeFlags;
     assert lib.all (backend: backendStatus backend == "unsupported" && !(evaluates backend)) (unsupportedBackends ++ [ "unknown" "lyco" "epoll_uring" ]);
     lib.concatMapStringsSep "\n" (backend: "${backend}: ${backendStatus backend}, evaluates=${lib.boolToString (evaluates backend)}")
-      (implementedBackends ++ plannedBackends ++ unsupportedBackends ++ [ "unknown" ]);
+      (implementedBackends ++ unsupportedBackends ++ [ "unknown" ]);
 
   tests = {
     baseline = pkgs.runCommand "haproxy-linux-baseline" { } ''
@@ -296,16 +322,20 @@ let
       touch "$out"
     '';
     # Real Linux socket-mux variant with evalsync coordination; the gVisor
-    # build only shows its engine initialization failing without a device.
+    # and Seastar builds only show their engine refusing to start without a
+    # device, and the identity probe a refused owner (TEST BUILD).
     linux = pkgs.runCommand "haproxy-linux-runtime" {
       nativeBuildInputs = [ pkgs.coreutils ];
     } ''
-      timeout 900 ${evalsync.python}/bin/python -B ${./tests}/linux.py ${linux}/bin/haproxy ${variants.gvisor}/bin/haproxy
+      timeout 900 ${evalsync.python}/bin/python -B ${./tests}/linux.py ${linux}/bin/haproxy \
+        --gvisor ${variants.gvisor}/bin/haproxy \
+        --seastar ${variants.seastar}/bin/haproxy \
+        --owner-identity-probe ${ownerIdentityProbe}/bin/haproxy
       touch "$out"
     '';
   };
 in
 variants // {
-  inherit stock source makeHaproxy tests ownerDouble ownerLimitProbe reservationProbe;
+  inherit stock source makeHaproxy tests ownerDouble ownerLimitProbe reservationProbe ownerIdentityProbe;
   default = linux;
 }

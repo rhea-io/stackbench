@@ -148,6 +148,10 @@ int net_mux_controller_run(int argc, char **argv, int (*entry)(int, char **));
 int net_mux_start_owners(unsigned int count, void (*owner)(unsigned int index));
 int net_mux_join_owners(void);
 int net_mux_owner_listen(int listen_fd, int epoll_fd);
+/* Returns 0 if owner <index> may use the native thread-local storage of the
+ * thread it runs on as its own, or -1 with the shard it runs on in <*where>.
+ */
+int net_mux_owner_check(unsigned int index, int *where);
 void net_mux_owner_ready(void);
 void net_mux_yield(void);
 

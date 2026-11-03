@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """AC-7 lifecycle of HAProxy on the real Linux socket-mux backend.
 
-    linux.py <haproxy socket-mux linux variant> [<haproxy socket-mux gvisor variant>]
+    linux.py <haproxy socket-mux linux variant> [--gvisor <gvisor variant>]
+             [--seastar <seastar variant>] [--owner-identity-probe <test build>]
 
 Real traffic on loopback, no simulation. With one and two network owners and
 evalsync coordination:
@@ -15,6 +16,11 @@ evalsync coordination:
 Then a failed bind (on the first or the second owner), rejected
 configurations and, with the gVisor variant, an engine that cannot start
 must exit non-zero within bounded time without ever being reported ready.
+With the Seastar variant, only its refusal to start without Seastar's native
+network stack is checked: no Seastar network runs in the build sandbox, so
+this is no evidence for the native stack. The owner identity probe (TEST
+BUILD, the Linux variant whose owner 1 claims to run on another shard) checks
+that such an owner aborts the startup.
 """
 
 import os
@@ -334,9 +340,9 @@ def run_case(binary, tmp, owners):
         manager.cleanup()
 
 
-def expect_failure(name, argv, text, tmp):
-    """<argv> + a configuration made of <text> must exit non-zero within
-    bounded time, without ever reporting to the coordinator."""
+def expect_failure(name, argv, text, tmp, after=()):
+    """<argv> + a configuration made of <text> + <after> must exit non-zero
+    within bounded time, without ever reporting to the coordinator."""
     experiment = "haproxy-fail-" + uuid.uuid4().hex
     manager = ExperimentManager(experiment, 1)
     path = tmp / "failure.cfg"
@@ -344,7 +350,7 @@ def expect_failure(name, argv, text, tmp):
     try:
         start = time.monotonic()
         try:
-            result = subprocess.run(argv + ["-f", str(path)], env=coordinated_env(experiment),
+            result = subprocess.run(argv + ["-f", str(path)] + list(after), env=coordinated_env(experiment),
                                     capture_output=True, text=True, timeout=15)
         except subprocess.TimeoutExpired:
             raise AssertionError(f"{name}: still running after 15s")
@@ -360,7 +366,7 @@ def expect_failure(name, argv, text, tmp):
         manager.cleanup()
 
 
-def failures(binary, gvisor, tmp):
+def failures(binary, gvisor, seastar, probe, tmp):
     upstream = free_port()
     with socket.socket() as blocker:
         blocker.bind((HOST, 0))
@@ -396,19 +402,40 @@ backend be
                    good.replace("nbthread 1", "nbthread 2\n    thread-groups 1"), tmp)
     if gvisor:
         expect_failure("gVisor engine without a configured device", [gvisor], good, tmp)
+    if seastar:
+        # The adapter only runs Seastar's native stack, which needs a DPDK
+        # port or a tap device: neither exists here, so only the refusal
+        # before the engine starts is checked.
+        for name, after in (("no network stack selected", ()),
+                            ("POSIX network stack", ("--", "--network-stack", "posix"))):
+            text = expect_failure(f"Seastar variant, {name} (refused, not native-stack evidence)",
+                                  [seastar], good, tmp, after)
+            require("cannot start the socket-mux controller: Protocol not supported" in text,
+                    "the Seastar adapter did not refuse to start:\n" + text)
+    if probe:
+        text = expect_failure("owner 1 not the worker of its own shard (TEST BUILD)", [probe],
+                              config(2, free_port(), free_port(), upstream, upstream), tmp)
+        require("network owner 1 must be the only worker of shard 1 but runs on shard 2" in text and
+                "[socket-mux:owner-identity]" in text, "the owner identity was not checked:\n" + text)
 
 
 def main():
-    if len(sys.argv) not in (2, 3):
+    args = sys.argv[1:]
+    options = {"--gvisor": None, "--seastar": None, "--owner-identity-probe": None}
+    if not args or args[0] in options:
         sys.exit(__doc__)
-    binary = sys.argv[1]
-    gvisor = sys.argv[2] if len(sys.argv) == 3 else None
+    binary = args.pop(0)
+    while args:
+        if len(args) < 2 or args[0] not in options:
+            sys.exit(__doc__)
+        options[args[0]] = args[1]
+        del args[:2]
     print("AC-7 on the real Linux socket-mux backend (loopback, no simulation)", flush=True)
     with tempfile.TemporaryDirectory(prefix="haproxy-linux-") as directory:
         tmp = Path(directory)
         for owners in (1, 2):
             run_case(binary, tmp, owners)
-        failures(binary, gvisor, tmp)
+        failures(binary, options["--gvisor"], options["--seastar"], options["--owner-identity-probe"], tmp)
     print("PASS bounded startup failures, never reported ready", flush=True)
 
 

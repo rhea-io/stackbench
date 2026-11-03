@@ -63,6 +63,13 @@ int vppcom_worker_index(void);
  */
 #define NET_MUX_ACCEPT_BLOCKS 0
 int ff_getmaxfd(void);
+#elif defined(USE_SEASTAR)
+/* Slots of the calling worker, dense from 0 and reused most recently freed
+ * first, of which the adapter hands out at most 65536 (seastar.cc
+ * allocate()). Every shard numbers its own from 0.
+ */
+#define NET_MUX_FD_LIMIT      65536
+#define NET_MUX_ACCEPT_BLOCKS 0
 #else
 #error "this socket-mux backend is not supported by the HAProxy port"
 #endif
@@ -70,6 +77,37 @@ int ff_getmaxfd(void);
 int net_errno(void)
 {
 	return mux_errno();
+}
+
+#if defined(NET_MUX_TEST_OWNER_MISMATCH) && !defined(USE_LINUX)
+#error "NET_MUX_TEST_OWNER_MISMATCH is only for Linux test builds"
+#endif
+
+/* HAProxy keeps each thread's state in native thread-local storage, which an
+ * owner may only use as its own if no other HAProxy code ever runs on the
+ * native thread it runs on. The other backends run each worker on a native
+ * thread of its own. Seastar promises no native TLS: a worker runs on the
+ * reactor thread of its shard, the executor runs at most one live worker per
+ * shard and the worker index names the shard, so owner <index> must be the
+ * worker of shard <index>. Returns 0, or -1 with the shard found in <*where>
+ * (-1 if the caller is no worker).
+ */
+int net_mux_owner_check(unsigned int index, int *where)
+{
+#if defined(NET_MUX_TEST_OWNER_MISMATCH)
+	/* TEST BUILDS ONLY: this owner claims to run on the next shard */
+	if (index == NET_MUX_TEST_OWNER_MISMATCH) {
+		*where = (int)index + 1;
+		return -1;
+	}
+#endif
+#if defined(USE_SEASTAR)
+	*where = mux_worker_active() ? mux_getcpu_index() : -1;
+	return *where >= 0 && (unsigned int)*where == index ? 0 : -1;
+#else
+	*where = (int)index;
+	return 0;
+#endif
 }
 
 #if defined(NET_MUX_TEST_FD_RANGE)
@@ -165,7 +203,9 @@ int net_connect_status(int fd)
 	/* Repeating connect() is not portable across engines (TAS reopens a
 	 * failed connection), so only SO_ERROR is read. EINPROGRESS means the
 	 * connection is still pending; the error is not assumed to be cleared
-	 * by this read.
+	 * by this read. HAProxy only asks once the engine reported the socket
+	 * writable or failed: Seastar reports 0 while a connection is pending,
+	 * and EPOLLOUT only once it is established.
 	 */
 	if (mux_getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0)
 		return mux_errno();

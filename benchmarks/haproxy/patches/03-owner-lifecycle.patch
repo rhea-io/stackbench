@@ -150,7 +150,7 @@
  				/* stop muxes/quic-conns before acknowledging stopping */
  				if (!(tg_ctx->stopping_threads & ti->ltid_bit)) {
  					task_wakeup(mux_stopping_data[tid].task, TASK_WOKEN_OTHER);
-@@ -3096,6 +3153,272 @@
+@@ -3096,6 +3153,307 @@
  	return NULL;
  }
  
@@ -165,6 +165,7 @@
 + * owners, handles signals, joins the owners, then only releases state that
 + * does not involve descriptors.
 + */
++static unsigned int socket_mux_init_turn;    /* index of the owner initializing */
 +static unsigned int socket_mux_owners_ready; /* owners done with their init */
 +static int socket_mux_owners_abort;          /* the controller gave up starting */
 +
@@ -216,9 +217,35 @@
 +	struct per_thread_init_fct   *ptif;
 +	struct per_thread_deinit_fct *ptdf;
 +	struct per_thread_free_fct   *ptff;
++	sigset_t handled;
 +	int initialized = 0;
++	int shard, sig;
 +
 +	ha_set_thread(&ha_thread_info[index]);
++
++	/* HAProxy's THREAD_LOCAL state is the native thread-local storage of
++	 * the thread this owner runs on: nothing else may ever use it.
++	 */
++	if (net_mux_owner_check(index, &shard) != 0) {
++		ha_alert("[%s.main()] network owner %u must be the only worker of shard %u but runs on shard %d: "
++		         "its thread-local state would not be its own [socket-mux:owner-identity].\n",
++		         progname, index, index, shard);
++		goto out;
++	}
++
++	/* Executors starting each owner on a thread of its own let it inherit
++	 * the controller's mask. Seastar's reactor threads exist before
++	 * HAProxy starts, and shard 0's leaves several signals unblocked:
++	 * block every signal HAProxy handles on the thread this owner runs on,
++	 * so that only the controller receives them. HAProxy handles none of
++	 * the signals Seastar uses.
++	 */
++	sigemptyset(&handled);
++	for (sig = 1; sig < MAX_SIGNAL && sig < NSIG; sig++)
++		if (!LIST_ISEMPTY(&signal_state[sig].handlers))
++			sigaddset(&handled, sig);
++	ha_sigmask(SIG_BLOCK, &handled, NULL);
++
 +	ha_thread_set_pthread();
 +	/* placement belongs to the engine's executor: no cpu-map here */
 +	clock_set_local_source();
@@ -235,10 +262,17 @@
 +	_HA_ATOMIC_OR(&th_ctx->flags, TH_FL_STARTED);
 +	clock_init_thread_date();
 +
-+	/* The executor starts owners one after the other, each once the
-+	 * previous one is ready, so these run one thread at a time like in
-+	 * run_thread_poll_loop().
++	/* Owners initialize one at a time in index order, as threads do under
++	 * run_thread_poll_loop()'s mutex. Executors starting each owner once
++	 * the previous one is ready never wait here; Seastar starts every
++	 * shard's worker at once. The wait yields to the engine.
 +	 */
++	while (_HA_ATOMIC_LOAD(&socket_mux_init_turn) != index) {
++		if (_HA_ATOMIC_LOAD(&socket_mux_owners_abort))
++			goto out;
++		net_mux_yield();
++	}
++
 +	list_for_each_entry(ptaf, &per_thread_alloc_list, list) {
 +		if (!ptaf->fct()) {
 +			ha_alert("failed to allocate resources for thread %u.\n", tid);
@@ -258,6 +292,7 @@
 +		goto out;
 +
 +	net_mux_owner_ready();
++	_HA_ATOMIC_STORE(&socket_mux_init_turn, index + 1);
 +
 +	/* Cooperative start barrier: nobody serves before every owner is
 +	 * ready, and the controller may give up if one of them fails.
@@ -423,7 +458,7 @@
  /* set uid/gid depending on global settings */
  static void set_identity(const char *program_name)
  {
-@@ -3136,6 +3459,27 @@
+@@ -3136,6 +3494,27 @@
  #endif
  }
  
@@ -451,7 +486,7 @@
  int main(int argc, char **argv)
  {
  	int devnullfd = -1;
-@@ -3255,6 +3599,14 @@
+@@ -3255,6 +3634,14 @@
  	 */
  	set_verbosity();
  
@@ -466,7 +501,7 @@
  	/* Add entries for master and worker in proc_list, create sockpair,
  	 * that will be copied to both processes after master-worker fork to
  	 * enable the master CLI at worker side (worker can send messages to master),
-@@ -3343,7 +3695,12 @@
+@@ -3343,7 +3730,12 @@
  	if (!master && old_unixsocket)
  		get_listeners_fd();
  
@@ -479,7 +514,7 @@
  
  	/* worker context: now listeners fds were transferred from the previous
  	 * worker, all listeners fd are bound. So we can close ipc_fd[0]s of all
-@@ -3379,9 +3736,15 @@
+@@ -3379,9 +3771,15 @@
  	 */
  	sock_drop_unused_old_sockets();
  
@@ -495,7 +530,7 @@
  
  	/* Apply verbosity modes, check the process current nofile limit,
  	 * update the ready date and close the pidfile.
-@@ -3595,6 +3958,13 @@
+@@ -3595,6 +3993,13 @@
  	}
  
  
