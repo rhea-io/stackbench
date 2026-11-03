@@ -2059,6 +2059,50 @@ tcp46_rcv_process_trace_frame (vlib_main_t *vm, vlib_node_runtime_t *node,
 }
 
 /**
+ * ACK step of CLOSE_WAIT and FIN_WAIT_1: tcp_rcv_ack, then, while our FIN
+ * waits for queued data (TCP_CONN_FINPNDG), the drain bound.
+ *
+ * An ACK of new data after the app's close restarts the drain bound, so
+ * that it limits the time without progress, not the total time to deliver
+ * what the app wrote before closing: the close-wait time once the peer's
+ * FIN arrived, else the fin-wait-1 time the close armed. That includes
+ * partial ACKs during loss recovery, which tcp_rcv_ack advances snd_una
+ * for and then asks to drop. No drain bound applies while the app holds a
+ * half-closed session.
+ *
+ * Returns -1 to drop the segment, as tcp_rcv_ack; 1 if our FIN is pending
+ * and all queued data is ACKed, so the FIN can be sent; else 0.
+ */
+static int
+tcp_rcv_ack_closing (tcp_worker_ctx_t *wrk, tcp_connection_t *tc,
+		     vlib_buffer_t *b, tcp_header_t *th, u32 *error)
+{
+  u32 prev_snd_una = tc->snd_una, bound;
+  int rv;
+
+  rv = tcp_rcv_ack (wrk, tc, b, th, error);
+
+  if (!(tc->flags & TCP_CONN_FINPNDG))
+    return rv;
+
+  /* TX fifo finally drained */
+  if (!rv && transport_max_tx_dequeue (&tc->connection) <= tc->burst_acked)
+    return 1;
+
+  if (seq_gt (tc->snd_una, prev_snd_una)
+      && !(tc->flags & TCP_CONN_HALF_CLOSED))
+    {
+      if (tc->state == TCP_STATE_CLOSE_WAIT
+	  || (tc->flags & TCP_CONN_FINRCVD))
+	bound = tcp_cfg.closewait_time;
+      else
+	bound = tcp_cfg.finwait1_time;
+      tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE, bound);
+    }
+  return rv;
+}
+
+/**
  * Handles reception for all states except LISTEN, SYN-SENT and ESTABLISHED
  * as per RFC793 p. 64
  */
@@ -2067,7 +2111,7 @@ tcp46_rcv_process_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 			  vlib_frame_t *frame, int is_ip4)
 {
   clib_thread_index_t thread_index = vm->thread_index;
-  u32 n_left_from, *from, max_deq;
+  u32 n_left_from, *from;
   tcp_worker_ctx_t *wrk = tcp_get_worker (thread_index);
   vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b;
 
@@ -2086,6 +2130,7 @@ tcp46_rcv_process_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
       tcp_header_t *tcp = 0;
       tcp_connection_t *tc;
       u8 is_fin;
+      int rv;
 
       tc = tcp_connection_get (vnet_buffer (b[0])->tcp.connection_index,
 			       thread_index);
@@ -2192,20 +2237,16 @@ tcp46_rcv_process_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  /* In addition to the processing for the ESTABLISHED state, if
 	   * our FIN is now acknowledged then enter FIN-WAIT-2 and
 	   * continue processing in that state. */
-	  if (tcp_rcv_ack (wrk, tc, b[0], tcp, &error))
+	  rv = tcp_rcv_ack_closing (wrk, tc, b[0], tcp, &error);
+	  if (rv < 0)
 	    goto drop;
 
 	  /* Still have to send the FIN */
 	  if (tc->flags & TCP_CONN_FINPNDG)
 	    {
 	      /* TX fifo finally drained */
-	      max_deq = transport_max_tx_dequeue (&tc->connection);
-	      if (max_deq <= tc->burst_acked)
+	      if (rv)
 		tcp_send_fin (tc);
-	      /* If a fin was received and data was acked extend wait */
-	      else if ((tc->flags & TCP_CONN_FINRCVD) && tc->bytes_acked)
-		tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
-				  tcp_cfg.closewait_time);
 	    }
 	  /* If FIN is ACKed */
 	  else if (tc->snd_una == tc->snd_nxt)
@@ -2247,15 +2288,12 @@ tcp46_rcv_process_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
 	  break;
 	case TCP_STATE_CLOSE_WAIT:
 	  /* Do the same processing as for the ESTABLISHED state. */
-	  if (tcp_rcv_ack (wrk, tc, b[0], tcp, &error))
+	  rv = tcp_rcv_ack_closing (wrk, tc, b[0], tcp, &error);
+	  if (rv < 0)
 	    goto drop;
 
-	  if (!(tc->flags & TCP_CONN_FINPNDG))
-	    break;
-
-	  /* Still have outstanding tx data */
-	  max_deq = transport_max_tx_dequeue (&tc->connection);
-	  if (max_deq > tc->burst_acked)
+	  /* No FIN pending, or still have outstanding tx data */
+	  if (!rv)
 	    break;
 
 	  tcp_connection_timers_reset (tc);

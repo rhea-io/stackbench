@@ -419,13 +419,18 @@ tcp_connection_close (tcp_connection_t * tc)
 	{
 	  tc->flags |= TCP_CONN_FINPNDG;
 	  /* No close-wait timeout applies while the app holds the session.
-	   * From its close on, bound the drain of the remaining data. */
+	   * From its close on, bound the drain of the remaining data. Each
+	   * ACK of new data restarts the bound (tcp_rcv_ack_closing), so
+	   * it limits the time without progress, and it does not expire
+	   * while data is retransmitted or probed within the retransmission
+	   * limit (tcp_timer_waitclose_handler). */
 	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
 			    tcp_cfg.closewait_time);
 	}
       break;
     case TCP_STATE_FIN_WAIT_1:
-      /* A full close after a half-close: FIN_WAIT_2 is timed again */
+      /* A full close after a half-close: FIN_WAIT_1 and FIN_WAIT_2 are
+       * timed again */
       tc->flags &= ~TCP_CONN_HALF_CLOSED;
       tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
 			tcp_cfg.finwait1_time);
@@ -465,12 +470,15 @@ tcp_session_half_close (u32 conn_index, clib_thread_index_t thread_index)
     tcp_send_fin (tc);
   else
     tc->flags |= TCP_CONN_FINPNDG;
-  /* The app keeps the session to receive. Until it closes, FIN_WAIT_2
-   * has no timeout, as on Linux. */
+  /* The app keeps the session to receive. Until it closes, FIN_WAIT_1
+   * and FIN_WAIT_2 have no fixed timeout, as on Linux. In FIN_WAIT_1 the
+   * wait-close handler re-arms this timer while queued data is pending,
+   * whose retransmission and zero-window probes the retransmit handler
+   * aborts at its limit, and while our FIN is retransmitted within that
+   * limit; once the FIN's backoff reaches it, the timer ends the
+   * connection. The app's close, also on detach, arms the timeouts. */
   tc->flags |= TCP_CONN_HALF_CLOSED;
   tcp_connection_set_state (tc, TCP_STATE_FIN_WAIT_1);
-  /* Set a timer in case the peer stops responding. Otherwise the
-   * connection will be stuck here forever. */
   ASSERT (tc->timers[TCP_TIMER_WAITCLOSE] == TCP_TIMER_HANDLE_INVALID);
   tcp_timer_set (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
 		 tcp_cfg.finwait1_time);
@@ -1160,6 +1168,23 @@ tcp_session_send_params (transport_connection_t * trans_conn,
   return 0;
 }
 
+/**
+ * Sent data, our FIN or a zero-window probe is still being retransmitted
+ * within the retransmission limit: tcp_timer_retransmit_handler and
+ * tcp_timer_persist_handler back off rto_boff on each attempt, and only
+ * progress resets it (an ACK of new data, a reopened window outside loss
+ * recovery, new data sent with nothing in flight). The retransmit handler
+ * aborts a connection with sent data at the limit. Read on wait-close
+ * expiry only.
+ */
+static inline int
+tcp_rxt_within_limit (tcp_connection_t *tc)
+{
+  return ((tcp_timer_is_active (tc, TCP_TIMER_RETRANSMIT)
+	   || tcp_timer_is_active (tc, TCP_TIMER_PERSIST))
+	  && tc->rto_boff < TCP_RTO_BOFF_MAX);
+}
+
 static void
 tcp_timer_waitclose_handler (tcp_connection_t * tc)
 {
@@ -1173,6 +1198,17 @@ tcp_timer_waitclose_handler (tcp_connection_t * tc)
        * running. The app's close, also on detach, arms the drain bound. */
       if (!(tc->flags & TCP_CONN_FINPNDG))
 	break;
+
+      /* After the app's close, no progress for the drain bound, but the
+       * peer may only be slow to get lost data or to open its window: keep
+       * draining while retransmissions or probes are within the limit.
+       * Past it, the bound drops the rest as below. */
+      if (tcp_rxt_within_limit (tc))
+	{
+	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
+			    tcp_cfg.closewait_time);
+	  break;
+	}
 
       tcp_connection_timers_reset (tc);
       /* Send FIN either way and switch to LAST_ACK. */
@@ -1191,6 +1227,22 @@ tcp_timer_waitclose_handler (tcp_connection_t * tc)
       /* Don't delete the connection yet */
       break;
     case TCP_STATE_FIN_WAIT_1:
+      /* Half-closed and the app still holds the session, which may still
+       * be sending and receiving: as on Linux, no fixed fin-wait-1
+       * timeout, also not once the peer's FIN arrived. Keep the other
+       * timers running and check again later while queued data is
+       * pending (the retransmit handler aborts a dead peer) or our FIN is
+       * retransmitted within the retransmission limit. FIN retransmissions
+       * are not aborted, so once the FIN's backoff reached the limit
+       * without an ACK, end the connection below and notify the app. The
+       * app's close re-arms this. */
+      if ((tc->flags & TCP_CONN_HALF_CLOSED)
+	  && ((tc->flags & TCP_CONN_FINPNDG) || tcp_rxt_within_limit (tc)))
+	{
+	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
+			    tcp_cfg.finwait1_time);
+	  break;
+	}
       tcp_connection_timers_reset (tc);
       if (tc->flags & TCP_CONN_FINPNDG)
 	{
