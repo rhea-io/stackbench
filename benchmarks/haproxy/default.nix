@@ -338,6 +338,11 @@ let
     '';
     factory = builtins.seq backendChecks (pkgs.runCommand "haproxy-factory-sanity" { } ''touch "$out"'');
     patches = patchProbe;
+    # The Python of the runtime matrix's guest workload and peers
+    # (tests/runtime_matrix.py), with evalsync.
+    vmTools = pkgs.writeShellScriptBin "haproxy-test-python" ''
+      exec ${evalsync.python}/bin/python "$@"
+    '';
     contracts = pkgs.runCommand "haproxy-socket-mux-contracts" {
       nativeBuildInputs = [ pkgs.python3 pkgs.coreutils ];
     } ''
@@ -349,6 +354,16 @@ let
       timeout 300 python3 -B ${./tests/contracts.py} reject ${linux}/bin/haproxy
       timeout 120 python3 -B ${./tests/contracts.py} owners ${ownerLimitProbe}/bin/haproxy ${lib.escapeShellArg fstackOwnerRule}
       timeout 300 python3 -B ${./tests/contracts.py} reservation ${reservationProbe}/bin/haproxy
+      # The runtime matrix harness, in the repository's layout (it imports
+      # Knot's mlx5 harness unchanged): unit tests, then its guest workload
+      # on loopback with the Linux variant (not VF evidence), and the
+      # rejected second owner with the owner-limit probe (TEST BUILD).
+      mkdir -p harness/benchmarks/haproxy harness/benchmarks/knot
+      cp -r ${./tests} harness/benchmarks/haproxy/tests
+      cp -r ${../knot/tests} harness/benchmarks/knot/tests
+      timeout 900 ${tests.vmTools}/bin/haproxy-test-python -B harness/benchmarks/haproxy/tests/runtime_selftest.py \
+        --haproxy ${linux}/bin/haproxy --owner-limit-probe ${ownerLimitProbe}/bin/haproxy \
+        --fstack-rule ${lib.escapeShellArg fstackOwnerRule}
       touch "$out"
     '';
     # Real Linux socket-mux variant with evalsync coordination; the gVisor

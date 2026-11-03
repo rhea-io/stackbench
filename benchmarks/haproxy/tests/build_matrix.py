@@ -35,9 +35,13 @@ IDENTITY = """p: {
 # How each backend shows up in the binary. Dynamic engines: the NEEDED library,
 # resolved through RUNPATH into backendLibs, must define every symbol with
 # <prefix> that HAProxy imports. Static engines: the symbols are defined in the
-# binary and in an archive of backendLibs. linux is socket-mux's own backend.
+# binary and in an archive of backendLibs. linux is socket-mux's own linux
+# backend (src/linux.c): its locality helpers are also defined by the
+# epoll_uring backend (src/epoll_uring.c), its global initialization is not.
 LINKS = {
-    "linux": dict(defined=("create_perfect_locality_map", "insert_locality_bpf_program")),
+    "linux": dict(defined=("linux_init_global", "linux_init_perfect_locality", "create_perfect_locality_map",
+                           "insert_locality_bpf_program"),
+                  absent=("epoll_uring_init_global",)),
     "gvisor": dict(library="libgvisor_netstack.so", prefix="gvisor_",
                    undefined=("gvisor_init", "gvisor_socket", "gvisor_epoll_wait")),
     "tas": dict(archived=("tas_init", "tas_socket", "tas_epoll_wait", "flextcp_init")),
@@ -49,7 +53,7 @@ LINKS = {
                     defined=("mux_seastar_error", "mux_seastar_worker_fini")),
 }
 # One marker per backend that no other variant may carry.
-EXCLUSIVE = {"linux": ("defined", "create_perfect_locality_map"), "gvisor": ("needed", "libgvisor_netstack.so"),
+EXCLUSIVE = {"linux": ("defined", "linux_init_global"), "gvisor": ("needed", "libgvisor_netstack.so"),
              "tas": ("defined", "tas_socket"), "vpp": ("needed", "libvppcom.so"),
              "fstack": ("defined", "ff_socket"), "seastar": ("needed", "libseastar.so")}
 # The socket-mux build of HAProxy: hook layer, validator, owners and poller.
@@ -138,6 +142,8 @@ def check_link(backend, identity, defined, imported, libraries, deadline):
         require(symbol in defined, f"backend symbol {symbol} not defined in the binary")
     for symbol in spec.get("undefined", ()):
         require(symbol in imported, f"backend symbol {symbol} not imported by the binary")
+    for symbol in spec.get("absent", ()):
+        require(symbol not in defined, f"binary also carries {symbol}, not only the {backend} backend")
     roots = Path(identity["backendLibs"]).resolve() if identity["backendLibs"] else None
     if "library" in spec:
         name = [n for n in libraries if n == spec["library"] or n.startswith(spec["library"] + ".")]
@@ -173,14 +179,20 @@ def check_link(backend, identity, defined, imported, libraries, deadline):
     return evidence
 
 
-def build(backend, deadline, build_timeout, rebuild=False):
+def build(backend, deadline, build_timeout, rebuild=False, progress=None):
+    """Builds and checks one variant; returns its record. <progress>, if
+    given, holds what is known so far (identity, checks passed, durations),
+    also once a check failed."""
     started = time.monotonic()
-    durations = {}
-    checks = []
+    progress = {} if progress is None else progress
+    durations = progress.setdefault("durations", {})
+    checks = progress.setdefault("checks", [])
     attribute = f".#benchmarks.haproxy.{backend}"
+    progress["attribute"] = attribute
     evaluated = json.loads(run(NIX + ["eval", "--json", attribute, "--apply", IDENTITY], deadline, 120))
     source = {key: evaluated.pop(key) for key in ("version", "src", "source", "source_hash")}
     identity = evaluated
+    progress["identity"] = identity
     require(identity["backend"] == backend, "evaluated backend mismatch")
     durations["eval"] = round(time.monotonic() - started, 1)
 
@@ -194,7 +206,6 @@ def build(backend, deadline, build_timeout, rebuild=False):
     durations["build"] = round(time.monotonic() - mark, 1)
     checks.append("identity")
 
-    mark = time.monotonic()
     path = Path(output)
     executable = path / "bin/haproxy"
     require(executable.is_file() and os.access(executable, os.X_OK), "missing executable bin/haproxy")
@@ -205,10 +216,18 @@ def build(backend, deadline, build_timeout, rebuild=False):
     require(source["source_hash"] == pinned, "evaluated source hash differs from default.nix")
     require(source["src"] == source["source"], "derivation does not build the pinned source")
     release_sha256 = base64.b64decode(pinned.split("-", 1)[1]).hex()
-    tarball = Path(source["src"])
+    # The tarball is only a build input of the variant: a valid output does
+    # not keep it (garbage collection, substitution, a remote builder).
+    # Realise the variant's own source, fetching it again if needed.
+    mark = time.monotonic()
+    _, fetched = nix_build(f"{attribute}.source", deadline, build_timeout)
+    durations["source"] = round(time.monotonic() - mark, 1)
+    require(fetched == source["src"], f"realised source {fetched} is not the variant's source {source['src']}")
+    tarball = Path(fetched)
     require(tarball.is_file(), f"pinned source {tarball} is not in the store")
     require(sha256(tarball) == release_sha256, "pinned source checksum mismatch")
     checks.append("pinned-source")
+    mark = time.monotonic()  # inspection
 
     info = json.loads((path / "share/haproxy/build.json").read_text())
     expected = dict(schema_version=1, backend=backend, version=VERSION, release_sha256=release_sha256,
@@ -262,12 +281,25 @@ def build(backend, deadline, build_timeout, rebuild=False):
         checks.append("reproducible")
 
     durations["total"] = round(time.monotonic() - started, 1)
+    identity = dict(identity)
     identity.update(status="passed", attribute=attribute, executable=str(executable),
                     executable_sha256=executable_sha256,
                     elf_build_id=build_id.group(1) if build_id else None,
                     version=VERSION, haproxy_version=haproxy_version, release_sha256=release_sha256,
                     link=evidence, reproducible=reproducible, checks=checks, durations=durations)
     return identity
+
+
+def failure_record(backend, error, progress, seconds):
+    """A failed backend's record: its error, and what build() had established
+    (identity, checks passed, durations)."""
+    record = {"backend": backend, "status": "failed", "error": str(error)}
+    record.update({key: value for key, value in progress.get("identity", {}).items() if key != "backend"})
+    if "attribute" in progress:
+        record["attribute"] = progress["attribute"]
+    record["checks"] = list(progress.get("checks", []))
+    record["durations"] = dict(progress.get("durations", {}), total=round(seconds, 1))
+    return record
 
 
 def rejected(backend, deadline):
@@ -328,11 +360,13 @@ def main():
     records = []
     for backend in backends:
         print(f"Building HAProxy backend={backend}", file=sys.stderr, flush=True)
+        started_backend = time.monotonic()
+        progress = {}
         try:
-            record = build(backend, deadline, args.build_timeout, rebuild=not args.skip_rebuild)
+            record = build(backend, deadline, args.build_timeout, rebuild=not args.skip_rebuild, progress=progress)
             print(f"PASS {backend}: {record['executable']}", file=sys.stderr, flush=True)
         except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError) as error:
-            record = {"backend": backend, "status": "failed", "error": str(error)}
+            record = failure_record(backend, error, progress, time.monotonic() - started_backend)
             print(f"FAIL {backend}: {error}", file=sys.stderr, flush=True)
         records.append(record)
         print(json.dumps(record, separators=(",", ":")), flush=True)
