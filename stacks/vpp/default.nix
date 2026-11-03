@@ -68,6 +68,47 @@ let
             install -Dm644 vcl_epoll_half_close.log "$out/share/vcl_epoll_half_close.log"
           '';
         };
+        # SIMULATED TCP half-close timer regression tests: this tree's tcp.c
+        # and tcp_input.c against the built package's libraries, with a
+        # simulated clock, peer and data transfer. No VPP process,
+        # privileges, hugepages or NIC are needed.
+        tcpHalfCloseTimers = vpp: stdenv.mkDerivation {
+          pname = "vpp-tcp-half-close-timers-test";
+          inherit (vpp) version;
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [ ./tests/tcp_half_close_timers.c ./src/vnet/tcp ];
+          };
+          dontConfigure = true;
+          env.NIX_CFLAGS_COMPILE = "-Wno-error -Wno-array-bounds -Wno-maybe-uninitialized";
+          sanitizeFlags = pkgs.lib.optionalString (sanitizer == "address") "-fsanitize=address";
+          # Same struct layouts as the package (CLIB_DEBUG only in debug
+          # builds), with tcp.c's ASSERTs checked either way.
+          clibFlags = if pkgs.lib.hasInfix "debug" (pkgs.lib.toLower build_type)
+            then "-DCLIB_DEBUG=1" else "-DCLIB_ASSERT_ENABLE=1";
+          hardeningDisable = [ "all" ];
+          buildPhase = ''
+            runHook preBuild
+            $CC $clibFlags -O2 -g -Wall -Wno-address-of-packed-member -Wno-unused-function \
+              -fno-common $sanitizeFlags -Isrc -I${vpp}/include -o tcp_half_close_timers \
+              tests/tcp_half_close_timers.c \
+              -L${vpp}/lib -Wl,-rpath,${vpp}/lib \
+              -lvnet -lvlibmemory -lvlibapi -lvlib -lsvm -lvppinfra -lpthread -lm
+            runHook postBuild
+          '';
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            ASAN_OPTIONS=detect_leaks=0 ./tcp_half_close_timers > tcp_half_close_timers.log 2>&1 \
+              || { cat tcp_half_close_timers.log; exit 1; }
+            cat tcp_half_close_timers.log
+            runHook postCheck
+          '';
+          installPhase = ''
+            install -Dm755 tcp_half_close_timers "$out/bin/tcp_half_close_timers"
+            install -Dm644 tcp_half_close_timers.log "$out/share/tcp_half_close_timers.log"
+          '';
+        };
       in
       stdenv.mkDerivation (finalAttrs: {
         pname = "vpp";
@@ -120,6 +161,8 @@ let
           # Kept out of doCheck so every VPP configuration builds as before:
           # nix build .#stacks.vpp.default.tests.vcl-epoll-half-close
           tests.vcl-epoll-half-close = vclEpollHalfClose finalAttrs.finalPackage;
+          # nix build .#stacks.vpp.default.tests.tcp-half-close-timers
+          tests.tcp-half-close-timers = tcpHalfCloseTimers finalAttrs.finalPackage;
         };
         meta = {
           description = "Native VPP TCP/session engine and VCL with shared DPDK";

@@ -416,11 +416,30 @@ tcp_connection_close (tcp_connection_t * tc)
 			    tcp_cfg.lastack_time);
 	}
       else
-	tc->flags |= TCP_CONN_FINPNDG;
+	{
+	  tc->flags |= TCP_CONN_FINPNDG;
+	  /* No close-wait timeout applies while the app holds the session.
+	   * From its close on, bound the drain of the remaining data. */
+	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
+			    tcp_cfg.closewait_time);
+	}
       break;
     case TCP_STATE_FIN_WAIT_1:
+      /* A full close after a half-close: FIN_WAIT_2 is timed again */
+      tc->flags &= ~TCP_CONN_HALF_CLOSED;
       tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
 			tcp_cfg.finwait1_time);
+      break;
+    case TCP_STATE_FIN_WAIT_2:
+      /* Reached through a half-close, so the wait for the peer's FIN was
+       * not timed while the app held the session. Now it is, as after a
+       * full close. */
+      if (tc->flags & TCP_CONN_HALF_CLOSED)
+	{
+	  tc->flags &= ~TCP_CONN_HALF_CLOSED;
+	  tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_WAITCLOSE,
+			    tcp_cfg.finwait2_time);
+	}
       break;
     case TCP_STATE_CLOSED:
       /* Cleanup should've been programmed already */
@@ -446,6 +465,9 @@ tcp_session_half_close (u32 conn_index, clib_thread_index_t thread_index)
     tcp_send_fin (tc);
   else
     tc->flags |= TCP_CONN_FINPNDG;
+  /* The app keeps the session to receive. Until it closes, FIN_WAIT_2
+   * has no timeout, as on Linux. */
+  tc->flags |= TCP_CONN_HALF_CLOSED;
   tcp_connection_set_state (tc, TCP_STATE_FIN_WAIT_1);
   /* Set a timer in case the peer stops responding. Otherwise the
    * connection will be stuck here forever. */
@@ -1146,17 +1168,13 @@ tcp_timer_waitclose_handler (tcp_connection_t * tc)
   switch (tc->state)
     {
     case TCP_STATE_CLOSE_WAIT:
-      tcp_connection_timers_reset (tc);
-      /* App never returned with a close */
+      /* The app has not closed and still holds the session, which may
+       * still send. As on Linux, keep it open and leave the other timers
+       * running. The app's close, also on detach, arms the drain bound. */
       if (!(tc->flags & TCP_CONN_FINPNDG))
-	{
-	  tcp_connection_set_state (tc, TCP_STATE_CLOSED);
-	  session_transport_closed_notify (&tc->connection);
-	  tcp_program_cleanup (wrk, tc);
-	  tcp_worker_stats_inc (wrk, to_closewait, 1);
-	  break;
-	}
+	break;
 
+      tcp_connection_timers_reset (tc);
       /* Send FIN either way and switch to LAST_ACK. */
       tcp_cong_recovery_off (tc);
       /* Make sure we don't try to send unsent data */
@@ -1207,6 +1225,10 @@ tcp_timer_waitclose_handler (tcp_connection_t * tc)
       tcp_worker_stats_inc (wrk, to_closing, 1);
       break;
     case TCP_STATE_FIN_WAIT_2:
+      /* Half-closed and the app still holds the session to receive: as
+       * on Linux, wait for the peer's FIN. The app's close re-arms this. */
+      if (tc->flags & TCP_CONN_HALF_CLOSED)
+	break;
       tcp_send_reset (tc);
       tcp_connection_timers_reset (tc);
       tcp_connection_set_state (tc, TCP_STATE_CLOSED);

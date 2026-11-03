@@ -176,7 +176,8 @@ typedef struct tcp_configuration_
    * a zero rwnd advertisement */
   u32 rwnd_min_update_ack;
 
-  /** Timer ticks to wait for close from app */
+  /** Timer ticks to drain close-wait once the app closed; no timeout
+   * while the app holds the session */
   u32 closewait_time;
 
   /** Timer ticks to wait in time-wait. Also known as 2MSL */
@@ -188,7 +189,8 @@ typedef struct tcp_configuration_
   /** Timer ticks to wait in last ack for ack */
   u32 lastack_time;
 
-  /** Timer ticks to wait in fin-wait2 for fin */
+  /** Timer ticks to wait in fin-wait2 for fin; after a half-close, only
+   * from the app's close on */
   u32 finwait2_time;
 
   /** Timer ticks to wait in closing for fin ack */
