@@ -341,6 +341,86 @@ static void test_full_txbuf(void *p)
 }
 
 
+static void open_conn(struct flextcp_context *ctx,
+    struct flextcp_connection *conn, uint32_t flow_id)
+{
+  struct flextcp_event evs[4];
+  void *rxbuf, *txbuf;
+  int n;
+
+  test_randinit(conn, sizeof(*conn));
+  if (flextcp_connection_open(ctx, conn, TEST_IP, TEST_PORT) != 0)
+    test_error("flextcp_connection_open failed");
+  n = harness_aout_pull_connopen(0, (uintptr_t) conn, TEST_IP, TEST_PORT, 0);
+  test_assert("pulling conn open request off aout", n == 0);
+
+  rxbuf = test_zalloc(1024);
+  txbuf = test_zalloc(1024);
+  n = harness_ain_push_connopened(0, (uintptr_t) conn, 1024, rxbuf, 1024,
+      txbuf, flow_id, TEST_LIP, TEST_LPORT + flow_id, 0);
+  test_assert("harness_ain_push_connopened success", n == 0);
+  n = flextcp_context_poll(ctx, 4, evs);
+  test_assert("conn open event", n == 1 &&
+      evs[0].event_type == FLEXTCP_EV_CONN_OPEN &&
+      evs[0].ev.conn_open.status == 0 && evs[0].ev.conn_open.conn == conn);
+}
+
+static void pull_close(struct flextcp_connection *conn)
+{
+  struct kernel_appout *ao;
+
+  test_assert("close request on aout", harness_aout_peek(&ao, 0) == 0 &&
+      ao->type == KERNEL_APPOUT_CONN_CLOSE &&
+      ao->data.conn_close.opaque == (uintptr_t) conn);
+  harness_aout_pop(0);
+}
+
+/* Simulation: the harness's in-memory rings stand in for the TAS slow and
+ * fast path. Close a connection that is the only entry on the bump list
+ * before the poll that would flush it; later bumps on the context must still
+ * reach the fast path and later closes must find their connections. */
+static void test_close_sole_pending_bump(void *p)
+{
+  struct flextcp_context ctx;
+  struct flextcp_connection c1, c2;
+  struct flextcp_event evs[4];
+  void *buf;
+  int n;
+
+  if (flextcp_init() != 0)
+    test_error("flextcp_init failed");
+
+  test_randinit(&ctx, sizeof(ctx));
+  if (flextcp_context_create(&ctx) != 0)
+    test_error("flextcp_context_create failed");
+
+  open_conn(&ctx, &c1, 1);
+  open_conn(&ctx, &c2, 2);
+
+  /* c1 becomes the sole pending bump, then is aborted before any poll */
+  test_assert("c1 tx alloc", flextcp_connection_tx_alloc(&c1, 32, &buf) == 32);
+  test_assert("c1 tx send", flextcp_connection_tx_send(&ctx, &c1, 32) == 0);
+  test_assert("c1 abort", flextcp_connection_abort(&ctx, &c1) == 0);
+  pull_close(&c1);
+
+  /* a bump on c2 must still be delivered */
+  test_assert("c2 tx alloc", flextcp_connection_tx_alloc(&c2, 32, &buf) == 32);
+  test_assert("c2 tx send", flextcp_connection_tx_send(&ctx, &c2, 32) == 0);
+  n = flextcp_context_poll(&ctx, 4, evs);
+  test_assert("no events", n == 0);
+  n = harness_atx_pull(0, 0, 0, 32, 2, 0, 0);
+  test_assert("c2 bump reached the fast path", n == 0);
+
+  /* c2 pending again, then closed: it must be found on the bump list */
+  test_assert("c2 tx alloc 2", flextcp_connection_tx_alloc(&c2, 32, &buf) == 32);
+  test_assert("c2 tx send 2", flextcp_connection_tx_send(&ctx, &c2, 32) == 0);
+  test_assert("c2 close", flextcp_connection_close(&ctx, &c2) == 0);
+  pull_close(&c2);
+  n = flextcp_context_poll(&ctx, 4, evs);
+  test_assert("no events after close", n == 0);
+  test_assert("no bump for closed c2", harness_atx_pull(0, 0, 0, 32, 2, 1, 0) == -1);
+}
+
 int main(int argc, char *argv[])
 {
   int ret = 0;
@@ -369,6 +449,10 @@ int main(int argc, char *argv[])
     ret = 1;
 
   if (test_subcase("full txbuf", test_full_txbuf, NULL))
+    ret = 1;
+
+  if (test_subcase("close sole pending bump", test_close_sole_pending_bump,
+        NULL))
     ret = 1;
 
   return ret;

@@ -55,6 +55,12 @@
 /* maximum number of listening sockets per port */
 #define LISTEN_MULTI_MAX 32
 
+/* Delay before a closed connection is reported and freed; while the owning
+ * context's completion ring stays full, retries back off up to the slow
+ * path's idle wakeup interval. */
+#define CLOSE_TO_US 100
+#define CLOSE_RETRY_MAX_US 10000
+
 #define CONN_DEBUG(c, f, x...)                                                 \
   do {                                                                         \
   } while (0)
@@ -95,7 +101,7 @@ static int conn_reg_synack(struct connection *c);
 static void conn_failed(struct connection *c, int status);
 static void conn_timeout_arm(struct connection *c, int type);
 static void conn_timeout_disarm(struct connection *c);
-static void conn_close_timeout(struct connection *c);
+static int conn_close_timeout(struct connection *c);
 
 static struct listener *listener_lookup(const struct pkt_tcp *p);
 static void listener_packet(struct listener *l, const struct pkt_tcp *p,
@@ -145,6 +151,12 @@ void tcp_poll(void) {
       /* Registration is synchronous; this queue defers only notification. */
       assert(conn->comp.status == 0);
       if (conn_reg_synack(conn) != 0) {
+        nbqueue_enq(&conn_async_q, &conn->comp.el);
+        break;
+      }
+    } else if (conn->status == CONN_FAILED) {
+      /* Failed open still waiting for a completion slot (see conn_failed). */
+      if (appif_conn_opened(conn, conn->comp.status) != 0) {
         nbqueue_enq(&conn_async_q, &conn->comp.el);
         break;
       }
@@ -479,11 +491,12 @@ int tcp_close(struct connection *conn, uint32_t flags) {
   assert(conn->to_armed == 0);
   if (flags & KERNEL_APPOUT_CLOSE_RESET) {
     conn->status = CONN_RESET;
-    conn_close_timeout(conn);
-  } else {
-    util_timeout_arm(&timeout_mgr, &conn->to, 100, TO_TCP_CLOSED);
-    conn->to_armed = 1;
+    if (conn_close_timeout(conn) == 0)
+      return 0;
   }
+  conn->timeout = CLOSE_TO_US;
+  util_timeout_arm(&timeout_mgr, &conn->to, conn->timeout, TO_TCP_CLOSED);
+  conn->to_armed = 1;
   return 0;
 }
 
@@ -501,7 +514,13 @@ void tcp_timeout(struct timeout *to, enum timeout_type type) {
 
   /* validate type and connection state */
   if (type == TO_TCP_CLOSED) {
-    conn_close_timeout(c);
+    if (conn_close_timeout(c) != 0) {
+      /* Retry once the application has drained its completion ring (or has
+       * exited); back off so a stalled one cannot keep the slow path busy. */
+      c->timeout = MIN(c->timeout * 2, CLOSE_RETRY_MAX_US);
+      util_timeout_arm(&timeout_mgr, &c->to, c->timeout, TO_TCP_CLOSED);
+      c->to_armed = 1;
+    }
     return;
   } else if (type != TO_TCP_HANDSHAKE) {
     fprintf(stderr, "tcp_timeout: unexpected timeout type (%u)\n", type);
@@ -547,9 +566,10 @@ static void conn_packet(struct connection *c, const struct pkt_tcp *p,
     /* TODO: should only do this if we're still waiting for initial ACK,
      * otherwise we should send a challenge ACK */
     if (opts->ts == NULL) {
+      /* Cannot rebuild the SYN-ACK: drop the segment, but never tear down an
+       * open connection (its flow, cc entry and app state stay live). */
       fprintf(stderr, "conn_packet: re-transmitted SYN does not have TS "
                       "option\n");
-      conn_failed(c, -1);
       return;
     }
 
@@ -575,7 +595,12 @@ static void conn_packet(struct connection *c, const struct pkt_tcp *p,
     if (c->status == CONN_REG_SYNACK && (TCPH_FLAGS(&p->tcp) & TCP_RST))
       c->status = CONN_REG_SYNACK_RST;
   } else if (c->status != CONN_RESET && (TCPH_FLAGS(&p->tcp) & TCP_RST) == TCP_RST) {
-    appif_conn_reset(c);
+    if (appif_conn_reset(c) != 0 && c->status == CONN_OPEN) {
+      /* No completion slot: tcp_poll publishes RESET, and CLOSE waits. */
+      c->status = CONN_REG_RESET_NOTIFY;
+      nbqueue_enq(&conn_async_q, &c->comp.el);
+      return;
+    }
     c->status = CONN_RESET;
   } else if (c->status == CONN_RESET) {
     // silent ignore packets after reset
@@ -648,6 +673,8 @@ static int conn_syn_sent_packet(struct connection *c, const struct pkt_tcp *p,
           c->tx_win_scale, c->remote_seq, c->local_seq, c->opaque, c->flags,
           c->cc_rate, c->fn_core, c->flow_group, &c->flow_id) != 0) {
     fprintf(stderr, "conn_syn_sent_packet: nicif_connection_add failed\n");
+    /* conn_failed() destroys c: undo cc_conn_init() first. */
+    cc_conn_remove(c);
     return -1;
   }
 
@@ -660,20 +687,29 @@ static int conn_syn_sent_packet(struct connection *c, const struct pkt_tcp *p,
 
   CONN_DEBUG0(c, "conn_syn_sent_packet: ACK sent\n");
 
-  appif_conn_opened(c, 0);
+  if (appif_conn_opened(c, 0) != 0) {
+    /* No completion slot: like a deferred accept, tcp_poll publishes OPENED
+     * (and then any RESET that arrives meanwhile). */
+    c->status = CONN_REG_SYNACK;
+    nbqueue_enq(&conn_async_q, &c->comp.el);
+  }
 
   return 0;
 }
 
 static int conn_reg_synack(struct connection *c) {
   uint32_t ecn_flags = 0;
+  struct listener *l = c->accept_listener;
 
   int reset = c->status != CONN_REG_SYNACK;
   int status = c->status;
+  int ret;
 
   if (c->status != CONN_REG_RESET_NOTIFY) {
     c->status = CONN_OPEN;
-    if (appif_accept_conn(c, 0) != 0) {
+    /* Only accepted connections carry a listener; outbound ones defer OPENED. */
+    ret = (l != NULL ? appif_accept_conn(c, 0) : appif_conn_opened(c, 0));
+    if (ret != 0) {
       c->status = status;
       return 1;
     }
@@ -685,8 +721,10 @@ static int conn_reg_synack(struct connection *c) {
       return 1;
     c->status = CONN_RESET;
   }
-  assert(c->accept_listener->registering > 0);
-  c->accept_listener->registering--;
+  if (l == NULL)
+    return 0;
+  assert(l->registering > 0);
+  l->registering--;
   c->accept_listener = NULL;
   if (reset)
     return 0;
@@ -750,6 +788,8 @@ static inline struct connection *conn_alloc(void) {
   conn->tx_win_scale = 0;
 
   conn->to_armed = 0;
+  /* tcp_accept() sets this; outbound connections never have a listener. */
+  conn->accept_listener = NULL;
 
   return conn;
 }
@@ -823,9 +863,19 @@ static void conn_failed(struct connection *c, int status) {
     conn_timeout_disarm(c);
   }
 
-  c->status = CONN_FAILED;
+  /* The 4-tuple is gone: release the ephemeral port with it. */
+  if (ports[c->local_port] == ((uintptr_t) c | PORT_TYPE_CONN)) {
+    ports[c->local_port] = PORT_TYPE_UNUSED;
+  }
 
-  appif_conn_opened(c, status);
+  c->status = CONN_FAILED;
+  c->comp.status = status;
+
+  /* appif_conn_opened() unlinks and destroys c once the failure is published;
+   * without a completion slot c stays linked and tcp_poll retries. */
+  if (appif_conn_opened(c, status) != 0) {
+    nbqueue_enq(&conn_async_q, &c->comp.el);
+  }
 }
 
 static void conn_timeout_arm(struct connection *c, int type) {
@@ -846,7 +896,13 @@ static void conn_timeout_disarm(struct connection *c) {
   util_timeout_disarm(&timeout_mgr, &c->to);
 }
 
-static void conn_close_timeout(struct connection *c) {
+static int conn_close_timeout(struct connection *c) {
+  /* Publish CLOSE (and unlink from the application) before releasing
+   * anything: without a completion slot c must stay intact for a retry. */
+  if (appif_conn_closed(c, 0) != 0) {
+    return -1;
+  }
+
   /* free port */
   if (ports[c->local_port] == ((uintptr_t) c | PORT_TYPE_CONN)) {
     ports[c->local_port] = 0;
@@ -867,10 +923,8 @@ static void conn_close_timeout(struct connection *c) {
     ports[c->local_port] = PORT_TYPE_UNUSED;
   }
 
-  /* notify application */
-  appif_conn_closed(c, 0);
-
   free(c);
+  return 0;
 }
 
 /** simple hash of 64-bits to 32 bits */
@@ -1061,6 +1115,9 @@ static void listener_accept(struct listener *l) {
           c->tx_win_scale, c->remote_seq, c->local_seq + 1, c->opaque, c->flags,
           c->cc_rate, c->fn_core, c->flow_group, &c->flow_id) != 0) {
     fprintf(stderr, "listener_packet: nicif_connection_add failed\n");
+    /* c stays on wait_conns for the next SYN: undo cc_conn_init(). */
+    cc_conn_remove(c);
+    c->status = CONN_SYN_WAIT;
     goto out;
   }
 

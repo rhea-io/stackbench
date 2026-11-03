@@ -317,16 +317,23 @@ unsigned appif_poll(void);
  *
  * @param c       Connection
  * @param status  Status: 0 if successful
+ *
+ * @return 0 when published (a failed connection is then unlinked and
+ *    destroyed), -1 without kout space (connection left untouched).
  */
-void appif_conn_opened(struct connection *c, int status);
+int appif_conn_opened(struct connection *c, int status);
 
 /**
  * Callback from tcp_close(): Connection close done.
  *
  * @param c       Connection
  * @param status  Status: 0 if successful
+ *
+ * @return 0 when unlinked from the application after publishing (or, without
+ *    kout space, after dropping the notification because the application
+ *    has exited), -1 without kout space (connection left untouched).
  */
-void appif_conn_closed(struct connection *c, int status);
+int appif_conn_closed(struct connection *c, int status);
 
 /**
  * Callback from TCP module: Connection has been reset by the peer.
@@ -509,7 +516,7 @@ struct connection {
    * @name Timeouts
    * @{
    */
-  /** Timeout in microseconds (used for handshake). */
+  /** Timeout in microseconds (used for handshake and close retries). */
   uint32_t timeout;
   /** Timeout object. */
   struct timeout to;

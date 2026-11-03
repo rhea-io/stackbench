@@ -195,6 +195,10 @@ static int flextcp_connection_end(struct flextcp_context *ctx,
   if (conn->bump_pending != 0) {
     if (conn == ctx->bump_pending_first) {
       ctx->bump_pending_first = conn->bump_next;
+      /* Removing the only entry: never leave the tail on a closed conn. */
+      if (ctx->bump_pending_first == NULL) {
+        ctx->bump_pending_last = NULL;
+      }
     } else {
       for (p_c = ctx->bump_pending_first;
           p_c != NULL && p_c->bump_next != conn;

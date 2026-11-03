@@ -4,6 +4,7 @@ PROJECT(tas LANGUAGES C)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
 
 option(PROFILING "enable global profiling mode" OFF)
+option(TAS_TESTS "build hardware-free simulation tests (run with ctest)" OFF)
 option(TRACEPOINT "enable tracing" OFF)
 set(SANITIZER "" CACHE STRING "enable sanitizer (address, thread, or empty for none)")
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
@@ -53,3 +54,8 @@ endif()
 
 add_subdirectory(lib)
 add_subdirectory(tas)
+
+if (TAS_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()

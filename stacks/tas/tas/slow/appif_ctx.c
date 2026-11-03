@@ -56,7 +56,22 @@ static void appif_ctx_kick(struct app_context *ctx)
   notify_app_core(ctx->evfd, &ctx->last_ts);
 }
 
-void appif_conn_opened(struct connection *c, int status)
+/* Every connection on app->conns must leave it before it is freed: a reused
+ * allocation pushed back onto the head would otherwise close a cycle. */
+static void appif_conn_unlink(struct application *app, struct connection *c)
+{
+  struct connection **pc;
+
+  for (pc = &app->conns; *pc != NULL && *pc != c; pc = &(*pc)->app_next);
+  if (*pc == NULL) {
+    fprintf(stderr, "appif_conn_unlink: connection not found\n");
+    abort();
+  }
+  *pc = c->app_next;
+  c->app_next = NULL;
+}
+
+int appif_conn_opened(struct connection *c, int status)
 {
   struct app_context *ctx = c->ctx;
   volatile struct kernel_appin *kout = ctx->kout_base;
@@ -64,10 +79,9 @@ void appif_conn_opened(struct connection *c, int status)
 
   kout += kout_pos;
 
-  /* make sure we have room for a response */
+  /* No room: leave c untouched; the caller retries from tcp_poll(). */
   if (kout->type != KERNEL_APPIN_INVALID) {
-    fprintf(stderr, "appif_conn_opened: No space in kout queue (TODO)\n");
-    return;
+    return -1;
   }
 
   kout->data.conn_opened.opaque = c->opaque;
@@ -85,6 +99,7 @@ void appif_conn_opened(struct connection *c, int status)
     kout->data.conn_opened.flow_id = c->flow_id;
     kout->data.conn_opened.fn_core = c->fn_core;
   } else {
+    appif_conn_unlink(ctx->app, c);
     tcp_destroy(c);
   }
 
@@ -97,22 +112,27 @@ void appif_conn_opened(struct connection *c, int status)
     kout_pos = 0;
   }
   ctx->kout_pos = kout_pos;
+  return 0;
 }
 
-void appif_conn_closed(struct connection *c, int status)
+int appif_conn_closed(struct connection *c, int status)
 {
   struct app_context *ctx = c->ctx;
   struct application *app = ctx->app;
-  struct connection *c_i;
   volatile struct kernel_appin *kout = ctx->kout_base;
   uint32_t kout_pos = ctx->kout_pos;
 
   kout += kout_pos;
 
-  /* make sure we have room for a response */
   if (kout->type != KERNEL_APPIN_INVALID) {
-    fprintf(stderr, "appif_conn_closed: No space in kout queue (TODO)\n");
-    return;
+    /* No room: leave c linked and intact; the caller retries. */
+    if (!app->closed) {
+      return -1;
+    }
+    /* The application exited and never drains its ring again: drop the
+     * notification and unlink c so the caller can release it. */
+    appif_conn_unlink(app, c);
+    return 0;
   }
 
   kout->data.status.opaque = c->opaque;
@@ -128,18 +148,8 @@ void appif_conn_closed(struct connection *c, int status)
   }
   ctx->kout_pos = kout_pos;
 
-  /* remove from app connection list */
-  if (app->conns == c) {
-    app->conns = c->app_next;
-  } else {
-    for (c_i = app->conns; c_i != NULL && c_i->app_next != c;
-        c_i = c_i->app_next);
-    if (c_i == NULL) {
-      fprintf(stderr, "appif_conn_closed: connection not found\n");
-      abort();
-    }
-    c_i->app_next = c->app_next;
-  }
+  appif_conn_unlink(app, c);
+  return 0;
 }
 
 int appif_conn_reset(struct connection *c)
