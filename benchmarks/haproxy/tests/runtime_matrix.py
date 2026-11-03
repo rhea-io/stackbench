@@ -287,9 +287,15 @@ def describe_plan(plan):
     h = plan["half_close"]
     lines.append("half-close timers: VPP " + ", ".join(f"{name} {value} s" for name, value in h["vpp_tcp"].items())
                  + " (defaults " + ", ".join(f"{value} s" for value in h["vpp_tcp_defaults"].values())
-                 + ") in HAProxy's copy of VPP's startup.conf, the shortest VPP accepts; "
-                 + " and ".join(h["cases"]) + f" (every backend) trickle {h['slow_bytes']} bytes over "
-                 f"{h['slow_seconds']} s after the client's half-close, outlasting both")
+                 + ") in HAProxy's copy of VPP's startup.conf, the shortest meaningful values (whole seconds; 0 "
+                 "would arm a 0-tick timer); " + " and ".join(h["cases"]) + f" (every backend) trickle "
+                 f"{h['slow_bytes']} bytes over {h['slow_seconds']} s after the client's half-close, outlasting both")
+    r = h["readers"]
+    lines.append("slow readers: " + " and ".join(r["cases"]) + f" (every backend) read {r['bytes']} bytes at "
+                 f"{r['rate']} B/s behind a {r['receive_buffer']}-byte receive buffer after the client's half-close "
+                 f"({r['seconds']} s), the upstream sending it at once: about {r['queued']} bytes (VPP's VCL transmit "
+                 f"FIFO) still queued drain {r['drain_seconds']} s after HAProxy's close, "
+                 f"{r['drain_seconds'] // h['vpp_tcp']['closewait-time']} x closewait-time")
     lines.append(f"traffic: {len(traffic['cases'])} cases with deadlines of {min(deadlines)}-{max(deadlines)} s "
                  f"(sum {sum(deadlines)} s), each with {traffic['client_grace']} s of client grace and "
                  f"{traffic['case_overhead']} s around it, plus 2 x {traffic['case_tail']} s for overruns: "

@@ -17,6 +17,10 @@ clocks, Nix results, processes and debuggers. The slow-response half-close
 cases also run against a SIMULATION of VPP's half-close timers (a relay
 standing in for HAProxy, no VPP): they must fail when a CLOSE_WAIT or
 FIN_WAIT_2 timer ends a connection still in use, and pass without timers.
+The slow-reader half-close cases run against a SIMULATION of a stack's 1 MiB
+transmit buffer after HAProxy's close (a relay, no HAProxy, no VPP): they
+must fail when what is still queued a closewait-time after that close is
+discarded, and pass when the drain is unbounded or extended by ACK progress.
 
 With --debugger (the staged gdb), one capture of a local Python process
 runs with the real debugger: not a stuck HAProxy or TAS daemon.
@@ -24,7 +28,10 @@ runs with the real debugger: not a stuck HAProxy or TAS daemon.
 With --haproxy, the guest Workload (upstream, evalsync readiness, every case,
 stop, release, restart) runs on loopback with the real Linux socket-mux
 variant. That is real traffic through the real case logic, but over
-loopback, not over a VF. With --owner-limit-probe, a TEST BUILD (the Linux
+loopback, not over a VF. For the slow-reader cases it also shows, from the
+Linux socket state (/proc/net/tcp) and HAProxy's session log, that HAProxy
+closed its client connection with the response still queued, long before
+the client finished reading. With --owner-limit-probe, a TEST BUILD (the Linux
 variant compiled with F-Stack's owner limit), the second owner must be
 rejected.
 """
@@ -200,13 +207,19 @@ class PolicyTests(Checkout):
         self.assertEqual(matrix.REJECTING, guest.SINGLE_OWNER)
         text = matrix.describe_plan(plan)
         for line in ("worst case", "guest phases", "unsupported-owners 35 (fstack only)",
-                     "traffic: 23 cases", "never shortens a later one",
+                     "traffic: 25 cases", "never shortens a later one",
                      "half-close timers: VPP closewait-time 1 s, finwait2-time 1 s (defaults 2 s, 30 s)",
+                     "the shortest meaningful values",
+                     "slow readers: tcp-client-half-close-slow-reader and http-client-half-close-slow-reader "
+                     "(every backend) read 1179655 bytes at 349525 B/s behind a 16384-byte receive buffer",
+                     "FIFO) still queued drain 3 s after HAProxy's close, 3 x closewait-time",
                      f"diagnostics: captures of <= {peer.CAPTURE_SECONDS} s each",
                      f"{peer.CAPTURE_SECONDS} s (tas {3 * peer.CAPTURE_SECONDS} s) per guest"):
             self.assertIn(line, text)
         self.assertEqual(plan["half_close"], peer.half_close_plan())
         self.assertEqual(plan["half_close"]["vpp_tcp"], {"closewait-time": 1, "finwait2-time": 1})
+        self.assertNotIn("accepts", text)
+        self.assertEqual(plan["half_close"]["readers"]["cases"], list(peer.READER_CASES))
         with self.assertRaisesRegex(Failure, "leaves"):
             matrix.matrix_plan(self.derived(), list(matrix.BACKENDS), [1, 2], 10000)
         with self.assertRaisesRegex(Failure, "exceeds"):
@@ -833,6 +846,38 @@ class StagingTests(unittest.TestCase):
                          [dict(name=peer.SLOW_CASES[0], mode="tcp", seconds=None),
                           dict(name=peer.SLOW_CASES[1], mode="http", seconds=None)])
 
+    def test_slow_readers_leave_the_transmit_buffer_queued_beyond_closewait_time(self):
+        closewait = peer.VPP_TCP_TIMERS["closewait-time"]
+        # VPP's default VCL transmit FIFO (vcl_cfg.c), which the harness's vcl.conf keeps
+        self.assertEqual(peer.READER_QUEUED, 1 << 20)
+        # draining it at the reader's rate takes three times VPP's drain bound after the close
+        self.assertAlmostEqual(peer.READER_QUEUED / peer.READER_RATE, peer.READER_DRAIN, places=3)
+        self.assertGreaterEqual(peer.READER_DRAIN, 3 * closewait)
+        self.assertLessEqual(peer.READER_DRAIN, 4)
+        # beyond the FIFO: more than the client's buffer (twice SO_RCVBUF in Linux) and one
+        # HAProxy buffer (16 KiB), so that the FIFO is full when HAProxy closes; HAProxy closes
+        # within a third of closewait-time
+        self.assertGreater(peer.READER_EXTRA, 2 * peer.READER_RCVBUF + 16384 + 4 * peer.READER_READ)
+        self.assertLess(peer.READER_EXTRA / peer.READER_RATE, closewait / 2)
+        self.assertEqual(peer.READER_BYTES, peer.READER_QUEUED + peer.READER_EXTRA)
+        self.assertAlmostEqual(peer.READER_SECONDS, peer.READER_BYTES / peer.READER_RATE)
+        # the reader never pauses near closewait-time: its ACKs keep coming
+        self.assertLess(peer.READER_READ / peer.READER_RATE, closewait / 50)
+        text = peer.haproxy_config(2, "198.18.0.1", "198.18.0.2", log="127.0.0.1:5514")
+        timeouts = {name: int(value) for name, value in re.findall(r"^    timeout (\S+) (\d+)s$", text, re.M)}
+        inactivity = min(timeouts["client"], timeouts["server"])
+        deadlines = {name: seconds for name, _, seconds in peer.CASES}
+        for name in peer.READER_CASES:
+            # twice the slow reading, and a stuck exchange ends by the client's deadline before any
+            # HAProxy timeout ('timeout client-fin' falls back to 'timeout client') could end it
+            self.assertGreaterEqual(deadlines[name], 2 * peer.READER_SECONDS)
+            self.assertLess(deadlines[name] + peer.CLIENT_GRACE, inactivity)
+        # after the slow responses, before the backpressure cases; TCP mode, then HTTP/1.1
+        order = [c["name"] for c in peer.plan()]
+        self.assertEqual(order[order.index(peer.SLOW_CASES[-1]) + 1:][:2], list(peer.READER_CASES))
+        self.assertEqual([c["mode"] for c in peer.plan() if c["name"] in peer.READER_CASES], ["tcp", "http"])
+        self.assertEqual(peer.half_close_plan()["readers"]["cases"], list(peer.READER_CASES))
+
     def test_vpp_startup_copy_sets_the_half_close_timers(self):
         with tempfile.TemporaryDirectory(prefix="hm-vpp-") as directory:
             out = Path(directory)
@@ -847,7 +892,10 @@ class StagingTests(unittest.TestCase):
             self.assertEqual(copy.read_text(), before + "tcp { closewait-time 1 finwait2-time 1 }\n")
             self.assertEqual((record["configured"], record["defaults"]), (peer.VPP_TCP_TIMERS, peer.VPP_TCP_DEFAULTS))
             self.assertEqual((record["startup_sha256"], record["knot_startup_sha256"]), (sha(copy), sha(knot)))
-            self.assertIn("1 s is the shortest", record["reason"])
+            self.assertIn("1 s is the shortest meaningful value", record["reason"])
+            # VPP parses 0 (tcp_cli.c) and only debug builds assert against a 0-tick timer
+            self.assertIn("only rejects with an assertion of debug builds", record["reason"])
+            self.assertNotRegex(record["reason"], r"refused|accepts")
             with self.assertRaisesRegex(Failure, "already configures VPP's TCP"):
                 guest.vpp_startup([daemon[0], "-c", str(copy)], out)
             with self.assertRaisesRegex(Failure, "no startup configuration"):
@@ -1488,6 +1536,122 @@ class TimerRelay:
             thread.join(5)
 
 
+class DrainRelay(TimerRelay):
+    """SIMULATION (unit tests only; no HAProxy, no VPP): a TCP relay standing
+    in for HAProxy on a stack whose transmit buffer toward the client holds
+    <queued> bytes (VPP's VCL transmit FIFO), kept here in user space behind
+    a small kernel send buffer. It forwards the request and the client's
+    half-close to the upstream, reads the response only while that buffer
+    has room and, as HAProxy closes a half-closed client once the response
+    is written, 'closes' the client connection once the upstream ended and
+    the whole rest is in the buffer. The buffer then drains to the client.
+    With <bound>, what is still queued <bound> seconds after that close is
+    discarded and the client gets a FIN (VPP's closewait-time armed at the
+    application's close, tcp.c); with <extend>, each progress of the drain
+    (the client's ACKs) restarts the bound. Each close is recorded in
+    <closes>: what was queued, what was discarded, how long the drain took."""
+
+    def __init__(self, ports, queued, bound=None, extend=False):
+        self.queued, self.bound, self.extend = queued, bound, extend
+        self.closes = []
+        super().__init__(ports)
+
+    def relay(self, client, port):
+        try:
+            server = socket.create_connection(("127.0.0.1", port), timeout=5)
+        except OSError:
+            client.close()
+            return
+        to_server, queue = bytearray(), bytearray()
+        client_open = server_open = True
+        server_shut = False
+        close = expires = None
+        try:
+            # the stack's buffer is <queue>, not the kernel's
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+            for sock in (client, server):
+                sock.setblocking(False)
+            while not self.stop.is_set():
+                now = time.monotonic()
+                if close is not None and not queue:
+                    close["drain"] = round(now - close["at"], 3)
+                    return
+                if expires is not None and now >= expires:
+                    close.update(discarded=len(queue), drain=round(now - close["at"], 3))
+                    self.events.append("discarded")
+                    return
+                readable = [s for s, open_ in ((client, client_open), (server, server_open)) if open_]
+                if len(queue) >= self.queued and server in readable:
+                    readable.remove(server)
+                writable = [s for s, data in ((server, to_server), (client, queue)) if data]
+                readable, writable, _ = select.select(readable, writable, [], 0.02)
+                for sock in readable:
+                    try:
+                        data = sock.recv(min(1 << 16, self.queued - len(queue)) if sock is server else 1 << 16)
+                    except BlockingIOError:
+                        continue
+                    if sock is client:
+                        to_server.extend(data)
+                        client_open = bool(data)
+                    elif data:
+                        queue.extend(data)
+                    else:
+                        # the application's close: everything is queued
+                        server_open = False
+                        close = dict(at=now, queued=len(queue), discarded=0, drain=None)
+                        self.closes.append(close)
+                        if self.bound is not None:
+                            expires = now + self.bound
+                for sock in writable:
+                    try:
+                        sent = sock.send(to_server if sock is server else queue[:1 << 16])
+                    except BlockingIOError:
+                        continue
+                    del (to_server if sock is server else queue)[:sent]
+                    if sock is client and sent and self.extend and expires is not None:
+                        expires = time.monotonic() + self.bound
+                if not client_open and not to_server and not server_shut:
+                    server.shutdown(socket.SHUT_WR)
+                    server_shut = True
+        except OSError:
+            return
+        finally:
+            # a FIN after what the kernel still holds, as the stack's after a discard
+            try:
+                client.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            client.close()
+            server.close()
+
+
+def relay_exchange(name, relay_factory, seconds=10):
+    """Case <name>'s client and the real upstream through the relay
+    <relay_factory>(ports) (a SIMULATION). Returns (details, error, seconds,
+    relay)."""
+    with tempfile.TemporaryDirectory(prefix="hm-relay-") as directory:
+        ports = free_ports()
+        upstream = peer.Upstream("127.0.0.1", "127.0.0.1", ports, Path(directory) / "upstream.sock")
+        serving = threading.Thread(target=upstream.serve, daemon=True)
+        serving.start()
+        relay = relay_factory(ports)
+        try:
+            client = peer.Client(argparse.Namespace(
+                case=name, case_id=name, control=str(upstream.control_path), address="127.0.0.1",
+                haproxy_address="127.0.0.1", ports=json.dumps(ports), owners=1, seconds=seconds))
+            started = time.monotonic()
+            details, error = None, None
+            try:
+                details = peer.CASE_FUNCTIONS[name](client)
+            except Exception as failure:
+                error = peer.describe(failure)
+            return details, error, time.monotonic() - started, relay
+        finally:
+            relay.close()
+            upstream.stop.set()
+            serving.join(10)
+
+
 class HalfCloseTimerTests(unittest.TestCase):
     """The slow-response half-close cases (runtime_peer.SLOW_CASES), with the
     real upstream and client logic, through a SIMULATION of VPP's half-close
@@ -1496,27 +1660,8 @@ class HalfCloseTimerTests(unittest.TestCase):
 
     def exchange(self, name, closewait=None, finwait2=None):
         """(details, error, seconds, relay events) of case <name>."""
-        with tempfile.TemporaryDirectory(prefix="hm-timers-") as directory:
-            ports = free_ports()
-            upstream = peer.Upstream("127.0.0.1", "127.0.0.1", ports, Path(directory) / "upstream.sock")
-            serving = threading.Thread(target=upstream.serve, daemon=True)
-            serving.start()
-            relay = TimerRelay(ports, closewait, finwait2)
-            try:
-                client = peer.Client(argparse.Namespace(
-                    case=name, case_id=name, control=str(upstream.control_path), address="127.0.0.1",
-                    haproxy_address="127.0.0.1", ports=json.dumps(ports), owners=1, seconds=10))
-                started = time.monotonic()
-                details, error = None, None
-                try:
-                    details = peer.CASE_FUNCTIONS[name](client)
-                except Exception as failure:
-                    error = peer.describe(failure)
-                return details, error, time.monotonic() - started, list(relay.events)
-            finally:
-                relay.close()
-                upstream.stop.set()
-                serving.join(10)
+        details, error, seconds, relay = relay_exchange(name, lambda ports: TimerRelay(ports, closewait, finwait2))
+        return details, error, seconds, list(relay.events)
 
     def test_the_cases_pass_through_a_relay_without_timers(self):
         for name in peer.SLOW_CASES:
@@ -1547,6 +1692,56 @@ class HalfCloseTimerTests(unittest.TestCase):
         self.assertRegex(error, r"response after the client's half-close: "
                                 r"(\d+ bytes instead of \d+|ConnectionResetError)")
         self.assertLess(seconds, peer.SLOW_SECONDS)
+
+
+class CloseDrainTests(unittest.TestCase):
+    """The slow-reader half-close cases (runtime_peer.READER_CASES), with the
+    real upstream and client logic, through a SIMULATION of a stack's
+    transmit buffer after HAProxy's close (DrainRelay, READER_QUEUED bytes
+    as VPP's VCL transmit FIFO): they fail when what is still queued
+    closewait-time after the close is discarded, and pass when the drain is
+    unbounded or each ACK progress extends the bound."""
+
+    deadlines = {name: seconds for name, _, seconds in peer.CASES}
+
+    def exchange(self, name, **options):
+        """(details, error, seconds, the relay's one close) of case <name>."""
+        details, error, seconds, relay = relay_exchange(
+            name, lambda ports: DrainRelay(ports, peer.READER_QUEUED, **options), self.deadlines[name])
+        self.assertEqual(len(relay.closes), 1, relay.closes)
+        return details, error, seconds, relay.closes[0]
+
+    def test_discarding_what_is_queued_a_closewait_time_after_the_close_fails_both_cases(self):
+        bound = peer.VPP_TCP_TIMERS["closewait-time"]
+        for name in peer.READER_CASES:
+            with self.subTest(name=name):
+                details, error, seconds, close = self.exchange(name, bound=bound)
+                self.assertIsNone(details)
+                self.assertGreater(close["discarded"], 0)
+                self.assertAlmostEqual(close["drain"], bound, delta=0.2)
+                # a truncated response, its bytes and its timing
+                self.assertRegex(error, r"response after the client's half-close: \d+ bytes instead of \d+, first "
+                                        r"difference at byte \d+, before the end of the connection; \d+ bytes read, "
+                                        r"the last [\d.]+ s and the end [\d.]+ s after the client's half-close")
+                # the early end itself, not the deadline
+                self.assertLess(seconds, peer.READER_SECONDS)
+
+    def test_the_cases_pass_when_the_drain_is_unbounded_or_extended_by_ack_progress(self):
+        bound = peer.VPP_TCP_TIMERS["closewait-time"]
+        for options in (dict(), dict(bound=bound, extend=True)):
+            for name in peer.READER_CASES:
+                with self.subTest(name=name, **options):
+                    details, error, seconds, close = self.exchange(name, **options)
+                    self.assertIsNone(error)
+                    self.assertEqual(close["discarded"], 0)
+                    # about the whole transmit buffer was still queued at the
+                    # close, and its drain took three times closewait-time
+                    self.assertGreaterEqual(close["queued"], 0.9 * peer.READER_QUEUED)
+                    self.assertGreaterEqual(close["drain"], 0.9 * peer.READER_DRAIN)
+                    self.assertGreaterEqual(close["drain"], 2.5 * bound)
+                    self.assertGreaterEqual(details["half_close_to_eof"], 0.95 * peer.READER_SECONDS)
+                    self.assertLessEqual(details["read_rate"], 1.05 * peer.READER_RATE)
+                    self.assertLess(seconds, self.deadlines[name])
 
 
 def free_ports():
@@ -1588,13 +1783,99 @@ def session_log_evidence(summary):
                 f"tcp-large-fragmented: {large[0].split(' ', 1)[1] if large else 'MISSING'}")
 
 
+class OrphanWatch(threading.Thread):
+    """Loopback only (the rehearsal): samples /proc/net/tcp every 20 ms for
+    the Linux sockets of HAProxy's frontends that HAProxy already closed:
+    orphaned (inode 0) in FIN_WAIT1, LAST_ACK or CLOSING. Per client port,
+    one sighting per connection (a port seen again after 0.5 s is another
+    one): the wall-clock time of the first and last sight, the most bytes
+    queued (tx_queue, unacknowledged and unsent, the FIN included) and the
+    states."""
+
+    STATES = {"04": "FIN_WAIT1", "09": "LAST_ACK", "0B": "CLOSING"}
+
+    def __init__(self, ports):
+        super().__init__(name="orphan-watch", daemon=True)
+        self.ports = set(ports)
+        self.seen = {}
+        self.error = None
+        self.halt = threading.Event()
+
+    def sample(self):
+        now = time.time()
+        for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+            fields = line.split()
+            local, remote, state, queues, inode = fields[1], fields[2], fields[3], fields[4], fields[9]
+            if state not in self.STATES or inode != "0" or int(local.split(":")[1], 16) not in self.ports:
+                continue
+            sightings = self.seen.setdefault(int(remote.split(":")[1], 16), [])
+            if not sightings or now - sightings[-1]["last"] > 0.5:
+                sightings.append(dict(first=now, queued=0, states=[]))
+            entry = sightings[-1]
+            entry["last"] = now
+            entry["queued"] = max(entry["queued"], int(queues.split(":")[0], 16))
+            if self.STATES[state] not in entry["states"]:
+                entry["states"].append(self.STATES[state])
+
+    def run(self):
+        try:
+            while not self.halt.wait(0.02):
+                self.sample()
+        except Exception as error:
+            self.error = peer.describe(error)
+
+    def stop(self):
+        self.halt.set()
+        self.join(2)
+
+
+def reader_evidence(cases, watch, summary):
+    """For each slow-reader case of a loopback rehearsal (READER_CASES):
+    passed, and HAProxy closed its client connection long before the client
+    finished reading. Its Linux socket was seen orphaned with at least 3/4
+    of READER_QUEUED still queued, two closewait-times or more before the
+    client's EOF, and HAProxy logged the session as long before it.
+    Sightings and log lines count only between the client's half-close and
+    its EOF. Returns (ok, text)."""
+    lead = 2 * peer.VPP_TCP_TIMERS["closewait-time"]
+    logged = {}
+    for path in sorted(Path(summary.get("directory", "/nonexistent")).glob("*.log")):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            match = re.search(r" ci=127\.0\.0\.1:(\d+) .* Tt=(\d+) ", line)
+            if match:
+                logged.setdefault(int(match.group(1)), []).append((float(line.split(" ", 1)[0]), int(match.group(2))))
+    ok, texts = watch.error is None and not summary.get("error"), []
+    for name in peer.READER_CASES:
+        case = next((c for c in cases if c["name"] == name), {})
+        details = case.get("details") or {}
+        port, start, eof = details.get("client_port"), details.get("half_closed_at"), details.get("eof_at")
+        within = (lambda at: start <= at <= eof) if start and eof else (lambda at: False)
+        orphan = next((s for s in watch.seen.get(port, []) if within(s["first"])), None)
+        log = next((entry for entry in logged.get(port, []) if within(entry[0])), None)
+        if not (case.get("passed") and eof and orphan and log):
+            ok = False
+            texts.append(f"{name}: passed={case.get('passed')}, client port {port}, orphaned socket {orphan}, "
+                         f"session log {log}, watch error {watch.error}")
+            continue
+        closed, logged_before = eof - orphan["first"], eof - log[0]
+        ok &= closed >= lead and logged_before >= lead and orphan["queued"] >= 3 * peer.READER_QUEUED // 4
+        texts.append(f"{name}: HAProxy's socket closed ({'/'.join(orphan['states'])}, no inode) {closed:.2f} s "
+                     f"before the client's EOF with up to {orphan['queued']} bytes queued, session logged "
+                     f"{logged_before:.2f} s before it (Tt={log[1]} ms), EOF {details.get('half_close_to_eof')} s "
+                     f"after the half-close")
+    return ok, "; ".join(texts)
+
+
 def rehearse(binary, owners):
     with tempfile.TemporaryDirectory(prefix="hm-") as directory:
         cmd, workload = loopback(directory, binary, owners, label=f"loopback linux owners={owners}",
                                  session_log=True)
+        watch = OrphanWatch(workload.ports["frontend"].values())
+        watch.start()
         try:
             passed = workload.run()
         finally:
+            watch.stop()
             workload.close()
             cmd.cleanup()
         result = workload.result
@@ -1612,10 +1893,14 @@ def rehearse(binary, owners):
         print(f"{'PASS' if slow_ok else 'FAIL'} loopback slow responses after the client's half-close, "
               f"owners={owners}: complete by digest, then EOF, {held} s after the half-close (at least "
               f"{peer.SLOW_SECONDS} s; real Linux socket-mux HAProxy on loopback, no VPP timer involved)", flush=True)
+        readers_ok, text = reader_evidence(result["cases"], watch, result.get("session_log") or {})
+        print(f"{'PASS' if readers_ok else 'FAIL'} loopback slow readers after the client's half-close, "
+              f"owners={owners}, complete by digest, then EOF: {text} (real Linux socket-mux HAProxy on "
+              f"loopback, Linux socket state from /proc/net/tcp; not VPP)", flush=True)
         captures = result["diagnostics"]["records"]
         print(f"{'PASS' if not captures else 'FAIL'} loopback rehearsal took no diagnostic capture: "
               f"{[c.get('reasons') for c in captures]}", flush=True)
-        return passed and logged and slow_ok and not captures
+        return passed and logged and slow_ok and readers_ok and not captures
 
 
 # A process the real debugger may attach to (PR_SET_PTRACER_ANY), as

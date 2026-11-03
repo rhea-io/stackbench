@@ -46,8 +46,9 @@ REQUEST_SECONDS = 60
 PORTS = dict(frontend={"tcp": 8001, "tcp-refused": 8002, "http": 8080, "http-refused": 8081},
              upstream={"tcp": 9001, "tcp-refused": 9002, "http": 9080, "http-refused": 9003})
 
-# Half-close timers of VPP's native TCP (stacks/vpp/src/vnet/tcp), which end a
-# half-closed connection whatever data still flows on it: 'closewait-time'
+# Half-close timers of VPP's native TCP (stacks/vpp/src/vnet/tcp), which in
+# stock VPP end a half-closed connection whatever data still flows on it,
+# which the half-close cases must detect on any VPP build: 'closewait-time'
 # runs from the peer's FIN (tcp_rcv_fin, tcp_input.c) and closes a connection
 # in CLOSE_WAIT whose application did not close it
 # (tcp_timer_waitclose_handler, tcp.c); 'finwait2-time' runs once the
@@ -57,18 +58,27 @@ PORTS = dict(frontend={"tcp": 8001, "tcp-refused": 8002, "http": 8080, "http-ref
 # that half-close (FIN_WAIT_2). VPP's defaults are 2 s and 30 s
 # (tcp_configuration_init, tcp.c). The guest sets both to 1 s in HAProxy's own
 # copy of VPP's startup.conf (runtime_guest.vpp_startup; Knot's stays as it
-# is): tcp_config_fn (tcp_cli.c) reads whole seconds, and 0 would start a
-# timer of no tick, which the timer wheel refuses (tw_timer_template.c), so
-# 1 s is the shortest. The slow-response cases then outlast both timers four
-# times over within a 10 s deadline. Outlasting the default 30 s of FIN_WAIT_2
-# instead would take two cases of about 40 s each in each of the 11 VM cases,
-# which the check's 4-hour timeout cannot hold.
+# is): tcp_config_fn (tcp_cli.c) parses whole seconds with no lower bound, and
+# 0 would arm a timer of no tick, which the timer wheel only rejects with an
+# assertion of debug builds (tw_timer_template.c; VPP is built RelWithDebInfo,
+# without assertions) and whose behaviour is undefined otherwise, so 1 s is
+# the shortest meaningful value. The slow-response cases then outlast both
+# timers four times over within an 8 s deadline. Once the application closed
+# a connection in CLOSE_WAIT with data still queued, 'closewait-time' also
+# bounds the drain of that data (tcp_connection_close, tcp.c), which the
+# slow-reader cases exceed three times over (READER_DRAIN). Outlasting the
+# default 30 s of FIN_WAIT_2 instead would take two cases of about 40 s each
+# in each of the 11 VM cases, which the check's 4-hour timeout cannot hold.
 VPP_TCP_TIMERS = {"closewait-time": 1, "finwait2-time": 1}
 VPP_TCP_DEFAULTS = {"closewait-time": 2, "finwait2-time": 30}
-VPP_TCP_REASON = ("VPP closes a half-closed connection 'closewait-time' after the peer's FIN (CLOSE_WAIT) and resets "
-                  "one 'finwait2-time' after its own FIN was acknowledged (FIN_WAIT_2), whatever data still flows; "
-                  "1 s is the shortest value VPP accepts (whole seconds, a 0 s timer is refused), so that the "
-                  "slow-response cases outlast both timers 4 times over within 10 s, where the default 30 s "
+VPP_TCP_REASON = ("stock VPP closes a half-closed connection 'closewait-time' after the peer's FIN (CLOSE_WAIT) and "
+                  "resets one 'finwait2-time' after its own FIN was acknowledged (FIN_WAIT_2), whatever data still "
+                  "flows; and once the application closed a CLOSE_WAIT connection with data still queued, "
+                  "'closewait-time' also bounds the drain of that data; VPP parses whole seconds, and 0 would "
+                  "arm a 0-tick timer, which the timer wheel only rejects with an assertion of debug builds and "
+                  "whose behaviour is undefined otherwise, so 1 s is the shortest meaningful value: the "
+                  "slow-response cases outlast both timers 4 times over within 8 s, the slow-reader cases drain "
+                  "what is queued at HAProxy's close over 3 times closewait-time, and the default 30 s "
                   "FIN_WAIT_2 would not fit the matrix's 4-hour check")
 # The slow response of the half-close cases: SLOW_CHUNKS chunks of SLOW_CHUNK
 # bytes, the first one as soon as the upstream has the whole request, each
@@ -80,15 +90,43 @@ SLOW_CHUNK = 512 * 1024 + 3
 SLOW_PAUSE = 0.25
 SLOW_SECONDS = (SLOW_CHUNKS - 1) * SLOW_PAUSE
 SLOW_CASES = ("tcp-client-half-close-slow-response", "http-client-half-close-slow-response")
+# The slow readers of the half-close cases: the client half-closes after its
+# request, the upstream sends the whole READER_BYTES response at once and
+# closes, and the client reads it at READER_RATE (at most READER_READ bytes
+# ahead of that rate) behind a READER_RCVBUF receive buffer. HAProxy then
+# writes the end of the response and closes its client connection, as it
+# closes a half-closed client once its response is written, about
+# READER_EXTRA / READER_RATE after the half-close, while everything the
+# client has not read yet is still queued in HAProxy's stack: on VPP a full
+# VCL transmit FIFO, READER_QUEUED (1 MiB, vcl_cfg.c; the harness's vcl.conf
+# keeps it), on a stack with a larger buffer the whole response. Draining it
+# takes READER_DRAIN, three times VPP's 'closewait-time' (VPP_TCP_TIMERS): a
+# stack that bounds the drain after the application's close and then
+# discards what is still queued (VPP's tcp_timer_waitclose_handler, tcp.c,
+# unless ACK progress extends the bound) ends the response early with a FIN,
+# and the client's digest shows it. A client reading at full speed instead
+# takes everything within milliseconds of HAProxy's close, before any such
+# bound, which is why the other cases cannot see it.
+READER_QUEUED = 1 << 20
+READER_DRAIN = 3
+READER_RATE = READER_QUEUED // READER_DRAIN
+# beyond the FIFO: the client's receive buffer, HAProxy's own buffer, data in flight
+READER_EXTRA = 128 * 1024 + 7
+READER_BYTES = READER_QUEUED + READER_EXTRA
+READER_RCVBUF = 16384
+READER_READ = 4096
+READER_SECONDS = READER_BYTES / READER_RATE
+READER_CASES = ("tcp-client-half-close-slow-reader", "http-client-half-close-slow-reader")
 
 # (name, frontend mode, deadline in seconds). Run in this order by the guest:
 # the short cases first, among them the HTTP/1.1 reverse proxy and the
 # owners' evidence, then the large transfers and the half-closes, the
 # backpressure cases last. On loopback with the Linux variant a case takes
 # 0.15 to 1 s, a slow-response half-close SLOW_SECONDS and about 0.2 s more,
-# a backpressure case 3.4 to 8.5 s (runtime_selftest.py, where loopback's
-# 64 KiB segments meet the cases' small buffers); each deadline is about
-# twice that or more.
+# a slow reader READER_SECONDS and about 0.1 s more, a backpressure case 3.4
+# to 8.5 s (runtime_selftest.py, where loopback's 64 KiB segments meet the
+# cases' small buffers); each deadline is about twice that or more. The live
+# matrix (all 11 VM cases) took at most 4.14 s for a slow-response case.
 CASES = (
     ("owners-served", "http", 8),
     ("http-keepalive-reuse", "http", 6),
@@ -107,15 +145,19 @@ CASES = (
     ("tcp-client-half-close-first", "tcp", 10),
     ("tcp-client-half-close-during-response", "tcp", 10),
     ("http-client-half-close", "http", 12),
-    ("tcp-client-half-close-slow-response", "tcp", 10),
-    ("http-client-half-close-slow-response", "http", 10),
+    ("tcp-client-half-close-slow-response", "tcp", 8),
+    ("http-client-half-close-slow-response", "http", 8),
+    ("tcp-client-half-close-slow-reader", "tcp", 7),
+    ("http-client-half-close-slow-reader", "http", 7),
     ("tcp-backpressure-upload", "tcp", 16),
     ("tcp-backpressure-download", "tcp", 16),
     ("http-backpressure-upload", "http", 16),
     ("http-backpressure-download", "http", 16),
 )
-# Run on the restarted HAProxy only, after the release of the first one.
-RESTART_CASE = ("restart-exchange", "tcp+http", 10)
+# Run on the restarted HAProxy only, after the release of the first one: one
+# TCP exchange and one HTTP request, as the 6 s cases above (the live matrix
+# took at most 0.21 s).
+RESTART_CASE = ("restart-exchange", "tcp+http", 6)
 MIN_CASE_SECONDS = 5
 
 # The bounded waits of the guest workload (runtime_guest.py), in seconds.
@@ -131,10 +173,11 @@ UPSTREAM_START_SECONDS = 10  # the upstream answering on its control socket
 UPSTREAM_EXIT_SECONDS = 10  # the upstream exiting once stopped (it joins its threads for 5 s)
 # HAProxy's evalsync readiness and measurement. The live matrix measured at
 # most 4.1 s (TAS, its first launch included), 1.5 s on Seastar and 0.6 s on
-# F-Stack, DPDK initialization included; linux.py allows 20 s. 25 s instead
-# of 40 s keeps the '--all' plan, with the slow-response cases, within the
-# check's timeout and its margin (runtime_matrix.py --plan).
-READY_SECONDS = 25
+# F-Stack, DPDK initialization included; linux.py allows 20 s, as here. 20 s
+# instead of 40 s keeps the '--all' plan, with the slow-response and
+# slow-reader cases, within the check's timeout and its margin
+# (runtime_matrix.py --plan).
+READY_SECONDS = 20
 STOP_SECONDS = 15           # HAProxy's exit after SIGTERM or SIGINT ('hard-stop-after 10s')
 EVALSYNC_END_SECONDS = 5    # evalsync's end of measurement and DONE after the exit
 REJECT_SECONDS = 15         # the rejected second owner's exit
@@ -183,11 +226,15 @@ def plan():
 
 
 def half_close_plan():
-    """The half-close timers the slow-response cases outlast, for the plan
-    and the results."""
+    """The half-close timers the slow-response cases outlast and the
+    slow-reader cases exceed after HAProxy's close, for the plan and the
+    results."""
     return dict(vpp_tcp=dict(VPP_TCP_TIMERS), vpp_tcp_defaults=dict(VPP_TCP_DEFAULTS), reason=VPP_TCP_REASON,
                 cases=list(SLOW_CASES), slow_seconds=SLOW_SECONDS, slow_pause=SLOW_PAUSE,
-                slow_bytes=SLOW_CHUNKS * SLOW_CHUNK)
+                slow_bytes=SLOW_CHUNKS * SLOW_CHUNK,
+                readers=dict(cases=list(READER_CASES), bytes=READER_BYTES, rate=READER_RATE,
+                             receive_buffer=READER_RCVBUF, queued=READER_QUEUED, drain_seconds=READER_DRAIN,
+                             seconds=round(READER_SECONDS, 3)))
 
 
 def launch_bound():
@@ -661,6 +708,19 @@ def s_slow_after_half_close(sock, p, ctx):
                 first_to_last_chunk=round(trickled, 3))
 
 
+def s_whole_after_half_close(sock, p, ctx):
+    """The whole request and its EOF (the client's half-close, forwarded by
+    HAProxy), then the whole response at once and the upstream's close.
+    Records how long its own stack took the response."""
+    request, response = payload(*p["request"]), payload(*p["response"])
+    check_bytes(receive_eof(sock, len(request), ctx.deadline), request, "request before the client's half-close")
+    started = time.monotonic()
+    send_bytes(sock, response, ctx.deadline)
+    sock.shutdown(socket.SHUT_WR)
+    return dict(request_bytes=len(request), request_eof=True, response_bytes=len(response),
+                sent_within=round(time.monotonic() - started, 3))
+
+
 def s_response_first(sock, p, ctx):
     request, response = payload(*p["request"]), payload(*p["response"])
     send_bytes(sock, response, ctx.deadline, (3, 1021, 8192, 65536))
@@ -700,6 +760,7 @@ SCENARIOS = {
     "response_during_request": s_response_during_request,
     "response_first": s_response_first,
     "slow_after_half_close": s_slow_after_half_close,
+    "whole_after_half_close": s_whole_after_half_close,
     "ping": s_ping,
     "reset_after": s_reset_after,
     "observe_client_reset": s_observe_client_reset,
@@ -936,6 +997,15 @@ class Upstream:
             sock.shutdown(socket.SHUT_WR)
             return False, dict(size=size, request_body=length, after_request=after,
                                first_to_last_chunk=round(trickled, 3))
+        if action == "whole":
+            # the whole response at once, then the upstream's close; how long
+            # its own stack took it is recorded
+            size = int(arg)
+            started = time.monotonic()
+            send_bytes(sock, b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % size
+                       + payload(size % 239, size), deadline)
+            sock.shutdown(socket.SHUT_WR)
+            return False, dict(size=size, sent_within=round(time.monotonic() - started, 3))
         if action == "reset":
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             conn.close()
@@ -1380,6 +1450,137 @@ def http_client_half_close_slow_response(p):
                 slow_seconds=SLOW_SECONDS, upstream=record["details"])
 
 
+class PacedReading:
+    """What a slow reader saw, in seconds after the client's half-close: the
+    bytes read every half second, the last byte, the end of the connection
+    (and the wall-clock times of the half-close and the end, to match
+    HAProxy's session log)."""
+
+    def __init__(self, half_closed):
+        self.half_closed = half_closed
+        self.half_closed_at = time.time() - (time.monotonic() - half_closed)
+        self.progress, self.mark = [], 0.5
+        self.received, self.last_byte, self.eof, self.eof_at = 0, None, None, None
+
+    def elapsed(self):
+        return time.monotonic() - self.half_closed
+
+    def note(self, received):
+        elapsed = self.elapsed()
+        while elapsed >= self.mark:
+            self.progress.append([self.mark, self.received])
+            self.mark += 0.5
+        if received > self.received:
+            self.last_byte = round(elapsed, 3)
+        self.received = received
+        return elapsed
+
+    def ended(self):
+        self.eof, self.eof_at = round(self.elapsed(), 3), time.time()
+
+    def describe(self):
+        return (f"{self.received} bytes read, the last {self.last_byte} s and the end {self.eof} s after the "
+                f"client's half-close, [seconds, bytes] read: {self.progress}")
+
+    def record(self):
+        rate = self.received / self.last_byte if self.last_byte else None
+        return dict(half_close_to_eof=self.eof, half_close_to_last_byte=self.last_byte,
+                    half_closed_at=self.half_closed_at, eof_at=self.eof_at, read_rate=round(rate) if rate else None,
+                    progress=self.progress)
+
+
+def receive_paced(p, sock, half_closed, limit, what):
+    """Everything until the end of the connection, read at READER_RATE from
+    <half_closed> on, at most READER_READ bytes ahead of it. Returns (data,
+    PacedReading). An early reset or the deadline name how much had arrived
+    and when."""
+    data = bytearray()
+    reading = PacedReading(half_closed)
+    try:
+        while True:
+            allowed = READER_READ + int(reading.note(len(data)) * READER_RATE) - len(data)
+            if allowed <= 0:
+                time.sleep(min((1 - allowed) / READER_RATE, remaining(p.deadline)))
+                continue
+            chunk = receive(sock, min(allowed, 1 << 16, limit + 1 - len(data)), p.deadline)
+            if not chunk:
+                break
+            data.extend(chunk)
+            require(len(data) <= limit, f"{what}: more than {limit} bytes")
+    except (ConnectionResetError, TimeoutError) as error:
+        reading.note(len(data))
+        raise AssertionError(f"{what}: {describe(error)} after {reading.describe()}") from error
+    reading.note(len(data))
+    reading.ended()
+    return bytes(data), reading
+
+
+def require_complete(got, expected, reading, what):
+    """The complete response by digest before the end of the connection;
+    returns the digest. A difference names the bytes and the timing."""
+    if digest(got) != digest(expected):
+        try:
+            check_bytes(got, expected, what)
+        except AssertionError as error:
+            raise AssertionError(f"{error}, before the end of the connection; {reading.describe()}") from None
+    return digest(got).decode()
+
+
+def tcp_client_half_close_slow_reader(p):
+    """The client half-closes after its request; the upstream, once it has
+    the request and its EOF, sends the whole response at once and closes;
+    the client reads it slowly (READER_RATE behind READER_RCVBUF). HAProxy
+    writes the end and closes its client connection about 0.3 s after the
+    half-close, with what the client has not read yet still queued in its
+    stack: on VPP a full 1 MiB VCL transmit FIFO, whose drain takes
+    READER_DRAIN, three times VPP's 'closewait-time'. A stack that bounds
+    that drain and discards the rest ends the response early (see
+    READER_QUEUED). The client needs the complete response by digest, then
+    the end."""
+    request, response = (163, 16 * 1024 + 5), (239, READER_BYTES)
+    p.arm("tcp", "whole_after_half_close", request=request, response=response)
+    what = "slowly read response after the client's half-close"
+    with p.connect("tcp", receive_buffer=READER_RCVBUF, nodelay=True) as sock:
+        port = sock.getsockname()[1]
+        send_bytes(sock, payload(*request), p.deadline, (7, 401, 8192))
+        half_closed = time.monotonic()
+        sock.shutdown(socket.SHUT_WR)
+        got, reading = receive_paced(p, sock, half_closed, response[1], what)
+    response_digest = require_complete(got, payload(*response), reading, what)
+    record = p.wait(1)[0]
+    return dict(request_bytes=request[1], response_bytes=response[1], response_digest=response_digest,
+                client_port=port, reader_rate=READER_RATE, receive_buffer=READER_RCVBUF, **reading.record(),
+                upstream=record["details"])
+
+
+def http_client_half_close_slow_reader(p):
+    """The client half-closes right after a keep-alive GET; the upstream
+    sends the whole response (Content-Length, Connection: close) at once and
+    closes; the client reads it slowly, as in
+    tcp_client_half_close_slow_reader. HAProxy closes the half-closed client
+    once the response is written, with the unread rest still queued in its
+    stack. The client needs the complete response by digest, then the end of
+    the connection."""
+    size = READER_BYTES + 5
+    what = "slowly read HTTP response after the client's half-close"
+    with p.connect("http", receive_buffer=READER_RCVBUF, nodelay=True) as sock:
+        port = sock.getsockname()[1]
+        send_bytes(sock, http_request("GET", p.path("whole", size)), p.deadline)
+        half_closed = time.monotonic()
+        sock.shutdown(socket.SHUT_WR)
+        raw, reading = receive_paced(p, sock, half_closed, size + 4096, what)
+    head, separator, body = raw.partition(b"\r\n\r\n")
+    require(separator, f"{what}: no complete response head in {len(raw)} bytes; {reading.describe()}")
+    line, headers = parse_head(head)
+    require(line.startswith(b"HTTP/1.1 200 "), f"{what}: status line {line[:60]!r}")
+    require(headers.get(b"content-length") == b"%d" % size,
+            f"{what}: Content-Length {headers.get(b'content-length')!r} instead of {size}")
+    response_digest = require_complete(body, payload(size % 239, size), reading, what)
+    record = p.wait(1)[0]
+    return dict(response_bytes=size, response_digest=response_digest, client_port=port, reader_rate=READER_RATE,
+                receive_buffer=READER_RCVBUF, **reading.record(), upstream=record["details"])
+
+
 def tcp_backend_half_close(p):
     request, response = (227, MiB + 9), (223, 2 * MiB + 1)
     p.arm("tcp", "response_first", request=request, response=response)
@@ -1651,6 +1852,8 @@ CASE_FUNCTIONS = {
     "tcp-backend-half-close": tcp_backend_half_close,
     "tcp-client-half-close-slow-response": tcp_client_half_close_slow_response,
     "http-client-half-close-slow-response": http_client_half_close_slow_response,
+    "tcp-client-half-close-slow-reader": tcp_client_half_close_slow_reader,
+    "http-client-half-close-slow-reader": http_client_half_close_slow_reader,
     "tcp-upstream-refused": tcp_upstream_refused,
     "tcp-upstream-reset": tcp_upstream_reset,
     "tcp-client-reset": tcp_client_reset,
