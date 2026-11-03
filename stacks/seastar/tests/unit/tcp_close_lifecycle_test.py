@@ -146,6 +146,7 @@ struct tcb : std::enable_shared_from_this<tcb> {
     void clear_delayed_ack() {}
     void remove_from_tcbs() { ++removals; if (map_reference) map_reference->reset(); }
     void cleanup() CLEANUP_BODY
+    void orderly_cleanup() ORDERLY_CLEANUP_BODY
     void do_closed() CLOSED_BODY
     void do_reset() RESET_BODY
     void abort_reader() ABORT_READER_BODY
@@ -305,6 +306,7 @@ def code(source):
         "SEND_STATE": "struct send {",
         "FIN_BODY": "bool fin_needs_on()",
         "CLEANUP_BODY": "void tcp<InetTraits>::tcb::cleanup()",
+        "ORDERLY_CLEANUP_BODY": "void tcp<InetTraits>::tcb::orderly_cleanup()",
         "CLOSED_BODY": "void do_closed()",
         "RESET_BODY": "void do_reset()",
         "ABORT_READER_BODY": "tcp<InetTraits>::tcb::abort_reader()",

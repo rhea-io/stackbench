@@ -242,6 +242,7 @@ struct tcp {
         unsigned can_send() const { return 0; }
         void remove_from_tcbs() REMOVE_BODY
         void cleanup() CLEANUP_BODY
+        void orderly_cleanup() ORDERLY_CLEANUP_BODY
         void do_reset() RESET_BODY
         template<class Exception> void fail_connect(Exception&& ex) FAIL_BODY
         void do_closed() CLOSED_BODY
@@ -547,6 +548,7 @@ def code(source):
         "FIN_BODY": "bool fin_needs_on()",
         "REMOVE_BODY": "void remove_from_tcbs()",
         "CLEANUP_BODY": "void tcp<InetTraits>::tcb::cleanup()",
+        "ORDERLY_CLEANUP_BODY": "void tcp<InetTraits>::tcb::orderly_cleanup()",
         "RESET_BODY": "void do_reset()",
         "FAIL_BODY": "void fail_connect(",
         "CLOSED_BODY": "void do_closed()",

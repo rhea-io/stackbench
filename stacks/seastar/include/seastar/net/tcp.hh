@@ -494,7 +494,10 @@ private:
         void fast_retransmit();
         void update_rto(clock_type::time_point tx_time);
         void update_cwnd(uint32_t acked_bytes);
+        // Resets discard everything, including data the application has not read.
         void cleanup();
+        // An orderly close keeps that in-order data; read() returns it before EOF.
+        void orderly_cleanup();
         uint32_t can_send() {
             if (_snd.window_probe) {
                 return 1;
@@ -621,11 +624,11 @@ private:
         void do_time_wait() {
             // FIXME: Implement TIME_WAIT state timer
             _state = TIME_WAIT;
-            cleanup();
+            orderly_cleanup();
         }
         void do_closed() {
             _state = CLOSED;
-            cleanup();
+            orderly_cleanup();
         }
         void do_setup_isn() {
             _snd.initial = get_isn();
@@ -1296,8 +1299,9 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
         }
         if (in_state(CLOSING | LAST_ACK | TIME_WAIT)) {
             // If the RST bit is set then, enter the CLOSED state, delete the
-            // TCB, and return.
-            return do_closed();
+            // TCB, and return. Like any reset, discard unread data.
+            _state = CLOSED;
+            return cleanup();
         }
     }
 
@@ -1548,8 +1552,8 @@ void tcp<InetTraits>::tcb::input_handle_other_state(tcp_hdr* th, packet p) {
         }
     } else if (in_state(CLOSE_WAIT | CLOSING | LAST_ACK | TIME_WAIT)) {
         // This should not occur, since a FIN has been received from the
-        // remote side. Ignore the segment text.
-        return;
+        // remote side. Ignore the segment text, but continue: an ACK or
+        // window update must reach the output decision, as in ESTABLISHED.
     }
 
     // 4.8 eighth, check the FIN bit
@@ -2090,6 +2094,17 @@ void tcp<InetTraits>::tcb::cleanup() {
     _rcv.out_of_order.map.clear();
     _rcv.data_size = 0;
     _rcv.data.clear();
+    stop_retransmit_timer();
+    stop_persist_timer();
+    clear_delayed_ack();
+    remove_from_tcbs();
+}
+
+template <typename InetTraits>
+void tcp<InetTraits>::tcb::orderly_cleanup() {
+    _snd.unsent.clear();
+    _snd.data.clear();
+    _rcv.out_of_order.map.clear();
     stop_retransmit_timer();
     stop_persist_timer();
     clear_delayed_ack();
