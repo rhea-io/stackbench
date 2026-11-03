@@ -385,17 +385,56 @@ int mux_epoll_ctl(int ep, int op, int fd, struct epoll_event *event)
 {
     if (op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD && op != EPOLL_CTL_DEL) return fail(EINVAL);
     if (op != EPOLL_CTL_DEL && !event) return fail(EFAULT);
-    if (op != EPOLL_CTL_DEL && (event->events & ~(EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLET | EPOLLONESHOT)))
+    if (op != EPOLL_CTL_DEL && (event->events & ~(EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLERR | EPOLLHUP | EPOLLET | EPOLLONESHOT)))
         return fail(EOPNOTSUPP);
     if (descriptor(ep) || descriptor(fd)) return -1;
-    return ff_epoll_ctl(ep, op, fd, event);
+    /* EPOLLRDHUP is accepted but never forwarded: the native read filter
+     * (enabled by EPOLLIN) already reports peer FIN, see mux_epoll_wait.
+     * Native DEL never reads its event. */
+    if (op == EPOLL_CTL_DEL) return ff_epoll_ctl(ep, op, fd, NULL);
+    struct epoll_event native = *event;
+    native.events &= ~(uint32_t)EPOLLRDHUP;
+    return ff_epoll_ctl(ep, op, fd, &native);
 }
+/* One native kevent per enabled filter, so one descriptor may appear twice in
+ * a single wait (EVFILT_READ and EVFILT_WRITE entries); never merged here.
+ * EV_EOF marks only the event's own direction (SBS_CANTRCVMORE for read,
+ * SBS_CANTSENDMORE for write) and fflags then holds so_error. */
+static void kevent_to_epoll(void **cursor, struct kevent *kev)
+{
+    struct epoll_event *ev = *cursor;
+    uint32_t events = kev->filter == EVFILT_READ ?
+        EPOLLIN | ((kev->flags & EV_EOF) ? EPOLLRDHUP : 0) :
+        kev->filter == EVFILT_WRITE ? EPOLLOUT : 0;
+    if ((kev->flags & EV_EOF) && kev->fflags) events |= EPOLLERR | EPOLLHUP;
+    if (kev->flags & EV_ERROR) events = EPOLLERR; /* data is an errno, not readiness */
+    ev->events = events;
+    /* Zero is valid epoll userdata too; never substitute the descriptor. */
+    ev->data.u64 = (uint64_t)(uintptr_t)kev->udata;
+    *cursor = ev + 1;
+}
+/* Linux-compatible half-close readiness from one native wait, with no
+ * per-descriptor state:
+ * - EVFILT_READ  -> EPOLLIN (data, EOF, or a pending datagram so_error that
+ *   recv() returns); on EV_EOF also EPOLLRDHUP (peer FIN, never EPOLLHUP).
+ * - EVFILT_WRITE -> EPOLLOUT; EV_EOF alone (local SHUT_WR, or both
+ *   directions closed) adds nothing, and the next send reports EPIPE.
+ * - EV_EOF with nonzero fflags (so_error: ECONNREFUSED, ECONNRESET,
+ *   ETIMEDOUT) on either filter -> also EPOLLERR | EPOLLHUP.
+ * - EV_ERROR (registration failure; this wait has no changelist) -> EPOLLERR.
+ * - data.u64 carries the registered userdata unchanged.
+ * Documented deviations from Linux: EPOLLRDHUP is reported on peer FIN even
+ * when it was not requested (callers that do not want it ignore the bit), and
+ * a graceful full close reports no EPOLLHUP (HUP only accompanies an error);
+ * EOF is still visible as EPOLLRDHUP plus recv() == 0, or as EPIPE on send.
+ * Once so_error has been consumed (recv, send or SO_ERROR), later events of a
+ * reset socket likewise carry no EPOLLERR | EPOLLHUP. */
 int mux_epoll_wait(int ep, struct epoll_event *events, int count, int timeout)
 {
     (void)timeout; /* Busy poll: native wait ignores timeout, never kernel wait. */
     if (count <= 0 || count > INT_MAX / (int)sizeof(*events)) return fail(EINVAL);
     if (!events) return fail(EFAULT);
     if (descriptor(ep) || mux_sync()) return -1;
-    return ff_epoll_wait(ep, events, count, 0);
+    return ff_kevent_do_each(ep, NULL, 0, events, count, NULL, kevent_to_epoll);
 }
 #endif

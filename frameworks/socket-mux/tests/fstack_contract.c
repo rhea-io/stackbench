@@ -1,3 +1,146 @@
+#ifdef FSTACK_SIMULATED_EVENTS
+/* SIMULATED readiness conversion, not native transport, DPDK or F-Stack
+ * evidence. Compiles the real adapter source with its native init, run, ctl
+ * and wait hooks renamed to local doubles; EAL and devices are never touched.
+ * Crafted kevents mirror filt_soread/filt_sowrite: EV_EOF marks only the
+ * event's own direction and fflags carries so_error (FreeBSD errno values). */
+#define ff_init_single simulated_init_single
+#define ff_run_once simulated_run_once
+#define ff_epoll_ctl simulated_epoll_ctl
+#define ff_kevent_do_each simulated_kevent_do_each
+#define pcurthread simulated_curthread
+#include "../src/fstack.c"
+#include <assert.h>
+#include <stdio.h>
+
+#define ERROR(call, error) do { errno = 0; assert((call) == -1); assert(errno == (error)); } while (0)
+#define UDATA UINT64_C(0xfedcba9876543210)
+#define KEV(f, fl, ff, d, u) {.ident = FD, .filter = (f), .flags = (fl), .fflags = (ff), \
+                              .data = (d), .udata = (void *)(uintptr_t)(u)}
+enum { BSD_EBADF = 9, BSD_ECONNRESET = 54, BSD_ETIMEDOUT = 60, BSD_ECONNREFUSED = 61, EP = 7, FD = 9 };
+int mux_backend;
+__thread struct thread *simulated_curthread;
+static char thread_marker;
+static int runs, waits, ctls, native_op, native_null, crafted_count;
+static struct epoll_event native_event;
+static struct kevent *crafted;
+
+int simulated_init_single(int argc, char *const argv[]) { (void)argc; (void)argv; return 0; }
+int simulated_run_once(void) { ++runs; return 0; }
+int simulated_epoll_ctl(int ep, int op, int fd, struct epoll_event *event)
+{
+    assert(ep == EP && fd == FD);
+    ++ctls; native_op = op; native_null = !event;
+    if (event) native_event = *event;
+    return 0;
+}
+int simulated_kevent_do_each(int kq, const struct kevent *changes, int nchanges, void *list,
+                             int count, const struct timespec *timeout,
+                             void (*each)(void **, struct kevent *))
+{
+    assert(kq == EP && !changes && !nchanges && !timeout && each == kevent_to_epoll);
+    assert(crafted_count <= count);
+    ++waits;
+    for (int i = 0; i < crafted_count; ++i) each(&list, &crafted[i]);
+    return crafted_count;
+}
+
+static const struct { const char *name; struct kevent kev; uint32_t expected; } cases[] = {
+    {"readable data", KEV(EVFILT_READ, 0, 0, 3, UDATA), EPOLLIN},
+    {"writable", KEV(EVFILT_WRITE, 0, 0, 4096, 0), EPOLLOUT},
+    {"peer FIN, no unread data", KEV(EVFILT_READ, EV_EOF, 0, 0, 0), EPOLLIN | EPOLLRDHUP},
+    {"peer FIN with unread data", KEV(EVFILT_READ, EV_EOF, 0, 5, UDATA), EPOLLIN | EPOLLRDHUP},
+    {"peer FIN, EPOLLET registration", KEV(EVFILT_READ, EV_EOF | EV_CLEAR, 0, 0, UDATA),
+     EPOLLIN | EPOLLRDHUP},
+    {"local SHUT_WR", KEV(EVFILT_WRITE, EV_EOF, 0, 4096, UDATA), EPOLLOUT},
+    /* Both entries of one descriptor in one wait: never merged. */
+    {"graceful full close, read", KEV(EVFILT_READ, EV_EOF, 0, 0, UDATA), EPOLLIN | EPOLLRDHUP},
+    {"graceful full close, write", KEV(EVFILT_WRITE, EV_EOF, 0, 4096, UDATA), EPOLLOUT},
+    {"refused connect, read", KEV(EVFILT_READ, EV_EOF, BSD_ECONNREFUSED, 0, UDATA),
+     EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP},
+    {"refused connect, write", KEV(EVFILT_WRITE, EV_EOF, BSD_ECONNREFUSED, 0, UDATA),
+     EPOLLOUT | EPOLLERR | EPOLLHUP},
+    {"reset with unread data, read", KEV(EVFILT_READ, EV_EOF, BSD_ECONNRESET, 2, 0),
+     EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP},
+    {"reset, write", KEV(EVFILT_WRITE, EV_EOF, BSD_ECONNRESET, 4096, 0),
+     EPOLLOUT | EPOLLERR | EPOLLHUP},
+    {"connect timeout, EPOLLONESHOT write", KEV(EVFILT_WRITE, EV_EOF | EV_ONESHOT, BSD_ETIMEDOUT, 0, UDATA),
+     EPOLLOUT | EPOLLERR | EPOLLHUP},
+    {"EV_ERROR", KEV(EVFILT_READ, EV_ERROR, 0, BSD_EBADF, UDATA), EPOLLERR},
+};
+
+static void check_ctl(void)
+{
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLRDHUP, .data.u64 = 0};
+    assert(mux_epoll_ctl(EP, EPOLL_CTL_ADD, FD, &ev) == 0);
+    assert(native_op == EPOLL_CTL_ADD && !native_null);
+    assert(native_event.events == EPOLLIN && native_event.data.u64 == 0);
+    assert(ev.events == (EPOLLIN | EPOLLRDHUP)); /* caller's event untouched */
+    ev = (struct epoll_event){.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLERR | EPOLLHUP |
+                                        EPOLLET | EPOLLONESHOT, .data.u64 = UDATA};
+    assert(mux_epoll_ctl(EP, EPOLL_CTL_MOD, FD, &ev) == 0 && native_op == EPOLL_CTL_MOD);
+    assert(native_event.events == (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLET | EPOLLONESHOT));
+    assert(native_event.data.u64 == UDATA);
+    ev.events = EPOLLRDHUP;
+    assert(mux_epoll_ctl(EP, EPOLL_CTL_MOD, FD, &ev) == 0 && native_event.events == 0);
+    ev.events = EPOLLIN | EPOLLRDHUP;
+    assert(mux_epoll_ctl(EP, EPOLL_CTL_DEL, FD, &ev) == 0 && native_op == EPOLL_CTL_DEL && native_null);
+    assert(mux_epoll_ctl(EP, EPOLL_CTL_DEL, FD, NULL) == 0 && native_null);
+    int calls = ctls;
+    ev.events = EPOLLIN | EPOLLPRI; ERROR(mux_epoll_ctl(EP, EPOLL_CTL_ADD, FD, &ev), EOPNOTSUPP);
+    ev.events = EPOLLIN | EPOLLEXCLUSIVE; ERROR(mux_epoll_ctl(EP, EPOLL_CTL_ADD, FD, &ev), EOPNOTSUPP);
+    ev.events = EPOLLIN | EPOLLWAKEUP; ERROR(mux_epoll_ctl(EP, EPOLL_CTL_ADD, FD, &ev), EOPNOTSUPP);
+    ev.events = EPOLLIN | EPOLLRDHUP; ERROR(mux_epoll_ctl(EP, -1, FD, &ev), EINVAL);
+    ERROR(mux_epoll_ctl(EP, EPOLL_CTL_ADD, FD, NULL), EFAULT);
+    ERROR(mux_epoll_ctl(EP, EPOLL_CTL_ADD, -1, &ev), EBADF);
+    assert(ctls == calls);
+}
+
+static void check_wait(void)
+{
+    enum { N = sizeof(cases) / sizeof(cases[0]) };
+    struct kevent kevs[N];
+    struct epoll_event out[N + 1], sentinel;
+    for (int i = 0; i < N; ++i) kevs[i] = cases[i].kev;
+    memset(out, 0xa5, sizeof(out));
+    memset(&sentinel, 0xa5, sizeof(sentinel));
+    crafted = kevs; crafted_count = N;
+    int before_runs = runs, before_waits = waits;
+    assert(mux_epoll_wait(EP, out, N + 1, -1) == N);
+    assert(runs == before_runs + 1 && waits == before_waits + 1); /* one native wait */
+    int failures = 0;
+    for (int i = 0; i < N; ++i) {
+        uint64_t udata = (uint64_t)(uintptr_t)cases[i].kev.udata;
+        if (out[i].events == cases[i].expected && out[i].data.u64 == udata) continue;
+        fprintf(stderr, "SIMULATED mismatch: %s: events 0x%x, expected 0x%x; data 0x%llx, expected 0x%llx\n",
+                cases[i].name, (unsigned)out[i].events, (unsigned)cases[i].expected,
+                (unsigned long long)out[i].data.u64, (unsigned long long)udata);
+        ++failures;
+    }
+    assert(!failures);
+    assert(!memcmp(&out[N], &sentinel, sizeof(sentinel)));
+}
+
+int main(int argc, char **argv)
+{
+    (void)argv;
+    assert(argc == 1);
+    puts("SIMULATED: F-Stack socket-mux readiness conversion fed with crafted kevents "
+         "(adapter source with native hooks replaced; no EAL, no native wait)");
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLRDHUP};
+    ERROR(mux_epoll_ctl(EP, EPOLL_CTL_ADD, FD, &ev), ENODEV); /* accepted, then lifecycle */
+    simulated_curthread = (struct thread *)(void *)&thread_marker;
+    char program[] = "simulated";
+    struct mux_initializer init = {.program = program};
+    assert(mux_init(&init) == 0);
+    struct fstack_thread_initializer worker = {.index = 0};
+    assert(mux_thread_init(&worker) == 0);
+    check_ctl();
+    check_wait();
+    puts("SIMULATED: EPOLLRDHUP ctl and kevent conversion checks passed");
+    return 0;
+}
+#else
 #include "socket_mux.h"
 #include "stack_exec_backend.h"
 #include <assert.h>
@@ -125,6 +268,28 @@ static int live(int argc, char **argv)
     assert(message.msg_flags == MSG_TRUNC);
     assert(message.msg_namelen == sizeof(addr) && small.canary == 0xa5);
     assert(mux_close(datagram) == 0);
+    /* Half-close: peer FIN is IN|RDHUP without HUP, local SHUT_WR is OUT
+     * only, and the reverse direction keeps working. */
+    ep = mux_epoll_create1(0);
+    assert(ep >= 0);
+    ev = (struct epoll_event){.events = EPOLLIN | EPOLLRDHUP, .data.u64 = 1};
+    assert(mux_epoll_ctl(ep, EPOLL_CTL_ADD, accepted, &ev) == 0);
+    assert(mux_shutdown(client, SHUT_WR) == 0);
+    while ((rc = mux_epoll_wait(ep, &ev, 1, 0)) == 0) {}
+    assert(rc == 1 && ev.data.u64 == 1 && ev.events == (EPOLLIN | EPOLLRDHUP));
+    assert(mux_recv(accepted, &peek, 1, MSG_DONTWAIT) == 0);
+    assert(mux_epoll_ctl(ep, EPOLL_CTL_DEL, accepted, NULL) == 0);
+    ev = (struct epoll_event){.events = EPOLLOUT, .data.u64 = 2};
+    assert(mux_epoll_ctl(ep, EPOLL_CTL_ADD, client, &ev) == 0);
+    while ((rc = mux_epoll_wait(ep, &ev, 1, 0)) == 0) {}
+    assert(rc == 1 && ev.data.u64 == 2 && ev.events == EPOLLOUT);
+    assert(mux_send(accepted, "Z", 1, MSG_DONTWAIT | MSG_NOSIGNAL) == 1);
+    while (mux_recv(client, &peek, 1, MSG_DONTWAIT) < 0) {
+        assert(errno == EAGAIN || errno == EWOULDBLOCK);
+        assert(mux_sync() == 0);
+    }
+    assert(peek == 'Z');
+    assert(mux_close(ep) == 0);
     assert(mux_close(accepted) == 0);
     assert(mux_close(client) == 0);
     assert(mux_close(listener) == 0);
@@ -221,6 +386,10 @@ int main(int argc, char **argv)
     ERROR(mux_epoll_create1(1), EINVAL);
     ERROR(mux_epoll_ctl(0, -1, 1, NULL), EINVAL);
     ERROR(mux_epoll_ctl(0, EPOLL_CTL_ADD, 1, NULL), EFAULT);
+    struct epoll_event interest = {.events = EPOLLIN | EPOLLRDHUP};
+    ERROR(mux_epoll_ctl(0, EPOLL_CTL_ADD, 1, &interest), ENODEV); /* accepted */
+    interest.events = EPOLLIN | EPOLLPRI;
+    ERROR(mux_epoll_ctl(0, EPOLL_CTL_ADD, 1, &interest), EOPNOTSUPP);
     ERROR(mux_epoll_wait(0, NULL, 0, 0), EINVAL);
     ERROR(mux_epoll_wait(0, NULL, 1, 0), EFAULT);
     struct epoll_event event = {.data.u64 = UINT64_MAX};
@@ -231,3 +400,4 @@ int main(int argc, char **argv)
     ERROR(mux_sync(), ENODEV);
     return 0;
 }
+#endif

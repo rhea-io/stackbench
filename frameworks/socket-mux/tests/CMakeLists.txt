@@ -53,6 +53,15 @@ if(BACKEND STREQUAL "fstack")
     cmake_policy(POP)
     add_test(NAME fstack_legacy_contract COMMAND fstack_legacy_contract)
     set_tests_properties(fstack_legacy_contract PROPERTIES TIMEOUT 30)
+    # SIMULATED readiness conversion: compiles the adapter source with native
+    # init/run/ctl/wait hooks replaced by doubles; never initializes EAL.
+    add_executable(fstack_events_simulated fstack_contract.c)
+    target_compile_definitions(fstack_events_simulated PRIVATE FSTACK_SIMULATED_EVENTS USE_FSTACK)
+    target_compile_options(fstack_events_simulated PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_include_directories(fstack_events_simulated PRIVATE ../src/include)
+    target_link_libraries(fstack_events_simulated PRIVATE PkgConfig::FSTACK Threads::Threads)
+    add_test(NAME fstack_simulated_event_conversion COMMAND fstack_events_simulated)
+    set_tests_properties(fstack_simulated_event_conversion PROPERTIES TIMEOUT 30)
 endif()
 
 if(BACKEND STREQUAL "demikernel")
