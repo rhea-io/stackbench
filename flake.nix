@@ -59,7 +59,7 @@
         spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux; };
         memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync libevent-mux; };
         knot = import ./benchmarks/knot { inherit pkgs libs evalsync socket-mux; };
-        haproxy = import ./benchmarks/haproxy { inherit pkgs; };
+        haproxy = import ./benchmarks/haproxy { inherit pkgs libs socket-mux; };
         clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux; };
 
       in
@@ -166,7 +166,7 @@
 
           benchmarks = {
             haproxy = {
-              inherit (haproxy) default linux source tests;
+              inherit (haproxy) default linux stock source tests;
               make = haproxy.makeHaproxy;
             };
             knot = {

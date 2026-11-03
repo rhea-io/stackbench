@@ -1,0 +1,385 @@
+--- a/include/haproxy/fd.h
++++ b/include/haproxy/fd.h
+@@ -38,13 +38,26 @@
+ extern struct poller cur_poller; /* the current poller */
+ extern int nbpollers;
+ extern struct poller pollers[MAX_POLLERS];   /* all registered pollers */
++#ifdef USE_SOCKET_MUX
++/* Each network owner (HAProxy thread) has its own descriptor tables, indexed
++ * directly by the descriptor values of its engine (see fd.c).
++ */
++extern THREAD_LOCAL struct fdtab *fdtab;
++extern THREAD_LOCAL struct fdinfo *fdinfo;
++extern THREAD_LOCAL int fd_tab_size;    /* entries reserved in this owner's tables */
++#else
+ extern struct fdtab *fdtab;             /* array of all the file descriptors */
+ extern struct fdinfo *fdinfo;           /* less-often used infos for file descriptors */
++#endif
+ extern int totalconn;                   /* total # of terminated sessions */
+ extern int actconn;                     /* # of active sessions */
+ 
+ extern volatile struct fdlist update_list[MAX_TGROUPS];
++#ifdef USE_SOCKET_MUX
++extern THREAD_LOCAL struct polled_mask *polled_mask;
++#else
+ extern struct polled_mask *polled_mask;
++#endif
+ 
+ extern THREAD_LOCAL int *fd_updt;  // FD updates list
+ extern THREAD_LOCAL int fd_nbupdt; // number of updates in the list
+@@ -128,6 +141,29 @@
+ int fd_update_events(int fd, uint evts);
+ void fd_reregister_all(int tgrp, ulong mask);
+ 
++/* Returns non-zero if <fd> may index the calling thread's descriptor tables.
++ * In socket-mux builds this is the owner's reserved range; any descriptor an
++ * engine returns outside of it is rejected explicitly by the callers.
++ */
++static inline int fd_owned(int fd)
++{
++#ifdef USE_SOCKET_MUX
++	return (uint)fd < (uint)fd_tab_size;
++#else
++	return fd >= 0 && fd < global.maxsock;
++#endif
++}
++
++#ifdef USE_SOCKET_MUX
++/* Returns non-zero on a network owner once its descriptor tables exist. The
++ * native controller thread never has any.
++ */
++static inline int fd_owner_thread(void)
++{
++	return fd_tab_size != 0;
++}
++#endif
++
+ /* Called from the poller to acknowledge we read an entry from the global
+  * update list, to remove our bit from the update_mask, and remove it from
+  * the list if we were the last one.
+@@ -523,7 +559,7 @@
+ 	 * addition to overwriting some unexpected memory areas.
+ 	 */
+ 	BUG_ON(fd < 0);
+-	BUG_ON(fd >= global.maxsock);
++	BUG_ON(!fd_owned(fd));
+ 	BUG_ON(fdtab[fd].owner != NULL);
+ 	BUG_ON(fdtab[fd].state != 0);
+ 	BUG_ON(tgid < 1 || tgid > MAX_TGROUPS);
+@@ -579,10 +615,19 @@
+ {
+ 	struct thread_ctx *ctx = &ha_thread_ctx[thr];
+ 
++#ifdef USE_SOCKET_MUX
++	/* doorbell only: a sleeping owner re-checks TH_FL_NOTIFIED before each
++	 * bounded network wait slice (see ev_mux.c), so no descriptor is used
++	 * to wake it. The full barrier orders the work published by the caller
++	 * before the flag. This is async-signal-safe.
++	 */
++	HA_ATOMIC_OR(&ctx->flags, TH_FL_NOTIFIED);
++#else
+ 	if ((_HA_ATOMIC_FETCH_OR(&ctx->flags, TH_FL_NOTIFIED) & (TH_FL_SLEEPING|TH_FL_NOTIFIED)) == TH_FL_SLEEPING) {
+ 		char c = 'c';
+ 		DISGUISE(write(poller_wr_pipe[thr], &c, 1));
+ 	}
++#endif
+ }
+ 
+ 
+--- a/src/fd.c
++++ b/src/fd.c
+@@ -81,6 +81,9 @@
+ #include <sys/types.h>
+ #include <sys/resource.h>
+ #include <sys/uio.h>
++#ifdef USE_SOCKET_MUX
++#include <sys/mman.h>
++#endif
+ 
+ #if defined(USE_POLL)
+ #include <poll.h>
+@@ -93,14 +96,27 @@
+ #include <haproxy/fd.h>
+ #include <haproxy/global.h>
+ #include <haproxy/log.h>
++#include <haproxy/net_mux.h>
+ #include <haproxy/port_range.h>
+ #include <haproxy/ticks.h>
+ #include <haproxy/tools.h>
+ 
+ 
++#ifdef USE_SOCKET_MUX
++/* Owner-local descriptor tables. An owner only ever indexes its own tables,
++ * with the descriptor values its engine returned, so equal values used by
++ * different owners never share state. The tables are address-space
++ * reservations whose pages are committed on first use (see fd_reserve()).
++ */
++THREAD_LOCAL struct fdtab *fdtab             = NULL;
++THREAD_LOCAL struct polled_mask *polled_mask = NULL;
++THREAD_LOCAL struct fdinfo *fdinfo           = NULL;
++THREAD_LOCAL int fd_tab_size                 = 0;
++#else
+ struct fdtab *fdtab             __read_mostly = NULL;  /* array of all the file descriptors */
+ struct polled_mask *polled_mask __read_mostly = NULL;  /* Array for the polled_mask of each fd */
+ struct fdinfo *fdinfo           __read_mostly = NULL;  /* less-often used infos for file descriptors */
++#endif
+ int totalconn;                  /* total # of terminated sessions */
+ int actconn;                    /* # of active sessions */
+ 
+@@ -309,7 +325,7 @@
+ 	fd_disown = fdtab[fd].state & FD_DISOWN;
+ 	if (fdtab[fd].state & FD_LINGER_RISK) {
+ 		/* this is generally set when connecting to servers */
+-		DISGUISE(setsockopt(fd, SOL_SOCKET, SO_LINGER,
++		DISGUISE(net_setsockopt(fd, SOL_SOCKET, SO_LINGER,
+ 			   (struct linger *) &nolinger, sizeof(struct linger)));
+ 	}
+ 
+@@ -333,8 +349,13 @@
+ 	while (_HA_ATOMIC_LOAD(&fdtab[fd].refc_tgid) != 0) // refc==0 ?
+ 		__ha_cpu_relax();
+ 
++#ifndef USE_SOCKET_MUX
+ 	/* we don't want this FD anymore in the global list */
+ 	fd_rm_from_fd_list(&update_list[tgrp - 1], fd);
++#else
++	/* owner descriptors never enter a shared update list */
++	(void)tgrp;
++#endif
+ 
+ 	/* no more updates on this FD are relevant anymore */
+ 	HA_ATOMIC_STORE(&fdtab[fd].update_mask, 0);
+@@ -357,7 +378,7 @@
+ 	 */
+ 	if (!fd_disown) {
+ 		fdtab[fd].generation++;
+-		close(fd);
++		net_close(fd);
+ 	}
+ 	_HA_ATOMIC_DEC(&ha_used_fds);
+ }
+@@ -374,7 +395,7 @@
+ 	/* This must never happen and would definitely indicate a bug, in
+ 	 * addition to overwriting some unexpected memory areas.
+ 	 */
+-	BUG_ON(fd < 0 || fd >= global.maxsock);
++	BUG_ON(!fd_owned(fd));
+ 
+ 	/* NOTE: The master when going into reexec mode re-closes all FDs after
+ 	 * they were already dispatched. But we know we didn't start the polling
+@@ -396,6 +417,12 @@
+ 	if (unlikely(fd_tgid(fd) != ti->tgid)) {
+ 		int must_isolate = !thread_isolated() && !(global.mode & MODE_STOPPING);
+ 
++#ifdef USE_SOCKET_MUX
++		/* only the owner may close its descriptors, and its table only
++		 * holds its own: this entry was never inserted by this owner.
++		 */
++		BUG_ON(1, "closing a descriptor this network owner does not hold");
++#endif
+ 		if (must_isolate)
+ 			thread_isolate();
+ 
+@@ -477,6 +504,10 @@
+ {
+ 	struct thread_info *new_ti = &ha_thread_info[new_tid];
+ 
++#ifdef USE_SOCKET_MUX
++	/* engine descriptors never leave their owner */
++	BUG_ON(1, "descriptor migration between network owners");
++#endif
+ 	/* we must be alone to work on this idle FD. If not, it means that its
+ 	 * poller is currently waking up and is about to use it, likely to
+ 	 * close it on shut/error, but maybe also to process any unexpectedly
+@@ -515,6 +546,11 @@
+ 	int changing_tgid = 0;
+ 	int old_ltid, old_tgid;
+ 
++#ifdef USE_SOCKET_MUX
++	/* engine descriptors never leave their owner: no takeover */
++	return -1;
++#endif
++
+ 	/* protect ourself against a delete then an insert for the same fd,
+ 	 * if it happens, then the owner will no longer be the expected
+ 	 * connection.
+@@ -599,6 +635,10 @@
+ 		unsigned long update_mask = fdtab[fd].update_mask;
+ 		int thr;
+ 
++#ifdef USE_SOCKET_MUX
++		/* an owner's table only holds its own descriptors */
++		BUG_ON(1, "polling update for another network owner");
++#endif
+ 		while (!_HA_ATOMIC_CAS(&fdtab[fd].update_mask, &update_mask,
+ 		                       _HA_ATOMIC_LOAD(&ha_tgroup_info[tgrp - 1].threads_enabled)))
+ 			__ha_cpu_relax();
+@@ -623,6 +663,11 @@
+ 		fd_updt[fd_nbupdt++] = fd;
+ 	} else {
+ 		unsigned long update_mask = fdtab[fd].update_mask;
++
++#ifdef USE_SOCKET_MUX
++		/* one thread per group: no descriptor is shared by threads */
++		BUG_ON(1, "descriptor shared by several threads of a network owner");
++#endif
+ 		do {
+ 			if (update_mask == fdtab[fd].thread_mask) // FIXME: this works only on thread-groups 1
+ 				return;
+@@ -942,6 +987,27 @@
+ 	 * up.
+ 	 */
+ 
++#ifdef USE_SOCKET_MUX
++	{
++		/* <fd> is a native descriptor (stdout/stderr for traces): the
++		 * descriptor tables only hold network-owner descriptors and are
++		 * never indexed with it. Log targets on native descriptors are
++		 * rejected at configuration time.
++		 */
++		static int frag_line_lock;
++
++		while (HA_ATOMIC_XCHG(&frag_line_lock, 1)) {
++			if (++attempts >= 200) {
++				sent = -1;
++				errno = EAGAIN;
++				goto leave;
++			}
++			ha_thread_relax();
++		}
++		sent = writev(fd, iovec, vec);
++		HA_ATOMIC_STORE(&frag_line_lock, 0);
++	}
++#else
+ 	while (HA_ATOMIC_BTS(&fdtab[fd].state, FD_EXCL_SYSCALL_BIT)) {
+ 		if (++attempts >= 200) {
+ 			/* so that the caller knows the message couldn't be delivered */
+@@ -959,6 +1025,7 @@
+ 	}
+ 	sent = writev(fd, iovec, vec);
+ 	HA_ATOMIC_BTR(&fdtab[fd].state, FD_EXCL_SYSCALL_BIT);
++#endif
+ 
+  leave:
+ 	/* sent > 0 if the message was delivered */
+@@ -1109,14 +1176,74 @@
+ 	fd_cant_recv(fd);
+ }
+ 
++#ifdef USE_SOCKET_MUX
++/* Reserves address space for <nmemb> entries of <size> bytes. Anonymous pages
++ * are only committed when first touched, so memory follows the descriptor
++ * values an engine actually hands out, not the size of its range. Returns
++ * NULL on failure.
++ */
++static void *fd_reserve(size_t nmemb, size_t size)
++{
++	void *area;
++
++	if (!nmemb || nmemb > SIZE_MAX / size)
++		return NULL;
++	area = mmap(NULL, nmemb * size, PROT_READ | PROT_WRITE,
++	            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++	return area == MAP_FAILED ? NULL : area;
++}
++
++static void fd_unreserve(void *area, size_t nmemb, size_t size)
++{
++	if (area)
++		munmap(area, nmemb * size);
++}
++
++static void free_owner_tables(void)
++{
++	fd_unreserve(fdtab, fd_tab_size, sizeof(*fdtab));
++	fd_unreserve(polled_mask, fd_tab_size, sizeof(*polled_mask));
++	fd_unreserve(fdinfo, fd_tab_size, sizeof(*fdinfo));
++	fd_unreserve(fd_updt, fd_tab_size, sizeof(*fd_updt));
++	fdtab = NULL;
++	polled_mask = NULL;
++	fdinfo = NULL;
++	fd_updt = NULL;
++	fd_tab_size = 0;
++}
++#endif
++
+ /* allocate the per-thread fd_updt thus needs to be called early after
+  * thread creation.
+  */
+ static int alloc_pollers_per_thread()
+ {
++#ifdef USE_SOCKET_MUX
++	/* The owner's tables are indexed directly by its engine's descriptor
++	 * values, so they cover the backend's whole descriptor range.
++	 */
++	int limit = net_fd_limit();
++
++	if (limit <= 0) {
++		ha_alert("thread %u: the socket-mux backend reports no descriptor range.\n", tid);
++		return 0;
++	}
++	fd_tab_size = limit;
++	fdtab = fd_reserve(limit, sizeof(*fdtab));
++	polled_mask = fd_reserve(limit, sizeof(*polled_mask));
++	fdinfo = fd_reserve(limit, sizeof(*fdinfo));
++	fd_updt = fd_reserve(limit, sizeof(*fd_updt));
++	if (!fdtab || !polled_mask || !fdinfo || !fd_updt) {
++		ha_alert("thread %u: cannot reserve descriptor tables for %d entries.\n", tid, limit);
++		free_owner_tables();
++		return 0;
++	}
++	return 1;
++#else
+ 	fd_updt = calloc(global.maxsock, sizeof(*fd_updt));
+ 	vma_set_name_id(fd_updt, global.maxsock * sizeof(*fd_updt), "fd", "fd_updt", tid + 1);
+ 	return fd_updt != NULL;
++#endif
+ }
+ 
+ /* Initialize the pollers per thread.*/
+@@ -1124,6 +1251,10 @@
+ {
+ 	int mypipe[2];
+ 
++#ifdef USE_SOCKET_MUX
++	/* no wake pipe: wake_thread() only rings the TH_FL_NOTIFIED doorbell */
++	return 1;
++#endif
+ 	if (pipe(mypipe) < 0)
+ 		return 0;
+ 
+@@ -1154,7 +1285,11 @@
+ static void free_pollers_per_thread()
+ {
+ 	fd_nbupdt = 0;
++#ifdef USE_SOCKET_MUX
++	free_owner_tables();
++#else
+ 	ha_free(&fd_updt);
++#endif
+ }
+ 
+ /*
+@@ -1166,6 +1301,12 @@
+ 	int p;
+ 	struct poller *bp;
+ 
++#ifdef USE_SOCKET_MUX
++	/* the descriptor tables are allocated by each owner, see
++	 * alloc_pollers_per_thread().
++	 */
++	goto select_poller;
++#endif
+ 	if ((fdtab_addr = calloc(1, global.maxsock * sizeof(*fdtab) + 64)) == NULL) {
+ 		ha_alert("Not enough memory to allocate %d entries for fdtab!\n", global.maxsock);
+ 		goto fail_tab;
+@@ -1195,6 +1336,9 @@
+ 		fdtab[p].update.next = -3;
+ 	}
+ 
++#ifdef USE_SOCKET_MUX
++ select_poller:
++#endif
+ 	do {
+ 		bp = NULL;
+ 		for (p = 0; p < nbpollers; p++)
