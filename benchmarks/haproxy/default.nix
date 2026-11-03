@@ -88,9 +88,15 @@ let
 
   # The F-Stack network-owner limit, as reported by the validator.
   fstackOwnerRule = "'nbthread' above 1 (the number of network owners this backend runs)";
-  # The owner identity check and the reset downgrade notice of Seastar owners.
+  # The owner identity check and the shard count rule of Seastar owners, as
+  # reported.
   seastarOwnerRule = "[socket-mux:owner-identity]";
-  seastarResetNotice = "[socket-mux:fin-for-reset]";
+  seastarShardRule = "a number of Seastar shards ('--smp', every CPU by default) other than 'nbthread'";
+  # Known deviations of a backend from Linux socket behaviour, each printed at
+  # startup as [socket-mux:<id>] and listed in share/haproxy/build.json.
+  # fin-for-reset: abortive closes (SO_LINGER {1,0}) end with an orderly FIN,
+  # the engine having no operation sending a reset.
+  knownDeviations = backend: lib.optional (builtins.elem backend [ "vpp" "seastar" ]) "fin-for-reset";
 
   # HAProxy's Makefile compiles everything with the socket-mux flags; the
   # final link (link/CMakeLists.txt) takes the backend libraries and link
@@ -123,6 +129,7 @@ let
         release_sha256 = builtins.convertHash { hash = source.outputHash; toHashFormat = "base16"; };
         backendLibs = if backend == "linux" then null else toString mux.backendLibs;
         custom_dpdk = toString custom_dpdk;
+        known_deviations = knownDeviations backend;
       };
     in
     stdenv.mkDerivation {
@@ -165,7 +172,10 @@ let
       '';
       NIX_ENFORCE_NO_NATIVE = 0;
 
-      postInstall = licensePostInstall + lib.optionalString (backend == "fstack") ''
+      postInstall = licensePostInstall + lib.concatMapStrings (deviation: ''
+        # known deviation, reported at startup
+        grep -qaF ${lib.escapeShellArg "[socket-mux:${deviation}]"} "$out/bin/haproxy"
+      '') (knownDeviations backend) + lib.optionalString (backend == "fstack") ''
         # the F-Stack build runs exactly one network owner
         grep -qaF ${lib.escapeShellArg fstackOwnerRule} "$out/bin/haproxy"
       '' + lib.optionalString (backend == "seastar") ''
@@ -173,14 +183,15 @@ let
         # executor's libc wrappers linked (static inspection, nothing runs)
         python3 -I ${./tests/check_allocator.py} "$out/bin/haproxy" src/*.o --private-seastar ${mux.backendLibs}
         # owners check that each one is the worker of its own shard, and
-        # the reset downgrade is reported at startup
+        # the configuration that there is one owner per shard
         grep -qaF ${lib.escapeShellArg seastarOwnerRule} "$out/bin/haproxy"
-        grep -qaF ${lib.escapeShellArg seastarResetNotice} "$out/bin/haproxy"
+        grep -qaF ${lib.escapeShellArg seastarShardRule} "$out/bin/haproxy"
       '';
 
       passthru = {
         inherit backend source custom_dpdk;
         inherit (mux) backendLibs;
+        knownDeviations = knownDeviations backend;
         stackbenchBackend = backend;
       };
       meta = meta // { description = "HAProxy running as socket-mux network owners (${backend} backend)"; };
@@ -198,11 +209,12 @@ let
   linux = variants.linux;
 
   # TEST BUILD: the Linux variant with the F-Stack network-owner limit, so
-  # that the rule runs where F-Stack cannot (contracts "owners").
+  # that the rule runs where F-Stack cannot (contracts "owners"). It reports
+  # how the controller entry and the executor returned.
   ownerLimitProbe = makeSocketMuxHaproxy {
     backend = "linux";
     compiler = "gcc";
-    define = "-DSOCKET_MUX_MAX_OWNERS=1";
+    define = "-DSOCKET_MUX_MAX_OWNERS=1 -DNET_MUX_TEST_REPORT_EXIT";
     pname = "haproxy-socket-mux-linux-owner-limit-probe";
   };
 
@@ -228,11 +240,13 @@ let
 
   # SIMULATION ONLY: the same patched HAProxy linked against a hermetic
   # socket-mux double instead of an engine, with ownership assertions
-  # (DEBUG_STRICT=2) enabled. Used by the contract tests only. Two TEST
-  # OVERRIDES exist for this build alone: the owners' descriptor range is the
-  # double's handle range (tables indexed from a non-zero base, as on VPP),
-  # and the implicit HTTP/2 upgrade stays enabled, being the only path to
-  # sock_drain().
+  # (DEBUG_STRICT=2) enabled. Used by the contract tests only. TEST OVERRIDES
+  # exist for this build alone: the owners' descriptor range is the double's
+  # handle range (tables indexed from a non-zero base, as on VPP), the
+  # implicit HTTP/2 upgrade stays enabled, being the only path to
+  # sock_drain(), the shard count rule of Seastar builds runs against the
+  # double's simulated shards, the fin-for-reset notice of VPP and Seastar
+  # builds is printed, and the controller entry's return is reported.
   wrappedLibcCalls = [
     "close" "shutdown" "bind" "connect" "listen" "accept" "accept4" "recv" "recvfrom" "recvmsg"
     "send" "sendto" "sendmsg" "setsockopt" "getsockopt" "getsockname" "getpeername" "read" "write"
@@ -252,7 +266,7 @@ let
     makeFlags = socketMuxMakeFlags;
     preBuild = ''
       makeFlagsArray+=(
-        "DEFINE=${socketMuxDefine "linux"} -DNET_MUX_TEST_FD_RANGE=haptest_fd_range -DSOCKET_MUX_TEST_KEEP_H2_UPGRADE"
+        "DEFINE=${socketMuxDefine "linux"} -DNET_MUX_TEST_FD_RANGE=haptest_fd_range -DSOCKET_MUX_TEST_KEEP_H2_UPGRADE -DNET_MUX_TEST_SHARDS -DSOCKET_MUX_TEST_FIN_FOR_RESET -DNET_MUX_TEST_REPORT_EXIT"
         "DEBUG=-DDEBUG_STRICT=2"
         "EXTRA_OBJS=${socketMuxObjs} src/owner_double.o"
         "ADDLIB=${lib.concatMapStringsSep " " (call: "-Wl,--wrap=${call}") wrappedLibcCalls} -levalsync -lpthread"
@@ -293,6 +307,9 @@ let
     # Seastar as Knot builds it: clang and Seastar's private allocator
     assert (makeHaproxy { backend = "seastar"; compiler = "clang"; }).drvPath == variants.seastar.drvPath;
     assert builtins.elem "-DSeastar_PRIVATE_ALLOCATOR=ON" variants.seastar.backendLibs.cmakeFlags;
+    # resets downgraded to FINs on VPP and Seastar only
+    assert lib.all (backend: variants.${backend}.knownDeviations
+      == (if backend == "vpp" || backend == "seastar" then [ "fin-for-reset" ] else [ ])) implementedBackends;
     assert lib.all (backend: backendStatus backend == "unsupported" && !(evaluates backend)) (unsupportedBackends ++ [ "unknown" "lyco" "epoll_uring" ]);
     lib.concatMapStringsSep "\n" (backend: "${backend}: ${backendStatus backend}, evaluates=${lib.boolToString (evaluates backend)}")
       (implementedBackends ++ unsupportedBackends ++ [ "unknown" ]);

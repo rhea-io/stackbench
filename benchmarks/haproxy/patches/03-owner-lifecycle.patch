@@ -27,7 +27,21 @@
  #include <haproxy/ssl_sock.h>
  #include <haproxy/stats-file.h>
  #include <haproxy/stats-t.h>
-@@ -174,7 +180,12 @@
+@@ -131,6 +137,13 @@
+ #include <haproxy/vars.h>
+ #include <haproxy/version.h>
+ 
++#ifdef USE_SOCKET_MUX
++/* main() leaves on fatal startup errors through exit(): until the network
++ * owners start, the native controller returns from its entry instead, so
++ * that the engine's executor still cleans up after it (net_mux_exit()).
++ */
++#define exit(status) net_mux_exit(status)
++#endif
+ 
+ /* array of init calls for older platforms */
+ DECLARE_INIT_STAGES;
+@@ -174,7 +187,12 @@
  		 }
  	},
  	.tune = {
@@ -40,7 +54,7 @@
  		.bufsize = (BUFSIZE + 2*sizeof(void *) - 1) & -(2*sizeof(void *)),
  		.bufsize_small = BUFSIZE_SMALL,
  		.maxrewrite = MAXREWRITE,
-@@ -1421,7 +1432,9 @@
+@@ -1421,7 +1439,9 @@
  	/* pre-fill in the global tuning options before we let the cmdline
  	 * change them.
  	 */
@@ -50,7 +64,7 @@
  #if defined(USE_POLL)
  	global.tune.options |= GTUNE_USE_POLL;
  #endif
-@@ -1440,7 +1453,8 @@
+@@ -1440,7 +1460,8 @@
  #if defined(USE_GETADDRINFO)
  	global.tune.options |= GTUNE_USE_GAI;
  #endif
@@ -60,7 +74,7 @@
  	global.tune.options |= GTUNE_IDLE_POOL_SHARED;
  #endif
  	global.tune.options |= GTUNE_STRICT_LIMITS;
-@@ -2049,6 +2063,9 @@
+@@ -2049,6 +2070,9 @@
  	struct pre_check_fct *prcf;
  	const char *cc, *cflags, *opts;
  
@@ -70,7 +84,7 @@
  	/* destroy unreferenced defaults proxies  */
  	proxy_destroy_all_unref_defaults();
  
-@@ -2086,11 +2103,25 @@
+@@ -2086,11 +2110,25 @@
  	cpu_refine_cpusets();
  #endif
  
@@ -96,7 +110,7 @@
  	if (*initial_cwd && chdir(initial_cwd) == -1) {
  		ha_alert("Impossible to get back to initial directory '%s' : %s\n", initial_cwd, strerror(errno));
  		exit(1);
-@@ -2408,6 +2439,13 @@
+@@ -2408,6 +2446,13 @@
  	signal_register_fct(SIGUSR1, sig_soft_stop, SIGUSR1);
  	signal_register_fct(SIGHUP, sig_dump_state, SIGHUP);
  	signal_register_fct(SIGUSR2, NULL, 0);
@@ -110,7 +124,7 @@
  
  	/* Always catch SIGPIPE even on platforms which define MSG_NOSIGNAL.
  	 * Some recent FreeBSD setups report broken pipes, and MSG_NOSIGNAL
-@@ -2690,6 +2728,12 @@
+@@ -2690,6 +2735,12 @@
  	 */
  	protocol_unbind_all();
  
@@ -123,7 +137,7 @@
  	for (cur_fd = 0; cur_fd < global.maxsock; cur_fd++) {
  		if (!fdtab || !fdtab[cur_fd].owner)
  			continue;
-@@ -2846,6 +2890,9 @@
+@@ -2846,6 +2897,9 @@
  void run_poll_loop()
  {
  	int next, wake;
@@ -133,7 +147,7 @@
  
  	_HA_ATOMIC_OR(&th_ctx->flags, TH_FL_IN_LOOP);
  
-@@ -2890,6 +2937,16 @@
+@@ -2890,6 +2944,16 @@
  			int i;
  
  			if (stopping) {
@@ -150,7 +164,7 @@
  				/* stop muxes/quic-conns before acknowledging stopping */
  				if (!(tg_ctx->stopping_threads & ti->ltid_bit)) {
  					task_wakeup(mux_stopping_data[tid].task, TASK_WOKEN_OTHER);
-@@ -3096,6 +3153,307 @@
+@@ -3096,6 +3160,315 @@
  	return NULL;
  }
  
@@ -230,6 +244,13 @@
 +		ha_alert("[%s.main()] network owner %u must be the only worker of shard %u but runs on shard %d: "
 +		         "its thread-local state would not be its own [socket-mux:owner-identity].\n",
 +		         progname, index, index, shard);
++		/* Reported as every startup failure is, and as Knot reports
++		 * them: this owner never reports ready, so the controller
++		 * gives up the start and exits non-zero before it ever
++		 * contacts the benchmark coordinator. Neither readiness nor
++		 * an evalsync abort is sent: the coordinator sees a client
++		 * which never became ready.
++		 */
 +		goto out;
 +	}
 +
@@ -393,6 +414,7 @@
 +	ret = net_mux_start_owners(global.nbthread, socket_mux_run_owner);
 +
 +	if (ret < 0) {
++		/* never reported to the coordinator, see socket_mux_run_owner() */
 +		_HA_ATOMIC_STORE(&socket_mux_owners_abort, 1);
 +		net_mux_join_owners();
 +		ha_alert("[%s.main()] failed to start the network owners (%s).\n",
@@ -458,7 +480,7 @@
  /* set uid/gid depending on global settings */
  static void set_identity(const char *program_name)
  {
-@@ -3136,6 +3494,27 @@
+@@ -3136,6 +3509,27 @@
  #endif
  }
  
@@ -486,7 +508,7 @@
  int main(int argc, char **argv)
  {
  	int devnullfd = -1;
-@@ -3255,6 +3634,14 @@
+@@ -3255,6 +3649,14 @@
  	 */
  	set_verbosity();
  
@@ -501,7 +523,7 @@
  	/* Add entries for master and worker in proc_list, create sockpair,
  	 * that will be copied to both processes after master-worker fork to
  	 * enable the master CLI at worker side (worker can send messages to master),
-@@ -3343,7 +3730,12 @@
+@@ -3343,7 +3745,12 @@
  	if (!master && old_unixsocket)
  		get_listeners_fd();
  
@@ -514,7 +536,7 @@
  
  	/* worker context: now listeners fds were transferred from the previous
  	 * worker, all listeners fd are bound. So we can close ipc_fd[0]s of all
-@@ -3379,9 +3771,15 @@
+@@ -3379,9 +3786,15 @@
  	 */
  	sock_drop_unused_old_sockets();
  
@@ -530,7 +552,7 @@
  
  	/* Apply verbosity modes, check the process current nofile limit,
  	 * update the ready date and close the pidfile.
-@@ -3595,6 +3993,13 @@
+@@ -3595,6 +4008,13 @@
  	}
  
  
@@ -544,6 +566,21 @@
  	/* start threads 2 and above */
  	setup_extra_threads(&run_thread_poll_loop);
  
+--- a/src/limits.c
++++ b/src/limits.c
+@@ -10,6 +10,12 @@
+ #include <haproxy/log.h>
+ #include <haproxy/proxy.h>
+ 
++#ifdef USE_SOCKET_MUX
++#include <haproxy/net_mux.h>
++
++/* fatal startup errors, as in haproxy.c: see net_mux_exit() */
++#define exit(status) net_mux_exit(status)
++#endif
+ 
+ unsigned int rlim_fd_cur_at_boot = 0;
+ unsigned int rlim_fd_max_at_boot = 0;
 --- a/src/signal.c
 +++ b/src/signal.c
 @@ -38,6 +38,23 @@

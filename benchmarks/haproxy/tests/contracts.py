@@ -3,7 +3,10 @@
 
     contracts.py ownership <haproxy linked with tests/owner_double.c> [case...]
         AC-6 cases (all, or the named ones) against the real patched
-        HAProxy on the hermetic socket-mux test double. SIMULATION: the
+        HAProxy on the hermetic socket-mux test double, with lifecycle cases
+        the real executors cannot show here: owners started at once as on
+        Seastar, Seastar's shard count, exit() returning from the controller
+        entry, the fin-for-reset notice in quiet mode. SIMULATION: the
         double is not a network engine and these results are not evidence
         for any real backend.
     contracts.py smoke <haproxy socket-mux linux variant>
@@ -17,7 +20,9 @@
     contracts.py owners <haproxy with SOCKET_MUX_MAX_OWNERS=1> <rule text>
         AC-5: the F-Stack network-owner limit. TEST BUILD: the Linux variant
         compiled with F-Stack's limit, since F-Stack cannot run here; the
-        fstack variant's build checks that it carries the same rule.
+        fstack variant's build checks that it carries the same rule. The
+        build reports that the rejection returns from the controller entry
+        to the executor, which runs F-Stack's global fini there.
     contracts.py reservation <haproxy with NET_MUX_TEST_FD_LIMIT=INT_MAX>
         TEST BUILD: the Linux variant whose owners reserve their descriptor
         tables for INT_MAX values, as gVisor's do; real loopback traffic.
@@ -331,10 +336,12 @@ class OwnershipSuite:
         self.binary = binary
         self.dir = workdir
 
-    def run(self, name, config, env=None):
+    def run(self, name, config, env=None, args=()):
         # the owners' descriptor tables cover the double's handle range only
-        # (TEST OVERRIDE of net_fd_range())
-        return HAProxy(self.binary, self.dir, name, config, env, nofile=1024).start()
+        # (TEST OVERRIDE of net_fd_range()); the simulated executor has one
+        # shard per owner unless a case says otherwise
+        env = dict({"HAPTEST_SHARDS": "2"}, **(env or {}))
+        return HAProxy(self.binary, self.dir, name, config, env, args, nofile=1024).start()
 
     def finish(self, hap, code=None):
         """Soft-stops (unless already exited), then requires a clean exit
@@ -784,6 +791,170 @@ class OwnershipSuite:
         finally:
             hap.kill()
 
+    def case_concurrent_start_ordered_init(self):
+        echo = Upstream("echo")
+        p0, p1 = free_port(), free_port()
+        # Both owners start at once, as Seastar starts every shard's worker;
+        # owner 0 holds the init turn for 300 ms when its init starts.
+        hap = self.run("concurrent-start", owners_config(
+            {"f0": (0, p0, "be", ""), "f1": (1, p1, "be", "")}, {"be": (echo.port, "")}),
+            env={"HAPTEST_CONCURRENT_START": "1", "HAPTEST_OWNER0_INIT_DELAY_MS": "300"})
+        try:
+            hap.wait_owners(2)
+            trace = hap.trace()
+            check("start-concurrent owners=2" in trace, "the owners were not started at once")
+            started1 = trace.index("owner-start owner=1")
+            ready0 = trace.index("ready owner=0 listeners=1")
+            init1 = next(i for i, l in enumerate(trace) if l.startswith("init-start owner=1 "))
+            yields = int(trace[init1].rsplit("=", 1)[1])
+            check(started1 < ready0, "owner 1 only started once owner 0 was ready: %s" % trace)
+            check(ready0 < init1, "owner 1 initialized before owner 0 was ready, without waiting for its turn: %s"
+                  % trace)
+            check(yields > 0, "owner 1 never yielded while waiting for its turn: %s" % trace)
+            a, b = connect(p0), connect(p1)
+            for s, m in ((a, b"concurrent-owner0"), (b, b"concurrent-owner1")):
+                s.sendall(m)
+                check(recv_exact(s, len(m)) == m, "echo mismatch after a concurrent start")
+            a.close()
+            b.close()
+            self.finish(hap)
+            return ("owners started at once (as Seastar's executor does); owner 1 yielded %d times, then "
+                    "initialized once owner 0 was ready; both served" % yields)
+        finally:
+            hap.kill()
+
+    def case_concurrent_start_abort(self):
+        upstream = free_port()
+        p1 = free_port()
+        with socket.socket() as blocker:
+            blocker.bind(("127.0.0.1", 0))
+            blocker.listen()
+            busy = blocker.getsockname()[1]
+            # owner 0 fails its bind after 300 ms while owner 1 waits for
+            # its turn
+            hap = self.run("concurrent-abort", owners_config(
+                {"f0": (0, busy, "be", ""), "f1": (1, p1, "be", "")}, {"be": (upstream, "")}),
+                env={"HAPTEST_CONCURRENT_START": "1", "HAPTEST_OWNER0_INIT_DELAY_MS": "300"})
+            try:
+                start = time.monotonic()
+                code = hap.wait_exit()
+                elapsed = time.monotonic() - start
+            finally:
+                hap.kill()
+        out, trace = hap.output(), hap.trace()
+        check("VIOLATION" not in out, "double reported a violation:\n" + out)
+        check(code not in (0, None), "exit status %s:\n%s" % (code, out))
+        check("start-concurrent owners=2" in trace, "the owners were not started at once")
+        check("thread 0: some protocols failed to start their listeners" in out,
+              "owner 0 did not fail its bind:\n" + out)
+        check("failed to start the network owners" in out, "the controller did not give up the start:\n" + out)
+        check(not any(l.startswith("ready owner=") for l in trace), "an owner reported ready: %s" % trace)
+        never = [l for l in trace if l.startswith("init-never owner=1 ")]
+        check(never and int(never[0].rsplit("=", 1)[1]) > 0,
+              "owner 1 did not wait for its turn until the abort: %s" % trace)
+        check(not any(re.match(r"(fd-range|epoll|socket|listen) owner=1 ", l) for l in trace),
+              "owner 1 initialized or bound: %s" % trace)
+        check("owner-exit owner=0" in trace and "owner-exit owner=1" in trace, "an owner did not return")
+        check("verdict ok" in trace, "no final verdict from the double:\n" + out)
+        return ("owner 0 failed its bind while owner 1 waited for its turn (%s): both returned, never "
+                "ready, exit %d after %.2fs" % (never[0].split(" ", 2)[2], code, elapsed))
+
+    def case_seastar_shard_count(self):
+        echo = Upstream("echo")
+        port = free_port()
+        one = owners_config({"f0": (0, port, "be", "")}, {"be": (echo.port, "")}).replace(
+            "nbthread 2", "nbthread 1")
+        two = owners_config({"f0": (0, port, "be", ""), "f1": (1, free_port(), "be", "")},
+                            {"be": (echo.port, "")})
+        rejected = []
+        for owners, shards in ((1, 2), (1, 4), (2, 3), (2, 1)):
+            hap = self.run("shards-%d-%d" % (owners, shards), one if owners == 1 else two,
+                           env={"HAPTEST_SHARDS": str(shards)})
+            try:
+                code = hap.wait_exit()
+            finally:
+                hap.kill()
+            out, trace = hap.output(), hap.trace()
+            line = next((l for l in out.splitlines() if "[socket-mux:seastar-shards]" in l), "")
+            check(code == 1 and line, "%d owner(s) on %d shards: exit %s:\n%s" % (owners, shards, code, out))
+            check(not any(l.startswith("owner-start") for l in trace), "an owner started: %s" % trace)
+            check("VIOLATION" not in out and "verdict ok" in trace, "the double's verdict failed:\n" + out)
+            check("the controller entry returned 1" in out, "the controller entry did not return:\n" + out)
+            rejected.append("%d/%d" % (owners, shards))
+        hap = self.run("shards-1-1", one, env={"HAPTEST_SHARDS": "1"})
+        try:
+            hap.wait_owners(1)
+            trace = hap.trace()
+            check("spawn shard=1 shards=1 ret=-22" in trace and "probe-ready shard=0" in trace,
+                  "the shards were not probed: %s" % trace)
+            with connect(port) as s:
+                s.sendall(b"one-shard")
+                check(recv_exact(s, 9) == b"one-shard", "echo mismatch on one shard")
+            self.finish(hap)
+        finally:
+            hap.kill()
+        return ("SIMULATED Seastar shards: owners/shards %s rejected before any owner started (%s); 1/1 "
+                "served (2/2 in every other case)" % (", ".join(rejected), line.split(": ", 1)[-1][:90]))
+
+    def case_rejection_returns_from_controller_entry(self):
+        port, uport = free_port(), free_port()
+        good = owners_config({"f0": (0, port, "be", ""), "f1": (1, free_port(), "be", "")}, {"be": (uport, "")})
+        runs = [
+            ("[socket-mux:threads]", good.replace("nbthread 2", "nbthread 2\n    thread-groups 1"), (), 1),
+            ("[socket-mux:stats-socket]", good.replace("global\n", "global\n    stats socket %s/s.sock\n" % self.dir),
+             (), 1),
+            ("[socket-mux:daemon]", good, ("-D",), 1),
+            ("unknown keyword", good.replace("global\n", "global\n    frobnicate\n"), (), 1),
+            ("Configuration file is valid", good, ("-c", "-V"), 0),
+        ]
+        for what, cfg, args, status in runs:
+            hap = self.run("entry-return", cfg, args=args)
+            try:
+                code = hap.wait_exit()
+            finally:
+                hap.kill()
+            out, trace = hap.output(), hap.trace()
+            check(code == status and what in out, "%s: exit %s:\n%s" % (what, code, out))
+            check("the controller entry returned %d from exit(%d), then the socket-mux executor returned %d" % (
+                status, status, status) in out and "the controller entry returned %d\n" % status in out,
+                  "%s: exit() did not return from the controller entry:\n%s" % (what, out))
+            check(not any(l.startswith("owner-start") for l in trace), "%s: an owner started" % what)
+            check("VIOLATION" not in out and "verdict ok" in trace, "the double's verdict failed:\n" + out)
+        return ("exit() of a validator rejection, a mode rejection, a parse error and '-c' returned from "
+                "the controller entry to the (simulated) executor")
+
+    def case_fin_for_reset_notice_in_quiet_mode(self):
+        echo = Upstream("echo")
+        port = free_port()
+        # without a server timeout: a warning which quiet mode hides
+        cfg = owners_config({"f0": (0, port, "be", ""), "f1": (1, free_port(), "be", "")},
+                            {"be": (echo.port, "")}).replace("    timeout server 10s\n", "")
+        tag = "[socket-mux:fin-for-reset]"
+        for name, text, args in (("default", cfg, ()), ("-q", cfg, ("-q",)),
+                                 ("'quiet'", cfg.replace("global\n", "global\n    quiet\n"), ())):
+            hap = self.run("notice", text, args=("-c",) + args)
+            try:
+                code = hap.wait_exit()
+            finally:
+                hap.kill()
+            out = hap.output()
+            check(code == 0 and out.count(tag) == 1, "%s: exit %s, not one %s:\n%s" % (name, code, tag, out))
+            check((name == "default") == ("missing timeouts" in out),
+                  "%s: quiet mode %s:\n%s" % (name, "in force" if name == "default" else "not in force", out))
+        # quiet mode then sends stdout and stderr to /dev/null: the double's
+        # verdict is only in its trace
+        hap = self.run("notice-start", cfg.replace("global\n", "global\n    quiet\n"))
+        try:
+            hap.wait_owners(2)
+            code = hap.stop()
+        finally:
+            hap.kill()
+        out = hap.output()
+        check(code == 0 and "verdict ok" in hap.trace(), "quiet start: exit %s:\n%s" % (code, out))
+        line = next((l for l in out.splitlines() if tag in l), "")
+        check(line.startswith("[NOTICE]"), "quiet start: no notice in:\n%s" % out)
+        return "printed without, with '-q' and with 'quiet' (check and start): %s" % line.split(" : ", 1)[-1][:80]
+
     def case_stale_event_after_reuse(self):
         echo = Upstream("echo")
         p0, p1 = free_port(), free_port()
@@ -1174,6 +1345,9 @@ backend be
         return subprocess.run([binary, "-c", "-f", path], capture_output=True, text=True, timeout=WAIT)
 
     tag = "[socket-mux:owners]"
+    # TEST BUILD report: exit() returned from the controller entry, then the
+    # executor returned, after its post-entry cleanup (F-Stack's global fini)
+    returned = "TEST BUILD: the controller entry returned 1 from exit(1), then the socket-mux executor returned 1"
     res = check_only("one", config(1))
     check(res.returncode == 0, "one owner is rejected:\n%s%s" % (res.stdout, res.stderr))
     print("  ok   one network owner is accepted")
@@ -1182,6 +1356,7 @@ backend be
         line = next((l for l in res.stderr.splitlines() if tag in l), "")
         check(res.returncode != 0 and rule_text in line,
               "nbthread %d accepted or not rejected by the owner rule:\n%s" % (threads, res.stderr))
+        check(returned in res.stderr, "the rejection did not return from the controller entry:\n" + res.stderr)
         print("  ok   nbthread %d%s rejected: %s" % (
             threads, " thread-groups %d" % groups if groups else "", line.split(": ", 1)[-1][:110]))
 
@@ -1197,7 +1372,9 @@ backend be
         before = out[:out.index(tag)]
         check(not re.search(r"thread \d+:|Starting \[", before), "an owner started before the rejection:\n" + out)
         check(echo.accepted == 0, "a connection reached the upstream")
-        print("  ok   nbthread 2 rejected with the configuration (exit %d), before any owner started" % code)
+        check(returned in out, "the rejection did not return from the controller entry:\n" + out)
+        print("  ok   nbthread 2 rejected with the configuration (exit %d), before any owner started; "
+              "exit(1) returned from the controller entry, then the executor returned 1" % code)
     finally:
         hap.kill()
 
@@ -1210,8 +1387,11 @@ backend be
             s.shutdown(socket.SHUT_WR)
             check(recv_eof(s) == b"one-owner<EOF-SEEN>", "one owner did not proxy")
         code = hap.stop()
-        check(code == 0, "exit status %s:\n%s" % (code, hap.output()))
-        print("  ok   one owner proxies a half-closed exchange and stops cleanly")
+        out = hap.output()
+        check(code == 0, "exit status %s:\n%s" % (code, out))
+        check("TEST BUILD: the controller entry returned 0, then the socket-mux executor returned 0" in out,
+              "the controller entry did not return:\n" + out)
+        print("  ok   one owner proxies a half-closed exchange and stops cleanly, through the executor")
     finally:
         hap.kill()
 
@@ -1326,8 +1506,8 @@ def main():
                   "F-Stack's limit (SOCKET_MUX_MAX_OWNERS=1), not F-Stack itself")
             owners(binary, workdir, sys.argv[3])
         else:
-            print("AC-6 ownership cases. SIMULATION: real patched HAProxy (DEBUG_STRICT=2) on the hermetic "
-                  "socket-mux test double, not a network engine; not evidence for any real backend.")
+            print("AC-6 ownership and lifecycle cases. SIMULATION: real patched HAProxy (DEBUG_STRICT=2) on the "
+                  "hermetic socket-mux test double, not a network engine; not evidence for any real backend.")
             suite = OwnershipSuite(binary, workdir)
             cases = ["case_" + name for name in sys.argv[3:]] or suite.cases()
             unknown = [name[5:] for name in cases if name not in suite.cases()]

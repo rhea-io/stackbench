@@ -145,6 +145,17 @@ int mux_poller_attach_listener(int listen_fd);
 
 /* Lifecycle glue around the socket-mux worker API (net_mux.c). */
 int net_mux_controller_run(int argc, char **argv, int (*entry)(int, char **));
+/* exit() of HAProxy's startup code. On the native controller, until the
+ * owners start, it returns <status> from the controller entry instead, so
+ * that the engine's executor runs its cleanup after the entry (e.g. F-Stack's
+ * global fini). Anywhere else, the process exits.
+ */
+void net_mux_exit(int status) __attribute__((noreturn));
+/* Returns 0 if the engine runs exactly <count> network executors, each of
+ * which needs its own owner, 1 if it runs another number, or a negative errno
+ * if it cannot tell. Called on the controller before any owner starts.
+ */
+int net_mux_check_owner_count(unsigned int count);
 int net_mux_start_owners(unsigned int count, void (*owner)(unsigned int index));
 int net_mux_join_owners(void);
 int net_mux_owner_listen(int listen_fd, int epoll_fd);

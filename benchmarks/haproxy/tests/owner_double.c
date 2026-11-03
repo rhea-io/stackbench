@@ -25,6 +25,15 @@
  *   range is the handle range, which does not start at 0, so the owners'
  *   tables are reserved for it alone and indexed from its base, as on VPP.
  *
+ * - Like Seastar's executor, the double runs a fixed number of shards: a
+ *   worker spawned on an index which names no shard is refused with
+ *   -EINVAL, one on a busy shard with -EBUSY. HAProxy probes them on the
+ *   controller (TEST OVERRIDE NET_MUX_TEST_SHARDS) before any owner starts.
+ * - Each owner's yields before its initialization (its descriptor-range
+ *   query) are counted, which shows whether it waited for its init turn.
+ * - The controller entry's return is reported: the point at which the real
+ *   executors run their cleanup after the entry.
+ *
  * Violations print a message and exit with status 86. The trace file named
  * by HAPTEST_TRACE receives one line per owner-visible event.
  *
@@ -37,6 +46,13 @@
  *                        integer is reused by the same owner
  *   HAPTEST_START_DELAY_MS once every owner is ready, wait this long before
  *                        reporting the start to the controller
+ *   HAPTEST_CONCURRENT_START start every owner at once, then wait for all of
+ *                        them, as Seastar's executor does (default: each
+ *                        once the previous one is ready, as the others do)
+ *   HAPTEST_OWNER0_INIT_DELAY_MS owner 0 waits this long when its
+ *                        initialization starts, holding the init turn
+ *   HAPTEST_SHARDS       shards of the simulated executor (required once
+ *                        HAProxy probes them)
  */
 
 #define _GNU_SOURCE
@@ -101,6 +117,7 @@ struct stack_worker {
 	atomic_int ready;
 	int error;
 	int listened;
+	int standalone;        /* spawned, not an owner */
 };
 
 struct stack_worker_group {
@@ -111,7 +128,10 @@ struct stack_worker_group {
 static struct dbl_owner owners[DBL_MAX_OWNERS];
 static __thread int self = -1;
 static __thread struct stack_worker *current;
+static __thread int init_started, init_yields;
 static int base = 64, slots = 256, over_handle = -1, stale_events, start_delay;
+static int concurrent_start, owner0_init_delay, shards = -1;
+static struct stack_worker_group *live_group;
 static atomic_int over_used;
 static FILE *trace;
 static pthread_mutex_t trace_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -506,6 +526,14 @@ int mux_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int time
 int haptest_fd_range(int *first, int *count)
 {
 	caller("fd_range", -1);
+	if (!init_started) {
+		init_started = 1;
+		if (self == 0 && owner0_init_delay) {
+			tracef("init-delay owner=0 ms=%d", owner0_init_delay);
+			usleep(owner0_init_delay * 1000);
+		}
+		tracef("init-start owner=%d after-yields=%d", self, init_yields);
+	}
 	*first = base;
 	*count = slots;
 	tracef("fd-range owner=%d first=%d count=%d", self, base, slots);
@@ -523,6 +551,8 @@ static void *owner_entry(void *arg)
 	self = w->config.index;
 	tracef("owner-start owner=%d", self);
 	w->fn(w, w->config.arg);
+	if (!init_started)
+		tracef("init-never owner=%d after-yields=%d", self, init_yields);
 	for (i = 0; i < slots; i++)
 		if (owners[self].slot[i].kind != DBL_FREE)
 			violation("owner %d returned with handle %d still open", self, base + i);
@@ -556,13 +586,40 @@ int stack_workers_start(struct stack_worker_group **out, unsigned count,
 		g->workers[i].config = configs[i];
 		g->workers[i].fn = fn;
 	}
-	/* like the executor: one owner at a time, each once the previous one
-	 * reported ready
+	live_group = g;
+	if (concurrent_start) {
+		/* like Seastar's executor: every owner at once, then each
+		 * one's readiness, returning the first failure seen
+		 */
+		for (i = 0; i < count; i++) {
+			ret = pthread_create(&g->workers[i].thread, NULL, owner_entry, &g->workers[i]);
+			if (ret)
+				return *out ? -ret : (live_group = NULL, free(g), -ret);
+			g->count++;
+			*out = g;
+		}
+		tracef("start-concurrent owners=%u", count);
+		for (;;) {
+			unsigned ready = 0;
+
+			for (i = 0; i < count; i++) {
+				ret = atomic_load(&g->workers[i].ready);
+				if (ret < 0)
+					return ret;
+				ready += ret == 1;
+			}
+			if (ready == count)
+				break;
+			usleep(100);
+		}
+	}
+	/* like the other executors: one owner at a time, each once the
+	 * previous one reported ready
 	 */
-	for (i = 0; i < count; i++) {
+	for (i = 0; !concurrent_start && i < count; i++) {
 		ret = pthread_create(&g->workers[i].thread, NULL, owner_entry, &g->workers[i]);
 		if (ret)
-			return *out ? -ret : (free(g), -ret);
+			return *out ? -ret : (live_group = NULL, free(g), -ret);
 		g->count++;
 		*out = g;
 		while (!(ret = atomic_load(&g->workers[i].ready)))
@@ -583,7 +640,10 @@ void stack_worker_ready(struct stack_worker *w)
 
 	if (w != current)
 		violation("ready reported for another owner");
-	tracef("ready owner=%d listeners=%d", self, w->listened);
+	if (w->standalone)
+		tracef("probe-ready shard=%u", w->config.index);
+	else
+		tracef("ready owner=%d listeners=%d", self, w->listened);
 	atomic_compare_exchange_strong(&w->ready, &expected, 1);
 }
 
@@ -614,12 +674,78 @@ int stack_workers_join(struct stack_worker_group *g)
 		if (!error && ready < 0 && ready != -ECANCELED)
 			error = ready;
 	}
+	if (g == live_group)
+		live_group = NULL;
 	free(g);
 	return error;
 }
 
+static void *spawned_entry(void *arg)
+{
+	struct stack_worker *w = arg;
+	int expected = 0;
+
+	/* not an owner: any engine call is a violation */
+	current = w;
+	w->fn(w, w->config.arg);
+	atomic_compare_exchange_strong(&w->ready, &expected, -ECANCELED);
+	current = NULL;
+	return NULL;
+}
+
+/* Spawns a worker on shard <config->index> as Seastar's executor does. */
+int stack_worker_spawn(struct stack_worker **out, const struct stack_worker_config *config,
+                       stack_worker_fn fn)
+{
+	struct stack_worker *w;
+	int ret;
+
+	*out = NULL;
+	if (self >= 0 || current)
+		violation("worker spawned from a worker");
+	if (shards < 0)
+		violation("HAProxy probed the executor's shards, HAPTEST_SHARDS is not set");
+	if (config->cpu != -1)
+		violation("worker spawned with cpu %d", config->cpu);
+	if (config->index >= (unsigned)shards)
+		ret = -EINVAL;
+	else if (live_group && config->index < live_group->count)
+		ret = -EBUSY;
+	else if (!(w = calloc(1, sizeof(*w))))
+		ret = -ENOMEM;
+	else {
+		w->config = *config;
+		w->fn = fn;
+		w->standalone = 1;
+		ret = -pthread_create(&w->thread, NULL, spawned_entry, w);
+		if (ret)
+			free(w);
+		else
+			*out = w;
+	}
+	tracef("spawn shard=%u shards=%d ret=%d", config->index, shards, ret);
+	return ret;
+}
+
+int stack_worker_join(struct stack_worker *w)
+{
+	int ready;
+
+	if (self >= 0 || current)
+		violation("worker joined from a worker");
+	if (!w->standalone)
+		return -EINVAL;
+	pthread_join(w->thread, NULL);
+	ready = atomic_load(&w->ready);
+	tracef("join shard=%u ready=%d", w->config.index, ready);
+	free(w);
+	return ready < 0 ? ready : 0;
+}
+
 void stack_worker_yield(void)
 {
+	if (self >= 0 && !init_started)
+		init_yields++;
 	sched_yield();
 }
 
@@ -674,13 +800,16 @@ int stack_controller_run(int argc, char **argv, int (*entry)(int, char **))
 {
 	const char *path = getenv("HAPTEST_TRACE");
 	struct rlimit lim;
-	int sp[2], null, fd;
+	int sp[2], null, fd, ret;
 
 	base = env_int("HAPTEST_HANDLE_BASE", 64);
 	slots = env_int("HAPTEST_SLOTS", 256);
 	over_handle = env_int("HAPTEST_OVER_HANDLE", -1);
 	stale_events = env_int("HAPTEST_STALE_EVENTS", 0);
 	start_delay = env_int("HAPTEST_START_DELAY_MS", 0);
+	concurrent_start = env_int("HAPTEST_CONCURRENT_START", 0);
+	owner0_init_delay = env_int("HAPTEST_OWNER0_INIT_DELAY_MS", 0);
+	shards = env_int("HAPTEST_SHARDS", -1);
 	if (base < 16 || slots < 8 || slots > DBL_MAX_SLOTS)
 		violation("bad handle range %d+%d", base, slots);
 	if (over_handle >= 0 && over_handle < base + slots)
@@ -731,7 +860,11 @@ int stack_controller_run(int argc, char **argv, int (*entry)(int, char **))
 	        base, base + slots - 1, canary[0], canary[1]);
 	tracef("controller base=%d slots=%d canary=%d,%d", base, slots, canary[0], canary[1]);
 	atexit(verify_at_exit);
-	return entry(argc, argv);
+	ret = entry(argc, argv);
+	/* where the executors clean up after the entry */
+	fprintf(stderr, "socket-mux test double (simulation): the controller entry returned %d\n", ret);
+	tracef("entry-returned status=%d", ret);
+	return ret;
 }
 
 /* libc socket calls must never name a handle integer */

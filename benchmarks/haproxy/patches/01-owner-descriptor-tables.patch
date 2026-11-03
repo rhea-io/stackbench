@@ -129,16 +129,22 @@
  int totalconn;                  /* total # of terminated sessions */
  int actconn;                    /* # of active sessions */
  
-@@ -309,7 +326,7 @@
+@@ -308,8 +325,12 @@
+ 
  	fd_disown = fdtab[fd].state & FD_DISOWN;
  	if (fdtab[fd].state & FD_LINGER_RISK) {
- 		/* this is generally set when connecting to servers */
+-		/* this is generally set when connecting to servers */
 -		DISGUISE(setsockopt(fd, SOL_SOCKET, SO_LINGER,
++		/* this is generally set when connecting to servers. The VPP
++		 * and Seastar engines cannot send a reset: their adapters
++		 * refuse it and the close is orderly, a known deviation
++		 * ([socket-mux:fin-for-reset], socket_mux_cfg.c).
++		 */
 +		DISGUISE(net_setsockopt(fd, SOL_SOCKET, SO_LINGER,
  			   (struct linger *) &nolinger, sizeof(struct linger)));
  	}
  
-@@ -333,8 +350,13 @@
+@@ -333,8 +354,13 @@
  	while (_HA_ATOMIC_LOAD(&fdtab[fd].refc_tgid) != 0) // refc==0 ?
  		__ha_cpu_relax();
  
@@ -152,7 +158,7 @@
  
  	/* no more updates on this FD are relevant anymore */
  	HA_ATOMIC_STORE(&fdtab[fd].update_mask, 0);
-@@ -357,7 +379,7 @@
+@@ -357,7 +383,7 @@
  	 */
  	if (!fd_disown) {
  		fdtab[fd].generation++;
@@ -161,7 +167,7 @@
  	}
  	_HA_ATOMIC_DEC(&ha_used_fds);
  }
-@@ -374,7 +396,7 @@
+@@ -374,7 +400,7 @@
  	/* This must never happen and would definitely indicate a bug, in
  	 * addition to overwriting some unexpected memory areas.
  	 */
@@ -170,7 +176,7 @@
  
  	/* NOTE: The master when going into reexec mode re-closes all FDs after
  	 * they were already dispatched. But we know we didn't start the polling
-@@ -396,6 +418,12 @@
+@@ -396,6 +422,12 @@
  	if (unlikely(fd_tgid(fd) != ti->tgid)) {
  		int must_isolate = !thread_isolated() && !(global.mode & MODE_STOPPING);
  
@@ -183,7 +189,7 @@
  		if (must_isolate)
  			thread_isolate();
  
-@@ -477,6 +505,10 @@
+@@ -477,6 +509,10 @@
  {
  	struct thread_info *new_ti = &ha_thread_info[new_tid];
  
@@ -194,7 +200,7 @@
  	/* we must be alone to work on this idle FD. If not, it means that its
  	 * poller is currently waking up and is about to use it, likely to
  	 * close it on shut/error, but maybe also to process any unexpectedly
-@@ -515,6 +547,11 @@
+@@ -515,6 +551,11 @@
  	int changing_tgid = 0;
  	int old_ltid, old_tgid;
  
@@ -206,7 +212,7 @@
  	/* protect ourself against a delete then an insert for the same fd,
  	 * if it happens, then the owner will no longer be the expected
  	 * connection.
-@@ -599,6 +636,10 @@
+@@ -599,6 +640,10 @@
  		unsigned long update_mask = fdtab[fd].update_mask;
  		int thr;
  
@@ -217,7 +223,7 @@
  		while (!_HA_ATOMIC_CAS(&fdtab[fd].update_mask, &update_mask,
  		                       _HA_ATOMIC_LOAD(&ha_tgroup_info[tgrp - 1].threads_enabled)))
  			__ha_cpu_relax();
-@@ -623,6 +664,11 @@
+@@ -623,6 +668,11 @@
  		fd_updt[fd_nbupdt++] = fd;
  	} else {
  		unsigned long update_mask = fdtab[fd].update_mask;
@@ -229,7 +235,7 @@
  		do {
  			if (update_mask == fdtab[fd].thread_mask) // FIXME: this works only on thread-groups 1
  				return;
-@@ -942,6 +988,27 @@
+@@ -942,6 +992,27 @@
  	 * up.
  	 */
  
@@ -257,7 +263,7 @@
  	while (HA_ATOMIC_BTS(&fdtab[fd].state, FD_EXCL_SYSCALL_BIT)) {
  		if (++attempts >= 200) {
  			/* so that the caller knows the message couldn't be delivered */
-@@ -959,6 +1026,7 @@
+@@ -959,6 +1030,7 @@
  	}
  	sent = writev(fd, iovec, vec);
  	HA_ATOMIC_BTR(&fdtab[fd].state, FD_EXCL_SYSCALL_BIT);
@@ -265,7 +271,7 @@
  
   leave:
  	/* sent > 0 if the message was delivered */
-@@ -1109,14 +1177,119 @@
+@@ -1109,14 +1181,119 @@
  	fd_cant_recv(fd);
  }
  
@@ -385,7 +391,7 @@
  }
  
  /* Initialize the pollers per thread.*/
-@@ -1124,6 +1297,10 @@
+@@ -1124,6 +1301,10 @@
  {
  	int mypipe[2];
  
@@ -396,7 +402,7 @@
  	if (pipe(mypipe) < 0)
  		return 0;
  
-@@ -1154,7 +1331,11 @@
+@@ -1154,7 +1335,11 @@
  static void free_pollers_per_thread()
  {
  	fd_nbupdt = 0;
@@ -408,7 +414,7 @@
  }
  
  /*
-@@ -1166,6 +1347,12 @@
+@@ -1166,6 +1351,12 @@
  	int p;
  	struct poller *bp;
  
@@ -421,7 +427,7 @@
  	if ((fdtab_addr = calloc(1, global.maxsock * sizeof(*fdtab) + 64)) == NULL) {
  		ha_alert("Not enough memory to allocate %d entries for fdtab!\n", global.maxsock);
  		goto fail_tab;
-@@ -1195,6 +1382,9 @@
+@@ -1195,6 +1386,9 @@
  		fdtab[p].update.next = -3;
  	}
  

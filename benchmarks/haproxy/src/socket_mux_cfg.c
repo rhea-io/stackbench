@@ -22,6 +22,7 @@
 #include <haproxy/listener.h>
 #include <haproxy/log.h>
 #include <haproxy/mailers.h>
+#include <haproxy/net_mux.h>
 #include <haproxy/peers.h>
 #include <haproxy/proto_tcp.h>
 #include <haproxy/protocol.h>
@@ -60,6 +61,30 @@
 #error "SOCKET_MUX_TEST_KEEP_H2_UPGRADE is only for the socket-mux test double"
 #endif
 
+/* Known deviations of a backend, printed at every start and listed as
+ * "known_deviations" in the build's share/haproxy/build.json (default.nix).
+ *
+ * fin-for-reset: HAProxy closes some connections abortively, with SO_LINGER
+ * {1,0} (server connections it closes before the server did, connections
+ * refused by 'tcp-request connection reject'). Neither Seastar's native TCP
+ * nor VCL has an operation sending a reset, and their adapters refuse
+ * SO_LINGER on: these closes end with an orderly FIN.
+ *
+ * TEST OVERRIDE for the simulation-only build on the socket-mux test double:
+ * SOCKET_MUX_TEST_FIN_FOR_RESET prints the notice, so that the contract tests
+ * can check how it is printed.
+ */
+#if defined(USE_SEASTAR)
+# define SMUX_RESET_ENGINE "the Seastar network engine cannot send one"
+#elif defined(USE_VPP)
+# define SMUX_RESET_ENGINE "the VPP network engine (VCL) cannot send one"
+#elif defined(SOCKET_MUX_TEST_FIN_FOR_RESET)
+# if !defined(NET_MUX_TEST_FD_RANGE)
+#  error "SOCKET_MUX_TEST_FIN_FOR_RESET is only for the socket-mux test double"
+# endif
+# define SMUX_RESET_ENGINE "TEST OVERRIDE, the notice of the VPP and Seastar builds printed by the socket-mux test double"
+#endif
+
 /* A rejected feature: <hit> returns non-zero when <obj> uses it. */
 struct smux_rule {
 	const char *id;   /* stable identifier, printed as [socket-mux:<id>] */
@@ -78,6 +103,21 @@ static int g_owners(const void *obj)
 {
 	return SOCKET_MUX_MAX_OWNERS && global.nbthread > SOCKET_MUX_MAX_OWNERS;
 }
+
+#if defined(USE_SEASTAR) || defined(NET_MUX_TEST_SHARDS)
+/* Every Seastar shard receives connections, see net_mux_check_owner_count().
+ * TEST OVERRIDE: the socket-mux test double simulates the shards of Seastar's
+ * executor (NET_MUX_TEST_SHARDS).
+ */
+static int g_shards(const void *obj)
+{
+	int ret = net_mux_check_owner_count(global.nbthread);
+
+	if (ret < 0)
+		ha_alert("cannot count the Seastar shards: %s.\n", strerror(-ret));
+	return ret != 0;
+}
+#endif
 
 static int g_stats_socket(const void *obj)
 {
@@ -200,6 +240,9 @@ static int g_gid(const void *obj)
 static const struct smux_rule smux_global_rules[] = {
 	{ "threads",              "'nbthread' different from 'thread-groups' (each network owner is one thread group)", g_threads },
 	{ "owners",               "'nbthread' above " SMUX_STR(SOCKET_MUX_MAX_OWNERS) " (the number of network owners this backend runs)", g_owners },
+#if defined(USE_SEASTAR) || defined(NET_MUX_TEST_SHARDS)
+	{ "seastar-shards",       "a number of Seastar shards ('--smp', every CPU by default) other than 'nbthread' (each shard needs its own network owner and listener)", g_shards },
+#endif
 	{ "stats-socket",         "'stats socket' (the CLI indexes other owners' descriptors)", g_stats_socket },
 	{ "peers",                "'peers' sections",              g_peers },
 	{ "mailers",              "'mailers' sections",            g_mailers },
@@ -493,6 +536,20 @@ static int smux_apply(const struct smux_rule *rules, const void *obj,
 	return hits;
 }
 
+#ifdef SMUX_RESET_ENGINE
+/* Prints a notice about the build, not about the configuration: quiet mode
+ * does not hide it. ha_notice() records it in the startup logs.
+ */
+static void smux_build_notice(const char *msg)
+{
+	ha_notice("%s", msg);
+	if ((global.mode & MODE_QUIET) && !(global.mode & MODE_VERBOSE)) {
+		fprintf(stderr, "[NOTICE]   (%u) : %s", (uint)getpid(), msg);
+		fflush(stderr);
+	}
+}
+#endif
+
 static int smux_check_loggers(struct list *loggers, const char *where)
 {
 	struct logger *logger;
@@ -582,14 +639,9 @@ int socket_mux_check_config(void)
 		         hits, hits > 1 ? "s" : "");
 		return ERR_ALERT | ERR_FATAL;
 	}
-#ifdef USE_SEASTAR
-	/* Seastar's native TCP has no operation sending a reset, and its
-	 * adapter accepts SO_LINGER off only: the abortive closes HAProxy
-	 * makes with SO_LINGER {1,0} (server connections it closes before the
-	 * server did, connections refused by 'tcp-request connection reject')
-	 * end with an orderly FIN.
-	 */
-	ha_notice("abortive closes end with an orderly FIN instead of a reset: the Seastar network engine cannot send one [" SMUX_PREFIX ":fin-for-reset].\n");
+#ifdef SMUX_RESET_ENGINE
+	smux_build_notice("abortive closes end with an orderly FIN instead of a reset: " SMUX_RESET_ENGINE
+	                  " [" SMUX_PREFIX ":fin-for-reset].\n");
 #endif
 	return ERR_NONE;
 }

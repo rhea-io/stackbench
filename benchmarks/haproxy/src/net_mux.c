@@ -12,7 +12,10 @@
  */
 
 #include <limits.h>
+#include <pthread.h>
+#include <setjmp.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/resource.h>
 
@@ -81,6 +84,12 @@ int net_errno(void)
 
 #if defined(NET_MUX_TEST_OWNER_MISMATCH) && !defined(USE_LINUX)
 #error "NET_MUX_TEST_OWNER_MISMATCH is only for Linux test builds"
+#endif
+#if defined(NET_MUX_TEST_REPORT_EXIT) && !defined(USE_LINUX)
+#error "NET_MUX_TEST_REPORT_EXIT is only for Linux test builds"
+#endif
+#if defined(NET_MUX_TEST_SHARDS) && !defined(NET_MUX_TEST_FD_RANGE)
+#error "NET_MUX_TEST_SHARDS is only for the socket-mux test double"
 #endif
 
 /* HAProxy keeps each thread's state in native thread-local storage, which an
@@ -225,14 +234,128 @@ static void net_mux_owner_entry(struct mux_worker *worker, void *arg)
 	net_mux_worker = NULL;
 }
 
+/* The controller entry. HAProxy's startup code leaves on fatal errors through
+ * exit(), from many places. Exiting from the entry would skip what the
+ * executor does once the entry returns (F-Stack's global fini runs there) and
+ * run the process destructors while the executor still runs. Instead, until
+ * the owners start, net_mux_exit() jumps back here and the entry returns the
+ * exit status. Only the C frames of HAProxy's startup code are left this way;
+ * what they hold is released by the process exit, as with exit().
+ *
+ * Only exit() calls compiled as net_mux_exit() return: those of haproxy.c and
+ * limits.c, i.e. every startup failure of main() (each [socket-mux:...]
+ * rejection, configuration and command line errors, limits) and the ends of
+ * '-c' and '-v'. The out-of-memory exits of other objects, aborts and crashes
+ * still end the process at once, and so does exit() once the owners started:
+ * their failures reach the controller through the executor instead.
+ */
+static int (*net_mux_entry)(int argc, char **argv);
+static pthread_t net_mux_controller;
+static jmp_buf net_mux_entry_exit;
+static int net_mux_entry_armed;  /* net_mux_exit() returns from the entry */
+static int net_mux_entry_exited; /* the entry returned through net_mux_exit() */
+static int net_mux_entry_status;
+
+static int net_mux_controller_entry(int argc, char **argv)
+{
+	net_mux_controller = pthread_self();
+	if (setjmp(net_mux_entry_exit))
+		return net_mux_entry_status;
+	net_mux_entry_armed = 1;
+	net_mux_entry_status = net_mux_entry(argc, argv);
+	net_mux_entry_armed = 0;
+	return net_mux_entry_status;
+}
+
 int net_mux_controller_run(int argc, char **argv, int (*entry)(int, char **))
 {
-	return mux_controller_run(argc, argv, entry);
+	int ret;
+
+	net_mux_entry = entry;
+	ret = mux_controller_run(argc, argv, net_mux_controller_entry);
+#if defined(NET_MUX_TEST_REPORT_EXIT)
+	/* TEST BUILDS ONLY: shows that the executor returned after the entry */
+	if (net_mux_entry_exited)
+		fprintf(stderr, "TEST BUILD: the controller entry returned %d from exit(%d), then the socket-mux executor returned %d\n",
+		        net_mux_entry_status, net_mux_entry_status, ret);
+	else
+		fprintf(stderr, "TEST BUILD: the controller entry returned %d, then the socket-mux executor returned %d\n",
+		        net_mux_entry_status, ret);
+#endif
+	return ret;
+}
+
+void net_mux_exit(int status)
+{
+	/* only the controller sets <net_mux_entry_armed> */
+	if (pthread_equal(pthread_self(), net_mux_controller) && net_mux_entry_armed) {
+		net_mux_entry_armed = 0;
+		net_mux_entry_exited = 1;
+		net_mux_entry_status = status;
+		longjmp(net_mux_entry_exit, 1);
+	}
+	exit(status);
+}
+
+#if defined(USE_SEASTAR) || defined(NET_MUX_TEST_SHARDS)
+/* Runs no HAProxy code: the shard's native thread-local storage stays unused
+ * until its owner runs there.
+ */
+static void net_mux_shard_probe(struct mux_worker *worker, void *arg)
+{
+	mux_worker_ready(worker);
+}
+
+/* Returns 1 if the executor has a shard <index>, 0 if not, or a negative
+ * errno. Worker indexes name shards: the executor refuses to spawn a worker on
+ * an index which names no shard (-EINVAL) or on a busy shard (-EBUSY), and
+ * otherwise briefly runs the probe there.
+ */
+static int net_mux_shard_exists(unsigned int index)
+{
+	struct mux_worker_config cfg = { .index = index, .cpu = -1 };
+	struct mux_worker *probe;
+	int ret;
+
+	ret = mux_worker_spawn(&probe, &cfg, net_mux_shard_probe);
+	if (ret == 0) {
+		/* the shard exists, whatever its probe returns */
+		mux_worker_join(probe);
+		return 1;
+	}
+	if (ret == -EBUSY)
+		return 1;
+	return ret == -EINVAL ? 0 : ret;
+}
+#endif
+
+int net_mux_check_owner_count(unsigned int count)
+{
+#if defined(USE_SEASTAR) || defined(NET_MUX_TEST_SHARDS)
+	int ret;
+
+	/* Seastar runs a reactor on every shard, as many as '--smp' asks for
+	 * (every available CPU by default), whatever the owners. Its native
+	 * stack has one namespace per shard and steers connections to every
+	 * shard: one without an owner has no listener and resets them. The
+	 * shards are numbered from 0, so there are <count> of them if shard
+	 * <count> does not exist and shard <count - 1> does.
+	 */
+	ret = net_mux_shard_exists(count);
+	if (ret != 0)
+		return ret;
+	ret = net_mux_shard_exists(count - 1);
+	return ret < 0 ? ret : !ret;
+#else
+	/* the other executors run exactly the owners they start */
+	return 0;
+#endif
 }
 
 /* Starts <count> owners, owner <i> running owner(i) on socket-mux worker <i>.
  * Returns once every owner reported ready, or a negative errno. On failure
- * the started owners must be released and joined by the caller.
+ * the started owners must be released and joined by the caller. From here,
+ * the controller must join the owners before returning: exit() exits again.
  */
 int net_mux_start_owners(unsigned int count, void (*owner)(unsigned int index))
 {
@@ -240,6 +363,7 @@ int net_mux_start_owners(unsigned int count, void (*owner)(unsigned int index))
 	unsigned int i;
 	int ret;
 
+	net_mux_entry_armed = 0;
 	cfg = calloc(count, sizeof(*cfg));
 	if (!cfg)
 		return -ENOMEM;
