@@ -408,9 +408,11 @@ class DeferredSignals:
         return self
 
     def finish_startup(self):
-        if self.pending:
-            raise DeferredCancellation("fixture startup was cancelled")
+        # Every fixture resource is registered, so deferred signals can reach
+        # their handlers: one that returns lets startup continue, and an
+        # exception unwinds through the fixture's cleanup before propagating.
         self.protected = False
+        check_cancellation()
 
     def begin_cleanup(self):
         self.protected = True
@@ -457,7 +459,10 @@ class DeferredSignals:
         for signum, frame in self.pending:
             handler = self.handlers[signum]
             if handler == signal.SIG_DFL:
-                signal.raise_signal(signum)
+                # The default action would terminate the process and so replace
+                # an interruption that is already propagating.
+                if interruption is None:
+                    signal.raise_signal(signum)
             else:
                 try:
                     handler(signum, frame)
@@ -552,8 +557,8 @@ backend upstream
                                          stdout=self.log, stderr=subprocess.STDOUT,
                                          pass_fds=(self.listener.fileno(), self.readiness_listener.fileno()),
                                          start_new_session=True)
-            self.await_ready()
             self.guard.finish_startup()
+            self.await_ready()
             if self.clock is not None:
                 self.clock.start()
             return self
@@ -564,6 +569,12 @@ backend upstream
 
     def await_ready(self):
         deadline = time.monotonic() + self.readiness_timeout
+        if self.clock is not None:
+            # Preparation and launch are bounded by the case's startup deadline;
+            # the readiness window then replaces it, so the upstream lasts
+            # exactly as long as readiness is awaited.
+            remaining(self.clock)
+            self.clock.startup_deadline = deadline
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.settimeout(1)
             probe.connect((HOST, self.readiness_port))
@@ -571,8 +582,6 @@ backend upstream
             probe.setblocking(False)
             response = bytearray()
             while b"\r\n\r\nstackbench-ready" not in response:
-                if self.guard.pending:
-                    raise DeferredCancellation("HAProxy startup was cancelled")
                 require(self.proc.poll() is None, "HAProxy exited before readiness")
                 readable, _, _ = select.select([probe], [], [], min(0.1, remaining(deadline)))
                 if readable:
@@ -1050,6 +1059,41 @@ def delayed_startup(binary, threads):
             reap_test_child(child)
 
 
+def slow_launch_readiness(binary, threads):
+    deadline = CaseDeadline(15)
+    started = time.monotonic()
+    budget = 2
+    # Launch consumes most of a short startup budget, and real HAProxy
+    # answers within its readiness window but after that budget.
+    deadline.startup_deadline = started + budget
+    original_popen = subprocess.Popen
+    children = []
+
+    def launch_slowly(args, **kwargs):
+        time.sleep(max(0, started + budget - 0.5 - time.monotonic()))
+        wrapper = "import os, sys, time; time.sleep(1); os.execv(sys.argv[1], sys.argv[1:])"
+        child = original_popen([sys.executable, "-c", wrapper, *args], **kwargs)
+        children.append(child)
+        return child
+
+    subprocess.Popen = launch_slowly
+    try:
+        with Origin(lambda origin: reply_to_recovery(origin, deadline), deadline) as origin, \
+                Proxy(binary, threads, origin.port, clock=deadline) as proxy:
+            subprocess.Popen = original_popen
+            require(len(children) == 1 and time.monotonic() > started + budget,
+                    "HAProxy answered within the consumed startup budget")
+            require(origin.task.thread.is_alive(), "upstream expired before HAProxy was ready")
+            exchange_after_failure(proxy, deadline)
+            origin.task.join(deadline)
+        require(children[0].returncode is not None and not group_exists(children[0].pid),
+                "slowly launched HAProxy survived cleanup")
+    finally:
+        subprocess.Popen = original_popen
+        for child in children:
+            reap_test_child(child)
+
+
 def readiness_timeout(binary, threads):
     original_popen = subprocess.Popen
     children = []
@@ -1211,6 +1255,25 @@ def cancellation_handler(proxy, child, signum, calls):
     return handle
 
 
+def startup_handler(proxy, signum, calls):
+    # A deferred startup signal reaches its handler once the child has been
+    # registered; the proxy is cleaned up while the exception propagates.
+    def handle(received, frame):
+        calls.append(received)
+        require(received == signum, f"expected signal {signum}, received {received}")
+        require(proxy.proc is not None and proxy.proc.returncode is None,
+                "signal delivered before the HAProxy child was registered")
+        raise InjectedCancellation(f"received signal {received}")
+
+    return handle
+
+
+def proxy_released(proxy):
+    return (proxy.closed and proxy.log.closed and not os.path.exists(proxy.directory.name) and
+            proxy.listener.fileno() == -1 and proxy.readiness_listener.fileno() == -1 and
+            proxy.proc.returncode is not None and not group_exists(proxy.proc.pid))
+
+
 def reap_test_child(child):
     # Also clean up if a regression interrupts Popen before Proxy gets the handle.
     if child.returncode is None or group_exists(child.pid):
@@ -1233,7 +1296,7 @@ def spawn_signal_case(binary, threads, signum, during_finish):
             nonlocal injected
             injected = True
             os.kill(os.getpid(), signum)
-            require(not calls, "signal handler ran before startup cleanup")
+            require(not calls, "signal handler ran before the HAProxy child was registered")
 
         def popen_and_interrupt(*args, **kwargs):
             child = original_popen(*args, **kwargs)
@@ -1245,7 +1308,7 @@ def spawn_signal_case(binary, threads, signum, during_finish):
 
         def handle(received, frame):
             require(len(children) == 1, "signal arrived before the HAProxy child was created")
-            cancellation_handler(proxy, children[0], signum, calls)(received, frame)
+            startup_handler(proxy, signum, calls)(received, frame)
 
         def finish_and_interrupt(guard):
             inject()
@@ -1266,6 +1329,8 @@ def spawn_signal_case(binary, threads, signum, during_finish):
             require(len(children) == 1, "expected one HAProxy child during startup")
             require(children[0].returncode is not None, "HAProxy child was not reaped after startup")
             require(not group_exists(children[0].pid), "HAProxy group survived startup cancellation")
+            require(proxy.proc is children[0] and proxy_released(proxy),
+                    "startup cancellation left proxy resources open")
             require(signal.getsignal(signum) is handle, "startup did not restore the signal handler")
         finally:
             subprocess.Popen = original_popen
@@ -1673,8 +1738,8 @@ def signal_during_origin_start(binary, threads):
         def handle(received, frame):
             origin = state["origin"]
             calls.append(received)
-            require(received == signum and origin.listener.fileno() == -1 and
-                    not origin.task.thread.is_alive(), "startup signal preceded origin cleanup")
+            require(received == signum and origin.listener.fileno() != -1 and
+                    origin.task.thread.is_alive(), "startup signal preceded origin registration")
             raise cancellation
 
         previous = signal.signal(signum, handle)
@@ -1689,6 +1754,9 @@ def signal_during_origin_start(binary, threads):
                 require(error is cancellation, "origin startup lost its cancellation")
             else:
                 raise AssertionError("origin startup did not deliver cancellation")
+            origin = state["origin"]
+            require(origin.listener.fileno() == -1 and not origin.task.thread.is_alive(),
+                    "origin startup cancellation left the upstream open")
             require(calls == [signum], "origin startup signal was not replayed once")
             require(signal.getsignal(signum) is handle, "origin startup did not restore the handler")
             require(signal.pthread_sigmask(signal.SIG_BLOCK, set()) == initial_mask,
@@ -1701,6 +1769,67 @@ def signal_during_origin_start(binary, threads):
             if "origin" in state and state["origin"].task is not None:
                 state["origin"].listener.close()
                 state["origin"].task.thread.join(5)
+
+
+def returning_handler_during_startup(binary, threads):
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        deadline = CaseDeadline(15)
+        state = {}
+        calls = []
+        children = []
+        proxy = None
+        original_start = Task.start
+        original_popen = subprocess.Popen
+        initial_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+
+        def handle(received, frame):
+            # Record the signal and return: startup must not be cancelled.
+            require(received == signum, "unexpected startup signal")
+            if not calls:
+                require(state["upstream"].thread.is_alive(), "origin signal preceded upstream registration")
+            else:
+                require(proxy.proc is children[0] and proxy.proc.returncode is None,
+                        "HAProxy signal preceded child registration")
+            calls.append(received)
+
+        def interrupt_start(task):
+            original_start(task)
+            if task.name == "upstream":
+                state["upstream"] = task
+                os.kill(os.getpid(), signum)
+                require(not calls, "origin startup signal was not deferred")
+
+        def popen_and_interrupt(*args, **kwargs):
+            child = original_popen(*args, **kwargs)
+            children.append(child)
+            os.kill(os.getpid(), signum)
+            require(len(calls) == 1, "HAProxy startup signal was not deferred")
+            return child
+
+        previous = signal.signal(signum, handle)
+        Task.start = interrupt_start
+        subprocess.Popen = popen_and_interrupt
+        try:
+            with Origin(lambda origin: reply_to_recovery(origin, deadline), deadline) as origin:
+                Task.start = original_start
+                require(calls == [signum], "origin startup signal was not handled once")
+                proxy = Proxy(binary, threads, origin.port, clock=deadline)
+                with proxy:
+                    subprocess.Popen = original_popen
+                    require(calls == [signum, signum], "HAProxy startup signal was not handled once")
+                    exchange_after_failure(proxy, deadline)
+                    origin.task.join(deadline)
+            require(len(children) == 1 and proxy_released(proxy) and not origin.task.thread.is_alive(),
+                    "fixtures were not released after returning startup handlers")
+            require(signal.getsignal(signum) is handle and
+                    signal.pthread_sigmask(signal.SIG_BLOCK, set()) == initial_mask,
+                    "startup did not restore signal state")
+        finally:
+            Task.start = original_start
+            subprocess.Popen = original_popen
+            signal.signal(signum, previous)
+            for child in children:
+                reap_test_child(child)
 
 
 def signal_during_origin_cleanup(binary, threads):
@@ -1748,6 +1877,92 @@ def signal_during_origin_cleanup(binary, threads):
             finally:
                 if proxy is not None and proxy.proc is not None:
                     reap_test_child(proxy.proc)
+
+
+def default_signal_child(binary, threads, first, later):
+    # Runs in its own interpreter, so a default action cannot end the runner.
+    first = None if first == "none" else signal.Signals[first]
+    later = signal.Signals[later]
+    interruption = InterruptedError("first interruption")
+    deadline = CaseDeadline(15)
+    accepted = threading.Event()
+    injected = False
+    origin = proxy = None
+
+    def interrupt(signum, frame):
+        raise interruption
+
+    def upstream(fixture):
+        fixture.accept()
+        accepted.set()
+        fixture.stop.wait(10)
+
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(later, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, CANCELLATION_SIGNALS)
+    try:
+        with Origin(upstream, deadline) as origin:
+            with Proxy(binary, int(threads), origin.port, clock=deadline) as proxy:
+                print(f"haproxy {proxy.proc.pid}", flush=True)
+                with proxy.connect(deadline):
+                    wait_event(accepted, deadline, "upstream before signals")
+                original_join = origin.task.join
+
+                def join_and_signal(join_deadline):
+                    nonlocal injected
+                    injected = True
+                    os.kill(os.getpid(), later)
+                    return original_join(join_deadline)
+
+                origin.task.join = join_and_signal
+                if first is not None:
+                    os.kill(os.getpid(), first)
+                    check_cancellation()
+                    raise AssertionError("first interruption was not delivered")
+    except (KeyboardInterrupt, InterruptedError) as error:
+        require(first is not None, f"unexpected interruption {error!r}")
+        require(error is interruption if first == signal.SIGTERM else isinstance(error, KeyboardInterrupt),
+                f"{later.name} replaced the first interruption with {error!r}")
+        require(injected and fixtures_closed(origin, proxy), "fixtures were not cleaned up")
+        require(signal.getsignal(later) == signal.SIG_DFL and later not in signal.sigpending() and
+                not CANCELLATION_SIGNALS & signal.pthread_sigmask(signal.SIG_BLOCK, set()),
+                "signal state was not restored")
+        print(f"preserved {type(error).__name__}", flush=True)
+        return
+    print(f"{later.name} default action did not run", flush=True)
+
+
+def default_signal_after_interruption(binary, threads):
+    script = ("import importlib.machinery, importlib.util, sys\n"
+              "loader = importlib.machinery.SourceFileLoader('haproxy_baseline', sys.argv[1])\n"
+              "harness = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))\n"
+              "loader.exec_module(harness)\n"
+              "harness.default_signal_child(*sys.argv[2:])\n")
+    for first, later, expected in (("SIGINT", "SIGTERM", "preserved KeyboardInterrupt"),
+                                   ("SIGTERM", "SIGINT", "preserved InterruptedError"),
+                                   ("none", "SIGTERM", None)):
+        child = ManagedProcess()
+        try:
+            child.start(subprocess.Popen, [sys.executable, "-I", "-c", script, os.path.abspath(__file__),
+                                           binary, str(threads), first, later],
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+            output = child.proc.communicate(timeout=20)[0]
+        finally:
+            child.close()
+        lines = output.splitlines()
+        groups = [int(line.split()[1]) for line in lines if line.startswith("haproxy ")]
+        survivors = [pid for pid in groups if group_exists(pid)]
+        for pid in survivors:
+            signal_group(pid, signal.SIGKILL)
+        scenario = f"first={first} later={later}"
+        status = child.proc.returncode
+        require(len(groups) == 1 and not survivors, f"{scenario}: HAProxy was not released:\n{output}")
+        if expected is None:
+            require(status == -signal.Signals[later],
+                    f"{scenario}: exit status {status} instead of the default action:\n{output}")
+        else:
+            require(status == 0 and lines[-1:] == [expected], f"{scenario}: exit status {status}:\n{output}")
 
 
 def signal_during_refusal_cleanup(binary, threads):
@@ -2216,7 +2431,7 @@ def signal_during_guard_install(binary, threads):
             proxy = Proxy(binary, threads, listener.getsockname()[1])
 
             def handle(received, frame):
-                cancellation_handler(proxy, proxy.proc, signum, calls)(received, frame)
+                startup_handler(proxy, signum, calls)(received, frame)
 
             def install_and_interrupt(sig, handler):
                 nonlocal injected
@@ -2240,7 +2455,7 @@ def signal_during_guard_install(binary, threads):
                 require(injected and calls == [signum], "installation cancellation was not replayed")
                 require(proxy.proc.returncode is not None and not group_exists(proxy.proc.pid),
                         "HAProxy survived guard installation cancellation")
-                require(proxy.listener.fileno() == -1, "listener survived guard installation cancellation")
+                require(proxy_released(proxy), "guard installation cancellation left proxy resources open")
                 require(signal.getsignal(signum) is handle, "installation did not restore the handler")
             finally:
                 signal.signal = original_signal
@@ -2475,6 +2690,7 @@ def main():
         "client-reset-recovery": reset_client,
         "server-timeout-recovery": server_timeout,
         "delayed-startup": delayed_startup,
+        "slow-launch-readiness": slow_launch_readiness,
         "readiness-timeout": readiness_timeout,
         "cleanup-on-failure": cleanup_on_failure,
         "signal-during-spawn": signal_during_spawn,
@@ -2483,7 +2699,9 @@ def main():
         "signal-before-cleanup-guard": signal_before_cleanup_guard,
         "signal-during-worker-start": signal_during_worker_start,
         "signal-during-origin-start": signal_during_origin_start,
+        "returning-handler-during-startup": returning_handler_during_startup,
         "signal-during-origin-cleanup": signal_during_origin_cleanup,
+        "default-signal-after-interruption": default_signal_after_interruption,
         "signal-during-refusal-cleanup": signal_during_refusal_cleanup,
         "signal-during-expired-clients-cleanup": signal_during_expired_clients_cleanup,
         "accept-during-origin-stop": accept_during_origin_stop,
