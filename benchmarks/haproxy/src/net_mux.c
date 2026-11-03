@@ -88,6 +88,9 @@ int net_errno(void)
 #if defined(NET_MUX_TEST_REPORT_EXIT) && !defined(USE_LINUX)
 #error "NET_MUX_TEST_REPORT_EXIT is only for Linux test builds"
 #endif
+#if defined(NET_MUX_TEST_OWNER_FAILURE) && !defined(USE_LINUX)
+#error "NET_MUX_TEST_OWNER_FAILURE is only for Linux test builds"
+#endif
 #if defined(NET_MUX_TEST_SHARDS) && !defined(NET_MUX_TEST_FD_RANGE)
 #error "NET_MUX_TEST_SHARDS is only for the socket-mux test double"
 #endif
@@ -227,11 +230,85 @@ static struct mux_worker_group *net_mux_group;
 static void (*net_mux_owner_fn)(unsigned int index);
 static __thread struct mux_worker *net_mux_worker;
 
+#if defined(NET_MUX_TEST_OWNER_FAILURE)
+#include <dirent.h>
+#include <unistd.h>
+
+/* TEST BUILDS ONLY: owner NET_MUX_TEST_OWNER_FAILURE, once it reported ready
+ * and served until its stop, fails as an engine's worker teardown may (that
+ * of the Linux engine never does): the join reports it to the controller as
+ * it reports a failed stack_exec_backend_thread_fini(). The owner itself
+ * closes everything it opened, as usual.
+ */
+static __thread int net_mux_test_ready;
+static int net_mux_test_failed;
+
+/* TEST BUILDS ONLY: whether <inode> is a TCP socket of the namespace */
+static int net_mux_test_tcp_inode(unsigned long inode)
+{
+	static const char *const tables[] = { "/proc/self/net/tcp", "/proc/self/net/tcp6" };
+	char line[512];
+	unsigned long found;
+	unsigned int i;
+	FILE *table;
+
+	for (i = 0; i < sizeof(tables) / sizeof(*tables); i++) {
+		table = fopen(tables[i], "r");
+		if (!table)
+			continue;
+		/* the header, then one socket per line, the inode tenth */
+		if (fgets(line, sizeof(line), table)) {
+			while (fgets(line, sizeof(line), table)) {
+				if (sscanf(line, "%*s %*s %*s %*s %*s %*s %*s %*s %*s %lu", &found) == 1 &&
+				    found == inode) {
+					fclose(table);
+					return 1;
+				}
+			}
+		}
+		fclose(table);
+	}
+	return 0;
+}
+
+/* TEST BUILDS ONLY: the number of TCP sockets the process holds, -1 if unknown */
+static int net_mux_test_tcp_sockets(void)
+{
+	char path[64], target[64];
+	struct dirent *entry;
+	unsigned long inode;
+	int count = 0;
+	ssize_t len;
+	DIR *fds;
+
+	fds = opendir("/proc/self/fd");
+	if (!fds)
+		return -1;
+	while ((entry = readdir(fds)) != NULL) {
+		if (entry->d_name[0] == '.')
+			continue;
+		snprintf(path, sizeof(path), "/proc/self/fd/%s", entry->d_name);
+		len = readlink(path, target, sizeof(target) - 1);
+		if (len <= 0)
+			continue;
+		target[len] = 0;
+		if (sscanf(target, "socket:[%lu]", &inode) == 1 && net_mux_test_tcp_inode(inode))
+			count++;
+	}
+	closedir(fds);
+	return count;
+}
+#endif
+
 static void net_mux_owner_entry(struct mux_worker *worker, void *arg)
 {
 	net_mux_worker = worker;
 	net_mux_owner_fn((unsigned int)(uintptr_t)arg);
 	net_mux_worker = NULL;
+#if defined(NET_MUX_TEST_OWNER_FAILURE)
+	if ((uintptr_t)arg == NET_MUX_TEST_OWNER_FAILURE && net_mux_test_ready)
+		__atomic_store_n(&net_mux_test_failed, 1, __ATOMIC_RELEASE);
+#endif
 }
 
 /* The controller entry. HAProxy's startup code leaves on fatal errors through
@@ -386,6 +463,14 @@ int net_mux_join_owners(void)
 		return 0;
 	ret = mux_workers_join(net_mux_group);
 	net_mux_group = NULL;
+#if defined(NET_MUX_TEST_OWNER_FAILURE)
+	if (__atomic_load_n(&net_mux_test_failed, __ATOMIC_ACQUIRE)) {
+		fprintf(stderr, "TEST BUILD: every network owner was joined, owner %d failed after it served; "
+		        "the process holds %d TCP sockets\n", NET_MUX_TEST_OWNER_FAILURE, net_mux_test_tcp_sockets());
+		if (ret == 0)
+			ret = -EIO;
+	}
+#endif
 	return ret;
 }
 
@@ -397,6 +482,9 @@ int net_mux_owner_listen(int listen_fd, int epoll_fd)
 void net_mux_owner_ready(void)
 {
 	mux_worker_ready(net_mux_worker);
+#if defined(NET_MUX_TEST_OWNER_FAILURE)
+	net_mux_test_ready = 1;
+#endif
 }
 
 void net_mux_yield(void)

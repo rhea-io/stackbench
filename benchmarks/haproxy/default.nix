@@ -238,6 +238,19 @@ let
     pname = "haproxy-socket-mux-linux-owner-identity-probe";
   };
 
+  # TEST BUILD: the Linux variant whose owner 1, once it reported ready and
+  # served until its stop, fails as an engine's worker teardown may (that of
+  # the Linux engine never does), so that the controller's evalsync abort
+  # after the measurement started runs where no engine fails (tests.linux).
+  # It reports the join, the process's TCP sockets then, and how the
+  # controller entry and the executor returned.
+  ownerFailureProbe = makeSocketMuxHaproxy {
+    backend = "linux";
+    compiler = "gcc";
+    define = "-DNET_MUX_TEST_OWNER_FAILURE=1 -DNET_MUX_TEST_REPORT_EXIT";
+    pname = "haproxy-socket-mux-linux-owner-failure-probe";
+  };
+
   # SIMULATION ONLY: the same patched HAProxy linked against a hermetic
   # socket-mux double instead of an engine, with ownership assertions
   # (DEBUG_STRICT=2) enabled. Used by the contract tests only. TEST OVERRIDES
@@ -340,19 +353,23 @@ let
     '';
     # Real Linux socket-mux variant with evalsync coordination; the gVisor
     # and Seastar builds only show their engine refusing to start without a
-    # device, and the identity probe a refused owner (TEST BUILD).
+    # device, the identity probe a refused owner and the failure probe the
+    # abort reported once an owner failed after the measurement started
+    # (TEST BUILDS).
     linux = pkgs.runCommand "haproxy-linux-runtime" {
       nativeBuildInputs = [ pkgs.coreutils ];
     } ''
       timeout 900 ${evalsync.python}/bin/python -B ${./tests}/linux.py ${linux}/bin/haproxy \
         --gvisor ${variants.gvisor}/bin/haproxy \
         --seastar ${variants.seastar}/bin/haproxy \
-        --owner-identity-probe ${ownerIdentityProbe}/bin/haproxy
+        --owner-identity-probe ${ownerIdentityProbe}/bin/haproxy \
+        --owner-failure-probe ${ownerFailureProbe}/bin/haproxy
       touch "$out"
     '';
   };
 in
 variants // {
-  inherit stock source makeHaproxy tests ownerDouble ownerLimitProbe reservationProbe ownerIdentityProbe;
+  inherit stock source makeHaproxy tests ownerDouble ownerLimitProbe reservationProbe ownerIdentityProbe
+    ownerFailureProbe;
   default = linux;
 }

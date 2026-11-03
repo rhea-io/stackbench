@@ -3,6 +3,7 @@
 
     linux.py <haproxy socket-mux linux variant> [--gvisor <gvisor variant>]
              [--seastar <seastar variant>] [--owner-identity-probe <test build>]
+             [--owner-failure-probe <test build>]
 
 Real traffic on loopback, no simulation. With one and two network owners and
 evalsync coordination:
@@ -20,7 +21,13 @@ With the Seastar variant, only its refusal to start without Seastar's native
 network stack is checked: no Seastar network runs in the build sandbox, so
 this is no evidence for the native stack. The owner identity probe (TEST
 BUILD, the Linux variant whose owner 1 claims to run on another shard) checks
-that such an owner aborts the startup.
+that such an owner aborts the startup. The owner failure probe (TEST BUILD,
+the Linux variant whose owner 1 fails once it served until its stop, as an
+engine's worker teardown may) checks the report of an owner failing after
+the measurement started: an evalsync abort (ERROR, never the end of
+measurement or DONE), a non-zero exit within bounded time once every owner
+was joined with no TCP socket left, and the ports released; with one owner,
+where owner 1 does not exist, the same build stops with DONE.
 """
 
 import os
@@ -419,9 +426,106 @@ backend be
                 "[socket-mux:owner-identity]" in text, "the owner identity was not checked:\n" + text)
 
 
+# Printed by the owner failure probe (NET_MUX_TEST_OWNER_FAILURE and
+# NET_MUX_TEST_REPORT_EXIT, net_mux.c) and by the controller (03 patch).
+JOINED = ("TEST BUILD: every network owner was joined, owner 1 failed after it served; "
+          "the process holds 0 TCP sockets")
+OWNER_FAILED = "a network owner failed (Input/output error)"
+RETURNED = "TEST BUILD: the controller entry returned {0}, then the socket-mux executor returned {0}"
+
+
+def owner_failure(probe, tmp):
+    """TEST BUILD whose owner 1 fails once it served until its stop. With two
+    owners, ready and measuring, both serving: on SIGTERM the failure reaches
+    the controller through the join, which must report an evalsync abort,
+    the coordinator seeing ERROR after MEASURING and never the end of
+    measurement or DONE, then exit 1 within bounded time once every owner
+    was joined with no TCP socket left (owners close what they opened), the
+    executor returning after it; the ports can be bound again and no
+    process remains. With one owner (owner 1 does not exist) the same build
+    stops with DONE and exit 0: the abort comes from the failure."""
+    echo, web = Origin("echo"), Origin("web")
+    for owners in (2, 1):
+        experiment = "haproxy-owner-failure-" + uuid.uuid4().hex
+        manager = ExperimentManager(experiment, 1)
+        tcp_port, http_port = free_port(), free_port()
+        path = tmp / f"owner-failure-{owners}.cfg"
+        path.write_text(config(owners, tcp_port, http_port, echo.port, web.port))
+        log = (tmp / f"owner-failure-{owners}.log").open("w+")
+        proc = subprocess.Popen([probe, "-f", str(path)], env=coordinated_env(experiment),
+                                stdout=log, stderr=subprocess.STDOUT)
+        try:
+            manager.wait_for_all_measuring(timeout=20)
+            require(proc.poll() is None, "HAProxy exited during startup")
+            require(manager.all_workers_entered_measurement(), "readiness or measurement not reported")
+            listeners = tcp_sockets(proc.pid, listening=True, ports={tcp_port, http_port})
+            require(len(listeners) == 2 * owners, f"{len(listeners)} listeners when ready instead of {2 * owners}")
+            deadline = time.monotonic() + 60
+            probes = owners_seen(http_port, owners, deadline)
+            tcp_half_close(tcp_port, 65536 + 7, deadline)
+            http_half_close(http_port, 4097, deadline)
+            wait_quiet(proc.pid, listeners, deadline)
+            threads = counts(proc.pid)[1]
+            require(threads >= owners + 1, f"{threads} threads for {owners} owners and the controller")
+            proc.send_signal(signal.SIGTERM)
+            started = time.monotonic()
+            try:
+                code = proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                raise AssertionError("still running 15 s after SIGTERM")
+            elapsed = time.monotonic() - started
+            manager.wait_for_end_of_all_workers(timeout=5)
+            state = manager.connected_workers.get(CLIENT)
+            seen = ServiceState.Name(state) if state is not None else "nothing"
+            log.flush()
+            log.seek(0)
+            output = log.read()
+            require(CLIENT in manager.measuring_workers, "the measurement never started")
+            if owners == 2:
+                require(state == ServiceState.ERROR, f"the coordinator saw {seen} instead of the abort (ERROR) "
+                        "after owner 1 failed")
+                require(CLIENT not in manager.measurement_done_workers, "the end of measurement was reported")
+                require(code == 1, f"exit status {code} instead of 1 after the owner failure")
+                for line in (JOINED, OWNER_FAILED, RETURNED.format(1)):
+                    require(line in output, f"missing '{line}' in the output:\n{output}")
+                require(output.index(JOINED) < output.index(OWNER_FAILED), "the failure was reported before the join")
+            else:
+                require(code == 0, f"exit status {code} with one owner, which never fails")
+                require(state == ServiceState.DONE and CLIENT in manager.measurement_done_workers,
+                        f"the coordinator saw {seen} instead of the end of measurement and DONE")
+                require("owner 1 failed" not in output and OWNER_FAILED not in output and RETURNED.format(0) in output,
+                        f"one owner did not stop cleanly:\n{output}")
+            require(not os.path.exists(f"/proc/{proc.pid}"), "HAProxy's process remains")
+            for port in (tcp_port, http_port):
+                with socket.socket() as released:
+                    released.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    released.bind((HOST, port))
+                    released.listen()
+            if owners == 2:
+                print(f"PASS owner 1 failing after the measurement started (TEST BUILD), owners=2: ready and "
+                      f"measuring, both owners served within {probes} connections; after SIGTERM every owner was "
+                      f"joined with 0 TCP sockets left, evalsync abort (MEASURING then ERROR, no end of "
+                      f"measurement, no DONE), exit {code} after {elapsed:.2f} s, executor returned, ports "
+                      "released", flush=True)
+            else:
+                print(f"PASS the same TEST BUILD with one owner (no owner 1 to fail): SIGTERM exit 0 after "
+                      f"{elapsed:.2f} s with evalsync DONE and the end of measurement", flush=True)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            log.seek(0)
+            output = log.read()
+            log.close()
+            if sys.exc_info()[0] is not None:
+                print(output, flush=True)
+            manager.cleanup()
+
+
 def main():
     args = sys.argv[1:]
-    options = {"--gvisor": None, "--seastar": None, "--owner-identity-probe": None}
+    options = {"--gvisor": None, "--seastar": None, "--owner-identity-probe": None,
+               "--owner-failure-probe": None}
     if not args or args[0] in options:
         sys.exit(__doc__)
     binary = args.pop(0)
@@ -436,7 +540,9 @@ def main():
         for owners in (1, 2):
             run_case(binary, tmp, owners)
         failures(binary, options["--gvisor"], options["--seastar"], options["--owner-identity-probe"], tmp)
-    print("PASS bounded startup failures, never reported ready", flush=True)
+        print("PASS bounded startup failures, never reported ready", flush=True)
+        if options["--owner-failure-probe"]:
+            owner_failure(options["--owner-failure-probe"], tmp)
 
 
 if __name__ == "__main__":
