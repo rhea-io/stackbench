@@ -3016,6 +3016,17 @@ vppcom_epoll_create (void)
   return vcl_session_handle (vep_session);
 }
 
+/* Peer FIN received while the local side can still send. Like a Linux
+ * socket in CLOSE_WAIT, the session stays readable (EOF) and writable:
+ * epoll reports it EPOLLIN|EPOLLRDHUP per interest, never EPOLLHUP, and
+ * keeps its registration armed until both directions are closed. */
+always_inline u8
+vcl_session_is_half_closed (vcl_session_t *s)
+{
+  return (s->session_state == VCL_STATE_VPP_CLOSING &&
+	  !(s->flags & VCL_SESSION_F_WR_SHUTDOWN));
+}
+
 static void
 vcl_epoll_ctl_add_unhandled_event (vcl_worker_t *wrk, vcl_session_t *s,
 				   u32 is_epollet, session_evt_type_t evt)
@@ -3195,11 +3206,28 @@ vppcom_epoll_ctl (uint32_t vep_handle, int op, uint32_t session_handle,
 	vcl_session_del_want_deq_ntf (s, SVM_FIFO_WANT_DEQ_NOTIF_IF_FULL);
 
       /* Generate EPOLLIN if session read ready and event was not on */
-      if ((event->events & EPOLLIN) && !(s->vep.ev.events & EPOLLIN) &&
-	  (vcl_session_read_ready (s) > 0))
+      if ((event->events & EPOLLIN) && !(s->vep.ev.events & EPOLLIN))
 	{
-	  vcl_epoll_ctl_add_unhandled_event (wrk, s, event->events & EPOLLET,
-					     SESSION_IO_EVT_RX);
+	  if (vcl_session_read_ready (s) > 0)
+	    vcl_epoll_ctl_add_unhandled_event (wrk, s, event->events & EPOLLET,
+					       SESSION_IO_EVT_RX);
+	  else if (vcl_session_is_half_closed (s))
+	    {
+	      /* The peer's FIN was already notified: EOF is readable */
+	      if (!(event->events & EPOLLET))
+		{
+		  if (s->vep.lt_next == VCL_INVALID_SESSION_INDEX)
+		    vcl_epoll_lt_add (wrk, s);
+		}
+	      else
+		{
+		  session_event_t e = { 0 };
+		  e.event_type = SESSION_CTRL_EVT_DISCONNECTED;
+		  e.session_index = s->session_index;
+		  e.postponed = 1;
+		  vec_add1 (wrk->unhandled_evts_vector, e);
+		}
+	    }
 	}
       s->vep.et_mask = VEP_DEFAULT_ET_MASK;
       s->vep.ev = *event;
@@ -3388,6 +3416,25 @@ vcl_epoll_wait_handle_mq_event (vcl_worker_t * wrk, session_event_t * e,
 	}
       sid = s->session_index;
       session_events = s->vep.ev.events;
+      if (vcl_session_is_half_closed (s))
+	{
+	  /* Only the peer's sending side closed: report EOF per interest and
+	   * stay armed, so TX dequeue events keep delivering EPOLLOUT. With
+	   * OUT-only interest there is nothing to report. A postponed event
+	   * is drained right before the LT rescan of the same epoll_wait, so
+	   * LT sessions are only listed and reported once, by the rescan. */
+	  if (!(session_events & (EPOLLIN | EPOLLRDHUP)))
+	    break;
+	  if (e->postponed && !(session_events & (EPOLLET | EPOLLONESHOT)))
+	    {
+	      vcl_epoll_lt_add (wrk, s);
+	      break;
+	    }
+	  add_event = 1;
+	  events[*num_ev].events = session_events & (EPOLLIN | EPOLLRDHUP);
+	  session_evt_data = s->vep.ev.data.u64;
+	  break;
+	}
       add_event = 1;
       if (EPOLLRDHUP & session_events)
 	{
@@ -3664,9 +3711,24 @@ vcl_epoll_wait_handle_lt (vcl_worker_t *wrk, struct epoll_event *events,
 	}
       if (!add_event && s->session_state > VCL_STATE_READY)
 	{
-	  add_event = 1;
-	  evt_flags |= EPOLLHUP | EPOLLRDHUP;
-	  evt_data = s->vep.ev.data.u64;
+	  if (vcl_session_is_half_closed (s))
+	    {
+	      /* Nothing to read or write yet: the FIN keeps it readable per
+	       * interest. Without such interest it leaves the list armed, as
+	       * a READY session under backpressure, until a TX dequeue. */
+	      evt_flags = s->vep.ev.events & (EPOLLIN | EPOLLRDHUP);
+	      if (evt_flags)
+		{
+		  add_event = 1;
+		  evt_data = s->vep.ev.data.u64;
+		}
+	    }
+	  else
+	    {
+	      add_event = 1;
+	      evt_flags |= EPOLLHUP | EPOLLRDHUP;
+	      evt_data = s->vep.ev.data.u64;
+	    }
 	}
       if (add_event)
 	{

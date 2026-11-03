@@ -30,21 +30,63 @@ let
           '';
         });
         osRelease = pkgs.writeText "vpp-os-release" "ID=nixos\n";
+        # SIMULATED VCL epoll half-close regression tests: this tree's VCL
+        # sources against the built package's vppinfra/svm headers and
+        # libraries. No VPP process, privileges, hugepages or NIC are needed.
+        vclEpollHalfClose = vpp: stdenv.mkDerivation {
+          pname = "vpp-vcl-epoll-half-close-test";
+          inherit (vpp) version;
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [ ./tests/vcl_epoll_half_close.c ./src/vcl ];
+          };
+          dontConfigure = true;
+          env.NIX_CFLAGS_COMPILE = "-Wno-error -Wno-array-bounds -Wno-maybe-uninitialized";
+          sanitizeFlags = pkgs.lib.optionalString (sanitizer == "address") "-fsanitize=address";
+          hardeningDisable = [ "all" ];
+          # CLIB_DEBUG also checks VCL's own ASSERTs.
+          buildPhase = ''
+            runHook preBuild
+            $CC -DCLIB_DEBUG=1 -O2 -g -Wall -Wno-address-of-packed-member $sanitizeFlags \
+              -Isrc -I${vpp}/include -o vcl_epoll_half_close \
+              tests/vcl_epoll_half_close.c src/vcl/vcl_private.c src/vcl/vcl_cfg.c \
+              src/vcl/vcl_bapi.c src/vcl/vcl_sapi.c \
+              -L${vpp}/lib -Wl,-rpath,${vpp}/lib \
+              -lvppinfra -lsvm -lvlibmemoryclient -lvlibapi -lrt -lpthread
+            runHook postBuild
+          '';
+          doCheck = true;
+          checkPhase = ''
+            runHook preCheck
+            ASAN_OPTIONS=detect_leaks=0 ./vcl_epoll_half_close > vcl_epoll_half_close.log 2>&1 \
+              || { cat vcl_epoll_half_close.log; exit 1; }
+            cat vcl_epoll_half_close.log
+            runHook postCheck
+          '';
+          installPhase = ''
+            install -Dm755 vcl_epoll_half_close "$out/bin/vcl_epoll_half_close"
+            install -Dm644 vcl_epoll_half_close.log "$out/share/vcl_epoll_half_close.log"
+          '';
+        };
       in
-      stdenv.mkDerivation rec {
+      stdenv.mkDerivation (finalAttrs: {
         pname = "vpp";
         version = "25.06";
         # FDio/vpp 1573e751c5478d3914d26cdde153390967932d6b
         # sha256-BuHKPQA4qHoADqBg2IztlzUMpbvYKK5uH7ktChSW5vk= (native patches integrated)
-        src = pkgs.lib.cleanSource ./.;
-        sourceRoot = "${src.name}/src";
+        # Stackbench's own tests (./tests) are not part of the VPP build.
+        src = pkgs.lib.cleanSourceWith {
+          src = pkgs.lib.cleanSource ./.;
+          filter = path: _type: path != toString ./tests;
+        };
+        sourceRoot = "${finalAttrs.src.name}/src";
         postPatch = ''
           patchShebangs scripts/
           substituteInPlace pkg/CMakeLists.txt \
             --replace-fail /etc/os-release ${osRelease}
         '';
         preConfigure = ''
-          echo "${version}-nixos" > scripts/.version
+          echo "${finalAttrs.version}-nixos" > scripts/.version
           scripts/version
           # Keep native TCP/session in vnet; only the DPDK plugin is selected.
           excluded=()
@@ -73,7 +115,12 @@ let
         dontStrip = profiling || pkgs.lib.toLower build_type == "debug";
         enableParallelBuilding = true;
         doCheck = false;
-        passthru = { inherit dpdk; };
+        passthru = {
+          inherit dpdk;
+          # Kept out of doCheck so every VPP configuration builds as before:
+          # nix build .#stacks.vpp.default.tests.vcl-epoll-half-close
+          tests.vcl-epoll-half-close = vclEpollHalfClose finalAttrs.finalPackage;
+        };
         meta = {
           description = "Native VPP TCP/session engine and VCL with shared DPDK";
           homepage = "https://s3-docs.fd.io/vpp/25.06/";
@@ -81,7 +128,7 @@ let
           platforms = [ "x86_64-linux" ];
           mainProgram = "vpp";
         };
-      };
+      });
 in
 {
   inherit makeVPP;
