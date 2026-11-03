@@ -3,13 +3,20 @@
 hardware evidence: no VM, VF, privilege or userspace stack is involved.
 
     runtime_selftest.py [--haproxy LINUX_VARIANT] [--owner-limit-probe PROBE] [--fstack-rule TEXT]
+                        [--debugger GDB]
 
 The unit tests cover profile discovery and derivation, the profile and
 artifact policies, the read-only preflight (with a mode-000 directory), the
 matrix plan and its time bounds, the guest's phase and case budgets (with a
-fake clock), how the matrix continues after failures, the staged files, and
-build_matrix.py's link and failure records. They use fake profiles, records,
-clocks, Nix results and processes.
+fake clock), how the matrix continues after failures, the staged files,
+build_matrix.py's link and failure records, and the guest's diagnostics: the
+slow-path watcher, the bound and isolation of captures (with fake debuggers,
+a fake TAS daemon and a fake stuck HAProxy), the session log receiver, and
+how an interrupted phase is reported. They use fake profiles, records,
+clocks, Nix results, processes and debuggers.
+
+With --debugger (the staged gdb), one capture of a local Python process
+runs with the real debugger: not a stuck HAProxy or TAS daemon.
 
 With --haproxy, the guest Workload (upstream, evalsync readiness, every case,
 stop, release, restart) runs on loopback with the real Linux socket-mux
@@ -27,6 +34,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -168,9 +176,13 @@ class PolicyTests(Checkout):
         self.assertGreaterEqual(matrix.MARGIN_SECONDS, 900)
         self.assertEqual(seconds["run_worst"], seconds["matrix_worst"] + seconds["build_budget"]
                          + matrix.SLACK_SECONDS + matrix.WRAPPER_GRACE)
+        self.assertEqual(matrix.WATCHED, guest.WATCHED)
         for backend in matrix.BACKENDS:
             reject = backend == "fstack"
-            self.assertEqual(matrix.guest_seconds(backend), peer.guest_budget(reject)["total"])
+            self.assertEqual(matrix.guest_seconds(backend),
+                             peer.guest_budget(reject, daemon=backend == "tas")["total"])
+            self.assertEqual(seconds["diagnostics"]["budget"][backend],
+                             (3 if backend == "tas" else 1) * peer.CAPTURE_SECONDS)
             self.assertEqual("unsupported-owners" in peer.guest_budget(reject)["phases"], reject)
             self.assertEqual(seconds["vm_case_worst"][backend], matrix.vm_case_worst(backend))
             # A VM case's commands end <reserve> early: they must hold the VF
@@ -182,7 +194,9 @@ class PolicyTests(Checkout):
         self.assertEqual(matrix.REJECTING, guest.SINGLE_OWNER)
         text = matrix.describe_plan(plan)
         for line in ("worst case", "guest phases", "unsupported-owners 35 (fstack only)",
-                     "traffic: 21 cases", "never shortens a later one"):
+                     "traffic: 21 cases", "never shortens a later one",
+                     f"diagnostics: captures of <= {peer.CAPTURE_SECONDS} s each",
+                     f"{peer.CAPTURE_SECONDS} s (tas {3 * peer.CAPTURE_SECONDS} s) per guest"):
             self.assertIn(line, text)
         with self.assertRaisesRegex(Failure, "leaves"):
             matrix.matrix_plan(self.derived(), list(matrix.BACKENDS), [1, 2], 10000)
@@ -209,14 +223,18 @@ class BudgetTests(unittest.TestCase):
 
     def test_phase_budgets_sum_to_the_guest_total(self):
         for reject in (False, True):
-            budget = peer.guest_budget(reject)
-            self.assertEqual(budget["total"], sum(budget["phases"].values()))
-            # the workload ends early enough for Knot's restoration
-            self.assertEqual(peer.work_seconds(reject) + budget["phases"]["cleanup"], budget["total"])
-            self.assertEqual(sum(v for k, v in budget["phases"].items() if k not in ("setup", "cleanup")),
-                             peer.work_seconds(reject) - peer.SETUP_SECONDS)
+            for daemon in (False, True):
+                budget = peer.guest_budget(reject, daemon)
+                self.assertEqual(budget["total"], sum(budget["phases"].values()))
+                # the workload ends early enough for Knot's restoration
+                self.assertEqual(peer.work_seconds(reject, daemon) + budget["phases"]["cleanup"], budget["total"])
+                self.assertEqual(sum(v for k, v in budget["phases"].items() if k not in ("setup", "cleanup")),
+                                 peer.work_seconds(reject, daemon) - peer.SETUP_SECONDS)
         self.assertEqual(peer.guest_budget(True)["total"] - peer.guest_budget(False)["total"],
                          peer.guest_budget(True)["phases"]["unsupported-owners"])
+        # a watched daemon adds its two captures, nothing else
+        self.assertEqual(peer.guest_budget(daemon=True)["total"] - peer.guest_budget()["total"],
+                         2 * peer.CAPTURE_SECONDS)
 
     def test_phase_budgets_are_the_sums_of_their_waits(self):
         p = peer
@@ -237,10 +255,20 @@ class BudgetTests(unittest.TestCase):
                                  + p.KILL_SECONDS),
             "restart-stop": stop, "restart-release": p.STEP_SECONDS,
             "upstream-stop": p.CONTROL_SECONDS + p.UPSTREAM_EXIT_SECONDS + p.STEP_SECONDS,
+            # HAProxy's capture at its first lifecycle timeout
+            "diagnostics": p.CAPTURE_SECONDS,
             "cleanup": p.CLEANUP_SECONDS}
         self.assertEqual(phases, expected)
         # the phases in the order the guest runs them
         self.assertEqual(list(phases), list(expected))
+        # one capture: two /proc samples, the debugger, its SIGTERM and
+        # SIGKILL waits, its reaping
+        self.assertEqual(p.CAPTURE_SECONDS, p.STEP_SECONDS + p.GDB_SECONDS + 2 * p.DEBUGGER_SIGNAL_WAIT
+                         + p.REAP_SECONDS)
+        self.assertGreaterEqual(p.STEP_SECONDS, guest.SAMPLE_GAP + 0.25)
+        self.assertEqual(p.capture_allowance(), dict(haproxy=1))
+        self.assertEqual(p.capture_allowance(daemon=True), dict(haproxy=1, daemon=2))
+        self.assertEqual(p.guest_budget(daemon=True)["phases"]["diagnostics"], 3 * p.CAPTURE_SECONDS)
 
     def test_traffic_budget_holds_every_case_deadline(self):
         cases = peer.plan()
@@ -249,14 +277,17 @@ class BudgetTests(unittest.TestCase):
                          sum(peer.case_slot(c["seconds"]) for c in cases) + 2 * peer.CASE_TAIL)
         self.assertEqual(peer.CASE_TAIL, 2 * peer.QUERY_SECONDS + peer.KILL_SECONDS)
 
-    def traffic(self, run_case, clock):
-        """Workload.traffic() on the fake <clock> with a fake run_case."""
+    def traffic(self, run_case, clock, after_case=None):
+        """Workload.traffic() on the fake <clock> with a fake run_case (and
+        fake captures between cases)."""
         with tempfile.TemporaryDirectory(prefix="hm-budget-") as directory:
             workload = guest.Workload(None, directory, python=sys.executable, binary="/bin/true", backend="linux",
                                       owners=1, haproxy_address="127.0.0.1", peer_address="127.0.0.1",
                                       label="[unit test, fake clock]")
             with patch.object(guest.time, "monotonic", lambda: clock[0]), \
-                    patch.object(workload, "run_case", run_case), contextlib.redirect_stdout(io.StringIO()):
+                    patch.object(workload, "run_case", run_case), \
+                    patch.object(workload, "after_case", after_case or workload.after_case), \
+                    contextlib.redirect_stdout(io.StringIO()):
                 return workload.traffic(dict(proc=FakeProcess(), log=Path(directory) / "log"), peer.plan())
 
     def simulate(self, overrun_at=None, stall=True):
@@ -287,6 +318,29 @@ class BudgetTests(unittest.TestCase):
                 self.assertLessEqual(elapsed, peer.TRAFFIC_SECONDS)
         results, given, elapsed = self.simulate(stall=False)
         self.assertEqual(given, planned)
+
+    def test_captures_between_cases_never_shorten_a_later_case(self):
+        """Every case stalls to its deadline, one overruns, and the TAS
+        daemon's two captures (fake, at their bound) come between cases."""
+        planned = [c["seconds"] for c in peer.plan()]
+        names = [c["name"] for c in peer.plan()]
+        clock, given = [1000.0], []
+
+        def run_case(state, case, seconds):
+            given.append(seconds)
+            clock[0] += peer.case_slot(seconds) + (peer.CASE_TAIL if case["name"] == names[5] else 0)
+            return dict(name=case["name"], passed=False, run=True, seconds=seconds)
+
+        def after_case(record):
+            if record["name"] in (names[0], names[-2]):
+                clock[0] += peer.CAPTURE_SECONDS
+                return peer.CAPTURE_SECONDS
+            return 0.0
+
+        results = self.traffic(run_case, clock, after_case)
+        self.assertTrue(all(r["run"] for r in results))
+        self.assertEqual(given, planned)
+        self.assertLessEqual(clock[0] - 1000.0, peer.TRAFFIC_SECONDS + 2 * peer.CAPTURE_SECONDS)
 
     def test_the_traffic_phase_stays_within_its_budget(self):
         # with less time than planned, a case runs shortened (at least
@@ -407,7 +461,8 @@ class AdmissionTests(Checkout):
         self.assertEqual(manifest["roots"]["linux"], ["/nix/store/linux", "/nix/store/tools", "/nix/store/dpdk"])
         self.assertEqual(manifest["roots"]["vpp"][-1], "/nix/store/vpp-libs")
         self.assertEqual(manifest["test_python"], "/nix/store/tools/bin/haproxy-test-python")
-        self.assertEqual(manifest["guest_seconds"], {b: peer.guest_budget(b == "fstack")["total"]
+        self.assertEqual(manifest["debugger"], "/nix/store/tools/bin/haproxy-test-gdb")
+        self.assertEqual(manifest["guest_seconds"], {b: peer.guest_budget(b == "fstack", b == "tas")["total"]
                                                      for b in matrix.BACKENDS})
         self.assertEqual(manifest["case_seconds"], {b: matrix.case_seconds(b) for b in matrix.BACKENDS})
         self.assertGreater(manifest["timeout"], manifest["matrix_plan"]["seconds"]["matrix_worst"])
@@ -558,7 +613,8 @@ class ExecutionTests(Checkout):
         plan = matrix.matrix_plan(profile, list(backends), [1, 2], matrix.DEFAULT_TIMEOUT)
         manifest = dict(profile=profile, artifact_root=str(root), backends=list(backends), workers=[1, 2],
                         builds={b: dict(backend=b) for b in backends}, build_failures=failures or {},
-                        matrix_plan=plan, test_python=sys.executable, timeout=3600, expires=time.time() + 3600,
+                        matrix_plan=plan, test_python=sys.executable, debugger="/fake/haproxy-test-gdb",
+                        timeout=3600, expires=time.time() + 3600,
                         case_seconds={b: matrix.case_seconds(b) for b in backends},
                         guest_seconds={b: matrix.guest_seconds(b) for b in backends},
                         boot_seconds=1, source={}, roots={b: [] for b in backends})
@@ -574,6 +630,8 @@ class ExecutionTests(Checkout):
             def execute(self):
                 key = f"{self.m['backend']}-{self.m['workers']}"
                 leased.append(key)
+                # the guest gets the staged debugger
+                assert self.m["debugger"] == "/fake/haproxy-test-gdb", self.m
                 lifecycle = dict(stop=dict(passed=True))
                 if self.m["backend"] == "fstack":
                     lifecycle["unsupported-owners"] = dict(passed=True, workers=2, rejection="rejected")
@@ -716,6 +774,22 @@ class StagingTests(unittest.TestCase):
             self.assertIn(f"backend {name}\n", text)
             self.assertIn(f"server upstream 198.18.0.2:{port}\n", text)
         self.assertIn("set-header x-owner %[thread]", text)
+        self.assertNotIn("log", text)
+        logged = peer.haproxy_config(1, "198.18.0.1", "198.18.0.2", log="127.0.0.1:5514")
+        self.assertIn("defaults\n    log 127.0.0.1:5514 format raw local0 info\n", logged)
+        self.assertEqual(logged.count("    option tcplog\n"), 2)
+        self.assertEqual(logged.count("    option httplog\n"), 2)
+        self.assertEqual(logged.count("    log-format \""), 4)
+        # bytes from and to the client, termination state, timers and events
+        for field in ("U=%U", "B=%B", "ts=%ts", "Tt=%Tt", "Tc=%Tc", "tevts=%[term_events]"):
+            self.assertIn(field, peer.TCP_LOG_FORMAT)
+            self.assertIn(field, peer.HTTP_LOG_FORMAT)
+        for field in ("ts=%tsc", "TR=%TR", "Ta=%Ta", "ST=%ST", "%{+Q}r"):
+            self.assertIn(field, peer.HTTP_LOG_FORMAT)
+        # the targets the socket-mux validator rejects are never used
+        for line in logged.splitlines():
+            if line.startswith("    log "):
+                self.assertNotRegex(line, r"stdout|stderr|fd@|ring@|backend@|tcp@")
 
     def test_fstack_owner_rule_matches_the_build(self):
         if ARGS.fstack_rule is None:
@@ -828,6 +902,55 @@ class GuestTests(unittest.TestCase):
             self.assertEqual((stop["passed"], stop["budget"]), (False, peer.stop_bound()))
             self.assertIn("ZeroDivisionError", stop["error"])
 
+    def test_an_interrupted_phase_is_reported_and_raised(self):
+        """An Interrupted (a signal or the guest deadline) used to surface as
+        KeyError: 'error' from the phase's own report."""
+        with tempfile.TemporaryDirectory() as directory:
+            workload = self.workload(directory)
+            clock = [0.0]
+
+            def interrupted(record):
+                raise guest.Interrupted("guest case interrupted/deadline")
+
+            def late(record):
+                clock[0] += workload.budget["release"] + 1
+                raise guest.Interrupted("guest case interrupted/deadline")
+
+            with patch.object(guest.time, "monotonic", lambda: clock[0]), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(guest.Interrupted, "interrupted/deadline"):
+                    workload.phase("stop", interrupted)
+                with self.assertRaises(guest.Interrupted):
+                    workload.phase("release", late)
+            stop = workload.result["lifecycle"]["stop"]
+            self.assertEqual((stop["passed"], stop["interrupted"]), (False, True))
+            self.assertEqual(stop["error"], "interrupted: Interrupted: guest case interrupted/deadline")
+            release = workload.result["lifecycle"]["release"]
+            self.assertTrue(release["error"].startswith("interrupted: Interrupted: "))
+            self.assertIn("beyond its", release["error"])
+
+    def test_captures_are_not_counted_in_a_phase(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workload = self.workload(directory)
+            clock = [0.0]
+
+            def stuck(captured):
+                def function(record):
+                    # the phase's own work at its budget, and a capture
+                    clock[0] += workload.budget["stop"] + captured
+                    workload.diagnostics.seconds += peer.CAPTURE_SECONDS
+                return function
+
+            with patch.object(guest.time, "monotonic", lambda: clock[0]), contextlib.redirect_stdout(io.StringIO()):
+                workload.phase("stop", stuck(peer.CAPTURE_SECONDS))
+                workload.phase("restart-stop", stuck(peer.CAPTURE_SECONDS + 1))
+            stop = workload.result["lifecycle"]["stop"]
+            self.assertEqual((stop["passed"], stop["diagnostics_seconds"]), (True, peer.CAPTURE_SECONDS))
+            again = workload.result["lifecycle"]["restart-stop"]
+            self.assertFalse(again["passed"])
+            self.assertRegex(again["error"], rf"^took {workload.budget['restart-stop'] + 1}(\.0)? s besides "
+                             rf"{peer.CAPTURE_SECONDS}(\.0)? s of diagnostics, beyond its "
+                             rf"{workload.budget['restart-stop']} s budget$")
+
     def test_vf_counters_and_kernel_listeners(self):
         self.assertEqual(guest.vf_delta(dict(rx_packets=1, tx_packets=2), dict(rx_packets=5, tx_packets=2)),
                          dict(rx_packets=4, tx_packets=0))
@@ -840,6 +963,302 @@ class GuestTests(unittest.TestCase):
             listener.listen()
             self.assertEqual(len(guest.kernel_listeners(os.getpid(), "127.0.0.1", [port])), 1)
             self.assertEqual(guest.kernel_listeners(os.getpid(), "127.0.0.2", [port]), [])
+
+
+# A fake debugger (unit tests only): reports the process it was given, then
+# exits 0 ('ok'), fails ('fail'), hangs ignoring SIGTERM ('hang'), or stops
+# its process and hangs ('stop-and-hang', as a debugger killed mid-attach).
+FAKE_DEBUGGER = """import os, signal, sys, time
+mode, pid = sys.argv[1], int(sys.argv[sys.argv.index("-p") + 1])
+print("[fake debugger, unit test] attached to", pid, flush=True)
+print("Thread 1 (LWP %d)" % pid, flush=True)
+print("#0  fake_frame ()", flush=True)
+if mode == "fail":
+    sys.exit(1)
+if mode in ("hang", "stop-and-hang"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if mode == "stop-and-hang":
+        os.kill(pid, signal.SIGSTOP)
+    time.sleep(60)
+"""
+
+# A fake TAS daemon (unit tests only): names its slow-path thread, prints
+# four slow-path stats lines, then falls silent as a stopped slow path does.
+FAKE_DAEMON = """import os, time
+print("slow_thread=%d" % os.getpid(), flush=True)
+for i in range(4):
+    print("stats: drops=0(0) k_rexmit=0(0) ecn=0(0) acks=%d(1)" % i, flush=True)
+    time.sleep(0.1)
+time.sleep(60)
+"""
+
+# A fake HAProxy stuck at stop (unit tests only): ignores SIGTERM and SIGINT.
+FAKE_STUCK = """import signal, time
+for sig in (signal.SIGTERM, signal.SIGINT):
+    signal.signal(sig, signal.SIG_IGN)
+print("ready", flush=True)
+time.sleep(60)
+"""
+
+
+def wait_for(predicate, seconds=10):
+    end = time.monotonic() + seconds
+    while not predicate():
+        if time.monotonic() >= end:
+            raise AssertionError("timed out waiting")
+        time.sleep(0.05)
+
+
+class DiagnosticsTests(unittest.TestCase):
+    """runtime_guest's diagnostics with fake debuggers, a fake TAS daemon and
+    a fake stuck HAProxy (local Python processes): never hardware evidence."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="hm-diag-")
+        self.dir = Path(self.tmp.name)
+        self.cmd = Commands(self.dir, time.monotonic() + 300)
+        (self.dir / "fake_debugger.py").write_text(FAKE_DEBUGGER)
+        self.quiet = contextlib.redirect_stdout(io.StringIO())
+        self.quiet.__enter__()
+
+    def tearDown(self):
+        self.quiet.__exit__(None, None, None)
+        self.cmd.cleanup()
+        self.tmp.cleanup()
+
+    def debugger(self, mode):
+        return [sys.executable, "-I", str(self.dir / "fake_debugger.py"), mode]
+
+    def process(self, code, name, ready=None):
+        proc, log = self.cmd.start([sys.executable, "-I", "-c", code], name)
+        if ready:
+            wait_for(lambda: ready in log.read_text())
+        return proc, log
+
+    def workload(self, **options):
+        return guest.Workload(self.cmd, self.dir, python=sys.executable, binary="/bin/true", backend="tas",
+                              owners=1, haproxy_address="127.0.0.1", peer_address="127.0.0.1",
+                              label="[unit test, fake processes]", **options)
+
+    def test_slow_path_watcher_notes_one_stall_after_the_first_line(self):
+        log = self.dir / "daemon.log"
+        log.write_text("EAL: probing\nslow_thread=7\n")
+        clock, events = [0.0], []
+        watcher = guest.SlowPathWatcher(log, events.append, stall=4, clock=lambda: clock[0])
+
+        def advance(seconds, text=""):
+            clock[0] += seconds
+            with log.open("a") as handle:
+                handle.write(text)
+            return watcher.check()
+
+        # silent before its first stats line: not armed
+        self.assertIsNone(advance(10))
+        stats = "stats: drops=0(0) k_rexmit=0(0) ecn=0(0) acks=1(1)\n"
+        for _ in range(5):
+            self.assertIsNone(advance(1, stats))
+        # a line split across two reads counts once
+        self.assertIsNone(advance(1, stats[:9]))
+        self.assertIsNone(advance(1, stats[9:]))
+        self.assertEqual(watcher.lines, 6)
+        self.assertIsNone(advance(3.9))
+        event = advance(0.2)
+        self.assertEqual((event["stats_lines"], event["threshold"]), (6, 4))
+        self.assertGreaterEqual(event["silent_for"], 4)
+        self.assertIn("acks=1(1)", event["last_line"])
+        # reported once; a later line is recorded as the resumption
+        self.assertIsNone(advance(30))
+        self.assertIsNone(advance(1, stats))
+        self.assertEqual(events, [event])
+        self.assertEqual(event["resumed_after"], 35.1)
+        self.assertEqual(watcher.stop()["stall"], event)
+
+    def test_slow_path_watcher_thread_survives_a_failing_callback(self):
+        log = self.dir / "daemon.log"
+        log.write_text("stats: drops=0(0)\n")
+
+        def failing(event):
+            raise RuntimeError("callback failure")
+
+        watcher = guest.SlowPathWatcher(log, failing, stall=0.3, poll=0.05)
+        watcher.start()
+        wait_for(lambda: watcher.event is not None, 5)
+        summary = watcher.stop()
+        self.assertFalse(watcher.is_alive())
+        self.assertIn("RuntimeError: callback failure", summary["stall"]["error"])
+        self.assertIsNone(summary["error"])
+
+    def test_captures_are_bounded_isolated_and_leave_the_process_running(self):
+        target, _ = self.process("import time; time.sleep(60)", "target")
+        with patch.object(peer, "GDB_SECONDS", 1):
+            bound = peer.STEP_SECONDS + peer.GDB_SECONDS + 2 * peer.DEBUGGER_SIGNAL_WAIT + peer.REAP_SECONDS
+            for mode, expected in (("ok", "exit status 0"), ("fail", "exit status 1"),
+                                   ("hang", "command timed out"), ("stop-and-hang", "command timed out"),
+                                   ("missing", None)):
+                with self.subTest(mode=mode):
+                    debugger = ["/nonexistent/gdb"] if mode == "missing" else self.debugger(mode)
+                    diagnostics = guest.Diagnostics(self.cmd, self.dir / mode, debugger, dict(haproxy=1))
+                    started = time.monotonic()
+                    record = diagnostics.capture("haproxy", target.pid, [mode], "unit-test")
+                    self.assertLessEqual(time.monotonic() - started, bound)
+                    self.assertLessEqual(record["seconds"], bound)
+                    self.assertAlmostEqual(diagnostics.seconds, record["seconds"], places=2)
+                    # the process still runs, not stopped
+                    self.assertIsNone(target.poll())
+                    wait_for(lambda: not guest.stopped(target.pid), 2)
+                    snapshot = json.loads(Path(record["threads"]).read_text())
+                    self.assertEqual(snapshot["threads"][0]["tid"], target.pid)
+                    self.assertIn("cpu_ticks_between_samples", snapshot["threads"][0])
+                    for name in ("stat", "status", "wchan", "syscall"):
+                        self.assertIn(name, snapshot["threads"][0])
+                    if expected is None:
+                        self.assertIn("FileNotFoundError", record["error"])
+                    else:
+                        self.assertIn(expected, record["debugger"])
+                        self.assertIn(f"attached to {target.pid}", Path(record["backtraces"]).read_text())
+                        self.assertIn("-p", record["debugger_argv"])
+                    if mode.endswith("hang"):
+                        self.assertIn("stopped after 1 s", record["debugger"])
+                    self.assertEqual(record.get("continued", False), mode == "stop-and-hang")
+                    # the allowance is spent: no further capture
+                    self.assertIsNone(diagnostics.capture("haproxy", target.pid, [mode], "unit-test"))
+                    self.assertIsNone(diagnostics.capture("daemon", target.pid, [mode], "unit-test"))
+        # a process that no longer exists: recorded, not raised
+        diagnostics = guest.Diagnostics(self.cmd, self.dir / "gone", self.debugger("ok"))
+        record = diagnostics.capture("haproxy", 2 ** 22 + 1, ["gone"], "unit-test")
+        self.assertTrue(record["threads"].startswith("<"))
+
+    def test_a_stop_timeout_captures_haproxy_before_the_kill(self):
+        workload = self.workload(debugger=self.debugger("ok"))
+        proc, log = self.process(FAKE_STUCK, "fake-haproxy", ready="ready")
+        state = dict(name="haproxy", proc=proc, log=log, manager=None)
+        with patch.object(peer, "STOP_SECONDS", 0.5), patch.object(peer, "SIGNAL_WAIT", 0.5):
+            workload.phase("stop", workload.stop, state, guest.signal.SIGTERM)
+        stop = workload.result["lifecycle"]["stop"]
+        self.assertFalse(stop["passed"])
+        self.assertIn("command timed out", stop["error"])
+        self.assertNotIn("budget", stop["error"])
+        capture, = stop["diagnostics"]
+        self.assertEqual((capture["kind"], capture["pid"], capture["label"]), ("haproxy", proc.pid, "haproxy-stop"))
+        self.assertEqual(capture["reasons"], ["no exit within 0.5 s of SIGTERM"])
+        self.assertEqual(stop["diagnostics_seconds"], capture["seconds"])
+        # captured while it still ran, killed afterwards
+        snapshot = json.loads(Path(capture["threads"]).read_text())
+        self.assertIn(snapshot["threads"][0]["state"], ("S", "R"))
+        self.assertIn(f"attached to {proc.pid}", Path(capture["backtraces"]).read_text())
+        self.assertIsNotNone(proc.poll())
+        # the allowance is spent: a second stuck stop is not captured
+        again, log = self.process(FAKE_STUCK, "fake-haproxy", ready="ready")
+        with patch.object(peer, "STOP_SECONDS", 0.5), patch.object(peer, "SIGNAL_WAIT", 0.5):
+            workload.phase("restart-stop", workload.stop, dict(state, proc=again, log=log), guest.signal.SIGINT)
+        self.assertNotIn("diagnostics", workload.result["lifecycle"]["restart-stop"])
+        self.assertIsNotNone(again.poll())
+
+    def test_the_tas_daemon_is_captured_after_a_stall_and_the_first_failure(self):
+        log = self.dir / "fake-daemon.log"
+        with log.open("wb") as output:
+            daemon = subprocess.Popen([sys.executable, "-I", "-c", FAKE_DAEMON], stdout=output)
+        try:
+            workload = self.workload(debugger=self.debugger("ok"), daemon=dict(pid=daemon.pid, log=log))
+            self.assertEqual(workload.diagnostics.allowance, dict(haproxy=1, daemon=2))
+            self.assertEqual(workload.budget["diagnostics"], 3 * peer.CAPTURE_SECONDS)
+            with patch.object(peer, "STALL_SECONDS", 0.6):
+                workload.start_diagnostics()
+            wait_for(lambda: workload.diagnostics.pending, 10)
+            note = workload.diagnostics.records[0]
+            self.assertEqual((note["kind"], note["reason"]), ("note", "slow-path-stalled"))
+            self.assertEqual(note["event"]["stats_lines"], 4)
+            # the watcher took a /proc snapshot at once, naming the slow path
+            noted = json.loads(Path(note["threads"]).read_text())
+            self.assertEqual([t.get("role") for t in noted["threads"] if t["tid"] == daemon.pid],
+                             ["slow path (slow_thread)"])
+            # captured at the next case boundary, then at the first failure
+            passed = dict(name="case-a", run=True, passed=True)
+            self.assertGreater(workload.after_case(passed), 0)
+            self.assertEqual(passed["diagnostics"][0]["reasons"], ["slow-path-stalled"])
+            not_run = dict(name="case-b", run=False, passed=False)
+            self.assertEqual(workload.after_case(not_run), 0)
+            failed = dict(name="case-c", run=True, passed=False)
+            self.assertGreater(workload.after_case(failed), 0)
+            capture, = failed["diagnostics"]
+            self.assertEqual((capture["kind"], capture["reasons"]), ("daemon", ["first failing case case-c"]))
+            self.assertIn(f"attached to {daemon.pid}", Path(capture["backtraces"]).read_text())
+            later = dict(name="case-d", run=True, passed=False)
+            self.assertEqual(workload.after_case(later), 0)
+            # a later lifecycle timeout: HAProxy only, the daemon's are spent
+            stuck, _ = self.process("import time; time.sleep(60)", "fake-haproxy")
+            captures = workload.stuck("no exit within 15 s of SIGTERM", stuck, "haproxy-stop")
+            self.assertEqual([c["kind"] for c in captures], ["haproxy"])
+            self.assertIsNone(daemon.poll())
+            self.assertFalse(guest.stopped(daemon.pid))
+            workload.close()
+            summary = workload.result["diagnostics"]
+            self.assertEqual(summary["allowance_left"], dict(haproxy=0, daemon=0))
+            self.assertEqual([r["kind"] for r in summary["records"]], ["note", "daemon", "daemon", "haproxy"])
+            self.assertEqual(workload.result["slow_path"]["stall"]["stats_lines"], 4)
+        finally:
+            daemon.kill()
+            daemon.wait()
+
+    def test_a_lifecycle_timeout_takes_the_daemon_capture_left(self):
+        log = self.dir / "quiet-daemon.log"
+        log.write_text("slow_thread=1\n")
+        target, _ = self.process("import time; time.sleep(60)", "fake-daemon")
+        workload = self.workload(daemon=dict(pid=target.pid, log=log))
+        stuck, _ = self.process("import time; time.sleep(60)", "fake-haproxy")
+        captures = workload.stuck("no evalsync readiness within 40 s", stuck, "haproxy-ready")
+        self.assertEqual([(c["kind"], c["reasons"]) for c in captures],
+                         [("haproxy", ["no evalsync readiness within 40 s"]),
+                          ("daemon", ["no evalsync readiness within 40 s"])])
+        self.assertEqual(captures[0]["debugger"], "no debugger: /proc state only")
+        # the first failing case after it is not captured again
+        self.assertEqual(workload.after_case(dict(name="x", run=True, passed=False)), 0)
+
+    def test_session_log_receiver(self):
+        receiver = guest.LogReceiver(self.dir, limit=4)
+        receiver.start()
+        host, port = receiver.target.split(":")
+        self.assertEqual(host, "127.0.0.1")
+
+        def send(data):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.sendto(data, (host, int(port)))
+
+        send(b"before any case\n")
+        wait_for(lambda: receiver.counts["start"] == 1, 5)
+        path = receiver.begin("tcp-large-fragmented")
+        send(b"tcp tcp/upstream U=4194427 B=3145785 ts=--\n")
+        send(b"\xff\xfe undecodable\n")
+        wait_for(lambda: receiver.counts["tcp-large-fragmented"] == 2, 5)
+        receiver.begin("stop/../x")
+        send(b"Proxy tcp stopped\n")
+        send(b"beyond the limit\n")
+        wait_for(lambda: receiver.dropped == 1, 5)
+        summary = receiver.stop()
+        self.assertFalse(receiver.is_alive())
+        self.assertEqual(summary["lines"], {"start": 1, "tcp-large-fragmented": 2, "stop/../x": 1})
+        self.assertEqual((summary["dropped"], summary["error"]), (1, None))
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 2)
+        arrived, line = lines[0].split(" ", 1)
+        self.assertGreater(float(arrived), 0)
+        self.assertEqual(line, "tcp tcp/upstream U=4194427 B=3145785 ts=--")
+        self.assertIn("undecodable", lines[1])
+        # labels never leave the log directory
+        self.assertEqual(sorted(p.name for p in (self.dir / "haproxy-log").iterdir()),
+                         ["start.log", "stop_.._x.log", "tcp-large-fragmented.log"])
+
+    def test_a_workload_writes_the_receiver_into_its_configuration(self):
+        workload = self.workload(session_log=True)
+        workload.start_diagnostics()
+        try:
+            text = workload.write_config("haproxy.cfg", 1).read_text()
+            self.assertIn(f"log {workload.receiver.target} format raw local0 info\n", text)
+            self.assertEqual(workload.mark("owners-served"), str(self.dir / "haproxy-log/owners-served.log"))
+        finally:
+            workload.close()
+        self.assertEqual(workload.result["session_log"]["lines"], {})
+        self.assertIsNone(workload.receiver)
 
 
 class BuildMatrixTests(unittest.TestCase):
@@ -924,9 +1343,24 @@ def loopback(directory, binary, owners, **options):
     return cmd, workload
 
 
+def session_log_evidence(summary):
+    """Whether HAProxy's session lines reached the receiver with the bytes of
+    tcp-large-fragmented (from the client 4 MiB + 123, to it 3 MiB + 57) and
+    an HTTP request path of owners-served."""
+    lines = []
+    for path in sorted(Path(summary.get("directory", "/nonexistent")).glob("*.log")):
+        lines += [(path.stem, line) for line in path.read_text(encoding="utf-8").splitlines()]
+    large = [line for _, line in lines if " U=4194427 B=3145785 " in line and " tcp/upstream " in line]
+    http = [line for _, line in lines if "/c/owners-served/" in line and " ST=200 " in line]
+    ok = bool(large and http) and not summary.get("error")
+    return ok, (f"{len(lines)} session lines in {len(summary.get('lines') or {})} labels; "
+                f"tcp-large-fragmented: {large[0].split(' ', 1)[1] if large else 'MISSING'}")
+
+
 def rehearse(binary, owners):
     with tempfile.TemporaryDirectory(prefix="hm-") as directory:
-        cmd, workload = loopback(directory, binary, owners, label=f"loopback linux owners={owners}")
+        cmd, workload = loopback(directory, binary, owners, label=f"loopback linux owners={owners}",
+                                 session_log=True)
         try:
             passed = workload.run()
         finally:
@@ -938,7 +1372,58 @@ def rehearse(binary, owners):
               f"{result['cases_passed']} of {len(result['case_plan'])} cases, lifecycle "
               f"{sorted(n for n, p in result['lifecycle'].items() if p['passed'])} passed; owners served "
               f"{(owners_case.get('details') or {}).get('owners')} (not VF or userspace-stack evidence)", flush=True)
-        return passed
+        logged, text = session_log_evidence(result.get("session_log") or {})
+        print(f"{'PASS' if logged else 'FAIL'} loopback session log over UDP, owners={owners}: {text}", flush=True)
+        captures = result["diagnostics"]["records"]
+        print(f"{'PASS' if not captures else 'FAIL'} loopback rehearsal took no diagnostic capture: "
+              f"{[c.get('reasons') for c in captures]}", flush=True)
+        return passed and logged and not captures
+
+
+# A process the real debugger may attach to (PR_SET_PTRACER_ANY), as
+# Yama's ptrace scope 1 otherwise only allows ancestors.
+DEBUGGEE = """import ctypes, threading, time
+ctypes.CDLL(None).prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0)
+threading.Thread(target=time.sleep, args=(60,), daemon=True).start()
+print("ready", flush=True)
+time.sleep(60)
+"""
+
+
+def debugger_capture(debugger):
+    """One capture with the staged debugger of a local Python process with
+    two threads (not a stuck HAProxy or TAS daemon): within its bound, both
+    threads' backtraces, the process left running. Where ptrace is not
+    permitted, the refusal must be recorded instead of the backtraces."""
+    with tempfile.TemporaryDirectory(prefix="hm-gdb-") as directory:
+        cmd = Commands(Path(directory), time.monotonic() + 120)
+        try:
+            target, log = cmd.start([sys.executable, "-I", "-c", DEBUGGEE], "debuggee")
+            end = time.monotonic() + 10
+            while "ready" not in log.read_text() and time.monotonic() < end:
+                time.sleep(0.05)
+            diagnostics = guest.Diagnostics(cmd, directory, [debugger])
+            started = time.monotonic()
+            record = diagnostics.capture("haproxy", target.pid, ["self-test"], "self-test")
+            elapsed = time.monotonic() - started
+            text = Path(record["backtraces"]).read_text(errors="replace") if record.get("backtraces") else ""
+            text += Path(record["debugger_log"]).read_text(errors="replace") if record.get("debugger_log") else ""
+            attached = len(re.findall(r"^Thread \d+ ", text, re.M)) == 2 and "#0 " in text
+            refused = bool(re.search(r"ptrace: Operation not permitted", text))
+            running = target.poll() is None and not guest.stopped(target.pid)
+            passed = (elapsed <= peer.CAPTURE_SECONDS and running and (attached or refused)
+                      and "Undefined command" not in text and record.get("debugger") == "exit status 0"
+                      and not record.get("error"))
+            what = ("both threads' backtraces" if attached else "ptrace refused in this environment, recorded"
+                    if refused else "neither backtraces nor a refusal")
+            print(f"{'PASS' if passed else 'FAIL'} capture of a local Python process with the staged debugger "
+                  f"(not HAProxy or TAS): {what}, {record.get('debugger')}, {elapsed:.2f} s of at most "
+                  f"{peer.CAPTURE_SECONDS} s, process {'still running' if running else 'NOT running'}", flush=True)
+            if not passed:
+                print(text[-3000:], flush=True)
+            return passed
+        finally:
+            cmd.cleanup()
 
 
 def rehearse_rejection(probe, rule):
@@ -966,6 +1451,7 @@ def main():
     parser.add_argument("--owner-limit-probe", help="TEST BUILD with F-Stack's owner limit")
     parser.add_argument("--fstack-rule", help="default.nix's fstackOwnerRule")
     parser.add_argument("--owners", default="1,2", help="owner counts of the loopback rehearsal")
+    parser.add_argument("--debugger", help="the staged debugger (tests.vmTools' haproxy-test-gdb)")
     ARGS = parser.parse_args()
     print("Runtime matrix harness unit tests (fakes only; not hardware evidence)", flush=True)
     result = unittest.main(argv=[sys.argv[0]], exit=False, verbosity=2).result
@@ -977,6 +1463,8 @@ def main():
         if not ARGS.fstack_rule:
             parser.error("--owner-limit-probe needs --fstack-rule")
         ok &= rehearse_rejection(ARGS.owner_limit_probe, ARGS.fstack_rule)
+    if ARGS.debugger:
+        ok &= debugger_capture(ARGS.debugger)
     print("PASS runtime matrix harness self-tests" if ok else "FAIL runtime matrix harness self-tests", flush=True)
     return 0 if ok else 1
 

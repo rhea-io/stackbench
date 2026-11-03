@@ -338,11 +338,21 @@ let
     '';
     factory = builtins.seq backendChecks (pkgs.runCommand "haproxy-factory-sanity" { } ''touch "$out"'');
     patches = patchProbe;
-    # The Python of the runtime matrix's guest workload and peers
-    # (tests/runtime_matrix.py), with evalsync.
-    vmTools = pkgs.writeShellScriptBin "haproxy-test-python" ''
-      exec ${evalsync.python}/bin/python "$@"
-    '';
+    # The tools of the runtime matrix's guest (tests/runtime_matrix.py),
+    # staged with its closure: the Python of the guest workload and peers,
+    # with evalsync, and the debugger of its bounded diagnostic captures
+    # (runtime_guest.Diagnostics), from the pinned nixpkgs.
+    vmTools = pkgs.symlinkJoin {
+      name = "haproxy-test-tools";
+      paths = [
+        (pkgs.writeShellScriptBin "haproxy-test-python" ''
+          exec ${evalsync.python}/bin/python "$@"
+        '')
+        (pkgs.writeShellScriptBin "haproxy-test-gdb" ''
+          exec ${pkgs.gdb}/bin/gdb "$@"
+        '')
+      ];
+    };
     contracts = pkgs.runCommand "haproxy-socket-mux-contracts" {
       nativeBuildInputs = [ pkgs.python3 pkgs.coreutils ];
     } ''
@@ -357,13 +367,14 @@ let
       # The runtime matrix harness, in the repository's layout (it imports
       # Knot's mlx5 harness unchanged): unit tests, then its guest workload
       # on loopback with the Linux variant (not VF evidence), and the
-      # rejected second owner with the owner-limit probe (TEST BUILD).
+      # rejected second owner with the owner-limit probe (TEST BUILD), and
+      # one capture of a local process with the staged debugger.
       mkdir -p harness/benchmarks/haproxy harness/benchmarks/knot
       cp -r ${./tests} harness/benchmarks/haproxy/tests
       cp -r ${../knot/tests} harness/benchmarks/knot/tests
       timeout 900 ${tests.vmTools}/bin/haproxy-test-python -B harness/benchmarks/haproxy/tests/runtime_selftest.py \
         --haproxy ${linux}/bin/haproxy --owner-limit-probe ${ownerLimitProbe}/bin/haproxy \
-        --fstack-rule ${lib.escapeShellArg fstackOwnerRule}
+        --fstack-rule ${lib.escapeShellArg fstackOwnerRule} --debugger ${tests.vmTools}/bin/haproxy-test-gdb
       touch "$out"
     '';
     # Real Linux socket-mux variant with evalsync coordination; the gVisor

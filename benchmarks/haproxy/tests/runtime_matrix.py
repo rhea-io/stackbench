@@ -26,6 +26,11 @@ VM assets through 'sudo -n' and changes nothing.
 --plan only prints the matrix plan and its time bounds. It needs no build,
 no privilege and no hardware.
 
+Diagnostics (runtime_guest.py), which never change a result: per-session
+HAProxy log lines, a watch of the TAS slow path, and bounded captures of a
+stuck HAProxy or TAS daemon with the debugger staged in the tool closure
+(tests.vmTools); the guest budget holds their time.
+
 Reused unchanged from benchmarks/knot/tests: mlx5_common (bounded commands,
 process ownership, evidence), mlx5_vm (asset admission, VF lease and
 restoration, VM boot, closure import, collection, artifact scope, the sudo
@@ -89,6 +94,8 @@ WORKERS_BY_BACKEND = {backend: [1] if backend == "fstack" else [1, 2] for backen
 UNSUPPORTED_OWNER_CHECKS = [dict(backend="fstack", workers=2)]
 # runs its guest's explicit rejection of a second owner (runtime_guest.SINGLE_OWNER)
 REJECTING = tuple(check["backend"] for check in UNSUPPORTED_OWNER_CHECKS)
+# whose native daemon the guest watches and captures (runtime_guest.WATCHED)
+WATCHED = ("tas",)
 POLICY_FLAGS = (("require_real_hardware", True), ("allow_skipped_backends", False),
                 ("allow_host_management_changes", False), ("allow_external_harness_execution", False))
 STATE = Path(".cache/haproxy-mlx5")  # in the main checkout, Git-ignored
@@ -115,8 +122,9 @@ SLACK_SECONDS = 120
 
 def guest_seconds(backend):
     """The guest's budget (runtime_peer.guest_budget): a single-owner
-    backend also refuses a second owner."""
-    return runtime_peer.guest_budget(reject=backend in REJECTING)["total"]
+    backend also refuses a second owner, and a watched daemon may be
+    captured."""
+    return runtime_peer.guest_budget(reject=backend in REJECTING, daemon=backend in WATCHED)["total"]
 
 
 def case_seconds(backend):
@@ -225,7 +233,12 @@ def matrix_plan(profile, selected, workers, timeout):
                    restart_case=runtime_peer.RESTART_CASE[2], client_grace=runtime_peer.CLIENT_GRACE,
                    case_overhead=runtime_peer.CASE_OVERHEAD, case_tail=runtime_peer.CASE_TAIL,
                    total=runtime_peer.TRAFFIC_SECONDS)
-    seconds = dict(times=TIMES, guest=runtime_peer.guest_budget(reject=True)["phases"],
+    diagnostics = dict(capture=runtime_peer.CAPTURE_SECONDS, debugger=runtime_peer.GDB_SECONDS,
+                       stall=runtime_peer.STALL_SECONDS,
+                       allowance={b: runtime_peer.capture_allowance(b in WATCHED) for b in selected},
+                       budget={b: runtime_peer.guest_budget(daemon=b in WATCHED)["phases"]["diagnostics"]
+                               for b in selected})
+    seconds = dict(times=TIMES, guest=runtime_peer.guest_budget(reject=True)["phases"], diagnostics=diagnostics,
                    guest_total={b: guest_seconds(b) for b in selected}, traffic=traffic,
                    case_deadline={b: case_seconds(b) for b in selected},
                    vm_case_worst={b: vm_case_worst(b) for b in selected}, matrix_worst=matrix, build_budget=builds,
@@ -265,7 +278,12 @@ def describe_plan(plan):
                  f"{per_backend(s['case_deadline'])}, worst with restoration {per_backend(s['vm_case_worst'])}")
     lines.append("guest phases (s): " + ", ".join(
         f"{name} {value}" + (" (" + ", ".join(REJECTING) + " only)" if name == "unsupported-owners" else "")
-        for name, value in s["guest"].items()))
+        for name, value in s["guest"].items() if name != "diagnostics"))
+    d = s["diagnostics"]
+    lines.append(f"diagnostics: captures of <= {d['capture']} s each (debugger <= {d['debugger']} s), "
+                 f"{per_backend(d['budget'])} per guest, never counted in a phase; HAProxy at its first "
+                 f"lifecycle timeout, a watched daemon ({', '.join(WATCHED)}) after a {d['stall']} s slow-path "
+                 "stall and at the first failing case or lifecycle timeout")
     lines.append(f"traffic: {len(traffic['cases'])} cases with deadlines of {min(deadlines)}-{max(deadlines)} s "
                  f"(sum {sum(deadlines)} s), each with {traffic['client_grace']} s of client grace and "
                  f"{traffic['case_overhead']} s around it, plus 2 x {traffic['case_tail']} s for overruns: "
@@ -585,7 +603,8 @@ def write_case_results(directory, record, build):
         save(results / f"{case['name']}.json",
              dict(identity, case=case, client=json.loads(client.read_text()) if client.is_file() else None))
     save(results / "lifecycle.json", dict(identity, lifecycle=guest.get("lifecycle"), passed=guest.get("passed"),
-                                           error=guest.get("error")))
+                                           error=guest.get("error"), diagnostics=guest.get("diagnostics"),
+                                           slow_path=guest.get("slow_path"), session_log=guest.get("session_log")))
 
 
 def owner_checks(records):
@@ -715,6 +734,7 @@ def execute_manifest(path):
                            case_seconds=manifest["case_seconds"][backend],
                            guest_seconds=manifest["guest_seconds"][backend], boot_seconds=manifest["boot_seconds"],
                            build=manifest["builds"][backend], test_python=manifest["test_python"],
+                           debugger=manifest["debugger"],
                            roots=manifest["roots"][backend])
             runner = HaproxyCase(current, directory, assets)
             record.update(runner.result)
@@ -879,7 +899,8 @@ def main():
         require(remaining > plan["seconds"]["matrix_worst"], "no time left for the matrix after the builds")
         manifest = dict(profile=profile, artifact_root=str(parent), backends=selected, workers=workers,
                         builds=builds, build_failures=failures, matrix_plan=plan,
-                        test_python=tools + "/bin/haproxy-test-python", timeout=max(1, int(remaining)),
+                        test_python=tools + "/bin/haproxy-test-python", debugger=tools + "/bin/haproxy-test-gdb",
+                        timeout=max(1, int(remaining)),
                         expires=time.time() + max(1, remaining),
                         case_seconds={b: case_seconds(b) for b in selected},
                         guest_seconds={b: guest_seconds(b) for b in selected}, boot_seconds=TIMES["boot"],

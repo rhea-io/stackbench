@@ -14,16 +14,25 @@ processes in the peer namespace, on peer CPUs. HAProxy's servers are the
 upstream's listeners. Every phase, Knot's provisioning included, is bounded
 by its budget in runtime_peer.guest_budget(). runtime_selftest.py rehearses
 the same Workload on loopback.
+
+Diagnostics, which never change a result: HAProxy logs one line per session
+to a UDP receiver on the guest's native loopback (LogReceiver); the TAS
+daemon's slow path is watched (SlowPathWatcher); and a stuck HAProxy or TAS
+daemon is captured (Diagnostics: every thread's /proc state and backtraces),
+each capture bounded and within a fixed allowance.
 """
 import argparse
+import collections
 import json
 import math
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import socket
 import sys
+import threading
 import time
 import traceback
 import uuid
@@ -52,6 +61,17 @@ OWNER_TAG = "[socket-mux:owners]"
 FSTACK_OWNER_RULE = "'nbthread' above 1 (the number of network owners this backend runs)"
 # Backends that run a single owner and must refuse a second one.
 SINGLE_OWNER = ("fstack",)
+# Backends whose native daemon's slow path is watched and captured.
+WATCHED = ("tas",)
+# The TAS slow path prints this once a second (slowpath_main,
+# stacks/tas/tas/slow/kernel.c), and its thread id as 'slow_thread=<tid>'.
+SLOW_PATH_MARK = b"stats: drops="
+WATCH_POLL = 0.25
+# Commands of one debugger run, in batch mode on an attached process.
+GDB_COMMANDS = ("set pagination off", "set confirm off", "set print frame-arguments scalars", "info threads",
+                "thread apply all bt full")
+SAMPLE_GAP = 0.5            # between the two /proc samples of a capture
+LOG_LINES = 200000          # session log lines kept, beyond them only counted
 
 
 class Interrupted(BaseException):
@@ -74,13 +94,14 @@ def owner_of(commands, proc):
     return next(o for p, o in commands.owned if p is proc)
 
 
-def kill(commands, proc):
-    """Stops one owned process session, SIGTERM then SIGKILL."""
+def kill(commands, proc, wait=None):
+    """Stops one owned process session, SIGTERM then SIGKILL, waiting <wait>
+    seconds (runtime_peer.SIGNAL_WAIT) after each."""
     owner = owner_of(commands, proc)
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for member in session_members(owner):
             signal_exact(member, sig)
-        end = time.monotonic() + runtime_peer.SIGNAL_WAIT
+        end = time.monotonic() + (runtime_peer.SIGNAL_WAIT if wait is None else wait)
         while session_members(owner) and time.monotonic() < end:
             proc.poll()
             time.sleep(0.05)
@@ -118,6 +139,299 @@ def not_run(case, reason):
     return dict(name=case["name"], mode=case["mode"], passed=False, run=False, error="not run: " + reason)
 
 
+# ---------------------------------------------------------------------------
+# Diagnostics
+# ---------------------------------------------------------------------------
+
+def read_task(task):
+    """One thread's /proc files, each its text or why it could not be read."""
+    entry = dict(tid=int(task.name))
+    for name in ("stat", "status", "wchan", "syscall", "stack"):
+        try:
+            entry[name] = (task / name).read_text(errors="replace")
+        except OSError as error:
+            entry[name] = f"<{error}>"
+    try:
+        head, rest = entry["stat"].rsplit(") ", 1)
+        fields = rest.split()
+        entry.update(comm=head.split(" (", 1)[1], state=fields[0], cpu_ticks=int(fields[11]) + int(fields[12]),
+                     processor=int(fields[36]))
+    except (ValueError, IndexError):
+        pass
+    return entry
+
+
+def threads(pid, roles=None, gap=SAMPLE_GAP):
+    """Every thread of <pid>, from /proc only (nothing is signalled or
+    stopped): stat, status, wchan, syscall and kernel stack, read twice <gap>
+    seconds apart, with the CPU ticks each thread spent in between (a
+    spinning thread spends them, a blocked one does not). <roles> names
+    threads by id."""
+    tasks = Path(f"/proc/{pid}/task")
+    first = {}
+    for task in tasks.iterdir():
+        first[int(task.name)] = read_task(task).get("cpu_ticks")
+    time.sleep(gap)
+    result = []
+    for task in sorted(tasks.iterdir(), key=lambda path: int(path.name)):
+        entry = read_task(task)
+        if entry.get("cpu_ticks") is not None and first.get(entry["tid"]) is not None:
+            entry["cpu_ticks_between_samples"] = entry["cpu_ticks"] - first[entry["tid"]]
+        if roles and entry["tid"] in roles:
+            entry["role"] = roles[entry["tid"]]
+        result.append(entry)
+    return dict(pid=pid, sample_gap=gap, threads=result)
+
+
+def stopped(pid):
+    """Whether a thread of <pid> is stopped or in a tracing stop."""
+    states = []
+    for task in Path(f"/proc/{pid}/task").iterdir():
+        states.append(read_task(task).get("state"))
+    return any(state in ("T", "t") for state in states)
+
+
+def daemon_roles(log):
+    """The TAS daemon's slow-path and fast-path threads, named by its log."""
+    text = Path(log).read_text(errors="replace")
+    roles = {int(tid): "fast path (fast_thread)" for tid in re.findall(r"^fast_thread=(\d+)$", text, re.M)}
+    roles.update({int(tid): "slow path (slow_thread)" for tid in re.findall(r"^slow_thread=(\d+)$", text, re.M)})
+    return roles
+
+
+class Diagnostics:
+    """Captures of a stuck process: every thread's /proc state (threads())
+    and, with a debugger, every thread's backtrace (GDB_COMMANDS).
+
+    They never change a result. A capture never raises an Exception and
+    takes at most runtime_peer.CAPTURE_SECONDS: the debugger is stopped
+    beyond runtime_peer.GDB_SECONDS, and a process it left stopped is
+    continued. Each kind of capture has an allowance
+    (runtime_peer.capture_allowance()); their time is accounted in
+    <seconds>, which the guest's 'diagnostics' budget holds, and the
+    Workload never counts it in a phase or case. Only the main thread
+    captures; a watcher thread may only note() a reason and take a /proc
+    snapshot, which the next checkpoint captures."""
+
+    def __init__(self, cmd, out, debugger=None, allowance=None):
+        self.cmd, self.out = cmd, Path(out) / "diagnostics"
+        self.debugger = list(debugger) if debugger else None
+        self.allowance = dict(runtime_peer.capture_allowance() if allowance is None else allowance)
+        self.seconds = 0.0
+        self.records = []
+        self.pending = []
+        self.lock = threading.Lock()
+        self.counter = 0
+
+    def path(self, name):
+        with self.lock:
+            self.counter += 1
+            self.out.mkdir(parents=True, exist_ok=True)
+            return self.out / f"{self.counter:02d}-{re.sub(r'[^A-Za-z0-9_.-]', '_', name)}"
+
+    def snapshot(self, pid, name, roles=None):
+        """Saves threads() of <pid>; returns the file, or why it failed."""
+        try:
+            path = self.path(name).with_suffix(".threads.json")
+            path.write_text(json.dumps(threads(pid, roles() if callable(roles) else roles), indent=1) + "\n")
+            return str(path)
+        except Exception as error:
+            return f"<{describe(error)}>"
+
+    def note(self, reason, event=None, pid=None, roles=None):
+        """From a watcher thread: a reason for the next checkpoint to
+        capture, with a /proc snapshot taken now."""
+        record = dict(reason=reason, time=time.time(), event=event)
+        if pid is not None:
+            record["threads"] = self.snapshot(pid, "noted-" + reason, roles)
+        with self.lock:
+            self.records.append(dict(kind="note", **record))
+            self.pending.append(reason)
+
+    def take_pending(self):
+        with self.lock:
+            reasons, self.pending = self.pending, []
+        return reasons
+
+    def capture(self, kind, pid, reasons, label, roles=None):
+        """Captures process <pid> for <reasons>, if the allowance of <kind>
+        is not spent. Returns the capture's record, or None."""
+        with self.lock:
+            if self.allowance.get(kind, 0) <= 0:
+                return None
+            self.allowance[kind] -= 1
+        started = time.monotonic()
+        record = dict(kind=kind, pid=pid, reasons=list(reasons), label=label, time=time.time())
+        try:
+            record["threads"] = self.snapshot(pid, f"{kind}-{label}", roles)
+            self.backtraces(pid, f"{kind}-{label}", record)
+        except Exception as error:
+            record["error"] = describe(error)
+        finally:
+            elapsed = time.monotonic() - started
+            record["seconds"] = round(elapsed, 3)
+            self.seconds += elapsed
+            with self.lock:
+                self.records.append(record)
+            print(f"DIAG capture of {kind} {pid} ({'; '.join(reasons)}): {record.get('backtraces')} "
+                  f"{record.get('debugger') or record.get('error', '')} in {record['seconds']} s", flush=True)
+        return record
+
+    def backtraces(self, pid, name, record):
+        """Every thread's backtrace, by the debugger, within GDB_SECONDS,
+        into <record>. On an interruption, the debugger is left to the
+        guest's cleanup."""
+        if not self.debugger:
+            record["debugger"] = "no debugger: /proc state only"
+            return
+        path = self.path(name).with_suffix(".gdb.txt")
+        argv = [*self.debugger, "-nx", "-batch", "-iex", "set debuginfod enabled off",
+                "-iex", "set auto-load safe-path /", *[a for c in GDB_COMMANDS for a in ("-ex", c)], "-p", str(pid)]
+        record.update(debugger="not started", debugger_argv=argv)
+        with path.open("xb") as output:
+            proc, log = self.cmd.start(argv, "debugger", stdout=output)
+        record.update(backtraces=str(path), debugger_log=str(log), debugger="did not finish")
+        try:
+            record["debugger"] = f"exit status {self.cmd.wait(proc, runtime_peer.GDB_SECONDS)}"
+        except Failure as error:
+            record["debugger"] = str(error)
+        if proc.poll() is None:
+            record["debugger"] += f"; stopped after {runtime_peer.GDB_SECONDS} s"
+            kill(self.cmd, proc, runtime_peer.DEBUGGER_SIGNAL_WAIT)
+        # A debugger stopped while it attached may leave <pid> stopped.
+        if stopped(pid):
+            os.kill(pid, signal.SIGCONT)
+            record["continued"] = True
+
+    def summary(self):
+        with self.lock:
+            return dict(debugger=self.debugger, allowance_left=dict(self.allowance), seconds=round(self.seconds, 3),
+                        records=list(self.records))
+
+
+class SlowPathWatcher(threading.Thread):
+    """Watches the TAS slow path through the daemon's log: once its first
+    SLOW_PATH_MARK line was seen, no new one for <stall> seconds is a stall,
+    reported once to <on_stall>(event). A later line is recorded as the
+    resumption. Reads the log only; never raises."""
+
+    def __init__(self, log, on_stall, stall=None, poll=WATCH_POLL, clock=time.monotonic):
+        super().__init__(name="slow-path-watcher", daemon=True)
+        self.log, self.on_stall, self.poll, self.clock = Path(log), on_stall, poll, clock
+        self.stall = runtime_peer.STALL_SECONDS if stall is None else stall
+        self.halt = threading.Event()
+        self.offset, self.partial = 0, b""
+        self.lines, self.last, self.last_line = 0, None, None
+        self.event, self.error = None, None
+
+    def check(self):
+        """Reads what the log gained since the last check; returns the stall
+        event once a stall is noted."""
+        with self.log.open("rb") as source:
+            source.seek(self.offset)
+            data = source.read(1 << 20)
+        self.offset += len(data)
+        lines = (self.partial + data).split(b"\n")
+        self.partial = lines.pop()
+        seen = [line for line in lines if SLOW_PATH_MARK in line]
+        now = self.clock()
+        if seen:
+            if self.event is not None and "resumed_after" not in self.event:
+                self.event["resumed_after"] = round(now - self.last, 3)
+            self.lines += len(seen)
+            self.last, self.last_line = now, seen[-1].decode(errors="replace")
+        elif self.last is not None and self.event is None and now - self.last >= self.stall:
+            self.event = dict(silent_for=round(now - self.last, 3), threshold=self.stall, stats_lines=self.lines,
+                              last_line=self.last_line, log_offset=self.offset, time=time.time())
+            try:
+                self.on_stall(self.event)
+            except Exception as error:
+                self.event["error"] = describe(error)
+            return self.event
+        return None
+
+    def run(self):
+        while not self.halt.wait(self.poll):
+            try:
+                self.check()
+            except Exception as error:
+                self.error = describe(error)
+                return
+
+    def stop(self):
+        self.halt.set()
+        if self.is_alive():
+            self.join(2 * self.poll + 1)
+        return dict(log=str(self.log), stats_lines=self.lines, last_line=self.last_line, stall=self.event,
+                    threshold=self.stall, error=self.error)
+
+
+class LogReceiver(threading.Thread):
+    """HAProxy's per-session log lines (runtime_peer.haproxy_config(log=)),
+    received over UDP on the guest's native loopback. Each line is saved as
+    it arrives, after its arrival time, in <out>/haproxy-log/<label>.log: the
+    label is the case or phase running when it arrived (begin()), so a line
+    arriving after its case ended belongs to the next label, and the lines
+    themselves carry client ports and HTTP request paths. Beyond <limit>
+    lines, lines are only counted. Never raises."""
+
+    def __init__(self, out, address="127.0.0.1", limit=LOG_LINES):
+        super().__init__(name="haproxy-log-receiver", daemon=True)
+        self.out, self.limit = Path(out) / "haproxy-log", limit
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind((address, 0))
+        self.target = "%s:%d" % self.sock.getsockname()
+        self.label = "start"
+        self.counts = collections.Counter()
+        self.files = {}
+        self.dropped = 0
+        self.error = None
+        self.lock = threading.Lock()
+        self.halt = threading.Event()
+
+    def file(self, label):
+        return self.out / (re.sub(r"[^A-Za-z0-9_.-]", "_", label) + ".log")
+
+    def begin(self, label):
+        with self.lock:
+            self.label = label
+        return str(self.file(label))
+
+    def store(self, data, arrived):
+        with self.lock:
+            if sum(self.counts.values()) >= self.limit:
+                self.dropped += 1
+                return
+            label = self.label
+            if label not in self.files:
+                self.out.mkdir(parents=True, exist_ok=True)
+                self.files[label] = self.file(label).open("a", encoding="utf-8")
+            for line in data.decode(errors="replace").splitlines() or [""]:
+                self.files[label].write(f"{arrived:.6f} {line}\n")
+            self.files[label].flush()
+            self.counts[label] += 1
+
+    def run(self):
+        try:
+            while not self.halt.is_set():
+                readable, _, _ = select.select([self.sock], [], [], 0.2)
+                if readable:
+                    self.store(self.sock.recv(65535), time.time())
+        except Exception as error:
+            self.error = describe(error)
+
+    def stop(self):
+        self.halt.set()
+        if self.is_alive():
+            self.join(1)
+        self.sock.close()
+        with self.lock:
+            for handle in self.files.values():
+                handle.close()
+            return dict(target=self.target, directory=str(self.out), lines=dict(self.counts),
+                        dropped=self.dropped, error=self.error)
+
+
 class Workload:
     """One backend at one owner count: the upstream, for a single-owner
     engine the explicit rejection of a second owner before HAProxy's first
@@ -130,12 +444,22 @@ class Workload:
     peer VF counters and <network> the data-path evidence of HAProxy's
     process, both None on loopback; each is one query bounded by
     runtime_peer.QUERY_SECONDS.
+
+    Diagnostics, none of which changes a result: with <session_log>, HAProxy
+    logs every session to a LogReceiver; with <daemon> (the TAS daemon's
+    pid and log), its slow path is watched and the daemon captured; with
+    <debugger> (an argv prefix), captures include backtraces. HAProxy is
+    captured at its first lifecycle timeout, before it is killed; the
+    daemon once its slow path stalled, at the next case or phase boundary
+    (never during one, as a debugger stops the fast path too), and at the
+    first failing case or lifecycle timeout. No capture's time counts in a
+    phase or case: later cases keep their deadlines.
     """
 
     def __init__(self, cmd, out, *, python, binary, backend, owners, haproxy_address, peer_address,
                  ports=runtime_peer.PORTS, haproxy_prefix=(), upstream_prefix=(), client_prefix=(),
                  haproxy_env=None, peer_env=None, extra=(), counters=None, network=None, reject_rule=None,
-                 result=None, label=None):
+                 result=None, label=None, debugger=None, daemon=None, session_log=False):
         self.cmd, self.out = cmd, Path(out)
         self.python, self.binary = str(python), str(binary)
         self.backend, self.owners = backend, owners
@@ -148,38 +472,58 @@ class Workload:
         self.counters, self.network, self.reject_rule = counters, network, reject_rule
         self.result = {} if result is None else result
         self.label = label or f"{backend} owners={owners}"
-        self.budget = runtime_peer.guest_budget(reject=reject_rule is not None)["phases"]
+        self.budget = runtime_peer.guest_budget(reject=reject_rule is not None, daemon=daemon is not None)["phases"]
         self.control = self.out / "upstream.sock"
         self.upstream = None
         self.managers = []
+        self.daemon = dict(daemon) if daemon else None
+        self.diagnostics = Diagnostics(cmd, self.out, debugger,
+                                       runtime_peer.capture_allowance(self.daemon is not None))
+        self.session_log = session_log
+        self.receiver = self.watcher = None
+        self.failure_noted = False
         (self.out / "cases").mkdir(parents=True, exist_ok=True)
 
     # -- phases ------------------------------------------------------------
 
     def phase(self, name, function, *args):
-        """Runs one lifecycle check; its failure is recorded, not raised. A
-        phase beyond its budget fails: the guest's time plan relies on it."""
+        """Runs one lifecycle check; its failure is recorded, not raised, and
+        an interruption is recorded, then raised. A phase beyond its budget
+        fails: the guest's time plan relies on it. Captures within the phase
+        are not counted, and the watcher's are taken once it ended."""
         record = dict(passed=False)
         self.result.setdefault("lifecycle", {})[name] = record
-        started = time.monotonic()
+        self.mark(name)
+        started, captured = time.monotonic(), self.diagnostics.seconds
+        value = None
         try:
             value = function(record, *args)
             record["passed"] = True
-            return value
         except Exception as error:
             record.update(error=describe(error), traceback=traceback.format_exc())
-            return None
+        except BaseException as error:
+            # a signal or the guest deadline (Interrupted): no later phase runs
+            record.update(error="interrupted: " + describe(error), interrupted=True)
+            raise
         finally:
             record["seconds"] = round(time.monotonic() - started, 3)
             record["budget"] = budget = self.budget[name]
-            if record["seconds"] > budget:
-                overrun = f"took {record['seconds']} s, beyond its {budget} s budget"
+            diagnostics = round(self.diagnostics.seconds - captured, 3)
+            if diagnostics:
+                record["diagnostics_seconds"] = diagnostics
+            spent = round(record["seconds"] - diagnostics, 3)
+            if spent > budget:
+                overrun = (f"took {spent} s" + (f" besides {diagnostics} s of diagnostics" if diagnostics else "")
+                           + f", beyond its {budget} s budget")
                 record.update(passed=False, error=f"{record['error']}; {overrun}" if "error" in record else overrun)
             print(f"{'PASS' if record['passed'] else 'FAIL'} {self.label} {name}"
-                  f"{'' if record['passed'] else ': ' + record['error']}", flush=True)
+                  f"{'' if record['passed'] else ': ' + str(record.get('error'))}", flush=True)
+        self.checkpoint(name)
+        return value
 
     def run(self):
         r = self.result
+        self.start_diagnostics()
         cases = runtime_peer.plan()
         restart_case = dict(zip(("name", "mode", "seconds"), runtime_peer.RESTART_CASE))
         r["cases"] = []
@@ -209,6 +553,7 @@ class Workload:
                 else:
                     r["cases"].append(self.run_case(again, restart_case, restart_case["seconds"],
                                                     budget=self.budget["restart-exchange"]))
+                    self.after_case(r["cases"][-1])
                     self.phase("restart-stop", self.stop, again, then)
                     self.phase("restart-release", self.release, again)
             self.phase("upstream-stop", self.stop_upstream)
@@ -221,6 +566,81 @@ class Workload:
         for manager in self.managers:
             manager.cleanup()
         self.managers.clear()
+        if self.watcher:
+            self.result["slow_path"] = self.watcher.stop()
+            self.watcher = None
+        if self.receiver:
+            self.result["session_log"] = self.receiver.stop()
+            self.receiver = None
+        self.result["diagnostics"] = self.diagnostics.summary()
+
+    # -- diagnostics -------------------------------------------------------
+
+    def start_diagnostics(self):
+        """The session log receiver and the slow-path watcher. If either
+        cannot start, the run goes on without it."""
+        if self.session_log:
+            try:
+                self.receiver = LogReceiver(self.out)
+                self.receiver.start()
+            except Exception as error:
+                self.result["session_log"] = dict(error=describe(error))
+                self.receiver = None
+        if self.daemon:
+            def stalled(event):
+                self.diagnostics.note("slow-path-stalled", event, self.daemon["pid"], self.daemon_roles)
+
+            try:
+                self.watcher = SlowPathWatcher(self.daemon["log"], stalled)
+                self.watcher.start()
+            except Exception as error:
+                self.result["slow_path"] = dict(error=describe(error))
+                self.watcher = None
+
+    def mark(self, label):
+        """Session log lines from now on belong to <label>; returns their file."""
+        return self.receiver.begin(label) if self.receiver else None
+
+    def daemon_roles(self):
+        return daemon_roles(self.daemon["log"])
+
+    def capture_daemon(self, reasons, label):
+        return self.diagnostics.capture("daemon", self.daemon["pid"], reasons, label, self.daemon_roles)
+
+    def checkpoint(self, label):
+        """Between phases: the capture the watcher asked for."""
+        reasons = self.diagnostics.take_pending()
+        if reasons and self.daemon:
+            self.capture_daemon(reasons, "after-" + label)
+
+    def after_case(self, record):
+        """Between cases: the capture the watcher asked for, and the
+        daemon's at the first failing case. Returns the seconds they took."""
+        if not self.daemon:
+            return 0.0
+        before = self.diagnostics.seconds
+        reasons = self.diagnostics.take_pending()
+        if record.get("run") and not record.get("passed") and not self.failure_noted:
+            self.failure_noted = True
+            reasons.append("first failing case " + record["name"])
+        if reasons:
+            capture = self.capture_daemon(reasons, "after-" + record["name"])
+            if capture:
+                record.setdefault("diagnostics", []).append(capture)
+        return self.diagnostics.seconds - before
+
+    def stuck(self, reason, proc, label):
+        """A lifecycle wait timed out with HAProxy running: HAProxy, then the
+        watched daemon, are captured before HAProxy is killed."""
+        captures = [self.diagnostics.capture("haproxy", proc.pid, [reason], label)]
+        if self.daemon:
+            reasons = self.diagnostics.take_pending()
+            if not self.failure_noted:
+                self.failure_noted = True
+                reasons.append(reason)
+            if reasons:
+                captures.append(self.capture_daemon(reasons, label))
+        return [capture for capture in captures if capture]
 
     # -- upstream ----------------------------------------------------------
 
@@ -253,7 +673,8 @@ class Workload:
 
     def write_config(self, name, owners):
         path = self.out / name
-        path.write_text(runtime_peer.haproxy_config(owners, self.haproxy_address, self.peer_address, self.ports))
+        path.write_text(runtime_peer.haproxy_config(owners, self.haproxy_address, self.peer_address, self.ports,
+                                                    log=self.receiver.target if self.receiver else None))
         return path
 
     def argv(self, config):
@@ -283,8 +704,12 @@ class Workload:
             if proc.poll() is not None:
                 raise Failure(f"HAProxy exited with status {proc.returncode} before readiness: {tail(log)}")
             if time.monotonic() >= end:
+                reason = f"no evalsync readiness within {runtime_peer.READY_SECONDS} s"
+                captures = self.stuck(reason, proc, name + "-ready") if proc.poll() is None else None
+                if captures:
+                    record["diagnostics"] = captures
                 kill(self.cmd, proc)
-                raise Failure(f"no evalsync readiness within {runtime_peer.READY_SECONDS} s: {tail(log)}")
+                raise Failure(f"{reason}: {tail(log)}")
             manager.wait_for_all_measuring(timeout=min(0.2, max(0.01, end - time.monotonic())))
         require(proc.poll() is None, f"HAProxy exited right after readiness: {tail(log)}")
         record["ready_after"] = round(time.monotonic() - started, 3)
@@ -310,8 +735,18 @@ class Workload:
                     f"{tail(state['log'])}")
             signal_exact(owner_of(self.cmd, proc), sig)
             started = time.monotonic()
-            # also fails if any process of HAProxy's session remains
-            code = self.cmd.wait(proc, runtime_peer.STOP_SECONDS)
+            try:
+                # also fails if any process of HAProxy's session remains
+                code = self.cmd.wait(proc, runtime_peer.STOP_SECONDS)
+            except Failure:
+                captures = None
+                if proc.poll() is None:
+                    # before the kill below
+                    captures = self.stuck(f"no exit within {runtime_peer.STOP_SECONDS} s of {sig.name}", proc,
+                                          state["name"] + "-stop")
+                if captures:
+                    record["diagnostics"] = captures
+                raise
             record.update(signal=sig.name, exit_status=code, seconds_to_exit=round(time.monotonic() - started, 3))
             require(code == 0, f"exit status {code} after {sig.name}: {tail(state['log'])}")
         finally:
@@ -407,6 +842,8 @@ class Workload:
                 print(f"FAIL {self.label} {case['name']}: {results[-1]['error']}", flush=True)
                 continue
             results.append(self.run_case(state, case, seconds))
+            # captures between cases take no case's time
+            end += self.after_case(results[-1])
         return results
 
     def run_case(self, state, case, seconds, budget=None):
@@ -416,6 +853,9 @@ class Workload:
         output = self.out / "cases" / f"{name}.json"
         record = dict(name=name, mode=case["mode"], seconds=seconds, planned_seconds=case["seconds"], passed=False,
                       run=True)
+        session_log = self.mark(name)
+        if session_log:
+            record["haproxy_log"] = session_log
         started = time.monotonic()
         before = None
         try:
@@ -475,12 +915,14 @@ class HaproxyGuest(mlx5_guest.Guest):
         super().__init__(manifest)
         self.peer = "haproxy-peer-" + manifest["uuid"].replace("-", "")[:12]
         self.rejects = self.backend in SINGLE_OWNER
-        self.budget = runtime_peer.guest_budget(reject=self.rejects)
+        self.watched = self.backend in WATCHED
+        self.budget = runtime_peer.guest_budget(reject=self.rejects, daemon=self.watched)
         require(manifest["guest_seconds"] == self.budget["total"], "guest time budget mismatch")
-        self.work_seconds = runtime_peer.work_seconds(reject=self.rejects)
+        self.work_seconds = runtime_peer.work_seconds(reject=self.rejects, daemon=self.watched)
         self.work_end = time.monotonic() + self.work_seconds
         self.cmd.deadline = self.work_end
         self.workload = None
+        self.daemon = None
 
     def query(self, argv):
         """A read-only guest query, bounded by runtime_peer.QUERY_SECONDS.
@@ -530,7 +972,9 @@ class HaproxyGuest(mlx5_guest.Guest):
                 reply = self.call([build["backendLibs"] + "/bin/vppctl", "-s", str(self.out / "cli.sock"),
                                    *command.split()])
                 require(not re.search("unknown input|not found|error:", reply, re.I), "VPP CLI failed")
-        self.result["daemon"] = dict(argv=argv, log=str(log))
+        # taskset executes the daemon: the same process
+        self.daemon = dict(pid=daemon.pid, log=log)
+        self.result["daemon"] = dict(argv=argv, log=str(log), pid=daemon.pid)
 
     def run(self):
         # The setup phase, bounded by its budget through the command deadline
@@ -569,6 +1013,10 @@ class HaproxyGuest(mlx5_guest.Guest):
         self.result["native"] = dict(env=extra_env, args=extra)
         if daemon:
             self.start_daemon(daemon, cpu, env, build)
+        # the debugger of the diagnostic captures, in the staged closure
+        debugger = self.m.get("debugger")
+        usable = bool(debugger) and Path(debugger).is_file() and os.access(debugger, os.X_OK)
+        self.result["debugger"] = dict(path=debugger, usable=usable)
         peer = ["ip", "netns", "exec", self.peer, "taskset", "-c"]
         return dict(python=self.m["test_python"], binary=executable, backend=self.backend,
                     owners=self.workers, haproxy_address=TARGET, peer_address=PEER,
@@ -576,7 +1024,9 @@ class HaproxyGuest(mlx5_guest.Guest):
                     upstream_prefix=peer + [UPSTREAM_CPUS], client_prefix=peer + [CLIENT_CPUS],
                     haproxy_env={**env, **extra_env}, peer_env=env, extra=extra, counters=self.counters,
                     network=self.data_evidence, reject_rule=(OWNER_TAG, FSTACK_OWNER_RULE) if self.rejects else None,
-                    result=self.result, label=f"{self.backend} owners={self.workers}")
+                    result=self.result, label=f"{self.backend} owners={self.workers}",
+                    debugger=[debugger] if usable else None, daemon=self.daemon if self.watched else None,
+                    session_log=True)
 
 
 def main():

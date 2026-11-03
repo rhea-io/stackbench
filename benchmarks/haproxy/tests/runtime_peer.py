@@ -99,6 +99,15 @@ STEP_SECONDS = 1            # a phase's own work: process starts, /proc reads, a
 SETUP_SECONDS = 75          # Knot's platform provisioning and native daemon, enforced
                             # through the command deadline (runtime_guest.HaproxyGuest.run)
 CLEANUP_SECONDS = 45        # Knot's guest restoration (mlx5_guest.Guest.cleanup)
+# Diagnostic captures (runtime_guest.Diagnostics). They never change a result:
+# a capture runs between cases or once a lifecycle wait already timed out, and
+# its time is held by the guest's 'diagnostics' budget, never by a phase's.
+GDB_SECONDS = 5             # one debugger run: attach, every thread's backtrace, detach
+DEBUGGER_SIGNAL_WAIT = 1    # a debugger beyond it: wait after SIGTERM (it detaches), then after SIGKILL,
+                            # then REAP_SECONDS to reap it
+# One capture: every thread's /proc state (two samples), the debugger, its stop.
+CAPTURE_SECONDS = STEP_SECONDS + GDB_SECONDS + 2 * DEBUGGER_SIGNAL_WAIT + REAP_SECONDS
+STALL_SECONDS = 4           # the TAS slow path's once-a-second 'stats:' line missing this long: stalled
 # Around each client: its process start, the two VF counter queries and its
 # result, when nothing hangs.
 CASE_OVERHEAD = 1
@@ -141,10 +150,22 @@ def stop_bound():
     return STOP_SECONDS + KILL_SECONDS + EVALSYNC_END_SECONDS + STEP_SECONDS
 
 
-def guest_budget(reject=False):
+def capture_allowance(daemon=False):
+    """The diagnostic captures one guest may take (runtime_guest.Diagnostics):
+    HAProxy at its first lifecycle timeout (a stop, or a readiness that never
+    came, before it is killed), and with a watched native daemon (TAS) that
+    daemon at the first stall of its slow path and again at the first failing
+    case or lifecycle timeout."""
+    return dict(haproxy=1, **(dict(daemon=2) if daemon else {}))
+
+
+def guest_budget(reject=False, daemon=False):
     """The guest's phases in their order, each with the most it can take.
     <reject>: the backend runs a single owner and refuses a second one, right
-    after the upstream started (Workload.reject_owners)."""
+    after the upstream started (Workload.reject_owners). <daemon>: the guest
+    watches the backend's native daemon (TAS). 'diagnostics' is no phase: it
+    holds the captures of capture_allowance(), taken between cases and
+    phases or within a timed-out phase, whose time no phase budget counts."""
     phases = {"setup": SETUP_SECONDS, "upstream-start": UPSTREAM_START_SECONDS + STEP_SECONDS}
     if reject:
         phases["unsupported-owners"] = (2 * CONTROL_SECONDS + REJECT_SECONDS + KILL_SECONDS
@@ -154,28 +175,53 @@ def guest_budget(reject=False):
                    "restart-exchange": case_bound(RESTART_CASE[2]), "restart-stop": stop_bound(),
                    "restart-release": STEP_SECONDS,
                    "upstream-stop": CONTROL_SECONDS + UPSTREAM_EXIT_SECONDS + STEP_SECONDS,
+                   "diagnostics": sum(capture_allowance(daemon).values()) * CAPTURE_SECONDS,
                    "cleanup": CLEANUP_SECONDS})
     return dict(phases=phases, total=sum(phases.values()))
 
 
-def work_seconds(reject=False):
+def work_seconds(reject=False, daemon=False):
     """The guest workload's deadline: restoration still fits in the guest's time."""
-    return guest_budget(reject)["total"] - CLEANUP_SECONDS
+    return guest_budget(reject, daemon)["total"] - CLEANUP_SECONDS
 
 
-def haproxy_config(owners, haproxy_address, peer_address, ports=PORTS):
+# Per-session log lines (runtime_guest.LogReceiver): bytes from the client
+# (%U) and to the client (%B), termination state and timers, the owner, both
+# connections' addresses, the frontend connection's error and every entity's
+# termination events (term_events, HAProxy 3.2; computed in memory).
+SESSION_FIELDS = ("%ft %b/%s ci=%ci:%cp bi=%bi:%bp thread=%[thread] {timers} U=%U B=%B {status}"
+                  "conns=%ac/%fc/%bc/%sc/%rc fc_err=%[fc_err] tevts=%[term_events]")
+TCP_LOG_FORMAT = SESSION_FIELDS.format(timers="Tw=%Tw Tc=%Tc Tt=%Tt", status="ts=%ts ")
+HTTP_LOG_FORMAT = SESSION_FIELDS.format(timers="TR=%TR Tw=%Tw Tc=%Tc Tr=%Tr Ta=%Ta Tt=%Tt",
+                                        status="ST=%ST ts=%tsc ") + " %{+Q}r"
+
+
+def haproxy_config(owners, haproxy_address, peer_address, ports=PORTS, log=None):
     """Two TCP-mode and two HTTP/1.1 frontends; each '-refused' backend names
-    an upstream port that is bound but not listening."""
+    an upstream port that is bound but not listening. <log>: a UDP syslog
+    target ('address:port') receiving one line per session.
+
+    A UDP log target is a native Linux socket on every backend: HAProxy's
+    __do_send_log (src/log.c, not patched) opens it lazily per thread with
+    libc's socket() and sends with sendmsg(MSG_DONTWAIT), never inserts it in
+    an owner's descriptor table and never polls it; no backend library
+    interposes these calls, and the socket-mux validator accepts it (it
+    rejects fd, stdout, stderr, ring and backend targets)."""
     front, up = ports["frontend"], ports["upstream"]
     sections = []
     for name, mode in (("tcp", "tcp"), ("tcp-refused", "tcp"), ("http", "http"), ("http-refused", "http")):
         owner = "    http-after-response set-header x-owner %[thread]\n" if name == "http" else ""
+        logging = ""
+        if log:
+            logging = (f"    option {mode}log\n    log-format \""
+                       f"{TCP_LOG_FORMAT if mode == 'tcp' else HTTP_LOG_FORMAT}\"\n")
         sections.append(f"frontend {name}\n    mode {mode}\n    bind {haproxy_address}:{front[name]}\n"
-                        f"{owner}    default_backend {name}\n")
+                        f"{owner}{logging}    default_backend {name}\n")
     for name, mode in (("tcp", "tcp"), ("tcp-refused", "tcp"), ("http", "http"), ("http-refused", "http")):
         sections.append(f"backend {name}\n    mode {mode}\n    server upstream {peer_address}:{up[name]}\n")
     return (f"global\n    nbthread {owners}\n    maxconn 4096\n    hard-stop-after 10s\n"
-            f"defaults\n    retries 0\n    timeout connect {CONNECT_TIMEOUT}s\n    timeout client 30s\n"
+            f"defaults\n" + (f"    log {log} format raw local0 info\n" if log else "")
+            + f"    retries 0\n    timeout connect {CONNECT_TIMEOUT}s\n    timeout client 30s\n"
             "    timeout server 30s\n" + "".join(sections))
 
 
