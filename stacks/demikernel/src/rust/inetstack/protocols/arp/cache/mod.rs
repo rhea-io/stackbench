@@ -76,6 +76,12 @@ impl ArpCache {
         peer
     }
 
+    /// Drops a cached address resolution.
+    #[cfg(test)]
+    pub fn remove(&mut self, ipv4_addr: Ipv4Addr) {
+        self.cache.remove(&ipv4_addr);
+    }
+
     /// Caches an address resolution.
     pub fn insert(&mut self, ipv4_addr: Ipv4Addr, link_addr: MacAddress) -> Option<MacAddress> {
         let record = Record { link_addr };

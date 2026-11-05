@@ -136,7 +136,8 @@ fn endpoints_and_data(bind_addr: SocketAddrV4) {
     assert_eq!(server.getpeername(accepted).unwrap(), client_local);
     assert_eq!(server.getsockname(listener).unwrap(), listener_local);
     assert_eq!(client.tcp_mss(c).unwrap(), 1000);
-    assert_eq!(server.tcp_mss(accepted).unwrap(), 1200);
+    // The client's 1200 is clamped to the server's own MSS.
+    assert_eq!(server.tcp_mss(accepted).unwrap(), 1000);
 
     // Established connections must win over the still-bound listener in both directions.
     transfer_data(&mut client, &client_rt, c, &mut server, &server_rt, accepted, b"request");

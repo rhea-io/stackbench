@@ -20,6 +20,16 @@ pub const SOCK_STREAM: i32 = WinSock::SOCK_STREAM as i32;
 #[cfg(target_os = "windows")]
 pub const SOCK_DGRAM: i32 = WinSock::SOCK_DGRAM as i32;
 
+// WinSock SD_RECEIVE, SD_SEND and SD_BOTH.
+#[cfg(target_os = "windows")]
+pub const SHUT_RD: i32 = 0;
+
+#[cfg(target_os = "windows")]
+pub const SHUT_WR: i32 = 1;
+
+#[cfg(target_os = "windows")]
+pub const SHUT_RDWR: i32 = 2;
+
 //==============================================================================
 // Linux constants
 //==============================================================================
@@ -35,3 +45,12 @@ pub const SOCK_STREAM: i32 = libc::SOCK_STREAM;
 
 #[cfg(target_os = "linux")]
 pub const SOCK_DGRAM: i32 = libc::SOCK_DGRAM;
+
+#[cfg(target_os = "linux")]
+pub const SHUT_RD: i32 = libc::SHUT_RD;
+
+#[cfg(target_os = "linux")]
+pub const SHUT_WR: i32 = libc::SHUT_WR;
+
+#[cfg(target_os = "linux")]
+pub const SHUT_RDWR: i32 = libc::SHUT_RDWR;

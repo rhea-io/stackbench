@@ -361,6 +361,24 @@ impl LibOS {
         }
     }
 
+    #[allow(unused_variables)]
+    pub fn shutdown(&mut self, qd: QDesc, how: libc::c_int) -> Result<(), Fail> {
+        match self {
+            #[cfg(feature = "catnip-libos")]
+            LibOS::NetworkLibOS(NetworkLibOS::Catnip(libos)) => libos.shutdown(qd, how),
+            _ => Err(Fail::new(libc::ENOTSUP, "operation requires Catnip")),
+        }
+    }
+
+    #[allow(unused_variables)]
+    pub fn set_linger(&mut self, qd: QDesc, linger: Option<Duration>) -> Result<(), Fail> {
+        match self {
+            #[cfg(feature = "catnip-libos")]
+            LibOS::NetworkLibOS(NetworkLibOS::Catnip(libos)) => libos.set_linger(qd, linger),
+            _ => Err(Fail::new(libc::ENOTSUP, "operation requires Catnip")),
+        }
+    }
+
     pub(crate) fn poll(&mut self) {
         match self {
             LibOS::NetworkLibOS(libos) => libos.poll(),

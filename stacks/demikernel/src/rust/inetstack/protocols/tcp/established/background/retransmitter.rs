@@ -2,7 +2,10 @@
 // Licensed under the MIT license.
 
 use super::ControlBlock;
-use crate::runtime::fail::Fail;
+use crate::{
+    inetstack::protocols::tcp::established::State,
+    runtime::fail::Fail,
+};
 use ::futures::{
     future::{
         self,
@@ -51,6 +54,19 @@ pub async fn retransmitter(cb: Rc<ControlBlock>) -> Result<!, Fail> {
                 // TODO: Why call into ControlBlock to get SND.UNA when congestion_control_on_rto() has access to it?
                 let (send_unacknowledged, _) = cb.get_send_unacked();
                 cb.congestion_control_on_rto(send_unacknowledged);
+
+                // Retransmission needs the peer's link address.  Resolve it if the cache no longer has it, rather than
+                // silently skipping this retransmission.
+                let remote = cb.get_remote().ip().clone();
+                if cb.arp().try_query(remote).is_none() {
+                    if let Err(e) = cb.arp().query(remote).await {
+                        warn!("ARP query for retransmission failed: {:?}", e);
+                    }
+                    // A reset or abort during the query left nothing to retransmit and cleared the timer.
+                    if cb.state() == State::Closed {
+                        continue;
+                    }
+                }
 
                 // RFC 6298 Section 5.4: Retransmit earliest unacknowledged segment.
                 cb.retransmit();

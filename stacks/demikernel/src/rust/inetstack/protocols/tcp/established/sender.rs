@@ -19,6 +19,7 @@ use crate::{
 use ::libc::{
     EBUSY,
     EINVAL,
+    EPIPE,
 };
 use ::std::{
     cell::{
@@ -107,7 +108,7 @@ impl fmt::Debug for Sender {
 }
 
 impl Sender {
-    pub fn new(seq_no: SeqNumber, send_window: u32, window_scale: u8, mss: usize) -> Self {
+    pub fn new(seq_no: SeqNumber, receive_seq_no: SeqNumber, send_window: u32, window_scale: u8, mss: usize) -> Self {
         Self {
             send_unacked: WatchedValue::new(seq_no),
             unacked_queue: RefCell::new(VecDeque::new()),
@@ -116,7 +117,8 @@ impl Sender {
             unsent_seq_no: WatchedValue::new(seq_no),
 
             send_window: WatchedValue::new(send_window),
-            send_window_last_update_seq: Cell::new(seq_no),
+            // RFC 9293: SND.WL1 tracks the peer's sequence space, SND.WL2 ours.
+            send_window_last_update_seq: Cell::new(receive_seq_no),
             send_window_last_update_ack: Cell::new(seq_no),
 
             window_scale,
@@ -155,10 +157,13 @@ impl Sender {
     // This is the main TCP send routine.
     //
     pub fn send(&self, buf: DemiBuffer, cb: &ControlBlock) -> Result<(), Fail> {
-        // If the user is done sending (i.e. has called close on this connection), then they shouldn't be sending.
+        // A reset connection reports its error; after a write shutdown, sending fails with EPIPE.
         //
+        if let Some(e) = cb.error() {
+            return Err(e);
+        }
         if cb.user_is_done_sending.get() {
-            return Err(Fail::new(EINVAL, "Connection is closing"));
+            return Err(Fail::new(EPIPE, "connection is shut down for writing"));
         }
 
         // Our API supports send buffers up to usize (variable, depends upon architecture) in size.  While we could
@@ -257,14 +262,17 @@ impl Sender {
 
         // Too fast.
         // TODO: We need to fix this the correct way: limit our send buffer size to the amount we're willing to buffer.
-        if self.unsent_queue.borrow().len() > UNSENT_QUEUE_CUTOFF {
+        // The end-of-send marker is exempt: a write shutdown must always be able to queue its FIN.
+        if buf_len != 0 && self.unsent_queue.borrow().len() > UNSENT_QUEUE_CUTOFF {
             return Err(Fail::new(EBUSY, "too many packets to send"));
         }
 
         // Slow path: Delegating sending the data to background processing.
+        // The end-of-send marker queues the FIN, which consumes one sequence number.
         trace!("Queueing Send for background processing");
+        let seq_len: u32 = if buf_len == 0 { 1 } else { buf_len };
         self.unsent_queue.borrow_mut().push_back(buf);
-        self.unsent_seq_no.modify(|s| s + SeqNumber::from(buf_len));
+        self.unsent_seq_no.modify(|s| s + SeqNumber::from(seq_len));
 
         Ok(())
     }
@@ -348,8 +356,12 @@ impl Sender {
         let mut queue = self.unsent_queue.borrow_mut();
 
         let buf = queue.front_mut()?;
-        let mut cloned_buf = buf.clone();
         let buf_len: usize = buf.len();
+        // Never leave an empty buffer behind: a zero-length buffer is the end-of-send (FIN) marker.
+        if buf_len == 1 {
+            return queue.pop_front();
+        }
+        let mut cloned_buf = buf.clone();
 
         // Pop one byte off the buf still in the queue and all but one of the bytes on our clone.
         buf.adjust(1).expect("'buf' should contain at least one byte");
@@ -386,6 +398,14 @@ impl Sender {
         Some(unsent_queue.front()?.len())
     }
 
+    // Drop all queued and unacknowledged data of a connection that has been reset or aborted.  Nothing is left unsent
+    // past SND.NXT, so the background sender stays idle.
+    pub fn clear(&self) {
+        self.unsent_queue.borrow_mut().clear();
+        self.unacked_queue.borrow_mut().clear();
+        self.unsent_seq_no.set(self.send_next.get());
+    }
+
     // Update our send window to the value advertised by our peer.
     //
     pub fn update_send_window(&self, header: &TcpHeader) {
@@ -394,8 +414,11 @@ impl Sender {
             || (self.send_window_last_update_seq.get() == header.seq_num
                 && self.send_window_last_update_ack.get() <= header.ack_num)
         {
-            // Update our send window.
-            self.send_window.set((header.window_size as u32) << self.window_scale);
+            // Update our send window.  Setting the watched value wakes its waiters, so only do so on a change.
+            let send_window: u32 = (header.window_size as u32) << self.window_scale;
+            if self.send_window.get() != send_window {
+                self.send_window.set(send_window);
+            }
             self.send_window_last_update_seq.set(header.seq_num);
             self.send_window_last_update_ack.set(header.ack_num);
         }

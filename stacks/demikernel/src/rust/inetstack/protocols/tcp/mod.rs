@@ -15,6 +15,8 @@ mod sequence_number;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub use self::established::State;
 pub use self::{
     established::congestion_control,
     peer::TcpPeer,

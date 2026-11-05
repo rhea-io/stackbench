@@ -122,6 +122,13 @@ extern "C"
     extern int demi_getpeername(int qd, struct sockaddr *addr, socklen_t *len);
     /* Remote advertised MSS of an established TCP connection. Positive errno on failure. */
     extern int demi_tcp_mss(int qd, size_t *mss);
+    /* Shuts down the sending direction of a connected TCP socket: SHUT_WR queues a FIN after all data already
+     * accepted for sending; the socket keeps receiving until the peer's FIN. Repeated SHUT_WR returns 0. SHUT_RD and
+     * SHUT_RDWR return ENOTSUP; other values EINVAL. Positive errno on failure. */
+    extern int demi_shutdown(int qd, int how);
+    /* Only SOL_SOCKET/SO_LINGER is supported, with lingering off or {1, 0}: closing the socket then aborts its
+     * connection with a reset instead of sending a FIN. Positive errno on failure. */
+    extern int demi_setsockopt(int qd, int level, int optname, const void *optval, socklen_t optlen);
 
     /**
      * @brief Asynchronously pushes a scatter-gather array to an I/O queue.

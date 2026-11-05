@@ -1,9 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use super::peer::{
-    Inner,
-    TcpPeer,
+use super::{
+    established::ControlBlock,
+    peer::{
+        Inner,
+        TcpPeer,
+    },
 };
 use crate::runtime::{
     fail::Fail,
@@ -105,10 +108,21 @@ impl Future for PushFuture {
     }
 }
 
+/// Receive operation, bound to the connection its descriptor referred to when it was created.
 pub struct PopFuture {
-    pub qd: QDesc,
-    pub size: Option<usize>,
-    pub inner: Rc<RefCell<Inner>>,
+    qd: QDesc,
+    size: Option<usize>,
+    cb: Result<Rc<ControlBlock>, Option<Fail>>,
+}
+
+impl PopFuture {
+    pub fn new(qd: QDesc, size: Option<usize>, cb: Result<Rc<ControlBlock>, Fail>) -> Self {
+        Self {
+            qd,
+            size,
+            cb: cb.map_err(Some),
+        }
+    }
 }
 
 impl fmt::Debug for PopFuture {
@@ -123,29 +137,9 @@ impl Future for PopFuture {
     fn poll(self: Pin<&mut Self>, ctx: &mut Context) -> Poll<Self::Output> {
         let self_ = self.get_mut();
         let size: Option<usize> = self_.size;
-        let peer = TcpPeer {
-            inner: self_.inner.clone(),
-        };
-        peer.poll_recv(self_.qd, ctx, size)
-    }
-}
-
-pub struct CloseFuture {
-    pub qd: QDesc,
-    pub inner: Rc<RefCell<Inner>>,
-}
-
-impl fmt::Debug for CloseFuture {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "CloseFuture({:?})", self.qd)
-    }
-}
-
-impl Future for CloseFuture {
-    type Output = Result<(), Fail>;
-
-    fn poll(self: Pin<&mut Self>, ctx: &mut Context) -> Poll<Self::Output> {
-        let self_ = self.get_mut();
-        self_.inner.borrow_mut().poll_close_finished(self_.qd, ctx)
+        match &mut self_.cb {
+            Ok(cb) => cb.poll_recv(ctx, size),
+            Err(e) => Poll::Ready(Err(e.take().expect("polled after completion"))),
+        }
     }
 }

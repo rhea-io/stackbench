@@ -11,11 +11,10 @@ mod qtype;
 //======================================================================================================================
 
 use crate::scheduler::TaskWithResult;
-use ::slab::{
-    Iter,
-    Slab,
+use ::std::{
+    collections::VecDeque,
+    future::Future,
 };
-use ::std::future::Future;
 
 //======================================================================================================================
 // Exports
@@ -47,8 +46,14 @@ pub trait IoQueue {
 }
 
 /// I/O queue descriptors table.
+///
+/// Released descriptors are reused oldest first, once [Self::FRESH_QDS] descriptors have been handed out.  From then on
+/// a closed descriptor waits only for those released before it, the length of the free list: with 1023 open, it is
+/// handed out again by the very next allocation.  While at most [Self::FRESH_QDS] descriptors are open, all of them
+/// stay below `BASE_QD + FRESH_QDS`, in 500 to 1523, the range the socket-mux Demikernel adapter indexes.
 pub struct IoQueueTable<T: IoQueue> {
-    table: Slab<T>,
+    table: Vec<Option<T>>,
+    free: VecDeque<usize>,
 }
 
 //======================================================================================================================
@@ -66,16 +71,34 @@ impl<T: IoQueue> IoQueueTable<T> {
     /// NOTE: This is intentionally set to be half of FD_SETSIZE (1024) in Linux.
     const BASE_QD: u32 = 500;
 
+    /// Number of distinct descriptors handed out before released ones are reused.
+    const FRESH_QDS: usize = 1024;
+
     /// Creates an I/O queue descriptors table.
     pub fn new() -> Self {
         Self {
-            table: Slab::<T>::new(),
+            table: Vec::new(),
+            free: VecDeque::new(),
         }
     }
 
     /// Allocates a new entry in the target I/O queue descriptors table.
     pub fn alloc(&mut self, queue: T) -> QDesc {
-        let index: usize = self.table.insert(queue);
+        let reused: Option<usize> = if self.table.len() >= Self::FRESH_QDS {
+            self.free.pop_front()
+        } else {
+            None
+        };
+        let index: usize = match reused {
+            Some(index) => {
+                self.table[index] = Some(queue);
+                index
+            },
+            None => {
+                self.table.push(Some(queue));
+                self.table.len() - 1
+            },
+        };
 
         // Ensure that the allocation would yield to a safe conversion between usize to u32.
         // Note: This imposes a limit on the number of open queue descriptors in u32::MAX.
@@ -90,24 +113,28 @@ impl<T: IoQueue> IoQueueTable<T> {
     /// Gets/borrows a reference to the queue metadata associated with an I/O queue descriptor.
     pub fn get(&self, qd: &QDesc) -> Option<&T> {
         let index: u32 = self.get_index(qd)?;
-        self.table.get(index as usize)
+        self.table[index as usize].as_ref()
     }
 
     /// Gets/borrows a mutable reference to the queue metadata associated with an I/O queue descriptor
     pub fn get_mut(&mut self, qd: &QDesc) -> Option<&mut T> {
         let index: u32 = self.get_index(qd)?;
-        self.table.get_mut(index as usize)
+        self.table[index as usize].as_mut()
     }
 
     /// Releases the entry associated with an I/O queue descriptor.
     pub fn free(&mut self, qd: &QDesc) -> Option<T> {
         let index: u32 = self.get_index(qd)?;
-        Some(self.table.remove(index as usize))
+        self.free.push_back(index as usize);
+        self.table[index as usize].take()
     }
 
     /// Gets an iterator over all registered queues.
-    pub fn get_values(&self) -> Iter<'_, T> {
-        self.table.iter()
+    pub fn get_values(&self) -> impl Iterator<Item = (usize, &T)> {
+        self.table
+            .iter()
+            .enumerate()
+            .filter_map(|(index, queue)| queue.as_ref().map(|queue| (index, queue)))
     }
 
     /// Gets the index in the I/O queue descriptors table to which a given I/O queue descriptor refers to.
@@ -116,7 +143,7 @@ impl<T: IoQueue> IoQueueTable<T> {
             None
         } else {
             let rawqd: u32 = Into::<u32>::into(*qd) - Self::BASE_QD;
-            if !self.table.contains(rawqd as usize) {
+            if self.table.get(rawqd as usize).map_or(true, Option::is_none) {
                 return None;
             }
             Some(rawqd)

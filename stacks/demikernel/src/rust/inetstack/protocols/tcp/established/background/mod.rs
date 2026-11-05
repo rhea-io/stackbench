@@ -38,6 +38,7 @@ pub fn background(
         let sender = sender(cb.clone()).fuse();
         futures::pin_mut!(sender);
 
+        // A closed connection leaves these idle: entering CLOSED clears both timers and leaves nothing unsent.
         let r = futures::select_biased! {
             r = acknowledger => r,
             r = retransmitter => r,

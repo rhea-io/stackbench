@@ -11,7 +11,10 @@ use crate::{
         ip::IpProtocol,
         ipv4::Ipv4Header,
         tcp::{
-            constants::FALLBACK_MSS,
+            constants::{
+                clamp_send_mss,
+                FALLBACK_MSS,
+            },
             established::{
                 congestion_control::{
                     self,
@@ -213,6 +216,7 @@ impl ActiveOpenSocket {
                 _ => continue,
             }
         }
+        let mss: usize = clamp_send_mss(mss, self.tcp_config.get_advertised_mss());
 
         let (local_window_scale, remote_window_scale) = match remote_window_scale {
             Some(w) => (self.tcp_config.get_window_scale() as u32, w),

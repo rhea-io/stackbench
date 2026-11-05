@@ -55,6 +55,7 @@ use ::std::{
         LinkedList,
     },
     future::Future,
+    mem,
     net::Ipv4Addr,
     rc::Rc,
     time::Duration,
@@ -132,9 +133,18 @@ impl ArpPeer {
         Ok(peer)
     }
 
-    /// Drops a waiter for a target IP address.
-    fn do_drop(&mut self, ipv4_addr: Ipv4Addr) {
-        self.waiters.borrow_mut().remove(&ipv4_addr);
+    /// Drops the waiters for a target IP address whose queries have gone, e.g. timed out or were cancelled.  Waiters
+    /// of other queries for the same address stay, so their queries are not failed.
+    fn prune_waiters(waiters: &mut HashMap<Ipv4Addr, LinkedList<Sender<MacAddress>>>, ipv4_addr: Ipv4Addr) {
+        if let Some(wait_queue) = waiters.get_mut(&ipv4_addr) {
+            *wait_queue = mem::take(wait_queue)
+                .into_iter()
+                .filter(|sender| !sender.is_canceled())
+                .collect();
+            if wait_queue.is_empty() {
+                waiters.remove(&ipv4_addr);
+            }
+        }
     }
 
     fn do_insert(&mut self, ipv4_addr: Ipv4Addr, link_addr: MacAddress) -> Option<MacAddress> {
@@ -152,6 +162,7 @@ impl ArpPeer {
             let _ = tx.send(link_addr);
         } else {
             let mut waiters: RefMut<HashMap<Ipv4Addr, LinkedList<Sender<MacAddress>>>> = self.waiters.borrow_mut();
+            Self::prune_waiters(&mut waiters, ipv4_addr);
             if let Some(wait_queue) = waiters.get_mut(&ipv4_addr) {
                 warn!("Duplicate waiter for IP address: {}", ipv4_addr);
                 wait_queue.push_back(tx);
@@ -301,7 +312,8 @@ impl ArpPeer {
                 Err(Fail::new(ETIMEDOUT, "ARP query timeout"))
             };
 
-            arp.do_drop(ipv4_addr);
+            drop(arp_response);
+            Self::prune_waiters(&mut arp.waiters.borrow_mut(), ipv4_addr);
 
             result
         }
@@ -310,5 +322,16 @@ impl ArpPeer {
     #[cfg(test)]
     pub fn export_cache(&self) -> HashMap<Ipv4Addr, MacAddress> {
         self.cache.borrow().export()
+    }
+
+    /// Drops a cache entry, so the next query for it misses.
+    #[cfg(test)]
+    pub fn forget(&self, ipv4_addr: Ipv4Addr) {
+        self.cache.borrow_mut().remove(ipv4_addr);
+    }
+
+    #[cfg(test)]
+    pub fn waiter_count(&self, ipv4_addr: Ipv4Addr) -> usize {
+        self.waiters.borrow().get(&ipv4_addr).map_or(0, |wait_queue| wait_queue.len())
     }
 }

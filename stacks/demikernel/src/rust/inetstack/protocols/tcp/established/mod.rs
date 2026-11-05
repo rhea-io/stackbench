@@ -73,12 +73,8 @@ impl EstablishedSocket {
         self.cb.poll_recv(ctx, size)
     }
 
-    pub fn close(&self) -> Result<(), Fail> {
-        self.cb.close()
-    }
-
-    pub fn poll_close(&self) -> Poll<Result<(), Fail>> {
-        self.cb.poll_close()
+    pub fn shutdown_write(&self) -> Result<(), Fail> {
+        self.cb.shutdown_write()
     }
 
     pub fn remote_mss(&self) -> usize {

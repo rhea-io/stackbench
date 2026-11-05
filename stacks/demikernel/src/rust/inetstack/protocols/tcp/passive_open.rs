@@ -2,7 +2,10 @@
 // Licensed under the MIT license.
 
 use super::{
-    constants::FALLBACK_MSS,
+    constants::{
+        clamp_send_mss,
+        FALLBACK_MSS,
+    },
     established::ControlBlock,
     isn_generator::IsnGenerator,
 };
@@ -301,6 +304,7 @@ impl PassiveSocket {
                 _ => continue,
             }
         }
+        let mss: usize = clamp_send_mss(mss, self.tcp_config.get_advertised_mss());
         let accept = InflightAccept {
             local_isn,
             remote_isn,

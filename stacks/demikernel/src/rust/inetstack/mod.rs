@@ -15,7 +15,6 @@ use crate::{
         queue::InetQueue,
         tcp::operations::{
             AcceptFuture,
-            CloseFuture,
             ConnectFuture,
             PopFuture,
             PushFuture,
@@ -25,6 +24,9 @@ use crate::{
     },
     pal::constants::{
         AF_INET_VALUE,
+        SHUT_RD,
+        SHUT_RDWR,
+        SHUT_WR,
         SOCK_DGRAM,
         SOCK_STREAM,
     },
@@ -67,7 +69,10 @@ use ::std::{
     },
     pin::Pin,
     rc::Rc,
-    time::Instant,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 #[cfg(feature = "profiler")]
@@ -128,6 +133,30 @@ impl InetStack {
     pub fn tcp_mss(&self, qd: QDesc) -> Result<usize, Fail> {
         self.check_tcp(qd)?;
         self.ipv4.tcp.remote_mss(qd)
+    }
+
+    /// Shuts down a direction of a connected TCP socket.  Only `SHUT_WR` is supported: it sends a FIN after all data
+    /// already accepted for sending, and the socket keeps receiving until the peer's FIN.  Repeated calls succeed.
+    pub fn shutdown(&mut self, qd: QDesc, how: c_int) -> Result<(), Fail> {
+        trace!("shutdown(): qd={:?} how={:?}", qd, how);
+        self.check_tcp(qd)?;
+        match how {
+            SHUT_WR => self.ipv4.tcp.shutdown_write(qd),
+            SHUT_RD | SHUT_RDWR => Err(Fail::new(libc::ENOTSUP, "only write shutdown is supported")),
+            _ => Err(Fail::new(libc::EINVAL, "invalid shutdown direction")),
+        }
+    }
+
+    /// Sets SO_LINGER.  Only lingering off and a zero timeout (close aborts the connection with a reset) are supported,
+    /// because close never blocks.
+    pub fn set_linger(&mut self, qd: QDesc, linger: Option<Duration>) -> Result<(), Fail> {
+        trace!("set_linger(): qd={:?} linger={:?}", qd, linger);
+        self.check_tcp(qd)?;
+        match linger {
+            None => self.ipv4.tcp.set_linger_abort(qd, false),
+            Some(timeout) if timeout.is_zero() => self.ipv4.tcp.set_linger_abort(qd, true),
+            Some(_) => Err(Fail::new(libc::ENOTSUP, "only a zero linger timeout is supported")),
+        }
     }
 
     pub fn new(
@@ -418,40 +447,39 @@ impl InetStack {
         timer!("inetstack::async_close");
         trace!("async_close(): qd={:?}", qd);
 
-        let qtable_ptr: Rc<RefCell<IoQueueTable<InetQueue>>> = self.qtable.clone();
-        let (task_id, coroutine): (String, Pin<Box<Operation>>) = match self.lookup_qtype(&qd) {
-            Some(QType::TcpSocket) => {
-                let future: CloseFuture = self.ipv4.tcp.do_async_close(qd)?;
-                let task_id: String = format!("Inetstack::TCP::close for qd={:?}", qd);
-                let coroutine: Pin<Box<Operation>> = Box::pin(async move {
-                    let result: Result<(), Fail> = future.await;
-                    match result {
-                        Ok(()) => {
-                            qtable_ptr.borrow_mut().free(&qd);
-                            (qd, OperationResult::Close)
-                        },
-                        Err(e) => (qd, OperationResult::Failed(e)),
-                    }
-                });
-                (task_id, coroutine)
-            },
-            Some(QType::UdpSocket) => {
-                self.ipv4.udp.do_close(qd)?;
-                let task_id: String = format!("Inetstack::TCP::close for qd={:?}", qd);
-                let coroutine: Pin<Box<Operation>> = Box::pin(async move {
-                    qtable_ptr.borrow_mut().free(&qd);
-                    (qd, OperationResult::Close)
-                });
-                (task_id, coroutine)
-            },
+        let qtype: QType = match self.lookup_qtype(&qd) {
+            Some(qtype @ (QType::TcpSocket | QType::UdpSocket)) => qtype,
             Some(_) => return Err(Fail::new(libc::EINVAL, "invalid queue type")),
             None => return Err(Fail::new(libc::EBADF, "bad queue descriptor")),
         };
 
+        // Schedule the completion first, so a scheduling failure has no side effects.  The close itself is the same
+        // as the synchronous one and releases the descriptor exactly once.
+        let result: Rc<RefCell<Option<Result<(), Fail>>>> = Rc::new(RefCell::new(None));
+        let completion: Rc<RefCell<Option<Result<(), Fail>>>> = result.clone();
+        let coroutine: Pin<Box<Operation>> = Box::pin(async move {
+            match completion.borrow_mut().take() {
+                Some(Ok(())) => (qd, OperationResult::Close),
+                Some(Err(e)) => (qd, OperationResult::Failed(e)),
+                None => (qd, OperationResult::Failed(Fail::new(libc::EINVAL, "close not issued"))),
+            }
+        });
+        let task_id: String = format!("Inetstack::close for qd={:?}", qd);
         let handle: SchedulerHandle = match self.scheduler.insert(OperationTask::new(task_id, coroutine)) {
             Some(handle) => handle,
             None => return Err(Fail::new(libc::EAGAIN, "cannot schedule co-routine")),
         };
+        let closed: Result<(), Fail> = match qtype {
+            QType::TcpSocket => self.ipv4.tcp.do_close(qd),
+            _ => self.ipv4.udp.do_close(qd),
+        };
+        if let Err(e) = closed {
+            // Dropping the handle releases the scheduled completion.
+            *result.borrow_mut() = Some(Err(e.clone()));
+            drop(handle);
+            return Err(e);
+        }
+        *result.borrow_mut() = Some(Ok(()));
         let qt: QToken = handle.into_raw().into();
         trace!("async_close() qt={:?}", qt);
         Ok(qt)
@@ -734,3 +762,6 @@ impl InetStack {
 
 #[cfg(test)]
 mod native_adapter_api;
+
+#[cfg(test)]
+mod native_half_close;

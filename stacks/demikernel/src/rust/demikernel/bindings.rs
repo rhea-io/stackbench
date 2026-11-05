@@ -359,6 +359,20 @@ pub extern "C" fn demi_close(qd: c_int) -> c_int {
 }
 
 //======================================================================================================================
+// shutdown
+//======================================================================================================================
+
+/// Shuts down the sending direction of a connected TCP socket (`SHUT_WR`); see `InetStack::shutdown`.
+#[no_mangle]
+pub extern "C" fn demi_shutdown(qd: c_int, how: c_int) -> c_int {
+    trace!("demi_shutdown() qd={:?} how={:?}", qd, how);
+    match do_syscall(|libos| libos.shutdown(qd.into(), how)).and_then(|result| result) {
+        Ok(()) => 0,
+        Err(e) => e.errno,
+    }
+}
+
+//======================================================================================================================
 // pushto
 //======================================================================================================================
 
@@ -772,6 +786,45 @@ fn copy_socket_address(addr: SocketAddrV4, saddr: *mut sockaddr, size: *mut Sock
 // setsockopt
 //======================================================================================================================
 
+/// Supports only `SOL_SOCKET`/`SO_LINGER`, with lingering off or `{1, 0}` (close aborts the connection with a reset).
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub extern "C" fn demi_setsockopt(
+    qd: c_int,
+    level: c_int,
+    optname: c_int,
+    optval: *const c_void,
+    optlen: Socklen,
+) -> c_int {
+    trace!("demi_setsockopt() qd={:?} level={:?} optname={:?}", qd, level, optname);
+    if optval.is_null() {
+        return libc::EINVAL;
+    }
+    let ret: Result<(), Fail> = do_syscall(|libos| {
+        if level != libc::SOL_SOCKET || optname != libc::SO_LINGER {
+            return Err(Fail::new(libc::ENOPROTOOPT, "unsupported socket option"));
+        }
+        if (optlen as usize) < mem::size_of::<libc::linger>() {
+            return Err(Fail::new(libc::EINVAL, "option value too short"));
+        }
+        let value: libc::linger = unsafe { ptr::read_unaligned(optval as *const libc::linger) };
+        if value.l_onoff < 0 || value.l_linger < 0 {
+            return Err(Fail::new(libc::EINVAL, "invalid linger value"));
+        }
+        let linger: Option<Duration> = match value.l_onoff {
+            0 => None,
+            _ => Some(Duration::from_secs(value.l_linger as u64)),
+        };
+        libos.set_linger(qd.into(), linger)
+    })
+    .and_then(|result| result);
+    match ret {
+        Ok(()) => 0,
+        Err(e) => e.errno,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 #[allow(unused)]
 #[no_mangle]
 pub extern "C" fn demi_setsockopt(

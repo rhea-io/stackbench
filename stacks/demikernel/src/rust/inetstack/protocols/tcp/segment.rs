@@ -477,6 +477,26 @@ impl TcpHeader {
         (0..self.num_options).map(move |i| &self.option_list[i])
     }
 
+    /// Builds the RFC 9293 section 3.10.7.1 reset that answers this segment when no connection can accept it.
+    /// Returns `None` for an incoming reset, which is never answered.
+    pub fn reset_reply(&self, payload_len: usize) -> Option<TcpHeader> {
+        if self.rst {
+            return None;
+        }
+        let mut reply: TcpHeader = TcpHeader::new(self.dst_port, self.src_port);
+        reply.rst = true;
+        if self.ack {
+            // <SEQ=SEG.ACK><CTL=RST>
+            reply.seq_num = self.ack_num;
+        } else {
+            // <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>
+            let seg_len: u32 = payload_len as u32 + self.syn as u32 + self.fin as u32;
+            reply.ack = true;
+            reply.ack_num = self.seq_num + SeqNumber::from(seg_len);
+        }
+        Some(reply)
+    }
+
     pub fn push_option(&mut self, option: TcpOptions2) {
         self.option_list[self.num_options] = option;
         self.num_options += 1;

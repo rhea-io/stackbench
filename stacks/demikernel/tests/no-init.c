@@ -14,6 +14,13 @@ int main(void)
     assert(demi_pop(&qt, 0) == ENOSYS);
     assert(qt == 0);
     assert(demi_close(0) == ENOSYS);
+    /* Write shutdown and abortive close are reachable through the C ABI. */
+    int directions[] = {SHUT_WR, SHUT_RD, SHUT_RDWR, 42};
+    for (size_t i = 0; i < sizeof(directions) / sizeof(directions[0]); ++i)
+        assert(demi_shutdown(0, directions[i]) == ENOSYS);
+    struct linger abort_on_close = {1, 0};
+    assert(demi_setsockopt(0, SOL_SOCKET, SO_LINGER, NULL, sizeof(abort_on_close)) == EINVAL);
+    assert(demi_setsockopt(0, SOL_SOCKET, SO_LINGER, &abort_on_close, sizeof(abort_on_close)) == ENOSYS);
     assert(demi_poll() == ENOSYS);
     size_t mss = 123;
     assert(demi_tcp_mss(0, NULL) == EINVAL);

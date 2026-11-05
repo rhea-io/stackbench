@@ -26,10 +26,12 @@ use crate::{
         ipv4::Ipv4Header,
         queue::InetQueue,
         tcp::{
-            established::ControlBlock,
+            established::{
+                ControlBlock,
+                State,
+            },
             operations::{
                 AcceptFuture,
-                CloseFuture,
                 ConnectFuture,
                 PopFuture,
                 PushFuture,
@@ -49,13 +51,22 @@ use crate::{
             types::MacAddress,
             NetworkRuntime,
         },
-        queue::IoQueueTable,
+        queue::{
+            BackgroundTask,
+            IoQueueTable,
+        },
         timer::TimerRc,
         QDesc,
     },
-    scheduler::scheduler::Scheduler,
+    scheduler::{
+        scheduler::Scheduler,
+        SchedulerHandle,
+    },
 };
-use ::futures::channel::mpsc;
+use ::futures::{
+    channel::mpsc,
+    FutureExt,
+};
 use ::rand::{
     prelude::SmallRng,
     Rng,
@@ -73,12 +84,18 @@ use ::std::{
         Ipv4Addr,
         SocketAddrV4,
     },
-    rc::Rc,
+    rc::{
+        Rc,
+        Weak,
+    },
     task::{
         Context,
         Poll,
     },
-    time::Duration,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 #[cfg(feature = "profiler")]
@@ -93,7 +110,6 @@ pub enum Socket {
     Listening(PassiveSocket),
     Connecting(ActiveOpenSocket),
     Established(EstablishedSocket),
-    Closing(EstablishedSocket),
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -103,8 +119,26 @@ enum SocketId {
 }
 
 //==============================================================================
+// Constants
+//==============================================================================
+
+/// Bound on a connection the application has closed (an orphan): TIME-WAIT and FIN-WAIT-2 end silently after this
+/// long, any other state ends with a reset after this long without progress (SND.UNA advancing or a state change).
+const ORPHAN_TIMEOUT: Duration = Duration::from_secs(60);
+
+//==============================================================================
 // Structures
 //==============================================================================
+
+/// A connection whose descriptor the application closed.  It drains (sends its data and FIN, takes the peer's FIN)
+/// without a descriptor until it closes or its reaper's bound expires.
+struct Orphan {
+    socket: EstablishedSocket,
+    /// Ephemeral port the closed socket allocated, freed when the orphan is reclaimed.
+    port: Option<u16>,
+    #[allow(unused)]
+    reaper: SchedulerHandle,
+}
 
 pub struct Inner {
     isn_generator: IsnGenerator,
@@ -113,6 +147,8 @@ pub struct Inner {
     qtable: Rc<RefCell<IoQueueTable<InetQueue>>>,
     // Connection or socket identifier for mapping incoming packets to the Demikernel queue
     addresses: HashMap<SocketId, QDesc>,
+    // Closed connections that are still draining, by (local, remote) endpoints.
+    orphans: HashMap<(SocketAddrV4, SocketAddrV4), Orphan>,
     rt: Rc<dyn NetworkRuntime>,
     scheduler: Scheduler,
     clock: TimerRc,
@@ -196,7 +232,6 @@ impl TcpPeer {
         // Check if we have to handle wildcard port binding.
         if addr.port() == 0 {
             // Allocate ephemeral port.
-            // TODO: we should free this when closing.
             let new_port: u16 = inner.ephemeral_ports.alloc_any()?;
             addr.set_port(new_port);
         }
@@ -206,13 +241,16 @@ impl TcpPeer {
             Some(InetQueue::Tcp(queue)) => match queue.get_socket() {
                 Socket::Inactive(None) => {
                     queue.set_socket(Socket::Inactive(Some(addr)));
+                    // Private ports were allocated from the ephemeral pool above; the socket returns them.
+                    if EphemeralPorts::is_private(addr.port()) {
+                        queue.set_port(addr.port());
+                    }
                     Ok(())
                 },
                 Socket::Inactive(_) => Err(Fail::new(libc::EINVAL, "socket is already bound to an address")),
-                Socket::Listening(_) => return Err(Fail::new(libc::EINVAL, "socket is already listening")),
-                Socket::Connecting(_) => return Err(Fail::new(libc::EINVAL, "socket is connecting")),
-                Socket::Established(_) => return Err(Fail::new(libc::EINVAL, "socket is connected")),
-                Socket::Closing(_) => return Err(Fail::new(libc::EINVAL, "socket is closed")),
+                Socket::Listening(_) => Err(Fail::new(libc::EINVAL, "socket is already listening")),
+                Socket::Connecting(_) => Err(Fail::new(libc::EINVAL, "socket is connecting")),
+                Socket::Established(_) => Err(Fail::new(libc::EINVAL, "socket is connected")),
             },
             _ => Err(Fail::new(libc::EBADF, "invalid queue descriptor")),
         };
@@ -234,7 +272,7 @@ impl TcpPeer {
     }
 
     pub fn receive(&self, ip_header: &Ipv4Header, buf: DemiBuffer) -> Result<(), Fail> {
-        self.inner.borrow().receive(ip_header, buf)
+        self.inner.borrow_mut().receive(ip_header, buf)
     }
 
     // Marks the target socket as passive.
@@ -280,7 +318,6 @@ impl TcpPeer {
                 Socket::Listening(_) => return Err(Fail::new(libc::EINVAL, "socket is already listening")),
                 Socket::Connecting(_) => return Err(Fail::new(libc::EINVAL, "socket is connecting")),
                 Socket::Established(_) => return Err(Fail::new(libc::EINVAL, "socket is connected")),
-                Socket::Closing(_) => return Err(Fail::new(libc::EINVAL, "socket is closed")),
             },
             _ => Err(Fail::new(libc::EBADF, "invalid queue descriptor")),
         }
@@ -350,14 +387,20 @@ impl TcpPeer {
         match qtable.get_mut(&qd) {
             Some(InetQueue::Tcp(queue)) => match queue.get_socket() {
                 Socket::Inactive(local_socket) => {
-                    let local: SocketAddrV4 = match local_socket {
-                        Some(local) => local.clone(),
+                    let (local, port): (SocketAddrV4, Option<u16>) = match local_socket {
+                        Some(local) => (local.clone(), None),
                         None => {
-                            // TODO: we should free this when closing.
                             let local_port: u16 = inner.ephemeral_ports.alloc_any()?;
-                            SocketAddrV4::new(inner.local_ipv4_addr, local_port)
+                            (SocketAddrV4::new(inner.local_ipv4_addr, local_port), Some(local_port))
                         },
                     };
+                    // A closed connection may still hold this 4-tuple (only possible after an explicit bind).
+                    if inner.orphans.contains_key(&(local, remote)) {
+                        if let Some(port) = port {
+                            inner.ephemeral_ports.free(port);
+                        }
+                        return Err(Fail::new(libc::EADDRINUSE, "connection is still closing"));
+                    }
 
                     // Create active socket.
                     let local_isn: SeqNumber = inner.isn_generator.generate(&local, &remote);
@@ -375,12 +418,14 @@ impl TcpPeer {
 
                     // Update socket state.
                     queue.set_socket(Socket::Connecting(socket));
+                    if let Some(port) = port {
+                        queue.set_port(port);
+                    }
                     inner.addresses.insert(SocketId::Active(local, remote.clone()), qd)
                 },
                 Socket::Listening(_) => return Err(Fail::new(libc::EOPNOTSUPP, "socket is listening")),
                 Socket::Connecting(_) => return Err(Fail::new(libc::EALREADY, "socket is connecting")),
                 Socket::Established(_) => return Err(Fail::new(libc::EISCONN, "socket is connected")),
-                Socket::Closing(_) => return Err(Fail::new(libc::EINVAL, "socket is closed")),
             },
             _ => return Err(Fail::new(libc::EBADF, "invalid queue descriptor"))?,
         };
@@ -388,21 +433,6 @@ impl TcpPeer {
             qd: qd,
             inner: self.inner.clone(),
         })
-    }
-
-    pub fn poll_recv(&self, qd: QDesc, ctx: &mut Context, size: Option<usize>) -> Poll<Result<DemiBuffer, Fail>> {
-        let inner: Ref<Inner> = self.inner.borrow();
-        let mut qtable: RefMut<IoQueueTable<InetQueue>> = inner.qtable.borrow_mut();
-        match qtable.get_mut(&qd) {
-            Some(InetQueue::Tcp(ref mut queue)) => match queue.get_mut_socket() {
-                Socket::Established(ref mut socket) => socket.poll_recv(ctx, size),
-                Socket::Closing(ref mut socket) => socket.poll_recv(ctx, size),
-                Socket::Connecting(_) => Poll::Ready(Err(Fail::new(libc::EINPROGRESS, "socket connecting"))),
-                Socket::Inactive(_) => Poll::Ready(Err(Fail::new(libc::EBADF, "socket inactive"))),
-                Socket::Listening(_) => Poll::Ready(Err(Fail::new(libc::ENOTCONN, "socket listening"))),
-            },
-            _ => Poll::Ready(Err(Fail::new(libc::EBADF, "bad queue descriptor"))),
-        }
     }
 
     /// TODO: Should probably check for valid queue descriptor before we schedule the future
@@ -414,13 +444,21 @@ impl TcpPeer {
         PushFuture { qd, err }
     }
 
-    /// TODO: Should probably check for valid queue descriptor before we schedule the future
+    /// Creates a receive operation bound to the connection the descriptor refers to now, so that it can never consume
+    /// data of a later socket reusing the descriptor.  After the descriptor is closed, it ends with ECANCELED.
     pub fn pop(&self, qd: QDesc, size: Option<usize>) -> PopFuture {
-        PopFuture {
-            qd,
-            size,
-            inner: self.inner.clone(),
-        }
+        let inner: Ref<Inner> = self.inner.borrow();
+        let qtable: Ref<IoQueueTable<InetQueue>> = inner.qtable.borrow();
+        let cb: Result<Rc<ControlBlock>, Fail> = match qtable.get(&qd) {
+            Some(InetQueue::Tcp(queue)) => match queue.get_socket() {
+                Socket::Established(socket) => Ok(socket.cb.clone()),
+                Socket::Connecting(_) => Err(Fail::new(libc::EINPROGRESS, "socket connecting")),
+                Socket::Inactive(_) => Err(Fail::new(libc::EBADF, "socket inactive")),
+                Socket::Listening(_) => Err(Fail::new(libc::ENOTCONN, "socket listening")),
+            },
+            _ => Err(Fail::new(libc::EBADF, "bad queue descriptor")),
+        };
+        PopFuture::new(qd, size, cb)
     }
 
     fn send(&self, qd: QDesc, buf: DemiBuffer) -> Result<(), Fail> {
@@ -435,94 +473,36 @@ impl TcpPeer {
         }
     }
 
-    /// Closes a TCP socket.
-    pub fn do_close(&self, qd: QDesc) -> Result<(), Fail> {
-        let mut inner: RefMut<Inner> = self.inner.borrow_mut();
-        // TODO: Currently we do not handle close correctly because we continue to receive packets at this point to finish the TCP close protocol.
-        // 1. We do not remove the endpoint from the addresses table
-        // 2. We do not remove the queue from the queue table.
-        // As a result, we have stale closed queues that are labelled as closing. We should clean these up.
-        // look up socket
-        let (addr, result): (SocketAddrV4, Result<(), Fail>) = match inner.qtable.borrow_mut().get_mut(&qd) {
-            Some(InetQueue::Tcp(queue)) => {
-                match queue.get_socket() {
-                    // Closing an active socket.
-                    Socket::Established(socket) => {
-                        socket.close()?;
-                        queue.set_socket(Socket::Closing(socket.clone()));
-                        return Ok(());
-                    },
-                    // Closing an unbound socket.
-                    Socket::Inactive(None) => {
-                        return Ok(());
-                    },
-                    // Closing a bound socket.
-                    Socket::Inactive(Some(addr)) => (addr.clone(), Ok(())),
-                    // Closing a listening socket.
-                    Socket::Listening(socket) => (socket.endpoint(), Ok(())),
-                    // Closing a connecting socket.
-                    Socket::Connecting(_) => {
-                        let cause: String = format!("cannot close a connecting socket (qd={:?})", qd);
-                        error!("do_close(): {}", &cause);
-                        return Err(Fail::new(libc::ENOTSUP, &cause));
-                    },
-                    // Closing a closing socket.
-                    Socket::Closing(_) => {
-                        let cause: String = format!("cannot close a socket that is closing (qd={:?})", qd);
-                        error!("do_close(): {}", &cause);
-                        return Err(Fail::new(libc::ENOTSUP, &cause));
-                    },
-                }
+    /// Shuts down the sending direction of a connected socket.  Repeated calls succeed.
+    pub fn shutdown_write(&self, qd: QDesc) -> Result<(), Fail> {
+        let inner = self.inner.borrow();
+        let qtable = inner.qtable.borrow();
+        match qtable.get(&qd) {
+            Some(InetQueue::Tcp(queue)) => match queue.get_socket() {
+                Socket::Established(socket) => socket.shutdown_write(),
+                _ => Err(Fail::new(libc::ENOTCONN, "socket is not connected")),
             },
-            _ => return Err(Fail::new(libc::EBADF, "bad queue descriptor")),
-        };
-        // TODO: remove active sockets from the addresses table.
-        inner.addresses.remove(&SocketId::Passive(addr));
-        result
+            _ => Err(Fail::new(libc::EBADF, "bad queue descriptor")),
+        }
     }
 
-    /// Closes a TCP socket.
-    pub fn do_async_close(&self, qd: QDesc) -> Result<CloseFuture, Fail> {
-        match self.inner.borrow().qtable.borrow_mut().get_mut(&qd) {
+    /// Sets whether closing the socket aborts its connection with a reset (SO_LINGER with a zero timeout).
+    pub fn set_linger_abort(&self, qd: QDesc, abort: bool) -> Result<(), Fail> {
+        let inner = self.inner.borrow();
+        let mut qtable = inner.qtable.borrow_mut();
+        match qtable.get_mut(&qd) {
             Some(InetQueue::Tcp(queue)) => {
-                match queue.get_socket() {
-                    // Closing an active socket.
-                    Socket::Established(socket) => {
-                        // Send FIN
-                        socket.close()?;
-                        // Move socket to closing state
-                        queue.set_socket(Socket::Closing(socket.clone()));
-                    },
-                    // Closing an unbound socket.
-                    Socket::Inactive(_) => (),
-                    // Closing a listening socket.
-                    Socket::Listening(_) => {
-                        // TODO: Remove this address from the addresses table
-                        let cause: String = format!("cannot close a listening socket (qd={:?})", qd);
-                        error!("do_close(): {}", &cause);
-                        return Err(Fail::new(libc::ENOTSUP, &cause));
-                    },
-                    // Closing a connecting socket.
-                    Socket::Connecting(_) => {
-                        let cause: String = format!("cannot close a connecting socket (qd={:?})", qd);
-                        error!("do_close(): {}", &cause);
-                        return Err(Fail::new(libc::ENOTSUP, &cause));
-                    },
-                    // Closing a closing socket.
-                    Socket::Closing(_) => {
-                        let cause: String = format!("cannot close a socket that is closing (qd={:?})", qd);
-                        error!("do_close(): {}", &cause);
-                        return Err(Fail::new(libc::ENOTSUP, &cause));
-                    },
-                }
+                queue.set_linger_abort(abort);
+                Ok(())
             },
-            _ => return Err(Fail::new(libc::EBADF, "bad queue descriptor")),
-        };
-        // Schedule a co-routine to all of the cleanup
-        Ok(CloseFuture {
-            qd: qd,
-            inner: self.inner.clone(),
-        })
+            _ => Err(Fail::new(libc::EBADF, "bad queue descriptor")),
+        }
+    }
+
+    /// Closes a TCP socket and releases its descriptor.  A connection keeps draining without the descriptor.
+    pub fn do_close(&self, qd: QDesc) -> Result<(), Fail> {
+        let owner: Weak<RefCell<Inner>> = Rc::downgrade(&self.inner);
+        self.inner.borrow_mut().close(qd, owner)
     }
 
     pub fn local_endpoint(&self, qd: QDesc) -> Result<SocketAddrV4, Fail> {
@@ -533,7 +513,7 @@ impl TcpPeer {
                 Socket::Inactive(local) => local.unwrap_or(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
                 Socket::Listening(socket) => socket.endpoint(),
                 Socket::Connecting(socket) => socket.endpoints().0,
-                Socket::Established(socket) | Socket::Closing(socket) => socket.endpoints().0,
+                Socket::Established(socket) => socket.endpoints().0,
             }),
             Some(_) => Err(Fail::new(libc::ENOTSUP, "only TCP sockets are supported")),
             None => Err(Fail::new(libc::EBADF, "bad queue descriptor")),
@@ -577,6 +557,54 @@ impl TcpPeer {
     }
 }
 
+#[cfg(test)]
+impl TcpPeer {
+    pub fn state(&self, qd: QDesc) -> Option<State> {
+        let inner = self.inner.borrow();
+        let qtable = inner.qtable.borrow();
+        match qtable.get(&qd) {
+            Some(InetQueue::Tcp(queue)) => match queue.get_socket() {
+                Socket::Established(socket) => Some(socket.cb.state()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Panics unless `qd` is an established socket.
+    pub fn retransmit_deadline(&self, qd: QDesc) -> Option<Instant> {
+        let inner = self.inner.borrow();
+        let qtable = inner.qtable.borrow();
+        match qtable.get(&qd) {
+            Some(InetQueue::Tcp(queue)) => match queue.get_socket() {
+                Socket::Established(socket) => socket.cb.get_retransmit_deadline(),
+                _ => panic!("connection not established"),
+            },
+            _ => panic!("bad queue descriptor"),
+        }
+    }
+
+    pub fn orphan_state(&self, local: SocketAddrV4, remote: SocketAddrV4) -> Option<State> {
+        self.inner.borrow().orphans.get(&(local, remote)).map(|orphan| orphan.socket.cb.state())
+    }
+
+    pub fn orphan_count(&self) -> usize {
+        self.inner.borrow().orphans.len()
+    }
+
+    pub fn has_route(&self, local: SocketAddrV4, remote: Option<SocketAddrV4>) -> bool {
+        let id: SocketId = match remote {
+            Some(remote) => SocketId::Active(local, remote),
+            None => SocketId::Passive(local),
+        };
+        self.inner.borrow().addresses.contains_key(&id)
+    }
+
+    pub fn free_port_count(&self, port: u16) -> usize {
+        self.inner.borrow().ephemeral_ports.count_free(port)
+    }
+}
+
 impl Inner {
     fn new(
         rt: Rc<dyn NetworkRuntime>,
@@ -601,6 +629,7 @@ impl Inner {
             scheduler,
             qtable: qtable.clone(),
             addresses: HashMap::<SocketId, QDesc>::new(),
+            orphans: HashMap::new(),
             clock: clock,
             local_link_addr: local_link_addr,
             local_ipv4_addr: local_ipv4_addr,
@@ -611,25 +640,51 @@ impl Inner {
         }
     }
 
-    fn receive(&self, ip_hdr: &Ipv4Header, buf: DemiBuffer) -> Result<(), Fail> {
+    fn receive(&mut self, ip_hdr: &Ipv4Header, buf: DemiBuffer) -> Result<(), Fail> {
         let (mut tcp_hdr, data) = TcpHeader::parse(ip_hdr, buf, self.tcp_config.get_rx_checksum_offload())?;
         debug!("TCP received {:?}", tcp_hdr);
         let local = SocketAddrV4::new(ip_hdr.get_dest_addr(), tcp_hdr.dst_port);
         let remote = SocketAddrV4::new(ip_hdr.get_src_addr(), tcp_hdr.src_port);
+        let data_len: usize = data.len();
 
         if remote.ip().is_broadcast() || remote.ip().is_multicast() || remote.ip().is_unspecified() {
             return Err(Fail::new(libc::EINVAL, "invalid address type"));
         }
 
-        // grab the queue descriptor based on the incoming.
-        let &qd: &QDesc = match self.addresses.get(&SocketId::Active(local, remote)) {
-            Some(qdesc) => qdesc,
-            None => match self.addresses.get(&SocketId::Passive(local)).or_else(|| {
+        // grab the queue descriptor based on the incoming.  Live connections come first, then closed connections that
+        // are still draining, then listeners.
+        let qd: Option<QDesc> = match self.addresses.get(&SocketId::Active(local, remote)) {
+            Some(&qdesc) => Some(qdesc),
+            None => {
+                if let Some(orphan) = self.orphans.get(&(local, remote)) {
+                    let cb: Rc<ControlBlock> = orphan.socket.cb.clone();
+                    if !(tcp_hdr.syn && !tcp_hdr.ack && cb.state() == State::TimeWait) {
+                        debug!("Routing to closed connection: {:?}", (local, remote));
+                        cb.receive(&mut tcp_hdr, data);
+                        if cb.state() == State::Closed {
+                            self.reclaim_orphan(&cb);
+                        }
+                        return Ok(());
+                    }
+                    // A new connection request ends TIME-WAIT for its 4-tuple; the listener takes the SYN.
+                    self.reclaim_orphan(&cb);
+                }
                 self.addresses
-                    .get(&SocketId::Passive(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, local.port())))
-            }) {
-                Some(qdesc) => qdesc,
-                None => return Err(Fail::new(libc::EBADF, "Socket not bound")),
+                    .get(&SocketId::Passive(local))
+                    .or_else(|| {
+                        self.addresses
+                            .get(&SocketId::Passive(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, local.port())))
+                    })
+                    .copied()
+            },
+        };
+        let qd: QDesc = match qd {
+            Some(qd) => qd,
+            None => {
+                // No socket: answer with a reset (CLOSED state).
+                debug!("Sending RST for {:?}, {:?}", local, remote);
+                self.send_rst(&local, &remote, &tcp_hdr, data_len);
+                return Ok(());
             },
         };
         // look up the queue metadata based on queue descriptor.
@@ -648,102 +703,240 @@ impl Inner {
                 },
                 Socket::Listening(socket) => {
                     debug!("Routing to passive connection: {:?}", local);
-                    return socket.receive(ip_hdr, &tcp_hdr);
+                    match socket.receive(ip_hdr, &tcp_hdr) {
+                        // An acknowledgment the listener rejects belongs to no connection, e.g. one already reclaimed:
+                        // answer it with a reset (RFC 9293 section 3.10.7.2) and still report the rejection.
+                        Err(e) if e.errno == libc::EBADMSG && tcp_hdr.ack => {
+                            drop(qtable);
+                            self.send_rst(&local, &remote, &tcp_hdr, data_len);
+                            return Err(e);
+                        },
+                        result => return result,
+                    }
                 },
                 Socket::Inactive(_) => (),
-                Socket::Closing(socket) => {
-                    debug!("Routing to closing connection: {:?}", socket.endpoints());
-                    socket.receive(&mut tcp_hdr, data);
-                    return Ok(());
-                },
             },
             _ => panic!("No queue descriptor"),
         };
+        drop(qtable);
 
         // The packet isn't for an open port; send a RST segment.
         debug!("Sending RST for {:?}, {:?}", local, remote);
-        self.send_rst(&local, &remote)?;
+        self.send_rst(&local, &remote, &tcp_hdr, data_len);
         Ok(())
     }
 
-    fn send_rst(&self, local: &SocketAddrV4, remote: &SocketAddrV4) -> Result<(), Fail> {
+    /// Answers a segment no connection accepts with the RFC 9293 section 3.10.7.1 reset.  Resets are never answered.
+    fn send_rst(&self, local: &SocketAddrV4, remote: &SocketAddrV4, header: &TcpHeader, payload_len: usize) {
+        let tcp_hdr: TcpHeader = match header.reset_reply(payload_len) {
+            Some(tcp_hdr) => tcp_hdr,
+            None => return,
+        };
         // TODO: Make this work pending on ARP resolution if needed.
-        let remote_link_addr = self
-            .arp
-            .try_query(remote.ip().clone())
-            .ok_or(Fail::new(libc::EINVAL, "detination not in ARP cache"))?;
-
-        let mut tcp_hdr = TcpHeader::new(local.port(), remote.port());
-        tcp_hdr.rst = true;
-
+        let remote_link_addr: MacAddress = match self.arp.try_query(remote.ip().clone()) {
+            Some(remote_link_addr) => remote_link_addr,
+            None => {
+                warn!("send_rst(): destination {:?} not in ARP cache", remote.ip());
+                return;
+            },
+        };
         let segment = TcpSegment {
             ethernet2_hdr: Ethernet2Header::new(remote_link_addr, self.local_link_addr, EtherType2::Ipv4),
             ipv4_hdr: Ipv4Header::new(local.ip().clone(), remote.ip().clone(), IpProtocol::TCP),
             tcp_hdr,
             data: None,
-            tx_checksum_offload: self.tcp_config.get_rx_checksum_offload(),
+            tx_checksum_offload: self.tcp_config.get_tx_checksum_offload(),
         };
         self.rt.transmit(Box::new(segment));
+    }
 
+    // Removes a route if this descriptor owns it.
+    fn remove_route(&mut self, id: &SocketId, qd: QDesc) {
+        if self.addresses.get(id) == Some(&qd) {
+            self.addresses.remove(id);
+        }
+    }
+
+    fn free_port(&mut self, port: Option<u16>) {
+        if let Some(port) = port {
+            self.ephemeral_ports.free(port);
+        }
+    }
+
+    fn close(&mut self, qd: QDesc, owner: Weak<RefCell<Inner>>) -> Result<(), Fail> {
+        // Listening and connecting sockets keep their descriptors.
+        let listener: Option<SocketAddrV4> = match self.qtable.borrow().get(&qd) {
+            Some(InetQueue::Tcp(queue)) => match queue.get_socket() {
+                // Outstanding accept operations still refer to the listener by descriptor; only its address is
+                // released.
+                Socket::Listening(socket) => Some(socket.endpoint()),
+                Socket::Connecting(_) => {
+                    let cause: String = format!("cannot close a connecting socket (qd={:?})", qd);
+                    error!("do_close(): {}", &cause);
+                    return Err(Fail::new(libc::ENOTSUP, &cause));
+                },
+                Socket::Inactive(_) | Socket::Established(_) => None,
+            },
+            _ => return Err(Fail::new(libc::EBADF, "bad queue descriptor")),
+        };
+        if let Some(endpoint) = listener {
+            self.remove_route(&SocketId::Passive(endpoint), qd);
+            return Ok(());
+        }
+
+        // Release the descriptor.  Receive operations are bound to their connection, not to the descriptor.
+        let queue: TcpQueue = match self.qtable.borrow_mut().free(&qd) {
+            Some(InetQueue::Tcp(queue)) => queue,
+            _ => unreachable!("TCP queue checked above"),
+        };
+        let linger_abort: bool = queue.linger_abort();
+        let (socket, port): (Socket, Option<u16>) = queue.into_parts();
+        match socket {
+            Socket::Inactive(addr) => {
+                if let Some(addr) = addr {
+                    self.remove_route(&SocketId::Passive(addr), qd);
+                }
+                self.free_port(port);
+            },
+            Socket::Established(socket) => {
+                let (local, remote): (SocketAddrV4, SocketAddrV4) = socket.endpoints();
+                self.remove_route(&SocketId::Active(local, remote), qd);
+                // An address bound before connecting.
+                self.remove_route(&SocketId::Passive(local), qd);
+                if linger_abort {
+                    socket.cb.abort();
+                } else if let Err(e) = socket.cb.shutdown_write() {
+                    // A reset connection has already closed and is reclaimed below.
+                    debug!("do_close(): write shutdown failed: {:?}", e);
+                }
+                socket.cb.close_reads();
+                self.orphan(socket, port, owner);
+            },
+            Socket::Listening(_) | Socket::Connecting(_) => unreachable!("not released above"),
+        }
         Ok(())
+    }
+
+    // Keeps a closed connection until it drains, under a reaper task bounding its lifetime.
+    fn orphan(&mut self, socket: EstablishedSocket, port: Option<u16>, owner: Weak<RefCell<Inner>>) {
+        let cb: Rc<ControlBlock> = socket.cb.clone();
+        if cb.state() == State::Closed {
+            self.free_port(port);
+            return;
+        }
+        let task: BackgroundTask = BackgroundTask::new(
+            String::from("Inetstack::TCP::orphan::reaper"),
+            Box::pin(reap_orphan(cb.clone(), owner, self.clock.now() + ORPHAN_TIMEOUT)),
+        );
+        match self.scheduler.insert(task) {
+            Some(reaper) => {
+                let id: (SocketAddrV4, SocketAddrV4) = (cb.get_local(), cb.get_remote());
+                if let Some(old) = self.orphans.insert(id, Orphan { socket, port, reaper }) {
+                    old.socket.cb.enter_closed(None);
+                    self.free_port(old.port);
+                }
+            },
+            None => {
+                warn!("orphan(): cannot schedule a reaper, aborting the connection");
+                cb.abort();
+                self.free_port(port);
+            },
+        }
+    }
+
+    // Releases a closed connection's 4-tuple and port, and its tasks with it.
+    fn reclaim_orphan(&mut self, cb: &Rc<ControlBlock>) {
+        let id: (SocketAddrV4, SocketAddrV4) = (cb.get_local(), cb.get_remote());
+        if !self.orphans.get(&id).map_or(false, |orphan| Rc::ptr_eq(&orphan.socket.cb, cb)) {
+            return;
+        }
+        if let Some(orphan) = self.orphans.remove(&id) {
+            if orphan.socket.cb.state() != State::Closed {
+                orphan.socket.cb.enter_closed(None);
+            }
+            self.free_port(orphan.port);
+        }
     }
 
     pub(super) fn poll_connect_finished(&mut self, qd: QDesc, context: &mut Context) -> Poll<Result<(), Fail>> {
         let mut qtable: RefMut<IoQueueTable<InetQueue>> = self.qtable.borrow_mut();
         match qtable.get_mut(&qd) {
-            Some(InetQueue::Tcp(queue)) => match queue.get_mut_socket() {
-                Socket::Connecting(socket) => {
-                    let result: Result<ControlBlock, Fail> = match socket.poll_result(context) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(r) => r,
-                    };
-                    match result {
-                        Ok(cb) => {
-                            let new_socket =
-                                Socket::Established(EstablishedSocket::new(cb, qd, self.dead_socket_tx.clone()));
-                            queue.set_socket(new_socket);
-                            Poll::Ready(Ok(()))
+            Some(InetQueue::Tcp(queue)) => {
+                let (result, (local, remote)): (Result<ControlBlock, Fail>, (SocketAddrV4, SocketAddrV4)) =
+                    match queue.get_mut_socket() {
+                        Socket::Connecting(socket) => match socket.poll_result(context) {
+                            Poll::Pending => return Poll::Pending,
+                            Poll::Ready(r) => (r, socket.endpoints()),
                         },
-                        Err(fail) => Poll::Ready(Err(fail)),
-                    }
-                },
-                _ => Poll::Ready(Err(Fail::new(libc::EAGAIN, "socket not connecting"))),
+                        _ => return Poll::Ready(Err(Fail::new(libc::EAGAIN, "socket not connecting"))),
+                    };
+                match result {
+                    Ok(cb) => {
+                        let new_socket = Socket::Established(EstablishedSocket::new(cb, qd, self.dead_socket_tx.clone()));
+                        queue.set_socket(new_socket);
+                        Poll::Ready(Ok(()))
+                    },
+                    Err(fail) => {
+                        // A failed connect releases its connection route.  A socket bound before connecting keeps its
+                        // address; otherwise it frees the port connect allocated.  Either way it can connect again.
+                        let active: SocketId = SocketId::Active(local, remote);
+                        if self.addresses.get(&active) == Some(&qd) {
+                            self.addresses.remove(&active);
+                        }
+                        if self.addresses.get(&SocketId::Passive(local)) == Some(&qd) {
+                            queue.set_socket(Socket::Inactive(Some(local)));
+                        } else {
+                            queue.set_socket(Socket::Inactive(None));
+                            if let Some(port) = queue.take_port() {
+                                self.ephemeral_ports.free(port);
+                            }
+                        }
+                        Poll::Ready(Err(fail))
+                    },
+                }
             },
             _ => Poll::Ready(Err(Fail::new(libc::EBADF, "bad queue descriptor"))),
         }
     }
+}
 
-    // TODO: Eventually use context to store the waker for this function in the established socket.
-    pub(super) fn poll_close_finished(&mut self, qd: QDesc, _context: &mut Context) -> Poll<Result<(), Fail>> {
-        let sockid: Option<SocketId> = match self.qtable.borrow_mut().get_mut(&qd) {
-            Some(InetQueue::Tcp(queue)) => {
-                match queue.get_socket() {
-                    // Closing an active socket.
-                    Socket::Closing(socket) => match socket.poll_close() {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(_) => Some(SocketId::Active(socket.endpoints().0, socket.endpoints().1)),
-                    },
-                    // Closing an unbound socket.
-                    Socket::Inactive(None) => None,
-                    // Closing a bound socket.
-                    Socket::Inactive(Some(addr)) => Some(SocketId::Passive(addr.clone())),
-                    // Closing a listening socket.
-                    Socket::Listening(_) => unimplemented!("Do not support async close for listening sockets yet"),
-                    // Closing a connecting socket.
-                    Socket::Connecting(_) => unimplemented!("Do not support async close for listening sockets yet"),
-                    // Closing a closing socket.
-                    Socket::Established(_) => unreachable!("Should have moved this socket to closing already!"),
-                }
-            },
-            _ => return Poll::Ready(Err(Fail::new(libc::EBADF, "bad queue descriptor"))),
-        };
-
-        // Remove queue from qtable
-        self.qtable.borrow_mut().free(&qd);
-        // Remove address from addresses backmap
-        if let Some(addr) = sockid {
-            self.addresses.remove(&addr);
+/// Bounds the lifetime of a closed connection, then reclaims it.  The bound starts at `deadline`, set on close.
+async fn reap_orphan(cb: Rc<ControlBlock>, owner: Weak<RefCell<Inner>>, mut deadline: Instant) {
+    loop {
+        let (state, state_changed) = cb.watch_state();
+        futures::pin_mut!(state_changed);
+        if state == State::Closed {
+            break;
         }
-        Poll::Ready(Ok(()))
+        let (_, send_unacked_changed) = cb.get_send_unacked();
+        futures::pin_mut!(send_unacked_changed);
+        let timeout = cb.clock.wait_until(cb.clock.clone(), deadline).fuse();
+        futures::pin_mut!(timeout);
+        let expired: bool = futures::select_biased! {
+            _ = state_changed => false,
+            _ = send_unacked_changed => false,
+            _ = timeout => true,
+        };
+        if !expired {
+            // Progress restarts the bound.
+            deadline = cb.clock.now() + ORPHAN_TIMEOUT;
+            continue;
+        }
+        match state {
+            State::TimeWait | State::FinWait2 => cb.enter_closed(None),
+            _ => {
+                // No progress: give up with a reset, resolving the peer's link address if the cache lost it.
+                match cb.arp().query(cb.get_remote().ip().clone()).await {
+                    Ok(remote_link_addr) if cb.state() != State::Closed => cb.emit_rst(remote_link_addr),
+                    Ok(_) => (),
+                    Err(e) => warn!("reap_orphan(): cannot resolve the peer for a reset: {:?}", e),
+                }
+                cb.enter_closed(None);
+            },
+        }
+        break;
+    }
+    if let Some(owner) = owner.upgrade() {
+        owner.borrow_mut().reclaim_orphan(&cb);
     }
 }

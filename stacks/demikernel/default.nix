@@ -21,35 +21,67 @@ let
           clang = pkgs.llvmPackages_13.clang;
           libclang = pkgs.lib.getLib pkgs.llvmPackages_13.libclang;
         });
-      in
-      stdenv.mkDerivation {
-        pname = "demikernel";
-        version = "1.5";
-        # Upstream v1.5 prerelease, eff97bafddf6aaab2a58ec98894c70fd91e8c441.
-        # Its Cargo package version remains 1.0.50.
-        src = pkgs.lib.cleanSource ./.;
-        cargoDeps = pkgs.rustPlatform.importCargoLock {
-          lockFile = ./Cargo.lock;
-          outputHashes = {
-            "dpdk-rs-1.1.6" = "sha256-6NeUaxtFKCvA34idVoEC0eH4WWJOTsafdQFmZtkkKVA=";
-            "liburing-1.4.0" = "sha256-ot6YFjbakCWE2+UkmXzNsXnWiLpSyJkljtLuCFFZszk=";
+        cargoFlags = "--frozen --offline --no-default-features --features catnip-libos,mlx4 --lib";
+        # The source, vendored crates and toolchain shared by the library and its test derivations.
+        source = {
+          version = "1.5";
+          # Upstream v1.5 prerelease, eff97bafddf6aaab2a58ec98894c70fd91e8c441.
+          # Its Cargo package version remains 1.0.50.
+          src = pkgs.lib.cleanSource ./.;
+          cargoDeps = pkgs.rustPlatform.importCargoLock {
+            lockFile = ./Cargo.lock;
+            outputHashes = {
+              "dpdk-rs-1.1.6" = "sha256-6NeUaxtFKCvA34idVoEC0eH4WWJOTsafdQFmZtkkKVA=";
+              "liburing-1.4.0" = "sha256-ot6YFjbakCWE2+UkmXzNsXnWiLpSyJkljtLuCFFZszk=";
+            };
           };
+          nativeBuildInputs = [
+            toolchain
+            pkgs.pkg-config
+            pkgs.jq
+            pkgs.rustPlatform.cargoSetupHook
+            bindgenHook
+          ];
+          buildInputs = [ dpdk ];
+          # The original repository is unavailable; this fork retains the exact
+          # pinned commit and tree 939aab1328ea12c1cd0b6b894249b92328b02961.
+          postPatch = ''
+            substituteInPlace Cargo.toml \
+              --replace-fail 'https://github.com/demikernel/dpdk-rs' 'https://github.com/ican2002/dpdk-rs'
+          '';
+          dontConfigure = true;
+          NIX_ENFORCE_NO_NATIVE = 0;
         };
-        nativeBuildInputs = [
-          toolchain
-          pkgs.pkg-config
-          pkgs.jq
-          pkgs.rustPlatform.cargoSetupHook
-          bindgenHook
-        ];
-        buildInputs = [ dpdk ];
-        # The original repository is unavailable; this fork retains the exact
-        # pinned commit and tree 939aab1328ea12c1cd0b6b894249b92328b02961.
-        postPatch = ''
-          substituteInPlace Cargo.toml \
-            --replace-fail 'https://github.com/demikernel/dpdk-rs' 'https://github.com/ican2002/dpdk-rs'
-        '';
-        dontConfigure = true;
+        # SIMULATED native TCP write half-close, reset and close tests: two real Catnip inet
+        # stacks over the in-memory TestRuntime, without DPDK, a NIC or EAL. Debug profile, so
+        # debug assertions are checked. Not evidence for a real backend.
+        halfCloseTests = stdenv.mkDerivation (source // {
+          pname = "demikernel-half-close-tests";
+          buildPhase = ''
+            runHook preBuild
+            export CARGO_HOME="$TMPDIR/cargo-home"
+            echo "SIMULATED: Demikernel native TCP half-close tests on the in-memory TestRuntime (no DPDK, no NIC); not real-backend evidence"
+            cargo test ${cargoFlags} -j "$NIX_BUILD_CORES" native_half_close_simulated 2>&1 | tee half-close.log
+            test "''${PIPESTATUS[0]}" = 0
+            passed=$(grep -c '^test .*native_half_close_simulated_.* \.\.\. ok$' half-close.log)
+            echo "SIMULATED: $passed native_half_close_simulated tests passed"
+            test "$passed" -ge 34
+            # The library's other unit tests run in the same debug profile.
+            cargo test ${cargoFlags} -j "$NIX_BUILD_CORES" 2>&1 | tee lib-tests.log
+            test "''${PIPESTATUS[0]}" = 0
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out"
+            cp half-close.log lib-tests.log "$out/"
+            runHook postInstall
+          '';
+          meta.description = "SIMULATED Demikernel native TCP half-close tests (in-memory TestRuntime, no DPDK or NIC)";
+        });
+      in
+      stdenv.mkDerivation (source // {
+        pname = "demikernel";
         CARGO_PROFILE_RELEASE_DEBUG = if build_type == "RelWithDebInfo" then "2" else "0";
         buildPhase = ''
           runHook preBuild
@@ -72,6 +104,9 @@ let
             -j "$NIX_BUILD_CORES" ${pkgs.lib.optionalString (profile == "release") "--release"} native_adapter_api
           cargo test --frozen --offline --no-default-features --features catnip-libos,mlx4 --lib \
             -j "$NIX_BUILD_CORES" ${pkgs.lib.optionalString (profile == "release") "--release"} runtime::memory::demibuffer::tests
+          # SIMULATED (in-memory TestRuntime, no NIC); the debug-profile run is passthru.tests.half-close.
+          cargo test --frozen --offline --no-default-features --features catnip-libos,mlx4 --lib \
+            -j "$NIX_BUILD_CORES" ${pkgs.lib.optionalString (profile == "release") "--release"} native_half_close_simulated
           runHook postBuild
         '';
         installPhase = ''
@@ -101,16 +136,18 @@ let
           ./no-init
           runHook postInstallCheck
         '';
-        NIX_ENFORCE_NO_NATIVE = 0;
         dontStrip = build_type != "Release";
-        passthru = { inherit dpdk; };
+        passthru = {
+          inherit dpdk;
+          tests.half-close = halfCloseTests;
+        };
         meta = {
           description = "Native Demikernel v1.5 prerelease Catnip library; no runtime integration";
           homepage = "https://github.com/demikernel/demikernel";
           license = pkgs.lib.licenses.mit;
           platforms = [ "x86_64-linux" ];
         };
-      };
+      });
 in
 {
   inherit makeDemikernel;

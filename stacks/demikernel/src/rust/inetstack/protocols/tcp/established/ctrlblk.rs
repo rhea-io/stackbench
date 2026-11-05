@@ -51,6 +51,7 @@ use ::std::{
         RefCell,
         RefMut,
     },
+    cmp,
     collections::VecDeque,
     convert::TryInto,
     net::SocketAddrV4,
@@ -183,6 +184,15 @@ pub struct ControlBlock {
     // TCP Connection State.
     state: Cell<State>,
 
+    // Watched copy of the state, updated only on transitions, for the tasks that wait for teardown.
+    lifecycle: WatchedValue<State>,
+
+    // Error latched when the connection is reset, reported by later receives, sends and write shutdowns.
+    error: Cell<Option<i32>>,
+
+    // Whether the application has closed its descriptor.  Such a connection delivers no more data.
+    reads_closed: Cell<bool>,
+
     ack_delay_timeout: Duration,
 
     ack_deadline: WatchedValue<Option<Instant>>,
@@ -251,7 +261,13 @@ impl ControlBlock {
         cc_constructor: CongestionControlConstructor,
         congestion_control_options: Option<congestion_control::Options>,
     ) -> Self {
-        let sender = Sender::new(sender_seq_no, sender_window_size, sender_window_scale, sender_mss);
+        let sender = Sender::new(
+            sender_seq_no,
+            receiver_seq_no,
+            sender_window_size,
+            sender_window_scale,
+            sender_mss,
+        );
         Self {
             local,
             remote,
@@ -263,6 +279,9 @@ impl ControlBlock {
             arp: Rc::new(arp),
             sender: sender,
             state: Cell::new(State::Established),
+            lifecycle: WatchedValue::new(State::Established),
+            error: Cell::new(None),
+            reads_closed: Cell::new(false),
             ack_delay_timeout,
             ack_deadline: WatchedValue::new(None),
             receive_buffer_size: receiver_window_size,
@@ -284,6 +303,94 @@ impl ControlBlock {
 
     pub fn get_remote(&self) -> SocketAddrV4 {
         self.remote
+    }
+
+    pub fn state(&self) -> State {
+        self.state.get()
+    }
+
+    /// Watches state transitions.  Only teardown tasks wait on this; the per-segment path reads `state`.
+    pub fn watch_state(&self) -> (State, WatchFuture<State>) {
+        self.lifecycle.watch()
+    }
+
+    fn set_state(&self, state: State) {
+        self.state.set(state);
+        self.lifecycle.set(state);
+    }
+
+    /// Returns the error latched by a reset, if any.
+    pub fn error(&self) -> Option<Fail> {
+        self.error.get().map(|errno| Fail::new(errno, "connection reset"))
+    }
+
+    // Releases received data that can no longer be read.
+    fn release_receive_queues(&self) {
+        self.receiver.recv_queue.borrow_mut().clear();
+        self.receiver.reader_next.set(self.receiver.receive_next.get());
+        self.out_of_order.borrow_mut().clear();
+        self.out_of_order_fin.set(None);
+    }
+
+    /// Enters CLOSED, dropping all queued data and timers, and wakes a pending receive.  `error` is latched for the
+    /// application unless an earlier one already is.  The background tasks go idle: their timers are cleared and
+    /// nothing is left to send.
+    pub fn enter_closed(&self, error: Option<i32>) {
+        if self.error.get().is_none() {
+            self.error.set(error);
+        }
+        self.set_state(State::Closed);
+        self.release_receive_queues();
+        self.sender.clear();
+        self.retransmit_deadline.set(None);
+        self.ack_deadline.set(None);
+        if let Some(w) = self.waker.borrow_mut().take() {
+            w.wake()
+        }
+    }
+
+    /// Sends a reset for this synchronized connection: <SEQ=SND.NXT><ACK=RCV.NXT><CTL=RST,ACK>.
+    pub fn emit_rst(&self, remote_link_addr: MacAddress) {
+        let mut header: TcpHeader = self.tcp_header();
+        header.seq_num = self.sender.get_send_next().0;
+        header.rst = true;
+        self.emit(header, None, remote_link_addr);
+    }
+
+    /// Aborts the connection: sends a reset if the peer's link address is known and enters CLOSED.
+    pub fn abort(&self) {
+        if self.state.get() != State::Closed {
+            if let Some(remote_link_addr) = self.arp.try_query(self.remote.ip().clone()) {
+                self.emit_rst(remote_link_addr);
+            }
+            self.enter_closed(None);
+        }
+    }
+
+    /// The application closed its descriptor: discard unread data and end a pending receive.  Further data from the
+    /// peer cannot be delivered and is answered with a reset.
+    pub fn close_reads(&self) {
+        self.reads_closed.set(true);
+        self.release_receive_queues();
+        if let Some(w) = self.waker.borrow_mut().take() {
+            w.wake()
+        }
+    }
+
+    // Answers a segment for a connection that no longer exists (RFC 9293 section 3.10.7.1, CLOSED state).
+    fn send_reset_reply(&self, header: &TcpHeader, payload_len: usize) {
+        if let Some(tcp_hdr) = header.reset_reply(payload_len) {
+            if let Some(remote_link_addr) = self.arp.try_query(self.remote.ip().clone()) {
+                let segment = TcpSegment {
+                    ethernet2_hdr: Ethernet2Header::new(remote_link_addr, self.local_link_addr, EtherType2::Ipv4),
+                    ipv4_hdr: Ipv4Header::new(self.local.ip().clone(), self.remote.ip().clone(), IpProtocol::TCP),
+                    tcp_hdr,
+                    data: None,
+                    tx_checksum_offload: self.tcp_config.get_tx_checksum_offload(),
+                };
+                self.rt.transmit(Box::new(segment));
+            }
+        }
     }
 
     // TODO: Remove this.  ARP doesn't belong at this layer.
@@ -408,6 +515,16 @@ impl ControlBlock {
             data.len(),
             header
         );
+
+        // A closed connection accepts nothing: answer with a reset, and drop any data a repeated reset finds.
+        if self.state.get() == State::Closed {
+            if header.rst {
+                self.release_receive_queues();
+            } else {
+                self.send_reset_reply(header, data.len());
+            }
+            return;
+        }
 
         let mut should_schedule_ack: bool = false;
 
@@ -534,20 +651,10 @@ impl ControlBlock {
             // TODO: RFC 5961 "Blind Reset Attack Using the RST Bit" prevention would have us ACK and drop if the new
             // segment doesn't start precisely on RCV.NXT.
 
-            // Our peer has given up. Shut the connection down hard.
+            // Our peer has given up. Shut the connection down hard: release all queued data rather than pinning the
+            // shared RX pool, and report the reset to a pending or later receive, send and write shutdown.
             info!("Received RST");
-            self.state.set(State::Closed);
-
-            // The peer table can retain closed control blocks. Release receive
-            // buffers now, including on repeated resets, rather than pinning
-            // the shared RX pool until the process exits.
-            self.receiver.recv_queue.borrow_mut().clear();
-            self.receiver.reader_next.set(self.receiver.receive_next.get());
-            self.out_of_order.borrow_mut().clear();
-            self.out_of_order_fin.set(None);
-
-            // TODO: Return outstanding user requests with reset responses.
-            // TODO: Coordinate sender teardown before flushing its queues.
+            self.enter_closed(Some(libc::ECONNRESET));
             return;
         }
 
@@ -557,16 +664,12 @@ impl ControlBlock {
         if header.syn {
             // TODO: RFC 5961 "Blind Reset Attack Using the SYN Bit" prevention would have us always ACK and drop here.
 
-            // Receiving a SYN here is an error.
+            // Receiving a SYN here is an error: send a reset, flush all queues, report the reset and enter CLOSED.
             warn!("Received in-window SYN on established connection.");
-            // TODO: Send Reset.
-            // TODO: Return all outstanding Receive and Send requests with "reset" responses.
-            // TODO: Flush all segment queues.
-
-            // Enter Closed state.
-            self.state.set(State::Closed);
-
-            // TODO: Delete the ControlBlock.
+            if let Some(remote_link_addr) = self.arp.try_query(self.remote.ip().clone()) {
+                self.emit_rst(remote_link_addr);
+            }
+            self.enter_closed(Some(libc::ECONNRESET));
             return;
         }
 
@@ -625,18 +728,18 @@ impl ControlBlock {
                         State::Established => (), // Common case.  Nothing more to do.
                         State::FinWait1 => {
                             // Our FIN is now ACK'd, so enter FIN-WAIT-2.
-                            self.state.set(State::FinWait2);
+                            self.set_state(State::FinWait2);
                         },
                         State::Closing => {
                             // Our FIN is now ACK'd, so enter TIME-WAIT.
-                            self.state.set(State::TimeWait);
+                            self.set_state(State::TimeWait);
                         },
                         State::LastAck => {
                             // Our FIN is now ACK'd, so this connection can be safely closed.  In LAST-ACK state we
                             // were just waiting for all of our sent data (including FIN) to be ACK'd, so now that it
                             // is, we can delete our state (we maintained it in case we needed to retransmit something,
                             // but we had already sent everything we're ever going to send (incl. FIN) at least once).
-                            self.state.set(State::Closed);
+                            self.set_state(State::Closed);
                         },
                         // TODO: Handle TimeWait to Closed transition.
                         _ => (),
@@ -658,6 +761,12 @@ impl ControlBlock {
         } else {
             // Duplicate ACK (doesn't acknowledge anything new).  We can mostly ignore this, except for fast-retransmit.
             // TODO: Implement fast-retransmit.  In which case, we'd increment our dup-ack counter here.
+            //
+            // A non-advancing ACK still updates the send window under the SND.WL1/SND.WL2 rule (RFC 9293 section
+            // 3.10.7.4).  This is how a window update reopens a zero window, e.g. for a FIN waiting behind it.
+            if header.ack_num == send_unacknowledged {
+                self.sender.update_send_window(header);
+            }
         }
 
         // TODO: Check the URG bit.  If we decide to support this, how should we do it?
@@ -681,6 +790,11 @@ impl ControlBlock {
                         }
                         debug_assert_eq!(seg_len, data.len() as u32);
                         if seg_len > 0 {
+                            if self.reads_closed.get() {
+                                // New data after the application's close can never be delivered.
+                                self.abort();
+                                return;
+                            }
                             self.store_out_of_order_segment(seg_start, seg_end, data);
                         }
                         // Sending an ACK here is only a "MAY" according to the RFCs, but helpful for fast retransmit.
@@ -699,6 +813,11 @@ impl ControlBlock {
             match self.state.get() {
                 State::Established | State::FinWait1 | State::FinWait2 => {
                     // We can only legitimately receive data in ESTABLISHED, FIN-WAIT-1, and FIN-WAIT-2.
+                    if self.reads_closed.get() {
+                        // New data after the application's close can never be delivered.  Like Linux, reset.
+                        self.abort();
+                        return;
+                    }
                     header.fin |= self.receive_data(seg_start, data);
                     should_schedule_ack = true;
                 },
@@ -714,20 +833,21 @@ impl ControlBlock {
             self.receiver
                 .receive_next
                 .set(self.receiver.receive_next.get() + SeqNumber::from(1));
+            self.out_of_order_fin.set(None);
 
             match self.state.get() {
-                State::Established => self.state.set(State::CloseWait),
+                State::Established => self.set_state(State::CloseWait),
                 State::FinWait1 => {
                     // RFC 793 has a benign logic flaw.  It says "If our FIN has been ACKed (perhaps in this segment),
                     // then enter TIME-WAIT, start the time-wait timer, turn off the other timers;".  But if our FIN
                     // has been ACK'd, we'd be in FIN-WAIT-2 here as a result of processing that ACK (see ACK handling
                     // above) and will enter TIME-WAIT in the FIN-WAIT-2 case below.  So we can skip that clause and go
                     // straight to "otherwise enter the CLOSING state".
-                    self.state.set(State::Closing);
+                    self.set_state(State::Closing);
                 },
                 State::FinWait2 => {
                     // Enter TIME-WAIT.
-                    self.state.set(State::TimeWait);
+                    self.set_state(State::TimeWait);
                     // TODO: Start the time-wait timer and turn off the other timers.
                 },
                 State::CloseWait | State::Closing | State::LastAck => (), // Remain in current state.
@@ -766,47 +886,31 @@ impl ControlBlock {
         }
     }
 
-    /// Handle the user's close request.
+    /// Shuts down the sending direction: queues a FIN behind all data already accepted for sending.
     ///
-    /// In TCP parlance, a user's close request means "I have no more data to send".  The user may continue to receive
-    /// data on this connection until their peer also closes.
+    /// The user may continue to receive data on this connection until their peer also closes.  Repeated calls succeed
+    /// without sending another FIN.  A reset connection reports its error.
     ///
-    /// Note this routine will only be called for connections with a ControlBlock (i.e. in state ESTABLISHED or later).
-    ///
-    pub fn close(&self) -> Result<(), Fail> {
-        // Check to see if close has already been called, as we should only do this once.
+    pub fn shutdown_write(&self) -> Result<(), Fail> {
+        if let Some(e) = self.error() {
+            return Err(e);
+        }
         if self.user_is_done_sending.get() {
-            // Review: Should we return an error here instead?  RFC 793 recommends a "connection closing" error.
             return Ok(());
         }
-
-        // In the normal case, we'll be in either ESTABLISHED or CLOSE_WAIT here (depending upon whether we've received
-        // a FIN from our peer yet).  Queue up a FIN to be sent, and attempt to send it immediately (if possible).  We
-        // only change state to FIN-WAIT-1 or LAST_ACK after we've actually been able to send the FIN.
-        debug_assert!((self.state.get() == State::Established) || (self.state.get() == State::CloseWait));
-
-        // Send a FIN.
-        let fin_buf: DemiBuffer = DemiBuffer::new(0);
-        self.send(fin_buf).expect("send failed");
-
-        // TODO: Set state to FIN-WAIT1 if currently establisehd or set to LASTACK if CloseWait.
-
-        // Remember that the user has called close.
-        self.user_is_done_sending.set(true);
-
-        Ok(())
-    }
-
-    /// Handle moving the connection to the closed state.
-    ///
-    /// This function runs the TCP state machine once it has either sent or received a FIN. This function is only for
-    /// closing estabilished connections.
-    ///
-    pub fn poll_close(&self) -> Poll<Result<(), Fail>> {
-        // TODO: Retry FIN if not successful.
-        // TODO: Check if we have reached the CLOSED state, otherwise continue polling.
-        // For now, just immediately return with ok.
-        Poll::Ready(Ok(()))
+        match self.state.get() {
+            // The FIN is the zero-length end-of-send marker.  It is sent at once if nothing is queued and the window
+            // allows, otherwise the background sender sends it after the queued data.  We only change state to
+            // FIN-WAIT-1 or LAST-ACK after we've actually been able to send the FIN.
+            State::Established | State::CloseWait => {
+                self.send(DemiBuffer::new(0))?;
+                self.user_is_done_sending.set(true);
+                Ok(())
+            },
+            State::Closed => Err(Fail::new(libc::ENOTCONN, "connection is closed")),
+            // Our FIN is already queued or sent.
+            _ => Ok(()),
+        }
     }
 
     /// Fetch a TCP header filling out various values based on our current state.
@@ -877,9 +981,9 @@ impl ControlBlock {
         if sent_fin {
             match self.state.get() {
                 // Active close.
-                State::Established => self.state.set(State::FinWait1),
+                State::Established => self.set_state(State::FinWait1),
                 // Passive close.
-                State::CloseWait => self.state.set(State::LastAck),
+                State::CloseWait => self.set_state(State::LastAck),
                 // We can legitimately retransmit the FIN in these states.  And we stay there until the FIN is ACK'd.
                 State::FinWait1 | State::LastAck => {},
                 // We shouldn't be sending a FIN from any other state.
@@ -920,25 +1024,51 @@ impl ControlBlock {
     }
 
     pub fn poll_recv(&self, ctx: &mut Context, size: Option<usize>) -> Poll<Result<DemiBuffer, Fail>> {
-        // TODO: Need to add a way to indicate that the other side closed (i.e. that we've received a FIN).
-        // Should we do this via a zero-sized buffer?  Same as with the unsent and unacked queues on the send side?
-        //
-        // This code was checking for an empty receive queue by comparing sequence numbers, as in:
-        //  if self.receiver.reader_next.get() == self.receiver.receive_next.get() {
-        // But that will think data is available to be read once we've received a FIN, because FINs consume sequence
-        // number space.  Now we call is_empty() on the receive queue instead.
+        // A receive bound to a connection whose descriptor the application closed ends here.
+        if self.reads_closed.get() {
+            return Poll::Ready(Err(Fail::new(libc::ECANCELED, "connection closed by the application")));
+        }
+
+        // The peer's FIN is delivered as a zero-sized buffer.  We check for an empty receive queue with is_empty()
+        // rather than by comparing sequence numbers, because FINs consume sequence number space.
         if self.receiver.recv_queue.borrow().is_empty() {
+            if let Some(e) = self.error() {
+                return Poll::Ready(Err(e));
+            }
             *self.waker.borrow_mut() = Some(ctx.waker().clone());
             return Poll::Pending;
         }
 
+        let old_window: u32 = self.get_receive_window_size();
         match self.receiver.pop(size) {
-            Ok(Some(segment)) => Poll::Ready(Ok(segment)),
+            Ok(Some(segment)) => {
+                self.announce_reopened_window(old_window);
+                Poll::Ready(Ok(segment))
+            },
             Ok(None) => {
                 warn!("poll_recv(): polling empty receive queue (ignoring spurious wake up)");
                 Poll::Pending
             },
             Err(e) => Poll::Ready(Err(e)),
+        }
+    }
+
+    // Receiver silly window syndrome avoidance (RFC 1122 section 4.2.3.3): once a read reopens the window past
+    // min(MSS, buffer / 2), tell the peer, so that a peer blocked on a small or zero window does not have to wait for
+    // its persist timer.
+    fn announce_reopened_window(&self, old_window: u32) {
+        let threshold: u32 = cmp::min(
+            self.tcp_config.get_advertised_mss() as u32,
+            self.receive_buffer_size / 2,
+        );
+        if old_window < threshold
+            && self.get_receive_window_size() >= threshold
+            && matches!(
+                self.state.get(),
+                State::Established | State::FinWait1 | State::FinWait2
+            )
+        {
+            self.send_ack();
         }
     }
 
@@ -1067,24 +1197,31 @@ impl ControlBlock {
         self.receiver.push(buf);
 
         // Okay, we've successfully received some new data.  Check if any of the formerly out-of-order data waiting in
-        // the out-of-order queue is now in-order.  If so, we can move it to the receive queue.
-        let mut added_out_of_order: bool = false;
+        // the out-of-order queue is now in-order.  If so, we can move it to the receive queue.  The new data may also
+        // overlap stored segments: drop those it covers entirely and trim the one it covers partially.
         let mut out_of_order = self.out_of_order.borrow_mut();
-        while !out_of_order.is_empty() {
-            if let Some(stored_entry) = out_of_order.front() {
-                if stored_entry.0 == recv_next {
-                    // Move this entry's buffer from the out-of-order store to the receive queue.
-                    // This data is now considered to be "received" by TCP, and included in our RCV.NXT calculation.
-                    debug!("Recovering out-of-order packet at {}", recv_next);
-                    if let Some(temp) = out_of_order.pop_front() {
-                        recv_next = recv_next + SeqNumber::from(temp.1.len() as u32);
-                        self.receiver.push(temp.1);
-                        added_out_of_order = true;
-                    }
-                } else {
-                    // Since our out-of-order list is sorted, we can stop when the next segment is not in sequence.
-                    break;
+        while let Some(stored_entry) = out_of_order.front_mut() {
+            let stored_start: SeqNumber = stored_entry.0;
+            let stored_end: SeqNumber = stored_start + SeqNumber::from(stored_entry.1.len() as u32);
+            if stored_end <= recv_next {
+                // Already received.
+                out_of_order.pop_front();
+            } else if stored_start <= recv_next {
+                // Move this entry's buffer from the out-of-order store to the receive queue.
+                // This data is now considered to be "received" by TCP, and included in our RCV.NXT calculation.
+                debug!("Recovering out-of-order packet at {}", recv_next);
+                let duplicate: u32 = u32::from(recv_next - stored_start);
+                stored_entry
+                    .1
+                    .adjust(duplicate as usize)
+                    .expect("'stored_entry' should contain at least 'duplicate' bytes");
+                if let Some(temp) = out_of_order.pop_front() {
+                    recv_next = recv_next + SeqNumber::from(temp.1.len() as u32);
+                    self.receiver.push(temp.1);
                 }
+            } else {
+                // Since our out-of-order list is sorted, we can stop when the next segment is not in sequence.
+                break;
             }
         }
 
@@ -1103,19 +1240,8 @@ impl ControlBlock {
             w.wake()
         }
 
-        // This is a lot of effort just to check the FIN sequence number is correct in debug builds.
-        // TODO: Consider changing all this to "return added_out_of_order && self.out_of_order_fin.get().is_some()".
-        if added_out_of_order {
-            match self.out_of_order_fin.get() {
-                Some(fin) => {
-                    debug_assert_eq!(fin, recv_next);
-                    return true;
-                },
-                _ => (),
-            }
-        }
-
-        false
+        // A FIN received out of order is now in order once RCV.NXT reaches it, with or without recovered data.
+        self.out_of_order_fin.get() == Some(recv_next)
     }
 }
 

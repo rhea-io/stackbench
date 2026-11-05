@@ -7,3 +7,13 @@ pub use crate::runtime::network::consts::{
     MAX_MSS,
     MIN_MSS,
 };
+
+/// Smallest peer MSS we send with.  A peer advertising less (down to 1) would otherwise split every buffer into
+/// thousands of segments, each holding a reference to it.
+pub const MIN_SEND_MSS: usize = 88;
+
+/// Clamps the MSS a peer advertised (or the fallback) to between [MIN_SEND_MSS] and the MSS we advertise, so that we
+/// never send segments larger than our own MTU allows.
+pub fn clamp_send_mss(peer_mss: usize, advertised_mss: usize) -> usize {
+    peer_mss.clamp(MIN_SEND_MSS, advertised_mss)
+}

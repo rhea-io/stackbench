@@ -2,7 +2,10 @@
 // Licensed under the MIT license.
 
 use super::super::{
-    ctrlblk::ControlBlock,
+    ctrlblk::{
+        ControlBlock,
+        State,
+    },
     sender::UnackedSegment,
 };
 use crate::{
@@ -46,12 +49,37 @@ pub async fn sender(cb: Rc<ControlBlock>) -> Result<!, Fail> {
 
         // If we don't have any window size at all, we need to transition to PERSIST mode and
         // repeatedly send window probes until window opens up.
+        if win_sz == 0 && cb.unsent_top_size() == Some(0) {
+            // Only our FIN (the end-of-send marker) is waiting.  It has no byte to probe with, so probe with a pure
+            // ACK carrying an old sequence number (SND.UNA - 1), which the peer answers with its current window.
+            let remote_link_addr = cb.arp().query(cb.get_remote().ip().clone()).await?;
+            let mut timeout: Duration = Duration::from_secs(1);
+            loop {
+                // A reset or abort (during the ARP query or a backoff) dropped the FIN: stop probing.
+                if cb.state() == State::Closed {
+                    continue 'top;
+                }
+                let mut header: TcpHeader = cb.tcp_header();
+                header.seq_num = cb.get_send_unacked().0 - SeqNumber::from(1);
+                cb.emit(header, None, remote_link_addr);
+                // Note that we loop here *forever*, exponentially backing off.
+                futures::select_biased! {
+                    _ = win_sz_changed => continue 'top,
+                    _ = cb.clock.wait(cb.clock.clone(), timeout).fuse() => {
+                        timeout *= 2;
+                    }
+                }
+            }
+        }
         if win_sz == 0 {
             // Send a window probe (this is a one-byte packet designed to elicit a window update from our peer).
             let remote_link_addr = cb.arp().query(cb.get_remote().ip().clone()).await?;
-            let buf: DemiBuffer = cb
-                .pop_one_unsent_byte()
-                .unwrap_or_else(|| panic!("No unsent data? {}, {}", send_next, unsent_seq));
+            let buf: DemiBuffer = match cb.pop_one_unsent_byte() {
+                Some(buf) => buf,
+                // A reset or abort during the ARP query dropped the queue.
+                None if cb.state() == State::Closed => continue 'top,
+                None => panic!("No unsent data? {}, {}", send_next, unsent_seq),
+            };
 
             // Update SND.NXT.
             cb.modify_send_next(|s| s + SeqNumber::from(1));
@@ -76,6 +104,10 @@ pub async fn sender(cb: Rc<ControlBlock>) -> Result<!, Fail> {
                     _ = cb.clock.wait(cb.clock.clone(), timeout).fuse() => {
                         timeout *= 2;
                     }
+                }
+                // A reset or abort dropped the probe byte: stop probing.
+                if cb.state() == State::Closed {
+                    continue 'top;
                 }
                 // Retransmit our window probe.
                 let mut header: TcpHeader = cb.tcp_header();
@@ -127,9 +159,12 @@ pub async fn sender(cb: Rc<ControlBlock>) -> Result<!, Fail> {
             cmp::min((win_sz - sent_data) as usize, cb.get_mss()),
             (effective_cwnd - sent_data) as usize,
         );
-        let segment_data: DemiBuffer = cb
-            .pop_unsent_segment(max_size)
-            .expect("No unsent data with sequence number gap?");
+        let segment_data: DemiBuffer = match cb.pop_unsent_segment(max_size) {
+            Some(segment_data) => segment_data,
+            // A reset or abort during the ARP query dropped the queue.
+            None if cb.state() == State::Closed => continue 'top,
+            None => panic!("No unsent data with sequence number gap?"),
+        };
         let mut segment_data_len: u32 = segment_data.len() as u32;
 
         let rto: Duration = cb.rto();
