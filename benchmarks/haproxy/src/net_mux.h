@@ -165,6 +165,10 @@ int net_mux_owner_listen(int listen_fd, int epoll_fd);
 int net_mux_owner_check(unsigned int index, int *where);
 void net_mux_owner_ready(void);
 void net_mux_yield(void);
+/* ha_thread_relax() of Caladan builds: yields the calling owner to the
+ * engine's scheduler, or the native thread elsewhere.
+ */
+void net_mux_relax(void);
 
 #else /* !USE_SOCKET_MUX */
 

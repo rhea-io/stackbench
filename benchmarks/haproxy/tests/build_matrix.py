@@ -13,9 +13,9 @@ import sys
 import tarfile
 import time
 
-BACKENDS = ("linux", "gvisor", "tas", "vpp", "fstack", "seastar")
+BACKENDS = ("linux", "gvisor", "tas", "vpp", "fstack", "seastar", "mtcp", "ix", "demikernel", "caladan")
 # Never offered as HAProxy proxy backends (AC-8).
-UNSUPPORTED = ("iip", "mtcp", "ix", "demikernel", "caladan")
+UNSUPPORTED = ("iip",)
 ROOT = Path(__file__).resolve().parents[3]
 NIX = ["nix", "--extra-experimental-features", "nix-command flakes"]
 VERSION = "3.2.0"
@@ -51,11 +51,24 @@ LINKS = {
     "fstack": dict(archived=("ff_init", "ff_socket", "ff_epoll_wait", "ff_getmaxfd")),
     "seastar": dict(library="libseastar.so", prefix="_ZN7seastar", undefined=("_ZN7seastar12local_engineE",),
                     defined=("mux_seastar_error", "mux_seastar_worker_fini")),
+    "mtcp": dict(archived=("mtcp_init_main", "mtcp_create_context", "mtcp_socket", "mtcp_epoll_wait",
+                           "mtcp_shutdown", "mtcp_getconf")),
+    "ix": dict(archived=("ix_init_global", "ix_init_thread", "ix_socket", "ix_epoll_wait", "ix_shutdown",
+                         "ix_get_coreid")),
+    "demikernel": dict(library="libdemikernel.so", prefix="demi_",
+                       undefined=("demi_init", "demi_socket", "demi_shutdown", "demi_poll")),
+    # the executor's per-worker native TLS blocks and its ordinary libc
+    # wrappers, not the errno variant
+    "caladan": dict(archived=("runtime_init", "thread_set_fsbase", "thread_yield", "tcp_shutdown"),
+                    defined=("mux_caladan_run", "stack_exec_backend_tls_attach", "__wrap_malloc"),
+                    absent=("__wrap___errno_location",)),
 }
 # One marker per backend that no other variant may carry.
 EXCLUSIVE = {"linux": ("defined", "linux_init_global"), "gvisor": ("needed", "libgvisor_netstack.so"),
              "tas": ("defined", "tas_socket"), "vpp": ("needed", "libvppcom.so"),
-             "fstack": ("defined", "ff_socket"), "seastar": ("needed", "libseastar.so")}
+             "fstack": ("defined", "ff_socket"), "seastar": ("needed", "libseastar.so"),
+             "mtcp": ("defined", "mtcp_socket"), "ix": ("defined", "ix_socket"),
+             "demikernel": ("needed", "libdemikernel.so"), "caladan": ("defined", "thread_set_fsbase")}
 # The socket-mux build of HAProxy: hook layer, validator, owners and poller.
 SOCKET_MUX_SYMBOLS = ("mux_socket", "mux_epoll_wait", "mux_poller_attach_listener", "net_mux_owner_check",
                       "net_fd_range", "net_mux_controller_run", "socket_mux_check_config",

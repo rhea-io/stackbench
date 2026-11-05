@@ -13,6 +13,7 @@
 
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -73,6 +74,38 @@ int ff_getmaxfd(void);
  */
 #define NET_MUX_FD_LIMIT      65536
 #define NET_MUX_ACCEPT_BLOCKS 0
+#elif defined(USE_MTCP)
+/* Socket ids of the calling owner's mTCP context, below the configuration's
+ * max_concurrency, sockets, listeners and the epoll alike (api.c checks them
+ * against it). Every context numbers its own from 0. An accepted socket
+ * starts without options, i.e. blocking (socket.c).
+ */
+#define NET_MUX_ACCEPT_BLOCKS 1
+#elif defined(USE_IX)
+/* Each IX CPU hands out its own CORE_MAX_SOCKS descriptors from
+ * cpu * CORE_MAX_SOCKS, for at most MAX_CORES CPUs (sockets/internal.h,
+ * sockets/fd.c alloc_fd()). An accepted socket starts without flags, i.e.
+ * blocking (sockets/sock.c).
+ */
+#define NET_MUX_IX_CORE_SOCKS 32768
+#define NET_MUX_IX_MAX_CORES  64
+#define NET_MUX_ACCEPT_BLOCKS 1
+#elif defined(USE_DEMIKERNEL)
+/* Catnip queue descriptors from its base of 500, which the adapter keeps
+ * below 500 + 1024 (demikernel.c QBASE and QLIMIT: it closes and refuses
+ * any other one). Sockets are always non-blocking.
+ */
+#define NET_MUX_DEMIKERNEL_QBASE 500
+#define NET_MUX_FD_LIMIT         1024
+#define NET_MUX_ACCEPT_BLOCKS    0
+#elif defined(USE_CALADAN)
+/* Slots of the calling worker, dense from 0 and reused most recently freed
+ * first (caladan.c attach()); the adapter never hands out more than the
+ * owner holds open at once. Every worker numbers its own from 0. Sockets
+ * are always non-blocking.
+ */
+#define NET_MUX_FD_LIMIT      65536
+#define NET_MUX_ACCEPT_BLOCKS 0
 #else
 #error "this socket-mux backend is not supported by the HAProxy port"
 #endif
@@ -94,15 +127,20 @@ int net_errno(void)
 #if defined(NET_MUX_TEST_SHARDS) && !defined(NET_MUX_TEST_FD_RANGE)
 #error "NET_MUX_TEST_SHARDS is only for the socket-mux test double"
 #endif
+#if defined(NET_MUX_TEST_MTCP_CORES) && (!defined(USE_LINUX) || defined(NET_MUX_TEST_FD_RANGE))
+#error "NET_MUX_TEST_MTCP_CORES is only for Linux test builds"
+#endif
 
 /* HAProxy keeps each thread's state in native thread-local storage, which an
  * owner may only use as its own if no other HAProxy code ever runs on the
- * native thread it runs on. The other backends run each worker on a native
- * thread of its own. Seastar promises no native TLS: a worker runs on the
- * reactor thread of its shard, the executor runs at most one live worker per
- * shard and the worker index names the shard, so owner <index> must be the
- * worker of shard <index>. Returns 0, or -1 with the shard found in <*where>
- * (-1 if the caller is no worker).
+ * native thread it runs on. Most backends run each worker on a native thread
+ * of its own. Seastar promises no native TLS: a worker runs on the reactor
+ * thread of its shard, the executor runs at most one live worker per shard
+ * and the worker index names the shard, so owner <index> must be the worker
+ * of shard <index>. Caladan runs workers as green threads migrating between
+ * its kernel threads: each owner asks for a native thread-local storage block
+ * of its own (net_mux_start_owners()), which must hold inside it. Returns 0,
+ * or -1 with the shard found in <*where> (-1 if the caller is no worker).
  */
 int net_mux_owner_check(unsigned int index, int *where)
 {
@@ -116,6 +154,9 @@ int net_mux_owner_check(unsigned int index, int *where)
 #if defined(USE_SEASTAR)
 	*where = mux_worker_active() ? mux_getcpu_index() : -1;
 	return *where >= 0 && (unsigned int)*where == index ? 0 : -1;
+#elif defined(USE_CALADAN)
+	*where = (int)index;
+	return mux_worker_active() && (mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS) ? 0 : -1;
 #else
 	*where = (int)index;
 	return 0;
@@ -164,6 +205,27 @@ int net_fd_range(int *first, int *count)
 	*first = 0;
 	*count = ff_getmaxfd();
 	return *count > 0 ? 0 : -1;
+#elif defined(USE_MTCP)
+	struct mtcp_conf conf;
+
+	if (mtcp_getconf(&conf) != 0 || conf.max_concurrency <= 0)
+		return -1;
+	*first = 0;
+	*count = conf.max_concurrency;
+	return 0;
+#elif defined(USE_IX)
+	int cpu = mux_getcpu();
+
+	/* the CPU of the owner's IX context */
+	if (cpu < 0 || cpu >= NET_MUX_IX_MAX_CORES)
+		return -1;
+	*first = cpu * NET_MUX_IX_CORE_SOCKS;
+	*count = NET_MUX_IX_CORE_SOCKS;
+	return 0;
+#elif defined(USE_DEMIKERNEL)
+	*first = NET_MUX_DEMIKERNEL_QBASE;
+	*count = NET_MUX_FD_LIMIT;
+	return 0;
 #else
 	*first = 0;
 	*count = NET_MUX_FD_LIMIT;
@@ -408,7 +470,27 @@ static int net_mux_shard_exists(unsigned int index)
 
 int net_mux_check_owner_count(unsigned int count)
 {
-#if defined(USE_SEASTAR) || defined(NET_MUX_TEST_SHARDS)
+#if defined(USE_MTCP) || defined(NET_MUX_TEST_MTCP_CORES)
+	int cores;
+
+	/* mTCP runs an engine thread with its own receive queue on each core
+	 * of its configuration ('num_cores'), each one serving the context of
+	 * the owner of the same index: a core without an owner leaves the
+	 * connections hashed to its queue unserved, and the executor refuses
+	 * owners beyond the last core.
+	 */
+#if defined(NET_MUX_TEST_MTCP_CORES)
+	/* TEST BUILDS ONLY: the core count of a simulated mTCP configuration */
+	cores = NET_MUX_TEST_MTCP_CORES;
+#else
+	struct mtcp_conf conf;
+
+	if (mtcp_getconf(&conf) != 0)
+		return -EIO;
+	cores = conf.num_cores;
+#endif
+	return cores > 0 && (unsigned int)cores == count ? 0 : 1;
+#elif defined(USE_SEASTAR) || defined(NET_MUX_TEST_SHARDS)
 	int ret;
 
 	/* Seastar runs a reactor on every shard, as many as '--smp' asks for
@@ -448,6 +530,12 @@ int net_mux_start_owners(unsigned int count, void (*owner)(unsigned int index))
 		cfg[i].index = i;
 		cfg[i].cpu = -1;
 		cfg[i].arg = (void *)(uintptr_t)i;
+#if defined(USE_CALADAN)
+		/* HAProxy's thread-local state stays in a native block of
+		 * the owner's own, see net_mux_owner_check()
+		 */
+		cfg[i].flags = STACK_WORKER_REQUIRE_NATIVE_TLS;
+#endif
 	}
 	net_mux_owner_fn = owner;
 	ret = mux_workers_start(&net_mux_group, count, cfg, net_mux_owner_entry);
@@ -490,6 +578,21 @@ void net_mux_owner_ready(void)
 void net_mux_yield(void)
 {
 	mux_worker_yield();
+}
+
+void net_mux_relax(void)
+{
+#if defined(USE_CALADAN)
+	/* Owners are green threads: yielding their kernel thread would not
+	 * let the one they wait for run, yielding the owner does. The
+	 * controller is a native thread.
+	 */
+	if (mux_worker_active()) {
+		mux_worker_yield();
+		return;
+	}
+#endif
+	sched_yield();
 }
 
 /*

@@ -110,10 +110,22 @@
  	if (*initial_cwd && chdir(initial_cwd) == -1) {
  		ha_alert("Impossible to get back to initial directory '%s' : %s\n", initial_cwd, strerror(errno));
  		exit(1);
-@@ -2408,6 +2446,13 @@
+@@ -2405,9 +2443,25 @@
+ {
+ 
+ 	signal_register_fct(SIGQUIT, dump, SIGQUIT);
++#ifndef USE_CALADAN
  	signal_register_fct(SIGUSR1, sig_soft_stop, SIGUSR1);
++#endif
  	signal_register_fct(SIGHUP, sig_dump_state, SIGHUP);
++#ifndef USE_CALADAN
  	signal_register_fct(SIGUSR2, NULL, 0);
++#else
++	/* SIGUSR1 and SIGUSR2 preempt Caladan's kernel threads, which install
++	 * their own handlers when the owners start: HAProxy handles neither
++	 * (no soft stop on SIGUSR1, SIGTERM and SIGINT stop the owners).
++	 */
++#endif
 +#ifdef USE_SOCKET_MUX
 +	/* the controller turns termination requests into a soft stop so
 +	 * that every owner closes what it opened before the process exits
@@ -124,7 +136,7 @@
  
  	/* Always catch SIGPIPE even on platforms which define MSG_NOSIGNAL.
  	 * Some recent FreeBSD setups report broken pipes, and MSG_NOSIGNAL
-@@ -2690,6 +2735,12 @@
+@@ -2690,6 +2744,12 @@
  	 */
  	protocol_unbind_all();
  
@@ -137,7 +149,7 @@
  	for (cur_fd = 0; cur_fd < global.maxsock; cur_fd++) {
  		if (!fdtab || !fdtab[cur_fd].owner)
  			continue;
-@@ -2846,6 +2897,9 @@
+@@ -2846,6 +2906,9 @@
  void run_poll_loop()
  {
  	int next, wake;
@@ -147,7 +159,7 @@
  
  	_HA_ATOMIC_OR(&th_ctx->flags, TH_FL_IN_LOOP);
  
-@@ -2890,6 +2944,16 @@
+@@ -2890,6 +2953,16 @@
  			int i;
  
  			if (stopping) {
@@ -164,7 +176,7 @@
  				/* stop muxes/quic-conns before acknowledging stopping */
  				if (!(tg_ctx->stopping_threads & ti->ltid_bit)) {
  					task_wakeup(mux_stopping_data[tid].task, TASK_WOKEN_OTHER);
-@@ -3096,6 +3160,315 @@
+@@ -3096,6 +3169,354 @@
  	return NULL;
  }
  
@@ -241,9 +253,15 @@
 +	 * the thread this owner runs on: nothing else may ever use it.
 +	 */
 +	if (net_mux_owner_check(index, &shard) != 0) {
++#ifdef USE_CALADAN
++		ha_alert("[%s.main()] network owner %u runs without a native thread-local storage block of its own: "
++		         "its thread-local state would not be its own [socket-mux:owner-identity].\n",
++		         progname, index);
++#else
 +		ha_alert("[%s.main()] network owner %u must be the only worker of shard %u but runs on shard %d: "
 +		         "its thread-local state would not be its own [socket-mux:owner-identity].\n",
 +		         progname, index, index, shard);
++#endif
 +		/* Reported as every startup failure is, and as Knot reports
 +		 * them: this owner never reports ready, so the controller
 +		 * gives up the start and exits non-zero before it ever
@@ -259,13 +277,17 @@
 +	 * HAProxy starts, and shard 0's leaves several signals unblocked:
 +	 * block every signal HAProxy handles on the thread this owner runs on,
 +	 * so that only the controller receives them. HAProxy handles none of
-+	 * the signals Seastar uses.
++	 * the signals Seastar uses. Caladan owners are green threads: their
++	 * kernel thread's mask is Caladan's, inherited from the controller
++	 * (see socket_mux_run_controller()), and stays as it is.
 +	 */
 +	sigemptyset(&handled);
 +	for (sig = 1; sig < MAX_SIGNAL && sig < NSIG; sig++)
 +		if (!LIST_ISEMPTY(&signal_state[sig].handlers))
 +			sigaddset(&handled, sig);
++#ifndef USE_CALADAN
 +	ha_sigmask(SIG_BLOCK, &handled, NULL);
++#endif
 +
 +	ha_thread_set_pthread();
 +	/* placement belongs to the engine's executor: no cpu-map here */
@@ -368,8 +390,12 @@
 +	sigset_t pending;
 +
 +	if (sigpending(&pending) == 0 &&
-+	    (sigismember(&pending, SIGTERM) == 1 || sigismember(&pending, SIGINT) == 1 ||
-+	     sigismember(&pending, SIGUSR1) == 1))
++	    (sigismember(&pending, SIGTERM) == 1 || sigismember(&pending, SIGINT) == 1
++#ifndef USE_CALADAN
++	     /* a preemption signal on Caladan, see step_init_3() */
++	     || sigismember(&pending, SIGUSR1) == 1
++#endif
++	     ))
 +		return 1;
 +	return _HA_ATOMIC_LOAD(&signal_state[SIGTERM].count) ||
 +	       _HA_ATOMIC_LOAD(&signal_state[SIGINT].count) ||
@@ -392,6 +418,9 @@
 +static int socket_mux_run_controller(void)
 +{
 +	sigset_t blocked_sig, old_sig;
++#ifdef USE_CALADAN
++	sigset_t preempt_sig;
++#endif
 +	const char *sync_error = NULL;
 +	int coordinated, measuring = 0;
 +	int ret;
@@ -405,6 +434,18 @@
 +	sigdelset(&blocked_sig, SIGFPE);
 +	sigdelset(&blocked_sig, SIGILL);
 +	sigdelset(&blocked_sig, SIGSEGV);
++#ifdef USE_CALADAN
++	/* Caladan's kernel threads, created by the start, inherit this mask
++	 * and must receive SIGUSR1 and SIGUSR2, its preemption signals. The
++	 * controller blocks them again once these threads exist: their
++	 * handlers only work on a Caladan kernel thread.
++	 */
++	sigemptyset(&preempt_sig);
++	sigaddset(&preempt_sig, SIGUSR1);
++	sigaddset(&preempt_sig, SIGUSR2);
++	sigdelset(&blocked_sig, SIGUSR1);
++	sigdelset(&blocked_sig, SIGUSR2);
++#endif
 +	pthread_sigmask(SIG_SETMASK, &blocked_sig, &old_sig);
 +
 +	/* From here until the owners are joined, the controller runs no
@@ -412,6 +453,11 @@
 +	 */
 +	socket_mux_flush_local_pools();
 +	ret = net_mux_start_owners(global.nbthread, socket_mux_run_owner);
++#ifdef USE_CALADAN
++	pthread_sigmask(SIG_BLOCK, &preempt_sig, NULL);
++	sigaddset(&blocked_sig, SIGUSR1);
++	sigaddset(&blocked_sig, SIGUSR2);
++#endif
 +
 +	if (ret < 0) {
 +		/* never reported to the coordinator, see socket_mux_run_owner() */
@@ -447,7 +493,12 @@
 +	}
 +
 +	/* only the controller handles signals */
++#ifdef USE_CALADAN
++	/* all but Caladan's */
++	pthread_sigmask(SIG_SETMASK, &preempt_sig, NULL);
++#else
 +	haproxy_unblock_signals();
++#endif
 +
 +	/* stop the owners as SIGTERM does, then report the failure */
 +	if (sync_error)
@@ -480,7 +531,7 @@
  /* set uid/gid depending on global settings */
  static void set_identity(const char *program_name)
  {
-@@ -3136,6 +3509,27 @@
+@@ -3136,6 +3557,27 @@
  #endif
  }
  
@@ -508,7 +559,7 @@
  int main(int argc, char **argv)
  {
  	int devnullfd = -1;
-@@ -3255,6 +3649,14 @@
+@@ -3255,6 +3697,14 @@
  	 */
  	set_verbosity();
  
@@ -523,7 +574,7 @@
  	/* Add entries for master and worker in proc_list, create sockpair,
  	 * that will be copied to both processes after master-worker fork to
  	 * enable the master CLI at worker side (worker can send messages to master),
-@@ -3343,7 +3745,12 @@
+@@ -3343,7 +3793,12 @@
  	if (!master && old_unixsocket)
  		get_listeners_fd();
  
@@ -536,7 +587,7 @@
  
  	/* worker context: now listeners fds were transferred from the previous
  	 * worker, all listeners fd are bound. So we can close ipc_fd[0]s of all
-@@ -3379,9 +3786,15 @@
+@@ -3379,9 +3834,15 @@
  	 */
  	sock_drop_unused_old_sockets();
  
@@ -552,7 +603,7 @@
  
  	/* Apply verbosity modes, check the process current nofile limit,
  	 * update the ready date and close the pidfile.
-@@ -3595,6 +4008,13 @@
+@@ -3595,6 +4056,13 @@
  	}
  
  
@@ -642,6 +693,21 @@
  	/* block signal delivery during processing */
  	ha_sigmask(SIG_SETMASK, &blocked_sig, &old_sig);
  
+@@ -166,7 +211,14 @@
+ 	struct sig_handler *sh, *shb;
+ 
+ 	for (sig = 0; sig < MAX_SIGNAL; sig++) {
++#ifdef USE_CALADAN
++		/* SIGUSR1 and SIGUSR2 stay Caladan's: its kernel threads
++		 * outlive the owners (see step_init_3())
++		 */
++		if (sig != SIGPROF && sig != SIGUSR1 && sig != SIGUSR2)
++#else
+ 		if (sig != SIGPROF)
++#endif
+ 			signal(sig, SIG_DFL);
+ 		list_for_each_entry_safe(sh, shb, &signal_state[sig].handlers, list) {
+ 			LIST_DELETE(&sh->list);
 --- a/src/protocol.c
 +++ b/src/protocol.c
 @@ -15,6 +15,7 @@
@@ -1041,7 +1107,15 @@
  
 --- a/src/thread.c
 +++ b/src/thread.c
-@@ -249,6 +249,16 @@
+@@ -43,6 +43,7 @@
+ #include <haproxy/fd.h>
+ #include <haproxy/global.h>
+ #include <haproxy/log.h>
++#include <haproxy/net_mux.h>
+ #include <haproxy/thread.h>
+ #include <haproxy/tools.h>
+ 
+@@ -249,6 +250,16 @@
  		pthread_create(&ha_pthread[i], NULL, handler, &ha_thread_info[i]);
  }
  
@@ -1058,6 +1132,18 @@
  /* waits for all threads to terminate. Does nothing when threads are
   * disabled.
   */
+@@ -352,7 +363,10 @@
+ 
+ void ha_thread_relax(void)
+ {
+-#ifdef _POSIX_PRIORITY_SCHEDULING
++#ifdef USE_CALADAN
++	/* network owners are Caladan green threads, see net_mux_relax() */
++	net_mux_relax();
++#elif defined(_POSIX_PRIORITY_SCHEDULING)
+ 	sched_yield();
+ #else
+ 	pl_cpu_relax();
 --- a/include/haproxy/thread.h
 +++ b/include/haproxy/thread.h
 @@ -205,6 +205,9 @@

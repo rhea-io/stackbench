@@ -38,12 +38,13 @@
 #define SMUX_STR(x) SMUX_STR2(x)
 
 /* Network owners the backend runs at most, 0 for no other limit than one
- * thread group per owner. F-Stack runs exactly one: its executor only starts
- * worker 0 (stack-executor stack_exec_dpdk.c). A build may set it to check
- * the rule on a backend which runs anywhere.
+ * thread group per owner. F-Stack and Demikernel run exactly one: their
+ * executor only starts worker 0 (stack-executor stack_exec_dpdk.c), and the
+ * Demikernel adapter has one Catnip owner (socket-mux demikernel.c). A build
+ * may set it to check the rule on a backend which runs anywhere.
  */
 #ifndef SOCKET_MUX_MAX_OWNERS
-# ifdef USE_FSTACK
+# if defined(USE_FSTACK) || defined(USE_DEMIKERNEL)
 #  define SOCKET_MUX_MAX_OWNERS 1
 # else
 #  define SOCKET_MUX_MAX_OWNERS 0
@@ -51,6 +52,9 @@
 #endif
 #if defined(USE_FSTACK) && SOCKET_MUX_MAX_OWNERS != 1
 #error "F-Stack runs exactly one network owner"
+#endif
+#if defined(USE_DEMIKERNEL) && SOCKET_MUX_MAX_OWNERS != 1
+#error "Demikernel runs exactly one network owner"
 #endif
 
 /* TEST OVERRIDE for the simulation-only build on the socket-mux test double
@@ -115,6 +119,21 @@ static int g_shards(const void *obj)
 
 	if (ret < 0)
 		ha_alert("cannot count the Seastar shards: %s.\n", strerror(-ret));
+	return ret != 0;
+}
+#endif
+
+#if defined(USE_MTCP) || defined(NET_MUX_TEST_MTCP_CORES)
+/* Every mTCP core receives connections, see net_mux_check_owner_count().
+ * TEST OVERRIDE: Linux test builds simulate the core count of an mTCP
+ * configuration (NET_MUX_TEST_MTCP_CORES).
+ */
+static int g_mtcp_cores(const void *obj)
+{
+	int ret = net_mux_check_owner_count(global.nbthread);
+
+	if (ret < 0)
+		ha_alert("cannot read the mTCP configuration: %s.\n", strerror(-ret));
 	return ret != 0;
 }
 #endif
@@ -242,6 +261,9 @@ static const struct smux_rule smux_global_rules[] = {
 	{ "owners",               "'nbthread' above " SMUX_STR(SOCKET_MUX_MAX_OWNERS) " (the number of network owners this backend runs)", g_owners },
 #if defined(USE_SEASTAR) || defined(NET_MUX_TEST_SHARDS)
 	{ "seastar-shards",       "a number of Seastar shards ('--smp', every CPU by default) other than 'nbthread' (each shard needs its own network owner and listener)", g_shards },
+#endif
+#if defined(USE_MTCP) || defined(NET_MUX_TEST_MTCP_CORES)
+	{ "mtcp-cores",           "a number of mTCP cores ('num_cores' of the mTCP configuration) other than 'nbthread' (each core needs its own network owner)", g_mtcp_cores },
 #endif
 	{ "stats-socket",         "'stats socket' (the CLI indexes other owners' descriptors)", g_stats_socket },
 	{ "peers",                "'peers' sections",              g_peers },

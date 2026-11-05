@@ -11,8 +11,10 @@ let
 
   # Socket-mux backends by HAProxy port status. Only network engines with a
   # socket-mux adapter that can carry a TCP proxy are ever offered.
-  implementedBackends = [ "linux" "gvisor" "tas" "vpp" "fstack" "seastar" ];
-  unsupportedBackends = [ "iip" "mtcp" "ix" "demikernel" "caladan" ];
+  implementedBackends = [ "linux" "gvisor" "tas" "vpp" "fstack" "seastar" "mtcp" "ix" "demikernel" "caladan" ];
+  unsupportedBackends = [ "iip" ];
+  # as Knot builds them
+  gccBackends = [ "fstack" "ix" "demikernel" "caladan" ];
   backendStatus = backend:
     if builtins.elem backend implementedBackends then "implemented" else "unsupported";
 
@@ -86,12 +88,18 @@ let
   socketMuxMakeFlags = makeFlags ++ [ "USE_LINUX_SPLICE=" "USE_EPOLL=" "USE_POLL=" ];
   socketMuxDefine = backend: "-DUSE_SOCKET_MUX -DUSE_${lib.toUpper backend} -DSOCKET_MUX_USE_NOTIFICATION";
 
-  # The F-Stack network-owner limit, as reported by the validator.
+  # The F-Stack and Demikernel network-owner limit, as reported by the
+  # validator.
   fstackOwnerRule = "'nbthread' above 1 (the number of network owners this backend runs)";
   # The owner identity check and the shard count rule of Seastar owners, as
   # reported.
   seastarOwnerRule = "[socket-mux:owner-identity]";
   seastarShardRule = "a number of Seastar shards ('--smp', every CPU by default) other than 'nbthread'";
+  # The mTCP core count rule, as reported.
+  mtcpCoreRule = "a number of mTCP cores ('num_cores' of the mTCP configuration) other than 'nbthread'";
+  # The owner identity check of Caladan owners, each with a native
+  # thread-local storage block of its own, as reported.
+  caladanOwnerRule = "runs without a native thread-local storage block of its own";
   # Known deviations of a backend from Linux socket behaviour, each printed at
   # startup as [socket-mux:<id>] and listed in share/haproxy/build.json.
   # fin-for-reset: abortive closes (SO_LINGER {1,0}) end with an orderly FIN,
@@ -111,10 +119,15 @@ let
         # adapter, HAProxy keeps the C library's
         seastarPrivateAllocator = backend == "seastar";
       };
-      # Seastar workers run behind the executor's libc wrappers, which need
-      # every HAProxy object compiled without implicit builtins; the link
-      # (link/CMakeLists.txt) checks them against the executor's options.
-      workerCflags = lib.optionalString (backend == "seastar") "-fno-builtin";
+      # Seastar and Caladan workers run behind the executor's libc wrappers
+      # (the ordinary ones, link/CMakeLists.txt), which need every HAProxy
+      # object compiled without implicit builtins; the link checks them
+      # against the executor's options.
+      workerCflags = lib.optionalString (backend == "seastar" || backend == "caladan") "-fno-builtin";
+      # Caladan's runtime defines a process-global cpu_map (libruntime.a,
+      # kthread.c), as HAProxy does (src/cpu_topo.c): HAProxy's own one is
+      # renamed, in every HAProxy object alike.
+      symbolDefines = lib.optionalString (backend == "caladan") " -Dcpu_map=haproxy_cpu_map";
       # Older stacks expose their actual DPDK as an input rather than passthru.
       # Select by the mux's DPDK identity, including backend-specific options.
       nativeDpdkInputs = lib.unique (lib.filter
@@ -146,7 +159,7 @@ let
       makeFlags = socketMuxMakeFlags;
       preBuild = ''
         makeFlagsArray+=(
-          "DEFINE=${socketMuxDefine backend}${lib.optionalString (define != "") " ${define}"}"
+          "DEFINE=${socketMuxDefine backend}${symbolDefines}${lib.optionalString (define != "") " ${define}"}"
           "EXTRA_OBJS=${socketMuxObjs}"${lib.optionalString (workerCflags != "") " \"CFLAGS=${workerCflags}\""}
         )
       '';
@@ -171,13 +184,23 @@ let
         runHook postInstall
       '';
       NIX_ENFORCE_NO_NATIVE = 0;
+      # as Knot
+      dontStrip = backend == "ix";
 
       postInstall = licensePostInstall + lib.concatMapStrings (deviation: ''
         # known deviation, reported at startup
         grep -qaF ${lib.escapeShellArg "[socket-mux:${deviation}]"} "$out/bin/haproxy"
-      '') (knownDeviations backend) + lib.optionalString (backend == "fstack") ''
-        # the F-Stack build runs exactly one network owner
+      '') (knownDeviations backend) + lib.optionalString (backend == "fstack" || backend == "demikernel") ''
+        # the ${backend} build runs exactly one network owner
         grep -qaF ${lib.escapeShellArg fstackOwnerRule} "$out/bin/haproxy"
+      '' + lib.optionalString (backend == "mtcp") ''
+        # the configuration runs one owner per mTCP core
+        grep -qaF ${lib.escapeShellArg mtcpCoreRule} "$out/bin/haproxy"
+      '' + lib.optionalString (backend == "caladan") ''
+        # owners check that each one runs on a native thread-local
+        # storage block of its own
+        grep -qaF ${lib.escapeShellArg seastarOwnerRule} "$out/bin/haproxy"
+        grep -qaF ${lib.escapeShellArg caladanOwnerRule} "$out/bin/haproxy"
       '' + lib.optionalString (backend == "seastar") ''
         # glibc allocation for HAProxy, Seastar's allocator private, the
         # executor's libc wrappers linked (static inspection, nothing runs)
@@ -202,20 +225,31 @@ let
     if backendStatus backend == "unsupported" then
       throw "'${backend}' is an unsupported HAProxy backend; HAProxy is never offered on ${lib.concatStringsSep ", " unsupportedBackends} or unknown backends (implemented: ${lib.concatStringsSep ", " implementedBackends})"
     else
-      assert lib.assertMsg (compiler == "gcc" || backend != "fstack") "HAProxy on F-Stack requires GCC";
+      assert lib.assertMsg (compiler == "gcc" || !(builtins.elem backend gccBackends)) "HAProxy on ${backend} requires GCC";
       makeSocketMuxHaproxy { inherit backend compiler; };
 
   variants = lib.genAttrs implementedBackends (backend: makeHaproxy { inherit backend; });
   linux = variants.linux;
 
-  # TEST BUILD: the Linux variant with the F-Stack network-owner limit, so
-  # that the rule runs where F-Stack cannot (contracts "owners"). It reports
-  # how the controller entry and the executor returned.
+  # TEST BUILD: the Linux variant with the F-Stack and Demikernel
+  # network-owner limit, so that the rule runs where neither can (contracts
+  # "owners"). It reports how the controller entry and the executor returned.
   ownerLimitProbe = makeSocketMuxHaproxy {
     backend = "linux";
     compiler = "gcc";
     define = "-DSOCKET_MUX_MAX_OWNERS=1 -DNET_MUX_TEST_REPORT_EXIT";
     pname = "haproxy-socket-mux-linux-owner-limit-probe";
+  };
+
+  # TEST BUILD: the Linux variant with the mTCP core count rule for a
+  # simulated configuration of two cores, so that the rule runs where mTCP
+  # cannot (contracts "cores"). It reports how the controller entry and the
+  # executor returned.
+  mtcpCoreProbe = makeSocketMuxHaproxy {
+    backend = "linux";
+    compiler = "gcc";
+    define = "-DNET_MUX_TEST_MTCP_CORES=2 -DNET_MUX_TEST_REPORT_EXIT";
+    pname = "haproxy-socket-mux-linux-mtcp-core-probe";
   };
 
   # TEST BUILD: the Linux variant whose owners reserve their descriptor tables
@@ -316,7 +350,8 @@ let
     assert lib.all (backend: backendStatus backend == "implemented"
       && (makeHaproxy { inherit backend; }).drvPath == variants.${backend}.drvPath
       && variants.${backend}.backend == backend) implementedBackends;
-    assert !(builtins.tryEval (makeHaproxy { backend = "fstack"; compiler = "clang"; }).drvPath).success;
+    assert lib.all (backend: !(builtins.tryEval (makeHaproxy { inherit backend; compiler = "clang"; }).drvPath).success)
+      gccBackends;
     # Seastar as Knot builds it: clang and Seastar's private allocator
     assert (makeHaproxy { backend = "seastar"; compiler = "clang"; }).drvPath == variants.seastar.drvPath;
     assert builtins.elem "-DSeastar_PRIVATE_ALLOCATOR=ON" variants.seastar.backendLibs.cmakeFlags;
@@ -358,11 +393,14 @@ let
     } ''
       echo "AC-8 backend evaluation (makeHaproxy):"
       printf '%s\n' ${lib.escapeShellArg backendChecks}
+      echo "mtcp, ix, demikernel and caladan cannot run in the Nix sandbox: their evidence here is their build"
+      echo "(build_matrix.py) and the TEST BUILD probes of their owner rules below, not real traffic."
       timeout 600 python3 -B ${./tests/contracts.py} ownership ${ownerDouble}/bin/haproxy
       timeout 300 python3 -B ${./tests/contracts.py} smoke ${linux}/bin/haproxy
       timeout 120 python3 -B ${./tests/contracts.py} h2 ${linux}/bin/haproxy ${stock}/bin/haproxy
       timeout 300 python3 -B ${./tests/contracts.py} reject ${linux}/bin/haproxy
       timeout 120 python3 -B ${./tests/contracts.py} owners ${ownerLimitProbe}/bin/haproxy ${lib.escapeShellArg fstackOwnerRule}
+      timeout 120 python3 -B ${./tests/contracts.py} cores ${mtcpCoreProbe}/bin/haproxy ${lib.escapeShellArg mtcpCoreRule} 2
       timeout 300 python3 -B ${./tests/contracts.py} reservation ${reservationProbe}/bin/haproxy
       # The runtime matrix harness, in the repository's layout (it imports
       # Knot's mlx5 harness unchanged): unit tests, then its guest workload
@@ -395,7 +433,7 @@ let
   };
 in
 variants // {
-  inherit stock source makeHaproxy tests ownerDouble ownerLimitProbe reservationProbe ownerIdentityProbe
-    ownerFailureProbe;
+  inherit stock source makeHaproxy tests ownerDouble ownerLimitProbe mtcpCoreProbe reservationProbe
+    ownerIdentityProbe ownerFailureProbe;
   default = linux;
 }

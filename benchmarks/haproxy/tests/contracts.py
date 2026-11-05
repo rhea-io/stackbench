@@ -18,11 +18,18 @@
     contracts.py reject <haproxy socket-mux linux variant>
         AC-8: every rejected configuration family fails before traffic.
     contracts.py owners <haproxy with SOCKET_MUX_MAX_OWNERS=1> <rule text>
-        AC-5: the F-Stack network-owner limit. TEST BUILD: the Linux variant
-        compiled with F-Stack's limit, since F-Stack cannot run here; the
-        fstack variant's build checks that it carries the same rule. The
-        build reports that the rejection returns from the controller entry
-        to the executor, which runs F-Stack's global fini there.
+        AC-5: the F-Stack and Demikernel network-owner limit. TEST BUILD: the
+        Linux variant compiled with their limit, since neither can run here;
+        the fstack and demikernel variants' builds check that they carry the
+        same rule. The build reports that the rejection returns from the
+        controller entry to the executor, which runs F-Stack's global fini
+        there.
+    contracts.py cores <haproxy with NET_MUX_TEST_MTCP_CORES=N> <rule text> <N>
+        AC-5: one owner per mTCP core. TEST BUILD: the Linux variant
+        compiled with the rule for a simulated mTCP configuration of N
+        cores, since mTCP cannot run here; the mtcp variant's build checks
+        that it carries the same rule. Other owner counts are rejected before
+        any owner starts; N owners serve real loopback traffic.
     contracts.py reservation <haproxy with NET_MUX_TEST_FD_LIMIT=INT_MAX>
         TEST BUILD: the Linux variant whose owners reserve their descriptor
         tables for INT_MAX values, as gVisor's do; real loopback traffic.
@@ -1397,6 +1404,97 @@ backend be
 
 
 # ---------------------------------------------------------------------------
+# One owner per mTCP core (TEST BUILD)
+# ---------------------------------------------------------------------------
+
+def cores(binary, workdir, rule_text, count):
+    port = free_port()
+
+    def config(threads, uport, syslog_port=None):
+        return """global
+%s    hard-stop-after 5s
+%sdefaults
+    mode tcp
+%s    timeout connect 1s
+    timeout client 5s
+    timeout server 5s
+frontend fe
+    bind 127.0.0.1:%d
+    default_backend be
+backend be
+    server s1 127.0.0.1:%d
+""" % ("    nbthread %d\n" % threads if threads else "",
+       "    log 127.0.0.1:%d local0\n" % syslog_port if syslog_port else "",
+       "    log global\n    log-format \"owner=%[thread]\"\n" if syslog_port else "", port, uport)
+
+    def check_only(name, cfg):
+        path = os.path.join(workdir, name + ".cfg")
+        with open(path, "w") as f:
+            f.write(cfg)
+        return subprocess.run([binary, "-c", "-f", path], capture_output=True, text=True, timeout=WAIT)
+
+    tag = "[socket-mux:mtcp-cores]"
+    # TEST BUILD report: exit() returned from the controller entry, then the
+    # executor returned
+    returned = "TEST BUILD: the controller entry returned 1 from exit(1), then the socket-mux executor returned 1"
+    res = check_only("cores", config(count, free_port()))
+    check(res.returncode == 0, "%d owners on %d cores are rejected:\n%s%s" % (count, count, res.stdout, res.stderr))
+    print("  ok   %d owners on %d simulated mTCP cores are accepted" % (count, count))
+    for threads in (None, count - 1, count + 1):
+        if threads == 0 or (threads is None and count == 1):
+            continue
+        res = check_only("other", config(threads, free_port()))
+        line = next((l for l in res.stderr.splitlines() if tag in l), "")
+        check(res.returncode != 0 and rule_text in line,
+              "nbthread %s accepted or not rejected by the core rule:\n%s" % (threads, res.stderr))
+        check(returned in res.stderr, "the rejection did not return from the controller entry:\n" + res.stderr)
+        print("  ok   %s rejected: %s" % ("nbthread %d" % threads if threads else "no nbthread (one owner)",
+                                          line.split(": ", 1)[-1][:110]))
+
+    # Started for real: rejected with the configuration, before any owner
+    # starts (owners report their own failures as 'thread <n>:').
+    echo = Upstream("echo")
+    hap = HAProxy(binary, workdir, "fewer-owners", config(count - 1 or count + 1, echo.port)).start()
+    try:
+        code = hap.wait_exit()
+        out = hap.output()
+        check(code != 0 and tag in out, "%d owner(s) started:\n" % (count - 1 or count + 1) + out)
+        before = out[:out.index(tag)]
+        check(not re.search(r"thread \d+:|Starting \[", before), "an owner started before the rejection:\n" + out)
+        check(echo.accepted == 0, "a connection reached the upstream")
+        check(returned in out, "the rejection did not return from the controller entry:\n" + out)
+        print("  ok   nbthread %d rejected with the configuration (exit %d), before any owner started; "
+              "exit(1) returned from the controller entry, then the executor returned 1" % (count - 1 or count + 1, code))
+    finally:
+        hap.kill()
+
+    # One owner per core serves, every one of them.
+    syslog = Syslog()
+    hap = HAProxy(binary, workdir, "per-core", config(count, echo.port, syslog.port)).start()
+    try:
+        hap.wait_ports([port])
+        exchanges = 32
+        for i in range(exchanges):
+            payload = (b"core-%02d-" % i) * (100 + i)
+            with connect(port) as s:
+                s.sendall(payload)
+                s.shutdown(socket.SHUT_WR)
+                check(recv_eof(s) == payload + b"<EOF-SEEN>", "%d owners did not proxy" % count)
+        wait_for(lambda: len(syslog.owners) >= exchanges, "%d stream logs" % exchanges)
+        served = sorted(set(syslog.owners))
+        check(served == list(range(count)), "streams served by owners %s instead of all %d" % (served, count))
+        code = hap.stop()
+        out = hap.output()
+        check(code == 0, "exit status %s:\n%s" % (code, out))
+        check("TEST BUILD: the controller entry returned 0, then the socket-mux executor returned 0" in out,
+              "the controller entry did not return:\n" + out)
+        print("  ok   %d owners on %d cores: %d half-closed exchanges complete, served by owners %s, clean "
+              "SIGTERM exit through the executor" % (count, count, exchanges, served))
+    finally:
+        hap.kill()
+
+
+# ---------------------------------------------------------------------------
 # Descriptor tables reserved for INT_MAX values (TEST BUILD)
 # ---------------------------------------------------------------------------
 
@@ -1483,9 +1581,11 @@ backend web
 
 
 def main():
-    if len(sys.argv) < 3 or sys.argv[1] not in ("ownership", "smoke", "h2", "reject", "owners", "reservation") or (
-            len(sys.argv) > 3 and sys.argv[1] not in ("ownership", "owners", "h2")) or (
-            sys.argv[1] in ("owners", "h2") and len(sys.argv) != 4):
+    if len(sys.argv) < 3 or sys.argv[1] not in ("ownership", "smoke", "h2", "reject", "owners", "cores",
+                                                "reservation") or (
+            len(sys.argv) > 3 and sys.argv[1] not in ("ownership", "owners", "cores", "h2")) or (
+            sys.argv[1] in ("owners", "h2") and len(sys.argv) != 4) or (
+            sys.argv[1] == "cores" and (len(sys.argv) != 5 or not sys.argv[4].isdigit() or int(sys.argv[4]) < 1)):
         sys.exit(__doc__)
     mode, binary = sys.argv[1], sys.argv[2]
     with tempfile.TemporaryDirectory(prefix="haproxy-contracts-") as workdir:
@@ -1502,9 +1602,13 @@ def main():
             print("AC-8: configurations rejected by HAProxy on socket-mux owners")
             reject(binary, workdir)
         elif mode == "owners":
-            print("AC-5: F-Stack network-owner limit. TEST BUILD: the Linux socket-mux variant compiled with "
-                  "F-Stack's limit (SOCKET_MUX_MAX_OWNERS=1), not F-Stack itself")
+            print("AC-5: F-Stack and Demikernel network-owner limit. TEST BUILD: the Linux socket-mux variant "
+                  "compiled with their limit (SOCKET_MUX_MAX_OWNERS=1), not F-Stack or Demikernel itself")
             owners(binary, workdir, sys.argv[3])
+        elif mode == "cores":
+            print("AC-5: one owner per mTCP core. TEST BUILD: the Linux socket-mux variant compiled with the mTCP "
+                  "core rule for %s simulated cores (NET_MUX_TEST_MTCP_CORES), not mTCP itself" % sys.argv[4])
+            cores(binary, workdir, sys.argv[3], int(sys.argv[4]))
         else:
             print("AC-6 ownership and lifecycle cases. SIMULATION: real patched HAProxy (DEBUG_STRICT=2) on the "
                   "hermetic socket-mux test double, not a network engine; not evidence for any real backend.")

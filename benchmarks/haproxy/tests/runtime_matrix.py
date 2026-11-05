@@ -59,7 +59,7 @@ import uuid
 HERE = Path(__file__).resolve().parent
 KNOT = HERE.parents[1] / "knot/tests"
 
-from build_matrix import BACKENDS, ROOT, backend_name, build, nix_build, positive  # noqa: E402  (HAProxy's)
+from build_matrix import BACKENDS as BUILT, ROOT, backend_name, build, nix_build, positive  # noqa: E402  (HAProxy's)
 import runtime_peer  # noqa: E402
 
 
@@ -89,6 +89,10 @@ from mlx5_common import (CANCELLATION_SIGNALS, Commands, Failure, defer_cancella
 
 PF = mlx5_vm.PF
 SCHEMA = "stackbench-haproxy-mlx5-v1"
+# The backends this live matrix provisions. build_matrix.py builds more
+# (mtcp, ix, demikernel and caladan), which it does not run yet.
+BACKENDS = ("linux", "gvisor", "tas", "vpp", "fstack", "seastar")
+require(set(BACKENDS) <= set(BUILT), "the live matrix names a backend build_matrix.py does not build")
 KNOT_SCHEMA = "stackbench-knot-mlx5-v1"
 WORKERS_BY_BACKEND = {backend: [1] if backend == "fstack" else [1, 2] for backend in BACKENDS}
 UNSUPPORTED_OWNER_CHECKS = [dict(backend="fstack", workers=2)]
@@ -842,12 +846,20 @@ def parse_workers(text):
         raise Failure("--workers must be 1, 2 or 1,2")
 
 
+def live_backend(value):
+    backend = backend_name(value)
+    if backend not in BACKENDS:
+        raise argparse.ArgumentTypeError(f"'{value}' is built (build_matrix.py) but not run by this live matrix "
+                                         f"(live: {', '.join(BACKENDS)})")
+    return backend
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--profile", type=Path, help="Knot's mlx5 host profile (default: discovered by schema)")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--all", action="store_true", help="every HAProxy backend")
-    selection.add_argument("--backend", type=backend_name, action="append", metavar="BACKEND",
+    selection.add_argument("--backend", type=live_backend, action="append", metavar="BACKEND",
                            help="one of " + ", ".join(BACKENDS) + "; repeatable")
     parser.add_argument("--workers", default="1,2", help="owner counts, each backend runs those it supports")
     parser.add_argument("--plan", action="store_true",
