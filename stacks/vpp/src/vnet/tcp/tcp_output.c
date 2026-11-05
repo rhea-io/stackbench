@@ -838,9 +838,15 @@ tcp_send_fin (tcp_connection_t * tc)
       tcp_timer_update (&wrk->timer_wheel, tc, TCP_TIMER_RETRANSMIT,
 			tcp_cfg.alloc_err_timeout);
       tc->snd_nxt += 1;
-      /* Make sure retransmit retries a fin not data with right snd_nxt */
+      /* Make sure retransmit retries a fin not data with right snd_nxt.
+       * Like a sent FIN, it is no longer pending: otherwise FIN_WAIT_1
+       * input would keep sending it and never reach FIN_WAIT_2, and the
+       * wait-close timer would keep a half-closed connection open. */
       if (!fin_snt)
-	tc->flags |= TCP_CONN_FINSNT;
+	{
+	  tc->flags |= TCP_CONN_FINSNT;
+	  tc->flags &= ~TCP_CONN_FINPNDG;
+	}
       tcp_worker_stats_inc (wrk, no_buffer, 1);
       return;
     }
@@ -1330,6 +1336,7 @@ tcp_timer_retransmit_handler (tcp_connection_t * tc)
       /* Lost FIN, retransmit and return */
       if (tc->flags & TCP_CONN_FINSNT)
 	{
+	  tcp_fin_rxt_limit_init (tc);
 	  tcp_send_fin (tc);
 	  tc->rto_boff += 1;
 	  tc->rto = clib_min (tc->rto << 1, TCP_RTO_MAX);

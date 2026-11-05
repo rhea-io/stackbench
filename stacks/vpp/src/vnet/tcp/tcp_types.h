@@ -130,6 +130,7 @@ typedef enum tcp_cfg_flag_
   _(FINRCVD, "FIN received")			\
   _(ZERO_RWND_SENT, "Zero RWND sent")		\
   _(HALF_CLOSED, "Half-closed by app")		\
+  _(CLEANUP_ON_CLOSE, "Cleanup on app close")	\
 
 typedef enum tcp_connection_flag_bits_
 {
@@ -386,6 +387,7 @@ typedef struct _tcp_connection
   u32 last_fib_check;	/**< Last time we checked fib route for peer */
   u16 mss;		/**< Our max seg size that includes options */
   u32 ipv6_flow_label;	/**< flow label for ipv6 header */
+  f64 fin_rxt_limit;	/**< When our FIN's backoff reaches the limit */
 
 #define rst_state snd_wl1
 } tcp_connection_t;

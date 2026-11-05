@@ -413,6 +413,30 @@ tcp_update_rto (tcp_connection_t * tc)
   tc->rto = clib_max (tc->rto, TCP_RTO_MIN);
 }
 
+/**
+ * At the first retransmission of our FIN (tcp_timer_retransmit_handler),
+ * note when its backoff reaches TCP_RTO_BOFF_MAX if nothing resets it:
+ * each retransmission re-arms the timer with the current RTO, then doubles
+ * the RTO up to TCP_RTO_MAX. FIN retransmissions run outside loss recovery,
+ * so a peer that keeps sending data or window updates without ACKing the
+ * FIN resets rto_boff and the RTO (tcp_update_snd_wnd); the wait-close
+ * handler resets a half-closed connection at this time all the same
+ * (tcp_fin_rxt_within_limit). Called per FIN retransmission only.
+ */
+always_inline void
+tcp_fin_rxt_limit_init (tcp_connection_t *tc)
+{
+  u64 backoff = 0;
+  int i;
+
+  if (tc->fin_rxt_limit)
+    return;
+  for (i = 0; i < TCP_RTO_BOFF_MAX - 1; i++)
+    backoff += clib_min ((u64) tc->rto << i, (u64) TCP_RTO_MAX);
+  tc->fin_rxt_limit =
+    tcp_time_now_us (tc->c_thread_index) + backoff * TCP_TICK;
+}
+
 always_inline u8
 tcp_is_descheduled (tcp_connection_t * tc)
 {

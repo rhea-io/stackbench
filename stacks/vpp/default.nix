@@ -68,10 +68,10 @@ let
             install -Dm644 vcl_epoll_half_close.log "$out/share/vcl_epoll_half_close.log"
           '';
         };
-        # SIMULATED TCP half-close timer regression tests: this tree's tcp.c
-        # and tcp_input.c against the built package's libraries, with a
-        # simulated clock, peer and data transfer. No VPP process,
-        # privileges, hugepages or NIC are needed.
+        # SIMULATED TCP half-close timer regression tests: this tree's tcp.c,
+        # tcp_input.c and tcp_output.c against the built package's
+        # libraries, with a simulated clock, peer and data transfer. No VPP
+        # process, privileges, hugepages or NIC are needed.
         tcpHalfCloseTimers = vpp: stdenv.mkDerivation {
           pname = "vpp-tcp-half-close-timers-test";
           inherit (vpp) version;

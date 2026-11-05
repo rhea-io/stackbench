@@ -3,17 +3,22 @@
  * fin-wait-2 timers on half-closed connections, and for the drain bound
  * after the app closes with data still queued.
  *
- * The real tcp.c and tcp_input.c are compiled into this file and linked
- * with the built package's libvnet and the VPP libraries it needs. Their
- * graph node, node function and init registrations are compiled out, so
- * nothing here registers with vlib and no vlib main loop runs. There is no
- * VPP process, buffer pool, interface or network:
+ * The real tcp.c, tcp_input.c and tcp_output.c are compiled into this file
+ * and linked with the built package's libvnet and the VPP libraries it
+ * needs. Their graph node, node function and init registrations are
+ * compiled out, so nothing here registers with vlib and no vlib main loop
+ * runs. There is no VPP process, interface or network, and no buffer pool
+ * but a few test buffers:
  * - Close and half-close reach TCP as an app's close or shutdown does: by
  *   the session layer's real transport_close / transport_half_close
  *   (libvnet), dispatched to this file's tcp.c through the transport table.
  *   An app detach, crash or exit closes its sessions the same way
  *   (session_detach_app, segment_manager_del_sessions -> session_close ->
- *   transport_close).
+ *   transport_close). Cases that need the session layer's route to TCP
+ *   close through a replay of session_close (sim_session_close) and the
+ *   real session_transport_close (libvnet), which passes the close to TCP
+ *   or not by the session's state; the session notification doubles set
+ *   that state as the session layer does.
  * - A peer FIN, and a peer RST, run the real tcp_rcv_fin / tcp_rcv_rst and
  *   tcp_handle_disconnects from tcp_input.c.
  * - Our FIN being ACKed in FIN_WAIT_1 is handled inline in the
@@ -30,24 +35,36 @@
  *   retransmissions themselves are not modeled.
  * - A peer FIN in FIN_WAIT_1 is also handled inline in that node:
  *   sim_peer_fin_in_fin_wait_1 replays it (tcp_input.c, step 8).
+ * - A peer segment in FIN_WAIT_1 that ACKs everything but our FIN, data
+ *   or a window update: sim_peer_segment_below_fin passes it to the real
+ *   tcp_rcv_ack_closing, whose tcp_rcv_ack updates the send window and
+ *   with it rto_boff (tcp_update_snd_wnd); the node's data step is
+ *   replayed.
  * - Data transfer is modeled: FIFO fill levels, sequence numbers and the
  *   retransmit timer updates that sending and ACKs make. Received data and
  *   ACKs never touch the wait-close timer in CLOSE_WAIT without a pending
  *   FIN or in FIN_WAIT_2 (tcp_input.c, rcv_process ACK and data steps).
  * - Test doubles record calls instead of acting: tcp_send_fin (changes
- *   only the connection's FIN state, sends nothing), tcp_send_reset,
- *   tcp_program_ack, tcp_program_retransmit, the retransmit and persist
- *   timer handlers, the congestion control algorithm (leaves cwnd and
- *   ssthresh alone), the session notifications (transport closing = the
- *   app's DISCONNECTED, closed, reset, delete request) and the main
- *   thread's session node wakeup for timer dispatch.
- * - Cases that set sim_rxt_model also model the connection-state effects
- *   of tcp_output.c's retransmit and persist timer handlers and of
- *   tcp_send_fin's retransmit timer, replayed in sim_rxt_timeout and
- *   sim_persist_timeout: FIN retransmission with backoff and no abort,
- *   data retransmission with backoff, loss recovery and the abort at
- *   TCP_RTO_BOFF_MAX, and zero-window probes. No packet is built or
- *   sent; the test decides which (re)transmissions the peer gets.
+ *   only the connection's FIN state, sends nothing) except in cases that
+ *   set sim_rxt_model, tcp_send_reset, tcp_program_ack,
+ *   tcp_program_retransmit, the retransmit and persist timer handlers,
+ *   the congestion control algorithm (leaves cwnd and ssthresh alone),
+ *   the session notifications (transport closing = the app's
+ *   DISCONNECTED, closed, reset, each also setting the session's state;
+ *   delete request) and the main thread's session node wakeup for timer
+ *   dispatch.
+ * - Cases that set sim_rxt_model send and retransmit our FIN with the
+ *   real tcp_output.c: its tcp_send_fin, also its buffer allocation
+ *   failure branch, and the FIN branch of its tcp_timer_retransmit_handler
+ *   (backoff, no abort, tcp_fin_rxt_limit_init). Each FIN is built in a
+ *   test buffer (sim_buffer_alloc, which a case can make fail) and counted
+ *   and dropped where it would be queued for output (sim_output). They
+ *   also model the connection-state effects of that handler for data and
+ *   of tcp_output.c's persist timer handler, replayed in sim_rxt_timeout
+ *   and sim_persist_timeout: data retransmission with backoff, loss
+ *   recovery and the abort at TCP_RTO_BOFF_MAX, and zero-window probes.
+ *   No data packet is built or sent; the test decides which
+ *   (re)transmissions the peer gets.
  * - Time is simulated: the real TCP timer wheel, pending timer dispatch and
  *   connection cleanups run through tcp.c's tcp_update_time with a
  *   synthetic clock.
@@ -57,12 +74,23 @@
  * application holds it, and a connection in FIN_WAIT_1 or FIN_WAIT_2
  * through shutdown (SHUT_WR) has no such timeout while the application
  * holds it, also not while its FIN is retransmitted: tcp_retries2 ends a
- * peer that never ACKs it, with an error for the application. Here the
- * FIN's backoff reaching TCP_RTO_BOFF_MAX does, at the next wait-close
- * check. After the application's close the usual bounds apply. Data
- * written before close() keeps being delivered while the peer makes
- * progress or the stack still retransmits within its limits; here a
- * drain bound limits only the time without either.
+ * peer that never ACKs it, with an error for the application, also while
+ * the peer keeps sending. Here our FIN reaching VPP's retransmission limit
+ * does, at the next wait-close check, also as an error: a reset the
+ * application is notified of. Once the peer's FIN arrived, Linux reads
+ * return the received data, then EOF, and the error is only a socket
+ * error: here the connection is then still reset, but the application is
+ * notified only of the end of the peer's stream, and the connection is
+ * kept, without transport cleanup, until the application closes it or
+ * detaches. The limit is its backoff reaching TCP_RTO_BOFF_MAX, or, while
+ * the peer's segments keep resetting that backoff, the time it takes to
+ * reach it undisturbed. After the application's close the usual bounds
+ * apply. Data written before close()
+ * keeps being delivered while the peer makes progress or the stack still
+ * retransmits within its limits; here a drain bound limits only the time
+ * without either. Past the limits the connection is reset, as Linux
+ * resets an orphaned socket past its retries, never ended with a FIN
+ * after truncated data.
  */
 
 #include <vlib/vlib.h>
@@ -83,6 +111,40 @@
 #include <vnet/tcp/tcp.c>
 #include <vnet/tcp/tcp_input.c>
 
+/* tcp_output.c, with the functions the test doubles below replace renamed,
+ * so the doubles keep the names tcp.c and tcp_input.c call. Its buffers
+ * come from sim_buffer_alloc, and its segments go to sim_output instead of
+ * the session layer's output queue. */
+static u32 sim_buffer_alloc (vlib_main_t *vm, u32 *buffers, u32 n_buffers);
+static void sim_output (clib_thread_index_t thread_index, u32 bi,
+			u32 next_node);
+#define tcp_send_fin                     sim_real_send_fin
+#define tcp_send_reset                   sim_real_send_reset
+#define tcp_program_ack                  sim_real_program_ack
+#define tcp_program_retransmit           sim_real_program_retransmit
+#define tcp_timer_retransmit_handler     sim_real_retransmit_handler
+#define tcp_timer_persist_handler        sim_real_persist_handler
+#define tcp_timer_retransmit_syn_handler sim_real_retransmit_syn_handler
+#define vlib_buffer_alloc                sim_buffer_alloc
+#define session_add_pending_tx_buffer    sim_output
+void tcp_send_fin (tcp_connection_t *tc);
+void tcp_send_reset (tcp_connection_t *tc);
+void tcp_program_ack (tcp_connection_t *tc);
+void tcp_program_retransmit (tcp_connection_t *tc);
+void tcp_timer_retransmit_handler (tcp_connection_t *tc);
+void tcp_timer_persist_handler (tcp_connection_t *tc);
+void tcp_timer_retransmit_syn_handler (tcp_connection_t *tc);
+#include <vnet/tcp/tcp_output.c>
+#undef tcp_send_fin
+#undef tcp_send_reset
+#undef tcp_program_ack
+#undef tcp_program_retransmit
+#undef tcp_timer_retransmit_handler
+#undef tcp_timer_persist_handler
+#undef tcp_timer_retransmit_syn_handler
+#undef vlib_buffer_alloc
+#undef session_add_pending_tx_buffer
+
 #define SIM_FIFO_SIZE (1 << 20)
 #define SIM_STEP      0.01 /* seconds per simulated TCP worker loop */
 #define SIM_MAX_CONNS 256
@@ -98,14 +160,19 @@ static struct
 {
   u32 fins, resets, acks;
   u32 closing_ntf, closed_ntf, reset_ntf, delete_req;
+  u32 reset_ntf_late; /* reset notified after transport closed */
   u32 rxt, persist, rxt_programmed, cc_events;
   u32 ack_drops; /* ACKs tcp_rcv_ack_closing asked to drop */
   u32 probes, rxt_aborts; /* sim_rxt_model only */
+  u32 no_buffers; /* failed buffer allocations */
 } sim_n;
 
-/* Set by a case to model tcp_output.c's retransmit and persist handlers;
- * reset after each case. */
+/* Set by a case to send and retransmit our FIN with tcp_output.c and model
+ * its retransmit and persist handlers otherwise; reset after each case. */
 static int sim_rxt_model;
+/* Set by a case while tcp_output.c can allocate no buffer; reset after
+ * each case. */
+static int sim_no_buffers;
 static void sim_rxt_timeout (tcp_connection_t *tc);
 static void sim_persist_timeout (tcp_connection_t *tc);
 
@@ -115,6 +182,17 @@ sim_state (u32 state)
   static const char *names[] = {
 #define _(sym, str) str,
     foreach_tcp_fsm_state
+#undef _
+  };
+  return state < ARRAY_LEN (names) ? names[state] : "?";
+}
+
+static const char *
+sim_session_state (u32 state)
+{
+  static const char *names[] = {
+#define _(sym, str) str,
+    foreach_session_state
 #undef _
   };
   return state < ARRAY_LEN (names) ? names[state] : "?";
@@ -136,14 +214,21 @@ sim_state (u32 state)
 
 /*
  * Test doubles for tcp_output.c and the session layer. Defined here, they
- * take precedence over libvnet's for this file's tcp.c and tcp_input.c.
+ * take precedence over libvnet's for this file's tcp.c and tcp_input.c;
+ * this file's tcp_output.c has its own under the sim_real_ names.
  */
 
-/* Only the connection-state effect of sending our FIN; no packet. With
- * sim_rxt_model, also its retransmit timer update, as tcp_send_fin. */
+/* With sim_rxt_model, the real tcp_send_fin: it builds our FIN, counted
+ * by sim_output, and updates the retransmit timer. Otherwise only the
+ * connection-state effect of sending our FIN; no packet. */
 void
 tcp_send_fin (tcp_connection_t *tc)
 {
+  if (sim_rxt_model)
+    {
+      sim_real_send_fin (tc);
+      return;
+    }
   sim_n.fins++;
   if (!(tc->flags & TCP_CONN_FINSNT))
     {
@@ -151,8 +236,6 @@ tcp_send_fin (tcp_connection_t *tc)
       tc->flags |= TCP_CONN_FINSNT;
       tc->flags &= ~TCP_CONN_FINPNDG;
     }
-  if (sim_rxt_model)
-    tcp_retransmit_timer_update (&sim_wrk->timer_wheel, tc);
 }
 
 void
@@ -167,11 +250,17 @@ tcp_program_ack (tcp_connection_t *tc)
   sim_n.acks++;
 }
 
+/* With sim_rxt_model, the real handler retransmits our FIN, and
+ * sim_rxt_timeout replays it for data. */
 void
 tcp_timer_retransmit_handler (tcp_connection_t *tc)
 {
   sim_n.rxt++;
-  if (sim_rxt_model)
+  if (!sim_rxt_model)
+    return;
+  if (tc->flags & TCP_CONN_FINSNT)
+    sim_real_retransmit_handler (tc);
+  else
     sim_rxt_timeout (tc);
 }
 
@@ -225,23 +314,46 @@ static tcp_cc_algorithm_t sim_cc_algo = {
   .recovered = sim_cc_event,
 };
 
+/* The session notifications below also set the session's state as the
+ * session layer's do (session.c), so that a close through the session
+ * layer (sim_session_close) takes its route to TCP. */
+
 /* The app's DISCONNECTED event */
 void
 session_transport_closing_notify (transport_connection_t *tc)
 {
+  session_t *s = session_get (tc->s_index, tc->thread_index);
+
   sim_n.closing_ntf++;
+  if (s->session_state < SESSION_STATE_TRANSPORT_CLOSING)
+    session_set_state (s, SESSION_STATE_TRANSPORT_CLOSING);
 }
 
 void
 session_transport_closed_notify (transport_connection_t *tc)
 {
+  session_t *s = session_get (tc->s_index, tc->thread_index);
+
   sim_n.closed_ntf++;
+  if (s->session_state <= SESSION_STATE_CLOSING)
+    session_set_state (s, SESSION_STATE_TRANSPORT_CLOSED);
+  else if (s->session_state == SESSION_STATE_APP_CLOSED)
+    session_set_state (s, SESSION_STATE_CLOSED);
 }
 
+/* The app's RESET, unless transport closed was notified first: on a
+ * session the app has not closed, that is already its DISCONNECTED, and
+ * the session layer then drops the reset. */
 void
 session_transport_reset_notify (transport_connection_t *tc)
 {
+  session_t *s = session_get (tc->s_index, tc->thread_index);
+
   sim_n.reset_ntf++;
+  if (sim_n.closed_ntf)
+    sim_n.reset_ntf_late++;
+  if (s->session_state < SESSION_STATE_TRANSPORT_CLOSING)
+    session_set_state (s, SESSION_STATE_TRANSPORT_CLOSING);
 }
 
 /* Wakes the main thread's session node to dispatch expired timers; the
@@ -257,6 +369,85 @@ session_transport_delete_request (transport_connection_t *tc,
 				  transport_cleanup_cb_fn cb_fn)
 {
   sim_n.delete_req++;
+}
+
+/*
+ * tcp_output.c's buffers: a few, each free again once sim_output has
+ * seen its segment.
+ */
+
+#define SIM_N_BUFFERS   4
+#define SIM_BUFFER_DATA 2048
+
+static vlib_buffer_main_t sim_bm;
+static u32 sim_free_buffers[SIM_N_BUFFERS], sim_n_free_buffers;
+
+static void
+sim_buffers_init (void)
+{
+  uword stride = sizeof (vlib_buffer_t) + SIM_BUFFER_DATA;
+  vlib_buffer_pool_t *bp;
+  u8 *mem;
+  u32 i;
+
+  /* Room for one more: vlib_buffer_validate's bound */
+  mem = clib_mem_alloc_aligned ((SIM_N_BUFFERS + 1) * stride,
+				CLIB_CACHE_LINE_BYTES);
+  clib_memset (mem, 0, (SIM_N_BUFFERS + 1) * stride);
+  sim_bm.buffer_mem_start = pointer_to_uword (mem);
+  vec_validate (sim_bm.buffer_pools, 0);
+  bp = &sim_bm.buffer_pools[0];
+  bp->start = pointer_to_uword (mem);
+  bp->size = (SIM_N_BUFFERS + 1) * stride;
+  bp->data_size = SIM_BUFFER_DATA;
+  for (i = 0; i < SIM_N_BUFFERS; i++)
+    sim_free_buffers[sim_n_free_buffers++] =
+      (i * stride) >> CLIB_LOG2_CACHE_LINE_BYTES;
+  sim_vm.buffer_main = &sim_bm;
+}
+
+/* tcp_output.c's vlib_buffer_alloc: none while sim_no_buffers is set */
+static u32
+sim_buffer_alloc (vlib_main_t *vm, u32 *buffers, u32 n_buffers)
+{
+  vlib_buffer_t *b;
+  u32 n;
+
+  if (sim_no_buffers)
+    {
+      sim_n.no_buffers++;
+      return 0;
+    }
+  for (n = 0; n < n_buffers && sim_n_free_buffers; n++)
+    {
+      buffers[n] = sim_free_buffers[--sim_n_free_buffers];
+      b = vlib_buffer_ptr_from_index (sim_bm.buffer_mem_start, buffers[n], 0);
+      clib_memset (b, 0, sizeof (*b));
+      b->ref_count = 1;
+    }
+  return n;
+}
+
+/* Where tcp_output.c queues a segment for output: only our FIN is
+ * expected, at the sequence number tcp_send_fin advances past it next.
+ * Counted, then dropped. */
+static void
+sim_output (clib_thread_index_t thread_index, u32 bi, u32 next_node)
+{
+  vlib_buffer_t *b = vlib_get_buffer (&sim_vm, bi);
+  tcp_header_t *th = vlib_buffer_get_current (b);
+  tcp_connection_t *tc;
+
+  tc = tcp_connection_get (vnet_buffer (b)->tcp.connection_index,
+			   thread_index);
+  CHECK (tc && th->flags == (TCP_FLAG_FIN | TCP_FLAG_ACK) &&
+	   clib_net_to_host_u32 (th->seq_number) == tc->snd_nxt,
+	 "output: flags 0x%x, sequence number %u, expected our FIN at %u",
+	 th->flags, clib_net_to_host_u32 (th->seq_number),
+	 tc ? tc->snd_nxt : 0);
+  sim_n.fins++;
+  b->ref_count = 0;
+  sim_free_buffers[sim_n_free_buffers++] = bi;
 }
 
 /*
@@ -361,6 +552,39 @@ sim_app_shut_wr (tcp_connection_t *tc)
 			tc->c_thread_index);
 }
 
+/* The app's close as the session layer gets it, from the app's
+ * disconnect or its reply to a DISCONNECTED: a replay of session_close
+ * (session.c), whose CLOSE event the session node passes to the real
+ * session_transport_close (libvnet). That decides, by the session's
+ * state, whether the close reaches TCP (transport_close). */
+static void
+sim_session_close (tcp_connection_t *tc)
+{
+  session_t *s = sim_session (tc);
+
+  if (s->flags & SESSION_F_APP_CLOSED)
+    return;
+  s->flags |= SESSION_F_APP_CLOSED;
+  if (s->session_state >= SESSION_STATE_CLOSING)
+    {
+      if (s->session_state == SESSION_STATE_TRANSPORT_CLOSED ||
+	  s->session_state == SESSION_STATE_TRANSPORT_DELETED)
+	session_transport_close (s);
+      return;
+    }
+  session_set_state (s, SESSION_STATE_CLOSING);
+  session_transport_close (s);
+}
+
+/* An app detach or exit closes each of its sessions so, then drops their
+ * notifications (segment_manager_del_sessions). */
+static void
+sim_app_detach (tcp_connection_t *tc)
+{
+  sim_session_close (tc);
+  sim_session (tc)->app_wrk_index = ~0; /* APP_INVALID_INDEX */
+}
+
 /* The app queued bytes that the stack sent: unacknowledged in the TX
  * FIFO, snd_nxt advanced, retransmit timer running (tcp_output). */
 static void
@@ -442,13 +666,17 @@ sim_peer_rst (tcp_connection_t *tc)
 }
 
 /* Replay of tcp46_rcv_process_inline, TCP_STATE_FIN_WAIT_1, when the ACK
- * covers our FIN and no FIN was received (tcp_input.c): */
+ * covers our FIN and no FIN was received (tcp_input.c). The node gets
+ * there only without a pending FIN; with one, it sends the FIN again. */
 static void
 sim_peer_acks_fin (tcp_connection_t *tc)
 {
-  CHECK (tc->state == TCP_STATE_FIN_WAIT_1 && (tc->flags & TCP_CONN_FINSNT),
-	 "replayed FIN ACK needs FIN_WAIT_1 with our FIN sent (state %s)",
-	 sim_state (tc->state));
+  CHECK (tc->state == TCP_STATE_FIN_WAIT_1 &&
+	   (tc->flags & TCP_CONN_FINSNT) && !(tc->flags & TCP_CONN_FINPNDG),
+	 "replayed FIN ACK needs FIN_WAIT_1 with our FIN sent, not pending "
+	 "(state %s, FIN sent %u, pending %u)",
+	 sim_state (tc->state), !!(tc->flags & TCP_CONN_FINSNT),
+	 !!(tc->flags & TCP_CONN_FINPNDG));
   tc->snd_una = tc->snd_nxt; /* tcp_rcv_ack */
   tcp_connection_timers_reset (tc);
   tcp_connection_set_state (tc, TCP_STATE_FIN_WAIT_2);
@@ -541,20 +769,13 @@ sim_rto_recovery (tcp_connection_t *tc)
 }
 
 /* sim_rxt_model: replay of tcp_timer_retransmit_handler (tcp_output.c)
- * for states from ESTABLISHED on, without packets. */
+ * for states from ESTABLISHED on, without packets, before our FIN is
+ * sent. */
 static void
 sim_rxt_timeout (tcp_connection_t *tc)
 {
   if (tc->state == TCP_STATE_CLOSED)
     return;
-  /* Lost FIN, retransmit and return: FIN retransmissions never abort */
-  if (tc->flags & TCP_CONN_FINSNT)
-    {
-      tcp_send_fin (tc);
-      tc->rto_boff += 1;
-      tc->rto = clib_min (tc->rto << 1, TCP_RTO_MAX);
-      return;
-    }
   if (tc->snd_una == tc->snd_nxt)
     {
       tc->rto_boff = 0;
@@ -701,6 +922,68 @@ sim_peer_fin_in_fin_wait_1 (tcp_connection_t *tc)
     }
 }
 
+/* The peer's in-order segment in FIN_WAIT_1 with our FIN sent: `bytes` of
+ * data (0: a pure ACK, a window update), ACKing everything before our FIN
+ * but not the FIN, advertising `wnd`. The real tcp_rcv_ack_closing
+ * (tcp_input.c, tcp46_rcv_process_inline step 5), whose tcp_rcv_ack
+ * updates the send window and, outside loss recovery, resets rto_boff
+ * (tcp_update_snd_wnd); then a replay of the node's data step 7: the data
+ * is in order and the app reads it. */
+static void
+sim_peer_segment_below_fin (tcp_connection_t *tc, u32 bytes, u32 wnd)
+{
+  tcp_header_t th;
+  u32 error = TCP_ERROR_NONE;
+  int rv;
+
+  CHECK (tc->state == TCP_STATE_FIN_WAIT_1 && (tc->flags & TCP_CONN_FINSNT) &&
+	   tc->snd_nxt == tc->snd_una + 1,
+	 "segment replay needs FIN_WAIT_1 with only our FIN unACKed (state %s, "
+	 "FIN sent %u, %u in flight)",
+	 sim_state (tc->state), !!(tc->flags & TCP_CONN_FINSNT),
+	 tc->snd_nxt - tc->snd_una);
+
+  /* The segment, as tcp_input_lookup_buffer leaves it */
+  clib_memset (&sim_buf, 0, sizeof (sim_buf));
+  clib_memset (&th, 0, sizeof (th));
+  vnet_buffer (&sim_buf)->tcp.seq_number = tc->rcv_nxt;
+  vnet_buffer (&sim_buf)->tcp.seq_end = tc->rcv_nxt + bytes;
+  vnet_buffer (&sim_buf)->tcp.ack_number = tc->snd_una;
+  vnet_buffer (&sim_buf)->tcp.data_len = bytes;
+  th.flags = TCP_FLAG_ACK | (bytes ? TCP_FLAG_PSH : 0);
+  th.window = clib_host_to_net_u16 (wnd >> tc->snd_wscale);
+
+  rv = tcp_rcv_ack_closing (sim_wrk, tc, &sim_buf, &th, &error);
+  CHECK (rv == 0 && tc->state == TCP_STATE_FIN_WAIT_1 &&
+	   tc->snd_nxt == tc->snd_una + 1,
+	 "segment below our FIN: result %d, state %s, %u in flight", rv,
+	 sim_state (tc->state), tc->snd_nxt - tc->snd_una);
+
+  /* Step 7: tcp_segment_rcv */
+  tc->rcv_nxt += bytes;
+  if (bytes)
+    tcp_program_ack (tc);
+}
+
+/* Time from sending our FIN with retransmission timeout `rto` to its
+ * TCP_RTO_BOFF_MAX-th retransmission when nothing resets the backoff:
+ * tcp_timer_retransmit_handler re-arms the timer with the current RTO for
+ * each retransmission, then doubles the RTO up to TCP_RTO_MAX.
+ * case_fin_wait_1_half_closed_fin_unacked observes it. */
+static f64
+sim_fin_rxt_limit_secs (u32 rto)
+{
+  f64 t = rto * TCP_TICK;
+  u32 i;
+
+  for (i = 1; i < TCP_RTO_BOFF_MAX; i++)
+    {
+      t += rto * TCP_TICK;
+      rto = clib_min (rto << 1, TCP_RTO_MAX);
+    }
+  return t;
+}
+
 static int
 sim_waitclose_armed (tcp_connection_t *tc)
 {
@@ -739,6 +1022,7 @@ sim_run (const char *name, sim_case_fn fn)
   /* Let programmed cleanups of this case run before the next one. */
   sim_run_until (sim_now + 1);
   sim_rxt_model = 0;
+  sim_no_buffers = 0;
   sim_cases++;
   sim_cases_failed += sim_case_failed;
   printf ("%s %s\n", sim_case_failed ? "FAIL" : "PASS", name);
@@ -750,7 +1034,10 @@ sim_run (const char *name, sim_case_fn fn)
 
 /* HAProxy's frontend after the client's request and FIN: the response is
  * still being sent long after the FIN. Then the app closes with data
- * queued, and the existing drain bound runs from that close. */
+ * queued, and the drain bound runs from that close. Nothing sends,
+ * retransmits or probes that data (modeled), so it cannot be delivered:
+ * the bound resets the connection rather than send a FIN after the
+ * truncated response. */
 static void
 case_close_wait_held_while_sending (void)
 {
@@ -802,17 +1089,15 @@ case_close_wait_held_while_sending (void)
   sim_run_until (t + CW_SECS - 0.2);
   sim_expect_held (tc, TCP_STATE_CLOSE_WAIT, "draining after the app close");
   sim_run_until (t + CW_SECS + 0.2);
-  CHECK (tc->state == TCP_STATE_LAST_ACK && sim_n.fins == 1,
-	 "drain bound after the app close: state %s, %u FINs, expected "
-	 "LAST_ACK after one FIN",
-	 sim_state (tc->state), sim_n.fins);
+  CHECK (tc->state == TCP_STATE_CLOSED && sim_n.resets == 1 &&
+	   sim_n.fins == 0,
+	 "drain bound after the app close, nothing retransmitted: state %s, "
+	 "%u resets, %u FINs, expected a reset and no FIN",
+	 sim_state (tc->state), sim_n.resets, sim_n.fins);
   CHECK (sim_n.closed_ntf == 1, "drain bound: transport closed notified %u",
 	 sim_n.closed_ntf);
-  CHECK (sim_waitclose_armed (tc), "LAST_ACK: timer not armed");
-  sim_run_until (t + CW_SECS + LA_SECS + 0.5);
-  CHECK (tc->state == TCP_STATE_CLOSED && sim_n.delete_req == 1,
-	 "last-ack timeout: state %s, removals %u", sim_state (tc->state),
-	 sim_n.delete_req);
+  sim_run_until (sim_now + 0.5);
+  CHECK (sim_n.delete_req == 1, "removals %u", sim_n.delete_req);
   sim_retire (tc);
 }
 
@@ -1029,9 +1314,10 @@ case_close_wait_closed_drains_with_progress (void)
  * probe (modeled). Duplicate ACKs neither extend the drain bound nor reset
  * the probes' backoff, but no FIN truncates the response while the probe
  * is retransmitted within the retransmission limit, far longer than the
- * close-wait time. Once the backoff reaches the limit, the drain bound
- * drops the remaining data and sends the FIN, as it did before after the
- * close-wait time without progress. */
+ * close-wait time. Once the backoff reaches the limit, the rest cannot be
+ * delivered: the drain bound resets the connection rather than send a FIN
+ * after the truncated response, which the client would take for all of
+ * it. */
 static void
 case_close_wait_closed_progress_then_stall (void)
 {
@@ -1072,14 +1358,14 @@ case_close_wait_closed_progress_then_stall (void)
 	 "ended %.1f s after the last progress, %.1f s after the limit, "
 	 "expected at the next drain bound check after the limit",
 	 end ? end - last : 0, end && limit ? end - limit : 0);
-  CHECK (tc->state == TCP_STATE_LAST_ACK && sim_n.fins == 1 &&
-	   sim_n.closed_ntf == 1 && sim_n.resets == 0,
-	 "at the end: state %s, %u FINs, closed notified %u, %u resets, "
-	 "expected LAST_ACK after one FIN",
-	 sim_state (tc->state), sim_n.fins, sim_n.closed_ntf, sim_n.resets);
-  CHECK (tc->snd_nxt == tc->snd_una + 1,
-	 "unsent data not dropped at the drain bound: snd_nxt - snd_una %u",
-	 tc->snd_nxt - tc->snd_una);
+  CHECK (tc->state == TCP_STATE_CLOSED && sim_n.resets == 1 &&
+	   sim_n.fins == 0 && sim_n.closed_ntf == 1 && sim_n.rxt_aborts == 0,
+	 "at the end: state %s, %u resets, %u FINs, closed notified %u, %u "
+	 "retransmit aborts, expected the drain bound's reset and no FIN",
+	 sim_state (tc->state), sim_n.resets, sim_n.fins, sim_n.closed_ntf,
+	 sim_n.rxt_aborts);
+  sim_run_until (sim_now + 0.5);
+  CHECK (sim_n.delete_req == 1, "removals %u", sim_n.delete_req);
   sim_retire (tc);
 }
 
@@ -1346,13 +1632,126 @@ case_fin_wait_1_closed_fast_recovery (void)
   sim_retire (tc);
 }
 
+/* A write-half-closed connection whose FIN reached the retransmission
+ * limit without an ACK ended as an error: a reset sent and the app
+ * notified of it (ECONNRESET in VCL) before transport closed, which alone
+ * would be its DISCONNECTED, read as the end of the peer's stream; then
+ * removed. */
+static void
+sim_expect_fin_limit_reset (tcp_connection_t *tc)
+{
+  CHECK (tc->state == TCP_STATE_CLOSED && sim_n.resets == 1 &&
+	   sim_n.reset_ntf == 1 && sim_n.reset_ntf_late == 0 &&
+	   sim_n.closed_ntf == 1 && sim_n.closing_ntf == 0,
+	 "end: state %s, %u resets, reset notified %u (%u after transport "
+	 "closed), closed notified %u, DISCONNECTED %u, expected a reset, "
+	 "notified before transport closed",
+	 sim_state (tc->state), sim_n.resets, sim_n.reset_ntf,
+	 sim_n.reset_ntf_late, sim_n.closed_ntf, sim_n.closing_ntf);
+  sim_run_until (sim_now + 0.5);
+  CHECK (sim_n.delete_req == 1, "removals %u", sim_n.delete_req);
+}
+
+static u32
+sim_timers_active (tcp_connection_t *tc)
+{
+  u32 i, n = 0;
+
+  for (i = 0; i < TCP_N_TIMERS; i++)
+    n += tcp_timer_is_active (tc, i);
+  return n;
+}
+
+/* The same once the peer's FIN arrived: a reset sent, but the app
+ * notified only of the end of the peer's stream, its DISCONNECTED (the
+ * session's transport closing), never of the reset or of a closed
+ * transport. Then, however long the app holds the session, no transport
+ * cleanup or removal, which would end the session's transport and with it
+ * VCL's reads of the `unread` bytes still in the RX FIFO. */
+static void
+sim_expect_fin_limit_eof (tcp_connection_t *tc, u32 unread)
+{
+  session_t *s = sim_session (tc);
+  f64 t = sim_now;
+
+  CHECK (tc->state == TCP_STATE_CLOSED && sim_n.resets == 1 &&
+	   sim_n.reset_ntf == 0 && sim_n.closing_ntf == 1 &&
+	   sim_n.closed_ntf == 0 &&
+	   s->session_state == SESSION_STATE_TRANSPORT_CLOSING,
+	 "end: state %s, %u resets, reset notified %u, DISCONNECTED %u, "
+	 "closed notified %u, session %s, expected a reset, only the "
+	 "DISCONNECTED notified, the session's transport closing",
+	 sim_state (tc->state), sim_n.resets, sim_n.reset_ntf,
+	 sim_n.closing_ntf, sim_n.closed_ntf,
+	 sim_session_state (s->session_state));
+  sim_run_until (t + 2 * FW1_SECS);
+  CHECK (sim_n.delete_req == 0 && !clib_fifo_elts (sim_wrk->pending_cleanups),
+	 "held by the app for %.0f s: %u removals, %u cleanups programmed, "
+	 "expected none before the app's close",
+	 sim_now - t, sim_n.delete_req,
+	 (u32) clib_fifo_elts (sim_wrk->pending_cleanups));
+  CHECK (tc->state == TCP_STATE_CLOSED && sim_n.resets == 1 &&
+	   sim_n.closing_ntf == 1 && sim_n.closed_ntf == 0 &&
+	   s->session_state == SESSION_STATE_TRANSPORT_CLOSING &&
+	   !sim_timers_active (tc) && !(tc->flags & TCP_CONN_ZERO_RWND_SENT),
+	 "held by the app: state %s, %u resets, DISCONNECTED %u, closed "
+	 "notified %u, session %s, %u timers, zero window sent %u, expected "
+	 "nothing more",
+	 sim_state (tc->state), sim_n.resets, sim_n.closing_ntf,
+	 sim_n.closed_ntf, sim_session_state (s->session_state),
+	 sim_timers_active (tc), !!(tc->flags & TCP_CONN_ZERO_RWND_SENT));
+  CHECK (svm_fifo_max_dequeue (s->rx_fifo) == unread,
+	 "%u of %u response bytes left in the RX FIFO",
+	 svm_fifo_max_dequeue (s->rx_fifo), unread);
+}
+
+/* The app's close of a session kept so, or its detach or exit without a
+ * close, through the session layer (sim_session_close): it reaches TCP,
+ * which notifies transport closed and programs the connection's cleanup,
+ * once, also if the transport is closed again before the removal (as
+ * session_detach_app does for a session in any state short of transport
+ * deleted); then removed. */
+static void
+sim_expect_removed_once (tcp_connection_t *tc, int detach)
+{
+  session_t *s = sim_session (tc);
+  const char *what = detach ? "detach" : "close";
+
+  if (detach)
+    sim_app_detach (tc);
+  else
+    sim_session_close (tc);
+  CHECK (sim_n.closed_ntf == 1 && s->session_state == SESSION_STATE_CLOSED &&
+	   clib_fifo_elts (sim_wrk->pending_cleanups) == 1 &&
+	   sim_n.delete_req == 0 && sim_n.resets == 1,
+	 "app's %s: closed notified %u, session %s, %u cleanups programmed, "
+	 "%u removals, %u resets, expected transport closed and one cleanup "
+	 "programmed",
+	 what, sim_n.closed_ntf, sim_session_state (s->session_state),
+	 (u32) clib_fifo_elts (sim_wrk->pending_cleanups), sim_n.delete_req,
+	 sim_n.resets);
+  sim_app_close (tc);
+  CHECK (sim_n.closed_ntf == 1 &&
+	   clib_fifo_elts (sim_wrk->pending_cleanups) == 1 &&
+	   sim_n.resets == 1,
+	 "transport closed again after the app's %s: closed notified %u, %u "
+	 "cleanups programmed, %u resets, expected nothing more",
+	 what, sim_n.closed_ntf,
+	 (u32) clib_fifo_elts (sim_wrk->pending_cleanups), sim_n.resets);
+  sim_run_until (sim_now + 0.5);
+  CHECK (sim_n.delete_req == 1 && !clib_fifo_elts (sim_wrk->pending_cleanups),
+	 "after the app's %s: %u removals, %u cleanups programmed, expected "
+	 "one removal",
+	 what, sim_n.delete_req,
+	 (u32) clib_fifo_elts (sim_wrk->pending_cleanups));
+}
+
 /* Checks for a write-half-closed connection whose FIN, sent at
  * `fin_sent`, is never ACKed: held well past the fin-wait-1 time while
- * the FIN is retransmitted within the limit, then ended at the next
- * wait-close check, without a reset, and the app notified (transport
- * closed on a session the app has not closed is its DISCONNECTED,
- * session_transport_closed_notify). */
-static void
+ * the FIN is retransmitted within the limit, then reset at the next
+ * wait-close check, and the app notified of the reset. Returns when the
+ * FIN's backoff reached the limit. */
+static f64
 sim_expect_fin_unacked_end (tcp_connection_t *tc, f64 fin_sent)
 {
   f64 limit, end;
@@ -1370,28 +1769,77 @@ sim_expect_fin_unacked_end (tcp_connection_t *tc, f64 fin_sent)
   CHECK (sim_n.fins >= 1 + TCP_RTO_BOFF_MAX,
 	 "our FIN sent %u times, expected it and %u retransmissions",
 	 sim_n.fins, TCP_RTO_BOFF_MAX);
-  CHECK (tc->state == TCP_STATE_CLOSED && sim_n.closed_ntf == 1 &&
-	   sim_n.resets == 0,
-	 "end: state %s, closed notified %u, %u resets",
-	 sim_state (tc->state), sim_n.closed_ntf, sim_n.resets);
-  sim_run_until (sim_now + 0.5);
-  CHECK (sim_n.delete_req == 1, "removals %u", sim_n.delete_req);
+  sim_expect_fin_limit_reset (tc);
+  return limit;
+}
+
+/* Checks for a write-half-closed connection whose FIN, sent at `fin_sent`
+ * with retransmission timeout `rto`, is never ACKed while the peer keeps
+ * sending: every `interval` seconds a segment of `bytes` bytes (0: a
+ * window update) that ACKs everything before our FIN, advertising 64 KiB,
+ * or with `vary_wnd` two times 64 KiB, then two times 1 MiB, and so on.
+ * Those segments keep resetting the FIN's backoff short of the limit.
+ * Still, the connection is reset at the next wait-close check after the
+ * time the FIN takes to reach the limit undisturbed, and the app is
+ * notified of the reset, not of the end of the peer's stream. */
+static void
+sim_expect_fin_unacked_end_peer_sends (tcp_connection_t *tc, f64 fin_sent,
+				       u32 rto, f64 interval, u32 bytes,
+				       int vary_wnd)
+{
+  f64 bound = fin_sent + sim_fin_rxt_limit_secs (rto), next, end = 0;
+  u32 max_boff = 0, n = 0;
+
+  next = sim_now + interval;
+  while (sim_now + 1e-9 < fin_sent + 10 * FW1_SECS)
+    {
+      sim_run_until (sim_now + 0.1);
+      max_boff = clib_max (max_boff, tc->rto_boff);
+      if (tc->state != TCP_STATE_FIN_WAIT_1 || sim_n.closed_ntf ||
+	  sim_n.resets)
+	{
+	  end = sim_now;
+	  break;
+	}
+      if (sim_now + 1e-9 >= next)
+	{
+	  sim_peer_segment_below_fin (
+	    tc, bytes, vary_wnd && (n & 2) ? 1 << 20 : 64 << 10);
+	  n++;
+	  next += interval;
+	}
+    }
+  CHECK (n > 0 && max_boff < TCP_RTO_BOFF_MAX,
+	 "%u peer segments kept the FIN's backoff at most %u, expected below "
+	 "the limit %u",
+	 n, max_boff, TCP_RTO_BOFF_MAX);
+  CHECK (sim_n.fins > 1 + TCP_RTO_BOFF_MAX,
+	 "our FIN sent %u times, expected more than %u", sim_n.fins,
+	 1 + TCP_RTO_BOFF_MAX);
+  CHECK (end && end >= bound && end <= bound + FW1_SECS + 0.2,
+	 "FIN never ACKed while the peer sends: ended %.1f s after our FIN "
+	 "(0: never), expected at the next fin-wait-1 check after %.1f s, "
+	 "when its retransmissions reach the limit undisturbed",
+	 end ? end - fin_sent : 0, bound - fin_sent);
+  sim_expect_fin_limit_reset (tc);
 }
 
 /* HAProxy's backend connection after forwarding the client's FIN with
  * nothing queued: our FIN goes out at once, then the server's host is
  * gone and never ACKs it. While the app holds the session, no fixed
  * fin-wait-1 timeout, but no endless wait either: once the FIN's
- * backoff reached the retransmission limit, the connection ends. */
+ * backoff reached the retransmission limit, the connection is reset. */
 static void
 case_fin_wait_1_half_closed_fin_unacked (void)
 {
   tcp_connection_t *tc = sim_conn ();
-  f64 t;
+  f64 t, limit;
+  u32 rto;
 
   sim_rxt_model = 1;
   t = sim_now;
   sim_app_shut_wr (tc);
+  rto = tc->rto;
   CHECK (tc->state == TCP_STATE_FIN_WAIT_1 &&
 	   (tc->flags & TCP_CONN_FINSNT) && !(tc->flags & TCP_CONN_FINPNDG) &&
 	   sim_n.fins == 1 && tcp_timer_is_active (tc, TCP_TIMER_RETRANSMIT),
@@ -1405,7 +1853,63 @@ case_fin_wait_1_half_closed_fin_unacked (void)
 		   "FIN retransmitted past the fin-wait-1 time");
   CHECK (tc->rto_boff < TCP_RTO_BOFF_MAX && sim_n.fins > 1,
 	 "FIN backoff %u, %u FINs", tc->rto_boff, sim_n.fins);
-  sim_expect_fin_unacked_end (tc, t);
+  limit = sim_expect_fin_unacked_end (tc, t) - t;
+  CHECK (limit > sim_fin_rxt_limit_secs (rto) - 0.15 &&
+	   limit < sim_fin_rxt_limit_secs (rto) + 0.15,
+	 "FIN's backoff at the limit %.2f s after it, expected %.2f s", limit,
+	 sim_fin_rxt_limit_secs (rto));
+  sim_retire (tc);
+}
+
+/* The same, but the server keeps sending its response, 1000 bytes every
+ * 5 s, and ACKs everything before our FIN but never the FIN, as when a
+ * middlebox drops it. Each of its segments advertises a 64 KiB window,
+ * which resets the FIN's backoff (tcp_update_snd_wnd), so the backoff
+ * never reaches the limit. The connection is still reset once the FIN's
+ * retransmissions would have reached it undisturbed, and the app reads
+ * an error, not a response that looks complete. */
+static void
+case_fin_wait_1_half_closed_fin_unacked_peer_sends_data (void)
+{
+  tcp_connection_t *tc = sim_conn ();
+  f64 t;
+
+  sim_rxt_model = 1;
+  t = sim_now;
+  sim_app_shut_wr (tc);
+  CHECK (tc->state == TCP_STATE_FIN_WAIT_1 &&
+	   (tc->flags & TCP_CONN_FINSNT) && sim_n.fins == 1,
+	 "SHUT_WR, nothing queued: state %s, FIN sent %u, %u FINs",
+	 sim_state (tc->state), !!(tc->flags & TCP_CONN_FINSNT), sim_n.fins);
+  sim_expect_fin_unacked_end_peer_sends (tc, t, tc->rto, 5, 1000, 0);
+  sim_retire (tc);
+}
+
+/* SHUT_WR with request data queued: the server reads it, and its ACK of
+ * the last byte sends our FIN (tcp_rcv_ack_closing). From then on it only
+ * sends window updates, every second, the same window twice, then another
+ * one, never ACKing the FIN. The connection is still reset once the FIN's
+ * retransmissions would have reached the limit undisturbed. */
+static void
+case_fin_wait_1_half_closed_fin_unacked_peer_window_updates (void)
+{
+  tcp_connection_t *tc = sim_conn ();
+  f64 t;
+
+  sim_rxt_model = 1;
+  sim_queue (tc, 64 << 10);
+  sim_app_shut_wr (tc);
+  sim_transmit (tc, 64 << 10);
+  sim_run_until (sim_now + 0.01);
+  t = sim_now;
+  sim_peer_ack (tc, 64 << 10);
+  CHECK (tc->state == TCP_STATE_FIN_WAIT_1 &&
+	   (tc->flags & TCP_CONN_FINSNT) && sim_queued (tc) == 0 &&
+	   sim_n.fins == 1,
+	 "all data ACKed: state %s, FIN sent %u, %u queued, %u FINs",
+	 sim_state (tc->state), !!(tc->flags & TCP_CONN_FINSNT),
+	 sim_queued (tc), sim_n.fins);
+  sim_expect_fin_unacked_end_peer_sends (tc, t, tc->rto, 1, 0, 1);
   sim_retire (tc);
 }
 
@@ -1436,6 +1940,180 @@ case_fin_wait_1_half_closed_fin_unacked_after_drain (void)
   /* The slow reader ACKed the data, and so sent the FIN, 0.99 s ago */
   sim_expect_fin_unacked_end (tc, sim_now - 0.99);
   sim_retire (tc);
+}
+
+/* SHUT_WR with request data queued: the server's ACK of the last byte
+ * sends our FIN (tcp_rcv_ack_closing), but no buffer is free, so
+ * tcp_send_fin takes its allocation failure branch: the FIN counts as
+ * sent, the retransmit timer retries it, and it is no longer pending.
+ * Buffers are free again for the retry, but the server's host is gone and
+ * never ACKs the FIN. The connection is still reset at the FIN's
+ * retransmission limit. */
+static void
+case_fin_wait_1_half_closed_fin_alloc_fail (void)
+{
+  tcp_connection_t *tc = sim_conn ();
+  f64 t, limit, end, want;
+  u32 rto;
+
+  sim_rxt_model = 1;
+  sim_queue (tc, 64 << 10);
+  sim_app_shut_wr (tc);
+  sim_transmit (tc, 64 << 10);
+  sim_run_until (sim_now + 0.01);
+  t = sim_now;
+  sim_no_buffers = 1;
+  sim_peer_ack (tc, 64 << 10);
+  sim_no_buffers = 0;
+  rto = tc->rto;
+  CHECK (sim_n.no_buffers == 1 && sim_n.fins == 0,
+	 "last ACK: %u failed buffer allocations, %u FINs, expected 1 and none",
+	 sim_n.no_buffers, sim_n.fins);
+  CHECK (tc->state == TCP_STATE_FIN_WAIT_1 &&
+	   (tc->flags & TCP_CONN_FINSNT) && !(tc->flags & TCP_CONN_FINPNDG) &&
+	   tc->snd_nxt == tc->snd_una + 1 &&
+	   tcp_timer_is_active (tc, TCP_TIMER_RETRANSMIT),
+	 "FIN without a buffer: state %s, FIN sent %u, pending %u, %u in "
+	 "flight, retransmit timer %u, expected FIN_WAIT_1, sent, not "
+	 "pending, only the FIN in flight, timer running",
+	 sim_state (tc->state), !!(tc->flags & TCP_CONN_FINSNT),
+	 !!(tc->flags & TCP_CONN_FINPNDG), tc->snd_nxt - tc->snd_una,
+	 !!tcp_timer_is_active (tc, TCP_TIMER_RETRANSMIT));
+
+  /* The retry: tcp_send_fin armed the retransmit timer for the allocation
+   * error timeout, then the node's postponed dequeue re-armed it with the
+   * RTO, as for a sent FIN */
+  sim_run_until (t + rto * TCP_TICK - 0.05);
+  CHECK (sim_n.fins == 0, "%u FINs before the RTO", sim_n.fins);
+  sim_run_until (t + rto * TCP_TICK + 0.05);
+  CHECK (sim_n.fins == 1 && tc->rto_boff == 1,
+	 "retry: %u FINs, backoff %u, expected 1 and 1", sim_n.fins,
+	 tc->rto_boff);
+
+  sim_run_to_end (tc, TCP_STATE_FIN_WAIT_1, 0.1, t + 10 * FW1_SECS, &limit,
+		  &end);
+  want = t + sim_fin_rxt_limit_secs (rto);
+  CHECK (limit && end,
+	 "FIN never ACKed: retransmission limit at %.1f s, end at %.1f s "
+	 "after the failed FIN (0: never)",
+	 limit ? limit - t : 0, end ? end - t : 0);
+  CHECK (limit > want - 0.15 && limit < want + 0.15,
+	 "FIN's backoff at the limit %.2f s after the failed FIN, expected "
+	 "%.2f s",
+	 limit - t, want - t);
+  CHECK (end >= limit && end <= limit + FW1_SECS + 0.2,
+	 "ended %.1f s after the retransmission limit, expected at the next "
+	 "fin-wait-1 check",
+	 end && limit ? end - limit : 0);
+  CHECK (sim_n.fins >= TCP_RTO_BOFF_MAX,
+	 "our FIN sent %u times, expected the retry and %u retransmissions",
+	 sim_n.fins, TCP_RTO_BOFF_MAX - 1);
+  sim_expect_fin_limit_reset (tc);
+  sim_retire (tc);
+}
+
+/* HAProxy's backend connection after forwarding the client's FIN with
+ * request data queued: the server sends its whole response, with
+ * `peer_fin` also its FIN, before ACKing our last request byte (FIN_WAIT_1
+ * with our FIN pending: the peer's FIN is not notified). The app reads
+ * slowly; the response is still in the RX FIFO, which with the peer's FIN
+ * it fills, so our FIN advertises a zero window. The server's ACK of that
+ * byte then sends our FIN (tcp_rcv_ack_closing), and its host is gone, or
+ * a middlebox drops the FIN, which is never ACKed. At the FIN's
+ * retransmission limit the connection is reset either way. Without the
+ * peer's FIN the app is notified of the reset, and the connection is
+ * removed. With it, the peer's stream did end, so the app is notified only
+ * of that end, and the connection is kept, the response readable, then
+ * EOF, as on Linux, until the app reads it all and closes or, with
+ * `detach`, detaches or exits without reading it. */
+static void
+sim_fin_unacked_after_response (int peer_fin, int detach)
+{
+  tcp_connection_t *tc = sim_conn ();
+  svm_fifo_t *rx = sim_session (tc)->rx_fifo;
+  u32 response = peer_fin ? SIM_FIFO_SIZE : 48 << 10;
+  f64 t, limit, end, want;
+  u32 rto;
+
+  sim_rxt_model = 1;
+  sim_queue (tc, 64 << 10);
+  sim_app_shut_wr (tc);
+  sim_transmit (tc, 64 << 10);
+  /* The response, in order, enqueued and not read yet */
+  tc->rcv_nxt += response;
+  rx->shr->tail += response;
+  if (peer_fin)
+    sim_peer_fin_in_fin_wait_1 (tc);
+  CHECK (tc->state == TCP_STATE_FIN_WAIT_1 &&
+	   (tc->flags & TCP_CONN_FINPNDG) &&
+	   !!(tc->flags & TCP_CONN_FINRCVD) == !!peer_fin &&
+	   (tc->flags & TCP_CONN_HALF_CLOSED) && sim_n.closing_ntf == 0,
+	 "SHUT_WR with data queued, response%s: state %s, FIN pending %u, FIN "
+	 "received %u, half-closed %u, DISCONNECTED %u",
+	 peer_fin ? " and FIN" : "", sim_state (tc->state),
+	 !!(tc->flags & TCP_CONN_FINPNDG), !!(tc->flags & TCP_CONN_FINRCVD),
+	 !!(tc->flags & TCP_CONN_HALF_CLOSED), sim_n.closing_ntf);
+
+  sim_run_until (sim_now + 0.01);
+  t = sim_now;
+  sim_peer_ack (tc, 64 << 10);
+  rto = tc->rto;
+  CHECK (tc->state == TCP_STATE_FIN_WAIT_1 &&
+	   (tc->flags & TCP_CONN_FINSNT) && !(tc->flags & TCP_CONN_FINPNDG) &&
+	   sim_queued (tc) == 0 && sim_n.fins == 1 &&
+	   !!(tc->flags & TCP_CONN_ZERO_RWND_SENT) == !!peer_fin,
+	 "all data ACKed: state %s, FIN sent %u, pending %u, %u queued, %u "
+	 "FINs, zero window sent %u, expected FIN_WAIT_1 after our FIN",
+	 sim_state (tc->state), !!(tc->flags & TCP_CONN_FINSNT),
+	 !!(tc->flags & TCP_CONN_FINPNDG), sim_queued (tc), sim_n.fins,
+	 !!(tc->flags & TCP_CONN_ZERO_RWND_SENT));
+
+  sim_run_to_end (tc, TCP_STATE_FIN_WAIT_1, 0.1, t + 10 * FW1_SECS, &limit,
+		  &end);
+  want = t + sim_fin_rxt_limit_secs (rto);
+  CHECK (limit && end,
+	 "FIN never ACKed: retransmission limit at %.1f s, end at %.1f s "
+	 "after our FIN (0: never)",
+	 limit ? limit - t : 0, end ? end - t : 0);
+  CHECK (limit > want - 0.15 && limit < want + 0.15,
+	 "FIN's backoff at the limit %.2f s after it, expected %.2f s",
+	 limit - t, want - t);
+  CHECK (end >= limit && end <= limit + FW1_SECS + 0.2,
+	 "ended %.1f s after the retransmission limit, expected at the next "
+	 "wait-close check",
+	 end && limit ? end - limit : 0);
+  CHECK (sim_n.fins >= 1 + TCP_RTO_BOFF_MAX,
+	 "our FIN sent %u times, expected it and %u retransmissions",
+	 sim_n.fins, TCP_RTO_BOFF_MAX);
+  if (peer_fin)
+    {
+      sim_expect_fin_limit_eof (tc, response);
+      /* The app reads the whole response, then EOF, and closes */
+      if (!detach)
+	rx->shr->head += response;
+      sim_expect_removed_once (tc, detach);
+    }
+  else
+    sim_expect_fin_limit_reset (tc);
+  sim_retire (tc);
+}
+
+static void
+case_fin_wait_1_half_closed_peer_fin_then_fin_unacked (void)
+{
+  sim_fin_unacked_after_response (1, 0);
+}
+
+static void
+case_fin_wait_1_half_closed_peer_fin_then_fin_unacked_detach (void)
+{
+  sim_fin_unacked_after_response (1, 1);
+}
+
+static void
+case_fin_wait_1_half_closed_response_then_fin_unacked (void)
+{
+  sim_fin_unacked_after_response (0, 0);
 }
 
 /* HAProxy's backend connection after forwarding the client's FIN with
@@ -1534,9 +2212,9 @@ case_close_wait_closed_rxt_backoff (void)
 
 /* The same, but the client's host is gone after the app's close and
  * nothing is ACKed again. The drain goes on while VPP retransmits within
- * its limit; once the backoff reaches it, the drain bound drops the rest
- * and sends our FIN as before, and the app is notified. Then the last-ack
- * timeout removes the connection. */
+ * its limit; once the backoff reaches it, the drain bound resets the
+ * connection rather than end the truncated response with a FIN, and the
+ * app is notified. */
 static void
 case_close_wait_closed_dead_peer (void)
 {
@@ -1563,18 +2241,123 @@ case_close_wait_closed_dead_peer (void)
   CHECK (sim_n.rxt == TCP_RTO_BOFF_MAX && sim_n.rxt_aborts == 0,
 	 "%u retransmit timeouts, %u aborts, expected %u and none", sim_n.rxt,
 	 sim_n.rxt_aborts, TCP_RTO_BOFF_MAX);
-  CHECK (tc->state == TCP_STATE_LAST_ACK && sim_n.fins == 1 &&
-	   sim_n.closed_ntf == 1 && sim_n.resets == 0,
-	 "at the end: state %s, %u FINs, closed notified %u, %u resets, "
-	 "expected LAST_ACK after one FIN",
-	 sim_state (tc->state), sim_n.fins, sim_n.closed_ntf, sim_n.resets);
-  CHECK (tc->snd_nxt == tc->snd_una + 1,
-	 "unsent data not dropped: snd_nxt - snd_una %u",
-	 tc->snd_nxt - tc->snd_una);
-  sim_run_until (end + LA_SECS + 0.5);
-  CHECK (tc->state == TCP_STATE_CLOSED && sim_n.delete_req == 1,
-	 "last-ack timeout: state %s, removals %u", sim_state (tc->state),
-	 sim_n.delete_req);
+  CHECK (tc->state == TCP_STATE_CLOSED && sim_n.resets == 1 &&
+	   sim_n.fins == 0 && sim_n.closed_ntf == 1,
+	 "at the end: state %s, %u resets, %u FINs, closed notified %u, "
+	 "expected a reset and no FIN",
+	 sim_state (tc->state), sim_n.resets, sim_n.fins, sim_n.closed_ntf);
+  sim_run_until (end + 0.5);
+  CHECK (sim_n.delete_req == 1, "removals %u", sim_n.delete_req);
+  sim_retire (tc);
+}
+
+/* A full close with 256 KiB queued, then the peer's FIN: the drain bound
+ * is the close-wait time (tcp_rcv_ack_closing). A segment and its first
+ * retransmission are lost: with a 1 s RTO, the second retransmission goes
+ * out 3 s after the segment, longer than the close-wait time without an
+ * ACK of new data. The drain goes on while VPP retransmits within its
+ * limit, and everything is delivered before our FIN. */
+static void
+case_fin_wait_1_closed_peer_fin_rxt_backoff (void)
+{
+  tcp_connection_t *tc = sim_conn ();
+  u32 total = 256 << 10, end;
+  f64 t;
+
+  sim_rxt_model = 1;
+  end = tc->snd_nxt + total;
+  sim_queue (tc, total);
+  t = sim_now;
+  sim_app_close (tc);
+  sim_transmit (tc, 64 << 10);
+  sim_peer_fin_in_fin_wait_1 (tc);
+  CHECK (tc->state == TCP_STATE_FIN_WAIT_1 &&
+	   (tc->flags & TCP_CONN_FINPNDG) && (tc->flags & TCP_CONN_FINRCVD) &&
+	   !(tc->flags & TCP_CONN_HALF_CLOSED),
+	 "close with data queued, peer FIN: state %s, FIN pending %u, FIN "
+	 "received %u, half-closed %u",
+	 sim_state (tc->state), !!(tc->flags & TCP_CONN_FINPNDG),
+	 !!(tc->flags & TCP_CONN_FINRCVD),
+	 !!(tc->flags & TCP_CONN_HALF_CLOSED));
+
+  /* Retransmit timeouts at 1 s (lost) and 3 s */
+  sim_run_until (t + 3.05);
+  CHECK (sim_n.rxt == 2 && tc->rto_boff == 2,
+	 "%u retransmit timeouts, backoff %u, expected 2 and 2", sim_n.rxt,
+	 tc->rto_boff);
+  sim_expect_held (tc, TCP_STATE_FIN_WAIT_1,
+		   "peer FIN, no ACK of new data for 1.5x close-wait time, "
+		   "retransmitting");
+  CHECK (sim_n.fins == 0, "FIN sent with data queued");
+
+  /* The second retransmission gets through: all sent data is ACKed */
+  sim_run_until (t + 3.06);
+  sim_peer_ack (tc, tc->snd_nxt - tc->snd_una);
+  sim_slow_reader (tc, 16 << 10, 0.5 * CW_SECS, sim_now + 30 * CW_SECS);
+  CHECK (tc->state == TCP_STATE_FIN_WAIT_1 &&
+	   (tc->flags & TCP_CONN_FINSNT) && tc->snd_una == end &&
+	   sim_queued (tc) == 0,
+	 "all data ACKed: state %s, FIN sent %u, %d of %u bytes ACKed, "
+	 "expected FIN_WAIT_1 after our FIN",
+	 sim_state (tc->state), !!(tc->flags & TCP_CONN_FINSNT),
+	 (int) (tc->snd_una - (end - total)), total);
+  CHECK (sim_n.closed_ntf == 0 && sim_n.resets == 0,
+	 "closed notified %u, %u resets", sim_n.closed_ntf, sim_n.resets);
+  sim_retire (tc);
+}
+
+/* HAProxy's backend connection: SHUT_WR with request data queued, the
+ * server's FIN, then the app's close. The server reads some, and its ACK
+ * of new data starts the close-wait drain bound; then its host is gone.
+ * The drain goes on while VPP retransmits within its limit; once the
+ * backoff reaches it, the drain bound resets the connection, and the app
+ * is notified. */
+static void
+case_fin_wait_1_peer_fin_closed_dead_peer (void)
+{
+  tcp_connection_t *tc = sim_conn ();
+  f64 t, limit, end;
+
+  sim_rxt_model = 1;
+  sim_queue (tc, 256 << 10);
+  sim_app_shut_wr (tc);
+  sim_peer_fin_in_fin_wait_1 (tc);
+  sim_app_close (tc);
+  CHECK (tc->state == TCP_STATE_FIN_WAIT_1 &&
+	   (tc->flags & TCP_CONN_FINPNDG) && (tc->flags & TCP_CONN_FINRCVD) &&
+	   !(tc->flags & TCP_CONN_HALF_CLOSED),
+	 "SHUT_WR, peer FIN, close: state %s, FIN pending %u, FIN received "
+	 "%u, half-closed %u",
+	 sim_state (tc->state), !!(tc->flags & TCP_CONN_FINPNDG),
+	 !!(tc->flags & TCP_CONN_FINRCVD),
+	 !!(tc->flags & TCP_CONN_HALF_CLOSED));
+  sim_transmit (tc, 16 << 10);
+  sim_run_until (sim_now + 0.01);
+  sim_peer_ack (tc, 16 << 10);
+  t = sim_now;
+  sim_transmit (tc, 64 << 10);
+
+  sim_run_to_end (tc, TCP_STATE_FIN_WAIT_1, 0.1, t + 1000, &limit, &end);
+  CHECK (limit && end,
+	 "retransmission limit at %.1f s, end at %.1f s after the last "
+	 "progress (0: never)",
+	 limit ? limit - t : 0, end ? end - t : 0);
+  CHECK (end > t + 10 * CW_SECS, "ended %.1f s after the last progress",
+	 end - t);
+  CHECK (end >= limit && end <= limit + CW_SECS + 0.2,
+	 "ended %.1f s after the retransmission limit, expected at the next "
+	 "drain bound check",
+	 end && limit ? end - limit : 0);
+  CHECK (sim_n.rxt == TCP_RTO_BOFF_MAX && sim_n.rxt_aborts == 0,
+	 "%u retransmit timeouts, %u aborts, expected %u and none", sim_n.rxt,
+	 sim_n.rxt_aborts, TCP_RTO_BOFF_MAX);
+  CHECK (tc->state == TCP_STATE_CLOSED && sim_n.resets == 1 &&
+	   sim_n.fins == 0 && sim_n.closed_ntf == 1,
+	 "at the end: state %s, %u resets, %u FINs, closed notified %u, "
+	 "expected a reset and no FIN",
+	 sim_state (tc->state), sim_n.resets, sim_n.fins, sim_n.closed_ntf);
+  sim_run_until (end + 0.5);
+  CHECK (sim_n.delete_req == 1, "removals %u", sim_n.delete_req);
   sim_retire (tc);
 }
 
@@ -1595,6 +2378,8 @@ main (void)
 			      tcp_expired_timers_dispatch, sim_now);
   tcp_set_time_now (sim_wrk, sim_now);
 
+  sim_buffers_init ();
+
   /* Session layer: TCP in the transport table, one worker's sessions */
   transport_register_protocol (TRANSPORT_PROTO_TCP, &tcp_proto,
 			       FIB_PROTOCOL_IP4, ~0);
@@ -1602,15 +2387,17 @@ main (void)
   /* Pacer updates in loss recovery read the worker's loop time */
   session_main.wrk[0].vm = &sim_vm;
 
-  printf ("SIMULATED VPP TCP half-close timer tests: real tcp.c and "
-	  "tcp_input.c, simulated clock, peer and data transfer (no VPP "
-	  "process, packets or network)\n");
+  printf ("SIMULATED VPP TCP half-close timer tests: real tcp.c, "
+	  "tcp_input.c and tcp_output.c's FIN sending, simulated clock, peer "
+	  "and data transfer (no VPP process or network; FINs are built in "
+	  "test buffers and dropped)\n");
   printf ("timers: close-wait %.0f s, fin-wait-1 %.0f s, fin-wait-2 %.0f s, "
 	  "last-ack %.0f s\n",
 	  CW_SECS, FW1_SECS, FW2_SECS, LA_SECS);
 
   sim_run ("peer FIN while the app sends: held past close-wait time, other "
-	   "timers kept; drain bound from the app's close",
+	   "timers kept; drain bound from the app's close, nothing "
+	   "retransmitted: reset, no FIN",
 	   case_close_wait_held_while_sending);
   sim_run ("peer FIN, idle app holds the session, then closes: LAST_ACK as "
 	   "before",
@@ -1632,8 +2419,8 @@ main (void)
 	   case_close_wait_closed_drains_with_progress);
   sim_run ("peer FIN, app closes with data queued, reader stalls with a "
 	   "zero window (modeled probes): no FIN while probing within the "
-	   "retransmission limit, duplicate ACKs do not extend, then drain "
-	   "bound",
+	   "retransmission limit, duplicate ACKs do not extend, then the "
+	   "drain bound resets, no FIN",
 	   case_close_wait_closed_progress_then_stall);
   sim_run ("SHUT_WR with data queued, slow then stalled peer: no "
 	   "fin-wait-1 reset while held, timed from the app's close",
@@ -1654,14 +2441,44 @@ main (void)
   sim_run ("close with data queued, duplicate ACKs: partial ACKs in fast "
 	   "recovery extend the fin-wait-1 bound, then reset from the last",
 	   case_fin_wait_1_closed_fast_recovery);
-  sim_run ("SHUT_WR, nothing queued, FIN never ACKed (modeled "
-	   "retransmissions): held past fin-wait-1 time, ended at the FIN's "
-	   "retransmission limit, app notified",
+  sim_run ("SHUT_WR, nothing queued, FIN never ACKed (real FIN "
+	   "retransmissions): held past fin-wait-1 time, reset at the FIN's "
+	   "retransmission limit, app notified of the reset",
 	   case_fin_wait_1_half_closed_fin_unacked);
+  sim_run ("SHUT_WR, nothing queued, FIN never ACKed while the peer sends "
+	   "data every 5 s (real FIN retransmissions): backoff reset short "
+	   "of the limit, reset at the FIN's undisturbed retransmission "
+	   "limit, app notified of the reset",
+	   case_fin_wait_1_half_closed_fin_unacked_peer_sends_data);
+  sim_run ("SHUT_WR with data queued, FIN sent at the last ACK, then never "
+	   "ACKed while the peer sends window updates every second (real "
+	   "FIN retransmissions): reset at the FIN's undisturbed "
+	   "retransmission limit, app notified of the reset",
+	   case_fin_wait_1_half_closed_fin_unacked_peer_window_updates);
   sim_run ("SHUT_WR with data queued, drain past fin-wait-1 time, then FIN "
-	   "never ACKed (modeled retransmissions): ended at the FIN's "
-	   "retransmission limit, app notified",
+	   "never ACKed (real FIN retransmissions): reset at the FIN's "
+	   "retransmission limit, app notified of the reset",
 	   case_fin_wait_1_half_closed_fin_unacked_after_drain);
+  sim_run ("SHUT_WR with data queued, no buffer for the FIN at the last ACK "
+	   "(real allocation failure branch), then FIN never ACKed: FIN no "
+	   "longer pending, reset at the FIN's retransmission limit, app "
+	   "notified of the reset",
+	   case_fin_wait_1_half_closed_fin_alloc_fail);
+  sim_run ("SHUT_WR with data queued, whole response and peer FIN before "
+	   "the last ACK, which sends our FIN, then FIN never ACKed (real "
+	   "FIN retransmissions): reset at the FIN's retransmission limit, "
+	   "app notified only of the peer's end (its DISCONNECTED), not of "
+	   "the reset; kept with the response in the RX FIFO, no cleanup "
+	   "until the app's close (session layer route), then removed once",
+	   case_fin_wait_1_half_closed_peer_fin_then_fin_unacked);
+  sim_run ("the same, but the app detaches without reading or closing: "
+	   "removed once from the detach",
+	   case_fin_wait_1_half_closed_peer_fin_then_fin_unacked_detach);
+  sim_run ("SHUT_WR with data queued, whole response without peer FIN "
+	   "before the last ACK, which sends our FIN, then FIN never ACKed "
+	   "(real FIN retransmissions): reset at the FIN's retransmission "
+	   "limit, app notified of the reset",
+	   case_fin_wait_1_half_closed_response_then_fin_unacked);
   sim_run ("SHUT_WR with data queued, retransmissions lost past fin-wait-1 "
 	   "time within the limit (modeled): no timeout, all delivered, "
 	   "then FIN",
@@ -1671,9 +2488,17 @@ main (void)
 	   "all delivered, then FIN",
 	   case_close_wait_closed_rxt_backoff);
   sim_run ("peer FIN, app closes with data queued, peer dead (modeled "
-	   "retransmissions): drain bound at the retransmission limit, app "
-	   "notified, last-ack timeout",
+	   "retransmissions): drain bound at the retransmission limit "
+	   "resets, no FIN, app notified",
 	   case_close_wait_closed_dead_peer);
+  sim_run ("close with data queued, then peer FIN, segment and first "
+	   "retransmission lost (modeled): drain kept past close-wait time, "
+	   "all delivered, then FIN",
+	   case_fin_wait_1_closed_peer_fin_rxt_backoff);
+  sim_run ("SHUT_WR with data queued, peer FIN, app close, then peer dead "
+	   "(modeled retransmissions): drain bound at the retransmission "
+	   "limit resets, no FIN, app notified",
+	   case_fin_wait_1_peer_fin_closed_dead_peer);
 
   printf ("SIMULATED: %d/%d cases passed, %d of %d checks failed\n",
 	  sim_cases - sim_cases_failed, sim_cases, sim_failures, sim_checks);
