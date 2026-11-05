@@ -86,6 +86,7 @@ static void callback(struct stack_worker *w, void *arg)
     (void)arg;
     owner();
     ++calls;
+    assert(stack_worker_capabilities() & STACK_WORKER_NATIVE_TLS);
     assert(stack_workers_join(NULL) == -EPERM);
     struct stack_worker_group *g = (void *)1;
     struct stack_worker_config c = {.cpu = -1};
@@ -132,6 +133,12 @@ static int controller(int argc, char **argv)
     c[0].index = 0; c[0].cpu = 0;
     assert(stack_workers_start(&g, 1, c, callback) == -ENOTSUP && !g);
     c[0].cpu = -1;
+    /* Unknown flag bits fail; the native TLS request is a no-op here. */
+    c[0].flags = 1u << 31;
+    assert(stack_workers_start(&g, 1, c, callback) == -EINVAL && !g);
+    c[0].flags = STACK_WORKER_REQUIRE_NATIVE_TLS | 1u << 1;
+    assert(stack_workers_start(&g, 1, c, callback) == -EINVAL && !g);
+    c[0].flags = is("nativetls") ? STACK_WORKER_REQUIRE_NATIVE_TLS : 0;
     int ret = stack_workers_start(&g, 1, c, callback);
     assert(g);
     int joined = stack_workers_join(g);
@@ -143,11 +150,23 @@ static int controller(int argc, char **argv)
 }
 int main(int argc, char **argv)
 {
-    assert(argc > 2);
+    assert(argc > 1);
     mode = argv[1]; original = pthread_self();
     struct stack_worker *w = (void *)1;
     assert(stack_worker_spawn(&w, NULL, callback) == -ENOTSUP && !w);
+    struct stack_worker_config c = {.cpu = -1, .flags = STACK_WORKER_REQUIRE_NATIVE_TLS};
+    w = (void *)1;
+    assert(stack_worker_spawn(&w, &c, callback) == -ENOTSUP && !w);
+    c.flags |= 1u << 31;
+    w = (void *)1;
+    assert(stack_worker_spawn(&w, &c, callback) == -EINVAL && !w);
     assert(stack_worker_join(NULL) == -ENOTSUP);
+    /* The checks above need no EAL: the Nix build sandbox runs this mode. */
+    if (is("flags")) {
+        printf("PASS flags: DPDK executor spawn flags, provider stub, EAL never initialised\n");
+        return 0;
+    }
+    assert(argc > 2);
     int ret = is("single") ? stack_worker_run(argc, argv, single_entry)
                            : stack_controller_run(argc, argv, controller);
     int expected = is("multi") ? -ENOTSUP : is("single") ? 23 :
@@ -160,5 +179,5 @@ int main(int argc, char **argv)
     assert(entered == !(is("multi") || is("initfail") || is("wrongmain") || is("single")));
     assert(calls == !(is("multi") || is("initfail") || is("wrongmain") || is("threadfail") || is("partialfinifail")));
     assert(stack_controller_run(argc, argv, controller) == -EALREADY);
-    printf("PASS %s\n", mode);
+    printf("PASS %s: DPDK executor, provider stub, real EAL without NIC\n", mode);
 }

@@ -14,6 +14,14 @@ struct stack_worker_config {
     int cpu; /* -1: backend default; explicit affinity requires capability */
     unsigned batch_depth; /* 0 selects 1024 */
     void *arg;
+    unsigned flags; /* STACK_WORKER_REQUIRE_*; unknown bits fail with -EINVAL */
+};
+enum {
+    /* The worker runs on a native thread-local storage block of its own for
+     * its whole life. A no-op where STACK_WORKER_NATIVE_TLS is unconditional.
+     * Caladan honors it for groups only (STACK_WORKER_NATIVE_TLS_ON_REQUEST);
+     * Caladan spawn and Seastar return -ENOTSUP. */
+    STACK_WORKER_REQUIRE_NATIVE_TLS = 1u << 0
 };
 typedef void (*stack_worker_fn)(struct stack_worker *, void *);
 enum {
@@ -25,7 +33,18 @@ enum {
     /* Network descriptors may be passed to native socket syscalls/sendfile. */
     STACK_WORKER_NATIVE_SOCKETS = 1u << 4,
     /* Native busy-poll network execution (not control-plane notifications). */
-    STACK_WORKER_BUSY_POLL = 1u << 5
+    STACK_WORKER_BUSY_POLL = 1u << 5,
+    /* stack_workers_start honors STACK_WORKER_REQUIRE_NATIVE_TLS; such workers
+     * also report STACK_WORKER_NATIVE_TLS. Caladan lends each one the block of
+     * a parked native thread created by start, with every signal blocked
+     * (glibc's internal SIGCANCEL and SIGSETXID too), and joined by
+     * stack_workers_join after the worker exits (running its TSD and
+     * thread_local destructors). The mask keeps handlers off the parked
+     * thread only: a handler delivered to the Caladan kthread carrying the
+     * worker still runs on the lent block. pthread_self() and sched_getcpu()
+     * describe that parked thread. No setuid-family call may run while any
+     * block is lent: glibc's broadcast to every thread cannot complete then. */
+    STACK_WORKER_NATIVE_TLS_ON_REQUEST = 1u << 6
 };
 /* Native control threads only. Configs are copied, args remain caller-owned.
  * On partial failure *out is joinable: stop callbacks before joining.

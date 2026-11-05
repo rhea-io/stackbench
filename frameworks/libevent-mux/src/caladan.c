@@ -70,7 +70,9 @@ struct worker_context {
     poll_waiter_t waiter;
     poll_trigger_t wake;
 };
-/* Only membership in a runtime kthread is pthread-local, never ownership. */
+/* Only membership in a runtime kthread is pthread-local, never ownership. A
+ * worker with its own TLS block holds it there between the executor's attach
+ * and detach. */
 static _Thread_local bool runtime_member;
 static char *config;
 static bool run_started;
@@ -255,6 +257,8 @@ static int runtime_membership_init(void)
     runtime_member = true;
     return 0;
 }
+int stack_exec_backend_tls_attach(void) { return runtime_membership_init(); }
+void stack_exec_backend_tls_detach(void) { runtime_member = false; }
 int stack_exec_backend_run(void (*main_fn)(void *), void *arg)
 {
     if (!config || !main_fn) return fail(EINVAL);

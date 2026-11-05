@@ -31,6 +31,13 @@ void *stack_exec_backend_current_worker(void);
 void stack_exec_backend_set_worker(void *worker);
 int stack_exec_backend_error(int error);
 int stack_exec_backend_run(void (*fn)(void *), void *arg);
+/* Workers with their own native TLS block (STACK_WORKER_REQUIRE_NATIVE_TLS)
+ * start without runtime membership in it. Attach runs on the worker right after
+ * the block is installed, before thread_init; zero or negative errno. Detach
+ * runs last, after thread_fini, so the block's native owner never reads GS
+ * while running its destructors. Neither may park. */
+int stack_exec_backend_tls_attach(void);
+void stack_exec_backend_tls_detach(void);
 #endif
 
 #ifdef __cplusplus

@@ -164,7 +164,8 @@ int stack_workers_start(struct stack_worker_group **out, unsigned count,
     unsigned char seen[RTE_MAX_LCORE] = {0};
     for (unsigned i = 0; !ret && i < count; ++i) {
         unsigned index = configs[i].index;
-        if (index >= owner_count || seen[index] || configs[i].batch_depth > INT_MAX)
+        if (index >= owner_count || seen[index] || configs[i].batch_depth > INT_MAX ||
+            (configs[i].flags & ~STACK_WORKER_REQUIRE_NATIVE_TLS))
             ret = -EINVAL;
         else if (configs[i].cpu != -1) ret = -ENOTSUP;
         else seen[index] = 1;
@@ -223,9 +224,9 @@ int stack_workers_join(struct stack_worker_group *g)
 int stack_worker_spawn(struct stack_worker **out, const struct stack_worker_config *c,
                        stack_worker_fn fn)
 {
-    (void)c; (void)fn;
+    (void)fn;
     if (out) *out = NULL;
-    return -ENOTSUP;
+    return c && (c->flags & ~STACK_WORKER_REQUIRE_NATIVE_TLS) ? -EINVAL : -ENOTSUP;
 }
 int stack_worker_join(struct stack_worker *w) { (void)w; return -ENOTSUP; }
 struct entry_args { int argc; char **argv; int (*fn)(int, char **); int single, status; };

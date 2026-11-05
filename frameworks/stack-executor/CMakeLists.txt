@@ -32,6 +32,7 @@ target_include_directories(stack_executor PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 if(BACKEND STREQUAL "caladan")
     find_package(Caladan CONFIG REQUIRED)
+    target_sources(stack_executor PRIVATE src/worker_tls.c)
     target_link_libraries(stack_executor PUBLIC Caladan::runtime)
 endif()
 if(PROFILING)

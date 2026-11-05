@@ -216,8 +216,9 @@ int stack_workers_start(struct stack_worker_group **out, unsigned count,
     if (!count || !configs || !fn) return -EINVAL;
     for (unsigned i = 0; i < count; ++i) {
         if (configs[i].index >= controller->shards || configs[i].batch_depth > INT_MAX ||
-            configs[i].cpu < -1) return -EINVAL;
-        if (configs[i].cpu != -1) return -ENOTSUP;
+            configs[i].cpu < -1 || (configs[i].flags & ~STACK_WORKER_REQUIRE_NATIVE_TLS))
+            return -EINVAL;
+        if (configs[i].cpu != -1 || configs[i].flags) return -ENOTSUP;
         if (controller->slots[configs[i].index].load()) return -EBUSY;
         for (unsigned j = 0; j < i; ++j)
             if (configs[j].index == configs[i].index) return -EINVAL;
@@ -302,9 +303,10 @@ int stack_worker_spawn(struct stack_worker **out, const struct stack_worker_conf
     auto parent = stack_exec_seastar_current_worker();
     auto rt = parent ? parent->rt : controller;
     if (!rt || (stack_exec_seastar_in_runtime() && !parent)) return -EPERM;
-    if (!cfg || !fn || cfg->index >= rt->shards || cfg->cpu < -1 || cfg->batch_depth > INT_MAX)
+    if (!cfg || !fn || cfg->index >= rt->shards || cfg->cpu < -1 || cfg->batch_depth > INT_MAX ||
+        (cfg->flags & ~STACK_WORKER_REQUIRE_NATIVE_TLS))
         return -EINVAL;
-    if (cfg->cpu != -1) return -ENOTSUP;
+    if (cfg->cpu != -1 || cfg->flags) return -ENOTSUP;
     if (rt->closing) return -ESHUTDOWN;
     try {
         auto worker = std::make_unique<stack_worker>();

@@ -1,5 +1,6 @@
 #if defined(USE_CALADAN)
 #include "socket_mux.h"
+#include "stack_exec_backend.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -56,7 +57,9 @@ struct worker_context {
     poll_waiter_t waiter;
     poll_trigger_t wake;
 };
-/* Only membership in a runtime kthread is pthread-local, never ownership. */
+/* Only membership in a runtime kthread is pthread-local, never ownership. A
+ * worker with its own TLS block holds it there between the executor's attach
+ * and detach. */
 static _Thread_local bool runtime_member;
 static char *config;
 static bool run_started;
@@ -248,6 +251,8 @@ static int runtime_membership_init(void)
     runtime_member = true;
     return 0;
 }
+int stack_exec_backend_tls_attach(void) { return runtime_membership_init(); }
+void stack_exec_backend_tls_detach(void) { runtime_member = false; }
 int mux_caladan_run(void (*main_fn)(void *), void *arg)
 {
     if (!config || !main_fn) return fail(EINVAL);
@@ -300,11 +305,14 @@ int mux_getcpu_index(void) { return worker() ? -1 : (int)context()->index; }
 int mux_getcpu(void)
 {
     if (worker()) return -1;
+    unsigned int cpu;
     preempt_disable();
-    int cpu = sched_getcpu();
-    int error = cpu < 0 ? errno : 0;
+    /* Not sched_getcpu(): it reads rseq in the installed TLS block, whose
+     * owner may be a parked donor thread. getcpu() asks the kernel (vDSO). */
+    int ret = getcpu(&cpu, NULL);
+    int error = ret ? errno : 0;
     preempt_enable();
-    return cpu < 0 ? fail(error) : cpu;
+    return ret ? fail(error) : (int)cpu;
 }
 int mux_setport_affinity(int cpu, int port)
 {

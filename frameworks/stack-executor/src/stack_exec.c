@@ -15,6 +15,7 @@
 #include <stddef.h>
 #if defined(USE_CALADAN)
 #include <runtime/thread.h>
+#include "worker_tls.h"
 #endif
 
 struct worker_local {
@@ -33,6 +34,9 @@ struct stack_worker {
     int libc_error;
     int standalone;
     struct worker_local *locals;
+#if defined(USE_CALADAN)
+    struct worker_tls tls; /* with STACK_WORKER_REQUIRE_NATIVE_TLS only */
+#endif
 };
 struct stack_worker_group {
     unsigned count;
@@ -53,11 +57,24 @@ static struct stack_worker *current_worker(void)
     return current;
 #endif
 }
+static const unsigned known_flags = STACK_WORKER_REQUIRE_NATIVE_TLS;
+#if defined(USE_CALADAN)
+static int own_tls(struct stack_worker *w)
+{
+    return w && (w->config.flags & STACK_WORKER_REQUIRE_NATIVE_TLS);
+}
+#endif
 int *stack_worker_errno_location(void)
 {
+#if defined(USE_CALADAN)
+    /* One backend lookup; workers with their own block use its errno. */
+    struct stack_worker *w = current_worker();
+    return w && !own_tls(w) ? &w->libc_error : NULL;
+#else
     if (stack_worker_capabilities() & STACK_WORKER_NATIVE_TLS) return NULL;
     struct stack_worker *w = current_worker();
     return w ? &w->libc_error : NULL;
+#endif
 }
 
 static void local_free(void *arg)
@@ -119,7 +136,9 @@ void *stack_worker_local(const void *key, size_t size)
 unsigned stack_worker_capabilities(void)
 {
 #if defined(USE_CALADAN)
-    return 0;
+    /* Other workers share their kthread's block, the controller its own. */
+    return STACK_WORKER_NATIVE_TLS_ON_REQUEST |
+        (own_tls(current_worker()) ? STACK_WORKER_NATIVE_TLS : 0);
 #else
     return STACK_WORKER_BLOCKING_CALLS | STACK_WORKER_NATIVE_TLS
 #if defined(USE_LINUX) || defined(USE_TAS) || defined(USE_EPOLL_URING) || defined(USE_VPP) || defined(USE_GVISOR)
@@ -192,14 +211,13 @@ int stack_worker_listen_epoll(struct stack_worker *w, int listenfd, int epollfd)
     }
     return ret;
 }
-static void worker_entry(void *arg)
+/* Everything a worker does before publishing done; ret is an earlier error. */
+static __attribute__((noinline)) void worker_run(struct stack_worker *w, int ret)
 {
-    struct stack_worker *w = arg;
 #if !defined(USE_CALADAN)
     current = w;
 #endif
-    int ret = 0;
-    if (w->config.cpu != -1) ret = stack_worker_set_affinity(w->config.cpu);
+    if (!ret && w->config.cpu != -1) ret = stack_worker_set_affinity(w->config.cpu);
     if (!ret) {
         ret = stack_exec_backend_thread_init(&w->config);
 #if !defined(USE_CALADAN)
@@ -229,15 +247,39 @@ static void worker_entry(void *arg)
 #if !defined(USE_CALADAN)
     current = NULL;
 #endif
+}
+static void worker_entry(void *arg)
+{
+    struct stack_worker *w = arg;
+    worker_run(w, 0);
     /* Last access: control may free the group immediately after this store. */
     atomic_store_explicit(&w->done, 1, memory_order_release);
 }
 #if defined(USE_CALADAN)
+/* First function of a worker with its own block. It must not read thread-local
+ * state itself: compilers keep the thread pointer and errno address across the
+ * switch within a function. Hence noinline callees and no canary. After done
+ * the joiner frees the block; thread_exit then restores the kthread's base. */
+static __attribute__((noinline, no_stack_protector)) void worker_tls_entry(void *arg)
+{
+    struct stack_worker *w = arg;
+    /* thread_set_fsbase stores fsbase before has_fsbase: a migration between
+     * the two would leave the worker on another kthread's block. */
+    preempt_disable();
+    thread_set_fsbase(thread_self(), worker_tls_pointer(&w->tls));
+    preempt_enable();
+    worker_run(w, stack_exec_backend_tls_attach());
+    stack_exec_backend_tls_detach();
+    /* Last access: control may free the group and the block after this store. */
+    atomic_store_explicit(&w->done, 1, memory_order_release);
+}
 static void runtime_main(void *arg)
 {
     struct stack_worker_group *g = arg;
-    for (unsigned i = 0; i < g->count; ++i)
-        if (thread_spawn(worker_entry, &g->workers[i])) abort();
+    for (unsigned i = 0; i < g->count; ++i) {
+        struct stack_worker *w = &g->workers[i];
+        if (thread_spawn(own_tls(w) ? worker_tls_entry : worker_entry, w)) abort();
+    }
     atomic_store_explicit(&g->spawned, 1, memory_order_release);
     /* No group access after publishing spawned. The runtime outlives groups. */
     for (;;) { preempt_disable(); thread_park_and_preempt_enable(); }
@@ -261,7 +303,8 @@ int stack_workers_start(struct stack_worker_group **out, unsigned count,
     if (!count || !configs || !fn) return -EINVAL;
     for (unsigned i = 0; i < count; ++i) {
         if (configs[i].index > INT_MAX || configs[i].batch_depth > INT_MAX ||
-            configs[i].cpu < -1 || configs[i].cpu >= CPU_SETSIZE) return -EINVAL;
+            configs[i].cpu < -1 || configs[i].cpu >= CPU_SETSIZE ||
+            (configs[i].flags & ~known_flags)) return -EINVAL;
         if (configs[i].cpu != -1 &&
             !(stack_worker_capabilities() & STACK_WORKER_THREAD_AFFINITY)) return -ENOTSUP;
     }
@@ -280,9 +323,21 @@ int stack_workers_start(struct stack_worker_group **out, unsigned count,
 #if defined(USE_CALADAN)
     if (atomic_flag_test_and_set(&runtime_claimed)) { free(g); return -EALREADY; }
     g->count = count;
+    /* Donors first: workers run as soon as the runtime starts. */
+    int ret = 0;
+    unsigned lent = 0;
+    for (; lent < count; ++lent)
+        if (own_tls(&g->workers[lent]) && (ret = worker_tls_create(&g->workers[lent].tls)))
+            break;
     pthread_t thread;
-    int ret = pthread_create(&thread, NULL, bootstrap, g);
-    if (ret) { atomic_flag_clear(&runtime_claimed); free(g); return -ret; }
+    if (!ret) ret = -pthread_create(&thread, NULL, bootstrap, g);
+    if (ret) {
+        while (lent--)
+            if (own_tls(&g->workers[lent])) worker_tls_release(&g->workers[lent].tls);
+        atomic_flag_clear(&runtime_claimed);
+        free(g);
+        return ret;
+    }
     pthread_detach(thread); /* No supported runtime shutdown. */
     *out = g;
     for (;;) {
@@ -324,6 +379,7 @@ int stack_workers_join(struct stack_worker_group *g)
         struct stack_worker *w = &g->workers[i];
 #if defined(USE_CALADAN)
         while (!atomic_load_explicit(&w->done, memory_order_acquire)) usleep(1);
+        if (own_tls(w)) worker_tls_release(&w->tls);
 #else
         int ret = pthread_join(w->thread, NULL);
         if (ret) return -ret;
@@ -339,7 +395,7 @@ static int child_configure(struct stack_worker *w, const struct stack_worker_con
                            stack_worker_fn fn)
 {
     if (!c || !fn || c->index > INT_MAX || c->batch_depth > INT_MAX ||
-        c->cpu < -1 || c->cpu >= CPU_SETSIZE) return -EINVAL;
+        c->cpu < -1 || c->cpu >= CPU_SETSIZE || (c->flags & ~known_flags)) return -EINVAL;
     if (c->cpu != -1 && !(stack_worker_capabilities() & STACK_WORKER_THREAD_AFFINITY))
         return -ENOTSUP;
     w->config = *c;
@@ -355,6 +411,9 @@ int stack_worker_spawn(struct stack_worker **out, const struct stack_worker_conf
     if (!out) return -EINVAL;
     *out = NULL;
 #if defined(USE_CALADAN)
+    /* Donors are native threads; spawn runs on a kthread. */
+    if (config && (config->flags & ~known_flags)) return -EINVAL;
+    if (config && config->flags) return -ENOTSUP;
     if (!stack_exec_backend_in_runtime()) return -EPERM;
 #endif
     int guard = stack_worker_critical_enter();
