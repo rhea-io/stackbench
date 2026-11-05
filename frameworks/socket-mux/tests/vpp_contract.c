@@ -40,9 +40,13 @@ int vppcom_epoll_wait(uint32_t ep, struct epoll_event *events, int maxevents, do
 /* The fixed VCL reports a peer-only FIN as EPOLLIN|EPOLLRDHUP per interest,
  * never HUP, and keeps the registration armed; HUP comes once both
  * directions are closed, on reset or on a failed connect, often without
- * EPOLLIN, and disarms (vpp.c mux_epoll_wait cites the vppcom.c paths). The
+ * EPOLLIN, and disarms, except where the TX/RX readiness that EPOLL_CTL_ADD
+ * finds or the LT rescan hides it, as the KNOWN DEVIATION rows show (vpp.c
+ * mux_epoll_wait cites the vppcom.c and VPP TCP paths). The
  * adapter must add EPOLLIN to any RDHUP or HUP result, keep data.u64 and
- * change nothing else, so FIFO data is still read to EOF. Each case pairs
+ * change nothing else, so FIFO data is still read to EOF after a FIN, while
+ * VPP keeps the transport (vpp.c mux_epoll_wait lists when reads fail
+ * first). Each case pairs
  * what one vppcom.c path returns for the registered interest with Linux's
  * tcp_poll result for the same interest and socket state (reference values
  * written here, not measured), labeled LINUX MATCH or KNOWN DEVIATION; the
@@ -64,7 +68,9 @@ static const struct translation {
     {"our SHUT_WR then peer FIN, IN", EPOLLHUP, EPOLLIN | EPOLLHUP, NULL},
     {"LT rescan, both directions closed, RX empty, IN|RDHUP",
      EPOLLHUP | EPOLLRDHUP, EPOLLIN | EPOLLRDHUP | EPOLLHUP, NULL},
-    {"reset, IN|RDHUP", EPOLLERR | EPOLLHUP | EPOLLRDHUP | EPOLLIN,
+    {"reset (peer RST while ESTABLISHED, or FIN limit after our SHUT_WR before the peer's FIN), "
+     "IN|RDHUP",
+     EPOLLERR | EPOLLHUP | EPOLLRDHUP | EPOLLIN,
      EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR, NULL},
     {"RX data, IN", EPOLLIN, EPOLLIN, NULL},
     {"peer-only FIN, RDHUP-only interest", EPOLLRDHUP, EPOLLRDHUP,
@@ -79,12 +85,28 @@ static const struct translation {
      EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR, "no RD_SHUTDOWN flag, so no RDHUP"},
     {"failed connect, OUT", EPOLLOUT | EPOLLHUP, EPOLLOUT | EPOLLERR | EPOLLHUP,
      "EPOLLIN added without interest; no EPOLLERR"},
+    {"after our SHUT_WR, FIN limit after the peer's FIN, peer RST or retransmission abort "
+     "(each notified as the peer's FIN, not as a reset), IN|RDHUP", EPOLLRDHUP | EPOLLHUP,
+     EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR, "no EPOLLERR: the error reads as the peer's FIN"},
     {"peer-only FIN, ET IN|OUT|RDHUP, TX space", EPOLLIN | EPOLLRDHUP,
      EPOLLIN | EPOLLOUT | EPOLLRDHUP, "the FIN report carries no EPOLLOUT"},
     {"LT rescan, peer-only FIN, RX data, IN|RDHUP", EPOLLIN,
      EPOLLIN | EPOLLRDHUP, "RDHUP withheld until RX is empty"},
     {"LT rescan, peer-only FIN, RX empty, IN|OUT|RDHUP, TX space", EPOLLOUT,
      EPOLLIN | EPOLLOUT | EPOLLRDHUP, "EOF withheld while EPOLLOUT is ready"},
+    {"LT rescan, our SHUT_WR then peer FIN, RX empty, IN|OUT|RDHUP, TX space",
+     EPOLLOUT, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLHUP,
+     "HUP and EOF withheld while EPOLLOUT is ready, on every wait until VPP frees the transport"
+     " (after the FIN limit ended it after the peer's FIN, not before the app's close)"},
+    {"LT rescan, reset while listed, IN|RDHUP", EPOLLHUP | EPOLLRDHUP,
+     EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR, "no EPOLLERR"},
+    {"ADD after peer-only FIN, ET IN|OUT|RDHUP, TX space, RX empty", EPOLLOUT,
+     EPOLLIN | EPOLLOUT | EPOLLRDHUP, "TX event replaces the FIN report; EOF never reported"},
+    {"ADD after peer-only FIN, ET IN|RDHUP, RX data", EPOLLIN,
+     EPOLLIN | EPOLLRDHUP, "RX event replaces the FIN report; no RDHUP"},
+    {"ADD after our SHUT_WR and peer FIN, ET IN|OUT|RDHUP, TX space, RX empty",
+     EPOLLOUT, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLHUP,
+     "TX event replaces the FIN report; HUP and EOF never reported"},
 };
 static const char *mask(uint32_t events, char buf[32])
 {
@@ -101,12 +123,36 @@ static void simulated_events(void)
     puts("SIMULATED: VCL epoll results from a test double; not VPP transport evidence");
     puts("KNOWN DEVIATIONS (not Linux): EPOLLIN added to RDHUP/HUP without EPOLLIN"
          " interest; LT rescans report RDHUP without RDHUP interest; no LT re-arm"
-         " after HUP (both directions closed, reset, failed connect); half-closed"
-         " LT rescan withholds RDHUP while RX holds data and EOF while EPOLLOUT is"
-         " ready; MQ reports carry only their own condition");
+         " after HUP (both directions closed, reset, failed connect); LT rescan of"
+         " a VPP_CLOSING (not reset) session withholds RDHUP/HUP while RX holds"
+         " data and EOF/HUP while EPOLLOUT is ready (a fully closed session with"
+         " OUT interest reports EPOLLOUT alone on every wait until VPP frees the"
+         " transport, which it keeps until the app's close after the FIN limit"
+         " ended it after the peer's FIN); LT rescan reports a reset of a listed"
+         " session as HUP|RDHUP"
+         " without EPOLLERR; a peer FIN arriving before our FIN is ACKed is"
+         " reported only once our FIN is ACKed or the connection ends; a peer"
+         " RST in a closing state, VPP's retransmission abort and its FIN-limit"
+         " reset after the peer's FIN read as the peer's FIN (or go"
+         " unreported), without EPOLLERR; EPOLL_CTL_ADD of a half-closed or"
+         " fully closed session with TX space or RX data reports only"
+         " EPOLLOUT/EPOLLIN, no RDHUP/HUP (with EPOLLET and RX empty, EOF is"
+         " never reported); MQ reports carry only their own condition; reads of"
+         " a reset session fail with ECONNRESET at once, and of any ended session"
+         " with ENOTCONN once VPP frees its transport, even with RX data unread"
+         " (kept until the app's close only in CLOSE_WAIT and after a FIN-limit"
+         " end after the peer's FIN)");
     puts("NOT RUN ON VPP (here or by --live): the VCL results below are read from"
-         " vppcom.c; its peer-only FIN paths (IN|RDHUP, no HUP, registration kept"
-         " armed) are checked SIMULATED by stacks/vpp/tests/vcl_epoll_half_close.c");
+         " vppcom.c, and which report a TCP end gets from VPP's tcp.c,"
+         " tcp_input.c, tcp_output.c and session.c; the peer-only FIN MQ, MOD"
+         " and LT rescan paths and ADD with IN|RDHUP or OUT-only interest"
+         " (IN|RDHUP, no HUP, registration kept armed) are checked SIMULATED by"
+         " stacks/vpp/tests/vcl_epoll_half_close.c, and the FIN limit's"
+         " notifications (a reset before the peer's FIN; after it, only the end"
+         " of the peer's stream, the connection kept until the app's close) by"
+         " stacks/vpp/tests/tcp_half_close_timers.c; the ADD rows with TX"
+         " space or RX data, the reset-while-listed row and the fully closed LT"
+         " rescan row with TX space are not");
     puts("ONLY --live ON VPP VERIFIES: FIN_WAIT_2 DISCONNECTED-before-RX ordering,"
          " no disarm on local SHUT_WR, data then EOF readable after the HUP event");
     simulated = 1;

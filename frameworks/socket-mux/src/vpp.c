@@ -413,25 +413,65 @@ int mux_epoll_wait(int ep, struct epoll_event *events, int maxevents, int timeou
     /* VCL (stacks/vpp vppcom.c) reports per registered interest:
      * - Peer FIN while we can still send (half-closed, vppcom.c:3023-3028):
      *   EPOLLIN|EPOLLRDHUP, never HUP, nothing with OUT-only interest. The
-     *   registration stays armed: TX dequeues still report EPOLLOUT and an
-     *   EPOLL_CTL_MOD adding EPOLLIN reports EOF again (vppcom.c:3208-3231,
-     *   3419-3437, 3714-3725).
+     *   registration stays armed: TX dequeues still report EPOLLOUT, and an
+     *   EPOLL_CTL_MOD adding EPOLLIN reports EOF again while RX is empty, for
+     *   LT through the rescan below (vppcom.c:3208-3231, 3419-3437,
+     *   3714-3725).
      * - Peer FIN after our SHUT_WR: RDHUP|HUP with RDHUP interest, else bare
      *   HUP, without EPOLLIN (vppcom.c:3438-3455). In FIN_WAIT_2 VPP notifies
      *   the FIN before its segment's RX event, which the disarm below drops
-     *   (vppcom.c:3340), so the FIFO data gets no EPOLLIN of its own.
+     *   (vppcom.c:3340), so the FIFO data gets no EPOLLIN of its own. A peer
+     *   FIN that arrives before our FIN is ACKed (crossing ours, CLOSING, or
+     *   while our data is still queued) is notified only once our FIN is
+     *   ACKed, when the CLOSING timeout ends the connection without a reset,
+     *   or when the connection ends otherwise (Reset below)
+     *   (tcp_input.c:2258-2265, 2305-2319, 2430-2446; tcp.c:1349-1355).
      * - Reset: ERR|HUP, adding EPOLLIN/RDHUP per interest only with
      *   RD_SHUTDOWN, which a session reset before accept lacks
-     *   (vppcom.c:1949-1950, 3478-3491). Failed connect: OUT|HUP (3392-3397).
-     * - LT rescan of a reset session, or of a fully closed one with nothing
-     *   to read or write: HUP|RDHUP without EPOLLIN (vppcom.c:3700-3711,
-     *   3726-3731).
+     *   (vppcom.c:1949-1950, 3478-3491). VPP notifies a reset only for a
+     *   peer RST while ESTABLISHED (tcp_input.c:128-131) and for its own
+     *   reset of a half-closed session whose FIN reached the retransmission
+     *   limit unacknowledged before the peer's FIN arrived (tcp.c:1307-1311,
+     *   1319-1322). After the peer's FIN, still unreported in FIN_WAIT_1
+     *   (above), that FIN-limit reset notifies only the end of the peer's
+     *   stream and keeps the transport until the app's close (tcp.c:450-461,
+     *   1312-1318); a peer RST in a closing state and VPP's retransmission
+     *   abort notify only a close (tcp_input.c:132-137,
+     *   tcp_output.c:1365-1375). Each is reported as the peer's FIN above,
+     *   or not at all once that was reported. VPP bounds the drain of data
+     *   still queued, with or without the peer's FIN, only from the app's
+     *   close (tcp.c:398-407, 418-438; tcp_input.c:2092-2100) and resets at
+     *   that bound (tcp.c:1228-1256, 1280-1287, 1324-1341); a half-closed
+     *   session the app holds only re-arms it while data is queued
+     *   (tcp.c:1268-1274). So no drain-bound reset is reported to the app.
+     *   Failed connect: OUT|HUP (3392-3397).
+     * - EPOLL_CTL_ADD of a session that is already closing (accepted after
+     *   the peer's FIN or reset, or added again after DEL) first checks
+     *   EPOLLOUT interest with TX space and EPOLLIN interest with RX data:
+     *   with EPOLLET it queues a TX or RX event for each that applies,
+     *   without EPOLLET it only lists the session for the LT rescan
+     *   (vppcom.c:3030-3039, 3130-3153). Only when neither applies does it
+     *   queue the FIN or reset report above (vppcom.c:3154-3164); for a
+     *   half-closed LT registration without EPOLLONESHOT that FIN report
+     *   again only lists it (vppcom.c:3426-3432). A reset session's read and
+     *   write readiness is ECONNRESET, never positive, even with RX data
+     *   still in the FIFO (vcl_private.c:437-440, 514-517), so it always gets
+     *   the reset report.
+     * - LT rescan (vppcom.c:3700-3732), per interest: EPOLLIN while RX holds
+     *   data, EPOLLOUT while TX has space; only if neither applies, a
+     *   half-closed session's EOF per IN/RDHUP interest (without it, the
+     *   session leaves the list still armed), else HUP|RDHUP for any other
+     *   state past READY (fully closed, reset, UPDATED). A reset session's
+     *   read and write readiness is ECONNRESET (vcl_private.c:437-440,
+     *   514-517), and an UPDATED one (below) is unreadable (ENOTCONN) and
+     *   not writable (vcl_private.c:510-513); the rescan reports both as
+     *   HUP|RDHUP without EPOLLIN (vppcom.c:3703, 3709, 3726-3731).
      * Every HUP result disarms the registration (vppcom.c:3397, 3454, 3491,
      * 3739-3740). Those HUP paths are why EPOLLIN is still added to every
-     * RDHUP or HUP result: callers drain FIFO data to EOF, as on Linux,
-     * instead of treating HUP as the end. Half-close results already carry
-     * EPOLLIN when it is registered. Not Linux-equivalent; this loop cannot
-     * fix the rest:
+     * RDHUP or HUP result: after a FIN, callers drain FIFO data to EOF, as on
+     * Linux, instead of treating HUP as the end (readable until VPP frees the
+     * transport, below). Half-close results already carry EPOLLIN when it is
+     * registered. Not Linux-equivalent; this loop cannot fix the rest:
      * - Only data.u64 reaches us, no interest mask, so EPOLLIN is added even
      *   without EPOLLIN interest, which Linux masks out; LT rescans also
      *   report RDHUP without RDHUP interest.
@@ -440,19 +480,76 @@ int mux_epoll_wait(int ep, struct epoll_event *events, int maxevents, int timeou
      *   re-arm. An LT consumer gets one HUP report and stalls if it reads a
      *   bounded amount (EPOLL_CTL_MOD reports reads again only while the FIFO
      *   holds data, vppcom.c:3209-3213). Linux keeps reporting until drained.
-     * - The LT rescan reports a half-closed session's EOF only when nothing
-     *   else is ready (vppcom.c:3700-3725): EPOLLIN without RDHUP while RX
-     *   holds data, EPOLLOUT alone while writable with OUT interest. A FIN
-     *   arriving while the session is listed is left to that rescan
-     *   (vppcom.c:3313-3319), so an LT consumer that keeps EPOLLOUT registered
-     *   while writable sees no EOF readiness. Linux reports EPOLLIN|EPOLLRDHUP
-     *   on every wait after the FIN.
+     * - The LT rescan reports the EOF or HUP of a VPP_CLOSING session (not
+     *   reset) only when nothing else is ready (vppcom.c:3700-3732):
+     *   EPOLLIN without RDHUP or HUP while RX holds data, EPOLLOUT alone
+     *   while writable with OUT interest. A reset session's HUP is reported
+     *   at once. VCL still counts a session with our SHUT_WR plus the peer's
+     *   FIN as open (VPP_CLOSING, vcl_private.h:599-610), so its TX space
+     *   stays writable (vcl_private.c:487-501): listed with OUT interest and
+     *   RX empty, it reports EPOLLOUT alone on every wait, never EOF, and HUP
+     *   only once VPP frees the transport (UPDATED, below), never while the
+     *   app holds a session the FIN limit ended after the peer's FIN (Reset
+     *   above). A FIN arriving while the session is listed is left to that
+     *   rescan (vppcom.c:3313-3319), so an LT consumer that keeps EPOLLOUT
+     *   registered while writable sees no EOF readiness. Linux reports
+     *   EPOLLIN|EPOLLRDHUP on every wait after the FIN, plus EPOLLHUP once
+     *   both directions are closed.
+     * - A reset while the session is listed is reported only by the rescan,
+     *   as HUP|RDHUP without EPOLLERR: the MQ reset report, the only one that
+     *   carries EPOLLERR, is skipped while listed (vppcom.c:3472). recv then
+     *   fails with ECONNRESET. Linux reports EPOLLERR until the error is read.
+     * - A peer FIN that arrives before our FIN is ACKed is reported only once
+     *   our FIN is ACKed or the connection ends (Peer FIN after our SHUT_WR
+     *   above). Linux reports EPOLLIN|EPOLLRDHUP|EPOLLHUP on its arrival.
+     * - A peer RST in a closing state, VPP's retransmission abort and, after
+     *   the peer's FIN, its FIN-limit reset read as the peer's FIN, then
+     *   EOF (while VPP keeps the transport, below), or go unreported (Reset
+     *   above), without EPOLLERR. SO_ERROR stays 0 after these as after any
+     *   reset: VCL sets it only for a failed connect or bind
+     *   (vppcom.c:422-429, 545-554, 4986-5008). Linux reports EPOLLERR and
+     *   the error in SO_ERROR (ETIMEDOUT for the FIN limit and the
+     *   retransmission abort) and fails a write with it, and a read once the
+     *   queued data is read, unless the peer's FIN arrived: then reads return
+     *   the data, then EOF.
+     * - Reads of a reset session fail with ECONNRESET at once, even with RX
+     *   data unread (vppcom.c:2117-2123); Linux returns queued data first,
+     *   then the error, which for the FIN-limit reset is ETIMEDOUT where VCL
+     *   has only ECONNRESET (vcl_private.h:633-637). An end reported as the
+     *   peer's FIN (VPP_CLOSING) reads RX data, then EOF (vppcom.c:2143-2157),
+     *   as on Linux, but only until VPP frees the transport of the session
+     *   the app still holds. VCL then marks a closing session UPDATED
+     *   (vppcom.c:852-861): reads fail with ENOTCONN, also with RX data
+     *   unread, where Linux still returns data and then EOF or the error; a
+     *   listed LT registration reports HUP|RDHUP, and EPOLL_CTL_ADD reports
+     *   nothing, as UPDATED is not closing (vcl_private.h:612-617). Without
+     *   the peer's FIN, VPP frees it after its cleanup delay (100 ms by
+     *   default, tcp.c:342-351, 1808) following a reset, a peer RST in a
+     *   closing state or the retransmission abort. After the peer's FIN, it
+     *   frees it at the end of TIME_WAIT (entered on the peer's FIN in
+     *   FIN_WAIT_2 or our FIN's ACK in CLOSING, tcp_input.c:2305-2319,
+     *   2448-2456), or after the cleanup delay following the CLOSING timeout,
+     *   our FIN's ACK in FIN_WAIT_1 (tcp_input.c:2258-2265), a peer RST or
+     *   the retransmission abort. It keeps it until the app's close only in
+     *   CLOSE_WAIT and after the FIN-limit end (tcp.c:450-461, 1228-1233,
+     *   1312-1318), whose RX data stays readable, then EOF, as on Linux.
+     * - EPOLL_CTL_ADD of an already half-closed or fully closed session with
+     *   EPOLLOUT registered and TX space, or EPOLLIN registered and RX data,
+     *   reports EPOLLOUT or EPOLLIN without RDHUP or HUP. With EPOLLET the
+     *   queued TX/RX event replaces the FIN report (vppcom.c:3130-3164,
+     *   3349-3361) and nothing reports the EOF afterwards, so with RX empty
+     *   an ET consumer sees EPOLLOUT alone and never EOF or HUP readiness,
+     *   and with RX data it finds EOF only by reading to recv() == 0. Without
+     *   EPOLLET the session is only listed and the rescan rule above
+     *   applies. Linux reports EPOLLIN|EPOLLOUT|EPOLLRDHUP on ADD, plus
+     *   EPOLLHUP if both directions are closed.
      * - An MQ event reports only its own condition: the FIN report has no
      *   EPOLLOUT, full closes and resets never report EPOLLOUT, a failed
      *   connect has no EPOLLERR and a reset before accept no RDHUP. Linux
      *   reports the whole ready mask.
-     * Fixing these needs per-descriptor adapter state or further VCL changes;
-     * neither is among the approved costs. */
+     * Fixing these needs per-descriptor adapter state or further VCL changes,
+     * neither among the approved costs; the late FIN report also needs a VPP
+     * TCP change. */
     for (int i = 0; i < n; ++i)
         if (events[i].events & (EPOLLRDHUP | EPOLLHUP)) events[i].events |= EPOLLIN;
     return n;
