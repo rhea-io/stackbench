@@ -3,7 +3,8 @@
  * a lossless in-memory network and a scripted TCP peer. Segments the real
  * lwIP sources emit are captured by tcp_output_packet()/ip_output_hinted()
  * and the peer's segments enter the real tcp_input() from
- * eth_process_recv(), once per kern_sys_bpoll().
+ * eth_process_recv(), once per kern_sys_bpoll(), on the flow group RSS
+ * steers them to.
  */
 #include <assert.h>
 #include <stdarg.h>
@@ -20,6 +21,8 @@
 #include <ix/log.h>
 #include <ix/syscall.h>
 #include <ix/timer.h>
+
+#include <rte_thash.h>
 
 #include <lwip/memp.h>
 #include <lwip/pbuf.h>
@@ -462,6 +465,27 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 		sim_peer_ack(p);
 }
 
+/* The flow group eth_recv() handles a segment from the peer on: its
+ * tuple's RSS hash modulo the flow groups, as the NIC steers it. */
+static struct eth_fg *rx_fg(const struct sim_frame *f)
+{
+	struct rte_ipv4_tuple tuple;
+	struct tcp_hdr hdr;
+	struct eth_fg *fg;
+	uint32_t hash;
+
+	memcpy(&hdr, f->seg, sizeof(hdr));
+	tuple.src_addr = ntohl(f->src);
+	tuple.dst_addr = ntohl(f->dst);
+	tuple.sport = ntohs(hdr.src);
+	tuple.dport = ntohs(hdr.dest);
+	hash = rte_softrss((uint32_t *) &tuple, RTE_THASH_V4_L4_LEN, dpdk_rss_key);
+	fg = fgs[hash % nr_flow_groups[0]];
+	/* Only the CPU owning the flow group runs its TCP. */
+	assert(fg->cur_cpu == percpu_get(cpu_id));
+	return fg;
+}
+
 static void deliver_to_ix(void)
 {
 	struct sim_queue q = to_ix;
@@ -480,7 +504,7 @@ static void deliver_to_ix(void)
 		memcpy(p->payload, f->seg, f->len);
 		src.addr = f->src;
 		dst.addr = f->dst;
-		tcp_input(&sim_fg, p, &src, &dst);
+		tcp_input(rx_fg(f), p, &src, &dst);
 		free(f);
 	}
 }
@@ -533,22 +557,25 @@ void sim_set_step_us(uint64_t us)
 static struct tcp_pcb *find_pcb(uint16_t ix_port, uint16_t peer_port)
 {
 	struct hlist_node *cur, *n;
+	int i;
 
-	hlist_for_each(&sim_fg.active_buckets, cur) {
-		struct tcp_hash_entry *he = hlist_entry(cur, struct tcp_hash_entry, hash_link);
+	for (i = 0; i < nr_flow_groups[0]; i++) {
+		hlist_for_each(&fgs[i]->active_buckets, cur) {
+			struct tcp_hash_entry *he = hlist_entry(cur, struct tcp_hash_entry, hash_link);
 
-		hlist_for_each(&he->pcbs, n) {
+			hlist_for_each(&he->pcbs, n) {
+				struct tcp_pcb *pcb = hlist_entry(n, struct tcp_pcb, link);
+
+				if (pcb->local_port == ix_port && pcb->remote_port == peer_port)
+					return pcb;
+			}
+		}
+		hlist_for_each(&fgs[i]->tw_pcbs, n) {
 			struct tcp_pcb *pcb = hlist_entry(n, struct tcp_pcb, link);
 
 			if (pcb->local_port == ix_port && pcb->remote_port == peer_port)
 				return pcb;
 		}
-	}
-	hlist_for_each(&sim_fg.tw_pcbs, n) {
-		struct tcp_pcb *pcb = hlist_entry(n, struct tcp_pcb, link);
-
-		if (pcb->local_port == ix_port && pcb->remote_port == peer_port)
-			return pcb;
 	}
 	return NULL;
 }
@@ -565,19 +592,28 @@ uint32_t sim_tcp_ticks(void)
 	return sim_fg.tcp_ticks;
 }
 
-int sim_pcbs(void)
+int sim_fg_pcbs(struct eth_fg *fg)
 {
 	struct hlist_node *cur, *n;
 	int count = 0;
 
-	hlist_for_each(&sim_fg.active_buckets, cur) {
+	hlist_for_each(&fg->active_buckets, cur) {
 		struct tcp_hash_entry *he = hlist_entry(cur, struct tcp_hash_entry, hash_link);
 
 		hlist_for_each(&he->pcbs, n)
 			count++;
 	}
-	hlist_for_each(&sim_fg.tw_pcbs, n)
+	hlist_for_each(&fg->tw_pcbs, n)
 		count++;
+	return count;
+}
+
+int sim_pcbs(void)
+{
+	int i, count = 0;
+
+	for (i = 0; i < nr_flow_groups[0]; i++)
+		count += sim_fg_pcbs(fgs[i]);
 	return count;
 }
 

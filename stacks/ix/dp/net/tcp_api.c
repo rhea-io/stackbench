@@ -566,6 +566,44 @@ long bsys_tcp_recv_done(hid_t handle, size_t len)
 	return RET_OK;
 }
 
+/*
+ * reset_handshakes - resets the connections a closing listener has not accepted
+ * @api: the listener
+ *
+ * Until lwIP accepts it, a connection in SYN_RCVD has its listener's API as
+ * callback argument, which must not outlive the listener. Such connections
+ * are on the flow groups of the listener's CPU.
+ */
+static void reset_handshakes(struct tcpapi_pcb *api)
+{
+	struct hlist_node *cur, *n;
+	struct tcp_hash_entry *he;
+	struct tcp_pcb *pcb;
+	struct eth_fg *fg;
+	int port, i;
+
+	for (port = 0; port < RTE_MAX_ETHPORTS; port++) {
+		for (i = 0; i < nr_flow_groups[port]; i++) {
+			fg = fgs[port * ETH_MAX_NUM_FG + i];
+			if (!fg || fg->cur_cpu != percpu_get(cpu_id))
+				continue;
+again:
+			hlist_for_each(&fg->active_buckets, cur) {
+				he = hlist_entry(cur, struct tcp_hash_entry, hash_link);
+				hlist_for_each(&he->pcbs, n) {
+					pcb = hlist_entry(n, struct tcp_pcb, link);
+					if (pcb->state == SYN_RCVD && pcb->callback_arg == api) {
+						pcb->callback_arg = NULL;
+						tcp_abort(fg, pcb);
+						/* The abort may have unlinked the bucket. */
+						goto again;
+					}
+				}
+			}
+		}
+	}
+}
+
 long bsys_tcp_close(hid_t handle, int force)
 {
 	struct eth_fg *cur_fg;
@@ -595,7 +633,11 @@ long bsys_tcp_close(hid_t handle, int force)
 		/* Native close consumes ownership; callbacks cannot retain this API. */
 		api->pcb = NULL;
 		pcb->callback_arg = NULL;
-		if (force) {
+		if (pcb->state == LISTEN) {
+			/* Freed, never reset; its handshakes are. */
+			reset_handshakes(api);
+			tcp_close(cur_fg, pcb);
+		} else if (force) {
 			tcp_close_with_reset(cur_fg, pcb);
 		} else if (tcp_close(cur_fg, pcb) != ERR_OK) {
 			/* On failure lwIP retains the PCB. The API close is final. */
@@ -718,6 +760,10 @@ long bsys_tcp_listen(struct ip_tuple* ip, unsigned long cookie, int local) {
 	api->cookie = cookie;
 	api->recvd = NULL;
 	api->recvd_tail = NULL;
+	/* Owned by its descriptor: the return of its close names it. */
+	api->accepted = true;
+	api->pending_dead = TCPAPI_DEAD_NONE;
+	api->id = NULL;
 	api->handle = tcpapi_to_handle(outbound_fg(), api);
 	lpcb->callback_arg = api;
 

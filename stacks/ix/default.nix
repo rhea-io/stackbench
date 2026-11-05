@@ -27,9 +27,10 @@ let
       # against a scripted peer, an in-memory network and a manual clock,
       # with AddressSanitizer and UndefinedBehaviorSanitizer. Only DPDK
       # headers and inline functions are used: no EAL, hugepages,
-      # privileges or NIC. It also exhausts the descriptor table of one of
+      # privileges or NIC. It also exhausts the descriptor table of either of
       # two socket-layer CPUs. A second binary from the same objects checks
-      # outbound source ports with two simulated IX CPUs.
+      # outbound source ports with two simulated IX CPUs, also their release
+      # by TIME_WAIT expiry and the LAST_ACK limit.
       halfCloseTest = selectedStdenv.mkDerivation {
         pname = "ix-half-close-test";
         version = "0.0.1";

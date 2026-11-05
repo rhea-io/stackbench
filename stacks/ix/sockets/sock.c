@@ -214,18 +214,27 @@ int ix_sock_close(struct socket* s) {
         }
 
     } else if (s->type == SOCK_SOCKET) {
+        /* Never connected nor listening: no return or event names it. */
+        ret = 0;
+        socket_unlock(s);
     } else if (s->type == SOCK_LISTENER) {
         // prevent dead lock, always get listener_chain_lock before
         // socket lock.
         ix_fd_srelease(s);
+        /* Knocks still queued for it are rejected from now on. */
         listen_chain_remove(s);
-        STAILQ_FOREACH(sp, &s->data.listener.pendings, entry) {
+        while ((sp = STAILQ_FIRST(&s->data.listener.pendings)) != NULL) {
             // It's safe to held the sock lock because it's now the only user
             // of the sock.
+            STAILQ_REMOVE_HEAD(&s->data.listener.pendings, entry);
             ix_tcp_close(sp->handle, 1);
             free_id_tuple(sp->id);
             free_socket_pending(sp);
         }
+        s->data.listener.pend_cnt = 0;
+        /* After the resets, which name no descriptor: the return of the
+         * native close is the last to name this one and releases it. */
+        ix_tcp_close(s->data.listener.handle, 0);
     }
 
     if (ret == 0) {

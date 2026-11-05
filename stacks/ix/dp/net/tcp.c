@@ -963,7 +963,7 @@ pcb_remove_called_from_timer(struct eth_fg *cur_fg, struct tcp_pcb *pcb, int pcb
               pcb->local_port, pcb->remote_port, PCB_ISIPV6(pcb));
   }
   assert(pcb->local_port);
-  if (!pcb->local_port)
+  if (!pcb->reuse_port)
     free_port(pcb->local_port, pcb);
 
   log_debug("[pcb: %p] free due to removed from timer\n", pcb);
@@ -1122,31 +1122,32 @@ tcp_slowtmr_start:
 				}
 			}
 		}
+	}
 
+	/* Steps through all of the TIME-WAIT PCBs, also on a flow group
+	   without active PCBs. */
+	hlist_for_each_safe(&cur_fg->tw_pcbs,n,tmp) {
+		pcb = hlist_entry(n,struct tcp_pcb,link);
 
-		/* Steps through all of the TIME-WAIT PCBs. */
-		hlist_for_each_safe(&cur_fg->tw_pcbs,n,tmp) {
-			pcb = hlist_entry(n,struct tcp_pcb,link);
+		LWIP_ASSERT("tcp_slowtmr: TIME-WAIT pcb->state == TIME-WAIT", pcb->state == TIME_WAIT);
+		pcb_remove = 0;
 
-			LWIP_ASSERT("tcp_slowtmr: TIME-WAIT pcb->state == TIME-WAIT", pcb->state == TIME_WAIT);
-			pcb_remove = 0;
+		/* Check if this PCB has stayed long enough in TIME-WAIT */
+		if ((u32_t)(cur_fg->tcp_ticks - pcb->tmr) > 2 * TCP_MSL / TCP_SLOW_INTERVAL) {
+			++pcb_remove;
+		}
 
-			/* Check if this PCB has stayed long enough in TIME-WAIT */
-			if ((u32_t)(cur_fg->tcp_ticks - pcb->tmr) > 2 * TCP_MSL / TCP_SLOW_INTERVAL) {
-				++pcb_remove;
-			}
-
-			/* If the PCB should be removed, do it. */
-			if (pcb_remove) {
+		/* If the PCB should be removed, do it. */
+		if (pcb_remove) {
         // log_warn("[Thread %d][fg %d] remove connection by tcp_slowtmr %p, prev: %p, next: %p\n", percpu_get(cpu_nr), cur_fg->idx, pcb, pcb->link.prev, pcb->link.next);
-				tcp_pcb_purge(pcb);
+			tcp_pcb_purge(pcb);
         if (pcb->link.prev != NULL) {
           hlist_del(&pcb->link);
           pcb->link.prev = NULL;
           pcb->link.next = NULL;
         }
         assert(pcb->local_port);
-        if (!pcb->local_port)
+        if (!pcb->reuse_port)
           free_port(pcb->local_port, pcb);
 
         log_debug("[pcb: %p] free due to tcp_slowtmr\n", pcb);
@@ -1155,8 +1156,7 @@ tcp_slowtmr_start:
           raise(SIGABRT);
         }
         pcb->allocated = 0;
-				memp_free(MEMP_TCP_PCB, pcb);
-			}
+			memp_free(MEMP_TCP_PCB, pcb);
 		}
 	}
 }

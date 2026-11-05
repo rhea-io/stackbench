@@ -76,7 +76,10 @@ void sim_peer_ack(struct sim_peer *p);
 
 /* lwIP state of the peer's connection, "NONE" once IX freed its PCB. */
 const char *sim_pcb_state(const struct sim_peer *p);
+/* PCBs on every flow group, or on @fg. */
+struct eth_fg;
 int sim_pcbs(void);
+int sim_fg_pcbs(struct eth_fg *fg);
 /* tcp_slowtmr() passes so far (the flow group's tcp_ticks). */
 uint32_t sim_tcp_ticks(void);
 

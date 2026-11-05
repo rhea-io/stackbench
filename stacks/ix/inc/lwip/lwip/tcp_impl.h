@@ -394,7 +394,8 @@ DECLARE_PERCPU(struct tcp_global_percpu_lists,tcp_cpu_lists);
 static inline int tcp_to_idx(ipX_addr_t *local_ip, ipX_addr_t *remote_ip, uint16_t local_port, uint16_t remote_port)
 {
   int idx = hash_crc32c_two(TCP_ACTIVE_PCBS_HASH_SEED, local_ip->addr, remote_ip->addr);
-  idx = hash_crc32c_one(idx, (local_port << 16) | remote_port);
+  /* Unsigned: an int shift overflows from port 32768 on. */
+  idx = hash_crc32c_one(idx, ((uint32_t) local_port << 16) | remote_port);
   idx &= TCP_ACTIVE_PCBS_MAX_BUCKETS - 1;
   return idx;
 }

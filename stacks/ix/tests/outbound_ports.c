@@ -6,9 +6,12 @@
  * hint pools of tcp_api_init_cpu), lwIP TCP and the socket layer choose and
  * release the ports. The NIC's RSS steering is modelled by a reference
  * Toeplitz hash over a reply's wire bytes, checked against Microsoft's
- * published RSS verification values. The two CPUs take turns on one thread;
- * there is no NIC, EAL or TCP peer, so this is not evidence of behaviour on
- * a NIC.
+ * published RSS verification values. Cases 5 to 7 open connections to
+ * sim_dp.c's scripted peer on an in-memory network, whose segments reach the
+ * flow group RSS steers them to, and close them through TIME_WAIT expiry or
+ * the slow timer's LAST_ACK limit on a manual clock. The two CPUs take turns
+ * on one thread; there is no NIC, EAL or real TCP peer, so this is not
+ * evidence of behaviour on a NIC.
  */
 #include <errno.h>
 #include <stdio.h>
@@ -92,6 +95,15 @@ static struct sim_allocs baseline;
             fprintf(stderr, "SIMULATED %s: check failed at %s:%d: %s\n", current_case,  \
                     __FILE__, __LINE__, #cond);                                         \
             abort();                                                                    \
+        }                                                                               \
+    } while (0)
+
+#define WAIT(cond)                                                                      \
+    do {                                                                                \
+        int wait_steps_ = 0;                                                            \
+        while (!(cond)) {                                                               \
+            CHECK(++wait_steps_ < 10000);                                               \
+            ix_loop();                                                                  \
         }                                                                               \
     } while (0)
 
@@ -302,9 +314,6 @@ static void case_cpu_local_connects(void)
             for (i = 0; i < CONNECTS; i++, n++) {
                 conns[n].nr = nr;
                 conns[n].handle = connect_on(nr, &dests[d], &hashes, &conns[n].port);
-                /* lwIP's tcp_to_idx() shifts the local port as an int, which
-                 * UBSan rejects from port 32768 on; these stay far below. */
-                CHECK(conns[n].port < 32768);
                 /* Candidates hashed, beyond the flow-group pick of the port. */
                 hashes--;
                 total += hashes;
@@ -449,6 +458,200 @@ static void case_hint_target(void)
     pass();
 }
 
+static int is_state(const struct sim_peer *p, const char *state)
+{
+    return !strcmp(sim_pcb_state(p), state);
+}
+
+static int so_error(int fd)
+{
+    int err = -1;
+    socklen_t len = sizeof(err);
+
+    CHECK(ix_getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0);
+    return err;
+}
+
+/* Connects CPU 0's socket layer to the scripted peer @p listening at @d.
+ * Returns the descriptor once established, or -1 with the connect's error
+ * in @err. */
+static int open_conn(struct sim_peer *p, const struct dest *d, int *err)
+{
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(d->ip),
+        .sin_port = htons(d->port),
+    };
+    int fd;
+
+    on_cpu(0);
+    sim_peer_init(p, d->port);
+    p->listen = SIM_PEER_ACCEPT;
+    fd = ix_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(fd >= 0);
+    CHECK(ix_connect(fd, (struct sockaddr *) &addr, sizeof(addr)) == -1 && errno == EINPROGRESS);
+    /* The connect's return reports a missing source port. */
+    ix_loop();
+    if ((*err = so_error(fd))) {
+        CHECK(ix_close(fd) == 0);
+        sim_peer_fini(p);
+        return -1;
+    }
+    WAIT(p->established && is_state(p, "ESTABLISHED"));
+    /* A port of CPU 0, whose replies reach the PCB's flow group. */
+    CHECK(reply_cpu(d, p->ix_port) == cpu_ids[0]);
+    return fd;
+}
+
+/* Takes every free port CPU 0 has for @d into @ports; returns how many. */
+static int take_all(const struct dest *d, int *ports)
+{
+    int port, n = 0;
+
+    while ((port = take_port(d, 0)) > 0)
+        ports[n++] = port;
+    return n;
+}
+
+static void release_all(const struct dest *d, const int *ports, int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++)
+        release_port(d, ports[i]);
+}
+
+/* With every other port of CPU 0 taken, @port is the one it allocates. */
+static void check_reallocated(const struct dest *d, int port, int *ports, int n)
+{
+    held[port] = 0;
+    CHECK(take_port(d, 0) == port);
+    CHECK(take_port(d, 0) == -1);
+    release_port(d, port);
+    release_all(d, ports, n);
+}
+
+static void case_time_wait_expiry(void)
+{
+    static int ports[65536];
+    const struct dest *d = &dests[0];
+    struct sim_peer p;
+    struct eth_fg *fg;
+    int fd, port, n, err;
+
+    begin("case 5 (an outbound connection we close keeps its port through TIME_WAIT, then CPU 0 "
+          "allocates the port again)");
+    fd = open_conn(&p, d, &err);
+    CHECK(fd >= 0);
+    port = p.ix_port;
+    held[port] = 1;
+    /* Alone on its flow group: no active PCB there for tcp_slowtmr(). */
+    fg = fgs[reply_fg(d, port)];
+    CHECK(sim_fg_pcbs(fg) == 1);
+    CHECK(ix_close(fd) == 0);
+    WAIT(p.got_fin && is_state(&p, "FIN_WAIT_2"));
+    sim_peer_fin(&p);
+    WAIT(is_state(&p, "TIME_WAIT"));
+    CHECK(sim_fg_pcbs(fg) == 1);
+    /* TIME_WAIT holds the port: CPU 0 has every other one of its own. */
+    n = take_all(d, ports);
+    CHECK(n == local_ports(d, 0) - 1);
+    sim_set_step_us(250 * 1000);
+    WAIT(is_state(&p, "NONE"));
+    sim_set_step_us(1000);
+    CHECK(sim_fg_pcbs(fg) == 0);
+    check_reallocated(d, port, ports, n);
+    sim_peer_fini(&p);
+    check_released();
+    pass();
+}
+
+static void case_last_ack_removal(void)
+{
+    static int ports[65536];
+    const struct dest *d = &dests[0];
+    struct sim_peer q;
+    struct eth_fg *fg;
+    uint32_t fin_tick;
+    int fd, port, n, err;
+
+    begin("case 6 (an outbound connection the slow timer removes in LAST_ACK past 2*TCP_MSL: CPU "
+          "0 allocates its port again)");
+    fd = open_conn(&q, d, &err);
+    CHECK(fd >= 0);
+    port = q.ix_port;
+    held[port] = 1;
+    fg = fgs[reply_fg(d, port)];
+    sim_peer_fin(&q);
+    WAIT(is_state(&q, "CLOSE_WAIT"));
+    fin_tick = fg->tcp_ticks;
+    q.blackhole = 1;
+    CHECK(ix_close(fd) == 0);
+    WAIT(q.dropped == 1);
+    CHECK(is_state(&q, "LAST_ACK"));
+    n = take_all(d, ports);
+    CHECK(n == local_ports(d, 0) - 1);
+    sim_set_step_us(250 * 1000);
+    WAIT(is_state(&q, "NONE"));
+    sim_set_step_us(1000);
+    /* At the LAST_ACK limit, in tcp_slowtmr() ticks from the peer's FIN,
+     * with retransmissions left: tcp_slowtmr's removal, not the
+     * retransmission timer's. */
+    CHECK(fg->tcp_ticks - fin_tick >= sim_tcp_last_ack_ticks);
+    CHECK(q.dropped > 1 && q.dropped < 1 + sim_tcp_maxrtx);
+    check_reallocated(d, port, ports, n);
+    sim_peer_fini(&q);
+    check_released();
+    pass();
+}
+
+static void case_churn(void)
+{
+    static int uses[65536];
+    const struct dest *d = &dests[0];
+    int ports = local_ports(d, 0), total = ports + 1024;
+    int i, fd, err, reused = 0;
+    struct sim_peer p;
+
+    begin("case 7 (more connections than CPU 0 has ports for one destination, each ended by "
+          "TIME_WAIT expiry or the LAST_ACK limit: no EADDRNOTAVAIL)");
+    /* Four loops per connection: far more than 2*TCP_MSL pass before
+     * CPU 0's ports are used up once. */
+    sim_set_step_us(10 * 1000);
+    for (i = 0; i < total; i++) {
+        fd = open_conn(&p, d, &err);
+        if (fd < 0) {
+            fprintf(stderr, "SIMULATED %s: connect %d of %d failed: %s\n", current_case, i + 1,
+                    total, strerror(err));
+            abort();
+        }
+        reused += uses[p.ix_port]++ > 0;
+        if (i % 2 == 0) {
+            /* We close first: TIME_WAIT. */
+            CHECK(ix_close(fd) == 0);
+            WAIT(p.got_fin && is_state(&p, "FIN_WAIT_2"));
+            sim_peer_fin(&p);
+            WAIT(is_state(&p, "TIME_WAIT"));
+            sim_peer_fini(&p);
+        } else {
+            /* The peer closes first and is then gone: our FIN is lost. */
+            sim_peer_fin(&p);
+            WAIT(is_state(&p, "CLOSE_WAIT"));
+            sim_peer_fini(&p);
+            CHECK(ix_close(fd) == 0);
+            WAIT(is_state(&p, "LAST_ACK"));
+        }
+    }
+    sim_set_step_us(250 * 1000);
+    WAIT(sim_pcbs() == 0);
+    sim_set_step_us(1000);
+    printf("SIMULATED %s: %d connections over CPU 0's %d ports, %d of them on a port used "
+           "before\n", current_case, total, ports, reused);
+    CHECK(reused >= total - ports);
+    check_released();
+    pass();
+}
+
 static void setup(void)
 {
     struct bsys_arr *arr;
@@ -508,13 +711,17 @@ int main(void)
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("SIMULATED: IX outbound port test. Real tcp_api.c, lwIP TCP and socket layer; two "
            "IX CPUs taking turns on one thread, 512 flow groups, a reference Toeplitz hash "
-           "for the NIC; no NIC, EAL or TCP peer.\n");
+           "for the NIC, a scripted peer and manual clock for cases 5 to 7; no NIC, EAL or "
+           "real TCP peer.\n");
 
     setup();
     case_rss_reference();
     case_cpu_local_connects();
     case_exhaustion();
     case_hint_target();
+    case_time_wait_expiry();
+    case_last_ack_removal();
+    case_churn();
     printf("SIMULATED: all IX outbound port cases passed\n");
     return 0;
 }

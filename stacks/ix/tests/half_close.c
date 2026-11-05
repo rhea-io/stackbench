@@ -3,9 +3,9 @@
  * layer. The real lwIP TCP sources, pbuf.c, tcp_api.c, the batched syscall
  * dispatch, the timer wheel and sockets/{kern,events,sock,epoll,fd,socket}.c
  * run against a scripted peer on an in-memory network with a manual clock.
- * Case 14 also exhausts the descriptor table of one of two socket-layer
- * CPUs. This is not evidence of behaviour on a NIC or against a real TCP
- * stack.
+ * Cases 14 and 15 also exhaust the descriptor table of either of two
+ * socket-layer CPUs. This is not evidence of behaviour on a NIC or against
+ * a real TCP stack.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -45,6 +45,7 @@ _Static_assert(SYS_BPOLL == 0 && SYS_BCALL == 1 && SYS_COREID == 10 && SYS_NR ==
 
 #define IX_PORT 80
 #define IX_PORT1 81
+#define IX_PORT2 82 /* case 15's listeners */
 #define ALL_EV (EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLHUP)
 
 static const char *current_case = "setup";
@@ -52,9 +53,8 @@ static int epfd; /* fd 0, the descriptor value HAProxy's epoll often has */
 static int lfd;
 /* The socket layer's CPU 1: its epoll and its listener on IX_PORT1. */
 static int ep1, lfd1;
-/* tcp_slowtmr() walks TIME_WAIT PCBs only while some active PCB exists
- * (its loop is nested in the active-bucket walk), so one idle connection
- * stays established for the whole run. */
+/* One idle connection stays established for the whole run; flush_full_batch()
+ * fills batches with calls on it. */
 static struct sim_peer keeper;
 static int keeper_fd;
 static struct sim_allocs baseline;
@@ -1089,6 +1089,131 @@ static void exhaust_cpu(int cpu, int ep, int listener, uint16_t port, uint16_t p
     check_released();
 }
 
+enum { LISTENER_IDLE, LISTENER_PENDING, LISTENER_HANDSHAKE };
+
+/* @cpu has one free descriptor, @freed: a listener on @port is closed idle,
+ * with a connection accept() has not taken, or while IX's SYN-ACK of a
+ * handshake is lost. The connection is reset, the native listener freed,
+ * and the return of its close, the last to name the descriptor, releases
+ * it. */
+static void close_listener(int cpu, int ep, int freed, uint16_t port, uint16_t peer_port,
+                           int mode)
+{
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(port) };
+    struct sim_allocs before, after;
+    struct sim_peer p, q;
+    long objects;
+    int fd;
+
+    sim_dp_allocs(&before);
+    objects = sim_socket_allocs();
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    fd = ix_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(fd == freed && fds[fd].owner == cpu);
+    CHECK(ix_bind(fd, (struct sockaddr *) &addr, sizeof(addr)) == 0);
+    CHECK(ix_listen(fd, 64) == 0);
+    watch(ep, fd, EPOLLIN);
+    sim_peer_init(&p, peer_port);
+    if (mode == LISTENER_PENDING) {
+        sim_peer_connect(&p, port);
+        WAIT(p.established && (ready(ep, fd) & EPOLLIN));
+        CHECK(sock_of(fd)->data.listener.pend_cnt == 1);
+    } else if (mode == LISTENER_HANDSHAKE) {
+        /* In SYN_RCVD lwIP's callback argument is the listener's. */
+        p.blackhole = 1;
+        sim_peer_connect(&p, port);
+        WAIT(p.dropped == 1);
+        CHECK(is_state(&p, "SYN_RCVD"));
+    }
+
+    CHECK(ix_close(fd) == 0);
+    CHECK(fds[fd].type == FD_RELEASED);
+    errno = 0;
+    CHECK(ix_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) == -1 && errno == EMFILE);
+    ix_flush();
+    CHECK(karr->len == 0);
+    CHECK(fds[fd].type == FD_UNUSED && fds_used(cpu) == CORE_MAX_SOCKS - 1);
+    CHECK(sim_socket_allocs() == objects);
+    CHECK(is_state(&p, "NONE"));
+    if (mode == LISTENER_PENDING) {
+        WAIT(p.got_rst);
+    } else if (mode == LISTENER_HANDSHAKE) {
+        /* The reset was lost too; the peer's ACK finds no connection. */
+        p.blackhole = 0;
+        sim_peer_ack(&p);
+        WAIT(p.got_rst);
+    }
+    /* No native listener is left: a new connection never gets a SYN-ACK. */
+    sim_peer_init(&q, peer_port + 3);
+    sim_peer_connect(&q, port);
+    WAIT(q.got_rst);
+    CHECK(q.rcv_nxt == 0);
+    sim_dp_allocs(&after);
+    CHECK(after.tcp_pcb == before.tcp_pcb && after.tcp_pcb_listen == before.tcp_pcb_listen);
+    CHECK(after.api == before.api && after.id == before.id);
+    sim_peer_fini(&p);
+    sim_peer_fini(&q);
+
+    fd = ix_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(fd == freed);
+    CHECK(ix_close(fd) == 0);
+    CHECK(fds[fd].type == FD_UNUSED);
+}
+
+/* Leaves @cpu one free descriptor: a socket never connected gives it back
+ * when closed, and so do listeners (close_listener()). */
+static void close_releases(int cpu, int ep, uint16_t port, uint16_t peer_port)
+{
+    int used, n, i, fd, freed;
+    long objects;
+
+    coreid = cpu;
+    used = fds_used(cpu);
+    for (n = 0; n < CORE_MAX_SOCKS - used; n++) {
+        fillers[n] = ix_epoll_create(1);
+        CHECK(fillers[n] >= cpu * CORE_MAX_SOCKS && fillers[n] < (cpu + 1) * CORE_MAX_SOCKS);
+    }
+    freed = fillers[n / 2];
+    CHECK(ix_close(freed) == 0);
+    CHECK(fds_used(cpu) == CORE_MAX_SOCKS - 1);
+
+    /* socket(), then close() before connect(), then socket() again. */
+    objects = sim_socket_allocs();
+    fd = ix_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(fd == freed && fds[fd].owner == cpu);
+    CHECK(ix_close(fd) == 0);
+    CHECK(fds[freed].type == FD_UNUSED && fds_used(cpu) == CORE_MAX_SOCKS - 1);
+    CHECK(sim_socket_allocs() == objects);
+    fd = ix_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(fd == freed);
+    CHECK(ix_close(fd) == 0);
+
+    close_listener(cpu, ep, freed, port, peer_port, LISTENER_IDLE);
+    close_listener(cpu, ep, freed, port, peer_port + 1, LISTENER_PENDING);
+    close_listener(cpu, ep, freed, port, peer_port + 2, LISTENER_HANDSHAKE);
+
+    for (i = 0; i < n; i++)
+        if (fillers[i] != freed)
+            CHECK(ix_close(fillers[i]) == 0);
+    CHECK(fds_used(cpu) == used);
+    coreid = 0;
+    check_released();
+}
+
+/* Case 15: closes that release descriptors on a CPU out of them. */
+static void case_close_releases(void)
+{
+    begin("case 15a (socket-layer CPU 1 with one free descriptor: socket() closed before "
+          "connect(), and listeners closed idle, with a pending connection or mid-handshake, "
+          "give it back)");
+    close_releases(1, ep1, IX_PORT2, 40151);
+    pass();
+
+    begin("case 15b (socket-layer CPU 0 with one free descriptor: the same)");
+    close_releases(0, epfd, IX_PORT2, 40161);
+    pass();
+}
+
 /* Case 14: an IX CPU out of descriptors. The two CPUs are the socket
  * layer's descriptor tables (its coreid), taking turns on this thread over
  * the one simulated dataplane CPU. */
@@ -1121,6 +1246,7 @@ static const struct {
     { "10", case_errors },
     { "13", case_timeouts },
     { "14", case_descriptor_exhaustion },
+    { "15", case_close_releases },
 };
 
 /* Without arguments every case runs; otherwise only the numbered ones. */
