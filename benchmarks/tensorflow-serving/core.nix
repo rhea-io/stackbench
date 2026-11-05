@@ -2,10 +2,12 @@
 #
 # Bazel builds //tensorflow_serving/model_servers:tensorflow_model_server from
 # source with Serving's release flags, using a Nix clang 18 instead of the
-# hermetic rules_ml_toolchain one (Serving's own --config=clang_local). The
-# "link" output keeps a relink kit: copies of every input of Bazel's final link,
-# the recorded link command (tfs-relink), the compiler with the binary's ABI
-# flags (tfs-cxx) and the gRPC, abseil and protobuf headers.
+# hermetic rules_ml_toolchain one (Serving's own --config=clang_local), and Nix's
+# Python instead of the python-build-standalone interpreter rules_python would
+# download. The "link" output keeps a relink kit: copies of every input of
+# Bazel's final link, the recorded link command and environment (tfs-relink),
+# the compiler with the binary's ABI flags (tfs-cxx) and the gRPC, abseil and
+# protobuf headers.
 #
 # Every local file is referenced individually, so editing other files of the
 # benchmark never changes the Bazel derivations.
@@ -18,6 +20,10 @@ let
   llvm = pkgs.llvmPackages_18;
   stdenv = llvm.stdenv;
   buildBazelPackage = pkgs.buildBazelPackage.override { inherit stdenv; };
+
+  # Serving's .bazelrc selects HERMETIC_PYTHON_VERSION=3.10, for which
+  # TensorFlow has a requirements lock.
+  python = pkgs.python310;
 
   src = pkgs.fetchFromGitHub {
     owner = "tensorflow";
@@ -56,18 +62,62 @@ let
     "--@rules_ml_toolchain//common:enable_hermetic_cc=False"
     "--repo_env=USE_HERMETIC_CC_TOOLCHAIN=0"
     "--override_repository=org_boost=${boostRepo}"
+    "--repo_env=HERMETIC_PYTHON_VERSION=${python.pythonVersion}"
+    "--override_repository=${pythonRuntimeRepo}=${pythonRuntime}"
   ];
 
-  # python-build-standalone, which rules_python downloads as the hermetic
-  # interpreter, expects /lib64/ld-linux-x86-64.so.2. Point its executables
-  # at the Nix dynamic linker while they have to run.
-  patchHermeticPython = ''
-    for py in "$bazelOut"/external/python_*/bin/python3.*; do
-      [ -f "$py" ] && [ ! -L "$py" ] || continue
-      case "$(head -c 4 "$py" | od -An -c | tr -d ' ')" in
-        177ELF) patchelf --set-interpreter "$(cat "$NIX_CC/nix-support/dynamic-linker")" "$py" ;;
-      esac
-    done
+  # Serving's WORKSPACE calls TensorFlow's python_init_toolchains(), whose
+  # python_register_toolchains() names a python-build-standalone download per
+  # platform. The x86_64 Linux one is replaced by this repository, which
+  # defines the same toolchain targets (python_runtimes, py_cc_toolchain,
+  # py_exec_tools_toolchain) for Nix's interpreter with rules_python's own
+  # local-runtime macro, as its local_runtime_repo would generate them.
+  # "python" is the interpreter the host repository (pip_parse's and TF's
+  # python_configure's interpreter) links to; pip_parse runs it with the host
+  # repository as PYTHONHOME, so lib/ is the interpreter's.
+  pythonRuntimeRepo =
+    "python_${lib.replaceStrings [ "." ] [ "_" ] python.pythonVersion}_x86_64-unknown-linux-gnu";
+  pythonRuntime = pkgs.runCommand "tensorflow-serving-python-runtime" { } ''
+    mkdir $out
+    ln -s ${python}/bin/python${python.pythonVersion} $out/python
+    ln -s ${python}/include/python${python.pythonVersion} $out/include
+    ln -s ${python}/lib $out/lib
+    touch $out/WORKSPACE $out/REPO.bazel
+    ${python.interpreter} -I - > $out/BUILD.bazel <<'EOF'
+    import sys
+    v = sys.version_info
+    assert f"{v.major}.{v.minor}" == "${python.pythonVersion}"
+    print(f"""# Nix's Python {v.major}.{v.minor}.{v.micro} as Bazel's Python toolchain.
+    load("@rules_python//python/private:local_runtime_repo_setup.bzl", "define_local_runtime_toolchain_impl")
+
+    define_local_runtime_toolchain_impl(
+        name = "local_runtime",
+        major = "{v.major}",
+        minor = "{v.minor}",
+        micro = "{v.micro}",
+        abi_flags = "{sys.abiflags}",
+        os = "@platforms//os:linux",
+        implementation_name = "{sys.implementation.name}",
+        interpreter_path = "${python}/bin/python${python.pythonVersion}",
+        interface_library = None,
+        libraries = ["lib/libpython${python.pythonVersion}.so"],
+        defines = [],
+        abi3_interface_library = None,
+        abi3_libraries = ["lib/libpython3.so"],
+        additional_dlls = [],
+    )""")
+    EOF
+  '';
+
+  # Lists the Python repositories and fails if rules_python created a
+  # python-build-standalone one (it marks them with STANDALONE_INTERPRETER).
+  checkPythonRepos = ''
+    echo "Python repositories:"
+    ls -ld "$bazelOut"/external/*python*/
+    if find "$bazelOut/external/" -maxdepth 2 -name STANDALONE_INTERPRETER | grep .; then
+      echo "a python-build-standalone interpreter was fetched" >&2
+      exit 1
+    fi
   '';
 
   stock = buildBazelPackage {
@@ -87,8 +137,7 @@ let
     # Serving's libevent genrule runs autogen.sh, configure and make; XLA's
     # embed_gpu_specs genrule runs xxd and TFLite's configuration_schema perl.
     nativeBuildInputs = [
-      pkgs.python3
-      pkgs.patchelf
+      python
       pkgs.which
       pkgs.autoconf
       pkgs.automake
@@ -99,42 +148,24 @@ let
 
     fetchAttrs = {
       nativeBuildInputs = [
-        pkgs.python3
-        pkgs.patchelf
+        python
         pkgs.git
         pkgs.which
       ];
 
       PYTHONDONTWRITEBYTECODE = "1";
 
-      # The first pass stops when pip_parse runs the hermetic interpreter.
-      # Patch it, finish the fetch, then restore the downloaded bytes so the
-      # output holds no store references.
       buildPhase = ''
         runHook preBuild
-        fetch() {
-          BAZEL_USE_CPP_ONLY_TOOLCHAIN=1 USER=homeless-shelter bazel \
-            --batch --output_base="$bazelOut" --output_user_root="$bazelUserRoot" \
-            build --nobuild --curses=no --loading_phase_threads=1 \
-            ${lib.concatStringsSep " " bazelFlags} ${target}
-        }
-        fetch || true
-        mkdir -p "$NIX_BUILD_TOP/pristine"
-        for py in "$bazelOut"/external/python_*/bin/python3.*; do
-          [ -f "$py" ] && [ ! -L "$py" ] || continue
-          rel=''${py#"$bazelOut"/}
-          mkdir -p "$NIX_BUILD_TOP/pristine/$(dirname "$rel")"
-          cp -p "$py" "$NIX_BUILD_TOP/pristine/$rel"
-        done
-        ${patchHermeticPython}
-        fetch
-        (cd "$NIX_BUILD_TOP/pristine" && find . -type f | while read -r f; do
-          cp -p "$f" "$bazelOut/$f"
-        done)
+        BAZEL_USE_CPP_ONLY_TOOLCHAIN=1 USER=homeless-shelter bazel \
+          --batch --output_base="$bazelOut" --output_user_root="$bazelUserRoot" \
+          build --nobuild --curses=no --loading_phase_threads=1 \
+          ${lib.concatStringsSep " " bazelFlags} ${target}
+        ${checkPythonRepos}
         runHook postBuild
       '';
 
-      hash = "sha256-rdDhnfAcwp3k38i1CTx0QVb5xTpr7+bIL4HYCdYdj2g=";
+      hash = "sha256-R1fPkvU39jiKSpo3zNk5VArpqXDlEo5WI+AfBqUU3pM=";
     };
 
     # At most 24 concurrent actions and a fixed RAM budget, independent of the
@@ -168,8 +199,11 @@ let
     buildAttrs = {
       outputs = [ "out" "link" ];
       # The multiple-outputs fixup moves every include/ to outputInclude,
-      # which would otherwise be out; the headers belong to the kit.
+      # which would otherwise be out; the headers belong to the kit. It would
+      # also make out propagate outputInclude, which puts the kit and its
+      # toolchain into out's closure; nothing is propagated.
       outputInclude = "link";
+      propagatedBuildOutputs = [ ];
       # Bazel's toolchain sets the compile and link flags; the binary and the
       # kit's objects are kept exactly as Bazel wrote them.
       hardeningDisable = [ "all" ];
@@ -181,16 +215,20 @@ let
       # generated without ML_WHEEL_TYPE; Bazel regenerates it (no download)
       # with the build's --repo_env.
       preBuild = ''
-        ${patchHermeticPython}
         rm -rf "$bazelOut/external/tf_wheel_version_suffix" \
           "$bazelOut/external/@tf_wheel_version_suffix.marker"
         substituteInPlace "$bazelOut/external/rules_python/python/private/py_runtime_info.bzl" \
-          --replace-fail '"#!/usr/bin/env python3"' '"#!${pkgs.python3}/bin/python3"'
+          --replace-fail '"#!/usr/bin/env python3"' '"#!${python}/bin/python3"'
       '';
 
       # Record the final link and a gRPC-consuming compile of the binary from
       # the analysed action graph, and copy the link's inputs into the kit.
+      # nixpkgs' Bazel passes its own environment on to the actions it runs
+      # (aquery shows only what it adds), so record that environment too, as
+      # buildBazelPackage started Bazel.
       postBuild = ''
+        ${checkPythonRepos}
+        BAZEL_USE_CPP_ONLY_TOOLCHAIN=1 USER=homeless-shelter env -0 > "$NIX_BUILD_TOP/bazel-env"
         query() {
           BAZEL_USE_CPP_ONLY_TOOLCHAIN=1 USER=homeless-shelter bazel \
             --batch --output_base="$bazelOut" --output_user_root="$bazelUserRoot" \
@@ -210,14 +248,17 @@ let
           $out/bin/tensorflow_model_server
 
         python3 ${./bazel/relink-kit.py} "$execroot" \
-          "$NIX_BUILD_TOP/link.json" "$NIX_BUILD_TOP/compile.json" $link
+          "$NIX_BUILD_TOP/link.json" "$NIX_BUILD_TOP/compile.json" \
+          "$NIX_BUILD_TOP/bazel-env" $link
         cc=$(< $link/share/link-cc)
         mkdir -p $link/bin
         substitute ${./bazel/tfs-relink.sh} $link/bin/tfs-relink \
           --subst-var-by shell ${pkgs.bash}/bin/bash \
+          --subst-var-by env ${pkgs.coreutils}/bin/env \
           --subst-var-by kit $link
         substitute ${./bazel/tfs-cxx.sh} $link/bin/tfs-cxx \
           --subst-var-by shell ${pkgs.bash}/bin/bash \
+          --subst-var-by env ${pkgs.coreutils}/bin/env \
           --subst-var-by kit $link \
           --subst-var-by cxx "$(dirname "$cc")/clang++"
         chmod +x $link/bin/*
@@ -228,8 +269,11 @@ let
     meta.platforms = [ "x86_64-linux" ];
   };
 
-  # Replays the link, then relinks with a --wrap=main hook compiled by tfs-cxx
-  # against the kit's gRPC headers: the way the variant installs its engine.
+  # Replays the link in a caller environment polluted with Nix compiler and
+  # linker wrapper variables and requires the bytes Bazel wrote, checks that
+  # tfs-cxx ignores the caller's NIX_CFLAGS_COMPILE, then relinks with a
+  # --wrap=main hook compiled by tfs-cxx against the kit's gRPC headers: the
+  # way the variant installs its engine.
   relink-kit = pkgs.runCommand "tensorflow-serving-relink-kit-test" { } ''
     kit=${stock.link}
     cd "$TMPDIR"
@@ -240,11 +284,33 @@ let
       grep -F 'TensorFlow Library: ${version}' "$1"
     }
 
-    $kit/bin/tfs-relink plain
+    pollute() {
+      NIX_LDFLAGS='-L/nonexistent -rpath /nonexistent' \
+      NIX_HARDENING_ENABLE='pie fortify stackprotector' \
+      NIX_CFLAGS_COMPILE='-DPOLLUTED=1' \
+      NIX_CFLAGS_LINK='-Wl,-rpath,/nonexistent' \
+      NIX_DONT_SET_RPATH=1 \
+      NIX_CC_WRAPPER_TARGET_HOST_${stdenv.cc.suffixSalt}=1 \
+      NIX_BINTOOLS_WRAPPER_TARGET_HOST_${stdenv.cc.suffixSalt}=1 \
+      "$@"
+    }
+
+    pollute $kit/bin/tfs-relink plain
+    cmp plain ${stock}/bin/tensorflow_model_server
+    echo "the replay is byte-identical to the Bazel-built binary"
     ./plain --version > plain.log 2>&1
     cat plain.log
     check_version plain.log
     rm plain
+
+    printf '#ifdef POLLUTED\n#error the caller environment reached the compiler\n#endif\n' > polluted.cc
+    # The control: the same environment does reach the bare compiler wrapper.
+    if pollute ${stdenv.cc}/bin/clang++ -fsyntax-only polluted.cc 2> control.log; then
+      echo "the polluted environment does not reach ${stdenv.cc}" >&2
+      exit 1
+    fi
+    grep -F 'the caller environment reached the compiler' control.log
+    pollute $kit/bin/tfs-cxx -fsyntax-only polluted.cc
 
     $kit/bin/tfs-cxx -O2 -c ${./bazel/relink-test/hook.cc} -o hook.o
     $kit/bin/tfs-relink hooked -Wl,--wrap=main hook.o
@@ -256,8 +322,25 @@ let
 
     cp plain.log hooked.log $out/
   '';
+
+  # The binary's closure holds neither the relink kit nor the compiler
+  # toolchain it references.
+  stock-closure = pkgs.runCommand "tensorflow-serving-stock-closure-test" {
+    exportReferencesGraph = [ "graph" stock.out ];
+  } ''
+    grep '^/nix/store/' graph | sort -u > closure
+    cat closure
+    for path in ${stock.link} ${stdenv.cc} ${stdenv.cc.cc} ${stdenv.cc.bintools} \
+        ${stdenv.cc.bintools.bintools} ${lib.getDev stdenv.cc.libc}; do
+      if grep -qxF "$path" closure; then
+        echo "$path is in the closure of ${stock.out}" >&2
+        exit 1
+      fi
+    done
+    cp closure $out
+  '';
 in
 {
   inherit stock;
-  tests = { inherit relink-kit; };
+  tests = { inherit relink-kit stock-closure; };
 }

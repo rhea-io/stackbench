@@ -5,6 +5,11 @@
 # kit and writes OUTPUT. PRE arguments go right before the recorded inputs,
 # POST arguments after them (at the end of the command). Relative paths in PRE
 # and POST are taken from the caller's directory.
+#
+# The link runs in the environment Bazel's link action had (share/link-env),
+# not the caller's: the Nix compiler and linker wrappers read NIX_LDFLAGS,
+# NIX_HARDENING_ENABLE and similar variables. Only the temporary directory is
+# taken from the caller.
 set -euo pipefail
 
 kit=@kit@
@@ -47,7 +52,11 @@ done
 
 mapfile -d '' head < "$kit/share/link-head"
 mapfile -d '' tail < "$kit/share/link-tail"
+mapfile -d '' env < "$kit/share/link-env"
 cc=$(< "$kit/share/link-cc")
+for var in TMPDIR TMP TEMP TEMPDIR; do
+  if [ -n "${!var:-}" ]; then env+=("$var=${!var}"); fi
+done
 
 cd "$kit/root"
-"$cc" "${head[@]}" -o "$output" "${pre[@]}" "${tail[@]}" "${post[@]}"
+exec @env@ -i "${env[@]}" "$cc" "${head[@]}" -o "$output" "${pre[@]}" "${tail[@]}" "${post[@]}"

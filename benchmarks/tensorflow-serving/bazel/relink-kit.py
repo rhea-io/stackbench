@@ -1,11 +1,12 @@
 """Assemble the TensorFlow Serving relink kit from Bazel's action graph.
 
-Usage: relink-kit.py EXECROOT LINK_AQUERY COMPILE_AQUERY KIT
+Usage: relink-kit.py EXECROOT LINK_AQUERY COMPILE_AQUERY BAZEL_ENV KIT
 
 LINK_AQUERY is `bazel aquery --output=jsonproto --include_param_files` of the
 binary's CppLink action, COMPILE_AQUERY the same for the C++ compile actions
 of a source that includes gRPC, abseil and protobuf headers (Bazel compiles it
-once PIC and once not; both must agree on the ABI flags). KIT receives:
+once PIC and once not; both must agree on the ABI flags). BAZEL_ENV is the
+NUL-separated environment Bazel ran with. KIT receives:
 
   root/<exec path>   copies of every input the link command reads (objects,
                      archives, linker scripts, the linkstamp object); the
@@ -15,11 +16,14 @@ once PIC and once not; both must agree on the ABI flags). KIT receives:
                      without "-o OUTPUT"
   share/link-tail    NUL-separated link arguments from the first recorded input
   share/link-cc      the linker driver Bazel ran
+  share/link-env     NUL-separated NAME=VALUE environment of the link action
+  share/compile-env  the same for the compile actions
   cxxflags           one compiler flag per line
   include/           gRPC, abseil and protobuf headers
 """
 import json
 import os
+import re
 import shutil
 import sys
 
@@ -65,6 +69,11 @@ class Graph:
                 argv.append(arg)
         return argv
 
+    def env(self, action, inherited):
+        env = dict(inherited)
+        env.update((v["key"], v["value"]) for v in action.get("environmentVariables", []))
+        return env
+
     def single(self, mnemonic):
         found = [a for a in self.actions if a["mnemonic"] == mnemonic]
         if len(found) != 1:
@@ -76,6 +85,33 @@ def write_args(path, args):
     with open(path, "wb") as f:
         for arg in args:
             f.write(arg.encode() + b"\0")
+
+
+# nixpkgs' Bazel (enableNixHacks) does not clear the environment of the
+# processes it spawns: an action runs with Bazel's own environment, overlaid by
+# the variables aquery records for it. Of the inherited variables, these are
+# the ones the Nix compiler and linker wrappers (NIX_*), clang and ld read. The
+# rest (the derivation's attributes and phases, CC/AR names for build systems,
+# Python and Perl paths) reach no tool of the link or compile; the temporary
+# directory is the caller's.
+TOOLCHAIN_ENV = re.compile(
+    r"NIX_\w*|PATH|SOURCE_DATE_EPOCH|ZERO_AR_DATE|LANG|LC_\w+"
+    r"|CPATH|C_INCLUDE_PATH|CPLUS_INCLUDE_PATH|OBJC_INCLUDE_PATH"
+    r"|LIBRARY_PATH|COMPILER_PATH|GCC_EXEC_PREFIX|LD_LIBRARY_PATH|LD_RUN_PATH"
+)
+
+
+def read_env(path):
+    with open(path, "rb") as f:
+        entries = [e.decode() for e in f.read().split(b"\0") if e]
+    env = dict(e.split("=", 1) for e in entries if "=" in e)
+    return {k: v for k, v in env.items() if TOOLCHAIN_ENV.fullmatch(k)}
+
+
+def write_env(path, env):
+    write_args(path, [f"{k}={v}" for k, v in sorted(env.items())])
+    for key in sorted(env):
+        print(f"relink-kit: {os.path.basename(path)}: {key}={env[key][:160]}")
 
 
 def referenced(inputs, argv):
@@ -105,7 +141,7 @@ def copy_inputs(execroot, inputs, root):
             shutil.copy(src, dst)
 
 
-def link_kit(execroot, graph, kit):
+def link_kit(execroot, graph, inherited, kit):
     action = graph.single("CppLink")
     argv = graph.argv(action)
     inputs = graph.inputs(action)
@@ -132,6 +168,7 @@ def link_kit(execroot, graph, kit):
     write_args(os.path.join(share, "link-tail"), args[first:])
     with open(os.path.join(share, "link-cc"), "w") as f:
         f.write(cc + "\n")
+    write_env(os.path.join(share, "link-env"), graph.env(action, inherited))
     return cc
 
 
@@ -153,20 +190,24 @@ def abi_flags(argv):
     return [f for f in flags if not f.startswith(REDACTED)]
 
 
-def compile_flags(graph, kit):
+def compile_flags(graph, inherited, kit):
     actions = [a for a in graph.actions if a["mnemonic"] == "CppCompile"]
     if not actions:
         raise SystemExit("relink-kit: no CppCompile action in the compile aquery")
     argvs = [graph.argv(a) for a in actions]
+    envs = [graph.env(a, inherited) for a in actions]
     flags = abi_flags(argvs[0])
-    for argv in argvs[1:]:
+    for argv, env in zip(argvs[1:], envs[1:]):
         if abi_flags(argv) != flags or argv[0] != argvs[0][0]:
             raise SystemExit("relink-kit: the compile actions disagree on compiler or ABI flags")
+        if env != envs[0]:
+            raise SystemExit("relink-kit: the compile actions disagree on their environment")
     if "-D_GLIBCXX_USE_CXX11_ABI=0" not in flags:
         raise SystemExit("relink-kit: the compile action lacks -D_GLIBCXX_USE_CXX11_ABI=0")
     with open(os.path.join(kit, "cxxflags"), "w") as f:
         for flag in flags:
             f.write(flag + "\n")
+    write_env(os.path.join(kit, "share", "compile-env"), envs[0])
     return argvs[0][0]
 
 
@@ -191,9 +232,10 @@ def copy_headers(execroot, kit):
                     shutil.copy(os.path.join(dirpath, name), target)
 
 
-def main(execroot, link_aquery, compile_aquery, kit):
-    link_cc = link_kit(execroot, Graph(link_aquery), kit)
-    compile_cc = compile_flags(Graph(compile_aquery), kit)
+def main(execroot, link_aquery, compile_aquery, bazel_env, kit):
+    inherited = read_env(bazel_env)
+    link_cc = link_kit(execroot, Graph(link_aquery), inherited, kit)
+    compile_cc = compile_flags(Graph(compile_aquery), inherited, kit)
     if os.path.realpath(link_cc) != os.path.realpath(compile_cc):
         raise SystemExit(f"relink-kit: link driver {link_cc} differs from compiler {compile_cc}")
     copy_headers(execroot, kit)
