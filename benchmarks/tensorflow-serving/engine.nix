@@ -162,6 +162,36 @@ let
         done < build/ldflags
         for dir in "''${!runpaths[@]}"; do args+=("-Wl,-rpath,$dir"); done
         mkdir -p "$out/share/tfs-owner"
+      '' + lib.optionalString (backend == "fstack") ''
+        # F-Stack's ff_arc4rand calls OpenSSL's RAND_bytes(unsigned char *,
+        # int), which TF Serving's static BoringSSL also defines, as
+        # RAND_bytes(uint8_t *, size_t). The link would bind F-Stack to
+        # BoringSSL's silently (and --as-needed drop libcrypto.so). Instead,
+        # the archive's reference is renamed to tfs_fstack_RAND_bytes, a shim
+        # with OpenSSL's prototype that calls BoringSSL's (fstack_rand.c): it
+        # keeps the binary on one CSPRNG, already initialized by gRPC, and
+        # without libcrypto.so.
+        archive=${picFstack}/lib/libfstack.a
+        objcopy -D --redefine-sym RAND_bytes=tfs_fstack_RAND_bytes "$archive" "$out/lib/libfstack-tfs.a"
+        nm -A -u "$out/lib/libfstack-tfs.a" > fstack-undefined
+        if grep -E ' RAND_bytes$' fstack-undefined; then
+          echo "ldflags: an F-Stack object still references RAND_bytes" >&2; exit 1
+        fi
+        grep -E ':ff_host_interface\.o: +U tfs_fstack_RAND_bytes$' fstack-undefined
+        install -Dm644 build/CMakeFiles/tfs_fstack_rand.dir/fstack_rand.c.o "$out/lib/tfs-fstack-rand.o"
+        nm "$out/lib/tfs-fstack-rand.o" | grep -E ' T tfs_fstack_RAND_bytes$'
+        replaced=0
+        for i in "''${!args[@]}"; do
+          if [[ ''${args[i]} == *,"$archive",* ]]; then
+            args[i]=''${args[i]/"$archive"/"$out/lib/libfstack-tfs.a"}
+            replaced=$((replaced + 1))
+          fi
+        done
+        ((replaced == 1)) || { echo "ldflags: $archive is not linked exactly once as a whole archive" >&2; exit 1; }
+        if grep -qF "$archive" <<< "''${args[*]}"; then
+          echo "ldflags: $archive is still linked" >&2; exit 1
+        fi
+        args+=("$out/lib/tfs-fstack-rand.o")
       '' + lib.optionalString (backend == "ix") ''
         # IX links non-PIE with its own script (-no-pie -T ix.ld), whose image
         # starts at 0x70000000. TF Serving's image (about 570 MB) would then

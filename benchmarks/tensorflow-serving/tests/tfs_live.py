@@ -11,6 +11,7 @@ import collections
 import json
 import math
 import re
+import time
 
 from mlx5_backends import PCI, configure, roles
 
@@ -45,6 +46,9 @@ LOAD_SEEDS = {"one": 1, "ten": 2}
 # perf from <delay> seconds into it for <seconds>.
 FLAME = dict(event="cpu-clock", frequency=499, call_graph="dwarf", seconds=20, delay=10, load_seconds=45,
              connections=8, concurrency=32, candidates=1, pool=1000, seed=7)
+
+# The engine rewrites its statistics file (by rename) every 500 ms.
+STATS_REWRITES, STATS_WAIT_SECONDS = 2, 10
 
 TOLERANCE = 1e-4
 MIN_ACCEPTED = 18
@@ -231,11 +235,11 @@ def stats_totals(stats):
 
 
 def check_stats(stats, backend, owners, client_vf):
-    """The engine statistics after the loads: the backend, every one of the
-    case's owners having accepted a connection, at least MIN_ACCEPTED
-    connections and MIN_BYTES each way, and the client VF's counters at least
-    the owners' totals (it sent what they received, received what they
-    sent)."""
+    """The engine statistics after the case's last client request: the
+    backend, every one of the case's owners having accepted a connection, at
+    least MIN_ACCEPTED connections and MIN_BYTES each way, and the client
+    VF's counters, read after the statistics, at least the owners' totals (it
+    sent what they received, received what they sent)."""
     if not isinstance(stats, dict):
         return ["no engine statistics"]
     problems = []
@@ -282,6 +286,40 @@ def counter_delta(before, after):
     if any(value < 0 for value in delta.values()):
         raise ValueError(f"client VF counters went back: {before} -> {after}")
     return delta
+
+
+def client_window(before, after, **narrower):
+    """case.json's client_vf counters: the deltas from <before> (before the
+    first client request) to <after> (after the last one), and under
+    "windows" the deltas from <before> to each <narrower> snapshot."""
+    record = dict(counter_delta(before, after), before=before, after=after)
+    record["windows"] = {name: dict(counter_delta(before, snapshot), after=snapshot)
+                         for name, snapshot in narrower.items()}
+    return record
+
+
+class StatsTimeout(Exception):
+    """The statistics file was not rewritten in time."""
+
+
+def await_rewrites(identity, rewrites=STATS_REWRITES, seconds=STATS_WAIT_SECONDS, poll=0.05, sleep=time.sleep,
+                   clock=time.monotonic):
+    """Waits until <identity>() (the statistics file's identity, None while
+    absent) has changed <rewrites> times; returns the seconds waited. Called
+    after the last client request: the first rewrite may come from a write
+    that read the counters before that request ended, the second one was
+    started after the first one's rename, so after the call. Raises
+    StatsTimeout after <seconds>."""
+    started, last, seen = clock(), identity(), 0
+    while seen < rewrites:
+        if clock() - started > seconds:
+            raise StatsTimeout(f"the statistics file was rewritten {seen} times in {seconds} s, not {rewrites}")
+        sleep(poll)
+        current = identity()
+        if current is not None and current != last:
+            seen += 1
+            last = current
+    return round(clock() - started, 3)
 
 
 def refusal_problems(exit_status, served):

@@ -24,6 +24,14 @@ if(TFS_SANITIZE)
   target_link_options(tfs_owner INTERFACE -fsanitize=${TFS_SANITIZE})
 endif()
 
+# F-Stack's renamed RAND_bytes reference (fstack_rand.c), a plain object the
+# final link always includes; the link probe leaves it out.
+if(TFS_BACKEND STREQUAL "fstack")
+  add_library(tfs_fstack_rand OBJECT fstack_rand.c)
+  set_target_properties(tfs_fstack_rand PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS ON)
+  target_compile_options(tfs_fstack_rand PRIVATE -O2 -g -Wall -Wextra -Werror)
+endif()
+
 # A consumer linked against tfs_owner alone; its link line, minus the
 # compiler, output, objects and libtfs_owner.a, is what a final link appends.
 add_executable(tfs_owner_link_probe link_probe.c)

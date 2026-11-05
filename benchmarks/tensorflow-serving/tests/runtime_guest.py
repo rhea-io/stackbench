@@ -14,19 +14,24 @@ Serving's:
   requests, the "one" and "ten" loads and, with a flamegraph, a closed-loop
   load sampled by perf, all from the second VF's namespace on Knot's peer
   CPUs. The client VF's kernel netdev counters are read before the first
-  client request and after the last validation load; the engine statistics
-  after the loads.
+  client request and after the last one (the flamegraph load's, if any),
+  once the engine has rewritten its statistics, which are then copied:
+  both cover every client request.
 - refusal case: the server started with two owners on a single-owner
   backend must exit non-zero by itself, and never answer a Predict.
 
 Everything the host keeps is written under <guest directory>/output/case:
-case.json, predict/, load/, stats.json and flamegraph/. perf.data and the
-perf script stay in <guest directory>/perf, which the VM takes with it.
+case.json, predict/ (completed Predict exchanges only), load/, stats.json
+and flamegraph/ for a serving case, case.json and refusal.log (the Predict
+attempts) for a refusal case. Every Predict attempt stays in
+<guest directory>/output/attempts, perf.data and the perf script in
+<guest directory>/perf, which the VM takes with it.
 """
 import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import time
 import traceback
@@ -64,6 +69,15 @@ def tail(path, size=2000):
         return f"<{error}>"
 
 
+def file_identity(path):
+    """A file's identity: (inode, modification time), None while absent."""
+    try:
+        status = Path(path).stat()
+    except FileNotFoundError:
+        return None
+    return status.st_ino, status.st_mtime_ns
+
+
 def exe_name(pid):
     try:
         return Path(os.readlink(f"/proc/{pid}/exe")).name
@@ -84,8 +98,8 @@ class TfsGuest(mlx5_guest.Guest):
         self.variant = self.case["variant"]
         self.tools = Path(manifest["tools"])
         self.case_dir = self.out / "case"
-        (self.case_dir / "predict").mkdir(parents=True)
-        (self.case_dir / "load").mkdir()
+        self.case_dir.mkdir()
+        self.attempts = 0
         self.perf_dir = HERE / "perf"
         self.sysctls = {}
         self.record = dict(name=self.case["name"], variant=self.variant, owners=self.case["owners"],
@@ -110,15 +124,33 @@ class TfsGuest(mlx5_guest.Guest):
         tx, rx = (int(line) for line in text.split())
         return dict(tx_bytes=tx, rx_bytes=rx)
 
-    def predict(self, request_path, response_path, seconds=ATTEMPT_SECONDS):
-        """One grpcurl Predict from the client namespace; True if served."""
+    def predict(self, name, request, seconds=ATTEMPT_SECONDS):
+        """One grpcurl Predict of <request> from the client namespace.
+
+        Returns (served, grpcurl exit status, response, grpcurl's log). The
+        attempt is written to <out>/attempts/<n>-<name>.{request,response}.json;
+        only a completed exchange (status 0 and a response) is copied to
+        predict/<name>.request.json and <name>.response.json."""
         build = self.m["build"]
         argv = self.peer_argv([self.tool("tfs-test-grpcurl"), "-plaintext", "-protoset", build["protoset"],
                                "-connect-timeout", "3", "-max-time", str(seconds - 3), "-d", "@",
                                f"{tfs_live.TARGET}:{tfs_live.PORT}", tfs_live.METHOD])
-        with open(request_path, "rb") as source, open(response_path, "wb") as destination:
-            code, _ = self.cmd.run(argv, "grpcurl", seconds + 5, check=False, stdin=source, stdout=destination)
-        return code == 0
+        attempts = self.out / "attempts"
+        attempts.mkdir(exist_ok=True)
+        self.attempts += 1
+        request_path = attempts / f"{self.attempts:04d}-{name}.request.json"
+        response_path = attempts / f"{self.attempts:04d}-{name}.response.json"
+        request_path.write_text(json.dumps(request, indent=1) + "\n")
+        with request_path.open("rb") as source, response_path.open("wb") as destination:
+            proc, log = self.cmd.start(argv, "grpcurl", stdin=source, stdout=destination)
+        code = self.cmd.wait(proc, seconds + 5)
+        response = response_path.read_text(errors="replace")
+        served = code == 0 and bool(response.strip())
+        if served:
+            (self.case_dir / "predict").mkdir(exist_ok=True)
+            shutil.copyfile(request_path, self.case_dir / "predict" / f"{name}.request.json")
+            shutil.copyfile(response_path, self.case_dir / "predict" / f"{name}.response.json")
+        return served, code, response, tail(log, 1000)
 
     def stop(self, proc, sig=signal.SIGTERM):
         """Stops the server's session; returns its exit status (None if it
@@ -215,17 +247,29 @@ class TfsGuest(mlx5_guest.Guest):
 
     def refuse(self, config, env):
         """A single-owner backend with two owners: the server exits non-zero
-        by itself within REFUSAL_SECONDS and never answers a Predict."""
-        request = self.case_dir / "predict" / "readiness.request.json"
-        request.write_text(json.dumps(self.readiness_request()) + "\n")
+        by itself within REFUSAL_SECONDS and never answers a Predict. Every
+        Predict attempt is logged to refusal.log; predict/ holds only an
+        exchange the server completed (which fails the case)."""
         proc, log = self.cmd.start(config["argv"], "server", env={**env, **config["env"]})
         started = time.monotonic()
         served = False
         attempts = 0
-        while proc.poll() is None and time.monotonic() < started + REFUSAL_SECONDS:
-            attempts += 1
-            served |= self.predict(request, self.case_dir / "predict" / "readiness.response.json", 6)
-            time.sleep(1)
+        with (self.case_dir / "refusal.log").open("w") as attempt_log:
+            attempt_log.write("readiness Predict request: " + json.dumps(self.readiness_request()) + "\n")
+            while proc.poll() is None and time.monotonic() < started + REFUSAL_SECONDS:
+                attempts += 1
+                at = time.monotonic() - started
+                ok, code, response, grpcurl_log = self.predict("readiness", self.readiness_request(), 6)
+                served |= ok
+                attempt_log.write(f"attempt {attempts} at {at:.3f} s: grpcurl exit status {code}, "
+                                  f"{'served' if ok else 'not served'}\n")
+                for label, text in (("response", response), ("grpcurl", grpcurl_log)):
+                    if text.strip():
+                        attempt_log.write(f"  {label}: " + text.strip().replace("\n", "\n    ") + "\n")
+                attempt_log.flush()
+                time.sleep(1)
+            attempt_log.write(f"server running: {proc.poll() is None}, exit status {proc.poll()}, "
+                              f"after {time.monotonic() - started:.3f} s\n")
         if proc.poll() is None:
             # still running: not refused
             self.stop(proc, signal.SIGKILL)
@@ -251,13 +295,12 @@ class TfsGuest(mlx5_guest.Guest):
         r = self.record
         problems = r["problems"]
         validation = json.loads(Path(self.m["build"]["validation"]).read_text())["requests"]
+        (self.case_dir / "load").mkdir()
         before = self.client_counters()
         proc, log = self.cmd.start(config["argv"], "server", env={**env, **config["env"]})
         r["server_log"] = str(log)
         try:
             # readiness: a grpcurl Predict
-            request = self.case_dir / "predict" / "readiness.request.json"
-            request.write_text(json.dumps(self.readiness_request()) + "\n")
             started = time.monotonic()
             attempts = 0
             while True:
@@ -266,7 +309,7 @@ class TfsGuest(mlx5_guest.Guest):
                 require(time.monotonic() < started + READY_SECONDS,
                         f"no Predict answered within {READY_SECONDS} s: " + tail(log))
                 attempts += 1
-                if self.predict(request, self.case_dir / "predict" / "readiness.response.json"):
+                if self.predict("readiness", self.readiness_request())[0]:
                     break
                 time.sleep(1)
             r["ready"] = dict(seconds=round(time.monotonic() - started, 3), attempts=attempts)
@@ -276,16 +319,14 @@ class TfsGuest(mlx5_guest.Guest):
             # validation requests
             r["predict"] = []
             for index, item in enumerate(validation):
-                request = self.case_dir / "predict" / f"{index}.request.json"
-                response = self.case_dir / "predict" / f"{index}.response.json"
-                request.write_text(json.dumps(item["request"], indent=1) + "\n")
-                served_ok = self.predict(request, response, 60)
+                served_ok, code, response, grpcurl_log = self.predict(str(index), item["request"], 60)
                 entry = dict(index=index, name=item["name"], pairs=len(item["expected"]), served=served_ok)
                 if served_ok:
-                    _, worst, found = tfs_live.check_ratings(item["expected"], response.read_text())
+                    _, worst, found = tfs_live.check_ratings(item["expected"], response)
                     entry["max_difference"] = worst
                 else:
-                    found = [f"Predict {index} ({item['name']}) failed: " + tail(response, 500)]
+                    found = [f"Predict {index} ({item['name']}) failed with status {code}: "
+                             + (response[-500:] or grpcurl_log[-500:])]
                 entry["problems"] = found
                 problems += found
                 r["predict"].append(entry)
@@ -296,22 +337,36 @@ class TfsGuest(mlx5_guest.Guest):
                 summary = self.load(name, load, LOAD_SECONDS)
                 r["load_results"][name] = summary
                 problems += [f"load {name}: {p}" for p in tfs_live.check_load(summary, load["requests"])]
-            # the stats writer runs every 500 ms
-            time.sleep(1.5)
-            after = self.client_counters()
-            r["client_vf"].update(tfs_live.counter_delta(before, after), before=before, after=after)
+            # a narrower window: the validation requests and loads only
+            after_loads = self.client_counters()
             require(proc.poll() is None, f"the server exited with status {proc.returncode} during the loads")
-            if self.variant == tfs_live.STOCK:
-                problems += tfs_live.check_client_vf(r["client_vf"])
-            else:
+            if self.case["flamegraph"]:
+                try:
+                    self.flamegraph(proc, pid, daemon)
+                except Failure as error:
+                    problems.append(f"flamegraph: {error}")
+            # The last client request has ended. The engine's statistics are
+            # taken once it has rewritten them since, then the client VF's
+            # counters, which only grow: both cover every client request, and
+            # the counters at least the statistics.
+            require(proc.poll() is None, f"the server exited with status {proc.returncode}")
+            stats = None
+            if self.variant != tfs_live.STOCK:
                 stats_file = self.out / "stats.json"
+                try:
+                    r["stats_wait_seconds"] = tfs_live.await_rewrites(lambda: file_identity(stats_file))
+                except tfs_live.StatsTimeout as error:
+                    problems.append(str(error))
                 stats = json.loads(stats_file.read_text()) if stats_file.is_file() else None
                 if stats is not None:
                     save(self.case_dir / "stats.json", stats)
                     r["stats_totals"] = tfs_live.stats_totals(stats)
+            after = self.client_counters()
+            r["client_vf"].update(tfs_live.client_window(before, after, validation_loads=after_loads))
+            if self.variant == tfs_live.STOCK:
+                problems += tfs_live.check_client_vf(r["client_vf"])
+            else:
                 problems += tfs_live.check_stats(stats, self.variant, self.case["owners"], r["client_vf"])
-            if self.case["flamegraph"]:
-                self.flamegraph(proc, pid, daemon)
             require(proc.poll() is None, f"the server exited with status {proc.returncode}")
         except Failure as error:
             problems.append(str(error))
@@ -352,8 +407,6 @@ class TfsGuest(mlx5_guest.Guest):
         closed-loop one-candidate load, then perf script, collapse and
         flamegraph in the guest, where the binaries are."""
         f = tfs_live.FLAME
-        r = self.record
-        problems = r["problems"]
         directory = self.case_dir / "flamegraph"
         directory.mkdir()
         self.perf_dir.mkdir()
@@ -365,6 +418,19 @@ class TfsGuest(mlx5_guest.Guest):
         load = dict(requests=f["pool"], candidates=f["candidates"], connections=f["connections"],
                     concurrency=f["concurrency"])
         proc, output, log = self.load("flame", load, None, duration=f["load_seconds"], seed=f["seed"], wait=False)
+        try:
+            self.sample(proc, output, log, targets, directory)
+        finally:
+            # no client request outlives the flamegraph, even a failed one
+            if proc.poll() is None:
+                self.stop(proc, signal.SIGKILL)
+
+    def sample(self, proc, output, log, targets, directory):
+        """perf record during the running flamegraph load <proc>, then the
+        post-processing."""
+        f = tfs_live.FLAME
+        r = self.record
+        problems = r["problems"]
         time.sleep(f["delay"])
         require(proc.poll() is None, f"the flamegraph load exited early: {tail(log)}")
         data = self.perf_dir / "perf.data"

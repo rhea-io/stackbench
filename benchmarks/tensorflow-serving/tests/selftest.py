@@ -5,15 +5,20 @@
 
 The plan, the per-variant server configuration and CPU budget (Knot's
 mlx5_backends), the profile derivation and admission, the rating, load,
-statistics, counter and refusal verdicts, the --out writer, and the
-flamegraph post-processing of a canned perf script with the staged inferno.
+statistics, counter and refusal verdicts, the statistics and counter window,
+the guest's Predict and refusal artifacts (with a fake grpcurl and server),
+the --out writer, and the flamegraph post-processing of a canned perf script
+with the staged inferno.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import zipfile
 
@@ -21,9 +26,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.append(str(HERE.parents[1] / "knot/tests"))
 sys.path.insert(0, str(HERE))
 
+import runtime_guest  # noqa: E402
 import runtime_matrix  # noqa: E402
 import tfs_live  # noqa: E402
-from mlx5_common import Failure  # noqa: E402
+from mlx5_common import Commands, Failure  # noqa: E402
 
 ARGS = None
 
@@ -255,6 +261,58 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(tfs_live.check_client_vf(dict(tx_bytes=440000, rx_bytes=500000)), [])
         self.assertTrue(tfs_live.check_client_vf(dict(tx_bytes=439999, rx_bytes=500000)))
 
+    def test_client_window(self):
+        before, loads, after = (dict(tx_bytes=t, rx_bytes=r) for t, r in ((10, 20), (110, 220), (1010, 2020)))
+        window = tfs_live.client_window(before, after, validation_loads=loads)
+        self.assertEqual((window["tx_bytes"], window["rx_bytes"]), (1000, 2000))
+        self.assertEqual((window["before"], window["after"]), (before, after))
+        self.assertEqual(window["windows"], dict(validation_loads=dict(tx_bytes=100, rx_bytes=200, after=loads)))
+        # the whole window holds the statistics the narrower one would not
+        stats = dict(backend="linux", owners=[dict(accepted=20, connected=0, received_bytes=900, sent_bytes=1900)])
+        self.assertTrue(tfs_live.check_stats(dict(stats), "linux", 1, window["windows"]["validation_loads"]))
+        self.assertFalse([p for p in tfs_live.check_stats(stats, "linux", 1, window) if "client VF" in p])
+        with self.assertRaises(ValueError):
+            tfs_live.client_window(after, before)
+
+    def test_await_rewrites(self):
+        now = [0.0]
+
+        def clock():
+            return now[0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        # absent, the first write, the same file, then the second rewrite
+        values = iter([None, None, (1, 5), (1, 5), (1, 5), (2, 6), (2, 6), (3, 7)])
+        self.assertEqual(tfs_live.await_rewrites(lambda: next(values), poll=0.5, sleep=sleep, clock=clock), 2.5)
+        # no rewrite: a timeout, not a stale file
+        now[0] = 0.0
+        with self.assertRaises(tfs_live.StatsTimeout):
+            tfs_live.await_rewrites(lambda: (1, 5), seconds=2, poll=0.5, sleep=sleep, clock=clock)
+        # the guest's file identity on a file rewritten by rename every 50 ms
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "stats.json"
+            stop = threading.Event()
+
+            def writer():
+                count = 0
+                while not stop.is_set():
+                    count += 1
+                    (Path(tmp) / "next").write_text(json.dumps(dict(count=count)))
+                    os.rename(Path(tmp) / "next", path)
+                    time.sleep(0.05)
+
+            thread = threading.Thread(target=writer)
+            thread.start()
+            try:
+                seconds = tfs_live.await_rewrites(lambda: runtime_guest.file_identity(path), seconds=5)
+            finally:
+                stop.set()
+                thread.join()
+            self.assertLess(seconds, 5)
+            self.assertIsNone(runtime_guest.file_identity(Path(tmp) / "absent"))
+
     def test_refusal(self):
         self.assertEqual(tfs_live.refusal_problems(1, False), [])
         self.assertEqual(tfs_live.refusal_problems(-6, False), [])
@@ -344,6 +402,99 @@ class Flamegraph(unittest.TestCase):
                 tfs_live.parse_folded("no count here\n")
 
 
+FAKE_GRPCURL = """#!/bin/sh
+# fake grpcurl: serves (prints a response, exits 0) while $1 exists
+cat > /dev/null
+if [ -e "$1" ]; then
+  echo '{"outputs": {"rating": {"dtype": "DT_FLOAT", "floatVal": [3.5]}}}'
+  exit 0
+fi
+echo "Failed to dial target host: connection refused" >&2
+exit 2
+"""
+
+
+class GuestArtifacts(unittest.TestCase):
+    """runtime_guest.TfsGuest's Predict and refusal code over real
+    processes: a fake grpcurl and a fake server, no VM."""
+
+    def guest(self, tmp, serving):
+        tmp = Path(tmp)
+        (tmp / "output").mkdir()
+        grpcurl = tmp / "grpcurl"
+        grpcurl.write_text(FAKE_GRPCURL)
+        grpcurl.chmod(0o755)
+
+        class Fake:
+            predict = runtime_guest.TfsGuest.predict
+            refuse = runtime_guest.TfsGuest.refuse
+            stop = runtime_guest.TfsGuest.stop
+            readiness_request = staticmethod(runtime_guest.TfsGuest.readiness_request)
+
+            def peer_argv(self, argv):
+                # grpcurl's argv, with the "serving" marker as its argument
+                return [str(grpcurl), str(serving)]
+
+            def tool(self, name):
+                return name
+
+        g = Fake()
+        g.m = dict(build=dict(protoset="/protoset"))
+        g.out = tmp / "output"
+        g.case_dir = g.out / "case"
+        g.case_dir.mkdir()
+        g.attempts = 0
+        g.cmd = Commands(g.out, time.monotonic() + 300)
+        g.record = dict(name="fstack-2", owners=2, problems=[])
+        g.result = {}
+        return g
+
+    def test_predict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            serving = Path(tmp) / "serving"
+            g = self.guest(tmp, serving)
+            served, code, response, _ = g.predict("readiness", g.readiness_request(), 6)
+            self.assertEqual((served, code, response), (False, 2, ""))
+            self.assertFalse((g.case_dir / "predict").exists())
+            serving.write_text("")
+            served, code, response, _ = g.predict("0", dict(model_spec=dict(name="ranking")), 6)
+            self.assertEqual((served, code), (True, 0))
+            self.assertEqual(sorted(p.name for p in (g.case_dir / "predict").iterdir()),
+                             ["0.request.json", "0.response.json"])
+            self.assertEqual(json.loads((g.case_dir / "predict/0.request.json").read_text()),
+                             dict(model_spec=dict(name="ranking")))
+            self.assertEqual(tfs_live.ratings((g.case_dir / "predict/0.response.json").read_text()), [3.5])
+            # every attempt is kept outside case/
+            self.assertEqual(len(list((g.out / "attempts").glob("*.request.json"))), 2)
+
+    def test_refusal_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            g = self.guest(tmp, Path(tmp) / "never")
+            # a server that refuses its second owner after 2.5 s
+            g.refuse(dict(argv=["sh", "-c", "sleep 2.5; echo refused >&2; exit 3"], env={}), dict(os.environ))
+            r = g.record
+            self.assertEqual((r["refused"], r["served"], r["exit_status"], r["problems"]), (True, False, 3, []))
+            self.assertTrue(r["passed"])
+            self.assertGreaterEqual(r["predict_attempts"], 1)
+            # no predict/ at all: nothing was served
+            self.assertEqual(sorted(p.name for p in g.case_dir.iterdir()), ["refusal.log"])
+            log = (g.case_dir / "refusal.log").read_text()
+            self.assertIn("readiness Predict request: ", log)
+            self.assertIn("attempt 1 at ", log)
+            self.assertIn("grpcurl exit status 2, not served", log)
+            self.assertIn("connection refused", log)
+            self.assertIn("exit status 3", log)
+        with tempfile.TemporaryDirectory() as tmp:
+            serving = Path(tmp) / "serving"
+            serving.write_text("")
+            g = self.guest(tmp, serving)
+            g.refuse(dict(argv=["sh", "-c", "sleep 2.5; exit 3"], env={}), dict(os.environ))
+            # a served Predict fails the refusal and is kept as an exchange
+            self.assertFalse(g.record["passed"])
+            self.assertTrue(g.record["served"])
+            self.assertTrue((g.case_dir / "predict/readiness.response.json").read_text().strip())
+
+
 class Results(unittest.TestCase):
     def test_write_results(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -361,6 +512,7 @@ class Results(unittest.TestCase):
                                                              loads=tfs_live.LOADS)))
             refused = run / "fstack-2/guest/case"
             refused.mkdir(parents=True)
+            (refused / "refusal.log").write_text("attempt 1 at 0.100 s: grpcurl exit status 2, not served\n")
             (refused / "case.json").write_text(json.dumps(dict(passed=True, refused=True, served=False,
                                                                exit_status=1, owners=2)))
             ok = dict(passed=True, cleanup=dict(passed=True))
@@ -388,6 +540,8 @@ class Results(unittest.TestCase):
             refusal = json.loads((out / "cases/fstack-2/case.json").read_text())
             self.assertEqual((refusal["owners"], refusal["refused"], refusal["served"], refusal["exit_status"]),
                              (2, True, False, 1))
+            self.assertTrue((out / "cases/fstack-2/refusal.log").is_file())
+            self.assertFalse((out / "cases/fstack-2/predict").exists())
             records[1].update(passed=True, error=None)
             records[2]["passed"] = True
             (run / "linux-1/guest/case").mkdir(parents=True)
