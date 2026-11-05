@@ -26,8 +26,13 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-/* Native qds are unchanged. Original close does not reclaim queues: closed
- * slots and unproven accept reservations consume admission until process exit. */
+/* Native qds are unchanged. Native close frees a connection's or unbound
+ * socket's qd, which native may hand out again; its record is released only
+ * once every token on it completed. Quarantined (uncertain) ownership defers
+ * native close, so native keeps that qd and never hands it out again; like
+ * listener qds, failed closes and unproven accept reservations, its record
+ * consumes admission until exit. Ownership that becomes uncertain only after
+ * native close cannot keep the freed qd: native reusing it is fatal. */
 #define QD_FIRST 500
 #define QD_COUNT 4096
 #define QD_END (QD_FIRST + QD_COUNT)
@@ -37,7 +42,7 @@ struct socket_state {
     int error, pending_error, accepted;
     bool rx_pending, tx_pending, rx_held, rx_valid, tx_held, tx_retry, eof;
     bool rx_quarantined, tx_quarantined;
-    bool retiring, close_started, orphan, detached, tx_releasable;
+    bool retiring, close_started, orphan, detached, tx_releasable, qd_freed;
     struct linger linger;
     demi_qtoken_t rx_token, tx_token;
     demi_sgarray_t rx, tx;
@@ -61,6 +66,7 @@ static int native_argc;
 
 static uint64_t now_ns(void);
 static int drain_retired(void);
+static int retire(int fd, struct socket_state *s);
 static int begin_close(int fd, struct socket_state *s);
 
 static int fail(int error) { errno = error; return -1; }
@@ -95,8 +101,12 @@ static void terminal(struct socket_state *s, int error)
 }
 static struct socket_state *adopt(int fd, int kind)
 {
+    /* Native may reuse a freed qd before its closed record was drained. Native
+     * close ended that record's POP and every wait polls first: collect it now. */
+    if (fd >= QD_FIRST && fd < QD_END && sockets[fd].qd_freed) retire(fd, &sockets[fd]);
     if (fd < QD_FIRST || fd >= QD_END || sockets[fd].kind) {
-        /* An invalid native qd cannot be indexed safely. Retain fatal ownership. */
+        /* An invalid native qd cannot be indexed safely, nor can a record with
+         * outstanding native ownership be reused. Retain fatal ownership. */
         fatal = EOVERFLOW; fail(fatal); return NULL;
     }
     struct socket_state *s = &sockets[fd];
@@ -192,8 +202,9 @@ static int find_closing_event(const struct event_base *base, const struct event 
     (void)base;
     struct closing_event *found = arg;
     if (event_get_fd(ev) != found->fd || !(event_get_events(ev) & (EV_READ | EV_WRITE))) return 0;
-    /* Libevent must deliver finalizers; event_del cannot remove them. The qd
-     * slot is never recycled, so no native lifetime pin or cleanup timer is needed. */
+    /* Libevent must deliver finalizers; event_del cannot remove them. They have
+     * left the evmap, so a socket reusing the qd never receives one and no
+     * native lifetime pin or cleanup timer is needed. */
     if (ev->ev_flags & EVLIST_FINALIZING) return 0;
     found->event = (struct event *)ev;
     return 1;
@@ -213,8 +224,8 @@ static int detach(int fd)
 }
 static int begin_close(int fd, struct socket_state *s)
 {
-    /* Even a failed original close may mutate native state (notably listeners).
-     * Invalidate/detach first; neither success nor failure permits qd reuse. */
+    /* Even a failed close may mutate native state (notably listeners).
+     * Invalidate/detach first; only a successful close may free the qd. */
     s->retiring = true;
     if (s->accepted >= 0) {
         sockets[s->accepted].orphan = true;
@@ -226,11 +237,14 @@ static int begin_close(int fd, struct socket_state *s)
         else s->detached = true;
     }
     /* Accepted bytes, including EBUSY retries, must precede FIN. An ambiguous
-     * PUSH retains its SGA/token and therefore defers close until process exit. */
-    if (!s->close_started && (!s->tx_held || s->tx_releasable)) {
+     * PUSH retains its SGA/token and therefore defers close until process exit,
+     * as does any quarantine: native must keep, never reuse, that qd. */
+    if (!s->close_started && (!s->tx_held || s->tx_releasable) &&
+        !s->rx_quarantined && !s->tx_quarantined) {
         s->close_started = true; /* One native attempt, including errors. */
         int rc = demi_close(fd);
         if (rc) { terminal(s, rc); error = rc; }
+        else s->qd_freed = s->kind != LISTENER; /* Native keeps listener qds. */
     }
     return result(error);
 }
@@ -311,8 +325,11 @@ static void progress_socket(int fd, struct socket_state *s)
     if (s->rx_pending && !s->rx_quarantined && completion(fd, s, false, &qr) == 1) {
         /* The native accept coroutine frees its child on a FAILED completion. */
         if (s->kind == LISTENER) --reserved;
-        if (qr.qr_opcode == DEMI_OPC_FAILED) terminal(s, qr.qr_ret);
-        else if (s->kind == LISTENER) {
+        if (qr.qr_opcode == DEMI_OPC_FAILED) {
+            /* After native close a POP ends with ECANCELED or its own error:
+             * the end of this closed record, never another socket's error. */
+            if (!s->qd_freed) terminal(s, qr.qr_ret);
+        } else if (s->kind == LISTENER) {
             if (!adopt(qr.qr_value.ares.qd, CONNECTION)) terminal(s, fatal);
             else {
                 s->accepted = qr.qr_value.ares.qd;
@@ -361,21 +378,34 @@ static void progress_socket(int fd, struct socket_state *s)
     }
 }
 /* Drain only proven completions. SGAs are adapter-owned, never exposed to
- * callbacks; qd slots and uncertain native ownership remain until process exit. */
+ * callbacks. A record is released once native close freed its qd and its
+ * tokens and SGAs are collected; uncertain native ownership remains until exit. */
+static int retire(int fd, struct socket_state *s)
+{
+    int error = 0;
+    progress_socket(fd, s);
+    /* Also transfers late ACCEPT children into independent slots. */
+    if (begin_close(fd, s)) error = errno;
+    if (s->rx_held && !s->rx_quarantined) {
+        if (free_sga(&s->rx)) {
+            if (!error) error = errno;
+        } else s->rx_held = s->rx_valid = false;
+    }
+    if (s->qd_freed && s->detached && !s->rx_pending && !s->tx_pending && !s->rx_held &&
+        !s->tx_held && !s->tx_retry && !s->rx_quarantined && !s->tx_quarantined) {
+        *s = (struct socket_state){0};
+        --admitted;
+    }
+    return error;
+}
 static int drain_retired(void)
 {
     int error = 0;
     for (int fd = QD_FIRST; fd < high_qd; ++fd) {
         struct socket_state *s = &sockets[fd];
         if (!s->kind || (!s->retiring && !s->orphan)) continue;
-        progress_socket(fd, s);
-        /* Also transfers late ACCEPT children into independent retained slots. */
-        if (begin_close(fd, s) && !error) error = errno;
-        if (s->rx_held && !s->rx_quarantined) {
-            if (free_sga(&s->rx)) {
-                if (!error) error = errno;
-            } else s->rx_held = s->rx_valid = false;
-        }
+        int rc = retire(fd, s);
+        if (rc && !error) error = rc;
     }
     return result(error);
 }

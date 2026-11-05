@@ -47,9 +47,16 @@ static bool native_allowed, auto_busy;
 static int close_error[QD_END], free_error;
 static bool begun[QD_END];
 static unsigned closes[QD_END];
-/* Original do_close removes inactive/listener bindings, but never reclaims qds. */
+/* Native do_close removes inactive/listener bindings and keeps listener qds
+ * (upstream rejected that close with ENOTSUP; now it returns 0). It frees
+ * other qds, reused oldest first once fresh_qds distinct qds were handed out;
+ * with native_cancel it ends their pending POP with ECANCELED. */
 static unsigned short bound_port[QD_END];
-static int native_poll_error, bind_calls;
+static int native_poll_error, bind_calls, listener_close = ENOTSUP;
+static int fresh_qds = QD_COUNT, free_qds[QD_COUNT];
+static unsigned free_head, free_tail, reused;
+static bool native_cancel;
+static void complete(demi_qtoken_t token, int error);
 int fake_close(int fd)
 {
     assert(native_allowed && !worker());
@@ -59,7 +66,20 @@ int fake_close(int fd)
     begun[fd] = true;
     if (close_error[fd]) return close_error[fd];
     if (sockets[fd].kind != CONNECTION) bound_port[fd] = 0;
-    return sockets[fd].kind == LISTENER ? ENOTSUP : 0;
+    if (sockets[fd].kind == LISTENER) return listener_close;
+    free_qds[free_tail++ % QD_COUNT] = fd;
+    for (unsigned i = 1; native_cancel && i <= issued; ++i)
+        if (ops[i].live && !ops[i].ready && ops[i].result.qr_qd == fd &&
+            ops[i].result.qr_opcode == DEMI_OPC_POP) complete(i, ECANCELED);
+    return 0;
+}
+static int fake_qd(void)
+{
+    if (next_qd - QD_FIRST < fresh_qds || free_head == free_tail) return next_qd++;
+    int fd = free_qds[free_head++ % QD_COUNT];
+    closes[fd] = 0; begun[fd] = false; close_error[fd] = 0; bound_port[fd] = 0;
+    ++reused;
+    return fd;
 }
 static void native_check(void) { assert(native_allowed && !worker()); }
 int __wrap_stack_worker_active(void) { return registered; }
@@ -70,7 +90,7 @@ int fake_socket(int *fd, int domain, int type, int protocol)
 {
     native_check();
     assert(domain == AF_INET && type == SOCK_STREAM && (!protocol || protocol == IPPROTO_TCP));
-    *fd = next_qd++; return 0;
+    *fd = fake_qd(); return 0;
 }
 int fake_bind(int fd, const struct sockaddr *addr, socklen_t len)
 {
@@ -348,6 +368,7 @@ static void *foreign(void *arg)
 static void original_close_checks(void);
 static void lifecycle_checks(void);
 static void quarantine_checks(void);
+static void release_checks(void);
 int main(int argc, char **argv)
 {
     /* Test-only injection of owner state, not a call to native initialization. */
@@ -359,6 +380,7 @@ int main(int argc, char **argv)
         fast_clock = true;
         if (!strcmp(argv[1], "--original-close")) original_close_checks();
         else if (!strcmp(argv[1], "--lifecycle")) lifecycle_checks();
+        else if (!strcmp(argv[1], "--release")) release_checks();
         else { assert(!strcmp(argv[1], "--quarantine")); quarantine_checks(); }
         return 0;
     }
@@ -527,7 +549,8 @@ static void close_callback(evutil_socket_t fd, short events, void *arg)
     assert(stack_exec_demikernel_global_fini() == -EBUSY);
     struct timeval zero = {0};
     assert(!lem_backend_dispatch(nested_base, &zero));
-    assert(sockets[fd].kind && closes[fd] == 1);
+    /* Even a nested drain releases a freed qd's record; a failed close retains it. */
+    assert(!sockets[fd].kind == !close_error[fd] && closes[fd] == 1);
 }
 static void stale_callback(evutil_socket_t fd, short events, void *arg)
 { (void)fd; (void)events; (void)arg; assert(!"stale callback after close"); }
@@ -549,18 +572,20 @@ static void callback_close_checks(void)
         assert(active); event_active(active, EV_WRITE, 1);
         close_error[fd] = error ? ENOMEM : 0;
         assert(!event_base_loop(base, EVLOOP_ONCE | EVLOOP_NONBLOCK));
-        assert(closed_callbacks == count + 1 && sockets[fd].retiring && closes[fd] == 1);
+        assert(closed_callbacks == count + 1 && closes[fd] == 1);
+        assert(error ? sockets[fd].retiring : !sockets[fd].kind);
         assert(!event_pending(self, EV_WRITE, NULL) && !event_pending(peer, EV_WRITE, NULL));
         assert(!event_pending(other, EV_WRITE, NULL) && !event_pending(active, EV_WRITE, NULL));
         assert(readiness(&sockets[fd]) == 0);
         ERROR(lem_backend_add(base, fd, 0, EV_WRITE, NULL), EBADF);
         struct timeval zero = {0};
         assert(!lem_backend_dispatch(base, &zero) && !lem_backend_dispatch(nested_base, &zero));
-        assert(closed_callbacks == count + 1 && admitted == admissions && sockets[fd].kind);
+        assert(closed_callbacks == count + 1 && admitted == admissions - !error);
+        assert(!sockets[fd].kind == !error);
         event_free(self); event_free(peer); event_free(other); event_free(active);
         assert(stack_exec_backend_thread_fini() == -EBUSY);
         event_base_free(base); event_base_free(nested_base); nested_base = NULL;
-        assert(!drain_retired() && admitted == admissions && closes[fd] == 1);
+        assert(!drain_retired() && admitted == admissions - !error && closes[fd] == 1);
     }
 }
 struct finalizer_check {
@@ -575,14 +600,15 @@ static void finalize_closed_event(struct event *ev, void *arg)
     assert(event_get_fd(ev) == fd && ++check->calls == 1);
     /* Real libevent deliberately clears current_event for finalizers. */
     assert(!check->base->current_event);
-    assert(sockets[fd].retiring && sockets[fd].detached && closes[fd] == 1);
+    /* The first drain after close released the record; its finalizer still runs. */
+    assert(!sockets[fd].kind && closes[fd] == 1);
     assert(!drain_retired());
     struct timeval zero = {0};
     assert(!lem_backend_dispatch(check->other, &zero));
     /* Direct recursive entry is not a real between-callback boundary, even
      * though libevent has cleared current_event for this finalizer. */
     assert(!lem_backend_dispatch(check->base, &zero));
-    assert(sockets[fd].kind && closes[fd] == 1);
+    assert(!sockets[fd].kind && closes[fd] == 1);
 }
 static void finalizer_close_checks(void)
 {
@@ -614,7 +640,7 @@ static void finalizer_close_checks(void)
         struct timeval zero = {0};
         assert(!drain_retired() && !lem_backend_dispatch(other, &zero));
         assert(!lem_backend_dispatch(base, &zero)); /* Pending is not an error. */
-        assert(closes[fd] == 1 && !check.calls);
+        assert(closes[fd] == 1 && !check.calls && !sockets[fd].kind);
         if (mode == 2) {
             event_free(ordinary); event_free(active);
             event_base_free(base); /* This also runs finalizers without current_event. */
@@ -625,9 +651,9 @@ static void finalizer_close_checks(void)
             alarm(0);
             if (mode == 0) event_free(finalizing);
         }
-        assert(check.calls == 1 && closes[fd] == 1 && sockets[fd].kind);
+        assert(check.calls == 1 && closes[fd] == 1 && !sockets[fd].kind);
         assert(!lem_backend_dispatch(base ? base : other, &zero));
-        assert(sockets[fd].kind && closes[fd] == 1);
+        assert(!sockets[fd].kind && closes[fd] == 1);
         assert(!lem_backend_dispatch(other, &zero));
         if (base) {
             assert(!lem_backend_dispatch(base, &zero));
@@ -636,9 +662,9 @@ static void finalizer_close_checks(void)
         }
         assert(check.calls == 1); /* Neither the old callback nor finalizer repeats. */
         event_free(peer); event_base_free(other);
-        assert(!drain_retired() && sockets[fd].kind && closes[fd] == 1);
+        assert(!drain_retired() && !sockets[fd].kind && closes[fd] == 1);
     }
-    puts("real libevent finalizers: bounded close, exactly-once delivery and retained qds passed; native results controlled");
+    puts("real libevent finalizers: bounded close, exactly-once delivery and released qds passed; native results controlled");
 }
 static void tick_callback(evutil_socket_t fd, short events, void *arg)
 {
@@ -666,7 +692,8 @@ static void boundary_finalizer(struct event *ev, void *arg)
 {
     struct boundary_check *check = arg;
     assert(event_get_fd(ev) == check->fd && ++check->calls == 1);
-    assert(sockets[check->fd].retiring && closes[check->fd] == 1);
+    /* Dispatch drains before finalizers run, so the freed qd's record is released. */
+    assert(!sockets[check->fd].kind && closes[check->fd] == 1);
     if (check->chain) {
         /* Chained finalizers must still run without a reclamation timer. */
         if (check->next->free_event)
@@ -675,7 +702,7 @@ static void boundary_finalizer(struct event *ev, void *arg)
         assert(!lem_close(check->next->fd));
     }
     public_tick(check->other); /* Public nested loop, while current_event is NULL. */
-    assert(sockets[check->fd].kind && closes[check->fd] == 1);
+    assert(!sockets[check->fd].kind && closes[check->fd] == 1);
     if (check->chain) assert(closes[check->next->fd] == 1);
 }
 static void finalizer_boundary_checks(void)
@@ -704,13 +731,13 @@ static void finalizer_boundary_checks(void)
         assert(rc == 1 && first.calls == 1 && later.calls == 1); /* A stays alive, empty. */
         if (!free_event) { event_free(event); event_free(second); }
         public_tick(b);
-        assert(sockets[first.fd].kind && sockets[later.fd].kind);
+        assert(!sockets[first.fd].kind && !sockets[later.fd].kind);
         assert(closes[first.fd] == 1 && closes[later.fd] == 1);
         int unrelated = connected();
         struct event *ordinary = event_new(b, unrelated, EV_WRITE | EV_PERSIST, stale_callback, NULL);
         assert(ordinary && !event_add(ordinary, NULL) && !lem_close(unrelated));
         public_tick(b);
-        assert(sockets[unrelated].kind && closes[unrelated] == 1);
+        assert(!sockets[unrelated].kind && closes[unrelated] == 1);
         assert(event_base_loop(a, EVLOOP_ONCE | EVLOOP_NONBLOCK) == 1);
         assert(first.calls == 1 && later.calls == 1);
         event_free(ordinary); event_base_free(a); event_base_free(b);
@@ -750,22 +777,22 @@ static void finalizer_progress_checks(void)
             assert(ready.calls == before + 1);
         }
         alarm(0);
-        assert(sockets[final.fd].kind && closes[final.fd] == 1);
+        assert(!sockets[final.fd].kind && closes[final.fd] == 1);
         int unrelated = connected();
         assert(!lem_close(unrelated));
         public_tick(b);
-        assert(sockets[unrelated].kind && closes[unrelated] == 1);
+        assert(!sockets[unrelated].kind && closes[unrelated] == 1);
         unsigned before = ready.calls;
         for (int i = 0; i < 2; ++i)
             assert(!event_base_loop(a, EVLOOP_ONCE | EVLOOP_NONBLOCK));
         assert(ready.calls == before + 2 && final.calls == 1);
-        printf("public-loop finalizer starvation: %s, %u continuing priority-0 callbacks; retained close passed\n",
+        printf("public-loop finalizer starvation: %s, %u continuing priority-0 callbacks; released close passed\n",
                free_event ? "event_free_finalize" : "event_finalize", ready.calls);
         if (!free_event) event_free(ev);
         event_free(io);
         assert(!lem_close(ready_fd));
         public_tick(b);
-        assert(sockets[ready_fd].kind && closes[ready_fd] == 1);
+        assert(!sockets[ready_fd].kind && closes[ready_fd] == 1);
         event_base_free(a); event_base_free(b);
     }
 }
@@ -832,7 +859,7 @@ static void accept_close_checks(void)
     assert(!lem_getsockopt(child, SOL_SOCKET, SO_LINGER, &v, &len) && !v.l_onoff && v.l_linger == 9);
     ERROR(lem_close(listener), ENOTSUP);
     assert(!drain_retired() && lookup(child));
-    assert(!lem_close(child) && !drain_retired() && sockets[child].kind && closes[child] == 1);
+    assert(!lem_close(child) && !drain_retired() && !sockets[child].kind && closes[child] == 1);
     /* A genuine failed accept frees its child in the native coroutine. */
     listener = lem_socket(AF_INET, SOCK_STREAM, 0);
     assert(!lem_listen(listener, 8));
@@ -864,7 +891,7 @@ static void io_close_checks(void)
         ERROR(drain_retired(), ENOMEM);
         assert(s->rx_held && s->tx_held == !early && closes[fd] == 1);
         free_error = 0;
-        assert(!drain_retired() && s->kind && freed == before + 2 && admitted == admissions);
+        assert(!drain_retired() && !s->kind && freed == before + 2 && admitted == admissions - 1);
         assert(ops[rx].collected == 1 && ops[tx].collected == 1 && issued == submissions);
         assert(!drain_retired() && freed == before + 2 && closes[fd] == 1);
     }
@@ -873,7 +900,7 @@ static void io_close_checks(void)
     assert(lem_recvfrom(fd, &buf, 1, MSG_PEEK, NULL, NULL) == 1);
     assert(!lem_close(fd) && sockets[fd].rx_held);
     ERROR(lem_read(fd, &buf, 1), EBADF);
-    assert(!drain_retired() && sockets[fd].kind && freed == allocated);
+    assert(!drain_retired() && !sockets[fd].kind && freed == allocated);
     /* One deferred close error must not starve another qd's completion. */
     int blocked = connected(), good = connected();
     assert(lem_write(blocked, "x", 1) == 1);
@@ -882,7 +909,7 @@ static void io_close_checks(void)
     assert(!lem_close(blocked) && !lem_close(good));
     complete(sockets[blocked].tx_token, 0); close_error[blocked] = EIO;
     ERROR(drain_retired(), EIO);
-    assert(sockets[blocked].retiring && sockets[good].kind && ops[rx].collected == 1);
+    assert(sockets[blocked].retiring && !sockets[good].kind && ops[rx].collected == 1);
     assert(freed == allocated && closes[blocked] == 1 && closes[good] == 1);
     assert(!drain_retired()); /* Never retry an ambiguously effective close. */
 }
@@ -1117,8 +1144,8 @@ static void original_close_checks(void)
     ERROR(event_add(ev, NULL), EBADF);
     assert(!lem_close(unbound) && !lem_close(bound) && !bound_port[bound]);
     for (int i = 0; i < 3; ++i) assert(!drain_retired());
-    assert(sockets[unbound].kind && sockets[bound].kind && sockets[listener].kind);
-    assert(admitted == 3 && reserved == 1 && ops[accept].live && !ops[accept].collected);
+    assert(!sockets[unbound].kind && !sockets[bound].kind && sockets[listener].kind);
+    assert(admitted == 1 && reserved == 1 && ops[accept].live && !ops[accept].collected);
     event_free(ev); event_base_free(base);
     /* Error values pass through unchanged, including unsupported native states. */
     const int errors[] = {EIO, ENOMEM, ENOTSUP, EBUSY, EBADF};
@@ -1146,15 +1173,201 @@ static void original_close_checks(void)
     accept_error = 0;
     assert(reserved == 2 && !sockets[candidate].rx_pending);
     ERROR(lem_close(candidate), ENOTSUP);
-    /* Retained qds plus unresolved/uncertain accepts exhaust admission explicitly. */
+    /* Undrained closed records, retained qds and unresolved/uncertain accepts
+     * exhaust admission explicitly. */
     while (admitted + reserved < QD_COUNT) {
         int fd = lem_socket(AF_INET, SOCK_STREAM, 0);
         assert(fd >= QD_FIRST && !lem_close(fd));
     }
     int next = next_qd;
     ERROR(lem_socket(AF_INET, SOCK_STREAM, 0), EMFILE);
-    assert(next_qd == next && !drain_retired() && admitted + reserved == QD_COUNT);
-    ERROR(lem_socket(AF_INET, SOCK_STREAM, 0), EMFILE);
+    assert(next_qd == next && next_qd == QD_END && admitted + reserved == QD_COUNT);
+    /* Draining releases only the freed qds; native then reuses the oldest. */
+    assert(!drain_retired() && admitted == 7 && reserved == 2);
+    int again = lem_socket(AF_INET, SOCK_STREAM, 0);
+    assert(again == unbound && reused == 1 && sockets[again].kind == SOCKET);
+    assert(!sockets[again].retiring && !sockets[again].error && admitted == 8);
     assert(reserved == 2 && ops[accept].live && closes[listener] == 1);
-    puts("SIMULATED original-close errors, retained queues/reservation and capacity passed; NOT native proof");
+    puts("SIMULATED original-close errors, retained and released queues/reservation and capacity passed; NOT native proof");
+}
+
+/* Model the current native close, not a real stack: it frees a connection's qd
+ * and ends its pending POP with ECANCELED, keeps listener qds, and reuses freed
+ * qds once fresh_qds distinct qds were handed out. */
+static unsigned release_callbacks;
+static void release_callback(evutil_socket_t fd, short events, void *arg)
+{
+    (void)arg;
+    char buf[8];
+    assert(lookup(fd) && (events & EV_READ));
+    ++release_callbacks;
+    assert(lem_read(fd, buf, sizeof(buf)) == 1 && buf[0] == 'q');
+    assert(lem_write(fd, "r", 1) == 1);
+    assert(!lem_close(fd) && !closes[fd]); /* Accepted bytes precede the FIN. */
+}
+static void release_checks(void)
+{
+    char buf;
+    struct timeval zero = {0};
+    listener_close = 0; native_cancel = true;
+    int listener = lem_socket(AF_INET, SOCK_STREAM, 0);
+    assert(!lem_listen(listener, 8));
+    unsigned admissions = admitted;
+    /* A closed record is released once its PUSH, FIN and cancelled POP completed. */
+    int fd = connected();
+    ERROR(lem_read(fd, &buf, 1), EAGAIN);
+    assert(lem_write(fd, "x", 1) == 1);
+    demi_qtoken_t rx = sockets[fd].rx_token, tx = sockets[fd].tx_token;
+    assert(!lem_close(fd) && !closes[fd]);
+    assert(!drain_retired() && !closes[fd] && sockets[fd].kind && admitted == admissions + 1);
+    complete(tx, 0);
+    for (int i = 0; i < 2; ++i) assert(!drain_retired());
+    assert(closes[fd] == 1 && !sockets[fd].kind && admitted == admissions);
+    assert(ops[rx].collected == 1 && ops[rx].result.qr_ret == ECANCELED && ops[tx].collected == 1);
+    /* Never earlier: a freed qd's record outlives its outstanding POP. */
+    native_cancel = false;
+    fd = connected();
+    ERROR(lem_read(fd, &buf, 1), EAGAIN);
+    rx = sockets[fd].rx_token;
+    assert(!lem_close(fd) && closes[fd] == 1);
+    for (int i = 0; i < 3; ++i) assert(!drain_retired());
+    assert(sockets[fd].kind && sockets[fd].rx_pending && admitted == admissions + 1);
+    complete(rx, ECANCELED);
+    assert(!drain_retired() && !sockets[fd].kind && ops[rx].collected == 1 && admitted == admissions);
+    native_cancel = true;
+
+    /* A full native table reuses a freed qd before any drain. A POP that ended
+     * with ECANCELED or failed before close ends the closed record; it is not
+     * an error of the socket or ACCEPT child that reuses the qd. */
+    fresh_qds = 0; free_head = free_tail; /* Only the next closed qd is free. */
+    for (int mode = 0; mode < 3; ++mode) {
+        fd = connected();
+        ERROR(lem_read(fd, &buf, 1), EAGAIN);
+        rx = sockets[fd].rx_token;
+        if (mode == 1) complete(rx, ECONNRESET); /* Completed before close, uncollected. */
+        assert(!lem_close(fd) && closes[fd] == 1 && ops[rx].live);
+        int again;
+        if (mode < 2) {
+            again = lem_socket(AF_INET, SOCK_STREAM, 0);
+            assert(again >= QD_FIRST && sockets[again].kind == SOCKET);
+            sockets[again].kind = CONNECTION; /* Simulated established connection. */
+        } else {
+            ERROR(lem_accept(listener, NULL, NULL), EAGAIN);
+            demi_qtoken_t accept = sockets[listener].rx_token;
+            ops[accept].result.qr_value.ares.qd = fake_qd(); /* Allocated at submission. */
+            complete(accept, 0);
+            again = lem_accept(listener, NULL, NULL);
+            assert(again >= QD_FIRST && sockets[again].kind == CONNECTION);
+            assert(!reserved && !sockets[listener].error);
+        }
+        struct socket_state *s = &sockets[again];
+        assert(again == fd && ops[rx].collected == 1 && admitted == admissions + 1);
+        assert(!s->retiring && !s->error && !s->pending_error && !s->rx_pending && !closes[fd]);
+        int error = -1; socklen_t len = sizeof(error);
+        assert(!lem_getsockopt(again, SOL_SOCKET, SO_ERROR, &error, &len) && !error);
+        ERROR(lem_read(again, &buf, 1), EAGAIN);
+        assert(s->rx_token != rx);
+        receive(again, "n");
+        assert(lem_read(again, &buf, 1) == 1 && buf == 'n');
+        assert(!lem_close(again) && !drain_retired() && !s->kind && admitted == admissions);
+    }
+
+    /* More socket lifetimes than QD_COUNT through real libevent, at the
+     * current native reuse threshold, half of them ACCEPT children. */
+    fresh_qds = 1024;
+    struct event_base *base = event_base_new();
+    assert(base);
+    unsigned lifetimes = QD_COUNT + 512, reuses = reused, callbacks_before = release_callbacks;
+    int highest = 0;
+    for (unsigned i = 0; i < lifetimes; ++i) {
+        if (i % 2) {
+            ERROR(lem_accept(listener, NULL, NULL), EAGAIN);
+            demi_qtoken_t accept = sockets[listener].rx_token;
+            int child = fake_qd();
+            ops[accept].result.qr_value.ares.qd = child;
+            complete(accept, 0);
+            fd = lem_accept(listener, NULL, NULL);
+            assert(fd == child);
+        } else fd = connected();
+        if (fd > highest) highest = fd;
+        struct event *ev = event_new(base, fd, EV_READ | EV_PERSIST, release_callback, NULL);
+        assert(ev && !event_add(ev, NULL));
+        assert(!event_base_loop(base, EVLOOP_ONCE | EVLOOP_NONBLOCK)); /* Arms the POP. */
+        rx = sockets[fd].rx_token;
+        assert(sockets[fd].rx_pending && ops[rx].live);
+        if (i % 3) {
+            receive(fd, "q");
+            assert(!event_base_loop(base, EVLOOP_ONCE | EVLOOP_NONBLOCK));
+            assert(sockets[fd].retiring && !closes[fd]);
+            complete(sockets[fd].tx_token, 0);
+        } else assert(!lem_close(fd)); /* Native cancels the outstanding POP. */
+        event_free(ev);
+        assert(!lem_backend_dispatch(base, &zero));
+        assert(!sockets[fd].kind && closes[fd] == 1 && ops[rx].collected == 1);
+        assert(admitted == admissions && !reserved && !fatal);
+    }
+    event_base_free(base);
+    assert(release_callbacks - callbacks_before == lifetimes - (lifetimes + 2) / 3);
+    assert(highest < QD_FIRST + fresh_qds && reused - reuses >= lifetimes - (unsigned)fresh_qds);
+    assert(freed == allocated);
+
+    /* Quarantined RX ownership (a failed wait, a malformed SGA) defers native
+     * close: native keeps those qds and never hands them out again, so churn
+     * past the reuse threshold never meets their retained records. */
+    int kept[2];
+    for (int i = 0; i < 2; ++i) {
+        kept[i] = connected();
+        ERROR(lem_read(kept[i], &buf, 1), EAGAIN);
+        rx = sockets[kept[i]].rx_token;
+        if (i) {
+            receive(kept[i], "m");
+            ops[rx].result.qr_value.sga.sga_numsegs = 0;
+        } else ops[rx].wait_error = EIO;
+        ERROR(lem_read(kept[i], &buf, 1), i ? EPROTO : EIO);
+        assert(sockets[kept[i]].rx_quarantined && !lem_close(kept[i]));
+    }
+    /* Enough lifetimes to hand out every free qd, so also a freed kept one. */
+    unsigned churn = 2 * (unsigned)fresh_qds, churn_reuses = reused;
+    assert(churn > free_tail - free_head + 2);
+    base = event_base_new();
+    assert(base);
+    for (unsigned i = 0; i < churn; ++i) {
+        fd = connected();
+        assert(fd != kept[0] && fd != kept[1]);
+        ERROR(lem_read(fd, &buf, 1), EAGAIN);
+        rx = sockets[fd].rx_token;
+        assert(!lem_close(fd)); /* Native cancels the outstanding POP. */
+        assert(!lem_backend_dispatch(base, &zero));
+        assert(!sockets[fd].kind && closes[fd] == 1 && ops[rx].collected == 1);
+        assert(admitted == admissions + 2 && !fatal);
+    }
+    event_base_free(base);
+    assert(reused - churn_reuses == churn);
+    for (int i = 0; i < 2; ++i) {
+        struct socket_state *s = &sockets[kept[i]];
+        assert(s->kind == CONNECTION && s->retiring && s->rx_quarantined);
+        assert(!s->close_started && !closes[kept[i]]);
+    }
+    printf("SIMULATED quarantined close checks passed: %u lifetimes past the reuse threshold, qds %d and %d never reused; NOT native proof\n",
+           churn, kept[0], kept[1]);
+    admissions = admitted; /* Quarantined records stay reserved until exit. */
+
+    /* Native keeps a closed listener's qd: its record and ACCEPT reservation stay. */
+    ERROR(lem_accept(listener, NULL, NULL), EAGAIN);
+    assert(!lem_close(listener) && closes[listener] == 1);
+    for (int i = 0; i < 3; ++i) assert(!drain_retired());
+    assert(sockets[listener].kind == LISTENER && sockets[listener].retiring);
+    assert(reserved == 1 && admitted == admissions);
+    /* Never earlier, even if native reuses the qd: a record still owning a
+     * token is retained and the adapter fails terminally instead. */
+    native_cancel = false; fresh_qds = 0; free_head = free_tail;
+    fd = connected();
+    ERROR(lem_read(fd, &buf, 1), EAGAIN);
+    rx = sockets[fd].rx_token;
+    assert(!lem_close(fd));
+    ERROR(lem_socket(AF_INET, SOCK_STREAM, 0), EOVERFLOW);
+    assert(fatal == EOVERFLOW && sockets[fd].kind == CONNECTION && sockets[fd].rx_pending);
+    assert(ops[rx].live && admitted == admissions + 1);
+    printf("SIMULATED release checks passed: %u socket lifetimes over %d distinct qds (%u reused), %u callbacks; NOT native proof\n",
+           lifetimes, next_qd - QD_FIRST, reused, release_callbacks);
 }
