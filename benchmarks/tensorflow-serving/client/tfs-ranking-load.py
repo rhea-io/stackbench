@@ -4,7 +4,9 @@
 Every request scores one random user against --candidates random movie titles,
 drawn deterministically from --seed out of the ML-100K archive in the Nix
 store. ghz sends --requests of them over exactly --connections gRPC
-connections with --concurrency workers. Prints one JSON object on stdout:
+connections with --concurrency workers; with --duration SECONDS it sends them
+round-robin for that long instead, then waits for the requests in flight.
+Prints one JSON object on stdout:
 {"count", "errors", "rps", "latency_ms": {"p50", "p90", "p99", "p999"}}.
 """
 
@@ -38,9 +40,11 @@ def parse_args(argv):
     parser.add_argument("--signature-name", default="serving_default",
                         help="model_spec.signature_name (default serving_default)")
     parser.add_argument("--timeout", default="20s", help="per-request ghz timeout (default 20s)")
+    parser.add_argument("--duration", type=int,
+                        help="send for this many seconds, cycling through the --requests requests")
     args = parser.parse_args(argv)
-    for name in ("connections", "concurrency", "requests", "candidates"):
-        if getattr(args, name) < 1:
+    for name in ("connections", "concurrency", "requests", "candidates", "duration"):
+        if getattr(args, name) is not None and getattr(args, name) < 1:
             parser.error(f"--{name} must be at least 1")
     if args.connections > args.concurrency:
         parser.error("--connections cannot exceed --concurrency")
@@ -90,11 +94,12 @@ def percentile(sorted_values, pct):
 
 
 def summarize(report, requested):
+    """<requested> is None for a --duration run, which has no request count."""
     count = int(report.get("count", 0))
     statuses = report.get("statusCodeDistribution") or {}
     # Every completed RPC whose status is not OK is an error, and so is every
     # requested RPC that ghz never completed.
-    errors = count - int(statuses.get("OK", 0)) + max(0, requested - count)
+    errors = count - int(statuses.get("OK", 0)) + max(0, (requested or 0) - count)
     latencies = sorted(d["latency"] / 1e6 for d in report.get("details") or [])
     return {
         "count": count,
@@ -120,7 +125,8 @@ def main(argv):
             "--call", METHOD,
             "--data-file", data_file,
             "--disable-template-functions", "--disable-template-data",
-            "--total", str(args.requests),
+            *(["--duration", f"{args.duration}s", "--duration-stop", "wait"] if args.duration
+              else ["--total", str(args.requests)]),
             "--concurrency", str(args.concurrency),
             "--connections", str(args.connections),
             "--timeout", args.timeout,
@@ -134,7 +140,7 @@ def main(argv):
             sys.exit(f"tfs-ranking-load: ghz exited with status {status}")
         with open(report_file) as f:
             report = json.load(f)
-    summary = summarize(report, args.requests)
+    summary = summarize(report, None if args.duration else args.requests)
     print(json.dumps(summary), flush=True)
     return 1 if summary["errors"] else 0
 

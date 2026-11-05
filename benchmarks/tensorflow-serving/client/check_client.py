@@ -76,6 +76,22 @@ def check_load(load, target, peers_file, connections, concurrency, requests, can
     assert used == connections, f"{used} connections used, expected {connections}"
 
 
+def check_duration(load, target, peers_file):
+    # --duration sends for that long, cycling through --requests requests,
+    # and waits for the requests in flight: no error at the end.
+    before = peer_count(peers_file)
+    started = time.monotonic()
+    result = run_load(load, "--target", target, "--connections", "2", "--concurrency", "4",
+                      "--requests", "10", "--duration", "3", "--seed", "3")
+    elapsed = time.monotonic() - started
+    assert result.returncode == 0, result.returncode
+    summary = check_summary(result.stdout, 11)
+    assert summary["errors"] == 0, summary
+    assert elapsed >= 3, f"--duration 3 returned after {elapsed:.1f} s"
+    used = peer_count(peers_file) - before
+    assert used == 2, f"{used} connections used, expected 2"
+
+
 def check_errors_counted(load, target):
     # Every RPC fails with NOT_FOUND for an unknown model name.
     result = run_load(load, "--target", target, "--connections", "1", "--concurrency", "2",
@@ -90,6 +106,7 @@ def check_invalid_arguments(load, target):
         ["--connections", "4", "--concurrency", "2"],
         ["--candidates", "0"],
         ["--requests", "0"],
+        ["--duration", "0"],
         ["--candidates", "100000"],
     ]
     for args in cases:
@@ -136,6 +153,7 @@ def main(load, protoset, model, archive, server):
             check_invalid_arguments(load, target)
             check_load(load, target, peers_file, 2, 4, 200, 1, 1)
             check_load(load, target, peers_file, 2, 4, 200, 10, 2)
+            check_duration(load, target, peers_file)
             check_errors_counted(load, target)
             check_grpcurl(protoset, model, archive, target)
         finally:
