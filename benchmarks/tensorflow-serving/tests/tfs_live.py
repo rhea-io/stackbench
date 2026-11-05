@@ -72,7 +72,9 @@ NATIVE = {
     # IX's socket layer, batched system calls and Dune: lwIP's TCP and DPDK
     # alone are not IX's own frames.
     "ix": r"\bix_[a-z_]+|\bbsys_[a-z_]+|\bdune_[a-z_]+",
-    "mtcp": r"mtcp_|MTCP|ProcessPacket|ProcessTCPPacket|" + DPDK,
+    # mTCP's API and its per-core run loop: DPDK alone is not mTCP's own
+    # frames.
+    "mtcp": r"\bmtcp_[A-Za-z_]+|MTCPRunThread|RunMainLoop",
     "tas": r"tas_|flextcp_|fast_flows|fastpath_|" + DPDK,
     "caladan": r"tcp_rx|tcp_tx|net_rx|net_tx|iokernel|dp_|softirq|thread_yield|sched_|" + DPDK,
     "seastar": r"seastar::|" + DPDK,
