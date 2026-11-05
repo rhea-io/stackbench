@@ -99,3 +99,11 @@ int sim_hint_next_port(void);
 /* How often @port is in this CPU's chunk of recycled hint ports; @room is
  * how many more that chunk takes before it is queued for reuse. */
 int sim_hint_recycled(int port, int *room);
+/* Source ports allocated on any CPU (tcp_api.c's port bitmap). */
+long sim_ports_held(void);
+/* The next API object allocated is the free one at @index. */
+void sim_api_next(unsigned index);
+/* This CPU's next search for an outbound port starts at @port. */
+void sim_port_cursor(int port);
+/* The handle of the API object a PCB's callback argument @arg is, or -1. */
+long sim_api_handle(const void *arg);

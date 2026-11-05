@@ -226,6 +226,35 @@ int sim_hint_next_port(void)
 	return chunk->port[chunk->index];
 }
 
+long sim_ports_held(void)
+{
+	long n = 0;
+	size_t i, j;
+
+	for (i = 0; i < TCP_PORT_ARRAY_SIZE; i++)
+		for (j = 0; j < TCP_PORT_CHUNK_BITMAP_ARRAY_LEN; j++)
+			n += __builtin_popcountl(port_allocations[i].bitmap[j]);
+	return n;
+}
+
+void sim_api_next(unsigned index)
+{
+	assert(index < SIM_APIS && !sim_api_used[index]);
+	sim_api_cursor = index;
+}
+
+void sim_port_cursor(int port)
+{
+	percpu_get(outbound_port_cursor) = port;
+}
+
+long sim_api_handle(const void *arg)
+{
+	const struct tcpapi_pcb *api = arg;
+
+	return api && api->allocated ? (long) api->handle : -1;
+}
+
 int sim_hint_recycled(int port, int *room)
 {
 	struct tcp_port_hinter_chunk *chunk = percpu_get(_recycle_chunk);

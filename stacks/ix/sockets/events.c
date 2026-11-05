@@ -45,19 +45,41 @@ void on_udp_recv_done_return(struct socket* s, int ret) {
     panic("on_udp_recv_done not supported yet.");
 }
 
-void on_tcp_connect_return(struct socket* s, long ret) {
+/* Returns non-zero once it released @fd and freed @s. */
+int on_tcp_connect_return(int fd, struct socket* s, long ret) {
     assert(s->id);
     free_id_tuple(s->id);
     s->id = NULL;
+    s->data.conn.flags &= ~CONN_CONNECT_PENDING;
+
+    /* Closed before this return, the first to name its connection. */
+    if (s->data.conn.flags & CONN_CLOSE_QUEUED) {
+        if (ret < 0) {
+            /* No native connection: nothing else names the descriptor. */
+            if (ix_fd_remove(fd)) {
+                log_err("fail to close fd (%d) from on_tcp_connect_return\n", fd);
+            }
+            ix_fd_srelease(s);
+            free_socket(s);
+            return 1;
+        }
+        /* No command can be queued while returns are handled: the next
+         * loop pass issues the close (ix_issue_shutdowns), whose return
+         * releases the descriptor. */
+        s->data.conn.handle = ret;
+        TAILQ_INSERT_TAIL(&shutdown_chain[coreid], s, entry);
+        return 0;
+    }
 
     if (ret < 0) {
         /* No native connection exists; close frees the socket directly. */
         s->data.conn.handle = -1;
         ix_sock_fail(s, ret_errno(ret));
-        return;
+        return 0;
     }
     s->data.conn.status = SOC_CONNECTING;
     s->data.conn.handle = ret;
+    return 0;
 }
 
 void on_tcp_accept_return(struct socket* s, long ret) {

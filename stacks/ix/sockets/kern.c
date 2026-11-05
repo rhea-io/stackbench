@@ -58,7 +58,7 @@ void ix_handle_return(struct bsys_ret * r) {
 
     fd = r->cookie;
 
-    if (r->sysnr != KSYS_TCP_CLOSE && r->sysnr != KSYS_TCP_SENDV) {
+    if (r->sysnr != KSYS_TCP_CLOSE && r->sysnr != KSYS_TCP_SENDV && r->sysnr != KSYS_TCP_CONNECT) {
         if ((ret = ix_fd_slookup(fd, &s, 0)) || !s) {
             log_debug("bad smell, dp %d gives a invalid cookie %d \n", r->sysnr, fd);
             return;
@@ -76,7 +76,19 @@ void ix_handle_return(struct bsys_ret * r) {
         on_udp_recv_done_return(s, r->ret);
         break;
     case KSYS_TCP_CONNECT:
-        on_tcp_connect_return(s, r->ret);
+        /* Also to a descriptor closed while its connect was pending, which
+         * stays released, never reused, until this return; but only to the
+         * socket whose connect it is. */
+        if ((ret = ix_fd_slookup(fd, &s, 1))) {
+            return;
+        }
+        if (s->type != SOCK_CONNECTION || !(s->data.conn.flags & CONN_CONNECT_PENDING)) {
+            log_debug("bad smell, dp gives a connect return to fd %d without a pending connect\n", fd);
+            break;
+        }
+        if (on_tcp_connect_return(fd, s, r->ret)) {
+            return; /* The return released fd and freed s. */
+        }
         break;
     case KSYS_TCP_ACCEPT:
         on_tcp_accept_return(s, r->ret);
@@ -192,7 +204,9 @@ void ix_issue_write(struct socket* s) {
 
 }
 
-/* Reissue write half-closes whose FIN could not be queued, once per pass. */
+/* Reissue write half-closes whose FIN could not be queued, once per pass.
+ * Also issue the closes of connections closed before their connect
+ * returned: that return could not queue them. */
 static void ix_issue_shutdowns() {
     struct socket* s;
     int n = 0;
@@ -205,6 +219,11 @@ static void ix_issue_shutdowns() {
     while (n-- > 0 && (s = TAILQ_FIRST(&shutdown_chain[coreid])) != NULL) {
         TAILQ_REMOVE(&shutdown_chain[coreid], s, entry);
         s->entry.tqe_prev = NULL;
+        if (s->data.conn.flags & CONN_CLOSE_QUEUED) {
+            /* Its return releases the descriptor; SO_LINGER resets. */
+            ix_tcp_close(s->data.conn.handle, (s->flags & SOF_LINGER) ? 1 : 0);
+            continue;
+        }
         s->data.conn.flags &= ~CONN_TX_SHUT_RETRY;
         ix_tcp_shutdown(s->data.conn.handle);
     }

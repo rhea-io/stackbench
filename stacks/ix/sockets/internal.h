@@ -58,7 +58,9 @@ enum conn_close_flags {
 	/* SHUT_WR waits until every accepted byte is acknowledged. */
 	CONN_TX_SHUT_PENDING = 16,
 	/* The native shutdown is retried from shutdown_chain. */
-	CONN_TX_SHUT_RETRY = 32
+	CONN_TX_SHUT_RETRY = 32,
+	/* The connect's return is outstanding: there is no native handle yet. */
+	CONN_CONNECT_PENDING = 64
 };
 
 struct sock_buf {

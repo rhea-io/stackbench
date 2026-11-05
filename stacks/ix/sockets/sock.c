@@ -75,7 +75,9 @@ static int send_errno(struct socket* s) {
 /*
  * s->entry links a connection into at most one per-core list: active_chain
  * while it has unsubmitted data, or shutdown_chain while its FIN is retried.
- * A NULL tqe_prev means neither.
+ * A NULL tqe_prev means neither. shutdown_chain also holds connections
+ * closed before their connect returned until their native close is issued;
+ * they are CONN_CLOSE_QUEUED, and nothing unchains those.
  */
 void ix_sock_unchain(struct socket* s) {
     if (s->entry.tqe_prev == NULL)
@@ -200,7 +202,13 @@ int ix_sock_close(struct socket* s) {
         bool close_now = s->data.conn.status == SOC_FAILED || s->data.conn.send_buf_len == 0;
         s->data.conn.status = s->data.conn.status == SOC_FAILED ? SOC_FAILED : SOC_CLOSED;
 
-        if (close_now && s->data.conn.handle != -1) {
+        if (s->data.conn.flags & CONN_CONNECT_PENDING) {
+            /* No handle to close yet, never a guessed one: the connect's
+             * return closes the connection it names, or releases the
+             * descriptor if there is none. */
+            s->data.conn.flags |= CONN_CLOSE_QUEUED;
+            socket_unlock(s);
+        } else if (close_now && s->data.conn.handle != -1) {
             hid_t handle = s->data.conn.handle;
             int force = (s->flags & SOF_LINGER) ? 1 : 0;
 
@@ -325,7 +333,9 @@ int ix_sock_connect(int fd, struct socket* s, const struct sockaddr *addr, sockl
 
     s->type = SOCK_CONNECTION;
     s->data.conn.status = SOC_CONNECTING;
-    s->data.conn.flags = 0;
+    /* Until the connect returns: nothing can name the connection yet. */
+    s->data.conn.handle = -1;
+    s->data.conn.flags = CONN_CONNECT_PENDING;
 
     memcpy(&s->data.conn.remote, addr, sizeof(struct sockaddr_in));
     s->data.conn.send_buffer = allocate_send_buf();

@@ -30,7 +30,8 @@ let
       # privileges or NIC. It also exhausts the descriptor table of either of
       # two socket-layer CPUs. A second binary from the same objects checks
       # outbound source ports with two simulated IX CPUs, also their release
-      # by TIME_WAIT expiry and the LAST_ACK limit.
+      # by TIME_WAIT expiry and the LAST_ACK limit, closes before a connect
+      # returns, and listener closes across both CPUs' flow groups.
       halfCloseTest = selectedStdenv.mkDerivation {
         pname = "ix-half-close-test";
         version = "0.0.1";

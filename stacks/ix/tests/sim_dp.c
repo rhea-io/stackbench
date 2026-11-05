@@ -158,7 +158,8 @@ struct sim_queue {
 };
 
 static struct sim_queue to_peer, to_ix;
-static struct sim_peer *peers[16];
+/* Room for more pending connections than a socket-layer batch has. */
+static struct sim_peer *peers[128];
 
 static void enqueue(struct sim_queue *q, uint32_t src, uint32_t dst, const void *seg, size_t len)
 {

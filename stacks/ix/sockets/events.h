@@ -6,7 +6,7 @@
 void on_udp_send_return(struct socket* s, int ret);
 void on_udp_sendv_return(struct socket* s, int ret);
 void on_udp_recv_done_return(struct socket* s, int ret);
-void on_tcp_connect_return(struct socket* s, long ret);
+int on_tcp_connect_return(int fd, struct socket* s, long ret);
 void on_tcp_accept_return(struct socket* s, long ret);
 void on_tcp_send_return(struct socket* s, long ret);
 void on_tcp_sendv_return(struct socket* s, long ret);
