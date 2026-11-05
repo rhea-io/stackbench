@@ -15,11 +15,17 @@ struct ix_file_handle* fds = NULL;
 // static DEFINE_BITMAP(fds_bitmap[MAX_CORES], CORE_MAX_SOCKS) = {};
 unsigned long *fds_bitmap[MAX_CORES] = {};
 
+/* A free descriptor of the calling CPU. A full table fails with EMFILE and
+ * changes no slot or bitmap word: -1 plus the CPU's base would be the last
+ * descriptor of the CPU before it. */
 int alloc_fd() {
     int fd = bitmap_search(fds_bitmap[coreid], CORE_MAX_SOCKS, NULL);
-    if (fd != -1) {
-        bitmap_set(fds_bitmap[coreid], fd);
+
+    if (fd < 0) {
+        errno = EMFILE;
+        return -1;
     }
+    bitmap_set(fds_bitmap[coreid], fd);
     return fd + coreid * CORE_MAX_SOCKS;
 }
 
@@ -122,7 +128,6 @@ int ix_epoll_alloc(struct epoll** epoll) {
 
     if ((fd = alloc_fd()) < 0) {
         free_epoll(e);
-        errno = ENOMEM;
         return -1;
     }
     assert(fd < MAX_SOCKS);

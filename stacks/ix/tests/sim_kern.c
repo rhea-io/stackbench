@@ -67,11 +67,15 @@ int mempool_create(struct mempool *m, struct mempool_datastore *mds)
 void sim_socket_init(void)
 {
     size_t fds_len = sizeof(struct ix_file_handle) * CORE_MAX_SOCKS * MAX_CORES;
+    int i;
 
     fds = mmap(NULL, fds_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(fds != MAP_FAILED);
-    fds_bitmap[0] = calloc(BITMAP_LONG_SIZE(CORE_MAX_SOCKS), sizeof(unsigned long));
-    assert(fds_bitmap[0]);
+    /* Every CPU's bitmap, as ix_init_global() maps them. */
+    for (i = 0; i < MAX_CORES; i++) {
+        fds_bitmap[i] = calloc(BITMAP_LONG_SIZE(CORE_MAX_SOCKS), sizeof(unsigned long));
+        assert(fds_bitmap[i]);
+    }
 
     /* The real global and per-thread setup, minus EAL and hugepages. */
     assert(ix_enable() == 0);

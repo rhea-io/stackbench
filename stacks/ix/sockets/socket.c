@@ -345,7 +345,6 @@ int ix_epoll_create(int size) {
     struct epoll *ep;
 
     if ((fd = ix_epoll_alloc(&ep)) < 0) {
-        errno = -ENOMEM;
         return -1;
     }
 

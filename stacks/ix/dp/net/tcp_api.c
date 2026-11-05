@@ -581,6 +581,11 @@ long bsys_tcp_close(hid_t handle, int force)
 
 	log_debug("tcpapi: bsys_tcp_close - handle %lx, api: %p, pcb: %p\n", handle, api, api->pcb);
 
+	/* A connection never accepted has no descriptor. Its cookie is 0, and
+	 * the return must not close whatever descriptor 0 is. */
+	if (!api->accepted)
+		percpu_get(syscall_cookie) = -1;
+
 	api->cookie = -1;
 	api->alive = false;
 

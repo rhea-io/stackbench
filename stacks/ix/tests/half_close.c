@@ -3,7 +3,9 @@
  * layer. The real lwIP TCP sources, pbuf.c, tcp_api.c, the batched syscall
  * dispatch, the timer wheel and sockets/{kern,events,sock,epoll,fd,socket}.c
  * run against a scripted peer on an in-memory network with a manual clock.
- * This is not evidence of behaviour on a NIC or against a real TCP stack.
+ * Case 14 also exhausts the descriptor table of one of two socket-layer
+ * CPUs. This is not evidence of behaviour on a NIC or against a real TCP
+ * stack.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -15,6 +17,8 @@
 #include <netinet/in.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+
+#include <ix/bitmap.h>
 
 #include "../sockets/internal.h"
 #include "../sockets/bsyscall.h"
@@ -40,11 +44,14 @@ _Static_assert(SYS_BPOLL == 0 && SYS_BCALL == 1 && SYS_COREID == 10 && SYS_NR ==
                "SYS numbers changed");
 
 #define IX_PORT 80
+#define IX_PORT1 81
 #define ALL_EV (EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLHUP)
 
 static const char *current_case = "setup";
 static int epfd; /* fd 0, the descriptor value HAProxy's epoll often has */
 static int lfd;
+/* The socket layer's CPU 1: its epoll and its listener on IX_PORT1. */
+static int ep1, lfd1;
 /* tcp_slowtmr() walks TIME_WAIT PCBs only while some active PCB exists
  * (its loop is nested in the active-bucket walk), so one idle connection
  * stays established for the whole run. */
@@ -941,6 +948,163 @@ static void case_timeouts(void)
     pass();
 }
 
+/* The slots and bitmaps of both socket-layer CPUs, as they were. */
+static struct ix_file_handle fds_snap[2 * CORE_MAX_SOCKS];
+static unsigned long bitmap_snap[2][BITMAP_LONG_SIZE(CORE_MAX_SOCKS)];
+static int fillers[CORE_MAX_SOCKS];
+
+static void snap_tables(void)
+{
+    memcpy(fds_snap, fds, sizeof(fds_snap));
+    memcpy(bitmap_snap[0], fds_bitmap[0], sizeof(bitmap_snap[0]));
+    memcpy(bitmap_snap[1], fds_bitmap[1], sizeof(bitmap_snap[1]));
+}
+
+static int tables_unchanged(void)
+{
+    return !memcmp(fds_snap, fds, sizeof(fds_snap)) &&
+           !memcmp(bitmap_snap[0], fds_bitmap[0], sizeof(bitmap_snap[0])) &&
+           !memcmp(bitmap_snap[1], fds_bitmap[1], sizeof(bitmap_snap[1]));
+}
+
+static int fds_used(int cpu)
+{
+    int i, n = 0;
+
+    for (i = 0; i < BITMAP_LONG_SIZE(CORE_MAX_SOCKS); i++)
+        n += __builtin_popcountl(fds_bitmap[cpu][i]);
+    return n;
+}
+
+/* Fills @cpu's descriptor table, then: socket(), epoll_create() and
+ * accept() fail with EMFILE and change no slot or bitmap word of either
+ * CPU; the connection accept() found no descriptor for is reset and
+ * released; one close makes room for accept() and socket() again. */
+static void exhaust_cpu(int cpu, int ep, int listener, uint16_t port, uint16_t peer_port,
+                        uint16_t refuse_port)
+{
+    struct sockaddr_in dst = { .sin_family = AF_INET, .sin_port = htons(refuse_port) };
+    struct sim_allocs before, after;
+    struct sim_peer p, q, r;
+    struct socket *l;
+    long objects;
+    int used, n, i, fd, freed, err;
+
+    coreid = cpu;
+    used = fds_used(cpu);
+    /* The rest of the table holds epolls, which close releases. */
+    for (n = 0; n < CORE_MAX_SOCKS - used; n++) {
+        fillers[n] = ix_epoll_create(1);
+        CHECK(fillers[n] >= cpu * CORE_MAX_SOCKS && fillers[n] < (cpu + 1) * CORE_MAX_SOCKS);
+    }
+    CHECK(fds_used(cpu) == CORE_MAX_SOCKS);
+    snap_tables();
+
+    errno = 0;
+    fd = ix_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    err = errno;
+    CHECK(tables_unchanged());
+    CHECK(fd == -1 && err == EMFILE);
+    errno = 0;
+    fd = ix_epoll_create(1);
+    err = errno;
+    CHECK(tables_unchanged());
+    CHECK(fd == -1 && err == EMFILE);
+
+    sim_dp_allocs(&before);
+    objects = sim_socket_allocs();
+    sim_peer_init(&p, peer_port);
+    sim_peer_connect(&p, port);
+    WAIT(p.established && (ready(ep, listener) & EPOLLIN));
+    l = sock_of(listener);
+    CHECK(l->data.listener.pend_cnt == 1);
+    ix_flush();
+    CHECK(karr->len == 0);
+    errno = 0;
+    CHECK(ix_accept(listener, NULL, NULL) == -1 && errno == EMFILE);
+    /* Neither queued any more nor owned by a socket... */
+    CHECK(l->data.listener.pend_cnt == 0 && STAILQ_EMPTY(&l->data.listener.pendings));
+    CHECK(ready(ep, listener) == 0);
+    CHECK(sim_socket_allocs() == objects);
+    /* ...but reset, its close return naming no descriptor: cookie 0, the
+     * cookie before accept, is descriptor 0 (CPU 0's epoll here). */
+    CHECK(karr->len == 1 && karr->descs[0].sysnr == KSYS_TCP_CLOSE);
+    ix_flush();
+    CHECK(karr->len == 0 && ((struct bsys_ret *) &karr->descs[0])->cookie == (uint64_t) -1);
+    CHECK(tables_unchanged());
+    WAIT(p.got_rst);
+    CHECK(is_state(&p, "NONE"));
+    sim_dp_allocs(&after);
+    CHECK(after.tcp_pcb == before.tcp_pcb && after.api == before.api && after.id == before.id);
+    CHECK(ix_accept(listener, NULL, NULL) == -1 && errno == EAGAIN);
+    CHECK(tables_unchanged() && fds[0].type == FD_EPOLL);
+
+    /* One close makes room for accept()... */
+    freed = fillers[n / 2];
+    CHECK(ix_close(freed) == 0);
+    CHECK(fds[freed].type == FD_UNUSED && fds_used(cpu) == CORE_MAX_SOCKS - 1);
+    sim_peer_init(&q, peer_port + 1);
+    sim_peer_connect(&q, port);
+    WAIT(q.established && (ready(ep, listener) & EPOLLIN));
+    fd = ix_accept(listener, NULL, NULL);
+    CHECK(fd == freed && fds[fd].owner == cpu);
+    errno = 0;
+    CHECK(ix_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) == -1 && errno == EMFILE);
+    CHECK(fcntl_va(fd, F_SETFL, O_NONBLOCK) == 0);
+    watch(ep, fd, ALL_EV);
+    WAIT(ready(ep, fd) & EPOLLOUT);
+    sim_peer_send(&q, "abc", 3);
+    WAIT(ready(ep, fd) & EPOLLIN);
+    CHECK(ix_recv(fd, buf, sizeof(buf), 0) == 3 && !memcmp(buf, "abc", 3));
+    CHECK(ix_close(fd) == 0);
+    /* The close return releases the descriptor on its own CPU. */
+    ix_flush();
+    CHECK(fds[freed].type == FD_UNUSED);
+
+    /* ...and for socket(), connected so that close releases it. */
+    sim_peer_init(&r, refuse_port);
+    r.listen = SIM_PEER_REFUSE;
+    dst.sin_addr.s_addr = htonl(SIM_PEER_IP);
+    fd = ix_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(fd == freed && fds[fd].owner == cpu);
+    CHECK(ix_connect(fd, (struct sockaddr *) &dst, sizeof(dst)) == -1 && errno == EINPROGRESS);
+    watch(ep, fd, ALL_EV);
+    WAIT(ready(ep, fd) & EPOLLERR);
+    CHECK(so_error(fd) == ECONNREFUSED);
+    CHECK(ix_close(fd) == 0);
+    ix_flush();
+    CHECK(fds[freed].type == FD_UNUSED);
+
+    for (i = 0; i < n; i++)
+        if (fillers[i] != freed)
+            CHECK(ix_close(fillers[i]) == 0);
+    CHECK(fds_used(cpu) == used);
+    coreid = 0;
+
+    sim_peer_fin(&q);
+    run(5);
+    sim_peer_fini(&p);
+    sim_peer_fini(&q);
+    sim_peer_fini(&r);
+    check_released();
+}
+
+/* Case 14: an IX CPU out of descriptors. The two CPUs are the socket
+ * layer's descriptor tables (its coreid), taking turns on this thread over
+ * the one simulated dataplane CPU. */
+static void case_descriptor_exhaustion(void)
+{
+    begin("case 14a (socket-layer CPU 1 without a free descriptor: EMFILE, no slot of CPU 0 "
+          "written, the refused connection reset and released, room after one close)");
+    exhaust_cpu(1, ep1, lfd1, IX_PORT1, 40141, 9141);
+    pass();
+
+    begin("case 14b (socket-layer CPU 0 without a free descriptor: the same, no slot of CPU 1 "
+          "written)");
+    exhaust_cpu(0, epfd, lfd, IX_PORT, 40144, 9144);
+    pass();
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -956,6 +1120,7 @@ static const struct {
     { "9", case_close_after_shut_wr },
     { "10", case_errors },
     { "13", case_timeouts },
+    { "14", case_descriptor_exhaustion },
 };
 
 /* Without arguments every case runs; otherwise only the numbered ones. */
@@ -982,7 +1147,19 @@ int main(int argc, char **argv)
     CHECK(ix_listen(lfd, 64) == 0);
     watch(epfd, lfd, EPOLLIN);
     keeper_fd = accept_conn(&keeper, 40000);
-    /* The listener and the keeper stay open; every case returns to this. */
+    /* The socket layer's CPU 1, on this thread: an epoll and a listener in
+     * its own descriptor range. */
+    coreid = 1;
+    ep1 = ix_epoll_create(64);
+    CHECK(ep1 == CORE_MAX_SOCKS);
+    lfd1 = ix_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(lfd1 == CORE_MAX_SOCKS + 1);
+    addr.sin_port = htons(IX_PORT1);
+    CHECK(ix_bind(lfd1, (struct sockaddr *) &addr, sizeof(addr)) == 0);
+    CHECK(ix_listen(lfd1, 64) == 0);
+    watch(ep1, lfd1, EPOLLIN);
+    coreid = 0;
+    /* The listeners and the keeper stay open; every case returns to this. */
     sim_dp_allocs(&baseline);
 
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

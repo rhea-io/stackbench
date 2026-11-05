@@ -421,12 +421,32 @@ int ix_sock_accept(struct socket *s, struct sockaddr *addr, socklen_t *addrlen) 
     assert(s->data.listener.pend_cnt > 0);
     assert(!STAILQ_EMPTY(&s->data.listener.pendings));
 
+    candidate = STAILQ_FIRST(&s->data.listener.pendings);
+
     if ((newfd = ix_socket_alloc(&new_sock)) < 0) {
-        errno = ENOMEM;
+        /* No descriptor (EMFILE). lwIP has already established the
+         * connection and IX cannot reject it, so it is reset as
+         * on_tcp_knock resets one beyond the backlog, never left queued
+         * without an owner. */
+        int error = errno;
+        hid_t handle = candidate->handle;
+
+        STAILQ_REMOVE_HEAD(&s->data.listener.pendings, entry);
+        s->data.listener.pend_cnt--;
+        if (s->data.listener.pend_cnt == 0) {
+            ix_epoll_clear(s, EPOLLIN);
+        }
+        free_id_tuple(candidate->id);
+        free_socket_pending(candidate);
+
+        socket_unlock(s);
+        ix_tcp_close(handle, 1);
+        socket_lock(s);
+
+        /* A flush in ix_tcp_close may have set errno. */
+        errno = error;
         return -1;
     }
-
-    candidate = STAILQ_FIRST(&s->data.listener.pendings);
 
     new_sock->type = SOCK_CONNECTION;
     new_sock->ep_events = 0;
