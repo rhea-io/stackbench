@@ -9,7 +9,7 @@ let
   client = import ./client.nix { inherit pkgs lib; };
   engine = import ./engine.nix { inherit pkgs lib libs socket-mux; };
   conformance = import ./conformance.nix { inherit pkgs lib libs socket-mux engine; };
-  variant = import ./variant.nix { inherit pkgs lib libs socket-mux core engine; };
+  variant = import ./variant.nix { inherit pkgs lib core engine model client; };
 
   # Socket-mux backends the gRPC EventEngine has been ported to.
   implementedBackends = [ "linux" ];
