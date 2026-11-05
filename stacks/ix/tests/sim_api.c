@@ -1,17 +1,42 @@
 /*
  * SIMULATED: the production tcp_api.c with the harness's pools. Its own
  * frame output is replaced by sim_dp.c's tcp_output_packet(), and user
- * memory is ordinary heap memory instead of the Dune IOMAP range.
+ * memory is ordinary heap memory instead of the Dune IOMAP range. Each
+ * step of bsys_tcp_connect() that can fail can be made to fail.
  */
 #include <assert.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <rte_mempool.h>
 #include <rte_ring.h>
 #include <rte_thash.h>
 #include <ix/uaccess.h>
+
+#include "sim.h"
+
+/* bsys_tcp_connect()'s steps made to fail, by enum sim_connect_step. */
+static int sim_step_failures[SIM_CONNECT_STEPS];
+
+static int sim_step_fails(int step)
+{
+	if (!sim_step_failures[step])
+		return 0;
+	sim_step_failures[step]--;
+	return 1;
+}
+
+/* A fault on the caller's tuple, as copy_from_user() reports it. */
+static int sim_copy_from_user(void *src, void *dst, size_t len)
+{
+	if (sim_step_fails(SIM_CONNECT_COPY))
+		return -EFAULT;
+	memcpy(dst, src, len);
+	return 0;
+}
+
 #define uaccess_okay(addr, len) ((void) (addr), (void) (len), true)
-#define copy_from_user(src, dst, len) (memcpy((dst), (src), (len)), 0)
+#define copy_from_user(src, dst, len) sim_copy_from_user((src), (dst), (len))
 
 /* Every RSS hash tcp_api.c computes is counted: what a connect costs. */
 static unsigned long sim_rss_hash_count;
@@ -51,13 +76,30 @@ static struct rte_mempool *sim_mempool_create(const char *name, unsigned n, unsi
 #define rte_ring_create sim_ring_create
 #define rte_mempool_create sim_mempool_create
 #define tcp_output_packet sim_unused_tcp_output_packet
+#define tcp_new sim_tcp_new
+#define tcp_bind sim_tcp_bind
 #include "../dp/net/tcp_api.c"
+#undef tcp_bind
+#undef tcp_new
 #undef tcp_output_packet
 #undef rte_mempool_create
 #undef rte_ring_create
 #undef rte_softrss
 
-#include "sim.h"
+struct tcp_pcb *tcp_new(struct eth_fg *cur_fg);
+err_t tcp_bind(struct eth_fg *cur_fg, struct tcp_pcb *pcb, ip_addr_t *ipaddr, u16_t port);
+
+/* tcp_new() as if tcp_alloc() found no free PCB. */
+struct tcp_pcb *sim_tcp_new(struct eth_fg *cur_fg)
+{
+	return sim_step_fails(SIM_CONNECT_TCP_NEW) ? NULL : tcp_new(cur_fg);
+}
+
+/* tcp_bind() failing where it can, before it binds anything. */
+err_t sim_tcp_bind(struct eth_fg *cur_fg, struct tcp_pcb *pcb, ip_addr_t *ipaddr, u16_t port)
+{
+	return sim_step_fails(SIM_CONNECT_BIND) ? ERR_VAL : tcp_bind(cur_fg, pcb, ipaddr, port);
+}
 
 #define SIM_APIS 1024
 #define SIM_PAYLOAD_SIZE 4096 /* PBUF_WITH_PAYLOAD_SIZE in dp/lwip/misc.c */
@@ -107,6 +149,13 @@ int simulated_mempool_get(struct rte_mempool *pool, void **object)
 {
 	size_t size;
 	unsigned i;
+
+	/* Like a DPDK pool without a free object. */
+	if ((pool == id_mempool && sim_step_fails(SIM_CONNECT_ID)) ||
+	    (pool == pcb_mempool && sim_step_fails(SIM_CONNECT_API))) {
+		*object = NULL;
+		return -1;
+	}
 
 	if (pool == pcb_mempool) {
 		for (i = 0; i < SIM_APIS; i++) {
@@ -187,6 +236,21 @@ void mem_free(void *object)
 void sim_fail_payload_allocs(int n)
 {
 	sim_payload_failures = n;
+}
+
+void sim_fail_connect_step(int step)
+{
+	assert(step >= 0 && step < SIM_CONNECT_STEPS);
+	sim_step_failures[step]++;
+}
+
+int sim_failures_pending(void)
+{
+	int step, n = sim_payload_failures;
+
+	for (step = 0; step < SIM_CONNECT_STEPS; step++)
+		n += sim_step_failures[step];
+	return n;
 }
 
 /* Frames the peer sends are not IX allocations under test. */

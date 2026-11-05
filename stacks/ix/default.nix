@@ -31,7 +31,8 @@ let
       # two socket-layer CPUs. A second binary from the same objects checks
       # outbound source ports with two simulated IX CPUs, also their release
       # by TIME_WAIT expiry and the LAST_ACK limit, closes before a connect
-      # returns, and listener closes across both CPUs' flow groups.
+      # returns, each failure exit of a connect (forced by the harness), and
+      # listener closes across both CPUs' flow groups.
       halfCloseTest = selectedStdenv.mkDerivation {
         pname = "ix-half-close-test";
         version = "0.0.1";

@@ -1074,16 +1074,38 @@ static inline struct eth_fg *return_path_fg(const struct ip_tuple *id)
 	return fgs[rte_softrss((uint32_t*) &tuple, RTE_THASH_V4_L4_LEN, dpdk_rss_key) % nr_flow_groups[0]];
 }
 
+/*
+ * free_tuple_port - releases the source port alloc_port() gave @tuple
+ *
+ * A hint target's port goes back to this CPU's hint pool, as free_port()
+ * does once the PCB knows its remote end.
+ */
+static void free_tuple_port(const struct ip_tuple *tuple)
+{
+	if (tuple->dst_ip == ntohl(hint_target.sin_addr.s_addr) && tuple->dst_port == ntohs(hint_target.sin_port))
+		free_port_with_hint(tuple->src_port);
+	else
+		_free_port(tuple->src_port);
+}
+
+/*
+ * A failed connect releases everything it allocated, and its return is the
+ * only one to name @cookie: no event does, so none can reach a descriptor
+ * the socket layer releases at that return.
+ */
 long bsys_tcp_connect(struct ip_tuple __user *id, unsigned long cookie)
 {
 	err_t err;
 	struct ip_tuple* tmp;
 	struct ip_addr addr;
 	struct tcp_pcb *pcb;
-	struct tcpapi_pcb *api;
+	struct tcpapi_pcb *api = NULL;
 
-	rte_mempool_get(id_mempool, (void **)&tmp);
-	if (unlikely(!tmp)) {
+	/* Failed returns name the connecting descriptor too, never the
+	 * previous command's. */
+	percpu_get(syscall_cookie) = cookie;
+
+	if (unlikely(rte_mempool_get(id_mempool, (void **)&tmp))) {
 		return -RET_FAULT;
 	}
 
@@ -1092,9 +1114,8 @@ long bsys_tcp_connect(struct ip_tuple __user *id, unsigned long cookie)
 	log_debug("tcpapi: bsys_tcp_connect() - id %p, cookie %lx\n",
 		  id, cookie);
 
-	percpu_get(syscall_cookie) = cookie;
-
 	if (unlikely(copy_from_user(id, tmp, sizeof(struct ip_tuple)))) {
+		rte_mempool_put(id_mempool, tmp);
 		return -RET_FAULT;
 	}
 
@@ -1126,13 +1147,13 @@ long bsys_tcp_connect(struct ip_tuple __user *id, unsigned long cookie)
 
 	tcp_nagle_disable(pcb);
 
-	rte_mempool_get(pcb_mempool, (void**) &api);
-	api->allocated = 1;
-	log_debug("allocate pcb_api: %p\n", api);
-	if (unlikely(!api)) {
+	if (unlikely(rte_mempool_get(pcb_mempool, (void**) &api))) {
 		log_info("tcpapi: bsys_tcp_connect() - no more api pcb\n");
+		api = NULL;
 		goto connect_fail;
 	}
+	api->allocated = 1;
+	log_debug("allocate pcb_api: %p\n", api);
 
 	api->pcb = pcb;
 	api->alive = true;
@@ -1187,9 +1208,24 @@ long bsys_tcp_connect(struct ip_tuple __user *id, unsigned long cookie)
 	return api->handle;
 
 connect_fail:
-	tcp_abort(fg, pcb);
+	/* No SYN was queued: the PCB is still CLOSED, and tcp_close() frees it
+	 * at once without an on_err that could report the API object's death
+	 * under the cookie; its callback argument is cleared all the same.
+	 * lwIP keeps the source port (reuse_port) for the tuple to release:
+	 * free_port() tells a hint target's port only once tcp_connect() has
+	 * set the remote end. */
+	assert(pcb->state == CLOSED);
+	tcp_arg(pcb, NULL);
+	pcb->reuse_port = true;
+	tcp_close(fg, pcb);
+	if (api) {
+		api->allocated = 0;
+		rte_mempool_put(pcb_mempool, api);
+		log_debug("release pcb_api: %p\n", api);
+	}
 pcb_fail:
-
+	free_tuple_port(tmp);
+	rte_mempool_put(id_mempool, tmp);
 	return -RET_NOMEM;
 }
 

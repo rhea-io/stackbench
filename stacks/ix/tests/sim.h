@@ -91,6 +91,23 @@ void sim_dp_allocs(struct sim_allocs *a);
 long sim_socket_allocs(void);
 /* Fail the next @n payload-pbuf allocations (a FIN's header pbuf). */
 void sim_fail_payload_allocs(int n);
+/* Steps of bsys_tcp_connect() that can fail, each a failure exit of its
+ * own. Production's tcp_alloc() panics instead of letting tcp_new() fail,
+ * and its tcp_bind() cannot fail on a new PCB and an allocated port; the
+ * harness fails both as their caller sees them. */
+enum sim_connect_step {
+    SIM_CONNECT_ID,      /* allocating the ID tuple */
+    SIM_CONNECT_COPY,    /* copying the caller's tuple */
+    SIM_CONNECT_TCP_NEW, /* tcp_new() */
+    SIM_CONNECT_API,     /* allocating the API object */
+    SIM_CONNECT_BIND,    /* tcp_bind() */
+    SIM_CONNECT_STEPS
+};
+/* Fail @step the next time a connect reaches it. */
+void sim_fail_connect_step(int step);
+/* Failures armed by sim_fail_connect_step() or sim_fail_payload_allocs()
+ * that nothing has met yet. */
+int sim_failures_pending(void);
 
 /* RSS hashes tcp_api.c computed so far. */
 unsigned long sim_rss_hashes(void);

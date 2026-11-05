@@ -10,7 +10,9 @@
  * sim_dp.c's scripted peer on an in-memory network, whose segments reach the
  * flow group RSS steers them to, and close them through TIME_WAIT expiry or
  * the slow timer's LAST_ACK limit on a manual clock. Case 8 closes sockets
- * whose connect has not returned yet, next to a connection holding handle 0.
+ * whose connect has not returned yet, next to a connection holding handle 0,
+ * and fails such connects at each failure exit of bsys_tcp_connect(), which
+ * the harness forces (sim_fail_connect_step, sim_fail_payload_allocs).
  * Case 9 closes listeners: one on CPU 0 with handshakes on several of its
  * flow groups next to CPU 1's, and one with more pending connections than a
  * socket-layer batch has room for. The two CPUs take turns on one thread;
@@ -837,6 +839,164 @@ static void close_pending(int ep, int mode)
     check_keeper();
 }
 
+/* bsys_tcp_connect()'s failure exits: sim.h's failing steps, then these. */
+enum { EXIT_NO_PORT = SIM_CONNECT_STEPS, EXIT_SYN };
+
+struct connect_exit {
+    const char *name;
+    int exit;
+    long ret; /* the connect's return */
+    int err;  /* SO_ERROR of a socket left open, or -1 for any error */
+    int hint; /* also run against the hint target, with its own port pool */
+};
+
+/* The descriptor event @e names, or -1. */
+static long event_cookie(const struct bsys_desc *e)
+{
+    switch (e->sysnr) {
+    case USYS_TCP_CONNECTED:
+    case USYS_TCP_RECV:
+    case USYS_TCP_SENT:
+    case USYS_TCP_DEAD:
+        return (long) e->argb;
+    default:
+        return -1;
+    }
+}
+
+/* No event of the last loop names @fd, and no command is queued whose
+ * return could. */
+static void check_quiet(int fd)
+{
+    struct bsys_arr *events = percpu_get(usys_arr);
+    unsigned long i;
+
+    for (i = 0; i < events->len; i++)
+        CHECK(event_cookie(&events->descs[i]) != fd);
+    CHECK(karr->len == 0);
+}
+
+/* socket() hands out @fd again after its connect failed. The next loops
+ * leave that socket alone, in the epoll, and it then carries a connection. */
+static void check_reused(int ep, int fd)
+{
+    const struct dest *d = &dests[0];
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(d->ip),
+        .sin_port = htons(d->port),
+    };
+    struct linger lg = { .l_onoff = 1, .l_linger = 0 };
+    struct epoll_event ev = { .events = EPOLLIN | EPOLLOUT | EPOLLRDHUP };
+    struct sim_peer p;
+    long objects = sim_socket_allocs();
+    int i;
+
+    CHECK(ix_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0) == fd);
+    ev.data.fd = fd;
+    CHECK(ix_epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev) == 0);
+    for (i = 0; i < 3; i++) {
+        ix_loop();
+        check_quiet(fd);
+    }
+    CHECK(so_error(fd) == 0 && ix_epoll_wait(ep, &ev, 1, 0) == 0);
+
+    sim_peer_init(&p, d->port);
+    p.listen = SIM_PEER_ACCEPT;
+    CHECK(ix_connect(fd, (struct sockaddr *) &addr, sizeof(addr)) == -1 && errno == EINPROGRESS);
+    WAIT(p.established && is_state(&p, "ESTABLISHED"));
+    CHECK(ix_epoll_wait(ep, &ev, 1, 0) == 1 && ev.data.fd == fd && (ev.events & EPOLLOUT));
+    CHECK(ix_send(fd, "r", 1, 0) == 1);
+    WAIT(p.rx_len == 1);
+    CHECK(p.rx[0] == 'r' && !p.got_rst);
+    CHECK(ix_setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) == 0);
+    CHECK(ix_close(fd) == 0);
+    WAIT(p.got_rst && sim_socket_allocs() == objects);
+    sim_peer_fini(&p);
+}
+
+/* A connect to @d made to fail at @x, its socket closed before the return
+ * if @closed or left open: the return names the descriptor, nothing else
+ * ever does, and the connect keeps nothing. */
+static void fail_connect(int ep, const struct connect_exit *x, const struct dest *d, int closed)
+{
+    static int ports[65536];
+    struct sockaddr_in addr = {
+        .sin_family = AF_INET,
+        .sin_addr.s_addr = htonl(d->ip),
+        .sin_port = htons(d->port),
+    };
+    struct epoll_event ev = { .events = EPOLLIN | EPOLLOUT | EPOLLRDHUP };
+    struct sim_allocs before, after;
+    struct bsys_ret *r;
+    long objects, ports_held;
+    int fd, n = 0, pcbs, hint_port = -1, recycled = 0, room = 0, room2;
+
+    on_cpu(0);
+    CHECK(karr->len == 0);
+    sim_dp_allocs(&before);
+    objects = sim_socket_allocs();
+    ports_held = sim_ports_held();
+    pcbs = sim_pcbs();
+    if (x->exit == EXIT_NO_PORT)
+        n = take_all(d, ports);
+    if (d == &hint) {
+        hint_port = sim_hint_next_port();
+        CHECK(hint_port > 0);
+        recycled = sim_hint_recycled(hint_port, &room);
+    }
+
+    fd = ix_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(fd >= 0);
+    ev.data.fd = fd;
+    CHECK(ix_epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev) == 0);
+    CHECK(ix_connect(fd, (struct sockaddr *) &addr, sizeof(addr)) == -1 && errno == EINPROGRESS);
+    CHECK(karr->len == 1 && karr->descs[0].sysnr == KSYS_TCP_CONNECT);
+    if (closed)
+        CHECK(ix_close(fd) == 0);
+    if (x->exit == EXIT_SYN)
+        sim_fail_payload_allocs(1); /* the SYN's header pbuf */
+    else if (x->exit != EXIT_NO_PORT)
+        sim_fail_connect_step(x->exit);
+
+    ix_loop();
+    /* This connect met the failure... */
+    CHECK(sim_failures_pending() == 0);
+    check_quiet(fd);
+    /* ...and its return, the only one of the loop, names the descriptor. */
+    r = (struct bsys_ret *) &karr->descs[0];
+    CHECK(r->sysnr == KSYS_TCP_CONNECT && r->cookie == (uint64_t) fd && r->ret == x->ret);
+    if (closed) {
+        CHECK(sim_socket_allocs() == objects);
+    } else {
+        CHECK(x->err < 0 ? so_error(fd) != 0 : so_error(fd) == x->err);
+        memset(&ev, 0, sizeof(ev));
+        CHECK(ix_epoll_wait(ep, &ev, 1, 0) == 1 && ev.data.fd == fd && (ev.events & EPOLLERR));
+        /* No connection: the close frees the socket at once. */
+        CHECK(karr->len == 0 && ix_close(fd) == 0 && karr->len == 0);
+        CHECK(sim_socket_allocs() == objects);
+    }
+    CHECK(ix_epoll_wait(ep, &ev, 1, 0) == 0);
+
+    if (x->exit == EXIT_NO_PORT)
+        release_all(d, ports, n);
+    if (hint_port > 0) {
+        /* The port is back in this CPU's hint pool; a chunk it fills is
+         * queued for reuse. */
+        n = sim_hint_recycled(hint_port, &room2);
+        CHECK(room > 1 ? n == recycled + 1 : room2 > room);
+    }
+    CHECK(sim_pcbs() == pcbs && sim_ports_held() == ports_held);
+    sim_dp_allocs(&after);
+    CHECK(same_allocs(&before, &after));
+
+    check_reused(ep, fd);
+    CHECK(sim_pcbs() == pcbs && sim_ports_held() == ports_held);
+    sim_dp_allocs(&after);
+    CHECK(same_allocs(&before, &after));
+    check_keeper();
+}
+
 static void case_close_while_connecting(void)
 {
     static const struct {
@@ -853,6 +1013,21 @@ static void case_close_while_connecting(void)
                            "released at its return)" },
         { PENDING_LINGER, "case 8e (the same with SO_LINGER {1,0}: the returned handle is "
                           "reset)" },
+    };
+    static const struct connect_exit exits[] = {
+        { "case 8f (bsys_tcp_connect without an ID tuple: closed before the return or left "
+          "open, the failed return is all that names the descriptor, a socket reusing it is "
+          "untouched, and every count is back)", SIM_CONNECT_ID, -RET_FAULT, -1, 0 },
+        { "case 8g (the same with the caller's tuple faulting)", SIM_CONNECT_COPY, -RET_FAULT,
+          -1, 0 },
+        { "case 8h (the same without a source port)", EXIT_NO_PORT, -RET_ADDRNOTAVAIL,
+          EADDRNOTAVAIL, 0 },
+        { "case 8i (the same with tcp_new failing, also to the hint target: its port goes "
+          "back to the hint pool)", SIM_CONNECT_TCP_NEW, -RET_NOMEM, ENOMEM, 1 },
+        { "case 8j (the same without an API object)", SIM_CONNECT_API, -RET_NOMEM, ENOMEM, 1 },
+        { "case 8k (the same with tcp_bind failing)", SIM_CONNECT_BIND, -RET_NOMEM, ENOMEM, 1 },
+        { "case 8l (the same with tcp_connect's SYN not queued for want of a pbuf: no dead "
+          "event)", EXIT_SYN, -RET_NOMEM, ENOMEM, 1 },
     };
     struct linger lg = { .l_onoff = 1, .l_linger = 0 };
     struct sim_allocs keeper_allocs;
@@ -882,6 +1057,16 @@ static void case_close_while_connecting(void)
         close_pending(ep, subcases[i].mode);
         pass();
     }
+    for (i = 0; i < sizeof(exits) / sizeof(exits[0]); i++) {
+        begin(exits[i].name);
+        fail_connect(ep, &exits[i], &dests[0], 1);
+        fail_connect(ep, &exits[i], &dests[0], 0);
+        if (exits[i].hint) {
+            fail_connect(ep, &exits[i], &hint, 1);
+            fail_connect(ep, &exits[i], &hint, 0);
+        }
+        pass();
+    }
 
     begin("case 8 (teardown)");
     CHECK(ix_close(ep) == 0);
@@ -897,6 +1082,25 @@ static void case_close_while_connecting(void)
 static int syn_fg(int peer_port)
 {
     return nic_hash(SIM_PEER_IP, SIM_IX_IP, peer_port, LISTEN_PORT) % nr_flow_groups[0];
+}
+
+/* IX's PCB of the handshake from @peer_port to LISTEN_PORT, or NULL. */
+static struct tcp_pcb *handshake_pcb(int peer_port)
+{
+    struct eth_fg *fg = fgs[syn_fg(peer_port)];
+    struct hlist_node *cur, *n;
+
+    hlist_for_each(&fg->active_buckets, cur) {
+        struct tcp_hash_entry *he = hlist_entry(cur, struct tcp_hash_entry, hash_link);
+
+        hlist_for_each(&he->pcbs, n) {
+            struct tcp_pcb *pcb = hlist_entry(n, struct tcp_pcb, link);
+
+            if (pcb->local_port == LISTEN_PORT && pcb->remote_port == peer_port)
+                return pcb;
+        }
+    }
+    return NULL;
 }
 
 /* @nr peer ports from @from on whose segments reach CPU index @cpu, on as
@@ -973,11 +1177,14 @@ static void case_listener_handshakes(void)
     int ports0[HANDSHAKES0 + 1], ports1[HANDSHAKES1];
     struct ip_tuple id = { .src_port = LISTEN_PORT };
     struct sim_allocs before, after;
+    struct tcp_pcb *lent;
+    void *own, *api0;
     long objects, l1;
     int fd, i, next;
 
     begin("case 9a (a listener on CPU 0 closed with handshakes in SYN_RCVD on several of its "
-          "flow groups: each is reset, CPU 1's handshakes on its own flow groups are untouched)");
+          "flow groups: each is reset; the close walks no flow group of CPU 1, whose "
+          "handshakes are untouched, even one given CPU 0's listener as callback argument)");
     CHECK(sim_pcbs() == 0);
     next = peer_ports(1, 20000, HANDSHAKES1, 1, ports1);
     peer_ports(0, next, HANDSHAKES0 + 1, 1, ports0);
@@ -1015,6 +1222,16 @@ static void case_listener_handshakes(void)
         CHECK(is_state(&p0[i], "SYN_RCVD") && sim_fg_pcbs(fgs[syn_fg(ports0[i])]) == 1);
     CHECK(cpu_pcbs(0) == HANDSHAKES0 && cpu_pcbs(1) == HANDSHAKES1);
 
+    /* One of CPU 1's handshakes takes CPU 0's listener as callback
+     * argument, as only CPU 0's own handshakes have it: only by walking
+     * CPU 1's flow groups could CPU 0's close reset it. */
+    lent = handshake_pcb(ports1[0]);
+    CHECK(lent && fgs[syn_fg(ports1[0])]->cur_cpu == cpu_ids[1]);
+    own = lent->callback_arg;
+    api0 = handshake_pcb(ports0[0])->callback_arg;
+    CHECK(own && sim_api_handle(own) == l1 && sim_api_handle(api0) >= 0 && api0 != own);
+    lent->callback_arg = api0;
+
     /* The peers now receive what IX sends. */
     for (i = 0; i < HANDSHAKES0; i++)
         p0[i].blackhole = 0;
@@ -1022,6 +1239,10 @@ static void case_listener_handshakes(void)
     CHECK(ix_close(fd) == 0);
     ix_flush();
     CHECK(cpu_pcbs(0) == 0);
+    /* CPU 0's listener is gone; the handshake lent its API object is not. */
+    CHECK(sim_api_handle(api0) == -1);
+    CHECK(handshake_pcb(ports1[0]) == lent && lent->state == SYN_RCVD && lent->callback_arg == api0);
+    lent->callback_arg = own;
     for (i = 0; i < HANDSHAKES0; i++)
         CHECK(is_state(&p0[i], "NONE"));
     WAIT(all_reset(p0, HANDSHAKES0));
