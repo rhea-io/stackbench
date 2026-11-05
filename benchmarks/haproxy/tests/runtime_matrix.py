@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
-"""Live HAProxy runtime matrix on real mlx5 SR-IOV VFs, for the six backends.
+"""Live HAProxy runtime matrix on real mlx5 SR-IOV VFs, for the ten backends.
 
     runtime_matrix.py (--all | --backend B [--backend B ...]) [--workers 1,2]
                       [--profile KNOT_PROFILE] [--plan] [--timeout S] [--build-timeout S]
 
-Each backend runs at each supported owner count (F-Stack one, the others one
-and two) in its own fresh VM. Every VM leases the two VFs of Knot's mlx5
-provisioning. HAProxy runs on the first VF with the selected variant. An
-independent upstream and the clients run in the second VF's namespace
-(runtime_guest.py, runtime_peer.py), so every proxied connection is a real
-outbound TCP connection through the selected stack and the VF. F-Stack must
-also refuse a second owner explicitly. A failed case does not stop the
-matrix. Uncertain cleanup stops it at once, and no later VM is leased. The
-summary is printed, and the exit status is non-zero if any case failed.
+Each backend runs at each supported owner count (F-Stack and Demikernel one,
+the others one and two) in its own fresh VM. Every VM leases the two VFs of
+Knot's mlx5 provisioning. HAProxy runs on the first VF with the selected
+variant. An independent upstream and the clients run in the second VF's
+namespace (runtime_guest.py, runtime_peer.py), so every proxied connection is
+a real outbound TCP connection through the selected stack and the VF.
+F-Stack and Demikernel must also refuse a second owner explicitly. On
+Caladan, the stack-executor's live worker-TLS probe
+(frameworks.stack-executor.caladan.tests.worker-tls) runs before HAProxy, and
+the signal masks of Caladan's kernel threads are read during HAProxy's run.
+A failed case does not stop the matrix. Uncertain cleanup stops it at once,
+and no later VM is leased. The summary is printed, and the exit status is
+non-zero if any case failed.
 
 Profile: without --profile, Knot's validated host profile is discovered by
 schema under <git-common-dir>/herder/runs/*/mlx5-profile.json. HAProxy's own
 profile is derived from it (same PF, seed assets, hardware lock and
-repository root; the six HAProxy backends). That profile and all artifacts
+repository root; the ten HAProxy backends). That profile and all artifacts
 are kept in the Git-ignored <main checkout>/.cache/haproxy-mlx5/. The run
 needs passwordless sudo: the hardware part runs as 'sudo -n'. Before it, a
 read-only preflight names every missing prerequisite; it looks at root-only
@@ -59,7 +63,7 @@ import uuid
 HERE = Path(__file__).resolve().parent
 KNOT = HERE.parents[1] / "knot/tests"
 
-from build_matrix import BACKENDS as BUILT, ROOT, backend_name, build, nix_build, positive  # noqa: E402  (HAProxy's)
+from build_matrix import BACKENDS, ROOT, backend_name, build, nix_build, positive  # noqa: E402  (HAProxy's)
 import runtime_peer  # noqa: E402
 
 
@@ -89,17 +93,21 @@ from mlx5_common import (CANCELLATION_SIGNALS, Commands, Failure, defer_cancella
 
 PF = mlx5_vm.PF
 SCHEMA = "stackbench-haproxy-mlx5-v1"
-# The backends this live matrix provisions. build_matrix.py builds more
-# (mtcp, ix, demikernel and caladan), which it does not run yet.
-BACKENDS = ("linux", "gvisor", "tas", "vpp", "fstack", "seastar")
-require(set(BACKENDS) <= set(BUILT), "the live matrix names a backend build_matrix.py does not build")
 KNOT_SCHEMA = "stackbench-knot-mlx5-v1"
-WORKERS_BY_BACKEND = {backend: [1] if backend == "fstack" else [1, 2] for backend in BACKENDS}
-UNSUPPORTED_OWNER_CHECKS = [dict(backend="fstack", workers=2)]
+# F-Stack and Demikernel run exactly one owner (default.nix fstackOwnerRule)
+SINGLE_OWNER = ("fstack", "demikernel")
+WORKERS_BY_BACKEND = {backend: [1] if backend in SINGLE_OWNER else [1, 2] for backend in BACKENDS}
+UNSUPPORTED_OWNER_CHECKS = [dict(backend=backend, workers=2) for backend in SINGLE_OWNER]
 # runs its guest's explicit rejection of a second owner (runtime_guest.SINGLE_OWNER)
 REJECTING = tuple(check["backend"] for check in UNSUPPORTED_OWNER_CHECKS)
 # whose native daemon the guest watches and captures (runtime_guest.WATCHED)
 WATCHED = ("tas",)
+# whose owners run on native TLS blocks of their own: the guest runs the live
+# worker-TLS probe and reads the kernel threads' signal masks
+# (runtime_guest.NATIVE_TLS)
+NATIVE_TLS = ("caladan",)
+# the stack-executor's live worker-TLS probe, bin/worker-tls-probe
+WORKER_TLS = ".#frameworks.stack-executor.caladan.tests.worker-tls"
 POLICY_FLAGS = (("require_real_hardware", True), ("allow_skipped_backends", False),
                 ("allow_host_management_changes", False), ("allow_external_harness_execution", False))
 STATE = Path(".cache/haproxy-mlx5")  # in the main checkout, Git-ignored
@@ -115,9 +123,9 @@ SOURCES = [*STAGED.values(), HERE / "runtime_matrix.py", HERE / "build_matrix.py
 # before its deadline (mlx5_vm.Case), then restoration has its own <finish>
 # envelope.
 TIMES = dict(lease=30, boot=120, stage=100, guest_grace=20, collect=30, reserve=60, finish=120)
-CHECK_SECONDS = 4 * 3600         # the runtime-matrix check's timeout
+CHECK_SECONDS = 8 * 3600         # the runtime-matrix check's timeout
 WRAPPER_GRACE = 180              # mlx5_vm.wait_host beyond the run timeout
-MARGIN_SECONDS = 900             # left of the check's timeout by the worst-case run
+MARGIN_SECONDS = 1800            # left of the check's timeout by the worst-case run
 # admission, builds and the whole matrix
 DEFAULT_TIMEOUT = CHECK_SECONDS - MARGIN_SECONDS - WRAPPER_GRACE
 MIN_BUILD_SECONDS = 600
@@ -126,9 +134,11 @@ SLACK_SECONDS = 120
 
 def guest_seconds(backend):
     """The guest's budget (runtime_peer.guest_budget): a single-owner
-    backend also refuses a second owner, and a watched daemon may be
-    captured."""
-    return runtime_peer.guest_budget(reject=backend in REJECTING, daemon=backend in WATCHED)["total"]
+    backend also refuses a second owner, a watched daemon may be captured,
+    and Caladan runs the worker-TLS probe and the kernel threads' signal
+    check."""
+    return runtime_peer.guest_budget(reject=backend in REJECTING, daemon=backend in WATCHED,
+                                     native_tls=backend in NATIVE_TLS)["total"]
 
 
 def case_seconds(backend):
@@ -204,16 +214,17 @@ def policy(profile, selected, workers):
     """Admission of HAProxy's profile and of a selection. Returns the VM cases."""
     require(isinstance(profile, dict) and profile.get("schema") == SCHEMA, "unknown profile schema")
     require(profile.get("pf") == PF, "exact dedicated mlx5 PF identity required")
-    require(tuple(profile.get("backends", [])) == BACKENDS, "profile must require all six HAProxy backends")
+    require(tuple(profile.get("backends", [])) == BACKENDS, "profile must require all ten HAProxy backends")
     require(profile.get("workers") == [1, 2] and all(type(n) is int for n in profile["workers"]),
             "requested worker policy must remain [1, 2]")
     for key, expected in POLICY_FLAGS:
         require(profile.get(key) is expected, "invalid admission policy: " + key)
     approved = profile.get("workers_by_backend")
     require(approved == WORKERS_BY_BACKEND and all(type(n) is int for counts in approved.values() for n in counts),
-            "workers_by_backend must match the six-backend policy (F-Stack one owner, the others one and two)")
+            "workers_by_backend must match the ten-backend policy (F-Stack and Demikernel one owner, the others "
+            "one and two)")
     require(profile.get("unsupported_owner_checks") == UNSUPPORTED_OWNER_CHECKS,
-            "unsupported_owner_checks must be exactly F-Stack with two owners")
+            "unsupported_owner_checks must be exactly F-Stack and Demikernel with two owners")
     source = profile.get("source_profile")
     require(isinstance(source, dict) and set(source) == {"path", "sha256"} and len(str(source["sha256"])) == 64,
             "the source Knot profile and its hash must be recorded")
@@ -242,7 +253,8 @@ def matrix_plan(profile, selected, workers, timeout):
                        allowance={b: runtime_peer.capture_allowance(b in WATCHED) for b in selected},
                        budget={b: runtime_peer.guest_budget(daemon=b in WATCHED)["phases"]["diagnostics"]
                                for b in selected})
-    seconds = dict(times=TIMES, guest=runtime_peer.guest_budget(reject=True)["phases"], diagnostics=diagnostics,
+    seconds = dict(times=TIMES, guest=runtime_peer.guest_budget(reject=True, native_tls=True)["phases"],
+                   diagnostics=diagnostics,
                    guest_total={b: guest_seconds(b) for b in selected}, traffic=traffic,
                    case_deadline={b: case_seconds(b) for b in selected},
                    vm_case_worst={b: vm_case_worst(b) for b in selected}, matrix_worst=matrix, build_budget=builds,
@@ -252,11 +264,19 @@ def matrix_plan(profile, selected, workers, timeout):
             f"matrix of {matrix} s ({len(cases)} VM cases); at least {MIN_BUILD_SECONDS} s needed")
     require(timeout + WRAPPER_GRACE <= CHECK_SECONDS, f"--timeout {timeout} exceeds the check's {CHECK_SECONDS} s")
     unsupported = [dict(backend=b, workers=n) for b in selected for n in workers if n not in WORKERS_BY_BACKEND[b]]
+    p = runtime_peer
+    worker_tls = dict(attribute=WORKER_TLS, kthreads=p.TLS_KTHREADS, borrowers=p.TLS_BORROWERS,
+                      migrations=p.TLS_MIGRATIONS, wakers=p.TLS_WAKERS, deadline=p.TLS_DEADLINE,
+                      daemon=p.TLS_DAEMON_SECONDS, bound=p.tls_probe_bound())
     return dict(backends=list(selected), requested_workers=list(workers),
                 workers_by_backend={b: WORKERS_BY_BACKEND[b] for b in selected},
                 vm_cases=[f"{b}-{n}" for b, n in cases], vm_case_count=len(cases),
                 unsupported_requested=unsupported,
-                unsupported_owner_checks=[c for c in UNSUPPORTED_OWNER_CHECKS if c["backend"] in selected],
+                # in the order of the VM cases
+                unsupported_owner_checks=[dict(c) for b in selected for c in UNSUPPORTED_OWNER_CHECKS
+                                          if c["backend"] == b],
+                native_tls_checks=[dict(backend=b, workers=n) for b, n in cases if b in NATIVE_TLS],
+                worker_tls=worker_tls,
                 traffic_cases=[c["name"] for c in runtime_peer.plan()] + [runtime_peer.RESTART_CASE[0]],
                 half_close=runtime_peer.half_close_plan(), seconds=seconds)
 
@@ -280,8 +300,18 @@ def describe_plan(plan):
     lines.append(f"per VM case: VF lease <= {TIMES['lease']} s, boot <= {TIMES['boot']} s, staging and closure "
                  f"<= {TIMES['stage']} s, guest <= {per_backend(s['guest_total'])}, deadline "
                  f"{per_backend(s['case_deadline'])}, worst with restoration {per_backend(s['vm_case_worst'])}")
+    if plan["native_tls_checks"]:
+        w = plan["worker_tls"]
+        lines.append("native TLS checks (" + ", ".join(dict.fromkeys(c["backend"] for c in plan["native_tls_checks"]))
+                     + f"): before HAProxy's first launch, the stack-executor's live worker-TLS probe "
+                     f"({w['attribute'][2:]}): {w['borrowers']} workers with TLS blocks of their own, "
+                     f"{w['migrations']} forced migrations each between the {w['kthreads']} kthreads of Knot's "
+                     f"{w['kthreads']}-owner Caladan configuration, with an iokerneld of its own stopped before "
+                     f"HAProxy's (<= {w['bound']} s); after the cases, SIGUSR1 and SIGUSR2 unblocked on every "
+                     "Caladan kthread of HAProxy (/proc)")
+    only = {"unsupported-owners": REJECTING, "worker-tls": NATIVE_TLS, "kthread-signals": NATIVE_TLS}
     lines.append("guest phases (s): " + ", ".join(
-        f"{name} {value}" + (" (" + ", ".join(REJECTING) + " only)" if name == "unsupported-owners" else "")
+        f"{name} {value}" + (" (" + ", ".join(only[name]) + " only)" if name in only else "")
         for name, value in s["guest"].items() if name != "diagnostics"))
     d = s["diagnostics"]
     lines.append(f"diagnostics: captures of <= {d['capture']} s each (debugger <= {d['debugger']} s), "
@@ -595,17 +625,18 @@ class HaproxyCase(mlx5_vm.Case):
 
     def collect(self):
         super().collect()
-        write_case_results(self.out, self.result, self.m["build"])
+        write_case_results(self.out, self.result, self.m["build"], self.m.get("worker_tls"))
 
 
 BUILD_IDENTITY = ("attribute", "drvPath", "output", "executable", "executable_sha256", "elf_build_id",
                   "backendLibs", "custom_dpdk", "known_deviations", "haproxy_version", "release_sha256")
 
 
-def write_case_results(directory, record, build):
+def write_case_results(directory, record, build, worker_tls=None):
     """One file per traffic case, and one for the lifecycle checks, in
     <directory>/results: the case with its build, VF and driver identity and
-    its data-path evidence."""
+    its data-path evidence. On Caladan also one for the live worker-TLS probe,
+    with the probe's build <worker_tls>."""
     guest = record["guest"]
     identity = dict(backend=record["backend"], workers=record["workers"],
                     build={key: build.get(key) for key in BUILD_IDENTITY},
@@ -621,12 +652,27 @@ def write_case_results(directory, record, build):
     save(results / "lifecycle.json", dict(identity, lifecycle=guest.get("lifecycle"), passed=guest.get("passed"),
                                            error=guest.get("error"), diagnostics=guest.get("diagnostics"),
                                            slow_path=guest.get("slow_path"), session_log=guest.get("session_log")))
+    probe = (guest.get("lifecycle") or {}).get("worker-tls")
+    if probe is not None:
+        save(results / "worker-tls.json", dict(identity, worker_tls_build=worker_tls, worker_tls=probe))
 
 
 def owner_checks(records):
     """The explicit rejections of unsupported owner counts the guests ran."""
     return [dict(c["guest"]["lifecycle"]["unsupported-owners"], backend=c["backend"], workers=2)
             for c in records if "unsupported-owners" in (c.get("guest") or {}).get("lifecycle", {})]
+
+
+def native_tls_checks(records):
+    """The native TLS checks of the guests that ran on Caladan: the live
+    worker-TLS probe and the kernel threads' signal masks."""
+    checks = []
+    for c in records:
+        lifecycle = (c.get("guest") or {}).get("lifecycle")
+        if c["backend"] in NATIVE_TLS and lifecycle is not None:
+            found = {name: bool(lifecycle.get(name, {}).get("passed")) for name in ("worker-tls", "kthread-signals")}
+            checks.append(dict(backend=c["backend"], workers=c["workers"], **found, passed=all(found.values())))
+    return checks
 
 
 def not_leased(record, stage, error):
@@ -751,6 +797,7 @@ def execute_manifest(path):
                            guest_seconds=manifest["guest_seconds"][backend], boot_seconds=manifest["boot_seconds"],
                            build=manifest["builds"][backend], test_python=manifest["test_python"],
                            debugger=manifest["debugger"],
+                           worker_tls=manifest["worker_tls"] if backend in NATIVE_TLS else None,
                            roots=manifest["roots"][backend])
             runner = HaproxyCase(current, directory, assets)
             record.update(runner.result)
@@ -792,10 +839,14 @@ def execute_manifest(path):
         run_cases(cases, execute, result["cases"])
         result["unsupported_owner_checks"] = checks = owner_checks(result["cases"])
         required = manifest["matrix_plan"]["unsupported_owner_checks"]
+        result["native_tls_checks"] = tls = native_tls_checks(result["cases"])
         result["vm_cases_passed"] = sum(bool(c.get("passed")) for c in result["cases"])
         result["passed"] = (len(result["cases"]) == len(cases) and all(c.get("passed") for c in result["cases"])
                             and [dict(backend=c["backend"], workers=c["workers"]) for c in checks] == required
-                            and all(c.get("passed") for c in checks) and not manifest["build_failures"])
+                            and all(c.get("passed") for c in checks)
+                            and [dict(backend=c["backend"], workers=c["workers"]) for c in tls]
+                            == manifest["matrix_plan"]["native_tls_checks"]
+                            and all(c["passed"] for c in tls) and not manifest["build_failures"])
     except BaseException as error:
         result.update(passed=False, error=str(error), traceback=traceback.format_exc())
     finally:
@@ -846,12 +897,12 @@ def parse_workers(text):
         raise Failure("--workers must be 1, 2 or 1,2")
 
 
-def live_backend(value):
-    backend = backend_name(value)
-    if backend not in BACKENDS:
-        raise argparse.ArgumentTypeError(f"'{value}' is built (build_matrix.py) but not run by this live matrix "
-                                         f"(live: {', '.join(BACKENDS)})")
-    return backend
+def build_worker_tls(deadline, build_timeout):
+    """The stack-executor's live worker-TLS probe: its build (whose checks
+    are the simulated, contract and static ones) and its executable."""
+    result, output = nix_build(WORKER_TLS, deadline, build_timeout)
+    return dict(attribute=WORKER_TLS, drvPath=result["drvPath"], output=output,
+                probe=output + "/bin/worker-tls-probe")
 
 
 def main():
@@ -859,7 +910,7 @@ def main():
     parser.add_argument("--profile", type=Path, help="Knot's mlx5 host profile (default: discovered by schema)")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--all", action="store_true", help="every HAProxy backend")
-    selection.add_argument("--backend", type=live_backend, action="append", metavar="BACKEND",
+    selection.add_argument("--backend", type=backend_name, action="append", metavar="BACKEND",
                            help="one of " + ", ".join(BACKENDS) + "; repeatable")
     parser.add_argument("--workers", default="1,2", help="owner counts, each backend runs those it supports")
     parser.add_argument("--plan", action="store_true",
@@ -918,19 +969,31 @@ def main():
             except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError) as error:
                 failures[backend] = str(error)
                 print(f"FAIL build {backend}: {error}", file=sys.stderr, flush=True)
+        worker_tls = None
+        if any(backend in NATIVE_TLS for backend in selected):
+            print(f"Building the live worker-TLS probe {WORKER_TLS}", flush=True)
+            try:
+                worker_tls = build_worker_tls(build_deadline, args.build_timeout)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                for backend in selected:
+                    if backend in NATIVE_TLS:
+                        failures.setdefault(backend, f"the live worker-TLS probe {WORKER_TLS}: {error}")
+                print(f"FAIL build {WORKER_TLS}: {error}", file=sys.stderr, flush=True)
         _, tools = nix_build(TOOLS, build_deadline, args.build_timeout)
         remaining = deadline - time.monotonic()
         require(remaining > plan["seconds"]["matrix_worst"], "no time left for the matrix after the builds")
         manifest = dict(profile=profile, artifact_root=str(parent), backends=selected, workers=workers,
                         builds=builds, build_failures=failures, matrix_plan=plan,
                         test_python=tools + "/bin/haproxy-test-python", debugger=tools + "/bin/haproxy-test-gdb",
-                        timeout=max(1, int(remaining)),
+                        worker_tls=worker_tls, timeout=max(1, int(remaining)),
                         expires=time.time() + max(1, remaining),
                         case_seconds={b: case_seconds(b) for b in selected},
                         guest_seconds={b: guest_seconds(b) for b in selected}, boot_seconds=TIMES["boot"],
                         source=source_hashes(),
                         roots={b: list(dict.fromkeys([builds[b]["output"], tools, builds[b]["custom_dpdk"]] +
-                                                     ([builds[b]["backendLibs"]] if builds[b]["backendLibs"] else [])))
+                                                     ([builds[b]["backendLibs"]] if builds[b]["backendLibs"] else [])
+                                                     + ([worker_tls["output"]]
+                                                        if b in NATIVE_TLS and worker_tls else [])))
                                for b in builds})
         path = out / "run-manifest.json"
         save(path, manifest)

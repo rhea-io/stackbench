@@ -68,7 +68,8 @@ PORTS = dict(frontend={"tcp": 8001, "tcp-refused": 8002, "http": 8080, "http-ref
 # bounds the drain of that data (tcp_connection_close, tcp.c), which the
 # slow-reader cases exceed three times over (READER_DRAIN). Outlasting the
 # default 30 s of FIN_WAIT_2 instead would take two cases of about 40 s each
-# in each of the 11 VM cases, which the check's 4-hour timeout cannot hold.
+# in each of the 18 VM cases, about 24 minutes of the check's 8 hours, to run
+# the same timer code.
 VPP_TCP_TIMERS = {"closewait-time": 1, "finwait2-time": 1}
 VPP_TCP_DEFAULTS = {"closewait-time": 2, "finwait2-time": 30}
 VPP_TCP_REASON = ("stock VPP closes a half-closed connection 'closewait-time' after the peer's FIN (CLOSE_WAIT) and "
@@ -78,8 +79,8 @@ VPP_TCP_REASON = ("stock VPP closes a half-closed connection 'closewait-time' af
                   "arm a 0-tick timer, which the timer wheel only rejects with an assertion of debug builds and "
                   "whose behaviour is undefined otherwise, so 1 s is the shortest meaningful value: the "
                   "slow-response cases outlast both timers 4 times over within 8 s, the slow-reader cases drain "
-                  "what is queued at HAProxy's close over 3 times closewait-time, and the default 30 s "
-                  "FIN_WAIT_2 would not fit the matrix's 4-hour check")
+                  "what is queued at HAProxy's close over 3 times closewait-time, and outlasting the default "
+                  "30 s FIN_WAIT_2 would add two cases of about 40 s to every VM case of the matrix")
 # The slow response of the half-close cases: SLOW_CHUNKS chunks of SLOW_CHUNK
 # bytes, the first one as soon as the upstream has the whole request, each
 # next one SLOW_PAUSE after the previous one was due, so that the last one
@@ -173,11 +174,12 @@ UPSTREAM_START_SECONDS = 10  # the upstream answering on its control socket
 UPSTREAM_EXIT_SECONDS = 10  # the upstream exiting once stopped (it joins its threads for 5 s)
 # HAProxy's evalsync readiness and measurement. The live matrix measured at
 # most 4.1 s (TAS, its first launch included), 1.5 s on Seastar and 0.6 s on
-# F-Stack, DPDK initialization included; linux.py allows 20 s, as here. 20 s
-# instead of 40 s keeps the '--all' plan, with the slow-response and
-# slow-reader cases, within the check's timeout and its margin
+# F-Stack, DPDK initialization included; linux.py allows 20 s. mTCP, IX,
+# Demikernel and Caladan (its runtime's registration with the iokernel) are
+# not measured yet, and Knot allows 60 s for all of them: 40 s, which the
+# '--all' plan holds within the check's timeout and its margin
 # (runtime_matrix.py --plan).
-READY_SECONDS = 20
+READY_SECONDS = 40
 STOP_SECONDS = 15           # HAProxy's exit after SIGTERM or SIGINT ('hard-stop-after 10s')
 EVALSYNC_END_SECONDS = 5    # evalsync's end of measurement and DONE after the exit
 REJECT_SECONDS = 15         # the rejected second owner's exit
@@ -194,6 +196,25 @@ DEBUGGER_SIGNAL_WAIT = 1    # a debugger beyond it: wait after SIGTERM (it detac
 # One capture: every thread's /proc state (two samples), the debugger, its stop.
 CAPTURE_SECONDS = STEP_SECONDS + GDB_SECONDS + 2 * DEBUGGER_SIGNAL_WAIT + REAP_SECONDS
 STALL_SECONDS = 4           # the TAS slow path's once-a-second 'stats:' line missing this long: stalled
+# Caladan only (runtime_guest.worker_tls), before HAProxy's first launch: the
+# stack-executor's LIVE worker-TLS probe (bin/worker-tls-probe of
+# frameworks.stack-executor.caladan.tests.worker-tls, tests/worker_tls_probe.c).
+# A worker migrates only between two kthreads on two cores, so it runs on
+# Knot's Caladan configuration for two owners (mlx5_backends.configure: two
+# kthreads, 'iokerneld ias noht 0-3') with an iokerneld of its own, stopped
+# before HAProxy's own starts: with one owner Knot's iokerneld leaves its
+# runtimes a single core. The iokerneld's shared memory has fixed keys
+# (base/mem.c, IPC_EXCL), which Knot's provisioning lets go with their last
+# process (kernel.shm_rmid_forced=1, mlx5_guest.Guest.platform), so that
+# HAProxy's iokerneld can start after it.
+TLS_KTHREADS = 2            # the probe's kthreads and cores, Knot's configuration for this many owners
+TLS_BORROWERS = 2           # its workers with a TLS block of their own ('borrowers')
+TLS_MIGRATIONS = 16         # the migrations it forces on each of them (it requires at least 8)
+TLS_WAKERS = 4              # its plain workers, which wake a borrower only from another kthread
+TLS_DEADLINE = 20           # its own deadline for the migrations ('seconds')
+TLS_START_SECONDS = 5       # its runtime's start and registration with the iokernel, its output
+TLS_RELEASE_SECONDS = 5     # its wait for one donor's exit after the join (worker_tls_probe.c)
+TLS_DAEMON_SECONDS = 30     # its iokerneld printing 'running dataplane'
 # Around each client: its process start, the two VF counter queries and its
 # result, when nothing hangs.
 CASE_OVERHEAD = 1
@@ -248,6 +269,18 @@ def stop_bound():
     return STOP_SECONDS + KILL_SECONDS + EVALSYNC_END_SECONDS + STEP_SECONDS
 
 
+def tls_probe_wait():
+    """The worker-TLS probe's run: its start, its deadline, the release of
+    every borrower's donor, its output."""
+    return TLS_START_SECONDS + TLS_DEADLINE + TLS_BORROWERS * TLS_RELEASE_SECONDS
+
+
+def tls_probe_bound():
+    """Caladan's worker-TLS probe (runtime_guest.worker_tls): its iokerneld's
+    readiness, the probe, its kill, the iokerneld's stop."""
+    return STEP_SECONDS + TLS_DAEMON_SECONDS + tls_probe_wait() + 2 * KILL_SECONDS
+
+
 def capture_allowance(daemon=False):
     """The diagnostic captures one guest may take (runtime_guest.Diagnostics):
     HAProxy at its first lifecycle timeout (a stop, or a readiness that never
@@ -257,19 +290,29 @@ def capture_allowance(daemon=False):
     return dict(haproxy=1, **(dict(daemon=2) if daemon else {}))
 
 
-def guest_budget(reject=False, daemon=False):
+def guest_budget(reject=False, daemon=False, native_tls=False):
     """The guest's phases in their order, each with the most it can take.
     <reject>: the backend runs a single owner and refuses a second one, right
     after the upstream started (Workload.reject_owners). <daemon>: the guest
-    watches the backend's native daemon (TAS). 'diagnostics' is no phase: it
-    holds the captures of capture_allowance(), taken between cases and
-    phases or within a timed-out phase, whose time no phase budget counts."""
-    phases = {"setup": SETUP_SECONDS, "upstream-start": UPSTREAM_START_SECONDS + STEP_SECONDS}
+    watches the backend's native daemon (TAS). <native_tls>: the backend's
+    owners run on native TLS blocks of their own (Caladan): the live
+    worker-TLS probe runs within the setup, before HAProxy's own daemon
+    (HaproxyGuest.worker_tls_phase), and the signal masks of the engine's
+    kernel threads are read once the cases ran (Workload.kthread_signals).
+    'diagnostics' is no phase: it holds the captures of capture_allowance(),
+    taken between cases and phases or within a timed-out phase, whose time
+    no phase budget counts."""
+    phases = {"setup": SETUP_SECONDS}
+    if native_tls:
+        phases["worker-tls"] = tls_probe_bound()
+    phases["upstream-start"] = UPSTREAM_START_SECONDS + STEP_SECONDS
     if reject:
         phases["unsupported-owners"] = (2 * CONTROL_SECONDS + REJECT_SECONDS + KILL_SECONDS
                                         + 2 * STEP_SECONDS)
-    phases.update({"ready": launch_bound(), "traffic": TRAFFIC_SECONDS, "data-path": STEP_SECONDS,
-                   "stop": stop_bound(), "release": STEP_SECONDS, "restart": launch_bound(),
+    phases.update({"ready": launch_bound(), "traffic": TRAFFIC_SECONDS, "data-path": STEP_SECONDS})
+    if native_tls:
+        phases["kthread-signals"] = STEP_SECONDS
+    phases.update({"stop": stop_bound(), "release": STEP_SECONDS, "restart": launch_bound(),
                    "restart-exchange": case_bound(RESTART_CASE[2]), "restart-stop": stop_bound(),
                    "restart-release": STEP_SECONDS,
                    "upstream-stop": CONTROL_SECONDS + UPSTREAM_EXIT_SECONDS + STEP_SECONDS,
@@ -278,9 +321,9 @@ def guest_budget(reject=False, daemon=False):
     return dict(phases=phases, total=sum(phases.values()))
 
 
-def work_seconds(reject=False, daemon=False):
+def work_seconds(reject=False, daemon=False, native_tls=False):
     """The guest workload's deadline: restoration still fits in the guest's time."""
-    return guest_budget(reject, daemon)["total"] - CLEANUP_SECONDS
+    return guest_budget(reject, daemon, native_tls)["total"] - CLEANUP_SECONDS
 
 
 # Per-session log lines (runtime_guest.LogReceiver): bytes from the client

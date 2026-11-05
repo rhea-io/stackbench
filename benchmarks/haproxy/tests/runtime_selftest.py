@@ -11,9 +11,14 @@ matrix plan and its time bounds, the guest's phase and case budgets (with a
 fake clock), how the matrix continues after failures, the staged files,
 build_matrix.py's link and failure records, and the guest's diagnostics: the
 slow-path watcher, the bound and isolation of captures (with fake debuggers,
-a fake TAS daemon and a fake stuck HAProxy), the session log receiver, and
-how an interrupted phase is reported. They use fake profiles, records,
-clocks, Nix results, processes and debuggers. The slow-response half-close
+a fake TAS daemon and a fake stuck HAProxy), the session log receiver (also
+in a network namespace, with a faked setns), how an interrupted phase is
+reported, the guest's commands and arguments per backend (Knot's
+provisioning faked), Caladan's live worker-TLS probe run against a fake
+iokerneld and a fake probe, and the Caladan kthreads' signal check on a fake
+/proc. They use fake profiles, records, clocks, Nix results, processes,
+debuggers and /proc trees: none of it is evidence of any userspace stack.
+The slow-response half-close
 cases also run against a SIMULATION of VPP's half-close timers (a relay
 standing in for HAProxy, no VPP): they must fail when a CLOSE_WAIT or
 FIN_WAIT_2 timer ends a connection still in use, and pass without timers.
@@ -46,6 +51,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import socket
 import struct
 import subprocess
@@ -60,7 +66,7 @@ import runtime_matrix as matrix
 import runtime_guest as guest
 import runtime_peer as peer
 import build_matrix
-from mlx5_backends import MODULE_HASHES, configure
+from mlx5_backends import MODULE_HASHES, configure, roles
 from mlx5_common import Commands, Failure, sha
 
 ARGS = None
@@ -109,7 +115,7 @@ class ProfileTests(Checkout):
         with self.assertRaisesRegex(Failure, "no Knot mlx5 host profile"):
             matrix.discover(self.common, self.main)
 
-    def test_derivation_keeps_hardware_assets_and_lock_with_six_backends(self):
+    def test_derivation_keeps_hardware_assets_and_lock_with_ten_backends(self):
         source = self.write("r1", knot_profile(self.main))
         path, profile, candidates = matrix.discover(self.common, self.main)
         knot = json.loads(source.read_text())
@@ -118,12 +124,19 @@ class ProfileTests(Checkout):
         self.assertEqual(profile["source_profile"], dict(path=str(source), sha256=sha(source)))
         for key in ("pf", "seed_asset_manifest", "hardware_lock", "repository_host_root"):
             self.assertEqual(profile[key], knot[key])
-        self.assertEqual(tuple(profile["backends"]), ("linux", "gvisor", "tas", "vpp", "fstack", "seastar"))
+        self.assertEqual(tuple(profile["backends"]), ("linux", "gvisor", "tas", "vpp", "fstack", "seastar", "mtcp",
+                                                      "ix", "demikernel", "caladan"))
+        self.assertEqual(tuple(profile["backends"]), build_matrix.BACKENDS)
         self.assertEqual(profile["workers_by_backend"],
-                         dict(linux=[1, 2], gvisor=[1, 2], tas=[1, 2], vpp=[1, 2], fstack=[1], seastar=[1, 2]))
-        self.assertEqual(profile["unsupported_owner_checks"], [dict(backend="fstack", workers=2)])
+                         dict(linux=[1, 2], gvisor=[1, 2], tas=[1, 2], vpp=[1, 2], fstack=[1], seastar=[1, 2],
+                              mtcp=[1, 2], ix=[1, 2], demikernel=[1], caladan=[1, 2]))
+        self.assertEqual(profile["unsupported_owner_checks"],
+                         [dict(backend="fstack", workers=2), dict(backend="demikernel", workers=2)])
         self.assertEqual(profile["artifacts"], str(self.main / ".cache/haproxy-mlx5/artifacts"))
-        self.assertEqual(len(matrix.policy(profile, matrix.BACKENDS, [1, 2])), 11)
+        self.assertEqual(len(matrix.policy(profile, matrix.BACKENDS, [1, 2])), 18)
+        # Knot's own policy for the same engines: one owner on F-Stack and Demikernel
+        self.assertEqual({b: n for b, n in matrix.mlx5_vm.WORKERS_BY_BACKEND.items() if b in matrix.BACKENDS},
+                         matrix.WORKERS_BY_BACKEND)
 
     def test_invalid_knot_profile_or_other_checkout_is_named(self):
         bad = self.write("r1", knot_profile(self.main, backends=["linux"]))
@@ -149,18 +162,28 @@ class ProfileTests(Checkout):
 
 
 class PolicyTests(Checkout):
-    def test_expansion_runs_fstack_with_one_owner_only(self):
+    def test_expansion_runs_fstack_and_demikernel_with_one_owner_only(self):
         cases = matrix.policy(self.derived(), matrix.BACKENDS, [1, 2])
-        self.assertEqual(cases, [(b, n) for b in matrix.BACKENDS for n in ([1] if b == "fstack" else [1, 2])])
+        self.assertEqual(cases, [(b, n) for b in matrix.BACKENDS
+                                 for n in ([1] if b in ("fstack", "demikernel") else [1, 2])])
         self.assertEqual(matrix.policy(self.derived(), ["fstack", "linux"], [1, 2]),
                          [("fstack", 1), ("linux", 1), ("linux", 2)])
+        self.assertEqual(matrix.policy(self.derived(), ["demikernel", "mtcp", "ix", "caladan"], [1, 2]),
+                         [("demikernel", 1), ("mtcp", 1), ("mtcp", 2), ("ix", 1), ("ix", 2), ("caladan", 1),
+                          ("caladan", 2)])
+        self.assertEqual(matrix.policy(self.derived(), ["mtcp", "ix", "caladan"], [2]),
+                         [("mtcp", 2), ("ix", 2), ("caladan", 2)])
 
     def test_tampered_profiles_are_rejected(self):
         profile = self.derived()
         changes = [dict(schema=matrix.KNOT_SCHEMA), dict(pf=dict(profile["pf"], fresh_vfs=3)),
-                   dict(backends=profile["backends"] + ["caladan"]), dict(backends=profile["backends"][:-1]),
+                   dict(backends=profile["backends"] + ["iip"]), dict(backends=profile["backends"][:-1]),
+                   dict(backends=profile["backends"][:6]),
                    dict(workers=[1]), dict(workers_by_backend=dict(profile["workers_by_backend"], fstack=[1, 2])),
-                   dict(unsupported_owner_checks=[]), dict(source_profile=None), dict(hardware_lock=None),
+                   dict(workers_by_backend=dict(profile["workers_by_backend"], demikernel=[1, 2])),
+                   dict(workers_by_backend=dict(profile["workers_by_backend"], mtcp=[1])),
+                   dict(unsupported_owner_checks=[]), dict(unsupported_owner_checks=[dict(backend="fstack", workers=2)]),
+                   dict(source_profile=None), dict(hardware_lock=None),
                    dict(source_profile=dict(path="p", sha256="short"))]
         changes += [{key: not value} for key, value in matrix.POLICY_FLAGS]
         for change in changes:
@@ -169,34 +192,54 @@ class PolicyTests(Checkout):
 
     def test_selection_is_checked(self):
         profile = self.derived()
-        for selected, workers in ((["caladan"], [1]), (["linux", "linux"], [1]), ([], [1]), (["linux"], [3]),
-                                  (["linux"], [1, 1]), (["fstack"], [2])):
+        for selected, workers in ((["iip"], [1]), (["linux", "linux"], [1]), ([], [1]), (["linux"], [3]),
+                                  (["linux"], [1, 1]), (["fstack"], [2]), (["demikernel"], [2]),
+                                  (["fstack", "demikernel"], [2])):
             with self.subTest(selected=selected, workers=workers), self.assertRaises(Failure):
                 matrix.policy(profile, selected, workers)
 
     def test_plan_fits_well_within_the_check(self):
         plan = matrix.matrix_plan(self.derived(), list(matrix.BACKENDS), [1, 2], matrix.DEFAULT_TIMEOUT)
         seconds = plan["seconds"]
-        self.assertEqual(plan["vm_case_count"], 11)
-        self.assertEqual(plan["unsupported_owner_checks"], [dict(backend="fstack", workers=2)])
-        self.assertEqual(plan["unsupported_requested"], [dict(backend="fstack", workers=2)])
+        self.assertEqual(plan["vm_case_count"], 18)
+        rejected = [dict(backend="fstack", workers=2), dict(backend="demikernel", workers=2)]
+        self.assertEqual(plan["unsupported_owner_checks"], rejected)
+        self.assertEqual(plan["unsupported_requested"], rejected)
+        self.assertEqual(plan["native_tls_checks"], [dict(backend="caladan", workers=1),
+                                                     dict(backend="caladan", workers=2)])
+        self.assertEqual(plan["worker_tls"]["attribute"], ".#frameworks.stack-executor.caladan.tests.worker-tls")
+        self.assertEqual(plan["worker_tls"]["bound"], peer.tls_probe_bound())
+        # the rejections in the order of the VM cases
+        self.assertEqual(matrix.matrix_plan(self.derived(), ["demikernel", "linux", "fstack"], [1, 2],
+                                            matrix.DEFAULT_TIMEOUT)["unsupported_owner_checks"], rejected[::-1])
         cases = matrix.policy(self.derived(), list(matrix.BACKENDS), [1, 2])
         self.assertEqual(seconds["matrix_worst"], sum(matrix.vm_case_worst(b) for b, _ in cases))
         self.assertGreaterEqual(seconds["build_budget"], matrix.MIN_BUILD_SECONDS)
         # the worst case of every VM case, builds and restoration leave the
         # check's timeout a margin
         self.assertLessEqual(seconds["run_worst"], matrix.CHECK_SECONDS - matrix.MARGIN_SECONDS)
-        self.assertGreaterEqual(matrix.MARGIN_SECONDS, 900)
+        # the runtime-matrix check's 8 h timeout (goal.md), half an hour of it to spare
+        self.assertEqual(matrix.CHECK_SECONDS, 8 * 3600)
+        self.assertGreaterEqual(matrix.MARGIN_SECONDS, 1800)
+        # every VM case at its worst, each with its restoration, and the builds' minimum
+        self.assertLessEqual(sum(matrix.vm_case_worst(b) for b, _ in cases) + matrix.MIN_BUILD_SECONDS
+                             + matrix.SLACK_SECONDS + matrix.WRAPPER_GRACE + matrix.MARGIN_SECONDS,
+                             matrix.CHECK_SECONDS)
+        self.assertEqual(seconds["matrix_worst"], sum(matrix.case_seconds(b) + matrix.TIMES["finish"]
+                                                      for b, _ in cases))
         self.assertEqual(seconds["run_worst"], seconds["matrix_worst"] + seconds["build_budget"]
                          + matrix.SLACK_SECONDS + matrix.WRAPPER_GRACE)
         self.assertEqual(matrix.WATCHED, guest.WATCHED)
+        self.assertEqual(matrix.NATIVE_TLS, guest.NATIVE_TLS)
         for backend in matrix.BACKENDS:
-            reject = backend == "fstack"
+            reject, native_tls = backend in ("fstack", "demikernel"), backend == "caladan"
             self.assertEqual(matrix.guest_seconds(backend),
-                             peer.guest_budget(reject, daemon=backend == "tas")["total"])
+                             peer.guest_budget(reject, daemon=backend == "tas", native_tls=native_tls)["total"])
             self.assertEqual(seconds["diagnostics"]["budget"][backend],
                              (3 if backend == "tas" else 1) * peer.CAPTURE_SECONDS)
             self.assertEqual("unsupported-owners" in peer.guest_budget(reject)["phases"], reject)
+            phases = peer.guest_budget(reject, native_tls=native_tls)["phases"]
+            self.assertEqual("worker-tls" in phases and "kthread-signals" in phases, native_tls)
             self.assertEqual(seconds["vm_case_worst"][backend], matrix.vm_case_worst(backend))
             # A VM case's commands end <reserve> early: they must hold the VF
             # lease, boot, staging, the guest and its collection.
@@ -206,7 +249,12 @@ class PolicyTests(Checkout):
                                     + matrix.guest_seconds(backend) + times["guest_grace"] + times["collect"])
         self.assertEqual(matrix.REJECTING, guest.SINGLE_OWNER)
         text = matrix.describe_plan(plan)
-        for line in ("worst case", "guest phases", "unsupported-owners 35 (fstack only)",
+        for line in ("worst case", "guest phases", "unsupported-owners 35 (fstack, demikernel only)",
+                     f"worker-tls {peer.tls_probe_bound()} (caladan only)", "kthread-signals 1 (caladan only)",
+                     "explicit rejection checks, before HAProxy's first launch: fstack with 2 owners, demikernel "
+                     "with 2 owners", "native TLS checks (caladan): before HAProxy's first launch, the "
+                     "stack-executor's live worker-TLS probe", "SIGUSR1 and SIGUSR2 unblocked on every Caladan "
+                     "kthread", "of the check's 8 h",
                      "traffic: 25 cases", "never shortens a later one",
                      "half-close timers: VPP closewait-time 1 s, finwait2-time 1 s (defaults 2 s, 30 s)",
                      "the shortest meaningful values",
@@ -246,12 +294,17 @@ class BudgetTests(unittest.TestCase):
     def test_phase_budgets_sum_to_the_guest_total(self):
         for reject in (False, True):
             for daemon in (False, True):
-                budget = peer.guest_budget(reject, daemon)
-                self.assertEqual(budget["total"], sum(budget["phases"].values()))
-                # the workload ends early enough for Knot's restoration
-                self.assertEqual(peer.work_seconds(reject, daemon) + budget["phases"]["cleanup"], budget["total"])
-                self.assertEqual(sum(v for k, v in budget["phases"].items() if k not in ("setup", "cleanup")),
-                                 peer.work_seconds(reject, daemon) - peer.SETUP_SECONDS)
+                for native_tls in (False, True):
+                    budget = peer.guest_budget(reject, daemon, native_tls)
+                    work = peer.work_seconds(reject, daemon, native_tls)
+                    self.assertEqual(budget["total"], sum(budget["phases"].values()))
+                    # the workload ends early enough for Knot's restoration
+                    self.assertEqual(work + budget["phases"]["cleanup"], budget["total"])
+                    self.assertEqual(sum(v for k, v in budget["phases"].items() if k not in ("setup", "cleanup")),
+                                     work - peer.SETUP_SECONDS)
+        # Caladan adds its probe and the kthreads' signal check, nothing else
+        self.assertEqual(peer.guest_budget(native_tls=True)["total"] - peer.guest_budget()["total"],
+                         peer.tls_probe_bound() + peer.STEP_SECONDS)
         self.assertEqual(peer.guest_budget(True)["total"] - peer.guest_budget(False)["total"],
                          peer.guest_budget(True)["phases"]["unsupported-owners"])
         # a watched daemon adds its two captures, nothing else
@@ -283,6 +336,25 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(phases, expected)
         # the phases in the order the guest runs them
         self.assertEqual(list(phases), list(expected))
+        # Caladan: the worker-TLS probe right after the setup, before the
+        # upstream; the kthreads' signal masks once the cases ran, before the stop
+        caladan = list(p.guest_budget(native_tls=True)["phases"])
+        self.assertEqual(caladan[:3], ["setup", "worker-tls", "upstream-start"])
+        self.assertEqual(caladan[caladan.index("data-path") + 1:][:2], ["kthread-signals", "stop"])
+        # the probe's iokerneld readiness, the probe (its start, its deadline,
+        # the release of each borrower's donor), its kill, the iokerneld's stop
+        self.assertEqual(p.tls_probe_wait(), p.TLS_START_SECONDS + p.TLS_DEADLINE
+                         + p.TLS_BORROWERS * p.TLS_RELEASE_SECONDS)
+        self.assertEqual(p.tls_probe_bound(), p.STEP_SECONDS + p.TLS_DAEMON_SECONDS + p.tls_probe_wait()
+                         + 2 * p.KILL_SECONDS)
+        self.assertEqual(p.guest_budget(native_tls=True)["phases"]["kthread-signals"], p.STEP_SECONDS)
+        # what worker_tls_probe.c requires: at least 8 migrations; borrowers
+        # and wakers within its limits; two kthreads to migrate between
+        self.assertGreaterEqual(p.TLS_MIGRATIONS, 8)
+        self.assertTrue(1 <= p.TLS_BORROWERS <= 64 and p.TLS_WAKERS >= 1 and p.TLS_DEADLINE >= 1)
+        self.assertEqual(p.TLS_KTHREADS, 2)
+        # Knot's readiness wait (60 s) is the most HAProxy's may need
+        self.assertLessEqual(p.READY_SECONDS, 60)
         # one capture: two /proc samples, the debugger, its SIGTERM and
         # SIGKILL waits, its reaping
         self.assertEqual(p.CAPTURE_SECONDS, p.STEP_SECONDS + p.GDB_SECONDS + 2 * p.DEBUGGER_SIGNAL_WAIT
@@ -422,7 +494,7 @@ class AdmissionTests(Checkout):
 
     def admit(self, preflight=None, failing=()):
         self.write("r1", knot_profile(self.main))
-        calls = dict(wrapper=[], preflight=[], builds=[])
+        calls = dict(wrapper=[], preflight=[], builds=[], nix=[])
 
         def build(backend, deadline, build_timeout):
             calls["builds"].append(backend)
@@ -444,12 +516,20 @@ class AdmissionTests(Checkout):
             calls["wrapper"].append((argv, timeout))
             return 0
 
+        def nix_build(attribute, deadline, build_timeout):
+            calls["nix"].append(attribute)
+            if attribute == matrix.WORKER_TLS:
+                if "worker-tls" in failing:
+                    raise ValueError(f"nix build {attribute} failed")
+                return dict(drvPath="/nix/store/worker-tls.drv"), "/nix/store/worker-tls"
+            return None, "/nix/store/tools"
+
         with patch.object(sys, "argv", ["runtime_matrix.py", "--all"]), \
                 patch.object(matrix, "git_common_dir", lambda: self.common), \
                 patch.object(matrix, "git_ignored", lambda main: lambda path: 0), \
                 patch.object(matrix, "preflight", checked), \
                 patch.object(matrix.subprocess, "run", run), patch.object(matrix, "build", build), \
-                patch.object(matrix, "nix_build", lambda *args: (None, "/nix/store/tools")), \
+                patch.object(matrix, "nix_build", nix_build), \
                 patch.object(matrix.mlx5_vm, "wait_host", wrapper), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             code = matrix.main()
@@ -462,7 +542,7 @@ class AdmissionTests(Checkout):
             raise Failure("missing prerequisite: KVM (/dev/kvm)")
         code, run, calls = self.admit(preflight)
         self.assertEqual(code, 1)
-        self.assertEqual(calls, dict(wrapper=[], preflight=[matrix.SCHEMA], builds=[]))
+        self.assertEqual(calls, dict(wrapper=[], preflight=[matrix.SCHEMA], builds=[], nix=[]))
         failure = json.loads((run / "admission-failure.json").read_text())
         self.assertIn("missing prerequisite: KVM", failure["error"])
         self.assertEqual(json.loads((self.main / ".cache/haproxy-mlx5/mlx5-profile.json").read_text()),
@@ -484,14 +564,40 @@ class AdmissionTests(Checkout):
         self.assertEqual(manifest["roots"]["vpp"][-1], "/nix/store/vpp-libs")
         self.assertEqual(manifest["test_python"], "/nix/store/tools/bin/haproxy-test-python")
         self.assertEqual(manifest["debugger"], "/nix/store/tools/bin/haproxy-test-gdb")
-        self.assertEqual(manifest["guest_seconds"], {b: peer.guest_budget(b == "fstack", b == "tas")["total"]
+        self.assertEqual(manifest["guest_seconds"], {b: peer.guest_budget(b in ("fstack", "demikernel"), b == "tas",
+                                                                          b == "caladan")["total"]
                                                      for b in matrix.BACKENDS})
+        # Caladan's live worker-TLS probe: built once, in Caladan's closure only
+        self.assertEqual(calls["nix"], [matrix.WORKER_TLS, matrix.TOOLS])
+        self.assertEqual(manifest["worker_tls"], dict(attribute=matrix.WORKER_TLS, drvPath="/nix/store/worker-tls.drv",
+                                                      output="/nix/store/worker-tls",
+                                                      probe="/nix/store/worker-tls/bin/worker-tls-probe"))
+        self.assertEqual(manifest["roots"]["caladan"][-1], "/nix/store/worker-tls")
+        self.assertEqual([b for b, roots in manifest["roots"].items() if "/nix/store/worker-tls" in roots],
+                         ["caladan"])
+        self.assertEqual(manifest["matrix_plan"]["native_tls_checks"],
+                         [dict(backend="caladan", workers=1), dict(backend="caladan", workers=2)])
         self.assertEqual(manifest["case_seconds"], {b: matrix.case_seconds(b) for b in matrix.BACKENDS})
         self.assertGreater(manifest["timeout"], manifest["matrix_plan"]["seconds"]["matrix_worst"])
         self.assertEqual(manifest["artifact_root"], str(self.main / ".cache/haproxy-mlx5/artifacts"))
         self.assertEqual(manifest["source"], matrix.source_hashes())
         self.assertEqual(matrix.policy(manifest["profile"], manifest["backends"], manifest["workers"]),
                          matrix.policy(manifest["profile"], list(matrix.BACKENDS), [1, 2]))
+
+    def test_a_failed_probe_build_fails_caladan_only(self):
+        code, run, calls = self.admit(failing=("worker-tls",))
+        self.assertEqual(code, 0)
+        manifest = json.loads((run / "run-manifest.json").read_text())
+        self.assertEqual(list(manifest["build_failures"]), ["caladan"])
+        self.assertIn(matrix.WORKER_TLS, manifest["build_failures"]["caladan"])
+        self.assertIsNone(manifest["worker_tls"])
+        self.assertEqual(sorted(manifest["builds"]), sorted(matrix.BACKENDS))
+
+    def test_every_built_backend_is_selectable(self):
+        for backend in build_matrix.BACKENDS:
+            self.assertEqual(matrix.backend_name(backend), backend)
+        with self.assertRaisesRegex(matrix.argparse.ArgumentTypeError, "never offered"):
+            matrix.backend_name("iip")
 
     def test_preflight_names_missing_prerequisites(self):
         def no_sudo(argv, **kwargs):
@@ -636,7 +742,7 @@ class ExecutionTests(Checkout):
         manifest = dict(profile=profile, artifact_root=str(root), backends=list(backends), workers=[1, 2],
                         builds={b: dict(backend=b) for b in backends}, build_failures=failures or {},
                         matrix_plan=plan, test_python=sys.executable, debugger="/fake/haproxy-test-gdb",
-                        timeout=3600, expires=time.time() + 3600,
+                        worker_tls=dict(probe="/fake/worker-tls-probe"), timeout=3600, expires=time.time() + 3600,
                         case_seconds={b: matrix.case_seconds(b) for b in backends},
                         guest_seconds={b: matrix.guest_seconds(b) for b in backends},
                         boot_seconds=1, source={}, roots={b: [] for b in backends})
@@ -652,11 +758,17 @@ class ExecutionTests(Checkout):
             def execute(self):
                 key = f"{self.m['backend']}-{self.m['workers']}"
                 leased.append(key)
-                # the guest gets the staged debugger
+                # the guest gets the staged debugger, and on Caladan the probe
                 assert self.m["debugger"] == "/fake/haproxy-test-gdb", self.m
+                assert self.m["worker_tls"] == (dict(probe="/fake/worker-tls-probe")
+                                                if self.m["backend"] == "caladan" else None), self.m
                 lifecycle = dict(stop=dict(passed=True))
-                if self.m["backend"] == "fstack":
+                if self.m["backend"] in ("fstack", "demikernel"):
                     lifecycle["unsupported-owners"] = dict(passed=True, workers=2, rejection="rejected")
+                if self.m["backend"] == "caladan":
+                    # a probe or signal check that failed and a guest that did not say so
+                    lifecycle["worker-tls"] = dict(passed=outcomes.get(key) != "tls")
+                    lifecycle["kthread-signals"] = dict(passed=True)
                 ok = outcomes.get(key, "pass") != "fail"
                 self.result["guest"] = dict(passed=ok, lifecycle=lifecycle,
                                             cases=[dict(name="tcp-large-fragmented", passed=ok, error=None if ok else "stall")])
@@ -698,6 +810,24 @@ class ExecutionTests(Checkout):
         self.assertEqual((code, result["passed"]), (1, False))
         self.assertEqual(leased, ["linux-1"])
         self.assertEqual([c["stage"] for c in result["cases"][1:]], ["not-run", "not-run"])
+
+    def test_new_backends_run_their_rejection_and_native_tls_checks(self):
+        backends = ("mtcp", "ix", "demikernel", "caladan")
+        code, result, leased, output = self.execute({}, backends)
+        self.assertEqual((code, result["passed"]), (0, True))
+        self.assertEqual(leased, ["mtcp-1", "mtcp-2", "ix-1", "ix-2", "demikernel-1", "caladan-1", "caladan-2"])
+        self.assertEqual([(c["backend"], c["workers"]) for c in result["unsupported_owner_checks"]],
+                         [("demikernel", 2)])
+        self.assertEqual(result["native_tls_checks"],
+                         [dict(backend="caladan", workers=n, passed=True, **{"worker-tls": True,
+                                                                               "kthread-signals": True})
+                          for n in (1, 2)])
+
+    def test_a_failed_native_tls_check_fails_the_matrix(self):
+        # even if the guest claimed success
+        code, result, leased, output = self.execute({"caladan-2": "tls"}, ("linux", "caladan"))
+        self.assertEqual((code, result["passed"]), (1, False))
+        self.assertEqual([c["passed"] for c in result["native_tls_checks"]], [True, False])
 
     def test_build_failures_fail_without_a_lease(self):
         code, result, leased, output = self.execute({}, failures=dict(fstack="nix build failed"))
@@ -755,6 +885,20 @@ class MatrixTests(unittest.TestCase):
         records = [dict(backend="fstack", workers=1, guest=guest_result, host_vfs=[dict(bdf="0000:3b:00.4")]),
                    dict(backend="linux", workers=1, guest=dict(lifecycle={}))]
         self.assertEqual(matrix.owner_checks(records), [dict(rejection, backend="fstack", workers=2)])
+        self.assertEqual(matrix.native_tls_checks(records), [])
+        probe = dict(passed=True, verdict=guest.PROBE_PASSED, borrowers=[dict(index=0, migrations=16)])
+        caladan = [dict(backend="caladan", workers=1, guest=dict(lifecycle={"worker-tls": probe})),
+                   dict(backend="caladan", workers=2, guest=None)]
+        # a missing check fails; a guest that never ran has none to report
+        self.assertEqual(matrix.native_tls_checks(caladan),
+                         [dict(backend="caladan", workers=1, passed=False,
+                               **{"worker-tls": True, "kthread-signals": False})])
+        with tempfile.TemporaryDirectory() as directory:
+            record = dict(caladan[0], guest=dict(caladan[0]["guest"], cases=[]))
+            matrix.write_case_results(directory, record, {}, dict(attribute=matrix.WORKER_TLS, output="/nix/store/w"))
+            saved = json.loads((Path(directory) / "results/worker-tls.json").read_text())
+            self.assertEqual((saved["worker_tls"], saved["worker_tls_build"]["output"]), (probe, "/nix/store/w"))
+            self.assertEqual(saved["backend"], "caladan")
         with tempfile.TemporaryDirectory() as directory:
             client = Path(directory) / "guest/cases/tcp-large-fragmented.json"
             client.parent.mkdir(parents=True)
@@ -955,10 +1099,17 @@ class GuestTests(unittest.TestCase):
             self.assertTrue(all("traffic budget" in r["error"] for r in results))
 
     def test_rejection_runs_before_the_first_launch_and_survives_stalls(self):
-        """F-Stack's rejected second owner comes right after the upstream,
-        before HAProxy's first launch and any traffic; every case stalls."""
+        """F-Stack's and Demikernel's rejected second owner comes right
+        after the upstream, before HAProxy's first launch and any traffic;
+        every case stalls."""
+        self.assertEqual(guest.SINGLE_OWNER, ("fstack", "demikernel"))
+        for backend in guest.SINGLE_OWNER:
+            with self.subTest(backend=backend):
+                self.rejection_before_the_first_launch(backend)
+
+    def rejection_before_the_first_launch(self, backend):
         with tempfile.TemporaryDirectory() as directory:
-            workload = guest.Workload(None, directory, python=sys.executable, binary="/bin/true", backend="fstack",
+            workload = guest.Workload(None, directory, python=sys.executable, binary="/bin/true", backend=backend,
                                       owners=1, haproxy_address="127.0.0.1", peer_address="127.0.0.1",
                                       reject_rule=(guest.OWNER_TAG, guest.FSTACK_OWNER_RULE),
                                       label="[unit test, fake HAProxy process]")
@@ -1080,6 +1231,468 @@ class GuestTests(unittest.TestCase):
             listener.listen()
             self.assertEqual(len(guest.kernel_listeners(os.getpid(), "127.0.0.1", [port])), 1)
             self.assertEqual(guest.kernel_listeners(os.getpid(), "127.0.0.2", [port]), [])
+
+
+def status_text(sigblk, cpus="2-3"):
+    return f"Name:\thaproxy\nState:\tS (sleeping)\nSigBlk:\t{sigblk:016x}\nCpus_allowed_list:\t{cpus}\n"
+
+
+def signal_mask(signals):
+    return sum(1 << (sig - 1) for sig in signals)
+
+
+# The signal masks of HAProxy's threads on Caladan (unit tests only, a fake
+# /proc): the kernel never shows SIGKILL and SIGSTOP blocked, glibc never
+# blocks its SIGCANCEL and SIGSETXID (32, 33), the executor's TLS donors
+# block them too (raw rt_sigprocmask).
+EVERY = set(range(1, 65)) - {9, 19}
+GLIBC_EVERY = EVERY - {32, 33}
+# the controller's mask while the owners run (03-owner-lifecycle.patch):
+# SIGUSR1 and SIGUSR2 only; the kthreads': the start mask without them
+CONTROLLER_MASK = signal_mask({10, 12})
+KTHREAD_MASK = signal_mask(GLIBC_EVERY - {27, 7, 8, 4, 11, 10, 12})
+DONOR_MASK = signal_mask(EVERY)
+ZMQ_MASK = signal_mask(GLIBC_EVERY)
+
+
+class GuestCommandTests(unittest.TestCase):
+    """The guest's commands and arguments per backend, Caladan's live
+    worker-TLS probe run against a fake iokerneld and a fake probe, its
+    kthreads' signal check on a fake /proc, and the session log receiver in
+    a network namespace with a faked setns: unit tests, no userspace stack,
+    VM or namespace is involved."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="hm-guest-")
+        self.dir = Path(self.tmp.name)
+        self.quiet = contextlib.redirect_stdout(io.StringIO())
+        self.quiet.__enter__()
+
+    def tearDown(self):
+        self.quiet.__exit__(None, None, None)
+        self.tmp.cleanup()
+
+    # -- mTCP's namespace --------------------------------------------------
+
+    def test_haproxy_runs_in_the_discovery_namespace_on_mtcp_only(self):
+        self.assertEqual(guest.DISCOVERY, ("mtcp",))
+        self.assertEqual(guest.haproxy_prefix([0, 1]), ["taskset", "-c", "0,1"])
+        self.assertEqual(guest.haproxy_prefix([0], "knot-mtcp-0123456789ab"),
+                         ["ip", "netns", "exec", "knot-mtcp-0123456789ab", "taskset", "-c", "0"])
+
+    def test_a_namespace_socket_is_created_there_and_the_thread_returns(self):
+        """setns is faked: entering a namespace needs privilege."""
+        (self.dir / "knot-mtcp-x").write_bytes(b"")
+        calls = []
+
+        def setns(fd, kind):
+            calls.append((os.readlink(f"/proc/self/fd/{fd}"), kind))
+
+        with patch.object(guest.os, "setns", setns):
+            sock = guest.namespace_socket("knot-mtcp-x", self.dir)
+        with sock:
+            self.assertEqual((sock.family, sock.type), (socket.AF_INET, socket.SOCK_DGRAM))
+        self.assertEqual([kind for _, kind in calls], [os.CLONE_NEWNET, os.CLONE_NEWNET])
+        # into the namespace, then back into the thread's own
+        self.assertEqual(calls[0][0], str(self.dir / "knot-mtcp-x"))
+        self.assertTrue(calls[1][0].startswith("net:["), calls)
+
+        def refused(fd, kind):
+            raise PermissionError("setns refused")
+
+        with patch.object(guest.os, "setns", refused), self.assertRaises(PermissionError):
+            guest.namespace_socket("knot-mtcp-x", self.dir)
+
+    def test_the_session_log_receiver_lives_in_haproxys_namespace(self):
+        made = []
+
+        def namespace_socket(namespace):
+            made.append(namespace)
+            return socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+        with patch.object(guest, "namespace_socket", namespace_socket):
+            workload = guest.Workload(None, self.dir, python=sys.executable, binary="/bin/true", backend="mtcp",
+                                      owners=1, haproxy_address="127.0.0.1", peer_address="127.0.0.1",
+                                      session_log=True, log_namespace="knot-mtcp-x",
+                                      label="[unit test, faked namespace]")
+            workload.start_diagnostics()
+        try:
+            self.assertEqual(made, ["knot-mtcp-x"])
+            host, port = workload.receiver.target.split(":")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.sendto(b"session\n", (host, int(port)))
+            wait_for(lambda: workload.receiver.counts["start"] == 1, 5)
+        finally:
+            workload.close()
+        self.assertEqual(workload.result["session_log"]["namespace"], "knot-mtcp-x")
+        # elsewhere the guest's own loopback, as before
+        receiver = guest.LogReceiver(self.dir / "plain")
+        self.assertNotIn("namespace", receiver.stop())
+
+    # -- the guest's setup per backend ---------------------------------------
+
+    def haproxy_guest(self, backend, workers):
+        """A HaproxyGuest without Knot's provisioning (its identity guard and
+        platform are left out), with a fake build."""
+        out = self.dir / f"{backend}-{workers}"
+        output, libs, dpdk = out / "haproxy", out / "libs", out / "dpdk"
+        for path in (output / "bin", output / "share/haproxy", libs, dpdk / "lib"):
+            path.mkdir(parents=True)
+        (output / "bin/haproxy").write_bytes(b"fake HAProxy, unit test")
+        (dpdk / "lib/librte_net_mlx5.so").write_bytes(b"")
+        build = dict(backend=backend, backendLibs=str(libs), custom_dpdk=str(dpdk), version="3.2.0",
+                     release_sha256="r", known_deviations=[], output=str(output),
+                     executable=str(output / "bin/haproxy"), executable_sha256=sha(output / "bin/haproxy"))
+        (output / "share/haproxy/build.json").write_text(json.dumps(build))
+        g = guest.HaproxyGuest.__new__(guest.HaproxyGuest)
+        g.m = dict(build=build, test_python=sys.executable, debugger=None, uuid="0" * 32)
+        g.out, g.backend, g.workers, g.result, g.daemon = out, backend, workers, {}, None
+        g.peer, g.discovery = "haproxy-peer-x", "knot-mtcp-x"
+        g.rejects, g.watched = backend in guest.SINGLE_OWNER, backend in guest.WATCHED
+        g.native_tls = backend in guest.NATIVE_TLS
+        g.order = []
+        g.platform = lambda: g.order.append("platform")
+
+        def start_daemon(argv, cpu, env, build):
+            g.order.append("daemon")
+            g.daemon_argv = argv
+            g.daemon = dict(pid=0, log="fake")
+
+        g.start_daemon = start_daemon
+        g.worker_tls_phase = lambda build, env: g.order.append("worker-tls")
+        return g
+
+    def test_the_setup_of_every_backend(self):
+        for backend in matrix.BACKENDS:
+            for workers in matrix.WORKERS_BY_BACKEND[backend]:
+                with self.subTest(backend=backend, workers=workers):
+                    g = self.haproxy_guest(backend, workers)
+                    arguments = g.setup()
+                    cpus = ",".join(map(str, roles(backend, workers)["target"]))
+                    namespace = "knot-mtcp-x" if backend == "mtcp" else None
+                    self.assertEqual(arguments["haproxy_prefix"],
+                                     (["ip", "netns", "exec", namespace] if namespace else [])
+                                     + ["taskset", "-c", cpus])
+                    self.assertEqual(arguments["log_namespace"], namespace)
+                    self.assertEqual(arguments["session_log"], True)
+                    self.assertEqual(arguments["native_tls"], backend == "caladan")
+                    self.assertEqual(arguments["reject_rule"],
+                                     (guest.OWNER_TAG, guest.FSTACK_OWNER_RULE)
+                                     if backend in ("fstack", "demikernel") else None)
+                    self.assertEqual(arguments["daemon"], g.daemon if backend == "tas" else None)
+                    # the peers stay in the peer namespace, on the peer CPUs
+                    self.assertEqual(arguments["upstream_prefix"],
+                                     ["ip", "netns", "exec", "haproxy-peer-x", "taskset", "-c", guest.UPSTREAM_CPUS])
+                    self.assertEqual(arguments["client_prefix"],
+                                     ["ip", "netns", "exec", "haproxy-peer-x", "taskset", "-c", guest.CLIENT_CPUS])
+                    # the probe before HAProxy's own daemon, on Caladan only
+                    daemon = backend in ("tas", "vpp", "caladan")
+                    self.assertEqual(g.order, ["platform"] + (["worker-tls"] if backend == "caladan" else [])
+                                     + (["daemon"] if daemon else []))
+                    env, extra = arguments["haproxy_env"], arguments["extra"]
+                    if backend == "mtcp":
+                        # one mTCP core per owner
+                        config = (g.out / "mtcp.conf").read_text()
+                        self.assertIn(f"num_cores = {workers}\n", config)
+                        self.assertEqual(extra, ["--mtcp-config", str(g.out / "mtcp.conf")])
+                        self.assertEqual(g.result["native"]["namespace"], "knot-mtcp-x")
+                    elif backend == "ix":
+                        self.assertIn(f"cpu=[{cpus}]\n", (g.out / "ix.cfg").read_text())
+                        self.assertEqual(extra, ["--config", str(g.out / "ix.cfg")])
+                    elif backend == "demikernel":
+                        self.assertEqual({k: env[k] for k in ("LIBOS", "CONFIG_PATH", "MTU", "MSS")},
+                                         dict(LIBOS="catnip", CONFIG_PATH=str(g.out / "catnip.yaml"), MTU="1500",
+                                              MSS="1460"))
+                        self.assertEqual(extra, [])
+                    elif backend == "caladan":
+                        config = (g.out / "runtime.config").read_text()
+                        for key in ("runtime_kthreads", "runtime_guaranteed_kthreads", "runtime_spinning_kthreads"):
+                            self.assertIn(f"{key} {workers}\n", config)
+                        self.assertEqual(extra, ["--config", str(g.out / "runtime.config")])
+                        self.assertEqual(g.daemon_argv, [str(g.out / "libs/bin/iokerneld"), "ias", "noht",
+                                                         f"0-{workers + 1}", "nicpci", "0000:00:03.0"])
+                    if backend != "mtcp":
+                        self.assertNotIn("namespace", g.result["native"])
+
+    def test_the_vf_address_query_runs_in_the_discovery_namespace_on_mtcp_only(self):
+        """The guest's query and its INET socket scan are faked: on mTCP,
+        Knot moves enp0s3 into its discovery namespace."""
+        for backend, prefix in (("mtcp", ["ip", "netns", "exec", "knot-mtcp-x"]), ("ix", [])):
+            with self.subTest(backend=backend):
+                g = self.haproxy_guest(backend, 1)
+                queries = []
+                g.query = lambda argv: queries.append(argv) or "[]"
+                with patch.object(guest.mlx5_guest, "net_sockets", lambda pid: []):
+                    evidence = g.data_evidence(os.getpid())
+                self.assertEqual(queries, [[*prefix, "ip", "-j", "addr", "show", "dev", "enp0s3"]])
+                self.assertEqual((evidence["addresses"], evidence["kernel_inet_descriptors"]), ([], []))
+
+    def test_caladans_iokerneld_runs_on_its_helper_and_target_cpus(self):
+        g = self.haproxy_guest("caladan", 2)
+        started = []
+
+        class FakeCommands:
+            deadline = time.monotonic() + 30
+
+            def start(self, argv, name, env=None):
+                started.append(argv)
+                log = g.out / "fake-daemon.log"
+                log.write_text("main: core 1 running dataplane. [Ctrl+C to quit]\n")
+                proc = FakeProcess()
+                proc.pid = 4242
+                return proc, log
+
+        g.cmd = FakeCommands()
+        guest.HaproxyGuest.start_daemon(g, ["iokerneld", "ias"], roles("caladan", 2), {}, g.m["build"])
+        self.assertEqual(started, [["taskset", "-c", "0,1,2,3", "iokerneld", "ias"]])
+        self.assertEqual(g.result["daemon"]["argv"], ["iokerneld", "ias"])
+
+    # -- Caladan's kthreads --------------------------------------------------
+
+    def fake_proc(self, threads):
+        root = self.dir / "proc"
+        for tid, mask in threads.items():
+            task = root / "100/task" / str(tid)
+            task.mkdir(parents=True)
+            if mask is not None:
+                (task / "status").write_text(status_text(mask))
+        return root
+
+    def test_kthreads_must_receive_caladans_preemption_signals(self):
+        haproxy = {100: CONTROLLER_MASK, 101: KTHREAD_MASK, 102: KTHREAD_MASK, 103: DONOR_MASK,
+                   104: DONOR_MASK, 105: ZMQ_MASK, 106: ZMQ_MASK}
+        evidence, problems = guest.caladan_kthreads(100, 2, self.fake_proc(haproxy))
+        self.assertEqual(problems, [])
+        self.assertEqual(evidence["kthreads"], [101, 102])
+        self.assertEqual([t["role"] for t in evidence["threads"]],
+                         ["controller", "kthread", "kthread"] + 4 * ["helper (blocks every signal)"])
+        self.assertEqual(evidence["threads"][0]["preemption_blocked"], ["SIGUSR1", "SIGUSR2"])
+        self.assertEqual(evidence["threads"][1]["cpus_allowed"], "2-3")
+        cases = {
+            "blocks SIGUSR2": {**haproxy, 102: KTHREAD_MASK | signal_mask({12})},
+            "blocks SIGUSR1 and SIGUSR2": {**haproxy, 101: KTHREAD_MASK | signal_mask({10, 12})},
+            "instead of Caladan's 2 kthreads": {**haproxy, 102: None},
+            "does not block SIGUSR1 and SIGUSR2": {**haproxy, 100: 0},
+            "fewer than the 2 owners' TLS donors": {100: CONTROLLER_MASK, 101: KTHREAD_MASK, 102: KTHREAD_MASK,
+                                                     103: DONOR_MASK},
+        }
+        for expected, threads in cases.items():
+            with self.subTest(expected=expected):
+                shutil.rmtree(self.dir / "proc", ignore_errors=True)
+                _, problems = guest.caladan_kthreads(100, 2, self.fake_proc(threads))
+                self.assertTrue(any(expected in problem for problem in problems), problems)
+        # a kthread that blocks every signal is no kthread: the count shows it
+        shutil.rmtree(self.dir / "proc")
+        _, problems = guest.caladan_kthreads(100, 2, self.fake_proc({**haproxy, 102: DONOR_MASK}))
+        self.assertEqual(problems, ["1 threads besides the controller and the helpers blocking every signal, "
+                                    "instead of Caladan's 2 kthreads"])
+
+    def test_the_kthread_check_runs_on_the_running_haproxy(self):
+        workload = guest.Workload(None, self.dir, python=sys.executable, binary="/bin/true", backend="caladan",
+                                  owners=2, haproxy_address="127.0.0.1", peer_address="127.0.0.1", native_tls=True,
+                                  label="[unit test, fake HAProxy process]")
+        self.assertEqual(workload.budget["kthread-signals"], peer.STEP_SECONDS)
+        state = dict(proc=FakeProcess(), log=self.dir / "log")
+        state["proc"].pid = 100
+        found = (dict(pid=100, kthreads=[101]), ["kthread 101 blocks SIGUSR1 (SigBlk 0)"])
+        with patch.object(guest, "caladan_kthreads", lambda pid, owners: found):
+            workload.phase("kthread-signals", workload.kthread_signals, state)
+        record = workload.result["lifecycle"]["kthread-signals"]
+        self.assertEqual((record["passed"], record["kthreads"]), (False, [101]))
+        self.assertIn("kthread 101 blocks SIGUSR1", record["error"])
+        exited = dict(state, proc=FakeProcess(exits_after=0))
+        workload.phase("kthread-signals", workload.kthread_signals, exited)
+        self.assertIn("already exited", workload.result["lifecycle"]["kthread-signals"]["error"])
+
+    def test_the_kthread_check_comes_after_the_cases_and_before_the_stop(self):
+        workload = guest.Workload(None, self.dir, python=sys.executable, binary="/bin/true", backend="caladan",
+                                  owners=1, haproxy_address="127.0.0.1", peer_address="127.0.0.1", native_tls=True,
+                                  counters=lambda: {}, label="[unit test, fake HAProxy process]")
+        order = []
+
+        def step(name):
+            def function(record, *args):
+                order.append(name)
+                return True
+            return function
+
+        def launch(record, name, config):
+            order.append(name)
+            return dict(proc=FakeProcess(), log=self.dir / "log")
+
+        def traffic(state, cases):
+            order.append("traffic")
+            return [dict(name=c["name"], passed=True, run=True) for c in cases]
+
+        def run_case(state, case, seconds, budget=None):
+            order.append(case["name"])
+            return dict(name=case["name"], passed=True, run=True)
+
+        with patch.object(workload, "start_upstream", step("upstream-start")), \
+                patch.object(workload, "launch", launch), patch.object(workload, "traffic", traffic), \
+                patch.object(workload, "data_path", step("data-path")), \
+                patch.object(workload, "kthread_signals", step("kthread-signals")), \
+                patch.object(workload, "stop", step("stop")), patch.object(workload, "release", step("release")), \
+                patch.object(workload, "run_case", run_case), \
+                patch.object(workload, "stop_upstream", step("upstream-stop")):
+            self.assertTrue(workload.run())
+        self.assertEqual(order, ["upstream-start", "haproxy", "traffic", "data-path", "kthread-signals", "stop",
+                                 "release", "haproxy-restart", "restart-exchange", "stop", "release",
+                                 "upstream-stop"])
+        # a failed probe in the setup fails the guest
+        workload.result["lifecycle"]["worker-tls"] = dict(passed=False)
+        with patch.object(workload, "start_upstream", step("upstream-start")), \
+                patch.object(workload, "launch", launch), patch.object(workload, "traffic", traffic), \
+                patch.object(workload, "data_path", step("data-path")), \
+                patch.object(workload, "kthread_signals", step("kthread-signals")), \
+                patch.object(workload, "stop", step("stop")), patch.object(workload, "release", step("release")), \
+                patch.object(workload, "run_case", run_case), \
+                patch.object(workload, "stop_upstream", step("upstream-stop")):
+            self.assertFalse(workload.run())
+
+    # -- Caladan's live worker-TLS probe, against fakes ----------------------
+
+    def test_probe_verdict(self):
+        line = ("borrower {}: 17 wakes, {} migrations over 2 kthreads, 0 stale sched_getcpu, donor 4{} "
+                "{}\n")
+        passed = ("LIVE: 2 borrowers\n" + line.format(0, 16, 0, "released after join")
+                  + line.format(1, 17, 1, "released after join") + guest.PROBE_PASSED + "\n")
+        borrowers, problems = guest.probe_verdict(passed, 0)
+        self.assertEqual(problems, [])
+        self.assertEqual([(b["index"], b["migrations"], b["kthreads"], b["donor"], b["released"], b["failure"])
+                          for b in borrowers], [(0, 16, 2, 40, True, None), (1, 17, 2, 41, True, None)])
+        failed = (line.format(0, 16, 0, "released after join")
+                  + line.format(1, 16, 1, "NOT released, line 140: fs0() == tp")
+                  + "FAIL (LIVE) worker-tls-probe\n")
+        _, problems = guest.probe_verdict(failed, 1)
+        self.assertEqual(problems[:2], ["exit status 1", f"no '{guest.PROBE_PASSED}'"])
+        self.assertIn("borrower 1: 16 migrations over 2 kthreads (at least 16 over 2 wanted), donor NOT "
+                      "released, line 140: fs0() == tp", problems[2])
+        # fewer migrations than asked for, one borrower missing, or no output
+        few = line.format(0, 9, 0, "released after join") + guest.PROBE_PASSED + "\n"
+        _, problems = guest.probe_verdict(few, 0)
+        self.assertEqual(problems[0], "1 borrower reports instead of 2")
+        self.assertIn("borrower 0: 9 migrations", problems[1])
+        self.assertEqual(guest.probe_verdict("", 0)[1], [f"no '{guest.PROBE_PASSED}'",
+                                                          "0 borrower reports instead of 2"])
+
+    def fake_build(self, daemon_mode, probe_mode):
+        """A fake Caladan build: bin/iokerneld prints 'running dataplane'
+        ('ready'), never does ('silent') or exits ('exits'); and a fake
+        probe that passes ('pass'), fails ('fail'), hangs ('hang') or passes
+        with too few migrations ('few')."""
+        root = self.dir / f"{daemon_mode}-{probe_mode}"
+        (root / "libs/bin").mkdir(parents=True)
+        daemon = {"ready": "print('main: core 1 running dataplane. [Ctrl+C to quit]', flush=True)\n"
+                           "time.sleep(60)\n",
+                  "silent": "time.sleep(60)\n", "exits": "sys.exit(3)\n"}[daemon_mode]
+        line = "borrower {}: 17 wakes, {} migrations over 2 kthreads, 0 stale sched_getcpu, donor 7{} {}"
+        probe = {"pass": [line.format(0, 16, 0, "released after join"), line.format(1, 16, 1, "released after join"),
+                          guest.PROBE_PASSED],
+                 "few": [line.format(0, 3, 0, "released after join"), line.format(1, 16, 1, "released after join"),
+                         guest.PROBE_PASSED],
+                 "fail": [line.format(0, 16, 0, "NOT released"), line.format(1, 16, 1, "released after join"),
+                          "FAIL (LIVE) worker-tls-probe"],
+                 "hang": []}[probe_mode]
+        body = {"pass": "sys.exit(0)\n", "few": "sys.exit(0)\n", "fail": "sys.exit(1)\n",
+                "hang": "time.sleep(60)\n"}[probe_mode]
+        for path, text in ((root / "libs/bin/iokerneld", daemon),
+                           (root / "worker-tls/bin/worker-tls-probe",
+                            "".join(f"print({entry!r}, flush=True)\n" for entry in probe) + body)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#!{sys.executable} -I\n# fake, unit test only\nimport sys, time\n" + text)
+            path.chmod(0o755)
+        build = dict(backend="caladan", backendLibs=str(root / "libs"))
+        probe = dict(attribute=matrix.WORKER_TLS, output=str(root / "worker-tls"),
+                     probe=str(root / "worker-tls/bin/worker-tls-probe"))
+        return root, build, probe
+
+    def run_probe(self, daemon_mode, probe_mode):
+        root, build, probe = self.fake_build(daemon_mode, probe_mode)
+        out = root / "out"
+        out.mkdir()
+        cmd = Commands(out, time.monotonic() + 60)
+        record, error = {}, None
+        # a stuck probe gets the probe's real arguments, but a short wait
+        deadline = 0.5 if probe_mode == "hang" else peer.TLS_DEADLINE
+        try:
+            with patch.object(peer, "TLS_START_SECONDS", 0.5), patch.object(peer, "TLS_DEADLINE", deadline), \
+                    patch.object(peer, "TLS_RELEASE_SECONDS", 0.25), patch.object(peer, "TLS_DAEMON_SECONDS", 3), \
+                    patch.object(peer, "SIGNAL_WAIT", 0.5):
+                guest.worker_tls(cmd, out, probe, build, dict(os.environ), record, pin=lambda cpus: [])
+        except Failure as failure:
+            error = str(failure)
+        finally:
+            # the probe's iokerneld is stopped before the call returns
+            daemons = [proc for proc, _ in cmd.owned if "iokerneld" in proc.args[0]]
+            alive = [proc.args for proc in daemons if proc.poll() is None]
+            cmd.cleanup()
+        self.assertEqual(alive, [])
+        self.assertTrue(record["daemon_stopped"])
+        return out, record, error
+
+    def test_the_probe_runs_on_knots_two_owner_caladan_configuration(self):
+        out, record, error = self.run_probe("ready", "pass")
+        self.assertIsNone(error)
+        config = out / "worker-tls/runtime.config"
+        for key in ("runtime_kthreads", "runtime_guaranteed_kthreads", "runtime_spinning_kthreads"):
+            self.assertIn(f"{key} 2\n", config.read_text())
+        self.assertEqual(record["argv"], [record["probe"], "2", "16", "4", "20", "--", "--config", str(config)])
+        self.assertEqual(record["daemon"]["argv"][1:], ["ias", "noht", "0-3", "nicpci", "0000:00:03.0"])
+        self.assertEqual(record["cpu_roles"]["target"], [2, 3])
+        self.assertEqual((record["returncode"], record["verdict"]), (0, guest.PROBE_PASSED))
+        self.assertEqual([b["migrations"] for b in record["borrowers"]], [16, 16])
+        self.assertEqual(record["build"]["attribute"], matrix.WORKER_TLS)
+        self.assertEqual(record["probe_sha256"], sha(record["probe"]))
+
+    def test_a_failing_or_stuck_probe_or_daemon_fails_the_check(self):
+        for daemon_mode, probe_mode, expected in (
+                ("ready", "fail", "donor NOT released"), ("ready", "few", "borrower 0: 3 migrations"),
+                ("ready", "hang", "the worker-TLS probe outlived its 1.5 s"),
+                ("silent", "pass", "printed no 'running dataplane' within 3 s"),
+                ("exits", "pass", "exited with status 3 before 'running dataplane'")):
+            with self.subTest(daemon=daemon_mode, probe=probe_mode):
+                _, record, error = self.run_probe(daemon_mode, probe_mode)
+                self.assertIn(expected, error or "")
+                self.assertNotIn("verdict", record)
+
+    def test_a_missing_probe_fails_the_check(self):
+        for probe, expected in ((None, "no live worker-TLS probe"),
+                                (dict(probe=str(self.dir / "missing")), "is missing")):
+            with self.subTest(probe=probe), self.assertRaisesRegex(Failure, expected):
+                guest.worker_tls(None, self.dir, probe, {}, {}, {})
+
+    def test_the_probe_check_has_its_own_budget_within_the_setup(self):
+        g = self.haproxy_guest("caladan", 1)
+        g.budget = peer.guest_budget(native_tls=True)
+        g.work_end = time.monotonic() + 3600
+        g.cmd = type("FakeCommands", (), {})()
+        setup_deadline = g.cmd.deadline = time.monotonic() + 10
+        given = []
+
+        def failing(cmd, out, probe, build, env, record):
+            given.append(cmd.deadline - time.monotonic())
+            record["daemon_stopped"] = True
+            raise Failure("the worker-TLS probe failed: borrower 0: 3 migrations")
+
+        with patch.object(guest, "worker_tls", failing):
+            guest.HaproxyGuest.worker_tls_phase(g, {}, {})
+        record = g.result["lifecycle"]["worker-tls"]
+        self.assertEqual((record["passed"], record["budget"]), (False, peer.tls_probe_bound()))
+        self.assertIn("3 migrations", record["error"])
+        # the probe's own deadline, then the setup's back with the probe's time
+        self.assertAlmostEqual(given[0], peer.tls_probe_bound() - peer.STEP_SECONDS, delta=1)
+        self.assertAlmostEqual(g.cmd.deadline, setup_deadline + record["seconds"], delta=0.01)
+
+        def stuck(cmd, out, probe, build, env, record):
+            record["daemon_stopped"] = False
+            raise Failure("command timed out")
+
+        with patch.object(guest, "worker_tls", stuck), self.assertRaisesRegex(Failure, "may still run"):
+            guest.HaproxyGuest.worker_tls_phase(g, {}, {})
+        with patch.object(guest, "worker_tls", lambda *args: args[-1].update(daemon_stopped=True)):
+            guest.HaproxyGuest.worker_tls_phase(g, {}, {})
+        self.assertTrue(g.result["lifecycle"]["worker-tls"]["passed"])
 
 
 # A fake debugger (unit tests only): reports the process it was given, then
@@ -1962,8 +2575,9 @@ def rehearse_rejection(probe, rule):
             cmd.cleanup()
         phases = workload.result["lifecycle"]
         passed = all(p["passed"] for p in phases.values())
-        print(f"{'PASS' if passed else 'FAIL'} loopback rejection of nbthread 2, TEST BUILD with F-Stack's owner "
-              f"limit (not F-Stack): {phases['unsupported-owners'].get('rejection', '')[:160]}", flush=True)
+        print(f"{'PASS' if passed else 'FAIL'} loopback rejection of nbthread 2, TEST BUILD with the owner limit of "
+              f"F-Stack and Demikernel (neither of them): {phases['unsupported-owners'].get('rejection', '')[:160]}",
+              flush=True)
         return passed
 
 

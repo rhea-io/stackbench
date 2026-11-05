@@ -8,18 +8,24 @@ guard, RDMA modules, the two VFs, the peer namespace, hugepages, Caladan
 modules, and their restoration), and mlx5_backends (per-backend native
 configuration and CPU roles). Only Knot's workload is replaced, and its two
 read-only queries (the peer VF counters, the target VF addresses) are
-bounded. HAProxy runs on the target VF with the selected variant. An
-independent upstream and the case clients (runtime_peer.py) run as separate
-processes in the peer namespace, on peer CPUs. HAProxy's servers are the
-upstream's listeners. Every phase, Knot's provisioning included, is bounded
-by its budget in runtime_peer.guest_budget(). runtime_selftest.py rehearses
-the same Workload on loopback.
+bounded. HAProxy runs on the target VF with the selected variant, as Knot
+runs its server: on mTCP within Knot's discovery namespace. An independent
+upstream and the case clients (runtime_peer.py) run as separate processes in
+the peer namespace, on peer CPUs. HAProxy's servers are the upstream's
+listeners. Every phase, Knot's provisioning included, is bounded by its
+budget in runtime_peer.guest_budget(). runtime_selftest.py rehearses the same
+Workload on loopback.
+
+On Caladan, whose owners run on native TLS blocks of their own, the
+stack-executor's live worker-TLS probe runs before HAProxy's own daemon
+starts (worker_tls), and the signal masks of Caladan's kernel threads in
+HAProxy are read once the cases ran (caladan_kthreads).
 
 Diagnostics, which never change a result: HAProxy logs one line per session
-to a UDP receiver on the guest's native loopback (LogReceiver); the TAS
-daemon's slow path is watched (SlowPathWatcher); and a stuck HAProxy or TAS
-daemon is captured (Diagnostics: every thread's /proc state and backtraces),
-each capture bounded and within a fixed allowance.
+to a UDP receiver on the loopback of HAProxy's network namespace
+(LogReceiver); the TAS daemon's slow path is watched (SlowPathWatcher); and a
+stuck HAProxy or TAS daemon is captured (Diagnostics: every thread's /proc
+state and backtraces), each capture bounded and within a fixed allowance.
 """
 import argparse
 import collections
@@ -55,14 +61,35 @@ TARGET, PEER = "198.18.0.1", "198.18.0.2"
 # Knot's peer CPUs (9-15), split between the two peer processes.
 CLIENT_CPUS, UPSTREAM_CPUS = "9-11", "12-15"
 CLIENT_ID = "haproxy"
-# F-Stack runs exactly one network owner. The rule text is in default.nix
-# (fstackOwnerRule), and runtime_selftest.py checks that the two agree.
+# F-Stack and Demikernel run exactly one network owner. The rule text is in
+# default.nix (fstackOwnerRule, for both), and runtime_selftest.py checks
+# that the two agree.
 OWNER_TAG = "[socket-mux:owners]"
 FSTACK_OWNER_RULE = "'nbthread' above 1 (the number of network owners this backend runs)"
 # Backends that run a single owner and must refuse a second one.
-SINGLE_OWNER = ("fstack",)
+SINGLE_OWNER = ("fstack", "demikernel")
 # Backends whose native daemon's slow path is watched and captured.
 WATCHED = ("tas",)
+# Backends whose owners run on native TLS blocks of their own: the live
+# worker-TLS probe runs before HAProxy, and the kernel threads' signal masks
+# are read during its run.
+NATIVE_TLS = ("caladan",)
+# Backends run in Knot's discovery namespace (mlx5_guest.Guest.platform: the
+# VF without a kernel address, and a dummy port data0 with its MAC and
+# HAProxy's address, from which mTCP takes its configuration), with HAProxy's
+# session log receiver on that namespace's loopback.
+DISCOVERY = ("mtcp",)
+NETNS = Path("/run/netns")
+# Caladan's preemption signals (runtime/preempt.c), which ksched sends to the
+# kthread running on a core.
+PREEMPTION = (signal.SIGUSR1, signal.SIGUSR2)
+# never blocked: by the kernel (SIGKILL, SIGSTOP), and by glibc's
+# pthread_sigmask() (its internal SIGCANCEL and SIGSETXID, 32 and 33)
+UNBLOCKABLE = (signal.SIGKILL, signal.SIGSTOP, 32, 33)
+# One line per borrower of the worker-TLS probe (worker_tls_probe.c).
+BORROWER_LINE = re.compile(r"^borrower (\d+): (\d+) wakes, (\d+) migrations over (\d+) kthreads, (\d+) stale "
+                           r"sched_getcpu, donor (-?\d+) (released after join|NOT released)(.*)$", re.M)
+PROBE_PASSED = "PASS (LIVE) worker-tls-probe"
 # The TAS slow path prints this once a second (slowpath_main,
 # stacks/tas/tas/slow/kernel.c), and its thread id as 'slow_thread=<tid>'.
 SLOW_PATH_MARK = b"stats: drops="
@@ -107,6 +134,164 @@ def kill(commands, proc, wait=None):
             time.sleep(0.05)
     require(not session_members(owner), f"process survived SIGKILL: {proc.args}")
     proc.wait(timeout=runtime_peer.REAP_SECONDS)
+
+
+def taskset(cpus):
+    return ["taskset", "-c", ",".join(map(str, cpus))]
+
+
+def haproxy_prefix(cpus, namespace=None):
+    """HAProxy's argv prefix: its CPUs, within the network namespace
+    <namespace> if any (DISCOVERY), as Knot runs its server."""
+    return (["ip", "netns", "exec", namespace] if namespace else []) + taskset(cpus)
+
+
+def namespace_socket(namespace, root=NETNS):
+    """A UDP socket of the network namespace <namespace> (ip netns'
+    <root>/<namespace>). The calling thread creates it there, then returns
+    to its own namespace: a socket stays in the namespace it was created in,
+    and no other thread changes namespace."""
+    with open("/proc/thread-self/ns/net", "rb", buffering=0) as own, \
+            open(Path(root) / namespace, "rb", buffering=0) as target:
+        os.setns(target.fileno(), os.CLONE_NEWNET)
+        try:
+            return socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        finally:
+            os.setns(own.fileno(), os.CLONE_NEWNET)
+
+
+def blocked(mask, sig):
+    return bool(mask >> (int(sig) - 1) & 1)
+
+
+def blocks_every_signal(mask):
+    return all(blocked(mask, sig) for sig in range(1, 65) if sig not in UNBLOCKABLE)
+
+
+def caladan_kthreads(pid, owners, proc=Path("/proc")):
+    """Caladan's kernel threads in HAProxy's process <pid>, from
+    /proc/<pid>/task/*/status only, and whether they may receive SIGUSR1 and
+    SIGUSR2 (PREEMPTION). HAProxy's threads on Caladan: the controller, the
+    main thread, which must block both (their handlers only work on a
+    kthread; 03-owner-lifecycle.patch); helpers that block every signal, the
+    executor's donor of each owner's TLS block (stack-executor worker_tls.c)
+    and the threads of the controller's evalsync client (libzmq); and the
+    kthreads, all other threads, as many as runtime_kthreads of Knot's
+    runtime.config, the owner count. Returns (evidence, problems)."""
+    threads = []
+    for task in sorted((Path(proc) / str(pid) / "task").iterdir(), key=lambda path: int(path.name)):
+        try:
+            text = (task / "status").read_text()
+        except FileNotFoundError:
+            # a thread that exited meanwhile
+            continue
+        fields = {key: value.strip() for key, value in (line.split(":", 1) for line in text.splitlines()
+                                                         if ":" in line)}
+        mask = int(fields["SigBlk"], 16)
+        role = ("controller" if int(task.name) == pid else "helper (blocks every signal)"
+                if blocks_every_signal(mask) else "kthread")
+        threads.append(dict(tid=int(task.name), role=role, sigblk=fields["SigBlk"],
+                            cpus_allowed=fields.get("Cpus_allowed_list"),
+                            preemption_blocked=[sig.name for sig in PREEMPTION if blocked(mask, sig)]))
+    kthreads = [t for t in threads if t["role"] == "kthread"]
+    helpers = [t for t in threads if t["role"].startswith("helper")]
+    controller = [t for t in threads if t["role"] == "controller"]
+    problems = []
+    if len(kthreads) != owners:
+        problems.append(f"{len(kthreads)} threads besides the controller and the helpers blocking every signal, "
+                        f"instead of Caladan's {owners} kthreads")
+    problems += [f"kthread {t['tid']} blocks {' and '.join(t['preemption_blocked'])} (SigBlk {t['sigblk']})"
+                 for t in kthreads if t["preemption_blocked"]]
+    if not controller:
+        problems.append(f"HAProxy's controller thread {pid} is gone")
+    elif len(controller[0]["preemption_blocked"]) != len(PREEMPTION):
+        problems.append(f"the controller {pid} does not block SIGUSR1 and SIGUSR2 (SigBlk {controller[0]['sigblk']})")
+    if len(helpers) < owners:
+        problems.append(f"{len(helpers)} threads block every signal, fewer than the {owners} owners' TLS donors")
+    evidence = dict(pid=pid, owners=owners, kthreads=[t["tid"] for t in kthreads], threads=threads,
+                    preemption=[sig.name for sig in PREEMPTION])
+    return evidence, problems
+
+
+def probe_verdict(text, code):
+    """What the worker-TLS probe's output and exit status show. Returns
+    (borrowers, problems)."""
+    borrowers = [dict(index=int(m[0]), wakes=int(m[1]), migrations=int(m[2]), kthreads=int(m[3]),
+                      stale_sched_getcpu=int(m[4]), donor=int(m[5]), released=m[6] == "released after join",
+                      failure=m[7].lstrip(", ") or None) for m in BORROWER_LINE.findall(text)]
+    problems = [] if code == 0 else [f"exit status {code}"]
+    if not re.search("^" + re.escape(PROBE_PASSED) + "$", text, re.M):
+        problems.append(f"no '{PROBE_PASSED}'")
+    if [b["index"] for b in borrowers] != list(range(runtime_peer.TLS_BORROWERS)):
+        problems.append(f"{len(borrowers)} borrower reports instead of {runtime_peer.TLS_BORROWERS}")
+    for b in borrowers:
+        if (b["migrations"] < runtime_peer.TLS_MIGRATIONS or b["kthreads"] < 2 or not b["released"]
+                or b["failure"]):
+            problems.append(f"borrower {b['index']}: {b['migrations']} migrations over {b['kthreads']} kthreads "
+                            f"(at least {runtime_peer.TLS_MIGRATIONS} over 2 wanted), donor "
+                            f"{'released' if b['released'] else 'NOT released'}"
+                            + (f", {b['failure']}" if b["failure"] else ""))
+    return borrowers, problems
+
+
+def worker_tls(cmd, out, probe, build, env, record, pin=taskset):
+    """Caladan's per-worker native TLS blocks, live: the stack-executor's
+    worker-tls-probe (<probe>: its build), with TLS_BORROWERS workers on TLS
+    blocks of their own, each forced to migrate TLS_MIGRATIONS times between
+    kthreads and checking %fs:0, its TLS values, errno and getcpu after every
+    wake, and its donors released after the join. It runs on Knot's Caladan
+    configuration for TLS_KTHREADS owners (runtime_peer), written to
+    <out>/worker-tls, with an iokerneld of its own started as Knot starts it
+    (<pin>: on its helper and target CPUs), which is stopped before this
+    returns. <record> gets the evidence; 'daemon_stopped' is false only if
+    that iokerneld may still run. Raises Failure if the probe failed."""
+    p = runtime_peer
+    record["daemon_stopped"] = True
+    require(probe, "no live worker-TLS probe in the case manifest")
+    executable = Path(probe["probe"])
+    require(executable.is_file() and os.access(executable, os.X_OK), f"the worker-TLS probe {executable} is missing")
+    directory = Path(out) / "worker-tls"
+    directory.mkdir()
+    _, extra, daemon = configure("caladan", p.TLS_KTHREADS, directory, build)
+    cpu = roles("caladan", p.TLS_KTHREADS)
+    config = directory / "runtime.config"
+    record.update(build=probe, probe=str(executable), probe_sha256=sha(executable), kthreads=p.TLS_KTHREADS,
+                  config=str(config), config_sha256=sha(config), cpu_roles=cpu)
+    argv = [*pin(sorted(set(cpu["helper"] + cpu["target"]))), *daemon]
+    started = time.monotonic()
+    proc, log = cmd.start(argv, "worker-tls-daemon", env=env)
+    record.update(daemon=dict(argv=argv, log=str(log), pid=proc.pid), daemon_stopped=False)
+    try:
+        end = started + p.TLS_DAEMON_SECONDS
+        while "running dataplane" not in log.read_text(errors="replace"):
+            require(proc.poll() is None, f"the probe's iokerneld exited with status {proc.returncode} before "
+                    f"'running dataplane': {tail(log)}")
+            require(time.monotonic() < end, f"the probe's iokerneld printed no 'running dataplane' within "
+                    f"{p.TLS_DAEMON_SECONDS} s: {tail(log)}")
+            time.sleep(0.1)
+        record["daemon"]["ready_after"] = round(time.monotonic() - started, 3)
+        arguments = [p.TLS_BORROWERS, p.TLS_MIGRATIONS, p.TLS_WAKERS, p.TLS_DEADLINE]
+        probe_argv = [*pin(cpu["target"]), str(executable), *map(str, arguments), "--", *extra]
+        started = time.monotonic()
+        tested, output = cmd.start(probe_argv, "worker-tls-probe", env=env)
+        record.update(argv=probe_argv, log=str(output))
+        try:
+            code = cmd.wait(tested, p.tls_probe_wait())
+        except Failure:
+            if tested.poll() is None:
+                kill(cmd, tested)
+                raise Failure(f"the worker-TLS probe outlived its {p.tls_probe_wait()} s: {tail(output)}")
+            raise
+        text = output.read_text(errors="replace")
+        record.update(returncode=code, seconds_to_exit=round(time.monotonic() - started, 3), output=text[-4000:])
+        record["borrowers"], problems = probe_verdict(text, code)
+        require(not problems, "the worker-TLS probe failed: " + "; ".join(problems))
+        record["verdict"] = PROBE_PASSED
+    finally:
+        if proc.poll() is None:
+            kill(cmd, proc)
+        record["daemon"]["exit_status"] = proc.returncode
+        record["daemon_stopped"] = True
 
 
 def kernel_listeners(pid, address, ports):
@@ -402,17 +587,19 @@ class SlowPathWatcher(threading.Thread):
 
 class LogReceiver(threading.Thread):
     """HAProxy's per-session log lines (runtime_peer.haproxy_config(log=)),
-    received over UDP on the guest's native loopback. Each line is saved as
-    it arrives, after its arrival time, in <out>/haproxy-log/<label>.log: the
+    received over UDP on the native loopback of HAProxy's network namespace:
+    the guest's, or <namespace> (DISCOVERY). Each line is saved as it
+    arrives, after its arrival time, in <out>/haproxy-log/<label>.log: the
     label is the case or phase running when it arrived (begin()), so a line
     arriving after its case ended belongs to the next label, and the lines
     themselves carry client ports and HTTP request paths. Beyond <limit>
-    lines, lines are only counted. Never raises."""
+    lines, lines are only counted. Never raises once started."""
 
-    def __init__(self, out, address="127.0.0.1", limit=LOG_LINES):
+    def __init__(self, out, address="127.0.0.1", limit=LOG_LINES, namespace=None):
         super().__init__(name="haproxy-log-receiver", daemon=True)
-        self.out, self.limit = Path(out) / "haproxy-log", limit
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.out, self.limit, self.namespace = Path(out) / "haproxy-log", limit, namespace
+        self.sock = (namespace_socket(namespace) if namespace else
+                     socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         self.sock.bind((address, 0))
         self.target = "%s:%d" % self.sock.getsockname()
         self.label = "start"
@@ -463,7 +650,8 @@ class LogReceiver(threading.Thread):
             for handle in self.files.values():
                 handle.close()
             return dict(target=self.target, directory=str(self.out), lines=dict(self.counts),
-                        dropped=self.dropped, error=self.error)
+                        dropped=self.dropped, error=self.error,
+                        **(dict(namespace=self.namespace) if self.namespace else {}))
 
 
 class Workload:
@@ -471,8 +659,10 @@ class Workload:
     engine the explicit rejection of a second owner before HAProxy's first
     launch, HAProxy under evalsync, every case of runtime_peer.CASES, the
     stop, the release, and a restart on the same engine with one more
-    exchange. Each phase is bounded by its budget in
-    runtime_peer.guest_budget(); a phase beyond it fails.
+    exchange. With <native_tls> (Caladan), once the cases ran, the signal
+    masks of the engine's kernel threads in HAProxy (caladan_kthreads). Each
+    phase is bounded by its budget in runtime_peer.guest_budget(); a phase
+    beyond it fails.
 
     <cmd> runs every process (mlx5_common.Commands); <counters> returns the
     peer VF counters and <network> the data-path evidence of HAProxy's
@@ -480,9 +670,10 @@ class Workload:
     runtime_peer.QUERY_SECONDS.
 
     Diagnostics, none of which changes a result: with <session_log>, HAProxy
-    logs every session to a LogReceiver; with <daemon> (the TAS daemon's
-    pid and log), its slow path is watched and the daemon captured; with
-    <debugger> (an argv prefix), captures include backtraces. HAProxy is
+    logs every session to a LogReceiver (in the network namespace
+    <log_namespace>, where HAProxy runs, if any); with <daemon> (the TAS
+    daemon's pid and log), its slow path is watched and the daemon captured;
+    with <debugger> (an argv prefix), captures include backtraces. HAProxy is
     captured at its first lifecycle timeout, before it is killed; the
     daemon once its slow path stalled, at the next case or phase boundary
     (never during one, as a debugger stops the fast path too), and at the
@@ -493,7 +684,8 @@ class Workload:
     def __init__(self, cmd, out, *, python, binary, backend, owners, haproxy_address, peer_address,
                  ports=runtime_peer.PORTS, haproxy_prefix=(), upstream_prefix=(), client_prefix=(),
                  haproxy_env=None, peer_env=None, extra=(), counters=None, network=None, reject_rule=None,
-                 result=None, label=None, debugger=None, daemon=None, session_log=False):
+                 result=None, label=None, debugger=None, daemon=None, session_log=False, log_namespace=None,
+                 native_tls=False):
         self.cmd, self.out = cmd, Path(out)
         self.python, self.binary = str(python), str(binary)
         self.backend, self.owners = backend, owners
@@ -506,14 +698,16 @@ class Workload:
         self.counters, self.network, self.reject_rule = counters, network, reject_rule
         self.result = {} if result is None else result
         self.label = label or f"{backend} owners={owners}"
-        self.budget = runtime_peer.guest_budget(reject=reject_rule is not None, daemon=daemon is not None)["phases"]
+        self.native_tls = native_tls
+        self.budget = runtime_peer.guest_budget(reject=reject_rule is not None, daemon=daemon is not None,
+                                                native_tls=native_tls)["phases"]
         self.control = self.out / "upstream.sock"
         self.upstream = None
         self.managers = []
         self.daemon = dict(daemon) if daemon else None
         self.diagnostics = Diagnostics(cmd, self.out, debugger,
                                        runtime_peer.capture_allowance(self.daemon is not None))
-        self.session_log = session_log
+        self.session_log, self.log_namespace = session_log, log_namespace
         self.receiver = self.watcher = None
         self.failure_noted = False
         (self.out / "cases").mkdir(parents=True, exist_ok=True)
@@ -579,6 +773,8 @@ class Workload:
                               or [not_run(c, "the traffic phase failed") for c in cases])
                 if self.counters:
                     self.phase("data-path", self.data_path, r["cases"])
+                if self.native_tls:
+                    self.phase("kthread-signals", self.kthread_signals, state)
                 self.phase("stop", self.stop, state, first)
                 self.phase("release", self.release, state)
                 again = self.phase("restart", self.launch, "haproxy-restart", config)
@@ -615,7 +811,7 @@ class Workload:
         cannot start, the run goes on without it."""
         if self.session_log:
             try:
-                self.receiver = LogReceiver(self.out)
+                self.receiver = LogReceiver(self.out, namespace=self.log_namespace)
                 self.receiver.start()
             except Exception as error:
                 self.result["session_log"] = dict(error=describe(error))
@@ -808,6 +1004,16 @@ class Workload:
             # on the same engine and ports shows them released.
             record["engine_release"] = "checked by the restart"
 
+    def kthread_signals(self, record, state):
+        """Caladan's preemption signals reach its kernel threads in HAProxy,
+        which carried every case (caladan_kthreads)."""
+        proc = state["proc"]
+        require(proc.poll() is None, f"HAProxy had already exited with status {proc.returncode}: "
+                f"{tail(state['log'])}")
+        evidence, problems = caladan_kthreads(proc.pid, self.owners)
+        record.update(evidence)
+        require(not problems, "; ".join(problems))
+
     def reject_owners(self, record):
         """A single-owner engine must refuse 'nbthread 2' explicitly, before
         any owner starts: never ready, nothing reaches the upstream. Run
@@ -950,9 +1156,11 @@ class HaproxyGuest(mlx5_guest.Guest):
         self.peer = "haproxy-peer-" + manifest["uuid"].replace("-", "")[:12]
         self.rejects = self.backend in SINGLE_OWNER
         self.watched = self.backend in WATCHED
-        self.budget = runtime_peer.guest_budget(reject=self.rejects, daemon=self.watched)
+        self.native_tls = self.backend in NATIVE_TLS
+        self.budget = runtime_peer.guest_budget(reject=self.rejects, daemon=self.watched, native_tls=self.native_tls)
         require(manifest["guest_seconds"] == self.budget["total"], "guest time budget mismatch")
-        self.work_seconds = runtime_peer.work_seconds(reject=self.rejects, daemon=self.watched)
+        self.work_seconds = runtime_peer.work_seconds(reject=self.rejects, daemon=self.watched,
+                                                      native_tls=self.native_tls)
         self.work_end = time.monotonic() + self.work_seconds
         self.cmd.deadline = self.work_end
         self.workload = None
@@ -971,7 +1179,9 @@ class HaproxyGuest(mlx5_guest.Guest):
                 if "packets" in key or "bytes" in key}
 
     def data_evidence(self, pid):
-        addresses = json.loads(self.query(["ip", "-j", "addr", "show", "dev", "enp0s3"]))
+        # the VF is in Knot's discovery namespace on mTCP (mlx5_guest.Guest.data_evidence)
+        prefix = ["ip", "netns", "exec", self.discovery] if self.backend in DISCOVERY else []
+        addresses = json.loads(self.query([*prefix, "ip", "-j", "addr", "show", "dev", "enp0s3"]))
         sockets = mlx5_guest.net_sockets(pid)
         if self.backend == "linux":
             require(sockets, "Linux HAProxy owns no kernel INET socket")
@@ -983,9 +1193,10 @@ class HaproxyGuest(mlx5_guest.Guest):
                            for p in Path(f"/proc/{pid}/task").iterdir()])
 
     def start_daemon(self, argv, cpu, env, build):
-        # Knot's native daemon start and readiness (mlx5_guest.Guest.run)
-        daemon, log = self.cmd.start(["taskset", "-c", ",".join(map(str, sorted(set(cpu["helper"])))), *argv],
-                                     "daemon", env=env)
+        # Knot's native daemon start and readiness (mlx5_guest.Guest.run):
+        # Caladan's iokerneld also on the target CPUs, which it hands out
+        cpus = cpu["helper"] + (cpu["target"] if self.backend == "caladan" else [])
+        daemon, log = self.cmd.start([*taskset(sorted(set(cpus))), *argv], "daemon", env=env)
         end = min(self.cmd.deadline, time.monotonic() + 60)
         while True:
             require(daemon.poll() is None and time.monotonic() < end, "native daemon readiness failed: " + tail(log))
@@ -996,6 +1207,8 @@ class HaproxyGuest(mlx5_guest.Guest):
                 info = Path("/dev/shm/tas_info")
                 ready = (len(re.findall(r"^fast_thread=\d+$", text, re.M)) == self.workers
                          and info.is_file() and bool(int.from_bytes(info.read_bytes()[:8], "little") & 1))
+            elif self.backend == "caladan":
+                ready = "running dataplane" in text
             else:
                 raise Failure("no native daemon expected for " + self.backend)
             if ready:
@@ -1017,16 +1230,48 @@ class HaproxyGuest(mlx5_guest.Guest):
         self.daemon = dict(pid=daemon.pid, log=log)
         self.result["daemon"] = dict(argv=argv, log=str(log), pid=daemon.pid)
 
+    def worker_tls_phase(self, build, env):
+        """Caladan's live worker-TLS probe (worker_tls) within the setup, as
+        the lifecycle check 'worker-tls', with a budget of its own, which the
+        setup's deadline gives back; beyond it, the check fails. Raises if
+        the probe's iokerneld may still run."""
+        budget = self.budget["phases"]["worker-tls"]
+        record = dict(passed=False)
+        self.result.setdefault("lifecycle", {})["worker-tls"] = record
+        setup_deadline, started = self.cmd.deadline, time.monotonic()
+        self.cmd.deadline = min(self.work_end, started + budget - runtime_peer.STEP_SECONDS)
+        try:
+            worker_tls(self.cmd, self.out, self.m.get("worker_tls"), build, env, record)
+            record["passed"] = True
+        except Exception as error:
+            record.update(error=describe(error), traceback=traceback.format_exc())
+        except BaseException as error:
+            record.update(error="interrupted: " + describe(error), interrupted=True)
+            raise
+        finally:
+            record.update(seconds=round(time.monotonic() - started, 3), budget=budget)
+            if record["seconds"] > budget:
+                overrun = f"took {record['seconds']} s, beyond its {budget} s budget"
+                record.update(passed=False, error=f"{record['error']}; {overrun}" if "error" in record else overrun)
+            # the setup goes on with the time it had left
+            self.cmd.deadline = min(self.work_end, setup_deadline + record["seconds"])
+            print(f"{'PASS' if record['passed'] else 'FAIL'} {self.backend} owners={self.workers} worker-tls"
+                  f"{'' if record['passed'] else ': ' + str(record.get('error'))}", flush=True)
+        require(record.get("daemon_stopped"), "the worker-TLS probe's iokerneld may still run: HAProxy's "
+                "cannot start")
+
     def run(self):
         # The setup phase, bounded by its budget through the command deadline
-        # (Knot's provisioning runs every step as a command).
+        # (Knot's provisioning runs every step as a command), besides the
+        # worker-TLS probe's own (worker_tls_phase).
         started = time.monotonic()
         self.cmd.deadline = min(self.work_end, started + self.budget["phases"]["setup"] - runtime_peer.STEP_SECONDS)
         try:
             arguments = self.setup()
         finally:
             self.cmd.deadline = self.work_end
-            self.result["setup"] = dict(seconds=round(time.monotonic() - started, 3),
+            probe = self.result.get("lifecycle", {}).get("worker-tls", {}).get("seconds", 0)
+            self.result["setup"] = dict(seconds=round(time.monotonic() - started - probe, 3),
                                         budget=self.budget["phases"]["setup"])
         self.workload = Workload(self.cmd, self.out, **arguments)
         try:
@@ -1035,8 +1280,9 @@ class HaproxyGuest(mlx5_guest.Guest):
             self.workload.close()
 
     def setup(self):
-        """Knot's platform provisioning and native daemon. Returns the
-        Workload's arguments."""
+        """Knot's platform provisioning and native daemon, and before that
+        daemon on Caladan the live worker-TLS probe. Returns the Workload's
+        arguments."""
         self.platform()
         build = self.m["build"]
         executable = Path(build["executable"])
@@ -1055,6 +1301,12 @@ class HaproxyGuest(mlx5_guest.Guest):
         if self.backend == "vpp":
             # VPP's half-close timers, which the slow-response cases outlast
             daemon, self.result["native"]["vpp_tcp"] = vpp_startup(daemon, self.out)
+        namespace = self.discovery if self.backend in DISCOVERY else None
+        if namespace:
+            self.result["native"]["namespace"] = namespace
+        if self.native_tls:
+            # before HAProxy's own iokerneld: one at a time owns the VF
+            self.worker_tls_phase(build, env)
         if daemon:
             self.start_daemon(daemon, cpu, env, build)
         # the debugger of the diagnostic captures, in the staged closure
@@ -1064,13 +1316,13 @@ class HaproxyGuest(mlx5_guest.Guest):
         peer = ["ip", "netns", "exec", self.peer, "taskset", "-c"]
         return dict(python=self.m["test_python"], binary=executable, backend=self.backend,
                     owners=self.workers, haproxy_address=TARGET, peer_address=PEER,
-                    haproxy_prefix=["taskset", "-c", ",".join(map(str, cpu["target"]))],
+                    haproxy_prefix=haproxy_prefix(cpu["target"], namespace),
                     upstream_prefix=peer + [UPSTREAM_CPUS], client_prefix=peer + [CLIENT_CPUS],
                     haproxy_env={**env, **extra_env}, peer_env=env, extra=extra, counters=self.counters,
                     network=self.data_evidence, reject_rule=(OWNER_TAG, FSTACK_OWNER_RULE) if self.rejects else None,
                     result=self.result, label=f"{self.backend} owners={self.workers}",
                     debugger=[debugger] if usable else None, daemon=self.daemon if self.watched else None,
-                    session_log=True)
+                    session_log=True, log_namespace=namespace, native_tls=self.native_tls)
 
 
 def main():
