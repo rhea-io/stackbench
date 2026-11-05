@@ -9,6 +9,21 @@ if(BACKEND STREQUAL "caladan")
     add_executable(caladan_echo caladan_echo.c)
     target_link_libraries(caladan_echo PRIVATE socket_mux Threads::Threads)
     add_test(NAME caladan_consumer COMMAND caladan_consumer)
+    # SIMULATED readiness conversion: the adapter's private event helper with a
+    # double of tcp_get_status, compiled against Caladan's headers only; the
+    # runtime is never linked or started. Linux references use loopback sockets.
+    add_executable(caladan_events_simulated caladan_events_simulated.c)
+    target_compile_options(caladan_events_simulated PRIVATE -UNDEBUG -Wall -Wextra -Werror
+        $<TARGET_PROPERTY:Caladan::runtime,INTERFACE_COMPILE_OPTIONS>)
+    target_compile_definitions(caladan_events_simulated PRIVATE
+        $<TARGET_PROPERTY:Caladan::runtime,INTERFACE_COMPILE_DEFINITIONS>)
+    target_include_directories(caladan_events_simulated PRIVATE ../src)
+    target_include_directories(caladan_events_simulated SYSTEM PRIVATE
+        $<TARGET_PROPERTY:Caladan::runtime,INTERFACE_INCLUDE_DIRECTORIES>)
+    add_test(NAME caladan_simulated_events COMMAND caladan_events_simulated)
+    # The final line is printed only after every case passed.
+    set_tests_properties(caladan_simulated_events PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "SIMULATED: caladan readiness cases passed")
 endif()
 
 if(BACKEND STREQUAL "linux")

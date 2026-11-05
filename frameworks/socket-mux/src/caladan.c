@@ -1,6 +1,7 @@
 #if defined(USE_CALADAN)
 #include "socket_mux.h"
 #include "stack_exec_backend.h"
+#include "caladan_events.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -680,15 +681,9 @@ int mux_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int time
         int n = 0;
         struct registration *r = e->regs, *last = NULL;
         while (r && n < maxevents) {
-            unsigned int mask = atomic_load_explicit(&r->socket->ready, memory_order_acquire);
-            /* Installation reports RDHUP but not IN on an already empty EOF.
-             * Preserve readable EOF even after TCP clears POLLIN while draining. */
-            if (mask & POLLRDHUP) mask |= POLLIN;
-            if (r->socket->c && (mask & (POLLOUT | POLLHUP))) {
-                int status = tcp_get_status(r->socket->c);
-                if (status && status != -EINPROGRESS) mask |= POLLERR;
-            }
-            mask &= r->event.events | EPOLLERR | EPOLLHUP;
+            unsigned int mask = caladan_epoll_events(
+                atomic_load_explicit(&r->socket->ready, memory_order_acquire),
+                r->socket->c, r->event.events);
             if (mask) { events[n] = r->event; events[n++].events = mask; }
             last = r;
             r = r->next;
