@@ -45,16 +45,23 @@ int main(int argc, char **argv)
     assert(mux_read(client, &byte, 1) == 1 && byte == 'x');
     assert(!mux_epoll_wait(ep, events, 2, 0));
     assert(accepts == 0 && allocs == frees);
-    /* Neither native close success nor a mutating listener error frees a qd. */
+    /* Native close frees connection and inactive qds, and their records are
+     * released; a listener keeps its qd and record. */
     assert(!mux_close(client));
-    ERROR(mux_close(listener), ENOTSUP);
+    assert(!mux_close(listener));
     for (int fd = QBASE + 2; fd < QLIMIT; ++fd) assert(!mux_close(fd));
-    assert(!mux_sync() && admitted == 1024);
-    for (int fd = QBASE; fd < QLIMIT; ++fd)
-        assert(sockets[fd].used && sockets[fd].closing && close_calls[fd] == 1);
+    assert(!mux_sync() && admitted == 1);
+    for (int fd = QBASE; fd < QLIMIT; ++fd) {
+        assert(close_calls[fd] == 1 && sockets[fd].used == (fd == listener));
+        assert(native_open[fd] == (fd == listener));
+    }
+    assert(sockets[listener].closing);
+    /* After 1024 distinct qds native hands out the oldest freed one. */
     int allocated = next_fd;
-    ERROR(mux_socket(AF_INET, SOCK_STREAM, 0), EMFILE);
-    assert(next_fd == allocated);
+    int fd = mux_socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd == client && next_fd == allocated && admitted == 2);
+    assert(!sockets[fd].closing && !sockets[fd].connected && !close_calls[fd]);
+    assert(!mux_close(fd) && !sockets[fd].used && admitted == 1);
     assert(!mux_close(ep));
     return 0;
 }

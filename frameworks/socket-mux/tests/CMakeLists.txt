@@ -128,3 +128,20 @@ if(BACKEND STREQUAL "ix")
     add_test(NAME ix_simulated_half_close COMMAND ix_half_close_simulated)
     set_tests_properties(ix_simulated_half_close PROPERTIES TIMEOUT 30)
 endif()
+
+if(BACKEND STREQUAL "demikernel")
+    # SIMULATED write half-close, readiness and release: the adapter source with
+    # link-local doubles of the native C ABI; never starts the native engine.
+    add_executable(demikernel_half_close_simulated demikernel_half_close_simulated.c)
+    target_compile_options(demikernel_half_close_simulated PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_compile_definitions(demikernel_half_close_simulated PRIVATE USE_DEMIKERNEL)
+    target_include_directories(demikernel_half_close_simulated PRIVATE ../src/include ${DEMIKERNEL_INCLUDE_DIRS})
+    target_link_libraries(demikernel_half_close_simulated PRIVATE PkgConfig::DPDK Threads::Threads)
+    foreach(case shutdown readiness close capacity reuse)
+        add_test(NAME demikernel_simulated_half_close_${case}
+            COMMAND demikernel_half_close_simulated ${case})
+        # The final line is printed only after every case passed.
+        set_tests_properties(demikernel_simulated_half_close_${case} PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "SIMULATED: ${case} cases passed")
+    endforeach()
+endif()

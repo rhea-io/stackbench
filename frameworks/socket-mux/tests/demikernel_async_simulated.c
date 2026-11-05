@@ -9,8 +9,15 @@ static int forbid_native_cleanup;
 static int next_fd = QBASE, allocs, frees, accepts, pops, pushes, connects;
 static int push_submit_error, accept_submit_error, native_poll_error, free_error;
 static int close_error[QLIMIT], close_calls[QLIMIT];
-/* Original listening close removes its binding, then returns ENOTSUP. */
+/* Native close releases the address. It frees the qd of an inactive or
+ * connected socket and ends its pending pop with ECANCELED; a listener keeps
+ * its qd and pending accepts; a connecting socket cannot be closed. Freed qds
+ * are handed out again oldest first once NATIVE_FRESH_QDS distinct qds were
+ * handed out, the native reuse threshold this run sets. */
+#define NATIVE_FRESH_QDS 1024
 static unsigned short bound_port[QLIMIT];
+static int native_open[QLIMIT], native_linger[QLIMIT], shutdown_calls[QLIMIT];
+static int freed[QLIMIT], freed_head, freed_tail;
 static int polled, bind_calls;
 static unsigned next_token;
 static struct {
@@ -18,20 +25,34 @@ static struct {
     demi_opcode_t op;
     demi_qresult_t qr;
 } fake[256];
+static int native_qd(void)
+{
+    int qd = next_fd - QBASE >= NATIVE_FRESH_QDS && freed_head != freed_tail ?
+             freed[freed_head++ % QLIMIT] : next_fd++;
+    assert(qd < QLIMIT && !native_open[qd]);
+    native_open[qd] = 1;
+    close_error[qd] = close_calls[qd] = native_linger[qd] = shutdown_calls[qd] = 0;
+    bound_port[qd] = 0;
+    return qd;
+}
 static int submit(demi_qtoken_t *qt, int fd, demi_opcode_t op)
 {
-    assert(is_owner);
+    assert(is_owner && native_open[fd]);
     *qt = ++next_token;
     assert(next_token < 256);
     fake[*qt].fd = fd; fake[*qt].op = op;
     return 0;
 }
+static void complete(demi_qtoken_t qt, int error)
+{
+    fake[qt].ready = 1;
+    fake[qt].qr = (demi_qresult_t){.qr_qd = fake[qt].fd, .qr_qt = qt,
+        .qr_opcode = error ? DEMI_OPC_FAILED : fake[qt].op, .qr_ret = error};
+}
 static void finish(struct token *t, int error)
 {
     assert(t->pending && !fake[t->qt].consumed);
-    fake[t->qt].ready = 1;
-    fake[t->qt].qr = (demi_qresult_t){.qr_qd = fake[t->qt].fd, .qr_qt = t->qt,
-        .qr_opcode = error ? DEMI_OPC_FAILED : fake[t->qt].op, .qr_ret = error};
+    complete(t->qt, error);
 }
 int demi_wait(demi_qresult_t *qr, demi_qtoken_t qt, const struct timespec *timeout)
 {
@@ -53,35 +74,65 @@ int demi_poll(void)
 int demi_close(int fd)
 {
     assert(!forbid_native_cleanup);
-    assert(is_owner && fd >= QBASE && fd < QLIMIT && !close_calls[fd]);
+    assert(is_owner && fd >= QBASE && fd < QLIMIT && native_open[fd] && !close_calls[fd]);
     assert(!sockets[fd].tx_accepted && !sockets[fd].tx_uncertain);
     ++close_calls[fd];
     if (close_error[fd]) return close_error[fd];
-    if (sockets[fd].listener) { bound_port[fd] = 0; return ENOTSUP; }
     if (sockets[fd].connect.pending) return ENOTSUP;
-    if (!sockets[fd].connected) bound_port[fd] = 0;
-    return 0; /* Retains the native qd, even for an inactive socket. */
+    bound_port[fd] = 0;
+    if (sockets[fd].listener) return 0;
+    native_open[fd] = 0;
+    freed[freed_tail++ % QLIMIT] = fd;
+    for (unsigned t = 1; t <= next_token; ++t)
+        if (fake[t].fd == fd && fake[t].op == DEMI_OPC_POP && !fake[t].ready && !fake[t].consumed)
+            complete(t, ECANCELED);
+    return 0;
+}
+/* Native SHUT_WR queues a FIN behind every push it accepted; repeats succeed. */
+int demi_shutdown(int fd, int how)
+{
+    assert(!forbid_native_cleanup);
+    assert(is_owner && native_open[fd] && !close_calls[fd]);
+    assert(!sockets[fd].tx_accepted && !sockets[fd].tx_uncertain);
+    ++shutdown_calls[fd];
+    if (how == SHUT_RD || how == SHUT_RDWR) return ENOTSUP;
+    if (how != SHUT_WR) return EINVAL;
+    return sockets[fd].connected ? 0 : ENOTCONN;
+}
+/* Only SOL_SOCKET/SO_LINGER, off or {1, 0}: close then aborts with a reset. */
+int demi_setsockopt(int fd, int level, int opt, const void *value, socklen_t len)
+{
+    assert(!forbid_native_cleanup);
+    assert(is_owner && native_open[fd] && !close_calls[fd] && value);
+    if (level != SOL_SOCKET || opt != SO_LINGER) return ENOPROTOOPT;
+    if (len < sizeof(struct linger)) return EINVAL;
+    struct linger v; memcpy(&v, value, sizeof(v));
+    if (v.l_onoff < 0 || v.l_linger < 0) return EINVAL;
+    if (v.l_onoff && v.l_linger) return ENOTSUP;
+    native_linger[fd] = !!v.l_onoff;
+    return 0;
 }
 int demi_socket(int *fd, int domain, int type, int protocol)
 {
     assert(is_owner && domain == AF_INET && type == SOCK_STREAM); (void)protocol;
-    *fd = next_fd++;
+    *fd = native_qd();
     return 0;
 }
 int demi_bind(int fd, const struct sockaddr *a, socklen_t n)
 {
-    assert(is_owner && n == sizeof(struct sockaddr_in)); ++bind_calls;
+    assert(is_owner && native_open[fd] && n == sizeof(struct sockaddr_in)); ++bind_calls;
     unsigned short port = ((const struct sockaddr_in *)a)->sin_port;
     for (int i = QBASE; port && i < QLIMIT; ++i)
         if (bound_port[i] == port) return EADDRINUSE;
     bound_port[fd] = port;
     return 0;
 }
-int demi_listen(int fd, int backlog) { (void)fd; (void)backlog; assert(is_owner); return 0; }
+int demi_listen(int fd, int backlog) { (void)backlog; assert(is_owner && native_open[fd]); return 0; }
 int demi_accept(demi_qtoken_t *qt, int fd)
 {
     ++accepts;
-    if (accept_submit_error) { ++next_fd; return accept_submit_error; }
+    /* Native allocates the child before scheduling the accept. */
+    if (accept_submit_error) { (void)native_qd(); return accept_submit_error; }
     return submit(qt, fd, DEMI_OPC_ACCEPT);
 }
 int demi_connect(demi_qtoken_t *qt, int fd, const struct sockaddr *a, socklen_t n)
@@ -157,7 +208,7 @@ int main(void)
     ERROR(mux_accept(listener, NULL, NULL), EAGAIN);
     assert(accepts == 1 && sockets[listener].accept.qt == accept_qt);
     finish(&sockets[listener].accept, 0);
-    fake[accept_qt].qr.qr_value.ares.qd = next_fd++;
+    fake[accept_qt].qr.qr_value.ares.qd = native_qd();
     int fd = mux_accept(listener, NULL, NULL);
     assert(fd == 501 && accepts == 1);
     nodelay(listener); nodelay(fd);
@@ -216,10 +267,13 @@ int main(void)
     int error = 0; socklen_t len = sizeof(error);
     assert(!mux_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) && error == ECONNRESET);
     assert(!mux_getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) && !error);
-    ERROR(mux_write(fd, "z", 1), ECONNRESET);
-    ERROR(mux_read(fd, out, 1), ECONNRESET);
+    /* Linux: a reset is one sk_err, which SO_ERROR consumed: recv sees end of
+     * input, send EPIPE, and readiness HUP without ERR. */
+    ERROR(mux_write(fd, "z", 1), EPIPE);
+    assert(mux_read(fd, out, 1) == 0 && mux_read(fd, out, 1) == 0);
+    ERROR(mux_write(fd, "z", 1), EPIPE);
     ev.events = EPOLLIN; assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev));
-    assert(mux_epoll_wait(ep, &ev, 1, 0) == 1 && (ev.events & EPOLLERR));
+    assert(mux_epoll_wait(ep, &ev, 1, 0) == 1 && ev.events == (EPOLLIN | EPOLLHUP));
     int client = mux_socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in addr = {.sin_family = AF_INET};
     ERROR(mux_connect(client, (void *)&addr, sizeof(addr)), EINPROGRESS);
@@ -232,11 +286,14 @@ int main(void)
     ERROR(mux_write(client, "x", 1), EBUSY);
     int submissions = pushes; assert(!mux_sync()); assert(pushes == submissions);
     ERROR(mux_shutdown(fd, SHUT_RDWR), EOPNOTSUPP);
+    ERROR(mux_shutdown(fd, SHUT_WR), ENOTCONN); /* A reset connection is not connected. */
+    assert(!shutdown_calls[fd]);
     ERROR(mux_demikernel_worker_fini(), EBUSY);
     assert(stack_exec_demikernel_global_fini() == -EBUSY);
     int one = 1;
     ERROR(mux_setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)), ENOPROTOOPT);
     assert(!mux_close(fd));
+    assert(!sockets[fd].used && !native_open[fd] && close_calls[fd] == 1);
     ERROR(mux_read(fd, out, 1), EBADF);
     assert(!epolls[ep].member[fd]);
     assert(!mux_close(ep));

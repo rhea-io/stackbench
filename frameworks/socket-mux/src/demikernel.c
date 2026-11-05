@@ -16,7 +16,11 @@
 #include <unistd.h>
 
 /* Native runtime/queue/mod.rs BASE_QD=500. These are auxiliary qd-indexed
- * records, never substitute descriptors. Original close does not reclaim qds.
+ * records, never substitute descriptors. Native close frees the qd of an
+ * inactive or connected socket (a listener keeps its qd) and reuses freed qds
+ * oldest first once 1024 distinct qds were handed out, so with release every
+ * qd stays in this table while at most 1024 sockets are open; adopt() closes
+ * and refuses any qd this table cannot hold.
  * ponytail: bounded scans; use active lists if measured polling cost warrants. */
 #define QBASE 500
 #define QLIMIT 1524
@@ -25,6 +29,10 @@ struct token { demi_qtoken_t qt; int pending, quarantined; };
 struct socket_state {
     int used, connected, listener, accepted, error, terminal, eof, cloexec;
     int closing, close_attempted, tx_uncertain, tx_retry, tx_accepted;
+    /* wr_shut: our SHUT_WR; shut_pending: its native call still deferred;
+     * dropped: an accepted child was refused; qd_freed: native close freed it;
+     * reset: native failed the connection, its error pending until reported. */
+    int wr_shut, shut_pending, linger_abort, dropped, qd_freed, reset;
     struct token accept, connect, pop, push;
     demi_sgarray_t rx, tx;
     size_t offset;
@@ -38,6 +46,7 @@ static struct {
 static atomic_int phase;
 static _Thread_local int is_owner, worker, worker_used;
 static unsigned admitted; /* Includes accept reservations and unreturned children. */
+static const struct linger abort_on_close = {1, 0};
 static int fail(int e) { errno = e; return -1; }
 static int result(int e) { return e ? fail(e) : 0; }
 static int owner(void)
@@ -57,6 +66,13 @@ static void terminal(struct socket_state *s, int e)
     /* Preserve the first terminal cause without re-latching cleared SO_ERROR. */
     if (!s->terminal) s->error = s->terminal = e;
 }
+/* The native connection failed first (reset, refusal, timeout): as in Linux
+ * both directions are closed and the error is reported once (io_error). */
+static void native_failure(struct socket_state *s, int e)
+{
+    if (!s->terminal) s->reset = 1;
+    terminal(s, e > 0 ? e : EIO);
+}
 static int free_sga(demi_sgarray_t *sga)
 {
     if (!sga->sga_buf) return 0;
@@ -66,9 +82,19 @@ static int free_sga(demi_sgarray_t *sga)
     memset(sga, 0, sizeof(*sga));
     return 0;
 }
-static int adopt(int fd)
+static int linger_native(int fd)
 {
-    if (fd < QBASE || fd >= QLIMIT || sockets[fd].used) return fail(EOVERFLOW);
+    return demi_setsockopt(fd, SOL_SOCKET, SO_LINGER, &abort_on_close, sizeof(abort_on_close));
+}
+/* A qd without a free record never becomes visible: close it natively,
+ * resetting an accepted connection the application never saw. */
+static int adopt(int fd, int child)
+{
+    if (fd < QBASE || fd >= QLIMIT || sockets[fd].used) {
+        if (child) (void)linger_native(fd);
+        if (!demi_close(fd)) --admitted;
+        return fail(EMFILE);
+    }
     sockets[fd].used = 1;
     sockets[fd].accepted = -1;
     return fd;
@@ -110,22 +136,51 @@ int mux_thread_init(BACKEND_THREAD_INITIALIZER *init)
 static int close_native(int fd)
 {
     struct socket_state *s = &sockets[fd];
-    /* Accepted TX (including proven-EBUSY retries) must precede FIN. Unknown
-     * submission/completion ownership may defer this attempt until exit. */
-    if (s->close_attempted || s->tx_accepted || s->tx_uncertain) return 0;
+    /* Accepted TX (including proven-EBUSY retries) must precede FIN, and a
+     * connecting socket has no native close. Unknown submission/completion
+     * ownership may defer this attempt until exit. */
+    if (s->close_attempted || s->tx_accepted || s->tx_uncertain || s->connect.pending) return 0;
     s->close_attempted = 1;
-    int e = demi_close(fd);
+    s->shut_pending = 0; /* Native close queues the FIN itself. */
+    /* A failed abort still closes; its error is reported, never hidden. */
+    int e = s->linger_abort ? linger_native(fd) : 0;
+    int closed = demi_close(fd);
+    if (!closed) s->qd_freed = !s->listener;
+    if (!e) e = closed;
     if (e) terminal(s, e);
     return result(e);
+}
+static void progress(int fd);
+/* Free only proven adapter-owned buffers. A record is released once native
+ * close freed its qd and every token and buffer came back; unresolved tokens
+ * and failed native closes retain records/reservations until process exit. */
+static int drain_closed(int fd)
+{
+    struct socket_state *s = &sockets[fd];
+    int error = 0, attempted = s->close_attempted;
+    if (close_native(fd)) error = errno;
+    if (!attempted && s->close_attempted) progress(fd); /* Pop ended by close. */
+    if (free_sga(&s->rx) && !error) error = errno;
+    if (!s->push.pending && !s->tx_uncertain && !s->tx_retry &&
+        free_sga(&s->tx) && !error) error = errno;
+    if (s->qd_freed && !s->rx.sga_buf && !s->tx.sga_buf && !s->connect.pending &&
+        !s->accept.pending && !s->pop.pending && !s->push.pending) {
+        memset(s, 0, sizeof(*s));
+        --admitted;
+    }
+    return result(error);
 }
 static int close_socket(int fd)
 {
     struct socket_state *s = &sockets[fd];
-    /* Native close can mutate a listener before returning ENOTSUP. Never
-     * resurrect the public handle, retry close, or infer qd reclamation. */
+    /* Never resurrect the public handle, retry native close, or infer qd
+     * reclamation from a failed one. */
     s->closing = 1;
     for (int i = 0; i < EP_COUNT; ++i) epolls[i].member[fd] = 0;
-    return close_native(fd);
+    progress(fd); /* Available results decide whether close must wait. */
+    /* Linux answers the SYN-ACK of a socket closed while connecting with RST. */
+    if (s->connect.pending) s->linger_abort = 1;
+    return drain_closed(fd);
 }
 int mux_demikernel_worker_fini(void)
 {
@@ -156,7 +211,7 @@ int mux_socket(int domain, int type, int protocol)
     int fd, e = demi_socket(&fd, domain, SOCK_STREAM, protocol);
     if (e) return fail(e);
     ++admitted;
-    if (adopt(fd) < 0) return -1;
+    if (adopt(fd, 0) < 0) return -1;
     sockets[fd].cloexec = !!(type & SOCK_CLOEXEC);
     return fd;
 }
@@ -179,6 +234,18 @@ static int completion(int fd, struct token *t, demi_opcode_t op, demi_qresult_t 
     t->pending = 0;
     return 1;
 }
+/* Native SHUT_WR queues the FIN behind data the stack accepted, so it waits
+ * while TX awaits a retry or is in doubt; a close queues the FIN instead, and
+ * a reset connection has no FIN to send. */
+static int shut_native(int fd)
+{
+    struct socket_state *s = &sockets[fd];
+    if (s->tx_accepted || s->tx_uncertain || s->closing || s->terminal) return 0;
+    s->shut_pending = 0;
+    int e = demi_shutdown(fd, SHUT_WR);
+    if (e) native_failure(s, e);
+    return result(e);
+}
 static void progress(int fd)
 {
     if (owner()) return;
@@ -187,14 +254,14 @@ static void progress(int fd)
     int rc = completion(fd, &s->connect, DEMI_OPC_CONNECT, &qr);
     if (rc < 0) terminal(s, errno);
     if (rc > 0) {
-        if (qr.qr_opcode == DEMI_OPC_FAILED) terminal(s, qr.qr_ret > 0 ? qr.qr_ret : EIO);
+        if (qr.qr_opcode == DEMI_OPC_FAILED) native_failure(s, qr.qr_ret);
         else s->connected = 1;
     }
     rc = completion(fd, &s->accept, DEMI_OPC_ACCEPT, &qr);
     if (rc < 0) terminal(s, errno);
     if (rc > 0) {
         if (qr.qr_opcode == DEMI_OPC_FAILED) { --admitted; terminal(s, qr.qr_ret > 0 ? qr.qr_ret : EIO); }
-        else if (adopt(qr.qr_value.ares.qd) < 0) terminal(s, errno);
+        else if (adopt(qr.qr_value.ares.qd, 1) < 0) s->dropped = 1;
         else {
             s->accepted = qr.qr_value.ares.qd;
             sockets[s->accepted].connected = 1;
@@ -203,8 +270,10 @@ static void progress(int fd)
     rc = completion(fd, &s->pop, DEMI_OPC_POP, &qr);
     if (rc < 0) terminal(s, errno);
     if (rc > 0) {
-        if (qr.qr_opcode == DEMI_OPC_FAILED) terminal(s, qr.qr_ret > 0 ? qr.qr_ret : EIO);
-        else {
+        /* Native close ends a pending pop (ECANCELED): no socket error. */
+        if (qr.qr_opcode == DEMI_OPC_FAILED) {
+            if (!s->close_attempted) native_failure(s, qr.qr_ret);
+        } else {
             s->rx = qr.qr_value.sga;
             s->offset = 0;
             if (s->rx.sga_numsegs != 1 || !s->rx.sga_buf) terminal(s, EPROTO);
@@ -223,8 +292,9 @@ static void progress(int fd)
             s->tx_retry = 1;
         } else {
             s->tx_retry = s->tx_accepted = 0;
-            if (qr.qr_opcode == DEMI_OPC_FAILED) terminal(s, qr.qr_ret > 0 ? qr.qr_ret : EIO);
+            if (qr.qr_opcode == DEMI_OPC_FAILED) native_failure(s, qr.qr_ret);
             if (free_sga(&s->tx)) terminal(s, errno);
+            if (s->shut_pending) shut_native(fd);
         }
     }
     if (!s->close_attempted && (!s->terminal || s->closing) && s->tx_retry &&
@@ -235,31 +305,20 @@ static void progress(int fd)
         else s->push.pending = 1;
     }
 }
-/* Free only proven adapter-owned buffers; closed qds and unresolved tokens
- * retain their slots/reservations until process exit, even after close=0. */
-static int drain_closed(int fd)
-{
-    struct socket_state *s = &sockets[fd];
-    int error = 0;
-    if (free_sga(&s->rx)) error = errno;
-    if (!s->push.pending && !s->tx_uncertain && !s->tx_retry &&
-        free_sga(&s->tx) && !error) error = errno;
-    if (close_native(fd) && !error) error = errno;
-    return result(error);
-}
 int mux_sync(void)
 {
     if (ready()) return -1;
     int error = demi_poll();
     /* Even a poll/operation error must not strand independent completions. */
     for (int fd = QBASE; fd < QLIMIT; ++fd) if (sockets[fd].used) progress(fd);
-    /* Late accepted children remain admitted, but must not escape a closed
-     * listener. Close them once, retaining state even when native close fails. */
+    /* Late accepted children must not escape a closed listener. Reset them
+     * once, as Linux does, retaining state even when native close fails. */
     for (int fd = QBASE; fd < QLIMIT; ++fd) {
         struct socket_state *s = &sockets[fd];
         if (!s->used || !s->closing || s->accepted < 0) continue;
         int child = s->accepted;
         s->accepted = -1;
+        sockets[child].linger_abort = 1;
         if (close_socket(child) && !error) error = errno;
     }
     for (int fd = QBASE; fd < QLIMIT; ++fd)
@@ -326,6 +385,7 @@ int mux_accept(int fd, struct sockaddr *addr, socklen_t *len)
     if (!s->listener) return fail(EINVAL);
     if (arm(s, fd)) return -1;
     progress(fd);
+    if (s->accepted < 0 && s->dropped) { s->dropped = 0; return fail(EMFILE); }
     if (s->accepted < 0) return fail(s->terminal ? s->terminal : EAGAIN);
     int child = s->accepted;
     if (addr && result(demi_getpeername(child, addr, len))) return -1;
@@ -352,7 +412,15 @@ int mux_close(int fd)
 int mux_shutdown(int fd, int how)
 {
     if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) return fail(EINVAL);
-    return lookup(fd) ? fail(EOPNOTSUPP) : -1;
+    struct socket_state *s = lookup(fd); if (!s) return -1;
+    if (how != SHUT_WR) return fail(EOPNOTSUPP); /* Native has write shutdown only. */
+    progress(fd);
+    /* Linux inet_shutdown: a reset or refused connection is not connected. */
+    if (s->terminal || !s->connected) return fail(ENOTCONN);
+    if (s->wr_shut) return 0;
+    s->wr_shut = s->shut_pending = 1;
+    /* Also when only the native call finds the failure; it stays latched. */
+    return shut_native(fd) ? fail(ENOTCONN) : 0;
 }
 int mux_fcntl(int fd, int cmd, ...)
 {
@@ -373,9 +441,9 @@ int mux_getsockopt(int fd, int level, int opt, void *value, socklen_t *len)
     if (!value || !len) return fail(EFAULT);
     struct socket_state *s = lookup(fd); if (!s) return -1;
     if (level == SOL_SOCKET && opt == SO_LINGER) {
-        const struct linger disabled = {0};
-        size_t n = *len < sizeof(disabled) ? *len : sizeof(disabled);
-        memcpy(value, &disabled, n); *len = sizeof(disabled);
+        const struct linger v = {s->linger_abort, 0};
+        size_t n = *len < sizeof(v) ? *len : sizeof(v);
+        memcpy(value, &v, n); *len = sizeof(v);
         return 0;
     }
     int v;
@@ -404,7 +472,9 @@ int mux_setsockopt(int fd, int level, int opt, const void *value, socklen_t len)
         if (len != sizeof(struct linger)) return fail(EINVAL);
         struct linger v; memcpy(&v, value, sizeof(v));
         if (v.l_onoff < 0 || v.l_linger < 0) return fail(EINVAL);
-        if (v.l_onoff) return fail(EOPNOTSUPP);
+        /* Native close never blocks: only off or an abortive {1, 0}, applied at close. */
+        if (v.l_onoff && v.l_linger) return fail(EOPNOTSUPP);
+        s->linger_abort = !!v.l_onoff;
         return 0;
     }
     if ((level == SOL_SOCKET && opt == SO_RCVLOWAT) ||
@@ -433,6 +503,16 @@ static ssize_t vectors(const struct iovec *iov, size_t count)
     }
     return total;
 }
+/* A native connection failure is Linux's single sk_err after tcp_done: the
+ * first of recv, send and SO_ERROR to report it consumes it, then recv sees
+ * end of input and send EPIPE. Adapter-side failures stay sticky for both. */
+static ssize_t io_error(struct socket_state *s, int sending)
+{
+    if (!s->reset) return fail(s->terminal);
+    int e = s->error;
+    s->error = 0;
+    return e ? fail(e) : sending ? fail(EPIPE) : 0;
+}
 static ssize_t io(int fd, const struct iovec *iov, size_t count, int flags, int sending)
 {
     int allowed = MSG_DONTWAIT | (sending ? MSG_NOSIGNAL : MSG_PEEK);
@@ -441,7 +521,8 @@ static ssize_t io(int fd, const struct iovec *iov, size_t count, int flags, int 
     if (total < 0) return -1;
     struct socket_state *s = lookup(fd); if (!s) return -1;
     progress(fd);
-    if (s->terminal) return fail(s->terminal);
+    if (s->terminal) return io_error(s, sending);
+    if (sending && s->wr_shut) return fail(EPIPE);
     if (!s->connected) return fail(s->connect.pending ? EAGAIN : ENOTCONN);
     if (!total) return 0;
     size_t n = total;
@@ -458,7 +539,7 @@ static ssize_t io(int fd, const struct iovec *iov, size_t count, int flags, int 
     } else {
         if (arm(s, fd)) return -1;
         progress(fd);
-        if (s->terminal) return fail(s->terminal);
+        if (s->terminal) return io_error(s, 0);
         if (s->eof) return 0;
         if (!s->rx.sga_buf) return fail(EAGAIN);
         size_t available = s->rx.sga_segs[0].sgaseg_len - s->offset;
@@ -559,13 +640,17 @@ int mux_epoll_ctl(int ep, int op, int fd, struct epoll_event *event)
     if (op != EPOLL_CTL_DEL) epolls[ep].interest[fd] = *event;
     return 0;
 }
+/* Linux tcp_poll: a reset or failed connection is closed both ways, with ERR
+ * until its error is reported; HUP needs both directions closed; after
+ * SHUT_WR sends fail at once, so OUT. */
 static uint32_t readiness(struct socket_state *s)
 {
-    uint32_t events = s->terminal ? EPOLLERR | EPOLLHUP : 0;
-    if (s->listener) return events | (s->accepted >= 0 ? EPOLLIN : 0);
+    uint32_t events = !s->terminal ? 0 : s->reset && !s->error ? EPOLLHUP : EPOLLERR | EPOLLHUP;
+    if (s->listener) return events | (s->accepted >= 0 || s->dropped ? EPOLLIN : 0);
+    if (s->terminal) return events | EPOLLIN | EPOLLRDHUP | EPOLLOUT;
     if (s->rx.sga_buf || s->eof) events |= EPOLLIN;
-    if (s->eof) events |= EPOLLRDHUP; /* Peer FIN does not disable our TX. */
-    if (s->connected && !s->terminal && !s->tx.sga_buf && !s->push.pending) events |= EPOLLOUT;
+    if (s->eof) events |= EPOLLRDHUP | (s->wr_shut ? EPOLLHUP : 0);
+    if (s->connected && (s->wr_shut || (!s->tx.sga_buf && !s->push.pending))) events |= EPOLLOUT;
     return events;
 }
 static uint64_t now_ms(void)
