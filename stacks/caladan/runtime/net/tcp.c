@@ -898,17 +898,19 @@ static ssize_t tcp_read_wait(tcpconn_t *c, size_t len, struct list_head *q,
 		if (!m)
 			break;
 
-		if (unlikely((m->flags & TCP_FIN) > 0)) {
-			tcp_conn_shutdown_rx(c);
-			if (mbuf_length(m) == 0)
-				break;
-		}
-
 		if (len - readlen < mbuf_length(m)) {
 			c->rx_exclusive = true;
 			*mout = m;
 			readlen = len;
 			break;
+		}
+
+		/* End the stream only once the FIN's segment is read in full:
+		 * a read ending inside its data leaves the rest to the next. */
+		if (unlikely((m->flags & TCP_FIN) > 0)) {
+			tcp_conn_shutdown_rx(c);
+			if (mbuf_length(m) == 0)
+				break;
 		}
 
 		list_del_from(&c->rxq, &m->link);

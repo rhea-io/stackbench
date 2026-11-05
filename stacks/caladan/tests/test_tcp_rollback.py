@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Pinned rollback parity, allowing only the writev correctness restoration
 and the approved close-after-FIN fixes (no window update after the peer's FIN,
-a RST in TIME_WAIT keeps received data)."""
+a RST in TIME_WAIT keeps received data, a read shuts the receive side only
+once the FIN's segment is read in full)."""
 
 from pathlib import Path
 import subprocess
@@ -50,6 +51,29 @@ TIME_WAIT_RST = (
     "\t\t\tgoto done;\n"
     "\t\t}\n",
 )
+# tcp_read_wait()'s FIN check moves below its partial-read branch.
+FIN_CHECK = (
+    "\t\tif (unlikely((m->flags & TCP_FIN) > 0)) {\n"
+    "\t\t\ttcp_conn_shutdown_rx(c);\n"
+    "\t\t\tif (mbuf_length(m) == 0)\n"
+    "\t\t\t\tbreak;\n"
+    "\t\t}\n\n"
+)
+PARTIAL_READ = (
+    "\t\tif (len - readlen < mbuf_length(m)) {\n"
+    "\t\t\tc->rx_exclusive = true;\n"
+    "\t\t\t*mout = m;\n"
+    "\t\t\treadlen = len;\n"
+    "\t\t\tbreak;\n"
+    "\t\t}\n\n"
+)
+FIN_READ = (
+    FIN_CHECK + PARTIAL_READ,
+    PARTIAL_READ
+    + "\t\t/* End the stream only once the FIN's segment is read in full:\n"
+    "\t\t * a read ending inside its data leaves the rest to the next. */\n"
+    + FIN_CHECK,
+)
 
 
 def approved(source, fix):
@@ -69,7 +93,8 @@ def test_rollback_parity():
     expected = baseline.replace(
         writev_function(baseline), writev_function(pinned(BEFORE, path)), 1
     )
-    assert current(path) == approved(expected, WINDOW_UPDATE), path
+    expected = approved(approved(expected, WINDOW_UPDATE), FIN_READ)
+    assert current(path) == expected, path
     assert current(NET + "tcp.h") == pinned(BASELINE, NET + "tcp.h")
 
     path = NET + "tcp_in.c"

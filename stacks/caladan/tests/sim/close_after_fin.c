@@ -13,6 +13,11 @@
  * keeps the queued data readable, then end of stream, with no error, and
  * drops the state machine's reference once; a RST in the other synchronized
  * states still fails the connection with ECONNRESET.
+ *
+ * The peer's last data can share a segment with its FIN, as Linux sends
+ * them: reads and peeks ending inside that segment, through tcp_read2() and
+ * tcp_readv2(), in CLOSE_WAIT and TIME_WAIT, return every byte, then end of
+ * stream, and POLLRDHUP comes only with the segment's last byte.
  */
 
 #include "tcp.c"
@@ -28,6 +33,8 @@
 #define PEER_WSCALE	7
 /* more than winmax / 4, so reading it all reopens the window */
 #define DATA_LEN	60000
+/* the data in the segment carrying the peer's FIN */
+#define FIN_DATA_LEN	1000
 
 static const char *current;
 static int failures;
@@ -127,10 +134,8 @@ static void peer_rst(tcpconn_t *c)
 }
 
 /*
- * The peer sends <len> bytes acknowledging <ack>, then its FIN if <fin>.
- * The FIN has a segment of its own: tcp_read_wait() shuts the receive side
- * as soon as a read reaches a FIN segment, so a read ending inside the data
- * of a FIN segment loses the rest of it, which these cases do not cover.
+ * The peer sends <len> bytes acknowledging <ack>, then its FIN if <fin> in
+ * a segment of its own (peer_data_fin() sends data and FIN together).
  */
 static void peer_data(tcpconn_t *c, size_t len, bool fin, uint32_t ack)
 {
@@ -147,6 +152,17 @@ static void peer_data(tcpconn_t *c, size_t len, bool fin, uint32_t ack)
 		peer_segment(c, TCP_FIN | TCP_ACK, peer_nxt, ack, NULL, 0, 0, 0);
 		peer_fin = peer_nxt++;
 	}
+}
+
+/* the peer's last <len> bytes in the segment carrying its FIN, as Linux
+ * sends them when its application closes with data still queued */
+static void peer_data_fin(tcpconn_t *c, unsigned int len, uint32_t ack)
+{
+	peer_segment(c, TCP_FIN | TCP_PUSH | TCP_ACK, peer_nxt, ack, NULL, 0,
+		     peer_off, len);
+	peer_nxt += len;
+	peer_off += len;
+	peer_fin = peer_nxt++;
 }
 
 /* lets the delayed-ACK timer fire */
@@ -265,6 +281,33 @@ static tcpconn_t *reach(int state, int via)
 }
 
 /*
+ * A connection that went from ESTABLISHED to CLOSE_WAIT, or from FIN_WAIT2
+ * to TIME_WAIT, receiving one full segment of the peer's data and then
+ * FIN_DATA_LEN bytes in the segment carrying its FIN, all queued unread.
+ */
+static tcpconn_t *reach_fin_data(int state)
+{
+	int from = state == TCP_STATE_TIME_WAIT ? TCP_STATE_FIN_WAIT2 :
+						    TCP_STATE_ESTABLISHED;
+	tcpconn_t *c;
+
+	c = establish();
+	if (!c)
+		return NULL;
+	if (from == TCP_STATE_FIN_WAIT2) {
+		/* HAProxy forwarded the client's half-close */
+		tcp_shutdown(c, SHUT_WR);
+		peer_ack(c, c->pcb.snd_nxt);
+	}
+	if (c->pcb.state != from)
+		return NULL;
+	peer_data(c, PEER_MSS, false, c->pcb.snd_nxt);
+	peer_data_fin(c, FIN_DATA_LEN, c->pcb.snd_nxt);
+	settle(c);
+	return c;
+}
+
+/*
  * One nonblocking read of up to <max> bytes, rotating through the read
  * paths by <step>: a peek (checked, not consumed), a read ending inside a
  * segment (the reader holds the queue exclusively until it finishes), a
@@ -312,6 +355,35 @@ static ssize_t read_upto(tcpconn_t *c, size_t *pos, size_t limit)
 		ret = read_once(c, pos, limit - *pos, step);
 		if (ret < 0 || (ret == 0 && step % 4 != 0))
 			return ret;
+	}
+	return ret;
+}
+
+/*
+ * One nonblocking read, or peek, of up to <want> bytes through tcp_readv2()
+ * (the vectors split it in two) or tcp_read2(). Checks the bytes against
+ * the peer's stream at <pos>.
+ */
+static ssize_t read_at(tcpconn_t *c, size_t pos, size_t want, bool vectored,
+		       bool peek)
+{
+	static unsigned char buf[8000];
+	struct iovec iov[2];
+	ssize_t ret, i;
+
+	if (vectored) {
+		iov[0].iov_base = buf;
+		iov[0].iov_len = (want + 1) / 2;
+		iov[1].iov_base = buf + iov[0].iov_len;
+		iov[1].iov_len = want - iov[0].iov_len;
+		ret = tcp_readv2(c, iov, iov[1].iov_len ? 2 : 1, peek, true);
+	} else {
+		ret = tcp_read2(c, buf, want, peek, true);
+	}
+
+	for (i = 0; i < ret; i++) {
+		if (buf[i] != pattern(pos + i))
+			return -EILSEQ;
 	}
 	return ret;
 }
@@ -498,6 +570,108 @@ static bool rst_fails_case(const char *name, int state)
 	return teardown(c);
 }
 
+/*
+ * The segment carrying the peer's FIN read in pieces, the first ending
+ * inside it after the segment before it: every byte comes back in order,
+ * then end of stream (0) on every further read. POLLIN stays while data is
+ * queued, POLLRDHUP comes with the last byte and POLLIN goes with the empty
+ * queue; no window update goes out.
+ */
+static bool fin_data_read_case(const char *name, int state, bool vectored,
+			       bool exact)
+{
+	static const size_t pieces[] = {PEER_MSS + 300, 1, 299};
+	const size_t total = PEER_MSS + FIN_DATA_LEN;
+	unsigned int before, i;
+	size_t pos = 0;
+	tcpconn_t *c;
+
+	begin(name);
+	c = reach_fin_data(state);
+	CHECK(c != NULL);
+	CHECK(c->pcb.state == state);
+	CHECK((native & (POLLIN | POLLRDHUP)) == POLLIN);
+
+	before = sim_tx_count;
+	for (i = 0; i < ARRAY_SIZE(pieces); i++) {
+		CHECK(read_at(c, pos, pieces[i], vectored, false) ==
+		      (ssize_t)pieces[i]);
+		pos += pieces[i];
+		CHECK(native & POLLIN);
+	}
+	/* the stream has not ended between the pieces */
+	CHECK(!(native_ever & POLLRDHUP));
+	CHECK(!c->rx_closed);
+
+	/* the last piece asks for exactly the rest, or for more */
+	CHECK(read_at(c, pos, total - pos + (exact ? 0 : 1000), vectored,
+		      false) == (ssize_t)(total - pos));
+	pos = total;
+	CHECK(list_empty(&c->rxq));
+	CHECK((native & (POLLIN | POLLRDHUP)) == POLLRDHUP);
+
+	CHECK(read_at(c, pos, 1000, vectored, false) == 0);
+	CHECK(read_at(c, pos, 1000, vectored, true) == 0);
+	CHECK(read_at(c, pos, 1000, vectored, false) == 0);
+	CHECK((native & (POLLIN | POLLRDHUP)) == POLLRDHUP);
+	CHECK(sim_tx_count == before);
+	CHECK(c->pcb.state == state);
+	CHECK(c->err == 0);
+	return teardown(c);
+}
+
+/*
+ * Peeks covering part and then all of the segment carrying the peer's FIN,
+ * before and after reads ending inside it, neither consume it nor end the
+ * stream: the reads return every byte, then end of stream (0).
+ */
+static bool fin_data_peek_case(const char *name, int state, bool vectored)
+{
+	const size_t total = PEER_MSS + FIN_DATA_LEN;
+	size_t pos = PEER_MSS + 300;
+	unsigned int before;
+	tcpconn_t *c;
+
+	begin(name);
+	c = reach_fin_data(state);
+	CHECK(c != NULL);
+	CHECK(c->pcb.state == state);
+	CHECK((native & (POLLIN | POLLRDHUP)) == POLLIN);
+	before = sim_tx_count;
+
+	CHECK(read_at(c, 0, pos, vectored, true) == (ssize_t)pos);
+	CHECK(read_at(c, 0, total, vectored, true) == (ssize_t)total);
+	CHECK(read_at(c, 0, total + 1000, vectored, true) == (ssize_t)total);
+	CHECK((native & (POLLIN | POLLRDHUP)) == POLLIN);
+
+	/* a read ending inside the FIN's segment, then peeks of the rest */
+	CHECK(read_at(c, 0, pos, vectored, false) == (ssize_t)pos);
+	CHECK(read_at(c, pos, 300, vectored, true) == 300);
+	CHECK(read_at(c, pos, total, vectored, true) == (ssize_t)(total - pos));
+	CHECK(native & POLLIN);
+
+	/* another such read, then a peek and a read of all the rest */
+	CHECK(read_at(c, pos, 300, vectored, false) == 300);
+	pos += 300;
+	CHECK(native & POLLIN);
+	CHECK(read_at(c, pos, total, vectored, true) == (ssize_t)(total - pos));
+	CHECK(!(native_ever & POLLRDHUP));
+	CHECK(!c->rx_closed);
+	CHECK(read_at(c, pos, total, vectored, false) == (ssize_t)(total - pos));
+	pos = total;
+	CHECK(list_empty(&c->rxq));
+	CHECK((native & (POLLIN | POLLRDHUP)) == POLLRDHUP);
+
+	CHECK(read_at(c, pos, 1000, vectored, true) == 0);
+	CHECK(read_at(c, pos, 1000, vectored, false) == 0);
+	CHECK(read_at(c, pos, 1000, vectored, true) == 0);
+	CHECK((native & (POLLIN | POLLRDHUP)) == POLLRDHUP);
+	CHECK(sim_tx_count == before);
+	CHECK(c->pcb.state == state);
+	CHECK(c->err == 0);
+	return teardown(c);
+}
+
 int main(void)
 {
 	static const struct {
@@ -541,6 +715,54 @@ int main(void)
 		{"last_ack: a RST fails the connection with ECONNRESET",
 		 TCP_STATE_LAST_ACK},
 	};
+	static const struct {
+		const char *name;
+		int state;
+		bool vectored, exact;
+	} fin_reads[] = {
+		{"established to close_wait: tcp_readv2 reads the FIN's segment "
+		 "in pieces, the last exact: every byte, then 0",
+		 TCP_STATE_CLOSE_WAIT, true, true},
+		{"established to close_wait: tcp_readv2 reads the FIN's segment "
+		 "in pieces, the last larger: every byte, then 0",
+		 TCP_STATE_CLOSE_WAIT, true, false},
+		{"established to close_wait: tcp_read2 reads the FIN's segment "
+		 "in pieces, the last exact: every byte, then 0",
+		 TCP_STATE_CLOSE_WAIT, false, true},
+		{"established to close_wait: tcp_read2 reads the FIN's segment "
+		 "in pieces, the last larger: every byte, then 0",
+		 TCP_STATE_CLOSE_WAIT, false, false},
+		{"fin_wait2 to time_wait: tcp_readv2 reads the FIN's segment "
+		 "in pieces, the last exact: every byte, then 0",
+		 TCP_STATE_TIME_WAIT, true, true},
+		{"fin_wait2 to time_wait: tcp_readv2 reads the FIN's segment "
+		 "in pieces, the last larger: every byte, then 0",
+		 TCP_STATE_TIME_WAIT, true, false},
+		{"fin_wait2 to time_wait: tcp_read2 reads the FIN's segment "
+		 "in pieces, the last exact: every byte, then 0",
+		 TCP_STATE_TIME_WAIT, false, true},
+		{"fin_wait2 to time_wait: tcp_read2 reads the FIN's segment "
+		 "in pieces, the last larger: every byte, then 0",
+		 TCP_STATE_TIME_WAIT, false, false},
+	};
+	static const struct {
+		const char *name;
+		int state;
+		bool vectored;
+	} fin_peeks[] = {
+		{"established to close_wait: tcp_readv2 peeks at part and all "
+		 "of the FIN's segment between reads: every byte, then 0",
+		 TCP_STATE_CLOSE_WAIT, true},
+		{"established to close_wait: tcp_read2 peeks at part and all "
+		 "of the FIN's segment between reads: every byte, then 0",
+		 TCP_STATE_CLOSE_WAIT, false},
+		{"fin_wait2 to time_wait: tcp_readv2 peeks at part and all "
+		 "of the FIN's segment between reads: every byte, then 0",
+		 TCP_STATE_TIME_WAIT, true},
+		{"fin_wait2 to time_wait: tcp_read2 peeks at part and all "
+		 "of the FIN's segment between reads: every byte, then 0",
+		 TCP_STATE_TIME_WAIT, false},
+	};
 	unsigned int i, cases = 0;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -564,6 +786,13 @@ int main(void)
 	RUN(rst_time_wait_closed_case());
 	for (i = 0; i < ARRAY_SIZE(resets); i++)
 		RUN(rst_fails_case(resets[i].name, resets[i].state));
+	for (i = 0; i < ARRAY_SIZE(fin_reads); i++)
+		RUN(fin_data_read_case(fin_reads[i].name, fin_reads[i].state,
+				       fin_reads[i].vectored,
+				       fin_reads[i].exact));
+	for (i = 0; i < ARRAY_SIZE(fin_peeks); i++)
+		RUN(fin_data_peek_case(fin_peeks[i].name, fin_peeks[i].state,
+				       fin_peeks[i].vectored));
 
 	if (sim_warnings) {
 		printf("SIMULATED: FAIL %d runtime warnings\n", sim_warnings);
