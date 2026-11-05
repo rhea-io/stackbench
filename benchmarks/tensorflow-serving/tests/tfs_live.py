@@ -69,7 +69,9 @@ NATIVE = {
     STOCK: KERNEL,
     "linux": KERNEL,
     "gvisor": r"gvisor\.dev/|gvisor_|tcpip\.|stack\.\(\*",
-    "ix": r"\bix_|ixev_|tcp_input|tcp_output|" + DPDK,
+    # IX's socket layer, batched system calls and Dune: lwIP's TCP and DPDK
+    # alone are not IX's own frames.
+    "ix": r"\bix_[a-z_]+|\bbsys_[a-z_]+|\bdune_[a-z_]+",
     "mtcp": r"mtcp_|MTCP|ProcessPacket|ProcessTCPPacket|" + DPDK,
     "tas": r"tas_|flextcp_|fast_flows|fastpath_|" + DPDK,
     "caladan": r"tcp_rx|tcp_tx|net_rx|net_tx|iokernel|dp_|softirq|thread_yield|sched_|" + DPDK,

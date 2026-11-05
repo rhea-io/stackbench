@@ -141,6 +141,10 @@ def main(argv):
         with open(report_file) as f:
             report = json.load(f)
     summary = summarize(report, None if args.duration else args.requests)
+    if summary["errors"]:
+        # What failed, for the caller's log: stdout keeps the one summary.
+        print(json.dumps({key: report.get(key) for key in ("statusCodeDistribution", "errorDistribution")}),
+              file=sys.stderr, flush=True)
     print(json.dumps(summary), flush=True)
     return 1 if summary["errors"] else 0
 
