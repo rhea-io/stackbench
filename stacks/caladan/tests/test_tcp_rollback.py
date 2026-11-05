@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Pinned rollback parity, allowing only the writev correctness restoration."""
+"""Pinned rollback parity, allowing only the writev correctness restoration
+and the approved close-after-FIN fixes (no window update after the peer's FIN,
+a RST in TIME_WAIT keeps received data)."""
 
 from pathlib import Path
 import subprocess
@@ -22,6 +24,39 @@ def current(path):
     return (ROOT / path).read_text()
 
 
+# The approved close-after-FIN fixes, each exactly once.
+WINDOW_UPDATE = (
+    "\tc->pcb.rcv_wnd += readlen;\n"
+    "\tif (wraps_gte(c->pcb.rcv_nxt + c->pcb.rcv_wnd,\n"
+    "\t              c->tx_last_ack + c->tx_last_win + c->winmax / 4)) {\n",
+    "\tc->pcb.rcv_wnd += readlen;\n"
+    "\t/* Once the peer's FIN is in (CLOSE_WAIT and later states), it sends\n"
+    "\t * nothing more, and a peer that has closed answers a window update\n"
+    "\t * with a RST. Linux sends none after RCV_SHUTDOWN either. */\n"
+    "\tif (wraps_gte(c->pcb.rcv_nxt + c->pcb.rcv_wnd,\n"
+    "\t              c->tx_last_ack + c->tx_last_win + c->winmax / 4) &&\n"
+    "\t    c->pcb.state < TCP_STATE_CLOSE_WAIT) {\n",
+)
+TIME_WAIT_RST = (
+    "\t/* step 2 - RST */\n"
+    "\tif (unlikely((m->flags & TCP_RST) > 0)) {\n",
+    "\t/* step 2 - RST */\n"
+    "\tif (unlikely((m->flags & TCP_RST) > 0)) {\n"
+    "\t\t/* Both directions are done: end the connection as the TIME_WAIT\n"
+    "\t\t * timeout does, keeping received data readable and no error. */\n"
+    "\t\tif (c->pcb.state == TCP_STATE_TIME_WAIT) {\n"
+    "\t\t\ttcp_conn_set_state(c, TCP_STATE_CLOSED);\n"
+    "\t\t\ttcp_conn_put(c); /* safe because RCU + preempt is disabled */\n"
+    "\t\t\tgoto done;\n"
+    "\t\t}\n",
+)
+
+
+def approved(source, fix):
+    assert source.count(fix[0]) == 1
+    return source.replace(fix[0], fix[1])
+
+
 def writev_function(source):
     start = source.index("ssize_t tcp_writev2(")
     return source[start:source.index("\n}\n", start) + 3]
@@ -34,7 +69,7 @@ def test_rollback_parity():
     expected = baseline.replace(
         writev_function(baseline), writev_function(pinned(BEFORE, path)), 1
     )
-    assert current(path) == expected, path
+    assert current(path) == approved(expected, WINDOW_UPDATE), path
     assert current(NET + "tcp.h") == pinned(BASELINE, NET + "tcp.h")
 
     path = NET + "tcp_in.c"
@@ -48,8 +83,10 @@ def test_rollback_parity():
     buffered = pinned(BUFFERED_POLLIN, path)
     assert pinned(BASELINE, path).count(ack) == 1
     assert buffered.count(guarded_ack) == 1
-    # Only ACK readiness differs from the pinned buffered-POLLIN source.
-    assert current(path) == buffered.replace(guarded_ack, ack), path
+    # Only ACK readiness and the TIME_WAIT RST differ from the pinned
+    # buffered-POLLIN source.
+    expected = approved(buffered.replace(guarded_ack, ack), TIME_WAIT_RST)
+    assert current(path) == expected, path
     assert (
         "\tlist_add_tail(&c->rxq, &m->link);\n"
         "\t/* Read readiness follows buffered bytes, not blocking-reader batching. */\n"
@@ -67,7 +104,8 @@ def test_rollback_parity():
         "\t\tt = list_pop(&w->triggered, poll_trigger_t, link);\n"
         "\t\tif (t) {\n\t\t\tt->triggered = false;\n"
     ) in current(path)
-    print("PASS: rollback parity plus writev fixes, buffered POLLIN and unchanged poll rearming")
+    print("PASS: rollback parity plus writev fixes, buffered POLLIN, close-after-FIN fixes "
+          "and unchanged poll rearming")
 
 
 if __name__ == "__main__":

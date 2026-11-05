@@ -918,8 +918,12 @@ static ssize_t tcp_read_wait(tcpconn_t *c, size_t len, struct list_head *q,
 	}
 
 	c->pcb.rcv_wnd += readlen;
+	/* Once the peer's FIN is in (CLOSE_WAIT and later states), it sends
+	 * nothing more, and a peer that has closed answers a window update
+	 * with a RST. Linux sends none after RCV_SHUTDOWN either. */
 	if (wraps_gte(c->pcb.rcv_nxt + c->pcb.rcv_wnd,
-	              c->tx_last_ack + c->tx_last_win + c->winmax / 4)) {
+	              c->tx_last_ack + c->tx_last_win + c->winmax / 4) &&
+	    c->pcb.state < TCP_STATE_CLOSE_WAIT) {
 		do_ack = true;
 	}
 

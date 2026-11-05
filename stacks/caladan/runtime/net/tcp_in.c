@@ -443,6 +443,13 @@ __tcp_rx_conn(tcpconn_t *c, struct mbuf *m, uint32_t ack, uint32_t snd_nxt,
 
 	/* step 2 - RST */
 	if (unlikely((m->flags & TCP_RST) > 0)) {
+		/* Both directions are done: end the connection as the TIME_WAIT
+		 * timeout does, keeping received data readable and no error. */
+		if (c->pcb.state == TCP_STATE_TIME_WAIT) {
+			tcp_conn_set_state(c, TCP_STATE_CLOSED);
+			tcp_conn_put(c); /* safe because RCU + preempt is disabled */
+			goto done;
+		}
 		tcp_conn_fail(c, ECONNRESET);
 		goto done;
 	}
