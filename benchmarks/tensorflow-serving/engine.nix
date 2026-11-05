@@ -2,7 +2,31 @@
 { pkgs, lib, libs, socket-mux }:
 
 let
-  stdenv = libs.selectStdenv { build_type = "RelWithDebInfo"; };
+  # These engines need GCC's C/asm support (as ClickHouse and HAProxy build
+  # them); the owner core is pure C, so clang builds the others.
+  gccBackends = [ "caladan" "fstack" "demikernel" "ix" ];
+  compilerFor = backend: if builtins.elem backend gccBackends then "gcc" else "clang";
+  stdenvFor = backend: libs.selectStdenv { compiler = compilerFor backend; build_type = "RelWithDebInfo"; };
+
+  # tfs_owner.h alone: what the backend-neutral C++ engine compiles against,
+  # without any owner-core, socket-mux or stack build.
+  ownerInclude = builtins.path {
+    path = ./engine/owner;
+    name = "tfs-owner-include";
+    filter = path: _: baseNameOf path == "tfs_owner.h";
+  };
+
+  # The socket-mux package of a backend, with ClickHouse's arguments (the
+  # other large C++ application with a C owner core), so that the stacks
+  # it built are reused.
+  muxFor = backend: socket-mux.makeSocketMux {
+    inherit backend;
+    compiler = compilerFor backend;
+    build_type = "Release";
+    # as HAProxy, Knot and ClickHouse: Seastar's allocator stays private to
+    # Seastar
+    seastarPrivateAllocator = backend == "seastar";
+  };
 
   # The C owner core for one socket-mux backend. Only these C sources see the
   # socket-mux headers, USE_<BACKEND> and worker-only compile options; they
@@ -10,11 +34,25 @@ let
   # arguments a final link appends after libtfs_owner.a.
   buildOwnerCore = { backend, sanitize ? "" }:
     let
-      mux = socket-mux.makeSocketMux {
-        inherit backend;
-        # as HAProxy and Knot: Seastar's allocator stays private to Seastar
-        seastarPrivateAllocator = backend == "seastar";
-      };
+      mux = muxFor backend;
+      stdenv = stdenvFor backend;
+      # F-Stack's archive is not PIC; TF Serving is a PIE. As ClickHouse:
+      # the same F-Stack rebuilt with -fPIC, found first by pkg-config.
+      picFstack = mux.backendLibs.overrideAttrs (old: {
+        pname = "fstack-pic";
+        env = (old.env or { }) // {
+          NIX_CFLAGS_COMPILE = "${old.env.NIX_CFLAGS_COMPILE or ""} -fPIC";
+        };
+      });
+      # The DPDK the stack itself was built with, as HAProxy selects it: the
+      # stack's own (passthru or input) where it has one, else socket-mux's.
+      nativeDpdkInputs = lib.unique (lib.filter
+        (dep: lib.isDerivation dep && lib.getName dep == lib.getName mux.custom_dpdk)
+        ((mux.backendLibs.buildInputs or [ ]) ++ (mux.backendLibs.propagatedBuildInputs or [ ])));
+      dpdk =
+        if mux.backendLibs ? dpdk then mux.backendLibs.dpdk
+        else if nativeDpdkInputs == [ ] then mux.custom_dpdk
+        else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
     in
     stdenv.mkDerivation {
       pname = "tfs-owner-core-${backend}${lib.optionalString (sanitize != "") "-sanitized"}";
@@ -22,10 +60,13 @@ let
       src = lib.cleanSource ./engine/owner;
       nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
       # The joined socket-mux package propagates the executor and DPDK.
-      buildInputs = [ mux ];
+      buildInputs = [ mux ] ++ lib.optional (backend == "fstack") picFstack;
       dontUseCmakeConfigure = true;
       configurePhase = ''
         runHook preConfigure
+      '' + lib.optionalString (backend == "fstack") ''
+        export PKG_CONFIG_PATH="${picFstack}/lib/pkgconfig:''${PKG_CONFIG_PATH-}"
+      '' + ''
         cmake -S . -B build -G Ninja \
           -DTFS_BACKEND=${lib.escapeShellArg backend} \
           -DTFS_SANITIZE=${lib.escapeShellArg sanitize} \
@@ -39,13 +80,16 @@ let
       '';
       installPhase = ''
         runHook preInstall
+        # the header the backend-neutral engine objects were compiled with
+        cmp tfs_owner.h ${ownerInclude}/tfs_owner.h
         install -Dm644 tfs_owner.h "$out/include/tfs_owner.h"
         install -Dm644 build/libtfs_owner.a "$out/lib/libtfs_owner.a"
         # Absolute paths only: -l<name> is resolved here, with the search path
         # of this link, GNU ld scripts are replaced by the libraries they name,
         # and every shared library directory becomes a run path.
         searchDirs=()
-        for flag in $NIX_LDFLAGS; do
+        # with the compiler wrapper's own (libstdc++ for a C++ executor)
+        for flag in $NIX_LDFLAGS $(cat "$NIX_CC"/nix-support/{cc,libcxx}-ldflags 2>/dev/null); do
           case $flag in -L/*) searchDirs+=("''${flag#-L}") ;; esac
         done
         resolve() {
@@ -60,6 +104,16 @@ let
               done
             fi
           done
+          # the compiler driver's own directories (the C library's, by -B)
+          if [[ $name == :* ]]; then
+            candidate=$($CC -print-file-name="''${name#:}")
+            [[ $candidate == /* && -e $candidate ]] && { echo "$candidate"; return; }
+          else
+            for candidate in "lib$name.so" "lib$name.a"; do
+              candidate=$($CC -print-file-name="$candidate")
+              [[ $candidate == /* && -e $candidate ]] && { echo "$candidate"; return; }
+            done
+          fi
           echo "ldflags: cannot resolve -l$name" >&2
           return 1
         }
@@ -83,9 +137,22 @@ let
             library "$token"
           done
         }
+        echo "recorded link arguments:"
+        cat build/ldflags
+        # Options whose argument is the next one (a linker script after -T,
+        # a linker option after -Xlinker) keep it as it is.
+        operand=0
         while IFS= read -r arg; do
+          if ((operand)); then
+            operand=0
+            case $arg in
+              /* | -*) args+=("$arg"); continue ;;
+              *) echo "ldflags: relative operand $arg" >&2; exit 1 ;;
+            esac
+          fi
           case $arg in
             "") ;;
+            -T | -Xlinker) args+=("$arg"); operand=1 ;;
             -L[^/]* | -Wl,-L[^/]* | -Wl,--dependency-file*)
               echo "ldflags: relative argument $arg" >&2; exit 1 ;;
             -l* | /*) library "$arg" ;;
@@ -95,13 +162,39 @@ let
         done < build/ldflags
         for dir in "''${!runpaths[@]}"; do args+=("-Wl,-rpath,$dir"); done
         mkdir -p "$out/share/tfs-owner"
+      '' + lib.optionalString (backend == "ix") ''
+        # IX links non-PIE with its own script (-no-pie -T ix.ld), whose image
+        # starts at 0x70000000. TF Serving's image (about 570 MB) would then
+        # cross 2 GiB, beyond the 32-bit absolute relocations of IX's non-PIC
+        # objects. As ClickHouse: the same script from 0x40000000 (non-DUNE IX
+        # only, below the sandbox boundary that matters to DUNE).
+        script=${mux.backendLibs}/share/ix.ld
+        sed 's/SEGMENT_START("text-segment", 0x70000000)/SEGMENT_START("text-segment", 0x40000000)/g' \
+          "$script" > "$out/share/tfs-owner/ix-native.ld"
+        ! cmp -s "$script" "$out/share/tfs-owner/ix-native.ld" || { echo "ldflags: IX's image base changed" >&2; exit 1; }
+        ! grep -q 0x70000000 "$out/share/tfs-owner/ix-native.ld"
+        replaced=0
+        for i in "''${!args[@]}"; do
+          if [[ ''${args[i]} == "$script" && ''${args[i-1]} == -T ]]; then
+            args[i]=$out/share/tfs-owner/ix-native.ld
+            replaced=1
+          fi
+        done
+        ((replaced)) || { echo "ldflags: IX no longer links with -T $script" >&2; exit 1; }
+      '' + ''
+        # One DPDK only, the stack's: the shared EAL and its drivers.
+        for arg in "''${args[@]}"; do
+          for path in $(grep -oE '/nix/store/[a-z0-9]{32}-dpdk(-[^/]*)?/' <<< "$arg"); do
+            [[ $path == ${dpdk}/ ]] || { echo "ldflags: $arg is not from the stack's DPDK ${dpdk}" >&2; exit 1; }
+          done
+        done
         echo "''${args[*]}" > "$out/share/tfs-owner/ldflags"
         echo "ldflags: $(cat "$out/share/tfs-owner/ldflags")"
         runHook postInstall
       '';
       # Keep debug information for profiling the final binaries.
       dontStrip = true;
-      passthru = { inherit backend mux sanitize; };
+      passthru = { inherit backend mux sanitize dpdk; } // lib.optionalAttrs (backend == "fstack") { inherit picFstack; };
       meta.description = "Owner core of the TensorFlow Serving EventEngine on socket-mux (${backend})";
     };
 
@@ -114,6 +207,7 @@ let
   # each again with the owner core and tests under ASan and UBSan.
   ownerCoreTests =
     let
+      stdenv = stdenvFor "linux";
       plain = buildOwnerCore { backend = "linux"; };
       sanitized = buildOwnerCore { backend = "linux"; sanitize = "address,undefined"; };
       sanitizerFlags = "-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer";
@@ -192,6 +286,8 @@ let
 in
 {
   ownerCore = { backend }: buildOwnerCore { inherit backend; };
+  # The directory of tfs_owner.h, the header every owner core installs.
+  inherit ownerInclude;
   # The gRPC-facing C++ part: tfs_engine.h and the sources a host compiles
   # once for every backend with its own compiler, public gRPC and abseil
   # headers and the owner core's tfs_owner.h.

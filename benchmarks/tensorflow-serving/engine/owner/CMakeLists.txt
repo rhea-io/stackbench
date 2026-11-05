@@ -28,5 +28,8 @@ endif()
 # compiler, output, objects and libtfs_owner.a, is what a final link appends.
 add_executable(tfs_owner_link_probe link_probe.c)
 target_link_libraries(tfs_owner_link_probe PRIVATE tfs_owner)
-set_property(TARGET tfs_owner_link_probe PROPERTY C_LINKER_LAUNCHER
-  "${BASH_PROGRAM};${CMAKE_CURRENT_SOURCE_DIR}/record-link.sh;${TFS_LDFLAGS}")
+# A C++ executor (Seastar's) makes CMake link the probe as C++.
+foreach(language C CXX)
+  set_property(TARGET tfs_owner_link_probe PROPERTY ${language}_LINKER_LAUNCHER
+    "${BASH_PROGRAM};${CMAKE_CURRENT_SOURCE_DIR}/record-link.sh;${TFS_LDFLAGS}")
+endforeach()

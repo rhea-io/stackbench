@@ -1,4 +1,7 @@
+/* Caladan defines _GNU_SOURCE on the command line. */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "tfs_owner.h"
 #include <socket_mux.h>
 #include <socket_mux_worker.h>
