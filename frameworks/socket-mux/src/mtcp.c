@@ -117,6 +117,11 @@ int mux_close(int sockfd) {
             if (fd != sockfd) mtcp_epoll_ctl(mtcp_context, sockfd, MTCP_EPOLL_CTL_DEL, fd, NULL);
         network_epoll = -1;
     } else if (mtcp_getsock_abort(mtcp_context, sockfd) > 0) {
+        /* SO_LINGER {1,0}: in every connection state, also after SHUT_WR or a
+         * reset, the engine resets a connection the peer may still use and
+         * the call releases the descriptor, even when the engine queue is
+         * full (EAGAIN). Only a socket without a connection (ENOTCONN) or a
+         * non-stream one (ENOTSOCK) keeps its descriptor for mtcp_close. */
         rc = mtcp_abort(mtcp_context, sockfd);
         if (!rc || (errno != ENOTCONN && errno != ENOTSOCK)) goto out;
     }
@@ -127,8 +132,16 @@ out:
 }
 
 int mux_shutdown(int sockfd, int how) {
-    errno = ENOTSUP;
-    return -1;
+    LIKWID_SWITCH_TO_STACK_REGION;
+    /* Native write half-close: FIN follows all data accepted for sending,
+     * later writes fail with EPIPE, received data stays readable until the
+     * peer's FIN, and a repeated SHUT_WR returns 0. SHUT_RD and SHUT_RDWR
+     * fail with EOPNOTSUPP, other values with EINVAL, and a socket without
+     * a live connection (connecting, listening, reset or refused) with
+     * ENOTCONN. */
+    int rc = mtcp_shutdown(mtcp_context, sockfd, how);
+    LIKWID_EXIT_FROM_STACK_REGION;
+    return rc;
 }
 
 int mux_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
@@ -371,6 +384,26 @@ int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeou
     if (maxevents > 64) maxevents = 64;
     LIKWID_SWITCH_TO_STACK_REGION;
     int rc = mtcp_epoll_wait(mtcp_context, epfd, batch, maxevents, timeout);
+    /* Native readiness, passed through unchanged (stacks/mtcp eventpoll.c,
+     * mtcp_shutdown in api.c, TCPTerminalEvents in tcp_in.h). ERR and HUP
+     * are always registered; IN, OUT and RDHUP only when requested.
+     * - After our SHUT_WR: OUT, also with a full send buffer, as on Linux
+     *   (writes fail with EPIPE). In FIN_WAIT_1/2: IN for data, never HUP.
+     * - Peer FIN while we can still send (CLOSE_WAIT): IN|RDHUP, no HUP.
+     * - Both directions closed (CLOSING, LAST_ACK, TIME_WAIT, or CLOSED
+     *   after an orderly end): IN|RDHUP|HUP.
+     * - Reset, refused or timed out (CLOSED with an error): IN|RDHUP|HUP|ERR.
+     *   SO_ERROR reports the error without consuming it; recv returns
+     *   buffered data first, then the error (0 after an orderly end); sends
+     *   fail with ECONNRESET after a reset, else EPIPE.
+     * A connection that ended stays allocated and ready until mux_close. A
+     * new end condition reports all current end bits once per registration;
+     * EPOLL_CTL_ADD/MOD and every level-triggered delivery rescan them,
+     * adding IN for buffered data and OUT while the send buffer has room or
+     * after SHUT_WR; mtcp_shutdown itself raises OUT, one edge for an
+     * edge-triggered registration. Unlike Linux, a reset, refusal or timeout
+     * does not raise OUT by itself: without our SHUT_WR, the rescan adds OUT
+     * only while the send buffer has room. */
     for (int i = 0; i < rc; ++i) {
         events[i].events = batch[i].events;
         events[i].data.u64 = batch[i].data.u64;

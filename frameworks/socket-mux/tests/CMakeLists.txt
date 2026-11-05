@@ -103,3 +103,16 @@ if(BACKEND STREQUAL "demikernel")
         demikernel_simulated_terminal demikernel_simulated_bind_errors
         demikernel_mux_init_failure demikernel_provider_init_failure PROPERTIES TIMEOUT 30)
 endif()
+
+if(BACKEND STREQUAL "mtcp")
+    # SIMULATED half-close contract: compiles the adapter source against mTCP
+    # API doubles; never links mTCP, starts its engine or initializes DPDK.
+    add_executable(mtcp_half_close_simulated mtcp_half_close_simulated.c ../src/backend_context.c)
+    target_compile_definitions(mtcp_half_close_simulated PRIVATE USE_MTCP)
+    target_compile_options(mtcp_half_close_simulated PRIVATE -UNDEBUG -Wall -Werror)
+    target_include_directories(mtcp_half_close_simulated PRIVATE ../src/include
+        $<TARGET_PROPERTY:mtcp,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_link_libraries(mtcp_half_close_simulated PRIVATE Threads::Threads)
+    add_test(NAME mtcp_simulated_half_close COMMAND mtcp_half_close_simulated)
+    set_tests_properties(mtcp_simulated_half_close PROPERTIES TIMEOUT 30)
+endif()
