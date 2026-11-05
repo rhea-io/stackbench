@@ -7,7 +7,8 @@
 # download. The "link" output keeps a relink kit: copies of every input of
 # Bazel's final link, the recorded link command and environment (tfs-relink),
 # the compiler with the binary's ABI flags (tfs-cxx) and the gRPC, abseil and
-# protobuf headers.
+# protobuf headers. The derivation that runs Bazel (build) records the data;
+# stock writes the scripts.
 #
 # Every local file is referenced individually, so editing other files of the
 # benchmark never changes the Bazel derivations.
@@ -120,7 +121,10 @@ let
     fi
   '';
 
-  stock = buildBazelPackage {
+  # Bazel's build. It keeps the recorded data of its final link and of a
+  # gRPC-consuming compile (link, see bazel/relink-kit.py) and the environment
+  # those actions ran in (record); stock turns them into the relink kit.
+  build = buildBazelPackage {
     pname = "tensorflow-serving";
     inherit version src bazel bazelFlags;
 
@@ -197,10 +201,13 @@ let
     ];
 
     buildAttrs = {
-      outputs = [ "out" "link" ];
+      # Only the build itself is renamed: the fetch derivation keeps its name
+      # (tensorflow-serving-<version>-deps.tar.gz) and hash.
+      name = "tensorflow-serving-build-${version}";
+      outputs = [ "out" "link" "record" ];
       # The multiple-outputs fixup moves every include/ to outputInclude,
       # which would otherwise be out; the headers belong to the kit. It would
-      # also make out propagate outputInclude, which puts the kit and its
+      # also make out propagate outputInclude, which puts the kit data and its
       # toolchain into out's closure; nothing is propagated.
       outputInclude = "link";
       propagatedBuildOutputs = [ ];
@@ -249,19 +256,7 @@ let
 
         python3 ${./bazel/relink-kit.py} "$execroot" \
           "$NIX_BUILD_TOP/link.json" "$NIX_BUILD_TOP/compile.json" \
-          "$NIX_BUILD_TOP/bazel-env" $link
-        cc=$(< $link/share/link-cc)
-        mkdir -p $link/bin
-        substitute ${./bazel/tfs-relink.sh} $link/bin/tfs-relink \
-          --subst-var-by shell ${pkgs.bash}/bin/bash \
-          --subst-var-by env ${pkgs.coreutils}/bin/env \
-          --subst-var-by kit $link
-        substitute ${./bazel/tfs-cxx.sh} $link/bin/tfs-cxx \
-          --subst-var-by shell ${pkgs.bash}/bin/bash \
-          --subst-var-by env ${pkgs.coreutils}/bin/env \
-          --subst-var-by kit $link \
-          --subst-var-by cxx "$(dirname "$cc")/clang++"
-        chmod +x $link/bin/*
+          "$NIX_BUILD_TOP/bazel-env" $link $record
         runHook postInstall
       '';
     };
@@ -269,15 +264,68 @@ let
     meta.platforms = [ "x86_64-linux" ];
   };
 
+  # The stock binary (out, Bazel's own) and the relink kit (link). No Bazel
+  # runs here, so the kit's scripts change without rebuilding TensorFlow. The
+  # kit replays the recorded commands in the environment of Bazel's actions,
+  # trimmed by bazel/replay-env.py to what the compiler and linker wrappers
+  # read: it runs outside a Nix build, on any directory, and its closure is
+  # the toolchain's.
+  stock = pkgs.runCommand "tensorflow-serving-${version}" {
+    outputs = [ "out" "link" ];
+    exportReferencesGraph = [ "toolchain-graph" stdenv.cc ];
+    passthru = { inherit build version; };
+    meta.platforms = [ "x86_64-linux" ];
+  } ''
+    mkdir -p $out/bin $link/bin $link/share
+    ln -s ${build.out}/bin/tensorflow_model_server $out/bin/tensorflow_model_server
+
+    # The link inputs (1.5 GiB) stay in the build's output.
+    ln -s ${build.link}/root $link/root
+    cp -r ${build.link}/include $link/include
+    cp ${build.link}/cxxflags $link/cxxflags
+    cp ${build.link}/share/link-head ${build.link}/share/link-tail \
+      ${build.link}/share/link-cc $link/share/
+    ${python.interpreter} -I ${./bazel/replay-env.py} toolchain-graph ${build.out} \
+      ${build.link} ${build.record} $link/share
+
+    cc=$(< $link/share/link-cc)
+    substitute ${./bazel/tfs-relink.sh} $link/bin/tfs-relink \
+      --subst-var-by shell ${pkgs.bash}/bin/bash \
+      --subst-var-by env ${pkgs.coreutils}/bin/env \
+      --subst-var-by kit $link
+    substitute ${./bazel/tfs-cxx.sh} $link/bin/tfs-cxx \
+      --subst-var-by shell ${pkgs.bash}/bin/bash \
+      --subst-var-by env ${pkgs.coreutils}/bin/env \
+      --subst-var-by kit $link \
+      --subst-var-by cxx "$(dirname "$cc")/clang++"
+    chmod +x $link/bin/*
+  '';
+
   # Replays the link in a caller environment polluted with Nix compiler and
   # linker wrapper variables and requires the bytes Bazel wrote, checks that
   # tfs-cxx ignores the caller's NIX_CFLAGS_COMPILE, then relinks with a
   # --wrap=main hook compiled by tfs-cxx against the kit's gRPC headers: the
-  # way the variant installs its engine.
-  relink-kit = pkgs.runCommand "tensorflow-serving-relink-kit-test" { } ''
+  # way the variant installs its engine. The replay environment must not
+  # enforce the wrappers' purity (which rejects the caller's paths outside a
+  # Nix build), and the kit's closure must hold neither Bazel nor a JDK.
+  relink-kit = pkgs.runCommand "tensorflow-serving-relink-kit-test" {
+    exportReferencesGraph = [ "kit-graph" stock.link ];
+  } ''
     kit=${stock.link}
     cd "$TMPDIR"
     mkdir -p $out
+
+    for env in link-env compile-env; do
+      if tr '\0' '\n' < $kit/share/$env | grep -E '^(NIX_ENFORCE_PURITY|NIX_BUILD_TOP)='; then
+        echo "share/$env ties the replay to the Nix build" >&2
+        exit 1
+      fi
+    done
+    grep '^/nix/store/' kit-graph | sort -u > kit-closure
+    if grep -E '^/nix/store/[a-z0-9]{32}-.*(bazel|jdk|zulu|temurin|graalvm)' kit-closure; then
+      echo "the kit's closure holds Bazel or a JDK" >&2
+      exit 1
+    fi
 
     check_version() {
       grep -F 'TensorFlow ModelServer: ${version}' "$1"
@@ -320,7 +368,20 @@ let
     check_version hooked.log
     rm hooked
 
-    cp plain.log hooked.log $out/
+    cp plain.log hooked.log kit-closure $out/
+  '';
+
+  # The derivations that run Bazel hold only its recorded data: the kit's
+  # scripts are written by stock, so editing them reruns no Bazel build.
+  relink-kit-placement = pkgs.runCommand "tensorflow-serving-relink-kit-placement-test" { } ''
+    for drv in ${builtins.unsafeDiscardOutputDependency build.drvPath} \
+        ${builtins.unsafeDiscardOutputDependency build.deps.drvPath}; do
+      if grep -F -e tfs-relink -e tfs-cxx $drv; then
+        echo "$drv runs Bazel and mentions the kit's scripts" >&2
+        exit 1
+      fi
+    done
+    touch $out
   '';
 
   # The binary's closure holds neither the relink kit nor the compiler
@@ -330,7 +391,8 @@ let
   } ''
     grep '^/nix/store/' graph | sort -u > closure
     cat closure
-    for path in ${stock.link} ${stdenv.cc} ${stdenv.cc.cc} ${stdenv.cc.bintools} \
+    for path in ${stock.link} ${build.link} ${build.record} \
+        ${stdenv.cc} ${stdenv.cc.cc} ${stdenv.cc.bintools} \
         ${stdenv.cc.bintools.bintools} ${lib.getDev stdenv.cc.libc}; do
       if grep -qxF "$path" closure; then
         echo "$path is in the closure of ${stock.out}" >&2
@@ -342,5 +404,5 @@ let
 in
 {
   inherit stock;
-  tests = { inherit relink-kit stock-closure; };
+  tests = { inherit relink-kit relink-kit-placement stock-closure; };
 }

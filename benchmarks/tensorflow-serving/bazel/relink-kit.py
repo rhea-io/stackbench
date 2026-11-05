@@ -1,6 +1,6 @@
 """Assemble the TensorFlow Serving relink kit from Bazel's action graph.
 
-Usage: relink-kit.py EXECROOT LINK_AQUERY COMPILE_AQUERY BAZEL_ENV KIT
+Usage: relink-kit.py EXECROOT LINK_AQUERY COMPILE_AQUERY BAZEL_ENV KIT RECORD
 
 LINK_AQUERY is `bazel aquery --output=jsonproto --include_param_files` of the
 binary's CppLink action, COMPILE_AQUERY the same for the C++ compile actions
@@ -16,10 +16,14 @@ NUL-separated environment Bazel ran with. KIT receives:
                      without "-o OUTPUT"
   share/link-tail    NUL-separated link arguments from the first recorded input
   share/link-cc      the linker driver Bazel ran
-  share/link-env     NUL-separated NAME=VALUE environment of the link action
-  share/compile-env  the same for the compile actions
   cxxflags           one compiler flag per line
   include/           gRPC, abseil and protobuf headers
+
+RECORD receives the environment the actions ran in, as Bazel's build had it
+(its PATH names Bazel and every build tool, so it is kept apart from KIT):
+
+  link-env           NUL-separated NAME=VALUE environment of the link action
+  compile-env        the same for the compile actions
 """
 import json
 import os
@@ -141,7 +145,7 @@ def copy_inputs(execroot, inputs, root):
             shutil.copy(src, dst)
 
 
-def link_kit(execroot, graph, inherited, kit):
+def link_kit(execroot, graph, inherited, kit, record):
     action = graph.single("CppLink")
     argv = graph.argv(action)
     inputs = graph.inputs(action)
@@ -168,7 +172,7 @@ def link_kit(execroot, graph, inherited, kit):
     write_args(os.path.join(share, "link-tail"), args[first:])
     with open(os.path.join(share, "link-cc"), "w") as f:
         f.write(cc + "\n")
-    write_env(os.path.join(share, "link-env"), graph.env(action, inherited))
+    write_env(os.path.join(record, "link-env"), graph.env(action, inherited))
     return cc
 
 
@@ -190,7 +194,7 @@ def abi_flags(argv):
     return [f for f in flags if not f.startswith(REDACTED)]
 
 
-def compile_flags(graph, inherited, kit):
+def compile_flags(graph, inherited, kit, record):
     actions = [a for a in graph.actions if a["mnemonic"] == "CppCompile"]
     if not actions:
         raise SystemExit("relink-kit: no CppCompile action in the compile aquery")
@@ -207,7 +211,7 @@ def compile_flags(graph, inherited, kit):
     with open(os.path.join(kit, "cxxflags"), "w") as f:
         for flag in flags:
             f.write(flag + "\n")
-    write_env(os.path.join(kit, "share", "compile-env"), envs[0])
+    write_env(os.path.join(record, "compile-env"), envs[0])
     return argvs[0][0]
 
 
@@ -232,10 +236,11 @@ def copy_headers(execroot, kit):
                     shutil.copy(os.path.join(dirpath, name), target)
 
 
-def main(execroot, link_aquery, compile_aquery, bazel_env, kit):
+def main(execroot, link_aquery, compile_aquery, bazel_env, kit, record):
     inherited = read_env(bazel_env)
-    link_cc = link_kit(execroot, Graph(link_aquery), inherited, kit)
-    compile_cc = compile_flags(Graph(compile_aquery), inherited, kit)
+    os.makedirs(record, exist_ok=True)
+    link_cc = link_kit(execroot, Graph(link_aquery), inherited, kit, record)
+    compile_cc = compile_flags(Graph(compile_aquery), inherited, kit, record)
     if os.path.realpath(link_cc) != os.path.realpath(compile_cc):
         raise SystemExit(f"relink-kit: link driver {link_cc} differs from compiler {compile_cc}")
     copy_headers(execroot, kit)
