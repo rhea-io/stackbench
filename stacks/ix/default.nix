@@ -27,7 +27,8 @@ let
       # against a scripted peer, an in-memory network and a manual clock,
       # with AddressSanitizer and UndefinedBehaviorSanitizer. Only DPDK
       # headers and inline functions are used: no EAL, hugepages,
-      # privileges or NIC.
+      # privileges or NIC. A second binary from the same objects checks
+      # outbound source ports with two simulated IX CPUs.
       halfCloseTest = selectedStdenv.mkDerivation {
         pname = "ix-half-close-test";
         version = "0.0.1";
@@ -68,11 +69,15 @@ let
             objs="$objs ''${f//\//_}.o"
           done
           for f in sockets/sock.c sockets/events.c sockets/epoll.c sockets/fd.c sockets/socket.c \
-                   tests/sim_kern.c tests/half_close.c; do
+                   tests/sim_kern.c; do
             $CC $common $sock -c $f -o "''${f//\//_}.o"
             objs="$objs ''${f//\//_}.o"
           done
-          $CC -fsanitize=address,undefined -no-pie -o half_close $objs \
+          $CC $common $sock -c tests/half_close.c -o tests_half_close.c.o
+          $CC $common $dp -c tests/outbound_ports.c -o tests_outbound_ports.c.o
+          $CC -fsanitize=address,undefined -no-pie -o half_close $objs tests_half_close.c.o \
+            $(pkg-config --libs libdpdk) -lm -lpthread
+          $CC -fsanitize=address,undefined -no-pie -o outbound_ports $objs tests_outbound_ports.c.o \
             $(pkg-config --libs libdpdk) -lm -lpthread
           runHook postBuild
         '';
@@ -85,11 +90,17 @@ let
             ./half_close > half_close.log 2>&1 || { cat half_close.log; exit 1; }
           cat half_close.log
           grep -q '^SIMULATED: all IX half-close cases passed$' half_close.log
+          ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 \
+            ./outbound_ports > outbound_ports.log 2>&1 || { cat outbound_ports.log; exit 1; }
+          cat outbound_ports.log
+          grep -q '^SIMULATED: all IX outbound port cases passed$' outbound_ports.log
           runHook postCheck
         '';
         installPhase = ''
           install -Dm755 half_close "$out/bin/ix_half_close_simulated"
           install -Dm644 half_close.log "$out/share/ix_half_close_simulated.log"
+          install -Dm755 outbound_ports "$out/bin/ix_outbound_ports_simulated"
+          install -Dm644 outbound_ports.log "$out/share/ix_outbound_ports_simulated.log"
         '';
       };
     in

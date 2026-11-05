@@ -66,6 +66,7 @@ enum {
 	RET_BADH	= 8, /* An invalid handle was used */
 	RET_CLOSED	= 9, /* The connection is closed   */
 	RET_CONNREFUSED = 10, /* Connection refused        */
+	RET_ADDRNOTAVAIL = 11, /* No local port available   */
 };
 
 

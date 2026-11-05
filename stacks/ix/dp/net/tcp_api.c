@@ -263,6 +263,14 @@ static DEFINE_PERCPU(struct timer, print_conn_timer);
 // Track total connections made per CPU for debugging
 static DEFINE_PERCPU(int, total_connections_made);
 
+/* Source ports for destinations other than the hint target. */
+#define OUTBOUND_PORT_FIRST	1025
+#define OUTBOUND_PORT_LAST	65534
+#define OUTBOUND_PORTS		(OUTBOUND_PORT_LAST - OUTBOUND_PORT_FIRST + 1)
+
+/* Where this CPU's next search for such a port starts. */
+static DEFINE_PERCPU(int, outbound_port_cursor);
+
 /* pending_dead holds the TCP_DEAD_* cause of a flow end that arrives
  * before the application accepts, or this. */
 #define TCPAPI_DEAD_NONE	(-1)
@@ -996,6 +1004,25 @@ lwip_tcp_event(struct eth_fg *cur_fg, void *arg, struct tcp_pcb *pcb,
 	return ERR_OK;
 }
 
+/*
+ * return_path_fg - the flow group that receives an outbound connection's replies
+ * @id: the connection in host byte order, src being this host
+ *
+ * The NIC hashes a received segment's tuple (remote address and port to our
+ * address and port) with dpdk_rss_key, and eth_recv() steers it to the flow
+ * group at that hash modulo the number of flow groups.
+ */
+static inline struct eth_fg *return_path_fg(const struct ip_tuple *id)
+{
+	struct rte_ipv4_tuple tuple;
+
+	tuple.src_addr = id->dst_ip;
+	tuple.dst_addr = id->src_ip;
+	tuple.sport = id->dst_port;
+	tuple.dport = id->src_port;
+	return fgs[rte_softrss((uint32_t*) &tuple, RTE_THASH_V4_L4_LEN, dpdk_rss_key) % nr_flow_groups[0]];
+}
+
 long bsys_tcp_connect(struct ip_tuple __user *id, unsigned long cookie)
 {
 	err_t err;
@@ -1030,7 +1057,8 @@ long bsys_tcp_connect(struct ip_tuple __user *id, unsigned long cookie)
 		inet_ntop(AF_INET, &dst_ip_addr, dst_ip_str, sizeof(dst_ip_str));
 		log_info("tcpapi: bsys_tcp_connect() - no more ports (CPU %d, total connections made: %d, trying to connect to %s:%d)\n",
 			percpu_get(cpu_id), percpu_get(total_connections_made), dst_ip_str, tmp->dst_port);
-		exit(EXIT_FAILURE);
+		rte_mempool_put(id_mempool, tmp);
+		return -RET_ADDRNOTAVAIL;
 	}
 
 	percpu_get(total_connections_made)++;
@@ -1039,13 +1067,7 @@ long bsys_tcp_connect(struct ip_tuple __user *id, unsigned long cookie)
 			percpu_get(cpu_id), percpu_get(total_connections_made), tmp->src_port);
 	}
 
-	struct rte_ipv4_tuple tuple;
-	tuple.dst_addr = tmp->src_ip;
-	tuple.src_addr = tmp->dst_ip;
-	tuple.sport = tmp->dst_port;
-	tuple.dport = tmp->src_port;
-	uint32_t softrss = rte_softrss((uint32_t*) &tuple, RTE_THASH_V4_L4_LEN, dpdk_rss_key);
-	struct eth_fg* fg = fgs[softrss % nr_flow_groups[0]];
+	struct eth_fg* fg = return_path_fg(tmp);
 
 	pcb = tcp_new(fg);
 	if (unlikely(!pcb))
@@ -1267,6 +1289,33 @@ int tcp_api_init(void)
 	return ret;
 }
 
+/*
+ * alloc_local_port - reserves a source port whose replies reach this CPU
+ *
+ * Only a port whose return path hashes to a flow group of the calling CPU
+ * is taken, so the connection's packets, timers and socket stay on this CPU.
+ * The search continues after this CPU's previous choice: a connect hashes
+ * about one candidate per CPU owning flow groups. Without a free local port
+ * in the whole range it fails; another CPU's port is never used.
+ */
+static int alloc_local_port(struct ip_tuple *tuple)
+{
+	int cpu = percpu_get(cpu_id);
+	int port = percpu_get(outbound_port_cursor);
+	int i;
+
+	for (i = 0; i < OUTBOUND_PORTS; i++, port++) {
+		if (port < OUTBOUND_PORT_FIRST || port > OUTBOUND_PORT_LAST)
+			port = OUTBOUND_PORT_FIRST;
+		tuple->src_port = port;
+		if (return_path_fg(tuple)->cur_cpu == cpu && _allocate_port(port)) {
+			percpu_get(outbound_port_cursor) = port + 1;
+			return 0;
+		}
+	}
+	return -1;
+}
+
 int alloc_port(struct ip_tuple* tuple) {
 	if (tuple->dst_ip == ntohl(hint_target.sin_addr.s_addr) && tuple->dst_port == ntohs(hint_target.sin_port)) {
 		int ret = allocate_port_with_hint();
@@ -1275,15 +1324,8 @@ int alloc_port(struct ip_tuple* tuple) {
 		}
 		tuple->src_port = ret;
 		return 0;
-	} else {
-		for (int i = 1025; i < 65535; i++) {
-			if (_allocate_port(i)) {
-				tuple->src_port = i;
-				return 0;
-			}
-		}
 	}
-	return -1;
+	return alloc_local_port(tuple);
 }
 
 void free_port(int port, struct tcp_pcb *pcb) {

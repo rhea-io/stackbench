@@ -3,14 +3,59 @@
  * frame output is replaced by sim_dp.c's tcp_output_packet(), and user
  * memory is ordinary heap memory instead of the Dune IOMAP range.
  */
+#include <assert.h>
+#include <stdlib.h>
 #include <string.h>
+#include <rte_mempool.h>
+#include <rte_ring.h>
+#include <rte_thash.h>
 #include <ix/uaccess.h>
 #define uaccess_okay(addr, len) ((void) (addr), (void) (len), true)
 #define copy_from_user(src, dst, len) (memcpy((dst), (src), (len)), 0)
 
+/* Every RSS hash tcp_api.c computes is counted: what a connect costs. */
+static unsigned long sim_rss_hash_count;
+
+static inline uint32_t sim_softrss(uint32_t *input_tuple, uint32_t input_len, const uint8_t *rss_key)
+{
+	sim_rss_hash_count++;
+	return rte_softrss(input_tuple, input_len, rss_key);
+}
+
+/* tcp_api_init_cpu()'s port-hint rings and chunk pools without EAL
+ * memzones: rings in heap memory and one counted pool. */
+#define SIM_HINT_POOL ((struct rte_mempool *) 8)
+static unsigned sim_hint_elt_size;
+
+static struct rte_ring *sim_ring_create(const char *name, unsigned count, int socket_id,
+					unsigned flags)
+{
+	struct rte_ring *r = malloc(rte_ring_get_memsize(count));
+
+	assert(r && rte_ring_init(r, name, count, flags) == 0);
+	return r;
+}
+
+static struct rte_mempool *sim_mempool_create(const char *name, unsigned n, unsigned elt_size,
+					      unsigned cache_size, unsigned private_data_size,
+					      rte_mempool_ctor_t *mp_init, void *mp_init_arg,
+					      rte_mempool_obj_cb_t *obj_init, void *obj_init_arg,
+					      int socket_id, unsigned flags)
+{
+	assert(!strncmp(name, "tcp_port_hinter_pool_", strlen("tcp_port_hinter_pool_")));
+	sim_hint_elt_size = elt_size;
+	return SIM_HINT_POOL;
+}
+
+#define rte_softrss sim_softrss
+#define rte_ring_create sim_ring_create
+#define rte_mempool_create sim_mempool_create
 #define tcp_output_packet sim_unused_tcp_output_packet
 #include "../dp/net/tcp_api.c"
 #undef tcp_output_packet
+#undef rte_mempool_create
+#undef rte_ring_create
+#undef rte_softrss
 
 #include "sim.h"
 
@@ -31,7 +76,7 @@ static struct tcpapi_pcb *sim_api_map[SIM_APIS];
 static bool sim_api_used[SIM_APIS];
 static unsigned sim_api_cursor;
 
-static long sim_counts[8];
+static long sim_counts[9];
 static int sim_payload_failures;
 static int sim_payload_exempt;
 
@@ -54,7 +99,7 @@ static int pool_index(struct rte_mempool *pool)
 {
 	uintptr_t id = (uintptr_t) pool;
 
-	assert(id >= 1 && id <= 7);
+	assert(id >= 1 && id <= 8);
 	return (int) id;
 }
 
@@ -97,6 +142,8 @@ int simulated_mempool_get(struct rte_mempool *pool, void **object)
 		size = sizeof(struct tcp_seg);
 	else if (pool == id_mempool)
 		size = sizeof(struct ip_tuple);
+	else if (pool == SIM_HINT_POOL)
+		size = sim_hint_elt_size;
 	else
 		abort();
 
@@ -163,4 +210,29 @@ void sim_dp_allocs(struct sim_allocs *a)
 int ip_send_one(struct eth_fg *cur_fg, struct ip_addr *dst_addr, struct rte_mbuf *pkt, size_t len)
 {
 	abort();
+}
+
+unsigned long sim_rss_hashes(void)
+{
+	return sim_rss_hash_count;
+}
+
+int sim_hint_next_port(void)
+{
+	struct tcp_port_hinter_chunk *chunk = percpu_get(_active_chunk);
+
+	if (!chunk || chunk->index >= TCP_PORT_HINTER_CHUNK_SIZE)
+		return -1;
+	return chunk->port[chunk->index];
+}
+
+int sim_hint_recycled(int port, int *room)
+{
+	struct tcp_port_hinter_chunk *chunk = percpu_get(_recycle_chunk);
+	int i, n = 0;
+
+	for (i = 0; i < chunk->index; i++)
+		n += chunk->port[i] == port;
+	*room = TCP_PORT_HINTER_CHUNK_SIZE - chunk->index;
+	return n;
 }

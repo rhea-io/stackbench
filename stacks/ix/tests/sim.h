@@ -88,3 +88,11 @@ void sim_dp_allocs(struct sim_allocs *a);
 long sim_socket_allocs(void);
 /* Fail the next @n payload-pbuf allocations (a FIN's header pbuf). */
 void sim_fail_payload_allocs(int n);
+
+/* RSS hashes tcp_api.c computed so far. */
+unsigned long sim_rss_hashes(void);
+/* The port this CPU's hint pool hands out next, or -1. */
+int sim_hint_next_port(void);
+/* How often @port is in this CPU's chunk of recycled hint ports; @room is
+ * how many more that chunk takes before it is queued for reuse. */
+int sim_hint_recycled(int port, int *room);

@@ -24,6 +24,8 @@ static int ret_errno(long ret) {
         return EINVAL;
     case RET_CONNREFUSED:
         return ECONNREFUSED;
+    case RET_ADDRNOTAVAIL:
+        return EADDRNOTAVAIL;
     default:
         /* A closed or invalid handle: the connection is gone. */
         return ECONNRESET;
