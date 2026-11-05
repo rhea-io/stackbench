@@ -343,7 +343,7 @@ void on_tcp_sent(hid_t handle, unsigned long cookie, size_t win_size) {
 
 
 // TODO(minhuw): we need distinguish between error and peer close.
-void on_tcp_dead(hid_t handle, unsigned long cookie, bool rst) {
+void on_tcp_dead(hid_t handle, unsigned long cookie, int cause) {
     int fd;
     struct socket* sock = NULL;
 
@@ -376,14 +376,21 @@ void on_tcp_dead(hid_t handle, unsigned long cookie, bool rst) {
         return;
     }
 
-    if (rst) {
-        /* A reset answering the SYN refuses the connection. */
-        ix_sock_fail(sock, sock->data.conn.status == SOC_CONNECTING ? ECONNREFUSED : ECONNRESET);
-    } else {
+    switch (cause) {
+    case TCP_DEAD_FIN:
         /* As on Linux, HUP only once both directions are closed. */
         sock->data.conn.flags |= CONN_RX_CLOSED;
         ix_epoll_set(sock, EPOLLIN | EPOLLRDHUP |
                      ((sock->data.conn.flags & CONN_TX_CLOSED) ? EPOLLHUP : 0));
+        break;
+    case TCP_DEAD_TIMEOUT:
+        /* The SYN, data or FIN went unacknowledged, or LAST_ACK expired. */
+        ix_sock_fail(sock, ETIMEDOUT);
+        break;
+    default:
+        /* A reset answering the SYN refuses the connection. */
+        ix_sock_fail(sock, sock->data.conn.status == SOC_CONNECTING ? ECONNREFUSED : ECONNRESET);
+        break;
     }
 
     ix_fd_srelease(sock);

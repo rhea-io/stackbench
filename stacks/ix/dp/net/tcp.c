@@ -1096,7 +1096,8 @@ tcp_slowtmr_start:
 				tcp_err_fn err_fn;
 				err_fn = pcb->errf;
 #endif
-				TCP_EVENT_ERR(err_fn, pcb->callback_arg, ERR_ABRT);
+				/* Every removal here is a timeout, unlike tcp_abort(). */
+				TCP_EVENT_ERR(err_fn, pcb->callback_arg, ERR_TIMEOUT);
 				pcb_remove_called_from_timer(cur_fg, pcb, pcb_reset);
 
 				cur_fg->tcp_active_pcb_changed = 0;
@@ -1206,7 +1207,7 @@ void tcp_unified_timer_handler(struct timer *t, struct eth_fg *cur_fg)
 		if (pcb_remove) {
       log_warn("(%d -> %d) retransmission reach maximum %d, rto: %d (original: %d), abort\n", pcb->local_port, pcb->remote_port, pcb->nrtx, pcb->rto, (pcb->sa >> 3) + pcb->sv);
       // notify the application that connection is aborted
-      TCP_EVENT_ERR(pcb->errf, pcb->callback_arg, ERR_ABRT);
+      TCP_EVENT_ERR(pcb->errf, pcb->callback_arg, ERR_TIMEOUT);
 			pcb_remove_called_from_timer(cur_fg, pcb, 0);
 			return;
 		}

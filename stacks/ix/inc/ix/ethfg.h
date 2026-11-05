@@ -80,7 +80,9 @@ struct eth_fg {
 	struct timer          tcpip_timer;
 	bool                  tcp_active_pcb_changed;
 	bool                  tcp_timer;
-	bool                  tcp_timer_ctr;
+	/* Counts timer passes like pcb->last_timer: a bool stays 1 and
+	 * tcp_slowtmr() would skip every active PCB after its first pass. */
+	uint8_t               tcp_timer_ctr;
 
 	uint32_t              iss;
 	uint32_t              tcp_ticks;

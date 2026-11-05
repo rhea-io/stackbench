@@ -355,6 +355,16 @@ enum {
 	USYS_NR,
 };
 
+/*
+ * Why a flow ended, the last argument of USYS_TCP_DEAD.
+ */
+
+enum {
+	TCP_DEAD_FIN = 0,	/* the remote host closed its sending direction */
+	TCP_DEAD_RST = 1,	/* reset, refused or aborted */
+	TCP_DEAD_TIMEOUT = 2,	/* a retransmission or connection timer ran out */
+};
+
 #ifdef __KERNEL__
 
 DECLARE_PERCPU(struct bsys_arr *, usys_arr);
@@ -467,15 +477,16 @@ usys_tcp_sent(hid_t handle, unsigned long cookie, size_t len)
  * usys_tcp_dead - indicates that the remote host has closed the connection
  * @handle: the TCP flow handle
  * @cookie: a user-level tag for the flow
+ * @cause: a TCP_DEAD_* value
  *
  * NOTE: the user must still close the connection on the local end
  * using ksys_tcp_close().
  */
 static inline void
-usys_tcp_dead(hid_t handle, unsigned long cookie, bool rst)
+usys_tcp_dead(hid_t handle, unsigned long cookie, int cause)
 {
 	struct bsys_desc *d = usys_next();
-	BSYS_DESC_3ARG(d, USYS_TCP_DEAD, handle, cookie, rst);
+	BSYS_DESC_3ARG(d, USYS_TCP_DEAD, handle, cookie, cause);
 }
 
 /**

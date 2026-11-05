@@ -263,12 +263,9 @@ static DEFINE_PERCPU(struct timer, print_conn_timer);
 // Track total connections made per CPU for debugging
 static DEFINE_PERCPU(int, total_connections_made);
 
-/* A peer FIN or reset that arrives before the application accepts. */
-enum {
-	TCPAPI_DEAD_NONE = 0,
-	TCPAPI_DEAD_FIN,
-	TCPAPI_DEAD_RST,
-};
+/* pending_dead holds the TCP_DEAD_* cause of a flow end that arrives
+ * before the application accepts, or this. */
+#define TCPAPI_DEAD_NONE	(-1)
 
 /*
  * FIXME: LWIP and IX have different lifetime rules so we have to maintain
@@ -288,12 +285,12 @@ struct tcpapi_pcb {
 	struct pbuf *recvd_tail;
 	int queue;
 	bool accepted;
-	u8_t pending_dead;
+	s8_t pending_dead;
 	int index;
 	u8_t allocated;
 };
 
-static void mark_dead(struct tcpapi_pcb *api, unsigned long cookie, bool rst);
+static void mark_dead(struct tcpapi_pcb *api, unsigned long cookie, int cause);
 
 struct rte_mempool* pcb_mempool;
 struct tcpapi_pcb** id_to_pcb;
@@ -411,10 +408,10 @@ long bsys_tcp_accept(hid_t handle, unsigned long cookie)
 
 	/* Report the end of the flow after its data, now that it has a cookie. */
 	if (api->pending_dead != TCPAPI_DEAD_NONE) {
-		bool rst = api->pending_dead == TCPAPI_DEAD_RST;
+		int cause = api->pending_dead;
 
 		api->pending_dead = TCPAPI_DEAD_NONE;
-		mark_dead(api, api->cookie, rst);
+		mark_dead(api, api->cookie, cause);
 	}
 
 	return RET_OK;
@@ -729,22 +726,22 @@ static void print_conn(int change)
 
 #endif
 
-static void mark_dead(struct tcpapi_pcb *api, unsigned long cookie, bool rst)
+static void mark_dead(struct tcpapi_pcb *api, unsigned long cookie, int cause)
 {
 #if CONFIG_PRINT_CONNECTION_COUNT
 	print_conn(-1);
 #endif
 
 	if (!api) {
-		usys_tcp_dead(0, cookie, rst);
+		usys_tcp_dead(0, cookie, cause);
 		return;
 	}
 
-	if (rst) {
+	if (cause != TCP_DEAD_FIN) {
 		api->alive = false;
 	}
 
-	usys_tcp_dead(api->handle, api->cookie, rst);
+	usys_tcp_dead(api->handle, api->cookie, cause);
 }
 
 static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
@@ -767,11 +764,11 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
 		/* Before accept the cookie is not this flow's descriptor;
 		 * bsys_tcp_accept reports the FIN. */
 		if (!api->accepted) {
-			api->pending_dead = TCPAPI_DEAD_FIN;
+			api->pending_dead = TCP_DEAD_FIN;
 			return ERR_OK;
 		}
 
-		mark_dead(api, api->cookie, 0);
+		mark_dead(api, api->cookie, TCP_DEAD_FIN);
 
 		/* After a write half-close, lwIP's timers free a TIME_WAIT PCB
 		 * without a callback. */
@@ -827,7 +824,10 @@ static void on_err(void *arg, err_t err)
 	api = (struct tcpapi_pcb *) arg;
 	cookie = api->cookie;
 
-	if (err == ERR_ABRT || err == ERR_RST) {
+	if (err == ERR_ABRT || err == ERR_RST || err == ERR_TIMEOUT) {
+		/* lwIP's timers report ERR_TIMEOUT, tcp_abort() ERR_ABRT. */
+		int cause = err == ERR_TIMEOUT ? TCP_DEAD_TIMEOUT : TCP_DEAD_RST;
+
 		log_debug("flow (cookie: %d) receive %d error, dead\n", cookie, err);
 
 		// XXX: hack it!
@@ -837,21 +837,21 @@ static void on_err(void *arg, err_t err)
 
 		api->pcb = NULL;
 		if (!api->accepted) {
-			/* bsys_tcp_accept reports the reset. */
+			/* bsys_tcp_accept reports the reset or timeout. */
 			api->alive = false;
-			api->pending_dead = TCPAPI_DEAD_RST;
+			api->pending_dead = cause;
 			return;
 		}
-		mark_dead(api, cookie, 1);
+		mark_dead(api, cookie, cause);
 	} else if (err == ERR_CLSD) {
 		/* Unlike receive-FIN, this event precedes native PCB deallocation. */
 		api->pcb = NULL;
 		api->alive = false;
 		if (!api->accepted) {
-			api->pending_dead = TCPAPI_DEAD_FIN;
+			api->pending_dead = TCP_DEAD_FIN;
 			return;
 		}
-		mark_dead(api, cookie, 0);
+		mark_dead(api, cookie, TCP_DEAD_FIN);
 	}
 }
 

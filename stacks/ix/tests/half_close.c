@@ -779,6 +779,168 @@ static void case_errors(void)
     pass();
 }
 
+/* Takes RTT samples until lwIP's estimate settles, as earlier traffic
+ * would: from the initial 1 s variance, the doubling RTO takes far longer
+ * to reach TCP_MAXRTX than this test runs. */
+static void settle_rtt(int fd)
+{
+    struct socket *s = sock_of(fd);
+    int i;
+
+    for (i = 0; i < 32; i++) {
+        CHECK(ix_send(fd, buf, 100, 0) == 100);
+        WAIT(s->data.conn.send_buf_len == 0);
+    }
+}
+
+/* Case 13: as on Linux, a connection that lwIP's timers end reports
+ * ETIMEDOUT: the peer loses every segment until TCP_SYNMAXRTX (a SYN) or
+ * TCP_MAXRTX (data or a FIN) retransmissions, or past tcp_slowtmr's
+ * 2*TCP_MSL limit in LAST_ACK. */
+static void case_timeouts(void)
+{
+    static unsigned char data[3000], req[300];
+    struct sockaddr_in dst = { .sin_family = AF_INET, .sin_port = htons(9131) };
+    struct sim_peer p, q, r, t, u;
+    uint32_t fin_tick;
+    unsigned sent;
+    int fd;
+
+    begin("case 13a (every SYN lost until TCP_SYNMAXRTX: SO_ERROR is ETIMEDOUT once)");
+    fd = connect_to(&p, 9131, SIM_PEER_ACCEPT);
+    p.blackhole = 1;
+    sim_set_step_us(10 * 1000);
+    WAIT(p.dropped == 1 + sim_tcp_synmaxrtx);
+    CHECK(is_state(&p, "SYN_SENT") && ready(epfd, fd) == 0);
+    WAIT(ready(epfd, fd) & EPOLLERR);
+    sim_set_step_us(1000);
+    CHECK(p.dropped == 1 + sim_tcp_synmaxrtx && is_state(&p, "NONE"));
+    CHECK(ready(epfd, fd) == (ALL_EV | EPOLLERR));
+    CHECK(so_error(fd) == ETIMEDOUT);
+    CHECK(so_error(fd) == 0);
+    dst.sin_addr.s_addr = htonl(SIM_PEER_IP);
+    CHECK(ix_connect(fd, (struct sockaddr *) &dst, sizeof(dst)) == -1 && errno == ECONNABORTED);
+    expect_eof(fd);
+    CHECK(ix_send(fd, data, 1, 0) == -1 && errno == EPIPE);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&p);
+    check_released();
+    pass();
+
+    begin("case 13b (data lost until TCP_MAXRTX: buffered data, ETIMEDOUT once, then 0)");
+    fd = accept_conn(&q, 40132);
+    settle_rtt(fd);
+    fill(req, sizeof(req), 132);
+    sim_peer_send(&q, req, sizeof(req));
+    WAIT(q.tx_off == q.tx_len && q.snd_una == q.snd_nxt);
+    q.blackhole = 1;
+    fill(data, sizeof(data), 133);
+    CHECK(ix_send(fd, data, sizeof(data), 0) == sizeof(data));
+    run(20);
+    sent = q.dropped;
+    CHECK(sent > 0);
+    sim_set_step_us(50 * 1000);
+    WAIT(q.dropped == sent + sim_tcp_maxrtx);
+    CHECK(is_state(&q, "ESTABLISHED") && !(ready(epfd, fd) & EPOLLERR));
+    WAIT(ready(epfd, fd) & EPOLLERR);
+    sim_set_step_us(1000);
+    CHECK(q.dropped == sent + sim_tcp_maxrtx && is_state(&q, "NONE"));
+    CHECK(ready(epfd, fd) == (ALL_EV | EPOLLERR));
+    recv_exact(fd, req, sizeof(req), sizeof(req));
+    CHECK(ix_recv(fd, buf, 1, 0) == -1 && errno == ETIMEDOUT);
+    expect_eof(fd);
+    CHECK(so_error(fd) == 0);
+    CHECK(ix_send(fd, data, 1, 0) == -1 && errno == EPIPE);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&q);
+    check_released();
+    pass();
+
+    begin("case 13c (FIN lost until TCP_MAXRTX in FIN_WAIT_1: send is ETIMEDOUT once, then EPIPE)");
+    fd = connect_to(&r, 9133, SIM_PEER_ACCEPT);
+    WAIT(r.established && (ready(epfd, fd) & EPOLLOUT));
+    settle_rtt(fd);
+    r.blackhole = 1;
+    CHECK(ix_shutdown(fd, SHUT_WR) == 0);
+    run(20);
+    CHECK(r.dropped == 1 && is_state(&r, "FIN_WAIT_1"));
+    sim_set_step_us(50 * 1000);
+    WAIT(r.dropped == 1 + sim_tcp_maxrtx);
+    CHECK(is_state(&r, "FIN_WAIT_1") && ready(epfd, fd) == EPOLLOUT);
+    WAIT(ready(epfd, fd) & EPOLLERR);
+    sim_set_step_us(1000);
+    CHECK(r.dropped == 1 + sim_tcp_maxrtx && is_state(&r, "NONE"));
+    CHECK(ready(epfd, fd) == (ALL_EV | EPOLLERR));
+    CHECK(ix_send(fd, data, 1, 0) == -1 && errno == ETIMEDOUT);
+    CHECK(ix_send(fd, data, 1, 0) == -1 && errno == EPIPE);
+    CHECK(so_error(fd) == 0);
+    expect_eof(fd);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&r);
+    check_released();
+    pass();
+
+    begin("case 13d (FIN lost until TCP_MAXRTX in LAST_ACK: SO_ERROR is ETIMEDOUT once)");
+    fd = accept_conn(&t, 40134);
+    settle_rtt(fd);
+    sim_peer_fin(&t);
+    WAIT(ready(epfd, fd) & EPOLLRDHUP);
+    expect_eof(fd);
+    t.blackhole = 1;
+    CHECK(ix_shutdown(fd, SHUT_WR) == 0);
+    run(20);
+    CHECK(t.dropped == 1 && is_state(&t, "LAST_ACK"));
+    CHECK(ready(epfd, fd) == ALL_EV);
+    sim_set_step_us(50 * 1000);
+    WAIT(t.dropped == 1 + sim_tcp_maxrtx);
+    CHECK(is_state(&t, "LAST_ACK") && ready(epfd, fd) == ALL_EV);
+    WAIT(ready(epfd, fd) & EPOLLERR);
+    sim_set_step_us(1000);
+    CHECK(t.dropped == 1 + sim_tcp_maxrtx && is_state(&t, "NONE"));
+    CHECK(ready(epfd, fd) == (ALL_EV | EPOLLERR));
+    CHECK(so_error(fd) == ETIMEDOUT);
+    CHECK(so_error(fd) == 0);
+    expect_eof(fd);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&t);
+    check_released();
+    pass();
+
+    /* Without settle_rtt(), the RTO doubles from the initial 1 s variance
+     * and is far from TCP_MAXRTX when the LAST_ACK limit, counted in
+     * tcp_slowtmr ticks from the peer's FIN (its last segment), expires. */
+    begin("case 13e (FIN lost past the 2*TCP_MSL LAST_ACK limit: tcp_slowtmr's removal is ETIMEDOUT once)");
+    fd = accept_conn(&u, 40135);
+    sim_peer_fin(&u);
+    WAIT(ready(epfd, fd) & EPOLLRDHUP);
+    fin_tick = sim_tcp_ticks();
+    expect_eof(fd);
+    u.blackhole = 1;
+    CHECK(ix_shutdown(fd, SHUT_WR) == 0);
+    run(20);
+    CHECK(u.dropped == 1 && is_state(&u, "LAST_ACK"));
+    CHECK(ready(epfd, fd) == ALL_EV);
+    sim_set_step_us(50 * 1000);
+    WAIT(sim_tcp_ticks() - fin_tick == sim_tcp_last_ack_ticks - 1);
+    CHECK(is_state(&u, "LAST_ACK") && ready(epfd, fd) == ALL_EV);
+    CHECK(u.dropped > 1 && u.dropped < 1 + sim_tcp_maxrtx);
+    WAIT(ready(epfd, fd) & EPOLLERR);
+    sim_set_step_us(1000);
+    /* Removed at the limit with retransmissions left: by tcp_slowtmr, not
+     * by the retransmission timer. */
+    CHECK(sim_tcp_ticks() - fin_tick >= sim_tcp_last_ack_ticks);
+    CHECK(sim_tcp_ticks() - fin_tick <= sim_tcp_last_ack_ticks + 1);
+    CHECK(u.dropped < 1 + sim_tcp_maxrtx && is_state(&u, "NONE"));
+    CHECK(ready(epfd, fd) == (ALL_EV | EPOLLERR));
+    CHECK(so_error(fd) == ETIMEDOUT);
+    CHECK(so_error(fd) == 0);
+    expect_eof(fd);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&u);
+    check_released();
+    pass();
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -793,6 +955,7 @@ static const struct {
     { "8", case_fin_allocation_failure },
     { "9", case_close_after_shut_wr },
     { "10", case_errors },
+    { "13", case_timeouts },
 };
 
 /* Without arguments every case runs; otherwise only the numbered ones. */

@@ -21,7 +21,7 @@ void on_tcp_connected(hid_t handle, unsigned long cookie, long ret, struct ip_tu
 void on_tcp_knock(hid_t listener_handle, hid_t handle, struct ip_tuple *id);
 void on_tcp_recv(hid_t handle, unsigned long cookie, void* addr, size_t len);
 void on_tcp_sent(hid_t handle, unsigned long cookie, size_t win_size);
-void on_tcp_dead(hid_t handle, unsigned long cookie, bool rst);
+void on_tcp_dead(hid_t handle, unsigned long cookie, int cause);
 void on_timer_event(unsigned long cookie);
 
 #endif

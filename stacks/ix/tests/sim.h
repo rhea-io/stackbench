@@ -37,6 +37,7 @@ struct sim_peer {
     uint16_t wnd;        /* window the peer advertises */
     int auto_ack;        /* ACK every IX segment with data or FIN */
     int drop_fin;        /* lose this many of IX's FIN segments */
+    int blackhole;       /* lose every IX segment */
 
     unsigned char *tx; /* queued data, sent as IX's window allows */
     size_t tx_len, tx_off;
@@ -50,8 +51,14 @@ struct sim_peer {
     /* Counted where IX emits them. */
     unsigned data_segs, fin_segs, fin_data_segs, fin_early_segs;
     unsigned fins_dropped, beyond_window;
+    unsigned dropped; /* SYN, FIN or data segments the blackhole lost */
     unsigned wnd_updates; /* pure ACKs from IX that opened its window */
 };
+
+/* lwIP's retransmission limits (opt.h). */
+extern const int sim_tcp_maxrtx, sim_tcp_synmaxrtx;
+/* lwIP's LAST_ACK limit, 2*TCP_MSL, in tcp_slowtmr() ticks (tcp_impl.h). */
+extern const uint32_t sim_tcp_last_ack_ticks;
 
 void sim_dp_init(void);
 void sim_socket_init(void);
@@ -70,6 +77,8 @@ void sim_peer_ack(struct sim_peer *p);
 /* lwIP state of the peer's connection, "NONE" once IX freed its PCB. */
 const char *sim_pcb_state(const struct sim_peer *p);
 int sim_pcbs(void);
+/* tcp_slowtmr() passes so far (the flow group's tcp_ticks). */
+uint32_t sim_tcp_ticks(void);
 
 struct sim_allocs {
     long tcp_pcb, tcp_pcb_listen, tcp_seg, pbuf, pbuf_payload, api, id;

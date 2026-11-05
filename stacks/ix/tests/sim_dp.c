@@ -58,6 +58,10 @@ struct rte_mempool *dpdk_pool;
 __thread bool log_is_early_boot;
 int max_loglevel = LOG_WARN;
 
+const int sim_tcp_maxrtx = TCP_MAXRTX;
+const int sim_tcp_synmaxrtx = TCP_SYNMAXRTX;
+const uint32_t sim_tcp_last_ack_ticks = 2 * TCP_MSL / TCP_SLOW_INTERVAL;
+
 /* Linked without the IX linker script, .percpu is an unallocated section
  * at address 0 as in production: variables are offsets into this block. */
 static unsigned char percpu_space[1 << 20] __attribute__((aligned(4096)));
@@ -363,6 +367,15 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 	data = f->seg + TCPH_HDRLEN(&hdr) * 4;
 	plen = f->len - TCPH_HDRLEN(&hdr) * 4;
 
+	if (p->blackhole) {
+		/* A lost SYN still names IX's port, for sim_pcb_state(). */
+		if ((flags & TCP_SYN) && !p->ix_port)
+			p->ix_port = ntohs(hdr.src);
+		if (plen || (flags & (TCP_SYN | TCP_FIN)))
+			p->dropped++;
+		return;
+	}
+
 	if ((flags & TCP_FIN) && p->drop_fin > 0) {
 		p->drop_fin--;
 		p->fins_dropped++;
@@ -545,6 +558,11 @@ const char *sim_pcb_state(const struct sim_peer *p)
 	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
 
 	return pcb ? tcp_debug_state_str(pcb->state) : "NONE";
+}
+
+uint32_t sim_tcp_ticks(void)
+{
+	return sim_fg.tcp_ticks;
 }
 
 int sim_pcbs(void)
