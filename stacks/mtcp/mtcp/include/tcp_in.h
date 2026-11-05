@@ -5,6 +5,7 @@
 #include <linux/tcp.h>
 #include <linux/udp.h>
 #include <netinet/ip.h>
+#include <errno.h>
 
 #include "mtcp.h"
 #include "fhash.h"
@@ -116,8 +117,50 @@ enum tcp_close_reason
 	TCP_RESET			= 5,
 	TCP_NO_MEM			= 6,
 	TCP_NOT_ACCEPTED	= 7,
-	TCP_TIMEDOUT		= 8
+	TCP_TIMEDOUT		= 8,
+	TCP_CONN_REFUSED	= 9
 };
+
+/* Error a terminated connection reports; 0 after an orderly close. */
+static inline int
+TCPCloseError(uint8_t close_reason)
+{
+	switch (close_reason) {
+	case TCP_RESET:
+		return ECONNRESET;
+	case TCP_CONN_REFUSED:
+		return ECONNREFUSED;
+	case TCP_CONN_FAIL:
+	case TCP_CONN_LOST:
+	case TCP_TIMEDOUT:
+		return ETIMEDOUT;
+	case TCP_NO_MEM:
+	case TCP_NOT_ACCEPTED:
+		return ECONNABORTED;
+	default:
+		return 0;
+	}
+}
+
+/* Linux-compatible end-of-connection readiness: end of input once the peer's
+ * FIN arrived, HUP once both directions are closed, ERR after a failure. */
+static inline uint32_t
+TCPTerminalEvents(uint8_t state, uint8_t close_reason)
+{
+	switch (state) {
+	case TCP_ST_CLOSE_WAIT:
+		return MTCP_EPOLLIN | MTCP_EPOLLRDHUP;
+	case TCP_ST_CLOSING:
+	case TCP_ST_LAST_ACK:
+	case TCP_ST_TIME_WAIT:
+		return MTCP_EPOLLIN | MTCP_EPOLLRDHUP | MTCP_EPOLLHUP;
+	case TCP_ST_CLOSED:
+		return MTCP_EPOLLIN | MTCP_EPOLLRDHUP | MTCP_EPOLLHUP |
+				(TCPCloseError(close_reason) ? MTCP_EPOLLERR : 0);
+	default:
+		return 0;
+	}
+}
 
 void
 ParseTCPOptions(tcp_stream *cur_stream,

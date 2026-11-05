@@ -218,42 +218,21 @@ ProcessRST(mtcp_manager_t mtcp, tcp_stream *cur_stream, uint32_t ack_seq)
 
 	if (cur_stream->state == TCP_ST_SYN_RCVD) {
 		if (ack_seq == cur_stream->snd_nxt) {
-			cur_stream->state = TCP_ST_CLOSED;
 			cur_stream->close_reason = TCP_RESET;
+			cur_stream->state = TCP_ST_CLOSED;
 			DestroyTCPStream(mtcp, cur_stream);
 		}
 		return TRUE;
 	}
 
-	/* if the application is already closed the connection,
-	   just destroy the it */
-	if (cur_stream->state == TCP_ST_FIN_WAIT_1 ||
-			cur_stream->state == TCP_ST_FIN_WAIT_2 ||
-			cur_stream->state == TCP_ST_LAST_ACK ||
-			cur_stream->state == TCP_ST_CLOSING ||
-			cur_stream->state == TCP_ST_TIME_WAIT) {
-		cur_stream->state = TCP_ST_CLOSED;
-		cur_stream->close_reason = TCP_ACTIVE_CLOSE;
-		DestroyTCPStream(mtcp, cur_stream);
-		return TRUE;
-	}
-
-	if (cur_stream->state >= TCP_ST_ESTABLISHED &&
-			cur_stream->state <= TCP_ST_CLOSE_WAIT) {
-		/* ESTABLISHED, FIN_WAIT_1, FIN_WAIT_2, CLOSE_WAIT */
-		/* TODO: flush all the segment queues */
-		//NotifyConnectionReset(mtcp, cur_stream);
-	}
-
-	if (!(cur_stream->sndvar->on_closeq || cur_stream->sndvar->on_closeq_int ||
-				cur_stream->sndvar->on_resetq || cur_stream->sndvar->on_resetq_int)) {
-		// cur_stream->state = TCP_ST_CLOSED;
-		// DestroyTCPStream(mtcp, cur_stream);
-		cur_stream->state = TCP_ST_CLOSED;
-		cur_stream->close_reason = TCP_RESET;
-		RaiseCloseEvent(mtcp, cur_stream);
-		DestroyUnacceptedTCPStream(mtcp, cur_stream);
-	}
+	/* TODO: flush all the segment queues */
+	/* After both FINs the connection already ended cleanly. A stream the
+	 * application still holds stays readable and reports the reset until
+	 * the application's close (see DestroyTCPStream). */
+	cur_stream->close_reason = cur_stream->state == TCP_ST_TIME_WAIT ?
+			TCP_ACTIVE_CLOSE : TCP_RESET;
+	cur_stream->state = TCP_ST_CLOSED;
+	DestroyTCPStream(mtcp, cur_stream);
 
 	return TRUE;
 }
@@ -323,6 +302,7 @@ ProcessACK(mtcp_manager_t mtcp, tcp_stream *cur_stream, uint32_t cur_ts,
 	uint32_t rmlen;
 	uint32_t snd_wnd_prev;
 	uint32_t right_wnd_edge;
+	uint32_t dup_limit;
 	uint8_t dup;
 	int ret;
 
@@ -331,6 +311,7 @@ ProcessACK(mtcp_manager_t mtcp, tcp_stream *cur_stream, uint32_t cur_ts,
 		cwindow = cwindow << sndvar->wscale_peer;
 	}
 	right_wnd_edge = sndvar->peer_wnd + cur_stream->rcvvar->snd_wl2;
+	dup_limit = cur_stream->snd_nxt;
 
 	/* If ack overs the sending buffer, return */
 	if (cur_stream->state == TCP_ST_FIN_WAIT_1 ||
@@ -338,8 +319,12 @@ ProcessACK(mtcp_manager_t mtcp, tcp_stream *cur_stream, uint32_t cur_ts,
 			cur_stream->state == TCP_ST_CLOSING ||
 			cur_stream->state == TCP_ST_CLOSE_WAIT ||
 			cur_stream->state == TCP_ST_LAST_ACK) {
-		if (sndvar->is_fin_sent && ack_seq == sndvar->fss + 1) {
-			ack_seq--;
+		if (sndvar->is_fin_sent) {
+			if (ack_seq == sndvar->fss + 1)
+				ack_seq--;
+			/* Only data counts toward duplicate ACKs, not our sent FIN. */
+			if (TCP_SEQ_GT(dup_limit, sndvar->fss))
+				dup_limit = sndvar->fss;
 		}
 	}
 
@@ -387,7 +372,7 @@ ProcessACK(mtcp_manager_t mtcp, tcp_stream *cur_stream, uint32_t cur_ts,
 	 */
 
 	dup = FALSE;
-	if (TCP_SEQ_LT(ack_seq, cur_stream->snd_nxt)) {
+	if (TCP_SEQ_LT(ack_seq, dup_limit)) {
 		if (ack_seq == cur_stream->rcvvar->last_ack_seq && payloadlen == 0) {
 			if (cur_stream->rcvvar->snd_wl2 + sndvar->peer_wnd == right_wnd_edge) {
 				if (cur_stream->rcvvar->dup_acks + 1 > cur_stream->rcvvar->dup_acks) {
@@ -469,6 +454,11 @@ ProcessACK(mtcp_manager_t mtcp, tcp_stream *cur_stream, uint32_t cur_ts,
 		}
 
 		AddtoSendList(mtcp, cur_stream);
+		/* As after a timeout, FIN follows the retransmitted data. */
+		if (cur_stream->state == TCP_ST_FIN_WAIT_1 ||
+				cur_stream->state == TCP_ST_CLOSING ||
+				cur_stream->state == TCP_ST_LAST_ACK)
+			cur_stream->control_list_waiting = TRUE;
 
 	} else if (cur_stream->rcvvar->dup_acks > 3) {
 		/* Inflate congestion window until before overflow */
@@ -801,13 +791,10 @@ Handle_TCP_ST_SYN_SENT (mtcp_manager_t mtcp, uint32_t cur_ts,
 
 	if (tcph->rst) {
 		if (tcph->ack) {
-			cur_stream->state = TCP_ST_CLOSE_WAIT;
-			cur_stream->close_reason = TCP_RESET;
-			if (cur_stream->socket) {
-				RaiseErrorEvent(mtcp, cur_stream);
-			} else {
-				DestroyTCPStream(mtcp, cur_stream);
-			}
+			/* Refused: the application sees the error until its close. */
+			cur_stream->close_reason = TCP_CONN_REFUSED;
+			cur_stream->state = TCP_ST_CLOSED;
+			DestroyTCPStream(mtcp, cur_stream);
 		}
 		return;
 	}
@@ -1018,6 +1005,20 @@ Handle_TCP_ST_CLOSE_WAIT (mtcp_manager_t mtcp, uint32_t cur_ts,
 	}
 }
 /*----------------------------------------------------------------------------*/
+/* Our FIN is outstanding and an ACK of all data advertises a zero window: the
+ * peer is alive but may drop a FIN it has no room for. Like Linux, which
+ * resets its probe count on every ACK, such retransmissions do not count
+ * toward the connection-lost limit; they keep their maximum backoff. */
+static inline void
+KeepFINAlive(tcp_stream *cur_stream, uint32_t ack_seq, uint16_t window)
+{
+	struct tcp_send_vars *sndvar = cur_stream->sndvar;
+
+	if (sndvar->is_fin_sent && ack_seq == sndvar->fss && window == 0 &&
+			sndvar->nrtx > TCP_MAX_BACKOFF)
+		sndvar->nrtx = TCP_MAX_BACKOFF;
+}
+/*----------------------------------------------------------------------------*/
 static inline void
 Handle_TCP_ST_LAST_ACK (mtcp_manager_t mtcp, uint32_t cur_ts, const struct iphdr *iph,
 		int ip_len, tcp_stream* cur_stream, struct tcphdr* tcph,
@@ -1037,6 +1038,7 @@ Handle_TCP_ST_LAST_ACK (mtcp_manager_t mtcp, uint32_t cur_ts, const struct iphdr
 					tcph, seq, ack_seq, window, payloadlen);
 		}
 
+		KeepFINAlive(cur_stream, ack_seq, window);
 		if (!cur_stream->sndvar->is_fin_sent) {
 			/* the case that FIN is not sent yet */
 			/* this is not ack for FIN, ignore */
@@ -1056,10 +1058,11 @@ Handle_TCP_ST_LAST_ACK (mtcp_manager_t mtcp, uint32_t cur_ts, const struct iphdr
 		if (ack_seq == cur_stream->sndvar->fss + 1) {
 			cur_stream->sndvar->snd_una++;
 			UpdateRetransmissionTimer(mtcp, cur_stream, cur_ts);
-			cur_stream->state = TCP_ST_CLOSED;
 			cur_stream->close_reason = TCP_PASSIVE_CLOSE;
+			cur_stream->state = TCP_ST_CLOSED;
 			TRACE_STATE("Stream %d: TCP_ST_CLOSED\n",
 					cur_stream->id);
+			/* A held stream stays until the application's close. */
 			DestroyTCPStream(mtcp, cur_stream);
 		} else {
 			TRACE_DBG("Stream %d (TCP_ST_LAST_ACK): Not ACK of FIN. "
@@ -1096,6 +1099,7 @@ Handle_TCP_ST_FIN_WAIT_1 (mtcp_manager_t mtcp, uint32_t cur_ts,
 					tcph, seq, ack_seq, window, payloadlen);
 		}
 
+		KeepFINAlive(cur_stream, ack_seq, window);
 		if (cur_stream->sndvar->is_fin_sent &&
 				ack_seq == cur_stream->sndvar->fss + 1) {
 			cur_stream->sndvar->snd_una = ack_seq;
@@ -1219,6 +1223,7 @@ Handle_TCP_ST_CLOSING (mtcp_manager_t mtcp, uint32_t cur_ts,
 					tcph, seq, ack_seq, window, payloadlen);
 		}
 
+		KeepFINAlive(cur_stream, ack_seq, window);
 		if (!cur_stream->sndvar->is_fin_sent) {
 			TRACE_DBG("Stream %d (TCP_ST_CLOSING): "
 					"No FIN sent yet.\n", cur_stream->id);

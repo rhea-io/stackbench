@@ -109,12 +109,12 @@ int __wrap_AddEpollStreamEvent(mtcp_manager_t m, socket_map_t socket,
 }
 
 void __real_AddEpollStreamCloseEvent(mtcp_manager_t, socket_map_t,
-		uintptr_t, uint64_t, int);
+		uintptr_t, uint64_t, uint32_t);
 void __wrap_AddEpollStreamCloseEvent(mtcp_manager_t m, socket_map_t socket,
-		uintptr_t stream_identity, uint64_t generation, int peer_finished)
+		uintptr_t stream_identity, uint64_t generation, uint32_t events)
 {
 	pause_producer(0);
-	__real_AddEpollStreamCloseEvent(m, socket, stream_identity, generation, peer_finished);
+	__real_AddEpollStreamCloseEvent(m, socket, stream_identity, generation, events);
 }
 
 static void arm_gate(uint32_t event)
@@ -550,6 +550,8 @@ static void test_visible_bookkeeping(int epid)
 int main(void)
 {
 	const uint32_t both = MTCP_EPOLLIN | MTCP_EPOLLRDHUP;
+	/* After our FIN too (CLOSING, TIME_WAIT), both directions are closed. */
+	const uint32_t ended = both | MTCP_EPOLLHUP;
 	const uint32_t et = MTCP_EPOLLET;
 	struct mtcp_epoll *ep;
 	struct mtcp_epoll_event ev, batch[4];
@@ -597,7 +599,7 @@ int main(void)
 	streams[2].state = TCP_ST_FIN_WAIT_2;
 	fin(2, 0);
 	assert(ep->mtcp_queue->num_events == 2 && ep->overflow_queue->num_events == 0);
-	assert(sockets[1].events == both && sockets[2].events == both);
+	assert(sockets[1].events == both && sockets[2].events == ended);
 	RaiseCloseEvent(&manager, &streams[1]);
 	assert(ep->mtcp_queue->num_events == 2);
 
@@ -616,7 +618,8 @@ int main(void)
 		id = (int)ev.data.u64 - 100;
 		assert(id >= 1 && id <= 6 && id != 5 && !(seen & (1U << id)));
 		seen |= 1U << id;
-		expected = id == 3 ? MTCP_EPOLLIN : id == 4 ? MTCP_EPOLLRDHUP : both;
+		expected = id == 3 ? MTCP_EPOLLIN : id == 4 ? MTCP_EPOLLRDHUP :
+				id == 2 ? ended : both;
 		assert(ev.events == expected);
 	}
 	assert(seen == ((1U << 1) | (1U << 2) | (1U << 3) | (1U << 4) | (1U << 6)));
@@ -629,18 +632,19 @@ int main(void)
 	RaiseReadEvent(&manager, &streams[1]);
 	FlushEpollEvents(&manager, 3);
 	fin(1, 0);
-	expect_one(epid, 101, both);
+	expect_one(epid, 101, ended);
 	expect_empty(epid);
 
-	/* MOD/DEL must filter stale bits and use the current registration data. */
+	/* MOD/DEL must filter stale bits and use the current registration data.
+	 * HUP is always registered, as in Linux. */
 	modify_stream(epid, 1, et | both, 201);
 	modify_stream(epid, 1, et | MTCP_EPOLLIN, 301);
-	expect_one(epid, 301, MTCP_EPOLLIN);
+	expect_one(epid, 301, MTCP_EPOLLIN | MTCP_EPOLLHUP);
 	expect_empty(epid);
 	modify_stream(epid, 2, et | both, 202);
 	assert(mtcp_epoll_ctl(&app, epid, MTCP_EPOLL_CTL_DEL, 2, NULL) == 0);
 	register_stream(epid, 2, et | MTCP_EPOLLRDHUP, 302);
-	expect_one(epid, 302, MTCP_EPOLLRDHUP);
+	expect_one(epid, 302, MTCP_EPOLLRDHUP | MTCP_EPOLLHUP);
 	expect_empty(epid);
 
 	/* Level-triggered EOF rearms once per wait, not twice in the same wait. */

@@ -79,6 +79,8 @@ void stub_remove5(void*m,void*s) __asm__("RemoveFromTimewaitList");
 void stub_remove5(void*m,void*s){(void)m;(void)s;}
 void stub_remove6(void*m,void*s) __asm__("RemoveFromTimeoutList");
 void stub_remove6(void*m,void*s){(void)m;(void)s;}
+void stub_timewait(void*m,void*s,unsigned t) __asm__("AddtoTimewaitList");
+void stub_timewait(void*m,void*s,unsigned t){(void)m;(void)s;(void)t;abort();}
 void stub_hash(void*h,void*s) __asm__("StreamHTRemove");
 void stub_hash(void*h,void*s){(void)h;(void)s;}
 void stub_mp(void*p,void*s) __asm__("MPFreeChunk");
@@ -119,6 +121,7 @@ void stub_send(void*m,void*p){
 #include "copy.inc"
 #include "write.inc"
 #include "close.inc"
+#include "closeq.inc"
 #include "appcalls.inc"
 #include "rst.inc"
 #include "destroy.inc"

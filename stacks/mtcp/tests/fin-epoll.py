@@ -52,6 +52,7 @@ def main():
             tcp_in, "static inline int\nProcessTCPPayload("))
         (directory / "fin-handler.inc").write_text("\n".join(
             section(tcp_in, signature) for signature in (
+                "static inline void\nKeepFINAlive(",
                 "static inline void\nHandle_TCP_ST_ESTABLISHED (",
                 "static inline void\nHandle_TCP_ST_FIN_WAIT_1 (",
                 "static inline void\nHandle_TCP_ST_FIN_WAIT_2 (")))

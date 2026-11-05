@@ -75,6 +75,9 @@ AttachStreamSocket(mtcp_manager_t mtcp, socket_map_t socket, tcp_stream *stream)
 	}
 	socket->stream = stream;
 	stream->socket_generation = socket->generation;
+	/* From here until its close or abort is consumed, only the application
+	 * may end the stream's lifetime. */
+	__atomic_store_n(&stream->app_owned, TRUE, __ATOMIC_RELEASE);
 	__atomic_store_n(&stream->socket, socket, __ATOMIC_RELEASE);
 	if (epoll_locked)
 		pthread_mutex_unlock(&mtcp->epoll_lock);

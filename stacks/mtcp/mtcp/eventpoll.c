@@ -263,14 +263,15 @@ RaisePendingStreamEvents(mtcp_manager_t mtcp,
 {
 	tcp_stream *stream = socket->stream;
 	uint8_t state;
-	int peer_finished;
+	uint32_t terminal;
 
 	if (!stream)
 		return -1;
 	state = atomic_load_explicit(&stream->state, memory_order_acquire);
-	if (state < TCP_ST_ESTABLISHED)
+	/* A held stream that ended stays ready until the application closes it. */
+	if (state < TCP_ST_ESTABLISHED && state != TCP_ST_CLOSED)
 		return -1;
-	peer_finished = TCPPeerFinished(state);
+	terminal = TCPTerminalEvents(state, stream->close_reason);
 
 	TRACE_EPOLL("Stream %d at state %s\n",
 			stream->id, TCPStateToString(stream));
@@ -286,7 +287,7 @@ RaisePendingStreamEvents(mtcp_manager_t mtcp,
 					lttng_ust_do_tracepoint(mTCP, raise_epollin, stream->id, socket->id);
 				}
 			#endif
-		} else if (peer_finished) {
+		} else if (terminal & MTCP_EPOLLIN) {
 			TRACE_EPOLL("Socket %d: Waiting for close\n", socket->id);
 			AddEpollEventLocked(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLIN);
 			#if defined (TRACEPOINT_ENABLED)
@@ -297,18 +298,22 @@ RaisePendingStreamEvents(mtcp_manager_t mtcp,
 		}
 	}
 
-	if (peer_finished) {
-		uint32_t fin_events = socket->epoll & (MTCP_EPOLLIN | MTCP_EPOLLRDHUP);
-		if (fin_events & MTCP_EPOLLRDHUP)
-			AddEpollEventLocked(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLRDHUP);
-		/* The producer may still be waiting to publish this same FIN. */
+	if (terminal) {
+		uint32_t fin_events = socket->epoll & terminal;
+		if (fin_events & ~MTCP_EPOLLIN)
+			AddEpollEventLocked(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket,
+					fin_events & ~MTCP_EPOLLIN);
+		/* The producer may still be waiting to publish this same end. */
 		socket->fin_events |= fin_events;
 	}
 
 	/* same thing to the write event */
 	if (socket->epoll & MTCP_EPOLLOUT) {
 		struct tcp_send_vars *sndvar = stream->sndvar;
-		if (!sndvar->sndbuf || (sndvar->sndbuf && sndvar->snd_wnd > 0)) {
+		/* As on Linux, a shut-down sending direction is writable whether
+		 * or not the buffer has room: writes fail at once with EPIPE. */
+		if (!sndvar->sndbuf || (sndvar->sndbuf && sndvar->snd_wnd > 0) ||
+				(socket->opts & MTCP_SHUT_WR)) {
 			if (!(socket->events & MTCP_EPOLLOUT)) {
 				TRACE_EPOLL("Socket %d: Adding write event\n", socket->id);
 				AddEpollEventLocked(mtcp, ep, USR_SHADOW_EVENT_QUEUE, socket, MTCP_EPOLLOUT);
@@ -772,10 +777,9 @@ AddEpollStreamEvent(mtcp_manager_t mtcp, socket_map_t socket,
 /*----------------------------------------------------------------------------*/
 void
 AddEpollStreamCloseEvent(mtcp_manager_t mtcp, socket_map_t socket,
-		uintptr_t stream_identity, uint64_t generation, int peer_finished)
+		uintptr_t stream_identity, uint64_t generation, uint32_t events)
 {
 	struct mtcp_epoll *ep = mtcp->ep;
-	uint32_t events;
 
 	if (!ep)
 		return;
@@ -784,13 +788,13 @@ AddEpollStreamCloseEvent(mtcp_manager_t mtcp, socket_map_t socket,
 	if (mtcp->ep == ep && socket->socktype == MTCP_SOCK_STREAM &&
 			socket->generation == generation &&
 			(uintptr_t)socket->stream == stream_identity) {
-		events = socket->epoll & (MTCP_EPOLLIN | MTCP_EPOLLRDHUP);
-		if (peer_finished) {
-			events &= ~socket->fin_events;
+		events &= socket->epoll;
+		/* A new end condition (peer FIN, both directions closed, error)
+		 * reports all current end readiness, as Linux does, but only once. */
+		if (events & ~socket->fin_events) {
 			socket->fin_events |= events;
-		}
-		if (events)
 			AddEpollEventLocked(mtcp, ep, MTCP_EVENT_QUEUE, socket, events);
+		}
 	}
 	pthread_mutex_unlock(&mtcp->epoll_lock);
 }

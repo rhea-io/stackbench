@@ -70,9 +70,10 @@ int
 AddEpollStreamEvent(struct mtcp_manager *mtcp, struct socket_map *socket,
 		uintptr_t stream_identity, uint64_t generation, uint32_t event);
 
+/* Publishes the stream's terminal readiness once per registration. */
 void
 AddEpollStreamCloseEvent(struct mtcp_manager *mtcp, struct socket_map *socket,
-		uintptr_t stream_identity, uint64_t generation, int peer_finished);
+		uintptr_t stream_identity, uint64_t generation, uint32_t events);
 
 int
 CloseEpollSocket(mctx_t mctx, int epid);

@@ -72,48 +72,21 @@ GetSocketError(socket_map_t socket, void *optval, socklen_t *optlen)
 	}
 
 	cur_stream = socket->stream;
-	if (cur_stream->state == TCP_ST_CLOSED) {
-		if (cur_stream->close_reason == TCP_TIMEDOUT ||
-				cur_stream->close_reason == TCP_CONN_FAIL ||
-				cur_stream->close_reason == TCP_CONN_LOST) {
-			*(int *)optval = ETIMEDOUT;
-			*optlen = sizeof(int);
-
-			return 0;
-		}
-	}
-
-	if (cur_stream->state == TCP_ST_CLOSE_WAIT ||
-			cur_stream->state == TCP_ST_CLOSED) {
-		if (cur_stream->close_reason == TCP_RESET) {
-			*(int *)optval = ECONNRESET;
-			*optlen = sizeof(int);
-
-			return 0;
-		}
-	}
-
-	if (cur_stream->state == TCP_ST_SYN_SENT &&
-	    errno == EINPROGRESS) {
-		*(int *)optval = errno;
-		*optlen = sizeof(int);
-		return -1;
-	}
-
-	/*
-	 * `base case`: If socket sees no so_error, then
-	 * this also means close_reason will always be
-	 * TCP_NOT_CLOSED.
-	 */
-	if (cur_stream->close_reason == TCP_NOT_CLOSED) {
+	switch (atomic_load_explicit(&cur_stream->state, memory_order_acquire)) {
+	case TCP_ST_SYN_SENT:
+		/* Still connecting, whatever errno an earlier call left. */
+		*(int *)optval = EINPROGRESS;
+		break;
+	case TCP_ST_CLOSED:
+		/* Refused, reset or lost; 0 after an orderly close. */
+		*(int *)optval = TCPCloseError(cur_stream->close_reason);
+		break;
+	default:
 		*(int *)optval = 0;
-		*optlen = sizeof(int);
-
-		return 0;
+		break;
 	}
-
-	errno = ENOSYS;
-	return -1;
+	*optlen = sizeof(int);
+	return 0;
 }
 /*----------------------------------------------------------------------------*/
 int
@@ -846,8 +819,15 @@ mtcp_connect(mctx_t mctx, int sockid,
 
 	socket = &mtcp->smap[sockid];
 	if (socket->stream) {
+		uint8_t state = socket->stream->state;
+		uint8_t close_reason = socket->stream->close_reason;
+
 		TRACE_API("Socket %d: stream already exist!\n", sockid);
-		if (socket->stream->state >= TCP_ST_ESTABLISHED) {
+		if (state == TCP_ST_CLOSED && (close_reason == TCP_CONN_REFUSED ||
+				close_reason == TCP_CONN_FAIL)) {
+			/* It never connected: report why, as Linux does. */
+			errno = TCPCloseError(close_reason);
+		} else if (state >= TCP_ST_ESTABLISHED || state == TCP_ST_CLOSED) {
 			errno = EISCONN;
 		} else {
 			errno = EALREADY;
@@ -937,6 +917,14 @@ mtcp_connect(mctx_t mctx, int sockid,
 				errno = ETIMEDOUT;
 				return -1;
 			}
+			if (cur_stream->state == TCP_ST_CLOSED) {
+				/* Refused, or the SYN retries ran out; the stream
+				 * stays held until the application closes it. */
+				int error = TCPCloseError(cur_stream->close_reason);
+
+				errno = error ? error : ECONNABORTED;
+				return -1;
+			}
 			if (cur_stream->state > TCP_ST_ESTABLISHED) {
 				TRACE_ERROR("Socket %d: weird state %s\n",
 						sockid, TCPStateToString(cur_stream));
@@ -985,37 +973,9 @@ CloseStreamSocket(mctx_t mctx, int sockid)
 
 	__atomic_store_n(&cur_stream->socket, NULL, __ATOMIC_RELEASE);
 
-	if (cur_stream->state == TCP_ST_CLOSED) {
-		TRACE_API("Stream %d at TCP_ST_CLOSED. destroying the stream.\n",
-				cur_stream->id);
-		SQ_LOCK(&mtcp->ctx->destroyq_lock);
-		StreamEnqueue(mtcp->destroyq, cur_stream);
-		mtcp->wakeup_flag = TRUE;
-		SQ_UNLOCK(&mtcp->ctx->destroyq_lock);
-		return 0;
-
-	} else if (cur_stream->state == TCP_ST_SYN_SENT) {
-#if 1
-		SQ_LOCK(&mtcp->ctx->destroyq_lock);
-		StreamEnqueue(mtcp->destroyq, cur_stream);
-		SQ_UNLOCK(&mtcp->ctx->destroyq_lock);
-		mtcp->wakeup_flag = TRUE;
-#endif
-		return -1;
-
-	} else if (cur_stream->state != TCP_ST_ESTABLISHED &&
-			cur_stream->state != TCP_ST_CLOSE_WAIT) {
-		TRACE_API("Stream %d at state %s\n",
-				cur_stream->id, TCPStateToString(cur_stream));
-		errno = EBADF;
-		return -1;
-	}
-
-	SQ_LOCK(&mtcp->ctx->close_lock);
-	cur_stream->sndvar->on_closeq = TRUE;
-	ret = StreamEnqueue(mtcp->closeq, cur_stream);
-	mtcp->wakeup_flag = TRUE;
-	SQ_UNLOCK(&mtcp->ctx->close_lock);
+	/* The engine acts on the state it sees, after any earlier shutdown, and
+	 * frees the stream. This is the application's last access to it. */
+	ret = SubmitStreamRequest(mtcp, cur_stream, STREAM_REQ_CLOSE);
 
 	if (ret < 0) {
 		TRACE_ERROR("(NEVER HAPPEN) Failed to enqueue the stream to close.\n");
@@ -1151,55 +1111,89 @@ mtcp_abort(mctx_t mctx, int sockid)
 
 	TRACE_API("Socket %d: mtcp_abort()\n", sockid);
 
-	FreeSocket(mctx, sockid, FALSE);
+	/* As close, but the engine resets a connection the peer may still use. */
+	__atomic_store_n(&cur_stream->closed, TRUE, __ATOMIC_RELEASE);
 	__atomic_store_n(&cur_stream->socket, NULL, __ATOMIC_RELEASE);
-
-	if (cur_stream->state == TCP_ST_CLOSED) {
-		TRACE_API("Stream %d: connection already reset.\n", sockid);
-		return ERROR;
-
-	} else if (cur_stream->state == TCP_ST_SYN_SENT) {
-		/* TODO: this should notify event failure to all
-		   previous read() or write() calls */
-		cur_stream->state = TCP_ST_CLOSED;
-		cur_stream->close_reason = TCP_ACTIVE_CLOSE;
-		SQ_LOCK(&mtcp->ctx->destroyq_lock);
-		StreamEnqueue(mtcp->destroyq, cur_stream);
-		SQ_UNLOCK(&mtcp->ctx->destroyq_lock);
-		mtcp->wakeup_flag = TRUE;
-		return 0;
-
-	} else if (cur_stream->state == TCP_ST_CLOSING ||
-			cur_stream->state == TCP_ST_LAST_ACK ||
-			cur_stream->state == TCP_ST_TIME_WAIT) {
-		cur_stream->state = TCP_ST_CLOSED;
-		cur_stream->close_reason = TCP_ACTIVE_CLOSE;
-		SQ_LOCK(&mtcp->ctx->destroyq_lock);
-		StreamEnqueue(mtcp->destroyq, cur_stream);
-		SQ_UNLOCK(&mtcp->ctx->destroyq_lock);
-		mtcp->wakeup_flag = TRUE;
-		return 0;
-	}
-
-	/* the stream structure will be destroyed after sending RST */
-	if (cur_stream->sndvar->on_resetq) {
-		TRACE_ERROR("Stream %d: calling mtcp_abort() "
-				"when in reset queue.\n", sockid);
-		errno = ECONNRESET;
-		return -1;
-	}
-	SQ_LOCK(&mtcp->ctx->reset_lock);
-	cur_stream->sndvar->on_resetq = TRUE;
-	ret = StreamEnqueue(mtcp->resetq, cur_stream);
-	SQ_UNLOCK(&mtcp->ctx->reset_lock);
-	mtcp->wakeup_flag = TRUE;
+	ret = SubmitStreamRequest(mtcp, cur_stream, STREAM_REQ_ABORT);
+	FreeSocket(mctx, sockid, FALSE);
 
 	if (ret < 0) {
-		TRACE_ERROR("(NEVER HAPPEN) Failed to enqueue the stream to close.\n");
+		TRACE_ERROR("(NEVER HAPPEN) Failed to enqueue the stream to abort.\n");
 		errno = EAGAIN;
 		return -1;
 	}
 
+	return 0;
+}
+/*----------------------------------------------------------------------------*/
+int
+mtcp_shutdown(mctx_t mctx, int sockid, int how)
+{
+	mtcp_manager_t mtcp;
+	socket_map_t socket;
+	tcp_stream *cur_stream;
+
+	mtcp = GetMTCPManager(mctx);
+	if (!mtcp) {
+		return -1;
+	}
+
+	if (sockid < 0 || sockid >= CONFIG.max_concurrency) {
+		TRACE_API("Socket id %d out of range.\n", sockid);
+		errno = EBADF;
+		return -1;
+	}
+
+	socket = &mtcp->smap[sockid];
+	if (socket->socktype == MTCP_SOCK_UNUSED) {
+		TRACE_API("Invalid socket id: %d\n", sockid);
+		errno = EBADF;
+		return -1;
+	}
+
+	if (socket->socktype != MTCP_SOCK_STREAM &&
+			socket->socktype != MTCP_SOCK_LISTENER) {
+		TRACE_API("Not a TCP socket. id: %d\n", sockid);
+		errno = ENOTSOCK;
+		return -1;
+	}
+
+	if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	/* Only write half-close is implemented. */
+	if (how != SHUT_WR) {
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+
+	cur_stream = socket->socktype == MTCP_SOCK_STREAM ? socket->stream : NULL;
+	if (!cur_stream || cur_stream->state < TCP_ST_ESTABLISHED) {
+		/* Not connected yet, a listener, or reset/refused (CLOSED). */
+		errno = ENOTCONN;
+		return -1;
+	}
+
+	if (socket->opts & MTCP_SHUT_WR)
+		return 0;
+
+	/* Writes fail from now on; the engine sends FIN after the data they
+	 * already queued. */
+	socket->opts |= MTCP_SHUT_WR;
+	if (SubmitStreamRequest(mtcp, cur_stream, STREAM_REQ_SHUT_WR) < 0) {
+		TRACE_ERROR("(NEVER HAPPEN) Failed to enqueue the stream to shut down.\n");
+		errno = EAGAIN;
+		return -1;
+	}
+	/* As on Linux, the socket is writable from now on, even with a full send
+	 * buffer: report it now, edge- or level-triggered. */
+	if (socket->epoll & MTCP_EPOLLOUT)
+		AddEpollEvent(mtcp, mtcp->ep, USR_SHADOW_EVENT_QUEUE, socket,
+				MTCP_EPOLLOUT);
+
+	TRACE_API("Stream %d: sending direction shut down.\n", cur_stream->id);
 	return 0;
 }
 /*----------------------------------------------------------------------------*/
@@ -1259,6 +1253,18 @@ CopyToUser(mtcp_manager_t mtcp, tcp_stream *cur_stream, char *buf, int len)
 	return copylen;
 }
 /*----------------------------------------------------------------------------*/
+/* Read result once a CLOSED stream's data is drained: 0 or its error. */
+static inline int
+StreamInputEnd(tcp_stream *cur_stream)
+{
+	int error = TCPCloseError(cur_stream->close_reason);
+
+	if (!error)
+		return 0;
+	errno = error;
+	return -1;
+}
+/*----------------------------------------------------------------------------*/
 ssize_t
 mtcp_recv(mctx_t mctx, int sockid, char *buf, size_t len, int flags)
 {
@@ -1297,11 +1303,13 @@ mtcp_recv(mctx_t mctx, int sockid, char *buf, size_t len, int flags)
 		return -1;
 	}
 
-	/* FIN_WAIT keeps the read side open; later states can still hold data. */
+	/* FIN_WAIT keeps the read side open; later states can still hold data,
+	 * and so does a held connection that ended, until its close. */
 	cur_stream = socket->stream;
-        if (!cur_stream ||
-	    !(cur_stream->state >= TCP_ST_ESTABLISHED &&
-	      cur_stream->state <= TCP_ST_TIME_WAIT)) {
+	if (!cur_stream ||
+			!((cur_stream->state >= TCP_ST_ESTABLISHED &&
+			   cur_stream->state <= TCP_ST_TIME_WAIT) ||
+			  cur_stream->state == TCP_ST_CLOSED)) {
 		errno = ENOTCONN;
 		return -1;
 	}
@@ -1317,9 +1325,12 @@ mtcp_recv(mctx_t mctx, int sockid, char *buf, size_t len, int flags)
 			return 0;
         }
 
-	/* return EAGAIN if no receive buffer */
-	if (socket->opts & MTCP_NONBLOCK) {
-		if (!rcvvar->rcvbuf || rcvvar->rcvbuf->merged_len == 0) {
+	/* return EAGAIN if no receive buffer; once drained, a connection that
+	 * ended reports how it ended */
+	if (!rcvvar->rcvbuf || rcvvar->rcvbuf->merged_len == 0) {
+		if (cur_stream->state == TCP_ST_CLOSED)
+			return StreamInputEnd(cur_stream);
+		if (socket->opts & MTCP_NONBLOCK) {
 			errno = EAGAIN;
 			return -1;
 		}
@@ -1441,11 +1452,13 @@ mtcp_readv(mctx_t mctx, int sockid, const struct iovec *iov, int numIOV)
 		return -1;
 	}
 
-	/* FIN_WAIT keeps the read side open; later states can still hold data. */
+	/* FIN_WAIT keeps the read side open; later states can still hold data,
+	 * and so does a held connection that ended, until its close. */
 	cur_stream = socket->stream;
 	if (!cur_stream ||
-			!(cur_stream->state >= TCP_ST_ESTABLISHED &&
-			  cur_stream->state <= TCP_ST_TIME_WAIT)) {
+			!((cur_stream->state >= TCP_ST_ESTABLISHED &&
+			   cur_stream->state <= TCP_ST_TIME_WAIT) ||
+			  cur_stream->state == TCP_ST_CLOSED)) {
 		errno = ENOTCONN;
 		return -1;
 	}
@@ -1461,9 +1474,12 @@ mtcp_readv(mctx_t mctx, int sockid, const struct iovec *iov, int numIOV)
 			return 0;
 	}
 
-	/* return EAGAIN if no receive buffer */
-	if (socket->opts & MTCP_NONBLOCK) {
-		if (!rcvvar->rcvbuf || rcvvar->rcvbuf->merged_len == 0) {
+	/* return EAGAIN if no receive buffer; once drained, a connection that
+	 * ended reports how it ended */
+	if (!rcvvar->rcvbuf || rcvvar->rcvbuf->merged_len == 0) {
+		if (cur_stream->state == TCP_ST_CLOSED)
+			return StreamInputEnd(cur_stream);
+		if (socket->opts & MTCP_NONBLOCK) {
 			errno = EAGAIN;
 			return -1;
 		}
@@ -1583,6 +1599,20 @@ CopyFromUser(mtcp_manager_t mtcp, tcp_stream *cur_stream, const char *buf, int l
 	return ret;
 }
 /*----------------------------------------------------------------------------*/
+/* Why a stream accepts no data: its error, EPIPE once its sending direction
+ * is shut down or it ended, else not connected. */
+static inline int
+StreamSendError(socket_map_t socket, tcp_stream *cur_stream)
+{
+	if (!cur_stream)
+		return ENOTCONN;
+	if (cur_stream->state == TCP_ST_CLOSED)
+		return cur_stream->close_reason == TCP_RESET ? ECONNRESET : EPIPE;
+	if (socket->opts & MTCP_SHUT_WR)
+		return EPIPE;
+	return ENOTCONN;
+}
+/*----------------------------------------------------------------------------*/
 ssize_t
 mtcp_write(mctx_t mctx, int sockid, const char *buf, size_t len)
 {
@@ -1623,8 +1653,9 @@ mtcp_write(mctx_t mctx, int sockid, const char *buf, size_t len)
 	cur_stream = socket->stream;
 	if (!cur_stream ||
 			!(cur_stream->state == TCP_ST_ESTABLISHED ||
-			  cur_stream->state == TCP_ST_CLOSE_WAIT)) {
-		errno = ENOTCONN;
+			  cur_stream->state == TCP_ST_CLOSE_WAIT) ||
+			(socket->opts & MTCP_SHUT_WR)) {
+		errno = StreamSendError(socket, cur_stream);
 		return -1;
 	}
 
@@ -1733,8 +1764,9 @@ mtcp_writev(mctx_t mctx, int sockid, const struct iovec *iov, int numIOV)
 	cur_stream = socket->stream;
 	if (!cur_stream ||
 			!(cur_stream->state == TCP_ST_ESTABLISHED ||
-			  cur_stream->state == TCP_ST_CLOSE_WAIT)) {
-		errno = ENOTCONN;
+			  cur_stream->state == TCP_ST_CLOSE_WAIT) ||
+			(socket->opts & MTCP_SHUT_WR)) {
+		errno = StreamSendError(socket, cur_stream);
 		return -1;
 	}
 

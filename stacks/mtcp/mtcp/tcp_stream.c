@@ -43,7 +43,8 @@ char *close_reason_str[] = {
 	"RESET",
 	"NO_MEM",
 	"DENIED",
-	"TIMEDOUT"
+	"TIMEDOUT",
+	"REFUSED"
 };
 /*---------------------------------------------------------------------------*/
 /* for rand_r() functions */
@@ -205,8 +206,8 @@ RaiseCloseEvent(mtcp_manager_t mtcp, tcp_stream *stream)
 	socket_map_t socket = __atomic_load_n(&stream->socket, __ATOMIC_ACQUIRE);
 	if (socket) {
 		uint64_t generation = stream->socket_generation;
-		int peer_finished = TCPPeerFinished(atomic_load_explicit(&stream->state,
-				memory_order_acquire));
+		uint32_t events = TCPTerminalEvents(atomic_load_explicit(&stream->state,
+				memory_order_acquire), stream->close_reason);
 #if BLOCKING_SUPPORT
 		if (!(socket->epoll & (MTCP_EPOLLIN | MTCP_EPOLLRDHUP)) &&
 				!(socket->opts & MTCP_NONBLOCK)) {
@@ -222,7 +223,7 @@ RaiseCloseEvent(mtcp_manager_t mtcp, tcp_stream *stream)
 			}
 		}
 #endif
-		AddEpollStreamCloseEvent(mtcp, socket, (uintptr_t)stream, generation, peer_finished);
+		AddEpollStreamCloseEvent(mtcp, socket, (uintptr_t)stream, generation, events);
 	}
 }
 /*---------------------------------------------------------------------------*/
@@ -447,7 +448,7 @@ DestroyUnacceptedTCPStream(mtcp_manager_t mtcp, tcp_stream *stream)
 		return;
 	pthread_mutex_lock(&listener->accept_lock);
 	/* accepted is monotonic and published under this lock. socket == NULL
-	 * is not ownership: an accepted stream may already be on closeq/resetq. */
+	 * is not ownership: an accepted stream may already be on closeq. */
 	if (stream->accepted) {
 		pthread_mutex_unlock(&listener->accept_lock);
 		return;
@@ -462,8 +463,10 @@ DestroyUnacceptedTCPStream(mtcp_manager_t mtcp, tcp_stream *stream)
 void
 DestroyTCPStream(mtcp_manager_t mtcp, tcp_stream *stream)
 {
+	struct tcp_listener *listener = stream->listener;
 	struct sockaddr_in addr;
 	int bound_addr = FALSE;
+	int referenced;
 	uint8_t *sa, *da;
 	int ret;
 
@@ -571,20 +574,26 @@ DestroyTCPStream(mtcp_manager_t mtcp, tcp_stream *stream)
 	if (CONFIG.tcp_timeout > 0)
 		RemoveFromTimeoutList(mtcp, stream);
 
-	if (stream->listener) {
-		struct tcp_listener *listener = stream->listener;
+	/* The application, until its close or abort is consumed, or an engine
+	 * close queue may still refer to the stream. It ends here but stays
+	 * allocated, off every list and timer, with its data readable, until its
+	 * last owner destroys it again. Accept publishes ownership under
+	 * accept_lock, so accept may have won the lock. */
+	if (listener)
 		pthread_mutex_lock(&listener->accept_lock);
-
-		/* Accept may have won the lock: hand the error to its live socket. */
-		if (stream->accepted && stream->socket) {
-			stream->state = TCP_ST_CLOSED;
-			RaiseErrorEvent(mtcp, stream);
-			pthread_mutex_unlock(&listener->accept_lock);
-			return;
-		}
+	referenced = (__atomic_load_n(&stream->app_owned, __ATOMIC_ACQUIRE) &&
+			!stream->released) ||
+			stream->sndvar->on_closeq_int || stream->sndvar->on_resetq_int;
+	if (referenced) {
+		stream->state = TCP_ST_CLOSED;
+		RaiseCloseEvent(mtcp, stream);
+	} else if (listener) {
 		DetachListenerStream(mtcp, listener, stream);
-		pthread_mutex_unlock(&listener->accept_lock);
 	}
+	if (listener)
+		pthread_mutex_unlock(&listener->accept_lock);
+	if (referenced)
+		return;
 
 	/* A write that raced the send-list retirement can publish a notification
 	 * after this round's sendq pass, so close/RST would free the stream while
@@ -599,6 +608,17 @@ DestroyTCPStream(mtcp_manager_t mtcp, tcp_stream *stream)
 			if (pending == stream)
 				break;
 			AddtoSendList(mtcp, pending);
+		}
+	}
+	/* Likewise for a window update the application read before its close. */
+	if (__atomic_load_n(&stream->sndvar->on_ackq, __ATOMIC_ACQUIRE)) {
+		tcp_stream *pending;
+
+		while ((pending = StreamDequeue(mtcp->ackq))) {
+			pending->sndvar->on_ackq = FALSE;
+			if (pending == stream)
+				break;
+			EnqueueACK(mtcp, pending, mtcp->cur_ts, ACK_OPT_AGGREGATE);
 		}
 	}
 
@@ -723,7 +743,7 @@ DumpStream(mtcp_manager_t mtcp, tcp_stream *stream)
 			"on_ack_list: %u, is_wack: %u, ack_cnt: %u\n"
 			"on_rto_idx: %d, on_timewait_list: %u, on_timeout_list: %u, "
 			"on_rcv_br_list: %u, on_snd_br_list: %u\n"
-			"on_sendq: %u, on_ackq: %u, closed: %u, on_closeq: %u, "
+			"on_sendq: %u, on_ackq: %u, closed: %u, app_req: %u, "
 			"on_closeq_int: %u, on_resetq: %u, on_resetq_int: %u\n"
 			"have_reset: %u, is_fin_sent: %u, is_fin_ackd: %u, "
 			"saw_timestamp: %u, sack_permit: %u, "
@@ -735,7 +755,8 @@ DumpStream(mtcp_manager_t mtcp, tcp_stream *stream)
 			__atomic_load_n(&sndvar->on_sendq, __ATOMIC_ACQUIRE),
 			sndvar->on_ackq,
 			__atomic_load_n(&stream->closed, __ATOMIC_ACQUIRE),
-			sndvar->on_closeq, sndvar->on_closeq_int,
+			__atomic_load_n(&stream->app_req, __ATOMIC_ACQUIRE),
+			sndvar->on_closeq_int,
 			sndvar->on_resetq, sndvar->on_resetq_int,
 			stream->have_reset, sndvar->is_fin_sent,
 			sndvar->is_fin_ackd, stream->saw_timestamp, stream->sack_permit,

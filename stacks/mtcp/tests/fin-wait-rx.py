@@ -57,6 +57,7 @@ def main():
             section(api, signature) for signature in (
                 "static inline int\nPeekForUser(",
                 "static inline int\nCopyToUser(",
+                "static inline int\nStreamInputEnd(",
                 "ssize_t\nmtcp_recv(",
                 "int\nmtcp_readv(")))
         command = compiler + [

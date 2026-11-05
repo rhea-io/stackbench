@@ -502,10 +502,65 @@ FlushEpollEvents(mtcp_manager_t mtcp, uint32_t cur_ts)
 	pthread_mutex_unlock(&mtcp->epoll_lock);
 }
 /*----------------------------------------------------------------------------*/
+/* The sending direction is shut down and FIN follows the data accepted so
+ * far; after the peer's FIN, both directions are closed. */
+static void
+EnterFINState(mtcp_manager_t mtcp, tcp_stream *stream)
+{
+	if (stream->state == TCP_ST_ESTABLISHED) {
+		stream->state = TCP_ST_FIN_WAIT_1;
+		TRACE_STATE("Stream %d: TCP_ST_FIN_WAIT_1\n", stream->id);
+
+	} else if (stream->state == TCP_ST_CLOSE_WAIT) {
+		stream->state = TCP_ST_LAST_ACK;
+		TRACE_STATE("Stream %d: TCP_ST_LAST_ACK\n", stream->id);
+		RaiseCloseEvent(mtcp, stream);
+	}
+}
+/*----------------------------------------------------------------------------*/
+/* Application abort of a released stream: reset a connection whose peer may
+ * still send or wait for data, as Linux does, else just retire the stream. */
+static void
+AbortStream(mtcp_manager_t mtcp, tcp_stream *stream, uint32_t cur_ts)
+{
+	struct tcp_send_vars *sndvar = stream->sndvar;
+
+	switch (stream->state) {
+	case TCP_ST_CLOSED:
+		break;
+
+	case TCP_ST_SYN_RCVD:
+	case TCP_ST_ESTABLISHED:
+	case TCP_ST_FIN_WAIT_1:
+	case TCP_ST_FIN_WAIT_2:
+	case TCP_ST_CLOSE_WAIT:
+		if (sndvar->on_control_list || sndvar->on_send_list ||
+				sndvar->on_ack_list) {
+			/* wait until all the queues are flushed */
+			sndvar->on_resetq_int = TRUE;
+			StreamInternalEnqueue(mtcp->resetq_int, stream);
+		} else {
+			stream->close_reason = TCP_ACTIVE_CLOSE;
+			stream->state = TCP_ST_CLOSED;
+			TRACE_STATE("Stream %d: TCP_ST_CLOSED\n", stream->id);
+			/* The control list sends RST, then destroys the stream. */
+			AddtoControlList(mtcp, stream, cur_ts);
+		}
+		return;
+
+	default:
+		stream->close_reason = TCP_ACTIVE_CLOSE;
+		stream->state = TCP_ST_CLOSED;
+		TRACE_STATE("Stream %d: TCP_ST_CLOSED\n", stream->id);
+		break;
+	}
+	DestroyTCPStream(mtcp, stream);
+}
+/*----------------------------------------------------------------------------*/
 void
 HandleApplicationCalls(mtcp_manager_t mtcp, uint32_t cur_ts)
 {
-	tcp_stream *stream;
+	tcp_stream *stream, *connecting;
 	int cnt, max_cnt;
 	int handled, delayed;
 	int control, send, ack;
@@ -527,13 +582,15 @@ HandleApplicationCalls(mtcp_manager_t mtcp, uint32_t cur_ts)
 		EnqueueACK(mtcp, stream, cur_ts, ACK_OPT_AGGREGATE);
 	}
 
-	/* close handling */
+	/* shutdown, close and abort handling */
 	handled = delayed = 0;
 	control = send = ack = 0;
 	while ((stream = StreamDequeue(mtcp->closeq))) {
 		struct tcp_send_vars *sndvar = stream->sndvar;
 		tcp_stream *pending;
-		sndvar->on_closeq = FALSE;
+		/* This entry carries every request made since the previous one. */
+		uint8_t request = __atomic_exchange_n(&stream->app_req, 0,
+				__ATOMIC_ACQ_REL);
 
 		/* The owner publishes every successful write before enqueueing close.
 		 * A notification can still have arrived after this round's sendq pass.
@@ -548,27 +605,52 @@ HandleApplicationCalls(mtcp_manager_t mtcp, uint32_t cur_ts)
 			}
 		}
 
+		if (request & (STREAM_REQ_CLOSE | STREAM_REQ_ABORT)) {
+			/* The application's last request: the engine owns the stream. */
+			stream->released = TRUE;
+			if (CONFIG.tcp_timeout > 0)
+				RemoveFromTimeoutList(mtcp, stream);
+			/* Likewise dispatch a connect published before it. */
+			if (stream->state == TCP_ST_SYN_SENT) {
+				while ((connecting = StreamDequeue(mtcp->connectq)))
+					AddtoControlList(mtcp, connecting, cur_ts);
+			}
+		}
+
+		if (request & STREAM_REQ_ABORT) {
+			AbortStream(mtcp, stream, cur_ts);
+			continue;
+		}
+
+		if (sndvar->fin_requested || (stream->state != TCP_ST_ESTABLISHED &&
+				stream->state != TCP_ST_CLOSE_WAIT)) {
+			/* A FIN state retires a released stream when it ends. */
+			if (!stream->released || stream->state > TCP_ST_SYN_RCVD) {
+				/* The timer only unlinks a held TIME_WAIT stream. */
+				if (stream->released && stream->state == TCP_ST_TIME_WAIT &&
+						!stream->on_timewait_list)
+					AddtoTimewaitList(mtcp, stream, cur_ts);
+				continue;
+			}
+			/* Ended, or never connected: no FIN to send. */
+			if (stream->state != TCP_ST_CLOSED) {
+				stream->close_reason = TCP_ACTIVE_CLOSE;
+				stream->state = TCP_ST_CLOSED;
+				TRACE_STATE("Stream %d: TCP_ST_CLOSED\n", stream->id);
+			}
+			DestroyTCPStream(mtcp, stream);
+			continue;
+		}
+
+		/* Shutdown or close: FIN after all data accepted so far. */
+		sndvar->fin_requested = TRUE;
 		if (sndvar->sndbuf) {
 			sndvar->fss = sndvar->sndbuf->head_seq + sndvar->sndbuf->len;
 		} else {
 			sndvar->fss = stream->snd_nxt;
 		}
 
-		if (CONFIG.tcp_timeout > 0)
-			RemoveFromTimeoutList(mtcp, stream);
-
-		if (stream->have_reset) {
-			handled++;
-			if (stream->state != TCP_ST_CLOSED) {
-				stream->close_reason = TCP_RESET;
-				stream->state = TCP_ST_CLOSED;
-				TRACE_STATE("Stream %d: TCP_ST_CLOSED\n", stream->id);
-				DestroyTCPStream(mtcp, stream);
-			} else {
-				TRACE_ERROR("Stream already closed.\n");
-			}
-
-		} else if (sndvar->on_control_list) {
+		if (sndvar->on_control_list) {
 			sndvar->on_closeq_int = TRUE;
 			StreamInternalEnqueue(mtcp->closeq_int, stream);
 			delayed++;
@@ -581,31 +663,15 @@ HandleApplicationCalls(mtcp_manager_t mtcp, uint32_t cur_ts)
 
 		} else if (sndvar->on_send_list || sndvar->on_ack_list) {
 			handled++;
-			if (stream->state == TCP_ST_ESTABLISHED) {
-				stream->state = TCP_ST_FIN_WAIT_1;
-				TRACE_STATE("Stream %d: TCP_ST_FIN_WAIT_1\n", stream->id);
-
-			} else if (stream->state == TCP_ST_CLOSE_WAIT) {
-				stream->state = TCP_ST_LAST_ACK;
-				TRACE_STATE("Stream %d: TCP_ST_LAST_ACK\n", stream->id);
-			}
+			EnterFINState(mtcp, stream);
 			stream->control_list_waiting = TRUE;
 
-		} else if (stream->state != TCP_ST_CLOSED) {
+		} else {
 			handled++;
-			if (stream->state == TCP_ST_ESTABLISHED) {
-				stream->state = TCP_ST_FIN_WAIT_1;
-				TRACE_STATE("Stream %d: TCP_ST_FIN_WAIT_1\n", stream->id);
-
-			} else if (stream->state == TCP_ST_CLOSE_WAIT) {
-				stream->state = TCP_ST_LAST_ACK;
-				TRACE_STATE("Stream %d: TCP_ST_LAST_ACK\n", stream->id);
-			}
+			EnterFINState(mtcp, stream);
 			//sndvar->rto = TCP_FIN_RTO;
 			//UpdateRetransmissionTimer(mtcp, stream, mtcp->cur_ts);
 			AddtoControlList(mtcp, stream, cur_ts);
-		} else {
-			TRACE_ERROR("Already closed connection!\n");
 		}
 	}
 	TRACE_ROUND("Handling close connections. cnt: %d\n", cnt);
@@ -618,67 +684,28 @@ HandleApplicationCalls(mtcp_manager_t mtcp, uint32_t cur_ts)
 		if (stream->sndvar->on_control_list) {
 			StreamInternalEnqueue(mtcp->closeq_int, stream);
 
-		} else if (stream->state != TCP_ST_CLOSED) {
+		} else if (stream->state != TCP_ST_CLOSED &&
+				!stream->sndvar->on_resetq_int) {
 			handled++;
 			stream->sndvar->on_closeq_int = FALSE;
-			if (stream->state == TCP_ST_ESTABLISHED) {
-				stream->state = TCP_ST_FIN_WAIT_1;
-				TRACE_STATE("Stream %d: TCP_ST_FIN_WAIT_1\n", stream->id);
-
-			} else if (stream->state == TCP_ST_CLOSE_WAIT) {
-				stream->state = TCP_ST_LAST_ACK;
-				TRACE_STATE("Stream %d: TCP_ST_LAST_ACK\n", stream->id);
-			}
+			EnterFINState(mtcp, stream);
 			AddtoControlList(mtcp, stream, cur_ts);
 		} else {
+			/* Ended or aborted while its FIN waited. */
 			stream->sndvar->on_closeq_int = FALSE;
-			TRACE_ERROR("Already closed connection!\n");
-		}
-	}
-
-	/* reset handling */
-	while ((stream = StreamDequeue(mtcp->resetq))) {
-		stream->sndvar->on_resetq = FALSE;
-
-		if (CONFIG.tcp_timeout > 0)
-			RemoveFromTimeoutList(mtcp, stream);
-
-		if (stream->have_reset) {
-			if (stream->state != TCP_ST_CLOSED) {
-				stream->close_reason = TCP_RESET;
-				stream->state = TCP_ST_CLOSED;
-				TRACE_STATE("Stream %d: TCP_ST_CLOSED\n", stream->id);
+			if (stream->state == TCP_ST_CLOSED)
 				DestroyTCPStream(mtcp, stream);
-			} else {
-				TRACE_ERROR("Stream already closed.\n");
-			}
-
-		} else if (stream->sndvar->on_control_list ||
-				stream->sndvar->on_send_list || stream->sndvar->on_ack_list) {
-			/* wait until all the queues are flushed */
-			stream->sndvar->on_resetq_int = TRUE;
-			StreamInternalEnqueue(mtcp->resetq_int, stream);
-
-		} else {
-			if (stream->state != TCP_ST_CLOSED) {
-				stream->close_reason = TCP_ACTIVE_CLOSE;
-				stream->state = TCP_ST_CLOSED;
-				TRACE_STATE("Stream %d: TCP_ST_CLOSED\n", stream->id);
-				AddtoControlList(mtcp, stream, cur_ts);
-			} else {
-				TRACE_ERROR("Stream already closed.\n");
-			}
 		}
 	}
-	TRACE_ROUND("Handling reset connections. cnt: %d\n", cnt);
 
 	cnt = 0;
 	max_cnt = mtcp->resetq_int->count;
 	while (cnt++ < max_cnt) {
 		stream = StreamInternalDequeue(mtcp->resetq_int);
 
-		if (stream->sndvar->on_control_list ||
-				stream->sndvar->on_send_list || stream->sndvar->on_ack_list) {
+		if (stream->state != TCP_ST_CLOSED &&
+				(stream->sndvar->on_control_list ||
+				stream->sndvar->on_send_list || stream->sndvar->on_ack_list)) {
 			/* wait until all the queues are flushed */
 			StreamInternalEnqueue(mtcp->resetq_int, stream);
 
@@ -691,7 +718,8 @@ HandleApplicationCalls(mtcp_manager_t mtcp, uint32_t cur_ts)
 				TRACE_STATE("Stream %d: TCP_ST_CLOSED\n", stream->id);
 				AddtoControlList(mtcp, stream, cur_ts);
 			} else {
-				TRACE_ERROR("Stream already closed.\n");
+				/* Ended while its reset waited. */
+				DestroyTCPStream(mtcp, stream);
 			}
 		}
 	}
@@ -918,7 +946,8 @@ PendingLocalCloses(mtcp_manager_t mtcp)
 	for (i = 0; i < mtcp->tcp_flow_table->bins; i++) {
 		TAILQ_FOREACH(stream, &mtcp->tcp_flow_table->ht_table[i], rcvvar->he_link) {
 			struct tcp_send_vars *snd = stream->sndvar;
-			if (snd->on_closeq || snd->on_closeq_int ||
+			if ((__atomic_load_n(&stream->app_req, __ATOMIC_ACQUIRE) &
+					STREAM_REQ_QUEUED) || snd->on_closeq_int ||
 					snd->on_resetq || snd->on_resetq_int ||
 					(stream->state == TCP_ST_CLOSED && snd->on_control_list))
 				return TRUE;

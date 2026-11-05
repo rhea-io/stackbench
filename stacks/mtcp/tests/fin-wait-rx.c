@@ -67,9 +67,9 @@ int AddEpollStreamEvent(mtcp_manager_t m, socket_map_t socket,
 	return 1;
 }
 void AddEpollStreamCloseEvent(mtcp_manager_t m, socket_map_t socket,
-		uintptr_t stream_identity, uint64_t generation, int peer_finished)
+		uintptr_t stream_identity, uint64_t generation, uint32_t terminal)
 {
-	(void)stream_identity; (void)generation; (void)peer_finished;
+	(void)stream_identity; (void)generation; (void)terminal;
 	uint32_t events = socket->epoll & (MTCP_EPOLLIN | MTCP_EPOLLRDHUP);
 	if (events)
 		AddEpollEvent(m, NULL, MTCP_EVENT_QUEUE, socket, events);

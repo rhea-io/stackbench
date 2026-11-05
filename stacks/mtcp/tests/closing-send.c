@@ -162,7 +162,7 @@ int main(void)
 	AddtoSendList(&manager, &stream);
 	AddtoControlList(&manager, &stream, 98);
 	assert(CloseStreamSocket(NULL, 0) == 0);
-	assert(stream.closed && snd.on_closeq);
+	assert(stream.closed && (stream.app_req & STREAM_REQ_QUEUED));
 
 	/* The real application-call handler defers close behind a control entry. */
 	HandleApplicationCalls(&manager, 98);

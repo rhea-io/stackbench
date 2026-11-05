@@ -71,15 +71,18 @@ let
 
   defaultMTCP = makeMTCP { };
 
+  # Headers only: the simulated tests compile production sources themselves.
+  testDPDK = libs.makeDPDK {
+    profiling = false;
+    build_type = "RelWithDebInfo";
+    compiler = "gcc";
+    sanitizer = "";
+  };
+
   offlineTests =
     let
       selectedStdenv = defaultMTCP.stdenv;
-      dpdk = libs.makeDPDK {
-        profiling = false;
-        build_type = "RelWithDebInfo";
-        compiler = "gcc";
-        sanitizer = "";
-      };
+      dpdk = testDPDK;
     in
     selectedStdenv.mkDerivation {
       pname = "mtcp-offline-tests";
@@ -107,9 +110,36 @@ let
         touch "$out/passed"
       '';
     };
+
+  # Simulated NIC and peer around the production engine and API; the script
+  # always builds with AddressSanitizer and UndefinedBehaviorSanitizer.
+  halfCloseTests = defaultMTCP.stdenv.mkDerivation {
+    pname = "mtcp-half-close-tests";
+    version = "0.0.1";
+
+    src = pkgs.lib.cleanSource ./.;
+    nativeBuildInputs = [ pkgs.python3 ];
+    buildInputs = defaultMTCP.buildInputs;
+    dontConfigure = true;
+
+    buildPhase = ''
+      runHook preBuild
+      export TMPDIR="$NIX_BUILD_TOP/mtcp-tests-tmp"
+      mkdir -p "$TMPDIR"
+      timeout --kill-after=10s 600s python3 -u tests/half-close.py \
+        --dpdk-sdk ${testDPDK} --cc ${defaultMTCP.stdenv.cc}/bin/cc
+      runHook postBuild
+    '';
+
+    installPhase = ''
+      mkdir -p "$out"
+      touch "$out/passed"
+    '';
+  };
 in
 {
   inherit makeMTCP;
   default = defaultMTCP;
   tests.offline = offlineTests;
+  tests.half-close = halfCloseTests;
 }

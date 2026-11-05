@@ -631,19 +631,20 @@ SendControlPacket(mtcp_manager_t mtcp, tcp_stream *cur_stream, uint32_t cur_ts)
 		/* Send ACK for the FIN here */
 		ret = SendTCPPacket(mtcp, cur_stream, cur_ts, TCP_FLAG_ACK, NULL, 0);
 
-	} else if (cur_stream->state == TCP_ST_LAST_ACK) {
+	} else if (cur_stream->state == TCP_ST_LAST_ACK ||
+			cur_stream->state == TCP_ST_FIN_WAIT_1) {
 		/* if it is on ack_list, send it after sending ack */
 		if (sndvar->on_send_list || sndvar->on_ack_list) {
 			ret = -1;
-		} else {
-			/* Send FIN/ACK here */
-			ret = SendTCPPacket(mtcp, cur_stream, cur_ts,
-					TCP_FLAG_FIN | TCP_FLAG_ACK, NULL, 0);
-		}
-	} else if (cur_stream->state == TCP_ST_FIN_WAIT_1) {
-		/* if it is on ack_list, send it after sending ack */
-		if (sndvar->on_send_list || sndvar->on_ack_list) {
-			ret = -1;
+		} else if (TCP_SEQ_LT(cur_stream->snd_nxt, sndvar->fss)) {
+			/* A retransmission rewound into our data: resend it first;
+			 * the send list then schedules the FIN. */
+			cur_stream->control_list_waiting = TRUE;
+			AddtoSendList(mtcp, cur_stream);
+			ret = SendTCPPacket(mtcp, cur_stream, cur_ts, TCP_FLAG_ACK, NULL, 0);
+		} else if (sndvar->is_fin_sent && cur_stream->snd_nxt != sndvar->fss) {
+			/* The FIN already took its sequence number: acknowledge only. */
+			ret = SendTCPPacket(mtcp, cur_stream, cur_ts, TCP_FLAG_ACK, NULL, 0);
 		} else {
 			/* Send FIN/ACK here */
 			ret = SendTCPPacket(mtcp, cur_stream, cur_ts,

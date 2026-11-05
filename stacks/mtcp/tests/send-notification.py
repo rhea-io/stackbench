@@ -36,7 +36,7 @@ HISTORICAL_GUARD = """\tif (ret > 0 && !(sndvar->on_sendq || sndvar->on_send_lis
 GUARD_START = "\t/* A write that raced the send-list retirement can publish a notification"
 GUARD_END = "\n#if BLOCKING_SUPPORT\n"
 LATE_CLOSE_START = "\t\t/* The owner publishes every successful write before enqueueing close."
-LATE_CLOSE_END = "\n\t\tif (sndvar->sndbuf) {"
+LATE_CLOSE_END = "\n\t\tif (request & (STREAM_REQ_CLOSE | STREAM_REQ_ABORT)) {"
 
 
 def section(text, signature):
@@ -77,9 +77,12 @@ def extract(mutation):
     return dict(
         queue=queue.replace("StreamDequeue(stream_queue_t sq)", "NativeStreamDequeue(stream_queue_t sq)"),
         put=section(sendbuf, "size_t\nSBPut("),
-        copy=section(api, "static inline int\nCopyFromUser("),
+        copy=section(api, "static inline int\nCopyFromUser(") +
+        section(api, "static inline int\nStreamSendError("),
         write=write,
         close=section(api, "static inline int\nCloseStreamSocket("),
+        closeq=section(core, "static void\nEnterFINState(") +
+        section(core, "static void\nAbortStream("),
         appcalls=drain,
         rst=section(tcp_in, "static inline int\nProcessRST("),
         destroy=destroy,

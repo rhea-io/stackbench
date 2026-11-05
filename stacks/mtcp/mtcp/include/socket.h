@@ -12,6 +12,7 @@ enum socket_opts
 	MTCP_NONBLOCK		= 0x01,
 	MTCP_ADDR_BIND		= 0x02,
 	MTCP_ABORT_ON_CLOSE = 0x04,
+	MTCP_SHUT_WR		= 0x08,	/* application shut down sending */
 };
 /*----------------------------------------------------------------------------*/
 struct socket_map
@@ -31,7 +32,7 @@ struct socket_map
 
 	uint32_t epoll;			/* registered events */
 	uint32_t events;		/* available events */
-	uint32_t fin_events;		/* FIN readiness published for this registration */
+	uint32_t fin_events;		/* terminal readiness published for this registration */
 	uint64_t generation;		/* incremented on every allocation */
 	uint8_t epoll_queued;		/* one queue entry owns all available events */
 	/* Queue ownership survives close/reuse until the entry is retired. */

@@ -100,6 +100,10 @@ AddtoTimewaitList(mtcp_manager_t mtcp, tcp_stream *cur_stream, uint32_t cur_ts)
 #endif
 			RemoveFromRTOList(mtcp, cur_stream);
 		}
+		/* Both directions ended cleanly: a held stream must not idle out
+		 * into an error (orderly CLOSED leaves in DestroyTCPStream). */
+		if (CONFIG.tcp_timeout > 0)
+			RemoveFromTimeoutList(mtcp, cur_stream);
 
 		cur_stream->on_timewait_list = TRUE;
 		TAILQ_INSERT_TAIL(&mtcp->timewait_list, cur_stream, sndvar->timer_link);
@@ -166,8 +170,11 @@ UpdateRetransmissionTimer(mtcp_manager_t mtcp,
 	}
 
 	/* Reset retransmission timeout */
-	if (TCP_SEQ_GT(cur_stream->snd_nxt, cur_stream->sndvar->snd_una)) {
-		/* there are packets sent but not acked */
+	if (TCP_SEQ_GT(cur_stream->snd_nxt, cur_stream->sndvar->snd_una) ||
+			(cur_stream->sndvar->is_fin_sent &&
+			 TCP_SEQ_LEQ(cur_stream->sndvar->snd_una, cur_stream->sndvar->fss))) {
+		/* there are packets sent but not acked, or a sent FIN: a fast
+		 * retransmission may have rewound snd_nxt to the FIN's sequence */
 		/* update rto timestamp */
 		cur_stream->sndvar->ts_rto = cur_ts + cur_stream->sndvar->rto;
 		AddtoRTOList(mtcp, cur_stream);
@@ -203,19 +210,11 @@ HandleRTO(mtcp_manager_t mtcp, uint32_t cur_ts, tcp_stream *cur_stream)
 	} else {
 		/* if it exceeds the threshold, destroy and notify to application */
 		TRACE_RTO("Stream %d: Exceed MAX_RTX\n", cur_stream->id);
-		if (cur_stream->state < TCP_ST_ESTABLISHED) {
-			cur_stream->state = TCP_ST_CLOSED;
-			cur_stream->close_reason = TCP_CONN_FAIL;
-			DestroyTCPStream(mtcp, cur_stream);
-		} else {
-			cur_stream->state = TCP_ST_CLOSED;
-			cur_stream->close_reason = TCP_CONN_LOST;
-			if (cur_stream->socket) {
-				RaiseErrorEvent(mtcp, cur_stream);
-			} else {
-				DestroyTCPStream(mtcp, cur_stream);
-			}
-		}
+		/* A held stream reports the error until the application's close. */
+		cur_stream->close_reason = cur_stream->state < TCP_ST_ESTABLISHED ?
+				TCP_CONN_FAIL : TCP_CONN_LOST;
+		cur_stream->state = TCP_ST_CLOSED;
+		DestroyTCPStream(mtcp, cur_stream);
 
 		return ERROR;
 	}
@@ -264,15 +263,11 @@ HandleRTO(mtcp_manager_t mtcp, uint32_t cur_ts, tcp_stream *cur_stream)
 	if (cur_stream->state == TCP_ST_SYN_SENT) {
 		/* SYN lost */
 		if (cur_stream->sndvar->nrtx > TCP_MAX_SYN_RETRY) {
-			cur_stream->state = TCP_ST_CLOSED;
 			cur_stream->close_reason = TCP_CONN_FAIL;
+			cur_stream->state = TCP_ST_CLOSED;
 			TRACE_RTO("Stream %d: SYN retries exceed maximum retries.\n",
 					cur_stream->id);
-			if (cur_stream->socket) {
-				RaiseErrorEvent(mtcp, cur_stream);
-			} else {
-				DestroyTCPStream(mtcp, cur_stream);
-			}
+			DestroyTCPStream(mtcp, cur_stream);
 
 			return ERROR;
 		}
@@ -467,8 +462,12 @@ CheckTimewaitExpire(mtcp_manager_t mtcp, uint32_t cur_ts, int thresh)
 					walk->on_timewait_list = FALSE;
 					mtcp->timewait_list_cnt--;
 
-					walk->state = TCP_ST_CLOSED;
+					/* A held stream stays in TIME_WAIT until its close. */
+					if (__atomic_load_n(&walk->app_owned, __ATOMIC_ACQUIRE) &&
+							!walk->released)
+						continue;
 					walk->close_reason = TCP_ACTIVE_CLOSE;
+					walk->state = TCP_ST_CLOSED;
 					TRACE_STATE("Stream %d: TCP_ST_CLOSED\n", walk->id);
 					DestroyTCPStream(mtcp, walk);
 				}
@@ -507,13 +506,10 @@ CheckConnectionTimeout(mtcp_manager_t mtcp, uint32_t cur_ts, int thresh)
 			walk->on_timeout_list = FALSE;
 			TAILQ_REMOVE(&mtcp->timeout_list, walk, sndvar->timeout_link);
 			mtcp->timeout_list_cnt--;
-			walk->state = TCP_ST_CLOSED;
 			walk->close_reason = TCP_TIMEDOUT;
-			if (walk->socket) {
-				RaiseErrorEvent(mtcp, walk);
-			} else {
-				DestroyTCPStream(mtcp, walk);
-			}
+			walk->state = TCP_ST_CLOSED;
+			/* A held stream reports the error until its close. */
+			DestroyTCPStream(mtcp, walk);
 		} else {
 			break;
 		}

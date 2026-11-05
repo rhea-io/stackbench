@@ -139,6 +139,12 @@ mtcp_getsock_abort(mctx_t mctx, int sockid);
 int
 mtcp_abort(mctx_t mctx, int sockid);
 
+/* TCP write half-close: how must be SHUT_WR (SHUT_RD and SHUT_RDWR fail with
+ * EOPNOTSUPP). FIN follows all data accepted for sending, later writes fail
+ * with EPIPE, and received data stays readable until the peer's FIN. */
+int
+mtcp_shutdown(mctx_t mctx, int sockid, int how);
+
 /** Returns the current address to which the socket sockfd is bound
  * @param [in] mctx: mtcp context
  * @param [in] addr: address buffer to be filled
