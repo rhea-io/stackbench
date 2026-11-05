@@ -29,13 +29,16 @@ let
 
       # SIMULATED regression tests (tests/CMakeLists.txt, run with ctest):
       # libtas and the slow-path connection lists against in-memory queues and
-      # stubbed kernel/NIC hooks, built with this configuration's toolchain and
-      # build type. In a sanitizer configuration the test binaries only link
-      # the sanitizer runtime (allocation and libc interceptors); the test
-      # sources and the TAS sources they compile directly are not
-      # instrumented, so a passing sanitizer variant is not sanitizer evidence
-      # for that code. No DPDK EAL, hugepages, NIC or running TAS is needed.
-      # Fails if any registered test fails or none is registered.
+      # stubbed kernel/NIC hooks, built with this configuration's toolchain,
+      # build type, profiling flags and sanitizer. The test sources and the
+      # TAS sources they compile directly (libtas conn.c and init.c, slow-path
+      # appif_ctx.c, cc.c and tcp.c) are compiled with -fsanitize=<sanitizer>
+      # like the package's own targets; the check fails if
+      # build/compile_commands.json is missing or empty, lists no test-target
+      # compile command, or has any test-target compile command without it.
+      # UBSan reports abort the test. No DPDK EAL, hugepages, NIC or running
+      # TAS is needed. Fails if any registered test fails or none is
+      # registered.
       simulatedTests = tas: tas.overrideAttrs (_old: {
         pname = "tas-simulated-tests";
         configurePhase = configureTAS "-DTAS_TESTS=ON";
@@ -43,7 +46,20 @@ let
         checkPhase = ''
           runHook preCheck
           echo "SIMULATED: hardware-free TAS regression tests (in-memory queues, stubbed kernel/NIC hooks); not real-backend evidence"
-          ctest --test-dir build --output-on-failure --no-tests=error --output-log ctest.log
+        '' + pkgs.lib.optionalString (sanitizer != "") ''
+          if [ ! -f build/compile_commands.json ] || [ ! -s build/compile_commands.json ]; then
+            echo "build/compile_commands.json is missing or empty; cannot verify test targets are compiled with -fsanitize=${sanitizer}" >&2
+            exit 1
+          fi
+          total=$(grep -c '"command".*tests/CMakeFiles/' build/compile_commands.json || true)
+          missing=$(grep '"command".*tests/CMakeFiles/' build/compile_commands.json | grep -cvF -- '-fsanitize=${sanitizer}' || true)
+          echo "test-target compile commands with -fsanitize=${sanitizer}: $((total - missing)) of $total"
+          if [ "''${total:-0}" -eq 0 ] || [ "$missing" -ne 0 ]; then
+            echo "test targets are not compiled with -fsanitize=${sanitizer}" >&2
+            exit 1
+          fi
+        '' + ''
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ctest --test-dir build --output-on-failure --no-tests=error --output-log ctest.log
           runHook postCheck
         '';
         installPhase = ''
