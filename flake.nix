@@ -190,9 +190,7 @@
               gvisor = clickhouse.gvisor;
               make = clickhouse.makeClickHouse;
             };
-            tensorflow-serving = {
-              inherit (tensorflow-serving) default stock linux model client tests make;
-            };
+            tensorflow-serving = tensorflow-serving;
             masstree = {
               default = masstree.default;
               gvisor = masstree.gvisor;
