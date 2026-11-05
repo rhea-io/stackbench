@@ -175,6 +175,7 @@ enum {
 	KSYS_TCP_RECV_DONE,
 	KSYS_TCP_CLOSE,
 	KSYS_TCP_LISTEN,
+	KSYS_TCP_SHUTDOWN,
 	KSYS_NR,
 };
 
@@ -322,6 +323,20 @@ static inline void
 ksys_tcp_listen(struct bsys_desc *d, struct ip_tuple *id, unsigned long cookie, int local)
 {
 	BSYS_DESC_3ARG(d, KSYS_TCP_LISTEN, id, cookie, local);
+}
+
+/**
+ * ksys_tcp_shutdown - closes the sending direction of a TCP connection
+ * @d: the syscall descriptor to program
+ * @handle: the TCP flow handle
+ *
+ * The FIN is sent as its own segment: everything sent before it must be
+ * acknowledged, otherwise the call returns -RET_AGAIN.
+ */
+static inline void
+ksys_tcp_shutdown(struct bsys_desc *d, hid_t handle)
+{
+	BSYS_DESC_1ARG(d, KSYS_TCP_SHUTDOWN, handle);
 }
 
 /*
@@ -500,6 +515,7 @@ extern long bsys_tcp_recv_done(hid_t handle, size_t len);
 extern long bsys_tcp_close(hid_t handle, int force);
 extern long bsys_tcp_listen(struct ip_tuple __user *id,
 					unsigned long cookie, int local);
+extern long bsys_tcp_shutdown(hid_t handle);
 
 struct dune_tf;
 extern void do_syscall(struct dune_tf *tf, uint64_t sysnr);

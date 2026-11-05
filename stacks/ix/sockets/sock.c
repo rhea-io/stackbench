@@ -22,6 +22,7 @@
 
 struct socket_list listen_chain = TAILQ_HEAD_INITIALIZER(listen_chain);
 struct socket_list active_chain[64];
+struct socket_list shutdown_chain[64];
 
 static inline bool is_sock_non_blocking(struct socket* sock) {
     return (sock->flags & SOF_NONBLOCK) == SOF_NONBLOCK;
@@ -33,6 +34,71 @@ static inline bool is_sock_rx_closed(struct socket* sock) {
 
 static inline bool is_sock_tx_closed(struct socket* sock) {
     return (sock->data.conn.flags & CONN_TX_CLOSED) == CONN_TX_CLOSED;
+}
+
+/* A reset connection still delivers its buffered data, then its error. */
+static inline bool is_sock_readable(struct socket* sock) {
+    return sock->type == SOCK_CONNECTION &&
+        (sock->data.conn.status == SOC_CONNECTED || sock->data.conn.status == SOC_FAILED);
+}
+
+static inline int take_error(struct socket* sock) {
+    int error = sock->data.conn.error;
+
+    sock->data.conn.error = 0;
+    return error;
+}
+
+/* End of input: the pending error once, then 0 as on Linux. */
+static inline ssize_t recv_eof(struct socket* sock) {
+    int error = take_error(sock);
+
+    if (error) {
+        errno = error;
+        return -1;
+    }
+    return 0;
+}
+
+static int send_errno(struct socket* s) {
+    int error;
+
+    if (s->type != SOCK_CONNECTION)
+        return ENOTCONN;
+    if (s->data.conn.status == SOC_FAILED)
+        return (error = take_error(s)) ? error : EPIPE;
+    if (s->data.conn.status != SOC_CONNECTED)
+        return ENOTCONN;
+    return EPIPE;
+}
+
+/*
+ * s->entry links a connection into at most one per-core list: active_chain
+ * while it has unsubmitted data, or shutdown_chain while its FIN is retried.
+ * A NULL tqe_prev means neither.
+ */
+void ix_sock_unchain(struct socket* s) {
+    if (s->entry.tqe_prev == NULL)
+        return;
+
+    if (s->data.conn.flags & CONN_TX_SHUT_RETRY) {
+        s->data.conn.flags &= ~CONN_TX_SHUT_RETRY;
+        TAILQ_REMOVE(&shutdown_chain[coreid], s, entry);
+    } else {
+        TAILQ_REMOVE(&active_chain[coreid], s, entry);
+    }
+    s->entry.tqe_prev = NULL;
+}
+
+/* The connection cannot send or receive any more; report @error once. */
+void ix_sock_fail(struct socket* s, int error) {
+    s->data.conn.status = SOC_FAILED;
+    s->data.conn.error = error;
+    s->data.conn.flags |= CONN_RX_CLOSED | CONN_TX_CLOSED;
+    s->data.conn.flags &= ~CONN_TX_SHUT_PENDING;
+    /* Unsent data is lost; the socket can be freed by the next close. */
+    ix_sock_unchain(s);
+    ix_epoll_set(s, EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP);
 }
 
 static inline size_t copy_to_buf(struct socket* sock, void *buf, size_t len, int flags) {
@@ -97,6 +163,7 @@ void ix_sock_init(struct socket* s, bool nonblocking) {
     s->ep_events = 0;
 
     memset(&s->data, 0, sizeof(s->data));
+    s->entry.tqe_prev = NULL;
 
     TAILQ_INIT(&s->epolls);
 
@@ -124,6 +191,11 @@ int ix_sock_close(struct socket* s) {
             socket_unlock(s);
             return 1; /* The outstanding close return owns fd/socket cleanup. */
         }
+
+        /* The full close below supersedes a pending write half-close. */
+        s->data.conn.flags &= ~CONN_TX_SHUT_PENDING;
+        if (s->data.conn.flags & CONN_TX_SHUT_RETRY)
+            ix_sock_unchain(s);
 
         bool close_now = s->data.conn.status == SOC_FAILED || s->data.conn.send_buf_len == 0;
         s->data.conn.status = s->data.conn.status == SOC_FAILED ? SOC_FAILED : SOC_CLOSED;
@@ -163,32 +235,42 @@ int ix_sock_close(struct socket* s) {
 }
 
 int ix_sock_shutdown(struct socket* sock, int how) {
-    if (sock->type != SOCK_CONNECTION) {
-        errno = ENOTSOCK;
-        return -1;
-    }
+    hid_t handle;
 
-    if (sock->data.conn.status != SOC_CONNECTED) {
-        errno = ENOTCONN;
-        return -1;
-    }
-
-    if (how != SHUT_WR) {
+    if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) {
         errno = EINVAL;
         return -1;
     }
 
-    /* This API currently queues a full native close, not tcp_shutdown().
-     * Consume that close once without changing its existing wire semantics. */
-    if (!(sock->data.conn.flags & CONN_CLOSE_QUEUED) && sock->data.conn.handle != -1) {
-        hid_t handle = sock->data.conn.handle;
-        int force = (sock->flags & SOF_LINGER) ? 1 : 0;
-
-        sock->data.conn.flags |= CONN_CLOSE_QUEUED;
-        socket_unlock(sock);
-        ix_tcp_close(handle, force);
-        socket_lock(sock);
+    /* Only the native write half-close exists; never substitute a close. */
+    if (how != SHUT_WR) {
+        errno = EOPNOTSUPP;
+        return -1;
     }
+
+    if (sock->type != SOCK_CONNECTION || sock->data.conn.status != SOC_CONNECTED) {
+        errno = ENOTCONN;
+        return -1;
+    }
+
+    if (is_sock_tx_closed(sock)) {
+        return 0;
+    }
+
+    sock->data.conn.flags |= CONN_TX_CLOSED;
+    ix_epoll_set(sock, EPOLLOUT | (is_sock_rx_closed(sock) ? EPOLLHUP : 0));
+
+    /* The FIN follows all accepted data; on_tcp_sent issues it once the
+     * last byte is acknowledged. */
+    if (sock->data.conn.send_buf_len) {
+        sock->data.conn.flags |= CONN_TX_SHUT_PENDING;
+        return 0;
+    }
+
+    handle = sock->data.conn.handle;
+    socket_unlock(sock);
+    ix_tcp_shutdown(handle);
+    socket_lock(sock);
 
     return 0;
 }
@@ -216,6 +298,14 @@ int ix_sock_connect(int fd, struct socket* s, const struct sockaddr *addr, sockl
 
     if (s->type == SOCK_CONNECTION && s->data.conn.status == SOC_CONNECTING) {
         errno = EALREADY;
+        return -1;
+    }
+
+    /* As on Linux, a failed attempt reports its error, then ECONNABORTED. */
+    if (s->type == SOCK_CONNECTION && s->data.conn.status == SOC_FAILED) {
+        errno = take_error(s);
+        if (!errno)
+            errno = ECONNABORTED;
         return -1;
     }
 
@@ -258,6 +348,13 @@ int ix_sock_connect(int fd, struct socket* s, const struct sockaddr *addr, sockl
             ix_loop();
             socket_lock(s);
         } while (s->data.conn.status == SOC_CONNECTING);
+
+        if (s->data.conn.status != SOC_CONNECTED) {
+            errno = take_error(s);
+            if (!errno)
+                errno = ECONNABORTED;
+            return -1;
+        }
     }
     return 0;
 }
@@ -334,12 +431,14 @@ int ix_sock_accept(struct socket *s, struct sockaddr *addr, socklen_t *addrlen) 
     new_sock->type = SOCK_CONNECTION;
     new_sock->ep_events = 0;
     new_sock->flags = 0;
+    new_sock->entry.tqe_prev = NULL;
 
     memcpy(&new_sock->addr, &s->addr, sizeof(struct sockaddr_in));
 
     new_sock->data.conn.handle = candidate->handle;
     new_sock->data.conn.status = SOC_CONNECTED;
     new_sock->data.conn.flags = 0;
+    new_sock->data.conn.error = 0;
 
     // TODO(minhuw): consider endian here?
     new_sock->data.conn.remote.sin_family = AF_INET;
@@ -421,8 +520,7 @@ int ix_sock_getsockopt(struct socket* s, int level, int optname, void *optval, s
     } else if (level == SOL_SOCKET && (optname == SO_RCVBUF || optname == SO_SNDBUF)) {
         res = 1024 * 1024;
     } else if (level == SOL_SOCKET && optname == SO_ERROR) {
-        // pretend we are always correct.
-        res = 0;
+        res = s->type == SOCK_CONNECTION ? take_error(s) : 0;
     } else {
         errno = ENOTSUP;
         ret = -1;
@@ -469,7 +567,7 @@ int ix_sock_recvmsg(struct socket* s, struct msghdr *msg, int flags) {
     size_t i, ret = 0, len = 0;
     struct iovec* iov;
 
-    if (s->type != SOCK_CONNECTION || s->data.conn.status != SOC_CONNECTED) {
+    if (!is_sock_readable(s)) {
         errno = ENOTCONN;
         return -1;
     }
@@ -480,7 +578,7 @@ int ix_sock_recvmsg(struct socket* s, struct msghdr *msg, int flags) {
 
     if (STAILQ_EMPTY(&s->data.conn.recv)) {
         if (is_sock_rx_closed(s)) {
-            return 0;
+            return recv_eof(s);
         }
         if (is_sock_non_blocking(s)) {
             socket_unlock(s);
@@ -495,6 +593,10 @@ int ix_sock_recvmsg(struct socket* s, struct msghdr *msg, int flags) {
                 ix_loop();
                 socket_lock(s);
             } while (STAILQ_EMPTY(&s->data.conn.recv) && !is_sock_rx_closed(s));
+
+            if (STAILQ_EMPTY(&s->data.conn.recv)) {
+                return recv_eof(s);
+            }
         }
     }
 
@@ -529,7 +631,7 @@ static inline ssize_t send_simple(struct socket* s, void* buf, size_t len, int f
 
     if (s->type != SOCK_CONNECTION || s->data.conn.status != SOC_CONNECTED || is_sock_tx_closed(s)) {
         log_info("send error!, s: %p, s->type: %d, s->data.conn.status: %d, sock->data.conn.flags: %d\n", s, s->type, s->data.conn.status, s->data.conn.flags);
-        errno = ENOTCONN;
+        errno = send_errno(s);
         return -1;
     }
 
@@ -565,6 +667,11 @@ static inline ssize_t send_simple(struct socket* s, void* buf, size_t len, int f
                 ix_loop();
                 socket_lock(s);
             } while (s->data.conn.send_buf_len == SND_BUF_SIZE && s->data.conn.status == SOC_CONNECTED);
+
+            if (s->data.conn.status != SOC_CONNECTED) {
+                errno = send_errno(s);
+                return -1;
+            }
         }
     }
 
@@ -610,7 +717,7 @@ static inline ssize_t sendmsg_simple(struct socket* s, const struct msghdr *msg,
     struct iovec* iov;
 
     if (s->type != SOCK_CONNECTION || s->data.conn.status != SOC_CONNECTED || is_sock_tx_closed(s)) {
-        errno = ENOTCONN;
+        errno = send_errno(s);
         return -1;
     }
 
@@ -636,6 +743,11 @@ static inline ssize_t sendmsg_simple(struct socket* s, const struct msghdr *msg,
                 ix_loop();
                 socket_lock(s);
             } while (s->data.conn.send_buf_len == SND_BUF_SIZE && s->data.conn.status == SOC_CONNECTED);
+
+            if (s->data.conn.status != SOC_CONNECTED) {
+                errno = send_errno(s);
+                return -1;
+            }
         }
     }
 
@@ -674,7 +786,7 @@ static inline ssize_t recv_simple(struct socket* sock, void* buf, size_t len, in
     size_t recvd = 0, size;
     struct sock_buf* sb;
 
-    if (sock->type != SOCK_CONNECTION || sock->data.conn.status != SOC_CONNECTED) {
+    if (!is_sock_readable(sock)) {
         errno = ENOTCONN;
         return -1;
     }
@@ -685,7 +797,7 @@ static inline ssize_t recv_simple(struct socket* sock, void* buf, size_t len, in
 
     if (STAILQ_EMPTY(&sock->data.conn.recv)) {
         if (is_sock_rx_closed(sock)) {
-            return 0;
+            return recv_eof(sock);
         }
         if (is_sock_non_blocking(sock)) {
             socket_unlock(sock);
@@ -699,15 +811,10 @@ static inline ssize_t recv_simple(struct socket* sock, void* buf, size_t len, in
                 log_debug("blocking recv another try\n");
                 ix_loop();
                 socket_lock(sock);
-            } while (STAILQ_EMPTY(&sock->data.conn.recv) && sock->data.conn.status == SOC_CONNECTED);
+            } while (STAILQ_EMPTY(&sock->data.conn.recv) && !is_sock_rx_closed(sock));
 
-            if (sock->type != SOCK_CONNECTION || sock->data.conn.status != SOC_CONNECTED) {
-                errno = ENOTCONN;
-                return -1;
-            }
-
-            if (STAILQ_EMPTY(&sock->data.conn.recv) && is_sock_rx_closed(sock)) {
-                return 0;
+            if (STAILQ_EMPTY(&sock->data.conn.recv)) {
+                return recv_eof(sock);
             }
         }
     }

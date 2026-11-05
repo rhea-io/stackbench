@@ -1,0 +1,81 @@
+#pragma once
+
+/*
+ * SIMULATED harness shared by the dataplane side (sim_dp.c, sim_api.c,
+ * sim_syscall.c, sim_timer.c), the socket side (sim_kern.c) and the test.
+ * There is no NIC, no EAL and no hugepage: segments IX transmits go to a
+ * scripted peer, the peer's segments enter the real tcp_input() once per
+ * kern_sys_bpoll(), and the timer wheel runs on a manual clock that each
+ * poll advances by one step.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define SIM_IX_IP 0x0a000001u   /* 10.0.0.1, host order */
+#define SIM_PEER_IP 0x0a000002u /* 10.0.0.2 */
+#define SIM_MSS 1460
+#define SIM_SND_BUF 8192           /* the socket send ring and lwIP snd_buf */
+#define SIM_RCV_WND (4 * SIM_MSS)  /* IX's receive window (TCP_WND) */
+#define SIM_RX_MAX (1u << 20)
+
+enum sim_peer_listen {
+    SIM_PEER_CLOSED = 0, /* the peer opens the connection */
+    SIM_PEER_ACCEPT,     /* answers IX's SYN with SYN-ACK */
+    SIM_PEER_REFUSE,     /* answers IX's SYN with RST */
+};
+
+struct sim_peer {
+    uint16_t port;    /* the peer's own port */
+    uint16_t ix_port; /* IX's port of the connection */
+    int listen;       /* enum sim_peer_listen */
+
+    /* The network to IX is lossless, so the peer never retransmits. */
+    uint32_t iss, snd_nxt, snd_una, rcv_nxt;
+    uint32_t right_edge; /* of IX's receive window */
+    uint32_t adv_edge;   /* of the window the peer advertised */
+    uint16_t wnd;        /* window the peer advertises */
+    int auto_ack;        /* ACK every IX segment with data or FIN */
+    int drop_fin;        /* lose this many of IX's FIN segments */
+
+    unsigned char *tx; /* queued data, sent as IX's window allows */
+    size_t tx_len, tx_off;
+    int fin_queued, fin_sent;
+
+    unsigned char *rx; /* in-order bytes received from IX */
+    size_t rx_len;
+
+    int established, wnd_known, got_fin, got_rst, refused;
+    uint32_t fin_seq;
+    /* Counted where IX emits them. */
+    unsigned data_segs, fin_segs, fin_data_segs, fin_early_segs;
+    unsigned fins_dropped, beyond_window;
+    unsigned wnd_updates; /* pure ACKs from IX that opened its window */
+};
+
+void sim_dp_init(void);
+void sim_socket_init(void);
+uint64_t sim_now(void);
+void sim_advance_us(uint64_t us);
+void sim_set_step_us(uint64_t us);
+
+void sim_peer_init(struct sim_peer *p, uint16_t port);
+void sim_peer_fini(struct sim_peer *p);
+void sim_peer_connect(struct sim_peer *p, uint16_t ix_port);
+void sim_peer_send(struct sim_peer *p, const void *data, size_t len);
+void sim_peer_fin(struct sim_peer *p);
+void sim_peer_rst(struct sim_peer *p);
+void sim_peer_ack(struct sim_peer *p);
+
+/* lwIP state of the peer's connection, "NONE" once IX freed its PCB. */
+const char *sim_pcb_state(const struct sim_peer *p);
+int sim_pcbs(void);
+
+struct sim_allocs {
+    long tcp_pcb, tcp_pcb_listen, tcp_seg, pbuf, pbuf_payload, api, id;
+    long sockets; /* every socket-layer pool object */
+};
+void sim_dp_allocs(struct sim_allocs *a);
+long sim_socket_allocs(void);
+/* Fail the next @n payload-pbuf allocations (a FIN's header pbuf). */
+void sim_fail_payload_allocs(int n);

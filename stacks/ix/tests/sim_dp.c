@@ -1,0 +1,606 @@
+/*
+ * SIMULATED dataplane environment: globals normally set up by the EAL boot,
+ * a lossless in-memory network and a scripted TCP peer. Segments the real
+ * lwIP sources emit are captured by tcp_output_packet()/ip_output_hinted()
+ * and the peer's segments enter the real tcp_input() from
+ * eth_process_recv(), once per kern_sys_bpoll().
+ */
+#include <assert.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <ix/cfg.h>
+#include <ix/control_plane.h>
+#include <ix/cpu.h>
+#include <ix/dpdk.h>
+#include <ix/ethfg.h>
+#include <ix/ethqueue.h>
+#include <ix/log.h>
+#include <ix/syscall.h>
+#include <ix/timer.h>
+
+#include <lwip/memp.h>
+#include <lwip/pbuf.h>
+#undef IP_MF
+#undef IP_DF
+#undef IP_RF
+#undef IP_OFFMASK
+#include <lwip/tcp.h>
+#include <lwip/tcp_impl.h>
+
+#include "sim.h"
+
+struct utimer_list;
+
+void sim_api_init(void);
+void sim_timer_init(void);
+void sim_payload_alloc_exempt(int on);
+
+struct cfg_parameters CFG;
+__thread void *offset;
+void *percpu_offsets[NCPU];
+int cpu_count = 1;
+int cpus_active = 1;
+DEFINE_PERCPU(unsigned int, cpu_numa_node);
+DEFINE_PERCPU(int, cpu_id);
+DEFINE_PERCPU(unsigned int, cpu_nr);
+DEFINE_PERCPU(volatile struct command_struct *, cp_cmd);
+DECLARE_PERCPU(void *, usys_iomap);
+
+struct eth_fg *fgs[ETH_MAX_TOTAL_FG + NCPU];
+int nr_flow_groups[RTE_MAX_ETHPORTS];
+uint8_t dpdk_rss_key[RSS_KEY_MAX_LEN];
+uint32_t dpdk_rss_key_len;
+struct rte_mempool *dpdk_pool;
+
+__thread bool log_is_early_boot;
+int max_loglevel = LOG_WARN;
+
+/* Linked without the IX linker script, .percpu is an unallocated section
+ * at address 0 as in production: variables are offsets into this block. */
+static unsigned char percpu_space[1 << 20] __attribute__((aligned(4096)));
+static struct eth_fg sim_fg;
+static struct command_struct sim_cmd;
+static uint64_t sim_step_us = 1000;
+
+void logk(int level, const char *fmt, ...)
+{
+	va_list ap;
+
+	if (level > max_loglevel || level == LOG_CONT)
+		return;
+	va_start(ap, fmt);
+	fprintf(stderr, "ix<%d>: ", level);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+}
+
+void cpu_do_bookkeeping(void)
+{
+}
+
+void cp_idle(void)
+{
+	abort();
+}
+
+void eth_fg_assign_to_cpu(bitmap_ptr fg_bitmap, int cpu)
+{
+	abort();
+}
+
+/* Only its address is taken (sys_timer_init), never in this test. */
+DEFINE_PERCPU(char, utimers);
+
+int utimer_init(struct utimer_list *tl, void *udata)
+{
+	abort();
+}
+
+int utimer_arm(struct utimer_list *tl, int timer_id, uint64_t delay)
+{
+	abort();
+}
+
+void *page_alloc_contig_on_node(unsigned int nr, int numa_node)
+{
+	abort();
+}
+
+void page_free_contig(void *addr, unsigned int nr)
+{
+	abort();
+}
+
+/* Connections always have a local address here. */
+struct netif *ip_route(ip_addr_t *dest)
+{
+	abort();
+}
+
+long bsys_udp_send(void *addr, size_t len, struct ip_tuple *id, unsigned long cookie)
+{
+	abort();
+}
+
+long bsys_udp_sendv(struct sg_entry *ents, unsigned int nrents, struct ip_tuple *id,
+		   unsigned long cookie)
+{
+	abort();
+}
+
+long bsys_udp_recv_done(void *iomap, uint64_t pkt_handle)
+{
+	abort();
+}
+
+/* ---- network ---- */
+
+struct sim_frame {
+	uint32_t src, dst; /* network order */
+	uint16_t len;
+	unsigned char seg[];
+};
+
+#define SIM_QUEUE 8192
+struct sim_queue {
+	struct sim_frame *f[SIM_QUEUE];
+	unsigned n;
+};
+
+static struct sim_queue to_peer, to_ix;
+static struct sim_peer *peers[16];
+
+static void enqueue(struct sim_queue *q, uint32_t src, uint32_t dst, const void *seg, size_t len)
+{
+	struct sim_frame *f = malloc(sizeof(*f) + len);
+
+	assert(f && q->n < SIM_QUEUE);
+	f->src = src;
+	f->dst = dst;
+	f->len = len;
+	memcpy(f->seg, seg, len);
+	q->f[q->n++] = f;
+}
+
+static struct sim_peer *route(uint16_t dport, uint16_t sport, u8_t flags)
+{
+	unsigned i;
+
+	for (i = 0; i < sizeof(peers) / sizeof(peers[0]); i++) {
+		struct sim_peer *p = peers[i];
+
+		if (!p || p->port != dport)
+			continue;
+		if (p->ix_port == sport || (p->ix_port == 0 && (flags & TCP_SYN)))
+			return p;
+	}
+	return NULL;
+}
+
+/* IX output for connections (data, ACK, SYN and FIN segments). */
+int tcp_output_packet(struct eth_fg *cur_fg, struct tcp_pcb *pcb, struct pbuf *p)
+{
+	unsigned char seg[2048];
+	struct tcp_hdr hdr;
+	struct sim_peer *peer;
+	unsigned plen;
+
+	assert(p->tot_len <= sizeof(seg));
+	assert(pbuf_copy_partial(p, seg, p->tot_len, 0) == p->tot_len);
+	memcpy(&hdr, seg, sizeof(hdr));
+	plen = p->tot_len - TCPH_HDRLEN(&hdr) * 4;
+
+	peer = route(ntohs(hdr.dest), ntohs(hdr.src), TCPH_FLAGS(&hdr));
+	if (peer && (TCPH_FLAGS(&hdr) & TCP_FIN)) {
+		peer->fin_segs++;
+		if (plen)
+			peer->fin_data_segs++;
+		/* Every byte before the FIN must already be acknowledged. */
+		if (ntohl(hdr.seqno) != pcb->lastack)
+			peer->fin_early_segs++;
+	}
+	if (peer && plen)
+		peer->data_segs++;
+
+	enqueue(&to_peer, pcb->local_ip.addr, pcb->remote_ip.addr, seg, p->tot_len);
+	return 0;
+}
+
+/* IX output without a connection: resets. */
+err_t ip_output_hinted(struct eth_fg *cur_fg, struct pbuf *p, ip_addr_t *src, ip_addr_t *dest,
+		       u8_t ttl, u8_t tos, u8_t proto, u8_t *addr_hint)
+{
+	unsigned char seg[2048];
+
+	assert(proto == IP_PROTO_TCP && p->tot_len <= sizeof(seg));
+	assert(pbuf_copy_partial(p, seg, p->tot_len, 0) == p->tot_len);
+	enqueue(&to_peer, src->addr, dest->addr, seg, p->tot_len);
+	return ERR_OK;
+}
+
+/* ---- peer ---- */
+
+static void peer_emit(struct sim_peer *p, u8_t flags, uint32_t seq, const void *data, size_t len)
+{
+	unsigned char seg[2048];
+	struct tcp_hdr *hdr = (struct tcp_hdr *) seg;
+	unsigned hlen = (flags & TCP_SYN) ? 24 : 20;
+
+	assert(hlen + len <= sizeof(seg));
+	memset(seg, 0, hlen);
+	hdr->src = htons(p->port);
+	hdr->dest = htons(p->ix_port);
+	hdr->seqno = htonl(seq);
+	hdr->ackno = htonl((flags & TCP_ACK) ? p->rcv_nxt : 0);
+	hdr->wnd = htons(p->wnd);
+	TCPH_HDRLEN_FLAGS_SET(hdr, hlen / 4, flags);
+	if (flags & TCP_SYN) {
+		/* MSS option; no window scaling and no timestamps. */
+		seg[20] = 2;
+		seg[21] = 4;
+		seg[22] = SIM_MSS >> 8;
+		seg[23] = SIM_MSS & 0xff;
+	}
+	if (len)
+		memcpy(seg + hlen, data, len);
+	if (flags & TCP_ACK) {
+		/* The peer never shrinks the window it advertised. */
+		if (TCP_SEQ_GT(p->rcv_nxt + p->wnd, p->adv_edge))
+			p->adv_edge = p->rcv_nxt + p->wnd;
+	}
+	enqueue(&to_ix, htonl(SIM_PEER_IP), htonl(SIM_IX_IP), seg, hlen + len);
+}
+
+void sim_peer_init(struct sim_peer *p, uint16_t port)
+{
+	unsigned i;
+
+	memset(p, 0, sizeof(*p));
+	p->port = port;
+	p->iss = 0x10000000u + port;
+	p->snd_nxt = p->snd_una = p->iss;
+	p->wnd = 65535;
+	p->auto_ack = 1;
+	p->rx = malloc(SIM_RX_MAX);
+	assert(p->rx);
+	for (i = 0; i < sizeof(peers) / sizeof(peers[0]); i++) {
+		if (!peers[i]) {
+			peers[i] = p;
+			return;
+		}
+	}
+	abort();
+}
+
+void sim_peer_fini(struct sim_peer *p)
+{
+	unsigned i;
+
+	for (i = 0; i < sizeof(peers) / sizeof(peers[0]); i++)
+		if (peers[i] == p)
+			peers[i] = NULL;
+	free(p->tx);
+	free(p->rx);
+	p->tx = NULL;
+	p->rx = NULL;
+}
+
+void sim_peer_connect(struct sim_peer *p, uint16_t ix_port)
+{
+	p->ix_port = ix_port;
+	peer_emit(p, TCP_SYN, p->iss, NULL, 0);
+	p->snd_nxt = p->iss + 1;
+}
+
+void sim_peer_send(struct sim_peer *p, const void *data, size_t len)
+{
+	p->tx = realloc(p->tx, p->tx_len + len);
+	assert(p->tx);
+	memcpy(p->tx + p->tx_len, data, len);
+	p->tx_len += len;
+}
+
+void sim_peer_fin(struct sim_peer *p)
+{
+	p->fin_queued = 1;
+}
+
+void sim_peer_rst(struct sim_peer *p)
+{
+	peer_emit(p, TCP_RST | TCP_ACK, p->snd_nxt, NULL, 0);
+	p->established = 0;
+}
+
+void sim_peer_ack(struct sim_peer *p)
+{
+	peer_emit(p, TCP_ACK, p->snd_nxt, NULL, 0);
+}
+
+/* Send queued data within IX's window, then the FIN. */
+static void peer_transmit(struct sim_peer *p)
+{
+	if (!p->established)
+		return;
+
+	while (p->tx_off < p->tx_len) {
+		s32_t space = (s32_t) (p->right_edge - p->snd_nxt);
+		size_t n = p->tx_len - p->tx_off;
+
+		if (space <= 0)
+			break;
+		if (n > SIM_MSS)
+			n = SIM_MSS;
+		if (n > (size_t) space)
+			n = space;
+		peer_emit(p, TCP_ACK | TCP_PSH, p->snd_nxt, p->tx + p->tx_off, n);
+		p->snd_nxt += n;
+		p->tx_off += n;
+	}
+
+	if (p->fin_queued && !p->fin_sent && p->tx_off == p->tx_len) {
+		peer_emit(p, TCP_FIN | TCP_ACK, p->snd_nxt, NULL, 0);
+		p->snd_nxt++;
+		p->fin_sent = 1;
+	}
+}
+
+static void peer_input(struct sim_peer *p, const struct sim_frame *f)
+{
+	struct tcp_hdr hdr;
+	const unsigned char *data;
+	uint32_t seq, ack, edge;
+	unsigned plen;
+	u8_t flags;
+	int need_ack = 0;
+
+	memcpy(&hdr, f->seg, sizeof(hdr));
+	flags = TCPH_FLAGS(&hdr);
+	seq = ntohl(hdr.seqno);
+	ack = ntohl(hdr.ackno);
+	data = f->seg + TCPH_HDRLEN(&hdr) * 4;
+	plen = f->len - TCPH_HDRLEN(&hdr) * 4;
+
+	if ((flags & TCP_FIN) && p->drop_fin > 0) {
+		p->drop_fin--;
+		p->fins_dropped++;
+		return;
+	}
+
+	if (flags & TCP_RST) {
+		p->got_rst = 1;
+		p->established = 0;
+		return;
+	}
+
+	if (flags & TCP_SYN) {
+		if (flags & TCP_ACK) {
+			/* IX accepted our SYN. */
+			p->rcv_nxt = seq + 1;
+			p->snd_una = ack;
+			p->right_edge = ack + ntohs(hdr.wnd);
+			p->established = 1;
+			sim_peer_ack(p);
+			return;
+		}
+		if (p->listen == SIM_PEER_REFUSE) {
+			p->ix_port = ntohs(hdr.src);
+			p->rcv_nxt = seq + 1;
+			peer_emit(p, TCP_RST | TCP_ACK, 0, NULL, 0);
+			p->ix_port = 0;
+			p->refused++;
+			return;
+		}
+		assert(p->listen == SIM_PEER_ACCEPT);
+		p->ix_port = ntohs(hdr.src);
+		p->rcv_nxt = seq + 1;
+		peer_emit(p, TCP_SYN | TCP_ACK, p->iss, NULL, 0);
+		p->snd_nxt = p->iss + 1;
+		/* IX's window is known from its ACK of the SYN-ACK. */
+		p->right_edge = p->snd_nxt;
+		return;
+	}
+
+	if (flags & TCP_ACK) {
+		if (TCP_SEQ_GT(ack, p->snd_una))
+			p->snd_una = ack;
+		if (!p->established && ack == p->snd_nxt && p->listen == SIM_PEER_ACCEPT)
+			p->established = 1;
+		edge = ack + ntohs(hdr.wnd);
+		if (TCP_SEQ_GT(edge, p->right_edge)) {
+			if (p->established && p->wnd_known && plen == 0 && !(flags & TCP_FIN))
+				p->wnd_updates++;
+			p->right_edge = edge;
+		}
+		if (p->established)
+			p->wnd_known = 1;
+	}
+
+	if (plen) {
+		uint32_t end = seq + plen;
+
+		if (TCP_SEQ_GT(end, p->adv_edge))
+			p->beyond_window++;
+		if (TCP_SEQ_LEQ(seq, p->rcv_nxt) && TCP_SEQ_GT(end, p->rcv_nxt)) {
+			unsigned skip = p->rcv_nxt - seq;
+
+			assert(p->rx_len + plen - skip <= SIM_RX_MAX);
+			memcpy(p->rx + p->rx_len, data + skip, plen - skip);
+			p->rx_len += plen - skip;
+			p->rcv_nxt = end;
+		}
+		need_ack = 1;
+	}
+
+	if (flags & TCP_FIN) {
+		uint32_t fin = seq + plen;
+
+		if (fin == p->rcv_nxt) {
+			p->rcv_nxt++;
+			p->got_fin = 1;
+			p->fin_seq = fin;
+		}
+		need_ack = 1;
+	}
+
+	if (need_ack && p->auto_ack)
+		sim_peer_ack(p);
+}
+
+static void deliver_to_ix(void)
+{
+	struct sim_queue q = to_ix;
+	unsigned i;
+
+	to_ix.n = 0;
+	for (i = 0; i < q.n; i++) {
+		struct sim_frame *f = q.f[i];
+		struct pbuf *p;
+		ipX_addr_t src, dst;
+
+		sim_payload_alloc_exempt(1);
+		p = pbuf_alloc(PBUF_RAW, f->len, PBUF_RAM);
+		sim_payload_alloc_exempt(0);
+		assert(p);
+		memcpy(p->payload, f->seg, f->len);
+		src.addr = f->src;
+		dst.addr = f->dst;
+		tcp_input(&sim_fg, p, &src, &dst);
+		free(f);
+	}
+}
+
+int eth_process_poll(void)
+{
+	sim_advance_us(sim_step_us);
+	return 0;
+}
+
+int eth_process_recv(void)
+{
+	struct sim_queue q;
+	unsigned i;
+
+	/* Peers send first, so their FIN can cross one IX sent this pass. */
+	for (i = 0; i < sizeof(peers) / sizeof(peers[0]); i++)
+		if (peers[i])
+			peer_transmit(peers[i]);
+
+	q = to_peer;
+	to_peer.n = 0;
+	for (i = 0; i < q.n; i++) {
+		struct sim_frame *f = q.f[i];
+		struct tcp_hdr hdr;
+		struct sim_peer *p;
+
+		memcpy(&hdr, f->seg, sizeof(hdr));
+		p = route(ntohs(hdr.dest), ntohs(hdr.src), TCPH_FLAGS(&hdr));
+		if (p)
+			peer_input(p, f);
+		free(f);
+	}
+
+	deliver_to_ix();
+	return 0;
+}
+
+void eth_process_send(void)
+{
+}
+
+void sim_set_step_us(uint64_t us)
+{
+	sim_step_us = us;
+}
+
+/* ---- inspection ---- */
+
+static struct tcp_pcb *find_pcb(uint16_t ix_port, uint16_t peer_port)
+{
+	struct hlist_node *cur, *n;
+
+	hlist_for_each(&sim_fg.active_buckets, cur) {
+		struct tcp_hash_entry *he = hlist_entry(cur, struct tcp_hash_entry, hash_link);
+
+		hlist_for_each(&he->pcbs, n) {
+			struct tcp_pcb *pcb = hlist_entry(n, struct tcp_pcb, link);
+
+			if (pcb->local_port == ix_port && pcb->remote_port == peer_port)
+				return pcb;
+		}
+	}
+	hlist_for_each(&sim_fg.tw_pcbs, n) {
+		struct tcp_pcb *pcb = hlist_entry(n, struct tcp_pcb, link);
+
+		if (pcb->local_port == ix_port && pcb->remote_port == peer_port)
+			return pcb;
+	}
+	return NULL;
+}
+
+const char *sim_pcb_state(const struct sim_peer *p)
+{
+	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
+
+	return pcb ? tcp_debug_state_str(pcb->state) : "NONE";
+}
+
+int sim_pcbs(void)
+{
+	struct hlist_node *cur, *n;
+	int count = 0;
+
+	hlist_for_each(&sim_fg.active_buckets, cur) {
+		struct tcp_hash_entry *he = hlist_entry(cur, struct tcp_hash_entry, hash_link);
+
+		hlist_for_each(&he->pcbs, n)
+			count++;
+	}
+	hlist_for_each(&sim_fg.tw_pcbs, n)
+		count++;
+	return count;
+}
+
+void sim_dp_init(void)
+{
+	struct bsys_arr *arr;
+
+	CFG.host_addr.addr = SIM_IX_IP;
+	CFG.mtu = SIM_MSS + 40;
+	CFG.send_buffer = SIM_SND_BUF;
+	CFG.recv_buffer = SIM_RCV_WND;
+	CFG.num_cpus = 1;
+	CFG.cpu[0] = 0;
+	CFG.maximum_flow = 64;
+
+	/* Both production layouts: .percpu at address 0 (offsets), or as
+	 * ordinary data if a toolchain allocates it. */
+	if ((uintptr_t) &cpu_id < sizeof(percpu_space))
+		offset = percpu_space;
+	else
+		offset = NULL;
+	percpu_offsets[0] = offset;
+	percpu_get(cpu_id) = 0;
+	percpu_get(cpu_nr) = 0;
+	sim_cmd.cmd_id = CP_CMD_NOP;
+	percpu_get(cp_cmd) = &sim_cmd;
+
+	arr = calloc(1, sizeof(*arr) + 8192 * sizeof(struct bsys_desc));
+	assert(arr);
+	arr->max_len = 8192;
+	percpu_get(usys_arr) = arr;
+	percpu_get(usys_iomap) = arr;
+
+	sim_timer_init();
+
+	sim_fg.fg_id = 0;
+	sim_fg.cur_cpu = 0;
+	fgs[0] = &sim_fg;
+	fgs[ETH_MAX_TOTAL_FG] = &sim_fg; /* outbound_fg() of CPU 0 */
+	nr_flow_groups[0] = 1;
+	tcp_init(&sim_fg);
+
+	sim_api_init();
+}

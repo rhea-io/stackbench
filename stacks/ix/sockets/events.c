@@ -14,6 +14,22 @@ static void check_seq_invaraince(struct socket* sock) {
     || ((send_buf_end <= send_buf_off) && (send_buf_off <= send_buf_start)));
 }
 
+static int ret_errno(long ret) {
+    switch (-ret) {
+    case RET_NOMEM:
+        return ENOMEM;
+    case RET_NOBUFS:
+        return ENOBUFS;
+    case RET_INVAL:
+        return EINVAL;
+    case RET_CONNREFUSED:
+        return ECONNREFUSED;
+    default:
+        /* A closed or invalid handle: the connection is gone. */
+        return ECONNRESET;
+    }
+}
+
 /* start of ksys return */
 void on_udp_send_return(struct socket* s, int ret) {
     panic("on_udp_send not supported yet.");
@@ -28,22 +44,24 @@ void on_udp_recv_done_return(struct socket* s, int ret) {
 }
 
 void on_tcp_connect_return(struct socket* s, long ret) {
-    if (ret < 0) {
-        s->data.conn.status = SOC_FAILED;
-        ix_epoll_set(s, EPOLLERR);
-    }
-    s->data.conn.status = SOC_CONNECTING;
-    s->data.conn.handle = ret;
-
     assert(s->id);
     free_id_tuple(s->id);
     s->id = NULL;
+
+    if (ret < 0) {
+        /* No native connection exists; close frees the socket directly. */
+        s->data.conn.handle = -1;
+        ix_sock_fail(s, ret_errno(ret));
+        return;
+    }
+    s->data.conn.status = SOC_CONNECTING;
+    s->data.conn.handle = ret;
 }
 
 void on_tcp_accept_return(struct socket* s, long ret) {
     if (ret < 0) {
-        s->data.conn.status = SOC_FAILED;
-        ix_epoll_set(s, EPOLLERR);
+        ix_sock_fail(s, ret_errno(ret));
+        return;
     }
     s->data.conn.status = SOC_CONNECTED;
     ix_epoll_set(s, EPOLLOUT);
@@ -71,8 +89,7 @@ void on_tcp_sendv_return(struct socket* s, long ret) {
 #endif
 
     if (ret < 0) {
-        s->data.conn.status = SOC_FAILED;
-        ix_epoll_set(s, EPOLLERR);
+        ix_sock_fail(s, ret_errno(ret));
         return;
     }
 
@@ -90,6 +107,7 @@ void on_tcp_sendv_return(struct socket* s, long ret) {
             exit(-1);
         }
         TAILQ_REMOVE(&active_chain[coreid], s, entry);
+        s->entry.tqe_prev = NULL;
     }
 
     check_seq_invaraince(s);
@@ -101,10 +119,19 @@ void on_tcp_recv_done_return(struct socket* s, long ret) {
     }
 
     if (ret < 0) {
-        s->data.conn.status = SOC_FAILED;
-        ix_epoll_set(s, EPOLLERR);
+        ix_sock_fail(s, ret_errno(ret));
     }
     return;
+}
+
+void on_tcp_shutdown_return(struct socket* s, long ret) {
+    /* The FIN could not be queued yet; ix_loop retries it once per pass. */
+    if ((ret == -RET_NOMEM || ret == -RET_AGAIN) && s->type == SOCK_CONNECTION &&
+        s->data.conn.status == SOC_CONNECTED &&
+        !(s->data.conn.flags & (CONN_CLOSE_QUEUED | CONN_TX_SHUT_RETRY))) {
+        s->data.conn.flags |= CONN_TX_SHUT_RETRY;
+        TAILQ_INSERT_TAIL(&shutdown_chain[coreid], s, entry);
+    }
 }
 
 void on_tcp_close_return(int fd, struct socket* s, long ret) {
@@ -161,8 +188,7 @@ void on_tcp_connected(hid_t handle, unsigned long cookie, long ret, struct ip_tu
 
     switch (ret) {
         case RET_CONNREFUSED:
-            sock->data.conn.status = SOC_FAILED;
-            ix_epoll_set(sock, EPOLLERR);
+            ix_sock_fail(sock, ECONNREFUSED);
             break;
         case RET_OK:
             sock->addr.sin_family = AF_INET;
@@ -304,6 +330,14 @@ void on_tcp_sent(hid_t handle, unsigned long cookie, size_t win_size) {
         return;
     }
 
+    /* SHUT_WR: every accepted byte is acknowledged, send the FIN. */
+    if ((sock->data.conn.flags & CONN_TX_SHUT_PENDING) && (sock->data.conn.send_buf_len == 0)) {
+        sock->data.conn.flags &= ~CONN_TX_SHUT_PENDING;
+        ix_fd_srelease(sock);
+        ix_tcp_shutdown(handle);
+        return;
+    }
+
     ix_fd_srelease(sock);
 }
 
@@ -328,21 +362,29 @@ void on_tcp_dead(hid_t handle, unsigned long cookie, bool rst) {
     assert(sock->data.conn.handle == handle);
 
     if (sock->data.conn.status == SOC_CLOSED) {
+        /* Closed with data still unsubmitted: leave active_chain first. */
+        ix_sock_unchain(sock);
         sock->data.conn.flags |= CONN_CLOSE_QUEUED;
         ix_fd_srelease(sock);
         ix_tcp_close(handle, 1);
         return;
     }
 
-    if (rst) {
-        sock->data.conn.status = SOC_FAILED;
-        sock->data.conn.flags |= CONN_RX_CLOSED;
-        sock->data.conn.flags |= CONN_TX_CLOSED;
-    } else {
-        sock->data.conn.flags |= CONN_RX_CLOSED;
+    /* The failure has already been reported. */
+    if (sock->data.conn.status == SOC_FAILED) {
+        ix_fd_srelease(sock);
+        return;
     }
 
-    ix_epoll_set(sock, rst ? EPOLLIN | EPOLLERR | EPOLLHUP : EPOLLIN | EPOLLHUP);
+    if (rst) {
+        /* A reset answering the SYN refuses the connection. */
+        ix_sock_fail(sock, sock->data.conn.status == SOC_CONNECTING ? ECONNREFUSED : ECONNRESET);
+    } else {
+        /* As on Linux, HUP only once both directions are closed. */
+        sock->data.conn.flags |= CONN_RX_CLOSED;
+        ix_epoll_set(sock, EPOLLIN | EPOLLRDHUP |
+                     ((sock->data.conn.flags & CONN_TX_CLOSED) ? EPOLLHUP : 0));
+    }
 
     ix_fd_srelease(sock);
 }

@@ -54,7 +54,11 @@ enum conn_close_flags {
 	CONN_RX_CLOSED = 1,
 	CONN_TX_CLOSED = 2,
 	CONN_TX_CLOSED_ACK = 4,
-	CONN_CLOSE_QUEUED = 8
+	CONN_CLOSE_QUEUED = 8,
+	/* SHUT_WR waits until every accepted byte is acknowledged. */
+	CONN_TX_SHUT_PENDING = 16,
+	/* The native shutdown is retried from shutdown_chain. */
+	CONN_TX_SHUT_RETRY = 32
 };
 
 struct sock_buf {
@@ -75,6 +79,8 @@ struct socket_conn {
 
 	enum conn_status status;
 	enum conn_close_flags flags;
+	/* Pending error, reported once by SO_ERROR, recv or send. */
+	int error;
 
 	struct sock_buf_list recv;
 	struct sock_buf_list send;
@@ -173,6 +179,7 @@ extern struct ix_file_handle* fds;
 
 extern struct socket_list listen_chain;
 extern struct socket_list active_chain[64];
+extern struct socket_list shutdown_chain[64];
 extern __thread int coreid;
 
 extern __thread struct mempool ix_socket_pool;
@@ -209,6 +216,8 @@ int ix_sock_epoll_ctl(struct socket* s, struct epoll* e, int op, struct epoll_ev
 int ix_sock_epoll_wait(struct epoll* epoll, struct epoll_event *events, int max_events, int timeout);
 
 void ix_sock_init(struct socket* socket, bool nonblocking);
+void ix_sock_unchain(struct socket* s);
+void ix_sock_fail(struct socket* s, int error);
 void ix_epoll_init(struct epoll* e);
 
 int ix_epoll_close(struct epoll* socket);

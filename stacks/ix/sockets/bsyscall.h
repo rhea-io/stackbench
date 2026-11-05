@@ -92,6 +92,14 @@ static inline void ix_tcp_close(hid_t handle, int force)
 	ksys_tcp_close(__bsys_arr_next(karr), handle, force);
 }
 
+static inline void ix_tcp_shutdown(hid_t handle)
+{
+	if (karr->len >= karr->max_len)
+		ix_flush();
+
+	ksys_tcp_shutdown(__bsys_arr_next(karr), handle);
+}
+
 static inline void ix_tcp_listen(struct ip_tuple *id, unsigned long cookie, int local) {
 	if (karr->len >= karr->max_len)
 		ix_flush();

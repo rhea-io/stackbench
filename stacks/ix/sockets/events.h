@@ -11,6 +11,7 @@ void on_tcp_accept_return(struct socket* s, long ret);
 void on_tcp_send_return(struct socket* s, long ret);
 void on_tcp_sendv_return(struct socket* s, long ret);
 void on_tcp_recv_done_return(struct socket* s, long ret);
+void on_tcp_shutdown_return(struct socket* s, long ret);
 void on_tcp_close_return(int fd, struct socket* s, long ret);
 void on_tcp_listen_return(int fd, struct socket* s, long ret);
 

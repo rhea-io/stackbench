@@ -1011,6 +1011,12 @@ tcp_process(struct LWIP_Context * lwip_ctxt, struct tcp_pcb *pcb,ipX_addr_t *cur
       TCP_RMV_ACTIVE(pcb);
       pcb->state = TIME_WAIT;
       TCP_REG(&cur_fg->tw_pcbs, pcb,cur_fg);
+      if (!(pcb->flags & TF_RXCLOSED)) {
+        /* Only the tx side was shut down. As for LAST_ACK below, tell the
+           application before the timers free the PCB without a callback. */
+        TCP_EVENT_ERR(pcb->errf, pcb->callback_arg, ERR_CLSD);
+        pcb->callback_arg = NULL;
+      }
     }
     break;
   case LAST_ACK:

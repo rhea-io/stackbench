@@ -263,6 +263,13 @@ static DEFINE_PERCPU(struct timer, print_conn_timer);
 // Track total connections made per CPU for debugging
 static DEFINE_PERCPU(int, total_connections_made);
 
+/* A peer FIN or reset that arrives before the application accepts. */
+enum {
+	TCPAPI_DEAD_NONE = 0,
+	TCPAPI_DEAD_FIN,
+	TCPAPI_DEAD_RST,
+};
+
 /*
  * FIXME: LWIP and IX have different lifetime rules so we have to maintain
  * a seperate pcb. Otherwise, we'd be plagued by use-after-free problems.
@@ -281,9 +288,12 @@ struct tcpapi_pcb {
 	struct pbuf *recvd_tail;
 	int queue;
 	bool accepted;
+	u8_t pending_dead;
 	int index;
 	u8_t allocated;
 };
+
+static void mark_dead(struct tcpapi_pcb *api, unsigned long cookie, bool rst);
 
 struct rte_mempool* pcb_mempool;
 struct tcpapi_pcb** id_to_pcb;
@@ -397,6 +407,14 @@ long bsys_tcp_accept(hid_t handle, unsigned long cookie)
 	while (tmp) {
 		recv_a_pbuf(api, tmp);
 		tmp = tmp->tcp_api_next;
+	}
+
+	/* Report the end of the flow after its data, now that it has a cookie. */
+	if (api->pending_dead != TCPAPI_DEAD_NONE) {
+		bool rst = api->pending_dead == TCPAPI_DEAD_RST;
+
+		api->pending_dead = TCPAPI_DEAD_NONE;
+		mark_dead(api, api->cookie, rst);
 	}
 
 	return RET_OK;
@@ -597,6 +615,59 @@ long bsys_tcp_close(hid_t handle, int force)
 	return RET_OK;
 }
 
+/**
+ * bsys_tcp_shutdown - closes the sending direction of a TCP connection
+ * @handle: the TCP flow handle
+ *
+ * The connection keeps receiving and must still be closed with
+ * bsys_tcp_close(). The FIN is always sent as its own segment: lwIP would
+ * otherwise attach it to queued zero-copy data whose buffer the caller
+ * reuses once that data is acknowledged.
+ *
+ * Returns RET_OK, -RET_AGAIN while sent data is unacknowledged, or
+ * -RET_NOMEM if the FIN could not be queued; both may be retried.
+ */
+long bsys_tcp_shutdown(hid_t handle)
+{
+	struct eth_fg *cur_fg;
+	struct tcpapi_pcb *api = handle_to_tcpapi(handle, &cur_fg);
+	struct tcp_pcb *pcb;
+
+	log_debug("tcpapi: bsys_tcp_shutdown - handle %lx\n", handle);
+
+	if (unlikely(!api)) {
+		log_debug("tcpapi: invalid handle\n");
+		return -RET_BADH;
+	}
+
+	pcb = api->pcb;
+	if (unlikely(!api->alive || !pcb))
+		return -RET_CLOSED;
+
+	switch (pcb->state) {
+	case ESTABLISHED:
+	case CLOSE_WAIT:
+		break;
+	case FIN_WAIT_1:
+	case FIN_WAIT_2:
+	case CLOSING:
+	case LAST_ACK:
+	case TIME_WAIT:
+		/* The sending direction is already closed. */
+		return RET_OK;
+	default:
+		return -RET_INVAL;
+	}
+
+	if (pcb->unsent || pcb->unacked)
+		return -RET_AGAIN;
+
+	if (tcp_shutdown(cur_fg, pcb, 0, 1) != ERR_OK)
+		return -RET_NOMEM;
+
+	return RET_OK;
+}
+
 long bsys_tcp_listen(struct ip_tuple* ip, unsigned long cookie, int local) {
 	struct tcpapi_pcb *api;
 	struct tcp_pcb_listen* lpcb;
@@ -693,7 +764,22 @@ static err_t on_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
 
 	/* Was the connection closed? */
 	if (!p) {
+		/* Before accept the cookie is not this flow's descriptor;
+		 * bsys_tcp_accept reports the FIN. */
+		if (!api->accepted) {
+			api->pending_dead = TCPAPI_DEAD_FIN;
+			return ERR_OK;
+		}
+
 		mark_dead(api, api->cookie, 0);
+
+		/* After a write half-close, lwIP's timers free a TIME_WAIT PCB
+		 * without a callback. */
+		if (pcb->state == TIME_WAIT) {
+			api->pcb = NULL;
+			api->alive = false;
+			pcb->callback_arg = NULL;
+		}
 		return ERR_OK;
 	}
 
@@ -749,12 +835,22 @@ static void on_err(void *arg, err_t err)
 			return;
 		}
 
-		mark_dead(api, cookie, 1);
 		api->pcb = NULL;
+		if (!api->accepted) {
+			/* bsys_tcp_accept reports the reset. */
+			api->alive = false;
+			api->pending_dead = TCPAPI_DEAD_RST;
+			return;
+		}
+		mark_dead(api, cookie, 1);
 	} else if (err == ERR_CLSD) {
 		/* Unlike receive-FIN, this event precedes native PCB deallocation. */
 		api->pcb = NULL;
 		api->alive = false;
+		if (!api->accepted) {
+			api->pending_dead = TCPAPI_DEAD_FIN;
+			return;
+		}
 		mark_dead(api, cookie, 0);
 	}
 }
@@ -813,6 +909,7 @@ static err_t on_accept(struct eth_fg *cur_fg, void *arg, struct tcp_pcb *pcb, er
 	api->recvd = NULL;
 	api->recvd_tail = NULL;
 	api->accepted = false;
+	api->pending_dead = TCPAPI_DEAD_NONE;
 
 	tcp_nagle_disable(pcb);
 	tcp_arg(pcb, api);
@@ -970,6 +1067,7 @@ long bsys_tcp_connect(struct ip_tuple __user *id, unsigned long cookie)
 	api->recvd = NULL;
 	api->recvd_tail = NULL;
 	api->accepted = true;
+	api->pending_dead = TCPAPI_DEAD_NONE;
 	api->id = tmp;
 
 	struct in_addr ip_src = { htonl(tmp->src_ip) };

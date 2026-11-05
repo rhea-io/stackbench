@@ -24,6 +24,9 @@
 #include "events.h"
 
 static __thread struct bsys_arr *uarr;
+/* Events in uarr already handled, and whether a loop is handling them. */
+static __thread unsigned long uarr_done;
+static __thread bool uarr_dispatching;
 __thread int coreid;
 __thread struct bsys_arr *karr;
 
@@ -98,6 +101,10 @@ void ix_handle_return(struct bsys_ret * r) {
         return; /* The close return released and freed s. */
     case KSYS_TCP_LISTEN:
         on_tcp_listen_return(fd, s, r->ret);
+        break;
+    case KSYS_TCP_SHUTDOWN:
+        on_tcp_shutdown_return(s, r->ret);
+        break;
     }
 
     ix_fd_srelease(s);
@@ -134,6 +141,26 @@ void ix_handle_event(struct bsys_desc* d) {
 
 };
 
+/*
+ * Handles the events in uarr not handled yet. sys_bcall() appends the
+ * events of the commands it runs (an accept replays what arrived before
+ * it) and the next sys_bpoll() discards them. A flush inside the loop
+ * leaves its events to that loop, which rereads uarr->len.
+ */
+static void ix_handle_events(void) {
+    unsigned long i;
+
+    if (uarr_dispatching)
+        return;
+
+    uarr_dispatching = true;
+    for (i = uarr_done; i < uarr->len; i++) {
+        ix_handle_event(&uarr->descs[i]);
+    }
+    uarr_done = i;
+    uarr_dispatching = false;
+}
+
 #define WRAP_LENGTH(a, b, c) ((a) <= (b) ? ((b) - (a)) : ((c) - ((a) - (b))))
 
 void ix_issue_write(struct socket* s) {
@@ -163,6 +190,24 @@ void ix_issue_write(struct socket* s) {
         ix_tcp_sendv(s->data.conn.handle, (struct sg_entry*) &s->data.conn.send_entry, 1);
     }
 
+}
+
+/* Reissue write half-closes whose FIN could not be queued, once per pass. */
+static void ix_issue_shutdowns() {
+    struct socket* s;
+    int n = 0;
+
+    /* A failed reissue rejoins the tail; take only the sockets listed now. */
+    TAILQ_FOREACH(s, &shutdown_chain[coreid], entry) {
+        n++;
+    }
+
+    while (n-- > 0 && (s = TAILQ_FIRST(&shutdown_chain[coreid])) != NULL) {
+        TAILQ_REMOVE(&shutdown_chain[coreid], s, entry);
+        s->entry.tqe_prev = NULL;
+        s->data.conn.flags &= ~CONN_TX_SHUT_RETRY;
+        ix_tcp_shutdown(s->data.conn.handle);
+    }
 }
 
 void ix_issue_writes() {
@@ -196,6 +241,9 @@ void ix_flush() {
     }
 
 	karr->len = 0;
+
+    /* As after sys_bpoll(): the returns, then the events. */
+    ix_handle_events();
 }
 
 /**
@@ -208,6 +256,8 @@ void ix_poll(void)
 	int i, ret;
 
 	ret = sys_bpoll(karr->descs, karr->len);
+    /* sys_bpoll() restarted uarr. */
+    uarr_done = 0;
 
 	if (ret) {
 		printf("libix: encountered a fatal memory fault\n");
@@ -222,7 +272,8 @@ void ix_poll(void)
 }
 
 void ix_loop() {
-    unsigned i;
+    if (!TAILQ_EMPTY(&shutdown_chain[coreid]))
+        ix_issue_shutdowns();
     ix_issue_writes();
     if (karr->len)
         log_debug("start poll ix, send %lu syscalls\n", karr->len);
@@ -231,9 +282,7 @@ void ix_loop() {
     if (uarr->len)
         log_debug("poll ix end, get %lu usercalls\n", uarr->len);
 
-    for (i = 0; i < uarr->len; i++) {
-        ix_handle_event(&uarr->descs[i]);
-    }
+    ix_handle_events();
 }
 
 int ix_enable() {
@@ -243,6 +292,7 @@ int ix_enable() {
 
     for (i = 0; i < 64; i++) {
         TAILQ_INIT(&active_chain[i]);
+        TAILQ_INIT(&shutdown_chain[i]);
     }
 
     num_flows = (int)pow(2, ceil(log2(max(CFG.maximum_flow, CFG.num_cpus * 2 * MEMPOOL_DEFAULT_CHUNKSIZE))));

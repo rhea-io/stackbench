@@ -21,12 +21,87 @@ let
       custom_dpdk = libs.makeDPDK {
         inherit profiling build_type compiler sanitizer;
       };
+
+      # SIMULATED write half-close regression test: this tree's lwIP TCP,
+      # tcp_api.c, batched syscall dispatch, timer wheel and socket layer
+      # against a scripted peer, an in-memory network and a manual clock,
+      # with AddressSanitizer and UndefinedBehaviorSanitizer. Only DPDK
+      # headers and inline functions are used: no EAL, hugepages,
+      # privileges or NIC.
+      halfCloseTest = selectedStdenv.mkDerivation {
+        pname = "ix-half-close-test";
+        version = "0.0.1";
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            ./inc
+            ./sockets
+            ./dp/net
+            ./dp/lwip
+            ./dp/core/syscall.c
+            ./dp/core/timer.c
+            ./tests
+          ];
+        };
+        nativeBuildInputs = [ pkgs.pkg-config ];
+        buildInputs = with pkgs; [ custom_dpdk rdma-core numactl ];
+        # DPDK's pkg-config flags carry -march=native, as for the package.
+        NIX_ENFORCE_NO_NATIVE = 0;
+        hardeningDisable = [ "all" ];
+        dontConfigure = true;
+        # Non-PIE like the package link (ix.ld): .percpu variables are
+        # offsets from address 0. lwIP's TCP options are misaligned by
+        # design (14-byte Ethernet header room), so UBSan's alignment
+        # check is the only one left out.
+        buildPhase = ''
+          runHook preBuild
+          common="-O1 -g -Wall -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable
+            -Wno-unused-label -Wno-bool-operation -Wno-address-of-packed-member -Wno-deprecated-declarations
+            -fsanitize=address,undefined -fno-sanitize=alignment -fno-sanitize-recover=undefined
+            -fno-omit-frame-pointer -fno-pie -UNDEBUG -DNO_DUNE -Iinc $(pkg-config --cflags libdpdk)"
+          dp="-D__KERNEL__ -Iinc/lwip -Iinc/lwip/ipv4 -Iinc/lwip/ipv6 -include tests/mempool_shim.h"
+          sock="-Isockets -include tests/socket_shim.h"
+          objs=
+          for f in dp/net/tcp.c dp/net/tcp_in.c dp/net/tcp_out.c dp/lwip/pbuf.c dp/lwip/inet_chksum.c \
+                   dp/lwip/ip4_addr.c tests/sim_api.c tests/sim_syscall.c tests/sim_timer.c tests/sim_dp.c; do
+            $CC $common $dp -c $f -o "''${f//\//_}.o"
+            objs="$objs ''${f//\//_}.o"
+          done
+          for f in sockets/sock.c sockets/events.c sockets/epoll.c sockets/fd.c sockets/socket.c \
+                   tests/sim_kern.c tests/half_close.c; do
+            $CC $common $sock -c $f -o "''${f//\//_}.o"
+            objs="$objs ''${f//\//_}.o"
+          done
+          $CC -fsanitize=address,undefined -no-pie -o half_close $objs \
+            $(pkg-config --libs libdpdk) -lm -lpthread
+          runHook postBuild
+        '';
+        doCheck = true;
+        # The test checks its own allocation counters; LeakSanitizer is off
+        # because it needs ptrace, which build sandboxes may refuse.
+        checkPhase = ''
+          runHook preCheck
+          ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 \
+            ./half_close > half_close.log 2>&1 || { cat half_close.log; exit 1; }
+          cat half_close.log
+          grep -q '^SIMULATED: all IX half-close cases passed$' half_close.log
+          runHook postCheck
+        '';
+        installPhase = ''
+          install -Dm755 half_close "$out/bin/ix_half_close_simulated"
+          install -Dm644 half_close.log "$out/share/ix_half_close_simulated.log"
+        '';
+      };
     in
     selectedStdenv.mkDerivation rec {
       pname = "ix";
       version = "0.0.1";
 
-      src = pkgs.lib.cleanSource ./.;
+      # Stackbench's own tests (./tests) are not part of the IX build.
+      src = pkgs.lib.cleanSourceWith {
+        src = pkgs.lib.cleanSource ./.;
+        filter = path: _type: path != toString ./tests;
+      };
       dontStrip = if pkgs.lib.strings.toLower build_type == "debug" || profiling then true else false;
       NIX_ENFORCE_NO_NATIVE = 0;
 
@@ -67,6 +142,10 @@ let
         mkdir -p $out/share/ix
         cp -r build $out/share/ix/build
       '';
+
+      # Kept out of doCheck so every IX configuration builds as before:
+      # nix build .#stacks.ix.default.tests.half-close
+      passthru.tests.half-close = halfCloseTest;
     };
 in
 {
