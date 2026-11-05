@@ -116,3 +116,15 @@ if(BACKEND STREQUAL "mtcp")
     add_test(NAME mtcp_simulated_half_close COMMAND mtcp_half_close_simulated)
     set_tests_properties(mtcp_simulated_half_close PROPERTIES TIMEOUT 30)
 endif()
+
+if(BACKEND STREQUAL "ix")
+    # SIMULATED write half-close and readiness contract: compiles the adapter
+    # source against doubles of the IX socket-layer calls; IX never starts.
+    add_executable(ix_half_close_simulated ix_half_close_simulated.c)
+    target_compile_definitions(ix_half_close_simulated PRIVATE USE_IX)
+    target_compile_options(ix_half_close_simulated PRIVATE -UNDEBUG -Wall -Wextra -Wno-unused-parameter -Werror)
+    target_include_directories(ix_half_close_simulated PRIVATE ../src/include
+        $<TARGET_PROPERTY:ix_socket,INTERFACE_INCLUDE_DIRECTORIES>)
+    add_test(NAME ix_simulated_half_close COMMAND ix_half_close_simulated)
+    set_tests_properties(ix_simulated_half_close PROPERTIES TIMEOUT 30)
+endif()

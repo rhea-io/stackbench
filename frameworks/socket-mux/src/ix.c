@@ -109,8 +109,14 @@ int mux_close(int sockfd) {
 }
 
 int mux_shutdown(int sockfd, int how) {
-    if (how != SHUT_RDWR) { errno = ENOTSUP; return -1; }
-    return ix_shutdown(sockfd, how);
+    /* IX has a native write half-close only (its FIN follows all accepted
+     * data); never substitute a full close for the other directions. */
+    if (how == SHUT_RD || how == SHUT_RDWR) { errno = EOPNOTSUPP; return -1; }
+    if (how != SHUT_WR) { errno = EINVAL; return -1; }
+    LIKWID_SWITCH_TO_STACK_REGION;
+    int rc = ix_shutdown(sockfd, SHUT_WR);
+    LIKWID_EXIT_FROM_STACK_REGION;
+    return rc;
 }
 
 int mux_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
@@ -350,6 +356,9 @@ int mux_epoll_ctl(int epfd, int op, int fd, EPOLL_EVENT_TYPE *event) {
     if (op != EPOLL_CTL_DEL && !event) { errno = EFAULT; return -1; }
     /* IX masks ET in place; preserve the caller's event. */
     struct epoll_event copy = event ? *event : (struct epoll_event){0};
+    /* IX reports only registered events plus ERR; Linux always reports HUP
+     * too, which IX raises once both directions are closed or on failure. */
+    if (op != EPOLL_CTL_DEL) copy.events |= EPOLLHUP;
     LIKWID_SWITCH_TO_STACK_REGION;
     int rc = ix_epoll_ctl(epfd, op, fd, &copy);
     LIKWID_EXIT_FROM_STACK_REGION;
