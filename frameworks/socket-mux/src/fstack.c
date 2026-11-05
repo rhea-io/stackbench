@@ -387,10 +387,17 @@ int mux_epoll_ctl(int ep, int op, int fd, struct epoll_event *event)
     if (op != EPOLL_CTL_DEL && !event) return fail(EFAULT);
     if (op != EPOLL_CTL_DEL && (event->events & ~(EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLERR | EPOLLHUP | EPOLLET | EPOLLONESHOT)))
         return fail(EOPNOTSUPP);
+    /* Refuse every ADD or MOD mask with EPOLLRDHUP and without EPOLLIN, alone
+     * or with EPOLLOUT, EPOLLERR, EPOLLHUP, EPOLLET or EPOLLONESHOT: only the
+     * native read filter, enabled by EPOLLIN, sees a peer FIN, and only its
+     * EV_EOF becomes EPOLLRDHUP (kevent_to_epoll); the write filter's EV_EOF
+     * marks only that this side cannot send. Such RDHUP interest could never
+     * fire, so fail rather than accept it silently. DEL ignores the event. */
+    if (op != EPOLL_CTL_DEL && (event->events & (EPOLLIN | EPOLLRDHUP)) == EPOLLRDHUP)
+        return fail(EOPNOTSUPP);
     if (descriptor(ep) || descriptor(fd)) return -1;
-    /* EPOLLRDHUP is accepted but never forwarded: the native read filter
-     * (enabled by EPOLLIN) already reports peer FIN, see mux_epoll_wait.
-     * Native DEL never reads its event. */
+    /* EPOLLRDHUP is never forwarded: the read filter's EV_EOF reports peer
+     * FIN, see mux_epoll_wait. Native DEL never reads its event. */
     if (op == EPOLL_CTL_DEL) return ff_epoll_ctl(ep, op, fd, NULL);
     struct epoll_event native = *event;
     native.events &= ~(uint32_t)EPOLLRDHUP;
@@ -427,8 +434,22 @@ static void kevent_to_epoll(void **cursor, struct kevent *kev)
  * when it was not requested (callers that do not want it ignore the bit), and
  * a graceful full close reports no EPOLLHUP (HUP only accompanies an error);
  * EOF is still visible as EPOLLRDHUP plus recv() == 0, or as EPIPE on send.
- * Once so_error has been consumed (recv, send or SO_ERROR), later events of a
- * reset socket likewise carry no EPOLLERR | EPOLLHUP. */
+ * A reset, refused or timed-out TCP socket has both directions shut
+ * (soisdisconnected), so every send path (send, write, writev, sendmsg)
+ * fails with EPIPE before it looks at so_error and leaves it set
+ * (sosend_generic). Only a receive (recv, read, readv, recvmsg; not
+ * MSG_PEEK) that finds no buffered data, getsockopt(SO_ERROR), or a repeated
+ * connect() consumes it (soreceive_generic, sogetopt, soconnectat):
+ * soconnectat clears it before the dropped connection fails that connect()
+ * with ECONNREFUSED (tcp_usr_connect, tcp6_usr_connect: INP_DROPPED), so the
+ * original error is lost. Until then every event of an enabled filter
+ * carries EPOLLERR | EPOLLHUP; afterwards the socket's events carry neither
+ * and recv() ends with 0 (EOF) after any buffered data, as after a graceful
+ * full close.
+ * The interest mask only enables native filters (ff_epoll_ctl): EPOLLRDHUP
+ * needs EPOLLIN (mux_epoll_ctl refuses it otherwise with EOPNOTSUPP), and a
+ * registration with neither EPOLLIN nor EPOLLOUT reports nothing, not even
+ * the EPOLLERR | EPOLLHUP that Linux always reports. */
 int mux_epoll_wait(int ep, struct epoll_event *events, int count, int timeout)
 {
     (void)timeout; /* Busy poll: native wait ignores timeout, never kernel wait. */

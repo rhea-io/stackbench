@@ -81,8 +81,25 @@ static void check_ctl(void)
     assert(mux_epoll_ctl(EP, EPOLL_CTL_MOD, FD, &ev) == 0 && native_op == EPOLL_CTL_MOD);
     assert(native_event.events == (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLET | EPOLLONESHOT));
     assert(native_event.data.u64 == UDATA);
-    ev.events = EPOLLRDHUP;
+    /* Only the read filter (EPOLLIN) sees a peer FIN, so EPOLLRDHUP without
+     * EPOLLIN could never fire: refused before any native call. */
+    static const uint32_t rdhup_without_in[] = {
+        EPOLLRDHUP, EPOLLRDHUP | EPOLLOUT, EPOLLRDHUP | EPOLLERR | EPOLLHUP,
+        EPOLLRDHUP | EPOLLET, EPOLLRDHUP | EPOLLOUT | EPOLLONESHOT};
+    int refused = ctls;
+    for (size_t i = 0; i < sizeof(rdhup_without_in) / sizeof(rdhup_without_in[0]); ++i) {
+        ev.events = rdhup_without_in[i];
+        ERROR(mux_epoll_ctl(EP, EPOLL_CTL_ADD, FD, &ev), EOPNOTSUPP);
+        ERROR(mux_epoll_ctl(EP, EPOLL_CTL_MOD, FD, &ev), EOPNOTSUPP);
+    }
+    assert(ctls == refused);
+    /* Interest without EPOLLRDHUP is forwarded unchanged, including none. */
+    ev.events = EPOLLOUT;
+    assert(mux_epoll_ctl(EP, EPOLL_CTL_MOD, FD, &ev) == 0 && native_event.events == EPOLLOUT);
+    ev.events = 0;
     assert(mux_epoll_ctl(EP, EPOLL_CTL_MOD, FD, &ev) == 0 && native_event.events == 0);
+    ev.events = EPOLLRDHUP; /* DEL ignores the event, as natively */
+    assert(mux_epoll_ctl(EP, EPOLL_CTL_DEL, FD, &ev) == 0 && native_op == EPOLL_CTL_DEL && native_null);
     ev.events = EPOLLIN | EPOLLRDHUP;
     assert(mux_epoll_ctl(EP, EPOLL_CTL_DEL, FD, &ev) == 0 && native_op == EPOLL_CTL_DEL && native_null);
     assert(mux_epoll_ctl(EP, EPOLL_CTL_DEL, FD, NULL) == 0 && native_null);
@@ -129,6 +146,8 @@ int main(int argc, char **argv)
          "(adapter source with native hooks replaced; no EAL, no native wait)");
     struct epoll_event ev = {.events = EPOLLIN | EPOLLRDHUP};
     ERROR(mux_epoll_ctl(EP, EPOLL_CTL_ADD, FD, &ev), ENODEV); /* accepted, then lifecycle */
+    ev.events = EPOLLRDHUP;
+    ERROR(mux_epoll_ctl(EP, EPOLL_CTL_ADD, FD, &ev), EOPNOTSUPP); /* refused first */
     simulated_curthread = (struct thread *)(void *)&thread_marker;
     char program[] = "simulated";
     struct mux_initializer init = {.program = program};
@@ -137,7 +156,8 @@ int main(int argc, char **argv)
     assert(mux_thread_init(&worker) == 0);
     check_ctl();
     check_wait();
-    puts("SIMULATED: EPOLLRDHUP ctl and kevent conversion checks passed");
+    puts("SIMULATED: EPOLLRDHUP ctl (EPOLLRDHUP without EPOLLIN refused with EOPNOTSUPP)"
+         " and kevent conversion checks passed");
     return 0;
 }
 #else
@@ -388,6 +408,10 @@ int main(int argc, char **argv)
     ERROR(mux_epoll_ctl(0, EPOLL_CTL_ADD, 1, NULL), EFAULT);
     struct epoll_event interest = {.events = EPOLLIN | EPOLLRDHUP};
     ERROR(mux_epoll_ctl(0, EPOLL_CTL_ADD, 1, &interest), ENODEV); /* accepted */
+    interest.events = EPOLLRDHUP;
+    ERROR(mux_epoll_ctl(0, EPOLL_CTL_ADD, 1, &interest), EOPNOTSUPP);
+    interest.events = EPOLLOUT | EPOLLRDHUP;
+    ERROR(mux_epoll_ctl(0, EPOLL_CTL_MOD, 1, &interest), EOPNOTSUPP);
     interest.events = EPOLLIN | EPOLLPRI;
     ERROR(mux_epoll_ctl(0, EPOLL_CTL_ADD, 1, &interest), EOPNOTSUPP);
     ERROR(mux_epoll_wait(0, NULL, 0, 0), EINVAL);
