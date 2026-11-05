@@ -61,6 +61,7 @@
         knot = import ./benchmarks/knot { inherit pkgs libs evalsync socket-mux; };
         haproxy = import ./benchmarks/haproxy { inherit pkgs libs evalsync socket-mux; };
         clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux; };
+        tensorflow-serving = import ./benchmarks/tensorflow-serving { inherit pkgs libs evalsync socket-mux; };
 
       in
       {
@@ -188,6 +189,9 @@
               demikernel = clickhouse.demikernel;
               gvisor = clickhouse.gvisor;
               make = clickhouse.makeClickHouse;
+            };
+            tensorflow-serving = {
+              inherit (tensorflow-serving) default stock linux model client tests make;
             };
             masstree = {
               default = masstree.default;

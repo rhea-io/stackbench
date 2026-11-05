@@ -1,0 +1,32 @@
+{ pkgs, libs, evalsync, socket-mux }:
+
+let
+  lib = pkgs.lib;
+
+  # Sub-files, each a function of exactly the arguments passed here.
+  core = import ./core.nix { inherit pkgs lib; };
+  model = import ./model.nix { inherit pkgs lib; };
+  client = import ./client.nix { inherit pkgs lib; };
+  engine = import ./engine.nix { inherit pkgs lib libs socket-mux; };
+  conformance = import ./conformance.nix { inherit pkgs lib libs socket-mux engine; };
+  variant = import ./variant.nix { inherit pkgs lib libs socket-mux core engine; };
+
+  # Socket-mux backends the gRPC EventEngine has been ported to.
+  implementedBackends = [ "linux" ];
+
+  makeTensorflowServing = { backend ? "linux" }:
+    assert lib.assertMsg (builtins.elem backend implementedBackends)
+      "TensorFlow Serving: the ${backend} backend is not supported yet (supported: ${lib.concatStringsSep ", " implementedBackends})";
+    variant.makeVariant { inherit backend; };
+
+  linux = makeTensorflowServing { };
+in
+{
+  inherit linux;
+  default = linux;
+  stock = core.stock;
+  model = model.model;
+  client = client.client;
+  tests = core.tests // model.tests // client.tests // engine.tests // conformance.tests // variant.tests;
+  make = makeTensorflowServing;
+}
