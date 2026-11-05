@@ -1451,12 +1451,16 @@ tcp_rexmit(struct tcp_pcb *pcb)
 /**
  * Handle retransmission after three dupacks received
  *
+ * At a zero window the duplicate ACKs answer zero-window probes: the peer
+ * can take no retransmission, and the retransmission timer resends the
+ * first unacked segment once the window opens.
+ *
  * @param pcb the tcp_pcb for which to retransmit the first unacked segment
  */
 void
 tcp_rexmit_fast(struct tcp_pcb *pcb)
 {
-  if (pcb->unacked != NULL && !(pcb->flags & TF_INFR)) {
+  if (pcb->unacked != NULL && !(pcb->flags & TF_INFR) && pcb->snd_wnd != 0) {
     KSTATS_VECTOR(tcp_output_fastretransmit);
     NET_STATS_INC(fast_retrans_segs);
     /* This is fast retransmit. Retransmit the first unacked segment. */
@@ -1554,9 +1558,22 @@ tcp_keepalive(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 
 /**
  * Send persist timer zero-window probes to keep a connection active
- * when a window update is lost.
+ * when a window update is lost, also at a window too small for the next
+ * segment.
  *
- * Called by tcp_slowtmr()
+ * As Linux does at a zero window (tcp_xmit_probe_skb()), the probe is an
+ * ACK without data one below the oldest unacknowledged sequence number.
+ * It is outside the peer's window, so the peer answers it with an ACK
+ * carrying its window. Unlike a probe byte, it holds nothing the peer
+ * could acknowledge: an acknowledged probe byte would be credited to the
+ * application while a queued segment still references its zero-copy
+ * buffer. A FIN, too, only goes out as its own segment, by tcp_output()
+ * or a retransmission. Into a small window, Linux sends part of the next
+ * segment instead; this probe splits no segment. On a connection that
+ * negotiated timestamps it carries the option, as every segment must
+ * (RFC 7323): a peer may drop a segment without it.
+ *
+ * Called by tcp_unified_timer_handler()
  *
  * @param pcb the tcp_pcb for which to send a zero-window probe packet
  */
@@ -1566,9 +1583,7 @@ tcp_zero_window_probe(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 
   struct pbuf *p;
   struct tcp_hdr *tcphdr;
-  struct tcp_seg *seg;
-  u16_t len;
-  u8_t is_fin;
+  u8_t optlen = 0;
 
   NET_STATS_INC(zero_probe);
 
@@ -1581,37 +1596,28 @@ tcp_zero_window_probe(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
                "   pcb->tmr %"U32_F" pcb->keep_cnt_sent %"U16_F"\n",
                cur_fg->tcp_ticks, pcb->tmr, pcb->keep_cnt_sent));
 
-  seg = pcb->unacked;
-
-  if(seg == NULL) {
-    seg = pcb->unsent;
+#if LWIP_TCP_TIMESTAMPS
+  if (pcb->flags & TF_TIMESTAMP) {
+    optlen = LWIP_TCP_OPT_LENGTH(TF_SEG_OPTS_TS);
   }
-  if(seg == NULL) {
-    return;
-  }
+#endif
 
-  is_fin = ((TCPH_FLAGS(seg->tcphdr) & TCP_FIN) != 0) && (seg->len == 0);
-  /* we want to send one seqno: either FIN or data (no options) */
-  len = is_fin ? 0 : 1;
-
-  p = tcp_output_alloc_header(pcb, 0, len, seg->tcphdr->seqno);
+  p = tcp_output_alloc_header(pcb, optlen, 0, htonl(pcb->lastack - 1));
   if(p == NULL) {
+    /* The next expiry of the persist timer probes again. */
     LWIP_DEBUGF(TCP_DEBUG, ("tcp_zero_window_probe: no memory for pbuf\n"));
     return;
   }
   tcphdr = (struct tcp_hdr *)p->payload;
 
-  if (is_fin) {
-    /* FIN segment, no data */
-    TCPH_FLAGS_SET(tcphdr, TCP_ACK | TCP_FIN);
-  } else {
-    /* Data segment, copy in one byte from the head of the unacked queue */
-    char *d = ((char *)p->payload + TCP_HLEN);
-    /* Depending on whether the segment has already been sent (unacked) or not
-       (unsent), seg->p->payload points to the IP header or TCP header.
-       Ensure we copy the first TCP data byte: */
-    pbuf_copy_partial(seg->p, d, 1, seg->p->tot_len - seg->len);
+  /* As tcp_send_empty_ack() builds the options of its ACK. */
+#if LWIP_TCP_TIMESTAMPS
+  pcb->ts_lastacksent = pcb->rcv_nxt;
+
+  if (pcb->flags & TF_TIMESTAMP) {
+    tcp_build_timestamp_option(pcb, (u32_t *)(tcphdr + 1));
   }
+#endif
 
 #if CHECKSUM_GEN_TCP
   tcphdr->chksum = ipX_chksum_pseudo(PCB_ISIPV6(pcb), p, IP_PROTO_TCP, p->tot_len,
@@ -1619,7 +1625,8 @@ tcp_zero_window_probe(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 #endif
   TCP_STATS_INC(tcp.xmit);
 
-  log_info("lwip: send a zero window probe\n");
+  /* Only DEBUG builds log each probe: this runs on the dataplane thread. */
+  log_debug("lwip: send a zero window probe\n");
   /* Send output to IP */
 #if LWIP_NETIF_HWADDRHINT
   tcp_output_packet(cur_fg, pcb, p);
@@ -1633,6 +1640,6 @@ tcp_zero_window_probe(struct eth_fg *cur_fg,struct tcp_pcb *pcb)
 
   LWIP_DEBUGF(TCP_DEBUG, ("tcp_zero_window_probe: seqno %"U32_F
                           " ackno %"U32_F".\n",
-                          pcb->snd_nxt - 1, pcb->rcv_nxt));
+                          pcb->lastack - 1, pcb->rcv_nxt));
 }
 #endif /* LWIP_TCP */

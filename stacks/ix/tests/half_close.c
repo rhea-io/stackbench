@@ -4,8 +4,10 @@
  * dispatch, the timer wheel and sockets/{kern,events,sock,epoll,fd,socket}.c
  * run against a scripted peer on an in-memory network with a manual clock.
  * Cases 14 and 15 also exhaust the descriptor table of either of two
- * socket-layer CPUs. This is not evidence of behaviour on a NIC or against
- * a real TCP stack.
+ * socket-layer CPUs. Cases 16 and 17 close and reopen the peer's window,
+ * which for most of them is scaled as Linux scales it, on accepted and on
+ * outbound connections, also with timestamps. This is not evidence of
+ * behaviour on a NIC or against a real TCP stack.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -187,6 +189,34 @@ static void recv_exact(int fd, const unsigned char *expect, size_t len, size_t c
     CHECK(!memcmp(buf, expect, len));
 }
 
+/* Writes what the socket takes now from @data at *@off, as an application
+ * woken by EPOLLOUT would. */
+static void write_some(int fd, const unsigned char *data, size_t len, size_t *off)
+{
+    ssize_t n;
+
+    while (*off < len) {
+        n = ix_send(fd, (void *) (data + *off), len - *off, 0);
+        if (n < 0) {
+            CHECK(errno == EAGAIN);
+            return;
+        }
+        *off += n;
+    }
+}
+
+/* The application keeps writing @len bytes for at most @steps loops;
+ * returns whether the peer received them all. */
+static int stream(int fd, struct sim_peer *p, const unsigned char *data, size_t len, size_t *off,
+                  int steps)
+{
+    while (p->rx_len < len && steps-- > 0) {
+        write_some(fd, data, len, off);
+        ix_loop();
+    }
+    return p->rx_len == len && !memcmp(p->rx, data, len);
+}
+
 static void expect_eof(int fd)
 {
     CHECK(ix_recv(fd, buf, 1, 0) == 0);
@@ -206,11 +236,15 @@ static void flush_full_batch(void)
     CHECK(karr->len == 1);
 }
 
-static int accept_conn(struct sim_peer *p, uint16_t port)
+/* Accepts a connection from @p; its SYN offers window scale @wscale if not 0,
+ * and timestamps if @timestamps. */
+static int accept_with(struct sim_peer *p, uint16_t port, int wscale, int timestamps)
 {
     int fd, spins = 0;
 
     sim_peer_init(p, port);
+    p->wscale = wscale;
+    p->timestamps = timestamps;
     sim_peer_connect(p, IX_PORT);
     while ((fd = ix_accept(lfd, NULL, NULL)) < 0) {
         CHECK(errno == EAGAIN && ++spins < 100);
@@ -220,6 +254,16 @@ static int accept_conn(struct sim_peer *p, uint16_t port)
     watch(epfd, fd, ALL_EV);
     WAIT(p->established && (ready(epfd, fd) & EPOLLOUT));
     return fd;
+}
+
+static int accept_peer(struct sim_peer *p, uint16_t port, int wscale)
+{
+    return accept_with(p, port, wscale, 0);
+}
+
+static int accept_conn(struct sim_peer *p, uint16_t port)
+{
+    return accept_peer(p, port, 0);
 }
 
 static int connect_to(struct sim_peer *p, uint16_t port, int listen)
@@ -235,6 +279,20 @@ static int connect_to(struct sim_peer *p, uint16_t port, int listen)
     CHECK(ix_connect(fd, (struct sockaddr *) &dst, sizeof(dst)) == -1 && errno == EINPROGRESS);
     CHECK(ix_shutdown(fd, SHUT_WR) == -1 && errno == ENOTCONN);
     watch(epfd, fd, ALL_EV);
+    return fd;
+}
+
+/* Connects to @p, which answers with window scale @wscale if not 0, and
+ * accepts timestamps if @timestamps and IX's SYN offers them. */
+static int connect_with(struct sim_peer *p, uint16_t port, int wscale, int timestamps)
+{
+    int fd = connect_to(p, port, SIM_PEER_ACCEPT);
+
+    /* The connect, and so the SYN, leaves with the next loop's batch. */
+    CHECK(p->ix_port == 0);
+    p->wscale = wscale;
+    p->timestamps = timestamps;
+    WAIT(p->established && (ready(epfd, fd) & EPOLLOUT));
     return fd;
 }
 
@@ -1230,6 +1288,521 @@ static void case_descriptor_exhaustion(void)
     pass();
 }
 
+static unsigned char zw_data[100000];
+
+/* Ends a connection whose data all arrived: the peer's FIN, then close. */
+static void finish(int fd, struct sim_peer *p)
+{
+    CHECK(ix_shutdown(fd, SHUT_WR) == 0);
+    WAIT(p->got_fin && is_state(p, "FIN_WAIT_2"));
+    sim_peer_fin(p);
+    WAIT(ready(epfd, fd) & EPOLLRDHUP);
+    expect_eof(fd);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(p);
+    check_released();
+}
+
+/* Lets the peer close its window to zero after @first bytes; returns when
+ * IX knows it, which is when IX starts its persist timer. */
+static void close_window(int fd, struct sim_peer *p, size_t first)
+{
+    struct socket *s = sock_of(fd);
+
+    fill(zw_data, sizeof(zw_data), p->port);
+    p->wnd = 0;
+    CHECK(ix_send(fd, zw_data, first, 0) == (ssize_t) first);
+    WAIT(p->rx_len == first && s->data.conn.send_buf_len == 0 && sim_pcb_snd_wnd(p) == 0);
+}
+
+/*
+ * Case 16: the peer's window closes while the application keeps writing,
+ * and reopens: by a pure window update (also one that is lost), in small
+ * steps, or while tcp_write() fails. The peers of 16a-16e, 16g, 16h and
+ * 16j-16m use window scale 7, as Linux does. 16j-16m repeat 16a and 16g on
+ * an outbound connection, and with timestamps.
+ */
+
+/* The peer's application stops reading: it leaves IX a scaled window
+ * smaller than a segment, which IX cannot fill, with nothing in flight.
+ * The persist timer runs, and the peer answers its probes with that
+ * window. Returns the bytes the peer received. */
+static size_t stall_small_window(int fd, struct sim_peer *p, size_t *off)
+{
+    const size_t len = sizeof(zw_data);
+    struct socket *s = sock_of(fd);
+    unsigned segs, probes;
+    size_t got;
+    long wnd;
+
+    p->stalled = 1;
+    CHECK(!stream(fd, p, zw_data, len, off, 3000));
+    got = p->rx_len;
+    wnd = sim_pcb_snd_wnd(p);
+    CHECK(wnd > 0 && wnd < SIM_MSS && wnd % 128 == 0);
+    CHECK(got < len && s->data.conn.send_buf_len > 0 && sim_pcb_persist(p));
+    segs = p->data_segs;
+    probes = p->probes;
+    /* Longer than the longest backoff step. */
+    CHECK(!stream(fd, p, zw_data, len, off, 1500) && p->rx_len == got);
+    CHECK(p->probes_ts == (p->ts_ok ? p->probes : 0) && p->ts_missing == 0);
+    CHECK(p->probes > probes && p->probes_answered == p->probes && p->data_segs == segs);
+    CHECK(sim_pcb_snd_wnd(p) == wnd && sim_pcb_persist(p) && is_state(p, "ESTABLISHED"));
+    return got;
+}
+
+/* Cases 16a, 16g and 16j-16m: the stall, then the peer's drain, after
+ * which its window update is delivered or @lost. */
+static void stall_and_drain(int fd, struct sim_peer *p, unsigned seed, int lost)
+{
+    const size_t len = sizeof(zw_data);
+    size_t off = 0, got;
+
+    fill(zw_data, len, seed);
+    got = stall_small_window(fd, p, &off);
+    /* Its window update: at most 128 times the window IX holds, as after
+     * the drain of a Linux buffer of moderate size. */
+    p->stalled = 0;
+    p->wnd = 16384;
+    if (lost) {
+        /* The drain's window update is lost. */
+        CHECK(stream(fd, p, zw_data, len, &off, 5000));
+        CHECK(!sim_pcb_persist(p) && p->probes_answered == p->probes);
+    } else {
+        sim_peer_ack(p);
+        run(3);
+        CHECK(p->rx_len > got && !sim_pcb_persist(p));
+        CHECK(stream(fd, p, zw_data, len, &off, 5000));
+    }
+    CHECK(p->probes_ts == (p->ts_ok ? p->probes : 0) && p->ts_missing == 0);
+    CHECK(p->beyond_window == 0 && !p->got_rst);
+    finish(fd, p);
+}
+
+static void case_small_window(void)
+{
+    struct sim_peer p;
+
+    begin("case 16a (a stalled peer leaves a scaled window smaller than a segment: persist "
+          "probes; the pure window update after its drain reopens it)");
+    stall_and_drain(accept_peer(&p, 40201, 7), &p, 161, 0);
+    pass();
+}
+
+static void case_window_steps(void)
+{
+    static const uint32_t steps[] = { 500, 1000, 2000, 4000, 8000, 16000 };
+    const size_t len = sizeof(zw_data);
+    struct sim_peer q;
+    size_t off = 0, got;
+    int fd, k;
+
+    begin("case 16b (a zero scaled window reopened in steps of less than a segment)");
+    fd = accept_peer(&q, 40202, 7);
+    fill(zw_data, len, 162);
+    q.wnd = 0;
+    CHECK(!stream(fd, &q, zw_data, len, &off, 300));
+    got = q.rx_len;
+    CHECK(sim_pcb_snd_wnd(&q) == 0);
+    for (k = 0; k < (int) (sizeof(steps) / sizeof(steps[0])); k++) {
+        q.wnd = steps[k];
+        sim_peer_ack(&q);
+        stream(fd, &q, zw_data, len, &off, 20);
+        if (k == 0)
+            CHECK(sim_pcb_snd_wnd(&q) == 384 && q.rx_len == got && sim_pcb_persist(&q));
+    }
+    CHECK(stream(fd, &q, zw_data, len, &off, 5000));
+    CHECK(q.beyond_window == 0 && !q.got_rst);
+    finish(fd, &q);
+    pass();
+}
+
+static void case_lost_window_update(void)
+{
+    const size_t len = sizeof(zw_data);
+    struct sim_peer r;
+    size_t off = 1000;
+    int fd;
+
+    begin("case 16c (zero window, its update lost: a persist probe finds the window)");
+    fd = accept_peer(&r, 40203, 7);
+    close_window(fd, &r, off);
+    CHECK(!stream(fd, &r, zw_data, len, &off, 300));
+    CHECK(r.rx_len == 1000 && sim_pcb_snd_wnd(&r) == 0 && sim_pcb_persist(&r));
+    CHECK(r.probes > 0 && r.probes_answered == r.probes);
+    r.wnd = 65535;
+    CHECK(stream(fd, &r, zw_data, len, &off, 5000));
+    CHECK(!sim_pcb_persist(&r) && r.beyond_window == 0 && !r.got_rst);
+    finish(fd, &r);
+    pass();
+}
+
+static void case_probes_answered(void)
+{
+    const size_t len = sizeof(zw_data);
+    struct sim_peer t;
+    struct socket *s;
+    size_t off = 1000, buffered;
+    uint64_t t0, elapsed;
+    unsigned segs;
+    int fd, k;
+
+    begin("case 16d (the peer answers more than TCP_MAXRTX probes: the connection stays, the "
+          "probes follow the backoff and carry no data, nothing is credited; then the update)");
+    fd = accept_peer(&t, 40204, 7);
+    s = sock_of(fd);
+    close_window(fd, &t, off);
+    t0 = sim_now();
+    CHECK(sim_pcb_persist(&t) && t.probes == 0);
+    write_some(fd, zw_data, len, &off);
+    buffered = s->data.conn.send_buf_len;
+    segs = t.data_segs;
+    CHECK(buffered == SIM_SND_BUF);
+    for (k = 1; k <= 8; k++) {
+        WAIT(t.probes == (unsigned) k);
+        elapsed = sim_now() - t0;
+        CHECK(elapsed >= sim_persist_us(k) && elapsed <= sim_persist_us(k) + 2 * k * 1000);
+    }
+    sim_set_step_us(10 * 1000);
+    WAIT(t.probes >= 2 * sim_tcp_maxrtx + 2);
+    sim_set_step_us(1000);
+    CHECK(t.probes_answered == t.probes && is_state(&t, "ESTABLISHED"));
+    CHECK(ready(epfd, fd) == 0 && so_error(fd) == 0);
+    CHECK(t.rx_len == 1000 && t.data_segs == segs && t.fin_segs == 0 && t.beyond_window == 0);
+    CHECK(s->data.conn.send_buf_len == buffered && sim_pcb_persist(&t));
+    t.wnd = 65535;
+    sim_peer_ack(&t);
+    CHECK(stream(fd, &t, zw_data, len, &off, 5000));
+    CHECK(!sim_pcb_persist(&t) && t.beyond_window == 0 && !t.got_rst);
+    finish(fd, &t);
+    pass();
+}
+
+static void case_probes_unanswered(void)
+{
+    const size_t len = sizeof(zw_data);
+    struct sim_peer u;
+    size_t off = 1000;
+    uint64_t t0, elapsed;
+    int fd;
+
+    begin("case 16e (the peer stops answering at a zero window: ETIMEDOUT after TCP_MAXRTX "
+          "unanswered probes)");
+    fd = accept_peer(&u, 40205, 7);
+    close_window(fd, &u, off);
+    t0 = sim_now();
+    write_some(fd, zw_data, len, &off);
+    u.blackhole = 1;
+    sim_set_step_us(10 * 1000);
+    WAIT(ready(epfd, fd) & EPOLLERR);
+    sim_set_step_us(1000);
+    elapsed = sim_now() - t0;
+    CHECK(u.probes == sim_tcp_maxrtx && u.probes_answered == 0 && is_state(&u, "NONE"));
+    CHECK(elapsed >= sim_persist_us(sim_tcp_maxrtx + 1));
+    CHECK(elapsed <= sim_persist_us(sim_tcp_maxrtx + 1) + 2 * 10 * 1000);
+    CHECK(ready(epfd, fd) == (ALL_EV | EPOLLERR));
+    CHECK(so_error(fd) == ETIMEDOUT);
+    CHECK(so_error(fd) == 0);
+    expect_eof(fd);
+    CHECK(ix_send(fd, zw_data, 1, 0) == -1 && errno == EPIPE);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&u);
+    check_released();
+    pass();
+}
+
+static void case_update_during_err_mem(void)
+{
+    struct sim_peer v;
+    struct socket *s;
+    int fd;
+
+    begin("case 16f (the window update arrives while tcp_write() fails on a full ring nothing "
+          "of which was submitted)");
+    fd = accept_conn(&v, 40206);
+    s = sock_of(fd);
+    close_window(fd, &v, 1000);
+    v.wnd = 65535;
+    sim_peer_ack(&v);
+    sim_fail_payload_allocs(1);
+    CHECK(ix_send(fd, zw_data + 1000, SIM_SND_BUF, 0) == SIM_SND_BUF);
+    CHECK(s->data.conn.send_buf_len == SIM_SND_BUF);
+    run(1);
+    CHECK(sim_failures_pending() == 0 && sim_pcb_snd_wnd(&v) > 0 && v.rx_len == 1000);
+    /* Nothing was submitted: the whole ring still is to be. */
+    CHECK(s->entry.tqe_prev != NULL && s->data.conn.send_buf_len == SIM_SND_BUF);
+    WAIT(v.rx_len == 1000 + SIM_SND_BUF);
+    CHECK(!memcmp(v.rx, zw_data, v.rx_len) && !v.got_rst);
+    finish(fd, &v);
+    pass();
+}
+
+static void case_small_window_lost_update(void)
+{
+    struct sim_peer w;
+
+    begin("case 16g (a stalled peer leaves a scaled window smaller than a segment; the window "
+          "update after its drain is lost: a persist probe finds the window)");
+    stall_and_drain(accept_peer(&w, 40207, 7), &w, 167, 1);
+    pass();
+}
+
+static void case_window_steps_lost(void)
+{
+    /* Steps of less than a segment, then one that opens it; the windows
+     * IX sees, scaled as Linux scales a new one. */
+    static const uint32_t steps[] = { 500, 1000, 16000 };
+    static const long seen[] = { 384, 896 };
+    const size_t len = sizeof(zw_data);
+    struct sim_peer x;
+    size_t off = 0, got;
+    unsigned probes;
+    int fd, k;
+
+    begin("case 16h (a zero scaled window reopened in steps of less than a segment, every "
+          "update lost: persist probes find each step)");
+    fd = accept_peer(&x, 40208, 7);
+    fill(zw_data, len, 168);
+    x.wnd = 0;
+    CHECK(!stream(fd, &x, zw_data, len, &off, 300));
+    got = x.rx_len;
+    CHECK(sim_pcb_snd_wnd(&x) == 0 && sim_pcb_persist(&x));
+    for (k = 0; k < 2; k++) {
+        x.wnd = steps[k];
+        probes = x.probes;
+        CHECK(!stream(fd, &x, zw_data, len, &off, 1500));
+        CHECK(sim_pcb_snd_wnd(&x) == seen[k] && x.rx_len == got && sim_pcb_persist(&x));
+        CHECK(x.probes > probes && x.probes_answered == x.probes);
+    }
+    x.wnd = steps[2];
+    CHECK(stream(fd, &x, zw_data, len, &off, 5000));
+    CHECK(!sim_pcb_persist(&x) && x.beyond_window == 0 && !x.got_rst);
+    finish(fd, &x);
+    pass();
+}
+
+static void case_small_window_in_flight(void)
+{
+    static unsigned char data[2500];
+    struct sim_peer y;
+    unsigned segs;
+    int fd;
+
+    begin("case 16i (a window smaller than a segment with data in flight: retransmissions, "
+          "no probes; once it is acknowledged, probes find the lost update)");
+    fd = accept_conn(&y, 40209);
+    fill(data, sizeof(data), 169);
+    /* The window comes with the ACK of new data. */
+    y.wnd = 1000;
+    CHECK(ix_send(fd, data, 100, 0) == 100);
+    WAIT(y.rx_len == 100 && sim_pcb_snd_wnd(&y) == 1000);
+    CHECK(sim_pcb_persist(&y));
+    segs = y.data_segs;
+    y.blackhole = 1;
+    CHECK(ix_send(fd, data + 100, 400, 0) == 400);
+    run(1500);
+    CHECK(y.rx_len == 100 && y.data_segs >= segs + 2 && y.probes == 0 && sim_pcb_persist(&y));
+    y.blackhole = 0;
+    WAIT(y.rx_len == 500);
+    /* A segment of SIM_MSS bytes first, which the window cannot take. */
+    CHECK(ix_send(fd, data + 500, 2000, 0) == 2000);
+    run(1500);
+    CHECK(y.rx_len == 500 && y.probes > 0 && y.probes_answered == y.probes);
+    /* Its update is lost. */
+    y.wnd = 65535;
+    WAIT(y.rx_len == sizeof(data));
+    CHECK(!memcmp(y.rx, data, sizeof(data)) && !sim_pcb_persist(&y));
+    CHECK(y.beyond_window == 0 && !y.got_rst);
+    finish(fd, &y);
+    pass();
+}
+
+/* IX's own connection to a server whose application stops reading, as a
+ * proxy's to its backend. */
+static void case_small_window_outbound(void)
+{
+    struct sim_peer p;
+    int fd;
+
+    begin("case 16j (16a on an outbound connection: the peer listens with window scale 7)");
+    fd = connect_with(&p, 9211, 7, 0);
+    CHECK(p.scaled && !p.ts_ok);
+    stall_and_drain(fd, &p, 1611, 0);
+    pass();
+}
+
+static void case_small_window_outbound_lost(void)
+{
+    struct sim_peer w;
+    int fd;
+
+    begin("case 16k (16g on an outbound connection: the peer listens with window scale 7)");
+    fd = connect_with(&w, 9212, 7, 0);
+    CHECK(w.scaled && !w.ts_ok);
+    stall_and_drain(fd, &w, 1612, 1);
+    pass();
+}
+
+/* A peer that negotiated timestamps drops IX's segments without them, as
+ * FreeBSD does: only probes that carry them find the window. */
+static void case_small_window_timestamps(void)
+{
+    struct sim_peer t;
+    int fd;
+
+    begin("case 16l (16g with timestamps offered by the peer's SYN, which it requires on "
+          "every segment: each probe carries IX's current TSval and echoes the peer's)");
+    fd = accept_with(&t, 40215, 7, 1);
+    CHECK(t.scaled && t.ts_ok);
+    stall_and_drain(fd, &t, 1613, 1);
+    pass();
+}
+
+static void case_small_window_outbound_timestamps(void)
+{
+    struct sim_peer u;
+    int fd;
+
+    begin("case 16m (16l on an outbound connection: IX's SYN offers timestamps as its "
+          "\"timestamp\" setting asks, the peer's SYN-ACK accepts them)");
+    sim_set_timestamps(1);
+    fd = connect_with(&u, 9214, 7, 1);
+    sim_set_timestamps(0);
+    CHECK(u.scaled && u.ts_ok);
+    stall_and_drain(fd, &u, 1614, 1);
+    pass();
+}
+
+/* Case 17: write half-close at a zero window: a FIN-only segment after it,
+ * and a SHUT_WR pending on data the window holds back. */
+static void case_zero_window_fin(void)
+{
+    static unsigned char data[2000];
+    struct sim_peer p;
+    int fd;
+
+    begin("case 17a (FIN-only segment after a zero window lost, and the window update lost)");
+    fd = accept_conn(&p, 40211);
+    fill(data, sizeof(data), 171);
+    p.wnd = 0;
+    p.drop_fin = 1;
+    send_all(fd, data, sizeof(data));
+    CHECK(ix_shutdown(fd, SHUT_WR) == 0);
+    WAIT(p.fins_dropped == 1);
+    CHECK(p.rx_len == sizeof(data) && !memcmp(p.rx, data, sizeof(data)));
+    run(500);
+    CHECK(!p.got_fin && !p.got_rst && is_state(&p, "FIN_WAIT_1"));
+    CHECK(p.probes > 0 && p.probes_answered == p.probes && p.fin_segs == 1);
+    CHECK(ready(epfd, fd) == EPOLLOUT);
+    p.wnd = 65535;
+    WAIT(p.got_fin);
+    CHECK(p.fin_segs == 2 && p.fin_data_segs == 0 && p.fin_early_segs == 0);
+    CHECK(p.beyond_window == 0);
+    WAIT(is_state(&p, "FIN_WAIT_2"));
+    sim_peer_fin(&p);
+    WAIT(ready(epfd, fd) & EPOLLRDHUP);
+    expect_eof(fd);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&p);
+    check_released();
+    pass();
+}
+
+static void case_zero_window_shut_pending(void)
+{
+    static unsigned char data[6000];
+    struct sim_peer q;
+    struct socket *s;
+    int fd;
+
+    begin("case 17b (SHUT_WR pending on data a zero window holds back, its update lost)");
+    fd = accept_conn(&q, 40212);
+    s = sock_of(fd);
+    fill(data, sizeof(data), 172);
+    q.wnd = 0;
+    CHECK(ix_send(fd, data, sizeof(data), 0) == sizeof(data));
+    WAIT(q.rx_len > 0 && sim_pcb_snd_wnd(&q) == 0);
+    CHECK(ix_shutdown(fd, SHUT_WR) == 0);
+    CHECK(s->data.conn.flags & CONN_TX_SHUT_PENDING);
+    run(500);
+    CHECK(q.rx_len < sizeof(data) && !q.got_fin && q.fin_segs == 0);
+    CHECK(q.probes > 0 && q.probes_answered == q.probes);
+    CHECK(is_state(&q, "ESTABLISHED") && ready(epfd, fd) == EPOLLOUT);
+    q.wnd = 65535;
+    WAIT(q.got_fin);
+    CHECK(q.rx_len == sizeof(data) && !memcmp(q.rx, data, sizeof(data)));
+    CHECK(q.fin_segs == 1 && q.fin_data_segs == 0 && q.fin_early_segs == 0);
+    CHECK(q.beyond_window == 0 && !q.got_rst);
+    WAIT(is_state(&q, "FIN_WAIT_2"));
+    sim_peer_fin(&q);
+    WAIT(ready(epfd, fd) & EPOLLRDHUP);
+    expect_eof(fd);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&q);
+    check_released();
+    pass();
+}
+
+static void case_zero_window_fin_timeout(void)
+{
+    struct sim_peer r;
+    unsigned probes;
+    int fd;
+
+    begin("case 17c (FIN in flight at a zero window, the peer gone: send is ETIMEDOUT once "
+          "after TCP_MAXRTX unanswered probes)");
+    fd = accept_conn(&r, 40213);
+    close_window(fd, &r, 1000);
+    probes = r.probes;
+    r.blackhole = 1;
+    CHECK(ix_shutdown(fd, SHUT_WR) == 0);
+    run(5);
+    CHECK(r.dropped == 1 && is_state(&r, "FIN_WAIT_1"));
+    sim_set_step_us(10 * 1000);
+    WAIT(ready(epfd, fd) & EPOLLERR);
+    sim_set_step_us(1000);
+    CHECK(r.probes - probes == sim_tcp_maxrtx && is_state(&r, "NONE"));
+    CHECK(ready(epfd, fd) == (ALL_EV | EPOLLERR));
+    CHECK(ix_send(fd, zw_data, 1, 0) == -1 && errno == ETIMEDOUT);
+    CHECK(ix_send(fd, zw_data, 1, 0) == -1 && errno == EPIPE);
+    CHECK(so_error(fd) == 0);
+    expect_eof(fd);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&r);
+    check_released();
+    pass();
+}
+
+static void case_zero_window_time_wait(void)
+{
+    struct sim_peer t;
+    unsigned probes;
+    int fd;
+
+    begin("case 17d (zero window from FIN_WAIT_2 into TIME_WAIT: no probe without anything to "
+          "send, no persist timer outlives the PCB)");
+    fd = accept_conn(&t, 40214);
+    close_window(fd, &t, 1000);
+    CHECK(sim_pcb_persist(&t));
+    CHECK(ix_shutdown(fd, SHUT_WR) == 0);
+    WAIT(t.got_fin && is_state(&t, "FIN_WAIT_2"));
+    CHECK(sim_pcb_snd_wnd(&t) == 0 && sim_pcb_persist(&t));
+    probes = t.probes;
+    run(3000);
+    CHECK(t.probes == probes && sim_pcb_persist(&t) && is_state(&t, "FIN_WAIT_2"));
+    sim_peer_fin(&t);
+    WAIT(is_state(&t, "TIME_WAIT"));
+    run(5);
+    CHECK(!sim_pcb_persist(&t));
+    WAIT(ready(epfd, fd) & EPOLLRDHUP);
+    expect_eof(fd);
+    CHECK(ix_close(fd) == 0);
+    sim_peer_fini(&t);
+    /* lwIP frees TIME_WAIT PCBs without stopping their timer. */
+    check_released();
+    pass();
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -1247,6 +1820,23 @@ static const struct {
     { "13", case_timeouts },
     { "14", case_descriptor_exhaustion },
     { "15", case_close_releases },
+    { "16a", case_small_window },
+    { "16b", case_window_steps },
+    { "16c", case_lost_window_update },
+    { "16d", case_probes_answered },
+    { "16e", case_probes_unanswered },
+    { "16f", case_update_during_err_mem },
+    { "16g", case_small_window_lost_update },
+    { "16h", case_window_steps_lost },
+    { "16i", case_small_window_in_flight },
+    { "16j", case_small_window_outbound },
+    { "16k", case_small_window_outbound_lost },
+    { "16l", case_small_window_timestamps },
+    { "16m", case_small_window_outbound_timestamps },
+    { "17a", case_zero_window_fin },
+    { "17b", case_zero_window_shut_pending },
+    { "17c", case_zero_window_fin_timeout },
+    { "17d", case_zero_window_time_wait },
 };
 
 /* Without arguments every case runs; otherwise only the numbered ones. */

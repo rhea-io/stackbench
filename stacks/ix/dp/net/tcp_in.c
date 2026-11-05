@@ -1118,10 +1118,12 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
   if (lwip_ctxt->flags & TCP_ACK) {
     right_wnd_edge = pcb->snd_wnd + pcb->snd_wl2;
 
-    /* Update window. */
+    /* Update window. A pure window update must be compared in bytes: with
+       window scaling, the header's window is in units of 2^snd_scale. */
     if (TCP_SEQ_LT(pcb->snd_wl1, lwip_ctxt->seqno) ||
        (pcb->snd_wl1 == lwip_ctxt->seqno && TCP_SEQ_LT(pcb->snd_wl2, lwip_ctxt->ackno)) ||
-       (pcb->snd_wl2 == lwip_ctxt->ackno && lwip_ctxt->tcphdr->wnd > pcb->snd_wnd)) {
+       (pcb->snd_wl2 == lwip_ctxt->ackno &&
+        SND_WND_SCALE(pcb, lwip_ctxt->tcphdr->wnd) > pcb->snd_wnd)) {
       pcb->snd_wnd = SND_WND_SCALE(pcb, lwip_ctxt->tcphdr->wnd);
       /* keep track of the biggest window announced by the remote host to calculate
          the maximum segment size */
@@ -1130,9 +1132,13 @@ tcp_receive(struct LWIP_Context *lwip_ctxt, struct tcp_pcb *pcb)
       }
       pcb->snd_wl1 = lwip_ctxt->seqno;
       pcb->snd_wl2 = lwip_ctxt->ackno;
-      if (pcb->snd_wnd == 0) {
-	      if (pcb->timer_persist_expires > 0) {
-          /* start persist timer */
+      /* tcp_output() sends whole segments only: a window smaller than one
+         is closed once nothing is in flight. A Linux receiver whose
+         application stops reading leaves such a remainder rather than a
+         zero window. The ACK of what is in flight is processed below. */
+      if (pcb->snd_wnd < pcb->mss) {
+	      if (pcb->timer_persist_expires == 0) {
+          /* start persist timer unless it runs */
           pcb->persist_cnt = 0;
           pcb->persist_backoff = 1;
 	        pcb->timer_persist_expires = timer_now() + tcp_persist_backoff[pcb->persist_backoff - 1] * 10 * ONE_MS;
@@ -1912,9 +1918,10 @@ static void
           LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_parseopt: bad length\n"));
           return;
         }
-        /* TCP timestamp option with valid length */
+        /* TCP timestamp option with valid length. The top byte is shifted
+           unsigned: a byte of 0x80 or more shifted as an int overflows. */
         tsval = (opts[c+2]) | (opts[c+3] << 8) |
-          (opts[c+4] << 16) | (opts[c+5] << 24);
+          (opts[c+4] << 16) | ((u32_t)opts[c+5] << 24);
         if (lwip_ctxt->flags & TCP_SYN) {
           pcb->ts_recent = ntohl(tsval);
           /* Enable sending timestamps in every segment now that we know

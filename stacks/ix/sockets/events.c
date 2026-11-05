@@ -112,8 +112,12 @@ void on_tcp_sendv_return(struct socket* s, long ret) {
         }
 #endif
 
-    if (ret < 0) {
-        ix_sock_fail(s, ret_errno(ret));
+    /* Without progress (tcp_write() ERR_MEM), the socket stays on the
+     * active chain: start == end below also holds for a full ring nothing
+     * of which was submitted. */
+    if (ret <= 0) {
+        if (ret < 0)
+            ix_sock_fail(s, ret_errno(ret));
         return;
     }
 

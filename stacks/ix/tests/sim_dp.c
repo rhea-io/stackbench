@@ -26,6 +26,7 @@
 
 #include <lwip/memp.h>
 #include <lwip/pbuf.h>
+#include <lwip/sys.h>
 #undef IP_MF
 #undef IP_DF
 #undef IP_RF
@@ -40,6 +41,9 @@ struct utimer_list;
 void sim_api_init(void);
 void sim_timer_init(void);
 void sim_payload_alloc_exempt(int on);
+
+/* tcp.c: the persist timer's backoff, in units of 10 ms. */
+extern const u8_t tcp_persist_backoff[7];
 
 struct cfg_parameters CFG;
 __thread void *offset;
@@ -71,6 +75,8 @@ static unsigned char percpu_space[1 << 20] __attribute__((aligned(4096)));
 static struct eth_fg sim_fg;
 static struct command_struct sim_cmd;
 static uint64_t sim_step_us = 1000;
+/* IX's timestamp clock (sys_now()) as the timers of this pass started. */
+static u32_t sim_ix_ms;
 
 void logk(int level, const char *fmt, ...)
 {
@@ -84,8 +90,10 @@ void logk(int level, const char *fmt, ...)
 	va_end(ap);
 }
 
+/* Called right before timer_run() in kern_sys_bpoll(). */
 void cpu_do_bookkeeping(void)
 {
+	sim_ix_ms = sys_now();
 }
 
 void cp_idle(void)
@@ -188,12 +196,39 @@ static struct sim_peer *route(uint16_t dport, uint16_t sport, u8_t flags)
 	return NULL;
 }
 
+/* Whether a segment with a header of @hlen bytes carries the timestamp
+ * option, and its values. */
+static int ts_option(const unsigned char *seg, unsigned hlen, uint32_t *val, uint32_t *ecr)
+{
+	unsigned i = 20;
+	uint32_t v;
+
+	while (i < hlen && seg[i] != 0) {
+		if (seg[i] == 1) {
+			i++;
+			continue;
+		}
+		if (i + 1 >= hlen || seg[i + 1] < 2)
+			break;
+		if (seg[i] == 8 && seg[i + 1] == 10 && i + 10 <= hlen) {
+			memcpy(&v, seg + i + 2, 4);
+			*val = ntohl(v);
+			memcpy(&v, seg + i + 6, 4);
+			*ecr = ntohl(v);
+			return 1;
+		}
+		i += seg[i + 1];
+	}
+	return 0;
+}
+
 /* IX output for connections (data, ACK, SYN and FIN segments). */
 int tcp_output_packet(struct eth_fg *cur_fg, struct tcp_pcb *pcb, struct pbuf *p)
 {
 	unsigned char seg[2048];
 	struct tcp_hdr hdr;
 	struct sim_peer *peer;
+	uint32_t tsval, tsecr;
 	unsigned plen;
 
 	assert(p->tot_len <= sizeof(seg));
@@ -202,6 +237,17 @@ int tcp_output_packet(struct eth_fg *cur_fg, struct tcp_pcb *pcb, struct pbuf *p
 	plen = p->tot_len - TCPH_HDRLEN(&hdr) * 4;
 
 	peer = route(ntohs(hdr.dest), ntohs(hdr.src), TCPH_FLAGS(&hdr));
+	if (peer && !plen && !(TCPH_FLAGS(&hdr) & (TCP_SYN | TCP_FIN | TCP_RST)) &&
+	    ntohl(hdr.seqno) == pcb->lastack - 1) {
+		peer->probes++;
+		/* The persist timer probes from timer_run(), after
+		 * cpu_do_bookkeeping(). IX has processed every segment
+		 * delivered to it: it echoes the latest TSval. */
+		if (peer->ts_ok && ts_option(seg, TCPH_HDRLEN(&hdr) * 4, &tsval, &tsecr) &&
+		    TCP_SEQ_GEQ(tsval, sim_ix_ms) && TCP_SEQ_LEQ(tsval, sys_now()) &&
+		    tsecr == peer->ts_delivered)
+			peer->probes_ts++;
+	}
 	if (peer && (TCPH_FLAGS(&hdr) & TCP_FIN)) {
 		peer->fin_segs++;
 		if (plen)
@@ -231,11 +277,25 @@ err_t ip_output_hinted(struct eth_fg *cur_fg, struct pbuf *p, ip_addr_t *src, ip
 
 /* ---- peer ---- */
 
+/* The peer's timestamp clock: milliseconds of the manual clock. */
+static uint32_t peer_tsval(const struct sim_peer *p)
+{
+	return p->iss + (uint32_t) (sim_now() / 1000);
+}
+
 static void peer_emit(struct sim_peer *p, u8_t flags, uint32_t seq, const void *data, size_t len)
 {
 	unsigned char seg[2048];
 	struct tcp_hdr *hdr = (struct tcp_hdr *) seg;
-	unsigned hlen = (flags & TCP_SYN) ? 24 : 20;
+	/* A SYN offers window scaling and timestamps; a SYN-ACK only accepts
+	 * IX's offer. */
+	int offer_ws = (flags & TCP_SYN) && p->wscale && (!(flags & TCP_ACK) || p->scaled);
+	int ts = (flags & TCP_SYN) ? p->timestamps && (!(flags & TCP_ACK) || p->ts_ok) : p->ts_ok;
+	unsigned hlen = ((flags & TCP_SYN) ? (offer_ws ? 28 : 24) : 20) + (ts ? 12 : 0);
+	uint32_t wnd = p->wnd, adv, v;
+
+	if (p->stalled)
+		wnd = TCP_SEQ_GT(p->adv_edge, p->rcv_nxt) ? p->adv_edge - p->rcv_nxt : 0;
 
 	assert(hlen + len <= sizeof(seg));
 	memset(seg, 0, hlen);
@@ -243,21 +303,46 @@ static void peer_emit(struct sim_peer *p, u8_t flags, uint32_t seq, const void *
 	hdr->dest = htons(p->ix_port);
 	hdr->seqno = htonl(seq);
 	hdr->ackno = htonl((flags & TCP_ACK) ? p->rcv_nxt : 0);
-	hdr->wnd = htons(p->wnd);
+	/* The window of a SYN is never scaled (RFC 7323). Linux rounds the
+	 * window it keeps up to its scale (tcp_select_window()), a new one
+	 * down. */
+	if (p->scaled && !(flags & TCP_SYN))
+		wnd = (wnd + (p->stalled ? (1u << p->wscale) - 1 : 0)) >> p->wscale;
+	if (wnd > 0xffff)
+		wnd = 0xffff;
+	hdr->wnd = htons(wnd);
 	TCPH_HDRLEN_FLAGS_SET(hdr, hlen / 4, flags);
 	if (flags & TCP_SYN) {
-		/* MSS option; no window scaling and no timestamps. */
+		/* MSS option, window scaling if offered. */
 		seg[20] = 2;
 		seg[21] = 4;
 		seg[22] = SIM_MSS >> 8;
 		seg[23] = SIM_MSS & 0xff;
+		if (offer_ws) {
+			seg[24] = 1;
+			seg[25] = 3;
+			seg[26] = 3;
+			seg[27] = p->wscale;
+		}
+	}
+	if (ts) {
+		/* Last, after two NOPs. */
+		seg[hlen - 12] = 1;
+		seg[hlen - 11] = 1;
+		seg[hlen - 10] = 8;
+		seg[hlen - 9] = 10;
+		v = htonl(peer_tsval(p));
+		memcpy(seg + hlen - 8, &v, 4);
+		v = htonl((flags & TCP_ACK) ? p->ts_recent : 0);
+		memcpy(seg + hlen - 4, &v, 4);
 	}
 	if (len)
 		memcpy(seg + hlen, data, len);
 	if (flags & TCP_ACK) {
 		/* The peer never shrinks the window it advertised. */
-		if (TCP_SEQ_GT(p->rcv_nxt + p->wnd, p->adv_edge))
-			p->adv_edge = p->rcv_nxt + p->wnd;
+		adv = (p->scaled && !(flags & TCP_SYN)) ? wnd << p->wscale : wnd;
+		if (TCP_SEQ_GT(p->rcv_nxt + adv, p->adv_edge))
+			p->adv_edge = p->rcv_nxt + adv;
 	}
 	enqueue(&to_ix, htonl(SIM_PEER_IP), htonl(SIM_IX_IP), seg, hlen + len);
 }
@@ -355,14 +440,44 @@ static void peer_transmit(struct sim_peer *p)
 	}
 }
 
+/* The window scale shift a SYN from IX offers, or -1. */
+static int ix_wscale_option(const struct sim_frame *f, const struct tcp_hdr *hdr)
+{
+	unsigned i = 20, end = TCPH_HDRLEN(hdr) * 4;
+
+	while (i < end && f->seg[i] != 0) {
+		if (f->seg[i] == 1) {
+			i++;
+			continue;
+		}
+		if (i + 1 >= end || f->seg[i + 1] < 2)
+			break;
+		if (f->seg[i] == 3 && f->seg[i + 1] == 3 && i + 2 < end)
+			return f->seg[i + 2];
+		i += f->seg[i + 1];
+	}
+	return -1;
+}
+
+/* Window scaling and timestamps are in use once both SYNs offered them. */
+static void peer_negotiate(struct sim_peer *p, const struct sim_frame *f,
+			   const struct tcp_hdr *hdr, int ix_ts)
+{
+	int shift = ix_wscale_option(f, hdr);
+
+	p->scaled = p->wscale && shift >= 0;
+	p->ix_wscale = shift >= 0 ? shift : 0;
+	p->ts_ok = p->timestamps && ix_ts;
+}
+
 static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 {
 	struct tcp_hdr hdr;
 	const unsigned char *data;
-	uint32_t seq, ack, edge;
+	uint32_t seq, ack, edge, tsval, tsecr;
 	unsigned plen;
 	u8_t flags;
-	int need_ack = 0;
+	int need_ack = 0, probe = 0, ts;
 
 	memcpy(&hdr, f->seg, sizeof(hdr));
 	flags = TCPH_FLAGS(&hdr);
@@ -370,6 +485,7 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 	ack = ntohl(hdr.ackno);
 	data = f->seg + TCPH_HDRLEN(&hdr) * 4;
 	plen = f->len - TCPH_HDRLEN(&hdr) * 4;
+	ts = ts_option(f->seg, TCPH_HDRLEN(&hdr) * 4, &tsval, &tsecr);
 
 	if (p->blackhole) {
 		/* A lost SYN still names IX's port, for sim_pcb_state(). */
@@ -392,9 +508,20 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 		return;
 	}
 
+	/* RFC 7323 section 3.2: once timestamps are in use, a segment without
+	 * them is dropped unless it is a reset (Linux accepts it). */
+	if (p->ts_ok && !(flags & TCP_SYN) && !ts) {
+		p->ts_missing++;
+		return;
+	}
+	/* IX's clock is monotonic: every TSval it sends is the latest. */
+	if (ts)
+		p->ts_recent = tsval;
+
 	if (flags & TCP_SYN) {
 		if (flags & TCP_ACK) {
 			/* IX accepted our SYN. */
+			peer_negotiate(p, f, &hdr, ts);
 			p->rcv_nxt = seq + 1;
 			p->snd_una = ack;
 			p->right_edge = ack + ntohs(hdr.wnd);
@@ -411,6 +538,7 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 			return;
 		}
 		assert(p->listen == SIM_PEER_ACCEPT);
+		peer_negotiate(p, f, &hdr, ts);
 		p->ix_port = ntohs(hdr.src);
 		p->rcv_nxt = seq + 1;
 		peer_emit(p, TCP_SYN | TCP_ACK, p->iss, NULL, 0);
@@ -425,7 +553,7 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 			p->snd_una = ack;
 		if (!p->established && ack == p->snd_nxt && p->listen == SIM_PEER_ACCEPT)
 			p->established = 1;
-		edge = ack + ntohs(hdr.wnd);
+		edge = ack + ((uint32_t) ntohs(hdr.wnd) << (p->scaled ? p->ix_wscale : 0));
 		if (TCP_SEQ_GT(edge, p->right_edge)) {
 			if (p->established && p->wnd_known && plen == 0 && !(flags & TCP_FIN))
 				p->wnd_updates++;
@@ -433,6 +561,13 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 		}
 		if (p->established)
 			p->wnd_known = 1;
+	}
+
+	/* A segment without data below rcv_nxt is not acceptable: a keepalive
+	 * or a zero-window probe, which every TCP answers with an ACK. */
+	if (!plen && !(flags & TCP_FIN) && p->established && TCP_SEQ_LT(seq, p->rcv_nxt)) {
+		probe = 1;
+		need_ack = 1;
 	}
 
 	if (plen) {
@@ -462,8 +597,10 @@ static void peer_input(struct sim_peer *p, const struct sim_frame *f)
 		need_ack = 1;
 	}
 
-	if (need_ack && p->auto_ack)
+	if (need_ack && p->auto_ack) {
+		p->probes_answered += probe;
 		sim_peer_ack(p);
+	}
 }
 
 /* The flow group eth_recv() handles a segment from the peer on: its
@@ -495,9 +632,16 @@ static void deliver_to_ix(void)
 	to_ix.n = 0;
 	for (i = 0; i < q.n; i++) {
 		struct sim_frame *f = q.f[i];
+		struct sim_peer *peer;
+		struct tcp_hdr hdr;
+		uint32_t tsval, tsecr;
 		struct pbuf *p;
 		ipX_addr_t src, dst;
 
+		memcpy(&hdr, f->seg, sizeof(hdr));
+		peer = route(ntohs(hdr.src), ntohs(hdr.dest), TCPH_FLAGS(&hdr));
+		if (peer && ts_option(f->seg, TCPH_HDRLEN(&hdr) * 4, &tsval, &tsecr))
+			peer->ts_delivered = tsval;
 		sim_payload_alloc_exempt(1);
 		p = pbuf_alloc(PBUF_RAW, f->len, PBUF_RAM);
 		sim_payload_alloc_exempt(0);
@@ -553,6 +697,11 @@ void sim_set_step_us(uint64_t us)
 	sim_step_us = us;
 }
 
+void sim_set_timestamps(int on)
+{
+	CFG.timestamp = on;
+}
+
 /* ---- inspection ---- */
 
 static struct tcp_pcb *find_pcb(uint16_t ix_port, uint16_t peer_port)
@@ -586,6 +735,31 @@ const char *sim_pcb_state(const struct sim_peer *p)
 	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
 
 	return pcb ? tcp_debug_state_str(pcb->state) : "NONE";
+}
+
+long sim_pcb_snd_wnd(const struct sim_peer *p)
+{
+	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
+
+	return pcb ? (long) pcb->snd_wnd : -1;
+}
+
+int sim_pcb_persist(const struct sim_peer *p)
+{
+	struct tcp_pcb *pcb = find_pcb(p->ix_port, p->port);
+
+	return pcb && pcb->timer_persist_expires != 0;
+}
+
+uint64_t sim_persist_us(int n)
+{
+	int i, last = sizeof(tcp_persist_backoff) - 1;
+	uint64_t us = 0;
+
+	/* As tcp_unified_timer_handler() steps through the backoff. */
+	for (i = 0; i < n; i++)
+		us += tcp_persist_backoff[i < last ? i : last] * 10 * ONE_MS;
+	return us;
 }
 
 uint32_t sim_tcp_ticks(void)

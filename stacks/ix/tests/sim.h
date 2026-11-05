@@ -34,8 +34,20 @@ struct sim_peer {
     uint32_t iss, snd_nxt, snd_una, rcv_nxt;
     uint32_t right_edge; /* of IX's receive window */
     uint32_t adv_edge;   /* of the window the peer advertised */
-    uint16_t wnd;        /* window the peer advertises */
-    int auto_ack;        /* ACK every IX segment with data or FIN */
+    uint32_t wnd;        /* window the peer advertises, in bytes */
+    int stalled;         /* its application stopped reading: the window's
+                            right edge stays put, as on Linux */
+    int wscale;          /* window scale shift its SYN offers (0: no option) */
+    int scaled;          /* both SYNs offered window scaling */
+    int ix_wscale;       /* the shift IX's SYN offered */
+    int timestamps;      /* its SYN offers timestamps; its SYN-ACK only
+                            accepts IX's offer */
+    int ts_ok;           /* both SYNs carried them: every segment must
+                            (RFC 7323), and the peer drops IX's segments
+                            without them, as FreeBSD does */
+    uint32_t ts_recent;    /* IX's latest TSval, which the peer echoes */
+    uint32_t ts_delivered; /* TSval of the peer's latest segment IX got */
+    int auto_ack;        /* ACK every IX segment with data or FIN, and probes */
     int drop_fin;        /* lose this many of IX's FIN segments */
     int blackhole;       /* lose every IX segment */
 
@@ -53,6 +65,12 @@ struct sim_peer {
     unsigned fins_dropped, beyond_window;
     unsigned dropped; /* SYN, FIN or data segments the blackhole lost */
     unsigned wnd_updates; /* pure ACKs from IX that opened its window */
+    /* Zero-window probes: IX segments without data one below snd_una, and
+     * those the peer answered with an ACK, as every TCP does. */
+    unsigned probes, probes_answered;
+    /* Probes whose timestamps are IX's clock as it sent them and an echo
+     * of ts_delivered; IX segments dropped for lack of timestamps. */
+    unsigned probes_ts, ts_missing;
 };
 
 /* lwIP's retransmission limits (opt.h). */
@@ -65,6 +83,8 @@ void sim_socket_init(void);
 uint64_t sim_now(void);
 void sim_advance_us(uint64_t us);
 void sim_set_step_us(uint64_t us);
+/* Whether IX's SYNs offer timestamps (its "timestamp" setting). */
+void sim_set_timestamps(int on);
 
 void sim_peer_init(struct sim_peer *p, uint16_t port);
 void sim_peer_fini(struct sim_peer *p);
@@ -76,6 +96,12 @@ void sim_peer_ack(struct sim_peer *p);
 
 /* lwIP state of the peer's connection, "NONE" once IX freed its PCB. */
 const char *sim_pcb_state(const struct sim_peer *p);
+/* Its send window in bytes, or -1 without a PCB. */
+long sim_pcb_snd_wnd(const struct sim_peer *p);
+/* Whether its persist timer is armed. */
+int sim_pcb_persist(const struct sim_peer *p);
+/* Microseconds from the start of a persist timer to its @n-th expiry. */
+uint64_t sim_persist_us(int n);
 /* PCBs on every flow group, or on @fg. */
 struct eth_fg;
 int sim_pcbs(void);

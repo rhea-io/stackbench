@@ -1242,12 +1242,30 @@ next:
 	if (pcb->timer_persist_expires > 0 && pcb->timer_persist_expires <= now_us) {
 		KSTATS_VECTOR(timer_tcp_persist);
 		pcb->timer_persist_expires = 0;
-		/* If snd_wnd is zero, use persist timer to send 1 byte probes
-		 * instead of using the standard retransmission mechanism. */
+		/* It runs while the window is smaller than a segment (tcp_receive()).
+		 * If snd_wnd is zero, use persist timer to send probes instead of
+		 * using the standard retransmission mechanism, while there is data
+		 * or a FIN to send. A nonzero window holds data back only with
+		 * nothing in flight: otherwise the retransmission timer runs, and
+		 * the ACK of what is in flight brings the window. */
+		if (pcb->unacked != NULL ? pcb->snd_wnd == 0 : pcb->unsent != NULL) {
+			/* Every segment from the peer clears keep_cnt_sent
+			 * (tcp_process()): a peer answering the probes keeps the
+			 * connection, as on Linux. Unanswered, they end it like
+			 * retransmissions do. Keepalives, which also count in
+			 * keep_cnt_sent, are never enabled in IX. */
+			if (pcb->keep_cnt_sent >= TCP_MAXRTX) {
+				log_warn("(%d -> %d) zero-window probes unanswered %d times, abort\n", pcb->local_port, pcb->remote_port, pcb->keep_cnt_sent);
+				TCP_EVENT_ERR(pcb->errf, pcb->callback_arg, ERR_TIMEOUT);
+				pcb_remove_called_from_timer(cur_fg, pcb, 0);
+				return;
+			}
+			pcb->keep_cnt_sent++;
+			tcp_zero_window_probe(cur_fg, pcb);
+		}
 		if (pcb->persist_backoff < sizeof(tcp_persist_backoff)) {
 			pcb->persist_backoff++;
 		}
-		tcp_zero_window_probe(cur_fg, pcb);
 		pcb->timer_persist_expires = now_us + tcp_persist_backoff[pcb->persist_backoff - 1] * 10 * ONE_MS;
 	}
 
@@ -1794,6 +1812,11 @@ tcp_pcb_purge(struct tcp_pcb *pcb)
     /* Stop the retransmission timer as it will expect data on unacked
        queue if it fires */
     timer_del(&pcb->unified_timer);
+    /* Nothing is left to probe for. A TIME_WAIT PCB, which this one may
+       become, is freed without stopping its timer: a persist expiry left
+       here would rearm it on the next tcp_recompute_timers(). */
+    pcb->timer_persist_expires = 0;
+    pcb->persist_backoff = 0;
 
     tcp_segs_free(pcb->unsent);
     tcp_segs_free(pcb->unacked);

@@ -28,7 +28,11 @@ let
       # with AddressSanitizer and UndefinedBehaviorSanitizer. Only DPDK
       # headers and inline functions are used: no EAL, hugepages,
       # privileges or NIC. It also exhausts the descriptor table of either of
-      # two socket-layer CPUs. A second binary from the same objects checks
+      # two socket-layer CPUs, and closes and reopens the peer's window, scaled
+      # as Linux scales it, while the application keeps writing (persistence
+      # and probes at a zero window or one smaller than a segment, also with
+      # a half-close, on outbound connections, and with timestamps the peer
+      # requires on every segment). A second binary from the same objects checks
       # outbound source ports with two simulated IX CPUs, also their release
       # by TIME_WAIT expiry and the LAST_ACK limit, closes before a connect
       # returns, each failure exit of a connect (forced by the harness), and
