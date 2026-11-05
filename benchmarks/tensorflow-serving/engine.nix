@@ -192,7 +192,10 @@ let
 in
 {
   ownerCore = { backend }: buildOwnerCore { inherit backend; };
-  cxxSources = throw "engine.nix: not implemented yet";
+  # The gRPC-facing C++ part: tfs_engine.h and the sources a host compiles
+  # once for every backend with its own compiler, public gRPC and abseil
+  # headers and the owner core's tfs_owner.h.
+  cxxSources = builtins.path { path = ./engine/cpp; name = "tfs-engine-cxx"; };
   tests = {
     owner-core = ownerCoreTests;
   };
