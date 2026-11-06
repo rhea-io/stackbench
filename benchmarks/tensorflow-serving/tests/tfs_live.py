@@ -47,6 +47,15 @@ LOAD_SEEDS = {"one": 1, "ten": 2}
 FLAME = dict(event="cpu-clock", frequency=499, call_graph="dwarf", seconds=20, delay=10, load_seconds=45,
              connections=8, concurrency=32, candidates=1, pool=1000, seed=7)
 
+# gRPC's synchronous server runs every call on a thread of its quota
+# (--grpc_max_threads) and answers RESOURCE_EXHAUSTED ("Server Threadpool
+# Exhausted") when its last poller takes a call without quota for another
+# one. A thread that answered a call holds its quota until it runs again,
+# while the client's next call is already in flight: the quota covers the
+# clients' calls in flight twice. It is a ceiling only (gRPC starts threads
+# on demand and keeps at most two idle pollers).
+GRPC_MIN_THREADS = 2 * max(load["concurrency"] for load in (*LOADS.values(), FLAME))
+
 # The engine rewrites its statistics file (by rename) every 500 ms.
 STATS_REWRITES, STATS_WAIT_SECONDS = 2, 10
 
@@ -75,13 +84,21 @@ NATIVE = {
     # mTCP's API and its per-core run loop: DPDK alone is not mTCP's own
     # frames.
     "mtcp": r"\bmtcp_[A-Za-z_]+|MTCPRunThread|RunMainLoop",
-    "tas": r"tas_|flextcp_|fast_flows|fastpath_|" + DPDK,
+    # TAS's application library (in the server): DPDK alone is not TAS's
+    # own frames.
+    "tas": r"\btas_[a-z_]+|\bflextcp_[a-z_]+",
     "caladan": r"tcp_rx|tcp_tx|net_rx|net_tx|iokernel|dp_|softirq|thread_yield|sched_|" + DPDK,
     "seastar": r"seastar::|" + DPDK,
     "vpp": r"vppcom_|vls_|vcl_|session_|tcp46?_|vlib_|ip4_|dpdk_|" + DPDK,
     "iip": r"iip_|__iip|" + DPDK,
     "fstack": r"\bff_|tcp_input|tcp_output|soreceive|sosend|ether_|" + DPDK,
     "demikernel": r"demikernel|catnip|inetstack|demi_|" + DPDK,
+}
+# The native dataplane's own frames, in its process (DATAPLANE).
+DATAPLANE_FRAMES = {
+    # TAS's fast path: its flow, application-context and kernel-queue
+    # handling, and its per-core loop.
+    "tas": r"\bfast_(flows|appctx|actx|kernel)_[a-z_]+|\bdataplane_loop\b",
 }
 
 
@@ -130,7 +147,8 @@ def cpu_budget(variant, owners):
     gets every CPU but the peer, observer and helper ones; its owners are
     among them. TF's intra- and inter-op pools and the engine's callback
     pool get one thread per server CPU left by the owners, and the gRPC
-    server at most four threads per server CPU."""
+    server at most four threads per server CPU, but never fewer than
+    GRPC_MIN_THREADS."""
     role = roles("linux" if variant == STOCK else variant, owners or 1)
     reserved = set(role["peer"]) | set(role["observer"]) | set(role["helper"])
     server = [cpu for cpu in range(GUEST_CPUS) if cpu not in reserved]
@@ -139,7 +157,8 @@ def cpu_budget(variant, owners):
     compute = max(1, len(server) - (owners or 0))
     return dict(server=server, target=role["target"], helper=role["helper"], client=role["peer"],
                 observer=role["observer"], tf_intra_op=compute, tf_inter_op=compute,
-                engine_threads=None if variant == STOCK else compute, grpc_max_threads=4 * len(server))
+                engine_threads=None if variant == STOCK else compute,
+                grpc_max_threads=max(4 * len(server), GRPC_MIN_THREADS))
 
 
 def cpu_list(cpus):
@@ -362,6 +381,8 @@ def required_frames(variant):
     if variant != STOCK:
         wanted["socket_mux"] = SOCKET_MUX
     wanted["native"] = NATIVE[variant]
+    if variant in DATAPLANE_FRAMES:
+        wanted["dataplane"] = DATAPLANE_FRAMES[variant]
     if variant in (STOCK, "linux"):
         wanted["kernel"] = KERNEL
     if variant == STOCK:
