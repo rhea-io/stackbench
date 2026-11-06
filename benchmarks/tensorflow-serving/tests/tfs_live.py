@@ -88,7 +88,9 @@ NATIVE = {
     # own frames.
     "tas": r"\btas_[a-z_]+|\bflextcp_[a-z_]+",
     "caladan": r"tcp_rx|tcp_tx|net_rx|net_tx|iokernel|dp_|softirq|thread_yield|sched_|" + DPDK,
-    "seastar": r"seastar::|" + DPDK,
+    # Seastar's reactor, network stack and futures: DPDK alone is not
+    # Seastar's own frames.
+    "seastar": r"\bseastar::",
     # VPP's communications library (in the server): DPDK alone is not
     # VPP's own frames.
     "vpp": r"\bvppcom_[a-z_]+|\bvls_[a-z_]+",
