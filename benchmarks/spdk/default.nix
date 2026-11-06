@@ -15,6 +15,7 @@ let
         inherit profiling tracepoint sanitizer build_type backend compiler local_dev;
       };
       dpdk = socketMuxPkg.custom_dpdk;
+      inlineDebugInfo = backend == "ix" || pkgs.lib.toLower build_type == "debug" || profiling;
       spdk = stdenv.mkDerivation {
         pname = "spdk";
         version = "23.05";
@@ -53,7 +54,8 @@ let
       pname = "spdk-userspace-${backend}";
       version = "0.0.1";
       src = pkgs.lib.cleanSource ./.;
-      dontStrip = backend == "ix" || pkgs.lib.toLower build_type == "debug" || profiling;
+      dontStrip = inlineDebugInfo;
+      separateDebugInfo = !inlineDebugInfo;
       stackbenchBackend = backend;
       socketMuxPkgs = socketMuxPkg;
       passthru = { inherit spdk; };

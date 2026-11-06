@@ -32,6 +32,7 @@ let
       });
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       sanitizerArgs = if sanitizer != null then "-DUSE_SANITIZER=${sanitizer}" else "";
+      inlineDebugInfo = pkgs.lib.strings.toLower build_type == "debug" || profiling;
     in
     selectedStdenv.mkDerivation rec {
       pname = "memcached-${backend}";
@@ -40,8 +41,8 @@ let
 
       src = pkgs.lib.cleanSource ./.;
 
-      dontStrip =
-        if pkgs.lib.strings.toLower build_type == "debug" || profiling then true else false;
+      dontStrip = inlineDebugInfo;
+      separateDebugInfo = !inlineDebugInfo;
 
       NIX_ENFORCE_NO_NATIVE = 0;
 

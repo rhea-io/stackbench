@@ -14,6 +14,7 @@ let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
+      inlineDebugInfo = backend == "ix" || pkgs.lib.strings.toLower build_type == "debug" || profiling;
 
       selectedStdenv = libs.selectStdenv {
         inherit compiler profiling build_type sanitizer;
@@ -38,7 +39,8 @@ let
 
       src = pkgs.lib.cleanSource ./.;
 
-      dontStrip = if backend == "ix" || pkgs.lib.strings.toLower build_type == "debug" || profiling then true else false;
+      dontStrip = inlineDebugInfo;
+      separateDebugInfo = !inlineDebugInfo;
 
       stackbenchBackend = backend;
 

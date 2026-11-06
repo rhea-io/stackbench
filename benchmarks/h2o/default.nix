@@ -17,12 +17,14 @@ let
       socketMuxPkg = socket-mux.makeSocketMux {
         inherit profiling tracepoint sanitizer build_type backend compiler local_dev;
       };
+      inlineDebugInfo = backend == "ix" || pkgs.lib.toLower build_type == "debug" || profiling;
     in
     selectedStdenv.mkDerivation {
       pname = "h2o-${backend}";
       version = "0.0.1";
       src = pkgs.lib.cleanSource ./.;
-      dontStrip = backend == "ix" || pkgs.lib.toLower build_type == "debug" || profiling;
+      dontStrip = inlineDebugInfo;
+      separateDebugInfo = !inlineDebugInfo;
       stackbenchBackend = backend;
       socketMuxPkgs = socketMuxPkg;
       NIX_ENFORCE_NO_NATIVE = 0;
