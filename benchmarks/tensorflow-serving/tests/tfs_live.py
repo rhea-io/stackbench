@@ -89,7 +89,9 @@ NATIVE = {
     "tas": r"\btas_[a-z_]+|\bflextcp_[a-z_]+",
     "caladan": r"tcp_rx|tcp_tx|net_rx|net_tx|iokernel|dp_|softirq|thread_yield|sched_|" + DPDK,
     "seastar": r"seastar::|" + DPDK,
-    "vpp": r"vppcom_|vls_|vcl_|session_|tcp46?_|vlib_|ip4_|dpdk_|" + DPDK,
+    # VPP's communications library (in the server): DPDK alone is not
+    # VPP's own frames.
+    "vpp": r"\bvppcom_[a-z_]+|\bvls_[a-z_]+",
     "iip": r"iip_|__iip|" + DPDK,
     "fstack": r"\bff_|tcp_input|tcp_output|soreceive|sosend|ether_|" + DPDK,
     "demikernel": r"demikernel|catnip|inetstack|demi_|" + DPDK,
@@ -99,6 +101,8 @@ DATAPLANE_FRAMES = {
     # TAS's fast path: its flow, application-context and kernel-queue
     # handling, and its per-core loop.
     "tas": r"\bfast_(flows|appctx|actx|kernel)_[a-z_]+|\bdataplane_loop\b",
+    # VPP's graph dispatch, TCP and session layers.
+    "vpp": r"\bvlib_[a-z_]+|\bdispatch_node\b|\btcp4_[a-z_]+|\bsession_[a-z_]+",
 }
 
 
