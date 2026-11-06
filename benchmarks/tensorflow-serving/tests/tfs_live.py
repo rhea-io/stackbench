@@ -96,7 +96,9 @@ NATIVE = {
     # F-Stack's API and its run loop: FreeBSD's TCP and DPDK alone are not
     # F-Stack's own frames.
     "fstack": r"\bff_[a-z_]+",
-    "demikernel": r"demikernel|catnip|inetstack|demi_|" + DPDK,
+    # Demikernel's API and its Rust crate (Catnip, its inetstack): DPDK
+    # alone is not Demikernel's own frames.
+    "demikernel": r"\bdemi_[a-z_]+|demikernel|catnip",
 }
 # The native dataplane's own frames, in its process (DATAPLANE).
 DATAPLANE_FRAMES = {
