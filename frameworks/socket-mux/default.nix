@@ -42,6 +42,8 @@ let
       src = pkgs.lib.cleanSource ./.;
 
       dontStrip = if backend == "ix" || pkgs.lib.strings.toLower build_type == "debug" then true else false;
+      # Keep DWARF in the static archive; the binaries that link it split it into their own debug output.
+      stripDebugList = [ "bin" ];
 
       NIX_ENFORCE_NO_NATIVE = 0;
 
