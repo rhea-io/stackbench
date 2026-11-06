@@ -794,6 +794,10 @@ int tfs_net_create(struct tfs_net **out, const struct tfs_net_config *cfg)
             c->close_node = (struct cmd){ .op = OP_CLOSE, .conn = c };
         }
         configs[i] = (struct stack_worker_config){ .index = i, .cpu = -1, .arg = o };
+        /* Where owners otherwise share their kthread's block (Caladan), each
+         * takes one of its own: libc's thread state (errno, malloc's caches)
+         * is then the owner's alone, wherever the runtime moves it. */
+        if (caps & STACK_WORKER_NATIVE_TLS_ON_REQUEST) configs[i].flags = STACK_WORKER_REQUIRE_NATIVE_TLS;
         if (cfg->cpu_base >= 0 && (caps & STACK_WORKER_THREAD_AFFINITY)) {
             if (i > (unsigned)(INT_MAX - cfg->cpu_base)) { rc = -EINVAL; goto fail; }
             configs[i].cpu = cfg->cpu_base + (int)i;

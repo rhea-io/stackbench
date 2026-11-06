@@ -87,7 +87,12 @@ NATIVE = {
     # TAS's application library (in the server): DPDK alone is not TAS's
     # own frames.
     "tas": r"\btas_[a-z_]+|\bflextcp_[a-z_]+",
-    "caladan": r"tcp_rx|tcp_tx|net_rx|net_tx|iokernel|dp_|softirq|thread_yield|sched_|" + DPDK,
+    # Caladan's runtime in the server: its TCP, softirq and green-thread
+    # scheduler. The guest kernel's TCP (tcp_v4_rcv, ...) and DPDK alone
+    # are not Caladan's own frames.
+    "caladan": (r"\btcp_(rx|tx|conn)_[a-z_]+|\btcp_(readv2|writev2|read_wait|write_wait|read_finish|"
+                r"write_finish|queue_recv|handle_timeouts)\b|\bsoftirq_[a-z_]+|\bthread_(yield|ready|"
+                r"park_and_preempt_enable)\b"),
     # Seastar's reactor, network stack and futures: DPDK alone is not
     # Seastar's own frames.
     "seastar": r"\bseastar::",
@@ -111,6 +116,9 @@ DATAPLANE_FRAMES = {
     "tas": r"\bfast_(flows|appctx|actx|kernel)_[a-z_]+|\bdataplane_loop\b",
     # VPP's graph dispatch, TCP and session layers.
     "vpp": r"\bvlib_[a-z_]+|\bdispatch_node\b|\btcp4_[a-z_]+|\bsession_[a-z_]+",
+    # iokerneld's dataplane loop, its NIC receive and its runtimes' command
+    # and control queues.
+    "caladan": r"\bdataplane_loop\b|\bdp_clients_[a-z_]+|\brx_burst\b|\bcommands_rx\b",
 }
 
 
