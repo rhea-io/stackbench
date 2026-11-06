@@ -94,7 +94,9 @@ NATIVE = {
     # VPP's communications library (in the server): DPDK alone is not
     # VPP's own frames.
     "vpp": r"\bvppcom_[a-z_]+|\bvls_[a-z_]+",
-    "iip": r"iip_|__iip|" + DPDK,
+    # IIP's run loop and its packet, TCP and ARP operations: DPDK alone is
+    # not IIP's own frames.
+    "iip": r"\biip_[a-z_]+",
     # F-Stack's API and its run loop: FreeBSD's TCP and DPDK alone are not
     # F-Stack's own frames.
     "fstack": r"\bff_[a-z_]+",
