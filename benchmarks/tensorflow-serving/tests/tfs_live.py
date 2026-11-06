@@ -93,7 +93,9 @@ NATIVE = {
     # VPP's own frames.
     "vpp": r"\bvppcom_[a-z_]+|\bvls_[a-z_]+",
     "iip": r"iip_|__iip|" + DPDK,
-    "fstack": r"\bff_|tcp_input|tcp_output|soreceive|sosend|ether_|" + DPDK,
+    # F-Stack's API and its run loop: FreeBSD's TCP and DPDK alone are not
+    # F-Stack's own frames.
+    "fstack": r"\bff_[a-z_]+",
     "demikernel": r"demikernel|catnip|inetstack|demi_|" + DPDK,
 }
 # The native dataplane's own frames, in its process (DATAPLANE).
