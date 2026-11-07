@@ -8,8 +8,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import struct
 
+from harness.elf import elf_identity
 from harness.plugin import Budget, HostPlugin, Variant
 import stacks
 
@@ -38,35 +38,6 @@ class BuildError(ValueError):
 def require(value, message):
     if not value:
         raise BuildError(message)
-
-
-def elf_identity(path):
-    """(defined symbol names of .symtab and .dynsym, GNU build ID or None) of an ELF64 little-endian file."""
-    data = Path(path).read_bytes()
-    require(data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1, f"{path} is not a little-endian ELF64 file")
-    shoff, = struct.unpack_from("<Q", data, 0x28)
-    shentsize, shnum = struct.unpack_from("<HH", data, 0x3A)
-    sections = [struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize) for i in range(shnum)]
-    symbols, build_id = set(), None
-    for name, kind, _, _, offset, size, link, _, _, entsize in sections:
-        if kind in (2, 11):  # SHT_SYMTAB, SHT_DYNSYM
-            strings = sections[link]
-            base, end = strings[4], strings[4] + strings[5]
-            for at in range(offset, offset + size, entsize or 24):
-                st_name, _, _, st_shndx = struct.unpack_from("<IBBH", data, at)
-                if st_name and st_shndx:  # named and defined (not SHN_UNDEF)
-                    stop = data.index(b"\0", base + st_name, end)
-                    symbols.add(data[base + st_name:stop].decode(errors="replace"))
-        elif kind == 7:  # SHT_NOTE
-            at = offset
-            while at + 12 <= offset + size:
-                namesz, descsz, note = struct.unpack_from("<III", data, at)
-                owner = data[at + 12:at + 12 + namesz].rstrip(b"\0")
-                desc = at + 12 + (namesz + 3) // 4 * 4
-                if owner == b"GNU" and note == 3:  # NT_GNU_BUILD_ID
-                    build_id = data[desc:desc + descsz].hex()
-                at = desc + (descsz + 3) // 4 * 4
-    return symbols, build_id
 
 
 def sha256(path):

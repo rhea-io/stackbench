@@ -3,7 +3,8 @@
 A plugin lives in tests/benchmarks/<name>/ (the framework's own smoke plugin in
 tests/smoke/):
     host.py      host side: PLUGIN, an instance of a HostPlugin subclass; it
-                 imports harness.plugin, stacks and the standard library only
+                 imports harness.plugin, the framework's host helpers
+                 (harness.elf), stacks and the standard library only
     guest.py     guest side: PLUGIN, an instance of a GuestPlugin subclass,
                  installed by default.nix at <guest root>/GUEST_MODULE (helper
                  modules it imports go next to it); imports `plugin` (this
@@ -30,6 +31,9 @@ GUEST_MODULE = "share/stackbench-plugin/guest.py"
 RESERVED_TOP = ("summary.json", "plan.json", "profile.json", "cases", "logs")
 # Files of cases/<name>/ that belong to the framework.
 RESERVED_CASE = ("case.json", "guest", "host", "vm")
+# Framework scripts a plugin runs with its own interpreter (Context.framework_script):
+# the evalsync manager of one server launch (tests/guest/agent/evalsync_manager.py).
+EVALSYNC_MANAGER = "evalsync_manager.py"
 
 
 # ---------------------------------------------------------------------------
@@ -130,7 +134,14 @@ class GuestPlugin:
     prepare, server, ready (polled until true), client (counters and kernel
     sockets sampled around it), stop, verdict. A refusal case: prepare, server
     started with the requested owners, ready polled until the server exits
-    (served = any true), refusal. cleanup always runs."""
+    (served = any true), refusal. In both, before_daemon runs before the
+    stack's daemon starts and prepare after it. cleanup always runs."""
+
+    def before_daemon(self, ctx):
+        """Optional checks on the stack's platform before its daemon starts (ctx.daemon
+        is None), e.g. a program on a runtime of its own (stacks.native.probe_runtime,
+        started with ctx.start_daemon and stopped before this returns). Its time
+        belongs to the prepare budget."""
 
     def prepare(self, ctx):
         """Optional setup before the server, e.g. an upstream in the client namespace."""
@@ -180,6 +191,8 @@ class Context:
         server_interface, client_interface, client_namespace
         cpus      the stack's CPU roles {target, helper, peer, observer}
         native    the stack's native configuration {env, args, namespace, ...}
+        daemon    the stack's running daemon (proc, log) once started, else None;
+                  for diagnostics only (e.g. captures of a stuck daemon)
         budget    the case's plugin.Budget
         out       cases/<name>/ of --out; top: the top of --out; work: scratch
         server    the running server (proc, log) or None
@@ -201,6 +214,24 @@ class Context:
     def client_argv(self, argv, cpus=None):
         """argv in the client namespace on the peer CPUs (or `cpus` of them)."""
         return self._runner.in_namespace(self.client_namespace, self._runner.pinned(cpus or self.cpus["peer"], list(argv)))
+
+    def pinned(self, cpus, argv):
+        """argv on `cpus` (CPU roles from tests/stacks), in no namespace."""
+        return self._runner.pinned(cpus, list(argv))
+
+    def framework_script(self, name):
+        """The path of a framework script (e.g. EVALSYNC_MANAGER) next to the case phase."""
+        return self._runner.framework_script(name)
+
+    def client_counters(self):
+        """The client VF's counters now: {rx_bytes, rx_packets, tx_bytes, tx_packets}."""
+        return self._runner.counters()
+
+    def start_daemon(self, daemon, name):
+        """A stack daemon of tests/stacks (a stacks.native.Daemon, e.g. of probe_runtime())
+        started on its CPUs and polled until ready; returns (proc, log path). The caller
+        stops it (signal, wait); whatever still runs is killed at cleanup."""
+        return self._runner.run_daemon(daemon, name)
 
     def environment(self, extra=None):
         """The server's environment: the guest's, the stack's native one and `extra`."""

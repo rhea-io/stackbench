@@ -1,13 +1,16 @@
-"""knot-bench's evalsync coordinator, run by the plugin's interpreter (the guest
-agent's Python has no evalsync).
+"""The evalsync manager of one server launch, a framework script that a plugin
+runs with its own interpreter (one with evalsync; the agent's Python has none):
+plugin.Context.framework_script(EVALSYNC_MANAGER).
 
-    knot_sync.py --experiment ID --client knot --state FILE --measuring-seconds S --end-seconds E
+    evalsync_manager.py --experiment ID --client NAME --state FILE --measuring-seconds S --end-seconds E
 
 Binds the experiment's manager, then records in FILE (JSON, replaced atomically
 at each step): `listening` once the server may start, `measuring` once the
-server entered measurement within S seconds, and within E more seconds `ended`
-(every worker DONE or ERROR), `done` (the server's state is DONE) and
-`measurement_done` (it ended its measurement). Exits 0 only if all hold.
+server entered measurement within S seconds (with the `workers` connected by
+then), and within E more seconds `ended` (every worker DONE or ERROR), `done`
+(the server's state is DONE) and `measurement_done` (it ended its
+measurement). Exits 0 only if all hold. Stopped by SIGTERM, it records the
+`workers` connected by then and `stopped`.
 """
 import argparse
 import json
@@ -46,7 +49,10 @@ def main(argv=None):
         state["listening"] = True
         save(args.state, state)
         manager.wait_for_all_measuring(timeout=args.measuring_seconds)
-        state["measuring"] = manager.all_workers_entered_measurement()
+        with manager.state_cond:
+            workers = dict(manager.connected_workers)
+        state.update(measuring=manager.all_workers_entered_measurement(),
+                     workers={k: ServiceState.Name(v) for k, v in workers.items()})
         save(args.state, state)
         if not state["measuring"]:
             return 1
@@ -55,11 +61,18 @@ def main(argv=None):
             workers = dict(manager.connected_workers)
             done_measuring = set(manager.measurement_done_workers)
         state.update(workers={k: ServiceState.Name(v) for k, v in workers.items()},
-                     ended=bool(workers) and all(v in (ServiceState.DONE, ServiceState.ERROR) for v in workers.values()),
+                     ended=bool(workers) and all(v in (ServiceState.DONE, ServiceState.ERROR)
+                                                 for v in workers.values()),
                      done=workers.get(args.client) == ServiceState.DONE,
                      measurement_done=args.client in done_measuring)
         save(args.state, state)
         return 0 if state["ended"] and state["done"] and state["measurement_done"] else 1
+    except SystemExit:
+        with manager.state_cond:
+            workers = dict(manager.connected_workers)
+        state.update(stopped=True, workers={k: ServiceState.Name(v) for k, v in workers.items()})
+        save(args.state, state)
+        raise
     finally:
         manager.cleanup()
 

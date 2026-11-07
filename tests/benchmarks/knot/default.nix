@@ -11,7 +11,7 @@ let
   guest = pkgs.runCommand "stackbench-knot-guest" { } ''
     d=$out/share/stackbench-plugin
     install -Dm444 ${./guest.py} $d/guest.py
-    for helper in knot_zones knot_sync knot_client knot_peer; do
+    for helper in knot_zones knot_client knot_peer; do
       install -Dm444 ${./.}/$helper.py $d/$helper.py
     done
     install -Dm444 ${fixtures}/example.test.zone $d/fixtures/example.test.zone

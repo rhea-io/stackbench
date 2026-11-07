@@ -8,8 +8,9 @@ this phase. It
   2. moves the client VF into its own network namespace with CLIENT_ADDRESS,
      gives the server VF SERVER_ADDRESS and checks reachability; userspace
      stacks then lose the kernel address (their native configuration has it);
-  3. sets up the stack's platform, writes its native configuration and starts
-     its daemon, ready, before the server (tests/stacks/);
+  3. sets up the stack's platform, writes its native configuration, runs the
+     plugin's before_daemon and starts the stack's daemon, ready, before the
+     server (tests/stacks/);
   4. drives the plugin (tests/harness/plugin.py): serving cases sample the
      client VF's counters around the client phase and the kernel INET sockets
      of the server's processes during it; refusal cases start the server with
@@ -340,19 +341,25 @@ class CaseRunner:
         self.record["native"] = native.to_json()
         return native
 
+    def run_daemon(self, daemon, name):
+        """A daemon of tests/stacks on its CPUs, polled until ready; returns (proc, log)."""
+        env = interface.base_environment()
+        proc, log = self.system.start(self.system.pinned(daemon.cpus, daemon.argv), name, env=env)
+        end = time.monotonic() + stack_native.DAEMON_READY_SECONDS
+        while not stack_native.daemon_ready(daemon, Path(log).read_text(errors="replace"), self.system.root):
+            require(proc.poll() is None, f"{daemon.stack} {name} exited ({proc.returncode}) before ready: "
+                    f"{tail(log)}")
+            require(time.monotonic() < end, f"{daemon.stack} {name} not ready in "
+                    f"{stack_native.DAEMON_READY_SECONDS} s: {tail(log)}")
+            self.sleep(POLL)
+        return proc, log
+
     def start_daemon(self, native):
         daemon = native.daemon
         if daemon is None:
             return
-        env = interface.base_environment()
-        proc, log = self.system.start(self.system.pinned(daemon.cpus, daemon.argv), "daemon", env=env)
+        proc, log = self.run_daemon(daemon, "daemon")
         self.daemon = Running(proc, log)
-        end = time.monotonic() + stack_native.DAEMON_READY_SECONDS
-        while not stack_native.daemon_ready(daemon, Path(log).read_text(errors="replace"), self.system.root):
-            require(proc.poll() is None, f"{self.stack} daemon exited ({proc.returncode}) before ready: {tail(log)}")
-            require(time.monotonic() < end, f"{self.stack} daemon not ready in "
-                    f"{stack_native.DAEMON_READY_SECONDS} s: {tail(log)}")
-            self.sleep(POLL)
         evidence = stack_native.after_ready(daemon, lambda argv: self.system.call(argv, "daemon-cli", 15))
         self.record["daemon"] = dict(argv=daemon.argv, cpus=daemon.cpus, pid=proc.pid, **evidence)
 
@@ -366,8 +373,8 @@ class CaseRunner:
             ports=list(self.spec["plugin"]["ports"]), server_address=self.net["server"],
             client_address=self.net["client"], prefix=self.net["prefix"], server_interface=vfs["server"]["interface"],
             client_interface=vfs["client"]["interface"], client_namespace=CLIENT_NAMESPACE,
-            cpus=stacks.roles(self.stack, self.case["native_owners"]), native=native.to_json(), budget=self.budget,
-            out=self.out / "case", top=self.out / "top", work=directory)
+            cpus=stacks.roles(self.stack, self.case["native_owners"]), native=native.to_json(), daemon=None,
+            budget=self.budget, out=self.out / "case", top=self.out / "top", work=directory)
 
     def counters(self):
         text = self.system.call(["ip", "-n", CLIENT_NAMESPACE, "-j", "-s", "link", "show", "dev",
@@ -437,8 +444,10 @@ class CaseRunner:
         vfs = self.step("identify", self.identify)
         self.step("network", self.network, vfs)
         native = self.step("platform", self.platform, vfs)
-        self.step("daemon", self.start_daemon, native)
         self.ctx = self.context(vfs, native)
+        self.step("before-daemon", self.plugin.before_daemon, self.ctx)
+        self.step("daemon", self.start_daemon, native)
+        self.ctx.daemon = self.daemon
         self.step("prepare", self.plugin.prepare, self.ctx)
         problems = self.serve() if self.kind == "serve" else self.refuse()
         self.record["problems"] += problems
@@ -451,6 +460,11 @@ class CaseRunner:
 
     def pinned(self, cpus, argv):
         return self.system.pinned(cpus, argv)
+
+    def framework_script(self, name):
+        path = Path(__file__).resolve().parent / name
+        require(path.is_file(), f"no framework script {name}")
+        return str(path)
 
     def start(self, argv, name, env=None, cwd=None):
         return self.system.start(argv, name, env=env, cwd=cwd)

@@ -1,0 +1,992 @@
+"""HAProxy's guest plugin with fakes (moved from benchmarks/haproxy/tests/runtime_selftest.py:
+GuestTests, GuestCommandTests, DiagnosticsTests, HalfCloseTimerTests, CloseDrainTests).
+
+Refusal cases run through the guest's real case phase (a fake guest kernel, a fake HAProxy,
+a fake evalsync manager, the real upstream); the serving hooks run at a fake context with
+real local processes; the half-close cases run with the real upstream and client logic
+through SIMULATIONS of VPP's half-close timers and of a stack's transmit buffer after
+HAProxy's close (relays standing in for HAProxy, no VPP). None of it is evidence of any
+userspace stack; whole Linux cases on loopback run in test_loopback.py."""
+import argparse
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+from signal import SIGINT, SIGKILL, SIGTERM
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from selftest.support import FakeGuest, case_spec, guest_root
+
+import case
+from harness import plan as planning, plugins
+from harness.process import Commands
+import stacks
+from stacks import native as stack_native
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import haproxy_caladan  # noqa: E402
+import haproxy_diagnostics  # noqa: E402
+import haproxy_peer as peer  # noqa: E402
+
+HOST = plugins.load("haproxy")
+H = SimpleNamespace(**type(HOST).budget.__globals__)
+CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2])}
+RULE = "'nbthread' above 1 (the number of network owners this backend runs)"
+
+# The guest root's interpreter, faked: the framework's evalsync manager is replaced by
+# one that records `listening`, and on SIGTERM the worker a fake HAProxy announced
+# (a file <experiment>.worker next to its state); everything else runs as is.
+FAKE_PYTHON = """import json, os, signal, sys, time
+args = sys.argv[1:]
+script = next((a for a in args if a.endswith(".py")), "")
+if script.endswith("evalsync_manager.py"):
+    state = args[args.index("--state") + 1]
+    experiment = args[args.index("--experiment") + 1]
+    worker = os.path.join(os.path.dirname(state), experiment + ".worker")
+    def save(**values):
+        open(state + ".tmp", "w").write(json.dumps(dict(dict(listening=True, measuring=False, workers={}), **values)))
+        os.replace(state + ".tmp", state)
+    def stopped(*_):
+        seen = os.path.exists(worker)
+        save(stopped=True, measuring=seen, workers={"haproxy": "RUNNING"} if seen else {})
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, stopped)
+    save()
+    time.sleep(120)
+    sys.exit(1)
+os.execv(sys.executable, [sys.executable, *args])
+"""
+# A fake HAProxy refusing two owners: it prints MODE's output, then exits.
+FAKE_HAPROXY = """import json, os, re, socket, sys
+config = sys.argv[sys.argv.index("-f") + 1]
+launched = dict(argv=sys.argv, env=dict(os.environ))
+open(os.path.join(os.path.dirname(config), "argv.json"), "w").write(json.dumps(launched))
+mode = MODE
+rule = "[ALERT]    (42) : config : [socket-mux:owners] 'nbthread 2': RULE"
+if mode == "served":
+    open(os.path.join(os.path.dirname(config), os.environ["EVALSYNC_EXPERIMENT_ID"] + ".worker"), "w").close()
+if mode == "owner-first":
+    print("thread 1: started", flush=True)
+if mode == "upstream":
+    address, port = re.findall(r"server upstream ([0-9.]+):([0-9]+)", open(config).read())[0]
+    socket.create_connection((address, int(port)), timeout=5).close()
+print("[NOTICE]   (42) : haproxy version is 3.2.0-e134140d282c", file=sys.stderr)
+print("invalid configuration" if mode == "other" else rule, file=sys.stderr, flush=True)
+sys.exit(0 if mode == "clean" else 1)
+"""
+
+
+def free_ports():
+    sockets = []
+    try:
+        for _ in range(8):
+            sock = socket.socket()
+            sock.bind(("127.0.0.1", 0))
+            sockets.append(sock)
+        ports = [s.getsockname()[1] for s in sockets]
+    finally:
+        for sock in sockets:
+            sock.close()
+    return (dict(zip(peer.PORTS["frontend"], ports[:4])), dict(zip(peer.PORTS["upstream"], ports[4:])))
+
+
+def fake_root(directory):
+    """A guest root whose bin/haproxy-test-python is FAKE_PYTHON and with no debugger."""
+    root = Path(directory)
+    (root / "bin").mkdir(parents=True)
+    python = root / "bin/haproxy-test-python"
+    python.write_text(f"#!{sys.executable}\n" + FAKE_PYTHON)
+    python.chmod(0o755)
+    return str(root)
+
+
+def wait_for(predicate, seconds=10):
+    end = time.monotonic() + seconds
+    while not predicate():
+        if time.monotonic() >= end:
+            raise AssertionError("timed out waiting")
+        time.sleep(0.05)
+
+
+class Quiet(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        devnull = open(os.devnull, "w")
+        self.addCleanup(devnull.close)
+        stdout = patch("sys.stdout", devnull)
+        stdout.start()
+        self.addCleanup(stdout.stop)
+        self.plugin = case.load_plugin(HERE / "guest.py")
+
+
+class RefusalTest(Quiet):
+    """Refusal cases (fstack-2, demikernel-2) through the guest's real case phase."""
+
+    def refuse(self, stack, mode):
+        out = self.tmp / f"run-{len(list(self.tmp.iterdir()))}"
+        root = guest_root(out / "root")
+        for size, count in stacks.HUGEPAGES[stack].items():
+            (root / f"sys/kernel/mm/hugepages/hugepages-{size}kB/nr_hugepages").write_text(f"{count}\n")
+        (out / "guest/logs").mkdir(parents=True)
+        variant = out / "variant/bin/haproxy"
+        variant.parent.mkdir(parents=True)
+        variant.write_text(f"#!{sys.executable}\n" + FAKE_HAPROXY.replace("MODE", repr(mode)).replace("RULE", RULE))
+        variant.chmod(0o755)
+        config = HOST.guest_config(CASES[f"{stack}-2"], {})
+        config["frontends"], config["upstreams"] = free_ports()
+        spec = case_spec(stack, 2, kind="refuse", variant=stack, ports=HOST.ports, config=config,
+                         budget=asdict(H.budget(stack, "refuse")),
+                         paths=dict(variant=str(out / "variant"), roots={"guest": fake_root(out / "guest-root")},
+                                    passthru=dict(backendLibs=str(out), custom_dpdk=str(out))))
+        record = case.CaseRunner(spec, FakeGuest(root, out / "guest/logs"), self.plugin, out).run_case(60)
+        return record, out
+
+    def test_only_the_explicit_owner_rejection_is_a_refusal(self):
+        problems = {"rejected": None, "other": "not rejected by the owner rule", "clean": "did not refuse",
+                    "owner-first": "an owner started before the rejection",
+                    "served": "the rejected configuration reported to evalsync",
+                    "upstream": "connections reached the upstream"}
+        for stack in [v.stack for v in HOST.variants if stacks.case_kind(v.stack, 2) == "refuse"]:
+            for mode, problem in problems.items():
+                with self.subTest(stack=stack, mode=mode):
+                    record, out = self.refuse(stack, mode)
+                    self.assertEqual(record["passed"], problem is None, record["problems"])
+                    if problem:
+                        self.assertTrue(any(problem in p for p in record["problems"]), record["problems"])
+                    self.assertEqual(record["cleanup"], dict(passed=True, errors=[]))
+                    launched = json.loads(next((out.parent / "work/plugin").glob("argv.json")).read_text())
+                    argv = launched["argv"]
+                    # the requested two owners, on the stack's native configuration of one
+                    config = Path(argv[argv.index("-f") + 1]).read_text()
+                    self.assertIn("nbthread 2\n", config)
+                    native = record["native"]
+                    self.assertEqual(native["owners"], 1)
+                    if native["args"]:
+                        self.assertEqual(argv[argv.index("--") + 1:], native["args"])
+                    for key, value in native["env"].items():
+                        self.assertEqual(launched["env"][key], value)
+                    self.assertEqual(launched["env"]["EVALSYNC_CLIENT_ID"], "haproxy")
+                    if mode == "rejected":
+                        self.assertRegex(record["diagnostic"], r"\[socket-mux:owners\]")
+                        result = json.loads((out / "case/results/unsupported-owners.json").read_text())
+                        self.assertEqual(result["upstream_accepted"], {})
+
+
+class FakeContext:
+    """What the guest plugin sees of a case, with real local processes."""
+
+    def __init__(self, tmp, stack="linux", owners=1, kind="serve", native=None, config=None, roots=None):
+        self.case = dict(name=f"{stack}-{owners}", stack=stack, variant=stack, owners=owners, kind=kind,
+                         native_owners=stacks.native_owners(stack, owners))
+        host_case = CASES.get(f"{stack}-{owners}")
+        self.config = dict(HOST.guest_config(host_case, {}), **(config or {}))
+        self.paths = dict(variant="/nix/store/haproxy", roots=roots or {"guest": fake_root(tmp / "root")},
+                          passthru={})
+        self.ports = list(HOST.ports)
+        self.server_address, self.client_address = "127.0.0.1", "127.0.0.1"
+        self.cpus = stacks.roles(stack, self.case["native_owners"])
+        self.native = native or dict(env={}, args=[])
+        self.budget = H.budget(stack, kind)
+        self.out, self.work = tmp / "out", tmp / "work"
+        self.out.mkdir()
+        self.work.mkdir()
+        self.server = self.daemon = None
+        self.cmd = Commands(tmp / "logs", time.monotonic() + 120)
+        self.stopped = []
+
+    def client_argv(self, argv, cpus=None):
+        return list(argv)
+
+    def pinned(self, cpus, argv):
+        return list(argv)
+
+    def start(self, argv, name, env=None, cwd=None):
+        return self.cmd.start(argv, name, env=env, cwd=cwd)
+
+    def wait(self, proc, seconds):
+        return self.cmd.wait(proc, seconds)
+
+    def signal(self, proc, sig):
+        if proc.poll() is None:
+            proc.send_signal(sig)
+
+    def stop_server(self, sig=SIGTERM, seconds=None):
+        self.stopped.append((sig, seconds))
+        self.signal(self.server.proc, sig)
+        return self.wait(self.server.proc, seconds)
+
+    def start_daemon(self, daemon, name):
+        proc, log = self.start(daemon.argv, name)
+        wait_for(lambda: stack_native.daemon_ready(daemon, log.read_text()) or proc.poll() is not None, 10)
+        if proc.poll() is not None:
+            raise RuntimeError(f"{name} exited ({proc.returncode})")
+        return proc, log
+
+    def framework_script(self, name):
+        return str(HERE.parents[1] / "guest/agent" / name)
+
+    def client_counters(self):
+        return dict(rx_bytes=0, rx_packets=0, tx_bytes=0, tx_packets=0)
+
+
+class ContextTest(Quiet):
+    def context(self, **kwargs):
+        directory = self.tmp / f"ctx-{len(list(self.tmp.iterdir()))}"
+        directory.mkdir()
+        ctx = FakeContext(directory, **kwargs)
+        self.addCleanup(ctx.cmd.cleanup)
+        return ctx
+
+
+class HooksTest(ContextTest):
+    def test_the_server_command_of_every_stack(self):
+        """HAProxy's argv and environment on each stack's native configuration (tests/stacks):
+        nbthread is the requested owner count, the stack's arguments follow '--'."""
+        for variant in HOST.variants:
+            for owners in (1, 2):
+                stack = variant.stack
+                with self.subTest(stack=stack, owners=owners):
+                    directory = self.tmp / f"native-{stack}-{owners}"
+                    directory.mkdir()
+                    passthru = dict(backendLibs=str(directory), custom_dpdk=str(directory))
+                    (directory / "lib").mkdir()
+                    (directory / "lib/librte_net_mlx5.so").write_text("")
+                    native = stack_native.configure(stack, owners, directory, passthru, "enp0s3", HOST.ports[0],
+                                                    stacks.options(stack, HOST.stack_options(CASES[f"{stack}-1"])))
+                    ctx = self.context(stack=stack, owners=owners, native=native.to_json(),
+                                       kind=stacks.case_kind(stack, owners))
+                    st = self.plugin.state(ctx)
+                    st.launches.append(self.module()["Launch"]("haproxy"))
+                    st.config = self.plugin.write_config(ctx, owners)
+                    server = self.plugin.server(ctx)
+                    self.assertEqual(server.argv[:3], ["/nix/store/haproxy/bin/haproxy", "-f", str(st.config)])
+                    self.assertEqual(server.argv[3:], ["--", *native.args] if native.args else [])
+                    self.assertEqual(server.env["EVALSYNC_CLIENT_ID"], "haproxy")
+                    self.assertIn(f"nbthread {owners}\n", st.config.read_text())
+                    if stack == "vpp":
+                        startup = Path(native.daemon.argv[-1]).read_text()
+                        self.assertIn("tcp { closewait-time 1 finwait2-time 1 }", startup)
+                    if stack == "mtcp":
+                        # the framework runs it in the discovery namespace (ctx.server_argv)
+                        self.assertEqual(native.namespace, stack_native.MTCP_NAMESPACE)
+
+    def test_the_peers_split_the_peer_cpus(self):
+        ctx = self.context()
+        self.assertEqual(self.plugin.peer_cpus(ctx), ([9, 10, 11], [12, 13, 14, 15]))
+
+    def test_kernel_listeners_on_a_fake_proc(self):
+        proc = self.tmp / "proc"
+        (proc / "7/net").mkdir(parents=True)
+        (proc / "7/fd").mkdir()
+        rows = ["  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"]
+        for index, (port, state, inode) in enumerate(((8001, "0A", 11), (8080, "0A", 12), (8080, "01", 13),
+                                                      (9999, "0A", 14), (8002, "0A", 15))):
+            rows.append(f"   {index}: 0100007F:{port:04X} 00000000:0000 {state} 00000000:00000000 00:00000000 "
+                        f"00000000     0        0 {inode} 1")
+        (proc / "7/net/tcp").write_text("\n".join(rows) + "\n")
+        for fd, inode in enumerate((11, 12, 13, 14)):
+            os.symlink(f"socket:[{inode}]", proc / f"7/fd/{fd}")
+        listeners = self.module()["kernel_listeners"](7, "127.0.0.1", [8001, 8002, 8080, 8081], proc)
+        self.assertEqual(listeners, ["socket:[11]", "socket:[12]"])
+
+    def module(self):
+        return type(self.plugin).state.__globals__
+
+    def test_a_check_beyond_its_budget_fails_and_an_interruption_is_raised(self):
+        ctx = self.context()
+        self.plugin.state(ctx)
+
+        def slow(ctx, record):
+            time.sleep(1.2)
+
+        with patch.dict(ctx.config["checks"], {"release": 1}):
+            self.plugin.phase(ctx, "release", slow)
+        result = json.loads((ctx.out / "results/release.json").read_text())
+        self.assertFalse(result["passed"])
+        self.assertIn("beyond its 1 s budget", result["error"])
+
+        def interrupted(ctx, record):
+            raise KeyboardInterrupt()
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.plugin.phase(ctx, "stop", interrupted)
+        result = json.loads((ctx.out / "results/stop.json").read_text())
+        self.assertTrue(result["interrupted"] and not result["passed"])
+
+        def captured(ctx, record):
+            # a capture's time is no check's
+            ctx.haproxy.diagnostics.seconds += 5
+            time.sleep(0.2)
+
+        with patch.dict(ctx.config["checks"], {"restart-release": 1}):
+            self.plugin.phase(ctx, "restart-release", captured)
+        result = json.loads((ctx.out / "results/restart-release.json").read_text())
+        self.assertTrue(result["passed"], result)
+        self.assertEqual(result["diagnostics_seconds"], 5)
+
+    def test_cases_after_an_exit_or_beyond_the_budget_fail_as_not_run(self):
+        ctx = self.context()
+        st = self.plugin.state(ctx)
+        launch = SimpleNamespace(proc=SimpleNamespace(poll=lambda: None, returncode=None), log=self.tmp / "log")
+        ran = []
+
+        def run_case(ctx, launch, case, seconds, budget=None):
+            ran.append((case["name"], seconds))
+            if case["name"] == "tcp-client-reset":
+                launch.proc = SimpleNamespace(poll=lambda: 1, returncode=1)
+            return dict(name=case["name"], passed=True, run=True)
+
+        with patch.object(self.plugin, "run_case", run_case):
+            results = self.plugin.traffic(ctx, launch, ctx.config["cases"])
+        self.assertEqual([name for name, _ in ran], [c["name"] for c in ctx.config["cases"][:5]])
+        self.assertTrue(all(seconds == c["seconds"] for (_, seconds), c in zip(ran, ctx.config["cases"])))
+        self.assertTrue(all(not r["run"] and "exited with status 1" in r["error"] for r in results[5:]))
+        self.assertEqual(len(list((ctx.out / "results").glob("*.json"))), 20)
+        # less left than a case's deadline: it runs with what is left; less than
+        # MIN_CASE_SECONDS: it is not run, with the reason
+        t = ctx.config["timings"]
+        reserve = t["client_grace"] + t["case_overhead"] + t["case_tail"]
+        for traffic, expected in ((reserve + 6.5, 6.5), (reserve + 4, None)):
+            ran.clear()
+            launch.proc = SimpleNamespace(poll=lambda: None, returncode=None)
+            with patch.object(self.plugin, "run_case", run_case), \
+                    patch.dict(ctx.config, timings=dict(t, traffic=traffic)):
+                results = self.plugin.traffic(ctx, launch, ctx.config["cases"][5:])
+            if expected:
+                self.assertEqual(len(ran), 20)
+                self.assertTrue(all(min(expected, c["seconds"]) - 0.3 <= seconds <= min(expected, c["seconds"])
+                                    for (_, seconds), c in zip(ran, ctx.config["cases"][5:])), ran)
+            else:
+                self.assertEqual(ran, [])
+                self.assertTrue(all("traffic budget of" in r["error"] for r in results))
+        st.cases = results
+
+    def test_the_stop_rule_and_evalsync_end(self):
+        for owners, first in ((1, SIGTERM), (2, SIGINT)):
+            with self.subTest(owners=owners):
+                ctx = self.context(owners=owners)
+                st = self.plugin.state(ctx)
+                proc, log = ctx.start([sys.executable, "-c", "import signal, sys, time\n"
+                                       "signal.signal(signal.SIGINT, lambda *_: sys.exit(0))\n"
+                                       "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\ntime.sleep(30)"],
+                                      "haproxy")
+                time.sleep(0.3)
+                ctx.server = SimpleNamespace(proc=proc, log=log)
+                launch = SimpleNamespace(name="haproxy", proc=proc, log=log, state_path=ctx.work / "s.json")
+                launch.sync, _ = ctx.start([sys.executable, "-c", "pass"], "sync")
+                launch.sync_state = lambda: dict(done=True, measurement_done=True, ended=True)
+                st.launches.append(launch)
+                record = {}
+                sigs = (SIGTERM, SIGINT) if owners == 1 else (SIGINT, SIGTERM)
+                self.plugin.stop_launch(ctx, record, launch, sigs[0])
+                self.assertEqual((record["signal"], record["exit_status"]), (first.name, 0))
+                self.assertEqual(ctx.stopped, [(first, ctx.config["timings"]["stop"])])
+                launch.sync, _ = ctx.start([sys.executable, "-c", "pass"], "sync")
+                launch.sync_state = lambda: dict(done=False, measurement_done=True)
+                proc, log = ctx.start([sys.executable, "-c", "import time; time.sleep(30)"], "haproxy")
+                ctx.server = SimpleNamespace(proc=proc, log=log)
+                launch.proc, launch.log = proc, log
+                with self.assertRaisesRegex(AssertionError, "evalsync DONE missing|exit status"):
+                    self.plugin.stop_launch(ctx, {}, launch, SIGTERM)
+
+    def test_the_release_rebinds_linux_frontends(self):
+        ctx = self.context()
+        frontends, _ = free_ports()
+        ctx.config["frontends"] = frontends
+        proc, _ = ctx.start([sys.executable, "-c", "pass"], "haproxy")
+        proc.wait()
+        record = {}
+        self.plugin.release(ctx, record, SimpleNamespace(proc=proc))
+        self.assertTrue(record["kernel_ports_released"])
+        holder = socket.socket()
+        self.addCleanup(holder.close)
+        holder.bind(("127.0.0.1", frontends["http"]))
+        holder.listen()
+        with self.assertRaises(OSError):
+            self.plugin.release(ctx, {}, SimpleNamespace(proc=proc))
+        ctx.case["stack"] = "vpp"
+        record = {}
+        self.plugin.release(ctx, record, SimpleNamespace(proc=proc))
+        self.assertEqual(record["engine_release"], "checked by the restart")
+
+
+def status_text(sigblk, cpus="2-3"):
+    return f"Name:\thaproxy\nState:\tS (sleeping)\nSigBlk:\t{sigblk:016x}\nCpus_allowed_list:\t{cpus}\n"
+
+
+def signal_mask(signals):
+    return sum(1 << (sig - 1) for sig in signals)
+
+
+# The signal masks of HAProxy's threads on Caladan (a fake /proc): the kernel never
+# shows SIGKILL and SIGSTOP blocked, glibc never blocks its SIGCANCEL and SIGSETXID
+# (32, 33), the executor's TLS donors block them too (raw rt_sigprocmask).
+EVERY = set(range(1, 65)) - {9, 19}
+GLIBC_EVERY = EVERY - {32, 33}
+CONTROLLER_MASK = signal_mask({10, 12})
+KTHREAD_MASK = signal_mask(GLIBC_EVERY - {27, 7, 8, 4, 11, 10, 12})
+DONOR_MASK = signal_mask(EVERY)
+ZMQ_MASK = signal_mask(GLIBC_EVERY)
+PROBE_LINE = "borrower {}: 17 wakes, {} migrations over 2 kthreads, 0 stale sched_getcpu, donor 4{} {}\n"
+
+
+class CaladanTest(ContextTest):
+    def fake_proc(self, threads):
+        root = self.tmp / f"proc-{len(list(self.tmp.iterdir()))}"
+        for tid, mask in threads.items():
+            task = root / "100/task" / str(tid)
+            task.mkdir(parents=True)
+            if mask is not None:
+                (task / "status").write_text(status_text(mask))
+        return root
+
+    def test_kthreads_must_receive_caladans_preemption_signals(self):
+        haproxy = {100: CONTROLLER_MASK, 101: KTHREAD_MASK, 102: KTHREAD_MASK, 103: DONOR_MASK,
+                   104: DONOR_MASK, 105: ZMQ_MASK, 106: ZMQ_MASK}
+        evidence, problems = haproxy_caladan.caladan_kthreads(100, 2, self.fake_proc(haproxy))
+        self.assertEqual(problems, [])
+        self.assertEqual(evidence["kthreads"], [101, 102])
+        self.assertEqual([t["role"] for t in evidence["threads"]],
+                         ["controller", "kthread", "kthread"] + 4 * ["helper (blocks every signal)"])
+        self.assertEqual(evidence["threads"][0]["preemption_blocked"], ["SIGUSR1", "SIGUSR2"])
+        cases = {
+            "blocks SIGUSR2": {**haproxy, 102: KTHREAD_MASK | signal_mask({12})},
+            "blocks SIGUSR1 and SIGUSR2": {**haproxy, 101: KTHREAD_MASK | signal_mask({10, 12})},
+            "instead of Caladan's 2 kthreads": {**haproxy, 102: None},
+            "does not block SIGUSR1 and SIGUSR2": {**haproxy, 100: 0},
+            "fewer than the 2 owners' TLS donors": {100: CONTROLLER_MASK, 101: KTHREAD_MASK, 102: KTHREAD_MASK,
+                                                     103: DONOR_MASK},
+        }
+        for expected, threads in cases.items():
+            with self.subTest(expected=expected):
+                _, problems = haproxy_caladan.caladan_kthreads(100, 2, self.fake_proc(threads))
+                self.assertTrue(any(expected in problem for problem in problems), problems)
+
+    def test_the_kthread_check_runs_on_the_running_haproxy(self):
+        ctx = self.context(stack="caladan", owners=2)
+        st = self.plugin.state(ctx)
+        st.launches.append(SimpleNamespace(proc=SimpleNamespace(pid=100, poll=lambda: None), log=self.tmp / "log"))
+        found = (dict(pid=100, kthreads=[101]), ["kthread 101 blocks SIGUSR1 (SigBlk 0)"])
+        with patch.object(haproxy_caladan, "caladan_kthreads", lambda pid, owners: found):
+            self.plugin.phase(ctx, "kthread-signals", self.plugin.kthread_signals)
+        result = json.loads((ctx.out / "results/kthread-signals.json").read_text())
+        self.assertEqual((result["passed"], result["kthreads"]), (False, [101]))
+        st.launches.append(SimpleNamespace(proc=SimpleNamespace(pid=100, poll=lambda: 0, returncode=0),
+                                           log=self.tmp / "log"))
+        self.plugin.phase(ctx, "kthread-signals", self.plugin.kthread_signals)
+        self.assertIn("already exited", json.loads((ctx.out / "results/kthread-signals.json").read_text())["error"])
+
+    def test_probe_verdict(self):
+        passed = ("LIVE: 2 borrowers\n" + PROBE_LINE.format(0, 16, 0, "released after join")
+                  + PROBE_LINE.format(1, 17, 1, "released after join") + haproxy_caladan.PROBE_PASSED + "\n")
+        borrowers, problems = haproxy_caladan.probe_verdict(passed, 0, 2, 16)
+        self.assertEqual(problems, [])
+        self.assertEqual([(b["index"], b["migrations"], b["kthreads"], b["donor"], b["released"], b["failure"])
+                          for b in borrowers], [(0, 16, 2, 40, True, None), (1, 17, 2, 41, True, None)])
+        failed = (PROBE_LINE.format(0, 16, 0, "released after join")
+                  + PROBE_LINE.format(1, 16, 1, "NOT released, line 140: fs0() == tp")
+                  + "FAIL (LIVE) worker-tls-probe\n")
+        _, problems = haproxy_caladan.probe_verdict(failed, 1, 2, 16)
+        self.assertEqual(problems[:2], ["exit status 1", f"no '{haproxy_caladan.PROBE_PASSED}'"])
+        self.assertIn("donor NOT released, line 140: fs0() == tp", problems[2])
+        few = PROBE_LINE.format(0, 9, 0, "released after join") + haproxy_caladan.PROBE_PASSED + "\n"
+        _, problems = haproxy_caladan.probe_verdict(few, 0, 2, 16)
+        self.assertEqual(problems[0], "1 borrower reports instead of 2")
+        self.assertIn("borrower 0: 9 migrations", problems[1])
+
+    def probe_context(self, daemon_mode, probe_mode):
+        """A fake Caladan build: bin/iokerneld prints 'running dataplane' ('ready') or exits
+        ('exits'); a fake probe that passes ('pass'), fails ('fail') or hangs ('hang')."""
+        root = self.tmp / f"{daemon_mode}-{probe_mode}"
+        daemon = {"ready": "print('main: core 1 running dataplane. [Ctrl+C to quit]', flush=True)\n"
+                           "time.sleep(60)\n", "exits": "sys.exit(3)\n"}[daemon_mode]
+        lines = {"pass": [PROBE_LINE.format(0, 16, 0, "released after join"),
+                          PROBE_LINE.format(1, 16, 1, "released after join"), haproxy_caladan.PROBE_PASSED],
+                 "fail": [PROBE_LINE.format(0, 16, 0, "NOT released"), "FAIL (LIVE) worker-tls-probe"],
+                 "hang": []}[probe_mode]
+        body = {"pass": "sys.exit(0)\n", "fail": "sys.exit(1)\n", "hang": "time.sleep(60)\n"}[probe_mode]
+        for path, text in ((root / "libs/bin/iokerneld", daemon),
+                           (root / "worker-tls/bin/worker-tls-probe",
+                            "open(sys.argv[0] + '.argv', 'w').write(' '.join(sys.argv[1:]))\n"
+                            + "".join(f"print({line.rstrip()!r}, flush=True)\n" for line in lines) + body)):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"#!{sys.executable}\nimport sys, time\n" + text)
+            path.chmod(0o755)
+        ctx = self.context(stack="caladan", owners=1, roots={"guest": fake_root(root / "guest"),
+                                                             "workerTls": str(root / "worker-tls")})
+        ctx.paths["passthru"] = dict(backendLibs=str(root / "libs"))
+        ctx.config["timings"] = dict(ctx.config["timings"], tls_probe=2)
+        return ctx, root
+
+    def test_the_probe_runs_on_caladans_two_kthread_runtime_before_the_daemon(self):
+        ctx, root = self.probe_context("ready", "pass")
+        self.plugin.before_daemon(ctx)
+        result = json.loads((ctx.out / "results/worker-tls.json").read_text())
+        self.assertTrue(result["passed"], result.get("error"))
+        self.assertEqual(result["kthreads"], 2)
+        self.assertEqual(result["cpus"], stacks.roles("caladan", 2)["target"])
+        self.assertEqual(result["daemon"]["cpus"], stacks.daemon_cpus("caladan", 2))
+        self.assertIn("0-3", result["daemon"]["argv"])
+        config = Path(result["args"][1]).read_text()
+        self.assertIn("runtime_kthreads 2\n", config)
+        self.assertEqual((root / "worker-tls/bin/worker-tls-probe.argv").read_text(),
+                         f"2 16 4 20 -- --config {result['args'][1]}")
+        self.assertIsNotNone(result["daemon"]["exit_status"])
+
+    def test_a_failing_or_stuck_probe_or_daemon_fails_the_check(self):
+        for daemon, probe, message in (("ready", "fail", "the worker-TLS probe failed"),
+                                       ("ready", "hang", "outlived its 2 s"), ("exits", "pass", "exited")):
+            with self.subTest(daemon=daemon, probe=probe):
+                ctx, _ = self.probe_context(daemon, probe)
+                if daemon == "exits":
+                    with self.assertRaisesRegex(RuntimeError, "daemon may still run"):
+                        self.plugin.before_daemon(ctx)
+                else:
+                    self.plugin.before_daemon(ctx)
+                result = json.loads((ctx.out / "results/worker-tls.json").read_text())
+                self.assertFalse(result["passed"])
+                self.assertIn(message, result["error"])
+
+    def test_no_probe_on_other_stacks_or_in_refusals(self):
+        for stack, owners in (("linux", 1), ("fstack", 2)):
+            ctx = self.context(stack=stack, owners=owners, kind=stacks.case_kind(stack, owners))
+            self.plugin.before_daemon(ctx)
+            self.assertFalse((ctx.out / "results").exists())
+
+
+FAKE_DEBUGGER = """import os, signal, sys, time
+mode, pid = sys.argv[1], int(sys.argv[sys.argv.index("-p") + 1])
+print("[fake debugger, unit test] attached to", pid, flush=True)
+print("Thread 1 (LWP %d)" % pid, flush=True)
+print("#0  fake_frame ()", flush=True)
+if mode == "fail":
+    sys.exit(1)
+if mode in ("hang", "stop-and-hang"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if mode == "stop-and-hang":
+        os.kill(pid, signal.SIGSTOP)
+    time.sleep(60)
+"""
+
+
+class Runner:
+    def __init__(self, cmd):
+        self.cmd = cmd
+
+    def start(self, argv, name):
+        return self.cmd.start(argv, name)
+
+    def wait(self, proc, seconds):
+        return self.cmd.wait(proc, seconds)
+
+    def kill(self, proc, wait):
+        for sig in (SIGTERM, SIGKILL):
+            if proc.poll() is None:
+                proc.send_signal(sig)
+                end = time.monotonic() + wait
+                while proc.poll() is None and time.monotonic() < end:
+                    time.sleep(0.05)
+        proc.wait(2)
+
+
+class DiagnosticsTest(Quiet):
+    def setUp(self):
+        super().setUp()
+        self.cmd = Commands(self.tmp / "logs", time.monotonic() + 300)
+        self.addCleanup(self.cmd.cleanup)
+        (self.tmp / "fake_debugger.py").write_text(FAKE_DEBUGGER)
+
+    def test_slow_path_watcher_notes_one_stall_after_the_first_line(self):
+        log = self.tmp / "daemon.log"
+        log.write_text("EAL: probing\nslow_thread=7\n")
+        clock, events = [0.0], []
+        watcher = haproxy_diagnostics.SlowPathWatcher(log, events.append, stall=4, clock=lambda: clock[0])
+
+        def advance(seconds, text=""):
+            clock[0] += seconds
+            with log.open("a") as handle:
+                handle.write(text)
+            return watcher.check()
+
+        self.assertIsNone(advance(10))
+        stats = "stats: drops=0(0) k_rexmit=0(0) ecn=0(0) acks=1(1)\n"
+        for _ in range(5):
+            self.assertIsNone(advance(1, stats))
+        self.assertIsNone(advance(1, stats[:9]))
+        self.assertIsNone(advance(1, stats[9:]))
+        self.assertEqual(watcher.lines, 6)
+        self.assertIsNone(advance(3.9))
+        event = advance(0.2)
+        self.assertEqual((event["stats_lines"], event["threshold"]), (6, 4))
+        self.assertIsNone(advance(30))
+        self.assertIsNone(advance(1, stats))
+        self.assertEqual(events, [event])
+        self.assertEqual(event["resumed_after"], 35.1)
+        self.assertEqual(watcher.stop()["stall"], event)
+
+    def test_slow_path_watcher_thread_survives_a_failing_callback(self):
+        log = self.tmp / "daemon.log"
+        log.write_text("stats: drops=0(0)\n")
+
+        def failing(event):
+            raise RuntimeError("callback failure")
+
+        watcher = haproxy_diagnostics.SlowPathWatcher(log, failing, stall=0.3, poll=0.05)
+        watcher.start()
+        wait_for(lambda: watcher.event is not None, 5)
+        summary = watcher.stop()
+        self.assertIn("RuntimeError: callback failure", summary["stall"]["error"])
+        self.assertIsNone(summary["error"])
+
+    def test_captures_are_bounded_isolated_and_leave_the_process_running(self):
+        target, _ = self.cmd.start([sys.executable, "-c", "import time; time.sleep(60)"], "target")
+        bound = H.STEP_SECONDS + 1 + 2 * H.DEBUGGER_SIGNAL_WAIT + H.REAP_SECONDS
+        for mode, expected in (("ok", "exit status 0"), ("fail", "exit status 1"), ("hang", "timed out"),
+                               ("stop-and-hang", "timed out"), ("missing", None)):
+            with self.subTest(mode=mode):
+                debugger = (["/nonexistent/gdb"] if mode == "missing"
+                            else [sys.executable, str(self.tmp / "fake_debugger.py"), mode])
+                diagnostics = haproxy_diagnostics.Diagnostics(Runner(self.cmd), self.tmp / mode, debugger,
+                                                              dict(haproxy=1), gdb_seconds=1)
+                started = time.monotonic()
+                record = diagnostics.capture("haproxy", target.pid, ["unit test"], mode)
+                self.assertLessEqual(time.monotonic() - started, bound)
+                self.assertTrue(Path(record["threads"]).is_file())
+                if expected:
+                    self.assertIn(expected, record["debugger"])
+                else:
+                    self.assertIn("FileNotFoundError", record["error"])
+                self.assertTrue(target.poll() is None and not haproxy_diagnostics.stopped(target.pid))
+                # the allowance is spent
+                self.assertIsNone(diagnostics.capture("haproxy", target.pid, ["again"], mode))
+        diagnostics = haproxy_diagnostics.Diagnostics(Runner(self.cmd), self.tmp / "none", None, dict(haproxy=1))
+        self.assertEqual(diagnostics.capture("haproxy", target.pid, ["x"], "x")["debugger"],
+                         "no debugger: /proc state only")
+
+    def test_session_log_receiver(self):
+        receiver = haproxy_diagnostics.LogReceiver(self.tmp, self.tmp / "log.sock", limit=3)
+        receiver.start()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+            sender.sendto(b"before any case", receiver.target)
+            wait_for(lambda: receiver.counts["start"] == 1)
+            self.assertTrue(receiver.begin("owners-served").endswith("owners-served.log"))
+            for line in (b"tcp/upstream U=1 B=2", b"http/upstream ST=200", b"dropped beyond the limit"):
+                sender.sendto(line, receiver.target)
+            wait_for(lambda: receiver.dropped == 1)
+        summary = receiver.stop()
+        self.assertEqual((summary["lines"], summary["dropped"]), ({"start": 1, "owners-served": 2}, 1))
+        self.assertIn("http/upstream ST=200", (self.tmp / "haproxy-log/owners-served.log").read_text())
+        self.assertFalse((self.tmp / "log.sock").exists())
+
+
+class TimerRelay:
+    """SIMULATION (no HAProxy, no VPP): a TCP relay standing in for HAProxy on a VPP whose
+    half-close timers end connections the application still holds. It relays both
+    directions of the 'tcp' and 'http' frontends to the upstream and forwards each
+    half-close. With <closewait>, it ends the client's connection that many seconds after
+    the client's FIN (CLOSE_WAIT expiry); with <finwait2>, it resets the upstream
+    connection that many seconds after it forwarded that FIN (FIN_WAIT_2 expiry), then
+    ends the client's connection, as HAProxy does once its server connection failed."""
+
+    def __init__(self, ports, closewait=None, finwait2=None):
+        self.closewait, self.finwait2 = closewait, finwait2
+        self.stop = threading.Event()
+        self.events, self.threads, self.listeners = [], [], []
+        for name in ("tcp", "http"):
+            listener = socket.socket()
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", ports["frontend"][name]))
+            listener.listen(16)
+            listener.settimeout(0.1)
+            self.listeners.append(listener)
+            self.spawn(self.accept, listener, ports["upstream"][name])
+
+    def spawn(self, function, *args):
+        thread = threading.Thread(target=function, args=args, daemon=True)
+        self.threads.append(thread)
+        thread.start()
+
+    def accept(self, listener, port):
+        while not self.stop.is_set():
+            try:
+                client, _ = listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            self.spawn(self.relay, client, port)
+
+    def relay(self, client, port):
+        try:
+            server = socket.create_connection(("127.0.0.1", port), timeout=5)
+        except OSError:
+            client.close()
+            return
+        sockets = (client, server)
+        other = {client: server, server: client}
+        outgoing = {client: bytearray(), server: bytearray()}
+        reading = {client: True, server: True}
+        shut = {client: False, server: False}
+        client_fin = None
+        try:
+            for sock in sockets:
+                sock.setblocking(False)
+            while not self.stop.is_set():
+                now = time.monotonic()
+                if client_fin is not None and self.closewait is not None and now >= client_fin + self.closewait:
+                    self.events.append("closewait")
+                    return
+                if client_fin is not None and self.finwait2 is not None and now >= client_fin + self.finwait2:
+                    server.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.events.append("finwait2")
+                    return
+                if not any(reading.values()) and not any(outgoing.values()):
+                    return
+                readable, writable, _ = select.select([s for s in sockets if reading[s]],
+                                                      [s for s in sockets if outgoing[s]], [], 0.05)
+                for sock in readable:
+                    try:
+                        data = sock.recv(1 << 16)
+                    except BlockingIOError:
+                        continue
+                    if data:
+                        outgoing[other[sock]].extend(data)
+                    else:
+                        reading[sock] = False
+                        if sock is client:
+                            client_fin = now
+                for sock in writable:
+                    try:
+                        del outgoing[sock][:sock.send(outgoing[sock])]
+                    except BlockingIOError:
+                        pass
+                for sock in sockets:
+                    if not reading[other[sock]] and not outgoing[sock] and not shut[sock]:
+                        sock.shutdown(socket.SHUT_WR)
+                        shut[sock] = True
+        except OSError:
+            return
+        finally:
+            client.close()
+            server.close()
+
+    def close(self):
+        self.stop.set()
+        for listener in self.listeners:
+            listener.close()
+        for thread in self.threads:
+            thread.join(5)
+
+
+class DrainRelay(TimerRelay):
+    """SIMULATION (no HAProxy, no VPP): a TCP relay standing in for HAProxy on a stack
+    whose transmit buffer toward the client holds <queued> bytes (VPP's VCL transmit
+    FIFO), kept here in user space behind a small kernel send buffer. It forwards the
+    request and the client's half-close to the upstream, reads the response only while
+    that buffer has room and, as HAProxy closes a half-closed client once the response is
+    written, 'closes' the client connection once the upstream ended and the whole rest is
+    in the buffer. The buffer then drains to the client. With <bound>, what is still
+    queued <bound> seconds after that close is discarded and the client gets a FIN (VPP's
+    closewait-time armed at the application's close, tcp.c); with <extend>, each progress
+    of the drain (the client's ACKs) restarts the bound. Each close is recorded in
+    <closes>: what was queued, what was discarded, how long the drain took."""
+
+    def __init__(self, ports, queued, bound=None, extend=False):
+        self.queued, self.bound, self.extend = queued, bound, extend
+        self.closes = []
+        super().__init__(ports)
+
+    def relay(self, client, port):
+        try:
+            server = socket.create_connection(("127.0.0.1", port), timeout=5)
+        except OSError:
+            client.close()
+            return
+        to_server, queue = bytearray(), bytearray()
+        client_open = server_open = True
+        server_shut = False
+        close = expires = None
+        try:
+            # the stack's buffer is <queue>, not the kernel's
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+            for sock in (client, server):
+                sock.setblocking(False)
+            while not self.stop.is_set():
+                now = time.monotonic()
+                if close is not None and not queue:
+                    close["drain"] = round(now - close["at"], 3)
+                    return
+                if expires is not None and now >= expires:
+                    close.update(discarded=len(queue), drain=round(now - close["at"], 3))
+                    self.events.append("discarded")
+                    return
+                readable = [s for s, open_ in ((client, client_open), (server, server_open)) if open_]
+                if len(queue) >= self.queued and server in readable:
+                    readable.remove(server)
+                writable = [s for s, data in ((server, to_server), (client, queue)) if data]
+                readable, writable, _ = select.select(readable, writable, [], 0.02)
+                for sock in readable:
+                    try:
+                        data = sock.recv(min(1 << 16, self.queued - len(queue)) if sock is server else 1 << 16)
+                    except BlockingIOError:
+                        continue
+                    if sock is client:
+                        to_server.extend(data)
+                        client_open = bool(data)
+                    elif data:
+                        queue.extend(data)
+                    else:
+                        # the application's close: everything is queued
+                        server_open = False
+                        close = dict(at=now, queued=len(queue), discarded=0, drain=None)
+                        self.closes.append(close)
+                        if self.bound is not None:
+                            expires = now + self.bound
+                for sock in writable:
+                    try:
+                        sent = sock.send(to_server if sock is server else queue[:1 << 16])
+                    except BlockingIOError:
+                        continue
+                    del (to_server if sock is server else queue)[:sent]
+                    if sock is client and sent and self.extend and expires is not None:
+                        expires = time.monotonic() + self.bound
+                if not client_open and not to_server and not server_shut:
+                    server.shutdown(socket.SHUT_WR)
+                    server_shut = True
+        except OSError:
+            return
+        finally:
+            # a FIN after what the kernel still holds, as the stack's after a discard
+            try:
+                client.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            client.close()
+            server.close()
+
+
+def relay_exchange(name, relay_factory, seconds=10):
+    """Case <name>'s client and the real upstream through the relay <relay_factory>(ports)
+    (a SIMULATION). Returns (details, error, seconds, relay)."""
+    with tempfile.TemporaryDirectory(prefix="hx-relay-") as directory:
+        frontends, upstreams = free_ports()
+        ports = dict(frontend=frontends, upstream=upstreams)
+        upstream = peer.Upstream("127.0.0.1", "127.0.0.1", ports, Path(directory) / "upstream.sock")
+        serving = threading.Thread(target=upstream.serve, daemon=True)
+        serving.start()
+        relay = relay_factory(ports)
+        try:
+            client = peer.Client(argparse.Namespace(
+                case=name, case_id=name, control=str(upstream.control_path), address="127.0.0.1",
+                haproxy_address="127.0.0.1", ports=json.dumps(ports), owners=1, seconds=seconds))
+            started = time.monotonic()
+            details, error = None, None
+            try:
+                details = peer.CASE_FUNCTIONS[name](client)
+            except Exception as failure:
+                error = peer.describe(failure)
+            return details, error, time.monotonic() - started, relay
+        finally:
+            relay.close()
+            upstream.stop.set()
+            serving.join(10)
+
+
+class HalfCloseTimerTest(unittest.TestCase):
+    """The slow-response half-close cases (haproxy_peer.SLOW_CASES), with the real upstream
+    and client logic, through a SIMULATION of VPP's half-close timers at the values the
+    cases configure (host.py VPP_TCP_TIMERS): they fail when a timer ends a connection
+    still in use, and pass without timers."""
+
+    def exchange(self, name, closewait=None, finwait2=None):
+        details, error, seconds, relay = relay_exchange(name, lambda ports: TimerRelay(ports, closewait, finwait2))
+        return details, error, seconds, list(relay.events)
+
+    def test_the_cases_pass_through_a_relay_without_timers(self):
+        for name in peer.SLOW_CASES:
+            with self.subTest(name=name):
+                details, error, seconds, events = self.exchange(name)
+                self.assertIsNone(error)
+                self.assertEqual(events, [])
+                self.assertGreaterEqual(details["half_close_to_eof"], peer.SLOW_SECONDS)
+                self.assertLess(seconds, 10)
+
+    def test_a_close_wait_timeout_fails_both_cases(self):
+        for name in peer.SLOW_CASES:
+            with self.subTest(name=name):
+                details, error, seconds, events = self.exchange(name, closewait=H.VPP_TCP_TIMERS["closewait-time"])
+                self.assertEqual(events, ["closewait"])
+                self.assertIsNone(details)
+                self.assertRegex(error, r"response after the client's half-close: "
+                                        r"(\d+ bytes instead of \d+|ConnectionResetError)")
+                self.assertLess(seconds, peer.SLOW_SECONDS)
+
+    def test_a_fin_wait_2_reset_fails_the_tcp_case(self):
+        # only TCP mode forwards the client's half-close to the server
+        details, error, seconds, events = self.exchange(peer.SLOW_CASES[0],
+                                                        finwait2=H.VPP_TCP_TIMERS["finwait2-time"])
+        self.assertEqual(events, ["finwait2"])
+        self.assertIsNone(details)
+        self.assertRegex(error, r"response after the client's half-close: "
+                                r"(\d+ bytes instead of \d+|ConnectionResetError)")
+        self.assertLess(seconds, peer.SLOW_SECONDS)
+
+
+class CloseDrainTest(unittest.TestCase):
+    """The slow-reader half-close cases (haproxy_peer.READER_CASES), with the real upstream
+    and client logic, through a SIMULATION of a stack's transmit buffer after HAProxy's
+    close (READER_QUEUED bytes as VPP's VCL transmit FIFO): they fail when what is still
+    queued closewait-time after the close is discarded, and pass when the drain is
+    unbounded or each ACK progress extends the bound."""
+
+    deadlines = {name: seconds for name, _, seconds in H.CASES}
+
+    def exchange(self, name, **options):
+        details, error, seconds, relay = relay_exchange(
+            name, lambda ports: DrainRelay(ports, peer.READER_QUEUED, **options), self.deadlines[name])
+        self.assertEqual(len(relay.closes), 1, relay.closes)
+        return details, error, seconds, relay.closes[0]
+
+    def test_discarding_what_is_queued_a_closewait_time_after_the_close_fails_both_cases(self):
+        bound = H.VPP_TCP_TIMERS["closewait-time"]
+        for name in peer.READER_CASES:
+            with self.subTest(name=name):
+                details, error, seconds, close = self.exchange(name, bound=bound)
+                self.assertIsNone(details)
+                self.assertGreater(close["discarded"], 0)
+                self.assertAlmostEqual(close["drain"], bound, delta=0.2)
+                self.assertRegex(error, r"response after the client's half-close: \d+ bytes instead of \d+, first "
+                                        r"difference at byte \d+, before the end of the connection; \d+ bytes read, "
+                                        r"the last [\d.]+ s and the end [\d.]+ s after the client's half-close")
+                self.assertLess(seconds, peer.READER_SECONDS)
+
+    def test_the_cases_pass_when_the_drain_is_unbounded_or_extended_by_ack_progress(self):
+        bound = H.VPP_TCP_TIMERS["closewait-time"]
+        for options in (dict(), dict(bound=bound, extend=True)):
+            for name in peer.READER_CASES:
+                with self.subTest(name=name, **options):
+                    details, error, seconds, close = self.exchange(name, **options)
+                    self.assertIsNone(error)
+                    self.assertEqual(close["discarded"], 0)
+                    self.assertGreaterEqual(close["queued"], 0.9 * peer.READER_QUEUED)
+                    self.assertGreaterEqual(close["drain"], 0.9 * peer.READER_DRAIN)
+                    self.assertGreaterEqual(close["drain"], 2.5 * bound)
+                    self.assertGreaterEqual(details["half_close_to_eof"], 0.95 * peer.READER_SECONDS)
+                    self.assertLessEqual(details["read_rate"], 1.05 * peer.READER_RATE)
+                    self.assertLess(seconds, self.deadlines[name])
+
+
+if __name__ == "__main__":
+    unittest.main()

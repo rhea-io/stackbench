@@ -197,3 +197,60 @@ class FakeGuest(guest_case.System):
 
 __all__ = ["AGENT", "Failure", "FakeCommands", "FakeGuest", "FakeProc", "TESTS", "case_spec", "guest_root", "spec",
            "store"]
+
+
+# ---------------------------------------------------------------------------
+# ELF64 images and ar archives for the build-identity checks (harness/elf.py)
+# ---------------------------------------------------------------------------
+
+def elf_image(defined=(), exported=(), imported=(), needed=(), runpath=None, build_id=b"\x01" * 20, extra=b""):
+    """A minimal ELF64 little-endian image: .symtab with `defined`, .dynsym with
+    `exported` (defined) and `imported` (undefined), .dynamic with DT_NEEDED and
+    DT_RUNPATH, a GNU build-ID note unless build_id is None, and `extra` bytes in
+    a section of their own (strings a check greps)."""
+    import struct
+
+    def table(names_defined):
+        strings, entries = b"\0", [bytes(24)]
+        for name, is_defined in names_defined:
+            entries.append(struct.pack("<IBBHQQ", len(strings), 0x12, 0, 1 if is_defined else 0, 0x1000, 0))
+            strings += name.encode() + b"\0"
+        return b"".join(entries), strings
+
+    symtab, strtab = table([(s, True) for s in defined])
+    dynsym, dynstr = table([(s, True) for s in exported] + [(s, False) for s in imported])
+    dynamic = b""
+    for name in needed:
+        dynamic += struct.pack("<qQ", 1, len(dynstr))
+        dynstr += name.encode() + b"\0"
+    if runpath is not None:
+        dynamic += struct.pack("<qQ", 29, len(dynstr))
+        dynstr += runpath.encode() + b"\0"
+    dynamic += struct.pack("<qQ", 0, 0)
+    note = b"" if build_id is None else struct.pack("<III", 4, len(build_id), 3) + b"GNU\0" + build_id
+    blobs = [symtab, strtab, dynsym, dynstr, dynamic, note, extra]
+    # (type, link, entsize) of each section after the null one
+    kinds = [(2, 2, 24), (3, 0, 0), (11, 4, 24), (3, 0, 0), (6, 4, 16), (7, 0, 0), (1, 0, 0)]
+    body, offsets = b"", []
+    for blob in blobs:
+        offsets.append(64 + len(body))
+        body += blob + bytes(-len(blob) % 8)
+    shoff = 64 + len(body)
+    header = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9) + struct.pack(
+        "<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, len(blobs) + 1, 0)
+    sections = [bytes(64)] + [struct.pack("<IIQQQQIIQQ", 0, kind, 0, 0, offset, len(blob), link, 0, 8, entsize)
+                              for (kind, link, entsize), offset, blob in zip(kinds, offsets, blobs)]
+    return header + body + b"".join(sections)
+
+
+def ar_archive(symbols, members=(("a.o", b"\x7fELF"),)):
+    """An ar archive whose index ('/' member) lists `symbols`, all in its first member."""
+    import struct
+    names = b"".join(s.encode() + b"\0" for s in symbols)
+    index = struct.pack(">I", len(symbols)) + struct.pack(">I", 0) * len(symbols) + names
+
+    def member(name, data):
+        header = f"{name:<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(data):<10}`\n".encode()
+        return header + data + (b"\n" if len(data) % 2 else b"")
+
+    return b"!<arch>\n" + member("/", index) + b"".join(member(n + "/", d) for n, d in members)

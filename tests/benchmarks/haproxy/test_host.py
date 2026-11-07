@@ -1,0 +1,311 @@
+"""HAProxy's host plugin: its variants and cases, budgets, stack options, guest
+configuration, and the build-identity and link checks before any VM boots (moved from
+benchmarks/haproxy/tests/runtime_selftest.py BudgetTests and BuildMatrixTests, and
+build_matrix.py build())."""
+import base64
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import tarfile
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+from selftest.support import ar_archive, elf_image
+from harness import plan as planning, plugins
+from harness.process import Failure
+import stacks
+
+HERE = Path(__file__).resolve().parent
+TEN = ["linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "fstack", "demikernel"]
+RELEASE = bytes(range(256)) * 4
+RELEASE_SHA256 = hashlib.sha256(RELEASE).hexdigest()
+DEFAULT_NIX = f'''  version = "3.2.0";
+  source = pkgs.fetchurl {{
+    url = "https://example.invalid/haproxy-3.2.0.tar.gz";
+    hash = "sha256-{base64.b64encode(bytes.fromhex(RELEASE_SHA256)).decode()}";
+  }};
+'''
+
+
+def peer():
+    import sys
+    sys.path.insert(0, str(HERE))
+    import haproxy_peer
+    return haproxy_peer
+
+
+class PlanTest(unittest.TestCase):
+    def setUp(self):
+        self.plugin = plugins.load("haproxy")
+        self.host = SimpleNamespace(**type(self.plugin).budget.__globals__)
+
+    def test_one_variant_per_supported_stack_and_two_owner_counts_each(self):
+        self.assertEqual([v.name for v in self.plugin.variants], TEN)
+        self.assertEqual([v.attribute for v in self.plugin.variants], [("benchmarks", "haproxy", s) for s in TEN])
+        cases = planning.make_cases(self.plugin, self.plugin.variants, [1, 2])
+        self.assertEqual(len(cases), 20)
+        refused = sorted(c.name for c in cases if c.kind == "refuse")
+        self.assertEqual(refused, sorted(f"{s}-2" for s in TEN if 2 not in stacks.supported_owners(s)))
+        self.assertEqual(refused, ["demikernel-2", "fstack-2"])
+        self.assertEqual(self.plugin.ports, (8001, 8002, 8080, 8081))
+
+    def test_iip_stock_and_unknown_stacks_are_refused_by_name(self):
+        for name, message in (("iip", "does not support stack 'iip'"), ("stock", "unknown stack or variant 'stock'"),
+                              ("lyco", "unknown stack or variant 'lyco'")):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(Failure, message):
+                    planning.select(self.plugin, False, [name])
+
+    def test_case_roots_options_and_timeouts(self):
+        cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [1, 2])}
+        self.assertEqual(self.plugin.case_roots(cases["caladan-1"]), ("guest", "workerTls"))
+        self.assertEqual(self.plugin.case_roots(cases["linux-2"]), ("guest",))
+        self.assertEqual(self.plugin.stack_options(cases["vpp-1"]),
+                         dict(tas_ready="exact", vpp_tcp_timers={"closewait-time": 1, "finwait2-time": 1}))
+        self.assertEqual(self.plugin.stack_options(cases["tas-2"]), dict(tas_ready="exact"))
+        for case in cases.values():
+            options = stacks.options(case.stack, self.plugin.stack_options(case))
+            self.assertEqual(options["tas_ready"], "exact")
+            timeouts = planning.timeouts(case, self.plugin.budget(case), 300)
+            self.assertLessEqual(timeouts.case, planning.MAX_CASE_SECONDS)
+        # today's guest budgets: about 698 s per Linux case and 781 s per Caladan case,
+        # here without the old harness's own setup and cleanup (the framework's now)
+        self.assertEqual(self.plugin.budget(cases["linux-1"]).seconds("serve"), 611)
+        self.assertEqual(self.plugin.budget(cases["caladan-2"]).seconds("serve"), 724)
+        self.assertEqual(self.plugin.budget(cases["tas-1"]).seconds("serve"), 631)
+        self.assertEqual(self.plugin.budget(cases["fstack-2"]).seconds("refuse"), 85)
+
+    def test_budgets_are_the_sums_of_their_checks(self):
+        h = self.host
+        for stack in TEN:
+            checks = h.checks(stack)
+            budget = h.budget(stack)
+            captures = sum(h.capture_allowance(stack).values()) * h.CAPTURE_SECONDS
+            self.assertEqual(budget.seconds("serve"), sum(checks.values()) - checks["ready"] + budget.ready
+                             + h.SYNC_SECONDS + captures + h.STEP_SECONDS)
+            self.assertEqual(checks["ready"], h.SYNC_SECONDS + h.READY_SECONDS + h.KILL_SECONDS + h.STEP_SECONDS)
+            self.assertEqual(checks["restart"], checks["ready"])
+            self.assertEqual(checks["stop"], h.STOP_SECONDS + h.KILL_SECONDS + h.EVALSYNC_END_SECONDS
+                             + h.STEP_SECONDS)
+            self.assertEqual(checks["restart-exchange"], h.case_bound(h.RESTART_CASE[2]))
+            self.assertEqual("worker-tls" in checks and "kthread-signals" in checks, stack == "caladan")
+        self.assertEqual(h.checks("caladan")["worker-tls"], h.STEP_SECONDS + h.TLS_DAEMON_SECONDS
+                         + h.tls_probe_wait() + 2 * h.KILL_SECONDS)
+        self.assertEqual(h.capture_allowance("tas"), dict(haproxy=1, daemon=2))
+        self.assertEqual(h.capture_allowance("vpp"), dict(haproxy=1))
+
+    def test_traffic_budget_holds_every_case_deadline(self):
+        h = self.host
+        self.assertEqual(h.TRAFFIC_SECONDS, sum(s + h.CLIENT_GRACE + h.CASE_OVERHEAD for _, _, s in h.CASES)
+                         + 2 * h.CASE_TAIL)
+        self.assertEqual(h.CASE_TAIL, 2 * h.QUERY_SECONDS + h.KILL_SECONDS)
+        self.assertTrue(all(seconds >= h.MIN_CASE_SECONDS for _, _, seconds in h.CASES))
+
+    def test_the_guest_gets_todays_cases_and_vpp_timers(self):
+        p = peer()
+        cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [1, 2])}
+        config = self.plugin.guest_config(cases["vpp-2"], {})
+        names = [c["name"] for c in config["cases"]]
+        self.assertEqual(len(names), 25)
+        self.assertEqual(sorted(names + [config["restart_case"]["name"]]), sorted(p.CASE_FUNCTIONS))
+        self.assertEqual(config["vpp_tcp_timers"], p.VPP_TCP_TIMERS)
+        self.assertEqual(self.host.VPP_TCP_TIMERS, p.VPP_TCP_TIMERS)
+        self.assertEqual(dict(frontend=config["frontends"], upstream=config["upstreams"]), p.PORTS)
+        self.assertEqual(self.host.CONTROL_SECONDS, p.CONTROL_SECONDS)
+        self.assertEqual(config["checks"], self.host.checks("vpp"))
+        self.assertTrue(set(p.SLOW_CASES + p.READER_CASES) <= set(names))
+        self.assertFalse(config["native_tls"] or config["watched"])
+        caladan = self.plugin.guest_config(cases["caladan-1"], {})
+        self.assertTrue(caladan["native_tls"])
+        self.assertEqual(caladan["worker_tls"], dict(kthreads=2, borrowers=2, migrations=16, wakers=4, deadline=20))
+        refusal = self.plugin.guest_config(cases["fstack-2"], {})
+        self.assertEqual(list(refusal["checks"]), ["upstream-start", "unsupported-owners", "upstream-stop"])
+        self.assertEqual(refusal["owner_tag"], "[socket-mux:owners]")
+
+    def test_the_slow_cases_outlast_the_vpp_timers_before_any_haproxy_timeout(self):
+        p = peer()
+        deadlines = {name: seconds for name, _, seconds in self.host.CASES}
+        timers = p.VPP_TCP_TIMERS
+        self.assertGreaterEqual(p.SLOW_SECONDS, 4 * max(timers.values()))
+        self.assertLess(p.SLOW_PAUSE, p.CONNECT_TIMEOUT)
+        for name in p.SLOW_CASES:
+            self.assertGreater(deadlines[name], p.SLOW_SECONDS + 2)
+        # the slow readers leave the transmit buffer queued beyond closewait-time
+        self.assertGreaterEqual(p.READER_DRAIN, 3 * timers["closewait-time"])
+        self.assertEqual(p.READER_RATE, p.READER_QUEUED // p.READER_DRAIN)
+        for name in p.READER_CASES:
+            self.assertGreater(deadlines[name], p.READER_SECONDS + 2)
+        config = p.haproxy_config(2, "198.18.0.1", "198.18.0.2", log="/run/x.sock")
+        self.assertIn("nbthread 2", config)
+        self.assertIn("timeout client 30s", config)
+        for name, port in p.PORTS["upstream"].items():
+            self.assertIn(f"server upstream 198.18.0.2:{port}\n", config)
+        for name, port in p.PORTS["frontend"].items():
+            self.assertIn(f"bind 198.18.0.1:{port}\n", config)
+        self.assertIn("log /run/x.sock format raw local0 info", config)
+
+
+class BuildTest(unittest.TestCase):
+    """build_identity() on fake variants: everything build_matrix.py checked after the build."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.plugin = plugins.load("haproxy")
+        self.host = SimpleNamespace(**type(self.plugin).budget.__globals__)
+        self.cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [1, 2])}
+        self.default_nix = self.tmp / "default.nix"
+        self.default_nix.write_text(DEFAULT_NIX)
+        self.root = self.tmp / "guest-root"
+        share = self.root / "share/stackbench-plugin"
+        share.mkdir(parents=True)
+        (share / "release.json").write_text(json.dumps(dict(version="3.2.0", haproxy_version="3.2.0-e134140d282c",
+                                                            date="2025/05/28", sha256=RELEASE_SHA256)))
+        (share / "builds.json").write_text(json.dumps({s: dict(known_deviations=["fin-for-reset"] if s in (
+            "vpp", "seastar") else []) for s in TEN}))
+        self.dpdk = self.tmp / "dpdk"
+        (self.dpdk / "lib/pkgconfig").mkdir(parents=True)
+        (self.dpdk / "lib/pkgconfig/libdpdk.pc").write_text("")
+        (self.dpdk / "lib/librte_eal.so.24").write_bytes(b"")
+
+    def variant(self, backend, info=None, symbols=None, drop=(), extra=b"", needed=None, library_symbols=None,
+                archive=None):
+        """A fake variant of <backend> and its backendLibs, consistent unless told otherwise."""
+        name = f"{backend}-{len(list(self.tmp.iterdir()))}"
+        out, libs = self.tmp / name, self.tmp / (name + "-libs")
+        (out / "bin").mkdir(parents=True)
+        (out / "share/haproxy").mkdir(parents=True)
+        (libs / "lib").mkdir(parents=True)
+        spec = self.host.LINKS[backend]
+        defined = set(self.host.SOCKET_MUX_SYMBOLS) | set(spec.get("defined", ())) | set(spec.get("archived", ()))
+        defined |= set(symbols or ())
+        defined -= set(drop)
+        imported = set(spec.get("undefined", ())) | {"memcpy"}
+        libraries = ["librte_eal.so.24"]
+        if "library" in spec:
+            libraries.append(spec["library"])
+            (libs / "lib" / spec["library"]).write_bytes(elf_image(
+                exported=library_symbols if library_symbols is not None else spec["undefined"]))
+        if "archived" in spec:
+            (libs / "lib/libstack.a").write_bytes(ar_archive(archive if archive is not None else spec["archived"]))
+        strings = (b"\0socket-mux\0[socket-mux:%s]\0[socket-mux:daemon]\0USE_EPOLL= USE_POLL= USE_LINUX_SPLICE=\0"
+                   + f"-DUSE_SOCKET_MUX -DUSE_{backend.upper()} -DSOCKET_MUX_USE_NOTIFICATION\0".encode()
+                   + b"3.2.0-e134140d282c\0" + b"2025/05/28\0")
+        if 2 not in stacks.supported_owners(backend):
+            strings += self.host.OWNER_RULE.encode() + b"\0"
+        runpath = f"{libs}/lib:{self.dpdk}/lib"
+        executable = out / "bin/haproxy"
+        executable.write_bytes(elf_image(defined=sorted(defined), imported=sorted(imported),
+                                         needed=needed if needed is not None else libraries, runpath=runpath,
+                                         extra=strings + extra))
+        executable.chmod(0o755)
+        backend_libs = None if backend == "linux" else str(libs)
+        build = dict(schema_version=1, backend=backend, version="3.2.0", release_sha256=RELEASE_SHA256,
+                     backendLibs=backend_libs, custom_dpdk=str(self.dpdk),
+                     known_deviations=["fin-for-reset"] if backend in ("vpp", "seastar") else [])
+        build.update(info or {})
+        (out / "share/haproxy/build.json").write_text(json.dumps(build))
+        passthru = {} if backend == "linux" else dict(backendLibs=str(libs), custom_dpdk=str(self.dpdk))
+        return dict(variant=str(out), passthru=passthru, roots={"guest": str(self.root)})
+
+    def check(self, name, built):
+        return self.host.build_identity(self.cases[name], built, self.default_nix)
+
+    def test_every_backend_passes_with_its_identity(self):
+        for backend in TEN:
+            with self.subTest(backend=backend):
+                identity = self.check(f"{backend}-1", self.variant(backend))
+                self.assertEqual((identity["backend"], identity["version"]), (backend, "3.2.0"))
+                self.assertEqual(identity["haproxy_version"], "3.2.0-e134140d282c")
+                self.assertEqual(identity["elf_build_id"], "01" * 20)
+                self.assertEqual(len(identity["executable_sha256"]), 64)
+
+    def test_check_build_verifies_each_variant_once_and_records_it_for_the_guest(self):
+        globals_ = type(self.plugin).budget.__globals__
+        original = globals_["DEFAULT_NIX"]
+        globals_["DEFAULT_NIX"] = self.default_nix
+        self.addCleanup(globals_.__setitem__, "DEFAULT_NIX", original)
+        plugin = type(self.plugin)()
+        built = self.variant("vpp")
+        for name in ("vpp-1", "vpp-2"):
+            plugin.check_build(self.cases[name], built, commands=None)
+        self.assertEqual(list(plugin.verified), [built["variant"]])
+        self.assertEqual(plugin.guest_config(self.cases["vpp-2"], {})["build"]["backend"], "vpp")
+
+    def test_identity_and_build_mismatches_are_refused_before_any_vm(self):
+        other = str(self.tmp)
+        for name, changes, message in (
+                ("linux-1", dict(info=dict(version="3.1.0")), "installed build.json"),
+                ("linux-1", dict(info=dict(release_sha256="cd" * 32)), "installed build.json"),
+                ("tas-1", dict(info=dict(backend="linux")), "installed build.json"),
+                ("tas-1", dict(info=dict(backendLibs=other)), "installed build.json"),
+                ("vpp-2", dict(info=dict(custom_dpdk=other)), "installed build.json"),
+                ("vpp-2", dict(info=dict(known_deviations=[])), "installed build.json"),
+                ("linux-1", dict(info=dict(custom_dpdk=other)), "missing matching DPDK root"),
+                ("mtcp-1", dict(drop=("mux_socket",)), r"not the socket-mux build, missing \['mux_socket'\]"),
+                ("ix-1", dict(extra=b"-DUSE_SOCKET_MUX -DUSE_TAS -DSOCKET_MUX_USE_NOTIFICATION\0"),
+                 "compiled for backends"),
+                # linux is told apart from epoll_uring
+                ("linux-1", dict(symbols=("epoll_uring_init_global",)), "also carries epoll_uring_init_global"),
+                ("gvisor-1", dict(needed=["librte_eal.so.24"]), "libgvisor_netstack.so is not NEEDED"),
+                ("vpp-1", dict(library_symbols=("vppcom_app_create",)), "libvppcom.so does not define"),
+                ("fstack-1", dict(archive=("ff_init",)), "no backendLibs archive defines"),
+                ("tas-1", dict(symbols=("ff_socket",)), "also carries the fstack backend"),
+                ("seastar-1", dict(drop=("mux_seastar_error",)), "mux_seastar_error not defined"),
+                ("caladan-1", dict(symbols=("__wrap___errno_location",)), "__wrap___errno_location")):
+            with self.subTest(case=name, changes=changes):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.check(name, self.variant(self.cases[name].stack, **changes))
+
+    def test_the_pinned_source_the_embedded_release_and_the_owner_rule(self):
+        built = self.variant("fstack")
+        executable = Path(built["variant"]) / "bin/haproxy"
+        rule = self.host.OWNER_RULE.encode()
+        executable.write_bytes(executable.read_bytes().replace(rule, b"x" * len(rule)))
+        with self.assertRaisesRegex(ValueError, "lacks the owner rule"):
+            self.check("fstack-1", built)
+        built = self.variant("linux")
+        data = (Path(built["variant"]) / "bin/haproxy").read_bytes()
+        (Path(built["variant"]) / "bin/haproxy").write_bytes(data.replace(b"2025/05/28\0", b"2025/05/29\0"))
+        with self.assertRaisesRegex(ValueError, "does not embed '2025/05/28'"):
+            self.check("linux-1", built)
+        self.default_nix.write_text(DEFAULT_NIX.replace('"3.2.0"', '"3.2.1"'))
+        with self.assertRaisesRegex(ValueError, "is not the one benchmarks/haproxy/default.nix pins"):
+            self.check("linux-1", self.variant("linux"))
+        self.default_nix.write_text("{ }")
+        with self.assertRaisesRegex(ValueError, "cannot find the pinned HAProxy source"):
+            self.check("linux-1", self.variant("linux"))
+        built = self.variant("ix")
+        os.chmod(Path(built["variant"]) / "bin/haproxy", 0o644)
+        with self.assertRaisesRegex(ValueError, "is not an executable"):
+            self.check("ix-1", built)
+
+    def test_release_facts_of_the_tarball(self):
+        import sys
+        sys.path.insert(0, str(HERE))
+        import haproxy_release
+
+        def tarball(version):
+            path = self.tmp / f"haproxy-{version}.tar.gz"
+            with tarfile.open(path, "w:gz") as archive:
+                for name, text in (("VERSION", f"{version}\n"), ("SUBVERS", "-e134140d282c\n"),
+                                   ("VERDATE", "$Format:%ci$\n2025-05-28 16:43:45 +0200\n")):
+                    info = tarfile.TarInfo(f"haproxy-3.2.0/{name}")
+                    info.size = len(text)
+                    archive.addfile(info, io.BytesIO(text.encode()))
+            return path
+
+        path = tarball("3.2.0")
+        self.assertEqual(haproxy_release.facts(path, "3.2.0"), dict(
+            version="3.2.0", haproxy_version="3.2.0-e134140d282c", date="2025/05/28",
+            sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+        with self.assertRaisesRegex(ValueError, "release VERSION mismatch"):
+            haproxy_release.facts(tarball("3.1.0"), "3.2.0")
+
+
+if __name__ == "__main__":
+    unittest.main()

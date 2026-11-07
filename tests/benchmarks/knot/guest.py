@@ -5,8 +5,8 @@ Moved from benchmarks/knot/tests/mlx5_guest.py (Guest.run): the same server
 command, configuration and zones, readiness (evalsync measurement and the
 `backend=<stack> workers=<n> ready` line), client, stop rule and refusal
 diagnostic. Helpers next to this file: knot_zones (configuration), and run by
-the guest root's bin/knot-test-python (evalsync and dnspython): knot_sync (the
-evalsync manager) and knot_client (the client, with knot_peer).
+the guest root's bin/knot-test-python (evalsync and dnspython): the framework's
+evalsync manager and knot_client (the client, with knot_peer).
 """
 import json
 import os
@@ -16,7 +16,7 @@ import socket
 from signal import SIGINT, SIGTERM
 import time
 
-from plugin import GuestPlugin, Server
+from plugin import EVALSYNC_MANAGER, GuestPlugin, Server
 import stacks
 
 import knot_zones
@@ -87,8 +87,9 @@ class Knot(GuestPlugin):
             return
         experiment = f"knot-{ctx.case['name']}-{os.urandom(6).hex()}"
         ctx.knot["evalsync"] = dict(experiment=experiment, client=CLIENT_ID)
-        argv = [self.python(ctx), "-B", str(HERE / "knot_sync.py"), "--experiment", experiment, "--client", CLIENT_ID,
-                "--state", str(ctx.work / "evalsync.json"), "--measuring-seconds", str(ctx.budget.ready),
+        argv = [self.python(ctx), "-B", ctx.framework_script(EVALSYNC_MANAGER), "--experiment", experiment,
+                "--client", CLIENT_ID, "--state", str(ctx.work / "evalsync.json"),
+                "--measuring-seconds", str(ctx.budget.ready),
                 "--end-seconds", str(ctx.budget.client + ctx.budget.stop + SYNC_END_SECONDS)]
         ctx.sync, _ = ctx.start(argv, "evalsync")
         end = time.monotonic() + SYNC_SECONDS

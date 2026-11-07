@@ -65,7 +65,7 @@
 
         # Live test framework (NixOS guest, host tools, self-tests)
         tests = import ./tests {
-          inherit pkgs evalsync;
+          inherit pkgs evalsync stack-executor;
           inherit (nixpkgs.lib) nixosSystem;
           benchmarks = { inherit knot haproxy tensorflow-serving; };
         };

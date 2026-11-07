@@ -21,6 +21,8 @@ TAS_INFO = "/dev/shm/tas_info"
 DAEMON_READY_SECONDS = 60
 # How `show tcp config` prints VPP's timers (format_tcp_cfg, stacks/vpp/src/vnet/tcp/tcp_cli.c).
 VPP_TCP_SHOWN = {"closewait-time": "close_wait time", "finwait2-time": "fin_wait2 time"}
+# Stacks whose runtime a plugin's check may start on its own (probe_runtime()).
+PROBE_RUNTIMES = ("caladan",)
 
 
 @dataclass
@@ -177,6 +179,19 @@ session {{ enable use-app-socket-api }}
         native.daemon = daemon([f"{runtime}/bin/vpp", "-c", startup])
     else:
         require(stack == "linux", f"no native configuration for {stack!r}")
+    return native
+
+
+def probe_runtime(stack, owners, out, paths):
+    """The native runtime configuration and daemon of <stack> for <owners> owners,
+    written into <out>, for a plugin's check that runs a program of its own on the
+    stack before the case's daemon starts (plugin.GuestPlugin.before_daemon), e.g.
+    HAProxy's worker-TLS probe on Caladan's configuration of two kthreads. Only
+    stacks with a daemon have one; the case's own configuration is untouched."""
+    require(stack in PROBE_RUNTIMES, f"no probe runtime for {stack!r}; stacks: {', '.join(PROBE_RUNTIMES)}")
+    Path(out).mkdir(parents=True, exist_ok=True)
+    native = configure(stack, owners, out, paths, None, 0)
+    require(native.daemon is not None, f"{stack} has no daemon")
     return native
 
 

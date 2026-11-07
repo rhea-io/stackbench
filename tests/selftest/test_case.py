@@ -291,6 +291,46 @@ class DaemonTest(CaseTestBase):
         self.assertIn("caladan daemon exited (1) before ready", record["error"])
         self.assertIn("no NIC", record["error"])
 
+    def test_a_plugin_check_runs_its_own_runtime_before_the_daemon(self):
+        """before_daemon: a runtime of tests/stacks (probe_runtime) started with ctx.start_daemon
+        and stopped, then the case's own daemon; ctx.daemon only from then on."""
+        self.hugepages("caladan")
+        log = self.tmp / "daemons.log"
+        libs = self.daemon_script(f"import sys, time\nopen({str(log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                                  "print('main: core 1 running dataplane. [Ctrl+C to quit]', flush=True)\n"
+                                  "time.sleep(600)")
+        guest = self.guest()
+        guest.caladan_class = lambda modules, **_: type("M", (), dict(load=lambda s: None, unload=lambda s: None,
+                                                                      errors=[]))()
+        from stacks import native as stack_native
+
+        class Probing(FakePlugin):
+            def before_daemon(self, ctx):
+                self.events.append(("before_daemon", ctx.daemon))
+                native = stack_native.probe_runtime("caladan", 2, ctx.work / "probe", ctx.paths["passthru"])
+                proc, _ = ctx.start_daemon(native.daemon, "probe-daemon")
+                ctx.signal(proc, 15)
+                self.events.append(("probe", ctx.wait(proc, 10), native.args))
+
+            def prepare(self, ctx):
+                self.events.append(("prepare", ctx.daemon.pid > 0, Path(ctx.framework_script(plugin.EVALSYNC_MANAGER))
+                                    .is_file(), sorted(ctx.client_counters())))
+
+        fake = Probing(NO_SOCKET)
+        spec = case_spec("caladan", 1, paths=dict(passthru=dict(backendLibs=libs, custom_dpdk=libs),
+                                                  framework=dict(caladanModules="/m")))
+        record = self.run_case(spec, fake, guest)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(fake.events[0], ("before_daemon", None))
+        self.assertEqual(fake.events[1][:2], ("probe", -15))
+        self.assertIn("runtime_kthreads 2\n", Path(fake.events[1][2][1]).read_text())
+        self.assertEqual(fake.events[2], ("prepare", True, True, ["rx_bytes", "rx_packets", "tx_bytes", "tx_packets"]))
+        # the probe's iokerneld for two kthreads, then the case's for one
+        self.assertEqual([line.split()[2] for line in log.read_text().splitlines()], ["0-3", "0-2"])
+        self.assertLess(list(record["steps"]).index("before-daemon"), list(record["steps"]).index("daemon"))
+        with self.assertRaisesRegex(Exception, "no framework script"):
+            case.CaseRunner(spec, guest, fake, self.out).framework_script("missing.py")
+
 
 class RefusalTest(CaseTestBase):
     def test_refusal_is_recorded(self):

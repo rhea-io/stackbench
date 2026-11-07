@@ -150,6 +150,17 @@ class ConfigureTest(unittest.TestCase):
         with self.assertRaises(stacks.StackError):
             self.configure("vpp", 2, vpp_tcp_timers={"syn-rcvd-time": 1})
 
+    def test_probe_runtime(self):
+        # a check's own Caladan runtime of two kthreads, beside the case's configuration
+        probe = native.probe_runtime("caladan", 2, self.tmp / "probe", self.paths)
+        self.assertEqual(probe.daemon.argv[1:], ["ias", "noht", "0-3", "nicpci", "0000:00:03.0"])
+        self.assertEqual(probe.daemon.cpus, stacks.daemon_cpus("caladan", 2))
+        self.assertEqual(probe.args, ["--config", str(self.tmp / "probe/runtime.config")])
+        self.assertIn("runtime_kthreads 2\n", Path(probe.args[1]).read_text())
+        for stack in ("linux", "vpp"):
+            with self.subTest(stack=stack), self.assertRaisesRegex(stacks.StackError, "no probe runtime"):
+                native.probe_runtime(stack, 1, self.tmp / stack, self.paths)
+
     def test_missing_runtime_paths(self):
         self.paths = {}
         for stack in ("tas", "seastar"):

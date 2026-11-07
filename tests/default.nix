@@ -1,9 +1,10 @@
 # Live test framework: the NixOS guest per kernel, Caladan's kernel modules per
 # kernel, the guest agent, the host tools, the plugins (the framework's smoke
 # plugin and tests/benchmarks/<name>) and the self-tests of all of them.
-# `evalsync` and `benchmarks` (the flake's benchmark sets) are what plugins may
-# take beside pkgs.
-{ pkgs, nixosSystem, evalsync, benchmarks }:
+# `evalsync`, `stack-executor` (its stack tests, e.g. Caladan's worker-TLS probe)
+# and `benchmarks` (the flake's benchmark sets) are what plugins may take beside
+# pkgs.
+{ pkgs, nixosSystem, evalsync, stack-executor, benchmarks }:
 let
   inherit (pkgs) lib;
 
@@ -25,9 +26,9 @@ let
   };
 
   # Plugins: their guest roots and client tools as derivations. A plugin's
-  # default.nix takes the inputs it names of { pkgs, evalsync, benchmarks } and
-  # may add `selftest`, which tests.selftest builds.
-  pluginInputs = { inherit pkgs evalsync benchmarks; };
+  # default.nix takes the inputs it names of { pkgs, evalsync, stack-executor,
+  # benchmarks } and may add `selftest`, which tests.selftest builds.
+  pluginInputs = { inherit pkgs evalsync stack-executor benchmarks; };
   importPlugin = path:
     let f = import path; in f (builtins.intersectAttrs (builtins.functionArgs f) pluginInputs);
   smoke = importPlugin ./smoke;
