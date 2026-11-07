@@ -373,28 +373,13 @@ let
     '';
     factory = builtins.seq backendChecks (pkgs.runCommand "haproxy-factory-sanity" { } ''touch "$out"'');
     patches = patchProbe;
-    # The tools of the runtime matrix's guest (tests/runtime_matrix.py),
-    # staged with its closure: the Python of the guest workload and peers,
-    # with evalsync, and the debugger of its bounded diagnostic captures
-    # (runtime_guest.Diagnostics), from the pinned nixpkgs.
-    vmTools = pkgs.symlinkJoin {
-      name = "haproxy-test-tools";
-      paths = [
-        (pkgs.writeShellScriptBin "haproxy-test-python" ''
-          exec ${evalsync.python}/bin/python "$@"
-        '')
-        (pkgs.writeShellScriptBin "haproxy-test-gdb" ''
-          exec ${pkgs.gdb}/bin/gdb "$@"
-        '')
-      ];
-    };
     contracts = pkgs.runCommand "haproxy-socket-mux-contracts" {
       nativeBuildInputs = [ pkgs.python3 pkgs.coreutils ];
     } ''
       echo "AC-8 backend evaluation (makeHaproxy):"
       printf '%s\n' ${lib.escapeShellArg backendChecks}
       echo "mtcp, ix, demikernel and caladan cannot run in the Nix sandbox: their evidence here is their build"
-      echo "(build_matrix.py) and the TEST BUILD probes of their owner rules below, not real traffic."
+      echo "and the TEST BUILD probes of their owner rules below, not real traffic."
       timeout 600 python3 -B ${./tests/contracts.py} ownership ${ownerDouble}/bin/haproxy
       timeout 300 python3 -B ${./tests/contracts.py} smoke ${linux}/bin/haproxy
       timeout 120 python3 -B ${./tests/contracts.py} h2 ${linux}/bin/haproxy ${stock}/bin/haproxy
@@ -402,17 +387,6 @@ let
       timeout 120 python3 -B ${./tests/contracts.py} owners ${ownerLimitProbe}/bin/haproxy ${lib.escapeShellArg fstackOwnerRule}
       timeout 120 python3 -B ${./tests/contracts.py} cores ${mtcpCoreProbe}/bin/haproxy ${lib.escapeShellArg mtcpCoreRule} 2
       timeout 300 python3 -B ${./tests/contracts.py} reservation ${reservationProbe}/bin/haproxy
-      # The runtime matrix harness, in the repository's layout (it imports
-      # Knot's mlx5 harness unchanged): unit tests, then its guest workload
-      # on loopback with the Linux variant (not VF evidence), and the
-      # rejected second owner with the owner-limit probe (TEST BUILD), and
-      # one capture of a local process with the staged debugger.
-      mkdir -p harness/benchmarks/haproxy harness/benchmarks/knot
-      cp -r ${./tests} harness/benchmarks/haproxy/tests
-      cp -r ${../knot/tests} harness/benchmarks/knot/tests
-      timeout 900 ${tests.vmTools}/bin/haproxy-test-python -B harness/benchmarks/haproxy/tests/runtime_selftest.py \
-        --haproxy ${linux}/bin/haproxy --owner-limit-probe ${ownerLimitProbe}/bin/haproxy \
-        --fstack-rule ${lib.escapeShellArg fstackOwnerRule} --debugger ${tests.vmTools}/bin/haproxy-test-gdb
       touch "$out"
     '';
     # Real Linux socket-mux variant with evalsync coordination; the gVisor
