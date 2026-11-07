@@ -63,6 +63,9 @@
         clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux; };
         tensorflow-serving = import ./benchmarks/tensorflow-serving { inherit pkgs libs evalsync socket-mux; };
 
+        # Live test framework (NixOS guest, host tools, self-tests)
+        tests = import ./tests { inherit pkgs; inherit (nixpkgs.lib) nixosSystem; };
+
       in
       {
         # Use legacyPackages for nested structure (nix build .#stacks.ix, etc.)
@@ -164,6 +167,8 @@
           deps = {
             dpdk = libs.dpdk;
           };
+
+          inherit tests;
 
           benchmarks = {
             haproxy = {
