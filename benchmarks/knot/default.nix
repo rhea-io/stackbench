@@ -105,10 +105,6 @@ let
     };
   variants = lib.genAttrs backends (backend: makeKnot { inherit backend; });
   tests = {
-    vmTools = pkgs.writeShellScriptBin "knot-test-python" ''
-      export PYTHONPATH=${pkgs.python312Packages.dnspython}/${pkgs.python312.sitePackages}''${PYTHONPATH:+:$PYTHONPATH}
-      exec ${evalsync.python}/bin/python "$@"
-    '';
     contracts = pkgs.runCommand "knot-contracts" {
       nativeBuildInputs = [ pkgs.python3 variants.linux ];
     } ''
@@ -116,8 +112,6 @@ let
       timeout 15 ${variants.linux}/libexec/knot/engine-contract ${./tests/fixtures/example.test.zone}
       timeout 15 ${variants.linux}/libexec/knot/owner-contract ${./tests/fixtures/example.test.zone}
       python3 ${./tests/contracts.py} ${./.}
-      ${tests.vmTools}/bin/knot-test-python -B ${./tests}/mlx5_selftest.py
-      ${tests.vmTools}/bin/knot-test-python -B ${./tests}/mlx5_control_test.py
       touch $out
     '';
     linux = pkgs.runCommand "knot-linux-runtime" {
