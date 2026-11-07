@@ -203,9 +203,9 @@ class FakeNix:
             return json.dumps(KERNELS if attr == "tests.kernels" else "6_12")
         expression = argv[argv.index("--apply") + 1]
         result = {}
-        for key, passthru in re.findall(r'"([^"]+)" = d \([^)]*\) // \{ passthru = p \([^)]*\) \[ ([^\]]*)\]', expression):
+        for key, passthru in re.findall(r'"([^"]+)" = d \([^)]*\) // \{ passthru = p \{ (.*?)\}; \};', expression):
             result[key] = dict(self.entry(key), passthru={
-                name: self.entry(f"{key}.{name}") for name in re.findall(r'"([^"]+)"', passthru)})
+                name: self.entry(f"{key}.{name}") for name in re.findall(r'"([^"]+)" = \(', passthru)})
         return json.dumps(result)
 
     def build(self, argv):
@@ -462,6 +462,68 @@ class DistributeTest(unittest.TestCase):
             (staging / path).write_text("{}")
             with self.subTest(path=path), self.assertRaisesRegex(Failure, message):
                 matrix.distribute(staging, directory, out)
+
+
+class VariantRootsTest(unittest.TestCase):
+    """A variant's passthru derivations where it keeps them, and the profiling tools of the cases that
+    record a flamegraph."""
+
+    class Profiling(FakeHostPlugin):
+        variants = (Variant("stock", "linux", ("benchmarks", "fake", "stock"), per_owner=False),
+                    Variant("tas", "tas", ("benchmarks", "fake", "tas"),
+                            passthru=(("backendLibs", ("ownerCore", "mux", "backendLibs")),)))
+
+        def flamegraph(self, case):
+            return case.owners in (None, 1)
+
+    def test_passthru_paths_in_the_evaluation(self):
+        host = self.Profiling()
+        cases = planning.make_cases(host, host.variants, [1, 2])
+        requests, _ = planning.root_requests(host, cases, "6_12")
+        self.assertEqual(requests["variant.tas"], (("benchmarks", "fake", "tas"),
+                                                   (("backendLibs", ("ownerCore", "mux", "backendLibs")),
+                                                    ("custom_dpdk", ("custom_dpdk",)))))
+        self.assertEqual(requests["variant.stock"], (("benchmarks", "fake", "stock"), ()))
+        expression = planning.describe_expression({k: v for k, v in requests.items() if k.startswith("variant.")})
+        self.assertIn('"variant.tas" = d (x."fake"."tas") // { passthru = p { '
+                      '"backendLibs" = (x."fake"."tas"."ownerCore"."mux"."backendLibs" or null); '
+                      '"custom_dpdk" = (x."fake"."tas"."custom_dpdk" or null); }; };', expression)
+        self.assertIn('"variant.stock" = d (x."fake"."stock") // { passthru = p {  }; };', expression)
+        with self.assertRaisesRegex(Failure, "invalid attribute name"):
+            planning.describe_expression({"variant.x": (("benchmarks", "x"), (("lib", ("a", 'b"; c')),))})
+
+    def test_profiling_tools_only_for_the_cases_that_record_a_flamegraph(self):
+        host = self.Profiling()
+        self.assertFalse(any(c.flamegraphs for c in planning.make_cases(host, host.variants, [1, 2])))
+        cases = planning.make_cases(host, host.variants, [1, 2], flamegraphs=True)
+        self.assertEqual([(c.name, c.flamegraphs) for c in cases], [("stock", True), ("tas-1", True),
+                                                                     ("tas-2", False)])
+        requests, per_case = planning.root_requests(host, cases, "6_12")
+        self.assertEqual(requests["framework.profileTools"], (("tests", "profileTools"), ()))
+        self.assertEqual({name: "framework.profileTools" in keys for name, keys in per_case.items()},
+                         {"stock": True, "tas-1": True, "tas-2": False})
+        # a plugin that records none never gets them
+        cases = planning.make_cases(FakeHostPlugin(), FakeHostPlugin.variants, [1], flamegraphs=True)
+        self.assertFalse(any(c.flamegraphs for c in cases))
+
+    def test_passthru_entries_are_validated(self):
+        class Broken(self.Profiling):
+            name = "broken"
+            variants = (Variant("tas", "tas", ("benchmarks", "fake", "tas"), passthru=(("backendLibs", "mux"),)),)
+
+        with self.assertRaisesRegex(Failure, "is not \\(name, attribute path\\)"):
+            plugins.validate(Broken(), "broken")
+        self.assertIs(plugins.validate(self.Profiling(), "fake").name, "fake")
+
+    def test_plugin_fields_join_case_json_but_never_replace_the_framework_s(self):
+        vfs = [dict(bdf=f"0000:af:00.{i}", iommu_group=str(i), mac="m", host_driver="vfio-pci") for i in (1, 2)]
+        record = dict(name="c", kind="serve", passed=False, roots=["r"])
+        matrix.merge_guest(record, dict(passed=True, fields=dict(loads=dict(one=1))), vfs)
+        self.assertEqual((record["loads"], record["guest_passed"]), (dict(one=1), True))
+        record = dict(name="c", kind="serve", passed=False, roots=["r"])
+        matrix.merge_guest(record, dict(passed=True, fields=dict(roots=[], loads=1)), vfs)
+        self.assertEqual((record["roots"], record["loads"], record["guest_passed"]), (["r"], 1, False))
+        self.assertIn("the plugin's case.json field 'roots' belongs to the framework", record["problems"])
 
 
 class TimeoutTest(unittest.TestCase):

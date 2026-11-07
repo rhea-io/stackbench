@@ -2,8 +2,8 @@
 # kernel, the guest agent, the host tools, the plugins (the framework's smoke
 # plugin and tests/benchmarks/<name>) and the self-tests of all of them.
 # `evalsync`, `stack-executor` (its stack tests, e.g. Caladan's worker-TLS probe)
-# and `benchmarks` (the flake's benchmark sets) are what plugins may take beside
-# pkgs.
+# `benchmarks` (the flake's benchmark sets) and `profileTools` (the framework's
+# flamegraph tools) are what plugins may take beside pkgs.
 { pkgs, nixosSystem, evalsync, stack-executor, benchmarks }:
 let
   inherit (pkgs) lib;
@@ -25,10 +25,17 @@ let
     kmod = pkgs.kmod;
   };
 
+  # The guest's flamegraph tools beside the guest system's perf (tests/guest/agent/profiling.py),
+  # a root of the cases that record a flamegraph.
+  profileTools = pkgs.runCommand "stackbench-profile-tools" { } ''
+    mkdir -p $out/bin
+    ln -s ${pkgs.inferno}/bin/inferno-collapse-perf ${pkgs.inferno}/bin/inferno-flamegraph $out/bin/
+  '';
+
   # Plugins: their guest roots and client tools as derivations. A plugin's
   # default.nix takes the inputs it names of { pkgs, evalsync, stack-executor,
-  # benchmarks } and may add `selftest`, which tests.selftest builds.
-  pluginInputs = { inherit pkgs evalsync stack-executor benchmarks; };
+  # benchmarks, profileTools } and may add `selftest`, which tests.selftest builds.
+  pluginInputs = { inherit pkgs evalsync stack-executor benchmarks profileTools; };
   importPlugin = path:
     let f = import path; in f (builtins.intersectAttrs (builtins.functionArgs f) pluginInputs);
   smoke = importPlugin ./smoke;
@@ -55,12 +62,12 @@ let
   };
 
   selftest = import ./selftest {
-    inherit pkgs kernelPackages guests;
+    inherit pkgs kernelPackages guests profileTools;
     plugins = { inherit smoke; } // plugins;
   };
 in
 {
-  inherit defaultKernel hostTools selftest smoke;
+  inherit defaultKernel hostTools selftest smoke profileTools;
   benchmarks = plugins;
   kernels = lib.mapAttrs (_: kp: kp.kernel.version) kernelPackages;
   agent = guest.agent;

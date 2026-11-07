@@ -16,7 +16,7 @@ this phase. It
      of the server's processes during it; refusal cases start the server with
      the requested owners and poll readiness until it exits;
   5. cleans up, bounded and verified: processes, namespaces, Caladan's modules,
-     hugepage files and mounts.
+     hugepage files and mounts, kernel settings (sysctls of a flamegraph).
 Results: OUT/guest/case.json (this phase's record) and logs, OUT/case/ (the
 plugin's files for cases/<name>/), OUT/top/ (the plugin's files for --out).
 """
@@ -33,6 +33,7 @@ import traceback
 import plugin as interface
 import process
 from process import Failure, cancellation, defer_cancellation, require, save
+import profiling
 import stacks
 from stacks import native as stack_native
 from stacks import platform as stack_platform
@@ -126,6 +127,7 @@ class System:
         self.namespaces = {}
         self.mounts = []
         self.tracked = {}
+        self.sysctls = {}
         self.caladan = None
 
     def path(self, text):
@@ -137,11 +139,14 @@ class System:
     def status(self, argv, name="command", seconds=30):
         return self.cmd.output(argv, name, seconds, check=False)[0]
 
-    def start(self, argv, name, env=None, cwd=None):
-        return self.cmd.start(argv, name, env=env, cwd=cwd)
+    def start(self, argv, name, env=None, cwd=None, stdout=None):
+        if stdout is None:
+            return self.cmd.start(argv, name, env=env, cwd=cwd)
+        with Path(stdout).open("wb") as destination:
+            return self.cmd.start(argv, name, env=env, cwd=cwd, stdout=destination)
 
-    def run(self, argv, name, seconds, env=None, check=False):
-        proc, log = self.start(argv, name, env=env)
+    def run(self, argv, name, seconds, env=None, check=False, stdout=None):
+        proc, log = self.start(argv, name, env=env, stdout=stdout)
         code = self.cmd.wait(proc, seconds)
         text = Path(log).read_text(errors="replace")
         require(not check or code == 0, f"{name} failed ({code}): {text[-TAIL:]}")
@@ -185,6 +190,21 @@ class System:
             self.mounts.append(path)
         self.tracked[path] = {p.name for p in path.iterdir()}
 
+    def set_sysctl(self, key, value):
+        """Set a kernel setting (e.g. kernel.kptr_restrict), restored by restore_sysctls() or cleanup."""
+        path = self.path("/proc/sys") / key.replace(".", "/")
+        with defer_cancellation():
+            self.sysctls.setdefault(key, path.read_text())
+            path.write_text(f"{value}\n")
+        require(path.read_text().strip() == str(value), f"cannot set {key} to {value}")
+
+    def restore_sysctls(self):
+        for key, before in list(self.sysctls.items()):
+            path = self.path("/proc/sys") / key.replace(".", "/")
+            path.write_text(before)
+            require(path.read_text() == before, f"{key} not restored")
+            del self.sysctls[key]
+
     def load_caladan(self, modules):
         require(self.caladan_class is not None, "no Caladan module support in this phase")
         self.caladan = self.caladan_class(modules, run=lambda argv, timeout=60: self.call(argv, argv[0], timeout),
@@ -221,6 +241,10 @@ class System:
                 errors += [f"caladan: {e}" for e in self.caladan.errors]
             else:
                 errors.append("caladan: modules kept: processes may remain")
+        try:
+            self.restore_sysctls()
+        except Exception as error:
+            errors.append(f"sysctls: {error}")
         for path, before in self.tracked.items():
             try:
                 for entry in path.iterdir():
@@ -259,6 +283,7 @@ class CaseRunner:
         self.budget = interface.Budget(**spec["budget"])
         self.ctx = None
         self.daemon = None
+        self.fields = {}
         self.record = dict(name=self.case["name"], kind=self.kind, stack=self.stack, owners=self.case["owners"],
                            native_owners=self.case["native_owners"], passed=False, problems=[], steps={})
 
@@ -386,10 +411,11 @@ class CaseRunner:
     def start_server(self):
         server = self.plugin.server(self.ctx)
         require(isinstance(server, interface.Server), "the plugin's server() must return a plugin.Server")
-        argv = self.ctx.server_argv(server.argv)
+        require(server.cpus in ("target", "server"), f"the server's CPUs are the role target or server, not {server.cpus!r}")
+        argv = self.ctx.server_argv(server.argv, server.cpus)
         proc, log = self.system.start(argv, "server", env=self.ctx.environment(server.env), cwd=server.cwd)
         self.ctx.server = Running(proc, log)
-        self.record["server"] = dict(argv=argv, pid=proc.pid)
+        self.record["server"] = dict(argv=argv, pid=proc.pid, cpus=self.ctx.cpus[server.cpus])
         return proc
 
     def serve(self):
@@ -466,11 +492,32 @@ class CaseRunner:
         require(path.is_file(), f"no framework script {name}")
         return str(path)
 
-    def start(self, argv, name, env=None, cwd=None):
-        return self.system.start(argv, name, env=env, cwd=cwd)
+    def start(self, argv, name, env=None, cwd=None, stdout=None):
+        return self.system.start(argv, name, env=env, cwd=cwd, stdout=stdout)
 
-    def run(self, argv, name, seconds, env=None, check=False):
-        return self.system.run(argv, name, seconds, env=env, check=check)
+    def run(self, argv, name, seconds, env=None, check=False, stdout=None):
+        return self.system.run(argv, name, seconds, env=env, check=check, stdout=stdout)
+
+    def case_fields(self, fields):
+        reserved = sorted(set(fields) & set(interface.RESERVED_FIELDS))
+        require(not reserved, f"case.json fields {reserved} belong to the framework")
+        json.dumps(fields)
+        self.fields.update(fields)
+        self.record["fields"] = dict(self.fields)
+
+    def profile(self, name, directory, title, seconds, program, **settings):
+        """plugin.Context.profile: the server's processes running `program` and the stack's daemon."""
+        require(self.case.get("flamegraphs"), "this case records no flamegraph")
+        tools = self.spec["paths"].get("framework", {}).get("profileTools")
+        require(tools, "no profileTools root in this case's guest")
+        targets = {pid: "server" for pid in self.system.session_pids(self.ctx.server.proc)
+                   if profiling.executable(self.system.proc, pid) == program}
+        require(targets, f"no {program} process in the server's session")
+        if self.daemon is not None:
+            require(self.daemon.proc.poll() is None, f"the {self.stack} daemon is not running")
+            targets[self.daemon.pid] = "daemon"
+        profiler = profiling.Profiler(self.system, tools, self.ctx.cpus["observer"], self.work / "profiles")
+        return profiler.record(targets, name, directory, title, seconds, **settings)
 
     def wait(self, proc, seconds):
         return self.system.wait(proc, seconds)

@@ -8,7 +8,7 @@ tests/smoke/):
     guest.py     guest side: PLUGIN, an instance of a GuestPlugin subclass,
                  installed by default.nix at <guest root>/GUEST_MODULE (helper
                  modules it imports go next to it); imports `plugin` (this
-                 file) and `stacks`
+                 file), `stacks` and the framework's `profiling`
     default.nix  tests.benchmarks.<name> ({ pkgs }): the guest root, the
                  variants' runtime tools and the plugin's client tools as
                  derivations (and optionally `selftest`, built by tests.selftest)
@@ -31,9 +31,25 @@ GUEST_MODULE = "share/stackbench-plugin/guest.py"
 RESERVED_TOP = ("summary.json", "plan.json", "profile.json", "cases", "logs")
 # Files of cases/<name>/ that belong to the framework.
 RESERVED_CASE = ("case.json", "guest", "host", "vm")
+# Fields of cases/<name>/case.json that belong to the framework; a plugin adds
+# others with Context.case_fields().
+RESERVED_FIELDS = ("name", "benchmark", "variant", "owners", "kind", "passed", "run", "roots", "stack",
+                   "native_owners", "guest", "server_vf", "client_vf", "server_kernel_inet_sockets", "timeouts",
+                   "refused", "served", "exit_status", "diagnostic", "problems", "guest_error", "guest_cleanup",
+                   "guest_passed", "cleanup", "error", "traceback", "fetch_error", "fields")
 # Framework scripts a plugin runs with its own interpreter (Context.framework_script):
 # the evalsync manager of one server launch (tests/guest/agent/evalsync_manager.py).
 EVALSYNC_MANAGER = "evalsync_manager.py"
+# The bounds of one Context.profile() beyond its sampling time: perf record's
+# start and write-out, perf script's DWARF unwinding, each of inferno's two tools.
+PROFILE_RECORD_GRACE_SECONDS = 120
+PROFILE_SCRIPT_SECONDS = 1200
+PROFILE_TOOL_SECONDS = 300
+
+
+def profile_seconds(seconds):
+    """The most one Context.profile() of `seconds` of sampling takes (for a plugin's budget)."""
+    return seconds + PROFILE_RECORD_GRACE_SECONDS + PROFILE_SCRIPT_SECONDS + 2 * PROFILE_TOOL_SECONDS
 
 
 # ---------------------------------------------------------------------------
@@ -45,11 +61,19 @@ class Variant:
     """A server build of the benchmark. `attribute` is its flake attribute path,
     e.g. ("benchmarks", "knot", "linux"); `stack` names its tests/stacks/ entry.
     A variant without owner counts (per_owner False, e.g. TF Serving's stock
-    binary) has one case, named after it, with owners null."""
+    binary) has one case, named after it, with owners null. The stack decides
+    which of the variant's passthru derivations its guest needs
+    (stacks.guest_roots); `passthru` says where the variant keeps those it does
+    not carry under their own name: ((name, attribute path in the variant), ...),
+    e.g. (("backendLibs", ("ownerCore", "mux", "backendLibs")),)."""
     name: str
     stack: str
     attribute: tuple
     per_owner: bool = True
+    passthru: tuple = ()
+
+    def passthru_path(self, name):
+        return dict(self.passthru).get(name, (name,))
 
 
 @dataclass(frozen=True)
@@ -107,6 +131,12 @@ class HostPlugin:
         """Named options of tests/stacks/ (stacks.OPTIONS) this case uses."""
         return {}
 
+    def flamegraph(self, case):
+        """Whether this case records a flamegraph when the matrix asks for them
+        (--flamegraphs): its guest then gets the framework's profiling tools and
+        its Context.profile() runs. None by default."""
+        return False
+
     def check_build(self, case, built, commands):
         """Host-side build-identity checks before any VM boots; raise to refuse.
         built = {"variant": path, "passthru": {name: path}, "roots": {attribute: path}}."""
@@ -123,10 +153,13 @@ class HostPlugin:
 @dataclass
 class Server:
     """The server proper; the framework prefixes the stack's namespace and the
-    target CPUs, and adds the stack's native environment to `env`."""
+    CPUs of the stack's role `cpus` (stacks.roles: "target", the owners, or
+    "server", every CPU the server may use), and adds the stack's native
+    environment to `env`."""
     argv: list
     env: dict = field(default_factory=dict)
     cwd: str = None
+    cpus: str = "target"
 
 
 class GuestPlugin:
@@ -189,7 +222,7 @@ class Context:
         ports     the plugin's listen ports
         server_address, client_address, prefix
         server_interface, client_interface, client_namespace
-        cpus      the stack's CPU roles {target, helper, peer, observer}
+        cpus      the stack's CPU roles {target, helper, peer, observer, server}
         native    the stack's native configuration {env, args, namespace, ...}
         daemon    the stack's running daemon (proc, log) once started, else None;
                   for diagnostics only (e.g. captures of a stuck daemon)
@@ -198,6 +231,7 @@ class Context:
         server    the running server (proc, log) or None
     Commands go through start/run (owned, bounded, logged under cases/<name>/guest/logs);
     whatever is still running when the case ends is killed with its session.
+    With case["flamegraphs"], profile() records a flamegraph of the server.
     """
 
     def __init__(self, runner, **values):
@@ -206,10 +240,10 @@ class Context:
         for key, value in values.items():
             setattr(self, key, value)
 
-    def server_argv(self, argv):
-        """argv in the stack's namespace on the target CPUs."""
+    def server_argv(self, argv, cpus="target"):
+        """argv in the stack's namespace on the CPUs of the role `cpus`."""
         return self._runner.in_namespace(self.native.get("namespace"),
-                                         self._runner.pinned(self.cpus["target"], list(argv)))
+                                         self._runner.pinned(self.cpus[cpus], list(argv)))
 
     def client_argv(self, argv, cpus=None):
         """argv in the client namespace on the peer CPUs (or `cpus` of them)."""
@@ -237,13 +271,28 @@ class Context:
         """The server's environment: the guest's, the stack's native one and `extra`."""
         return {**base_environment(), **self.native.get("env", {}), **(extra or {})}
 
-    def start(self, argv, name, env=None, cwd=None):
-        """An owned process (killed with its session at cleanup); returns (proc, log path)."""
-        return self._runner.start(argv, name, env=env, cwd=cwd)
+    def start(self, argv, name, env=None, cwd=None, stdout=None):
+        """An owned process (killed with its session at cleanup); returns (proc, log path).
+        With `stdout` (a path), its standard output goes there and only its errors to the log."""
+        return self._runner.start(argv, name, env=env, cwd=cwd, stdout=stdout)
 
-    def run(self, argv, name, seconds, env=None, check=False):
-        """A bounded command; returns (exit status, output)."""
-        return self._runner.run(argv, name, seconds, env=env, check=check)
+    def run(self, argv, name, seconds, env=None, check=False, stdout=None):
+        """A bounded command; returns (exit status, output; with `stdout`, only its errors)."""
+        return self._runner.run(argv, name, seconds, env=env, check=check, stdout=stdout)
+
+    def case_fields(self, **fields):
+        """JSON-able fields for cases/<name>/case.json beside the framework's (RESERVED_FIELDS)."""
+        self._runner.case_fields(fields)
+
+    def profile(self, name, directory, title, seconds, program, event="cpu-clock", frequency=499,
+                call_graph="dwarf", mmap="64M"):
+        """A flamegraph (only with case["flamegraphs"]): perf on the server's processes running
+        `program` (an executable name) and on the stack's daemon, from the observer CPU for
+        `seconds`, then perf script, inferno's collapse and flamegraph, written to
+        <directory>/<name>.folded and .svg. Returns its record (profiling.Profiler.record);
+        the plugin analyses the folded stacks (profiling.parse_folded, profiling.count)."""
+        return self._runner.profile(name, directory, title, seconds, program, event=event, frequency=frequency,
+                                    call_graph=call_graph, mmap=mmap)
 
     def wait(self, proc, seconds):
         return self._runner.wait(proc, seconds)

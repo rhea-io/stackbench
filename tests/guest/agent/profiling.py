@@ -1,0 +1,150 @@
+"""Flamegraphs in the guest: perf over running processes from the observer CPU,
+perf script, inferno's collapse and flamegraph, and the analysis of folded stacks.
+
+The case phase runs the pipeline for a plugin (plugin.Context.profile) on the
+server's processes and the stack's daemon; the plugin's verdict analyses the
+folded stacks with parse_folded() and count() against frame patterns, its own
+and its stack's (stacks.frames). perf is the guest system's own (it matches
+the guest kernel); inferno comes from the framework's profileTools root, which
+a case gets when it records a flamegraph (plugin.HostPlugin.flamegraph).
+Moved from benchmarks/tensorflow-serving/tests/runtime_guest.py (flamegraph,
+sample) and tfs_live.py (parse_folded, samples_by_pid) at fd8ed93c.
+
+Standard library only (the agent's Python).
+"""
+import collections
+import os
+from pathlib import Path
+import re
+import time
+
+from plugin import PROFILE_RECORD_GRACE_SECONDS, PROFILE_SCRIPT_SECONDS, PROFILE_TOOL_SECONDS
+from process import require
+
+# Kernel settings for symbolized kernel frames and unprivileged sampling, kept until
+# the record is written and restored by the guest system (System.cleanup at the latest).
+SYSCTLS = {"kernel.perf_event_paranoid": "-1", "kernel.kptr_restrict": "0"}
+SCRIPT_FIELDS = "comm,pid,tid,time,event,ip,sym,dso"
+PERF = "perf"
+COLLAPSE = "bin/inferno-collapse-perf"
+FLAMEGRAPH = "bin/inferno-flamegraph"
+# A stack's user-space part ends at its first kernel entry frame (system call,
+# interrupt or exception, a new kernel thread).
+KERNEL_ENTRY = re.compile(r"^(entry_SYSCALL_64[a-z_]*|asm_[a-z_]+|ret_from_fork[a-z_]*)$")
+# The header line of a sample in perf script's output: 'comm pid/tid time: ...'.
+HEADER = re.compile(r"^\S.*?\s(\d+)/(\d+)\s")
+
+
+def executable(proc, pid):
+    """The executable name of process <pid> (perf truncates its comm to 15 characters)."""
+    try:
+        return Path(os.readlink(Path(proc) / str(pid) / "exe")).name
+    except OSError:
+        return None
+
+
+def samples_by_pid(lines):
+    """Samples per process id in perf script output with the pid field."""
+    counts = collections.Counter()
+    for line in lines:
+        if line[:1] not in ("", " ", "\t", "\n"):
+            match = HEADER.match(line)
+            if match:
+                counts[int(match.group(1))] += 1
+    return counts
+
+
+def parse_folded(text):
+    """Folded stacks ('comm;frame;... count' per line) as [(frames, count)]."""
+    stacks = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        stack, _, count = line.rpartition(" ")
+        require(stack and count.isdigit(), f"folded line {number} is not 'stack count': {line[:200]!r}")
+        stacks.append((stack.split(";"), int(count)))
+    return stacks
+
+
+def user_part(frames):
+    """The frames of a stack (comm first) before its first kernel entry, comm left out."""
+    frames = frames[1:]
+    for index, frame in enumerate(frames):
+        if KERNEL_ENTRY.match(frame):
+            return frames[:index]
+    return frames
+
+
+def count(stacks, frames):
+    """Samples per Frame label (stacks.frames.Frame: label, pattern, kernel) of the parsed
+    folded stacks: a stack counts once for a pattern found in its frames, joined by ';'
+    (all of them for kernel frames, else its user-space part only)."""
+    whole = [(";".join(f[1:]), n) for f, n in stacks]
+    user = [(";".join(user_part(f)), n) for f, n in stacks]
+    found = {}
+    for frame in frames:
+        pattern = re.compile(frame.pattern)
+        found[frame.label] = sum(n for text, n in (whole if frame.kernel else user) if pattern.search(text))
+    return found
+
+
+def analyze(stacks, frames, top=15):
+    """Samples, samples per frame label and the hottest frames of parsed folded stacks."""
+    leaf, inclusive, threads = collections.Counter(), collections.Counter(), collections.Counter()
+    for f, n in stacks:
+        threads[f[0]] += n
+        leaf[f[-1]] += n
+        for name in set(f[1:]):
+            inclusive[name] += n
+    return dict(samples=sum(n for _, n in stacks), stacks=len(stacks), matches=count(stacks, frames),
+                patterns={frame.label: frame.pattern for frame in frames}, threads=dict(threads.most_common(top)),
+                top_leaf=leaf.most_common(top), top_inclusive=inclusive.most_common(top))
+
+
+class Profiler:
+    """The pipeline on the guest system (case.System): `tools` is the profileTools root,
+    `observer` the observer CPUs, `work` a scratch directory for perf's data."""
+
+    def __init__(self, system, tools, observer, work, perf=None):
+        self.system, self.tools, self.observer, self.work = system, Path(tools), list(observer), Path(work)
+        self.perf = perf or PERF
+
+    def record(self, targets, name, directory, title, seconds, event="cpu-clock", frequency=499,
+               call_graph="dwarf", mmap="64M"):
+        """perf record of the processes `targets` ({pid: role}) for `seconds`, then
+        <directory>/<name>.folded and .svg. Returns the record: argv, exit status,
+        seconds, targets {pid: {role, command}}, samples per pid, the sampled
+        commands, sizes and the two paths."""
+        directory, work = Path(directory), self.work / name
+        directory.mkdir(parents=True, exist_ok=True)
+        work.mkdir(parents=True, exist_ok=True)
+        targets = {int(pid): dict(role=role, command=executable(self.system.proc, pid)) for pid, role in targets.items()}
+        require(targets, "nothing to profile")
+        for key, value in SYSCTLS.items():
+            self.system.set_sysctl(key, value)
+        data, script = work / "perf.data", work / "perf.script"
+        argv = self.system.pinned(self.observer, [
+            self.perf, "record", "-e", event, "-F", str(frequency), "--call-graph", call_graph, "-m", mmap,
+            "-p", ",".join(map(str, targets)), "-o", str(data), "--", "sleep", str(seconds)])
+        started = time.monotonic()
+        code, log = self.system.run(argv, "perf-record", seconds + PROFILE_RECORD_GRACE_SECONDS)
+        result = dict(argv=argv, exit_status=code, seconds=round(time.monotonic() - started, 3),
+                      targets={str(pid): t for pid, t in targets.items()},
+                      data_bytes=data.stat().st_size if data.exists() else None)
+        require(code == 0 and data.exists(), f"perf record failed ({code}): {log[-2000:]}")
+        code, log = self.system.run([self.perf, "script", "-i", str(data), "-F", SCRIPT_FIELDS, "--no-inline"],
+                                    "perf-script", PROFILE_SCRIPT_SECONDS, stdout=script)
+        self.system.restore_sysctls()
+        require(code == 0, f"perf script failed ({code}): {log[-2000:]}")
+        with script.open(errors="replace") as lines:
+            by_pid = samples_by_pid(lines)
+        result.update(script_bytes=script.stat().st_size, samples_by_pid={str(p): by_pid.get(p, 0) for p in targets},
+                      commands=[t["command"] for p, t in targets.items() if by_pid.get(p)])
+        folded, svg = directory / f"{name}.folded", directory / f"{name}.svg"
+        for argv, output, label in (([str(self.tools / COLLAPSE), str(script)], folded, "collapse-perf"),
+                                    ([str(self.tools / FLAMEGRAPH), "--title", title, str(folded)], svg, "flamegraph")):
+            code, log = self.system.run(argv, label, PROFILE_TOOL_SECONDS, stdout=output)
+            require(code == 0, f"{label} failed ({code}): {log[-2000:]}")
+        result.update(folded=str(folded), svg=str(svg), folded_bytes=folded.stat().st_size,
+                      svg_bytes=svg.stat().st_size)
+        return result

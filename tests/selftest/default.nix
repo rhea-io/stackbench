@@ -5,7 +5,7 @@
 # perf matches the kernel and that Caladan's modules carry the kernel's vermagic.
 # Every plugin's test_*.py (tests/smoke, tests/benchmarks/<name>) runs here too,
 # and a plugin's own `selftest` derivation is built as a dependency.
-{ pkgs, kernelPackages, guests, plugins }:
+{ pkgs, kernelPackages, guests, plugins, profileTools }:
 let
   inherit (pkgs) lib;
 
@@ -45,6 +45,8 @@ in
 pkgs.runCommand "stackbench-tests-selftest"
 {
   nativeBuildInputs = [ pkgs.python310 pkgs.python3 pkgs.kmod ];
+  # the profiling pipeline's tools, for its test on a canned perf script
+  STACKBENCH_PROFILE_TOOLS = profileTools;
   pluginSelftests = lib.concatStringsSep " " (lib.mapAttrsToList (_: p: toString (p.selftest or "")) plugins);
 } ''
   ${lib.concatStrings (lib.mapAttrsToList kernelCheck kernelPackages)}

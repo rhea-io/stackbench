@@ -38,6 +38,12 @@ def validate(plugin, name):
         require(isinstance(variant.attribute, tuple) and variant.attribute, f"variant {variant.name}: no attribute")
         for part in variant.attribute:
             attribute(part)
+        require(isinstance(variant.passthru, tuple), f"variant {variant.name}: passthru is not a tuple")
+        for entry in variant.passthru:
+            require(isinstance(entry, tuple) and len(entry) == 2 and isinstance(entry[1], tuple) and entry[1],
+                    f"variant {variant.name}: passthru entry {entry!r} is not (name, attribute path)")
+            for part in (entry[0], *entry[1]):
+                attribute(part)
     return plugin
 
 

@@ -126,7 +126,11 @@ def kernel_params(stack):
 def roles(stack, owners):
     """CPU roles in the 17-vCPU guest: target (the server's owners), helper (the
     stack's daemon), peer (clients, in the client namespace), observer (the
-    agent, the case phase, perf)."""
+    agent, the case phase, perf), and server: every CPU but the peer, observer
+    and helper ones, the owners among them, for a server that also runs work
+    of its own beside its owners (plugin.Server cpus="server", e.g. TF
+    Serving's compute pools; benchmarks/tensorflow-serving/tests/tfs_live.py
+    cpu_budget at fd8ed93c)."""
     known(stack)
     if stack == "caladan":
         target, helper = list(range(2, owners + 2)), [0, 1]
@@ -136,7 +140,10 @@ def roles(stack, owners):
         target, helper = list(range(owners)), [4, *range(5, 5 + owners)]
     else:
         target, helper = list(range(owners)), []
-    return dict(target=target, helper=helper, peer=list(range(9, 16)), observer=[16])
+    peer, observer = list(range(9, 16)), [16]
+    server = [cpu for cpu in range(GUEST_CPUS) if cpu not in set(peer + observer + helper)]
+    require(set(target) <= set(server), f"{stack}: owner CPUs {target} outside the server CPUs {server}")
+    return dict(target=target, helper=helper, peer=peer, observer=observer, server=server)
 
 
 OBSERVER = roles("linux", 1)["observer"][0]

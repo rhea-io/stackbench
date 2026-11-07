@@ -4,10 +4,11 @@ Cases are the plugin's variants (all, or --backend's) times the requested
 owner counts; tests/stacks/ decides each case's kind (serve or refuse). A
 case's roots are exactly the derivations its guest gets: the guest system and
 agent of the kernel, the plugin's guest roots, the variant and the passthru
-paths and framework derivations its stack needs. The plan JSON depends only on
+paths and framework derivations its stack needs, and the framework's profiling
+tools if it records a flamegraph. The plan JSON depends only on
 the checkout and the arguments (no host facts, no clock).
 """
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 from .nix import attribute
 from .plugin import Budget, Case
@@ -15,6 +16,8 @@ from .process import require
 import stacks
 
 HOST_TOOLS = ("qemu", "squashfsTools", "utilLinux", "iproute2", "kmod")
+# The guest's flamegraph tools (tests.profileTools), a root of the cases that record one.
+PROFILE_TOOLS = "profileTools"
 GUEST_MEMORY_GIB = 32
 
 # The framework's own seconds per case, beside the plugin's budget.
@@ -62,17 +65,17 @@ def select(plugin, everything, backends):
 
 
 def make_cases(plugin, variants, workers, flamegraphs=False):
+    """The cases; with `flamegraphs`, those the plugin profiles (HostPlugin.flamegraph) record one."""
     cases = []
     for variant in variants:
         if not variant.per_owner:
             cases.append(Case(plugin.name, variant.name, variant, None, "serve",
-                              stacks.native_owners(variant.stack, 1), flamegraphs))
+                              stacks.native_owners(variant.stack, 1)))
             continue
         for owners in workers:
             cases.append(Case(plugin.name, f"{variant.name}-{owners}", variant, owners,
-                              stacks.case_kind(variant.stack, owners), stacks.native_owners(variant.stack, owners),
-                              flamegraphs))
-    return cases
+                              stacks.case_kind(variant.stack, owners), stacks.native_owners(variant.stack, owners)))
+    return [replace(case, flamegraphs=bool(flamegraphs and plugin.flamegraph(case))) for case in cases]
 
 
 @dataclass(frozen=True)
@@ -117,8 +120,8 @@ def matrix_seconds(all_timeouts, requested=None):
 # ---------------------------------------------------------------------------
 
 def root_requests(plugin, cases, kernel):
-    """{key: (flake attribute path, passthru names)} of every derivation the run uses,
-    and per case the keys of its guest roots."""
+    """{key: (flake attribute path, ((passthru name, attribute path in it), ...))} of every
+    derivation the run uses, and per case the keys of its guest roots."""
     requests = {f"host.{tool}": (("tests", "hostTools", tool), ()) for tool in HOST_TOOLS}
     requests["guest.system"] = (("tests", "systems", kernel), ())
     requests["guest.agent"] = (("tests", "agent"), ())
@@ -128,29 +131,39 @@ def root_requests(plugin, cases, kernel):
         for name in stacks.framework_roots(case.stack):
             requests[f"framework.{name}"] = (("tests", name, kernel), ())
             keys.append(f"framework.{name}")
+        if case.flamegraphs:
+            requests[f"framework.{PROFILE_TOOLS}"] = (("tests", PROFILE_TOOLS), ())
+            keys.append(f"framework.{PROFILE_TOOLS}")
         roots = plugin.case_roots(case)
         require(roots[:1] == plugin.guest_roots[:1], f"{case.name}: the plugin's guest module root must come first")
         for name in roots:
             requests[f"plugin.{attribute(name)}"] = (plugin.attribute + (name,), ())
             keys.append(f"plugin.{name}")
-        requests[f"variant.{case.variant.name}"] = (case.variant.attribute, stacks.guest_roots(case.stack))
+        requests[f"variant.{case.variant.name}"] = (case.variant.attribute, tuple(
+            (name, case.variant.passthru_path(name)) for name in stacks.guest_roots(case.stack)))
         keys.append(f"variant.{case.variant.name}")
         per_case[case.name] = keys
     return requests, per_case
 
 
 DESCRIBE = ("let d = v: { drv = v.drvPath; output = v.outputName; path = v.outPath; }; "
-            "p = v: names: builtins.listToAttrs (map (n: { name = n; value = d v.${n}; }) "
-            "(builtins.filter (n: v ? ${n} && v.${n} != null) names)); in x: { ")
+            "p = s: builtins.mapAttrs (_: d) (builtins.listToAttrs (builtins.filter (e: e.value != null) "
+            "(map (n: { name = n; value = s.${n}; }) (builtins.attrNames s)))); in x: { ")
+
+
+def selector(path):
+    return "".join(f'."{attribute(part)}"' for part in path)
 
 
 def describe_expression(requests):
-    """--apply expression over one top-level flake attribute: {key: {drv, output, path, passthru}}."""
+    """--apply expression over one top-level flake attribute: {key: {drv, output, path, passthru}};
+    a passthru derivation the variant lacks (or that is null) is left out."""
     items = []
     for key, (path, passthru) in sorted(requests.items()):
-        value = "(x" + "".join(f'."{attribute(part)}"' for part in path[1:]) + ")"
-        names = " ".join(f'"{attribute(name)}"' for name in passthru)
-        items.append(f'"{key}" = d {value} // {{ passthru = p {value} [ {names} ]; }};')
+        value = "(x" + selector(path[1:]) + ")"
+        entries = " ".join(f'"{attribute(name)}" = (x{selector(path[1:] + tuple(inner))} or null);'
+                           for name, inner in passthru)
+        items.append(f'"{key}" = d {value} // {{ passthru = p {{ {entries} }}; }};')
     return DESCRIBE + " ".join(items) + " }"
 
 

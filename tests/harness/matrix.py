@@ -12,7 +12,7 @@ remaining cases are recorded as not run. summary.json comes last.
 --out:
     plan.json, profile.json, summary.json
     logs/prepare/, logs/host/          numbered command logs of both phases
-    cases/<name>/case.json             the case's record (artifact contract)
+    cases/<name>/case.json             the case's record (artifact contract) and the plugin's fields
     cases/<name>/host/                 lease and QEMU command logs, lease.json, guest-phase.json
     cases/<name>/vm/                   qemu.json (argv), serial.log
     cases/<name>/guest/                the guest phase's record (case.json) and command logs
@@ -34,7 +34,7 @@ from .boot import new_run, prepare_out
 from .image import image_argv
 from .lease import Lease
 from .nix import Nix, select_kernel
-from .plugin import GUEST_MODULE, RESERVED_CASE, RESERVED_TOP
+from .plugin import GUEST_MODULE, RESERVED_CASE, RESERVED_FIELDS, RESERVED_TOP
 from .privilege import hand_back, reexec_argv, wait_host, write_manifest
 from .process import Cancelled, CleanupFailure, Commands, Failure, defer_cancellation, require, save
 from .vm import Vm, VmSpec, spec_from_system
@@ -270,6 +270,12 @@ def merge_guest(record, guest, vfs):
         for key in ("refused", "served", "exit_status", "diagnostic"):
             record[key] = guest.get(key)
     record["problems"] = guest.get("problems", [])
+    for key, value in (guest.get("fields") or {}).items():
+        if key in RESERVED_FIELDS or key in record:
+            record["problems"].append(f"the plugin's case.json field {key!r} belongs to the framework")
+            guest["passed"] = False
+        else:
+            record[key] = value
     if guest.get("error"):
         record["guest_error"] = guest["error"]
     record["guest_cleanup"] = guest.get("cleanup")

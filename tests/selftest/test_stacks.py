@@ -46,12 +46,14 @@ class OwnerRuleTest(unittest.TestCase):
 class RolesTest(unittest.TestCase):
     # benchmarks/knot/tests/mlx5_backends.roles at fd8ed93c
     def test_roles(self):
-        self.assertEqual(stacks.roles("linux", 2), dict(target=[0, 1], helper=[], peer=list(range(9, 16)), observer=[16]))
+        self.assertEqual(stacks.roles("linux", 2), dict(target=[0, 1], helper=[], peer=list(range(9, 16)), observer=[16],
+                                                        server=list(range(9))))
         self.assertEqual(stacks.roles("caladan", 2)["target"], [2, 3])
         self.assertEqual(stacks.roles("caladan", 2)["helper"], [0, 1])
         self.assertEqual(stacks.roles("tas", 2), dict(target=[1, 2], helper=[0, 5, 6], peer=list(range(9, 16)),
-                                                      observer=[16]))
-        self.assertEqual(stacks.roles("vpp", 1), dict(target=[0], helper=[4, 5], peer=list(range(9, 16)), observer=[16]))
+                                                      observer=[16], server=[1, 2, 3, 4, 7, 8]))
+        self.assertEqual(stacks.roles("vpp", 1), dict(target=[0], helper=[4, 5], peer=list(range(9, 16)), observer=[16],
+                                                      server=[0, 1, 2, 3, 6, 7, 8]))
         self.assertEqual(stacks.daemon_cpus("caladan", 2), [0, 1, 2, 3])
         self.assertEqual(stacks.daemon_cpus("tas", 1), [0, 5])
         self.assertEqual(stacks.OBSERVER, 16)
@@ -63,6 +65,13 @@ class RolesTest(unittest.TestCase):
                 cpus = [c for key in ("target", "peer", "observer") for c in role[key]]
                 self.assertTrue(all(0 <= c < stacks.GUEST_CPUS for c in cpus + role["helper"]), stack)
                 self.assertEqual(len(cpus), len(set(cpus)), stack)
+                # the server role: every CPU but the peer, observer and helper ones, the owners among them
+                # (benchmarks/tensorflow-serving/tests/tfs_live.py cpu_budget at fd8ed93c)
+                reserved = set(role["peer"] + role["observer"] + role["helper"])
+                self.assertEqual(role["server"], [c for c in range(stacks.GUEST_CPUS) if c not in reserved], stack)
+                self.assertLessEqual(set(role["target"]), set(role["server"]), stack)
+        self.assertEqual(stacks.roles("caladan", 1)["server"], list(range(2, 9)))
+        self.assertEqual(stacks.roles("tas", 1)["server"], [1, 2, 3, 4, 6, 7, 8])
 
 
 class RootsAndKernelTest(unittest.TestCase):

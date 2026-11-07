@@ -332,6 +332,44 @@ class DaemonTest(CaseTestBase):
             case.CaseRunner(spec, guest, fake, self.out).framework_script("missing.py")
 
 
+class PluginRequestsTest(CaseTestBase):
+    """What a plugin may ask of the case phase: its server on the stack's server CPU role, fields
+    for case.json, a profile only when the case records a flamegraph."""
+
+    def test_the_server_on_the_server_role_and_fields_for_case_json(self):
+        class Asking(FakePlugin):
+            def server(self, ctx):
+                return plugin.Server(super().server(ctx).argv, cpus="server")
+
+            def client(self, ctx):
+                ctx.case_fields(loads=dict(one=dict(requests=3)))
+                with self_test.assertRaisesRegex(Exception, "belong to the framework"):
+                    ctx.case_fields(passed=True)
+                with self_test.assertRaisesRegex(Exception, "records no flamegraph"):
+                    ctx.profile("v", ctx.top, "t", 1, "python3")
+                return super().client(ctx)
+
+        self_test = self
+        record = self.run_case(case_spec("linux", 1), Asking())
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(record["server"]["cpus"], stacks.roles("linux", 1)["server"])
+        self.assertEqual(record["fields"], dict(loads=dict(one=dict(requests=3))))
+
+    def test_the_target_role_by_default_and_no_other_role(self):
+        record = self.run_case(case_spec("linux", 2), FakePlugin())
+        self.assertEqual(record["server"]["cpus"], [0, 1])
+        self.assertNotIn("fields", record)
+
+        class Helper(FakePlugin):
+            def server(self, ctx):
+                return plugin.Server(super().server(ctx).argv, cpus="helper")
+
+        shutil.rmtree(self.out)
+        record = self.run_case(case_spec("linux", 1), Helper())
+        self.assertFalse(record["passed"])
+        self.assertIn("role target or server", record["error"])
+
+
 class RefusalTest(CaseTestBase):
     def test_refusal_is_recorded(self):
         fake = FakePlugin(exit_code=1)

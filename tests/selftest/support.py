@@ -195,8 +195,25 @@ class FakeGuest(guest_case.System):
         return [argv for argv in self.calls if word in argv]
 
 
-__all__ = ["AGENT", "Failure", "FakeCommands", "FakeGuest", "FakeProc", "TESTS", "case_spec", "guest_root", "spec",
-           "store"]
+def perf_script(samples):
+    """A canned 'perf script -F comm,pid,tid,time,event,ip,sym,dso' of `samples`:
+    [(comm, pid, frames (leaf first), count)]; kernel frames (entry_, asm_, __x64_sys_,
+    tcp_, do_, ep_) get the kernel's DSO."""
+    lines, index = [], 0
+    for comm, pid, frames, count in samples:
+        for _ in range(count):
+            index += 1
+            lines.append(f"{comm} {pid}/{pid + index % 4} 1000.{index:06d}: cpu-clock: ")
+            for depth, frame in enumerate(frames):
+                kernel = frame.startswith(("entry_", "asm_", "__x64_sys_", "tcp_", "do_", "ep_"))
+                dso = "[kernel.kallsyms]" if kernel else "/nix/store/x/bin/server"
+                lines.append(f"\t    {0xffff0000 + depth:x} {frame} ({dso})")
+            lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+__all__ = ["AGENT", "Failure", "FakeCommands", "FakeGuest", "FakeProc", "TESTS", "case_spec", "guest_root",
+           "perf_script", "spec", "store"]
 
 
 # ---------------------------------------------------------------------------
