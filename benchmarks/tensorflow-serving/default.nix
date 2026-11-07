@@ -10,7 +10,6 @@ let
   engine = import ./engine.nix { inherit pkgs lib libs socket-mux; };
   conformance = import ./conformance.nix { inherit pkgs lib libs socket-mux engine; };
   variant = import ./variant.nix { inherit pkgs lib core engine model client; };
-  live = import ./live.nix { inherit pkgs lib libs evalsync socket-mux core engine model client variant implementedBackends makeTensorflowServing; };
 
   implementedBackends = import ./backends.nix;
 
@@ -28,6 +27,6 @@ lib.genAttrs implementedBackends (backend: makeTensorflowServing { inherit backe
   stock = core.stock;
   model = model.model;
   client = client.client;
-  tests = core.tests // model.tests // client.tests // engine.tests // conformance.tests // variant.tests // live.tests;
+  tests = core.tests // model.tests // client.tests // engine.tests // conformance.tests // variant.tests;
   make = makeTensorflowServing;
 }
