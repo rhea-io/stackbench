@@ -74,19 +74,20 @@ class VmSpec:
         return cls(**value | dict(cmdline=tuple(value["cmdline"]), vfio=tuple(value["vfio"])))
 
 
-def kernel_cmdline(toplevel, kernel_params, agent, nonce):
-    """The system's own parameters plus init and the agent the guest is to start."""
-    return (f"init={store_path(toplevel, 'system')}/init", *kernel_params.split(),
+def kernel_cmdline(toplevel, kernel_params, agent, nonce, extra=()):
+    """The system's own parameters, the case's `extra` ones, init and the agent the guest is to start."""
+    return (f"init={store_path(toplevel, 'system')}/init", *kernel_params.split(), *extra,
             f"stackbench.agent={store_path(agent, 'agent')}/bin/stackbench-agent", f"stackbench.nonce={nonce}")
 
 
-def spec_from_system(qemu, toplevel, agent, store_image, **shape):
+def spec_from_system(qemu, toplevel, agent, store_image, parameters=(), **shape):
     """A VmSpec booting `toplevel` (a built NixOS system) directly, with a fresh uuid and nonce."""
     system = Path(toplevel)
     nonce = os.urandom(16).hex()
     return VmSpec(qemu=f"{store_path(qemu, 'qemu')}/bin/qemu-system-x86_64",
                   kernel=os.path.realpath(system / "kernel"), initrd=os.path.realpath(system / "initrd"),
-                  cmdline=kernel_cmdline(toplevel, (system / "kernel-params").read_text(), agent, nonce),
+                  cmdline=kernel_cmdline(toplevel, (system / "kernel-params").read_text(), agent, nonce,
+                                         tuple(parameters)),
                   store_image=str(store_image), uuid=str(uuidlib.uuid4()), nonce=nonce, **shape)
 
 
@@ -228,6 +229,10 @@ class AgentClient:
         finally:
             archive.unlink()
         return size
+
+    def put(self, path, text, mode=0o600, timeout=30):
+        """Write the new guest file `path` with `text`."""
+        return self.request("put", timeout, path=str(path), data=text, mode=mode)
 
     def poweroff(self, timeout=30):
         return self.request("poweroff", timeout)

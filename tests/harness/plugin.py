@@ -1,0 +1,236 @@
+"""The one plugin interface: what a benchmark supplies to the framework.
+
+A plugin lives in tests/benchmarks/<name>/ (the framework's own smoke plugin in
+tests/smoke/):
+    host.py      host side: PLUGIN, an instance of a HostPlugin subclass; it
+                 imports harness.plugin, stacks and the standard library only
+    guest.py     guest side: PLUGIN, an instance of a GuestPlugin subclass,
+                 installed by default.nix at <guest root>/GUEST_MODULE (helper
+                 modules it imports go next to it); imports `plugin` (this
+                 file) and `stacks`
+    default.nix  tests.benchmarks.<name> ({ pkgs }): the guest root, the
+                 variants' runtime tools and the plugin's client tools as
+                 derivations (and optionally `selftest`, built by tests.selftest)
+    test_*.py    the plugin's self-tests, run by .#tests.selftest from the
+                 plugin's directory with tests/ on PYTHONPATH
+The framework owns hardware, VMs, guest images, stacks (tests/stacks/) and
+owner rules; a plugin supplies only its variants, server command and
+configuration, readiness probe, client phase and verdict.
+
+Standard library only and no package imports: the agent derivation installs
+this file in the guest as the top-level module `plugin`.
+"""
+from dataclasses import dataclass, field
+import os
+from signal import SIGTERM
+
+# Where a plugin's guest root installs its guest-side module.
+GUEST_MODULE = "share/stackbench-plugin/guest.py"
+# Top-level names of --out that belong to the framework; plugins write elsewhere.
+RESERVED_TOP = ("summary.json", "plan.json", "profile.json", "cases", "logs")
+# Files of cases/<name>/ that belong to the framework.
+RESERVED_CASE = ("case.json", "guest", "host", "vm")
+
+
+# ---------------------------------------------------------------------------
+# Host side
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Variant:
+    """A server build of the benchmark. `attribute` is its flake attribute path,
+    e.g. ("benchmarks", "knot", "linux"); `stack` names its tests/stacks/ entry.
+    A variant without owner counts (per_owner False, e.g. TF Serving's stock
+    binary) has one case, named after it, with owners null."""
+    name: str
+    stack: str
+    attribute: tuple
+    per_owner: bool = True
+
+
+@dataclass(frozen=True)
+class Budget:
+    """Guest seconds of one case's plugin steps; the framework adds its own
+    (lease, boot, platform, daemon, cleanup, fetch) and derives every timeout."""
+    ready: int
+    client: int
+    stop: int
+    refuse: int
+    prepare: int = 0
+    verdict: int = 30
+
+    def seconds(self, kind):
+        steps = (self.prepare, self.refuse, self.verdict) if kind == "refuse" else \
+            (self.prepare, self.ready, self.client, self.stop, self.verdict)
+        return sum(steps)
+
+
+@dataclass(frozen=True)
+class Case:
+    benchmark: str
+    name: str
+    variant: Variant
+    owners: int
+    kind: str
+    native_owners: int
+    flamegraphs: bool = False
+
+    @property
+    def stack(self):
+        return self.variant.stack
+
+
+class HostPlugin:
+    """Host side of a plugin. `attribute` is the flake attribute path of the
+    plugin's own derivations (("tests", "benchmarks", name)); `guest_roots`
+    names those delivered to every case's guest, the first of them holding
+    GUEST_MODULE. `ports` are the server's listen ports (the first one goes
+    into native configurations that name a port)."""
+    name = None
+    attribute = ()
+    guest_roots = ("guest",)
+    variants = ()
+    ports = ()
+
+    def case_roots(self, case):
+        """Attributes under `attribute` delivered to this case's guest."""
+        return self.guest_roots
+
+    def budget(self, case):
+        raise NotImplementedError
+
+    def stack_options(self, case):
+        """Named options of tests/stacks/ (stacks.OPTIONS) this case uses."""
+        return {}
+
+    def check_build(self, case, built, commands):
+        """Host-side build-identity checks before any VM boots; raise to refuse.
+        built = {"variant": path, "passthru": {name: path}, "roots": {attribute: path}}."""
+
+    def guest_config(self, case, built):
+        """JSON-able configuration handed to the guest side as ctx.config."""
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# Guest side
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Server:
+    """The server proper; the framework prefixes the stack's namespace and the
+    target CPUs, and adds the stack's native environment to `env`."""
+    argv: list
+    env: dict = field(default_factory=dict)
+    cwd: str = None
+
+
+class GuestPlugin:
+    """Guest side of a plugin. Each hook gets the case's Context. A serving case:
+    prepare, server, ready (polled until true), client (counters and kernel
+    sockets sampled around it), stop, verdict. A refusal case: prepare, server
+    started with the requested owners, ready polled until the server exits
+    (served = any true), refusal. cleanup always runs."""
+
+    def prepare(self, ctx):
+        """Optional setup before the server, e.g. an upstream in the client namespace."""
+
+    def server(self, ctx):
+        raise NotImplementedError
+
+    def ready(self, ctx):
+        """One bounded readiness probe from the client namespace."""
+        raise NotImplementedError
+
+    def client(self, ctx):
+        """The client phase (ctx.client_argv); returns what verdict() judges."""
+        raise NotImplementedError
+
+    def stop(self, ctx):
+        """Lifecycle after the client phase; by default SIGTERM and a clean exit."""
+        code = ctx.stop_server(SIGTERM)
+        return [] if code == 0 else [f"server exited with status {code} on SIGTERM"]
+
+    def verdict(self, ctx, result):
+        """Problems (strings; none: passed). Files go under ctx.out (cases/<name>/)
+        or ctx.top (the top of --out, except RESERVED_TOP)."""
+        return []
+
+    def refusal(self, ctx, record):
+        """Extra checks of a refusal case (record: refused, served, exit_status, diagnostic)."""
+        return []
+
+    def cleanup(self, ctx):
+        pass
+
+
+def base_environment(environ=None):
+    """The guest's environment without any stack's native settings."""
+    return {k: v for k, v in (os.environ if environ is None else environ).items()
+            if not k.startswith(("EVALSYNC_", "LD_", "GVISOR_", "VCL_")) and k not in ("LIBOS", "CONFIG_PATH")}
+
+
+class Context:
+    """What a guest plugin sees of its case. Attributes:
+        case      {benchmark, name, variant, stack, owners, native_owners, kind, flamegraphs}
+        config    the host plugin's guest_config()
+        paths     {"variant": path, "roots": {attribute: path}, "passthru": {name: path}}
+        ports     the plugin's listen ports
+        server_address, client_address, prefix
+        server_interface, client_interface, client_namespace
+        cpus      the stack's CPU roles {target, helper, peer, observer}
+        native    the stack's native configuration {env, args, namespace, ...}
+        budget    the case's plugin.Budget
+        out       cases/<name>/ of --out; top: the top of --out; work: scratch
+        server    the running server (proc, log) or None
+    Commands go through start/run (owned, bounded, logged under cases/<name>/guest/logs);
+    whatever is still running when the case ends is killed with its session.
+    """
+
+    def __init__(self, runner, **values):
+        self._runner = runner
+        self.server = None
+        for key, value in values.items():
+            setattr(self, key, value)
+
+    def server_argv(self, argv):
+        """argv in the stack's namespace on the target CPUs."""
+        return self._runner.in_namespace(self.native.get("namespace"),
+                                         self._runner.pinned(self.cpus["target"], list(argv)))
+
+    def client_argv(self, argv, cpus=None):
+        """argv in the client namespace on the peer CPUs (or `cpus` of them)."""
+        return self._runner.in_namespace(self.client_namespace, self._runner.pinned(cpus or self.cpus["peer"], list(argv)))
+
+    def environment(self, extra=None):
+        """The server's environment: the guest's, the stack's native one and `extra`."""
+        return {**base_environment(), **self.native.get("env", {}), **(extra or {})}
+
+    def start(self, argv, name, env=None, cwd=None):
+        """An owned process (killed with its session at cleanup); returns (proc, log path)."""
+        return self._runner.start(argv, name, env=env, cwd=cwd)
+
+    def run(self, argv, name, seconds, env=None, check=False):
+        """A bounded command; returns (exit status, output)."""
+        return self._runner.run(argv, name, seconds, env=env, check=check)
+
+    def wait(self, proc, seconds):
+        return self._runner.wait(proc, seconds)
+
+    def signal(self, proc, sig):
+        self._runner.signal(proc, sig)
+
+    def stop_server(self, sig=SIGTERM, seconds=None):
+        """Signal the server and wait for its exit (at most `seconds`, default the stop budget)."""
+        return self._runner.stop_server(sig, seconds)
+
+    def restart_server(self, sig=SIGTERM, seconds=None):
+        """Stop the server (as stop_server) and start it again from the plugin's server(); returns the exit status."""
+        return self._runner.restart_server(sig, seconds)
+
+    def server_output(self):
+        """The tail of the running server's output."""
+        return self._runner.server_output()
+
+    def remaining(self):
+        return self._runner.remaining()

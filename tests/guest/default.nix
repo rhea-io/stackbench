@@ -36,16 +36,25 @@ let
   };
 
   # bin/stackbench-agent serves the host over virtio-serial; bin/stackbench-guest
-  # holds the guest-side phases. protocol.py is shared with the host harness.
+  # holds the guest-side phases. The frames (protocol.py), owned commands
+  # (process.py), the plugin interface (plugin.py) and the stacks (stacks/)
+  # are shared with the host harness.
   agent = pkgs.runCommand "stackbench-agent"
     {
       src = lib.fileset.toSource {
         root = ./..;
-        fileset = lib.fileset.unions [ ./agent ../harness/protocol.py ];
+        fileset = lib.fileset.unions [
+          ./agent
+          ../harness/protocol.py
+          ../harness/process.py
+          ../harness/plugin.py
+          (lib.fileset.fileFilter (file: file.hasExt "py") ../stacks)
+        ];
       };
     } ''
     lib=$out/lib/stackbench-agent
-    install -Dm444 -t $lib $src/guest/agent/*.py $src/harness/protocol.py
+    install -Dm444 -t $lib $src/guest/agent/*.py $src/harness/{protocol,process,plugin}.py
+    install -Dm444 -t $lib/stacks $src/stacks/*.py
     mkdir -p $out/bin
     for tool in agent guest; do
       printf '#!%s\nexec %s -B -E -s %s "$@"\n' ${pkgs.runtimeShell} ${pkgs.python3}/bin/python3 \

@@ -3,13 +3,23 @@
 # guest agent on the guest's python3, so both run the whole suite. Per kernel it
 # also checks that the guest's module tree has the mlx5 VF and RDMA drivers, that
 # perf matches the kernel and that Caladan's modules carry the kernel's vermagic.
-{ pkgs, kernelPackages, guests }:
+# Every plugin's test_*.py (tests/smoke, tests/benchmarks/<name>) runs here too,
+# and a plugin's own `selftest` derivation is built as a dependency.
+{ pkgs, kernelPackages, guests, plugins }:
 let
   inherit (pkgs) lib;
 
   src = lib.fileset.toSource {
     root = ./..;
-    fileset = lib.fileset.unions [ ../run.py ../harness ../guest/agent ./. ];
+    fileset = lib.fileset.unions [
+      ../run.py
+      ../harness
+      ../guest/agent
+      ../stacks
+      ../smoke
+      (lib.fileset.maybeMissing ../benchmarks)
+      ./.
+    ];
   };
 
   kernelCheck = name: kp:
@@ -35,14 +45,21 @@ in
 pkgs.runCommand "stackbench-tests-selftest"
 {
   nativeBuildInputs = [ pkgs.python310 pkgs.python3 pkgs.kmod ];
+  pluginSelftests = lib.concatStringsSep " " (lib.mapAttrsToList (_: p: toString (p.selftest or "")) plugins);
 } ''
   ${lib.concatStrings (lib.mapAttrsToList kernelCheck kernelPackages)}
   cp -r ${src} work
   chmod -R u+w work
   cd work
-  for python in python3.10 python3; do
+  # By store path: both packages put a python3 on PATH.
+  for python in ${pkgs.python310}/bin/python3.10 ${pkgs.python3}/bin/python3; do
     echo "selftest: $($python --version)"
     $python -B -m unittest discover -s selftest -t . -v
+    for plugin in smoke benchmarks/*/; do
+      ls "$plugin"/test_*.py > /dev/null 2>&1 || continue
+      echo "selftest: plugin $plugin"
+      PYTHONPATH=$PWD $python -B -m unittest discover -s "$plugin" -t "$plugin" -v
+    done
   done
   touch $out
 ''

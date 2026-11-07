@@ -6,6 +6,7 @@ Requests are JSON objects {"id", "op", ...}; every request gets one reply
             the kernel command line, which the host checks against its own
   run       run argv with a timeout; returns returncode, timed_out, stdout, stderr
   fetch     tar of a guest path; the reply is followed by the archive as data frames
+  put       write a new guest file (text, at most a message) with the given mode
   poweroff  reply, then power the guest off
 Later phases add operations to OPERATIONS; the transport stays the same.
 """
@@ -65,7 +66,7 @@ def find_port(name, sysfs=Path("/sys/class/virtio-ports")):
 class Agent:
     def __init__(self, nonce, root=Path("/"), poweroff=("systemctl", "poweroff", "--no-block")):
         self.nonce, self.root, self.poweroff_argv = nonce, root, list(poweroff)
-        self.operations = dict(hello=self.hello, run=self.run, fetch=self.fetch, poweroff=self.poweroff)
+        self.operations = dict(hello=self.hello, run=self.run, fetch=self.fetch, put=self.put, poweroff=self.poweroff)
 
     def serve(self, channel):
         """Serve until poweroff (returns True) or until the host goes away (raises ProtocolError)."""
@@ -135,6 +136,16 @@ class Agent:
         self.reply(channel, ident, dict(size=size))
         return archive
 
+    def put(self, channel, ident, request):
+        path, data = Path(request.get("path", "")), request.get("data")
+        if not path.is_absolute() or ".." in path.parts or not isinstance(data, str):
+            raise ValueError("put needs an absolute path and text data")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, int(request.get("mode", 0o600)) & 0o777)
+        with os.fdopen(descriptor, "w") as sink:
+            sink.write(data)
+        self.reply(channel, ident, dict(size=len(data.encode())))
+
     def poweroff(self, channel, ident, request):
         self.reply(channel, ident, dict(poweroff=True))
         subprocess.run(self.poweroff_argv, stdin=subprocess.DEVNULL, timeout=30, check=False)
@@ -147,7 +158,11 @@ def write_all(fd, data):
 
 
 def main():
-    nonce = parameters(read("/proc/cmdline") or "").get("stackbench.nonce")
+    params = parameters(read("/proc/cmdline") or "")
+    nonce = params.get("stackbench.nonce")
+    # The agent and every phase it runs stay on the observer CPU the host names.
+    if params.get("stackbench.observer", "").isdecimal():
+        os.sched_setaffinity(0, {int(params["stackbench.observer"])})
     agent = Agent(nonce)
     while True:
         port = find_port(PORT)

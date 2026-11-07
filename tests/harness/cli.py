@@ -4,13 +4,13 @@ import os
 from pathlib import Path
 import sys
 
-from . import boot
+from . import boot, matrix
 from .privilege import invoking_user, load_manifest
 from .process import Cancelled, Failure, cancellation, require
 
 ROOT = Path(__file__).resolve().parents[2]
 # Manifest kinds the privileged phase executes, and nothing else.
-EXECUTORS = {"boot": boot.execute}
+EXECUTORS = {"boot": boot.execute, matrix.KIND: matrix.execute}
 
 
 def positive(text):
@@ -23,6 +23,29 @@ def positive(text):
 def parser(root=ROOT):
     parser = argparse.ArgumentParser(prog="tests/run.py", description="Stackbench live test framework.")
     parser.add_argument("--execute-manifest", type=Path, help=argparse.SUPPRESS)
+    group = parser.add_argument_group("matrix", "run.py --benchmark B (--all | --backend V ...) --workers 1,2 ...")
+    group.add_argument("--benchmark", metavar="B", help="plugin: tests/benchmarks/<name>/ or the framework's smoke")
+    selection = group.add_mutually_exclusive_group()
+    selection.add_argument("--all", action="store_true", help="every variant of the benchmark")
+    selection.add_argument("--backend", action="append", metavar="VARIANT", help="a variant (repeatable, or a,b)")
+    group.add_argument("--workers", default="1,2", metavar="N,N", help="owner counts (default 1,2)")
+    group.add_argument("--kernel", dest="matrix_kernel", metavar="K", help="entry of tests.kernels (default: tests.defaultKernel)")
+    group.add_argument("--flamegraphs", action="store_true", help="ask the plugin for flamegraphs")
+    group.add_argument("--plan", action="store_true", help="print the plan and the time plan, run nothing")
+    group.add_argument("--json", action="store_true", help="with --plan: the plan as JSON")
+    group.add_argument("--pf", metavar="PF", help="the SR-IOV PF (interface name or PCI address) whose VFs the cases lease")
+    group.add_argument("--state", dest="matrix_state", metavar="DIR", type=Path, default=root / ".cache/stackbench-tests",
+                       help="state directory: run manifests, store images, hugetlbfs mounts")
+    group.add_argument("--out", dest="matrix_out", metavar="DIR", type=Path, help="results directory (new or empty)")
+    group.add_argument("--timeout", dest="matrix_timeout", metavar="S", type=positive,
+                       help="the whole privileged phase (default: derived from the cases' budgets)")
+    group.add_argument("--boot-timeout", dest="matrix_boot_timeout", metavar="S", type=positive, default=300,
+                       help="per case, until the guest agent answers")
+    group.add_argument("--build-timeout", dest="matrix_build_timeout", metavar="S", type=positive, default=7200,
+                       help="each Nix evaluation or build")
+    group.add_argument("--image-timeout", dest="matrix_image_timeout", metavar="S", type=positive, default=1800,
+                       help="each store image")
+    group.add_argument("--build-cores", dest="matrix_build_cores", metavar="N", type=positive, default=min(16, os.cpu_count() or 1))
     commands = parser.add_subparsers(dest="command")
     boot_parser = commands.add_parser("boot", help="boot the guest, load and unload Caladan's modules, report")
     boot_parser.add_argument("--kernel", help="entry of tests.kernels (default: tests.defaultKernel)")
@@ -36,6 +59,15 @@ def parser(root=ROOT):
     boot_parser.add_argument("--image-timeout", type=positive, default=1800, help="building the store image")
     boot_parser.add_argument("--build-cores", type=positive, default=min(16, os.cpu_count() or 1))
     return parser
+
+
+def matrix_args(args):
+    """The matrix's arguments under their own names (the boot subcommand shares some)."""
+    return argparse.Namespace(benchmark=args.benchmark, all=args.all, backend=args.backend, workers=args.workers,
+                              kernel=args.matrix_kernel, flamegraphs=args.flamegraphs, plan=args.plan, json=args.json,
+                              pf=args.pf, state=args.matrix_state, out=args.matrix_out, timeout=args.matrix_timeout,
+                              boot_timeout=args.matrix_boot_timeout, build_timeout=args.matrix_build_timeout,
+                              image_timeout=args.matrix_image_timeout, build_cores=args.matrix_build_cores)
 
 
 def execute_manifest(path):
@@ -54,6 +86,9 @@ def main(argv=None, root=ROOT):
         if args.command == "boot":
             with cancellation():
                 return boot.prepare(args, root)
+        if args.benchmark:
+            with cancellation():
+                return matrix.prepare(matrix_args(args), root)
         parser(root).print_usage(sys.stderr)
         return 2
     except (Failure, OSError, ValueError) as error:

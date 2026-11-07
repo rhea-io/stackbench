@@ -1,0 +1,212 @@
+"""tests/stacks/: owner rules, CPU roles, roots, kernel parameters, native configuration and daemon readiness."""
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+
+import selftest.support  # noqa: F401  (paths)
+import stacks
+from stacks import native
+
+ELEVEN = ("linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack", "demikernel")
+
+
+class OwnerRuleTest(unittest.TestCase):
+    def test_eleven_stacks(self):
+        self.assertEqual(stacks.STACKS, ELEVEN)
+
+    def test_supported_owner_counts(self):
+        for stack in ELEVEN:
+            expected = (1,) if stack in ("fstack", "demikernel") else (1, 2)
+            self.assertEqual(stacks.supported_owners(stack), expected, stack)
+
+    def test_case_kind_and_native_owners(self):
+        self.assertEqual([stacks.case_kind("fstack", n) for n in (1, 2)], ["serve", "refuse"])
+        self.assertEqual([stacks.case_kind("demikernel", n) for n in (1, 2)], ["serve", "refuse"])
+        self.assertEqual([stacks.case_kind("vpp", n) for n in (1, 2)], ["serve", "serve"])
+        # A refusal case configures the stack natively for what it supports; the server must refuse.
+        self.assertEqual(stacks.native_owners("fstack", 2), 1)
+        self.assertEqual(stacks.native_owners("mtcp", 2), 2)
+
+    def test_unknown_stack_and_owner_count(self):
+        with self.assertRaisesRegex(stacks.StackError, "unknown stack 'lwip'"):
+            stacks.supported_owners("lwip")
+        with self.assertRaisesRegex(stacks.StackError, "owner count 3"):
+            stacks.case_kind("linux", 3)
+
+    def test_options(self):
+        self.assertEqual(stacks.options("vpp", {}), stacks.OPTIONS)
+        chosen = stacks.options("vpp", {"vpp_tcp_timers": {"closewait-time": 1, "finwait2-time": 1}})
+        self.assertEqual(chosen["vpp_tcp_timers"], {"closewait-time": 1, "finwait2-time": 1})
+        for bad in ({"colour": 1}, {"tas_ready": "sometimes"}, {"vpp_tcp_timers": {"closewait-time": 0}}):
+            with self.subTest(bad=bad), self.assertRaises(stacks.StackError):
+                stacks.options("vpp", bad)
+
+
+class RolesTest(unittest.TestCase):
+    # benchmarks/knot/tests/mlx5_backends.roles at fd8ed93c
+    def test_roles(self):
+        self.assertEqual(stacks.roles("linux", 2), dict(target=[0, 1], helper=[], peer=list(range(9, 16)), observer=[16]))
+        self.assertEqual(stacks.roles("caladan", 2)["target"], [2, 3])
+        self.assertEqual(stacks.roles("caladan", 2)["helper"], [0, 1])
+        self.assertEqual(stacks.roles("tas", 2), dict(target=[1, 2], helper=[0, 5, 6], peer=list(range(9, 16)),
+                                                      observer=[16]))
+        self.assertEqual(stacks.roles("vpp", 1), dict(target=[0], helper=[4, 5], peer=list(range(9, 16)), observer=[16]))
+        self.assertEqual(stacks.daemon_cpus("caladan", 2), [0, 1, 2, 3])
+        self.assertEqual(stacks.daemon_cpus("tas", 1), [0, 5])
+        self.assertEqual(stacks.OBSERVER, 16)
+
+    def test_roles_fit_the_guest(self):
+        for stack in ELEVEN:
+            for owners in stacks.supported_owners(stack):
+                role = stacks.roles(stack, owners)
+                cpus = [c for key in ("target", "peer", "observer") for c in role[key]]
+                self.assertTrue(all(0 <= c < stacks.GUEST_CPUS for c in cpus + role["helper"]), stack)
+                self.assertEqual(len(cpus), len(set(cpus)), stack)
+
+
+class RootsAndKernelTest(unittest.TestCase):
+    def test_guest_roots(self):
+        self.assertEqual(stacks.guest_roots("linux"), ())
+        self.assertEqual(stacks.guest_roots("tas"), ("backendLibs", "custom_dpdk"))
+        self.assertEqual(stacks.framework_roots("caladan"), ("caladanModules",))
+        self.assertEqual(stacks.framework_roots("vpp"), ())
+
+    def test_hugepages_by_kernel_parameters(self):
+        self.assertEqual(stacks.kernel_params("linux"), ())
+        self.assertEqual(stacks.kernel_params("gvisor"), ())
+        self.assertEqual(stacks.kernel_params("vpp"), ("hugepagesz=2M", "hugepages=4096"))
+        self.assertEqual(stacks.kernel_params("tas"), ("hugepagesz=2M", "hugepages=4096", "hugepagesz=1G", "hugepages=8"))
+        for stack in ("ix", "mtcp"):
+            self.assertEqual(stacks.kernel_params(stack)[2:], ("hugepagesz=1G", "hugepages=2"))
+
+
+class ConfigureTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.libs = self.tmp / "backend-libs"
+        self.dpdk = self.tmp / "dpdk"
+        (self.dpdk / "lib").mkdir(parents=True)
+        (self.dpdk / "lib/librte_net_mlx5.so").touch()
+        self.paths = dict(backendLibs=str(self.libs), custom_dpdk=str(self.dpdk))
+
+    def configure(self, stack, owners=1, **options):
+        out = self.tmp / f"{stack}-{owners}"
+        out.mkdir()
+        return native.configure(stack, owners, out, self.paths, "enp0s3", 5353, options)
+
+    def test_every_stack(self):
+        for stack in ELEVEN:
+            with self.subTest(stack=stack):
+                result = self.configure(stack)
+                self.assertEqual(result.kernel_address, stack == "linux")
+                self.assertEqual(result.daemon is not None, stack in ("tas", "caladan", "vpp"))
+                self.assertEqual(result.namespace, native.MTCP_NAMESPACE if stack == "mtcp" else None)
+
+    def test_native_files_and_arguments(self):
+        ix = self.configure("ix", 2)
+        text = Path(ix.args[1]).read_text()
+        self.assertIn('devices="0000:00:03.0"', text)
+        self.assertIn("cpu=[0,1]", text)
+        mtcp = self.configure("mtcp", 2)
+        text = Path(mtcp.args[1]).read_text()
+        self.assertIn("num_cores = 2\ncore_mask = 0003\n", text)
+        self.assertIn(f"port = {native.MTCP_PORT}\n", text)
+        seastar = self.configure("seastar", 2)
+        self.assertEqual(seastar.env["LD_PRELOAD"], str(self.dpdk / "lib/librte_net_mlx5.so"))
+        self.assertEqual(seastar.args[seastar.args.index("--smp") + 1], "2")
+        self.assertEqual(seastar.args[seastar.args.index("--cpuset") + 1], "0,1")
+        gvisor = self.configure("gvisor", 2)
+        self.assertEqual(gvisor.env, dict(GOMAXPROCS="2", GVISOR_INTERFACE="enp0s3", GVISOR_ADDRESS="198.18.0.1/24",
+                                          GVISOR_GATEWAY="198.18.0.2"))
+        demikernel = self.configure("demikernel")
+        self.assertEqual(demikernel.env["LIBOS"], "catnip")
+        self.assertIn('"-a", "0000:00:03.0"', Path(demikernel.env["CONFIG_PATH"]).read_text())
+        iip = self.configure("iip", 2)
+        self.assertEqual(iip.args[:2], ["-l", "0,1"])
+
+    def test_refusal_case_keeps_the_supported_native_owners(self):
+        fstack = self.configure("fstack", 2)
+        self.assertEqual(fstack.owners, 1)
+        self.assertIn("lcore_mask=1\n", Path(fstack.args[0].split("=", 1)[1]).read_text())
+
+    def test_daemons(self):
+        tas = self.configure("tas", 2)
+        self.assertEqual(tas.daemon.argv[0], f"{self.libs}/bin/tas-dp")
+        self.assertIn("--fp-cores-max=2", tas.daemon.argv)
+        self.assertEqual(tas.daemon.cpus, [0, 5, 6])
+        caladan = self.configure("caladan", 2)
+        self.assertEqual(caladan.daemon.argv[1:], ["ias", "noht", "0-3", "nicpci", "0000:00:03.0"])
+        self.assertIn("runtime_kthreads 2\n", Path(caladan.args[1]).read_text())
+        vpp = self.configure("vpp", 2)
+        startup = Path(vpp.daemon.argv[2]).read_text()
+        self.assertIn("corelist-workers 5,6", startup)
+        self.assertNotIn("tcp {", startup)
+
+    def test_vpp_tcp_timers_option(self):
+        vpp = self.configure("vpp", 1, vpp_tcp_timers={"closewait-time": 1, "finwait2-time": 1})
+        self.assertTrue(Path(vpp.daemon.argv[2]).read_text().endswith("tcp { closewait-time 1 finwait2-time 1 }\n"))
+        with self.assertRaises(stacks.StackError):
+            self.configure("vpp", 2, vpp_tcp_timers={"syn-rcvd-time": 1})
+
+    def test_missing_runtime_paths(self):
+        self.paths = {}
+        for stack in ("tas", "seastar"):
+            with self.subTest(stack=stack), self.assertRaises(stacks.StackError):
+                self.configure(stack)
+
+
+class DaemonReadinessTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def daemon(self, stack, owners=2, **changes):
+        values = dict(stack=stack, argv=["d"], cpus=[0], owners=owners, directory=str(self.tmp / "native"))
+        values.update(changes)
+        return native.Daemon(**values)
+
+    def tas_info(self, flags):
+        info = self.tmp / "dev/shm/tas_info"
+        info.parent.mkdir(parents=True, exist_ok=True)
+        info.write_bytes(flags.to_bytes(8, "little"))
+
+    def test_tas_exact_and_at_least(self):
+        three = "fast_thread=0\nfast_thread=1\nfast_thread=2\n"
+        self.tas_info(1)
+        self.assertFalse(native.daemon_ready(self.daemon("tas"), three, self.tmp))
+        self.assertTrue(native.daemon_ready(self.daemon("tas", tas_ready="at_least"), three, self.tmp))
+        self.assertTrue(native.daemon_ready(self.daemon("tas"), "fast_thread=0\nfast_thread=1\n", self.tmp))
+        self.tas_info(0)
+        self.assertFalse(native.daemon_ready(self.daemon("tas"), "fast_thread=0\nfast_thread=1\n", self.tmp))
+
+    def test_caladan_and_vpp(self):
+        self.assertFalse(native.daemon_ready(self.daemon("caladan"), "starting", self.tmp))
+        self.assertTrue(native.daemon_ready(self.daemon("caladan"), "x\nrunning dataplane\n", self.tmp))
+        vpp = self.daemon("vpp")
+        (self.tmp / "native").mkdir()
+        (self.tmp / "native/cli.sock").touch()
+        self.assertFalse(native.daemon_ready(vpp, "", self.tmp))
+        (self.tmp / "run/vpp/app_ns_sockets").mkdir(parents=True)
+        (self.tmp / "run/vpp/app_ns_sockets/default").touch()
+        self.assertTrue(native.daemon_ready(vpp, "", self.tmp))
+
+    def test_vpp_configuration_after_ready(self):
+        vpp = self.daemon("vpp", backend_libs="/libs", vpp_tcp_timers={"closewait-time": 1, "finwait2-time": 1})
+        calls = []
+        shown = "TCP configuration:\n  close_wait time: 1 sec\n  fin_wait2 time: 1 sec\n"
+        evidence = native.after_ready(vpp, lambda argv: calls.append(argv[3:]) or (shown if "show" in argv else ""))
+        self.assertEqual(calls, [["set", "interface", "state", "native0", "up"],
+                                 ["set", "interface", "ip", "address", "native0", "198.18.0.1/24"],
+                                 ["show", "tcp", "config"]])
+        self.assertEqual(evidence["vpp_tcp_timers"]["in_force"], {"closewait-time": 1, "finwait2-time": 1})
+        with self.assertRaisesRegex(stacks.StackError, "in force"):
+            native.after_ready(vpp, lambda argv: "close_wait time: 15 sec\n" if "show" in argv else "")
+        with self.assertRaisesRegex(stacks.StackError, "VPP CLI"):
+            native.after_ready(vpp, lambda argv: "unknown input `native0'")
+        self.assertEqual(native.after_ready(self.daemon("tas"), lambda argv: self.fail("no CLI")), {})
+
+
+if __name__ == "__main__":
+    unittest.main()

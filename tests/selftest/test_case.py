@@ -1,0 +1,362 @@
+"""The guest's case phase: VF identity, network, per-stack platform, daemons, the plugin lifecycle,
+kernel-socket sampling, refusal handling and cleanup, against a fake guest kernel with real processes."""
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import sys
+import tempfile
+import unittest
+
+from selftest.support import TESTS, FakeGuest, case_spec, guest_root
+
+import case
+import plugin
+import stacks
+
+CLEAN_EXIT = "import signal, sys, time; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
+LISTENER = (CLEAN_EXIT + "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); "
+            "print('ready', flush=True); time.sleep(600)")
+NO_SOCKET = CLEAN_EXIT + "print('ready', flush=True); time.sleep(600)"
+
+
+class FakePlugin(plugin.GuestPlugin):
+    """A server from `code`, ready once it printed 'ready'."""
+
+    def __init__(self, code=LISTENER, exit_code=None):
+        self.code, self.exit_code, self.events = code, exit_code, []
+
+    def prepare(self, ctx):
+        self.events.append("prepare")
+
+    def server(self, ctx):
+        self.events.append("server")
+        code = self.code if self.exit_code is None else f"import sys; print('two owners refused'); sys.exit({self.exit_code})"
+        return plugin.Server([sys.executable, "-c", code], env=dict(FAKE="1"))
+
+    def ready(self, ctx):
+        return "ready" in ctx.server_output()
+
+    def client(self, ctx):
+        self.events.append("client")
+        code, output = ctx.run(ctx.client_argv([sys.executable, "-c", "import time; time.sleep(0.6); print('done')"]),
+                               "client", 30)
+        return dict(code=code, output=output)
+
+    def verdict(self, ctx, result):
+        self.events.append("verdict")
+        (ctx.out / "result.json").write_text(json.dumps(result))
+        (ctx.top / "flamegraphs").mkdir(exist_ok=True)
+        (ctx.top / "flamegraphs/v.svg").write_text("<svg/>")
+        return [] if result["code"] == 0 else ["client failed"]
+
+    def refusal(self, ctx, record):
+        self.events.append("refusal")
+        return []
+
+    def cleanup(self, ctx):
+        self.events.append("cleanup")
+
+
+class CaseTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.root = guest_root(self.tmp / "root")
+        self.out = self.tmp / "out"
+
+    def guest(self, **kwargs):
+        (self.out / "guest/logs").mkdir(parents=True, exist_ok=True)
+        self.system = FakeGuest(self.root, self.out / "guest/logs", **kwargs)
+        return self.system
+
+    def run_case(self, spec, guest_plugin, system=None):
+        runner = case.CaseRunner(spec, system or self.guest(), guest_plugin, self.out, sleep=lambda s: None)
+        record = runner.run_case()
+        self.assertEqual(json.loads((self.out / "guest/case.json").read_text())["passed"], record["passed"])
+        return record
+
+    def hugepages(self, stack):
+        for size, count in stacks.HUGEPAGES[stack].items():
+            (self.root / f"sys/kernel/mm/hugepages/hugepages-{size}kB/nr_hugepages").write_text(f"{count}\n")
+
+
+class ServeTest(CaseTestBase):
+    def test_linux_case_lifecycle(self):
+        fake = FakePlugin()
+        record = self.run_case(case_spec("linux", 2), fake)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(fake.events, ["prepare", "server", "client", "verdict", "cleanup"])
+        self.assertEqual(record["vfs"]["server"], dict(pci="0000:00:03.0", driver="mlx5_core", vendor="0x15b3",
+                                                       device="0x101e", interface="enp0s3", mac="52:54:00:51:00:01"))
+        self.assertEqual(record["vfs"]["client"]["interface"], "enp0s4")
+        self.assertTrue(all(v > 0 for v in record["client_vf"]["delta"].values()))
+        self.assertGreaterEqual(record["server_kernel_inet_sockets"], 1)
+        self.assertEqual(record["cleanup"], dict(passed=True, errors=[]))
+        calls = self.system.calls
+        self.assertIn(["ip", "link", "set", "enp0s4", "netns", case.CLIENT_NAMESPACE], calls)
+        self.assertIn(["ip", "netns", "exec", case.CLIENT_NAMESPACE, "ethtool", "-L", "enp0s4", "combined", "7"], calls)
+        self.assertIn(["ethtool", "-L", "enp0s3", "combined", "2"], calls)
+        self.assertIn(["ip", "addr", "add", "127.0.0.1/24", "dev", "enp0s3"], calls)
+        self.assertFalse([c for c in calls if c[:3] == ["ip", "addr", "del"]], "linux keeps its kernel address")
+        self.assertIn(["ip", "netns", "del", case.CLIENT_NAMESPACE], calls)
+        self.assertEqual((self.root / "proc/sys/net/ipv6/conf/enp0s3/disable_ipv6").read_text(), "1\n")
+        self.assertTrue((self.out / "case/result.json").exists() and (self.out / "top/flamegraphs/v.svg").exists())
+
+    def test_userspace_stack_loses_the_kernel_address_and_must_hold_no_kernel_socket(self):
+        self.hugepages("iip")
+        record = self.run_case(case_spec("iip", 1), FakePlugin(NO_SOCKET))
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(record["server_kernel_inet_sockets"], 0)
+        calls = self.system.calls
+        self.assertIn(["ip", "addr", "del", "127.0.0.1/24", "dev", "enp0s3"], calls)
+        self.assertEqual([c[1] for c in calls if c[0] == "modprobe"], ["mlx5_core", *stacks.RDMA_MODULES])
+        self.assertIn(["umount", str(self.root / "dev/hugepages")], calls)
+        record = self.run_again(case_spec("iip", 1), FakePlugin(LISTENER))
+        self.assertFalse(record["passed"])
+        self.assertTrue(any("kernel INET sockets while serving" in p for p in record["problems"]), record["problems"])
+
+    def run_again(self, spec, guest_plugin):
+        shutil.rmtree(self.out)
+        shutil.rmtree(self.root)
+        self.root = guest_root(self.tmp / "root")
+        self.hugepages(spec["case"]["stack"])
+        return self.run_case(spec, guest_plugin)
+
+    def test_a_plugin_restarts_its_server_during_the_client_phase(self):
+        class Restarting(FakePlugin):
+            def client(self, ctx):
+                first = ctx.server.pid
+                self.restarted = ctx.restart_server()
+                while not self.ready(ctx):
+                    pass
+                self.pids = (first, ctx.server.pid)
+                return super().client(ctx)
+
+        fake = Restarting()
+        record = self.run_case(case_spec("linux", 1), fake)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(fake.restarted, 0)
+        self.assertNotEqual(*fake.pids)
+        self.assertGreaterEqual(record["server_kernel_inet_sockets"], 1)
+
+    def test_kernel_stack_without_kernel_sockets_fails(self):
+        record = self.run_case(case_spec("linux", 1), FakePlugin(NO_SOCKET))
+        self.assertFalse(record["passed"])
+        self.assertIn("the linux server held no kernel INET socket while serving", record["problems"])
+
+    def test_unmoved_counters_fail(self):
+        record = self.run_case(case_spec("linux", 1), FakePlugin(), self.guest(counters_step=0))
+        self.assertFalse(record["passed"])
+        self.assertTrue(any("tx_packets did not grow" in p for p in record["problems"]))
+
+    def test_server_exit_before_ready(self):
+        record = self.run_case(case_spec("linux", 1), FakePlugin("import sys; print('bad config'); sys.exit(3)"))
+        self.assertFalse(record["passed"])
+        self.assertIn("exited (3) before it was ready", record["error"])
+        self.assertIn("bad config", record["error"])
+        self.assertTrue(record["cleanup"]["passed"])
+
+
+class IdentityTest(CaseTestBase):
+    def test_wrong_driver(self):
+        shutil.rmtree(self.root)
+        self.root = guest_root(self.tmp / "root", driver="vfio-pci")
+        record = self.run_case(case_spec(), FakePlugin())
+        self.assertIn("is bound to vfio-pci, not mlx5_core", record["error"])
+        self.assertFalse([c for c in self.system.calls if "netns" in c], "nothing configured before identity")
+
+    def test_wrong_mac(self):
+        shutil.rmtree(self.root)
+        self.root = guest_root(self.tmp / "root", macs=("52:54:00:51:00:01", "52:54:00:00:00:99"))
+        record = self.run_case(case_spec(), FakePlugin())
+        self.assertIn("has MAC 52:54:00:00:00:99, not 52:54:00:51:00:02", record["error"])
+
+
+class PlatformTest(CaseTestBase):
+    def test_gvisor_offloads_disabled_and_verified(self):
+        record = self.run_case(case_spec("gvisor", 1), FakePlugin(NO_SOCKET))
+        self.assertTrue(record["passed"], record)
+        self.assertIn(["ethtool", "-K", "enp0s3", "tso", "off", "gso", "off", "gro", "off", "lro", "off"],
+                      self.system.calls)
+        self.assertFalse(self.system.commands_named("mlx5_ib"), "gvisor needs no RDMA")
+
+    def test_gvisor_refuses_an_offload_left_on(self):
+        record = self.run_case(case_spec("gvisor", 1), FakePlugin(NO_SOCKET), self.guest(offloads_on=("gro",)))
+        self.assertIn("enp0s3: generic-receive-offload is not off", record["error"])
+        self.assertFalse(self.system.commands_named("server"))
+
+    def test_mtcp_discovery_namespace(self):
+        self.hugepages("mtcp")
+        record = self.run_case(case_spec("mtcp", 1), FakePlugin(NO_SOCKET))
+        self.assertTrue(record["passed"], record)
+        ns = stacks.native.MTCP_NAMESPACE
+        calls = self.system.calls
+        expected = [["ip", "netns", "add", ns], ["ip", "-n", ns, "link", "add", "mtcp0", "type", "dummy"],
+                    ["ip", "-n", ns, "link", "set", "mtcp0", "address", "52:54:00:51:00:01"],
+                    ["ip", "-n", ns, "addr", "add", "198.18.0.1/24", "dev", "mtcp0"],
+                    ["ip", "link", "set", "enp0s3", "netns", ns],
+                    ["ip", "netns", "exec", ns, "sysctl", "-w", "net.ipv6.conf.enp0s3.disable_ipv6=1"],
+                    ["ip", "-n", ns, "addr", "flush", "dev", "enp0s3"], ["ip", "-n", ns, "link", "set", "enp0s3", "up"]]
+        positions = [calls.index(c) for c in expected]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(record["native"]["namespace"], ns)
+        self.assertEqual(record["platform"]["hugepages"], {"2048": dict(count=4096, mount="/dev/hugepages"),
+                                                           "1048576": dict(count=2, mount="/dev/hugepages1G")})
+        self.assertIn(["ip", "netns", "del", ns], calls)
+
+    def test_mtcp_refuses_a_kernel_address_in_its_namespace(self):
+        self.hugepages("mtcp")
+        guest = self.guest(addresses={"enp0s3": [dict(local="198.18.0.1")]})
+        record = self.run_case(case_spec("mtcp", 1), FakePlugin(NO_SOCKET), guest)
+        self.assertIn("keeps a kernel address", record["error"])
+
+    def test_hugepages_must_be_reserved_by_the_kernel_parameters(self):
+        record = self.run_case(case_spec("tas", 1), FakePlugin(NO_SOCKET))
+        self.assertIn("0 guest 2048 kB hugepages reserved, 4096 expected", record["error"])
+
+    def test_hugepage_files_and_mounts_are_cleaned_up(self):
+        self.hugepages("vpp")
+        guest = self.guest()
+        guest.mount_hugetlbfs("/dev/hugepages", 2048)
+        (self.root / "dev/hugepages/rtemap_0").write_text("x")
+        self.assertEqual(guest.cleanup(), [])
+        self.assertFalse((self.root / "dev/hugepages/rtemap_0").exists())
+        self.assertIn(["umount", str(self.root / "dev/hugepages")], guest.calls)
+
+    def test_namespace_with_foreign_processes_is_kept(self):
+        guest = self.guest()
+        guest.add_namespace("other")
+        guest.call = lambda argv, name="", seconds=30, check=True: "4242\n" if "pids" in argv else ""
+        errors = guest.cleanup()
+        self.assertEqual(len(errors), 1)
+        self.assertIn("processes the case does not own", errors[0])
+
+    def test_caladan_modules_load_and_unload_in_order(self):
+        self.hugepages("caladan")
+        events = []
+
+        class Modules:
+            def __init__(self, modules, **_):
+                self.modules, self.errors = modules, []
+
+            def load(self):
+                events.append(("load", self.modules))
+
+            def unload(self):
+                events.append(("unload", self.modules))
+
+        guest = self.guest()
+        guest.caladan_class = Modules
+        record = self.run_case(case_spec("caladan", 1, paths=dict(framework=dict(caladanModules="/modules")),
+                                         budget=dict(ready=10, client=30, stop=10, refuse=10)),
+                               FakePlugin(NO_SOCKET), guest)
+        # The daemon (iokerneld) is missing here: the case fails, and the modules are still unloaded.
+        self.assertIn("caladan", record["platform"])
+        self.assertEqual(events, [("load", "/modules"), ("unload", "/modules")])
+        self.assertIn(["sysctl", "-w", "vm.max_map_count=16777216", "kernel.shm_rmid_forced=1"], guest.calls)
+
+
+class DaemonTest(CaseTestBase):
+    def daemon_script(self, body):
+        libs = self.tmp / "libs"
+        (libs / "bin").mkdir(parents=True)
+        for name in ("tas-dp", "iokerneld", "vpp"):
+            path = libs / "bin" / name
+            path.write_text(f"#!{sys.executable}\n{body}\n")
+            path.chmod(0o755)
+        return str(libs)
+
+    def test_tas_daemon_ready_before_the_server(self):
+        self.hugepages("tas")
+        info = self.root / "dev/shm/tas_info"
+        libs = self.daemon_script(f"import time\nprint('fast_thread=0', flush=True)\n"
+                                  f"open({str(info)!r}, 'wb').write((1).to_bytes(8, 'little'))\ntime.sleep(600)")
+        fake = FakePlugin(NO_SOCKET)
+        record = self.run_case(case_spec("tas", 1, paths=dict(passthru=dict(backendLibs=libs, custom_dpdk=libs))), fake)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(record["daemon"]["cpus"], [0, 5])
+        self.assertLess(record["steps"]["daemon"], 30)
+
+    def test_daemon_exit_before_ready(self):
+        self.hugepages("caladan")
+        libs = self.daemon_script("import sys\nprint('no NIC')\nsys.exit(1)")
+        guest = self.guest()
+        guest.caladan_class = lambda modules, **_: type("M", (), dict(load=lambda s: None, unload=lambda s: None,
+                                                                      errors=[]))()
+        spec = case_spec("caladan", 1, paths=dict(passthru=dict(backendLibs=libs, custom_dpdk=libs),
+                                                  framework=dict(caladanModules="/m")))
+        record = self.run_case(spec, FakePlugin(NO_SOCKET), guest)
+        self.assertIn("caladan daemon exited (1) before ready", record["error"])
+        self.assertIn("no NIC", record["error"])
+
+
+class RefusalTest(CaseTestBase):
+    def test_refusal_is_recorded(self):
+        fake = FakePlugin(exit_code=1)
+        record = self.run_case(case_spec("linux", 2, kind="refuse"), fake)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual((record["refused"], record["served"], record["exit_status"]), (True, False, 1))
+        self.assertIn("two owners refused", record["diagnostic"])
+        self.assertEqual(fake.events, ["prepare", "server", "refusal", "cleanup"])
+        self.assertNotIn("client_vf", record)
+
+    def test_a_server_that_serves_does_not_refuse(self):
+        record = self.run_case(case_spec("linux", 2, kind="refuse", budget=dict(ready=5, client=5, stop=5, refuse=1)),
+                               FakePlugin(NO_SOCKET))
+        self.assertFalse(record["passed"])
+        self.assertTrue(record["served"])
+        self.assertIsNone(record["exit_status"])
+
+
+class SmokePluginTest(CaseTestBase):
+    """The smoke plugin's guest side and echo program through the case phase, on loopback."""
+
+    def setUp(self):
+        super().setUp()
+        variant = self.tmp / "echo"
+        (variant / "bin").mkdir(parents=True)
+        echo = variant / "bin/stackbench-smoke-echo"
+        echo.write_text(f"#!/bin/sh\nexec {sys.executable} -B {TESTS / 'smoke/echo.py'} \"$@\"\n")
+        echo.chmod(0o755)
+        self.variant = str(variant)
+        self.smoke = case.load_plugin(TESTS / "smoke/guest.py")
+
+    def spec(self, owners, kind, max_owners):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        spec = case_spec("linux", owners, kind=kind, ports=(port,),
+                         config=dict(connections=32, bytes=1 << 16, max_owners=max_owners))
+        spec["paths"]["variant"] = self.variant
+        return spec
+
+    def test_echo_serves_through_every_owner(self):
+        record = self.run_case(self.spec(2, "serve", 2), self.smoke)
+        self.assertTrue(record["passed"], record)
+        client = json.loads((self.out / "case/client.json").read_text())
+        self.assertEqual(client["received"], 32 << 16)
+        verdict = json.loads((self.out / "case/verdict.json").read_text())
+        self.assertEqual(len(verdict["server"]["owners"]), 2)
+
+    def test_refusal_rehearsal(self):
+        # A smoke server allowed one owner and started with two exits non-zero before serving.
+        record = self.run_case(self.spec(2, "refuse", 1), self.smoke)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual((record["refused"], record["served"], record["exit_status"]), (True, False, 2))
+        self.assertIn("refusing 2 owners", record["diagnostic"])
+
+
+class SocketsTest(unittest.TestCase):
+    def test_net_sockets_of_this_process(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            held = case.net_sockets(Path("/proc"), os.getpid())
+            self.assertIn(f"socket:[{os.fstat(listener.fileno()).st_ino}]", held)
+        self.assertEqual(case.net_sockets(Path("/proc"), 2 ** 22 + 1), set())
+
+
+if __name__ == "__main__":
+    unittest.main()

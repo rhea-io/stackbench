@@ -1,0 +1,446 @@
+"""`run.py --benchmark B (--all | --backend V ...) --workers 1,2`: a benchmark's matrix.
+
+Unprivileged (prepare): plan the cases, evaluate every root, then (unless
+--plan) admit the host (--pf), build, run the plugin's build-identity checks,
+image each case's closure, write the manifest and re-execute under sudo.
+Privileged (execute), with the PF's hardware lock held: per case a lease of
+two fresh VFs, a fresh VM with both, the guest's case phase, its results
+fetched into cases/<name>/, VM and lease cleanup, case.json. Ordinary failures
+do not stop the matrix; unconfirmed restoration or cancellation do, and the
+remaining cases are recorded as not run. summary.json comes last.
+
+--out:
+    plan.json, profile.json, summary.json
+    logs/prepare/, logs/host/          numbered command logs of both phases
+    cases/<name>/case.json             the case's record (artifact contract)
+    cases/<name>/host/                 lease and QEMU command logs, lease.json, guest-phase.json
+    cases/<name>/vm/                   qemu.json (argv), serial.log
+    cases/<name>/guest/                the guest phase's record (case.json) and command logs
+    cases/<name>/...                   the plugin's files
+    ...                                the plugin's top-level files (e.g. flamegraphs/)
+"""
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import time
+import traceback
+
+from . import host, plan as planning, plugins
+from .boot import new_run, prepare_out
+from .image import image_argv
+from .lease import Lease
+from .nix import Nix, select_kernel
+from .plugin import GUEST_MODULE, RESERVED_CASE, RESERVED_TOP
+from .privilege import hand_back, reexec_argv, wait_host, write_manifest
+from .process import Cancelled, CleanupFailure, Commands, Failure, defer_cancellation, require, save
+from .vm import Vm, VmSpec, spec_from_system
+import stacks
+
+KIND = "matrix"
+CASE_SCHEMA = "stackbench-tests-case-v1"
+GUEST_OUT = "/run/stackbench/out"
+GUEST_SPEC = "/run/stackbench/case-spec.json"
+
+
+def log(message):
+    print(f"matrix: {message}", file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Unprivileged phase
+# ---------------------------------------------------------------------------
+
+def built_view(entries, paths, keys):
+    """What a plugin's build check and guest config see of a case's built roots."""
+    view = dict(variant=None, passthru={}, roots={}, framework={})
+    for key in keys:
+        group, _, name = key.partition(".")
+        if group == "variant":
+            view["variant"] = paths[key]
+            view["passthru"] = {n: paths[f"{key}.{n}"] for n in entries[key].get("passthru", {})}
+        elif group == "plugin":
+            view["roots"][name] = paths[key]
+        elif group == "framework":
+            view["framework"][name] = paths[key]
+    return view
+
+
+def guest_spec(plugin, case, built, timeouts):
+    return dict(schema=CASE_SCHEMA, benchmark=plugin.name, out=GUEST_OUT,
+                network=dict(server=stacks.SERVER_ADDRESS, client=stacks.CLIENT_ADDRESS, prefix=stacks.PREFIX),
+                case=dict(name=case.name, variant=case.variant.name, stack=case.stack, owners=case.owners,
+                          native_owners=case.native_owners, kind=case.kind, flamegraphs=case.flamegraphs),
+                paths=dict(variant=built["variant"], roots=built["roots"], passthru=built["passthru"],
+                           framework=built["framework"]),
+                plugin=dict(module=f"{built['roots'][plugin.guest_roots[0]]}/{GUEST_MODULE}",
+                            config=plugin.guest_config(case, built), ports=list(plugin.ports)),
+                options=stacks.options(case.stack, plugin.stack_options(case)),
+                budget=asdict(plugin.budget(case)), timeouts=dict(guest=timeouts.guest, cleanup=planning.GUEST_CLEANUP_SECONDS))
+
+
+def prepare(args, root):
+    """The unprivileged phase; returns run.py's exit status."""
+    plugin = plugins.load(args.benchmark)
+    workers = planning.parse_workers(args.workers)
+    variants = planning.select(plugin, args.all, args.backend)
+    if not args.plan:
+        require(args.pf, "--pf names the PF whose VFs the matrix leases (an interface or a PCI address)")
+        require(args.out, "--out names the results directory")
+    scratch = None
+    if args.plan:
+        scratch = tempfile.TemporaryDirectory(prefix="stackbench-plan-")
+        out = None
+        commands = Commands(Path(scratch.name), time.monotonic() + 2 * args.build_timeout)
+    else:
+        out = prepare_out(args.out.resolve())
+        commands = Commands(out / "logs/prepare", time.monotonic() + 4 * args.build_timeout + args.image_timeout)
+    images = []
+    try:
+        nix = Nix(commands, str(root), args.build_cores, args.build_timeout)
+        kernel, version = select_kernel(nix.eval("tests.kernels"), args.kernel or nix.eval("tests.defaultKernel"))
+        cases = planning.make_cases(plugin, variants, workers, args.flamegraphs)
+        all_timeouts = [planning.timeouts(case, plugin.budget(case), args.boot_timeout) for case in cases]
+        total = planning.matrix_seconds(all_timeouts, args.timeout)
+        requests, per_case = planning.root_requests(plugin, cases, kernel)
+        entries = planning.evaluate(nix, requests)
+        plan = planning.plan_json(plugin, version, workers, cases, entries, per_case)
+        if args.plan:
+            if args.json:
+                print(json.dumps(plan, indent=2))
+            else:
+                print(planning.time_plan(plan, all_timeouts, total, args.build_timeout, args.image_timeout))
+            return 0
+        save(out / "plan.json", plan)
+        profile = host.probe(args.pf, planning.GUEST_MEMORY_GIB)
+        run_dir = new_run(args.state.resolve())
+        save(run_dir / "profile.json", profile)
+        save(out / "profile.json", profile)
+        log(f"{plugin.name}: {len(cases)} cases on kernel {kernel} ({version}), PF {profile['pf']['bdf']} "
+            f"({profile['pf']['interface']}); building")
+        commands.run(["sudo", "-n", "true"], "sudo-check", 30)
+        flat = planning.flat_entries(entries)
+        paths = nix.build(dict(roots=flat))["roots"]
+        case_keys = {case.name: planning.case_root_keys(entries, per_case[case.name]) for case in cases}
+        built = {case.name: built_view(entries, paths, per_case[case.name]) for case in cases}
+        for case in cases:
+            plugin.check_build(case, built[case.name], commands)
+        tools = {k: paths[f"host.{k}"] for k in planning.HOST_TOOLS}
+        by_roots, manifest_cases = {}, []
+        (run_dir / "images").mkdir()
+        for case, timeouts in zip(cases, all_timeouts):
+            roots = sorted({paths[k] for k in case_keys[case.name]})
+            image = by_roots.get(tuple(roots))
+            if image is None:
+                closure = nix.closure(roots)
+                image = run_dir / "images" / f"{len(by_roots):03d}.squashfs"
+                log(f"imaging the guest store of {case.name} ({len(closure)} paths)")
+                images.append(image)
+                commands.run(image_argv(tools["squashfsTools"] + "/bin/mksquashfs", closure, image, args.build_cores),
+                             "store-image", args.image_timeout)
+                by_roots[tuple(roots)] = image
+            spec = spec_from_system(tools["qemu"], paths["guest.system"], paths["guest.agent"], image,
+                                    parameters=stacks.kernel_params(case.stack)
+                                    + (f"stackbench.observer={stacks.OBSERVER}",),
+                                    memory_gib=planning.GUEST_MEMORY_GIB)
+            manifest_cases.append(dict(
+                name=case.name, variant=case.variant.name, stack=case.stack, owners=case.owners,
+                native_owners=case.native_owners, kind=case.kind,
+                roots=next(c["roots"] for c in plan["cases"] if c["name"] == case.name), image=str(image),
+                agent=paths["guest.agent"], spec=spec.to_json(), guest=guest_spec(plugin, case, built[case.name], timeouts),
+                timeouts=timeouts.to_json()))
+        body = dict(out=str(out), benchmark=plugin.name, kernel=dict(name=kernel, version=version), profile=profile,
+                    plan=plan, cases=manifest_cases,
+                    tools=dict(mount=tools["utilLinux"] + "/bin/mount", umount=tools["utilLinux"] + "/bin/umount",
+                               ip=tools["iproute2"] + "/bin/ip", modprobe=tools["kmod"] + "/bin/modprobe",
+                               rmmod=tools["kmod"] + "/bin/rmmod"))
+        manifest = write_manifest(run_dir, KIND, body, total, os.getuid(), os.getgid())
+        log(f"running {len(cases)} cases (run {run_dir.name}, results in {out}, at most {total} s)")
+        code = wait_host(reexec_argv(root / "tests/run.py", manifest), total + 240, cwd=root)
+    finally:
+        with defer_cancellation():
+            try:
+                commands.cleanup()
+            finally:
+                for image in images:
+                    image.unlink(missing_ok=True)
+                if scratch is not None:
+                    scratch.cleanup()
+    return report(out, code)
+
+
+def report(out, code):
+    path = out / "summary.json"
+    if not path.exists():
+        log(f"no summary (privileged phase exit status {code})")
+        return 1
+    summary = json.loads(path.read_text())
+    for case in summary["cases"]:
+        log(f"{'PASS' if case['passed'] else 'FAIL'} {case['name']}"
+            + ("" if case.get("run", True) else " (not run)"))
+    log(f"guest kernel {summary.get('kernel')}; cleanup {'passed' if summary['cleanup']['passed'] else 'FAILED'}"
+        + (f"; stopped: {summary['stopped']}" if summary.get("stopped") else "")
+        + f"; {'PASSED' if summary['passed'] else 'FAILED'} ({out})")
+    return 0 if summary["passed"] and code == 0 else 1
+
+
+# ---------------------------------------------------------------------------
+# Privileged phase
+# ---------------------------------------------------------------------------
+
+class Boundary:
+    """The host and VM side effects of the privileged phase; tests substitute fakes."""
+
+    def lock(self, bdf):
+        return host.HardwareLock(bdf)
+
+    def admit(self, profile):
+        current = host.probe(profile["pf"]["bdf"], profile["guest_pages"])
+        require(host.same_pf(profile, current), f"PF {profile['pf']['bdf']} is not the one profiled before the build")
+        return current
+
+    def lease(self, commands, profile, tools):
+        return Lease(commands, profile, tools)
+
+    def vm(self, spec, run_dir, out_dir, commands, tools):
+        return Vm(spec, run_dir, out_dir, commands, tools, remove_image=False)
+
+
+def move_tree(source, destination, reserved=()):
+    """Move the files under `source` into `destination`, never replacing a file or a reserved name."""
+    for entry in sorted(Path(source).iterdir()):
+        require(entry.name not in reserved, f"guest results may not provide {entry.name}")
+        target = Path(destination) / entry.name
+        if entry.is_dir() and not entry.is_symlink():
+            require(not target.exists() or target.is_dir(), f"guest results would replace {target}")
+            target.mkdir(exist_ok=True)
+            move_tree(entry, target)
+        else:
+            require(not target.exists(), f"guest results would replace {target}")
+            entry.rename(target)
+
+
+def distribute(staging, directory, out):
+    """guest/ -> cases/<name>/guest, case/ -> cases/<name>/, top/ -> --out."""
+    staging = Path(staging)
+    errors = []
+    for part, destination, reserved in (("guest", directory / "guest", ()), ("case", directory, RESERVED_CASE),
+                                        ("top", out, RESERVED_TOP)):
+        if (staging / part).is_dir():
+            destination.mkdir(exist_ok=True)
+            try:
+                move_tree(staging / part, destination, reserved)
+            except Failure as error:
+                errors.append(str(error))
+    shutil.rmtree(staging, ignore_errors=True)
+    require(not errors, "; ".join(errors))
+
+
+def fetch_results(vm, directory, out, seconds):
+    vm.agent.fetch(GUEST_OUT, directory / ".guest", timeout=seconds)
+    distribute(directory / ".guest", directory, out)
+
+
+def vf_record(host_vf, guest_vf):
+    record = dict(pci=host_vf["bdf"], host_driver=host_vf.get("host_driver"), iommu_group=host_vf["iommu_group"],
+                  mac=host_vf["mac"], guest_pci=None, driver=None, interface=None)
+    if guest_vf:
+        record.update(guest_pci=guest_vf["pci"], driver=guest_vf["driver"], interface=guest_vf["interface"])
+    return record
+
+
+def new_record(manifest, case):
+    return dict(name=case["name"], benchmark=manifest["benchmark"], variant=case["variant"], owners=case["owners"],
+                kind=case["kind"], passed=False, run=True, roots=case["roots"], stack=case["stack"],
+                native_owners=case["native_owners"], guest=dict(kernel=None, boot_id=None), server_vf=None,
+                client_vf=None, server_kernel_inet_sockets=None, timeouts=case["timeouts"])
+
+
+def merge_guest(record, guest, vfs):
+    record["server_vf"] = vf_record(vfs[0], guest.get("vfs", {}).get("server"))
+    record["client_vf"] = vf_record(vfs[1], guest.get("vfs", {}).get("client"))
+    delta = (guest.get("client_vf") or {}).get("delta")
+    if delta:
+        record["client_vf"].update(delta)
+    record["server_kernel_inet_sockets"] = guest.get("server_kernel_inet_sockets")
+    if record["kind"] == "refuse":
+        for key in ("refused", "served", "exit_status", "diagnostic"):
+            record[key] = guest.get(key)
+    record["problems"] = guest.get("problems", [])
+    if guest.get("error"):
+        record["guest_error"] = guest["error"]
+    record["guest_cleanup"] = guest.get("cleanup")
+    record["guest_passed"] = guest.get("passed") is True
+
+
+def run_case(manifest, case, profile, boundary, out, run_dir):
+    """One case; returns (record, stop reason or None). Raises Cancelled after cleaning up."""
+    directory = out / "cases" / case["name"]
+    for sub in ("host", "vm"):
+        (directory / sub).mkdir(parents=True, exist_ok=True)
+    case_dir = run_dir / "cases" / case["name"]
+    case_dir.mkdir(parents=True)
+    timeouts = case["timeouts"]
+    commands = Commands(directory / "host", time.monotonic() + timeouts["case"])
+    record = new_record(manifest, case)
+    lease, vm, vfs, stop, cancelled = None, None, None, None, None
+    try:
+        lease = boundary.lease(commands, profile, manifest["tools"])
+        vfs = lease.acquire()
+        record["server_vf"], record["client_vf"] = vf_record(vfs[0], None), vf_record(vfs[1], None)
+        spec = VmSpec.from_json(dict(case["spec"], vfio=[v["bdf"] for v in vfs]))
+        vm = boundary.vm(spec, case_dir, directory / "vm", commands, manifest["tools"])
+        hello = vm.start(timeouts["boot"])
+        record["guest"] = dict(kernel=hello["kernel"], boot_id=hello["boot_id"])
+        require(hello["kernel"].startswith(manifest["kernel"]["version"]),
+                f"guest kernel {hello['kernel']} is not {manifest['kernel']['version']}")
+        spec_text = json.dumps(dict(case["guest"], vfs={
+            role: dict(pci=pci, mac=vf["mac"], vendor=vf["vendor"], device=vf["device"])
+            for role, pci, vf in (("server", stacks.SERVER_PCI, vfs[0]), ("client", stacks.CLIENT_PCI, vfs[1]))}),
+            indent=2)
+        vm.agent.put(GUEST_SPEC, spec_text)
+        try:
+            phase = vm.agent.run([case["agent"] + "/bin/stackbench-guest", "case", "--spec", GUEST_SPEC],
+                                 timeouts["agent"])
+            save(directory / "host/guest-phase.json", phase)
+        except Failure:
+            # Whatever the phase did, its results are what explains it.
+            try:
+                fetch_results(vm, directory, out, timeouts["fetch"])
+            except Exception as error:
+                record["fetch_error"] = str(error)
+            raise
+        try:
+            fetch_results(vm, directory, out, timeouts["fetch"])
+        except Failure as error:
+            raise Failure(f"{error}; the guest phase exited {phase['returncode']}: {phase['stderr'][-2000:]}") from None
+        guest = json.loads((directory / "guest/case.json").read_text())
+        merge_guest(record, guest, vfs)
+        require(phase["returncode"] == 0 or not record["guest_passed"], "the guest phase failed after passing")
+        vm.shutdown(timeouts["shutdown"])
+        record["passed"] = record["guest_passed"]
+    except Cancelled as error:
+        cancelled = error
+        record.update(passed=False, error=str(error))
+    except Exception as error:
+        record.update(passed=False, error=str(error) or type(error).__name__, traceback=traceback.format_exc())
+    finally:
+        with defer_cancellation():
+            commands.deadline = time.monotonic() + planning.VM_CLOSE_SECONDS + planning.RELEASE_SECONDS
+            cleanup = dict(passed=False, vm=None, lease=None)
+            vm_closed = True
+            if vm is not None:
+                try:
+                    vm.close()
+                    cleanup["vm"] = dict(passed=True)
+                except Exception as error:
+                    vm_closed = False
+                    cleanup["vm"] = dict(passed=False, error=str(error))
+            else:
+                try:
+                    commands.cleanup()
+                except Exception as error:
+                    vm_closed = False
+                    cleanup["vm"] = dict(passed=False, error=str(error))
+            if lease is not None:
+                if vm_closed:
+                    try:
+                        cleanup["lease"] = lease.release()
+                    except CleanupFailure as error:
+                        cleanup["lease"] = lease.record or dict(passed=False, errors=[str(error)])
+                    except Exception as error:
+                        cleanup["lease"] = dict(passed=False, errors=[str(error)])
+                else:
+                    # Never take VFs away from a QEMU that may still run.
+                    cleanup["lease"] = dict(passed=False, errors=["VFs kept: the VM may still run"],
+                                            vfs=[v["bdf"] for v in vfs or []])
+            cleanup["passed"] = vm_closed and (lease is None or cleanup["lease"]["passed"])
+            record["cleanup"] = cleanup
+            record["passed"] = record["passed"] is True and cleanup["passed"]
+            if not cleanup["passed"]:
+                stop = f"host restoration after {case['name']} is unconfirmed"
+            save(directory / "case.json", record)
+    if cancelled is not None:
+        raise cancelled
+    return record, stop
+
+
+def not_run(manifest, case, out, reason):
+    record = new_record(manifest, case)
+    record.update(run=False, error=f"not run: {reason}", cleanup=dict(passed=True, vm=None, lease=None))
+    directory = out / "cases" / case["name"]
+    directory.mkdir(parents=True, exist_ok=True)
+    save(directory / "case.json", record)
+    return record
+
+
+def summarize(manifest, records, cleanup, stopped):
+    kernels = {r["guest"]["kernel"] for r in records if r["guest"]["kernel"]}
+    cases = [dict(name=r["name"], variant=r["variant"], owners=r["owners"], kind=r["kind"], passed=r["passed"],
+                  run=r["run"]) for r in records]
+    passed = (len(records) == len(manifest["cases"]) and all(r["passed"] for r in records) and cleanup["passed"]
+              and not stopped and len(kernels) == 1)
+    return dict(benchmark=manifest["benchmark"], kernel=sorted(kernels)[0] if len(kernels) == 1 else
+                (sorted(kernels) or None), passed=passed, cases=cases, cleanup=cleanup, stopped=stopped,
+                pf=manifest["profile"]["pf"]["bdf"])
+
+
+def execute(manifest, uid, gid, boundary=None):
+    """The privileged phase of a matrix manifest; returns the exit status."""
+    boundary = boundary or Boundary()
+    out, run_dir = Path(manifest["out"]), Path(manifest["run_dir"])
+    (out / "logs/host").mkdir(parents=True, exist_ok=True)
+    commands = Commands(out / "logs/host", time.monotonic() + manifest["timeout"])
+    records, errors, stopped = [], [], None
+    remaining = {}
+    for case in manifest["cases"]:
+        remaining.setdefault(case["image"], set()).add(case["name"])
+    lock = None
+    try:
+        lock = boundary.lock(manifest["profile"]["pf"]["bdf"])
+        with lock:
+            profile = boundary.admit(manifest["profile"])
+            save(out / "logs/host/admission.json", profile)
+            for case in manifest["cases"]:
+                if stopped:
+                    records.append(not_run(manifest, case, out, stopped))
+                    continue
+                log(f"case {case['name']}")
+                try:
+                    record, stop = run_case(manifest, case, profile, boundary, out, run_dir)
+                except Cancelled as error:
+                    stopped = f"cancelled during {case['name']}: {error}"
+                    records.append(json.loads((out / "cases" / case["name"] / "case.json").read_text()))
+                    continue
+                finally:
+                    users = remaining[case["image"]]
+                    users.discard(case["name"])
+                    if not users:
+                        Path(case["image"]).unlink(missing_ok=True)
+                records.append(record)
+                log(f"case {case['name']}: {'passed' if record['passed'] else 'FAILED'}")
+                stopped = stop
+    except Cancelled as error:
+        stopped = stopped or f"cancelled: {error}"
+    except Exception as error:
+        errors.append(str(error) or type(error).__name__)
+        stopped = stopped or f"matrix failed: {error}"
+    finally:
+        with defer_cancellation():
+            for case in manifest["cases"][len(records):]:
+                records.append(not_run(manifest, case, out, stopped or "matrix ended"))
+            try:
+                commands.cleanup()
+            except Exception as error:
+                errors.append(f"processes: {error}")
+            for image in remaining:
+                Path(image).unlink(missing_ok=True)
+            cleanup = dict(passed=not errors and all(r["cleanup"]["passed"] for r in records), errors=errors,
+                           lock_released=lock is None or lock.fd is None)
+            summary = summarize(manifest, records, cleanup, stopped)
+            save(out / "summary.json", summary)
+            hand_back([out, run_dir], uid, gid)
+    return 0 if summary["passed"] else 1

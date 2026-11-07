@@ -118,6 +118,17 @@ class AgentTest(unittest.TestCase):
         self.assertEqual((self.tmp / "host-out/sub/big.bin").read_bytes(), (source / "sub/big.bin").read_bytes())
         self.assertFalse((self.tmp / "host-out.tar").exists())
 
+    def test_put_writes_a_new_file(self):
+        target = self.tmp / "run/stackbench/case-spec.json"
+        self.assertEqual(self.client.put(target, '{"case": 1}'), dict(size=11))
+        self.assertEqual(target.read_text(), '{"case": 1}')
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        with self.assertRaisesRegex(Failure, "FileExistsError"):
+            self.client.put(target, "{}")
+        with self.assertRaisesRegex(Failure, "absolute path"):
+            self.client.put("relative.json", "{}")
+        self.assertEqual(target.read_text(), '{"case": 1}')
+
     def test_poweroff_ends_the_session(self):
         self.assertEqual(self.client.poweroff(), dict(poweroff=True))
         self.thread.join(10)

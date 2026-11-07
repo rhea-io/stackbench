@@ -68,6 +68,34 @@ class ManifestTest(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "canonical"):
             privilege.load_manifest(Path("runs/r1") / privilege.MANIFEST, {"boot"}, self.uid)
 
+    def test_matrix_manifests_are_executable(self):
+        self.assertIn("matrix", cli.EXECUTORS)
+
+    def test_changed_sources_are_refused(self):
+        tree = self.tmp / "tests"
+        (tree / "harness").mkdir(parents=True)
+        (tree / "selftest").mkdir()
+        (tree / "harness/cli.py").write_text("planned = True\n")
+        (tree / "selftest/test_x.py").write_text("x = 1\n")
+        path = privilege.write_manifest(self.run_dir, "boot", dict(out="/o"), 60, self.uid, os.getgid(), root=tree)
+        self.assertEqual(set(privilege.load_manifest(path, {"boot"}, self.uid, root=tree)["sources"]), {"harness/cli.py"})
+        (tree / "selftest/test_x.py").write_text("x = 2\n")
+        privilege.load_manifest(path, {"boot"}, self.uid, root=tree)
+        (tree / "harness/cli.py").write_text("planned = False\n")
+        with self.assertRaisesRegex(Failure, "harness sources changed since planning: harness/cli.py"):
+            privilege.load_manifest(path, {"boot"}, self.uid, root=tree)
+        (tree / "harness/cli.py").write_text("planned = True\n")
+        (tree / "harness/extra.py").write_text("")
+        with self.assertRaisesRegex(Failure, "changed since planning: harness/extra.py"):
+            privilege.load_manifest(path, {"boot"}, self.uid, root=tree)
+
+    def test_the_real_tree_is_covered(self):
+        sources = privilege.source_digests()
+        for name in ("run.py", "harness/matrix.py", "harness/lease.py", "stacks/__init__.py", "guest/agent/case.py",
+                     "smoke/host.py"):
+            self.assertIn(name, sources)
+        self.assertFalse([name for name in sources if name.startswith("selftest/")])
+
     def test_reexec_argv(self):
         argv = privilege.reexec_argv(Path("/repo/tests/run.py"), self.run_dir / privilege.MANIFEST)
         self.assertEqual(argv, ["sudo", "-n", "--", "python3", "-I", "-B", "/repo/tests/run.py",

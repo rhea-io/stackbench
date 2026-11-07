@@ -1,0 +1,550 @@
+"""The guest side of one matrix case: `stackbench-guest case --spec FILE`.
+
+The host leases two VFs and boots a fresh VM with them at guest PCI 00:03.0
+(server) and 00:04.0 (client), writes the case spec through the agent and runs
+this phase. It
+  1. identifies both VFs by PCI address (driver mlx5_core, vendor, device, the
+     MACs the host set) and resolves their interfaces from sysfs;
+  2. moves the client VF into its own network namespace with CLIENT_ADDRESS,
+     gives the server VF SERVER_ADDRESS and checks reachability; userspace
+     stacks then lose the kernel address (their native configuration has it);
+  3. sets up the stack's platform, writes its native configuration and starts
+     its daemon, ready, before the server (tests/stacks/);
+  4. drives the plugin (tests/harness/plugin.py): serving cases sample the
+     client VF's counters around the client phase and the kernel INET sockets
+     of the server's processes during it; refusal cases start the server with
+     the requested owners and poll readiness until it exits;
+  5. cleans up, bounded and verified: processes, namespaces, Caladan's modules,
+     hugepage files and mounts.
+Results: OUT/guest/case.json (this phase's record) and logs, OUT/case/ (the
+plugin's files for cases/<name>/), OUT/top/ (the plugin's files for --out).
+"""
+import importlib.util
+import json
+import os
+from pathlib import Path
+from signal import SIGKILL, SIGTERM
+import sys
+import threading
+import time
+import traceback
+
+import plugin as interface
+import process
+from process import Failure, cancellation, defer_cancellation, require, save
+import stacks
+from stacks import native as stack_native
+from stacks import platform as stack_platform
+
+SCHEMA = "stackbench-tests-case-v1"
+GUEST_OUT = "/run/stackbench/out"
+CLIENT_NAMESPACE = "stackbench-client"
+CLIENT_QUEUES = 7
+CLIENT_OFFLOADS = ("tso", "gso", "gro", "tx")
+VF_DRIVER = "mlx5_core"
+COUNTERS = ("tx_bytes", "rx_bytes", "tx_packets", "rx_packets")
+INET_TABLES = ("tcp", "tcp6", "udp", "udp6", "raw", "raw6")
+DEVICE_SECONDS = 30
+REACHABLE_SECONDS = 30
+POLL = 0.2
+TAIL = 4000
+
+
+def tail(path, size=TAIL):
+    try:
+        return Path(path).read_text(errors="replace")[-size:]
+    except OSError:
+        return ""
+
+
+def net_sockets(proc, pid):
+    """Kernel INET sockets (tcp, udp, raw; v4 and v6) process <pid> holds."""
+    inet = set()
+    for table in INET_TABLES:
+        try:
+            lines = (proc / str(pid) / "net" / table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        inet.update("socket:[" + line.split()[9] + "]" for line in lines if len(line.split()) > 9)
+    held = set()
+    try:
+        descriptors = list((proc / str(pid) / "fd").iterdir())
+    except OSError:
+        return held
+    for descriptor in descriptors:
+        try:
+            target = os.readlink(descriptor)
+        except OSError:
+            continue
+        if target in inet:
+            held.add(target)
+    return held
+
+
+class SocketSampler(threading.Thread):
+    """The most kernel INET sockets the server's processes (its session; not
+    the stack's daemons) held at once while the client phase ran."""
+
+    def __init__(self, system, server, interval=POLL):
+        super().__init__(daemon=True)
+        # `server()` is the current server process: a plugin may restart it during the client phase.
+        self.system, self.server, self.interval = system, server, interval
+        self.stopped = threading.Event()
+        self.maximum, self.samples, self.errors = 0, 0, []
+
+    def sample(self):
+        held = set()
+        for pid in self.system.session_pids(self.server()):
+            held |= net_sockets(self.system.proc, pid)
+        self.maximum = max(self.maximum, len(held))
+        self.samples += 1
+
+    def run(self):
+        while not self.stopped.wait(self.interval):
+            try:
+                self.sample()
+            except Exception as error:
+                self.errors.append(str(error))
+
+    def __enter__(self):
+        self.sample()
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stopped.set()
+        self.join()
+
+
+class System:
+    """Commands and resources of the case in the guest; cleanup() releases what it acquired."""
+
+    def __init__(self, commands, root=Path("/"), caladan=None, is_mount=os.path.ismount):
+        self.cmd, self.root, self.caladan_class, self.is_mount = commands, Path(root), caladan, is_mount
+        self.proc = self.root / "proc"
+        self.namespaces = {}
+        self.mounts = []
+        self.tracked = {}
+        self.caladan = None
+
+    def path(self, text):
+        return self.root / str(text).lstrip("/")
+
+    def call(self, argv, name="command", seconds=30, check=True):
+        return self.cmd.output(argv, name, seconds, check=check)[1]
+
+    def status(self, argv, name="command", seconds=30):
+        return self.cmd.output(argv, name, seconds, check=False)[0]
+
+    def start(self, argv, name, env=None, cwd=None):
+        return self.cmd.start(argv, name, env=env, cwd=cwd)
+
+    def run(self, argv, name, seconds, env=None, check=False):
+        proc, log = self.start(argv, name, env=env)
+        code = self.cmd.wait(proc, seconds)
+        text = Path(log).read_text(errors="replace")
+        require(not check or code == 0, f"{name} failed ({code}): {text[-TAIL:]}")
+        return code, text
+
+    def wait(self, proc, seconds):
+        return self.cmd.wait(proc, seconds)
+
+    def owner(self, proc):
+        return next(o for p, o in self.cmd.owned if p is proc)
+
+    def signal(self, proc, sig):
+        if proc.poll() is None:
+            process.signal_exact(self.owner(proc), sig)
+
+    def session_pids(self, proc):
+        return [member["pid"] for member in process.session_members(self.owner(proc))]
+
+    @staticmethod
+    def in_namespace(namespace, argv):
+        return ["ip", "netns", "exec", namespace, *argv] if namespace else list(argv)
+
+    @staticmethod
+    def pinned(cpus, argv):
+        return ["taskset", "-c", stacks.cpu_list(cpus), *argv]
+
+    def add_namespace(self, name):
+        path = self.path("/run/netns") / name
+        require(not path.exists(), f"network namespace {name} already exists")
+        with defer_cancellation():
+            self.namespaces[name] = None
+            self.call(["ip", "netns", "add", name], "netns-add")
+            self.namespaces[name] = path.stat().st_ino
+
+    def mount_hugetlbfs(self, mountpoint, kib):
+        path = self.path(mountpoint)
+        path.mkdir(parents=True, exist_ok=True)
+        if not self.is_mount(path):
+            self.call(["mount", "-t", "hugetlbfs", "-o", f"pagesize={kib}K", "stackbench-hugetlbfs", str(path)],
+                      "hugetlbfs-mount")
+            self.mounts.append(path)
+        self.tracked[path] = {p.name for p in path.iterdir()}
+
+    def load_caladan(self, modules):
+        require(self.caladan_class is not None, "no Caladan module support in this phase")
+        self.caladan = self.caladan_class(modules, run=lambda argv, timeout=60: self.call(argv, argv[0], timeout),
+                                          sysfs=self.path("/sys"), dev=self.path("/dev"))
+        self.caladan.load()
+
+    def cleanup(self, seconds=60):
+        """Release everything, each step even if another failed; returns the errors."""
+        errors = []
+        self.cmd.deadline = time.monotonic() + seconds
+        stopped = False
+        try:
+            self.cmd.cleanup()
+            stopped = True
+        except Exception as error:
+            errors.append(f"processes: {error}")
+        for name, inode in reversed(list(self.namespaces.items())):
+            try:
+                path = self.path("/run/netns") / name
+                if inode is None:
+                    require(not path.exists(), f"creation of namespace {name} is unconfirmed")
+                    continue
+                require(stopped, f"namespace {name} kept: processes may remain")
+                require(path.stat().st_ino == inode, f"namespace {name} changed identity")
+                require(not self.call(["ip", "netns", "pids", name], "netns-pids").strip(),
+                        f"namespace {name} has processes the case does not own")
+                self.call(["ip", "netns", "del", name], "netns-del")
+                require(not path.exists(), f"namespace {name} remains")
+            except Exception as error:
+                errors.append(f"namespace {name}: {error}")
+        if self.caladan is not None:
+            if stopped:
+                self.caladan.unload()
+                errors += [f"caladan: {e}" for e in self.caladan.errors]
+            else:
+                errors.append("caladan: modules kept: processes may remain")
+        for path, before in self.tracked.items():
+            try:
+                for entry in path.iterdir():
+                    if entry.name not in before:
+                        require(entry.is_file() and not entry.is_symlink(), f"unexpected hugepage object {entry}")
+                        entry.unlink()
+            except Exception as error:
+                errors.append(f"hugepage files {path}: {error}")
+        for path in reversed(self.mounts):
+            try:
+                self.call(["umount", str(path)], "hugetlbfs-umount")
+                require(not self.is_mount(path), f"{path} is still mounted")
+            except Exception as error:
+                errors.append(f"mount {path}: {error}")
+        return errors
+
+
+class Running:
+    def __init__(self, proc, log):
+        self.proc, self.log = proc, log
+
+    @property
+    def pid(self):
+        return self.proc.pid
+
+
+class CaseRunner:
+    def __init__(self, spec, system, guest_plugin, out=Path(GUEST_OUT), work=None, sleep=time.sleep):
+        require(spec.get("schema") == SCHEMA, "unknown case spec schema")
+        self.spec, self.system, self.plugin, self.sleep = spec, system, guest_plugin, sleep
+        self.out = Path(out)
+        self.work = Path(work) if work else self.out.parent / "work"
+        self.case = spec["case"]
+        self.net = spec["network"]
+        self.stack, self.kind = self.case["stack"], self.case["kind"]
+        self.budget = interface.Budget(**spec["budget"])
+        self.ctx = None
+        self.daemon = None
+        self.record = dict(name=self.case["name"], kind=self.kind, stack=self.stack, owners=self.case["owners"],
+                           native_owners=self.case["native_owners"], passed=False, problems=[], steps={})
+
+    # -- steps ---------------------------------------------------------------
+
+    def step(self, name, function, *args):
+        started = time.monotonic()
+        try:
+            return function(*args)
+        finally:
+            self.record["steps"][name] = round(time.monotonic() - started, 3)
+
+    def identify(self):
+        """Both VFs by guest PCI address; their interfaces from sysfs."""
+        self.system.call(["modprobe", VF_DRIVER], "modprobe")
+        found = {}
+        for role in ("server", "client"):
+            expected = self.spec["vfs"][role]
+            device = self.system.path("/sys/bus/pci/devices") / expected["pci"]
+            end = time.monotonic() + DEVICE_SECONDS
+            while not ((device / "driver").exists() and (device / "net").is_dir() and any((device / "net").iterdir())):
+                require(time.monotonic() < end, f"{role} VF {expected['pci']}: no {VF_DRIVER} network interface")
+                self.sleep(POLL)
+            driver = Path(os.readlink(device / "driver")).name
+            require(driver == VF_DRIVER, f"{role} VF {expected['pci']} is bound to {driver}, not {VF_DRIVER}")
+            vendor, product = ((device / key).read_text().strip() for key in ("vendor", "device"))
+            require(vendor == expected["vendor"] and product == expected["device"],
+                    f"{role} VF {expected['pci']} is {vendor}:{product}, not {expected['vendor']}:{expected['device']}")
+            names = sorted(p.name for p in (device / "net").iterdir())
+            require(len(names) == 1, f"{role} VF {expected['pci']} has interfaces {names}")
+            mac = (device / "net" / names[0] / "address").read_text().strip()
+            require(mac == expected["mac"], f"{role} VF {expected['pci']} has MAC {mac}, not {expected['mac']}")
+            found[role] = dict(pci=expected["pci"], driver=driver, vendor=vendor, device=product,
+                               interface=names[0], mac=mac)
+        self.record["vfs"] = found
+        return found
+
+    def network(self, vfs):
+        server, client = vfs["server"]["interface"], vfs["client"]["interface"]
+        ns = ["ip", "netns", "exec", CLIENT_NAMESPACE]
+        call = self.system.call
+        for name in (server, client):
+            call(["ip", "link", "set", name, "down"], "ip-link")
+            call(["ip", "addr", "flush", "dev", name], "ip-addr")
+        self.system.path(f"/proc/sys/net/ipv6/conf/{server}/disable_ipv6").write_text("1\n")
+        stack_platform.server_interface(self.stack, self.case["owners"], self.system, server)
+        self.system.add_namespace(CLIENT_NAMESPACE)
+        call(["ip", "link", "set", client, "netns", CLIENT_NAMESPACE], "ip-link")
+        call([*ns, "sysctl", "-w", f"net.ipv6.conf.{client}.disable_ipv6=1"], "sysctl")
+        call([*ns, "ethtool", "-L", client, "combined", str(CLIENT_QUEUES)], "ethtool-queues")
+        stack_platform.offloads_off(self.system, client, CLIENT_OFFLOADS, prefix=ns)
+        call(["ip", "-n", CLIENT_NAMESPACE, "addr", "add", f"{self.net['client']}/{self.net['prefix']}", "dev", client],
+             "ip-addr")
+        call(["ip", "-n", CLIENT_NAMESPACE, "link", "set", client, "up"], "ip-link")
+        call(["ip", "-n", CLIENT_NAMESPACE, "link", "set", "lo", "up"], "ip-link")
+        call(["ip", "link", "set", server, "up"], "ip-link")
+        call(["ip", "addr", "add", f"{self.net['server']}/{self.net['prefix']}", "dev", server], "ip-addr")
+        # Linux owns the VF until here: reachability is checked before any userspace stack takes it.
+        end = time.monotonic() + REACHABLE_SECONDS
+        while self.system.status([*ns, "ping", "-c", "2", "-W", "2", self.net["server"]], "ping", 15) != 0:
+            require(time.monotonic() < end, f"{self.net['server']} unreachable from the client namespace")
+            self.sleep(1)
+        self.record["reachable"] = True
+        if self.stack not in stacks.KERNEL_SOCKETS:
+            call(["ip", "addr", "del", f"{self.net['server']}/{self.net['prefix']}", "dev", server], "ip-addr")
+
+    def paths(self):
+        paths = self.spec["paths"]
+        return {**paths.get("passthru", {}), **paths.get("framework", {})}
+
+    def platform(self, vfs):
+        record = self.record.setdefault("platform", {})
+        stack_platform.setup(self.stack, self.case["owners"], self.system, vfs["server"]["interface"],
+                             vfs["server"]["mac"], self.paths(), record)
+        directory = self.work / "native"
+        directory.mkdir(parents=True, exist_ok=True)
+        native = stack_native.configure(self.stack, self.case["owners"], directory, self.paths(),
+                                        vfs["server"]["interface"], (self.spec["plugin"]["ports"] or [0])[0],
+                                        self.spec.get("options"))
+        self.record["native"] = native.to_json()
+        return native
+
+    def start_daemon(self, native):
+        daemon = native.daemon
+        if daemon is None:
+            return
+        env = interface.base_environment()
+        proc, log = self.system.start(self.system.pinned(daemon.cpus, daemon.argv), "daemon", env=env)
+        self.daemon = Running(proc, log)
+        end = time.monotonic() + stack_native.DAEMON_READY_SECONDS
+        while not stack_native.daemon_ready(daemon, Path(log).read_text(errors="replace"), self.system.root):
+            require(proc.poll() is None, f"{self.stack} daemon exited ({proc.returncode}) before ready: {tail(log)}")
+            require(time.monotonic() < end, f"{self.stack} daemon not ready in "
+                    f"{stack_native.DAEMON_READY_SECONDS} s: {tail(log)}")
+            self.sleep(POLL)
+        evidence = stack_native.after_ready(daemon, lambda argv: self.system.call(argv, "daemon-cli", 15))
+        self.record["daemon"] = dict(argv=daemon.argv, cpus=daemon.cpus, pid=proc.pid, **evidence)
+
+    def context(self, vfs, native):
+        paths = self.spec["paths"]
+        directory = self.work / "plugin"
+        directory.mkdir(parents=True, exist_ok=True)
+        return interface.Context(
+            self, case=dict(self.case, benchmark=self.spec["benchmark"]), config=self.spec["plugin"]["config"],
+            paths=dict(variant=paths["variant"], roots=paths.get("roots", {}), passthru=paths.get("passthru", {})),
+            ports=list(self.spec["plugin"]["ports"]), server_address=self.net["server"],
+            client_address=self.net["client"], prefix=self.net["prefix"], server_interface=vfs["server"]["interface"],
+            client_interface=vfs["client"]["interface"], client_namespace=CLIENT_NAMESPACE,
+            cpus=stacks.roles(self.stack, self.case["native_owners"]), native=native.to_json(), budget=self.budget,
+            out=self.out / "case", top=self.out / "top", work=directory)
+
+    def counters(self):
+        text = self.system.call(["ip", "-n", CLIENT_NAMESPACE, "-j", "-s", "link", "show", "dev",
+                                 self.record["vfs"]["client"]["interface"]], "client-counters")
+        stats = json.loads(text)[0]["stats64"]
+        return dict(rx_bytes=stats["rx"]["bytes"], rx_packets=stats["rx"]["packets"],
+                    tx_bytes=stats["tx"]["bytes"], tx_packets=stats["tx"]["packets"])
+
+    def start_server(self):
+        server = self.plugin.server(self.ctx)
+        require(isinstance(server, interface.Server), "the plugin's server() must return a plugin.Server")
+        argv = self.ctx.server_argv(server.argv)
+        proc, log = self.system.start(argv, "server", env=self.ctx.environment(server.env), cwd=server.cwd)
+        self.ctx.server = Running(proc, log)
+        self.record["server"] = dict(argv=argv, pid=proc.pid)
+        return proc
+
+    def serve(self):
+        proc = self.start_server()
+        started, end = time.monotonic(), time.monotonic() + self.budget.ready
+        while not self.plugin.ready(self.ctx):
+            require(proc.poll() is None, f"the server exited ({proc.returncode}) before it was ready: "
+                    f"{self.server_output()}")
+            require(time.monotonic() < end, f"the server was not ready in {self.budget.ready} s")
+            self.sleep(POLL)
+        self.record["steps"]["ready"] = round(time.monotonic() - started, 3)
+        before = self.counters()
+        with SocketSampler(self.system, lambda: self.ctx.server.proc) as sampler:
+            result = self.step("client", self.plugin.client, self.ctx)
+        after = self.counters()
+        delta = {key: after[key] - before[key] for key in COUNTERS}
+        self.record["client_vf"] = dict(before=before, after=after, delta=delta)
+        self.record["server_kernel_inet_sockets"] = sampler.maximum
+        self.record["socket_samples"] = dict(count=sampler.samples, errors=sampler.errors[-5:])
+        problems = [f"client VF {key} did not grow ({before[key]} -> {after[key]})" for key in COUNTERS
+                    if delta[key] <= 0]
+        if self.stack in stacks.KERNEL_SOCKETS:
+            if sampler.maximum < 1:
+                problems.append(f"the {self.stack} server held no kernel INET socket while serving")
+        elif sampler.maximum:
+            problems.append(f"the {self.stack} server held {sampler.maximum} kernel INET sockets while serving")
+        problems += self.step("stop", self.plugin.stop, self.ctx) or []
+        problems += self.step("verdict", self.plugin.verdict, self.ctx, result) or []
+        return problems
+
+    def refuse(self):
+        proc = self.start_server()
+        served, probes, end = False, 0, time.monotonic() + self.budget.refuse
+        while proc.poll() is None and time.monotonic() < end:
+            probes += 1
+            served = self.plugin.ready(self.ctx) or served
+            self.sleep(POLL)
+        exited = proc.poll() is not None
+        if not exited:
+            self.stop_server(SIGKILL, 10)
+        record = dict(refused=exited and proc.returncode != 0 and not served, served=served,
+                      exit_status=proc.returncode if exited else None, diagnostic=self.server_output(), probes=probes)
+        self.record.update(record)
+        problems = [] if record["refused"] else [
+            f"the server did not refuse {self.case['owners']} owners: "
+            + ("it served" if served else f"exit status {record['exit_status']}" if exited
+               else f"still running after {self.budget.refuse} s")]
+        problems += self.step("refusal", self.plugin.refusal, self.ctx, record) or []
+        return problems
+
+    def execute(self):
+        vfs = self.step("identify", self.identify)
+        self.step("network", self.network, vfs)
+        native = self.step("platform", self.platform, vfs)
+        self.step("daemon", self.start_daemon, native)
+        self.ctx = self.context(vfs, native)
+        self.step("prepare", self.plugin.prepare, self.ctx)
+        problems = self.serve() if self.kind == "serve" else self.refuse()
+        self.record["problems"] += problems
+        self.record["passed"] = not problems
+
+    # -- the plugin's context ------------------------------------------------
+
+    def in_namespace(self, namespace, argv):
+        return self.system.in_namespace(namespace, argv)
+
+    def pinned(self, cpus, argv):
+        return self.system.pinned(cpus, argv)
+
+    def start(self, argv, name, env=None, cwd=None):
+        return self.system.start(argv, name, env=env, cwd=cwd)
+
+    def run(self, argv, name, seconds, env=None, check=False):
+        return self.system.run(argv, name, seconds, env=env, check=check)
+
+    def wait(self, proc, seconds):
+        return self.system.wait(proc, seconds)
+
+    def signal(self, proc, sig):
+        self.system.signal(proc, sig)
+
+    def stop_server(self, sig=SIGTERM, seconds=None):
+        proc = self.ctx.server.proc
+        self.system.signal(proc, sig)
+        return self.system.wait(proc, seconds or self.budget.stop)
+
+    def restart_server(self, sig=SIGTERM, seconds=None):
+        code = self.stop_server(sig, seconds)
+        self.start_server()
+        return code
+
+    def server_output(self):
+        return tail(self.ctx.server.log) if self.ctx and self.ctx.server else ""
+
+    def remaining(self):
+        return max(0.0, self.system.cmd.deadline - time.monotonic())
+
+    # -- whole case ----------------------------------------------------------
+
+    def cleanup(self):
+        errors = []
+        if self.ctx is not None:
+            try:
+                self.plugin.cleanup(self.ctx)
+            except Exception as error:
+                errors.append(f"plugin cleanup: {error}")
+        errors += self.system.cleanup(self.spec["timeouts"]["cleanup"])
+        self.record["cleanup"] = dict(passed=not errors, errors=errors)
+        if errors:
+            self.record["passed"] = False
+
+    def run_case(self, seconds=None):
+        """Run the case within `seconds` (then cleanup) and return its record."""
+        for directory in (self.out / "guest", self.out / "case", self.out / "top", self.work):
+            directory.mkdir(parents=True, exist_ok=True)
+        self.record["guest"] = dict(kernel=os.uname().release)
+        try:
+            with cancellation(seconds):
+                self.execute()
+        except BaseException as error:
+            self.record.update(passed=False, error=str(error) or type(error).__name__,
+                               traceback=traceback.format_exc())
+        finally:
+            with defer_cancellation():
+                try:
+                    self.cleanup()
+                except Exception as error:
+                    self.record.update(passed=False, cleanup=dict(passed=False, errors=[f"cleanup: {error}"]))
+                save(self.out / "guest" / "case.json", self.record)
+        return self.record
+
+
+def load_plugin(path):
+    """PLUGIN of a guest root's GUEST_MODULE; its directory also holds the plugin's helper modules."""
+    path = Path(path)
+    require(path.is_absolute() and path.is_file(), f"plugin guest module {path} is missing")
+    sys.path.insert(0, str(path.parent))
+    module_spec = importlib.util.spec_from_file_location("stackbench_plugin_guest", path)
+    module = importlib.util.module_from_spec(module_spec)
+    module_spec.loader.exec_module(module)
+    guest_plugin = getattr(module, "PLUGIN", None)
+    require(isinstance(guest_plugin, interface.GuestPlugin), f"{path} defines no PLUGIN (a plugin.GuestPlugin)")
+    return guest_plugin
+
+
+def main(spec_path, caladan=None):
+    spec = json.loads(Path(spec_path).read_text())
+    out = Path(spec.get("out", GUEST_OUT))
+    (out / "guest/logs").mkdir(parents=True, exist_ok=True)
+    os.sched_setaffinity(0, {stacks.OBSERVER})
+    seconds = spec["timeouts"]["guest"]
+    commands = process.Commands(out / "guest/logs", time.monotonic() + seconds)
+    runner = CaseRunner(spec, System(commands, caladan=caladan), None, out)
+    try:
+        runner.plugin = load_plugin(spec["plugin"]["module"])
+    except Exception as error:
+        runner.record.update(error=f"plugin: {error}", cleanup=dict(passed=True, errors=[]))
+        save(out / "guest" / "case.json", runner.record)
+        return 1
+    record = runner.run_case(seconds)
+    print(json.dumps({k: record.get(k) for k in ("name", "passed", "error", "problems")}))
+    return 0 if record["passed"] else 1
+
+
+__all__ = ["CaseRunner", "Failure", "System", "load_plugin", "main", "net_sockets"]

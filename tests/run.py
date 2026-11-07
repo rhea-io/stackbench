@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Stackbench live test framework: `tests/run.py boot --kernel K --out DIR`."""
+"""Stackbench live test framework.
+
+    tests/run.py boot --kernel K --out DIR
+    tests/run.py --benchmark B (--all | --backend V ...) --workers 1,2 [--plan [--json]] --pf PF --out DIR
+"""
 from pathlib import Path
 import sys
 

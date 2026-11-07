@@ -1,0 +1,213 @@
+"""The matrix plan: cases, their roots (derivations), budgets and timeouts.
+
+Cases are the plugin's variants (all, or --backend's) times the requested
+owner counts; tests/stacks/ decides each case's kind (serve or refuse). A
+case's roots are exactly the derivations its guest gets: the guest system and
+agent of the kernel, the plugin's guest roots, the variant and the passthru
+paths and framework derivations its stack needs. The plan JSON depends only on
+the checkout and the arguments (no host facts, no clock).
+"""
+from dataclasses import asdict, dataclass
+
+from .nix import attribute
+from .plugin import Budget, Case
+from .process import require
+import stacks
+
+HOST_TOOLS = ("qemu", "squashfsTools", "utilLinux", "iproute2", "kmod")
+GUEST_MEMORY_GIB = 32
+
+# The framework's own seconds per case, beside the plugin's budget.
+LEASE_SECONDS = 90          # admission, VF creation and binding
+RELEASE_SECONDS = 90        # VF deletion and host verification
+GUEST_SETUP_SECONDS = 180   # VF identity, network, stack platform
+DAEMON_SECONDS = 60         # the stack's daemon until ready (tests/stacks/native.py)
+GUEST_CLEANUP_SECONDS = 60  # the guest's cleanup
+AGENT_MARGIN_SECONDS = 30
+FETCH_SECONDS = 120
+SHUTDOWN_SECONDS = 60
+VM_CLOSE_SECONDS = 60
+MATRIX_SECONDS = 120        # lock, admission, summary
+MAX_PLUGIN_SECONDS = 3 * 3600
+MAX_CASE_SECONDS = 4 * 3600
+
+
+def parse_workers(text):
+    try:
+        workers = [int(part) for part in str(text).split(",")]
+    except ValueError:
+        workers = None
+    require(workers and len(set(workers)) == len(workers) and all(n in stacks.REQUESTABLE for n in workers),
+            f"--workers {text!r}: owner counts from {', '.join(map(str, stacks.REQUESTABLE))}, without repeats")
+    return workers
+
+
+def select(plugin, everything, backends):
+    """The selected variants in the plugin's order; unknown or unsupported names are refused by name."""
+    if everything:
+        return list(plugin.variants)
+    names = list(dict.fromkeys(name for value in backends or () for name in value.split(",") if name))
+    require(names, "select variants with --all or --backend")
+    known = {v.name for v in plugin.variants}
+    problems = []
+    for name in names:
+        if name in known:
+            continue
+        if name in stacks.STACKS:
+            problems.append(f"benchmark {plugin.name} does not support stack {name!r}")
+        else:
+            problems.append(f"unknown stack or variant {name!r} for benchmark {plugin.name}")
+    require(not problems, "; ".join(problems) + f" (variants: {', '.join(v.name for v in plugin.variants)})")
+    return [v for v in plugin.variants if v.name in names]
+
+
+def make_cases(plugin, variants, workers, flamegraphs=False):
+    cases = []
+    for variant in variants:
+        if not variant.per_owner:
+            cases.append(Case(plugin.name, variant.name, variant, None, "serve",
+                              stacks.native_owners(variant.stack, 1), flamegraphs))
+            continue
+        for owners in workers:
+            cases.append(Case(plugin.name, f"{variant.name}-{owners}", variant, owners,
+                              stacks.case_kind(variant.stack, owners), stacks.native_owners(variant.stack, owners),
+                              flamegraphs))
+    return cases
+
+
+@dataclass(frozen=True)
+class Timeouts:
+    """Every bound of one case, derived from the plugin's budget and the framework's own steps."""
+    plugin: int
+    guest: int      # the guest's case phase until its cleanup
+    agent: int      # the agent's run of the phase, cleanup included
+    case: int       # the whole case on the host
+    boot: int
+
+    def to_json(self):
+        return asdict(self) | dict(cleanup=GUEST_CLEANUP_SECONDS, fetch=FETCH_SECONDS, shutdown=SHUTDOWN_SECONDS,
+                                   lease=LEASE_SECONDS, release=RELEASE_SECONDS)
+
+
+def timeouts(case, budget, boot_seconds):
+    require(isinstance(budget, Budget), f"{case.name}: the plugin's budget is not a plugin.Budget")
+    values = asdict(budget)
+    require(all(type(v) is int and v >= 0 for v in values.values()), f"{case.name}: budget seconds must be integers >= 0")
+    needed = ("refuse",) if case.kind == "refuse" else ("ready", "client", "stop")
+    require(all(values[k] > 0 for k in needed), f"{case.name}: budget {', '.join(needed)} must be positive")
+    plugin = budget.seconds(case.kind)
+    require(plugin <= MAX_PLUGIN_SECONDS, f"{case.name}: the plugin's budget of {plugin} s exceeds {MAX_PLUGIN_SECONDS} s")
+    guest = GUEST_SETUP_SECONDS + DAEMON_SECONDS + plugin
+    agent = guest + GUEST_CLEANUP_SECONDS + AGENT_MARGIN_SECONDS
+    total = (LEASE_SECONDS + boot_seconds + agent + FETCH_SECONDS + SHUTDOWN_SECONDS + VM_CLOSE_SECONDS
+             + RELEASE_SECONDS)
+    require(total <= MAX_CASE_SECONDS, f"{case.name}: {total} s per case exceed {MAX_CASE_SECONDS} s")
+    return Timeouts(plugin=plugin, guest=guest, agent=agent, case=total, boot=boot_seconds)
+
+
+def matrix_seconds(all_timeouts, requested=None):
+    needed = MATRIX_SECONDS + sum(t.case for t in all_timeouts)
+    require(requested is None or requested >= needed,
+            f"the matrix needs {needed} s, --timeout gives {requested} s")
+    return requested or needed
+
+
+# ---------------------------------------------------------------------------
+# Roots
+# ---------------------------------------------------------------------------
+
+def root_requests(plugin, cases, kernel):
+    """{key: (flake attribute path, passthru names)} of every derivation the run uses,
+    and per case the keys of its guest roots."""
+    requests = {f"host.{tool}": (("tests", "hostTools", tool), ()) for tool in HOST_TOOLS}
+    requests["guest.system"] = (("tests", "systems", kernel), ())
+    requests["guest.agent"] = (("tests", "agent"), ())
+    per_case = {}
+    for case in cases:
+        keys = ["guest.system", "guest.agent"]
+        for name in stacks.framework_roots(case.stack):
+            requests[f"framework.{name}"] = (("tests", name, kernel), ())
+            keys.append(f"framework.{name}")
+        roots = plugin.case_roots(case)
+        require(roots[:1] == plugin.guest_roots[:1], f"{case.name}: the plugin's guest module root must come first")
+        for name in roots:
+            requests[f"plugin.{attribute(name)}"] = (plugin.attribute + (name,), ())
+            keys.append(f"plugin.{name}")
+        requests[f"variant.{case.variant.name}"] = (case.variant.attribute, stacks.guest_roots(case.stack))
+        keys.append(f"variant.{case.variant.name}")
+        per_case[case.name] = keys
+    return requests, per_case
+
+
+DESCRIBE = ("let d = v: { drv = v.drvPath; output = v.outputName; path = v.outPath; }; "
+            "p = v: names: builtins.listToAttrs (map (n: { name = n; value = d v.${n}; }) "
+            "(builtins.filter (n: v ? ${n} && v.${n} != null) names)); in x: { ")
+
+
+def describe_expression(requests):
+    """--apply expression over one top-level flake attribute: {key: {drv, output, path, passthru}}."""
+    items = []
+    for key, (path, passthru) in sorted(requests.items()):
+        value = "(x" + "".join(f'."{attribute(part)}"' for part in path[1:]) + ")"
+        names = " ".join(f'"{attribute(name)}"' for name in passthru)
+        items.append(f'"{key}" = d {value} // {{ passthru = p {value} [ {names} ]; }};')
+    return DESCRIBE + " ".join(items) + " }"
+
+
+def evaluate(nix, requests):
+    """Evaluate the requests, one evaluation per top-level flake attribute."""
+    groups = {}
+    for key, (path, passthru) in requests.items():
+        groups.setdefault(attribute(path[0]), {})[key] = (path, passthru)
+    entries = {}
+    for top, group in sorted(groups.items()):
+        entries.update(nix.eval(top, describe_expression(group)))
+    require(set(entries) == set(requests), "evaluation did not describe every root")
+    return entries
+
+
+def flat_entries(entries):
+    """{name: {drv, output, path}} including passthru entries as <key>.<name>."""
+    flat = {}
+    for key, entry in entries.items():
+        flat[key] = {k: entry[k] for k in ("drv", "output", "path")}
+        for name, sub in entry.get("passthru", {}).items():
+            flat[f"{key}.{name}"] = sub
+    return flat
+
+
+def case_root_keys(entries, keys):
+    out = []
+    for key in keys:
+        out.append(key)
+        out += [f"{key}.{name}" for name in sorted(entries[key].get("passthru", {}))]
+    return out
+
+
+def plan_json(plugin, kernel_version, workers, cases, entries, per_case):
+    flat = flat_entries(entries)
+    host = sorted({flat[k]["drv"] for k in flat if k.startswith("host.")})
+    listed = []
+    for case in cases:
+        roots = sorted({flat[k]["drv"] for k in case_root_keys(entries, per_case[case.name])})
+        listed.append(dict(name=case.name, variant=case.variant.name, owners=case.owners, kind=case.kind, roots=roots))
+    return dict(benchmark=plugin.name, kernel=kernel_version, workers=list(workers), host_roots=host, cases=listed)
+
+
+def time_plan(plan, all_timeouts, total, build_seconds, image_seconds):
+    lines = [f"plan: {plan['benchmark']} on guest kernel {plan['kernel']}, owners {','.join(map(str, plan['workers']))}, "
+             f"{len(plan['cases'])} cases"]
+    width = max([len(c["name"]) for c in plan["cases"]] + [4])
+    lines.append(f"  {'case':<{width}}  {'variant':<12} owners  kind    plugin s  case s  roots")
+    for case, t in zip(plan["cases"], all_timeouts):
+        owners = "-" if case["owners"] is None else str(case["owners"])
+        lines.append(f"  {case['name']:<{width}}  {case['variant']:<12} {owners:<6}  {case['kind']:<6}  "
+                     f"{t.plugin:>8}  {t.case:>6}  {len(case['roots'])}")
+    lines.append(f"time plan per case: lease {LEASE_SECONDS} + boot <= {all_timeouts[0].boot if all_timeouts else 0} + guest "
+                 f"(setup {GUEST_SETUP_SECONDS} + daemon {DAEMON_SECONDS} + plugin + cleanup {GUEST_CLEANUP_SECONDS} "
+                 f"+ margin {AGENT_MARGIN_SECONDS}) + fetch {FETCH_SECONDS} + shutdown {SHUTDOWN_SECONDS} "
+                 f"+ VM cleanup {VM_CLOSE_SECONDS} + release {RELEASE_SECONDS} s")
+    lines.append(f"privileged phase: at most {total} s ({MATRIX_SECONDS} s of it for the lock, admission and summary); "
+                 f"before it each Nix evaluation or build at most {build_seconds} s, each store image {image_seconds} s")
+    lines.append(f"host roots: {len(plan['host_roots'])}")
+    return "\n".join(lines)

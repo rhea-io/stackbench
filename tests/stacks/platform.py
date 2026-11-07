@@ -1,0 +1,89 @@
+"""Per-stack guest platform setup, done through the case phase's guest system.
+
+The guest object (tests/guest/agent/case.py System) runs the commands and owns
+every resource it creates, which its cleanup releases in reverse order:
+    call(argv, name)            bounded command, returns its output
+    path(text)                  the guest path (tests use a temporary root)
+    add_namespace(name)         a new network namespace
+    mount_hugetlbfs(path, kib)  a hugetlbfs mount (files created in it are removed)
+    load_caladan(modules)       Caladan's fake_idle and ksched (unloaded ksched first)
+"""
+import json
+import re
+
+from . import (DPDK, HUGEPAGE_MOUNTS, HUGEPAGES, PREFIX, RDMA_MODULES, SERVER_ADDRESS, native_owners, require)
+from .native import MTCP_NAMESPACE, MTCP_PORT
+
+GVISOR_OFFLOADS = ("tso", "gso", "gro", "lro")
+OFFLOAD_FEATURES = {"tso": "tcp-segmentation-offload", "gso": "generic-segmentation-offload",
+                    "gro": "generic-receive-offload", "lro": "large-receive-offload", "tx": "tx-checksumming"}
+CALADAN_SYSCTLS = ("vm.max_map_count=16777216", "kernel.shm_rmid_forced=1")
+
+
+def offloads_off(guest, interface, offloads, prefix=()):
+    """Turn the offloads off and verify ethtool reports each one off."""
+    arguments = [word for offload in offloads for word in (offload, "off")]
+    guest.call([*prefix, "ethtool", "-K", interface, *arguments], "ethtool-offloads")
+    features = guest.call([*prefix, "ethtool", "-k", interface], "ethtool-features")
+    for offload in offloads:
+        feature = OFFLOAD_FEATURES[offload]
+        require(re.search(rf"^{feature}: off(?: \[fixed\])?$", features, re.M),
+                f"{interface}: {feature} is not off")
+
+
+def server_interface(stack, owners, guest, interface):
+    """The server VF's queues and offloads, while it still has its kernel address."""
+    guest.call(["ethtool", "-L", interface, "combined", str(native_owners(stack, owners))], "ethtool-queues")
+    if stack == "gvisor":
+        # AF_PACKET receives wire frames; Netstack rejects aggregated ones.
+        offloads_off(guest, interface, GVISOR_OFFLOADS)
+
+
+def hugepages(stack, guest, record):
+    """Check the pages the case's kernel parameters reserved and mount them."""
+    for size, count in sorted(HUGEPAGES[stack].items()):
+        path = guest.path(f"/sys/kernel/mm/hugepages/hugepages-{size}kB/nr_hugepages")
+        reserved = int(path.read_text())
+        require(reserved == count, f"{reserved} guest {size} kB hugepages reserved, {count} expected")
+        guest.mount_hugetlbfs(HUGEPAGE_MOUNTS[size], size)
+        record.setdefault("hugepages", {})[str(size)] = dict(count=count, mount=HUGEPAGE_MOUNTS[size])
+
+
+def discovery_namespace(guest, interface, mac, record):
+    """mTCP finds its port by name, address and MAC in its namespace: a dummy
+    interface carries them, and the VF, without a kernel address, joins it."""
+    namespace = MTCP_NAMESPACE
+    guest.add_namespace(namespace)
+    for tail in (["link", "set", "lo", "up"], ["link", "add", MTCP_PORT, "type", "dummy"],
+                 ["link", "set", MTCP_PORT, "address", mac], ["addr", "add", f"{SERVER_ADDRESS}/{PREFIX}", "dev", MTCP_PORT],
+                 ["link", "set", MTCP_PORT, "up"]):
+        guest.call(["ip", "-n", namespace, *tail], "mtcp-namespace")
+    guest.call(["ip", "link", "set", interface, "netns", namespace], "mtcp-namespace")
+    # Moving a netdev resets its IPv6 configuration: disable it before link-up.
+    guest.call(["ip", "netns", "exec", namespace, "sysctl", "-w", f"net.ipv6.conf.{interface}.disable_ipv6=1"],
+               "mtcp-namespace")
+    guest.call(["ip", "-n", namespace, "addr", "flush", "dev", interface], "mtcp-namespace")
+    guest.call(["ip", "-n", namespace, "link", "set", interface, "up"], "mtcp-namespace")
+    addresses = json.loads(guest.call(["ip", "-n", namespace, "-j", "addr", "show", "dev", interface], "mtcp-namespace"))
+    require(not any(entry.get("addr_info") for entry in addresses), f"{interface} keeps a kernel address in {namespace}")
+    record["namespace"] = namespace
+
+
+def setup(stack, owners, guest, interface, mac, paths, record):
+    """The stack's platform after the reachability check and the removal of the
+    server VF's kernel address: RDMA modules and hugepages for DPDK stacks,
+    mTCP's discovery namespace, Caladan's modules."""
+    if stack in DPDK:
+        for module in RDMA_MODULES:
+            guest.call(["modprobe", module], "modprobe")
+        require(list(guest.path("/dev/infiniband").glob("uverbs*")), "no RDMA userspace verbs device")
+        record["rdma_modules"] = list(RDMA_MODULES)
+        hugepages(stack, guest, record)
+    if stack == "mtcp":
+        discovery_namespace(guest, interface, mac, record)
+    if stack == "caladan":
+        modules = paths.get("caladanModules")
+        require(modules, "caladan needs tests.caladanModules in the guest")
+        guest.load_caladan(modules)
+        guest.call(["sysctl", "-w", *CALADAN_SYSCTLS], "sysctl")
+        record["caladan"] = dict(modules=modules, sysctls=list(CALADAN_SYSCTLS))

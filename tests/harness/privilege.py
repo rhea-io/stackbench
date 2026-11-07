@@ -3,9 +3,11 @@
 The unprivileged phase evaluates, builds and plans, writes a manifest into its
 run directory and re-executes run.py under `sudo -n` with --execute-manifest.
 The privileged phase accepts only a manifest of a known kind, written by the
-invoking user into its own run directory and not yet expired, and executes
+invoking user into its own run directory and not yet expired, whose recorded
+sha256 of the harness sources under tests/ still match the files, and executes
 nothing else. Files it creates are handed back to the invoking user.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,12 +21,37 @@ from .process import defer_cancellation, require
 SCHEMA = "stackbench-tests-manifest-v1"
 MANIFEST = "manifest.json"
 FORWARDED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+TESTS = Path(__file__).resolve().parents[1]
 
 
-def write_manifest(run_dir, kind, body, timeout, uid, gid, now=time.time):
+def sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def source_digests(root=TESTS):
+    """sha256 of every Python file under tests/ (the self-tests excepted): what
+    the privileged phase imports, and the plugins' and guest code it delivers."""
+    root = Path(root)
+    files = [p for p in root.rglob("*.py")
+             if not {"selftest", "__pycache__"} & set(p.relative_to(root).parts)]
+    return {str(p.relative_to(root)): sha256(p) for p in sorted(files)}
+
+
+def verify_sources(recorded, root=TESTS):
+    current = source_digests(root)
+    require(isinstance(recorded, dict) and recorded, "manifest records no harness sources")
+    changed = sorted(name for name in set(recorded) | set(current) if recorded.get(name) != current.get(name))
+    require(not changed, "harness sources changed since planning: " + ", ".join(changed))
+
+
+def write_manifest(run_dir, kind, body, timeout, uid, gid, now=time.time, root=TESTS):
     run_dir = Path(run_dir)
     manifest = dict(schema=SCHEMA, kind=kind, run_dir=str(run_dir), owner=dict(uid=uid, gid=gid),
-                    timeout=timeout, expires=now() + timeout, **body)
+                    timeout=timeout, expires=now() + timeout, sources=source_digests(root), **body)
     path = run_dir / MANIFEST
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w") as sink:
@@ -45,7 +72,7 @@ def owned_by(path, uid, what):
     return info
 
 
-def load_manifest(path, kinds, uid, now=time.time):
+def load_manifest(path, kinds, uid, now=time.time, root=TESTS):
     path = Path(path)
     require(path.is_absolute() and path.name == MANIFEST and Path(os.path.realpath(path)) == path,
             f"manifest path must be a canonical .../{MANIFEST}: {path}")
@@ -57,6 +84,7 @@ def load_manifest(path, kinds, uid, now=time.time):
     require(manifest.get("run_dir") == str(path.parent), "manifest belongs to another run directory")
     require(manifest.get("owner", {}).get("uid") == uid, "manifest was written for another user")
     require(now() < manifest.get("expires", 0), "manifest expired")
+    verify_sources(manifest.get("sources"), root)
     return manifest
 
 

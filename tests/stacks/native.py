@@ -1,0 +1,222 @@
+"""Each stack's native configuration in the guest, its daemon and the daemon's readiness.
+
+configure() writes the stack's configuration files into a directory and returns
+a Native: the environment and extra arguments of the server, the daemon to start
+before it (or None), the network namespace the server runs in (mTCP's discovery
+namespace, else None) and whether the server VF keeps its kernel address.
+"""
+from dataclasses import dataclass, field
+from pathlib import Path
+import re
+
+from . import (BROADCAST, CLIENT_ADDRESS, NETMASK, PREFIX, SERVER_ADDRESS, SERVER_PCI, StackError, cpu_list,
+               daemon_cpus, native_owners, options as stack_options, require, roles)
+
+# mTCP finds its port by interface name, address and MAC: a dummy interface of
+# this name in the discovery namespace carries them while DPDK owns the VF.
+MTCP_NAMESPACE = "stackbench-mtcp"
+MTCP_PORT = "mtcp0"
+VPP_APP_SOCKET = "/run/vpp/app_ns_sockets/default"
+TAS_INFO = "/dev/shm/tas_info"
+DAEMON_READY_SECONDS = 60
+# How `show tcp config` prints VPP's timers (format_tcp_cfg, stacks/vpp/src/vnet/tcp/tcp_cli.c).
+VPP_TCP_SHOWN = {"closewait-time": "close_wait time", "finwait2-time": "fin_wait2 time"}
+
+
+@dataclass
+class Daemon:
+    stack: str
+    argv: list
+    cpus: list
+    owners: int
+    directory: str
+    tas_ready: str = "exact"
+    vpp_tcp_timers: dict = None
+    backend_libs: str = None
+
+
+@dataclass
+class Native:
+    stack: str
+    owners: int
+    env: dict = field(default_factory=dict)
+    args: list = field(default_factory=list)
+    daemon: Daemon = None
+    namespace: str = None
+    kernel_address: bool = False
+    files: list = field(default_factory=list)
+
+    def to_json(self):
+        return dict(stack=self.stack, owners=self.owners, env=self.env, args=self.args, namespace=self.namespace,
+                    kernel_address=self.kernel_address, files=self.files,
+                    daemon=None if self.daemon is None else dict(argv=self.daemon.argv, cpus=self.daemon.cpus))
+
+
+def configure(stack, owners, out, paths, server_interface, port, requested=None):
+    """The native configuration of <stack> for <owners> owners (a refusal case's
+    count is clamped to the supported one: the server must refuse by itself),
+    written into <out>. <paths> holds the variant's passthru store paths
+    (backendLibs, custom_dpdk), <server_interface> the server VF's guest
+    interface, <port> the plugin's first listen port."""
+    chosen = stack_options(stack, requested or {})
+    workers = native_owners(stack, owners)
+    out = Path(out)
+    runtime = paths.get("backendLibs")
+    cpus = cpu_list(roles(stack, workers)["target"])
+    native = Native(stack=stack, owners=workers, kernel_address=stack == "linux")
+
+    def write(name, text):
+        path = out / name
+        path.write_text(text)
+        native.files.append(str(path))
+        return str(path)
+
+    def daemon(argv):
+        require(runtime, f"{stack} needs the variant's backendLibs in the guest")
+        return Daemon(stack=stack, argv=argv, cpus=daemon_cpus(stack, workers), owners=workers, directory=str(out),
+                      tas_ready=chosen["tas_ready"], vpp_tcp_timers=chosen["vpp_tcp_timers"], backend_libs=runtime)
+
+    if stack == "ix":
+        # IX reads no port from its configuration; the line names the plugin's.
+        config = write("ix.cfg", f'''host_addr="{SERVER_ADDRESS}/{PREFIX}"
+gateway_addr="{CLIENT_ADDRESS}"
+port={port}
+devices="{SERVER_PCI}"
+cpu=[{cpus}]
+batch=64
+loader_path="/lib64/ld-linux-x86-64.so.2"
+send_buffer=524288
+recv_buffer=524288
+mtu=1500
+rx_descriptor=1024
+tx_descriptor=1024
+maximum_flow=1024
+''')
+        native.args = ["--config", config]
+    elif stack == "mtcp":
+        config = write("mtcp.conf", f'''io = dpdk
+num_cores = {workers}
+core_mask = {(1 << workers) - 1:04x}
+num_mem_ch = 4
+port = {MTCP_PORT}
+max_concurrency = 256
+max_num_buffers = 256
+rcvbuf = 1048576
+sndbuf = 1048576
+mtu = 1500
+rx_descriptor = 2048
+tx_descriptor = 2048
+tcp_timeout = -1
+tcp_timewait = 0
+stat_print = {MTCP_PORT}
+''')
+        native.args = ["--mtcp-config", config]
+        native.namespace = MTCP_NAMESPACE
+    elif stack == "iip":
+        native.args = ["-l", cpus, "--main-lcore", "0", "-a", SERVER_PCI, "--iova-mode", "pa",
+                       "--", "-a", f"0,{SERVER_ADDRESS}", "-e", "0"]
+    elif stack == "seastar":
+        dpdk = paths.get("custom_dpdk")
+        require(dpdk, "seastar needs the variant's custom_dpdk in the guest")
+        pmd = Path(dpdk) / "lib/librte_net_mlx5.so"
+        require(pmd.is_file(), f"Seastar's mlx5 PMD {pmd} is missing")
+        native.env["LD_PRELOAD"] = str(pmd)
+        native.args = ["--reactor-backend", "epoll", "--network-stack", "native", "--dpdk-pmd", "--dhcp", "0",
+                       "--host-ipv4-addr", SERVER_ADDRESS, "--gw-ipv4-addr", CLIENT_ADDRESS,
+                       "--netmask-ipv4-addr", NETMASK, "--smp", str(workers), "--cpuset", cpus,
+                       "--memory", "1G", "--hugepages", "/dev/hugepages", "--hw-fc", "off"]
+    elif stack == "fstack":
+        config = write("fstack.ini", f'''[dpdk]
+lcore_mask=1
+port_list=0
+idle_sleep=0
+allow={SERVER_PCI}
+[kni]
+enable=0
+[port0]
+addr={SERVER_ADDRESS}
+netmask={NETMASK}
+broadcast={BROADCAST}
+gateway={CLIENT_ADDRESS}
+''')
+        native.args = ["--conf=" + config, "--proc-id=0", "--proc-type=primary"]
+    elif stack == "demikernel":
+        config = write("catnip.yaml", f'catnip:\n  my_ipv4_addr: "{SERVER_ADDRESS}"\ndpdk:\n  eal_init: '
+                       f'["stackbench", "-l", "0", "-n", "4", "-a", "{SERVER_PCI}", '
+                       f'"--proc-type=primary", "--huge-dir=/dev/hugepages", "--file-prefix={out.name}"]\n')
+        native.env.update(LIBOS="catnip", CONFIG_PATH=config, MTU="1500", MSS="1460")
+    elif stack == "gvisor":
+        native.env.update(GOMAXPROCS=str(workers), GVISOR_INTERFACE=server_interface,
+                          GVISOR_ADDRESS=f"{SERVER_ADDRESS}/{PREFIX}", GVISOR_GATEWAY=CLIENT_ADDRESS)
+    elif stack == "tas":
+        native.daemon = daemon([f"{runtime}/bin/tas-dp", f"--ip-addr={SERVER_ADDRESS}/{PREFIX}",
+                                f"--fp-cores-max={workers}", "--fp-no-autoscale", "--fp-no-ints",
+                                "--fp-no-xsumoffload", "--shm-len=4294967296",
+                                "--dpdk-extra=-a", "--dpdk-extra=" + SERVER_PCI, "--dpdk-extra=--socket-mem=1024",
+                                "--dpdk-extra=-l", "--dpdk-extra=0," + cpu_list(range(5, 5 + workers)),
+                                "--dpdk-extra=--main-lcore=0"])
+    elif stack == "caladan":
+        config = write("runtime.config", f"host_addr {SERVER_ADDRESS}\nhost_netmask {NETMASK}\n"
+                       f"host_gateway {CLIENT_ADDRESS}\n"
+                       + "".join(f"{key} {workers}\n" for key in ("runtime_kthreads", "runtime_guaranteed_kthreads",
+                                                                  "runtime_spinning_kthreads"))
+                       + "runtime_priority lc\nlog_level 5\n")
+        native.args = ["--config", config]
+        native.daemon = daemon([f"{runtime}/bin/iokerneld", "ias", "noht", f"0-{workers + 1}", "nicpci", SERVER_PCI])
+    elif stack == "vpp":
+        timers = chosen["vpp_tcp_timers"]
+        require(not timers or set(timers) <= set(VPP_TCP_SHOWN), f"VPP TCP timers are {', '.join(VPP_TCP_SHOWN)}")
+        tcp = "tcp { " + " ".join(f"{name} {seconds}" for name, seconds in timers.items()) + " }\n" if timers else ""
+        startup = write("startup.conf", f'''unix {{ nodaemon runtime-dir /run/vpp log {out}/vpp.log cli-listen {out}/cli.sock }}
+cpu {{ main-core 4 corelist-workers {cpu_list(range(5, 5 + workers))} }}
+plugins {{ path {runtime}/lib/vpp_plugins plugin default {{ disable }} plugin dpdk_plugin.so {{ enable }} }}
+dpdk {{ dev {SERVER_PCI} {{ name native0 num-rx-queues {workers} num-tx-queues {workers} }} }}
+session {{ enable use-app-socket-api }}
+''' + tcp)
+        native.env["VCL_CONFIG"] = write("vcl.conf", "vcl {\n  app-socket-api " + VPP_APP_SOCKET + "\n}\n")
+        native.daemon = daemon([f"{runtime}/bin/vpp", "-c", startup])
+    else:
+        require(stack == "linux", f"no native configuration for {stack!r}")
+    return native
+
+
+def daemon_ready(daemon, log_text, root=Path("/")):
+    """Whether the stack's daemon is ready, from its log and its files."""
+    if daemon.stack == "vpp":
+        return (Path(daemon.directory) / "cli.sock").exists() and (root / VPP_APP_SOCKET.lstrip("/")).exists()
+    if daemon.stack == "tas":
+        threads = len(re.findall(r"^fast_thread=\d+$", log_text, re.M))
+        info = root / TAS_INFO.lstrip("/")
+        counted = threads == daemon.owners if daemon.tas_ready == "exact" else threads >= daemon.owners
+        return counted and info.is_file() and bool(int.from_bytes(info.read_bytes()[:8], "little") & 1)
+    if daemon.stack == "caladan":
+        return "running dataplane" in log_text
+    raise StackError(f"{daemon.stack} has no daemon")
+
+
+def vpp_tcp_in_force(text):
+    """VPP's timers in seconds as `show tcp config` prints them (None if missing)."""
+    found = {}
+    for name, label in VPP_TCP_SHOWN.items():
+        match = re.search(rf"^\s*{label}:\s*(\d+)\s*sec\b", text, re.M)
+        found[name] = int(match.group(1)) if match else None
+    return found
+
+
+def after_ready(daemon, call):
+    """Configuration through the ready daemon; `call(argv)` returns its output.
+    Returns evidence for the case record."""
+    if daemon.stack != "vpp":
+        return {}
+    cli = [f"{daemon.backend_libs}/bin/vppctl", "-s", str(Path(daemon.directory) / "cli.sock")]
+    for command in ("set interface state native0 up", f"set interface ip address native0 {SERVER_ADDRESS}/{PREFIX}"):
+        reply = call([*cli, *command.split()])
+        require(not re.search("unknown input|not found|error:", reply, re.I), f"VPP CLI {command!r} failed: {reply}")
+    evidence = {}
+    if daemon.vpp_tcp_timers:
+        in_force = vpp_tcp_in_force(call([*cli, "show", "tcp", "config"]))
+        evidence["vpp_tcp_timers"] = dict(configured=daemon.vpp_tcp_timers, in_force=in_force)
+        wanted = {name: in_force.get(name) for name in daemon.vpp_tcp_timers}
+        require(wanted == daemon.vpp_tcp_timers, f"VPP's TCP timers in force {in_force}, configured "
+                f"{daemon.vpp_tcp_timers}")
+    return evidence

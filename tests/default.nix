@@ -1,5 +1,6 @@
 # Live test framework: the NixOS guest per kernel, Caladan's kernel modules per
-# kernel, the guest agent, the host tools and the framework's self-tests.
+# kernel, the guest agent, the host tools, the plugins (the framework's smoke
+# plugin and tests/benchmarks/<name>) and the self-tests of all of them.
 { pkgs, nixosSystem }:
 let
   inherit (pkgs) lib;
@@ -17,7 +18,17 @@ let
     qemu = pkgs.qemu_kvm;
     squashfsTools = pkgs.squashfsTools;
     utilLinux = pkgs.util-linux;
+    iproute2 = pkgs.iproute2;
+    kmod = pkgs.kmod;
   };
+
+  # Plugins: their guest roots and client tools as derivations. A plugin's
+  # default.nix gets { pkgs } and may add `selftest`, which tests.selftest builds.
+  smoke = import ./smoke { inherit pkgs; };
+  benchmarks = lib.optionalAttrs (builtins.pathExists ./benchmarks)
+    (lib.mapAttrs (name: _: import (./benchmarks + "/${name}") { inherit pkgs; })
+      (lib.filterAttrs (name: type: type == "directory" && builtins.pathExists (./benchmarks + "/${name}/default.nix"))
+        (builtins.readDir ./benchmarks)));
 
   # What the harness builds for one derivation: the plan keeps the derivation,
   # the build realises exactly that output.
@@ -36,10 +47,13 @@ let
     };
   };
 
-  selftest = import ./selftest { inherit pkgs kernelPackages guests; };
+  selftest = import ./selftest {
+    inherit pkgs kernelPackages guests;
+    plugins = { inherit smoke; } // benchmarks;
+  };
 in
 {
-  inherit defaultKernel hostTools selftest;
+  inherit defaultKernel hostTools selftest smoke benchmarks;
   kernels = lib.mapAttrs (_: kp: kp.kernel.version) kernelPackages;
   agent = guest.agent;
   systems = lib.mapAttrs (_: g: g.toplevel) guests;

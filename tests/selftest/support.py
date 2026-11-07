@@ -1,6 +1,8 @@
 """Fakes and paths shared by the framework's self-tests."""
+import json
 from pathlib import Path
 import sys
+import time
 import uuid
 
 TESTS = Path(__file__).resolve().parents[1]
@@ -86,4 +88,112 @@ class FakeCommands:
         return [name for name, _ in self.calls]
 
 
-__all__ = ["AGENT", "Failure", "FakeCommands", "FakeProc", "TESTS", "spec", "store"]
+# ---------------------------------------------------------------------------
+# The guest side of a case: a fake guest system around real owned processes
+# ---------------------------------------------------------------------------
+
+import case as guest_case  # noqa: E402
+import process as guest_process  # noqa: E402
+
+SERVER_MAC, CLIENT_MAC = "52:54:00:51:00:01", "52:54:00:51:00:02"
+VF_DEVICE = "0x101e"
+
+
+def guest_root(root, server="enp0s3", client="enp0s4", driver="mlx5_core", macs=(SERVER_MAC, CLIENT_MAC)):
+    """A guest /sys with both VFs at their PCI addresses, and the other paths the case phase touches."""
+    root = Path(root)
+    drivers = root / "sys/bus/pci/drivers"
+    (drivers / driver).mkdir(parents=True, exist_ok=True)
+    for pci, interface, mac in (("0000:00:03.0", server, macs[0]), ("0000:00:04.0", client, macs[1])):
+        device = root / "sys/bus/pci/devices" / pci
+        (device / "net" / interface).mkdir(parents=True)
+        (device / "driver").symlink_to(drivers / driver)
+        (device / "vendor").write_text("0x15b3\n")
+        (device / "device").write_text(VF_DEVICE + "\n")
+        (device / "net" / interface / "address").write_text(mac + "\n")
+        (root / "proc/sys/net/ipv6/conf" / interface).mkdir(parents=True)
+    for directory in ("run/netns", "dev/infiniband", "dev/shm", "sys/module"):
+        (root / directory).mkdir(parents=True, exist_ok=True)
+    for size in (2048, 1048576):
+        pool = root / f"sys/kernel/mm/hugepages/hugepages-{size}kB"
+        pool.mkdir(parents=True)
+        (pool / "nr_hugepages").write_text("0\n")
+    return root
+
+
+def case_spec(stack="linux", owners=1, kind="serve", variant="v", ports=(7007,), config=None, budget=None,
+              server="127.0.0.1", client="127.0.0.1", paths=None, options=None):
+    """A guest case spec as the host writes it, on loopback addresses."""
+    import stacks
+    return dict(schema=guest_case.SCHEMA, benchmark="fake", out="/unused",
+                network=dict(server=server, client=client, prefix=24),
+                case=dict(name=f"{variant}-{owners}", variant=variant, stack=stack, owners=owners,
+                          native_owners=stacks.native_owners(stack, owners), kind=kind, flamegraphs=False),
+                vfs=dict(server=dict(pci="0000:00:03.0", mac=SERVER_MAC, vendor="0x15b3", device=VF_DEVICE),
+                         client=dict(pci="0000:00:04.0", mac=CLIENT_MAC, vendor="0x15b3", device=VF_DEVICE)),
+                paths=dict(dict(variant=store("variant"), roots={}, passthru={}, framework={}), **(paths or {})),
+                plugin=dict(module="/unused", config=config or {}, ports=list(ports)),
+                options=stacks.options(stack, options or {}),
+                budget=budget or dict(ready=10, client=30, stop=10, refuse=10),
+                timeouts=dict(guest=120, cleanup=30))
+
+
+class FakeGuest(guest_case.System):
+    """The guest's configuration commands answered by a fake kernel; owned processes are real and local
+    (namespaces and CPU pinning are left out), so their sockets are sampled from the real /proc."""
+
+    def __init__(self, root, logs, fail=None, offloads_on=(), counters_step=1000, addresses=None):
+        commands = guest_process.Commands(logs, time.monotonic() + 300)
+        mounted = set()
+        super().__init__(commands, root=root, caladan=None, is_mount=lambda p: Path(p) in mounted)
+        self.proc = Path("/proc")
+        self.mounted, self.fail, self.offloads_on = mounted, fail or {}, offloads_on
+        self.counters_step, self.addresses = counters_step, addresses or {}
+        self.calls, self.counter = [], 0
+
+    def call(self, argv, name="command", seconds=30, check=True):
+        argv = [str(a) for a in argv]
+        self.calls.append(argv)
+        for word, error in self.fail.items():
+            if word in " ".join(argv):
+                raise guest_process.Failure(error)
+        if argv[:3] == ["ip", "netns", "add"]:
+            self.path("/run/netns").joinpath(argv[3]).touch()
+        elif argv[:3] == ["ip", "netns", "del"]:
+            self.path("/run/netns").joinpath(argv[3]).unlink()
+        elif argv[:1] == ["mount"]:
+            self.mounted.add(Path(argv[-1]))
+        elif argv[:1] == ["umount"]:
+            self.mounted.discard(Path(argv[-1]))
+        elif argv[:2] == ["modprobe", "ib_uverbs"]:
+            self.path("/dev/infiniband/uverbs0").touch()
+        elif "ethtool" in argv and "-k" in argv:
+            from stacks.platform import OFFLOAD_FEATURES
+            return "".join(f"{feature}: {'on' if key in self.offloads_on else 'off'}\n"
+                           for key, feature in OFFLOAD_FEATURES.items())
+        elif "-s" in argv and "link" in argv:
+            self.counter += self.counters_step
+            n = self.counter
+            return json.dumps([dict(stats64=dict(rx=dict(bytes=n * 100, packets=n), tx=dict(bytes=n * 90, packets=n)))])
+        elif "-j" in argv and "addr" in argv:
+            return json.dumps([dict(addr_info=self.addresses.get(argv[-1], []))])
+        return ""
+
+    def status(self, argv, name="command", seconds=30):
+        self.calls.append([str(a) for a in argv])
+        return 0
+
+    @staticmethod
+    def in_namespace(namespace, argv):
+        return list(argv)
+
+    @staticmethod
+    def pinned(cpus, argv):
+        return list(argv)
+
+    def commands_named(self, word):
+        return [argv for argv in self.calls if word in argv]
+
+
+__all__ = ["AGENT", "Failure", "FakeCommands", "FakeGuest", "FakeProc", "TESTS", "case_spec", "guest_root", "spec",
+           "store"]

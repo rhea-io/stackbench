@@ -1,0 +1,480 @@
+"""The plugin contract: a fake plugin driven through the whole matrix (plan, build checks, the per-case
+lifecycle of serving and refusal cases, artifacts, summary) against a fake host/VM boundary, with the
+guest's real case phase running in-process on a fake guest kernel."""
+import argparse
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import uuid
+
+from selftest.support import Failure, FakeCommands, FakeGuest, guest_root, spec, store
+
+import case as guest_case
+import plugin as guest_interface
+from harness import matrix, plan as planning, plugins, privilege
+from harness.plugin import Budget, HostPlugin, Variant
+from harness.process import Cancelled, CleanupFailure
+
+KERNELS = {"6_12": "6.12.58", "6_6": "6.6.116"}
+CLEAN_EXIT = "import signal, sys, time; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
+
+
+class FakeHostPlugin(HostPlugin):
+    name = "fake"
+    attribute = ("tests", "benchmarks", "fake")
+    guest_roots = ("guest", "client")
+    variants = (Variant("stock", "linux", ("benchmarks", "fake", "stock"), per_owner=False),
+                Variant("linux", "linux", ("benchmarks", "fake", "linux")),
+                Variant("fstack", "fstack", ("benchmarks", "fake", "fstack")))
+    ports = (8000,)
+
+    def __init__(self):
+        self.checked = []
+
+    def budget(self, case):
+        return Budget(ready=10, client=20, stop=10, refuse=10)
+
+    def stack_options(self, case):
+        return {"tas_ready": "at_least"}
+
+    def check_build(self, case, built, commands):
+        self.checked.append((case.name, built["variant"], sorted(built["roots"]), sorted(built["passthru"])))
+
+    def guest_config(self, case, built):
+        return dict(variant=case.variant.name)
+
+
+class FakeGuestPlugin(guest_interface.GuestPlugin):
+    """Serves with a kernel socket on kernel stacks, without one on userspace stacks; refuses two owners
+    of fstack; fails the verdict of `failing` cases."""
+
+    def __init__(self, failing=()):
+        self.failing = failing
+
+    def server(self, ctx):
+        if ctx.case["kind"] == "refuse":
+            code = "import sys; print('fake: 2 owners are not supported', flush=True); sys.exit(1)"
+        elif ctx.case["stack"] == "linux":
+            code = CLEAN_EXIT + ("import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); "
+                                 "print('ready', flush=True); time.sleep(600)")
+        else:
+            code = CLEAN_EXIT + "print('ready', flush=True); time.sleep(600)"
+        return guest_interface.Server([sys.executable, "-c", code])
+
+    def ready(self, ctx):
+        return "ready" in ctx.server_output()
+
+    def client(self, ctx):
+        code, _ = ctx.run(ctx.client_argv([sys.executable, "-c", "import time; time.sleep(0.4)"]), "client", 20)
+        return code
+
+    def verdict(self, ctx, result):
+        (ctx.out / "client.json").write_text(json.dumps(dict(code=result, config=ctx.config)))
+        (ctx.top / "flamegraphs").mkdir(exist_ok=True)
+        (ctx.top / f"flamegraphs/{ctx.case['name']}.svg").write_text("<svg/>")
+        return ["the fake verdict failed"] if ctx.case["name"] in self.failing else []
+
+
+class FakeLock:
+    def __init__(self):
+        self.fd = None
+
+    def __enter__(self):
+        self.fd = 3
+        return self
+
+    def __exit__(self, *_):
+        self.fd = None
+
+
+class FakeLease:
+    def __init__(self, boundary, commands):
+        self.boundary, self.cmd = boundary, commands
+        self.record = None
+
+    def acquire(self):
+        self.boundary.events.append("acquire")
+        self.boundary.leased += 1
+        base = 2 * self.boundary.leased
+        return [dict(index=i, bdf=f"0000:af:00.{base % 8 + i}", iommu_group=str(40 + base + i),
+                     mac=f"52:54:00:51:00:0{i + 1}", vendor="0x15b3", device="0x101e", host_driver="vfio-pci")
+                for i in range(2)]
+
+    def release(self):
+        self.boundary.events.append("release")
+        if self.boundary.leased in self.boundary.release_fails:
+            self.record = dict(passed=False, errors=["VFs: refusing to delete"])
+            raise CleanupFailure("VFs: refusing to delete")
+        return dict(passed=True, errors=[])
+
+
+class FakeAgent:
+    def __init__(self, vm):
+        self.vm, self.files = vm, {}
+
+    def put(self, path, text, mode=0o600, timeout=30):
+        self.files[path] = text
+
+    def run(self, argv, timeout):
+        spec = json.loads(self.files[argv[argv.index("--spec") + 1]])
+        self.vm.boundary.specs.append(spec)
+        root = guest_root(self.vm.tmp / "root")
+        for size, count in __import__("stacks").HUGEPAGES[spec["case"]["stack"]].items():
+            (root / f"sys/kernel/mm/hugepages/hugepages-{size}kB/nr_hugepages").write_text(f"{count}\n")
+        out = self.vm.tmp / "out"
+        (out / "guest/logs").mkdir(parents=True)
+        runner = guest_case.CaseRunner(spec, FakeGuest(root, out / "guest/logs"), self.vm.boundary.guest_plugin, out,
+                                       sleep=lambda s: None)
+        record = runner.run_case()
+        return dict(returncode=0 if record["passed"] else 1, timed_out=False, stdout="", stderr="")
+
+    def fetch(self, path, destination, timeout=120):
+        shutil.copytree(self.vm.tmp / "out", destination)
+
+
+class FakeVm:
+    def __init__(self, boundary, spec_value, run_dir):
+        self.boundary, self.spec = boundary, spec_value
+        self.tmp = Path(run_dir) / "guest"
+        self.agent = FakeAgent(self)
+
+    def start(self, timeout):
+        self.boundary.events.append("boot")
+        if self.boundary.cancel_at == self.boundary.leased:
+            raise Cancelled("cancelled by SIGTERM")
+        self.boundary.vfio.append(self.spec.vfio)
+        return dict(kernel="6.12.58", os="nixos", boot_id=str(uuid.uuid4()), nonce=self.spec.nonce)
+
+    def shutdown(self, timeout):
+        self.boundary.events.append("shutdown")
+
+    def close(self):
+        self.boundary.events.append("close")
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class FakeBoundary:
+    def __init__(self, guest_plugin, release_fails=(), cancel_at=None):
+        self.guest_plugin, self.release_fails, self.cancel_at = guest_plugin, release_fails, cancel_at
+        self.events, self.specs, self.vfio, self.leased = [], [], [], 0
+
+    def lock(self, bdf):
+        self.events.append(f"lock {bdf}")
+        return FakeLock()
+
+    def admit(self, profile):
+        self.events.append("admit")
+        return profile
+
+    def lease(self, commands, profile, tools):
+        return FakeLease(self, commands)
+
+    def vm(self, spec_value, run_dir, out_dir, commands, tools):
+        return FakeVm(self, spec_value, run_dir)
+
+
+PROFILE = dict(schema="stackbench-tests-host-v1", guest_pages=32,
+               pf=dict(requested="ens1f1", bdf="0000:af:00.0", interface="ens1f1", vendor="0x15b3", device="0x1017",
+                       driver="mlx5_core", sriov_totalvfs=8, iommu_group="40", numa_node=0))
+
+
+class FakeNix:
+    """nix eval/build/path-info over generated store paths."""
+
+    def __init__(self):
+        self.outputs = {}
+
+    def entry(self, key):
+        entry = dict(drv=store(f"{key}.drv", "d"), output="out", path=store(key))
+        self.outputs[entry["drv"]] = entry["path"]
+        return entry
+
+    def eval(self, argv):
+        attr = next(a for a in argv if "#" in a).split("#")[1]
+        if attr in ("tests.kernels", "tests.defaultKernel"):
+            return json.dumps(KERNELS if attr == "tests.kernels" else "6_12")
+        expression = argv[argv.index("--apply") + 1]
+        result = {}
+        for key, passthru in re.findall(r'"([^"]+)" = d \([^)]*\) // \{ passthru = p \([^)]*\) \[ ([^\]]*)\]', expression):
+            result[key] = dict(self.entry(key), passthru={
+                name: self.entry(f"{key}.{name}") for name in re.findall(r'"([^"]+)"', passthru)})
+        return json.dumps(result)
+
+    def build(self, argv):
+        drvs = [a.split("^")[0] for a in argv if "^" in a]
+        return json.dumps([dict(drvPath=d, outputs=dict(out=self.outputs[d])) for d in drvs])
+
+    def closure(self, argv):
+        return "\n".join([a for a in argv if a.startswith("/nix/store/")] + [store("glibc")]) + "\n"
+
+
+class MatrixTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.host_plugin = FakeHostPlugin()
+        self.nix = FakeNix()
+        self.images = []
+        self.probed = []
+
+        def image(argv):
+            path = Path(argv[argv.index("-keep-as-directory") - 1])
+            path.write_bytes(b"hsqs")
+            self.images.append(path)
+            return ""
+
+        self.commands = FakeCommands({"nix-eval": self.nix.eval, "nix-build": self.nix.build,
+                                      "nix-closure": self.nix.closure, "store-image": image})
+
+    def args(self, **changes):
+        values = dict(benchmark="fake", all=True, backend=None, workers="1,2", kernel=None, flamegraphs=False,
+                      plan=False, json=False, pf="ens1f1", state=self.tmp / "state", out=self.tmp / "out",
+                      timeout=None, boot_timeout=60, build_timeout=60, image_timeout=60, build_cores=4)
+        values.update(changes)
+        return argparse.Namespace(**values)
+
+    def prepare(self, boundary=None, **changes):
+        boundary = boundary or FakeBoundary(FakeGuestPlugin())
+        self.boundary = boundary
+        self.manifests = []
+
+        def privileged(argv, timeout, cwd=None):
+            self.assertEqual(argv[:6], ["sudo", "-n", "--", "python3", "-I", "-B"])
+            manifest = privilege.load_manifest(Path(argv[-1]), {matrix.KIND}, os.getuid())
+            self.manifests.append(manifest)
+            return matrix.execute(manifest, os.getuid(), os.getgid(), boundary=boundary)
+
+        def probe(pf, pages):
+            self.probed.append((pf, pages))
+            return PROFILE
+
+        def system_spec(qemu, system, agent, image, parameters=(), **shape):
+            return spec(store_image=str(image), cmdline=(f"init={system}/init", *parameters))
+
+        stdout = io.StringIO()
+        load = plugins.load
+        with mock.patch.object(matrix.plugins, "load", lambda name: self.host_plugin if name == "fake" else
+                               load(name)), \
+                mock.patch.object(matrix, "Commands", lambda directory, deadline: self.commands), \
+                mock.patch.object(matrix.host, "probe", probe), \
+                mock.patch.object(matrix, "spec_from_system", system_spec), \
+                mock.patch.object(matrix, "wait_host", privileged), contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(io.StringIO()):
+            code = matrix.prepare(self.args(**changes), self.tmp / "repo")
+        self.stdout = stdout.getvalue()
+        return code
+
+    def out(self, *parts):
+        return json.loads((self.tmp / "out").joinpath(*parts).read_text())
+
+    def test_whole_matrix(self):
+        self.assertEqual(self.prepare(), 0)
+        names = ["stock", "linux-1", "linux-2", "fstack-1", "fstack-2"]
+        summary = self.out("summary.json")
+        self.assertEqual({k: summary[k] for k in ("benchmark", "kernel", "passed")},
+                         dict(benchmark="fake", kernel="6.12.58", passed=True))
+        self.assertEqual([(c["name"], c["owners"], c["kind"], c["passed"]) for c in summary["cases"]],
+                         [("stock", None, "serve", True), ("linux-1", 1, "serve", True), ("linux-2", 2, "serve", True),
+                          ("fstack-1", 1, "serve", True), ("fstack-2", 2, "refuse", True)])
+        self.assertTrue(summary["cleanup"]["passed"])
+        plan = self.out("plan.json")
+        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "host_roots", "cases"})
+        boots = set()
+        for listed in plan["cases"]:
+            record = self.out("cases", listed["name"], "case.json")
+            self.assertEqual(sorted(record["roots"]), sorted(listed["roots"]))
+            self.assertIn(store(f"variant.{record['variant']}.drv", "d"), record["roots"])
+            self.assertEqual((record["name"], record["benchmark"], record["kind"], record["passed"]),
+                             (listed["name"], "fake", listed["kind"], True))
+            self.assertNotIn(record["guest"]["boot_id"], boots)
+            boots.add(record["guest"]["boot_id"])
+            self.assertEqual(record["guest"]["kernel"], "6.12.58")
+            self.assertNotEqual(record["server_vf"]["pci"], record["client_vf"]["pci"])
+            self.assertEqual(record["client_vf"]["driver"], "mlx5_core")
+            self.assertTrue((self.tmp / "out/cases" / listed["name"] / "guest/case.json").exists())
+            if record["kind"] == "refuse":
+                self.assertEqual((record["refused"], record["served"], record["exit_status"]), (True, False, 1))
+                self.assertIn("2 owners are not supported", record["diagnostic"])
+                continue
+            self.assertTrue(all(record["client_vf"][k] > 0 for k in ("tx_bytes", "rx_bytes", "tx_packets", "rx_packets")))
+            if record["variant"] == "fstack":
+                self.assertEqual(record["server_kernel_inet_sockets"], 0)
+            else:
+                self.assertGreaterEqual(record["server_kernel_inet_sockets"], 1)
+            self.assertEqual(self.out("cases", listed["name"], "client.json")["config"], dict(variant=record["variant"]))
+            self.assertTrue((self.tmp / "out/flamegraphs" / f"{listed['name']}.svg").exists())
+        self.assertEqual(plan["cases"][0]["owners"], None)
+        # Build identity checks ran for every case before any VM, the lock around everything.
+        self.assertEqual([c[0] for c in self.host_plugin.checked], names)
+        self.assertEqual(self.boundary.events[:2], ["lock 0000:af:00.0", "admit"])
+        self.assertEqual(self.boundary.events[2:7], ["acquire", "boot", "shutdown", "close", "release"])
+        self.assertEqual(self.boundary.events.count("acquire"), 5)
+        self.assertEqual(self.boundary.events.count("release"), 5)
+        self.assertEqual(self.probed, [("ens1f1", 32)])
+        self.assertTrue(all(len(v) == 2 for v in self.boundary.vfio))
+        # Variants with the same roots share an image; every image is gone afterwards.
+        self.assertEqual(len(self.images), 3)
+        self.assertFalse([p for p in self.images if p.exists()])
+        manifest = self.manifests[0]
+        fstack = next(c for c in manifest["cases"] if c["name"] == "fstack-2")
+        self.assertIn("hugepages=4096", fstack["spec"]["cmdline"])
+        self.assertIn("stackbench.observer=16", fstack["spec"]["cmdline"])
+        self.assertEqual((fstack["native_owners"], fstack["guest"]["case"]["native_owners"]), (1, 1))
+        self.assertEqual(self.boundary.specs[0]["options"]["tas_ready"], "at_least")
+        self.assertTrue(self.boundary.specs[0]["plugin"]["module"].endswith("/share/stackbench-plugin/guest.py"))
+        self.assertEqual(self.boundary.specs[3]["paths"]["passthru"].keys(), {"backendLibs", "custom_dpdk"})
+        self.assertIn("sudo-check", self.commands.names())
+
+    def test_plan_is_deterministic_and_needs_neither_root_nor_hardware(self):
+        outputs = []
+        for _ in range(2):
+            self.commands.calls.clear()
+            self.assertEqual(self.prepare(plan=True, json=True, pf=None, out=None), 0)
+            outputs.append(self.stdout)
+            self.assertNotIn("sudo-check", self.commands.names())
+            self.assertNotIn("nix-build", self.commands.names())
+        self.assertEqual(outputs[0], outputs[1])
+        plan = json.loads(outputs[0])
+        self.assertEqual([(c["name"], c["variant"], c["owners"], c["kind"]) for c in plan["cases"]],
+                         [("stock", "stock", None, "serve"), ("linux-1", "linux", 1, "serve"),
+                          ("linux-2", "linux", 2, "serve"), ("fstack-1", "fstack", 1, "serve"),
+                          ("fstack-2", "fstack", 2, "refuse")])
+        self.assertEqual((plan["kernel"], plan["workers"]), ("6.12.58", [1, 2]))
+        self.assertTrue(all(r.endswith(".drv") for c in plan["cases"] for r in c["roots"]))
+        self.assertTrue(all(r.endswith(".drv") for r in plan["host_roots"]))
+        self.assertEqual(self.probed, [])
+        self.assertFalse((self.tmp / "state").exists())
+        self.assertEqual(self.prepare(plan=True, pf=None, out=None), 0)
+        self.assertIn("time plan per case", self.stdout)
+        self.assertIn("fstack-2", self.stdout)
+
+    def test_selection(self):
+        self.assertEqual(self.prepare(plan=True, json=True, all=False, backend=["fstack"], out=None), 0)
+        self.assertEqual([c["name"] for c in json.loads(self.stdout)["cases"]], ["fstack-1", "fstack-2"])
+        for backend, message in ((["vpp"], "benchmark fake does not support stack 'vpp'"),
+                                 (["no-such-stack"], "unknown stack or variant 'no-such-stack'"),
+                                 (["linux,iip"], "does not support stack 'iip'")):
+            with self.subTest(backend=backend), self.assertRaisesRegex(Failure, message):
+                self.prepare(plan=True, all=False, backend=backend)
+        with self.assertRaisesRegex(Failure, "--workers '1,3'"):
+            self.prepare(plan=True, workers="1,3")
+        with self.assertRaisesRegex(Failure, "unknown benchmark 'nope'"):
+            self.prepare(benchmark="nope", plan=True)
+
+    def test_budgets_that_cannot_fit_are_refused(self):
+        with self.assertRaisesRegex(Failure, "the matrix needs \\d+ s, --timeout gives 600 s"):
+            self.prepare(timeout=600)
+        self.host_plugin.budget = lambda case: Budget(ready=10, client=0, stop=10, refuse=10)
+        with self.assertRaisesRegex(Failure, "budget ready, client, stop must be positive"):
+            self.prepare(plan=True)
+        self.host_plugin.budget = lambda case: Budget(ready=10, client=4 * 3600, stop=10, refuse=10)
+        with self.assertRaisesRegex(Failure, "exceeds"):
+            self.prepare(plan=True)
+        self.assertNotIn("nix-build", self.commands.names())
+
+    def test_a_failing_case_does_not_stop_the_matrix(self):
+        self.assertEqual(self.prepare(FakeBoundary(FakeGuestPlugin(failing=("linux-1",)))), 1)
+        summary = self.out("summary.json")
+        self.assertEqual([c["passed"] for c in summary["cases"]], [True, False, True, True, True])
+        self.assertTrue(all(c["run"] for c in summary["cases"]))
+        self.assertFalse(summary["passed"])
+        self.assertIsNone(summary["stopped"])
+        self.assertEqual(self.out("cases/linux-1/case.json")["problems"], ["the fake verdict failed"])
+
+    def test_unconfirmed_restoration_stops_the_matrix(self):
+        self.assertEqual(self.prepare(FakeBoundary(FakeGuestPlugin(), release_fails=(2,))), 1)
+        summary = self.out("summary.json")
+        self.assertEqual([(c["passed"], c["run"]) for c in summary["cases"]],
+                         [(True, True), (False, True), (False, False), (False, False), (False, False)])
+        self.assertIn("host restoration after linux-1 is unconfirmed", summary["stopped"])
+        self.assertFalse(summary["cleanup"]["passed"])
+        record = self.out("cases/fstack-2/case.json")
+        self.assertEqual((record["run"], record["passed"]), (False, False))
+        self.assertIn("not run: host restoration", record["error"])
+        self.assertEqual(self.boundary.events.count("acquire"), 2)
+
+    def test_cancellation_stops_the_matrix_after_cleanup(self):
+        self.assertEqual(self.prepare(FakeBoundary(FakeGuestPlugin(), cancel_at=3)), 1)
+        summary = self.out("summary.json")
+        self.assertEqual([c["run"] for c in summary["cases"]], [True, True, True, False, False])
+        self.assertIn("cancelled during linux-2", summary["stopped"])
+        record = self.out("cases/linux-2/case.json")
+        self.assertEqual(record["error"], "cancelled by SIGTERM")
+        self.assertTrue(record["cleanup"]["passed"])
+        self.assertEqual(self.boundary.events.count("release"), 3)
+        self.assertFalse([p for p in self.images if p.exists()])
+
+
+class PluginDiscoveryTest(unittest.TestCase):
+    def test_smoke_plugin(self):
+        smoke = plugins.load("smoke")
+        self.assertEqual([v.name for v in smoke.variants], ["linux"])
+        self.assertEqual(smoke.attribute, ("tests", "smoke"))
+
+    def test_benchmark_plugins_and_validation(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        (tmp / "smoke").mkdir()
+        (tmp / "smoke/host.py").write_text("PLUGIN = None\n")
+        (tmp / "benchmarks/demo").mkdir(parents=True)
+        (tmp / "benchmarks/demo/host.py").write_text(
+            "from harness.plugin import HostPlugin, Variant\n"
+            "class Demo(HostPlugin):\n    name = 'demo'\n    attribute = ('tests', 'benchmarks', 'demo')\n"
+            "    variants = (Variant('linux', 'linux', ('benchmarks', 'demo', 'linux')),)\n"
+            "PLUGIN = Demo()\n")
+        self.assertEqual(sorted(plugins.plugin_files(tmp)), ["demo", "smoke"])
+        self.assertEqual(plugins.load("demo", tmp).name, "demo")
+        with self.assertRaisesRegex(Failure, "PLUGIN is not a plugin.HostPlugin"):
+            plugins.load("smoke", tmp)
+        (tmp / "benchmarks/demo/host.py").write_text(
+            "from harness.plugin import HostPlugin, Variant\n"
+            "class Demo(HostPlugin):\n    name = 'demo'\n    attribute = ('tests',)\n"
+            "    variants = (Variant('lwip', 'lwip', ('benchmarks', 'demo', 'lwip')),)\n"
+            "PLUGIN = Demo()\n")
+        with self.assertRaisesRegex(Exception, "unknown stack 'lwip'"):
+            plugins.load("demo", tmp)
+
+
+class DistributeTest(unittest.TestCase):
+    def test_plugin_files_never_replace_framework_files(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        staging, directory, out = tmp / "staging", tmp / "out/cases/c", tmp / "out"
+        for path in ("guest/case.json", "case/client.json", "top/flamegraphs/a.svg"):
+            (staging / path).parent.mkdir(parents=True, exist_ok=True)
+            (staging / path).write_text("{}")
+        directory.mkdir(parents=True)
+        matrix.distribute(staging, directory, out)
+        self.assertTrue((directory / "guest/case.json").exists() and (directory / "client.json").exists())
+        self.assertTrue((out / "flamegraphs/a.svg").exists())
+        for path, message in (("top/summary.json", "may not provide summary.json"),
+                              ("case/case.json", "may not provide case.json"),
+                              ("top/flamegraphs/a.svg", "would replace")):
+            (staging / path).parent.mkdir(parents=True, exist_ok=True)
+            (staging / path).write_text("{}")
+            with self.subTest(path=path), self.assertRaisesRegex(Failure, message):
+                matrix.distribute(staging, directory, out)
+
+
+class TimeoutTest(unittest.TestCase):
+    def test_derived_timeouts(self):
+        case = planning.make_cases(FakeHostPlugin(), list(FakeHostPlugin.variants[2:]), [2])[0]
+        self.assertEqual(case.kind, "refuse")
+        timeouts = planning.timeouts(case, Budget(ready=10, client=20, stop=10, refuse=10), 300)
+        self.assertEqual(timeouts.plugin, 40)
+        self.assertEqual(timeouts.guest, planning.GUEST_SETUP_SECONDS + planning.DAEMON_SECONDS + 40)
+        self.assertEqual(timeouts.agent, timeouts.guest + planning.GUEST_CLEANUP_SECONDS + planning.AGENT_MARGIN_SECONDS)
+        self.assertGreater(timeouts.case, timeouts.agent + 300)
+        self.assertEqual(planning.matrix_seconds([timeouts]), timeouts.case + planning.MATRIX_SECONDS)
+
+
+if __name__ == "__main__":
+    unittest.main()
