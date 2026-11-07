@@ -1,7 +1,9 @@
 # Live test framework: the NixOS guest per kernel, Caladan's kernel modules per
 # kernel, the guest agent, the host tools, the plugins (the framework's smoke
 # plugin and tests/benchmarks/<name>) and the self-tests of all of them.
-{ pkgs, nixosSystem }:
+# `evalsync` and `benchmarks` (the flake's benchmark sets) are what plugins may
+# take beside pkgs.
+{ pkgs, nixosSystem, evalsync, benchmarks }:
 let
   inherit (pkgs) lib;
 
@@ -23,10 +25,14 @@ let
   };
 
   # Plugins: their guest roots and client tools as derivations. A plugin's
-  # default.nix gets { pkgs } and may add `selftest`, which tests.selftest builds.
-  smoke = import ./smoke { inherit pkgs; };
-  benchmarks = lib.optionalAttrs (builtins.pathExists ./benchmarks)
-    (lib.mapAttrs (name: _: import (./benchmarks + "/${name}") { inherit pkgs; })
+  # default.nix takes the inputs it names of { pkgs, evalsync, benchmarks } and
+  # may add `selftest`, which tests.selftest builds.
+  pluginInputs = { inherit pkgs evalsync benchmarks; };
+  importPlugin = path:
+    let f = import path; in f (builtins.intersectAttrs (builtins.functionArgs f) pluginInputs);
+  smoke = importPlugin ./smoke;
+  plugins = lib.optionalAttrs (builtins.pathExists ./benchmarks)
+    (lib.mapAttrs (name: _: importPlugin (./benchmarks + "/${name}"))
       (lib.filterAttrs (name: type: type == "directory" && builtins.pathExists (./benchmarks + "/${name}/default.nix"))
         (builtins.readDir ./benchmarks)));
 
@@ -49,11 +55,12 @@ let
 
   selftest = import ./selftest {
     inherit pkgs kernelPackages guests;
-    plugins = { inherit smoke; } // benchmarks;
+    plugins = { inherit smoke; } // plugins;
   };
 in
 {
-  inherit defaultKernel hostTools selftest smoke benchmarks;
+  inherit defaultKernel hostTools selftest smoke;
+  benchmarks = plugins;
   kernels = lib.mapAttrs (_: kp: kp.kernel.version) kernelPackages;
   agent = guest.agent;
   systems = lib.mapAttrs (_: g: g.toplevel) guests;

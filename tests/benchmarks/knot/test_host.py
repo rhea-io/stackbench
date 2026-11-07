@@ -1,0 +1,190 @@
+"""Knot's host plugin: its variants and cases, budgets, guest configuration and the
+build-identity checks before any VM boots (moved from benchmarks/knot/tests/build_matrix.py)."""
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import tempfile
+import unittest
+
+import selftest.support  # noqa: F401  (paths)
+from harness import plan as planning, plugins
+from harness.plugin import RESERVED_CASE
+
+ELEVEN = ["linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack", "demikernel"]
+SOURCE = dict(version="3.6.2", release=dict(sha256="ab" * 32))
+SYMBOLS = ("kb_answer", "kb_backend", "knot_pkt_parse", "process_query_layer", "mux_socket", "stack_workers_start")
+
+
+def elf(path, symbols, build_id=b"\x12\x34\x56\x78" * 5, undefined=()):
+    """A minimal ELF64 little-endian file: .symtab/.strtab with `symbols` defined (and
+    `undefined` ones), a GNU build-ID note unless build_id is None, and .shstrtab."""
+    strtab = b"\0"
+    entries = [bytes(24)]
+    for name, defined in [(s, True) for s in symbols] + [(s, False) for s in undefined]:
+        entries.append(struct.pack("<IBBHQQ", len(strtab), 0x12, 0, 1 if defined else 0, 0x1000, 0))
+        strtab += name.encode() + b"\0"
+    symtab = b"".join(entries)
+    note = b"" if build_id is None else struct.pack("<III", 4, len(build_id), 3) + b"GNU\0" + build_id
+    shstrtab = b"\0.symtab\0.strtab\0.note.gnu.build-id\0.shstrtab\0"
+    body, offsets = b"", []
+    for blob in (symtab, strtab, note, shstrtab):
+        offsets.append(64 + len(body))
+        body += blob + bytes(-len(blob) % 8)
+    shoff = 64 + len(body)
+    header = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9) + struct.pack(
+        "<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 5, 4)
+    sections = [bytes(64),
+                struct.pack("<IIQQQQIIQQ", 1, 2, 0, 0, offsets[0], len(symtab), 2, 1, 8, 24),
+                struct.pack("<IIQQQQIIQQ", 9, 3, 0, 0, offsets[1], len(strtab), 0, 0, 1, 0),
+                struct.pack("<IIQQQQIIQQ", 17, 7, 0, 0, offsets[2], len(note), 0, 0, 4, 0),
+                struct.pack("<IIQQQQIIQQ", 36, 3, 0, 0, offsets[3], len(shstrtab), 0, 0, 1, 0)]
+    Path(path).write_bytes(header + body + b"".join(sections))
+
+
+class HostModule:
+    def __init__(self, values):
+        self.__dict__.update(values)
+
+
+class PlanTest(unittest.TestCase):
+    def setUp(self):
+        self.knot = plugins.load("knot")
+
+    def test_one_variant_per_stack_and_two_owner_counts_each(self):
+        self.assertEqual([v.name for v in self.knot.variants], ELEVEN)
+        self.assertTrue(all(v.stack == v.name and v.attribute == ("benchmarks", "knot", v.name) and v.per_owner
+                            for v in self.knot.variants))
+        cases = planning.make_cases(self.knot, self.knot.variants, [1, 2])
+        self.assertEqual(len(cases), 22)
+        refusals = sorted(c.name for c in cases if c.kind == "refuse")
+        self.assertEqual(refusals, ["demikernel-2", "fstack-2"])
+        self.assertTrue(all(c.native_owners == 1 for c in cases if c.kind == "refuse"))
+        self.assertEqual(self.knot.ports, (5353,))
+        self.assertEqual(self.knot.guest_roots, ("guest",))
+
+    def test_unknown_and_unsupported_selections_are_refused_by_name(self):
+        for name in ("no-such-stack", "stock"):
+            with self.subTest(name=name), self.assertRaisesRegex(Exception, name):
+                planning.select(self.knot, False, [name])
+
+    def test_budgets_and_guest_configuration_carry_todays_workload(self):
+        cases = {c.name: c for c in planning.make_cases(self.knot, self.knot.variants, [1, 2])}
+        for case in cases.values():
+            budget = self.knot.budget(case)
+            seconds = budget.seconds(case.kind)
+            # Today's limit per case was 1200 s.
+            self.assertLessEqual(seconds, 1200, case.name)
+            planning.timeouts(case, budget, 300)
+            config = self.knot.guest_config(case, {})
+            self.assertEqual((config["idle_ms"], config["max_clients"]), (700, 16))
+            self.assertLessEqual(config["client_seconds"], budget.client)
+            self.assertLessEqual(config["stop_seconds"], budget.stop)
+            churn = 65536 * case.owners + 1024 if case.stack == "seastar" else 0
+            self.assertEqual(config["churn"], churn, case.name)
+            if churn:
+                self.assertGreaterEqual(config["client_seconds"], config["churn_seconds"] + 120)
+        self.assertEqual(self.knot.stack_options(cases["tas-2"]), {"tas_ready": "exact"})
+        self.assertNotIn("server.json", RESERVED_CASE)
+        self.assertNotIn("client.json", RESERVED_CASE)
+
+
+class BuildIdentityTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.knot = plugins.load("knot")
+        # The loaded host.py's globals (plugins.load does not register it as a module).
+        self.host = HostModule(type(self.knot).budget.__globals__)
+        self.source = self.tmp / "source.json"
+        self.source.write_text(json.dumps(SOURCE))
+        self.cases = {c.name: c for c in planning.make_cases(self.knot, self.knot.variants, [1, 2])}
+        self.dpdk = self.tmp / "dpdk"
+        (self.dpdk / "lib/pkgconfig").mkdir(parents=True)
+        (self.dpdk / "lib/pkgconfig/libdpdk.pc").write_text("")
+        self.libs = self.tmp / "backendLibs"
+        self.libs.mkdir()
+
+    def variant(self, stack, symbols=SYMBOLS, build_id=b"\x01" * 20, **changes):
+        backend = stack
+        output = self.tmp / f"knot-{backend}-{len(list(self.tmp.iterdir()))}"
+        (output / "bin").mkdir(parents=True)
+        (output / "share/knot").mkdir(parents=True)
+        elf(output / "bin/knot-bench", symbols, build_id, undefined=("memcpy",))
+        os.chmod(output / "bin/knot-bench", 0o755)
+        info = dict(schema_version=1, backend=backend, version="3.6.2", release_sha256="ab" * 32,
+                    backendLibs=None if backend == "linux" else str(self.libs), custom_dpdk=str(self.dpdk))
+        info.update(changes)
+        (output / "share/knot/build.json").write_text(json.dumps(info))
+        return output
+
+    def built(self, output, backend):
+        passthru = {} if backend == "linux" else dict(backendLibs=str(self.libs), custom_dpdk=str(self.dpdk))
+        return dict(variant=str(output), passthru=passthru, roots={"guest": "/nix/store/guest"}, framework={})
+
+    def check(self, name, output):
+        case = self.cases[name]
+        return self.host.build_identity(case, self.built(output, case.stack), self.source)
+
+    def test_elf_reader_finds_defined_symbols_and_the_build_id(self):
+        path = self.tmp / "a.out"
+        elf(path, ("defined_one", "defined_two"), b"\xab\xcd" * 10, undefined=("undefined_one",))
+        symbols, build_id = self.host.elf_identity(path)
+        self.assertEqual(symbols, {"defined_one", "defined_two"})
+        self.assertEqual(build_id, "abcd" * 10)
+        elf(path, ("x",), None)
+        self.assertIsNone(self.host.elf_identity(path)[1])
+        path.write_bytes(b"#!/bin/sh\n")
+        with self.assertRaisesRegex(ValueError, "not a little-endian ELF64"):
+            self.host.elf_identity(path)
+
+    def test_a_matching_build_passes_with_its_identity(self):
+        for name in ("linux-1", "seastar-2", "fstack-2"):
+            with self.subTest(case=name):
+                backend = self.cases[name].stack
+                identity = self.check(name, self.variant(backend))
+                self.assertEqual(identity["backend"], backend)
+                self.assertEqual(identity["elf_build_id"], "01" * 20)
+                self.assertEqual(identity["version"], "3.6.2")
+                self.assertEqual(len(identity["executable_sha256"]), 64)
+
+    def test_check_build_records_the_identity_for_the_guest(self):
+        case = self.cases["iip-1"]
+        output = self.variant("iip")
+        globals_ = type(self.knot).budget.__globals__
+        original = globals_["SOURCE"]
+        globals_["SOURCE"] = self.source
+        self.addCleanup(globals_.__setitem__, "SOURCE", original)
+        plugin = type(self.knot)()
+        plugin.check_build(case, self.built(output, "iip"), commands=None)
+        self.assertEqual(plugin.guest_config(case, {})["build"]["executable"], str(output / "bin/knot-bench"))
+
+    def test_identity_mismatches_are_refused_before_any_vm(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        for name, changes, message in (
+                ("linux-1", dict(version="3.6.1"), "release metadata"),
+                ("linux-1", dict(schema_version=2), "release metadata"),
+                ("linux-1", dict(release_sha256="cd" * 32), "release checksum"),
+                ("tas-1", dict(backend="linux"), "installed backend"),
+                ("tas-1", dict(backendLibs=str(other)), "installed backendLibs"),
+                ("linux-2", dict(backendLibs=str(self.libs)), "installed backendLibs"),
+                ("vpp-2", dict(custom_dpdk=str(other)), "installed custom_dpdk"),
+                ("linux-1", dict(custom_dpdk=str(other)), "missing matching DPDK root")):
+            with self.subTest(case=name, changes=changes):
+                with self.assertRaisesRegex(ValueError, message):
+                    self.check(name, self.variant(self.cases[name].stack, **changes))
+
+    def test_missing_symbols_or_executable_are_refused_and_a_missing_build_id_is_recorded(self):
+        with self.assertRaisesRegex(ValueError, r"missing real engine/transport symbols \['mux_socket'\]"):
+            self.check("mtcp-1", self.variant("mtcp", symbols=[s for s in SYMBOLS if s != "mux_socket"]))
+        self.assertIsNone(self.check("mtcp-1", self.variant("mtcp", build_id=None))["elf_build_id"])
+        output = self.variant("ix")
+        os.chmod(output / "bin/knot-bench", 0o644)
+        with self.assertRaisesRegex(ValueError, "is not an executable"):
+            self.check("ix-1", output)
+
+
+if __name__ == "__main__":
+    unittest.main()

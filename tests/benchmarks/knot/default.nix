@@ -1,0 +1,44 @@
+# The Knot plugin's derivations: the guest root (the guest module, its helpers,
+# today's zone fixtures and bin/knot-test-python, the interpreter with evalsync
+# and dnspython that runs the evalsync manager and the DNS client) and the
+# plugin's own sandbox test: whole cases of the real Linux variant on loopback.
+{ pkgs, evalsync, benchmarks }:
+let
+  inherit (pkgs) lib;
+  fixtures = ../../../benchmarks/knot/tests/fixtures;
+  dnspython = "${pkgs.python312Packages.dnspython}/${pkgs.python312.sitePackages}";
+
+  guest = pkgs.runCommand "stackbench-knot-guest" { } ''
+    d=$out/share/stackbench-plugin
+    install -Dm444 ${./guest.py} $d/guest.py
+    for helper in knot_zones knot_sync knot_client knot_peer; do
+      install -Dm444 ${./.}/$helper.py $d/$helper.py
+    done
+    install -Dm444 ${fixtures}/example.test.zone $d/fixtures/example.test.zone
+    install -Dm444 ${fixtures}/other.invalid.zone $d/fixtures/other.invalid.zone
+    mkdir -p $out/bin
+    printf '#!%s\nexport PYTHONPATH=%s''${PYTHONPATH:+:$PYTHONPATH}\nexec %s -s "$@"\n' ${pkgs.runtimeShell} \
+      ${dnspython} ${evalsync.python}/bin/python > $out/bin/knot-test-python
+    chmod 555 $out/bin/knot-test-python
+  '';
+
+  src = lib.fileset.toSource {
+    root = ../..;
+    fileset = lib.fileset.unions [ ../../harness ../../guest/agent ../../stacks ../../selftest ./. ];
+  };
+
+  selftest = pkgs.runCommand "stackbench-knot-selftest"
+    {
+      KNOT_VARIANT = benchmarks.knot.linux;
+      KNOT_GUEST_ROOT = guest;
+    } ''
+    cp -r ${src} work
+    chmod -R u+w work
+    cd work/benchmarks/knot
+    PYTHONPATH=$PWD/../.. ${guest}/bin/knot-test-python -B -m unittest -v test_loopback
+    touch $out
+  '';
+in
+{
+  inherit guest selftest;
+}

@@ -64,7 +64,11 @@
         tensorflow-serving = import ./benchmarks/tensorflow-serving { inherit pkgs libs evalsync socket-mux; };
 
         # Live test framework (NixOS guest, host tools, self-tests)
-        tests = import ./tests { inherit pkgs; inherit (nixpkgs.lib) nixosSystem; };
+        tests = import ./tests {
+          inherit pkgs evalsync;
+          inherit (nixpkgs.lib) nixosSystem;
+          benchmarks = { inherit knot haproxy tensorflow-serving; };
+        };
 
       in
       {

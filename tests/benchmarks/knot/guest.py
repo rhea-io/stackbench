@@ -1,0 +1,200 @@
+"""Knot's guest side: knot-bench on the server VF, coordinated through evalsync, and
+the DNS-over-TCP client in the client namespace.
+
+Moved from benchmarks/knot/tests/mlx5_guest.py (Guest.run): the same server
+command, configuration and zones, readiness (evalsync measurement and the
+`backend=<stack> workers=<n> ready` line), client, stop rule and refusal
+diagnostic. Helpers next to this file: knot_zones (configuration), and run by
+the guest root's bin/knot-test-python (evalsync and dnspython): knot_sync (the
+evalsync manager) and knot_client (the client, with knot_peer).
+"""
+import json
+import os
+from pathlib import Path
+import re
+import socket
+from signal import SIGINT, SIGTERM
+import time
+
+from plugin import GuestPlugin, Server
+import stacks
+
+import knot_zones
+
+HERE = Path(__file__).resolve().parent
+# In the guest root.
+FIXTURES = "share/stackbench-plugin/fixtures"
+PYTHON = "bin/knot-test-python"
+CLIENT_ID = "knot"
+REFUSAL = "Knot worker lifecycle failed: start/join=-22 network=0"
+SYNC_SECONDS = 20       # until the evalsync manager listens
+SYNC_END_SECONDS = 10   # after the server's exit, until the manager saw its end
+TCP_LISTEN = "0A"
+
+
+def marker(stack):
+    return re.compile(rf"backend={re.escape(stack)} workers=(\d+) ready")
+
+
+def read_json(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def kernel_listeners(pid, port, proc=Path("/proc")):
+    """Kernel TCP listening sockets on `port` that process <pid> holds."""
+    inodes = set()
+    for table in ("tcp", "tcp6"):
+        try:
+            lines = (proc / str(pid) / "net" / table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) > 9 and fields[3] == TCP_LISTEN and int(fields[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add("socket:[" + fields[9] + "]")
+    held = 0
+    for descriptor in (proc / str(pid) / "fd").iterdir():
+        try:
+            held += os.readlink(descriptor) in inodes
+        except OSError:
+            pass
+    return held
+
+
+class Knot(GuestPlugin):
+    def root(self, ctx):
+        return Path(ctx.paths["roots"]["guest"])
+
+    def python(self, ctx):
+        return str(self.root(ctx) / PYTHON)
+
+    def files(self, ctx):
+        return ctx.work / "knot"
+
+    def sync_state(self, ctx):
+        return read_json(ctx.work / "evalsync.json") or {}
+
+    def save_server(self, ctx):
+        (ctx.out / "server.json").write_text(json.dumps(ctx.knot, indent=2) + "\n")
+
+    def prepare(self, ctx):
+        config = knot_zones.write(self.files(ctx), self.root(ctx) / FIXTURES)
+        ctx.knot = dict(config=str(config), owners=dict(requested=ctx.case["owners"], ready=None))
+        if ctx.case["kind"] != "serve":
+            return
+        experiment = f"knot-{ctx.case['name']}-{os.urandom(6).hex()}"
+        ctx.knot["evalsync"] = dict(experiment=experiment, client=CLIENT_ID)
+        argv = [self.python(ctx), "-B", str(HERE / "knot_sync.py"), "--experiment", experiment, "--client", CLIENT_ID,
+                "--state", str(ctx.work / "evalsync.json"), "--measuring-seconds", str(ctx.budget.ready),
+                "--end-seconds", str(ctx.budget.client + ctx.budget.stop + SYNC_END_SECONDS)]
+        ctx.sync, _ = ctx.start(argv, "evalsync")
+        end = time.monotonic() + SYNC_SECONDS
+        while not self.sync_state(ctx).get("listening"):
+            if ctx.sync.poll() is not None or time.monotonic() > end:
+                raise RuntimeError(f"the evalsync manager did not start (exit {ctx.sync.poll()})")
+            time.sleep(0.1)
+
+    def server(self, ctx):
+        argv = [f"{ctx.paths['variant']}/bin/knot-bench", "--config", ctx.knot["config"],
+                "--address", ctx.server_address, "--port", str(ctx.ports[0]), "--workers", str(ctx.case["owners"]),
+                "--idle-ms", str(ctx.config["idle_ms"]), "--max-clients", str(ctx.config["max_clients"])]
+        if ctx.native.get("args"):
+            argv += ["--", *ctx.native["args"]]
+        env = {}
+        if ctx.case["kind"] == "serve":
+            env = dict(EVALSYNC_EXPERIMENT_ID=ctx.knot["evalsync"]["experiment"], EVALSYNC_CLIENT_ID=CLIENT_ID)
+        ctx.knot["argv"] = argv
+        return Server(argv, env=env, cwd=str(self.files(ctx)))
+
+    def output(self, ctx):
+        return Path(ctx.server.log).read_text(errors="replace")
+
+    def ready(self, ctx):
+        found = marker(ctx.case["stack"]).search(self.output(ctx))
+        if ctx.case["kind"] != "serve":
+            return found is not None
+        if not (found and self.sync_state(ctx).get("measuring")):
+            return False
+        ctx.knot["owners"].update(ready=int(found.group(1)), evidence=found.group(0), cpus=ctx.cpus["target"])
+        return True
+
+    def client(self, ctx):
+        port = ctx.ports[0]
+        if ctx.case["stack"] in stacks.KERNEL_SOCKETS:
+            ctx.knot["kernel_listeners"] = kernel_listeners(ctx.server.pid, port)
+        self.save_server(ctx)
+        report = ctx.out / "client.json"
+        churn = ctx.config["churn"]
+        argv = ctx.client_argv([self.python(ctx), "-B", str(HERE / "knot_client.py"), "--address", ctx.server_address,
+                                "--client-address", ctx.client_address, "--port", str(port),
+                                "--workers", str(ctx.case["owners"]), "--output", str(report),
+                                "--churn", str(churn), "--churn-seconds", str(ctx.config["churn_seconds"])])
+        code, output = ctx.run(argv, "client", ctx.config["client_seconds"])
+        return dict(code=code, output=output[-2000:], report=read_json(report))
+
+    def stop(self, ctx):
+        # Today's rule: SIGINT stops two owners, SIGTERM one.
+        sig = SIGINT if ctx.case["owners"] == 2 else SIGTERM
+        problems = []
+        code = ctx.stop_server(sig, ctx.config["stop_seconds"])
+        ctx.knot["stop"] = dict(signal=sig.name, exit_status=code)
+        if code != 0:
+            problems.append(f"knot-bench exited with status {code} on {sig.name}, not cleanly")
+        sync = ctx.wait(ctx.sync, SYNC_END_SECONDS)
+        state = self.sync_state(ctx)
+        ctx.knot["evalsync"].update(exit_status=sync, **{k: state.get(k) for k in ("measuring", "ended", "done",
+                                                                                    "measurement_done", "workers")})
+        if sync != 0 or not (state.get("done") and state.get("measurement_done")):
+            problems.append(f"evalsync end/stop missing: {state}")
+        if ctx.case["stack"] in stacks.KERNEL_SOCKETS:
+            # The server released its address and port.
+            try:
+                with socket.socket() as released:
+                    released.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    released.bind((ctx.server_address, ctx.ports[0]))
+                    released.listen()
+                ctx.knot["released"] = True
+            except OSError as error:
+                ctx.knot["released"] = False
+                problems.append(f"{ctx.server_address}:{ctx.ports[0]} cannot be bound after the server: {error}")
+        self.save_server(ctx)
+        return problems
+
+    def verdict(self, ctx, result):
+        problems = []
+        owners = ctx.case["owners"]
+        report = result["report"] or {}
+        if result["code"] != 0 or report.get("passed") is not True:
+            problems.append(f"the DNS client failed ({result['code']}): {report.get('error') or result['output'][-400:]}")
+        requested, ready = ctx.knot["owners"]["requested"], ctx.knot["owners"]["ready"]
+        if requested != owners or ready != owners:
+            problems.append(f"{owners} owners requested, the server reported {ready} ready")
+        if ctx.case["stack"] in stacks.KERNEL_SOCKETS and ctx.knot.get("kernel_listeners") != owners:
+            problems.append(f"{ctx.knot.get('kernel_listeners')} kernel listeners, one per owner ({owners}) expected")
+        capacity = report.get("capacity")
+        if report.get("passed") is True and capacity:
+            if capacity["admitted"] > ctx.config["max_clients"] * owners:
+                problems.append(f"{capacity['admitted']} clients admitted beyond the cap of "
+                                f"{ctx.config['max_clients']} per owner")
+        churn = ctx.config["churn"]
+        if churn and not (report.get("churn_completed_valid_replies", 0) >= churn and report.get("churn_errors") == 0):
+            problems.append(f"churn incomplete: {report.get('churn_completed_valid_replies')} of {churn} replies, "
+                            f"{report.get('churn_errors')} errors")
+        return problems
+
+    def refusal(self, ctx, record):
+        text = self.output(ctx)
+        problems = []
+        if REFUSAL not in text.splitlines():
+            problems.append(f"no {REFUSAL!r} line in the server's output")
+        if " ready" in text:
+            problems.append("the server reported ready")
+        if not (isinstance(record["exit_status"], int) and record["exit_status"] > 0):
+            problems.append(f"exit status {record['exit_status']}, not a failure exit")
+        return problems
+
+
+PLUGIN = Knot()
