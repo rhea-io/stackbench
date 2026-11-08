@@ -30,8 +30,37 @@ let
       mux = socket-mux.makeSocketMux {
         inherit backend;
         compiler = if builtins.elem backend gccBackends then "gcc" else "clang";
+        # as TF Serving and ClickHouse (the other large C++ applications with
+        # a C owner core), so that the stacks they built are reused
+        build_type = "Release";
+        # as HAProxy, Knot and ClickHouse: Seastar's allocator stays private
+        # to Seastar, searchd allocates with the C library's malloc (its
+        # operator new/delete, src/std/mem.cpp, are plain malloc/free; behind
+        # the executor's --wrap=_Znwm... the C++ runtime's are linked)
         seastarPrivateAllocator = backend == "seastar";
       };
+      # The DPDK the stack itself was built with, as HAProxy and Knot select
+      # it: older stacks expose it as an input rather than passthru.
+      nativeDpdkInputs = lib.unique (lib.filter
+        (dep: lib.isDerivation dep && lib.getName dep == lib.getName mux.custom_dpdk)
+        ((mux.backendLibs.buildInputs or [ ]) ++ (mux.backendLibs.propagatedBuildInputs or [ ])));
+      custom_dpdk = if mux.backendLibs ? dpdk then mux.backendLibs.dpdk
+        else if nativeDpdkInputs == [ ] then mux.custom_dpdk
+        else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
+      # F-Stack's archive is not PIC; searchd is a PIE. As ClickHouse and TF
+      # Serving: the same F-Stack rebuilt with -fPIC, found first by pkg-config.
+      picFstack = if backend != "fstack" then null else mux.backendLibs.overrideAttrs (old: {
+        pname = "fstack-pic";
+        env = (old.env or { }) // {
+          NIX_CFLAGS_COMPILE = "${old.env.NIX_CFLAGS_COMPILE or ""} -fPIC";
+        };
+      });
+      # Seastar and Caladan owners run behind the executor's libc wrappers,
+      # which need every object running there compiled without implicit
+      # builtins (as HAProxy). Owners run all of searchd's request code, so
+      # every compile gets it, the bundled dependencies' too; the owner core's
+      # CMakeLists.txt checks it against the executor's worker options.
+      workerCflags = lib.optionalString (backend == "seastar" || backend == "caladan") "-fno-builtin";
       # The owner unit tests link like searchd, against socket-mux's Linux backend.
       withTests = backend == "linux";
     in
@@ -54,14 +83,25 @@ let
 
       nativeBuildInputs = core.nativeBuildInputs ++ [ pkgs.pkg-config ];
       # The joined socket-mux package propagates the stack executor and DPDK.
-      buildInputs = core.buildInputs ++ [ mux ];
+      buildInputs = core.buildInputs ++ [ mux ] ++ lib.optional (picFstack != null) picFstack;
       cmakeFlags = core.cmakeFlags ++ [
         "-DMANTICORE_MUX_BACKEND=${backend}"
         "-DSocketMux_DIR=${mux}/lib/socketmux"
       ];
       inherit (core) cmakeBuildType;
+      env = lib.optionalAttrs (workerCflags != "") { NIX_CFLAGS_COMPILE = workerCflags; };
       preConfigure = ''
         cmakeFlagsArray+=("-DCACHEB=$NIX_BUILD_TOP/manticore-cache")
+      '' + lib.optionalString (picFstack != null) ''
+        export PKG_CONFIG_PATH="${picFstack}/lib/pkgconfig:''${PKG_CONFIG_PATH-}"
+      '';
+      postConfigure = lib.optionalString (picFstack != null) ''
+        # searchd stays a PIE: it links the PIC F-Stack archive only.
+        grep -qF '${picFstack}/lib/libfstack.a' build.ninja
+        if grep -F '${mux.backendLibs}/lib/libfstack.a' build.ninja; then
+          echo "searchd links the non-PIC F-Stack archive" >&2
+          exit 1
+        fi
       '';
       ninjaFlags = [ "searchd" ] ++ lib.optional withTests "mux_owner_tests";
       # as HAProxy and Knot build against socket-mux
@@ -77,8 +117,11 @@ let
         runHook postInstall
       '';
 
+      # The stack's runtime libraries and DPDK, which the guest needs beside
+      # searchd (daemons, plugins, PMDs), as HAProxy and Knot expose them.
       passthru = {
-        inherit backend;
+        inherit backend custom_dpdk;
+        inherit (mux) backendLibs;
         socketMux = mux;
         stackbenchBackend = backend;
       };

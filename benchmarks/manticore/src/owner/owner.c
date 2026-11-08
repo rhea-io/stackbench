@@ -283,7 +283,9 @@ static void accept_ready(struct mso_owner *o, void *ctx, unsigned i)
 
 void mso_loop(struct mso_owner *o, void *ctx)
 {
-    /* Busy-poll engines advance only while polled: never wait there. */
+    /* Busy-poll engines advance only while polled: never wait there. Where
+     * owners are green threads (Caladan, Seastar), mux_epoll_wait yields to
+     * the runtime on every call, so ready work starves no other thread. */
     const int busy = (stack_worker_capabilities() & STACK_WORKER_BUSY_POLL) != 0;
     int stopping = 0;
     for (;;) {

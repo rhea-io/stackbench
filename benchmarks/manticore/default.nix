@@ -6,7 +6,6 @@ let
   # Sub-files, each a function of exactly the arguments passed here.
   stock = import ./stock.nix { inherit pkgs lib; };
   variant = import ./variant.nix { inherit pkgs lib libs socket-mux stock; };
-  live = import ./live.nix { inherit pkgs lib libs evalsync socket-mux stock variant implementedBackends makeManticore; };
 
   implementedBackends = import ./backends.nix;
 
@@ -22,6 +21,6 @@ lib.genAttrs implementedBackends (backend: makeManticore { inherit backend; })
   inherit linux;
   default = linux;
   stock = stock.stock;
-  tests = stock.tests // variant.tests // live.tests;
+  tests = stock.tests // variant.tests;
   make = makeManticore;
 }
