@@ -62,6 +62,7 @@
         haproxy = import ./benchmarks/haproxy { inherit pkgs libs evalsync socket-mux; };
         clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux; };
         tensorflow-serving = import ./benchmarks/tensorflow-serving { inherit pkgs libs evalsync socket-mux; };
+        manticore = import ./benchmarks/manticore { inherit pkgs libs evalsync socket-mux; };
 
         # Live test framework (NixOS guest, host tools, self-tests)
         tests = import ./tests {
@@ -200,6 +201,7 @@
               make = clickhouse.makeClickHouse;
             };
             tensorflow-serving = tensorflow-serving;
+            manticore = manticore;
             masstree = {
               default = masstree.default;
               gvisor = masstree.gvisor;

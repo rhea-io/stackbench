@@ -1,0 +1,14 @@
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -101,6 +101,11 @@
+ 	endif ()
+ endif ()
+ 
++if (NOT WITH_ICU)
++	# icu.cpp holds the no-ICU stubs of sphCheckConfigICU and sphSpawnFilterICU
++	target_sources ( lmanticore PRIVATE icu.cpp )
++endif ()
++
+ if (WITH_STEMMER)
+ 	target_link_libraries ( lmanticore PRIVATE stemmer::stemmer )
+ endif ()
