@@ -68,7 +68,7 @@
         tests = import ./tests {
           inherit pkgs evalsync stack-executor;
           inherit (nixpkgs.lib) nixosSystem;
-          benchmarks = { inherit knot haproxy tensorflow-serving; };
+          benchmarks = { inherit knot haproxy tensorflow-serving manticore; };
         };
 
       in
