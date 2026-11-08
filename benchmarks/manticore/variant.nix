@@ -10,7 +10,11 @@
 # - src/mux_owner.{h,cpp}: the backend-neutral glue (owner scheduler, owner
 #   sockets), and src/owner/: the C owner core, the only code calling
 #   socket-mux and the stack executor, linked through socket-mux's CMake
-#   config. Only the owner core and these build settings differ per backend.
+#   config. Only the owner core and these build settings differ per backend;
+# - for seastar, patches/seastar-thread-stack.patch: searchd's threads get
+#   their 128 KiB stack on top of the static TLS, which libseastar.so's
+#   thread-locals alone exceed (glibc then refuses every thread, and the work
+#   pool, left without threads, never runs searchd's startup).
 { pkgs, lib, libs, socket-mux, stock }:
 
 let
@@ -68,7 +72,8 @@ let
       pname = "manticore-${backend}";
       inherit version;
       src = core.source;
-      patches = core.patches ++ muxPatches;
+      patches = core.patches ++ muxPatches
+        ++ lib.optional (backend == "seastar") ./patches/seastar-thread-stack.patch;
       postPatch = ''
         cp ${./src/mux_owner.h} src/mux_owner.h
         cp ${./src/mux_owner.cpp} src/mux_owner.cpp
