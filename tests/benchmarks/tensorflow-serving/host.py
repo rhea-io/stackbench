@@ -165,10 +165,6 @@ class TensorflowServingPlugin(HostPlugin):
         return Budget(ready=READY_SECONDS, client=client_seconds(case.flamegraphs),
                       stop=STOP_SECONDS + KILL_SECONDS, refuse=REFUSAL_SECONDS, prepare=10, verdict=60)
 
-    def stack_options(self, case):
-        # TAS is ready with at least one fast-path thread per owner.
-        return {"tas_ready": "at_least"}
-
     def check_build(self, case, built, commands):
         # both owner counts of a variant run the same build
         if built["variant"] not in self.verified:

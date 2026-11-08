@@ -124,6 +124,61 @@ class CaladanModulesTest(unittest.TestCase):
         self.assertFalse(report["fake_idle"]["unloaded"])
         self.assertIn("did not unregister", " ".join(report["errors"]))
 
+    def test_an_already_unregistered_driver_is_verified_without_writing_the_hook(self):
+        released = []
+
+        class Unregistered(FakeKernel):
+            def __call__(self, argv, timeout=60):
+                result = super().__call__(argv, timeout)
+                if argv[0] == "insmod" and "fake_idle" in argv[1]:
+                    (self.sysfs / "fake_idle/unload").write_text("unloaded\n")
+                return result
+
+        class Recording(FakeCaladan):
+            def release_idle_driver(self):
+                released.append(True)
+
+        kernel = Unregistered(self.sysfs)
+        report = Recording(self.modules, RELEASE, run=kernel, sysfs=self.sysfs, dev=self.dev,
+                           mknod=lambda *a: Path(a[0]).write_text(""), open_device=lambda *a: None).cycle()
+        self.assertTrue(report["passed"], report["errors"])
+        self.assertEqual(released, [])
+        self.assertFalse((self.sysfs / "module/fake_idle").exists())
+
+    def test_fake_idle_stays_until_ksched_is_gone_and_its_hook_is_verified(self):
+        """benchmarks/knot/tests/mlx5_selftest.py GuestModuleCleanupTests at fd8ed93c: a failed
+        step of the unload never passes, and fake_idle is removed only after ksched and its
+        verified unregistration."""
+        class Refusing(FakeKernel):
+            def __init__(self, sysfs, refuse, hook=True):
+                super().__init__(sysfs)
+                self.refuse, self.hook = refuse, hook
+
+            def __call__(self, argv, timeout=60):
+                if argv[0] == "rmmod" and argv[-1] in self.refuse:
+                    self.calls.append(argv)
+                    raise guest.PhaseError(f"rmmod {argv[-1]}: Resource temporarily unavailable")
+                result = super().__call__(argv, timeout)
+                if not self.hook and argv[0] == "insmod" and "fake_idle" in argv[1]:
+                    (self.sysfs / "fake_idle/unload").unlink()
+                return result
+
+        for refuse, hook, error in ((("ksched",), True, "ksched is still loaded"),
+                                    (("fake_idle",), True, "rmmod fake_idle"),
+                                    ((), False, "unload fake_idle")):
+            with self.subTest(refuse=refuse, hook=hook):
+                shutil.rmtree(self.sysfs)
+                self.sysfs.mkdir()
+                kernel = Refusing(self.sysfs, refuse, hook)
+                report = self.caladan(kernel).cycle()
+                self.assertFalse(report["passed"])
+                self.assertFalse(report["fake_idle"]["unloaded"])
+                self.assertTrue((self.sysfs / "module/fake_idle").exists())
+                self.assertIn(error, " ".join(report["errors"]))
+                if refuse == ("ksched",):
+                    self.assertNotIn(["rmmod", "fake_idle"], kernel.calls)
+                    self.assertEqual((self.sysfs / "fake_idle/unload").read_text(), "loaded\n")
+
 
 if __name__ == "__main__":
     unittest.main()

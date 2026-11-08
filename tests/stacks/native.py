@@ -3,14 +3,16 @@
 configure() writes the stack's configuration files into a directory and returns
 a Native: the environment and extra arguments of the server, the daemon to start
 before it (or None), the network namespace the server runs in (mTCP's discovery
-namespace, else None) and whether the server VF keeps its kernel address.
+namespace, else None), whether the server VF keeps its kernel address and the
+native settings it applies for the plugin's workload requirements.
 """
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
 
-from . import (BROADCAST, CLIENT_ADDRESS, NETMASK, PREFIX, SERVER_ADDRESS, SERVER_PCI, StackError, cpu_list,
-               daemon_cpus, native_owners, options as stack_options, require, roles)
+from . import (BROADCAST, CLIENT_ADDRESS, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, NETMASK, PREFIX,
+               SERVER_ADDRESS, SERVER_PCI, StackError, cpu_list, daemon_cpus, native_owners, require,
+               requirements as declared_requirements, roles)
 
 # mTCP finds its port by interface name, address and MAC: a dummy interface of
 # this name in the discovery namespace carries them while DPDK owns the VF.
@@ -21,6 +23,34 @@ TAS_INFO = "/dev/shm/tas_info"
 DAEMON_READY_SECONDS = 60
 # How `show tcp config` prints VPP's timers (format_tcp_cfg, stacks/vpp/src/vnet/tcp/tcp_cli.c).
 VPP_TCP_SHOWN = {"closewait-time": "close_wait time", "finwait2-time": "fin_wait2 time"}
+# Half-close timers of VPP's native TCP (stacks/vpp/src/vnet/tcp), which in
+# stock VPP end a half-closed connection whatever data still flows on it:
+# 'closewait-time' runs from the peer's FIN (tcp_rcv_fin, tcp_input.c) and
+# closes a connection in CLOSE_WAIT whose application did not close it
+# (tcp_timer_waitclose_handler, tcp.c); 'finwait2-time' runs once the
+# connection's own FIN is acknowledged and ends FIN_WAIT_2 with a reset. Once
+# the application closed a connection in CLOSE_WAIT with data still queued,
+# 'closewait-time' also bounds the drain of that data (tcp_connection_close,
+# tcp.c). Their defaults are 2 s and 30 s (tcp_configuration_init, tcp.c),
+# which every case without HALF_CLOSED_RECLAIMED keeps. Under it both are
+# HALF_CLOSED_SECONDS, 1 s: tcp_config_fn (tcp_cli.c) parses whole seconds
+# with no lower bound, and 0 would arm a timer of no tick, which the timer
+# wheel only rejects with an assertion of debug builds (tw_timer_template.c;
+# VPP is built RelWithDebInfo, without assertions) and whose behaviour is
+# undefined otherwise, so 1 s is the shortest meaningful value. Outlasting the
+# default 30 s of FIN_WAIT_2 instead would take workload cases of about 40 s
+# each to run the same timer code.
+VPP_TCP_DEFAULTS = {"closewait-time": 2, "finwait2-time": 30}
+# The TCP state each of VPP's half-close timers ends.
+VPP_TCP_STATES = {"closewait-time": "CLOSE_WAIT", "finwait2-time": "FIN_WAIT_2"}
+# The native settings with which a stack meets a workload requirement
+# (stacks.REQUIREMENTS) it does not meet as it is: {stack: {requirement:
+# {section: {name: value}}}}; VPP's "tcp" section goes into startup.conf as
+# `tcp { <name> <seconds> }`. Every other stack meets every requirement as it is.
+REQUIRED_SETTINGS = {
+    "vpp": {HALF_CLOSED_RECLAIMED: {"tcp": {"closewait-time": HALF_CLOSED_SECONDS,
+                                            "finwait2-time": HALF_CLOSED_SECONDS}}},
+}
 # Stacks whose runtime a plugin's check may start on its own (probe_runtime()).
 PROBE_RUNTIMES = ("caladan",)
 
@@ -32,7 +62,6 @@ class Daemon:
     cpus: list
     owners: int
     directory: str
-    tas_ready: str = "exact"
     vpp_tcp_timers: dict = None
     backend_libs: str = None
 
@@ -47,25 +76,49 @@ class Native:
     namespace: str = None
     kernel_address: bool = False
     files: list = field(default_factory=list)
+    requirements: list = field(default_factory=list)
+    settings: dict = field(default_factory=dict)
 
     def to_json(self):
         return dict(stack=self.stack, owners=self.owners, env=self.env, args=self.args, namespace=self.namespace,
-                    kernel_address=self.kernel_address, files=self.files,
+                    kernel_address=self.kernel_address, files=self.files, requirements=self.requirements,
+                    settings=self.settings,
                     daemon=None if self.daemon is None else dict(argv=self.daemon.argv, cpus=self.daemon.cpus))
 
 
-def configure(stack, owners, out, paths, server_interface, port, requested=None):
+def required_settings(stack, requirements):
+    """The native settings <stack> applies for the workload requirements
+    <requirements> (stacks.REQUIREMENTS names), merged: {section: {name: value}}."""
+    chosen = {}
+    by_requirement = REQUIRED_SETTINGS.get(stack, {})
+    for requirement in declared_requirements(requirements):
+        for section, values in by_requirement.get(requirement, {}).items():
+            chosen.setdefault(section, {}).update(values)
+    return chosen
+
+
+def half_close_timers(stack, requirements):
+    """The timers {TCP state: seconds} after which <stack> ends a half-closed
+    connection as tests/stacks configures it for the workload requirements
+    <requirements>; empty where tests/stacks sets none (the stack's own)."""
+    tcp = required_settings(stack, requirements).get("tcp", {}) if stack == "vpp" else {}
+    return {VPP_TCP_STATES[name]: seconds for name, seconds in tcp.items()}
+
+
+def configure(stack, owners, out, paths, server_interface, port, requirements=()):
     """The native configuration of <stack> for <owners> owners (a refusal case's
     count is clamped to the supported one: the server must refuse by itself),
     written into <out>. <paths> holds the variant's passthru store paths
     (backendLibs, custom_dpdk), <server_interface> the server VF's guest
-    interface, <port> the plugin's first listen port."""
-    chosen = stack_options(stack, requested or {})
+    interface, <port> the plugin's first listen port, <requirements> the
+    plugin's workload requirements (stacks.REQUIREMENTS names)."""
+    settings = required_settings(stack, requirements)
     workers = native_owners(stack, owners)
     out = Path(out)
     runtime = paths.get("backendLibs")
     cpus = cpu_list(roles(stack, workers)["target"])
-    native = Native(stack=stack, owners=workers, kernel_address=stack == "linux")
+    native = Native(stack=stack, owners=workers, kernel_address=stack == "linux",
+                    requirements=declared_requirements(requirements), settings=settings)
 
     def write(name, text):
         path = out / name
@@ -76,7 +129,7 @@ def configure(stack, owners, out, paths, server_interface, port, requested=None)
     def daemon(argv):
         require(runtime, f"{stack} needs the variant's backendLibs in the guest")
         return Daemon(stack=stack, argv=argv, cpus=daemon_cpus(stack, workers), owners=workers, directory=str(out),
-                      tas_ready=chosen["tas_ready"], vpp_tcp_timers=chosen["vpp_tcp_timers"], backend_libs=runtime)
+                      vpp_tcp_timers=settings.get("tcp"), backend_libs=runtime)
 
     if stack == "ix":
         # IX reads no port from its configuration; the line names the plugin's.
@@ -166,7 +219,7 @@ gateway={CLIENT_ADDRESS}
         native.args = ["--config", config]
         native.daemon = daemon([f"{runtime}/bin/iokerneld", "ias", "noht", f"0-{workers + 1}", "nicpci", SERVER_PCI])
     elif stack == "vpp":
-        timers = chosen["vpp_tcp_timers"]
+        timers = settings.get("tcp")
         require(not timers or set(timers) <= set(VPP_TCP_SHOWN), f"VPP TCP timers are {', '.join(VPP_TCP_SHOWN)}")
         tcp = "tcp { " + " ".join(f"{name} {seconds}" for name, seconds in timers.items()) + " }\n" if timers else ""
         startup = write("startup.conf", f'''unix {{ nodaemon runtime-dir /run/vpp log {out}/vpp.log cli-listen {out}/cli.sock }}
@@ -200,10 +253,11 @@ def daemon_ready(daemon, log_text, root=Path("/")):
     if daemon.stack == "vpp":
         return (Path(daemon.directory) / "cli.sock").exists() and (root / VPP_APP_SOCKET.lstrip("/")).exists()
     if daemon.stack == "tas":
+        # one fast-path thread per owner, exactly, and the ready bit
         threads = len(re.findall(r"^fast_thread=\d+$", log_text, re.M))
         info = root / TAS_INFO.lstrip("/")
-        counted = threads == daemon.owners if daemon.tas_ready == "exact" else threads >= daemon.owners
-        return counted and info.is_file() and bool(int.from_bytes(info.read_bytes()[:8], "little") & 1)
+        ready = info.is_file() and bool(int.from_bytes(info.read_bytes()[:8], "little") & 1)
+        return threads == daemon.owners and ready
     if daemon.stack == "caladan":
         return "running dataplane" in log_text
     raise StackError(f"{daemon.stack} has no daemon")

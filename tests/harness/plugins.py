@@ -29,6 +29,8 @@ def validate(plugin, name):
     for root in plugin.guest_roots:
         attribute(root)
     require(all(type(p) is int and 0 < p < 65536 for p in plugin.ports), f"plugin {name}: invalid ports")
+    require(isinstance(plugin.requirements, tuple), f"plugin {name}: requirements are not a tuple")
+    stacks.requirements(plugin.requirements)
     names = [v.name for v in plugin.variants]
     require(names and len(set(names)) == len(names), f"plugin {name}: empty or duplicate variants {names}")
     for variant in plugin.variants:

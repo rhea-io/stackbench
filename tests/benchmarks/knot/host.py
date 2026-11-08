@@ -99,10 +99,6 @@ class KnotPlugin(HostPlugin):
     def budget(self, case):
         return Budget(ready=90, client=self.client_seconds(case) + 30, stop=STOP_SECONDS + 20, refuse=30, prepare=30)
 
-    def stack_options(self, case):
-        # TAS is ready with exactly one fast-path thread per owner.
-        return {"tas_ready": "exact"}
-
     def check_build(self, case, built, commands):
         self.identities[case.name] = build_identity(case, built, SOURCE)
 

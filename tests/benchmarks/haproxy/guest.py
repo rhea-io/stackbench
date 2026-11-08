@@ -696,6 +696,7 @@ class Haproxy(GuestPlugin):
                                     "--control", str(st.control), "--address", ctx.client_address,
                                     "--haproxy-address", ctx.server_address, "--ports", json.dumps(self.ports(ctx)),
                                     "--owners", str(ctx.case["owners"]), "--seconds", str(seconds),
+                                    "--half-closed-seconds", str(stacks.HALF_CLOSED_SECONDS),
                                     "--output", str(output)], cpus)
             proc, log = ctx.start(argv, "client-" + name, env=base_environment())
             record["log"] = str(log)
@@ -804,7 +805,8 @@ class Haproxy(GuestPlugin):
             st.summary["session_log"] = st.receiver.stop()
             st.receiver = None
         st.summary.update(
-            diagnostics=st.diagnostics.summary(), half_close=haproxy_peer.half_close_plan(),
+            diagnostics=st.diagnostics.summary(),
+            half_close=haproxy_peer.half_close_plan(stacks.HALF_CLOSED_SECONDS, ctx.config["half_close_timers"]),
             launches=[dict(name=launch.name, experiment=launch.experiment, argv=getattr(launch, "argv", None),
                            pid=launch.proc.pid if launch.proc else None, ready=launch.ready) for launch in st.launches],
             cases_passed=sum(bool(c["passed"]) for c in st.cases), cases=len(st.cases),

@@ -122,7 +122,7 @@ def guest_root(root, server="enp0s3", client="enp0s4", driver="mlx5_core", macs=
 
 
 def case_spec(stack="linux", owners=1, kind="serve", variant="v", ports=(7007,), config=None, budget=None,
-              server="127.0.0.1", client="127.0.0.1", paths=None, options=None):
+              server="127.0.0.1", client="127.0.0.1", paths=None, requirements=()):
     """A guest case spec as the host writes it, on loopback addresses."""
     import stacks
     return dict(schema=guest_case.SCHEMA, benchmark="fake", out="/unused",
@@ -133,7 +133,7 @@ def case_spec(stack="linux", owners=1, kind="serve", variant="v", ports=(7007,),
                          client=dict(pci="0000:00:04.0", mac=CLIENT_MAC, vendor="0x15b3", device=VF_DEVICE)),
                 paths=dict(dict(variant=store("variant"), roots={}, passthru={}, framework={}), **(paths or {})),
                 plugin=dict(module="/unused", config=config or {}, ports=list(ports)),
-                options=stacks.options(stack, options or {}),
+                requirements=stacks.requirements(requirements),
                 budget=budget or dict(ready=10, client=30, stop=10, refuse=10),
                 timeouts=dict(guest=120, cleanup=30))
 

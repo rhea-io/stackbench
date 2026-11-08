@@ -1,7 +1,7 @@
 """HAProxy's host side: one variant per stack HAProxy supports
 (.#benchmarks.haproxy.<stack>), today's proxy workload (25 traffic cases, the
-lifecycle around them and a restart) and its budgets, the stack options it
-needs, and the build-identity and link checks of
+lifecycle around them and a restart) and its budgets, the workload
+requirement it declares, and the build-identity and link checks of
 benchmarks/haproxy/tests/build_matrix.py before any VM boots.
 
     tests/run.py --benchmark haproxy --all --workers 1,2 --pf PF --out DIR
@@ -18,6 +18,7 @@ import re
 from harness import elf
 from harness.plugin import Budget, HostPlugin, Variant
 import stacks
+from stacks import native as stack_native
 
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_NIX = ROOT / "benchmarks/haproxy/default.nix"
@@ -31,11 +32,6 @@ BUILDS = "share/stackbench-plugin/builds.json"
 
 FRONTENDS = {"tcp": 8001, "tcp-refused": 8002, "http": 8080, "http-refused": 8081}
 UPSTREAMS = {"tcp": 9001, "tcp-refused": 9002, "http": 9080, "http-refused": 9003}
-
-# VPP's half-close timers, set to 1 s for HAProxy (haproxy_peer.VPP_TCP_REASON):
-# the slow-response cases outlast both four times over, the slow readers drain
-# for three times closewait-time.
-VPP_TCP_TIMERS = {"closewait-time": 1, "finwait2-time": 1}
 
 # (name, frontend mode, deadline in seconds), run in this order: the short
 # cases first, among them the HTTP/1.1 reverse proxy and the owners' evidence,
@@ -112,7 +108,7 @@ TLS_WAKERS = 4              # its plain workers, which wake a borrower only from
 TLS_DEADLINE = 20           # its own deadline for the migrations
 TLS_START_SECONDS = 5       # its runtime's start and registration with the iokernel
 TLS_RELEASE_SECONDS = 5     # its wait for one donor's exit after the join
-TLS_DAEMON_SECONDS = 60     # its iokerneld until ready (stacks.native.DAEMON_READY_SECONDS)
+TLS_DAEMON_SECONDS = stack_native.DAEMON_READY_SECONDS  # its iokerneld until ready (tests/stacks)
 # Around each client: its process start, the two VF counter queries and its result.
 CASE_OVERHEAD = 1
 # What one case can take beyond its slot at worst: both counter queries at
@@ -389,6 +385,9 @@ class HaproxyPlugin(HostPlugin):
     variants = tuple(Variant(stack, stack, ("benchmarks", "haproxy", stack)) for stack in stacks.STACKS
                      if stack not in UNSUPPORTED)
     ports = tuple(FRONTENDS.values())
+    # The half-close cases need every stack's own half-close timers to fire well
+    # inside their deadlines (haproxy_peer.SLOW_CASES, READER_CASES).
+    requirements = (stacks.HALF_CLOSED_RECLAIMED,)
 
     def __init__(self):
         self.identities, self.verified = {}, {}
@@ -399,11 +398,6 @@ class HaproxyPlugin(HostPlugin):
 
     def budget(self, case):
         return budget(case.stack, case.kind)
-
-    def stack_options(self, case):
-        # TAS is ready with exactly one fast-path thread per owner; VPP's
-        # half-close timers are 1 s.
-        return {"tas_ready": "exact", **({"vpp_tcp_timers": dict(VPP_TCP_TIMERS)} if case.stack == "vpp" else {})}
 
     def check_build(self, case, built, commands):
         # both owner counts of a variant run the same build
@@ -428,7 +422,7 @@ class HaproxyPlugin(HostPlugin):
                         tls_probe=tls_probe_wait()),
                     worker_tls=dict(kthreads=TLS_KTHREADS, borrowers=TLS_BORROWERS, migrations=TLS_MIGRATIONS,
                                     wakers=TLS_WAKERS, deadline=TLS_DEADLINE),
-                    vpp_tcp_timers=dict(VPP_TCP_TIMERS) if case.stack == "vpp" else None,
+                    half_close_timers=stack_native.half_close_timers(case.stack, self.requirements),
                     build=self.identities.get(case.name))
 
 

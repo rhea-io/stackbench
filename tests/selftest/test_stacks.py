@@ -34,13 +34,14 @@ class OwnerRuleTest(unittest.TestCase):
         with self.assertRaisesRegex(stacks.StackError, "owner count 3"):
             stacks.case_kind("linux", 3)
 
-    def test_options(self):
-        self.assertEqual(stacks.options("vpp", {}), stacks.OPTIONS)
-        chosen = stacks.options("vpp", {"vpp_tcp_timers": {"closewait-time": 1, "finwait2-time": 1}})
-        self.assertEqual(chosen["vpp_tcp_timers"], {"closewait-time": 1, "finwait2-time": 1})
-        for bad in ({"colour": 1}, {"tas_ready": "sometimes"}, {"vpp_tcp_timers": {"closewait-time": 0}}):
+    def test_requirements(self):
+        self.assertEqual(stacks.requirements(()), [])
+        self.assertEqual(stacks.requirements((stacks.HALF_CLOSED_RECLAIMED,)), [stacks.HALF_CLOSED_RECLAIMED])
+        self.assertEqual(stacks.HALF_CLOSED_SECONDS, 1)
+        for bad in (("colour",), ({"closewait-time": 1},), "half-closed-reclaimed-promptly",
+                    (stacks.HALF_CLOSED_RECLAIMED, stacks.HALF_CLOSED_RECLAIMED)):
             with self.subTest(bad=bad), self.assertRaises(stacks.StackError):
-                stacks.options("vpp", bad)
+                stacks.requirements(bad)
 
 
 class RolesTest(unittest.TestCase):
@@ -100,10 +101,10 @@ class ConfigureTest(unittest.TestCase):
         (self.dpdk / "lib/librte_net_mlx5.so").touch()
         self.paths = dict(backendLibs=str(self.libs), custom_dpdk=str(self.dpdk))
 
-    def configure(self, stack, owners=1, **options):
+    def configure(self, stack, owners=1, requirements=()):
         out = self.tmp / f"{stack}-{owners}"
         out.mkdir()
-        return native.configure(stack, owners, out, self.paths, "enp0s3", 5353, options)
+        return native.configure(stack, owners, out, self.paths, "enp0s3", 5353, requirements)
 
     def test_every_stack(self):
         for stack in ELEVEN:
@@ -153,11 +154,30 @@ class ConfigureTest(unittest.TestCase):
         self.assertIn("corelist-workers 5,6", startup)
         self.assertNotIn("tcp {", startup)
 
-    def test_vpp_tcp_timers_option(self):
-        vpp = self.configure("vpp", 1, vpp_tcp_timers={"closewait-time": 1, "finwait2-time": 1})
+    def test_half_closed_reclaimed_requirement(self):
+        # VPP meets it with both half-close timers at 1 s; every other stack as it is
+        required = (stacks.HALF_CLOSED_RECLAIMED,)
+        vpp = self.configure("vpp", 1, required)
         self.assertTrue(Path(vpp.daemon.argv[2]).read_text().endswith("tcp { closewait-time 1 finwait2-time 1 }\n"))
-        with self.assertRaises(stacks.StackError):
-            self.configure("vpp", 2, vpp_tcp_timers={"syn-rcvd-time": 1})
+        self.assertEqual(vpp.daemon.vpp_tcp_timers, {"closewait-time": 1, "finwait2-time": 1})
+        self.assertEqual(vpp.to_json()["requirements"], [stacks.HALF_CLOSED_RECLAIMED])
+        self.assertEqual(vpp.to_json()["settings"], {"tcp": {"closewait-time": 1, "finwait2-time": 1}})
+        self.assertEqual(native.half_close_timers("vpp", required), {"CLOSE_WAIT": 1, "FIN_WAIT_2": 1})
+        # without it, VPP's defaults (2 s and 30 s): no tcp section, nothing checked after ready
+        plain = self.configure("vpp", 2)
+        self.assertNotIn("tcp {", Path(plain.daemon.argv[2]).read_text())
+        self.assertIsNone(plain.daemon.vpp_tcp_timers)
+        self.assertEqual(plain.to_json()["settings"], {})
+        self.assertEqual(native.half_close_timers("vpp", ()), {})
+        for stack in ELEVEN:
+            if stack == "vpp":
+                continue
+            with self.subTest(stack=stack):
+                self.assertEqual(native.required_settings(stack, required), {})
+                self.assertEqual(native.half_close_timers(stack, required), {})
+                self.assertEqual(self.configure(stack, 1, required).settings, {})
+        with self.assertRaisesRegex(stacks.StackError, "unknown requirements"):
+            native.configure("vpp", 1, self.tmp, self.paths, "enp0s3", 5353, ("short-timers",))
 
     def test_probe_runtime(self):
         # a check's own Caladan runtime of two kthreads, beside the case's configuration
@@ -192,12 +212,14 @@ class DaemonReadinessTest(unittest.TestCase):
         info.parent.mkdir(parents=True, exist_ok=True)
         info.write_bytes(flags.to_bytes(8, "little"))
 
-    def test_tas_exact_and_at_least(self):
+    def test_tas_one_fast_thread_per_owner_and_the_ready_bit(self):
         three = "fast_thread=0\nfast_thread=1\nfast_thread=2\n"
         self.tas_info(1)
         self.assertFalse(native.daemon_ready(self.daemon("tas"), three, self.tmp))
-        self.assertTrue(native.daemon_ready(self.daemon("tas", tas_ready="at_least"), three, self.tmp))
+        self.assertFalse(native.daemon_ready(self.daemon("tas"), "fast_thread=0\n", self.tmp))
+        self.assertFalse(native.daemon_ready(self.daemon("tas"), "fast_thread=0 x\nfast_thread=1\n", self.tmp))
         self.assertTrue(native.daemon_ready(self.daemon("tas"), "fast_thread=0\nfast_thread=1\n", self.tmp))
+        self.assertTrue(native.daemon_ready(self.daemon("tas", owners=1), "x\nfast_thread=3\n", self.tmp))
         self.tas_info(0)
         self.assertFalse(native.daemon_ready(self.daemon("tas"), "fast_thread=0\nfast_thread=1\n", self.tmp))
 
@@ -226,6 +248,25 @@ class DaemonReadinessTest(unittest.TestCase):
         with self.assertRaisesRegex(stacks.StackError, "VPP CLI"):
             native.after_ready(vpp, lambda argv: "unknown input `native0'")
         self.assertEqual(native.after_ready(self.daemon("tas"), lambda argv: self.fail("no CLI")), {})
+        # VPP's defaults: nothing configured, nothing checked
+        plain = self.daemon("vpp", backend_libs="/libs")
+        calls.clear()
+        self.assertEqual(native.after_ready(plain, lambda argv: calls.append(argv[3:]) or ""), {})
+        self.assertNotIn(["show", "tcp", "config"], calls)
+
+    def test_vpp_tcp_timers_as_show_tcp_config_prints_them(self):
+        # format_tcp_cfg (stacks/vpp/src/vnet/tcp/tcp_cli.c)
+        shown = ("-----------\ntcp config\n-----------\nmax rx fifo size: 32m\n"
+                 "close_wait time: {} sec\ntime_wait time: 10 sec\nfin_wait1 time: 60 sec\n"
+                 "fin_wait2 time: {} sec\nlast_ack time: 30 sec\nfin_ack time: 30 sec\n")
+        self.assertEqual(native.vpp_tcp_in_force(shown.format(1, 1)), {"closewait-time": 1, "finwait2-time": 1})
+        self.assertEqual(native.vpp_tcp_in_force(shown.format(2, 30)), native.VPP_TCP_DEFAULTS)
+        self.assertEqual(native.vpp_tcp_in_force("unknown input"), {"closewait-time": None, "finwait2-time": None})
+        # under the requirement: whole seconds of at least one timer tick, below VPP's defaults
+        for name, seconds in native.REQUIRED_SETTINGS["vpp"][stacks.HALF_CLOSED_RECLAIMED]["tcp"].items():
+            self.assertIs(type(seconds), int)
+            self.assertGreaterEqual(seconds, 1)
+            self.assertLess(seconds, native.VPP_TCP_DEFAULTS[name])
 
 
 if __name__ == "__main__":

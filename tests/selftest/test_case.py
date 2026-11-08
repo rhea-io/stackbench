@@ -4,9 +4,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import sys
 import tempfile
+import time
 import unittest
 
 from selftest.support import TESTS, FakeGuest, case_spec, guest_root
@@ -159,6 +161,61 @@ class ServeTest(CaseTestBase):
         self.assertTrue(record["cleanup"]["passed"])
 
 
+class CancellationTest(CaseTestBase):
+    """A cancellation signal in the case phase (benchmarks/knot/tests/mlx5_control_test.py
+    GuestAndWrapperCancellationTests at fd8ed93c): during the case it fails the case after the
+    whole cleanup; during the cleanup it is held until the cleanup ended; a failing cleanup is
+    recorded; the signal handlers are those of before."""
+
+    def test_a_signal_during_the_case_or_its_cleanup_fails_it_after_cleanup_and_restores_handlers(self):
+        received = []
+        previous = signal.signal(signal.SIGHUP, lambda number, frame: received.append(number))
+        self.addCleanup(signal.signal, signal.SIGHUP, previous)
+        before = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)}
+        for where in ("client", "cleanup", "cleanup-error"):
+            class Signalled(FakePlugin):
+                def client(self, ctx):
+                    if where == "client":
+                        os.kill(os.getpid(), signal.SIGHUP)
+                        time.sleep(5)
+                    return super().client(ctx)
+
+                def cleanup(self, ctx):
+                    if where == "cleanup":
+                        os.kill(os.getpid(), signal.SIGHUP)
+                        time.sleep(0.2)
+                        self.events.append("cleanup-after-signal")
+                    elif where == "cleanup-error":
+                        raise RuntimeError("plugin cleanup failed")
+                    super().cleanup(ctx)
+
+            with self.subTest(where=where):
+                received.clear()
+                self.out = self.tmp / f"out-{where}"
+                fake = Signalled()
+                record = self.run_case(case_spec("linux", 1), fake)
+                self.assertEqual({sig: signal.getsignal(sig) for sig in before}, before)
+                server = record["server"]["pid"]
+                self.assertFalse(Path(f"/proc/{server}").exists() and
+                                 "zombie" not in Path(f"/proc/{server}/status").read_text(), "server left running")
+                if where == "client":
+                    self.assertFalse(record["passed"])
+                    self.assertEqual(record["error"], "cancelled by SIGHUP")
+                    self.assertNotIn("verdict", fake.events)
+                    self.assertIn("cleanup", fake.events)
+                    self.assertTrue(record["cleanup"]["passed"], record["cleanup"])
+                    self.assertEqual(received, [])
+                elif where == "cleanup":
+                    # held during the cleanup, delivered to the handler of before once it ended
+                    self.assertTrue(record["passed"], record)
+                    self.assertEqual(fake.events[-2:], ["cleanup-after-signal", "cleanup"])
+                    self.assertEqual(received, [signal.SIGHUP])
+                else:
+                    self.assertFalse(record["passed"])
+                    self.assertEqual(record["cleanup"], dict(passed=False,
+                                                             errors=["plugin cleanup: plugin cleanup failed"]))
+
+
 class IdentityTest(CaseTestBase):
     def test_wrong_driver(self):
         shutil.rmtree(self.root)
@@ -278,6 +335,62 @@ class DaemonTest(CaseTestBase):
         self.assertTrue(record["passed"], record)
         self.assertEqual(record["daemon"]["cpus"], [0, 5])
         self.assertLess(record["steps"]["daemon"], 30)
+
+    def test_vpp_meets_the_plugins_requirements_and_shows_them_in_force(self):
+        """The spec's workload requirements reach the stack's native configuration: VPP's
+        half-close timers under HALF_CLOSED_RECLAIMED, checked in force and recorded; VPP's
+        defaults without it."""
+        app = self.root / "run/vpp/app_ns_sockets/default"
+        libs = self.daemon_script(
+            "import re, sys, time\nfrom pathlib import Path\n"
+            "startup = Path(sys.argv[sys.argv.index('-c') + 1]).read_text()\n"
+            "Path(re.search(r'cli-listen (\\S+)', startup).group(1)).touch()\n"
+            f"Path({str(app)!r}).parent.mkdir(parents=True, exist_ok=True)\nPath({str(app)!r}).touch()\n"
+            "time.sleep(600)")
+        shown = "TCP configuration:\n  close_wait time: 1 sec\n  fin_wait2 time: 1 sec\n"
+        for requirements in ((stacks.HALF_CLOSED_RECLAIMED,), ()):
+            with self.subTest(requirements=requirements):
+                self.out = self.tmp / f"out-{len(requirements)}"
+                self.hugepages("vpp")
+                app.unlink(missing_ok=True)
+                guest = self.guest()
+                answer = guest.call
+                guest.call = lambda argv, name="command", seconds=30, check=True: (
+                    shown if list(map(str, argv[-3:])) == ["show", "tcp", "config"]
+                    else answer(argv, name, seconds, check))
+                spec = case_spec("vpp", 1, paths=dict(passthru=dict(backendLibs=libs, custom_dpdk=libs)),
+                                 requirements=requirements)
+                record = self.run_case(spec, FakePlugin(NO_SOCKET), guest)
+                self.assertTrue(record["passed"], record)
+                startup = Path(record["native"]["files"][0]).read_text()
+                self.assertEqual(record["native"]["requirements"], list(requirements))
+                if requirements:
+                    self.assertIn("tcp { closewait-time 1 finwait2-time 1 }", startup)
+                    self.assertEqual(record["native"]["settings"], {"tcp": {"closewait-time": 1, "finwait2-time": 1}})
+                    self.assertEqual(record["daemon"]["vpp_tcp_timers"],
+                                     dict(configured={"closewait-time": 1, "finwait2-time": 1},
+                                          in_force={"closewait-time": 1, "finwait2-time": 1}))
+                else:
+                    self.assertNotIn("tcp {", startup)
+                    self.assertEqual(record["native"]["settings"], {})
+                    self.assertNotIn("vpp_tcp_timers", record["daemon"])
+
+    def test_a_daemon_never_ready_fails_within_its_bound(self):
+        from unittest import mock
+        from stacks import native as stack_native
+        self.hugepages("caladan")
+        libs = self.daemon_script("import time\nprint('starting', flush=True)\ntime.sleep(600)")
+        guest = self.guest()
+        guest.caladan_class = lambda modules, **_: type("M", (), dict(load=lambda s: None, unload=lambda s: None,
+                                                                      errors=[]))()
+        spec = case_spec("caladan", 1, paths=dict(passthru=dict(backendLibs=libs, custom_dpdk=libs),
+                                                  framework=dict(caladanModules="/m")))
+        fake = FakePlugin(NO_SOCKET)
+        with mock.patch.object(stack_native, "DAEMON_READY_SECONDS", 0.5):
+            record = self.run_case(spec, fake, guest)
+        self.assertIn("caladan daemon not ready in 0.5 s", record["error"])
+        self.assertNotIn("server", fake.events)
+        self.assertTrue(record["cleanup"]["passed"], record["cleanup"])
 
     def test_daemon_exit_before_ready(self):
         self.hugepages("caladan")

@@ -78,7 +78,7 @@ def guest_spec(plugin, case, built, timeouts):
                            framework=built["framework"]),
                 plugin=dict(module=f"{built['roots'][plugin.guest_roots[0]]}/{GUEST_MODULE}",
                             config=plugin.guest_config(case, built), ports=list(plugin.ports)),
-                options=stacks.options(case.stack, plugin.stack_options(case)),
+                requirements=stacks.requirements(plugin.requirements),
                 budget=asdict(plugin.budget(case)), timeouts=dict(guest=timeouts.guest, cleanup=planning.GUEST_CLEANUP_SECONDS))
 
 

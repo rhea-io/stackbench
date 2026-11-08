@@ -1,11 +1,12 @@
 """Every network stack the live tests run on: the single source of truth.
 
 Host side (planning): STACKS, supported_owners(), case_kind(), native_owners(),
-guest_roots(), framework_roots(), kernel_params().
+requirements(), guest_roots(), framework_roots(), kernel_params().
 Guest side: roles() (CPU roles of the 17-vCPU guest), native.configure() (a
 stack's native configuration, environment and daemon), native.daemon_ready(),
 platform (per-stack guest setup). Plugins pass in what is theirs (listen
-ports, owner count, named OPTIONS) and never decide any of this themselves.
+ports, owner count, the workload REQUIREMENTS they declare) and never decide
+any of this themselves.
 
 Standard library only: imported by the host harness and, inside the agent
 derivation, by the guest's case phase.
@@ -35,17 +36,24 @@ PREFIX = 24
 NETMASK = "255.255.255.0"
 BROADCAST = "198.18.0.255"
 
-# Named options a plugin may request for a stack (plugin.HostPlugin.stack_options),
-# with the value used when it does not.
-OPTIONS = {
-    # VPP's TCP timers in seconds, as `tcp { <name> <seconds> }` in startup.conf
-    # (HAProxy's slow-response checks outlast the defaults: closewait-time and
-    # finwait2-time 1 s).
-    "vpp_tcp_timers": None,
-    # TAS readiness: "exact" (one fast_thread line per owner, Knot) or
-    # "at_least" (TF Serving).
-    "tas_ready": "exact",
+# Workload requirements a plugin may declare (plugin.HostPlugin.requirements):
+# what its workload needs of whichever stack serves it, stated in workload
+# terms. Each stack meets a requirement with native settings of its own
+# (native.REQUIRED_SETTINGS) or as it is; a case without requirements gets
+# every stack's own defaults.
+HALF_CLOSED_RECLAIMED = "half-closed-reclaimed-promptly"
+REQUIREMENTS = {
+    HALF_CLOSED_RECLAIMED: (
+        "Half-closed connections are reclaimed promptly: where the stack ends a half-closed connection on a "
+        "timer of its own, whatever data still flows on it (after the peer's FIN while its application has not "
+        "closed, after its own FIN was acknowledged, or while it drains what its application left queued at "
+        "its close), that timer fires within HALF_CLOSED_SECONDS, so that a workload keeping such connections "
+        "busy for a few times that long within a short deadline sees what the stack does when it fires."),
 }
+# The most a stack meeting HALF_CLOSED_RECLAIMED keeps a half-closed connection
+# on such a timer, in whole seconds: the shortest meaningful value
+# (native.VPP_TCP_DEFAULTS says why), which workloads outlast by multiples.
+HALF_CLOSED_SECONDS = 1
 
 # Paths of a variant's passthru a stack needs in the guest at run time, beside
 # the variant itself (daemons, PMDs, plugins).
@@ -93,17 +101,14 @@ def native_owners(stack, owners):
     return owners if owners in supported else max(supported)
 
 
-def options(stack, requested):
-    """OPTIONS with a plugin's requested values; unknown names are refused."""
-    known(stack)
-    unknown = sorted(set(requested) - set(OPTIONS))
-    require(not unknown, f"unknown stack options {unknown}; options: {', '.join(OPTIONS)}")
-    require(requested.get("tas_ready", "exact") in ("exact", "at_least"), "tas_ready is 'exact' or 'at_least'")
-    timers = requested.get("vpp_tcp_timers")
-    require(timers is None or (isinstance(timers, dict) and timers and all(
-        isinstance(k, str) and k.replace("-", "").isalnum() and type(v) is int and v > 0 for k, v in timers.items())),
-        "vpp_tcp_timers maps VPP TCP timer names to positive seconds")
-    return dict(OPTIONS, **requested)
+def requirements(declared):
+    """A plugin's declared workload requirements as a list; anything but the
+    names of REQUIREMENTS, given once each, is refused."""
+    require(isinstance(declared, (tuple, list)), f"requirements {declared!r} are not a tuple of names")
+    unknown = [name for name in declared if not (isinstance(name, str) and name in REQUIREMENTS)]
+    require(not unknown, f"unknown requirements {unknown}; requirements: {', '.join(REQUIREMENTS)}")
+    require(len(set(declared)) == len(declared), f"requirements {list(declared)} name one twice")
+    return list(declared)
 
 
 def guest_roots(stack):

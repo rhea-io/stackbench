@@ -22,6 +22,7 @@ import plugin as guest_interface
 from harness import matrix, plan as planning, plugins, privilege
 from harness.plugin import Budget, HostPlugin, Variant
 from harness.process import Cancelled, CleanupFailure
+import stacks
 
 KERNELS = {"6_12": "6.12.58", "6_6": "6.6.116"}
 CLEAN_EXIT = "import signal, sys, time; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
@@ -42,8 +43,7 @@ class FakeHostPlugin(HostPlugin):
     def budget(self, case):
         return Budget(ready=10, client=20, stop=10, refuse=10)
 
-    def stack_options(self, case):
-        return {"tas_ready": "at_least"}
+    requirements = (stacks.HALF_CLOSED_RECLAIMED,)
 
     def check_build(self, case, built, commands):
         self.checked.append((case.name, built["variant"], sorted(built["roots"]), sorted(built["passthru"])))
@@ -328,7 +328,7 @@ class MatrixTest(unittest.TestCase):
         self.assertIn("hugepages=4096", fstack["spec"]["cmdline"])
         self.assertIn("stackbench.observer=16", fstack["spec"]["cmdline"])
         self.assertEqual((fstack["native_owners"], fstack["guest"]["case"]["native_owners"]), (1, 1))
-        self.assertEqual(self.boundary.specs[0]["options"]["tas_ready"], "at_least")
+        self.assertEqual(self.boundary.specs[0]["requirements"], [stacks.HALF_CLOSED_RECLAIMED])
         self.assertTrue(self.boundary.specs[0]["plugin"]["module"].endswith("/share/stackbench-plugin/guest.py"))
         self.assertEqual(self.boundary.specs[3]["paths"]["passthru"].keys(), {"backendLibs", "custom_dpdk"})
         self.assertIn("sudo-check", self.commands.names())
@@ -441,6 +441,20 @@ class PluginDiscoveryTest(unittest.TestCase):
             "PLUGIN = Demo()\n")
         with self.assertRaisesRegex(Exception, "unknown stack 'lwip'"):
             plugins.load("demo", tmp)
+        # a plugin declares only workload requirements of tests/stacks, never a stack's settings
+        for requirements, message in (
+                ("('fast-tcp',)", "unknown requirements \\['fast-tcp'\\]"),
+                ("({'closewait-time': 1},)", "unknown requirements"),
+                ("{'vpp': 1}", "requirements are not a tuple"),
+                ("(stacks.HALF_CLOSED_RECLAIMED,) * 2", "name one twice")):
+            (tmp / "benchmarks/demo/host.py").write_text(
+                "from harness.plugin import HostPlugin, Variant\nimport stacks\n"
+                "class Demo(HostPlugin):\n    name = 'demo'\n    attribute = ('tests', 'benchmarks', 'demo')\n"
+                "    variants = (Variant('linux', 'linux', ('benchmarks', 'demo', 'linux')),)\n"
+                f"    requirements = {requirements}\n"
+                "PLUGIN = Demo()\n")
+            with self.subTest(requirements=requirements), self.assertRaisesRegex(Exception, message):
+                plugins.load("demo", tmp)
 
 
 class DistributeTest(unittest.TestCase):

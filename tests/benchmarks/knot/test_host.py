@@ -85,7 +85,8 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(config["churn"], churn, case.name)
             if churn:
                 self.assertGreaterEqual(config["client_seconds"], config["churn_seconds"] + 120)
-        self.assertEqual(self.knot.stack_options(cases["tas-2"]), {"tas_ready": "exact"})
+        # no workload requirement: every stack keeps its own defaults (tests/stacks)
+        self.assertEqual(self.knot.requirements, ())
         self.assertNotIn("server.json", RESERVED_CASE)
         self.assertNotIn("client.json", RESERVED_CASE)
 

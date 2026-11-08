@@ -1,4 +1,4 @@
-"""HAProxy's host plugin: its variants and cases, budgets, stack options, guest
+"""HAProxy's host plugin: its variants and cases, budgets, workload requirement, guest
 configuration, and the build-identity and link checks before any VM boots (moved from
 benchmarks/haproxy/tests/runtime_selftest.py BudgetTests and BuildMatrixTests, and
 build_matrix.py build())."""
@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tarfile
 import tempfile
@@ -18,6 +19,7 @@ from selftest.support import ar_archive, elf_image
 from harness import plan as planning, plugins
 from harness.process import Failure
 import stacks
+from stacks import native as stack_native
 
 HERE = Path(__file__).resolve().parent
 TEN = ["linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "fstack", "demikernel"]
@@ -60,16 +62,13 @@ class PlanTest(unittest.TestCase):
                 with self.assertRaisesRegex(Failure, message):
                     planning.select(self.plugin, False, [name])
 
-    def test_case_roots_options_and_timeouts(self):
+    def test_case_roots_requirement_and_timeouts(self):
         cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [1, 2])}
         self.assertEqual(self.plugin.case_roots(cases["caladan-1"]), ("guest", "workerTls"))
         self.assertEqual(self.plugin.case_roots(cases["linux-2"]), ("guest",))
-        self.assertEqual(self.plugin.stack_options(cases["vpp-1"]),
-                         dict(tas_ready="exact", vpp_tcp_timers={"closewait-time": 1, "finwait2-time": 1}))
-        self.assertEqual(self.plugin.stack_options(cases["tas-2"]), dict(tas_ready="exact"))
+        # the plugin declares what its workload needs; tests/stacks decides what that is on each stack
+        self.assertEqual(self.plugin.requirements, (stacks.HALF_CLOSED_RECLAIMED,))
         for case in cases.values():
-            options = stacks.options(case.stack, self.plugin.stack_options(case))
-            self.assertEqual(options["tas_ready"], "exact")
             timeouts = planning.timeouts(case, self.plugin.budget(case), 300)
             self.assertLessEqual(timeouts.case, planning.MAX_CASE_SECONDS)
         # today's guest budgets: about 698 s per Linux case and 781 s per Caladan case,
@@ -95,6 +94,8 @@ class PlanTest(unittest.TestCase):
             self.assertEqual("worker-tls" in checks and "kthread-signals" in checks, stack == "caladan")
         self.assertEqual(h.checks("caladan")["worker-tls"], h.STEP_SECONDS + h.TLS_DAEMON_SECONDS
                          + h.tls_probe_wait() + 2 * h.KILL_SECONDS)
+        # the probe's iokerneld is ready within tests/stacks' bound, not one of the plugin's
+        self.assertEqual(h.TLS_DAEMON_SECONDS, stack_native.DAEMON_READY_SECONDS)
         self.assertEqual(h.capture_allowance("tas"), dict(haproxy=1, daemon=2))
         self.assertEqual(h.capture_allowance("vpp"), dict(haproxy=1))
 
@@ -105,19 +106,26 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(h.CASE_TAIL, 2 * h.QUERY_SECONDS + h.KILL_SECONDS)
         self.assertTrue(all(seconds >= h.MIN_CASE_SECONDS for _, _, seconds in h.CASES))
 
-    def test_the_guest_gets_todays_cases_and_vpp_timers(self):
+    def test_the_guest_gets_todays_cases_and_the_stacks_half_close_timers(self):
         p = peer()
         cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [1, 2])}
         config = self.plugin.guest_config(cases["vpp-2"], {})
         names = [c["name"] for c in config["cases"]]
         self.assertEqual(len(names), 25)
         self.assertEqual(sorted(names + [config["restart_case"]["name"]]), sorted(p.CASE_FUNCTIONS))
-        self.assertEqual(config["vpp_tcp_timers"], p.VPP_TCP_TIMERS)
-        self.assertEqual(self.host.VPP_TCP_TIMERS, p.VPP_TCP_TIMERS)
+        for case in cases.values():
+            self.assertEqual(self.plugin.guest_config(case, {})["half_close_timers"],
+                             stack_native.half_close_timers(case.stack, self.plugin.requirements))
         self.assertEqual(dict(frontend=config["frontends"], upstream=config["upstreams"]), p.PORTS)
         self.assertEqual(self.host.CONTROL_SECONDS, p.CONTROL_SECONDS)
         self.assertEqual(config["checks"], self.host.checks("vpp"))
         self.assertTrue(set(p.SLOW_CASES + p.READER_CASES) <= set(names))
+        # the HTTP/1.1 reverse proxy and the owners' evidence first, short cases before the long
+        # ones that stall when half-close or backpressure is broken (runtime_selftest.py
+        # PolicyTests.test_every_planned_case_has_a_client at fd8ed93c)
+        self.assertEqual(names[:2], ["owners-served", "http-keepalive-reuse"])
+        self.assertEqual(len(set(names)), len(names))
+        self.assertTrue(all(c["seconds"] <= 8 for c in config["cases"][:9]))
         self.assertFalse(config["native_tls"] or config["watched"])
         caladan = self.plugin.guest_config(cases["caladan-1"], {})
         self.assertTrue(caladan["native_tls"])
@@ -126,19 +134,23 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(list(refusal["checks"]), ["upstream-start", "unsupported-owners", "upstream-stop"])
         self.assertEqual(refusal["owner_tag"], "[socket-mux:owners]")
 
-    def test_the_slow_cases_outlast_the_vpp_timers_before_any_haproxy_timeout(self):
+    def test_the_slow_cases_outlast_the_stacks_half_close_timers_before_any_haproxy_timeout(self):
         p = peer()
         deadlines = {name: seconds for name, _, seconds in self.host.CASES}
-        timers = p.VPP_TCP_TIMERS
-        self.assertGreaterEqual(p.SLOW_SECONDS, 4 * max(timers.values()))
+        bound = stacks.HALF_CLOSED_SECONDS
+        timers = [t for stack in stacks.STACKS for t in stack_native.half_close_timers(stack, self.plugin.requirements)
+                  .values()]
+        self.assertTrue(timers and max(timers) <= bound)
+        self.assertGreaterEqual(p.SLOW_SECONDS, 4 * bound)
         self.assertLess(p.SLOW_PAUSE, p.CONNECT_TIMEOUT)
         for name in p.SLOW_CASES:
             self.assertGreater(deadlines[name], p.SLOW_SECONDS + 2)
-        # the slow readers leave the transmit buffer queued beyond closewait-time
-        self.assertGreaterEqual(p.READER_DRAIN, 3 * timers["closewait-time"])
-        self.assertEqual(p.READER_RATE, p.READER_QUEUED // p.READER_DRAIN)
+        # the slow readers leave the transmit buffer queued beyond the bound, today 3 s at 349525 B/s
+        self.assertGreaterEqual(p.reader_drain(bound), 3 * bound)
+        self.assertEqual((p.reader_drain(bound), p.reader_rate(bound)), (3, 349525))
+        self.assertEqual(p.reader_rate(bound), p.READER_QUEUED // p.reader_drain(bound))
         for name in p.READER_CASES:
-            self.assertGreater(deadlines[name], p.READER_SECONDS + 2)
+            self.assertGreater(deadlines[name], p.READER_BYTES / p.reader_rate(bound) + 2)
         config = p.haproxy_config(2, "198.18.0.1", "198.18.0.2", log="/run/x.sock")
         self.assertIn("nbthread 2", config)
         self.assertIn("timeout client 30s", config)
@@ -148,6 +160,87 @@ class PlanTest(unittest.TestCase):
             self.assertIn(f"bind 198.18.0.1:{port}\n", config)
         self.assertIn("log /run/x.sock format raw local0 info", config)
 
+
+    def test_haproxy_config_names_the_upstream_and_logs_each_session(self):
+        """runtime_selftest.py StagingTests.test_haproxy_config_names_the_upstream at fd8ed93c."""
+        p = peer()
+        text = p.haproxy_config(2, "198.18.0.1", "198.18.0.2")
+        self.assertIn("nbthread 2\n", text)
+        for name, port in p.PORTS["frontend"].items():
+            self.assertIn(f"frontend {name}\n", text)
+            self.assertIn(f"bind 198.18.0.1:{port}\n", text)
+        for name, port in p.PORTS["upstream"].items():
+            self.assertIn(f"backend {name}\n", text)
+            self.assertIn(f"server upstream 198.18.0.2:{port}\n", text)
+        self.assertIn("set-header x-owner %[thread]", text)
+        self.assertNotIn("log", text)
+        logged = p.haproxy_config(1, "198.18.0.1", "198.18.0.2", log="/run/x.sock")
+        self.assertIn("defaults\n    log /run/x.sock format raw local0 info\n", logged)
+        self.assertEqual(logged.count("    option tcplog\n"), 2)
+        self.assertEqual(logged.count("    option httplog\n"), 2)
+        self.assertEqual(logged.count("    log-format \""), 4)
+        # bytes from and to the client, termination state, timers and events
+        for field in ("U=%U", "B=%B", "Tt=%Tt", "Tc=%Tc", "tevts=%[term_events]"):
+            self.assertIn(field, p.TCP_LOG_FORMAT)
+            self.assertIn(field, p.HTTP_LOG_FORMAT)
+        self.assertIn("ts=%ts", p.TCP_LOG_FORMAT)
+        for field in ("ts=%tsc", "TR=%TR", "Ta=%Ta", "ST=%ST", "%{+Q}r"):
+            self.assertIn(field, p.HTTP_LOG_FORMAT)
+        # the targets the socket-mux validator rejects are never used
+        for line in logged.splitlines():
+            if line.startswith("    log "):
+                self.assertNotRegex(line, r"stdout|stderr|fd@|ring@|backend@|tcp@")
+
+    def test_the_half_close_cases_end_before_any_haproxy_timeout_in_their_order(self):
+        """runtime_selftest.py StagingTests.test_slow_responses_outlast_the_vpp_timers_before_any_haproxy_timeout
+        and test_slow_readers_leave_the_transmit_buffer_queued_beyond_closewait_time at fd8ed93c,
+        against the half-closed bound of tests/stacks."""
+        p = peer()
+        bound = stacks.HALF_CLOSED_SECONDS
+        rate = p.reader_rate(bound)
+        reader_seconds = p.READER_BYTES / rate
+        self.assertIs(type(bound), int)
+        self.assertGreaterEqual(bound, 1)
+        self.assertEqual(p.SLOW_SECONDS, (p.SLOW_CHUNKS - 1) * p.SLOW_PAUSE)
+        # HAProxy's timeouts: only these, so 'timeout client-fin', 'server-fin', 'tunnel' and
+        # 'http-request' fall back to them
+        text = p.haproxy_config(2, "198.18.0.1", "198.18.0.2", log="/run/x.sock")
+        timeouts = {name: int(value) for name, value in re.findall(r"^    timeout (\S+) (\d+)s$", text, re.M)}
+        self.assertEqual(set(timeouts), {"connect", "client", "server"})
+        self.assertEqual(len(re.findall(r"timeout", text)), 3)
+        inactivity = min(timeouts["client"], timeouts["server"])
+        deadlines = {name: seconds for name, _, seconds in self.host.CASES}
+        for name in p.SLOW_CASES:
+            # twice the slow response, and a stuck exchange ends by the client's deadline first
+            self.assertGreaterEqual(deadlines[name], 2 * p.SLOW_SECONDS)
+            self.assertLess(deadlines[name] + self.host.CLIENT_GRACE, inactivity)
+        self.assertLess(p.SLOW_PAUSE * 10, inactivity)
+        # VPP's default VCL transmit FIFO (vcl_cfg.c), which tests/stacks' vcl.conf keeps
+        self.assertEqual(p.READER_QUEUED, 1 << 20)
+        self.assertAlmostEqual(p.READER_QUEUED / rate, p.reader_drain(bound), places=3)
+        self.assertLessEqual(p.reader_drain(bound), 4 * bound)
+        # beyond the FIFO: more than the client's buffer (twice SO_RCVBUF in Linux) and one
+        # HAProxy buffer (16 KiB), so that the FIFO is full when HAProxy closes, within half the bound
+        self.assertGreater(p.READER_EXTRA, 2 * p.READER_RCVBUF + 16384 + 4 * p.READER_READ)
+        self.assertLess(p.READER_EXTRA / rate, bound / 2)
+        self.assertEqual(p.READER_BYTES, p.READER_QUEUED + p.READER_EXTRA)
+        # the reader never pauses near the bound: its ACKs keep coming
+        self.assertLess(p.READER_READ / rate, bound / 50)
+        for name in p.READER_CASES:
+            self.assertGreaterEqual(deadlines[name], 2 * reader_seconds)
+            self.assertLess(deadlines[name] + self.host.CLIENT_GRACE, inactivity)
+        # the slow responses right after the other half-closes, then the slow readers (TCP
+        # mode, then HTTP/1.1), before the backpressure cases
+        order = [name for name, _, _ in self.host.CASES]
+        self.assertEqual(order[order.index("http-client-half-close") + 1:][:4], list(p.SLOW_CASES + p.READER_CASES))
+        self.assertEqual([mode for name, mode, _ in self.host.CASES if name in p.SLOW_CASES + p.READER_CASES],
+                         ["tcp", "http", "tcp", "http"])
+        self.assertTrue(all("backpressure" in name for name in order[-4:]))
+        plan = p.half_close_plan(bound, {"CLOSE_WAIT": 1})
+        self.assertEqual(plan["readers"], dict(cases=list(p.READER_CASES), bytes=p.READER_BYTES, rate=349525,
+                                               receive_buffer=p.READER_RCVBUF, queued=p.READER_QUEUED,
+                                               drain_seconds=3, seconds=round(reader_seconds, 3)))
+        self.assertEqual((plan["half_closed_seconds"], plan["timers"]), (bound, {"CLOSE_WAIT": 1}))
 
 class BuildTest(unittest.TestCase):
     """build_identity() on fake variants: everything build_matrix.py checked after the build."""

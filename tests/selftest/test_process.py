@@ -1,8 +1,10 @@
 """Bounded commands, process ownership and cancellation with real child processes."""
+import json
 import os
 from pathlib import Path
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -63,6 +65,20 @@ class CommandsTest(unittest.TestCase):
             self.commands.cleanup()
         self.assertIsNotNone(proc.returncode)
 
+    def test_a_recycled_session_leader_pid_means_the_session_has_ended(self):
+        # A command that finished long ago (the prepare phase cleans up after the whole matrix)
+        # whose PID now names an unrelated session leader: nothing is ours, nothing is signalled.
+        proc, _ = self.commands.start([sys.executable, "-c", "import time; time.sleep(60)"], "unrelated")
+        unrelated = self.commands.owned[0][1]
+        finished = dict(unrelated, start=unrelated["start"] - 1)
+        self.assertEqual(process.session_members(finished), [])
+        done = subprocess.Popen([sys.executable, "-c", "pass"])
+        done.wait()
+        earlier = Commands(self.tmp / "earlier", time.monotonic() + 60)
+        earlier.owned.append((done, finished))
+        earlier.cleanup()
+        self.assertIsNone(proc.poll())
+
     def test_signal_exact_refuses_a_recycled_pid(self):
         proc, _ = self.commands.start([sys.executable, "-c", "import time; time.sleep(60)"], "sleeper")
         owner = dict(self.commands.owned[0][1], start=0)
@@ -72,6 +88,66 @@ class CommandsTest(unittest.TestCase):
                 self.assertRaisesRegex(Failure, "identity changed"):
             process.signal_exact(owner, signal.SIGKILL)
         self.assertIsNone(proc.poll())
+
+
+class LaunchTest(unittest.TestCase):
+    """A child stays owned and is cleaned up whatever interrupts its start: a cancellation
+    signal while its identity is recorded, a failing /proc read, a failing record write
+    (benchmarks/knot/tests/mlx5_selftest.py ProcessLaunchTests at fd8ed93c)."""
+
+    SLEEPER = [sys.executable, "-c", "import time; time.sleep(60)"]
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.commands = Commands(self.tmp / "logs", time.monotonic() + 60)
+
+    def cleaned(self):
+        proc, _ = self.commands.owned[0]
+        self.commands.cleanup()
+        self.assertIsNotNone(proc.returncode)
+        self.assertFalse(alive(proc.pid))
+
+    def test_a_signal_while_the_identity_is_recorded_is_held_until_the_child_is_owned(self):
+        real = process.identity
+
+        def identified(pid):
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.assertEqual(len(self.commands.owned), 1)
+            return real(pid)
+
+        with mock.patch.object(process, "identity", identified), self.assertRaisesRegex(Cancelled, "SIGTERM"):
+            with cancellation():
+                self.commands.start(self.SLEEPER, "sleeper")
+        proc, owner = self.commands.owned[0]
+        self.assertEqual(owner["pid"], proc.pid)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        recorded = json.loads((self.tmp / "logs/processes.json").read_text())
+        self.assertEqual(recorded[0]["identity"], owner)
+        self.cleaned()
+
+    def test_an_identity_read_failure_keeps_the_unreaped_child_for_cleanup(self):
+        real, calls = process.identity, []
+
+        def failing(pid):
+            calls.append(pid)
+            if len(calls) == 1:
+                raise OSError("injected /proc failure")
+            return real(pid)
+
+        with mock.patch.object(process, "identity", failing):
+            with self.assertRaisesRegex(OSError, "injected /proc failure"):
+                self.commands.start(self.SLEEPER, "sleeper")
+            self.assertIsNone(self.commands.owned[0][1])
+            self.assertFalse((self.tmp / "logs/processes.json").exists())
+            self.cleaned()
+
+    def test_a_record_write_failure_keeps_the_child_owned(self):
+        with mock.patch.object(process, "save", side_effect=OSError("injected record write failure")):
+            with self.assertRaisesRegex(OSError, "injected record write failure"):
+                self.commands.start(self.SLEEPER, "sleeper")
+        self.assertIsNotNone(self.commands.owned[0][1])
+        self.cleaned()
 
 
 class CancellationTest(unittest.TestCase):

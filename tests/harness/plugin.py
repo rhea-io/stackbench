@@ -113,12 +113,16 @@ class HostPlugin:
     plugin's own derivations (("tests", "benchmarks", name)); `guest_roots`
     names those delivered to every case's guest, the first of them holding
     GUEST_MODULE. `ports` are the server's listen ports (the first one goes
-    into native configurations that name a port)."""
+    into native configurations that name a port). `requirements` are the
+    workload requirements of tests/stacks (stacks.REQUIREMENTS names) its
+    workload has of every stack; each stack meets them with native settings
+    of its own (stacks.native.REQUIRED_SETTINGS), never the plugin's."""
     name = None
     attribute = ()
     guest_roots = ("guest",)
     variants = ()
     ports = ()
+    requirements = ()
 
     def case_roots(self, case):
         """Attributes under `attribute` delivered to this case's guest."""
@@ -126,10 +130,6 @@ class HostPlugin:
 
     def budget(self, case):
         raise NotImplementedError
-
-    def stack_options(self, case):
-        """Named options of tests/stacks/ (stacks.OPTIONS) this case uses."""
-        return {}
 
     def flamegraph(self, case):
         """Whether this case records a flamegraph when the matrix asks for them

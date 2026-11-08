@@ -80,7 +80,10 @@ def signal_exact(owner, sig):
 
 def session_members(owner):
     leader = identity(owner["session"])
-    require(leader is None or same_process(owner, leader), "session leader identity changed")
+    # Linux keeps a PID number reserved while any task uses it as a PID, group or session id,
+    # so a leader PID that names another process means the session has ended.
+    if leader is not None and not same_process(owner, leader):
+        return []
     members = []
     for path in Path("/proc").iterdir():
         if path.name.isdecimal():
