@@ -3,6 +3,7 @@
 // - a coroutine woken from other threads (a plain thread, the work pool, a strand) resumes on its owner, and
 //   strand sections, ExecuteN and dispatchers of owner coroutines run on the owner, one thread per query;
 // - closing a connection leaves the owner's mux epoll before closing;
+// - a session woken by a readiness without data (an engine's stale level-triggered event, as mTCP's) waits again;
 // - shutting the owners down with live (idle) connections ends their sessions and closes them;
 // - socket-mux is called by owner threads only, with sockets only (no eventfd, pipe, ...);
 // - the statistics file.
@@ -25,6 +26,7 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -55,6 +57,19 @@ struct Call_t
 static std::mutex g_tLogLock;
 static std::vector<Call_t> g_dLog;
 
+// current mux epoll registrations (guarded by g_tLogLock), for the injected readiness
+struct Registration_t
+{
+	int m_iEpoll;
+	uint32_t m_uEvents;
+	uint64_t m_uToken;
+};
+static std::map<int, Registration_t> g_hRegistrations;
+
+// once set, the next mux_epoll_wait of that descriptor's owner reports it readable without data
+static std::atomic<int> g_iSpuriousFd { -1 };
+static std::atomic<int> g_iInjected { 0 };
+
 static void Record ( Call_t::Kind_e eKind, int iFd )
 {
 	struct stat tStat;
@@ -66,11 +81,39 @@ static void Record ( Call_t::Kind_e eKind, int iFd )
 extern "C" {
 int __real_mux_epoll_ctl ( int iEpoll, int iOp, int iFd, struct epoll_event * pEvent );
 int __real_mux_close ( int iFd );
+int __real_mux_epoll_wait ( int iEpoll, struct epoll_event * pEvents, int iMax, int iTimeout );
 
 int __wrap_mux_epoll_ctl ( int iEpoll, int iOp, int iFd, struct epoll_event * pEvent )
 {
 	Record ( iOp==EPOLL_CTL_ADD ? Call_t::ADD : iOp==EPOLL_CTL_MOD ? Call_t::MOD : Call_t::DEL, iFd );
-	return __real_mux_epoll_ctl ( iEpoll, iOp, iFd, pEvent );
+	int iRes = __real_mux_epoll_ctl ( iEpoll, iOp, iFd, pEvent );
+	if ( !iRes )
+	{
+		std::lock_guard<std::mutex> tLock ( g_tLogLock );
+		if ( iOp==EPOLL_CTL_DEL )
+			g_hRegistrations.erase ( iFd );
+		else
+			g_hRegistrations[iFd] = { iEpoll, pEvent->events, pEvent->data.u64 };
+	}
+	return iRes;
+}
+
+int __wrap_mux_epoll_wait ( int iEpoll, struct epoll_event * pEvents, int iMax, int iTimeout )
+{
+	int iRes = __real_mux_epoll_wait ( iEpoll, pEvents, iMax, iTimeout );
+	int iFd = g_iSpuriousFd.load();
+	if ( iFd<0 || iRes<0 || iRes>=iMax )
+		return iRes;
+	std::lock_guard<std::mutex> tLock ( g_tLogLock );
+	auto tIt = g_hRegistrations.find ( iFd );
+	if ( tIt==g_hRegistrations.end() || tIt->second.m_iEpoll!=iEpoll || !( tIt->second.m_uEvents & EPOLLIN ) )
+		return iRes;
+	if ( !g_iSpuriousFd.compare_exchange_strong ( iFd, -1 ) )
+		return iRes;
+	pEvents[iRes].events = EPOLLIN;
+	pEvents[iRes].data.u64 = tIt->second.m_uToken;
+	++g_iInjected;
+	return iRes + 1;
 }
 
 int __wrap_mux_close ( int iFd )
@@ -367,21 +410,46 @@ static int TestMain ( int, char ** )
 	CHECK ( WaitFor ( [] { return g_iEnded.load()==CONNS / 2; } ) );
 	printf ( "owner-unit: %d echo sessions served, %d closed by their clients\n", CONNS, CONNS / 2 );
 
+	// a readiness without data wakes a session waiting for its next message: it waits again, the connection lives
+	const int iSpurious = Connect ( iPort );
+	CHECK ( Echo ( iSpurious, 'P', 9000 ) ); // accepted; then waits in the mux epoll for the next message
+	CHECK ( WaitFor ( [] { return g_iAccepted.load()==CONNS + 1; } ) );
+	int iSpuriousFd;
+	{
+		std::lock_guard<std::mutex> tLock ( g_tFdLock );
+		iSpuriousFd = g_dAcceptedFds.back();
+	}
+	CHECK ( WaitFor ( [iSpuriousFd] {
+		std::lock_guard<std::mutex> tLock ( g_tLogLock );
+		auto tIt = g_hRegistrations.find ( iSpuriousFd );
+		return tIt!=g_hRegistrations.end() && ( tIt->second.m_uEvents & EPOLLIN );
+	} ) );
+	g_iSpuriousFd = iSpuriousFd;
+	CHECK ( WaitFor ( [] { return g_iInjected.load()==1; } ) );
+	usleep ( 50000 );
+	CHECK ( g_iEnded.load()==CONNS / 2 );
+	CHECK ( Echo ( iSpurious, 'P', 9001 ) );
+	CHECK ( Echo ( iSpurious, 'W', 9002 ) );
+	CHECK ( g_iEnded.load()==CONNS / 2 );
+	printf ( "owner-unit: a session woken without data waited again and served on\n" );
+	dClients.push_back ( iSpurious );
+	constexpr int SPURIOUS_ECHOES = 3;
+
 	// shutdown with live connections: their sessions end, their sockets close
-	CHECK ( g_iLive.load()==CONNS - CONNS / 2 );
+	CHECK ( g_iLive.load()==CONNS + 1 - CONNS / 2 );
 	auto tStart = std::chrono::steady_clock::now();
 	MuxOwnersShutdown();
 	auto iMs = std::chrono::duration_cast<std::chrono::milliseconds> ( std::chrono::steady_clock::now() - tStart ).count();
 	CHECK ( iMs<5000 );
 	CHECK ( g_iLive.load()==0 );
-	CHECK ( g_iEnded.load()==CONNS );
-	for ( int i = CONNS / 2; i<CONNS; ++i )
+	CHECK ( g_iEnded.load()==CONNS + 1 );
+	for ( int i = CONNS / 2; i<CONNS + 1; ++i )
 	{
 		char c;
 		CHECK ( recv ( dClients[i], &c, 1, 0 )==0 ); // orderly close by the owner
 		close ( dClients[i] );
 	}
-	printf ( "owner-unit: owners stopped with %d live connections in %d ms\n", CONNS - CONNS / 2, (int)iMs );
+	printf ( "owner-unit: owners stopped with %d live connections in %d ms\n", CONNS + 1 - CONNS / 2, (int)iMs );
 
 	{
 		std::lock_guard<std::mutex> tLock ( g_tFdLock );
@@ -409,9 +477,9 @@ static int TestMain ( int, char ** )
 		}
 	}
 	CHECK ( iRows==2 );
-	CHECK ( iAccepted==CONNS );
-	CHECK ( iReceived==CONNS * 4 * MSG );
-	CHECK ( iSent==CONNS * 4 * MSG );
+	CHECK ( iAccepted==CONNS + 1 );
+	CHECK ( iReceived==( CONNS * 4 + SPURIOUS_ECHOES ) * MSG );
+	CHECK ( iSent==( CONNS * 4 + SPURIOUS_ECHOES ) * MSG );
 
 	StopGlobalWorkPool();
 	if ( g_iFailures )

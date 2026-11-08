@@ -1,5 +1,5 @@
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 345fee4..73ee350 100644
+index 345fee4..aa7392e 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
 @@ -202,7 +202,7 @@ add_library ( lsearchd OBJECT searchdha.cpp api_reply_stream.cpp http/http_parse
@@ -11,7 +11,7 @@ index 345fee4..73ee350 100644
  		net_action_accept.cpp netreceive_api.cpp
  		netreceive_http.cpp netreceive_ql.cpp query_status.cpp
  		sphinxql_debug.cpp sphinxql_second.cpp stackmock.cpp docs_collector.cpp index_rotator.cpp config_reloader.cpp netpoll.cpp
-@@ -293,6 +293,17 @@ add_subdirectory ( daemon )
+@@ -293,6 +293,19 @@ add_subdirectory ( daemon )
  add_executable ( searchd searchd.cpp )
  target_link_libraries ( searchd daemon searchd_ssl lmanticore lsearchd )
  
@@ -19,11 +19,13 @@ index 345fee4..73ee350 100644
 +add_subdirectory ( mux_owner )
 +target_link_libraries ( searchd mso_owner )
 +if ( EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/mux_owner/tests/mux_owner_tests.cpp" )
-+	# unit tests of the owners, linked like searchd; socket-mux epoll_ctl and close calls are recorded
++	# unit tests of the owners, linked like searchd; socket-mux epoll_ctl and close calls are recorded, and
++	# mux_epoll_wait can report a readiness without data
 +	add_executable ( mux_owner_tests EXCLUDE_FROM_ALL searchd.cpp mux_owner/tests/mux_owner_tests.cpp )
 +	target_compile_definitions ( mux_owner_tests PRIVATE SUPRESS_SEARCHD_MAIN )
 +	target_link_libraries ( mux_owner_tests daemon searchd_ssl lmanticore lsearchd mso_owner )
-+	target_link_options ( mux_owner_tests PRIVATE "LINKER:--wrap=mux_epoll_ctl" "LINKER:--wrap=mux_close" )
++	target_link_options ( mux_owner_tests PRIVATE "LINKER:--wrap=mux_epoll_ctl" "LINKER:--wrap=mux_close"
++		"LINKER:--wrap=mux_epoll_wait" )
 +endif ()
 +
  if (NOT STATIC_BINARY)
@@ -151,7 +153,7 @@ index b4f45cb..b9f6d57 100644
 +/// Its session coroutine starts on pOwner (the owner's scheduler) and only ever runs there.
 +void ServeOwnerConnection ( MuxSock_t* pSock, const sockaddr_storage& tPeer, const Listener_t& tListener, Threads::Scheduler_i* pOwner );
 diff --git a/src/networking_daemon.cpp b/src/networking_daemon.cpp
-index 7e283f4..74242f4 100644
+index 7e283f4..00479c4 100644
 --- a/src/networking_daemon.cpp
 +++ b/src/networking_daemon.cpp
 @@ -15,6 +15,7 @@
@@ -239,6 +241,20 @@ index 7e283f4..74242f4 100644
  SockWrapper_c::~SockWrapper_c ()
  {
  	assert ( m_pImpl );
+@@ -904,6 +929,13 @@ static int SyncSockRead ( SockWrapper_c * pSock, BYTE* pBuf, int iLen, int iSpac
+ 					continue;
+ 				sphLogDebugv( "SyncSockRead: select got SIGTERM, exit -1, sock=%d", pSock->GetSocket() );
+ 			}
++			// a socket-mux owner's readiness is a hint, as epoll's: an engine may report a level-triggered event
++			// raised while bytes were buffered that this session has read since (mTCP). Nothing yet: wait again.
++			if ( iErr==EAGAIN || iErr==EWOULDBLOCK )
++			{
++				sphLogDebugv ( "SyncSockRead: readiness without data, waiting again, sock=%d", pSock->GetSocket() );
++				continue;
++			}
+ 			return -1;
+ 		}
+ 
 diff --git a/src/networking_daemon.h b/src/networking_daemon.h
 index e4fad54..6e860aa 100644
 --- a/src/networking_daemon.h
