@@ -140,7 +140,8 @@ class ConfigurationTest(unittest.TestCase):
         lines = conf.splitlines()
         self.assertEqual(lines[0], "searchd {")
         for line in ("listen = 198.18.0.1:9308:http", "listen = 198.18.0.1:9306:mysql", "buddy_path =",
-                     "data_dir = /w/data", "threads = 9", "net_workers = 2", "qcache_max_bytes = 0"):
+                     "data_dir = /w/data", "threads = 9", "net_workers = 2", "qcache_max_bytes = 0",
+                     "listen_backlog = 1024"):
             self.assertIn("    " + line, lines)
         self.assertEqual(lines[-1], "}")
         self.assertNotIn("net_workers", guest_module.searchd_conf("a", dict(http=1, mysql=2), "/w", "/d", 9))

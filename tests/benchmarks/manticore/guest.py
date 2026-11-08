@@ -34,6 +34,10 @@ MARIADB = "bin/manticore-test-mariadb"
 EXPECTED = "share/stackbench-plugin/expected.json"
 CLIENT = HERE / "manticore_client.py"
 ATTEMPT_INTERVAL = 1.0
+# searchd's listen backlog (its default is 5), above the client's concurrent
+# connects: an owner running a query accepts nothing meanwhile, and a stack that
+# resets a connection on a full accept queue (IX) would fail it.
+LISTEN_BACKLOG = 1024
 
 
 def save(path, value):
@@ -54,7 +58,8 @@ def tail(path, size=4000):
 
 def searchd_conf(address, ports, directory, data, threads, owners=None):
     """searchd.conf: HTTP and MySQL listeners on the server address, no Buddy,
-    an RT data_dir, logs under <directory>, no query cache (every query runs).
+    an RT data_dir, logs under <directory>, no query cache (every query runs),
+    a listen backlog of LISTEN_BACKLOG.
     <owners> (socket-mux variants) is net_workers; stock keeps its own netloop."""
     lines = ["searchd {",
              f"    listen = {address}:{ports['http']}:http",
@@ -65,7 +70,8 @@ def searchd_conf(address, ports, directory, data, threads, owners=None):
              f"    log = {directory}/searchd.log",
              f"    query_log = {directory}/query.log",
              f"    threads = {threads}",
-             "    qcache_max_bytes = 0"]
+             "    qcache_max_bytes = 0",
+             f"    listen_backlog = {LISTEN_BACKLOG}"]
     if owners is not None:
         lines.append(f"    net_workers = {owners}")
     return "\n".join(lines + ["}", ""])
