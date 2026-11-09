@@ -1,0 +1,1693 @@
+//! The C ABI on two owner threads over the loopback pair: owner 0 is
+//! 198.18.0.1, owner 1 is 198.18.0.2, joined by an AF_UNIX datagram pair
+//! that carries raw IPv4 packets. No DPDK and no hardware.
+//!
+//! The stack is process-wide, so the tests take turns.
+
+use ntcp_mux::*;
+use std::ffi::CString;
+use std::net::Ipv4Addr;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Barrier, Mutex};
+use std::time::{Duration, Instant};
+
+const A: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+const B: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
+const LOOPBACK: &str = r#"{"io": "loopback-pair", "addresses": ["198.18.0.1", "198.18.0.2"],
+    "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#;
+const PATIENCE: Duration = Duration::from_secs(10);
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn config_file(name: &str, text: &str) -> CString {
+    let path = std::env::temp_dir().join(format!("ntcp-mux-{}-{name}.json", std::process::id()));
+    std::fs::write(&path, text).unwrap();
+    CString::new(path.into_os_string().into_encoded_bytes()).unwrap()
+}
+
+fn init(name: &str, text: &str) -> i32 {
+    ntcp_mux_init(config_file(name, text).as_ptr())
+}
+
+/// Tears the stack down even after a failed test, for the next one.
+struct Stack;
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        let finished = ntcp_mux_fini();
+        if !std::thread::panicking() {
+            assert_eq!(finished, 0);
+        }
+    }
+}
+
+/// Run `zero` as owner 0 and `one` as owner 1 of a loopback-pair stack.
+fn pair(name: &str, zero: impl FnOnce() + Send, one: impl FnOnce() + Send) {
+    pair_config(name, LOOPBACK, zero, one);
+}
+
+/// `pair` with the loopback-pair configuration `text`.
+fn pair_config(name: &str, text: &str, zero: impl FnOnce() + Send, one: impl FnOnce() + Send) {
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(init(name, text), 0);
+    let _stack = Stack;
+    assert_eq!(ntcp_mux_owner_count(), 2);
+    // Neither owner drops its end of the link while the other still uses it.
+    let done = Barrier::new(2);
+    std::thread::scope(|s| {
+        for (owner, body) in [
+            (0, Box::new(zero) as Box<dyn FnOnce() + Send>),
+            (1, Box::new(one)),
+        ] {
+            let done = &done;
+            s.spawn(move || {
+                assert_eq!(ntcp_mux_thread_init(owner), 0);
+                body();
+                done.wait();
+                assert_eq!(ntcp_mux_thread_fini(), 0);
+            });
+        }
+    });
+}
+
+/// Wait for a message while driving this owner's Network.
+fn pump<T>(rx: &Receiver<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Ok(value) = rx.try_recv() {
+            return value;
+        }
+        assert_eq!(ntcp_mux_sync(), 0);
+        assert!(start.elapsed() < PATIENCE, "the peer never answered");
+        std::thread::sleep(Duration::from_micros(100));
+    }
+}
+
+fn sockaddr(ip: Ipv4Addr, port: u16) -> libc::sockaddr_in {
+    libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from(ip).to_be(),
+        },
+        sin_zero: [0; 8],
+    }
+}
+
+const SOCKADDR_LEN: libc::socklen_t = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+
+fn tcp_socket(flags: i32) -> i32 {
+    let fd = ntcp_mux_socket(libc::AF_INET, libc::SOCK_STREAM | flags, 0);
+    assert!(fd >= 0, "socket: {fd}");
+    fd
+}
+
+fn bind(fd: i32, ip: Ipv4Addr, port: u16) -> i32 {
+    let address = sockaddr(ip, port);
+    unsafe { ntcp_mux_bind(fd, (&raw const address).cast(), SOCKADDR_LEN) }
+}
+
+fn connect(fd: i32, ip: Ipv4Addr, port: u16) -> i32 {
+    let address = sockaddr(ip, port);
+    unsafe { ntcp_mux_connect(fd, (&raw const address).cast(), SOCKADDR_LEN) }
+}
+
+fn accept(fd: i32, flags: i32) -> (i32, (Ipv4Addr, u16)) {
+    let mut address = sockaddr(Ipv4Addr::UNSPECIFIED, 0);
+    let mut len = SOCKADDR_LEN;
+    let new = unsafe { ntcp_mux_accept(fd, (&raw mut address).cast(), &mut len, flags) };
+    assert_eq!(len, SOCKADDR_LEN);
+    (new, decode(&address))
+}
+
+fn decode(address: &libc::sockaddr_in) -> (Ipv4Addr, u16) {
+    assert_eq!(i32::from(address.sin_family), libc::AF_INET);
+    (
+        Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)),
+        u16::from_be(address.sin_port),
+    )
+}
+
+fn name(fd: i32, peer: bool) -> (Ipv4Addr, u16) {
+    let mut address = sockaddr(Ipv4Addr::UNSPECIFIED, 0);
+    let mut len = SOCKADDR_LEN;
+    let result = unsafe {
+        if peer {
+            ntcp_mux_getpeername(fd, (&raw mut address).cast(), &mut len)
+        } else {
+            ntcp_mux_getsockname(fd, (&raw mut address).cast(), &mut len)
+        }
+    };
+    assert_eq!(result, 0);
+    decode(&address)
+}
+
+fn write(fd: i32, data: &[u8]) -> isize {
+    unsafe { ntcp_mux_write(fd, data.as_ptr().cast(), data.len()) }
+}
+
+fn read(fd: i32, out: &mut [u8]) -> isize {
+    unsafe { ntcp_mux_read(fd, out.as_mut_ptr().cast(), out.len()) }
+}
+
+/// Blocking reads until `want` bytes arrived.
+fn read_exact(fd: i32, want: usize) -> Vec<u8> {
+    let mut data = vec![0; want];
+    let mut got = 0;
+    while got < want {
+        let n = read(fd, &mut data[got..]);
+        assert!(n > 0, "read: {n} after {got} of {want} bytes");
+        got += n as usize;
+    }
+    data
+}
+
+fn setsockopt(fd: i32, level: i32, name: i32, value: i32) -> i32 {
+    unsafe {
+        ntcp_mux_setsockopt(
+            fd,
+            level,
+            name,
+            (&raw const value).cast(),
+            size_of::<i32>() as libc::socklen_t,
+        )
+    }
+}
+
+fn getsockopt(fd: i32, level: i32, name: i32) -> Result<i32, i32> {
+    let mut value = -1;
+    let mut len = size_of::<i32>() as libc::socklen_t;
+    match unsafe { ntcp_mux_getsockopt(fd, level, name, (&raw mut value).cast(), &mut len) } {
+        0 => Ok(value),
+        error => Err(error),
+    }
+}
+
+fn epoll_ctl(epfd: i32, op: i32, fd: i32, events: u32, data: u64) -> i32 {
+    let mut event = libc::epoll_event { events, u64: data };
+    unsafe { ntcp_mux_epoll_ctl(epfd, op, fd, &mut event) }
+}
+
+fn epoll_wait(epfd: i32, timeout_ms: i32) -> Vec<(u32, u64)> {
+    let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
+    let n = unsafe { ntcp_mux_epoll_wait(epfd, events.as_mut_ptr(), 16, timeout_ms) };
+    assert!(n >= 0, "epoll_wait: {n}");
+    events[..n as usize]
+        .iter()
+        .map(|e| ({ e.events }, { e.u64 }))
+        .collect()
+}
+
+/// epoll_wait until registration `data` is reported.
+fn wait_for(epfd: i32, data: u64) -> u32 {
+    let start = Instant::now();
+    loop {
+        if let Some(&(events, _)) = epoll_wait(epfd, 100).iter().find(|e| e.1 == data) {
+            return events;
+        }
+        assert!(
+            start.elapsed() < PATIENCE,
+            "registration {data} never became ready"
+        );
+    }
+}
+
+/// Listen on `port`, tell `ready`, and accept one connection (blocking).
+fn serve_one(port: u16, ready: &Sender<()>) -> i32 {
+    let listener = tcp_socket(0);
+    assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, port), 0);
+    assert_eq!(ntcp_mux_listen(listener, 16), 0);
+    ready.send(()).unwrap();
+    let (fd, (ip, _)) = accept(listener, 0);
+    assert!(fd >= 0, "accept: {fd}");
+    assert_eq!(ip, A);
+    assert_eq!(ntcp_mux_close(listener), 0);
+    fd
+}
+
+/// Connect (blocking) to owner 1's `port` once it listens.
+fn dial(port: u16, ready: &Receiver<()>) -> i32 {
+    ready.recv().unwrap();
+    let fd = tcp_socket(0);
+    assert_eq!(connect(fd, B, port), 0);
+    fd
+}
+
+#[test]
+fn listen_accept_connect_read_write() {
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "basic",
+        move || {
+            let fd = dial(7000, &ready_rx);
+            assert_eq!(name(fd, true), (B, 7000));
+            let (ip, port) = name(fd, false);
+            assert_eq!(ip, A);
+            assert!((49152..=60999).contains(&port), "{port}");
+            assert_eq!(write(fd, b"hello"), 5);
+            assert_eq!(read_exact(fd, 5), b"world");
+            // Nothing more to read: a nonblocking read would block.
+            assert_eq!(ntcp_mux_get_nonblocking(fd), 0);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            assert_eq!(ntcp_mux_get_nonblocking(fd), 1);
+            let mut buffer = [0; 16];
+            assert_eq!(read(fd, &mut buffer), -(libc::EAGAIN as isize));
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+        move || {
+            // Only INADDR_ANY and the owner's own address can be bound.
+            let other = tcp_socket(0);
+            assert_eq!(bind(other, A, 7000), -libc::EADDRNOTAVAIL);
+            assert_eq!(bind(other, B, 0), 0);
+            let (ip, port) = name(other, false);
+            assert_eq!(ip, B);
+            assert_ne!(port, 0);
+            assert_eq!(ntcp_mux_close(other), 0);
+
+            let fd = serve_one(7000, &ready_tx);
+            assert_eq!(name(fd, false), (B, 7000));
+            assert_eq!(name(fd, true).0, A);
+            assert_eq!(read_exact(fd, 5), b"hello");
+            assert_eq!(write(fd, b"world"), 5);
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn epoll_is_level_triggered_by_default_and_edge_triggered_with_epollet() {
+    const LISTENER: u64 = 1;
+    const LEVEL: u64 = 2;
+    const EDGE: u64 = 3;
+    let in_ = libc::EPOLLIN as u32;
+    let (ready_tx, ready_rx) = channel();
+    let (send_tx, send_rx) = channel::<&'static [u8]>();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "epoll",
+        move || {
+            ready_rx.recv().unwrap();
+            let level = tcp_socket(0);
+            assert_eq!(connect(level, B, 7001), 0);
+            let edge = tcp_socket(0);
+            assert_eq!(connect(edge, B, 7001), 0);
+            // The first message goes to both, later ones to the edge-triggered.
+            let message = pump(&send_rx);
+            assert_eq!(write(level, message), message.len() as isize);
+            assert_eq!(write(edge, message), message.len() as isize);
+            let message = pump(&send_rx);
+            assert_eq!(write(edge, message), message.len() as isize);
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(level), 0);
+            assert_eq!(ntcp_mux_close(edge), 0);
+        },
+        move || {
+            let epfd = ntcp_mux_epoll_create();
+            assert!(epfd >= 0);
+            let listener = tcp_socket(libc::SOCK_NONBLOCK);
+            assert_eq!(bind(listener, B, 7001), 0);
+            assert_eq!(ntcp_mux_listen(listener, 16), 0);
+            assert_eq!(
+                epoll_ctl(epfd, libc::EPOLL_CTL_ADD, listener, in_, LISTENER),
+                0
+            );
+            assert_eq!(
+                epoll_ctl(epfd, libc::EPOLL_CTL_ADD, listener, in_, LISTENER),
+                -libc::EEXIST
+            );
+            ready_tx.send(()).unwrap();
+            let mut accepted = Vec::new();
+            while accepted.len() < 2 {
+                assert_eq!(wait_for(epfd, LISTENER) & in_, in_);
+                loop {
+                    let (fd, _) = accept(listener, libc::SOCK_NONBLOCK);
+                    if fd == -libc::EAGAIN {
+                        break;
+                    }
+                    assert!(fd >= 0, "accept: {fd}");
+                    accepted.push(fd);
+                }
+            }
+            let (level, edge) = (accepted[0], accepted[1]);
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_DEL, listener, 0, 0), 0);
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, level, in_, LEVEL), 0);
+            let edge_events = in_ | libc::EPOLLET as u32;
+            assert_eq!(
+                epoll_ctl(epfd, libc::EPOLL_CTL_ADD, edge, edge_events, EDGE),
+                0
+            );
+            assert!(epoll_wait(epfd, 0).is_empty());
+
+            send_tx.send(b"0123456789").unwrap();
+            // Both may come in one epoll_wait; the edge is reported once.
+            let mut seen = Vec::new();
+            let start = Instant::now();
+            while !(seen.contains(&LEVEL) && seen.contains(&EDGE)) {
+                seen.extend(epoll_wait(epfd, 100).iter().map(|e| e.1));
+                assert!(start.elapsed() < PATIENCE, "only {seen:?} became ready");
+            }
+            let mut buffer = [0; 4];
+            assert_eq!(read(level, &mut buffer), 4);
+            assert_eq!(read(edge, &mut buffer), 4);
+            // Bytes are left on both: level-triggered reports it again,
+            // edge-triggered waits for new input.
+            let ready = epoll_wait(epfd, 0);
+            assert!(ready.iter().any(|e| e.1 == LEVEL), "{ready:?}");
+            assert!(!ready.iter().any(|e| e.1 == EDGE), "{ready:?}");
+            let mut rest = [0; 64];
+            assert_eq!(read(level, &mut rest), 6);
+            assert_eq!(&rest[..6], b"456789");
+            assert_eq!(read(edge, &mut rest), 6);
+            assert_eq!(read(level, &mut rest), -(libc::EAGAIN as isize));
+            assert_eq!(read(edge, &mut rest), -(libc::EAGAIN as isize));
+            assert!(epoll_wait(epfd, 0).is_empty());
+
+            send_tx.send(b"abc").unwrap();
+            assert_eq!(wait_for(epfd, EDGE) & in_, in_);
+            // Reported once per edge, even with the bytes still unread.
+            assert!(!epoll_wait(epfd, 0).iter().any(|e| e.1 == EDGE));
+            assert_eq!(read(edge, &mut rest), 3);
+            assert_eq!(&rest[..3], b"abc");
+            done_tx.send(()).unwrap();
+            for fd in [level, edge, listener, epfd] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+    );
+}
+
+#[test]
+fn shutdown_write_gives_eof_while_the_peer_still_sends() {
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "shutdown",
+        move || {
+            let fd = dial(7002, &ready_rx);
+            assert_eq!(write(fd, b"request"), 7);
+            assert_eq!(ntcp_mux_shutdown(fd, libc::SHUT_WR), 0);
+            assert_eq!(write(fd, b"more"), -(libc::EPIPE as isize));
+            assert_eq!(ntcp_mux_shutdown(fd, 42), -libc::EINVAL);
+            // The peer still sends, then closes.
+            assert_eq!(read_exact(fd, 8), b"response");
+            let mut buffer = [0; 16];
+            assert_eq!(read(fd, &mut buffer), 0);
+            assert_eq!(read(fd, &mut buffer), 0);
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+        move || {
+            let fd = serve_one(7002, &ready_tx);
+            assert_eq!(read_exact(fd, 7), b"request");
+            let mut buffer = [0; 16];
+            assert_eq!(read(fd, &mut buffer), 0);
+            assert_eq!(write(fd, b"response"), 8);
+            assert_eq!(ntcp_mux_close(fd), 0);
+            pump(&done_rx);
+        },
+    );
+}
+
+#[test]
+fn close_sends_what_was_written_and_frees_the_descriptor() {
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "close",
+        move || {
+            let fd = dial(7003, &ready_rx);
+            assert_eq!(write(fd, b"bye"), 3);
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_close(fd), -libc::EBADF);
+            assert_eq!(write(fd, b"x"), -(libc::EBADF as isize));
+            pump(&done_rx);
+        },
+        move || {
+            let fd = serve_one(7003, &ready_tx);
+            let epfd = ntcp_mux_epoll_create();
+            let events = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, events, 9), 0);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            // What was written before the close, then the end of the stream.
+            let mut received = Vec::new();
+            loop {
+                wait_for(epfd, 9);
+                let mut buffer = [0; 16];
+                match read(fd, &mut buffer) {
+                    0 => break,
+                    n if n > 0 => received.extend_from_slice(&buffer[..n as usize]),
+                    n => assert_eq!(n, -(libc::EAGAIN as isize)),
+                }
+            }
+            assert_eq!(received, b"bye");
+            let rdhup = (libc::EPOLLIN | libc::EPOLLRDHUP) as u32;
+            assert_eq!(wait_for(epfd, 9) & rdhup, rdhup);
+            let mut buffer = [0; 16];
+            assert_eq!(read(fd, &mut buffer), 0);
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_close(epfd), 0);
+            done_tx.send(()).unwrap();
+        },
+    );
+}
+
+#[test]
+fn connect_to_a_closed_port_is_refused() {
+    let (done_tx, done_rx) = channel();
+    pair(
+        "refused",
+        move || {
+            // Nonblocking: EINPROGRESS, then EPOLLOUT with EPOLLERR and SO_ERROR.
+            let fd = tcp_socket(libc::SOCK_NONBLOCK);
+            assert_eq!(connect(fd, B, 7999), -libc::EINPROGRESS);
+            assert_eq!(connect(fd, B, 7999), -libc::EALREADY);
+            let epfd = ntcp_mux_epoll_create();
+            assert_eq!(
+                epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, libc::EPOLLOUT as u32, 5),
+                0
+            );
+            let events = wait_for(epfd, 5);
+            let failed = (libc::EPOLLOUT | libc::EPOLLERR | libc::EPOLLHUP) as u32;
+            assert_eq!(events & failed, failed, "{events:#x}");
+            assert_eq!(
+                getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR),
+                Ok(libc::ECONNREFUSED)
+            );
+            assert_eq!(getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR), Ok(0));
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_close(epfd), 0);
+            // Blocking: the error itself.
+            let fd = tcp_socket(0);
+            assert_eq!(connect(fd, B, 7998), -libc::ECONNREFUSED);
+            assert_eq!(ntcp_mux_close(fd), 0);
+            done_tx.send(()).unwrap();
+        },
+        move || pump(&done_rx),
+    );
+}
+
+#[test]
+fn socket_options() {
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "options",
+        move || {
+            ready_rx.recv().unwrap();
+            let fd = tcp_socket(0);
+            // TCP_NODELAY before the connection exists applies to it.
+            assert_eq!(getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY), Ok(0));
+            assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
+            assert_eq!(getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY), Ok(1));
+            assert_eq!(connect(fd, B, 7004), 0);
+            assert_eq!(getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY), Ok(1));
+            assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 0), 0);
+            assert_eq!(getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY), Ok(0));
+            assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
+            for (level, option) in [
+                (libc::SOL_SOCKET, libc::SO_RCVBUF),
+                (libc::SOL_SOCKET, libc::SO_SNDBUF),
+                (libc::SOL_SOCKET, libc::SO_KEEPALIVE),
+                (libc::IPPROTO_TCP, libc::TCP_CORK),
+            ] {
+                assert_eq!(setsockopt(fd, level, option, 4096), -libc::ENOPROTOOPT);
+                assert_eq!(getsockopt(fd, level, option), Err(-libc::ENOPROTOOPT));
+            }
+            for option in [libc::SO_REUSEADDR, libc::SO_REUSEPORT] {
+                assert_eq!(setsockopt(fd, libc::SOL_SOCKET, option, 1), 0);
+                assert_eq!(getsockopt(fd, libc::SOL_SOCKET, option), Ok(1));
+            }
+            assert_eq!(getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR), Ok(0));
+            assert_eq!(
+                getsockopt(fd, libc::SOL_SOCKET, libc::SO_TYPE),
+                Ok(libc::SOCK_STREAM)
+            );
+            // Only AF_INET stream sockets exist.
+            assert_eq!(
+                ntcp_mux_socket(libc::AF_INET6, libc::SOCK_STREAM, 0),
+                -libc::EAFNOSUPPORT
+            );
+            assert_eq!(
+                ntcp_mux_socket(libc::AF_INET, libc::SOCK_DGRAM, 0),
+                -libc::EPROTONOSUPPORT
+            );
+            let cloexec = ntcp_mux_socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(cloexec >= 0);
+            assert_eq!(ntcp_mux_close(cloexec), 0);
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+        move || {
+            let fd = serve_one(7004, &ready_tx);
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn a_second_write_in_a_round_waits_for_the_flush() {
+    let (ready_tx, ready_rx) = channel();
+    let (written_tx, written_rx) = channel();
+    let (checked_tx, checked_rx) = channel();
+    let (synced_tx, synced_rx) = channel();
+    pair(
+        "flush",
+        move || {
+            let fd = dial(7005, &ready_rx);
+            // No Nagle: only the flush decides when the second byte leaves.
+            assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
+            assert_eq!(write(fd, b"a"), 1);
+            assert_eq!(write(fd, b"b"), 1);
+            written_tx.send(()).unwrap();
+            // Not driving: the second byte stays in the stack.
+            checked_rx.recv().unwrap();
+            assert_eq!(ntcp_mux_sync(), 0);
+            synced_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+            // Let the FIN out before the owner goes.
+            assert_eq!(ntcp_mux_sync(), 0);
+        },
+        move || {
+            let fd = serve_one(7005, &ready_tx);
+            assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            pump(&written_rx);
+            // The first write went out at once; the second has not.
+            let mut received = Vec::new();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(300) {
+                assert_eq!(ntcp_mux_sync(), 0);
+                let mut buffer = [0; 16];
+                let n = read(fd, &mut buffer);
+                if n > 0 {
+                    received.extend_from_slice(&buffer[..n as usize]);
+                } else {
+                    assert_eq!(n, -(libc::EAGAIN as isize));
+                }
+            }
+            assert_eq!(received, b"a");
+            checked_tx.send(()).unwrap();
+            pump(&synced_rx);
+            let start = Instant::now();
+            while received.len() < 2 {
+                assert_eq!(ntcp_mux_sync(), 0);
+                let mut buffer = [0; 16];
+                let n = read(fd, &mut buffer);
+                if n > 0 {
+                    received.extend_from_slice(&buffer[..n as usize]);
+                }
+                assert!(start.elapsed() < PATIENCE);
+            }
+            assert_eq!(received, b"ab");
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn only_initialized_owners_have_a_stack() {
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(ntcp_mux_owner_count(), 0);
+    assert_eq!(ntcp_mux_thread_init(0), -libc::ENOTSUP);
+    assert_eq!(ntcp_mux_fini(), -libc::ENOTSUP);
+    assert_eq!(init("owners", LOOPBACK), 0);
+    assert_eq!(init("owners", LOOPBACK), -libc::EBUSY);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // Not an owner thread.
+            assert_eq!(
+                ntcp_mux_socket(libc::AF_INET, libc::SOCK_STREAM, 0),
+                -libc::ENOTSUP
+            );
+            assert_eq!(ntcp_mux_epoll_create(), -libc::ENOTSUP);
+            assert_eq!(ntcp_mux_sync(), -libc::ENOTSUP);
+            assert_eq!(ntcp_mux_thread_fini(), -libc::ENOTSUP);
+            assert_eq!(ntcp_mux_thread_init(ntcp_mux_owner_count()), -libc::ENOTSUP);
+            assert_eq!(ntcp_mux_thread_init(-1), -libc::EINVAL);
+            assert_eq!(ntcp_mux_thread_init(0), 0);
+            assert_eq!(ntcp_mux_thread_init(1), -libc::EBUSY);
+            assert_eq!(ntcp_mux_fini(), -libc::EBUSY);
+            let fd = tcp_socket(0);
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_close(fd), -libc::EBADF);
+            assert_eq!(ntcp_mux_close(12345), -libc::EBADF);
+            assert_eq!(ntcp_mux_thread_fini(), 0);
+            assert_eq!(
+                ntcp_mux_socket(libc::AF_INET, libc::SOCK_STREAM, 0),
+                -libc::ENOTSUP
+            );
+        });
+    });
+    // Each owner is initialized once.
+    std::thread::scope(|s| {
+        s.spawn(|| assert_eq!(ntcp_mux_thread_init(0), -libc::EBUSY));
+    });
+    assert_eq!(ntcp_mux_fini(), 0);
+    assert_eq!(ntcp_mux_owner_count(), 0);
+}
+
+#[test]
+fn a_malformed_configuration_is_einval() {
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (name, text) in [
+        ("json", "{\"io\": "),
+        ("io", r#"{"addresses": ["198.18.0.1", "198.18.0.2"]}"#),
+        (
+            "three",
+            r#"{"io": "loopback-pair", "addresses": ["198.18.0.1", "198.18.0.2", "198.18.0.3"],
+                "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#,
+        ),
+        (
+            "address",
+            r#"{"io": "loopback-pair", "addresses": ["198.18.0.1", "localhost"],
+                "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#,
+        ),
+        ("unknown", &LOOPBACK.replace("\"mtu\"", "\"mtus\"")),
+    ] {
+        assert_eq!(init(name, text), -libc::EINVAL, "{name}");
+        assert_eq!(ntcp_mux_owner_count(), 0);
+    }
+    let missing = CString::new("/nonexistent/ntcp-mux.json").unwrap();
+    assert_eq!(ntcp_mux_init(missing.as_ptr()), -libc::ENOENT);
+    assert_eq!(ntcp_mux_init(std::ptr::null()), -libc::EFAULT);
+    assert_eq!(ntcp_mux_owner_count(), 0);
+}
+
+// =============================================================================
+// Further cases of the contract
+// =============================================================================
+
+const EPOLLIN: u32 = libc::EPOLLIN as u32;
+const EPOLLOUT: u32 = libc::EPOLLOUT as u32;
+const EPOLLERR: u32 = libc::EPOLLERR as u32;
+const EPOLLHUP: u32 = libc::EPOLLHUP as u32;
+const EPOLLET: u32 = libc::EPOLLET as u32;
+const EAGAIN: isize = -(libc::EAGAIN as isize);
+
+/// An errno value none of the calls under test has a reason to produce.
+const SENTINEL: i32 = libc::EDOM;
+
+fn errno() -> i32 {
+    // SAFETY: the calling thread's errno.
+    unsafe { *libc::__errno_location() }
+}
+
+fn set_errno(value: i32) {
+    // SAFETY: the calling thread's errno.
+    unsafe { *libc::__errno_location() = value };
+}
+
+/// Byte `offset` of the stream that `seed` names.
+fn pattern(seed: u8, offset: usize) -> u8 {
+    (offset % 251) as u8 ^ seed
+}
+
+fn writev(fd: i32, parts: &[&[u8]]) -> isize {
+    let iov: Vec<libc::iovec> = parts
+        .iter()
+        .map(|p| libc::iovec {
+            iov_base: p.as_ptr().cast_mut().cast(),
+            iov_len: p.len(),
+        })
+        .collect();
+    unsafe { ntcp_mux_writev(fd, iov.as_ptr(), iov.len() as i32) }
+}
+
+fn readv(fd: i32, parts: &mut [&mut [u8]]) -> isize {
+    let iov: Vec<libc::iovec> = parts
+        .iter_mut()
+        .map(|p| libc::iovec {
+            iov_base: p.as_mut_ptr().cast(),
+            iov_len: p.len(),
+        })
+        .collect();
+    unsafe { ntcp_mux_readv(fd, iov.as_ptr(), iov.len() as i32) }
+}
+
+/// The CPUs the calling thread may run on.
+fn affinity() -> Vec<usize> {
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut set) },
+        0
+    );
+    (0..libc::CPU_SETSIZE as usize)
+        .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &set) })
+        .collect()
+}
+
+/// Abort the test binary unless `returned` is told within `limit`: a call
+/// that never returns fails instead of hanging the build.
+fn watchdog(what: &'static str, limit: Duration) -> Sender<()> {
+    let (returned_tx, returned_rx) = channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = returned_rx.recv_timeout(limit) {
+            eprintln!("{what} did not return within {limit:?}");
+            std::process::abort();
+        }
+    });
+    returned_tx
+}
+
+#[test]
+fn a_nonblocking_connect_completes_through_epollout_and_so_error() {
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "inprogress",
+        move || {
+            ready_rx.recv().unwrap();
+            let fd = tcp_socket(libc::SOCK_NONBLOCK);
+            assert_eq!(connect(fd, B, 7010), -libc::EINPROGRESS);
+            let epfd = ntcp_mux_epoll_create();
+            assert!(epfd >= 0);
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLOUT, 1), 0);
+            let events = wait_for(epfd, 1);
+            assert_eq!(events & EPOLLOUT, EPOLLOUT, "{events:#x}");
+            assert_eq!(events & (EPOLLERR | EPOLLHUP), 0, "{events:#x}");
+            assert_eq!(getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR), Ok(0));
+            assert_eq!(name(fd, true), (B, 7010));
+            // Level-triggered: a writable socket is reported on every wait.
+            for _ in 0..3 {
+                let ready = epoll_wait(epfd, 0);
+                assert!(
+                    ready.iter().any(|&(e, d)| d == 1 && e & EPOLLOUT != 0),
+                    "{ready:?}"
+                );
+            }
+            assert_eq!(write(fd, b"ping"), 4);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 0), 0);
+            assert_eq!(read_exact(fd, 4), b"pong");
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_close(epfd), 0);
+        },
+        move || {
+            let fd = serve_one(7010, &ready_tx);
+            assert_eq!(read_exact(fd, 4), b"ping");
+            assert_eq!(write(fd, b"pong"), 4);
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn a_full_send_buffer_gives_eagain_until_the_peer_reads() {
+    const CHUNK: usize = 64 * 1024;
+    const LIMIT: usize = 512 << 20;
+    let (ready_tx, ready_rx) = channel();
+    let (count_tx, count_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "eagain",
+        move || {
+            let fd = dial(7011, &ready_rx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let level = ntcp_mux_epoll_create();
+            let edge = ntcp_mux_epoll_create();
+            assert_eq!(epoll_ctl(level, libc::EPOLL_CTL_ADD, fd, EPOLLOUT, 1), 0);
+            let edge_events = EPOLLOUT | EPOLLET;
+            assert_eq!(epoll_ctl(edge, libc::EPOLL_CTL_ADD, fd, edge_events, 2), 0);
+            assert_eq!(wait_for(level, 1) & EPOLLOUT, EPOLLOUT);
+            assert_eq!(wait_for(edge, 2) & EPOLLOUT, EPOLLOUT);
+            assert!(epoll_wait(edge, 0).is_empty());
+            // The peer does not drive: the send buffer fills.
+            let mut sent = 0;
+            loop {
+                let data: Vec<u8> = (sent..sent + CHUNK).map(|i| pattern(0, i)).collect();
+                let n = write(fd, &data);
+                if n == EAGAIN {
+                    break;
+                }
+                assert!(n > 0, "write: {n} after {sent} bytes");
+                sent += n as usize;
+                assert!(sent < LIMIT, "{sent} bytes written without EAGAIN");
+            }
+            assert_eq!(write(fd, b"x"), EAGAIN);
+            // Not writable in either mode until the peer reads.
+            assert!(epoll_wait(level, 50).is_empty());
+            assert!(epoll_wait(edge, 50).is_empty());
+            count_tx.send(sent).unwrap();
+            assert_eq!(wait_for(level, 1) & EPOLLOUT, EPOLLOUT);
+            assert_eq!(wait_for(edge, 2) & EPOLLOUT, EPOLLOUT);
+            assert!(!epoll_wait(edge, 0).iter().any(|e| e.1 == 2));
+            assert_eq!(write(fd, b"tail"), 4);
+            pump(&done_rx);
+            for fd in [fd, level, edge] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+        move || {
+            let fd = serve_one(7011, &ready_tx);
+            let sent = count_rx.recv().unwrap();
+            let data = read_exact(fd, sent + 4);
+            for (i, &b) in data[..sent].iter().enumerate() {
+                assert_eq!(b, pattern(0, i), "byte {i} of {sent}");
+            }
+            assert_eq!(&data[sent..], b"tail");
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+/// Send `total` bytes of stream `mine` and receive `total` bytes of stream
+/// `theirs` over `fd` with a nonblocking epoll loop that reads and writes
+/// only when epoll reports it: level-triggered, one call per report;
+/// edge-triggered, until EAGAIN.
+fn exchange(fd: i32, edge: bool, mine: u8, theirs: u8, total: usize) {
+    assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+    let epfd = ntcp_mux_epoll_create();
+    assert!(epfd >= 0);
+    let mode = if edge { EPOLLET } else { 0 };
+    assert_eq!(
+        epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLIN | EPOLLOUT | mode, 7),
+        0
+    );
+    let (mut sent, mut received) = (0, 0);
+    let mut out = vec![0u8; 16 * 1024 + 7];
+    let mut input = vec![0u8; 9 * 1024 + 3];
+    let start = Instant::now();
+    while sent < total || received < total {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "edge {edge}: sent {sent}, received {received} of {total}"
+        );
+        let ready = epoll_wait(epfd, 100);
+        let Some(&(mask, _)) = ready.iter().find(|e| e.1 == 7) else {
+            continue;
+        };
+        if mask & EPOLLOUT != 0 {
+            while sent < total {
+                let n = (total - sent).min(out.len());
+                for (i, b) in out[..n].iter_mut().enumerate() {
+                    *b = pattern(mine, sent + i);
+                }
+                let w = write(fd, &out[..n]);
+                if w == EAGAIN {
+                    break;
+                }
+                assert!(w > 0, "write: {w} after {sent}");
+                sent += w as usize;
+                if !edge {
+                    break;
+                }
+            }
+            if sent == total && !edge {
+                assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_MOD, fd, EPOLLIN, 7), 0);
+            }
+        }
+        if mask & EPOLLIN != 0 {
+            loop {
+                let r = read(fd, &mut input);
+                if r == EAGAIN {
+                    break;
+                }
+                assert!(r > 0, "read: {r} after {received}");
+                for (i, &b) in input[..r as usize].iter().enumerate() {
+                    assert_eq!(b, pattern(theirs, received + i), "byte {}", received + i);
+                }
+                received += r as usize;
+                if !edge {
+                    break;
+                }
+            }
+        }
+    }
+    assert_eq!(ntcp_mux_close(epfd), 0);
+}
+
+fn duplex(name: &str, port: u16, edge: bool) {
+    const TOTAL: usize = 2 << 20;
+    let (ready_tx, ready_rx) = channel();
+    let (zero_tx, zero_rx) = channel();
+    let (one_tx, one_rx) = channel();
+    pair(
+        name,
+        move || {
+            let fd = dial(port, &ready_rx);
+            exchange(fd, edge, 0x11, 0x22, TOTAL);
+            zero_tx.send(()).unwrap();
+            pump(&one_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+        move || {
+            let fd = serve_one(port, &ready_tx);
+            exchange(fd, edge, 0x22, 0x11, TOTAL);
+            one_tx.send(()).unwrap();
+            pump(&zero_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn a_level_triggered_epoll_loop_moves_megabytes_both_ways() {
+    duplex("duplex-level", 7012, false);
+}
+
+#[test]
+fn an_edge_triggered_epoll_loop_moves_megabytes_both_ways() {
+    duplex("duplex-edge", 7022, true);
+}
+
+#[test]
+fn readv_and_writev_gather_and_scatter_in_order() {
+    const BIG: usize = 8 << 20;
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "iovec",
+        move || {
+            let fd = dial(7013, &ready_rx);
+            assert_eq!(writev(fd, &[b"gat", b"", b"her", b"ed!"]), 9);
+            assert_eq!(writev(fd, &[]), 0);
+            assert_eq!(
+                unsafe { ntcp_mux_writev(fd, std::ptr::null(), -1) },
+                -(libc::EINVAL as isize)
+            );
+            // More than the send buffer holds: blocking, resumed where ntcp
+            // stopped taking it.
+            let big: Vec<u8> = (0..BIG).map(|i| pattern(1, i)).collect();
+            let (x, rest) = big.split_at(BIG / 3 + 1);
+            let (y, z) = rest.split_at(BIG / 3);
+            assert_eq!(writev(fd, &[x, y, z]), BIG as isize);
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+        move || {
+            let fd = serve_one(7013, &ready_tx);
+            assert_eq!(
+                unsafe { ntcp_mux_readv(fd, std::ptr::null(), -1) },
+                -(libc::EINVAL as isize)
+            );
+            let stream = |i: usize| match i {
+                0..9 => b"gathered!"[i],
+                _ => pattern(1, i - 9),
+            };
+            let mut position = 0;
+            while position < 9 + BIG {
+                let (mut a, mut none, mut b) = ([0u8; 5], [0u8; 0], [0u8; 9000]);
+                let n = readv(fd, &mut [&mut a, &mut none, &mut b]);
+                assert!(n > 0, "readv: {n} at {position}");
+                let n = n as usize;
+                // Each buffer fills before the next.
+                let got = a[..n.min(5)].iter().chain(&b[..n.saturating_sub(5)]);
+                for (i, &byte) in got.enumerate() {
+                    assert_eq!(byte, stream(position + i), "byte {}", position + i);
+                }
+                position += n;
+            }
+            assert_eq!(position, 9 + BIG);
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+/// Owner 1's receiving side of the flush tests: drive and read for
+/// `window` and return what arrived, or until EOF if `window` is None.
+fn collect(fd: i32, window: Option<Duration>) -> (Vec<u8>, bool) {
+    let mut received = Vec::new();
+    let start = Instant::now();
+    loop {
+        match window {
+            Some(window) if start.elapsed() >= window => return (received, false),
+            None => assert!(start.elapsed() < PATIENCE, "no EOF after {received:?}"),
+            Some(_) => {}
+        }
+        assert_eq!(ntcp_mux_sync(), 0);
+        let mut buffer = [0; 16];
+        match read(fd, &mut buffer) {
+            0 => return (received, true),
+            n if n > 0 => received.extend_from_slice(&buffer[..n as usize]),
+            n => assert_eq!(n, EAGAIN),
+        }
+    }
+}
+
+#[test]
+fn the_first_write_after_a_flush_leaves_at_once_and_shutdown_flushes_the_rest() {
+    let (ready_tx, ready_rx) = channel();
+    let (written_tx, written_rx) = channel();
+    let (checked_tx, checked_rx) = channel();
+    let (shut_tx, shut_rx) = channel();
+    let (flushed_tx, flushed_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "flush-again",
+        move || {
+            let fd = dial(7014, &ready_rx);
+            assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
+            assert_eq!(write(fd, b"a"), 1);
+            assert_eq!(write(fd, b"b"), 1);
+            assert_eq!(ntcp_mux_sync(), 0);
+            // The first write since the flush leaves at once, the next waits.
+            assert_eq!(write(fd, b"c"), 1);
+            assert_eq!(write(fd, b"d"), 1);
+            written_tx.send(()).unwrap();
+            checked_rx.recv().unwrap();
+            // shutdown flushes "d" first; this owner drives no more until
+            // the peer has it.
+            assert_eq!(ntcp_mux_shutdown(fd, libc::SHUT_WR), 0);
+            shut_tx.send(()).unwrap();
+            flushed_rx.recv().unwrap();
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+        move || {
+            let fd = serve_one(7014, &ready_tx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            pump(&written_rx);
+            let (first, _) = collect(fd, Some(Duration::from_millis(300)));
+            assert_eq!(first, b"abc");
+            checked_tx.send(()).unwrap();
+            pump(&shut_rx);
+            let (second, _) = collect(fd, Some(Duration::from_millis(300)));
+            assert_eq!(second, b"d");
+            flushed_tx.send(()).unwrap();
+            let (rest, eof) = collect(fd, None);
+            assert!(rest.is_empty() && eof, "{rest:?}");
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn close_flushes_the_rounds_writes() {
+    let (ready_tx, ready_rx) = channel();
+    let (closed_tx, closed_rx) = channel();
+    let (checked_tx, checked_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "close-flush",
+        move || {
+            let fd = dial(7015, &ready_rx);
+            assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
+            assert_eq!(write(fd, b"x"), 1);
+            assert_eq!(write(fd, b"y"), 1);
+            assert_eq!(ntcp_mux_close(fd), 0);
+            closed_tx.send(()).unwrap();
+            // No driving until the peer has both bytes.
+            checked_rx.recv().unwrap();
+            pump(&done_rx);
+        },
+        move || {
+            let fd = serve_one(7015, &ready_tx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            pump(&closed_rx);
+            let (received, _) = collect(fd, Some(Duration::from_millis(300)));
+            assert_eq!(received, b"xy");
+            checked_tx.send(()).unwrap();
+            let (rest, eof) = collect(fd, None);
+            assert!(rest.is_empty() && eof, "{rest:?}");
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn epoll_wait_waits_for_its_timeout_or_forever() {
+    let (ready_tx, ready_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "timeout",
+        move || {
+            let fd = dial(7016, &ready_rx);
+            let epfd = ntcp_mux_epoll_create();
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLIN, 1), 0);
+            let start = Instant::now();
+            assert!(epoll_wait(epfd, 0).is_empty());
+            assert!(start.elapsed() < PATIENCE);
+            let start = Instant::now();
+            assert!(epoll_wait(epfd, 150).is_empty());
+            let waited = start.elapsed();
+            assert!(waited >= Duration::from_millis(150), "{waited:?}");
+            assert!(waited < PATIENCE, "{waited:?}");
+            // -1: until the peer's data arrives, however long that takes.
+            go_tx.send(()).unwrap();
+            let returned = watchdog("epoll_wait(-1)", PATIENCE);
+            let mut events = [libc::epoll_event { events: 0, u64: 0 }; 4];
+            let n = unsafe { ntcp_mux_epoll_wait(epfd, events.as_mut_ptr(), 4, -1) };
+            returned.send(()).unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(
+                ({ events[0].events } & EPOLLIN, { events[0].u64 }),
+                (EPOLLIN, 1)
+            );
+            assert_eq!(read_exact(fd, 5), b"later");
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_close(epfd), 0);
+        },
+        move || {
+            let fd = serve_one(7016, &ready_tx);
+            go_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(write(fd, b"later"), 5);
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn max_connections_connections_fit_and_one_more_is_emfile() {
+    // More than ntcp's default buffer budget admits (about 55).
+    const N: usize = 64;
+    let config = LOOPBACK.replace("\"max_connections\": 8", "\"max_connections\": 64");
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair_config(
+        "capacity",
+        &config,
+        move || {
+            ready_rx.recv().unwrap();
+            let fds: Vec<i32> = (0..N)
+                .map(|i| {
+                    let fd = tcp_socket(0);
+                    assert_eq!(connect(fd, B, 7017), 0, "connection {i}");
+                    fd
+                })
+                .collect();
+            let extra = tcp_socket(0);
+            assert_eq!(connect(extra, B, 7017), -libc::EMFILE);
+            assert_eq!(ntcp_mux_close(extra), 0);
+            for (i, &fd) in fds.iter().enumerate() {
+                assert_eq!(write(fd, &[i as u8]), 1);
+            }
+            pump(&done_rx);
+            for fd in fds {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+        move || {
+            let listener = tcp_socket(0);
+            assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, 7017), 0);
+            assert_eq!(ntcp_mux_listen(listener, N as i32), 0);
+            ready_tx.send(()).unwrap();
+            let fds: Vec<i32> = (0..N)
+                .map(|i| {
+                    let (fd, _) = accept(listener, 0);
+                    assert!(fd >= 0, "accept {i}: {fd}");
+                    fd
+                })
+                .collect();
+            let mut indices: Vec<u8> = fds.iter().map(|&fd| read_exact(fd, 1)[0]).collect();
+            indices.sort();
+            assert_eq!(indices, (0..N as u8).collect::<Vec<_>>());
+            done_tx.send(()).unwrap();
+            for fd in fds {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+            assert_eq!(ntcp_mux_close(listener), 0);
+        },
+    );
+}
+
+#[test]
+fn descriptors_are_small_and_each_owners_own() {
+    let (number_tx, number_rx) = channel();
+    let (closed_tx, closed_rx) = channel();
+    pair(
+        "namespace",
+        move || {
+            let fd = tcp_socket(0);
+            assert!((0..16).contains(&fd), "{fd}");
+            assert_eq!(bind(fd, Ipv4Addr::UNSPECIFIED, 7018), 0);
+            number_tx.send(fd).unwrap();
+            // Owner 1 closed its own descriptor of that number, not this one.
+            closed_rx.recv().unwrap();
+            assert_eq!(name(fd, false), (Ipv4Addr::UNSPECIFIED, 7018));
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+        move || {
+            let fd = tcp_socket(0);
+            // Numbered in this owner's namespace alone: owner 0's socket
+            // took nothing from it.
+            assert_eq!(fd, number_rx.recv().unwrap());
+            assert_eq!(bind(fd, Ipv4Addr::UNSPECIFIED, 7018), 0);
+            assert_eq!(ntcp_mux_close(fd), 0);
+            closed_tx.send(()).unwrap();
+        },
+    );
+}
+
+#[test]
+fn every_call_off_an_owner_thread_is_enotsup_and_leaves_errno_alone() {
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(init("strangers", LOOPBACK), 0);
+    let _stack = Stack;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let address = sockaddr(B, 7019);
+            let mut out = sockaddr(Ipv4Addr::UNSPECIFIED, 0);
+            let mut len = SOCKADDR_LEN;
+            let mut buffer = [0u8; 8];
+            let b = buffer.as_mut_ptr().cast::<libc::c_void>();
+            let iov = [libc::iovec {
+                iov_base: b,
+                iov_len: 8,
+            }];
+            let mut value = 1i32;
+            let mut value_len = size_of::<i32>() as libc::socklen_t;
+            let mut event = libc::epoll_event {
+                events: EPOLLIN,
+                u64: 0,
+            };
+            let a = (&raw const address).cast::<libc::sockaddr>();
+            let o = (&raw mut out).cast::<libc::sockaddr>();
+            let n = &raw mut len;
+            let v = iov.as_ptr();
+            let x = (&raw mut value).cast::<libc::c_void>();
+            let xn = &raw mut value_len;
+            let e = &raw mut event;
+            let calls: Vec<(&str, Box<dyn Fn() -> isize>)> = vec![
+                (
+                    "socket",
+                    Box::new(|| ntcp_mux_socket(libc::AF_INET, libc::SOCK_STREAM, 0) as isize),
+                ),
+                (
+                    "bind",
+                    Box::new(move || unsafe { ntcp_mux_bind(0, a, SOCKADDR_LEN) } as isize),
+                ),
+                ("listen", Box::new(|| ntcp_mux_listen(0, 1) as isize)),
+                (
+                    "accept",
+                    Box::new(move || unsafe { ntcp_mux_accept(0, o, n, 0) } as isize),
+                ),
+                (
+                    "connect",
+                    Box::new(move || unsafe { ntcp_mux_connect(0, a, SOCKADDR_LEN) } as isize),
+                ),
+                ("read", Box::new(move || unsafe { ntcp_mux_read(0, b, 8) })),
+                (
+                    "readv",
+                    Box::new(move || unsafe { ntcp_mux_readv(0, v, 1) }),
+                ),
+                (
+                    "write",
+                    Box::new(move || unsafe { ntcp_mux_write(0, b, 8) }),
+                ),
+                (
+                    "writev",
+                    Box::new(move || unsafe { ntcp_mux_writev(0, v, 1) }),
+                ),
+                (
+                    "shutdown",
+                    Box::new(|| ntcp_mux_shutdown(0, libc::SHUT_WR) as isize),
+                ),
+                ("close", Box::new(|| ntcp_mux_close(0) as isize)),
+                (
+                    "setsockopt",
+                    Box::new(move || unsafe {
+                        ntcp_mux_setsockopt(0, libc::IPPROTO_TCP, libc::TCP_NODELAY, x, 4)
+                    } as isize),
+                ),
+                (
+                    "getsockopt",
+                    Box::new(move || unsafe {
+                        ntcp_mux_getsockopt(0, libc::SOL_SOCKET, libc::SO_ERROR, x, xn)
+                    } as isize),
+                ),
+                (
+                    "getsockname",
+                    Box::new(move || unsafe { ntcp_mux_getsockname(0, o, n) } as isize),
+                ),
+                (
+                    "getpeername",
+                    Box::new(move || unsafe { ntcp_mux_getpeername(0, o, n) } as isize),
+                ),
+                (
+                    "get_nonblocking",
+                    Box::new(|| ntcp_mux_get_nonblocking(0) as isize),
+                ),
+                (
+                    "set_nonblocking",
+                    Box::new(|| ntcp_mux_set_nonblocking(0, 1) as isize),
+                ),
+                (
+                    "epoll_create",
+                    Box::new(|| ntcp_mux_epoll_create() as isize),
+                ),
+                (
+                    "epoll_ctl",
+                    Box::new(
+                        move || unsafe { ntcp_mux_epoll_ctl(0, libc::EPOLL_CTL_ADD, 1, e) }
+                            as isize,
+                    ),
+                ),
+                (
+                    "epoll_wait",
+                    Box::new(move || unsafe { ntcp_mux_epoll_wait(0, e, 1, 0) } as isize),
+                ),
+                ("sync", Box::new(|| ntcp_mux_sync() as isize)),
+                ("thread_fini", Box::new(|| ntcp_mux_thread_fini() as isize)),
+            ];
+            for (name, call) in &calls {
+                set_errno(SENTINEL);
+                assert_eq!(call(), -(libc::ENOTSUP as isize), "{name}");
+                assert_eq!(errno(), SENTINEL, "{name} set errno");
+            }
+        });
+    });
+}
+
+#[test]
+fn failing_calls_on_an_owner_thread_leave_errno_alone() {
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "errno",
+        move || {
+            let fd = dial(7021, &ready_rx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let epfd = ntcp_mux_epoll_create();
+            let fresh = tcp_socket(0);
+            let mut buffer = [0u8; 8];
+            let mut checks: Vec<(&str, isize, Box<dyn FnMut() -> isize>)> = vec![
+                (
+                    "read of an empty receive buffer",
+                    EAGAIN,
+                    Box::new(|| read(fd, &mut buffer)),
+                ),
+                (
+                    "write of an unconnected socket",
+                    -(libc::ENOTCONN as isize),
+                    Box::new(|| write(fresh, b"x")),
+                ),
+                (
+                    "close of no descriptor",
+                    -(libc::EBADF as isize),
+                    Box::new(|| ntcp_mux_close(9999) as isize),
+                ),
+                (
+                    "socket of AF_INET6",
+                    -(libc::EAFNOSUPPORT as isize),
+                    Box::new(|| ntcp_mux_socket(libc::AF_INET6, libc::SOCK_STREAM, 0) as isize),
+                ),
+                (
+                    "setsockopt SO_RCVBUF",
+                    -(libc::ENOPROTOOPT as isize),
+                    Box::new(|| setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, 4096) as isize),
+                ),
+                (
+                    "bind to the other owner's address",
+                    -(libc::EADDRNOTAVAIL as isize),
+                    Box::new(|| bind(fresh, B, 0) as isize),
+                ),
+                (
+                    "epoll_ctl DEL of no registration",
+                    -(libc::ENOENT as isize),
+                    Box::new(|| epoll_ctl(epfd, libc::EPOLL_CTL_DEL, fresh, 0, 0) as isize),
+                ),
+                (
+                    "thread_init of an owner beyond the count",
+                    -(libc::ENOTSUP as isize),
+                    Box::new(|| ntcp_mux_thread_init(5) as isize),
+                ),
+            ];
+            for (what, want, call) in &mut checks {
+                set_errno(SENTINEL);
+                assert_eq!(call(), *want, "{what}");
+                assert_eq!(errno(), SENTINEL, "{what} set errno");
+            }
+            drop(checks);
+            done_tx.send(()).unwrap();
+            for fd in [fd, fresh, epfd] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+        move || {
+            let fd = serve_one(7021, &ready_tx);
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn calls_that_drive_the_network_leave_errno_alone() {
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "errno-drive",
+        move || {
+            let fd = dial(7023, &ready_rx);
+            let epfd = ntcp_mux_epoll_create();
+            let refused = tcp_socket(0);
+            let checks: [(&str, isize, Box<dyn Fn() -> isize>); 4] = [
+                ("sync", 0, Box::new(|| ntcp_mux_sync() as isize)),
+                (
+                    "epoll_wait with nothing ready",
+                    0,
+                    Box::new(|| epoll_wait(epfd, 0).len() as isize),
+                ),
+                ("write", 1, Box::new(|| write(fd, b"x"))),
+                (
+                    "a blocking connect to a closed port",
+                    -(libc::ECONNREFUSED as isize),
+                    Box::new(|| connect(refused, B, 7998) as isize),
+                ),
+            ];
+            let mut changed = Vec::new();
+            for (what, want, call) in &checks {
+                set_errno(SENTINEL);
+                assert_eq!(call(), *want, "{what}");
+                if errno() != SENTINEL {
+                    changed.push((*what, errno()));
+                }
+            }
+            assert!(changed.is_empty(), "errno set by {changed:?}");
+            done_tx.send(()).unwrap();
+            for fd in [fd, epfd, refused] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+        move || {
+            let fd = serve_one(7023, &ready_tx);
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn a_port_in_use_is_eaddrinuse_until_its_socket_closes() {
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "addrinuse",
+        move || {
+            let fd = dial(7020, &ready_rx);
+            assert_eq!(write(fd, b"again"), 5);
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+        move || {
+            let first = tcp_socket(0);
+            assert_eq!(bind(first, Ipv4Addr::UNSPECIFIED, 7020), 0);
+            let second = tcp_socket(0);
+            assert_eq!(bind(second, B, 7020), -libc::EADDRINUSE);
+            assert_eq!(ntcp_mux_listen(first, 4), 0);
+            assert_eq!(bind(second, Ipv4Addr::UNSPECIFIED, 7020), -libc::EADDRINUSE);
+            assert_eq!(ntcp_mux_close(first), 0);
+            // The port is free once its listener is closed.
+            assert_eq!(bind(second, Ipv4Addr::UNSPECIFIED, 7020), 0);
+            assert_eq!(ntcp_mux_listen(second, 4), 0);
+            ready_tx.send(()).unwrap();
+            let fd =
+                unsafe { ntcp_mux_accept(second, std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+            assert!(fd >= 0, "accept: {fd}");
+            assert_eq!(read_exact(fd, 5), b"again");
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_close(second), 0);
+        },
+    );
+}
+
+#[test]
+fn owners_are_pinned_to_their_cpus_only_when_the_configuration_names_them() {
+    let allowed = affinity();
+    let cpus = [allowed[0], *allowed.last().unwrap()];
+    let config = format!(
+        r#"{{"io": "loopback-pair", "addresses": ["198.18.0.1", "198.18.0.2"],
+            "prefix_len": 24, "gateway": "198.18.0.254", "mtu": 1500,
+            "cpus": [{}, {}], "max_connections": 8, "eal_args": []}}"#,
+        cpus[0], cpus[1]
+    );
+    pair_config(
+        "pinned",
+        &config,
+        move || assert_eq!(affinity(), [cpus[0]]),
+        move || assert_eq!(affinity(), [cpus[1]]),
+    );
+    let (zero, one) = (allowed.clone(), allowed);
+    pair(
+        "unpinned",
+        move || assert_eq!(affinity(), zero),
+        move || assert_eq!(affinity(), one),
+    );
+}
+
+#[test]
+fn concurrent_initializations_admit_one_stack_and_one_thread_per_owner() {
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let path = config_file("race", LOOPBACK);
+    let start = Barrier::new(8);
+    let inits: Vec<i32> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    start.wait();
+                    ntcp_mux_init(path.as_ptr())
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(inits.iter().filter(|&&r| r == 0).count(), 1, "{inits:?}");
+    assert!(inits.iter().all(|&r| r <= 0), "{inits:?}");
+    let _stack = Stack;
+    let start = Barrier::new(8);
+    let finished = Barrier::new(8);
+    let owners: Vec<i32> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    start.wait();
+                    let result = ntcp_mux_thread_init(0);
+                    finished.wait();
+                    if result == 0 {
+                        assert_eq!(ntcp_mux_thread_fini(), 0);
+                    }
+                    result
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(owners.iter().filter(|&&r| r == 0).count(), 1, "{owners:?}");
+    assert!(owners.iter().all(|&r| r <= 0), "{owners:?}");
+}
+
+#[test]
+fn a_rejected_configuration_leaves_the_stack_uninitialized() {
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let without_max = LOOPBACK.replace(", \"max_connections\": 8", "");
+    for (name, text) in [
+        ("empty", ""),
+        ("array", "[]"),
+        (
+            "dpdk-without-pci",
+            r#"{"io": "dpdk", "addresses": ["198.18.0.1"], "prefix_len": 24,
+                "mtu": 1500, "max_connections": 8}"#,
+        ),
+        ("io-number", &LOOPBACK.replace("\"loopback-pair\"", "5")),
+        (
+            "no-addresses",
+            &LOOPBACK.replace("[\"198.18.0.1\", \"198.18.0.2\"]", "[]"),
+        ),
+        ("mtu-string", &LOOPBACK.replace("1500", "\"1500\"")),
+        ("no-max-connections", &without_max),
+        (
+            "cpus-mismatch",
+            &LOOPBACK.replace("\"mtu\"", "\"cpus\": [0], \"mtu\""),
+        ),
+    ] {
+        assert_eq!(init(name, text), -libc::EINVAL, "{name}");
+        assert_eq!(ntcp_mux_owner_count(), 0, "{name}");
+        assert_eq!(ntcp_mux_thread_init(0), -libc::ENOTSUP, "{name}");
+        assert_eq!(ntcp_mux_fini(), -libc::ENOTSUP, "{name}");
+    }
+    assert_eq!(init("valid-after", LOOPBACK), 0);
+    assert_eq!(ntcp_mux_owner_count(), 2);
+    assert_eq!(ntcp_mux_fini(), 0);
+}
+
+/// The environment variable that runs one case of
+/// `every_init_failure_is_diagnosed_on_stderr` in a child process, whose
+/// stderr libtest does not capture.
+const DIAGNOSTIC_CASE: &str = "NTCP_MUX_TEST_DIAGNOSTIC_CASE";
+
+fn diagnostic_case(case: &str) {
+    match case {
+        "missing" => {
+            let path = CString::new("/nonexistent/ntcp-mux-diagnostic.json").unwrap();
+            assert_eq!(ntcp_mux_init(path.as_ptr()), -libc::ENOENT);
+        }
+        "malformed" => assert_eq!(init("diagnostic", "{\"io\": "), -libc::EINVAL),
+        "pin" | "owner" => {
+            let config = LOOPBACK.replace("\"mtu\"", "\"cpus\": [0, 1023], \"mtu\"");
+            let text = if case == "pin" { &config } else { LOOPBACK };
+            assert_eq!(init("diagnostic", text), 0);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    if case == "pin" {
+                        // No machine this runs on has CPU 1023.
+                        assert!(ntcp_mux_thread_init(1) < 0);
+                    } else {
+                        assert_eq!(ntcp_mux_thread_init(2), -libc::ENOTSUP);
+                    }
+                });
+            });
+            assert_eq!(ntcp_mux_fini(), 0);
+        }
+        _ => unreachable!("{case}"),
+    }
+}
+
+/// Run each case of `test` in a child process and check that its stderr
+/// is not empty and names `mention`.
+fn diagnosed(test: &str, cases: &[(&str, &str)]) {
+    for &(case, mention) in cases {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(DIAGNOSTIC_CASE, case)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{case}: {stdout}{stderr}"
+        );
+        assert!(!stderr.trim().is_empty(), "{case}: nothing on stderr");
+        assert!(stderr.contains(mention), "{case}: {stderr}");
+    }
+}
+
+#[test]
+fn every_init_failure_is_diagnosed_on_stderr() {
+    if let Ok(case) = std::env::var(DIAGNOSTIC_CASE) {
+        return diagnostic_case(&case);
+    }
+    diagnosed(
+        "every_init_failure_is_diagnosed_on_stderr",
+        &[
+            ("missing", "/nonexistent/ntcp-mux-diagnostic.json"),
+            ("malformed", ""),
+            ("pin", "1023"),
+        ],
+    );
+}
+
+#[test]
+fn a_thread_init_of_an_owner_beyond_the_count_is_diagnosed_on_stderr() {
+    if let Ok(case) = std::env::var(DIAGNOSTIC_CASE) {
+        return diagnostic_case(&case);
+    }
+    diagnosed(
+        "a_thread_init_of_an_owner_beyond_the_count_is_diagnosed_on_stderr",
+        &[("owner", "2")],
+    );
+}

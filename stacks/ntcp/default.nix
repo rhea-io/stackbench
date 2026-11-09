@@ -1,0 +1,184 @@
+{ pkgs, libs, ntcp }:
+let
+  # ntcp's source, Rust toolchain and DPDK recipe all come from the flake
+  # input "ntcp"; the C side (stdenv, glibc, rdma-core) is stackbench's own.
+  ntcpPkgs = ntcp.inputs.nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system};
+
+  makeNtcp =
+    { build_type ? "RelWithDebInfo"
+    , compiler ? "gcc"
+    , profiling ? false
+    , sanitizer ? ""
+    }:
+      assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
+        "ntcp: unsupported build_type";
+      assert pkgs.lib.assertMsg (compiler == "gcc") "ntcp: only gcc is supported";
+      assert pkgs.lib.assertMsg (!profiling) "ntcp: profiling is not supported";
+      assert pkgs.lib.assertMsg (sanitizer == "") "ntcp: sanitizers are not supported";
+      let
+        stdenv = libs.selectStdenv { inherit build_type compiler profiling sanitizer; };
+        rustPlatform = pkgs.makeRustPlatform {
+          inherit (ntcpPkgs) rustc cargo;
+          inherit stdenv;
+        };
+
+        # DPDK 26.03 from the ntcp input's nixpkgs recipe with ntcp's dpdk-mlx5
+        # settings, built by stackbench's stdenv against stackbench's glibc and
+        # rdma-core: the mlx5 PMD is tied to the rdma-core it was compiled
+        # against, and one process (Manticore's searchd) holds one of each.
+        dpdk =
+          (pkgs.callPackage "${ntcp.inputs.nixpkgs}/pkgs/by-name/dp/dpdk/package.nix" {
+            inherit stdenv;
+            # Stackbench's nixpkgs has no intel-ipsec-mb; deps/libs builds it.
+            inherit (libs) intel-ipsec-mb;
+            shared = false;
+            machine = "nehalem";
+          }).overrideAttrs (old: {
+            # As ntcp's flake: net/sfc's 128-bit atomics need libatomic, which
+            # libdpdk.pc must name for links without the C driver's implicit
+            # libraries (rustc's -nodefaultlibs).
+            postPatch = old.postPatch + ''
+              substituteInPlace drivers/net/sfc/meson.build \
+                --replace-fail \
+                  "if not cc.links(atomic_check_code)" \
+                  "if not cc.links(atomic_check_code, args: cc.get_supported_link_arguments('-fno-link-libatomic'))" \
+                --replace-fail \
+                  "    ext_deps += libatomic_dep" \
+                  "    ext_deps += libatomic_dep
+                  pkgconfig_extra_libs += '-latomic'"
+            '';
+          });
+
+        # Libraries libdpdk.pc names only for static linking (Requires.private
+        # and Libs.private, with their own private requirements), so that
+        # pkg-config --static libdpdk resolves.
+        dpdkStaticDeps = [
+          pkgs.elfutils
+          libs.intel-ipsec-mb
+          pkgs.jansson
+          pkgs.libbpf
+          pkgs.libmd # libbsd.pc
+          pkgs.libnl # libpcap.pc
+          pkgs.libpcap
+          pkgs.numactl
+          pkgs.openssl
+          pkgs.zlib
+          pkgs.zstd # libelf.pc
+        ];
+
+        # libdpdk.pc names some of them (-lIPSec_MB) without a search path.
+        staticDepDirs = pkgs.lib.concatMapStringsSep " " (p: "-L${pkgs.lib.getLib p}/lib")
+          ([ pkgs.rdma-core ] ++ dpdkStaticDeps);
+
+        # Cargo's profile, and its directory under target/<triple>.
+        profile = if build_type == "Debug" then "debug" else "release";
+        cargoProfile = if build_type == "Debug" then "dev" else "release";
+      in
+      rustPlatform.buildRustPackage {
+        pname = "ntcp-mux";
+        version = "0.0.1";
+
+        src = pkgs.lib.cleanSource ./.;
+
+        cargoLock = {
+          lockFile = ./Cargo.lock;
+          # One hash covers every crate of the ntcp repository at its rev: the
+          # flake input's, which pins the same rev.
+          outputHashes = {
+            "ntcp-native-0.0.1" = ntcp.narHash;
+          };
+        };
+
+        buildType = profile;
+        CARGO_PROFILE_RELEASE_DEBUG = if build_type == "RelWithDebInfo" then "2" else "0";
+
+        nativeBuildInputs = [
+          pkgs.pkg-config
+          ntcpPkgs.rustfmt
+        ];
+        buildInputs = [ dpdk pkgs.rdma-core ] ++ dpdkStaticDeps;
+
+        # The library's flags for C and C++ consumers, from the archive just built.
+        postBuild = ''
+          cargo rustc --frozen --offline --lib --profile ${cargoProfile} \
+            --target ${stdenv.hostPlatform.rust.rustcTargetSpec} \
+            -j "$NIX_BUILD_CORES" -- --print native-static-libs 2> native-static-libs.log
+          native=$(sed -n 's/^note: native-static-libs: //p' native-static-libs.log | tail -n 1)
+          [ -n "$native" ] || { cat native-static-libs.log >&2; echo "rustc printed no native-static-libs" >&2; exit 1; }
+          echo "native-static-libs: $native"
+          # DPDK links statically from its own archives, whole-archived (its
+          # drivers register from constructors), never from its shared
+          # objects, which the -lrte_* names would find next to them.
+          withoutShared() {
+            for flag in "$@"; do
+              case "$flag" in
+                -lrte_*) ;;
+                *) printf ' %s' "$flag" ;;
+              esac
+            done
+          }
+          withoutShared $(pkg-config --static --libs libdpdk) > dpdk-libs
+          withoutShared $native > rust-libs
+          for lib in common_mlx5 net_mlx5 mempool_ring bus_pci eal; do
+            grep -q -- "-l:librte_$lib.a" dpdk-libs || { echo "libdpdk.pc does not link librte_$lib.a" >&2; exit 1; }
+          done
+        '';
+
+        preCheck = ''
+          cargo fmt --check
+        '';
+
+        installPhase = ''
+          runHook preInstall
+          archive=target/${stdenv.hostPlatform.rust.rustcTargetSpec}/${profile}/libntcp_mux.a
+          install -Dm644 "$archive" "$out/lib/libntcp_mux.a"
+          install -Dm644 include/ntcp_mux.h "$out/include/ntcp_mux.h"
+          mkdir -p "$out/lib/pkgconfig"
+          cat > "$out/lib/pkgconfig/ntcp-mux.pc" <<PC
+          prefix=$out
+          libdir=\''${prefix}/lib
+          includedir=\''${prefix}/include
+
+          Name: ntcp-mux
+          Description: socket-mux's C ABI over the ntcp TCP stack, with DPDK ${dpdk.version} and mlx5 linked statically
+          Version: 0.0.1
+          Libs: -L\''${libdir} -lntcp_mux $(cat dpdk-libs) ${staticDepDirs} -libverbs -lmlx5 $(cat rust-libs)
+          Cflags: -I\''${includedir}
+          PC
+          runHook postInstall
+        '';
+
+        # A C program links the archive through ntcp-mux.pc alone, without any
+        # DPDK shared object, and the calls before ntcp_mux_init fail cleanly.
+        doInstallCheck = true;
+        installCheckPhase = ''
+          runHook preInstallCheck
+          export PKG_CONFIG_PATH="$out/lib/pkgconfig:$PKG_CONFIG_PATH"
+          # Nothing but ntcp-mux.pc's flags: no buildInputs search paths.
+          NIX_LDFLAGS= NIX_CFLAGS_COMPILE= \
+            $CC -Wall -Wextra -Werror tests/no-init.c -o no-init $(pkg-config --cflags --libs ntcp-mux)
+          if readelf -d no-init | grep -E 'NEEDED.*librte_'; then
+            echo "no-init needs a DPDK shared object" >&2
+            exit 1
+          fi
+          # The whole-archived mlx5 PMD is in the program.
+          nm no-init > no-init.symbols
+          grep -q ' T mlx5_' no-init.symbols || { echo "no-init has no mlx5 PMD" >&2; exit 1; }
+          ./no-init
+          runHook postInstallCheck
+        '';
+
+        dontStrip = build_type != "Release";
+        passthru = { inherit dpdk; };
+        meta = {
+          description = "ntcp TCP stack with socket-mux's C ABI, one caller-driven Network per owner thread";
+          homepage = "https://github.com/minhuw/ntcp";
+          license = pkgs.lib.licenses.mit;
+          platforms = [ "x86_64-linux" ];
+        };
+      };
+in
+{
+  inherit makeNtcp;
+  default = makeNtcp { };
+}

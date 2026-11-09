@@ -1,0 +1,1194 @@
+//! One owner thread's engine: its ntcp Network and its descriptor table.
+//!
+//! Descriptors (sockets and epoll instances) are small integers in a
+//! namespace of this owner alone. Nothing runs between calls: epoll_wait,
+//! sync and the blocking calls drive the Network on the calling thread.
+//!
+//! Readiness. ntcp's events are edge/EAGAIN-armed: Readable after a read
+//! found the buffer empty, Writable after a refused write, Connected,
+//! Closed and Acceptable once each. A socket keeps what they reported as
+//! bits (`readable`, `writable`, `acceptable`, `eof`, `closed`, `error`)
+//! until an operation finds the condition gone, and `Socket::readiness`
+//! derives the epoll mask from them: level-triggered epoll reports a
+//! registration while the mask is non-empty, EPOLLET once per rise of a
+//! bit. This interface is all the epoll code sees, so ntcp's own
+//! level-triggered mode can replace the bits later.
+//!
+//! Hybrid flush. A write that ntcp accepts is driven onto the wire at once
+//! only if it is the first since the last flush; later writes only mark
+//! the owner dirty, and epoll_wait, sync, shutdown and close flush a dirty
+//! owner first. A round of writes to many connections thus costs two
+//! transmit passes, not one per write.
+
+use crate::engine::Engine;
+use crate::errno;
+use ntcp_native::{
+    BlockReason, ConnId, DriveReport, Error, Event, ListenerId, ReadOutcome, WorkBudget,
+};
+use std::collections::{HashMap, VecDeque};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::ops::RangeInclusive;
+
+/// Work per category in one drive of epoll_wait, sync and blocking calls.
+const WORK_BUDGET: WorkBudget = WorkBudget::new(64, 64, 64, 64);
+
+/// Work per drive of a flush: transmit only; input and timers wait for the
+/// next epoll_wait or sync.
+const FLUSH_BUDGET: WorkBudget = WorkBudget::new(0, WORK_BUDGET.transmit, 0, 0);
+
+const EVENT_BATCH: usize = 64;
+
+/// The local ports ntcp picks for connects of unbound sockets.
+pub const CONNECT_PORTS: RangeInclusive<u16> = 49152..=60999;
+
+/// The local ports bind(port 0) and listen of an unbound socket pick from,
+/// apart from ntcp's own.
+const BIND_PORTS: RangeInclusive<u16> = 61000..=65535;
+
+/// The most descriptors an owner holds at once.
+const MAX_DESCRIPTORS: usize = 1 << 20;
+
+/// Longest sleep on the backend's descriptor without a timer or deadline.
+const MAX_IDLE_NS: u64 = 10_000_000;
+
+const EPOLLIN: u32 = libc::EPOLLIN as u32;
+const EPOLLOUT: u32 = libc::EPOLLOUT as u32;
+const EPOLLERR: u32 = libc::EPOLLERR as u32;
+const EPOLLHUP: u32 = libc::EPOLLHUP as u32;
+const EPOLLRDHUP: u32 = libc::EPOLLRDHUP as u32;
+const EPOLLET: u32 = libc::EPOLLET as u32;
+const EPOLLONESHOT: u32 = libc::EPOLLONESHOT as u32;
+const EPOLLEXCLUSIVE: u32 = libc::EPOLLEXCLUSIVE as u32;
+
+type Fd = usize;
+pub type Result<T> = std::result::Result<T, i32>;
+
+/// CLOCK_MONOTONIC in nanoseconds: one origin for every owner, as the
+/// members of a port's shared neighbor table need.
+pub fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid timespec to write.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    /// Not connected, bound or listening.
+    Fresh,
+    Listening(ListenerId),
+    Connecting(ConnId),
+    /// Established once; `closed` tells whether it ended since.
+    Connected(ConnId),
+    /// The connect failed (SO_ERROR holds why).
+    Failed,
+}
+
+struct Socket {
+    nonblocking: bool,
+    state: State,
+    /// The bound address (INADDR_ANY or the owner's) and port; for
+    /// connections, the local address ntcp used.
+    local: Option<SocketAddrV4>,
+    /// bind(port 0) picked `local`'s port.
+    picked_port: bool,
+    peer: Option<SocketAddrV4>,
+    nodelay: bool,
+    reuseaddr: bool,
+    reuseport: bool,
+    /// Pending SO_ERROR (positive errno), 0 for none.
+    error: i32,
+    // Readiness reported by ntcp's events, until an operation finds it
+    // gone.
+    readable: bool,
+    writable: bool,
+    acceptable: bool,
+    /// A read returned the peer's FIN.
+    eof: bool,
+    /// shutdown(SHUT_RD): reads return 0.
+    read_shut: bool,
+    /// shutdown(SHUT_WR): writes fail with EPIPE.
+    write_shut: bool,
+    /// The connection ended (both FINs, a reset, a timeout, the network
+    /// stopped).
+    closed: bool,
+    /// The mask `readiness` gave at the last notification.
+    last: u32,
+    /// The epoll instances this socket is registered with.
+    watchers: Vec<Fd>,
+}
+
+impl Socket {
+    fn new(nonblocking: bool) -> Self {
+        Self {
+            nonblocking,
+            state: State::Fresh,
+            local: None,
+            picked_port: false,
+            peer: None,
+            nodelay: false,
+            reuseaddr: false,
+            reuseport: false,
+            error: 0,
+            readable: false,
+            writable: false,
+            acceptable: false,
+            eof: false,
+            read_shut: false,
+            write_shut: false,
+            closed: false,
+            last: 0,
+            watchers: Vec::new(),
+        }
+    }
+
+    /// The epoll mask of the socket, as Linux's tcp_poll reports it.
+    fn readiness(&self) -> u32 {
+        let mut mask = match self.state {
+            State::Fresh | State::Failed => EPOLLOUT | EPOLLHUP,
+            State::Listening(_) if self.acceptable => EPOLLIN,
+            State::Listening(_) | State::Connecting(_) => 0,
+            State::Connected(_) => {
+                let mut mask = 0;
+                if self.readable || self.eof || self.read_shut {
+                    mask |= EPOLLIN;
+                }
+                if self.eof || self.read_shut {
+                    mask |= EPOLLRDHUP;
+                }
+                if self.writable || self.write_shut {
+                    mask |= EPOLLOUT;
+                }
+                if self.closed {
+                    mask |= EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLOUT;
+                }
+                mask
+            }
+        };
+        if self.error != 0 {
+            mask |= EPOLLERR;
+        }
+        mask
+    }
+
+    fn take_error(&mut self) -> i32 {
+        std::mem::take(&mut self.error)
+    }
+}
+
+struct Registration {
+    events: u32,
+    data: u64,
+    /// On the instance's ready list.
+    queued: bool,
+    /// A bit rose since EPOLLET last reported it.
+    armed: bool,
+    /// EPOLLONESHOT reported; disabled until EPOLL_CTL_MOD.
+    disabled: bool,
+}
+
+#[derive(Default)]
+struct Epoll {
+    registrations: HashMap<Fd, Registration>,
+    /// Registered sockets that may be ready, each at most once (`queued`),
+    /// in the order they became ready.
+    ready: VecDeque<Fd>,
+}
+
+enum Descriptor {
+    Socket(Socket),
+    Epoll(Epoll),
+}
+
+pub struct Owner {
+    address: Ipv4Addr,
+    /// ntcp's connection limit, which also bounds a listener's backlog.
+    max_connections: usize,
+    net: Box<dyn Engine>,
+    /// The last tick given to ntcp, which rejects time going backwards.
+    last_tick: u64,
+    descriptors: Vec<Option<Descriptor>>,
+    connections: HashMap<ConnId, Fd>,
+    listeners: HashMap<ListenerId, Fd>,
+    events: Vec<Event>,
+    /// Writes were accepted that no drive has transmitted yet.
+    dirty: bool,
+    /// No write since the last flush: the next one is driven at once.
+    fresh: bool,
+    next_bind_port: u16,
+    stopped: bool,
+}
+
+fn ipv4(address: SocketAddr) -> SocketAddrV4 {
+    match address {
+        SocketAddr::V4(a) => a,
+        // The Network owns one IPv4 address.
+        SocketAddr::V6(_) => unreachable!("an IPv4 Network has IPv4 tuples"),
+    }
+}
+
+impl Owner {
+    pub fn new(address: Ipv4Addr, max_connections: usize, net: Box<dyn Engine>, now: u64) -> Self {
+        Self {
+            address,
+            max_connections,
+            net,
+            last_tick: now,
+            descriptors: Vec::new(),
+            connections: HashMap::new(),
+            listeners: HashMap::new(),
+            events: vec![Event::NetworkStopped; EVENT_BATCH],
+            dirty: false,
+            fresh: true,
+            next_bind_port: *BIND_PORTS.start(),
+            stopped: false,
+        }
+    }
+
+    // =========================================================================
+    // Driving
+    // =========================================================================
+
+    /// The tick to give ntcp: the monotonic clock, never below the last.
+    fn now(&mut self) -> u64 {
+        self.last_tick = self.last_tick.max(monotonic_ns());
+        self.last_tick
+    }
+
+    fn drive(&mut self, budget: WorkBudget) -> Option<DriveReport> {
+        let now = self.now();
+        let report = self.net.drive(now, budget);
+        // Whatever was written is on its way; a drive that ran out of
+        // transmit budget reports more work.
+        self.dirty = false;
+        report.ok()
+    }
+
+    /// Drive with the flush budget until the pending output is out or the
+    /// backend pushes back.
+    fn flush_now(&mut self) {
+        while let Some(report) = self.drive(FLUSH_BUDGET) {
+            if report.transmitted < FLUSH_BUDGET.transmit || report.tx_blocked {
+                break;
+            }
+        }
+    }
+
+    /// Flush a dirty owner; the next write is driven at once.
+    pub fn flush(&mut self) {
+        if self.dirty {
+            self.flush_now();
+        }
+        self.fresh = true;
+    }
+
+    /// A write was accepted.
+    fn wrote(&mut self) {
+        if self.fresh {
+            self.flush_now();
+            self.fresh = false;
+        } else {
+            self.dirty = true;
+        }
+    }
+
+    /// One full drive and the events it raised; whether events remain.
+    fn service(&mut self) -> (Option<DriveReport>, bool) {
+        let report = self.drive(WORK_BUDGET);
+        self.fresh = true;
+        let more = self.drain();
+        (report, more)
+    }
+
+    fn drain(&mut self) -> bool {
+        // A drain hands out at most one event per connection: a few rounds
+        // take them all; the bound only guards a livelock.
+        for _ in 0..1024 {
+            let report = self.net.drain_events(&mut self.events);
+            for i in 0..report.written {
+                let event = self.events[i];
+                self.apply(event);
+            }
+            if !report.more || report.written == 0 {
+                return report.more;
+            }
+        }
+        true
+    }
+
+    /// Wait for packets, the next ntcp timer or `deadline`, whichever comes
+    /// first; a backend without a descriptor (DPDK) is busy-polled.
+    fn idle(&mut self, report: Option<DriveReport>, deadline: Option<u64>) {
+        let Some(fd) = self.net.wait_fd() else {
+            std::hint::spin_loop();
+            return;
+        };
+        let now = self.now();
+        let mut until = now.saturating_add(MAX_IDLE_NS);
+        for limit in [deadline, report.and_then(|r| r.next_deadline)]
+            .into_iter()
+            .flatten()
+        {
+            until = until.min(limit);
+        }
+        let wait = until.saturating_sub(now);
+        if wait == 0 {
+            return;
+        }
+        let events = if report.is_some_and(|r| r.tx_blocked) {
+            libc::POLLIN | libc::POLLOUT
+        } else {
+            libc::POLLIN
+        };
+        let mut pollfd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        let timeout = libc::timespec {
+            tv_sec: (wait / 1_000_000_000) as libc::time_t,
+            tv_nsec: (wait % 1_000_000_000) as libc::c_long,
+        };
+        // SAFETY: one valid pollfd and timespec, live for the call.
+        unsafe { libc::ppoll(&mut pollfd, 1, &timeout, std::ptr::null()) };
+    }
+
+    /// One step of a blocking call: drive, and wait if there is nothing to do.
+    fn block(&mut self) {
+        let (report, more) = self.service();
+        if !more && !report.is_some_and(|r| r.more_work) {
+            self.idle(report, None);
+        }
+    }
+
+    fn apply(&mut self, event: Event) {
+        match event {
+            Event::Connected(id) => {
+                let Some(&fd) = self.connections.get(&id) else {
+                    return;
+                };
+                let socket = self.socket_mut(fd).expect("mapped connection");
+                let established = socket.state == State::Connecting(id);
+                let nodelay = socket.nodelay;
+                socket.writable = true;
+                if established {
+                    socket.state = State::Connected(id);
+                    if nodelay {
+                        let _ = self.net.set_nodelay(id, true);
+                    }
+                }
+                self.notify(fd);
+            }
+            Event::Readable(id) => {
+                if let Some(&fd) = self.connections.get(&id) {
+                    self.socket_mut(fd).expect("mapped connection").readable = true;
+                    self.notify(fd);
+                }
+            }
+            Event::Writable(id) => {
+                if let Some(&fd) = self.connections.get(&id) {
+                    self.socket_mut(fd).expect("mapped connection").writable = true;
+                    self.notify(fd);
+                }
+            }
+            Event::Closed { connection, reason } => {
+                let Some(&fd) = self.connections.get(&connection) else {
+                    return;
+                };
+                let socket = self.socket_mut(fd).expect("mapped connection");
+                match socket.state {
+                    State::Connecting(_) => {
+                        socket.state = State::Failed;
+                        socket.error = errno::refused(reason);
+                        self.connections.remove(&connection);
+                        let _ = self.net.close(connection);
+                    }
+                    _ => {
+                        socket.closed = true;
+                        if reason.is_some_and(|r| r != ntcp_native::CloseReason::Normal) {
+                            socket.error = errno::closed(reason);
+                        }
+                    }
+                }
+                self.notify(fd);
+            }
+            Event::Acceptable(listener) => {
+                if let Some(&fd) = self.listeners.get(&listener) {
+                    self.socket_mut(fd).expect("mapped listener").acceptable = true;
+                    self.notify(fd);
+                }
+            }
+            Event::NetworkStopped => {
+                self.stopped = true;
+                for fd in 0..self.descriptors.len() {
+                    let Some(Descriptor::Socket(socket)) = &mut self.descriptors[fd] else {
+                        continue;
+                    };
+                    match socket.state {
+                        State::Fresh | State::Failed => continue,
+                        State::Connecting(_) => socket.state = State::Failed,
+                        State::Connected(_) => socket.closed = true,
+                        State::Listening(_) => {}
+                    }
+                    socket.error = libc::ENETDOWN;
+                    self.notify(fd);
+                }
+            }
+            Event::PassiveError { .. } | Event::RouteAdvice { .. } => {}
+        }
+    }
+
+    // =========================================================================
+    // Descriptor table
+    // =========================================================================
+
+    fn allocate(&mut self, descriptor: Descriptor) -> Result<Fd> {
+        if let Some(fd) = self.descriptors.iter().position(Option::is_none) {
+            self.descriptors[fd] = Some(descriptor);
+            return Ok(fd);
+        }
+        if self.descriptors.len() >= MAX_DESCRIPTORS {
+            return Err(libc::EMFILE);
+        }
+        self.descriptors.push(Some(descriptor));
+        Ok(self.descriptors.len() - 1)
+    }
+
+    fn index(fd: i32) -> Result<Fd> {
+        usize::try_from(fd).map_err(|_| libc::EBADF)
+    }
+
+    fn socket_mut(&mut self, fd: Fd) -> Result<&mut Socket> {
+        match self.descriptors.get_mut(fd) {
+            Some(Some(Descriptor::Socket(socket))) => Ok(socket),
+            Some(Some(Descriptor::Epoll(_))) => Err(libc::ENOTSOCK),
+            _ => Err(libc::EBADF),
+        }
+    }
+
+    fn socket(&mut self, fd: i32) -> Result<(Fd, &mut Socket)> {
+        let fd = Self::index(fd)?;
+        Ok((fd, self.socket_mut(fd)?))
+    }
+
+    fn epoll_mut(&mut self, fd: Fd) -> Result<&mut Epoll> {
+        match self.descriptors.get_mut(fd) {
+            Some(Some(Descriptor::Epoll(epoll))) => Ok(epoll),
+            Some(Some(Descriptor::Socket(_))) => Err(libc::EINVAL),
+            _ => Err(libc::EBADF),
+        }
+    }
+
+    fn readiness(&self, fd: Fd) -> Option<u32> {
+        match self.descriptors.get(fd) {
+            Some(Some(Descriptor::Socket(socket))) => Some(socket.readiness()),
+            _ => None,
+        }
+    }
+
+    /// Note a change of socket `fd`: the bits that rose queue it on the
+    /// epoll instances it is registered with.
+    fn notify(&mut self, fd: Fd) {
+        let Ok(socket) = self.socket_mut(fd) else {
+            return;
+        };
+        let mask = socket.readiness();
+        let rose = mask & !socket.last;
+        socket.last = mask;
+        if rose == 0 || socket.watchers.is_empty() {
+            return;
+        }
+        let watchers = std::mem::take(&mut socket.watchers);
+        for &epfd in &watchers {
+            if let Ok(epoll) = self.epoll_mut(epfd)
+                && let Some(registration) = epoll.registrations.get_mut(&fd)
+            {
+                registration.armed = true;
+                if !registration.queued {
+                    registration.queued = true;
+                    epoll.ready.push_back(fd);
+                }
+            }
+        }
+        self.socket_mut(fd).expect("socket").watchers = watchers;
+    }
+
+    // =========================================================================
+    // Sockets
+    // =========================================================================
+
+    pub fn socket_create(&mut self, domain: i32, kind: i32, protocol: i32) -> Result<i32> {
+        if domain != libc::AF_INET {
+            return Err(libc::EAFNOSUPPORT);
+        }
+        if kind & !(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) != libc::SOCK_STREAM {
+            return Err(libc::EPROTONOSUPPORT);
+        }
+        if protocol != 0 && protocol != libc::IPPROTO_TCP {
+            return Err(libc::EPROTONOSUPPORT);
+        }
+        let socket = Socket::new(kind & libc::SOCK_NONBLOCK != 0);
+        let fd = self.allocate(Descriptor::Socket(socket))?;
+        self.notify(fd);
+        Ok(fd as i32)
+    }
+
+    fn port_bound(&self, port: u16) -> bool {
+        self.descriptors.iter().any(|d| match d {
+            Some(Descriptor::Socket(s)) => s.local.is_some_and(|a| a.port() == port),
+            _ => false,
+        })
+    }
+
+    fn pick_port(&mut self) -> Result<u16> {
+        let span = usize::from(BIND_PORTS.end() - BIND_PORTS.start()) + 1;
+        for _ in 0..span {
+            let port = self.next_bind_port;
+            self.next_bind_port = if port == *BIND_PORTS.end() {
+                *BIND_PORTS.start()
+            } else {
+                port + 1
+            };
+            if !self.port_bound(port) {
+                return Ok(port);
+            }
+        }
+        Err(libc::EADDRINUSE)
+    }
+
+    pub fn bind(&mut self, fd: i32, address: SocketAddrV4) -> Result<i32> {
+        let (fd, socket) = self.socket(fd)?;
+        if socket.state != State::Fresh || socket.local.is_some() {
+            return Err(libc::EINVAL);
+        }
+        if !address.ip().is_unspecified() && *address.ip() != self.address {
+            return Err(libc::EADDRNOTAVAIL);
+        }
+        let (port, picked) = match address.port() {
+            0 => (self.pick_port()?, true),
+            port if self.port_bound(port) => return Err(libc::EADDRINUSE),
+            port => (port, false),
+        };
+        let socket = self.socket_mut(fd)?;
+        socket.local = Some(SocketAddrV4::new(*address.ip(), port));
+        socket.picked_port = picked;
+        Ok(0)
+    }
+
+    pub fn listen(&mut self, fd: i32, backlog: i32) -> Result<i32> {
+        let (fd, socket) = self.socket(fd)?;
+        match socket.state {
+            State::Listening(_) => return Ok(0),
+            State::Fresh => {}
+            _ => return Err(libc::EINVAL),
+        }
+        if socket.local.is_none() {
+            let port = self.pick_port()?;
+            let socket = self.socket_mut(fd)?;
+            socket.local = Some(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
+            socket.picked_port = true;
+        }
+        // As Linux clamps it to somaxconn.
+        let backlog = usize::try_from(backlog)
+            .unwrap_or(0)
+            .clamp(1, self.max_connections);
+        // A port bind picked may be one an earlier connection still holds in
+        // ntcp: pick another.
+        let mut attempts = usize::from(BIND_PORTS.end() - BIND_PORTS.start()) + 1;
+        // A port bind named was free of descriptors, so ntcp holds it only
+        // for a listener closed before, which it releases in the drives
+        // after close_listener, one unaccepted child per transmit poll.
+        let mut releases = self.max_connections + 1;
+        let listener = loop {
+            let socket = self.socket_mut(fd)?;
+            let local = socket.local.expect("bound");
+            let picked = socket.picked_port;
+            match self.net.listen(local.port(), backlog) {
+                Ok(listener) => break listener,
+                Err(Error::Tcp(ntcp::EndpointError::AddressInUse)) if picked && attempts > 1 => {
+                    attempts -= 1;
+                    self.socket_mut(fd)?.local = None;
+                    let port = self.pick_port()?;
+                    self.socket_mut(fd)?.local = Some(SocketAddrV4::new(*local.ip(), port));
+                }
+                Err(Error::Tcp(ntcp::EndpointError::AddressInUse)) if !picked && releases > 0 => {
+                    releases -= 1;
+                    self.drive(FLUSH_BUDGET);
+                }
+                Err(e) => return Err(errno::of(&e)),
+            }
+        };
+        self.listeners.insert(listener, fd);
+        let socket = self.socket_mut(fd)?;
+        socket.state = State::Listening(listener);
+        socket.acceptable = false;
+        self.notify(fd);
+        Ok(0)
+    }
+
+    pub fn accept(&mut self, fd: i32, flags: i32) -> Result<(i32, SocketAddrV4)> {
+        if flags & !(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) != 0 {
+            return Err(libc::EINVAL);
+        }
+        let (fd, socket) = self.socket(fd)?;
+        let State::Listening(listener) = socket.state else {
+            return Err(libc::EINVAL);
+        };
+        let id = loop {
+            match self.net.accept(listener) {
+                Ok(id) => break id,
+                Err(Error::WouldBlock(_)) => {
+                    let socket = self.socket_mut(fd)?;
+                    socket.acceptable = false;
+                    let nonblocking = socket.nonblocking;
+                    self.notify(fd);
+                    if nonblocking {
+                        return Err(libc::EAGAIN);
+                    }
+                    self.block();
+                    // The listener may have been closed meanwhile.
+                    if self.socket_mut(fd)?.state != State::Listening(listener) {
+                        return Err(libc::EBADF);
+                    }
+                }
+                Err(e) => return Err(errno::of(&e)),
+            }
+        };
+        // More pending connections raise Acceptable again.
+        let listening = self.socket_mut(fd)?;
+        listening.acceptable = false;
+        let nodelay = listening.nodelay;
+        self.notify(fd);
+        let info = match self.net.connection_info(id) {
+            Ok(info) => info,
+            Err(e) => {
+                let _ = self.net.close(id);
+                return Err(errno::of(&e));
+            }
+        };
+        let mut socket = Socket::new(flags & libc::SOCK_NONBLOCK != 0);
+        socket.state = State::Connected(id);
+        socket.local = Some(ipv4(info.local));
+        socket.peer = Some(ipv4(info.peer));
+        socket.writable = true;
+        socket.nodelay = nodelay;
+        let peer = ipv4(info.peer);
+        let new = match self.allocate(Descriptor::Socket(socket)) {
+            Ok(new) => new,
+            Err(e) => {
+                let _ = self.net.close(id);
+                return Err(e);
+            }
+        };
+        if nodelay {
+            let _ = self.net.set_nodelay(id, true);
+        }
+        self.connections.insert(id, new);
+        self.notify(new);
+        Ok((new as i32, peer))
+    }
+
+    pub fn connect(&mut self, fd: i32, peer: SocketAddrV4) -> Result<i32> {
+        let (fd, socket) = self.socket(fd)?;
+        match socket.state {
+            State::Fresh => {}
+            State::Connecting(_) => return Err(libc::EALREADY),
+            State::Connected(_) => return Err(libc::EISCONN),
+            State::Listening(_) | State::Failed => return Err(libc::EINVAL),
+        }
+        if peer.ip().is_unspecified() || peer.port() == 0 {
+            return Err(libc::EADDRNOTAVAIL);
+        }
+        let port = socket.local.map(|a| a.port());
+        let id = self
+            .net
+            .connect_from(SocketAddr::V4(peer), port)
+            .map_err(|e| errno::of(&e))?;
+        let info = self.net.connection_info(id);
+        let socket = self.socket_mut(fd)?;
+        socket.state = State::Connecting(id);
+        socket.peer = Some(peer);
+        if let Ok(info) = info {
+            socket.local = Some(ipv4(info.local));
+        }
+        let nonblocking = socket.nonblocking;
+        self.connections.insert(id, fd);
+        self.notify(fd);
+        // The SYN leaves at once.
+        self.flush_now();
+        if nonblocking {
+            return Err(libc::EINPROGRESS);
+        }
+        loop {
+            let socket = self.socket_mut(fd)?;
+            match socket.state {
+                State::Connected(_) => return Ok(0),
+                State::Failed => return Err(socket.take_error()),
+                _ => self.block(),
+            }
+        }
+    }
+
+    pub fn read(&mut self, fd: i32, buffers: &mut [&mut [u8]]) -> Result<isize> {
+        let fd = Self::index(fd)?;
+        if buffers.iter().all(|b| b.is_empty()) {
+            self.socket_mut(fd)?;
+            return Ok(0);
+        }
+        loop {
+            let socket = self.socket_mut(fd)?;
+            let id = match socket.state {
+                State::Connected(id) => id,
+                State::Connecting(_) if socket.nonblocking => return Err(libc::EAGAIN),
+                State::Connecting(_) => {
+                    self.block();
+                    continue;
+                }
+                State::Failed if socket.error != 0 => return Err(socket.take_error()),
+                State::Fresh | State::Listening(_) | State::Failed => {
+                    return Err(libc::ENOTCONN);
+                }
+            };
+            if socket.read_shut || socket.eof {
+                return Ok(0);
+            }
+            let nonblocking = socket.nonblocking;
+            let mut total = 0usize;
+            let mut drained = false;
+            let mut failure = None;
+            for buffer in buffers.iter_mut().filter(|b| !b.is_empty()) {
+                match self.net.try_read(id, buffer) {
+                    Ok(ReadOutcome::Data { len, .. }) => {
+                        total += len;
+                        // A read copies all the bytes there are, up to the
+                        // buffer: a short one emptied the receive buffer.
+                        if len < buffer.len() {
+                            drained = true;
+                            break;
+                        }
+                    }
+                    Ok(ReadOutcome::Eof) => {
+                        self.socket_mut(fd)?.eof = true;
+                        break;
+                    }
+                    Ok(ReadOutcome::EmptyBuffer) => {}
+                    Err(Error::WouldBlock(BlockReason::Receive | BlockReason::Connecting)) => {
+                        drained = true;
+                        break;
+                    }
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+            }
+            let socket = self.socket_mut(fd)?;
+            if drained {
+                socket.readable = false;
+            }
+            self.notify(fd);
+            if total > 0 {
+                return Ok(total as isize);
+            }
+            match failure {
+                // A connection that ended reports its error once, then the
+                // end of the stream.
+                Some(Error::ConnectionClosed(reason)) => {
+                    let socket = self.socket_mut(fd)?;
+                    socket.readable = false;
+                    socket.eof = true;
+                    let error = socket.take_error();
+                    self.notify(fd);
+                    return match (error, reason) {
+                        (0, Some(ntcp_native::CloseReason::Normal) | None) => Ok(0),
+                        (0, reason) => Err(errno::closed(reason)),
+                        (error, _) => Err(error),
+                    };
+                }
+                Some(e) => return Err(errno::of(&e)),
+                None => {}
+            }
+            if self.socket_mut(fd)?.eof {
+                return Ok(0);
+            }
+            if nonblocking {
+                return Err(libc::EAGAIN);
+            }
+            self.block();
+        }
+    }
+
+    pub fn write(&mut self, fd: i32, buffers: &[&[u8]]) -> Result<isize> {
+        let fd = Self::index(fd)?;
+        let wanted: usize = buffers.iter().map(|b| b.len()).sum();
+        if wanted == 0 {
+            self.socket_mut(fd)?;
+            return Ok(0);
+        }
+        let mut total = 0usize;
+        loop {
+            let socket = self.socket_mut(fd)?;
+            let id = match socket.state {
+                State::Connected(id) => id,
+                State::Connecting(_) if socket.nonblocking => return Err(libc::EAGAIN),
+                State::Connecting(_) => {
+                    self.block();
+                    continue;
+                }
+                State::Failed if socket.error != 0 => return Err(socket.take_error()),
+                State::Fresh | State::Listening(_) | State::Failed => {
+                    return Err(libc::ENOTCONN);
+                }
+            };
+            if socket.write_shut {
+                return if total > 0 {
+                    Ok(total as isize)
+                } else {
+                    Err(libc::EPIPE)
+                };
+            }
+            let nonblocking = socket.nonblocking;
+            let mut blocked = false;
+            let mut failure = None;
+            let mut skip = total;
+            'buffers: for buffer in buffers {
+                if skip >= buffer.len() {
+                    skip -= buffer.len();
+                    continue;
+                }
+                let mut offset = std::mem::take(&mut skip);
+                while offset < buffer.len() {
+                    match self.net.try_write(id, &buffer[offset..]) {
+                        Ok(0) | Err(Error::WouldBlock(_)) => {
+                            blocked = true;
+                            break 'buffers;
+                        }
+                        Ok(n) => {
+                            offset += n;
+                            total += n;
+                        }
+                        Err(e) => {
+                            failure = Some(e);
+                            break 'buffers;
+                        }
+                    }
+                }
+            }
+            if blocked {
+                self.socket_mut(fd)?.writable = false;
+                self.notify(fd);
+            }
+            if let Some(e) = failure {
+                if total > 0 {
+                    self.wrote();
+                    return Ok(total as isize);
+                }
+                let socket = self.socket_mut(fd)?;
+                return Err(match e {
+                    Error::ConnectionClosed(reason) => match socket.take_error() {
+                        0 => errno::closed(reason),
+                        error => error,
+                    },
+                    Error::Tcp(ntcp::EndpointError::Connection(ntcp::Error::InvalidState)) => {
+                        libc::EPIPE
+                    }
+                    e => errno::of(&e),
+                });
+            }
+            if total == wanted || (nonblocking && total > 0) {
+                self.wrote();
+                return Ok(total as isize);
+            }
+            if nonblocking {
+                return Err(libc::EAGAIN);
+            }
+            self.block();
+        }
+    }
+
+    pub fn shutdown(&mut self, fd: i32, how: i32) -> Result<i32> {
+        let (fd, socket) = self.socket(fd)?;
+        let (read, write) = match how {
+            libc::SHUT_RD => (true, false),
+            libc::SHUT_WR => (false, true),
+            libc::SHUT_RDWR => (true, true),
+            _ => return Err(libc::EINVAL),
+        };
+        let State::Connected(id) = socket.state else {
+            return Err(libc::ENOTCONN);
+        };
+        // The FIN follows the data written before it.
+        self.flush();
+        let socket = self.socket_mut(fd)?;
+        if write && !socket.write_shut && !socket.closed {
+            self.net.shutdown_write(id).map_err(|e| errno::of(&e))?;
+        }
+        let socket = self.socket_mut(fd)?;
+        socket.read_shut |= read;
+        socket.write_shut |= write;
+        self.notify(fd);
+        // The FIN leaves at once.
+        self.flush_now();
+        Ok(0)
+    }
+
+    pub fn close(&mut self, fd: i32) -> Result<i32> {
+        let fd = Self::index(fd)?;
+        if !matches!(self.descriptors.get(fd), Some(Some(_))) {
+            return Err(libc::EBADF);
+        }
+        self.flush();
+        match self.descriptors[fd].take().expect("checked") {
+            Descriptor::Socket(socket) => {
+                match socket.state {
+                    State::Connecting(id) | State::Connected(id) => {
+                        self.connections.remove(&id);
+                        let _ = self.net.close(id);
+                    }
+                    State::Listening(listener) => {
+                        self.listeners.remove(&listener);
+                        let _ = self.net.close_listener(listener);
+                    }
+                    State::Fresh | State::Failed => {}
+                }
+                for epfd in socket.watchers {
+                    if let Ok(epoll) = self.epoll_mut(epfd) {
+                        epoll.registrations.remove(&fd);
+                        epoll.ready.retain(|&f| f != fd);
+                    }
+                }
+            }
+            Descriptor::Epoll(epoll) => {
+                for socket in epoll.registrations.keys() {
+                    if let Ok(socket) = self.socket_mut(*socket) {
+                        socket.watchers.retain(|&e| e != fd);
+                    }
+                }
+            }
+        }
+        Ok(0)
+    }
+
+    pub fn setsockopt(
+        &mut self,
+        fd: i32,
+        level: i32,
+        name: i32,
+        value: Option<i32>,
+    ) -> Result<i32> {
+        let (_, socket) = self.socket(fd)?;
+        let value = || value.ok_or(libc::EINVAL);
+        match (level, name) {
+            (libc::SOL_SOCKET, libc::SO_REUSEADDR) => socket.reuseaddr = value()? != 0,
+            (libc::SOL_SOCKET, libc::SO_REUSEPORT) => socket.reuseport = value()? != 0,
+            (libc::IPPROTO_TCP, libc::TCP_NODELAY) => {
+                let on = value()? != 0;
+                socket.nodelay = on;
+                let state = socket.state;
+                if let State::Connected(id) | State::Connecting(id) = state {
+                    match self.net.set_nodelay(id, on) {
+                        Ok(()) => {}
+                        // An ended connection keeps the option.
+                        Err(Error::ConnectionClosed(_) | Error::InvalidHandle) => {}
+                        Err(e) => return Err(errno::of(&e)),
+                    }
+                }
+            }
+            _ => return Err(libc::ENOPROTOOPT),
+        }
+        Ok(0)
+    }
+
+    pub fn getsockopt(&mut self, fd: i32, level: i32, name: i32) -> Result<i32> {
+        let (fd, socket) = self.socket(fd)?;
+        let value = match (level, name) {
+            (libc::SOL_SOCKET, libc::SO_ERROR) => {
+                let error = socket.take_error();
+                self.notify(fd);
+                error
+            }
+            (libc::SOL_SOCKET, libc::SO_REUSEADDR) => socket.reuseaddr.into(),
+            (libc::SOL_SOCKET, libc::SO_REUSEPORT) => socket.reuseport.into(),
+            (libc::SOL_SOCKET, libc::SO_TYPE) => libc::SOCK_STREAM,
+            (libc::IPPROTO_TCP, libc::TCP_NODELAY) => socket.nodelay.into(),
+            _ => return Err(libc::ENOPROTOOPT),
+        };
+        Ok(value)
+    }
+
+    pub fn sockname(&mut self, fd: i32) -> Result<SocketAddrV4> {
+        let (_, socket) = self.socket(fd)?;
+        Ok(socket
+            .local
+            .unwrap_or(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
+    }
+
+    pub fn peername(&mut self, fd: i32) -> Result<SocketAddrV4> {
+        let (_, socket) = self.socket(fd)?;
+        match socket.state {
+            State::Connected(_) => socket.peer.ok_or(libc::ENOTCONN),
+            _ => Err(libc::ENOTCONN),
+        }
+    }
+
+    pub fn nonblocking(&mut self, fd: i32) -> Result<i32> {
+        Ok(self.socket(fd)?.1.nonblocking.into())
+    }
+
+    pub fn set_nonblocking(&mut self, fd: i32, on: bool) -> Result<i32> {
+        self.socket(fd)?.1.nonblocking = on;
+        Ok(0)
+    }
+
+    // =========================================================================
+    // epoll
+    // =========================================================================
+
+    pub fn epoll_create(&mut self) -> Result<i32> {
+        Ok(self.allocate(Descriptor::Epoll(Epoll::default()))? as i32)
+    }
+
+    pub fn epoll_ctl(
+        &mut self,
+        epfd: i32,
+        op: i32,
+        fd: i32,
+        event: Option<(u32, u64)>,
+    ) -> Result<i32> {
+        let epfd = Self::index(epfd)?;
+        let fd = Self::index(fd)?;
+        self.epoll_mut(epfd)?;
+        match self.descriptors.get(fd) {
+            Some(Some(Descriptor::Socket(_))) => {}
+            // Nested epoll instances are not supported.
+            Some(Some(Descriptor::Epoll(_))) => return Err(libc::EINVAL),
+            _ => return Err(libc::EBADF),
+        }
+        if epfd == fd {
+            return Err(libc::EINVAL);
+        }
+        if op != libc::EPOLL_CTL_DEL
+            && event.is_some_and(|(events, _)| events & EPOLLEXCLUSIVE != 0)
+        {
+            return Err(libc::EINVAL);
+        }
+        let ready = self.readiness(fd).expect("socket");
+        let epoll = self.epoll_mut(epfd)?;
+        match op {
+            libc::EPOLL_CTL_ADD | libc::EPOLL_CTL_MOD => {
+                let (events, data) = event.ok_or(libc::EFAULT)?;
+                let exists = epoll.registrations.contains_key(&fd);
+                if op == libc::EPOLL_CTL_ADD && exists {
+                    return Err(libc::EEXIST);
+                }
+                if op == libc::EPOLL_CTL_MOD && !exists {
+                    return Err(libc::ENOENT);
+                }
+                let queued = epoll.registrations.get(&fd).is_some_and(|r| r.queued);
+                let mut registration = Registration {
+                    events,
+                    data,
+                    queued,
+                    armed: true,
+                    disabled: false,
+                };
+                // Readiness the socket has now is reported once, as Linux does.
+                if ready & (events | EPOLLERR | EPOLLHUP) != 0 && !queued {
+                    registration.queued = true;
+                    epoll.ready.push_back(fd);
+                }
+                epoll.registrations.insert(fd, registration);
+                if !exists {
+                    self.socket_mut(fd)?.watchers.push(epfd);
+                }
+            }
+            libc::EPOLL_CTL_DEL => {
+                if epoll.registrations.remove(&fd).is_none() {
+                    return Err(libc::ENOENT);
+                }
+                epoll.ready.retain(|&f| f != fd);
+                self.socket_mut(fd)?.watchers.retain(|&e| e != epfd);
+            }
+            _ => return Err(libc::EINVAL),
+        }
+        Ok(0)
+    }
+
+    /// The ready registrations of `epfd`, at most `max`.
+    fn collect(&mut self, epfd: Fd, out: &mut Vec<(u32, u64)>, max: usize) {
+        let pending = self.epoll_mut(epfd).map_or(0, |e| e.ready.len());
+        for _ in 0..pending {
+            if out.len() == max {
+                break;
+            }
+            let epoll = self.epoll_mut(epfd).expect("epoll");
+            let Some(fd) = epoll.ready.pop_front() else {
+                break;
+            };
+            let Some(registration) = epoll.registrations.get_mut(&fd) else {
+                continue;
+            };
+            registration.queued = false;
+            if registration.disabled {
+                continue;
+            }
+            let interest = registration.events | EPOLLERR | EPOLLHUP;
+            let edge = registration.events & EPOLLET != 0;
+            let mask = self.readiness(fd).unwrap_or(0) & interest;
+            let epoll = self.epoll_mut(epfd).expect("epoll");
+            let registration = epoll.registrations.get_mut(&fd).expect("registration");
+            if mask == 0 || (edge && !registration.armed) {
+                continue;
+            }
+            registration.armed = false;
+            out.push((mask, registration.data));
+            if registration.events & EPOLLONESHOT != 0 {
+                registration.disabled = true;
+            } else if !edge {
+                // Level-triggered: reported again while the mask holds.
+                registration.queued = true;
+                epoll.ready.push_back(fd);
+            }
+        }
+    }
+
+    pub fn epoll_wait(
+        &mut self,
+        epfd: i32,
+        max: usize,
+        timeout_ms: i32,
+    ) -> Result<Vec<(u32, u64)>> {
+        let epfd = Self::index(epfd)?;
+        self.epoll_mut(epfd)?;
+        if max == 0 {
+            return Err(libc::EINVAL);
+        }
+        self.flush();
+        let deadline = u64::try_from(timeout_ms)
+            .ok()
+            .map(|ms| self.now().saturating_add(ms.saturating_mul(1_000_000)));
+        let mut out = Vec::new();
+        loop {
+            let (report, more) = self.service();
+            self.collect(epfd, &mut out, max);
+            if !out.is_empty() || deadline.is_some_and(|d| self.now() >= d) {
+                return Ok(out);
+            }
+            if !more && !report.is_some_and(|r| r.more_work) {
+                self.idle(report, deadline);
+            }
+        }
+    }
+
+    pub fn sync(&mut self) -> Result<i32> {
+        self.flush();
+        self.service();
+        if self.stopped && self.net.is_stopped() {
+            return Err(libc::ENETDOWN);
+        }
+        Ok(0)
+    }
+}

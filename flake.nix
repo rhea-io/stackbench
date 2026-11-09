@@ -5,6 +5,9 @@
     nixpkgs.url = "github:NixOS/nixpkgs/1c8ba8d3f7634acac4a2094eef7c32ad9106532c";
     flake-utils.url = "github:numtide/flake-utils";
 
+    # ntcp's source, Rust toolchain and DPDK recipe, with ntcp's own nixpkgs.
+    ntcp.url = "github:minhuw/ntcp/147169a8b6b675ccdcee063a6634338580c09d50";
+
     # Python packaging
     pyproject-nix = {
       url = "github:pyproject-nix/pyproject.nix";
@@ -23,7 +26,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, flake-utils, pyproject-nix, uv2nix, pyproject-build-systems }:
+  outputs = { self, nixpkgs, flake-utils, ntcp, pyproject-nix, uv2nix, pyproject-build-systems }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
@@ -47,6 +50,7 @@
         fstack = import ./stacks/fstack { inherit pkgs libs; };
         gvisor = import ./stacks/gvisor { inherit pkgs libs; };
         demikernel = import ./stacks/demikernel { inherit pkgs libs; };
+        ntcpStack = import ./stacks/ntcp { inherit pkgs libs ntcp; };
 
         # Independent network interfaces share only executor support.
         stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar fstack demikernel; };
@@ -116,6 +120,10 @@
             demikernel = {
               default = demikernel.default;
               make = demikernel.makeDemikernel;
+            };
+            ntcp = {
+              default = ntcpStack.default;
+              make = ntcpStack.makeNtcp;
             };
           };
 

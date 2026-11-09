@@ -1,0 +1,39 @@
+[package]
+name = "ntcp-mux"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+description = "socket-mux's C ABI over ntcp, one caller-driven Network per owner thread"
+publish = false
+
+# Not a member of any enclosing workspace.
+[workspace]
+
+[lib]
+name = "ntcp_mux"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = ["dpdk"]
+# DPDK ports ("io": "dpdk"). The archive references DPDK's symbols and
+# leaves its static linkage to ntcp-mux.pc: ntcp-io-dpdk's "static" feature
+# would bundle every DPDK archive into libntcp_mux.a without the
+# whole-archive linkage its drivers' constructors need.
+dpdk = ["dep:ntcp-io-dpdk"]
+
+# The flake input "ntcp" pins the same rev.
+[dependencies]
+ntcp = { git = "https://github.com/minhuw/ntcp", rev = "147169a8b6b675ccdcee063a6634338580c09d50" }
+ntcp-native = { git = "https://github.com/minhuw/ntcp", rev = "147169a8b6b675ccdcee063a6634338580c09d50" }
+ntcp-io = { git = "https://github.com/minhuw/ntcp", rev = "147169a8b6b675ccdcee063a6634338580c09d50" }
+ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "147169a8b6b675ccdcee063a6634338580c09d50", features = ["native"], optional = true }
+libc = "0.2"
+serde_json = "1"
+
+# No panic unwinds across the C ABI.
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"

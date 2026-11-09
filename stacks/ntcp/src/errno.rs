@@ -1,0 +1,66 @@
+//! ntcp's errors and close reasons as errno values (positive; the C ABI
+//! returns their negation). include/ntcp_mux.h documents the same table.
+
+use ntcp::{EndpointError, Error as TcpError};
+use ntcp_native::{CloseReason, Error};
+
+/// The errno of an ended connection's operation: a read or write after
+/// the connection closed, and SO_ERROR once it was established.
+pub fn closed(reason: Option<CloseReason>) -> i32 {
+    match reason {
+        // Both FINs exchanged, or the local write side already shut: no
+        // more data can be sent.
+        Some(CloseReason::Normal) | None => libc::EPIPE,
+        Some(CloseReason::Reset) => libc::ECONNRESET,
+        Some(CloseReason::Aborted) => libc::ECONNABORTED,
+        Some(CloseReason::TimedOut) => libc::ETIMEDOUT,
+        Some(CloseReason::NetworkError) => libc::EHOSTUNREACH,
+    }
+}
+
+/// SO_ERROR of a connection that ended before it was established.
+pub fn refused(reason: Option<CloseReason>) -> i32 {
+    match reason {
+        // A RST answering the SYN.
+        Some(CloseReason::Reset) | Some(CloseReason::Normal) | None => libc::ECONNREFUSED,
+        Some(CloseReason::Aborted) => libc::ECONNABORTED,
+        Some(CloseReason::TimedOut) => libc::ETIMEDOUT,
+        Some(CloseReason::NetworkError) => libc::EHOSTUNREACH,
+    }
+}
+
+fn tcp(error: &EndpointError) -> i32 {
+    match error {
+        EndpointError::Connection(TcpError::WouldBlock) => libc::EAGAIN,
+        EndpointError::Connection(TcpError::InvalidState) => libc::ENOTCONN,
+        EndpointError::Connection(TcpError::NoMemory) => libc::ENOMEM,
+        EndpointError::Connection(_) => libc::EINVAL,
+        EndpointError::InvalidHandle => libc::EBADF,
+        EndpointError::OutputReserved => libc::EAGAIN,
+        EndpointError::ReservationMtuTooSmall => libc::EMSGSIZE,
+        EndpointError::LimitReached => libc::EMFILE,
+        EndpointError::AddressInUse => libc::EADDRINUSE,
+        EndpointError::InvalidAddress => libc::EADDRNOTAVAIL,
+        EndpointError::Ipv4Options(_) | EndpointError::Registration(_) => libc::EINVAL,
+    }
+}
+
+/// The errno of a failed ntcp-native operation.
+pub fn of(error: &Error) -> i32 {
+    match error {
+        Error::InvalidConfig(_) => libc::EINVAL,
+        Error::InvalidHandle => libc::EBADF,
+        // The fixed connection or listener table is full, or no
+        // ephemeral port is free.
+        Error::Capacity => libc::EMFILE,
+        Error::TimeWentBackwards => libc::EINVAL,
+        Error::WouldBlock(_) => libc::EAGAIN,
+        Error::Unsupported(_) => libc::EOPNOTSUPP,
+        Error::Tcp(e) => tcp(e),
+        // No route or neighbor for the destination.
+        Error::Host(_) => libc::ENETUNREACH,
+        Error::Backend(e) => e.raw_os_error().unwrap_or(libc::EIO),
+        Error::Stopped => libc::ENETDOWN,
+        Error::ConnectionClosed(reason) => closed(*reason),
+    }
+}
