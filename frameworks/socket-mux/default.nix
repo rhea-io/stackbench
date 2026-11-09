@@ -1,4 +1,4 @@
-{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null, gvisor ? null }:
+{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null, gvisor ? null, ntcp ? null }:
 
 let
   makeSocketMuxLib =
@@ -18,7 +18,7 @@ let
           inherit backend profiling build_type local_dev sanitizer compiler seastarPrivateAllocator;
         };
 
-        custom_dpdk = if backend == "vpp" || backend == "fstack" || backend == "demikernel" then backendLibs.dpdk else
+        custom_dpdk = if backend == "vpp" || backend == "fstack" || backend == "demikernel" || backend == "ntcp" then backendLibs.dpdk else
         libs.makeDPDK {
           inherit profiling build_type compiler sanitizer;
         };
@@ -32,7 +32,10 @@ let
         };
 
         backendLibs =
-          if backend == "gvisor" then
+          if backend == "ntcp" then
+            assert ntcp != null;
+            ntcp.makeNtcp { inherit profiling sanitizer build_type compiler; }
+          else if backend == "gvisor" then
             assert gvisor != null;
             gvisor.makeGvisor { inherit profiling sanitizer build_type compiler; }
           else if backend == "demikernel" then
@@ -145,13 +148,58 @@ let
         inherit profiling tracepoint sanitizer build_type backend compiler local_dev seastarPrivateAllocator;
       };
     in
-    pkgs.symlinkJoin {
-      name = "socket-mux-${backend}";
-      paths = [
-        socketMuxLib
-        socketMuxLib.backendLibs
-      ];
-      inherit (socketMuxLib) backendLibs custom_dpdk requiresWorkerExecution;
+    let
+      joined = pkgs.symlinkJoin {
+        name = "socket-mux-${backend}";
+        paths = [
+          socketMuxLib
+          socketMuxLib.backendLibs
+        ];
+        inherit (socketMuxLib) backendLibs custom_dpdk requiresWorkerExecution;
+        passthru = pkgs.lib.optionalAttrs (backend == "ntcp") {
+          # nix build .#frameworks.socket-mux.ntcp.tests.loopback
+          tests.loopback = ntcpLoopback {
+            mux = joined;
+            stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
+            inherit build_type;
+          };
+        };
+      };
+    in
+    joined;
+
+  # The mux_* API end to end between two ntcp owners of one process, joined
+  # by the shim's in-process datagram link ("io": "loopback-pair"): no DPDK
+  # initialization, no hardware.
+  ntcpLoopback = { mux, stdenv, build_type }:
+    stdenv.mkDerivation {
+      pname = "socket-mux-ntcp-loopback";
+      version = "0.0.1";
+      src = pkgs.lib.cleanSource ./.;
+      nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ];
+      buildInputs = [ mux ];
+      NIX_ENFORCE_NO_NATIVE = 0;
+      cmakeDir = "../tests";
+      cmakeBuildType = build_type;
+      doCheck = true;
+      checkPhase = ''
+        runHook preCheck
+        ctest --output-on-failure --no-tests=error --verbose --output-log ctest.log
+        # One DPDK, the shim's static 26.03, its drivers whole-archived.
+        if readelf -d ntcp_loopback | grep -E 'NEEDED.*librte_'; then
+          echo "ntcp_loopback needs a DPDK shared object" >&2
+          exit 1
+        fi
+        nm ntcp_loopback > ntcp_loopback.symbols
+        grep -q ' T mlx5_' ntcp_loopback.symbols || { echo "ntcp_loopback has no mlx5 PMD" >&2; exit 1; }
+        # (the program asserts rte_version() itself: DPDK 26.03 builds it at run time)
+        runHook postCheck
+      '';
+      installPhase = ''
+        runHook preInstall
+        install -Dm644 ctest.log "$out/share/socket-mux/ntcp-loopback/ctest.log"
+        runHook postInstall
+      '';
     };
 in
 {
@@ -164,6 +212,7 @@ in
   vpp = makeSocketMux { backend = "vpp"; };
   iip = makeSocketMux { backend = "iip"; };
   demikernel = makeSocketMux { backend = "demikernel"; };
+  ntcp = makeSocketMux { backend = "ntcp"; };
   fstack = makeSocketMux { backend = "fstack"; };
   linux = makeSocketMux { backend = "linux"; };
   lyco = makeSocketMux { backend = "lyco"; };

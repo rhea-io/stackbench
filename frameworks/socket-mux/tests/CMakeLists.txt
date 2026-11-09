@@ -160,3 +160,25 @@ if(BACKEND STREQUAL "demikernel")
             PASS_REGULAR_EXPRESSION "SIMULATED: ${case} cases passed")
     endforeach()
 endif()
+
+if(BACKEND STREQUAL "ntcp")
+    # The mux_* API end to end between two ntcp owners of this process over
+    # the shim's in-process datagram link; no DPDK initialization, no NIC.
+    add_executable(ntcp_loopback ntcp_loopback.c)
+    target_compile_options(ntcp_loopback PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_link_libraries(ntcp_loopback PRIVATE socket_mux Threads::Threads)
+    add_test(NAME ntcp_loopback COMMAND ntcp_loopback)
+    # The program's own watchdog fails a hang after 60 seconds.
+    set_tests_properties(ntcp_loopback PROPERTIES TIMEOUT 90
+        PASS_REGULAR_EXPRESSION "ntcp loopback: every mux_\\* case passed")
+    # Further contract cases over the same link, one process each; the
+    # program's watchdog fails a hang after 60 seconds.
+    add_executable(ntcp_contract ntcp_contract.c)
+    target_compile_options(ntcp_contract PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+    target_link_libraries(ntcp_contract PRIVATE socket_mux Threads::Threads)
+    foreach(case api config errors pinning owner-driven hybrid-flush bulk epoll executor)
+        add_test(NAME ntcp_contract_${case} COMMAND ntcp_contract ${case})
+        set_tests_properties(ntcp_contract_${case} PROPERTIES TIMEOUT 90
+            PASS_REGULAR_EXPRESSION "ntcp contract: ${case} passed")
+    endforeach()
+endif()

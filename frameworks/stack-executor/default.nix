@@ -193,4 +193,5 @@ in
   fstack = makeStackExecutor { backend = "fstack"; };
   demikernel = makeStackExecutor { backend = "demikernel"; };
   vpp = makeStackExecutor { backend = "vpp"; };
+  ntcp = makeStackExecutor { backend = "ntcp"; };
 }

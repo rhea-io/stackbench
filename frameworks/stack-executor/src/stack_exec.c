@@ -147,7 +147,7 @@ unsigned stack_worker_capabilities(void)
 #if defined(USE_LINUX) || defined(USE_EPOLL_URING)
         | STACK_WORKER_FORK | STACK_WORKER_NATIVE_SOCKETS
 #endif
-#if defined(USE_IX) || defined(USE_MTCP) || defined(USE_TAS) || defined(USE_VPP)
+#if defined(USE_IX) || defined(USE_MTCP) || defined(USE_TAS) || defined(USE_VPP) || defined(USE_NTCP)
         | STACK_WORKER_BUSY_POLL
 #endif
         ;
@@ -308,6 +308,11 @@ int stack_workers_start(struct stack_worker_group **out, unsigned count,
         if (configs[i].cpu != -1 &&
             !(stack_worker_capabilities() & STACK_WORKER_THREAD_AFFINITY)) return -ENOTSUP;
     }
+#if defined(USE_NTCP)
+    /* No stack thread: each worker drives its own owner, one per address. */
+    int owners = stack_exec_backend_owners(count);
+    if (owners) return owners;
+#endif
     if (sizeof(struct stack_worker) > (SIZE_MAX - sizeof(struct stack_worker_group)) / count)
         return -EOVERFLOW;
     struct stack_worker_group *g = calloc(1, sizeof(*g) + count * sizeof(g->workers[0]));

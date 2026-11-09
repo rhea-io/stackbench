@@ -54,7 +54,10 @@
 
         # Independent network interfaces share only executor support.
         stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar fstack demikernel; };
-        socket-mux = import ./frameworks/socket-mux { inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor; };
+        socket-mux = import ./frameworks/socket-mux {
+          inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor;
+          ntcp = ntcpStack;
+        };
         libevent-mux = import ./frameworks/libevent-mux { inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor; };
 
         # Benchmarks
@@ -142,6 +145,7 @@
               iip = stack-executor.iip;
               fstack = stack-executor.fstack;
               demikernel = stack-executor.demikernel;
+              ntcp = stack-executor.ntcp;
               make = stack-executor.makeStackExecutor;
             };
             libevent-mux = {
@@ -171,6 +175,7 @@
               iip = socket-mux.iip;
               fstack = socket-mux.fstack;
               demikernel = socket-mux.demikernel;
+              ntcp = socket-mux.ntcp;
               linux = socket-mux.linux;
               lyco = socket-mux.lyco;
               make = socket-mux.makeSocketMux;

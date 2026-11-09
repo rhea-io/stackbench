@@ -25,6 +25,11 @@ int stack_exec_backend_thread_fini(void);
 int stack_exec_backend_listen(int listenfd, int eventfd,
                               const struct stack_worker_config *config);
 int stack_exec_backend_errno(void);
+#if defined(USE_NTCP)
+/* Zero, or -ENOTSUP when a group of count workers is not one owner per
+ * configured address; stack_workers_start refuses such groups. */
+int stack_exec_backend_owners(unsigned count);
+#endif
 #if defined(USE_CALADAN)
 int stack_exec_backend_in_runtime(void);
 void *stack_exec_backend_current_worker(void);

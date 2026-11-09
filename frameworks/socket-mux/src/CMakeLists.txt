@@ -5,6 +5,7 @@ add_library(socket_mux
     iip.c
     demikernel.c
     fstack.c
+    ntcp.c
     epoll_uring.c
     linux.c
     lyco.c
@@ -16,8 +17,11 @@ add_library(socket_mux
     socket_mux_tp.c
     tas.c
     vpp.c
-    latency_diag.c
 )
+# Linux's flow tracker, on DPDK's hash and mempool.
+if (NOT BACKEND STREQUAL "ntcp")
+    target_sources(socket_mux PRIVATE latency_diag.c)
+endif()
 
 if (PROFILING)
 target_compile_options(socket_mux PUBLIC
@@ -83,6 +87,9 @@ if (BACKEND STREQUAL "gvisor")
 elseif (BACKEND STREQUAL "demikernel")
     target_compile_definitions(socket_mux PUBLIC USE_DEMIKERNEL SOCKET_MUX_USE_NOTIFICATION)
     target_link_libraries(socket_mux PUBLIC PkgConfig::DEMIKERNEL)
+elseif (BACKEND STREQUAL "ntcp")
+    target_compile_definitions(socket_mux PUBLIC USE_NTCP SOCKET_MUX_USE_NOTIFICATION)
+    target_link_libraries(socket_mux PUBLIC NtcpMux::ntcp_mux)
 elseif (BACKEND STREQUAL "fstack")
     target_compile_definitions(socket_mux PUBLIC USE_FSTACK SOCKET_MUX_USE_NOTIFICATION)
     # The native archive is a link option; legacy consumers (e.g. H2O) do
@@ -162,7 +169,7 @@ elseif (BACKEND STREQUAL "epoll_uring")
     )
 endif()
 
-set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/gvisor.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux_worker.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/caladan.h;${CMAKE_CURRENT_LIST_DIR}/include/seastar.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/vpp.h;${CMAKE_CURRENT_LIST_DIR}/include/iip.h;${CMAKE_CURRENT_LIST_DIR}/include/fstack.h;${CMAKE_CURRENT_LIST_DIR}/include/demikernel.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/epoll_uring.h")
+set_target_properties(socket_mux PROPERTIES PUBLIC_HEADER "${CMAKE_CURRENT_LIST_DIR}/include/gvisor.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux_worker.h;${CMAKE_CURRENT_LIST_DIR}/include/socket_mux.h;${CMAKE_CURRENT_LIST_DIR}/include/caladan.h;${CMAKE_CURRENT_LIST_DIR}/include/seastar.h;${CMAKE_CURRENT_LIST_DIR}/include/backend.h;${CMAKE_CURRENT_LIST_DIR}/include/vpp.h;${CMAKE_CURRENT_LIST_DIR}/include/iip.h;${CMAKE_CURRENT_LIST_DIR}/include/fstack.h;${CMAKE_CURRENT_LIST_DIR}/include/demikernel.h;${CMAKE_CURRENT_LIST_DIR}/include/ntcp.h;${CMAKE_CURRENT_LIST_DIR}/include/ix.h;${CMAKE_CURRENT_LIST_DIR}/include/mtcp.h;${CMAKE_CURRENT_LIST_DIR}/include/tas.h;${CMAKE_CURRENT_LIST_DIR}/include/linux.h;${CMAKE_CURRENT_LIST_DIR}/include/lyco.h;${CMAKE_CURRENT_LIST_DIR}/include/epoll_uring.h")
 
 install(TARGETS socket_mux
     EXPORT SocketMuxTargets
@@ -181,6 +188,9 @@ install(TARGETS socket_mux_workers socket_mux_workers_errno EXPORT SocketMuxTarg
 
 install(EXPORT SocketMuxTargets DESTINATION ${CMAKE_INSTALL_LIBDIR}/socketmux)
 
+# DPDK's capture tools attach to a primary process's shared memory; ntcp's
+# EAL runs --in-memory, with nothing to attach to.
+if (NOT BACKEND STREQUAL "ntcp")
 add_executable(pdump pdump.c)
 
 target_link_libraries(pdump
@@ -227,3 +237,4 @@ endif()
 set_target_properties(dumpcap PROPERTIES LINKER_LANGUAGE C)
 
 install(TARGETS dumpcap)
+endif()
