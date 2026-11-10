@@ -19,11 +19,10 @@
 //! EPOLLET one is reported once per event. Every read re-arms Readable,
 //! so a read that leaves something to read has ntcp raise Readable for
 //! its own sake: that event wakes no EPOLLET registration, which Linux
-//! wakes for arrivals only. A connection with something to read raises
-//! no event for more data or the peer's FIN until it is read again: a
-//! registration that waits for those (an EPOLLET one, or one asking for
-//! EPOLLRDHUP but not EPOLLIN) is parked when polled so, and polled again
-//! after each drive that received packets.
+//! wakes for arrivals only. ntcp raises Readable on every arrival of data
+//! or the peer's FIN, also while earlier data is unread, but at most once
+//! per connection per drain: a read's own is drained before the next
+//! drive, so that an arrival is never taken for it.
 //!
 //! Hybrid flush. A write that ntcp accepts is driven onto the wire at once
 //! only if it is the first since the last flush; later writes only mark
@@ -163,8 +162,6 @@ struct Registration {
     queued: bool,
     /// EPOLLONESHOT reported; disabled until EPOLL_CTL_MOD.
     disabled: bool,
-    /// On the owner's parked list.
-    parked: bool,
 }
 
 #[derive(Default)]
@@ -191,9 +188,8 @@ pub struct Owner {
     connections: HashMap<ConnId, Fd>,
     listeners: HashMap<ListenerId, Fd>,
     events: Vec<Event>,
-    /// Registrations (epoll, socket) waiting for a change ntcp raises no
-    /// event for: listed again after a drive that received packets.
-    parked: Vec<(Fd, Fd)>,
+    /// A read left something to read since the last drain.
+    read_left: bool,
     /// Writes were accepted that no drive has transmitted yet.
     dirty: bool,
     /// No write since the last flush: the next one is driven at once.
@@ -221,7 +217,7 @@ impl Owner {
             connections: HashMap::new(),
             listeners: HashMap::new(),
             events: vec![Event::NetworkStopped; EVENT_BATCH],
-            parked: Vec::new(),
+            read_left: false,
             dirty: false,
             fresh: true,
             next_bind_port: *BIND_PORTS.start(),
@@ -278,32 +274,19 @@ impl Owner {
 
     /// One full drive and the events it raised; whether events remain.
     fn service(&mut self) -> (Option<DriveReport>, bool) {
+        // The Readables of reads that left something to read, before an
+        // arrival the drive receives joins them.
+        if self.read_left {
+            self.drain();
+        }
         let report = self.drive(WORK_BUDGET);
         self.fresh = true;
         let more = self.drain();
-        if report.is_some_and(|r| r.received > 0) {
-            self.unpark();
-        }
         (report, more)
     }
 
-    /// List the parked registrations again: the packets received may have
-    /// changed what they wait for.
-    fn unpark(&mut self) {
-        for (epfd, fd) in std::mem::take(&mut self.parked) {
-            if let Ok(epoll) = self.epoll_mut(epfd)
-                && let Some(registration) = epoll.registrations.get_mut(&fd)
-                && std::mem::take(&mut registration.parked)
-                && !registration.queued
-                && !registration.disabled
-            {
-                registration.queued = true;
-                epoll.ready.push_back(fd);
-            }
-        }
-    }
-
     fn drain(&mut self) -> bool {
+        self.read_left = false;
         // A drain hands out at most one event per connection: a few rounds
         // take them all; the bound only guards a livelock.
         for _ in 0..1024 {
@@ -483,16 +466,13 @@ impl Owner {
     /// The epoll mask of socket `fd`, as Linux's tcp_poll reports it: what
     /// ntcp reports of its connection or listener, and the shim's own
     /// state. A condition ntcp reports false is armed: the change that
-    /// makes it true raises an event. Second, the conditions whose changes
-    /// raise no event now: a connection with something to read tells of
-    /// neither more data nor the peer's FIN.
-    fn readiness(&mut self, fd: Fd) -> (u32, u32) {
+    /// makes it true raises an event.
+    fn readiness(&mut self, fd: Fd) -> u32 {
         let Some(Some(Descriptor::Socket(socket))) = self.descriptors.get(fd) else {
-            return (0, 0);
+            return 0;
         };
         let (state, error) = (socket.state, socket.error);
         let mut mask = 0;
-        let mut unarmed = 0;
         // Set only on connections.
         if socket.read_shut {
             mask |= EPOLLIN | EPOLLRDHUP;
@@ -513,9 +493,6 @@ impl Owner {
                     let mut mask = 0;
                     if readiness.readable {
                         mask |= EPOLLIN;
-                        if !readiness.read_closed {
-                            unarmed = EPOLLIN | EPOLLRDHUP;
-                        }
                     }
                     if readiness.writable {
                         mask |= EPOLLOUT;
@@ -537,7 +514,7 @@ impl Owner {
         if error != 0 {
             mask |= EPOLLERR;
         }
-        (mask, unarmed)
+        mask
     }
 
     /// Note an event of socket `fd` that may change the conditions `key`:
@@ -816,6 +793,7 @@ impl Owner {
             // read left something to read.
             let left = !empty && self.net.readiness(id).is_ok_and(|r| r.readable);
             self.socket_mut(fd)?.read_left = left;
+            self.read_left |= left;
             if total > 0 {
                 return Ok(total as isize);
             }
@@ -1098,20 +1076,16 @@ impl Owner {
                     return Err(libc::ENOENT);
                 }
                 // Readiness the socket has now is reported, as Linux polls a
-                // new registration; one waiting for a change ntcp raises no
-                // event for is parked by that poll.
-                let (mask, unarmed) = self.readiness(fd);
-                let ready = mask & (events | EPOLLERR | EPOLLHUP) != 0 || events & unarmed != 0;
+                // new registration.
+                let ready = self.readiness(fd) & (events | EPOLLERR | EPOLLHUP) != 0;
                 let epoll = self.epoll_mut(epfd)?;
                 let old = epoll.registrations.get(&fd);
                 let queued = old.is_some_and(|r| r.queued);
-                let parked = old.is_some_and(|r| r.parked);
                 let mut registration = Registration {
                     events,
                     data,
                     queued,
                     disabled: false,
-                    parked,
                 };
                 if ready && !queued {
                     registration.queued = true;
@@ -1155,29 +1129,21 @@ impl Owner {
                 continue;
             }
             let events = registration.events;
-            let (mask, unarmed) = self.readiness(fd);
-            let mask = mask & (events | EPOLLERR | EPOLLHUP);
+            let mask = self.readiness(fd) & (events | EPOLLERR | EPOLLHUP);
             let epoll = self.epoll_mut(epfd).expect("epoll");
             let registration = epoll.registrations.get_mut(&fd).expect("registration");
             if mask != 0 {
                 out.push((mask, registration.data));
                 if events & EPOLLONESHOT != 0 {
                     registration.disabled = true;
-                    continue;
-                }
-                if events & EPOLLET == 0 {
+                } else if events & EPOLLET == 0 {
                     // Level-triggered: polled again on the next wait.
                     registration.queued = true;
                     epoll.ready.push_back(fd);
-                    continue;
                 }
             }
-            // Not listed: the poll armed what it waits for, and its next
-            // event lists it, or nothing could be armed and it is parked.
-            if events & unarmed != 0 && !registration.parked {
-                registration.parked = true;
-                self.parked.push((epfd, fd));
-            }
+            // Otherwise not listed: the poll armed what it waits for, and
+            // its next event lists it.
         }
     }
 

@@ -2213,25 +2213,417 @@ fn an_epollet_listener_is_reported_for_each_connection_joining_the_queue() {
             assert_eq!(wait_for(epfd, 1) & EPOLLIN, EPOLLIN);
             // Once, with the connection still unaccepted.
             assert!(epoll_wait(epfd, 50).is_empty());
-            // ntcp raises Acceptable when the queue stops being empty, not
-            // for a connection joining a queue that is not: the second
-            // need not be reported, only accepted once it joined.
+            // The second joins the queue before the first is accepted: as
+            // each new connection wakes a Linux listener, it is reported
+            // again, once.
             again_tx.send(()).unwrap();
-            let mut accepted = Vec::new();
-            let start = Instant::now();
-            while accepted.len() < 2 {
-                let (fd, _) = accept(listener, libc::SOCK_NONBLOCK);
-                if fd == -libc::EAGAIN {
-                    assert!(start.elapsed() < PATIENCE, "the second never joined");
-                    assert_eq!(ntcp_mux_sync(), 0);
-                    continue;
-                }
-                assert!(fd >= 0, "accept: {fd}");
-                accepted.push(fd);
-            }
+            assert_eq!(wait_for(epfd, 1) & EPOLLIN, EPOLLIN);
+            assert!(epoll_wait(epfd, 50).is_empty());
+            // Both wait to be accepted.
+            let accepted: Vec<i32> = (0..2)
+                .map(|_| {
+                    let (fd, _) = accept(listener, libc::SOCK_NONBLOCK);
+                    assert!(fd >= 0, "accept: {fd}");
+                    fd
+                })
+                .collect();
             assert_eq!(accept(listener, libc::SOCK_NONBLOCK).0, -libc::EAGAIN);
             done_tx.send(()).unwrap();
             for fd in accepted.into_iter().chain([listener, epfd]) {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+    );
+}
+
+#[test]
+fn an_epollet_registration_with_data_unread_is_reported_for_each_later_segment_and_the_fin() {
+    const MESSAGES: [&[u8]; 3] = [b"first", b"second", b"third"];
+    let (ready_tx, ready_rx) = channel();
+    // A segment, or None for the peer's FIN.
+    let (send_tx, send_rx) = channel::<Option<&'static [u8]>>();
+    let (sent_tx, sent_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "edge-later",
+        move || {
+            let fd = dial(7047, &ready_rx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let epfd = ntcp_mux_epoll_create();
+            let events = EPOLLIN | RDHUP | EPOLLET;
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, events, 1), 0);
+            assert!(epoll_wait(epfd, 0).is_empty());
+            // Each segment is on the link before this owner drives again:
+            // the drive that receives it follows the reads before it.
+            let mut unread = Vec::new();
+            for (round, message) in MESSAGES.into_iter().enumerate() {
+                send_tx.send(Some(message)).unwrap();
+                sent_rx.recv().unwrap();
+                let events = wait_for(epfd, 1);
+                assert_eq!(
+                    events & (EPOLLIN | RDHUP),
+                    EPOLLIN,
+                    "round {round}: {events:#x}"
+                );
+                assert!(
+                    !epoll_wait(epfd, 50).iter().any(|e| e.1 == 1),
+                    "round {round}"
+                );
+                unread.extend_from_slice(message);
+                // The first is left wholly unread; later ones in part, just
+                // before the next segment or the FIN arrives.
+                if round > 0 {
+                    let mut head = [0; 2];
+                    assert_eq!(read(fd, &mut head), 2);
+                    assert_eq!(head, unread[..2]);
+                    unread.drain(..2);
+                }
+            }
+            send_tx.send(None).unwrap();
+            sent_rx.recv().unwrap();
+            let events = wait_for(epfd, 1);
+            assert_eq!(events & (EPOLLIN | RDHUP), EPOLLIN | RDHUP, "{events:#x}");
+            assert!(!epoll_wait(epfd, 50).iter().any(|e| e.1 == 1));
+            let mut rest = [0; 64];
+            assert_eq!(read(fd, &mut rest), unread.len() as isize);
+            assert_eq!(rest[..unread.len()], unread);
+            assert_eq!(read(fd, &mut rest), 0);
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_close(epfd), 0);
+        },
+        move || {
+            let fd = serve_one(7047, &ready_tx);
+            assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
+            // The first write after a flush, and shutdown, leave at once.
+            loop {
+                match pump(&send_rx) {
+                    Some(message) => assert_eq!(write(fd, message), message.len() as isize),
+                    None => break,
+                }
+                sent_tx.send(()).unwrap();
+            }
+            assert_eq!(ntcp_mux_shutdown(fd, libc::SHUT_WR), 0);
+            sent_tx.send(()).unwrap();
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn an_epollet_registration_is_not_reported_for_packets_another_socket_receives() {
+    let (ready_tx, ready_rx) = channel();
+    let (ports_tx, ports_rx) = channel();
+    // Which connection sends (the watched one if true), and what.
+    let (send_tx, send_rx) = channel::<(bool, &'static [u8])>();
+    let (sent_tx, sent_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "edge-other",
+        move || {
+            ready_rx.recv().unwrap();
+            let [watched, other] = [0; 2].map(|_| {
+                let fd = tcp_socket(0);
+                assert_eq!(connect(fd, B, 7048), 0);
+                assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+                fd
+            });
+            ports_tx
+                .send((name(watched, false).1, name(other, false).1))
+                .unwrap();
+            let epfd = ntcp_mux_epoll_create();
+            let events = EPOLLIN | RDHUP | EPOLLET;
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, watched, events, 1), 0);
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, other, EPOLLIN, 2), 0);
+            // The watched connection's data, reported once and left unread.
+            send_tx.send((true, b"watched")).unwrap();
+            sent_rx.recv().unwrap();
+            assert_eq!(wait_for(epfd, 1) & EPOLLIN, EPOLLIN);
+            assert!(!epoll_wait(epfd, 50).iter().any(|e| e.1 == 1));
+            let mut buffer = [0; 64];
+            for round in 0..3 {
+                // A part read just before the other's packets arrive.
+                if round == 1 {
+                    assert_eq!(read(watched, &mut buffer[..2]), 2);
+                    assert_eq!(&buffer[..2], b"wa");
+                }
+                send_tx.send((false, b"other")).unwrap();
+                sent_rx.recv().unwrap();
+                let start = Instant::now();
+                loop {
+                    let ready = epoll_wait(epfd, 100);
+                    assert!(!ready.iter().any(|e| e.1 == 1), "round {round}: {ready:?}");
+                    if ready.iter().any(|e| e.1 == 2) {
+                        break;
+                    }
+                    assert!(start.elapsed() < PATIENCE, "round {round}: never reported");
+                }
+                assert_eq!(read(other, &mut buffer), 5);
+                assert_eq!(&buffer[..5], b"other");
+                let ready = epoll_wait(epfd, 50);
+                assert!(!ready.iter().any(|e| e.1 == 1), "round {round}: {ready:?}");
+            }
+            // Its own connection's next segment still wakes it.
+            send_tx.send((true, b"again")).unwrap();
+            sent_rx.recv().unwrap();
+            assert_eq!(wait_for(epfd, 1) & EPOLLIN, EPOLLIN);
+            assert_eq!(read(watched, &mut buffer), 10);
+            assert_eq!(&buffer[..10], b"tchedagain");
+            done_tx.send(()).unwrap();
+            for fd in [watched, other, epfd] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+        move || {
+            let listener = tcp_socket(0);
+            assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, 7048), 0);
+            assert_eq!(ntcp_mux_listen(listener, 16), 0);
+            ready_tx.send(()).unwrap();
+            let fds = [0; 2].map(|_| {
+                let (fd, _) = accept(listener, 0);
+                assert!(fd >= 0, "accept: {fd}");
+                assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
+                fd
+            });
+            let (watched_port, other_port) = pump(&ports_rx);
+            let by_port = |port| *fds.iter().find(|&&fd| name(fd, true).1 == port).unwrap();
+            let (watched, other) = (by_port(watched_port), by_port(other_port));
+            // The first write after a flush leaves at once.
+            loop {
+                let (to_watched, message) = pump(&send_rx);
+                let fd = if to_watched { watched } else { other };
+                assert_eq!(write(fd, message), message.len() as isize);
+                sent_tx.send(()).unwrap();
+                if message == b"again" {
+                    break;
+                }
+            }
+            pump(&done_rx);
+            for fd in fds.into_iter().chain([listener]) {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+    );
+}
+
+#[test]
+fn epollrdhup_without_epollin_is_reported_for_the_fin_not_for_later_data_while_data_is_unread() {
+    let (ready_tx, ready_rx) = channel();
+    // A segment, or None for the peer's FIN.
+    let (send_tx, send_rx) = channel::<Option<&'static [u8]>>();
+    let (sent_tx, sent_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "rdhup-only",
+        move || {
+            let fd = dial(7049, &ready_rx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let level = ntcp_mux_epoll_create();
+            let edge = ntcp_mux_epoll_create();
+            assert_eq!(epoll_ctl(level, libc::EPOLL_CTL_ADD, fd, RDHUP, 1), 0);
+            let edge_events = RDHUP | EPOLLET;
+            assert_eq!(epoll_ctl(edge, libc::EPOLL_CTL_ADD, fd, edge_events, 2), 0);
+            // Neither asks for data: two segments, the first read in part
+            // before the second arrives, report neither.
+            for (round, message) in [b"first" as &[u8], b"second"].into_iter().enumerate() {
+                send_tx.send(Some(message)).unwrap();
+                sent_rx.recv().unwrap();
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(200) {
+                    for epfd in [level, edge] {
+                        let ready = epoll_wait(epfd, 10);
+                        assert!(ready.is_empty(), "round {round}: {ready:?}");
+                    }
+                }
+                if round == 0 {
+                    let mut head = [0; 2];
+                    assert_eq!(read(fd, &mut head), 2);
+                    assert_eq!(&head, b"fi");
+                }
+            }
+            // The peer's FIN, with data still unread.
+            send_tx.send(None).unwrap();
+            sent_rx.recv().unwrap();
+            for (epfd, data) in [(level, 1), (edge, 2)] {
+                let events = wait_for(epfd, data);
+                assert_eq!(events & (EPOLLIN | RDHUP), RDHUP, "{events:#x}");
+            }
+            // Level-triggered: again while it holds; EPOLLET: once.
+            assert!(epoll_wait(level, 0).iter().any(|e| e.1 == 1));
+            assert!(epoll_wait(edge, 50).is_empty());
+            let mut rest = [0; 16];
+            assert_eq!(read(fd, &mut rest), 9);
+            assert_eq!(&rest[..9], b"rstsecond");
+            assert_eq!(read(fd, &mut rest), 0);
+            done_tx.send(()).unwrap();
+            for fd in [fd, level, edge] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+        move || {
+            let fd = serve_one(7049, &ready_tx);
+            assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
+            while let Some(message) = pump(&send_rx) {
+                assert_eq!(write(fd, message), message.len() as isize);
+                sent_tx.send(()).unwrap();
+            }
+            assert_eq!(ntcp_mux_shutdown(fd, libc::SHUT_WR), 0);
+            sent_tx.send(()).unwrap();
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn an_epollet_registration_with_data_unread_is_not_reported_for_packets_that_bring_it_nothing() {
+    const WATCHED: u64 = 1;
+    const OTHER: u64 = 2;
+    const LISTENER: u64 = 3;
+    /// What owner 1 does next.
+    enum Step {
+        /// Write to the watched connection.
+        Send(&'static [u8]),
+        /// Shut the other connection's sending side down.
+        OtherFin,
+        /// Read what owner 0 wrote on the watched connection; owner 1's
+        /// ACK of it is a bare one.
+        Ack(usize),
+        /// Connect to owner 0's listener.
+        Join,
+    }
+    let (ready_tx, ready_rx) = channel();
+    let (ports_tx, ports_rx) = channel();
+    let (step_tx, step_rx) = channel::<Step>();
+    let (stepped_tx, stepped_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "edge-nothing",
+        move || {
+            let listener = tcp_socket(libc::SOCK_NONBLOCK);
+            assert_eq!(bind(listener, A, 7051), 0);
+            assert_eq!(ntcp_mux_listen(listener, 16), 0);
+            ready_rx.recv().unwrap();
+            let [watched, other] = [0; 2].map(|_| {
+                let fd = tcp_socket(0);
+                assert_eq!(connect(fd, B, 7050), 0);
+                assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+                fd
+            });
+            ports_tx
+                .send((name(watched, false).1, name(other, false).1))
+                .unwrap();
+            let epfd = ntcp_mux_epoll_create();
+            let edge = EPOLLIN | RDHUP | EPOLLET;
+            assert_eq!(
+                epoll_ctl(epfd, libc::EPOLL_CTL_ADD, watched, edge, WATCHED),
+                0
+            );
+            let level = EPOLLIN | RDHUP;
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, other, level, OTHER), 0);
+            assert_eq!(
+                epoll_ctl(epfd, libc::EPOLL_CTL_ADD, listener, EPOLLIN, LISTENER),
+                0
+            );
+            // The watched connection's data, reported once and left unread.
+            step_tx.send(Step::Send(b"watched")).unwrap();
+            stepped_rx.recv().unwrap();
+            assert_eq!(wait_for(epfd, WATCHED) & EPOLLIN, EPOLLIN);
+            assert!(!epoll_wait(epfd, 50).iter().any(|e| e.1 == WATCHED));
+            // Until `data` is reported, the watched registration is not.
+            let until = |what: &str, data: u64| {
+                let start = Instant::now();
+                loop {
+                    let ready = epoll_wait(epfd, 100);
+                    assert!(!ready.iter().any(|e| e.1 == WATCHED), "{what}: {ready:?}");
+                    if let Some(&(events, _)) = ready.iter().find(|e| e.1 == data) {
+                        return events;
+                    }
+                    assert!(start.elapsed() < PATIENCE, "{what}: never reported");
+                }
+            };
+            // Another connection's FIN.
+            step_tx.send(Step::OtherFin).unwrap();
+            stepped_rx.recv().unwrap();
+            let events = until("the other's FIN", OTHER);
+            assert_eq!(events & RDHUP, RDHUP, "{events:#x}");
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_DEL, other, 0, 0), 0);
+            let ready = epoll_wait(epfd, 50);
+            assert!(!ready.iter().any(|e| e.1 == WATCHED), "{ready:?}");
+            // A connection joining another socket's queue: its handshake.
+            step_tx.send(Step::Join).unwrap();
+            stepped_rx.recv().unwrap();
+            assert_eq!(until("the join", LISTENER) & EPOLLIN, EPOLLIN);
+            let (joined, _) = accept(listener, libc::SOCK_NONBLOCK);
+            assert!(joined >= 0, "accept: {joined}");
+            let ready = epoll_wait(epfd, 50);
+            assert!(!ready.iter().any(|e| e.1 == WATCHED), "{ready:?}");
+            // Its own write, and the peer's bare ACK of it (delayed at most
+            // 200 ms).
+            assert_eq!(write(watched, b"ping"), 4);
+            step_tx.send(Step::Ack(4)).unwrap();
+            stepped_rx.recv().unwrap();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(600) {
+                let ready = epoll_wait(epfd, 50);
+                assert!(!ready.iter().any(|e| e.1 == WATCHED), "the ACK: {ready:?}");
+            }
+            // Its own connection's next segment still wakes it.
+            step_tx.send(Step::Send(b"again")).unwrap();
+            stepped_rx.recv().unwrap();
+            assert_eq!(wait_for(epfd, WATCHED) & EPOLLIN, EPOLLIN);
+            let mut buffer = [0; 64];
+            assert_eq!(read(watched, &mut buffer), 12);
+            assert_eq!(&buffer[..12], b"watchedagain");
+            done_tx.send(()).unwrap();
+            for fd in [watched, other, joined, listener, epfd] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+        move || {
+            let listener = tcp_socket(0);
+            assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, 7050), 0);
+            assert_eq!(ntcp_mux_listen(listener, 16), 0);
+            ready_tx.send(()).unwrap();
+            let fds = [0; 2].map(|_| {
+                let (fd, _) = accept(listener, 0);
+                assert!(fd >= 0, "accept: {fd}");
+                assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
+                fd
+            });
+            let (watched_port, other_port) = pump(&ports_rx);
+            let by_port = |port| *fds.iter().find(|&&fd| name(fd, true).1 == port).unwrap();
+            let (watched, other) = (by_port(watched_port), by_port(other_port));
+            let mut joining = None;
+            loop {
+                match pump(&step_rx) {
+                    Step::Send(message) => {
+                        assert_eq!(write(watched, message), message.len() as isize);
+                        stepped_tx.send(()).unwrap();
+                        if message == b"again" {
+                            break;
+                        }
+                    }
+                    Step::OtherFin => {
+                        assert_eq!(ntcp_mux_shutdown(other, libc::SHUT_WR), 0);
+                        stepped_tx.send(()).unwrap();
+                    }
+                    Step::Ack(len) => {
+                        assert_eq!(read_exact(watched, len), b"ping");
+                        stepped_tx.send(()).unwrap();
+                    }
+                    Step::Join => {
+                        // Owner 0 answers the SYN only while it drives.
+                        let fd = tcp_socket(libc::SOCK_NONBLOCK);
+                        assert_eq!(connect(fd, A, 7051), -libc::EINPROGRESS);
+                        joining = Some(fd);
+                        stepped_tx.send(()).unwrap();
+                    }
+                }
+            }
+            pump(&done_rx);
+            for fd in fds.into_iter().chain(joining).chain([listener]) {
                 assert_eq!(ntcp_mux_close(fd), 0);
             }
         },
