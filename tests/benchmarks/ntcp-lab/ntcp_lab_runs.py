@@ -1,0 +1,87 @@
+"""ntcp-lab's dpdk_echo matrix: every run's name, what it requests and its argv.
+
+In order: --members 2 and 4 under --steering none, rss, rules and auto; --members 4
+--steering rules --isolate with a --neighbor entry for the peer; the per-address
+mode (no --members) with one --ip per member, the server address first. Every run
+takes the server VF with mlx5's dv_flow_en=1, EAL --in-memory, the case's prefix,
+the echo peer as --server, and one --cpu per member from the server CPUs after the
+first one, which EAL's main lcore takes (dpdk_echo pins it to the first CPU of its
+affinity).
+"""
+import ipaddress
+import itertools
+
+DEVICE_ARGS = "dv_flow_en=1"
+MEMBERS = (2, 4)
+STEERINGS = ("none", "rss", "rules", "auto")
+ISOLATE_MEMBERS = 4
+# Networks of the per-address mode, one address each.
+ADDRESSES = 4
+# METRIC steering of each explicit mode (dpdk_echo's USAGE); auto reports its choice.
+STEERING_CODES = {"none": 1, "rss": 2, "rules": 3}
+STEERING_NAMES = {code: name for name, code in STEERING_CODES.items()}
+
+
+class RunError(ValueError):
+    pass
+
+
+def require(value, message):
+    if not value:
+        raise RunError(message)
+
+
+def further_addresses(server, client, prefix, count):
+    """`count` addresses of the server's subnet that are neither address in use, lowest first."""
+    network = ipaddress.ip_interface(f"{server}/{prefix}").network
+    taken = {ipaddress.ip_address(server), ipaddress.ip_address(client)}
+    found = [str(a) for a in itertools.islice((a for a in network.hosts() if a not in taken), count)]
+    require(len(found) == count, f"{network} has no {count} free addresses beside {server} and {client}")
+    return found
+
+
+def member_cpus(server_cpus, count):
+    """One CPU per member, after the first server CPU (EAL's main lcore)."""
+    require(len(server_cpus) > count, f"{count} members need {count + 1} server CPUs, not {list(server_cpus)}")
+    return list(server_cpus[1:1 + count])
+
+
+def specs():
+    """(name, members, steering, isolate) of every run, in order; members None: the per-address mode."""
+    runs = [(f"members{n}-{s}", n, s, False) for n in MEMBERS for s in STEERINGS]
+    runs.append((f"members{ISOLATE_MEMBERS}-rules-isolate", ISOLATE_MEMBERS, "rules", True))
+    runs.append((f"per-address{ADDRESSES}", None, None, False))
+    return runs
+
+
+def argv(program, device, ips, prefix, server, cpus, duration, connections, members=None, steering=None,
+         isolate=False, neighbor=None):
+    words = [program, "--dev", device, "--eal", "--in-memory"]
+    for ip in ips:
+        words += ["--ip", ip]
+    words += ["--prefix", str(prefix), "--server", server, "--duration", str(duration),
+              "--connections", str(connections)]
+    for cpu in cpus:
+        words += ["--cpu", str(cpu)]
+    if isolate:
+        words += ["--isolate", "--neighbor", neighbor]
+    if members is not None:
+        words += ["--members", str(members), "--steering", steering]
+    return words
+
+
+def matrix(program, pci, server_address, client_address, prefix, port, client_mac, server_cpus, duration,
+           connections):
+    """Every run: {name, members, steering, isolate, ips, cpus, argv}."""
+    device = f"{pci},{DEVICE_ARGS}"
+    peer = f"{client_address}:{port}"
+    runs = []
+    for name, members, steering, isolate in specs():
+        ips = [server_address] if members else \
+            [server_address, *further_addresses(server_address, client_address, prefix, ADDRESSES - 1)]
+        cpus = member_cpus(server_cpus, members or len(ips))
+        neighbor = f"{client_address}={client_mac}" if isolate else None
+        runs.append(dict(name=name, members=members, steering=steering, isolate=isolate, ips=ips, cpus=cpus,
+                         argv=argv(program, device, ips, prefix, peer, cpus, duration, connections, members,
+                                   steering, isolate, neighbor)))
+    return runs
