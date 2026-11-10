@@ -7,6 +7,7 @@ namespace, else None), whether the server VF keeps its kernel address and the
 native settings it applies for the plugin's workload requirements.
 """
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
 import re
 
@@ -200,6 +201,13 @@ gateway={CLIENT_ADDRESS}
                        f'["stackbench", "-l", "0", "-n", "4", "-a", "{SERVER_PCI}", '
                        f'"--proc-type=primary", "--huge-dir=/dev/hugepages", "--file-prefix={out.name}"]\n')
         native.env.update(LIBOS="catnip", CONFIG_PATH=config, MTU="1500", MSS="1460")
+    elif stack == "ntcp":
+        # One owner per address (stacks.OWNERS): the guest has one server address.
+        require(workers == 1, f"ntcp serves one owner per address, the guest has one server address: not {workers}")
+        config = write("ntcp.json", json.dumps(dict(
+            io="dpdk", pci=SERVER_PCI, addresses=[SERVER_ADDRESS], prefix_len=PREFIX, gateway=CLIENT_ADDRESS,
+            mtu=1500, cpus=roles(stack, workers)["target"], max_connections=1024)) + "\n")
+        native.env["NTCP_MUX_CONFIG"] = config
     elif stack == "gvisor":
         native.env.update(GOMAXPROCS=str(workers), GVISOR_INTERFACE=server_interface,
                           GVISOR_ADDRESS=f"{SERVER_ADDRESS}/{PREFIX}", GVISOR_GATEWAY=CLIENT_ADDRESS)

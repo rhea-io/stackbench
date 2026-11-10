@@ -12,6 +12,7 @@ import selftest.support  # noqa: F401  (paths)
 from harness import plan as planning, plugins
 from harness.plugin import RESERVED_CASE
 
+# Every stack but ntcp (not ported yet, phase 2).
 ELEVEN = ["linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack", "demikernel"]
 SOURCE = dict(version="3.6.2", release=dict(sha256="ab" * 32))
 SYMBOLS = ("kb_answer", "kb_backend", "knot_pkt_parse", "process_query_layer", "mux_socket", "stack_workers_start")
@@ -68,6 +69,8 @@ class PlanTest(unittest.TestCase):
         for name in ("no-such-stack", "stock"):
             with self.subTest(name=name), self.assertRaisesRegex(Exception, name):
                 planning.select(self.knot, False, [name])
+        with self.assertRaisesRegex(Exception, "does not support stack 'ntcp'"):
+            planning.select(self.knot, False, ["ntcp"])
 
     def test_budgets_and_guest_configuration_carry_todays_workload(self):
         cases = {c.name: c for c in planning.make_cases(self.knot, self.knot.variants, [1, 2])}

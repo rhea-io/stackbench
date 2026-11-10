@@ -55,8 +55,9 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(refused, ["demikernel-2", "fstack-2"])
         self.assertEqual(self.plugin.ports, (8001, 8002, 8080, 8081))
 
-    def test_iip_stock_and_unknown_stacks_are_refused_by_name(self):
-        for name, message in (("iip", "does not support stack 'iip'"), ("stock", "unknown stack or variant 'stock'"),
+    def test_iip_ntcp_stock_and_unknown_stacks_are_refused_by_name(self):
+        for name, message in (("iip", "does not support stack 'iip'"), ("ntcp", "does not support stack 'ntcp'"),
+                              ("stock", "unknown stack or variant 'stock'"),
                               ("lyco", "unknown stack or variant 'lyco'")):
             with self.subTest(name=name):
                 with self.assertRaisesRegex(Failure, message):

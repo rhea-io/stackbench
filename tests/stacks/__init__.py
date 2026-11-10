@@ -12,11 +12,15 @@ Standard library only: imported by the host harness and, inside the agent
 derivation, by the guest's case phase.
 """
 
-STACKS = ("linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack", "demikernel")
+STACKS = ("linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack", "demikernel",
+          "ntcp")
 
 # Owner counts a stack serves with. fstack and demikernel have exactly one
-# native EAL owner: they serve with one and must refuse two.
-OWNERS = {stack: (1,) if stack in ("fstack", "demikernel") else (1, 2) for stack in STACKS}
+# native EAL owner: they serve with one and must refuse two. ntcp gives each
+# owner a Network of its own with one IPv4 address of its own (until ntcp
+# shares one address across owners), and the harness has one server address:
+# it serves with one owner and must refuse two.
+OWNERS = {stack: (1,) if stack in ("fstack", "demikernel", "ntcp") else (1, 2) for stack in STACKS}
 # Owner counts a matrix may request (--workers).
 REQUESTABLE = (1, 2)
 

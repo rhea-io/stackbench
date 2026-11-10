@@ -25,6 +25,8 @@ DEFAULT_NIX = ROOT / "benchmarks/haproxy/default.nix"
 # Never offered as HAProxy proxy backends (benchmarks/haproxy/default.nix
 # unsupportedBackends; its backendChecks reject them at evaluation).
 UNSUPPORTED = ("iip",)
+# Not ported yet (phase 2): benchmarks/haproxy/default.nix implements no ntcp backend.
+NOT_PORTED = ("ntcp",)
 # In the guest root (default.nix): the release facts of the pinned source and
 # each variant's known deviations, as evaluated.
 RELEASE = "share/stackbench-plugin/release.json"
@@ -383,7 +385,7 @@ class HaproxyPlugin(HostPlugin):
     attribute = ("tests", "benchmarks", "haproxy")
     guest_roots = ("guest",)
     variants = tuple(Variant(stack, stack, ("benchmarks", "haproxy", stack)) for stack in stacks.STACKS
-                     if stack not in UNSUPPORTED)
+                     if stack not in UNSUPPORTED + NOT_PORTED)
     ports = tuple(FRONTENDS.values())
     # The half-close cases need every stack's own half-close timers to fire well
     # inside their deadlines (haproxy_peer.SLOW_CASES, READER_CASES).

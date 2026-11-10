@@ -15,6 +15,7 @@ import unittest
 from selftest.support import FakeGuest, case_spec, guest_root
 
 import case
+from harness import plugins
 import plugin
 import stacks
 
@@ -76,7 +77,8 @@ class RefusalTest(unittest.TestCase):
             "served": "print('Knot DNS 3.6.2 backend=STACK workers=2 ready', flush=True); "
                       f"print({DIAGNOSTIC!r}, file=sys.stderr); sys.exit(1)",
         }
-        for stack in [s for s in stacks.STACKS if stacks.case_kind(s, 2) == "refuse"]:
+        # the stacks of Knot's refusal cases
+        for stack in [v.stack for v in plugins.load("knot").variants if stacks.case_kind(v.stack, 2) == "refuse"]:
             for name, code in exits.items():
                 with self.subTest(stack=stack, exit=name):
                     record, launched = self.refuse(stack, code.replace("STACK", stack))

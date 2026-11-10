@@ -17,6 +17,8 @@ from harness.process import Failure
 import stacks
 
 HERE = Path(__file__).resolve().parent
+# Every stack but ntcp (not ported yet, phase 2).
+ELEVEN = ["linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack", "demikernel"]
 tfs_guest = SimpleNamespace(**type(case.load_plugin(HERE / "guest.py")).server.__globals__)
 
 PLUGIN = plugins.load("tensorflow-serving")
@@ -28,10 +30,10 @@ class PlanTest(unittest.TestCase):
         cases = planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2], flamegraphs=True)
         names = [c.name for c in cases]
         self.assertEqual(names[:3], ["stock", "linux-1", "linux-2"])
-        self.assertEqual(names, ["stock"] + [f"{s}-{n}" for s in stacks.STACKS for n in (1, 2)])
+        self.assertEqual(names, ["stock"] + [f"{s}-{n}" for s in ELEVEN for n in (1, 2)])
         self.assertEqual([c.name for c in cases if c.kind == "refuse"], ["fstack-2", "demikernel-2"])
         flames = [c.name for c in cases if c.flamegraphs]
-        self.assertEqual(flames, ["stock"] + [f"{s}-1" for s in stacks.STACKS])
+        self.assertEqual(flames, ["stock"] + [f"{s}-1" for s in ELEVEN])
         stock = cases[0]
         self.assertEqual((stock.owners, stock.stack, stock.native_owners, stock.variant.attribute),
                          (None, "linux", 1, ("benchmarks", "tensorflow-serving", "stock")))
@@ -42,6 +44,8 @@ class PlanTest(unittest.TestCase):
         for selection in (["nope"], ["stock,nope"]):
             with self.assertRaisesRegex(Failure, "nope"):
                 planning.select(PLUGIN, False, selection)
+        with self.assertRaisesRegex(Failure, "does not support stack 'ntcp'"):
+            planning.select(PLUGIN, False, ["ntcp"])
 
     def test_variants_carry_the_owner_core_s_runtime(self):
         stock, *backends = PLUGIN.variants

@@ -1,4 +1,4 @@
-"""Manticore's host side: its variants and the 23-case plan from tests/stacks, its budgets and
+"""Manticore's host side: its variants and the 25-case plan from tests/stacks, its budgets and
 guest configuration, the guest root's modules (every helper guest.py imports is installed next
 to it) and the build-identity checks over fake builds."""
 import ast
@@ -27,9 +27,10 @@ class PlanTest(unittest.TestCase):
         cases = planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2], flamegraphs=True)
         names = [c.name for c in cases]
         self.assertEqual(names, ["stock"] + [f"{s}-{n}" for s in stacks.STACKS for n in (1, 2)])
-        self.assertEqual(len(names), 23)
-        self.assertEqual([c.name for c in cases if c.kind == "refuse"], ["fstack-2", "demikernel-2"])
-        self.assertEqual({c.kind for c in cases if c.name not in ("fstack-2", "demikernel-2")}, {"serve"})
+        self.assertEqual(len(names), 25)
+        refused = ["fstack-2", "demikernel-2", "ntcp-2"]
+        self.assertEqual([c.name for c in cases if c.kind == "refuse"], refused)
+        self.assertEqual({c.kind for c in cases if c.name not in refused}, {"serve"})
         self.assertFalse(any(c.flamegraphs for c in cases))
         stock = cases[0]
         self.assertEqual((stock.owners, stock.stack, stock.native_owners, stock.variant.attribute, stock.kind),
@@ -45,6 +46,21 @@ class PlanTest(unittest.TestCase):
         for selection in (["nope"], ["stock,nope"]):
             with self.assertRaisesRegex(Failure, "nope"):
                 planning.select(PLUGIN, False, selection)
+
+    def test_ntcp_serves_one_owner_and_refuses_two(self):
+        cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["ntcp"]), [1, 2])
+        self.assertEqual([(c.name, c.stack, c.owners, c.kind, c.native_owners) for c in cases],
+                         [("ntcp-1", "ntcp", 1, "serve", 1), ("ntcp-2", "ntcp", 2, "refuse", 1)])
+        self.assertEqual({c.variant.attribute for c in cases}, {("benchmarks", "manticore", "ntcp")})
+        requests, per_case = planning.root_requests(PLUGIN, cases, "6_12")
+        self.assertEqual(requests["variant.ntcp"], (("benchmarks", "manticore", "ntcp"),
+                                                    (("backendLibs", ("backendLibs",)),
+                                                     ("custom_dpdk", ("custom_dpdk",)))))
+        # no daemon and no framework derivation: the guest system and agent, the plugin's roots, the variant
+        for case in cases:
+            self.assertEqual(per_case[case.name], ["guest.system", "guest.agent", "plugin.guest", "plugin.workload",
+                                                   "variant.ntcp"])
+        self.assertEqual(PLUGIN.budget(cases[1]).seconds("refuse"), 10 + 120 + 60)
 
     def test_roots_include_the_variant_and_the_workload(self):
         cases = planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2])
@@ -153,6 +169,8 @@ class BuildIdentityTest(unittest.TestCase):
         self.assertEqual(identity["backendLibs"], str(self.tmp / "gvisor-backendLibs"))
         self.check("seastar-1", self.variant("seastar", MUX + ["_ZN7seastar7reactor3runEv"], backend="seastar"))
         self.check("fstack-2", self.variant("fstack", MUX + ["ff_socket"], backend="fstack"))
+        # the shim's C ABI, linked statically
+        self.check("ntcp-1", self.variant("ntcp", MUX + ["ntcp_mux_epoll_wait"], backend="ntcp"))
         # the plugin checks each build once for both owner counts
         built = self.variant("caladan", MUX + ["tcp_readv2"], backend="caladan")
         PLUGIN.check_build(self.cases["caladan-1"], built, None)
@@ -170,6 +188,8 @@ class BuildIdentityTest(unittest.TestCase):
             self.check("linux-1", self.variant("linux", ["main", "mux_epoll_wait"], backend="linux", libs=False))
         with self.assertRaisesRegex(Exception, "no ix_ symbol"):
             self.check("ix-1", self.variant("ix", MUX + ["ff_socket"], backend="ix"))
+        with self.assertRaisesRegex(Exception, "no ntcp_mux_ symbol"):
+            self.check("ntcp-1", self.variant("ntcp", MUX + ["demi_socket"], backend="ntcp"))
         with self.assertRaisesRegex(Exception, "evaluated backend is 'linux'"):
             self.check("tas-1", self.variant("tas", MUX + ["tas_socket"], backend="linux"))
         built = self.variant("vpp", MUX, imported=["vppcom_app_create"], backend="vpp")

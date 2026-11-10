@@ -1,4 +1,5 @@
 """tests/stacks/: owner rules, CPU roles, roots, kernel parameters, native configuration and daemon readiness."""
+import json
 from pathlib import Path
 import shutil
 import tempfile
@@ -8,16 +9,17 @@ import selftest.support  # noqa: F401  (paths)
 import stacks
 from stacks import native
 
-ELEVEN = ("linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack", "demikernel")
+TWELVE = ("linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack", "demikernel",
+          "ntcp")
 
 
 class OwnerRuleTest(unittest.TestCase):
-    def test_eleven_stacks(self):
-        self.assertEqual(stacks.STACKS, ELEVEN)
+    def test_twelve_stacks(self):
+        self.assertEqual(stacks.STACKS, TWELVE)
 
     def test_supported_owner_counts(self):
-        for stack in ELEVEN:
-            expected = (1,) if stack in ("fstack", "demikernel") else (1, 2)
+        for stack in TWELVE:
+            expected = (1,) if stack in ("fstack", "demikernel", "ntcp") else (1, 2)
             self.assertEqual(stacks.supported_owners(stack), expected, stack)
 
     def test_case_kind_and_native_owners(self):
@@ -27,6 +29,18 @@ class OwnerRuleTest(unittest.TestCase):
         # A refusal case configures the stack natively for what it supports; the server must refuse.
         self.assertEqual(stacks.native_owners("fstack", 2), 1)
         self.assertEqual(stacks.native_owners("mtcp", 2), 2)
+
+    def test_ntcp_serves_one_owner_and_refuses_two(self):
+        # one IPv4 address per ntcp owner, and the guest has one server address
+        self.assertEqual(stacks.supported_owners("ntcp"), (1,))
+        self.assertEqual([stacks.case_kind("ntcp", n) for n in (1, 2)], ["serve", "refuse"])
+        self.assertEqual([stacks.native_owners("ntcp", n) for n in (1, 2)], [1, 1])
+        # a DPDK stack without a daemon or a kernel socket: its one owner on CPU 0
+        self.assertIn("ntcp", stacks.DPDK)
+        self.assertNotIn("ntcp", stacks.KERNEL_SOCKETS)
+        self.assertEqual(stacks.roles("ntcp", 1), dict(target=[0], helper=[], peer=list(range(9, 16)), observer=[16],
+                                                       server=list(range(9))))
+        self.assertEqual(stacks.daemon_cpus("ntcp", 1), [])
 
     def test_unknown_stack_and_owner_count(self):
         with self.assertRaisesRegex(stacks.StackError, "unknown stack 'lwip'"):
@@ -60,7 +74,7 @@ class RolesTest(unittest.TestCase):
         self.assertEqual(stacks.OBSERVER, 16)
 
     def test_roles_fit_the_guest(self):
-        for stack in ELEVEN:
+        for stack in TWELVE:
             for owners in stacks.supported_owners(stack):
                 role = stacks.roles(stack, owners)
                 cpus = [c for key in ("target", "peer", "observer") for c in role[key]]
@@ -81,6 +95,8 @@ class RootsAndKernelTest(unittest.TestCase):
         self.assertEqual(stacks.guest_roots("tas"), ("backendLibs", "custom_dpdk"))
         self.assertEqual(stacks.framework_roots("caladan"), ("caladanModules",))
         self.assertEqual(stacks.framework_roots("vpp"), ())
+        self.assertEqual(stacks.guest_roots("ntcp"), ("backendLibs", "custom_dpdk"))
+        self.assertEqual(stacks.framework_roots("ntcp"), ())
 
     def test_hugepages_by_kernel_parameters(self):
         self.assertEqual(stacks.kernel_params("linux"), ())
@@ -89,6 +105,7 @@ class RootsAndKernelTest(unittest.TestCase):
         self.assertEqual(stacks.kernel_params("tas"), ("hugepagesz=2M", "hugepages=4096", "hugepagesz=1G", "hugepages=8"))
         for stack in ("ix", "mtcp"):
             self.assertEqual(stacks.kernel_params(stack)[2:], ("hugepagesz=1G", "hugepages=2"))
+        self.assertEqual(stacks.kernel_params("ntcp"), ("hugepagesz=2M", "hugepages=4096"))
 
 
 class ConfigureTest(unittest.TestCase):
@@ -107,7 +124,7 @@ class ConfigureTest(unittest.TestCase):
         return native.configure(stack, owners, out, self.paths, "enp0s3", 5353, requirements)
 
     def test_every_stack(self):
-        for stack in ELEVEN:
+        for stack in TWELVE:
             with self.subTest(stack=stack):
                 result = self.configure(stack)
                 self.assertEqual(result.kernel_address, stack == "linux")
@@ -135,6 +152,23 @@ class ConfigureTest(unittest.TestCase):
         self.assertIn('"-a", "0000:00:03.0"', Path(demikernel.env["CONFIG_PATH"]).read_text())
         iip = self.configure("iip", 2)
         self.assertEqual(iip.args[:2], ["-l", "0,1"])
+
+    def test_ntcp_configuration(self):
+        # stacks/ntcp/include/ntcp_mux.h: socket-mux reads the file NTCP_MUX_CONFIG names
+        for owners in (1, 2):
+            with self.subTest(owners=owners):
+                ntcp = self.configure("ntcp", owners)
+                self.assertEqual((ntcp.owners, ntcp.args, ntcp.daemon, ntcp.namespace), (1, [], None, None))
+                self.assertEqual(list(ntcp.env), ["NTCP_MUX_CONFIG"])
+                self.assertEqual(ntcp.files, [ntcp.env["NTCP_MUX_CONFIG"]])
+                self.assertEqual(Path(ntcp.env["NTCP_MUX_CONFIG"]).name, "ntcp.json")
+                config = json.loads(Path(ntcp.env["NTCP_MUX_CONFIG"]).read_text())
+                self.assertEqual(config, {"io": "dpdk", "pci": "0000:00:03.0", "addresses": ["198.18.0.1"],
+                                          "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [0],
+                                          "max_connections": 1024})
+                # one address per owner, each owner on its target CPU
+                self.assertEqual(len(config["addresses"]), ntcp.owners)
+                self.assertEqual(config["cpus"], stacks.roles("ntcp", ntcp.owners)["target"])
 
     def test_refusal_case_keeps_the_supported_native_owners(self):
         fstack = self.configure("fstack", 2)
@@ -169,7 +203,7 @@ class ConfigureTest(unittest.TestCase):
         self.assertIsNone(plain.daemon.vpp_tcp_timers)
         self.assertEqual(plain.to_json()["settings"], {})
         self.assertEqual(native.half_close_timers("vpp", ()), {})
-        for stack in ELEVEN:
+        for stack in TWELVE:
             if stack == "vpp":
                 continue
             with self.subTest(stack=stack):

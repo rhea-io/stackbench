@@ -66,6 +66,18 @@ class AnalysisTest(unittest.TestCase):
         self.assertEqual(analysis["threads"], {"srv": 180, "iokerneld": 25})
         self.assertEqual(analysis["patterns"]["caladan runtime"], caladan[0].pattern)
 
+    def test_ntcp_frames_are_the_shim_s_and_ntcp_s(self):
+        ntcp = list(stack_frames.native("ntcp"))
+        folded = profiling.parse_folded(
+            "searchd;main;ntcp_mux_epoll_wait 20\n"                            # the shim's C ABI
+            "searchd;main;ntcp_mux::owner::Owner::poll 5\n"                    # its crate
+            "searchd;main;<ntcp_native::Network>::drive 30\n"                  # ntcp's own crates
+            "searchd;main;ntcp::tcp::Endpoint::on_segment 7\n"
+            "searchd;main;ntcp_io_dpdk::Port::rx_burst 4\n"
+            "searchd;main;mlx5_rx_burst_vec 50\n"                              # DPDK's PMD alone
+            "searchd;main;entry_SYSCALL_64;ntcp_mux_sync 9\n")                # under a kernel entry
+        self.assertEqual(profiling.count(folded, ntcp), {"ntcp": 66})
+
     def test_every_stack_has_its_frames(self):
         for stack in stacks.STACKS:
             self.assertTrue(stack_frames.native(stack), stack)

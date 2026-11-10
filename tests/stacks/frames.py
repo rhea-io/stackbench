@@ -79,6 +79,9 @@ NATIVE = {
     "fstack": (Frame("fstack", r"\bff_[a-z_]+"),),
     # Demikernel's API and its Rust crate (Catnip, its inetstack).
     "demikernel": (Frame("demikernel", r"\bdemi_[a-z_]+|demikernel|catnip"),),
+    # The shim's C ABI and its Rust crate, then ntcp's own crates (its TCP, its
+    # Network and its packet I/O over DPDK): DPDK's mlx5 PMD alone is not ntcp's own.
+    "ntcp": (Frame("ntcp", r"\bntcp_mux_[a-z_]+|\bntcp(?:_mux|_native|_io|_io_dpdk)?::"),),
 }
 assert set(NATIVE) == set(STACKS)
 

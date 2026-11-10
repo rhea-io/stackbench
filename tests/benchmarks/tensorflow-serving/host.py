@@ -64,6 +64,8 @@ REFUSAL_SECONDS = 120        # a refused server exits by itself
 STOP_SECONDS = 30            # the server's exit after SIGTERM (then SIGKILL)
 KILL_SECONDS = 10
 QUERY_SECONDS = 15           # the client VF's counters
+# Not ported yet (phase 2): benchmarks/tensorflow-serving/backends.nix has no ntcp backend.
+NOT_PORTED = ("ntcp",)
 
 # Symbols of the engine, its main hook and socket-mux in every socket-mux variant,
 # and per backend one prefix of its native API, defined or imported from the
@@ -151,7 +153,7 @@ class TensorflowServingPlugin(HostPlugin):
     guest_roots = ("guest", "model", "client")
     variants = (Variant(STOCK, "linux", ("benchmarks", "tensorflow-serving", STOCK), per_owner=False),
                 *(Variant(stack, stack, ("benchmarks", "tensorflow-serving", stack), passthru=OWNER_CORE)
-                  for stack in stacks.STACKS))
+                  for stack in stacks.STACKS if stack not in NOT_PORTED))
     ports = (PORT,)
 
     def __init__(self):

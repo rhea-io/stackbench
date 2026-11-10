@@ -16,6 +16,8 @@ import stacks
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "benchmarks/knot/source.json"
 PORT = 5353
+# Not ported yet (phase 2): benchmarks/knot/default.nix builds no ntcp backend.
+NOT_PORTED = ("ntcp",)
 IDLE_MS = 700
 MAX_CLIENTS = 16
 # Seastar's churn: more connections than its old per-owner handle cap.
@@ -87,7 +89,8 @@ class KnotPlugin(HostPlugin):
     name = "knot"
     attribute = ("tests", "benchmarks", "knot")
     guest_roots = ("guest",)
-    variants = tuple(Variant(stack, stack, ("benchmarks", "knot", stack)) for stack in stacks.STACKS)
+    variants = tuple(Variant(stack, stack, ("benchmarks", "knot", stack)) for stack in stacks.STACKS
+                     if stack not in NOT_PORTED)
     ports = (PORT,)
 
     def __init__(self):

@@ -55,7 +55,7 @@ ADAPTER = {"linux": ("mux_epoll_wait",), "gvisor": ("gvisor_",), "ix": ("ix_",),
            "tas": ("tas_",), "caladan": ("tcp_readv2", "tcp_dial_nonblocking", "tcp_qclose"),
            "seastar": ("_ZN7seastar",), "vpp": ("vppcom_",), "iip": ("iip_",),
            "fstack": ("ff_",),
-           "demikernel": ("demi_",)}
+           "demikernel": ("demi_",), "ntcp": ("ntcp_mux_",)}
 
 
 def client_seconds():

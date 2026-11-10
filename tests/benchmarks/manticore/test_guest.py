@@ -482,6 +482,16 @@ class WholeCaseTest(unittest.TestCase):
         record, _ = self.run_case("demikernel-2")
         self.assertFalse(record["passed"])
 
+    def test_an_ntcp_refusal_on_the_one_owner_configuration(self):
+        record, _ = self.run_case("ntcp-2", dict(FAKE_ONE_OWNER="1"))
+        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertEqual((record["refused"], record["served"]), (True, False))
+        self.assertIn("net_workers must be 1, not 2", record["diagnostic"])
+        native = record["native"]
+        self.assertEqual((native["owners"], native["daemon"], native["kernel_address"]), (1, None, False))
+        config = json.loads(Path(native["env"]["NTCP_MUX_CONFIG"]).read_text())
+        self.assertEqual((config["io"], config["addresses"], config["cpus"]), ("dpdk", ["198.18.0.1"], [0]))
+
 
 if __name__ == "__main__":
     unittest.main()
