@@ -27,7 +27,7 @@ OPTIONS = ("--dev", "--eal", "--ip", "--prefix", "--neighbor", "--server", "--co
            "--isolate", "--cpu", "--members", "--steering", "auto|rules|rss|none")
 
 DURATION = 10               # dpdk_echo --duration of every run
-CONNECTIONS = 16            # dpdk_echo --connections of every run
+CONNECTIONS = 16            # the connections every run opens in total (ntcp_lab_runs.matrix)
 RUNS = 10                   # ntcp_lab_runs.specs()
 RUN_SECONDS = 90            # one run: EAL's start-up, the duration, drain and linger
 KILL_SECONDS = 10           # a run killed after RUN_SECONDS

@@ -7,6 +7,10 @@ takes the server VF with mlx5's dv_flow_en=1, EAL --in-memory, the case's prefix
 the echo peer as --server, and one --cpu per member from the server CPUs after the
 first one, which EAL's main lcore takes (dpdk_echo pins it to the first CPU of its
 affinity).
+
+Every run opens the same total of connections, matrix()'s `connections`: --members
+splits --connections among the members, while the per-address mode opens
+--connections from every --ip, so its run gets --connections connections / ADDRESSES.
 """
 import ipaddress
 import itertools
@@ -46,6 +50,12 @@ def member_cpus(server_cpus, count):
     return list(server_cpus[1:1 + count])
 
 
+def address_connections(connections, count):
+    """Each address's --connections in the per-address mode: `connections` in total over `count`."""
+    require(connections % count == 0, f"{connections} connections do not split evenly over {count} addresses")
+    return connections // count
+
+
 def specs():
     """(name, members, steering, isolate) of every run, in order; members None: the per-address mode."""
     runs = [(f"members{n}-{s}", n, s, False) for n in MEMBERS for s in STEERINGS]
@@ -80,8 +90,9 @@ def matrix(program, pci, server_address, client_address, prefix, port, client_ma
         ips = [server_address] if members else \
             [server_address, *further_addresses(server_address, client_address, prefix, ADDRESSES - 1)]
         cpus = member_cpus(server_cpus, members or len(ips))
+        each = connections if members else address_connections(connections, len(ips))
         neighbor = f"{client_address}={client_mac}" if isolate else None
         runs.append(dict(name=name, members=members, steering=steering, isolate=isolate, ips=ips, cpus=cpus,
-                         argv=argv(program, device, ips, prefix, peer, cpus, duration, connections, members,
+                         argv=argv(program, device, ips, prefix, peer, cpus, duration, each, members,
                                    steering, isolate, neighbor)))
     return runs

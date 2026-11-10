@@ -151,9 +151,10 @@ class RunsTest(unittest.TestCase):
         run = matrix(cpus=[0, 3, 5, 6, 7, 8])[9]
         self.assertEqual((run["members"], run["steering"], run["ips"], run["cpus"]),
                          (None, None, ["198.18.0.1", "198.18.0.3", "198.18.0.4", "198.18.0.5"], [3, 5, 6, 7]))
+        # every --ip opens --connections: 4 addresses x 4, the 16 of every other run
         self.assertEqual(run["argv"],
                          [PROGRAM, "--dev", DEVICE, "--eal", "--in-memory", "--ip", "198.18.0.1", "--ip", "198.18.0.3",
-                          "--ip", "198.18.0.4", "--ip", "198.18.0.5", *self.COMMON,
+                          "--ip", "198.18.0.4", "--ip", "198.18.0.5", *self.COMMON[:-1], "4",
                           "--cpu", "3", "--cpu", "5", "--cpu", "6", "--cpu", "7"])
         self.assertNotIn("--members", run["argv"])
         self.assertNotIn("--steering", run["argv"])
@@ -162,6 +163,9 @@ class RunsTest(unittest.TestCase):
         self.assertEqual(runs.further_addresses("10.0.0.2", "10.0.0.1", 24, 3), ["10.0.0.3", "10.0.0.4", "10.0.0.5"])
         with self.assertRaisesRegex(runs.RunError, "no 3 free addresses"):
             runs.further_addresses("10.0.0.1", "10.0.0.2", 30, 3)
+        self.assertEqual(runs.address_connections(16, 4), 4)
+        with self.assertRaisesRegex(runs.RunError, "18 connections do not split evenly over 4 addresses"):
+            runs.address_connections(18, 4)
         self.assertEqual(runs.member_cpus([0, 1, 2], 2), [1, 2])
         with self.assertRaisesRegex(runs.RunError, "4 members need 5 server CPUs"):
             runs.member_cpus([0, 1, 2, 3], 4)
@@ -361,10 +365,14 @@ class EchoTest(unittest.TestCase):
 
     def test_the_per_address_run_s_connections_at_once(self):
         """The per-address run's Networks each open --connections, all open at once, each Network from
-        its own address: 4 x 16 closed-loop connections from four source addresses."""
-        connections = HOST.guest_config(CASES["ntcp-1"], {})["connections"]
-        sources = [f"127.0.0.{2 + i}" for i in range(runs.ADDRESSES)]
+        its own address: 4 x 4 closed-loop connections from four source addresses, the 16 every run opens."""
+        config = HOST.guest_config(CASES["ntcp-1"], {})
+        words = runs.matrix(PROGRAM, "0000:00:03.0", "198.18.0.1", "198.18.0.2", 24, 7070, CLIENT_MAC, list(range(9)),
+                            config["duration"], config["connections"])[-1]["argv"]
+        connections = int(words[words.index("--connections") + 1])
+        sources = [f"127.0.0.{2 + i}" for i in range(words.count("--ip"))]
         total, requests = len(sources) * connections, 20
+        self.assertEqual((len(sources), total), (runs.ADDRESSES, config["connections"]))
         port = free_port()
         peer = subprocess.Popen([sys.executable, "-B", str(HERE / "ntcp_lab_echo.py"), "--address", "127.0.0.1",
                                  "--port", str(port)], stdout=subprocess.PIPE, text=True)
