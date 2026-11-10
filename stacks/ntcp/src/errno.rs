@@ -10,7 +10,9 @@ pub fn closed(reason: Option<CloseReason>) -> i32 {
     match reason {
         // Both FINs exchanged, or the local write side already shut: no
         // more data can be sent.
-        Some(CloseReason::Normal) | None => libc::EPIPE,
+        Some(CloseReason::Normal) => libc::EPIPE,
+        // No reason: the Network stopped.
+        None => libc::EIO,
         Some(CloseReason::Reset) => libc::ECONNRESET,
         Some(CloseReason::Aborted) => libc::ECONNABORTED,
         Some(CloseReason::TimedOut) => libc::ETIMEDOUT,

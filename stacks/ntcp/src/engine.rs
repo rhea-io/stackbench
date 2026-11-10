@@ -4,7 +4,7 @@
 use ntcp_io::{PacketIo, PacketLayer, TxOutcome};
 use ntcp_native::{
     ConnId, ConnectionInfo, DrainReport, DriveReport, Event, Instant, ListenerId, Network,
-    ReadOutcome, Result, WorkBudget, WriteOptions,
+    ReadOutcome, Readiness, Result, WorkBudget, WriteOptions,
 };
 use std::io;
 use std::net::SocketAddr;
@@ -29,6 +29,8 @@ pub trait Engine {
     fn close(&mut self, id: ConnId) -> Result<()>;
     fn set_nodelay(&mut self, id: ConnId, enabled: bool) -> Result<()>;
     fn connection_info(&self, id: ConnId) -> Result<ConnectionInfo>;
+    fn readiness(&mut self, id: ConnId) -> Result<Readiness>;
+    fn acceptable(&self, listener: ListenerId) -> Result<bool>;
     fn drive(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport>;
     fn drain_events(&mut self, out: &mut [Event]) -> DrainReport;
     fn is_stopped(&self) -> bool;
@@ -65,6 +67,12 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn connection_info(&self, id: ConnId) -> Result<ConnectionInfo> {
         Network::connection_info(self, id)
+    }
+    fn readiness(&mut self, id: ConnId) -> Result<Readiness> {
+        Network::readiness(self, id)
+    }
+    fn acceptable(&self, listener: ListenerId) -> Result<bool> {
+        Network::acceptable(self, listener)
     }
     fn drive(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport> {
         Network::drive(self, now, budget)

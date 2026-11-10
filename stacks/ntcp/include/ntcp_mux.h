@@ -58,8 +58,13 @@
  * EPOLLHUP are always reported. Masks follow Linux's TCP: EPOLLIN for data,
  * a pending connection, the peer's FIN or an ended connection; EPOLLRDHUP
  * after the peer's FIN; EPOLLOUT while ntcp accepts writes (and on an
- * unconnected, failed or write-shut socket); EPOLLHUP on an unconnected,
- * failed or ended socket; EPOLLERR while SO_ERROR is set.
+ * unconnected, failed, write-shut or ended socket); EPOLLHUP on an
+ * unconnected, failed or ended socket; EPOLLERR while SO_ERROR is set. Each
+ * wait asks ntcp again whether a level-triggered registration is ready; an
+ * EPOLLET one is reported once per change ntcp tells of: data after a read
+ * that left none, room after a write that found the send buffer full, a
+ * connection joining the accept queue, the end of the stream or of the
+ * connection.
  *
  * Errors. Every function returns >= 0 on success and -errno on failure, and
  * never sets errno. ntcp's errors map as follows:
@@ -76,6 +81,7 @@
  *   connection aborted locally                                 -ECONNABORTED
  *   retransmissions timed out                                  -ETIMEDOUT
  *   ICMP error ended the connection                            -EHOSTUNREACH
+ *   connection ended without a reason (the Network stopped)    -EIO
  *   unsupported ntcp operation                                 -EOPNOTSUPP
  *   invalid argument, malformed configuration                  -EINVAL
  *

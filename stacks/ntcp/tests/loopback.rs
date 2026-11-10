@@ -1691,3 +1691,663 @@ fn a_thread_init_of_an_owner_beyond_the_count_is_diagnosed_on_stderr() {
         &[("owner", "2")],
     );
 }
+
+// =============================================================================
+// Readiness from ntcp's own queries
+// =============================================================================
+
+#[test]
+fn epollout_returns_once_the_peer_drains_a_write_that_filled_the_send_buffer() {
+    const SIZE: usize = 16 << 20;
+    let (ready_tx, ready_rx) = channel();
+    let (count_tx, count_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "filled",
+        move || {
+            let fd = dial(7030, &ready_rx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let level = ntcp_mux_epoll_create();
+            let edge = ntcp_mux_epoll_create();
+            assert_eq!(epoll_ctl(level, libc::EPOLL_CTL_ADD, fd, EPOLLOUT, 1), 0);
+            let edge_events = EPOLLOUT | EPOLLET;
+            assert_eq!(epoll_ctl(edge, libc::EPOLL_CTL_ADD, fd, edge_events, 2), 0);
+            assert_eq!(wait_for(level, 1) & EPOLLOUT, EPOLLOUT);
+            assert_eq!(wait_for(edge, 2) & EPOLLOUT, EPOLLOUT);
+            assert!(epoll_wait(edge, 0).is_empty());
+            // The peer does not drive: one write fills the send buffer and
+            // returns what it took.
+            let data: Vec<u8> = (0..SIZE).map(|i| pattern(3, i)).collect();
+            let n = write(fd, &data);
+            assert!(n > 0 && (n as usize) < SIZE, "write: {n}");
+            assert!(epoll_wait(level, 50).is_empty());
+            assert!(epoll_wait(edge, 50).is_empty());
+            count_tx.send(n as usize).unwrap();
+            // Writable again in both modes once the peer reads.
+            assert_eq!(wait_for(level, 1) & EPOLLOUT, EPOLLOUT);
+            assert_eq!(wait_for(edge, 2) & EPOLLOUT, EPOLLOUT);
+            assert!(!epoll_wait(edge, 0).iter().any(|e| e.1 == 2));
+            assert!(epoll_wait(level, 0).iter().any(|e| e.1 == 1));
+            pump(&done_rx);
+            for fd in [fd, level, edge] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+        move || {
+            let fd = serve_one(7030, &ready_tx);
+            let sent = count_rx.recv().unwrap();
+            let data = read_exact(fd, sent);
+            for (i, &b) in data.iter().enumerate() {
+                assert_eq!(b, pattern(3, i), "byte {i} of {sent}");
+            }
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn level_triggered_epollin_holds_while_unread_data_remains() {
+    const MESSAGE: &[u8] = b"0123456789abcdef";
+    let (ready_tx, ready_rx) = channel();
+    let (send_tx, send_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "level-in",
+        move || {
+            let fd = dial(7031, &ready_rx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let epfd = ntcp_mux_epoll_create();
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLIN, 1), 0);
+            assert!(epoll_wait(epfd, 0).is_empty());
+            send_tx.send(()).unwrap();
+            assert_eq!(wait_for(epfd, 1) & EPOLLIN, EPOLLIN);
+            let mut buffer = [0; 4];
+            for chunk in MESSAGE.chunks(4) {
+                // Every wait reports the bytes still unread.
+                for _ in 0..2 {
+                    let ready = epoll_wait(epfd, 0);
+                    assert!(
+                        ready.iter().any(|&(e, d)| d == 1 && e & EPOLLIN != 0),
+                        "{ready:?}"
+                    );
+                }
+                assert_eq!(read(fd, &mut buffer), 4);
+                assert_eq!(buffer, chunk);
+            }
+            // The last read took the last byte: no read has to find nothing
+            // for the registration to end.
+            assert!(epoll_wait(epfd, 50).is_empty());
+            assert_eq!(read(fd, &mut buffer), EAGAIN);
+            assert!(epoll_wait(epfd, 0).is_empty());
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_close(epfd), 0);
+        },
+        move || {
+            let fd = serve_one(7031, &ready_tx);
+            pump(&send_rx);
+            assert_eq!(write(fd, MESSAGE), MESSAGE.len() as isize);
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn epollet_reports_each_later_arrival_once() {
+    const MESSAGES: [&[u8]; 4] = [b"first", b"second", b"third", b"fourth"];
+    let (ready_tx, ready_rx) = channel();
+    let (send_tx, send_rx) = channel::<&'static [u8]>();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "edge-in",
+        move || {
+            let fd = dial(7032, &ready_rx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let epfd = ntcp_mux_epoll_create();
+            let events = EPOLLIN | EPOLLET;
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, events, 1), 0);
+            assert!(epoll_wait(epfd, 0).is_empty());
+            for (round, message) in MESSAGES.into_iter().enumerate() {
+                send_tx.send(message).unwrap();
+                assert_eq!(wait_for(epfd, 1) & EPOLLIN, EPOLLIN, "round {round}");
+                // Once per arrival, with its bytes unread or read in part.
+                assert!(!epoll_wait(epfd, 50).iter().any(|e| e.1 == 1));
+                let mut head = [0; 2];
+                assert_eq!(read(fd, &mut head), 2);
+                assert!(!epoll_wait(epfd, 50).iter().any(|e| e.1 == 1));
+                // The rest, exactly: the next arrival is reported whether or
+                // not a read then finds nothing.
+                let mut tail = vec![0; message.len() - 2];
+                assert_eq!(read(fd, &mut tail), tail.len() as isize);
+                assert_eq!([&head[..], &tail].concat(), message);
+                if round % 2 == 0 {
+                    assert_eq!(read(fd, &mut tail), EAGAIN);
+                }
+            }
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_close(epfd), 0);
+        },
+        move || {
+            let fd = serve_one(7032, &ready_tx);
+            for _ in MESSAGES {
+                let message = pump(&send_rx);
+                assert_eq!(write(fd, message), message.len() as isize);
+            }
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn epollrdhup_follows_the_peers_shutdown_and_epollhup_the_end_of_both_directions() {
+    const RDHUP: u32 = libc::EPOLLRDHUP as u32;
+    let (ready_tx, ready_rx) = channel();
+    let (shut_tx, shut_rx) = channel();
+    let (close_tx, close_rx) = channel();
+    let (closed_tx, closed_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "hangup",
+        move || {
+            let fd = dial(7033, &ready_rx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let level = ntcp_mux_epoll_create();
+            let edge = ntcp_mux_epoll_create();
+            let events = EPOLLIN | RDHUP;
+            assert_eq!(epoll_ctl(level, libc::EPOLL_CTL_ADD, fd, events, 1), 0);
+            let edge_events = events | EPOLLET;
+            assert_eq!(epoll_ctl(edge, libc::EPOLL_CTL_ADD, fd, edge_events, 2), 0);
+            assert!(epoll_wait(level, 0).is_empty());
+            assert!(epoll_wait(edge, 0).is_empty());
+            // The peer's FIN: the end of the stream, not of the connection.
+            shut_tx.send(()).unwrap();
+            for (epfd, data) in [(level, 1), (edge, 2)] {
+                let events = wait_for(epfd, data);
+                assert_eq!(events & (EPOLLIN | RDHUP), EPOLLIN | RDHUP, "{events:#x}");
+                assert_eq!(events & EPOLLHUP, 0, "{events:#x}");
+            }
+            let mut buffer = [0; 16];
+            assert_eq!(read(fd, &mut buffer), 0);
+            assert!(epoll_wait(level, 0).iter().any(|e| e.1 == 1));
+            assert!(!epoll_wait(edge, 50).iter().any(|e| e.1 == 2));
+            close_tx.send(()).unwrap();
+            pump(&closed_rx);
+            // This side's FIN ends both directions.
+            assert_eq!(ntcp_mux_shutdown(fd, libc::SHUT_WR), 0);
+            let hangup = EPOLLIN | RDHUP | EPOLLHUP;
+            for (epfd, data) in [(level, 1), (edge, 2)] {
+                let events = wait_for(epfd, data);
+                assert_eq!(events & hangup, hangup, "{events:#x}");
+            }
+            let ready = epoll_wait(level, 0);
+            assert!(
+                ready.iter().any(|&(e, d)| d == 1 && e & EPOLLHUP != 0),
+                "{ready:?}"
+            );
+            // The peer's ACK of this FIN ends the connection: a change that
+            // may wake the edge once more, as Linux's state change does.
+            epoll_wait(edge, 50);
+            assert!(!epoll_wait(edge, 50).iter().any(|e| e.1 == 2));
+            done_tx.send(()).unwrap();
+            for fd in [fd, level, edge] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+        move || {
+            let fd = serve_one(7033, &ready_tx);
+            pump(&shut_rx);
+            assert_eq!(ntcp_mux_shutdown(fd, libc::SHUT_WR), 0);
+            pump(&close_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+            closed_tx.send(()).unwrap();
+            pump(&done_rx);
+        },
+    );
+}
+
+#[test]
+fn a_listener_is_epollin_while_connections_wait_to_be_accepted() {
+    let (ready_tx, ready_rx) = channel();
+    let (connected_tx, connected_rx) = channel();
+    let (again_tx, again_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "acceptable",
+        move || {
+            ready_rx.recv().unwrap();
+            let mut fds = Vec::new();
+            for _ in 0..2 {
+                let fd = tcp_socket(0);
+                assert_eq!(connect(fd, B, 7034), 0);
+                fds.push(fd);
+            }
+            connected_tx.send(()).unwrap();
+            pump(&again_rx);
+            let fd = tcp_socket(0);
+            assert_eq!(connect(fd, B, 7034), 0);
+            fds.push(fd);
+            connected_tx.send(()).unwrap();
+            pump(&done_rx);
+            for fd in fds {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+        move || {
+            let epfd = ntcp_mux_epoll_create();
+            let listener = tcp_socket(libc::SOCK_NONBLOCK);
+            assert_eq!(bind(listener, B, 7034), 0);
+            assert_eq!(ntcp_mux_listen(listener, 16), 0);
+            assert_eq!(
+                epoll_ctl(epfd, libc::EPOLL_CTL_ADD, listener, EPOLLIN, 1),
+                0
+            );
+            assert!(epoll_wait(epfd, 0).is_empty());
+            ready_tx.send(()).unwrap();
+            pump(&connected_rx);
+            // The handshakes' last ACKs arrive.
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(100) {
+                assert_eq!(ntcp_mux_sync(), 0);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut accepted = Vec::new();
+            for _ in 0..2 {
+                // Reported while a connection waits.
+                let ready = epoll_wait(epfd, 0);
+                assert!(
+                    ready.iter().any(|&(e, d)| d == 1 && e & EPOLLIN != 0),
+                    "{ready:?}"
+                );
+                let (fd, _) = accept(listener, libc::SOCK_NONBLOCK);
+                assert!(fd >= 0, "accept: {fd}");
+                accepted.push(fd);
+            }
+            // The last accept emptied the queue.
+            assert!(epoll_wait(epfd, 0).is_empty());
+            assert!(epoll_wait(epfd, 50).is_empty());
+            assert_eq!(accept(listener, libc::SOCK_NONBLOCK).0, -libc::EAGAIN);
+            // A later connection is reported again.
+            again_tx.send(()).unwrap();
+            assert_eq!(wait_for(epfd, 1) & EPOLLIN, EPOLLIN);
+            let (fd, _) = accept(listener, libc::SOCK_NONBLOCK);
+            assert!(fd >= 0, "accept: {fd}");
+            accepted.push(fd);
+            assert!(epoll_wait(epfd, 0).is_empty());
+            pump(&connected_rx);
+            done_tx.send(()).unwrap();
+            for fd in accepted.into_iter().chain([listener, epfd]) {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+    );
+}
+
+// =============================================================================
+// Readiness after a read that left data, re-polls and a stopped Network
+// =============================================================================
+
+const RDHUP: u32 = libc::EPOLLRDHUP as u32;
+
+/// epoll_wait for at most `max` registrations.
+fn epoll_wait_max(epfd: i32, max: usize, timeout_ms: i32) -> Vec<(u32, u64)> {
+    let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; max];
+    let n = unsafe { ntcp_mux_epoll_wait(epfd, events.as_mut_ptr(), max as i32, timeout_ms) };
+    assert!(n >= 0, "epoll_wait: {n}");
+    events[..n as usize]
+        .iter()
+        .map(|e| ({ e.events }, { e.u64 }))
+        .collect()
+}
+
+#[test]
+fn epollet_reports_an_arrival_while_an_earlier_one_is_unread() {
+    let (ready_tx, ready_rx) = channel();
+    let (send_tx, send_rx) = channel::<&'static [u8]>();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "edge-unread",
+        move || {
+            let fd = dial(7040, &ready_rx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let epfd = ntcp_mux_epoll_create();
+            let events = EPOLLIN | EPOLLET;
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, events, 1), 0);
+            send_tx.send(b"first").unwrap();
+            assert_eq!(wait_for(epfd, 1) & EPOLLIN, EPOLLIN);
+            // A part of it: the rest stays unread.
+            let mut head = [0; 2];
+            assert_eq!(read(fd, &mut head), 2);
+            // A later arrival wakes the registration, as on Linux.
+            send_tx.send(b"second").unwrap();
+            assert_eq!(wait_for(epfd, 1) & EPOLLIN, EPOLLIN);
+            let mut rest = [0; 64];
+            assert_eq!(read(fd, &mut rest), 9);
+            assert_eq!(&rest[..9], b"rstsecond");
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_close(epfd), 0);
+        },
+        move || {
+            let fd = serve_one(7040, &ready_tx);
+            for _ in 0..2 {
+                let message = pump(&send_rx);
+                assert_eq!(write(fd, message), message.len() as isize);
+            }
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn epollet_reports_the_peers_fin_while_data_is_unread() {
+    let (ready_tx, ready_rx) = channel();
+    let (send_tx, send_rx) = channel();
+    let (shut_tx, shut_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "edge-fin-unread",
+        move || {
+            let fd = dial(7041, &ready_rx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let epfd = ntcp_mux_epoll_create();
+            let events = EPOLLIN | RDHUP | EPOLLET;
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, events, 1), 0);
+            send_tx.send(()).unwrap();
+            let events = wait_for(epfd, 1);
+            assert_eq!(events & (EPOLLIN | RDHUP), EPOLLIN, "{events:#x}");
+            let mut head = [0; 2];
+            assert_eq!(read(fd, &mut head), 2);
+            // The end of the stream is a change: reported with the data
+            // still unread.
+            shut_tx.send(()).unwrap();
+            let events = wait_for(epfd, 1);
+            assert_eq!(events & (EPOLLIN | RDHUP), EPOLLIN | RDHUP, "{events:#x}");
+            let mut rest = [0; 16];
+            assert_eq!(read(fd, &mut rest), 2);
+            assert_eq!(&rest[..2], b"ta");
+            assert_eq!(read(fd, &mut rest), 0);
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_close(epfd), 0);
+        },
+        move || {
+            let fd = serve_one(7041, &ready_tx);
+            pump(&send_rx);
+            assert_eq!(write(fd, b"data"), 4);
+            pump(&shut_rx);
+            assert_eq!(ntcp_mux_shutdown(fd, libc::SHUT_WR), 0);
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn a_level_triggered_epollrdhup_registration_sees_the_peers_fin_with_data_unread() {
+    let (ready_tx, ready_rx) = channel();
+    let (send_tx, send_rx) = channel();
+    let (shut_tx, shut_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "level-rdhup",
+        move || {
+            let fd = dial(7042, &ready_rx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let epfd = ntcp_mux_epoll_create();
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, RDHUP, 1), 0);
+            // Unread data is not what the registration asks for.
+            send_tx.send(()).unwrap();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(200) {
+                assert!(epoll_wait(epfd, 10).is_empty());
+            }
+            shut_tx.send(()).unwrap();
+            let events = wait_for(epfd, 1);
+            assert_eq!(events & RDHUP, RDHUP, "{events:#x}");
+            // Level-triggered: reported again while it holds.
+            assert!(epoll_wait(epfd, 0).iter().any(|e| e.1 == 1));
+            assert_eq!(read_exact(fd, 4), b"data");
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_close(epfd), 0);
+        },
+        move || {
+            let fd = serve_one(7042, &ready_tx);
+            pump(&send_rx);
+            assert_eq!(write(fd, b"data"), 4);
+            pump(&shut_rx);
+            assert_eq!(ntcp_mux_shutdown(fd, libc::SHUT_WR), 0);
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn epoll_ctl_mod_reports_readiness_the_socket_already_has() {
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "mod-repoll",
+        move || {
+            let fd = dial(7043, &ready_rx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let epfd = ntcp_mux_epoll_create();
+            let edge = EPOLLIN | EPOLLET;
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, edge, 1), 0);
+            assert_eq!(wait_for(epfd, 1) & EPOLLIN, EPOLLIN);
+            assert!(!epoll_wait(epfd, 50).iter().any(|e| e.1 == 1));
+            // MOD polls the socket: its unread data is reported once more.
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_MOD, fd, edge, 2), 0);
+            let ready = epoll_wait(epfd, 0);
+            assert!(
+                ready.iter().any(|&(e, d)| d == 2 && e & EPOLLIN != 0),
+                "{ready:?}"
+            );
+            assert!(epoll_wait(epfd, 50).is_empty());
+            // EPOLLONESHOT: once, then disabled until the next MOD.
+            let oneshot = EPOLLIN | libc::EPOLLONESHOT as u32;
+            for data in [3, 4] {
+                assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_MOD, fd, oneshot, data), 0);
+                let ready = epoll_wait(epfd, 0);
+                assert!(
+                    ready.iter().any(|&(e, d)| d == data && e & EPOLLIN != 0),
+                    "{ready:?}"
+                );
+                assert!(epoll_wait(epfd, 50).is_empty());
+            }
+            // Level-triggered again: on every wait while the data is unread.
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_MOD, fd, EPOLLIN, 5), 0);
+            for _ in 0..3 {
+                assert!(epoll_wait(epfd, 0).iter().any(|e| e.1 == 5));
+            }
+            let mut buffer = [0; 16];
+            assert_eq!(read(fd, &mut buffer), 7);
+            assert_eq!(&buffer[..7], b"pending");
+            assert!(epoll_wait(epfd, 50).is_empty());
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_close(epfd), 0);
+        },
+        move || {
+            let fd = serve_one(7043, &ready_tx);
+            assert_eq!(write(fd, b"pending"), 7);
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+}
+
+#[test]
+fn an_epollet_listener_is_reported_for_each_connection_joining_the_queue() {
+    let (ready_tx, ready_rx) = channel();
+    let (again_tx, again_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "edge-listener",
+        move || {
+            ready_rx.recv().unwrap();
+            let first = tcp_socket(0);
+            assert_eq!(connect(first, B, 7044), 0);
+            pump(&again_rx);
+            let second = tcp_socket(0);
+            assert_eq!(connect(second, B, 7044), 0);
+            pump(&done_rx);
+            for fd in [first, second] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+        move || {
+            let epfd = ntcp_mux_epoll_create();
+            let listener = tcp_socket(libc::SOCK_NONBLOCK);
+            assert_eq!(bind(listener, B, 7044), 0);
+            assert_eq!(ntcp_mux_listen(listener, 16), 0);
+            let events = EPOLLIN | EPOLLET;
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, listener, events, 1), 0);
+            ready_tx.send(()).unwrap();
+            assert_eq!(wait_for(epfd, 1) & EPOLLIN, EPOLLIN);
+            // Once, with the connection still unaccepted.
+            assert!(epoll_wait(epfd, 50).is_empty());
+            // ntcp raises Acceptable when the queue stops being empty, not
+            // for a connection joining a queue that is not: the second
+            // need not be reported, only accepted once it joined.
+            again_tx.send(()).unwrap();
+            let mut accepted = Vec::new();
+            let start = Instant::now();
+            while accepted.len() < 2 {
+                let (fd, _) = accept(listener, libc::SOCK_NONBLOCK);
+                if fd == -libc::EAGAIN {
+                    assert!(start.elapsed() < PATIENCE, "the second never joined");
+                    assert_eq!(ntcp_mux_sync(), 0);
+                    continue;
+                }
+                assert!(fd >= 0, "accept: {fd}");
+                accepted.push(fd);
+            }
+            assert_eq!(accept(listener, libc::SOCK_NONBLOCK).0, -libc::EAGAIN);
+            done_tx.send(()).unwrap();
+            for fd in accepted.into_iter().chain([listener, epfd]) {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+    );
+}
+
+#[test]
+fn level_triggered_registrations_beyond_maxevents_stay_listed() {
+    const N: usize = 3;
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "maxevents",
+        move || {
+            ready_rx.recv().unwrap();
+            let fds: Vec<i32> = (0..N)
+                .map(|_| {
+                    let fd = tcp_socket(0);
+                    assert_eq!(connect(fd, B, 7045), 0);
+                    fd
+                })
+                .collect();
+            pump(&done_rx);
+            for fd in fds {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+        move || {
+            let listener = tcp_socket(0);
+            assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, 7045), 0);
+            assert_eq!(ntcp_mux_listen(listener, 16), 0);
+            ready_tx.send(()).unwrap();
+            let epfd = ntcp_mux_epoll_create();
+            let fds: Vec<i32> = (0..N)
+                .map(|i| {
+                    let (fd, _) = accept(listener, 0);
+                    assert!(fd >= 0, "accept: {fd}");
+                    assert_eq!(
+                        epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLOUT, i as u64),
+                        0
+                    );
+                    fd
+                })
+                .collect();
+            // Every writable registration is reported in N waits of one.
+            for round in 0..2 {
+                let mut seen = Vec::new();
+                for _ in 0..N {
+                    let ready = epoll_wait_max(epfd, 1, 0);
+                    assert_eq!(ready.len(), 1, "round {round}: {ready:?}");
+                    assert_eq!(ready[0].0 & EPOLLOUT, EPOLLOUT);
+                    seen.push(ready[0].1);
+                }
+                seen.sort();
+                assert_eq!(seen, (0..N as u64).collect::<Vec<_>>(), "round {round}");
+            }
+            done_tx.send(()).unwrap();
+            for fd in fds.into_iter().chain([listener, epfd]) {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+    );
+}
+
+#[test]
+fn a_stopped_network_reports_its_connections_hung_up_with_enetdown() {
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(init("stopped", LOOPBACK), 0);
+    let _stack = Stack;
+    let (ready_tx, ready_rx) = channel();
+    let (gone_tx, gone_rx) = channel();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            assert_eq!(ntcp_mux_thread_init(0), 0);
+            let fd = dial(7046, &ready_rx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let level = ntcp_mux_epoll_create();
+            let edge = ntcp_mux_epoll_create();
+            assert_eq!(epoll_ctl(level, libc::EPOLL_CTL_ADD, fd, EPOLLIN, 1), 0);
+            let edge_events = EPOLLIN | EPOLLET;
+            assert_eq!(epoll_ctl(edge, libc::EPOLL_CTL_ADD, fd, edge_events, 2), 0);
+            assert!(epoll_wait(level, 0).is_empty());
+            // Owner 1 dropped its end of the link: the next transmit fails
+            // and stops this owner's Network.
+            gone_rx.recv().unwrap();
+            assert_eq!(write(fd, b"x"), 1);
+            let hangup = EPOLLIN | EPOLLHUP | EPOLLERR;
+            let events = wait_for(level, 1);
+            assert_eq!(events & hangup, hangup, "{events:#x}");
+            let events = wait_for(edge, 2);
+            assert_eq!(events & hangup, hangup, "{events:#x}");
+            assert!(epoll_wait(edge, 0).is_empty());
+            assert_eq!(
+                getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR),
+                Ok(libc::ENETDOWN)
+            );
+            // The error is taken; the connection stays hung up.
+            let ready = epoll_wait(level, 0);
+            assert!(
+                ready
+                    .iter()
+                    .any(|&(e, d)| d == 1 && e & EPOLLHUP != 0 && e & EPOLLERR == 0),
+                "{ready:?}"
+            );
+            assert_eq!(ntcp_mux_sync(), -libc::ENETDOWN);
+            for fd in [fd, level, edge] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+            assert_eq!(ntcp_mux_thread_fini(), 0);
+        });
+        s.spawn(move || {
+            assert_eq!(ntcp_mux_thread_init(1), 0);
+            let fd = serve_one(7046, &ready_tx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_thread_fini(), 0);
+            gone_tx.send(()).unwrap();
+        });
+    });
+}
