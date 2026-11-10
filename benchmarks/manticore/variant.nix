@@ -21,8 +21,9 @@ let
   core = stock.stock;
   inherit (stock) version;
 
-  # These engines need GCC's C/asm support (as ClickHouse and HAProxy build them).
-  gccBackends = [ "caladan" "fstack" "demikernel" "ix" ];
+  # These engines need GCC's C/asm support (as ClickHouse and HAProxy build them);
+  # ntcp's shim builds with GCC only (stacks/ntcp).
+  gccBackends = [ "caladan" "fstack" "demikernel" "ix" "ntcp" ];
 
   muxPatches = [
     ./patches/mux-owner-scheduler.patch

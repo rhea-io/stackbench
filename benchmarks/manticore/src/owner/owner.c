@@ -110,6 +110,8 @@ const char *mso_backend(void)
     return "demikernel";
 #elif defined(USE_GVISOR)
     return "gvisor";
+#elif defined(USE_NTCP)
+    return "ntcp";
 #else
 #error Unsupported socket-mux backend
 #endif
@@ -374,8 +376,9 @@ int mso_start(const struct mso_config *config, const struct mso_hooks *hooks, vo
         !config->owners || config->owners > MSO_MAX_OWNERS || config->backlog <= 0 ||
         (config->listen_count && !config->listen) || net.owners)
         return -EINVAL;
-#if defined(USE_FSTACK) || defined(USE_DEMIKERNEL)
-    /* One engine instance, one network owner. */
+#if defined(USE_FSTACK) || defined(USE_DEMIKERNEL) || defined(USE_NTCP)
+    /* One engine instance, one network owner. ntcp gives each owner its own
+     * IPv4 address, while every owner listens on searchd's same addresses. */
     if (config->owners != 1) {
         if (message && message_size)
             snprintf(message, message_size, "the %s backend runs exactly one network owner: net_workers must be 1, not %u",
