@@ -37,12 +37,28 @@ let
 
   # Serving's WORKSPACE fetches Boost 1.75.0 with new_git_repository and
   # recursive submodules, whose update exceeds Bazel's git timeout. This is the
-  # same commit fetched by Nix, with Serving's own build file.
+  # same commit fetched by Nix, with Serving's own build file. The recursive
+  # fetch alone does not reproduce: a non-header submodule (tools/litre)
+  # sometimes comes back empty. The output keeps only libs/, whose headers
+  # Serving's BUILD globs, and the licence; a libs/ submodule that came back
+  # missing or empty fails the fetch by name instead of as a hash mismatch.
   boostSrc = pkgs.fetchgit {
+    name = "boost-1.75.0-headers-b7b1371";
     url = "https://github.com/boostorg/boost";
     rev = "b7b1371294b4bdfc8d85e49236ebced114bc1d8f";
     fetchSubmodules = true;
-    hash = "sha256-CO1gqwhgxXDNBdK/q42MuBb/4cGtaKB5tgj2Fuawea4=";
+    postFetch = ''
+      submodules=$(git config --file "$out/.gitmodules" --get-regexp '^submodule\..*\.path$')
+      while read -r key path; do
+        if [[ $path == libs/* ]] && [ -z "$(ls -A "$out/$path" 2>/dev/null)" ]; then
+          echo "Boost submodule $path came back missing or empty" >&2
+          exit 1
+        fi
+      done <<< "$submodules"
+      find "$out" -mindepth 1 -maxdepth 1 ! -name libs ! -name LICENSE_1_0.txt \
+        -exec rm -rf {} +
+    '';
+    hash = "sha256-wKHV3RsoSuVZl8yKNFIXxg77/6/PLP3JJv25yTiDYUA=";
   };
   boostRepo = pkgs.runCommand "tensorflow-serving-org-boost" { } ''
     mkdir $out
@@ -273,7 +289,7 @@ let
   stock = pkgs.runCommand "tensorflow-serving-${version}" {
     outputs = [ "out" "link" ];
     exportReferencesGraph = [ "toolchain-graph" stdenv.cc ];
-    passthru = { inherit build version; };
+    passthru = { inherit build version boostSrc; };
     meta.platforms = [ "x86_64-linux" ];
   } ''
     mkdir -p $out/bin $link/bin $link/share
