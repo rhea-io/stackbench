@@ -127,6 +127,7 @@
             ntcp = {
               default = ntcpStack.default;
               make = ntcpStack.makeNtcp;
+              dpdkEcho = ntcpStack.dpdkEcho;
             };
           };
 
