@@ -619,7 +619,9 @@ class MeasureTest(MatrixTest):
             self.assertEqual(set(case["spec"]), BASE_SPEC)
             self.assertEqual(set(case["guest"]["case"]), BASE_GUEST_CASE)
             self.assertEqual(set(case["guest"]["budget"]), BASE_BUDGET)
-            self.assertNotIn("measure", self.out("cases", case["name"], "case.json"))
+            record = self.out("cases", case["name"], "case.json")
+            self.assertNotIn("measure", record)
+            self.assertNotIn("measurement_complete", record)
             self.assertFalse((self.tmp / "out/cases" / case["name"] / "measure.json").exists())
         self.assertEqual(next(c for c in manifest["cases"] if c["name"] == "linux-1")["timeouts"]["plugin"], 10 + 20 + 10 + 30)
 
@@ -646,6 +648,128 @@ class MeasureTest(MatrixTest):
         self.assertFalse(summary["passed"])
         self.assertIn("CPUs 36 are offline", summary["stopped"])
         self.assertEqual({c["run"] for c in summary["cases"]}, {False})
+        for name in ("stock", "linux-1", "linux-2"):
+            self.assertFalse(self.out("cases", name, "case.json")["measurement_complete"])
+
+    def test_partial_sweep_and_missing_output_in_a_fake_matrix(self):
+        window = dict(name="point-1", start=100.0, end=110.0, clock="CLOCK_REALTIME")
+        results = dict(points=[dict(name="point-1", requests=123)])
+        problem = "point 2: invalid actual load-loop timestamps"
+        alignment = dict(adequate=True, offset=0.0, uncertainty=0.05)
+        host_report = dict(clock="CLOCK_REALTIME", alignment=alignment, errors=[], samples=2, complete=True,
+                           windows=[dict(name="point-1", status="sampled", guest_start=100.0, guest_end=110.0,
+                                         interval=dict(start=102.0, end=108.0, samples=2),
+                                         cpus={"2": dict(foreign_us=42)}, threads=[dict(tid=10, wait_ns=3)])])
+
+        class ReportAgent(FakeAgent):
+            def run(self, argv, timeout):
+                spec = json.loads(self.files[argv[argv.index("--spec") + 1]])
+                name = spec["case"]["name"]
+                self.vm.boundary.specs.append(spec)
+                out = self.vm.tmp / "out"
+                (out / "guest").mkdir(parents=True)
+                passed = name not in ("linux-1", "linux-2")
+                guest = dict(passed=passed, problems=[] if passed else [problem])
+                if name == "fstack-1":
+                    guest["fields"] = dict(measurement_complete="plugin value")
+                (out / "guest/case.json").write_text(json.dumps(guest))
+                if spec["case"].get("measure") and name != "linux-2":
+                    (out / "measure.json").write_text(json.dumps(dict(windows=[window], results=results)))
+                return dict(returncode=0 if passed else 1, timed_out=False, stdout="", stderr="")
+
+        class FakeSampler:
+            samples = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+        boundary = FakeBoundary(MeasuringGuestPlugin())
+
+        def make_vm(spec_value, run_dir, out_dir, commands, tools):
+            vm = FakeVm(boundary, spec_value, run_dir)
+            vm.agent = ReportAgent(vm)
+            return vm
+
+        boundary.vm = make_vm
+        boundary.sampler = lambda vm, measure: FakeSampler()
+        with mock.patch.object(matrix.measuring, "clock_alignment", return_value=alignment), \
+                mock.patch.object(matrix.measuring, "host_report",
+                                  side_effect=lambda *args, **kwargs: json.loads(json.dumps(host_report))) as report:
+            self.assertEqual(self.prepare(boundary, measure=True, measure_window="W1"), 1)
+        self.assertEqual(report.call_count, 2)
+        self.assertEqual(report.call_args_list[0].args[1], [window])
+        self.assertEqual(report.call_args_list[1].args[1], [window])
+
+        successful = self.out("cases/stock/measure.json")
+        self.assertEqual(successful, dict(windows=[window], results=results, host=host_report))
+        self.assertTrue(self.out("cases/stock/case.json")["measurement_complete"])
+        self.assertTrue(self.out("cases/stock/case.json")["passed"])
+
+        failed = self.out("cases/linux-1/measure.json")
+        self.assertEqual(failed["windows"], [window])
+        self.assertEqual(failed["results"], results)
+        expected_host = dict(host_report, complete=False,
+                             incomplete_reason="guest case was not confirmed successful; measurement windows may be missing")
+        self.assertEqual(failed["host"], expected_host)
+        record = self.out("cases/linux-1/case.json")
+        self.assertFalse(record["guest_passed"])
+        self.assertFalse(record["measurement_complete"])
+        self.assertFalse(record["passed"])
+        self.assertIn(problem, record["problems"])
+        self.assertFalse(self.out("cases/linux-2/case.json")["measurement_complete"])
+        self.assertFalse((self.tmp / "out/cases/linux-2/measure.json").exists())
+        self.assertEqual(self.out("cases/fstack-1/case.json")["measurement_complete"], "plugin value")
+        self.assertNotIn("measurement_complete", self.out("cases/fstack-2/case.json"))
+
+    def test_interrupted_guest_phase_keeps_partial_or_missing_output_incomplete(self):
+        window = dict(name="point-1", start=100.0, end=110.0, clock="CLOCK_REALTIME")
+        alignment = dict(adequate=False, reason="clock handshake did not complete")
+        host_report = dict(complete=False, alignment=alignment, errors=[],
+                           windows=[dict(name="point-1", status="unsampled", reason="clock alignment inadequate")])
+
+        class InterruptedAgent(FakeAgent):
+            def run(self, argv, timeout):
+                spec = json.loads(self.files[argv[argv.index("--spec") + 1]])
+                out = self.vm.tmp / "out"
+                out.mkdir(parents=True)
+                if spec["case"]["name"] == "linux-1":
+                    (out / "measure.json").write_text(json.dumps(dict(windows=[window], results={})))
+                raise Failure("the guest phase timed out")
+
+        boundary = FakeBoundary(MeasuringGuestPlugin())
+
+        def make_vm(spec_value, run_dir, out_dir, commands, tools):
+            vm = FakeVm(boundary, spec_value, run_dir)
+            vm.agent = InterruptedAgent(vm)
+            return vm
+
+        def sampler(vm, measure):
+            fake = mock.MagicMock()
+            fake.samples = []
+            fake.__enter__.return_value = fake
+            return fake
+
+        boundary.vm, boundary.sampler = make_vm, sampler
+        with mock.patch.object(matrix.measuring, "host_report", return_value=host_report) as report:
+            self.assertEqual(self.prepare(boundary, measure=True, measure_window="W1", all=False, backend=["linux"]), 1)
+        self.assertEqual(report.call_count, 1)
+        self.assertEqual(report.call_args.args[1], [window])
+        self.assertEqual(report.call_args.kwargs["alignment"], alignment)
+        partial = self.out("cases/linux-1/measure.json")
+        self.assertEqual(partial["windows"], [window])
+        self.assertEqual(partial["host"]["windows"],
+                         [dict(name="point-1", status="unsampled", reason="clock alignment inadequate")])
+        self.assertEqual(partial["host"]["incomplete_reason"],
+                         "guest case was not confirmed successful; measurement windows may be missing")
+        for name in ("linux-1", "linux-2"):
+            record = self.out("cases", name, "case.json")
+            self.assertFalse(record["measurement_complete"])
+            self.assertEqual(record["error"], "the guest phase timed out")
+            self.assertNotIn("fetch_error", record)
+        self.assertFalse((self.tmp / "out/cases/linux-2/measure.json").exists())
 
     def test_sampling_failure_fails_measured_cases(self):
         class FailingSamplerBoundary(FakeBoundary):
@@ -812,6 +936,57 @@ class MeasureTest(MatrixTest):
         self.assertIn("measure placement verification failed", record["error"])
         self.assertTrue(record["cleanup"]["passed"])
         self.assertEqual(self.boundary.events.count("release"), 5)
+
+
+class MergeMeasureTest(unittest.TestCase):
+    def test_completeness_requires_a_passed_guest_and_a_complete_host_report(self):
+        window = dict(name="point-1", start=100, end=110, clock="CLOCK_REALTIME")
+        value = dict(windows=[window], results=dict(points=[dict(name="point-1", requests=123)]))
+        alignment = dict(adequate=True, offset=0.0, uncertainty=0.05)
+        sampler = object()
+        measure = dict(vcpus=[2], emulator=4)
+        for passed in (True, False, None):
+            for host_complete in (True, False):
+                with self.subTest(guest_passed=passed, host_complete=host_complete), tempfile.TemporaryDirectory() as tmp:
+                    directory = Path(tmp)
+                    (directory / "measure.json").write_text(json.dumps(value))
+                    report = dict(complete=host_complete, clock="CLOCK_REALTIME", alignment=alignment,
+                                  errors=[] if host_complete else ["sampling failed"],
+                                  windows=[dict(name="point-1", status="sampled", guest_start=100, guest_end=110,
+                                                interval=dict(start=102, end=108, samples=2),
+                                                cpus={"2": dict(foreign_us=42)}, threads=[dict(tid=10, wait_ns=3)])])
+                    expected = json.loads(json.dumps(report))
+                    if passed is not True:
+                        expected.update(complete=False,
+                                        incomplete_reason="guest case was not confirmed successful; measurement windows may be missing")
+                    record = dict(problems=[])
+                    if passed is not None:
+                        record["guest_passed"] = passed
+                    with mock.patch.object(matrix.measuring, "host_report", return_value=report) as host_report:
+                        matrix.merge_measure(record, directory, sampler, measure, alignment)
+                    host_report.assert_called_once_with(sampler, [window], [2], 4, alignment=alignment)
+                    actual = json.loads((directory / "measure.json").read_text())
+                    self.assertEqual(actual, dict(value, host=expected))
+                    self.assertEqual(record["measurement_complete"], passed is True and host_complete)
+                    self.assertEqual(record["problems"], [] if passed is True and host_complete else
+                                     ["host intrusion measurement is incomplete"])
+
+    def test_missing_artifact_is_incomplete_for_passed_failed_and_unreported_guests(self):
+        for passed in (True, False, None):
+            with self.subTest(guest_passed=passed), tempfile.TemporaryDirectory() as tmp:
+                record = dict(problems=[] if passed is True else ["guest failed"])
+                if passed is not None:
+                    record["guest_passed"] = passed
+                with mock.patch.object(matrix.measuring, "host_report") as host_report:
+                    matrix.merge_measure(record, Path(tmp), object(), dict(vcpus=[2], emulator=4), None)
+                host_report.assert_not_called()
+                self.assertFalse(record["measurement_complete"])
+                self.assertFalse((Path(tmp) / "measure.json").exists())
+                if passed is True:
+                    self.assertFalse(record["guest_passed"])
+                    self.assertEqual(record["problems"], ["the measured case wrote no measure.json"])
+                else:
+                    self.assertEqual(record["problems"], ["guest failed"])
 
 
 class PluginDiscoveryTest(unittest.TestCase):

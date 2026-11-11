@@ -292,20 +292,24 @@ def new_record(manifest, case):
                 kind=case["kind"], passed=False, run=True, roots=case["roots"], stack=case["stack"],
                 native_owners=case["native_owners"], guest=dict(kernel=None, boot_id=None), server_vf=None,
                 client_vf=None, server_kernel_inet_sockets=None, timeouts=case["timeouts"]) \
-        | (dict(measure=True) if case.get("measure") else {})
+        | (dict(measure=True, measurement_complete=False) if case.get("measure") else {})
 
 
 def merge_measure(record, directory, sampler, measure, alignment):
     """The host's intrusion of each guest window, as "host" in cases/<name>/measure.json."""
     path = directory / "measure.json"
     if not path.is_file():
-        if record["guest_passed"]:
+        record["measurement_complete"] = False
+        if record.get("guest_passed") is True:
             record["problems"].append("the measured case wrote no measure.json")
             record["guest_passed"] = False
         return
     value = json.loads(path.read_text())
     value["host"] = measuring.host_report(sampler, value.get("windows", []), measure["vcpus"], measure["emulator"],
                                           alignment=alignment)
+    if record.get("guest_passed") is not True:
+        value["host"]["complete"] = False
+        value["host"]["incomplete_reason"] = "guest case was not confirmed successful; measurement windows may be missing"
     save(path, value)
     record["measurement_complete"] = value["host"]["complete"]
     if not record["measurement_complete"]:
