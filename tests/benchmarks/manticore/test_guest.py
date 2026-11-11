@@ -288,7 +288,9 @@ class MeasureContractTest(unittest.TestCase):
         self.id_body = body([{"id": 4655}])
         self.and_body = BODIES["and00"]
         self.fail_at = None
+        self.fail_after_output = False
         self.bad_output = None
+        self.skip_answer = None
         self.ctx = SimpleNamespace(work=self.tmp, paths={"roots": {k: str(self.tmp) for k in ("guest", "workload", "load")}},
                                    cpus={"peer": [11, 17, 23, 29]}, server_address="198.18.0.9",
                                    config={"measure": {"warmup": 10, "window": 30}, "ports": {"http": 9308},
@@ -308,7 +310,8 @@ class MeasureContractTest(unittest.TestCase):
     def bounded(self, ctx, argv, name, seconds, stdout=None):
         if name.startswith("answer-"):
             self.events.append(("answer", name, self.active, argv))
-            Path(argv[argv.index("--out") + 1]).write_text(self.id_body if name == "answer-id" else self.and_body)
+            if name != self.skip_answer:
+                Path(argv[argv.index("--out") + 1]).write_text(self.id_body if name == "answer-id" else self.and_body)
             return 0, ""
         profile = profile_toml.loads(Path(argv[argv.index("-P") + 1]).read_text())
         group = profile["traffic_groups"][0]
@@ -316,7 +319,8 @@ class MeasureContractTest(unittest.TestCase):
         concurrency = len(group["threads"]) * group["connections_per_thread"]
         phase = "warmup" if profile["experiment"]["duration"] == "10s" else "window"
         self.events.append(("run", name, self.active, argv, profile))
-        if self.fail_at == (sql, group["traffic_policy"]["type"], concurrency, phase):
+        failed = self.fail_at == (sql, group["traffic_policy"]["type"], concurrency, phase)
+        if failed and not self.fail_after_output:
             return 2, "fake load failed"
         # Warmups and the second query deliberately have different peaks.
         rates = {1: 100, 8: 900, 32: 400, 128: 200}
@@ -331,6 +335,8 @@ class MeasureContractTest(unittest.TestCase):
                 result["global"]["requests"][kind] = 1
             elif kind == "zero":
                 result["global"]["requests"]["completed"] = 0
+            elif kind == "zero-throughput":
+                result["global"]["throughput_rps"] = 0
             elif kind == "bad-metrics":
                 result["global"]["requests"]["errors"] = 1
                 result["global"]["latency"]["p99_us"] = None
@@ -339,9 +345,9 @@ class MeasureContractTest(unittest.TestCase):
                 result["experiment"]["actual_load_loop_end_unix_us"] = None
             elif kind == "malformed":
                 Path(profile["output"]["file"]).write_text("invalid json")
-                return 0, ""
+                return (2, "fake load failed") if failed else (0, "")
         Path(profile["output"]["file"]).write_text(json.dumps(result))
-        return 0, ""
+        return (2, "fake load failed") if failed else (0, "")
 
     def run_measure(self):
         with patch.object(GUEST, "bounded", side_effect=self.bounded):
@@ -396,16 +402,59 @@ class MeasureContractTest(unittest.TestCase):
 
     def test_invalid_id_answers_stop_before_load(self):
         for invalid in (body([]), body([{"id": 4655}, {"id": 4655}]), body([{"id": 4656}]),
+                        body([{"id": 4655.9}]), body([{"id": 4655}]).replace("4655", "4655.0000000000001"),
                         json.dumps([{"error": "bad query"}]), "not json"):
             with self.subTest(body=invalid):
                 self.events.clear()
                 self.id_body = invalid
-                self.assertTrue(self.run_measure())
+                problems = self.run_measure()
+                self.assertTrue(problems)
+                self.assertIn("id:", problems[0])
                 self.assertFalse(any(e[0] == "run" for e in self.events))
+                self.assertEqual(self.points, [])
+
+    def test_invalid_and_answers_stop_before_load(self):
+        expected = dict(EXPECTED, and00=dict(kind="count", value=7))
+        (self.tmp / guest_module.EXPECTED).write_text(json.dumps(expected))
+        for invalid, diagnostic in ((body([{"c": 7.9}], ("c",)), "not an integer: 7.9"),
+                                    (body([{"c": 7}], ("c",)).replace('"c": 7', '"c": 7.0000000000000001'),
+                                     "not an integer: 7.0000000000000001"),
+                                    (body([], ("c",)), "0 rows for a count"),
+                                    (body([{"c": 7}, {"c": 7}], ("c",)), "2 rows for a count"),
+                                    (json.dumps([{"error": "bad query"}]), "server error: bad query"),
+                                    ("not json", "unreadable response")):
+            with self.subTest(body=invalid):
+                self.events.clear()
+                self.and_body = invalid
+                problems = self.run_measure()
+                self.assertTrue(problems)
+                self.assertIn("and00:", problems[0])
+                self.assertIn(diagnostic, problems[0])
+                self.assertEqual([e[1] for e in self.events if e[0] == "answer"], ["answer-id", "answer-and00"])
+                self.assertFalse(any(e[0] == "run" for e in self.events))
+                self.assertEqual(self.points, [])
+
+    def test_integer_and_integer_string_answers_pass(self):
+        for doc_id, count in ((4655, 1), ("4655", "1"), (4655.0, 1.0)):
+            with self.subTest(id=doc_id, count=count):
+                self.id_body = body([{"id": doc_id}])
+                self.and_body = body([{"c": count}], ("c",))
+                self.assertEqual(self.run_measure(), [])
+                self.assertEqual(len(self.points), 10)
+
+    def test_missing_answer_does_not_use_stale_output(self):
+        for name, answer in (("id", self.id_body), ("and00", self.and_body)):
+            with self.subTest(name=name):
+                self.events.clear()
+                (self.tmp / f"answer-{name}.json").write_text(answer)
+                self.skip_answer = f"answer-{name}"
+                self.assertIn(f"{name}: unreadable", self.run_measure()[0])
+                self.assertFalse(any(e[0] == "run" for e in self.events))
+                self.assertEqual(self.points, [])
 
     def test_late_bad_results(self):
         sql = next(q["sql"] for q in QUERIES if q["name"] == "and00")
-        for kind in ("errors", "timed_out", "failed", "zero", "malformed", "bad-metrics", "bad-timing"):
+        for kind in ("errors", "timed_out", "failed", "zero", "zero-throughput", "malformed", "bad-metrics", "bad-timing"):
             for phase in ("warmup", "window"):
                 with self.subTest(kind=kind, phase=phase):
                     self.events.clear()
@@ -438,6 +487,52 @@ class MeasureContractTest(unittest.TestCase):
                 self.assertTrue(problems)
                 self.assertIn("fake load failed", str(problems))
                 self.assertEqual(len(self.points), 9)
+
+    def test_nonzero_measured_exit_preserves_only_valid_output(self):
+        sql = next(q["sql"] for q in QUERIES if q["name"] == "and00")
+        target = (sql, "poisson", 32, "window")
+        for kind in ("valid", "errors", "timed_out", "failed", "zero", "zero-throughput", "missing", "malformed",
+                     "bad-metrics", "bad-timing"):
+            with self.subTest(kind=kind):
+                self.events.clear()
+                self.fail_at = target
+                self.fail_after_output = kind != "missing"
+                self.bad_output = (target, kind) if kind not in ("valid", "missing") else None
+                if kind == "missing":
+                    stale = {"experiment": {"actual_load_loop_start_unix_us": 1700000000123456,
+                                             "actual_load_loop_end_unix_us": 1700000030123456},
+                             "global": {"throughput_rps": 1, "latency": {"p50_us": 1, "p99_us": 2, "p999_us": 3},
+                                        "requests": {"completed": 1, "errors": 0, "timed_out": 0, "failed": 0}}}
+                    (self.tmp / "and00-poisson-32-window.json").write_text(json.dumps(stale))
+                problems = self.run_measure()
+                self.assertEqual(len(problems), 1)
+                self.assertIn("and00-poisson-32 window: xylem exited with status 2: fake load failed", problems[0])
+                retained = kind in ("valid", "errors", "timed_out", "failed", "zero", "zero-throughput")
+                self.assertEqual(len(self.points), 10 if retained else 9)
+                windows = [event for event in self.events if event[0] == "window"]
+                self.assertEqual(len(windows), len(self.points))
+                if retained:
+                    point = self.points[-1]
+                    self.assertEqual(windows[-1], ("window", "and00-poisson-32",
+                                                    1700000000.123456, 1700000030.123456))
+                    self.assertEqual(point["window"], windows[-1][1])
+                    self.assertEqual((point["query"], point["mode"], point["concurrency"], point["offered_rate"]),
+                                     ("and00", "poisson", 32, 900))
+                    self.assertEqual((point["throughput_rps"], point["p50_us"], point["p99_us"], point["p999_us"]),
+                                     (0 if kind == "zero-throughput" else 800, 7, 19, 31))
+                    self.assertEqual(point["completed"], 0 if kind == "zero" else 47)
+                    self.assertEqual(tuple(point[k] for k in ("errors", "timed_out", "failed")),
+                                     tuple(int(kind == k) for k in ("errors", "timed_out", "failed")))
+
+    def test_nonzero_warmup_exit_does_not_record_valid_output(self):
+        sql = next(q["sql"] for q in QUERIES if q["name"] == "and00")
+        self.fail_at = (sql, "poisson", 32, "warmup")
+        self.fail_after_output = True
+        self.assertIn("and00-poisson-32 warmup: xylem exited with status 2", self.run_measure()[0])
+        self.assertEqual(len(self.points), 9)
+        self.assertEqual(len([event for event in self.events if event[0] == "window"]), 9)
+        self.assertEqual([event[1] for event in self.events if event[0] == "run"][-1],
+                         "and00-poisson-32-warmup")
 
 
 class GetTest(unittest.TestCase):
@@ -729,7 +824,11 @@ class WholeCaseTest(unittest.TestCase):
                                      "requests": {"completed": 10, "errors": 0,
                                                   "timed_out": int(os.environ.get("FAKE_XYLEM_TIMED_OUT", "0")),
                                                   "failed": int(os.environ.get("FAKE_XYLEM_FAILED", "0"))}}}
+                if profile["experiment"]["duration"] != "10s" and os.environ.get("FAKE_XYLEM_FAILED_WINDOW"):
+                    result["global"]["requests"]["failed"] = 1
                 open(profile["output"]["file"], "w").write(json.dumps(result))
+                if profile["experiment"]["duration"] != "10s" and os.environ.get("FAKE_XYLEM_EXIT_WINDOW"):
+                    sys.exit(3)
             '''))
             xylem.chmod(0o755)
         spec["case"].update(name=name, owners=host_case.owners, **({"measure": True} if measure else {}))
@@ -791,6 +890,19 @@ class WholeCaseTest(unittest.TestCase):
                 result = json.loads((out.parent / "measure.json").read_text())
                 self.assertEqual(result["results"]["points"], [])
                 self.assertEqual(result["windows"], [])
+
+    def test_whole_measure_nonzero_exit_retains_measured_point(self):
+        record, out = self.run_case("linux-1", dict(FAKE_XYLEM_EXIT_WINDOW="1", FAKE_XYLEM_FAILED_WINDOW="1"),
+                                    measure=True)
+        self.assertFalse(record["passed"])
+        self.assertTrue(any("id-closed-loop-1 window: xylem exited with status 3" in p
+                            for p in record["problems"]), record)
+        result = json.loads((out.parent / "measure.json").read_text())
+        self.assertEqual(result["windows"], [dict(name="id-closed-loop-1", start=1700000000.123456,
+                                                   end=1700000030.123456, clock="CLOCK_REALTIME")])
+        self.assertEqual(len(result["results"]["points"]), 1)
+        self.assertEqual(result["results"]["points"][0]["window"], result["windows"][0]["name"])
+        self.assertEqual((result["results"]["points"][0]["completed"], result["results"]["points"][0]["failed"]), (10, 1))
 
     def test_whole_measure_invalid_timing_fails_without_window(self):
         for timing in ("missing", "null", "invalid", "reversed"):

@@ -15,6 +15,7 @@ request. The verdict judges every answer against the guest root's
 expected.json. Helper modules (manticore_client, manticore_verdicts,
 manticore_workload) are installed next to this file.
 """
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -79,6 +80,39 @@ def searchd_conf(address, ports, directory, data, threads, owners=None, measure=
     if owners is not None:
         lines.append(f"    net_workers = {owners}")
     return "\n".join(lines + ["}", ""])
+
+
+def measure_rows(body):
+    # Keep the workload's result-set validation while preserving JSON decimal precision.
+    workload.rows_of(body)
+    data = json.loads(body, parse_float=Decimal)
+    return (data[0] if isinstance(data, list) else data)["data"]
+
+
+def measure_integer(value):
+    if type(value) in (int, str):
+        return int(value)
+    if isinstance(value, Decimal) and value.is_finite() and value == value.to_integral_value():
+        return value
+    raise ValueError(f"not an integer: {value}")
+
+
+def measure_count_problem(expected, name, body):
+    if name not in expected:
+        return f"{name}: not a query of the workload"
+    kind, value = expected[name]["kind"], expected[name]["value"]
+    try:
+        if kind != "count":
+            raise ValueError(f"expected a count, got {kind!r}")
+        rows = measure_rows(body)
+        if len(rows) != 1:
+            raise ValueError(f"{len(rows)} rows for a count")
+        got = measure_integer(rows[0]["c"])
+    except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError) as error:
+        return f"{name}: unreadable response ({error}): {body[:200]!r}"
+    if got != value:
+        return f"{name}: wrong answer {str(got)[:160]} != {str(value)[:160]}"
+    return None
 
 
 def measure_profile(address, port, sql, cpus, concurrency, mode, rate, duration, output):
@@ -220,6 +254,10 @@ class Manticore(GuestPlugin):
         ctx.measure_results(points=points)
         for name, sql in queries.items():
             output = ctx.work / f"answer-{name}.json"
+            try:
+                output.unlink(missing_ok=True)
+            except OSError as error:
+                return [f"{name}: unreadable answer: {error}"]
             code, log = self.bounded(ctx, self.python(ctx, CLIENT, "get", "--host", ctx.server_address, "--port",
                                                       ctx.config["ports"]["http"], "--timeout",
                                                       ctx.config["seconds"]["request"], "--sql", sql, "--out", output),
@@ -229,11 +267,11 @@ class Manticore(GuestPlugin):
             try:
                 body = output.read_text()
                 if name == "id":
-                    ids = workload.normalize("ids", workload.rows_of(body))
+                    ids = [measure_integer(row["id"]) for row in measure_rows(body)]
                     problem = None if ids == [4655] else f"id: wrong answer {ids}"
                 else:
-                    problem = workload.answer_problem(expected, name, body)
-            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                    problem = measure_count_problem(expected, name, body)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError) as error:
                 return [f"{name}: unreadable answer: {error}"]
             if problem:
                 return [problem]
@@ -249,12 +287,17 @@ class Manticore(GuestPlugin):
                 for phase, duration in (("warmup", settings["warmup"]), ("window", settings["window"])):
                     profile = ctx.work / f"{window}-{phase}.toml"
                     output = ctx.work / f"{window}-{phase}.json"
+                    try:
+                        output.unlink(missing_ok=True)
+                    except OSError as error:
+                        return [f"{window} {phase}: invalid xylem output: {error}"]
                     profile.write_text(measure_profile(ctx.server_address, ctx.config["ports"]["http"], sql,
                                                        cpus, concurrency, mode, rate, duration, output))
                     argv = ctx.client_argv([str(self.root(ctx, "load") / "bin/xylem"), "-P", str(profile)], cpus=cpus)
                     code, log = self.bounded(ctx, argv, f"{window}-{phase}", duration + 20)
-                    if code != 0:
-                        return [f"{window} {phase}: xylem exited with status {code}: {log}"]
+                    process_problem = f"{window} {phase}: xylem exited with status {code}: {log}" if code != 0 else None
+                    if process_problem and phase == "warmup":
+                        return [process_problem]
                     try:
                         result = json.loads(output.read_text())
                         data = result["global"]
@@ -273,7 +316,7 @@ class Manticore(GuestPlugin):
                         if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
                                for value in metrics):
                             raise ValueError("invalid throughput or latency")
-                        if throughput == 0 and not problem:
+                        if throughput == 0 and not (problem or process_problem):
                             return [f"{window} {phase}: invalid throughput {throughput}"]
                         if phase == "window":
                             experiment = result["experiment"]
@@ -293,10 +336,12 @@ class Manticore(GuestPlugin):
                             points.append(point)
                             ctx.measure_results(points=points)
                             peak = max(peak, throughput)
+                        if process_problem:
+                            return [process_problem]
                         if problem:
                             return [problem]
                     except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
-                        return [f"{window} {phase}: invalid xylem output: {error}"]
+                        return [process_problem or f"{window} {phase}: invalid xylem output: {error}"]
         return []
 
     # -- lifecycle and verdicts ----------------------------------------------
