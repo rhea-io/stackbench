@@ -1,4 +1,4 @@
-"""Parse the restricted TOML syntax used by Manticore's generated load profiles."""
+"""Parse the restricted TOML syntax of the load profiles harness/load.py generates."""
 import json
 import re
 

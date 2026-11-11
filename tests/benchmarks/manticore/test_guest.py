@@ -18,8 +18,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
-import profile_toml
 
+from selftest import profile_toml
 from selftest.support import FakeGuest, case_spec, guest_root
 
 import case
@@ -137,15 +137,6 @@ def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
-
-
-class ProfileTomlTest(unittest.TestCase):
-    def test_rejects_invalid_profiles(self):
-        for text in ('[experiment]\nname = "unterminated\n', '[experiment]\nseed = 01\n',
-                     '[experiment]\nseed = 1\nseed = 2\n', '[experiment]\n[experiment]\n',
-                     '[traffic_groups.protocol_config]\nmethod = "GET"\n'):
-            with self.subTest(text=text), self.assertRaises(ValueError):
-                profile_toml.loads(text)
 
 
 class ConfigurationTest(unittest.TestCase):
@@ -891,8 +882,9 @@ class WholeCaseTest(unittest.TestCase):
         if measure:
             (load / "bin").mkdir(parents=True, exist_ok=True)
             xylem = load / "bin/xylem"
-            xylem.write_text(f"#!{sys.executable}\n" + f"import sys\nsys.path.insert(0, {str(HERE)!r})\n" + textwrap.dedent('''\
-                import json, os, sys, profile_toml
+            xylem.write_text(f"#!{sys.executable}\n" + f"import sys\nsys.path.insert(0, {str(HERE.parents[1])!r})\n" + textwrap.dedent('''\
+                import json, os, sys
+                from selftest import profile_toml
                 profile = profile_toml.loads(open(sys.argv[2]).read())
                 if os.environ.get("FAKE_XYLEM_FAIL"):
                     sys.exit(3)

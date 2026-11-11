@@ -204,8 +204,8 @@ class GuestPlugin:
     def measure(self, ctx):
         """The measurement of a case that measures (ctx.case["measure"]), after the
         client phase and its checks, before stop: each measured interval inside
-        ctx.measure_window(name), the results through ctx.measure_results().
-        Returns problems; no measurement by default."""
+        ctx.measure_window(name), the results through ctx.measure_results();
+        load.sweep() runs a Xylem sweep. Returns problems; no measurement by default."""
         return []
 
     def stop(self, ctx):
@@ -247,6 +247,7 @@ class Context:
         budget    the case's plugin.Budget
         out       cases/<name>/ of --out; top: the top of --out; work: scratch
         server    the running server (proc, log) or None
+        load_hook the stack's load.StackHook of each measured window, or None
     Commands go through start/run (owned, bounded, logged under cases/<name>/guest/logs);
     whatever is still running when the case ends is killed with its session.
     With case["flamegraphs"], profile() records a flamegraph of the server.
@@ -257,6 +258,7 @@ class Context:
     def __init__(self, runner, **values):
         self._runner = runner
         self.server = None
+        self.load_hook = None
         for key, value in values.items():
             setattr(self, key, value)
 
