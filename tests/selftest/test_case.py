@@ -178,7 +178,8 @@ members = [dict(owner=i, address=config["address"], state="waiting", max_buffer_
 build = dict(profile="release", opt_level="3", debug=False, debug_level="0", debug_assertions=False)
 def write():
     status = dict(schema="ntcp-mux-status-v2", address=config["address"], owners=owners, threads=owners,
-                  steering=dict(mode="rss"), build=build, members=members)
+                  steering=dict(mode="rss"), tso=dict(requested=True, active=False), build=build,
+                  members=members)
     with open(config["status"] + ".tmp", "w") as f:
         json.dump(status, f)
     os.replace(config["status"] + ".tmp", config["status"])
@@ -246,7 +247,7 @@ class NtcpStatusTest(CaseTestBase):
         self.assertTrue(status["written"])
         self.assertEqual([m["counters"] for m in status["status"]["members"]], [COUNTERS] * 4)
         self.assertEqual(record["known_limitations"], list(stacks.KNOWN_LIMITATIONS["ntcp"]))
-        self.assertEqual(record["tso"], dict(active=False, owners={str(o): False for o in range(4)}))
+        self.assertEqual(record["tso"], dict(requested=True, active=False, owners={str(o): False for o in range(4)}))
         self.assertEqual(record["deviations"], [])
         # the owners' counters were asked for before the server was stopped, and every owner answered
         snapshot = record["counter_snapshot"]

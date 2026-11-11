@@ -246,7 +246,7 @@ class ConfigureTest(unittest.TestCase):
 def ntcp_status(*members, address="198.18.0.1"):
     """An ntcp-mux-status-v2 object (stacks/ntcp/src/status.rs) with <members>."""
     return {"schema": native.NTCP_STATUS_SCHEMA, "address": address, "owners": len(members),
-            "threads": len(members), "steering": {"mode": "rss"},
+            "threads": len(members), "steering": {"mode": "rss"}, "tso": {"requested": True, "active": False},
             "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=1 << 20,
                                   tcp_segmentation=None, listening=[], counters=None, refusals=None,
                                   snapshot=None), **m)
@@ -348,20 +348,34 @@ class StatusFileTest(unittest.TestCase):
         busy = ntcp_status(finished(segmented=500, segmentation_refused=3))
         self.assertEqual((native.status_problems(busy, TOKEN), native.status_deviations(busy, TOKEN)), ([], []))
 
-    def test_tso_per_owner(self):
+    def test_tso_of_the_port_and_its_owners(self):
         segmenting = dict(max_aggregate_len=65535, max_segments=64)
-        self.assertEqual(native.tso(ntcp_status({}, {})), dict(active=False, owners={"0": False, "1": False}))
-        self.assertEqual(native.tso(ntcp_status(dict(tcp_segmentation=segmenting))),
-                         dict(active=True, owners={"0": True}))
-        mixed = ntcp_status(dict(tcp_segmentation=segmenting), {})
-        self.assertEqual(native.tso(mixed), dict(active=False, owners={"0": True, "1": False}))
-        # an owner that never started has no backend yet: unknown
+        # a device without the offloads: the port starts without, and no queue offers it
+        self.assertEqual(native.tso(ntcp_status({}, {})),
+                         dict(requested=True, active=False, owners={"0": False, "1": False}))
+        self.assertEqual(native.tso_problems(ntcp_status({}, {})), [])
+        on = ntcp_status(dict(tcp_segmentation=segmenting), dict(tcp_segmentation=segmenting))
+        on["tso"]["active"] = True
+        self.assertEqual(native.tso(on), dict(requested=True, active=True, owners={"0": True, "1": True}))
+        self.assertEqual(native.tso_problems(on), [])
+        # an owner that never started has no queue yet: unknown, and no problem
         waiting = ntcp_status({}, dict(state="waiting", max_buffer_bytes=None))
-        self.assertEqual(native.tso(waiting), dict(active=None, owners={"0": False, "1": None}))
+        self.assertEqual(native.tso(waiting)["owners"], {"0": False, "1": None})
+        self.assertEqual(native.tso_problems(waiting), [])
         # loopback-pair's peer is no owner of the server's
         peer = ntcp_status({}, dict(tcp_segmentation=segmenting))
         peer["members"][1]["address"] = "198.18.0.2"
-        self.assertEqual(native.tso(peer), dict(active=False, owners={"0": False}))
+        self.assertEqual(native.tso(peer)["owners"], {"0": False})
+
+    def test_a_queue_that_disagrees_with_the_port_fails_the_case(self):
+        segmenting = dict(max_aggregate_len=65535, max_segments=64)
+        off = ntcp_status(finished(), dict(finished(), tcp_segmentation=segmenting))
+        self.assertEqual(native.status_problems(off, TOKEN),
+                         ["ntcp owner 1: the port does not segment TCP but its queue offers it"])
+        on = ntcp_status(dict(finished(), tcp_segmentation=segmenting), finished())
+        on["tso"]["active"] = True
+        self.assertEqual(native.status_problems(on, TOKEN),
+                         ["ntcp owner 1: the port segments TCP but its queue does not offer it"])
 
 
 class DaemonReadinessTest(unittest.TestCase):

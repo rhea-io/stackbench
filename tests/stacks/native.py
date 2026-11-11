@@ -327,7 +327,7 @@ def status_problems(status, token):
     every owner runs: the counters at stop (status["members"][i]["counters"])
     also count the server's shutdown, when an owner may drop or never take in
     the packets handed to an owner that already stopped, and are only recorded."""
-    problems = []
+    problems = tso_problems(status)
     for member in owners_of(status):
         owner = f"ntcp owner {member['owner']}"
         if member["state"] != "finished" or member["counters"] is None or member["refusals"] is None:
@@ -366,15 +366,26 @@ def status_deviations(status, token):
 
 
 def tso(status):
-    """Whether each owner of <status> handed its backend TCP aggregates to segment
-    (TSO): dict(active=, owners={owner: bool or None}), an owner's None if it
-    never started (no budget yet); active is True only if every owner's was,
-    None if any never started. The aggregates sent and refused are in its
-    counters (segmented, segmentation_refused)."""
+    """Whether the server of <status> segmented TCP (TSO): dict(requested=, active=,
+    owners={owner: bool or None}). requested and active are the status header's
+    "tso": whether the shim asked its port for it (DPDK does) and whether the port
+    took it (ntcp's Port::tcp_segmentation; a device without the offloads starts
+    without). owners tells whether each owner's queue offered it to ntcp, None
+    for an owner that never started. The aggregates sent and refused are in the
+    owners' counters (segmented, segmentation_refused)."""
     owners = {str(m["owner"]): None if m["max_buffer_bytes"] is None else m["tcp_segmentation"] is not None
               for m in owners_of(status)}
-    active = None if None in owners.values() else all(owners.values())
-    return dict(active=active, owners=owners)
+    return dict(requested=status["tso"]["requested"], active=status["tso"]["active"], owners=owners)
+
+
+def tso_problems(status):
+    """Owners of <status> whose queue disagrees with the port on TSO: ntcp opts
+    every queue of a segmenting port in when it is attached, so either way the
+    shim is broken."""
+    active = status["tso"]["active"]
+    return [f"ntcp owner {owner}: the port {'segments' if active else 'does not segment'} TCP "
+            f"but its queue {'does not offer' if active else 'offers'} it"
+            for owner, offered in tso(status)["owners"].items() if offered is not None and offered != active]
 
 
 def probe_runtime(stack, owners, out, paths):
