@@ -2965,6 +2965,11 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         (Some(4), Some(5))
     );
     assert_eq!(end["steering"]["mode"], "loopback");
+    // The loopback link segments nothing, and the shim asks it for nothing.
+    assert_eq!(
+        end["tso"],
+        serde_json::json!({"requested": false, "active": false})
+    );
     assert_eq!(end["build"]["debug_assertions"], cfg!(debug_assertions));
     let members = end["members"].as_array().unwrap();
     assert_eq!(members.len(), OWNERS + 1);

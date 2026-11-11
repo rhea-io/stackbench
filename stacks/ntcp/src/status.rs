@@ -5,6 +5,7 @@
 //!
 //! {"schema": "ntcp-mux-status-v2", "address": "198.18.0.1", "owners": 2,
 //!  "threads": 2, "steering": {"mode": "rss", ...},
+//!  "tso": {"requested": true, "active": false},
 //!  "build": {"profile": "release", "opt_level": "3", "debug": false,
 //!            "debug_level": "0" | null, "debug_assertions": false},
 //!  "max_connections_per_owner": 1024,
@@ -27,6 +28,10 @@
 //! (ntcp's `Network::counters` of the owner) and "refusals" (the calls the
 //! shim failed with EMFILE or ENOMEM on the owner) are filled in when the
 //! owner finishes (ntcp_mux_thread_fini).
+//!
+//! "tso" tells whether the shim asked its port for TCP segmentation (DPDK
+//! does, the loopback link segments nothing) and whether the port took it:
+//! then every owner's queue offers it ("tcp_segmentation" of its member).
 //!
 //! "build" is what Cargo built the shim as (build.rs): its profile and
 //! optimization level, whether it carries debug info, the debug-info level

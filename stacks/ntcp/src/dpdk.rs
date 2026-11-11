@@ -13,6 +13,20 @@
 //! hash would hand off most segments. Traffic RSS does not hash, ARP
 //! included, lands on queue 0, whose owner hands ARP to the shared table.
 //!
+//! TCP segmentation. The port asks for TSO (PortConfig::tcp_segmentation):
+//! ntcp enables it where the device offers TCP_TSO, TCP_CKSUM and
+//! IPV4_CKSUM and every queue passes its check, and then opts each queue
+//! in when its owner attaches it, before the owner's buffer budget and
+//! Network read the queue's capabilities. A device without it starts
+//! without it, and every segment leaves alone (Started::tcp_segmentation
+//! and the status file tell). The mbufs keep ntcp's defaults, as its
+//! dpdk_echo does: 2048 octets of data room after the headroom (above the
+//! 74 an aggregate's headers need in its first mbuf) and 4095 per queue,
+//! of which the rings hold 2048; an aggregate of up to 64 KiB is a chain of
+//! at most 32 of them until the device sent it, so about 63 aggregates
+//! fit in flight per queue, and one the pool cannot hold waits
+//! (WouldBlock) until the ring drains.
+//!
 //! EAL pins the calling thread to the main lcore's CPU; the caller's
 //! affinity is restored afterwards. Each owner pins its own thread before it
 //! attaches its queue, which registers the thread with EAL on its CPU set.
@@ -35,6 +49,8 @@ pub struct Started {
     /// Each RX ring's descriptors: the packets an owner's handoff inbox
     /// holds, as many as its ring would have.
     pub rx_desc: u16,
+    /// Whether the port segments TCP: every attached queue takes aggregates.
+    pub tcp_segmentation: bool,
     _port: Port,
 }
 
@@ -164,6 +180,9 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
     // ntcp answers ARP itself: unmatched traffic reaches queue 0.
     port_config.isolate = false;
     port_config.rss = owners > 1;
+    // Where the device offers it; Port::tcp_segmentation tells. Fixed for
+    // the port's life, as its MTU and pools are.
+    port_config.tcp_segmentation = true;
     let port = Port::start(eal, port_config.clone())
         .map_err(|e| failed(format!("start DPDK port {device}"), e))?;
     let mac = port
@@ -217,6 +236,7 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
         Started {
             neighbors,
             rx_desc: port_config.rx_desc,
+            tcp_segmentation: port.tcp_segmentation(),
             _port: port,
         },
         queues,

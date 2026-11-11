@@ -377,6 +377,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
         #[cfg(feature = "dpdk")]
         Io::Dpdk => {
             let (port, queues, steering) = dpdk::start(&config)?;
+            let tso = json!({"requested": true, "active": port.tcp_segmentation});
             debug_assert_eq!(queues.len(), owners);
             let flows = shared_flows(
                 steering.ownership,
@@ -395,7 +396,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
                 active: AtomicUsize::new(0),
                 port: Some(port),
             };
-            global.status = status(&global.config, steering.description)?;
+            global.status = status(&global.config, steering.description, tso)?;
             global
         }
         #[cfg(not(feature = "dpdk"))]
@@ -408,13 +409,18 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
     };
     if global.config.io == Io::LoopbackPair {
         // Every frame of the address lands on owner 0's link.
-        global.status = status(&global.config, json!({"mode": "loopback"}))?;
+        let tso = json!({"requested": false, "active": false});
+        global.status = status(&global.config, json!({"mode": "loopback"}), tso)?;
     }
     Ok(global)
 }
 
 /// The status file of `config`, if it names one, written at once.
-fn status(config: &Config, steering: Value) -> Result<Option<Arc<Status>>, (i32, String)> {
+fn status(
+    config: &Config,
+    steering: Value,
+    tso: Value,
+) -> Result<Option<Arc<Status>>, (i32, String)> {
     let Some(path) = &config.status else {
         return Ok(None);
     };
@@ -423,6 +429,7 @@ fn status(config: &Config, steering: Value) -> Result<Option<Arc<Status>>, (i32,
     header.insert("owners".into(), config.owners.into());
     header.insert("threads".into(), config.threads().into());
     header.insert("steering".into(), steering);
+    header.insert("tso".into(), tso);
     header.insert("build".into(), status::build());
     header.insert(
         "max_connections_per_owner".into(),
