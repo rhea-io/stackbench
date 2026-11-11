@@ -41,10 +41,14 @@ int mux_init(struct mux_initializer *init)
 }
 int mux_fini(void) { return result(ntcp_mux_fini()) < 0 ? -1 : 0; }
 
-static int one_owner_per_address(const char *what, long requested, int configured)
+/* The configured owners share one address whose flows ntcp divides among them
+ * by hash: a flow belongs to its owner whether or not that owner runs, so every
+ * configured owner runs (one per port queue), and no other. */
+static int every_configured_owner(const char *what, long requested, int configured)
 {
-    fprintf(stderr, "socket-mux ntcp: %s %ld with %d configured addresses: "
-            "ntcp serves one owner per configured address\n", what, requested, configured);
+    fprintf(stderr, "socket-mux ntcp: %s %ld with %d configured owners: "
+            "ntcp runs exactly its configured owners, which share one address\n",
+            what, requested, configured);
     return fail(ENOTSUP);
 }
 int mux_ntcp_owners(unsigned count)
@@ -54,7 +58,7 @@ int mux_ntcp_owners(unsigned count)
         fprintf(stderr, "socket-mux ntcp: %u owners requested before mux_init succeeded\n", count);
         return fail(ENOTSUP);
     }
-    return count == (unsigned)owners ? 0 : one_owner_per_address("owner count", count, owners);
+    return count == (unsigned)owners ? 0 : every_configured_owner("owner count", count, owners);
 }
 /* The shim pins the owner to its configured CPU and builds its Network. */
 int mux_thread_init(BACKEND_THREAD_INITIALIZER *init)
@@ -62,7 +66,7 @@ int mux_thread_init(BACKEND_THREAD_INITIALIZER *init)
     if (!init || init->index < 0) return fail(EINVAL);
     if (owner >= 0) return owner == init->index ? 0 : fail(EBUSY);
     int owners = ntcp_mux_owner_count();
-    if (owners && init->index >= owners) return one_owner_per_address("owner", init->index, owners);
+    if (owners && init->index >= owners) return every_configured_owner("owner", init->index, owners);
     int rc = ntcp_mux_thread_init(init->index);
     if (rc < 0) return fail(-rc);
     owner = init->index;

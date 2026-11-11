@@ -329,7 +329,8 @@ int main(void)
     int file = mkstemp(path);
     CHECK(file >= 0);
     static const char config[] =
-        "{\"io\": \"loopback-pair\", \"addresses\": [\"" CLIENT "\", \"" SERVER "\"],\n"
+        "{\"io\": \"loopback-pair\", \"address\": \"" CLIENT "\", \"owners\": 1,\n"
+        " \"peer\": \"" SERVER "\",\n"
         " \"prefix_len\": 24, \"mtu\": 1500, \"max_connections\": 16}\n";
     CHECK(write(file, config, sizeof config - 1) == (ssize_t)(sizeof config - 1));
     CHECK(close(file) == 0);
@@ -348,7 +349,7 @@ int main(void)
     FAILS(mux_init(&init), EBUSY);
     CHECK(mux_backend == MUX_BACKEND_NTCP);
 
-    /* One owner per configured address: other owner counts are refused. */
+    /* Exactly the configured owner threads: other owner counts are refused. */
     CHECK(mux_ntcp_owners(2) == 0);
     FAILS(mux_ntcp_owners(1), ENOTSUP);
     FAILS(mux_ntcp_owners(3), ENOTSUP);

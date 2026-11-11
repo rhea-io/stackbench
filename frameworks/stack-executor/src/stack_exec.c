@@ -309,7 +309,7 @@ int stack_workers_start(struct stack_worker_group **out, unsigned count,
             !(stack_worker_capabilities() & STACK_WORKER_THREAD_AFFINITY)) return -ENOTSUP;
     }
 #if defined(USE_NTCP)
-    /* No stack thread: each worker drives its own owner, one per address. */
+    /* No stack thread: each worker drives its own owner, every configured one. */
     int owners = stack_exec_backend_owners(count);
     if (owners) return owners;
 #endif

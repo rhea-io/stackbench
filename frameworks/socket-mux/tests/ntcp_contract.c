@@ -31,7 +31,7 @@
 #define PORT 5000
 #define CLOSED_PORT 5001
 #define WATCHDOG_SECONDS 60
-#define RULE "ntcp serves one owner per configured address"
+#define RULE "ntcp runs exactly its configured owners"
 #define TAG 0x7a6b5c4d3e2f1001ull
 
 #define CHECK(cond)                                                            \
@@ -139,7 +139,8 @@ static void write_config(const char *extra)
 {
     char text[1024];
     int n = snprintf(text, sizeof text,
-                     "{\"io\": \"loopback-pair\", \"addresses\": [\"" CLIENT "\", \"" SERVER "\"],\n"
+                     "{\"io\": \"loopback-pair\", \"address\": \"" CLIENT "\", \"owners\": 1,\n"
+                     " \"peer\": \"" SERVER "\",\n"
                      " \"prefix_len\": 24, \"mtu\": 1500, \"max_connections\": 16%s}\n", extra);
     CHECK(n > 0 && (size_t)n < sizeof text);
     write_text(config_path, sizeof config_path, text, (size_t)n);
@@ -335,7 +336,7 @@ static void expect_text(const char *what, const char *text, size_t n, int expect
     expect_init(what, path, expected);
     CHECK(unlink(path) == 0);
 }
-#define ADDRESSES "\"addresses\": [\"" CLIENT "\", \"" SERVER "\"]"
+#define ADDRESSES "\"address\": \"" CLIENT "\", \"owners\": 1, \"peer\": \"" SERVER "\""
 #define REST "\"prefix_len\": 24, \"mtu\": 1500, \"max_connections\": 16"
 static void case_config(void)
 {
@@ -346,16 +347,20 @@ static void case_config(void)
         {"no io", "{" ADDRESSES ", " REST "}"},
         {"an unknown io", "{\"io\": \"carrier-pigeon\", " ADDRESSES ", " REST "}"},
         {"an io that is no string", "{\"io\": 1, " ADDRESSES ", " REST "}"},
-        {"no addresses", "{\"io\": \"loopback-pair\", " REST "}"},
-        {"loopback-pair with one address",
-         "{\"io\": \"loopback-pair\", \"addresses\": [\"" CLIENT "\"], " REST "}"},
-        {"loopback-pair with three addresses",
-         "{\"io\": \"loopback-pair\", \"addresses\": [\"" CLIENT "\", \"" SERVER
-         "\", \"198.18.0.3\"], " REST "}"},
+        {"no address", "{\"io\": \"loopback-pair\", \"owners\": 1, \"peer\": \"" SERVER "\", " REST "}"},
+        {"the former address list",
+         "{\"io\": \"loopback-pair\", \"addresses\": [\"" CLIENT "\", \"" SERVER "\"], " REST "}"},
+        {"no owners", "{\"io\": \"loopback-pair\", \"address\": \"" CLIENT "\", \"peer\": \"" SERVER "\", "
+         REST "}"},
+        {"zero owners", "{\"io\": \"loopback-pair\", \"address\": \"" CLIENT "\", \"owners\": 0, \"peer\": \""
+         SERVER "\", " REST "}"},
+        {"loopback-pair without a peer",
+         "{\"io\": \"loopback-pair\", \"address\": \"" CLIENT "\", \"owners\": 1, " REST "}"},
         {"loopback-pair with a pci",
          "{\"io\": \"loopback-pair\", \"pci\": \"0000:00:03.0\", " ADDRESSES ", " REST "}"},
         {"a malformed address",
-         "{\"io\": \"loopback-pair\", \"addresses\": [\"" CLIENT "\", \"198.18.0.256\"], " REST "}"},
+         "{\"io\": \"loopback-pair\", \"address\": \"" CLIENT "\", \"owners\": 1, \"peer\": \"198.18.0.256\", "
+         REST "}"},
         {"prefix_len 33",
          "{\"io\": \"loopback-pair\", " ADDRESSES
          ", \"prefix_len\": 33, \"mtu\": 1500, \"max_connections\": 16}"},
@@ -701,7 +706,7 @@ static void case_errors(void)
 
     init_pair("");
     nonowner_calls();
-    /* Another owner count than the two addresses: ENOTSUP, the rule on stderr. */
+    /* Another owner count than the two owner threads: ENOTSUP, the rule on stderr. */
     REFUSED_BY_RULE(mux_ntcp_owners(0));
     REFUSED_BY_RULE(mux_ntcp_owners(1));
     REFUSED_BY_RULE(mux_ntcp_owners(3));
