@@ -161,6 +161,104 @@ class ServeTest(CaseTestBase):
         self.assertTrue(record["cleanup"]["passed"])
 
 
+# A server that keeps ntcp's status file as the shim does (stacks/ntcp/src/status.rs): its owners
+# listen one after another (the last only after `late` seconds, or never), and at SIGTERM each finishes
+# with FAKE_COUNTERS.
+NTCP_SERVER = """
+import json, os, signal, sys, time
+config = json.load(open(os.environ["NTCP_MUX_CONFIG"]))
+owners, port, late = config["owners"], int(os.environ["FAKE_PORT"]), float(os.environ["FAKE_LATE"])
+members = [dict(owner=i, address=config["address"], state="waiting", listening=[], counters=None, refusals=None)
+           for i in range(owners)]
+def write():
+    status = dict(schema="ntcp-mux-status-v1", address=config["address"], owners=owners, threads=owners,
+                  steering=dict(mode="rss"), members=members)
+    with open(config["status"] + ".tmp", "w") as f:
+        json.dump(status, f)
+    os.replace(config["status"] + ".tmp", config["status"])
+def stop(*_):
+    for m in members:
+        m.update(state="finished", listening=[], counters=json.loads(os.environ["FAKE_COUNTERS"]),
+                 refusals=dict(emfile=0, enomem=0))
+    write()
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+write()
+for m in members[:-1]:
+    m.update(state="running", listening=[port])
+members[-1]["state"] = "running"
+write()
+print("ready", flush=True)
+if late >= 0:
+    time.sleep(late)
+    members[-1]["listening"] = [port]
+    write()
+time.sleep(600)
+"""
+COUNTERS = dict(received=10, transmitted=10, discarded=0, backend_backpressure=0, handed_off=1,
+                handoffs_received=1, handoffs_dropped=0, listen_overflows=0, listen_drops=0,
+                time_wait_connections=4)
+
+
+class NtcpStatusTest(CaseTestBase):
+    """ntcp's status file: the server is ready once every owner listens, its counters are recorded and judged."""
+
+    class Probing(FakePlugin):
+        def __init__(self, code=None):
+            super().__init__(code or NTCP_SERVER)
+            self.unserved_at_probe = []
+
+        def ready(self, ctx):
+            status = case.stack_native.server_status(ctx.native)
+            self.unserved_at_probe.append(None if status is None else case.stack_native.unserved(status, ctx.ports))
+            return super().ready(ctx)
+
+    def run_ntcp(self, guest_plugin, late=0.3, budget=None, **counters):
+        self.hugepages("ntcp")
+        os.environ.update(FAKE_PORT="7007", FAKE_LATE=str(late), FAKE_COUNTERS=json.dumps(dict(COUNTERS, **counters)))
+        self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("FAKE_PORT", "FAKE_LATE", "FAKE_COUNTERS")])
+        return self.run_case(case_spec("ntcp", 4, ports=(7007,), budget=budget), guest_plugin)
+
+    def test_ready_only_once_every_owner_listens_and_the_counters_are_recorded(self):
+        fake = self.Probing()
+        record = self.run_ntcp(fake)
+        self.assertTrue(record["passed"], record)
+        # the server prints 'ready', which the plugin's probe takes, before its last owner listens, 0.3 s
+        # later: only the status file held the case back until every owner served the port
+        self.assertEqual(fake.unserved_at_probe[-1], [])
+        self.assertGreaterEqual(record["steps"]["ready"], 0.3)
+        status = record["server_status"]
+        self.assertTrue(status["written"])
+        self.assertEqual([m["counters"] for m in status["status"]["members"]], [COUNTERS] * 4)
+        self.assertEqual(record["known_limitations"], list(stacks.KNOWN_LIMITATIONS["ntcp"]))
+
+    def test_dropped_handoffs_and_listen_drops_fail_the_case(self):
+        record = self.run_ntcp(self.Probing(), late=0, handoffs_dropped=2, listen_drops=1)
+        self.assertFalse(record["passed"])
+        for owner in range(4):
+            self.assertIn(f"ntcp owner {owner}: handoffs_dropped = 2", record["problems"])
+            self.assertIn(f"ntcp owner {owner}: listen_drops = 1", record["problems"])
+
+    def test_an_owner_that_never_listens_is_never_ready(self):
+        record = self.run_ntcp(self.Probing(), late=-1, budget=dict(ready=1, client=30, stop=10, refuse=10))
+        self.assertFalse(record["passed"])
+        self.assertIn("not ready in 1 s; owner 3 does not listen on 7007", record["error"])
+
+    def test_a_server_without_the_shim_writes_no_status_and_is_not_gated(self):
+        # ntcp-lab's dpdk_echo: an ntcp case whose server never runs the shim
+        fake = self.Probing(NO_SOCKET)
+        record = self.run_ntcp(fake)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(set(fake.unserved_at_probe), {None})
+        self.assertFalse(record["server_status"]["written"])
+        self.assertIsNone(record["server_status"]["status"])
+
+    def test_other_stacks_record_no_status_and_no_limitations(self):
+        record = self.run_case(case_spec("linux", 1), FakePlugin())
+        self.assertNotIn("server_status", record)
+        self.assertNotIn("known_limitations", record)
+
+
 class CancellationTest(CaseTestBase):
     """A cancellation signal in the case phase (benchmarks/knot/tests/mlx5_control_test.py
     GuestAndWrapperCancellationTests at fd8ed93c): during the case it fails the case after the

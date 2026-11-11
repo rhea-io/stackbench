@@ -1,7 +1,8 @@
 """Every network stack the live tests run on: the single source of truth.
 
 Host side (planning): STACKS, supported_owners(), case_kind(), native_owners(),
-requirements(), guest_roots(), framework_roots(), kernel_params().
+requirements(), guest_roots(), framework_roots(), kernel_params(),
+KNOWN_LIMITATIONS.
 Guest side: roles() (CPU roles of the 17-vCPU guest), native.configure() (a
 stack's native configuration, environment and daemon), native.daemon_ready(),
 platform (per-stack guest setup). Plugins pass in what is theirs (listen
@@ -16,13 +17,25 @@ STACKS = ("linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "
           "ntcp")
 
 # Owner counts a stack serves with. fstack and demikernel have exactly one
-# native EAL owner: they serve with one and must refuse two. ntcp gives each
-# owner a Network of its own with one IPv4 address of its own (until ntcp
-# shares one address across owners), and the harness has one server address:
-# it serves with one owner and must refuse two.
-OWNERS = {stack: (1,) if stack in ("fstack", "demikernel", "ntcp") else (1, 2) for stack in STACKS}
+# native EAL owner: they serve with one. ntcp's owners share the one server
+# address, its flows divided among them by hash (stacks/ntcp), and Linux's
+# kernel sockets have no owner limit: both also serve with four. Every other
+# stack serves with one or two.
+OWNERS = {stack: (1,) if stack in ("fstack", "demikernel") else (1, 2, 4) if stack in ("linux", "ntcp") else (1, 2)
+          for stack in STACKS}
+# Owner counts a stack must refuse when asked: the server itself must fail to
+# start with them (a refusal case). A requestable count a stack neither serves
+# nor must refuse makes no case of it.
+REFUSES = {stack: (2,) if stack in ("fstack", "demikernel") else () for stack in STACKS}
 # Owner counts a matrix may request (--workers).
-REQUESTABLE = (1, 2)
+REQUESTABLE = (1, 2, 4)
+
+# What every case on a stack records of how the stack works, beside its results.
+KNOWN_LIMITATIONS = {stack: () for stack in STACKS} | {
+    "ntcp": ("ntcp makes protocol progress (ACKs, retransmits, window updates, timers) only inside calls into the "
+             "stack. While an owner thread computes without calling in, these are delayed by the length of that "
+             "computation.",),
+}
 
 # Stacks whose server holds kernel INET sockets while serving; every other one
 # serves through its own userspace stack and holds none.
@@ -93,9 +106,12 @@ def supported_owners(stack):
 
 
 def case_kind(stack, owners):
-    """'serve' for a supported owner count, 'refuse' for a requestable one the stack must refuse."""
+    """'serve' for a supported owner count, 'refuse' for one the stack must refuse
+    (REFUSES), None for any other requestable count: no case."""
     require(owners in REQUESTABLE, f"owner count {owners!r} is not one of {REQUESTABLE}")
-    return "serve" if owners in supported_owners(stack) else "refuse"
+    if owners in supported_owners(stack):
+        return "serve"
+    return "refuse" if owners in REFUSES[stack] else None
 
 
 def native_owners(stack, owners):

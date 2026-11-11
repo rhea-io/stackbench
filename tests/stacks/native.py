@@ -5,6 +5,11 @@ a Native: the environment and extra arguments of the server, the daemon to start
 before it (or None), the network namespace the server runs in (mTCP's discovery
 namespace, else None), whether the server VF keeps its kernel address and the
 native settings it applies for the plugin's workload requirements.
+
+A stack whose server keeps a status file (Native.status: ntcp's shim,
+stacks/ntcp/src/status.rs) tells through it whether every owner serves the
+plugin's ports (unserved(), part of the server's readiness) and, once the
+server stopped, what each owner counted (status_problems()).
 """
 from dataclasses import dataclass, field
 import json
@@ -54,6 +59,11 @@ REQUIRED_SETTINGS = {
 }
 # Stacks whose runtime a plugin's check may start on its own (probe_runtime()).
 PROBE_RUNTIMES = ("caladan",)
+# ntcp's status file, in the native configuration's directory, and its schema.
+NTCP_STATUS = "ntcp-status.json"
+NTCP_STATUS_SCHEMA = "ntcp-mux-status-v1"
+# Each ntcp owner's connection limit (the address admits owners times this).
+NTCP_MAX_CONNECTIONS = 1024
 
 
 @dataclass
@@ -79,11 +89,12 @@ class Native:
     files: list = field(default_factory=list)
     requirements: list = field(default_factory=list)
     settings: dict = field(default_factory=dict)
+    status: str = None
 
     def to_json(self):
         return dict(stack=self.stack, owners=self.owners, env=self.env, args=self.args, namespace=self.namespace,
                     kernel_address=self.kernel_address, files=self.files, requirements=self.requirements,
-                    settings=self.settings,
+                    settings=self.settings, status=self.status,
                     daemon=None if self.daemon is None else dict(argv=self.daemon.argv, cpus=self.daemon.cpus))
 
 
@@ -202,11 +213,12 @@ gateway={CLIENT_ADDRESS}
                        f'"--proc-type=primary", "--huge-dir=/dev/hugepages", "--file-prefix={out.name}"]\n')
         native.env.update(LIBOS="catnip", CONFIG_PATH=config, MTU="1500", MSS="1460")
     elif stack == "ntcp":
-        # One owner per address (stacks.OWNERS): the guest has one server address.
-        require(workers == 1, f"ntcp serves one owner per address, the guest has one server address: not {workers}")
+        # The owners share the one server address, one port queue each.
+        native.status = str(out / NTCP_STATUS)
         config = write("ntcp.json", json.dumps(dict(
-            io="dpdk", pci=SERVER_PCI, addresses=[SERVER_ADDRESS], prefix_len=PREFIX, gateway=CLIENT_ADDRESS,
-            mtu=1500, cpus=roles(stack, workers)["target"], max_connections=1024)) + "\n")
+            io="dpdk", pci=SERVER_PCI, address=SERVER_ADDRESS, owners=workers, prefix_len=PREFIX,
+            gateway=CLIENT_ADDRESS, mtu=1500, cpus=roles(stack, workers)["target"],
+            max_connections=NTCP_MAX_CONNECTIONS, status=native.status)) + "\n")
         native.env["NTCP_MUX_CONFIG"] = config
     elif stack == "gvisor":
         native.env.update(GOMAXPROCS=str(workers), GVISOR_INTERFACE=server_interface,
@@ -241,6 +253,68 @@ session {{ enable use-app-socket-api }}
     else:
         require(stack == "linux", f"no native configuration for {stack!r}")
     return native
+
+
+def server_status(native):
+    """The status file of the server of <native> (Native.to_json()), read: None if
+    the stack keeps none, or the server has not written it, as a server that does
+    not run the stack's library never does (ntcp-lab's dpdk_echo). It is renamed
+    over whole, so a read sees one version."""
+    path = native.get("status")
+    if not path:
+        return None
+    try:
+        text = Path(path).read_text()
+    except FileNotFoundError:
+        return None
+    try:
+        status = json.loads(text)
+    except ValueError as error:
+        raise StackError(f"{path}: not JSON: {error}") from None
+    require(isinstance(status, dict) and status.get("schema") == NTCP_STATUS_SCHEMA,
+            f"{path}: not an {NTCP_STATUS_SCHEMA} status")
+    return status
+
+
+def owners_of(status):
+    """The members of <status> that are owners of the shared address."""
+    return [m for m in status["members"] if m["address"] == status["address"]]
+
+
+def unserved(status, ports):
+    """Why the server of <status> does not serve <ports> yet: one line per owner
+    that is not running or does not listen on every port (a connection belongs
+    to the owner its flow hashes to, which answers a SYN with a reset until it
+    listens); empty once every owner serves them."""
+    reasons = []
+    for member in owners_of(status):
+        missing = sorted(set(ports) - set(member["listening"]))
+        if member["state"] != "running":
+            reasons.append(f"owner {member['owner']} is {member['state']}")
+        elif missing:
+            reasons.append(f"owner {member['owner']} does not listen on {', '.join(map(str, missing))}")
+    return reasons
+
+
+def status_problems(status):
+    """Problems of a stopped server's <status>: an owner that did not finish
+    (no counters), handoffs dropped, SYNs a listener dropped for lack of room
+    (listen_drops, which include listen_overflows) and calls the shim refused
+    for room (EMFILE, ENOMEM): any of them invalidates the case."""
+    problems = []
+    for member in owners_of(status):
+        owner = f"ntcp owner {member['owner']}"
+        counters, refusals = member["counters"], member["refusals"]
+        if member["state"] != "finished" or counters is None or refusals is None:
+            problems.append(f"{owner} did not finish ({member['state']}): no counters")
+            continue
+        for name in ("handoffs_dropped", "listen_drops"):
+            if counters[name]:
+                problems.append(f"{owner}: {name} = {counters[name]}")
+        for name, count in sorted(refusals.items()):
+            if count:
+                problems.append(f"{owner}: {count} calls refused with {name.upper()}")
+    return problems
 
 
 def probe_runtime(stack, owners, out, paths):

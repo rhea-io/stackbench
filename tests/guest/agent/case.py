@@ -13,8 +13,12 @@ this phase. It
      server (tests/stacks/);
   4. drives the plugin (tests/harness/plugin.py): serving cases sample the
      client VF's counters around the client phase and the kernel INET sockets
-     of the server's processes during it; refusal cases start the server with
-     the requested owners and poll readiness until it exits; a case that
+     of the server's processes during it; a server whose stack keeps a status
+     file (ntcp) is ready only once every owner listens on the plugin's ports,
+     and its owners' counters are recorded after stop, a dropped handoff, a
+     SYN dropped for room or a refusal for room failing the case; refusal
+     cases start the server with the requested owners and poll readiness until
+     it exits; a case that
      measures (case["measure"]) runs the plugin's measure step after the client
      phase and its checks, before stop, and writes OUT/measure.json;
   5. cleans up, bounded and verified: processes, namespaces, Caladan's modules,
@@ -291,6 +295,9 @@ class CaseRunner:
         self.windows, self.results = [], {}
         self.record = dict(name=self.case["name"], kind=self.kind, stack=self.stack, owners=self.case["owners"],
                            native_owners=self.case["native_owners"], passed=False, problems=[], steps={})
+        if stacks.KNOWN_LIMITATIONS[self.stack]:
+            self.record["known_limitations"] = list(stacks.KNOWN_LIMITATIONS[self.stack])
+        self.unserved = []
 
     # -- steps ---------------------------------------------------------------
 
@@ -423,13 +430,32 @@ class CaseRunner:
         self.record["server"] = dict(argv=argv, pid=proc.pid, cpus=self.ctx.cpus[server.cpus])
         return proc
 
+    def server_ready(self):
+        """Whether the server serves: every owner listens on the plugin's ports, as
+        far as the stack's status file tells (stacks.native.unserved), and the
+        plugin's own probe answers."""
+        status = stack_native.server_status(self.ctx.native)
+        self.unserved = stack_native.unserved(status, self.ctx.ports) if status is not None else []
+        return not self.unserved and self.plugin.ready(self.ctx)
+
+    def server_status(self):
+        """Record the stopped server's status file, if its stack keeps one, and its problems."""
+        path = self.ctx.native.get("status")
+        if not path:
+            return []
+        status = stack_native.server_status(self.ctx.native)
+        # None: the server never wrote it, as one that does not run the stack's library.
+        self.record["server_status"] = dict(path=path, written=status is not None, status=status)
+        return [] if status is None else stack_native.status_problems(status)
+
     def serve(self):
         proc = self.start_server()
         started, end = time.monotonic(), time.monotonic() + self.budget.ready
-        while not self.plugin.ready(self.ctx):
+        while not self.server_ready():
             require(proc.poll() is None, f"the server exited ({proc.returncode}) before it was ready: "
                     f"{self.server_output()}")
-            require(time.monotonic() < end, f"the server was not ready in {self.budget.ready} s")
+            require(time.monotonic() < end, f"the server was not ready in {self.budget.ready} s"
+                    + "".join(f"; {reason}" for reason in self.unserved))
             self.sleep(POLL)
         self.record["steps"]["ready"] = round(time.monotonic() - started, 3)
         before = self.counters()
@@ -453,6 +479,7 @@ class CaseRunner:
             finally:
                 save(self.out / "measure.json", dict(windows=self.windows, results=self.results))
         problems += self.step("stop", self.plugin.stop, self.ctx) or []
+        problems += self.server_status()
         problems += self.step("verdict", self.plugin.verdict, self.ctx, result) or []
         return problems
 

@@ -28,7 +28,7 @@ class PlanTest(unittest.TestCase):
         names = [c.name for c in cases]
         self.assertEqual(names, ["stock"] + [f"{s}-{n}" for s in stacks.STACKS for n in (1, 2)])
         self.assertEqual(len(names), 25)
-        refused = ["fstack-2", "demikernel-2", "ntcp-2"]
+        refused = ["fstack-2", "demikernel-2"]
         self.assertEqual([c.name for c in cases if c.kind == "refuse"], refused)
         self.assertEqual({c.kind for c in cases if c.name not in refused}, {"serve"})
         self.assertFalse(any(c.flamegraphs for c in cases))
@@ -47,10 +47,10 @@ class PlanTest(unittest.TestCase):
             with self.assertRaisesRegex(Failure, "nope"):
                 planning.select(PLUGIN, False, selection)
 
-    def test_ntcp_serves_one_owner_and_refuses_two(self):
-        cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["ntcp"]), [1, 2])
+    def test_ntcp_serves_one_two_and_four_owners(self):
+        cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["ntcp"]), [1, 2, 4])
         self.assertEqual([(c.name, c.stack, c.owners, c.kind, c.native_owners) for c in cases],
-                         [("ntcp-1", "ntcp", 1, "serve", 1), ("ntcp-2", "ntcp", 2, "refuse", 1)])
+                         [(f"ntcp-{n}", "ntcp", n, "serve", n) for n in (1, 2, 4)])
         self.assertEqual({c.variant.attribute for c in cases}, {("benchmarks", "manticore", "ntcp")})
         requests, per_case = planning.root_requests(PLUGIN, cases, "6_12")
         self.assertEqual(requests["variant.ntcp"], (("benchmarks", "manticore", "ntcp"),
@@ -60,7 +60,6 @@ class PlanTest(unittest.TestCase):
         for case in cases:
             self.assertEqual(per_case[case.name], ["guest.system", "guest.agent", "plugin.guest", "plugin.workload",
                                                    "variant.ntcp"])
-        self.assertEqual(PLUGIN.budget(cases[1]).seconds("refuse"), 10 + 120 + 60)
 
     def test_roots_include_the_variant_and_the_workload(self):
         cases = planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2])

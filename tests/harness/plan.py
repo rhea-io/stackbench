@@ -1,7 +1,8 @@
 """The matrix plan: cases, their roots (derivations), budgets and timeouts.
 
 Cases are the plugin's variants (all, or --backend's) times the requested
-owner counts; tests/stacks/ decides each case's kind (serve or refuse). A
+owner counts; tests/stacks/ decides each case's kind (serve or refuse, or no
+case for that count). A
 case's roots are exactly the derivations its guest gets: the guest system and
 agent of the kernel, the plugin's guest roots, the variant and the passthru
 paths and framework derivations its stack needs, and the framework's profiling
@@ -77,8 +78,12 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False):
                               stacks.native_owners(variant.stack, 1)))
             continue
         for owners in workers:
+            kind = stacks.case_kind(variant.stack, owners)
+            if kind is None:  # neither served nor to be refused: no case
+                continue
             cases.append(Case(plugin.name, f"{variant.name}-{owners}", variant, owners,
-                              stacks.case_kind(variant.stack, owners), stacks.native_owners(variant.stack, owners)))
+                              kind, stacks.native_owners(variant.stack, owners)))
+    require(cases, f"{plugin.name}: no selected variant serves or must refuse owner counts {workers}")
     cases = [replace(case, flamegraphs=bool(flamegraphs and plugin.flamegraph(case)),
                      measure=bool(measure and case.kind == "serve" and plugin.measures(case))) for case in cases]
     require(not measure or any(case.measure for case in cases), f"{plugin.name} measures no case")

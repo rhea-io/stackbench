@@ -19,22 +19,32 @@ class OwnerRuleTest(unittest.TestCase):
 
     def test_supported_owner_counts(self):
         for stack in TWELVE:
-            expected = (1,) if stack in ("fstack", "demikernel", "ntcp") else (1, 2)
+            expected = (1,) if stack in ("fstack", "demikernel") else (1, 2, 4) if stack in ("linux", "ntcp") \
+                else (1, 2)
             self.assertEqual(stacks.supported_owners(stack), expected, stack)
+        self.assertEqual(stacks.REQUESTABLE, (1, 2, 4))
 
     def test_case_kind_and_native_owners(self):
-        self.assertEqual([stacks.case_kind("fstack", n) for n in (1, 2)], ["serve", "refuse"])
-        self.assertEqual([stacks.case_kind("demikernel", n) for n in (1, 2)], ["serve", "refuse"])
-        self.assertEqual([stacks.case_kind("vpp", n) for n in (1, 2)], ["serve", "serve"])
+        self.assertEqual([stacks.case_kind("fstack", n) for n in (1, 2, 4)], ["serve", "refuse", None])
+        self.assertEqual([stacks.case_kind("demikernel", n) for n in (1, 2, 4)], ["serve", "refuse", None])
+        self.assertEqual([stacks.case_kind("vpp", n) for n in (1, 2, 4)], ["serve", "serve", None])
+        self.assertEqual([stacks.case_kind("linux", n) for n in (1, 2, 4)], ["serve", "serve", "serve"])
+        # four owners make no case of a stack that does not claim them, never a refusal
+        for stack in TWELVE:
+            self.assertNotEqual(stacks.case_kind(stack, 4), "refuse", stack)
+        self.assertEqual(stacks.REFUSES, {stack: (2,) if stack in ("fstack", "demikernel") else () for stack in TWELVE})
         # A refusal case configures the stack natively for what it supports; the server must refuse.
         self.assertEqual(stacks.native_owners("fstack", 2), 1)
         self.assertEqual(stacks.native_owners("mtcp", 2), 2)
 
-    def test_ntcp_serves_one_owner_and_refuses_two(self):
-        # one IPv4 address per ntcp owner, and the guest has one server address
-        self.assertEqual(stacks.supported_owners("ntcp"), (1,))
-        self.assertEqual([stacks.case_kind("ntcp", n) for n in (1, 2)], ["serve", "refuse"])
-        self.assertEqual([stacks.native_owners("ntcp", n) for n in (1, 2)], [1, 1])
+    def test_ntcp_owners_share_the_server_address(self):
+        # the owners share the one server address (stacks/ntcp): one, two or four
+        self.assertEqual(stacks.supported_owners("ntcp"), (1, 2, 4))
+        self.assertEqual([stacks.case_kind("ntcp", n) for n in (1, 2, 4)], ["serve", "serve", "serve"])
+        self.assertEqual([stacks.native_owners("ntcp", n) for n in (1, 2, 4)], [1, 2, 4])
+        self.assertEqual(stacks.roles("ntcp", 4)["target"], [0, 1, 2, 3])
+        self.assertIn("only inside calls into the stack", stacks.KNOWN_LIMITATIONS["ntcp"][0])
+        self.assertEqual({s for s in TWELVE if stacks.KNOWN_LIMITATIONS[s]}, {"ntcp"})
         # a DPDK stack without a daemon or a kernel socket: its one owner on CPU 0
         self.assertIn("ntcp", stacks.DPDK)
         self.assertNotIn("ntcp", stacks.KERNEL_SOCKETS)
@@ -155,20 +165,22 @@ class ConfigureTest(unittest.TestCase):
 
     def test_ntcp_configuration(self):
         # stacks/ntcp/include/ntcp_mux.h: socket-mux reads the file NTCP_MUX_CONFIG names
-        for owners in (1, 2):
+        for owners in (1, 2, 4):
             with self.subTest(owners=owners):
                 ntcp = self.configure("ntcp", owners)
-                self.assertEqual((ntcp.owners, ntcp.args, ntcp.daemon, ntcp.namespace), (1, [], None, None))
+                self.assertEqual((ntcp.owners, ntcp.args, ntcp.daemon, ntcp.namespace), (owners, [], None, None))
                 self.assertEqual(list(ntcp.env), ["NTCP_MUX_CONFIG"])
                 self.assertEqual(ntcp.files, [ntcp.env["NTCP_MUX_CONFIG"]])
                 self.assertEqual(Path(ntcp.env["NTCP_MUX_CONFIG"]).name, "ntcp.json")
+                self.assertEqual(Path(ntcp.status), Path(ntcp.env["NTCP_MUX_CONFIG"]).parent / native.NTCP_STATUS)
+                self.assertEqual(ntcp.to_json()["status"], ntcp.status)
                 config = json.loads(Path(ntcp.env["NTCP_MUX_CONFIG"]).read_text())
-                self.assertEqual(config, {"io": "dpdk", "pci": "0000:00:03.0", "addresses": ["198.18.0.1"],
-                                          "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [0],
-                                          "max_connections": 1024})
-                # one address per owner, each owner on its target CPU
-                self.assertEqual(len(config["addresses"]), ntcp.owners)
-                self.assertEqual(config["cpus"], stacks.roles("ntcp", ntcp.owners)["target"])
+                # one address the owners share, each owner on its target CPU
+                self.assertEqual(config, {"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1",
+                                          "owners": owners, "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500,
+                                          "cpus": stacks.roles("ntcp", owners)["target"], "max_connections": 1024,
+                                          "status": ntcp.status})
+        self.assertIsNone(self.configure("linux", 4).status)
 
     def test_refusal_case_keeps_the_supported_native_owners(self):
         fstack = self.configure("fstack", 2)
@@ -229,6 +241,61 @@ class ConfigureTest(unittest.TestCase):
         for stack in ("tas", "seastar"):
             with self.subTest(stack=stack), self.assertRaises(stacks.StackError):
                 self.configure(stack)
+
+
+def ntcp_status(*members, address="198.18.0.1"):
+    """An ntcp-mux-status-v1 object (stacks/ntcp/src/status.rs) with <members>."""
+    return {"schema": native.NTCP_STATUS_SCHEMA, "address": address, "owners": len(members),
+            "threads": len(members), "steering": {"mode": "rss"},
+            "members": [dict(dict(owner=i, address=address, state="running", listening=[], counters=None,
+                                  refusals=None), **m) for i, m in enumerate(members)]}
+
+
+def finished(**counters):
+    return dict(state="finished", refusals=dict(emfile=0, enomem=0),
+                counters=dict(dict(handed_off=3, handoffs_received=2, handoffs_dropped=0, listen_overflows=0,
+                                   listen_drops=0, time_wait_connections=7, discarded=1), **counters))
+
+
+class StatusFileTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.path = self.tmp / native.NTCP_STATUS
+        self.native = dict(status=str(self.path))
+
+    def test_reading(self):
+        # no status file named, or none written yet (or ever, by a server without the shim)
+        self.assertIsNone(native.server_status(dict(status=None)))
+        self.assertIsNone(native.server_status(self.native))
+        self.path.write_text(json.dumps(ntcp_status({})))
+        self.assertEqual(native.server_status(self.native)["owners"], 1)
+        for text, why in (("{", "not JSON"), (json.dumps({"schema": "other"}), "not an ntcp-mux-status-v1")):
+            self.path.write_text(text)
+            with self.assertRaisesRegex(stacks.StackError, why):
+                native.server_status(self.native)
+
+    def test_ready_once_every_owner_listens_on_every_port(self):
+        waiting = ntcp_status(dict(listening=[9308, 9306]), dict(state="waiting"))
+        self.assertEqual(native.unserved(waiting, [9306, 9308]), ["owner 1 is waiting"])
+        partial = ntcp_status(dict(listening=[9306, 9308]), dict(listening=[9306]))
+        self.assertEqual(native.unserved(partial, [9306, 9308]), ["owner 1 does not listen on 9308"])
+        self.assertEqual(native.unserved(ntcp_status(*[dict(listening=[9306, 9308, 22])] * 4), [9306, 9308]), [])
+        # loopback-pair's peer, on another address, is no owner of the server's
+        peer = ntcp_status(dict(listening=[80]), {})
+        peer["members"][1]["address"] = "198.18.0.2"
+        self.assertEqual(native.unserved(peer, [80]), [])
+
+    def test_counters_that_invalidate_a_case(self):
+        self.assertEqual(native.status_problems(ntcp_status(finished(), finished())), [])
+        # time_wait_connections and the other counters are only recorded
+        self.assertEqual(native.status_problems(ntcp_status(finished(time_wait_connections=900, discarded=50))), [])
+        bad = ntcp_status(finished(handoffs_dropped=2), finished(listen_drops=5, listen_overflows=5),
+                          dict(finished(), refusals=dict(emfile=1, enomem=3)), dict(state="running"))
+        self.assertEqual(native.status_problems(bad), [
+            "ntcp owner 0: handoffs_dropped = 2", "ntcp owner 1: listen_drops = 5",
+            "ntcp owner 2: 1 calls refused with EMFILE", "ntcp owner 2: 3 calls refused with ENOMEM",
+            "ntcp owner 3 did not finish (running): no counters"])
 
 
 class DaemonReadinessTest(unittest.TestCase):

@@ -1118,6 +1118,17 @@ class VariantRootsTest(unittest.TestCase):
         cases = planning.make_cases(FakeHostPlugin(), FakeHostPlugin.variants, [1], flamegraphs=True)
         self.assertFalse(any(c.flamegraphs for c in cases))
 
+    def test_an_owner_count_a_stack_neither_serves_nor_must_refuse_makes_no_case(self):
+        host = FakeHostPlugin()
+        cases = planning.make_cases(host, host.variants, [1, 2, 4])
+        self.assertEqual([(c.name, c.kind, c.native_owners) for c in cases],
+                         [("stock", "serve", 1), ("linux-1", "serve", 1), ("linux-2", "serve", 2),
+                          ("linux-4", "serve", 4), ("fstack-1", "serve", 1), ("fstack-2", "refuse", 1)])
+        # a selection without any case is refused, not run empty
+        with self.assertRaisesRegex(Failure, "no selected variant serves or must refuse owner counts \\[4\\]"):
+            planning.make_cases(host, list(host.variants[2:]), [4])
+        self.assertEqual(planning.parse_workers("1,2,4"), [1, 2, 4])
+
     def test_passthru_entries_are_validated(self):
         class Broken(self.Profiling):
             name = "broken"
