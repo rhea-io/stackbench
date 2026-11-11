@@ -1,18 +1,27 @@
 //! DPDK bring-up on the thread that calls ntcp_mux_init: EAL, one port
-//! with a queue pair per owner, each owner's IPv4 address steered to its
-//! queue, and one ARP neighbor table shared by the owners.
+//! with a queue pair per owner, the ownership of the shared address's flows
+//! and one ARP neighbor table shared by the owners.
 //!
-//! The port is not isolated: traffic no flow matches, ARP included, lands
-//! on queue 0, whose owner hands ARP to the shared table. EAL pins the
-//! calling thread to the main lcore's CPU; the caller's affinity is
-//! restored afterwards. Each owner pins its own thread before it attaches
-//! its queue, which registers the thread with EAL on its CPU set.
+//! Steering. The port is not isolated and has no flow rules: a rule for the
+//! address would take its traffic away from RSS. With one owner its one
+//! queue receives everything. With more, the port spreads by RSS and the
+//! owners' ownership (FlowOwnership::Hash) mirrors the key and redirection
+//! table read back from the device after start, each entry's queue naming
+//! its owner, so a TCP segment arrives at the owner of its flow; what lands
+//! elsewhere (ICMP errors, fragments) is handed off. A device whose RSS
+//! cannot be mirrored fails ntcp_mux_init: spreading by RSS with another
+//! hash would hand off most segments. Traffic RSS does not hash, ARP
+//! included, lands on queue 0, whose owner hands ARP to the shared table.
+//!
+//! EAL pins the calling thread to the main lcore's CPU; the caller's
+//! affinity is restored afterwards. Each owner pins its own thread before it
+//! attaches its queue, which registers the thread with EAL on its CPU set.
 
 use crate::config::Config;
-use ntcp_io_dpdk::{Eal, Flow, Port, PortConfig, QueueHandle};
-use ntcp_native::{SharedNeighborLimits, SharedNeighbors};
+use ntcp_io_dpdk::{Eal, Port, PortConfig, QueueHandle, Rss, RssAlgorithm};
+use ntcp_native::{DEFAULT_FLOW_KEY, FlowOwnership, SharedNeighborLimits, SharedNeighbors};
+use serde_json::{Value, json};
 use std::io;
-use std::sync::Mutex;
 
 /// Dynamic ARP entries of the port's shared table.
 const NEIGHBOR_ENTRIES: usize = 64;
@@ -23,8 +32,17 @@ const NEIGHBOR_REPLIES: usize = 16;
 /// The started port; kept until ntcp_mux_fini, after every owner.
 pub struct Started {
     pub neighbors: SharedNeighbors,
-    _flows: Mutex<Vec<Flow>>,
+    /// Each RX ring's descriptors: the packets an owner's handoff inbox
+    /// holds, as many as its ring would have.
+    pub rx_desc: u16,
     _port: Port,
+}
+
+/// How the owners divide the address's flows, and what the status file
+/// tells of it.
+pub struct Steering {
+    pub ownership: FlowOwnership,
+    pub description: Value,
 }
 
 fn affinity() -> io::Result<libc::cpu_set_t> {
@@ -70,9 +88,59 @@ pub fn eal_args(config: &Config, cpu: usize) -> Vec<String> {
     args
 }
 
-/// Start the port of `config` and take each owner's queue.
-pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>), (i32, String)> {
-    let owners = config.addresses.len();
+/// The owners' ownership mirroring the device's RSS: Toeplitz over IPv4
+/// TCP addresses and ports, a key that covers them, and a table of a
+/// power-of-two length that names every owner's queue and no other.
+pub fn mirror(rss: &Rss, owners: usize) -> Result<Steering, String> {
+    match rss.algorithm {
+        RssAlgorithm::Toeplitz => {}
+        // mlx5 does not report its function, Toeplitz; the handoff
+        // counters show a wrong guess.
+        RssAlgorithm::Default => crate::diagnose(
+            "RSS",
+            "the device does not report its hash function: assuming Toeplitz \
+             (mlx5's); handed_off in the status file shows a wrong guess",
+        ),
+        other => return Err(format!("the device hashes with {other:?}, not Toeplitz")),
+    }
+    if !rss.ipv4_tcp {
+        return Err("the device does not hash IPv4 TCP ports".into());
+    }
+    if rss.key.len() < 16 {
+        return Err(format!("the RSS key has only {} octets", rss.key.len()));
+    }
+    if !rss.reta.len().is_power_of_two() {
+        return Err(format!(
+            "the redirection table has {} entries",
+            rss.reta.len()
+        ));
+    }
+    if rss.reta.iter().any(|&queue| usize::from(queue) >= owners) {
+        return Err("the redirection table names a queue no owner drives".into());
+    }
+    if let Some(owner) = (0..owners).find(|&o| !rss.reta.iter().any(|&q| usize::from(q) == o)) {
+        return Err(format!(
+            "the redirection table never names owner {owner}'s queue"
+        ));
+    }
+    Ok(Steering {
+        ownership: FlowOwnership::Hash {
+            key: rss.key.clone(),
+            table: rss.reta.iter().map(|&q| usize::from(q)).collect(),
+        },
+        description: json!({
+            "mode": "rss",
+            "algorithm": format!("{:?}", rss.algorithm),
+            "key_octets": rss.key.len(),
+            "table": rss.reta,
+        }),
+    })
+}
+
+/// Start the port of `config`, take each owner's queue and fix the
+/// ownership of the address's flows.
+pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (i32, String)> {
+    let owners = config.owners;
     let original = affinity().map_err(|e| failed("sched_getaffinity".into(), e))?;
     let cpu = match &config.cpus {
         Some(cpus) => cpus[0],
@@ -95,11 +163,38 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>), (i32, Strin
     port_config.mtu = config.mtu;
     // ntcp answers ARP itself: unmatched traffic reaches queue 0.
     port_config.isolate = false;
-    let port = Port::start(eal, port_config)
+    port_config.rss = owners > 1;
+    let port = Port::start(eal, port_config.clone())
         .map_err(|e| failed(format!("start DPDK port {device}"), e))?;
     let mac = port
         .mac_address()
         .map_err(|e| failed("read the port's MAC address".into(), e))?;
+    // Fixed before any owner joins, for the port's life.
+    let steering = if owners == 1 {
+        Steering {
+            ownership: FlowOwnership::Hash {
+                key: DEFAULT_FLOW_KEY.to_vec(),
+                table: vec![0],
+            },
+            description: json!({"mode": "single-queue"}),
+        }
+    } else {
+        let rss = port
+            .rss()
+            .map_err(|e| failed("read the port's RSS state".into(), e))?
+            .ok_or((
+                libc::ENOTSUP,
+                format!("DPDK port {device} spreads nothing by RSS over {owners} queues"),
+            ))?;
+        mirror(&rss, owners).map_err(|why| {
+            (
+                libc::ENOTSUP,
+                format!(
+                    "the RSS of DPDK port {device} cannot be mirrored by {owners} owners: {why}"
+                ),
+            )
+        })?
+    };
     let neighbors = SharedNeighbors::new(
         mac,
         1_000_000_000,
@@ -112,15 +207,6 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>), (i32, Strin
         },
     )
     .map_err(|e| (libc::EINVAL, format!("ntcp shared neighbor table: {e}")))?;
-    let mut flows = Vec::with_capacity(owners);
-    for (queue, &address) in config.addresses.iter().enumerate() {
-        match port.steer_ipv4(address, queue as u16) {
-            Ok(flow) => flows.push(flow),
-            // Without isolation a single queue receives everything.
-            Err(_) if owners == 1 => {}
-            Err(e) => return Err(failed(format!("steer {address} to queue {queue}"), e)),
-        }
-    }
     let queues = (0..owners as u16)
         .map(|queue| {
             port.take_queue(queue)
@@ -130,10 +216,11 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>), (i32, Strin
     Ok((
         Started {
             neighbors,
-            _flows: Mutex::new(flows),
+            rx_desc: port_config.rx_desc,
             _port: port,
         },
         queues,
+        steering,
     ))
 }
 
@@ -144,7 +231,7 @@ mod tests {
     #[test]
     fn eal_gets_the_device_in_memory_and_one_lcore() {
         let config = Config::parse(
-            r#"{"io": "dpdk", "pci": "0000:00:03.0", "addresses": ["198.18.0.1"],
+            r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 1,
                 "prefix_len": 24, "mtu": 1500, "max_connections": 4,
                 "eal_args": ["--log-level=8"]}"#,
         )
@@ -159,5 +246,59 @@ mod tests {
                 "--log-level=8"
             ]
         );
+    }
+
+    fn rss(algorithm: RssAlgorithm, reta: Vec<u16>) -> Rss {
+        Rss {
+            key: (0..40).collect(),
+            algorithm,
+            ipv4_tcp: true,
+            ipv4: true,
+            ipv4_fragments: true,
+            reta,
+        }
+    }
+
+    #[test]
+    fn ownership_mirrors_the_device_key_and_table() {
+        let steering = mirror(
+            &rss(RssAlgorithm::Toeplitz, vec![0, 1, 2, 3, 0, 1, 2, 3]),
+            4,
+        )
+        .unwrap();
+        assert_eq!(
+            steering.ownership,
+            FlowOwnership::Hash {
+                key: (0..40).collect(),
+                table: vec![0, 1, 2, 3, 0, 1, 2, 3],
+            }
+        );
+        assert_eq!(steering.description["mode"], "rss");
+        assert_eq!(steering.description["key_octets"], 40);
+        // mlx5 reports no function: assumed Toeplitz.
+        assert!(mirror(&rss(RssAlgorithm::Default, vec![0, 1]), 2).is_ok());
+    }
+
+    #[test]
+    fn rss_that_cannot_be_mirrored_is_refused() {
+        let mut short = rss(RssAlgorithm::Toeplitz, vec![0, 1]);
+        short.key.truncate(8);
+        let mut ports = rss(RssAlgorithm::Toeplitz, vec![0, 1]);
+        ports.ipv4_tcp = false;
+        for (state, owners, why) in [
+            (rss(RssAlgorithm::SimpleXor, vec![0, 1]), 2, "not Toeplitz"),
+            (ports, 2, "IPv4 TCP"),
+            (short, 2, "8 octets"),
+            (rss(RssAlgorithm::Toeplitz, vec![0, 1, 0]), 2, "3 entries"),
+            (
+                rss(RssAlgorithm::Toeplitz, vec![0, 1, 2, 3]),
+                2,
+                "no owner drives",
+            ),
+            (rss(RssAlgorithm::Toeplitz, vec![0, 0, 1, 1]), 4, "owner 2"),
+        ] {
+            let error = mirror(&state, owners).err().unwrap();
+            assert!(error.contains(why), "{why}: {error}");
+        }
     }
 }

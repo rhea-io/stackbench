@@ -1,6 +1,7 @@
-//! The C ABI on two owner threads over the loopback pair: owner 0 is
-//! 198.18.0.1, owner 1 is 198.18.0.2, joined by an AF_UNIX datagram pair
-//! that carries raw IPv4 packets. No DPDK and no hardware.
+//! The C ABI on owner threads over the loopback link: owners 0 to N-1
+//! share 198.18.0.1 and owner N, the peer, is 198.18.0.2, joined by
+//! AF_UNIX datagram pairs that carry raw IPv4 packets. Most tests take one
+//! owner and the peer (owners 0 and 1). No DPDK and no hardware.
 //!
 //! The stack is process-wide, so the tests take turns.
 
@@ -13,8 +14,8 @@ use std::time::{Duration, Instant};
 
 const A: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 const B: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
-const LOOPBACK: &str = r#"{"io": "loopback-pair", "addresses": ["198.18.0.1", "198.18.0.2"],
-    "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#;
+const LOOPBACK: &str = r#"{"io": "loopback-pair", "address": "198.18.0.1", "owners": 1,
+    "peer": "198.18.0.2", "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#;
 const PATIENCE: Duration = Duration::from_secs(10);
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -655,16 +656,18 @@ fn a_malformed_configuration_is_einval() {
     let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for (name, text) in [
         ("json", "{\"io\": "),
-        ("io", r#"{"addresses": ["198.18.0.1", "198.18.0.2"]}"#),
+        ("io", r#"{"address": "198.18.0.1", "owners": 1}"#),
         (
-            "three",
-            r#"{"io": "loopback-pair", "addresses": ["198.18.0.1", "198.18.0.2", "198.18.0.3"],
-                "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#,
+            "no-owners",
+            &LOOPBACK.replace("\"owners\": 1", "\"owners\": 0"),
+        ),
+        (
+            "no-peer",
+            &LOOPBACK.replace("\"peer\": \"198.18.0.2\",", ""),
         ),
         (
             "address",
-            r#"{"io": "loopback-pair", "addresses": ["198.18.0.1", "localhost"],
-                "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#,
+            &LOOPBACK.replace("\"198.18.0.2\"", "\"localhost\""),
         ),
         ("unknown", &LOOPBACK.replace("\"mtu\"", "\"mtus\"")),
     ] {
@@ -1520,8 +1523,8 @@ fn owners_are_pinned_to_their_cpus_only_when_the_configuration_names_them() {
     let allowed = affinity();
     let cpus = [allowed[0], *allowed.last().unwrap()];
     let config = format!(
-        r#"{{"io": "loopback-pair", "addresses": ["198.18.0.1", "198.18.0.2"],
-            "prefix_len": 24, "gateway": "198.18.0.254", "mtu": 1500,
+        r#"{{"io": "loopback-pair", "address": "198.18.0.1", "owners": 1,
+            "peer": "198.18.0.2", "prefix_len": 24, "gateway": "198.18.0.254", "mtu": 1500,
             "cpus": [{}, {}], "max_connections": 8, "eal_args": []}}"#,
         cpus[0], cpus[1]
     );
@@ -1589,13 +1592,17 @@ fn a_rejected_configuration_leaves_the_stack_uninitialized() {
         ("array", "[]"),
         (
             "dpdk-without-pci",
-            r#"{"io": "dpdk", "addresses": ["198.18.0.1"], "prefix_len": 24,
+            r#"{"io": "dpdk", "address": "198.18.0.1", "owners": 1, "prefix_len": 24,
                 "mtu": 1500, "max_connections": 8}"#,
         ),
         ("io-number", &LOOPBACK.replace("\"loopback-pair\"", "5")),
         (
-            "no-addresses",
-            &LOOPBACK.replace("[\"198.18.0.1\", \"198.18.0.2\"]", "[]"),
+            "no-address",
+            &LOOPBACK.replace("\"address\": \"198.18.0.1\",", ""),
+        ),
+        (
+            "status-not-a-path",
+            &LOOPBACK.replace("\"mtu\"", "\"status\": 5, \"mtu\""),
         ),
         ("mtu-string", &LOOPBACK.replace("1500", "\"1500\"")),
         ("no-max-connections", &without_max),
@@ -1609,6 +1616,10 @@ fn a_rejected_configuration_leaves_the_stack_uninitialized() {
         assert_eq!(ntcp_mux_thread_init(0), -libc::ENOTSUP, "{name}");
         assert_eq!(ntcp_mux_fini(), -libc::ENOTSUP, "{name}");
     }
+    // A status file that cannot be written fails the initialization.
+    let unwritable = LOOPBACK.replace("\"mtu\"", "\"status\": \"/nonexistent/s.json\", \"mtu\"");
+    assert_eq!(init("status-unwritable", &unwritable), -libc::ENOENT);
+    assert_eq!(ntcp_mux_owner_count(), 0);
     assert_eq!(init("valid-after", LOOPBACK), 0);
     assert_eq!(ntcp_mux_owner_count(), 2);
     assert_eq!(ntcp_mux_fini(), 0);
@@ -2742,4 +2753,225 @@ fn a_stopped_network_reports_its_connections_hung_up_with_enetdown() {
             gone_tx.send(()).unwrap();
         });
     });
+}
+
+// =============================================================================
+// Owners sharing one address
+// =============================================================================
+
+/// A configuration of `owners` owners on A and the peer on B, with a status
+/// file at `status`.
+fn shared(owners: usize, max_connections: usize, status: &std::path::Path) -> String {
+    format!(
+        r#"{{"io": "loopback-pair", "address": "198.18.0.1", "owners": {owners},
+            "peer": "198.18.0.2", "prefix_len": 24, "mtu": 1500,
+            "max_connections": {max_connections}, "status": "{}"}}"#,
+        status.display()
+    )
+}
+
+fn status_path(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "ntcp-mux-{}-{name}-status.json",
+        std::process::id()
+    ))
+}
+
+fn status(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// Run `bodies[i]` as owner i of the stack of `text`, all at once.
+fn owners_config(name: &str, text: &str, bodies: Vec<Box<dyn FnOnce() + Send + '_>>) {
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(init(name, text), 0);
+    let _stack = Stack;
+    assert_eq!(ntcp_mux_owner_count() as usize, bodies.len());
+    // No owner leaves the flows while another may still hand it packets.
+    let done = Barrier::new(bodies.len());
+    std::thread::scope(|s| {
+        for (owner, body) in bodies.into_iter().enumerate() {
+            let done = &done;
+            s.spawn(move || {
+                assert_eq!(ntcp_mux_thread_init(owner as i32), 0);
+                body();
+                done.wait();
+                assert_eq!(ntcp_mux_thread_fini(), 0);
+            });
+        }
+    });
+}
+
+#[test]
+fn owners_on_one_address_each_accept_the_flows_they_own() {
+    const OWNERS: usize = 4;
+    const CONNECTIONS: usize = 32;
+    const PORT: u16 = 7100;
+    let path = status_path("shared");
+    let config = shared(OWNERS, CONNECTIONS, &path);
+    let listening = Barrier::new(OWNERS + 1);
+    let accepted = std::sync::atomic::AtomicUsize::new(0);
+    let finished = std::sync::atomic::AtomicBool::new(false);
+    let per_owner: Vec<std::sync::atomic::AtomicUsize> = (0..OWNERS)
+        .map(|_| std::sync::atomic::AtomicUsize::new(0))
+        .collect();
+    let mut bodies: Vec<Box<dyn FnOnce() + Send + '_>> = Vec::new();
+    for owner in 0..OWNERS {
+        let (listening, accepted, finished, mine) =
+            (&listening, &accepted, &finished, &per_owner[owner]);
+        let path = &path;
+        bodies.push(Box::new(move || {
+            // Not listening yet: the address does not serve the port.
+            assert_eq!(
+                status(path)["members"][owner]["listening"],
+                serde_json::json!([])
+            );
+            let fd = tcp_socket(libc::SOCK_NONBLOCK);
+            assert_eq!(bind(fd, Ipv4Addr::UNSPECIFIED, PORT), 0);
+            assert_eq!(ntcp_mux_listen(fd, 16), 0);
+            listening.wait();
+            let mut connections = Vec::new();
+            let start = Instant::now();
+            // Every owner keeps driving until the peer is done: owner 0's
+            // link carries every owner's flows.
+            while !finished.load(std::sync::atomic::Ordering::Acquire) {
+                let (new, (peer, _)) = accept(fd, libc::SOCK_NONBLOCK);
+                if new >= 0 {
+                    assert_eq!(peer, B);
+                    assert_eq!(name(new, false), (A, PORT));
+                    connections.push(new);
+                    mine.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    accepted.fetch_add(1, std::sync::atomic::Ordering::Release);
+                } else {
+                    assert_eq!(new, -libc::EAGAIN);
+                }
+                for &c in &connections {
+                    let mut byte = [0u8; 1];
+                    if read(c, &mut byte) == 1 {
+                        assert_eq!(write(c, &byte), 1);
+                    }
+                }
+                assert_eq!(ntcp_mux_sync(), 0);
+                assert!(start.elapsed() < PATIENCE, "owner {owner} waited too long");
+            }
+            for c in connections {
+                assert_eq!(ntcp_mux_close(c), 0);
+            }
+            assert_eq!(ntcp_mux_close(fd), 0);
+        }));
+    }
+    let (listening, accepted, finished, path_ref) = (&listening, &accepted, &finished, &path);
+    bodies.push(Box::new(move || {
+        listening.wait();
+        // Every owner listens: the status file says so.
+        let now = status(path_ref);
+        for owner in 0..OWNERS {
+            assert_eq!(now["members"][owner]["state"], "running");
+            assert_eq!(
+                now["members"][owner]["listening"],
+                serde_json::json!([PORT])
+            );
+        }
+        assert_eq!(now["members"][OWNERS]["address"], "198.18.0.2");
+        let fds: Vec<i32> = (0..CONNECTIONS)
+            .map(|i| {
+                let fd = tcp_socket(0);
+                assert_eq!(connect(fd, A, PORT), 0, "connection {i}");
+                fd
+            })
+            .collect();
+        for (i, &fd) in fds.iter().enumerate() {
+            assert_eq!(write(fd, &[i as u8]), 1);
+            assert_eq!(read_exact(fd, 1), [i as u8]);
+        }
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::Acquire),
+            CONNECTIONS
+        );
+        for fd in fds {
+            assert_eq!(ntcp_mux_close(fd), 0);
+        }
+        // The FINs leave before the owners stop.
+        assert_eq!(ntcp_mux_sync(), 0);
+        finished.store(true, std::sync::atomic::Ordering::Release);
+    }));
+    owners_config("shared", &config, bodies);
+    let shares: Vec<usize> = per_owner
+        .iter()
+        .map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+        .collect();
+    assert_eq!(shares.iter().sum::<usize>(), CONNECTIONS);
+    assert!(
+        shares.iter().filter(|&&n| n > 0).count() > 1,
+        "one owner took every connection: {shares:?}"
+    );
+    let end = status(&path);
+    assert_eq!(end["schema"], "ntcp-mux-status-v1");
+    assert_eq!(
+        (end["owners"].as_u64(), end["threads"].as_u64()),
+        (Some(4), Some(5))
+    );
+    assert_eq!(end["steering"]["mode"], "loopback");
+    let budget = end["max_buffer_bytes_per_owner"].as_u64().unwrap();
+    assert_eq!(end["max_buffer_bytes_total"].as_u64(), Some(4 * budget));
+    let members = end["members"].as_array().unwrap();
+    assert_eq!(members.len(), OWNERS + 1);
+    let counter = |m: &serde_json::Value, name: &str| m["counters"][name].as_u64().unwrap();
+    for (owner, member) in members.iter().enumerate() {
+        assert_eq!(member["state"], "finished", "{owner}");
+        assert_eq!(member["listening"], serde_json::json!([]), "{owner}");
+        assert_eq!(counter(member, "handoffs_dropped"), 0, "{owner}");
+        assert_eq!(counter(member, "listen_drops"), 0, "{owner}");
+        assert_eq!(
+            member["refusals"],
+            serde_json::json!({"emfile": 0, "enomem": 0})
+        );
+    }
+    // The peer sends everything to owner 0, which hands the other owners'
+    // flows to them; they hand nothing back.
+    let handed = counter(&members[0], "handed_off");
+    let received: u64 = (1..OWNERS)
+        .map(|o| counter(&members[o], "handoffs_received"))
+        .sum();
+    assert!(handed > 0, "{end}");
+    assert_eq!(received, handed, "{end}");
+    for owner in 1..OWNERS {
+        assert_eq!(counter(&members[owner], "handed_off"), 0, "{owner}");
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_refusal_for_room_is_counted_in_the_status_file() {
+    let path = status_path("refusal");
+    let config = shared(1, 1, &path);
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    owners_config(
+        "refusal",
+        &config,
+        vec![
+            Box::new(move || {
+                let fd = dial(7101, &ready_rx);
+                // One connection fills the table.
+                let second = tcp_socket(0);
+                assert_eq!(connect(second, B, 7101), -libc::EMFILE);
+                done_tx.send(()).unwrap();
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }),
+            Box::new(move || {
+                let fd = tcp_socket(0);
+                assert_eq!(bind(fd, B, 7101), 0);
+                assert_eq!(ntcp_mux_listen(fd, 4), 0);
+                ready_tx.send(()).unwrap();
+                let (new, _) = accept(fd, 0);
+                assert!(new >= 0);
+                pump(&done_rx);
+            }),
+        ],
+    );
+    let end = status(&path);
+    assert_eq!(end["members"][0]["refusals"]["emfile"], 1);
+    assert_eq!(end["members"][1]["refusals"]["emfile"], 0);
+    std::fs::remove_file(&path).unwrap();
 }

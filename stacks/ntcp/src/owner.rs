@@ -29,6 +29,11 @@
 //! the owner dirty, and epoll_wait, sync, shutdown and close flush a dirty
 //! owner first. A round of writes to many connections thus costs two
 //! transmit passes, not one per write.
+//!
+//! Shared flows. Every owner on the address is a member of its flows: a
+//! packet a member receives for another member's flow is handed to that
+//! member, and an owner that sleeps on its backend's descriptor also wakes
+//! for handoffs (its wake eventfd).
 
 use crate::engine::Engine;
 use crate::errno;
@@ -38,6 +43,7 @@ use ntcp_native::{
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::ops::RangeInclusive;
+use std::os::fd::{AsRawFd, OwnedFd};
 
 /// Work per category in one drive of epoll_wait, sync and blocking calls.
 const WORK_BUDGET: WorkBudget = WorkBudget::new(64, 64, 64, 64);
@@ -177,6 +183,15 @@ enum Descriptor {
     Epoll(Epoll),
 }
 
+/// The calls the shim failed for want of room: EMFILE (a connection,
+/// listener or descriptor table full, no free port) and ENOMEM (ntcp's
+/// buffer budget spent).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Refusals {
+    pub emfile: u64,
+    pub enomem: u64,
+}
+
 pub struct Owner {
     address: Ipv4Addr,
     /// ntcp's connection limit, which also bounds a listener's backlog.
@@ -196,6 +211,12 @@ pub struct Owner {
     fresh: bool,
     next_bind_port: u16,
     stopped: bool,
+    /// Signalled by the members that hand this owner packets; polled with
+    /// the backend's descriptor.
+    wake: Option<OwnedFd>,
+    refusals: Refusals,
+    /// A listener opened or closed since `take_listeners_changed`.
+    listeners_changed: bool,
 }
 
 fn ipv4(address: SocketAddr) -> SocketAddrV4 {
@@ -207,7 +228,13 @@ fn ipv4(address: SocketAddr) -> SocketAddrV4 {
 }
 
 impl Owner {
-    pub fn new(address: Ipv4Addr, max_connections: usize, net: Box<dyn Engine>, now: u64) -> Self {
+    pub fn new(
+        address: Ipv4Addr,
+        max_connections: usize,
+        net: Box<dyn Engine>,
+        now: u64,
+        wake: Option<OwnedFd>,
+    ) -> Self {
         Self {
             address,
             max_connections,
@@ -222,7 +249,43 @@ impl Owner {
             fresh: true,
             next_bind_port: *BIND_PORTS.start(),
             stopped: false,
+            wake,
+            refusals: Refusals::default(),
+            listeners_changed: false,
         }
+    }
+
+    /// Count a call that failed with `errno` if it was refused for room.
+    pub fn refused(&mut self, errno: i32) {
+        match errno {
+            libc::EMFILE => self.refusals.emfile += 1,
+            libc::ENOMEM => self.refusals.enomem += 1,
+            _ => {}
+        }
+    }
+
+    pub fn refusals(&self) -> Refusals {
+        self.refusals
+    }
+
+    pub fn counters(&self) -> ntcp_native::Counters {
+        self.net.counters()
+    }
+
+    /// Whether a listener opened or closed since the last call.
+    pub fn take_listeners_changed(&mut self) -> bool {
+        std::mem::take(&mut self.listeners_changed)
+    }
+
+    /// The local ports this owner listens on.
+    pub fn listening_ports(&self) -> Vec<u16> {
+        self.listeners
+            .values()
+            .filter_map(|&fd| match &self.descriptors[fd] {
+                Some(Descriptor::Socket(s)) => s.local.map(|a| a.port()),
+                _ => None,
+            })
+            .collect()
     }
 
     // =========================================================================
@@ -326,17 +389,31 @@ impl Owner {
         } else {
             libc::POLLIN
         };
-        let mut pollfd = libc::pollfd {
-            fd,
-            events,
-            revents: 0,
-        };
+        let mut pollfds = [
+            libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.wake.as_ref().map_or(-1, |w| w.as_raw_fd()),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
         let timeout = libc::timespec {
             tv_sec: (wait / 1_000_000_000) as libc::time_t,
             tv_nsec: (wait % 1_000_000_000) as libc::c_long,
         };
-        // SAFETY: one valid pollfd and timespec, live for the call.
-        unsafe { libc::ppoll(&mut pollfd, 1, &timeout, std::ptr::null()) };
+        // SAFETY: valid pollfds (a negative fd is ignored) and timespec,
+        // live for the call.
+        unsafe { libc::ppoll(pollfds.as_mut_ptr(), 2, &timeout, std::ptr::null()) };
+        if pollfds[1].revents & libc::POLLIN != 0 {
+            // Reset the eventfd: the next drive takes the handoffs.
+            let mut count = 0u64;
+            // SAFETY: reads 8 bytes into `count` from the nonblocking eventfd.
+            unsafe { libc::read(pollfds[1].fd, (&raw mut count).cast(), 8) };
+        }
     }
 
     /// One step of a blocking call: drive, and wait if there is nothing to do.
@@ -648,6 +725,7 @@ impl Owner {
             }
         };
         self.listeners.insert(listener, fd);
+        self.listeners_changed = true;
         self.socket_mut(fd)?.state = State::Listening(listener);
         Ok(0)
     }
@@ -944,6 +1022,7 @@ impl Owner {
                     }
                     State::Listening(listener) => {
                         self.listeners.remove(&listener);
+                        self.listeners_changed = true;
                         let _ = self.net.close_listener(listener);
                     }
                     State::Fresh | State::Failed => {}

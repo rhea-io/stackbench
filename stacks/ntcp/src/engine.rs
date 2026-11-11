@@ -3,12 +3,12 @@
 
 use ntcp_io::{PacketIo, PacketLayer, TxOutcome};
 use ntcp_native::{
-    ConnId, ConnectionInfo, DrainReport, DriveReport, Event, Instant, ListenerId, Network,
-    ReadOutcome, Readiness, Result, WorkBudget, WriteOptions,
+    ConnId, ConnectionInfo, Counters, DrainReport, DriveReport, Event, Instant, ListenerId,
+    Network, ReadOutcome, Readiness, Result, WorkBudget, WriteOptions,
 };
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixDatagram;
 
 /// A packet backend of an owner's Network.
@@ -35,6 +35,10 @@ pub trait Engine {
     fn drain_events(&mut self, out: &mut [Event]) -> DrainReport;
     fn is_stopped(&self) -> bool;
     fn wait_fd(&self) -> Option<RawFd>;
+    fn counters(&self) -> Counters;
+    /// The eventfd other members of the shared flows signal when they hand
+    /// this Network a packet.
+    fn set_wake_fd(&mut self, fd: OwnedFd) -> Result<()>;
 }
 
 impl<P: Backend> Engine for Network<P> {
@@ -86,10 +90,16 @@ impl<P: Backend> Engine for Network<P> {
     fn wait_fd(&self) -> Option<RawFd> {
         self.backend().wait_fd()
     }
+    fn counters(&self) -> Counters {
+        Network::counters(self)
+    }
+    fn set_wake_fd(&mut self, fd: OwnedFd) -> Result<()> {
+        Network::set_neighbor_wake_fd(self, fd)
+    }
 }
 
-/// One end of the loopback pair: a nonblocking AF_UNIX datagram socket
-/// whose datagrams are raw IPv4 packets.
+/// An owner's end of the loopback link: a nonblocking AF_UNIX datagram
+/// socket whose datagrams are raw IPv4 packets.
 pub struct Wire(pub UnixDatagram);
 
 impl PacketIo for Wire {
@@ -115,6 +125,82 @@ impl PacketIo for Wire {
 impl Backend for Wire {
     fn wait_fd(&self) -> Option<RawFd> {
         Some(self.0.as_raw_fd())
+    }
+}
+
+/// The loopback peer's end of every owner's link, as a port without
+/// steering: it receives from all of them and sends everything to owner 0,
+/// which hands each flow it does not own to its owner.
+pub struct Hub {
+    links: Vec<UnixDatagram>,
+    next: usize,
+    /// Readable while a link is.
+    epoll: OwnedFd,
+}
+
+impl Hub {
+    pub fn new(links: Vec<UnixDatagram>) -> io::Result<Self> {
+        // SAFETY: plain system call; the descriptor is owned below.
+        let epfd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if epfd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a new descriptor of this process alone.
+        let epoll = unsafe { OwnedFd::from_raw_fd(epfd) };
+        for link in &links {
+            let mut event = libc::epoll_event {
+                events: libc::EPOLLIN as u32,
+                u64: 0,
+            };
+            // SAFETY: valid descriptors and event.
+            if unsafe {
+                libc::epoll_ctl(
+                    epoll.as_raw_fd(),
+                    libc::EPOLL_CTL_ADD,
+                    link.as_raw_fd(),
+                    &mut event,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self {
+            links,
+            next: 0,
+            epoll,
+        })
+    }
+}
+
+impl PacketIo for Hub {
+    fn layer(&self) -> PacketLayer {
+        PacketLayer::Ip
+    }
+    fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
+        for _ in 0..self.links.len() {
+            let link = &self.links[self.next];
+            self.next = (self.next + 1) % self.links.len();
+            match link.recv(out) {
+                Ok(len) => return Ok(Some(len)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+    fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
+        match self.links[0].send(packet) {
+            Ok(_) => Ok(TxOutcome::Submitted),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(TxOutcome::WouldBlock),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Backend for Hub {
+    fn wait_fd(&self) -> Option<RawFd> {
+        Some(self.epoll.as_raw_fd())
     }
 }
 

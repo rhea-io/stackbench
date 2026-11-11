@@ -1,7 +1,10 @@
 //! socket-mux's C ABI over ntcp (include/ntcp_mux.h).
 //!
 //! One ntcp Network per owner thread, built by ntcp_mux_thread_init on that
-//! thread and driven only by its calls: there is no stack thread. Every
+//! thread and driven only by its calls: there is no stack thread. The owners
+//! share one IPv4 address, whose TCP flows ntcp divides among them by hash
+//! (FlowOwnership::Hash): every Network is a member of the address's
+//! SharedFlows, one owner being the one member. Every
 //! exported function returns >= 0 on success and -errno on failure, and
 //! never sets errno. Panics abort (panic = "abort", and an extern "C"
 //! function aborts on unwinding), so none unwinds across the C ABI.
@@ -12,28 +15,49 @@ mod dpdk;
 mod engine;
 mod errno;
 mod owner;
+mod status;
 
 use config::{Config, Io};
-use engine::{Engine, Wire};
-use ntcp_native::{Network, NetworkConfig};
+use engine::{Engine, Hub, Wire};
+use ntcp_native::{
+    DEFAULT_FLOW_KEY, FlowOwnership, Network, NetworkConfig, SharedFlowLimits, SharedFlows,
+};
 use owner::Owner;
+use serde_json::{Map, Value, json};
+use status::Status;
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+/// Packets each owner's handoff inbox holds on the loopback link.
+const LOOPBACK_INBOX: usize = 1024;
+
 /// What owner i takes at ntcp_mux_thread_init.
 enum Seed {
     Loopback(UnixDatagram),
+    Peer(Hub),
     #[cfg(feature = "dpdk")]
     Dpdk(ntcp_io_dpdk::QueueHandle),
+}
+
+/// Owner i's place in the flows of its address.
+struct Membership {
+    flows: SharedFlows,
+    member: usize,
+    /// One per address, as one host has one: a member's ISNs and SYN
+    /// cookies must hold for the flows another member hands it.
+    secret: [u8; 32],
 }
 
 struct Global {
     config: Config,
     seeds: Vec<Mutex<Option<Seed>>>,
+    members: Vec<Membership>,
+    status: Option<Status>,
     /// Owner threads initialized (or initializing).
     active: AtomicUsize,
     #[cfg(feature = "dpdk")]
@@ -44,8 +68,30 @@ static GLOBAL: Mutex<Option<Arc<Global>>> = Mutex::new(None);
 
 /// The calling thread's owner, and the global state it holds.
 struct Current {
+    index: usize,
     owner: Owner,
     global: Arc<Global>,
+}
+
+impl Current {
+    /// Publish the ports the owner listens on, if they changed.
+    fn publish_listening(&mut self) -> owner::Result<()> {
+        if !self.owner.take_listeners_changed() {
+            return Ok(());
+        }
+        let Some(status) = &self.global.status else {
+            return Ok(());
+        };
+        status
+            .listening(self.index, self.owner.listening_ports())
+            .map_err(|e| {
+                diagnose(
+                    &format!("status file {}", status.path().display()),
+                    format!("owner {}: {e}", self.index),
+                );
+                e.raw_os_error().unwrap_or(libc::EIO)
+            })
+    }
 }
 
 impl Drop for Current {
@@ -99,16 +145,23 @@ fn ret_size(result: owner::Result<isize>) -> isize {
     }
 }
 
-/// Run `f` on the calling thread's owner; -ENOTSUP if it is none.
+/// Run `f` on the calling thread's owner; -ENOTSUP if it is none. Counts
+/// the owner's refusals, and publishes a change of its listening ports
+/// (failing the call if the status file cannot be written).
 fn with_owner<T>(f: impl FnOnce(&mut Owner) -> owner::Result<T>) -> owner::Result<T> {
     let _errno = KeepErrno::new();
     CURRENT
         .try_with(|current| {
             let mut current = current.try_borrow_mut().map_err(|_| libc::EBUSY)?;
-            match current.as_mut() {
-                Some(current) => f(&mut current.owner),
-                None => Err(libc::ENOTSUP),
+            let Some(current) = current.as_mut() else {
+                return Err(libc::ENOTSUP);
+            };
+            let result = f(&mut current.owner);
+            if let Err(errno) = result {
+                current.owner.refused(errno);
             }
+            current.publish_listening()?;
+            result
         })
         .unwrap_or(Err(libc::ENOTSUP))
 }
@@ -143,7 +196,8 @@ fn network_config(config: &Config, address: Ipv4Addr) -> Result<NetworkConfig, S
     // Ticks are CLOCK_MONOTONIC nanoseconds (owner::monotonic_ns).
     network.tcp.connection.timebase.units_per_second = 1_000_000_000;
     // ntcp charges each connection what its buffers can grow to: its
-    // default budget admits only about 55.
+    // default budget admits only about 55. Each owner's budget holds its
+    // own max_connections; the address's total is the owners' sum.
     network.tcp.max_buffer_bytes =
         network
             .buffer_budget(config.max_connections)
@@ -155,6 +209,73 @@ fn network_config(config: &Config, address: Ipv4Addr) -> Result<NetworkConfig, S
             })?;
     network.ephemeral_ports = owner::CONNECT_PORTS;
     Ok(network)
+}
+
+/// The largest IP packet an owner takes in, which its handoffs carry: its
+/// MTU, or the IPv4 datagram it reassembles, at least 576 octets.
+fn packet_bytes(config: &Config) -> usize {
+    usize::from(config.mtu).max(576)
+}
+
+/// Ownership by ntcp's own key over a round-robin table, for links that
+/// steer by no hash: entries enough that owners not a power of two in
+/// number still own nearly equal shares.
+fn software_ownership(owners: usize) -> FlowOwnership {
+    FlowOwnership::Hash {
+        key: DEFAULT_FLOW_KEY.to_vec(),
+        table: (0..owners.next_power_of_two().max(128))
+            .map(|entry| entry % owners)
+            .collect(),
+    }
+}
+
+fn shared_flows(
+    ownership: FlowOwnership,
+    members: usize,
+    inbox_packets: usize,
+    config: &Config,
+) -> Result<SharedFlows, (i32, String)> {
+    SharedFlows::new(
+        ownership,
+        SharedFlowLimits {
+            members,
+            inbox_packets,
+            packet_bytes: packet_bytes(config),
+        },
+    )
+    .map_err(|e| (errno::of(&e), format!("ntcp shared flows: {e}")))
+}
+
+/// Owner i's membership: the first `owners` share `flows`.
+fn memberships(
+    config: &Config,
+    flows: SharedFlows,
+    peer: Option<SharedFlows>,
+) -> Result<Vec<Membership>, (i32, String)> {
+    let random = || {
+        secret().map_err(|e| {
+            (
+                e.raw_os_error().unwrap_or(libc::EIO),
+                format!("getrandom for the TCP secret: {e}"),
+            )
+        })
+    };
+    let shared = random()?;
+    let mut members: Vec<Membership> = (0..config.owners)
+        .map(|member| Membership {
+            flows: flows.clone(),
+            member,
+            secret: shared,
+        })
+        .collect();
+    if let Some(flows) = peer {
+        members.push(Membership {
+            flows,
+            member: 0,
+            secret: random()?,
+        });
+    }
+    Ok(members)
 }
 
 fn init(path: &CStr) -> Result<Global, (i32, String)> {
@@ -171,59 +292,131 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
         )
     })?;
     let config = Config::parse(&text).map_err(|e| (libc::EINVAL, format!("{path}: {e}")))?;
-    let owners = config.addresses.len();
+    let owners = config.owners;
     // Each owner's Network must fit its connections' buffer budget.
-    for &address in &config.addresses {
-        network_config(&config, address).map_err(|e| (libc::EINVAL, format!("{path}: {e}")))?;
-    }
-    match config.io {
+    let budget = network_config(&config, config.address)
+        .map_err(|e| (libc::EINVAL, format!("{path}: {e}")))?
+        .tcp
+        .max_buffer_bytes;
+    let total = budget.checked_mul(owners).ok_or((
+        libc::EINVAL,
+        format!("{path}: the buffer budget of {owners} owners overflows"),
+    ))?;
+    #[cfg_attr(not(feature = "dpdk"), allow(unused_mut))]
+    let mut global = match config.io {
         Io::LoopbackPair => {
-            let (a, b) = UnixDatagram::pair()
-                .and_then(|(a, b)| {
-                    a.set_nonblocking(true)?;
-                    b.set_nonblocking(true)?;
-                    Ok((a, b))
-                })
-                .map_err(|e| {
-                    (
-                        e.raw_os_error().unwrap_or(libc::EIO),
-                        format!("loopback pair socketpair: {e}"),
-                    )
-                })?;
-            Ok(Global {
-                seeds: vec![
-                    Mutex::new(Some(Seed::Loopback(a))),
-                    Mutex::new(Some(Seed::Loopback(b))),
-                ],
+            let mut members = Vec::with_capacity(owners);
+            let mut links = Vec::with_capacity(owners);
+            for _ in 0..owners {
+                let (a, b) = UnixDatagram::pair()
+                    .and_then(|(a, b)| {
+                        a.set_nonblocking(true)?;
+                        b.set_nonblocking(true)?;
+                        Ok((a, b))
+                    })
+                    .map_err(|e| {
+                        (
+                            e.raw_os_error().unwrap_or(libc::EIO),
+                            format!("loopback link socketpair: {e}"),
+                        )
+                    })?;
+                members.push(a);
+                links.push(b);
+            }
+            let hub = Hub::new(links).map_err(|e| {
+                (
+                    e.raw_os_error().unwrap_or(libc::EIO),
+                    format!("loopback peer's epoll: {e}"),
+                )
+            })?;
+            let flows = shared_flows(software_ownership(owners), owners, LOOPBACK_INBOX, &config)?;
+            let peer = shared_flows(software_ownership(1), 1, LOOPBACK_INBOX, &config)?;
+            let mut seeds: Vec<_> = members
+                .into_iter()
+                .map(|m| Mutex::new(Some(Seed::Loopback(m))))
+                .collect();
+            seeds.push(Mutex::new(Some(Seed::Peer(hub))));
+            Global {
+                members: memberships(&config, flows, Some(peer))?,
+                seeds,
                 config,
+                status: None,
                 active: AtomicUsize::new(0),
                 #[cfg(feature = "dpdk")]
                 port: None,
-            })
+            }
         }
         #[cfg(feature = "dpdk")]
         Io::Dpdk => {
-            let (port, queues) = dpdk::start(&config)?;
+            let (port, queues, steering) = dpdk::start(&config)?;
             debug_assert_eq!(queues.len(), owners);
-            Ok(Global {
+            let flows = shared_flows(
+                steering.ownership,
+                owners,
+                usize::from(port.rx_desc),
+                &config,
+            )?;
+            let mut global = Global {
+                members: memberships(&config, flows, None)?,
                 seeds: queues
                     .into_iter()
                     .map(|q| Mutex::new(Some(Seed::Dpdk(q))))
                     .collect(),
                 config,
+                status: None,
                 active: AtomicUsize::new(0),
                 port: Some(port),
-            })
+            };
+            global.status = status(&global.config, steering.description, budget, total)?;
+            global
         }
         #[cfg(not(feature = "dpdk"))]
         Io::Dpdk => {
-            let _ = owners;
-            Err((
+            return Err((
                 libc::ENOTSUP,
                 "this build has no DPDK support (the \"dpdk\" feature)".to_owned(),
-            ))
+            ));
         }
+    };
+    if global.config.io == Io::LoopbackPair {
+        // Every frame of the address lands on owner 0's link.
+        global.status = status(&global.config, json!({"mode": "loopback"}), budget, total)?;
     }
+    Ok(global)
+}
+
+/// The status file of `config`, if it names one, written at once.
+fn status(
+    config: &Config,
+    steering: Value,
+    budget: usize,
+    total: usize,
+) -> Result<Option<Status>, (i32, String)> {
+    let Some(path) = &config.status else {
+        return Ok(None);
+    };
+    let mut header = Map::new();
+    header.insert("address".into(), config.address.to_string().into());
+    header.insert("owners".into(), config.owners.into());
+    header.insert("threads".into(), config.threads().into());
+    header.insert("steering".into(), steering);
+    header.insert(
+        "max_connections_per_owner".into(),
+        config.max_connections.into(),
+    );
+    header.insert("max_buffer_bytes_per_owner".into(), budget.into());
+    header.insert("max_buffer_bytes_total".into(), total.into());
+    let addresses: Vec<_> = (0..config.threads())
+        .map(|i| config.address_of(i))
+        .collect();
+    Status::new(path.clone(), header, &addresses)
+        .map(Some)
+        .map_err(|e| {
+            (
+                e.raw_os_error().unwrap_or(libc::EIO),
+                format!("write the status file {}: {e}", path.display()),
+            )
+        })
 }
 
 /// Initialize the process's ntcp stack from the JSON file `config_path`.
@@ -253,12 +446,11 @@ pub extern "C" fn ntcp_mux_init(config_path: *const c_char) -> c_int {
     }
 }
 
-/// The number of owners (addresses); 0 before ntcp_mux_init.
+/// The number of owner threads (the owners, and loopback-pair's peer); 0
+/// before ntcp_mux_init.
 #[unsafe(no_mangle)]
 pub extern "C" fn ntcp_mux_owner_count() -> c_int {
-    global()
-        .as_ref()
-        .map_or(0, |g| g.config.addresses.len() as c_int)
+    global().as_ref().map_or(0, |g| g.config.threads() as c_int)
 }
 
 fn pin(cpu: usize) -> std::io::Result<()> {
@@ -272,9 +464,24 @@ fn pin(cpu: usize) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A nonblocking eventfd and a second descriptor of it: one for the
+/// Network to signal, one for the owner to poll.
+fn wake_fd() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    // SAFETY: plain system calls; the descriptors are owned below.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a new descriptor of this process alone.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let other = fd.try_clone()?;
+    Ok((fd, other))
+}
+
 fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Owner, (i32, String)> {
     let config = &global.config;
-    let address = config.addresses[index];
+    let address = config.address_of(index);
+    let membership = &global.members[index];
     if let Some(cpus) = &config.cpus {
         pin(cpus[index]).map_err(|e| {
             (
@@ -285,12 +492,6 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Owner, (i32,
     }
     #[cfg_attr(not(feature = "dpdk"), allow(unused_mut))]
     let mut network = network_config(config, address).map_err(|e| (libc::EINVAL, e))?;
-    let secret = secret().map_err(|e| {
-        (
-            e.raw_os_error().unwrap_or(libc::EIO),
-            format!("getrandom for the TCP secret: {e}"),
-        )
-    })?;
     let now = owner::monotonic_ns();
     let setup = |e: ntcp_native::Error| {
         (
@@ -298,10 +499,16 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Owner, (i32,
             format!("ntcp network of owner {index} ({address}): {e}"),
         )
     };
-    let net: Box<dyn Engine> = match seed {
-        Seed::Loopback(socket) => {
-            Box::new(Network::new(network, Wire(socket), secret, now).map_err(setup)?)
-        }
+    let (flows, member, secret) = (&membership.flows, membership.member, membership.secret);
+    let mut net: Box<dyn Engine> = match seed {
+        Seed::Loopback(socket) => Box::new(
+            Network::with_shared_flows(network, Wire(socket), secret, now, None, flows, member)
+                .map_err(setup)?,
+        ),
+        Seed::Peer(hub) => Box::new(
+            Network::with_shared_flows(network, hub, secret, now, None, flows, member)
+                .map_err(setup)?,
+        ),
         #[cfg(feature = "dpdk")]
         Seed::Dpdk(handle) => {
             let port = global.port.as_ref().expect("a DPDK port");
@@ -319,12 +526,35 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Owner, (i32,
                 },
             };
             Box::new(
-                Network::with_shared_neighbors(network, queue, secret, now, &port.neighbors)
-                    .map_err(setup)?,
+                Network::with_shared_flows(
+                    network,
+                    queue,
+                    secret,
+                    now,
+                    Some(&port.neighbors),
+                    flows,
+                    member,
+                )
+                .map_err(setup)?,
             )
         }
     };
-    Ok(Owner::new(address, config.max_connections, net, now))
+    // An owner that sleeps on its backend also wakes for handoffs; a
+    // busy-polling one takes them in every drive.
+    let wake = match net.wait_fd() {
+        None => None,
+        Some(_) => {
+            let (signal, poll) = wake_fd().map_err(|e| {
+                (
+                    e.raw_os_error().unwrap_or(libc::EIO),
+                    format!("eventfd of owner {index}: {e}"),
+                )
+            })?;
+            net.set_wake_fd(signal).map_err(setup)?;
+            Some(poll)
+        }
+    };
+    Ok(Owner::new(address, config.max_connections, net, now, wake))
 }
 
 /// Make the calling thread owner `owner`: pin it (when the configuration
@@ -348,7 +578,7 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
             );
             return -libc::ENOTSUP;
         };
-        let owners = global.config.addresses.len();
+        let owners = global.config.threads();
         if index >= owners {
             diagnose(
                 "ntcp_mux_thread_init",
@@ -379,9 +609,27 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
         );
         return -libc::EBUSY;
     };
-    match build_owner(&global, index, seed) {
+    let built = build_owner(&global, index, seed).and_then(|owner| {
+        if let Some(status) = &global.status {
+            status.running(index).map_err(|e| {
+                (
+                    e.raw_os_error().unwrap_or(libc::EIO),
+                    format!(
+                        "status file {}: owner {index}: {e}",
+                        status.path().display()
+                    ),
+                )
+            })?;
+        }
+        Ok(owner)
+    });
+    match built {
         Ok(owner) => {
-            let current = Current { owner, global };
+            let current = Current {
+                index,
+                owner,
+                global,
+            };
             CURRENT.with(|c| *c.borrow_mut() = Some(current));
             0
         }
@@ -393,7 +641,8 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
     }
 }
 
-/// Drop the calling thread's owner and its Network.
+/// Drop the calling thread's owner and its Network, after recording its
+/// counters and refusals in the status file.
 #[unsafe(no_mangle)]
 pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
     let _errno = KeepErrno::new();
@@ -401,13 +650,27 @@ pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
         .try_with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.take()))
         .ok()
         .flatten();
-    match current {
-        Some(mut current) => {
-            current.owner.flush();
-            drop(current);
-            0
+    let Some(mut current) = current else {
+        return -libc::ENOTSUP;
+    };
+    current.owner.flush();
+    let (counters, refusals) = (current.owner.counters(), current.owner.refusals());
+    let global = Arc::clone(&current.global);
+    let index = current.index;
+    drop(current);
+    let Some(status) = &global.status else {
+        return 0;
+    };
+    let refusals = json!({"emfile": refusals.emfile, "enomem": refusals.enomem});
+    match status.finished(index, status::counters(&counters), refusals) {
+        Ok(()) => 0,
+        Err(e) => {
+            diagnose(
+                &format!("status file {}", status.path().display()),
+                format!("owner {index}: {e}"),
+            );
+            -e.raw_os_error().unwrap_or(libc::EIO)
         }
-        None => -libc::ENOTSUP,
     }
 }
 

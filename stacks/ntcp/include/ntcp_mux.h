@@ -5,21 +5,54 @@
  * from the environment variable NTCP_MUX_CONFIG):
  *
  *   {"io": "dpdk" | "loopback-pair", "pci": "0000:00:03.0",
- *    "addresses": ["198.18.0.1"], "prefix_len": 24, "gateway": "198.18.0.2",
- *    "mtu": 1500, "cpus": [0], "max_connections": 1024, "eal_args": []}
+ *    "address": "198.18.0.1", "owners": 4, "peer": "198.18.0.2",
+ *    "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500,
+ *    "cpus": [0, 1, 2, 3], "max_connections": 1024, "eal_args": [],
+ *    "status": "/run/ntcp-status.json"}
  *
- * "io", "addresses", "prefix_len", "mtu" and "max_connections" are required;
- * "pci" is required for, and only allowed with, "dpdk"; "gateway", "cpus" and
- * "eal_args" are optional; unknown keys are errors. There is one owner per
- * address, and owner i is pinned to cpus[i] when "cpus" is given. With
- * "dpdk", ntcp_mux_init starts EAL with
+ * "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
+ * required; "pci" is required for, and only allowed with, "dpdk", "peer" for
+ * and with "loopback-pair"; "gateway", "cpus", "eal_args" and "status" are
+ * optional; unknown keys are errors.
+ *
+ * The owners share "address": ntcp divides its TCP flows among them by the
+ * Toeplitz hash of the 4-tuple through a table of owners (ntcp-native's
+ * FlowOwnership::Hash). A packet that reaches an owner for another owner's
+ * flow is copied to that owner, which takes it in as it drives. Every owner
+ * must run (ntcp_mux_thread_init) before the address serves: a flow whose
+ * owner has not joined is lost. Each owner admits up to "max_connections"
+ * connections with a buffer budget sized for that many; the address admits
+ * up to owners * max_connections in all. Owner thread i is pinned to cpus[i]
+ * when "cpus" is given (one CPU per owner thread).
+ *
+ * With "dpdk", ntcp_mux_init starts EAL with
  * "-a <pci>,dv_flow_en=1 --in-memory --lcores=0@<cpus[0]>" and eal_args
  * (the first CPU the caller may run on without "cpus"), restoring the
- * caller's CPU affinity afterwards, and one port with a queue pair per owner
- * whose address is steered to it; the port is not isolated and ntcp answers
- * ARP itself. "loopback-pair" is for tests only: exactly two addresses,
- * owners 0 and 1 joined by an AF_UNIX datagram socketpair that carries raw
- * IPv4 packets. Every initialization failure is described on stderr.
+ * caller's CPU affinity afterwards, and one port, not isolated and without
+ * flow rules, with a queue pair per owner; ntcp answers ARP itself. One
+ * owner's queue receives everything. More owners spread the port by RSS, and
+ * the table of owners mirrors the key and redirection table the device
+ * reports, so that a TCP segment arrives at its owner's queue; a device
+ * whose RSS cannot be mirrored (not Toeplitz, no IPv4 TCP hashing, a key
+ * below 16 octets, a table that is not a power of two in length or does not
+ * name exactly the owners' queues) fails ntcp_mux_init with -ENOTSUP.
+ * "loopback-pair" is for tests only: owners 0 to owners-1 on "address" and
+ * the peer, owner thread number "owners", on "peer", joined by AF_UNIX
+ * datagram socketpairs that carry raw IPv4 packets; the peer sends every
+ * packet to owner 0. Every initialization failure is described on stderr.
+ *
+ * Status file. With "status", the shim keeps a JSON object at that path,
+ * rewritten whole (renamed over it) at ntcp_mux_init and whenever an owner
+ * starts, changes the ports it listens on or finishes (stacks/ntcp/src/
+ * status.rs has its form): per owner thread its state ("waiting",
+ * "running", "finished"), the local ports it listens on, and once it
+ * finished (ntcp_mux_thread_fini) its ntcp counters (handed_off,
+ * handoffs_received, handoffs_dropped, listen_overflows, listen_drops,
+ * time_wait_connections, discarded, backend_backpressure, ...)
+ * and its refusals for room (calls failed with -EMFILE or -ENOMEM). A port
+ * is served once every owner lists it. A status file that cannot be written
+ * fails ntcp_mux_init, ntcp_mux_thread_init and ntcp_mux_thread_fini, and a
+ * listen or close whose change it cannot record, with its errno.
  *
  * Execution. There is no stack thread and no daemon. Each owner thread calls
  * ntcp_mux_thread_init(owner) once; that builds its own ntcp Network, which
@@ -41,7 +74,8 @@
  * protocol 0 or IPPROTO_TCP). bind takes INADDR_ANY or the owner's address,
  * else -EADDRNOTAVAIL; port 0 picks a free port (61000-65535), as does listen
  * on an unbound socket; connect on an unbound socket takes a port from
- * 49152-60999. A listen backlog is clamped to 1..max_connections. A
+ * 49152-60999 whose flow to the peer the owner owns, and connect from a bound
+ * port whose flow another owner owns fails with -EINVAL. A listen backlog is clamped to 1..max_connections. A
  * nonblocking connect returns -EINPROGRESS and completes through EPOLLOUT and
  * SO_ERROR. shutdown(SHUT_WR) sends a FIN after the written data; SHUT_RD
  * makes later reads return 0 locally. close sends a FIN after the written
@@ -110,15 +144,17 @@
 extern "C" {
 #endif
 
-/* Process: initialize from the JSON file config_path; the number of owners
- * (0 before ntcp_mux_init); tear down after every owner's thread_fini. */
+/* Process: initialize from the JSON file config_path; the number of owner
+ * threads, the owners and loopback-pair's peer (0 before ntcp_mux_init); tear
+ * down after every owner's thread_fini. */
 int ntcp_mux_init(const char *config_path);
 int ntcp_mux_owner_count(void);
 int ntcp_mux_fini(void);
 
 /* Owner threads: make the calling thread owner `owner` (-ENOTSUP for
  * owner >= ntcp_mux_owner_count(), -EBUSY if the thread or the owner is
- * initialized already); drop the calling thread's owner. */
+ * initialized already); drop the calling thread's owner, recording its
+ * counters in the status file. */
 int ntcp_mux_thread_init(int owner);
 int ntcp_mux_thread_fini(void);
 

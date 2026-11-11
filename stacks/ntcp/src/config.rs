@@ -1,23 +1,28 @@
 //! The JSON configuration ntcp_mux_init reads (NTCP_MUX_CONFIG):
 //!
 //! {"io": "dpdk" | "loopback-pair", "pci": "0000:00:03.0",
-//!  "addresses": ["198.18.0.1"], "prefix_len": 24, "gateway": "198.18.0.2",
-//!  "mtu": 1500, "cpus": [0], "max_connections": 1024, "eal_args": []}
+//!  "address": "198.18.0.1", "owners": 4, "peer": "198.18.0.2",
+//!  "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [0, 1, 2, 3],
+//!  "max_connections": 1024, "eal_args": [], "status": "/run/ntcp-status.json"}
 //!
-//! "io", "addresses", "prefix_len", "mtu" and "max_connections" are
-//! required, "pci" for (and only for) dpdk; "gateway", "cpus" and
-//! "eal_args" are optional. One owner per address; "cpus", if given, has
-//! one CPU per owner. Unknown keys are errors, so a misspelt option is not
-//! silently ignored.
+//! "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
+//! required, "pci" for (and only for) dpdk, "peer" for (and only for)
+//! loopback-pair; "gateway", "cpus", "eal_args" and "status" are optional.
+//! The owners share "address": its TCP flows are divided among them by
+//! hash. "max_connections" bounds each owner's connections, and its buffer
+//! budget is sized for that many. "cpus", if given, has one CPU per owner
+//! thread. Unknown keys are errors, so a misspelt option is not silently
+//! ignored.
 
 use serde_json::{Map, Value};
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Io {
     Dpdk,
-    /// Tests only: two owners joined by an AF_UNIX datagram pair that
-    /// carries raw IPv4 packets.
+    /// Tests only: the owners, on one address, and a peer owner on another,
+    /// joined by AF_UNIX datagram pairs that carry raw IPv4 packets.
     LoopbackPair,
 }
 
@@ -25,26 +30,41 @@ pub enum Io {
 pub struct Config {
     pub io: Io,
     pub pci: Option<String>,
-    pub addresses: Vec<Ipv4Addr>,
+    /// The address the owners share.
+    pub address: Ipv4Addr,
+    /// Owners on `address`: queues of the DPDK port, members of its flows.
+    pub owners: usize,
+    /// loopback-pair's peer, owner number `owners`.
+    pub peer: Option<Ipv4Addr>,
     pub prefix_len: u8,
     pub gateway: Option<Ipv4Addr>,
     pub mtu: u16,
     pub cpus: Option<Vec<usize>>,
+    /// Each owner's connection limit.
     pub max_connections: usize,
     pub eal_args: Vec<String>,
+    /// Where the shim keeps its status file (crate::status).
+    pub status: Option<PathBuf>,
 }
 
-const KEYS: [&str; 9] = [
+const KEYS: [&str; 12] = [
     "io",
     "pci",
-    "addresses",
+    "address",
+    "owners",
+    "peer",
     "prefix_len",
     "gateway",
     "mtu",
     "cpus",
     "max_connections",
     "eal_args",
+    "status",
 ];
+
+/// The most owners on the address: DPDK queues and the hash table's
+/// members are numbered in 16 bits.
+pub const MAX_OWNERS: usize = u16::MAX as usize;
 
 fn address(value: &Value, what: &str) -> Result<Ipv4Addr, String> {
     value
@@ -73,6 +93,19 @@ fn array<'a>(object: &'a Map<String, Value>, key: &str) -> Result<Option<&'a Vec
 }
 
 impl Config {
+    /// Owner threads: the owners, and loopback-pair's peer.
+    pub fn threads(&self) -> usize {
+        self.owners + usize::from(self.peer.is_some())
+    }
+
+    /// The address of owner thread `index`.
+    pub fn address_of(&self, index: usize) -> Ipv4Addr {
+        match self.peer {
+            Some(peer) if index == self.owners => peer,
+            _ => self.address,
+        }
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let value: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
         let object = value
@@ -104,26 +137,27 @@ impl Config {
             }
             (Io::LoopbackPair, None) => None,
         };
-        let addresses = array(object, "addresses")?
-            .ok_or("\"addresses\" is required")?
-            .iter()
-            .map(|v| address(v, "an entry of \"addresses\""))
-            .collect::<Result<Vec<_>, _>>()?;
-        if addresses.is_empty() || addresses.len() > usize::from(u16::MAX) {
-            return Err(format!(
-                "\"addresses\" names {} owners, not 1 to {}",
-                addresses.len(),
-                u16::MAX
-            ));
+        let address = address(
+            object.get("address").ok_or("\"address\" is required")?,
+            "\"address\"",
+        )?;
+        let owners = unsigned(object, "owners")?;
+        if !(1..=MAX_OWNERS as u64).contains(&owners) {
+            return Err(format!("\"owners\" {owners} is not 1 to {MAX_OWNERS}"));
         }
-        if (1..addresses.len()).any(|i| addresses[..i].contains(&addresses[i])) {
-            return Err("\"addresses\" names an address twice".into());
-        }
-        if io == Io::LoopbackPair && addresses.len() != 2 {
-            return Err(format!(
-                "\"io\": \"loopback-pair\" joins exactly two owners, \"addresses\" names {}",
-                addresses.len()
-            ));
+        let owners = owners as usize;
+        let peer = match (io, object.get("peer")) {
+            (Io::LoopbackPair, Some(v)) => Some(self::address(v, "\"peer\"")?),
+            (Io::LoopbackPair, None) => {
+                return Err("\"peer\" is required with \"io\": \"loopback-pair\"".into());
+            }
+            (Io::Dpdk, Some(_)) => {
+                return Err("\"peer\" is only for \"io\": \"loopback-pair\"".into());
+            }
+            (Io::Dpdk, None) => None,
+        };
+        if peer == Some(address) {
+            return Err("\"peer\" is the owners' \"address\"".into());
         }
         let prefix_len = unsigned(object, "prefix_len")?;
         if !(1..=32).contains(&prefix_len) {
@@ -131,7 +165,7 @@ impl Config {
         }
         let gateway = object
             .get("gateway")
-            .map(|v| address(v, "\"gateway\""))
+            .map(|v| self::address(v, "\"gateway\""))
             .transpose()?;
         let mtu = unsigned(object, "mtu")?;
         if !(68..=9216).contains(&mtu) {
@@ -149,13 +183,13 @@ impl Config {
                     .collect::<Result<Vec<_>, _>>()
             })
             .transpose()?;
+        let threads = owners + usize::from(peer.is_some());
         if let Some(cpus) = &cpus
-            && cpus.len() != addresses.len()
+            && cpus.len() != threads
         {
             return Err(format!(
-                "\"cpus\" names {} CPUs for {} owners",
-                cpus.len(),
-                addresses.len()
+                "\"cpus\" names {} CPUs for {threads} owner threads",
+                cpus.len()
             ));
         }
         let max_connections = unsigned(object, "max_connections")?;
@@ -180,16 +214,24 @@ impl Config {
         if io == Io::LoopbackPair && !eal_args.is_empty() {
             return Err("\"eal_args\" is only for \"io\": \"dpdk\"".into());
         }
+        let status = match object.get("status") {
+            None => None,
+            Some(Value::String(path)) if !path.is_empty() => Some(PathBuf::from(path)),
+            Some(v) => return Err(format!("\"status\" is not a file path: {v}")),
+        };
         Ok(Self {
             io,
             pci,
-            addresses,
+            address,
+            owners,
+            peer,
             prefix_len: prefix_len as u8,
             gateway,
             mtu: mtu as u16,
             cpus,
             max_connections: max_connections as usize,
             eal_args,
+            status,
         })
     }
 }
@@ -198,40 +240,50 @@ impl Config {
 mod tests {
     use super::*;
 
-    const DPDK: &str = r#"{"io": "dpdk", "pci": "0000:00:03.0", "addresses": ["198.18.0.1"],
-        "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [3],
-        "max_connections": 1024, "eal_args": ["--log-level=8"]}"#;
+    const DPDK: &str = r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1",
+        "owners": 2, "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [3, 4],
+        "max_connections": 1024, "eal_args": ["--log-level=8"], "status": "/run/s.json"}"#;
 
     #[test]
     fn parses_the_documented_dpdk_form() {
         let config = Config::parse(DPDK).unwrap();
         assert_eq!(config.io, Io::Dpdk);
         assert_eq!(config.pci.as_deref(), Some("0000:00:03.0"));
-        assert_eq!(
-            config.addresses,
-            ["198.18.0.1".parse::<Ipv4Addr>().unwrap()]
-        );
+        assert_eq!(config.address, "198.18.0.1".parse::<Ipv4Addr>().unwrap());
+        assert_eq!((config.owners, config.peer, config.threads()), (2, None, 2));
         assert_eq!(config.prefix_len, 24);
         assert_eq!(config.gateway, Some("198.18.0.2".parse().unwrap()));
         assert_eq!(config.mtu, 1500);
-        assert_eq!(config.cpus, Some(vec![3]));
+        assert_eq!(config.cpus, Some(vec![3, 4]));
         assert_eq!(config.max_connections, 1024);
         assert_eq!(config.eal_args, ["--log-level=8"]);
+        assert_eq!(config.status, Some(PathBuf::from("/run/s.json")));
+        assert_eq!(config.address_of(1), config.address);
     }
 
     #[test]
     fn optional_keys_may_be_left_out() {
         let config = Config::parse(
-            r#"{"io": "loopback-pair", "addresses": ["10.0.0.1", "10.0.0.2"],
+            r#"{"io": "loopback-pair", "address": "10.0.0.1", "owners": 3, "peer": "10.0.0.2",
                 "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#,
         )
         .unwrap();
         assert_eq!(config.io, Io::LoopbackPair);
         assert_eq!(
-            (config.pci, config.gateway, config.cpus),
-            (None, None, None)
+            (&config.pci, config.gateway, &config.cpus, &config.status),
+            (&None, None, &None, &None)
         );
         assert!(config.eal_args.is_empty());
+        // The peer is the owner thread after the owners.
+        assert_eq!(config.threads(), 4);
+        assert_eq!(
+            config.address_of(2),
+            "10.0.0.1".parse::<Ipv4Addr>().unwrap()
+        );
+        assert_eq!(
+            config.address_of(3),
+            "10.0.0.2".parse::<Ipv4Addr>().unwrap()
+        );
     }
 
     #[test]
@@ -241,7 +293,7 @@ mod tests {
         for (text, why) in [
             ("{", "invalid JSON"),
             ("[]", "not a JSON object"),
-            (r#"{"addresses": ["10.0.0.1"]}"#, "\"io\" is required"),
+            (r#"{"address": "10.0.0.1"}"#, "\"io\" is required"),
             (r#"{"io": "tun"}"#, "not \"dpdk\""),
             (
                 &DPDK.replace("\"pci\": \"0000:00:03.0\",", ""),
@@ -253,6 +305,33 @@ mod tests {
             ),
             (&DPDK.replace("198.18.0.1", "198.18.0"), "IPv4 address"),
             (
+                &DPDK.replace("\"address\": \"198.18.0.1\",", ""),
+                "\"address\" is required",
+            ),
+            (
+                &DPDK.replace(
+                    "\"address\": \"198.18.0.1\"",
+                    "\"addresses\": [\"198.18.0.1\"]",
+                ),
+                "unknown key \"addresses\"",
+            ),
+            (
+                &DPDK.replace("\"owners\": 2,", ""),
+                "\"owners\" is required",
+            ),
+            (
+                &DPDK.replace("\"owners\": 2", "\"owners\": 0"),
+                "\"owners\" 0 is not 1",
+            ),
+            (
+                &DPDK.replace("\"owners\": 2", "\"owners\": 65536"),
+                "not 1 to 65535",
+            ),
+            (
+                &DPDK.replace("\"owners\": 2", "\"owners\": 2, \"peer\": \"198.18.0.3\""),
+                "\"peer\" is only for",
+            ),
+            (
                 &DPDK.replace("\"prefix_len\": 24", "\"prefix_len\": 33"),
                 "1 to 32",
             ),
@@ -260,23 +339,37 @@ mod tests {
                 &DPDK.replace("\"mtu\": 1500", "\"mtu\": -1"),
                 "non-negative",
             ),
-            (&DPDK.replace("[3]", "[3, 4]"), "2 CPUs for 1 owners"),
+            (&DPDK.replace("[3, 4]", "[3]"), "1 CPUs for 2 owner threads"),
             (
                 &DPDK.replace("\"max_connections\": 1024", "\"max_connections\": 0"),
                 "1 to",
             ),
             (&DPDK.replace("eal_args", "eal_arg"), "unknown key"),
+            (&DPDK.replace("\"/run/s.json\"", "\"\""), "not a file path"),
+            (&DPDK.replace("\"/run/s.json\"", "7"), "not a file path"),
             (
-                &format!(r#"{{{loopback}, "addresses": ["10.0.0.1"]}}"#),
-                "exactly two",
+                &format!(r#"{{{loopback}, "address": "10.0.0.1", "owners": 1}}"#),
+                "\"peer\" is required",
             ),
             (
-                &format!(r#"{{{loopback}, "addresses": ["10.0.0.1", "10.0.0.1"]}}"#),
-                "twice",
+                &format!(
+                    r#"{{{loopback}, "address": "10.0.0.1", "owners": 1, "peer": "10.0.0.1"}}"#
+                ),
+                "\"peer\" is the owners'",
             ),
             (
-                &format!(r#"{{{loopback}, "addresses": ["10.0.0.1", "10.0.0.2"], "pci": "x"}}"#),
+                &format!(
+                    r#"{{{loopback}, "address": "10.0.0.1", "owners": 1, "peer": "10.0.0.2",
+                        "pci": "x"}}"#
+                ),
                 "only for",
+            ),
+            (
+                &format!(
+                    r#"{{{loopback}, "address": "10.0.0.1", "owners": 2, "peer": "10.0.0.2",
+                        "cpus": [0, 1]}}"#
+                ),
+                "2 CPUs for 3 owner threads",
             ),
         ] {
             let error = Config::parse(text).unwrap_err();
