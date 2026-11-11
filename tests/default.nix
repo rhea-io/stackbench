@@ -2,9 +2,10 @@
 # kernel, the guest agent, the host tools, the plugins (the framework's smoke
 # plugin and tests/benchmarks/<name>) and the self-tests of all of them.
 # `evalsync`, `stack-executor` (its stack tests, e.g. Caladan's worker-TLS probe)
-# `benchmarks` (the flake's benchmark sets) and `profileTools` (the framework's
-# flamegraph tools) are what plugins may take beside pkgs.
-{ pkgs, nixosSystem, evalsync, stack-executor, benchmarks }:
+# `benchmarks` (the flake's benchmark sets), `profileTools` (the framework's
+# flamegraph tools) and `xylem` (the latency measurement tool, a measure-mode
+# load) are what plugins may take beside pkgs.
+{ pkgs, nixosSystem, evalsync, stack-executor, benchmarks, xylem }:
 let
   inherit (pkgs) lib;
 
@@ -34,8 +35,8 @@ let
 
   # Plugins: their guest roots and client tools as derivations. A plugin's
   # default.nix takes the inputs it names of { pkgs, evalsync, stack-executor,
-  # benchmarks, profileTools } and may add `selftest`, which tests.selftest builds.
-  pluginInputs = { inherit pkgs evalsync stack-executor benchmarks profileTools; };
+  # benchmarks, profileTools, xylem } and may add `selftest`, which tests.selftest builds.
+  pluginInputs = { inherit pkgs evalsync stack-executor benchmarks profileTools xylem; };
   importPlugin = path:
     let f = import path; in f (builtins.intersectAttrs (builtins.functionArgs f) pluginInputs);
   smoke = importPlugin ./smoke;

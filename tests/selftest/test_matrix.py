@@ -3,6 +3,7 @@ lifecycle of serving and refusal cases, artifacts, summary) against a fake host/
 guest's real case phase running in-process on a fake guest kernel."""
 import argparse
 import contextlib
+from dataclasses import replace
 import io
 import json
 import os
@@ -19,7 +20,7 @@ from selftest.support import Failure, FakeCommands, FakeGuest, guest_root, spec,
 
 import case as guest_case
 import plugin as guest_interface
-from harness import matrix, plan as planning, plugins, privilege
+from harness import cli, matrix, measure as measure_module, plan as planning, plugins, privilege
 from harness.plugin import Budget, HostPlugin, Variant
 from harness.process import Cancelled, CleanupFailure
 import stacks
@@ -123,6 +124,19 @@ class FakeAgent:
     def put(self, path, text, mode=0o600, timeout=30):
         self.files[path] = text
 
+    def clock(self):
+        import time
+        self.vm.boundary.events.append("clock")
+        m0 = time.monotonic()
+        h0 = time.time()
+        gm0 = time.monotonic()
+        g = time.time()
+        gm1 = time.monotonic()
+        h1 = time.time()
+        m1 = time.monotonic()
+        return dict(host_before=h0, host_after=h1, host_monotonic_before=m0, host_monotonic_after=m1,
+                    guest=dict(realtime=g, monotonic_before=gm0, monotonic_after=gm1))
+
     def run(self, argv, timeout):
         spec = json.loads(self.files[argv[argv.index("--spec") + 1]])
         self.vm.boundary.specs.append(spec)
@@ -174,11 +188,31 @@ class FakeBoundary:
         self.events.append("admit")
         return profile
 
+    def admit_measure(self, profile, measure):
+        self.events.append("admit-measure")
+        return dict(node=profile["pf"]["numa_node"], cpus=[*measure["vcpus"], measure["emulator"]])
+
     def lease(self, commands, profile, tools):
         return FakeLease(self, commands)
 
     def vm(self, spec_value, run_dir, out_dir, commands, tools):
         return FakeVm(self, spec_value, run_dir)
+
+    def sampler(self, vm, measure):
+        """The real sampler over a fake /proc of an idle QEMU."""
+        self.events.append("sample")
+        cpus = [*measure["vcpus"], measure["emulator"]]
+        proc = vm.tmp.parent / "proc"
+        proc.mkdir()
+        (proc / "stat").write_text("".join(f"cpu{c} 10 0 5 900 0 1 1 0 0 0\n" for c in cpus))
+        for tid, comm in ((1, "qemu-system-x86"), (10, "CPU 0/KVM")):
+            task = proc / f"1/task/{tid}"
+            task.mkdir(parents=True)
+            (task / "comm").write_text(comm + "\n")
+            (task / "schedstat").write_text("1000 20 3\n")
+            cpu = measure["emulator"] if tid == 1 else measure["vcpus"][0]
+            (task / "status").write_text(f"nonvoluntary_ctxt_switches:\t4\nCpus_allowed_list:\t{cpu}\n")
+        return measure_module.Sampler(1, cpus, proc=proc, interval=0.01)
 
 
 PROFILE = dict(schema="stackbench-tests-host-v1", guest_pages=32,
@@ -236,7 +270,7 @@ class MatrixTest(unittest.TestCase):
 
     def args(self, **changes):
         values = dict(benchmark="fake", all=True, backend=None, workers="1,2", kernel=None, flamegraphs=False,
-                      plan=False, json=False, pf="ens1f1", state=self.tmp / "state", out=self.tmp / "out",
+                      measure=False, measure_window=None, measure_cpus=None, emulator_cpu=None, plan=False, json=False, pf="ens1f1", state=self.tmp / "state", out=self.tmp / "out",
                       timeout=None, boot_timeout=60, build_timeout=60, image_timeout=60, build_cores=4)
         values.update(changes)
         return argparse.Namespace(**values)
@@ -257,7 +291,7 @@ class MatrixTest(unittest.TestCase):
             return PROFILE
 
         def system_spec(qemu, system, agent, image, parameters=(), **shape):
-            return spec(store_image=str(image), cmdline=(f"init={system}/init", *parameters))
+            return spec(store_image=str(image), cmdline=(f"init={system}/init", *parameters), **shape)
 
         stdout = io.StringIO()
         load = plugins.load
@@ -413,6 +447,373 @@ class MatrixTest(unittest.TestCase):
         self.assertFalse([p for p in self.images if p.exists()])
 
 
+class MeasuringHostPlugin(FakeHostPlugin):
+    def measures(self, case):
+        return case.stack == "linux"
+
+    def budget(self, case):
+        return Budget(ready=10, client=20, stop=10, refuse=10, measure=7)
+
+
+class MeasuringGuestPlugin(FakeGuestPlugin):
+    def __init__(self):
+        super().__init__()
+        self.measured = []
+
+    def measure(self, ctx):
+        self.measured.append(ctx.case["name"])
+        with ctx.measure_window("steady"):
+            __import__("time").sleep(0.3)
+        ctx.measure_results(p99_us=12)
+        return []
+
+
+DEFAULT_MEASURE = dict(window="W1", vcpus=list(range(2, 36, 2)), emulator=36)
+BASE_SPEC = {"qemu", "kernel", "initrd", "cmdline", "store_image", "uuid", "nonce", "cpus", "memory_gib", "vfio"}
+BASE_GUEST_CASE = {"name", "variant", "stack", "owners", "native_owners", "kind", "flamegraphs"}
+BASE_BUDGET = {"ready", "client", "stop", "refuse", "prepare", "verdict"}
+
+
+class MeasureTest(MatrixTest):
+    """--measure: the plan, its refusals, and a measured matrix; without it nothing measures."""
+    test_whole_matrix = test_plan_is_deterministic_and_needs_neither_root_nor_hardware = None
+    test_selection = test_budgets_that_cannot_fit_are_refused = test_a_failing_case_does_not_stop_the_matrix = None
+    test_unconfirmed_restoration_stops_the_matrix = test_cancellation_stops_the_matrix_after_cleanup = None
+
+    def setUp(self):
+        super().setUp()
+        self.host_plugin = MeasuringHostPlugin()
+
+    def plan(self, **changes):
+        self.assertEqual(self.prepare(plan=True, pf=None, out=None, **changes), 0)
+        return self.stdout
+
+    def test_measure_plan(self):
+        plan = json.loads(self.plan(json=True, measure=True, measure_window="W1"))
+        self.assertEqual(plan["measure"], DEFAULT_MEASURE)
+        self.assertEqual({c["name"]: c.get("measure") for c in plan["cases"]},
+                         {"stock": True, "linux-1": True, "linux-2": True, "fstack-1": None, "fstack-2": None})
+        custom = json.loads(self.plan(json=True, measure=True, measure_window="lab.busy_2-x",
+                                      measure_cpus=",".join(map(str, range(3, 37, 2))), emulator_cpu="1"))
+        self.assertEqual(custom["measure"], dict(window="lab.busy_2-x", vcpus=list(range(3, 37, 2)), emulator=1))
+        text = self.plan(measure=True, measure_window="W1")
+        self.assertIn("measure: window W1; vCPUs 0-16 on host CPUs 2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34, "
+                      "emulator on host CPU 36", text)
+        self.assertIn("linux-1 measures: measure 7 s", text)
+        self.assertNotIn("fstack-1 measures", text)
+        # Without --measure the plan is as before, even of a plugin that measures.
+        plan = json.loads(self.plan(json=True))
+        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "host_roots", "cases"})
+        self.assertEqual({k for c in plan["cases"] for k in c}, {"name", "variant", "owners", "kind", "roots"})
+        self.assertNotIn("measure", self.plan())
+
+    def test_refusals(self):
+        for changes, message in (
+                (dict(measure=True), "--measure needs --measure-window"),
+                (dict(measure=True, measure_window="W 1"), "--measure-window 'W 1'"),
+                (dict(measure=True, measure_window="W1", measure_cpus="2,4"), "lists 2 CPUs; the guest has 17 vCPUs"),
+                (dict(measure=True, measure_window="W1", measure_cpus=",".join(["2"] * 17)), "CPUs 2 more than once"),
+                (dict(measure=True, measure_window="W1", measure_cpus="-1" + ",4" * 16), "'-1' is not a non-negative"),
+                (dict(measure=True, measure_window="W1", emulator_cpu="2"), "--emulator-cpu 2 is one of the vCPUs"),
+                (dict(measure=True, measure_window="W1", emulator_cpu="x"), "--emulator-cpu: 'x'"),
+                (dict(measure_window="W1"), "--measure-window without --measure"),
+                (dict(measure_cpus="1", emulator_cpu="3"), "--measure-cpus, --emulator-cpu without --measure"),
+                (dict(measure=True, measure_window="W1", all=False, backend=["fstack"]), "fake measures no case")):
+            with self.subTest(changes=changes), self.assertRaisesRegex(Failure, message):
+                self.prepare(plan=True, pf=None, out=None, **changes)
+        self.host_plugin = FakeHostPlugin()
+        with self.assertRaisesRegex(Failure, "fake measures no case"):
+            self.prepare(plan=True, measure=True, measure_window="W1")
+        self.assertNotIn("nix-build", self.commands.names())
+
+    def test_usage_errors_fail_the_unprivileged_phase(self):
+        for argv in (["--measure"], ["--measure-window", "W1"], ["--measure", "--measure-window", "W1",
+                                                                  "--emulator-cpu", "4"]):
+            stderr = io.StringIO()
+            with self.subTest(argv=argv), contextlib.redirect_stderr(stderr):
+                self.assertEqual(cli.main(["--benchmark", "smoke", "--all", "--plan", *argv], self.tmp), 1)
+                self.assertIn("FAIL: --", stderr.getvalue())
+
+    def test_measured_matrix(self):
+        guest = MeasuringGuestPlugin()
+        self.assertEqual(self.prepare(FakeBoundary(guest), measure=True, measure_window="W1"), 0)
+        events = self.boundary.events
+        self.assertEqual(events[:4], ["lock 0000:af:00.0", "admit", "admit-measure", "acquire"])
+        self.assertEqual(events.count("sample"), 3)
+        self.assertEqual(events.count("clock"), 6)
+        self.assertEqual(guest.measured, ["stock", "linux-1", "linux-2"])
+        manifest = self.manifests[0]
+        self.assertEqual(manifest["measure"], DEFAULT_MEASURE)
+        self.assertTrue(manifest["tools"]["taskset"].endswith("/bin/taskset"))
+        cases = {c["name"]: c for c in manifest["cases"]}
+        self.assertEqual({k: cases["linux-1"]["spec"][k] for k in ("vcpu_cpus", "emulator_cpu", "numa_node")},
+                         dict(vcpu_cpus=list(range(2, 36, 2)), emulator_cpu=36, numa_node=0))
+        self.assertEqual(cases["linux-1"]["measure"], True)
+        self.assertEqual(cases["linux-1"]["guest"]["case"]["measure"], True)
+        self.assertEqual(cases["linux-1"]["guest"]["budget"]["measure"], 7)
+        self.assertEqual(cases["linux-1"]["timeouts"]["plugin"], 10 + 20 + 10 + 30 + 7)
+        for name in ("fstack-1", "fstack-2"):
+            self.assertNotIn("measure", cases[name])
+            self.assertEqual(set(cases[name]["spec"]), BASE_SPEC)
+            self.assertEqual(set(cases[name]["guest"]["case"]), BASE_GUEST_CASE)
+            self.assertEqual(set(cases[name]["guest"]["budget"]), BASE_BUDGET)
+            self.assertNotIn("measure", self.out("cases", name, "case.json"))
+            self.assertFalse((self.tmp / "out/cases" / name / "measure.json").exists())
+        self.assertEqual(self.out("cases/linux-1/case.json")["measure"], True)
+        measured = self.out("cases/linux-1/measure.json")
+        self.assertEqual([w["name"] for w in measured["windows"]], ["steady"])
+        self.assertEqual(measured["results"], dict(p99_us=12))
+        report = measured["host"]
+        self.assertEqual((report["vcpus"], report["emulator"], report["errors"]), (DEFAULT_MEASURE["vcpus"], 36, []))
+        window = report["windows"][0]
+        self.assertTrue(report["alignment"]["adequate"])
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["sample_interval_seconds"], 0.01)  # Fake /proc boundary; production uses 1s.
+        self.assertNotIn("start", window)
+        self.assertNotIn("end", window)
+        self.assertLessEqual(window["safe_start"], window["interval"]["start"])
+        self.assertLessEqual(window["interval"]["end"], window["safe_end"])
+        self.assertTrue(self.out("cases/linux-1/case.json")["measurement_complete"])
+        self.assertTrue(self.out("summary.json")["passed"])
+        self.assertEqual((window["name"], window["status"]), ("steady", "sampled"))
+        self.assertEqual(set(window["cpus"]), {str(c) for c in [*range(2, 36, 2), 36]})
+        self.assertEqual({c["foreign_us"] for c in window["cpus"].values()}, {0})
+        self.assertEqual([(t["comm"], t["cpu"]) for t in window["threads"]], [("qemu-system-x86", 36), ("CPU 0/KVM", 2)])
+        self.assertEqual(self.out("summary.json")["measure"], DEFAULT_MEASURE)
+        self.assertTrue((self.tmp / "out/logs/host/measure-admission.json").exists())
+
+    def test_unmeasured_plugin_output_in_a_measured_matrix(self):
+        class MixedGuest(MeasuringGuestPlugin):
+            def verdict(self, ctx, result):
+                if not ctx.case.get("measure"):
+                    ctx.case_fields(measure="plugin value")
+                    (ctx.out / "measure.json").write_text('"plugin artifact"')
+                return super().verdict(ctx, result)
+
+            def refusal(self, ctx, record):
+                ctx.case_fields(measure="refusal value")
+                (ctx.out / "measure.json").write_text('"refusal artifact"')
+                return []
+
+        self.assertEqual(self.prepare(FakeBoundary(MixedGuest()), measure=True, measure_window="W1"), 0)
+        for name, value in (("fstack-1", "plugin"), ("fstack-2", "refusal")):
+            self.assertEqual(self.out("cases", name, "case.json")["measure"], f"{value} value")
+            self.assertEqual(self.out("cases", name, "measure.json"), f"{value} artifact")
+        self.assertIs(self.out("cases/linux-1/case.json")["measure"], True)
+        self.assertEqual(self.out("cases/linux-1/measure.json")["results"], dict(p99_us=12))
+
+    def test_without_measure_nothing_measures(self):
+        guest = MeasuringGuestPlugin()
+        self.assertEqual(self.prepare(FakeBoundary(guest)), 0)
+        self.assertEqual(guest.measured, [])
+        self.assertNotIn("admit-measure", self.boundary.events)
+        self.assertNotIn("sample", self.boundary.events)
+        self.assertNotIn("clock", self.boundary.events)
+        manifest = self.manifests[0]
+        self.assertNotIn("measure", manifest)
+        self.assertNotIn("taskset", manifest["tools"])
+        self.assertNotIn("measure", self.out("summary.json"))
+        self.assertNotIn("measure", self.out("plan.json"))
+        for case in manifest["cases"]:
+            self.assertNotIn("measure", case)
+            self.assertEqual(set(case["spec"]), BASE_SPEC)
+            self.assertEqual(set(case["guest"]["case"]), BASE_GUEST_CASE)
+            self.assertEqual(set(case["guest"]["budget"]), BASE_BUDGET)
+            self.assertNotIn("measure", self.out("cases", case["name"], "case.json"))
+            self.assertFalse((self.tmp / "out/cases" / case["name"] / "measure.json").exists())
+        self.assertEqual(next(c for c in manifest["cases"] if c["name"] == "linux-1")["timeouts"]["plugin"], 10 + 20 + 10 + 30)
+
+    def test_refusal_cases_never_measure_even_if_the_plugin_says_so(self):
+        self.host_plugin.measures = lambda case: True
+        plan = json.loads(self.plan(json=True, measure=True, measure_window="W1"))
+        self.assertEqual({c["name"]: (c["kind"], c.get("measure")) for c in plan["cases"]},
+                         {"stock": ("serve", True), "linux-1": ("serve", True), "linux-2": ("serve", True),
+                          "fstack-1": ("serve", True), "fstack-2": ("refuse", None)})
+
+    def test_a_refused_admission_fails_the_run_before_any_lease(self):
+        boundary = FakeBoundary(MeasuringGuestPlugin())
+
+        def refuse(profile, measure):
+            boundary.events.append("admit-measure")
+            raise Failure("--measure: CPUs 36 are offline")
+
+        boundary.admit_measure = refuse
+        self.assertEqual(self.prepare(boundary, measure=True, measure_window="W1"), 1)
+        self.assertIn("admit-measure", boundary.events)
+        self.assertNotIn("acquire", boundary.events)
+        self.assertNotIn("boot", boundary.events)
+        summary = self.out("summary.json")
+        self.assertFalse(summary["passed"])
+        self.assertIn("CPUs 36 are offline", summary["stopped"])
+        self.assertEqual({c["run"] for c in summary["cases"]}, {False})
+
+    def test_sampling_failure_fails_measured_cases(self):
+        class FailingSamplerBoundary(FakeBoundary):
+            def sampler(self, vm, measure):
+                sampler = super().sampler(vm, measure)
+                sampler.errors.append("injected sampling failure")
+                return sampler
+
+        boundary = FailingSamplerBoundary(MeasuringGuestPlugin())
+        self.assertEqual(self.prepare(boundary, measure=True, measure_window="W1"), 1)
+        report = self.out("cases/linux-1/measure.json")["host"]
+        self.assertEqual(report["windows"][0]["status"], "sampled")
+        self.assertEqual(report["errors"], ["injected sampling failure"])
+        self.assertFalse(report["complete"])
+        record = self.out("cases/linux-1/case.json")
+        self.assertTrue(record["guest_passed"])
+        self.assertFalse(record["measurement_complete"])
+        self.assertFalse(record["passed"])
+        self.assertFalse(self.out("summary.json")["passed"])
+        self.assertTrue(self.out("cases/fstack-1/case.json")["passed"])
+
+    def test_excessive_guest_drift_withholds_host_attribution(self):
+        class Drifting(FakeAgent):
+            def clock(self):
+                probe = super().clock()
+                if self.vm.boundary.events.count("clock") % 2 == 0:
+                    probe["guest"]["realtime"] += 1
+                return probe
+
+        boundary = FakeBoundary(MeasuringGuestPlugin())
+        def make_vm(spec_value, run_dir, out_dir, commands, tools):
+            vm = FakeVm(boundary, spec_value, run_dir)
+            vm.agent = Drifting(vm)
+            return vm
+        boundary.vm = make_vm
+        self.assertEqual(self.prepare(boundary, measure=True, measure_window="W1"), 1)
+        report = self.out("cases/linux-1/measure.json")
+        self.assertFalse(report["host"]["alignment"]["adequate"])
+        self.assertFalse(report["host"]["complete"])
+        self.assertEqual(report["host"]["windows"][0]["status"], "unsampled")
+        self.assertNotIn("cpus", report["host"]["windows"][0])
+        self.assertEqual(report["windows"][0]["name"], "steady")
+        self.assertEqual(report["results"], dict(p99_us=12))
+        record = self.out("cases/linux-1/case.json")
+        self.assertTrue(record["guest_passed"])
+        self.assertFalse(record["passed"])
+        self.assertTrue(record["cleanup"]["passed"])
+        summary = self.out("summary.json")
+        self.assertFalse(summary["passed"])
+        self.assertEqual({c["name"]: c["passed"] for c in summary["cases"]},
+                         dict(stock=False, **{"linux-1": False, "linux-2": False, "fstack-1": True, "fstack-2": True}))
+        self.assertEqual(boundary.events.count("shutdown"), 5)
+        self.assertEqual(boundary.events.count("release"), 5)
+
+    def test_guest_window_outside_probes_fails_measurement(self):
+        class InvalidWindow(FakeAgent):
+            def run(self, argv, timeout):
+                result = super().run(argv, timeout)
+                path = self.vm.tmp / "out/measure.json"
+                if path.exists():
+                    value = json.loads(path.read_text())
+                    value["windows"][0]["start"] -= 100
+                    path.write_text(json.dumps(value))
+                return result
+
+        boundary = FakeBoundary(MeasuringGuestPlugin())
+        def make_vm(spec_value, run_dir, out_dir, commands, tools):
+            vm = FakeVm(boundary, spec_value, run_dir)
+            vm.agent = InvalidWindow(vm)
+            return vm
+        boundary.vm = make_vm
+        self.assertEqual(self.prepare(boundary, measure=True, measure_window="W1"), 1)
+        report = self.out("cases/linux-1/measure.json")
+        self.assertTrue(report["host"]["alignment"]["adequate"])
+        self.assertEqual(report["host"]["windows"][0]["status"], "unsampled")
+        self.assertEqual(report["results"], dict(p99_us=12))
+        self.assertFalse(self.out("cases/linux-1/case.json")["passed"])
+        self.assertFalse(self.out("summary.json")["passed"])
+        self.assertTrue(self.out("cases/fstack-1/case.json")["passed"])
+        self.assertEqual(boundary.events.count("release"), 5)
+
+    def test_failed_clock_handshake_cleans_up_without_running_phase(self):
+        class BrokenClock(FakeAgent):
+            def clock(self):
+                raise Failure("clock timeout")
+
+        boundary = FakeBoundary(MeasuringGuestPlugin())
+        def make_vm(spec_value, run_dir, out_dir, commands, tools):
+            vm = FakeVm(boundary, spec_value, run_dir)
+            if spec_value.measured:
+                vm.agent = BrokenClock(vm)
+            return vm
+        boundary.vm = make_vm
+        self.assertEqual(self.prepare(boundary, measure=True, measure_window="W1"), 1)
+        self.assertEqual(boundary.events.count("close"), 5)
+        self.assertEqual(boundary.events.count("release"), 5)
+        self.assertIn("clock timeout", self.out("cases/linux-1/case.json")["error"])
+
+    def test_failed_post_clock_reports_unsampled_when_results_are_fetchable(self):
+        class BrokenPostClock(FakeAgent):
+            def clock(self):
+                if getattr(self, "probed", False):
+                    raise Failure("post clock timeout")
+                self.probed = True
+                return super().clock()
+
+        boundary = FakeBoundary(MeasuringGuestPlugin())
+        def make_vm(spec_value, run_dir, out_dir, commands, tools):
+            vm = FakeVm(boundary, spec_value, run_dir)
+            if spec_value.measured:
+                vm.agent = BrokenPostClock(vm)
+            return vm
+        boundary.vm = make_vm
+        self.assertEqual(self.prepare(boundary, measure=True, measure_window="W1"), 1)
+        report = self.out("cases/linux-1/measure.json")["host"]
+        self.assertFalse(report["alignment"]["adequate"])
+        self.assertEqual(report["windows"][0]["status"], "unsampled")
+        self.assertEqual(boundary.events.count("release"), 5)
+
+    def test_the_sampler_stops_when_the_guest_phase_fails(self):
+        class Hanging(FakeAgent):
+            def run(self, argv, timeout):
+                raise Failure("the guest phase timed out")
+
+        boundary = FakeBoundary(MeasuringGuestPlugin())
+        samplers, make_sampler = [], boundary.sampler
+
+        def sampler(vm, measure):
+            samplers.append(make_sampler(vm, measure))
+            return samplers[-1]
+
+        def make_vm(spec_value, run_dir, out_dir, commands, tools):
+            vm = FakeVm(boundary, spec_value, run_dir)
+            if spec_value.measured:
+                vm.agent = Hanging(vm)
+            return vm
+
+        boundary.sampler, boundary.vm = sampler, make_vm
+        self.assertEqual(self.prepare(boundary, measure=True, measure_window="W1"), 1)
+        self.assertEqual(len(samplers), 3)
+        self.assertEqual([s.is_alive() for s in samplers], [False] * 3)
+        self.assertTrue(all(len(s.samples) >= 2 for s in samplers))
+        summary = self.out("summary.json")
+        self.assertEqual([(c["name"], c["passed"], c["run"]) for c in summary["cases"]],
+                         [("stock", False, True), ("linux-1", False, True), ("linux-2", False, True),
+                          ("fstack-1", True, True), ("fstack-2", True, True)])
+
+    def test_a_failed_placement_check_fails_the_case_not_the_matrix(self):
+        class Misplaced(FakeVm):
+            def start(self, timeout):
+                hello = super().start(timeout)
+                if self.spec.measured and self.boundary.leased == 2:
+                    raise Failure("measure placement verification failed: QEMU thread 3 'worker' may run on CPUs 0-63")
+                return hello
+
+        boundary = FakeBoundary(MeasuringGuestPlugin())
+        boundary.vm = lambda spec_value, run_dir, out_dir, commands, tools: Misplaced(boundary, spec_value, run_dir)
+        self.assertEqual(self.prepare(boundary, measure=True, measure_window="W1"), 1)
+        summary = self.out("summary.json")
+        self.assertEqual([(c["name"], c["passed"], c["run"]) for c in summary["cases"]],
+                         [("stock", True, True), ("linux-1", False, True), ("linux-2", True, True),
+                          ("fstack-1", True, True), ("fstack-2", True, True)])
+        record = self.out("cases/linux-1/case.json")
+        self.assertIn("measure placement verification failed", record["error"])
+        self.assertTrue(record["cleanup"]["passed"])
+        self.assertEqual(self.boundary.events.count("release"), 5)
+
+
 class PluginDiscoveryTest(unittest.TestCase):
     def test_smoke_plugin(self):
         smoke = plugins.load("smoke")
@@ -462,20 +863,42 @@ class DistributeTest(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
         staging, directory, out = tmp / "staging", tmp / "out/cases/c", tmp / "out"
-        for path in ("guest/case.json", "case/client.json", "top/flamegraphs/a.svg"):
+        for path in ("guest/case.json", "case/client.json", "top/flamegraphs/a.svg", "measure.json"):
             (staging / path).parent.mkdir(parents=True, exist_ok=True)
             (staging / path).write_text("{}")
         directory.mkdir(parents=True)
-        matrix.distribute(staging, directory, out)
+        matrix.distribute(staging, directory, out, measure=True)
         self.assertTrue((directory / "guest/case.json").exists() and (directory / "client.json").exists())
         self.assertTrue((out / "flamegraphs/a.svg").exists())
+        self.assertTrue((directory / "measure.json").exists())
         for path, message in (("top/summary.json", "may not provide summary.json"),
                               ("case/case.json", "may not provide case.json"),
+                              ("case/measure.json", "may not provide measure.json"),
+                              ("measure.json", "would replace"),
                               ("top/flamegraphs/a.svg", "would replace")):
             (staging / path).parent.mkdir(parents=True, exist_ok=True)
             (staging / path).write_text("{}")
             with self.subTest(path=path), self.assertRaisesRegex(Failure, message):
-                matrix.distribute(staging, directory, out)
+                matrix.distribute(staging, directory, out, measure=True)
+
+    def test_measure_artifact_is_reserved_per_case(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        for measured in (False, True):
+            with self.subTest(measured=measured):
+                base = tmp / str(measured)
+                staging, directory, out = base / "staging", base / "out/cases/c", base / "out"
+                (staging / "case").mkdir(parents=True)
+                (staging / "case/measure.json").write_text('"plugin"')
+                (staging / "measure.json").write_text('"framework"')
+                directory.mkdir(parents=True)
+                if measured:
+                    with self.assertRaisesRegex(Failure, "may not provide measure.json"):
+                        matrix.distribute(staging, directory, out, measure=True)
+                    self.assertEqual(json.loads((directory / "measure.json").read_text()), "framework")
+                else:
+                    matrix.distribute(staging, directory, out)
+                    self.assertEqual(json.loads((directory / "measure.json").read_text()), "plugin")
 
 
 class VariantRootsTest(unittest.TestCase):
@@ -529,6 +952,37 @@ class VariantRootsTest(unittest.TestCase):
             plugins.validate(Broken(), "broken")
         self.assertIs(plugins.validate(self.Profiling(), "fake").name, "fake")
 
+    def test_measure_field_merge_depends_on_the_case(self):
+        vfs = [dict(bdf=f"0000:af:00.{i}", iommu_group=str(i), mac="m") for i in (1, 2)]
+        for measured in (False, True):
+            with self.subTest(measured=measured):
+                record = dict(name="c", kind="serve", passed=False)
+                if measured:
+                    record["measure"] = True
+                guest = dict(passed=True, fields=dict(measure="plugin value"))
+                matrix.merge_guest(record, guest, vfs, measure=measured)
+                self.assertEqual(record["guest_passed"], not measured)
+                self.assertEqual(record["measure"], True if measured else "plugin value")
+                if measured:
+                    self.assertIn("the plugin's case.json field 'measure' belongs to the framework", record["problems"])
+                else:
+                    self.assertEqual(record["problems"], [])
+
+    def test_measurement_complete_field_merge_depends_on_the_case(self):
+        vfs = [dict(bdf=f"0000:af:00.{i}", iommu_group=str(i), mac="m") for i in (1, 2)]
+        for measured in (False, True):
+            with self.subTest(measured=measured):
+                record = dict(name="c", kind="serve", passed=False)
+                guest = dict(passed=True, fields=dict(measurement_complete="plugin value"))
+                matrix.merge_guest(record, guest, vfs, measure=measured)
+                self.assertEqual(record["guest_passed"], not measured)
+                if measured:
+                    self.assertNotIn("measurement_complete", record)
+                    self.assertIn("the plugin's case.json field 'measurement_complete' belongs to the framework",
+                                  record["problems"])
+                else:
+                    self.assertEqual(record["measurement_complete"], "plugin value")
+
     def test_plugin_fields_join_case_json_but_never_replace_the_framework_s(self):
         vfs = [dict(bdf=f"0000:af:00.{i}", iommu_group=str(i), mac="m", host_driver="vfio-pci") for i in (1, 2)]
         record = dict(name="c", kind="serve", passed=False, roots=["r"])
@@ -550,6 +1004,14 @@ class TimeoutTest(unittest.TestCase):
         self.assertEqual(timeouts.agent, timeouts.guest + planning.GUEST_CLEANUP_SECONDS + planning.AGENT_MARGIN_SECONDS)
         self.assertGreater(timeouts.case, timeouts.agent + 300)
         self.assertEqual(planning.matrix_seconds([timeouts]), timeouts.case + planning.MATRIX_SECONDS)
+
+    def test_the_measure_budget_counts_only_in_cases_that_measure(self):
+        case = planning.make_cases(FakeHostPlugin(), list(FakeHostPlugin.variants[1:2]), [1])[0]
+        budget = Budget(ready=10, client=20, stop=10, refuse=10, measure=100)
+        plain = planning.timeouts(case, budget, 300)
+        measured = planning.timeouts(replace(case, measure=True), budget, 300)
+        self.assertEqual((plain.plugin, measured.plugin), (70, 170))
+        self.assertEqual((measured.guest - plain.guest, measured.case - plain.case), (100, 100))
 
 
 if __name__ == "__main__":

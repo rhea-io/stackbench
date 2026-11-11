@@ -13,6 +13,12 @@ phase rebuilds the argv from the spec and drives the VM:
 
 VFs: spec.vfio lists host PCI addresses, attached in order at guest slots
 00:03.0 and 00:04.0. Per-case roots: extra guest roots go into the closure image.
+
+A measure spec (vcpu_cpus, emulator_cpu, numa_node set) gives QEMU named threads
+and its RAM bound to the PF's NUMA node; QEMU starts on the emulator CPU, each
+'CPU n/KVM' thread is pinned to vcpu_cpus[n] as soon as it exists, and after the
+agent's hello the placement of every thread and of the RAM is verified
+(<host dir>/measure-host.json). It changes the affinity of its own QEMU only.
 """
 from dataclasses import asdict, dataclass, field
 import json
@@ -24,7 +30,7 @@ import tarfile
 import time
 import uuid as uuidlib
 
-from . import protocol
+from . import measure, protocol
 from .nix import store_path
 from .process import CleanupFailure, defer_cancellation, require, save
 
@@ -36,6 +42,9 @@ HUGEPAGES_1G = Path("/sys/kernel/mm/hugepages/hugepages-1048576kB")
 BDF = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
 NONCE = re.compile(r"^[0-9a-f]{32}$")
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+# The fields of a measure spec; a spec without them is as before measure mode.
+MEASURE_FIELDS = ("vcpu_cpus", "emulator_cpu", "numa_node")
+HUGEPAGE_KIB = 1048576
 
 
 @dataclass(frozen=True)
@@ -50,6 +59,13 @@ class VmSpec:
     cpus: int = 17
     memory_gib: int = 32
     vfio: tuple = field(default=())
+    vcpu_cpus: tuple = field(default=())
+    emulator_cpu: int = -1
+    numa_node: int = -1
+
+    @property
+    def measured(self):
+        return bool(self.vcpu_cpus)
 
     def __post_init__(self):
         for name in ("qemu", "kernel", "initrd"):
@@ -64,14 +80,27 @@ class VmSpec:
         require(isinstance(self.vfio, tuple) and len(self.vfio) <= len(GUEST_SLOTS)
                 and len(set(self.vfio)) == len(self.vfio) and all(isinstance(b, str) and BDF.match(b) for b in self.vfio),
                 f"at most {len(GUEST_SLOTS)} distinct VF PCI addresses (dddd:bb:dd.f)")
+        require(isinstance(self.vcpu_cpus, tuple) and all(type(c) is int and c >= 0 for c in self.vcpu_cpus),
+                "VM vcpu_cpus must be a tuple of host CPU numbers")
+        if self.vcpu_cpus or self.emulator_cpu != -1 or self.numa_node != -1:
+            require(len(self.vcpu_cpus) == self.cpus and len(set(self.vcpu_cpus)) == self.cpus,
+                    f"a measure VM pins its {self.cpus} vCPUs to as many distinct host CPUs, not {list(self.vcpu_cpus)}")
+            require(type(self.emulator_cpu) is int and self.emulator_cpu >= 0
+                    and self.emulator_cpu not in self.vcpu_cpus,
+                    f"a measure VM's emulator CPU {self.emulator_cpu} must be a host CPU none of its vCPUs uses")
+            require(type(self.numa_node) is int and self.numa_node >= 0,
+                    f"a measure VM's NUMA node {self.numa_node} must be a node number")
 
     def to_json(self):
-        return asdict(self) | dict(cmdline=list(self.cmdline), vfio=list(self.vfio))
+        value = asdict(self) | dict(cmdline=list(self.cmdline), vfio=list(self.vfio), vcpu_cpus=list(self.vcpu_cpus))
+        return value if self.measured else {k: v for k, v in value.items() if k not in MEASURE_FIELDS}
 
     @classmethod
     def from_json(cls, value):
-        require(isinstance(value, dict) and set(value) == {f for f in cls.__dataclass_fields__}, "malformed VM spec")
-        return cls(**value | dict(cmdline=tuple(value["cmdline"]), vfio=tuple(value["vfio"])))
+        fields = set(cls.__dataclass_fields__)
+        require(isinstance(value, dict) and set(value) in (fields, fields - set(MEASURE_FIELDS)), "malformed VM spec")
+        return cls(**value | dict(cmdline=tuple(value["cmdline"]), vfio=tuple(value["vfio"]),
+                                  vcpu_cpus=tuple(value.get("vcpu_cpus", ()))))
 
 
 def kernel_cmdline(toplevel, kernel_params, agent, nonce, extra=()):
@@ -93,11 +122,20 @@ def spec_from_system(qemu, toplevel, agent, store_image, parameters=(), **shape)
 
 def qemu_argv(spec, hugepages, serial_log):
     """QEMU's argv; it runs with the run directory as its working directory (agent socket)."""
-    argv = [spec.qemu, "-name", f"stackbench-{spec.uuid}", "-uuid", spec.uuid,
+    if spec.measured:
+        # Named threads ('CPU n/KVM') to pin; the RAM bound to the PF's node.
+        name, machine = f"stackbench-{spec.uuid},debug-threads=on", "q35,accel=kvm,memory-backend=ram"
+        memory = ["-m", f"{spec.memory_gib}G", "-object",
+                  f"memory-backend-file,id=ram,size={spec.memory_gib}G,mem-path={hugepages},prealloc=on,"
+                  f"host-nodes={spec.numa_node},policy=bind"]
+    else:
+        name, machine = f"stackbench-{spec.uuid}", "q35,accel=kvm"
+        memory = ["-m", f"{spec.memory_gib}G", "-mem-path", str(hugepages), "-mem-prealloc"]
+    argv = [spec.qemu, "-name", name, "-uuid", spec.uuid,
             "-nodefaults", "-no-user-config", "-display", "none", "-no-reboot",
-            "-machine", "q35,accel=kvm", "-cpu", "host,pmu=off",
+            "-machine", machine, "-cpu", "host,pmu=off",
             "-smp", f"{spec.cpus},sockets=1,cores={spec.cpus},threads=1",
-            "-m", f"{spec.memory_gib}G", "-mem-path", str(hugepages), "-mem-prealloc",
+            *memory,
             "-kernel", spec.kernel, "-initrd", spec.initrd, "-append", " ".join(spec.cmdline),
             "-chardev", f"file,id=serial,path={serial_log}", "-serial", "chardev:serial",
             "-drive", f"file={spec.store_image},format=raw,if=none,id=store,readonly=on",
@@ -129,7 +167,9 @@ class Hugetlbfs:
         require(available >= self.pages, f"{self.pages} free 1 GiB hugepages required, {available} available")
         self.path.mkdir(mode=0o700)
         self.created = True
-        self.cmd.run([self.tools["mount"], "-t", "hugetlbfs", "-o", f"pagesize=1G,size={self.pages}G,mode=0700",
+        # min_size: the kernel reserves the pages at mount.
+        self.cmd.run([self.tools["mount"], "-t", "hugetlbfs", "-o",
+                      f"pagesize=1G,size={self.pages}G,min_size={self.pages}G,mode=0700",
                       "stackbench-hugetlbfs", str(self.path)], "hugetlbfs-mount")
         require(self.is_mount(self.path), "hugetlbfs is not mounted")
 
@@ -141,6 +181,36 @@ class Hugetlbfs:
             require(not self.is_mount(self.path), "hugetlbfs is still mounted")
         self.path.rmdir()
         self.created = False
+
+
+def numa_check(text, directory, node, memory_gib):
+    """/proc/<qemu>/numa_maps: the mappings of the RAM file under `directory` (the private
+    hugetlbfs) are of 1 GiB pages, all on `node`, `memory_gib` of them."""
+    # numa_maps prints a file path with '\n', '\t', ' ' and '=' as octal escapes ("\040").
+    escaped = "".join(f"\\{ord(c):03o}" if c in "\n\t =" else c for c in str(directory))
+    prefix = f"file={escaped}/"
+    mappings, pages, problems = [], {}, []
+    for line in text.splitlines():
+        fields = line.split()
+        if not any(f.startswith(prefix) for f in fields):
+            continue
+        size = next((f.split("=", 1)[1] for f in fields if f.startswith("kernelpagesize_kB=")), None)
+        nodes = {int(f[1:].split("=")[0]): int(f.split("=")[1]) for f in fields if re.fullmatch(r"N\d+=\d+", f)}
+        mappings.append(dict(address=fields[0], policy=fields[1], kernelpagesize_kB=size,
+                             nodes={str(n): c for n, c in sorted(nodes.items())}))
+        if size != str(HUGEPAGE_KIB):
+            problems.append(f"guest RAM mapping {fields[0]} has {size} KiB pages, not {HUGEPAGE_KIB}")
+        for number, count in nodes.items():
+            pages[number] = pages.get(number, 0) + count
+    remote = {str(n): c for n, c in sorted(pages.items()) if n != node}
+    if not mappings:
+        problems.append(f"numa_maps shows no guest RAM mapping under {directory}")
+    if remote:
+        problems.append(f"guest RAM pages on NUMA nodes other than {node}: {remote}")
+    if pages.get(node, 0) != memory_gib:
+        problems.append(f"{pages.get(node, 0)} 1 GiB pages of guest RAM on NUMA node {node}, not {memory_gib}")
+    return dict(passed=not problems, node=node, pages={str(n): c for n, c in sorted(pages.items())},
+                mappings=mappings, problems=problems)
 
 
 def connect(run_dir, deadline, alive):
@@ -212,6 +282,15 @@ class AgentClient:
     def hello(self, timeout):
         return self.request("hello", timeout)
 
+    def clock(self, timeout=5, realtime=time.time, monotonic=time.monotonic):
+        before_mono = monotonic()
+        before = realtime()
+        guest = self.request("clock", timeout)
+        after = realtime()
+        after_mono = monotonic()
+        return dict(host_before=before, host_after=after, host_monotonic_before=before_mono,
+                    host_monotonic_after=after_mono, guest=guest)
+
     def run(self, argv, timeout, env=None, cwd=None):
         fields = dict(argv=[str(a) for a in argv], timeout=timeout)
         fields.update({k: v for k, v in dict(env=env, cwd=cwd).items() if v is not None})
@@ -243,11 +322,14 @@ class AgentClient:
 
 class Vm:
     def __init__(self, spec, run_dir, out_dir, commands, tools, remove_image=True, connect=connect,
-                 hugepages=Hugetlbfs, kvm=Path("/dev/kvm")):
+                 hugepages=Hugetlbfs, kvm=Path("/dev/kvm"), host_dir=None, proc=Path("/proc"),
+                 setaffinity=os.sched_setaffinity, sleep=time.sleep):
         self.spec, self.run_dir, self.out_dir = spec, Path(run_dir), Path(out_dir)
         self.cmd, self.tools, self.remove_image, self.connect = commands, tools, remove_image, connect
         self.hugepages = hugepages(commands, self.run_dir / "hugepages", tools, spec.memory_gib)
         self.kvm = kvm
+        self.host_dir = Path(host_dir) if host_dir is not None else self.out_dir
+        self.proc, self.setaffinity, self.sleep = Path(proc), setaffinity, sleep
         self.process = None
         self.agent = None
         self.hello = None
@@ -265,16 +347,86 @@ class Vm:
         require(self.kvm.exists(), f"{self.kvm} is missing")
         self.hugepages.mount()
         argv = qemu_argv(self.spec, self.hugepages.path, self.out_dir / "serial.log")
+        if self.spec.measured:
+            # taskset execs QEMU: the PID stays QEMU's, and every thread starts on the emulator CPU.
+            argv = [self.tools["taskset"], "-c", str(self.spec.emulator_cpu), *argv]
         save(self.out_dir / "qemu.json", argv)
         deadline = time.monotonic() + boot_timeout
         self.process, _ = self.cmd.start(argv, "qemu", cwd=self.run_dir)
+        if self.spec.measured:
+            self.pin_vcpus(deadline)
         sock = self.connect(self.run_dir, deadline, self.alive)
         self.agent = AgentClient(sock, self.alive)
         hello = self.agent.hello(max(1.0, deadline - time.monotonic()))
         require(hello.get("nonce") == self.spec.nonce, "the agent that answered is not of this boot")
         require(str(hello.get("uuid", "")).lower() == self.spec.uuid, "guest product uuid differs from the VM's")
         self.hello = hello
+        if self.spec.measured:
+            record = self.verify_placement(self.pin_threads())
+            save(self.host_dir / "measure-host.json", record)
+            require(record["passed"], "measure placement verification failed: " + "; ".join(record["problems"]))
         return hello
+
+    # -- measure mode: this VM's own QEMU threads only ------------------------
+
+    def vcpu_threads(self):
+        """{vCPU index: tid} of QEMU's 'CPU n/KVM' threads."""
+        found = {}
+        for tid, comm in measure.threads(self.proc, self.process.pid).items():
+            match = measure.VCPU_THREAD.match(comm)
+            if match:
+                found[int(match.group(1))] = tid
+        return found
+
+    def pin_vcpus(self, deadline):
+        """Pin each vCPU thread to its CPU as soon as all of them exist, so that the guest boots pinned."""
+        while True:
+            found = self.vcpu_threads()
+            if set(found) == set(range(self.spec.cpus)):
+                break
+            require(self.alive(), "QEMU exited before its vCPU threads appeared")
+            require(time.monotonic() < deadline, f"QEMU has {len(found)} of its {self.spec.cpus} vCPU threads "
+                    "('CPU n/KVM') at the boot deadline")
+            self.sleep(0.01)
+        for index, tid in sorted(found.items()):
+            self.setaffinity(tid, {self.spec.vcpu_cpus[index]})
+
+    def pin_threads(self):
+        """Every QEMU thread on its CPU: 'CPU n/KVM' on vcpu_cpus[n], every other one on the emulator CPU."""
+        pinned = {}
+        for tid, comm in sorted(measure.threads(self.proc, self.process.pid).items()):
+            cpu = measure.placement(comm, self.spec.vcpu_cpus, self.spec.emulator_cpu)
+            try:
+                self.setaffinity(tid, {cpu})
+            except ProcessLookupError:
+                continue
+            pinned[tid] = dict(comm=comm, cpu=cpu)
+        return pinned
+
+    def verify_placement(self, pinned):
+        """Each thread's allowed CPUs and the RAM's NUMA placement; the record of measure-host.json."""
+        pid = self.process.pid
+        problems, threads = [], []
+        for tid, comm in sorted(measure.threads(self.proc, pid).items()):
+            expected = measure.placement(comm, self.spec.vcpu_cpus, self.spec.emulator_cpu)
+            try:
+                allowed = sorted(measure.allowed_cpus(self.proc, pid, tid))
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            threads.append(dict(tid=tid, comm=comm, cpu=expected, allowed=allowed))
+            if allowed != [expected]:
+                problems.append(f"QEMU thread {tid} '{comm}' may run on CPUs {measure.cpu_list(allowed)}, "
+                                f"not only on {expected}")
+        missing = sorted(set(range(self.spec.cpus)) - set(self.vcpu_threads()))
+        if missing:
+            problems.append(f"QEMU has no vCPU threads {measure.cpu_list(missing)}")
+        numa = numa_check((self.proc / str(pid) / "numa_maps").read_text(),
+                          os.path.realpath(self.hugepages.path), self.spec.numa_node, self.spec.memory_gib)
+        problems += numa["problems"]
+        return dict(passed=not problems, node=self.spec.numa_node,
+                    map=dict(vcpus=list(self.spec.vcpu_cpus), emulator=self.spec.emulator_cpu),
+                    pinned={str(tid): value for tid, value in pinned.items()}, threads=threads, numa=numa,
+                    problems=problems)
 
     def shutdown(self, timeout):
         """Power the guest off through the agent and wait for QEMU to exit."""

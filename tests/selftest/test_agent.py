@@ -88,6 +88,15 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(hello["kernel"], os.uname().release)
         self.assertEqual(hello["uuid"], "AAAAAAAA-0000-4000-8000-000000000000")
 
+    def test_clock_protocol_returns_bounded_guest_readings(self):
+        probe = self.client.clock()
+        guest = probe["guest"]
+        self.assertLessEqual(probe["host_before"], guest["realtime"])
+        self.assertLessEqual(guest["realtime"], probe["host_after"])
+        self.assertLessEqual(guest["monotonic_before"], guest["monotonic_after"])
+        self.assertLessEqual(probe["host_monotonic_before"], probe["host_monotonic_after"])
+        self.assertEqual(self.client.hello(10)["nonce"], "f" * 32)
+
     def test_run_returns_status_and_output(self):
         result = self.client.run([sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"], 30)
         self.assertEqual((result["returncode"], result["timed_out"]), (3, False))

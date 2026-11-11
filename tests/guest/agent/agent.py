@@ -66,7 +66,8 @@ def find_port(name, sysfs=Path("/sys/class/virtio-ports")):
 class Agent:
     def __init__(self, nonce, root=Path("/"), poweroff=("systemctl", "poweroff", "--no-block")):
         self.nonce, self.root, self.poweroff_argv = nonce, root, list(poweroff)
-        self.operations = dict(hello=self.hello, run=self.run, fetch=self.fetch, put=self.put, poweroff=self.poweroff)
+        self.operations = dict(hello=self.hello, run=self.run, fetch=self.fetch, put=self.put, poweroff=self.poweroff,
+                               clock=self.clock)
 
     def serve(self, channel):
         """Serve until poweroff (returns True) or until the host goes away (raises ProtocolError)."""
@@ -95,6 +96,13 @@ class Agent:
 
     def hello(self, channel, ident, request):
         self.reply(channel, ident, dict(nonce=self.nonce, **identity(self.root)))
+
+    def clock(self, channel, ident, request):
+        monotonic_before = time.monotonic()
+        realtime = time.time()
+        monotonic_after = time.monotonic()
+        self.reply(channel, ident, dict(realtime=realtime, monotonic_before=monotonic_before,
+                                       monotonic_after=monotonic_after))
 
     def run(self, channel, ident, request):
         argv = request.get("argv")

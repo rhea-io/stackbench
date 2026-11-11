@@ -31,6 +31,13 @@ def parser(root=ROOT):
     group.add_argument("--workers", default="1,2", metavar="N,N", help="owner counts (default 1,2)")
     group.add_argument("--kernel", dest="matrix_kernel", metavar="K", help="entry of tests.kernels (default: tests.defaultKernel)")
     group.add_argument("--flamegraphs", action="store_true", help="ask the plugin for flamegraphs")
+    group.add_argument("--measure", action="store_true",
+                       help="measure the cases the plugin measures, in guests pinned to host CPUs")
+    group.add_argument("--measure-window", metavar="ID", help="with --measure (required): the lab's LAB BUSY window")
+    group.add_argument("--measure-cpus", metavar="LIST",
+                       help="with --measure: host CPUs of vCPUs 0-16, comma-separated (default 2,4,...,34)")
+    group.add_argument("--emulator-cpu", metavar="N",
+                       help="with --measure: host CPU of QEMU's other threads (default 36)")
     group.add_argument("--plan", action="store_true", help="print the plan and the time plan, run nothing")
     group.add_argument("--json", action="store_true", help="with --plan: the plan as JSON")
     group.add_argument("--pf", metavar="PF", help="the SR-IOV PF (interface name or PCI address) whose VFs the cases lease")
@@ -64,7 +71,9 @@ def parser(root=ROOT):
 def matrix_args(args):
     """The matrix's arguments under their own names (the boot subcommand shares some)."""
     return argparse.Namespace(benchmark=args.benchmark, all=args.all, backend=args.backend, workers=args.workers,
-                              kernel=args.matrix_kernel, flamegraphs=args.flamegraphs, plan=args.plan, json=args.json,
+                              kernel=args.matrix_kernel, flamegraphs=args.flamegraphs, measure=args.measure,
+                              measure_window=args.measure_window, measure_cpus=args.measure_cpus,
+                              emulator_cpu=args.emulator_cpu, plan=args.plan, json=args.json,
                               pf=args.pf, state=args.matrix_state, out=args.matrix_out, timeout=args.matrix_timeout,
                               boot_timeout=args.matrix_boot_timeout, build_timeout=args.matrix_build_timeout,
                               image_timeout=args.matrix_image_timeout, build_cores=args.matrix_build_cores)

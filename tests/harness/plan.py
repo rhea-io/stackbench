@@ -6,7 +6,9 @@ case's roots are exactly the derivations its guest gets: the guest system and
 agent of the kernel, the plugin's guest roots, the variant and the passthru
 paths and framework derivations its stack needs, and the framework's profiling
 tools if it records a flamegraph. The plan JSON depends only on
-the checkout and the arguments (no host facts, no clock).
+the checkout and the arguments (no host facts, no clock). With --measure the
+serving cases the plugin measures (HostPlugin.measures) are marked, and the
+plan records the run's window and host CPU map.
 """
 from dataclasses import asdict, dataclass, replace
 
@@ -64,8 +66,10 @@ def select(plugin, everything, backends):
     return [v for v in plugin.variants if v.name in names]
 
 
-def make_cases(plugin, variants, workers, flamegraphs=False):
-    """The cases; with `flamegraphs`, those the plugin profiles (HostPlugin.flamegraph) record one."""
+def make_cases(plugin, variants, workers, flamegraphs=False, measure=False):
+    """The cases; with `flamegraphs`, those the plugin profiles (HostPlugin.flamegraph) record one;
+    with `measure`, the serving cases the plugin measures (HostPlugin.measures) measure, and a
+    plugin that measures none of them is refused."""
     cases = []
     for variant in variants:
         if not variant.per_owner:
@@ -75,7 +79,10 @@ def make_cases(plugin, variants, workers, flamegraphs=False):
         for owners in workers:
             cases.append(Case(plugin.name, f"{variant.name}-{owners}", variant, owners,
                               stacks.case_kind(variant.stack, owners), stacks.native_owners(variant.stack, owners)))
-    return [replace(case, flamegraphs=bool(flamegraphs and plugin.flamegraph(case))) for case in cases]
+    cases = [replace(case, flamegraphs=bool(flamegraphs and plugin.flamegraph(case)),
+                     measure=bool(measure and case.kind == "serve" and plugin.measures(case))) for case in cases]
+    require(not measure or any(case.measure for case in cases), f"{plugin.name} measures no case")
+    return cases
 
 
 @dataclass(frozen=True)
@@ -98,7 +105,7 @@ def timeouts(case, budget, boot_seconds):
     require(all(type(v) is int and v >= 0 for v in values.values()), f"{case.name}: budget seconds must be integers >= 0")
     needed = ("refuse",) if case.kind == "refuse" else ("ready", "client", "stop")
     require(all(values[k] > 0 for k in needed), f"{case.name}: budget {', '.join(needed)} must be positive")
-    plugin = budget.seconds(case.kind)
+    plugin = budget.seconds(case.kind, case.measure)
     require(plugin <= MAX_PLUGIN_SECONDS, f"{case.name}: the plugin's budget of {plugin} s exceeds {MAX_PLUGIN_SECONDS} s")
     guest = GUEST_SETUP_SECONDS + DAEMON_SECONDS + plugin
     agent = guest + GUEST_CLEANUP_SECONDS + AGENT_MARGIN_SECONDS
@@ -197,17 +204,23 @@ def case_root_keys(entries, keys):
     return out
 
 
-def plan_json(plugin, kernel_version, workers, cases, entries, per_case):
+def plan_json(plugin, kernel_version, workers, cases, entries, per_case, measure=None):
+    """The plan; `measure` (the run's {window, vcpus, emulator}) only in a run that measures."""
     flat = flat_entries(entries)
     host = sorted({flat[k]["drv"] for k in flat if k.startswith("host.")})
     listed = []
     for case in cases:
         roots = sorted({flat[k]["drv"] for k in case_root_keys(entries, per_case[case.name])})
-        listed.append(dict(name=case.name, variant=case.variant.name, owners=case.owners, kind=case.kind, roots=roots))
-    return dict(benchmark=plugin.name, kernel=kernel_version, workers=list(workers), host_roots=host, cases=listed)
+        listed.append(dict(name=case.name, variant=case.variant.name, owners=case.owners, kind=case.kind, roots=roots)
+                      | (dict(measure=True) if case.measure else {}))
+    plan = dict(benchmark=plugin.name, kernel=kernel_version, workers=list(workers), host_roots=host, cases=listed)
+    if measure:
+        plan["measure"] = dict(window=measure["window"], vcpus=list(measure["vcpus"]), emulator=measure["emulator"])
+    return plan
 
 
-def time_plan(plan, all_timeouts, total, build_seconds, image_seconds):
+def time_plan(plan, all_timeouts, total, build_seconds, image_seconds, measure_seconds=None):
+    """The plan as text; `measure_seconds` {case: seconds} of the measured cases in a run that measures."""
     lines = [f"plan: {plan['benchmark']} on guest kernel {plan['kernel']}, owners {','.join(map(str, plan['workers']))}, "
              f"{len(plan['cases'])} cases"]
     width = max([len(c["name"]) for c in plan["cases"]] + [4])
@@ -223,4 +236,10 @@ def time_plan(plan, all_timeouts, total, build_seconds, image_seconds):
     lines.append(f"privileged phase: at most {total} s ({MATRIX_SECONDS} s of it for the lock, admission and summary); "
                  f"before it each Nix evaluation or build at most {build_seconds} s, each store image {image_seconds} s")
     lines.append(f"host roots: {len(plan['host_roots'])}")
+    if plan.get("measure"):
+        measure = plan["measure"]
+        lines.append(f"measure: window {measure['window']}; vCPUs 0-{len(measure['vcpus']) - 1} on host CPUs "
+                     f"{','.join(map(str, measure['vcpus']))}, emulator on host CPU {measure['emulator']}")
+        for name, seconds in (measure_seconds or {}).items():
+            lines.append(f"  {name} measures: measure {seconds} s (in its plugin s)")
     return "\n".join(lines)

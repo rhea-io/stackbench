@@ -3,9 +3,9 @@
 # the guest root (the guest module and its helpers, the workload's expected
 # answers computed with it, each variant's identity as evaluated for the
 # build-identity checks, and bin/manticore-test-{python,mariadb}, the client
-# tools), and the plugin's own sandbox test: whole cases of the real stock and
-# Linux variants on loopback.
-{ pkgs, benchmarks }:
+# tools), the plugin's own sandbox test: whole cases of the real stock and
+# Linux variants on loopback, and the measure-mode load root: xylem (bin/xylem).
+{ pkgs, benchmarks, xylem }:
 let
   inherit (pkgs) lib;
   manticore = benchmarks.manticore;
@@ -22,8 +22,10 @@ let
 
   # The stock binary and the socket-mux variants, with what the build checks compare:
   # paths only (no build of any variant follows from the guest root).
-  variants = lib.filterAttrs (name: value: lib.isDerivation value
-    && (name == "stock" || (value.backend or null) == name)) manticore;
+  variants = lib.filterAttrs
+    (name: value: lib.isDerivation value
+      && (name == "stock" || (value.backend or null) == name))
+    manticore;
   path = value: if value == null then null else builtins.unsafeDiscardStringContext (toString value);
   builds = pkgs.writeText "stackbench-manticore-builds.json" (builtins.toJSON (lib.mapAttrs
     (name: value: {
@@ -69,4 +71,7 @@ let
 in
 {
   inherit guest workload selftest;
+
+  # xylem's package installs bin/xylem itself.
+  load = xylem;
 }

@@ -76,6 +76,17 @@ class PlanTest(unittest.TestCase):
                                                     ("custom_dpdk", ("custom_dpdk",)))))
         self.assertEqual(requests["variant.stock"], (("benchmarks", "manticore", "stock"), ()))
 
+    def test_measure_cases(self):
+        cases = planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2], measure=True)
+        for case in cases:
+            self.assertEqual(case.measure, case.kind == "serve")
+            self.assertEqual(PLUGIN.measures(case), case.kind == "serve")
+            self.assertEqual(PLUGIN.case_roots(case), ("guest", "workload", "load") if case.measure
+                             else ("guest", "workload"))
+            self.assertEqual("measure" in PLUGIN.guest_config(case, {}), case.measure)
+            self.assertGreaterEqual(PLUGIN.budget(case).measure, 2 * 5 * (10 + 30))
+            planning.timeouts(case, PLUGIN.budget(case), 300)
+
     def test_variants(self):
         stock, *backends = PLUGIN.variants
         self.assertEqual((stock.name, stock.stack, stock.per_owner, stock.passthru), ("stock", "linux", False, ()))

@@ -16,6 +16,9 @@ import textwrap
 import threading
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+import profile_toml
 
 from selftest.support import FakeGuest, case_spec, guest_root
 
@@ -98,7 +101,9 @@ FAKE_SEARCHD = textwrap.dedent('''\
                 k, _, v = h.decode().partition(":")
                 headers[k.strip().lower()] = v.strip()
             data = reader.read(int(headers.get("content-length", 0)))
-            sql = urllib.parse.parse_qs(data.decode())["query"][0]
+            target = line.decode().split()[1]
+            sql = urllib.parse.parse_qs(urllib.parse.urlsplit(target).query if line.startswith(b"GET ")
+                                        else data.decode())["query"][0]
             name = next((n for n, q in bodies["queries"].items() if q == sql), None)
             answer = bodies["bodies"].get(name, bodies["ok"])
             if name == "term00" and os.environ.get("FAKE_WRONG") and index % 2:
@@ -134,6 +139,15 @@ def free_port():
         return s.getsockname()[1]
 
 
+class ProfileTomlTest(unittest.TestCase):
+    def test_rejects_invalid_profiles(self):
+        for text in ('[experiment]\nname = "unterminated\n', '[experiment]\nseed = 01\n',
+                     '[experiment]\nseed = 1\nseed = 2\n', '[experiment]\n[experiment]\n',
+                     '[traffic_groups.protocol_config]\nmethod = "GET"\n'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                profile_toml.loads(text)
+
+
 class ConfigurationTest(unittest.TestCase):
     def test_searchd_conf(self):
         conf = guest_module.searchd_conf("198.18.0.1", dict(http=9308, mysql=9306), "/w", "/w/data", 9, owners=2)
@@ -159,6 +173,13 @@ class ConfigurationTest(unittest.TestCase):
         GUEST.prepare(ctx)
         return ctx
 
+    def test_measure_disables_query_log(self):
+        ctx = self.ctx("linux", 1)
+        self.assertIn("query_log", guest_module.searchd_conf("a", dict(http=1, mysql=2), "/w", "/d", 9))
+        ctx.case["measure"] = True
+        GUEST.server(ctx)
+        self.assertNotIn("query_log", (ctx.work / "searchd.conf").read_text())
+
     def test_server_command(self):
         ctx = self.ctx("seastar", 2, args=["--smp", "2"])
         server = GUEST.server(ctx)
@@ -178,6 +199,259 @@ class ConfigurationTest(unittest.TestCase):
         server = GUEST.server(ctx)
         self.assertEqual((server.argv[-1], server.env), (str(ctx.work / "searchd.conf"), {}))
         self.assertNotIn("net_workers", (ctx.work / "searchd.conf").read_text())
+
+
+class MeasureTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        (self.tmp / "queries.json").write_text(json.dumps(QUERIES))
+        (self.tmp / "share/stackbench-plugin").mkdir(parents=True)
+        (self.tmp / guest_module.EXPECTED).write_text(json.dumps(EXPECTED))
+        self.points, self.windows, self.profiles = [], [], []
+        self.ctx = SimpleNamespace(work=self.tmp, paths={"roots": dict(guest=str(self.tmp), workload=str(self.tmp),
+                                                                        load=str(self.tmp))},
+                                   cpus={"peer": [3, 4, 5, 6]}, server_address="198.18.0.1",
+                                   config=dict(measure=dict(warmup=10, window=30), ports=dict(http=9308),
+                                               seconds=dict(request=5)),
+                                   client_argv=lambda argv, cpus=None: argv,
+                                   measure_results=lambda **kw: self.points.__setitem__(slice(None), kw["points"][:]),
+                                   record_measure_window=lambda name, start, end: self.windows.append((name, start, end)))
+        self.failure = None
+
+    def bounded(self, ctx, argv, name, seconds, stdout=None):
+        if name.startswith("answer-"):
+            query = name.removeprefix("answer-")
+            answer = body([{"id": 4655}]) if query == "id" else BODIES["and00"]
+            if self.failure == "body" and query == "id":
+                answer = body([{"id": 7}])
+            if self.failure == "and-body" and query == "and00":
+                answer = body([{"c": 7}])
+            Path(argv[argv.index("--out") + 1]).write_text(answer)
+            return (1 if self.failure == "get" else 0), ""
+        profile = profile_toml.loads(Path(argv[-1]).read_text())
+        self.profiles.append(profile)
+        result = {"experiment": dict(actual_load_loop_start_unix_us=1700000000000000,
+                                     actual_load_loop_end_unix_us=1700000030000000),
+                  "global": dict(throughput_rps=100 + len(self.profiles),
+                                 latency=dict(p50_us=1, p99_us=2, p999_us=3),
+                                 requests=dict(completed=0 if self.failure == "zero" else 10,
+                                               errors=1 if self.failure == "errors" else 0,
+                                               timed_out=1 if self.failure == "timed_out" else 0,
+                                               failed=1 if self.failure == "failed" else 0))}
+        Path(profile["output"]["file"]).write_text(json.dumps(result))
+        return (1 if self.failure == "exit" else 0), "failed"
+
+    def run_measure(self):
+        with patch.object(GUEST, "bounded", side_effect=self.bounded):
+            return GUEST.measure(self.ctx)
+
+    def test_sweep(self):
+        self.assertEqual(self.run_measure(), [])
+        self.assertEqual(len(self.points), 10)
+        self.assertEqual(len(self.windows), 10)
+        self.assertEqual(len(self.profiles), 20)
+        for query in range(2):
+            profiles = self.profiles[query * 10:query * 10 + 10]
+            points = self.points[query * 5:query * 5 + 5]
+            for i, concurrency in enumerate((1, 8, 32, 128, 32)):
+                warm, measured = profiles[i * 2:i * 2 + 2]
+                group = measured["traffic_groups"][0]
+                self.assertEqual((warm["experiment"]["duration"], measured["experiment"]["duration"]), ("10s", "30s"))
+                self.assertEqual((len(group["threads"]), group["connections_per_thread"]),
+                                 (1, 1) if concurrency == 1 else (4, concurrency // 4))
+                self.assertEqual((group["protocol"], group["transport"], group["target"]),
+                                 ("http", "tcp", "198.18.0.1:9308"))
+                self.assertEqual(group["max_pending_per_connection"], 1)
+                self.assertEqual(group["protocol_config"]["method"], "GET")
+                self.assertNotIn(" ", group["protocol_config"]["path"])
+            self.assertEqual(points[-1]["offered_rate"], max(p["throughput_rps"] for p in points[:4]) / 2)
+            self.assertEqual(profiles[-1]["traffic_groups"][0]["traffic_policy"]["rate"], points[-1]["offered_rate"])
+
+    def test_failures(self):
+        for failure, expected in (("exit", "exited"), ("errors", "errors 1"), ("timed_out", "timed_out 1"),
+                                  ("failed", "failed 1"), ("zero", "completed 0"),
+                                  ("body", "wrong answer"), ("and-body", "wrong answer"), ("get", "GET exited")):
+            with self.subTest(failure=failure):
+                self.failure = failure
+                self.assertIn(expected, self.run_measure()[0])
+
+
+class MeasureContractTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        (self.tmp / "queries.json").write_text(json.dumps(QUERIES))
+        (self.tmp / "share/stackbench-plugin").mkdir(parents=True)
+        (self.tmp / "share/stackbench-plugin/expected.json").write_text(json.dumps(EXPECTED))
+        self.events, self.points, self.active = [], [], None
+        self.id_body = body([{"id": 4655}])
+        self.and_body = BODIES["and00"]
+        self.fail_at = None
+        self.bad_output = None
+        self.ctx = SimpleNamespace(work=self.tmp, paths={"roots": {k: str(self.tmp) for k in ("guest", "workload", "load")}},
+                                   cpus={"peer": [11, 17, 23, 29]}, server_address="198.18.0.9",
+                                   config={"measure": {"warmup": 10, "window": 30}, "ports": {"http": 9308},
+                                           "seconds": {"request": 5}}, client_argv=self.client_argv,
+                                   record_measure_window=self.window, measure_results=self.results)
+
+    def client_argv(self, argv, cpus=None):
+        self.events.append(("client", list(argv), cpus))
+        return argv
+
+    def window(self, name, start, end):
+        self.events.append(("window", name, start, end))
+
+    def results(self, **fields):
+        self.points = list(fields["points"])
+
+    def bounded(self, ctx, argv, name, seconds, stdout=None):
+        if name.startswith("answer-"):
+            self.events.append(("answer", name, self.active, argv))
+            Path(argv[argv.index("--out") + 1]).write_text(self.id_body if name == "answer-id" else self.and_body)
+            return 0, ""
+        profile = profile_toml.loads(Path(argv[argv.index("-P") + 1]).read_text())
+        group = profile["traffic_groups"][0]
+        sql = parse_qs(urlsplit(group["protocol_config"]["path"]).query)["query"][0]
+        concurrency = len(group["threads"]) * group["connections_per_thread"]
+        phase = "warmup" if profile["experiment"]["duration"] == "10s" else "window"
+        self.events.append(("run", name, self.active, argv, profile))
+        if self.fail_at == (sql, group["traffic_policy"]["type"], concurrency, phase):
+            return 2, "fake load failed"
+        # Warmups and the second query deliberately have different peaks.
+        rates = {1: 100, 8: 900, 32: 400, 128: 200}
+        throughput = (5000 if phase == "warmup" else rates[concurrency]) * (2 if sql != "SELECT id FROM docs WHERE id=4655" else 1)
+        result = {"experiment": {"actual_load_loop_start_unix_us": 1700000000123456,
+                                 "actual_load_loop_end_unix_us": 1700000030123456},
+                  "global": {"throughput_rps": throughput, "latency": {"p50_us": 7, "p99_us": 19, "p999_us": 31},
+                             "requests": {"sent": 48, "completed": 47, "errors": 0, "timed_out": 0, "failed": 0}}}
+        if self.bad_output and (sql, group["traffic_policy"]["type"], concurrency, phase) == self.bad_output[0]:
+            kind = self.bad_output[1]
+            if kind in ("errors", "timed_out", "failed"):
+                result["global"]["requests"][kind] = 1
+            elif kind == "zero":
+                result["global"]["requests"]["completed"] = 0
+            elif kind == "bad-metrics":
+                result["global"]["requests"]["errors"] = 1
+                result["global"]["latency"]["p99_us"] = None
+            elif kind == "bad-timing":
+                result["global"]["requests"]["errors"] = 1
+                result["experiment"]["actual_load_loop_end_unix_us"] = None
+            elif kind == "malformed":
+                Path(profile["output"]["file"]).write_text("invalid json")
+                return 0, ""
+        Path(profile["output"]["file"]).write_text(json.dumps(result))
+        return 0, ""
+
+    def run_measure(self):
+        with patch.object(GUEST, "bounded", side_effect=self.bounded):
+            return GUEST.measure(self.ctx)
+
+    def test_profiles_windows_results_and_per_query_peak(self):
+        self.assertEqual(self.run_measure(), [])
+        runs = [event for event in self.events if event[0] == "run"]
+        answers = [event for event in self.events if event[0] == "answer"]
+        self.assertEqual(len(answers), 2)
+        self.assertTrue(all(event[2] is None for event in answers))
+        self.assertLess(max(self.events.index(a) for a in answers), self.events.index(runs[0]))
+        self.assertEqual(len(runs), 20)
+        self.assertEqual(len(self.points), 10)
+        windows = [event for event in self.events if event[0] == "window"]
+        self.assertEqual(windows, [("window", point["window"], 1700000000.123456, 1700000030.123456)
+                                   for point in self.points])
+        sqls = ["SELECT id FROM docs WHERE id=4655", next(q["sql"] for q in QUERIES if q["name"] == "and00")]
+        for qi, sql in enumerate(sqls):
+            for index, (mode, concurrency) in enumerate([("closed-loop", n) for n in (1, 8, 32, 128)] + [("poisson", 32)]):
+                point = self.points[qi * 5 + index]
+                expected_window = f'{("id", "and00")[qi]}-{mode}-{concurrency}'
+                self.assertEqual((point["query"], point["mode"], point["concurrency"], point["window"]),
+                                 (("id", "and00")[qi], mode, concurrency, expected_window))
+                self.assertEqual((point["p50_us"], point["p99_us"], point["p999_us"], point["completed"],
+                                  point["errors"], point["timed_out"], point["failed"]), (7, 19, 31, 47, 0, 0, 0))
+                self.assertEqual(point["throughput_rps"], {1: 100, 8: 900, 32: 400, 128: 200}[concurrency] * (qi + 1))
+                self.assertEqual(point["offered_rate"], 450 * (qi + 1) if mode == "poisson" else None)
+                for phase_index, duration in enumerate(("10s", "30s")):
+                    event = runs[qi * 10 + index * 2 + phase_index]
+                    _, _, active, argv, profile = event
+                    self.assertIsNone(active)
+                    self.assertEqual(argv[:2], [str(self.tmp / "bin/xylem"), "-P"])
+                    group = profile["traffic_groups"][0]
+                    self.assertEqual(profile["experiment"]["duration"], duration)
+                    self.assertEqual(group["threads"], [11] if concurrency == 1 else [11, 17, 23, 29])
+                    self.assertEqual(group["connections_per_thread"] * len(group["threads"]), concurrency)
+                    self.assertEqual((group["protocol"], group["transport"], group["target"], group["max_pending_per_connection"]),
+                                     ("http", "tcp", "198.18.0.9:9308", 1))
+                    self.assertEqual(group["sampling_policy"]["type"], "unlimited")
+                    self.assertEqual(group["traffic_policy"]["type"], mode)
+                    if mode == "poisson":
+                        # xylem splits this group-wide rate across its connections.
+                        self.assertEqual(group["traffic_policy"]["rate"], 450 * (qi + 1))
+                    path = group["protocol_config"]["path"]
+                    self.assertEqual(group["protocol_config"]["method"], "GET")
+                    self.assertEqual(urlsplit(path).path, "/sql")
+                    self.assertEqual(parse_qs(urlsplit(path).query), {"mode": ["raw"], "query": [sql]})
+                    self.assertNotIn(" ", path)
+                    client_event = self.events[self.events.index(event) - 1]
+                    self.assertEqual((client_event[0], client_event[2]), ("client", group["threads"]))
+
+    def test_invalid_id_answers_stop_before_load(self):
+        for invalid in (body([]), body([{"id": 4655}, {"id": 4655}]), body([{"id": 4656}]),
+                        json.dumps([{"error": "bad query"}]), "not json"):
+            with self.subTest(body=invalid):
+                self.events.clear()
+                self.id_body = invalid
+                self.assertTrue(self.run_measure())
+                self.assertFalse(any(e[0] == "run" for e in self.events))
+
+    def test_late_bad_results(self):
+        sql = next(q["sql"] for q in QUERIES if q["name"] == "and00")
+        for kind in ("errors", "timed_out", "failed", "zero", "malformed", "bad-metrics", "bad-timing"):
+            for phase in ("warmup", "window"):
+                with self.subTest(kind=kind, phase=phase):
+                    self.events.clear()
+                    self.bad_output = ((sql, "closed-loop", 128, phase), kind)
+                    problems = self.run_measure()
+                    self.assertTrue(problems)
+                    if kind in ("errors", "timed_out", "failed"):
+                        self.assertIn(f"{kind} 1", problems[0])
+                        self.assertIn("completed 47", problems[0])
+                    retained = phase == "window" and kind in ("errors", "timed_out", "failed", "zero")
+                    self.assertEqual(len(self.points), 9 if retained else 8)
+                    windows = [event for event in self.events if event[0] == "window"]
+                    self.assertEqual(len(windows), len(self.points))
+                    if retained:
+                        point = self.points[-1]
+                        self.assertEqual(windows[-1], ("window", "and00-closed-loop-128",
+                                                        1700000000.123456, 1700000030.123456))
+                        self.assertEqual(point["window"], windows[-1][1])
+                        self.assertEqual(point["completed"], 0 if kind == "zero" else 47)
+                        self.assertEqual(tuple(point[k] for k in ("errors", "timed_out", "failed")),
+                                         tuple(int(kind == k) for k in ("errors", "timed_out", "failed")))
+
+    def test_late_warmup_and_measured_load_failures_stop_sweep(self):
+        sql = next(q["sql"] for q in QUERIES if q["name"] == "and00")
+        for phase in ("warmup", "window"):
+            with self.subTest(phase=phase):
+                self.events.clear()
+                self.fail_at = (sql, "poisson", 32, phase)
+                problems = self.run_measure()
+                self.assertTrue(problems)
+                self.assertIn("fake load failed", str(problems))
+                self.assertEqual(len(self.points), 9)
+
+
+class GetTest(unittest.TestCase):
+    def test_get_request_encodes_sql_and_reads_response(self):
+        sock = unittest.mock.Mock()
+        sock.getsockname.return_value = ("127.0.0.1", 1234)
+        sock.makefile.return_value = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+        with patch.object(client.socket, "create_connection", return_value=sock):
+            conn = client.Connection("server", 9308, 2)
+            status, data, _ = conn.request("SELECT id WHERE id=4655", method="GET")
+            conn.close()
+        self.assertEqual((status, data), (200, b"[]"))
+        request = sock.sendall.call_args.args[0]
+        self.assertTrue(request.startswith(b"GET /sql?mode=raw&query=SELECT%20id%20WHERE%20id%3D4655 HTTP/1.1\r\n"))
 
 
 class VerdictTest(unittest.TestCase):
@@ -408,8 +682,11 @@ class WholeCaseTest(unittest.TestCase):
         (self.workload / "queries.json").write_text(json.dumps(QUERIES))
         self.root, self.variant = root, variant
 
-    def run_case(self, name, env=None):
+    def run_case(self, name, env=None, measure=False):
         host_case = CASES[name]
+        if measure:
+            from dataclasses import replace
+            host_case = replace(host_case, measure=True)
         out = self.tmp / name
         root = guest_root(out / "root")
         for size, count in stacks.HUGEPAGES[host_case.stack].items():
@@ -424,8 +701,43 @@ class WholeCaseTest(unittest.TestCase):
                                                                       refuse=20),
                          paths=dict(variant=str(self.variant), roots=dict(guest=str(self.root),
                                                                           workload=str(self.workload))))
-        spec["case"].update(name=name, owners=host_case.owners)
-        bodies = dict(queries={q["name"]: q["sql"] for q in QUERIES}, bodies=BODIES, ok=OK, wrong=body([{"id": 2}]))
+        load = self.tmp / "load"
+        if measure:
+            (load / "bin").mkdir(parents=True, exist_ok=True)
+            xylem = load / "bin/xylem"
+            xylem.write_text(f"#!{sys.executable}\n" + f"import sys\nsys.path.insert(0, {str(HERE)!r})\n" + textwrap.dedent('''\
+                import json, os, sys, profile_toml
+                profile = profile_toml.loads(open(sys.argv[2]).read())
+                if os.environ.get("FAKE_XYLEM_FAIL"):
+                    sys.exit(3)
+                experiment = {"actual_load_loop_start_unix_us": 1700000000123456,
+                              "actual_load_loop_end_unix_us": 1700000030123456}
+                if profile["experiment"]["duration"] == "10s":
+                    experiment = {}
+                else:
+                    bad = os.environ.get("FAKE_XYLEM_TIMING")
+                    if bad == "missing":
+                        del experiment["actual_load_loop_start_unix_us"]
+                    elif bad == "null":
+                        experiment["actual_load_loop_end_unix_us"] = None
+                    elif bad == "invalid":
+                        experiment["actual_load_loop_start_unix_us"] = "1700000000123456"
+                    elif bad == "reversed":
+                        experiment["actual_load_loop_end_unix_us"] = 1700000000123455
+                result = {"experiment": experiment,
+                          "global": {"throughput_rps": 100.0, "latency": {"p50_us": 1, "p99_us": 2, "p999_us": 3},
+                                     "requests": {"completed": 10, "errors": 0,
+                                                  "timed_out": int(os.environ.get("FAKE_XYLEM_TIMED_OUT", "0")),
+                                                  "failed": int(os.environ.get("FAKE_XYLEM_FAILED", "0"))}}}
+                open(profile["output"]["file"], "w").write(json.dumps(result))
+            '''))
+            xylem.chmod(0o755)
+        spec["case"].update(name=name, owners=host_case.owners, **({"measure": True} if measure else {}))
+        if measure:
+            spec["paths"]["roots"]["load"] = str(load)
+        bodies = dict(queries={**{q["name"]: q["sql"] for q in QUERIES},
+                               "id": "SELECT id FROM docs WHERE id=4655"},
+                      bodies=dict(BODIES, id=body([{"id": 4655}])), ok=OK, wrong=body([{"id": 2}]))
         fake = dict(dict(FAKE_BODIES=json.dumps(bodies), FAKE_MYSQL="1", FAKE_BACKEND=host_case.variant.name),
                     **(env or {}))
         saved = {k: os.environ.get(k) for k in fake}
@@ -453,6 +765,51 @@ class WholeCaseTest(unittest.TestCase):
         record = json.loads((out / "manticore.json").read_text())
         self.assertEqual(record["stop"], dict(signal="SIGTERM", exit_status=0))
         self.assertTrue((out / "searchd.conf").is_file())
+        self.assertIn("query_log", (out / "searchd.conf").read_text())
+        self.assertFalse((out.parent / "measure.json").exists())
+
+    def test_whole_measure_case(self):
+        record, out = self.run_case("linux-1", measure=True)
+        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        result = json.loads((out.parent / "measure.json").read_text())
+        self.assertEqual((len(result["windows"]), len(result["results"]["points"])), (10, 10))
+        self.assertEqual(result["windows"], [dict(name=point["window"], start=1700000000.123456,
+                                                  end=1700000030.123456, clock="CLOCK_REALTIME")
+                                             for point in result["results"]["points"]])
+        self.assertTrue(all((p["errors"], p["timed_out"], p["failed"]) == (0, 0, 0)
+                            for p in result["results"]["points"]))
+        self.assertNotIn("query_log", (out / "searchd.conf").read_text())
+
+    def test_whole_measure_request_failures_fail_case(self):
+        for field in ("timed_out", "failed"):
+            with self.subTest(field=field):
+                shutil.rmtree(self.tmp / "linux-1", ignore_errors=True)
+                record, out = self.run_case("linux-1", {f"FAKE_XYLEM_{field.upper()}": "1"}, measure=True)
+                self.assertFalse(record["passed"])
+                self.assertTrue(any(f"{field} 1" in p and "errors 0" in p and "completed 10" in p
+                                    for p in record["problems"]), record)
+                result = json.loads((out.parent / "measure.json").read_text())
+                self.assertEqual(result["results"]["points"], [])
+                self.assertEqual(result["windows"], [])
+
+    def test_whole_measure_invalid_timing_fails_without_window(self):
+        for timing in ("missing", "null", "invalid", "reversed"):
+            with self.subTest(timing=timing):
+                shutil.rmtree(self.tmp / "linux-1", ignore_errors=True)
+                record, out = self.run_case("linux-1", dict(FAKE_XYLEM_TIMING=timing), measure=True)
+                self.assertFalse(record["passed"])
+                self.assertTrue(any("invalid xylem output" in p for p in record["problems"]), record)
+                result = json.loads((out.parent / "measure.json").read_text())
+                self.assertEqual(result["windows"], [])
+                self.assertEqual(result["results"]["points"], [])
+
+    def test_whole_measure_load_failure_fails_case(self):
+        record, out = self.run_case("linux-1", dict(FAKE_XYLEM_FAIL="1"), measure=True)
+        self.assertFalse(record["passed"])
+        self.assertTrue(any("xylem exited" in p for p in record["problems"]), record)
+        result = json.loads((out.parent / "measure.json").read_text())
+        self.assertEqual(result["results"]["points"], [])
+        self.assertEqual(result["windows"], [])
 
     def test_stock_passes_without_statistics(self):
         record, out = self.run_case("stock")

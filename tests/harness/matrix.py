@@ -8,17 +8,23 @@ two fresh VFs, a fresh VM with both, the guest's case phase, its results
 fetched into cases/<name>/, VM and lease cleanup, case.json. Ordinary failures
 do not stop the matrix; unconfirmed restoration or cancellation do, and the
 remaining cases are recorded as not run. summary.json comes last.
+With --measure (harness/measure.py) the privileged phase first admits the run's
+host CPU map (host.measure_admission); a measured case's VM is pinned and
+verified (vm.Vm) and the host samples its intrusion during the guest phase.
 
 --out:
     plan.json, profile.json, summary.json
     logs/prepare/, logs/host/          numbered command logs of both phases
     cases/<name>/case.json             the case's record (artifact contract) and the plugin's fields
-    cases/<name>/host/                 lease and QEMU command logs, lease.json, guest-phase.json
+    cases/<name>/host/                 lease and QEMU command logs, lease.json, guest-phase.json,
+                                       measure-host.json (a measured case's CPU map and its verification)
+    cases/<name>/measure.json          a measured case's windows, the plugin's results and the host's intrusion
     cases/<name>/vm/                   qemu.json (argv), serial.log
     cases/<name>/guest/                the guest phase's record (case.json) and command logs
     cases/<name>/...                   the plugin's files
     ...                                the plugin's top-level files (e.g. flamegraphs/)
 """
+from contextlib import nullcontext
 from dataclasses import asdict
 import json
 import os
@@ -29,7 +35,7 @@ import tempfile
 import time
 import traceback
 
-from . import host, plan as planning, plugins
+from . import host, measure as measuring, plan as planning, plugins
 from .boot import new_run, prepare_out
 from .image import image_argv
 from .lease import Lease
@@ -70,20 +76,26 @@ def built_view(entries, paths, keys):
 
 
 def guest_spec(plugin, case, built, timeouts):
+    budget = asdict(plugin.budget(case))
+    if not case.measure:
+        del budget["measure"]
     return dict(schema=CASE_SCHEMA, benchmark=plugin.name, out=GUEST_OUT,
                 network=dict(server=stacks.SERVER_ADDRESS, client=stacks.CLIENT_ADDRESS, prefix=stacks.PREFIX),
                 case=dict(name=case.name, variant=case.variant.name, stack=case.stack, owners=case.owners,
-                          native_owners=case.native_owners, kind=case.kind, flamegraphs=case.flamegraphs),
+                          native_owners=case.native_owners, kind=case.kind, flamegraphs=case.flamegraphs)
+                | (dict(measure=True) if case.measure else {}),
                 paths=dict(variant=built["variant"], roots=built["roots"], passthru=built["passthru"],
                            framework=built["framework"]),
                 plugin=dict(module=f"{built['roots'][plugin.guest_roots[0]]}/{GUEST_MODULE}",
                             config=plugin.guest_config(case, built), ports=list(plugin.ports)),
                 requirements=stacks.requirements(plugin.requirements),
-                budget=asdict(plugin.budget(case)), timeouts=dict(guest=timeouts.guest, cleanup=planning.GUEST_CLEANUP_SECONDS))
+                budget=budget, timeouts=dict(guest=timeouts.guest, cleanup=planning.GUEST_CLEANUP_SECONDS))
 
 
 def prepare(args, root):
     """The unprivileged phase; returns run.py's exit status."""
+    measure = measuring.settings(args.measure, args.measure_window, args.measure_cpus, args.emulator_cpu,
+                                 stacks.GUEST_CPUS)
     plugin = plugins.load(args.benchmark)
     workers = planning.parse_workers(args.workers)
     variants = planning.select(plugin, args.all, args.backend)
@@ -102,20 +114,25 @@ def prepare(args, root):
     try:
         nix = Nix(commands, str(root), args.build_cores, args.build_timeout)
         kernel, version = select_kernel(nix.eval("tests.kernels"), args.kernel or nix.eval("tests.defaultKernel"))
-        cases = planning.make_cases(plugin, variants, workers, args.flamegraphs)
+        cases = planning.make_cases(plugin, variants, workers, args.flamegraphs, measure is not None)
         all_timeouts = [planning.timeouts(case, plugin.budget(case), args.boot_timeout) for case in cases]
         total = planning.matrix_seconds(all_timeouts, args.timeout)
         requests, per_case = planning.root_requests(plugin, cases, kernel)
         entries = planning.evaluate(nix, requests)
-        plan = planning.plan_json(plugin, version, workers, cases, entries, per_case)
+        plan = planning.plan_json(plugin, version, workers, cases, entries, per_case, measure)
         if args.plan:
             if args.json:
                 print(json.dumps(plan, indent=2))
             else:
-                print(planning.time_plan(plan, all_timeouts, total, args.build_timeout, args.image_timeout))
+                measure_seconds = {case.name: plugin.budget(case).measure for case in cases if case.measure}
+                print(planning.time_plan(plan, all_timeouts, total, args.build_timeout, args.image_timeout,
+                                         measure_seconds))
             return 0
         save(out / "plan.json", plan)
         profile = host.probe(args.pf, planning.GUEST_MEMORY_GIB)
+        node = profile["pf"].get("numa_node")
+        require(measure is None or (type(node) is int and node >= 0),
+                f"--measure: PF {profile['pf']['bdf']} has no NUMA node (numa_node {node})")
         run_dir = new_run(args.state.resolve())
         save(run_dir / "profile.json", profile)
         save(out / "profile.json", profile)
@@ -142,21 +159,26 @@ def prepare(args, root):
                 commands.run(image_argv(tools["squashfsTools"] + "/bin/mksquashfs", closure, image, args.build_cores),
                              "store-image", args.image_timeout)
                 by_roots[tuple(roots)] = image
+            pinning = dict(vcpu_cpus=tuple(measure["vcpus"]), emulator_cpu=measure["emulator"],
+                           numa_node=node) if case.measure else {}
             spec = spec_from_system(tools["qemu"], paths["guest.system"], paths["guest.agent"], image,
                                     parameters=stacks.kernel_params(case.stack)
                                     + (f"stackbench.observer={stacks.OBSERVER}",),
-                                    memory_gib=planning.GUEST_MEMORY_GIB)
+                                    memory_gib=planning.GUEST_MEMORY_GIB, **pinning)
             manifest_cases.append(dict(
                 name=case.name, variant=case.variant.name, stack=case.stack, owners=case.owners,
                 native_owners=case.native_owners, kind=case.kind,
                 roots=next(c["roots"] for c in plan["cases"] if c["name"] == case.name), image=str(image),
                 agent=paths["guest.agent"], spec=spec.to_json(), guest=guest_spec(plugin, case, built[case.name], timeouts),
-                timeouts=timeouts.to_json()))
+                timeouts=timeouts.to_json()) | (dict(measure=True) if case.measure else {}))
         body = dict(out=str(out), benchmark=plugin.name, kernel=dict(name=kernel, version=version), profile=profile,
                     plan=plan, cases=manifest_cases,
                     tools=dict(mount=tools["utilLinux"] + "/bin/mount", umount=tools["utilLinux"] + "/bin/umount",
                                ip=tools["iproute2"] + "/bin/ip", modprobe=tools["kmod"] + "/bin/modprobe",
                                rmmod=tools["kmod"] + "/bin/rmmod"))
+        if measure:
+            body["measure"] = measure
+            body["tools"]["taskset"] = tools["utilLinux"] + "/bin/taskset"
         manifest = write_manifest(run_dir, KIND, body, total, os.getuid(), os.getgid())
         log(f"running {len(cases)} cases (run {run_dir.name}, results in {out}, at most {total} s)")
         code = wait_host(reexec_argv(root / "tests/run.py", manifest), total + 240, cwd=root)
@@ -202,11 +224,17 @@ class Boundary:
         require(host.same_pf(profile, current), f"PF {profile['pf']['bdf']} is not the one profiled before the build")
         return current
 
+    def admit_measure(self, profile, measure):
+        return host.measure_admission(profile, measure, profile["guest_pages"])
+
     def lease(self, commands, profile, tools):
         return Lease(commands, profile, tools)
 
     def vm(self, spec, run_dir, out_dir, commands, tools):
-        return Vm(spec, run_dir, out_dir, commands, tools, remove_image=False)
+        return Vm(spec, run_dir, out_dir, commands, tools, remove_image=False, host_dir=commands.directory)
+
+    def sampler(self, vm, measure):
+        return measuring.Sampler(vm.process.pid, [*measure["vcpus"], measure["emulator"]])
 
 
 def move_tree(source, destination, reserved=()):
@@ -223,11 +251,12 @@ def move_tree(source, destination, reserved=()):
             entry.rename(target)
 
 
-def distribute(staging, directory, out):
+def distribute(staging, directory, out, measure=False):
     """guest/ -> cases/<name>/guest, case/ -> cases/<name>/, top/ -> --out."""
     staging = Path(staging)
     errors = []
-    for part, destination, reserved in (("guest", directory / "guest", ()), ("case", directory, RESERVED_CASE),
+    reserved_case = RESERVED_CASE + (("measure.json",) if measure else ())
+    for part, destination, reserved in (("guest", directory / "guest", ()), ("case", directory, reserved_case),
                                         ("top", out, RESERVED_TOP)):
         if (staging / part).is_dir():
             destination.mkdir(exist_ok=True)
@@ -235,13 +264,19 @@ def distribute(staging, directory, out):
                 move_tree(staging / part, destination, reserved)
             except Failure as error:
                 errors.append(str(error))
+    # A measured case's guest record of its windows and results (the host adds its own part).
+    if measure and (staging / "measure.json").is_file():
+        if (directory / "measure.json").exists():
+            errors.append(f"guest results would replace {directory / 'measure.json'}")
+        else:
+            (staging / "measure.json").rename(directory / "measure.json")
     shutil.rmtree(staging, ignore_errors=True)
     require(not errors, "; ".join(errors))
 
 
-def fetch_results(vm, directory, out, seconds):
+def fetch_results(vm, directory, out, seconds, measure=False):
     vm.agent.fetch(GUEST_OUT, directory / ".guest", timeout=seconds)
-    distribute(directory / ".guest", directory, out)
+    distribute(directory / ".guest", directory, out, measure)
 
 
 def vf_record(host_vf, guest_vf):
@@ -256,10 +291,28 @@ def new_record(manifest, case):
     return dict(name=case["name"], benchmark=manifest["benchmark"], variant=case["variant"], owners=case["owners"],
                 kind=case["kind"], passed=False, run=True, roots=case["roots"], stack=case["stack"],
                 native_owners=case["native_owners"], guest=dict(kernel=None, boot_id=None), server_vf=None,
-                client_vf=None, server_kernel_inet_sockets=None, timeouts=case["timeouts"])
+                client_vf=None, server_kernel_inet_sockets=None, timeouts=case["timeouts"]) \
+        | (dict(measure=True) if case.get("measure") else {})
 
 
-def merge_guest(record, guest, vfs):
+def merge_measure(record, directory, sampler, measure, alignment):
+    """The host's intrusion of each guest window, as "host" in cases/<name>/measure.json."""
+    path = directory / "measure.json"
+    if not path.is_file():
+        if record["guest_passed"]:
+            record["problems"].append("the measured case wrote no measure.json")
+            record["guest_passed"] = False
+        return
+    value = json.loads(path.read_text())
+    value["host"] = measuring.host_report(sampler, value.get("windows", []), measure["vcpus"], measure["emulator"],
+                                          alignment=alignment)
+    save(path, value)
+    record["measurement_complete"] = value["host"]["complete"]
+    if not record["measurement_complete"]:
+        record.setdefault("problems", []).append("host intrusion measurement is incomplete")
+
+
+def merge_guest(record, guest, vfs, measure=False):
     record["server_vf"] = vf_record(vfs[0], guest.get("vfs", {}).get("server"))
     record["client_vf"] = vf_record(vfs[1], guest.get("vfs", {}).get("client"))
     delta = (guest.get("client_vf") or {}).get("delta")
@@ -271,7 +324,7 @@ def merge_guest(record, guest, vfs):
             record[key] = guest.get(key)
     record["problems"] = guest.get("problems", [])
     for key, value in (guest.get("fields") or {}).items():
-        if key in RESERVED_FIELDS or key in record:
+        if key in RESERVED_FIELDS or (measure and key in ("measure", "measurement_complete")) or key in record:
             record["problems"].append(f"the plugin's case.json field {key!r} belongs to the framework")
             guest["passed"] = False
         else:
@@ -308,26 +361,37 @@ def run_case(manifest, case, profile, boundary, out, run_dir):
             for role, pci, vf in (("server", stacks.SERVER_PCI, vfs[0]), ("client", stacks.CLIENT_PCI, vfs[1]))}),
             indent=2)
         vm.agent.put(GUEST_SPEC, spec_text)
+        sampler = boundary.sampler(vm, manifest["measure"]) if case.get("measure") else None
+        alignment = dict(adequate=False, reason="clock handshake did not complete")
         try:
-            phase = vm.agent.run([case["agent"] + "/bin/stackbench-guest", "case", "--spec", GUEST_SPEC],
-                                 timeouts["agent"])
+            before = vm.agent.clock() if sampler is not None else None
+            with sampler or nullcontext():
+                phase = vm.agent.run([case["agent"] + "/bin/stackbench-guest", "case", "--spec", GUEST_SPEC],
+                                     timeouts["agent"])
+            if sampler is not None:
+                after = vm.agent.clock()
+                alignment = measuring.clock_alignment(before, after, sampler.samples)
             save(directory / "host/guest-phase.json", phase)
         except Failure:
             # Whatever the phase did, its results are what explains it.
             try:
-                fetch_results(vm, directory, out, timeouts["fetch"])
+                fetch_results(vm, directory, out, timeouts["fetch"], case.get("measure", False))
+                if sampler is not None and (directory / "measure.json").is_file():
+                    merge_measure(record, directory, sampler, manifest["measure"], alignment)
             except Exception as error:
                 record["fetch_error"] = str(error)
             raise
         try:
-            fetch_results(vm, directory, out, timeouts["fetch"])
+            fetch_results(vm, directory, out, timeouts["fetch"], case.get("measure", False))
         except Failure as error:
             raise Failure(f"{error}; the guest phase exited {phase['returncode']}: {phase['stderr'][-2000:]}") from None
         guest = json.loads((directory / "guest/case.json").read_text())
-        merge_guest(record, guest, vfs)
+        merge_guest(record, guest, vfs, case.get("measure", False))
+        if sampler is not None:
+            merge_measure(record, directory, sampler, manifest["measure"], alignment)
         require(phase["returncode"] == 0 or not record["guest_passed"], "the guest phase failed after passing")
         vm.shutdown(timeouts["shutdown"])
-        record["passed"] = record["guest_passed"]
+        record["passed"] = record["guest_passed"] and (sampler is None or record.get("measurement_complete", False))
     except Cancelled as error:
         cancelled = error
         record.update(passed=False, error=str(error))
@@ -391,7 +455,7 @@ def summarize(manifest, records, cleanup, stopped):
               and not stopped and len(kernels) == 1)
     return dict(benchmark=manifest["benchmark"], kernel=sorted(kernels)[0] if len(kernels) == 1 else
                 (sorted(kernels) or None), passed=passed, cases=cases, cleanup=cleanup, stopped=stopped,
-                pf=manifest["profile"]["pf"]["bdf"])
+                pf=manifest["profile"]["pf"]["bdf"]) | (dict(measure=manifest["measure"]) if manifest.get("measure") else {})
 
 
 def execute(manifest, uid, gid, boundary=None):
@@ -410,6 +474,8 @@ def execute(manifest, uid, gid, boundary=None):
         with lock:
             profile = boundary.admit(manifest["profile"])
             save(out / "logs/host/admission.json", profile)
+            if manifest.get("measure"):
+                save(out / "logs/host/measure-admission.json", boundary.admit_measure(profile, manifest["measure"]))
             for case in manifest["cases"]:
                 if stopped:
                     records.append(not_run(manifest, case, out, stopped))

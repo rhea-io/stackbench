@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from selftest.support import Failure, FakeCommands
 
@@ -185,6 +186,162 @@ class AdmissionTest(unittest.TestCase):
         (fake.pf / "physfn").symlink_to(fake.pf)
         with self.assertRaisesRegex(Failure, "is a VF, not a PF"):
             fake.probe()
+
+
+class MeasureAdmissionTest(unittest.TestCase):
+    """host.measure_admission over a fake sysfs and /proc: each refusal names its cause."""
+
+    MEASURE = dict(window="W1", vcpus=list(range(2, 36, 2)), emulator=36)
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.fake = FakeHost(self.tmp / "host")
+        self.profile = self.fake.probe()
+        cpu = self.fake.sys / "devices/system/cpu"
+        cpu.mkdir(parents=True)
+        (cpu / "online").write_text("0-71\n")
+        self.node = self.fake.sys / "devices/system/node/node0"
+        (self.node / "hugepages/hugepages-1048576kB").mkdir(parents=True)
+        (self.node / "cpulist").write_text("0-53\n")
+        self.node_pages(40)
+        # Another VM's vCPU threads: unpinned, and pinned to CPUs this run does not use.
+        self.thread(700, 701, "CPU 0/KVM", "0-71")
+        self.thread(800, 801, "CPU 1/KVM", "60-63")
+        self.thread(900, 901, "qemu-system-x86", "2")
+
+    def node_pages(self, free):
+        (self.node / "hugepages/hugepages-1048576kB/free_hugepages").write_text(f"{free}\n")
+
+    def thread(self, pid, tid, comm, allowed):
+        task = self.fake.proc / str(pid) / "task" / str(tid)
+        task.mkdir(parents=True)
+        (task / "comm").write_text(comm + "\n")
+        (task / "status").write_text(f"Name:\t{comm}\nCpus_allowed:\tff\nCpus_allowed_list:\t{allowed}\n")
+
+    def admit(self, measure=None, profile=None):
+        return host.measure_admission(profile or self.profile, measure or self.MEASURE, 32, self.fake.sys, self.fake.proc)
+
+    def test_admitted(self):
+        record = self.admit()
+        self.assertEqual((record["node"], record["node_free_1g"], record["reserved_1g"]), (0, 40, 0))
+        self.assertEqual(record["cpus"], [*range(2, 36, 2), 36])
+
+    def test_unreadable_proc_entries_refuse(self):
+        task = self.fake.proc / "700/task/701"
+        cases = [(self.fake.proc, "iterdir", "cannot scan processes"),
+                 (task.parent, "iterdir", "cannot scan tasks of process 700"),
+                 (task / "comm", "read_text", "cannot read thread 701 of process 700"),
+                 (task / "status", "read_text", "cannot read thread 701 of process 700"),
+                 (self.fake.proc / "900/task/901/status", "read_text", "cannot read thread 901 of process 900")]
+        for target, method, message in cases:
+            original = getattr(Path, method)
+
+            def denied(path, *args, **kwargs):
+                if path == target:
+                    raise PermissionError("injected permission failure")
+                return original(path, *args, **kwargs)
+
+            with self.subTest(target=target), patch.object(Path, method, denied):
+                with self.assertRaisesRegex(Failure, message + ".*injected permission failure"):
+                    self.admit()
+
+    def test_invalid_or_missing_kvm_affinity_refuses(self):
+        status = self.fake.proc / "700/task/701/status"
+        for value in ("", "1,,2", "2-", "3-1", "1-x", "1,2,", "missing"):
+            with self.subTest(value=value):
+                status.write_text("Name:\tCPU 0/KVM\n" +
+                                  ("" if value == "missing" else f"Cpus_allowed_list:\t{value}\n"))
+                with self.assertRaisesRegex(Failure, "--measure: .*thread 701 of process 700"):
+                    self.admit()
+
+    def test_invalid_or_missing_non_vcpu_affinity_refuses(self):
+        status = self.fake.proc / "900/task/901/status"
+        for value in ("", "3-1", "missing"):
+            with self.subTest(value=value):
+                status.write_text("Name:\tqemu-system-x86\n" +
+                                  ("" if value == "missing" else f"Cpus_allowed_list:\t{value}\n"))
+                with self.assertRaisesRegex(Failure, "--measure: .*thread 901 of process 900"):
+                    self.admit()
+
+    def test_missing_files_of_extant_entries_refuse(self):
+        for relative in ("700/task/701/comm", "700/task/701/status", "900/task/901/status", "800/task"):
+            with self.subTest(relative=relative):
+                path = self.fake.proc / relative
+                saved = path.with_name(path.name + ".saved")
+                path.rename(saved)
+                try:
+                    with self.assertRaisesRegex(Failure, "--measure: cannot (read thread|scan tasks)"):
+                        self.admit()
+                finally:
+                    saved.rename(path)
+
+    def test_disappearance_races_continue_scanning(self):
+        for relative, method, vanished, exception in (
+                ("700/task", "iterdir", "700", FileNotFoundError),
+                ("700/task/701/comm", "read_text", "700/task/701", ProcessLookupError),
+                ("700/task/701/status", "read_text", "700/task/701", FileNotFoundError)):
+            with self.subTest(relative=relative):
+                target = self.fake.proc / relative
+                original = getattr(Path, method)
+                self.thread(1000, 1001, "CPU 3/KVM", "4")
+
+                def disappear(path, *args, **kwargs):
+                    if path == target:
+                        shutil.rmtree(self.fake.proc / vanished)
+                        raise exception("injected disappearance")
+                    return original(path, *args, **kwargs)
+
+                with patch.object(Path, method, disappear):
+                    with self.assertRaisesRegex(Failure, "thread 1001 .* is pinned"):
+                        self.admit()
+                shutil.rmtree(self.fake.proc / "1000")
+                shutil.rmtree(self.fake.proc / "700", ignore_errors=True)
+                self.thread(700, 701, "CPU 0/KVM", "0-71")
+                self.assertTrue(self.admit())
+
+    def test_non_vcpu_disappears_during_status_read(self):
+        target = self.fake.proc / "900/task/901/status"
+        original = Path.read_text
+
+        def disappear(path, *args, **kwargs):
+            if path == target:
+                shutil.rmtree(target.parent)
+                raise FileNotFoundError("injected disappearance")
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", disappear):
+            self.assertTrue(self.admit())
+
+    def test_refusals_name_the_cause(self):
+        vcpus = list(range(2, 36, 2))
+        cases = [
+            (dict(measure=dict(self.MEASURE, vcpus=[2, *vcpus[1:-1], 2])), "CPUs 2 are listed more than once"),
+            (dict(measure=dict(self.MEASURE, emulator=4)), "CPUs 4 are listed more than once"),
+            (dict(measure=dict(self.MEASURE, emulator=72)), "CPUs 72 are offline"),
+            (dict(measure=dict(self.MEASURE, emulator=60)), "CPUs 60 are not on NUMA node 0 of PF 0000:af:00.0"),
+            (dict(profile=dict(self.profile, pf=dict(self.profile["pf"], numa_node=-1))), "has no NUMA node"),
+            (dict(profile=dict(self.profile, pf=dict(self.profile["pf"], numa_node=None))), "has no NUMA node"),
+            (dict(pinned="4-5"), "thread 1001 'CPU 3/KVM' of process 1000 is pinned to CPUs 4-5, among them the "
+                                 "listed 4"),
+            (dict(pages=31), "NUMA node 0 has 31 free unreserved 1 GiB hugepages \\(31 free, 0 reserved\\), "
+                             "the guest needs 32"),
+            (dict(pages=40, reserved=9), "has 31 free unreserved 1 GiB hugepages \\(40 free, 9 reserved\\)"),
+        ]
+        for changes, message in cases:
+            with self.subTest(message=message):
+                if "pinned" in changes:
+                    self.thread(1000, 1001, "CPU 3/KVM", changes["pinned"])
+                if "pages" in changes:
+                    self.node_pages(changes["pages"])
+                    self.fake.set_pages(resv=changes.get("reserved", 0))
+                with self.assertRaisesRegex(Failure, "^--measure: .*" + message):
+                    self.admit(changes.get("measure"), changes.get("profile"))
+                if "pinned" in changes:
+                    shutil.rmtree(self.fake.proc / "1000")
+                self.node_pages(40)
+                self.fake.set_pages()
+        self.assertTrue(self.admit())
 
 
 class HardwareLockTest(unittest.TestCase):

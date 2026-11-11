@@ -24,9 +24,16 @@
       inputs.uv2nix.follows = "uv2nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+
+    # xylem, the latency measurement tool of the live tests' measure mode, with
+    # its own nixpkgs and Rust toolchain; its ntcp input is stackbench's.
+    xylem = {
+      url = "github:minhuw/xylem/1e956dc55875a77eff928abb223d4f6ed2f80dda";
+      inputs.ntcp.follows = "ntcp";
+    };
   };
 
-  outputs = { self, nixpkgs, flake-utils, ntcp, pyproject-nix, uv2nix, pyproject-build-systems }:
+  outputs = { self, nixpkgs, flake-utils, ntcp, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
@@ -75,6 +82,7 @@
         tests = import ./tests {
           inherit pkgs evalsync stack-executor;
           inherit (nixpkgs.lib) nixosSystem;
+          xylem = xylem.packages.${system}.default;
           benchmarks = { inherit knot haproxy tensorflow-serving manticore; };
         };
 

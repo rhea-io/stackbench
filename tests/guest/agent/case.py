@@ -14,12 +14,16 @@ this phase. It
   4. drives the plugin (tests/harness/plugin.py): serving cases sample the
      client VF's counters around the client phase and the kernel INET sockets
      of the server's processes during it; refusal cases start the server with
-     the requested owners and poll readiness until it exits;
+     the requested owners and poll readiness until it exits; a case that
+     measures (case["measure"]) runs the plugin's measure step after the client
+     phase and its checks, before stop, and writes OUT/measure.json;
   5. cleans up, bounded and verified: processes, namespaces, Caladan's modules,
      hugepage files and mounts, kernel settings (sysctls of a flamegraph).
 Results: OUT/guest/case.json (this phase's record) and logs, OUT/case/ (the
-plugin's files for cases/<name>/), OUT/top/ (the plugin's files for --out).
+plugin's files for cases/<name>/), OUT/top/ (the plugin's files for --out),
+OUT/measure.json (a measured case's windows and the plugin's results).
 """
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -284,6 +288,7 @@ class CaseRunner:
         self.ctx = None
         self.daemon = None
         self.fields = {}
+        self.windows, self.results = [], {}
         self.record = dict(name=self.case["name"], kind=self.kind, stack=self.stack, owners=self.case["owners"],
                            native_owners=self.case["native_owners"], passed=False, problems=[], steps={})
 
@@ -442,6 +447,11 @@ class CaseRunner:
                 problems.append(f"the {self.stack} server held no kernel INET socket while serving")
         elif sampler.maximum:
             problems.append(f"the {self.stack} server held {sampler.maximum} kernel INET sockets while serving")
+        if self.case.get("measure"):
+            try:
+                problems += self.step("measure", self.plugin.measure, self.ctx) or []
+            finally:
+                save(self.out / "measure.json", dict(windows=self.windows, results=self.results))
         problems += self.step("stop", self.plugin.stop, self.ctx) or []
         problems += self.step("verdict", self.plugin.verdict, self.ctx, result) or []
         return problems
@@ -499,11 +509,33 @@ class CaseRunner:
         return self.system.run(argv, name, seconds, env=env, check=check, stdout=stdout)
 
     def case_fields(self, fields):
-        reserved = sorted(set(fields) & set(interface.RESERVED_FIELDS))
+        reserved_names = interface.RESERVED_FIELDS + (("measure",) if self.case.get("measure") else ())
+        reserved = sorted(set(fields) & set(reserved_names))
         require(not reserved, f"case.json fields {reserved} belong to the framework")
         json.dumps(fields)
         self.fields.update(fields)
         self.record["fields"] = dict(self.fields)
+
+    @contextmanager
+    def measure_window(self, name):
+        """plugin.Context.measure_window: the window's CLOCK_REALTIME start and end, once it completes."""
+        require(self.case.get("measure"), "this case does not measure")
+        require(isinstance(name, str) and name and name not in [w["name"] for w in self.windows],
+                f"measure window {name!r}: a name of its own is required")
+        start = time.time()
+        yield
+        self.record_measure_window(name, start, time.time())
+
+    def record_measure_window(self, name, start, end):
+        require(self.case.get("measure"), "this case does not measure")
+        require(isinstance(name, str) and name and name not in [w["name"] for w in self.windows],
+                f"measure window {name!r}: a name of its own is required")
+        self.windows.append(dict(name=name, start=start, end=end, clock="CLOCK_REALTIME"))
+
+    def measure_results(self, fields):
+        require(self.case.get("measure"), "this case does not measure")
+        json.dumps(fields)
+        self.results.update(fields)
 
     def profile(self, name, directory, title, seconds, program, **settings):
         """plugin.Context.profile: the server's processes running `program` and the stack's daemon."""

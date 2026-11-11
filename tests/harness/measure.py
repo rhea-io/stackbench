@@ -1,0 +1,376 @@
+"""Measure mode (--measure): the run's host CPU map, QEMU's threads, and the
+host's intrusion samples of a measured case.
+
+A run that measures names the lab's LAB BUSY window it runs in (--measure-window)
+and pins every measured guest: vCPU n (QEMU's thread "CPU n/KVM") on host CPU
+vcpus[n], every other QEMU thread on the emulator CPU (--measure-cpus,
+--emulator-cpu). While a measured case's guest phase runs, Sampler reads about
+once a second, with CLOCK_REALTIME timestamps, /proc/stat of the pinned CPUs and
+/proc/<qemu>/task/<tid>/{schedstat,status} of every QEMU thread; it writes
+nothing. intrusion() turns the samples into each guest-reported window's
+foreign CPU time per pinned CPU and run-queue wait and nonvoluntary switches per
+QEMU thread. Admission (host.measure_admission) and the pinning itself
+(vm.Vm) use the helpers here.
+"""
+import math
+import os
+from pathlib import Path
+import re
+import threading
+import time
+
+from .process import require
+
+WINDOW = re.compile(r"[A-Za-z0-9._-]+")
+DEFAULT_VCPUS = tuple(range(2, 36, 2))
+DEFAULT_EMULATOR = 36
+VCPU_THREAD = re.compile(r"^CPU (\d+)/KVM$")
+# /proc/stat cpuN fields, in the kernel's order, and those of busy time.
+STAT_FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq")
+BUSY = ("user", "nice", "system", "irq", "softirq")
+SAMPLE_SECONDS = 1.0
+# At most a quarter of one sampling period of uncertainty, including observed drift.
+CLOCK_UNCERTAINTY = SAMPLE_SECONDS / 4
+CLOCK_JUMP = 0.05
+
+
+def cpu_list(cpus):
+    """`cpus` as a kernel CPU list ("0-3,8")."""
+    parts, cpus = [], sorted(set(cpus))
+    for cpu in cpus:
+        if parts and parts[-1][1] == cpu - 1:
+            parts[-1][1] = cpu
+        else:
+            parts.append([cpu, cpu])
+    return ",".join(str(low) if low == high else f"{low}-{high}" for low, high in parts)
+
+
+def parse_cpu_list(text):
+    """The CPUs of a kernel CPU list ("0-3,8,10-11"; empty: none)."""
+    cpus = set()
+    for part in text.strip().split(","):
+        if not part:
+            continue
+        low, _, high = part.partition("-")
+        cpus.update(range(int(low), int(high or low) + 1))
+    return cpus
+
+
+def settings(measure, window, cpus, emulator, guest_cpus):
+    """The run's measure settings {window, vcpus, emulator} from the command line, or None
+    without --measure; refuses what a measure run cannot use."""
+    if not measure:
+        given = [flag for flag, value in (("--measure-window", window), ("--measure-cpus", cpus),
+                                          ("--emulator-cpu", emulator)) if value is not None]
+        require(not given, f"{', '.join(given)} without --measure")
+        return None
+    require(window, "--measure needs --measure-window ID (the lab's LAB BUSY window of this run)")
+    require(WINDOW.fullmatch(window), f"--measure-window {window!r}: letters, digits, '.', '_' and '-' only")
+
+    def number(text, flag):
+        require(re.fullmatch(r"\d+", text.strip()), f"{flag}: {text!r} is not a non-negative CPU number")
+        return int(text)
+
+    vcpus = list(DEFAULT_VCPUS) if cpus is None else [number(c, "--measure-cpus") for c in cpus.split(",")]
+    require(len(vcpus) == guest_cpus, f"--measure-cpus lists {len(vcpus)} CPUs; the guest has {guest_cpus} vCPUs")
+    repeated = sorted({c for c in vcpus if vcpus.count(c) > 1})
+    require(not repeated, f"--measure-cpus lists CPUs {cpu_list(repeated)} more than once")
+    emulator = DEFAULT_EMULATOR if emulator is None else number(str(emulator), "--emulator-cpu")
+    require(emulator not in vcpus, f"--emulator-cpu {emulator} is one of the vCPUs' CPUs (--measure-cpus)")
+    return dict(window=window, vcpus=vcpus, emulator=emulator)
+
+
+def placement(comm, vcpus, emulator):
+    """The host CPU of a QEMU thread: vcpus[n] for "CPU n/KVM", the emulator CPU for every other."""
+    match = VCPU_THREAD.match(comm)
+    if match and int(match.group(1)) < len(vcpus):
+        return vcpus[int(match.group(1))]
+    return emulator
+
+
+def threads(proc, pid):
+    """{tid: comm} of process `pid`'s threads (threads that end meanwhile are left out)."""
+    found = {}
+    for task in (Path(proc) / str(pid) / "task").iterdir():
+        try:
+            found[int(task.name)] = (task / "comm").read_text().rstrip("\n")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return found
+
+
+def status_field(text, key):
+    for line in text.splitlines():
+        name, _, value = line.partition(":")
+        if name == key:
+            return value.strip()
+    raise KeyError(key)
+
+
+def allowed_cpus(proc, pid, tid):
+    """The CPUs thread `tid` of `pid` may run on (Cpus_allowed_list of its status)."""
+    text = (Path(proc) / str(pid) / "task" / str(tid) / "status").read_text()
+    return parse_cpu_list(status_field(text, "Cpus_allowed_list"))
+
+
+def stat_cpus(text, cpus):
+    """{cpu: {field: ticks}} of /proc/stat's cpuN lines of `cpus`."""
+    wanted = {f"cpu{cpu}": cpu for cpu in cpus}
+    found = {}
+    for line in text.splitlines():
+        fields = line.split()
+        if fields and fields[0] in wanted:
+            found[wanted[fields[0]]] = dict(zip(STAT_FIELDS, map(int, fields[1:1 + len(STAT_FIELDS)])))
+    missing = sorted(set(cpus) - set(found))
+    require(not missing, f"/proc/stat has no line of CPUs {cpu_list(missing)}")
+    return found
+
+
+def sample(proc, pid, cpus, clock=time.time):
+    """One sample: the CLOCK_REALTIME time, the pinned CPUs' /proc/stat and every QEMU thread's
+    run and wait ns (schedstat) and nonvoluntary context switches."""
+    proc = Path(proc)
+    now = clock()
+    stat = (proc / "stat").read_text()
+    boot = next((int(line.split()[1]) for line in stat.splitlines() if line.startswith("btime ")), None)
+    sampled = dict(time=now, boot=boot, cpus=stat_cpus(stat, cpus), threads={}, gaps=[])
+    for task in (proc / str(pid) / "task").iterdir():
+        try:
+            comm = (task / "comm").read_text().rstrip("\n")
+            # Field 22 identifies a task's start, even when the kernel reuses its TID.
+            try:
+                starttime = int((task / "stat").read_text().rpartition(")")[2].split()[19])
+            except FileNotFoundError:
+                starttime = None
+            run_ns, wait_ns = map(int, (task / "schedstat").read_text().split()[:2])
+            status = (task / "status").read_text()
+            switches = int(status_field(status, "nonvoluntary_ctxt_switches"))
+            try:
+                affinity = sorted(parse_cpu_list(status_field(status, "Cpus_allowed_list")))
+            except (KeyError, ValueError):
+                affinity = []
+        except (FileNotFoundError, ProcessLookupError):
+            sampled["gaps"].append(int(task.name))
+            continue
+        sampled["threads"][int(task.name)] = dict(comm=comm, starttime=starttime, run_ns=run_ns,
+                                                  wait_ns=wait_ns, nonvoluntary=switches, affinity=affinity)
+    return sampled
+
+
+class Sampler(threading.Thread):
+    """Samples QEMU `pid` and the pinned `cpus` about every `interval` s while the
+    `with` block runs (one sample at its start and one at its end); reads only."""
+
+    def __init__(self, pid, cpus, proc=Path("/proc"), interval=SAMPLE_SECONDS, clock=time.time,
+                 monotonic=time.monotonic):
+        super().__init__(daemon=True)
+        self.pid, self.cpus, self.proc, self.interval, self.clock = pid, list(cpus), Path(proc), interval, clock
+        self.monotonic = monotonic
+        self.stopped = threading.Event()
+        self.samples, self.errors = [], []
+
+    def sample(self):
+        try:
+            before = self.monotonic()
+            observed = sample(self.proc, self.pid, self.cpus, self.clock)
+            observed["time_after"] = self.clock()
+            observed["monotonic_before"] = before
+            observed["monotonic_after"] = self.monotonic()
+            self.samples.append(observed)
+        except Exception as error:
+            self.errors.append(str(error) or type(error).__name__)
+
+    def run(self):
+        while not self.stopped.wait(self.interval):
+            self.sample()
+
+    def __enter__(self):
+        self.sample()
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stopped.set()
+        self.join()
+        self.sample()
+
+
+def window_interval(samples, start, end):
+    """The first sample at or after `start` and the last at or before `end`, or None
+    if fewer than two samples lie in the window."""
+    inside = [s for s in samples if start <= s["time"] <= end]
+    return (inside[0], inside[-1], len(inside)) if len(inside) >= 2 else None
+
+
+def intrusion(samples, windows, vcpus, emulator, clk_tck):
+    """Per guest window {name, start, end} (CLOCK_REALTIME): foreign_us per pinned CPU (its busy
+    user+nice+system+irq+softirq time minus the run time of the QEMU threads pinned there), and per
+    QEMU thread (vCPU or emulator) the run-queue wait ns and nonvoluntary context switches.
+    `incomplete` identifies intervals where observed thread totals omit unknown activity; in those
+    windows foreign_us is the residual after observed QEMU time, not a precise foreign-only value."""
+    pinned = [*vcpus, emulator]
+    result = []
+    for window in windows:
+        entry = dict(name=window["name"], start=window["start"], end=window["end"])
+        interval = window_interval(samples, window["start"], window["end"])
+        if interval is None:
+            result.append(dict(entry, status="unsampled"))
+            continue
+        first, last, count = interval
+        qemu_us = dict.fromkeys(pinned, 0.0)
+        per_thread = []
+        inside = [s for s in samples if window["start"] <= s["time"] <= window["end"]]
+        incomplete = [dict(tid=tid, start=s["time"], end=s["time"], reason="thread sampling gap")
+                      for s in inside for tid in s.get("gaps", [])]
+        counters = ("run_ns", "wait_ns", "nonvoluntary")
+        tids = sorted({tid for s in inside for tid in s["threads"]})
+        for tid in tids:
+            segments = []
+            active = None
+            for index, s in enumerate(inside):
+                current = s["threads"].get(tid)
+                if current is None:
+                    if active is not None:
+                        incomplete.append(dict(tid=tid, start=inside[index - 1]["time"], end=s["time"],
+                                               reason="thread disappeared"))
+                        active = None
+                    continue
+                if active is not None:
+                    previous = active[1]
+                    changed = (current.get("starttime") != previous.get("starttime") or
+                               current["comm"] != previous["comm"] or
+                               any(current[key] < previous[key] for key in counters))
+                    if changed:
+                        incomplete.append(dict(tid=tid, start=inside[index - 1]["time"], end=s["time"],
+                                               reason="thread identity changed"))
+                        active = None
+                if active is None:
+                    # A first observation cannot establish where the thread ran earlier,
+                    # even when its start time proves it was born inside the window.
+                    if index:
+                        incomplete.append(dict(tid=tid, start=inside[index - 1]["time"], end=s["time"],
+                                               reason="thread prior activity uncertain"))
+                    active = [current, current, [current.get("affinity", [])], s["time"], s["time"]]
+                    segments.append(active)
+                else:
+                    active[1] = current
+                    active[2].append(current.get("affinity", []))
+                    active[4] = s["time"]
+            for before, after, affinities, start, end in segments:
+                affinity = affinities[0]
+                cpu = (affinity[0] if len(affinity) == 1 and affinity[0] in pinned
+                       and all(other == affinity for other in affinities) else None)
+                run_ns = after["run_ns"] - before["run_ns"]
+                if cpu is None:
+                    incomplete.append(dict(tid=tid, start=start, end=end, reason="thread affinity uncertain"))
+                else:
+                    qemu_us[cpu] += run_ns / 1000
+                match = VCPU_THREAD.match(after["comm"])
+                per_thread.append(dict(tid=tid, comm=after["comm"], role="vcpu" if match else "emulator",
+                                       vcpu=int(match.group(1)) if match else None, cpu=cpu, run_ns=run_ns,
+                                       wait_ns=after["wait_ns"] - before["wait_ns"],
+                                       nonvoluntary_switches=after["nonvoluntary"] - before["nonvoluntary"]))
+        cpus = {}
+        for cpu in pinned:
+            ticks = sum(last["cpus"][cpu][key] - first["cpus"][cpu][key] for key in BUSY)
+            busy_us = ticks * 1_000_000 / clk_tck
+            cpus[str(cpu)] = dict(role="emulator" if cpu == emulator else "vcpu", busy_us=round(busy_us),
+                                  qemu_us=round(qemu_us[cpu]), foreign_us=round(busy_us - qemu_us[cpu]))
+        report = dict(entry, status="incomplete" if incomplete else "sampled",
+                      interval=dict(start=first["time"], end=last["time"], samples=count),
+                      cpus=cpus, threads=per_thread)
+        if incomplete:
+            report["incomplete"] = incomplete
+        result.append(report)
+    return result
+
+
+def clock_alignment(before, after, samples):
+    """Bound host minus guest realtime at both probes; reject detectable clock steps and drift."""
+    result = dict(adequate=False, before=before, after=after, max_uncertainty=CLOCK_UNCERTAINTY,
+                  max_wall_step=CLOCK_JUMP,
+                  assumption="offset stays within probe bounds between probes; transient guest clock steps are unobserved")
+    try:
+        probes = [before, after]
+        bounds = []
+        for probe in probes:
+            guest = probe["guest"]
+            values = [probe[k] for k in ("host_before", "host_after", "host_monotonic_before", "host_monotonic_after")]
+            values += [guest[k] for k in ("realtime", "monotonic_before", "monotonic_after")]
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
+                raise ValueError("invalid clock reading")
+            h0, h1, m0, m1, g, gm0, gm1 = values
+            if h1 < h0 or m1 < m0 or gm1 < gm0 or abs((h1 - h0) - (m1 - m0)) > CLOCK_JUMP:
+                raise ValueError("invalid probe or host wall-clock step")
+            # Allow for wall-clock movement too small to trip the monotonic check.
+            bounds.append((h0 - g - CLOCK_JUMP, h1 - g + CLOCK_JUMP))
+        def check_wall(points):
+            if any(not all(type(v) in (int, float) and math.isfinite(v) for v in point)
+                   or point[2] < point[1] for point in points):
+                raise ValueError("invalid sample clock reading")
+            for (wall0, mono0, mono1), (wall1, mono2, mono3) in zip(points, points[1:]):
+                elapsed = wall1 - wall0
+                if mono2 < mono0 or elapsed < mono2 - mono1 - CLOCK_JUMP or elapsed > mono3 - mono0 + CLOCK_JUMP:
+                    raise ValueError("wall-clock step or invalid monotonic order")
+        check_wall([(p["guest"]["realtime"], p["guest"]["monotonic_before"],
+                     p["guest"]["monotonic_after"]) for p in probes])
+        host_points = [(before["host_before"], before["host_monotonic_before"], before["host_monotonic_after"])]
+        for s in samples:
+            duration = s["monotonic_after"] - s["monotonic_before"]
+            if not 0 <= s["time_after"] - s["time"] <= duration + CLOCK_JUMP:
+                raise ValueError("invalid sample read bounds or host wall-clock step")
+        host_points += [(s["time"], s["monotonic_before"], s["monotonic_after"]) for s in samples]
+        host_points += [(after["host_after"], after["host_monotonic_before"], after["host_monotonic_after"])]
+        check_wall(host_points)
+        low = min(b[0] for b in bounds)
+        high = max(b[1] for b in bounds)
+        drift = max(abs(bounds[1][1] - bounds[0][0]), abs(bounds[0][1] - bounds[1][0]))
+        uncertainty = (high - low) / 2
+        result.update(offset_bounds=bounds, offset=(low + high) / 2, uncertainty=uncertainty,
+                      drift_bound=drift)
+        if uncertainty > CLOCK_UNCERTAINTY or drift > CLOCK_UNCERTAINTY:
+            raise ValueError("clock offset uncertainty or drift exceeds limit")
+        result["adequate"] = True
+    except (KeyError, TypeError, ValueError) as error:
+        result["reason"] = str(error) or "missing clock probe"
+    return result
+
+
+def host_report(sampler, windows, vcpus, emulator, clk_tck=None, alignment=None):
+    """Convert only bounded guest windows, keeping uncertain edges outside the sampled interval."""
+    clk_tck = clk_tck or os.sysconf("SC_CLK_TCK")
+    alignment = alignment or dict(adequate=False, reason="clock alignment unavailable")
+    output = []
+    for window in windows:
+        start, end = window.get("start"), window.get("end")
+        entry = dict(name=window.get("name"), guest_start=start, guest_end=end)
+        valid = (type(start) in (int, float) and type(end) in (int, float)
+                 and math.isfinite(start) and math.isfinite(end) and start < end)
+        if alignment["adequate"] and valid:
+            g0, g1 = alignment["before"]["guest"]["realtime"], alignment["after"]["guest"]["realtime"]
+            if g0 <= start and end <= g1:
+                offset, uncertainty = alignment["offset"], alignment["uncertainty"]
+                safe_start, safe_end = start + offset + uncertainty, end + offset - uncertainty
+                # Include only reads bounded by the conservative window, allowing for small wall steps.
+                inside = [s for s in sampler.samples
+                          if s["time"] - CLOCK_JUMP >= safe_start and s["time_after"] + CLOCK_JUMP <= safe_end]
+                calculated = intrusion(inside, [dict(name=entry["name"], start=safe_start, end=safe_end)],
+                                       vcpus, emulator, clk_tck)[0]
+                if "interval" in calculated:
+                    calculated["interval"]["last_read_end"] = inside[-1]["time_after"]
+                # intrusion's input edges are conservative bounds, not exact converted guest edges.
+                calculated.pop("start")
+                calculated.pop("end")
+                calculated.update(entry, safe_start=safe_start, safe_end=safe_end)
+                output.append(calculated)
+                continue
+        output.append(dict(entry, status="unsampled", reason="clock alignment inadequate or invalid window outside probes"))
+    complete = (alignment["adequate"] and not sampler.errors and bool(output)
+                and all(w["status"] == "sampled" for w in output))
+    return dict(clock="CLOCK_REALTIME", clk_tck=clk_tck, vcpus=list(vcpus), emulator=emulator,
+                samples=len(sampler.samples), errors=list(sampler.errors), alignment=alignment, windows=output,
+                complete=complete, sample_interval_seconds=getattr(sampler, "interval", SAMPLE_SECONDS),
+                limitations="Complete means every window has usable interior samples and no detected sampling "
+                            "failures or attribution gaps; it does not mean full-window coverage. Sample times mark "
+                            "the start of counter reads, which occur over time. Clock bounds depend on the stated "
+                            "offset assumption; short-lived threads and transient clock steps may be missed.")

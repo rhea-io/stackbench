@@ -468,6 +468,38 @@ class PluginRequestsTest(CaseTestBase):
         self.assertEqual(record["server"]["cpus"], stacks.roles("linux", 1)["server"])
         self.assertEqual(record["fields"], dict(loads=dict(one=dict(requests=3))))
 
+    def test_measure_field_is_reserved_only_for_measured_cases(self):
+        for measured in (False, True):
+            with self.subTest(measured=measured):
+                spec = case_spec("linux", 1)
+                if measured:
+                    spec["case"]["measure"] = True
+                runner = case.CaseRunner(spec, None, None, self.out)
+                if measured:
+                    with self.assertRaisesRegex(case.Failure, "case.json fields .*measure.* belong to the framework"):
+                        runner.case_fields(dict(measure="plugin value"))
+                    self.assertNotIn("fields", runner.record)
+                else:
+                    runner.case_fields(dict(measure="plugin value"))
+                    self.assertEqual(runner.record["fields"], dict(measure="plugin value"))
+                with self.assertRaisesRegex(case.Failure, "belong to the framework"):
+                    runner.case_fields(dict(passed=True))
+
+    def test_measurement_complete_field_is_reserved_only_for_measured_cases(self):
+        for measured in (False, True):
+            with self.subTest(measured=measured):
+                spec = case_spec("linux", 1)
+                spec["case"]["measure"] = measured
+                runner = case.CaseRunner(spec, None, None, self.out)
+                ctx = plugin.Context(runner, case=spec["case"])
+                if measured:
+                    with self.assertRaisesRegex(ValueError, "measurement_complete.*belong to the framework"):
+                        ctx.case_fields(measurement_complete=True)
+                    self.assertNotIn("fields", runner.record)
+                else:
+                    ctx.case_fields(measurement_complete="plugin value")
+                    self.assertEqual(runner.record["fields"], dict(measurement_complete="plugin value"))
+
     def test_the_target_role_by_default_and_no_other_role(self):
         record = self.run_case(case_spec("linux", 2), FakePlugin())
         self.assertEqual(record["server"]["cpus"], [0, 1])
@@ -499,6 +531,116 @@ class RefusalTest(CaseTestBase):
         self.assertFalse(record["passed"])
         self.assertTrue(record["served"])
         self.assertIsNone(record["exit_status"])
+
+
+class Measuring(FakePlugin):
+    """Measures one window after the client phase; `fail` raises inside a second window."""
+
+    def __init__(self, fail=False, problems=()):
+        super().__init__()
+        self.fail, self.problems = fail, list(problems)
+
+    def measure(self, ctx):
+        self.events.append("measure")
+        # The client VF's counters were sampled around the client phase before this step.
+        self.counters_before_measure = ctx._runner.record.get("client_vf")
+        with ctx.measure_window("steady"):
+            time.sleep(0.01)
+        ctx.measure_results(p99_us=17, loads=[1, 2])
+        if self.fail:
+            with ctx.measure_window("broken"):
+                raise RuntimeError("the measured load failed")
+        return self.problems
+
+    def stop(self, ctx):
+        self.events.append("stop")
+        return super().stop(ctx)
+
+
+class MeasureTest(CaseTestBase):
+    def measured(self, kind="serve", owners=1):
+        spec = case_spec("linux", owners, kind=kind)
+        spec["case"]["measure"] = True
+        spec["budget"]["measure"] = 20
+        return spec
+
+    def test_measure_runs_after_the_client_checks_and_before_stop(self):
+        fake = Measuring()
+        record = self.run_case(self.measured(), fake)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(fake.events, ["prepare", "server", "client", "measure", "stop", "verdict", "cleanup"])
+        self.assertTrue(all(v > 0 for v in fake.counters_before_measure["delta"].values()))
+        self.assertEqual(list(record["steps"])[-4:], ["client", "measure", "stop", "verdict"])
+        written = json.loads((self.out / "measure.json").read_text())
+        self.assertEqual(written["results"], dict(p99_us=17, loads=[1, 2]))
+        (window,) = written["windows"]
+        self.assertEqual((window["name"], window["clock"]), ("steady", "CLOCK_REALTIME"))
+        self.assertLess(abs(window["start"] - time.time()), 60)
+        self.assertGreaterEqual(window["end"] - window["start"], 0.01)
+
+    def test_the_measure_problems_and_failures_fail_the_case(self):
+        record = self.run_case(self.measured(), Measuring(problems=["p99 too high"]))
+        self.assertEqual((record["passed"], record["problems"]), (False, ["p99 too high"]))
+        shutil.rmtree(self.out)
+        record = self.run_case(self.measured(), Measuring(fail=True))
+        self.assertFalse(record["passed"])
+        self.assertIn("the measured load failed", record["error"])
+        # What was measured before the failure is kept; the failed window is not.
+        written = json.loads((self.out / "measure.json").read_text())
+        self.assertEqual([w["name"] for w in written["windows"]], ["steady"])
+
+    def test_cases_that_do_not_measure_never_do(self):
+        fake = Measuring()
+        record = self.run_case(case_spec("linux", 1), fake)
+        self.assertTrue(record["passed"], record)
+        self.assertNotIn("measure", fake.events)
+        self.assertNotIn("measure", record["steps"])
+        self.assertFalse((self.out / "measure.json").exists())
+        shutil.rmtree(self.out)
+        refusing = Measuring()
+        refusing.exit_code = 1
+        record = self.run_case(self.measured(kind="refuse", owners=2), refusing)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(refusing.events, ["prepare", "server", "refusal", "cleanup"])
+        self.assertFalse((self.out / "measure.json").exists())
+
+    def test_windows_and_results_only_in_a_measured_case(self):
+        class Asking(FakePlugin):
+            def client(self, ctx):
+                for call in (lambda: ctx.measure_window("w").__enter__(),
+                             lambda: ctx.record_measure_window("w", 1, 2), lambda: ctx.measure_results(x=1)):
+                    try:
+                        call()
+                    except Exception as error:
+                        self.events.append(str(error))
+                return super().client(ctx)
+
+        fake = Asking()
+        self.assertTrue(self.run_case(case_spec("linux", 1), fake)["passed"])
+        self.assertEqual(fake.events.count("this case does not measure"), 3)
+
+    def test_external_window_uses_the_same_record_and_name_rules(self):
+        spec = self.measured()
+        runner = case.CaseRunner(spec, None, None, self.out)
+        ctx = plugin.Context(runner, case=spec["case"])
+        ctx.record_measure_window("external", 1700000000.25, 1700000030.5)
+        self.assertEqual(runner.windows, [dict(name="external", start=1700000000.25,
+                                               end=1700000030.5, clock="CLOCK_REALTIME")])
+        with self.assertRaisesRegex(case.Failure, "a name of its own is required"):
+            with ctx.measure_window("external"):
+                pass
+
+    def test_window_names_are_distinct(self):
+        class Twice(Measuring):
+            def measure(self, ctx):
+                with ctx.measure_window("w"):
+                    pass
+                with ctx.measure_window("w"):
+                    pass
+                return []
+
+        record = self.run_case(self.measured(), Twice())
+        self.assertIn("measure window 'w': a name of its own is required", record["error"])
 
 
 class SmokePluginTest(CaseTestBase):

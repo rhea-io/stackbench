@@ -7,6 +7,8 @@ requirement, before anything is written:
   supported and none present (foreign VFs are never adopted), an IOMMU group,
   VFIO not in its unsafe no-IOMMU mode, /dev/kvm, VMX or SVM, and the free
   1 GiB hugepages one guest needs. The result is the run's host profile.
+measure_admission() admits a run that measures (--measure), reading /proc and
+sysfs only, before any lease.
 """
 import fcntl
 import json
@@ -15,6 +17,7 @@ from pathlib import Path
 import re
 import stat
 
+from .measure import VCPU_THREAD, cpu_list, parse_cpu_list, status_field
 from .process import require
 
 SCHEMA = "stackbench-tests-host-v1"
@@ -112,6 +115,77 @@ def probe(pf, pages, sysfs=SYSFS, proc=Path("/proc"), dev=Path("/dev")):
                                        numa_node=int(read(numa)) if numa.exists() else None),
                 kvm=str(kvm), virtualization=virtualization, hugepages_1g=pool, guest_pages=pages,
                 host_kernel=os.uname().release)
+
+
+def measure_admission(profile, measure, pages, sysfs=SYSFS, proc=Path("/proc")):
+    """Refuse a measure run, naming the cause, unless every listed CPU (the vCPUs' and the
+    emulator's) is online, listed once and on the PF's NUMA node, no other process's
+    'CPU n/KVM' thread is pinned (narrower than all online CPUs) onto one of them, and the
+    node has `pages` free unreserved 1 GiB pages. Returns what it found."""
+    bdf = profile["pf"]["bdf"]
+    listed = [*measure["vcpus"], measure["emulator"]]
+    repeated = sorted({cpu for cpu in listed if listed.count(cpu) > 1})
+    require(not repeated, f"--measure: CPUs {cpu_list(repeated)} are listed more than once")
+    online = parse_cpu_list(read(sysfs / "devices/system/cpu/online"))
+    offline = sorted(set(listed) - online)
+    require(not offline, f"--measure: CPUs {cpu_list(offline)} are offline")
+    node = profile["pf"].get("numa_node")
+    require(type(node) is int and node >= 0, f"--measure: PF {bdf} has no NUMA node (numa_node {node})")
+    node_dir = sysfs / f"devices/system/node/node{node}"
+    local = parse_cpu_list(read(node_dir / "cpulist"))
+    remote = sorted(set(listed) - local)
+    require(not remote, f"--measure: CPUs {cpu_list(remote)} are not on NUMA node {node} of PF {bdf}")
+    def vanished(path, error):
+        try:
+            path.stat()
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+        except OSError as check_error:
+            require(False, f"--measure: cannot check {path} after {error}: {check_error}")
+        return False
+
+    try:
+        processes = sorted(Path(proc).iterdir(), key=lambda p: p.name)
+    except OSError as error:
+        require(False, f"--measure: cannot scan processes in {proc}: {error}")
+    for process in processes:
+        if not process.name.isdecimal() or int(process.name) == os.getpid():
+            continue
+        try:
+            tasks = list((process / "task").iterdir())
+        except (FileNotFoundError, ProcessLookupError) as error:
+            if vanished(process, error):
+                continue
+            require(False, f"--measure: cannot scan tasks of process {process.name}: {error}")
+        except OSError as error:
+            require(False, f"--measure: cannot scan tasks of process {process.name}: {error}")
+        for task in tasks:
+            try:
+                comm = (task / "comm").read_text().rstrip("\n")
+                text = status_field((task / "status").read_text(), "Cpus_allowed_list")
+                valid = re.fullmatch(r"[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*", text)
+                require(valid and all(int(part.split('-')[0]) <= int(part.split('-')[-1])
+                                      for part in text.split(',')),
+                        f"--measure: invalid Cpus_allowed_list {text!r} for thread {task.name} of process {process.name}")
+                allowed = parse_cpu_list(text)
+            except (FileNotFoundError, ProcessLookupError) as error:
+                if vanished(task, error):
+                    continue
+                require(False, f"--measure: cannot read thread {task.name} of process {process.name}: {error}")
+            except (OSError, UnicodeError, KeyError) as error:
+                require(False, f"--measure: cannot read thread {task.name} of process {process.name}: {error}")
+            if not VCPU_THREAD.match(comm):
+                continue
+            overlap = sorted(allowed & set(listed))
+            require(online <= allowed or not overlap,
+                    f"--measure: thread {task.name} '{comm}' of process {process.name} is pinned to CPUs "
+                    f"{cpu_list(sorted(allowed))}, among them the listed {cpu_list(overlap)}")
+    free = int(read(node_dir / f"hugepages/{HUGEPAGES_1G}/free_hugepages"))
+    reserved = int(read(sysfs / HUGEPAGES / HUGEPAGES_1G / "resv_hugepages"))
+    require(free - reserved >= pages, f"--measure: NUMA node {node} has {free - reserved} free unreserved 1 GiB "
+            f"hugepages ({free} free, {reserved} reserved), the guest needs {pages}")
+    return dict(node=node, cpus=listed, online=cpu_list(sorted(online)), node_cpus=cpu_list(sorted(local)),
+                node_free_1g=free, reserved_1g=reserved, pages=pages)
 
 
 def same_pf(profile, current):

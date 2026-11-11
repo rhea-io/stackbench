@@ -45,6 +45,8 @@ QUERY_SECONDS = 15          # the client VF's counters
 REFUSAL_SECONDS = 120       # a refused searchd exits by itself
 STOP_SECONDS = 60           # searchd's exit after SIGTERM (then SIGKILL)
 KILL_SECONDS = 10
+MEASURE_WARMUP, MEASURE_WINDOW = 10, 30
+MEASURE_SECONDS = 2 * 5 * (MEASURE_WARMUP + MEASURE_WINDOW + 2 * 20) + 2 * (REQUEST_SECONDS + 5)
 
 # Symbols of socket-mux and the stack executor in every socket-mux variant, of
 # which stock carries none, and per backend one prefix of its native API,
@@ -136,9 +138,15 @@ class ManticorePlugin(HostPlugin):
     def flamegraph(self, case):
         return False
 
+    def measures(self, case):
+        return case.kind == "serve"
+
+    def case_roots(self, case):
+        return self.guest_roots + (("load",) if case.measure else ())
+
     def budget(self, case):
         return Budget(ready=READY_SECONDS, client=client_seconds(), stop=STOP_SECONDS + KILL_SECONDS,
-                      refuse=REFUSAL_SECONDS, prepare=10, verdict=60)
+                      refuse=REFUSAL_SECONDS, prepare=10, verdict=60, measure=MEASURE_SECONDS)
 
     def check_build(self, case, built, commands):
         # both owner counts of a variant run the same build
@@ -147,12 +155,15 @@ class ManticorePlugin(HostPlugin):
         self.identities[case.name] = self.verified[built["variant"]]
 
     def guest_config(self, case, built):
-        return dict(stock=case.variant.name == STOCK, ports=dict(http=HTTP_PORT, mysql=MYSQL_PORT),
+        config = dict(stock=case.variant.name == STOCK, ports=dict(http=HTTP_PORT, mysql=MYSQL_PORT),
                     connections=CONNECTIONS, churn=CHURN, churn_concurrency=CHURN_CONCURRENCY, min_bytes=MIN_BYTES,
                     stats_rewrites=STATS_REWRITES,
                     seconds=dict(probe=PROBE_SECONDS, request=REQUEST_SECONDS, client=CLIENT_SECONDS,
                                  mysql=MYSQL_SECONDS, stats=STATS_WAIT_SECONDS, stop=STOP_SECONDS, kill=KILL_SECONDS),
                     build=self.identities.get(case.name))
+        if case.measure:
+            config["measure"] = dict(warmup=MEASURE_WARMUP, window=MEASURE_WINDOW)
+        return config
 
 
 PLUGIN = ManticorePlugin()

@@ -54,10 +54,11 @@ class Connection:
         self.reader.close()
         self.sock.close()
 
-    def request(self, sql, close=False):
-        """POST /sql?mode=raw; returns (status, body bytes, headers)."""
-        body = urllib.parse.urlencode({"query": sql}).encode()
-        head = (f"POST /sql?mode=raw HTTP/1.1\r\nHost: {self.host}:{self.port}\r\n"
+    def request(self, sql, close=False, method="POST"):
+        """Execute a SQL request; returns (status, body bytes, headers)."""
+        body = urllib.parse.urlencode({"query": sql}).encode() if method == "POST" else b""
+        path = "/sql?mode=raw" if method == "POST" else "/sql?mode=raw&query=" + urllib.parse.quote(sql, safe="")
+        head = (f"{method} {path} HTTP/1.1\r\nHost: {self.host}:{self.port}\r\n"
                 "Content-Type: application/x-www-form-urlencoded\r\n"
                 f"Content-Length: {len(body)}\r\n" + ("Connection: close\r\n" if close else "") + "\r\n").encode()
         self.sock.sendall(head + body)
@@ -294,14 +295,34 @@ def probe(args):
     return 0 if status == 200 else 3
 
 
+def get(args):
+    try:
+        conn = Connection(args.host, args.port, args.timeout)
+        try:
+            status, data, _ = conn.request(args.sql, close=True, method="GET")
+        finally:
+            conn.close()
+        if status != 200:
+            print(f"GET: HTTP {status}")
+            return 1
+        Path(args.out).write_text(text(data))
+        return 0
+    except (OSError, HttpError) as error:
+        print(f"GET: {error}")
+        return 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", "probe"):
+    for name in ("run", "probe", "get"):
         sub = commands.add_parser(name)
         sub.add_argument("--host", required=True)
         sub.add_argument("--port", required=True, type=int)
         sub.add_argument("--timeout", type=float, default=REQUEST_SECONDS)
+        if name == "get":
+            sub.add_argument("--sql", required=True)
+            sub.add_argument("--out", required=True)
         if name == "run":
             sub.add_argument("--workload", required=True)
             sub.add_argument("--out", required=True)
@@ -309,7 +330,7 @@ def main(argv=None):
             sub.add_argument("--churn", type=int, default=CHURN)
             sub.add_argument("--churn-concurrency", type=int, default=CHURN_CONCURRENCY)
     args = parser.parse_args(argv)
-    return run(args) if args.command == "run" else probe(args)
+    return {"run": run, "probe": probe, "get": get}[args.command](args)
 
 
 if __name__ == "__main__":

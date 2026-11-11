@@ -21,6 +21,7 @@ configuration, readiness probe, client phase and verdict.
 Standard library only and no package imports: the agent derivation installs
 this file in the guest as the top-level module `plugin`.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import os
 from signal import SIGTERM
@@ -79,17 +80,19 @@ class Variant:
 @dataclass(frozen=True)
 class Budget:
     """Guest seconds of one case's plugin steps; the framework adds its own
-    (lease, boot, platform, daemon, cleanup, fetch) and derives every timeout."""
+    (lease, boot, platform, daemon, cleanup, fetch) and derives every timeout.
+    `measure` bounds GuestPlugin.measure(), counted only in cases that measure."""
     ready: int
     client: int
     stop: int
     refuse: int
     prepare: int = 0
     verdict: int = 30
+    measure: int = 0
 
-    def seconds(self, kind):
+    def seconds(self, kind, measure=False):
         steps = (self.prepare, self.refuse, self.verdict) if kind == "refuse" else \
-            (self.prepare, self.ready, self.client, self.stop, self.verdict)
+            (self.prepare, self.ready, self.client, self.stop, self.verdict) + ((self.measure,) if measure else ())
         return sum(steps)
 
 
@@ -102,6 +105,7 @@ class Case:
     kind: str
     native_owners: int
     flamegraphs: bool = False
+    measure: bool = False
 
     @property
     def stack(self):
@@ -137,6 +141,12 @@ class HostPlugin:
         its Context.profile() runs. None by default."""
         return False
 
+    def measures(self, case):
+        """Whether this serving case measures when the matrix runs with --measure:
+        its GuestPlugin.measure() then runs in a guest pinned to the run's host
+        CPUs. False by default."""
+        return False
+
     def check_build(self, case, built, commands):
         """Host-side build-identity checks before any VM boots; raise to refuse.
         built = {"variant": path, "passthru": {name: path}, "roots": {attribute: path}}."""
@@ -165,7 +175,8 @@ class Server:
 class GuestPlugin:
     """Guest side of a plugin. Each hook gets the case's Context. A serving case:
     prepare, server, ready (polled until true), client (counters and kernel
-    sockets sampled around it), stop, verdict. A refusal case: prepare, server
+    sockets sampled around it), measure (only in a case that measures), stop,
+    verdict. A refusal case: prepare, server
     started with the requested owners, ready polled until the server exits
     (served = any true), refusal. In both, before_daemon runs before the
     stack's daemon starts and prepare after it. cleanup always runs."""
@@ -189,6 +200,13 @@ class GuestPlugin:
     def client(self, ctx):
         """The client phase (ctx.client_argv); returns what verdict() judges."""
         raise NotImplementedError
+
+    def measure(self, ctx):
+        """The measurement of a case that measures (ctx.case["measure"]), after the
+        client phase and its checks, before stop: each measured interval inside
+        ctx.measure_window(name), the results through ctx.measure_results().
+        Returns problems; no measurement by default."""
+        return []
 
     def stop(self, ctx):
         """Lifecycle after the client phase; by default SIGTERM and a clean exit."""
@@ -232,6 +250,8 @@ class Context:
     Commands go through start/run (owned, bounded, logged under cases/<name>/guest/logs);
     whatever is still running when the case ends is killed with its session.
     With case["flamegraphs"], profile() records a flamegraph of the server.
+    With case["measure"], measure_window() and measure_results() record the
+    measurement for cases/<name>/measure.json.
     """
 
     def __init__(self, runner, **values):
@@ -282,6 +302,8 @@ class Context:
 
     def case_fields(self, **fields):
         """JSON-able fields for cases/<name>/case.json beside the framework's (RESERVED_FIELDS)."""
+        if self.case.get("measure") and "measurement_complete" in fields:
+            raise ValueError("case.json fields ['measurement_complete'] belong to the framework")
         self._runner.case_fields(fields)
 
     def profile(self, name, directory, title, seconds, program, event="cpu-clock", frequency=499,
@@ -293,6 +315,21 @@ class Context:
         the plugin analyses the folded stacks (profiling.parse_folded, profiling.count)."""
         return self._runner.profile(name, directory, title, seconds, program, event=event, frequency=frequency,
                                     call_graph=call_graph, mmap=mmap)
+
+    @contextmanager
+    def measure_window(self, name):
+        """A measure window (only with case["measure"]): its CLOCK_REALTIME start and end
+        are recorded under `name`; the host reports its intrusion for each window."""
+        with self._runner.measure_window(name):
+            yield
+
+    def record_measure_window(self, name, start, end):
+        """Record externally measured CLOCK_REALTIME boundaries in seconds."""
+        self._runner.record_measure_window(name, start, end)
+
+    def measure_results(self, **fields):
+        """JSON-able results of the measurement for cases/<name>/measure.json."""
+        self._runner.measure_results(fields)
 
     def wait(self, proc, seconds):
         return self._runner.wait(proc, seconds)
