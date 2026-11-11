@@ -9,7 +9,8 @@ native settings it applies for the plugin's workload requirements.
 A stack whose server keeps a status file (Native.status: ntcp's shim,
 stacks/ntcp/src/status.rs) tells through it whether every owner serves the
 plugin's ports (unserved(), part of the server's readiness) and, once the
-server stopped, what each owner counted (status_problems()).
+server stopped, what each owner counted: problems (status_problems()),
+deviations (status_deviations()) and whether its backend segmented TCP (tso()).
 """
 from dataclasses import dataclass, field
 import json
@@ -61,7 +62,7 @@ REQUIRED_SETTINGS = {
 PROBE_RUNTIMES = ("caladan",)
 # ntcp's status file, in the native configuration's directory, and its schema.
 NTCP_STATUS = "ntcp-status.json"
-NTCP_STATUS_SCHEMA = "ntcp-mux-status-v1"
+NTCP_STATUS_SCHEMA = "ntcp-mux-status-v2"
 # Each ntcp owner's connection limit (the address admits owners times this).
 NTCP_MAX_CONNECTIONS = 1024
 
@@ -315,6 +316,36 @@ def status_problems(status):
             if count:
                 problems.append(f"{owner}: {count} calls refused with {name.upper()}")
     return problems
+
+
+# ntcp counters that, above zero, are a deviation of the case from the stack's
+# ideal behaviour but do not invalidate it: time_wait_overflows counts released
+# connections closed without TIME-WAIT because ntcp already kept its
+# max_time_wait records (Linux's TCPTimeWaitOverflow, which Linux counts and
+# lives with as well).
+DEVIATION_COUNTERS = ("time_wait_overflows",)
+
+
+def status_deviations(status):
+    """The deviations of a stopped server's <status>, recorded with the case but
+    no problem: one dict(stack="ntcp", owner=, counter=, value=) per owner and
+    DEVIATION_COUNTERS counter above zero. Owners without counters have none
+    (status_problems() fails them)."""
+    return [dict(stack="ntcp", owner=member["owner"], counter=name, value=member["counters"][name])
+            for member in owners_of(status) if member["counters"] is not None
+            for name in DEVIATION_COUNTERS if member["counters"][name]]
+
+
+def tso(status):
+    """Whether each owner of <status> handed its backend TCP aggregates to segment
+    (TSO): dict(active=, owners={owner: bool or None}), an owner's None if it
+    never started (no budget yet); active is True only if every owner's was,
+    None if any never started. The aggregates sent and refused are in its
+    counters (segmented, segmentation_refused)."""
+    owners = {str(m["owner"]): None if m["max_buffer_bytes"] is None else m["tcp_segmentation"] is not None
+              for m in owners_of(status)}
+    active = None if None in owners.values() else all(owners.values())
+    return dict(active=active, owners=owners)
 
 
 def probe_runtime(stack, owners, out, paths):

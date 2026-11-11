@@ -168,10 +168,10 @@ NTCP_SERVER = """
 import json, os, signal, sys, time
 config = json.load(open(os.environ["NTCP_MUX_CONFIG"]))
 owners, port, late = config["owners"], int(os.environ["FAKE_PORT"]), float(os.environ["FAKE_LATE"])
-members = [dict(owner=i, address=config["address"], state="waiting", listening=[], counters=None, refusals=None)
-           for i in range(owners)]
+members = [dict(owner=i, address=config["address"], state="waiting", max_buffer_bytes=None, tcp_segmentation=None,
+                listening=[], counters=None, refusals=None) for i in range(owners)]
 def write():
-    status = dict(schema="ntcp-mux-status-v1", address=config["address"], owners=owners, threads=owners,
+    status = dict(schema="ntcp-mux-status-v2", address=config["address"], owners=owners, threads=owners,
                   steering=dict(mode="rss"), members=members)
     with open(config["status"] + ".tmp", "w") as f:
         json.dump(status, f)
@@ -184,9 +184,10 @@ def stop(*_):
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
 write()
+for m in members:
+    m.update(state="running", max_buffer_bytes=1 << 20)
 for m in members[:-1]:
-    m.update(state="running", listening=[port])
-members[-1]["state"] = "running"
+    m["listening"] = [port]
 write()
 print("ready", flush=True)
 if late >= 0:
@@ -197,7 +198,7 @@ time.sleep(600)
 """
 COUNTERS = dict(received=10, transmitted=10, discarded=0, backend_backpressure=0, handed_off=1,
                 handoffs_received=1, handoffs_dropped=0, listen_overflows=0, listen_drops=0,
-                time_wait_connections=4)
+                time_wait_connections=4, time_wait_overflows=0, segmented=0, segmentation_refused=0)
 
 
 class NtcpStatusTest(CaseTestBase):
@@ -231,6 +232,14 @@ class NtcpStatusTest(CaseTestBase):
         self.assertTrue(status["written"])
         self.assertEqual([m["counters"] for m in status["status"]["members"]], [COUNTERS] * 4)
         self.assertEqual(record["known_limitations"], list(stacks.KNOWN_LIMITATIONS["ntcp"]))
+        self.assertEqual(record["tso"], dict(active=False, owners={str(o): False for o in range(4)}))
+        self.assertEqual(record["deviations"], [])
+
+    def test_time_wait_overflows_are_recorded_deviations_that_pass(self):
+        record = self.run_ntcp(self.Probing(), late=0, time_wait_overflows=7, segmented=40)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(record["deviations"], [dict(stack="ntcp", owner=o, counter="time_wait_overflows", value=7)
+                                                for o in range(4)])
 
     def test_dropped_handoffs_and_listen_drops_fail_the_case(self):
         record = self.run_ntcp(self.Probing(), late=0, handoffs_dropped=2, listen_drops=1)
@@ -252,11 +261,16 @@ class NtcpStatusTest(CaseTestBase):
         self.assertEqual(set(fake.unserved_at_probe), {None})
         self.assertFalse(record["server_status"]["written"])
         self.assertIsNone(record["server_status"]["status"])
+        # nothing tells whether it segmented, or what it counted
+        self.assertIsNone(record["tso"])
+        self.assertIsNone(record["deviations"])
 
     def test_other_stacks_record_no_status_and_no_limitations(self):
         record = self.run_case(case_spec("linux", 1), FakePlugin())
         self.assertNotIn("server_status", record)
         self.assertNotIn("known_limitations", record)
+        self.assertNotIn("tso", record)
+        self.assertNotIn("deviations", record)
 
 
 ETHTOOL_K = """Features for enp0s3:

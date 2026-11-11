@@ -244,17 +244,19 @@ class ConfigureTest(unittest.TestCase):
 
 
 def ntcp_status(*members, address="198.18.0.1"):
-    """An ntcp-mux-status-v1 object (stacks/ntcp/src/status.rs) with <members>."""
+    """An ntcp-mux-status-v2 object (stacks/ntcp/src/status.rs) with <members>."""
     return {"schema": native.NTCP_STATUS_SCHEMA, "address": address, "owners": len(members),
             "threads": len(members), "steering": {"mode": "rss"},
-            "members": [dict(dict(owner=i, address=address, state="running", listening=[], counters=None,
-                                  refusals=None), **m) for i, m in enumerate(members)]}
+            "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=1 << 20,
+                                  tcp_segmentation=None, listening=[], counters=None, refusals=None), **m)
+                        for i, m in enumerate(members)]}
 
 
 def finished(**counters):
     return dict(state="finished", refusals=dict(emfile=0, enomem=0),
                 counters=dict(dict(handed_off=3, handoffs_received=2, handoffs_dropped=0, listen_overflows=0,
-                                   listen_drops=0, time_wait_connections=7, discarded=1), **counters))
+                                   listen_drops=0, time_wait_connections=7, time_wait_overflows=0, segmented=0,
+                                   segmentation_refused=0, discarded=1), **counters))
 
 
 class StatusFileTest(unittest.TestCase):
@@ -270,7 +272,8 @@ class StatusFileTest(unittest.TestCase):
         self.assertIsNone(native.server_status(self.native))
         self.path.write_text(json.dumps(ntcp_status({})))
         self.assertEqual(native.server_status(self.native)["owners"], 1)
-        for text, why in (("{", "not JSON"), (json.dumps({"schema": "other"}), "not an ntcp-mux-status-v1")):
+        for text, why in (("{", "not JSON"), (json.dumps({"schema": "other"}), "not an ntcp-mux-status-v2"),
+                          (json.dumps({"schema": "ntcp-mux-status-v1"}), "not an ntcp-mux-status-v2")):
             self.path.write_text(text)
             with self.assertRaisesRegex(stacks.StackError, why):
                 native.server_status(self.native)
@@ -296,6 +299,33 @@ class StatusFileTest(unittest.TestCase):
             "ntcp owner 0: handoffs_dropped = 2", "ntcp owner 1: listen_drops = 5",
             "ntcp owner 2: 1 calls refused with EMFILE", "ntcp owner 2: 3 calls refused with ENOMEM",
             "ntcp owner 3 did not finish (running): no counters"])
+
+    def test_time_wait_overflows_are_a_deviation_not_a_problem(self):
+        status = ntcp_status(finished(time_wait_overflows=12), finished(), finished(time_wait_overflows=1),
+                             dict(state="running"))
+        self.assertEqual(native.status_problems(status), ["ntcp owner 3 did not finish (running): no counters"])
+        self.assertEqual(native.status_deviations(status), [
+            dict(stack="ntcp", owner=0, counter="time_wait_overflows", value=12),
+            dict(stack="ntcp", owner=2, counter="time_wait_overflows", value=1)])
+        self.assertEqual(native.status_deviations(ntcp_status(finished(), finished())), [])
+        # segmentation counters are only recorded
+        busy = ntcp_status(finished(segmented=500, segmentation_refused=3))
+        self.assertEqual((native.status_problems(busy), native.status_deviations(busy)), ([], []))
+
+    def test_tso_per_owner(self):
+        segmenting = dict(max_aggregate_len=65535, max_segments=64)
+        self.assertEqual(native.tso(ntcp_status({}, {})), dict(active=False, owners={"0": False, "1": False}))
+        self.assertEqual(native.tso(ntcp_status(dict(tcp_segmentation=segmenting))),
+                         dict(active=True, owners={"0": True}))
+        mixed = ntcp_status(dict(tcp_segmentation=segmenting), {})
+        self.assertEqual(native.tso(mixed), dict(active=False, owners={"0": True, "1": False}))
+        # an owner that never started has no backend yet: unknown
+        waiting = ntcp_status({}, dict(state="waiting", max_buffer_bytes=None))
+        self.assertEqual(native.tso(waiting), dict(active=None, owners={"0": False, "1": None}))
+        # loopback-pair's peer is no owner of the server's
+        peer = ntcp_status({}, dict(tcp_segmentation=segmenting))
+        peer["members"][1]["address"] = "198.18.0.2"
+        self.assertEqual(native.tso(peer), dict(active=False, owners={"0": False}))
 
 
 class DaemonReadinessTest(unittest.TestCase):

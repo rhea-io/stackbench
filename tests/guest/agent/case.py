@@ -460,14 +460,18 @@ class CaseRunner:
         return not self.unserved and self.plugin.ready(self.ctx)
 
     def server_status(self):
-        """Record the stopped server's status file, if its stack keeps one, and its problems."""
+        """Record the stopped server's status file, if its stack keeps one, its
+        deviations and whether it segmented TCP (None: unknown), and return its problems."""
         path = self.ctx.native.get("status")
         if not path:
             return []
         status = stack_native.server_status(self.ctx.native)
         # None: the server never wrote it, as one that does not run the stack's library.
-        self.record["server_status"] = dict(path=path, written=status is not None, status=status)
-        return [] if status is None else stack_native.status_problems(status)
+        written = status is not None
+        self.record["server_status"] = dict(path=path, written=written, status=status)
+        self.record["tso"] = stack_native.tso(status) if written else None
+        self.record["deviations"] = stack_native.status_deviations(status) if written else None
+        return stack_native.status_problems(status) if written else []
 
     def serve(self):
         proc = self.start_server()
