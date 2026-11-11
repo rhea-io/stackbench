@@ -60,6 +60,7 @@ INET_TABLES = ("tcp", "tcp6", "udp", "udp6", "raw", "raw6")
 DEVICE_SECONDS = 30
 REACHABLE_SECONDS = 30
 POLL = 0.2
+SNAPSHOT_POLL = 0.02
 TAIL = 4000
 
 
@@ -301,6 +302,8 @@ class CaseRunner:
         if stacks.KNOWN_LIMITATIONS[self.stack]:
             self.record["known_limitations"] = list(stacks.KNOWN_LIMITATIONS[self.stack])
         self.unserved = []
+        # The token of the counter snapshot asked for before the server was stopped.
+        self.snapshot_token = None
 
     # -- steps ---------------------------------------------------------------
 
@@ -469,9 +472,34 @@ class CaseRunner:
         # None: the server never wrote it, as one that does not run the stack's library.
         written = status is not None
         self.record["server_status"] = dict(path=path, written=written, status=status)
+        self.record["shim_build"] = status["build"] if written else None
         self.record["tso"] = stack_native.tso(status) if written else None
-        self.record["deviations"] = stack_native.status_deviations(status) if written else None
-        return stack_native.status_problems(status) if written else []
+        token = self.snapshot_token
+        self.record["deviations"] = stack_native.status_deviations(status, token) if written else None
+        return stack_native.status_problems(status, token) if written else []
+
+    def counter_snapshot(self):
+        """Before the server of a stack that keeps a status file is stopped, while
+        all its owners run: ask them for a snapshot of their counters, which the
+        case is judged on (server_status()), and wait until every owner answered
+        or NTCP_SNAPSHOT_SECONDS passed."""
+        status = stack_native.server_status(self.ctx.native)
+        if status is None:
+            # A server without the stack's library writes no status (ntcp-lab's dpdk_echo).
+            self.record["counter_snapshot"] = None
+            return
+        token = f"{self.case['name']}-before-stop"
+        stack_native.request_snapshot(self.ctx.native, token)
+        self.snapshot_token = token
+        started = time.monotonic()
+        end = started + stack_native.NTCP_SNAPSHOT_SECONDS
+        while True:
+            waiting = stack_native.unanswered(stack_native.server_status(self.ctx.native), token)
+            if not waiting or time.monotonic() >= end:
+                break
+            self.sleep(SNAPSHOT_POLL)
+        self.record["counter_snapshot"] = dict(token=token, unanswered=waiting,
+                                               seconds=round(time.monotonic() - started, 3))
 
     def serve(self):
         proc = self.start_server()
@@ -504,6 +532,8 @@ class CaseRunner:
                 problems += self.step("measure", self.plugin.measure, self.ctx) or []
             finally:
                 save(self.out / "measure.json", dict(windows=self.windows, results=self.results))
+        if self.ctx.native.get("status"):
+            self.step("snapshot", self.counter_snapshot)
         problems += self.step("stop", self.plugin.stop, self.ctx) or []
         problems += self.server_status()
         problems += self.step("verdict", self.plugin.verdict, self.ctx, result) or []
@@ -522,6 +552,10 @@ class CaseRunner:
         record = dict(refused=exited and proc.returncode != 0 and not served, served=served,
                       exit_status=proc.returncode if exited else None, diagnostic=self.server_output(), probes=probes)
         self.record.update(record)
+        if self.ctx.native.get("status"):
+            # A refusing shim may write no status, or one of owners that never started.
+            status = stack_native.server_status(self.ctx.native)
+            self.record["shim_build"] = status["build"] if status is not None else None
         problems = [] if record["refused"] else [
             f"the server did not refuse {self.case['owners']} owners: "
             + ("it served" if served else f"exit status {record['exit_status']}" if exited

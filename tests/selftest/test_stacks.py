@@ -248,15 +248,23 @@ def ntcp_status(*members, address="198.18.0.1"):
     return {"schema": native.NTCP_STATUS_SCHEMA, "address": address, "owners": len(members),
             "threads": len(members), "steering": {"mode": "rss"},
             "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=1 << 20,
-                                  tcp_segmentation=None, listening=[], counters=None, refusals=None), **m)
+                                  tcp_segmentation=None, listening=[], counters=None, refusals=None,
+                                  snapshot=None), **m)
                         for i, m in enumerate(members)]}
 
 
-def finished(**counters):
-    return dict(state="finished", refusals=dict(emfile=0, enomem=0),
-                counters=dict(dict(handed_off=3, handoffs_received=2, handoffs_dropped=0, listen_overflows=0,
-                                   listen_drops=0, time_wait_connections=7, time_wait_overflows=0, segmented=0,
-                                   segmentation_refused=0, discarded=1), **counters))
+TOKEN = "case-before-stop"
+
+
+def finished(refusals=None, final=None, token=TOKEN, **counters):
+    """A finished owner whose snapshot answering <token> holds <counters> and
+    <refusals> over quiet defaults; its counters at stop are those, or <final>."""
+    counters = dict(dict(handed_off=3, handoffs_received=2, handoffs_dropped=0, listen_overflows=0, listen_drops=0,
+                         time_wait_connections=7, time_wait_overflows=0, segmented=0, segmentation_refused=0,
+                         discarded=1), **counters)
+    refusals = dict(dict(emfile=0, enomem=0), **(refusals or {}))
+    return dict(state="finished", refusals=refusals, counters=dict(counters, **(final or {})),
+                snapshot=dict(token=token, counters=counters, refusals=refusals))
 
 
 class StatusFileTest(unittest.TestCase):
@@ -290,27 +298,55 @@ class StatusFileTest(unittest.TestCase):
         self.assertEqual(native.unserved(peer, [80]), [])
 
     def test_counters_that_invalidate_a_case(self):
-        self.assertEqual(native.status_problems(ntcp_status(finished(), finished())), [])
+        self.assertEqual(native.status_problems(ntcp_status(finished(), finished()), TOKEN), [])
         # time_wait_connections and the other counters are only recorded
-        self.assertEqual(native.status_problems(ntcp_status(finished(time_wait_connections=900, discarded=50))), [])
+        quiet = ntcp_status(finished(time_wait_connections=900, discarded=50))
+        self.assertEqual(native.status_problems(quiet, TOKEN), [])
         bad = ntcp_status(finished(handoffs_dropped=2), finished(listen_drops=5, listen_overflows=5),
-                          dict(finished(), refusals=dict(emfile=1, enomem=3)), dict(state="running"))
-        self.assertEqual(native.status_problems(bad), [
+                          finished(refusals=dict(emfile=1, enomem=3)), dict(state="running"))
+        self.assertEqual(native.status_problems(bad, TOKEN), [
             "ntcp owner 0: handoffs_dropped = 2", "ntcp owner 1: listen_drops = 5",
             "ntcp owner 2: 1 calls refused with EMFILE", "ntcp owner 2: 3 calls refused with ENOMEM",
-            "ntcp owner 3 did not finish (running): no counters"])
+            "ntcp owner 3 did not finish (running): no counters",
+            "ntcp owner 3 did not answer the counter snapshot"])
+
+    def test_the_snapshot_is_judged_not_the_counters_at_stop(self):
+        # handoffs dropped and refusals during the shutdown, after the snapshot, are only recorded
+        shutdown = ntcp_status(finished(final=dict(handoffs_dropped=4)), dict(finished(), refusals=dict(emfile=2)))
+        self.assertEqual(native.status_problems(shutdown, TOKEN), [])
+        # an owner that never answered, or answered another request
+        silent = ntcp_status(finished(), dict(finished(), snapshot=None), finished(token="older"))
+        self.assertEqual(native.status_problems(silent, TOKEN), [
+            "ntcp owner 1 did not answer the counter snapshot", "ntcp owner 2 did not answer the counter snapshot"])
+        # none asked for
+        self.assertEqual(native.status_problems(ntcp_status(finished()), None),
+                         ["ntcp owner 0 did not answer the counter snapshot"])
+
+    def test_asking_for_a_snapshot(self):
+        self.path.write_text(json.dumps(ntcp_status({}, {})))
+        native.request_snapshot(self.native, TOKEN)
+        self.assertEqual(Path(str(self.path) + ".snapshot").read_text(), TOKEN + "\n")
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), [native.NTCP_STATUS, native.NTCP_STATUS + ".snapshot"])
+        status = ntcp_status(finished(), dict(state="running"), finished(token="older"))
+        self.assertEqual(native.unanswered(status, TOKEN), [1, 2])
+        self.assertEqual(native.unanswered(ntcp_status(finished(), finished()), TOKEN), [])
 
     def test_time_wait_overflows_are_a_deviation_not_a_problem(self):
         status = ntcp_status(finished(time_wait_overflows=12), finished(), finished(time_wait_overflows=1),
                              dict(state="running"))
-        self.assertEqual(native.status_problems(status), ["ntcp owner 3 did not finish (running): no counters"])
-        self.assertEqual(native.status_deviations(status), [
+        self.assertEqual(native.status_problems(status, TOKEN), [
+            "ntcp owner 3 did not finish (running): no counters", "ntcp owner 3 did not answer the counter snapshot"])
+        self.assertEqual(native.status_deviations(status, TOKEN), [
             dict(stack="ntcp", owner=0, counter="time_wait_overflows", value=12),
             dict(stack="ntcp", owner=2, counter="time_wait_overflows", value=1)])
-        self.assertEqual(native.status_deviations(ntcp_status(finished(), finished())), [])
+        self.assertEqual(native.status_deviations(ntcp_status(finished(), finished()), TOKEN), [])
+        # overflows of the shutdown alone, or of another snapshot, are none
+        late = ntcp_status(finished(final=dict(time_wait_overflows=3)), finished(token="older", time_wait_overflows=2))
+        self.assertEqual(native.status_deviations(late, TOKEN), [])
+        self.assertEqual(native.status_deviations(ntcp_status(finished(time_wait_overflows=2)), None), [])
         # segmentation counters are only recorded
         busy = ntcp_status(finished(segmented=500, segmentation_refused=3))
-        self.assertEqual((native.status_problems(busy), native.status_deviations(busy)), ([], []))
+        self.assertEqual((native.status_problems(busy, TOKEN), native.status_deviations(busy, TOKEN)), ([], []))
 
     def test_tso_per_owner(self):
         segmenting = dict(max_aggregate_len=65535, max_segments=64)

@@ -8,9 +8,11 @@ native settings it applies for the plugin's workload requirements.
 
 A stack whose server keeps a status file (Native.status: ntcp's shim,
 stacks/ntcp/src/status.rs) tells through it whether every owner serves the
-plugin's ports (unserved(), part of the server's readiness) and, once the
-server stopped, what each owner counted: problems (status_problems()),
-deviations (status_deviations()) and whether its backend segmented TCP (tso()).
+plugin's ports (unserved(), part of the server's readiness), what each owner
+counted while all of them ran (a snapshot asked for before the server is
+stopped: request_snapshot(), unanswered()), judged once it stopped: problems
+(status_problems()) and deviations (status_deviations()), and whether its
+backend segmented TCP (tso()).
 """
 from dataclasses import dataclass, field
 import json
@@ -63,6 +65,9 @@ PROBE_RUNTIMES = ("caladan",)
 # ntcp's status file, in the native configuration's directory, and its schema.
 NTCP_STATUS = "ntcp-status.json"
 NTCP_STATUS_SCHEMA = "ntcp-mux-status-v2"
+# The seconds the owners have to answer a counter snapshot request; they look
+# for it every 10 ms of their drives (stacks/ntcp/src/status.rs).
+NTCP_SNAPSHOT_SECONDS = 5
 # Each ntcp owner's connection limit (the address admits owners times this).
 NTCP_MAX_CONNECTIONS = 1024
 
@@ -297,18 +302,41 @@ def unserved(status, ports):
     return reasons
 
 
-def status_problems(status):
-    """Problems of a stopped server's <status>: an owner that did not finish
-    (no counters), handoffs dropped, SYNs a listener dropped for lack of room
-    (listen_drops, which include listen_overflows) and calls the shim refused
-    for room (EMFILE, ENOMEM): any of them invalidates the case."""
+def request_snapshot(native, token):
+    """Ask every owner of the server of <native> (Native.to_json()) for a snapshot
+    of its counters, answered with <token> in its status member: the token is
+    written to "<status>.snapshot", renamed over it whole."""
+    path = Path(native["status"] + ".snapshot")
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(token + "\n")
+    temporary.replace(path)
+
+
+def unanswered(status, token):
+    """The owners of <status> whose snapshot does not answer <token> yet."""
+    return [m["owner"] for m in owners_of(status) if (m["snapshot"] or {}).get("token") != token]
+
+
+def status_problems(status, token):
+    """Problems of a stopped server's <status>, whose owners were asked for a
+    counter snapshot with <token> (None: never asked) before it was stopped: an
+    owner that did not finish, or did not answer, and, in its snapshot, handoffs
+    dropped, SYNs a listener dropped for lack of room (listen_drops, which
+    include listen_overflows) and calls the shim refused for room (EMFILE,
+    ENOMEM): any of them invalidates the case. The snapshot is taken while
+    every owner runs: the counters at stop (status["members"][i]["counters"])
+    also count the server's shutdown, when an owner may drop or never take in
+    the packets handed to an owner that already stopped, and are only recorded."""
     problems = []
     for member in owners_of(status):
         owner = f"ntcp owner {member['owner']}"
-        counters, refusals = member["counters"], member["refusals"]
-        if member["state"] != "finished" or counters is None or refusals is None:
+        if member["state"] != "finished" or member["counters"] is None or member["refusals"] is None:
             problems.append(f"{owner} did not finish ({member['state']}): no counters")
+        snapshot = member["snapshot"]
+        if token is None or snapshot is None or snapshot["token"] != token:
+            problems.append(f"{owner} did not answer the counter snapshot")
             continue
+        counters, refusals = snapshot["counters"], snapshot["refusals"]
         for name in ("handoffs_dropped", "listen_drops"):
             if counters[name]:
                 problems.append(f"{owner}: {name} = {counters[name]}")
@@ -326,14 +354,15 @@ def status_problems(status):
 DEVIATION_COUNTERS = ("time_wait_overflows",)
 
 
-def status_deviations(status):
+def status_deviations(status, token):
     """The deviations of a stopped server's <status>, recorded with the case but
     no problem: one dict(stack="ntcp", owner=, counter=, value=) per owner and
-    DEVIATION_COUNTERS counter above zero. Owners without counters have none
-    (status_problems() fails them)."""
-    return [dict(stack="ntcp", owner=member["owner"], counter=name, value=member["counters"][name])
-            for member in owners_of(status) if member["counters"] is not None
-            for name in DEVIATION_COUNTERS if member["counters"][name]]
+    DEVIATION_COUNTERS counter above zero in its snapshot answering <token>.
+    Owners without one have none (status_problems() fails them)."""
+    return [dict(stack="ntcp", owner=member["owner"], counter=name, value=snapshot["counters"][name])
+            for member in owners_of(status)
+            for snapshot in [member["snapshot"]] if token is not None and snapshot and snapshot["token"] == token
+            for name in DEVIATION_COUNTERS if snapshot["counters"][name]]
 
 
 def tso(status):
