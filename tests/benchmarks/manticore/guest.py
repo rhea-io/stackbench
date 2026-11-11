@@ -300,6 +300,16 @@ class Manticore(GuestPlugin):
                         return [process_problem]
                     try:
                         result = json.loads(output.read_text())
+                        if phase == "window":
+                            experiment = result["experiment"]
+                            start = experiment["actual_load_loop_start_unix_us"]
+                            end = experiment["actual_load_loop_end_unix_us"]
+                            if (type(start) is not int or type(end) is not int or
+                                    not 0 <= start < end <= (2 ** 64 - 1) or start / 1e6 >= end / 1e6):
+                                raise ValueError("invalid actual load-loop timestamps")
+                            # These loop boundaries differ from the throughput denominator, which starts
+                            # at the first measured request.
+                            ctx.record_measure_window(window, start / 1e6, end / 1e6)
                         data = result["global"]
                         requests, latency = data["requests"], data["latency"]
                         counts = [requests[key] for key in ("errors", "timed_out", "failed", "completed")]
@@ -316,30 +326,22 @@ class Manticore(GuestPlugin):
                         if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
                                for value in metrics):
                             raise ValueError("invalid throughput or latency")
-                        if throughput == 0 and not (problem or process_problem):
-                            return [f"{window} {phase}: invalid throughput {throughput}"]
                         if phase == "window":
-                            experiment = result["experiment"]
-                            start = experiment["actual_load_loop_start_unix_us"]
-                            end = experiment["actual_load_loop_end_unix_us"]
-                            if (type(start) is not int or type(end) is not int or
-                                    not 0 <= start < end <= (2 ** 64 - 1) or start / 1e6 >= end / 1e6):
-                                raise ValueError("invalid actual load-loop timestamps")
-                            # These loop boundaries differ from the throughput denominator, which starts
-                            # at the first measured request.
                             point = dict(query=name, mode=mode, concurrency=concurrency, offered_rate=rate,
                                          throughput_rps=throughput, p50_us=latency["p50_us"],
                                          p99_us=latency["p99_us"], p999_us=latency["p999_us"],
                                          completed=requests["completed"], errors=requests["errors"],
                                          timed_out=requests["timed_out"], failed=requests["failed"], window=window)
-                            ctx.record_measure_window(window, start / 1e6, end / 1e6)
                             points.append(point)
                             ctx.measure_results(points=points)
-                            peak = max(peak, throughput)
                         if process_problem:
                             return [process_problem]
                         if problem:
                             return [problem]
+                        if throughput == 0:
+                            return [f"{window} {phase}: zero throughput; stopping measurement sweep"]
+                        if phase == "window":
+                            peak = max(peak, throughput)
                     except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
                         return [process_problem or f"{window} {phase}: invalid xylem output: {error}"]
         return []

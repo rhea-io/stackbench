@@ -331,7 +331,9 @@ class MeasureContractTest(unittest.TestCase):
                              "requests": {"sent": 48, "completed": 47, "errors": 0, "timed_out": 0, "failed": 0}}}
         if self.bad_output and (sql, group["traffic_policy"]["type"], concurrency, phase) == self.bad_output[0]:
             kind = self.bad_output[1]
-            if kind in ("errors", "timed_out", "failed"):
+            if callable(kind):
+                kind(result)
+            elif kind in ("errors", "timed_out", "failed"):
                 result["global"]["requests"][kind] = 1
             elif kind == "zero":
                 result["global"]["requests"]["completed"] = 0
@@ -464,18 +466,105 @@ class MeasureContractTest(unittest.TestCase):
                     if kind in ("errors", "timed_out", "failed"):
                         self.assertIn(f"{kind} 1", problems[0])
                         self.assertIn("completed 47", problems[0])
-                    retained = phase == "window" and kind in ("errors", "timed_out", "failed", "zero")
+                    retained = phase == "window" and kind in ("errors", "timed_out", "failed", "zero", "zero-throughput")
+                    retained_window = retained or (phase == "window" and kind == "bad-metrics")
                     self.assertEqual(len(self.points), 9 if retained else 8)
                     windows = [event for event in self.events if event[0] == "window"]
-                    self.assertEqual(len(windows), len(self.points))
-                    if retained:
-                        point = self.points[-1]
+                    self.assertEqual(len(windows), 9 if retained_window else 8)
+                    if retained_window:
                         self.assertEqual(windows[-1], ("window", "and00-closed-loop-128",
                                                         1700000000.123456, 1700000030.123456))
+                    if retained:
+                        point = self.points[-1]
                         self.assertEqual(point["window"], windows[-1][1])
                         self.assertEqual(point["completed"], 0 if kind == "zero" else 47)
                         self.assertEqual(tuple(point[k] for k in ("errors", "timed_out", "failed")),
                                          tuple(int(kind == k) for k in ("errors", "timed_out", "failed")))
+                        self.assertEqual(point["throughput_rps"], 0 if kind == "zero-throughput" else 400)
+
+    def test_zero_throughput_retains_measured_point_and_stops_sweep(self):
+        sql = "SELECT id FROM docs WHERE id=4655"
+        for mode, concurrency, prior, offered_rate in (("closed-loop", 1, 0, None), ("poisson", 32, 4, 450)):
+            with self.subTest(mode=mode):
+                self.events.clear()
+                target = (sql, mode, concurrency, "window")
+                self.bad_output = (target, "zero-throughput")
+                problems = self.run_measure()
+                self.assertEqual(len(problems), 1)
+                self.assertIn("zero throughput", problems[0])
+                windows = [event for event in self.events if event[0] == "window"]
+                self.assertEqual(len(windows), prior + 1)
+                self.assertEqual(windows[-1], ("window", f"id-{mode}-{concurrency}",
+                                                1700000000.123456, 1700000030.123456))
+                self.assertEqual(len(self.points), prior + 1)
+                self.assertEqual(self.points[-1], dict(query="id", mode=mode, concurrency=concurrency,
+                                                       offered_rate=offered_rate, throughput_rps=0,
+                                                       p50_us=7, p99_us=19, p999_us=31, completed=47,
+                                                       errors=0, timed_out=0, failed=0, window=windows[-1][1]))
+                self.assertEqual([event[1] for event in self.events if event[0] == "run"][-1],
+                                 f"id-{mode}-{concurrency}-window")
+
+    def test_invalid_measured_data_retains_only_valid_window(self):
+        sql = "SELECT id FROM docs WHERE id=4655"
+        target = (sql, "closed-loop", 1, "window")
+        changes = (
+            ("missing global", lambda r: r.pop("global")),
+            ("missing requests", lambda r: r["global"].pop("requests")),
+            ("missing completed", lambda r: r["global"]["requests"].pop("completed")),
+            ("negative completed", lambda r: r["global"]["requests"].update(completed=-1)),
+            ("boolean errors", lambda r: r["global"]["requests"].update(errors=True)),
+            ("missing latency", lambda r: r["global"].pop("latency")),
+            ("invalid latency", lambda r: r["global"]["latency"].update(p99_us=None)),
+            ("nonfinite latency", lambda r: r["global"]["latency"].update(p999_us=float("nan"))),
+            ("missing throughput", lambda r: r["global"].pop("throughput_rps")),
+            ("negative throughput", lambda r: r["global"].update(throughput_rps=-1)),
+        )
+        for description, change in changes:
+            for exit_code in (0, 2):
+                with self.subTest(data=description, exit_code=exit_code):
+                    self.events.clear()
+                    self.bad_output = (target, change)
+                    self.fail_at = target if exit_code else None
+                    self.fail_after_output = True
+                    problems = self.run_measure()
+                    self.assertEqual(len(problems), 1)
+                    self.assertIn("xylem exited with status 2" if exit_code else "invalid xylem output", problems[0])
+                    self.assertEqual([event for event in self.events if event[0] == "window"],
+                                     [("window", "id-closed-loop-1", 1700000000.123456, 1700000030.123456)])
+                    self.assertEqual(self.points, [])
+                    self.assertEqual([event[1] for event in self.events if event[0] == "run"],
+                                     ["id-closed-loop-1-warmup", "id-closed-loop-1-window"])
+
+    def test_invalid_measured_timestamps_never_record_window_or_point(self):
+        sql = "SELECT id FROM docs WHERE id=4655"
+        target = (sql, "closed-loop", 1, "window")
+        changes = (
+            ("missing experiment", lambda r: r.pop("experiment")),
+            ("missing start", lambda r: r["experiment"].pop("actual_load_loop_start_unix_us")),
+            ("missing end", lambda r: r["experiment"].pop("actual_load_loop_end_unix_us")),
+            ("null end", lambda r: r["experiment"].update(actual_load_loop_end_unix_us=None)),
+            ("boolean start", lambda r: r["experiment"].update(actual_load_loop_start_unix_us=True)),
+            ("negative start", lambda r: r["experiment"].update(actual_load_loop_start_unix_us=-1)),
+            ("equal boundaries", lambda r: r["experiment"].update(actual_load_loop_end_unix_us=1700000000123456)),
+            ("reversed boundaries", lambda r: r["experiment"].update(actual_load_loop_end_unix_us=1700000000123455)),
+            ("end exceeds u64", lambda r: r["experiment"].update(actual_load_loop_end_unix_us=2 ** 64)),
+            ("indistinguishable seconds", lambda r: r["experiment"].update(
+                actual_load_loop_start_unix_us=2 ** 64 - 2, actual_load_loop_end_unix_us=2 ** 64 - 1)),
+        )
+        for description, change in changes:
+            for exit_code in (0, 2):
+                with self.subTest(timestamps=description, exit_code=exit_code):
+                    self.events.clear()
+                    self.bad_output = (target, change)
+                    self.fail_at = target if exit_code else None
+                    self.fail_after_output = True
+                    problems = self.run_measure()
+                    self.assertEqual(len(problems), 1)
+                    self.assertIn("xylem exited with status 2" if exit_code else "invalid xylem output", problems[0])
+                    self.assertFalse(any(event[0] == "window" for event in self.events))
+                    self.assertEqual(self.points, [])
+                    self.assertEqual([event[1] for event in self.events if event[0] == "run"],
+                                     ["id-closed-loop-1-warmup", "id-closed-loop-1-window"])
 
     def test_late_warmup_and_measured_load_failures_stop_sweep(self):
         sql = next(q["sql"] for q in QUERIES if q["name"] == "and00")
@@ -508,13 +597,15 @@ class MeasureContractTest(unittest.TestCase):
                 self.assertEqual(len(problems), 1)
                 self.assertIn("and00-poisson-32 window: xylem exited with status 2: fake load failed", problems[0])
                 retained = kind in ("valid", "errors", "timed_out", "failed", "zero", "zero-throughput")
+                retained_window = retained or kind == "bad-metrics"
                 self.assertEqual(len(self.points), 10 if retained else 9)
                 windows = [event for event in self.events if event[0] == "window"]
-                self.assertEqual(len(windows), len(self.points))
-                if retained:
-                    point = self.points[-1]
+                self.assertEqual(len(windows), 10 if retained_window else 9)
+                if retained_window:
                     self.assertEqual(windows[-1], ("window", "and00-poisson-32",
                                                     1700000000.123456, 1700000030.123456))
+                if retained:
+                    point = self.points[-1]
                     self.assertEqual(point["window"], windows[-1][1])
                     self.assertEqual((point["query"], point["mode"], point["concurrency"], point["offered_rate"]),
                                      ("and00", "poisson", 32, 900))
@@ -824,8 +915,16 @@ class WholeCaseTest(unittest.TestCase):
                                      "requests": {"completed": 10, "errors": 0,
                                                   "timed_out": int(os.environ.get("FAKE_XYLEM_TIMED_OUT", "0")),
                                                   "failed": int(os.environ.get("FAKE_XYLEM_FAILED", "0"))}}}
-                if profile["experiment"]["duration"] != "10s" and os.environ.get("FAKE_XYLEM_FAILED_WINDOW"):
-                    result["global"]["requests"]["failed"] = 1
+                if profile["experiment"]["duration"] != "10s":
+                    if os.environ.get("FAKE_XYLEM_FAILED_WINDOW"):
+                        result["global"]["requests"]["failed"] = 1
+                    bad = os.environ.get("FAKE_XYLEM_WINDOW_RESULT")
+                    if bad == "zero-throughput":
+                        result["global"]["throughput_rps"] = 0
+                    elif bad == "invalid-latency":
+                        result["global"]["latency"]["p99_us"] = None
+                    elif bad == "missing-count":
+                        del result["global"]["requests"]["completed"]
                 open(profile["output"]["file"], "w").write(json.dumps(result))
                 if profile["experiment"]["duration"] != "10s" and os.environ.get("FAKE_XYLEM_EXIT_WINDOW"):
                     sys.exit(3)
@@ -890,6 +989,36 @@ class WholeCaseTest(unittest.TestCase):
                 result = json.loads((out.parent / "measure.json").read_text())
                 self.assertEqual(result["results"]["points"], [])
                 self.assertEqual(result["windows"], [])
+
+    def test_whole_measure_zero_throughput_retains_measured_point(self):
+        record, out = self.run_case("linux-1", dict(FAKE_XYLEM_WINDOW_RESULT="zero-throughput"), measure=True)
+        self.assertFalse(record["passed"])
+        self.assertTrue(any("zero throughput" in p for p in record["problems"]), record)
+        result = json.loads((out.parent / "measure.json").read_text())
+        self.assertEqual(result["windows"], [dict(name="id-closed-loop-1", start=1700000000.123456,
+                                                   end=1700000030.123456, clock="CLOCK_REALTIME")])
+        self.assertEqual(result["results"]["points"], [dict(query="id", mode="closed-loop", concurrency=1,
+                                                             offered_rate=None, throughput_rps=0,
+                                                             p50_us=1, p99_us=2, p999_us=3, completed=10,
+                                                             errors=0, timed_out=0, failed=0,
+                                                             window="id-closed-loop-1")])
+
+    def test_whole_measure_invalid_data_retains_only_window(self):
+        for bad in ("invalid-latency", "missing-count"):
+            for exit_code in (0, 3):
+                with self.subTest(data=bad, exit_code=exit_code):
+                    shutil.rmtree(self.tmp / "linux-1", ignore_errors=True)
+                    env = dict(FAKE_XYLEM_WINDOW_RESULT=bad)
+                    if exit_code:
+                        env["FAKE_XYLEM_EXIT_WINDOW"] = "1"
+                    record, out = self.run_case("linux-1", env, measure=True)
+                    self.assertFalse(record["passed"])
+                    diagnostic = "xylem exited with status 3" if exit_code else "invalid xylem output"
+                    self.assertTrue(any(diagnostic in p for p in record["problems"]), record)
+                    result = json.loads((out.parent / "measure.json").read_text())
+                    self.assertEqual(result["windows"], [dict(name="id-closed-loop-1", start=1700000000.123456,
+                                                               end=1700000030.123456, clock="CLOCK_REALTIME")])
+                    self.assertEqual(result["results"]["points"], [])
 
     def test_whole_measure_nonzero_exit_retains_measured_point(self):
         record, out = self.run_case("linux-1", dict(FAKE_XYLEM_EXIT_WINDOW="1", FAKE_XYLEM_FAILED_WINDOW="1"),
