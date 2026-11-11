@@ -217,6 +217,8 @@ pub struct Owner {
     refusals: Refusals,
     /// A listener opened or closed since `take_listeners_changed`.
     listeners_changed: bool,
+    /// Snapshot requests of the status file, looked for from the drives.
+    watch: Option<crate::status::Watch>,
 }
 
 fn ipv4(address: SocketAddr) -> SocketAddrV4 {
@@ -234,6 +236,7 @@ impl Owner {
         net: Box<dyn Engine>,
         now: u64,
         wake: Option<OwnedFd>,
+        watch: Option<crate::status::Watch>,
     ) -> Self {
         Self {
             address,
@@ -252,6 +255,7 @@ impl Owner {
             wake,
             refusals: Refusals::default(),
             listeners_changed: false,
+            watch,
         }
     }
 
@@ -304,6 +308,21 @@ impl Owner {
         // Whatever was written is on its way; a drive that ran out of
         // transmit budget reports more work.
         self.dirty = false;
+        if let Some(watch) = &mut self.watch
+            && watch.due(now)
+        {
+            let (net, refusals) = (&self.net, self.refusals);
+            let take = || {
+                (
+                    crate::status::counters(&net.counters()),
+                    crate::status::refusals(refusals),
+                )
+            };
+            if let Err(e) = watch.poll(now, take) {
+                crate::diagnose("counter snapshot (answering no more)", e);
+                self.watch = None;
+            }
+        }
         report.ok()
     }
 

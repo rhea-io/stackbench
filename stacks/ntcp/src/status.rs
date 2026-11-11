@@ -5,13 +5,17 @@
 //!
 //! {"schema": "ntcp-mux-status-v2", "address": "198.18.0.1", "owners": 2,
 //!  "threads": 2, "steering": {"mode": "rss", ...},
+//!  "build": {"profile": "release", "opt_level": "3", "debug": false,
+//!            "debug_level": "0" | null, "debug_assertions": false},
 //!  "max_connections_per_owner": 1024,
 //!  "members": [{"owner": 0, "address": "198.18.0.1",
 //!               "state": "waiting" | "running" | "finished",
 //!               "max_buffer_bytes": null | B,
 //!               "tcp_segmentation": null | {"max_aggregate_len": ..., ...},
 //!               "listening": [7070], "counters": null | {...},
-//!               "refusals": null | {"emfile": 0, "enomem": 0}}, ...]}
+//!               "refusals": null | {"emfile": 0, "enomem": 0},
+//!               "snapshot": null | {"token": "...", "counters": {...},
+//!                                   "refusals": {...}}}, ...]}
 //!
 //! "listening" lists the local ports the owner listens on, ascending, each
 //! once: a connection to the shared address is its hash owner's, so the
@@ -23,14 +27,31 @@
 //! (ntcp's `Network::counters` of the owner) and "refusals" (the calls the
 //! shim failed with EMFILE or ENOMEM on the owner) are filled in when the
 //! owner finishes (ntcp_mux_thread_fini).
+//!
+//! "build" is what Cargo built the shim as (build.rs): its profile and
+//! optimization level, whether it carries debug info, the debug-info level
+//! the environment set for the profile (CARGO_PROFILE_<P>_DEBUG, null if
+//! none did), and whether debug assertions run, in the shim as in ntcp.
+//!
+//! Snapshots. Whoever runs the stack can ask every owner thread for its
+//! counters while all of them still run, before any stops: it writes a
+//! token to "<status>.snapshot" (renamed over it whole). Each owner looks
+//! for it from its drives at most every SNAPSHOT_POLL_NS and answers a
+//! token it has not answered with its "snapshot": the token, its counters
+//! and refusals at that moment. An owner that cannot answer says so on
+//! stderr once and answers no more.
 
 use serde_json::{Map, Value, json};
 use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const SCHEMA: &str = "ntcp-mux-status-v2";
+
+/// How often an owner looks for a snapshot request: one open of a file
+/// that mostly does not exist, at most every 10 ms of its drives.
+pub const SNAPSHOT_POLL_NS: u64 = 10_000_000;
 
 struct Member {
     address: Ipv4Addr,
@@ -40,6 +61,7 @@ struct Member {
     listening: Vec<u16>,
     counters: Value,
     refusals: Value,
+    snapshot: Value,
 }
 
 struct State {
@@ -98,6 +120,23 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
     })
 }
 
+/// An owner's refusals as the status file names them.
+pub fn refusals(refusals: crate::owner::Refusals) -> Value {
+    json!({"emfile": refusals.emfile, "enomem": refusals.enomem})
+}
+
+/// What Cargo built the shim as (build.rs).
+pub fn build() -> Value {
+    let level = env!("NTCP_MUX_DEBUG_LEVEL");
+    json!({
+        "profile": env!("NTCP_MUX_PROFILE"),
+        "opt_level": env!("NTCP_MUX_OPT_LEVEL"),
+        "debug": env!("NTCP_MUX_DEBUG") == "true",
+        "debug_level": if level.is_empty() { Value::Null } else { level.into() },
+        "debug_assertions": cfg!(debug_assertions),
+    })
+}
+
 /// The TCP segmentation a backend offers, as the status file names it.
 pub fn tcp_segmentation(capabilities: Option<ntcp_io::TcpSegmentationCapabilities>) -> Value {
     let Some(ntcp_io::TcpSegmentationCapabilities {
@@ -147,6 +186,7 @@ impl Status {
                 listening: Vec::new(),
                 counters: Value::Null,
                 refusals: Value::Null,
+                snapshot: Value::Null,
             })
             .collect();
         let status = Self {
@@ -178,6 +218,7 @@ impl Status {
                     "listening": m.listening,
                     "counters": m.counters,
                     "refusals": m.refusals,
+                    "snapshot": m.snapshot,
                 })
             })
             .collect();
@@ -208,6 +249,26 @@ impl Status {
         self.update(|s| s.members[owner].listening = ports)
     }
 
+    /// The file whose token requests a snapshot.
+    pub fn request_path(&self) -> PathBuf {
+        let mut path = self.path.as_os_str().to_owned();
+        path.push(".snapshot");
+        path.into()
+    }
+
+    pub fn snapshot(
+        &self,
+        owner: usize,
+        token: &str,
+        counters: Value,
+        refusals: Value,
+    ) -> io::Result<()> {
+        self.update(|s| {
+            s.members[owner].snapshot =
+                json!({"token": token, "counters": counters, "refusals": refusals});
+        })
+    }
+
     pub fn finished(&self, owner: usize, counters: Value, refusals: Value) -> io::Result<()> {
         self.update(|s| {
             let member = &mut s.members[owner];
@@ -216,6 +277,58 @@ impl Status {
             member.counters = counters;
             member.refusals = refusals;
         })
+    }
+}
+
+/// An owner thread's watch for snapshot requests.
+pub struct Watch {
+    status: Arc<Status>,
+    owner: usize,
+    request: PathBuf,
+    due: u64,
+    answered: Option<String>,
+}
+
+impl Watch {
+    pub fn new(status: Arc<Status>, owner: usize) -> Self {
+        let request = status.request_path();
+        Self {
+            status,
+            owner,
+            request,
+            due: 0,
+            answered: None,
+        }
+    }
+
+    /// Whether to look for a request at `now`.
+    pub fn due(&self, now: u64) -> bool {
+        now >= self.due
+    }
+
+    /// Look for a request, and answer one not answered yet with the
+    /// counters and refusals `take` gives.
+    pub fn poll(&mut self, now: u64, take: impl FnOnce() -> (Value, Value)) -> io::Result<()> {
+        self.due = now.saturating_add(SNAPSHOT_POLL_NS);
+        let token = match std::fs::read_to_string(&self.request) {
+            Ok(text) => text.trim().to_owned(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if token.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: an empty snapshot request", self.request.display()),
+            ));
+        }
+        if self.answered.as_deref() == Some(token.as_str()) {
+            return Ok(());
+        }
+        let (counters, refusals) = take();
+        self.status
+            .snapshot(self.owner, &token, counters, refusals)?;
+        self.answered = Some(token);
+        Ok(())
     }
 }
 
@@ -287,6 +400,64 @@ mod tests {
         assert_eq!(third["members"][1]["max_buffer_bytes"], 4096);
         assert_eq!(third["members"][1]["refusals"]["emfile"], 1);
         assert_eq!(third["members"][0]["counters"], Value::Null);
+        assert_eq!(third["members"][0]["snapshot"], Value::Null);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn owners_answer_each_snapshot_request_once() {
+        let path = std::env::temp_dir().join(format!(
+            "ntcp-mux-status-snapshot-{}.json",
+            std::process::id()
+        ));
+        let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let status = Arc::new(Status::new(path.clone(), Map::new(), &[address, address]).unwrap());
+        let request = status.request_path();
+        assert_eq!(
+            request,
+            PathBuf::from(format!("{}.snapshot", path.display()))
+        );
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+        let mut watch = Watch::new(Arc::clone(&status), 1);
+        let mut taken = 0;
+        let mut take = |n: u64| {
+            taken += 1;
+            (
+                json!({"handoffs_dropped": n}),
+                json!({"emfile": 0, "enomem": 0}),
+            )
+        };
+        // No request: nothing answered, and the next look is due later.
+        assert!(watch.due(0));
+        watch.poll(0, || take(1)).unwrap();
+        assert!(!watch.due(SNAPSHOT_POLL_NS - 1));
+        assert!(watch.due(SNAPSHOT_POLL_NS));
+        assert_eq!(read()["members"][1]["snapshot"], Value::Null);
+        std::fs::write(&request, "first\n").unwrap();
+        watch.poll(SNAPSHOT_POLL_NS, || take(2)).unwrap();
+        // The same token again is not answered again.
+        watch.poll(2 * SNAPSHOT_POLL_NS, || take(3)).unwrap();
+        let snapshot = &read()["members"][1]["snapshot"];
+        assert_eq!(snapshot["token"], "first");
+        assert_eq!(snapshot["counters"]["handoffs_dropped"], 2);
+        assert_eq!(read()["members"][0]["snapshot"], Value::Null);
+        std::fs::write(&request, "second").unwrap();
+        watch.poll(3 * SNAPSHOT_POLL_NS, || take(4)).unwrap();
+        assert_eq!(read()["members"][1]["snapshot"]["token"], "second");
+        assert_eq!(
+            read()["members"][1]["snapshot"]["counters"]["handoffs_dropped"],
+            4
+        );
+        drop(take);
+        assert_eq!(taken, 2);
+        std::fs::write(&request, "").unwrap();
+        assert!(watch.poll(4 * SNAPSHOT_POLL_NS, take_none).is_err());
+        std::fs::remove_file(&request).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    fn take_none() -> (Value, Value) {
+        unreachable!("an empty request is answered with nothing")
     }
 }

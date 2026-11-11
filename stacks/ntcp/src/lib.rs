@@ -57,7 +57,7 @@ struct Global {
     config: Config,
     seeds: Vec<Mutex<Option<Seed>>>,
     members: Vec<Membership>,
-    status: Option<Status>,
+    status: Option<Arc<Status>>,
     /// Owner threads initialized (or initializing).
     active: AtomicUsize,
     #[cfg(feature = "dpdk")]
@@ -414,7 +414,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
 }
 
 /// The status file of `config`, if it names one, written at once.
-fn status(config: &Config, steering: Value) -> Result<Option<Status>, (i32, String)> {
+fn status(config: &Config, steering: Value) -> Result<Option<Arc<Status>>, (i32, String)> {
     let Some(path) = &config.status else {
         return Ok(None);
     };
@@ -423,6 +423,7 @@ fn status(config: &Config, steering: Value) -> Result<Option<Status>, (i32, Stri
     header.insert("owners".into(), config.owners.into());
     header.insert("threads".into(), config.threads().into());
     header.insert("steering".into(), steering);
+    header.insert("build".into(), status::build());
     header.insert(
         "max_connections_per_owner".into(),
         config.max_connections.into(),
@@ -431,7 +432,7 @@ fn status(config: &Config, steering: Value) -> Result<Option<Status>, (i32, Stri
         .map(|i| config.address_of(i))
         .collect();
     Status::new(path.clone(), header, &addresses)
-        .map(Some)
+        .map(|status| Some(Arc::new(status)))
         .map_err(|e| {
             (
                 e.raw_os_error().unwrap_or(libc::EIO),
@@ -568,8 +569,12 @@ fn build_owner(
             Some(poll)
         }
     };
+    let watch = global
+        .status
+        .as_ref()
+        .map(|status| status::Watch::new(Arc::clone(status), index));
     Ok((
-        Owner::new(address, config.max_connections, net, now, wake),
+        Owner::new(address, config.max_connections, net, now, wake, watch),
         max_buffer_bytes,
         status::tcp_segmentation(tcp_segmentation),
     ))
@@ -679,8 +684,11 @@ pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
     let Some(status) = &global.status else {
         return 0;
     };
-    let refusals = json!({"emfile": refusals.emfile, "enomem": refusals.enomem});
-    match status.finished(index, status::counters(&counters), refusals) {
+    match status.finished(
+        index,
+        status::counters(&counters),
+        status::refusals(refusals),
+    ) {
         Ok(()) => 0,
         Err(e) => {
             diagnose(
