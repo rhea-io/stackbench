@@ -14,7 +14,7 @@ import json
 import os
 from pathlib import Path
 
-from harness import elf
+from harness import elf, load
 from harness.plugin import Budget, HostPlugin, Variant
 import stacks
 
@@ -45,8 +45,8 @@ QUERY_SECONDS = 15          # the client VF's counters
 REFUSAL_SECONDS = 120       # a refused searchd exits by itself
 STOP_SECONDS = 60           # searchd's exit after SIGTERM (then SIGKILL)
 KILL_SECONDS = 10
-MEASURE_WARMUP, MEASURE_WINDOW = 10, 30
-MEASURE_SECONDS = 2 * 5 * (MEASURE_WARMUP + MEASURE_WINDOW + 2 * 20) + 2 * (REQUEST_SECONDS + 5)
+# the two queries' answers, then their load sweep
+MEASURE_SECONDS = 2 * (REQUEST_SECONDS + 5) + load.seconds(2)
 
 # Symbols of socket-mux and the stack executor in every socket-mux variant, of
 # which stock carries none, and per backend one prefix of its native API,
@@ -162,7 +162,7 @@ class ManticorePlugin(HostPlugin):
                                  mysql=MYSQL_SECONDS, stats=STATS_WAIT_SECONDS, stop=STOP_SECONDS, kill=KILL_SECONDS),
                     build=self.identities.get(case.name))
         if case.measure:
-            config["measure"] = dict(warmup=MEASURE_WARMUP, window=MEASURE_WINDOW)
+            config["measure"] = load.settings()
         return config
 
 

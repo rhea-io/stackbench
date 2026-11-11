@@ -12,18 +12,19 @@ client phase runs the whole workload from the client namespace (the setup,
 keep-alive and one-query connections: manticore_client.py; the MySQL query:
 mariadb), then takes the engine statistics once rewritten after the last
 request. The verdict judges every answer against the guest root's
-expected.json. Helper modules (manticore_client, manticore_verdicts,
+expected.json. Measure mode checks the answers of its two queries, then sweeps
+them as HTTP GETs through the harness's Xylem load (load.py). Helper modules (manticore_client, manticore_verdicts,
 manticore_workload) are installed next to this file.
 """
 from decimal import Decimal
 import hashlib
 import json
-import math
 from pathlib import Path
 from signal import SIGKILL, SIGTERM
 import time
 from urllib.parse import quote
 
+import load
 from plugin import GuestPlugin, Server
 
 import manticore_verdicts as verdicts
@@ -113,19 +114,6 @@ def measure_count_problem(expected, name, body):
     if got != value:
         return f"{name}: wrong answer {str(got)[:160]} != {str(value)[:160]}"
     return None
-
-
-def measure_profile(address, port, sql, cpus, concurrency, mode, rate, duration, output):
-    path = "/sql?mode=raw&query=" + quote(sql, safe="")
-    policy = f'type = "{mode}"\n' + (f"rate = {rate}\n" if rate is not None else "")
-    return (f'[experiment]\nname = "manticore"\nseed = 1\nduration = "{duration}s"\n'
-            f'[[traffic_groups]]\nname = "manticore"\nprotocol = "http"\n'
-            f'target = {json.dumps(f"{address}:{port}")}\ntransport = "tcp"\nthreads = {json.dumps(cpus)}\n'
-            f'connections_per_thread = {concurrency // len(cpus)}\nmax_pending_per_connection = 1\n'
-            f'[traffic_groups.protocol_config]\nmethod = "GET"\npath = {json.dumps(path)}\n'
-            f'[traffic_groups.sampling_policy]\ntype = "unlimited"\n'
-            f'[traffic_groups.traffic_policy]\n{policy}'
-            f'[output]\nformat = "json"\nfile = {json.dumps(str(output))}\n')
 
 
 class Manticore(GuestPlugin):
@@ -246,12 +234,10 @@ class Manticore(GuestPlugin):
         return dict(problems=problems)
 
     def measure(self, ctx):
-        settings = ctx.config["measure"]
         queries = {q["name"]: q["sql"] for q in json.loads((self.root(ctx, "workload") / "queries.json").read_text())}
         queries = {"id": "SELECT id FROM docs WHERE id=4655", "and00": queries["and00"]}
         expected = json.loads((self.root(ctx, "guest") / EXPECTED).read_text())
-        points = []
-        ctx.measure_results(points=points)
+        ctx.measure_results(points=[])
         for name, sql in queries.items():
             output = ctx.work / f"answer-{name}.json"
             try:
@@ -276,75 +262,9 @@ class Manticore(GuestPlugin):
             if problem:
                 return [problem]
 
-        for name, sql in queries.items():
-            peak = 0
-            for mode, concurrency in [("closed-loop", n) for n in (1, 8, 32, 128)] + [("poisson", 32)]:
-                cpus = ctx.cpus["peer"][:1 if concurrency == 1 else 4]
-                if len(cpus) != (1 if concurrency == 1 else 4):
-                    return ["measurement needs four peer CPUs"]
-                rate = peak / 2 if mode == "poisson" else None
-                window = f"{name}-{mode}-{concurrency}"
-                for phase, duration in (("warmup", settings["warmup"]), ("window", settings["window"])):
-                    profile = ctx.work / f"{window}-{phase}.toml"
-                    output = ctx.work / f"{window}-{phase}.json"
-                    try:
-                        output.unlink(missing_ok=True)
-                    except OSError as error:
-                        return [f"{window} {phase}: invalid xylem output: {error}"]
-                    profile.write_text(measure_profile(ctx.server_address, ctx.config["ports"]["http"], sql,
-                                                       cpus, concurrency, mode, rate, duration, output))
-                    argv = ctx.client_argv([str(self.root(ctx, "load") / "bin/xylem"), "-P", str(profile)], cpus=cpus)
-                    code, log = self.bounded(ctx, argv, f"{window}-{phase}", duration + 20)
-                    process_problem = f"{window} {phase}: xylem exited with status {code}: {log}" if code != 0 else None
-                    if process_problem and phase == "warmup":
-                        return [process_problem]
-                    try:
-                        result = json.loads(output.read_text())
-                        if phase == "window":
-                            experiment = result["experiment"]
-                            start = experiment["actual_load_loop_start_unix_us"]
-                            end = experiment["actual_load_loop_end_unix_us"]
-                            if (type(start) is not int or type(end) is not int or
-                                    not 0 <= start < end <= (2 ** 64 - 1) or start / 1e6 >= end / 1e6):
-                                raise ValueError("invalid actual load-loop timestamps")
-                            # These loop boundaries differ from the throughput denominator, which starts
-                            # at the first measured request.
-                            ctx.record_measure_window(window, start / 1e6, end / 1e6)
-                        data = result["global"]
-                        requests, latency = data["requests"], data["latency"]
-                        counts = [requests[key] for key in ("errors", "timed_out", "failed", "completed")]
-                        if any(type(value) is not int or value < 0 for value in counts):
-                            raise ValueError("invalid request counts")
-                        problem = None
-                        if any(counts[:3]) or counts[3] == 0:
-                            problem = (f"{window} {phase}: errors {requests['errors']}, timed_out {requests['timed_out']}, "
-                                       f"failed {requests['failed']}, completed {requests['completed']}")
-                        if phase == "warmup" and problem:
-                            return [problem]
-                        throughput = data["throughput_rps"]
-                        metrics = [throughput, latency["p50_us"], latency["p99_us"], latency["p999_us"]]
-                        if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
-                               for value in metrics):
-                            raise ValueError("invalid throughput or latency")
-                        if phase == "window":
-                            point = dict(query=name, mode=mode, concurrency=concurrency, offered_rate=rate,
-                                         throughput_rps=throughput, p50_us=latency["p50_us"],
-                                         p99_us=latency["p99_us"], p999_us=latency["p999_us"],
-                                         completed=requests["completed"], errors=requests["errors"],
-                                         timed_out=requests["timed_out"], failed=requests["failed"], window=window)
-                            points.append(point)
-                            ctx.measure_results(points=points)
-                        if process_problem:
-                            return [process_problem]
-                        if problem:
-                            return [problem]
-                        if throughput == 0:
-                            return [f"{window} {phase}: zero throughput; stopping measurement sweep"]
-                        if phase == "window":
-                            peak = max(peak, throughput)
-                    except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
-                        return [process_problem or f"{window} {phase}: invalid xylem output: {error}"]
-        return []
+        workloads = [load.Workload(name, "http", dict(method="GET", path="/sql?mode=raw&query=" + quote(sql, safe="")),
+                                   dict(query=name)) for name, sql in queries.items()]
+        return load.sweep(ctx, "manticore", ctx.config["ports"]["http"], workloads)
 
     # -- lifecycle and verdicts ----------------------------------------------
 
