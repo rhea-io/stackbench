@@ -804,12 +804,18 @@ fn a_full_send_buffer_gives_eagain_until_the_peer_reads() {
     const CHUNK: usize = 64 * 1024;
     const LIMIT: usize = 512 << 20;
     let (ready_tx, ready_rx) = channel();
+    let (stopped_tx, stopped_rx) = channel();
     let (count_tx, count_rx) = channel();
     let (done_tx, done_rx) = channel();
     pair(
         "eagain",
         move || {
             let fd = dial(7011, &ready_rx);
+            // The peer drives no more once it has accepted: what it sent
+            // until then is on this owner's link, and one drive takes it in.
+            // Nothing can make room in the send buffer afterwards.
+            pump(&stopped_rx);
+            assert_eq!(ntcp_mux_sync(), 0);
             assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
             let level = ntcp_mux_epoll_create();
             let edge = ntcp_mux_epoll_create();
@@ -847,6 +853,7 @@ fn a_full_send_buffer_gives_eagain_until_the_peer_reads() {
         },
         move || {
             let fd = serve_one(7011, &ready_tx);
+            stopped_tx.send(()).unwrap();
             let sent = count_rx.recv().unwrap();
             let data = read_exact(fd, sent + 4);
             for (i, &b) in data[..sent].iter().enumerate() {
@@ -2781,6 +2788,38 @@ fn status(path: &std::path::Path) -> serde_json::Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
+/// The counters of owners `0..owners` once they settle: snapshots asked
+/// for through the status file at `path` until two in a row are the same.
+/// The owners must keep driving, and whoever sends them packets must stop.
+fn settled(path: &std::path::Path, owners: usize) -> Vec<serde_json::Value> {
+    let request = format!("{}.snapshot", path.display());
+    let start = Instant::now();
+    let mut last = None;
+    for token in 1.. {
+        let token = token.to_string();
+        std::fs::write(format!("{request}.tmp"), &token).unwrap();
+        std::fs::rename(format!("{request}.tmp"), &request).unwrap();
+        let counters = loop {
+            let now = status(path);
+            let members = &now["members"].as_array().unwrap()[..owners];
+            if members.iter().all(|m| m["snapshot"]["token"] == *token) {
+                break members
+                    .iter()
+                    .map(|m| m["snapshot"]["counters"].clone())
+                    .collect::<Vec<_>>();
+            }
+            assert!(start.elapsed() < PATIENCE, "unanswered snapshot: {now}");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        if last.as_ref() == Some(&counters) {
+            std::fs::remove_file(&request).unwrap();
+            return counters;
+        }
+        last = Some(counters);
+    }
+    unreachable!()
+}
+
 /// Run `bodies[i]` as owner i of the stack of `text`, all at once.
 fn owners_config(name: &str, text: &str, bodies: Vec<Box<dyn FnOnce() + Send + '_>>) {
     let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2891,8 +2930,22 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         for fd in fds {
             assert_eq!(ntcp_mux_close(fd), 0);
         }
-        // The FINs leave before the owners stop.
+        // The FINs leave, and the peer sends nothing more: it drives no
+        // more until it stops. Owner 0 takes in what is on its link and
+        // hands the other owners their packets; once the counters settle,
+        // every owner took in every packet handed to it. Their counters
+        // after they stop need not show it: a packet handed to an owner
+        // that already stopped stays in its inbox.
         assert_eq!(ntcp_mux_sync(), 0);
+        let counters = settled(path_ref, OWNERS);
+        let count = |owner: usize, name: &str| counters[owner][name].as_u64().unwrap();
+        let handed = count(0, "handed_off");
+        let received: u64 = (1..OWNERS).map(|o| count(o, "handoffs_received")).sum();
+        assert!(handed > 0, "{counters:?}");
+        assert_eq!(received, handed, "{counters:?}");
+        for owner in 0..OWNERS {
+            assert_eq!(count(owner, "handoffs_dropped"), 0, "{counters:?}");
+        }
         finished.store(true, std::sync::atomic::Ordering::Release);
     }));
     owners_config("shared", &config, bodies);
@@ -2912,6 +2965,7 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         (Some(4), Some(5))
     );
     assert_eq!(end["steering"]["mode"], "loopback");
+    assert_eq!(end["build"]["debug_assertions"], cfg!(debug_assertions));
     let members = end["members"].as_array().unwrap();
     assert_eq!(members.len(), OWNERS + 1);
     // The loopback link segments nothing: every owner's budget is the same.
@@ -2929,7 +2983,6 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         assert_eq!(counter(member, "segmented"), 0, "{owner}");
         assert_eq!(counter(member, "time_wait_overflows"), 0, "{owner}");
         assert_eq!(member["listening"], serde_json::json!([]), "{owner}");
-        assert_eq!(counter(member, "handoffs_dropped"), 0, "{owner}");
         assert_eq!(counter(member, "listen_drops"), 0, "{owner}");
         assert_eq!(
             member["refusals"],
@@ -2937,13 +2990,12 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         );
     }
     // The peer sends everything to owner 0, which hands the other owners'
-    // flows to them; they hand nothing back.
-    let handed = counter(&members[0], "handed_off");
-    let received: u64 = (1..OWNERS)
-        .map(|o| counter(&members[o], "handoffs_received"))
-        .sum();
-    assert!(handed > 0, "{end}");
-    assert_eq!(received, handed, "{end}");
+    // flows to them (the settled counters show they took every one in);
+    // they hand nothing back.
+    for owner in 0..OWNERS {
+        assert!(members[owner]["snapshot"]["token"].is_string(), "{owner}");
+    }
+    assert_eq!(members[OWNERS]["snapshot"], serde_json::Value::Null);
     for owner in 1..OWNERS {
         assert_eq!(counter(&members[owner], "handed_off"), 0, "{owner}");
     }
