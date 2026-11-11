@@ -99,8 +99,21 @@ SERVER_MAC, CLIENT_MAC = "52:54:00:51:00:01", "52:54:00:51:00:02"
 VF_DEVICE = "0x101e"
 
 
+# The server VF's mlx5 IRQs in a guest_root: its async vector, then completion vectors 0 to 7.
+SERVER_IRQS = dict(async_=40, completions=tuple(range(41, 49)))
+
+
+def interrupts(pci, async_irq, completions, other=()):
+    """A /proc/interrupts of two CPUs with <pci>'s mlx5 async and completion IRQs and <other> lines."""
+    lines = ["           CPU0       CPU1", f" {async_irq}:  1  0  PCI-MSIX-{pci}   0-edge      mlx5_async0@pci:{pci}"]
+    lines += [f" {irq}:  5  7  PCI-MSIX-{pci}  {k + 1}-edge      mlx5_comp{k}@pci:{pci}"
+              for k, irq in enumerate(completions)]
+    return "\n".join([*lines, *other, "NMI:  0  0   Non-maskable interrupts"]) + "\n"
+
+
 def guest_root(root, server="enp0s3", client="enp0s4", driver="mlx5_core", macs=(SERVER_MAC, CLIENT_MAC)):
-    """A guest /sys with both VFs at their PCI addresses, and the other paths the case phase touches."""
+    """A guest /sys with both VFs at their PCI addresses, the server VF's MSI-X IRQs in /proc, and the
+    other paths the case phase touches."""
     root = Path(root)
     drivers = root / "sys/bus/pci/drivers"
     (drivers / driver).mkdir(parents=True, exist_ok=True)
@@ -114,6 +127,16 @@ def guest_root(root, server="enp0s3", client="enp0s4", driver="mlx5_core", macs=
         (root / "proc/sys/net/ipv6/conf" / interface).mkdir(parents=True)
     for directory in ("run/netns", "dev/infiniband", "dev/shm", "sys/module"):
         (root / directory).mkdir(parents=True, exist_ok=True)
+    server_pci, irqs = "0000:00:03.0", (SERVER_IRQS["async_"], *SERVER_IRQS["completions"])
+    (root / "sys/bus/pci/devices" / server_pci / "msi_irqs").mkdir()
+    for irq in irqs:
+        (root / "sys/bus/pci/devices" / server_pci / "msi_irqs" / str(irq)).write_text("msix\n")
+        (root / f"proc/irq/{irq}").mkdir(parents=True)
+        (root / f"proc/irq/{irq}/smp_affinity_list").write_text("0-16\n")
+    # the client VF's completion IRQ is no server IRQ
+    (root / "proc/interrupts").write_text(interrupts(server_pci, SERVER_IRQS["async_"], SERVER_IRQS["completions"],
+                                                     [" 60:  0  0  PCI-MSIX-0000:00:04.0  1-edge  "
+                                                      "mlx5_comp0@pci:0000:00:04.0"]))
     for size in (2048, 1048576):
         pool = root / f"sys/kernel/mm/hugepages/hugepages-{size}kB"
         pool.mkdir(parents=True)
@@ -212,8 +235,8 @@ def perf_script(samples):
     return "\n".join(lines) + "\n"
 
 
-__all__ = ["AGENT", "Failure", "FakeCommands", "FakeGuest", "FakeProc", "TESTS", "case_spec", "guest_root",
-           "perf_script", "spec", "store"]
+__all__ = ["AGENT", "Failure", "FakeCommands", "FakeGuest", "FakeProc", "SERVER_IRQS", "TESTS", "case_spec",
+           "guest_root", "interrupts", "perf_script", "spec", "store"]
 
 
 # ---------------------------------------------------------------------------

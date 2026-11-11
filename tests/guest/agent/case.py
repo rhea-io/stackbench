@@ -6,8 +6,11 @@ this phase. It
   1. identifies both VFs by PCI address (driver mlx5_core, vendor, device, the
      MACs the host set) and resolves their interfaces from sysfs;
   2. moves the client VF into its own network namespace with CLIENT_ADDRESS,
-     gives the server VF SERVER_ADDRESS and checks reachability; userspace
-     stacks then lose the kernel address (their native configuration has it);
+     gives the server VF SERVER_ADDRESS and checks reachability, records both
+     VFs' offloads (ethtool -k, read-only) and, for the kernel stack with an
+     owner count, pins the server VF's completion IRQs to the owners' CPUs
+     (checked again after the client phase); userspace stacks then lose the
+     kernel address (their native configuration has it);
   3. sets up the stack's platform, writes its native configuration, runs the
      plugin's before_daemon and starts the stack's daemon, ready, before the
      server (tests/stacks/);
@@ -359,6 +362,14 @@ class CaseRunner:
             require(time.monotonic() < end, f"{self.net['server']} unreachable from the client namespace")
             self.sleep(1)
         self.record["reachable"] = True
+        # Read-only: what each VF offloads as the case starts.
+        self.record["offloads"] = dict(server=stack_platform.offload_state(self.system, server),
+                                       client=stack_platform.offload_state(self.system, client, prefix=ns))
+        if self.stack == "linux" and self.case["owners"] is not None:
+            # The kernel stack's owners take their queues' completions on their own CPUs.
+            cpus = stacks.roles(self.stack, self.case["native_owners"])["target"]
+            pinned = stack_platform.pin_queue_irqs(self.system, vfs["server"]["pci"], cpus)
+            self.record["server_irqs"] = dict(cpus=cpus, pinned=pinned)
         if self.stack not in stacks.KERNEL_SOCKETS:
             call(["ip", "addr", "del", f"{self.net['server']}/{self.net['prefix']}", "dev", server], "ip-addr")
 
@@ -430,6 +441,16 @@ class CaseRunner:
         self.record["server"] = dict(argv=argv, pid=proc.pid, cpus=self.ctx.cpus[server.cpus])
         return proc
 
+    def irqs_still_pinned(self):
+        """Problems if a pinned IRQ of the server VF moved during the client phase."""
+        irqs = self.record.get("server_irqs")
+        if irqs is None:
+            return []
+        now = stack_platform.irq_affinity(self.system, irqs["pinned"])
+        irqs["after_client"] = now
+        return [f"server VF IRQ {irq} moved to CPUs {now[irq]} during the client phase (pinned to {pin['cpu']})"
+                for irq, pin in irqs["pinned"].items() if now[irq] != str(pin["cpu"])]
+
     def server_ready(self):
         """Whether the server serves: every owner listens on the plugin's ports, as
         far as the stack's status file tells (stacks.native.unserved), and the
@@ -462,12 +483,13 @@ class CaseRunner:
         with SocketSampler(self.system, lambda: self.ctx.server.proc) as sampler:
             result = self.step("client", self.plugin.client, self.ctx)
         after = self.counters()
+        problems = self.irqs_still_pinned()
         delta = {key: after[key] - before[key] for key in COUNTERS}
         self.record["client_vf"] = dict(before=before, after=after, delta=delta)
         self.record["server_kernel_inet_sockets"] = sampler.maximum
         self.record["socket_samples"] = dict(count=sampler.samples, errors=sampler.errors[-5:])
-        problems = [f"client VF {key} did not grow ({before[key]} -> {after[key]})" for key in COUNTERS
-                    if delta[key] <= 0]
+        problems += [f"client VF {key} did not grow ({before[key]} -> {after[key]})" for key in COUNTERS
+                     if delta[key] <= 0]
         if self.stack in stacks.KERNEL_SOCKETS:
             if sampler.maximum < 1:
                 problems.append(f"the {self.stack} server held no kernel INET socket while serving")

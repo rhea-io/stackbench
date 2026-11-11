@@ -11,7 +11,7 @@ import tempfile
 import time
 import unittest
 
-from selftest.support import TESTS, FakeGuest, case_spec, guest_root
+from selftest.support import SERVER_IRQS, TESTS, FakeGuest, case_spec, guest_root, interrupts
 
 import case
 import plugin
@@ -257,6 +257,120 @@ class NtcpStatusTest(CaseTestBase):
         record = self.run_case(case_spec("linux", 1), FakePlugin())
         self.assertNotIn("server_status", record)
         self.assertNotIn("known_limitations", record)
+
+
+ETHTOOL_K = """Features for enp0s3:
+rx-checksumming: on
+tx-checksumming: on
+	tx-checksum-ipv4: off [fixed]
+	tx-checksum-ip-generic: on
+tcp-segmentation-offload: on
+	tx-tcp-segmentation: on
+generic-receive-offload: on
+large-receive-offload: off [fixed]
+"""
+
+
+class VfIrqAndOffloadTest(CaseTestBase):
+    """The server VF's completion IRQs pinned to a kernel stack's owner CPUs; both VFs' offloads recorded."""
+    PCI = "0000:00:03.0"
+
+    def affinity(self, irq):
+        return (self.root / f"proc/irq/{irq}/smp_affinity_list").read_text().strip()
+
+    def test_pinning_each_completion_vector_to_its_queues_cpu(self):
+        guest = self.guest()
+        pinned = case.stack_platform.pin_queue_irqs(guest, self.PCI, [2, 3, 5, 7])
+        completions = SERVER_IRQS["completions"]
+        self.assertEqual(pinned, {str(irq): dict(channel=k, cpu=[2, 3, 5, 7][k % 4]) for k, irq in enumerate(completions)})
+        self.assertEqual([self.affinity(irq) for irq in completions], ["2", "3", "5", "7"] * 2)
+        # the async vector and the client VF's are left alone
+        self.assertEqual(self.affinity(SERVER_IRQS["async_"]), "0-16")
+        self.assertEqual(case.stack_platform.irq_affinity(guest, ["41", "42"]), {"41": "2", "42": "3"})
+
+    def broken(self, text, cpus=(0, 1), why=""):
+        (self.root / "proc/interrupts").write_text(text)
+        with self.assertRaisesRegex(stacks.StackError, why):
+            case.stack_platform.pin_queue_irqs(self.guest(), self.PCI, list(cpus))
+
+    def test_mismatched_vectors_fail(self):
+        self.broken(interrupts(self.PCI, 40, (41, 42)), cpus=(0, 1, 2, 3), why="2 completion IRQs for 4 queues")
+        self.broken(interrupts(self.PCI, 40, ()), why="no mlx5_comp IRQ")
+        self.broken(interrupts(self.PCI, 40, (41, 99)), why="IRQ 99 \\(mlx5_comp1\\) is not one of its MSI vectors")
+        gap = interrupts(self.PCI, 40, (41,), [f" 43:  0  0  PCI-MSIX  3-edge  mlx5_comp2@pci:{self.PCI}"])
+        self.broken(gap, why=r"completion channels \[0, 2\] are not 0 to 1")
+
+    def test_a_write_that_does_not_hold_fails(self):
+        (self.root / "proc/irq/42/smp_affinity_list").unlink()
+        (self.root / "proc/irq/42/smp_affinity_list").mkdir()
+        with self.assertRaisesRegex(stacks.StackError, "IRQ 42 \\(mlx5_comp1\\): pinning to CPU 1"):
+            case.stack_platform.pin_queue_irqs(self.guest(), self.PCI, [0, 1])
+
+        class Ignoring(type(self.root)):
+            def write_text(self, *_):
+                return 0
+
+        guest = self.guest()
+        real = guest.path
+        guest.path = lambda text: Ignoring(real(text)) if "smp_affinity" in text else real(text)
+        (self.root / "proc/irq/42/smp_affinity_list").rmdir()
+        (self.root / "proc/irq/42/smp_affinity_list").write_text("0-16\n")
+        # IRQ 41 holds 0 from the first attempt; 42's write does not hold
+        with self.assertRaisesRegex(stacks.StackError, "IRQ 42 \\(mlx5_comp1\\): smp_affinity_list is '0-16' after "
+                                                       "writing 1"):
+            case.stack_platform.pin_queue_irqs(guest, self.PCI, [0, 1])
+
+    def test_offload_state_as_ethtool_prints_it(self):
+        guest = self.guest()
+        guest.call = lambda argv, name="", seconds=30, check=True: ETHTOOL_K
+        state = case.stack_platform.offload_state(guest, "enp0s3")
+        self.assertEqual(state["tx-checksum-ipv4"], "off [fixed]")
+        self.assertEqual(state["generic-receive-offload"], "on")
+        self.assertEqual(len(state), 8)
+        guest.call = lambda *_, **__: "Features for enp0s3:\n"
+        with self.assertRaisesRegex(stacks.StackError, "reported no feature"):
+            case.stack_platform.offload_state(guest, "enp0s3")
+
+    def test_a_linux_case_pins_its_irqs_and_every_case_records_offloads(self):
+        record = self.run_case(case_spec("linux", 2), FakePlugin())
+        self.assertTrue(record["passed"], record)
+        irqs = record["server_irqs"]
+        self.assertEqual(irqs["cpus"], [0, 1])
+        self.assertEqual({p["cpu"] for p in irqs["pinned"].values()}, {0, 1})
+        self.assertEqual(irqs["after_client"], {irq: str(p["cpu"]) for irq, p in irqs["pinned"].items()})
+        for side in ("server", "client"):
+            self.assertEqual(set(record["offloads"][side]), set(case.stack_platform.OFFLOAD_FEATURES.values()))
+        # read-only on the server VF, and the client's own settings come before its record
+        calls = self.system.calls
+        self.assertIn(["ethtool", "-k", "enp0s3"], calls)
+        self.assertFalse([c for c in calls if c[:2] == ["ethtool", "-K"] and "enp0s3" in c])
+        self.assertIn(["ip", "netns", "exec", case.CLIENT_NAMESPACE, "ethtool", "-k", "enp0s4"], calls)
+
+    def test_a_userspace_stack_records_offloads_and_pins_nothing(self):
+        self.hugepages("iip")
+        record = self.run_case(case_spec("iip", 2), FakePlugin(NO_SOCKET))
+        self.assertTrue(record["passed"], record)
+        self.assertNotIn("server_irqs", record)
+        self.assertIn("server", record["offloads"])
+        self.assertEqual({self.affinity(irq) for irq in SERVER_IRQS["completions"]}, {"0-16"})
+
+    def test_an_irq_moved_during_the_client_phase_fails_the_case(self):
+        root = self.root
+
+        class Moving(FakePlugin):
+            def client(self, ctx):
+                (root / "proc/irq/42/smp_affinity_list").write_text("9\n")
+                return super().client(ctx)
+
+        record = self.run_case(case_spec("linux", 2), Moving())
+        self.assertFalse(record["passed"])
+        self.assertIn("server VF IRQ 42 moved to CPUs 9 during the client phase (pinned to 1)", record["problems"])
+
+    def test_missing_completion_irqs_fail_a_linux_case_loudly(self):
+        (self.root / "proc/interrupts").write_text(interrupts(self.PCI, 40, (41,)))
+        record = self.run_case(case_spec("linux", 2), FakePlugin())
+        self.assertFalse(record["passed"])
+        self.assertIn("1 completion IRQs for 2 queues", record["error"])
 
 
 class CancellationTest(CaseTestBase):

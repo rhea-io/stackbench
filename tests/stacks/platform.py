@@ -7,17 +7,24 @@ every resource it creates, which its cleanup releases in reverse order:
     add_namespace(name)         a new network namespace
     mount_hugetlbfs(path, kib)  a hugetlbfs mount (files created in it are removed)
     load_caladan(modules)       Caladan's fake_idle and ksched (unloaded ksched first)
+
+It also reads what the case records of the VFs: their offload state
+(offload_state(), read-only) and, for a kernel stack's server, pins the
+server VF's completion IRQs to the owners' CPUs (pin_queue_irqs()).
 """
 import json
 import re
 
-from . import (DPDK, HUGEPAGE_MOUNTS, HUGEPAGES, PREFIX, RDMA_MODULES, SERVER_ADDRESS, native_owners, require)
+from . import (DPDK, HUGEPAGE_MOUNTS, HUGEPAGES, PREFIX, RDMA_MODULES, SERVER_ADDRESS, StackError, native_owners,
+               require)
 from .native import MTCP_NAMESPACE, MTCP_PORT
 
 GVISOR_OFFLOADS = ("tso", "gso", "gro", "lro")
 OFFLOAD_FEATURES = {"tso": "tcp-segmentation-offload", "gso": "generic-segmentation-offload",
                     "gro": "generic-receive-offload", "lro": "large-receive-offload", "tx": "tx-checksumming"}
 CALADAN_SYSCTLS = ("vm.max_map_count=16777216", "kernel.shm_rmid_forced=1")
+# A /proc/interrupts line of an mlx5 completion vector: IRQ, channel, PCI address.
+COMPLETION_IRQ = re.compile(r"^\s*(\d+):.*\smlx5_comp(\d+)@pci:(\S+)\s*$")
 
 
 def offloads_off(guest, interface, offloads, prefix=()):
@@ -29,6 +36,68 @@ def offloads_off(guest, interface, offloads, prefix=()):
         feature = OFFLOAD_FEATURES[offload]
         require(re.search(rf"^{feature}: off(?: \[fixed\])?$", features, re.M),
                 f"{interface}: {feature} is not off")
+
+
+def offload_state(guest, interface, prefix=()):
+    """What `ethtool -k <interface>` reports (in a namespace through <prefix>):
+    {feature: state}, the state as printed ('on', 'off [fixed]', ...). Read-only."""
+    text = guest.call([*prefix, "ethtool", "-k", interface], "ethtool-features")
+    features = {}
+    for line in text.splitlines():
+        name, separator, state = line.strip().partition(":")
+        if separator and state.strip() and not line.startswith("Features for"):
+            features[name] = state.strip()
+    require(features, f"{interface}: ethtool -k reported no feature")
+    return features
+
+
+def completion_irqs(guest, pci):
+    """The mlx5 completion IRQs of the device at <pci>, {channel: IRQ}, from
+    /proc/interrupts, each one of the device's MSI vectors (its msi_irqs) and
+    their channels numbered 0 to n-1."""
+    msi = guest.path(f"/sys/bus/pci/devices/{pci}/msi_irqs")
+    require(msi.is_dir(), f"{pci} has no msi_irqs")
+    vectors = {int(entry.name) for entry in msi.iterdir()}
+    found = {}
+    for line in guest.path("/proc/interrupts").read_text().splitlines():
+        match = COMPLETION_IRQ.match(line)
+        if not match or match.group(3) != pci:
+            continue
+        irq, channel = int(match.group(1)), int(match.group(2))
+        require(irq in vectors, f"{pci}: IRQ {irq} (mlx5_comp{channel}) is not one of its MSI vectors")
+        require(channel not in found, f"{pci}: mlx5_comp{channel} on IRQs {found.get(channel)} and {irq}")
+        found[channel] = irq
+    require(found, f"{pci}: no mlx5_comp IRQ in /proc/interrupts")
+    require(sorted(found) == list(range(len(found))),
+            f"{pci}: completion channels {sorted(found)} are not 0 to {len(found) - 1}")
+    return found
+
+
+def pin_queue_irqs(guest, pci, cpus):
+    """Pin the completion IRQs of the device at <pci> to <cpus>, one per queue:
+    mlx5e's channel i completes on vector i, so vector k goes to
+    cpus[k % len(cpus)], those beyond the queues too (mlx5 allocates vectors
+    per CPU, not per channel). Each write is read back; any mismatch, or fewer
+    vectors than queues, fails. Returns {IRQ: {channel, cpu}}."""
+    irqs = completion_irqs(guest, pci)
+    require(len(irqs) >= len(cpus), f"{pci}: {len(irqs)} completion IRQs for {len(cpus)} queues")
+    pinned = {}
+    for channel, irq in sorted(irqs.items()):
+        cpu = cpus[channel % len(cpus)]
+        path = guest.path(f"/proc/irq/{irq}/smp_affinity_list")
+        try:
+            path.write_text(f"{cpu}\n")
+            now = path.read_text().strip()
+        except OSError as error:
+            raise StackError(f"IRQ {irq} (mlx5_comp{channel}): pinning to CPU {cpu}: {error}") from None
+        require(now == str(cpu), f"IRQ {irq} (mlx5_comp{channel}): smp_affinity_list is {now!r} after writing {cpu}")
+        pinned[str(irq)] = dict(channel=channel, cpu=cpu)
+    return pinned
+
+
+def irq_affinity(guest, irqs):
+    """The smp_affinity_list of each IRQ in <irqs>: {IRQ: CPU list as the kernel prints it}."""
+    return {irq: guest.path(f"/proc/irq/{irq}/smp_affinity_list").read_text().strip() for irq in irqs}
 
 
 def server_interface(stack, owners, guest, interface):
