@@ -6,20 +6,29 @@ A plugin supplies only what Xylem sends: per Workload its protocol and its
 threads on the peer CPUs; the connections; one pending request per connection;
 unlimited latency sampling; the traffic policy; the durations) and the sweep:
 per workload, a closed loop at each concurrency of SWEEP, then a Poisson open
-loop offered OPEN_LOOP_FRACTION of the workload's closed-loop peak. Each point
-runs a warmup and a measured window. The measured window's load-loop
-timestamps become a measure window (Context.record_measure_window) and its
-record a point of measure.json's results.
+loop offered OPEN_LOOP_FRACTION of the workload's closed-loop peak. The open
+loop runs Xylem's group dispatch (each thread's one arrival process sends on
+its longest-idle connection) over connections sized from the closed loop
+(open_loop_sizing). Each point runs a warmup and a measured window. The
+measured window's load-loop timestamps become a measure window
+(Context.record_measure_window) and its record a point of measure.json's
+results.
 
 Every run is judged from Xylem's JSON (its verdict, validity checks,
-thresholds and requests), not only its exit status, which must agree with the
-verdict. A point is valid only if its run was clean: exit status 0, verdict
-"pass", every check ok, no request errors, timeouts or failures, completed
-requests and throughput. Every point record carries `valid`, `exit_status`,
-`verdict`, `validity`, `thresholds` and `requests`. A problem stops the sweep,
-except what the interim open-loop policy (open_loop_tolerates) lets it pass;
-problems accumulate, later ones (returned or raised) beside earlier ones, and
-fail the case.
+thresholds, requests and dispatch), not only its exit status, which must agree
+with the verdict. A point is valid only if its run was clean: exit status that
+of its verdict, every check ok, no request errors, timeouts or failures,
+completed requests and throughput. Every point record carries `valid`,
+`exit_status`, `verdict`, `validity`, `thresholds` and `requests`. A problem
+stops the sweep; problems accumulate, later ones (returned or raised) beside
+earlier ones, and fail the case.
+
+An open loop's arrival conformance has no hard limit: Xylem's failed
+ARRIVAL_CHECKS of an open-loop run (warmup or window) are a deviation, not a
+problem. Each open-loop point carries its `sizing`, its `arrival` block
+(arrival()) and `deviation` with its failed `deviation_checks`; every
+deviation also goes into the results' `deviations` (window, phase, checks,
+arrival), each to be explained, and the sweep goes on.
 
 A stack adds its own part to each measured window through Context.load_hook
 (a StackHook): its per-owner counters in the point record and its problems in
@@ -44,9 +53,16 @@ WARMUP_SECONDS, WINDOW_SECONDS = 10, 30
 GRACE_SECONDS = 20
 KILL_SECONDS = 10
 CLOSED_LOOP, POISSON = "closed-loop", "poisson"
-# Per workload: (traffic policy, concurrency = threads x connections per thread), in order.
+# Per workload: (traffic policy, concurrency = threads x connections per thread), in order;
+# an open loop's is its fewest connections (open_loop_sizing).
 SWEEP = ((CLOSED_LOOP, 1), (CLOSED_LOOP, 8), (CLOSED_LOOP, 32), (CLOSED_LOOP, 128), (POISSON, 32))
 OPEN_LOOP_FRACTION = 0.5
+# An open loop's connections over the requests it keeps in flight (rate x latency).
+OPEN_LOOP_HEADROOM = 4
+# Xylem's dispatch of a closed loop and of an open loop.
+CONNECTION_DISPATCH, GROUP_DISPATCH = "connection", "group"
+# Xylem's validity checks of an open loop's arrivals against its schedule.
+ARRIVAL_CHECKS = ("late_sends", "unsent")
 # The most load threads, each on a peer CPU of its own.
 LOAD_THREADS = 4
 # Xylem's exit status of each verdict.
@@ -126,7 +142,8 @@ def toml(value):
 
 
 def profile(name, target, workload, threads, connections, policy, rate, duration, output):
-    """Xylem's profile of one run: one traffic group of `connections` per thread on `threads`."""
+    """Xylem's profile of one run: one traffic group of `connections` per thread on `threads`;
+    a `rate` makes an open loop of group dispatch."""
     bad = [key for key in workload.config if not (isinstance(key, str) and KEY.fullmatch(key))]
     if bad:
         raise ValueError(f"protocol_config keys {bad} are not bare TOML keys")
@@ -138,7 +155,7 @@ def profile(name, target, workload, threads, connections, policy, rate, duration
              *(f"{key} = {toml(value)}" for key, value in workload.config.items()),
              "[traffic_groups.sampling_policy]", 'type = "unlimited"',
              "[traffic_groups.traffic_policy]", f"type = {toml(policy)}",
-             *([f"rate = {toml(float(rate))}"] if rate is not None else []),
+             *([f"rate = {toml(float(rate))}", f"dispatch = {toml(GROUP_DISPATCH)}"] if rate is not None else []),
              "[output]", 'format = "json"', f"file = {toml(str(output))}"]
     return "\n".join(lines) + "\n"
 
@@ -151,6 +168,26 @@ def load_threads(peer, concurrency):
     if len(peer) < count:
         raise ValueError(f"{count} load threads need {count} peer CPUs, the stack has {len(peer)}")
     return list(peer[:count])
+
+
+def open_loop_sizing(rate, closed, minimum, threads):
+    """The connections of an open loop offered `rate` on `threads` load threads: OPEN_LOOP_HEADROOM
+    times the requests Little's law keeps in flight (rate x mean latency), at least `minimum`,
+    rounded up to whole connections per thread. The latency is that of the reference, the lowest
+    concurrency of `closed` (valid closed-loop points: window, concurrency, throughput_rps, mean_us)
+    that reached the rate. Returns the sizing record."""
+    reached = [point for point in closed if point["throughput_rps"] >= rate]
+    if not reached:
+        raise ValueError(f"no valid closed-loop point reached the offered rate {rate}")
+    reference = min(reached, key=lambda point: point["concurrency"])
+    if not reference["mean_us"] > 0:
+        raise ValueError(f"{reference['window']}: no mean latency to size an open loop by")
+    in_flight = rate * reference["mean_us"] / 1e6
+    needed = max(minimum, math.ceil(OPEN_LOOP_HEADROOM * rate * reference["mean_us"] / 1e6))
+    per_thread = -(-needed // threads)
+    return dict(offered_rps=rate, reference=dict(reference), in_flight=in_flight, headroom=OPEN_LOOP_HEADROOM,
+                minimum=minimum, threads=threads, connections_per_thread=per_thread,
+                connections=per_thread * threads)
 
 
 # -- Xylem's results ----------------------------------------------------------
@@ -178,20 +215,29 @@ def checks(result, key, required):
     return found
 
 
-def summary(result):
-    """What the harness reads of a run's results: throughput, latency, requests and the verdict
-    with its validity checks and thresholds. Raises ValueError (or KeyError, TypeError) on any
-    missing or invalid field and on a verdict its checks contradict."""
+def summary(result, dispatch):
+    """What the harness reads of a run's results: throughput, latency, requests, send lag, the
+    traffic group's dispatch (which must be `dispatch`) and the verdict with its validity checks
+    and thresholds. Raises ValueError (or KeyError, TypeError) on any missing or invalid field,
+    on another dispatch and on a verdict its checks contradict."""
     data = result["global"]
-    requests, latency = data["requests"], data["latency"]
-    if type(requests) is not dict:
-        raise ValueError("invalid requests")
-    counts = [requests[key] for key in ("errors", "timed_out", "failed", "completed")]
-    if any(type(value) is not int or value < 0 for value in counts):
+    requests, latency, send_lag = data["requests"], data["latency"], data["send_lag"]
+    if type(requests) is not dict or type(send_lag) is not dict:
+        raise ValueError("invalid requests or send lag")
+    counts = [requests[key] for key in ("errors", "timed_out", "failed", "completed", "sent", "late_sends",
+                                        "unsent")]
+    if any(type(value) is not int or value < 0 for value in counts) or type(requests["unsent_capped"]) is not bool:
         raise ValueError("invalid request counts")
-    metrics = [data["throughput_rps"], latency["p50_us"], latency["p99_us"], latency["p999_us"]]
+    metrics = [data["throughput_rps"], latency["p50_us"], latency["p99_us"], latency["p999_us"], latency["mean_us"]]
     if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0 for value in metrics):
         raise ValueError("invalid throughput or latency")
+    # Xylem leaves out a traffic group that recorded no request.
+    groups = result["traffic_groups"]
+    if type(groups) is not list or len(groups) > 1 or (not groups and requests["completed"]):
+        raise ValueError("invalid traffic_groups")
+    found = groups[0]["dispatch"] if groups else None
+    if groups and found != dispatch:
+        raise ValueError(f"dispatch {found!r}, not the profile's {dispatch!r}")
     verdict = result["verdict"]
     if verdict not in EXIT_STATUS:
         raise ValueError(f"unknown verdict {verdict!r}")
@@ -202,22 +248,41 @@ def summary(result):
     if verdict != expected:
         raise ValueError(f"verdict {verdict!r} contradicts its checks ({expected!r})")
     return dict(throughput_rps=metrics[0], p50_us=metrics[1], p99_us=metrics[2], p999_us=metrics[3],
-                requests=requests, verdict=verdict, validity=validity, thresholds=thresholds)
+                mean_us=metrics[4], requests=requests, send_lag=send_lag, dispatch=found, verdict=verdict,
+                validity=validity, thresholds=thresholds)
 
 
-def issues(code, run):
+def deviation_checks(run, open_loop):
+    """An open-loop run's deviation: its failed ARRIVAL_CHECKS, verbatim."""
+    return [check for check in run["validity"] if open_loop and not check["ok"] and check["check"] in ARRIVAL_CHECKS]
+
+
+def arrival(run, rate):
+    """An open-loop run's arrival conformance: its dispatch, achieved against offered rate, late
+    sends (Xylem's late_sends / sent) and unsent ones (unsent / (sent + unsent)), its send lag
+    and Xylem's validity checks, verbatim."""
+    requests = run["requests"]
+    sent, late, unsent = requests["sent"], requests["late_sends"], requests["unsent"]
+    return dict(dispatch=run["dispatch"], offered_rps=rate, achieved_rps=run["throughput_rps"],
+                achieved_ratio=run["throughput_rps"] / rate, sent=sent, late_sends=late,
+                late_fraction=late / sent if sent else None, unsent=unsent,
+                unsent_fraction=unsent / (sent + unsent) if sent + unsent else None,
+                unsent_capped=requests["unsent_capped"], send_lag=run["send_lag"], validity=run["validity"])
+
+
+def issues(code, run, open_loop):
     """What is wrong with a readable run, as (kind, text): an exit status other than its
-    verdict's, each failed validity check (kind "late_sends" or "validity") and threshold,
+    verdict's, each failed validity check (but an open loop's deviation_checks) and threshold,
     request errors, timeouts or failures or none completed, zero throughput."""
     found = []
     if code != EXIT_STATUS[run["verdict"]]:
         found.append(("exit", f"xylem exited with status {code}"))
+    deviation = deviation_checks(run, open_loop)
     for check in run["validity"]:
-        if not check["ok"]:
+        if not check["ok"] and check not in deviation:
             group = "" if check.get("group") is None else f"{{group={check['group']}}}"
             reason = check.get("reason") or f"observed {check.get('observed')}, limit {check.get('limit')}"
-            found.append(("late_sends" if check["check"] == "late_sends" else "validity",
-                          f"invalid run: {check['check']}{group}: {reason}"))
+            found.append(("validity", f"invalid run: {check['check']}{group}: {reason}"))
     for check in run["thresholds"]:
         if not check["ok"]:
             found.append(("threshold", f"threshold failed: {check['metric']}: {check['expression']} "
@@ -229,17 +294,6 @@ def issues(code, run):
     if run["throughput_rps"] == 0:
         found.append(("throughput", "zero throughput"))
     return found
-
-
-def open_loop_tolerates(policy, found):
-    """The interim open-loop policy: an open-loop run whose only issue is the late_sends
-    validity check (more than Xylem's 1% of sends over 100 us behind schedule) is kept and
-    the sweep goes on: a warmup's is a warning, a measured window's an invalid point and a
-    problem of the case. Every other issue stops the sweep.
-    Seam: the final policy judges an open-loop point on Xylem's group-level open-loop
-    dispatch (its late fraction and achieved against offered rate, no hard threshold,
-    every deviation explained) and replaces this one."""
-    return policy != CLOSED_LOOP and bool(found) and all(kind == "late_sends" for kind, _ in found)
 
 
 def describe(found, log):
@@ -254,18 +308,18 @@ class Stop(Exception):
 
 
 class Sweep:
-    """One case's measurement: points, warnings and problems, published to measure.json
+    """One case's measurement: points, deviations and problems, published to measure.json
     on every change (Context.measure_results)."""
 
     def __init__(self, ctx, name, port):
         self.ctx, self.name, self.port = ctx, name, port
-        self.points, self.warnings, self.problems = [], [], []
+        self.points, self.deviations, self.problems = [], [], []
         self.hook = ctx.load_hook
         self.settings = ctx.config["measure"]
         self.xylem = Path(ctx.paths["roots"][LOAD_ROOT]) / XYLEM
 
     def publish(self):
-        self.ctx.measure_results(points=self.points, warnings=self.warnings, problems=self.problems)
+        self.ctx.measure_results(points=self.points, deviations=self.deviations, problems=self.problems)
 
     def problem(self, text):
         self.problems.append(text)
@@ -274,6 +328,12 @@ class Sweep:
     def stop(self, text):
         self.problem(text)
         raise Stop(text)
+
+    def deviation(self, window, phase, run, rate, checks):
+        """Records an open-loop run's deviation (its failed arrival checks), if any."""
+        if checks:
+            self.deviations.append(dict(window=window, phase=phase, checks=checks, arrival=arrival(run, rate)))
+            self.publish()
 
     def execute(self, workload, label, threads, connections, policy, rate, duration):
         """One Xylem run: (exit status, output tail, its parsed JSON or None, why not)."""
@@ -297,23 +357,20 @@ class Sweep:
     def warmup(self, workload, window, threads, connections, policy, rate):
         code, log, result, error = self.execute(workload, f"{window}-warmup", threads, connections, policy, rate,
                                                 self.settings["warmup"])
+        open_loop = rate is not None
         try:
-            run = summary(result) if result is not None else None
+            run = summary(result, GROUP_DISPATCH if open_loop else CONNECTION_DISPATCH) if result is not None else None
         except (ValueError, KeyError, TypeError) as invalid:
             run, error = None, invalid
         if run is None:
             self.stop(self.unreadable(window, "warmup", code, log, error))
-        found = issues(code, run)
-        if open_loop_tolerates(policy, found):
-            self.warnings.append(dict(window=window, phase="warmup", problem=f"{window} warmup: "
-                                      f"{describe(found, log)}", exit_status=code, verdict=run["verdict"],
-                                      validity=run["validity"], requests=run["requests"]))
-            self.publish()
-        elif found:
+        self.deviation(window, "warmup", run, rate, deviation_checks(run, open_loop))
+        found = issues(code, run, open_loop)
+        if found:
             self.stop(f"{window} warmup: {describe(found, log)}")
 
-    def measured(self, workload, window, threads, connections, policy, rate, concurrency):
-        """The measured window's point, or None if its run gave none."""
+    def measured(self, workload, window, threads, connections, policy, rate, concurrency, sizing):
+        """The measured window's point and run."""
         state = self.hook.begin(self.ctx, window) if self.hook else None
         code, log, result, error = self.execute(workload, f"{window}-window", threads, connections, policy, rate,
                                                 self.settings["window"])
@@ -327,12 +384,13 @@ class Sweep:
             self.problems.extend(stack_problems)
             self.stop(self.unreadable(window, "window", code, log, invalid))
         self.ctx.record_measure_window(window, start, end)
+        open_loop = rate is not None
         try:
-            run = summary(result)
+            run = summary(result, GROUP_DISPATCH if open_loop else CONNECTION_DISPATCH)
         except (ValueError, KeyError, TypeError) as invalid:
             self.problems.extend(stack_problems)
             self.stop(self.unreadable(window, "window", code, log, invalid))
-        found = issues(code, run)
+        found = issues(code, run, open_loop)
         requests = run["requests"]
         point = dict(workload.fields, mode=policy, concurrency=concurrency, offered_rate=rate,
                      throughput_rps=run["throughput_rps"], p50_us=run["p50_us"], p99_us=run["p99_us"],
@@ -340,41 +398,48 @@ class Sweep:
                      timed_out=requests["timed_out"], failed=requests["failed"], window=window,
                      valid=not found and not stack_problems, exit_status=code, verdict=run["verdict"],
                      validity=run["validity"], thresholds=run["thresholds"], requests=requests)
+        if open_loop:
+            checks = deviation_checks(run, open_loop)
+            point.update(sizing=sizing, arrival=arrival(run, rate), deviation=bool(checks), deviation_checks=checks)
+            self.deviation(window, "window", run, rate, checks)
         if self.hook:
             point["stack"] = stack
         self.points.append(point)
         self.problems.extend(stack_problems)
         self.publish()
-        if open_loop_tolerates(policy, found):
-            self.problem(f"{window} window: {describe(found, log)}")
-        elif found:
+        if found:
             self.stop(f"{window} window: {describe(found, log)}")
-        elif stack_problems:
+        if stack_problems:
             raise Stop(stack_problems[0])
-        return point
+        return point, run
 
     def workload(self, workload):
-        peak = 0
+        # Its valid closed-loop points so far, for the open loop's rate and sizing.
+        closed = []
         for policy, concurrency in SWEEP:
             window = f"{workload.name}-{policy}-{concurrency}"
             phase = "warmup"
             try:
                 threads = load_threads(self.ctx.cpus["peer"], concurrency)
-                rate = None
+                rate = sizing = None
                 if policy != CLOSED_LOOP:
-                    if peak <= 0:
+                    if not closed:
                         raise ValueError("no valid closed-loop point to offer a fraction of")
-                    rate = peak * OPEN_LOOP_FRACTION
+                    rate = max(point["throughput_rps"] for point in closed) * OPEN_LOOP_FRACTION
+                    sizing = open_loop_sizing(rate, closed, concurrency, len(threads))
+                    concurrency = sizing["connections"]
+                    window = f"{workload.name}-{policy}-{concurrency}"
                 connections = concurrency // len(threads)
                 self.warmup(workload, window, threads, connections, policy, rate)
                 phase = "window"
-                point = self.measured(workload, window, threads, connections, policy, rate, concurrency)
+                point, run = self.measured(workload, window, threads, connections, policy, rate, concurrency, sizing)
             except Stop:
                 raise
             except Exception as error:
                 self.stop(f"{window} {phase}: {type(error).__name__}: {error}")
             if policy == CLOSED_LOOP and point["valid"]:
-                peak = max(peak, point["throughput_rps"])
+                closed.append(dict(window=window, concurrency=concurrency, throughput_rps=point["throughput_rps"],
+                                   mean_us=run["mean_us"]))
 
     def sweep(self, workloads):
         self.publish()

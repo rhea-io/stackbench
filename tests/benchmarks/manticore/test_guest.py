@@ -58,6 +58,15 @@ BODIES = dict(term00=body([{"id": 1}, {"id": 2}]),
               rows00=body([{"id": 1, "title": "a b"}, {"id": 2, "title": "a"}], ("id", "title")))
 OK = json.dumps([{"total": 0, "error": "", "warning": ""}])
 
+# Xylem's send lag and request counts of a clean run, and its traffic group of `profile`.
+SEND_LAG = dict(sample_count=48, mean_us=4.0, p99_us=20.0, max_us=40.0, late_threshold_us=100.0)
+REQUESTS = dict(sent=48, completed=47, errors=0, timed_out=0, failed=0, late_sends=0, unsent=0, unsent_capped=False)
+
+
+def groups(profile):
+    group = profile["traffic_groups"][0]
+    return [dict(name=group["name"], dispatch=group["traffic_policy"].get("dispatch", "connection"))]
+
 # A fake searchd: the HTTP listener of its configuration answering the tiny workload
 # (FAKE_WRONG: a wrong term00 on every other connection; FAKE_KEEP_OPEN: never closes
 # after Connection: close), the statistics file of MANTICORE_MUX_STATS, a refusal of
@@ -228,11 +237,14 @@ class MeasureTest(unittest.TestCase):
                                      actual_load_loop_end_unix_us=1700000030000000),
                   "verdict": "pass", "validity": [], "thresholds": [],
                   "global": dict(throughput_rps=100 + len(self.profiles),
-                                 latency=dict(p50_us=1, p99_us=2, p999_us=3),
-                                 requests=dict(completed=0 if self.failure == "zero" else 10,
+                                 latency=dict(p50_us=1, p99_us=2, p999_us=3, mean_us=2),
+                                 send_lag=SEND_LAG,
+                                 requests=dict(sent=10, completed=0 if self.failure == "zero" else 10,
                                                errors=1 if self.failure == "errors" else 0,
                                                timed_out=1 if self.failure == "timed_out" else 0,
-                                               failed=1 if self.failure == "failed" else 0))}
+                                               failed=1 if self.failure == "failed" else 0, late_sends=0, unsent=0,
+                                               unsent_capped=False)),
+                  "traffic_groups": groups(profile)}
         Path(profile["output"]["file"]).write_text(json.dumps(result))
         return (1 if self.failure == "exit" else 0), "failed"
 
@@ -262,6 +274,9 @@ class MeasureTest(unittest.TestCase):
                 self.assertNotIn(" ", group["protocol_config"]["path"])
             self.assertEqual(points[-1]["offered_rate"], max(p["throughput_rps"] for p in points[:4]) / 2)
             self.assertEqual(profiles[-1]["traffic_groups"][0]["traffic_policy"]["rate"], points[-1]["offered_rate"])
+            self.assertEqual([p["traffic_groups"][0]["traffic_policy"].get("dispatch") for p in profiles],
+                             [None] * 8 + ["group"] * 2)
+            self.assertEqual((points[-1]["sizing"]["connections"], points[-1]["deviation"]), (32, False))
 
     def test_failures(self):
         for failure, expected in (("exit", "exited"), ("errors", "errors 1"), ("timed_out", "timed_out 1"),
@@ -323,8 +338,10 @@ class MeasureContractTest(unittest.TestCase):
         result = {"experiment": {"actual_load_loop_start_unix_us": 1700000000123456,
                                  "actual_load_loop_end_unix_us": 1700000030123456},
                   "verdict": "pass", "validity": [], "thresholds": [],
-                  "global": {"throughput_rps": throughput, "latency": {"p50_us": 7, "p99_us": 19, "p999_us": 31},
-                             "requests": {"sent": 48, "completed": 47, "errors": 0, "timed_out": 0, "failed": 0}}}
+                  "global": {"throughput_rps": throughput,
+                             "latency": {"p50_us": 7, "p99_us": 19, "p999_us": 31, "mean_us": 9},
+                             "send_lag": SEND_LAG, "requests": dict(REQUESTS)},
+                  "traffic_groups": groups(profile)}
         if self.bad_output and (sql, group["traffic_policy"]["type"], concurrency, phase) == self.bad_output[0]:
             kind = self.bad_output[1]
             if callable(kind):
@@ -389,8 +406,9 @@ class MeasureContractTest(unittest.TestCase):
                     self.assertEqual(group["sampling_policy"]["type"], "unlimited")
                     self.assertEqual(group["traffic_policy"]["type"], mode)
                     if mode == "poisson":
-                        # xylem splits this group-wide rate across its connections.
-                        self.assertEqual(group["traffic_policy"]["rate"], 450 * (qi + 1))
+                        # xylem splits this group-wide rate across its threads, each sending on idle connections.
+                        self.assertEqual(group["traffic_policy"], dict(type="poisson", rate=450 * (qi + 1),
+                                                                       dispatch="group"))
                     path = group["protocol_config"]["path"]
                     self.assertEqual(group["protocol_config"]["method"], "GET")
                     self.assertEqual(urlsplit(path).path, "/sql")
@@ -494,13 +512,21 @@ class MeasureContractTest(unittest.TestCase):
                 self.assertEqual(windows[-1], ("window", f"id-{mode}-{concurrency}",
                                                 1700000000.123456, 1700000030.123456))
                 self.assertEqual(len(self.points), prior + 1)
-                self.assertEqual(self.points[-1], dict(query="id", mode=mode, concurrency=concurrency,
-                                                       offered_rate=offered_rate, throughput_rps=0,
-                                                       p50_us=7, p99_us=19, p999_us=31, completed=47,
-                                                       errors=0, timed_out=0, failed=0, window=windows[-1][1],
-                                                       valid=False, exit_status=0, verdict="pass", validity=[],
-                                                       thresholds=[], requests=dict(sent=48, completed=47, errors=0,
-                                                                                    timed_out=0, failed=0)))
+                expected = dict(query="id", mode=mode, concurrency=concurrency, offered_rate=offered_rate,
+                                throughput_rps=0, p50_us=7, p99_us=19, p999_us=31, completed=47, errors=0,
+                                timed_out=0, failed=0, window=windows[-1][1], valid=False, exit_status=0,
+                                verdict="pass", validity=[], thresholds=[], requests=REQUESTS)
+                if mode == "poisson":
+                    expected.update(
+                        sizing=dict(offered_rps=450, reference=dict(window="id-closed-loop-8", concurrency=8,
+                                                                    throughput_rps=900, mean_us=9),
+                                    in_flight=450 * 9 / 1e6, headroom=4, minimum=32, threads=4,
+                                    connections_per_thread=8, connections=32),
+                        arrival=dict(dispatch="group", offered_rps=450, achieved_rps=0, achieved_ratio=0.0, sent=48,
+                                     late_sends=0, late_fraction=0.0, unsent=0, unsent_fraction=0.0,
+                                     unsent_capped=False, send_lag=SEND_LAG, validity=[]),
+                        deviation=False, deviation_checks=[])
+                self.assertEqual(self.points[-1], expected)
                 self.assertEqual([event[1] for event in self.events if event[0] == "run"][-1],
                                  f"id-{mode}-{concurrency}-window")
 
@@ -911,11 +937,18 @@ class WholeCaseTest(unittest.TestCase):
                         experiment["actual_load_loop_start_unix_us"] = "1700000000123456"
                     elif bad == "reversed":
                         experiment["actual_load_loop_end_unix_us"] = 1700000000123455
+                group = profile["traffic_groups"][0]
                 result = {"experiment": experiment, "verdict": "pass", "validity": [], "thresholds": [],
-                          "global": {"throughput_rps": 100.0, "latency": {"p50_us": 1, "p99_us": 2, "p999_us": 3},
-                                     "requests": {"completed": 10, "errors": 0,
+                          "global": {"throughput_rps": 100.0,
+                                     "latency": {"p50_us": 1, "p99_us": 2, "p999_us": 3, "mean_us": 2},
+                                     "send_lag": {"sample_count": 10, "mean_us": 3.0, "p99_us": 9.0, "max_us": 12.0,
+                                                  "late_threshold_us": 100.0},
+                                     "requests": {"sent": 10, "completed": 10, "errors": 0,
                                                   "timed_out": int(os.environ.get("FAKE_XYLEM_TIMED_OUT", "0")),
-                                                  "failed": int(os.environ.get("FAKE_XYLEM_FAILED", "0"))}}}
+                                                  "failed": int(os.environ.get("FAKE_XYLEM_FAILED", "0")),
+                                                  "late_sends": 0, "unsent": 0, "unsent_capped": False}},
+                          "traffic_groups": [{"name": group["name"],
+                                              "dispatch": group["traffic_policy"].get("dispatch", "connection")}]}
                 if profile["experiment"]["duration"] != "10s":
                     if os.environ.get("FAKE_XYLEM_FAILED_WINDOW"):
                         result["global"]["requests"]["failed"] = 1
@@ -926,11 +959,11 @@ class WholeCaseTest(unittest.TestCase):
                         result["global"]["latency"]["p99_us"] = None
                     elif bad == "missing-count":
                         del result["global"]["requests"]["completed"]
-                    group = profile["traffic_groups"][0]
                     if os.environ.get("FAKE_XYLEM_FAILED_AND") and "4655" not in group["protocol_config"]["path"]:
                         result["global"]["requests"]["failed"] = 1
                     late = group["traffic_policy"]["type"] == "poisson" and os.environ.get("FAKE_XYLEM_LATE_SENDS")
                     if late:
+                        result["global"]["requests"]["late_sends"] = 2
                         result.update(verdict="invalid_run", validity=[
                             {"check": "unsent", "group": "manticore", "observed": 0.0, "limit": 0.001, "ok": True},
                             {"check": "late_sends", "group": "manticore", "observed": 0.2, "limit": 0.01, "ok": False,
@@ -1015,8 +1048,9 @@ class WholeCaseTest(unittest.TestCase):
                                                              errors=0, timed_out=0, failed=0,
                                                              window="id-closed-loop-1", valid=False,
                                                              exit_status=0, verdict="pass", validity=[],
-                                                             thresholds=[], requests=dict(completed=10, errors=0,
-                                                                                          timed_out=0, failed=0))])
+                                                             thresholds=[], requests=dict(sent=10, completed=10, errors=0,
+                                                                                          timed_out=0, failed=0, late_sends=0,
+                                                                                          unsent=0, unsent_capped=False))])
 
     def test_whole_measure_invalid_data_retains_only_window(self):
         for bad in ("invalid-latency", "missing-count"):
@@ -1059,31 +1093,33 @@ class WholeCaseTest(unittest.TestCase):
                 self.assertEqual(result["windows"], [])
                 self.assertEqual(result["results"]["points"], [])
 
-    def test_whole_measure_late_sends_keep_an_invalid_point_and_fail_case(self):
+    def test_whole_measure_late_sends_are_deviations_of_a_passing_case(self):
         record, out = self.run_case("linux-1", dict(FAKE_XYLEM_LATE_SENDS="1"), measure=True)
-        self.assertFalse(record["passed"])
-        late = [p for p in record["problems"] if "late_sends" in p]
-        self.assertEqual([p.split(":")[0] for p in late], ["id-poisson-32 window", "and00-poisson-32 window"])
+        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
         result = json.loads((out.parent / "measure.json").read_text())
         points = result["results"]["points"]
-        self.assertEqual((len(points), len(result["windows"])), (10, 10))
-        self.assertEqual([p["window"] for p in points if not p["valid"]], ["id-poisson-32", "and00-poisson-32"])
-        invalid = points[4]
-        self.assertEqual((invalid["exit_status"], invalid["verdict"], invalid["requests"]["completed"]),
-                         (3, "invalid_run", 10))
-        self.assertEqual([c["check"] for c in invalid["validity"] if not c["ok"]], ["late_sends"])
-        self.assertEqual(result["results"]["problems"], late)
+        self.assertEqual((len(points), len(result["windows"]), result["results"]["problems"]), (10, 10, []))
+        self.assertTrue(all(p["valid"] for p in points))
+        self.assertEqual([p["window"] for p in points if p.get("deviation")], ["id-poisson-32", "and00-poisson-32"])
+        late = points[4]
+        self.assertEqual((late["exit_status"], late["verdict"], late["requests"]["completed"]), (3, "invalid_run", 10))
+        self.assertEqual([c["check"] for c in late["deviation_checks"]], ["late_sends"])
+        self.assertEqual((late["arrival"]["dispatch"], late["arrival"]["late_fraction"], late["arrival"]["validity"]),
+                         ("group", 0.2, late["validity"]))
+        self.assertEqual([(d["window"], d["phase"], d["checks"], d["arrival"]) for d in result["results"]["deviations"]],
+                         [(p["window"], "window", p["deviation_checks"], p["arrival"]) for p in (points[4], points[9])])
 
-    def test_whole_measure_later_failure_joins_earlier_problems(self):
+    def test_whole_measure_deviation_stays_beside_a_later_failure(self):
         record, out = self.run_case("linux-1", dict(FAKE_XYLEM_LATE_SENDS="1", FAKE_XYLEM_FAILED_AND="1"),
                                     measure=True)
         self.assertFalse(record["passed"])
-        self.assertTrue(record["problems"][0].startswith("id-poisson-32 window: invalid run: late_sends"), record)
-        self.assertTrue(record["problems"][1].startswith("and00-closed-loop-1 window: errors 0, timed_out 0, "
+        self.assertEqual(len(record["problems"]), 1, record)
+        self.assertTrue(record["problems"][0].startswith("and00-closed-loop-1 window: errors 0, timed_out 0, "
                                                          "failed 1"), record)
-        points = json.loads((out.parent / "measure.json").read_text())["results"]["points"]
-        self.assertEqual([(p["window"], p["valid"]) for p in points[4:]], [("id-poisson-32", False),
-                                                                           ("and00-closed-loop-1", False)])
+        result = json.loads((out.parent / "measure.json").read_text())["results"]
+        self.assertEqual([(p["window"], p["valid"]) for p in result["points"][4:]], [("id-poisson-32", True),
+                                                                                     ("and00-closed-loop-1", False)])
+        self.assertEqual([d["window"] for d in result["deviations"]], ["id-poisson-32"])
 
     def test_whole_measure_load_failure_fails_case(self):
         record, out = self.run_case("linux-1", dict(FAKE_XYLEM_FAIL="1"), measure=True)
