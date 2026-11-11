@@ -22,10 +22,11 @@ PLUGIN = plugins.load("ntcp-lab")
 HOST = type(PLUGIN).budget.__globals__
 CASES = {c.name: c for c in planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4], flamegraphs=True)}
 
+# dpdk_echo's USAGE at ntcp 493a077, its first line
 USAGE = ("usage: dpdk_echo --dev DEVARGS [--eal ARG]... --ip A.B.C.D [--ip ...] --prefix LEN "
          "[--gateway A.B.C.D] [--neighbor A.B.C.D=MAC]... --server IP:PORT [--connections N] "
-         "[--duration SECS] [--isolate] [--rx-timestamps] [--cpu N]... "
-         "[--members N [--steering auto|rules|rss|none]]")
+         "[--duration SECS] [--request-size OCTETS] [--isolate] [--rx-timestamps] [--cpu N]... "
+         "[--members N [--steering auto|rules|rss|none]] [--secret-from-urandom]")
 
 
 class PlanTest(unittest.TestCase):
@@ -50,9 +51,13 @@ class PlanTest(unittest.TestCase):
         serve = PLUGIN.budget(CASES["ntcp"])
         config = PLUGIN.guest_config(CASES["ntcp"], {})
         seconds = config["seconds"]
-        # the client phase covers every run and its kill
-        self.assertGreaterEqual(serve.client, HOST["RUNS"] * (seconds["run"] + seconds["kill"]))
+        # the client phase covers every run, its kill and the peer's snapshots around it, each of
+        # two bounded commands
+        self.assertGreaterEqual(serve.client,
+                                HOST["RUNS"] * (seconds["run"] + seconds["kill"] + 2 * seconds["snapshot"]))
+        self.assertGreater(seconds["snapshot"], 2 * seconds["command"])
         self.assertGreater(seconds["run"], config["duration"] + 30)
+        self.assertEqual((HOST["RUNS"], serve.client), (20, 3430))
         self.assertEqual(seconds["matrix"], serve.client)
         self.assertEqual((config["duration"], config["connections"]), (10, 16))
         for case in CASES.values():
@@ -123,6 +128,7 @@ class BuildTest(unittest.TestCase):
         for built, message in (
                 (self.built(executable=False), "is not an executable"),
                 (self.built(usage=USAGE.replace(" [--isolate]", "")), r"lists no \['--isolate'\]"),
+                (self.built(usage=USAGE.replace(" [--request-size OCTETS]", "")), r"lists no \['--request-size'\]"),
                 (self.built(usage=USAGE.replace("auto|rules|rss|none", "auto|rss")), "auto|rules|rss|none"),
                 (self.built(usage=USAGE.replace("--members N ", "--members-of N ")), "--members"),
                 (self.built(passthru=("backendLibs",)), "the variant has no custom_dpdk"),

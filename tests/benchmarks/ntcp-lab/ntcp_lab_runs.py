@@ -1,8 +1,12 @@
 """ntcp-lab's dpdk_echo matrix: every run's name, what it requests and its argv.
 
-In order: --members 2 and 4 under --steering none, rss, rules and auto; --members 4
+In order: --members 1, 2 and 4 under --steering none, rss, rules and auto; --members 4
 --steering rules --isolate with a --neighbor entry for the peer; the per-address
-mode (no --members) with one --ip per member, the server address first. Every run
+mode (no --members) with one --ip per member, the server address first; then the
+TSO runs, the same argv plus --request-size 65536 (dpdk_echo's requests are 16
+octets by default, and only a write of more than a segment forms a TSO
+aggregate): --members 1 --steering auto, --members 4 under every steering and
+--members 4 --steering rules --isolate. Every run
 takes the server VF with mlx5's dv_flow_en=1, EAL --in-memory, the case's prefix,
 the echo peer as --server, and one --cpu per member from the server CPUs after the
 first one, which EAL's main lcore takes (dpdk_echo pins it to the first CPU of its
@@ -16,9 +20,15 @@ import ipaddress
 import itertools
 
 DEVICE_ARGS = "dv_flow_en=1"
-MEMBERS = (2, 4)
+MEMBERS = (1, 2, 4)
 STEERINGS = ("none", "rss", "rules", "auto")
 ISOLATE_MEMBERS = 4
+# dpdk_echo's --request-size: its default, and that of the TSO runs, named -64k.
+REQUEST_SIZE = 16
+TSO_REQUEST_SIZE = 65536
+TSO_SUFFIX = f"-{TSO_REQUEST_SIZE // 1024}k"
+# (members, steering) of the TSO runs beside the isolated one.
+TSO_RUNS = ((1, "auto"), *((4, s) for s in STEERINGS))
 # Networks of the per-address mode, one address each.
 ADDRESSES = 4
 # METRIC steering of each explicit mode (dpdk_echo's USAGE); auto reports its choice.
@@ -57,15 +67,19 @@ def address_connections(connections, count):
 
 
 def specs():
-    """(name, members, steering, isolate) of every run, in order; members None: the per-address mode."""
-    runs = [(f"members{n}-{s}", n, s, False) for n in MEMBERS for s in STEERINGS]
-    runs.append((f"members{ISOLATE_MEMBERS}-rules-isolate", ISOLATE_MEMBERS, "rules", True))
-    runs.append((f"per-address{ADDRESSES}", None, None, False))
+    """(name, members, steering, isolate, request_size) of every run, in order; members None: the
+    per-address mode."""
+    runs = [(f"members{n}-{s}", n, s, False, REQUEST_SIZE) for n in MEMBERS for s in STEERINGS]
+    runs.append((f"members{ISOLATE_MEMBERS}-rules-isolate", ISOLATE_MEMBERS, "rules", True, REQUEST_SIZE))
+    runs.append((f"per-address{ADDRESSES}", None, None, False, REQUEST_SIZE))
+    runs += [(f"members{n}-{s}{TSO_SUFFIX}", n, s, False, TSO_REQUEST_SIZE) for n, s in TSO_RUNS]
+    runs.append((f"members{ISOLATE_MEMBERS}-rules-isolate{TSO_SUFFIX}", ISOLATE_MEMBERS, "rules", True,
+                 TSO_REQUEST_SIZE))
     return runs
 
 
 def argv(program, device, ips, prefix, server, cpus, duration, connections, members=None, steering=None,
-         isolate=False, neighbor=None):
+         isolate=False, neighbor=None, request_size=REQUEST_SIZE):
     words = [program, "--dev", device, "--eal", "--in-memory"]
     for ip in ips:
         words += ["--ip", ip]
@@ -77,22 +91,25 @@ def argv(program, device, ips, prefix, server, cpus, duration, connections, memb
         words += ["--isolate", "--neighbor", neighbor]
     if members is not None:
         words += ["--members", str(members), "--steering", steering]
+    if request_size != REQUEST_SIZE:
+        words += ["--request-size", str(request_size)]
     return words
 
 
 def matrix(program, pci, server_address, client_address, prefix, port, client_mac, server_cpus, duration,
            connections):
-    """Every run: {name, members, steering, isolate, ips, cpus, argv}."""
+    """Every run: {name, members, steering, isolate, request_size, ips, cpus, argv}."""
     device = f"{pci},{DEVICE_ARGS}"
     peer = f"{client_address}:{port}"
     runs = []
-    for name, members, steering, isolate in specs():
+    for name, members, steering, isolate, request_size in specs():
         ips = [server_address] if members else \
             [server_address, *further_addresses(server_address, client_address, prefix, ADDRESSES - 1)]
         cpus = member_cpus(server_cpus, members or len(ips))
         each = connections if members else address_connections(connections, len(ips))
         neighbor = f"{client_address}={client_mac}" if isolate else None
-        runs.append(dict(name=name, members=members, steering=steering, isolate=isolate, ips=ips, cpus=cpus,
+        runs.append(dict(name=name, members=members, steering=steering, isolate=isolate,
+                         request_size=request_size, ips=ips, cpus=cpus,
                          argv=argv(program, device, ips, prefix, peer, cpus, duration, each, members,
-                                   steering, isolate, neighbor)))
+                                   steering, isolate, neighbor, request_size)))
     return runs

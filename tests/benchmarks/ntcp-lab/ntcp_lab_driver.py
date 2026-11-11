@@ -3,15 +3,20 @@
     ntcp_lab_driver.py --plan FILE
 
 FILE (JSON, written by guest.py): ready (the readiness marker's path), status
-(the runs' record), seconds (the most one run takes), kill_seconds, runs [{name,
-argv, stdout, stderr}].
+(the runs' record), seconds (the most one run takes), kill_seconds,
+peer_seconds (the most one peer snapshot takes), runs [{name, argv, stdout,
+stderr, peer: {before, after: {wanted, done}}}].
 
 One dpdk_echo process drives the whole VF, however many Networks it runs. The
 driver writes the marker and runs each argv in order, its standard output and
-errors in the run's files, killing a run that outlives `seconds`; after each run
-the status file lists {name, exit_status, timed_out, seconds} of every run so
-far. It exits 0 once every run ended; on SIGTERM it passes the signal to the
-running dpdk_echo and exits 143 when that one ended. It opens no socket.
+errors in the run's files, killing a run that outlives `seconds`. Before and
+after each run it asks for a snapshot of the peer's counters: it writes the
+`wanted` marker and waits for `done`, at most `peer_seconds` (guest.py takes
+the snapshot, in the client namespace). After each run the status file lists
+{name, exit_status, timed_out, seconds, peer: {before, after: whether done
+came}} of every run so far. It exits 0 once every run ended; on SIGTERM it
+passes the signal to the running dpdk_echo and exits 143 when that one ended.
+It opens no socket and runs nothing but dpdk_echo.
 """
 import argparse
 import json
@@ -23,6 +28,7 @@ import sys
 import time
 
 TERMINATED = 128 + signal.SIGTERM
+POLL = 0.05
 
 
 def save(path, value):
@@ -57,6 +63,16 @@ class Driver:
         return dict(name=run["name"], exit_status=code, timed_out=timed_out,
                     seconds=round(time.monotonic() - started, 3))
 
+    def snapshot(self, paths):
+        """Ask for a peer snapshot and wait for it: whether it came in peer_seconds."""
+        Path(paths["wanted"]).write_text("wanted\n")
+        end = time.monotonic() + self.plan["peer_seconds"]
+        while not Path(paths["done"]).exists():
+            if self.terminated or time.monotonic() > end:
+                return False
+            time.sleep(POLL)
+        return True
+
     def main(self):
         signal.signal(signal.SIGTERM, self.terminate)
         Path(self.plan["ready"]).write_text("ready\n")
@@ -67,7 +83,10 @@ class Driver:
             if self.terminated:
                 break
             print(f"ntcp-lab: {run['name']}: {' '.join(run['argv'])}", flush=True)
-            records.append(self.execute(run))
+            before = self.snapshot(run["peer"]["before"])
+            record = self.execute(run)
+            record["peer"] = dict(before=before, after=self.snapshot(run["peer"]["after"]))
+            records.append(record)
             save(self.plan["status"], records)
             print(f"ntcp-lab: {run['name']}: exit status {records[-1]['exit_status']}"
                   f"{' (killed)' if records[-1]['timed_out'] else ''} in {records[-1]['seconds']} s", flush=True)

@@ -1,8 +1,9 @@
 """ntcp-lab's host side: ntcp's dpdk_echo (.#stacks.ntcp.dpdkEcho, the one
 variant, on the ntcp stack) on the server VF against a kernel TCP echo peer in
 the client namespace: a functional check of ntcp's shared-address mode (what the
-VF's mlx5 PMD accepts and reports, and whether shared flows work in every
-steering mode), not a measurement.
+VF's mlx5 PMD accepts and reports, whether shared flows work in every
+steering mode, and whether 64 KiB requests leave as TSO aggregates the peer
+takes intact), not a measurement.
 
     tests/run.py --benchmark ntcp-lab --all --pf PF --out DIR
 
@@ -24,14 +25,15 @@ PYTHON = "bin/ntcp-lab-python"
 GUEST_MODULES = ("guest", "ntcp_lab_driver", "ntcp_lab_echo", "ntcp_lab_runs", "ntcp_lab_verdicts")
 # What dpdk_echo --help must list: every option the matrix uses.
 OPTIONS = ("--dev", "--eal", "--ip", "--prefix", "--neighbor", "--server", "--connections", "--duration",
-           "--isolate", "--cpu", "--members", "--steering", "auto|rules|rss|none")
+           "--request-size", "--isolate", "--cpu", "--members", "--steering", "auto|rules|rss|none")
 
 DURATION = 10               # dpdk_echo --duration of every run
 CONNECTIONS = 16            # the connections every run opens in total (ntcp_lab_runs.matrix)
-RUNS = 10                   # ntcp_lab_runs.specs()
+RUNS = 20                   # ntcp_lab_runs.specs(): 14 of 16-octet requests, 6 of 64 KiB
 RUN_SECONDS = 90            # one run: EAL's start-up, the duration, drain and linger
 KILL_SECONDS = 10           # a run killed after RUN_SECONDS
-COMMAND_SECONDS = 15        # one ip command; the echo peer's exit
+COMMAND_SECONDS = 15        # one ip, nstat or ethtool command; the echo peer's exit
+SNAPSHOT_SECONDS = 2 * COMMAND_SECONDS + 5  # the peer's snapshot (nstat, ethtool -S), before and after each run
 PEER_SECONDS = 15           # the echo peer listening
 HELP_SECONDS = 30
 READY_SECONDS = 30          # the driver's marker
@@ -39,7 +41,7 @@ STOP_SECONDS = 30
 
 
 def matrix_seconds():
-    return RUNS * (RUN_SECONDS + KILL_SECONDS) + 30
+    return RUNS * (RUN_SECONDS + KILL_SECONDS + 2 * SNAPSHOT_SECONDS) + 30
 
 
 class BuildError(ValueError):
@@ -66,7 +68,7 @@ class NtcpLabPlugin(HostPlugin):
 
     def budget(self, case):
         return Budget(ready=READY_SECONDS, client=matrix_seconds(), stop=STOP_SECONDS + COMMAND_SECONDS,
-                      refuse=0, prepare=PEER_SECONDS + 4 * COMMAND_SECONDS, verdict=30)
+                      refuse=0, prepare=PEER_SECONDS + 5 * COMMAND_SECONDS, verdict=30)
 
     def check_build(self, case, built, commands):
         """bin/dpdk_echo is an executable whose --help lists OPTIONS, the case carries the
@@ -91,7 +93,7 @@ class NtcpLabPlugin(HostPlugin):
     def guest_config(self, case, built):
         return dict(duration=DURATION, connections=CONNECTIONS,
                     seconds=dict(run=RUN_SECONDS, kill=KILL_SECONDS, command=COMMAND_SECONDS, peer=PEER_SECONDS,
-                                 matrix=matrix_seconds()),
+                                 snapshot=SNAPSHOT_SECONDS, matrix=matrix_seconds()),
                     build=self.verified.get(built.get("variant")) if built else None)
 
 

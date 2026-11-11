@@ -1,7 +1,8 @@
 """ntcp-lab's guest side: the run matrix and its argument lists, every verdict rule (both
-sides), the driver (its runs, a run it kills, SIGTERM), the echo
-peer on loopback, and whole cases through the guest's real case phase with a fake dpdk_echo
-printing METRIC lines and a fake `ip` (a served case and its failures)."""
+sides), the reading of dpdk_echo's, nstat's and ethtool's output, the driver (its runs, a run
+it kills, SIGTERM, the peer snapshots it asks for), the echo peer on loopback, and whole cases
+through the guest's real case phase with a fake dpdk_echo printing what dpdk_echo prints at
+ntcp 493a077, a fake `ip`, `nstat` and `ethtool` (a served case and its failures)."""
 from dataclasses import asdict
 from fractions import Fraction
 import json
@@ -36,14 +37,20 @@ HOST = plugins.load("ntcp-lab")
 CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2])}
 PROGRAM = "/nix/store/v/bin/dpdk_echo"
 DEVICE = "0000:00:03.0,dv_flow_en=1"
-NAMES = ["members2-none", "members2-rss", "members2-rules", "members2-auto", "members4-none", "members4-rss",
-         "members4-rules", "members4-auto", "members4-rules-isolate", "per-address4"]
+NAMES = ["members1-none", "members1-rss", "members1-rules", "members1-auto",
+         "members2-none", "members2-rss", "members2-rules", "members2-auto", "members4-none", "members4-rss",
+         "members4-rules", "members4-auto", "members4-rules-isolate", "per-address4",
+         "members1-auto-64k", "members4-none-64k", "members4-rss-64k", "members4-rules-64k", "members4-auto-64k",
+         "members4-rules-isolate-64k"]
+TSO_NAMES = NAMES[14:]
 
 # A fake dpdk_echo: checks the arguments every run shares, logs its argv to FAKE_LOG and
-# prints what a working shared-address run prints (METRIC lines on stdout; STEERING, FLOW,
-# RSS and MEMBER lines on stderr). auto chooses rules; none hands off (N-1)/N of the
-# requests, rss and rules none, the isolated run a tenth. FAKE_RUNS ({run name: {metrics,
-# exit}}) changes a run's metrics or exit status. It opens no socket.
+# prints what a working run prints at ntcp 493a077 (METRIC lines on stdout in its order; EAL,
+# PORT, RSS, STEERING, FLOW and MEMBER lines on stderr). auto chooses rules; none hands off
+# (N-1)/N of what queue 0 receives (one frame a request, 48 in a TSO run), rss and rules
+# nothing, the isolated run a tenth. Every queue offers TSO; a 16-octet run segments nothing,
+# a TSO run two aggregates a request. FAKE_RUNS ({run name: {metrics, exit}}) changes a run's
+# metrics (totals or t<k>_ ones) or exit status. It opens no socket.
 FAKE_DPDK_ECHO = textwrap.dedent('''\
     import json, os, sys
     argv = sys.argv[1:]
@@ -53,20 +60,28 @@ FAKE_DPDK_ECHO = textwrap.dedent('''\
         log.write(json.dumps(argv) + "\\n")
     members, steering, ips, cpus = values("--members"), values("--steering"), values("--ip"), values("--cpu")
     isolate = "--isolate" in argv
+    size = int((values("--request-size") or ["16"])[0])
     n = int(members[0]) if members else None
     if (values("--dev") != ["0000:00:03.0,dv_flow_en=1"] or values("--eal") != ["--in-memory"]
-            or len(cpus) != (n or len(ips)) or values("--prefix") != ["24"] or isolate != bool(values("--neighbor"))):
+            or len(cpus) != (n or len(ips)) or values("--prefix") != ["24"] or isolate != bool(values("--neighbor"))
+            or size not in (16, 65536)):
         print("dpdk_echo: fake: bad argv", argv, file=sys.stderr)
         sys.exit(3)
     name = (f"members{n}-{steering[0]}" + ("-isolate" if isolate else "")) if n else f"per-address{len(ips)}"
+    name += "-64k" if size == 65536 else ""
     change = json.loads(os.environ.get("FAKE_RUNS", "{}")).get(name, {})
-    requests = 1600
-    metrics = dict(requests=requests, requests_per_second=160.0, errors=0, arp_sent=1, arp_received=1)
-    print("EAL -a 0000:00:03.0,dv_flow_en=1 --lcores=0@0 --in-memory", file=sys.stderr)
-    print("PORT 0 mac=52:54:00:51:00:01 queues=%d clock=None" % (n or len(ips)), file=sys.stderr)
+    workers, requests = n or len(ips), 1600
+    received = requests * (48 if size == 65536 else 1)
+    metrics = dict(requests=requests, requests_per_second=160.0, sw_rtt_p50_ns=50000, sw_rtt_p99_ns=90000,
+                   hw_rtt_samples=0, hw_rtt_missing=0, hw_rtt_negative=0, arp_sent=1, arp_received=1,
+                   arp_resolution_failures=0, arp_requests_sent=1, arp_replies_sent=0)
+    print(f"EAL -a 0000:00:03.0,dv_flow_en=1 --lcores=0@0 --in-memory", file=sys.stderr)
+    print(f"PORT 0 mac=52:54:00:51:00:01 queues={workers} clock=Some(DeviceTicks {{ hz: 1000000000 }}) tso=true",
+          file=sys.stderr)
+    handed = 0
     if n:
         code = dict(none=1, rss=2, rules=3, auto=3)[steering[0]]
-        handed = requests * (n - 1) // n if code == 1 else requests // 10 if isolate else 0
+        handed = received * (n - 1) // n if code == 1 else received // 10 if isolate else 0
         print("RSS key=40 octets algorithm=Default tcp=true ipv4=true fragments=true reta entries per queue "
               + str([512 // n] * n), file=sys.stderr)
         print(["", "STEERING none (requested): ntcp's key, software handoff",
@@ -76,13 +91,29 @@ FAKE_DPDK_ECHO = textwrap.dedent('''\
         if code == 3:
             for k in range(n):
                 print(f"FLOW {ips[0]} tcp dst port {0xc000 | k:#06x}/0xc00{n - 1} -> queue {k}", file=sys.stderr)
-        for k in range(n):
-            print(f"MEMBER {k} connections=4 handed_off={handed // n} handoffs_received={handed // n} "
-                  "handoffs_dropped=0", file=sys.stderr)
-        metrics.update(handed_off=handed, handoffs_received=handed, handoffs_dropped=0, steering=code)
     else:
         for queue, ip in enumerate(ips):
             print(f"FLOW {ip} -> queue {queue}", file=sys.stderr)
+    segmented = 2 * requests if size == 65536 else 0
+    for k in range(workers if n else 0):
+        print(f"MEMBER {k} connections={16 // n} handed_off={handed // n} handoffs_received={handed // n} "
+              f"handoffs_dropped=0 tso=true segmented={segmented // n} segmentation_refused=0", file=sys.stderr)
+    if n:
+        metrics.update(handed_off=handed, handoffs_received=handed, handoffs_dropped=0, steering=code)
+    metrics.update(echoed_bytes=requests * size, tso_queues=workers, segmented=segmented, segmentation_refused=0,
+                   transmitted=received + segmented, received=received)
+    for k in range(workers):
+        metrics.update({f"t{k}_tso": 1, f"t{k}_tso_max_aggregate_len": 65535, f"t{k}_connections": 16 // workers,
+                        f"t{k}_requests": requests // workers, f"t{k}_echoed_bytes": requests // workers * size,
+                        f"t{k}_segmented": segmented // workers, f"t{k}_segmentation_refused": 0,
+                        f"t{k}_transmitted": (received + segmented) // workers, f"t{k}_received": received // workers,
+                        f"t{k}_discarded": 0, f"t{k}_backend_backpressure": k, f"t{k}_arp_sent": 1,
+                        f"t{k}_arp_received": 1, f"t{k}_handed_off": handed // workers,
+                        f"t{k}_handoffs_received": handed // workers, f"t{k}_handoffs_dropped": 0,
+                        f"t{k}_calibration_rejected": 0, f"t{k}_calibration_rate": "1.000000012",
+                        f"t{k}_residual_rms_ns": "12.5", f"t{k}_max_residual_ns": "40.0", f"t{k}_inliers": 60,
+                        f"t{k}_outliers": 0})
+    metrics["errors"] = 0
     metrics.update(change.get("metrics", {}))
     for key, value in metrics.items():
         print(f"METRIC {key}={value}")
@@ -98,6 +129,30 @@ FAKE_IP = textwrap.dedent(f'''\
     if "link" in argv and "show" in argv:
         dev = argv[argv.index("dev") + 1]
         print(json.dumps([dict(ifname=dev, address=dict(enp0s3="{SERVER_MAC}", enp0s4="{CLIENT_MAC}")[dev])]))
+''')
+
+# A fake `nstat -a -s -z` and `ethtool -S D`: log their argv to FAKE_PEER_LOG and print absolute
+# counters as they do, which grow with every call of the same tool (TcpInCsumErrors by FAKE_CSUM).
+FAKE_PEER = textwrap.dedent('''\
+    import json, os, sys
+    argv = sys.argv[1:]
+    with open(os.environ["FAKE_PEER_LOG"], "a") as log:
+        log.write(json.dumps([os.path.basename(sys.argv[0]), *argv]) + "\\n")
+    tool = os.path.basename(sys.argv[0])
+    calls = sum(1 for line in open(os.environ["FAKE_PEER_LOG"]) if json.loads(line)[0] == tool)
+    if tool == "nstat":
+        assert argv == ["-a", "-s", "-z"], argv
+        print("#kernel")
+        for name, value in (("IpInReceives", 1000 * calls), ("TcpInCsumErrors", int(os.environ["FAKE_CSUM"]) * calls),
+                            ("TcpRetransSegs", 3 * calls), ("IpExtInCsumErrors", 0), ("TcpExtTCPOFOQueue", calls),
+                            ("TcpExtTCPDSACKRecv", 0), ("TcpExtTCPDSACKOldSent", 2 * calls)):
+            print(f"{name:<32}{value:<19}0.0")
+    else:
+        assert argv == ["-S", "enp0s4"], argv
+        print("NIC statistics:")
+        for name, value in (("rx_packets", 100 * calls), ("rx_csum_none", calls), ("rx_wqe_err", 0),
+                            ("rx0_csum_none", calls)):
+            print(f"     {name}: {value}")
 ''')
 
 
@@ -118,15 +173,36 @@ class RunsTest(unittest.TestCase):
     def test_the_matrix_in_order(self):
         found = matrix()
         self.assertEqual([r["name"] for r in found], NAMES)
-        self.assertEqual([(r["members"], r["steering"], r["isolate"]) for r in found],
-                         [(n, s, False) for n in (2, 4) for s in ("none", "rss", "rules", "auto")]
-                         + [(4, "rules", True), (None, None, False)])
+        self.assertEqual([(r["members"], r["steering"], r["isolate"], r["request_size"]) for r in found],
+                         [(n, s, False, 16) for n in (1, 2, 4) for s in ("none", "rss", "rules", "auto")]
+                         + [(4, "rules", True, 16), (None, None, False, 16), (1, "auto", False, 65536)]
+                         + [(4, s, False, 65536) for s in ("none", "rss", "rules", "auto")]
+                         + [(4, "rules", True, 65536)])
+        self.assertEqual([r[0] for r in runs.specs()], NAMES)
+
+    def test_tso_runs_are_their_16_octet_runs_with_64_kib_requests(self):
+        found = {r["name"]: r for r in matrix()}
+        for name in TSO_NAMES:
+            with self.subTest(name):
+                tso, base = found[name], found[name[:-len("-64k")]]
+                self.assertEqual(tso["argv"], base["argv"] + ["--request-size", "65536"])
+                self.assertEqual({k: v for k, v in tso.items() if k not in ("name", "argv", "request_size")},
+                                 {k: v for k, v in base.items() if k not in ("name", "argv", "request_size")})
+        for run in found.values():
+            self.assertEqual("--request-size" in run["argv"], run["name"] in TSO_NAMES)
 
     def test_shared_address_argv(self):
         found = {r["name"]: r for r in matrix()}
+        self.assertEqual(found["members1-rules"]["argv"],
+                         [PROGRAM, "--dev", DEVICE, "--eal", "--in-memory", "--ip", "198.18.0.1", *self.COMMON,
+                          "--cpu", "1", "--members", "1", "--steering", "rules"])
         self.assertEqual(found["members2-none"]["argv"],
                          [PROGRAM, "--dev", DEVICE, "--eal", "--in-memory", "--ip", "198.18.0.1", *self.COMMON,
                           "--cpu", "1", "--cpu", "2", "--members", "2", "--steering", "none"])
+        self.assertEqual(found["members4-rss-64k"]["argv"],
+                         [PROGRAM, "--dev", DEVICE, "--eal", "--in-memory", "--ip", "198.18.0.1", *self.COMMON,
+                          "--cpu", "1", "--cpu", "2", "--cpu", "3", "--cpu", "4", "--members", "4",
+                          "--steering", "rss", "--request-size", "65536"])
         self.assertEqual(found["members4-auto"]["argv"],
                          [PROGRAM, "--dev", DEVICE, "--eal", "--in-memory", "--ip", "198.18.0.1", *self.COMMON,
                           "--cpu", "1", "--cpu", "2", "--cpu", "3", "--cpu", "4", "--members", "4",
@@ -134,20 +210,23 @@ class RunsTest(unittest.TestCase):
         for run in found.values():
             if run["members"]:
                 self.assertEqual((run["ips"], run["cpus"]), (["198.18.0.1"], list(range(1, run["members"] + 1))))
-                self.assertEqual(run["argv"][-4:], ["--members", str(run["members"]), "--steering", run["steering"]])
+                tail = ["--members", str(run["members"]), "--steering", run["steering"]]
+                tail += ["--request-size", "65536"] if run["request_size"] == 65536 else []
+                self.assertEqual(run["argv"][-len(tail):], tail)
             self.assertNotIn("--cpu", run["argv"][:run["argv"].index("--connections")])
             self.assertEqual(run["isolate"], "--isolate" in run["argv"])
             self.assertEqual(run["isolate"], "--neighbor" in run["argv"])
 
     def test_isolate_names_the_peer_as_neighbor(self):
-        run = matrix()[8]
-        self.assertEqual(run["argv"],
-                         [PROGRAM, "--dev", DEVICE, "--eal", "--in-memory", "--ip", "198.18.0.1", *self.COMMON,
-                          "--cpu", "1", "--cpu", "2", "--cpu", "3", "--cpu", "4", "--isolate",
-                          "--neighbor", f"198.18.0.2={CLIENT_MAC}", "--members", "4", "--steering", "rules"])
+        found = {r["name"]: r for r in matrix()}
+        isolated = [PROGRAM, "--dev", DEVICE, "--eal", "--in-memory", "--ip", "198.18.0.1", *self.COMMON,
+                    "--cpu", "1", "--cpu", "2", "--cpu", "3", "--cpu", "4", "--isolate",
+                    "--neighbor", f"198.18.0.2={CLIENT_MAC}", "--members", "4", "--steering", "rules"]
+        self.assertEqual(found["members4-rules-isolate"]["argv"], isolated)
+        self.assertEqual(found["members4-rules-isolate-64k"]["argv"], isolated + ["--request-size", "65536"])
 
     def test_per_address_mode(self):
-        run = matrix(cpus=[0, 3, 5, 6, 7, 8])[9]
+        run = {r["name"]: r for r in matrix(cpus=[0, 3, 5, 6, 7, 8])}["per-address4"]
         self.assertEqual((run["members"], run["steering"], run["ips"], run["cpus"]),
                          (None, None, ["198.18.0.1", "198.18.0.3", "198.18.0.4", "198.18.0.5"], [3, 5, 6, 7]))
         # every --ip opens --connections: 4 addresses x 4, the 16 of every other run
@@ -166,23 +245,49 @@ class RunsTest(unittest.TestCase):
         with self.assertRaisesRegex(runs.RunError, "18 connections do not split evenly over 4 addresses"):
             runs.address_connections(18, 4)
         self.assertEqual(runs.member_cpus([0, 1, 2], 2), [1, 2])
+        self.assertEqual(runs.member_cpus([0, 1], 1), [1])
+        with self.assertRaisesRegex(runs.RunError, "1 members need 2 server CPUs"):
+            runs.member_cpus([0], 1)
         with self.assertRaisesRegex(runs.RunError, "4 members need 5 server CPUs"):
             runs.member_cpus([0, 1, 2, 3], 4)
+        # the matrix asks for 5 server CPUs at most: 4 members (or addresses) and EAL's main lcore
+        self.assertEqual(max(len(r["cpus"]) for r in matrix()), 4)
+        with self.assertRaisesRegex(runs.RunError, "4 members need 5 server CPUs"):
+            matrix(cpus=range(4))
         # the guest's ntcp server CPUs leave a main lcore beside four members
         self.assertEqual(runs.member_cpus(stacks.roles("ntcp", 1)["server"], 4), [1, 2, 3, 4])
 
 
+def peer(**deltas):
+    """A run's peer snapshots that both came, with these nstat deltas (checksum errors 0 by default)."""
+    taken = dict(nstat=0, ethtool=0)
+    return dict(probes=dict(before=taken, after=taken), nstat=dict(dict(TcpInCsumErrors=0, IpExtInCsumErrors=0),
+                                                                    **deltas), ethtool={})
+
+
 def run(name="members4-rss", members=4, steering="rss", isolate=False, exit_status=0, timed_out=False,
-        code=..., **changes):
-    """A run requesting `steering`; `code` (default: the requested one's, rules for auto) is its METRIC steering."""
+        code=..., request_size=16, peer=peer(), **changes):
+    """A run requesting `steering`; `code` (default: the requested one's, rules for auto) is its METRIC steering.
+    With request_size 65536, a good TSO run: 48 frames received and 2 aggregates segmented a request."""
+    ips = ["198.18.0.1"] if members else ["198.18.0.1", "198.18.0.3", "198.18.0.4", "198.18.0.5"]
     metrics = dict(requests=1600, errors=0)
     if members:
         metrics.update(handed_off=0, handoffs_received=0, handoffs_dropped=0,
                        steering=runs.STEERING_CODES.get(steering, 3) if code is ... else code)
+    if request_size != 16:
+        workers = members or len(ips)
+        metrics.update(echoed_bytes=1600 * request_size, tso_queues=workers, segmented=3200, segmentation_refused=0,
+                       received=1600 * 48)
+        for k in range(workers):
+            metrics.update({f"t{k}_tso": 1, f"t{k}_requests": 1600 // workers, f"t{k}_segmented": 3200 // workers})
     metrics.update(changes)
     metrics = {k: v for k, v in metrics.items() if v is not None}
-    return dict(name=name, members=members, steering=steering, isolate=isolate, exit_status=exit_status,
-                timed_out=timed_out, metrics=metrics, lines=verdicts.lines(""))
+    return dict(name=name, members=members, steering=steering, isolate=isolate, request_size=request_size, ips=ips,
+                exit_status=exit_status, timed_out=timed_out, metrics=metrics, lines=verdicts.lines(""), peer=peer)
+
+
+def tso(name="members4-rss-64k", members=4, steering="rss", isolate=False, **changes):
+    return run(name, members, steering, isolate, request_size=65536, **changes)
 
 
 class VerdictTest(unittest.TestCase):
@@ -223,6 +328,51 @@ class VerdictTest(unittest.TestCase):
         ("a good per-address run", run("per-address4", None, None), None),
         ("per-address errors", run("per-address4", None, None, exit_status=1, errors=1),
          "per-address4: dpdk_echo exited with status 1"),
+        ("one member under rules", run("members1-rules", 1, "rules"), None),
+        ("one member under none", run("members1-none", 1, "none"), None),
+        # 16-octet runs: what fails a TSO run is recorded only
+        ("16 octets, no queue offering TSO", run(t0_tso=0, t1_tso=0, segmented=0, segmentation_refused=4), None),
+        ("16 octets, peer checksum errors", run(peer=peer(TcpInCsumErrors=5, IpExtInCsumErrors=1)), None),
+        ("16 octets, no peer snapshot", run(peer=dict(probes=dict(before=None, after=None), nstat=None, ethtool=None)),
+         None),
+        # TSO runs
+        ("a good TSO rss run", tso(), None),
+        ("a good TSO run of one member", tso("members1-auto-64k", 1, "auto", code=2), None),
+        ("a good isolated TSO run handing off everything",
+         tso("members4-rules-isolate-64k", 4, "rules", True, handed_off=76800), None),
+        ("a TSO echo that differs", tso(exit_status=1, errors=1), "dpdk_echo exited with status 1"),
+        ("TSO echoed bytes short of requests x 65536", tso(echoed_bytes=1600 * 65536 - 1),
+         "echoed 104857599 bytes for 1600 requests of 65536 octets, not 104857600"),
+        ("no echoed_bytes metric", tso(echoed_bytes=None), "no METRIC echoed_bytes"),
+        ("a queue without TSO", tso(t2_tso=0), "worker 2's queue offers no TSO (t2_tso=0)"),
+        ("no t3_tso metric", tso(t3_tso=None), "no METRIC t3_tso"),
+        ("a worker that segmented nothing", tso(t1_segmented=0),
+         "worker 1 completed 400 requests and segmented no aggregate"),
+        ("a worker without requests that segmented nothing", tso(t1_requests=0, t1_segmented=0), None),
+        ("no t0_segmented metric", tso(t0_segmented=None), "no METRIC t0_segmented"),
+        ("refused segmentation", tso(segmentation_refused=2), "2 aggregates refused segmentation"),
+        ("no segmentation_refused metric", tso(segmentation_refused=None), "no METRIC segmentation_refused"),
+        ("peer TcpInCsumErrors", tso(peer=peer(TcpInCsumErrors=3)), "the peer counted 3 TcpInCsumErrors over the run"),
+        ("peer IpExtInCsumErrors", tso(peer=peer(IpExtInCsumErrors=1)),
+         "the peer counted 1 IpExtInCsumErrors over the run"),
+        ("peer retransmissions are recorded only", tso(peer=peer(TcpRetransSegs=40, TcpExtTCPOFOQueue=9)), None),
+        ("no peer nstat", tso(peer=dict(probes=dict(before=dict(nstat=0), after=None), nstat=None, ethtool=None)),
+         "no peer nstat TcpInCsumErrors over the run (snapshots: {'before': {'nstat': 0}, 'after': None})"),
+        ("a peer nstat without IpExtInCsumErrors", tso(peer=dict(peer(), nstat=dict(TcpInCsumErrors=0))),
+         "no peer nstat IpExtInCsumErrors over the run"),
+        ("TSO dropped handoffs", tso(handoffs_dropped=1), "1 handoffs dropped"),
+        ("TSO rss at 2% of received", tso(handed_off=1536), None),
+        ("TSO rss above 2% of received", tso(handed_off=1537),
+         "handed off 1537 packets of 76800 received, above 2% under rss"),
+        ("TSO rss above 2% of requests only", tso(handed_off=100), None),
+        ("TSO rules above 2% of received", tso("members4-rules-64k", 4, "rules", handed_off=1537),
+         "above 2% under rules"),
+        ("TSO none at half of 3/4 of received", tso("members4-none-64k", 4, "none", handed_off=28800), None),
+        ("TSO none below half of 3/4 of received", tso("members4-none-64k", 4, "none", handed_off=28799),
+         "handed off 28799 packets of 76800 received, below half of (4-1)/4 under none"),
+        ("TSO none above half of 3/4 of requests only", tso("members4-none-64k", 4, "none", handed_off=600),
+         "below half of (4-1)/4 under none"),
+        ("no received metric", tso(received=None), "no METRIC received"),
     ]
 
     def test_each_rule(self):
@@ -251,6 +401,20 @@ class VerdictTest(unittest.TestCase):
                                                           handed_off=handed, requests=requests))
                             self.assertEqual(bool(found), fails, found)
 
+    def test_the_tso_handoff_bounds_are_taken_against_received(self):
+        """A TSO run's bounds: 2% and half of (N-1)/N of METRIC received, whatever the requests."""
+        for members in runs.MEMBERS:
+            for received in (1, 7, 49, 76801, 99999):
+                above, below = Fraction(2, 100) * received, Fraction(members - 1, members) / 2 * received
+                for handed in sorted({0, 1, int(above), int(above) + 1, int(below), int(below) + 1, received}):
+                    for steering, isolate, fails in (("rss", False, handed > above), ("rules", False, handed > above),
+                                                     ("none", False, handed < below), ("rules", True, False)):
+                        with self.subTest(members=members, received=received, handed=handed, steering=steering,
+                                          isolate=isolate):
+                            found = verdicts.problems(tso(f"members{members}-{steering}-64k", members, steering,
+                                                          isolate, handed_off=handed, received=received))
+                            self.assertEqual(bool(found), fails, found)
+
     def test_reading_the_output(self):
         stdout = "METRIC requests=1600\nMETRIC requests_per_second=160.5\nnoise\nMETRIC steering=3\nMETRIC x=a=b\n"
         self.assertEqual(verdicts.metrics(stdout), dict(requests=1600, requests_per_second=160.5, steering=3, x="a=b"))
@@ -265,6 +429,66 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(found["EAL"], ["EAL -a x"])
         self.assertEqual(found["fatal"], ["dpdk_echo: --steering rss: the reta has 3 entries"])
 
+    def test_reading_dpdk_echo_s_tso_output(self):
+        """The lines dpdk_echo prints at ntcp 493a077 (crates/io/ntcp-io-dpdk/examples/dpdk_echo.rs)."""
+        stdout = ("METRIC echoed_bytes=209715200\nMETRIC tso_queues=1\nMETRIC segmented=6400\n"
+                  "METRIC segmentation_refused=0\nMETRIC transmitted=160000\nMETRIC received=150000\n"
+                  "METRIC t0_tso=1\nMETRIC t0_tso_max_aggregate_len=65535\nMETRIC t0_connections=16\n"
+                  "METRIC t0_backend_backpressure=7\nMETRIC t0_calibration_rate=1.000000012\nMETRIC errors=0\n")
+        found = verdicts.metrics(stdout)
+        self.assertEqual(found, dict(echoed_bytes=209715200, tso_queues=1, segmented=6400, segmentation_refused=0,
+                                     transmitted=160000, received=150000, t0_tso=1, t0_tso_max_aggregate_len=65535,
+                                     t0_connections=16, t0_backend_backpressure=7, t0_calibration_rate=1.000000012,
+                                     errors=0))
+        stderr = ("PORT 0 mac=52:54:00:51:00:01 queues=1 clock=Some(DeviceTicks { hz: 1000000000 }) tso=true\n"
+                  "MEMBER 0 connections=16 handed_off=0 handoffs_received=0 handoffs_dropped=0 tso=true "
+                  "segmented=6400 segmentation_refused=0\n")
+        lines = verdicts.lines(stderr)
+        self.assertEqual(len(lines["MEMBER"]), 1)
+        self.assertEqual(verdicts.port_tso(dict(lines=lines)), "true")
+        self.assertIsNone(verdicts.port_tso(dict(lines=verdicts.lines("PORT 0 mac=x queues=1 clock=None\n"))))
+        reported = verdicts.segmentation(dict(run("members1-auto-64k", 1, "auto", request_size=65536,
+                                                  peer=dict(peer(), ethtool=dict(rx_csum_none=2))),
+                                              metrics=found, lines=lines))
+        self.assertEqual(reported, dict(request_size=65536, port_tso="true", tso_queues=1, segmented=6400,
+                                        segmentation_refused=0, segmented_per_request=None, backend_backpressure=7,
+                                        peer_nstat=dict(TcpInCsumErrors=0, IpExtInCsumErrors=0),
+                                        peer_ethtool=dict(rx_csum_none=2)))
+
+    def test_reading_nstat_and_ethtool(self):
+        nstat = ("#kernel\nIpInReceives                    2251               0.0\n"
+                 "TcpInCsumErrors                 0                  0.0\nTcpExtTCPDSACKRecv              17   0.0\n"
+                 "IpExtInCsumErrors 3\nnstat: something\n")
+        self.assertEqual(verdicts.nstat(nstat),
+                         dict(IpInReceives=2251, TcpInCsumErrors=0, TcpExtTCPDSACKRecv=17, IpExtInCsumErrors=3))
+        ethtool = "NIC statistics:\n     rx_packets: 10\n     rx_csum_none: 4\n     rx0_wqe_err: 0\n"
+        self.assertEqual(verdicts.ethtool(ethtool), dict(rx_packets=10, rx_csum_none=4, rx0_wqe_err=0))
+
+    def test_the_peer_s_deltas(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        paths = {when: dict(done=str(tmp / f"{when}.json"), nstat=str(tmp / f"{when}.nstat"),
+                            ethtool=str(tmp / f"{when}.ethtool")) for when in verdicts.SNAPSHOTS}
+        self.assertEqual(verdicts.peer(paths), dict(probes=dict(before=None, after=None), nstat=None, ethtool=None))
+        for when, base in (("before", 0), ("after", 10)):
+            Path(paths[when]["nstat"]).write_text(
+                f"#kernel\nIpInReceives {100 + base} 0.0\nTcpInCsumErrors {base // 10} 0.0\n"
+                f"IpExtInCsumErrors 0 0.0\nTcpRetransSegs {base} 0.0\nTcpExtTCPOFOQueue 1 0.0\n"
+                f"TcpExtTCPDSACKOldSent {2 * base} 0.0\nTcpExtTCPDSACKRecv 0 0.0\n")
+            Path(paths[when]["ethtool"]).write_text(
+                f"NIC statistics:\n     rx_packets: {base}\n     rx_csum_none: {base}\n     rx_wqe_err: 0\n"
+                f"     rx3_csum_none: {base // 2}\n" + ("     tx_csum_none: 1\n" if base else ""))
+        Path(paths["before"]["done"]).write_text(json.dumps(dict(nstat=0, ethtool=0)))
+        Path(paths["after"]["done"]).write_text(json.dumps(dict(nstat=0, ethtool="command timed out")))
+        found = verdicts.peer(paths)
+        self.assertEqual(found, dict(probes=dict(before=dict(nstat=0, ethtool=0),
+                                                 after=dict(nstat=0, ethtool="command timed out")),
+                                     nstat=dict(IpExtInCsumErrors=0, TcpExtTCPDSACKOldSent=20, TcpExtTCPDSACKRecv=0,
+                                                TcpExtTCPOFOQueue=0, TcpInCsumErrors=1, TcpRetransSegs=10),
+                                     ethtool=None))
+        Path(paths["after"]["done"]).write_text(json.dumps(dict(nstat=0, ethtool=0)))
+        self.assertEqual(verdicts.peer(paths)["ethtool"], dict(rx3_csum_none=5, rx_csum_none=10, rx_wqe_err=0))
+
     def test_the_report(self):
         auto = dict(run("members2-auto", 2, "auto", code=2), lines=dict(verdicts.lines(""), STEERING=["S"]))
         reported = verdicts.report([run(), auto, run("members4-rules-isolate", 4, "rules", True, handed_off=400),
@@ -272,6 +496,15 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(reported["auto"], {"members2-auto": dict(steering=2, chosen="rss", lines=["S"])})
         self.assertEqual(reported["isolate"],
                          {"members4-rules-isolate": dict(handed_off=400, requests=1600, ratio=0.25)})
+        self.assertEqual(list(reported["segmentation"]),
+                         ["members4-rss", "members2-auto", "members4-rules-isolate", "per-address4"])
+        self.assertEqual(verdicts.report([tso(t0_backend_backpressure=1, t1_backend_backpressure=0,
+                                              t2_backend_backpressure=0, t3_backend_backpressure=5)])["segmentation"],
+                         {"members4-rss-64k": dict(request_size=65536, port_tso=None, tso_queues=4, segmented=3200,
+                                                   segmentation_refused=0, segmented_per_request=2.0,
+                                                   backend_backpressure=6,
+                                                   peer_nstat=dict(TcpInCsumErrors=0, IpExtInCsumErrors=0),
+                                                   peer_ethtool={})})
 
 
 class DriverTest(unittest.TestCase):
@@ -279,11 +512,14 @@ class DriverTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
 
-    def plan(self, *commands, seconds=20):
+    def plan(self, *commands, seconds=20, peer_seconds=0.1):
         runs_ = [dict(name=f"r{i}", argv=["/bin/sh", "-c", command], stdout=str(self.tmp / f"r{i}.out"),
-                      stderr=str(self.tmp / f"r{i}.err")) for i, command in enumerate(commands)]
+                      stderr=str(self.tmp / f"r{i}.err"),
+                      peer={when: dict(wanted=str(self.tmp / f"r{i}.{when}.wanted"),
+                                       done=str(self.tmp / f"r{i}.{when}.done")) for when in verdicts.SNAPSHOTS})
+                 for i, command in enumerate(commands)]
         plan = dict(ready=str(self.tmp / "ready"), status=str(self.tmp / "status.json"),
-                    seconds=seconds, kill_seconds=5, runs=runs_)
+                    seconds=seconds, kill_seconds=5, peer_seconds=peer_seconds, runs=runs_)
         (self.tmp / "plan.json").write_text(json.dumps(plan))
         return [sys.executable, "-B", str(HERE / "ntcp_lab_driver.py"), "--plan", str(self.tmp / "plan.json")]
 
@@ -300,6 +536,33 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(((self.tmp / "r0.out").read_text(), (self.tmp / "r0.err").read_text()), ("one\n", "e1\n"))
         self.assertEqual((self.tmp / "r1.out").read_text(), "two\n")
         self.assertLess(self.status()[2]["seconds"], 8)
+        # nobody answered its snapshots: it asked for each and went on after peer_seconds
+        self.assertEqual([r["peer"] for r in self.status()], [dict(before=False, after=False)] * 3)
+        self.assertEqual(sorted(p.name for p in self.tmp.glob("*.wanted")),
+                         sorted(f"r{i}.{when}.wanted" for i in range(3) for when in verdicts.SNAPSHOTS))
+
+    def test_it_waits_for_each_snapshot_around_its_run(self):
+        """Before a run the driver asks for a snapshot and waits for it; after the run, again. A snapshot's
+        `done` written by the answering side (guest.py) lets it go on at once."""
+        argv = self.plan("echo ran > ran; test -f r0.before.done", "true", peer_seconds=30)
+        proc = subprocess.Popen(argv, cwd=self.tmp, stdout=subprocess.DEVNULL)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        order, end = [], time.monotonic() + 60
+        for name in ("r0.before", "r0.after", "r1.before", "r1.after"):
+            wanted, done = self.tmp / f"{name}.wanted", self.tmp / f"{name}.done"
+            while not wanted.exists():
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.02)
+            order.append((name, (self.tmp / "ran").exists()))
+            time.sleep(0.2)
+            # the driver waits: no run starts (r0) and no run follows (r1) before `done`
+            self.assertEqual((self.tmp / "ran").exists(), name != "r0.before")
+            self.assertEqual(proc.poll(), None)
+            driver.save(done, dict(nstat=0))
+        self.assertEqual(proc.wait(20), 0)
+        self.assertEqual(order, [("r0.before", False), ("r0.after", True), ("r1.before", True), ("r1.after", True)])
+        self.assertEqual([(r["name"], r["exit_status"], r["peer"]) for r in self.status()],
+                         [("r0", 0, dict(before=True, after=True)), ("r1", 0, dict(before=True, after=True))])
 
     def test_sigterm_ends_the_running_run_and_the_matrix(self):
         proc = subprocess.Popen(self.plan("exec sleep 30", "echo never"), stdout=subprocess.PIPE, text=True)
@@ -353,12 +616,48 @@ class EchoTest(unittest.TestCase):
         self.assertEqual(peer.wait(20), 0)
         self.assertIn(f"32 connections, {32 * 50 * 16} bytes echoed", peer.stdout.read())
 
+    def test_64_kib_requests_come_back_whole(self):
+        """A TSO run's connections: 16 closed-loop connections of 65536-octet requests, each echoed whole."""
+        port, size = free_port(), runs.TSO_REQUEST_SIZE
+        peer = subprocess.Popen([sys.executable, "-B", str(HERE / "ntcp_lab_echo.py"), "--address", "127.0.0.1",
+                                 "--port", str(port)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(peer.stdout.close)
+        self.addCleanup(lambda: peer.poll() is None and peer.kill())
+        self.assertIn(echo.LISTENING, peer.stdout.readline())
+        failures = []
+
+        def connection(index):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+                    for request in range(20):
+                        data = struct.pack("<QQ", index * 1000 + request, 0) + os.urandom(size - 16)
+                        sock.sendall(data)
+                        back = bytearray()
+                        while len(back) < size and (chunk := sock.recv(size - len(back))):
+                            back += chunk
+                        if back != data:
+                            failures.append((index, request, len(back)))
+                            return
+            except OSError as error:
+                failures.append((index, error))
+
+        threads = [threading.Thread(target=connection, args=(i,)) for i in range(16)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(failures, [])
+        peer.send_signal(signal.SIGTERM)
+        self.assertEqual(peer.wait(20), 0)
+        self.assertIn(f"16 connections, {16 * 20 * size} bytes echoed", peer.stdout.read())
+
     def test_the_per_address_run_s_connections_at_once(self):
         """The per-address run's Networks each open --connections, all open at once, each Network from
         its own address: 4 x 4 closed-loop connections from four source addresses, the 16 every run opens."""
         config = HOST.guest_config(CASES["ntcp"], {})
-        words = runs.matrix(PROGRAM, "0000:00:03.0", "198.18.0.1", "198.18.0.2", 24, 7070, CLIENT_MAC, list(range(9)),
-                            config["duration"], config["connections"])[-1]["argv"]
+        words = {r["name"]: r for r in runs.matrix(PROGRAM, "0000:00:03.0", "198.18.0.1", "198.18.0.2", 24, 7070,
+                                                   CLIENT_MAC, list(range(9)), config["duration"],
+                                                   config["connections"])}["per-address4"]["argv"]
         connections = int(words[words.index("--connections") + 1])
         sources = [f"127.0.0.{2 + i}" for i in range(words.count("--ip"))]
         total, requests = len(sources) * connections, 20
@@ -413,11 +712,14 @@ class WholeCaseTest(unittest.TestCase):
         tools = self.tmp / "tools"
         tools.mkdir()
         (tools / "ip").write_text(f"#!{sys.executable}\n" + FAKE_IP)
-        for path in (self.root / "bin/ntcp-lab-python", self.variant / "bin/dpdk_echo", tools / "ip"):
+        for name in ("nstat", "ethtool"):
+            (tools / name).write_text(f"#!{sys.executable}\n" + FAKE_PEER)
+        for path in (self.root / "bin/ntcp-lab-python", self.variant / "bin/dpdk_echo", tools / "ip",
+                     tools / "nstat", tools / "ethtool"):
             path.chmod(0o755)
         self.tools = tools
 
-    def run_case(self, name, fake_runs=None):
+    def run_case(self, name, fake_runs=None, csum=0):
         host_case = CASES[name]
         out = self.tmp / name
         root = guest_root(out / "root")
@@ -426,20 +728,21 @@ class WholeCaseTest(unittest.TestCase):
         (out / "guest/logs").mkdir(parents=True)
         system = FakeGuest(root, out / "guest/logs", counters_step=10 ** 7)
         config = HOST.guest_config(host_case, {})
-        config["seconds"].update(run=20, kill=5, matrix=90)
+        config["seconds"].update(run=20, kill=5, snapshot=20, matrix=240)
         spec = case_spec(host_case.stack, host_case.owners, kind=host_case.kind, variant=host_case.variant.name,
                          ports=[free_port()], config=config,
-                         budget=dict(asdict(HOST.budget(host_case)), ready=20, client=90, refuse=20),
+                         budget=dict(asdict(HOST.budget(host_case)), ready=20, client=240, refuse=20),
                          paths=dict(variant=str(self.variant), roots=dict(guest=str(self.root))))
         spec["case"].update(name=name, native_owners=host_case.native_owners)
-        self.logs = dict(FAKE_LOG=out / "dpdk_echo.log", FAKE_IP_LOG=out / "ip.log")
+        self.logs = dict(FAKE_LOG=out / "dpdk_echo.log", FAKE_IP_LOG=out / "ip.log", FAKE_PEER_LOG=out / "peer.log")
         fake = dict({k: str(v) for k, v in self.logs.items()}, FAKE_RUNS=json.dumps(fake_runs or {}),
+                    FAKE_CSUM=str(csum),
                     PATH=f"{self.tools}{os.pathsep}{os.environ.get('PATH', '')}")
         saved = {k: os.environ.get(k) for k in fake}
         os.environ.update(fake)
         try:
             runner = case.CaseRunner(spec, system, case.load_plugin(HERE / "guest.py"), out)
-            return runner.run_case(180), out / "case"
+            return runner.run_case(400), out / "case"
         finally:
             for k, v in saved.items():
                 if v is None:
@@ -467,20 +770,50 @@ class WholeCaseTest(unittest.TestCase):
             self.assertTrue(Path(entry["stdout"]).is_file() and Path(entry["stderr"]).is_file())
             self.assertEqual(Path(entry["stdout"]).parent, out / "runs")
             self.assertTrue(Path(entry["stdout"]).name.startswith(f"{index:02d}-{entry['name']}"))
-        rules = summary["runs"][2]
+            self.assertEqual(entry["request_size"], 65536 if entry["name"] in TSO_NAMES else 16)
+            # the peer's snapshots, each probe's output beside the run's
+            self.assertEqual(entry["peer"]["asked"], dict(before=True, after=True))
+            self.assertEqual(entry["peer"]["probes"],
+                             dict(before=dict(nstat=0, ethtool=0), after=dict(nstat=0, ethtool=0)))
+            self.assertEqual(entry["peer"]["nstat"],
+                             dict(IpExtInCsumErrors=0, TcpExtTCPDSACKOldSent=2, TcpExtTCPDSACKRecv=0,
+                                  TcpExtTCPOFOQueue=1, TcpInCsumErrors=0, TcpRetransSegs=3))
+            self.assertEqual(entry["peer"]["ethtool"], dict(rx0_csum_none=1, rx_csum_none=1, rx_wqe_err=0))
+            for when in verdicts.SNAPSHOTS:
+                for probe in ("nstat", "ethtool"):
+                    self.assertTrue((out / "runs" / f"{index:02d}-{entry['name']}.{when}.{probe}").is_file())
+        # prepare's nstat, then nstat and ethtool before and after every run, in order
+        self.assertEqual(self.logged("FAKE_PEER_LOG"), [["nstat", "-a", "-s", "-z"]]
+                         + [["nstat", "-a", "-s", "-z"], ["ethtool", "-S", "enp0s4"]] * 2 * len(NAMES))
+        segmentation = summary["segmentation"]
+        self.assertEqual(list(segmentation), NAMES)
+        self.assertEqual(segmentation["members4-rss-64k"],
+                         dict(request_size=65536, port_tso="true", tso_queues=4, segmented=3200,
+                              segmentation_refused=0, segmented_per_request=2.0, backend_backpressure=6,
+                              peer_nstat=summary["runs"][16]["peer"]["nstat"],
+                              peer_ethtool=dict(rx0_csum_none=1, rx_csum_none=1, rx_wqe_err=0)))
+        self.assertEqual({k: segmentation["members2-rss"][k] for k in ("segmented", "segmented_per_request")},
+                         dict(segmented=0, segmented_per_request=0.0))
+        self.assertEqual(record["fields"]["tso_runs"],
+                         {name: dict(tso_queues=1 if name == "members1-auto-64k" else 4, segmented=3200,
+                                     segmentation_refused=0) for name in TSO_NAMES})
+        found = {r["name"]: r for r in summary["runs"]}
+        rules = found["members2-rules"]
         self.assertEqual(rules["lines"]["STEERING"], [
             "STEERING rules: tagged ports by rule, other flows by the device's key and table"])
         self.assertEqual(len(rules["lines"]["FLOW"]), 2)
         self.assertEqual(len(rules["lines"]["RSS"]), 1)
         self.assertEqual(len(rules["lines"]["MEMBER"]), 2)
-        self.assertEqual({k: v["chosen"] for k, v in summary["auto"].items()},
-                         {"members2-auto": "rules", "members4-auto": "rules"})
-        self.assertEqual(summary["isolate"], {"members4-rules-isolate": dict(handed_off=160, requests=1600,
-                                                                             ratio=0.1)})
-        self.assertEqual(record["fields"]["auto_steering"], {"members2-auto": "rules", "members4-auto": "rules"})
-        isolated = summary["runs"][8]["argv"]
+        autos = {name: "rules" for name in ("members1-auto", "members2-auto", "members4-auto", "members1-auto-64k",
+                                            "members4-auto-64k")}
+        self.assertEqual({k: v["chosen"] for k, v in summary["auto"].items()}, autos)
+        self.assertEqual(summary["isolate"], {"members4-rules-isolate": dict(handed_off=160, requests=1600, ratio=0.1),
+                                              "members4-rules-isolate-64k": dict(handed_off=7680, requests=1600,
+                                                                                 ratio=4.8)})
+        self.assertEqual(record["fields"]["auto_steering"], autos)
+        isolated = found["members4-rules-isolate"]["argv"]
         self.assertEqual(isolated[isolated.index("--neighbor") + 1], f"{case_spec()['network']['client']}={CLIENT_MAC}")
-        self.assertEqual(summary["runs"][9]["ips"][0], "127.0.0.1")
+        self.assertEqual(found["per-address4"]["ips"][0], "127.0.0.1")
         # the peer's neighbor entry for the server address on the client VF
         neighbors = [argv for argv in self.logged("FAKE_IP_LOG") if "neigh" in argv]
         self.assertEqual(neighbors, [["-n", case.CLIENT_NAMESPACE, "neigh", "replace", "127.0.0.1", "lladdr",
@@ -496,20 +829,40 @@ class WholeCaseTest(unittest.TestCase):
             "members4-none": dict(metrics=dict(handed_off=10)),
             "members4-auto": dict(metrics=dict(handoffs_dropped=3)),
             "members4-rules-isolate": dict(metrics=dict(handed_off=1600)),
-            "per-address4": dict(metrics=dict(requests=0))})
+            "per-address4": dict(metrics=dict(requests=0)),
+            "members1-auto-64k": dict(metrics=dict(t0_tso=0)),
+            "members4-none-64k": dict(metrics=dict(handed_off=600)),
+            "members4-rss-64k": dict(metrics=dict(handed_off=100, segmentation_refused=7)),
+            "members4-rules-64k": dict(metrics=dict(t3_segmented=0)),
+            "members4-auto-64k": dict(exit=1, metrics=dict(errors=1, echoed_bytes=1599 * 65536))})
         self.assertFalse(record["passed"])
         problems = record["problems"]
         for expected in ("members2-none: dpdk_echo exited with status 1", "members2-none: 1 errors",
                          "members4-rss: handed off 100 packets for 1600 requests, above 2% under rss",
                          "members2-rules: METRIC steering=2 (rss), not 3 (rules)",
                          "members4-none: handed off 10 packets for 1600 requests, below half of (4-1)/4 under none",
-                         "members4-auto: 3 handoffs dropped", "per-address4: no request completed"):
+                         "members4-auto: 3 handoffs dropped", "per-address4: no request completed",
+                         "members1-auto-64k: worker 0's queue offers no TSO (t0_tso=0)",
+                         "members4-none-64k: handed off 600 packets of 76800 received, below half of (4-1)/4",
+                         "members4-rss-64k: 7 aggregates refused segmentation",
+                         "members4-rules-64k: worker 3 completed 400 requests and segmented no aggregate",
+                         "members4-auto-64k: dpdk_echo exited with status 1", "members4-auto-64k: 1 errors",
+                         "members4-auto-64k: echoed 104792064 bytes for 1600 requests of 65536 octets"):
             self.assertTrue(any(p.startswith(expected) for p in problems), (expected, problems))
-        self.assertFalse(any(p.startswith(("members4-rules-isolate", "members2-rss", "members2-auto"))
-                             for p in problems), problems)
+        self.assertFalse(any(p.startswith(("members4-rules-isolate", "members2-rss", "members2-auto",
+                                           "members4-rss-64k: handed off")) for p in problems), problems)
         summary = json.loads((out / "ntcp-lab.json").read_text())
         self.assertEqual(summary["isolate"]["members4-rules-isolate"]["ratio"], 1.0)
         self.assertEqual(summary["problems"], [p for p in problems if p in summary["problems"]])
+
+    def test_peer_checksum_errors_fail_only_the_tso_runs(self):
+        record, out = self.run_case("ntcp", csum=1)
+        self.assertFalse(record["passed"])
+        self.assertEqual(record["problems"], [f"{name}: the peer counted 1 TcpInCsumErrors over the run"
+                                              for name in TSO_NAMES])
+        summary = json.loads((out / "ntcp-lab.json").read_text())
+        self.assertEqual({r["name"]: r["peer"]["nstat"]["TcpInCsumErrors"] for r in summary["runs"]},
+                         {name: 1 for name in NAMES})
 
 
 if __name__ == "__main__":

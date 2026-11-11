@@ -5,11 +5,16 @@ shared-address mode, not a measurement.
 prepare() starts the echo peer (ntcp_lab_echo.py) on the client address and the
 plugin's port, on the peer CPUs, and gives the client VF a permanent neighbor
 entry for the server address (the server VF's MAC): an isolated run sends ARP to
-the kernel, which no longer holds that address. The server is the driver
-(ntcp_lab_driver.py) on the `server` CPUs: it marks itself ready and runs the
-matrix of ntcp_lab_runs.py in order, each run's output saved under runs/. client() waits
-for the driver and reads the runs; verdict() judges them (ntcp_lab_verdicts.py)
-and writes ntcp-lab.json. Helper modules are installed next to this file.
+the kernel, which no longer holds that address; and it checks that nstat runs
+there. The server is the driver (ntcp_lab_driver.py) on the `server` CPUs: it
+marks itself ready and runs the matrix of ntcp_lab_runs.py in order, each run's
+output saved under runs/. client() waits for the driver and, whenever it asks,
+snapshots the peer's counters before and after a run: `nstat -a -s -z` and
+`ethtool -S` on the client VF, in the client namespace on the peer CPUs, each
+saved under runs/ (owned, bounded commands of the case, so the driver runs
+nothing but dpdk_echo). It then reads the runs; verdict() judges them
+(ntcp_lab_verdicts.py) and writes ntcp-lab.json. Helper modules are installed
+next to this file.
 """
 import json
 from pathlib import Path
@@ -44,6 +49,11 @@ class NtcpLab(GuestPlugin):
                 ctx.config["seconds"]["command"], check=True, stdout=output)
         return json.loads(output.read_text())[0]["address"]
 
+    def probes(self, ctx):
+        """The peer's snapshot: {probe: argv}."""
+        return dict(nstat=ctx.client_argv(["nstat", "-a", "-s", "-z"]),
+                    ethtool=ctx.client_argv(["ethtool", "-S", ctx.client_interface]))
+
     def prepare(self, ctx):
         seconds = ctx.config["seconds"]
         ctx.ntcp_lab = record = dict(port=ctx.ports[0])
@@ -65,6 +75,9 @@ class NtcpLab(GuestPlugin):
                     "dev", ctx.client_interface, "nud", "permanent"]
         ctx.run(neighbor, "peer-neighbor", seconds["command"], check=True)
         record.update(server_mac=server_mac, client_mac=client_mac, neighbor=neighbor)
+        # every TSO run's verdict needs the peer's nstat
+        ctx.run(self.probes(ctx)["nstat"], "peer-nstat", seconds["command"], check=True,
+                stdout=ctx.work / "peer-nstat.txt")
 
     def server(self, ctx):
         directory = ctx.out / "runs"
@@ -74,10 +87,15 @@ class NtcpLab(GuestPlugin):
                              ctx.cpus["server"], ctx.config["duration"], ctx.config["connections"])
         for index, run in enumerate(matrix):
             stem = directory / f"{index:02d}-{run['name']}"
-            run.update(stdout=f"{stem}.stdout", stderr=f"{stem}.stderr")
+            run.update(stdout=f"{stem}.stdout", stderr=f"{stem}.stderr",
+                       peer={when: dict(wanted=str(ctx.work / f"{stem.name}.{when}.wanted"),
+                                        done=f"{stem}.peer-{when}.json", nstat=f"{stem}.{when}.nstat",
+                                        ethtool=f"{stem}.{when}.ethtool")
+                             for when in verdicts.SNAPSHOTS})
         seconds = ctx.config["seconds"]
         plan = dict(ready=str(ctx.work / "ready"), status=str(ctx.work / "status.json"),
-                    seconds=seconds["run"], kill_seconds=seconds["kill"], runs=matrix)
+                    seconds=seconds["run"], kill_seconds=seconds["kill"], peer_seconds=seconds["snapshot"],
+                    runs=matrix)
         path = ctx.work / "plan.json"
         path.write_text(json.dumps(plan, indent=2) + "\n")
         ctx.ntcp_lab.update(plan=plan)
@@ -86,11 +104,33 @@ class NtcpLab(GuestPlugin):
     def ready(self, ctx):
         return Path(ctx.ntcp_lab["plan"]["ready"]).exists()
 
+    def snapshot(self, ctx, run, when):
+        """The peer's snapshot the driver asked for: each probe's output in its file, then `done`
+        ({probe: exit status, or the error that ended it})."""
+        paths, taken = run["peer"][when], {}
+        for probe, argv in self.probes(ctx).items():
+            name = f"peer-{Path(run['stdout']).stem}-{when}-{probe}"
+            try:
+                taken[probe], _ = ctx.run(argv, name, ctx.config["seconds"]["command"], stdout=paths[probe])
+            except Exception as error:
+                taken[probe] = str(error)
+        driver.save(paths["done"], taken)
+
+    def snapshots(self, ctx):
+        for run in ctx.ntcp_lab["plan"]["runs"]:
+            for when, paths in run["peer"].items():
+                if Path(paths["wanted"]).exists() and not Path(paths["done"]).exists():
+                    self.snapshot(ctx, run, when)
+
     def client(self, ctx):
         seconds = ctx.config["seconds"]["matrix"]
         problems = []
+        end = time.monotonic() + seconds
         try:
-            code = ctx.wait(ctx.server.proc, seconds)
+            while ctx.server.proc.poll() is None and time.monotonic() < end:
+                self.snapshots(ctx)
+                time.sleep(POLL)
+            code = ctx.wait(ctx.server.proc, max(0, end - time.monotonic()))
         except Exception as error:
             code = None
             problems.append(f"the driver did not finish the matrix in {seconds} s: {error}")
@@ -107,10 +147,11 @@ class NtcpLab(GuestPlugin):
                 continue
             stdout, stderr = verdicts.read(run["stdout"]), verdicts.read(run["stderr"])
             done.append(dict(name=run["name"], members=run["members"], steering=run["steering"],
-                             isolate=run["isolate"], ips=run["ips"], cpus=run["cpus"], argv=run["argv"],
-                             exit_status=status[run["name"]]["exit_status"],
+                             isolate=run["isolate"], request_size=run["request_size"], ips=run["ips"],
+                             cpus=run["cpus"], argv=run["argv"], exit_status=status[run["name"]]["exit_status"],
                              timed_out=status[run["name"]]["timed_out"], seconds=status[run["name"]]["seconds"],
                              metrics=verdicts.metrics(stdout), lines=verdicts.lines(stderr),
+                             peer=dict(verdicts.peer(run["peer"]), asked=status[run["name"]]["peer"]),
                              stdout=run["stdout"], stderr=run["stderr"]))
         return dict(driver_exit_status=code, problems=problems, runs=done)
 
@@ -137,7 +178,10 @@ class NtcpLab(GuestPlugin):
                                               driver_exit_status=result["driver_exit_status"], runs=result["runs"],
                                               **reported))
         ctx.case_fields(auto_steering={name: r["chosen"] for name, r in reported["auto"].items()},
-                        isolate_handoff=reported["isolate"])
+                        isolate_handoff=reported["isolate"],
+                        tso_runs={run["name"]: {k: reported["segmentation"][run["name"]][k]
+                                                for k in ("tso_queues", "segmented", "segmentation_refused")}
+                                  for run in result["runs"] if run["request_size"] != runs.REQUEST_SIZE})
         return problems
 
     def cleanup(self, ctx):

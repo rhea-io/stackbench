@@ -3,8 +3,8 @@
     ntcp_lab_echo.py --address A --port P
 
 Listens on A:P and echoes whatever each connection sends until the peer closes
-it, one thread per connection (dpdk_echo's closed-loop connections send 16-octet
-requests and wait for the same octets back). Prints LISTENING once listening; on
+it, one thread per connection (dpdk_echo's closed-loop connections send requests
+of --request-size octets, 16 or 65536, and wait for the same octets back). Prints LISTENING once listening; on
 SIGTERM it prints its totals and exits 0.
 """
 import argparse
