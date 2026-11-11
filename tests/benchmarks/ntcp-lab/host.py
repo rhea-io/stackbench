@@ -4,11 +4,11 @@ the client namespace: a functional check of ntcp's shared-address mode (what the
 VF's mlx5 PMD accepts and reports, and whether shared flows work in every
 steering mode), not a measurement.
 
-    tests/run.py --benchmark ntcp-lab --all --workers 1,2 --pf PF --out DIR
+    tests/run.py --benchmark ntcp-lab --all --pf PF --out DIR
 
-One dpdk_echo process drives the whole VF: ntcp-1 serves, ntcp-2 is refused by
-the server itself. The guest side gets every bound through guest_config().
-Flamegraphs are off.
+One dpdk_echo process drives the whole VF and picks its own member counts: the
+variant has no owner counts (one case, "ntcp", whatever --workers asks). The
+guest side gets every bound through guest_config(). Flamegraphs are off.
 """
 import os
 from pathlib import Path
@@ -35,7 +35,6 @@ COMMAND_SECONDS = 15        # one ip command; the echo peer's exit
 PEER_SECONDS = 15           # the echo peer listening
 HELP_SECONDS = 30
 READY_SECONDS = 30          # the driver's marker
-REFUSAL_SECONDS = 30        # a refusing driver exits at once
 STOP_SECONDS = 30
 
 
@@ -56,7 +55,7 @@ class NtcpLabPlugin(HostPlugin):
     name = "ntcp-lab"
     attribute = ("tests", "benchmarks", "ntcp-lab")
     guest_roots = ("guest",)
-    variants = (Variant("ntcp", "ntcp", ("stacks", "ntcp", "dpdkEcho")),)
+    variants = (Variant("ntcp", "ntcp", ("stacks", "ntcp", "dpdkEcho"), per_owner=False),)
     ports = (PORT,)
 
     def __init__(self):
@@ -67,7 +66,7 @@ class NtcpLabPlugin(HostPlugin):
 
     def budget(self, case):
         return Budget(ready=READY_SECONDS, client=matrix_seconds(), stop=STOP_SECONDS + COMMAND_SECONDS,
-                      refuse=REFUSAL_SECONDS, prepare=PEER_SECONDS + 4 * COMMAND_SECONDS, verdict=30)
+                      refuse=0, prepare=PEER_SECONDS + 4 * COMMAND_SECONDS, verdict=30)
 
     def check_build(self, case, built, commands):
         """bin/dpdk_echo is an executable whose --help lists OPTIONS, the case carries the

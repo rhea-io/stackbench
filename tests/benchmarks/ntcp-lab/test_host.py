@@ -1,4 +1,4 @@
-"""ntcp-lab's host side: its one variant and two-case plan, its roots, budgets and guest
+"""ntcp-lab's host side: its one variant and one-case plan, its roots, budgets and guest
 configuration, the guest root's modules (every helper guest.py imports is installed next to
 it) and the build checks over a fake dpdk_echo."""
 import ast
@@ -20,7 +20,7 @@ import ntcp_lab_runs as runs  # next to this file
 HERE = Path(__file__).resolve().parent
 PLUGIN = plugins.load("ntcp-lab")
 HOST = type(PLUGIN).budget.__globals__
-CASES = {c.name: c for c in planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2], flamegraphs=True)}
+CASES = {c.name: c for c in planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4], flamegraphs=True)}
 
 USAGE = ("usage: dpdk_echo --dev DEVARGS [--eal ARG]... --ip A.B.C.D [--ip ...] --prefix LEN "
          "[--gateway A.B.C.D] [--neighbor A.B.C.D=MAC]... --server IP:PORT [--connections N] "
@@ -29,11 +29,11 @@ USAGE = ("usage: dpdk_echo --dev DEVARGS [--eal ARG]... --ip A.B.C.D [--ip ...] 
 
 
 class PlanTest(unittest.TestCase):
-    def test_one_variant_two_cases(self):
-        self.assertEqual(PLUGIN.variants, (plugins.Variant("ntcp", "ntcp", ("stacks", "ntcp", "dpdkEcho")),))
+    def test_one_variant_one_case_whatever_the_owner_counts(self):
+        self.assertEqual(PLUGIN.variants, (plugins.Variant("ntcp", "ntcp", ("stacks", "ntcp", "dpdkEcho"), per_owner=False),))
         self.assertEqual([(c.name, c.stack, c.owners, c.kind, c.native_owners, c.flamegraphs)
                           for c in CASES.values()],
-                         [("ntcp-1", "ntcp", 1, "serve", 1, False), ("ntcp-2", "ntcp", 2, "refuse", 1, False)])
+                         [("ntcp", "ntcp", None, "serve", 1, False)])
         self.assertEqual((PLUGIN.attribute, PLUGIN.guest_roots, PLUGIN.ports, PLUGIN.requirements),
                          (("tests", "benchmarks", "ntcp-lab"), ("guest",), (7070,), ()))
 
@@ -47,15 +47,14 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(per_case[case.name], ["guest.system", "guest.agent", "plugin.guest", "variant.ntcp"])
 
     def test_budgets_and_guest_config(self):
-        serve, refuse = PLUGIN.budget(CASES["ntcp-1"]), PLUGIN.budget(CASES["ntcp-2"])
-        config = PLUGIN.guest_config(CASES["ntcp-1"], {})
+        serve = PLUGIN.budget(CASES["ntcp"])
+        config = PLUGIN.guest_config(CASES["ntcp"], {})
         seconds = config["seconds"]
         # the client phase covers every run and its kill
         self.assertGreaterEqual(serve.client, HOST["RUNS"] * (seconds["run"] + seconds["kill"]))
         self.assertGreater(seconds["run"], config["duration"] + 30)
         self.assertEqual(seconds["matrix"], serve.client)
         self.assertEqual((config["duration"], config["connections"]), (10, 16))
-        self.assertLess(refuse.seconds("refuse"), serve.seconds("serve"))
         for case in CASES.values():
             planning.timeouts(case, PLUGIN.budget(case), 300)
         json.dumps(config)
@@ -110,13 +109,13 @@ class BuildTest(unittest.TestCase):
 
     def check(self, built):
         plugin = type(PLUGIN)()
-        plugin.check_build(CASES["ntcp-1"], built, self.commands)
+        plugin.check_build(CASES["ntcp"], built, self.commands)
         return plugin
 
     def test_a_good_build(self):
         built = self.built()
         plugin = self.check(built)
-        record = plugin.guest_config(CASES["ntcp-1"], built)["build"]
+        record = plugin.guest_config(CASES["ntcp"], built)["build"]
         self.assertEqual(record["executable"], built["variant"] + "/bin/dpdk_echo")
         self.assertEqual(record["custom_dpdk"], built["passthru"]["custom_dpdk"])
 

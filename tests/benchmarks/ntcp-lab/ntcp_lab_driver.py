@@ -2,17 +2,16 @@
 
     ntcp_lab_driver.py --plan FILE
 
-FILE (JSON, written by guest.py): owners (the harness's), ready (the readiness
-marker's path), status (the runs' record), seconds (the most one run takes),
-kill_seconds, runs [{name, argv, stdout, stderr}].
+FILE (JSON, written by guest.py): ready (the readiness marker's path), status
+(the runs' record), seconds (the most one run takes), kill_seconds, runs [{name,
+argv, stdout, stderr}].
 
-One dpdk_echo process drives the whole VF, however many Networks it runs: with
-any owner count but 1 this exits 2 at once, before the marker. Otherwise it
-writes the marker and runs each argv in order, its standard output and errors in
-the run's files, killing a run that outlives `seconds`; after each run the status
-file lists {name, exit_status, timed_out, seconds} of every run so far. It exits
-0 once every run ended; on SIGTERM it passes the signal to the running dpdk_echo
-and exits 143 when that one ended. It opens no socket.
+One dpdk_echo process drives the whole VF, however many Networks it runs. The
+driver writes the marker and runs each argv in order, its standard output and
+errors in the run's files, killing a run that outlives `seconds`; after each run
+the status file lists {name, exit_status, timed_out, seconds} of every run so
+far. It exits 0 once every run ended; on SIGTERM it passes the signal to the
+running dpdk_echo and exits 143 when that one ended. It opens no socket.
 """
 import argparse
 import json
@@ -23,8 +22,6 @@ import subprocess
 import sys
 import time
 
-ONE_OWNER = "ntcp-lab runs exactly one network owner"
-REFUSED = 2
 TERMINATED = 128 + signal.SIGTERM
 
 
@@ -61,11 +58,6 @@ class Driver:
                     seconds=round(time.monotonic() - started, 3))
 
     def main(self):
-        owners = self.plan["owners"]
-        if owners != 1:
-            print(f"{ONE_OWNER}: one dpdk_echo process drives the server VF, the harness asked for {owners} owners",
-                  file=sys.stderr, flush=True)
-            return REFUSED
         signal.signal(signal.SIGTERM, self.terminate)
         Path(self.plan["ready"]).write_text("ready\n")
         print(f"ntcp-lab: ready, {len(self.plan['runs'])} runs", flush=True)

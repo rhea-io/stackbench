@@ -1,7 +1,7 @@
 """ntcp-lab's guest side: the run matrix and its argument lists, every verdict rule (both
-sides), the driver (its runs, a run it kills, SIGTERM, the refusal of two owners), the echo
+sides), the driver (its runs, a run it kills, SIGTERM), the echo
 peer on loopback, and whole cases through the guest's real case phase with a fake dpdk_echo
-printing METRIC lines and a fake `ip` (a served case, its failures, the refusal)."""
+printing METRIC lines and a fake `ip` (a served case and its failures)."""
 from dataclasses import asdict
 from fractions import Fraction
 import json
@@ -17,7 +17,6 @@ import tempfile
 import textwrap
 import threading
 import time
-from types import SimpleNamespace
 import unittest
 
 from selftest.support import CLIENT_MAC, SERVER_MAC, FakeGuest, case_spec, guest_root
@@ -280,10 +279,10 @@ class DriverTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
 
-    def plan(self, owners, *commands, seconds=20):
+    def plan(self, *commands, seconds=20):
         runs_ = [dict(name=f"r{i}", argv=["/bin/sh", "-c", command], stdout=str(self.tmp / f"r{i}.out"),
                       stderr=str(self.tmp / f"r{i}.err")) for i, command in enumerate(commands)]
-        plan = dict(owners=owners, ready=str(self.tmp / "ready"), status=str(self.tmp / "status.json"),
+        plan = dict(ready=str(self.tmp / "ready"), status=str(self.tmp / "status.json"),
                     seconds=seconds, kill_seconds=5, runs=runs_)
         (self.tmp / "plan.json").write_text(json.dumps(plan))
         return [sys.executable, "-B", str(HERE / "ntcp_lab_driver.py"), "--plan", str(self.tmp / "plan.json")]
@@ -291,17 +290,8 @@ class DriverTest(unittest.TestCase):
     def status(self):
         return json.loads((self.tmp / "status.json").read_text())
 
-    def test_two_owners_are_refused_before_the_marker(self):
-        result = subprocess.run(self.plan(2, "echo ran > " + str(self.tmp / "ran")), capture_output=True, text=True,
-                                timeout=30)
-        self.assertEqual(result.returncode, driver.REFUSED)
-        self.assertIn("ntcp-lab runs exactly one network owner", result.stderr)
-        self.assertIn("2 owners", result.stderr)
-        for name in ("ready", "status.json", "ran", "r0.out"):
-            self.assertFalse((self.tmp / name).exists(), name)
-
     def test_every_run_in_order(self):
-        argv = self.plan(1, "echo one; echo e1 >&2", "echo two; exit 3", "sleep 10", seconds=1)
+        argv = self.plan("echo one; echo e1 >&2", "echo two; exit 3", "sleep 10", seconds=1)
         result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((self.tmp / "ready").is_file())
@@ -312,7 +302,7 @@ class DriverTest(unittest.TestCase):
         self.assertLess(self.status()[2]["seconds"], 8)
 
     def test_sigterm_ends_the_running_run_and_the_matrix(self):
-        proc = subprocess.Popen(self.plan(1, "exec sleep 30", "echo never"), stdout=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(self.plan("exec sleep 30", "echo never"), stdout=subprocess.PIPE, text=True)
         self.addCleanup(proc.stdout.close)
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
         end = time.monotonic() + 20
@@ -366,7 +356,7 @@ class EchoTest(unittest.TestCase):
     def test_the_per_address_run_s_connections_at_once(self):
         """The per-address run's Networks each open --connections, all open at once, each Network from
         its own address: 4 x 4 closed-loop connections from four source addresses, the 16 every run opens."""
-        config = HOST.guest_config(CASES["ntcp-1"], {})
+        config = HOST.guest_config(CASES["ntcp"], {})
         words = runs.matrix(PROGRAM, "0000:00:03.0", "198.18.0.1", "198.18.0.2", 24, 7070, CLIENT_MAC, list(range(9)),
                             config["duration"], config["connections"])[-1]["argv"]
         connections = int(words[words.index("--connections") + 1])
@@ -441,7 +431,7 @@ class WholeCaseTest(unittest.TestCase):
                          ports=[free_port()], config=config,
                          budget=dict(asdict(HOST.budget(host_case)), ready=20, client=90, refuse=20),
                          paths=dict(variant=str(self.variant), roots=dict(guest=str(self.root))))
-        spec["case"].update(name=name)
+        spec["case"].update(name=name, native_owners=host_case.native_owners)
         self.logs = dict(FAKE_LOG=out / "dpdk_echo.log", FAKE_IP_LOG=out / "ip.log")
         fake = dict({k: str(v) for k, v in self.logs.items()}, FAKE_RUNS=json.dumps(fake_runs or {}),
                     PATH=f"{self.tools}{os.pathsep}{os.environ.get('PATH', '')}")
@@ -462,7 +452,7 @@ class WholeCaseTest(unittest.TestCase):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def test_a_served_case_passes_with_its_artifacts(self):
-        record, out = self.run_case("ntcp-1")
+        record, out = self.run_case("ntcp")
         self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
         self.assertEqual(record["server_kernel_inet_sockets"], 0)
         self.assertEqual(record["server"]["cpus"], stacks.roles("ntcp", 1)["server"])
@@ -499,7 +489,7 @@ class WholeCaseTest(unittest.TestCase):
         self.assertIn("ntcp-lab echo: 0 connections", summary["peer"]["output"])
 
     def test_failures_are_reported(self):
-        record, out = self.run_case("ntcp-1", {
+        record, out = self.run_case("ntcp", {
             "members2-none": dict(exit=1, metrics=dict(errors=1)),
             "members4-rss": dict(metrics=dict(handed_off=100)),
             "members2-rules": dict(metrics=dict(steering=2)),
@@ -520,19 +510,6 @@ class WholeCaseTest(unittest.TestCase):
         summary = json.loads((out / "ntcp-lab.json").read_text())
         self.assertEqual(summary["isolate"]["members4-rules-isolate"]["ratio"], 1.0)
         self.assertEqual(summary["problems"], [p for p in problems if p in summary["problems"]])
-
-    def test_two_owners_are_refused_by_the_server(self):
-        record, out = self.run_case("ntcp-2")
-        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
-        self.assertEqual((record["refused"], record["served"], record["exit_status"]), (True, False, driver.REFUSED))
-        self.assertIn("ntcp-lab runs exactly one network owner", record["diagnostic"])
-        self.assertEqual(self.logged("FAKE_LOG"), [])
-        refusal = json.loads((out / "ntcp-lab.json").read_text())["refusal"]
-        self.assertEqual(refusal["problems"], [])
-        # a diagnostic without the rule fails the refusal
-        ctx = SimpleNamespace(out=self.tmp, ntcp_lab={})
-        self.assertEqual(GUEST.refusal(ctx, dict(record, diagnostic="Segmentation fault")),
-                         ["no 'ntcp-lab runs exactly one network owner' in the server's output"])
 
 
 if __name__ == "__main__":

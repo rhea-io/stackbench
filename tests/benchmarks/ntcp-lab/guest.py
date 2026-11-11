@@ -6,9 +6,8 @@ prepare() starts the echo peer (ntcp_lab_echo.py) on the client address and the
 plugin's port, on the peer CPUs, and gives the client VF a permanent neighbor
 entry for the server address (the server VF's MAC): an isolated run sends ARP to
 the kernel, which no longer holds that address. The server is the driver
-(ntcp_lab_driver.py) on the `server` CPUs: with harness owners other than 1 it
-refuses at once; otherwise it marks itself ready and runs the matrix of
-ntcp_lab_runs.py in order, each run's output saved under runs/. client() waits
+(ntcp_lab_driver.py) on the `server` CPUs: it marks itself ready and runs the
+matrix of ntcp_lab_runs.py in order, each run's output saved under runs/. client() waits
 for the driver and reads the runs; verdict() judges them (ntcp_lab_verdicts.py)
 and writes ntcp-lab.json. Helper modules are installed next to this file.
 """
@@ -47,7 +46,7 @@ class NtcpLab(GuestPlugin):
 
     def prepare(self, ctx):
         seconds = ctx.config["seconds"]
-        ctx.ntcp_lab = record = dict(owners=ctx.case["owners"], port=ctx.ports[0])
+        ctx.ntcp_lab = record = dict(port=ctx.ports[0])
         ctx.ntcp_lab_peer = None
         argv = ctx.client_argv(self.python(ctx, ECHO, "--address", ctx.client_address, "--port", ctx.ports[0]))
         record["peer"] = dict(argv=argv)
@@ -77,7 +76,7 @@ class NtcpLab(GuestPlugin):
             stem = directory / f"{index:02d}-{run['name']}"
             run.update(stdout=f"{stem}.stdout", stderr=f"{stem}.stderr")
         seconds = ctx.config["seconds"]
-        plan = dict(owners=ctx.case["owners"], ready=str(ctx.work / "ready"), status=str(ctx.work / "status.json"),
+        plan = dict(ready=str(ctx.work / "ready"), status=str(ctx.work / "status.json"),
                     seconds=seconds["run"], kill_seconds=seconds["kill"], runs=matrix)
         path = ctx.work / "plan.json"
         path.write_text(json.dumps(plan, indent=2) + "\n")
@@ -139,12 +138,6 @@ class NtcpLab(GuestPlugin):
                                               **reported))
         ctx.case_fields(auto_steering={name: r["chosen"] for name, r in reported["auto"].items()},
                         isolate_handoff=reported["isolate"])
-        return problems
-
-    def refusal(self, ctx, record):
-        problems = [] if driver.ONE_OWNER in record["diagnostic"] else \
-            [f"no {driver.ONE_OWNER!r} in the server's output"]
-        verdicts.save(ctx.out / SUMMARY, dict(ctx.ntcp_lab, refusal=dict(record, problems=problems)))
         return problems
 
     def cleanup(self, ctx):
