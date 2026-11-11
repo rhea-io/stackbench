@@ -190,25 +190,62 @@ fn secret() -> std::io::Result<[u8; 32]> {
     Ok(secret)
 }
 
-fn network_config(config: &Config, address: Ipv4Addr) -> Result<NetworkConfig, String> {
+/// An owner's Network configuration but for its link and buffer budget,
+/// which build() fixes on its backend.
+fn network_config(config: &Config, address: Ipv4Addr) -> NetworkConfig {
     let mut network = NetworkConfig::new(IpAddr::V4(address), u32::from(config.mtu));
     network.tcp.max_connections = config.max_connections;
     // Ticks are CLOCK_MONOTONIC nanoseconds (owner::monotonic_ns).
     network.tcp.connection.timebase.units_per_second = 1_000_000_000;
-    // ntcp charges each connection what its buffers can grow to: its
-    // default budget admits only about 55. Each owner's budget holds its
-    // own max_connections; the address's total is the owners' sum.
-    network.tcp.max_buffer_bytes =
-        network
-            .buffer_budget(config.max_connections)
-            .ok_or_else(|| {
-                format!(
-                    "the buffer budget of {} connections overflows",
-                    config.max_connections
-                )
-            })?;
     network.ephemeral_ports = owner::CONNECT_PORTS;
-    Ok(network)
+    network
+}
+
+/// What an owner's Network was built with, for the status file.
+struct Built {
+    net: Box<dyn Engine>,
+    max_buffer_bytes: usize,
+    tcp_segmentation: Option<ntcp_io::TcpSegmentationCapabilities>,
+}
+
+/// The Network of `network` (its link set) on `io`, a member of `flows`.
+/// ntcp charges each connection what its buffers can grow to (its default
+/// budget admits only about 55), and on a backend that segments TCP each
+/// output reservation the largest aggregate: the budget holds the owner's
+/// max_connections on this backend, read before the Network reads it.
+fn build<P: engine::Backend>(
+    mut network: NetworkConfig,
+    io: P,
+    membership: &Membership,
+    now: ntcp_native::Instant,
+    neighbors: Option<&ntcp_native::SharedNeighbors>,
+) -> Result<Built, (i32, String)> {
+    let connections = network.tcp.max_connections;
+    network.tcp.max_buffer_bytes = network.buffer_budget(connections, &io).ok_or_else(|| {
+        (
+            libc::EINVAL,
+            format!("the buffer budget of {connections} connections overflows"),
+        )
+    })?;
+    let (max_buffer_bytes, tcp_segmentation) = (
+        network.tcp.max_buffer_bytes,
+        io.tcp_segmentation_capabilities(),
+    );
+    let net = Network::with_shared_flows(
+        network,
+        io,
+        membership.secret,
+        now,
+        neighbors,
+        &membership.flows,
+        membership.member,
+    )
+    .map_err(|e| (errno::of(&e), e.to_string()))?;
+    Ok(Built {
+        net: Box::new(net),
+        max_buffer_bytes,
+        tcp_segmentation,
+    })
 }
 
 /// The largest IP packet an owner takes in, which its handoffs carry: its
@@ -293,15 +330,6 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
     })?;
     let config = Config::parse(&text).map_err(|e| (libc::EINVAL, format!("{path}: {e}")))?;
     let owners = config.owners;
-    // Each owner's Network must fit its connections' buffer budget.
-    let budget = network_config(&config, config.address)
-        .map_err(|e| (libc::EINVAL, format!("{path}: {e}")))?
-        .tcp
-        .max_buffer_bytes;
-    let total = budget.checked_mul(owners).ok_or((
-        libc::EINVAL,
-        format!("{path}: the buffer budget of {owners} owners overflows"),
-    ))?;
     #[cfg_attr(not(feature = "dpdk"), allow(unused_mut))]
     let mut global = match config.io {
         Io::LoopbackPair => {
@@ -367,7 +395,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
                 active: AtomicUsize::new(0),
                 port: Some(port),
             };
-            global.status = status(&global.config, steering.description, budget, total)?;
+            global.status = status(&global.config, steering.description)?;
             global
         }
         #[cfg(not(feature = "dpdk"))]
@@ -380,18 +408,13 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
     };
     if global.config.io == Io::LoopbackPair {
         // Every frame of the address lands on owner 0's link.
-        global.status = status(&global.config, json!({"mode": "loopback"}), budget, total)?;
+        global.status = status(&global.config, json!({"mode": "loopback"}))?;
     }
     Ok(global)
 }
 
 /// The status file of `config`, if it names one, written at once.
-fn status(
-    config: &Config,
-    steering: Value,
-    budget: usize,
-    total: usize,
-) -> Result<Option<Status>, (i32, String)> {
+fn status(config: &Config, steering: Value) -> Result<Option<Status>, (i32, String)> {
     let Some(path) = &config.status else {
         return Ok(None);
     };
@@ -404,8 +427,6 @@ fn status(
         "max_connections_per_owner".into(),
         config.max_connections.into(),
     );
-    header.insert("max_buffer_bytes_per_owner".into(), budget.into());
-    header.insert("max_buffer_bytes_total".into(), total.into());
     let addresses: Vec<_> = (0..config.threads())
         .map(|i| config.address_of(i))
         .collect();
@@ -478,7 +499,11 @@ fn wake_fd() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok((fd, other))
 }
 
-fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Owner, (i32, String)> {
+fn build_owner(
+    global: &Global,
+    index: usize,
+    seed: Seed,
+) -> Result<(Owner, usize, Value), (i32, String)> {
     let config = &global.config;
     let address = config.address_of(index);
     let membership = &global.members[index];
@@ -491,24 +516,24 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Owner, (i32,
         })?;
     }
     #[cfg_attr(not(feature = "dpdk"), allow(unused_mut))]
-    let mut network = network_config(config, address).map_err(|e| (libc::EINVAL, e))?;
+    let mut network = network_config(config, address);
     let now = owner::monotonic_ns();
-    let setup = |e: ntcp_native::Error| {
+    let built = |(errno, why): (i32, String)| {
         (
-            errno::of(&e),
-            format!("ntcp network of owner {index} ({address}): {e}"),
+            errno,
+            format!("ntcp network of owner {index} ({address}): {why}"),
         )
     };
-    let (flows, member, secret) = (&membership.flows, membership.member, membership.secret);
-    let mut net: Box<dyn Engine> = match seed {
-        Seed::Loopback(socket) => Box::new(
-            Network::with_shared_flows(network, Wire(socket), secret, now, None, flows, member)
-                .map_err(setup)?,
-        ),
-        Seed::Peer(hub) => Box::new(
-            Network::with_shared_flows(network, hub, secret, now, None, flows, member)
-                .map_err(setup)?,
-        ),
+    let setup = |e: ntcp_native::Error| built((errno::of(&e), e.to_string()));
+    let Built {
+        mut net,
+        max_buffer_bytes,
+        tcp_segmentation,
+    } = match seed {
+        Seed::Loopback(socket) => {
+            build(network, Wire(socket), membership, now, None).map_err(built)?
+        }
+        Seed::Peer(hub) => build(network, hub, membership, now, None).map_err(built)?,
         #[cfg(feature = "dpdk")]
         Seed::Dpdk(handle) => {
             let port = global.port.as_ref().expect("a DPDK port");
@@ -525,18 +550,7 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Owner, (i32,
                     gateway: config.gateway,
                 },
             };
-            Box::new(
-                Network::with_shared_flows(
-                    network,
-                    queue,
-                    secret,
-                    now,
-                    Some(&port.neighbors),
-                    flows,
-                    member,
-                )
-                .map_err(setup)?,
-            )
+            build(network, queue, membership, now, Some(&port.neighbors)).map_err(built)?
         }
     };
     // An owner that sleeps on its backend also wakes for handoffs; a
@@ -554,7 +568,11 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Owner, (i32,
             Some(poll)
         }
     };
-    Ok(Owner::new(address, config.max_connections, net, now, wake))
+    Ok((
+        Owner::new(address, config.max_connections, net, now, wake),
+        max_buffer_bytes,
+        status::tcp_segmentation(tcp_segmentation),
+    ))
 }
 
 /// Make the calling thread owner `owner`: pin it (when the configuration
@@ -609,9 +627,9 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
         );
         return -libc::EBUSY;
     };
-    let built = build_owner(&global, index, seed).and_then(|owner| {
+    let built = build_owner(&global, index, seed).and_then(|(owner, budget, segmentation)| {
         if let Some(status) = &global.status {
-            status.running(index).map_err(|e| {
+            status.running(index, budget, segmentation).map_err(|e| {
                 (
                     e.raw_os_error().unwrap_or(libc::EIO),
                     format!(

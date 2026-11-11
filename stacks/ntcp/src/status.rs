@@ -3,18 +3,23 @@
 //! renamed over it) at ntcp_mux_init and whenever an owner starts, changes
 //! the ports it listens on or finishes:
 //!
-//! {"schema": "ntcp-mux-status-v1", "address": "198.18.0.1", "owners": 2,
+//! {"schema": "ntcp-mux-status-v2", "address": "198.18.0.1", "owners": 2,
 //!  "threads": 2, "steering": {"mode": "rss", ...},
-//!  "max_connections_per_owner": 1024, "max_buffer_bytes_per_owner": B,
-//!  "max_buffer_bytes_total": 2 * B,
+//!  "max_connections_per_owner": 1024,
 //!  "members": [{"owner": 0, "address": "198.18.0.1",
 //!               "state": "waiting" | "running" | "finished",
+//!               "max_buffer_bytes": null | B,
+//!               "tcp_segmentation": null | {"max_aggregate_len": ..., ...},
 //!               "listening": [7070], "counters": null | {...},
 //!               "refusals": null | {"emfile": 0, "enomem": 0}}, ...]}
 //!
 //! "listening" lists the local ports the owner listens on, ascending, each
 //! once: a connection to the shared address is its hash owner's, so the
-//! address serves a port only once every owner listens on it. "counters"
+//! address serves a port only once every owner listens on it.
+//! "max_buffer_bytes" (ntcp's buffer budget of the owner's max_connections
+//! on its backend) and "tcp_segmentation" (the TCP segmentation its backend
+//! offers ntcp, whose aggregates the budget charges; null: none, every
+//! segment leaves alone) are filled in when the owner starts. "counters"
 //! (ntcp's `Network::counters` of the owner) and "refusals" (the calls the
 //! shim failed with EMFILE or ENOMEM on the owner) are filled in when the
 //! owner finishes (ntcp_mux_thread_fini).
@@ -25,11 +30,13 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-pub const SCHEMA: &str = "ntcp-mux-status-v1";
+pub const SCHEMA: &str = "ntcp-mux-status-v2";
 
 struct Member {
     address: Ipv4Addr,
     state: &'static str,
+    max_buffer_bytes: Value,
+    tcp_segmentation: Value,
     listening: Vec<u16>,
     counters: Value,
     refusals: Value,
@@ -51,6 +58,8 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
     let ntcp_native::Counters {
         received,
         transmitted,
+        segmented,
+        segmentation_refused,
         discarded,
         backend_backpressure,
         timestamp_metadata_lost,
@@ -64,11 +73,14 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         listen_overflows,
         listen_drops,
         time_wait_connections,
+        time_wait_overflows,
         ..
     } = *counters;
     json!({
         "received": received,
         "transmitted": transmitted,
+        "segmented": segmented,
+        "segmentation_refused": segmentation_refused,
         "discarded": discarded,
         "backend_backpressure": backend_backpressure,
         "timestamp_metadata_lost": timestamp_metadata_lost,
@@ -82,6 +94,30 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         "listen_overflows": listen_overflows,
         "listen_drops": listen_drops,
         "time_wait_connections": time_wait_connections,
+        "time_wait_overflows": time_wait_overflows,
+    })
+}
+
+/// The TCP segmentation a backend offers, as the status file names it.
+pub fn tcp_segmentation(capabilities: Option<ntcp_io::TcpSegmentationCapabilities>) -> Value {
+    let Some(ntcp_io::TcpSegmentationCapabilities {
+        max_aggregate_len,
+        max_segments,
+        max_wire_bytes,
+        local_ip_mtu,
+        allow_psh,
+        allow_cwr,
+    }) = capabilities
+    else {
+        return Value::Null;
+    };
+    json!({
+        "max_aggregate_len": max_aggregate_len,
+        "max_segments": max_segments,
+        "max_wire_bytes": max_wire_bytes,
+        "local_ip_mtu": local_ip_mtu,
+        "allow_psh": allow_psh,
+        "allow_cwr": allow_cwr,
     })
 }
 
@@ -106,6 +142,8 @@ impl Status {
             .map(|&address| Member {
                 address,
                 state: "waiting",
+                max_buffer_bytes: Value::Null,
+                tcp_segmentation: Value::Null,
                 listening: Vec::new(),
                 counters: Value::Null,
                 refusals: Value::Null,
@@ -135,6 +173,8 @@ impl Status {
                     "owner": owner,
                     "address": m.address.to_string(),
                     "state": m.state,
+                    "max_buffer_bytes": m.max_buffer_bytes,
+                    "tcp_segmentation": m.tcp_segmentation,
                     "listening": m.listening,
                     "counters": m.counters,
                     "refusals": m.refusals,
@@ -148,8 +188,18 @@ impl Status {
         write(&self.path, &Value::Object(value))
     }
 
-    pub fn running(&self, owner: usize) -> io::Result<()> {
-        self.update(|s| s.members[owner].state = "running")
+    pub fn running(
+        &self,
+        owner: usize,
+        max_buffer_bytes: usize,
+        tcp_segmentation: Value,
+    ) -> io::Result<()> {
+        self.update(|s| {
+            let member = &mut s.members[owner];
+            member.state = "running";
+            member.max_buffer_bytes = max_buffer_bytes.into();
+            member.tcp_segmentation = tcp_segmentation;
+        })
     }
 
     pub fn listening(&self, owner: usize, mut ports: Vec<u16>) -> io::Result<()> {
@@ -188,16 +238,37 @@ mod tests {
         assert_eq!(first["owners"], 2);
         assert_eq!(first["members"][1]["state"], "waiting");
         assert_eq!(first["members"][1]["address"], "10.0.0.1");
-        status.running(1).unwrap();
+        assert_eq!(first["members"][1]["max_buffer_bytes"], Value::Null);
+        let tso = ntcp_io::TcpSegmentationCapabilities {
+            max_aggregate_len: 65535,
+            max_segments: 64,
+            max_wire_bytes: 72717,
+            local_ip_mtu: 1500,
+            allow_psh: false,
+            allow_cwr: false,
+        };
+        status
+            .running(1, 4096, tcp_segmentation(Some(tso)))
+            .unwrap();
+        status.running(0, 2048, tcp_segmentation(None)).unwrap();
         status.listening(1, vec![80, 22, 80]).unwrap();
         let second = read();
         assert_eq!(second["members"][1]["state"], "running");
+        assert_eq!(second["members"][1]["max_buffer_bytes"], 4096);
+        assert_eq!(
+            second["members"][1]["tcp_segmentation"]["max_aggregate_len"],
+            65535
+        );
+        assert_eq!(second["members"][0]["tcp_segmentation"], Value::Null);
         assert_eq!(second["members"][1]["listening"], json!([22, 80]));
         assert_eq!(second["members"][0]["listening"], json!([]));
         let ntcp = ntcp_native::Counters {
             handoffs_dropped: 3,
             listen_drops: 2,
             time_wait_connections: 5,
+            time_wait_overflows: 4,
+            segmented: 6,
+            segmentation_refused: 1,
             ..Default::default()
         };
         status
@@ -210,6 +281,10 @@ mod tests {
         assert_eq!(third["members"][1]["counters"]["listen_drops"], 2);
         assert_eq!(third["members"][1]["counters"]["listen_overflows"], 0);
         assert_eq!(third["members"][1]["counters"]["time_wait_connections"], 5);
+        assert_eq!(third["members"][1]["counters"]["time_wait_overflows"], 4);
+        assert_eq!(third["members"][1]["counters"]["segmented"], 6);
+        assert_eq!(third["members"][1]["counters"]["segmentation_refused"], 1);
+        assert_eq!(third["members"][1]["max_buffer_bytes"], 4096);
         assert_eq!(third["members"][1]["refusals"]["emfile"], 1);
         assert_eq!(third["members"][0]["counters"], Value::Null);
         std::fs::remove_file(&path).unwrap();

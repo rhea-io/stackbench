@@ -2906,19 +2906,28 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         "one owner took every connection: {shares:?}"
     );
     let end = status(&path);
-    assert_eq!(end["schema"], "ntcp-mux-status-v1");
+    assert_eq!(end["schema"], "ntcp-mux-status-v2");
     assert_eq!(
         (end["owners"].as_u64(), end["threads"].as_u64()),
         (Some(4), Some(5))
     );
     assert_eq!(end["steering"]["mode"], "loopback");
-    let budget = end["max_buffer_bytes_per_owner"].as_u64().unwrap();
-    assert_eq!(end["max_buffer_bytes_total"].as_u64(), Some(4 * budget));
     let members = end["members"].as_array().unwrap();
     assert_eq!(members.len(), OWNERS + 1);
+    // The loopback link segments nothing: every owner's budget is the same.
+    let budget = members[0]["max_buffer_bytes"].as_u64().unwrap();
+    assert!(budget > 0);
     let counter = |m: &serde_json::Value, name: &str| m["counters"][name].as_u64().unwrap();
     for (owner, member) in members.iter().enumerate() {
         assert_eq!(member["state"], "finished", "{owner}");
+        assert_eq!(member["max_buffer_bytes"].as_u64(), Some(budget), "{owner}");
+        assert_eq!(
+            member["tcp_segmentation"],
+            serde_json::Value::Null,
+            "{owner}"
+        );
+        assert_eq!(counter(member, "segmented"), 0, "{owner}");
+        assert_eq!(counter(member, "time_wait_overflows"), 0, "{owner}");
         assert_eq!(member["listening"], serde_json::json!([]), "{owner}");
         assert_eq!(counter(member, "handoffs_dropped"), 0, "{owner}");
         assert_eq!(counter(member, "listen_drops"), 0, "{owner}");
