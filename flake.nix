@@ -86,7 +86,7 @@
           inherit pkgs evalsync stack-executor;
           inherit (nixpkgs.lib) nixosSystem;
           xylem = xylem.packages.${system}.default;
-          benchmarks = { inherit knot haproxy tensorflow-serving manticore; };
+          benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o; };
         };
 
       in
