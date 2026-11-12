@@ -1,6 +1,23 @@
-{ pkgs, libs, evalsync, socket-mux }:
+# build_type: the type of every socket-mux and owner-core build of this set (libs.buildType); the
+# stock core keeps its own Release flags.
+{ pkgs, libs, evalsync, socket-mux, build_type ? "Release" }:
 let
   lib = pkgs.lib;
+  defaultBuildType = build_type;
+
+  # The stock core's flags are its own: a core of another type is a whole ClickHouse rebuild, so
+  # every type relinks this Release one. CMAKE_BUILD_TYPE=Release compiles -O3 -DNDEBUG without
+  # debug info but on ClickHouse's OMIT_HEAVY_DEBUG_SYMBOLS targets (src/Functions, contrib/aws,
+  # arrow, vectorscan, ...: -g1); a Release link drops all of it (-Wl,--strip-debug), the link of
+  # another type keeps it (nativeBuild). ClickHouse's own RelWithDebInfo is -O3 -g.
+  coreRecord = profiling: libs.buildType.fixed {
+    opt = "-O3";
+    debug = profiling;
+    source = "ClickHouse's CMake Release (-O3 -DNDEBUG; -g1 on its OMIT_HEAVY_DEBUG_SYMBOLS targets, "
+      + "which a Release link strips, -Wl,--strip-debug, and another type's keeps)"
+      + lib.optionalString profiling " with -g -fno-optimize-sibling-calls for profiling"
+      + ", the stock core of every type";
+  };
   revision = "7b8b36217c67c466bd4f903c15430b04e467b25a";
   version = "26.8.29.10";
   source = pkgs.fetchFromGitHub {
@@ -166,6 +183,17 @@ let
   # units, never on ClickHouse's query threads or backend-neutral C++ frontend.
   nativeBuild = { core, backend, applyFrontend, options }:
     let
+      release = options.build_type == "Release";
+      # The owner core (owner.c, backend.c) builds in ClickHouse's tree: CMake's Release flags
+      # (-O3 -DNDEBUG), and for another type the type's flags after them, checked against its
+      # compile commands. The Release drvs are those built before the switch.
+      ownerRecord = libs.buildType.follows {
+        inherit (options) build_type profiling;
+        checked = !release && !options.profiling;
+        source = "ClickHouse's CMake Release (-O3 -DNDEBUG)"
+          + lib.optionalString (!release) " and ${libs.buildType.cflags options.build_type} after it"
+          + " (benchmarks/clickhouse stackbench_ch_native)";
+      };
       mux = socket-mux.makeSocketMux {
         inherit backend;
         seastarPrivateAllocator = backend == "seastar";
@@ -213,12 +241,18 @@ let
         cd "$sourceRoot"
         runHook postUnpack
       '';
-      postPatch = lib.optionalString applyFrontend ''
-        python3 ${nativeSource}/apply-native.py "$sourceRoot" ${nativeSource}/native
-        python3 ${nativeSource}/apply-threadstatus.py "$sourceRoot"
-        python3 ${nativeSource}/apply-signal-stack.py "$sourceRoot"
-        printf '\nadd_subdirectory(stackbench-native)\n' >> "$sourceRoot/CMakeLists.txt"
-      '' + ''
+      postPatch = lib.optionalString applyFrontend
+        (''
+          python3 ${nativeSource}/apply-native.py "$sourceRoot" ${nativeSource}/native
+          python3 ${nativeSource}/apply-threadstatus.py "$sourceRoot"
+          python3 ${nativeSource}/apply-signal-stack.py "$sourceRoot"
+          printf '\nadd_subdirectory(stackbench-native)\n' >> "$sourceRoot/CMakeLists.txt"
+        '' + lib.optionalString (!release) ''
+          # The link keeps the debug info of the type's layers (the variants relink this frontend).
+          substituteInPlace "$sourceRoot/CMakeLists.txt" --replace-fail \
+            'set (CMAKE_EXE_LINKER_FLAGS "''${CMAKE_EXE_LINKER_FLAGS} -Wl,--strip-debug")' \
+            '# stackbench: a ${options.build_type} link keeps debug info'
+        '') + ''
         mkdir -p "$sourceRoot/stackbench-native"
         cp ${nativeSource}/native/{owner.c,backend.c,owner.h} "$sourceRoot/stackbench-native/"
         cat > "$sourceRoot/stackbench-native/CMakeLists.txt" <<'CMAKE'
@@ -264,7 +298,10 @@ let
         set_target_properties(stackbench_ch_native PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
         # The C11 adapter is not C89/C++-compatible code; keep its own strict C warnings.
         target_compile_options(stackbench_ch_native PRIVATE -Wno-everything -Wall -Wextra -Werror)
-        socket_mux_configure_workers(stackbench_ch_native)
+        ${lib.optionalString (!release) ''
+          # The build type's optimisation and debug info, after CMake's Release flags.
+          target_compile_options(stackbench_ch_native PRIVATE ${libs.buildType.cflags options.build_type})
+        ''}socket_mux_configure_workers(stackbench_ch_native)
         target_link_libraries(clickhouse PRIVATE stackbench_ch_native)
         set_property(TARGET clickhouse PROPERTY CXX_LINKER_LAUNCHER ${linkLauncher})
         ${lib.optionalString (builtins.elem backend [ "demikernel" "seastar" ]) ''
@@ -476,7 +513,25 @@ let
         socketMuxPkgs = mux;
         stockCore = false;
         stackbenchBackend = backend;
+        stackbenchBuild = ownerRecord;
+        stackbenchVariantBuild = libs.buildType.variant {
+          inherit (options) build_type;
+          layers = mux.stackbenchLayers // {
+            app = coreRecord options.profiling;
+            owner_core = ownerRecord;
+            dpdk = libs.buildType.recordOf custom_dpdk;
+          };
+        };
       };
+    } // lib.optionalAttrs (!release && !options.profiling) {
+      # Only the owner core's compiles follow the type; the core's are ClickHouse's Release ones.
+      postBuild = ''
+        ${libs.buildType.check {
+          record = ownerRecord;
+          files = [ "$workspace/build/compile_commands.json" ];
+          exclude = [ "^(?!.*/stackbench-native/)" ];
+        }}
+      '';
     } // lib.optionalAttrs (picFstack != null) {
       postConfigure = ''
         # Retain PIE: imported targets must use the rebuilt PIC archive exclusively.
@@ -494,13 +549,14 @@ let
     , profiling ? false
     , tracepoint ? false
     , sanitizer ? ""
-    , build_type ? "Release"
+    , build_type ? defaultBuildType
     , local_dev ? false
     }:
       assert lib.assertMsg (builtins.elem backend backends) "Unsupported ClickHouse backend: ${backend}";
       let
         options = { inherit profiling tracepoint sanitizer build_type local_dev compiler; };
-        stock = makeStockCore options;
+        # The Release core of every type (coreRecord).
+        stock = makeStockCore (options // { build_type = "Release"; });
         frontend = nativeBuild { core = stock; backend = "linux"; applyFrontend = true; inherit options; };
       in
       if backend == "linux" then frontend
@@ -513,7 +569,16 @@ in
     {
       nativeBuildInputs = [ pkgs.patchelf pkgs.python3 ];
       disallowedReferences = [ raw.dev ];
-      passthru = { core = raw; stockCore = true; stackbenchBackend = "linux"; };
+      passthru = {
+        core = raw;
+        stockCore = true;
+        stackbenchBackend = "linux";
+        stackbenchBuild = coreRecord false;
+        stackbenchVariantBuild = libs.buildType.variant {
+          inherit build_type;
+          layers.app = coreRecord false;
+        };
+      };
     } ''
     mkdir -p "$out"
     cp -a --no-preserve=ownership ${raw.out}/{bin,etc,nix-support} "$out/"
