@@ -19,9 +19,11 @@ client), not a problem. An open-loop point is never marked client_bound: Xylem's
 its load CPUs busy whatever the load, and its arrival conformance (load.arrival) is what tells
 there whether the client kept up. Each point, either mode, is also marked with its window's
 `placement` signature (placement_of(); the results' summary groups repetitions by it): on ntcp
-its connections per owner, elsewhere how many owner threads were active. Where a hook before it
-marked the point's placement (Manticore's owners' accepted connections), that one stands and
-these are recorded beside it, ntcp's connections as a cross-check (placed()).
+its connections per owner, elsewhere how many owner threads were active (Manticore names its
+owner threads; no other server does, and those threads' placement is None, NO_OWNER_THREAD).
+Where a hook before it marked the point's placement (every plugin's owners' accepted connections:
+Manticore's, h2o's, mtd's and memcached's), that one stands and these are recorded beside it,
+ntcp's connections as a cross-check (placed()).
 
 NtcpCounters (ntcp; the point record's "stack"): an owner counter snapshot at both
 boundaries (stacks.native.snapshot), the per-owner deltas of every counter and refusal, and
@@ -73,6 +75,8 @@ SNAPSHOT_POLL = 0.02
 # run to count as active in its placement.
 OWNER_THREAD = re.compile(r"owner_\d+")
 ACTIVE_OWNER = 0.1
+# Why the owner threads tell nothing on any other server.
+NO_OWNER_THREAD = "no thread named owner_<k>: only Manticore's socket-mux owners are; elsewhere a hook's placement stands"
 IPV4 = re.compile(r"(\d+\.\d+\.\d+\.\d+):(\d+)")
 
 
@@ -265,7 +269,7 @@ def owner_threads(fields):
     """placement_of() by the owner threads that ran, on any stack."""
     rows = [row for row in fields["threads"] if OWNER_THREAD.fullmatch(row["comm"])]
     if not rows:
-        return dict(by="owner_threads", signature=None, unknown="no owner thread")
+        return dict(by="owner_threads", signature=None, unknown=NO_OWNER_THREAD)
     share = {str(row["tid"]): dict(comm=row["comm"], share=round(row["run_ns"] / (fields["seconds"] * 1e9), 3),
                                    state=row["state"]) for row in rows}
     active = sorted(row["comm"] for row in rows if row["state"] != "disappeared"

@@ -7,9 +7,11 @@ the guest runs it from the client namespace:
     memcached_client.py probe --host H --port P --timeout S
     memcached_client.py gate --host H --port P --owners N --keys K --out DIR --timeout S
     memcached_client.py preload --host H --port P --keys N --value-size B --out DIR --timeout S
+    memcached_client.py owners --host H --port P --timeout S
 
 probe: one `version`. gate: the correctness gate (gate()), written to DIR/gate.json. preload: the
-load's key set (preload()), written to DIR/preload.json. Each exits 0 only without a problem.
+load's key set (preload()), written to DIR/preload.json. owners: `stats owners` on a connection of
+its own (owners()), printed as JSON. Each exits 0 only without a problem.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -229,6 +231,19 @@ def owners_of(connection):
         fields.setdefault(identity, {})[field] = value
     return {entry["addr"]: int(entry["owner"]) for entry in fields.values()
             if entry.get("state") != "conn_listening" and "addr" in entry and entry.get("owner", "").isdigit()}
+
+
+def owners(connection):
+    """stats owners: dict(self: the owner serving `connection`, owners: [dict(accepted: the TCP
+    connections it accepted so far, this one too)], by owner)."""
+    fields = connection.stats(b"owners")
+    accepted = {name.removesuffix(":accepted"): value for name, value in fields.items() if name != "self"}
+    count = len(accepted)
+    if not count or set(accepted) != {str(owner) for owner in range(count)} or \
+            not all(value.isdigit() for value in accepted.values()) or \
+            not fields.get("self", "").isdigit() or int(fields["self"]) >= count:
+        raise ProtocolError(f"stats owners answered {fields}")
+    return dict(self=int(fields["self"]), owners=[dict(accepted=int(accepted[str(owner)])) for owner in range(count)])
 
 
 def version(connection):
@@ -573,7 +588,7 @@ def preload(host, port, keys, value_size, timeout):
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=("probe", "gate", "preload"))
+    parser.add_argument("command", choices=("probe", "gate", "preload", "owners"))
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--timeout", type=float, required=True)
@@ -589,6 +604,15 @@ def main(argv=None):
             connection.close()
         except (OSError, ProtocolError) as error:
             print(f"probe: {type(error).__name__}: {error}", file=sys.stderr)
+            return 1
+        return 0
+    if args.command == "owners":
+        try:
+            connection = Connection(args.host, args.port, args.timeout)
+            print(json.dumps(owners(connection)))
+            connection.close()
+        except (OSError, ProtocolError) as error:
+            print(f"owners: {type(error).__name__}: {error}", file=sys.stderr)
             return 1
         return 0
     if args.command == "gate":

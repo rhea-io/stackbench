@@ -36,9 +36,10 @@ CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4])}
 # A fake mtd: `--threads=N --port=P` (N owners named in turn by the handshakes of the accepted
 # connections), a tree answering GET, PUT of column 0, REPLACE, REMOVE and SCAN as mtd does;
 # FAKE_WRONG: a wrong value for gate:00042; FAKE_ONE_OWNER: refuses more than one owner as the
-# stack executor does; exit 0 on SIGINT.
+# stack executor does; exit 0 on SIGINT. Where MASSTREE_MUX_STATS names a file, each owner's
+# accepted connections are written there as mtd does, rewritten (by a rename) every 0.1 s.
 FAKE_MTD = textwrap.dedent(f'''\
-    import os, signal, socket, sys, threading
+    import json, os, signal, socket, sys, threading, time
     sys.path.insert(0, {str(HERE)!r})
     import masstree_client as mc
     args = sys.argv[1:]
@@ -48,6 +49,19 @@ FAKE_MTD = textwrap.dedent(f'''\
         print("mux_workers_start: Invalid argument (22)", file=sys.stderr, flush=True)
         sys.exit(1)
     tree, lock = {{}}, threading.Lock()
+    accepted = [0] * owners
+
+    def write_stats(path):
+        while True:
+            with lock:
+                text = json.dumps({{"owners": [{{"accepted": n}} for n in accepted]}})
+            with open(path + ".tmp", "w") as f:
+                f.write(text)
+            os.rename(path + ".tmp", path)
+            time.sleep(0.1)
+
+    if os.environ.get("MASSTREE_MUX_STATS"):
+        threading.Thread(target=write_stats, args=(os.environ["MASSTREE_MUX_STATS"],), daemon=True).start()
 
     def answer(command, args):
         with lock:
@@ -90,6 +104,8 @@ FAKE_MTD = textwrap.dedent(f'''\
     count = 0
     while True:
         conn, _ = listener.accept()
+        with lock:
+            accepted[count % owners] += 1
         threading.Thread(target=serve, args=(conn, count % owners), daemon=True).start()
         count += 1
 ''')
@@ -302,6 +318,20 @@ class MeasureTest(unittest.TestCase):
             self.assertEqual(group["protocol_config"]["keys"]["max"], 100000)
         self.assertEqual(self.ctx.masstree["preload"], self.preload)
 
+    def test_the_owners_statistics_place_every_point(self):
+        seen = []
+
+        def sweep(ctx, name, port, workloads, first=()):
+            seen.append(first)
+            return []
+        self.ctx.load_hook = ["observer"]
+        with patch.object(load, "sweep", side_effect=sweep):
+            self.assertEqual(self.run_measure(), [])
+        (first,) = seen
+        self.assertEqual([type(hook) for hook in first], [load.OwnerStats])
+        self.assertEqual((first[0].path, first[0].counters), (self.tmp / "owner-stats.json", ("accepted",)))
+        self.assertEqual(self.ctx.load_hook, ["observer"])
+
     def test_a_failed_preload_stops_before_load(self):
         self.preload = dict(keys=100000, inserted=7, problems=["REPLACE b'key:7' answered [2], not [1]"])
         problems = self.run_measure()
@@ -407,6 +437,18 @@ class WholeCaseTest(unittest.TestCase):
         result = json.loads((out.parent / "measure.json").read_text())
         self.assertEqual((len(result["windows"]), len(result["results"]["points"])), (10, 10))
         self.assertEqual(json.loads((out / "preload.json").read_text())["inserted"], 2000)
+        # the fake mtd's statistics, rewritten after each window: the fake Xylem opens no connection
+        for point in result["results"]["points"]:
+            stats = point["owner_stats"]
+            self.assertEqual((point["placement"], stats["owners"], stats["path"]),
+                             ("0-0", {"0": dict(accepted=0), "1": dict(accepted=0)},
+                              str(Path(stats["path"]).parent / "owner-stats.json")))
+            self.assertLess(stats["wait_seconds"], load.OWNER_STATS_REWRITE_SECONDS)
+        masstree = json.loads((out / "masstree.json").read_text())
+        self.assertTrue(masstree["env"]["MASSTREE_MUX_STATS"].endswith("/owner-stats.json"))
+        # its last version kept: the gate's and preload's connections, at least one per owner
+        kept = json.loads((out / "owner-stats.json").read_text())["owners"]
+        self.assertTrue(len(kept) == 2 and all(o["accepted"] >= 1 for o in kept), kept)
 
 
 if __name__ == "__main__":

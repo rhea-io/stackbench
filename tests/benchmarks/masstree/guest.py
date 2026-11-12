@@ -9,8 +9,11 @@ handshake from the client namespace. The client phase is the correctness gate on
 (masstree_client.gate(): connections until every owner serves one, then known keys put, replaced,
 read, scanned and removed), judged from its gate.json. Measure mode loads the key set Xylem's
 workloads read and update (masstree_client.preload()), then sweeps WORKLOADS through the harness's
-Xylem load (load.py). SIGINT stops mtd (its only clean exit). The helper module masstree_client is
-installed next to this file.
+Xylem load (load.py), each measured window's point placed by its connections per owner from the
+owners' statistics (load.OwnerStats): MASSTREE_MUX_STATS names the file (STATS_FILE in the work
+directory), which mtd rewrites every 500 ms with each owner's accepted connections; its last
+version, written at exit, is kept as owner-stats.json. SIGINT stops mtd (its only clean exit). The
+helper module masstree_client is installed next to this file.
 """
 import json
 from pathlib import Path
@@ -32,6 +35,8 @@ REFUSAL = re.compile(r"^mux_workers_start: .+ \(\d+\)$", re.M)
 # Xylem's workloads: uniform keys over the preloaded key set (masstree_client.load_key), each a
 # weighted mix of GET and PUT of column 0 (value_size bytes), by name: the share of GETs.
 WORKLOADS = {"get95": 0.95, "get50": 0.5}
+# The owners' statistics (MASSTREE_MUX_STATS), in the work directory.
+STATS_FILE = "owner-stats.json"
 
 
 def save(path, value):
@@ -122,8 +127,9 @@ class Masstree(GuestPlugin):
                 f"--port={ctx.config['port']}"]
         if ctx.native.get("args"):
             argv += ["--", *ctx.native["args"]]
-        ctx.masstree.update(argv=argv, cpus=ctx.cpus["target"])
-        return Server(argv)
+        env = dict(MASSTREE_MUX_STATS=str(ctx.work / STATS_FILE))
+        ctx.masstree.update(argv=argv, env=env, cpus=ctx.cpus["target"])
+        return Server(argv, env=env)
 
     # -- client namespace ----------------------------------------------------
 
@@ -185,7 +191,9 @@ class Masstree(GuestPlugin):
         if problems:
             ctx.measure_results(points=[], problems=problems)
             return problems
-        return load.sweep(ctx, "masstree", config["port"], workloads(keys, value_size))
+        # first: it marks the placement the Observer's stands beside
+        return load.sweep(ctx, "masstree", config["port"], workloads(keys, value_size),
+                          [load.OwnerStats(ctx.work / STATS_FILE)])
 
     # -- lifecycle and verdicts ----------------------------------------------
 
@@ -201,15 +209,22 @@ class Masstree(GuestPlugin):
             return [f"mtd did not exit within {seconds['stop']} s of SIGINT"]
         return [] if code == 0 else [f"mtd exited with status {code} on SIGINT"]
 
+    def keep_stats(self, ctx):
+        text = tail(ctx.work / STATS_FILE, 200000)
+        if text:
+            (ctx.out / STATS_FILE).write_text(text)
+
     def verdict(self, ctx, result):
         problems = list(result["problems"])
         ctx.masstree["problems"] = problems
+        self.keep_stats(ctx)
         self.save_record(ctx)
         return problems
 
     def refusal(self, ctx, record):
         problems = refusal_problems(record, ctx.case["owners"])
         ctx.masstree.update(refusal=dict(record, problems=problems))
+        self.keep_stats(ctx)
         self.save_record(ctx)
         return problems
 

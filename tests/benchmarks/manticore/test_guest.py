@@ -26,6 +26,7 @@ from selftest.support import FakeGuest, case_spec, guest_root
 
 import case
 import load
+import observe
 from harness import plan as planning, plugins
 import stacks
 
@@ -1160,7 +1161,7 @@ class WholeCaseTest(unittest.TestCase):
         self.assertEqual(stats["owners"], {"0": dict(accepted=0, received_bytes=0, sent_bytes=0)})
         self.assertLess(stats["wait_seconds"], load.OWNER_STATS_REWRITE_SECONDS)
         self.assertEqual((point.pop("placement_threads"), observed["placement"]["by"],
-                          observed["placement"]["threads"]["unknown"]), (None, "marked", "no owner thread"))
+                          observed["placement"]["threads"]["unknown"]), (None, "marked", observe.NO_OWNER_THREAD))
         # from the fake guest's idle /proc/stat and /proc/schedstat and its ss, whatever the host does
         self.assertEqual({cpu: row["busy"] for cpu, row in observed["client"]["cpus"].items()}, {"9": 0.0})
         self.assertEqual((observed["connections"]["exit_status"], observed["connections"]["flows"]), (0, []))

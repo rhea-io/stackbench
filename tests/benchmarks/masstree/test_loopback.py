@@ -67,6 +67,13 @@ class LoopbackTest(unittest.TestCase):
                 self.assertEqual(masstree["argv"], [f"{ENV['variant']}/bin/mtd", "--no-log", f"--threads={owners}",
                                                     "--port=2117"])
                 self.assertEqual(masstree["problems"], [])
+                # mtd's owners' statistics, last written at its exit: every connection the gate opened and the
+                # readiness probes' (a refused probe connected to nothing), each owner serving some
+                accepted = [o["accepted"] for o in json.loads((out / "owner-stats.json").read_text())["owners"]]
+                self.assertEqual(len(accepted), owners)
+                self.assertTrue(all(n >= 1 for n in accepted), accepted)
+                self.assertTrue(gate["connections"] + 1 <= sum(accepted) <= gate["connections"] + masstree["probes"],
+                                (accepted, gate["connections"], masstree["probes"]))
 
 
 if __name__ == "__main__":

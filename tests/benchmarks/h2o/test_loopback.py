@@ -68,6 +68,11 @@ class LoopbackTest(unittest.TestCase):
                 self.assertEqual(h2o["stop"], dict(signal="SIGTERM", exit_status=0))
                 # the verdict also requires h2o's readiness line
                 self.assertIn(f"num-threads: {owners}\n", h2o["conf"])
+                # h2o's owners' statistics, last written at its exit: the keep-alive and one-request connections
+                # and the readiness probes' (a refused probe connected to nothing)
+                accepted = [o["accepted"] for o in json.loads((out / "owner-stats.json").read_text())["owners"]]
+                self.assertEqual(len(accepted), owners)
+                self.assertTrue(8 + 200 + 1 <= sum(accepted) <= 8 + 200 + h2o["probes"], (accepted, h2o["probes"]))
 
 
 if __name__ == "__main__":

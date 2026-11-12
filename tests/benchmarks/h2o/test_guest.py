@@ -141,7 +141,7 @@ class ConfigurationTest(unittest.TestCase):
         with patch.object(os, "geteuid", return_value=0):
             server = GUEST.server(ctx)
         self.assertEqual(server.argv, ["/nix/store/v/bin/h2o", "-c", str(ctx.work / "h2o.conf"), "--", "--smp", "2"])
-        self.assertEqual((server.env, server.cpus), ({}, "target"))
+        self.assertEqual((server.env, server.cpus), (dict(H2O_MUX_STATS=str(ctx.work / "owner-stats.json")), "target"))
         conf = (ctx.work / "h2o.conf").read_text()
         self.assertEqual(conf, guest_module.h2o_conf("198.18.0.1", 8080, "/nix/store/w/docs", 2, user="root"))
         self.assertEqual((ctx.h2o["threads"], ctx.h2o["cpus"]), (2, [0, 1]))
@@ -389,6 +389,20 @@ class MeasureTest(unittest.TestCase):
                              ("http", "tcp", "198.18.0.1:8080", 1))
             self.assertIn(group["protocol_config"], [dict(method="GET", path="/b64.bin"),
                                                      dict(method="GET", path="/b16384.bin")])
+
+    def test_the_owners_statistics_place_every_point(self):
+        seen = []
+
+        def sweep(ctx, name, port, workloads, first=()):
+            seen.append(first)
+            return []
+        self.ctx.load_hook = ["observer"]
+        with patch.object(load, "sweep", side_effect=sweep):
+            self.assertEqual(self.run_measure(), [])
+        (first,) = seen
+        self.assertEqual([type(hook) for hook in first], [load.OwnerStats])
+        self.assertEqual((first[0].path, first[0].counters), (self.tmp / "owner-stats.json", ("accepted",)))
+        self.assertEqual(self.ctx.load_hook, ["observer"])
 
     def test_failures(self):
         self.failure = "gate"

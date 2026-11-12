@@ -34,7 +34,7 @@ HOST = plugins.load("memcached")
 CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4])}
 
 # A fake memcached: `-U 0 -l H -p P -t N -m M [-u root]`, N owners serving the accepted connections
-# in turn (stats conns names them), each connection's protocol fixed by its first byte, the text
+# in turn (stats conns names them, stats owners counts them), each connection's protocol fixed by its first byte, the text
 # and binary commands the gate sends answered as memcached does; FAKE_WRONG: a wrong value for
 # gate:text:00042; FAKE_NAGLE: stats settings reports tcp_nodelay no; FAKE_ONE_OWNER: refuses more
 # than one owner as memcached reports the stack executor's refusal; exit 0 on SIGTERM.
@@ -49,6 +49,7 @@ FAKE_MEMCACHED = textwrap.dedent(f'''\
         print("Can't create workers: Invalid argument", file=sys.stderr, flush=True)
         sys.exit(1)
     items, conns, lock = {{}}, {{}}, threading.Lock()
+    accepted = [0] * owners
     settings = dict(tcp_nodelay="no" if os.environ.get("FAKE_NAGLE") else "yes", udpport=option("-U"),
                     tcpport=str(port), num_threads=str(owners), maxbytes=str(memory << 20),
                     binding_protocol="auto-negotiate")
@@ -61,9 +62,11 @@ FAKE_MEMCACHED = textwrap.dedent(f'''\
         items[key] = (flags, b"%d" % number)
         return number
 
-    def stats(which):
+    def stats(which, owner):
         if which == b"settings":
             found = settings
+        elif which == b"owners":
+            found = dict(self=str(owner), **{{f"{{o}}:accepted": str(n) for o, n in enumerate(accepted)}})
         elif which == b"conns":
             found = {{}}
             for o in range(owners):
@@ -83,7 +86,7 @@ FAKE_MEMCACHED = textwrap.dedent(f'''\
             if command == b"version":
                 return b"VERSION 1.6.39\\r\\n"
             if command == b"stats":
-                return stats(words[1] if len(words) > 1 else b"")
+                return stats(words[1] if len(words) > 1 else b"", c.owner)
             if command in (b"set", b"add", b"replace"):
                 data = c.exact(int(words[4]) + 2)[:-2]
                 if (command == b"add") == (words[1] in items) and command != b"set":
@@ -149,7 +152,7 @@ FAKE_MEMCACHED = textwrap.dedent(f'''\
 
     def serve(sock, owner):
         c = mc.Connection.__new__(mc.Connection)
-        c.sock, c.buffer = sock, bytearray()
+        c.sock, c.buffer, c.owner = sock, bytearray(), owner
         address = "tcp:%s:%d" % sock.getpeername()[:2]
         with lock:
             conns[sock.fileno()] = (address, owner)
@@ -170,6 +173,8 @@ FAKE_MEMCACHED = textwrap.dedent(f'''\
     count = 0
     while True:
         sock, _ = listener.accept()
+        with lock:
+            accepted[count % owners] += 1
         threading.Thread(target=serve, args=(sock, count % owners), daemon=True).start()
         count += 1
 ''')
@@ -356,19 +361,42 @@ class MeasureTest(unittest.TestCase):
                                    record_measure_window=lambda name, start, end: self.windows.append(name),
                                    load_hook=None, memcached={})
         self.preload = dict(keys=100000, inserted=100000, problems=[])
+        # the server's connections accepted per owner; per measured run (its window) the connections each
+        # owner accepts (default: in turn from owner 0), and the owner each stats owners query lands on
+        self.counts, self.queries = [0] * 4, []
+        self.accepted = lambda window, concurrency: [concurrency // 4 + (o < concurrency % 4) for o in range(4)]
+        self.query_owner = lambda query: query % 4
+        self.owners_failure = None
 
     def results(self, **fields):
         self.points[:] = fields["points"]
         self.problems = fields.get("problems", [])
+
+    def owners(self, argv, name, seconds, stdout):
+        """memcached_client.py owners: stats owners on a connection of its own, accepted first."""
+        self.queries.append((argv, name, seconds))
+        owner = self.query_owner(len(self.queries) - 1)
+        self.counts[owner] += 1
+        if self.owners_failure is not None and self.owners_failure(name):
+            return 1, "owners: ConnectionRefusedError: [Errno 111] Connection refused"
+        Path(stdout).write_text(json.dumps({"self": owner, "owners": [dict(accepted=n) for n in self.counts]}))
+        return 0, ""
 
     def bounded(self, ctx, argv, name, seconds, stdout=None):
         if name == "preload":
             self.preload_argv = argv
             Path(argv[argv.index("--out") + 1], "preload.json").write_text(json.dumps(self.preload))
             return (1 if self.preload["problems"] else 0), "preload: problem"
+        if "-owners-" in name:
+            return self.owners(argv, name, seconds, stdout)
         profile = profile_toml.loads(Path(argv[-1]).read_text())
         self.profiles.append(profile)
         Path(profile["output"]["file"]).write_text(json.dumps(xylem_result(profile, 100.0 + len(self.profiles))))
+        if name.endswith("-window"):
+            group = profile["traffic_groups"][0]
+            window = name.removesuffix("-window")
+            for owner, count in enumerate(self.accepted(window, len(group["threads"]) * group["connections_per_thread"])):
+                self.counts[owner] += count
         return 0, ""
 
     def run_measure(self):
@@ -390,6 +418,57 @@ class MeasureTest(unittest.TestCase):
             self.assertEqual((group["protocol"], group["target"]), ("memcached-ascii", "198.18.0.1:11211"))
             self.assertEqual(group["protocol_config"]["keys"]["max"], 100000)
         self.assertEqual(self.ctx.memcached["preload"], self.preload)
+        # each window placed by its connections per owner, from stats owners before and after its run
+        self.assertEqual([p["placement"] for p in self.points[:5]], ["1-0-0-0", "2-2-2-2", "8-8-8-8", "32-32-32-32",
+                                                                     "8-8-8-8"])
+        self.assertEqual([name for _, name, _ in self.queries[:2]], ["get95-closed-loop-1-owners-beginning",
+                                                                     "get95-closed-loop-1-owners-end"])
+        argv, _, seconds = self.queries[0]
+        self.assertEqual((argv[argv.index("--host") - 1], argv[argv.index("--port") + 1],
+                          argv[argv.index("--timeout") + 1], seconds),
+                         ("owners", "11211", str(self.ctx.config["seconds"]["request"]),
+                          self.ctx.config["seconds"]["request"] + guest_module.OWNERS_GRACE_SECONDS))
+        stats = self.points[0]["owner_stats"]
+        # the end's query landed on owner 1: its own connection is not the run's
+        self.assertEqual((stats["owners"], stats["query_owner"], stats["accepted"], stats["flags"]),
+                         ({"0": dict(accepted=1), "1": dict(accepted=0), "2": dict(accepted=0),
+                           "3": dict(accepted=0)}, 1, 1, []))
+
+    def test_repetitions_are_grouped_by_their_connections_per_owner(self):
+        # c=8: r1 and r3 on owners 3-2-2-1, r2 on 2-2-2-2; whichever owner the queries land on
+        def accepted(window, concurrency):
+            if "-closed-loop-8-" in window:
+                return [2, 2, 2, 2] if window.endswith("-r2") else [1, 3, 2, 2]
+            return [concurrency // 4 + (o < concurrency % 4) for o in range(4)]
+        self.accepted, self.query_owner = accepted, lambda query: (query * 7) % 4
+        self.ctx.config["measure"] = load.settings(3)
+        self.assertEqual(self.run_measure(), [])
+        eight = [p for p in self.points if p["window"].startswith("get95-closed-loop-8-")]
+        self.assertEqual([p["placement"] for p in eight], ["3-2-2-1", "2-2-2-2", "3-2-2-1"])
+        self.assertEqual(eight[0]["owner_stats"]["placement"]["accepted"], {"0": 1, "1": 3, "2": 2, "3": 2})
+        self.assertTrue(all(p["owner_stats"]["flags"] == [] for p in self.points))
+
+    def test_a_failed_query_fails_its_point_and_stops_the_sweep(self):
+        self.owners_failure = lambda name: name == "get95-closed-loop-8-owners-end"
+        problems = self.run_measure()
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("get95-closed-loop-8: stats owners at the window's end exited with "
+                                               "status 1: owners: ConnectionRefusedError"), problems)
+        point = self.points[-1]
+        self.assertEqual((point["window"], point["valid"], point["placement"] if "placement" in point else None,
+                          point["owner_stats"]["owners"]), ("get95-closed-loop-8", False, None, None))
+
+    def test_another_owner_count_or_a_count_that_went_back_is_a_problem(self):
+        hook = guest_module.StatsOwners(lambda: ["owners"], 5)
+        old = dict(self=0, owners=[dict(accepted=5), dict(accepted=5)])
+        for new, problem in ((dict(self=1, owners=[dict(accepted=6), dict(accepted=4)]),
+                              "stats owners: owner 1's accepted went back by 2"),
+                             (dict(self=0, owners=[dict(accepted=6)] * 3),
+                              "stats owners lists 2 owners at the window's beginning, 3 at its end")):
+            with self.subTest(problem=problem), patch.object(hook, "query", return_value=(new, None)):
+                fields, problems = hook.end(self.ctx, "w", (old, None))
+                self.assertEqual((problems, fields["unknown"] is not None), ([problem], True))
+                self.assertEqual(hook.complete(fields, dict(concurrency=1))[1], {})
 
     def test_a_failed_preload_stops_before_load(self):
         self.preload = dict(keys=100000, inserted=7, problems=["add key:7 answered b'NOT_STORED'"])
@@ -507,6 +586,13 @@ class WholeCaseTest(unittest.TestCase):
         result = json.loads((out.parent / "measure.json").read_text())
         self.assertEqual((len(result["windows"]), len(result["results"]["points"])), (10, 10))
         self.assertEqual(json.loads((out / "preload.json").read_text())["inserted"], 2000)
+        # the real client's stats owners at each window's boundaries: the fake Xylem opens no connection, so
+        # neither owner accepted one of the run's (the end's own query taken off its owner)
+        for point in result["results"]["points"]:
+            stats = point["owner_stats"]
+            self.assertEqual((point["placement"], stats["owners"]), ("0-0", {"0": dict(accepted=0),
+                                                                              "1": dict(accepted=0)}))
+            self.assertIn(stats["query_owner"], (0, 1))
 
 
 if __name__ == "__main__":

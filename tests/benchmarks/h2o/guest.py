@@ -12,7 +12,10 @@ HTTP/1.1 only (no upgrade to HTTP/2, no TLS and so no QUIC); one listener on
 the server address; file.dir on the workload root's docs; as root, `user: root`
 (h2o refuses to run as root without a user and would otherwise switch to
 nobody, which may not touch the stack's files). socket-mux builds never use
-sendfile, fork or a daemon; nothing here asks for them.
+sendfile, fork or a daemon; nothing here asks for them. H2O_MUX_STATS names
+the owners' statistics file (STATS_FILE in the work directory), which h2o
+rewrites every 500 ms with each thread's accepted connections; its last
+version, written at exit, is kept as owner-stats.json.
 
 Readiness is one GET from the client namespace. The client phase is the
 correctness gate (h2o_client.py run): keep-alive connections all open at once
@@ -20,8 +23,9 @@ fetching every document, then one-request connections closed by the server;
 every status and body byte is compared with the workload, and the client VF
 must have carried at least what the client sent and received. Measure mode
 gates its two documents once more, then sweeps GETs of each through the
-harness's Xylem load (load.py). Helper modules (h2o_client, h2o_documents) are
-installed next to this file.
+harness's Xylem load (load.py), each measured window's point placed by its
+connections per owner from the owners' statistics (load.OwnerStats). Helper
+modules (h2o_client, h2o_documents) are installed next to this file.
 """
 import json
 import os
@@ -45,6 +49,8 @@ REFUSAL = "socket-mux worker startup failed: -22"
 READY = "is ready to serve requests with"
 # The load's documents: (workload name, path).
 LOAD_DOCUMENTS = (("small", documents.SMALL), ("16k", documents.LARGE))
+# The owners' statistics (H2O_MUX_STATS), in the work directory.
+STATS_FILE = "owner-stats.json"
 
 
 def save(path, value):
@@ -148,8 +154,9 @@ class H2O(GuestPlugin):
         argv = [f"{ctx.paths['variant']}/{EXECUTABLE}", "-c", str(conf)]
         if ctx.native.get("args"):
             argv += ["--", *ctx.native["args"]]
-        ctx.h2o.update(argv=argv, cpus=ctx.cpus["target"], threads=ctx.case["owners"], conf=conf.read_text())
-        return Server(argv, cpus="target")
+        env = dict(H2O_MUX_STATS=str(ctx.work / STATS_FILE))
+        ctx.h2o.update(argv=argv, env=env, cpus=ctx.cpus["target"], threads=ctx.case["owners"], conf=conf.read_text())
+        return Server(argv, env=env, cpus="target")
 
     # -- client namespace ----------------------------------------------------
 
@@ -220,7 +227,8 @@ class H2O(GuestPlugin):
             return [f"measure gate: {problem}" for problem in problems]
         workloads = [load.Workload(name, "http", dict(method="GET", path=path), dict(document=path))
                      for name, path in LOAD_DOCUMENTS]
-        return load.sweep(ctx, "h2o", ctx.config["port"], workloads)
+        # first: it marks the placement the Observer's stands beside
+        return load.sweep(ctx, "h2o", ctx.config["port"], workloads, [load.OwnerStats(ctx.work / STATS_FILE)])
 
     # -- lifecycle and verdicts ----------------------------------------------
 
@@ -237,9 +245,10 @@ class H2O(GuestPlugin):
         return [] if code == 0 else [f"h2o exited with status {code} on SIGTERM"]
 
     def keep_logs(self, ctx):
-        text = tail(ctx.work / "h2o.conf", 200000)
-        if text:
-            (ctx.out / "h2o.conf").write_text(text)
+        for name in ("h2o.conf", STATS_FILE):
+            text = tail(ctx.work / name, 200000)
+            if text:
+                (ctx.out / name).write_text(text)
 
     def verdict(self, ctx, result):
         problems = list(result["problems"])

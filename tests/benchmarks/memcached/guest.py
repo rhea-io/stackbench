@@ -11,7 +11,9 @@ cache (memcached_client.gate(): text and binary connections until every owner se
 then known keys stored, read, added, replaced, deleted and counted in both protocols), judged from
 its gate.json, with memcached's `stats settings`: tcp_nodelay (a case field) must be yes. Measure
 mode adds the key set Xylem's workloads read and update (memcached_client.preload()), then sweeps
-WORKLOADS through the harness's Xylem load (load.py) in the text protocol. SIGTERM stops memcached.
+WORKLOADS through the harness's Xylem load (load.py) in the text protocol, each measured window's
+point placed by its connections per owner from memcached's `stats owners` (StatsOwners). SIGTERM
+stops memcached.
 The helper module memcached_client is installed next to this file.
 """
 import json
@@ -36,6 +38,8 @@ REFUSAL = re.compile(r"^Can't create workers: .+$", re.M)
 # weighted mix of get and set (value_size bytes), by name: the share of gets.
 WORKLOADS = {"get95": 0.95, "get50": 0.5}
 PROTOCOL = "memcached-ascii"
+# The bound of one `stats owners` query (memcached_client.py owners) beyond its request timeout.
+OWNERS_GRACE_SECONDS = 10
 
 
 def save(path, value):
@@ -125,6 +129,50 @@ def refusal_problems(record, owners):
     return problems
 
 
+class StatsOwners(load.OwnerAccepted):
+    """memcached's `stats owners` (per owner the TCP connections it accepted since its start, and
+    `self`, the owner serving the query's own connection) over each measured window: asked by
+    memcached_client.py owners (`argv()`, bounded by `seconds`) on a connection of its own from
+    the client namespace, at the window's beginning, before its run, and at its end, after it,
+    never during it. The end's query connection is counted with the run's: taken off its owner
+    (`self`), the deltas are the run's connections per owner. A query that failed, another owner
+    count or a count that went back is a problem and leaves the point unmarked."""
+
+    def __init__(self, argv, seconds):
+        self.argv, self.seconds = argv, seconds
+
+    def query(self, ctx, window, phase):
+        """(dict(self, owners), None) or (None, why not)."""
+        name = f"{window}-owners-{phase}"
+        output = Path(ctx.work) / f"{name}.json"
+        output.unlink(missing_ok=True)
+        code, log = load.bounded(ctx, self.argv(), name, self.seconds, stdout=output)
+        if code != 0:
+            return None, (f"stats owners at the window's {phase} "
+                          f"{'outlived its bound' if code is None else f'exited with status {code}'}: {log[-500:]}")
+        return json.loads(output.read_text()), None
+
+    def begin(self, ctx, window):
+        return self.query(ctx, window, "beginning")
+
+    def end(self, ctx, window, state):
+        (old, before), (new, after) = state, self.query(ctx, window, "end")
+        fields = dict(owners=None, query_owner=None if new is None else new["self"])
+        why = before or after
+        if why is None and len(old["owners"]) != len(new["owners"]):
+            why = f"stats owners lists {len(old['owners'])} owners at the window's beginning, {len(new['owners'])} at its end"
+        if why is not None:
+            return dict(fields, unknown=why), [why]
+        fields["owners"] = owners = {str(owner): dict(accepted=row["accepted"] - old["owners"][owner]["accepted"])
+                                     for owner, row in enumerate(new["owners"])}
+        owners[str(new["self"])]["accepted"] -= 1
+        back = [f"stats owners: owner {owner}'s accepted went back by {-row['accepted']}"
+                for owner, row in owners.items() if row["accepted"] < 0]
+        if back:
+            return dict(fields, unknown="a count went back"), back
+        return fields, []
+
+
 class Memcached(GuestPlugin):
     def root(self, ctx, name):
         return Path(ctx.paths["roots"][name])
@@ -211,7 +259,10 @@ class Memcached(GuestPlugin):
         if problems:
             ctx.measure_results(points=[], problems=problems)
             return problems
-        return load.sweep(ctx, "memcached", config["port"], workloads(keys, value_size))
+        # first: it marks the placement the Observer's stands beside
+        owners = StatsOwners(lambda: self.client_command(ctx, "owners", "--timeout", seconds["request"]),
+                             seconds["request"] + OWNERS_GRACE_SECONDS)
+        return load.sweep(ctx, "memcached", config["port"], workloads(keys, value_size), [owners])
 
     # -- lifecycle and verdicts ----------------------------------------------
 

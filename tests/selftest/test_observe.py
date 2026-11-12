@@ -329,7 +329,7 @@ class HooksTest(unittest.TestCase):
         self.assertEqual((marks, deviations, fields["client"]["bound"]),
                          (dict(client_bound=False, placement=None), [], False))
         # searchd alone: no owner thread to place the load by
-        self.assertEqual(fields["placement"], dict(by="owner_threads", signature=None, unknown="no owner thread"))
+        self.assertEqual(fields["placement"], dict(by="owner_threads", signature=None, unknown=observe.NO_OWNER_THREAD))
         (row,) = fields["threads"]
         self.assertEqual((row["comm"], row["state"], row["run_ns"], row["wait_ns"]), ("searchd", "kept", 800, 20))
         connections = fields["connections"]
@@ -379,7 +379,7 @@ class HooksTest(unittest.TestCase):
                                                               mode="poisson"))
         # not client_bound, but placed like a closed loop's point
         self.assertEqual((marks, deviations), (dict(placement=None), []))
-        self.assertEqual(fields["placement"], dict(by="owner_threads", signature=None, unknown="no owner thread"))
+        self.assertEqual(fields["placement"], dict(by="owner_threads", signature=None, unknown=observe.NO_OWNER_THREAD))
         client = fields["client"]
         self.assertEqual((client["bound"], client["threshold"], client["load"]), (None, None, [2]))
         self.assertEqual(client["cpus"]["2"], dict(busy=100 / 101, by="ticks", busy_ticks=100 / 101,
