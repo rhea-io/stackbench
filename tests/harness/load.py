@@ -54,7 +54,10 @@ those a StackHook adds (e.g. "client_bound").
 
 A stack adds its own part to each measured window through Context.load_hook
 (a StackHook, or a list of them): its per-owner counters in the point record
-and its problems in the case's.
+and its problems in the case's. A plugin adds hooks of its own before those
+for its sweep (sweep()'s `first`), e.g. an OwnerAccepted that places each
+point by the server's own count of the connections each owner accepted in the
+window (OwnerStats: from a statistics file the server rewrites).
 
 Standard library only and no package imports: the agent derivation installs
 this file in the guest as the top-level module `load`, beside `plugin`.
@@ -62,10 +65,12 @@ this file in the guest as the top-level module `load`, beside `plugin`.
 from dataclasses import dataclass, field
 import json
 import math
+import os
 from pathlib import Path
 import re
 from signal import SIGKILL
 import statistics
+import time
 
 # The case's root holding Xylem (the plugin's case_roots adds it to measured cases).
 LOAD_ROOT = "load"
@@ -105,6 +110,10 @@ LOAD_THREADS = 4
 EXIT_STATUS = {"pass": 0, "thresholds_failed": 2, "invalid_run": 3}
 TAIL = 4000
 KEY = re.compile(r"[A-Za-z0-9_-]+")
+# The most a measured window's end waits for a server's owners' statistics file (OwnerStats) to be
+# rewritten after its run (the servers rewrite theirs every 500 ms), and how often it looks.
+OWNER_STATS_REWRITE_SECONDS = 2.0
+OWNER_STATS_POLL = 0.05
 
 
 def repeats_at(at):
@@ -188,6 +197,92 @@ class StackHook:
 
     def complete(self, fields, point):
         return fields, {}, []
+
+
+class OwnerAccepted(StackHook):
+    """A StackHook whose end() records per owner its counts of the window, `accepted` (the
+    connections it accepted) among them, as fields["owners"] ({owner: {counter: count}}; None, with
+    `unknown` saying why, where the window does not tell). One Xylem run opens its connections
+    afresh, so the accepted counts are the window's connections per owner; sorted down ("3-2-2-1")
+    they mark the point's `placement`, before the Observer's (observe.placed()). Beside them, the
+    point's connections and a flag where the accepted ones are not as many."""
+    key = "owner_stats"
+
+    def complete(self, fields, point):
+        if fields["owners"] is None or "unknown" in fields:
+            return fields, {}, []
+        accepted = {owner: row["accepted"] for owner, row in fields["owners"].items()}
+        total, connections = sum(accepted.values()), point["connections"]
+        fields.update(placement=dict(by="accepted", signature="-".join(map(str, sorted(accepted.values(),
+                                                                                         reverse=True))),
+                                     accepted=accepted),
+                      accepted=total, connections=connections,
+                      flags=[] if total == connections else
+                      [f"{total} connections accepted in the window, the point's run opened {connections}"])
+        return fields, dict(placement=fields["placement"]["signature"]), []
+
+
+class OwnerStats(OwnerAccepted):
+    """A server's owners' statistics file at `path` ({"owners": [{counter: count}, ...]}, per
+    owner its cumulative `counters`, `accepted` first; rewritten whole by a rename every so often
+    by a thread of the server's own, not an owner) over each measured window: read at its
+    beginning and at its end once rewritten after its run ended (mtime past the end, within
+    OWNER_STATS_REWRITE_SECONDS). No file at either boundary leaves the point unmarked (the
+    Observer places it); one boundary only, a file not rewritten in time, another owner count or
+    a count that went back is a problem and leaves it unmarked too; an unreadable file raises."""
+
+    def __init__(self, path, counters=("accepted",), sleep=time.sleep, clock=time.time_ns, monotonic=time.monotonic):
+        if counters[:1] != ("accepted",):
+            raise ValueError(f"owner statistics counters {counters!r}: `accepted` first")
+        self.path, self.counters = Path(path), tuple(counters)
+        self.sleep, self.clock, self.monotonic = sleep, clock, monotonic
+
+    def read(self):
+        """The statistics: dict(mtime_ns, owners: [{counter: value}]), None while there is no file.
+        A rename replaces it whole; its stat comes first, so the counts are at least that new."""
+        try:
+            mtime = os.stat(self.path).st_mtime_ns
+            text = self.path.read_text()
+        except FileNotFoundError:
+            return None
+        owners = json.loads(text)["owners"]
+        if type(owners) is not list or not all(
+                type(owner) is dict and all(type(owner.get(name)) is int and owner[name] >= 0 for name in self.counters)
+                for owner in owners):
+            raise ValueError(f"{self.path}: unreadable owners {owners!r}")
+        return dict(mtime_ns=mtime, owners=owners)
+
+    def begin(self, ctx, window):
+        return self.read()
+
+    def end(self, ctx, window, state):
+        ended, started = self.clock(), self.monotonic()
+        last = self.read()
+        while last is not None and last["mtime_ns"] <= ended and \
+                self.monotonic() - started < OWNER_STATS_REWRITE_SECONDS:
+            self.sleep(OWNER_STATS_POLL)
+            last = self.read()
+        fields = dict(path=str(self.path), wait_seconds=round(self.monotonic() - started, 3), owners=None)
+        if state is None and last is None:
+            return dict(fields, unknown="the server wrote no statistics"), []
+        if state is None or last is None:
+            why = (f"the owners' statistics were {'not ' if state is None else ''}written at the window's beginning "
+                   f"and {'not ' if last is None else ''}at its end")
+            return dict(fields, unknown=why), [why]
+        if last["mtime_ns"] <= ended:
+            why = f"the owners' statistics were not rewritten within {OWNER_STATS_REWRITE_SECONDS} s of the window's end"
+            return dict(fields, unknown=why), [why]
+        old, new = state["owners"], last["owners"]
+        if len(old) != len(new):
+            why = f"the owners' statistics list {len(old)} owners at the window's beginning, {len(new)} at its end"
+            return dict(fields, unknown=why), [why]
+        fields["owners"] = {str(owner): {name: new[owner][name] - old[owner][name] for name in self.counters}
+                            for owner in range(len(new))}
+        back = [f"owner {owner}: {name} went back by {-value}" for owner, row in fields["owners"].items()
+                for name, value in row.items() if value < 0]
+        if back:
+            return dict(fields, unknown="a count went back"), [f"the owners' statistics: {text}" for text in back]
+        return fields, []
 
 
 def tail(path, size=TAIL):
@@ -441,13 +536,13 @@ class Sweep:
     """One case's measurement: points, deviations and problems, published to measure.json
     on every change (Context.measure_results)."""
 
-    def __init__(self, ctx, name, port):
+    def __init__(self, ctx, name, port, first=()):
         self.ctx, self.name, self.port = ctx, name, port
         self.points, self.deviations, self.problems = [], [], []
         # Each point's repetitions' records, by point_summary()'s key.
         self.repetitions = {}
         hooks = ctx.load_hook
-        self.hooks = [] if hooks is None else list(hooks) if isinstance(hooks, (list, tuple)) else [hooks]
+        self.hooks = [*first, *([] if hooks is None else hooks if isinstance(hooks, (list, tuple)) else [hooks])]
         if len({hook.key for hook in self.hooks}) < len(self.hooks):
             raise ValueError(f"load hooks share a point record key: {[hook.key for hook in self.hooks]}")
         self.settings = ctx.config["measure"]
@@ -631,10 +726,11 @@ class Sweep:
         return list(self.problems)
 
 
-def sweep(ctx, name, port, workloads):
+def sweep(ctx, name, port, workloads, first=()):
     """Measure `workloads` (Workloads) of the server at ctx.server_address:`port` from the
     client namespace with the case's Xylem (its LOAD_ROOT root) and ctx.config["measure"]
     (settings(); a fixed open-loop rate of a workload not among `workloads` is a problem);
-    `name` names Xylem's experiment and traffic group. Returns the problems, every one the
+    `name` names Xylem's experiment and traffic group. `first`: the plugin's own StackHooks,
+    for this sweep, before the case's (ctx.load_hook). Returns the problems, every one the
     sweep met."""
-    return Sweep(ctx, name, port).sweep(workloads)
+    return Sweep(ctx, name, port, first).sweep(workloads)

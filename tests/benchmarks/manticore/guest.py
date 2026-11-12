@@ -15,13 +15,12 @@ request. The verdict judges every answer against the guest root's
 expected.json. Measure mode checks the answers of its two queries, then sweeps
 them as HTTP GETs through the harness's Xylem load (load.py); on socket-mux
 variants each measured window's point is placed by its connections per owner
-from the owners' statistics (OwnerStats). Helper modules (manticore_client, manticore_verdicts,
+from the owners' statistics (load.OwnerStats). Helper modules (manticore_client, manticore_verdicts,
 manticore_workload) are installed next to this file.
 """
 from decimal import Decimal
 import hashlib
 import json
-import os
 from pathlib import Path
 from signal import SIGKILL, SIGTERM
 import time
@@ -45,12 +44,8 @@ ATTEMPT_INTERVAL = 1.0
 # connects: an owner running a query accepts nothing meanwhile, and a stack that
 # resets a connection on a full accept queue (IX) would fail it.
 LISTEN_BACKLOG = 1024
-# The owners' cumulative statistics (MANTICORE_MUX_STATS), the most a measured window's end waits
-# for them to be rewritten after its run (socket-mux rewrites them every 500 ms), and how often
-# it looks.
+# The owners' cumulative statistics (MANTICORE_MUX_STATS; owner.c write_stats()).
 STATS_COUNTERS = ("accepted", "received_bytes", "sent_bytes")
-STATS_REWRITE_SECONDS = 2.0
-STATS_POLL = 0.05
 
 
 def save(path, value):
@@ -123,82 +118,6 @@ def measure_count_problem(expected, name, body):
     if got != value:
         return f"{name}: wrong answer {str(got)[:160]} != {str(value)[:160]}"
     return None
-
-
-class OwnerStats(load.StackHook):
-    """The socket-mux owners' statistics at `path` (owner.c write_stats(): per owner its accepted
-    connections, received and sent bytes, cumulative) over each measured window: read at its
-    beginning and at its end once rewritten after its run ended (mtime past the end, within
-    STATS_REWRITE_SECONDS). One Xylem run opens its connections afresh, so the accepted deltas
-    are the window's connections per owner; sorted down ("3-2-2-1") they mark the point's
-    `placement`, before the Observer's (observe.placed()). Beside them, the point's connections
-    and a flag where the accepted ones are not as many. No file at either boundary leaves the
-    point unmarked (the Observer places it); one boundary only, a file not rewritten in time,
-    another owner count or a count that went back is a problem and leaves it unmarked too; an
-    unreadable file raises."""
-    key = "owner_stats"
-
-    def __init__(self, path, sleep=time.sleep, clock=time.time_ns, monotonic=time.monotonic):
-        self.path, self.sleep, self.clock, self.monotonic = Path(path), sleep, clock, monotonic
-
-    def read(self):
-        """The statistics: dict(mtime_ns, owners: [{counter: value}]), None while there is no file.
-        A rename replaces it whole; its stat comes first, so the counts are at least that new."""
-        try:
-            mtime = os.stat(self.path).st_mtime_ns
-            text = self.path.read_text()
-        except FileNotFoundError:
-            return None
-        owners = json.loads(text)["owners"]
-        if type(owners) is not list or not all(
-                type(owner) is dict and all(type(owner.get(name)) is int and owner[name] >= 0 for name in STATS_COUNTERS)
-                for owner in owners):
-            raise ValueError(f"{self.path}: unreadable owners {owners!r}")
-        return dict(mtime_ns=mtime, owners=owners)
-
-    def begin(self, ctx, window):
-        return self.read()
-
-    def end(self, ctx, window, state):
-        ended, started = self.clock(), self.monotonic()
-        last = self.read()
-        while last is not None and last["mtime_ns"] <= ended and self.monotonic() - started < STATS_REWRITE_SECONDS:
-            self.sleep(STATS_POLL)
-            last = self.read()
-        fields = dict(path=str(self.path), wait_seconds=round(self.monotonic() - started, 3), owners=None)
-        if state is None and last is None:
-            return dict(fields, unknown="the server wrote no statistics"), []
-        if state is None or last is None:
-            why = (f"the owners' statistics were {'not ' if state is None else ''}written at the window's beginning "
-                   f"and {'not ' if last is None else ''}at its end")
-            return dict(fields, unknown=why), [why]
-        if last["mtime_ns"] <= ended:
-            why = f"the owners' statistics were not rewritten within {STATS_REWRITE_SECONDS} s of the window's end"
-            return dict(fields, unknown=why), [why]
-        old, new = state["owners"], last["owners"]
-        if len(old) != len(new):
-            why = f"the owners' statistics list {len(old)} owners at the window's beginning, {len(new)} at its end"
-            return dict(fields, unknown=why), [why]
-        fields["owners"] = {str(owner): {name: new[owner][name] - old[owner][name] for name in STATS_COUNTERS}
-                            for owner in range(len(new))}
-        back = [f"owner {owner}: {name} went back by {-value}" for owner, row in fields["owners"].items()
-                for name, value in row.items() if value < 0]
-        if back:
-            return dict(fields, unknown="a count went back"), [f"the owners' statistics: {text}" for text in back]
-        return fields, []
-
-    def complete(self, fields, point):
-        if fields["owners"] is None or "unknown" in fields:
-            return fields, {}, []
-        accepted = {owner: row["accepted"] for owner, row in fields["owners"].items()}
-        total, connections = sum(accepted.values()), point["concurrency"]
-        fields.update(placement=dict(by="accepted", signature="-".join(map(str, sorted(accepted.values(),
-                                                                                         reverse=True))),
-                                     accepted=accepted),
-                      accepted=total, connections=connections,
-                      flags=[] if total == connections else
-                      [f"{total} connections accepted in the window, the point's run opened {connections}"])
-        return fields, dict(placement=fields["placement"]["signature"]), []
 
 
 class Manticore(GuestPlugin):
@@ -349,16 +268,9 @@ class Manticore(GuestPlugin):
 
         workloads = [load.Workload(name, "http", dict(method="GET", path="/sql?mode=raw&query=" + quote(sql, safe="")),
                                    dict(query=name)) for name, sql in queries.items()]
-        if ctx.config["stock"]:
-            return load.sweep(ctx, "manticore", ctx.config["ports"]["http"], workloads)
-        hooks = ctx.load_hook
-        hooks = [] if hooks is None else list(hooks) if isinstance(hooks, (list, tuple)) else [hooks]
-        # first: it marks the placement the Observer's stands beside, and ends after it; for this sweep only
-        ctx.load_hook = [OwnerStats(self.stats_file(ctx)), *hooks]
-        try:
-            return load.sweep(ctx, "manticore", ctx.config["ports"]["http"], workloads)
-        finally:
-            ctx.load_hook = hooks or None
+        # first: it marks the placement the Observer's stands beside, and ends after it
+        first = [] if ctx.config["stock"] else [load.OwnerStats(self.stats_file(ctx), STATS_COUNTERS)]
+        return load.sweep(ctx, "manticore", ctx.config["ports"]["http"], workloads, first)
 
     # -- lifecycle and verdicts ----------------------------------------------
 
