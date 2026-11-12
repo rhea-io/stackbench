@@ -18,8 +18,11 @@ first snapshot, in the client namespace on the observer CPU, and stops before
 its second one, or at its bound; the pcap is saved under runs/. For these
 captures prepare() turns the client VF's receive offloads that merge segments
 off (`ethtool -K`, in the client namespace), recording them before and after,
-and stop() (or cleanup()) restores them. It then reads the runs and their
-captures; verdict() judges them (ntcp_lab_verdicts.py) and writes
+and stop() (or cleanup()) restores them. prepare() also records the server VF's
+device record (the case's identify(): PCI address, kernel driver, vendor and
+device, and the DPDK PMD they imply, mlx5 or unknown) and the client VF's MTU,
+for the mlx5-only checks and the segment runs' frame bound. It then reads the
+runs and their captures; verdict() judges them (ntcp_lab_verdicts.py) and writes
 ntcp-lab.json. Helper modules are installed next to this file.
 """
 import json
@@ -51,12 +54,12 @@ class NtcpLab(GuestPlugin):
     def python(self, ctx, script, *argv):
         return [str(Path(ctx.paths["roots"]["guest"]) / PYTHON), "-B", "-s", str(script), *map(str, argv)]
 
-    def link_mac(self, ctx, namespace, interface, name):
-        """An interface's MAC from `ip -j link show` (in `namespace`, if given)."""
+    def link(self, ctx, namespace, interface, name):
+        """An interface's `ip -j link show` entry (in `namespace`, if given)."""
         output = ctx.work / f"{name}.json"
         ctx.run(["ip", *(["-n", namespace] if namespace else []), "-j", "link", "show", "dev", interface], name,
                 ctx.config["seconds"]["command"], check=True, stdout=output)
-        return json.loads(output.read_text())[0]["address"]
+        return json.loads(output.read_text())[0]
 
     def probes(self, ctx):
         """The peer's snapshot: {probe: argv}."""
@@ -105,7 +108,9 @@ class NtcpLab(GuestPlugin):
 
     def prepare(self, ctx):
         seconds = ctx.config["seconds"]
-        ctx.ntcp_lab = record = dict(port=ctx.ports[0])
+        # the server VF as the case identified it: its PMD (mlx5 or not) decides the mlx5-only checks
+        device = {k: ctx.vfs["server"][k] for k in ("pci", "driver", "vendor", "device")}
+        ctx.ntcp_lab = record = dict(port=ctx.ports[0], device=dict(device, pmd=verdicts.pmd(device)))
         ctx.ntcp_lab_peer = None
         ctx.ntcp_lab_captures = {}
         argv = ctx.client_argv(self.python(ctx, ECHO, "--address", ctx.client_address, "--port", ctx.ports[0]))
@@ -119,8 +124,11 @@ class NtcpLab(GuestPlugin):
             if time.monotonic() > end:
                 raise RuntimeError(f"the echo peer did not listen in {seconds['peer']} s")
             time.sleep(POLL)
-        server_mac = self.link_mac(ctx, None, ctx.server_interface, "server-link")
-        client_mac = self.link_mac(ctx, ctx.client_namespace, ctx.client_interface, "client-link")
+        server_mac = self.link(ctx, None, ctx.server_interface, "server-link")["address"]
+        client = self.link(ctx, ctx.client_namespace, ctx.client_interface, "client-link")
+        client_mac = client["address"]
+        # the segment runs' captures bound every frame by the peer's MTU
+        record.update(client_mtu=client["mtu"])
         neighbor = ["ip", "-n", ctx.client_namespace, "neigh", "replace", ctx.server_address, "lladdr", server_mac,
                     "dev", ctx.client_interface, "nud", "permanent"]
         ctx.run(neighbor, "peer-neighbor", seconds["command"], check=True)
@@ -261,8 +269,9 @@ class NtcpLab(GuestPlugin):
                              timed_out=status[run["name"]]["timed_out"], seconds=status[run["name"]]["seconds"],
                              metrics=verdicts.metrics(stdout), lines=verdicts.lines(stderr),
                              peer=dict(verdicts.peer(run["peer"]), asked=status[run["name"]]["peer"]),
-                             capture=verdicts.capture(ctx.ntcp_lab_captures.get(run["name"]))
-                             if run["capture"] else None,
+                             capture=verdicts.capture(ctx.ntcp_lab_captures.get(run["name"]), run["request_size"],
+                                                      ctx.ntcp_lab["client_mtu"]) if run["capture"] else None,
+                             device=ctx.ntcp_lab["device"],
                              stdout=run["stdout"], stderr=run["stderr"]))
         return dict(driver_exit_status=code, problems=problems, runs=done)
 

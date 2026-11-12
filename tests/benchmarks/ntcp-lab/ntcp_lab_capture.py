@@ -1,6 +1,6 @@
 """ntcp-lab's capture of dpdk_echo's TSO output at the peer, and its reading.
 
-During each TSO run (--request-size 65536) guest.py captures, with tcpdump in
+During each TSO run (--request-size 65536, 16384 or 2000) guest.py captures, with tcpdump in
 the client namespace on the observer CPU, what the client VF receives from the
 server address to the echo peer's port: the server's segments as the wire
 carries them, since the peer's GRO, LRO and hardware GRO are off for the case
@@ -35,6 +35,27 @@ last segment); one at an IP ID break is likely the end of an aggregate sent
 right before the next. Messages are a flow's runs up to one ending in PSH or
 FIN, one request each: their segments, runs and octets, and how many end in a
 lone short segment after another run (a tail sent apart), are reported.
+
+A segment run (--request-size 16384 or 2000, ntcp_lab_runs.SEGMENT_RUNS) is
+also read aggregate by aggregate (aggregates()). The run rule above can join
+two aggregates of one flow sent back to back, so each run is cut further: a
+segment starts a new aggregate when its IP ID is not the previous segment's
++ 1 (mod 2^16), mlx5 numbering one LSO WQE's segments on from the header's IP
+ID as Linux's GSO does; or when the aggregate already holds the segments one
+request makes (12 or 2), which cuts aggregates even where the sender numbers
+one on from the last. So no aggregate is longer than a request's, and a pushed
+segment before the end of one is inside it. Every aggregate must carry
+exactly ACK (0x10) on every segment but its last, PSH and FIN at most there,
+MSS octets on every segment but its last (so the sequence steps by MSS) and no
+frame above the peer's MTU (IP total length). Messages, a flow's aggregates up
+to one ending in PSH or FIN, must each be one aggregate of the request's shape
+(12 segments ending in 456 octets, 2 ending in 552), where the device puts PSH
+in an aggregate (mlx5; verdicts skip it elsewhere), except a flow's first
+message (it can leave under the initial congestion window, 10 segments, and
+the rest a round trip later) and a message holding a retransmitted segment
+(one whose end is not past the flow's highest end yet), which are counted
+apart; a message of no octets (a bare FIN) and one still open when the
+capture ended are not judged.
 """
 import ipaddress
 import re
@@ -60,8 +81,9 @@ PCAP_MAGIC = {0xa1b2c3d4: ("<", 1000), 0xa1b23c4d: ("<", 1), 0xd4c3b2a1: (">", 1
 LINKTYPE_ETHERNET = 1
 ETHERTYPE_IPV4, ETHERTYPE_VLAN = 0x0800, 0x8100
 PROTOCOL_TCP = 6
-FIN, SYN, RST, PSH = 0x01, 0x02, 0x04, 0x08
+FIN, SYN, RST, PSH, ACK, CWR = 0x01, 0x02, 0x04, 0x08, 0x10, 0x80
 SEQUENCE = 1 << 32
+IP_ID = 1 << 16
 
 
 class CaptureError(ValueError):
@@ -118,8 +140,8 @@ def read_pcap(data):
 
 
 def segment(timestamp, frame):
-    """An Ethernet frame's TCP over IPv4: {ts, flow, seq, length, flags, ip_id}, None for another
-    protocol, or "short" when its headers are cut off."""
+    """An Ethernet frame's TCP over IPv4: {ts, flow, seq, length, flags, ip_id, ip_length}, None for
+    another protocol, or "short" when its headers are cut off."""
     offset = 12
     if len(frame) < offset + 2:
         return "short"
@@ -147,7 +169,7 @@ def segment(timestamp, frame):
     if len(frame) < tcp + doff:
         return "short"
     return dict(ts=timestamp, flow=(source, sport, destination, dport), seq=seq, length=total - ihl - doff,
-                flags=frame[tcp + 13], ip_id=ip_id)
+                flags=frame[tcp + 13], ip_id=ip_id, ip_length=total)
 
 
 def histogram(values):
@@ -161,9 +183,8 @@ def flow_name(flow):
     return f"{flow[0]}:{flow[1]}>{flow[2]}:{flow[3]}"
 
 
-def analyse(packets, gap_ns=GAP_NS):
-    """The runs of the captured packets (see the module's description): their counts, what breaks
-    the rules and the messages."""
+def parse(packets):
+    """The captured packets' TCP segments by flow, in order, and the counts of what was not one."""
     found = dict(packets=len(packets), other=0, short=0)
     flows = {}
     for timestamp, frame, _ in packets:
@@ -172,11 +193,15 @@ def analyse(packets, gap_ns=GAP_NS):
             found["other" if parsed is None else "short"] += 1
             continue
         flows.setdefault(parsed["flow"], []).append(parsed)
+    return found, flows
+
+
+def runs_of(flows, gap_ns):
+    """Each flow's runs (see the module's description), a flow's in order: [(flow, segments)], what
+    ended them and the longest gap inside one."""
     runs, breaks = [], dict(packet=0, sequence=0, message=0, gap=0)
     max_inner_gap = 0
-    mss = {}
     for flow, segments in flows.items():
-        mss[flow] = max((s["length"] for s in segments), default=0)
         current = []
         for s in segments:
             carries = s["length"] > 0 or s["flags"] & FIN
@@ -200,6 +225,15 @@ def analyse(packets, gap_ns=GAP_NS):
             current = [s]
         if current:
             runs.append((flow, current))
+    return runs, breaks, max_inner_gap
+
+
+def analyse(packets, gap_ns=GAP_NS):
+    """The runs of the captured packets (see the module's description): their counts, what breaks
+    the rules and the messages."""
+    found, flows = parse(packets)
+    mss = {flow: max((s["length"] for s in segments), default=0) for flow, segments in flows.items()}
+    runs, breaks, max_inner_gap = runs_of(flows, gap_ns)
     counts = dict(psh_not_last=0, fin_not_last=0, non_mss_steps=0, psh_not_last_id_step=0,
                   fin_not_last_id_step=0, psh_last=0, fin_last=0, last_without_psh=0, ip_id_breaks=0)
     examples = dict(psh_not_last=[], fin_not_last=[], non_mss_steps=[])
@@ -239,10 +273,124 @@ def analyse(packets, gap_ns=GAP_NS):
                 lone_tails=lone_tails)
 
 
-def problems(name, capture):
-    """A TSO run's capture problems: capture = guest.py's record, its `analysis` analyse()'s or None."""
+def cut(run, segments):
+    """A run's aggregates (see the module's description): a segment starts a new one at an IP ID
+    other than the previous segment's + 1, or once the current one holds `segments`. Returns the
+    aggregates and how many cuts each rule made."""
+    aggregates, cuts = [[run[0]]], dict(ip_id=0, count=0)
+    for s in run[1:]:
+        current = aggregates[-1]
+        if s["ip_id"] != (current[-1]["ip_id"] + 1) % IP_ID:
+            cuts["ip_id"] += 1
+        elif len(current) == segments:
+            cuts["count"] += 1
+        else:
+            current.append(s)
+            continue
+        aggregates.append([s])
+    return aggregates, cuts
+
+
+def beyond(end, high):
+    """Whether sequence number `end` is past `high` (serial arithmetic, RFC 1982)."""
+    return high is None or 0 < (end - high) % SEQUENCE < SEQUENCE // 2
+
+
+def median(values):
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2] if ordered else None
+
+
+def aggregates(packets, segments, last, mss, mtu, gap_ns=GAP_NS):
+    """A segment run's aggregates and messages (see the module's description), for requests that
+    leave as one aggregate of `segments` segments, the last of `last` octets, the others of `mss`;
+    `mtu` bounds every frame's IP total length. Counts what breaks each rule, with examples."""
+    found, flows = parse(packets)
+    runs, _, _ = runs_of(flows, gap_ns)
+    keys = ("flags_not_ack", "psh_not_last", "fin_not_last", "non_mss_steps", "over_mtu", "split_messages",
+            "wrong_count", "wrong_tail")
+    counts, examples = dict.fromkeys(keys, 0), {key: [] for key in keys}
+    cuts, tail_gaps, sizes = dict(ip_id=0, count=0), [], []
+    apart = dict(first_messages=0, retransmitted_messages=0, bare_fins=0, unterminated=0)
+    judged = cwr = 0
+
+    def bad(key, flow, aggregate, index, **detail):
+        counts[key] += 1
+        if len(examples[key]) < EXAMPLES:
+            s = aggregate[index]
+            examples[key].append(dict(flow=flow_name(flow), seq=s["seq"], index=index, segments=len(aggregate),
+                                      length=s["length"], flags=s["flags"], **detail))
+
+    by_flow = {}
+    for flow, run in runs:
+        pieces, made = cut(run, segments)
+        cuts = {k: cuts[k] + made[k] for k in cuts}
+        by_flow.setdefault(flow, []).extend(pieces)
+    for flow, pieces in by_flow.items():
+        high, first, message, retransmitted = None, True, [], False
+        for aggregate in pieces:
+            sizes.append(len(aggregate))
+            for index, s in enumerate(aggregate):
+                cwr += bool(s["flags"] & CWR)
+                if s["ip_length"] > mtu:
+                    bad("over_mtu", flow, aggregate, index, ip_length=s["ip_length"], mtu=mtu)
+                end = (s["seq"] + s["length"] + bool(s["flags"] & FIN)) % SEQUENCE
+                retransmitted |= not beyond(end, high)
+                high = end if beyond(end, high) else high
+                if index == len(aggregate) - 1:
+                    continue
+                if s["flags"] != ACK:
+                    bad("flags_not_ack", flow, aggregate, index)
+                    counts["psh_not_last"] += bool(s["flags"] & PSH)
+                    counts["fin_not_last"] += bool(s["flags"] & FIN)
+                if s["length"] != mss:
+                    bad("non_mss_steps", flow, aggregate, index, mss=mss)
+            if len(aggregate) > 1:
+                tail_gaps.append(aggregate[-1]["ts"] - aggregate[-2]["ts"])
+            message.append(aggregate)
+            if not aggregate[-1]["flags"] & (PSH | FIN):
+                continue
+            octets = sum(s["length"] for piece in message for s in piece)
+            if not octets:
+                apart["bare_fins"] += 1
+            elif first and len(message) > 1:
+                apart["first_messages"] += 1
+            elif retransmitted:
+                apart["retransmitted_messages"] += 1
+            else:
+                judged += 1
+                head = message[0]
+                if len(message) > 1:
+                    bad("split_messages", flow, head, 0, aggregates=[len(piece) for piece in message])
+                else:
+                    if len(head) != segments:
+                        bad("wrong_count", flow, head, len(head) - 1, expected=segments)
+                    if head[-1]["length"] != last:
+                        bad("wrong_tail", flow, head, len(head) - 1, expected=last)
+            first = first and not octets
+            message, retransmitted = [], False
+        apart["unterminated"] += bool(message)
+    return dict(found, flows=len(flows), aggregates=len(sizes), segments=sum(sizes), expected_segments=segments,
+                expected_last=last, mss=mss, mtu=mtu, cuts=cuts, aggregate_segments=histogram(sizes),
+                judged=judged, **apart, **counts, examples=examples, cwr_segments=cwr,
+                tail_gap_ns=dict(median=median(tail_gaps), max=max(tail_gaps, default=None)))
+
+
+# What breaks a segment run's aggregates, wherever it runs, and what breaks only the request's shape
+# (where PSH joins an aggregate: mlx5).
+AGGREGATE_RULES = (("flags_not_ack", "with flags other than ACK alone before the last of their aggregate"),
+                   ("non_mss_steps", "not of MSS octets before the last of their aggregate"),
+                   ("over_mtu", "above the MTU"))
+SHAPE_RULES = (("split_messages", "messages of more than one aggregate"),
+               ("wrong_count", "aggregates of a message with a segment count other than the request's"),
+               ("wrong_tail", "aggregates of a message whose last segment is not the request's last octets"))
+
+
+def capture_problems(name, capture):
+    """A TSO run's capture's own problems: not taken, tcpdump failing or dropping, not read; else the
+    record's `analysis` (analyse()'s)."""
     if capture is None:
-        return [f"{name}: capture: not taken"]
+        return [f"{name}: capture: not taken"], None
     out = [f"{name}: capture: {p}" for p in capture.get("errors", [])]
     if capture.get("exit_status") not in (0, None):
         out.append(f"{name}: capture: tcpdump exited with status {capture['exit_status']}")
@@ -251,9 +399,36 @@ def problems(name, capture):
         out.append(f"{name}: capture: tcpdump's socket dropped {dropped} packets")
     analysis = capture.get("analysis")
     if analysis is None:
-        return out or [f"{name}: capture: not read"]
+        return out or [f"{name}: capture: not read"], None
     if not analysis["segments"]:
         out.append(f"{name}: capture: no data segment of the server's")
+    return out, analysis
+
+
+def segment_problems(name, capture, shape):
+    """A segment run's capture problems: capture_problems() and what breaks the rules of its
+    aggregates (the record's `aggregates`, aggregates()'s), and with `shape` (the device puts PSH in
+    an aggregate) those of the request's shape."""
+    out, analysis = capture_problems(name, capture)
+    found = capture and capture.get("aggregates")
+    if analysis is None or found is None:
+        return out
+    for key, what in AGGREGATE_RULES + (SHAPE_RULES if shape else ()):
+        if found[key]:
+            detail = f" (PSH {found['psh_not_last']}, FIN {found['fin_not_last']})" if key == "flags_not_ack" else ""
+            out.append(f"{name}: capture: {found[key]} segments {what}{detail} (e.g. {found['examples'][key][:1]})"
+                       if key in ("flags_not_ack", "non_mss_steps", "over_mtu") else
+                       f"{name}: capture: {found[key]} {what} (e.g. {found['examples'][key][:1]})")
+    if shape and not found["judged"]:
+        out.append(f"{name}: capture: no message of one request to judge ({found['aggregates']} aggregates)")
+    return out
+
+
+def problems(name, capture):
+    """A TSO run's capture problems: capture = guest.py's record, its `analysis` analyse()'s or None."""
+    out, analysis = capture_problems(name, capture)
+    if analysis is None:
+        return out
     for key, what in (("psh_not_last", "with PSH"), ("fin_not_last", "with FIN"),
                       ("non_mss_steps", "not of MSS octets")):
         if analysis[key]:

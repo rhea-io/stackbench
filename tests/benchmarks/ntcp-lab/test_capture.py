@@ -1,7 +1,8 @@
 """ntcp-lab's capture reading over synthetic pcaps: runs of the server's segments as mlx5 puts
 one aggregate on the wire, and those that break its rules (PSH or FIN before a run's last
-segment, steps other than MSS), interleaved flows, what ends a run, and tcpdump's argv,
-totals and `ethtool -k`."""
+segment, steps other than MSS), interleaved flows, what ends a run, a segment run's aggregates
+(cut by IP ID and by the request's segment count, and every rule they must hold), and tcpdump's
+argv, totals and `ethtool -k`."""
 import ipaddress
 import struct
 import unittest
@@ -12,7 +13,7 @@ import ntcp_lab_capture as capture  # next to this file
 
 SERVER, CLIENT, PORT = "198.18.0.1", "198.18.0.2", 7070
 MSS = 1448
-ACK, PSH, FIN = 0x10, 0x08, 0x01
+ACK, PSH, FIN, CWR = 0x10, 0x08, 0x01, 0x80
 MAC = bytes.fromhex("525400510002525400510001")
 
 
@@ -47,6 +48,23 @@ def aggregate(seq, total, start_ns, sport=49152, ip_id=100, psh_at=None, fin=Fal
         flags = ACK | (PSH if (k == psh_at if psh_at is not None else last) else 0) | (FIN if fin and last else 0)
         out.append((start_ns + k * step_ns, frame(seq + k * mss, length, flags, sport, ip_id + k)))
     return out
+
+
+def requests(size, count, seq=1, sport=49152, start_ns=0, apart_ns=1_000_000, fin=False):
+    """`count` requests of `size` octets of one flow, each one aggregate with PSH on its last
+    segment (and FIN on the last request's, with fin), a round trip apart, IP IDs 100 apart."""
+    out = []
+    for k in range(count):
+        out += aggregate(seq + k * size, size, start_ns + k * apart_ns, sport, ip_id=100 * k,
+                         fin=fin and k == count - 1)
+    return out
+
+
+def aggregated(packets, size=16384, mtu=1500):
+    read, partial = capture.read_pcap(pcap(packets))
+    assert not partial
+    segments, last = -(-size // MSS), size - (-(-size // MSS) - 1) * MSS
+    return capture.aggregates(read, segments, last, MSS, mtu)
 
 
 def analysed(packets, **kwargs):
@@ -174,6 +192,159 @@ class AnalyseTest(unittest.TestCase):
         udp = data[:23] + b"\x11" + data[24:]
         found = analysed([(0, (udp, length)), (1, (data[:40], length)), (2, frame(1, MSS, ACK | PSH, vlan=True))])
         self.assertEqual((found["packets"], found["other"], found["short"], found["segments"]), (3, 1, 1, 1))
+
+
+class AggregatesTest(unittest.TestCase):
+    """A segment run read aggregate by aggregate: 16 KiB requests (12 segments, the last of 456
+    octets) and 2000-octet ones (1448 + 552)."""
+    KEYS = ("flags_not_ack", "psh_not_last", "fin_not_last", "non_mss_steps", "over_mtu", "split_messages",
+            "wrong_count", "wrong_tail")
+
+    def broken(self, found):
+        return {key: found[key] for key in self.KEYS if found[key]}
+
+    def test_requests_of_the_shape_pass(self):
+        for size, segments, last in ((16384, 12, 456), (2000, 2, 552)):
+            with self.subTest(size=size):
+                found = aggregated([(0, frame(0, 0, 0x02))] + requests(size, 3), size)
+                self.assertEqual(self.broken(found), {})
+                self.assertEqual({k: found[k] for k in ("aggregates", "segments", "judged", "first_messages",
+                                                        "retransmitted_messages", "bare_fins", "unterminated",
+                                                        "expected_segments", "expected_last", "cwr_segments")},
+                                 dict(aggregates=3, segments=3 * segments, judged=3, first_messages=0,
+                                      retransmitted_messages=0, bare_fins=0, unterminated=0,
+                                      expected_segments=segments, expected_last=last, cwr_segments=0))
+                self.assertEqual(found["aggregate_segments"], {str(segments): 3})
+                self.assertEqual(found["tail_gap_ns"], dict(median=500, max=500))
+                self.assertEqual(capture.segment_problems("r", dict(exit_status=0, analysis=dict(segments=1),
+                                                                    aggregates=found), shape=True), [])
+
+    def test_psh_before_the_last_segment(self):
+        packets = requests(16384, 3)
+        ts, _ = packets[16]  # segment 4 of the second request
+        packets[16] = (ts, frame(1 + 16384 + 4 * MSS, MSS, ACK | PSH, ip_id=104))
+        found = aggregated(packets)
+        self.assertEqual(self.broken(found), dict(flags_not_ack=1, psh_not_last=1))
+        self.assertEqual(found["examples"]["flags_not_ack"],
+                         [dict(flow=f"{SERVER}:49152>{CLIENT}:{PORT}", seq=1 + 16384 + 4 * MSS, index=4, segments=12,
+                               length=MSS, flags=ACK | PSH)])
+        problems = capture.segment_problems("r", dict(analysis=dict(segments=36), aggregates=found), shape=False)
+        self.assertEqual(problems, [f"r: capture: 1 segments with flags other than ACK alone before the last of "
+                                    f"their aggregate (PSH 1, FIN 0) (e.g. {found['examples']['flags_not_ack'][:1]})"])
+
+    def test_fin_or_another_flag_before_the_last_segment(self):
+        for flags, broken in ((ACK | FIN, dict(flags_not_ack=1, fin_not_last=1)), (ACK | CWR, dict(flags_not_ack=1)),
+                              (ACK | PSH | FIN, dict(flags_not_ack=1, psh_not_last=1, fin_not_last=1))):
+            with self.subTest(flags=flags):
+                packets = requests(2000, 2)
+                ts, _ = packets[0]
+                packets[0] = (ts, frame(1, MSS, flags, ip_id=0))
+                found = aggregated(packets, 2000)
+                self.assertEqual(self.broken(found), broken)
+                self.assertEqual(found["cwr_segments"], int(bool(flags & CWR)))
+
+    def test_a_wrong_tail(self):
+        # a 16 KiB request whose last segment is 500 octets: the sequence still steps by MSS
+        packets = aggregate(1, 11 * MSS + 500, 0)
+        found = aggregated(packets)
+        self.assertEqual(self.broken(found), dict(wrong_tail=1))
+        self.assertEqual(found["examples"]["wrong_tail"][0]["length"], 500)
+        self.assertIn("1 aggregates of a message whose last segment is not the request's last octets",
+                      capture.segment_problems("r", dict(analysis=dict(segments=12), aggregates=found), shape=True)[0])
+        # off mlx5 the shape is not asked
+        self.assertEqual(capture.segment_problems("r", dict(analysis=dict(segments=12), aggregates=found),
+                                                  shape=False), [])
+
+    def test_a_wrong_segment_count(self):
+        """After a good request (a flow's first message may be split): a 16 KiB message of 11
+        segments, one of 14 segments of 1260 (cut at the request's 12) and 2000 octets in three."""
+        for size, packets, broken in (
+                (16384, aggregate(1 + 16384, 10 * MSS + 456, 10 ** 6, ip_id=300), dict(wrong_count=1)),
+                (16384, aggregate(1 + 16384, 16384, 10 ** 6, mss=1260, ip_id=300),
+                 dict(non_mss_steps=12, split_messages=1)),
+                (2000, [(10 ** 6, frame(2001, 1000, ip_id=7)), (10 ** 6 + 500, frame(3001, 500, ip_id=8)),
+                        (10 ** 6 + 1000, frame(3501, 500, ACK | PSH, ip_id=9))],
+                 dict(non_mss_steps=1, split_messages=1))):
+            with self.subTest(size=size, broken=broken):
+                found = aggregated(requests(size, 1) + packets, size)
+                self.assertEqual((self.broken(found), found["judged"]), (broken, 2))
+        found = aggregated(requests(16384, 1) + aggregate(1 + 16384, 10 * MSS + 456, 10 ** 6, ip_id=300))
+        self.assertEqual(found["examples"]["wrong_count"],
+                         [dict(flow=f"{SERVER}:49152>{CLIENT}:{PORT}", seq=1 + 16384 + 10 * MSS, index=10, segments=11,
+                               length=456, flags=ACK | PSH, expected=12)])
+        self.assertIn("1 aggregates of a message with a segment count other than the request's",
+                      capture.segment_problems("r", dict(analysis=dict(segments=1), aggregates=found), shape=True)[0])
+
+    def test_a_tail_sent_apart_is_a_split_message(self):
+        """11 full segments as an aggregate, the 456-octet tail right after with an IP ID of its own:
+        the run rule joins them, the IP ID cuts them, the message is not one aggregate."""
+        apart = [(10 ** 6 + t, f) for t, f in aggregate(1 + 16384, 11 * MSS, 0, psh_at=-1, ip_id=300)]
+        apart.append((10 ** 6 + 5600, frame(1 + 16384 + 11 * MSS, 456, ACK | PSH, ip_id=900)))
+        packets = requests(16384, 1) + apart
+        found = aggregated(packets)
+        self.assertEqual(analysed(packets)["runs"], 2)
+        self.assertEqual((found["aggregates"], found["cuts"]), (3, dict(ip_id=1, count=0)))
+        self.assertEqual(self.broken(found), dict(split_messages=1))
+        self.assertEqual(found["examples"]["split_messages"][0]["aggregates"], [11, 1])
+
+    def test_back_to_back_aggregates_are_cut_apart(self):
+        """Two requests' aggregates back to back, one run by the run rule: cut by IP ID (each its
+        own numbering), or by the request's segment count (numbered on from each other)."""
+        first, second = aggregate(1, 16384, 0, ip_id=100), aggregate(1 + 16384, 16384, 6000, ip_id=500)
+        for packets, cuts in ((first + second, dict(ip_id=1, count=0)),
+                              (first + aggregate(1 + 16384, 16384, 6000, ip_id=112), dict(ip_id=0, count=1))):
+            with self.subTest(cuts=cuts):
+                self.assertEqual(analysed(packets)["runs"], 1)
+                found = aggregated(packets)
+                self.assertEqual((found["aggregates"], found["cuts"], found["judged"]), (2, cuts, 2))
+                self.assertEqual(self.broken(found), {})
+        # the first one's PSH would be mid-run without the cut
+        self.assertEqual(analysed(first + second)["psh_not_last"], 1)
+        found = aggregated(aggregate(1, 2000, 0, ip_id=1) + aggregate(2001, 2000, 1000, ip_id=3), 2000)
+        self.assertEqual((found["aggregates"], self.broken(found)), (2, {}))
+
+    def test_a_flow_s_first_message_may_leave_under_the_initial_window(self):
+        """10 segments, then the rest a round trip later: counted apart, not judged; a later
+        message split so fails."""
+        def initial_window(seq, start_ns, ip_id):
+            return (aggregate(seq, 10 * MSS, start_ns, psh_at=-1, ip_id=ip_id)
+                    + aggregate(seq + 10 * MSS, 16384 - 10 * MSS, start_ns + 10 ** 5, ip_id=ip_id + 10))
+
+        found = aggregated([(0, frame(0, 0, 0x02))] + initial_window(1, 1000, 0)
+                           + requests(16384, 2, seq=1 + 16384, start_ns=10 ** 6))
+        self.assertEqual((found["first_messages"], found["judged"], self.broken(found)), (1, 2, {}))
+        found = aggregated(requests(16384, 1) + initial_window(1 + 16384, 10 ** 6, 200))
+        self.assertEqual((found["first_messages"], found["judged"], self.broken(found)),
+                         (0, 2, dict(split_messages=1)))
+        self.assertEqual(found["examples"]["split_messages"][0]["aggregates"], [10, 2])
+
+    def test_retransmissions_bare_fins_and_open_messages_are_not_judged(self):
+        packets = requests(2000, 2)
+        # the second request again (a retransmission), then a bare FIN, then a request cut off
+        packets += [(3 * 10 ** 6 + t, f) for t, f in aggregate(2001, 2000, 0, ip_id=300)]
+        packets += [(4 * 10 ** 6, frame(4001, 0, ACK | FIN, ip_id=400))]
+        packets += [(5 * 10 ** 6, frame(4002, MSS, ip_id=500))]
+        found = aggregated(packets, 2000)
+        self.assertEqual({k: found[k] for k in ("judged", "retransmitted_messages", "bare_fins", "unterminated")},
+                         dict(judged=2, retransmitted_messages=1, bare_fins=1, unterminated=1))
+        self.assertEqual(self.broken(found), {})
+
+    def test_a_frame_above_the_mtu(self):
+        found = aggregated(requests(2000, 1), 2000, mtu=1400)
+        self.assertEqual(self.broken(found), dict(over_mtu=1))
+        self.assertEqual(found["examples"]["over_mtu"][0]["ip_length"], 20 + 32 + MSS)
+        self.assertIn("1 segments above the MTU", capture.segment_problems(
+            "r", dict(analysis=dict(segments=2), aggregates=found), shape=False)[0])
+
+    def test_nothing_to_judge_fails_only_where_the_shape_is_asked(self):
+        found = aggregated([(0, frame(0, 0, 0x02))])
+        record = dict(exit_status=0, analysis=dict(segments=0), aggregates=found)
+        self.assertEqual(capture.segment_problems("r", record, shape=False),
+                         ["r: capture: no data segment of the server's"])
+        self.assertEqual(capture.segment_problems("r", record, shape=True),
+                         ["r: capture: no data segment of the server's",
+                          "r: capture: no message of one request to judge (0 aggregates)"])
+        self.assertEqual(capture.segment_problems("r", None, shape=True), ["r: capture: not taken"])
 
 
 class PcapTest(unittest.TestCase):

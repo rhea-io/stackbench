@@ -27,9 +27,13 @@ ISOLATE_MEMBERS = 4
 # dpdk_echo's --request-size: its default, and that of the TSO runs, named -64k.
 REQUEST_SIZE = 16
 TSO_REQUEST_SIZE = 65536
-TSO_SUFFIX = f"-{TSO_REQUEST_SIZE // 1024}k"
 # (members, steering) of the TSO runs beside the isolated one.
 TSO_RUNS = ((1, "auto"), *((4, s) for s in STEERINGS))
+# The MSS of the server's segments: the peer's MTU of 1500 less IPv4 (20) and TCP with timestamps (32).
+MSS = 1448
+# --request-size of the segment runs, named -16k and -2000, and the (members, steering) of each.
+SEGMENT_RUNS = (16384, 2000)
+SEGMENT_RUN = (1, "auto")
 # Networks of the per-address mode, one address each.
 ADDRESSES = 4
 # METRIC steering of each explicit mode (dpdk_echo's USAGE); auto reports its choice.
@@ -44,6 +48,21 @@ class RunError(ValueError):
 def require(value, message):
     if not value:
         raise RunError(message)
+
+
+def suffix(size):
+    """A TSO run's name suffix for its request size: -64k, -16k, -2000."""
+    return f"-{size // 1024}k" if size % 1024 == 0 else f"-{size}"
+
+
+TSO_SUFFIX = suffix(TSO_REQUEST_SIZE)
+
+
+def shape(size, mss=MSS):
+    """The one aggregate a request of `size` octets leaves as where PSH joins it: (segments, octets of
+    the last one); 16384 -> (12, 456), 2000 -> (2, 552)."""
+    segments = -(-size // mss)
+    return segments, size - (segments - 1) * mss
 
 
 def further_addresses(server, client, prefix, count):
@@ -77,6 +96,8 @@ def specs():
     runs += [(f"members{n}-{s}{TSO_SUFFIX}", n, s, False, TSO_REQUEST_SIZE) for n, s in TSO_RUNS]
     runs.append((f"members{ISOLATE_MEMBERS}-rules-isolate{TSO_SUFFIX}", ISOLATE_MEMBERS, "rules", True,
                  TSO_REQUEST_SIZE))
+    n, s = SEGMENT_RUN
+    runs += [(f"members{n}-{s}{suffix(size)}", n, s, False, size) for size in SEGMENT_RUNS]
     return runs
 
 

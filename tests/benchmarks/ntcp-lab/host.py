@@ -4,7 +4,8 @@ the client namespace: a functional check of ntcp's shared-address mode (what the
 VF's mlx5 PMD accepts and reports, whether shared flows work in every
 steering mode, and whether 64 KiB requests leave as TSO aggregates the peer
 takes intact, with PSH and FIN on each aggregate's last segment only, as the
-peer's capture shows), not a measurement.
+peer's capture shows, and on mlx5 16 KiB and 2000-octet requests as one
+aggregate each, the pushed short tail its last segment), not a measurement.
 
     tests/run.py --benchmark ntcp-lab --all --pf PF --out DIR
 
@@ -33,7 +34,7 @@ OPTIONS = ("--dev", "--eal", "--ip", "--prefix", "--neighbor", "--server", "--co
 
 DURATION = 10               # dpdk_echo --duration of every run
 CONNECTIONS = 16            # the connections every run opens in total (ntcp_lab_runs.matrix)
-RUNS = 19                   # ntcp_lab_runs.specs(): 13 of 16-octet requests, 6 of 64 KiB
+RUNS = 21                   # ntcp_lab_runs.specs(): 13 of 16-octet requests, 6 of 64 KiB, 16 KiB and 2000
 RUN_SECONDS = 90            # one run: EAL's start-up, the duration, drain and linger
 KILL_SECONDS = 10           # a run killed after RUN_SECONDS
 COMMAND_SECONDS = 15        # one ip, nstat or ethtool command; the echo peer's exit

@@ -7,8 +7,9 @@ handed_off above 2% fails rss and rules (the device's hash, or the members'
 rules, put each segment on its owner's queue), and handed_off below half of
 (N-1)/N fails none (queue 0 receives everything and member 0 hands off the
 flows of the other N-1). A 16-octet run takes these ratios against requests,
-one segment each way; a TSO run (--request-size 65536, some 45 segments a
-request) against METRIC received, the frames its queues received.
+one segment each way; a TSO run (--request-size 65536, 16384 or 2000: 46, 12
+or 2 segments a request) against METRIC received, the frames its queues
+received.
 
 A TSO run also fails unless echoed_bytes is requests x the request size, every
 worker's queue offers TSO (t<k>_tso = 1), every worker with requests had
@@ -16,28 +17,56 @@ aggregates segmented (t<k>_segmented > 0), segmentation_refused = 0, and the
 peer's TcpInCsumErrors and IpExtInCsumErrors did not grow over the run (nstat
 in the client namespace before and after it: `nstat -a -s -z`, absolute
 values). Not every segment is aggregated (a request's short tail leaves alone
-where the device takes no PSH in an aggregate, as mlx5), so nothing asks it.
+where the device takes no PSH in an aggregate, every PMD but mlx5), so only
+the 2000-octet run asks it, and off mlx5 that run is not asked for aggregates
+at all (t<k>_segmented > 0 included: 1448 octets alone form none).
+
+Every TSO run on mlx5 (mlx5()) also fails unless each worker whose queue
+offers TSO reports t<k>_tso_psh = 1: ntcp lets an aggregate carry PSH and FIN
+on its last segment on mlx5 alone (ntcp 0c80f05), so 0 or no metric there is
+a broken opt-in.
 
 A TSO run's capture at the peer (ntcp_lab_capture.py) is read into its
 segmentation's `capture`: tcpdump's record and the analysis of its runs, with
 their problems (PSH or FIN before the last segment of a run, a step other than
-MSS, a capture not taken, cut short by drops or empty). They fail the run only
-with CAPTURE_FAILS; until then they are recorded.
+MSS, a capture not taken, cut short by drops or empty). The 64 KiB runs only
+record them. A segment run's (--request-size 16384 or 2000, CAPTURE_FAILS)
+capture is also read aggregate by aggregate (ntcp_lab_capture.aggregates()),
+and fails the run when it was not taken, tcpdump failed or dropped, it holds
+no data segment, or any aggregate carries flags other than ACK alone before
+its last segment, a payload other than MSS before it, or a frame above the
+peer's MTU; on mlx5 also when a judged message is not one aggregate of the
+request's shape (12 segments ending in 456 octets, 2 ending in 552) or no
+message could be judged. The 2000-octet run on mlx5 fails unless segmented is
+within 10% of requests: each request is one aggregate there, and without PSH
+in an aggregate it would be none (1448 alone is no aggregate; the 552-octet
+tail leaves scalar), so this is the counters' proof that no tail leaves on its
+own. Off mlx5, or where no queue offers TSO, the mlx5-only checks are skipped
+and the skip recorded (skipped()).
+
+mlx5 is known from the server VF's device record: vendor 0x15b3 bound to
+mlx5_core, whose DPDK PMD is the mlx5 PCI driver (ethdev driver_name
+"mlx5_pci", one of the two names ntcp keeps PSH for); dpdk_echo prints no
+driver name.
 
 Reported, not judged: the STEERING, FLOW and RSS lines, what auto chose, the
 isolated runs' handed_off/requests, and per run its segmentation (the PORT
 line's tso=, tso_queues, segmented, segmentation_refused, segmented/requests,
 the workers' backend_backpressure, requests, and transmitted and received
-frames per request) and the peer's deltas of TcpRetransSegs,
+frames per request; for a segment run per worker its frames beyond its
+aggregates' segments per request, (t<k>_transmitted - n t<k>_segmented) /
+t<k>_requests with n the request's segments, 12 or 2), the PMD, the mlx5-only
+checks skipped, the workers' t<k>_tso_psh and the peer's deltas of TcpRetransSegs,
 TcpExtTCPOFOQueue, TcpExtTCPDSACK* and its VF's `ethtool -S` *csum_none and
-*wqe_err counters, whichever its driver has.
+*wqe_err counters, whichever its driver has; for a segment run the capture's
+gap before each aggregate's last segment and the segments carrying CWR.
 """
 import json
 from pathlib import Path
 import re
 
 import ntcp_lab_capture
-from ntcp_lab_runs import REQUEST_SIZE, STEERING_CODES, STEERING_NAMES
+from ntcp_lab_runs import MSS, REQUEST_SIZE, SEGMENT_RUNS, STEERING_CODES, STEERING_NAMES, shape
 
 # stderr lines of dpdk_echo kept per run, by their first word.
 LINES = ("EAL", "PORT", "STEERING", "FLOW", "RSS", "MEMBER", "ERROR", "NOTE")
@@ -53,8 +82,13 @@ ETHTOOL_RECORDED = re.compile(r"(csum_none|wqe_err)$")
 NSTAT_LINE = re.compile(r"(\w+)\s+(\d+)(\s|$)")
 ETHTOOL_LINE = re.compile(r"\s*([^:\s]+):\s+(\d+)\s*$")
 PORT_TSO = re.compile(r"\stso=(\S+)")
-# Whether a TSO run's capture problems fail it (else they are only recorded).
-CAPTURE_FAILS = False
+# The request sizes whose TSO runs' capture problems fail them; the others' are only recorded.
+CAPTURE_FAILS = frozenset(SEGMENT_RUNS)
+# The server VF's device record (the guest's identify()) of mlx5, and the ethdev driver name of its PMD.
+MLX5_VENDOR, MLX5_DRIVER, MLX5_PMD = "0x15b3", "mlx5_core", "mlx5_pci"
+# The 2000-octet run's segmented, within this fraction of its requests on mlx5: one aggregate a request.
+SEGMENTED_TOLERANCE = (1, 10)
+TWO_SEGMENTS = 2000
 
 
 def read(path):
@@ -128,19 +162,54 @@ def peer(paths):
     return dict(probes=taken, **deltas)
 
 
-def capture(record):
+def capture(record, request_size, mtu):
     """A TSO run's capture: guest.py's record of its tcpdump with the pcap's `analysis`
-    (ntcp_lab_capture.analyse(); None when it could not be read, the reason in `errors`) and its
-    `problems`; None when none was started."""
+    (ntcp_lab_capture.analyse(); None when it could not be read, the reason in `errors`) and, for a
+    segment run, its `aggregates` (ntcp_lab_capture.aggregates() at MSS and the peer's `mtu`); None
+    when none was started."""
     if record is None:
         return None
     found = dict(record, errors=list(record.get("errors", [])), analysis=None, partial=None)
+    if request_size in SEGMENT_RUNS:
+        found["aggregates"] = None
     try:
         packets, found["partial"] = ntcp_lab_capture.read_pcap(Path(record["pcap"]).read_bytes())
         found["analysis"] = ntcp_lab_capture.analyse(packets)
+        if request_size in SEGMENT_RUNS:
+            found["aggregates"] = ntcp_lab_capture.aggregates(packets, *shape(request_size), MSS, mtu)
     except (OSError, ntcp_lab_capture.CaptureError) as error:
         found["errors"].append(f"{record['pcap']}: {error}")
     return found
+
+
+def pmd(device):
+    """The DPDK PMD of the server VF's device record {pci, driver, vendor, device}: MLX5_PMD for an
+    mlx5 VF bound to mlx5_core, else None (unknown)."""
+    return MLX5_PMD if device and (device.get("vendor"), device.get("driver")) == (MLX5_VENDOR, MLX5_DRIVER) else None
+
+
+def mlx5(run):
+    return pmd(run.get("device")) == MLX5_PMD
+
+
+def tso_queues(run):
+    """The workers whose queue offers TSO (METRIC t<k>_tso = 1)."""
+    return [k for k in range(workers(run)) if run["metrics"].get(f"t{k}_tso") == 1]
+
+
+def skipped(run):
+    """The mlx5-only checks a TSO run skipped, each {check, reason}: t<k>_tso_psh, and for a segment
+    run the request's shape and (2000 octets) segmented against requests and per worker."""
+    if run["request_size"] == REQUEST_SIZE:
+        return []
+    checks = ["tso_psh"]
+    if run["request_size"] in SEGMENT_RUNS:
+        checks.append("shape")
+    if run["request_size"] == TWO_SEGMENTS:
+        checks += ["segmented_requests", "segmented_workers"]
+    reason = (None if mlx5(run) and tso_queues(run) else
+              f"not mlx5 (device {run.get('device')})" if not mlx5(run) else "no queue offers TSO")
+    return [] if reason is None else [dict(check=check, reason=reason) for check in checks]
 
 
 def workers(run):
@@ -175,8 +244,7 @@ def problems(run):
     if tso:
         received = metric("received")
         out += segmentation_problems(run, metric, requests)
-        if CAPTURE_FAILS:
-            out += ntcp_lab_capture.problems(name, run.get("capture"))
+        out += capture_problems(run)
     members = run["members"]
     if members is None:
         return out
@@ -208,12 +276,25 @@ def segmentation_problems(run, metric, requests):
                    f"not {requests * size}")
     if refused:
         out.append(f"{name}: {refused} aggregates refused segmentation")
+    judged = not skipped(run)
     for k in range(workers(run)):
         queue, served, segmented = metric(f"t{k}_tso"), metric(f"t{k}_requests"), metric(f"t{k}_segmented")
         if queue is not None and queue != 1:
             out.append(f"{name}: worker {k}'s queue offers no TSO (t{k}_tso={queue})")
-        if served and segmented == 0:
+        if served and segmented == 0 and (judged or size != TWO_SEGMENTS):
             out.append(f"{name}: worker {k} completed {served} requests and segmented no aggregate")
+    if judged:
+        for k in tso_queues(run):
+            psh = metric(f"t{k}_tso_psh")
+            if psh is not None and psh != 1:
+                out.append(f"{name}: worker {k}'s queue on {MLX5_PMD} takes no PSH in an aggregate "
+                           f"(t{k}_tso_psh={psh})")
+    segmented = metric("segmented")
+    if judged and size == TWO_SEGMENTS and segmented is not None and requests:
+        part, whole = SEGMENTED_TOLERANCE
+        if abs(segmented - requests) * whole > part * requests:
+            out.append(f"{name}: segmented {segmented} aggregates for {requests} requests of {size} octets, "
+                       f"not within {100 * part // whole}% of one each")
     deltas = run["peer"]["nstat"]
     for counter in CHECKSUM_ERRORS:
         if deltas is None or counter not in deltas:
@@ -221,6 +302,20 @@ def segmentation_problems(run, metric, requests):
         elif deltas[counter]:
             out.append(f"{name}: the peer counted {deltas[counter]} {counter} over the run")
     return out
+
+
+def capture_problems(run):
+    """A TSO run's capture problems if they fail it (CAPTURE_FAILS), else none."""
+    if run["request_size"] not in CAPTURE_FAILS:
+        return []
+    return ntcp_lab_capture.segment_problems(run["name"], run.get("capture"), shape=not skipped(run))
+
+
+def recorded_problems(run):
+    """A TSO run's capture problems as its segmentation records them, whether or not they fail it."""
+    if run["request_size"] in SEGMENT_RUNS:
+        return ntcp_lab_capture.segment_problems(run["name"], run.get("capture"), shape=not skipped(run))
+    return ntcp_lab_capture.problems(run["name"], run.get("capture"))
 
 
 def ratio(run):
@@ -247,15 +342,27 @@ def segmentation(run):
     found = run["metrics"]
     pressure = [found.get(f"t{k}_backend_backpressure") for k in range(workers(run))]
     taken = run.get("capture")
-    if run["request_size"] != REQUEST_SIZE:
-        taken = dict(taken or {}, problems=ntcp_lab_capture.problems(run["name"], taken), fails=CAPTURE_FAILS)
-    return dict(request_size=run["request_size"], port_tso=port_tso(run), tso_queues=found.get("tso_queues"),
-                segmented=found.get("segmented"), segmentation_refused=found.get("segmentation_refused"),
-                segmented_per_request=per_request(found, "segmented"),
-                backend_backpressure=sum(pressure) if all(type(p) is int for p in pressure) else None,
-                requests=found.get("requests"), transmitted_per_request=per_request(found, "transmitted"),
-                received_per_request=per_request(found, "received"),
-                peer_nstat=run["peer"]["nstat"], peer_ethtool=run["peer"]["ethtool"], capture=taken)
+    tso = run["request_size"] != REQUEST_SIZE
+    if tso:
+        taken = dict(taken or {}, problems=recorded_problems(run), fails=run["request_size"] in CAPTURE_FAILS)
+    reported = dict(request_size=run["request_size"], port_tso=port_tso(run), tso_queues=found.get("tso_queues"),
+                    segmented=found.get("segmented"), segmentation_refused=found.get("segmentation_refused"),
+                    segmented_per_request=per_request(found, "segmented"),
+                    backend_backpressure=sum(pressure) if all(type(p) is int for p in pressure) else None,
+                    requests=found.get("requests"), transmitted_per_request=per_request(found, "transmitted"),
+                    received_per_request=per_request(found, "received"),
+                    peer_nstat=run["peer"]["nstat"], peer_ethtool=run["peer"]["ethtool"], capture=taken)
+    if tso:
+        reported.update(pmd=pmd(run.get("device")), skipped=skipped(run),
+                        tso_psh=[found.get(f"t{k}_tso_psh") for k in range(workers(run))])
+    if run["request_size"] in SEGMENT_RUNS:
+        segments = shape(run["request_size"])[0]
+        reported["scalar_per_request"] = [
+            round((t - segments * g) / r, 6) if all(type(v) is int for v in (t, g, r)) and r else None
+            for k in range(workers(run))
+            for t, g, r in [(found.get(f"t{k}_transmitted"), found.get(f"t{k}_segmented"),
+                             found.get(f"t{k}_requests"))]]
+    return reported
 
 
 def report(runs):

@@ -57,7 +57,7 @@ class PlanTest(unittest.TestCase):
                                 HOST["RUNS"] * (seconds["run"] + seconds["kill"] + 2 * seconds["snapshot"]))
         self.assertGreater(seconds["snapshot"], 3 * seconds["command"])
         self.assertGreater(seconds["run"], config["duration"] + 30)
-        self.assertEqual((HOST["RUNS"], serve.client), (19, 3830))
+        self.assertEqual((HOST["RUNS"], serve.client), (21, 4230))
         self.assertEqual(seconds["matrix"], serve.client)
         self.assertEqual((config["duration"], config["connections"]), (10, 16))
         for case in CASES.values():
