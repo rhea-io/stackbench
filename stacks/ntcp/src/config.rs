@@ -4,20 +4,25 @@
 //!  "address": "198.18.0.1", "owners": 4, "peer": "198.18.0.2",
 //!  "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [0, 1, 2, 3],
 //!  "max_connections": 1024, "eal_args": [], "status": "/run/ntcp-status.json",
-//!  "flush": "deferred" | "immediate"}
+//!  "flush": "deferred" | "immediate", "lcores": "main" | "owners"}
 //!
 //! "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
 //! required, "pci" for (and only for) dpdk, "peer" for (and only for)
-//! loopback-pair; "gateway", "cpus", "eal_args", "status" and "flush" are
-//! optional.
+//! loopback-pair; "gateway", "cpus", "eal_args", "status", "flush" and
+//! "lcores" are optional.
 //! The owners share "address": its TCP flows are divided among them by
 //! hash. "max_connections" bounds each owner's connections, and its buffer
 //! budget is sized for that many. "cpus", if given, has one CPU per owner
 //! thread. "flush" (default "deferred") is when the owner drives accepted
 //! writes onto the wire (owner.rs): "deferred" drives the first since the
 //! last flush at once and leaves the rest to the next flush, "immediate",
-//! a diagnostic, drives every one at once. Unknown keys are errors, so a
-//! misspelt option is not silently ignored.
+//! a diagnostic, drives every one at once. "lcores" (default "main", dpdk
+//! only) is which EAL lcores ntcp_mux_init starts (dpdk.rs eal_args): "main"
+//! its main lcore alone, the owners joining EAL as registered threads,
+//! "owners" one lcore per owner, lcore i on cpus[i] (so it needs "cpus"),
+//! for an application that runs its owners on EAL's lcores (SPDK's
+//! reactors): owner i must then be EAL lcore i. Unknown keys are errors, so
+//! a misspelt option is not silently ignored.
 
 use serde_json::{Map, Value};
 use std::net::Ipv4Addr;
@@ -52,6 +57,26 @@ impl Flush {
     }
 }
 
+/// Which EAL lcores ntcp_mux_init starts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Lcores {
+    /// The main lcore alone; each owner registers its thread with EAL.
+    #[default]
+    Main,
+    /// Lcore i on owner i's CPU, lcore 0 the main one; owner i is lcore i.
+    Owners,
+}
+
+impl Lcores {
+    /// The name of the mode in the configuration and the status file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Lcores::Main => "main",
+            Lcores::Owners => "owners",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
     pub io: Io,
@@ -72,9 +97,10 @@ pub struct Config {
     /// Where the shim keeps its status file (crate::status).
     pub status: Option<PathBuf>,
     pub flush: Flush,
+    pub lcores: Lcores,
 }
 
-const KEYS: [&str; 13] = [
+const KEYS: [&str; 14] = [
     "io",
     "pci",
     "address",
@@ -88,6 +114,7 @@ const KEYS: [&str; 13] = [
     "eal_args",
     "status",
     "flush",
+    "lcores",
 ];
 
 /// The most owners on the address: DPDK queues and the hash table's
@@ -257,6 +284,20 @@ impl Config {
                 ));
             }
         };
+        let lcores = match object.get("lcores") {
+            None => Lcores::Main,
+            Some(Value::String(mode)) if mode == "main" => Lcores::Main,
+            Some(Value::String(mode)) if mode == "owners" => Lcores::Owners,
+            Some(v) => return Err(format!("\"lcores\" is not \"main\" or \"owners\": {v}")),
+        };
+        if lcores == Lcores::Owners {
+            if io != Io::Dpdk {
+                return Err("\"lcores\": \"owners\" is only for \"io\": \"dpdk\"".into());
+            }
+            if cpus.is_none() {
+                return Err("\"lcores\": \"owners\" needs \"cpus\", one per owner's lcore".into());
+            }
+        }
         Ok(Self {
             io,
             pci,
@@ -271,6 +312,7 @@ impl Config {
             eal_args,
             status,
             flush,
+            lcores,
         })
     }
 }
@@ -298,6 +340,7 @@ mod tests {
         assert_eq!(config.eal_args, ["--log-level=8"]);
         assert_eq!(config.status, Some(PathBuf::from("/run/s.json")));
         assert_eq!(config.flush, Flush::Deferred);
+        assert_eq!(config.lcores, Lcores::Main);
         assert_eq!(config.address_of(1), config.address);
     }
 
@@ -315,6 +358,7 @@ mod tests {
         );
         assert!(config.eal_args.is_empty());
         assert_eq!(config.flush, Flush::Deferred);
+        assert_eq!(config.lcores, Lcores::Main);
         // The peer is the owner thread after the owners.
         assert_eq!(config.threads(), 4);
         assert_eq!(
@@ -337,6 +381,16 @@ mod tests {
             let config = Config::parse(&text).unwrap();
             assert_eq!(config.flush, flush);
             assert_eq!(flush.name(), mode);
+        }
+    }
+
+    #[test]
+    fn lcores_names_its_mode() {
+        for (mode, lcores) in [("main", Lcores::Main), ("owners", Lcores::Owners)] {
+            let text = DPDK.replace("\"mtu\"", &format!("\"lcores\": \"{mode}\", \"mtu\""));
+            let config = Config::parse(&text).unwrap();
+            assert_eq!(config.lcores, lcores);
+            assert_eq!(lcores.name(), mode);
         }
     }
 
@@ -410,8 +464,27 @@ mod tests {
                 "\"flush\" is not",
             ),
             (
+                &DPDK.replace("\"mtu\"", "\"lcores\": \"all\", \"mtu\""),
+                "\"lcores\" is not \"main\" or \"owners\"",
+            ),
+            (
+                &DPDK.replace("\"mtu\"", "\"lcores\": 2, \"mtu\""),
+                "\"lcores\" is not",
+            ),
+            (
+                &DPDK.replace("\"cpus\": [3, 4],", "\"lcores\": \"owners\","),
+                "needs \"cpus\"",
+            ),
+            (
                 &format!(r#"{{{loopback}, "address": "10.0.0.1", "owners": 1}}"#),
                 "\"peer\" is required",
+            ),
+            (
+                &format!(
+                    r#"{{{loopback}, "address": "10.0.0.1", "owners": 1, "peer": "10.0.0.2",
+                        "cpus": [0, 1], "lcores": "owners"}}"#
+                ),
+                "\"lcores\": \"owners\" is only for",
             ),
             (
                 &format!(

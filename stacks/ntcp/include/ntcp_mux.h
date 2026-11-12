@@ -8,12 +8,14 @@
  *    "address": "198.18.0.1", "owners": 4, "peer": "198.18.0.2",
  *    "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500,
  *    "cpus": [0, 1, 2, 3], "max_connections": 1024, "eal_args": [],
- *    "status": "/run/ntcp-status.json", "flush": "deferred" | "immediate"}
+ *    "status": "/run/ntcp-status.json", "flush": "deferred" | "immediate",
+ *    "lcores": "main" | "owners"}
  *
  * "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
  * required; "pci" is required for, and only allowed with, "dpdk", "peer" for
- * and with "loopback-pair"; "gateway", "cpus", "eal_args", "status" and
- * "flush" (default "deferred", see Execution) are optional; unknown keys are
+ * and with "loopback-pair"; "gateway", "cpus", "eal_args", "status",
+ * "flush" (default "deferred", see Execution) and "lcores" (default "main",
+ * "dpdk" only; "owners" needs "cpus") are optional; unknown keys are
  * errors.
  *
  * The owners share "address": ntcp divides its TCP flows among them by the
@@ -29,8 +31,15 @@
  * With "dpdk", ntcp_mux_init starts EAL with
  * "-a <pci>,dv_flow_en=1 --in-memory --lcores=0@<cpus[0]>" and eal_args
  * (the first CPU the caller may run on without "cpus"), restoring the
- * caller's CPU affinity afterwards, and one port, not isolated and without
- * flow rules, with a queue pair per owner; ntcp answers ARP itself. One
+ * caller's CPU affinity afterwards; each owner thread registers with EAL
+ * when it attaches its queue. With "lcores": "owners" EAL gets
+ * "--lcores=0@<cpus[0]>,1@<cpus[1]>,..." instead, an lcore per owner, for
+ * an application that runs owner i on EAL lcore i (SPDK launches its
+ * reactors on EAL's lcores): ntcp_mux_thread_init(i) on any other thread
+ * fails with -EINVAL. EAL's worker lcores idle until the application
+ * launches work on them. Then ntcp_mux_init starts one port, not isolated
+ * and without flow rules, with a queue pair per owner; ntcp answers ARP
+ * itself. One
  * owner's queue receives everything. More owners spread the port by RSS, and
  * the table of owners mirrors the key and redirection table the device
  * reports, so that a TCP segment arrives at its owner's queue; a device
@@ -56,8 +65,8 @@
  * (1, 2, 3, 4, 5-8, 9-16, 17+), those that returned none, the writes
  * deferred to the next flush, the drives that took deferred writes
  * out and the closes that aborted their connection (SO_LINGER); the status
- * names the configuration's "flush". A port is served once every owner
- * lists it. A status file that
+ * names the configuration's "flush" and "lcores". A port is served once
+ * every owner lists it. A status file that
  * cannot be written fails ntcp_mux_init, ntcp_mux_thread_init and
  * ntcp_mux_thread_fini, and a listen or close whose change it cannot
  * record, with its errno.

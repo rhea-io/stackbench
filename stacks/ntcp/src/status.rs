@@ -8,7 +8,7 @@
 //!  "tso": {"requested": true, "active": false},
 //!  "build": {"profile": "release", "opt_level": "3", "debug": false,
 //!            "debug_level": "0" | null, "debug_assertions": false},
-//!  "flush": "deferred" | "immediate",
+//!  "flush": "deferred" | "immediate", "lcores": "main" | "owners",
 //!  "max_connections_per_owner": 1024,
 //!  "members": [{"owner": 0, "address": "198.18.0.1",
 //!               "state": "waiting" | "running" | "finished",
@@ -65,7 +65,9 @@
 //!
 //! "flush" is the configuration's flush mode (config.rs Flush): "deferred",
 //! the default, or "immediate", a diagnostic that drives every accepted
-//! write at once, so that its owners defer none.
+//! write at once, so that its owners defer none. "lcores" is the
+//! configuration's EAL lcores (config.rs Lcores): "main", the default, or
+//! "owners", an EAL lcore per owner on which each owner runs.
 //!
 //! "tso" tells whether the shim asked its port for TCP segmentation (DPDK
 //! does, the loopback link segments nothing) and whether the port took it:

@@ -30,8 +30,12 @@
 //! EAL pins the calling thread to the main lcore's CPU; the caller's
 //! affinity is restored afterwards. Each owner pins its own thread before it
 //! attaches its queue, which registers the thread with EAL on its CPU set.
+//! With "lcores": "owners" EAL also starts a worker lcore on each further
+//! owner's CPU, idle until the application launches work on it (SPDK its
+//! reactors), and owner i must be EAL lcore i (lcore_index): its thread is
+//! already pinned there and attaches its queue without registering.
 
-use crate::config::Config;
+use crate::config::{Config, Lcores};
 use ntcp_io_dpdk::{Eal, Port, PortConfig, QueueHandle, Rss, RssAlgorithm};
 use ntcp_native::{DEFAULT_FLOW_KEY, FlowOwnership, SharedNeighborLimits, SharedNeighbors};
 use serde_json::{Value, json};
@@ -92,16 +96,45 @@ fn failed(context: String, e: io::Error) -> (i32, String) {
 }
 
 /// The EAL arguments: the device with mlx5's DV flow engine, no shared
-/// hugepage files, one lcore on `cpu`, then the configured extras.
+/// hugepage files, the lcores, then the configured extras. With "lcores":
+/// "main" one lcore on `cpu`; with "owners" lcore i on cpus[i], which
+/// Config::parse requires.
 pub fn eal_args(config: &Config, cpu: usize) -> Vec<String> {
+    let lcores = match config.lcores {
+        Lcores::Main => format!("0@{cpu}"),
+        Lcores::Owners => config
+            .cpus
+            .as_ref()
+            .expect("\"lcores\": \"owners\" names cpus")
+            .iter()
+            .enumerate()
+            .map(|(lcore, cpu)| format!("{lcore}@{cpu}"))
+            .collect::<Vec<_>>()
+            .join(","),
+    };
     let mut args = vec![
         "-a".to_owned(),
         format!("{},dv_flow_en=1", config.pci.as_deref().unwrap_or_default()),
         "--in-memory".to_owned(),
-        format!("--lcores=0@{cpu}"),
+        format!("--lcores={lcores}"),
     ];
     args.extend(config.eal_args.iter().cloned());
     args
+}
+
+unsafe extern "C" {
+    // DPDK's EAL (lib/eal/common/eal_common_lcore.c), linked with
+    // ntcp-io-dpdk's: the index of an lcore among EAL's enabled lcores, of
+    // the calling thread's for -1; -1 for a thread that is no EAL lcore.
+    fn rte_lcore_index(lcore_id: libc::c_int) -> libc::c_int;
+}
+
+/// The calling thread's index among EAL's lcores, if it is one: with
+/// "lcores": "owners", lcore i's is i.
+pub fn lcore_index() -> Option<usize> {
+    // SAFETY: EAL is initialized (a port was started); reads the calling
+    // thread's lcore id and EAL's lcore table.
+    usize::try_from(unsafe { rte_lcore_index(-1) }).ok()
 }
 
 /// The owners' ownership mirroring the device's RSS: Toeplitz over IPv4
@@ -248,6 +281,26 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eal_gets_an_lcore_per_owner_on_its_cpu_with_lcores_owners() {
+        let config = Config::parse(
+            r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 4,
+                "prefix_len": 24, "mtu": 1500, "max_connections": 4, "cpus": [0, 2, 1, 6],
+                "lcores": "owners", "eal_args": ["--log-level=8"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            eal_args(&config, 0),
+            [
+                "-a",
+                "0000:00:03.0,dv_flow_en=1",
+                "--in-memory",
+                "--lcores=0@0,1@2,2@1,3@6",
+                "--log-level=8"
+            ]
+        );
+    }
 
     #[test]
     fn eal_gets_the_device_in_memory_and_one_lcore() {

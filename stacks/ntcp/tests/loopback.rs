@@ -674,6 +674,18 @@ fn a_malformed_configuration_is_einval() {
             "flush",
             &LOOPBACK.replace("\"mtu\"", "\"flush\": \"eager\", \"mtu\""),
         ),
+        (
+            "lcores",
+            &LOOPBACK.replace("\"mtu\"", "\"lcores\": \"every\", \"mtu\""),
+        ),
+        // The loopback link starts no EAL.
+        (
+            "lcores-loopback",
+            &LOOPBACK.replace(
+                "\"mtu\"",
+                "\"cpus\": [0, 0], \"lcores\": \"owners\", \"mtu\"",
+            ),
+        ),
     ] {
         assert_eq!(init(name, text), -libc::EINVAL, "{name}");
         assert_eq!(ntcp_mux_owner_count(), 0);
@@ -2980,6 +2992,7 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
     );
     assert_eq!(end["build"]["debug_assertions"], cfg!(debug_assertions));
     assert_eq!(end["flush"], "deferred");
+    assert_eq!(end["lcores"], "main");
     let members = end["members"].as_array().unwrap();
     assert_eq!(members.len(), OWNERS + 1);
     // The loopback link segments nothing: every owner's budget is the same.

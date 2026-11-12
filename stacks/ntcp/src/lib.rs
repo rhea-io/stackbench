@@ -441,6 +441,7 @@ fn status(
     header.insert("tso".into(), tso);
     header.insert("build".into(), status::build());
     header.insert("flush".into(), config.flush.name().into());
+    header.insert("lcores".into(), config.lcores.name().into());
     header.insert(
         "max_connections_per_owner".into(),
         config.max_connections.into(),
@@ -525,6 +526,24 @@ fn build_owner(
     let config = &global.config;
     let address = config.address_of(index);
     let membership = &global.members[index];
+    // Owner i is EAL lcore i, already pinned to its CPU: another thread
+    // would share that CPU with it.
+    #[cfg(feature = "dpdk")]
+    if config.lcores == config::Lcores::Owners && matches!(seed, Seed::Dpdk(_)) {
+        let lcore = dpdk::lcore_index();
+        if lcore != Some(index) {
+            return Err((
+                libc::EINVAL,
+                format!(
+                    "owner {index} with \"lcores\": \"owners\" must run on EAL lcore {index}, \
+                     not on {}",
+                    lcore.map_or("a thread that is no EAL lcore".to_owned(), |l| format!(
+                        "EAL lcore {l}"
+                    ))
+                ),
+            ));
+        }
+    }
     if let Some(cpus) = &config.cpus {
         pin(cpus[index]).map_err(|e| {
             (
