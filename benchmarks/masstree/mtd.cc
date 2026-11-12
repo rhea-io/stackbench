@@ -44,6 +44,8 @@
 #include <math.h>
 #include <signal.h>
 #include <errno.h>
+#include <inttypes.h>
+#include <string>
 #ifdef __linux__
 #include <malloc.h>
 #endif
@@ -156,6 +158,26 @@ static void recovercheckpoint(threadinfo* ti);
 static void *canceling(void *);
 static void catchint(int);
 static void epochinc(int);
+
+// The owners' statistics: where MASSTREE_MUX_STATS names a file, a thread of
+// its own rewrites it every OWNER_STATS_PERIOD_MS, and once more after the
+// workers joined, with each TCP worker's accepted connections so far:
+// {"owners": [{"accepted": N}, ...]}, in worker order. A rename replaces it
+// whole.
+static constexpr long OWNER_STATS_PERIOD_MS = 500;
+struct alignas(64) owner_count {
+    std::atomic<uint64_t> accepted{0}; // written by its worker only (relaxed)
+};
+static owner_count* owner_accepted;
+static struct {
+    const char* path;
+    pthread_t thread;
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+    bool running, stop, warned;
+} owner_stats;
+static int owner_stats_start();
+static int owner_stats_finish();
 
 /* running local tests */
 void test_timeout(int) {
@@ -1015,6 +1037,7 @@ static int run_server(int, char **)
   const unsigned capabilities = mux_worker_capabilities();
   int ret;
   std::vector<mux_worker_config> configs(tcpthreads);
+  owner_accepted = new owner_count[tcpthreads];
   printf("%d tcp threads (port %d)\n", tcpthreads, port);
   // Publish only after every threadinfo and configuration has been constructed.
   for (int i = 0; i < tcpthreads; ++i) {
@@ -1036,13 +1059,109 @@ static int run_server(int, char **)
           mux_workers_join(workers);
       return EXIT_FAILURE;
   }
+  if (owner_stats_start()) {
+      workers_stopping.store(true, std::memory_order_release);
+      go_quit = 1;
+      for (const auto& config : configs)
+          static_cast<threadinfo*>(config.arg)->stop();
+      mux_workers_join(workers);
+      return EXIT_FAILURE;
+  }
 
   evalsync_ready();
   evalsync_measure_start();
 
   // Keep group join on its native controller (required by batch executors).
   canceling(workers);
-  return 0;
+  return owner_stats_finish() ? EXIT_FAILURE : 0;
+}
+
+static int owner_stats_write()
+{
+    std::string temporary = std::string(owner_stats.path) + ".XXXXXX";
+    int fd = mkstemp(&temporary[0]);
+    FILE* f = fd < 0 ? NULL : fdopen(fd, "w");
+    bool failed = false;
+    if (!f) {
+        failed = true;
+        if (fd >= 0) {
+            close(fd);
+            unlink(temporary.c_str());
+        }
+    } else {
+        fchmod(fd, 0644);
+        fputs("{\"owners\": [", f);
+        for (int i = 0; i < tcpthreads; ++i)
+            fprintf(f, "%s{\"accepted\": %" PRIu64 "}", i ? ", " : "",
+                    owner_accepted[i].accepted.load(std::memory_order_relaxed));
+        fputs("]}\n", f);
+        failed = ferror(f);
+        if (fclose(f))
+            failed = true;
+        if (failed || rename(temporary.c_str(), owner_stats.path)) {
+            failed = true;
+            unlink(temporary.c_str());
+        }
+    }
+    if (failed && !owner_stats.warned) {
+        owner_stats.warned = true;
+        fprintf(stderr, "mtd owners: cannot write %s: %s\n", owner_stats.path, strerror(errno));
+    }
+    return failed ? -1 : 0;
+}
+
+static void* owner_stats_main(void*)
+{
+    pthread_mutex_lock(&owner_stats.mutex);
+    while (!owner_stats.stop) {
+        pthread_mutex_unlock(&owner_stats.mutex);
+        owner_stats_write();
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += OWNER_STATS_PERIOD_MS * 1000000L;
+        until.tv_sec += until.tv_nsec / 1000000000L;
+        until.tv_nsec %= 1000000000L;
+        pthread_mutex_lock(&owner_stats.mutex);
+        while (!owner_stats.stop && pthread_cond_timedwait(&owner_stats.cond, &owner_stats.mutex, &until) == 0)
+            /* spurious wakeup */;
+    }
+    pthread_mutex_unlock(&owner_stats.mutex);
+    return NULL;
+}
+
+// Starts the writer, if MASSTREE_MUX_STATS names a file, with every signal
+// blocked: SIGINT stays with the controller.
+static int owner_stats_start()
+{
+    const char* path = getenv("MASSTREE_MUX_STATS");
+    if (!path || !*path)
+        return 0;
+    owner_stats.path = path;
+    sigset_t all, previous;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, &previous);
+    int ret = pthread_create(&owner_stats.thread, NULL, owner_stats_main, NULL);
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    if (ret) {
+        fprintf(stderr, "mtd owners: cannot start the statistics thread: %s\n", strerror(ret));
+        return -1;
+    }
+    owner_stats.running = true;
+    return 0;
+}
+
+// After the workers joined: stops the writer and writes the final counts.
+static int owner_stats_finish()
+{
+    if (!owner_stats.running)
+        return 0;
+    pthread_mutex_lock(&owner_stats.mutex);
+    owner_stats.stop = true;
+    pthread_cond_signal(&owner_stats.cond);
+    pthread_mutex_unlock(&owner_stats.mutex);
+    pthread_join(owner_stats.thread, NULL);
+    owner_stats.running = false;
+    return owner_stats_write();
 }
 
 void
@@ -1502,6 +1621,8 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                         exit(-1);
                     }
                 }
+                std::atomic<uint64_t>& accepted = owner_accepted[ti->index()].accepted;
+                accepted.store(accepted.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 
                 mux_setsockopt(new_fd, IPPROTO_TCP, TCP_NODELAY, &enable, sizeof(enable));
                 mux_setsockopt(new_fd, SOL_SOCKET, SO_LINGER, (void *)&linger_opt, sizeof(linger));
