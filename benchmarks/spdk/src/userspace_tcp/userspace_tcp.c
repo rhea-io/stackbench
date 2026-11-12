@@ -1146,6 +1146,12 @@ static int utcp_sock_set_recvlowat(struct spdk_sock *_sock, int nbytes) {
 
     assert(sock != NULL);
 
+    /* 1 is every socket's low-water mark from its creation (Linux's sk_rcvlowat)
+     * and the only value nvmf/tcp sets: nothing to change. Some stacks (ntcp)
+     * take no SO_RCVLOWAT at all, and nvmf/tcp rejects a qpair whose set fails. */
+    if (nbytes == 1) {
+        return 0;
+    }
     val = nbytes;
     rc = mux_setsockopt(sock->fd, SOL_SOCKET, SO_RCVLOWAT, &val, sizeof val);
     if (rc != 0) {
