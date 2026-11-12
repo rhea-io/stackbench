@@ -4,7 +4,7 @@
 let
   lib = pkgs.lib;
   defaultBuildType = build_type;
-  backends = [ "linux" "ix" "mtcp" "tas" "caladan" "seastar" "vpp" "iip" "fstack" "demikernel" "gvisor" ];
+  backends = [ "linux" "ix" "mtcp" "tas" "caladan" "seastar" "vpp" "iip" "fstack" "demikernel" "gvisor" "ntcp" ];
   makeKnot =
     { backend ? "linux"
     , profiling ? false
