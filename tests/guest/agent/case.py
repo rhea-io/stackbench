@@ -442,7 +442,7 @@ class CaseRunner:
             paths=dict(variant=paths["variant"], roots=paths.get("roots", {}), passthru=paths.get("passthru", {})),
             ports=list(self.spec["plugin"]["ports"]), server_address=self.net["server"],
             client_address=self.net["client"], prefix=self.net["prefix"], server_interface=vfs["server"]["interface"],
-            client_interface=vfs["client"]["interface"], client_namespace=CLIENT_NAMESPACE,
+            client_interface=vfs["client"]["interface"], client_namespace=CLIENT_NAMESPACE, vfs=vfs,
             cpus=stacks.roles(self.stack, self.case["native_owners"]), native=native.to_json(), daemon=None,
             budget=self.budget, out=self.out / "case", top=self.out / "top", work=directory, load_hook=hooks)
 

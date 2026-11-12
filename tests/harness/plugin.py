@@ -252,6 +252,8 @@ class Context:
         ports     the plugin's listen ports
         server_address, client_address, prefix
         server_interface, client_interface, client_namespace
+        vfs       both VFs as the case identified them {server, client: {pci, driver, vendor,
+                  device, interface, mac}}
         cpus      the stack's CPU roles {target, helper, peer, observer, server}
         native    the stack's native configuration {env, args, namespace, ...}
         daemon    the stack's running daemon (proc, log) once started, else None;
