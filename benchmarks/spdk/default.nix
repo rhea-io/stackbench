@@ -21,6 +21,18 @@ let
       nativeExecution = nativeBatch || builtins.elem backend [ "vpp" "gvisor" ];
       greenExecution = socketMuxPkg.requiresWorkerExecution && !nativeExecution;
       dpdk = socketMuxPkg.custom_dpdk;
+      # ntcp's shim links its DPDK 26.03 whole (ntcp-mux.pc, every library in
+      # --whole-archive): SPDK builds against that DPDK and links none of its own.
+      dpdkFromStack = backend == "ntcp";
+      # Older stacks expose their actual DPDK as an input rather than passthru
+      # (as Knot, HAProxy, Manticore and Masstree select it).
+      nativeDpdkInputs = pkgs.lib.unique (pkgs.lib.filter
+        (dep: pkgs.lib.isDerivation dep && pkgs.lib.getName dep == pkgs.lib.getName socketMuxPkg.custom_dpdk)
+        ((socketMuxPkg.backendLibs.buildInputs or [ ]) ++ (socketMuxPkg.backendLibs.propagatedBuildInputs or [ ])));
+      custom_dpdk =
+        if socketMuxPkg.backendLibs ? dpdk then socketMuxPkg.backendLibs.dpdk
+        else if nativeDpdkInputs == [ ] then socketMuxPkg.custom_dpdk
+        else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
       record = libs.buildType.follows {
         inherit build_type profiling;
         source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (benchmarks/spdk)";
@@ -54,9 +66,14 @@ let
           ./patches/0009-worker-controller-bootstrap.patch
         ] ++ pkgs.lib.optionals nativeExecution [
           ./patches/0010-native-reactor-lifecycle.patch
+        ] ++ pkgs.lib.optionals dpdkFromStack [
+          ./patches/0011-support-exact-dpdk-26.03.0.patch
         ];
         NIX_ENFORCE_NO_NATIVE = 0;
-        buildInputs = with pkgs; [ cunit dpdk libbsd numactl ncurses ];
+        # ntcp's DPDK is static only: its libdpdk.pc requires (Requires.private) and
+        # links the libraries the shim's own build has (stacks/ntcp dpdkStaticDeps).
+        buildInputs = with pkgs; [ cunit dpdk libbsd numactl ncurses ]
+          ++ pkgs.lib.optionals dpdkFromStack socketMuxPkg.backendLibs.buildInputs;
         propagatedBuildInputs = with pkgs; [ libuuid openssl liburing libaio ];
         nativeBuildInputs = with pkgs; [ git yasm pkg-config python3 ];
         dontStrip = true;
@@ -79,8 +96,10 @@ let
       dontStrip = backend == "ix" || record.debug;
       stackbenchBackend = backend;
       socketMuxPkgs = socketMuxPkg;
+      # The stack's runtime libraries and DPDK, which the guest needs beside the target.
       passthru = {
-        inherit spdk;
+        inherit spdk backend custom_dpdk;
+        inherit (socketMuxPkg) backendLibs;
         stackbenchBuild = record;
         stackbenchVariantBuild = libs.buildType.variant {
           inherit build_type;
@@ -102,9 +121,33 @@ let
         "-DSPDK_WORKER_EXECUTION=${if greenExecution then "ON" else "OFF"}"
         "-DSPDK_NATIVE_EXECUTION=${if nativeExecution then "ON" else "OFF"}"
         "-DSPDK_NATIVE_BATCH=${if nativeBatch then "ON" else "OFF"}"
+        "-DSPDK_DPDK_FROM_STACK=${if dpdkFromStack then "ON" else "OFF"}"
       ];
       doCheck = backend == "linux";
       checkPhase = "ctest --output-on-failure";
+      # The target's whole-archived SPDK modules (the Malloc bdev, posix sock)
+      # and, where the stack's library links DPDK, its whole-archived mlx5 PMD.
+      doInstallCheck = true;
+      installCheckPhase = ''
+        runHook preInstallCheck
+        nm $out/bin/nvmf_tgt_userspace > target.symbols
+        # (rpc_bdev_malloc_create and posix_sock_create are file-local: t.)
+        grep -q ' t rpc_bdev_malloc_create$' target.symbols || { echo "nvmf_tgt_userspace has no Malloc bdev module" >&2; exit 1; }
+        grep -q ' t posix_sock_create$' target.symbols || { echo "nvmf_tgt_userspace has no posix sock module" >&2; exit 1; }
+      '' + pkgs.lib.optionalString dpdkFromStack ''
+        grep -q ' T mlx5_' target.symbols || { echo "nvmf_tgt_userspace has no mlx5 PMD" >&2; exit 1; }
+        # SPDK's virtio bdev, dropped beside DPDK's net_virtio (CMakeLists.txt).
+        if grep -q ' t bdev_virtio_initialize$' target.symbols; then
+          echo "nvmf_tgt_userspace links SPDK's virtio bdev beside DPDK's net_virtio" >&2
+          exit 1
+        fi
+        if readelf -d $out/bin/nvmf_tgt_userspace | grep -E 'NEEDED.*librte_'; then
+          echo "nvmf_tgt_userspace needs a DPDK shared object beside the stack's static DPDK" >&2
+          exit 1
+        fi
+      '' + ''
+        runHook postInstallCheck
+      '';
       postInstall = pkgs.lib.optionalString local_dev ''
         mkdir -p $out/share/spdk
         cp -r . $out/share/spdk/build
@@ -129,4 +172,5 @@ in
   fstack = makeSpdk { backend = "fstack"; };
   demikernel = makeSpdk { backend = "demikernel"; };
   lyco = makeSpdk { backend = "lyco"; };
+  ntcp = makeSpdk { backend = "ntcp"; };
 }

@@ -17,11 +17,14 @@ set(SPDK_MODULES
     PkgConfig::SPDK_ENV_DPDK_RPC
 )
 
-# Keep SPDK module constructors and the utcp registration constructor.
+# Keep SPDK module constructors and the utcp registration constructor. Each
+# flag is spelt as no other link item is: CMake keeps one of equal items of the
+# link graph, so ntcp-mux.pc's -Wl,--whole-archive (its DPDK drivers) and this
+# one would collapse into one and leave both unwrapped.
 target_link_libraries(spdk_combined INTERFACE
-    -Wl,--whole-archive -Wl,--no-as-needed
+    -Wl,--no-as-needed,--whole-archive
     ${SPDK_MODULES} sock_userspace_tcp
-    -Wl,--no-whole-archive
+    -Wl,--no-whole-archive,--no-as-needed
     evalsync::evalsync socket_mux m uuid ssl crypto aio
 )
 target_compile_definitions(spdk_combined INTERFACE SOCKET_MUX)

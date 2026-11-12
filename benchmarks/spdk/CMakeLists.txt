@@ -34,6 +34,32 @@ pkg_check_modules(SPDK_EVENT_NBD REQUIRED IMPORTED_TARGET spdk_event_nbd)
 pkg_check_modules(SPDK_ENV_DPDK REQUIRED IMPORTED_TARGET spdk_env_dpdk)
 pkg_check_modules(SPDK_ENV_DPDK_RPC REQUIRED IMPORTED_TARGET spdk_env_dpdk_rpc)
 
+# The stack's library links DPDK itself (ntcp's shim: ntcp-mux.pc names every
+# DPDK library in --whole-archive). SPDK's pkg-config files name DPDK's libraries
+# too (spdk_dpdklibs), which would link a second copy beside the stack's: drop
+# them, and refuse a target that still names one. SPDK's virtio library and
+# its virtio bdev module (spdk_bdev_modules, whole-archived with the rest) go
+# too: whole-archived beside the stack's DPDK they collide with net_virtio's
+# virtio_dev_stop, virtio_recv_pkts and virtio_user_dev_init, and no other SPDK
+# library refers to either, so nothing binds to DPDK's functions of those names;
+# the target serves a Malloc namespace, no virtio one.
+option(SPDK_DPDK_FROM_STACK "Link no DPDK library of SPDK's own; the stack's library links DPDK" OFF)
+if(SPDK_DPDK_FROM_STACK)
+    foreach(module SPDK_BDEV_MALLOC SPDK_BDEV_NULL SPDK_SOCK_POSIX SPDK_ACCEL_IOAT SPDK_IOAT SPDK_EVENT
+            SPDK_EVENT_NVMF SPDK_EVENT_NBD SPDK_ENV_DPDK SPDK_ENV_DPDK_RPC)
+        get_target_property(libraries PkgConfig::${module} INTERFACE_LINK_LIBRARIES)
+        list(FILTER libraries EXCLUDE REGEX "/librte_[^/]*\\.(so|a)$")
+        list(FILTER libraries EXCLUDE REGEX "/libspdk_(bdev_)?virtio\\.a$")
+        set_target_properties(PkgConfig::${module} PROPERTIES INTERFACE_LINK_LIBRARIES "${libraries}")
+        foreach(property INTERFACE_LINK_LIBRARIES INTERFACE_LINK_OPTIONS)
+            get_target_property(left PkgConfig::${module} ${property})
+            if(left AND "${left}" MATCHES "rte_")
+                message(FATAL_ERROR "PkgConfig::${module} still links DPDK (${property}): ${left}")
+            endif()
+        endforeach()
+    endforeach()
+endif()
+
 if (PROFILING)
     SET(PROFILING_FLAGS -g -ggdb -gdwarf -fno-omit-frame-pointer -fno-optimize-sibling-calls "$<$<C_COMPILER_ID:GNU>:-fno-shrink-wrap>")
 endif()
