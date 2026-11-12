@@ -1,6 +1,7 @@
 """ntcp-lab's dpdk_echo matrix: every run's name, what it requests and its argv.
 
-In order: --members 1, 2 and 4 under --steering none, rss, rules and auto; --members 4
+In order: --members 1, 2 and 4 under --steering none, rss, rules and auto, but one member under
+rss (dpdk_echo refuses rss on its one queue: there is nothing to spread); --members 4
 --steering rules --isolate with a --neighbor entry for the peer; the per-address
 mode (no --members) with one --ip per member, the server address first; then the
 TSO runs, the same argv plus --request-size 65536 (dpdk_echo's requests are 16
@@ -69,7 +70,8 @@ def address_connections(connections, count):
 def specs():
     """(name, members, steering, isolate, request_size) of every run, in order; members None: the
     per-address mode."""
-    runs = [(f"members{n}-{s}", n, s, False, REQUEST_SIZE) for n in MEMBERS for s in STEERINGS]
+    runs = [(f"members{n}-{s}", n, s, False, REQUEST_SIZE) for n in MEMBERS for s in STEERINGS
+            if (n, s) != (1, "rss")]
     runs.append((f"members{ISOLATE_MEMBERS}-rules-isolate", ISOLATE_MEMBERS, "rules", True, REQUEST_SIZE))
     runs.append((f"per-address{ADDRESSES}", None, None, False, REQUEST_SIZE))
     runs += [(f"members{n}-{s}{TSO_SUFFIX}", n, s, False, TSO_REQUEST_SIZE) for n, s in TSO_RUNS]

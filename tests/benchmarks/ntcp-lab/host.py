@@ -29,7 +29,7 @@ OPTIONS = ("--dev", "--eal", "--ip", "--prefix", "--neighbor", "--server", "--co
 
 DURATION = 10               # dpdk_echo --duration of every run
 CONNECTIONS = 16            # the connections every run opens in total (ntcp_lab_runs.matrix)
-RUNS = 20                   # ntcp_lab_runs.specs(): 14 of 16-octet requests, 6 of 64 KiB
+RUNS = 19                   # ntcp_lab_runs.specs(): 13 of 16-octet requests, 6 of 64 KiB
 RUN_SECONDS = 90            # one run: EAL's start-up, the duration, drain and linger
 KILL_SECONDS = 10           # a run killed after RUN_SECONDS
 COMMAND_SECONDS = 15        # one ip, nstat or ethtool command; the echo peer's exit

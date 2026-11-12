@@ -37,12 +37,12 @@ HOST = plugins.load("ntcp-lab")
 CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2])}
 PROGRAM = "/nix/store/v/bin/dpdk_echo"
 DEVICE = "0000:00:03.0,dv_flow_en=1"
-NAMES = ["members1-none", "members1-rss", "members1-rules", "members1-auto",
+NAMES = ["members1-none", "members1-rules", "members1-auto",
          "members2-none", "members2-rss", "members2-rules", "members2-auto", "members4-none", "members4-rss",
          "members4-rules", "members4-auto", "members4-rules-isolate", "per-address4",
          "members1-auto-64k", "members4-none-64k", "members4-rss-64k", "members4-rules-64k", "members4-auto-64k",
          "members4-rules-isolate-64k"]
-TSO_NAMES = NAMES[14:]
+TSO_NAMES = NAMES[13:]
 
 # A fake dpdk_echo: checks the arguments every run shares, logs its argv to FAKE_LOG and
 # prints what a working run prints at ntcp 493a077 (METRIC lines on stdout in its order; EAL,
@@ -174,7 +174,8 @@ class RunsTest(unittest.TestCase):
         found = matrix()
         self.assertEqual([r["name"] for r in found], NAMES)
         self.assertEqual([(r["members"], r["steering"], r["isolate"], r["request_size"]) for r in found],
-                         [(n, s, False, 16) for n in (1, 2, 4) for s in ("none", "rss", "rules", "auto")]
+                         [(n, s, False, 16) for n in (1, 2, 4) for s in ("none", "rss", "rules", "auto")
+                          if (n, s) != (1, "rss")]
                          + [(4, "rules", True, 16), (None, None, False, 16), (1, "auto", False, 65536)]
                          + [(4, s, False, 65536) for s in ("none", "rss", "rules", "auto")]
                          + [(4, "rules", True, 65536)])
