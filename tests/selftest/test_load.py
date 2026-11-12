@@ -24,6 +24,10 @@ LATE = dict(check="late_sends", group="g", observed=0.5, limit=0.01, ok=False,
             reason="5 of 10 sends lagged their intended time by more than 100 us")
 UNSENT = dict(check="unsent", group="g", observed=0.5, limit=0.001, ok=False, reason="half never went out")
 SEND_LAG = dict(sample_count=10, mean_us=60.0, p99_us=150.0, max_us=300.0, late_threshold_us=100.0)
+WORKER_THREADS = [dict(thread_id=11, memory_policy="bind", memory_nodes=[1]),
+                  dict(thread_id=17, memory_policy="none", memory_nodes=[])]
+# Xylem's validity check of an open loop's group that recorded no request.
+NOTHING = dict(group="g", observed=None, limit=0.01, ok=False, reason="the group recorded no requests")
 
 
 def result(throughput=100.0, verdict="pass", validity=(), thresholds=(), dispatch="connection", mean_us=1.5,
@@ -34,7 +38,7 @@ def result(throughput=100.0, verdict="pass", validity=(), thresholds=(), dispatc
             "verdict": verdict, "validity": list(validity), "thresholds": list(thresholds),
             "global": dict(throughput_rps=throughput, latency=dict(p50_us=1, p99_us=2, p999_us=3, mean_us=mean_us),
                            send_lag=SEND_LAG, requests=counts),
-            "traffic_groups": [dict(name="bench", dispatch=dispatch)]}
+            "traffic_groups": [dict(name="bench", dispatch=dispatch)], "worker_threads": WORKER_THREADS}
 
 
 def late(validity=(dict(UNSENT, ok=True, observed=0.0), LATE), **requests):
@@ -190,6 +194,7 @@ class JudgeTest(unittest.TestCase):
         # Xylem leaves out a traffic group without requests
         run = load.summary(dict(result(sent=0, completed=0, throughput=0), traffic_groups=[]), "group")
         self.assertIsNone(run["dispatch"])
+        self.assertEqual(load.summary(result(), "connection")["worker_threads"], WORKER_THREADS)
 
     def test_arrival(self):
         run = load.summary(late(), "group")
@@ -225,7 +230,23 @@ class JudgeTest(unittest.TestCase):
                    ("no traffic group, completions", lambda r: r.update(traffic_groups=[])),
                    ("two traffic groups", lambda r: r["traffic_groups"].append(r["traffic_groups"][0])),
                    ("missing dispatch", lambda r: r["traffic_groups"][0].pop("dispatch")),
-                   ("another dispatch", lambda r: r["traffic_groups"][0].update(dispatch="group")))
+                   ("another dispatch", lambda r: r["traffic_groups"][0].update(dispatch="group")),
+                   ("missing worker threads", lambda r: r.pop("worker_threads")),
+                   ("no worker thread", lambda r: r.update(worker_threads=[])),
+                   ("worker threads not a list", lambda r: r.update(worker_threads={})),
+                   ("worker thread not a dict", lambda r: r.update(worker_threads=[11])),
+                   ("boolean thread id", lambda r: r.update(worker_threads=[dict(WORKER_THREADS[0], thread_id=True)])),
+                   ("negative thread id", lambda r: r.update(worker_threads=[dict(WORKER_THREADS[0], thread_id=-1)])),
+                   ("missing memory policy", lambda r: r.update(worker_threads=[
+                       dict(thread_id=11, memory_nodes=[1])])),
+                   ("empty memory policy", lambda r: r.update(worker_threads=[
+                       dict(WORKER_THREADS[0], memory_policy="")])),
+                   ("memory nodes not a list", lambda r: r.update(worker_threads=[
+                       dict(WORKER_THREADS[0], memory_nodes=1)])),
+                   ("string memory node", lambda r: r.update(worker_threads=[
+                       dict(WORKER_THREADS[0], memory_nodes=["1"])])),
+                   ("unknown worker thread field", lambda r: r.update(worker_threads=[
+                       dict(WORKER_THREADS[0], cpu=11)])))
         for description, change in changes:
             with self.subTest(change=description):
                 value = result()
@@ -322,6 +343,8 @@ class SweepTest(unittest.TestCase):
         for point in points:
             self.assertEqual((point["valid"], point["exit_status"], point["verdict"], point["validity"],
                               point["thresholds"], point["requests"]["sent"]), (True, 0, "pass", [], [], 10))
+            # verbatim, Xylem's own
+            self.assertEqual(point["worker_threads"], WORKER_THREADS)
             self.assertNotIn("stack", point)
             # the closed loop's points are as before
             open_loop = {"sizing", "arrival", "deviation", "deviation_checks"}
@@ -525,6 +548,36 @@ class SweepTest(unittest.TestCase):
                 self.assertIn(diagnostic, problems[0])
                 self.assertEqual(self.results["points"], [])
                 self.assertEqual(len(self.windows), windows)
+
+    def test_a_failed_connection_setup_is_a_problem_without_a_point(self):
+        # Xylem fails a run whose connection closed or outlasted its setup timeout during setup: exit 1,
+        # its error on stderr, no JSON
+        for name in ("a-closed-loop-8-warmup", "a-closed-loop-8-window", "a-poisson-32-warmup", "a-poisson-32-window"):
+            with self.subTest(name=name):
+                self.outcomes = {name: (1, None)}
+                problems = self.sweep()
+                window, phase = name.rsplit("-", 1)
+                self.assertEqual(problems, [f"{window} {phase}: xylem exited with status 1: log of {name}"])
+                self.assertNotIn(window, [p["window"] for p in self.results["points"]])
+                self.assertEqual(self.runs[-1][0], name)
+
+    def test_an_open_loop_group_that_recorded_nothing_fails_its_point(self):
+        # Xylem leaves the group out and fails both arrival checks: an invalid run, exit 3; the
+        # point's failure is that nothing completed, the failed checks its deviation
+        validity = [dict(NOTHING, check="unsent"), dict(NOTHING, check="late_sends")]
+        value = dict(result(throughput=0, sent=0, completed=0, verdict="invalid_run", validity=validity),
+                     traffic_groups=[])
+        self.outcomes["a-poisson-32-window"] = (3, value)
+        self.assertEqual(self.sweep(), ["a-poisson-32 window: errors 0, timed_out 0, failed 0, completed 0; "
+                                        "zero throughput"])
+        point = self.results["points"][-1]
+        self.assertEqual((point["window"], point["valid"], point["exit_status"], point["verdict"],
+                          point["deviation_checks"], point["worker_threads"]),
+                         ("a-poisson-32", False, 3, "invalid_run", validity, WORKER_THREADS))
+        self.assertEqual((point["arrival"]["dispatch"], point["arrival"]["late_fraction"],
+                          point["arrival"]["unsent_fraction"]), (None, None, None))
+        self.assertEqual([(d["window"], d["checks"]) for d in self.results["deviations"]],
+                         [("a-poisson-32", validity)])
 
     def test_too_few_peer_cpus(self):
         self.ctx.cpus["peer"] = [11]

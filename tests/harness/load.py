@@ -39,7 +39,10 @@ with the verdict. A point is valid only if its run was clean: exit status that
 of its verdict, every check ok, no request errors, timeouts or failures,
 completed requests and throughput. Every point record carries its
 `connections` and `pending` (requests in flight per connection), `valid`,
-`exit_status`, `verdict`, `validity`, `thresholds` and `requests`. A problem
+`exit_status`, `verdict`, `validity`, `thresholds`, `requests` and
+`worker_threads`: Xylem's memory policy of each load thread, verbatim (Xylem
+binds a pinned thread's memory to its CPU's NUMA node by default on a host of
+more than one node; the profile leaves that default). A problem
 stops the sweep; problems accumulate, later ones (returned or raised) beside
 earlier ones, and fail the case.
 
@@ -413,11 +416,26 @@ def checks(result, key, required):
     return found
 
 
+def worker_threads(result):
+    """Xylem's `worker_threads`, checked: per load thread its thread_id, memory_policy and
+    memory_nodes."""
+    found = result["worker_threads"]
+    if type(found) is not list or not found or any(
+            type(thread) is not dict or set(thread) != {"thread_id", "memory_policy", "memory_nodes"} or
+            type(thread["thread_id"]) is not int or thread["thread_id"] < 0 or
+            type(thread["memory_policy"]) is not str or not thread["memory_policy"] or
+            type(thread["memory_nodes"]) is not list or
+            any(type(node) is not int or node < 0 for node in thread["memory_nodes"]) for thread in found):
+        raise ValueError(f"invalid worker_threads {found!r}")
+    return found
+
+
 def summary(result, dispatch):
     """What the harness reads of a run's results: throughput, latency, requests, send lag, the
-    traffic group's dispatch (which must be `dispatch`) and the verdict with its validity checks
-    and thresholds. Raises ValueError (or KeyError, TypeError) on any missing or invalid field,
-    on another dispatch and on a verdict its checks contradict."""
+    traffic group's dispatch (which must be `dispatch`), the verdict with its validity checks
+    and thresholds, and the worker threads' memory policies. Raises ValueError (or KeyError,
+    TypeError) on any missing or invalid field, on another dispatch and on a verdict its checks
+    contradict."""
     data = result["global"]
     requests, latency, send_lag = data["requests"], data["latency"], data["send_lag"]
     if type(requests) is not dict or type(send_lag) is not dict:
@@ -447,7 +465,7 @@ def summary(result, dispatch):
         raise ValueError(f"verdict {verdict!r} contradicts its checks ({expected!r})")
     return dict(throughput_rps=metrics[0], p50_us=metrics[1], p99_us=metrics[2], p999_us=metrics[3],
                 mean_us=metrics[4], requests=requests, send_lag=send_lag, dispatch=found, verdict=verdict,
-                validity=validity, thresholds=thresholds)
+                validity=validity, thresholds=thresholds, worker_threads=worker_threads(result))
 
 
 def deviation_checks(run, open_loop):
@@ -636,7 +654,8 @@ class Sweep:
                      p999_us=run["p999_us"], completed=requests["completed"], errors=requests["errors"],
                      timed_out=requests["timed_out"], failed=requests["failed"], window=window,
                      valid=not found and not stack_problems, exit_status=code, verdict=run["verdict"],
-                     validity=run["validity"], thresholds=run["thresholds"], requests=requests)
+                     validity=run["validity"], thresholds=run["thresholds"], requests=requests,
+                     worker_threads=run["worker_threads"])
         if open_loop:
             checks = deviation_checks(run, open_loop)
             point.update(rate_source=source, sizing=sizing, arrival=arrival(run, rate), deviation=bool(checks),

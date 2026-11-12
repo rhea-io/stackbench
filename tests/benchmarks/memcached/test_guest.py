@@ -198,7 +198,8 @@ def xylem_result(profile, throughput=100.0):
                            requests=dict(sent=10, completed=10, errors=0, timed_out=0, failed=0, late_sends=0,
                                          unsent=0, unsent_capped=False)),
             "traffic_groups": [dict(name=group["name"],
-                                    dispatch=group["traffic_policy"].get("dispatch", "connection"))]}
+                                    dispatch=group["traffic_policy"].get("dispatch", "connection"))],
+            "worker_threads": [{"thread_id": t, "memory_policy": "none", "memory_nodes": []} for t in group["threads"]]}
 
 
 class FakeMemcached:
@@ -511,7 +512,9 @@ class WholeCaseTest(unittest.TestCase):
                                               "failed": 0, "late_sends": 0, "unsent": 0,
                                               "unsent_capped": False}}}},
                       "traffic_groups": [{{"name": group["name"],
-                                          "dispatch": group["traffic_policy"].get("dispatch", "connection")}}]}}
+                                          "dispatch": group["traffic_policy"].get("dispatch", "connection")}}],
+                      "worker_threads": [{{"thread_id": t, "memory_policy": "none", "memory_nodes": []}}
+                                         for t in group["threads"]]}}
             open(profile["output"]["file"], "w").write(json.dumps(result))
         '''))
         (self.load / "bin/xylem").chmod(0o755)

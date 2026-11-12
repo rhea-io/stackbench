@@ -289,7 +289,9 @@ requests = dict(sent=10, completed=10, errors=0, timed_out=0, failed=0, late_sen
 result = dict(experiment=dict(actual_load_loop_start_unix_us=1700000000000000,
                               actual_load_loop_end_unix_us=1700000030000000),
               verdict="pass", validity=[], thresholds=[],
-              traffic_groups=[dict(name=group["name"], dispatch=group["traffic_policy"].get("dispatch", "connection"))])
+              traffic_groups=[dict(name=group["name"], dispatch=group["traffic_policy"].get("dispatch", "connection"))],
+              worker_threads=[{{"thread_id": t, "memory_policy": "none", "memory_nodes": []}}
+                              for t in group["threads"]])
 result["global"] = dict(throughput_rps=1000.0, latency=dict(p50_us=1, p99_us=2, p999_us=3, mean_us=2),
                         send_lag=dict(sample_count=10, mean_us=1.0, p99_us=2.0, max_us=3.0, late_threshold_us=100.0),
                         requests=requests)

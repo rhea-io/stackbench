@@ -70,6 +70,12 @@ def groups(profile):
     group = profile["traffic_groups"][0]
     return [dict(name=group["name"], dispatch=group["traffic_policy"].get("dispatch", "connection"))]
 
+
+def worker_threads(profile):
+    """Xylem's worker_threads of `profile`'s load threads, unbound as on a single NUMA node."""
+    group = profile["traffic_groups"][0]
+    return [{"thread_id": t, "memory_policy": "none", "memory_nodes": []} for t in group["threads"]]
+
 # A fake searchd: the HTTP listener of its configuration answering the tiny workload
 # (FAKE_WRONG: a wrong term00 on every other connection; FAKE_KEEP_OPEN: never closes
 # after Connection: close), the statistics file of MANTICORE_MUX_STATS, a refusal of
@@ -254,7 +260,7 @@ class MeasureTest(unittest.TestCase):
                                                timed_out=1 if self.failure == "timed_out" else 0,
                                                failed=1 if self.failure == "failed" else 0, late_sends=0, unsent=0,
                                                unsent_capped=False)),
-                  "traffic_groups": groups(profile)}
+                  "traffic_groups": groups(profile), "worker_threads": worker_threads(profile)}
         Path(profile["output"]["file"]).write_text(json.dumps(result))
         if self.accepted is not None and name.endswith("-window"):
             # the owners' statistics of the run's connections, rewritten after the run ends
@@ -440,7 +446,7 @@ class MeasureContractTest(unittest.TestCase):
                   "global": {"throughput_rps": throughput,
                              "latency": {"p50_us": 7, "p99_us": 19, "p999_us": 31, "mean_us": 9},
                              "send_lag": SEND_LAG, "requests": dict(REQUESTS)},
-                  "traffic_groups": groups(profile)}
+                  "traffic_groups": groups(profile), "worker_threads": worker_threads(profile)}
         if self.bad_output and (sql, group["traffic_policy"]["type"], concurrency, phase) == self.bad_output[0]:
             kind = self.bad_output[1]
             if callable(kind):
@@ -616,7 +622,8 @@ class MeasureContractTest(unittest.TestCase):
                                 offered_rate=offered_rate, repeat=1,
                                 throughput_rps=0, p50_us=7, p99_us=19, p999_us=31, completed=47, errors=0,
                                 timed_out=0, failed=0, window=windows[-1][1], valid=False, exit_status=0,
-                                verdict="pass", validity=[], thresholds=[], requests=REQUESTS)
+                                verdict="pass", validity=[], thresholds=[], requests=REQUESTS,
+                                worker_threads=worker_threads([e for e in self.events if e[0] == "run"][-1][4]))
                 if mode == "poisson":
                     expected.update(
                         rate_source="case-peak",
@@ -1054,7 +1061,9 @@ class WholeCaseTest(unittest.TestCase):
                                                   "failed": int(os.environ.get("FAKE_XYLEM_FAILED", "0")),
                                                   "late_sends": 0, "unsent": 0, "unsent_capped": False}},
                           "traffic_groups": [{"name": group["name"],
-                                              "dispatch": group["traffic_policy"].get("dispatch", "connection")}]}
+                                              "dispatch": group["traffic_policy"].get("dispatch", "connection")}],
+                          "worker_threads": [{"thread_id": t, "memory_policy": "none", "memory_nodes": []}
+                                             for t in group["threads"]]}
                 if profile["experiment"]["duration"] != "10s":
                     if os.environ.get("FAKE_XYLEM_FAILED_WINDOW"):
                         result["global"]["requests"]["failed"] = 1
@@ -1174,7 +1183,9 @@ class WholeCaseTest(unittest.TestCase):
                                                              exit_status=0, verdict="pass", validity=[],
                                                              thresholds=[], requests=dict(sent=10, completed=10, errors=0,
                                                                                           timed_out=0, failed=0, late_sends=0,
-                                                                                          unsent=0, unsent_capped=False))])
+                                                                                          unsent=0, unsent_capped=False),
+                                                             worker_threads=[dict(thread_id=9, memory_policy="none",
+                                                                                  memory_nodes=[])])])
 
     def test_whole_measure_invalid_data_retains_only_window(self):
         for bad in ("invalid-latency", "missing-count"):
