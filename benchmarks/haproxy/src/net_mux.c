@@ -106,6 +106,15 @@ int ff_getmaxfd(void);
  */
 #define NET_MUX_FD_LIMIT      65536
 #define NET_MUX_ACCEPT_BLOCKS 0
+#elif defined(USE_NTCP)
+/* Slots of the calling owner thread, lowest free first from 0, of which the
+ * shim holds at most 1 << 20 at once (stacks/ntcp/src/owner.rs
+ * MAX_DESCRIPTORS). Every owner numbers its own from 0. The adapter accepts
+ * without flags (socket-mux ntcp.c mux_accept): an accepted socket starts
+ * blocking.
+ */
+#define NET_MUX_FD_LIMIT      (1 << 20)
+#define NET_MUX_ACCEPT_BLOCKS 1
 #else
 #error "this socket-mux backend is not supported by the HAProxy port"
 #endif

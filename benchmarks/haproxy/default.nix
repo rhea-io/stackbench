@@ -23,10 +23,10 @@ let
 
   # Socket-mux backends by HAProxy port status. Only network engines with a
   # socket-mux adapter that can carry a TCP proxy are ever offered.
-  implementedBackends = [ "linux" "gvisor" "tas" "vpp" "fstack" "seastar" "mtcp" "ix" "demikernel" "caladan" ];
+  implementedBackends = [ "linux" "gvisor" "tas" "vpp" "fstack" "seastar" "mtcp" "ix" "demikernel" "caladan" "ntcp" ];
   unsupportedBackends = [ "iip" ];
-  # as Knot builds them
-  gccBackends = [ "fstack" "ix" "demikernel" "caladan" ];
+  # as Knot builds them; ntcp builds with GCC only (stacks/ntcp)
+  gccBackends = [ "fstack" "ix" "demikernel" "caladan" "ntcp" ];
   backendStatus = backend:
     if builtins.elem backend implementedBackends then "implemented" else "unsupported";
 
@@ -434,7 +434,7 @@ let
       } ''
       echo "AC-8 backend evaluation (makeHaproxy):"
       printf '%s\n' ${lib.escapeShellArg backendChecks}
-      echo "mtcp, ix, demikernel and caladan cannot run in the Nix sandbox: their evidence here is their build"
+      echo "mtcp, ix, demikernel, caladan and ntcp cannot run in the Nix sandbox: their evidence here is their build"
       echo "and the TEST BUILD probes of their owner rules below, not real traffic."
       timeout 600 python3 -B ${./tests/contracts.py} ownership ${ownerDouble}/bin/haproxy
       timeout 300 python3 -B ${./tests/contracts.py} smoke ${linux}/bin/haproxy
