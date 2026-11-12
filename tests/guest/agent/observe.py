@@ -32,7 +32,9 @@ SYN dropped beyond its share's redirected flows, a listen drop (a SYN or a hands
 ACK a listener dropped for room), or a refusal in the window, a count that went back, or a
 snapshot not answered, is a problem of the point. listen_overflows (each also a listen drop)
 and the loss and retransmission counters (stacks.native.LOSS_COUNTERS) only grow and are
-only recorded.
+only recorded. So are the shim's counts, and from them the owners' cost: their run time split
+into spin (inside epoll_waits with nothing ready) and work, the work per completed request and
+the drives per wake (cost()).
 Beside it, per owner, its connections as computed and its own-flow frames (received -
 handed_off + handoffs_received): an owner with connections but no frames of its own, or
 none but more than ARP_ALLOWANCE frames, is flagged.
@@ -433,11 +435,34 @@ def deltas(before, after, name, owner, problems):
     return grown
 
 
+def cost(shims, completed=None):
+    """What the owners whose shim counts grew by `shims` (a list; None for an owner without both
+    snapshots) spent: their run time (run_ns), the part of it spinning with nothing ready
+    (spin_ns), the rest (work_ns), the spin share of the run time, the wakes (epoll_waits that
+    returned events), the drives (flush and full) and the drives per wake; given `completed`
+    requests, the work per request. None where a count is unknown or a ratio has nothing to divide
+    by. spin_ns is time inside epoll_waits: on DPDK, which is busy-polled, it all runs, so work_ns is
+    the owners' work; on a backend with a descriptor (the loopback link) it includes their sleeps,
+    and work_ns is none of that."""
+    known = None not in shims
+    total = (lambda name: sum(shim[name] for shim in shims)) if known else (lambda name: None)
+    run, spin, wakes = total("run_ns"), total("spin_ns"), total("epoll_waits")
+    drives = total("drives_flush") + total("drives_service") if known else None
+    work = run - spin if known else None
+    ratio = lambda part, whole: part / whole if part is not None and whole else None
+    record = dict(run_ns=run, spin_ns=spin, work_ns=work, spin_share=ratio(spin, run), wakes=wakes, drives=drives,
+                  drives_per_wake=ratio(drives, wakes))
+    if completed is not None:
+        record.update(completed=completed, work_ns_per_request=ratio(work, completed))
+    return record
+
+
 class NtcpCounters(load.StackHook):
     """ntcp's owner counters over each measured window, and their plausibility against
     `observer`'s connections (which ends first). The shim counts' growth (stack_native.shim_counts(),
     with the epoll_waits that returned at least 4 events) is recorded only: one that went back is a
-    note of the window's "shim_notes", not a problem."""
+    note of the window's "shim_notes", not a problem. From it each owner's cost() and, once the point
+    stands, the point's (all owners', with its completed requests) as the record's "cost"."""
     # The fewest events of an epoll_wait counted in a window's events_4_plus.
     LEAST_EVENTS = 4
     key = "stack"
@@ -493,12 +518,21 @@ class NtcpCounters(load.StackHook):
             shim["events_per_wait"] = deltas(*[s["events_per_wait"] for s in shims], "shim events_per_wait",
                                              owner, notes)
             shim["events_4_plus"] = stack_native.events_at_least(shim["events_per_wait"], self.LEAST_EVENTS)
-            owners[str(owner)] = dict(counters=counters, gauges=gauges, refusals=refusals, shim=shim)
+            owners[str(owner)] = dict(counters=counters, gauges=gauges, refusals=refusals, shim=shim,
+                                      cost=cost([shim]))
         snapshots = {phase: {k: v for k, v in taken.items() if k != "answers"}
                      for phase, taken in (("begin", state), ("end", last))}
         return dict(snapshots=snapshots, owners=owners, shim_notes=notes,
                     plausibility=plausibility(owners, *self.observer.placements.get(window, (None, "not observed")))), \
             problems
+
+    def complete(self, fields, point):
+        """The point's cost(): every owner's shim counts with its completed requests (None without
+        the window's snapshots)."""
+        owners = fields.get("owners")
+        shims = [None if row is None else row["shim"] for row in owners.values()] if owners else None
+        fields["cost"] = None if shims is None else cost(shims, point["completed"])
+        return fields, {}, []
 
 
 def plausibility(owners, connections, unknown):

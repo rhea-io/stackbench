@@ -76,10 +76,17 @@ NTCP_STATUS_SCHEMA = "ntcp-mux-status-v3"
 # them returned the counts each bucket holds (first, last; None: no bound), the epoll_waits that returned
 # none, the writes ntcp accepted but the shim did not drive at once (each one after the first since the last
 # flush), the drives that took such deferred writes out and the closes that aborted their connection
-# (SO_LINGER on with a zero time: a reset, no TIME-WAIT).
+# (SO_LINGER on with a zero time: a reset, no TIME-WAIT); the nanoseconds inside epoll_waits and the part of
+# them in which nothing was ready (from an epoll_wait's first full drive to the one that found its events, or
+# to its timeout: on a busy-polled backend, DPDK, run time; on one with a descriptor, the loopback link, its
+# sleeps too); the drives with the flush budget (transmit only) and the full ones, and the full ones that
+# received no packet; and the owner thread's CPU time when the counts were taken (CLOCK_THREAD_CPUTIME_ID,
+# schedstat's run time), so that on DPDK its growth less spin_ns's is the owner's work. An epoll_wait that
+# returned events is a wake.
 NTCP_EVENT_BUCKETS = {"1": (1, 1), "2": (2, 2), "3": (3, 3), "4": (4, 4), "5-8": (5, 8), "9-16": (9, 16),
                       "17+": (17, None)}
-NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "deferred_writes", "deferred_flushes", "aborts")
+NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "deferred_writes", "deferred_flushes", "aborts",
+                    "wait_ns", "spin_ns", "drives_flush", "drives_service", "polls_empty", "run_ns")
 # When the shim drives accepted writes onto the wire (its configuration's and status's "flush",
 # stacks/ntcp/src/config.rs Flush): the default, and the ntcp-immediate-flush diagnostic's, which the
 # configuration names (the default configuration names none). An immediate-flush owner defers no write.
@@ -454,7 +461,8 @@ def flow_owner(status):
 def shim_counts(shim, whose):
     """<shim>, the shim counts of an owner (<whose>, for errors) in a status, checked: dict(<each of
     NTCP_SHIM_COUNTS>, events_per_wait={<each bucket of NTCP_EVENT_BUCKETS>: count}), every count a
-    non-negative integer, epoll_waits the sum of the buckets. They are recorded, never judged."""
+    non-negative integer, epoll_waits the sum of the buckets, spin_ns at most wait_ns and polls_empty at
+    most drives_service. They are recorded, never judged."""
     require(isinstance(shim, dict) and set(shim) == {*NTCP_SHIM_COUNTS, "events_per_wait"},
             f"{whose}: shim counts {shim!r} are not {[*NTCP_SHIM_COUNTS, 'events_per_wait']}")
     events = shim["events_per_wait"]
@@ -465,6 +473,8 @@ def shim_counts(shim, whose):
             f"{whose}: shim counts {shim!r} are not all non-negative integers")
     require(shim["epoll_waits"] == sum(events.values()),
             f"{whose}: epoll_waits {shim['epoll_waits']} is not the sum of events_per_wait {events}")
+    for part, whole in (("spin_ns", "wait_ns"), ("polls_empty", "drives_service")):
+        require(shim[part] <= shim[whole], f"{whose}: {part} {shim[part]} exceeds {whole} {shim[whole]}")
     return dict({name: shim[name] for name in NTCP_SHIM_COUNTS},
                 events_per_wait={bucket: events[bucket] for bucket in NTCP_EVENT_BUCKETS})
 

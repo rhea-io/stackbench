@@ -182,6 +182,7 @@ members = [dict(owner=i, address=config["address"], state="waiting", max_buffer_
                 listening=[], backlogs={}, counters=None, refusals=None, shim=None, snapshot=None)
            for i in range(owners)]
 shim = dict(epoll_waits=3, empty_epoll_waits=1, deferred_writes=deferred, deferred_flushes=min(deferred, 1), aborts=0,
+            wait_ns=900, spin_ns=600, drives_flush=4, drives_service=5, polls_empty=2, run_ns=1000,
             events_per_wait={"1": 2, "2": 0, "3": 0, "4": 1, "5-8": 0, "9-16": 0, "17+": 0})
 build = dict(profile="release", opt_level="3", debug=False, debug_level="0", debug_assertions=False)
 def write():

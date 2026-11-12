@@ -607,6 +607,44 @@ class HooksTest(unittest.TestCase):
         with self.assertRaisesRegex(stacks.StackError, "ntcp owner 3.s beginning snapshot: epoll_waits 1 is not the sum"):
             self.window(self.hooks(owners), "w3")
 
+    def test_the_owners_cost_splits_their_run_time_into_spin_and_work(self):
+        # owner 0 woke 4 times with 10 drives, spinning 3 of its 10 ms; owner 1 spun 9 of its 10 ms
+        # and woke twice with 6 drives; owners 2 and 3 never ran
+        growth = {0: {"1": 4, "wait_ns": 4_000_000, "spin_ns": 3_000_000, "run_ns": 10_000_000, "drives_flush": 4,
+                      "drives_service": 6, "polls_empty": 2},
+                  1: {"1": 1, "2": 1, "empty_epoll_waits": 7, "wait_ns": 9_500_000, "spin_ns": 9_000_000,
+                      "run_ns": 10_000_000, "drives_flush": 1, "drives_service": 5, "polls_empty": 5}}
+        owners = Owners(self.status, growth=growth)
+        hooks = self.hooks(owners)
+        _, (fields, problems) = self.window(hooks)
+        self.assertEqual((problems, fields["shim_notes"]), ([], []))
+        self.assertEqual(fields["owners"]["0"]["cost"], dict(run_ns=10_000_000, spin_ns=3_000_000, work_ns=7_000_000,
+                                                             spin_share=0.3, wakes=4, drives=10, drives_per_wake=2.5))
+        self.assertEqual(fields["owners"]["1"]["shim"]["polls_empty"], 5)
+        idle = dict(run_ns=0, spin_ns=0, work_ns=0, spin_share=None, wakes=0, drives=0, drives_per_wake=None)
+        self.assertEqual(fields["owners"]["3"]["cost"], idle)
+        # the point's: all owners' over its completed requests
+        completed, marks, deviations = hooks[0].complete(fields, dict(completed=800))
+        self.assertEqual((marks, deviations), ({}, []))
+        self.assertEqual(completed["cost"], dict(run_ns=20_000_000, spin_ns=12_000_000, work_ns=8_000_000,
+                                                 spin_share=0.6, wakes=6, drives=16, drives_per_wake=16 / 6,
+                                                 completed=800, work_ns_per_request=10_000))
+        # nothing completed: no work per request
+        self.assertIsNone(hooks[0].complete(fields, dict(completed=0))[0]["cost"]["work_ns_per_request"])
+
+    def test_a_cost_without_every_owners_snapshots_is_unknown(self):
+        owners = Owners(self.status, answering=[0, 1, 2], growth={0: {"run_ns": 5, "drives_service": 1}})
+        hooks = self.hooks(owners)
+        _, (fields, problems) = self.window(hooks)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIsNone(fields["owners"]["3"])
+        self.assertEqual(fields["owners"]["0"]["cost"]["run_ns"], 5)
+        cost = hooks[0].complete(fields, dict(completed=10))[0]["cost"]
+        self.assertEqual(cost, dict(run_ns=None, spin_ns=None, work_ns=None, spin_share=None, wakes=None, drives=None,
+                                    drives_per_wake=None, completed=10, work_ns_per_request=None))
+        # a server without the shim's status has no cost at all
+        self.assertIsNone(hooks[0].complete(dict(snapshots=None), dict(completed=10))[0]["cost"])
+
     def test_a_snapshot_without_a_gauge_is_refused(self):
         owners = Owners(self.status)
         del owners.counters[2]["retained_input"]
