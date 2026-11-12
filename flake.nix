@@ -86,7 +86,7 @@
           inherit pkgs evalsync stack-executor;
           inherit (nixpkgs.lib) nixosSystem;
           xylem = xylem.packages.${system}.default;
-          benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o; };
+          benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree; };
         };
 
       in
@@ -241,6 +241,7 @@
               fstack = masstree.fstack;
               demikernel = masstree.demikernel;
               linux = masstree.linux;
+              ntcp = masstree.ntcp;
               lyco = masstree.lyco;
               make = masstree.makeMasstree;
             };
