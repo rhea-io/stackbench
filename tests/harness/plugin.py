@@ -98,6 +98,9 @@ class Budget:
 
 @dataclass(frozen=True)
 class Case:
+    """One case. A case that measures carries the run's load settings (load.settings(),
+    load.seconds()): `measure_repeats` measured windows per load point and `open_loop_rps`,
+    ((workload name, fixed open-loop rate), ...) of HostPlugin.load_workloads."""
     benchmark: str
     name: str
     variant: Variant
@@ -106,6 +109,8 @@ class Case:
     native_owners: int
     flamegraphs: bool = False
     measure: bool = False
+    measure_repeats: int = 1
+    open_loop_rps: tuple = ()
 
     @property
     def stack(self):
@@ -120,13 +125,16 @@ class HostPlugin:
     into native configurations that name a port). `requirements` are the
     workload requirements of tests/stacks (stacks.REQUIREMENTS names) its
     workload has of every stack; each stack meets them with native settings
-    of its own (stacks.native.REQUIRED_SETTINGS), never the plugin's."""
+    of its own (stacks.native.REQUIRED_SETTINGS), never the plugin's.
+    `load_workloads` names the load.Workloads its measure() sweeps, those
+    --measure-open-loop-rps may give a fixed rate."""
     name = None
     attribute = ()
     guest_roots = ("guest",)
     variants = ()
     ports = ()
     requirements = ()
+    load_workloads = ()
 
     def case_roots(self, case):
         """Attributes under `attribute` delivered to this case's guest."""

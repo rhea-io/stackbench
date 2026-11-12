@@ -45,8 +45,12 @@ class SettingsTest(unittest.TestCase):
     def test_defaults_and_overrides(self):
         self.assertIsNone(measure.settings(False, None, None, None, 17))
         self.assertEqual(measure.settings(True, "W1", None, None, 17),
-                         dict(window="W1", vcpus=list(range(2, 36, 2)), emulator=36))
-        self.assertEqual(measure.settings(True, "W1", "0,1,2", "5", 3), dict(window="W1", vcpus=[0, 1, 2], emulator=5))
+                         dict(window="W1", vcpus=list(range(2, 36, 2)), emulator=36, repeats=1, open_loop_rps={}))
+        self.assertEqual(measure.settings(True, "W1", "0,1,2", "5", 3),
+                         dict(window="W1", vcpus=[0, 1, 2], emulator=5, repeats=1, open_loop_rps={}))
+        self.assertEqual(measure.settings(True, "W1", None, None, 17, "10", "id=15403, and00=4758.5"),
+                         dict(window="W1", vcpus=list(range(2, 36, 2)), emulator=36, repeats=10,
+                              open_loop_rps={"id": 15403.0, "and00": 4758.5}))
 
     def test_cpu_lists(self):
         self.assertEqual(measure.parse_cpu_list("0-3,8,10-11\n"), {0, 1, 2, 3, 8, 10, 11})

@@ -19,6 +19,7 @@ import re
 import threading
 import time
 
+from . import load
 from .process import require
 
 WINDOW = re.compile(r"[A-Za-z0-9._-]+")
@@ -61,12 +62,31 @@ def parse_cpu_list(text):
     return cpus
 
 
-def settings(measure, window, cpus, emulator, guest_cpus):
-    """The run's measure settings {window, vcpus, emulator} from the command line, or None
-    without --measure; refuses what a measure run cannot use."""
+def open_loop_rates(text):
+    """{workload: rate} of --measure-open-loop-rps WORKLOAD=RPS[,WORKLOAD=RPS...]."""
+    rates = {}
+    for part in text.split(","):
+        name, equals, value = part.strip().partition("=")
+        try:
+            rate = float(value)
+        except ValueError:
+            rate = None
+        require(equals and name and rate is not None and math.isfinite(rate) and rate > 0,
+                f"--measure-open-loop-rps: {part!r} is not WORKLOAD=RPS with a positive rate")
+        require(name not in rates, f"--measure-open-loop-rps names workload {name!r} more than once")
+        rates[name] = rate
+    return rates
+
+
+def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loop_rps=None):
+    """The run's measure settings {window, vcpus, emulator, repeats, open_loop_rps} from the
+    command line, or None without --measure; refuses what a measure run cannot use. `repeats`
+    (--measure-repeats, default 1) and `open_loop_rps` (--measure-open-loop-rps) are the load
+    sweep's (load.settings()); the plan refuses rates of workloads the plugin has not."""
     if not measure:
         given = [flag for flag, value in (("--measure-window", window), ("--measure-cpus", cpus),
-                                          ("--emulator-cpu", emulator)) if value is not None]
+                                          ("--emulator-cpu", emulator), ("--measure-repeats", repeats),
+                                          ("--measure-open-loop-rps", open_loop_rps)) if value is not None]
         require(not given, f"{', '.join(given)} without --measure")
         return None
     require(window, "--measure needs --measure-window ID (the lab's LAB BUSY window of this run)")
@@ -82,7 +102,14 @@ def settings(measure, window, cpus, emulator, guest_cpus):
     require(not repeated, f"--measure-cpus lists CPUs {cpu_list(repeated)} more than once")
     emulator = DEFAULT_EMULATOR if emulator is None else number(str(emulator), "--emulator-cpu")
     require(emulator not in vcpus, f"--emulator-cpu {emulator} is one of the vCPUs' CPUs (--measure-cpus)")
-    return dict(window=window, vcpus=vcpus, emulator=emulator)
+    if repeats is None:
+        repeats = 1
+    else:
+        require(re.fullmatch(r"\d+", str(repeats).strip()) and 1 <= int(repeats) <= load.MAX_REPEATS,
+                f"--measure-repeats {repeats!r}: an integer from 1 to {load.MAX_REPEATS}")
+        repeats = int(repeats)
+    rates = {} if open_loop_rps is None else open_loop_rates(open_loop_rps)
+    return dict(window=window, vcpus=vcpus, emulator=emulator, repeats=repeats, open_loop_rps=rates)
 
 
 def placement(comm, vcpus, emulator):

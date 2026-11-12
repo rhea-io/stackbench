@@ -67,10 +67,17 @@ def select(plugin, everything, backends):
     return [v for v in plugin.variants if v.name in names]
 
 
-def make_cases(plugin, variants, workers, flamegraphs=False, measure=False):
+def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repeats=1, open_loop_rps=None):
     """The cases; with `flamegraphs`, those the plugin profiles (HostPlugin.flamegraph) record one;
-    with `measure`, the serving cases the plugin measures (HostPlugin.measures) measure, and a
-    plugin that measures none of them is refused."""
+    with `measure`, the serving cases the plugin measures (HostPlugin.measures) measure, with the
+    run's `repeats` and fixed `open_loop_rps` ({workload: rate}) of their load sweep, and a plugin
+    that measures none of them, or has not a workload of the rates (HostPlugin.load_workloads),
+    is refused."""
+    rates = dict(open_loop_rps or {})
+    require(measure or (repeats == 1 and not rates), "load repetitions and fixed open-loop rates need --measure")
+    unknown = [name for name in rates if name not in plugin.load_workloads]
+    require(not unknown, f"--measure-open-loop-rps: {plugin.name} has no load workload "
+            f"{', '.join(map(repr, unknown))} (workloads: {', '.join(plugin.load_workloads) or 'none'})")
     cases = []
     for variant in variants:
         if not variant.per_owner:
@@ -87,7 +94,8 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False):
     cases = [replace(case, flamegraphs=bool(flamegraphs and plugin.flamegraph(case)),
                      measure=bool(measure and case.kind == "serve" and plugin.measures(case))) for case in cases]
     require(not measure or any(case.measure for case in cases), f"{plugin.name} measures no case")
-    return cases
+    return [replace(case, measure_repeats=repeats, open_loop_rps=tuple(sorted(rates.items()))) if case.measure
+            else case for case in cases]
 
 
 @dataclass(frozen=True)
@@ -220,7 +228,8 @@ def plan_json(plugin, kernel_version, workers, cases, entries, per_case, measure
                       | (dict(measure=True) if case.measure else {}))
     plan = dict(benchmark=plugin.name, kernel=kernel_version, workers=list(workers), host_roots=host, cases=listed)
     if measure:
-        plan["measure"] = dict(window=measure["window"], vcpus=list(measure["vcpus"]), emulator=measure["emulator"])
+        plan["measure"] = dict(window=measure["window"], vcpus=list(measure["vcpus"]), emulator=measure["emulator"],
+                               repeats=measure["repeats"], open_loop_rps=dict(measure["open_loop_rps"]))
     return plan
 
 
@@ -245,6 +254,11 @@ def time_plan(plan, all_timeouts, total, build_seconds, image_seconds, measure_s
         measure = plan["measure"]
         lines.append(f"measure: window {measure['window']}; vCPUs 0-{len(measure['vcpus']) - 1} on host CPUs "
                      f"{','.join(map(str, measure['vcpus']))}, emulator on host CPU {measure['emulator']}")
+        if measure["repeats"] != 1 or measure["open_loop_rps"]:
+            rates = ",".join(f"{name}={int(rate) if float(rate).is_integer() else rate}"
+                             for name, rate in measure["open_loop_rps"].items())
+            lines.append(f"  load: {measure['repeats']} measured windows per point"
+                         + (f", fixed open-loop rates {rates}" if rates else ""))
         for name, seconds in (measure_seconds or {}).items():
             lines.append(f"  {name} measures: measure {seconds} s (in its plugin s)")
     return "\n".join(lines)

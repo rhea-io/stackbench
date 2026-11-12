@@ -1,7 +1,7 @@
 """The Xylem load layer: profiles, the reading and judging of Xylem's JSON (verdict, validity,
 thresholds, requests, dispatch), and whole sweeps against a fake Xylem: points and windows, the
-open-loop rate and connections, open-loop deviations (failed arrival checks), accumulated problems
-and the stack's hook."""
+open-loop rate and connections, open-loop deviations (failed arrival checks), accumulated problems,
+the stack's hook, repetitions, fixed open-loop rates and the results' summary."""
 import json
 from pathlib import Path
 import shutil
@@ -110,7 +110,18 @@ class ProfileTest(unittest.TestCase):
 
     def test_budget(self):
         self.assertEqual(load.seconds(2), 2 * 5 * (10 + 30 + 2 * 20))
-        self.assertEqual(load.settings(), dict(warmup=10, window=30))
+        self.assertEqual(load.settings(), dict(warmup=10, window=30, repeats=1, open_loop_rps={}))
+        # a warmup and 3 windows of each of 2 x 5 points and 2 fixed-rate ones
+        self.assertEqual(load.seconds(2, repeats=3, fixed=2), 12 * (10 + 20 + 3 * (30 + 20)))
+        self.assertEqual(load.settings(3, dict(id=15403, and00=4758.5)),
+                         dict(warmup=10, window=30, repeats=3, open_loop_rps=dict(id=15403.0, and00=4758.5)))
+        for repeats in (0, 11, True, "3", 2.0):
+            with self.subTest(repeats=repeats), self.assertRaisesRegex(ValueError, "an integer from 1 to 10"):
+                load.settings(repeats)
+        for rates in ({"id": 0}, {"id": -1.0}, {"id": float("nan")}, {"id": float("inf")}, {"id": True},
+                      {"id": "5"}, {"": 5.0}, {3: 5.0}):
+            with self.subTest(rates=rates), self.assertRaisesRegex(ValueError, "positive finite rate"):
+                load.settings(1, rates)
 
 
 class JudgeTest(unittest.TestCase):
@@ -459,6 +470,114 @@ class SweepTest(unittest.TestCase):
                 raise RuntimeError("no counters")
         self.ctx.load_hook = Broken()
         self.assertEqual(self.sweep(), ["a-closed-loop-1 window: RuntimeError: no counters"])
+
+    def test_defaults_record_one_repetition_and_a_summary(self):
+        self.assertEqual(self.sweep(), [])
+        points = self.results["points"]
+        self.assertEqual([(p["window"], p["repeat"]) for p in points],
+                         [(f"{w}-{p}-{c}", 1) for w in "ab" for p, c in load.SWEEP])
+        self.assertEqual([p.get("rate_source") for p in points], ([None] * 4 + ["case-peak"]) * 2)
+        self.assertEqual(self.results["settings"], load.settings())
+        summary = self.results["summary"]
+        self.assertEqual(len(summary), 10)
+        self.assertEqual(summary[4], dict(workload="a", mode="poisson", concurrency=32, rate_source="case-peak",
+                                          offered_rate=450.0, n=1, valid=1, windows=["a-poisson-32"],
+                                          throughput_rps=dict(median=400.0, min=400.0, max=400.0),
+                                          p50_us=dict(median=1, min=1, max=1), p99_us=dict(median=2, min=2, max=2),
+                                          p999_us=dict(median=3, min=3, max=3)))
+
+    def test_repetitions(self):
+        self.ctx.config["measure"] = load.settings(3)
+        self.ctx.load_hook = Hook()
+        self.outcomes["a-closed-loop-8-r1-window"] = (0, result(throughput=1000.0, mean_us=10.0))
+        self.outcomes["a-closed-loop-8-r2-window"] = (0, result(throughput=600.0, mean_us=30.0))
+        self.outcomes["a-closed-loop-8-r3-window"] = (0, result(throughput=2000.0, mean_us=20.0))
+        self.assertEqual(self.sweep(), [])
+        # one warmup, then three measured windows of each point
+        self.assertEqual([run[0] for run in self.runs[:4]], ["a-closed-loop-1-warmup", "a-closed-loop-1-r1-window",
+                                                            "a-closed-loop-1-r2-window", "a-closed-loop-1-r3-window"])
+        self.assertEqual(len(self.runs), 10 * 4)
+        points = self.results["points"]
+        self.assertEqual([(p["window"], p["repeat"]) for p in points],
+                         [(f"{w}-{p}-{c}-r{k}", k) for w in "ab" for p, c in load.SWEEP for k in (1, 2, 3)])
+        self.assertEqual(self.windows, [(p["window"], START / 1e6, END / 1e6) for p in points])
+        self.assertEqual(self.ctx.load_hook.events,
+                         [event for p in points for event in (("begin", p["window"]), ("end", p["window"],
+                                                                                      p["window"]))])
+        # the open loop is offered half the peak of the closed loops' medians (1000/s), sized by
+        # the median mean latency
+        open_loop = [p for p in points if p["window"].startswith("a-poisson")]
+        self.assertEqual({(p["offered_rate"], p["rate_source"]) for p in open_loop}, {(500.0, "case-peak")})
+        self.assertEqual(open_loop[0]["sizing"]["reference"],
+                         dict(window="a-closed-loop-8", concurrency=8, throughput_rps=1000.0, mean_us=20.0))
+        self.assertEqual(open_loop[0]["sizing"]["connections"], 32)
+        entry = self.results["summary"][1]
+        self.assertEqual({k: entry[k] for k in ("workload", "mode", "concurrency", "rate_source", "n", "valid",
+                                                "windows")},
+                         dict(workload="a", mode="closed-loop", concurrency=8, rate_source=None, n=3, valid=3,
+                              windows=["a-closed-loop-8-r1", "a-closed-loop-8-r2", "a-closed-loop-8-r3"]))
+        self.assertEqual(entry["throughput_rps"], dict(median=1000.0, min=600.0, max=2000.0))
+
+    def test_an_invalid_repetition_is_counted_but_not_summarized(self):
+        self.ctx.config["measure"] = load.settings(3)
+        self.outcomes["a-closed-loop-8-r1-window"] = (0, result(throughput=1000.0))
+        self.outcomes["a-closed-loop-8-r2-window"] = (0, result(throughput=600.0))
+        self.outcomes["a-closed-loop-8-r3-window"] = (0, result(throughput=5000.0, timed_out=1))
+        self.assertEqual(self.sweep(), ["a-closed-loop-8-r3 window: errors 0, timed_out 1, failed 0, completed 10"])
+        self.assertEqual([(p["window"], p["valid"]) for p in self.results["points"]][3:],
+                         [("a-closed-loop-8-r1", True), ("a-closed-loop-8-r2", True), ("a-closed-loop-8-r3", False)])
+        entry = self.results["summary"][1]
+        self.assertEqual((entry["n"], entry["valid"]), (3, 2))
+        self.assertEqual(entry["throughput_rps"], dict(median=800.0, min=600.0, max=1000.0))
+        self.assertEqual(entry["p99_us"], dict(median=2, min=2, max=2))
+        self.assertEqual(self.runs[-1][0], "a-closed-loop-8-r3-window")
+        # a point without a valid repetition has no statistics
+        self.runs.clear()
+        self.ctx.config["measure"] = load.settings(1)
+        self.outcomes = {"a-closed-loop-1-window": (0, result(failed=1))}
+        self.sweep()
+        self.assertEqual({k: self.results["summary"][0][k] for k in ("n", "valid", "throughput_rps", "p999_us")},
+                         dict(n=1, valid=0, throughput_rps=None, p999_us=None))
+
+    def test_fixed_open_loop_rates(self):
+        self.ctx.config["measure"] = load.settings(2, dict(b=300.0))
+        self.assertEqual(self.sweep(), [])
+        points = self.results["points"]
+        self.assertEqual([p["window"] for p in points[-4:]],
+                         ["b-poisson-32-r1", "b-poisson-32-r2", "b-poisson-32-fixed-r1", "b-poisson-32-fixed-r2"])
+        self.assertEqual(len(points), 2 * (10 + 1))
+        fixed = points[-1]
+        self.assertEqual((fixed["mode"], fixed["concurrency"], fixed["offered_rate"], fixed["rate_source"],
+                          fixed["repeat"], fixed["valid"]), ("poisson", 32, 300.0, "fixed", 2, True))
+        # sized like the case's own open loop, from the lowest closed loop that reached 300/s
+        self.assertEqual(fixed["sizing"], dict(
+            offered_rps=300.0, reference=dict(window="b-closed-loop-8", concurrency=8, throughput_rps=900.0, mean_us=1.5),
+            in_flight=300.0 * 1.5 / 1e6, headroom=4, minimum=32, threads=4, connections_per_thread=8, connections=32))
+        self.assertEqual(fixed["arrival"]["offered_rps"], 300.0)
+        self.assertEqual(points[-3]["rate_source"], "case-peak")
+        self.assertEqual([run[0] for run in self.runs[-3:]],
+                         ["b-poisson-32-fixed-warmup", "b-poisson-32-fixed-r1-window", "b-poisson-32-fixed-r2-window"])
+        self.assertEqual(self.runs[-1][3]["traffic_groups"][0]["traffic_policy"],
+                         dict(type="poisson", rate=300.0, dispatch="group"))
+        self.assertEqual([(e["workload"], e["mode"], e["concurrency"], e["rate_source"], e["offered_rate"], e["n"])
+                          for e in self.results["summary"][-2:]],
+                         [("b", "poisson", 32, "case-peak", 450.0, 2), ("b", "poisson", 32, "fixed", 300.0, 2)])
+        self.assertEqual(self.results["settings"], dict(load.settings(), repeats=2, open_loop_rps=dict(b=300.0)))
+
+    def test_a_fixed_rate_no_closed_loop_reached_is_a_problem_of_its_point(self):
+        self.ctx.config["measure"] = load.settings(1, dict(a=5000.0))
+        problems = self.sweep()
+        self.assertEqual(problems, ["a-poisson-32-fixed warmup: ValueError: no valid closed-loop point reached "
+                                    "the offered rate 5000.0"])
+        self.assertEqual([p["window"] for p in self.results["points"]], [f"a-{p}-{c}" for p, c in load.SWEEP])
+        self.assertTrue(all(p["valid"] for p in self.results["points"]))
+        self.assertEqual(self.results["problems"], problems)
+        self.assertEqual(self.runs[-1][0], "a-poisson-32-window")
+
+    def test_a_fixed_rate_of_an_unknown_workload_is_refused(self):
+        self.ctx.config["measure"] = load.settings(1, dict(c=1.0, a=2.0))
+        self.assertEqual(self.sweep(), ["fixed open-loop rates of workloads ['c'] the sweep has not (workloads: a, b)"])
+        self.assertEqual((self.runs, self.windows, self.results["points"]), ([], [], []))
 
     def test_the_context_has_no_hook_by_default(self):
         self.assertIsNone(plugin.Context(None).load_hook)

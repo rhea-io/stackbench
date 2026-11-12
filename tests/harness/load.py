@@ -14,6 +14,18 @@ measured window's load-loop timestamps become a measure window
 (Context.record_measure_window) and its record a point of measure.json's
 results.
 
+The run's settings (settings(), measure.json's results `settings`) may add, per
+workload, a Poisson point at a fixed offered rate (`open_loop_rps`) after the
+sweep's own, sized the same way, and measure every point `repeats` times: one
+warmup, then that many measured windows back to back, each a measure window
+(<window>-r<k> when repeats > 1) and a point record (`repeat` k) of its own.
+A closed loop's throughput and mean latency are the median of its valid
+repetitions; the open loop's rate and sizing derive from those. The results'
+`summary` has per point (workload, mode, concurrency, rate source) its
+repetitions, the valid ones, and the median, min and max over the valid ones
+of throughput and latency percentiles. Every open-loop point says where its
+rate came from: `rate_source` "case-peak" or "fixed".
+
 Every run is judged from Xylem's JSON (its verdict, validity checks,
 thresholds, requests and dispatch), not only its exit status, which must agree
 with the verdict. A point is valid only if its run was clean: exit status that
@@ -43,6 +55,7 @@ import math
 from pathlib import Path
 import re
 from signal import SIGKILL
+import statistics
 
 # The case's root holding Xylem (the plugin's case_roots adds it to measured cases).
 LOAD_ROOT = "load"
@@ -57,6 +70,14 @@ CLOSED_LOOP, POISSON = "closed-loop", "poisson"
 # an open loop's is its fewest connections (open_loop_sizing).
 SWEEP = ((CLOSED_LOOP, 1), (CLOSED_LOOP, 8), (CLOSED_LOOP, 32), (CLOSED_LOOP, 128), (POISSON, 32))
 OPEN_LOOP_FRACTION = 0.5
+# Where an open loop's rate comes from: OPEN_LOOP_FRACTION of the case's closed-loop peak, or the
+# run's fixed rate of the workload (settings()["open_loop_rps"]; its window ends in FIXED_SUFFIX).
+CASE_PEAK, FIXED = "case-peak", "fixed"
+FIXED_SUFFIX = "-fixed"
+# The most measured windows of one point.
+MAX_REPEATS = 10
+# What the results' summary gives the median, min and max of.
+SUMMARY_METRICS = ("throughput_rps", "p50_us", "p99_us", "p999_us")
 # An open loop's connections over the requests it keeps in flight (rate x latency).
 OPEN_LOOP_HEADROOM = 4
 # Xylem's dispatch of a closed loop and of an open loop.
@@ -71,14 +92,25 @@ TAIL = 4000
 KEY = re.compile(r"[A-Za-z0-9_-]+")
 
 
-def settings():
-    """The guest's measure settings (a HostPlugin's guest_config()["measure"])."""
-    return dict(warmup=WARMUP_SECONDS, window=WINDOW_SECONDS)
+def settings(repeats=1, open_loop_rps=None):
+    """The guest's measure settings (a HostPlugin's guest_config()["measure"]): the run's measured
+    windows per point (`repeats`, Case.measure_repeats) and fixed open-loop rates per workload name
+    (`open_loop_rps`, Case.open_loop_rps)."""
+    rates = dict(open_loop_rps or {})
+    if type(repeats) is not int or not 1 <= repeats <= MAX_REPEATS:
+        raise ValueError(f"repeats {repeats!r}: an integer from 1 to {MAX_REPEATS}")
+    bad = {name: rate for name, rate in rates.items() if type(name) is not str or not name or
+           type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0}
+    if bad:
+        raise ValueError(f"open-loop rates {bad}: a workload name and a positive finite rate each")
+    return dict(warmup=WARMUP_SECONDS, window=WINDOW_SECONDS, repeats=repeats,
+                open_loop_rps={name: float(rate) for name, rate in rates.items()})
 
 
-def seconds(workloads, warmup=WARMUP_SECONDS, window=WINDOW_SECONDS):
-    """The most a sweep of `workloads` workloads takes (for a plugin's Budget.measure)."""
-    return workloads * len(SWEEP) * (warmup + window + 2 * GRACE_SECONDS)
+def seconds(workloads, warmup=WARMUP_SECONDS, window=WINDOW_SECONDS, repeats=1, fixed=0):
+    """The most a sweep of `workloads` workloads takes (for a plugin's Budget.measure): `repeats`
+    measured windows per point and `fixed` points at a fixed open-loop rate beside the SWEEP's."""
+    return (workloads * len(SWEEP) + fixed) * (warmup + GRACE_SECONDS + repeats * (window + GRACE_SECONDS))
 
 
 @dataclass(frozen=True)
@@ -301,6 +333,21 @@ def describe(found, log):
     return "; ".join(f"{text}: {log}" if kind == "exit" else text for kind, text in found)
 
 
+def point_summary(key, points):
+    """The results' summary of one point (key: workload name, mode, concurrency, rate source) from
+    its repetitions' records: their count `n`, the `valid` ones' count and their windows, and per
+    SUMMARY_METRICS the median, min and max over the valid ones (None without one)."""
+    name, mode, concurrency, source = key
+    valid = [point for point in points if point["valid"]]
+    entry = dict(workload=name, mode=mode, concurrency=concurrency, rate_source=source,
+                 offered_rate=points[0]["offered_rate"], n=len(points), valid=len(valid),
+                 windows=[point["window"] for point in points])
+    for metric in SUMMARY_METRICS:
+        values = [point[metric] for point in valid]
+        entry[metric] = dict(median=statistics.median(values), min=min(values), max=max(values)) if values else None
+    return entry
+
+
 # -- the sweep ----------------------------------------------------------------
 
 class Stop(Exception):
@@ -314,12 +361,16 @@ class Sweep:
     def __init__(self, ctx, name, port):
         self.ctx, self.name, self.port = ctx, name, port
         self.points, self.deviations, self.problems = [], [], []
+        # Each point's repetitions' records, by point_summary()'s key.
+        self.repetitions = {}
         self.hook = ctx.load_hook
         self.settings = ctx.config["measure"]
         self.xylem = Path(ctx.paths["roots"][LOAD_ROOT]) / XYLEM
 
     def publish(self):
-        self.ctx.measure_results(points=self.points, deviations=self.deviations, problems=self.problems)
+        self.ctx.measure_results(settings=self.settings, points=self.points, deviations=self.deviations,
+                                 problems=self.problems,
+                                 summary=[point_summary(key, points) for key, points in self.repetitions.items()])
 
     def problem(self, text):
         self.problems.append(text)
@@ -369,8 +420,8 @@ class Sweep:
         if found:
             self.stop(f"{window} warmup: {describe(found, log)}")
 
-    def measured(self, workload, window, threads, connections, policy, rate, concurrency, sizing):
-        """The measured window's point and run."""
+    def measured(self, workload, window, threads, connections, policy, rate, concurrency, sizing, repeat, source):
+        """The measured window's point (repetition `repeat` of its point) and run."""
         state = self.hook.begin(self.ctx, window) if self.hook else None
         code, log, result, error = self.execute(workload, f"{window}-window", threads, connections, policy, rate,
                                                 self.settings["window"])
@@ -392,7 +443,7 @@ class Sweep:
             self.stop(self.unreadable(window, "window", code, log, invalid))
         found = issues(code, run, open_loop)
         requests = run["requests"]
-        point = dict(workload.fields, mode=policy, concurrency=concurrency, offered_rate=rate,
+        point = dict(workload.fields, mode=policy, concurrency=concurrency, offered_rate=rate, repeat=repeat,
                      throughput_rps=run["throughput_rps"], p50_us=run["p50_us"], p99_us=run["p99_us"],
                      p999_us=run["p999_us"], completed=requests["completed"], errors=requests["errors"],
                      timed_out=requests["timed_out"], failed=requests["failed"], window=window,
@@ -400,11 +451,13 @@ class Sweep:
                      validity=run["validity"], thresholds=run["thresholds"], requests=requests)
         if open_loop:
             checks = deviation_checks(run, open_loop)
-            point.update(sizing=sizing, arrival=arrival(run, rate), deviation=bool(checks), deviation_checks=checks)
+            point.update(rate_source=source, sizing=sizing, arrival=arrival(run, rate), deviation=bool(checks),
+                         deviation_checks=checks)
             self.deviation(window, "window", run, rate, checks)
         if self.hook:
             point["stack"] = stack
         self.points.append(point)
+        self.repetitions.setdefault((workload.name, policy, concurrency, source), []).append(point)
         self.problems.extend(stack_problems)
         self.publish()
         if found:
@@ -413,36 +466,57 @@ class Sweep:
             raise Stop(stack_problems[0])
         return point, run
 
+    def point(self, workload, closed, policy, concurrency, source):
+        """One point: its warmup and its repetitions' measured windows. A closed loop's valid
+        repetitions add it to `closed` (the median of their throughput and mean latency)."""
+        suffix = FIXED_SUFFIX if source == FIXED else ""
+        window = f"{workload.name}-{policy}-{concurrency}{suffix}"
+        phase, runs, repeats = "warmup", [], self.settings["repeats"]
+        try:
+            threads = load_threads(self.ctx.cpus["peer"], concurrency)
+            rate = sizing = None
+            if source == CASE_PEAK:
+                if not closed:
+                    raise ValueError("no valid closed-loop point to offer a fraction of")
+                rate = max(point["throughput_rps"] for point in closed) * OPEN_LOOP_FRACTION
+            elif source == FIXED:
+                rate = self.settings["open_loop_rps"][workload.name]
+            if rate is not None:
+                sizing = open_loop_sizing(rate, closed, concurrency, len(threads))
+                concurrency = sizing["connections"]
+                window = f"{workload.name}-{policy}-{concurrency}{suffix}"
+            connections = concurrency // len(threads)
+            self.warmup(workload, window, threads, connections, policy, rate)
+            phase, base = "window", window
+            for repeat in range(1, repeats + 1):
+                window = base if repeats == 1 else f"{base}-r{repeat}"
+                runs.append(self.measured(workload, window, threads, connections, policy, rate, concurrency, sizing,
+                                          repeat, source))
+        except Stop:
+            raise
+        except Exception as error:
+            self.stop(f"{window} {phase}: {type(error).__name__}: {error}")
+        valid = [(point, run) for point, run in runs if point["valid"]]
+        if policy == CLOSED_LOOP and valid:
+            closed.append(dict(window=base, concurrency=concurrency,
+                               throughput_rps=statistics.median(point["throughput_rps"] for point, _ in valid),
+                               mean_us=statistics.median(run["mean_us"] for _, run in valid)))
+
     def workload(self, workload):
-        # Its valid closed-loop points so far, for the open loop's rate and sizing.
+        # Its closed-loop points with a valid repetition so far, for the open loops' rate and sizing.
         closed = []
         for policy, concurrency in SWEEP:
-            window = f"{workload.name}-{policy}-{concurrency}"
-            phase = "warmup"
-            try:
-                threads = load_threads(self.ctx.cpus["peer"], concurrency)
-                rate = sizing = None
-                if policy != CLOSED_LOOP:
-                    if not closed:
-                        raise ValueError("no valid closed-loop point to offer a fraction of")
-                    rate = max(point["throughput_rps"] for point in closed) * OPEN_LOOP_FRACTION
-                    sizing = open_loop_sizing(rate, closed, concurrency, len(threads))
-                    concurrency = sizing["connections"]
-                    window = f"{workload.name}-{policy}-{concurrency}"
-                connections = concurrency // len(threads)
-                self.warmup(workload, window, threads, connections, policy, rate)
-                phase = "window"
-                point, run = self.measured(workload, window, threads, connections, policy, rate, concurrency, sizing)
-            except Stop:
-                raise
-            except Exception as error:
-                self.stop(f"{window} {phase}: {type(error).__name__}: {error}")
-            if policy == CLOSED_LOOP and point["valid"]:
-                closed.append(dict(window=window, concurrency=concurrency, throughput_rps=point["throughput_rps"],
-                                   mean_us=run["mean_us"]))
+            self.point(workload, closed, policy, concurrency, None if policy == CLOSED_LOOP else CASE_PEAK)
+        if workload.name in self.settings["open_loop_rps"]:
+            self.point(workload, closed, POISSON, next(c for p, c in SWEEP if p == POISSON), FIXED)
 
     def sweep(self, workloads):
         self.publish()
+        unknown = sorted(set(self.settings["open_loop_rps"]) - {workload.name for workload in workloads})
+        if unknown:
+            self.problem(f"fixed open-loop rates of workloads {unknown} the sweep has not "
+                         f"(workloads: {', '.join(workload.name for workload in workloads)})")
+            return list(self.problems)
         try:
             for workload in workloads:
                 self.workload(workload)
@@ -454,6 +528,7 @@ class Sweep:
 def sweep(ctx, name, port, workloads):
     """Measure `workloads` (Workloads) of the server at ctx.server_address:`port` from the
     client namespace with the case's Xylem (its LOAD_ROOT root) and ctx.config["measure"]
-    (settings()); `name` names Xylem's experiment and traffic group. Returns the problems,
-    every one the sweep met."""
+    (settings(); a fixed open-loop rate of a workload not among `workloads` is a problem);
+    `name` names Xylem's experiment and traffic group. Returns the problems, every one the
+    sweep met."""
     return Sweep(ctx, name, port).sweep(workloads)

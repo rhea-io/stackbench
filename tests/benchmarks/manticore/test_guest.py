@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import statistics
 import sys
 import tempfile
 import textwrap
@@ -213,13 +214,18 @@ class MeasureTest(unittest.TestCase):
         self.ctx = SimpleNamespace(work=self.tmp, paths={"roots": dict(guest=str(self.tmp), workload=str(self.tmp),
                                                                         load=str(self.tmp))},
                                    cpus={"peer": [3, 4, 5, 6]}, server_address="198.18.0.1",
-                                   config=dict(measure=dict(warmup=10, window=30), ports=dict(http=9308),
+                                   config=dict(measure=load.settings(), ports=dict(http=9308),
                                                seconds=dict(request=5)),
                                    client_argv=lambda argv, cpus=None: argv,
-                                   measure_results=lambda **kw: self.points.__setitem__(slice(None), kw["points"][:]),
+                                   measure_results=self.results,
                                    record_measure_window=lambda name, start, end: self.windows.append((name, start, end)),
                                    load_hook=None)
         self.failure = None
+        self.summary, self.problems = [], []
+
+    def results(self, **fields):
+        self.points[:] = fields["points"]
+        self.summary, self.problems = fields.get("summary", []), fields.get("problems", [])
 
     def bounded(self, ctx, argv, name, seconds, stdout=None):
         if name.startswith("answer-"):
@@ -278,6 +284,37 @@ class MeasureTest(unittest.TestCase):
                              [None] * 8 + ["group"] * 2)
             self.assertEqual((points[-1]["sizing"]["connections"], points[-1]["deviation"]), (32, False))
 
+    def test_repetitions_and_fixed_open_loop_rates(self):
+        # the fixed rate of and00 is beyond its closed loop: a problem of that point, after every other
+        self.ctx.config["measure"] = load.settings(3, {"id": 105.0, "and00": 1e6})
+        problems = self.run_measure()
+        self.assertEqual(problems, ["and00-poisson-32-fixed warmup: ValueError: no valid closed-loop point reached the "
+                                    "offered rate 1000000.0"])
+        self.assertEqual(self.problems, problems)
+        bases = [f"{q}-{w}" for q in ("id", "and00") for w in ("closed-loop-1", "closed-loop-8", "closed-loop-32",
+                                                                "closed-loop-128", "poisson-32")] + ["id-poisson-32-fixed"]
+        bases.insert(5, bases.pop())
+        self.assertEqual([(p["window"], p["repeat"]) for p in self.points],
+                         [(f"{base}-r{k}", k) for base in bases for k in (1, 2, 3)])
+        self.assertEqual(self.windows, [(p["window"], 1700000000.0, 1700000030.0) for p in self.points])
+        # one warmup, then the three windows
+        self.assertEqual([p["experiment"]["duration"] for p in self.profiles[:4]], ["10s", "30s", "30s", "30s"])
+        self.assertEqual(len(self.profiles), 11 * 4)
+        fixed = [p for p in self.points if p["window"].startswith("id-poisson-32-fixed")]
+        self.assertEqual({(p["offered_rate"], p["rate_source"], p["sizing"]["offered_rps"]) for p in fixed},
+                         {(105.0, "fixed", 105.0)})
+        peak = [p for p in self.points if p["window"].startswith("id-poisson-32-r")]
+        # the median of each closed loop's repetitions: (100 + k) for its k-th run
+        medians = [statistics.median(p["throughput_rps"] for p in self.points[i * 3:i * 3 + 3]) for i in range(4)]
+        self.assertEqual({(p["offered_rate"], p["rate_source"]) for p in peak}, {(max(medians) / 2, "case-peak")})
+        entry = self.summary[0]
+        self.assertEqual({k: entry[k] for k in ("workload", "mode", "concurrency", "rate_source", "n", "valid")},
+                         dict(workload="id", mode="closed-loop", concurrency=1, rate_source=None, n=3, valid=3))
+        self.assertEqual(entry["throughput_rps"], dict(median=103, min=102, max=104))
+        self.assertEqual([(e["workload"], e["rate_source"]) for e in self.summary[4:6]],
+                         [("id", "case-peak"), ("id", "fixed")])
+        self.assertEqual(len(self.summary), 11)
+
     def test_failures(self):
         for failure, expected in (("exit", "exited"), ("errors", "errors 1"), ("timed_out", "timed_out 1"),
                                   ("failed", "failed 1"), ("zero", "completed 0"),
@@ -303,7 +340,7 @@ class MeasureContractTest(unittest.TestCase):
         self.skip_answer = None
         self.ctx = SimpleNamespace(work=self.tmp, paths={"roots": {k: str(self.tmp) for k in ("guest", "workload", "load")}},
                                    cpus={"peer": [11, 17, 23, 29]}, server_address="198.18.0.9",
-                                   config={"measure": {"warmup": 10, "window": 30}, "ports": {"http": 9308},
+                                   config={"measure": load.settings(), "ports": {"http": 9308},
                                            "seconds": {"request": 5}}, client_argv=self.client_argv,
                                    record_measure_window=self.window, measure_results=self.results, load_hook=None)
 
@@ -512,12 +549,13 @@ class MeasureContractTest(unittest.TestCase):
                 self.assertEqual(windows[-1], ("window", f"id-{mode}-{concurrency}",
                                                 1700000000.123456, 1700000030.123456))
                 self.assertEqual(len(self.points), prior + 1)
-                expected = dict(query="id", mode=mode, concurrency=concurrency, offered_rate=offered_rate,
+                expected = dict(query="id", mode=mode, concurrency=concurrency, offered_rate=offered_rate, repeat=1,
                                 throughput_rps=0, p50_us=7, p99_us=19, p999_us=31, completed=47, errors=0,
                                 timed_out=0, failed=0, window=windows[-1][1], valid=False, exit_status=0,
                                 verdict="pass", validity=[], thresholds=[], requests=REQUESTS)
                 if mode == "poisson":
                     expected.update(
+                        rate_source="case-peak",
                         sizing=dict(offered_rps=450, reference=dict(window="id-closed-loop-8", concurrency=8,
                                                                     throughput_rps=900, mean_us=9),
                                     in_flight=450 * 9 / 1e6, headroom=4, minimum=32, threads=4,
@@ -1043,7 +1081,7 @@ class WholeCaseTest(unittest.TestCase):
         self.assertEqual(result["windows"], [dict(name="id-closed-loop-1", start=1700000000.123456,
                                                    end=1700000030.123456, clock="CLOCK_REALTIME")])
         self.assertEqual(result["results"]["points"], [dict(query="id", mode="closed-loop", concurrency=1,
-                                                             offered_rate=None, throughput_rps=0,
+                                                             offered_rate=None, repeat=1, throughput_rps=0,
                                                              p50_us=1, p99_us=2, p999_us=3, completed=10,
                                                              errors=0, timed_out=0, failed=0,
                                                              window="id-closed-loop-1", valid=False,

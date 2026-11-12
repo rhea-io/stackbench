@@ -38,6 +38,10 @@ def parser(root=ROOT):
                        help="with --measure: host CPUs of vCPUs 0-16, comma-separated (default 2,4,...,34)")
     group.add_argument("--emulator-cpu", metavar="N",
                        help="with --measure: host CPU of QEMU's other threads (default 36)")
+    group.add_argument("--measure-repeats", metavar="N",
+                       help="with --measure: measured windows of each load point, after one warmup (default 1)")
+    group.add_argument("--measure-open-loop-rps", metavar="W=RPS,...",
+                       help="with --measure: per load workload W, a Poisson point at RPS after the sweep's own")
     group.add_argument("--plan", action="store_true", help="print the plan and the time plan, run nothing")
     group.add_argument("--json", action="store_true", help="with --plan: the plan as JSON")
     group.add_argument("--pf", metavar="PF", help="the SR-IOV PF (interface name or PCI address) whose VFs the cases lease")
@@ -73,7 +77,8 @@ def matrix_args(args):
     return argparse.Namespace(benchmark=args.benchmark, all=args.all, backend=args.backend, workers=args.workers,
                               kernel=args.matrix_kernel, flamegraphs=args.flamegraphs, measure=args.measure,
                               measure_window=args.measure_window, measure_cpus=args.measure_cpus,
-                              emulator_cpu=args.emulator_cpu, plan=args.plan, json=args.json,
+                              emulator_cpu=args.emulator_cpu, measure_repeats=args.measure_repeats,
+                              measure_open_loop_rps=args.measure_open_loop_rps, plan=args.plan, json=args.json,
                               pf=args.pf, state=args.matrix_state, out=args.matrix_out, timeout=args.matrix_timeout,
                               boot_timeout=args.matrix_boot_timeout, build_timeout=args.matrix_build_timeout,
                               image_timeout=args.matrix_image_timeout, build_cores=args.matrix_build_cores)

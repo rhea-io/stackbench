@@ -85,6 +85,27 @@ class PlanTest(unittest.TestCase):
             self.assertEqual("measure" in PLUGIN.guest_config(case, {}), case.measure)
             self.assertGreaterEqual(PLUGIN.budget(case).measure, 2 * 5 * (10 + 30))
             planning.timeouts(case, PLUGIN.budget(case), 300)
+        self.assertEqual(PLUGIN.budget(cases[1]).measure, 2 * (120 + 5) + 2 * 5 * (10 + 30 + 2 * 20))
+        self.assertEqual(PLUGIN.guest_config(cases[1], {})["measure"],
+                         dict(warmup=10, window=30, repeats=1, open_loop_rps={}))
+
+    def test_repeated_measure_cases_with_fixed_open_loop_rates_fit(self):
+        self.assertEqual(PLUGIN.load_workloads, ("id", "and00"))
+        cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux,ntcp"]), [4], measure=True,
+                                    repeats=3, open_loop_rps={"id": 15403.0, "and00": 4758.0})
+        for case in cases:
+            # 12 points (5 per workload and its fixed rate), each a warmup and 3 windows
+            self.assertEqual(PLUGIN.budget(case).measure, 2 * (120 + 5) + 12 * (10 + 20 + 3 * (30 + 20)))
+            self.assertEqual(PLUGIN.guest_config(case, {})["measure"],
+                             dict(warmup=10, window=30, repeats=3, open_loop_rps={"and00": 4758.0, "id": 15403.0}))
+            timeouts = planning.timeouts(case, PLUGIN.budget(case), 300)
+            self.assertEqual((timeouts.plugin, timeouts.case), (3870, 4920))
+        # the most repetitions still fit
+        cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux"]), [4], measure=True,
+                                    repeats=10, open_loop_rps={"id": 1.0, "and00": 1.0})
+        planning.timeouts(cases[0], PLUGIN.budget(cases[0]), 300)
+        with self.assertRaisesRegex(Failure, "manticore has no load workload 'and01' \\(workloads: id, and00\\)"):
+            planning.make_cases(PLUGIN, PLUGIN.variants, [1], measure=True, open_loop_rps={"and01": 1.0})
 
     def test_variants(self):
         stock, *backends = PLUGIN.variants

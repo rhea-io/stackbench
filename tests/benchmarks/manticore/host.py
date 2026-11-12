@@ -45,8 +45,8 @@ QUERY_SECONDS = 15          # the client VF's counters
 REFUSAL_SECONDS = 120       # a refused searchd exits by itself
 STOP_SECONDS = 60           # searchd's exit after SIGTERM (then SIGKILL)
 KILL_SECONDS = 10
-# the two queries' answers, then their load sweep
-MEASURE_SECONDS = 2 * (REQUEST_SECONDS + 5) + load.seconds(2)
+# The load workloads of the measurement (guest.py's queries).
+LOAD_WORKLOADS = ("id", "and00")
 
 # Symbols of socket-mux and the stack executor in every socket-mux variant, of
 # which stock carries none, and per backend one prefix of its native API,
@@ -62,6 +62,12 @@ ADAPTER = {"linux": ("mux_epoll_wait",), "gvisor": ("gvisor_",), "ix": ("ix_",),
 
 def client_seconds():
     return CLIENT_SECONDS + MYSQL_SECONDS + STATS_WAIT_SECONDS + 2 * QUERY_SECONDS + 2 * KILL_SECONDS
+
+
+def measure_seconds(case):
+    """The queries' answers, then their load sweep with the case's repetitions and fixed open-loop rates."""
+    return len(LOAD_WORKLOADS) * (REQUEST_SECONDS + 5) + load.seconds(
+        len(LOAD_WORKLOADS), repeats=case.measure_repeats, fixed=len(case.open_loop_rps))
 
 
 class BuildError(ValueError):
@@ -131,6 +137,7 @@ class ManticorePlugin(HostPlugin):
     variants = (Variant(STOCK, "linux", ("benchmarks", "manticore", STOCK), per_owner=False),
                 *(Variant(stack, stack, ("benchmarks", "manticore", stack)) for stack in stacks.STACKS))
     ports = (HTTP_PORT, MYSQL_PORT)
+    load_workloads = LOAD_WORKLOADS
 
     def __init__(self):
         self.identities, self.verified = {}, {}
@@ -146,7 +153,7 @@ class ManticorePlugin(HostPlugin):
 
     def budget(self, case):
         return Budget(ready=READY_SECONDS, client=client_seconds(), stop=STOP_SECONDS + KILL_SECONDS,
-                      refuse=REFUSAL_SECONDS, prepare=10, verdict=60, measure=MEASURE_SECONDS)
+                      refuse=REFUSAL_SECONDS, prepare=10, verdict=60, measure=measure_seconds(case))
 
     def check_build(self, case, built, commands):
         # both owner counts of a variant run the same build
@@ -162,7 +169,7 @@ class ManticorePlugin(HostPlugin):
                                  mysql=MYSQL_SECONDS, stats=STATS_WAIT_SECONDS, stop=STOP_SECONDS, kill=KILL_SECONDS),
                     build=self.identities.get(case.name))
         if case.measure:
-            config["measure"] = load.settings()
+            config["measure"] = load.settings(case.measure_repeats, dict(case.open_loop_rps))
         return config
 
 
