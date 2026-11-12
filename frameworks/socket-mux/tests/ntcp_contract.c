@@ -536,7 +536,7 @@ static void owner_refusals(void)
     FAILS(mux_getpeername(s, (struct sockaddr *)&a, &length), ENOTCONN);
     REFUSED(mux_accept(s, NULL, NULL));
     REFUSED(mux_shutdown(s, 7));
-    /* socket options: SO_ERROR, the reuse options and TCP_NODELAY only */
+    /* socket options: SO_ERROR, the reuse options, TCP_NODELAY and SO_LINGER only */
     length = sizeof value;
     CHECK(mux_getsockopt(s, SOL_SOCKET, SO_ERROR, &value, &length) == 0 && value == 0);
     FAILS(mux_getsockopt(s, SOL_SOCKET, SO_ERROR, NULL, &length), EFAULT);
@@ -552,16 +552,30 @@ static void owner_refusals(void)
     CHECK(mux_getsockopt(s, IPPROTO_TCP, TCP_NODELAY, &value, &length) == 0 && value == 0);
     REFUSED(mux_setsockopt(s, IPPROTO_TCP, TCP_NODELAY, NULL, sizeof one));
     REFUSED(mux_setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, 0));
+    /* SO_LINGER as Linux keeps it: l_onoff 0 keeps the time; a short optlen
+     * is EINVAL and changes nothing */
+    struct linger linger = {0, -1};
+    length = sizeof linger;
+    CHECK(mux_getsockopt(s, SOL_SOCKET, SO_LINGER, &linger, &length) == 0 &&
+          length == sizeof linger && linger.l_onoff == 0 && linger.l_linger == 0);
+    linger = (struct linger){1, 0};
+    CHECK(mux_setsockopt(s, SOL_SOCKET, SO_LINGER, &linger, sizeof linger) == 0);
+    FAILS(mux_setsockopt(s, SOL_SOCKET, SO_LINGER, &linger, sizeof linger - 1), EINVAL);
+    linger = (struct linger){0, 7};
+    CHECK(mux_setsockopt(s, SOL_SOCKET, SO_LINGER, &linger, sizeof linger) == 0);
+    length = sizeof linger;
+    CHECK(mux_getsockopt(s, SOL_SOCKET, SO_LINGER, &linger, &length) == 0 &&
+          linger.l_onoff == 0 && linger.l_linger == 0);
     static const struct { int level, name; const char *what; } unknown[] = {
         {SOL_SOCKET, SO_RCVBUF, "SO_RCVBUF"},     {SOL_SOCKET, SO_SNDBUF, "SO_SNDBUF"},
-        {SOL_SOCKET, SO_KEEPALIVE, "SO_KEEPALIVE"}, {SOL_SOCKET, SO_LINGER, "SO_LINGER"},
-        {SOL_SOCKET, SO_RCVLOWAT, "SO_RCVLOWAT"}, {SOL_SOCKET, SO_PRIORITY, "SO_PRIORITY"},
+        {SOL_SOCKET, SO_KEEPALIVE, "SO_KEEPALIVE"}, {SOL_SOCKET, SO_RCVLOWAT, "SO_RCVLOWAT"},
+        {SOL_SOCKET, SO_PRIORITY, "SO_PRIORITY"},
         {IPPROTO_TCP, TCP_KEEPIDLE, "TCP_KEEPIDLE"}, {IPPROTO_TCP, TCP_CORK, "TCP_CORK"},
         {IPPROTO_TCP, TCP_MAXSEG, "TCP_MAXSEG"},  {IPPROTO_IP, IP_TOS, "IP_TOS"},
     };
     for (size_t i = 0; i < sizeof unknown / sizeof unknown[0]; ++i) {
         long long option[2] = {1, 0};
-        socklen_t size = unknown[i].name == SO_LINGER ? sizeof(struct linger) : sizeof(int);
+        socklen_t size = sizeof(int);
         errno = 0;
         int set = mux_setsockopt(s, unknown[i].level, unknown[i].name, option, size);
         int set_errno = errno;
