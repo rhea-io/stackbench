@@ -18,6 +18,15 @@ let
         inherit profiling tracepoint sanitizer build_type backend compiler local_dev;
       };
       inlineDebugInfo = backend == "ix" || pkgs.lib.toLower build_type == "debug" || profiling;
+      # The DPDK the stack itself was built with, as HAProxy, Knot and Manticore
+      # select it: older stacks expose it as an input rather than passthru.
+      nativeDpdkInputs = pkgs.lib.unique (pkgs.lib.filter
+        (dep: pkgs.lib.isDerivation dep && pkgs.lib.getName dep == pkgs.lib.getName socketMuxPkg.custom_dpdk)
+        ((socketMuxPkg.backendLibs.buildInputs or [ ]) ++ (socketMuxPkg.backendLibs.propagatedBuildInputs or [ ])));
+      custom_dpdk =
+        if socketMuxPkg.backendLibs ? dpdk then socketMuxPkg.backendLibs.dpdk
+        else if nativeDpdkInputs == [ ] then socketMuxPkg.custom_dpdk
+        else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
     in
     selectedStdenv.mkDerivation {
       pname = "h2o-${backend}";
@@ -28,6 +37,13 @@ let
       stackbenchBackend = backend;
       socketMuxPkgs = socketMuxPkg;
       NIX_ENFORCE_NO_NATIVE = 0;
+
+      # The stack's runtime libraries and DPDK, which the guest needs beside h2o
+      # (daemons, plugins, PMDs), as HAProxy, Knot and Manticore expose them.
+      passthru = {
+        inherit backend custom_dpdk;
+        inherit (socketMuxPkg) backendLibs;
+      };
 
       buildInputs = [ socketMuxPkg evalsync.combined pkgs.openssl pkgs.zlib pkgs.jemalloc ];
       propagatedBuildInputs = [ socketMuxPkg ];
@@ -66,5 +82,6 @@ in
   ix = makeH2O { backend = "ix"; };
   mtcp = makeH2O { backend = "mtcp"; };
   tas = makeH2O { backend = "tas"; };
+  ntcp = makeH2O { backend = "ntcp"; };
   lyco = makeH2O { backend = "lyco"; };
 }

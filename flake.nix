@@ -257,6 +257,7 @@
               ix = h2o.ix;
               mtcp = h2o.mtcp;
               tas = h2o.tas;
+              ntcp = h2o.ntcp;
               lyco = h2o.lyco;
               make = h2o.makeH2O;
             };
