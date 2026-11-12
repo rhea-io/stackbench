@@ -15,6 +15,7 @@ import sys
 import tempfile
 import textwrap
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -215,13 +216,15 @@ class MeasureTest(unittest.TestCase):
                                                                         load=str(self.tmp))},
                                    cpus={"peer": [3, 4, 5, 6]}, server_address="198.18.0.1",
                                    config=dict(measure=load.settings(), ports=dict(http=9308),
-                                               seconds=dict(request=5)),
+                                               seconds=dict(request=5), stock=False),
                                    client_argv=lambda argv, cpus=None: argv,
                                    measure_results=self.results,
                                    record_measure_window=lambda name, start, end: self.windows.append((name, start, end)),
                                    load_hook=None)
         self.failure = None
         self.summary, self.problems = [], []
+        # per measured run (its name) the connections each owner accepts, None without statistics
+        self.accepted, self.counts = None, [0] * 4
 
     def results(self, **fields):
         self.points[:] = fields["points"]
@@ -252,6 +255,11 @@ class MeasureTest(unittest.TestCase):
                                                unsent_capped=False)),
                   "traffic_groups": groups(profile)}
         Path(profile["output"]["file"]).write_text(json.dumps(result))
+        if self.accepted is not None and name.endswith("-window"):
+            # the owners' statistics of the run's connections, rewritten after the run ends
+            for owner, count in enumerate(self.accepted(name)):
+                self.counts[owner] += count
+            owner_stats(self.tmp / "stats.json", self.counts, time.time_ns() + 10 ** 10)
         return (1 if self.failure == "exit" else 0), "failed"
 
     def run_measure(self):
@@ -323,6 +331,145 @@ class MeasureTest(unittest.TestCase):
                 self.failure = failure
                 self.assertIn(expected, self.run_measure()[0])
 
+    def test_socket_mux_variants_sweep_with_the_owners_statistics_first(self):
+        seen = []
+
+        def sweep(ctx, name, port, workloads):
+            seen.append(ctx.load_hook)
+            return []
+        for stock, hooks in ((False, ["observer"]), (False, None), (True, ["observer"])):
+            with self.subTest(stock=stock, hooks=hooks):
+                seen.clear()
+                self.ctx.config["stock"], self.ctx.load_hook = stock, hooks
+                with patch.object(load, "sweep", side_effect=sweep):
+                    self.assertEqual(self.run_measure(), [])
+                (swept,) = seen
+                if stock:
+                    self.assertEqual(swept, hooks)
+                else:
+                    self.assertEqual([type(hook).__name__ for hook in swept[:1]], ["OwnerStats"])
+                    self.assertEqual((swept[0].path, swept[1:]), (self.tmp / "stats.json", hooks or []))
+                # for its sweep only
+                self.assertEqual(self.ctx.load_hook, hooks)
+
+    def test_repetitions_are_grouped_by_their_accepted_connections_per_owner(self):
+        # c=8: r1 and r3 on owners 3-2-2-1, r2 on 2-2-2-2; other points one owner per connection
+        def accepted(name):
+            if "-closed-loop-8-" in name:
+                return [2, 2, 2, 2] if "-r2-" in name else [1, 3, 2, 2]
+            concurrency = int(name.split("-r")[0].rsplit("-", 1)[1])
+            return [concurrency // 4 + (owner < concurrency % 4) for owner in range(4)]
+        self.accepted = accepted
+        # searchd writes it from its start
+        owner_stats(self.tmp / "stats.json", self.counts)
+        self.ctx.config["measure"] = load.settings(3)
+        self.assertEqual(self.run_measure(), [])
+        eight = [p for p in self.points if p["window"].startswith("id-closed-loop-8-")]
+        self.assertEqual([p["placement"] for p in eight], ["3-2-2-1", "2-2-2-2", "3-2-2-1"])
+        self.assertEqual(eight[0]["owner_stats"]["placement"]["accepted"], {"0": 1, "1": 3, "2": 2, "3": 2})
+        self.assertEqual({p["placement"] for p in self.points if p["window"].startswith("id-closed-loop-1-")}, {"1-0-0-0"})
+        self.assertTrue(all(p["owner_stats"]["flags"] == [] for p in self.points))
+        entry = next(e for e in self.summary if (e["workload"], e["concurrency"]) == ("id", 8))
+        self.assertEqual([(e["placement"], e["windows"]) for e in entry["by_placement"]],
+                         [("3-2-2-1", ["id-closed-loop-8-r1", "id-closed-loop-8-r3"]),
+                          ("2-2-2-2", ["id-closed-loop-8-r2"])])
+
+
+def owner_stats(path, accepted, mtime_ns=None, received=None, sent=None):
+    """The owners' statistics file as owner.c writes it, at `mtime_ns` if given."""
+    owners = [dict(accepted=a, received_bytes=(received or [0] * len(accepted))[i],
+                   sent_bytes=(sent or [0] * len(accepted))[i]) for i, a in enumerate(accepted)]
+    Path(path).write_text(json.dumps(dict(backend="linux", owners=owners)))
+    if mtime_ns is not None:
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+class OwnerStatsTest(unittest.TestCase):
+    """The owners' statistics of a measured window, with a fake clock: `now` the wall clock in ns,
+    the monotonic one advanced by each sleep, which may rewrite the file (`rewrite`)."""
+    ENDED = 1_700_000_100 * 10 ** 9
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.path = self.tmp / "stats.json"
+        self.monotonic, self.sleeps, self.rewrite = 0.0, 0, None
+        self.hook = guest_module.OwnerStats(self.path, sleep=self.sleep, clock=lambda: self.ENDED,
+                                            monotonic=lambda: self.monotonic)
+
+    def sleep(self, seconds):
+        self.assertEqual(seconds, guest_module.STATS_POLL)
+        self.monotonic += seconds
+        self.sleeps += 1
+        if self.rewrite is not None and self.sleeps == self.rewrite[0]:
+            owner_stats(self.path, *self.rewrite[1:])
+
+    def window(self, begin, end=None, concurrency=8):
+        if begin is not None:
+            owner_stats(self.path, *begin)
+        state = self.hook.begin(None, "w")
+        if end is not None:
+            owner_stats(self.path, *end)
+        fields, problems = self.hook.end(None, "w", state)
+        fields, marks, deviations = self.hook.complete(fields, dict(concurrency=concurrency))
+        self.assertEqual(deviations, [])
+        json.dumps(fields)
+        return fields, marks, problems
+
+    def test_the_accepted_deltas_once_rewritten_after_the_run(self):
+        # at the end the file still holds the counts of before the run's end: waited for until rewritten past it
+        self.rewrite = (3, [12, 7, 9, 5], self.ENDED + 1, [100, 0, 30, 1], [7, 7, 7, 7])
+        fields, marks, problems = self.window(([9, 5, 7, 4], self.ENDED - 10 ** 9),
+                                              ([9, 5, 7, 4], self.ENDED - 10 ** 6))
+        self.assertEqual((problems, self.sleeps), ([], 3))
+        self.assertEqual(marks, dict(placement="3-2-2-1"))
+        self.assertEqual(fields["placement"], dict(by="accepted", signature="3-2-2-1",
+                                                   accepted={"0": 3, "1": 2, "2": 2, "3": 1}))
+        self.assertEqual(fields["owners"]["0"], dict(accepted=3, received_bytes=100, sent_bytes=7))
+        self.assertEqual((fields["accepted"], fields["connections"], fields["flags"]), (8, 8, []))
+        self.assertEqual(fields["wait_seconds"], round(3 * guest_module.STATS_POLL, 3))
+        # as many accepted as the run opened, or a flag (not a problem)
+        fields, marks, problems = self.window(([0, 0], self.ENDED - 1), ([5, 4], self.ENDED + 1))
+        self.assertEqual((problems, marks, fields["flags"]),
+                         ([], dict(placement="5-4"), ["9 connections accepted in the window, the point's run "
+                                                      "opened 8"]))
+
+    def test_no_statistics_file_leaves_the_point_to_the_observer(self):
+        fields, marks, problems = self.window(None)
+        self.assertEqual((problems, marks, self.sleeps), ([], {}, 0))
+        self.assertEqual((fields["owners"], fields["unknown"]), (None, "the server wrote no statistics"))
+
+    def test_statistics_at_one_boundary_only_are_a_problem(self):
+        self.assertEqual(self.hook.end(None, "w", None)[1], [])
+        owner_stats(self.path, [1], self.ENDED + 1)
+        fields, problems = self.hook.end(None, "w", None)
+        self.assertEqual(problems, ["the owners' statistics were not written at the window's beginning and at its end"])
+        self.assertEqual(self.hook.complete(fields, dict(concurrency=1))[1], {})
+        state = self.hook.read()
+        self.path.unlink()
+        fields, problems = self.hook.end(None, "w", state)
+        self.assertEqual(problems, ["the owners' statistics were written at the window's beginning and not at its end"])
+
+    def test_statistics_not_rewritten_in_time_are_a_problem(self):
+        fields, marks, problems = self.window(([1, 1], self.ENDED - 5), ([2, 2], self.ENDED))
+        self.assertEqual(problems, [f"the owners' statistics were not rewritten within "
+                                    f"{guest_module.STATS_REWRITE_SECONDS} s of the window's end"])
+        self.assertEqual((marks, fields["owners"]), ({}, None))
+        # it polled up to the bound, no longer
+        self.assertGreaterEqual(self.monotonic, guest_module.STATS_REWRITE_SECONDS)
+        self.assertLess(self.monotonic, guest_module.STATS_REWRITE_SECONDS + 2 * guest_module.STATS_POLL)
+
+    def test_counts_that_went_back_or_another_owner_count_are_problems(self):
+        fields, marks, problems = self.window(([5, 5], self.ENDED - 5), ([6, 4], self.ENDED + 5))
+        self.assertEqual((problems, marks), (["the owners' statistics: owner 1: accepted went back by 1"], {}))
+        fields, marks, problems = self.window(([5, 5], self.ENDED - 5), ([6, 6, 0], self.ENDED + 5))
+        self.assertEqual((problems, marks), (["the owners' statistics list 2 owners at the window's beginning, 3 at "
+                                              "its end"], {}))
+        # an unreadable file raises: the hook fails its point
+        self.path.write_text(json.dumps(dict(owners=[dict(accepted="1", received_bytes=0, sent_bytes=0)])))
+        with self.assertRaisesRegex(ValueError, "unreadable owners"):
+            self.hook.read()
+
 
 class MeasureContractTest(unittest.TestCase):
     def setUp(self):
@@ -341,7 +488,7 @@ class MeasureContractTest(unittest.TestCase):
         self.ctx = SimpleNamespace(work=self.tmp, paths={"roots": {k: str(self.tmp) for k in ("guest", "workload", "load")}},
                                    cpus={"peer": [11, 17, 23, 29]}, server_address="198.18.0.9",
                                    config={"measure": load.settings(), "ports": {"http": 9308},
-                                           "seconds": {"request": 5}}, client_argv=self.client_argv,
+                                           "seconds": {"request": 5}, "stock": False}, client_argv=self.client_argv,
                                    record_measure_window=self.window, measure_results=self.results, load_hook=None)
 
     def client_argv(self, argv, cpus=None):
@@ -564,6 +711,10 @@ class MeasureContractTest(unittest.TestCase):
                                      late_sends=0, late_fraction=0.0, unsent=0, unsent_fraction=0.0,
                                      unsent_capped=False, send_lag=SEND_LAG, validity=[]),
                         deviation=False, deviation_checks=[])
+                # no statistics file (the fake server writes none): recorded, the point not marked by it
+                stats = self.points[-1].pop("owner_stats")
+                self.assertEqual((stats["path"], stats["owners"], stats["unknown"]),
+                                 (str(self.tmp / "stats.json"), None, "the server wrote no statistics"))
                 self.assertEqual(self.points[-1], expected)
                 self.assertEqual([event[1] for event in self.events if event[0] == "run"][-1],
                                  f"id-{mode}-{concurrency}-window")
@@ -1084,8 +1235,16 @@ class WholeCaseTest(unittest.TestCase):
         (point,) = result["results"]["points"]
         observed, bound = point.pop("observe"), point.pop("client_bound")
         self.assertEqual((sorted(observed["client"]), bound), (["bound", "cpus", "load", "peer", "threshold"], False))
-        # the fake searchd runs no owner thread: its placement is unknown
-        self.assertEqual((point.pop("placement"), observed["placement"]["unknown"]), (None, "no owner thread"))
+        # placed by the owners' statistics: the fake Xylem opens no connection, so its one owner accepted none;
+        # the fake searchd runs no owner thread
+        stats = point.pop("owner_stats")
+        self.assertEqual((point.pop("placement"), stats["placement"], stats["flags"]),
+                         ("0", dict(by="accepted", signature="0", accepted={"0": 0}),
+                          ["0 connections accepted in the window, the point's run opened 1"]))
+        self.assertEqual(stats["owners"], {"0": dict(accepted=0, received_bytes=0, sent_bytes=0)})
+        self.assertLess(stats["wait_seconds"], guest_module.STATS_REWRITE_SECONDS)
+        self.assertEqual((point.pop("placement_threads"), observed["placement"]["by"],
+                          observed["placement"]["threads"]["unknown"]), (None, "marked", "no owner thread"))
         # from the fake guest's idle /proc/stat and /proc/schedstat and its ss, whatever the host does
         self.assertEqual({cpu: row["busy"] for cpu, row in observed["client"]["cpus"].items()}, {"9": 0.0})
         self.assertEqual((observed["connections"]["exit_status"], observed["connections"]["flows"]), (0, []))
@@ -1162,9 +1321,11 @@ class WholeCaseTest(unittest.TestCase):
         self.assertEqual([(p["mode"], p.get("client_bound"), p["observe"]["client"]["bound"]) for p in points],
                          ([("closed-loop", False, False)] * 4 + [("poisson", None, None)]) * 2)
         self.assertTrue(all("client_bound" not in p for p in (points[4], points[9])))
-        # every point, open loop too, is placed: the fake searchd runs no owner thread
-        self.assertEqual([(p["placement"], p["observe"]["placement"]["unknown"]) for p in points],
-                         [(None, "no owner thread")] * 10)
+        # every point, open loop too, is placed by the owners' statistics (the fake Xylem opens no
+        # connection); the fake searchd runs no owner thread
+        self.assertEqual([(p["placement"], p["placement_threads"], p["observe"]["placement"]["by"]) for p in points],
+                         [("0", None, "marked")] * 10)
+        self.assertEqual(result["results"]["summary"][1]["by_placement"][0]["placement"], "0")
         self.assertEqual(sorted(points[4]["observe"]["client"]["cpus"]["9"]),
                          ["busy", "busy_rq_cpu_time", "busy_ticks", "by", "irq", "softirq"])
 
