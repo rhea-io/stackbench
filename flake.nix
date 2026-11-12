@@ -133,7 +133,7 @@
 
             benchmarks = {
               haproxy = {
-                inherit (haproxy) default linux gvisor tas vpp fstack seastar mtcp ix demikernel caladan stock source tests;
+                inherit (haproxy) default linux gvisor tas vpp fstack seastar mtcp ix demikernel caladan ntcp stock source tests;
                 make = haproxy.makeHaproxy;
               };
               knot = {
