@@ -184,6 +184,17 @@ static struct handle *connection(int fd)
     if (h && !h->c) { fail(ENOTCONN); return NULL; }
     return h;
 }
+/* tcp_get_status() of <h>'s connection, which is -EINPROGRESS in every state
+ * before ESTABLISHED. There is no lem_connect(): every connection was
+ * accepted, and tcp_queue_recv() queues one for tcp_accept() as soon as
+ * tcp_rx_listener() has answered its SYN, in SYN_RECEIVED. Linux accepts only
+ * established connections, so none is in progress (getpeername names the
+ * peer, SO_ERROR is 0). */
+static int accepted_status(struct handle *h)
+{
+    int status = tcp_get_status(h->c);
+    return status == -EINPROGRESS ? 0 : status;
+}
 static struct handle *allocate(void)
 {
     if (worker()) return NULL;
@@ -420,8 +431,8 @@ int lem_getpeername(int fd, struct sockaddr *addr, socklen_t *len)
 {
     struct handle *h = connection(fd);
     if (!h) return -1;
-    int ret = tcp_get_status(h->c);
-    if (ret) return result(ret == -EINPROGRESS ? -ENOTCONN : ret);
+    int ret = accepted_status(h);
+    if (ret) return result(ret);
     return address_out(tcp_remote_addr(h->c), addr, len);
 }
 int lem_fcntl(int fd, int cmd, ...)
@@ -456,7 +467,7 @@ int lem_getsockopt(int fd, int level, int option, void *value, socklen_t *len)
     int v;
     if (level == IPPROTO_TCP) v = 1;
     else switch (option) {
-    case SO_ERROR: v = h->c ? -tcp_get_status(h->c) : 0; break;
+    case SO_ERROR: v = h->c ? -accepted_status(h) : 0; break;
     case SO_TYPE: v = SOCK_STREAM; break;
     case SO_DOMAIN: v = AF_INET; break;
     case SO_PROTOCOL: v = IPPROTO_TCP; break;
