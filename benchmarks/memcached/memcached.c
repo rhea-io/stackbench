@@ -116,6 +116,9 @@ struct conn_table {
     size_t size;
 };
 static struct conn_table *conn_tables;
+/* The connections each executor accepted ("stats owners"), by thread_baseid;
+ * protected by STATS_LOCK, which conn_new takes anyway. */
+static uint64_t *owner_accepted;
 static struct conn_table *conn_table_for(LIBEVENT_THREAD *owner) {
     return &conn_tables[owner ? owner->thread_baseid + 1 : 0];
 }
@@ -442,7 +445,8 @@ bool rbuf_switch_to_malloc(conn *c) {
 
 static void conn_init(void) {
     conn_tables = calloc(settings.num_threads + 1, sizeof(*conn_tables));
-    if (!conn_tables) abort();
+    owner_accepted = calloc(settings.num_threads, sizeof(*owner_accepted));
+    if (!conn_tables || !owner_accepted) abort();
     for (int i = 0; i <= settings.num_threads; i++)
         pthread_mutex_init(&conn_tables[i].lock, NULL);
 }
@@ -789,6 +793,7 @@ conn *conn_new(const int sfd, enum conn_states init_state,
     if (reserved) pending_accepts--;
     stats_state.curr_conns++;
     if (init_state == conn_listening) stats_state.listener_conns++;
+    else if (owner && IS_TCP(transport)) owner_accepted[owner->thread_baseid]++;
     stats.total_conns++;
     STATS_UNLOCK();
 
@@ -2200,6 +2205,28 @@ void process_stats_conns(ADD_STAT add_stats, void *c) {
             }
         }
         mutex_unlock(&table->lock);
+    }
+}
+
+/* The TCP connections each executor accepted since the start, and the
+ * executor serving this connection (`self`): a client counting a window's
+ * connections per owner subtracts its own query's. */
+void process_stats_owners(ADD_STAT add_stats, void *c) {
+    char key_str[STAT_KEY_LEN];
+    char val_str[STAT_VAL_LEN];
+    int klen = 0, vlen = 0;
+    const conn *self = c;
+    uint64_t accepted[settings.num_threads];
+
+    assert(add_stats);
+    STATS_LOCK();
+    memcpy(accepted, owner_accepted, sizeof(accepted));
+    STATS_UNLOCK();
+    if (self->thread) {
+        APPEND_STAT("self", "%d", self->thread->thread_baseid);
+    }
+    for (int owner = 0; owner < settings.num_threads; owner++) {
+        APPEND_NUM_STAT(owner, "accepted", "%llu", (unsigned long long)accepted[owner]);
     }
 }
 

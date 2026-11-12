@@ -800,6 +800,8 @@ static void process_stat(conn *c, token_t *tokens, const size_t ntokens) {
         return;
     } else if (strcmp(subcommand, "conns") == 0) {
         process_stats_conns(&append_stats, c);
+    } else if (strcmp(subcommand, "owners") == 0) {
+        process_stats_owners(&append_stats, c);
 #ifdef EXTSTORE
     } else if (strcmp(subcommand, "extstore") == 0) {
         process_extstore_stats(&append_stats, c);

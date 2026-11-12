@@ -73,6 +73,22 @@ def owners(host, port, threads):
     assert all(0 <= int(f[b"owner"]) < threads for f in fields.values()), fields
 
 
+def accepted(host, port, threads, opened):
+    """stats owners counts every TCP connection accepted, this one too, per owner, and names
+    the owner serving it."""
+    fields = {}
+    with connect(host, port) as s:
+        s.sendall(b"stats owners\r\n")
+        while (response := line(s)) != b"END\r\n":
+            prefix, key, value = response[:-2].split(b" ")
+            assert prefix == b"STAT", response
+            fields[key] = int(value)
+    assert sorted(fields) == sorted([b"self"] + [b"%d:accepted" % i for i in range(threads)]), fields
+    assert 0 <= fields[b"self"] < threads, fields
+    assert sum(fields[b"%d:accepted" % i] for i in range(threads)) == opened + 1, (opened, fields)
+    assert fields[b"%d:accepted" % fields[b"self"]] >= 1, fields
+
+
 def features(host, port, restricted):
     commands = (b"watch", b"lru_crawler metadump all", b"lru_crawler mgdump all")
     for cmd in commands:
@@ -318,6 +334,8 @@ def main():
                 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                     list(pool.map(client, range(16)))
                 owners(args.host, port, 4)
+                # the startup probe's, the clients' and owners()'s
+                accepted(args.host, port, 4, 1 + 16 * 2 + 1)
                 features(args.host, port, args.restricted)
                 # Exercise native hash maintenance and its cooperative pause /
                 # resume handshake before shutting down with sockets queued.
