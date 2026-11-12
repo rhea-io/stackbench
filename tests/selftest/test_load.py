@@ -550,7 +550,10 @@ class SweepTest(unittest.TestCase):
                                           offered_rate=450.0, n=1, valid=1, windows=["a-poisson-32"],
                                           throughput_rps=dict(median=400.0, min=400.0, max=400.0),
                                           p50_us=dict(median=1, min=1, max=1), p99_us=dict(median=2, min=2, max=2),
-                                          p999_us=dict(median=3, min=3, max=3)))
+                                          p999_us=dict(median=3, min=3, max=3),
+                                          by_placement=[dict(placement=None, n=1, valid=1, windows=["a-poisson-32"],
+                                                             throughput_rps=dict(median=400.0, min=400.0, max=400.0),
+                                                             p99_us=dict(median=2, min=2, max=2))]))
 
     def test_repetitions(self):
         self.ctx.config["measure"] = load.settings(3)
@@ -604,6 +607,32 @@ class SweepTest(unittest.TestCase):
         self.sweep()
         self.assertEqual({k: self.results["summary"][0][k] for k in ("n", "valid", "throughput_rps", "p999_us")},
                          dict(n=1, valid=0, throughput_rps=None, p999_us=None))
+
+    def test_repetitions_are_summarized_by_their_placement_too(self):
+        # a hook's placement mark: r1 and r3 of the closed loop at 8 on three owners, r2 on four
+        class Placing(load.StackHook):
+            key = "observe"
+
+            def complete(self, fields, point):
+                placement = "3/4 active" if point["window"] in ("a-closed-loop-8-r1", "a-closed-loop-8-r3") \
+                    else "4/4 active"
+                return fields, dict(placement=placement), []
+        self.ctx.config["measure"] = load.settings(3)
+        self.ctx.load_hook = Placing()
+        self.outcomes["a-closed-loop-8-r1-window"] = (0, result(throughput=1000.0))
+        self.outcomes["a-closed-loop-8-r2-window"] = (0, result(throughput=2000.0))
+        self.outcomes["a-closed-loop-8-r3-window"] = (0, result(throughput=600.0, timed_out=1))
+        self.assertEqual(self.sweep(), ["a-closed-loop-8-r3 window: errors 0, timed_out 1, failed 0, completed 10"])
+        self.assertEqual([p["placement"] for p in self.results["points"][3:]], ["3/4 active", "4/4 active",
+                                                                               "3/4 active"])
+        entry = self.results["summary"][1]
+        # beside the median over every valid repetition
+        self.assertEqual(entry["throughput_rps"], dict(median=1500.0, min=1000.0, max=2000.0))
+        self.assertEqual(entry["by_placement"], [
+            dict(placement="3/4 active", n=2, valid=1, windows=["a-closed-loop-8-r1", "a-closed-loop-8-r3"],
+                 throughput_rps=dict(median=1000.0, min=1000.0, max=1000.0), p99_us=dict(median=2, min=2, max=2)),
+            dict(placement="4/4 active", n=1, valid=1, windows=["a-closed-loop-8-r2"],
+                 throughput_rps=dict(median=2000.0, min=2000.0, max=2000.0), p99_us=dict(median=2, min=2, max=2))])
 
     def test_fixed_open_loop_rates(self):
         self.ctx.config["measure"] = load.settings(2, dict(b=300.0))

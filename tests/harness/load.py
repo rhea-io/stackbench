@@ -23,7 +23,9 @@ A closed loop's throughput and mean latency are the median of its valid
 repetitions; the open loop's rate and sizing derive from those. The results'
 `summary` has per point (workload, mode, concurrency, rate source) its
 repetitions, the valid ones, and the median, min and max over the valid ones
-of throughput and latency percentiles. Every open-loop point says where its
+of throughput and latency percentiles, and `by_placement`: the same per
+`placement` mark of its repetitions (a StackHook's, e.g. observe.py's; None
+without one), with PLACEMENT_METRICS. Every open-loop point says where its
 rate came from: `rate_source` "case-peak" or "fixed".
 
 Every run is judged from Xylem's JSON (its verdict, validity checks,
@@ -80,6 +82,8 @@ FIXED_SUFFIX = "-fixed"
 MAX_REPEATS = 10
 # What the results' summary gives the median, min and max of.
 SUMMARY_METRICS = ("throughput_rps", "p50_us", "p99_us", "p999_us")
+# ... and per placement of a point's repetitions.
+PLACEMENT_METRICS = ("throughput_rps", "p99_us")
 # An open loop's connections over the requests it keeps in flight (rate x latency).
 OPEN_LOOP_HEADROOM = 4
 # Xylem's dispatch of a closed loop and of an open loop.
@@ -347,13 +351,25 @@ def describe(found, log):
 def point_summary(key, points):
     """The results' summary of one point (key: workload name, mode, concurrency, rate source) from
     its repetitions' records: their count `n`, the `valid` ones' count and their windows, and per
-    SUMMARY_METRICS the median, min and max over the valid ones (None without one)."""
+    SUMMARY_METRICS the median, min and max over the valid ones (None without one); in
+    `by_placement` the same per placement mark (in order of appearance) with PLACEMENT_METRICS."""
     name, mode, concurrency, source = key
-    valid = [point for point in points if point["valid"]]
     entry = dict(workload=name, mode=mode, concurrency=concurrency, rate_source=source,
-                 offered_rate=points[0]["offered_rate"], n=len(points), valid=len(valid),
-                 windows=[point["window"] for point in points])
-    for metric in SUMMARY_METRICS:
+                 offered_rate=points[0]["offered_rate"], **spread(points, SUMMARY_METRICS))
+    groups = {}
+    for point in points:
+        groups.setdefault(point.get("placement"), []).append(point)
+    entry["by_placement"] = [dict(placement=placement, **spread(group, PLACEMENT_METRICS))
+                             for placement, group in groups.items()]
+    return entry
+
+
+def spread(points, metrics):
+    """Of repetitions' records `points`: their count `n`, the `valid` ones' count, their windows,
+    and per `metrics` the median, min and max over the valid ones (None without one)."""
+    valid = [point for point in points if point["valid"]]
+    entry = dict(n=len(points), valid=len(valid), windows=[point["window"] for point in points])
+    for metric in metrics:
         values = [point[metric] for point in valid]
         entry[metric] = dict(median=statistics.median(values), min=min(values), max=max(values)) if values else None
     return entry

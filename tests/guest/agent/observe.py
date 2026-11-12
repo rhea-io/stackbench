@@ -15,9 +15,11 @@ a status file (ntcp) each connection gets the owner its flow belongs to
 completed request, and how busy each load CPU (load.load_threads) was, with its irq and
 softirq ticks. In a closed loop, a load CPU at least CLIENT_BOUND busy marks the point
 client_bound and is a deviation of the window (the comparison there may be limited by the
-client), not a problem. An open-loop point is never marked: Xylem's pacing spins its load
-CPUs busy whatever the load, and its arrival conformance (load.arrival) is what tells there
-whether the client kept up.
+client), not a problem. An open-loop point is never marked client_bound: Xylem's pacing spins
+its load CPUs busy whatever the load, and its arrival conformance (load.arrival) is what tells
+there whether the client kept up. Each point, either mode, is also marked with its window's
+`placement` signature (placement_of(); the results' summary groups repetitions by it): on ntcp
+its connections per owner, elsewhere how many owner threads were active.
 
 NtcpCounters (ntcp; the point record's "stack"): an owner counter snapshot at both
 boundaries (stacks.native.snapshot), the per-owner deltas of every counter and refusal, and
@@ -65,6 +67,10 @@ LIMITED = ("handoffs_dropped", "listen_drops")
 # the input frames retained now. They rise and fall in a window; every other counter only grows.
 GAUGES = ("time_wait_connections", "retained_input")
 SNAPSHOT_POLL = 0.02
+# Manticore's socket-mux owner threads (comm owner_<k>), and the share of a window one must have
+# run to count as active in its placement.
+OWNER_THREAD = re.compile(r"owner_\d+")
+ACTIVE_OWNER = 0.1
 IPV4 = re.compile(r"(\d+\.\d+\.\d+\.\d+):(\d+)")
 
 
@@ -233,6 +239,30 @@ def placement(status, flows):
     return counts, None
 
 
+def placement_of(fields):
+    """Where a window's load went, from Observer.end()'s `fields`: on a stack that keeps a
+    status file (ntcp) its connections per owner, the counts sorted down as `signature`
+    ("3-3-1-1"); elsewhere the owner threads (OWNER_THREAD) that ran at least ACTIVE_OWNER of
+    the window ("3/4 active"; one that disappeared in it is not active). The signature is
+    None, and `unknown` says why, where the window does not tell."""
+    connections = fields["connections"]
+    if "owners" in connections:
+        owners = connections["owners"]
+        if owners is None:
+            return dict(by="connections", signature=None, unknown=connections["owners_unknown"])
+        return dict(by="connections", signature="-".join(map(str, sorted(owners.values(), reverse=True))),
+                    owners=owners)
+    rows = [row for row in fields["threads"] if OWNER_THREAD.fullmatch(row["comm"])]
+    if not rows:
+        return dict(by="owner_threads", signature=None, unknown="no owner thread")
+    share = {str(row["tid"]): dict(comm=row["comm"], share=round(row["run_ns"] / (fields["seconds"] * 1e9), 3),
+                                   state=row["state"]) for row in rows}
+    active = sorted(row["comm"] for row in rows if row["state"] != "disappeared"
+                    and row["run_ns"] >= ACTIVE_OWNER * fields["seconds"] * 1e9)
+    return dict(by="owner_threads", signature=f"{len(active)}/{len(rows)} active", threshold=ACTIVE_OWNER,
+                active=active, threads=share)
+
+
 # -- hooks ----------------------------------------------------------------------
 
 class Observer(load.StackHook):
@@ -329,7 +359,8 @@ class Observer(load.StackHook):
     def complete(self, fields, point):
         """The client's TCP segments per completed request and the busy fraction of each load CPU;
         in a closed loop, one at least CLIENT_BOUND busy marks the point client_bound, a deviation
-        of its window. An open loop's point is not marked (client bound None, no threshold)."""
+        of its window. An open loop's point is not marked so (client bound None, no threshold).
+        Either's placement mark is the window's placement_of() signature."""
         completed = point["completed"]
         counters = fields["client_tcp"]["counters"]
         fields["client_tcp"]["per_request"] = {name: counters[name] / completed if completed else None
@@ -341,13 +372,14 @@ class Observer(load.StackHook):
                       threshold=CLIENT_BOUND if closed else None)
         client["cpus"] = {str(cpu): busy(fields["cpus"][str(cpu)], fields["cpus"][str(cpu)]["schedstat"],
                                          fields["seconds"]) for cpu in client["load"]}
+        fields["placement"] = placement_of(fields)
         if not closed:
             client["bound"] = None
-            return fields, {}, []
+            return fields, dict(placement=fields["placement"]["signature"]), []
         bound = [dict(phase="window", kind="client_bound", cpu=int(cpu), busy=row["busy"], by=row["by"])
                  for cpu, row in client["cpus"].items() if row["busy"] is not None and row["busy"] >= CLIENT_BOUND]
         client["bound"] = bool(bound)
-        return fields, dict(client_bound=bool(bound)), bound
+        return fields, dict(client_bound=bool(bound), placement=fields["placement"]["signature"]), bound
 
 
 def deltas(before, after, name, owner, problems):

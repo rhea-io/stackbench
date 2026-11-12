@@ -1084,6 +1084,8 @@ class WholeCaseTest(unittest.TestCase):
         (point,) = result["results"]["points"]
         observed, bound = point.pop("observe"), point.pop("client_bound")
         self.assertEqual((sorted(observed["client"]), bound), (["bound", "cpus", "load", "peer", "threshold"], False))
+        # the fake searchd runs no owner thread: its placement is unknown
+        self.assertEqual((point.pop("placement"), observed["placement"]["unknown"]), (None, "no owner thread"))
         # from the fake guest's idle /proc/stat and /proc/schedstat and its ss, whatever the host does
         self.assertEqual({cpu: row["busy"] for cpu, row in observed["client"]["cpus"].items()}, {"9": 0.0})
         self.assertEqual((observed["connections"]["exit_status"], observed["connections"]["flows"]), (0, []))
@@ -1160,6 +1162,9 @@ class WholeCaseTest(unittest.TestCase):
         self.assertEqual([(p["mode"], p.get("client_bound"), p["observe"]["client"]["bound"]) for p in points],
                          ([("closed-loop", False, False)] * 4 + [("poisson", None, None)]) * 2)
         self.assertTrue(all("client_bound" not in p for p in (points[4], points[9])))
+        # every point, open loop too, is placed: the fake searchd runs no owner thread
+        self.assertEqual([(p["placement"], p["observe"]["placement"]["unknown"]) for p in points],
+                         [(None, "no owner thread")] * 10)
         self.assertEqual(sorted(points[4]["observe"]["client"]["cpus"]["9"]),
                          ["busy", "busy_rq_cpu_time", "busy_ticks", "by", "irq", "softirq"])
 

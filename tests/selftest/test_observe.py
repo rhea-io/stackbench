@@ -314,7 +314,10 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(fields["client"]["cpus"]["2"]["by"], "rq_cpu_time")
         self.assertEqual((fields["client"]["cpus"]["2"]["busy_ticks"], fields["client"]["cpus"]["2"]["softirq"]),
                          (1.0, 10))
-        self.assertEqual((marks, deviations, fields["client"]["bound"]), (dict(client_bound=False), [], False))
+        self.assertEqual((marks, deviations, fields["client"]["bound"]),
+                         (dict(client_bound=False, placement=None), [], False))
+        # searchd alone: no owner thread to place the load by
+        self.assertEqual(fields["placement"], dict(by="owner_threads", signature=None, unknown="no owner thread"))
         (row,) = fields["threads"]
         self.assertEqual((row["comm"], row["state"], row["run_ns"], row["wait_ns"]), ("searchd", "kept", 800, 20))
         connections = fields["connections"]
@@ -348,7 +351,7 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(fields["schedstat_version"], None)
         _, marks, deviations = observer.complete(fields, dict(completed=0, concurrency=1, mode="closed-loop"))
         self.assertEqual(fields["client_tcp"]["per_request"], dict.fromkeys(observe.PER_REQUEST))
-        self.assertEqual(marks, dict(client_bound=True))
+        self.assertEqual(marks, dict(client_bound=True, placement=None))
         self.assertEqual(deviations, [dict(phase="window", kind="client_bound", cpu=2, busy=90 / 91, by="ticks")])
         self.assertEqual((fields["client"]["bound"], fields["client"]["threshold"]), (True, observe.CLIENT_BOUND))
 
@@ -360,11 +363,51 @@ class HooksTest(unittest.TestCase):
             (self.proc / "stat").write_text(STAT.replace("cpu2 9 9 9 9 9 9 9 9", "cpu2 99 9 9 10 9 9 19 9"))
         observer, (fields, _) = self.observe(FakeSystem(self.tmp, [7]), during=during)
         _, marks, deviations = observer.complete(fields, dict(completed=10, concurrency=1, mode="poisson"))
-        self.assertEqual((marks, deviations), ({}, []))
+        # not client_bound, but placed like a closed loop's point
+        self.assertEqual((marks, deviations), (dict(placement=None), []))
+        self.assertEqual(fields["placement"], dict(by="owner_threads", signature=None, unknown="no owner thread"))
         client = fields["client"]
         self.assertEqual((client["bound"], client["threshold"], client["load"]), (None, None, [2]))
         self.assertEqual(client["cpus"]["2"], dict(busy=100 / 101, by="ticks", busy_ticks=100 / 101,
                                                    busy_rq_cpu_time=None, irq=0, softirq=10))
+
+    def test_the_placement_of_a_window_by_its_active_owner_threads(self):
+        # owners 0, 2 and 3 run most of the 10 s window, owner 1 under ACTIVE_OWNER of it; one that
+        # disappeared is not active; other threads do not count
+        self.ctx.native = {}
+        for tid, comm in ((8, "owner_0"), (9, "owner_1"), (10, "owner_2"), (11, "owner_3"), (12, "owner_4"),
+                          (13, "Timer")):
+            task(self.proc, 7, tid, comm, 1, 0, 0)
+        system = FakeSystem(self.tmp, [7])
+        observer = observe.Observer(system, CLIENT_PCI)
+        state = observer.begin(self.ctx, "w")
+        for tid, comm, run in ((8, "owner_0", 9e9), (9, "owner_1", 0.99e9), (10, "owner_2", 1e9),
+                               (11, "owner_3", 8e9), (13, "Timer", 9e9)):
+            task(self.proc, 7, tid, comm, 1, int(run), 0)
+        shutil.rmtree(self.proc / "7/task/12")
+        fields, problems = observer.end(self.ctx, "w", state)
+        fields["seconds"] = 10.0
+        # an open loop's point is placed too, though never client_bound
+        for mode, expected in (("closed-loop", dict(client_bound=False)), ("poisson", {})):
+            with self.subTest(mode=mode):
+                _, marks, _ = observer.complete(fields, dict(completed=10, concurrency=1, mode=mode))
+                self.assertEqual(marks, dict(expected, placement="3/5 active"))
+                placement = fields["placement"]
+                self.assertEqual((placement["by"], placement["threshold"], placement["active"]),
+                                 ("owner_threads", observe.ACTIVE_OWNER, ["owner_0", "owner_2", "owner_3"]))
+                self.assertEqual(placement["threads"]["9"], dict(comm="owner_1", share=0.099, state="kept"))
+                self.assertEqual(placement["threads"]["12"]["state"], "disappeared")
+                json.dumps(fields)
+
+    def test_the_placement_of_an_ntcp_window_by_its_connections_per_owner(self):
+        rows = [dict(tid=8, comm="owner_0", run_ns=10 ** 10, state="kept")]
+        fields = dict(seconds=10.0, threads=rows, connections=dict(owners={"0": 1, "1": 3, "2": 0, "3": 3}))
+        self.assertEqual(observe.placement_of(fields), dict(by="connections", signature="3-3-1-0",
+                                                            owners={"0": 1, "1": 3, "2": 0, "3": 3}))
+        # an ntcp window whose owners are unknown is not placed by its threads
+        fields["connections"] = dict(owners=None, owners_unknown="the server wrote no status")
+        self.assertEqual(observe.placement_of(fields), dict(by="connections", signature=None,
+                                                            unknown="the server wrote no status"))
 
     def test_a_client_vf_without_irqs_is_a_problem(self):
         self.ctx.native = {}
