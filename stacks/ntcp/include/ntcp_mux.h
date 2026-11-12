@@ -8,12 +8,13 @@
  *    "address": "198.18.0.1", "owners": 4, "peer": "198.18.0.2",
  *    "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500,
  *    "cpus": [0, 1, 2, 3], "max_connections": 1024, "eal_args": [],
- *    "status": "/run/ntcp-status.json"}
+ *    "status": "/run/ntcp-status.json", "flush": "deferred" | "immediate"}
  *
  * "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
  * required; "pci" is required for, and only allowed with, "dpdk", "peer" for
- * and with "loopback-pair"; "gateway", "cpus", "eal_args" and "status" are
- * optional; unknown keys are errors.
+ * and with "loopback-pair"; "gateway", "cpus", "eal_args", "status" and
+ * "flush" (default "deferred", see Execution) are optional; unknown keys are
+ * errors.
  *
  * The owners share "address": ntcp divides its TCP flows among them by the
  * Toeplitz hash of the 4-tuple through a table of owners (ntcp-native's
@@ -54,7 +55,9 @@
  * shim's own counts: the epoll_waits that returned events, by how many
  * (1, 2, 3, 4, 5-8, 9-16, 17+), those that returned none, the writes
  * deferred to the next flush, the drives that took deferred writes
- * out and the closes that aborted their connection (SO_LINGER). A port is served once every owner lists it. A status file that
+ * out and the closes that aborted their connection (SO_LINGER); the status
+ * names the configuration's "flush". A port is served once every owner
+ * lists it. A status file that
  * cannot be written fails ntcp_mux_init, ntcp_mux_thread_init and
  * ntcp_mux_thread_fini, and a listen or close whose change it cannot
  * record, with its errno.
@@ -69,6 +72,9 @@
  * it is the first since the last flush; later ones wait for the next
  * ntcp_mux_epoll_wait, ntcp_mux_sync, ntcp_mux_shutdown or ntcp_mux_close, or
  * the next blocking wait, so a round of writes costs two transmit passes.
+ * With "flush": "immediate", a diagnostic of what that deferral costs, every
+ * write that ntcp accepts is driven onto the wire at once (one transmit pass
+ * per write) and none waits.
  *
  * Descriptors. Sockets and epoll instances are small non-negative integers in
  * a namespace of the owner thread alone: they are not Linux descriptors, and

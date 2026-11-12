@@ -670,6 +670,10 @@ fn a_malformed_configuration_is_einval() {
             &LOOPBACK.replace("\"198.18.0.2\"", "\"localhost\""),
         ),
         ("unknown", &LOOPBACK.replace("\"mtu\"", "\"mtus\"")),
+        (
+            "flush",
+            &LOOPBACK.replace("\"mtu\"", "\"flush\": \"eager\", \"mtu\""),
+        ),
     ] {
         assert_eq!(init(name, text), -libc::EINVAL, "{name}");
         assert_eq!(ntcp_mux_owner_count(), 0);
@@ -2975,6 +2979,7 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         serde_json::json!({"requested": false, "active": false})
     );
     assert_eq!(end["build"]["debug_assertions"], cfg!(debug_assertions));
+    assert_eq!(end["flush"], "deferred");
     let members = end["members"].as_array().unwrap();
     assert_eq!(members.len(), OWNERS + 1);
     // The loopback link segments nothing: every owner's budget is the same.
@@ -3191,6 +3196,165 @@ fn the_shim_counts_its_deferred_writes_and_the_events_of_each_epoll_wait() {
     assert_eq!(end["members"][1]["shim"]["epoll_waits"], 0);
     assert_eq!(end["members"][1]["shim"]["empty_epoll_waits"], 0);
     std::fs::remove_file(&path).unwrap();
+}
+
+/// Owner 0 accepts two connections of the peer and, in one pass over an
+/// epoll_wait that finds both writable, writes a byte to each ("1" first,
+/// "2" second); then it drives no more until the peer has looked for
+/// 300 ms. Returns what the peer received in those 300 ms, sorted, and the
+/// status file once the owners finished. `flush`: the configuration's
+/// "flush", if it names one.
+fn a_round_of_two_writes(
+    name: &str,
+    port: u16,
+    flush: Option<&str>,
+) -> (Vec<u8>, serde_json::Value) {
+    const LISTENER: u64 = 100;
+    let path = status_path(name);
+    let mut config = shared(1, 8, &path);
+    if let Some(mode) = flush {
+        let end = config.rfind('}').unwrap();
+        config.replace_range(end.., &format!(r#", "flush": "{mode}"}}"#));
+    }
+    let (ready_tx, ready_rx) = channel();
+    let (written_tx, written_rx) = channel();
+    let (checked_tx, checked_rx) = channel();
+    let (flushed_tx, flushed_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    let (window_tx, window_rx) = channel();
+    owners_config(
+        name,
+        &config,
+        vec![
+            Box::new(move || {
+                let listener = tcp_socket(libc::SOCK_NONBLOCK);
+                assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, port), 0);
+                assert_eq!(ntcp_mux_listen(listener, 16), 0);
+                let epfd = ntcp_mux_epoll_create();
+                assert!(epfd >= 0);
+                assert_eq!(
+                    epoll_ctl(epfd, libc::EPOLL_CTL_ADD, listener, EPOLLIN, LISTENER),
+                    0
+                );
+                ready_tx.send(()).unwrap();
+                let mut accepted = Vec::new();
+                let start = Instant::now();
+                while accepted.len() < 2 {
+                    if !epoll_wait(epfd, 100).is_empty() {
+                        loop {
+                            let (new, _) = accept(listener, libc::SOCK_NONBLOCK);
+                            if new == -libc::EAGAIN {
+                                break;
+                            }
+                            assert!(new >= 0, "accept: {new}");
+                            accepted.push(new);
+                        }
+                    }
+                    assert!(start.elapsed() < PATIENCE, "accepted {accepted:?}");
+                }
+                assert_eq!(accepted.len(), 2);
+                for (index, &fd) in accepted.iter().enumerate() {
+                    // No Nagle: only the flush decides when a byte leaves.
+                    assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
+                    assert_eq!(
+                        epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLOUT, index as u64),
+                        0
+                    );
+                }
+                // Both connections are ready in one pass: a write to each.
+                let ready = epoll_wait(epfd, 0);
+                assert_eq!(ready.len(), 2, "{ready:?}");
+                for (byte, &(_, index)) in [b"1", b"2"].into_iter().zip(&ready) {
+                    assert_eq!(write(accepted[index as usize], byte), 1);
+                }
+                written_tx.send(()).unwrap();
+                // Not driving until the peer looked.
+                checked_rx.recv().unwrap();
+                // The next epoll_wait flushes what was deferred.
+                epoll_wait(epfd, 0);
+                flushed_tx.send(()).unwrap();
+                pump(&done_rx);
+                for fd in accepted {
+                    assert_eq!(ntcp_mux_close(fd), 0);
+                }
+                assert_eq!(ntcp_mux_close(listener), 0);
+                assert_eq!(ntcp_mux_close(epfd), 0);
+            }),
+            Box::new(move || {
+                ready_rx.recv().unwrap();
+                let fds: Vec<i32> = (0..2)
+                    .map(|i| {
+                        let fd = tcp_socket(0);
+                        assert_eq!(connect(fd, A, port), 0, "connection {i}");
+                        assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+                        fd
+                    })
+                    .collect();
+                pump(&written_rx);
+                let mut received = Vec::new();
+                let mut take = |received: &mut Vec<u8>| {
+                    assert_eq!(ntcp_mux_sync(), 0);
+                    for &fd in &fds {
+                        let mut buffer = [0; 16];
+                        match read(fd, &mut buffer) {
+                            n if n > 0 => received.extend_from_slice(&buffer[..n as usize]),
+                            n => assert_eq!(n, EAGAIN),
+                        }
+                    }
+                };
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(300) {
+                    take(&mut received);
+                }
+                let mut window = received.clone();
+                window.sort_unstable();
+                checked_tx.send(()).unwrap();
+                pump(&flushed_rx);
+                let start = Instant::now();
+                while received.len() < 2 {
+                    take(&mut received);
+                    assert!(start.elapsed() < PATIENCE, "received {received:?}");
+                }
+                received.sort_unstable();
+                assert_eq!(received, b"12");
+                for fd in fds {
+                    assert_eq!(ntcp_mux_close(fd), 0);
+                }
+                done_tx.send(()).unwrap();
+                window_tx.send(window).unwrap();
+            }),
+        ],
+    );
+    let end = status(&path);
+    std::fs::remove_file(&path).unwrap();
+    (window_rx.recv().unwrap(), end)
+}
+
+#[test]
+fn immediate_flush_drives_every_write_of_a_round_at_once() {
+    let (window, end) = a_round_of_two_writes("flush-immediate", 7103, Some("immediate"));
+    // Both bytes left before the next epoll_wait.
+    assert_eq!(window, b"12");
+    assert_eq!(end["flush"], "immediate");
+    let shim = &end["members"][0]["shim"];
+    assert_eq!(shim["deferred_writes"], 0, "{shim}");
+    assert_eq!(shim["deferred_flushes"], 0, "{shim}");
+}
+
+#[test]
+fn deferred_flush_is_the_default_and_leaves_a_rounds_second_write_to_the_flush() {
+    for (name, port, flush) in [
+        ("flush-default", 7104, None),
+        ("flush-deferred", 7105, Some("deferred")),
+    ] {
+        let (window, end) = a_round_of_two_writes(name, port, flush);
+        // The first write left at once, the second waited for epoll_wait.
+        assert_eq!(window, b"1", "{name}");
+        assert_eq!(end["flush"], "deferred", "{name}");
+        let shim = &end["members"][0]["shim"];
+        assert_eq!(shim["deferred_writes"], 1, "{name}: {shim}");
+        assert_eq!(shim["deferred_flushes"], 1, "{name}: {shim}");
+    }
 }
 
 #[test]

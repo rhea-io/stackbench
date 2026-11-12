@@ -30,13 +30,16 @@
 //! owner first. A round of writes to many connections thus costs two
 //! transmit passes, not one per write. The owner counts how that goes
 //! (`Shim`): the writes it deferred, the drives that took deferred writes
-//! out, and how many events each epoll_wait returned.
+//! out, and how many events each epoll_wait returned. With "flush":
+//! "immediate" in the configuration (a diagnostic) every accepted write is
+//! driven at once and none is deferred.
 //!
 //! Shared flows. Every owner on the address is a member of its flows: a
 //! packet a member receives for another member's flow is handed to that
 //! member, and an owner that sleeps on its backend's descriptor also wakes
 //! for handoffs (its wake eventfd).
 
+use crate::config::Flush;
 use crate::engine::Engine;
 use crate::errno;
 use ntcp_native::{
@@ -279,7 +282,8 @@ pub struct Shim {
     /// The epoll_waits that returned none (their timeout passed).
     pub empty_epoll_waits: u64,
     /// Writes ntcp accepted that were not driven at once: not the first
-    /// since the last flush, they marked the owner dirty.
+    /// since the last flush, they marked the owner dirty (none with
+    /// Flush::Immediate).
     pub deferred_writes: u64,
     /// Drives that found deferred writes pending and took them out: a
     /// flush (epoll_wait, sync, shutdown, close), or another drive that
@@ -323,6 +327,7 @@ pub struct Owner {
     dirty: bool,
     /// No write since the last flush: the next one is driven at once.
     fresh: bool,
+    flush: Flush,
     next_bind_port: u16,
     stopped: bool,
     /// Signalled by the members that hand this owner packets; polled with
@@ -348,6 +353,7 @@ impl Owner {
     pub fn new(
         address: Ipv4Addr,
         max_connections: usize,
+        flush: Flush,
         net: Box<dyn Engine>,
         now: u64,
         wake: Option<OwnedFd>,
@@ -365,6 +371,7 @@ impl Owner {
             read_left: false,
             dirty: false,
             fresh: true,
+            flush,
             next_bind_port: *BIND_PORTS.start(),
             stopped: false,
             wake,
@@ -468,7 +475,7 @@ impl Owner {
 
     /// A write was accepted.
     fn wrote(&mut self) {
-        if self.fresh {
+        if self.fresh || self.flush == Flush::Immediate {
             self.flush_now();
             self.fresh = false;
         } else {

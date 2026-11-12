@@ -3,16 +3,21 @@
 //! {"io": "dpdk" | "loopback-pair", "pci": "0000:00:03.0",
 //!  "address": "198.18.0.1", "owners": 4, "peer": "198.18.0.2",
 //!  "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [0, 1, 2, 3],
-//!  "max_connections": 1024, "eal_args": [], "status": "/run/ntcp-status.json"}
+//!  "max_connections": 1024, "eal_args": [], "status": "/run/ntcp-status.json",
+//!  "flush": "deferred" | "immediate"}
 //!
 //! "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
 //! required, "pci" for (and only for) dpdk, "peer" for (and only for)
-//! loopback-pair; "gateway", "cpus", "eal_args" and "status" are optional.
+//! loopback-pair; "gateway", "cpus", "eal_args", "status" and "flush" are
+//! optional.
 //! The owners share "address": its TCP flows are divided among them by
 //! hash. "max_connections" bounds each owner's connections, and its buffer
 //! budget is sized for that many. "cpus", if given, has one CPU per owner
-//! thread. Unknown keys are errors, so a misspelt option is not silently
-//! ignored.
+//! thread. "flush" (default "deferred") is when the owner drives accepted
+//! writes onto the wire (owner.rs): "deferred" drives the first since the
+//! last flush at once and leaves the rest to the next flush, "immediate",
+//! a diagnostic, drives every one at once. Unknown keys are errors, so a
+//! misspelt option is not silently ignored.
 
 use serde_json::{Map, Value};
 use std::net::Ipv4Addr;
@@ -24,6 +29,27 @@ pub enum Io {
     /// Tests only: the owners, on one address, and a peer owner on another,
     /// joined by AF_UNIX datagram pairs that carry raw IPv4 packets.
     LoopbackPair,
+}
+
+/// When an owner drives the writes ntcp accepts onto the wire.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Flush {
+    /// The first write since the last flush at once, later ones at the next
+    /// flush (epoll_wait, sync, shutdown, close, a blocking call's drive).
+    #[default]
+    Deferred,
+    /// Every write at once: a diagnostic of what the deferral costs.
+    Immediate,
+}
+
+impl Flush {
+    /// The name of the mode in the configuration and the status file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Flush::Deferred => "deferred",
+            Flush::Immediate => "immediate",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -45,9 +71,10 @@ pub struct Config {
     pub eal_args: Vec<String>,
     /// Where the shim keeps its status file (crate::status).
     pub status: Option<PathBuf>,
+    pub flush: Flush,
 }
 
-const KEYS: [&str; 12] = [
+const KEYS: [&str; 13] = [
     "io",
     "pci",
     "address",
@@ -60,6 +87,7 @@ const KEYS: [&str; 12] = [
     "max_connections",
     "eal_args",
     "status",
+    "flush",
 ];
 
 /// The most owners on the address: DPDK queues and the hash table's
@@ -219,6 +247,16 @@ impl Config {
             Some(Value::String(path)) if !path.is_empty() => Some(PathBuf::from(path)),
             Some(v) => return Err(format!("\"status\" is not a file path: {v}")),
         };
+        let flush = match object.get("flush") {
+            None => Flush::Deferred,
+            Some(Value::String(mode)) if mode == "deferred" => Flush::Deferred,
+            Some(Value::String(mode)) if mode == "immediate" => Flush::Immediate,
+            Some(v) => {
+                return Err(format!(
+                    "\"flush\" is not \"deferred\" or \"immediate\": {v}"
+                ));
+            }
+        };
         Ok(Self {
             io,
             pci,
@@ -232,6 +270,7 @@ impl Config {
             max_connections: max_connections as usize,
             eal_args,
             status,
+            flush,
         })
     }
 }
@@ -258,6 +297,7 @@ mod tests {
         assert_eq!(config.max_connections, 1024);
         assert_eq!(config.eal_args, ["--log-level=8"]);
         assert_eq!(config.status, Some(PathBuf::from("/run/s.json")));
+        assert_eq!(config.flush, Flush::Deferred);
         assert_eq!(config.address_of(1), config.address);
     }
 
@@ -274,6 +314,7 @@ mod tests {
             (&None, None, &None, &None)
         );
         assert!(config.eal_args.is_empty());
+        assert_eq!(config.flush, Flush::Deferred);
         // The peer is the owner thread after the owners.
         assert_eq!(config.threads(), 4);
         assert_eq!(
@@ -284,6 +325,19 @@ mod tests {
             config.address_of(3),
             "10.0.0.2".parse::<Ipv4Addr>().unwrap()
         );
+    }
+
+    #[test]
+    fn flush_names_its_mode() {
+        for (mode, flush) in [
+            ("deferred", Flush::Deferred),
+            ("immediate", Flush::Immediate),
+        ] {
+            let text = DPDK.replace("\"mtu\"", &format!("\"flush\": \"{mode}\", \"mtu\""));
+            let config = Config::parse(&text).unwrap();
+            assert_eq!(config.flush, flush);
+            assert_eq!(flush.name(), mode);
+        }
     }
 
     #[test]
@@ -347,6 +401,14 @@ mod tests {
             (&DPDK.replace("eal_args", "eal_arg"), "unknown key"),
             (&DPDK.replace("\"/run/s.json\"", "\"\""), "not a file path"),
             (&DPDK.replace("\"/run/s.json\"", "7"), "not a file path"),
+            (
+                &DPDK.replace("\"mtu\"", "\"flush\": \"eager\", \"mtu\""),
+                "\"flush\" is not \"deferred\" or \"immediate\"",
+            ),
+            (
+                &DPDK.replace("\"mtu\"", "\"flush\": true, \"mtu\""),
+                "\"flush\" is not",
+            ),
             (
                 &format!(r#"{{{loopback}, "address": "10.0.0.1", "owners": 1}}"#),
                 "\"peer\" is required",

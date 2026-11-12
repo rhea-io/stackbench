@@ -440,6 +440,7 @@ fn status(
     header.insert("steering".into(), steering);
     header.insert("tso".into(), tso);
     header.insert("build".into(), status::build());
+    header.insert("flush".into(), config.flush.name().into());
     header.insert(
         "max_connections_per_owner".into(),
         config.max_connections.into(),
@@ -590,7 +591,15 @@ fn build_owner(
         .as_ref()
         .map(|status| status::Watch::new(Arc::clone(status), index));
     Ok((
-        Owner::new(address, config.max_connections, net, now, wake, watch),
+        Owner::new(
+            address,
+            config.max_connections,
+            config.flush,
+            net,
+            now,
+            wake,
+            watch,
+        ),
         max_buffer_bytes,
         status::tcp_segmentation(tcp_segmentation),
     ))

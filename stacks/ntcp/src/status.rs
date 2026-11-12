@@ -8,6 +8,7 @@
 //!  "tso": {"requested": true, "active": false},
 //!  "build": {"profile": "release", "opt_level": "3", "debug": false,
 //!            "debug_level": "0" | null, "debug_assertions": false},
+//!  "flush": "deferred" | "immediate",
 //!  "max_connections_per_owner": 1024,
 //!  "members": [{"owner": 0, "address": "198.18.0.1",
 //!               "state": "waiting" | "running" | "finished",
@@ -49,6 +50,10 @@
 //! that found such writes pending and took them out; "aborts" are closes
 //! that aborted their connection (SO_LINGER on with a zero time: a reset,
 //! no TIME-WAIT).
+//!
+//! "flush" is the configuration's flush mode (config.rs Flush): "deferred",
+//! the default, or "immediate", a diagnostic that drives every accepted
+//! write at once, so that its owners defer none.
 //!
 //! "tso" tells whether the shim asked its port for TCP segmentation (DPDK
 //! does, the loopback link segments nothing) and whether the port took it:
