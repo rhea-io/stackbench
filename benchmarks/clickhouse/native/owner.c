@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <string.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <inttypes.h>
 #include <stdio.h>
 
@@ -363,6 +364,24 @@ int ch_net_create(struct ch_net **out, const struct ch_net_config *cfg)
 fail:
     free(configs); free_net(n); return rc;
 }
+/* One line per connection taken from the owners, on the caller's thread (the
+ * frontend's accept loop), never an owner's: which owner serves which peer. */
+static void report_accept(const struct ch_conn_info *info)
+{
+    char host[INET6_ADDRSTRLEN] = "?";
+    unsigned port = 0;
+    if (info->peer.ss_family == AF_INET) {
+        const struct sockaddr_in *a = (const void *)&info->peer;
+        inet_ntop(AF_INET, &a->sin_addr, host, sizeof(host));
+        port = ntohs(a->sin_port);
+    } else if (info->peer.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a = (const void *)&info->peer;
+        inet_ntop(AF_INET6, &a->sin6_addr, host, sizeof(host));
+        port = ntohs(a->sin6_port);
+    }
+    fprintf(stderr, "CH_NATIVE_ACCEPT {\"backend\":\"%s\",\"owner\":%u,\"peer\":\"%s:%u\"}\n",
+            ch_backend_name(), info->owner, host, port);
+}
 int ch_net_accept(struct ch_net *n, struct ch_conn **out, struct ch_conn_info *info, int timeout_ms)
 {
     if (!n || !out) return -EINVAL;
@@ -375,7 +394,7 @@ int ch_net_accept(struct ch_net *n, struct ch_conn **out, struct ch_conn_info *i
         while (c && !atomic_compare_exchange_weak_explicit(&n->accepted, &c, c->accepted_next,
                     memory_order_acquire, memory_order_acquire)) {}
         pthread_mutex_unlock(&n->accept_lock);
-        if (c) { *out = c; if (info) *info = c->info; return 0; }
+        if (c) { *out = c; if (info) *info = c->info; report_accept(&c->info); return 0; }
         if (!atomic_load(&n->accepting)) return -ECANCELED;
         for (unsigned i = 0; i < n->config.workers; ++i) {
             int status = atomic_load_explicit(&n->owners[i].startup, memory_order_acquire);
