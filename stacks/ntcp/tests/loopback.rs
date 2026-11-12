@@ -3180,6 +3180,7 @@ fn the_shim_counts_its_deferred_writes_and_the_events_of_each_epoll_wait() {
             "events_per_wait": events_per_wait,
             "deferred_writes": 4,
             "deferred_flushes": 3,
+            "aborts": 0,
         }),
         "waits {waits:?}"
     );
@@ -3331,4 +3332,331 @@ fn listen_clamps_its_backlog_as_linux_and_the_status_file_names_it() {
         ],
     );
     std::fs::remove_file(&path).unwrap();
+}
+
+fn set_linger(fd: i32, onoff: i32, seconds: i32, len: libc::socklen_t) -> i32 {
+    let linger = [onoff, seconds, 0, 0];
+    unsafe {
+        ntcp_mux_setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            linger.as_ptr().cast(),
+            len,
+        )
+    }
+}
+
+const LINGER_LEN: libc::socklen_t = size_of::<libc::linger>() as libc::socklen_t;
+
+/// getsockopt(SO_LINGER) into 16 bytes of 0xa5 with `*optlen` `requested`:
+/// its result, the length it reported and the bytes.
+fn get_linger_bytes(fd: i32, requested: libc::socklen_t) -> (i32, libc::socklen_t, [u8; 16]) {
+    let mut bytes = [0xa5u8; 16];
+    let mut len = requested;
+    let result = unsafe {
+        ntcp_mux_getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            bytes.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    (result, len, bytes)
+}
+
+fn get_linger(fd: i32) -> [i32; 2] {
+    let (result, len, bytes) = get_linger_bytes(fd, LINGER_LEN);
+    assert_eq!((result, len), (0, LINGER_LEN));
+    [
+        i32::from_ne_bytes(bytes[..4].try_into().unwrap()),
+        i32::from_ne_bytes(bytes[4..8].try_into().unwrap()),
+    ]
+}
+
+#[test]
+fn so_linger_round_trips_as_linux_keeps_it_and_a_short_optlen_is_einval() {
+    pair(
+        "linger-option",
+        || {
+            let fd = tcp_socket(0);
+            assert_eq!(get_linger(fd), [0, 0]);
+            assert_eq!(set_linger(fd, 1, 5, LINGER_LEN), 0);
+            assert_eq!(get_linger(fd), [1, 5]);
+            // Linux copies min(*optlen, sizeof(struct linger)).
+            let (result, len, bytes) = get_linger_bytes(fd, 16);
+            assert_eq!((result, len), (0, LINGER_LEN));
+            assert_eq!(bytes[8..], [0xa5; 8]);
+            let (result, len, bytes) = get_linger_bytes(fd, 4);
+            assert_eq!((result, len), (0, 4));
+            assert_eq!(bytes[..4], 1i32.to_ne_bytes());
+            assert_eq!(bytes[4..], [0xa5; 12]);
+            let (result, len, _) = get_linger_bytes(fd, u32::MAX);
+            assert_eq!((result, len), (-libc::EINVAL, u32::MAX));
+            let mut len = LINGER_LEN;
+            let no_value = unsafe {
+                ntcp_mux_getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    std::ptr::null_mut(),
+                    &mut len,
+                )
+            };
+            assert_eq!(no_value, -libc::EFAULT);
+            // A short struct is refused before it is read and changes nothing.
+            assert_eq!(set_linger(fd, 0, 9, 7), -libc::EINVAL);
+            assert_eq!(set_linger(fd, 0, 9, 3), -libc::EINVAL);
+            let null = |len| unsafe {
+                ntcp_mux_setsockopt(fd, libc::SOL_SOCKET, libc::SO_LINGER, std::ptr::null(), len)
+            };
+            assert_eq!(null(LINGER_LEN), -libc::EFAULT);
+            // Linux checks an int's length before it reads one.
+            assert_eq!(null(2), -libc::EINVAL);
+            assert_eq!(get_linger(fd), [1, 5]);
+            // Clearing l_onoff keeps the time; a longer optlen is taken.
+            assert_eq!(set_linger(fd, 0, 9, 16), 0);
+            assert_eq!(get_linger(fd), [0, 5]);
+            // A negative time is unbounded: LONG_MAX / HZ (1000) as an int.
+            assert_eq!(set_linger(fd, 1, -1, LINGER_LEN), 0);
+            assert_eq!(get_linger(fd), [1, (i64::MAX / 1000) as i32]);
+            assert_eq!(set_linger(fd, 2, 0, LINGER_LEN), 0);
+            assert_eq!(get_linger(fd), [1, 0]);
+            assert_eq!(get_linger_bytes(99, LINGER_LEN).0, -libc::EBADF);
+            assert_eq!(set_linger(99, 1, 0, LINGER_LEN), -libc::EBADF);
+            let epfd = ntcp_mux_epoll_create();
+            assert_eq!(get_linger_bytes(epfd, LINGER_LEN).0, -libc::ENOTSOCK);
+            assert_eq!(set_linger(epfd, 1, 0, LINGER_LEN), -libc::ENOTSOCK);
+            assert_eq!(ntcp_mux_close(epfd), 0);
+            // A socket never connected closes at once.
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+        || {},
+    );
+}
+
+#[test]
+fn a_zero_linger_close_resets_and_leaves_no_time_wait() {
+    let path = status_path("abort");
+    let config = shared(1, 8, &path);
+    let (ready_tx, ready_rx) = channel();
+    // The server's steps, each told to the client.
+    let (step_tx, step_rx) = channel();
+    let (client_tx, client_rx) = channel();
+    owners_config(
+        "abort",
+        &config,
+        vec![
+            Box::new(move || {
+                ready_rx.recv().unwrap();
+                let dial = || {
+                    let fd = tcp_socket(0);
+                    assert_eq!(connect(fd, B, 7130), 0);
+                    fd
+                };
+                let (x, y, z) = (dial(), dial(), dial());
+                // x: both FINs, so the client is in TIME-WAIT, where a zero
+                // linger sends nothing and keeps the TIME-WAIT.
+                assert_eq!(ntcp_mux_shutdown(x, libc::SHUT_WR), 0);
+                let mut buffer = [0; 8];
+                assert_eq!(read(x, &mut buffer), 0);
+                assert_eq!(set_linger(x, 1, 0, LINGER_LEN), 0);
+                assert_eq!(ntcp_mux_close(x), 0);
+                // y: established; the server has read what was written.
+                assert_eq!(write(y, b"data"), 4);
+                pump(&step_rx);
+                assert_eq!(set_linger(y, 1, 0, LINGER_LEN), 0);
+                assert_eq!(ntcp_mux_close(y), 0);
+                // z: FIN-WAIT-2 after shutdown (the server's byte acknowledged
+                // the FIN).
+                assert_eq!(ntcp_mux_shutdown(z, libc::SHUT_WR), 0);
+                assert_eq!(read_exact(z, 1), [7]);
+                assert_eq!(set_linger(z, 1, 0, LINGER_LEN), 0);
+                assert_eq!(ntcp_mux_close(z), 0);
+                pump(&client_rx);
+            }),
+            Box::new(move || {
+                let listener = tcp_socket(0);
+                assert_eq!(bind(listener, B, 7130), 0);
+                assert_eq!(ntcp_mux_listen(listener, 8), 0);
+                ready_tx.send(()).unwrap();
+                let (x, _) = accept(listener, 0);
+                let (y, _) = accept(listener, 0);
+                let (z, _) = accept(listener, 0);
+                assert!(x >= 0 && y >= 0 && z >= 0);
+                let mut buffer = [0; 8];
+                assert_eq!(read(x, &mut buffer), 0);
+                assert_eq!(ntcp_mux_close(x), 0);
+                assert_eq!(read_exact(y, 4), b"data");
+                step_tx.send(()).unwrap();
+                // The reset ends y: the read fails with it.
+                assert_eq!(read(y, &mut buffer), -(libc::ECONNRESET as isize));
+                assert_eq!(read(z, &mut buffer), 0);
+                assert_eq!(write(z, &[7]), 1);
+                let epfd = ntcp_mux_epoll_create();
+                assert_eq!(
+                    epoll_ctl(epfd, libc::EPOLL_CTL_ADD, z, libc::EPOLLIN as u32, 3),
+                    0
+                );
+                // z read the end of the stream, so it is EPOLLIN at once:
+                // wait for the reset.
+                let ended = (libc::EPOLLERR | libc::EPOLLHUP) as u32;
+                let start = Instant::now();
+                while wait_for(epfd, 3) & ended != ended {
+                    assert!(start.elapsed() < PATIENCE, "z never ended");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(
+                    getsockopt(z, libc::SOL_SOCKET, libc::SO_ERROR),
+                    Ok(libc::ECONNRESET)
+                );
+                for fd in [epfd, y, z, listener] {
+                    assert_eq!(ntcp_mux_close(fd), 0);
+                }
+                client_tx.send(()).unwrap();
+            }),
+        ],
+    );
+    let end = status(&path);
+    let client = &end["members"][0];
+    // Only x, closed normally, is in TIME-WAIT.
+    assert_eq!(client["counters"]["time_wait_connections"], 1);
+    assert_eq!(client["shim"]["aborts"], 2);
+    assert_eq!(end["members"][1]["counters"]["time_wait_connections"], 0);
+    assert_eq!(end["members"][1]["shim"]["aborts"], 0);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn an_accepted_socket_takes_its_listeners_linger() {
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "linger-inherit",
+        move || {
+            ready_rx.recv().unwrap();
+            let first = tcp_socket(0);
+            assert_eq!(connect(first, B, 7131), 0);
+            // The accepted socket's close aborts.
+            let mut buffer = [0; 8];
+            assert_eq!(read(first, &mut buffer), -(libc::ECONNRESET as isize));
+            let second = tcp_socket(0);
+            assert_eq!(connect(second, B, 7131), 0);
+            pump(&done_rx);
+            for fd in [first, second] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+        move || {
+            let listener = tcp_socket(0);
+            assert_eq!(bind(listener, B, 7131), 0);
+            assert_eq!(set_linger(listener, 1, 0, LINGER_LEN), 0);
+            assert_eq!(ntcp_mux_listen(listener, 8), 0);
+            ready_tx.send(()).unwrap();
+            let (first, _) = accept(listener, 0);
+            assert!(first >= 0);
+            assert_eq!(get_linger(first), [1, 0]);
+            // The listener's later change is its own.
+            assert_eq!(set_linger(listener, 1, 7, LINGER_LEN), 0);
+            assert_eq!(get_linger(first), [1, 0]);
+            assert_eq!(ntcp_mux_close(first), 0);
+            let (second, _) = accept(listener, 0);
+            assert!(second >= 0);
+            assert_eq!(get_linger(second), [1, 7]);
+            assert_eq!(set_linger(second, 0, 0, LINGER_LEN), 0);
+            done_tx.send(()).unwrap();
+            for fd in [second, listener] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+    );
+}
+
+#[test]
+fn a_lingering_close_returns_once_its_fin_is_acknowledged() {
+    // The server stops driving until `go`, which a helper thread sends
+    // DELAY after the client's close began: only then is the FIN
+    // acknowledged.
+    const DELAY: Duration = Duration::from_millis(300);
+    let (ready_tx, ready_rx) = channel();
+    let (accepted_tx, accepted_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "linger-acknowledged",
+        move || {
+            let fd = dial(7132, &ready_rx);
+            pump(&accepted_rx);
+            // As in Linux's inet_release, a nonblocking socket lingers too.
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            assert_eq!(set_linger(fd, 1, 5, LINGER_LEN), 0);
+            assert_eq!(write(fd, b"bye"), 3);
+            let start = Instant::now();
+            std::thread::spawn(move || {
+                std::thread::sleep(DELAY);
+                go_tx.send(()).unwrap();
+            });
+            assert_eq!(ntcp_mux_close(fd), 0);
+            let took = start.elapsed();
+            assert!(took >= DELAY, "close returned after {took:?}");
+            assert!(
+                took < Duration::from_secs(4),
+                "close returned after {took:?}"
+            );
+            pump(&done_rx);
+        },
+        move || {
+            let fd = serve_one(7132, &ready_tx);
+            accepted_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            assert_eq!(read_exact(fd, 3), b"bye");
+            let mut buffer = [0; 8];
+            assert_eq!(read(fd, &mut buffer), 0);
+            assert_eq!(ntcp_mux_close(fd), 0);
+            done_tx.send(()).unwrap();
+        },
+    );
+}
+
+#[test]
+fn a_lingering_close_to_an_unresponsive_peer_returns_at_its_time_and_carries_on() {
+    let (ready_tx, ready_rx) = channel();
+    let (accepted_tx, accepted_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair(
+        "linger-timeout",
+        move || {
+            let fd = dial(7133, &ready_rx);
+            pump(&accepted_rx);
+            assert_eq!(set_linger(fd, 1, 1, LINGER_LEN), 0);
+            assert_eq!(write(fd, b"bye"), 3);
+            let start = Instant::now();
+            assert_eq!(ntcp_mux_close(fd), 0);
+            let took = start.elapsed();
+            assert!(
+                took >= Duration::from_secs(1),
+                "close returned after {took:?}"
+            );
+            assert!(
+                took < Duration::from_secs(4),
+                "close returned after {took:?}"
+            );
+            // The close carries on: the data and the FIN reach the peer.
+            go_tx.send(()).unwrap();
+            pump(&done_rx);
+        },
+        move || {
+            let fd = serve_one(7133, &ready_tx);
+            accepted_tx.send(()).unwrap();
+            // Unresponsive: no drive until the client's close returned.
+            go_rx.recv().unwrap();
+            assert_eq!(read_exact(fd, 3), b"bye");
+            let mut buffer = [0; 8];
+            assert_eq!(read(fd, &mut buffer), 0);
+            assert_eq!(ntcp_mux_close(fd), 0);
+            done_tx.send(()).unwrap();
+        },
+    );
 }

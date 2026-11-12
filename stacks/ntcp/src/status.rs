@@ -21,7 +21,7 @@
 //!                                                   "4": 0, "5-8": 0,
 //!                                                   "9-16": 0, "17+": 0},
 //!                               "deferred_writes": 0,
-//!                               "deferred_flushes": 0},
+//!                               "deferred_flushes": 0, "aborts": 0},
 //!               "snapshot": null | {"token": "...", "counters": {...},
 //!                                   "refusals": {...}, "shim": {...}}},
 //!  ...]}
@@ -46,7 +46,9 @@
 //! buckets name the counts they hold), "empty_epoll_waits" returned none;
 //! "deferred_writes" are writes ntcp accepted that were not driven at once
 //! (not the first since the last flush) and "deferred_flushes" the drives
-//! that found such writes pending and took them out.
+//! that found such writes pending and took them out; "aborts" are closes
+//! that aborted their connection (SO_LINGER on with a zero time: a reset,
+//! no TIME-WAIT).
 //!
 //! "tso" tells whether the shim asked its port for TCP segmentation (DPDK
 //! does, the loopback link segments nothing) and whether the port took it:
@@ -184,6 +186,7 @@ pub fn shim(shim: crate::owner::Shim) -> Value {
         "events_per_wait": events,
         "deferred_writes": shim.deferred_writes,
         "deferred_flushes": shim.deferred_flushes,
+        "aborts": shim.aborts,
     })
 }
 
@@ -481,6 +484,7 @@ mod tests {
             empty_epoll_waits: 6,
             deferred_writes: 7,
             deferred_flushes: 2,
+            aborts: 8,
         };
         status
             .finished(
@@ -518,7 +522,7 @@ mod tests {
             json!({"epoll_waits": 15, "empty_epoll_waits": 6,
                    "events_per_wait": {"1": 5, "2": 4, "3": 0, "4": 1, "5-8": 2,
                                        "9-16": 0, "17+": 3},
-                   "deferred_writes": 7, "deferred_flushes": 2})
+                   "deferred_writes": 7, "deferred_flushes": 2, "aborts": 8})
         );
         assert_eq!(third["members"][0]["counters"], Value::Null);
         assert_eq!(third["members"][0]["shim"], Value::Null);

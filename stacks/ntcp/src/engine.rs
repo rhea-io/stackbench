@@ -27,6 +27,7 @@ pub trait Engine {
     fn try_write(&mut self, id: ConnId, data: &[u8]) -> Result<usize>;
     fn shutdown_write(&mut self, id: ConnId) -> Result<()>;
     fn close(&mut self, id: ConnId) -> Result<()>;
+    fn abort(&mut self, id: ConnId) -> Result<()>;
     fn set_nodelay(&mut self, id: ConnId, enabled: bool) -> Result<()>;
     fn connection_info(&self, id: ConnId) -> Result<ConnectionInfo>;
     fn readiness(&mut self, id: ConnId) -> Result<Readiness>;
@@ -65,6 +66,9 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn close(&mut self, id: ConnId) -> Result<()> {
         Network::close(self, id)
+    }
+    fn abort(&mut self, id: ConnId) -> Result<()> {
+        Network::abort(self, id)
     }
     fn set_nodelay(&mut self, id: ConnId, enabled: bool) -> Result<()> {
         Network::set_nodelay(self, id, enabled)

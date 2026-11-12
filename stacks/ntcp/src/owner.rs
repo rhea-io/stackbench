@@ -125,6 +125,7 @@ struct Socket {
     nodelay: bool,
     reuseaddr: bool,
     reuseport: bool,
+    linger: Linger,
     /// Pending SO_ERROR (positive errno), 0 for none.
     error: i32,
     /// The last read left something to read: ntcp's next Readable is that
@@ -155,6 +156,7 @@ impl Socket {
             nodelay: false,
             reuseaddr: false,
             reuseport: false,
+            linger: Linger::DEFAULT,
             error: 0,
             read_left: false,
             eof: false,
@@ -167,6 +169,62 @@ impl Socket {
 
     fn take_error(&mut self) -> i32 {
         std::mem::take(&mut self.error)
+    }
+}
+
+/// SO_LINGER as Linux's net/core/sock.c keeps it: SOCK_LINGER and
+/// sk_lingertime apart, so that clearing l_onoff leaves the time getsockopt
+/// still reports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Linger {
+    on: bool,
+    /// Whole seconds; None is MAX_SCHEDULE_TIMEOUT, an unbounded wait.
+    seconds: Option<u32>,
+}
+
+impl Linger {
+    pub const DEFAULT: Self = Self {
+        on: false,
+        seconds: Some(0),
+    };
+
+    /// setsockopt's struct linger {l_onoff, l_linger}.
+    pub fn set(self, onoff: i32, linger: i32) -> Self {
+        if onoff == 0 {
+            return Self { on: false, ..self };
+        }
+        // `unsigned long t_sec = ling.l_linger`: on the supported 64-bit ABIs
+        // only a negative int reaches MAX_SCHEDULE_TIMEOUT / HZ.
+        Self {
+            on: true,
+            seconds: u32::try_from(linger).ok(),
+        }
+    }
+
+    /// struct linger as Linux reports it: sk_lingertime / HZ into an int,
+    /// an unbounded time LONG_MAX / HZ truncated, here for CONFIG_HZ=1000.
+    pub fn get(self) -> [i32; 2] {
+        const UNBOUNDED: i32 = (i64::MAX / 1000) as i32;
+        [
+            i32::from(self.on),
+            self.seconds.map_or(UNBOUNDED, |seconds| seconds as i32),
+        ]
+    }
+
+    /// tcp_close's `sock_flag(sk, SOCK_LINGER) && !sk->sk_lingertime`: the
+    /// close is an abort.
+    fn aborts(self) -> bool {
+        self.on && self.seconds == Some(0)
+    }
+
+    /// How long a close waits for its FIN's acknowledgement (inet_release's
+    /// timeout): None for no wait, Some(None) for an unbounded one.
+    fn wait_ns(self) -> Option<Option<u64>> {
+        match self.seconds {
+            _ if !self.on || self.aborts() => None,
+            Some(seconds) => Some(Some(u64::from(seconds) * 1_000_000_000)),
+            None => Some(None),
+        }
     }
 }
 
@@ -212,8 +270,8 @@ fn event_bucket(events: usize) -> usize {
         .expect("the last bucket has no bound")
 }
 
-/// The shim's own counts of its hybrid flush and its epoll_waits, each
-/// only growing.
+/// The shim's own counts of its hybrid flush, its epoll_waits and its
+/// aborting closes, each only growing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Shim {
     /// The epoll_waits that returned events, by EVENT_BUCKETS of how many.
@@ -227,6 +285,9 @@ pub struct Shim {
     /// flush (epoll_wait, sync, shutdown, close), or another drive that
     /// came first (a blocking call's, connect's, listen's).
     pub deferred_flushes: u64,
+    /// Closes with SO_LINGER on and a zero time that aborted their
+    /// connection (a reset, not a FIN).
+    pub aborts: u64,
 }
 
 impl Shim {
@@ -839,7 +900,12 @@ impl Owner {
                 Err(e) => return Err(errno::of(&e)),
             }
         };
-        let nodelay = self.socket_mut(fd)?.nodelay;
+        // Linux's child copies its listener's options when it is created;
+        // here, when it is accepted.
+        let (nodelay, linger) = {
+            let listener = self.socket_mut(fd)?;
+            (listener.nodelay, listener.linger)
+        };
         let info = match self.net.connection_info(id) {
             Ok(info) => info,
             Err(e) => {
@@ -852,6 +918,7 @@ impl Owner {
         socket.local = Some(ipv4(info.local));
         socket.peer = Some(ipv4(info.peer));
         socket.nodelay = nodelay;
+        socket.linger = linger;
         let peer = ipv4(info.peer);
         let new = match self.allocate(Descriptor::Socket(socket)) {
             Ok(new) => new,
@@ -1100,10 +1167,13 @@ impl Owner {
         self.flush();
         match self.descriptors[fd].take().expect("checked") {
             Descriptor::Socket(socket) => {
+                let mut lingering = None;
                 match socket.state {
                     State::Connecting(id) | State::Connected(id) => {
                         self.connections.remove(&id);
-                        let _ = self.net.close(id);
+                        lingering = self
+                            .close_connection(id, socket.linger)
+                            .map(|wait| (id, wait));
                     }
                     State::Listening(listener) => {
                         self.listeners.remove(&listener);
@@ -1118,6 +1188,9 @@ impl Owner {
                         epoll.ready.retain(|&f| f != fd);
                     }
                 }
+                if let Some((id, wait)) = lingering {
+                    self.linger(id, wait);
+                }
             }
             Descriptor::Epoll(epoll) => {
                 for socket in epoll.registrations.keys() {
@@ -1128,6 +1201,71 @@ impl Owner {
             }
         }
         Ok(0)
+    }
+
+    /// Close connection `id` as Linux's tcp_close with SO_LINGER `linger`;
+    /// whether the caller is to wait for the FIN's acknowledgement, and how
+    /// many nanoseconds at most (None: no bound).
+    fn close_connection(&mut self, id: ConnId, linger: Linger) -> Option<Option<u64>> {
+        // A connection already ended or in TIME-WAIT sends nothing, whatever
+        // SO_LINGER says: ntcp's abort would end a TIME-WAIT early.
+        let ended = self.net.connection_info(id).map_or(true, |info| {
+            matches!(
+                info.state,
+                ntcp_native::State::Closed | ntcp_native::State::TimeWait
+            )
+        });
+        if linger.aborts() && !ended {
+            // Linux's tcp_disconnect, RFC 9293's ABORT: a reset from
+            // SYN-RECEIVED, ESTABLISHED, FIN-WAIT-1/2 and CLOSE-WAIT, queued
+            // data discarded, no TIME-WAIT. The next drive carries it out.
+            if self.net.abort(id).is_ok() {
+                self.shim.aborts += 1;
+            }
+            return None;
+        }
+        let _ = self.net.close(id);
+        linger.wait_ns()
+    }
+
+    /// Linux's sk_stream_wait_close: drive while closed connection `id`'s
+    /// FIN may still be unacknowledged, at most `wait` nanoseconds (None:
+    /// no bound). Its end returns; the close itself carries on in later
+    /// drives. Until the next drive carries the close out, the connection
+    /// keeps the state it had (SYN-RECEIVED, ESTABLISHED, CLOSE-WAIT); a
+    /// close that resets (unread data) or ends at once does not wait.
+    fn linger(&mut self, id: ConnId, wait: Option<u64>) {
+        use ntcp_native::State::*;
+        let deadline = wait.map(|ns| self.now().saturating_add(ns));
+        loop {
+            let pending = self.net.connection_info(id).is_ok_and(|info| {
+                matches!(
+                    info.state,
+                    SynReceived | Established | CloseWait | FinWait1 | Closing | LastAck
+                )
+            });
+            if !pending || self.stopped || deadline.is_some_and(|d| self.now() >= d) {
+                return;
+            }
+            let (report, more) = self.service();
+            if !more && !report.is_some_and(|r| r.more_work) {
+                self.idle(report, deadline);
+            }
+        }
+    }
+
+    /// setsockopt(SOL_SOCKET, SO_LINGER) with struct linger `value`, or the
+    /// errno its decoding gave.
+    pub fn set_linger(&mut self, fd: i32, value: Result<[i32; 2]>) -> Result<i32> {
+        let (_, socket) = self.socket(fd)?;
+        let [onoff, linger] = value?;
+        socket.linger = socket.linger.set(onoff, linger);
+        Ok(0)
+    }
+
+    /// getsockopt(SOL_SOCKET, SO_LINGER): struct linger.
+    pub fn linger_of(&mut self, fd: i32) -> Result<[i32; 2]> {
+        Ok(self.socket(fd)?.1.linger.get())
     }
 
     pub fn setsockopt(
@@ -1381,5 +1519,34 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(shim.epoll_waits(), 28);
+    }
+
+    #[test]
+    fn linger_keeps_its_time_when_cleared_and_a_negative_time_is_unbounded() {
+        let linger = Linger::DEFAULT;
+        assert_eq!(linger.get(), [0, 0]);
+        assert!(!linger.aborts());
+        assert_eq!(linger.wait_ns(), None);
+        let linger = linger.set(1, 0);
+        assert_eq!(linger.get(), [1, 0]);
+        assert!(linger.aborts());
+        assert_eq!(linger.wait_ns(), None);
+        // Any nonzero l_onoff turns it on.
+        let linger = linger.set(7, 5);
+        assert_eq!(linger.get(), [1, 5]);
+        assert!(!linger.aborts());
+        assert_eq!(linger.wait_ns(), Some(Some(5_000_000_000)));
+        let linger = linger.set(0, 9);
+        assert_eq!(linger.get(), [0, 5]);
+        assert!(!linger.aborts());
+        assert_eq!(linger.wait_ns(), None);
+        assert_eq!(linger.set(1, i32::MAX).get(), [1, i32::MAX]);
+        let unbounded = linger.set(1, -1);
+        assert_eq!(unbounded.seconds, None);
+        assert_eq!(unbounded.wait_ns(), Some(None));
+        // 9223372036854775 = 0x0020_C49B_A5E3_53F7, truncated to an int.
+        assert_eq!(unbounded.get(), [1, 0xA5E3_53F7u32 as i32]);
+        assert_eq!(unbounded.set(0, 3).get(), [0, 0xA5E3_53F7u32 as i32]);
+        assert!(!unbounded.aborts());
     }
 }

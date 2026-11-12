@@ -984,6 +984,22 @@ pub unsafe extern "C" fn ntcp_mux_setsockopt(
     len: libc::socklen_t,
 ) -> c_int {
     ret(with_owner(|o| {
+        if (level, name) == (libc::SOL_SOCKET, libc::SO_LINGER) {
+            // Linux's sk_setsockopt: an int's length and its copy first, then
+            // struct linger's length.
+            let linger = if (len as usize) < size_of::<c_int>() {
+                Err(libc::EINVAL)
+            } else if value.is_null() {
+                Err(libc::EFAULT)
+            } else if (len as usize) < size_of::<libc::linger>() {
+                Err(libc::EINVAL)
+            } else {
+                // SAFETY: at least sizeof(struct linger) readable bytes.
+                let l = unsafe { std::ptr::read_unaligned(value.cast::<libc::linger>()) };
+                Ok([l.l_onoff, l.l_linger])
+            };
+            return o.set_linger(fd, linger);
+        }
         let value = if !value.is_null() && len as usize >= size_of::<c_int>() {
             // SAFETY: at least sizeof(int) readable bytes.
             Some(unsafe { std::ptr::read_unaligned(value.cast::<c_int>()) })
@@ -1005,6 +1021,31 @@ pub unsafe extern "C" fn ntcp_mux_getsockopt(
     len: *mut libc::socklen_t,
 ) -> c_int {
     ret(with_owner(|o| {
+        if (level, name) == (libc::SOL_SOCKET, libc::SO_LINGER) {
+            // Linux's sk_getsockopt: a negative length is EINVAL, a longer
+            // one than struct linger's is cut to it, a shorter one cuts it.
+            let linger = o.linger_of(fd)?;
+            if len.is_null() {
+                return Err(libc::EFAULT);
+            }
+            // SAFETY: `len` is readable.
+            let requested = unsafe { *len } as c_int;
+            if requested < 0 {
+                return Err(libc::EINVAL);
+            }
+            let bytes: Vec<u8> = linger.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            let n = (requested as usize).min(bytes.len());
+            if n > 0 && value.is_null() {
+                return Err(libc::EFAULT);
+            }
+            // SAFETY: `value` has *len >= n writable bytes, and `len` is
+            // writable.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), value.cast::<u8>(), n);
+                *len = n as libc::socklen_t;
+            }
+            return Ok(0);
+        }
         if value.is_null() || len.is_null() {
             return Err(libc::EFAULT);
         }

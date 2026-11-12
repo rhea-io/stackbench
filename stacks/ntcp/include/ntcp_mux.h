@@ -53,8 +53,8 @@
  * its refusals for room (calls failed with -EMFILE or -ENOMEM) and the
  * shim's own counts: the epoll_waits that returned events, by how many
  * (1, 2, 3, 4, 5-8, 9-16, 17+), those that returned none, the writes
- * deferred to the next flush and the drives that took deferred writes
- * out. A port is served once every owner lists it. A status file that
+ * deferred to the next flush, the drives that took deferred writes
+ * out and the closes that aborted their connection (SO_LINGER). A port is served once every owner lists it. A status file that
  * cannot be written fails ntcp_mux_init, ntcp_mux_thread_init and
  * ntcp_mux_thread_fini, and a listen or close whose change it cannot
  * record, with its errno.
@@ -88,14 +88,34 @@
  * and backlog + 1 established connections not yet accepted per listener. A
  * nonblocking connect returns -EINPROGRESS and completes through EPOLLOUT and
  * SO_ERROR. shutdown(SHUT_WR) sends a FIN after the written data; SHUT_RD
- * makes later reads return 0 locally. close sends a FIN after the written
- * data and frees the descriptor at once.
+ * makes later reads return 0 locally. close frees the descriptor at once
+ * and, as Linux's tcp_close, sends a FIN after the written data; with
+ * SO_LINGER on and a zero time it aborts the connection instead (ntcp's
+ * Network::abort, RFC 9293 ABORT): a reset from SYN-RECEIVED, ESTABLISHED,
+ * FIN-WAIT-1/2 (also after shutdown) and CLOSE-WAIT, queued data
+ * discarded, no TIME-WAIT; a connection already ended or in TIME-WAIT is
+ * left as it is. With SO_LINGER on and a nonzero time, close drives the
+ * owner's Network, as a blocking call does, until the FIN is acknowledged,
+ * the connection ends or the time passes, then returns 0 while the close
+ * carries on, as Linux's sk_stream_wait_close: also on a nonblocking
+ * socket, never for a listener. ntcp sends the FIN or reset in the drive
+ * after close (the next ntcp_mux_epoll_wait, ntcp_mux_sync or blocking
+ * call, or the lingering close itself).
  *
  * Socket options: SO_ERROR (read and cleared), SO_TYPE (read),
  * SO_REUSEADDR and SO_REUSEPORT (accepted and reported; ports are this
  * owner's alone), TCP_NODELAY (ntcp's Nagle off; set before connect or on a
- * listener, it applies to the connection). SO_RCVBUF, SO_SNDBUF and every
- * other option fail with -ENOPROTOOPT.
+ * listener, it applies to the connection), SO_LINGER (struct linger, as
+ * Linux keeps it: l_onoff 0 turns it off and keeps the time getsockopt
+ * reports, a negative l_linger is an unbounded time, reported as
+ * LONG_MAX / 1000 truncated to an int; setsockopt fails with -EINVAL for an
+ * optlen below sizeof(int) or, with -EFAULT for a NULL value checked
+ * between, below sizeof(struct linger); getsockopt fails with -EINVAL for a
+ * negative *optlen and copies at most sizeof(struct linger)). An accepted
+ * socket takes TCP_NODELAY and SO_LINGER from its listener when it is
+ * accepted (Linux copies them when the connection is created, before
+ * accept). SO_RCVBUF, SO_SNDBUF and every other option fail with
+ * -ENOPROTOOPT.
  *
  * epoll: level-triggered by default, EPOLLET and EPOLLONESHOT supported,
  * EPOLLEXCLUSIVE and nested epoll instances are -EINVAL. EPOLLERR and
