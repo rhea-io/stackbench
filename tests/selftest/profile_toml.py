@@ -3,10 +3,59 @@ import json
 import re
 
 
-_STRING = r'"(?:[^"\\\x00-\x1f]|\\["\\bfnrt]|\\u[0-9a-fA-F]{4})*"'
-_NUMBER = r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?'
-_VALUE = re.compile(rf'(?:{_STRING}|{_NUMBER}|\[(?:\s*{_NUMBER}\s*(?:,\s*{_NUMBER}\s*)*)?\])')
+_STRING = re.compile(r'"(?:[^"\\\x00-\x1f]|\\["\\bfnrt]|\\u[0-9a-fA-F]{4})*"')
+_NUMBER = re.compile(r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?![0-9A-Za-z_.])')
+_BOOL = re.compile(r'(?:true|false)(?![0-9A-Za-z_-])')
 _KEY = re.compile(r'[A-Za-z0-9_-]+')
+
+
+def _value(text, i):
+    """The value at text[i:] (a string, number, boolean, array or inline table) and the index after it."""
+    for pattern in (_STRING, _NUMBER):
+        match = pattern.match(text, i)
+        if match:
+            # JSON and this profile's TOML subset share string and number syntax.
+            return json.loads(match.group()), match.end()
+    match = _BOOL.match(text, i)
+    if match:
+        return match.group() == 'true', match.end()
+    if text.startswith('[', i):
+        return _sequence(text, i + 1, ']', lambda j: _value(text, j))
+    if text.startswith('{', i):
+        table = {}
+
+        def entry(j):
+            key = _KEY.match(text, j)
+            if not key or not text.startswith(' = ', key.end()) or key.group() in table:
+                raise ValueError(f'invalid inline table: {text}')
+            table[key.group()], j = _value(text, key.end() + 3)
+            return None, j
+        _, end = _sequence(text, i + 1, '}', entry)
+        return table, end
+    raise ValueError(f'invalid value: {text[i:]}')
+
+
+def _sequence(text, i, close, item):
+    """Comma-separated items up to `close`: (their values, the index after `close`)."""
+    values = []
+    i = _space(text, i)
+    if text.startswith(close, i):
+        return values, i + 1
+    while True:
+        value, i = item(i)
+        values.append(value)
+        i = _space(text, i)
+        if text.startswith(close, i):
+            return values, i + 1
+        if not text.startswith(',', i):
+            raise ValueError(f'invalid sequence: {text}')
+        i = _space(text, i + 1)
+
+
+def _space(text, i):
+    while i < len(text) and text[i] == ' ':
+        i += 1
+    return i
 
 
 def loads(text):
@@ -42,8 +91,10 @@ def loads(text):
             sections.add(section)
             continue
         key, separator, value = line.partition(' = ')
-        if current is None or not separator or not _KEY.fullmatch(key) or not _VALUE.fullmatch(value) or key in current:
+        if current is None or not separator or not _KEY.fullmatch(key) or key in current:
             raise ValueError(f'invalid assignment: {line}')
-        # JSON and this profile's TOML subset share string, number and array syntax.
-        current[key] = json.loads(value)
+        parsed, end = _value(value, 0)
+        if end != len(value):
+            raise ValueError(f'invalid assignment: {line}')
+        current[key] = parsed
     return result

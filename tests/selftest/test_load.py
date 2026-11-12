@@ -75,11 +75,19 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(closed["traffic_groups"][0]["traffic_policy"], {"type": "closed-loop"})
 
     def test_values(self):
-        self.assertEqual([load.toml(v) for v in (True, 3, 2.5, 'a"\n', [1, "x"])],
-                         ["true", "3", "2.5", '"a\\"\\n"', '[1, "x"]'])
-        for bad in (float("nan"), float("inf"), None, {}):
+        self.assertEqual([load.toml(v) for v in (True, 3, 2.5, 'a"\n', [1, "x"], {}, dict(a=1, b=[dict(c="d")]))],
+                         ["true", "3", "2.5", '"a\\"\\n"', '[1, "x"]', "{}", '{ a = 1, b = [{ c = "d" }] }'])
+        for bad in (float("nan"), float("inf"), None, {"a b": 1}, dict(a=None)):
             with self.subTest(value=bad), self.assertRaises(ValueError):
                 load.toml(bad)
+        # Xylem's inline tables, as the profiles' parser reads them
+        config = dict(keys=dict(strategy="random", max=10, value_size=64), operations=dict(
+            strategy="weighted", commands=[dict(name="get", weight=0.95), dict(name="put", weight=0.05)]), e={})
+        text = load.profile("b", "t:1", load.Workload("w", "masstree", config), [1], 1, "closed-loop", None, 1, "o")
+        self.assertEqual(profile_toml.loads(text)["traffic_groups"][0]["protocol_config"], config)
+        for bad in ("a = [1,]", "a = { b = 1 ", "a = { b = 1, b = 2 }", "a = tru", 'a = "x" y', "a = 1."):
+            with self.subTest(text=bad), self.assertRaises(ValueError):
+                profile_toml.loads(f"[experiment]\n{bad}\n")
         with self.assertRaisesRegex(ValueError, "bare TOML keys"):
             load.profile("b", "t:1", load.Workload("w", "http", {"a b": 1}), [1], 1, "closed-loop", None, 1, "o")
 

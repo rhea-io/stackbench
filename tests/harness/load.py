@@ -122,7 +122,8 @@ def seconds(workloads, warmup=WARMUP_SECONDS, window=WINDOW_SECONDS, repeats=1, 
 @dataclass(frozen=True)
 class Workload:
     """What a plugin supplies of one load: Xylem's `protocol` and its protocol_config
-    (`config`: bare keys, values str, int, finite float, bool or lists of them). `name`
+    (`config`: bare keys, values str, int, finite float, bool, lists of them or dicts of them
+    with bare keys, Xylem's inline tables). `name`
     names its windows (<name>-<policy>-<concurrency>); `fields` go into each point record."""
     name: str
     protocol: str
@@ -174,7 +175,8 @@ def bounded(ctx, argv, name, seconds, stdout=None):
 # -- profiles -----------------------------------------------------------------
 
 def toml(value):
-    """`value` as a TOML value (a string's JSON escapes are TOML's too)."""
+    """`value` as a TOML value (a string's JSON escapes are TOML's too); a dict is an inline table
+    of bare keys."""
     if type(value) is bool:
         return "true" if value else "false"
     if type(value) is int:
@@ -185,6 +187,11 @@ def toml(value):
         return json.dumps(value)
     if type(value) in (list, tuple):
         return "[" + ", ".join(map(toml, value)) + "]"
+    if type(value) is dict:
+        bad = [key for key in value if not (isinstance(key, str) and KEY.fullmatch(key))]
+        if bad:
+            raise ValueError(f"table keys {bad} are not bare TOML keys")
+        return "{ " + ", ".join(f"{key} = {toml(item)}" for key, item in value.items()) + " }" if value else "{}"
     raise ValueError(f"no TOML value for {value!r}")
 
 
