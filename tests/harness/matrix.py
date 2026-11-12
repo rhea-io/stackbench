@@ -11,6 +11,10 @@ remaining cases are recorded as not run. summary.json comes last.
 Every case is of the run's one build type (plan.py build_type); a manifest whose
 cases name different types is refused before anything runs, and case.json
 ("build": the variant's layers) and summary.json ("build_type") carry it.
+So with the run's diagnostic (--diagnostic, plan.py one_diagnostic(); None: a
+baseline run): the plan, the manifest, every case's guest spec and case.json
+and summary.json carry "diagnostic", a manifest whose cases name different
+ones is refused, and the run's log lines are marked with it.
 With --measure (harness/measure.py) the privileged phase first admits the run's
 host CPU map (host.measure_admission); a measured case's VM is pinned and
 verified (vm.Vm) and the host samples its intrusion during the guest phase.
@@ -86,7 +90,7 @@ def guest_spec(plugin, case, built, timeouts, build):
                 network=dict(server=stacks.SERVER_ADDRESS, client=stacks.CLIENT_ADDRESS, prefix=stacks.PREFIX),
                 case=dict(name=case.name, variant=case.variant.name, stack=case.stack, owners=case.owners,
                           native_owners=case.native_owners, kind=case.kind, flamegraphs=case.flamegraphs,
-                          build=build)
+                          build=build, diagnostic=case.diagnostic)
                 | (dict(measure=True) if case.measure else {}),
                 paths=dict(variant=built["variant"], roots=built["roots"], passthru=built["passthru"],
                            framework=built["framework"]),
@@ -120,7 +124,8 @@ def prepare(args, root):
     try:
         sweep = dict(repeats=measure["repeats"], open_loop_rps=measure["open_loop_rps"],
                      repeats_at=measure.get("repeats_at")) if measure else {}
-        cases = planning.make_cases(plugin, variants, workers, args.flamegraphs, measure is not None, **sweep)
+        cases = planning.make_cases(plugin, variants, workers, args.flamegraphs, measure is not None, **sweep,
+                                    diagnostic=args.diagnostic)
         nix = Nix(commands, str(root), args.build_cores, args.build_timeout)
         kernel, version = select_kernel(nix.eval("tests.kernels"), args.kernel or nix.eval("tests.defaultKernel"))
         all_timeouts = [planning.timeouts(case, plugin.budget(case), args.boot_timeout) for case in cases]
@@ -137,6 +142,8 @@ def prepare(args, root):
                                          measure_seconds))
             return 0
         save(out / "plan.json", plan)
+        if plan["diagnostic"]:
+            log(planning.diagnostic_label(plan["diagnostic"]))
         profile = host.probe(args.pf, planning.GUEST_MEMORY_GIB)
         node = profile["pf"].get("numa_node")
         require(measure is None or (type(node) is int and node >= 0),
@@ -177,12 +184,12 @@ def prepare(args, root):
             manifest_cases.append(dict(
                 name=case.name, variant=case.variant.name, stack=case.stack, owners=case.owners,
                 native_owners=case.native_owners, kind=case.kind,
-                roots=planned["roots"], build=planned["build"], image=str(image),
+                roots=planned["roots"], build=planned["build"], diagnostic=planned["diagnostic"], image=str(image),
                 agent=paths["guest.agent"], spec=spec.to_json(),
                 guest=guest_spec(plugin, case, built[case.name], timeouts, planned["build"]),
                 timeouts=timeouts.to_json()) | (dict(measure=True) if case.measure else {}))
         body = dict(out=str(out), benchmark=plugin.name, kernel=dict(name=kernel, version=version), profile=profile,
-                    build_type=build_type, plan=plan, cases=manifest_cases,
+                    build_type=build_type, diagnostic=plan["diagnostic"], plan=plan, cases=manifest_cases,
                     tools=dict(mount=tools["utilLinux"] + "/bin/mount", umount=tools["utilLinux"] + "/bin/umount",
                                ip=tools["iproute2"] + "/bin/ip", modprobe=tools["kmod"] + "/bin/modprobe",
                                rmmod=tools["kmod"] + "/bin/rmmod"))
@@ -210,12 +217,15 @@ def report(out, code):
         log(f"no summary (privileged phase exit status {code})")
         return 1
     summary = json.loads(path.read_text())
+    mark = f" [DIAGNOSTIC {summary['diagnostic']}]" if summary["diagnostic"] else ""
+    if mark:
+        log(planning.diagnostic_label(summary["diagnostic"]))
     for case in summary["cases"]:
-        log(f"{'PASS' if case['passed'] else 'FAIL'} {case['name']}"
+        log(f"{'PASS' if case['passed'] else 'FAIL'} {case['name']}{mark}"
             + ("" if case.get("run", True) else " (not run)"))
     log(f"guest kernel {summary.get('kernel')}; cleanup {'passed' if summary['cleanup']['passed'] else 'FAILED'}"
         + (f"; stopped: {summary['stopped']}" if summary.get("stopped") else "")
-        + f"; {'PASSED' if summary['passed'] else 'FAILED'} ({out})")
+        + f"; {'PASSED' if summary['passed'] else 'FAILED'}{mark} ({out})")
     return 0 if summary["passed"] and code == 0 else 1
 
 
@@ -299,7 +309,8 @@ def vf_record(host_vf, guest_vf):
 
 def new_record(manifest, case):
     return dict(name=case["name"], benchmark=manifest["benchmark"], variant=case["variant"], owners=case["owners"],
-                kind=case["kind"], passed=False, run=True, roots=case["roots"], build=case["build"], stack=case["stack"],
+                kind=case["kind"], passed=False, run=True, roots=case["roots"], build=case["build"],
+                diagnostic=case["diagnostic"], stack=case["stack"],
                 native_owners=case["native_owners"], guest=dict(kernel=None, boot_id=None), server_vf=None,
                 client_vf=None, server_kernel_inet_sockets=None, timeouts=case["timeouts"]) \
         | (dict(measure=True, measurement_complete=False) if case.get("measure") else {})
@@ -463,12 +474,13 @@ def not_run(manifest, case, out, reason):
 
 def summarize(manifest, records, cleanup, stopped):
     kernels = {r["guest"]["kernel"] for r in records if r["guest"]["kernel"]}
-    cases = [dict(name=r["name"], variant=r["variant"], owners=r["owners"], kind=r["kind"], passed=r["passed"],
-                  run=r["run"]) for r in records]
+    cases = [dict(name=r["name"], variant=r["variant"], owners=r["owners"], kind=r["kind"], diagnostic=r["diagnostic"],
+                  passed=r["passed"], run=r["run"]) for r in records]
     passed = (len(records) == len(manifest["cases"]) and all(r["passed"] for r in records) and cleanup["passed"]
               and not stopped and len(kernels) == 1)
     return dict(benchmark=manifest["benchmark"], kernel=sorted(kernels)[0] if len(kernels) == 1 else
-                (sorted(kernels) or None), build_type=manifest["build_type"], passed=passed, cases=cases,
+                (sorted(kernels) or None), build_type=manifest["build_type"], diagnostic=manifest["diagnostic"],
+                passed=passed, cases=cases,
                 cleanup=cleanup, stopped=stopped,
                 pf=manifest["profile"]["pf"]["bdf"]) | (dict(measure=manifest["measure"]) if manifest.get("measure") else {})
 
@@ -479,6 +491,9 @@ def execute(manifest, uid, gid, boundary=None):
     # Cases of different build types are never measured side by side.
     require(planning.one_build_type([case.get("build") for case in manifest["cases"]], "the manifest's cases")
             == manifest["build_type"], f"the manifest's cases are not of its build type {manifest['build_type']}")
+    # Nor are cases of different diagnostics, or diagnostic and baseline ones.
+    require(planning.one_diagnostic([case["diagnostic"] for case in manifest["cases"]], "the manifest's cases")
+            == manifest["diagnostic"], f"the manifest's cases are not of its diagnostic {manifest['diagnostic']}")
     out, run_dir = Path(manifest["out"]), Path(manifest["run_dir"])
     (out / "logs/host").mkdir(parents=True, exist_ok=True)
     commands = Commands(out / "logs/host", time.monotonic() + manifest["timeout"])
@@ -498,7 +513,8 @@ def execute(manifest, uid, gid, boundary=None):
                 if stopped:
                     records.append(not_run(manifest, case, out, stopped))
                     continue
-                log(f"case {case['name']}")
+                mark = f" [DIAGNOSTIC {case['diagnostic']}]" if case["diagnostic"] else ""
+                log(f"case {case['name']}{mark}")
                 try:
                     record, stop = run_case(manifest, case, profile, boundary, out, run_dir)
                 except Cancelled as error:
@@ -511,7 +527,7 @@ def execute(manifest, uid, gid, boundary=None):
                     if not users:
                         Path(case["image"]).unlink(missing_ok=True)
                 records.append(record)
-                log(f"case {case['name']}: {'passed' if record['passed'] else 'FAILED'}")
+                log(f"case {case['name']}{mark}: {'passed' if record['passed'] else 'FAILED'}")
                 stopped = stop
     except Cancelled as error:
         stopped = stopped or f"cancelled: {error}"

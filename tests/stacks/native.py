@@ -3,8 +3,10 @@
 configure() writes the stack's configuration files into a directory and returns
 a Native: the environment and extra arguments of the server, the daemon to start
 before it (or None), the network namespace the server runs in (mTCP's discovery
-namespace, else None), whether the server VF keeps its kernel address and the
-native settings it applies for the plugin's workload requirements.
+namespace, else None), whether the server VF keeps its kernel address, the
+native settings it applies for the plugin's workload requirements and the
+run's diagnostic (stacks.DIAGNOSTICS, None: none) with what it changed (ntcp's
+"flush", which the stopped server's status must name: status_problems()).
 
 A stack whose server keeps a status file (Native.status: ntcp's shim,
 stacks/ntcp/src/status.rs) tells through it whether every owner serves the
@@ -23,9 +25,9 @@ from pathlib import Path
 import re
 import time
 
-from . import (BROADCAST, CLIENT_ADDRESS, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, NETMASK, PREFIX,
-               SERVER_ADDRESS, SERVER_PCI, StackError, cpu_list, daemon_cpus, native_owners, require,
-               requirements as declared_requirements, roles)
+from . import (BROADCAST, CLIENT_ADDRESS, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, NETMASK, NTCP_IMMEDIATE_FLUSH,
+               PREFIX, SERVER_ADDRESS, SERVER_PCI, StackError, cpu_list, daemon_cpus, diagnostic as stack_diagnostic,
+               native_owners, require, requirements as declared_requirements, roles)
 
 # mTCP finds its port by interface name, address and MAC: a dummy interface of
 # this name in the discovery namespace carries them while DPDK owns the VF.
@@ -78,6 +80,11 @@ NTCP_STATUS_SCHEMA = "ntcp-mux-status-v3"
 NTCP_EVENT_BUCKETS = {"1": (1, 1), "2": (2, 2), "3": (3, 3), "4": (4, 4), "5-8": (5, 8), "9-16": (9, 16),
                       "17+": (17, None)}
 NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "deferred_writes", "deferred_flushes", "aborts")
+# When the shim drives accepted writes onto the wire (its configuration's and status's "flush",
+# stacks/ntcp/src/config.rs Flush): the default, and the ntcp-immediate-flush diagnostic's, which the
+# configuration names (the default configuration names none). An immediate-flush owner defers no write.
+NTCP_FLUSH = "deferred"
+NTCP_IMMEDIATE = "immediate"
 # The seconds the owners have to answer a counter snapshot request; they look
 # for it every 10 ms of their drives (stacks/ntcp/src/status.rs).
 NTCP_SNAPSHOT_SECONDS = 5
@@ -109,11 +116,14 @@ class Native:
     requirements: list = field(default_factory=list)
     settings: dict = field(default_factory=dict)
     status: str = None
+    diagnostic: str = None
+    # ntcp's flush mode (NTCP_FLUSH, NTCP_IMMEDIATE); None on every other stack.
+    flush: str = None
 
     def to_json(self):
         return dict(stack=self.stack, owners=self.owners, env=self.env, args=self.args, namespace=self.namespace,
                     kernel_address=self.kernel_address, files=self.files, requirements=self.requirements,
-                    settings=self.settings, status=self.status,
+                    settings=self.settings, status=self.status, diagnostic=self.diagnostic, flush=self.flush,
                     daemon=None if self.daemon is None else dict(argv=self.daemon.argv, cpus=self.daemon.cpus))
 
 
@@ -136,20 +146,23 @@ def half_close_timers(stack, requirements):
     return {VPP_TCP_STATES[name]: seconds for name, seconds in tcp.items()}
 
 
-def configure(stack, owners, out, paths, server_interface, port, requirements=()):
+def configure(stack, owners, out, paths, server_interface, port, requirements=(), diagnostic=None):
     """The native configuration of <stack> for <owners> owners (a refusal case's
     count is clamped to the supported one: the server must refuse by itself),
     written into <out>. <paths> holds the variant's passthru store paths
     (backendLibs, custom_dpdk), <server_interface> the server VF's guest
     interface, <port> the plugin's first listen port, <requirements> the
-    plugin's workload requirements (stacks.REQUIREMENTS names)."""
+    plugin's workload requirements (stacks.REQUIREMENTS names), <diagnostic>
+    the run's diagnostic (stacks.DIAGNOSTICS, None: none), refused for a
+    stack it does not apply to."""
+    diagnostic = stack_diagnostic(diagnostic, stack)
     settings = required_settings(stack, requirements)
     workers = native_owners(stack, owners)
     out = Path(out)
     runtime = paths.get("backendLibs")
     cpus = cpu_list(roles(stack, workers)["target"])
     native = Native(stack=stack, owners=workers, kernel_address=stack == "linux",
-                    requirements=declared_requirements(requirements), settings=settings)
+                    requirements=declared_requirements(requirements), settings=settings, diagnostic=diagnostic)
 
     def write(name, text):
         path = out / name
@@ -234,10 +247,13 @@ gateway={CLIENT_ADDRESS}
     elif stack == "ntcp":
         # The owners share the one server address, one port queue each.
         native.status = str(out / NTCP_STATUS)
+        immediate = diagnostic == NTCP_IMMEDIATE_FLUSH
+        native.flush = NTCP_IMMEDIATE if immediate else NTCP_FLUSH
         config = write("ntcp.json", json.dumps(dict(
             io="dpdk", pci=SERVER_PCI, address=SERVER_ADDRESS, owners=workers, prefix_len=PREFIX,
             gateway=CLIENT_ADDRESS, mtu=1500, cpus=roles(stack, workers)["target"],
-            max_connections=NTCP_MAX_CONNECTIONS, status=native.status)) + "\n")
+            max_connections=NTCP_MAX_CONNECTIONS, status=native.status)
+            | (dict(flush=NTCP_IMMEDIATE) if immediate else {})) + "\n")
         native.env["NTCP_MUX_CONFIG"] = config
     elif stack == "gvisor":
         native.env.update(GOMAXPROCS=str(workers), GVISOR_INTERFACE=server_interface,
@@ -443,9 +459,12 @@ def events_at_least(events_per_wait, least):
     return sum(events_per_wait[bucket] for bucket, (first, _) in NTCP_EVENT_BUCKETS.items() if first >= least)
 
 
-def status_problems(status, token):
+def status_problems(status, token, flush=NTCP_FLUSH):
     """Problems of a stopped server's <status>, whose owners were asked for a
-    counter snapshot with <token> (None: never asked) before it was stopped: an
+    counter snapshot with <token> (None: never asked) before it was stopped and
+    whose configuration named the flush mode <flush> (Native.flush): a status
+    that names another mode (the shim did not take the configuration's), an
+    immediate-flush owner whose snapshot counts deferred writes, an
     owner that did not finish, or did not answer, and, in its snapshot, handoffs
     dropped, SYNs dropped beyond the share's redirected flows (redirects_dropped),
     what a listener dropped for lack of room (listen_drops: SYNs its full SYN
@@ -461,6 +480,8 @@ def status_problems(status, token):
     the packets handed to an owner that already stopped, and are only recorded, as
     are the shim counts (shim_counts())."""
     problems = tso_problems(status)
+    if status.get("flush") != flush:
+        problems.append(f"ntcp's status names flush mode {status.get('flush')!r}, the configuration {flush!r}")
     for member in owners_of(status):
         owner = f"ntcp owner {member['owner']}"
         if member["state"] != "finished" or member["counters"] is None or member["refusals"] is None:
@@ -478,6 +499,10 @@ def status_problems(status, token):
         for name, count in sorted(refusals.items()):
             if count:
                 problems.append(f"{owner}: {count} calls refused with {name.upper()}")
+        if flush == NTCP_IMMEDIATE:
+            deferred = shim_counts(snapshot["shim"], f"{owner}'s snapshot")["deferred_writes"]
+            if deferred:
+                problems.append(f"{owner}: {deferred} writes deferred with flush {NTCP_IMMEDIATE!r}")
     return problems
 
 

@@ -182,6 +182,32 @@ class ConfigureTest(unittest.TestCase):
                                           "status": ntcp.status})
         self.assertIsNone(self.configure("linux", 4).status)
 
+    def test_the_immediate_flush_diagnostic(self):
+        # stacks/ntcp/src/config.rs Flush: the default configuration names none, the diagnostic "immediate"
+        name = stacks.NTCP_IMMEDIATE_FLUSH
+        baseline = self.configure("ntcp", 4)
+        self.assertEqual((baseline.diagnostic, baseline.flush), (None, native.NTCP_FLUSH))
+        self.assertNotIn("flush", json.loads(Path(baseline.env["NTCP_MUX_CONFIG"]).read_text()))
+        out = self.tmp / "diagnostic"
+        out.mkdir()
+        diagnostic = native.configure("ntcp", 4, out, self.paths, "enp0s3", 5353, (), name)
+        self.assertEqual((diagnostic.diagnostic, diagnostic.flush), (name, native.NTCP_IMMEDIATE))
+        self.assertEqual(diagnostic.to_json()["diagnostic"], name)
+        config = json.loads(Path(diagnostic.env["NTCP_MUX_CONFIG"]).read_text())
+        self.assertEqual(config, dict(json.loads(Path(baseline.env["NTCP_MUX_CONFIG"]).read_text()),
+                                      status=diagnostic.status, flush="immediate"))
+        for stack in TWELVE:
+            if stack == "ntcp":
+                continue
+            with self.subTest(stack=stack), self.assertRaisesRegex(stacks.StackError, f"not {stack}"):
+                native.configure(stack, 1, self.tmp, self.paths, "enp0s3", 5353, (), name)
+        with self.assertRaisesRegex(stacks.StackError, "unknown diagnostic 'eager'"):
+            native.configure("ntcp", 1, self.tmp, self.paths, "enp0s3", 5353, (), "eager")
+        # the case records the limitations without the one the diagnostic lifts
+        self.assertEqual(stacks.known_limitations("ntcp"), list(stacks.KNOWN_LIMITATIONS["ntcp"]))
+        self.assertEqual(stacks.known_limitations("ntcp", name), [stacks.KNOWN_LIMITATIONS["ntcp"][0]])
+        self.assertEqual(stacks.DIAGNOSTICS[name]["lifts"], (stacks.NTCP_DEFERRED_FLUSH,))
+
     def test_refusal_case_keeps_the_supported_native_owners(self):
         fstack = self.configure("fstack", 2)
         self.assertEqual(fstack.owners, 1)
@@ -247,6 +273,7 @@ def ntcp_status(*members, address="198.18.0.1"):
     """An ntcp-mux-status-v3 object (stacks/ntcp/src/status.rs) with <members>."""
     return {"schema": native.NTCP_STATUS_SCHEMA, "address": address, "owners": len(members),
             "threads": len(members), "steering": {"mode": "rss"}, "tso": {"requested": True, "active": False},
+            "flush": native.NTCP_FLUSH,
             "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=1 << 20,
                                   tcp_segmentation=None, listening=[], backlogs={}, counters=None, refusals=None,
                                   shim=None, snapshot=None), **m)
@@ -406,6 +433,23 @@ class StatusFileTest(unittest.TestCase):
         del old["members"][0]["snapshot"]["counters"]["redirects_dropped"]
         with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no \['redirects_dropped'\]"):
             native.status_problems(old, TOKEN)
+
+    def test_the_flush_mode_the_shim_took(self):
+        # the status names the configuration's mode; an immediate-flush owner defers no write
+        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, native.NTCP_FLUSH), [])
+        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, native.NTCP_IMMEDIATE),
+                         ["ntcp's status names flush mode 'deferred', the configuration 'immediate'"])
+        immediate = ntcp_status(finished(), finished(shim_counts=shim(deferred_writes=4, deferred_flushes=2)))
+        immediate["flush"] = native.NTCP_IMMEDIATE
+        self.assertEqual(native.status_problems(immediate, TOKEN, native.NTCP_IMMEDIATE),
+                         ["ntcp owner 1: 4 writes deferred with flush 'immediate'"])
+        # deferred writes are the default mode's own: only recorded
+        deferring = ntcp_status(finished(shim_counts=shim(deferred_writes=4, deferred_flushes=2)))
+        self.assertEqual(native.status_problems(deferring, TOKEN), [])
+        old = ntcp_status(finished())
+        del old["flush"]
+        self.assertEqual(native.status_problems(old, TOKEN),
+                         ["ntcp's status names flush mode None, the configuration 'deferred'"])
 
     def test_the_snapshot_is_judged_not_the_counters_at_stop(self):
         # handoffs dropped and refusals during the shutdown, after the snapshot, are only recorded

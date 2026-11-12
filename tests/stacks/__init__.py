@@ -2,7 +2,7 @@
 
 Host side (planning): STACKS, supported_owners(), case_kind(), native_owners(),
 requirements(), guest_roots(), framework_roots(), kernel_params(),
-KNOWN_LIMITATIONS.
+KNOWN_LIMITATIONS, DIAGNOSTICS (diagnostic(), known_limitations()).
 Guest side: roles() (CPU roles of the 17-vCPU guest), native.configure() (a
 stack's native configuration, environment and daemon), native.daemon_ready(),
 platform (per-stack guest setup). Plugins pass in what is theirs (listen
@@ -30,15 +30,36 @@ REFUSES = {stack: (2,) if stack in ("fstack", "demikernel") else () for stack in
 # Owner counts a matrix may request (--workers).
 REQUESTABLE = (1, 2, 4)
 
+# The ntcp-mux shim's deferred flush (stacks/ntcp/src/owner.rs), a known
+# limitation of ntcp that the ntcp-immediate-flush diagnostic lifts.
+NTCP_DEFERRED_FLUSH = (
+    "The ntcp-mux shim drives only the first write ntcp accepts after a flush onto the wire at once; "
+    "later writes wait for the owner's next epoll_wait, sync, shutdown, close or blocking wait. An owner "
+    "serving several ready connections in one pass sends the replies after the first only once the rest "
+    "of that pass's work is done. Linux's send() transmits each reply before it returns.")
 # What every case on a stack records of how the stack works, beside its results.
 KNOWN_LIMITATIONS = {stack: () for stack in STACKS} | {
     "ntcp": ("ntcp makes protocol progress (ACKs, retransmits, window updates, timers) only inside calls into the "
              "stack. While an owner thread computes without calling in, these are delayed by the length of that "
              "computation.",
-             "The ntcp-mux shim drives only the first write ntcp accepts after a flush onto the wire at once; "
-             "later writes wait for the owner's next epoll_wait, sync, shutdown, close or blocking wait. An owner "
-             "serving several ready connections in one pass sends the replies after the first only once the rest "
-             "of that pass's work is done. Linux's send() transmits each reply before it returns."),
+             NTCP_DEFERRED_FLUSH),
+}
+
+# Diagnostics a run may select (run.py --diagnostic NAME): each a labelled
+# change of a stack's native configuration that tests a hypothesis about its
+# results, never a baseline. {name: dict(stacks= the stacks it applies to (a
+# run with it has no case of another), lifts= the KNOWN_LIMITATIONS it removes,
+# what= what it changes and why)}. The name goes into the plan, the manifest,
+# every case's case.json and measure.json and summary.json ("diagnostic"; None
+# in a run without one), and cases of different diagnostics, or of one and of
+# none, are never compared (tests/harness/plan.py one_diagnostic()).
+NTCP_IMMEDIATE_FLUSH = "ntcp-immediate-flush"
+DIAGNOSTICS = {
+    NTCP_IMMEDIATE_FLUSH: dict(
+        stacks=("ntcp",), lifts=(NTCP_DEFERRED_FLUSH,),
+        what="The ntcp-mux shim drives every write ntcp accepts onto the wire at once (its configuration's "
+             "\"flush\": \"immediate\") instead of only the first since the last flush: whether that write deferral "
+             "explains part of ntcp's latency. Compare it only with runs of the same diagnostic."),
 }
 
 # Stacks whose server holds kernel INET sockets while serving; every other one
@@ -123,6 +144,25 @@ def native_owners(stack, owners):
     refusal case the largest supported one (the server itself must refuse)."""
     supported = supported_owners(stack)
     return owners if owners in supported else max(supported)
+
+
+def diagnostic(name, stack):
+    """<name>, a diagnostic of DIAGNOSTICS for a case on <stack>, or None for none;
+    an unknown one, or one that does not apply to <stack>, is refused."""
+    if name is None:
+        return None
+    require(name in DIAGNOSTICS, f"unknown diagnostic {name!r}; diagnostics: {', '.join(DIAGNOSTICS)}")
+    applies = DIAGNOSTICS[name]["stacks"]
+    require(known(stack) in applies,
+            f"diagnostic {name} changes {', '.join(applies)} only, not {stack}")
+    return name
+
+
+def known_limitations(stack, diagnostic_name=None):
+    """The KNOWN_LIMITATIONS of <stack> in a case of the diagnostic <diagnostic_name>
+    (None: none), without those it lifts."""
+    lifts = DIAGNOSTICS[diagnostic(diagnostic_name, stack)]["lifts"] if diagnostic_name else ()
+    return [limitation for limitation in KNOWN_LIMITATIONS[known(stack)] if limitation not in lifts]
 
 
 def requirements(declared):

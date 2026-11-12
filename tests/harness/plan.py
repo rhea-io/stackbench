@@ -16,6 +16,13 @@ deps/libs/build-type): the run's --build-type, relwithdebinfo when it records
 flamegraphs, else release. Each case records its variant's build record
 (passthru.stackbenchVariantBuild: the type it was built for and each layer's
 optimisation and debug info); cases of different build types are never compared.
+
+A run may be of one diagnostic (--diagnostic NAME, stacks.DIAGNOSTICS): a
+labelled change of a stack's native configuration, never a baseline. Its
+selected variants must all be of the stacks the diagnostic applies to, and the
+plan, every case, the manifest and summary.json carry its name ("diagnostic",
+None in a run without one); cases of different diagnostics, or of one and of
+none, are never compared (one_diagnostic()).
 """
 from dataclasses import asdict, dataclass, replace
 
@@ -95,6 +102,24 @@ def one_build_type(builds, what="cases"):
     return types.pop()
 
 
+def one_diagnostic(diagnostics, what="cases"):
+    """The one diagnostic of `diagnostics` (stacks.DIAGNOSTICS names, None: none, as case.json's
+    "diagnostic"); cases of different diagnostics, or diagnostic cases and baseline ones, are
+    never compared."""
+    names = set(diagnostics)
+    require(names, f"{what}: no cases")
+    require(len(names) == 1, f"{what} of different diagnostics "
+            f"({', '.join(sorted(name or 'none (baseline)' for name in names))}) are not comparable")
+    return names.pop()
+
+
+def diagnostic_label(name):
+    """The line that marks the output of a run of the diagnostic `name` (None: no line)."""
+    if name is None:
+        return None
+    return f"DIAGNOSTIC {name} (not a baseline): {stacks.DIAGNOSTICS[name]['what']}"
+
+
 def select(plugin, everything, backends):
     """The selected variants in the plugin's order; unknown or unsupported names are refused by name."""
     if everything:
@@ -115,8 +140,9 @@ def select(plugin, everything, backends):
 
 
 def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repeats=1, open_loop_rps=None,
-               repeats_at=None):
-    """The cases; with `flamegraphs`, those the plugin profiles (HostPlugin.flamegraph) record one;
+               repeats_at=None, diagnostic=None):
+    """The cases, each of the run's `diagnostic` (stacks.DIAGNOSTICS; a variant of a stack it does
+    not apply to is refused); with `flamegraphs`, those the plugin profiles (HostPlugin.flamegraph) record one;
     with `measure`, the serving cases the plugin measures (HostPlugin.measures) measure, with the
     run's `repeats`, `repeats_at` ({closed-loop concurrency: repeats}) and fixed `open_loop_rps`
     ({workload: rate}) of their load sweep, and a plugin that measures none of them, or has not a
@@ -124,6 +150,13 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
     rates, at = dict(open_loop_rps or {}), dict(repeats_at or {})
     require(measure or (repeats == 1 and not rates and not at),
             "load repetitions and fixed open-loop rates need --measure")
+    require(diagnostic is None or diagnostic in stacks.DIAGNOSTICS,
+            f"--diagnostic {diagnostic!r}: one of {', '.join(stacks.DIAGNOSTICS)}")
+    if diagnostic is not None:
+        applies = stacks.DIAGNOSTICS[diagnostic]["stacks"]
+        others = [v.name for v in variants if v.stack not in applies]
+        require(not others, f"--diagnostic {diagnostic} changes {', '.join(applies)} only; "
+                f"variants {', '.join(others)} are not of it (a diagnostic run has no baseline case)")
     unknown = [name for name in rates if name not in plugin.load_workloads]
     require(not unknown, f"--measure-open-loop-rps: {plugin.name} has no load workload "
             f"{', '.join(map(repr, unknown))} (workloads: {', '.join(plugin.load_workloads) or 'none'})")
@@ -141,7 +174,8 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
                               kind, stacks.native_owners(variant.stack, owners)))
     require(cases, f"{plugin.name}: no selected variant serves or must refuse owner counts {workers}")
     cases = [replace(case, flamegraphs=bool(flamegraphs and plugin.flamegraph(case)),
-                     measure=bool(measure and case.kind == "serve" and plugin.measures(case))) for case in cases]
+                     measure=bool(measure and case.kind == "serve" and plugin.measures(case)),
+                     diagnostic=stacks.diagnostic(diagnostic, case.stack)) for case in cases]
     require(not measure or any(case.measure for case in cases), f"{plugin.name} measures no case")
     return [replace(case, measure_repeats=repeats, open_loop_rps=tuple(sorted(rates.items())),
                     measure_repeats_at=tuple(sorted(at.items()))) if case.measure
@@ -282,10 +316,11 @@ def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_t
         roots = sorted({flat[k]["drv"] for k in case_root_keys(entries, per_case[case.name])})
         build = check_build_record(case.name, entries[f"variant.{case.variant.name}"].get("build"), build_type)
         listed.append(dict(name=case.name, variant=case.variant.name, owners=case.owners, kind=case.kind, roots=roots,
-                           build=build) | (dict(measure=True) if case.measure else {}))
+                           build=build, diagnostic=case.diagnostic) | (dict(measure=True) if case.measure else {}))
     one_build_type([case["build"] for case in listed], f"{plugin.name}: the planned cases")
+    diagnostic = one_diagnostic([case["diagnostic"] for case in listed], f"{plugin.name}: the planned cases")
     plan = dict(benchmark=plugin.name, kernel=kernel_version, workers=list(workers), build_type=build_type,
-                host_roots=host, cases=listed)
+                diagnostic=diagnostic, host_roots=host, cases=listed)
     if measure:
         plan["measure"] = dict(window=measure["window"], vcpus=list(measure["vcpus"]), emulator=measure["emulator"],
                                repeats=measure["repeats"], open_loop_rps=dict(measure["open_loop_rps"]))
@@ -297,7 +332,10 @@ def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_t
 def time_plan(plan, all_timeouts, total, build_seconds, image_seconds, measure_seconds=None):
     """The plan as text; `measure_seconds` {case: seconds} of the measured cases in a run that measures."""
     lines = [f"plan: {plan['benchmark']} on guest kernel {plan['kernel']}, owners {','.join(map(str, plan['workers']))}, "
-             f"{len(plan['cases'])} cases, build type {plan['build_type']}"]
+             f"{len(plan['cases'])} cases, build type {plan['build_type']}"
+             + (f", DIAGNOSTIC {plan['diagnostic']}" if plan["diagnostic"] else "")]
+    if plan["diagnostic"]:
+        lines.append(diagnostic_label(plan["diagnostic"]))
     width = max([len(c["name"]) for c in plan["cases"]] + [4])
     lines.append(f"  {'case':<{width}}  {'variant':<12} owners  kind    plugin s  case s  roots")
     for case, t in zip(plan["cases"], all_timeouts):

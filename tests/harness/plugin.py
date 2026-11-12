@@ -101,7 +101,8 @@ class Case:
     """One case. A case that measures carries the run's load settings (load.settings(),
     load.seconds()): `measure_repeats` measured windows per load point, `measure_repeats_at`
     ((closed-loop concurrency, measured windows there instead), ...) and `open_loop_rps`,
-    ((workload name, fixed open-loop rate), ...) of HostPlugin.load_workloads."""
+    ((workload name, fixed open-loop rate), ...) of HostPlugin.load_workloads. `diagnostic` is
+    the run's diagnostic (stacks.DIAGNOSTICS), None in a run without one."""
     benchmark: str
     name: str
     variant: Variant
@@ -113,6 +114,7 @@ class Case:
     measure_repeats: int = 1
     open_loop_rps: tuple = ()
     measure_repeats_at: tuple = ()
+    diagnostic: str = None
 
     @property
     def stack(self):

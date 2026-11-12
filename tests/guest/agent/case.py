@@ -32,8 +32,11 @@ this phase. It
      hugepage files and mounts, kernel settings (sysctls of a flamegraph).
 Results: OUT/guest/case.json (this phase's record) and logs, OUT/case/ (the
 plugin's files for cases/<name>/), OUT/top/ (the plugin's files for --out),
-OUT/measure.json (a measured case's windows, the plugin's results and the variant's build
-record, the spec's case "build": measurements of different build types are never compared).
+OUT/measure.json (a measured case's windows, the plugin's results, the variant's build
+record, the spec's case "build", and its "diagnostic" (stacks.DIAGNOSTICS, None: none):
+measurements of different build types or diagnostics are never compared). A case of a
+diagnostic configures its stack as the diagnostic says (stacks.native.configure) and its
+case.json names it.
 """
 from contextlib import contextmanager
 import importlib.util
@@ -303,10 +306,13 @@ class CaseRunner:
         self.daemon = None
         self.fields = {}
         self.windows, self.results = [], {}
+        self.diagnostic = stacks.diagnostic(self.case.get("diagnostic"), self.stack)
         self.record = dict(name=self.case["name"], kind=self.kind, stack=self.stack, owners=self.case["owners"],
-                           native_owners=self.case["native_owners"], passed=False, problems=[], steps={})
-        if stacks.KNOWN_LIMITATIONS[self.stack]:
-            self.record["known_limitations"] = list(stacks.KNOWN_LIMITATIONS[self.stack])
+                           native_owners=self.case["native_owners"], diagnostic=self.diagnostic, passed=False,
+                           problems=[], steps={})
+        limitations = stacks.known_limitations(self.stack, self.diagnostic)
+        if limitations:
+            self.record["known_limitations"] = limitations
         self.unserved = []
         # The token of the counter snapshot asked for before the server was stopped.
         self.snapshot_token = None
@@ -398,7 +404,7 @@ class CaseRunner:
         directory.mkdir(parents=True, exist_ok=True)
         native = stack_native.configure(self.stack, self.case["owners"], directory, self.paths(),
                                         vfs["server"]["interface"], (self.spec["plugin"]["ports"] or [0])[0],
-                                        self.spec.get("requirements", ()))
+                                        self.spec.get("requirements", ()), self.diagnostic)
         self.record["native"] = native.to_json()
         return native
 
@@ -498,7 +504,7 @@ class CaseRunner:
         self.record["tso"] = stack_native.tso(status) if written else None
         token = self.snapshot_token
         self.record["deviations"] = stack_native.status_deviations(status, token) if written else None
-        return stack_native.status_problems(status, token) if written else []
+        return stack_native.status_problems(status, token, self.ctx.native["flush"]) if written else []
 
     def counter_snapshot(self):
         """Before the server of a stack that keeps a status file is stopped, while
@@ -547,8 +553,8 @@ class CaseRunner:
             try:
                 problems += self.step("measure", self.plugin.measure, self.ctx) or []
             finally:
-                save(self.out / "measure.json", dict(build=self.case.get("build"), windows=self.windows,
-                                                     results=self.results))
+                save(self.out / "measure.json", dict(build=self.case.get("build"), diagnostic=self.diagnostic,
+                                                     windows=self.windows, results=self.results))
         if self.ctx.native.get("status"):
             self.step("snapshot", self.counter_snapshot)
         problems += self.step("stop", self.plugin.stop, self.ctx) or []

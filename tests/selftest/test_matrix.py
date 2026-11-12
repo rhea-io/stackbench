@@ -286,7 +286,7 @@ class MatrixTest(unittest.TestCase):
 
     def args(self, **changes):
         values = dict(benchmark="fake", all=True, backend=None, workers="1,2", kernel=None, build_type=None,
-                      flamegraphs=False,
+                      diagnostic=None, flamegraphs=False,
                       measure=False, measure_window=None, measure_cpus=None, emulator_cpu=None, measure_repeats=None,
                       measure_open_loop_rps=None, measure_repeats_at=None, plan=False, json=False, pf="ens1f1", state=self.tmp / "state", out=self.tmp / "out",
                       timeout=None, boot_timeout=60, build_timeout=60, image_timeout=60, build_cores=4)
@@ -338,7 +338,7 @@ class MatrixTest(unittest.TestCase):
                           ("fstack-1", 1, "serve", True), ("fstack-2", 2, "refuse", True)])
         self.assertTrue(summary["cleanup"]["passed"])
         plan = self.out("plan.json")
-        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "build_type", "host_roots", "cases"})
+        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "build_type", "diagnostic", "host_roots", "cases"})
         # One build type, release by default: every root from its tree, every case with its variant's record.
         self.assertEqual((plan["build_type"], summary["build_type"]), ("release", "release"))
         self.assertTrue(self.nix.evaluated and all(a.startswith("buildTypes.release.") for a in self.nix.evaluated))
@@ -439,6 +439,87 @@ class MatrixTest(unittest.TestCase):
         manifest["cases"] = [dict(name="a", build=debug_info)]
         with self.assertRaisesRegex(Failure, "not of its build type release"):
             matrix.execute(manifest, os.getuid(), os.getgid(), boundary=boundary)
+
+    def with_ntcp(self):
+        self.host_plugin.variants = FakeHostPlugin.variants + (Variant("ntcp", "ntcp", ("benchmarks", "fake", "ntcp")),)
+
+    def test_a_diagnostic_run_is_labelled_everywhere(self):
+        self.with_ntcp()
+        name = stacks.NTCP_IMMEDIATE_FLUSH
+        logs = []
+        with mock.patch.object(matrix, "log", logs.append):
+            self.assertEqual(self.prepare(all=False, backend=["ntcp"], diagnostic=name), 0)
+        plan, summary, manifest = self.out("plan.json"), self.out("summary.json"), self.manifests[0]
+        self.assertEqual((plan["diagnostic"], summary["diagnostic"], manifest["diagnostic"]), (name, name, name))
+        self.assertEqual([c["name"] for c in plan["cases"]], ["ntcp-1", "ntcp-2"])
+        for listed in plan["cases"]:
+            self.assertEqual(listed["diagnostic"], name)
+            record = self.out("cases", listed["name"], "case.json")
+            self.assertEqual(record["diagnostic"], name)
+            self.assertTrue(record["passed"], record)
+            guest = self.out("cases", listed["name"], "guest/case.json")
+            self.assertEqual(guest["diagnostic"], name)
+            # The shim is configured with the diagnostic's flush mode, and its known limitation is lifted.
+            self.assertEqual((guest["native"]["diagnostic"], guest["native"]["flush"]), (name, "immediate"))
+            self.assertNotIn(stacks.NTCP_DEFERRED_FLUSH, guest["known_limitations"])
+            self.assertEqual(next(c for c in manifest["cases"] if c["name"] == listed["name"])
+                             ["guest"]["case"]["diagnostic"], name)
+        self.assertEqual({c["diagnostic"] for c in summary["cases"]}, {name})
+        self.assertIn(planning.diagnostic_label(name), logs)
+        self.assertTrue(all(f"[DIAGNOSTIC {name}]" in line for line in logs
+                            if line.startswith(("case ", "PASS ", "FAIL "))))
+        self.assertTrue(any(line.startswith("PASS ntcp-1 [DIAGNOSTIC") for line in logs), logs)
+        # The plan's text says so too.
+        self.assertEqual(self.prepare(plan=True, pf=None, out=None, all=False, backend=["ntcp"], diagnostic=name), 0)
+        self.assertIn(f"build type release, DIAGNOSTIC {name}", self.stdout)
+        self.assertIn(f"DIAGNOSTIC {name} (not a baseline): ", self.stdout)
+
+    def test_a_baseline_run_names_no_diagnostic_and_keeps_the_deferred_flush(self):
+        self.with_ntcp()
+        self.assertEqual(self.prepare(all=False, backend=["ntcp"], workers="1"), 0)
+        self.assertEqual((self.out("plan.json")["diagnostic"], self.out("summary.json")["diagnostic"]), (None, None))
+        guest = self.out("cases", "ntcp-1", "guest/case.json")
+        self.assertEqual((guest["diagnostic"], guest["native"]["flush"]), (None, "deferred"))
+        self.assertIn(stacks.NTCP_DEFERRED_FLUSH, guest["known_limitations"])
+        self.assertIsNone(self.out("cases", "ntcp-1", "case.json")["diagnostic"])
+
+    def test_a_diagnostic_is_refused_for_stacks_it_does_not_change(self):
+        self.with_ntcp()
+        name = stacks.NTCP_IMMEDIATE_FLUSH
+        for backend in (["linux", "ntcp"], ["fstack"], None):
+            with self.subTest(backend=backend):
+                with self.assertRaisesRegex(Failure, f"--diagnostic {name} changes ntcp only; variants .* are not "
+                                            "of it .a diagnostic run has no baseline case."):
+                    self.prepare(plan=True, pf=None, out=None, all=backend is None, backend=backend, diagnostic=name)
+        with self.assertRaisesRegex(Failure, "--diagnostic 'bogus'"):
+            self.prepare(plan=True, pf=None, out=None, all=False, backend=["ntcp"], diagnostic="bogus")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            cli.parser().parse_args(["--benchmark", "fake", "--all", "--diagnostic", "bogus"])
+        self.assertEqual(cli.parser().parse_args(["--benchmark", "fake", "--all", "--diagnostic", name]).diagnostic,
+                         name)
+        with self.assertRaisesRegex(stacks.StackError, "changes ntcp only, not linux"):
+            stacks.diagnostic(name, "linux")
+
+    def test_diagnostic_and_baseline_cases_are_never_compared(self):
+        name = stacks.NTCP_IMMEDIATE_FLUSH
+        self.assertEqual(planning.one_diagnostic([name, name]), name)
+        self.assertIsNone(planning.one_diagnostic([None, None]))
+        with self.assertRaisesRegex(Failure, rf"of different diagnostics \(none \(baseline\), {name}\) are not "
+                                    "comparable"):
+            planning.one_diagnostic([name, None])
+        # the privileged phase refuses such a manifest before it locks or runs anything
+        release = dict(requested="release", layers={})
+        boundary = FakeBoundary(FakeGuestPlugin())
+        manifest = dict(build_type="release", diagnostic=name, out=str(self.tmp / "out"),
+                        run_dir=str(self.tmp / "run"), cases=[dict(name="a", build=release, diagnostic=name),
+                                                             dict(name="b", build=release, diagnostic=None)])
+        with self.assertRaisesRegex(Failure, "not comparable"):
+            matrix.execute(manifest, os.getuid(), os.getgid(), boundary=boundary)
+        manifest["cases"] = [dict(name="b", build=release, diagnostic=None)]
+        with self.assertRaisesRegex(Failure, f"not of its diagnostic {name}"):
+            matrix.execute(manifest, os.getuid(), os.getgid(), boundary=boundary)
+        self.assertEqual(boundary.events, [])
+        self.assertFalse((self.tmp / "out").exists())
 
     def test_plan_is_deterministic_and_needs_neither_root_nor_hardware(self):
         outputs = []
@@ -547,7 +628,8 @@ class MeasuringGuestPlugin(FakeGuestPlugin):
 
 DEFAULT_MEASURE = dict(window="W1", vcpus=list(range(2, 36, 2)), emulator=36, repeats=1, open_loop_rps={})
 BASE_SPEC = {"qemu", "kernel", "initrd", "cmdline", "store_image", "uuid", "nonce", "cpus", "memory_gib", "vfio"}
-BASE_GUEST_CASE = {"name", "variant", "stack", "owners", "native_owners", "kind", "flamegraphs", "build"}
+BASE_GUEST_CASE = {"name", "variant", "stack", "owners", "native_owners", "kind", "flamegraphs", "build",
+                   "diagnostic"}
 BASE_BUDGET = {"ready", "client", "stop", "refuse", "prepare", "verdict"}
 
 
@@ -556,6 +638,8 @@ class MeasureTest(MatrixTest):
     test_whole_matrix = test_plan_is_deterministic_and_needs_neither_root_nor_hardware = None
     test_selection = test_budgets_that_cannot_fit_are_refused = test_a_failing_case_does_not_stop_the_matrix = None
     test_unconfirmed_restoration_stops_the_matrix = test_cancellation_stops_the_matrix_after_cleanup = None
+    test_a_diagnostic_run_is_labelled_everywhere = None
+    test_a_baseline_run_names_no_diagnostic_and_keeps_the_deferred_flush = None
 
     def setUp(self):
         super().setUp()
@@ -583,8 +667,8 @@ class MeasureTest(MatrixTest):
         self.assertNotIn("fstack-1 measures", text)
         # Without --measure the plan is as before, even of a plugin that measures.
         plan = json.loads(self.plan(json=True))
-        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "build_type", "host_roots", "cases"})
-        self.assertEqual({k for c in plan["cases"] for k in c}, {"name", "variant", "owners", "kind", "roots", "build"})
+        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "build_type", "diagnostic", "host_roots", "cases"})
+        self.assertEqual({k for c in plan["cases"] for k in c}, {"name", "variant", "owners", "kind", "roots", "build", "diagnostic"})
         self.assertNotIn("measure", self.plan())
 
     def test_refusals(self):

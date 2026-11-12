@@ -7,6 +7,7 @@ import sys
 from . import boot, matrix, plan as planning
 from .privilege import invoking_user, load_manifest
 from .process import Cancelled, Failure, cancellation, require
+import stacks
 
 ROOT = Path(__file__).resolve().parents[2]
 # Manifest kinds the privileged phase executes, and nothing else.
@@ -33,6 +34,9 @@ def parser(root=ROOT):
     group.add_argument("--build-type", choices=planning.BUILD_TYPES,
                        help="the build type of every layer the run builds: release (-O3, no debug info) or "
                             "relwithdebinfo (-O2 with debug info); default release, relwithdebinfo with --flamegraphs")
+    group.add_argument("--diagnostic", choices=tuple(stacks.DIAGNOSTICS), metavar="NAME",
+                       help="a labelled diagnostic run, never a baseline: "
+                            + "; ".join(f"{name}: {d['what']}" for name, d in stacks.DIAGNOSTICS.items()))
     group.add_argument("--flamegraphs", action="store_true",
                        help="ask the plugin for flamegraphs (of a relwithdebinfo build)")
     group.add_argument("--measure", action="store_true",
@@ -81,7 +85,8 @@ def parser(root=ROOT):
 def matrix_args(args):
     """The matrix's arguments under their own names (the boot subcommand shares some)."""
     return argparse.Namespace(benchmark=args.benchmark, all=args.all, backend=args.backend, workers=args.workers,
-                              kernel=args.matrix_kernel, build_type=args.build_type, flamegraphs=args.flamegraphs,
+                              kernel=args.matrix_kernel, build_type=args.build_type, diagnostic=args.diagnostic,
+                              flamegraphs=args.flamegraphs,
                               measure=args.measure,
                               measure_window=args.measure_window, measure_cpus=args.measure_cpus,
                               emulator_cpu=args.emulator_cpu, measure_repeats=args.measure_repeats,

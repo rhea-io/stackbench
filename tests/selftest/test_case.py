@@ -174,15 +174,19 @@ owners, port, late = config["owners"], int(os.environ["FAKE_PORT"]), float(os.en
 counters = json.loads(os.environ["FAKE_COUNTERS"])
 final = dict(counters, **json.loads(os.environ["FAKE_FINAL"]))
 answer = os.environ["FAKE_ANSWER"] == "1"
+# The mode the shim takes from its configuration, unless FAKE_FLUSH overrides it; an immediate-flush owner
+# defers no write, unless FAKE_DEFERRED says it does.
+flush = os.environ.get("FAKE_FLUSH") or config.get("flush", "deferred")
+deferred = int(os.environ.get("FAKE_DEFERRED") or (0 if flush == "immediate" else 2))
 members = [dict(owner=i, address=config["address"], state="waiting", max_buffer_bytes=None, tcp_segmentation=None,
                 listening=[], backlogs={}, counters=None, refusals=None, shim=None, snapshot=None)
            for i in range(owners)]
-shim = dict(epoll_waits=3, empty_epoll_waits=1, deferred_writes=2, deferred_flushes=1, aborts=0,
+shim = dict(epoll_waits=3, empty_epoll_waits=1, deferred_writes=deferred, deferred_flushes=min(deferred, 1), aborts=0,
             events_per_wait={"1": 2, "2": 0, "3": 0, "4": 1, "5-8": 0, "9-16": 0, "17+": 0})
 build = dict(profile="release", opt_level="3", debug=False, debug_level="0", debug_assertions=False)
 def write():
     status = dict(schema="ntcp-mux-status-v3", address=config["address"], owners=owners, threads=owners,
-                  steering=dict(mode="rss"), tso=dict(requested=True, active=False), build=build,
+                  steering=dict(mode="rss"), tso=dict(requested=True, active=False), build=build, flush=flush,
                   members=members)
     with open(config["status"] + ".tmp", "w") as f:
         json.dump(status, f)
@@ -233,13 +237,18 @@ class NtcpStatusTest(CaseTestBase):
             self.unserved_at_probe.append(None if status is None else case.stack_native.unserved(status, ctx.ports))
             return super().ready(ctx)
 
-    def run_ntcp(self, guest_plugin, late=0.3, budget=None, final=None, answer=True, **counters):
+    def run_ntcp(self, guest_plugin, late=0.3, budget=None, final=None, answer=True, diagnostic=None, flush="",
+                 deferred="", **counters):
         self.hugepages("ntcp")
         fake = dict(FAKE_PORT="7007", FAKE_LATE=str(late), FAKE_COUNTERS=json.dumps(dict(COUNTERS, **counters)),
-                    FAKE_FINAL=json.dumps(final or {}), FAKE_ANSWER="1" if answer else "0")
+                    FAKE_FINAL=json.dumps(final or {}), FAKE_ANSWER="1" if answer else "0", FAKE_FLUSH=flush,
+                    FAKE_DEFERRED=str(deferred))
         os.environ.update(fake)
         self.addCleanup(lambda: [os.environ.pop(k, None) for k in fake])
-        return self.run_case(case_spec("ntcp", 4, ports=(7007,), budget=budget), guest_plugin)
+        spec = case_spec("ntcp", 4, ports=(7007,), budget=budget)
+        if diagnostic:
+            spec["case"]["diagnostic"] = diagnostic
+        return self.run_case(spec, guest_plugin)
 
     def test_ready_only_once_every_owner_listens_and_the_counters_are_recorded(self):
         fake = self.Probing()
@@ -265,6 +274,42 @@ class NtcpStatusTest(CaseTestBase):
         self.assertEqual({str(m["backlogs"]) for m in status["status"]["members"]}, {"{}"})
         self.assertEqual(record["shim_build"], dict(profile="release", opt_level="3", debug=False, debug_level="0",
                                                     debug_assertions=False))
+
+    def test_the_immediate_flush_diagnostic_configures_the_shim_and_lifts_the_deferral(self):
+        record = self.run_ntcp(self.Probing(), late=0, diagnostic=stacks.NTCP_IMMEDIATE_FLUSH)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(record["diagnostic"], stacks.NTCP_IMMEDIATE_FLUSH)
+        self.assertEqual((record["native"]["diagnostic"], record["native"]["flush"]),
+                         (stacks.NTCP_IMMEDIATE_FLUSH, "immediate"))
+        self.assertEqual(record["known_limitations"], [stacks.KNOWN_LIMITATIONS["ntcp"][0]])
+        status = record["server_status"]["status"]
+        self.assertEqual(status["flush"], "immediate")
+        self.assertEqual({m["snapshot"]["shim"]["deferred_writes"] for m in status["members"]}, {0})
+
+    def test_a_baseline_case_names_no_diagnostic_and_its_shim_defers(self):
+        record = self.run_ntcp(self.Probing(), late=0)
+        self.assertTrue(record["passed"], record)
+        self.assertIsNone(record["diagnostic"])
+        self.assertEqual(record["native"]["flush"], "deferred")
+        self.assertEqual(record["server_status"]["status"]["flush"], "deferred")
+
+    def test_a_shim_that_did_not_take_the_flush_mode_fails_the_case(self):
+        record = self.run_ntcp(self.Probing(), late=0, flush="immediate")
+        self.assertFalse(record["passed"])
+        self.assertIn("ntcp's status names flush mode 'immediate', the configuration 'deferred'", record["problems"])
+
+    def test_an_immediate_flush_owner_that_deferred_writes_fails_the_case(self):
+        record = self.run_ntcp(self.Probing(), late=0, diagnostic=stacks.NTCP_IMMEDIATE_FLUSH, deferred=3)
+        self.assertFalse(record["passed"])
+        self.assertNotIn("error", record)
+        for owner in range(4):
+            self.assertIn(f"ntcp owner {owner}: 3 writes deferred with flush 'immediate'", record["problems"])
+
+    def test_a_diagnostic_of_another_stack_is_refused(self):
+        spec = case_spec("linux", 1)
+        spec["case"]["diagnostic"] = stacks.NTCP_IMMEDIATE_FLUSH
+        with self.assertRaisesRegex(stacks.StackError, "changes ntcp only, not linux"):
+            self.run_case(spec, FakePlugin())
 
     def test_drops_of_the_shutdown_alone_are_recorded_and_pass(self):
         record = self.run_ntcp(self.Probing(), late=0, final=dict(handoffs_dropped=3))
