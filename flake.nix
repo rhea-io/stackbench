@@ -59,241 +59,164 @@
         demikernel = import ./stacks/demikernel { inherit pkgs libs; };
         ntcpStack = import ./stacks/ntcp { inherit pkgs libs ntcp; };
 
-        # Independent network interfaces share only executor support.
-        stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar fstack demikernel; };
-        socket-mux = import ./frameworks/socket-mux {
-          inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor;
-          ntcp = ntcpStack;
-        };
-        libevent-mux = import ./frameworks/libevent-mux {
-          inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor;
-          ntcp = ntcpStack;
-        };
+        # Everything a run builds, of one build type (libs.buildType: the run's
+        # one switch, tests/run.py --build-type): the stacks, frameworks,
+        # benchmarks and the live test framework.
+        tree = build_type:
+          let
+            # Independent network interfaces share only executor support.
+            stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar fstack demikernel build_type; };
+            socket-mux = import ./frameworks/socket-mux {
+              inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor build_type;
+              ntcp = ntcpStack;
+            };
+            libevent-mux = import ./frameworks/libevent-mux {
+              inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor build_type;
+              ntcp = ntcpStack;
+            };
 
-        # Benchmarks
-        masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux; };
-        h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux; };
-        spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux; };
-        memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync libevent-mux; };
-        knot = import ./benchmarks/knot { inherit pkgs libs evalsync socket-mux; };
-        haproxy = import ./benchmarks/haproxy { inherit pkgs libs evalsync socket-mux; };
-        clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux; };
-        tensorflow-serving = import ./benchmarks/tensorflow-serving { inherit pkgs libs evalsync socket-mux; };
-        manticore = import ./benchmarks/manticore { inherit pkgs libs evalsync socket-mux; };
+            # Benchmarks
+            masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux build_type; };
+            h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux build_type; };
+            spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux build_type; };
+            memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync libevent-mux build_type; };
+            knot = import ./benchmarks/knot { inherit pkgs libs evalsync socket-mux build_type; };
+            haproxy = import ./benchmarks/haproxy { inherit pkgs libs evalsync socket-mux build_type; };
+            tensorflow-serving = import ./benchmarks/tensorflow-serving { inherit pkgs libs evalsync socket-mux build_type; };
+            manticore = import ./benchmarks/manticore { inherit pkgs libs evalsync socket-mux build_type; };
+            clickhouse = clickhouseOf build_type socket-mux;
 
-        # Live test framework (NixOS guest, host tools, self-tests)
-        tests = import ./tests {
-          inherit pkgs evalsync stack-executor;
-          inherit (nixpkgs.lib) nixosSystem;
-          xylem = xylem.packages.${system}.default;
-          benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree memcached; };
-        };
+            # Live test framework (NixOS guest, host tools, self-tests)
+            tests = import ./tests {
+              inherit pkgs evalsync stack-executor;
+              inherit (nixpkgs.lib) nixosSystem;
+              xylem = xylem.packages.${system}.default;
+              benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree memcached; };
+            };
+
+            stackOf = make: { default = make { inherit build_type; }; inherit make; };
+            ntcpBuild = ntcpStack.makeBuild { inherit build_type; };
+          in
+          {
+            inherit tests;
+
+            stacks = {
+              gvisor = stackOf gvisor.makeGvisor;
+              ix = stackOf ix.makeIX;
+              mtcp = stackOf mtcp.makeMTCP // { inherit (mtcp) tests; };
+              tas = stackOf tas.makeTAS;
+              caladan = stackOf caladan.makeCaladan;
+              seastar = stackOf seastar.makeSeastar;
+              iip = stackOf iip.makeIIP;
+              vpp = stackOf vpp.makeVPP;
+              fstack = stackOf fstack.makeFStack;
+              demikernel = stackOf demikernel.makeDemikernel;
+              # the shim and ntcp's DPDK example of the type
+              ntcp = { default = ntcpBuild.shim; make = ntcpStack.makeNtcp; } // builtins.removeAttrs ntcpBuild [ "shim" ];
+            };
+
+            frameworks = {
+              evalsync = evalsync.combined;
+              stack-executor = {
+                inherit (stack-executor) default gvisor linux ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp;
+                make = stack-executor.makeStackExecutor;
+              };
+              libevent-mux = {
+                inherit (libevent-mux) default gvisor linux ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp;
+                make = libevent-mux.makeLibeventMux;
+              };
+              socket-mux = {
+                inherit (socket-mux) default gvisor ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp linux lyco;
+                make = socket-mux.makeSocketMux;
+              };
+            };
+
+            benchmarks = {
+              haproxy = {
+                inherit (haproxy) default linux gvisor tas vpp fstack seastar mtcp ix demikernel caladan stock source tests;
+                make = haproxy.makeHaproxy;
+              };
+              knot = {
+                inherit (knot) default linux ix mtcp tas caladan seastar vpp iip fstack demikernel gvisor tests;
+                make = knot.makeKnot;
+              };
+              inherit clickhouse tensorflow-serving manticore;
+              masstree = {
+                inherit (masstree) default gvisor ix mtcp tas caladan seastar vpp iip fstack demikernel linux ntcp lyco;
+                make = masstree.makeMasstree;
+              };
+              h2o = {
+                inherit (h2o) default gvisor caladan seastar vpp iip fstack demikernel linux ix mtcp tas ntcp lyco;
+                make = h2o.makeH2O;
+              };
+              spdk = {
+                inherit (spdk) default gvisor linux ix mtcp tas caladan seastar vpp iip fstack demikernel lyco;
+                make = spdk.makeSpdk;
+              };
+              memcached = {
+                inherit (memcached) default gvisor linux ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp;
+                make = memcached.makeMemcached;
+              };
+            };
+
+            lib = {
+              inherit stack-executor socket-mux libevent-mux masstree h2o spdk memcached clickhouse knot haproxy;
+            };
+          };
+
+        # ClickHouse: its stock core is built Release (CMake's -O3 -DNDEBUG, linked with
+        # --strip-debug); the variants relink that core with socket-mux. A core of another
+        # type is a whole ClickHouse rebuild, so relwithdebinfo has no ClickHouse.
+        clickhouseOf = build_type: socket-mux:
+          let
+            ch = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux; };
+            core = libs.buildType.fixed {
+              opt = "-O3";
+              debug = false;
+              source = "ClickHouse's CMake Release (CMake's -O3 -DNDEBUG, -Wl,--strip-debug), the stock core of every type";
+            };
+            gccBackends = [ "caladan" "fstack" "demikernel" "ix" ];
+            # The record of a variant (benchmarks/clickhouse records none): the core, and
+            # the socket-mux layers of makeClickHouse's own socket-mux arguments.
+            withRecord = backend: drv: drv // {
+              stackbenchVariantBuild = libs.buildType.variant {
+                build_type = "Release";
+                layers = { app = core; } // pkgs.lib.optionalAttrs (backend != null)
+                  (socket-mux.makeSocketMux {
+                    inherit backend;
+                    build_type = "Release";
+                    seastarPrivateAllocator = backend == "seastar";
+                    compiler = if builtins.elem backend gccBackends then "gcc" else "clang";
+                  }).stackbenchLayers;
+              };
+            };
+            backends = [ "linux" "ix" "mtcp" "tas" "caladan" "seastar" "iip" "vpp" "fstack" "demikernel" "gvisor" ];
+          in
+          if build_type != "Release" then
+            throw "ClickHouse has no ${libs.buildType.name build_type} build: its core builds Release only (another type rebuilds ClickHouse; its own RelWithDebInfo is -O3 -g)"
+          else
+            pkgs.lib.genAttrs backends (backend: withRecord backend ch.${backend}) // {
+              default = withRecord "linux" ch.default;
+              stock = withRecord null ch.stockReference;
+              make = ch.makeClickHouse;
+              inherit (ch) source;
+            };
+
+        # The release tree is the flake's own; buildTypes.<name> is each type's.
+        trees = builtins.mapAttrs (_: tree) libs.buildType.switch;
+        release = trees.release;
 
       in
       {
         # Use legacyPackages for nested structure (nix build .#stacks.ix, etc.)
         legacyPackages = {
-          stacks = {
-            gvisor = {
-              default = gvisor.default;
-              make = gvisor.makeGvisor;
-            };
-            ix = {
-              default = ix.default;
-              make = ix.makeIX;
-            };
-            mtcp = {
-              default = mtcp.default;
-              make = mtcp.makeMTCP;
-              tests = mtcp.tests;
-            };
-            tas = {
-              default = tas.default;
-              make = tas.makeTAS;
-            };
-            caladan = {
-              default = caladan.default;
-              make = caladan.makeCaladan;
-            };
-            seastar = {
-              default = seastar.default;
-              make = seastar.makeSeastar;
-            };
-            iip = {
-              default = iip.default;
-              make = iip.makeIIP;
-            };
-            vpp = {
-              default = vpp.default;
-              make = vpp.makeVPP;
-            };
-            fstack = {
-              default = fstack.default;
-              make = fstack.makeFStack;
-            };
-            demikernel = {
-              default = demikernel.default;
-              make = demikernel.makeDemikernel;
-            };
-            ntcp = {
-              default = ntcpStack.default;
-              make = ntcpStack.makeNtcp;
-              dpdkEcho = ntcpStack.dpdkEcho;
-            };
-          };
+          inherit (release) stacks frameworks tests benchmarks;
 
-          frameworks = {
-            evalsync = evalsync.combined;
-            stack-executor = {
-              default = stack-executor.default;
-              gvisor = stack-executor.gvisor;
-              linux = stack-executor.linux;
-              ix = stack-executor.ix;
-              mtcp = stack-executor.mtcp;
-              tas = stack-executor.tas;
-              caladan = stack-executor.caladan;
-              seastar = stack-executor.seastar;
-              vpp = stack-executor.vpp;
-              iip = stack-executor.iip;
-              fstack = stack-executor.fstack;
-              demikernel = stack-executor.demikernel;
-              ntcp = stack-executor.ntcp;
-              make = stack-executor.makeStackExecutor;
-            };
-            libevent-mux = {
-              default = libevent-mux.default;
-              gvisor = libevent-mux.gvisor;
-              linux = libevent-mux.linux;
-              ix = libevent-mux.ix;
-              mtcp = libevent-mux.mtcp;
-              tas = libevent-mux.tas;
-              caladan = libevent-mux.caladan;
-              seastar = libevent-mux.seastar;
-              vpp = libevent-mux.vpp;
-              iip = libevent-mux.iip;
-              fstack = libevent-mux.fstack;
-              demikernel = libevent-mux.demikernel;
-              ntcp = libevent-mux.ntcp;
-              make = libevent-mux.makeLibeventMux;
-            };
-            socket-mux = {
-              default = socket-mux.default;
-              gvisor = socket-mux.gvisor;
-              ix = socket-mux.ix;
-              mtcp = socket-mux.mtcp;
-              tas = socket-mux.tas;
-              caladan = socket-mux.caladan;
-              seastar = socket-mux.seastar;
-              vpp = socket-mux.vpp;
-              iip = socket-mux.iip;
-              fstack = socket-mux.fstack;
-              demikernel = socket-mux.demikernel;
-              ntcp = socket-mux.ntcp;
-              linux = socket-mux.linux;
-              lyco = socket-mux.lyco;
-              make = socket-mux.makeSocketMux;
-            };
-          };
+          # nix build .#buildTypes.relwithdebinfo.benchmarks.h2o.ntcp
+          buildTypes = trees;
 
           deps = {
             dpdk = libs.dpdk;
-          };
-
-          inherit tests;
-
-          benchmarks = {
-            haproxy = {
-              inherit (haproxy) default linux gvisor tas vpp fstack seastar mtcp ix demikernel caladan stock source tests;
-              make = haproxy.makeHaproxy;
-            };
-            knot = {
-              inherit (knot) default linux ix mtcp tas caladan seastar vpp iip fstack demikernel gvisor tests;
-              make = knot.makeKnot;
-            };
-            clickhouse = {
-              default = clickhouse.default;
-              stock = clickhouse.stockReference;
-              linux = clickhouse.linux;
-              ix = clickhouse.ix;
-              mtcp = clickhouse.mtcp;
-              tas = clickhouse.tas;
-              caladan = clickhouse.caladan;
-              seastar = clickhouse.seastar;
-              iip = clickhouse.iip;
-              vpp = clickhouse.vpp;
-              fstack = clickhouse.fstack;
-              demikernel = clickhouse.demikernel;
-              gvisor = clickhouse.gvisor;
-              make = clickhouse.makeClickHouse;
-            };
-            tensorflow-serving = tensorflow-serving;
-            manticore = manticore;
-            masstree = {
-              default = masstree.default;
-              gvisor = masstree.gvisor;
-              ix = masstree.ix;
-              mtcp = masstree.mtcp;
-              tas = masstree.tas;
-              caladan = masstree.caladan;
-              seastar = masstree.seastar;
-              vpp = masstree.vpp;
-              iip = masstree.iip;
-              fstack = masstree.fstack;
-              demikernel = masstree.demikernel;
-              linux = masstree.linux;
-              ntcp = masstree.ntcp;
-              lyco = masstree.lyco;
-              make = masstree.makeMasstree;
-            };
-            h2o = {
-              default = h2o.default;
-              gvisor = h2o.gvisor;
-              caladan = h2o.caladan;
-              seastar = h2o.seastar;
-              vpp = h2o.vpp;
-              iip = h2o.iip;
-              fstack = h2o.fstack;
-              demikernel = h2o.demikernel;
-              linux = h2o.linux;
-              ix = h2o.ix;
-              mtcp = h2o.mtcp;
-              tas = h2o.tas;
-              ntcp = h2o.ntcp;
-              lyco = h2o.lyco;
-              make = h2o.makeH2O;
-            };
-            spdk = {
-              default = spdk.default;
-              gvisor = spdk.gvisor;
-              linux = spdk.linux;
-              ix = spdk.ix;
-              mtcp = spdk.mtcp;
-              tas = spdk.tas;
-              caladan = spdk.caladan;
-              seastar = spdk.seastar;
-              vpp = spdk.vpp;
-              iip = spdk.iip;
-              fstack = spdk.fstack;
-              demikernel = spdk.demikernel;
-              lyco = spdk.lyco;
-              make = spdk.makeSpdk;
-            };
-            memcached = {
-              default = memcached.default;
-              gvisor = memcached.gvisor;
-              linux = memcached.linux;
-              ix = memcached.ix;
-              mtcp = memcached.mtcp;
-              tas = memcached.tas;
-              caladan = memcached.caladan;
-              seastar = memcached.seastar;
-              vpp = memcached.vpp;
-              iip = memcached.iip;
-              fstack = memcached.fstack;
-              demikernel = memcached.demikernel;
-              ntcp = memcached.ntcp;
-              make = memcached.makeMemcached;
-            };
           };
         };
 
@@ -313,7 +236,8 @@
 
         # Export library functions for potential external consumers
         lib = {
-          inherit evalsync libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor socket-mux libevent-mux masstree h2o spdk memcached clickhouse knot haproxy;
+          inherit evalsync libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor;
+          inherit (release.lib) stack-executor socket-mux libevent-mux masstree h2o spdk memcached clickhouse knot haproxy;
         };
 
         devShells.default = pkgs.mkShell {
