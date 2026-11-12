@@ -1,0 +1,12 @@
+OK frameworks.libevent-mux.caladan /nix/store/ls7a38bsmwgf26xz9yi1ma59lqk2sg76-libevent-mux-caladan-2.1.12.drv
+OK frameworks.socket-mux.caladan /nix/store/7dyxj2n5i1nw5kmn0yv0jlsbxkjcjk8p-socket-mux-caladan.drv
+OK frameworks.stack-executor.caladan /nix/store/giksbfaa30zjsmh3i9w3avjc90nxv13z-stack-executor-caladan-0.0.1.drv
+OK benchmarks.memcached.caladan /nix/store/3zma2lk7c30azd24lz3y2gksd5g8gdk6-memcached-caladan-1.6.39.drv
+OK benchmarks.h2o.caladan /nix/store/7lc30xilwkl8jaxz3z4xqsrnlx7625nd-h2o-caladan-0.0.1.drv
+OK benchmarks.masstree.caladan /nix/store/f6lzjmpjfdaj0nvnyjjx28hbrfzr14pf-masstree-caladan-0.0.1.drv
+OK benchmarks.manticore.caladan /nix/store/h9ka9rbgfizwgyjivaixvms9zkpjl2v9-manticore-caladan-29.9.0.drv
+OK benchmarks.haproxy.caladan /nix/store/jljffisy4vk27y1ln89l4k3canfk6mv1-haproxy-socket-mux-caladan-3.2.0.drv
+OK benchmarks.knot.caladan /nix/store/cxcdwn2xqx1k2cz2svgxm73d2as1qjfc-knot-caladan-3.6.2.drv
+OK benchmarks.clickhouse.caladan /nix/store/z5i6bciqax8ynpwlb81i9gpr2gfli3ly-clickhouse-caladan-26.8.29.10.drv
+OK benchmarks.spdk.caladan /nix/store/i7ymxrq4fss0drk3441f2s8a2bnlz2ml-spdk-userspace-caladan-0.0.1.drv
+OK benchmarks.tensorflow-serving.caladan /nix/store/22d3gwmrzga4lbcachjcbd0068fdr9lh-tensorflow-serving-caladan-2.21.0.drv
