@@ -17,8 +17,9 @@ CLIENT_BOUND busy marks the point client_bound and is a deviation of the window 
 comparison there may be limited by the client), not a problem.
 
 NtcpCounters (ntcp; the point record's "stack"): an owner counter snapshot at both
-boundaries (stacks.native.snapshot), the per-owner deltas of every counter and refusal; a
-dropped handoff, a SYN dropped for room or a refusal in the window, or a snapshot not
+boundaries (stacks.native.snapshot), the per-owner deltas of every counter and refusal, and
+the begin and end values of the GAUGES, which are levels, not counts; a dropped handoff, a
+SYN dropped for room or a refusal in the window, a count that went back, or a snapshot not
 answered, is a problem of the point. Beside it, per owner, its connections as computed and
 its own-flow frames (received - handed_off + handoffs_received): an owner with connections
 but no frames of its own, or none but more than ARP_ALLOWANCE frames, is flagged.
@@ -57,6 +58,9 @@ CLIENT_BOUND = 0.9
 ARP_ALLOWANCE = 16
 # ntcp counters that, grown in a window, invalidate its point; refusals do too.
 LIMITED = ("handoffs_dropped", "listen_drops")
+# ntcp counters that are levels, not counts (ntcp_native::Counters): the connections in TIME-WAIT now and
+# the input frames retained now. They rise and fall in a window; every other counter only grows.
+GAUGES = ("time_wait_connections", "retained_input")
 SNAPSHOT_POLL = 0.02
 IPV4 = re.compile(r"(\d+\.\d+\.\d+\.\d+):(\d+)")
 
@@ -385,12 +389,16 @@ class NtcpCounters(load.StackHook):
             if old is None or new is None:
                 owners[str(owner)] = None
                 continue
-            counters = deltas(old["counters"], new["counters"], "counter", owner, problems)
+            missing = [name for name in GAUGES if name not in old["counters"] or name not in new["counters"]]
+            require(not missing, f"ntcp owner {owner}: the counter snapshots have no {missing}")
+            gauges = {name: dict(begin=old["counters"][name], end=new["counters"][name]) for name in GAUGES}
+            counts = [{k: v for k, v in taken["counters"].items() if k not in GAUGES} for taken in (old, new)]
+            counters = deltas(*counts, "counter", owner, problems)
             refusals = deltas(old["refusals"], new["refusals"], "refusals", owner, problems)
             problems += [f"ntcp owner {owner}: {name} grew by {counters[name]}" for name in LIMITED if counters[name] > 0]
             problems += [f"ntcp owner {owner}: {count} calls refused with {name.upper()}"
                          for name, count in refusals.items() if count > 0]
-            owners[str(owner)] = dict(counters=counters, refusals=refusals)
+            owners[str(owner)] = dict(counters=counters, gauges=gauges, refusals=refusals)
         snapshots = {phase: {k: v for k, v in taken.items() if k != "answers"}
                      for phase, taken in (("begin", state), ("end", last))}
         return dict(snapshots=snapshots, owners=owners,

@@ -211,7 +211,8 @@ while True:
 """
 COUNTERS = dict(received=10, transmitted=10, discarded=0, backend_backpressure=0, handed_off=1,
                 handoffs_received=1, handoffs_dropped=0, listen_overflows=0, listen_drops=0,
-                time_wait_connections=4, time_wait_overflows=0, segmented=0, segmentation_refused=0)
+                time_wait_connections=4, time_wait_overflows=0, segmented=0, segmentation_refused=0,
+                retained_input=0)
 
 
 class NtcpStatusTest(CaseTestBase):
@@ -883,7 +884,10 @@ class MeasureTest(CaseTestBase):
         fields, problems = fake.window
         self.assertEqual(problems, [])
         self.assertEqual({phase: s["unanswered"] for phase, s in fields["snapshots"].items()}, dict(begin=[], end=[]))
-        self.assertEqual(fields["owners"]["3"]["counters"], {name: 0 for name in COUNTERS})
+        self.assertEqual(fields["owners"]["3"]["counters"], {name: 0 for name in COUNTERS
+                                                             if name not in case.observe.GAUGES})
+        self.assertEqual(fields["owners"]["3"]["gauges"], dict(time_wait_connections=dict(begin=4, end=4),
+                                                               retained_input=dict(begin=0, end=0)))
         self.assertEqual(record["counter_snapshot"]["unanswered"], [])
 
     def test_the_measure_problems_and_failures_fail_the_case(self):

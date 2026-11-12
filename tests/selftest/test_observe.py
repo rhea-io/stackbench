@@ -55,7 +55,7 @@ TcpExtDelayedACKs               3         0.0
 TcpExtTCPPureAcks               {i}         0.0
 """
 QUIET = dict(received=0, transmitted=0, handed_off=0, handoffs_received=0, handoffs_dropped=0, listen_overflows=0,
-             listen_drops=0, time_wait_connections=0, time_wait_overflows=0)
+             listen_drops=0, time_wait_connections=0, time_wait_overflows=0, retained_input=0)
 
 
 def task(root, pid, tid, comm, start, run, wait, cpu=3, affinity="0-8"):
@@ -385,9 +385,11 @@ class HooksTest(unittest.TestCase):
         snapshots = fields["snapshots"]
         self.assertEqual((snapshots["begin"]["token"], snapshots["end"]["token"]), ("v-4-w-begin", "v-4-w-end"))
         self.assertEqual((snapshots["begin"]["unanswered"], snapshots["end"]["unanswered"]), ([], []))
-        # each owner's counters grew once between the window's two snapshots
-        self.assertEqual(fields["owners"]["0"]["counters"], dict(QUIET, received=100, transmitted=90,
-                                                                 time_wait_connections=1))
+        # each owner's counters grew once between the window's two snapshots; the gauges are levels, at both
+        counts = {name: 0 for name in QUIET if name not in observe.GAUGES}
+        self.assertEqual(fields["owners"]["0"]["counters"], dict(counts, received=100, transmitted=90))
+        self.assertEqual(fields["owners"]["0"]["gauges"], dict(time_wait_connections=dict(begin=1, end=2),
+                                                               retained_input=dict(begin=0, end=0)))
         self.assertEqual(fields["owners"]["0"]["refusals"], dict(emfile=0, enomem=0))
         # the status records no RSS key: the connections' owners are unknown, the frames are kept
         plausibility = fields["plausibility"]
@@ -434,6 +436,25 @@ class HooksTest(unittest.TestCase):
         owners.growth = {0: dict(received=-5)}
         _, (_, problems) = self.window(self.hooks(owners), "w2")
         self.assertEqual(problems, ["ntcp owner 0: counter received went back by 5"])
+
+    def test_a_gauge_that_falls_is_no_problem(self):
+        # TIME-WAIT connections pile up over one window and expire over the next
+        owners = Owners(self.status, growth={o: dict(time_wait_connections=56, retained_input=2) for o in range(4)})
+        _, (_, problems) = self.window(self.hooks(owners))
+        self.assertEqual(problems, [])
+        owners.growth = {o: dict(time_wait_connections=-56, retained_input=-2, received=-1) for o in range(4)}
+        _, (fields, problems) = self.window(self.hooks(owners), "w2")
+        self.assertEqual(fields["owners"]["0"]["gauges"], dict(time_wait_connections=dict(begin=56, end=0),
+                                                               retained_input=dict(begin=2, end=0)))
+        self.assertNotIn("time_wait_connections", fields["owners"]["0"]["counters"])
+        # a count that went back beside them still is
+        self.assertEqual(problems, [f"ntcp owner {o}: counter received went back by 1" for o in range(4)])
+
+    def test_a_snapshot_without_a_gauge_is_refused(self):
+        owners = Owners(self.status)
+        del owners.counters[2]["retained_input"]
+        with self.assertRaisesRegex(Failure, r"ntcp owner 2: the counter snapshots have no \['retained_input'\]"):
+            self.window(self.hooks(owners))
 
     def test_an_unanswered_snapshot_is_a_problem(self):
         owners = Owners(self.status, answering=[0, 1, 2])
