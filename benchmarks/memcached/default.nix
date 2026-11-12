@@ -13,6 +13,19 @@ let
       muxEvent = libevent-mux.makeLibeventMux {
         inherit backend profiling build_type local_dev;
       };
+      # The raw stack libevent-mux links (null on linux) and the DPDK it runs with: its own,
+      # as an attribute or the one DPDK among its inputs, else the default DPDK of the raw
+      # stack's configuration, which h2o's and masstree's socket-mux builds of it carry too.
+      backendLibs = muxEvent.backendLibs;
+      defaultDpdk = libs.makeDPDK { inherit profiling build_type; compiler = "gcc"; sanitizer = ""; };
+      nativeDpdkInputs = pkgs.lib.unique (pkgs.lib.filter
+        (dep: pkgs.lib.isDerivation dep && pkgs.lib.getName dep == pkgs.lib.getName defaultDpdk)
+        ((backendLibs.buildInputs or [ ]) ++ (backendLibs.propagatedBuildInputs or [ ])));
+      custom_dpdk =
+        if backendLibs == null then null
+        else if backendLibs ? dpdk then backendLibs.dpdk
+        else if nativeDpdkInputs == [ ] then defaultDpdk
+        else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       sanitizerArgs = if sanitizer != null then "-DUSE_SANITIZER=${sanitizer}" else "";
       inlineDebugInfo = backend == "ix" || pkgs.lib.strings.toLower build_type == "debug" || profiling;
@@ -73,7 +86,10 @@ let
         ctest --test-dir build --output-on-failure --no-tests=error
       '';
 
-      passthru = pkgs.lib.optionalAttrs (backend == "ntcp") {
+      # The stack's runtime libraries and DPDK, which the guest needs beside memcached.
+      passthru = {
+        inherit backend backendLibs custom_dpdk;
+      } // pkgs.lib.optionalAttrs (backend == "ntcp") {
         # memcached serving set/get over ntcp's in-process loopback-pair link,
         # and refusing a thread count other than its owners; no NIC:
         # nix build .#benchmarks.memcached.ntcp.tests.loopback
