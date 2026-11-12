@@ -27,10 +27,11 @@
 
 struct kb_service;
 /* One owner's argument and counts: written by that owner only (relaxed), read
- * by the controller's statistics writer. */
+ * by the controller's statistics writer. A cache line of its own, apart from
+ * the other owners' counts and the service's stop flag every owner polls. */
 struct kb_worker {
+	_Alignas(64) _Atomic uint64_t accepted;
 	struct kb_service *service;
-	_Atomic uint64_t accepted;
 };
 struct kb_service {
 	struct kb_engine *engine;
