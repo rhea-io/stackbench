@@ -585,12 +585,13 @@ class HooksTest(unittest.TestCase):
         quiet = dict(dict.fromkeys(native.NTCP_SHIM_COUNTS, 0), events_per_wait=dict.fromkeys(native.NTCP_EVENT_BUCKETS, 0),
                      events_4_plus=0)
         growth = {0: {"1": 30, "2": 4, "4": 2, "5-8": 1, "17+": 1, "empty_epoll_waits": 3, "deferred_writes": 12,
-                      "deferred_flushes": 5}, 2: {"3": 2, "deferred_writes": 5}}
+                      "deferred_flushes": 5, "aborts": 7}, 2: {"3": 2, "deferred_writes": 5}}
         owners = Owners(self.status, growth=growth)
         _, (fields, problems) = self.window(self.hooks(owners))
         self.assertEqual((problems, fields["shim_notes"]), ([], []))
         self.assertEqual(fields["owners"]["0"]["shim"], dict(
-            quiet, epoll_waits=38, empty_epoll_waits=3, deferred_writes=12, deferred_flushes=5, events_4_plus=4,
+            quiet, epoll_waits=38, empty_epoll_waits=3, deferred_writes=12, deferred_flushes=5, aborts=7,
+            events_4_plus=4,
             events_per_wait=dict(quiet["events_per_wait"], **{"1": 30, "2": 4, "4": 2, "5-8": 1, "17+": 1})))
         self.assertEqual(fields["owners"]["1"]["shim"], quiet)
         # a shim count that went back is a note of the window, not a problem

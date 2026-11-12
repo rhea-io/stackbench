@@ -322,7 +322,7 @@ TOKEN = "case-before-stop"
 def shim(events=None, **counts):
     """An owner's shim counts: <counts> and the epoll_waits of each bucket of <events> over none."""
     events = dict({bucket: 0 for bucket in native.NTCP_EVENT_BUCKETS}, **(events or {}))
-    return dict(dict(empty_epoll_waits=0, deferred_writes=0, deferred_flushes=0, epoll_waits=sum(events.values())),
+    return dict(dict(empty_epoll_waits=0, deferred_writes=0, deferred_flushes=0, aborts=0, epoll_waits=sum(events.values())),
                 events_per_wait=events, **counts)
 
 
@@ -447,9 +447,10 @@ class StatusFileTest(unittest.TestCase):
 
     def test_shim_counts_are_parsed_and_only_recorded(self):
         counts = shim(events={"1": 40, "4": 2, "5-8": 3, "17+": 1}, empty_epoll_waits=5, deferred_writes=9,
-                      deferred_flushes=4)
+                      deferred_flushes=4, aborts=6)
         parsed = native.shim_counts(json.loads(json.dumps(counts)), "owner 0")
         self.assertEqual(parsed, dict(epoll_waits=46, empty_epoll_waits=5, deferred_writes=9, deferred_flushes=4,
+                                      aborts=6,
                                       events_per_wait={"1": 40, "2": 0, "3": 0, "4": 2, "5-8": 3, "9-16": 0,
                                                        "17+": 1}))
         self.assertEqual(list(parsed["events_per_wait"]), list(native.NTCP_EVENT_BUCKETS))

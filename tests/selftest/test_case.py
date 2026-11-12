@@ -177,7 +177,7 @@ answer = os.environ["FAKE_ANSWER"] == "1"
 members = [dict(owner=i, address=config["address"], state="waiting", max_buffer_bytes=None, tcp_segmentation=None,
                 listening=[], backlogs={}, counters=None, refusals=None, shim=None, snapshot=None)
            for i in range(owners)]
-shim = dict(epoll_waits=3, empty_epoll_waits=1, deferred_writes=2, deferred_flushes=1,
+shim = dict(epoll_waits=3, empty_epoll_waits=1, deferred_writes=2, deferred_flushes=1, aborts=0,
             events_per_wait={"1": 2, "2": 0, "3": 0, "4": 1, "5-8": 0, "9-16": 0, "17+": 0})
 build = dict(profile="release", opt_level="3", debug=False, debug_level="0", debug_assertions=False)
 def write():

@@ -73,10 +73,11 @@ NTCP_STATUS_SCHEMA = "ntcp-mux-status-v3"
 # Shim), each only growing: the epoll_waits that returned events and, in "events_per_wait", how many of
 # them returned the counts each bucket holds (first, last; None: no bound), the epoll_waits that returned
 # none, the writes ntcp accepted but the shim did not drive at once (each one after the first since the last
-# flush) and the drives that took such deferred writes out.
+# flush), the drives that took such deferred writes out and the closes that aborted their connection
+# (SO_LINGER on with a zero time: a reset, no TIME-WAIT).
 NTCP_EVENT_BUCKETS = {"1": (1, 1), "2": (2, 2), "3": (3, 3), "4": (4, 4), "5-8": (5, 8), "9-16": (9, 16),
                       "17+": (17, None)}
-NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "deferred_writes", "deferred_flushes")
+NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "deferred_writes", "deferred_flushes", "aborts")
 # The seconds the owners have to answer a counter snapshot request; they look
 # for it every 10 ms of their drives (stacks/ntcp/src/status.rs).
 NTCP_SNAPSHOT_SECONDS = 5
