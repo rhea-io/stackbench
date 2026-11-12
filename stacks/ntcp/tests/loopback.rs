@@ -2994,6 +2994,21 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         assert_eq!(member["listening"], serde_json::json!([]), "{owner}");
         assert_eq!(member["backlogs"], serde_json::json!({}), "{owner}");
         assert_eq!(counter(member, "listen_drops"), 0, "{owner}");
+        // Every owner listened before the first SYN: none was redirected.
+        assert_eq!(counter(member, "redirected"), 0, "{owner}");
+        assert_eq!(counter(member, "redirects_dropped"), 0, "{owner}");
+        for name in [
+            "retransmitted_segments",
+            "timeout_retransmitted_segments",
+            "timeouts",
+            "loss_probes",
+            "loss_probe_recoveries",
+            "sack_recoveries",
+            "reno_recoveries",
+            "dsack_received",
+        ] {
+            assert!(member["counters"][name].is_u64(), "{owner} {name}");
+        }
         assert_eq!(
             member["refusals"],
             serde_json::json!({"emfile": 0, "enomem": 0})

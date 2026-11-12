@@ -118,10 +118,20 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         handed_off,
         handoffs_received,
         handoffs_dropped,
+        redirected,
+        redirects_dropped,
         listen_overflows,
         listen_drops,
         time_wait_connections,
         time_wait_overflows,
+        retransmitted_segments,
+        timeout_retransmitted_segments,
+        timeouts,
+        loss_probes,
+        loss_probe_recoveries,
+        sack_recoveries,
+        reno_recoveries,
+        dsack_received,
         ..
     } = *counters;
     json!({
@@ -139,10 +149,20 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         "handed_off": handed_off,
         "handoffs_received": handoffs_received,
         "handoffs_dropped": handoffs_dropped,
+        "redirected": redirected,
+        "redirects_dropped": redirects_dropped,
         "listen_overflows": listen_overflows,
         "listen_drops": listen_drops,
         "time_wait_connections": time_wait_connections,
         "time_wait_overflows": time_wait_overflows,
+        "retransmitted_segments": retransmitted_segments,
+        "timeout_retransmitted_segments": timeout_retransmitted_segments,
+        "timeouts": timeouts,
+        "loss_probes": loss_probes,
+        "loss_probe_recoveries": loss_probe_recoveries,
+        "sack_recoveries": sack_recoveries,
+        "reno_recoveries": reno_recoveries,
+        "dsack_received": dsack_received,
     })
 }
 
@@ -450,6 +470,10 @@ mod tests {
             time_wait_overflows: 4,
             segmented: 6,
             segmentation_refused: 1,
+            redirected: 8,
+            redirects_dropped: 9,
+            retransmitted_segments: 10,
+            dsack_received: 11,
             ..Default::default()
         };
         let counts = crate::owner::Shim {
@@ -479,6 +503,14 @@ mod tests {
         assert_eq!(third["members"][1]["counters"]["time_wait_overflows"], 4);
         assert_eq!(third["members"][1]["counters"]["segmented"], 6);
         assert_eq!(third["members"][1]["counters"]["segmentation_refused"], 1);
+        assert_eq!(third["members"][1]["counters"]["redirected"], 8);
+        assert_eq!(third["members"][1]["counters"]["redirects_dropped"], 9);
+        assert_eq!(
+            third["members"][1]["counters"]["retransmitted_segments"],
+            10
+        );
+        assert_eq!(third["members"][1]["counters"]["dsack_received"], 11);
+        assert_eq!(third["members"][1]["counters"]["timeouts"], 0);
         assert_eq!(third["members"][1]["max_buffer_bytes"], 4096);
         assert_eq!(third["members"][1]["refusals"]["emfile"], 1);
         assert_eq!(
