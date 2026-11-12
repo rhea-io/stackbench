@@ -51,6 +51,9 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(measure.settings(True, "W1", None, None, 17, "10", "id=15403, and00=4758.5"),
                          dict(window="W1", vcpus=list(range(2, 36, 2)), emulator=36, repeats=10,
                               open_loop_rps={"id": 15403.0, "and00": 4758.5}))
+        self.assertEqual(measure.settings(True, "W1", None, None, 17, None, None, " 128=10, 8=8,1=1"),
+                         dict(window="W1", vcpus=list(range(2, 36, 2)), emulator=36, repeats=1, open_loop_rps={},
+                              repeats_at={1: 1, 8: 8, 128: 10}))
 
     def test_cpu_lists(self):
         self.assertEqual(measure.parse_cpu_list("0-3,8,10-11\n"), {0, 1, 2, 3, 8, 10, 11})

@@ -78,15 +78,37 @@ def open_loop_rates(text):
     return rates
 
 
-def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loop_rps=None):
-    """The run's measure settings {window, vcpus, emulator, repeats, open_loop_rps} from the
-    command line, or None without --measure; refuses what a measure run cannot use. `repeats`
-    (--measure-repeats, default 1) and `open_loop_rps` (--measure-open-loop-rps) are the load
-    sweep's (load.settings()); the plan refuses rates of workloads the plugin has not."""
+def repeats_at(text):
+    """{concurrency: measured windows} of --measure-repeats-at CONCURRENCY=N[,CONCURRENCY=N...]:
+    closed-loop concurrencies of the load sweep (load.CLOSED_LOOP_CONCURRENCIES), N from 1 to
+    load.MAX_REPEATS."""
+    at = {}
+    for part in text.split(","):
+        concurrency, equals, count = (item.strip() for item in part.partition("="))
+        require(equals and re.fullmatch(r"\d+", concurrency) and re.fullmatch(r"\d+", count),
+                f"--measure-repeats-at: {part!r} is not CONCURRENCY=N")
+        concurrency, count = int(concurrency), int(count)
+        require(concurrency in load.CLOSED_LOOP_CONCURRENCIES,
+                f"--measure-repeats-at: concurrency {concurrency} is not a closed loop of the load sweep "
+                f"({', '.join(map(str, load.CLOSED_LOOP_CONCURRENCIES))})")
+        require(1 <= count <= load.MAX_REPEATS,
+                f"--measure-repeats-at: {part!r}: N is an integer from 1 to {load.MAX_REPEATS}")
+        require(concurrency not in at, f"--measure-repeats-at names concurrency {concurrency} more than once")
+        at[concurrency] = count
+    return dict(sorted(at.items()))
+
+
+def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loop_rps=None, at=None):
+    """The run's measure settings {window, vcpus, emulator, repeats, open_loop_rps[, repeats_at]}
+    from the command line, or None without --measure; refuses what a measure run cannot use.
+    `repeats` (--measure-repeats, default 1), `open_loop_rps` (--measure-open-loop-rps) and `at`
+    (--measure-repeats-at; repeats_at only if given) are the load sweep's (load.settings()); the
+    plan refuses rates of workloads the plugin has not."""
     if not measure:
         given = [flag for flag, value in (("--measure-window", window), ("--measure-cpus", cpus),
                                           ("--emulator-cpu", emulator), ("--measure-repeats", repeats),
-                                          ("--measure-open-loop-rps", open_loop_rps)) if value is not None]
+                                          ("--measure-open-loop-rps", open_loop_rps),
+                                          ("--measure-repeats-at", at)) if value is not None]
         require(not given, f"{', '.join(given)} without --measure")
         return None
     require(window, "--measure needs --measure-window ID (the lab's LAB BUSY window of this run)")
@@ -109,7 +131,8 @@ def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loo
                 f"--measure-repeats {repeats!r}: an integer from 1 to {load.MAX_REPEATS}")
         repeats = int(repeats)
     rates = {} if open_loop_rps is None else open_loop_rates(open_loop_rps)
-    return dict(window=window, vcpus=vcpus, emulator=emulator, repeats=repeats, open_loop_rps=rates)
+    return dict(window=window, vcpus=vcpus, emulator=emulator, repeats=repeats, open_loop_rps=rates,
+                **({} if at is None else dict(repeats_at=repeats_at(at))))
 
 
 def placement(comm, vcpus, emulator):

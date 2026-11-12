@@ -95,7 +95,8 @@ def guest_spec(plugin, case, built, timeouts):
 def prepare(args, root):
     """The unprivileged phase; returns run.py's exit status."""
     measure = measuring.settings(args.measure, args.measure_window, args.measure_cpus, args.emulator_cpu,
-                                 stacks.GUEST_CPUS, args.measure_repeats, args.measure_open_loop_rps)
+                                 stacks.GUEST_CPUS, args.measure_repeats, args.measure_open_loop_rps,
+                                 args.measure_repeats_at)
     plugin = plugins.load(args.benchmark)
     workers = planning.parse_workers(args.workers)
     variants = planning.select(plugin, args.all, args.backend)
@@ -112,7 +113,8 @@ def prepare(args, root):
         commands = Commands(out / "logs/prepare", time.monotonic() + 4 * args.build_timeout + args.image_timeout)
     images = []
     try:
-        sweep = dict(repeats=measure["repeats"], open_loop_rps=measure["open_loop_rps"]) if measure else {}
+        sweep = dict(repeats=measure["repeats"], open_loop_rps=measure["open_loop_rps"],
+                     repeats_at=measure.get("repeats_at")) if measure else {}
         cases = planning.make_cases(plugin, variants, workers, args.flamegraphs, measure is not None, **sweep)
         nix = Nix(commands, str(root), args.build_cores, args.build_timeout)
         kernel, version = select_kernel(nix.eval("tests.kernels"), args.kernel or nix.eval("tests.defaultKernel"))

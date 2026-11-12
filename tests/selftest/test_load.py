@@ -1,7 +1,8 @@
 """The Xylem load layer: profiles, the reading and judging of Xylem's JSON (verdict, validity,
 thresholds, requests, dispatch), and whole sweeps against a fake Xylem: points and windows, the
 open-loop rate and connections, open-loop deviations (failed arrival checks), accumulated problems,
-the stack's hook, repetitions, fixed open-loop rates and the results' summary."""
+the stack's hook, repetitions (more of them at chosen closed-loop concurrencies), fixed open-loop
+rates and the results' summary."""
 import json
 from pathlib import Path
 import shutil
@@ -130,6 +131,26 @@ class ProfileTest(unittest.TestCase):
                       {"id": "5"}, {"": 5.0}, {3: 5.0}):
             with self.subTest(rates=rates), self.assertRaisesRegex(ValueError, "positive finite rate"):
                 load.settings(1, rates)
+
+    def test_budget_of_more_repetitions_at_a_concurrency(self):
+        self.assertEqual(load.CLOSED_LOOP_CONCURRENCIES, (1, 8, 32, 128))
+        # without any, as before
+        self.assertEqual(load.seconds(2, repeats=3, fixed=2, at={}), load.seconds(2, repeats=3, fixed=2))
+        self.assertEqual(load.settings(3, None, {}), load.settings(3))
+        self.assertNotIn("repeats_at", load.settings(3))
+        # 8 windows at closed-loop concurrency 8, 3 at every other point (the open loop's 32 too)
+        # and the fixed-rate ones: a warmup each of 12 points, 2 x (3 + 8 + 3 + 3 + 3) + 2 x 3 windows
+        self.assertEqual(load.seconds(2, repeats=3, fixed=2, at={8: 8}), 12 * (10 + 20) + 46 * (30 + 20))
+        self.assertEqual(load.seconds(1, at={1: 2, 128: 10}), 5 * (10 + 20) + (2 + 1 + 1 + 10 + 1) * (30 + 20))
+        self.assertEqual(load.settings(3, dict(id=15403), {128: 2, 8: 8}),
+                         dict(warmup=10, window=30, repeats=3, open_loop_rps=dict(id=15403.0),
+                              repeats_at={"8": 8, "128": 2}))
+        for at in ({16: 2}, {0: 2}, {8: 0}, {8: 11}, {"8": 2}, {8.0: 2}, {8: True}, {True: 2}, {8: "2"}):
+            for call in (lambda: load.settings(1, None, at), lambda: load.seconds(2, at=at)):
+                with self.subTest(at=at), self.assertRaisesRegex(
+                        ValueError, "a closed-loop concurrency of the sweep \\(1, 8, 32, 128\\) and an integer "
+                                    "from 1 to 10 each"):
+                    call()
 
 
 class JudgeTest(unittest.TestCase):
@@ -664,6 +685,70 @@ class SweepTest(unittest.TestCase):
         self.assertEqual([(e["placement"], e["windows"]) for e in self.results["summary"][1]["by_placement"]],
                          [("2-2-2-2", ["a-closed-loop-8-r1", "a-closed-loop-8-r3"]),
                           ("3-3-1-1", ["a-closed-loop-8-r2"])])
+
+    def test_more_repetitions_at_one_concurrency(self):
+        # 4 windows of each workload's closed loop at 8, 2 of every other point
+        class Placing(load.StackHook):
+            key = "observe"
+
+            def complete(self, fields, point):
+                return fields, dict(placement="odd" if point["repeat"] % 2 else "even"), []
+        self.ctx.config["measure"] = load.settings(2, dict(b=300.0), {8: 4})
+        self.ctx.load_hook = Placing()
+        for repeat, (throughput, mean_us) in enumerate(((1000.0, 10.0), (600.0, 30.0), (2000.0, 20.0),
+                                                        (3000.0, 40.0)), 1):
+            self.outcomes[f"a-closed-loop-8-r{repeat}-window"] = (0, result(throughput=throughput, mean_us=mean_us))
+        self.assertEqual(self.sweep(), [])
+        counts = {8: 4}
+        self.assertEqual([run[0] for run in self.runs],
+                         [f"{w}-{p}-{c}{s}-{phase}" for w, fixed in (("a", ()), ("b", ((load.POISSON, 32),)))
+                          for p, c, s in [(p, c, "") for p, c in load.SWEEP] + [(p, c, "-fixed") for p, c in fixed]
+                          for phase in ["warmup"] + [f"r{k}-window" for k in range(1, (
+                              counts.get(c, 2) if p == load.CLOSED_LOOP else 2) + 1)]])
+        points = self.results["points"]
+        self.assertEqual([(p["window"], p["repeat"]) for p in points if p["query"] == "a"],
+                         [("a-closed-loop-1-r1", 1), ("a-closed-loop-1-r2", 2),
+                          *((f"a-closed-loop-8-r{k}", k) for k in (1, 2, 3, 4)),
+                          ("a-closed-loop-32-r1", 1), ("a-closed-loop-32-r2", 2),
+                          ("a-closed-loop-128-r1", 1), ("a-closed-loop-128-r2", 2),
+                          ("a-poisson-32-r1", 1), ("a-poisson-32-r2", 2)])
+        self.assertEqual(self.windows, [(p["window"], START / 1e6, END / 1e6) for p in points])
+        # the open loop is offered half the peak of the closed loops' medians (1500/s at 8), sized
+        # by the median mean latency there
+        open_loop = [p for p in points if p["window"].startswith("a-poisson")]
+        self.assertEqual({(p["offered_rate"], p["rate_source"]) for p in open_loop}, {(750.0, "case-peak")})
+        self.assertEqual(open_loop[0]["sizing"]["reference"],
+                         dict(window="a-closed-loop-8", concurrency=8, throughput_rps=1500.0, mean_us=25.0))
+        self.assertEqual([(e["workload"], e["mode"], e["concurrency"], e["rate_source"], e["n"], e["valid"])
+                          for e in self.results["summary"]],
+                         [(w, p, c, s, 4 if (p, c) == (load.CLOSED_LOOP, 8) else 2, 4 if (p, c) == (load.CLOSED_LOOP, 8)
+                           else 2) for w in "ab" for p, c, s in [(p, c, None if p == load.CLOSED_LOOP else "case-peak")
+                                                                  for p, c in load.SWEEP]
+                          + ([(load.POISSON, 32, "fixed")] if w == "b" else [])])
+        entry = self.results["summary"][1]
+        self.assertEqual((entry["windows"], entry["throughput_rps"]),
+                         ([f"a-closed-loop-8-r{k}" for k in (1, 2, 3, 4)], dict(median=1500.0, min=600.0, max=3000.0)))
+        self.assertEqual(entry["by_placement"], [
+            dict(placement="odd", n=2, valid=2, windows=["a-closed-loop-8-r1", "a-closed-loop-8-r3"],
+                 throughput_rps=dict(median=1500.0, min=1000.0, max=2000.0), p99_us=dict(median=2, min=2, max=2)),
+            dict(placement="even", n=2, valid=2, windows=["a-closed-loop-8-r2", "a-closed-loop-8-r4"],
+                 throughput_rps=dict(median=1800.0, min=600.0, max=3000.0), p99_us=dict(median=2, min=2, max=2))])
+        self.assertEqual(self.results["settings"], dict(load.settings(), repeats=2, open_loop_rps=dict(b=300.0),
+                                                        repeats_at={"8": 4}))
+
+    def test_repetitions_at_a_concurrency_name_their_windows_as_repeats_do(self):
+        # one window by default, 3 at 8; 3 by default, one at 128
+        self.ctx.config["measure"] = load.settings(1, None, {8: 3})
+        self.assertEqual(self.sweep(), [])
+        self.assertEqual([(p["window"], p["repeat"]) for p in self.results["points"][:6]],
+                         [("a-closed-loop-1", 1), ("a-closed-loop-8-r1", 1), ("a-closed-loop-8-r2", 2),
+                          ("a-closed-loop-8-r3", 3), ("a-closed-loop-32", 1), ("a-closed-loop-128", 1)])
+        self.runs.clear()
+        self.ctx.config["measure"] = load.settings(3, None, {128: 1})
+        self.assertEqual(self.sweep(), [])
+        self.assertEqual([run[0] for run in self.runs[11:17]],
+                         ["a-closed-loop-32-r3-window", "a-closed-loop-128-warmup", "a-closed-loop-128-window",
+                          "a-poisson-32-warmup", "a-poisson-32-r1-window", "a-poisson-32-r2-window"])
 
     def test_fixed_open_loop_rates(self):
         self.ctx.config["measure"] = load.settings(2, dict(b=300.0))

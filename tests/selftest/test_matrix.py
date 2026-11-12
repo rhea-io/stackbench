@@ -272,7 +272,7 @@ class MatrixTest(unittest.TestCase):
     def args(self, **changes):
         values = dict(benchmark="fake", all=True, backend=None, workers="1,2", kernel=None, flamegraphs=False,
                       measure=False, measure_window=None, measure_cpus=None, emulator_cpu=None, measure_repeats=None,
-                      measure_open_loop_rps=None, plan=False, json=False, pf="ens1f1", state=self.tmp / "state", out=self.tmp / "out",
+                      measure_open_loop_rps=None, measure_repeats_at=None, plan=False, json=False, pf="ens1f1", state=self.tmp / "state", out=self.tmp / "out",
                       timeout=None, boot_timeout=60, build_timeout=60, image_timeout=60, build_cores=4)
         values.update(changes)
         return argparse.Namespace(**values)
@@ -457,7 +457,8 @@ class MeasuringHostPlugin(FakeHostPlugin):
 
     def budget(self, case):
         return Budget(ready=10, client=20, stop=10, refuse=10,
-                      measure=7 * case.measure_repeats + 3 * len(case.open_loop_rps))
+                      measure=7 * case.measure_repeats + 3 * len(case.open_loop_rps)
+                      + 5 * sum(n for _, n in case.measure_repeats_at))
 
 
 class MeasuringGuestPlugin(FakeGuestPlugin):
@@ -504,6 +505,7 @@ class MeasureTest(MatrixTest):
                                                  repeats=1, open_loop_rps={}))
         text = self.plan(measure=True, measure_window="W1")
         self.assertNotIn("  load: ", text)
+        self.assertNotIn("repeats_at", self.plan(json=True, measure=True, measure_window="W1", measure_repeats="3"))
         self.assertIn("measure: window W1; vCPUs 0-16 on host CPUs 2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34, "
                       "emulator on host CPU 36", text)
         self.assertIn("linux-1 measures: measure 7 s", text)
@@ -528,6 +530,14 @@ class MeasureTest(MatrixTest):
                 (dict(measure=True, measure_window="W1", all=False, backend=["fstack"]), "fake measures no case"),
                 (dict(measure_repeats="2"), "--measure-repeats without --measure"),
                 (dict(measure_open_loop_rps="q=1"), "--measure-open-loop-rps without --measure"),
+                (dict(measure_repeats_at="8=8"), "--measure-repeats-at without --measure"),
+                *((dict(measure=True, measure_window="W1", measure_repeats_at=at), message) for at, message in (
+                    ("16=2", "--measure-repeats-at: concurrency 16 is not a closed loop of the load sweep "
+                             "\\(1, 8, 32, 128\\)"),
+                    ("0=2", "concurrency 0 is not a closed loop"), ("8=0", "'8=0': N is an integer from 1 to 10"),
+                    ("8=11", "'8=11': N is an integer from 1 to 10"), ("8", "'8' is not CONCURRENCY=N"),
+                    ("8=x", "'8=x' is not"), ("=2", "'=2' is not"), ("8=2,", "'' is not"), ("-8=2", "'-8=2' is not"),
+                    ("8=2,8=3", "names concurrency 8 more than once"))),
                 *((dict(measure=True, measure_window="W1", measure_repeats=n), f"--measure-repeats '{n}': an integer "
                    "from 1 to 10") for n in ("0", "11", "x", "-1")),
                 *((dict(measure=True, measure_window="W1", measure_open_loop_rps=rates), message) for rates, message in (
@@ -569,11 +579,37 @@ class MeasureTest(MatrixTest):
         with self.assertRaisesRegex(Failure, "need --measure"):
             planning.make_cases(MeasuringHostPlugin(), FakeHostPlugin.variants, [1], repeats=2)
 
+    def test_more_load_repetitions_at_a_concurrency(self):
+        options = dict(measure=True, measure_window="W1", measure_repeats="3", measure_repeats_at="8=8, 1=2",
+                       measure_open_loop_rps="q=1500")
+        measure = dict(DEFAULT_MEASURE, repeats=3, open_loop_rps=dict(q=1500.0), repeats_at={"1": 2, "8": 8})
+        self.assertEqual(json.loads(self.plan(json=True, **options))["measure"], measure)
+        text = self.plan(**options)
+        self.assertIn("  load: 3 measured windows per point (2 at closed-loop concurrency 1; 8 at closed-loop "
+                      "concurrency 8), fixed open-loop rates q=1500", text)
+        self.assertIn("linux-1 measures: measure 74 s", text)
+        self.assertIn("  load: 1 measured windows per point (4 at closed-loop concurrency 32)",
+                      self.plan(measure=True, measure_window="W1", measure_repeats_at="32=4"))
+        self.assertEqual(self.prepare(FakeBoundary(MeasuringGuestPlugin()), **options), 0)
+        manifest = self.manifests[0]
+        self.assertEqual((manifest["measure"], manifest["plan"]["measure"]), (measure, measure))
+        cases = {c["name"]: c for c in manifest["cases"]}
+        self.assertEqual(cases["linux-1"]["guest"]["budget"]["measure"], 7 * 3 + 3 + 5 * (2 + 8))
+        self.assertNotIn("measure", cases["fstack-1"]["guest"]["budget"])
+        # only the measured cases carry them
+        cases = planning.make_cases(MeasuringHostPlugin(), FakeHostPlugin.variants, [1], measure=True,
+                                    repeats_at={8: 8, 1: 2})
+        self.assertEqual({c.name: (c.measure_repeats, c.measure_repeats_at) for c in cases},
+                         {"stock": (1, ((1, 2), (8, 8))), "linux-1": (1, ((1, 2), (8, 8))), "fstack-1": (1, ())})
+        with self.assertRaisesRegex(Failure, "need --measure"):
+            planning.make_cases(MeasuringHostPlugin(), FakeHostPlugin.variants, [1], repeats_at={8: 8})
+
     def test_usage_errors_fail_the_unprivileged_phase(self):
         for argv in (["--measure"], ["--measure-window", "W1"], ["--measure", "--measure-window", "W1",
                                                                   "--emulator-cpu", "4"],
                      ["--measure-repeats", "2"], ["--measure", "--measure-window", "W1", "--measure-repeats", "0"],
-                     ["--measure", "--measure-window", "W1", "--measure-open-loop-rps", "nobody=10"]):
+                     ["--measure", "--measure-window", "W1", "--measure-open-loop-rps", "nobody=10"],
+                     ["--measure", "--measure-window", "W1", "--measure-repeats-at", "16=2"]):
             stderr = io.StringIO()
             with self.subTest(argv=argv), contextlib.redirect_stderr(stderr):
                 self.assertEqual(cli.main(["--benchmark", "smoke", "--all", "--plan", *argv], self.tmp), 1)

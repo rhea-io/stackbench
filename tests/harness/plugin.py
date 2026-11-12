@@ -99,7 +99,8 @@ class Budget:
 @dataclass(frozen=True)
 class Case:
     """One case. A case that measures carries the run's load settings (load.settings(),
-    load.seconds()): `measure_repeats` measured windows per load point and `open_loop_rps`,
+    load.seconds()): `measure_repeats` measured windows per load point, `measure_repeats_at`
+    ((closed-loop concurrency, measured windows there instead), ...) and `open_loop_rps`,
     ((workload name, fixed open-loop rate), ...) of HostPlugin.load_workloads."""
     benchmark: str
     name: str
@@ -111,6 +112,7 @@ class Case:
     measure: bool = False
     measure_repeats: int = 1
     open_loop_rps: tuple = ()
+    measure_repeats_at: tuple = ()
 
     @property
     def stack(self):

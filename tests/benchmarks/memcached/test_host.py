@@ -68,6 +68,11 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(PLUGIN.budget(case).measure, 310 + load.seconds(2, repeats=3, fixed=1))
             self.assertEqual(PLUGIN.guest_config(case, {})["measure"]["open_loop_rps"], {"get95": 100000.0})
             planning.timeouts(case, PLUGIN.budget(case), 300)
+        case = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux"]), [4], measure=True,
+                                   repeats_at={8: 8})[0]
+        self.assertEqual(PLUGIN.budget(case).measure, 310 + load.seconds(2, at={8: 8}))
+        self.assertEqual(PLUGIN.guest_config(case, {})["measure"]["repeats_at"], {"8": 8})
+        planning.timeouts(case, PLUGIN.budget(case), 300)
         with self.assertRaisesRegex(Failure, "memcached has no load workload 'get'"):
             planning.make_cases(PLUGIN, PLUGIN.variants, [1], measure=True, open_loop_rps={"get": 1.0})
 

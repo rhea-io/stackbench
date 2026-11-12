@@ -91,6 +91,11 @@ class PlanTest(unittest.TestCase):
         cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux"]), [4], measure=True,
                                     repeats=10, open_loop_rps={"small": 1.0, "16k": 1.0})
         planning.timeouts(cases[0], PLUGIN.budget(cases[0]), 300)
+        case = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux"]), [4], measure=True,
+                                   repeats_at={8: 8})[0]
+        self.assertEqual(PLUGIN.budget(case).measure, 610 + load.seconds(2, at={8: 8}))
+        self.assertEqual(PLUGIN.guest_config(case, {})["measure"]["repeats_at"], {"8": 8})
+        planning.timeouts(case, PLUGIN.budget(case), 300)
         with self.assertRaisesRegex(Failure, "h2o has no load workload 'large'"):
             planning.make_cases(PLUGIN, PLUGIN.variants, [1], measure=True, open_loop_rps={"large": 1.0})
 

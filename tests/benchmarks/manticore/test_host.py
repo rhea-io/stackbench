@@ -12,7 +12,7 @@ import unittest
 
 import selftest.support as support
 
-from harness import plan as planning, plugins
+from harness import load, plan as planning, plugins
 from harness.process import Failure
 import stacks
 
@@ -106,6 +106,23 @@ class PlanTest(unittest.TestCase):
         planning.timeouts(cases[0], PLUGIN.budget(cases[0]), 300)
         with self.assertRaisesRegex(Failure, "manticore has no load workload 'and01' \\(workloads: id, and00\\)"):
             planning.make_cases(PLUGIN, PLUGIN.variants, [1], measure=True, open_loop_rps={"and01": 1.0})
+
+    def test_more_repetitions_at_concurrency_8_fit(self):
+        cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux,ntcp"]), [4], measure=True,
+                                    repeats=3, open_loop_rps={"id": 15403.0, "and00": 4758.0}, repeats_at={8: 8})
+        for case in cases:
+            # 12 points, each a warmup; 8 windows of each workload's closed loop at 8, 3 of the 10 others
+            self.assertEqual(PLUGIN.budget(case).measure, 2 * (120 + 5) + 12 * (10 + 20) + (2 * 8 + 10 * 3) * (30 + 20))
+            self.assertEqual(PLUGIN.guest_config(case, {})["measure"],
+                             dict(warmup=10, window=30, repeats=3, open_loop_rps={"and00": 4758.0, "id": 15403.0},
+                                  repeats_at={"8": 8}))
+            timeouts = planning.timeouts(case, PLUGIN.budget(case), 300)
+            self.assertEqual((timeouts.plugin, timeouts.case), (4370, 5420))
+        # the most repetitions at every closed loop still fit
+        cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux"]), [4], measure=True, repeats=10,
+                                    open_loop_rps={"id": 1.0, "and00": 1.0},
+                                    repeats_at={c: 10 for c in load.CLOSED_LOOP_CONCURRENCIES})
+        planning.timeouts(cases[0], PLUGIN.budget(cases[0]), 300)
 
     def test_variants(self):
         stock, *backends = PLUGIN.variants

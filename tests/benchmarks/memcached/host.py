@@ -52,7 +52,8 @@ ADAPTER = {"linux": ("accept4",), "gvisor": ("gvisor_",), "ix": ("ix_",), "mtcp"
 def measure_seconds(case):
     """The preload, then the load sweep with the case's repetitions and fixed open-loop rates."""
     return PRELOAD_SECONDS + KILL_SECONDS + load.seconds(len(LOAD_WORKLOADS), repeats=case.measure_repeats,
-                                                         fixed=len(case.open_loop_rps))
+                                                         fixed=len(case.open_loop_rps),
+                                                         at=dict(case.measure_repeats_at))
 
 
 class BuildError(ValueError):
@@ -147,7 +148,8 @@ class MemcachedPlugin(HostPlugin):
                                    preload=PRELOAD_SECONDS, stop=STOP_SECONDS, kill=KILL_SECONDS),
                       build=self.identities.get(case.name))
         if case.measure:
-            config["measure"] = load.settings(case.measure_repeats, dict(case.open_loop_rps))
+            config["measure"] = load.settings(case.measure_repeats, dict(case.open_loop_rps),
+                                              dict(case.measure_repeats_at))
         return config
 
 

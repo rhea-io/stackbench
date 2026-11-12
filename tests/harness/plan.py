@@ -67,14 +67,16 @@ def select(plugin, everything, backends):
     return [v for v in plugin.variants if v.name in names]
 
 
-def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repeats=1, open_loop_rps=None):
+def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repeats=1, open_loop_rps=None,
+               repeats_at=None):
     """The cases; with `flamegraphs`, those the plugin profiles (HostPlugin.flamegraph) record one;
     with `measure`, the serving cases the plugin measures (HostPlugin.measures) measure, with the
-    run's `repeats` and fixed `open_loop_rps` ({workload: rate}) of their load sweep, and a plugin
-    that measures none of them, or has not a workload of the rates (HostPlugin.load_workloads),
-    is refused."""
-    rates = dict(open_loop_rps or {})
-    require(measure or (repeats == 1 and not rates), "load repetitions and fixed open-loop rates need --measure")
+    run's `repeats`, `repeats_at` ({closed-loop concurrency: repeats}) and fixed `open_loop_rps`
+    ({workload: rate}) of their load sweep, and a plugin that measures none of them, or has not a
+    workload of the rates (HostPlugin.load_workloads), is refused."""
+    rates, at = dict(open_loop_rps or {}), dict(repeats_at or {})
+    require(measure or (repeats == 1 and not rates and not at),
+            "load repetitions and fixed open-loop rates need --measure")
     unknown = [name for name in rates if name not in plugin.load_workloads]
     require(not unknown, f"--measure-open-loop-rps: {plugin.name} has no load workload "
             f"{', '.join(map(repr, unknown))} (workloads: {', '.join(plugin.load_workloads) or 'none'})")
@@ -94,7 +96,8 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
     cases = [replace(case, flamegraphs=bool(flamegraphs and plugin.flamegraph(case)),
                      measure=bool(measure and case.kind == "serve" and plugin.measures(case))) for case in cases]
     require(not measure or any(case.measure for case in cases), f"{plugin.name} measures no case")
-    return [replace(case, measure_repeats=repeats, open_loop_rps=tuple(sorted(rates.items()))) if case.measure
+    return [replace(case, measure_repeats=repeats, open_loop_rps=tuple(sorted(rates.items())),
+                    measure_repeats_at=tuple(sorted(at.items()))) if case.measure
             else case for case in cases]
 
 
@@ -218,7 +221,7 @@ def case_root_keys(entries, keys):
 
 
 def plan_json(plugin, kernel_version, workers, cases, entries, per_case, measure=None):
-    """The plan; `measure` (the run's {window, vcpus, emulator}) only in a run that measures."""
+    """The plan; `measure` (the run's measure.settings()) only in a run that measures."""
     flat = flat_entries(entries)
     host = sorted({flat[k]["drv"] for k in flat if k.startswith("host.")})
     listed = []
@@ -230,6 +233,8 @@ def plan_json(plugin, kernel_version, workers, cases, entries, per_case, measure
     if measure:
         plan["measure"] = dict(window=measure["window"], vcpus=list(measure["vcpus"]), emulator=measure["emulator"],
                                repeats=measure["repeats"], open_loop_rps=dict(measure["open_loop_rps"]))
+        if "repeats_at" in measure:
+            plan["measure"]["repeats_at"] = {str(c): n for c, n in measure["repeats_at"].items()}
     return plan
 
 
@@ -254,10 +259,12 @@ def time_plan(plan, all_timeouts, total, build_seconds, image_seconds, measure_s
         measure = plan["measure"]
         lines.append(f"measure: window {measure['window']}; vCPUs 0-{len(measure['vcpus']) - 1} on host CPUs "
                      f"{','.join(map(str, measure['vcpus']))}, emulator on host CPU {measure['emulator']}")
-        if measure["repeats"] != 1 or measure["open_loop_rps"]:
+        if measure["repeats"] != 1 or measure["open_loop_rps"] or "repeats_at" in measure:
             rates = ",".join(f"{name}={int(rate) if float(rate).is_integer() else rate}"
                              for name, rate in measure["open_loop_rps"].items())
+            at = "; ".join(f"{n} at closed-loop concurrency {c}" for c, n in measure.get("repeats_at", {}).items())
             lines.append(f"  load: {measure['repeats']} measured windows per point"
+                         + (f" ({at})" if at else "")
                          + (f", fixed open-loop rates {rates}" if rates else ""))
         for name, seconds in (measure_seconds or {}).items():
             lines.append(f"  {name} measures: measure {seconds} s (in its plugin s)")

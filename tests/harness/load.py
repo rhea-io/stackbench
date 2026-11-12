@@ -18,7 +18,9 @@ The run's settings (settings(), measure.json's results `settings`) may add, per
 workload, a Poisson point at a fixed offered rate (`open_loop_rps`) after the
 sweep's own, sized the same way, and measure every point `repeats` times: one
 warmup, then that many measured windows back to back, each a measure window
-(<window>-r<k> when repeats > 1) and a point record (`repeat` k) of its own.
+(<window>-r<k> when repeats > 1) and a point record (`repeat` k) of its own;
+`repeats_at` gives closed loops at chosen SWEEP concurrencies a number of
+their own (open loops keep `repeats`).
 A closed loop's throughput and mean latency are the median of its valid
 repetitions; the open loop's rate and sizing derive from those. The results'
 `summary` has per point (workload, mode, concurrency, rate source) its
@@ -80,6 +82,8 @@ CASE_PEAK, FIXED = "case-peak", "fixed"
 FIXED_SUFFIX = "-fixed"
 # The most measured windows of one point.
 MAX_REPEATS = 10
+# The closed-loop concurrencies of SWEEP, those settings()["repeats_at"] may repeat more often.
+CLOSED_LOOP_CONCURRENCIES = tuple(c for p, c in SWEEP if p == CLOSED_LOOP)
 # What the results' summary gives the median, min and max of.
 SUMMARY_METRICS = ("throughput_rps", "p50_us", "p99_us", "p999_us")
 # ... and per placement of a point's repetitions.
@@ -98,25 +102,45 @@ TAIL = 4000
 KEY = re.compile(r"[A-Za-z0-9_-]+")
 
 
-def settings(repeats=1, open_loop_rps=None):
+def repeats_at(at):
+    """{concurrency: measured windows} of closed loops at CLOSED_LOOP_CONCURRENCIES (Case.measure_repeats_at),
+    checked."""
+    at = dict(at or {})
+    bad = {c: n for c, n in at.items() if type(c) is not int or c not in CLOSED_LOOP_CONCURRENCIES or
+           type(n) is not int or not 1 <= n <= MAX_REPEATS}
+    if bad:
+        raise ValueError(f"repeats at {bad}: a closed-loop concurrency of the sweep "
+                         f"({', '.join(map(str, CLOSED_LOOP_CONCURRENCIES))}) and an integer from 1 to {MAX_REPEATS} each")
+    return at
+
+
+def settings(repeats=1, open_loop_rps=None, at=None):
     """The guest's measure settings (a HostPlugin's guest_config()["measure"]): the run's measured
-    windows per point (`repeats`, Case.measure_repeats) and fixed open-loop rates per workload name
-    (`open_loop_rps`, Case.open_loop_rps)."""
+    windows per point (`repeats`, Case.measure_repeats), fixed open-loop rates per workload name
+    (`open_loop_rps`, Case.open_loop_rps) and, only if any, the measured windows of closed loops
+    at chosen concurrencies instead (`at`, Case.measure_repeats_at; `repeats_at` keyed by the
+    concurrency as JSON's string)."""
     rates = dict(open_loop_rps or {})
     if type(repeats) is not int or not 1 <= repeats <= MAX_REPEATS:
         raise ValueError(f"repeats {repeats!r}: an integer from 1 to {MAX_REPEATS}")
+    at = repeats_at(at)
     bad = {name: rate for name, rate in rates.items() if type(name) is not str or not name or
            type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0}
     if bad:
         raise ValueError(f"open-loop rates {bad}: a workload name and a positive finite rate each")
     return dict(warmup=WARMUP_SECONDS, window=WINDOW_SECONDS, repeats=repeats,
-                open_loop_rps={name: float(rate) for name, rate in rates.items()})
+                open_loop_rps={name: float(rate) for name, rate in rates.items()},
+                **({"repeats_at": {str(c): at[c] for c in sorted(at)}} if at else {}))
 
 
-def seconds(workloads, warmup=WARMUP_SECONDS, window=WINDOW_SECONDS, repeats=1, fixed=0):
+def seconds(workloads, warmup=WARMUP_SECONDS, window=WINDOW_SECONDS, repeats=1, fixed=0, at=None):
     """The most a sweep of `workloads` workloads takes (for a plugin's Budget.measure): `repeats`
-    measured windows per point and `fixed` points at a fixed open-loop rate beside the SWEEP's."""
-    return (workloads * len(SWEEP) + fixed) * (warmup + GRACE_SECONDS + repeats * (window + GRACE_SECONDS))
+    measured windows per point, `at` {concurrency: measured windows} of the closed loops there
+    instead, and `fixed` points at a fixed open-loop rate beside the SWEEP's."""
+    at = repeats_at(at)
+    points = workloads * len(SWEEP) + fixed
+    windows = workloads * sum(at.get(c, repeats) if p == CLOSED_LOOP else repeats for p, c in SWEEP) + fixed * repeats
+    return points * (warmup + GRACE_SECONDS) + windows * (window + GRACE_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -523,6 +547,8 @@ class Sweep:
         suffix = FIXED_SUFFIX if source == FIXED else ""
         window = f"{workload.name}-{policy}-{concurrency}{suffix}"
         phase, runs, repeats = "warmup", [], self.settings["repeats"]
+        if policy == CLOSED_LOOP:
+            repeats = self.settings.get("repeats_at", {}).get(str(concurrency), repeats)
         try:
             threads = load_threads(self.ctx.cpus["peer"], concurrency)
             rate = sizing = None

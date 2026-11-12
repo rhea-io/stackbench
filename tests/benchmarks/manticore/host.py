@@ -67,7 +67,8 @@ def client_seconds():
 def measure_seconds(case):
     """The queries' answers, then their load sweep with the case's repetitions and fixed open-loop rates."""
     return len(LOAD_WORKLOADS) * (REQUEST_SECONDS + 5) + load.seconds(
-        len(LOAD_WORKLOADS), repeats=case.measure_repeats, fixed=len(case.open_loop_rps))
+        len(LOAD_WORKLOADS), repeats=case.measure_repeats, fixed=len(case.open_loop_rps),
+        at=dict(case.measure_repeats_at))
 
 
 class BuildError(ValueError):
@@ -169,7 +170,8 @@ class ManticorePlugin(HostPlugin):
                                  mysql=MYSQL_SECONDS, stats=STATS_WAIT_SECONDS, stop=STOP_SECONDS, kill=KILL_SECONDS),
                     build=self.identities.get(case.name))
         if case.measure:
-            config["measure"] = load.settings(case.measure_repeats, dict(case.open_loop_rps))
+            config["measure"] = load.settings(case.measure_repeats, dict(case.open_loop_rps),
+                                              dict(case.measure_repeats_at))
         return config
 
 
