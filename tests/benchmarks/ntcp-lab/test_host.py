@@ -55,9 +55,9 @@ class PlanTest(unittest.TestCase):
         # two bounded commands
         self.assertGreaterEqual(serve.client,
                                 HOST["RUNS"] * (seconds["run"] + seconds["kill"] + 2 * seconds["snapshot"]))
-        self.assertGreater(seconds["snapshot"], 2 * seconds["command"])
+        self.assertGreater(seconds["snapshot"], 3 * seconds["command"])
         self.assertGreater(seconds["run"], config["duration"] + 30)
-        self.assertEqual((HOST["RUNS"], serve.client), (19, 3260))
+        self.assertEqual((HOST["RUNS"], serve.client), (19, 3830))
         self.assertEqual(seconds["matrix"], serve.client)
         self.assertEqual((config["duration"], config["connections"]), (10, 16))
         for case in CASES.values():
@@ -87,6 +87,7 @@ class GuestRootTest(unittest.TestCase):
         self.assertEqual(set(HOST["GUEST_MODULES"]), local)
         self.assertTrue(all(p.startswith("ntcp_lab_") for p in local - {"guest"}))
         self.assertIn("bin/ntcp-lab-python", nix)
+        self.assertIn("${pkgs.tcpdump}/bin/tcpdump $out/bin/ntcp-lab-tcpdump", nix)
 
 
 class BuildTest(unittest.TestCase):
@@ -95,7 +96,8 @@ class BuildTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         self.commands = Commands(self.tmp / "logs", time.monotonic() + 300)
 
-    def built(self, usage=USAGE, executable=True, passthru=("backendLibs", "custom_dpdk"), python=True):
+    def built(self, usage=USAGE, executable=True, passthru=("backendLibs", "custom_dpdk"), python=True,
+              tcpdump=True):
         build = self.tmp / f"build-{len(list(self.tmp.glob('build-*')))}"
         variant, root = build / "variant", build / "root"
         (variant / "bin").mkdir(parents=True)
@@ -103,9 +105,10 @@ class BuildTest(unittest.TestCase):
         program.write_text(f"#!/bin/sh\necho 'dpdk_echo: {usage}' >&2\nexit 1\n")
         program.chmod(0o755 if executable else 0o644)
         (root / "bin").mkdir(parents=True)
-        if python:
-            (root / "bin/ntcp-lab-python").write_text("#!/bin/sh\n")
-            (root / "bin/ntcp-lab-python").chmod(0o755)
+        for program, wanted in (("ntcp-lab-python", python), ("ntcp-lab-tcpdump", tcpdump)):
+            if wanted:
+                (root / "bin" / program).write_text("#!/bin/sh\n")
+                (root / "bin" / program).chmod(0o755)
         paths = {}
         for name in passthru:
             paths[name] = str(build / name)
@@ -132,7 +135,8 @@ class BuildTest(unittest.TestCase):
                 (self.built(usage=USAGE.replace("auto|rules|rss|none", "auto|rss")), "auto|rules|rss|none"),
                 (self.built(usage=USAGE.replace("--members N ", "--members-of N ")), "--members"),
                 (self.built(passthru=("backendLibs",)), "the variant has no custom_dpdk"),
-                (self.built(python=False), "lacks bin/ntcp-lab-python")):
+                (self.built(python=False), "lacks bin/ntcp-lab-python"),
+                (self.built(tcpdump=False), "lacks bin/ntcp-lab-tcpdump")):
             with self.subTest(message=message), self.assertRaisesRegex(HOST["BuildError"], message):
                 self.check(built)
 

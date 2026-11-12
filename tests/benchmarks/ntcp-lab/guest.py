@@ -12,18 +12,26 @@ output saved under runs/. client() waits for the driver and, whenever it asks,
 snapshots the peer's counters before and after a run: `nstat -a -s -z` and
 `ethtool -S` on the client VF, in the client namespace on the peer CPUs, each
 saved under runs/ (owned, bounded commands of the case, so the driver runs
-nothing but dpdk_echo). It then reads the runs; verdict() judges them
-(ntcp_lab_verdicts.py) and writes ntcp-lab.json. Helper modules are installed
-next to this file.
+nothing but dpdk_echo). Around each TSO run it captures what the client VF
+receives from the server (ntcp_lab_capture.py): tcpdump starts after the run's
+first snapshot, in the client namespace on the observer CPU, and stops before
+its second one, or at its bound; the pcap is saved under runs/. For these
+captures prepare() turns the client VF's receive offloads that merge segments
+off (`ethtool -K`, in the client namespace), recording them before and after,
+and stop() (or cleanup()) restores them. It then reads the runs and their
+captures; verdict() judges them (ntcp_lab_verdicts.py) and writes
+ntcp-lab.json. Helper modules are installed next to this file.
 """
 import json
+import os
 from pathlib import Path
-from signal import SIGTERM
+from signal import SIGKILL, SIGTERM
 import time
 
 from plugin import GuestPlugin, Server
 import stacks
 
+import ntcp_lab_capture as capture
 import ntcp_lab_driver as driver
 import ntcp_lab_echo as echo
 import ntcp_lab_runs as runs
@@ -31,6 +39,7 @@ import ntcp_lab_verdicts as verdicts
 
 HERE = Path(__file__).resolve().parent
 PYTHON = "bin/ntcp-lab-python"
+TCPDUMP = "bin/ntcp-lab-tcpdump"
 EXECUTABLE = "bin/dpdk_echo"
 DRIVER = HERE / "ntcp_lab_driver.py"
 ECHO = HERE / "ntcp_lab_echo.py"
@@ -54,10 +63,51 @@ class NtcpLab(GuestPlugin):
         return dict(nstat=ctx.client_argv(["nstat", "-a", "-s", "-z"]),
                     ethtool=ctx.client_argv(["ethtool", "-S", ctx.client_interface]))
 
+    def ethtool_k(self, ctx, name):
+        """The client VF's capture.OFFLOADS now (`ethtool -k`, saved as <name>.txt)."""
+        output = ctx.out / f"{name}.txt"
+        ctx.run(ctx.client_argv(["ethtool", "-k", ctx.client_interface]), name, ctx.config["seconds"]["command"],
+                check=True, stdout=output)
+        found = capture.offloads(output.read_text())
+        if capture.OFFLOADS[0] not in found:
+            raise RuntimeError(f"ethtool -k {ctx.client_interface} lists no {capture.OFFLOADS[0]}: "
+                               f"{output.read_text()[-1000:]}")
+        return found
+
+    def offloads_off(self, ctx):
+        """The client VF's offloads that merge segments off, for the captures."""
+        before = self.ethtool_k(ctx, "peer-offloads-before")
+        fixed = [name for name, state in before.items() if state["on"] and state["fixed"]]
+        if fixed:
+            raise RuntimeError(f"the client VF's {fixed} are on and fixed: a capture would see merged segments")
+        record = ctx.ntcp_lab["peer_offloads"] = dict(before=before, off=[n for n, s in before.items() if s["on"]],
+                                                      after=None, restored=None)
+        if record["off"]:
+            argv = ["ethtool", "-K", ctx.client_interface, *(w for name in record["off"] for w in (name, "off"))]
+            ctx.run(ctx.client_argv(argv), "peer-offloads-off", ctx.config["seconds"]["command"], check=True)
+        record["after"] = self.ethtool_k(ctx, "peer-offloads-after")
+        still = [name for name, state in record["after"].items() if state["on"]]
+        if still:
+            raise RuntimeError(f"the client VF's {still} are still on after ethtool -K ... off")
+
+    def offloads_restore(self, ctx):
+        """The client VF's offloads as before offloads_off(), once (cleanup() retries one that failed)."""
+        record = getattr(ctx, "ntcp_lab", {}).get("peer_offloads")
+        if not record or record["restored"] is not None:
+            return
+        if record["off"]:
+            argv = ["ethtool", "-K", ctx.client_interface, *(w for name in record["off"] for w in (name, "on"))]
+            ctx.run(ctx.client_argv(argv), "peer-offloads-restore", ctx.config["seconds"]["command"], check=True)
+        now = self.ethtool_k(ctx, "peer-offloads-restored")
+        if now != record["before"]:
+            raise RuntimeError(f"the client VF's offloads are {now} after the restore, not {record['before']}")
+        record["restored"] = now
+
     def prepare(self, ctx):
         seconds = ctx.config["seconds"]
         ctx.ntcp_lab = record = dict(port=ctx.ports[0])
         ctx.ntcp_lab_peer = None
+        ctx.ntcp_lab_captures = {}
         argv = ctx.client_argv(self.python(ctx, ECHO, "--address", ctx.client_address, "--port", ctx.ports[0]))
         record["peer"] = dict(argv=argv)
         proc, log = ctx.start(argv, "echo-peer")
@@ -75,6 +125,7 @@ class NtcpLab(GuestPlugin):
                     "dev", ctx.client_interface, "nud", "permanent"]
         ctx.run(neighbor, "peer-neighbor", seconds["command"], check=True)
         record.update(server_mac=server_mac, client_mac=client_mac, neighbor=neighbor)
+        self.offloads_off(ctx)
         # every TSO run's verdict needs the peer's nstat
         ctx.run(self.probes(ctx)["nstat"], "peer-nstat", seconds["command"], check=True,
                 stdout=ctx.work / "peer-nstat.txt")
@@ -91,7 +142,8 @@ class NtcpLab(GuestPlugin):
                        peer={when: dict(wanted=str(ctx.work / f"{stem.name}.{when}.wanted"),
                                         done=f"{stem}.peer-{when}.json", nstat=f"{stem}.{when}.nstat",
                                         ethtool=f"{stem}.{when}.ethtool")
-                             for when in verdicts.SNAPSHOTS})
+                             for when in verdicts.SNAPSHOTS},
+                       capture=dict(pcap=f"{stem}.pcap") if run["request_size"] != runs.REQUEST_SIZE else None)
         seconds = ctx.config["seconds"]
         plan = dict(ready=str(ctx.work / "ready"), status=str(ctx.work / "status.json"),
                     seconds=seconds["run"], kill_seconds=seconds["kill"], peer_seconds=seconds["snapshot"],
@@ -104,19 +156,75 @@ class NtcpLab(GuestPlugin):
     def ready(self, ctx):
         return Path(ctx.ntcp_lab["plan"]["ready"]).exists()
 
+    def start_capture(self, ctx, run):
+        """tcpdump on the client VF for a TSO run (ntcp_lab_capture), once it captures; its record."""
+        seconds = ctx.config["seconds"]
+        program = str(Path(ctx.paths["roots"]["guest"]) / TCPDUMP)
+        argv = ctx.client_argv(capture.tcpdump(program, ctx.client_interface, ctx.server_address,
+                                               ctx.client_address, ctx.ports[0], run["capture"]["pcap"]),
+                               cpus=ctx.cpus["observer"])
+        record = dict(argv=argv, pcap=run["capture"]["pcap"], errors=[], exit_status=None, bounded=False)
+        ctx.ntcp_lab_captures[run["name"]] = record
+        try:
+            proc, log = ctx.start(argv, f"capture-{Path(run['stdout']).stem}")
+        except Exception as error:
+            record["errors"].append(f"tcpdump did not start: {error}")
+            return record
+        record.update(log=str(log), proc=proc, end=time.monotonic() + seconds["run"] + seconds["kill"])
+        end = time.monotonic() + seconds["command"]
+        while capture.LISTENING not in verdicts.read(log):
+            if proc.poll() is not None or time.monotonic() > end:
+                record["errors"].append(f"tcpdump did not capture in {seconds['command']} s"
+                                        f" (exit status {proc.poll()}): {verdicts.read(log)[-1000:]}")
+                self.stop_capture(ctx, run["name"])
+                break
+            time.sleep(POLL)
+        return record
+
+    def stop_capture(self, ctx, name, bounded=False):
+        """End a run's tcpdump (SIGTERM, then SIGKILL) and record its exit and totals."""
+        record = ctx.ntcp_lab_captures.get(name)
+        proc = record and record.pop("proc", None)
+        if proc is None:
+            return
+        record["bounded"] = bounded and proc.poll() is None
+        record.pop("end")
+        ctx.signal(proc, SIGTERM)
+        try:
+            record["exit_status"] = ctx.wait(proc, ctx.config["seconds"]["command"])
+        except Exception as error:
+            record["errors"].append(f"tcpdump did not end on SIGTERM: {error}")
+            ctx.signal(proc, SIGKILL)
+            record["exit_status"] = ctx.wait(proc, ctx.config["seconds"]["command"])
+        record["stats"] = capture.stats(verdicts.read(record["log"]))
+        if Path(record["pcap"]).exists():
+            os.chmod(record["pcap"], 0o644)
+
+    def stop_captures(self, ctx):
+        for name in list(getattr(ctx, "ntcp_lab_captures", {})):
+            self.stop_capture(ctx, name)
+
     def snapshot(self, ctx, run, when):
         """The peer's snapshot the driver asked for: each probe's output in its file, then `done`
-        ({probe: exit status, or the error that ended it})."""
+        ({probe: exit status, or the error that ended it}). A TSO run's capture stops before its
+        second snapshot and starts after its first."""
         paths, taken = run["peer"][when], {}
+        if run["capture"] and when == verdicts.SNAPSHOTS[1]:
+            self.stop_capture(ctx, run["name"])
         for probe, argv in self.probes(ctx).items():
             name = f"peer-{Path(run['stdout']).stem}-{when}-{probe}"
             try:
                 taken[probe], _ = ctx.run(argv, name, ctx.config["seconds"]["command"], stdout=paths[probe])
             except Exception as error:
                 taken[probe] = str(error)
+        if run["capture"] and when == verdicts.SNAPSHOTS[0]:
+            self.start_capture(ctx, run)
         driver.save(paths["done"], taken)
 
     def snapshots(self, ctx):
+        for name, record in ctx.ntcp_lab_captures.items():
+            if "proc" in record and time.monotonic() > record["end"]:
+                self.stop_capture(ctx, name, bounded=True)
         for run in ctx.ntcp_lab["plan"]["runs"]:
             for when, paths in run["peer"].items():
                 if Path(paths["wanted"]).exists() and not Path(paths["done"]).exists():
@@ -136,6 +244,7 @@ class NtcpLab(GuestPlugin):
             problems.append(f"the driver did not finish the matrix in {seconds} s: {error}")
         if code not in (0, None):
             problems.append(f"the driver exited with status {code}: {ctx.server_output()[-1000:]}")
+        self.stop_captures(ctx)
         try:
             status = {r["name"]: r for r in json.loads(Path(ctx.ntcp_lab["plan"]["status"]).read_text())}
         except (OSError, ValueError):
@@ -152,6 +261,8 @@ class NtcpLab(GuestPlugin):
                              timed_out=status[run["name"]]["timed_out"], seconds=status[run["name"]]["seconds"],
                              metrics=verdicts.metrics(stdout), lines=verdicts.lines(stderr),
                              peer=dict(verdicts.peer(run["peer"]), asked=status[run["name"]]["peer"]),
+                             capture=verdicts.capture(ctx.ntcp_lab_captures.get(run["name"]))
+                             if run["capture"] else None,
                              stdout=run["stdout"], stderr=run["stderr"]))
         return dict(driver_exit_status=code, problems=problems, runs=done)
 
@@ -165,8 +276,14 @@ class NtcpLab(GuestPlugin):
 
     def stop(self, ctx):
         code = ctx.stop_server(SIGTERM)
+        self.stop_captures(ctx)
         self.stop_peer(ctx)
-        return [] if code == 0 else [f"the driver exited with status {code} on SIGTERM"]
+        problems = [] if code == 0 else [f"the driver exited with status {code} on SIGTERM"]
+        try:
+            self.offloads_restore(ctx)
+        except Exception as error:
+            problems.append(f"the client VF's offloads were not restored: {error}")
+        return problems
 
     def verdict(self, ctx, result):
         problems = list(result["problems"])
@@ -174,6 +291,8 @@ class NtcpLab(GuestPlugin):
             run["problems"] = verdicts.problems(run)
             problems += run["problems"]
         reported = verdicts.report(result["runs"])
+        for run in result["runs"]:
+            run.pop("capture")  # in its segmentation
         verdicts.save(ctx.out / SUMMARY, dict(ctx.ntcp_lab, passed=not problems, problems=problems,
                                               driver_exit_status=result["driver_exit_status"], runs=result["runs"],
                                               **reported))
@@ -185,7 +304,9 @@ class NtcpLab(GuestPlugin):
         return problems
 
     def cleanup(self, ctx):
+        self.stop_captures(ctx)
         self.stop_peer(ctx)
+        self.offloads_restore(ctx)
 
 
 PLUGIN = NtcpLab()

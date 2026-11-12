@@ -3,7 +3,8 @@ variant, on the ntcp stack) on the server VF against a kernel TCP echo peer in
 the client namespace: a functional check of ntcp's shared-address mode (what the
 VF's mlx5 PMD accepts and reports, whether shared flows work in every
 steering mode, and whether 64 KiB requests leave as TSO aggregates the peer
-takes intact), not a measurement.
+takes intact, with PSH and FIN on each aggregate's last segment only, as the
+peer's capture shows), not a measurement.
 
     tests/run.py --benchmark ntcp-lab --all --pf PF --out DIR
 
@@ -22,7 +23,10 @@ PORT = 7070
 EXECUTABLE = "bin/dpdk_echo"
 # In the guest root (default.nix): the interpreter of the driver and the echo peer.
 PYTHON = "bin/ntcp-lab-python"
-GUEST_MODULES = ("guest", "ntcp_lab_driver", "ntcp_lab_echo", "ntcp_lab_runs", "ntcp_lab_verdicts")
+# In the guest root: the peer's capture of the TSO runs.
+TCPDUMP = "bin/ntcp-lab-tcpdump"
+GUEST_MODULES = ("guest", "ntcp_lab_capture", "ntcp_lab_driver", "ntcp_lab_echo", "ntcp_lab_runs",
+                 "ntcp_lab_verdicts")
 # What dpdk_echo --help must list: every option the matrix uses.
 OPTIONS = ("--dev", "--eal", "--ip", "--prefix", "--neighbor", "--server", "--connections", "--duration",
            "--request-size", "--isolate", "--cpu", "--members", "--steering", "auto|rules|rss|none")
@@ -33,7 +37,9 @@ RUNS = 19                   # ntcp_lab_runs.specs(): 13 of 16-octet requests, 6 
 RUN_SECONDS = 90            # one run: EAL's start-up, the duration, drain and linger
 KILL_SECONDS = 10           # a run killed after RUN_SECONDS
 COMMAND_SECONDS = 15        # one ip, nstat or ethtool command; the echo peer's exit
-SNAPSHOT_SECONDS = 2 * COMMAND_SECONDS + 5  # the peer's snapshot (nstat, ethtool -S), before and after each run
+# The peer's snapshot (nstat, ethtool -S), before and after each run, and around a TSO run the start
+# or the stop of its capture.
+SNAPSHOT_SECONDS = 3 * COMMAND_SECONDS + 5
 PEER_SECONDS = 15           # the echo peer listening
 HELP_SECONDS = 30
 READY_SECONDS = 30          # the driver's marker
@@ -72,7 +78,7 @@ class NtcpLabPlugin(HostPlugin):
 
     def check_build(self, case, built, commands):
         """bin/dpdk_echo is an executable whose --help lists OPTIONS, the case carries the
-        variant's backendLibs and custom_dpdk, and the guest root its interpreter."""
+        variant's backendLibs and custom_dpdk, and the guest root its interpreter and tcpdump."""
         if built["variant"] in self.verified:
             return
         executable = Path(built["variant"]) / EXECUTABLE
@@ -86,7 +92,8 @@ class NtcpLabPlugin(HostPlugin):
         for key in stacks.guest_roots(case.stack):
             require(passthru.get(key) and Path(passthru[key]).is_dir(), f"{case.name}: the variant has no {key}")
         root = Path(built["roots"]["guest"])
-        require(os.access(root / PYTHON, os.X_OK), f"{case.name}: the guest root lacks {PYTHON}")
+        for program in (PYTHON, TCPDUMP):
+            require(os.access(root / program, os.X_OK), f"{case.name}: the guest root lacks {program}")
         self.verified[built["variant"]] = dict(executable=str(executable),
                                                **{key: passthru[key] for key in stacks.guest_roots(case.stack)})
 

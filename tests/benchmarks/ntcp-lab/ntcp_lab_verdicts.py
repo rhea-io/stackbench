@@ -18,10 +18,17 @@ in the client namespace before and after it: `nstat -a -s -z`, absolute
 values). Not every segment is aggregated (a request's short tail leaves alone
 where the device takes no PSH in an aggregate, as mlx5), so nothing asks it.
 
+A TSO run's capture at the peer (ntcp_lab_capture.py) is read into its
+segmentation's `capture`: tcpdump's record and the analysis of its runs, with
+their problems (PSH or FIN before the last segment of a run, a step other than
+MSS, a capture not taken, cut short by drops or empty). They fail the run only
+with CAPTURE_FAILS; until then they are recorded.
+
 Reported, not judged: the STEERING, FLOW and RSS lines, what auto chose, the
 isolated runs' handed_off/requests, and per run its segmentation (the PORT
 line's tso=, tso_queues, segmented, segmentation_refused, segmented/requests,
-the workers' backend_backpressure) and the peer's deltas of TcpRetransSegs,
+the workers' backend_backpressure, requests, and transmitted and received
+frames per request) and the peer's deltas of TcpRetransSegs,
 TcpExtTCPOFOQueue, TcpExtTCPDSACK* and its VF's `ethtool -S` *csum_none and
 *wqe_err counters, whichever its driver has.
 """
@@ -29,6 +36,7 @@ import json
 from pathlib import Path
 import re
 
+import ntcp_lab_capture
 from ntcp_lab_runs import REQUEST_SIZE, STEERING_CODES, STEERING_NAMES
 
 # stderr lines of dpdk_echo kept per run, by their first word.
@@ -45,6 +53,8 @@ ETHTOOL_RECORDED = re.compile(r"(csum_none|wqe_err)$")
 NSTAT_LINE = re.compile(r"(\w+)\s+(\d+)(\s|$)")
 ETHTOOL_LINE = re.compile(r"\s*([^:\s]+):\s+(\d+)\s*$")
 PORT_TSO = re.compile(r"\stso=(\S+)")
+# Whether a TSO run's capture problems fail it (else they are only recorded).
+CAPTURE_FAILS = False
 
 
 def read(path):
@@ -118,6 +128,21 @@ def peer(paths):
     return dict(probes=taken, **deltas)
 
 
+def capture(record):
+    """A TSO run's capture: guest.py's record of its tcpdump with the pcap's `analysis`
+    (ntcp_lab_capture.analyse(); None when it could not be read, the reason in `errors`) and its
+    `problems`; None when none was started."""
+    if record is None:
+        return None
+    found = dict(record, errors=list(record.get("errors", [])), analysis=None, partial=None)
+    try:
+        packets, found["partial"] = ntcp_lab_capture.read_pcap(Path(record["pcap"]).read_bytes())
+        found["analysis"] = ntcp_lab_capture.analyse(packets)
+    except (OSError, ntcp_lab_capture.CaptureError) as error:
+        found["errors"].append(f"{record['pcap']}: {error}")
+    return found
+
+
 def workers(run):
     """dpdk_echo's workers: one per member, or per --ip."""
     return run["members"] or len(run["ips"])
@@ -150,6 +175,8 @@ def problems(run):
     if tso:
         received = metric("received")
         out += segmentation_problems(run, metric, requests)
+        if CAPTURE_FAILS:
+            out += ntcp_lab_capture.problems(name, run.get("capture"))
     members = run["members"]
     if members is None:
         return out
@@ -209,16 +236,26 @@ def port_tso(run):
     return found[0] if found else None
 
 
+def per_request(found, key):
+    count, requests = found.get(key), found.get("requests")
+    return round(count / requests, 6) if type(count) is int and type(requests) is int and requests else None
+
+
 def segmentation(run):
+    """A run's segmentation: its counters (aggregates, and the frames each way, per request) and,
+    for a TSO run, its capture with the capture's problems."""
     found = run["metrics"]
-    segmented, requests = found.get("segmented"), found.get("requests")
     pressure = [found.get(f"t{k}_backend_backpressure") for k in range(workers(run))]
+    taken = run.get("capture")
+    if run["request_size"] != REQUEST_SIZE:
+        taken = dict(taken or {}, problems=ntcp_lab_capture.problems(run["name"], taken), fails=CAPTURE_FAILS)
     return dict(request_size=run["request_size"], port_tso=port_tso(run), tso_queues=found.get("tso_queues"),
-                segmented=segmented, segmentation_refused=found.get("segmentation_refused"),
-                segmented_per_request=round(segmented / requests, 6)
-                if type(segmented) is int and type(requests) is int and requests else None,
+                segmented=found.get("segmented"), segmentation_refused=found.get("segmentation_refused"),
+                segmented_per_request=per_request(found, "segmented"),
                 backend_backpressure=sum(pressure) if all(type(p) is int for p in pressure) else None,
-                peer_nstat=run["peer"]["nstat"], peer_ethtool=run["peer"]["ethtool"])
+                requests=found.get("requests"), transmitted_per_request=per_request(found, "transmitted"),
+                received_per_request=per_request(found, "received"),
+                peer_nstat=run["peer"]["nstat"], peer_ethtool=run["peer"]["ethtool"], capture=taken)
 
 
 def report(runs):

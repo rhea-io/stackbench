@@ -19,6 +19,7 @@ import textwrap
 import threading
 import time
 import unittest
+from unittest import mock
 
 from selftest.support import CLIENT_MAC, SERVER_MAC, FakeGuest, case_spec, guest_root
 
@@ -28,10 +29,12 @@ import stacks
 
 HERE = Path(__file__).resolve().parent
 GUEST = case.load_plugin(HERE / "guest.py")
-import ntcp_lab_driver as driver  # noqa: E402  (next to guest.py)
+import ntcp_lab_capture as capture  # noqa: E402  (next to guest.py)
+import ntcp_lab_driver as driver  # noqa: E402
 import ntcp_lab_echo as echo  # noqa: E402
 import ntcp_lab_runs as runs  # noqa: E402
 import ntcp_lab_verdicts as verdicts  # noqa: E402
+import test_capture  # noqa: E402  (its pcap builder)
 
 HOST = plugins.load("ntcp-lab")
 CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2])}
@@ -133,6 +136,8 @@ FAKE_IP = textwrap.dedent(f'''\
 
 # A fake `nstat -a -s -z` and `ethtool -S D`: log their argv to FAKE_PEER_LOG and print absolute
 # counters as they do, which grow with every call of the same tool (TcpInCsumErrors by FAKE_CSUM).
+# `ethtool -k D` prints the features of FAKE_OFFLOADS ({feature: state as -k prints it}) and
+# `ethtool -K D feature on|off ...` changes them there, refusing (exit 1) to change a fixed one.
 FAKE_PEER = textwrap.dedent('''\
     import json, os, sys
     argv = sys.argv[1:]
@@ -147,6 +152,20 @@ FAKE_PEER = textwrap.dedent('''\
                             ("TcpRetransSegs", 3 * calls), ("IpExtInCsumErrors", 0), ("TcpExtTCPOFOQueue", calls),
                             ("TcpExtTCPDSACKRecv", 0), ("TcpExtTCPDSACKOldSent", 2 * calls)):
             print(f"{name:<32}{value:<19}0.0")
+    elif argv[:1] == ["-k"]:
+        assert argv == ["-k", "enp0s4"], argv
+        print("Features for enp0s4:")
+        for name, state in json.load(open(os.environ["FAKE_OFFLOADS"])).items():
+            print(f"{name}: {state}")
+    elif argv[:1] == ["-K"]:
+        assert argv[1] == "enp0s4", argv
+        state = json.load(open(os.environ["FAKE_OFFLOADS"]))
+        for name, value in zip(argv[2::2], argv[3::2]):
+            if state[name].endswith("[fixed]") and not state[name].startswith(value):
+                print("Could not change any device features", file=sys.stderr)
+                sys.exit(1)
+            state[name] = value + (" [fixed]" if state[name].endswith("[fixed]") else "")
+        json.dump(state, open(os.environ["FAKE_OFFLOADS"], "w"))
     else:
         assert argv == ["-S", "enp0s4"], argv
         print("NIC statistics:")
@@ -154,6 +173,29 @@ FAKE_PEER = textwrap.dedent('''\
                             ("rx0_csum_none", calls)):
             print(f"     {name}: {value}")
 ''')
+
+
+# A fake tcpdump (the guest root's bin/ntcp-lab-tcpdump): logs its argv to FAKE_TCPDUMP_LOG, says it
+# listens (unless FAKE_TCPDUMP is "silent"), copies FAKE_PCAP to its -w file and waits for SIGTERM,
+# then prints its totals as tcpdump does and exits 0.
+FAKE_TCPDUMP = textwrap.dedent('''\
+    import json, os, shutil, signal, sys, time
+    argv = sys.argv[1:]
+    with open(os.environ["FAKE_TCPDUMP_LOG"], "a") as log:
+        log.write(json.dumps(argv) + "\\n")
+    stopped = []
+    signal.signal(signal.SIGTERM, lambda *_: stopped.append(1))
+    if os.environ.get("FAKE_TCPDUMP") != "silent":
+        print(f"tcpdump: listening on {argv[argv.index('-i') + 1]}, link-type EN10MB (Ethernet), "
+              f"snapshot length {argv[argv.index('-s') + 1]} bytes", file=sys.stderr, flush=True)
+    shutil.copyfile(os.environ["FAKE_PCAP"], argv[argv.index("-w") + 1])
+    while not stopped:
+        time.sleep(0.01)
+    print("46 packets captured\\n50 packets received by filter\\n0 packets dropped by kernel", file=sys.stderr)
+''')
+# The client VF's features as the case's network step leaves them (GRO already off).
+OFFLOADS = {"generic-receive-offload": "off", "large-receive-offload": "on", "rx-gro-hw": "off [fixed]",
+            "rx-checksumming": "on"}
 
 
 def free_port():
@@ -453,8 +495,11 @@ class VerdictTest(unittest.TestCase):
                                               metrics=found, lines=lines))
         self.assertEqual(reported, dict(request_size=65536, port_tso="true", tso_queues=1, segmented=6400,
                                         segmentation_refused=0, segmented_per_request=None, backend_backpressure=7,
+                                        requests=None, transmitted_per_request=None, received_per_request=None,
                                         peer_nstat=dict(TcpInCsumErrors=0, IpExtInCsumErrors=0),
-                                        peer_ethtool=dict(rx_csum_none=2)))
+                                        peer_ethtool=dict(rx_csum_none=2),
+                                        capture=dict(problems=["members1-auto-64k: capture: not taken"],
+                                                     fails=False)))
 
     def test_reading_nstat_and_ethtool(self):
         nstat = ("#kernel\nIpInReceives                    2251               0.0\n"
@@ -503,9 +548,37 @@ class VerdictTest(unittest.TestCase):
                                               t2_backend_backpressure=0, t3_backend_backpressure=5)])["segmentation"],
                          {"members4-rss-64k": dict(request_size=65536, port_tso=None, tso_queues=4, segmented=3200,
                                                    segmentation_refused=0, segmented_per_request=2.0,
-                                                   backend_backpressure=6,
+                                                   backend_backpressure=6, requests=1600,
+                                                   transmitted_per_request=None, received_per_request=48.0,
                                                    peer_nstat=dict(TcpInCsumErrors=0, IpExtInCsumErrors=0),
-                                                   peer_ethtool={})})
+                                                   peer_ethtool={},
+                                                   capture=dict(problems=["members4-rss-64k: capture: not taken"],
+                                                                fails=False))})
+        self.assertIsNone(reported["segmentation"]["members4-rss"]["capture"])
+
+    def test_capture_problems_fail_a_tso_run_only_with_capture_fails(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        path = tmp / "x.pcap"
+        path.write_bytes(test_capture.pcap(test_capture.aggregate(1, 65536, 0, psh_at=3)))
+        taken = verdicts.capture(dict(pcap=str(path), argv=["tcpdump"], errors=[], exit_status=0,
+                                      stats=dict(captured=46, received=46, dropped=0)))
+        self.assertEqual((taken["partial"], taken["errors"], taken["analysis"]["psh_not_last"]), (False, [], 1))
+        bad = dict(tso(), capture=taken)
+        expected = [f"members4-rss-64k: capture: 1 segments with PSH before the last of their run "
+                    f"(e.g. {taken['analysis']['examples']['psh_not_last'][:1]})"]
+        self.assertEqual(verdicts.problems(bad), [])
+        self.assertEqual(verdicts.segmentation(bad)["capture"], dict(taken, problems=expected, fails=False))
+        with mock.patch.object(verdicts, "CAPTURE_FAILS", True):
+            self.assertEqual(verdicts.problems(bad), expected)
+            self.assertEqual(verdicts.problems(tso()), ["members4-rss-64k: capture: not taken"])
+            self.assertEqual(verdicts.problems(run()), [])
+        # a pcap it cannot read
+        path.write_bytes(b"nonsense")
+        taken = verdicts.capture(dict(pcap=str(path), errors=["earlier"], exit_status=0))
+        self.assertEqual((taken["analysis"], taken["errors"]),
+                         (None, ["earlier", f"{path}: a pcap file of 8 octets has no header"]))
+        self.assertIsNone(verdicts.capture(None))
 
 
 class DriverTest(unittest.TestCase):
@@ -707,6 +780,7 @@ class WholeCaseTest(unittest.TestCase):
         self.root = self.tmp / "guest-root"
         (self.root / "bin").mkdir(parents=True)
         (self.root / "bin/ntcp-lab-python").write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
+        (self.root / "bin/ntcp-lab-tcpdump").write_text(f"#!{sys.executable}\n" + FAKE_TCPDUMP)
         self.variant = self.tmp / "variant"
         (self.variant / "bin").mkdir(parents=True)
         (self.variant / "bin/dpdk_echo").write_text(f"#!{sys.executable}\n" + FAKE_DPDK_ECHO)
@@ -715,29 +789,38 @@ class WholeCaseTest(unittest.TestCase):
         (tools / "ip").write_text(f"#!{sys.executable}\n" + FAKE_IP)
         for name in ("nstat", "ethtool"):
             (tools / name).write_text(f"#!{sys.executable}\n" + FAKE_PEER)
-        for path in (self.root / "bin/ntcp-lab-python", self.variant / "bin/dpdk_echo", tools / "ip",
-                     tools / "nstat", tools / "ethtool"):
+        for path in (self.root / "bin/ntcp-lab-python", self.root / "bin/ntcp-lab-tcpdump",
+                     self.variant / "bin/dpdk_echo", tools / "ip", tools / "nstat", tools / "ethtool"):
             path.chmod(0o755)
         self.tools = tools
+        # what the fake tcpdump captures: three 64 KiB requests of one flow, PSH on each one's last
+        self.pcap = self.tmp / "capture.pcap"
+        self.pcap.write_bytes(test_capture.pcap(
+            [p for k in range(3) for p in test_capture.aggregate(1 + k * 65536, 65536, k * 10 ** 6)]))
 
-    def run_case(self, name, fake_runs=None, csum=0):
+    def run_case(self, name, fake_runs=None, csum=0, offloads=None, tcpdump="ok", seconds=None, out=None):
         host_case = CASES[name]
-        out = self.tmp / name
+        out = self.tmp / (out or name)
         root = guest_root(out / "root")
         for size, count in stacks.HUGEPAGES[host_case.stack].items():
             (root / f"sys/kernel/mm/hugepages/hugepages-{size}kB/nr_hugepages").write_text(f"{count}\n")
         (out / "guest/logs").mkdir(parents=True)
         system = FakeGuest(root, out / "guest/logs", counters_step=10 ** 7)
         config = HOST.guest_config(host_case, {})
-        config["seconds"].update(run=20, kill=5, snapshot=20, matrix=240)
+        config["seconds"].update(run=20, kill=5, snapshot=20, matrix=240, **(seconds or {}))
+        self.port = free_port()
         spec = case_spec(host_case.stack, host_case.owners, kind=host_case.kind, variant=host_case.variant.name,
-                         ports=[free_port()], config=config,
+                         ports=[self.port], config=config,
                          budget=dict(asdict(HOST.budget(host_case)), ready=20, client=240, refuse=20),
                          paths=dict(variant=str(self.variant), roots=dict(guest=str(self.root))))
         spec["case"].update(name=name, native_owners=host_case.native_owners)
-        self.logs = dict(FAKE_LOG=out / "dpdk_echo.log", FAKE_IP_LOG=out / "ip.log", FAKE_PEER_LOG=out / "peer.log")
+        self.logs = dict(FAKE_LOG=out / "dpdk_echo.log", FAKE_IP_LOG=out / "ip.log", FAKE_PEER_LOG=out / "peer.log",
+                         FAKE_TCPDUMP_LOG=out / "tcpdump.log")
+        self.offloads = out / "offloads.json"
+        self.offloads.write_text(json.dumps(offloads or OFFLOADS))
         fake = dict({k: str(v) for k, v in self.logs.items()}, FAKE_RUNS=json.dumps(fake_runs or {}),
-                    FAKE_CSUM=str(csum),
+                    FAKE_CSUM=str(csum), FAKE_OFFLOADS=str(self.offloads), FAKE_PCAP=str(self.pcap),
+                    FAKE_TCPDUMP=tcpdump,
                     PATH=f"{self.tools}{os.pathsep}{os.environ.get('PATH', '')}")
         saved = {k: os.environ.get(k) for k in fake}
         os.environ.update(fake)
@@ -783,16 +866,55 @@ class WholeCaseTest(unittest.TestCase):
             for when in verdicts.SNAPSHOTS:
                 for probe in ("nstat", "ethtool"):
                     self.assertTrue((out / "runs" / f"{index:02d}-{entry['name']}.{when}.{probe}").is_file())
-        # prepare's nstat, then nstat and ethtool before and after every run, in order
-        self.assertEqual(self.logged("FAKE_PEER_LOG"), [["nstat", "-a", "-s", "-z"]]
-                         + [["nstat", "-a", "-s", "-z"], ["ethtool", "-S", "enp0s4"]] * 2 * len(NAMES))
+        # prepare's offloads (-k, LRO off, -k) and nstat, then nstat and ethtool before and after every
+        # run, in order, and the offloads' restore at stop
+        offloads = [["ethtool", "-k", "enp0s4"], ["ethtool", "-K", "enp0s4", "large-receive-offload", "off"],
+                    ["ethtool", "-k", "enp0s4"]]
+        self.assertEqual(self.logged("FAKE_PEER_LOG"), offloads + [["nstat", "-a", "-s", "-z"]]
+                         + [["nstat", "-a", "-s", "-z"], ["ethtool", "-S", "enp0s4"]] * 2 * len(NAMES)
+                         + [["ethtool", "-K", "enp0s4", "large-receive-offload", "on"], ["ethtool", "-k", "enp0s4"]])
+        before = {"generic-receive-offload": dict(on=False, fixed=False),
+                  "large-receive-offload": dict(on=True, fixed=False), "rx-gro-hw": dict(on=False, fixed=True)}
+        self.assertEqual(summary["peer_offloads"],
+                         dict(before=before, off=["large-receive-offload"],
+                              after=dict(before, **{"large-receive-offload": dict(on=False, fixed=False)}),
+                              restored=before))
+        self.assertEqual(json.loads(self.offloads.read_text()), OFFLOADS)
+        for when in ("before", "after", "restored"):
+            self.assertTrue((out / f"peer-offloads-{when}.txt").is_file())
         segmentation = summary["segmentation"]
         self.assertEqual(list(segmentation), NAMES)
-        self.assertEqual(segmentation["members4-rss-64k"],
-                         dict(request_size=65536, port_tso="true", tso_queues=4, segmented=3200,
-                              segmentation_refused=0, segmented_per_request=2.0, backend_backpressure=6,
-                              peer_nstat=summary["runs"][16]["peer"]["nstat"],
-                              peer_ethtool=dict(rx0_csum_none=1, rx_csum_none=1, rx_wqe_err=0)))
+        rss = dict(segmentation["members4-rss-64k"])
+        taken = rss.pop("capture")
+        self.assertEqual(rss, dict(request_size=65536, port_tso="true", tso_queues=4, segmented=3200,
+                                   segmentation_refused=0, segmented_per_request=2.0, backend_backpressure=6,
+                                   requests=1600, transmitted_per_request=50.0, received_per_request=48.0,
+                                   peer_nstat=summary["runs"][16]["peer"]["nstat"],
+                                   peer_ethtool=dict(rx0_csum_none=1, rx_csum_none=1, rx_wqe_err=0)))
+        # each TSO run's capture, from tcpdump on the client VF between its snapshots
+        captured = self.logged("FAKE_TCPDUMP_LOG")
+        self.assertEqual(len(captured), len(TSO_NAMES))
+        for index, name in enumerate(NAMES):
+            taken = segmentation[name]["capture"]
+            self.assertNotIn("capture", summary["runs"][index])
+            if name not in TSO_NAMES:
+                self.assertIsNone(taken)
+                continue
+            pcap = out / "runs" / f"{index:02d}-{name}.pcap"
+            self.assertEqual(pcap.read_bytes(), self.pcap.read_bytes())
+            self.assertEqual(pcap.stat().st_mode & 0o777, 0o644)
+            argv = captured[TSO_NAMES.index(name)]
+            self.assertEqual(argv, capture.tcpdump(str(self.root / "bin/ntcp-lab-tcpdump"), "enp0s4", "127.0.0.1",
+                                                   case_spec()["network"]["client"], self.port, str(pcap))[1:])
+            self.assertEqual(taken["argv"][-len(argv) - 1:], [str(self.root / "bin/ntcp-lab-tcpdump"), *argv])
+            self.assertEqual({k: taken[k] for k in ("pcap", "errors", "exit_status", "bounded", "partial", "stats",
+                                                    "problems", "fails")},
+                             dict(pcap=str(pcap), errors=[], exit_status=0, bounded=False, partial=False,
+                                  stats=dict(captured=46, received=50, dropped=0), problems=[], fails=False))
+            self.assertEqual({k: taken["analysis"][k] for k in ("segments", "runs", "psh_not_last", "fin_not_last",
+                                                                "non_mss_steps", "messages", "lone_tails")},
+                             dict(segments=138, runs=3, psh_not_last=0, fin_not_last=0, non_mss_steps=0, messages=3,
+                                  lone_tails=0))
         self.assertEqual({k: segmentation["members2-rss"][k] for k in ("segmented", "segmented_per_request")},
                          dict(segmented=0, segmented_per_request=0.0))
         self.assertEqual(record["fields"]["tso_runs"],
@@ -864,6 +986,128 @@ class WholeCaseTest(unittest.TestCase):
         summary = json.loads((out / "ntcp-lab.json").read_text())
         self.assertEqual({r["name"]: r["peer"]["nstat"]["TcpInCsumErrors"] for r in summary["runs"]},
                          {name: 1 for name in NAMES})
+
+
+    def test_capture_problems_are_recorded_and_fail_only_with_capture_fails(self):
+        self.pcap.write_bytes(test_capture.pcap(test_capture.aggregate(1, 65536, 0, psh_at=7)))
+        record, out = self.run_case("ntcp")
+        self.assertTrue(record["passed"], record["problems"])
+        summary = json.loads((out / "ntcp-lab.json").read_text())
+        for name in TSO_NAMES:
+            taken = summary["segmentation"][name]["capture"]
+            self.assertEqual((taken["analysis"]["psh_not_last"], taken["fails"]), (1, False))
+            self.assertEqual([p.split(" (e.g.")[0] for p in taken["problems"]],
+                             [f"{name}: capture: 1 segments with PSH before the last of their run"])
+        with mock.patch.object(verdicts, "CAPTURE_FAILS", True):
+            record, out = self.run_case("ntcp", out="failing")
+        self.assertFalse(record["passed"])
+        self.assertEqual([p.split(" (e.g.")[0] for p in record["problems"]],
+                         [f"{name}: capture: 1 segments with PSH before the last of their run" for name in TSO_NAMES])
+
+    def test_a_tcpdump_that_never_captures_is_recorded(self):
+        record, out = self.run_case("ntcp", tcpdump="silent", seconds=dict(command=1))
+        self.assertTrue(record["passed"], record["problems"])
+        summary = json.loads((out / "ntcp-lab.json").read_text())
+        for name in TSO_NAMES:
+            taken = summary["segmentation"][name]["capture"]
+            self.assertTrue(taken["errors"][0].startswith("tcpdump did not capture in 1 s (exit status None)"),
+                            taken["errors"])
+            self.assertEqual(taken["exit_status"], 0)
+            self.assertEqual(taken["problems"][0], f"{name}: capture: {taken['errors'][0]}")
+
+    def test_fixed_merging_offloads_fail_the_case(self):
+        record, _ = self.run_case("ntcp", offloads=dict(OFFLOADS, **{"rx-gro-hw": "on [fixed]"}))
+        self.assertFalse(record["passed"])
+        self.assertIn("the client VF's ['rx-gro-hw'] are on and fixed", record["error"])
+        self.assertEqual(self.logged("FAKE_LOG"), [])
+
+
+class FakeEthtool:
+    """A plugin Context's run() of `ethtool -k/-K` on `state` ({feature: state as -k prints it});
+    `fail` names the -K value (on, off) that fails."""
+
+    def __init__(self, tmp, state, fail=None, interface="enp0s4"):
+        self.out, self.state, self.fail, self.client_interface = Path(tmp), dict(state), fail, interface
+        self.config = dict(seconds=dict(command=5))
+        self.ntcp_lab, self.calls = {}, []
+
+    def client_argv(self, argv, cpus=None):
+        return list(argv)
+
+    def run(self, argv, name, seconds, env=None, check=False, stdout=None):
+        self.calls.append(argv)
+        assert argv[:1] == ["ethtool"] and argv[2] == self.client_interface, argv
+        if argv[1] == "-k":
+            Path(stdout).write_text("".join(f"{k}: {v}\n" for k, v in self.state.items()))
+            return 0, ""
+        if argv[4::2] == [self.fail] * len(argv[4::2]):
+            raise RuntimeError(f"{name} failed (1)")
+        for feature, value in zip(argv[3::2], argv[4::2]):
+            self.state[feature] = value
+        return 0, ""
+
+
+class OffloadsTest(unittest.TestCase):
+    """The client VF's merging offloads around the captures: off at prepare, recorded, restored once."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def test_off_and_restored(self):
+        ctx = FakeEthtool(self.tmp, {"generic-receive-offload": "on", "large-receive-offload": "on",
+                                     "rx-gro-hw": "off [fixed]"})
+        GUEST.offloads_off(ctx)
+        record = ctx.ntcp_lab["peer_offloads"]
+        self.assertEqual(record["off"], ["generic-receive-offload", "large-receive-offload"])
+        self.assertEqual(ctx.state, {"generic-receive-offload": "off", "large-receive-offload": "off",
+                                     "rx-gro-hw": "off [fixed]"})
+        self.assertFalse(any(state["on"] for state in record["after"].values()))
+        GUEST.offloads_restore(ctx)
+        self.assertEqual(ctx.state, {"generic-receive-offload": "on", "large-receive-offload": "on",
+                                     "rx-gro-hw": "off [fixed]"})
+        self.assertEqual(record["restored"], record["before"])
+        calls = len(ctx.calls)
+        GUEST.offloads_restore(ctx)  # once only
+        self.assertEqual(len(ctx.calls), calls)
+        self.assertEqual(ctx.calls[1], ["ethtool", "-K", "enp0s4", "generic-receive-offload", "off",
+                                        "large-receive-offload", "off"])
+        self.assertEqual(ctx.calls[3], ["ethtool", "-K", "enp0s4", "generic-receive-offload", "on",
+                                        "large-receive-offload", "on"])
+
+    def test_nothing_on_changes_nothing(self):
+        ctx = FakeEthtool(self.tmp, {"generic-receive-offload": "off", "large-receive-offload": "off [fixed]"})
+        GUEST.offloads_off(ctx)
+        GUEST.offloads_restore(ctx)
+        self.assertEqual([argv[1] for argv in ctx.calls], ["-k", "-k", "-k"])
+        self.assertEqual(ctx.ntcp_lab["peer_offloads"]["off"], [])
+        GUEST.offloads_restore(FakeEthtool(self.tmp, {}))  # no record: nothing to restore
+
+    def test_a_failed_restore_is_retried_by_cleanup(self):
+        ctx = FakeEthtool(self.tmp, {"generic-receive-offload": "on"}, fail="on")
+        GUEST.offloads_off(ctx)
+        with self.assertRaisesRegex(RuntimeError, "peer-offloads-restore failed"):
+            GUEST.offloads_restore(ctx)
+        self.assertIsNone(ctx.ntcp_lab["peer_offloads"]["restored"])
+        ctx.fail = None
+        GUEST.offloads_restore(ctx)
+        self.assertEqual(ctx.state, {"generic-receive-offload": "on"})
+
+    def test_refusals(self):
+        for state, fail, message in (
+                ({"large-receive-offload": "off"}, None, "lists no generic-receive-offload"),
+                ({"generic-receive-offload": "on [fixed]"}, None, r"\['generic-receive-offload'\] are on and fixed"),
+                ({"generic-receive-offload": "on"}, "off", "peer-offloads-off failed")):
+            with self.subTest(message=message), self.assertRaisesRegex(RuntimeError, message):
+                GUEST.offloads_off(FakeEthtool(self.tmp, state, fail))
+
+    def test_an_offload_that_stays_on(self):
+        ctx = FakeEthtool(self.tmp, {"generic-receive-offload": "on"})
+        ctx.run = lambda argv, name, seconds, env=None, check=False, stdout=None: (
+            Path(stdout).write_text("generic-receive-offload: on\n") if stdout else None, (0, ""))[1]
+        with self.assertRaisesRegex(RuntimeError, r"\['generic-receive-offload'\] are still on"):
+            GUEST.offloads_off(ctx)
+        self.assertEqual(ctx.ntcp_lab["peer_offloads"]["off"], ["generic-receive-offload"])
 
 
 if __name__ == "__main__":

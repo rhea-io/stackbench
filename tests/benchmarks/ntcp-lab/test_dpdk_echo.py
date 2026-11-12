@@ -44,8 +44,9 @@ class RealDpdkEchoTest(unittest.TestCase):
     def test_the_build_check_takes_its_usage(self):
         root = self.tmp / "root"
         (root / "bin").mkdir(parents=True)
-        (root / "bin/ntcp-lab-python").write_text("#!/bin/sh\n")
-        (root / "bin/ntcp-lab-python").chmod(0o755)
+        for program in ("ntcp-lab-python", "ntcp-lab-tcpdump"):
+            (root / "bin" / program).write_text("#!/bin/sh\n")
+            (root / "bin" / program).chmod(0o755)
         passthru = {name: str(self.tmp / name) for name in stacks.guest_roots("ntcp")}
         for path in passthru.values():
             Path(path).mkdir()
