@@ -2959,7 +2959,7 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         "one owner took every connection: {shares:?}"
     );
     let end = status(&path);
-    assert_eq!(end["schema"], "ntcp-mux-status-v2");
+    assert_eq!(end["schema"], "ntcp-mux-status-v3");
     assert_eq!(
         (end["owners"].as_u64(), end["threads"].as_u64()),
         (Some(4), Some(5))
@@ -3004,6 +3004,171 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
     for owner in 1..OWNERS {
         assert_eq!(counter(&members[owner], "handed_off"), 0, "{owner}");
     }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// epoll_wait as `epoll_wait_max`, noting how many events it returned.
+fn counted_wait(waits: &mut Vec<usize>, epfd: i32, max: usize, timeout_ms: i32) -> Vec<(u32, u64)> {
+    let ready = epoll_wait_max(epfd, max, timeout_ms);
+    waits.push(ready.len());
+    ready
+}
+
+/// The status file's bucket of an epoll_wait that returned `events` events.
+fn event_bucket(events: usize) -> &'static str {
+    match events {
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5..=8 => "5-8",
+        9..=16 => "9-16",
+        _ => "17+",
+    }
+}
+
+#[test]
+fn the_shim_counts_its_deferred_writes_and_the_events_of_each_epoll_wait() {
+    const CONNECTIONS: usize = 6;
+    const LISTENER: u64 = 100;
+    let path = status_path("shim");
+    let config = shared(1, 8, &path);
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    let (waits_tx, waits_rx) = channel();
+    owners_config(
+        "shim",
+        &config,
+        vec![
+            Box::new(move || {
+                let mut waits = Vec::new();
+                let listener = tcp_socket(libc::SOCK_NONBLOCK);
+                assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, 7102), 0);
+                assert_eq!(ntcp_mux_listen(listener, 16), 0);
+                let epfd = ntcp_mux_epoll_create();
+                assert!(epfd >= 0);
+                assert_eq!(
+                    epoll_ctl(epfd, libc::EPOLL_CTL_ADD, listener, EPOLLIN, LISTENER),
+                    0
+                );
+                ready_tx.send(()).unwrap();
+                // Accept every connection and read the byte that names it.
+                let mut accepted = Vec::new();
+                let mut by_byte = [None; CONNECTIONS];
+                let start = Instant::now();
+                while by_byte.iter().any(Option::is_none) {
+                    for (_, data) in counted_wait(&mut waits, epfd, 16, 100) {
+                        if data == LISTENER {
+                            loop {
+                                let (new, _) = accept(listener, libc::SOCK_NONBLOCK);
+                                if new == -libc::EAGAIN {
+                                    break;
+                                }
+                                assert!(new >= 0, "accept: {new}");
+                                let index = accepted.len() as u64;
+                                assert_eq!(
+                                    epoll_ctl(epfd, libc::EPOLL_CTL_ADD, new, EPOLLIN, index),
+                                    0
+                                );
+                                accepted.push(new);
+                            }
+                        } else {
+                            let fd = accepted[data as usize];
+                            let mut byte = [0u8; 1];
+                            assert_eq!(read(fd, &mut byte), 1);
+                            by_byte[usize::from(byte[0])] = Some(fd);
+                        }
+                    }
+                    assert!(start.elapsed() < PATIENCE, "connections {by_byte:?}");
+                }
+                let [Some(zero), Some(one), ..] = by_byte else {
+                    unreachable!()
+                };
+                // A round of two writes: the second is deferred, and the
+                // epoll_wait's flush takes it out.
+                assert_eq!(write(zero, b"1"), 1);
+                assert_eq!(write(one, b"2"), 1);
+                assert!(counted_wait(&mut waits, epfd, 16, 0).is_empty());
+                // Three writes: two deferred, sync's flush takes them out.
+                assert_eq!(write(zero, b"3"), 1);
+                assert_eq!(write(one, b"4"), 1);
+                assert_eq!(write(zero, b"5"), 1);
+                assert_eq!(ntcp_mux_sync(), 0);
+                // One write is driven at once: nothing deferred, and the
+                // flush finds nothing to take out.
+                assert_eq!(write(zero, b"6"), 1);
+                assert_eq!(ntcp_mux_sync(), 0);
+                // Two writes: close's flush takes the second out.
+                assert_eq!(write(zero, b"7"), 1);
+                assert_eq!(write(one, b"8"), 1);
+                assert_eq!(ntcp_mux_close(zero), 0);
+                // Every connection left writable at once: one wait returns
+                // all five, and one of at most three returns three.
+                for (index, &fd) in accepted.iter().enumerate() {
+                    if fd != zero {
+                        assert_eq!(
+                            epoll_ctl(epfd, libc::EPOLL_CTL_MOD, fd, EPOLLOUT, index as u64),
+                            0
+                        );
+                    }
+                }
+                assert_eq!(counted_wait(&mut waits, epfd, 16, 0).len(), CONNECTIONS - 1);
+                assert_eq!(counted_wait(&mut waits, epfd, 3, 0).len(), 3);
+                pump(&done_rx);
+                for fd in accepted.into_iter().filter(|&fd| fd != zero) {
+                    assert_eq!(ntcp_mux_close(fd), 0);
+                }
+                assert_eq!(ntcp_mux_close(listener), 0);
+                assert_eq!(ntcp_mux_close(epfd), 0);
+                waits_tx.send(waits).unwrap();
+            }),
+            Box::new(move || {
+                ready_rx.recv().unwrap();
+                let fds: Vec<i32> = (0..CONNECTIONS)
+                    .map(|i| {
+                        let fd = tcp_socket(0);
+                        assert_eq!(connect(fd, A, 7102), 0, "connection {i}");
+                        assert_eq!(write(fd, &[i as u8]), 1);
+                        fd
+                    })
+                    .collect();
+                assert_eq!(read_exact(fds[0], 5), b"13567");
+                assert_eq!(read_exact(fds[1], 3), b"248");
+                for fd in fds {
+                    assert_eq!(ntcp_mux_close(fd), 0);
+                }
+                done_tx.send(()).unwrap();
+            }),
+        ],
+    );
+    let waits = waits_rx.recv().unwrap();
+    let mut events_per_wait = serde_json::Map::new();
+    for bucket in ["1", "2", "3", "4", "5-8", "9-16", "17+"] {
+        let count = waits
+            .iter()
+            .filter(|&&n| n > 0 && event_bucket(n) == bucket)
+            .count();
+        events_per_wait.insert(bucket.into(), count.into());
+    }
+    let end = status(&path);
+    let shim = &end["members"][0]["shim"];
+    assert_eq!(
+        *shim,
+        serde_json::json!({
+            "epoll_waits": waits.iter().filter(|&&n| n > 0).count(),
+            "empty_epoll_waits": waits.iter().filter(|&&n| n == 0).count(),
+            "events_per_wait": events_per_wait,
+            "deferred_writes": 4,
+            "deferred_flushes": 3,
+        }),
+        "waits {waits:?}"
+    );
+    assert!(shim["events_per_wait"]["5-8"].as_u64().unwrap() >= 1);
+    assert!(shim["events_per_wait"]["3"].as_u64().unwrap() >= 1);
+    assert!(shim["empty_epoll_waits"].as_u64().unwrap() >= 1);
+    // The peer waited in no epoll_wait.
+    assert_eq!(end["members"][1]["shim"]["epoll_waits"], 0);
+    assert_eq!(end["members"][1]["shim"]["empty_epoll_waits"], 0);
     std::fs::remove_file(&path).unwrap();
 }
 

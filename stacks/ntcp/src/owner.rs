@@ -28,7 +28,9 @@
 //! only if it is the first since the last flush; later writes only mark
 //! the owner dirty, and epoll_wait, sync, shutdown and close flush a dirty
 //! owner first. A round of writes to many connections thus costs two
-//! transmit passes, not one per write.
+//! transmit passes, not one per write. The owner counts how that goes
+//! (`Shim`): the writes it deferred, the drives that took deferred writes
+//! out, and how many events each epoll_wait returned.
 //!
 //! Shared flows. Every owner on the address is a member of its flows: a
 //! packet a member receives for another member's flow is handed to that
@@ -183,6 +185,50 @@ enum Descriptor {
     Epoll(Epoll),
 }
 
+/// The bucket of each count of events an epoll_wait returned: the largest
+/// count in it, and its name in the status file.
+pub const EVENT_BUCKETS: [(usize, &str); 7] = [
+    (1, "1"),
+    (2, "2"),
+    (3, "3"),
+    (4, "4"),
+    (8, "5-8"),
+    (16, "9-16"),
+    (usize::MAX, "17+"),
+];
+
+/// The bucket of EVENT_BUCKETS of `events` (at least 1) events.
+fn event_bucket(events: usize) -> usize {
+    EVENT_BUCKETS
+        .iter()
+        .position(|&(most, _)| events <= most)
+        .expect("the last bucket has no bound")
+}
+
+/// The shim's own counts of its hybrid flush and its epoll_waits, each
+/// only growing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Shim {
+    /// The epoll_waits that returned events, by EVENT_BUCKETS of how many.
+    pub events_per_wait: [u64; EVENT_BUCKETS.len()],
+    /// The epoll_waits that returned none (their timeout passed).
+    pub empty_epoll_waits: u64,
+    /// Writes ntcp accepted that were not driven at once: not the first
+    /// since the last flush, they marked the owner dirty.
+    pub deferred_writes: u64,
+    /// Drives that found deferred writes pending and took them out: a
+    /// flush (epoll_wait, sync, shutdown, close), or another drive that
+    /// came first (a blocking call's, connect's, listen's).
+    pub deferred_flushes: u64,
+}
+
+impl Shim {
+    /// The epoll_waits that returned events.
+    pub fn epoll_waits(&self) -> u64 {
+        self.events_per_wait.iter().sum()
+    }
+}
+
 /// The calls the shim failed for want of room: EMFILE (a connection,
 /// listener or descriptor table full, no free port) and ENOMEM (ntcp's
 /// buffer budget spent).
@@ -215,6 +261,7 @@ pub struct Owner {
     /// the backend's descriptor.
     wake: Option<OwnedFd>,
     refusals: Refusals,
+    shim: Shim,
     /// A listener opened or closed since `take_listeners_changed`.
     listeners_changed: bool,
     /// Snapshot requests of the status file, looked for from the drives.
@@ -254,6 +301,7 @@ impl Owner {
             stopped: false,
             wake,
             refusals: Refusals::default(),
+            shim: Shim::default(),
             listeners_changed: false,
             watch,
         }
@@ -270,6 +318,10 @@ impl Owner {
 
     pub fn refusals(&self) -> Refusals {
         self.refusals
+    }
+
+    pub fn shim(&self) -> Shim {
+        self.shim
     }
 
     pub fn counters(&self) -> ntcp_native::Counters {
@@ -307,15 +359,17 @@ impl Owner {
         let report = self.net.drive(now, budget);
         // Whatever was written is on its way; a drive that ran out of
         // transmit budget reports more work.
+        self.shim.deferred_flushes += u64::from(self.dirty);
         self.dirty = false;
         if let Some(watch) = &mut self.watch
             && watch.due(now)
         {
-            let (net, refusals) = (&self.net, self.refusals);
+            let (net, refusals, shim) = (&self.net, self.refusals, self.shim);
             let take = || {
                 (
                     crate::status::counters(&net.counters()),
                     crate::status::refusals(refusals),
+                    crate::status::shim(shim),
                 )
             };
             if let Err(e) = watch.poll(now, take) {
@@ -350,6 +404,7 @@ impl Owner {
             self.flush_now();
             self.fresh = false;
         } else {
+            self.shim.deferred_writes += 1;
             self.dirty = true;
         }
     }
@@ -1264,7 +1319,12 @@ impl Owner {
         loop {
             let (report, more) = self.service();
             self.collect(epfd, &mut out, max);
-            if !out.is_empty() || deadline.is_some_and(|d| self.now() >= d) {
+            if !out.is_empty() {
+                self.shim.events_per_wait[event_bucket(out.len())] += 1;
+                return Ok(out);
+            }
+            if deadline.is_some_and(|d| self.now() >= d) {
+                self.shim.empty_epoll_waits += 1;
                 return Ok(out);
             }
             if !more && !report.is_some_and(|r| r.more_work) {
@@ -1280,5 +1340,35 @@ impl Owner {
             return Err(libc::ENETDOWN);
         }
         Ok(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_counts_fall_in_their_buckets() {
+        let named = |events: usize| EVENT_BUCKETS[event_bucket(events)].1;
+        for (events, bucket) in [
+            (1, "1"),
+            (2, "2"),
+            (3, "3"),
+            (4, "4"),
+            (5, "5-8"),
+            (8, "5-8"),
+            (9, "9-16"),
+            (16, "9-16"),
+            (17, "17+"),
+            (EVENT_BATCH, "17+"),
+            (usize::MAX, "17+"),
+        ] {
+            assert_eq!(named(events), bucket, "{events}");
+        }
+        let shim = Shim {
+            events_per_wait: [1, 2, 3, 4, 5, 6, 7],
+            ..Default::default()
+        };
+        assert_eq!(shim.epoll_waits(), 28);
     }
 }

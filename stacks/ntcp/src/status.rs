@@ -3,7 +3,7 @@
 //! renamed over it) at ntcp_mux_init and whenever an owner starts, changes
 //! the ports it listens on or finishes:
 //!
-//! {"schema": "ntcp-mux-status-v2", "address": "198.18.0.1", "owners": 2,
+//! {"schema": "ntcp-mux-status-v3", "address": "198.18.0.1", "owners": 2,
 //!  "threads": 2, "steering": {"mode": "rss", ...},
 //!  "tso": {"requested": true, "active": false},
 //!  "build": {"profile": "release", "opt_level": "3", "debug": false,
@@ -15,8 +15,15 @@
 //!               "tcp_segmentation": null | {"max_aggregate_len": ..., ...},
 //!               "listening": [7070], "counters": null | {...},
 //!               "refusals": null | {"emfile": 0, "enomem": 0},
+//!               "shim": null | {"epoll_waits": 0, "empty_epoll_waits": 0,
+//!                               "events_per_wait": {"1": 0, "2": 0, "3": 0,
+//!                                                   "4": 0, "5-8": 0,
+//!                                                   "9-16": 0, "17+": 0},
+//!                               "deferred_writes": 0,
+//!                               "deferred_flushes": 0},
 //!               "snapshot": null | {"token": "...", "counters": {...},
-//!                                   "refusals": {...}}}, ...]}
+//!                                   "refusals": {...}, "shim": {...}}},
+//!  ...]}
 //!
 //! "listening" lists the local ports the owner listens on, ascending, each
 //! once: a connection to the shared address is its hash owner's, so the
@@ -27,7 +34,13 @@
 //! segment leaves alone) are filled in when the owner starts. "counters"
 //! (ntcp's `Network::counters` of the owner) and "refusals" (the calls the
 //! shim failed with EMFILE or ENOMEM on the owner) are filled in when the
-//! owner finishes (ntcp_mux_thread_fini).
+//! owner finishes (ntcp_mux_thread_fini), as is "shim", the shim's own
+//! counts (owner.rs `Shim`), each only growing: "epoll_waits" returned
+//! events, "events_per_wait" splits them by how many they returned (the
+//! buckets name the counts they hold), "empty_epoll_waits" returned none;
+//! "deferred_writes" are writes ntcp accepted that were not driven at once
+//! (not the first since the last flush) and "deferred_flushes" the drives
+//! that found such writes pending and took them out.
 //!
 //! "tso" tells whether the shim asked its port for TCP segmentation (DPDK
 //! does, the loopback link segments nothing) and whether the port took it:
@@ -42,8 +55,8 @@
 //! counters while all of them still run, before any stops: it writes a
 //! token to "<status>.snapshot" (renamed over it whole). Each owner looks
 //! for it from its drives at most every SNAPSHOT_POLL_NS and answers a
-//! token it has not answered with its "snapshot": the token, its counters
-//! and refusals at that moment. An owner that cannot answer says so on
+//! token it has not answered with its "snapshot": the token, its counters,
+//! refusals and shim counts at that moment. An owner that cannot answer says so on
 //! stderr once and answers no more.
 
 use serde_json::{Map, Value, json};
@@ -52,7 +65,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub const SCHEMA: &str = "ntcp-mux-status-v2";
+pub const SCHEMA: &str = "ntcp-mux-status-v3";
 
 /// How often an owner looks for a snapshot request: one open of a file
 /// that mostly does not exist, at most every 10 ms of its drives.
@@ -66,6 +79,7 @@ struct Member {
     listening: Vec<u16>,
     counters: Value,
     refusals: Value,
+    shim: Value,
     snapshot: Value,
 }
 
@@ -130,6 +144,22 @@ pub fn refusals(refusals: crate::owner::Refusals) -> Value {
     json!({"emfile": refusals.emfile, "enomem": refusals.enomem})
 }
 
+/// An owner's shim counts as the status file names them.
+pub fn shim(shim: crate::owner::Shim) -> Value {
+    let events: Map<String, Value> = crate::owner::EVENT_BUCKETS
+        .iter()
+        .zip(shim.events_per_wait)
+        .map(|(&(_, name), count)| (name.to_owned(), count.into()))
+        .collect();
+    json!({
+        "epoll_waits": shim.epoll_waits(),
+        "empty_epoll_waits": shim.empty_epoll_waits,
+        "events_per_wait": events,
+        "deferred_writes": shim.deferred_writes,
+        "deferred_flushes": shim.deferred_flushes,
+    })
+}
+
 /// What Cargo built the shim as (build.rs).
 pub fn build() -> Value {
     let level = env!("NTCP_MUX_DEBUG_LEVEL");
@@ -191,6 +221,7 @@ impl Status {
                 listening: Vec::new(),
                 counters: Value::Null,
                 refusals: Value::Null,
+                shim: Value::Null,
                 snapshot: Value::Null,
             })
             .collect();
@@ -223,6 +254,7 @@ impl Status {
                     "listening": m.listening,
                     "counters": m.counters,
                     "refusals": m.refusals,
+                    "shim": m.shim,
                     "snapshot": m.snapshot,
                 })
             })
@@ -265,22 +297,26 @@ impl Status {
         &self,
         owner: usize,
         token: &str,
-        counters: Value,
-        refusals: Value,
+        (counters, refusals, shim): (Value, Value, Value),
     ) -> io::Result<()> {
         self.update(|s| {
-            s.members[owner].snapshot =
-                json!({"token": token, "counters": counters, "refusals": refusals});
+            s.members[owner].snapshot = json!({"token": token, "counters": counters,
+                                               "refusals": refusals, "shim": shim});
         })
     }
 
-    pub fn finished(&self, owner: usize, counters: Value, refusals: Value) -> io::Result<()> {
+    pub fn finished(
+        &self,
+        owner: usize,
+        (counters, refusals, shim): (Value, Value, Value),
+    ) -> io::Result<()> {
         self.update(|s| {
             let member = &mut s.members[owner];
             member.state = "finished";
             member.listening.clear();
             member.counters = counters;
             member.refusals = refusals;
+            member.shim = shim;
         })
     }
 }
@@ -312,8 +348,12 @@ impl Watch {
     }
 
     /// Look for a request, and answer one not answered yet with the
-    /// counters and refusals `take` gives.
-    pub fn poll(&mut self, now: u64, take: impl FnOnce() -> (Value, Value)) -> io::Result<()> {
+    /// counters, refusals and shim counts `take` gives.
+    pub fn poll(
+        &mut self,
+        now: u64,
+        take: impl FnOnce() -> (Value, Value, Value),
+    ) -> io::Result<()> {
         self.due = now.saturating_add(SNAPSHOT_POLL_NS);
         let token = match std::fs::read_to_string(&self.request) {
             Ok(text) => text.trim().to_owned(),
@@ -329,9 +369,7 @@ impl Watch {
         if self.answered.as_deref() == Some(token.as_str()) {
             return Ok(());
         }
-        let (counters, refusals) = take();
-        self.status
-            .snapshot(self.owner, &token, counters, refusals)?;
+        self.status.snapshot(self.owner, &token, take())?;
         self.answered = Some(token);
         Ok(())
     }
@@ -389,8 +427,21 @@ mod tests {
             segmentation_refused: 1,
             ..Default::default()
         };
+        let counts = crate::owner::Shim {
+            events_per_wait: [5, 4, 0, 1, 2, 0, 3],
+            empty_epoll_waits: 6,
+            deferred_writes: 7,
+            deferred_flushes: 2,
+        };
         status
-            .finished(1, counters(&ntcp), json!({"emfile": 1, "enomem": 0}))
+            .finished(
+                1,
+                (
+                    counters(&ntcp),
+                    json!({"emfile": 1, "enomem": 0}),
+                    shim(counts),
+                ),
+            )
             .unwrap();
         let third = read();
         assert_eq!(third["members"][1]["state"], "finished");
@@ -404,7 +455,15 @@ mod tests {
         assert_eq!(third["members"][1]["counters"]["segmentation_refused"], 1);
         assert_eq!(third["members"][1]["max_buffer_bytes"], 4096);
         assert_eq!(third["members"][1]["refusals"]["emfile"], 1);
+        assert_eq!(
+            third["members"][1]["shim"],
+            json!({"epoll_waits": 15, "empty_epoll_waits": 6,
+                   "events_per_wait": {"1": 5, "2": 4, "3": 0, "4": 1, "5-8": 2,
+                                       "9-16": 0, "17+": 3},
+                   "deferred_writes": 7, "deferred_flushes": 2})
+        );
         assert_eq!(third["members"][0]["counters"], Value::Null);
+        assert_eq!(third["members"][0]["shim"], Value::Null);
         assert_eq!(third["members"][0]["snapshot"], Value::Null);
         std::fs::remove_file(&path).unwrap();
     }
@@ -431,6 +490,7 @@ mod tests {
             (
                 json!({"handoffs_dropped": n}),
                 json!({"emfile": 0, "enomem": 0}),
+                json!({"deferred_writes": n}),
             )
         };
         // No request: nothing answered, and the next look is due later.
@@ -446,6 +506,7 @@ mod tests {
         let snapshot = &read()["members"][1]["snapshot"];
         assert_eq!(snapshot["token"], "first");
         assert_eq!(snapshot["counters"]["handoffs_dropped"], 2);
+        assert_eq!(snapshot["shim"]["deferred_writes"], 2);
         assert_eq!(read()["members"][0]["snapshot"], Value::Null);
         std::fs::write(&request, "second").unwrap();
         watch.poll(3 * SNAPSHOT_POLL_NS, || take(4)).unwrap();
@@ -462,7 +523,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    fn take_none() -> (Value, Value) {
+    fn take_none() -> (Value, Value, Value) {
         unreachable!("an empty request is answered with nothing")
     }
 }

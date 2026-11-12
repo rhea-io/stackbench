@@ -672,7 +672,7 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
 }
 
 /// Drop the calling thread's owner and its Network, after recording its
-/// counters and refusals in the status file.
+/// counters, refusals and shim counts in the status file.
 #[unsafe(no_mangle)]
 pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
     let _errno = KeepErrno::new();
@@ -684,18 +684,18 @@ pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
         return -libc::ENOTSUP;
     };
     current.owner.flush();
-    let (counters, refusals) = (current.owner.counters(), current.owner.refusals());
+    let counts = (
+        status::counters(&current.owner.counters()),
+        status::refusals(current.owner.refusals()),
+        status::shim(current.owner.shim()),
+    );
     let global = Arc::clone(&current.global);
     let index = current.index;
     drop(current);
     let Some(status) = &global.status else {
         return 0;
     };
-    match status.finished(
-        index,
-        status::counters(&counters),
-        status::refusals(refusals),
-    ) {
+    match status.finished(index, counts) {
         Ok(()) => 0,
         Err(e) => {
             diagnose(

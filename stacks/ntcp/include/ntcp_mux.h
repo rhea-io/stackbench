@@ -48,11 +48,15 @@
  * "running", "finished"), the local ports it listens on, and once it
  * finished (ntcp_mux_thread_fini) its ntcp counters (handed_off,
  * handoffs_received, handoffs_dropped, listen_overflows, listen_drops,
- * time_wait_connections, discarded, backend_backpressure, ...)
- * and its refusals for room (calls failed with -EMFILE or -ENOMEM). A port
- * is served once every owner lists it. A status file that cannot be written
- * fails ntcp_mux_init, ntcp_mux_thread_init and ntcp_mux_thread_fini, and a
- * listen or close whose change it cannot record, with its errno.
+ * time_wait_connections, discarded, backend_backpressure, ...),
+ * its refusals for room (calls failed with -EMFILE or -ENOMEM) and the
+ * shim's own counts: the epoll_waits that returned events, by how many
+ * (1, 2, 3, 4, 5-8, 9-16, 17+), those that returned none, the writes
+ * deferred to the next flush and the drives that took deferred writes
+ * out. A port is served once every owner lists it. A status file that
+ * cannot be written fails ntcp_mux_init, ntcp_mux_thread_init and
+ * ntcp_mux_thread_fini, and a listen or close whose change it cannot
+ * record, with its errno.
  *
  * Execution. There is no stack thread and no daemon. Each owner thread calls
  * ntcp_mux_thread_init(owner) once; that builds its own ntcp Network, which
