@@ -982,7 +982,9 @@ static unsigned char pattern(size_t i, int from)
     return (unsigned char)(x >> 24 ^ x >> 11 ^ (uint32_t)i);
 }
 /* Send BULK_BYTES of this side's pattern and receive the peer's, then EOF,
- * level-triggered: EPOLLOUT drives writes through EAGAIN. */
+ * level-triggered: EPOLLOUT drives writes through EAGAIN. Writes it
+ * accepted may not have left its owner when it closes, and nothing runs
+ * between mux_* calls: the caller drives on until the peer is done too. */
 static void exchange(int fd, int self)
 {
     unsigned char *out = malloc(CHUNK), *in = malloc(CHUNK);
@@ -1087,6 +1089,8 @@ static void *bulk_server(void *unused)
     int l = listen_on(PORT);
     advance(1);
     exchange(accept_one(l), 1);
+    atomic_fetch_add(&stage, 1);
+    await_driving(3);
     CHECK(mux_close(l) == 0);
     retire();
     return NULL;
@@ -1097,6 +1101,8 @@ static void *bulk_client(void *unused)
     become(0);
     await_driving(1);
     exchange(connect_to(PORT), 0);
+    atomic_fetch_add(&stage, 1);
+    await_driving(3);
     retire();
     return NULL;
 }
