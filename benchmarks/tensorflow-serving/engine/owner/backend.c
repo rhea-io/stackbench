@@ -54,6 +54,8 @@ const char *tfs_backend_name(void)
     return "demikernel";
 #elif defined(USE_GVISOR)
     return "gvisor";
+#elif defined(USE_NTCP)
+    return "ntcp";
 #else
 #error Unsupported socket-mux backend
 #endif

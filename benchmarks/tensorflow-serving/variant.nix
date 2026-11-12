@@ -196,8 +196,9 @@ let
         fi
 
         # Those libraries include every DPDK driver EAL loads: the pmds-*
-        # directory next to the stack's librte_eal.so.
-        eal=$(tr ' ,' '\n\n' < ${ownerCore}/share/tfs-owner/ldflags | grep -E '^/.*/librte_eal\.so' | sort -u)
+        # directory next to the stack's librte_eal.so. A static EAL (ntcp's
+        # librte_eal.a) loads none: its drivers are linked in.
+        eal=$(tr ' ,' '\n\n' < ${ownerCore}/share/tfs-owner/ldflags | { grep -E '^/.*/librte_eal\.so' || true; } | sort -u)
         if [[ -n $eal ]]; then
           [[ $(wc -l <<< "$eal") == 1 ]] || { echo "more than one EAL: $eal" >&2; exit 1; }
           drivers=0
@@ -281,6 +282,7 @@ let
     iip = "iip_";
     fstack = "ff_";
     demikernel = "demi_";
+    ntcp = "ntcp_mux_";
   };
 in
 {
@@ -308,21 +310,24 @@ in
     # Every backend's binary carries the engine, its main hook, socket-mux
     # and its backend's native API (static inspection, nothing runs).
     adapter-symbols = pkgs.runCommand "tensorflow-serving-test-adapter-symbols"
-      { nativeBuildInputs = [ pkgs.binutils ]; } (''
-      set -o pipefail
-      check() {
-        local backend=$1 bin=$2 pattern=$3 symbol
-        nm -C "$bin" > symbols
-        for symbol in tfs_engine_main __wrap_main mux_epoll_wait; do
-          grep -qE " $symbol(\(|$)" symbols || { echo "$backend: no $symbol" >&2; exit 1; }
-        done
-        echo "$backend: $(grep -cE " ($pattern)" symbols) symbols matching $pattern"
-        grep -qE " ($pattern)" symbols || { echo "$backend: no $pattern symbol" >&2; exit 1; }
-      }
-    '' + lib.concatMapStrings (backend: ''
-      check ${backend} ${makeVariant { inherit backend; }}/bin/tensorflow_model_server ${lib.escapeShellArg adapterSymbols.${backend}} | tee -a summary
-    '') (import ./backends.nix) + ''
-      install -Dm644 summary "$out/summary"
-    '');
+      { nativeBuildInputs = [ pkgs.binutils ]; }
+      (''
+        set -o pipefail
+        check() {
+          local backend=$1 bin=$2 pattern=$3 symbol
+          nm -C "$bin" > symbols
+          for symbol in tfs_engine_main __wrap_main mux_epoll_wait; do
+            grep -qE " $symbol(\(|$)" symbols || { echo "$backend: no $symbol" >&2; exit 1; }
+          done
+          echo "$backend: $(grep -cE " ($pattern)" symbols) symbols matching $pattern"
+          grep -qE " ($pattern)" symbols || { echo "$backend: no $pattern symbol" >&2; exit 1; }
+        }
+      '' + lib.concatMapStrings
+        (backend: ''
+          check ${backend} ${makeVariant { inherit backend; }}/bin/tensorflow_model_server ${lib.escapeShellArg adapterSymbols.${backend}} | tee -a summary
+        '')
+        (import ./backends.nix) + ''
+        install -Dm644 summary "$out/summary"
+      '');
   };
 }

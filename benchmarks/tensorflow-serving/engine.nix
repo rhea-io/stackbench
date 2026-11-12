@@ -3,8 +3,9 @@
 
 let
   # These engines need GCC's C/asm support (as ClickHouse and HAProxy build
-  # them); the owner core is pure C, so clang builds the others.
-  gccBackends = [ "caladan" "fstack" "demikernel" "ix" ];
+  # them), and ntcp's shim builds with GCC only (stacks/ntcp); the owner core
+  # is pure C, so clang builds the others.
+  gccBackends = [ "caladan" "fstack" "demikernel" "ix" "ntcp" ];
   compilerFor = backend: if builtins.elem backend gccBackends then "gcc" else "clang";
   stdenvFor = backend: libs.selectStdenv { compiler = compilerFor backend; build_type = "RelWithDebInfo"; };
 
@@ -88,7 +89,14 @@ let
         # of this link, GNU ld scripts are replaced by the libraries they name,
         # and every shared library directory becomes a run path.
         searchDirs=()
-        # with the compiler wrapper's own (libstdc++ for a C++ executor)
+        # the link's own -L directories first (ntcp's static DPDK is named
+        # there only), as the linker searches them: the wrappers append the
+        # environment's after the link's arguments
+        while IFS= read -r flag; do
+          case $flag in -L/* | -Wl,-L/*) searchDirs+=("''${flag#*-L}") ;; esac
+        done < build/ldflags
+        # then the environment's, with the compiler wrapper's own (libstdc++
+        # for a C++ executor)
         for flag in $NIX_LDFLAGS $(cat "$NIX_CC"/nix-support/{cc,libcxx}-ldflags 2>/dev/null); do
           case $flag in -L/*) searchDirs+=("''${flag#-L}") ;; esac
         done
