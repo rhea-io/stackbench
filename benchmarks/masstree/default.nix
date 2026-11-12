@@ -32,6 +32,15 @@ let
       socketMuxPkg = socket-mux.makeSocketMux {
         inherit tracepoint sanitizer build_type backend compiler profiling local_dev;
       };
+      # Older stacks expose their actual DPDK as an input rather than passthru
+      # (as Knot, HAProxy and Manticore select it).
+      nativeDpdkInputs = pkgs.lib.unique (pkgs.lib.filter
+        (dep: pkgs.lib.isDerivation dep && pkgs.lib.getName dep == pkgs.lib.getName socketMuxPkg.custom_dpdk)
+        ((socketMuxPkg.backendLibs.buildInputs or [ ]) ++ (socketMuxPkg.backendLibs.propagatedBuildInputs or [ ])));
+      custom_dpdk =
+        if socketMuxPkg.backendLibs ? dpdk then socketMuxPkg.backendLibs.dpdk
+        else if nativeDpdkInputs == [ ] then socketMuxPkg.custom_dpdk
+        else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
     in
     selectedStdenv.mkDerivation {
       pname = "masstree-${backend}";
@@ -45,6 +54,12 @@ let
       stackbenchBackend = backend;
 
       socketMuxPkgs = socketMuxPkg;
+
+      # The stack's runtime libraries and DPDK, which the guest needs beside mtd.
+      passthru = {
+        inherit backend custom_dpdk;
+        inherit (socketMuxPkg) backendLibs;
+      };
 
       NIX_ENFORCE_NO_NATIVE = 0;
 
@@ -100,6 +115,7 @@ in
   tas = makeMasstree { backend = "tas"; };
   linux = makeMasstree { backend = "linux"; };
   gvisor = makeMasstree { backend = "gvisor"; };
+  ntcp = makeMasstree { backend = "ntcp"; };
   lyco = makeMasstree { backend = "lyco"; };
   epoll_uring = makeMasstree { backend = "epoll_uring"; };
 }
