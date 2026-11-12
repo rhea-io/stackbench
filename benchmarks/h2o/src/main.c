@@ -236,6 +236,10 @@ struct listener_ctx_t {
     size_t listener_index;
     h2o_accept_ctx_t accept_ctx;
     h2o_socket_t *sock;
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+    /* its thread's accepted connections (conf.threads[].accepted) */
+    uint64_t *accepted;
+#endif
     struct {
         h2o_http3_server_ctx_t ctx;
         h2o_socket_t *forwarded_sock;
@@ -302,6 +306,9 @@ static struct {
 #if defined(H2O_USE_SOCKET_MUX_POLL)
         /* Controller-owned duplicate survives queue teardown until all workers join. */
         int wake_fd;
+        /* Connections the thread accepted: written by it only (relaxed), read by the
+         * owner statistics writer (H2O_MUX_STATS). */
+        uint64_t accepted;
 #endif
     } * threads;
     volatile sig_atomic_t shutdown_requested;
@@ -2671,6 +2678,112 @@ static unsigned long num_sessions(int delta)
     return __sync_fetch_and_add(&conf.state._num_sessions, delta);
 }
 
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+/* The owners' statistics: where H2O_MUX_STATS names a file, a thread of its own
+ * rewrites it every OWNER_STATS_PERIOD_MS, and once more after the workers
+ * joined, with each worker thread's accepted connections so far:
+ * {"owners": [{"accepted": N}, ...]}, in thread order. A rename replaces it
+ * whole. */
+#define OWNER_STATS_PERIOD_MS 500
+static struct {
+    const char *path;
+    pthread_t thread;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    int running, stop, warned;
+} owner_stats = {.mutex = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER};
+
+static int owner_stats_write(void)
+{
+    size_t length = strlen(owner_stats.path);
+    char *temporary = h2o_mem_alloc(length + sizeof(".XXXXXX"));
+    memcpy(temporary, owner_stats.path, length);
+    memcpy(temporary + length, ".XXXXXX", sizeof(".XXXXXX"));
+    int fd = mkstemp(temporary), failed = 0;
+    FILE *f = fd < 0 ? NULL : fdopen(fd, "w");
+    if (f == NULL) {
+        failed = 1;
+        if (fd >= 0) {
+            close(fd);
+            unlink(temporary);
+        }
+    } else {
+        fchmod(fd, 0644);
+        fputs("{\"owners\": [", f);
+        for (size_t i = 0; i != conf.thread_map.size; ++i)
+            fprintf(f, "%s{\"accepted\": %" PRIu64 "}", i ? ", " : "", __atomic_load_n(&conf.threads[i].accepted, __ATOMIC_RELAXED));
+        fputs("]}\n", f);
+        failed = ferror(f);
+        if (fclose(f) != 0)
+            failed = 1;
+        if (failed || rename(temporary, owner_stats.path) != 0) {
+            failed = 1;
+            unlink(temporary);
+        }
+    }
+    if (failed && !owner_stats.warned) {
+        owner_stats.warned = 1;
+        fprintf(stderr, "h2o owners: cannot write %s: %s\n", owner_stats.path, strerror(errno));
+    }
+    free(temporary);
+    return failed ? -1 : 0;
+}
+
+static void *owner_stats_main(void *unused)
+{
+    pthread_mutex_lock(&owner_stats.mutex);
+    while (!owner_stats.stop) {
+        pthread_mutex_unlock(&owner_stats.mutex);
+        owner_stats_write();
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += OWNER_STATS_PERIOD_MS * 1000000L;
+        until.tv_sec += until.tv_nsec / 1000000000L;
+        until.tv_nsec %= 1000000000L;
+        pthread_mutex_lock(&owner_stats.mutex);
+        while (!owner_stats.stop && pthread_cond_timedwait(&owner_stats.cond, &owner_stats.mutex, &until) == 0)
+            ;
+    }
+    pthread_mutex_unlock(&owner_stats.mutex);
+    return NULL;
+}
+
+/* Starts the writer, if H2O_MUX_STATS names a file, with every signal blocked:
+ * the server's signals stay with its own threads. */
+static int owner_stats_start(void)
+{
+    const char *path = getenv("H2O_MUX_STATS");
+    if (path == NULL || *path == '\0')
+        return 0;
+    owner_stats.path = path;
+    sigset_t all, previous;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, &previous);
+    int ret = pthread_create(&owner_stats.thread, NULL, owner_stats_main, NULL);
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    if (ret != 0) {
+        fprintf(stderr, "h2o owners: cannot start the statistics thread: %s\n", strerror(ret));
+        return -1;
+    }
+    owner_stats.running = 1;
+    return 0;
+}
+
+/* After the workers joined: stops the writer and writes the final counts. */
+static int owner_stats_finish(void)
+{
+    if (!owner_stats.running)
+        return 0;
+    pthread_mutex_lock(&owner_stats.mutex);
+    owner_stats.stop = 1;
+    pthread_cond_signal(&owner_stats.cond);
+    pthread_mutex_unlock(&owner_stats.mutex);
+    pthread_join(owner_stats.thread, NULL);
+    owner_stats.running = 0;
+    return owner_stats_write();
+}
+#endif
+
 static void on_http3_conn_destroy(h2o_quic_conn_t *conn)
 {
     num_connections(-1);
@@ -3947,6 +4060,9 @@ static void on_accept(h2o_socket_t *listener, const char *err)
             break;
         }
         num_sessions(1);
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+        __atomic_store_n(ctx->accepted, __atomic_load_n(ctx->accepted, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
+#endif
 
         sock->on_close.cb = on_socketclose;
         sock->on_close.data = ctx->accept_ctx.ctx;
@@ -4243,6 +4359,9 @@ static void *run_loop(void *_thread_index)
         listeners[i] = (struct listener_ctx_t){i,
                                                {&conf.threads[thread_index].ctx, listener_config->hosts, NULL, NULL,
                                                 listener_config->proxy_protocol, &conf.threads[thread_index].memcached}};
+#if defined(H2O_USE_SOCKET_MUX_POLL)
+        listeners[i].accepted = &conf.threads[thread_index].accepted;
+#endif
         if (listener_config->ssl.size != 0) {
             listeners[i].accept_ctx.ssl_ctx = listener_config->ssl.entries[0]->identities[0].ossl;
             listeners[i].accept_ctx.http2_origin_frame = listener_config->ssl.entries[0]->http2_origin_frame;
@@ -5275,6 +5394,8 @@ static int run_server(int argc, char **argv)
     if (ret != 0) {
         conf.shutdown_requested = 1;
         fprintf(stderr, "socket-mux worker startup failed: %d\n", ret);
+    } else if ((ret = owner_stats_start()) != 0) {
+        conf.shutdown_requested = 1;
     } else {
         fprintf(stderr, "h2o server (pid:%d) is ready to serve requests with %zu threads\n", (int)getpid(), conf.thread_map.size);
         evalsync_ready();
@@ -5283,6 +5404,8 @@ static int run_server(int argc, char **argv)
     h2o_set_signal_handler(SIGTERM, on_sigterm_set_flag_notify_threads);
     __atomic_store_n(&workers_serving, 1, __ATOMIC_RELEASE);
     if (workers != NULL && mux_workers_join(workers) != 0)
+        ret = -1;
+    if (owner_stats_finish() != 0)
         ret = -1;
     h2o_set_signal_handler(SIGTERM, on_sigterm_set_flag_only);
     for (size_t i = 0; i != conf.thread_map.size; ++i) {
