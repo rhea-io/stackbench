@@ -1,10 +1,13 @@
 """HAProxy's host side: one variant per stack HAProxy supports
 (.#benchmarks.haproxy.<stack>), today's proxy workload (25 traffic cases, the
 lifecycle around them and a restart) and its budgets, the workload
-requirement it declares, and the build-identity and link checks of
+requirement it declares, the measurement (Xylem's HTTP/1.1 keep-alive GETs
+through HAProxy's load frontend to the upstream's HTTP listener, guest.py
+measure()), and the build-identity and link checks of
 benchmarks/haproxy/tests/build_matrix.py before any VM boots.
 
-    tests/run.py --benchmark haproxy --all --workers 1,2 --pf PF --out DIR
+    tests/run.py --benchmark haproxy --all --workers 1,2,4 --pf PF --out DIR
+    tests/run.py --benchmark haproxy --backend linux,ntcp --workers 4 --measure ...
 
 The guest side gets the case plan and every bound through guest_config().
 """
@@ -15,7 +18,7 @@ import os
 from pathlib import Path
 import re
 
-from harness import elf
+from harness import elf, load
 from harness.plugin import Budget, HostPlugin, Variant
 import stacks
 from stacks import native as stack_native
@@ -25,8 +28,6 @@ DEFAULT_NIX = ROOT / "benchmarks/haproxy/default.nix"
 # Never offered as HAProxy proxy backends (benchmarks/haproxy/default.nix
 # unsupportedBackends; its backendChecks reject them at evaluation).
 UNSUPPORTED = ("iip",)
-# Not ported yet (phase 2): benchmarks/haproxy/default.nix implements no ntcp backend.
-NOT_PORTED = ("ntcp",)
 # In the guest root (default.nix): the release facts of the pinned source and
 # each variant's known deviations, as evaluated.
 RELEASE = "share/stackbench-plugin/release.json"
@@ -34,6 +35,14 @@ BUILDS = "share/stackbench-plugin/builds.json"
 
 FRONTENDS = {"tcp": 8001, "tcp-refused": 8002, "http": 8080, "http-refused": 8081}
 UPSTREAMS = {"tcp": 9001, "tcp-refused": 9002, "http": 9080, "http-refused": 9003}
+# The measurement's HTTP/1.1 frontend, configured in measured cases only, to
+# the upstream's HTTP listener (haproxy_peer.haproxy_config <load>).
+LOAD_FRONTEND = 8090
+# The load workloads: (name, response body bytes of each GET).
+LOAD_SIZES = (("small", 64), ("16k", 16384))
+LOAD_WORKLOADS = tuple(name for name, _ in LOAD_SIZES)
+# One fetch of each load size before the sweep (haproxy_peer load-check).
+LOAD_CHECK_SECONDS = 10
 
 # (name, frontend mode, deadline in seconds), run in this order: the short
 # cases first, among them the HTTP/1.1 reverse proxy and the owners' evidence,
@@ -111,6 +120,12 @@ TLS_DEADLINE = 20           # its own deadline for the migrations
 TLS_START_SECONDS = 5       # its runtime's start and registration with the iokernel
 TLS_RELEASE_SECONDS = 5     # its wait for one donor's exit after the join
 TLS_DAEMON_SECONDS = stack_native.DAEMON_READY_SECONDS  # its iokerneld until ready (tests/stacks)
+# Stacks whose server keeps a status file of its owners' counters
+# (tests/stacks native: ntcp's shim). HAProxy's restart starts a second
+# server on it: the first launch's status is judged before the restart, and
+# the restarted owners are asked for the case's counter snapshot again.
+STATUS_STACKS = ("ntcp",)
+STATUS_SECONDS = STEP_SECONDS + stack_native.NTCP_SNAPSHOT_SECONDS
 # Around each client: its process start, the two VF counter queries and its result.
 CASE_OVERHEAD = 1
 # What one case can take beyond its slot at worst: both counter queries at
@@ -158,13 +173,18 @@ LINKS = {
     "caladan": dict(archived=("runtime_init", "thread_set_fsbase", "thread_yield", "tcp_shutdown"),
                     defined=("mux_caladan_run", "stack_exec_backend_tls_attach", "__wrap_malloc"),
                     absent=("__wrap___errno_location",)),
+    # the shim's static archive (libntcp_mux.a), with socket-mux's adapter
+    "ntcp": dict(archived=("ntcp_mux_init", "ntcp_mux_thread_init", "ntcp_mux_socket", "ntcp_mux_epoll_wait",
+                           "ntcp_mux_setsockopt"),
+                 defined=("mux_ntcp_owners", "mux_ntcp_worker_fini")),
 }
 # One marker per backend that no other variant may carry.
 EXCLUSIVE = {"linux": ("defined", "linux_init_global"), "gvisor": ("needed", "libgvisor_netstack.so"),
              "tas": ("defined", "tas_socket"), "vpp": ("needed", "libvppcom.so"),
              "fstack": ("defined", "ff_socket"), "seastar": ("needed", "libseastar.so"),
              "mtcp": ("defined", "mtcp_socket"), "ix": ("defined", "ix_socket"),
-             "demikernel": ("needed", "libdemikernel.so"), "caladan": ("defined", "thread_set_fsbase")}
+             "demikernel": ("needed", "libdemikernel.so"), "caladan": ("defined", "thread_set_fsbase"),
+             "ntcp": ("defined", "ntcp_mux_socket")}
 # The socket-mux build of HAProxy: hook layer, validator, owners and poller.
 SOCKET_MUX_SYMBOLS = ("mux_socket", "mux_epoll_wait", "mux_poller_attach_listener", "net_mux_owner_check",
                       "net_fd_range", "net_mux_controller_run", "socket_mux_check_config",
@@ -233,15 +253,27 @@ def checks(stack, kind="serve"):
     phases.update({"ready": launch_bound(), "traffic": TRAFFIC_SECONDS, "data-path": STEP_SECONDS})
     if stack in NATIVE_TLS:
         phases["kthread-signals"] = STEP_SECONDS
-    phases.update({"stop": stop_bound(), "release": STEP_SECONDS, "restart": launch_bound(),
-                   "restart-exchange": case_bound(RESTART_CASE[2]), "restart-stop": stop_bound(),
-                   "restart-release": STEP_SECONDS,
+    phases.update({"stop": stop_bound(), "release": STEP_SECONDS})
+    if stack in STATUS_STACKS:
+        phases["first-launch-status"] = STEP_SECONDS
+    phases.update({"restart": launch_bound(), "restart-exchange": case_bound(RESTART_CASE[2])})
+    if stack in STATUS_STACKS:
+        phases["restart-snapshot"] = STATUS_SECONDS
+    phases.update({"restart-stop": stop_bound(), "restart-release": STEP_SECONDS,
                    "upstream-stop": CONTROL_SECONDS + UPSTREAM_EXIT_SECONDS + STEP_SECONDS})
     return phases
 
 
-def budget(stack, kind="serve"):
-    """The case's plugin.Budget: the checks of each hook, the captures with the stop."""
+def measure_seconds(case):
+    """The load check, then the load sweep with the case's repetitions and fixed open-loop rates."""
+    return LOAD_CHECK_SECONDS + CLIENT_GRACE + KILL_SECONDS + load.seconds(
+        len(LOAD_WORKLOADS), repeats=case.measure_repeats, fixed=len(case.open_loop_rps),
+        at=dict(case.measure_repeats_at))
+
+
+def budget(stack, kind="serve", measure=0):
+    """The case's plugin.Budget: the checks of each hook, the captures with the stop, `measure` seconds
+    of measurement."""
     p = checks(stack, kind)
     captures = sum(capture_allowance(stack).values()) * CAPTURE_SECONDS
     if kind == "refuse":
@@ -250,11 +282,12 @@ def budget(stack, kind="serve"):
                       refuse=REJECT_SECONDS + KILL_SECONDS,
                       verdict=p["unsupported-owners"] - REJECT_SECONDS - KILL_SECONDS + p["upstream-stop"])
     before = ("worker-tls", "upstream-start")
-    after = ("kthread-signals", "stop", "release", "restart", "restart-exchange", "restart-stop", "restart-release")
+    after = ("kthread-signals", "stop", "release", "first-launch-status", "restart", "restart-exchange",
+             "restart-snapshot", "restart-stop", "restart-release")
     return Budget(prepare=sum(p.get(k, 0) for k in before) + SYNC_SECONDS, ready=READY_SECONDS + STEP_SECONDS,
                   client=p["traffic"], stop=sum(p.get(k, 0) for k in after) + captures,
                   refuse=REJECT_SECONDS + KILL_SECONDS,
-                  verdict=p["data-path"] + p["upstream-stop"] + STEP_SECONDS)
+                  verdict=p["data-path"] + p["upstream-stop"] + STEP_SECONDS, measure=measure)
 
 
 class BuildError(ValueError):
@@ -385,21 +418,26 @@ class HaproxyPlugin(HostPlugin):
     attribute = ("tests", "benchmarks", "haproxy")
     guest_roots = ("guest",)
     variants = tuple(Variant(stack, stack, ("benchmarks", "haproxy", stack)) for stack in stacks.STACKS
-                     if stack not in UNSUPPORTED + NOT_PORTED)
+                     if stack not in UNSUPPORTED)
     ports = tuple(FRONTENDS.values())
     # The half-close cases need every stack's own half-close timers to fire well
     # inside their deadlines (haproxy_peer.SLOW_CASES, READER_CASES).
     requirements = (stacks.HALF_CLOSED_RECLAIMED,)
+    load_workloads = LOAD_WORKLOADS
 
     def __init__(self):
         self.identities, self.verified = {}, {}
 
+    def measures(self, case):
+        return case.kind == "serve"
+
     def case_roots(self, case):
-        # the worker-TLS probe of the native TLS check
-        return self.guest_roots + (("workerTls",) if case.stack in NATIVE_TLS and case.kind == "serve" else ())
+        # the worker-TLS probe of the native TLS check, Xylem of a measured case
+        return (self.guest_roots + (("workerTls",) if case.stack in NATIVE_TLS and case.kind == "serve" else ())
+                + (("load",) if case.measure else ()))
 
     def budget(self, case):
-        return budget(case.stack, case.kind)
+        return budget(case.stack, case.kind, measure_seconds(case) if case.measure else 0)
 
     def check_build(self, case, built, commands):
         # both owner counts of a variant run the same build
@@ -425,7 +463,11 @@ class HaproxyPlugin(HostPlugin):
                     worker_tls=dict(kthreads=TLS_KTHREADS, borrowers=TLS_BORROWERS, migrations=TLS_MIGRATIONS,
                                     wakers=TLS_WAKERS, deadline=TLS_DEADLINE),
                     half_close_timers=stack_native.half_close_timers(case.stack, self.requirements),
-                    build=self.identities.get(case.name))
+                    build=self.identities.get(case.name),
+                    **(dict(measure=load.settings(case.measure_repeats, dict(case.open_loop_rps),
+                                                  dict(case.measure_repeats_at)),
+                            load=dict(frontend=LOAD_FRONTEND, sizes=dict(LOAD_SIZES), check=LOAD_CHECK_SECONDS))
+                       if case.measure else {}))
 
 
 PLUGIN = HaproxyPlugin()

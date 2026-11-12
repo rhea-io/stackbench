@@ -3,6 +3,7 @@ configuration, and the build-identity and link checks before any VM boots (moved
 benchmarks/haproxy/tests/runtime_selftest.py BudgetTests and BuildMatrixTests, and
 build_matrix.py build())."""
 import base64
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -16,13 +17,14 @@ from types import SimpleNamespace
 import unittest
 
 from selftest.support import ar_archive, elf_image
-from harness import plan as planning, plugins
+from harness import load, plan as planning, plugins
 from harness.process import Failure
 import stacks
 from stacks import native as stack_native
 
 HERE = Path(__file__).resolve().parent
-TEN = ["linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "fstack", "demikernel"]
+STACKS = ["linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "fstack", "demikernel", "ntcp"]
+RESETLESS = ("vpp", "seastar")
 RELEASE = bytes(range(256)) * 4
 RELEASE_SHA256 = hashlib.sha256(RELEASE).hexdigest()
 DEFAULT_NIX = f'''  version = "3.2.0";
@@ -46,17 +48,17 @@ class PlanTest(unittest.TestCase):
         self.host = SimpleNamespace(**type(self.plugin).budget.__globals__)
 
     def test_one_variant_per_supported_stack_and_two_owner_counts_each(self):
-        self.assertEqual([v.name for v in self.plugin.variants], TEN)
-        self.assertEqual([v.attribute for v in self.plugin.variants], [("benchmarks", "haproxy", s) for s in TEN])
+        self.assertEqual([v.name for v in self.plugin.variants], STACKS)
+        self.assertEqual([v.attribute for v in self.plugin.variants], [("benchmarks", "haproxy", s) for s in STACKS])
         cases = planning.make_cases(self.plugin, self.plugin.variants, [1, 2])
-        self.assertEqual(len(cases), 20)
+        self.assertEqual(len(cases), 22)
         refused = sorted(c.name for c in cases if c.kind == "refuse")
-        self.assertEqual(refused, sorted(f"{s}-2" for s in TEN if 2 not in stacks.supported_owners(s)))
+        self.assertEqual(refused, sorted(f"{s}-2" for s in STACKS if 2 not in stacks.supported_owners(s)))
         self.assertEqual(refused, ["demikernel-2", "fstack-2"])
         self.assertEqual(self.plugin.ports, (8001, 8002, 8080, 8081))
 
-    def test_iip_ntcp_stock_and_unknown_stacks_are_refused_by_name(self):
-        for name, message in (("iip", "does not support stack 'iip'"), ("ntcp", "does not support stack 'ntcp'"),
+    def test_iip_stock_and_unknown_stacks_are_refused_by_name(self):
+        for name, message in (("iip", "does not support stack 'iip'"),
                               ("stock", "unknown stack or variant 'stock'"),
                               ("lyco", "unknown stack or variant 'lyco'")):
             with self.subTest(name=name):
@@ -81,7 +83,7 @@ class PlanTest(unittest.TestCase):
 
     def test_budgets_are_the_sums_of_their_checks(self):
         h = self.host
-        for stack in TEN:
+        for stack in STACKS:
             checks = h.checks(stack)
             budget = h.budget(stack)
             captures = sum(h.capture_allowance(stack).values()) * h.CAPTURE_SECONDS
@@ -99,6 +101,67 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(h.TLS_DAEMON_SECONDS, stack_native.DAEMON_READY_SECONDS)
         self.assertEqual(h.capture_allowance("tas"), dict(haproxy=1, daemon=2))
         self.assertEqual(h.capture_allowance("vpp"), dict(haproxy=1))
+
+    def test_ntcp_judges_each_launchs_status_around_the_restart(self):
+        h = self.host
+        for stack in STACKS:
+            checks = list(h.checks(stack))
+            if stack != "ntcp":
+                self.assertNotIn("first-launch-status", checks)
+                self.assertNotIn("restart-snapshot", checks)
+                continue
+            # after the first launch is released and before the restart; before the restart's stop
+            self.assertEqual(checks[checks.index("release") + 1:][:2], ["first-launch-status", "restart"])
+            self.assertEqual(checks[checks.index("restart-exchange") + 1:][:2], ["restart-snapshot", "restart-stop"])
+            self.assertEqual(h.checks(stack)["restart-snapshot"], h.STEP_SECONDS + stack_native.NTCP_SNAPSHOT_SECONDS)
+            self.assertEqual(h.checks(stack)["first-launch-status"], h.STEP_SECONDS)
+        cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [1, 2, 4])}
+        self.assertEqual(sorted(name for name in cases if name.startswith("ntcp")), ["ntcp-1", "ntcp-2", "ntcp-4"])
+        self.assertTrue(all(cases[name].kind == "serve" for name in ("ntcp-1", "ntcp-2", "ntcp-4")))
+        self.assertEqual(self.plugin.budget(cases["ntcp-4"]).seconds("serve"),
+                         self.plugin.budget(cases["linux-4"]).seconds("serve") + 2 * h.STEP_SECONDS
+                         + stack_native.NTCP_SNAPSHOT_SECONDS)
+
+    def test_measured_cases_sweep_two_http_sizes_through_the_load_frontend(self):
+        h = self.host
+        p = peer()
+        cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [4])}
+        linux = cases["linux-4"]
+        self.assertTrue(self.plugin.measures(linux))
+        self.assertEqual(self.plugin.load_workloads, ("small", "16k"))
+        self.assertEqual(dict(h.LOAD_SIZES), dict(small=64, **{"16k": 16384}))
+        # not measured: no load root, no load frontend, no measure budget
+        self.assertEqual(self.plugin.case_roots(linux), ("guest",))
+        self.assertEqual(self.plugin.budget(linux).measure, 0)
+        config = self.plugin.guest_config(linux, {})
+        self.assertNotIn("measure", config)
+        self.assertNotIn("load", config)
+        self.assertNotIn(h.LOAD_FRONTEND, self.plugin.ports)
+        self.assertNotIn(h.LOAD_FRONTEND, list(h.FRONTENDS.values()) + list(h.UPSTREAMS.values()))
+        for name in ("linux-4", "ntcp-4"):
+            case = replace(cases[name], measure=True, measure_repeats=3,
+                           measure_repeats_at=((8, 8),), open_loop_rps=(("small", 1000.0),))
+            self.assertEqual(self.plugin.case_roots(case), ("guest", "load"))
+            seconds = h.LOAD_CHECK_SECONDS + h.CLIENT_GRACE + h.KILL_SECONDS + load.seconds(
+                2, repeats=3, fixed=1, at={8: 8})
+            self.assertEqual(self.plugin.budget(case).measure, seconds)
+            self.assertEqual(self.plugin.budget(case).seconds("serve", measure=True),
+                             self.plugin.budget(cases[name]).seconds("serve") + seconds)
+            config = self.plugin.guest_config(case, {})
+            self.assertEqual(config["measure"], load.settings(3, {"small": 1000.0}, {8: 8}))
+            self.assertEqual(config["load"], dict(frontend=h.LOAD_FRONTEND, sizes=dict(small=64, **{"16k": 16384}),
+                                                  check=h.LOAD_CHECK_SECONDS))
+        refusal = [c for c in planning.make_cases(self.plugin, self.plugin.variants, [2]) if c.kind == "refuse"]
+        self.assertTrue(refusal and not any(self.plugin.measures(c) for c in refusal))
+        # the load frontend: HTTP/1.1 to the upstream's HTTP listener, no session log
+        text = p.haproxy_config(4, "198.18.0.1", "198.18.0.2", log="/run/x.sock", load=h.LOAD_FRONTEND)
+        load_section = text[text.index("frontend load\n"):]
+        self.assertEqual(load_section, "frontend load\n    mode http\n    bind 198.18.0.1:8090\n    no log\n"
+                                       "    default_backend load\nbackend load\n    mode http\n"
+                                       "    server upstream 198.18.0.2:9080\n")
+        self.assertEqual(text[:text.index("frontend load\n")], p.haproxy_config(4, "198.18.0.1", "198.18.0.2",
+                                                                                 log="/run/x.sock"))
+        self.assertEqual(p.load_path(16384), "/c/load/fixed/16384")
 
     def test_traffic_budget_holds_every_case_deadline(self):
         h = self.host
@@ -260,7 +323,7 @@ class BuildTest(unittest.TestCase):
         (share / "release.json").write_text(json.dumps(dict(version="3.2.0", haproxy_version="3.2.0-e134140d282c",
                                                             date="2025/05/28", sha256=RELEASE_SHA256)))
         (share / "builds.json").write_text(json.dumps({s: dict(known_deviations=["fin-for-reset"] if s in (
-            "vpp", "seastar") else []) for s in TEN}))
+            RESETLESS) else []) for s in STACKS}))
         self.dpdk = self.tmp / "dpdk"
         (self.dpdk / "lib/pkgconfig").mkdir(parents=True)
         (self.dpdk / "lib/pkgconfig/libdpdk.pc").write_text("")
@@ -300,7 +363,7 @@ class BuildTest(unittest.TestCase):
         backend_libs = None if backend == "linux" else str(libs)
         build = dict(schema_version=1, backend=backend, version="3.2.0", release_sha256=RELEASE_SHA256,
                      backendLibs=backend_libs, custom_dpdk=str(self.dpdk),
-                     known_deviations=["fin-for-reset"] if backend in ("vpp", "seastar") else [])
+                     known_deviations=["fin-for-reset"] if backend in RESETLESS else [])
         build.update(info or {})
         (out / "share/haproxy/build.json").write_text(json.dumps(build))
         passthru = {} if backend == "linux" else dict(backendLibs=str(libs), custom_dpdk=str(self.dpdk))
@@ -310,7 +373,7 @@ class BuildTest(unittest.TestCase):
         return self.host.build_identity(self.cases[name], built, self.default_nix)
 
     def test_every_backend_passes_with_its_identity(self):
-        for backend in TEN:
+        for backend in STACKS:
             with self.subTest(backend=backend):
                 identity = self.check(f"{backend}-1", self.variant(backend))
                 self.assertEqual((identity["backend"], identity["version"]), (backend, "3.2.0"))
@@ -350,7 +413,11 @@ class BuildTest(unittest.TestCase):
                 ("fstack-1", dict(archive=("ff_init",)), "no backendLibs archive defines"),
                 ("tas-1", dict(symbols=("ff_socket",)), "also carries the fstack backend"),
                 ("seastar-1", dict(drop=("mux_seastar_error",)), "mux_seastar_error not defined"),
-                ("caladan-1", dict(symbols=("__wrap___errno_location",)), "__wrap___errno_location")):
+                ("caladan-1", dict(symbols=("__wrap___errno_location",)), "__wrap___errno_location"),
+                ("ntcp-1", dict(archive=("ntcp_mux_init",)), "no backendLibs archive defines"),
+                ("ntcp-2", dict(drop=("mux_ntcp_owners",)), "mux_ntcp_owners not defined"),
+                ("ntcp-1", dict(info=dict(known_deviations=["fin-for-reset"])), "installed build.json"),
+                ("linux-1", dict(symbols=("ntcp_mux_socket",)), "also carries the ntcp backend")):
             with self.subTest(case=name, changes=changes):
                 with self.assertRaisesRegex(ValueError, message):
                     self.check(name, self.variant(self.cases[name].stack, **changes))

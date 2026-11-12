@@ -3,16 +3,19 @@
 # upstream, the clients and the evalsync managers; bin/haproxy-test-gdb, the
 # debugger of the bounded diagnostic captures; the release facts of the pinned
 # source and each variant's known deviations, for the build-identity checks),
-# Caladan's worker-TLS probe (a case root of Caladan's cases) and the plugin's
-# own sandbox test: whole cases of the real Linux variant on loopback, and the
-# refusal of two owners by the owner-limit probe (a TEST BUILD).
-{ pkgs, evalsync, stack-executor, benchmarks }:
+# Caladan's worker-TLS probe (a case root of Caladan's cases), the measure-mode
+# load root: xylem (bin/xylem), and the plugin's own sandbox test: whole cases
+# of the real Linux variant on loopback, and the refusal of two owners by the
+# owner-limit probe (a TEST BUILD).
+{ pkgs, evalsync, stack-executor, benchmarks, xylem }:
 let
   inherit (pkgs) lib;
   haproxy = benchmarks.haproxy;
   # The variants (benchmarks/haproxy/default.nix), with their known deviations as evaluated.
-  variants = lib.filterAttrs (name: value: name != "stock" && lib.isDerivation value
-    && (value.stackbenchBackend or null) == name) haproxy;
+  variants = lib.filterAttrs
+    (name: value: name != "stock" && lib.isDerivation value
+      && (value.stackbenchBackend or null) == name)
+    haproxy;
   builds = pkgs.writeText "stackbench-haproxy-builds.json"
     (builtins.toJSON (lib.mapAttrs (_: value: { known_deviations = value.knownDeviations; }) variants));
 
@@ -54,4 +57,7 @@ let
 in
 {
   inherit guest workerTls selftest;
+
+  # xylem's package installs bin/xylem itself.
+  load = xylem;
 }

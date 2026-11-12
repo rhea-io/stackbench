@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -248,6 +249,9 @@ class FakeContext:
     def client_counters(self):
         return dict(rx_bytes=0, rx_packets=0, tx_bytes=0, tx_packets=0)
 
+    def measure_results(self, **fields):
+        self.results = dict(getattr(self, "results", {}), **fields)
+
 
 class ContextTest(Quiet):
     def context(self, **kwargs):
@@ -392,7 +396,7 @@ class HooksTest(ContextTest):
         """Every case stalls to its deadline; the lifecycle still runs in today's order, on
         Caladan with the kthreads' signal check after the cases and before the stop
         (runtime_selftest.py GuestTests and GuestCommandTests at fd8ed93c)."""
-        for stack in ("linux", "caladan"):
+        for stack in ("linux", "caladan", "ntcp"):
             with self.subTest(stack=stack):
                 ctx = self.context(stack=stack)
                 st = self.plugin.state(ctx)
@@ -428,13 +432,17 @@ class HooksTest(ContextTest):
                         patch.object(self.plugin, "restart", check("restart", launch)), \
                         patch.object(self.plugin, "run_case", run_case), \
                         patch.object(self.plugin, "data_path", check("data-path")), \
+                        patch.object(self.plugin, "first_launch_status", check("first-launch-status", "token")), \
+                        patch.object(self.plugin, "restart_snapshot", check("restart-snapshot")), \
                         patch.object(self.plugin, "stop_upstream", check("upstream-stop")):
                     result = self.plugin.client(ctx)
                     self.assertEqual(self.plugin.stop(ctx), [])
                     problems = self.plugin.verdict(ctx, result)
+                status = stack == "ntcp"
                 self.assertEqual(order, ["traffic"] + (["kthread-signals"] if stack == "caladan" else [])
-                                 + ["stop", "release", "restart", "restart-exchange", "stop", "release", "data-path",
-                                    "upstream-stop"])
+                                 + ["stop", "release"] + (["first-launch-status"] if status else [])
+                                 + ["restart", "restart-exchange"] + (["restart-snapshot"] if status else [])
+                                 + ["stop", "release", "data-path", "upstream-stop"])
                 # every stalled case is a problem, the lifecycle checks that ran are not (the
                 # checks before the traffic did not run here)
                 self.assertEqual(len([p for p in problems if "stalled to its deadline" in p]), 25)
@@ -513,6 +521,251 @@ class HooksTest(ContextTest):
         self.plugin.release(ctx, record, SimpleNamespace(proc=proc))
         self.assertEqual(record["engine_release"], "checked by the restart")
 
+
+
+class StatusFileTest(ContextTest):
+    """A stack's status file around HAProxy's restart (ntcp's shim, tests/stacks native): the
+    first launch judged on the case phase's snapshot before the restart, the request withdrawn,
+    then asked of the restarted owners again."""
+
+    def ntcp(self, flush=stack_native.NTCP_FLUSH):
+        status = self.tmp / f"ntcp-status-{len(list(self.tmp.iterdir()))}.json"
+        ctx = self.context(stack="ntcp", owners=2, native=dict(env={}, args=[], status=str(status), flush=flush))
+        return ctx, status
+
+    def test_the_first_launch_is_judged_on_the_case_phases_snapshot(self):
+        from selftest.test_stacks import TOKEN, finished, ntcp_status
+        ctx, path = self.ntcp()
+        path.write_text(json.dumps(ntcp_status(finished(), finished())))
+        stack_native.request_snapshot(ctx.native, TOKEN)
+        record = {}
+        self.assertEqual(self.plugin.first_launch_status(ctx, record), TOKEN)
+        self.assertEqual((record["token"], record["deviations"]), (TOKEN, []))
+        self.assertEqual(json.loads((ctx.out / "status-haproxy.json").read_text())["owners"], 2)
+        # withdrawn: the restarted owners do not answer it as they start
+        self.assertIsNone(stack_native.requested_snapshot(ctx.native))
+        # a dropped handoff of the measured launch fails it, as the case phase would
+        path.write_text(json.dumps(ntcp_status(finished(handoffs_dropped=3), finished())))
+        stack_native.request_snapshot(ctx.native, TOKEN)
+        with self.assertRaisesRegex(AssertionError, "ntcp owner 0: handoffs_dropped = 3"):
+            self.plugin.first_launch_status(ctx, {})
+        self.assertIsNone(stack_native.requested_snapshot(ctx.native))
+        with self.assertRaisesRegex(AssertionError, "asked the first launch for no counter snapshot"):
+            self.plugin.first_launch_status(ctx, {})
+        path.unlink()
+        with self.assertRaisesRegex(AssertionError, "the first launch wrote no status"):
+            self.plugin.first_launch_status(ctx, {})
+
+    def test_the_first_launch_is_judged_on_the_configurations_flush_mode(self):
+        from selftest.test_stacks import TOKEN, finished, ntcp_status
+        immediate = ntcp_status(finished(), finished())
+        immediate["flush"] = stack_native.NTCP_IMMEDIATE
+        # the immediate-flush diagnostic's status passes the first launch's check
+        ctx, path = self.ntcp(flush=stack_native.NTCP_IMMEDIATE)
+        path.write_text(json.dumps(immediate))
+        stack_native.request_snapshot(ctx.native, TOKEN)
+        self.assertEqual(self.plugin.first_launch_status(ctx, {}), TOKEN)
+        # and fails it where the configuration named the default mode
+        ctx, path = self.ntcp()
+        path.write_text(json.dumps(immediate))
+        stack_native.request_snapshot(ctx.native, TOKEN)
+        with self.assertRaisesRegex(AssertionError, "ntcp's status names flush mode 'immediate', the configuration "
+                                                    "'deferred'"):
+            self.plugin.first_launch_status(ctx, {})
+
+    def test_the_restarted_owners_are_asked_again(self):
+        from selftest.test_stacks import TOKEN, finished, ntcp_status
+        ctx, path = self.ntcp()
+        path.write_text(json.dumps(ntcp_status(dict(state="running"), dict(state="running"))))
+
+        def owners():
+            # the restarted owners answer the request once it is there
+            wait_for(lambda: stack_native.requested_snapshot(ctx.native) == TOKEN)
+            path.write_text(json.dumps(ntcp_status(finished(), finished())))
+
+        answering = threading.Thread(target=owners)
+        answering.start()
+        record = {}
+        self.plugin.restart_snapshot(ctx, record, TOKEN)
+        answering.join()
+        self.assertEqual((record["token"], record["unanswered"]), (TOKEN, []))
+        with patch.object(stack_native, "NTCP_SNAPSHOT_SECONDS", 0.2):
+            path.write_text(json.dumps(ntcp_status(finished(), finished(token="older"))))
+            with self.assertRaisesRegex(AssertionError, r"restarted owners \[1\] did not answer"):
+                self.plugin.restart_snapshot(ctx, {}, TOKEN)
+        with self.assertRaisesRegex(RuntimeError, "first-launch-status failed"):
+            self.plugin.restart_snapshot(ctx, {}, None)
+
+    def test_the_checks_record_their_results_and_fail_the_case(self):
+        from selftest.test_stacks import TOKEN, finished, ntcp_status
+        ctx, path = self.ntcp()
+        path.write_text(json.dumps(ntcp_status(finished(), dict(state="running"))))
+        stack_native.request_snapshot(ctx.native, TOKEN)
+        self.assertIsNone(self.plugin.phase(ctx, "first-launch-status", self.plugin.first_launch_status))
+        result = json.loads((ctx.out / "results/first-launch-status.json").read_text())
+        self.assertFalse(result["passed"])
+        self.assertIn("ntcp owner 1 did not finish (running): no counters", result["error"])
+
+
+class MeasureTest(ContextTest):
+    """measure() with the real upstream and load check, the load frontend stood in for by the
+    upstream's own HTTP listener (no HAProxy) and Xylem's sweep by a fake."""
+
+    def measured(self, stack="linux", owners=2):
+        ctx = self.context(stack=stack, owners=owners)
+        host_case = replace(CASES[f"{stack}-1"], owners=owners, name=f"{stack}-{owners}", measure=True)
+        ctx.case["measure"] = True
+        ctx.config = HOST.guest_config(host_case, {})
+        ctx.config["frontends"], ctx.config["upstreams"] = free_ports()
+        ctx.budget = HOST.budget(host_case)
+        self.assertTrue(self.plugin.phase(ctx, "upstream-start", self.plugin.start_upstream))
+        self.addCleanup(lambda: peer.control(self.plugin.state(ctx).control, dict(op="stop"), 5))
+        # the upstream's HTTP listener stands in for HAProxy's load frontend
+        ctx.config["load"]["frontend"] = ctx.config["upstreams"]["http"]
+        return ctx
+
+    def fake_sweep(self, served, completed):
+        """A Sweep that GETs <served> responses of each workload from the upstream and reports
+        <completed> requests in its one point."""
+        test = self
+
+        class Sweep:
+            def __init__(self, ctx, name, port):
+                self.ctx, self.name, self.port, self.points = ctx, name, port, []
+                test.sweeps.append(self)
+
+            def sweep(self, workloads):
+                self.workloads = workloads
+                with socket.create_connection((self.ctx.server_address, self.port), timeout=5) as sock:
+                    sock.setblocking(False)
+                    reader = peer.HttpReader(sock, time.monotonic() + 10)
+                    for workload in workloads:
+                        for _ in range(served):
+                            peer.send_bytes(sock, peer.http_request("GET", workload.config["path"]),
+                                            time.monotonic() + 10)
+                            body = reader.response(peer.LOAD_MAX_BYTES).body
+                            test.assertEqual(body, peer.load_body(workload.fields["response_bytes"]))
+                self.points = [dict(completed=completed)]
+                return []
+
+        self.sweeps = []
+        return Sweep
+
+    def test_the_load_check_then_the_sweep_the_upstream_answered(self):
+        ctx = self.measured()
+        load = self.module()["load"]
+        with patch.object(load, "Sweep", self.fake_sweep(served=5, completed=10)):
+            self.assertEqual(self.plugin.measure(ctx), [])
+        sweep, = self.sweeps
+        self.assertEqual((sweep.name, sweep.port), ("haproxy", ctx.config["upstreams"]["http"]))
+        self.assertEqual([(w.name, w.protocol, w.config, w.fields, w.pending) for w in sweep.workloads], [
+            ("small", "http", dict(method="GET", path="/c/load/fixed/64", host="haproxy.test"),
+             dict(response_bytes=64), 1),
+            ("16k", "http", dict(method="GET", path="/c/load/fixed/16384", host="haproxy.test"),
+             dict(response_bytes=16384), 1)])
+        st = self.plugin.state(ctx)
+        self.assertTrue(st.summary["load_check"]["passed"])
+        self.assertEqual(st.summary["load_check"]["result"]["upstream_requests"], 2)
+        self.assertEqual(tuple(st.summary["load_upstream"][key] for key in ("answered", "failed", "completed_windows")),
+                         (10, 0, 10))
+        # the load is counted, never recorded: no case records, nothing unexpected
+        stats = self.plugin.upstream_stats(ctx)
+        self.assertEqual((stats["cases"], stats["unexpected"]), (0, []))
+        self.assertEqual(stats["load"]["requests"], {"127.0.0.1": 12})
+        self.assertEqual(stats["load"]["bytes"]["127.0.0.1"] > 6 * 16384, True)
+
+    def test_responses_the_upstream_did_not_answer_are_a_problem(self):
+        ctx = self.measured()
+        load = self.module()["load"]
+        with patch.object(load, "Sweep", self.fake_sweep(served=1, completed=50)):
+            problems = self.plugin.measure(ctx)
+        self.assertEqual(problems, ["the upstream answered 2 load requests from HAProxy, fewer than the 50 Xylem "
+                                    "completed in its measured windows"])
+
+    def test_a_failing_load_check_stops_before_any_sweep(self):
+        ctx = self.measured()
+        ctx.config["load"]["frontend"] = free_ports()[0]["tcp"]
+        load = self.module()["load"]
+        with patch.object(load, "Sweep", self.fake_sweep(served=1, completed=1)):
+            problems = self.plugin.measure(ctx)
+        self.assertEqual(self.sweeps, [])
+        self.assertEqual(len(problems), 1)
+        self.assertRegex(problems[0], r"^load check: AssertionError: .*(ConnectionRefusedError|refused)")
+
+    def test_the_upstream_leaves_xylems_cpus_and_the_launch_waits_for_the_measurement(self):
+        ctx = self.measured()
+        self.assertEqual(self.plugin.peer_cpus(ctx), ([9, 10, 11], [13, 14, 15]))
+        self.assertEqual(self.plugin.frontend_ports(ctx), sorted(ctx.config["frontends"].values())
+                         + [ctx.config["load"]["frontend"]])
+        self.assertEqual(self.plugin.frontend_ports(self.context()), sorted(H.FRONTENDS.values()))
+        st = self.plugin.state(ctx)
+        st.config = self.plugin.write_config(ctx, 2)
+        self.assertIn(f"frontend load\n    mode http\n    bind 127.0.0.1:{ctx.config['load']['frontend']}\n",
+                      st.config.read_text())
+        self.assertNotIn("frontend load", self.plugin.write_config(self.context(), 2).read_text())
+        started = []
+        with patch.object(self.plugin, "start_sync", lambda ctx, launch, measuring, end: started.append(end)), \
+                patch.object(self.plugin, "start_upstream", lambda ctx, record: True):
+            self.plugin.prepare(ctx)
+        t = ctx.config["timings"]
+        self.assertEqual(started, [ctx.budget.client + ctx.budget.measure + ctx.budget.stop + t["evalsync_end"]])
+        self.assertGreater(ctx.budget.measure, 0)
+
+
+class LoadCheckTest(Quiet):
+    """haproxy_peer's load check against the real upstream on loopback, the upstream's HTTP
+    listener standing in for HAProxy."""
+
+    def upstream(self):
+        _, upstreams = free_ports()
+        control = self.tmp / "upstream.sock"
+        upstream = peer.Upstream("127.0.0.1", "127.0.0.1", dict(frontend={}, upstream=upstreams), control)
+        server = threading.Thread(target=upstream.serve, daemon=True)
+        server.start()
+        self.addCleanup(server.join, 10)
+        self.addCleanup(upstream.stop.set)
+        # the control socket is there from the start, the listeners once serve() runs
+        wait_for(lambda: "http" in upstream.listening)
+        return upstreams, control
+
+    def test_failed_load_requests_are_counted_and_the_last_ones_kept(self):
+        upstreams, control = self.upstream()
+        with socket.create_connection(("127.0.0.1", upstreams["http"]), timeout=5) as sock:
+            sock.setblocking(False)
+            reader = peer.HttpReader(sock, time.monotonic() + 10)
+            peer.send_bytes(sock, peer.http_request("GET", peer.load_path(64)), time.monotonic() + 10)
+            self.assertEqual(reader.response(peer.LOAD_MAX_BYTES).body, peer.load_body(64))
+        for _ in range(peer.LOAD_FAILURES_KEPT + 2):
+            with socket.create_connection(("127.0.0.1", upstreams["http"]), timeout=5) as sock:
+                # not a size: the upstream fails the request and closes
+                peer.send_bytes(sock, peer.http_request("GET", "/c/load/fixed/many"), time.monotonic() + 10)
+                peer.expect_closed(sock, time.monotonic() + 10)
+        wait_for(lambda: peer.control(str(control), dict(op="stats"), 5)["load"]["failed"].get("127.0.0.1")
+                 == peer.LOAD_FAILURES_KEPT + 2)
+        stats = peer.control(str(control), dict(op="stats"), 5)
+        self.assertEqual((stats["load"]["requests"], stats["cases"], stats["unexpected"]), ({"127.0.0.1": 1}, 0, []))
+        self.assertEqual(len(stats["load"]["failures"]), peer.LOAD_FAILURES_KEPT)
+        self.assertIn("ValueError", stats["load"]["failures"][-1]["error"])
+
+    def test_a_bad_size_or_no_frontend_fails(self):
+        upstreams, control = self.upstream()
+
+        def check(sizes, haproxy="127.0.0.1"):
+            output = self.tmp / "check.json"
+            args = argparse.Namespace(control=str(control), address="127.0.0.1", haproxy_address=haproxy,
+                                      port=upstreams["http"], sizes=sizes, seconds=5, output=output)
+            return peer.load_check_main(args), json.loads(output.read_text())
+
+        code, result = check("0,64,16384")
+        self.assertEqual((code, result["passed"], result["upstream_requests"]), (0, True, 3))
+        self.assertEqual([r["bytes"] for r in result["responses"]], [0, 64, 16384])
+        # nothing listening at HAProxy's address
+        code, result = check("64", haproxy="127.0.0.2")
+        self.assertEqual(code, 1)
+        self.assertIn("ConnectionRefusedError", result["error"])
+        code, result = check(str(peer.LOAD_MAX_BYTES + 1))
+        self.assertEqual(code, 1)
+        self.assertIn("load sizes", result["error"])
 
 
 class TrafficBudgetTest(ContextTest):

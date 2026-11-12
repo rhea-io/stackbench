@@ -8,14 +8,37 @@ The hooks run today's checks in today's order:
     server         HAProxy with 'nbthread' = the requested owners, the stack's native arguments
     ready          evalsync readiness and measurement, then the ready server's checks (ready)
     client         the traffic cases, each a client process (traffic, one result per case)
+    measure        a measured case: each load size once through the load frontend (load check),
+                   then Xylem's sweep of HTTP/1.1 keep-alive GETs through it (load.py), which
+                   the upstream must have answered
     stop           Caladan: kthread-signals; stop, release, restart, restart-exchange,
-                   restart-stop, restart-release
+                   restart-stop, restart-release; on a stack with a status file (ntcp) also
+                   first-launch-status after release and restart-snapshot before restart-stop
     verdict        data-path, upstream-stop; every check that did not pass is a problem
     refusal        the explicit rejection of the requested owners, no evalsync worker and no
                    upstream connection (unsupported-owners), upstream-stop
     cleanup        what is still running of the upstream, the diagnostics' summary
 Each check's result goes to cases/<name>/results/<check>.json with a top-level
 "passed"; haproxy.json holds the rest (diagnostics, session log, launches).
+
+A stack's status file (ntcp's shim, tests/stacks native) holds the owners'
+counters of the server running last. The case phase asks the measured
+launch's owners for a counter snapshot before stop() and judges the status
+file once stop() returned, by then the restarted server's: first-launch-status
+judges the first launch's stopped status on the case phase's snapshot as the
+case phase does (stack_native.status_problems), keeps it as
+status-haproxy.json, and withdraws the request so the restarted owners do not
+answer it as they start; restart-snapshot asks the restarted owners for it
+again before their stop, so the case phase judges their counters of the
+restart exchange.
+
+The measurement: Xylem (load.py) sends HTTP/1.1 keep-alive GETs of
+/c/load/fixed/<size> to the load frontend (host.py LOAD_FRONTEND, configured
+in measured cases only, logging nothing), which proxies them to the
+upstream's HTTP listener (haproxy_peer: counted per peer, not recorded). The
+upstream answering fewer requests than Xylem completed is a problem. Xylem's
+load threads take the first load.LOAD_THREADS peer CPUs: in a measured case
+the upstream runs on the peer CPUs after them.
 
 Diagnostics, which never change a result (haproxy_diagnostics): HAProxy logs one
 line per session to a receiver on a Unix datagram socket (a UDP one would be a
@@ -45,6 +68,7 @@ from stacks import native as stack_native
 import haproxy_caladan
 import haproxy_diagnostics
 import haproxy_peer
+import load
 
 HERE = Path(__file__).resolve().parent
 PEER = HERE / "haproxy_peer.py"
@@ -201,9 +225,15 @@ class Haproxy(GuestPlugin):
         return dict(frontend=ctx.config["frontends"], upstream=ctx.config["upstreams"])
 
     def peer_cpus(self, ctx):
-        """(client CPUs, upstream CPUs) of the peer CPUs (tests/stacks roles)."""
+        """(client CPUs, upstream CPUs) of the peer CPUs (tests/stacks roles); in a measured case the
+        upstream's leave Xylem's load threads theirs."""
         peer = ctx.cpus["peer"]
-        return peer[:CLIENT_CPUS], peer[CLIENT_CPUS:]
+        return peer[:CLIENT_CPUS], peer[load.LOAD_THREADS if ctx.case.get("measure") else CLIENT_CPUS:]
+
+    def frontend_ports(self, ctx):
+        """Every frontend port of the case's configuration, the load frontend's in a measured case."""
+        return sorted(ctx.config["frontends"].values()) + ([ctx.config["load"]["frontend"]]
+                                                            if ctx.case.get("measure") else [])
 
     def label(self, ctx):
         return f"{ctx.case['stack']} owners={ctx.case['owners']}"
@@ -438,7 +468,9 @@ class Haproxy(GuestPlugin):
         st = self.state(ctx)
         path = ctx.work / "haproxy.cfg"
         path.write_text(haproxy_peer.haproxy_config(owners, ctx.server_address, ctx.client_address, self.ports(ctx),
-                                                    log=st.receiver.target if st.receiver else None))
+                                                    log=st.receiver.target if st.receiver else None,
+                                                    load=ctx.config["load"]["frontend"] if ctx.case.get("measure")
+                                                    else None))
         return path
 
     def start_sync(self, ctx, launch, measuring, end):
@@ -470,7 +502,10 @@ class Haproxy(GuestPlugin):
         if self.phase(ctx, "upstream-start", self.start_upstream) is None:
             raise RuntimeError("the upstream did not start")
         if ctx.case["kind"] == "serve":
-            self.new_launch(ctx, "haproxy", t["ready"], ctx.budget.client + ctx.budget.stop + t["evalsync_end"])
+            # the measurement runs between the client phase and the stop
+            measure = ctx.budget.measure if ctx.case.get("measure") else 0
+            self.new_launch(ctx, "haproxy", t["ready"],
+                            ctx.budget.client + measure + ctx.budget.stop + t["evalsync_end"])
         else:
             # It must see no worker: stopped once the server exited (refusal()).
             self.new_launch(ctx, "unsupported-owners", t["reject"] + ctx.budget.refuse, t["evalsync_end"])
@@ -538,7 +573,7 @@ class Haproxy(GuestPlugin):
                 raise AssertionError(f"{tasks} threads for {owners} owners and the controller")
             if ctx.case["stack"] in stacks.KERNEL_SOCKETS:
                 # Reported ready: every owner already listens on every frontend.
-                frontends = sorted(ctx.config["frontends"].values())
+                frontends = self.frontend_ports(ctx)
                 listeners = kernel_listeners(proc.pid, ctx.server_address, frontends)
                 record["kernel_listeners"] = listeners
                 if len(listeners) != len(frontends) * owners:
@@ -592,7 +627,7 @@ class Haproxy(GuestPlugin):
         ctx.wait(proc, ctx.config["timings"]["reap"])
         record["processes_released"] = True
         if ctx.case["stack"] in stacks.KERNEL_SOCKETS:
-            for port in sorted(ctx.config["frontends"].values()):
+            for port in self.frontend_ports(ctx):
                 with socket.socket() as released:
                     released.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     released.bind((ctx.server_address, port))
@@ -752,6 +787,97 @@ class Haproxy(GuestPlugin):
             if total[direction + "_packets"] <= 0:
                 raise AssertionError("no client VF " + direction + " packet delta")
 
+    # -- measurement -------------------------------------------------------
+
+    def load_check(self, ctx, record):
+        """Each load size once through the load frontend: its bytes, and the upstream answered
+        exactly these requests from HAProxy (haproxy_peer load-check)."""
+        st = self.state(ctx)
+        l, t = ctx.config["load"], ctx.config["timings"]
+        output = ctx.work / "load-check.json"
+        output.unlink(missing_ok=True)
+        cpus, _ = self.peer_cpus(ctx)
+        argv = ctx.client_argv([self.python(ctx), "-B", str(PEER), "load-check", "--control", str(st.control),
+                                "--address", ctx.client_address, "--haproxy-address", ctx.server_address,
+                                "--port", str(l["frontend"]), "--sizes", ",".join(map(str, l["sizes"].values())),
+                                "--seconds", str(l["check"]), "--output", str(output)], cpus)
+        proc, log = ctx.start(argv, "load-check", env=base_environment())
+        record.update(argv=argv, log=str(log))
+        try:
+            code = ctx.wait(proc, l["check"] + t["client_grace"])
+        except Exception:
+            if proc.poll() is None:
+                kill(ctx, proc, t["signal_wait"])
+                raise AssertionError(f"the load check outlived its {l['check']} s")
+            raise
+        result = read_json(output)
+        record.update(exit_status=code, result=result)
+        if not (code == 0 and result and result.get("passed")):
+            raise AssertionError((result or {}).get("error") or f"exit status {code} without a result: {tail(log)}")
+
+    def measure(self, ctx):
+        st = self.state(ctx)
+        ctx.measure_results(points=[])
+        record = dict(passed=False)
+        st.summary["load_check"] = record
+        try:
+            self.load_check(ctx, record)
+            record["passed"] = True
+        except Exception as error:
+            record["error"] = describe(error)
+            return [f"load check: {record['error']}"]
+        workloads = [load.Workload(name, "http", dict(method="GET", path=haproxy_peer.load_path(size),
+                                                      host="haproxy.test"), dict(response_bytes=size))
+                     for name, size in ctx.config["load"]["sizes"].items()]
+        before = self.upstream_stats(ctx)["load"]
+        sweep = load.Sweep(ctx, "haproxy", ctx.config["load"]["frontend"])
+        problems = sweep.sweep(workloads)
+        after = self.upstream_stats(ctx)["load"]
+        # warmups and the windows of every point; a request the upstream did not answer was not proxied
+        completed = sum(point["completed"] for point in sweep.points)
+        answered = after["requests"].get(ctx.server_address, 0) - before["requests"].get(ctx.server_address, 0)
+        others = {peer: count for peer, count in after["requests"].items() if peer != ctx.server_address}
+        # recorded, no problem: a request HAProxy aborts as Xylem closes its connections fails here
+        failed = sum(after["failed"].values()) - sum(before["failed"].values())
+        st.summary["load_upstream"] = dict(before=before, after=after, answered=answered, failed=failed,
+                                           completed_windows=completed)
+        if answered < completed:
+            problems.append(f"the upstream answered {answered} load requests from HAProxy, fewer than the "
+                            f"{completed} Xylem completed in its measured windows")
+        if others != {peer: count for peer, count in before["requests"].items() if peer != ctx.server_address}:
+            problems.append(f"load requests reached the upstream from other peers than HAProxy: {others}")
+        return problems
+
+    # -- a stack's status file -----------------------------------------------
+
+    def first_launch_status(self, ctx, record):
+        """The stopped first launch's status, judged on the case phase's counter snapshot as the case
+        phase judges a status file, kept as status-haproxy.json; then the snapshot request is withdrawn."""
+        native = ctx.native
+        token = stack_native.requested_snapshot(native)
+        status = stack_native.server_status(native)
+        record.update(token=token, written=status is not None)
+        stack_native.withdraw_snapshot(native)
+        if status is None:
+            raise AssertionError("the first launch wrote no status")
+        save(ctx.out / "status-haproxy.json", status)
+        record.update(deviations=stack_native.status_deviations(status, token), tso=stack_native.tso(status))
+        if token is None:
+            raise AssertionError("the case phase asked the first launch for no counter snapshot")
+        problems = stack_native.status_problems(status, token, native["flush"])
+        if problems:
+            raise AssertionError("; ".join(problems))
+        return token
+
+    def restart_snapshot(self, ctx, record, token):
+        """The case phase's counter snapshot, asked of the restarted owners."""
+        if token is None:
+            raise RuntimeError("no snapshot token: first-launch-status failed")
+        status, waiting, seconds = stack_native.snapshot(ctx.native, token)
+        record.update(token=token, unanswered=waiting, seconds=seconds)
+        if waiting:
+            raise AssertionError(f"restarted owners {waiting} did not answer the counter snapshot")
+
     # -- lifecycle ---------------------------------------------------------
 
     def stop(self, ctx):
@@ -764,6 +890,8 @@ class Haproxy(GuestPlugin):
         sigs = (SIGTERM, SIGINT) if ctx.case["owners"] == 1 else (SIGINT, SIGTERM)
         self.phase(ctx, "stop", self.stop_launch, first, sigs[0])
         self.phase(ctx, "release", self.release, first)
+        status = "first-launch-status" in ctx.config["checks"]
+        token = self.phase(ctx, "first-launch-status", self.first_launch_status) if status else None
         again = self.phase(ctx, "restart", self.restart)
         if again is None:
             result = not_run(restart_case, "the restarted HAProxy did not become ready")
@@ -772,6 +900,8 @@ class Haproxy(GuestPlugin):
             result = self.run_case(ctx, again, restart_case, restart_case["seconds"],
                                    budget=ctx.config["checks"]["restart-exchange"])
             self.after_case(ctx, result)
+            if status:
+                self.phase(ctx, "restart-snapshot", self.restart_snapshot, token)
             self.phase(ctx, "restart-stop", self.stop_launch, again, sigs[1])
             self.phase(ctx, "restart-release", self.release, again)
         st.cases.append(result)
