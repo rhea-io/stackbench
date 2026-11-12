@@ -289,6 +289,7 @@
               iip = memcached.iip;
               fstack = memcached.fstack;
               demikernel = memcached.demikernel;
+              ntcp = memcached.ntcp;
               make = memcached.makeMemcached;
             };
           };

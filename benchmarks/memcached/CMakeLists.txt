@@ -127,7 +127,27 @@ endif()
 install(TARGETS memcached RUNTIME DESTINATION bin)
 
 include(CTest)
-if(BUILD_TESTING)
+if(BUILD_TESTING AND STACK_EXECUTOR_BACKEND STREQUAL "ntcp")
+  # ntcp's loopback-pair peer is an owner thread of the server's process: the
+  # client is one more worker there (tests/ntcp_loopback.c).
+  add_executable(memcached-ntcp-loopback $<TARGET_OBJECTS:memcached_objects> tests/ntcp_loopback.c)
+  target_compile_options(memcached-ntcp-loopback PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(memcached-ntcp-loopback PRIVATE memcached_objects Threads::Threads)
+  target_link_options(memcached-ntcp-loopback PRIVATE "LINKER:--wrap=stack_workers_start")
+  libevent_mux_configure_workers(memcached-ntcp-loopback)
+  set(MC_NTCP_RUN sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/ntcp-loopback.sh)
+  set(MC_NTCP_ARGS -U 0 -l 198.18.0.1 -p 11211 -m 64)
+  # Two owners and two memcached threads: every flow is served by its owner.
+  add_test(NAME memcached-ntcp-loopback COMMAND ${MC_NTCP_RUN} 0
+    "memcached ntcp loopback: 8 connections served set/get"
+    $<TARGET_FILE:memcached-ntcp-loopback> -t 2 ${MC_NTCP_ARGS})
+  # One memcached thread for two owners: the group is refused.
+  add_test(NAME memcached-ntcp-owners COMMAND ${MC_NTCP_RUN} 1
+    "Can't create workers: Operation not supported"
+    $<TARGET_FILE:memcached-ntcp-loopback> -t 1 ${MC_NTCP_ARGS})
+  set_tests_properties(memcached-ntcp-loopback memcached-ntcp-owners PROPERTIES TIMEOUT 90
+    ENVIRONMENT "NTCP_MUX_CONFIG=${CMAKE_CURRENT_SOURCE_DIR}/tests/ntcp-loopback.json")
+elseif(BUILD_TESTING)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_test(NAME memcached-native COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol.py $<TARGET_FILE:memcached>)

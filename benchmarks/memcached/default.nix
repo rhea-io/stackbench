@@ -17,7 +17,7 @@ let
       sanitizerArgs = if sanitizer != null then "-DUSE_SANITIZER=${sanitizer}" else "";
       inlineDebugInfo = backend == "ix" || pkgs.lib.strings.toLower build_type == "debug" || profiling;
     in
-    selectedStdenv.mkDerivation rec {
+    selectedStdenv.mkDerivation (finalAttrs: rec {
       pname = "memcached-${backend}";
       stackbenchBackend = backend;
       version = "1.6.39";
@@ -70,8 +70,18 @@ let
       # Caladan protocol tests need an externally provisioned runtime/NIC.
       doCheck = backend == "linux";
       checkPhase = ''
-        ctest --test-dir build --output-on-failure
+        ctest --test-dir build --output-on-failure --no-tests=error
       '';
+
+      passthru = pkgs.lib.optionalAttrs (backend == "ntcp") {
+        # memcached serving set/get over ntcp's in-process loopback-pair link,
+        # and refusing a thread count other than its owners; no NIC:
+        # nix build .#benchmarks.memcached.ntcp.tests.loopback
+        tests.loopback = finalAttrs.finalPackage.overrideAttrs (old: {
+          pname = "${old.pname}-loopback";
+          doCheck = true;
+        });
+      };
 
       meta = with pkgs.lib; {
         description = "Memcached in-memory cache daemon with evalsync support (stackbench CMake build)";
@@ -80,7 +90,7 @@ let
         platforms = platforms.linux;
         mainProgram = "memcached";
       };
-    };
+    });
 in
 {
   inherit makeMemcached;
@@ -96,6 +106,7 @@ in
   iip = makeMemcached { backend = "iip"; };
   fstack = makeMemcached { backend = "fstack"; };
   demikernel = makeMemcached { backend = "demikernel"; };
+  ntcp = makeMemcached { backend = "ntcp"; };
   debug = makeMemcached { build_type = "Debug"; };
   profile = makeMemcached { profiling = true; };
 }
