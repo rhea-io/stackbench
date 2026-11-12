@@ -1944,6 +1944,8 @@ void process_stat_settings(ADD_STAT add_stats, void *c) {
     APPEND_STAT("reqs_per_event", "%d", settings.reqs_per_event);
     APPEND_STAT("cas_enabled", "%s", settings.use_cas ? "yes" : "no");
     APPEND_STAT("tcp_backlog", "%d", settings.backlog);
+    /* Set on every accepted TCP connection, or memcached exits. */
+    APPEND_STAT("tcp_nodelay", "%s", "yes");
     APPEND_STAT("binding_protocol", "%s",
                 prot_text(settings.binding_protocol));
     APPEND_STAT("auth_enabled_sasl", "%s", settings.sasl ? "yes" : "no");
@@ -3070,6 +3072,18 @@ static void drive_machine(conn *c) {
                 fprintf(stderr, "setting O_NONBLOCK: %s\n", strerror(lem_errno()));
                 lem_close(sfd);
                 goto accept_done;
+            }
+            /* Nagle off on every stack, so that backends compare alike
+             * ("stats settings": tcp_nodelay). A stack that refuses it would
+             * serve with different latency: stop rather than serve. */
+            if (IS_TCP(c->transport)) {
+                int nodelay = 1;
+                if (lem_setsockopt(sfd, IPPROTO_TCP, TCP_NODELAY,
+                            &nodelay, sizeof(nodelay)) != 0) {
+                    fprintf(stderr, "setsockopt(TCP_NODELAY) on an accepted connection: %s\n",
+                            strerror(lem_errno()));
+                    exit(EXIT_FAILURE);
+                }
             }
 
             bool reject = false;

@@ -133,13 +133,14 @@ if(BUILD_TESTING AND STACK_EXECUTOR_BACKEND STREQUAL "ntcp")
   add_executable(memcached-ntcp-loopback $<TARGET_OBJECTS:memcached_objects> tests/ntcp_loopback.c)
   target_compile_options(memcached-ntcp-loopback PRIVATE -Wall -Wextra -Werror)
   target_link_libraries(memcached-ntcp-loopback PRIVATE memcached_objects Threads::Threads)
-  target_link_options(memcached-ntcp-loopback PRIVATE "LINKER:--wrap=stack_workers_start")
+  target_link_options(memcached-ntcp-loopback PRIVATE
+    "LINKER:--wrap=stack_workers_start,--wrap=lem_accept,--wrap=lem_read")
   libevent_mux_configure_workers(memcached-ntcp-loopback)
   set(MC_NTCP_RUN sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/ntcp-loopback.sh)
   set(MC_NTCP_ARGS -U 0 -l 198.18.0.1 -p 11211 -m 64)
   # Two owners and two memcached threads: every flow is served by its owner.
   add_test(NAME memcached-ntcp-loopback COMMAND ${MC_NTCP_RUN} 0
-    "memcached ntcp loopback: 8 connections served set/get"
+    "memcached ntcp loopback: 8 connections served set/get with TCP_NODELAY"
     $<TARGET_FILE:memcached-ntcp-loopback> -t 2 ${MC_NTCP_ARGS})
   # One memcached thread for two owners: the group is refused.
   add_test(NAME memcached-ntcp-owners COMMAND ${MC_NTCP_RUN} 1
