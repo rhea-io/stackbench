@@ -26,6 +26,7 @@
 
 #include "socket_mux.h"
 #include "socket_mux_worker.h"
+#include "utcp_stats.h"
 
 #define MAX_TMPBUF 1024
 #define PORTNUMLEN 32
@@ -596,6 +597,13 @@ struct utcp_thread_state {
     BACKEND_THREAD_INITIALIZER initializer;
 };
 
+/* Each owner's accepted connections (utcp_stats.h). */
+static uint64_t utcp_accepted[UTCP_STATS_OWNERS];
+
+uint64_t utcp_owner_accepted(unsigned owner) {
+    return owner < UTCP_STATS_OWNERS ? __atomic_load_n(&utcp_accepted[owner], __ATOMIC_RELAXED) : 0;
+}
+
 static const char utcp_thread_state_key;
 
 static struct utcp_thread_state *ensure_thread_init_barrier(void) {
@@ -616,6 +624,8 @@ static struct utcp_thread_state *ensure_thread_init_barrier(void) {
         }
         index++;
     }
+    /* A thread that is no SPDK core (index == the core count), as without EAL,
+     * is no owner: it counts no accepted connections. */
     state->index = index;
 #if !defined(USE_TAS)
     state->initializer.index = index;
@@ -847,6 +857,12 @@ static struct spdk_sock *utcp_sock_accept(struct spdk_sock *_sock) {
             }
         }
         return NULL;
+    }
+
+    if (state->index < UTCP_STATS_OWNERS) {
+        __atomic_store_n(&utcp_accepted[state->index],
+                         __atomic_load_n(&utcp_accepted[state->index], __ATOMIC_RELAXED) + 1,
+                         __ATOMIC_RELAXED);
     }
 
     struct sockaddr_in peer;

@@ -11,6 +11,9 @@
 
 #ifdef SOCKET_MUX
 #include <socket_mux.h>
+#include <pthread.h>
+#include <signal.h>
+#include "userspace_tcp/utcp_stats.h"
 #endif
 #include <evalsync.h>
 #ifdef SPDK_WORKER_EXECUTION
@@ -28,7 +31,152 @@ static int nvmf_run(int argc, char **argv);
 
 static void nvmf_usage(void) {}
 
-enum { SOCKET_MUX_OPTION_EXTRA_MAGIC_VAL = 317 };
+enum { SOCKET_MUX_OPTION_EXTRA_MAGIC_VAL = 317, OWNERS_OPTION_VAL = 318 };
+
+/* --owners: the reactors the target must run, one per stack owner (0: unchecked).
+ * Where the stack initialized EAL itself, SPDK takes that EAL's lcores and ignores
+ * its own core options: another count is refused before any reactor starts. */
+static unsigned g_owners;
+
+static int parse_owners(const char *arg) {
+    char *end;
+    unsigned long value;
+
+    errno = 0;
+    value = strtoul(arg, &end, 10);
+    if (errno || end == arg || *end || value == 0 || value > UINT32_MAX) {
+        fprintf(stderr, "nvmf: --owners %s is not a positive count\n", arg);
+        return -EINVAL;
+    }
+#ifdef SOCKET_MUX
+    /* utcp counts the accepted connections of this many owners (utcp_stats.h). */
+    if (value > UTCP_STATS_OWNERS) {
+        fprintf(stderr, "nvmf: --owners %s is above the %d owners utcp counts\n", arg, UTCP_STATS_OWNERS);
+        return -EINVAL;
+    }
+#endif
+    g_owners = value;
+    return 0;
+}
+
+#ifdef SOCKET_MUX
+/* The owners' statistics: where SPDK_MUX_STATS names a file, a thread of its own
+ * (signals blocked, not a reactor) rewrites it every OWNER_STATS_PERIOD_MS, and
+ * once more after the reactors stopped, with each owner's accepted connections
+ * so far (utcp_owner_accepted): {"owners": [{"accepted": N}, ...]}, in owner
+ * order, --owners of them. A rename replaces it whole. */
+#define OWNER_STATS_PERIOD_MS 500
+static struct {
+    const char *path;
+    pthread_t thread;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    int running, stop, warned;
+} owner_stats = {.mutex = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER};
+
+static int owner_stats_write(void) {
+    size_t length = strlen(owner_stats.path);
+    char *temporary = malloc(length + sizeof(".XXXXXX"));
+    int fd = -1, failed = 0;
+    FILE *f = NULL;
+
+    if (temporary != NULL) {
+        memcpy(temporary, owner_stats.path, length);
+        memcpy(temporary + length, ".XXXXXX", sizeof(".XXXXXX"));
+        fd = mkstemp(temporary);
+        f = fd < 0 ? NULL : fdopen(fd, "w");
+    }
+    if (f == NULL) {
+        failed = 1;
+        if (fd >= 0) {
+            close(fd);
+            unlink(temporary);
+        }
+    } else {
+        fchmod(fd, 0644);
+        fputs("{\"owners\": [", f);
+        for (unsigned i = 0; i < g_owners; ++i) {
+            fprintf(f, "%s{\"accepted\": %" PRIu64 "}", i ? ", " : "", utcp_owner_accepted(i));
+        }
+        fputs("]}\n", f);
+        failed = ferror(f);
+        if (fclose(f) != 0) {
+            failed = 1;
+        }
+        if (failed || rename(temporary, owner_stats.path) != 0) {
+            failed = 1;
+            unlink(temporary);
+        }
+    }
+    if (failed && !owner_stats.warned) {
+        owner_stats.warned = 1;
+        fprintf(stderr, "nvmf owners: cannot write %s: %s\n", owner_stats.path, strerror(errno));
+    }
+    free(temporary);
+    return failed ? -1 : 0;
+}
+
+static void *owner_stats_main(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&owner_stats.mutex);
+    while (!owner_stats.stop) {
+        pthread_mutex_unlock(&owner_stats.mutex);
+        owner_stats_write();
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_nsec += OWNER_STATS_PERIOD_MS * 1000000L;
+        until.tv_sec += until.tv_nsec / 1000000000L;
+        until.tv_nsec %= 1000000000L;
+        pthread_mutex_lock(&owner_stats.mutex);
+        while (!owner_stats.stop &&
+               pthread_cond_timedwait(&owner_stats.cond, &owner_stats.mutex, &until) == 0) {
+        }
+    }
+    pthread_mutex_unlock(&owner_stats.mutex);
+    return NULL;
+}
+
+/* Starts the writer, if SPDK_MUX_STATS names a file (it needs --owners), with
+ * every signal blocked: the target's signals stay with its own threads. */
+static int owner_stats_start(void) {
+    const char *path = getenv("SPDK_MUX_STATS");
+    sigset_t all, previous;
+    int ret;
+
+    if (path == NULL || *path == '\0') {
+        return 0;
+    }
+    if (g_owners == 0) {
+        fprintf(stderr, "nvmf owners: SPDK_MUX_STATS needs --owners\n");
+        return -1;
+    }
+    owner_stats.path = path;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, &previous);
+    ret = pthread_create(&owner_stats.thread, NULL, owner_stats_main, NULL);
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    if (ret != 0) {
+        fprintf(stderr, "nvmf owners: cannot start the statistics thread: %s\n", strerror(ret));
+        return -1;
+    }
+    owner_stats.running = 1;
+    return 0;
+}
+
+/* After the reactors stopped: stops the writer and writes the final counts. */
+static int owner_stats_finish(void) {
+    if (!owner_stats.running) {
+        return 0;
+    }
+    pthread_mutex_lock(&owner_stats.mutex);
+    owner_stats.stop = 1;
+    pthread_cond_signal(&owner_stats.cond);
+    pthread_mutex_unlock(&owner_stats.mutex);
+    pthread_join(owner_stats.thread, NULL);
+    owner_stats.running = 0;
+    return owner_stats_write();
+}
+#endif
 
 #ifdef SOCKET_MUX
 static char *socket_mux_option_str = NULL;
@@ -74,15 +222,27 @@ static int nvmf_parse_arg(int ch, char *arg) {
         socket_mux_option_str = strdup(arg);
         return 0;
     }
+    if (ch == OWNERS_OPTION_VAL) {
+        return parse_owners(arg);
+    }
     return 0;
 }
 #else
 static int nvmf_parse_arg(int ch, char *arg) {
+    if (ch == OWNERS_OPTION_VAL) {
+        return parse_owners(arg);
+    }
     return 0;
 }
 #endif
 
 static void nvmf_tgt_started(void *arg1) {
+    if (g_owners && spdk_env_get_core_count() != g_owners) {
+        SPDK_ERRLOG("nvmf: %u owners requested, SPDK runs %u reactors\n", g_owners,
+                    spdk_env_get_core_count());
+        spdk_app_stop(-EINVAL);
+        return;
+    }
     SPDK_WARNLOG("bench ready.\n");
     evalsync_ready();
     if (getenv("MEMZONE_DUMP") != NULL) {
@@ -97,6 +257,8 @@ int main(int argc, char **argv) {
     static struct option long_options[] = {{"socket-mux-extras",
                                             required_argument, NULL,
                                             SOCKET_MUX_OPTION_EXTRA_MAGIC_VAL},
+                                           {"owners", required_argument, NULL,
+                                            OWNERS_OPTION_VAL},
                                            {0, 0, 0, 0}};
 
     evalsync_init_env();
@@ -127,8 +289,20 @@ static int nvmf_run(int argc, char **argv) {
     if (spdk_sock_set_default_impl("utcp") != 0) {
         return 1;
     }
-    /* The mux may own EAL (IX/TAS); Linux/Lyco normally leave it to SPDK. */
+    /* The mux may own EAL (IX/TAS/ntcp); Linux/Lyco normally leave it to SPDK. */
     opts.external_dpdk_init = rte_lcore_count() != 0;
+    fprintf(stderr, "nvmf: EAL %s\n", opts.external_dpdk_init ?
+            "initialized by the stack: its lcores are the reactors, SPDK's core and memory options do not apply" :
+            "initialized by SPDK");
+    if (opts.external_dpdk_init && g_owners && spdk_env_get_core_count() != g_owners) {
+        fprintf(stderr, "nvmf: %u owners requested, the stack's EAL runs %u lcores\n", g_owners,
+                spdk_env_get_core_count());
+        evalsync_fini();
+#ifndef SPDK_NATIVE_BATCH
+        mux_fini();
+#endif
+        return 1;
+    }
 #endif
 
 #ifdef SPDK_WORKER_EXECUTION
@@ -144,9 +318,19 @@ static int nvmf_run(int argc, char **argv) {
     if (rc != 0) goto native_done;
 #endif
 
+#ifdef SOCKET_MUX
+    rc = owner_stats_start();
+    if (rc != 0) goto stats_failed;
+#endif
     /* Blocks until the application is exiting */
     rc = spdk_app_start(&opts, nvmf_tgt_started, NULL);
     spdk_app_fini();
+#ifdef SOCKET_MUX
+    if (owner_stats_finish() != 0 && rc == 0) {
+        rc = -1;
+    }
+stats_failed:
+#endif
 #ifdef SPDK_NATIVE_EXECUTION
 native_done:
 #endif
