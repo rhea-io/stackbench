@@ -1,0 +1,774 @@
+"""SPDK's guest side: the NVMe/TCP client's layouts against SPDK v23.05's structures, the client
+against a fake target (the gate, a wrong read, reads completed by a CapsuleResp, a wrong namespace,
+no target), spdk_nvmf_perf's output, the verdicts, the target's configuration, the measurement's
+readback-compare run, Xylem workloads, placement and parity points, and whole cases through the
+guest's real case phase with the fake target (a gate, a wrong read, a refusal, a measurement with a
+fake Xylem and a fake spdk_nvmf_perf)."""
+from dataclasses import asdict, replace
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from selftest import profile_toml
+from selftest.support import FakeGuest, case_spec, guest_root
+
+import case
+import load
+from harness import plan as planning, plugins
+import stacks
+
+HERE = Path(__file__).resolve().parent
+GUEST = case.load_plugin(HERE / "guest.py")
+guest_module = SimpleNamespace(**type(GUEST).server.__globals__)
+import spdk_client as client  # noqa: E402  (next to guest.py)
+
+HOST = plugins.load("spdk")
+CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4])}
+NQN = "nqn.2016-06.io.spdk:stackbench"
+
+# A fake nvmf_tgt_userspace: `--owners N --rpc-socket S --config C` (the listener, namespace and
+# subsystem from C), N owners named in turn by the accepted connections, each with a poll group
+# counting its I/O queue pairs and completed I/O; NVMe/TCP as SPDK's target speaks it to the client:
+# ICResp (MAXH2CDATA 64 KiB), Fabrics Connect, Property Get/Set (CSTS.RDY once CC.EN), Identify,
+# writes in capsule or by R2T and reads by C2HData (a read over 8 KiB in two PDUs; the last with
+# SUCCESS unless FAKE_NO_SUCCESS, then a CapsuleResp); JSON-RPC nvmf_get_subsystems,
+# framework_get_reactors and nvmf_get_stats; SPDK_MUX_STATS rewritten (by a rename) every 0.1 s.
+# FAKE_STACK_LCORES: the stack's EAL lcores (refused if not N, as nvmf_main.c); FAKE_CORRUPT: every
+# read returns a changed byte; FAKE_BLOCKS: the namespace's blocks; FAKE_ONE_OWNER: owner 0 accepts
+# every connection; FAKE_REACTORS: the reactors framework_get_reactors names; exit 0 on SIGINT.
+FAKE_TARGET = textwrap.dedent(f'''\
+    import json, os, signal, socket, struct, sys, threading, time
+    sys.path.insert(0, {str(HERE)!r})
+    import spdk_client as c
+    args = sys.argv[1:]
+    value = lambda flag: args[args.index(flag) + 1]
+    owners = int(value("--owners"))
+    lcores = int(os.environ.get("FAKE_STACK_LCORES", owners))
+    if lcores != owners:
+        print("nvmf: EAL initialized by the stack: its lcores are the reactors", file=sys.stderr, flush=True)
+        print(f"nvmf: {{owners}} owners requested, the stack's EAL runs {{lcores}} lcores", file=sys.stderr, flush=True)
+        sys.exit(1)
+    print("nvmf: EAL initialized by SPDK", file=sys.stderr, flush=True)
+    config = json.load(open(value("--config")))
+    calls = {{call["method"]: call["params"] for s in config["subsystems"] for call in s["config"]}}
+    listen = calls["nvmf_subsystem_add_listener"]["listen_address"]
+    nqn = calls["nvmf_create_subsystem"]["nqn"]
+    malloc = calls["bdev_malloc_create"]
+    blocks = int(os.environ.get("FAKE_BLOCKS", malloc["num_blocks"]))
+    block_size = malloc["block_size"]
+    in_capsule = calls["nvmf_create_transport"]["in_capsule_data_size"]
+    lock = threading.Lock()
+    groups = [dict(name=f"nvmf_tgt_poll_group_{{i:03}}", admin_qpairs=0, io_qpairs=0, completed_nvme_io=0)
+              for i in range(owners)]
+    accepted = [0] * owners
+    data, enabled = {{}}, set()
+
+    def write_stats(path):
+        while True:
+            with lock:
+                text = json.dumps({{"owners": [{{"accepted": n}} for n in accepted]}})
+            with open(path + ".tmp", "w") as f:
+                f.write(text)
+            os.rename(path + ".tmp", path)
+            time.sleep(0.1)
+
+    def answer(request):
+        method = request["method"]
+        if method == "nvmf_get_subsystems":
+            return [dict(nqn=nqn, listen_addresses=[dict(trtype="TCP", adrfam="IPv4", traddr=listen["traddr"],
+                                                          trsvcid=listen["trsvcid"])])]
+        if method == "framework_get_reactors":
+            reactors = int(os.environ.get("FAKE_REACTORS", owners))
+            return dict(tick_rate=1, reactors=[dict(lcore=i) for i in range(reactors)])
+        if method == "nvmf_get_stats":
+            with lock:
+                return dict(tick_rate=1, poll_groups=[dict(g) for g in groups])
+        raise KeyError(method)
+
+    def rpc_server(path):
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(path)
+        server.listen(8)
+        while True:
+            conn, _ = server.accept()
+            with conn:
+                request = json.loads(conn.recv(65536))
+                try:
+                    response = dict(jsonrpc="2.0", id=request["id"], result=answer(request))
+                except KeyError as error:
+                    response = dict(jsonrpc="2.0", id=request["id"], error=dict(code=-32601, message=str(error)))
+                conn.sendall(json.dumps(response).encode())
+
+    def receive(conn, size):
+        out = b""
+        while len(out) < size:
+            chunk = conn.recv(size - len(out))
+            if not chunk:
+                raise EOFError
+            out += chunk
+        return out
+
+    def pdu(conn):
+        head = receive(conn, 8)
+        kind, flags, hlen, pdo, plen = c.COMMON.unpack(head)
+        whole = head + receive(conn, plen - 8)
+        return kind, flags, whole[:hlen], whole[pdo:] if pdo else b""
+
+    def respond(conn, cid, dw0=0, status=0):
+        cqe = struct.pack("<IIHHHH", dw0, 0, 0, 0, cid, status << 1)
+        conn.sendall(c.common(c.CAPSULE_RESP, 0, 24, 0, 24) + cqe)
+
+    def serve(conn, owner):
+        state = dict(qid=None, cc=0)
+        try:
+            kind, _, _, _ = pdu(conn)
+            assert kind == c.IC_REQ
+            conn.sendall(c.common(c.IC_RESP, 0, 128, 0, 128) + struct.pack("<HBBI", 0, 0, 0, 65536) + bytes(112))
+            while True:
+                kind, flags, header, payload = pdu(conn)
+                assert kind == c.CAPSULE_CMD, kind
+                sqe = header[8:72]
+                opcode, psdt, cid = struct.unpack_from("<BBH", sqe, 0)
+                assert psdt == c.PSDT_SGL
+                length, sgl_type = struct.unpack_from("<I", sqe, 32)[0], sqe[39]
+                if opcode == c.OPC_FABRIC:
+                    fctype = sqe[4]
+                    if fctype == c.FCTYPE_CONNECT:
+                        recfmt, qid, sqsize = struct.unpack_from("<HHH", sqe, 40)
+                        assert sgl_type == c.SGL_IN_CAPSULE and len(payload) == 1024, (sgl_type, len(payload))
+                        cntlid = struct.unpack_from("<H", payload, 16)[0]
+                        subnqn = payload[256:512].rstrip(b"\\0").decode()
+                        if subnqn != nqn or (qid == 0) != (cntlid == 0xFFFF):
+                            respond(conn, cid, status=0x182)
+                            continue
+                        if qid > 0 and 1 not in enabled:
+                            respond(conn, cid, status=0x182)
+                            continue
+                        state["qid"] = qid
+                        with lock:
+                            groups[owner]["admin_qpairs" if qid == 0 else "io_qpairs"] += 1
+                        respond(conn, cid, dw0=1)
+                    elif fctype == c.FCTYPE_PROPERTY_SET:
+                        ofst, val = struct.unpack_from("<IQ", sqe, 44)
+                        if ofst == c.CC and val & 1:
+                            enabled.add(1)
+                        respond(conn, cid)
+                    elif fctype == c.FCTYPE_PROPERTY_GET:
+                        ofst = struct.unpack_from("<I", sqe, 44)[0]
+                        respond(conn, cid, dw0=1 if ofst == c.CSTS and 1 in enabled else 0)
+                    continue
+                if opcode == c.OPC_IDENTIFY:
+                    page = bytearray(4096)
+                    if struct.unpack_from("<I", sqe, 40)[0] == c.CNS_CONTROLLER:
+                        page[77] = 5
+                        struct.pack_into("<I", page, 1792, (in_capsule + 64) // 16)
+                    else:
+                        struct.pack_into("<Q", page, 0, blocks)
+                        page[128 + 2] = block_size.bit_length() - 1
+                    send_read(conn, cid, bytes(page))
+                    continue
+                slba = struct.unpack_from("<Q", sqe, 40)[0]
+                nlb = struct.unpack_from("<H", sqe, 48)[0] + 1
+                size = nlb * block_size
+                if opcode == c.OPC_WRITE:
+                    if sgl_type == c.SGL_IN_CAPSULE:
+                        assert len(payload) == size <= in_capsule
+                        body = payload
+                    else:
+                        assert sgl_type == c.SGL_TRANSPORT and length == size > in_capsule
+                        conn.sendall(c.common(c.R2T, 0, 24, 0, 24) + struct.pack("<HHIII", cid, 7, 0, size, 0))
+                        body = bytearray()
+                        while len(body) < size:
+                            kind, flags, header, chunk = pdu(conn)
+                            assert kind == c.H2C_DATA
+                            cccid, ttag, datao, datal = struct.unpack_from("<HHII", header, 8)
+                            assert (cccid, ttag, datao) == (cid, 7, len(body)) and datal <= 65536
+                            body += chunk[:datal]
+                            assert bool(flags & c.LAST_PDU) == (len(body) == size)
+                    for i in range(nlb):
+                        data[slba + i] = bytes(body[i * block_size:(i + 1) * block_size])
+                    with lock:
+                        groups[owner]["completed_nvme_io"] += 1
+                    respond(conn, cid)
+                elif opcode == c.OPC_READ:
+                    body = bytearray(b"".join(data.get(slba + i, bytes(block_size)) for i in range(nlb)))
+                    if os.environ.get("FAKE_CORRUPT"):
+                        body[size // 2] ^= 0xFF
+                    with lock:
+                        groups[owner]["completed_nvme_io"] += 1
+                    send_read(conn, cid, bytes(body))
+        except (EOFError, OSError):
+            pass
+        finally:
+            conn.close()
+
+    def send_read(conn, cid, body):
+        parts = [body[:len(body) // 2], body[len(body) // 2:]] if len(body) > 8192 else [body]
+        success = not os.environ.get("FAKE_NO_SUCCESS")
+        offset = 0
+        for i, part in enumerate(parts):
+            last = i == len(parts) - 1
+            flags = (c.LAST_PDU | (c.SUCCESS if success else 0)) if last else 0
+            conn.sendall(c.common(c.C2H_DATA, flags, 24, 24, 24 + len(part))
+                         + struct.pack("<HHIII", cid, 0, offset, len(part), 0) + part)
+            offset += len(part)
+        if not success:
+            respond(conn, cid)
+
+    if os.environ.get("SPDK_MUX_STATS"):
+        threading.Thread(target=write_stats, args=(os.environ["SPDK_MUX_STATS"],), daemon=True).start()
+    threading.Thread(target=rpc_server, args=(value("--rpc-socket"),), daemon=True).start()
+    signal.signal(signal.SIGINT, lambda *_: os._exit(0))
+    listener = socket.create_server((listen["traddr"], int(listen["trsvcid"])))
+    print("[2026-11-12 00:00:00.000000] nvmf_main.c: 300:nvmf_tgt_started: *WARNING*: bench ready.",
+          file=sys.stderr, flush=True)
+    count = 0
+    while True:
+        conn, _ = listener.accept()
+        owner = 0 if os.environ.get("FAKE_ONE_OWNER") else count % owners
+        with lock:
+            accepted[owner] += 1
+        threading.Thread(target=serve, args=(conn, owner), daemon=True).start()
+        count += 1
+''')
+
+# spdk_nvmf_perf's output, printed by nvmf_perf.c's own printf formats (print_periodic_performance,
+# print_performance) from a C program with these values: two workers, then the Total row; the table
+# twice, as nvmf_perf.c prints it (work_fn at the window's end, main once every worker returned), the
+# second with a few more completions (as a real run on 127.0.0.1 printed 674095.33, then 674108.13 IOPS).
+PERF_TABLE = (
+    "========================================================\n"
+    + " " * 115 + "Latency(us)\n"
+    "Device Information                                                             :       IOPS      MiB/s    Average"
+    "        min        max\n"
+    "TCP (addr:198.18.0.1 subnqn:nqn.2016-06.io.spdk:stackbench) NSID 1 from core  0:  118302.13     462.12     135.21"
+    "      41.07    2210.35\n"
+    "TCP (addr:198.18.0.1 subnqn:nqn.2016-06.io.spdk:stackbench) NSID 1 from core  1:  116144.70     453.69     137.72"
+    "      39.88    1990.02\n"
+    "========================================================\n"
+    "Total                                                                          :  234446.83     915.81     136.46"
+    "      39.88    2210.35\n")
+PERF_OUTPUT = ("Initialization complete. Launching workers.\n"
+               "[warmup]    123456 IOPS,   482.25 MiB/s\r   234567 IOPS,   916.28 MiB/s\r"
+               + PERF_TABLE.replace("118302.13     462.12", "118300.02     462.11")
+               .replace("234446.83     915.81", "234444.72     915.80")
+               + PERF_TABLE + "\n")
+
+# A fake spdk_nvmf_perf: PERF_OUTPUT on its standard output, its argv in FAKE_PERF_ARGV (a file).
+FAKE_PERF = textwrap.dedent(f'''\
+    import json, os, sys
+    if os.environ.get("FAKE_PERF_ARGV"):
+        with open(os.environ["FAKE_PERF_ARGV"], "a") as f:
+            f.write(json.dumps(sys.argv[1:]) + "\\n")
+    sys.stdout.write({PERF_OUTPUT!r})
+''')
+
+SEND_LAG = dict(sample_count=10, mean_us=3.0, p99_us=9.0, max_us=12.0, late_threshold_us=100.0)
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def xylem_result(profile, throughput=100.0, mean=2.0):
+    group = profile["traffic_groups"][0]
+    return {"experiment": dict(actual_load_loop_start_unix_us=1700000000000000,
+                               actual_load_loop_end_unix_us=1700000030000000),
+            "verdict": "pass", "validity": [], "thresholds": [],
+            "global": dict(throughput_rps=throughput, latency=dict(p50_us=1, p99_us=2, p999_us=3, mean_us=mean),
+                           send_lag=SEND_LAG,
+                           requests=dict(sent=10, completed=10, errors=0, timed_out=0, failed=0, late_sends=0,
+                                         unsent=0, unsent_capped=False)),
+            "traffic_groups": [dict(name=group["name"],
+                                    dispatch=group["traffic_policy"].get("dispatch", "connection"))],
+            "worker_threads": [{"thread_id": t, "memory_policy": "none", "memory_nodes": []}
+                               for t in group["threads"]]}
+
+
+def target_files(tmp, port, blocks=4096):
+    """A target configuration (guest.target_config on loopback) and an RPC socket path in `tmp`."""
+    config = HOST.guest_config(CASES["linux-1"], {})
+    config.update(port=port, blocks=blocks)
+    path = Path(tmp) / "config.json"
+    path.write_text(json.dumps(guest_module.target_config(config, "127.0.0.1")))
+    return config, path
+
+
+class FakeTarget:
+    def __init__(self, tmp, owners, env=None, blocks=4096):
+        self.port = free_port()
+        self.config, config = target_files(tmp, self.port, blocks)
+        script = Path(tmp) / "target.py"
+        script.write_text(FAKE_TARGET)
+        self.rpc = Path(tmp) / "rpc.sock"
+        self.proc = subprocess.Popen([sys.executable, str(script), "--owners", str(owners), "--rpc-socket",
+                                      str(self.rpc), "--config", str(config)], env={**os.environ, **(env or {})})
+        end = time.monotonic() + 10
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+                return
+            except OSError:
+                if time.monotonic() > end:
+                    raise
+
+    def stop(self):
+        self.proc.kill()
+        self.proc.wait()
+
+
+class LayoutTest(unittest.TestCase):
+    """The client's PDUs and entries against SPDK v23.05's include/spdk/nvmf_spec.h and nvme_spec.h
+    (offsets and sizes printed by a C program over those headers)."""
+
+    def test_pdus(self):
+        icreq = client.ic_req()
+        self.assertEqual(len(icreq), 128)
+        self.assertEqual(icreq[:16], bytes([0, 0, 128, 0, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+        self.assertEqual((client.IC_REQ, client.IC_RESP, client.H2C_TERM_REQ, client.C2H_TERM_REQ,
+                          client.CAPSULE_CMD, client.CAPSULE_RESP, client.H2C_DATA, client.C2H_DATA, client.R2T),
+                         (0, 1, 2, 3, 4, 5, 6, 7, 9))
+        self.assertEqual((client.HDGSTF, client.DDGSTF, client.LAST_PDU, client.SUCCESS), (1, 2, 4, 8))
+        self.assertEqual((client.CMD_HLEN, client.RSP_HLEN, client.DATA_HLEN), (72, 24, 24))
+
+    def test_entries(self):
+        entry = client.sqe(client.OPC_WRITE, 0x1234, nsid=1, descriptor=client.sgl(client.SGL_TRANSPORT, 65536),
+                           cdw10=0x89ABCDEF, cdw11=0x01, cdw12=15)
+        self.assertEqual(len(entry), 64)
+        self.assertEqual(struct.unpack_from("<BBHI", entry, 0), (1, 0x40, 0x1234, 1))
+        # dptr at 24: address, length, 3 reserved, type << 4 | subtype (Transport Data Block, transport)
+        self.assertEqual(struct.unpack_from("<QI", entry, 24), (0, 65536))
+        self.assertEqual(entry[39], 0x5A)
+        self.assertEqual(struct.unpack_from("<III", entry, 40), (0x89ABCDEF, 1, 15))
+        self.assertEqual(client.sgl(client.SGL_IN_CAPSULE, 4096)[15], 0x01)
+        connect = client.connect_command(7, 3, 16, client.sgl(client.SGL_IN_CAPSULE, 1024))
+        self.assertEqual((connect[0], connect[4]), (0x7F, 1))
+        self.assertEqual(struct.unpack_from("<HHHBxI", connect, 40), (0, 3, 15, 0, 0))
+        data = client.connect_data(0xFFFF, NQN)
+        self.assertEqual(len(data), 1024)
+        self.assertEqual(struct.unpack_from("<H", data, 16)[0], 0xFFFF)
+        self.assertEqual(data[256:256 + len(NQN)], NQN.encode())
+        self.assertEqual(data[512:512 + len(client.HOSTNQN)], client.HOSTNQN.encode())
+        get = client.property_command(9, client.CSTS, 4)
+        self.assertEqual((get[4], get[40], struct.unpack_from("<I", get, 44)[0]), (4, 0, 0x1C))
+        put = client.property_command(9, client.CC, 4, client.CC_ENABLE)
+        self.assertEqual((put[4], struct.unpack_from("<IQ", put, 44)), (0, (0x14, 0x460001)))
+        cqe = struct.pack("<IIHHHH", 0, 0, 0, 0, 1, (0x1 << 8 | 0x82) << 1 | 1)
+        self.assertEqual(client.status_of(cqe), (1, 0x82))
+        self.assertEqual((client.MDTS_AT, client.IOCCSZ_AT, client.FLBAS_AT, client.LBAF_AT), (77, 1792, 26, 128))
+
+    def test_patterns_and_regions(self):
+        self.assertEqual(len(client.pattern(0, 0, 0, 4096)), 4096)
+        self.assertNotEqual(client.pattern(0, 0, 0, 4096), client.pattern(1, 0, 0, 4096))
+        self.assertNotEqual(client.pattern(0, 0, 0, 4096), client.pattern(0, 1, 0, 4096))
+        self.assertNotEqual(client.pattern(0, 0, 0, 4096), client.pattern(0, 0, 1, 4096))
+        writes = client.plan(1, 2, 128, 4096, 262144, 4)
+        self.assertEqual(writes[0][0], (1 * 4 + 2) * 128)
+        self.assertEqual([size for _, size in writes], list(client.WRITES))
+        self.assertLessEqual(writes[-1][0] + writes[-1][1] // 4096, (1 * 4 + 2 + 1) * 128)
+        with self.assertRaises(client.NvmeError):
+            client.plan(0, 0, 16, 4096, 262144, 1)
+
+
+class ClientTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def target(self, owners, env=None, blocks=4096):
+        fake = FakeTarget(self.tmp, owners, env, blocks)
+        self.addCleanup(fake.stop)
+        return fake
+
+    def run_integrity(self, fake, qpairs, attempt=0):
+        return client.integrity("127.0.0.1", fake.port, NQN, qpairs, attempt, 4096, 4096, 128, 5)
+
+    def test_a_good_target(self):
+        fake = self.target(4)
+        record = self.run_integrity(fake, 4)
+        self.assertEqual(record["problems"], [])
+        self.assertEqual((record["qpairs"], len(record["ports"]), record["mismatches"]), (4, 4, 0))
+        self.assertEqual((record["writes"], record["reads"]), (4 * len(client.WRITES), 4 * len(client.WRITES)))
+        self.assertEqual((record["in_capsule_writes"], record["r2t_writes"]), (4 * 8, 4 * 3))
+        self.assertEqual((record["in_capsule"], record["mdts"], record["maxh2cdata"]), (4096, 5, 65536))
+        self.assertEqual(record["namespace"], dict(blocks=4096, block_size=4096))
+        stats = guest_module.rpc(fake.rpc, "nvmf_get_stats")
+        self.assertEqual(guest_module.served_groups(stats), [0, 1, 2, 3])
+        self.assertEqual(sum(g["io_qpairs"] for g in stats["poll_groups"]), 4)
+        self.assertEqual(client.main(["probe", "--host", "127.0.0.1", "--port", str(fake.port), "--timeout", "2"]), 0)
+
+    def test_reads_completed_by_a_capsule_response(self):
+        record = self.run_integrity(self.target(1, dict(FAKE_NO_SUCCESS="1")), 2)
+        self.assertEqual((record["problems"], record["mismatches"]), ([], 0))
+
+    def test_a_wrong_read(self):
+        record = self.run_integrity(self.target(2, dict(FAKE_CORRUPT="1")), 2)
+        self.assertEqual(record["mismatches"], 2 * len(client.WRITES))
+        self.assertEqual(record["problems"][0], "I/O queue 1: the read of 4096 bytes at LBA 0 differs from the write "
+                                                "at byte 2048")
+
+    def test_another_namespace(self):
+        record = self.run_integrity(self.target(1, blocks=8192), 1)
+        self.assertEqual(record["problems"], ["NvmeError: namespace 1 has 8192 blocks of 4096 bytes, not 4096 of 4096"])
+
+    def test_no_target(self):
+        record = client.integrity("127.0.0.1", free_port(), NQN, 1, 0, 4096, 4096, 128, 1)
+        self.assertEqual(len(record["problems"]), 1)
+        self.assertIn("ConnectionRefusedError", record["problems"][0])
+        self.assertEqual(client.main(["probe", "--host", "127.0.0.1", "--port", str(free_port()), "--timeout", "1"]),
+                         1)
+
+
+class PerfTest(unittest.TestCase):
+    def test_totals(self):
+        found = guest_module.perf_totals(PERF_OUTPUT)
+        self.assertEqual(found["total"], dict(iops=234446.83, mib_s=915.81, mean_us=136.46, min_us=39.88,
+                                              max_us=2210.35))
+        # the last of the two tables alone: its Total, and each worker once
+        self.assertEqual([w["core"] for w in found["workers"]], [0, 1])
+        self.assertEqual(found["workers"][0]["iops"], 118302.13)
+        self.assertEqual(found["workers"][1]["mean_us"], 137.72)
+        self.assertEqual(found["tables"], 2)
+        self.assertEqual(guest_module.perf_totals(PERF_TABLE)["tables"], 1)
+        with self.assertRaisesRegex(ValueError, "no Total row"):
+            guest_module.perf_totals(PERF_OUTPUT.split("Total")[0])
+
+    def test_argv(self):
+        config = HOST.guest_config(replace(CASES["linux-4"], measure=True), {})
+        spec = guest_module.WORKLOADS["4k-randread"]
+        threads, queues, pending = guest_module.parity_shape(spec, 128, [9, 10, 11, 12, 13, 14, 15])
+        self.assertEqual((threads, queues, pending), ([9, 10, 11, 12], 2, 16))
+        argv = guest_module.perf_argv("/c/bin/spdk_nvmf_perf", config, spec, threads, queues, pending,
+                                      "198.18.0.1", config["measure"])
+        flag = {argv[i]: argv[i + 1] for i in range(1, len(argv) - 1) if argv[i].startswith("-")}
+        self.assertEqual((flag["--lcores"], flag["-q"], flag["-P"], flag["-o"], flag["-w"], flag["-t"], flag["-a"],
+                          flag["-S"], flag["-s"]), ("0@9,1@10,2@11,3@12", "32", "2", "4096", "randread", "30", "10",
+                                                    "posix", "1024"))
+        self.assertEqual(flag["-r"], "trtype:TCP adrfam:IPv4 traddr:198.18.0.1 trsvcid:4420 "
+                                     "subnqn:nqn.2016-06.io.spdk:stackbench")
+        self.assertIn("--env-context=--no-huge --legacy-mem", argv)
+        spec = guest_module.WORKLOADS["64k-write"]
+        self.assertEqual(guest_module.parity_shape(spec, 128, [9, 10, 11, 12, 13]), ([9, 10, 11, 12], 4, 8))
+        self.assertEqual(guest_module.perf_pattern(spec), ["write"])
+        self.assertEqual(guest_module.perf_pattern(dict(access="random", read_percent=70)), ["randrw", "-M", "70"])
+
+
+class VerdictTest(unittest.TestCase):
+    def attempt(self, **fields):
+        return dict(dict(attempt=0, writes=11, reads=11, in_capsule_writes=8, r2t_writes=3, problems=[]), **fields)
+
+    def test_gate(self):
+        groups = [dict(name=f"g{i}") for i in range(2)]
+        good = dict(attempts=[self.attempt()], poll_groups=groups, served=[0, 1], problems=[])
+        self.assertEqual(guest_module.gate_problems(good, 2), [])
+        self.assertEqual(guest_module.gate_problems(None, 2), ["no gate record"])
+        self.assertEqual(guest_module.gate_problems(dict(good, served=[1]), 2),
+                         ["poll groups [1] completed I/O, not all of 2 owners'"])
+        self.assertEqual(guest_module.gate_problems(dict(good, poll_groups=groups[:1]), 2),
+                         ["the target has 1 poll groups, not one per owner (2)"])
+        self.assertEqual(guest_module.gate_problems(dict(good, attempts=[self.attempt(problems=["x"])]), 2),
+                         ["attempt 0: x"])
+        self.assertEqual(guest_module.gate_problems(dict(good, attempts=[]), 2), ["the gate ran no integrity run"])
+        self.assertEqual(guest_module.gate_problems(dict(good, attempts=[self.attempt(reads=10)]), 2),
+                         ["the gate did not read back every write"])
+        self.assertEqual(guest_module.gate_problems(dict(good, attempts=[self.attempt(r2t_writes=0)]), 2),
+                         ["the gate wrote no data in capsule or none by R2T"])
+
+    def test_served_groups(self):
+        stats = dict(poll_groups=[dict(io_qpairs=1, completed_nvme_io=4), dict(io_qpairs=0, completed_nvme_io=0),
+                                  dict(io_qpairs=2, completed_nvme_io=0), dict(io_qpairs=1, completed_nvme_io=1)])
+        self.assertEqual(guest_module.served_groups(stats), [0, 3])
+
+    def test_refusal(self):
+        for line in ("nvmf: 2 owners requested, the stack's EAL runs 1 lcores",
+                     "[x] nvmf_main.c: 9:nvmf_tgt_started: *ERROR*: nvmf: 2 owners requested, SPDK runs 1 reactors",
+                     "mux_workers_start: Invalid argument (22)"):
+            refused = dict(exit_status=1, served=False, diagnostic=f"x\n{line}\n")
+            self.assertEqual(guest_module.refusal_problems(refused, 2), [], line)
+        self.assertEqual(len(guest_module.refusal_problems(dict(exit_status=None, served=True, diagnostic="ready"), 2)),
+                         3)
+        self.assertEqual(guest_module.refusal_problems(dict(exit_status=0, served=False, diagnostic="mux_workers_start: "
+                                                            "x (1)"), 2), ["the target exited with status 0 with 2 owners"])
+
+
+class ConfigTest(unittest.TestCase):
+    def test_target_config(self):
+        config = HOST.guest_config(CASES["ntcp-2"], {})
+        target = guest_module.target_config(config, "198.18.0.1")
+        calls = {call["method"]: call["params"] for s in target["subsystems"] for call in s["config"]}
+        self.assertEqual([s["subsystem"] for s in target["subsystems"]], ["iobuf", "sock", "bdev", "nvmf"])
+        self.assertEqual(calls["sock_set_default_impl"], dict(impl_name="utcp"))
+        self.assertEqual(calls["bdev_malloc_create"], dict(name="Malloc0", num_blocks=262144, block_size=4096))
+        self.assertEqual(calls["nvmf_create_transport"]["trtype"], "TCP")
+        self.assertEqual(calls["nvmf_subsystem_add_listener"]["listen_address"],
+                         dict(trtype="TCP", adrfam="IPv4", traddr="198.18.0.1", trsvcid="4420"))
+        self.assertEqual(calls["nvmf_subsystem_add_ns"], dict(nqn=NQN, namespace=dict(bdev_name="Malloc0", nsid=1)))
+        self.assertEqual(guest_module.lcores(4, [0, 1, 2, 3]), "0@0,1@1,2@2,3@3")
+        self.assertEqual(guest_module.lcores(2, [0]), "0@0,1@0")
+
+    def test_workloads(self):
+        config = HOST.guest_config(replace(CASES["linux-4"], measure=True), {})
+        found = guest_module.workloads(config)
+        self.assertEqual([w.name for w in found], list(HOST.load_workloads))
+        self.assertEqual([w.pending for w in found], [16, 16, 8])
+        text = load.profile("spdk", "198.18.0.1:4420", found[2], [9, 10, 11, 12], 4, "closed-loop", None, 30, "/o.json",
+                            found[2].pending)
+        group = profile_toml.loads(text)["traffic_groups"][0]
+        self.assertEqual((group["protocol"], group["connections_per_thread"], group["max_pending_per_connection"]),
+                         ("nvme-tcp", 4, 8))
+        self.assertEqual(group["protocol_config"], dict(subnqn=NQN, nsid=1, block_size=65536, read_percent=0,
+                                                        access="sequential", lba_start=0, lba_count=262144,
+                                                        verify=False))
+        verify = guest_module.verify_workload(config)
+        self.assertEqual((verify.config["verify"], verify.config["lba_count"], verify.config["read_percent"]),
+                         (True, 4096, 50))
+        # every workload's commands are whole LBAs of the namespace; a point of each sweep concurrency divides
+        for spec in guest_module.WORKLOADS.values():
+            self.assertEqual(spec["block_size"] % config["block_size"], 0)
+            for _, concurrency in load.SWEEP:
+                load.point_connections(concurrency, spec["pending"])
+
+
+class MeasureTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.fields, self.profiles, self.perf = {}, [], []
+        host_case = replace(CASES["linux-4"], measure=True)
+        self.ctx = SimpleNamespace(work=self.tmp, out=self.tmp,
+                                   paths={"roots": dict(guest=str(self.tmp), load=str(self.tmp), client="/c")},
+                                   cpus={"peer": [9, 10, 11, 12, 13, 14, 15]}, server_address="198.18.0.1",
+                                   case=dict(owners=4), config=HOST.guest_config(host_case, {}),
+                                   client_argv=lambda argv, cpus=None: argv, measure_results=self.results,
+                                   record_measure_window=lambda name, start, end: None,
+                                   load_hook=None, spdk={}, spdk_rpc=self.tmp / "rpc.sock")
+        self.verify_code = 0
+
+    def results(self, **fields):
+        self.fields.update(fields)
+
+    def bounded(self, ctx, argv, name, seconds, stdout=None):
+        if name.startswith("perf-"):
+            self.perf.append(argv)
+            Path(stdout).write_text(PERF_OUTPUT)
+            return 0, ""
+        profile = profile_toml.loads(Path(argv[-1]).read_text())
+        self.profiles.append(profile)
+        Path(profile["output"]["file"]).write_text(json.dumps(xylem_result(profile, 200000.0, 100.0)))
+        return (self.verify_code if name == "verify" else 0), ""
+
+    def run_measure(self):
+        with patch.object(GUEST, "bounded", side_effect=self.bounded), \
+                patch.object(load, "bounded", side_effect=self.bounded), \
+                patch.object(guest_module.PollGroups, "read", return_value={"g0": dict(io_qpairs=1,
+                                                                                         completed_nvme_io=5)}):
+            return GUEST.measure(self.ctx)
+
+    def test_verify_sweep_and_parity(self):
+        self.assertEqual(self.run_measure(), [])
+        verify = self.profiles[0]["traffic_groups"][0]
+        self.assertEqual((verify["protocol_config"]["verify"], verify["threads"], verify["connections_per_thread"],
+                          verify["max_pending_per_connection"]), (True, [9, 10, 11, 12], 2, 4))
+        self.assertEqual(self.fields["verify"]["throughput_rps"], 200000.0)
+        self.assertEqual(len(self.fields["points"]), 15)
+        self.assertEqual(len(self.profiles), 1 + 30)
+        for point in self.fields["points"]:
+            self.assertEqual(point["poll_groups"], dict(groups={"g0": dict(io_qpairs=0, completed_nvme_io=0)}))
+        # 4k at concurrency 128: 8 queues of depth 16 over 4 threads
+        point = next(p for p in self.fields["points"] if p["window"] == "4k-randread-closed-loop-128")
+        self.assertEqual((point["connections"], point["pending"]), (8, 16))
+        parity = self.fields["parity"]
+        self.assertEqual([p["workload"] for p in parity], list(HOST.load_workloads))
+        first = parity[0]
+        self.assertEqual((first["threads"], first["queues_per_thread"], first["pending"]), (4, 2, 16))
+        self.assertEqual(first["xylem"], dict(windows=["4k-randread-closed-loop-128"], throughput_rps=200000.0,
+                                              mib_s=200000.0 * 4096 / 2 ** 20, mean_us=100.0))
+        self.assertEqual(first["perf"]["total"]["iops"], 234446.83)
+        self.assertAlmostEqual(first["ratio"]["iops"], 200000.0 / 234446.83)
+        self.assertAlmostEqual(first["ratio"]["mean_latency"], 100.0 / 136.46)
+        self.assertEqual(parity[2]["xylem"]["mib_s"], 200000.0 * 65536 / 2 ** 20)
+        self.assertEqual([argv[argv.index("-w") + 1] for argv in self.perf], ["randread", "randwrite", "write"])
+        self.assertEqual(self.fields["problems"], [])
+
+    def test_a_failed_readback_stops_before_the_sweep(self):
+        self.verify_code = 3
+        problems = self.run_measure()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("readback-compare", problems[0])
+        self.assertEqual((len(self.profiles), self.perf, self.fields["points"]), (1, [], []))
+
+    def test_placement_counts_admin_queues(self):
+        hook = guest_module.NvmeOwnerStats(self.tmp / "stats.json")
+        fields = dict(owners={"0": dict(accepted=6), "1": dict(accepted=6)})
+        fields, marks, deviations = hook.complete(fields, dict(connections=8))
+        self.assertEqual((fields["accepted"], fields["connections"], fields["flags"]), (12, 12, []))
+        self.assertEqual((fields["io_connections"], fields["admin_connections"], marks), (8, 4, dict(placement="6-6")))
+        fields, _, _ = hook.complete(dict(owners={"0": dict(accepted=3)}), dict(connections=8, sizing=dict(threads=2)))
+        self.assertEqual(fields["flags"], ["3 connections accepted in the window, the point's run opened 10"])
+        unknown = dict(owners=None, unknown="x")
+        self.assertEqual(hook.complete(unknown, dict(connections=1)), (unknown, {}, []))
+
+    def test_poll_groups(self):
+        hook = guest_module.PollGroups(self.tmp / "rpc.sock", 1)
+        with patch.object(hook, "read", side_effect=[{"a": dict(io_qpairs=1, completed_nvme_io=2)},
+                                                     {"a": dict(io_qpairs=3, completed_nvme_io=9)}]):
+            state = hook.begin(self.ctx, "w")
+            self.assertEqual(hook.end(self.ctx, "w", state), (dict(groups={"a": dict(io_qpairs=2,
+                                                                                     completed_nvme_io=7)}), []))
+        fields, problems = hook.end(self.ctx, "w", {"a": {}})
+        self.assertEqual(fields, dict(groups=None))
+        self.assertIn("nvmf_get_stats", problems[0])
+
+
+class WholeCaseTest(unittest.TestCase):
+    """The guest's real case phase with the fake target, perf and guest root."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.root = self.tmp / "guest-root"
+        (self.root / "bin").mkdir(parents=True)
+        python = self.root / "bin/spdk-test-python"
+        python.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
+        self.variant = self.tmp / "variant"
+        (self.variant / "bin").mkdir(parents=True)
+        (self.variant / "bin/nvmf_tgt_userspace").write_text(f"#!{sys.executable}\n" + FAKE_TARGET)
+        self.client = self.tmp / "client"
+        (self.client / "bin").mkdir(parents=True)
+        (self.client / "bin/spdk_nvmf_perf").write_text(f"#!{sys.executable}\n" + FAKE_PERF)
+        for path in (python, self.variant / "bin/nvmf_tgt_userspace", self.client / "bin/spdk_nvmf_perf"):
+            path.chmod(0o755)
+        self.load = self.tmp / "load"
+        (self.load / "bin").mkdir(parents=True)
+        (self.load / "bin/xylem").write_text(f"#!{sys.executable}\n" + textwrap.dedent(f'''\
+            import json, sys
+            sys.path.insert(0, {str(HERE.parents[1])!r})
+            from selftest import profile_toml
+            profile = profile_toml.loads(open(sys.argv[2]).read())
+            group = profile["traffic_groups"][0]
+            result = {{"experiment": {{"actual_load_loop_start_unix_us": 1700000000000000,
+                                      "actual_load_loop_end_unix_us": 1700000030000000}},
+                      "verdict": "pass", "validity": [], "thresholds": [],
+                      "global": {{"throughput_rps": 100.0,
+                                 "latency": {{"p50_us": 1, "p99_us": 2, "p999_us": 3, "mean_us": 2}},
+                                 "send_lag": {json.dumps(SEND_LAG)},
+                                 "requests": {{"sent": 10, "completed": 10, "errors": 0, "timed_out": 0,
+                                              "failed": 0, "late_sends": 0, "unsent": 0,
+                                              "unsent_capped": False}}}},
+                      "traffic_groups": [{{"name": group["name"],
+                                          "dispatch": group["traffic_policy"].get("dispatch", "connection")}}],
+                      "worker_threads": [{{"thread_id": t, "memory_policy": "none", "memory_nodes": []}}
+                                         for t in group["threads"]]}}
+            open(profile["output"]["file"], "w").write(json.dumps(result))
+        '''))
+        (self.load / "bin/xylem").chmod(0o755)
+
+    def run_case(self, name, env=None, measure=False):
+        host_case = replace(CASES[name], measure=measure)
+        out = self.tmp / name
+        root = guest_root(out / "root")
+        for size, count in stacks.HUGEPAGES[host_case.stack].items():
+            (root / f"sys/kernel/mm/hugepages/hugepages-{size}kB/nr_hugepages").write_text(f"{count}\n")
+        (out / "guest/logs").mkdir(parents=True)
+        system = FakeGuest(root, out / "guest/logs", counters_step=10 ** 7)
+        config = HOST.guest_config(host_case, {})
+        config.update(port=free_port(), blocks=4096)
+        config["seconds"].update(request=5, attempt=30, gate=60)
+        roots = dict(guest=str(self.root), **(dict(client=str(self.client), load=str(self.load)) if measure else {}))
+        spec = case_spec(host_case.stack, host_case.owners, kind=host_case.kind, variant=host_case.variant.name,
+                         ports=HOST.ports, config=config,
+                         budget=dict(asdict(HOST.budget(host_case)), ready=20, refuse=20),
+                         paths=dict(variant=str(self.variant), roots=roots))
+        spec["case"].update(name=name, owners=host_case.owners, **({"measure": True} if measure else {}))
+        saved = {k: os.environ.get(k) for k in (env or {})}
+        os.environ.update(env or {})
+        try:
+            runner = case.CaseRunner(spec, system, case.load_plugin(HERE / "guest.py"), out)
+            return runner.run_case(300), out / "case"
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_a_gate_passes_on_every_owner(self):
+        record, out = self.run_case("linux-4")
+        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        spdk = json.loads((out / "spdk.json").read_text())
+        self.assertEqual(spdk["stop"], dict(signal="SIGINT", exit_status=0))
+        self.assertEqual(spdk["argv"][1:5], ["--owners", "4", "--no-pci", "--mem-size"])
+        self.assertEqual(spdk["argv"][spdk["argv"].index("--lcores") + 1], "0@0,1@1,2@2,3@3")
+        self.assertNotIn("--socket-mux-extras", spdk["argv"])
+        self.assertEqual((spdk["reactors"], spdk["eal"]), ([0, 1, 2, 3], "initialized by SPDK"))
+        gate = json.loads((out / "gate.json").read_text())
+        self.assertEqual((gate["served"], gate["problems"]), ([0, 1, 2, 3], []))
+        self.assertTrue(all(a["mismatches"] == 0 and a["qpairs"] == 4 for a in gate["attempts"]))
+        self.assertEqual(json.loads((out / "config.json").read_text())["subsystems"][3]["subsystem"], "nvmf")
+        self.assertFalse((out.parent / "measure.json").exists())
+        # the fake target's statistics, kept: the probes' and the gate's connections
+        kept = json.loads((out / "owner-stats.json").read_text())["owners"]
+        self.assertTrue(len(kept) == 4 and all(o["accepted"] >= 1 for o in kept), kept)
+
+    def test_a_wrong_read_fails_the_case(self):
+        record, _ = self.run_case("linux-1", dict(FAKE_CORRUPT="1"))
+        self.assertFalse(record["passed"])
+        self.assertTrue(any("differs from the write" in p for p in record["problems"]), record["problems"])
+
+    def test_an_owner_serving_nothing_fails_the_gate(self):
+        record, out = self.run_case("linux-2", dict(FAKE_ONE_OWNER="1"))
+        self.assertFalse(record["passed"])
+        self.assertIn("poll groups [0] completed I/O, not all of 2 owners'", record["problems"])
+        self.assertEqual(len(json.loads((out / "gate.json").read_text())["attempts"]), 16)
+
+    def test_a_reactor_per_owner(self):
+        record, out = self.run_case("linux-2", dict(FAKE_REACTORS="1"))
+        self.assertFalse(record["passed"])
+        self.assertIn("the target runs 1 reactors, not one per owner (2)", record["problems"])
+        self.assertEqual(json.loads((out / "gate.json").read_text())["attempts"], [])
+
+    def test_a_refusal(self):
+        record, out = self.run_case("fstack-2", dict(FAKE_STACK_LCORES="1"))
+        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        self.assertEqual((record["refused"], record["served"], record["exit_status"]), (True, False, 1))
+        self.assertEqual(json.loads((out / "spdk.json").read_text())["refusal"]["problems"], [])
+        # a target that serves two owners fails the refusal case
+        record, _ = self.run_case("demikernel-2")
+        self.assertFalse(record["passed"])
+
+    def test_whole_measure_case(self):
+        record, out = self.run_case("linux-2", dict(FAKE_PERF_ARGV=str(self.tmp / "perf-argv")), measure=True)
+        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        result = json.loads((out.parent / "measure.json").read_text())
+        self.assertEqual((len(result["windows"]), len(result["results"]["points"])), (15, 15))
+        results = result["results"]
+        self.assertEqual(results["verify"]["exit_status"], 0)
+        for point in results["points"]:
+            stats = point["owner_stats"]
+            # the fake Xylem opens no connection; the fake target's poll groups answered every window
+            self.assertEqual((point["placement"], stats["owners"]),
+                             ("0-0", {"0": dict(accepted=0), "1": dict(accepted=0)}))
+            self.assertEqual(sorted(point["poll_groups"]["groups"]), ["nvmf_tgt_poll_group_000",
+                                                                      "nvmf_tgt_poll_group_001"])
+        self.assertEqual([p["workload"] for p in results["parity"]], list(HOST.load_workloads))
+        self.assertTrue(all(p["perf"]["total"]["iops"] == 234446.83 and p["ratio"] for p in results["parity"]))
+        argv = [json.loads(line) for line in (self.tmp / "perf-argv").read_text().splitlines()]
+        self.assertEqual([a[a.index("-w") + 1] for a in argv], ["randread", "randwrite", "write"])
+        self.assertTrue((out / "perf-64k-write.txt").read_text().startswith("Initialization complete."))
+
+
+if __name__ == "__main__":
+    unittest.main()
