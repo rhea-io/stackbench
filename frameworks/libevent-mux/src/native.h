@@ -30,6 +30,12 @@ int lem_fstack_owner(void);
 int stack_exec_fstack_global_fini(void);
 #elif defined(USE_TAS)
 #include <tas_sockets.h>
+#elif defined(USE_NTCP)
+#include <ntcp_mux.h>
+/* 0 on an initialized owner thread, else -1 with errno EPERM. */
+int lem_ntcp_owner(void);
+static inline int lem_ntcp_result(int rc)
+{ if (rc < 0) { errno = -rc; return -1; } return rc; }
 #endif
 /* Context indices are permanently claimed: neither IX nor mTCP supports reuse. */
 int lem_context_index(void);

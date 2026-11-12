@@ -36,6 +36,9 @@ static int owned(struct raw_base *state)
 #if defined(USE_FSTACK)
     if (lem_fstack_owner()) return 0;
 #endif
+#if defined(USE_NTCP)
+    if (lem_ntcp_owner()) return 0;
+#endif
     return 1;
 }
 void *lem_backend_init(struct event_base *base)
@@ -52,6 +55,9 @@ void *lem_backend_init(struct event_base *base)
 #if defined(USE_GVISOR)
     if (!stack_worker_active()) { errno = EPERM; return NULL; }
     if (lem_gvisor_owner()) return NULL;
+#endif
+#if defined(USE_NTCP)
+    if (!stack_worker_active() || lem_ntcp_owner()) { errno = EPERM; return NULL; }
 #endif
     struct raw_base *state = calloc(1, sizeof(*state));
     if (!state) return NULL;
@@ -81,6 +87,8 @@ void *lem_backend_init(struct event_base *base)
     state->epfd = ff_epoll_create(1024);
 #elif defined(USE_TAS)
     state->epfd = tas_epoll_create(1024);
+#elif defined(USE_NTCP)
+    state->epfd = lem_ntcp_result(ntcp_mux_epoll_create());
 #endif
     if (state->epfd < 0) { free(state); return NULL; }
     return state;
@@ -109,6 +117,8 @@ static int control(struct raw_base *state, int op, int fd, short mask)
     return ff_epoll_ctl(state->epfd, op, fd, &event);
 #elif defined(USE_TAS)
     return tas_epoll_ctl(state->epfd, op, fd, &event);
+#elif defined(USE_NTCP)
+    return lem_ntcp_result(ntcp_mux_epoll_ctl(state->epfd, op, fd, &event));
 #endif
 }
 static int update(struct event_base *base, int fd, short old, short mask)
@@ -168,6 +178,10 @@ int lem_backend_dispatch(struct event_base *base, struct timeval *timeout)
 #elif defined(USE_TAS)
     struct epoll_event events[64];
     int n = tas_epoll_wait(state->epfd, events, 64, 0);
+#elif defined(USE_NTCP)
+    /* One pass: flush this owner's pending writes, then drive its Network. */
+    struct epoll_event events[64];
+    int n = lem_ntcp_result(ntcp_mux_epoll_wait(state->epfd, events, 64, 0));
 #endif
     if (n < 0) return lem_errno() == EINTR ? 0 : -1;
     for (int i = 0; i < n; ++i) {
@@ -186,7 +200,7 @@ void lem_backend_dealloc(struct event_base *base)
     if (lem_close(state->epfd) < 0) return;
     vpp_base_claimed = 0;
     base->evbase = NULL;
-#elif defined(USE_FSTACK) || defined(USE_GVISOR)
+#elif defined(USE_FSTACK) || defined(USE_GVISOR) || defined(USE_NTCP)
     if (lem_close(state->epfd) < 0) return;
     base->evbase = NULL;
 #else

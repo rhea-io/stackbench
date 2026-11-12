@@ -65,7 +65,10 @@
           inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor;
           ntcp = ntcpStack;
         };
-        libevent-mux = import ./frameworks/libevent-mux { inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor; };
+        libevent-mux = import ./frameworks/libevent-mux {
+          inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor;
+          ntcp = ntcpStack;
+        };
 
         # Benchmarks
         masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux; };
@@ -170,6 +173,7 @@
               iip = libevent-mux.iip;
               fstack = libevent-mux.fstack;
               demikernel = libevent-mux.demikernel;
+              ntcp = libevent-mux.ntcp;
               make = libevent-mux.makeLibeventMux;
             };
             socket-mux = {
