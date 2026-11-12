@@ -207,7 +207,12 @@ def intrusion(samples, windows, vcpus, emulator, clk_tck):
     user+nice+system+irq+softirq time minus the run time of the QEMU threads pinned there), and per
     QEMU thread (vCPU or emulator) the run-queue wait ns and nonvoluntary context switches.
     `incomplete` identifies intervals where observed thread totals omit unknown activity; in those
-    windows foreign_us is the residual after observed QEMU time, not a precise foreign-only value."""
+    windows foreign_us is the residual after observed QEMU time, not a precise foreign-only value.
+    QEMU spawns and retires emulator threads (thread-pool workers) routinely: a thread that is not a
+    vCPU thread and whose every observation in the window is pinned to exactly the emulator CPU can
+    only have run there, so its appearance, disappearance or identity change goes into
+    `emulator_churn` instead and leaves the window sampled; the emulator CPU's entry then carries
+    bound="upper", as its foreign_us counts the thread's unobserved run time as foreign."""
     pinned = [*vcpus, emulator]
     result = []
     for window in windows:
@@ -222,17 +227,19 @@ def intrusion(samples, windows, vcpus, emulator, clk_tck):
         inside = [s for s in samples if window["start"] <= s["time"] <= window["end"]]
         incomplete = [dict(tid=tid, start=s["time"], end=s["time"], reason="thread sampling gap")
                       for s in inside for tid in s.get("gaps", [])]
+        emulator_churn = []
         counters = ("run_ns", "wait_ns", "nonvoluntary")
         tids = sorted({tid for s in inside for tid in s["threads"]})
         for tid in tids:
             segments = []
+            events = []
             active = None
             for index, s in enumerate(inside):
                 current = s["threads"].get(tid)
                 if current is None:
                     if active is not None:
-                        incomplete.append(dict(tid=tid, start=inside[index - 1]["time"], end=s["time"],
-                                               reason="thread disappeared"))
+                        events.append(dict(tid=tid, comm=active[1]["comm"], start=inside[index - 1]["time"],
+                                           end=s["time"], reason="thread disappeared"))
                         active = None
                     continue
                 if active is not None:
@@ -241,21 +248,26 @@ def intrusion(samples, windows, vcpus, emulator, clk_tck):
                                current["comm"] != previous["comm"] or
                                any(current[key] < previous[key] for key in counters))
                     if changed:
-                        incomplete.append(dict(tid=tid, start=inside[index - 1]["time"], end=s["time"],
-                                               reason="thread identity changed"))
+                        events.append(dict(tid=tid, comm=previous["comm"], start=inside[index - 1]["time"],
+                                           end=s["time"], reason="thread identity changed"))
                         active = None
                 if active is None:
                     # A first observation cannot establish where the thread ran earlier,
                     # even when its start time proves it was born inside the window.
                     if index:
-                        incomplete.append(dict(tid=tid, start=inside[index - 1]["time"], end=s["time"],
-                                               reason="thread prior activity uncertain"))
+                        events.append(dict(tid=tid, comm=current["comm"], start=inside[index - 1]["time"],
+                                           end=s["time"], reason="thread prior activity uncertain"))
                     active = [current, current, [current.get("affinity", [])], s["time"], s["time"]]
                     segments.append(active)
                 else:
                     active[1] = current
                     active[2].append(current.get("affinity", []))
                     active[4] = s["time"]
+            observed = [s["threads"][tid] for s in inside if tid in s["threads"]]
+            if all(o.get("affinity") == [emulator] and not VCPU_THREAD.match(o["comm"]) for o in observed):
+                emulator_churn += events
+            else:
+                incomplete += [{key: value for key, value in event.items() if key != "comm"} for event in events]
             for before, after, affinities, start, end in segments:
                 affinity = affinities[0]
                 cpu = (affinity[0] if len(affinity) == 1 and affinity[0] in pinned
@@ -276,11 +288,15 @@ def intrusion(samples, windows, vcpus, emulator, clk_tck):
             busy_us = ticks * 1_000_000 / clk_tck
             cpus[str(cpu)] = dict(role="emulator" if cpu == emulator else "vcpu", busy_us=round(busy_us),
                                   qemu_us=round(qemu_us[cpu]), foreign_us=round(busy_us - qemu_us[cpu]))
+        if emulator_churn:
+            cpus[str(emulator)]["bound"] = "upper"
         report = dict(entry, status="incomplete" if incomplete else "sampled",
                       interval=dict(start=first["time"], end=last["time"], samples=count),
                       cpus=cpus, threads=per_thread)
         if incomplete:
             report["incomplete"] = incomplete
+        if emulator_churn:
+            report["emulator_churn"] = emulator_churn
         result.append(report)
     return result
 
@@ -371,6 +387,8 @@ def host_report(sampler, windows, vcpus, emulator, clk_tck=None, alignment=None)
                 samples=len(sampler.samples), errors=list(sampler.errors), alignment=alignment, windows=output,
                 complete=complete, sample_interval_seconds=getattr(sampler, "interval", SAMPLE_SECONDS),
                 limitations="Complete means every window has usable interior samples and no detected sampling "
-                            "failures or attribution gaps; it does not mean full-window coverage. Sample times mark "
+                            "failures or attribution gaps; it does not mean full-window coverage. Emulator-only QEMU "
+                            "threads that come and go (emulator_churn) leave a window complete but make the emulator "
+                            "CPU's foreign_us an upper bound (bound=upper). Sample times mark "
                             "the start of counter reads, which occur over time. Clock bounds depend on the stated "
                             "offset assumption; short-lived threads and transient clock steps may be missed.")

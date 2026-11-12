@@ -141,13 +141,15 @@ class IntrusionTest(unittest.TestCase):
                    at(2, {})]
         (window,) = measure.intrusion(samples, [dict(name="w", start=0, end=2)], [2], 6, 100)
         self.assertEqual(window["cpus"]["6"], dict(role="emulator", busy_us=2_000_000,
-                                                   qemu_us=200_000, foreign_us=1_800_000))
+                                                   qemu_us=200_000, foreign_us=1_800_000, bound="upper"))
         self.assertEqual([(t["tid"], t["run_ns"], t["wait_ns"], t["nonvoluntary_switches"])
                           for t in window["threads"]], [(1, 200_000_000, 20, 2), (2, 0, 0, 0)])
-        self.assertEqual(window["status"], "incomplete")
-        self.assertEqual(window["incomplete"], [dict(tid=1, start=1, end=2, reason="thread disappeared"),
-                                                dict(tid=2, start=0, end=1, reason="thread prior activity uncertain"),
-                                                dict(tid=2, start=1, end=2, reason="thread disappeared")])
+        self.assertEqual(window["status"], "sampled")
+        self.assertNotIn("incomplete", window)
+        self.assertEqual(window["emulator_churn"], [
+            dict(tid=1, comm="old", start=1, end=2, reason="thread disappeared"),
+            dict(tid=2, comm="new", start=0, end=1, reason="thread prior activity uncertain"),
+            dict(tid=2, comm="new", start=1, end=2, reason="thread disappeared")])
 
     def test_reused_tid_is_not_subtracted_from_the_previous_thread(self):
         def observed(starttime, run):
@@ -162,8 +164,10 @@ class IntrusionTest(unittest.TestCase):
         (window,) = measure.intrusion(samples, [dict(name="w", start=0, end=3)], [2], 6, 100)
         self.assertEqual([t["run_ns"] for t in window["threads"]], [100_000_000, 100_000_000])
         self.assertEqual(window["cpus"]["6"]["qemu_us"], 200_000)
-        self.assertEqual(window["incomplete"], [dict(tid=3, start=1, end=2, reason="thread identity changed"),
-                                                dict(tid=3, start=1, end=2, reason="thread prior activity uncertain")])
+        self.assertNotIn("incomplete", window)
+        self.assertEqual(window["emulator_churn"], [
+            dict(tid=3, comm="worker", start=1, end=2, reason="thread identity changed"),
+            dict(tid=3, comm="worker", start=1, end=2, reason="thread prior activity uncertain")])
 
     def test_preexisting_thread_missing_from_first_sample_uses_first_observation_as_baseline(self):
         def at(t, threads):
@@ -174,30 +178,115 @@ class IntrusionTest(unittest.TestCase):
                    at(11, {7: dict(thread("worker", 9_000_000_000, 900, 90), starttime=100)}),
                    at(12, {7: dict(thread("worker", 9_200_000_000, 920, 92), starttime=100)})]
         (window,) = measure.intrusion(samples, [dict(name="w", start=10, end=12)], [2], 6, 100)
-        self.assertEqual(window["status"], "incomplete")
+        self.assertEqual(window["status"], "sampled")
         self.assertEqual(window["cpus"]["6"]["qemu_us"], 200_000)
         self.assertEqual(window["cpus"]["6"]["foreign_us"], 1_800_000)
+        self.assertEqual(window["cpus"]["6"]["bound"], "upper")
         self.assertEqual((window["threads"][0]["wait_ns"], window["threads"][0]["nonvoluntary_switches"]), (20, 2))
-        self.assertEqual(window["incomplete"], [dict(tid=7, start=10, end=11, reason="thread prior activity uncertain")])
+        self.assertEqual(window["emulator_churn"],
+                         [dict(tid=7, comm="worker", start=10, end=11, reason="thread prior activity uncertain")])
 
     def test_first_observation_without_a_proven_start_is_incomplete(self):
         for boot, starttime in ((None, 1100), (0, None), (0, 1000)):
             with self.subTest(boot=boot, starttime=starttime):
-                samples = [dict(time=10, boot=boot, threads={}, cpus={6: stat(0, 0, 0, 0, 0, 0, 0)}),
-                           dict(time=11, boot=boot, threads={7: dict(thread("worker", 500, 5, 1),
+                idle = stat(0, 0, 0, 0, 0, 0, 0)
+                samples = [dict(time=10, boot=boot, threads={}, cpus={2: idle, 6: idle}),
+                           dict(time=11, boot=boot, threads={7: dict(thread("worker", 500, 5, 1, 2),
                                                                     starttime=starttime)},
-                                cpus={6: stat(100, 0, 0, 0, 0, 0, 0)})]
-                (window,) = measure.intrusion(samples, [dict(name="w", start=10, end=11)], [], 6, 100)
+                                cpus={2: stat(100, 0, 0, 0, 0, 0, 0), 6: idle})]
+                (window,) = measure.intrusion(samples, [dict(name="w", start=10, end=11)], [2], 6, 100)
                 self.assertEqual(window["status"], "incomplete")
-                self.assertEqual(window["cpus"]["6"]["qemu_us"], 0)
+                self.assertEqual(window["incomplete"],
+                                 [dict(tid=7, start=10, end=11, reason="thread prior activity uncertain")])
+                self.assertEqual(window["cpus"]["2"]["qemu_us"], 0)
 
     def test_reappearance_without_identity_does_not_double_count(self):
         samples = series()[1:4]
         samples[1]["threads"].pop(2)
         (window,) = measure.intrusion(samples, [dict(name="w", start=101, end=103)], [2, 4], 6, 100)
         self.assertEqual([t["run_ns"] for t in window["threads"] if t["tid"] == 2], [0, 0])
-        self.assertIn(dict(tid=2, start=101.0, end=102.0, reason="thread disappeared"), window["incomplete"])
-        self.assertIn(dict(tid=2, start=102.0, end=103.0, reason="thread prior activity uncertain"), window["incomplete"])
+        self.assertEqual(window["emulator_churn"], [
+            dict(tid=2, comm="IO mon_iothread", start=101.0, end=102.0, reason="thread disappeared"),
+            dict(tid=2, comm="IO mon_iothread", start=102.0, end=103.0, reason="thread prior activity uncertain")])
+
+    @staticmethod
+    def churn(present, affinity=(6,), comm="worker"):
+        """series()'s window 101..103 with a thread pool worker (tid 20, run_ns 0 while seen) present in the
+        samples at the times `present`; the emulator CPU 6 is 500 ms busy, 400 ms of it observed QEMU time."""
+        samples = series()[1:4]
+        for sample in samples:
+            if sample["time"] in present:
+                sample["threads"][20] = dict(thread(comm, 0, 0, 0), affinity=list(affinity), starttime=20000)
+        return samples
+
+    def test_an_emulator_worker_that_disappears_bounds_the_emulator_cpu(self):
+        samples = self.churn((101.0, 102.0))
+        (window,) = measure.intrusion(samples, [dict(name="w", start=101, end=103)], [2, 4], 6, 100)
+        self.assertEqual(window["status"], "sampled")
+        self.assertNotIn("incomplete", window)
+        self.assertEqual(window["emulator_churn"],
+                         [dict(tid=20, comm="worker", start=102.0, end=103.0, reason="thread disappeared")])
+        self.assertEqual(window["cpus"]["6"], dict(role="emulator", busy_us=500_000, qemu_us=400_000,
+                                                   foreign_us=100_000, bound="upper"))
+        self.assertEqual({"bound" in window["cpus"][cpu] for cpu in ("2", "4")}, {False})
+
+        alignment = measure.clock_alignment(ClockAlignmentTest.probe(95, 85, 0),
+                                            ClockAlignmentTest.probe(110, 100, 15), [])
+        samples = series()
+        samples[1:4] = self.churn((101.0, 102.0))
+        for sample in samples:
+            sample["time_after"] = sample["time"]
+        sampler = type("Sampler", (), dict(samples=samples, errors=[]))()
+        report = measure.host_report(sampler, [dict(name="w", start=90, end=94)], [2, 4], 6, 100, alignment)
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["windows"][0]["status"], "sampled")
+        self.assertEqual(report["windows"][0]["cpus"]["6"]["bound"], "upper")
+
+    def test_an_emulator_worker_that_appears_bounds_the_emulator_cpu(self):
+        (window,) = measure.intrusion(self.churn((102.0, 103.0)), [dict(name="w", start=101, end=103)],
+                                      [2, 4], 6, 100)
+        self.assertEqual(window["status"], "sampled")
+        self.assertNotIn("incomplete", window)
+        self.assertEqual(window["emulator_churn"],
+                         [dict(tid=20, comm="worker", start=101.0, end=102.0, reason="thread prior activity uncertain")])
+        self.assertEqual(window["cpus"]["6"]["bound"], "upper")
+
+    def test_a_vcpu_thread_that_disappears_is_incomplete(self):
+        # Even pinned to the emulator CPU, a vCPU thread's unobserved run time may be the guest's.
+        for comm, affinity in (("CPU 0/KVM", (2,)), ("CPU 2/KVM", (6,))):
+            with self.subTest(comm=comm):
+                (window,) = measure.intrusion(self.churn((101.0, 102.0), affinity, comm),
+                                              [dict(name="w", start=101, end=103)], [2, 4], 6, 100)
+                self.assertEqual(window["status"], "incomplete")
+                self.assertEqual(window["incomplete"],
+                                 [dict(tid=20, start=102.0, end=103.0, reason="thread disappeared")])
+                self.assertNotIn("emulator_churn", window)
+                self.assertNotIn("bound", window["cpus"]["6"])
+
+    def test_a_worker_not_confined_to_the_emulator_cpu_that_disappears_is_incomplete(self):
+        for affinity in ((2, 6), (6, 8), (2,)):
+            with self.subTest(affinity=affinity):
+                (window,) = measure.intrusion(self.churn((101.0, 102.0), affinity),
+                                              [dict(name="w", start=101, end=103)], [2, 4], 6, 100)
+                self.assertEqual(window["status"], "incomplete")
+                self.assertIn(dict(tid=20, start=102.0, end=103.0, reason="thread disappeared"), window["incomplete"])
+                self.assertNotIn("emulator_churn", window)
+        # Confined to the emulator CPU in only some observations is not confined.
+        samples = self.churn((101.0, 102.0))
+        samples[0]["threads"][20]["affinity"] = [2, 6]
+        (window,) = measure.intrusion(samples, [dict(name="w", start=101, end=103)], [2, 4], 6, 100)
+        self.assertEqual(window["status"], "incomplete")
+        self.assertIn(dict(tid=20, start=102.0, end=103.0, reason="thread disappeared"), window["incomplete"])
+        self.assertNotIn("emulator_churn", window)
+
+    def test_a_tid_reused_by_a_vcpu_thread_is_incomplete(self):
+        samples = self.churn((101.0, 102.0, 103.0))
+        samples[2]["threads"][20] = dict(thread("CPU 2/KVM", 10, 0, 0), affinity=[6], starttime=20500)
+        (window,) = measure.intrusion(samples, [dict(name="w", start=101, end=103)], [2, 4], 6, 100)
+        self.assertEqual(window["incomplete"], [dict(tid=20, start=102.0, end=103.0, reason="thread identity changed"),
+                                                dict(tid=20, start=102.0, end=103.0,
+                                                     reason="thread prior activity uncertain")])
+        self.assertNotIn("emulator_churn", window)
 
     def test_windows_with_fewer_than_two_samples_are_unsampled(self):
         windows = [dict(name="late", start=200.0, end=300.0), dict(name="short", start=101.5, end=102.5)]
