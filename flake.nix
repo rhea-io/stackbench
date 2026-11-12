@@ -84,14 +84,14 @@
             haproxy = import ./benchmarks/haproxy { inherit pkgs libs evalsync socket-mux build_type; };
             tensorflow-serving = import ./benchmarks/tensorflow-serving { inherit pkgs libs evalsync socket-mux build_type; };
             manticore = import ./benchmarks/manticore { inherit pkgs libs evalsync socket-mux build_type; };
-            clickhouse = clickhouseOf build_type socket-mux;
+            clickhouse = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux build_type; };
 
             # Live test framework (NixOS guest, host tools, self-tests)
             tests = import ./tests {
               inherit pkgs evalsync stack-executor;
               inherit (nixpkgs.lib) nixosSystem;
               xylem = xylem.packages.${system}.default;
-              benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree memcached; };
+              benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree memcached clickhouse; };
             };
 
             stackOf = make: { default = make { inherit build_type; }; inherit make; };
@@ -140,7 +140,12 @@
                 inherit (knot) default linux ix mtcp tas caladan seastar vpp iip fstack demikernel gvisor tests;
                 make = knot.makeKnot;
               };
-              inherit clickhouse tensorflow-serving manticore;
+              clickhouse = {
+                inherit (clickhouse) default linux ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor ntcp source;
+                stock = clickhouse.stockReference;
+                make = clickhouse.makeClickHouse;
+              };
+              inherit tensorflow-serving manticore;
               masstree = {
                 inherit (masstree) default gvisor ix mtcp tas caladan seastar vpp iip fstack demikernel linux ntcp lyco;
                 make = masstree.makeMasstree;
@@ -163,44 +168,6 @@
               inherit stack-executor socket-mux libevent-mux masstree h2o spdk memcached clickhouse knot haproxy;
             };
           };
-
-        # ClickHouse: its stock core is built Release (CMake's -O3 -DNDEBUG, linked with
-        # --strip-debug); the variants relink that core with socket-mux. A core of another
-        # type is a whole ClickHouse rebuild, so relwithdebinfo has no ClickHouse.
-        clickhouseOf = build_type: socket-mux:
-          let
-            ch = import ./benchmarks/clickhouse { inherit pkgs libs evalsync socket-mux; };
-            core = libs.buildType.fixed {
-              opt = "-O3";
-              debug = false;
-              source = "ClickHouse's CMake Release (CMake's -O3 -DNDEBUG, -Wl,--strip-debug), the stock core of every type";
-            };
-            gccBackends = [ "caladan" "fstack" "demikernel" "ix" ];
-            # The record of a variant (benchmarks/clickhouse records none): the core, and
-            # the socket-mux layers of makeClickHouse's own socket-mux arguments.
-            withRecord = backend: drv: drv // {
-              stackbenchVariantBuild = libs.buildType.variant {
-                build_type = "Release";
-                layers = { app = core; } // pkgs.lib.optionalAttrs (backend != null)
-                  (socket-mux.makeSocketMux {
-                    inherit backend;
-                    build_type = "Release";
-                    seastarPrivateAllocator = backend == "seastar";
-                    compiler = if builtins.elem backend gccBackends then "gcc" else "clang";
-                  }).stackbenchLayers;
-              };
-            };
-            backends = [ "linux" "ix" "mtcp" "tas" "caladan" "seastar" "iip" "vpp" "fstack" "demikernel" "gvisor" ];
-          in
-          if build_type != "Release" then
-            throw "ClickHouse has no ${libs.buildType.name build_type} build: its core builds Release only (another type rebuilds ClickHouse; its own RelWithDebInfo is -O3 -g)"
-          else
-            pkgs.lib.genAttrs backends (backend: withRecord backend ch.${backend}) // {
-              default = withRecord "linux" ch.default;
-              stock = withRecord null ch.stockReference;
-              make = ch.makeClickHouse;
-              inherit (ch) source;
-            };
 
         # The release tree is the flake's own; buildTypes.<name> is each type's.
         trees = builtins.mapAttrs (_: tree) libs.buildType.switch;
