@@ -67,7 +67,15 @@ REQUIRED_SETTINGS = {
 PROBE_RUNTIMES = ("caladan",)
 # ntcp's status file, in the native configuration's directory, and its schema.
 NTCP_STATUS = "ntcp-status.json"
-NTCP_STATUS_SCHEMA = "ntcp-mux-status-v2"
+NTCP_STATUS_SCHEMA = "ntcp-mux-status-v3"
+# Each owner's shim counts in the status ("shim" of a member and of its snapshot; stacks/ntcp/src/owner.rs
+# Shim), each only growing: the epoll_waits that returned events and, in "events_per_wait", how many of
+# them returned the counts each bucket holds (first, last; None: no bound), the epoll_waits that returned
+# none, the writes ntcp accepted but the shim did not drive at once (each one after the first since the last
+# flush) and the drives that took such deferred writes out.
+NTCP_EVENT_BUCKETS = {"1": (1, 1), "2": (2, 2), "3": (3, 3), "4": (4, 4), "5-8": (5, 8), "9-16": (9, 16),
+                      "17+": (17, None)}
+NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "deferred_writes", "deferred_flushes")
 # The seconds the owners have to answer a counter snapshot request; they look
 # for it every 10 ms of their drives (stacks/ntcp/src/status.rs).
 NTCP_SNAPSHOT_SECONDS = 5
@@ -387,6 +395,32 @@ def flow_owner(status):
         toeplitz(key, ipv4_ports(remote, local, remote_port, local_port)) & (len(table) - 1)]
 
 
+def shim_counts(shim, whose):
+    """<shim>, the shim counts of an owner (<whose>, for errors) in a status, checked: dict(<each of
+    NTCP_SHIM_COUNTS>, events_per_wait={<each bucket of NTCP_EVENT_BUCKETS>: count}), every count a
+    non-negative integer, epoll_waits the sum of the buckets. They are recorded, never judged."""
+    require(isinstance(shim, dict) and set(shim) == {*NTCP_SHIM_COUNTS, "events_per_wait"},
+            f"{whose}: shim counts {shim!r} are not {[*NTCP_SHIM_COUNTS, 'events_per_wait']}")
+    events = shim["events_per_wait"]
+    require(isinstance(events, dict) and set(events) == set(NTCP_EVENT_BUCKETS),
+            f"{whose}: events_per_wait {events!r} has not the buckets {list(NTCP_EVENT_BUCKETS)}")
+    counts = [shim[name] for name in NTCP_SHIM_COUNTS] + list(events.values())
+    require(all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in counts),
+            f"{whose}: shim counts {shim!r} are not all non-negative integers")
+    require(shim["epoll_waits"] == sum(events.values()),
+            f"{whose}: epoll_waits {shim['epoll_waits']} is not the sum of events_per_wait {events}")
+    return dict({name: shim[name] for name in NTCP_SHIM_COUNTS},
+                events_per_wait={bucket: events[bucket] for bucket in NTCP_EVENT_BUCKETS})
+
+
+def events_at_least(events_per_wait, least):
+    """The epoll_waits of <events_per_wait> ({bucket: count}) that returned at least <least> events, <least>
+    the first count of a bucket of NTCP_EVENT_BUCKETS."""
+    firsts = [first for first, _ in NTCP_EVENT_BUCKETS.values()]
+    require(least in firsts, f"no bucket of ntcp's events_per_wait starts at {least} (they start at {firsts})")
+    return sum(events_per_wait[bucket] for bucket, (first, _) in NTCP_EVENT_BUCKETS.items() if first >= least)
+
+
 def status_problems(status, token):
     """Problems of a stopped server's <status>, whose owners were asked for a
     counter snapshot with <token> (None: never asked) before it was stopped: an
@@ -396,7 +430,8 @@ def status_problems(status, token):
     ENOMEM): any of them invalidates the case. The snapshot is taken while
     every owner runs: the counters at stop (status["members"][i]["counters"])
     also count the server's shutdown, when an owner may drop or never take in
-    the packets handed to an owner that already stopped, and are only recorded."""
+    the packets handed to an owner that already stopped, and are only recorded, as
+    are the shim counts (shim_counts())."""
     problems = tso_problems(status)
     for member in owners_of(status):
         owner = f"ntcp owner {member['owner']}"

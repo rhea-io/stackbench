@@ -218,6 +218,8 @@ class Owners:
         self.growth = growth or {}
         self.counters = {o: dict(QUIET) for o in range(owners)}
         self.refusals = {o: dict(emfile=0, enomem=0) for o in range(owners)}
+        self.shims = {o: dict(dict.fromkeys(native.NTCP_SHIM_COUNTS, 0),
+                              events_per_wait=dict.fromkeys(native.NTCP_EVENT_BUCKETS, 0)) for o in range(owners)}
         self.snapshots = {o: None for o in range(owners)}
         self.steering = steering or dict(mode="rss", algorithm="Default", key_octets=40, table=[0, 1, 2, 3])
         self.write()
@@ -232,11 +234,19 @@ class Owners:
         token = Path(str(self.path) + ".snapshot").read_text().strip()
         for owner in self.answering:
             if (self.snapshots[owner] or {}).get("token") != token:
+                shim = self.shims[owner]
                 for name, step in self.growth.get(owner, {}).items():
-                    target = self.refusals if name in ("emfile", "enomem") else self.counters
+                    if name in native.NTCP_EVENT_BUCKETS:
+                        # an epoll_wait of that bucket counts in epoll_waits too
+                        shim["events_per_wait"][name] += step
+                        shim["epoll_waits"] += step
+                        continue
+                    target = (self.refusals if name in ("emfile", "enomem") else
+                              self.shims if name in native.NTCP_SHIM_COUNTS else self.counters)
                     target[owner][name] += step
                 self.snapshots[owner] = dict(token=token, counters=dict(self.counters[owner]),
-                                             refusals=dict(self.refusals[owner]))
+                                             refusals=dict(self.refusals[owner]),
+                                             shim=json.loads(json.dumps(shim)))
         self.write()
 
 
@@ -507,6 +517,31 @@ class HooksTest(unittest.TestCase):
         self.assertNotIn("time_wait_connections", fields["owners"]["0"]["counters"])
         # a count that went back beside them still is
         self.assertEqual(problems, [f"ntcp owner {o}: counter received went back by 1" for o in range(4)])
+
+    def test_shim_counts_over_a_window_are_recorded_only(self):
+        quiet = dict(dict.fromkeys(native.NTCP_SHIM_COUNTS, 0), events_per_wait=dict.fromkeys(native.NTCP_EVENT_BUCKETS, 0),
+                     events_4_plus=0)
+        growth = {0: {"1": 30, "2": 4, "4": 2, "5-8": 1, "17+": 1, "empty_epoll_waits": 3, "deferred_writes": 12,
+                      "deferred_flushes": 5}, 2: {"3": 2, "deferred_writes": 5}}
+        owners = Owners(self.status, growth=growth)
+        _, (fields, problems) = self.window(self.hooks(owners))
+        self.assertEqual((problems, fields["shim_notes"]), ([], []))
+        self.assertEqual(fields["owners"]["0"]["shim"], dict(
+            quiet, epoll_waits=38, empty_epoll_waits=3, deferred_writes=12, deferred_flushes=5, events_4_plus=4,
+            events_per_wait=dict(quiet["events_per_wait"], **{"1": 30, "2": 4, "4": 2, "5-8": 1, "17+": 1})))
+        self.assertEqual(fields["owners"]["1"]["shim"], quiet)
+        # a shim count that went back is a note of the window, not a problem
+        owners.growth = {2: dict(deferred_writes=-2, **{"3": -1})}
+        _, (fields, problems) = self.window(self.hooks(owners), "w2")
+        self.assertEqual(problems, [])
+        self.assertEqual(fields["shim_notes"], ["ntcp owner 2: shim deferred_writes went back by 2",
+                                                "ntcp owner 2: shim epoll_waits went back by 1",
+                                                "ntcp owner 2: shim events_per_wait 3 went back by 1"])
+        self.assertEqual(fields["owners"]["2"]["shim"]["deferred_writes"], -2)
+        # a snapshot whose shim counts are malformed is refused
+        owners.shims[3]["epoll_waits"] += 1
+        with self.assertRaisesRegex(stacks.StackError, "ntcp owner 3.s beginning snapshot: epoll_waits 1 is not the sum"):
+            self.window(self.hooks(owners), "w3")
 
     def test_a_snapshot_without_a_gauge_is_refused(self):
         owners = Owners(self.status)

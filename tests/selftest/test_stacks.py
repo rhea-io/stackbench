@@ -244,12 +244,12 @@ class ConfigureTest(unittest.TestCase):
 
 
 def ntcp_status(*members, address="198.18.0.1"):
-    """An ntcp-mux-status-v2 object (stacks/ntcp/src/status.rs) with <members>."""
+    """An ntcp-mux-status-v3 object (stacks/ntcp/src/status.rs) with <members>."""
     return {"schema": native.NTCP_STATUS_SCHEMA, "address": address, "owners": len(members),
             "threads": len(members), "steering": {"mode": "rss"}, "tso": {"requested": True, "active": False},
             "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=1 << 20,
                                   tcp_segmentation=None, listening=[], counters=None, refusals=None,
-                                  snapshot=None), **m)
+                                  shim=None, snapshot=None), **m)
                         for i, m in enumerate(members)]}
 
 
@@ -319,15 +319,23 @@ class FlowOwnerTest(unittest.TestCase):
 TOKEN = "case-before-stop"
 
 
-def finished(refusals=None, final=None, token=TOKEN, **counters):
-    """A finished owner whose snapshot answering <token> holds <counters> and
-    <refusals> over quiet defaults; its counters at stop are those, or <final>."""
+def shim(events=None, **counts):
+    """An owner's shim counts: <counts> and the epoll_waits of each bucket of <events> over none."""
+    events = dict({bucket: 0 for bucket in native.NTCP_EVENT_BUCKETS}, **(events or {}))
+    return dict(dict(empty_epoll_waits=0, deferred_writes=0, deferred_flushes=0, epoll_waits=sum(events.values())),
+                events_per_wait=events, **counts)
+
+
+def finished(refusals=None, final=None, token=TOKEN, shim_counts=None, **counters):
+    """A finished owner whose snapshot answering <token> holds <counters>,
+    <refusals> and <shim_counts> over quiet defaults; its counters at stop are those, or <final>."""
     counters = dict(dict(handed_off=3, handoffs_received=2, handoffs_dropped=0, listen_overflows=0, listen_drops=0,
                          time_wait_connections=7, time_wait_overflows=0, segmented=0, segmentation_refused=0,
                          discarded=1), **counters)
     refusals = dict(dict(emfile=0, enomem=0), **(refusals or {}))
-    return dict(state="finished", refusals=refusals, counters=dict(counters, **(final or {})),
-                snapshot=dict(token=token, counters=counters, refusals=refusals))
+    counts = shim_counts or shim()
+    return dict(state="finished", refusals=refusals, counters=dict(counters, **(final or {})), shim=counts,
+                snapshot=dict(token=token, counters=counters, refusals=refusals, shim=counts))
 
 
 class StatusFileTest(unittest.TestCase):
@@ -343,8 +351,8 @@ class StatusFileTest(unittest.TestCase):
         self.assertIsNone(native.server_status(self.native))
         self.path.write_text(json.dumps(ntcp_status({})))
         self.assertEqual(native.server_status(self.native)["owners"], 1)
-        for text, why in (("{", "not JSON"), (json.dumps({"schema": "other"}), "not an ntcp-mux-status-v2"),
-                          (json.dumps({"schema": "ntcp-mux-status-v1"}), "not an ntcp-mux-status-v2")):
+        for text, why in (("{", "not JSON"), (json.dumps({"schema": "other"}), "not an ntcp-mux-status-v3"),
+                          (json.dumps({"schema": "ntcp-mux-status-v2"}), "not an ntcp-mux-status-v3")):
             self.path.write_text(text)
             with self.assertRaisesRegex(stacks.StackError, why):
                 native.server_status(self.native)
@@ -410,6 +418,32 @@ class StatusFileTest(unittest.TestCase):
         # segmentation counters are only recorded
         busy = ntcp_status(finished(segmented=500, segmentation_refused=3))
         self.assertEqual((native.status_problems(busy, TOKEN), native.status_deviations(busy, TOKEN)), ([], []))
+
+    def test_shim_counts_are_parsed_and_only_recorded(self):
+        counts = shim(events={"1": 40, "4": 2, "5-8": 3, "17+": 1}, empty_epoll_waits=5, deferred_writes=9,
+                      deferred_flushes=4)
+        parsed = native.shim_counts(json.loads(json.dumps(counts)), "owner 0")
+        self.assertEqual(parsed, dict(epoll_waits=46, empty_epoll_waits=5, deferred_writes=9, deferred_flushes=4,
+                                      events_per_wait={"1": 40, "2": 0, "3": 0, "4": 2, "5-8": 3, "9-16": 0,
+                                                       "17+": 1}))
+        self.assertEqual(list(parsed["events_per_wait"]), list(native.NTCP_EVENT_BUCKETS))
+        # the epoll_waits that returned at least 4 (ntcp's 1 / 2 / 3 / >=4) or 5 events
+        self.assertEqual([native.events_at_least(parsed["events_per_wait"], n) for n in (1, 2, 4, 5, 17)],
+                         [46, 6, 6, 4, 1])
+        with self.assertRaisesRegex(stacks.StackError, "no bucket of ntcp's events_per_wait starts at 6"):
+            native.events_at_least(parsed["events_per_wait"], 6)
+        # a malformed count is refused
+        for broken, why in ((None, "are not"), (dict(counts, extra=1), "are not"),
+                            (dict(counts, events_per_wait={"1": 46}), "has not the buckets"),
+                            (dict(counts, deferred_writes=-1), "non-negative integers"),
+                            (dict(counts, deferred_writes=True), "non-negative integers"),
+                            (dict(counts, epoll_waits=45), "is not the sum")):
+            with self.subTest(why=why), self.assertRaisesRegex(stacks.StackError, f"owner 0: .*{why}"):
+                native.shim_counts(broken, "owner 0")
+        # however many writes were deferred, the case is not judged on them
+        deferring = ntcp_status(finished(shim_counts=counts), finished())
+        self.assertEqual((native.status_problems(deferring, TOKEN), native.status_deviations(deferring, TOKEN)),
+                         ([], []))
 
     def test_tso_of_the_port_and_its_owners(self):
         segmenting = dict(max_aggregate_len=65535, max_segments=64)

@@ -175,10 +175,12 @@ counters = json.loads(os.environ["FAKE_COUNTERS"])
 final = dict(counters, **json.loads(os.environ["FAKE_FINAL"]))
 answer = os.environ["FAKE_ANSWER"] == "1"
 members = [dict(owner=i, address=config["address"], state="waiting", max_buffer_bytes=None, tcp_segmentation=None,
-                listening=[], counters=None, refusals=None, snapshot=None) for i in range(owners)]
+                listening=[], counters=None, refusals=None, shim=None, snapshot=None) for i in range(owners)]
+shim = dict(epoll_waits=3, empty_epoll_waits=1, deferred_writes=2, deferred_flushes=1,
+            events_per_wait={"1": 2, "2": 0, "3": 0, "4": 1, "5-8": 0, "9-16": 0, "17+": 0})
 build = dict(profile="release", opt_level="3", debug=False, debug_level="0", debug_assertions=False)
 def write():
-    status = dict(schema="ntcp-mux-status-v2", address=config["address"], owners=owners, threads=owners,
+    status = dict(schema="ntcp-mux-status-v3", address=config["address"], owners=owners, threads=owners,
                   steering=dict(mode="rss"), tso=dict(requested=True, active=False), build=build,
                   members=members)
     with open(config["status"] + ".tmp", "w") as f:
@@ -186,7 +188,7 @@ def write():
     os.replace(config["status"] + ".tmp", config["status"])
 def stop(*_):
     for m in members:
-        m.update(state="finished", listening=[], counters=final, refusals=dict(emfile=0, enomem=0))
+        m.update(state="finished", listening=[], counters=final, refusals=dict(emfile=0, enomem=0), shim=shim)
     write()
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
@@ -206,7 +208,7 @@ while True:
         token = open(request).read().strip()
         if any((m["snapshot"] or {}).get("token") != token for m in members):
             for m in members:
-                m["snapshot"] = dict(token=token, counters=counters, refusals=dict(emfile=0, enomem=0))
+                m["snapshot"] = dict(token=token, counters=counters, refusals=dict(emfile=0, enomem=0), shim=shim)
             write()
     time.sleep(0.01)
 """

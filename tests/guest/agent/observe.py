@@ -394,7 +394,11 @@ def deltas(before, after, name, owner, problems):
 
 class NtcpCounters(load.StackHook):
     """ntcp's owner counters over each measured window, and their plausibility against
-    `observer`'s connections (which ends first)."""
+    `observer`'s connections (which ends first). The shim counts' growth (stack_native.shim_counts(),
+    with the epoll_waits that returned at least 4 events) is recorded only: one that went back is a
+    note of the window's "shim_notes", not a problem."""
+    # The fewest events of an epoll_wait counted in a window's events_4_plus.
+    LEAST_EVENTS = 4
     key = "stack"
 
     def __init__(self, observer, sleep=time.sleep):
@@ -424,7 +428,7 @@ class NtcpCounters(load.StackHook):
         for phase, taken in (("beginning", state), ("end", last)):
             problems += [f"ntcp owner {owner} did not answer the counter snapshot at the window's {phase} in "
                          f"{stack_native.NTCP_SNAPSHOT_SECONDS} s" for owner in taken["unanswered"]]
-        owners = {}
+        owners, notes = {}, []
         for owner in sorted(set(state["answers"]) | set(last["answers"])):
             old, new = state["answers"].get(owner), last["answers"].get(owner)
             # None: an owner that did not answer one of them (a problem already)
@@ -440,10 +444,17 @@ class NtcpCounters(load.StackHook):
             problems += [f"ntcp owner {owner}: {name} grew by {counters[name]}" for name in LIMITED if counters[name] > 0]
             problems += [f"ntcp owner {owner}: {count} calls refused with {name.upper()}"
                          for name, count in refusals.items() if count > 0]
-            owners[str(owner)] = dict(counters=counters, gauges=gauges, refusals=refusals)
+            shims = [stack_native.shim_counts(taken["shim"], f"ntcp owner {owner}'s {phase} snapshot")
+                     for phase, taken in (("beginning", old), ("end", new))]
+            shim = deltas(*[{k: v for k, v in s.items() if k != "events_per_wait"} for s in shims], "shim",
+                          owner, notes)
+            shim["events_per_wait"] = deltas(*[s["events_per_wait"] for s in shims], "shim events_per_wait",
+                                             owner, notes)
+            shim["events_4_plus"] = stack_native.events_at_least(shim["events_per_wait"], self.LEAST_EVENTS)
+            owners[str(owner)] = dict(counters=counters, gauges=gauges, refusals=refusals, shim=shim)
         snapshots = {phase: {k: v for k, v in taken.items() if k != "answers"}
                      for phase, taken in (("begin", state), ("end", last))}
-        return dict(snapshots=snapshots, owners=owners,
+        return dict(snapshots=snapshots, owners=owners, shim_notes=notes,
                     plausibility=plausibility(owners, *self.observer.placements.get(window, (None, "not observed")))), \
             problems
 
