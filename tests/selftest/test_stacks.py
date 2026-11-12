@@ -253,6 +253,69 @@ def ntcp_status(*members, address="198.18.0.1"):
                         for i, m in enumerate(members)]}
 
 
+# The Microsoft RSS verification suite for IPv4 as ntcp's toeplitz.rs quotes it (test
+# matches_the_rss_verification_suite, crates/adapters/ntcp-native/src/toeplitz.rs at the pinned
+# 73895792, from DPDK's app/test/test_thash.c): the key, then per row the destination and source
+# address, the destination and source port, and the hashes without and with ports.
+VERIFICATION_KEY = bytes([
+    0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3, 0x8f,
+    0xb0, 0xd0, 0xca, 0x2b, 0xcb, 0xae, 0x7b, 0x30, 0xb4, 0x77, 0xcb, 0x2d, 0xa3, 0x80, 0x30,
+    0xf2, 0x0c, 0x6a, 0x42, 0xb7, 0x3b, 0xbe, 0xac, 0x01, 0xfa])
+VERIFICATION_SUITE = (
+    ("161.142.100.80", "66.9.149.187", 1766, 2794, 0x323e8fc2, 0x51ccc178),
+    ("65.69.140.83", "199.92.111.2", 4739, 14230, 0xd718262a, 0xc626b0ea),
+    ("12.22.207.184", "24.19.198.95", 38024, 12898, 0xd2d0a5de, 0x5c2b394a),
+    ("209.142.163.6", "38.27.205.30", 2217, 48228, 0x82989176, 0xafc7327f),
+    ("202.188.127.2", "153.39.163.191", 1303, 44251, 0x5d1809c5, 0x10e828a2),
+)
+
+
+class FlowOwnerTest(unittest.TestCase):
+    def test_toeplitz_matches_the_rss_verification_suite(self):
+        for destination, source, destination_port, source_port, l3, l4 in VERIFICATION_SUITE:
+            with self.subTest(source=source):
+                addresses = native.ipv4_ports(source, destination, 0, 0)[:8]
+                self.assertEqual(native.toeplitz(VERIFICATION_KEY, addresses), l3)
+                self.assertEqual(native.toeplitz(VERIFICATION_KEY, native.ipv4_ports(
+                    source, destination, source_port, destination_port)), l4)
+        with self.assertRaisesRegex(stacks.StackError, "does not cover"):
+            native.toeplitz(VERIFICATION_KEY[:15], bytes(12))
+
+    def test_a_flow_belongs_to_the_owner_its_received_packets_hash_to(self):
+        # a packet the server receives comes from the remote (source) to the local address (destination)
+        table = [3, 1, 4, 1, 5, 9, 2, 6]
+        owner = native.flow_owner(dict(steering=dict(mode="rss", table=table, key=list(VERIFICATION_KEY))))
+        for destination, source, destination_port, source_port, _, l4 in VERIFICATION_SUITE:
+            with self.subTest(source=source):
+                self.assertEqual(owner(source, source_port, destination, destination_port), table[l4 & 7])
+        # one owner's single queue owns every flow
+        self.assertEqual(native.flow_owner(dict(steering=dict(mode="single-queue")))("1.2.3.4", 1, "5.6.7.8", 2), 0)
+
+    def test_a_v2_status_under_rss_names_each_flows_owner(self):
+        # the status file as the shim writes it since it records the key (stacks/ntcp/src/dpdk.rs mirror())
+        table = [0, 1, 2, 3, 3, 2, 1, 0]
+        status = ntcp_status({}, {}, {}, {})
+        status["steering"] = dict(mode="rss", algorithm="Default", key_octets=len(VERIFICATION_KEY),
+                                  key=list(VERIFICATION_KEY), table=table)
+        owner = native.flow_owner(json.loads(json.dumps(status)))
+        self.assertEqual([owner(source, source_port, destination, destination_port)
+                          for destination, source, destination_port, source_port, _, _ in VERIFICATION_SUITE],
+                         [table[l4 & 7] for *_, l4 in VERIFICATION_SUITE])
+        # a key of other than key_octets octets is refused
+        status["steering"]["key_octets"] = 52
+        with self.assertRaisesRegex(stacks.StackError, "has 40 octets, not its key_octets 52"):
+            native.flow_owner(status)
+
+    def test_a_status_that_does_not_tell_has_no_flow_owner(self):
+        # a status under rss with the key's length but not the key (a shim before it recorded the key)
+        rss = dict(mode="rss", algorithm="Default", key_octets=40, table=[0, 1, 2, 3])
+        for steering, why in ((rss, "records no RSS key"), (dict(rss, key=list(range(40)), table=[0, 1, 2]),
+                                                            "power-of-two"),
+                              (dict(mode="tagged"), "unknown ntcp steering")):
+            with self.subTest(why=why), self.assertRaisesRegex(stacks.StackError, why):
+                native.flow_owner(dict(steering=steering))
+
+
 TOKEN = "case-before-stop"
 
 

@@ -19,7 +19,9 @@ this phase. It
      of the server's processes during it; a server whose stack keeps a status
      file (ntcp) is ready only once every owner listens on the plugin's ports,
      and its owners' counters are recorded after stop, a dropped handoff, a
-     SYN dropped for room or a refusal for room failing the case; refusal
+     SYN dropped for room or a refusal for room failing the case; each
+     measured window of the plugin's load gets the evidence of observe.py
+     (threads, CPUs, connections; on ntcp each owner's counters); refusal
      cases start the server with the requested owners and poll readiness until
      it exits; a case that
      measures (case["measure"]) runs the plugin's measure step after the client
@@ -41,6 +43,7 @@ import threading
 import time
 import traceback
 
+import observe
 import plugin as interface
 import process
 from process import Failure, cancellation, defer_cancellation, require, save
@@ -418,6 +421,9 @@ class CaseRunner:
         paths = self.spec["paths"]
         directory = self.work / "plugin"
         directory.mkdir(parents=True, exist_ok=True)
+        # Each measured window's evidence: every stack's threads, CPUs and connections, ntcp's owner counters.
+        observer = observe.Observer(self.system, vfs["client"]["pci"])
+        hooks = [observe.NtcpCounters(observer, self.sleep), observer] if native.status else [observer]
         return interface.Context(
             self, case=dict(self.case, benchmark=self.spec["benchmark"]), config=self.spec["plugin"]["config"],
             paths=dict(variant=paths["variant"], roots=paths.get("roots", {}), passthru=paths.get("passthru", {})),
@@ -425,7 +431,7 @@ class CaseRunner:
             client_address=self.net["client"], prefix=self.net["prefix"], server_interface=vfs["server"]["interface"],
             client_interface=vfs["client"]["interface"], client_namespace=CLIENT_NAMESPACE,
             cpus=stacks.roles(self.stack, self.case["native_owners"]), native=native.to_json(), daemon=None,
-            budget=self.budget, out=self.out / "case", top=self.out / "top", work=directory)
+            budget=self.budget, out=self.out / "case", top=self.out / "top", work=directory, load_hook=hooks)
 
     def counters(self):
         text = self.system.call(["ip", "-n", CLIENT_NAMESPACE, "-j", "-s", "link", "show", "dev",
@@ -489,17 +495,9 @@ class CaseRunner:
             self.record["counter_snapshot"] = None
             return
         token = f"{self.case['name']}-before-stop"
-        stack_native.request_snapshot(self.ctx.native, token)
         self.snapshot_token = token
-        started = time.monotonic()
-        end = started + stack_native.NTCP_SNAPSHOT_SECONDS
-        while True:
-            waiting = stack_native.unanswered(stack_native.server_status(self.ctx.native), token)
-            if not waiting or time.monotonic() >= end:
-                break
-            self.sleep(SNAPSHOT_POLL)
-        self.record["counter_snapshot"] = dict(token=token, unanswered=waiting,
-                                               seconds=round(time.monotonic() - started, 3))
+        _, waiting, seconds = stack_native.snapshot(self.ctx.native, token, self.sleep, SNAPSHOT_POLL)
+        self.record["counter_snapshot"] = dict(token=token, unanswered=waiting, seconds=seconds)
 
     def serve(self):
         proc = self.start_server()

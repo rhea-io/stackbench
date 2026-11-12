@@ -1,0 +1,420 @@
+"""Evidence of each measured window beside its load (load.StackHooks the case phase hands
+the plugin as Context.load_hook): what the server's threads and CPUs did, where its
+connections went and, on ntcp, what each owner counted.
+
+Observer (every stack; the point record's "observe"): at the window's boundaries the
+schedstat run and wait times of every thread of the server's processes (its session), with
+comm, last CPU and affinity; the /proc/stat ticks and, where /proc/schedstat has them, the
+run and wait times of each server CPU (stacks.roles target and server) and peer CPU; the
+client namespace's TCP counters (nstat) and the client VF's IRQs (affinity, interrupts per
+CPU); all as deltas. Threads that appeared or disappeared in the window are listed. Once
+inside the window, SS_DELAY_SECONDS after it begins, one bounded `ss` in the client
+namespace records the established connections to the server address. On a stack that keeps
+a status file (ntcp) each connection gets the owner its flow belongs to
+(stacks.native.flow_owner), where the status tells. With the point: the TCP segments per
+completed request, and how busy each load CPU (load.load_threads) was; one at least
+CLIENT_BOUND busy marks the point client_bound and is a deviation of the window (the
+comparison there may be limited by the client), not a problem.
+
+NtcpCounters (ntcp; the point record's "stack"): an owner counter snapshot at both
+boundaries (stacks.native.snapshot), the per-owner deltas of every counter and refusal; a
+dropped handoff, a SYN dropped for room or a refusal in the window, or a snapshot not
+answered, is a problem of the point. Beside it, per owner, its connections as computed and
+its own-flow frames (received - handed_off + handoffs_received): an owner with connections
+but no frames of its own, or none but more than ARP_ALLOWANCE frames, is flagged.
+
+Every read is in the case phase, which runs on the observer CPU, and `ss` runs pinned
+there: nothing runs on the server or peer CPUs, nothing on the server's path.
+"""
+import os
+from pathlib import Path
+import re
+from signal import SIGKILL
+import time
+
+import load
+from process import require
+from stacks import native as stack_native
+
+# When the one read inside a window runs, after the window's run starts, and its bound.
+SS_DELAY_SECONDS = 1.5
+SS_SECONDS = 10
+KILL_SECONDS = 10
+SS = ("ss", "-tnH", "state", "established")
+# /proc/stat's per-CPU fields, in its order (USER_HZ ticks).
+CPU_FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
+# /proc/schedstat versions whose cpu<N> lines have rq_cpu_time and run_delay (ns) as fields 7 and 8.
+SCHEDSTAT_VERSIONS = (15, 16)
+NSTAT = ("nstat", "-a", "-s", "-z")
+NSTAT_SECONDS = 10
+# Client TCP counters nstat must show (TcpExtTCPPureAcks and TcpExtTCPHPAcks are recorded where shown),
+# and those counted per completed request.
+NSTAT_REQUIRED = ("TcpInSegs", "TcpOutSegs", "TcpRetransSegs", "TcpExtDelayedACKs")
+PER_REQUEST = ("TcpInSegs", "TcpOutSegs", "TcpRetransSegs")
+# The busy fraction of a load CPU that marks its window client_bound.
+CLIENT_BOUND = 0.9
+# The frames an owner without connections may take in one window: ARP (always queue 0).
+ARP_ALLOWANCE = 16
+# ntcp counters that, grown in a window, invalidate its point; refusals do too.
+LIMITED = ("handoffs_dropped", "listen_drops")
+SNAPSHOT_POLL = 0.02
+IPV4 = re.compile(r"(\d+\.\d+\.\d+\.\d+):(\d+)")
+
+
+# -- /proc --------------------------------------------------------------------
+
+def cpu_times(text, cpus):
+    """The CPU_FIELDS ticks of each of `cpus` in /proc/stat `text`: {cpu: {field: ticks}}."""
+    found = {}
+    for line in text.splitlines():
+        name, *values = line.split()
+        if name.startswith("cpu") and name[3:].isdecimal() and int(name[3:]) in cpus:
+            require(len(values) >= len(CPU_FIELDS), f"/proc/stat: short line {line!r}")
+            found[int(name[3:])] = dict(zip(CPU_FIELDS, map(int, values)))
+    missing = sorted(set(cpus) - set(found))
+    require(not missing, f"/proc/stat has no CPUs {missing}")
+    return found
+
+
+def schedstat(text):
+    """/proc/schedstat `text`: (its version, {cpu: dict(rq_cpu_time_ns, run_delay_ns)}, None
+    for a version not in SCHEDSTAT_VERSIONS)."""
+    lines = text.splitlines()
+    version = lines[0].split()
+    require(version[:1] == ["version"] and len(version) == 2, f"/proc/schedstat: no version in {lines[:1]}")
+    version = int(version[1])
+    if version not in SCHEDSTAT_VERSIONS:
+        return version, None
+    found = {}
+    for line in lines:
+        name, *values = line.split()
+        if name.startswith("cpu") and name[3:].isdecimal():
+            require(len(values) >= 8, f"/proc/schedstat: short line {line!r}")
+            found[int(name[3:])] = dict(rq_cpu_time_ns=int(values[6]), run_delay_ns=int(values[7]))
+    return version, found
+
+
+def nstat(text):
+    """`nstat -a -s -z` output `text`: {counter: value}."""
+    found = {}
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        words = line.split()
+        require(len(words) >= 2 and words[1].isdecimal(), f"nstat: unreadable line {line!r}")
+        found[words[0]] = int(words[1])
+    missing = [name for name in NSTAT_REQUIRED if name not in found]
+    require(not missing, f"nstat shows no {missing}")
+    return found
+
+
+def interrupts(text, pci):
+    """The IRQs of the device at `pci` in /proc/interrupts `text`: {irq: dict(name, counts:
+    {cpu: interrupts})}."""
+    lines = text.splitlines()
+    cpus = [int(word[3:]) for word in lines[0].split()]
+    require(cpus and all(word.startswith("CPU") for word in lines[0].split()), "/proc/interrupts: no CPU header")
+    found = {}
+    for line in lines[1:]:
+        words = line.split()
+        if not words or not words[0][:-1].isdecimal() or not words[-1].endswith(f"@pci:{pci}"):
+            continue
+        counts = words[1:1 + len(cpus)]
+        require(all(c.isdecimal() for c in counts), f"/proc/interrupts: unreadable line {line!r}")
+        found[int(words[0][:-1])] = dict(name=words[-1], counts=dict(zip(cpus, map(int, counts))))
+    return found
+
+
+def busy(ticks, schedstat, seconds):
+    """A CPU's busy fraction over a window: by its rq_cpu_time where schedstat has it, else by
+    its ticks (all but idle and iowait); with both and its irq and softirq ticks."""
+    total = sum(ticks[name] for name in CPU_FIELDS)
+    by_ticks = (total - ticks["idle"] - ticks["iowait"]) / total if total else None
+    by_time = schedstat["rq_cpu_time_ns"] / (seconds * 1e9) if schedstat is not None and seconds > 0 else None
+    by = "rq_cpu_time" if by_time is not None else "ticks"
+    return dict(busy=by_time if by_time is not None else by_ticks, by=by, busy_ticks=by_ticks,
+                busy_rq_cpu_time=by_time, irq=ticks["irq"], softirq=ticks["softirq"])
+
+
+def thread(task):
+    """One thread from its /proc/<pid>/task/<tid> directory: tid, start (clock ticks after
+    boot), comm, last CPU, affinity (Cpus_allowed_list), schedstat's run_ns, wait_ns and
+    timeslices; None if it is gone."""
+    try:
+        stat = (task / "stat").read_text()
+        schedstat = (task / "schedstat").read_text().split()
+        status = (task / "status").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        if task.exists():
+            raise
+        return None
+    fields = stat[stat.rindex(")") + 2:].split()
+    affinity = re.search(r"^Cpus_allowed_list:\s*(\S+)$", status, re.M)
+    require(affinity is not None and len(schedstat) == 3, f"{task}: no affinity or schedstat")
+    return dict(tid=int(task.name), start=int(fields[19]), comm=stat[stat.index("(") + 1:stat.rindex(")")],
+                cpu=int(fields[36]), affinity=affinity.group(1), run_ns=int(schedstat[0]),
+                wait_ns=int(schedstat[1]), timeslices=int(schedstat[2]))
+
+
+def threads(proc, pids):
+    """Every thread of processes `pids` under `proc`: {(pid, tid, start): thread}."""
+    found = {}
+    for pid in pids:
+        try:
+            tasks = sorted((Path(proc) / str(pid) / "task").iterdir(), key=lambda p: int(p.name))
+        except FileNotFoundError:
+            continue
+        for task in tasks:
+            record = thread(task)
+            if record is not None:
+                found[(pid, record["tid"], record["start"])] = dict(record, pid=pid)
+    return found
+
+
+def thread_deltas(before, after):
+    """Each thread's window: run_ns, wait_ns and timeslices grown, its comm, last CPU and
+    affinity at the end (`kept`); a thread that `appeared` counts from its start, one that
+    `disappeared` keeps what it was at the beginning."""
+    rows = []
+    for key in sorted(set(before) | set(after)):
+        old, new = before.get(key), after.get(key)
+        row = dict(new or old, state="kept" if old and new else "appeared" if new else "disappeared")
+        if old and new:
+            row.update({name: new[name] - old[name] for name in ("run_ns", "wait_ns", "timeslices")})
+            if old["affinity"] != new["affinity"]:
+                row["affinity_before"] = old["affinity"]
+        rows.append(row)
+    return rows
+
+
+# -- connections ----------------------------------------------------------------
+
+def connections(text, server_address):
+    """The client's established connections to `server_address` in `ss -tnH state
+    established` output `text` (Recv-Q Send-Q Local Peer ...), from the server's view:
+    [dict(remote, remote_port, local, local_port)], sorted. Connections to other
+    addresses are left out; a line it cannot read is refused."""
+    found = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        words = line.split()
+        require(len(words) >= 4, f"ss: unreadable line {line!r}")
+        local, peer = IPV4.fullmatch(words[2]), IPV4.fullmatch(words[3])
+        if peer is None or peer.group(1) != server_address:
+            continue
+        require(local is not None, f"ss: unreadable line {line!r}")
+        found.append(dict(remote=local.group(1), remote_port=int(local.group(2)), local=peer.group(1),
+                          local_port=int(peer.group(2))))
+    return sorted(found, key=lambda c: (c["local_port"], c["remote"], c["remote_port"]))
+
+
+def placement(status, flows):
+    """The owner of each of `flows` (connections()) on the server of ntcp `status`, set
+    on each flow, and the connections per owner: ({owner: count}, None), or (None, why)
+    when the status does not tell."""
+    if status is None:
+        return None, "the server wrote no status"
+    try:
+        owner = stack_native.flow_owner(status)
+    except stack_native.StackError as error:
+        return None, str(error)
+    counts = {str(member["owner"]): 0 for member in stack_native.owners_of(status)}
+    for flow in flows:
+        flow["owner"] = owner(flow["remote"], flow["remote_port"], flow["local"], flow["local_port"])
+        counts[str(flow["owner"])] += 1
+    return counts, None
+
+
+# -- hooks ----------------------------------------------------------------------
+
+class Observer(load.StackHook):
+    """Threads, CPUs and connections of each measured window, through the case's `system`
+    (case.System: path for the kernel's /proc files, proc for its processes' /proc/<pid>,
+    session_pids, call, start, wait, signal, in_namespace, pinned)."""
+    key = "observe"
+
+    def __init__(self, system, client_pci):
+        self.system, self.client_pci = system, client_pci
+        # The connections per owner of each window, None if unknown, for NtcpCounters.
+        self.placements = {}
+
+    def observer_argv(self, ctx, argv):
+        """`argv` in the client namespace on the observer CPU."""
+        return self.system.in_namespace(ctx.client_namespace, self.system.pinned(ctx.cpus["observer"], list(argv)))
+
+    def sample(self, ctx, window, phase):
+        cpus = sorted(set(ctx.cpus["target"]) | set(ctx.cpus["server"]) | set(ctx.cpus["peer"]))
+        started = time.monotonic()
+        stat = self.system.path("/proc/stat").read_text()
+        schedstat_path = self.system.path("/proc/schedstat")
+        version, schedstats = schedstat(schedstat_path.read_text()) if schedstat_path.exists() else (None, None)
+        irqs = interrupts(self.system.path("/proc/interrupts").read_text(), self.client_pci)
+        for irq, record in irqs.items():
+            record["affinity"] = self.system.path(f"/proc/irq/{irq}/smp_affinity_list").read_text().strip()
+        found = threads(self.system.proc, self.system.session_pids(ctx.server.proc))
+        counters = nstat(self.system.call(self.observer_argv(ctx, NSTAT), f"{window}-nstat-{phase}", NSTAT_SECONDS))
+        return dict(monotonic=started, cpus=cpu_times(stat, cpus), schedstat_version=version,
+                    schedstat=None if schedstats is None else {cpu: schedstats[cpu] for cpu in cpus
+                                                               if require(cpu in schedstats, f"/proc/schedstat has no "
+                                                                          f"cpu{cpu}") is None},
+                    irqs=irqs, threads=found, nstat=counters)
+
+    def begin(self, ctx, window):
+        output = Path(ctx.work) / f"{window}-ss.txt"
+        argv = self.observer_argv(ctx, ["sh", "-c", f'sleep {SS_DELAY_SECONDS} && exec "$@"', "sh", *SS])
+        before = self.sample(ctx, window, "begin")
+        proc, log = self.system.start(argv, f"{window}-ss", stdout=output)
+        return dict(before=before, proc=proc, log=log, output=output, started=time.monotonic(), argv=argv)
+
+    def ss(self, state):
+        """`ss`'s (exit status, None if it was killed; output; error output)."""
+        proc = state["proc"]
+        left = SS_DELAY_SECONDS + SS_SECONDS - (time.monotonic() - state["started"])
+        try:
+            code = self.system.wait(proc, max(left, 0.1))
+        except Exception:
+            self.system.signal(proc, SIGKILL)
+            self.system.wait(proc, KILL_SECONDS)
+            code = None
+        return code, Path(state["output"]).read_text(errors="replace"), load.tail(state["log"])
+
+    def end(self, ctx, window, state):
+        after = self.sample(ctx, window, "end")
+        before = state["before"]
+        problems = []
+        cpus = {str(cpu): {name: ticks[name] - before["cpus"][cpu][name] for name in CPU_FIELDS}
+                for cpu, ticks in after["cpus"].items()}
+        both = before["schedstat"] is not None and after["schedstat"] is not None
+        for cpu, row in cpus.items():
+            row["schedstat"] = {name: value - before["schedstat"][int(cpu)][name]
+                                for name, value in after["schedstat"][int(cpu)].items()} if both else None
+        irqs = {}
+        for irq in sorted(set(before["irqs"]) | set(after["irqs"])):
+            old, new = before["irqs"].get(irq), after["irqs"].get(irq)
+            irqs[str(irq)] = dict((new or old), counts={str(cpu): count - old["counts"][cpu]
+                                                        for cpu, count in new["counts"].items()} if old and new else None)
+            if old and new and old["affinity"] != new["affinity"]:
+                irqs[str(irq)]["affinity_before"] = old["affinity"]
+        if not irqs:
+            problems.append(f"the client VF {self.client_pci} has no IRQ in /proc/interrupts")
+        code, text, errors = self.ss(state)
+        record = dict(argv=state["argv"], delay_seconds=SS_DELAY_SECONDS, exit_status=code)
+        if code != 0:
+            problems.append(f"ss in the client namespace {'outlived its bound' if code is None else f'exited with status {code}'}: "
+                            f"{errors}")
+            flows = None
+        else:
+            flows = connections(text, ctx.server_address)
+            record.update(count=len(flows), flows=flows)
+        if ctx.native.get("status"):
+            owners, why = placement(stack_native.server_status(ctx.native), flows) if flows is not None else \
+                (None, "no connections read")
+            record.update(owners=owners, owners_unknown=why)
+            self.placements[window] = owners, why
+        counters = deltas(before["nstat"], after["nstat"], "client nstat", None, problems)
+        fields = dict(seconds=round(after["monotonic"] - before["monotonic"], 6),
+                      clock_ticks_per_second=os.sysconf("SC_CLK_TCK"), schedstat_version=after["schedstat_version"],
+                      cpus=cpus, threads=thread_deltas(before["threads"], after["threads"]), connections=record,
+                      client_irqs=irqs, client_tcp=dict(counters=counters), client=dict(peer=list(ctx.cpus["peer"])))
+        return fields, problems
+
+    def complete(self, fields, point):
+        """The client's TCP segments per completed request and the busy fraction of each load CPU;
+        one at least CLIENT_BOUND busy marks the point client_bound, a deviation of its window."""
+        completed = point["completed"]
+        counters = fields["client_tcp"]["counters"]
+        fields["client_tcp"]["per_request"] = {name: counters[name] / completed if completed else None
+                                               for name in PER_REQUEST}
+        client = fields["client"]
+        client.update(load=load.load_threads(client["peer"], point["concurrency"]), threshold=CLIENT_BOUND)
+        client["cpus"] = {str(cpu): busy(fields["cpus"][str(cpu)], fields["cpus"][str(cpu)]["schedstat"],
+                                         fields["seconds"]) for cpu in client["load"]}
+        bound = [dict(phase="window", kind="client_bound", cpu=int(cpu), busy=row["busy"], by=row["by"])
+                 for cpu, row in client["cpus"].items() if row["busy"] is not None and row["busy"] >= CLIENT_BOUND]
+        client["bound"] = bool(bound)
+        return fields, dict(client_bound=bool(bound)), bound
+
+
+def deltas(before, after, name, owner, problems):
+    """The growth of each of `after`'s counts over `before`'s (of ntcp's `owner`, if any); a
+    count that went back is a problem."""
+    whose = f"{name}" if owner is None else f"ntcp owner {owner}: {name}"
+    require(set(before) == set(after), f"{whose} {sorted(before)} became {sorted(after)}")
+    grown = {key: after[key] - before[key] for key in sorted(after)}
+    problems += [f"{whose} {key} went back by {-value}" for key, value in grown.items() if value < 0]
+    return grown
+
+
+class NtcpCounters(load.StackHook):
+    """ntcp's owner counters over each measured window, and their plausibility against
+    `observer`'s connections (which ends first)."""
+    key = "stack"
+
+    def __init__(self, observer, sleep=time.sleep):
+        self.observer, self.sleep = observer, sleep
+
+    def snapshot(self, ctx, window, phase):
+        token = f"{ctx.case['name']}-{window}-{phase}"
+        if stack_native.server_status(ctx.native) is None:
+            # A server without the stack's library writes no status (ntcp-lab's dpdk_echo).
+            return None
+        status, waiting, seconds = stack_native.snapshot(ctx.native, token, self.sleep, SNAPSHOT_POLL)
+        answers = {member["owner"]: None if member["owner"] in waiting else member["snapshot"]
+                   for member in stack_native.owners_of(status)}
+        return dict(token=token, unanswered=waiting, seconds=seconds, answers=answers)
+
+    def begin(self, ctx, window):
+        return self.snapshot(ctx, window, "begin")
+
+    def end(self, ctx, window, state):
+        last = self.snapshot(ctx, window, "end")
+        if state is None and last is None:
+            return dict(snapshots=None), []
+        problems = []
+        if state is None or last is None:
+            return dict(snapshots=None), [f"the ntcp status was {'not ' if state is None else ''}written at the "
+                                          f"window's beginning and {'not ' if last is None else ''}at its end"]
+        for phase, taken in (("beginning", state), ("end", last)):
+            problems += [f"ntcp owner {owner} did not answer the counter snapshot at the window's {phase} in "
+                         f"{stack_native.NTCP_SNAPSHOT_SECONDS} s" for owner in taken["unanswered"]]
+        owners = {}
+        for owner in sorted(set(state["answers"]) | set(last["answers"])):
+            old, new = state["answers"].get(owner), last["answers"].get(owner)
+            # None: an owner that did not answer one of them (a problem already)
+            if old is None or new is None:
+                owners[str(owner)] = None
+                continue
+            counters = deltas(old["counters"], new["counters"], "counter", owner, problems)
+            refusals = deltas(old["refusals"], new["refusals"], "refusals", owner, problems)
+            problems += [f"ntcp owner {owner}: {name} grew by {counters[name]}" for name in LIMITED if counters[name] > 0]
+            problems += [f"ntcp owner {owner}: {count} calls refused with {name.upper()}"
+                         for name, count in refusals.items() if count > 0]
+            owners[str(owner)] = dict(counters=counters, refusals=refusals)
+        snapshots = {phase: {k: v for k, v in taken.items() if k != "answers"}
+                     for phase, taken in (("begin", state), ("end", last))}
+        return dict(snapshots=snapshots, owners=owners,
+                    plausibility=plausibility(owners, *self.observer.placements.get(window, (None, "not observed")))), \
+            problems
+
+
+def plausibility(owners, connections, unknown):
+    """Each owner's connections (as placement() computed them, None if unknown) beside its
+    own-flow frames of the window (received - handed_off + handoffs_received; None without
+    both snapshots), and the flags: an owner with connections but no frames of its own,
+    one without connections but more than ARP_ALLOWANCE."""
+    rows, flags = {}, []
+    for owner, delta in owners.items():
+        frames = None
+        if delta is not None:
+            counters = delta["counters"]
+            frames = counters["received"] - counters["handed_off"] + counters["handoffs_received"]
+        count = None if connections is None else connections.get(owner, 0)
+        rows[owner] = dict(connections=count, own_flow_frames=frames)
+        if count is None or frames is None:
+            continue
+        if count > 0 and frames == 0:
+            flags.append(f"ntcp owner {owner}: {count} connections but no frames of its own")
+        elif count == 0 and frames > ARP_ALLOWANCE:
+            flags.append(f"ntcp owner {owner}: no connections but {frames} frames of its own")
+    return dict(arp_allowance=ARP_ALLOWANCE, owners=rows, flags=flags, connections_unknown=unknown)

@@ -93,6 +93,7 @@ class FakeCommands:
 # ---------------------------------------------------------------------------
 
 import case as guest_case  # noqa: E402
+import observe as guest_observe  # noqa: E402
 import process as guest_process  # noqa: E402
 
 SERVER_MAC, CLIENT_MAC = "52:54:00:51:00:01", "52:54:00:51:00:02"
@@ -101,6 +102,8 @@ VF_DEVICE = "0x101e"
 
 # The server VF's mlx5 IRQs in a guest_root: its async vector, then completion vectors 0 to 7.
 SERVER_IRQS = dict(async_=40, completions=tuple(range(41, 49)))
+# The guest's CPUs (stacks.roles places every role on 0 to 16).
+GUEST_CPUS = range(17)
 
 
 def interrupts(pci, async_irq, completions, other=()):
@@ -112,8 +115,9 @@ def interrupts(pci, async_irq, completions, other=()):
 
 
 def guest_root(root, server="enp0s3", client="enp0s4", driver="mlx5_core", macs=(SERVER_MAC, CLIENT_MAC)):
-    """A guest /sys with both VFs at their PCI addresses, the server VF's MSI-X IRQs in /proc, and the
-    other paths the case phase touches."""
+    """A guest /sys with both VFs at their PCI addresses, the server VF's MSI-X IRQs in /proc, the
+    GUEST_CPUS' /proc/stat and /proc/schedstat (idle, unchanging), and the other paths the case phase
+    touches."""
     root = Path(root)
     drivers = root / "sys/bus/pci/drivers"
     (drivers / driver).mkdir(parents=True, exist_ok=True)
@@ -133,10 +137,16 @@ def guest_root(root, server="enp0s3", client="enp0s4", driver="mlx5_core", macs=
         (root / "sys/bus/pci/devices" / server_pci / "msi_irqs" / str(irq)).write_text("msix\n")
         (root / f"proc/irq/{irq}").mkdir(parents=True)
         (root / f"proc/irq/{irq}/smp_affinity_list").write_text("0-16\n")
+    (root / "proc/irq/60").mkdir(parents=True)
+    (root / "proc/irq/60/smp_affinity_list").write_text("9-15\n")
     # the client VF's completion IRQ is no server IRQ
     (root / "proc/interrupts").write_text(interrupts(server_pci, SERVER_IRQS["async_"], SERVER_IRQS["completions"],
                                                      [" 60:  0  0  PCI-MSIX-0000:00:04.0  1-edge  "
                                                       "mlx5_comp0@pci:0000:00:04.0"]))
+    (root / "proc/stat").write_text("cpu  0 0 0 1700 0 0 0 0 0 0\n" + "".join(
+        f"cpu{cpu} 0 0 0 100 0 0 0 0 0 0\n" for cpu in GUEST_CPUS))
+    (root / "proc/schedstat").write_text("version 16\ntimestamp 4295000000\n" + "".join(
+        f"cpu{cpu} 0 0 0 0 0 0 0 0 0\n" for cpu in GUEST_CPUS))
     for size in (2048, 1048576):
         pool = root / f"sys/kernel/mm/hugepages/hugepages-{size}kB"
         pool.mkdir(parents=True)
@@ -163,16 +173,18 @@ def case_spec(stack="linux", owners=1, kind="serve", variant="v", ports=(7007,),
 
 class FakeGuest(guest_case.System):
     """The guest's configuration commands answered by a fake kernel; owned processes are real and local
-    (namespaces and CPU pinning are left out), so their sockets are sampled from the real /proc."""
+    (namespaces and CPU pinning are left out), so their sockets and threads are sampled from the real
+    /proc, the kernel's files (/proc/stat, /proc/schedstat, /proc/interrupts) from the guest `root`;
+    the observer's ss (observe.SS) prints `ss` instead."""
 
-    def __init__(self, root, logs, fail=None, offloads_on=(), counters_step=1000, addresses=None):
+    def __init__(self, root, logs, fail=None, offloads_on=(), counters_step=1000, addresses=None, ss=""):
         commands = guest_process.Commands(logs, time.monotonic() + 300)
         mounted = set()
         super().__init__(commands, root=root, caladan=None, is_mount=lambda p: Path(p) in mounted)
         self.proc = Path("/proc")
         self.mounted, self.fail, self.offloads_on = mounted, fail or {}, offloads_on
         self.counters_step, self.addresses = counters_step, addresses or {}
-        self.calls, self.counter = [], 0
+        self.calls, self.counter, self.ss = [], 0, ss
 
     def call(self, argv, name="command", seconds=30, check=True):
         argv = [str(a) for a in argv]
@@ -200,11 +212,22 @@ class FakeGuest(guest_case.System):
             return json.dumps([dict(stats64=dict(rx=dict(bytes=n * 100, packets=n), tx=dict(bytes=n * 90, packets=n)))])
         elif "-j" in argv and "addr" in argv:
             return json.dumps([dict(addr_info=self.addresses.get(argv[-1], []))])
+        elif "nstat" in argv:
+            self.counter += self.counters_step
+            n = self.counter
+            return "".join(f"{name} {n} 0.0\n" for name in ("TcpInSegs", "TcpOutSegs", "TcpRetransSegs",
+                                                             "TcpExtDelayedACKs"))
         return ""
 
     def status(self, argv, name="command", seconds=30):
         self.calls.append([str(a) for a in argv])
         return 0
+
+    def start(self, argv, name, env=None, cwd=None, stdout=None):
+        argv, ss = [str(a) for a in argv], list(guest_observe.SS)
+        if argv[-len(ss):] == ss:
+            argv = [*argv[:-len(ss)], "printf", "%s", self.ss]
+        return super().start(argv, name, env=env, cwd=cwd, stdout=stdout)
 
     @staticmethod
     def in_namespace(namespace, argv):

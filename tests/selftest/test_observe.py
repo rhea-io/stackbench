@@ -1,0 +1,475 @@
+"""Each measured window's evidence (guest/agent/observe.py): /proc threads and CPU ticks, the
+client's connections from ss and their ntcp owners, and ntcp's owner counter deltas, their
+per-window invalidity and their plausibility against the connections."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+import selftest.support  # noqa: F401  (paths)
+from selftest.test_stacks import VERIFICATION_KEY, VERIFICATION_SUITE
+
+import observe
+from process import Failure
+import stacks
+from stacks import native
+
+STAT = """cpu  10 0 10 100 0 0 0 0 0 0
+cpu0 1 2 3 4 5 6 7 8 0 0
+cpu1 10 20 30 40 50 60 70 80 0 0
+cpu2 9 9 9 9 9 9 9 9 0 0
+intr 1 2 3
+"""
+SS = """0      0           198.18.0.2:40002          198.18.0.1:9308
+0      0           198.18.0.2:40001          198.18.0.1:9308
+0      0           198.18.0.2:40003          198.18.0.1:9312
+0      0           198.18.0.2:50000          198.18.0.7:22
+0      0                [::1]:51000               [::1]:22
+"""
+SCHEDSTAT = """version 16
+timestamp 4295000000
+cpu0 0 0 10 5 7 3 1000 200 9
+domain0 00000003 1 2 3
+cpu1 0 0 10 5 7 3 5000 600 9
+cpu2 0 0 0 0 0 0 0 0 0
+"""
+CLIENT_PCI = "0000:00:04.0"
+INTERRUPTS = """           CPU0       CPU1       CPU2
+ 40:          1          0          0  PCI-MSIX-0000:00:03.0   1-edge      mlx5_comp0@pci:0000:00:03.0
+ 60:          2          0          0  PCI-MSIX-0000:00:04.0   0-edge      mlx5_async0@pci:0000:00:04.0
+ 61:          5        {c1}          0  PCI-MSIX-0000:00:04.0   1-edge      mlx5_comp0@pci:0000:00:04.0
+NMI:          0          0          0   Non-maskable interrupts
+"""
+NSTAT = """#kernel
+IpInReceives                    {i}         0.0
+TcpInSegs                       {i}         0.0
+TcpOutSegs                      {o}         0.0
+TcpRetransSegs                  0         0.0
+TcpExtDelayedACKs               3         0.0
+TcpExtTCPPureAcks               {i}         0.0
+"""
+QUIET = dict(received=0, transmitted=0, handed_off=0, handoffs_received=0, handoffs_dropped=0, listen_overflows=0,
+             listen_drops=0, time_wait_connections=0, time_wait_overflows=0)
+
+
+def task(root, pid, tid, comm, start, run, wait, cpu=3, affinity="0-8"):
+    """A /proc/<pid>/task/<tid> of a thread as the kernel prints it."""
+    directory = Path(root) / str(pid) / "task" / str(tid)
+    directory.mkdir(parents=True, exist_ok=True)
+    fields = ["S", "1", str(pid), str(pid), "0", "-1"] + ["0"] * 13 + [str(start)] + ["0"] * 16 + [str(cpu)] + ["0"] * 13
+    (directory / "stat").write_text(f"{tid} ({comm}) {' '.join(fields)}\n")
+    (directory / "schedstat").write_text(f"{run} {wait} {run // 1000}\n")
+    (directory / "status").write_text(f"Name:\t{comm}\nCpus_allowed:\tff\nCpus_allowed_list:\t{affinity}\n")
+    return directory
+
+
+class ProcTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def test_cpu_ticks(self):
+        self.assertEqual(observe.cpu_times(STAT, [1, 0]), {
+            0: dict(user=1, nice=2, system=3, idle=4, iowait=5, irq=6, softirq=7, steal=8),
+            1: dict(user=10, nice=20, system=30, idle=40, iowait=50, irq=60, softirq=70, steal=80)})
+        with self.assertRaisesRegex(Failure, r"no CPUs \[5\]"):
+            observe.cpu_times(STAT, [0, 5])
+
+    def test_threads_and_their_window(self):
+        # a comm with spaces and parentheses, as the kernel allows
+        task(self.tmp, 100, 100, "searchd", 50, 1000, 10)
+        task(self.tmp, 100, 101, "work (1) x", 60, 5000, 20, cpu=1, affinity="1")
+        task(self.tmp, 100, 102, "gone", 70, 7000, 30)
+        before = observe.threads(self.tmp, [100, 999])
+        self.assertEqual(before[(100, 101, 60)], dict(pid=100, tid=101, start=60, comm="work (1) x", cpu=1,
+                                                      affinity="1", run_ns=5000, wait_ns=20, timeslices=5))
+        task(self.tmp, 100, 100, "searchd", 50, 4000, 15, affinity="0-3")
+        task(self.tmp, 100, 101, "work (1) x", 60, 9000, 120, cpu=2, affinity="1")
+        shutil.rmtree(self.tmp / "100/task/102")
+        # tid 103 is new; tid 102 came back as another thread (another start)
+        task(self.tmp, 100, 103, "new", 80, 300, 3)
+        task(self.tmp, 100, 102, "reused", 90, 200, 2)
+        rows = observe.thread_deltas(before, observe.threads(self.tmp, [100]))
+        self.assertEqual([(r["tid"], r["comm"], r["state"], r["run_ns"], r["wait_ns"]) for r in rows], [
+            (100, "searchd", "kept", 3000, 5), (101, "work (1) x", "kept", 4000, 100),
+            (102, "gone", "disappeared", 7000, 30), (102, "reused", "appeared", 200, 2), (103, "new", "appeared", 300, 3)])
+        self.assertEqual((rows[0]["affinity"], rows[0]["affinity_before"]), ("0-3", "0-8"))
+        self.assertEqual(rows[1]["cpu"], 2)
+        self.assertNotIn("affinity_before", rows[1])
+
+    def test_a_thread_that_is_there_must_be_readable(self):
+        (task(self.tmp, 1, 1, "x", 1, 1, 1) / "schedstat").unlink()
+        with self.assertRaises(FileNotFoundError):
+            observe.threads(self.tmp, [1])
+
+    def test_schedstat_nstat_and_interrupts(self):
+        self.assertEqual(observe.schedstat(SCHEDSTAT), (16, {
+            0: dict(rq_cpu_time_ns=1000, run_delay_ns=200), 1: dict(rq_cpu_time_ns=5000, run_delay_ns=600),
+            2: dict(rq_cpu_time_ns=0, run_delay_ns=0)}))
+        self.assertEqual(observe.schedstat("version 14\ncpu0 1 2 3\n"), (14, None))
+        self.assertEqual(observe.nstat(NSTAT.format(i=7, o=9))["TcpOutSegs"], 9)
+        with self.assertRaisesRegex(Failure, r"nstat shows no \['TcpRetransSegs'\]"):
+            observe.nstat("TcpInSegs 1 0.0\nTcpOutSegs 1 0.0\nTcpExtDelayedACKs 1 0.0\n")
+        self.assertEqual(observe.interrupts(INTERRUPTS.format(c1=4), CLIENT_PCI), {
+            60: dict(name="mlx5_async0@pci:0000:00:04.0", counts={0: 2, 1: 0, 2: 0}),
+            61: dict(name="mlx5_comp0@pci:0000:00:04.0", counts={0: 5, 1: 4, 2: 0})})
+
+    def test_busy(self):
+        ticks = dict(dict.fromkeys(observe.CPU_FIELDS, 0), user=60, softirq=30, irq=2, idle=8)
+        self.assertEqual(observe.busy(ticks, None, 1.0), dict(busy=0.92, by="ticks", busy_ticks=0.92,
+                                                              busy_rq_cpu_time=None, irq=2, softirq=30))
+        self.assertEqual(observe.busy(ticks, dict(rq_cpu_time_ns=5e8, run_delay_ns=0), 1.0)["busy"], 0.5)
+        self.assertEqual(observe.busy(dict.fromkeys(observe.CPU_FIELDS, 0), None, 1.0)["busy"], None)
+
+    def test_the_real_proc(self):
+        # the kernel's own format: this process's threads and CPU 0
+        found = observe.threads(Path("/proc"), [os.getpid()])
+        self.assertIn(os.getpid(), [key[1] for key in found])
+        self.assertTrue(all(row["run_ns"] > 0 or row["timeslices"] >= 0 for row in found.values()))
+        self.assertEqual(set(observe.cpu_times(Path("/proc/stat").read_text(), [0])[0]), set(observe.CPU_FIELDS))
+
+
+class ConnectionsTest(unittest.TestCase):
+    def test_the_clients_connections_to_the_server_address(self):
+        self.assertEqual(observe.connections(SS, "198.18.0.1"), [
+            dict(remote="198.18.0.2", remote_port=40001, local="198.18.0.1", local_port=9308),
+            dict(remote="198.18.0.2", remote_port=40002, local="198.18.0.1", local_port=9308),
+            dict(remote="198.18.0.2", remote_port=40003, local="198.18.0.1", local_port=9312)])
+        self.assertEqual(observe.connections("", "198.18.0.1"), [])
+        with self.assertRaisesRegex(Failure, "unreadable line"):
+            observe.connections("0 0 198.18.0.1:1\n", "198.18.0.1")
+        with self.assertRaisesRegex(Failure, "unreadable line"):
+            observe.connections("0 0 [::1]:5 198.18.0.1:9308\n", "198.18.0.1")
+
+    def test_the_owner_of_each_connection(self):
+        # the verification suite's flows, the server at their destination address
+        table = [0, 1, 2, 3, 3, 2, 1, 0]
+        status = dict(address="x", steering=dict(mode="rss", table=table, key=list(VERIFICATION_KEY)),
+                      members=[dict(owner=o, address="x") for o in range(4)])
+        flows = [dict(remote=source, remote_port=sport, local=destination, local_port=dport)
+                 for destination, source, dport, sport, _, _ in VERIFICATION_SUITE]
+        counts, why = observe.placement(status, flows)
+        expected = [table[l4 & 7] for *_, l4 in VERIFICATION_SUITE]
+        self.assertEqual(([f["owner"] for f in flows], why), (expected, None))
+        self.assertEqual(counts, {str(o): expected.count(o) for o in range(4)})
+        # a status that does not tell gives no owners, and says why
+        status["steering"] = dict(mode="rss", key_octets=40, table=table)
+        self.assertEqual(observe.placement(status, flows)[0], None)
+        self.assertIn("records no RSS key", observe.placement(status, flows)[1])
+        self.assertEqual(observe.placement(None, flows), (None, "the server wrote no status"))
+
+
+class FakeSystem:
+    """case.System's side for Observer under the guest `root`: ss's output is `ss`, its exit
+    `code`; a `slow` ss outlives its bound; nstat shows `tcp` (TcpInSegs, TcpOutSegs)."""
+
+    def __init__(self, root, pids, ss=SS, code=0, slow=False):
+        self.root, self.proc, self.pids = Path(root), Path(root) / "proc", pids
+        self.ss_text, self.code, self.slow = ss, code, slow
+        self.started, self.signals, self.calls = [], [], []
+        self.tcp = [100, 200]
+
+    def path(self, text):
+        return self.root / text.lstrip("/")
+
+    def call(self, argv, name, seconds):
+        self.calls.append((name, argv))
+        return NSTAT.format(i=self.tcp[0], o=self.tcp[1])
+
+    def session_pids(self, proc):
+        return list(self.pids)
+
+    def in_namespace(self, namespace, argv):
+        return ["ip", "netns", "exec", namespace, *argv]
+
+    def pinned(self, cpus, argv):
+        return ["taskset", "-c", stacks.cpu_list(cpus), *argv]
+
+    def start(self, argv, name, stdout=None):
+        self.started.append((name, argv))
+        Path(stdout).write_text("" if self.slow else self.ss_text)
+        log = Path(stdout).with_suffix(".log")
+        log.write_text("ss: errors\n")
+        return SimpleNamespace(returncode=None), log
+
+    def wait(self, proc, seconds):
+        if self.slow and not self.signals:
+            raise Failure(f"command timed out after {seconds}s")
+        return None if self.signals else self.code
+
+    def signal(self, proc, sig):
+        self.signals.append(sig)
+
+
+class Owners:
+    """ntcp's owners answering snapshot requests: on each poll (the snapshot's sleep), every
+    owner in `answering` answers the requested token with its counters, which grow by
+    `growth` (owner -> {counter: per answer}) at each answer."""
+
+    def __init__(self, path, owners=4, answering=None, growth=None, steering=None):
+        self.path, self.owners = Path(path), owners
+        self.answering = set(range(owners) if answering is None else answering)
+        self.growth = growth or {}
+        self.counters = {o: dict(QUIET) for o in range(owners)}
+        self.refusals = {o: dict(emfile=0, enomem=0) for o in range(owners)}
+        self.snapshots = {o: None for o in range(owners)}
+        self.steering = steering or dict(mode="rss", algorithm="Default", key_octets=40, table=[0, 1, 2, 3])
+        self.write()
+
+    def write(self):
+        self.path.write_text(json.dumps(dict(
+            schema=native.NTCP_STATUS_SCHEMA, address="198.18.0.1", owners=self.owners, steering=self.steering,
+            members=[dict(owner=o, address="198.18.0.1", state="running", snapshot=self.snapshots[o])
+                     for o in range(self.owners)])))
+
+    def poll(self, _seconds):
+        token = Path(str(self.path) + ".snapshot").read_text().strip()
+        for owner in self.answering:
+            if (self.snapshots[owner] or {}).get("token") != token:
+                for name, step in self.growth.get(owner, {}).items():
+                    target = self.refusals if name in ("emfile", "enomem") else self.counters
+                    target[owner][name] += step
+                self.snapshots[owner] = dict(token=token, counters=dict(self.counters[owner]),
+                                             refusals=dict(self.refusals[owner]))
+        self.write()
+
+
+class HooksTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.proc = self.tmp / "proc"
+        self.proc.mkdir()
+        (self.proc / "stat").write_text(STAT)
+        (self.proc / "interrupts").write_text(INTERRUPTS.format(c1=4))
+        for irq in (60, 61):
+            (self.proc / f"irq/{irq}").mkdir(parents=True)
+            (self.proc / f"irq/{irq}/smp_affinity_list").write_text("0-2\n")
+        task(self.proc, 7, 7, "searchd", 1, 100, 10)
+        cpus = dict(stacks.roles("ntcp", 4), target=[0, 1], server=[0, 1], peer=[2])
+        self.status = self.tmp / native.NTCP_STATUS
+        self.ctx = SimpleNamespace(case=dict(name="v-4"), cpus=cpus, work=self.tmp, client_namespace="client-ns",
+                                   server_address="198.18.0.1", server=SimpleNamespace(proc=None),
+                                   native=dict(status=str(self.status)))
+
+    def observe(self, system, window="w", during=None):
+        observer = observe.Observer(system, CLIENT_PCI)
+        state = observer.begin(self.ctx, window)
+        if during:
+            during()
+        return observer, observer.end(self.ctx, window, state)
+
+    def test_threads_cpus_and_connections_of_a_window(self):
+        system = FakeSystem(self.tmp, [7])
+        self.ctx.native = {}
+        (self.proc / "schedstat").write_text(SCHEDSTAT)
+
+        def during():
+            task(self.proc, 7, 7, "searchd", 1, 900, 30)
+            (self.proc / "stat").write_text(STAT.replace("cpu1 10 20 30", "cpu1 15 20 33")
+                                            .replace("cpu2 9 9 9 9 9 9 9 9", "cpu2 99 9 9 9 9 9 19 9"))
+            (self.proc / "schedstat").write_text(SCHEDSTAT.replace("cpu1 0 0 10 5 7 3 5000 600", "cpu1 0 0 10 5 7 3 7000 650"))
+            (self.proc / "interrupts").write_text(INTERRUPTS.format(c1=40))
+            (self.proc / "irq/61/smp_affinity_list").write_text("1\n")
+            system.tcp = [1100, 2700]
+        observer, (fields, problems) = self.observe(system, during=during)
+        self.assertEqual(problems, [])
+        # nstat at both boundaries, in the client namespace on the observer CPU
+        self.assertEqual(system.calls, [(f"w-nstat-{phase}", ["ip", "netns", "exec", "client-ns", "taskset", "-c",
+                                                              "16", "nstat", "-a", "-s", "-z"])
+                                        for phase in ("begin", "end")])
+        self.assertEqual((fields["client_tcp"]["counters"]["TcpInSegs"], fields["client_tcp"]["counters"]["TcpOutSegs"],
+                          fields["client_tcp"]["counters"]["TcpExtDelayedACKs"]), (1000, 2500, 0))
+        self.assertEqual(fields["schedstat_version"], 16)
+        self.assertEqual(fields["cpus"]["1"]["schedstat"], dict(rq_cpu_time_ns=2000, run_delay_ns=50))
+        # the client VF's IRQs, not the server VF's: affinity and interrupts per CPU over the window
+        self.assertEqual(fields["client_irqs"], {
+            "60": dict(name="mlx5_async0@pci:0000:00:04.0", affinity="0-2", counts={"0": 0, "1": 0, "2": 0}),
+            "61": dict(name="mlx5_comp0@pci:0000:00:04.0", affinity="1", affinity_before="0-2",
+                       counts={"0": 0, "1": 36, "2": 0})})
+        # the one read inside the window: ss after its delay, in the client namespace, on the observer CPU
+        (name, argv), = system.started
+        self.assertEqual(name, "w-ss")
+        self.assertEqual(argv, ["ip", "netns", "exec", "client-ns", "taskset", "-c", "16", "sh", "-c",
+                                f'sleep {observe.SS_DELAY_SECONDS} && exec "$@"', "sh", "ss", "-tnH", "state",
+                                "established"])
+        zero = dict(rq_cpu_time_ns=0, run_delay_ns=0)
+        self.assertEqual(fields["cpus"], {
+            "0": dict(dict.fromkeys(observe.CPU_FIELDS, 0), schedstat=zero),
+            "1": dict(dict.fromkeys(observe.CPU_FIELDS, 0), user=5, system=3,
+                      schedstat=dict(rq_cpu_time_ns=2000, run_delay_ns=50)),
+            "2": dict(dict.fromkeys(observe.CPU_FIELDS, 0), user=90, softirq=10, schedstat=zero)})
+        # with the point: segments per request; the load CPU 2, busy 100 of its 100 ticks without schedstat time
+        # of its own, is busy by schedstat's rq_cpu_time: 0
+        completed, marks, deviations = observer.complete(fields, dict(completed=500, concurrency=1))
+        self.assertIs(completed, fields)
+        self.assertEqual(fields["client_tcp"]["per_request"], dict(TcpInSegs=2.0, TcpOutSegs=5.0, TcpRetransSegs=0.0))
+        self.assertEqual(fields["client"]["load"], [2])
+        self.assertEqual(fields["client"]["cpus"]["2"]["by"], "rq_cpu_time")
+        self.assertEqual((fields["client"]["cpus"]["2"]["busy_ticks"], fields["client"]["cpus"]["2"]["softirq"]),
+                         (1.0, 10))
+        self.assertEqual((marks, deviations, fields["client"]["bound"]), (dict(client_bound=False), [], False))
+        (row,) = fields["threads"]
+        self.assertEqual((row["comm"], row["state"], row["run_ns"], row["wait_ns"]), ("searchd", "kept", 800, 20))
+        connections = fields["connections"]
+        self.assertEqual((connections["exit_status"], connections["count"]), (0, 3))
+        self.assertEqual(connections["flows"][0], dict(remote="198.18.0.2", remote_port=40001, local="198.18.0.1",
+                                                       local_port=9308))
+        # a stack without a status file: no owners
+        self.assertNotIn("owners", connections)
+        self.assertEqual(observer.placements, {})
+        json.dumps(fields)
+
+    def test_the_kernels_files_under_its_root_and_the_servers_threads_under_its_proc(self):
+        # a guest root apart from the /proc of the server's processes (the selftests' FakeGuest)
+        system = FakeSystem(self.tmp, [7])
+        system.proc = self.tmp / "processes"
+        task(system.proc, 7, 7, "elsewhere", 1, 100, 10)
+        self.ctx.native = {}
+        _, (fields, problems) = self.observe(system)
+        self.assertEqual(([row["comm"] for row in fields["threads"]], problems), (["elsewhere"], []))
+        self.assertEqual(sorted(fields["cpus"]), ["0", "1", "2"])
+        self.assertEqual(sorted(fields["client_irqs"]), ["60", "61"])
+
+    def test_a_busy_load_cpu_marks_the_point_client_bound(self):
+        self.ctx.native = {}
+
+        def during():
+            (self.proc / "stat").write_text(STAT.replace("cpu2 9 9 9 9 9 9 9 9", "cpu2 99 9 9 10 9 9 9 9"))
+        system = FakeSystem(self.tmp, [7])
+        observer, (fields, _) = self.observe(system, during=during)
+        # without /proc/schedstat, by ticks: 90 of 91
+        self.assertEqual(fields["schedstat_version"], None)
+        _, marks, deviations = observer.complete(fields, dict(completed=0, concurrency=1))
+        self.assertEqual(fields["client_tcp"]["per_request"], dict.fromkeys(observe.PER_REQUEST))
+        self.assertEqual(marks, dict(client_bound=True))
+        self.assertEqual(deviations, [dict(phase="window", kind="client_bound", cpu=2, busy=90 / 91, by="ticks")])
+
+    def test_a_client_vf_without_irqs_is_a_problem(self):
+        self.ctx.native = {}
+        (self.proc / "interrupts").write_text("           CPU0\n 1: 0 x y\n")
+        _, (_, problems) = self.observe(FakeSystem(self.tmp, [7]))
+        self.assertEqual(problems, ["the client VF 0000:00:04.0 has no IRQ in /proc/interrupts"])
+
+    def test_an_ss_that_fails_or_outlives_its_bound_is_a_problem(self):
+        self.ctx.native = {}
+        _, (fields, problems) = self.observe(FakeSystem(self.tmp, [7], code=1))
+        self.assertEqual(problems, ["ss in the client namespace exited with status 1: ss: errors\n"])
+        self.assertNotIn("flows", fields["connections"])
+        system = FakeSystem(self.tmp, [7], slow=True)
+        with mock.patch.object(observe, "SS_DELAY_SECONDS", 0), mock.patch.object(observe, "SS_SECONDS", 0):
+            _, (fields, problems) = self.observe(system)
+        self.assertEqual(system.signals, [9])
+        self.assertEqual(problems, ["ss in the client namespace outlived its bound: ss: errors\n"])
+
+    def hooks(self, owners, system=None):
+        observer = observe.Observer(system or FakeSystem(self.tmp, [7]), CLIENT_PCI)
+        return [observe.NtcpCounters(observer, owners.poll), observer]
+
+    def window(self, hooks, window="w"):
+        states = [hook.begin(self.ctx, window) for hook in hooks]
+        return [hook.end(self.ctx, window, state) for hook, state in reversed(list(zip(hooks, states)))]
+
+    def test_ntcp_owner_deltas_over_a_window(self):
+        growth = {0: dict(received=100, transmitted=90, time_wait_connections=1), 1: dict(received=50, handed_off=50),
+                  2: dict(received=3), 3: dict(handoffs_received=50, received=10)}
+        owners = Owners(self.status, growth=growth)
+        (_, observed), (fields, problems) = self.window(self.hooks(owners))
+        self.assertEqual((observed, problems), ([], []))
+        snapshots = fields["snapshots"]
+        self.assertEqual((snapshots["begin"]["token"], snapshots["end"]["token"]), ("v-4-w-begin", "v-4-w-end"))
+        self.assertEqual((snapshots["begin"]["unanswered"], snapshots["end"]["unanswered"]), ([], []))
+        # each owner's counters grew once between the window's two snapshots
+        self.assertEqual(fields["owners"]["0"]["counters"], dict(QUIET, received=100, transmitted=90,
+                                                                 time_wait_connections=1))
+        self.assertEqual(fields["owners"]["0"]["refusals"], dict(emfile=0, enomem=0))
+        # the status records no RSS key: the connections' owners are unknown, the frames are kept
+        plausibility = fields["plausibility"]
+        self.assertEqual(plausibility["owners"], {"0": dict(connections=None, own_flow_frames=100),
+                                                  "1": dict(connections=None, own_flow_frames=0),
+                                                  "2": dict(connections=None, own_flow_frames=3),
+                                                  "3": dict(connections=None, own_flow_frames=60)})
+        self.assertIn("records no RSS key", plausibility["connections_unknown"])
+        self.assertEqual(plausibility["flags"], [])
+
+    def test_connections_beside_own_flow_frames(self):
+        # the three flows to 198.18.0.1 of SS hash to table entries 0, 1 and 2 under the verification key:
+        # owners 0, 0 and 1, owners 2 and 3 have none
+        flows = observe.connections(SS, "198.18.0.1")
+        steering = dict(mode="rss", table=[0, 0, 1, 1], key=list(VERIFICATION_KEY))
+        owner = native.flow_owner(dict(steering=steering))
+        expected = [owner(f["remote"], f["remote_port"], f["local"], f["local_port"]) for f in flows]
+        self.assertEqual(expected, [0, 0, 1])
+        counts = {str(o): expected.count(o) for o in range(4)}
+        busy = [o for o in range(4) if counts[str(o)]]
+        idle = [o for o in range(4) if not counts[str(o)]]
+        # a busy owner without frames of its own, an idle one with more than ARP, an idle one with ARP alone
+        growth = {busy[0]: dict(received=40), idle[0]: dict(received=observe.ARP_ALLOWANCE + 1),
+                  idle[1]: dict(received=observe.ARP_ALLOWANCE)}
+        owners = Owners(self.status, growth=growth, steering=steering)
+        (observe_fields, _), (fields, problems) = self.window(self.hooks(owners))
+        self.assertEqual(problems, [])
+        self.assertEqual(observe_fields["connections"]["owners"], counts)
+        self.assertEqual([f["owner"] for f in observe_fields["connections"]["flows"]], expected)
+        rows = fields["plausibility"]["owners"]
+        self.assertEqual(rows[str(busy[0])], dict(connections=counts[str(busy[0])], own_flow_frames=40))
+        self.assertEqual(sorted(fields["plausibility"]["flags"]), sorted(
+            [f"ntcp owner {o}: {counts[str(o)]} connections but no frames of its own" for o in busy[1:]] +
+            [f"ntcp owner {idle[0]}: no connections but {observe.ARP_ALLOWANCE + 1} frames of its own"]))
+        self.assertIsNone(fields["plausibility"]["connections_unknown"])
+
+    def test_drops_and_refusals_in_a_window_are_its_problems(self):
+        owners = Owners(self.status, growth={1: dict(handoffs_dropped=2), 2: dict(listen_drops=1, emfile=3)})
+        _, (fields, problems) = self.window(self.hooks(owners))
+        self.assertEqual(problems, ["ntcp owner 1: handoffs_dropped grew by 2", "ntcp owner 2: listen_drops grew by 1",
+                                    "ntcp owner 2: 3 calls refused with EMFILE"])
+        self.assertEqual(fields["owners"]["2"]["refusals"], dict(emfile=3, enomem=0))
+        # counters that went back are a problem too
+        owners.growth = {0: dict(received=-5)}
+        _, (_, problems) = self.window(self.hooks(owners), "w2")
+        self.assertEqual(problems, ["ntcp owner 0: counter received went back by 5"])
+
+    def test_an_unanswered_snapshot_is_a_problem(self):
+        owners = Owners(self.status, answering=[0, 1, 2])
+        with mock.patch.object(native, "NTCP_SNAPSHOT_SECONDS", 0.05):
+            _, (fields, problems) = self.window(self.hooks(owners))
+        self.assertEqual(problems, [f"ntcp owner 3 did not answer the counter snapshot at the window's {phase} in "
+                                    "0.05 s" for phase in ("beginning", "end")])
+        self.assertEqual(fields["snapshots"]["end"]["unanswered"], [3])
+        self.assertIsNone(fields["owners"].get("3"))
+        self.assertEqual(fields["plausibility"]["owners"]["3"], dict(connections=None, own_flow_frames=None))
+
+    def test_a_server_without_the_shim_has_no_snapshots(self):
+        hooks = self.hooks(SimpleNamespace(poll=None))
+        (observed, _), (fields, problems) = self.window(hooks)
+        self.assertEqual((fields, problems), (dict(snapshots=None), []))
+        self.assertEqual(observed["connections"]["owners_unknown"], "the server wrote no status")
+
+
+class SnapshotScriptTest(unittest.TestCase):
+    def test_the_snapshot_waits_for_owners_that_answer_on_their_own(self):
+        # an owner process answering as the shim does, every 10 ms of its drives
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        status = tmp / native.NTCP_STATUS
+        Owners(status, owners=1)
+        code = ("import json, os, sys, time\np = sys.argv[1]\nwhile True:\n"
+                "    if os.path.exists(p + '.snapshot'):\n        t = open(p + '.snapshot').read().strip()\n"
+                "        s = json.load(open(p))\n        s['members'][0]['snapshot'] = dict(token=t, counters={}, refusals={})\n"
+                "        open(p + '.tmp', 'w').write(json.dumps(s)); os.replace(p + '.tmp', p); sys.exit(0)\n"
+                "    time.sleep(0.01)\n")
+        proc = subprocess.Popen([sys.executable, "-c", code, str(status)])
+        self.addCleanup(proc.wait, 10)
+        found, waiting, seconds = native.snapshot(dict(status=str(status)), "t1")
+        self.assertEqual((waiting, found["members"][0]["snapshot"]["token"]), ([], "t1"))
+        self.assertLess(seconds, native.NTCP_SNAPSHOT_SECONDS)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -825,6 +825,21 @@ class Measuring(FakePlugin):
         return super().stop(ctx)
 
 
+class Hooking(Measuring):
+    """Takes the context's load hooks and runs ntcp's counters over one window."""
+
+    def __init__(self, code=LISTENER):
+        super().__init__()
+        self.code = code
+
+    def measure(self, ctx):
+        self.hooks = ctx.load_hook
+        if isinstance(ctx.load_hook[0], case.observe.NtcpCounters):
+            counters = ctx.load_hook[0]
+            self.window = counters.end(ctx, "w", counters.begin(ctx, "w"))
+        return super().measure(ctx)
+
+
 class MeasureTest(CaseTestBase):
     def measured(self, kind="serve", owners=1):
         spec = case_spec("linux", owners, kind=kind)
@@ -845,6 +860,31 @@ class MeasureTest(CaseTestBase):
         self.assertEqual((window["name"], window["clock"]), ("steady", "CLOCK_REALTIME"))
         self.assertLess(abs(window["start"] - time.time()), 60)
         self.assertGreaterEqual(window["end"] - window["start"], 0.01)
+
+    def test_every_stack_observes_its_windows_and_ntcp_counts_them(self):
+        fake = Hooking()
+        record = self.run_case(self.measured(), fake)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual([type(hook) for hook in fake.hooks], [case.observe.Observer])
+        # ntcp's owners answer each window's two snapshots, and the one before stop as well
+        self.hugepages("ntcp")
+        shutil.rmtree(self.out)
+        fake = Hooking(NTCP_SERVER)
+        values = dict(FAKE_PORT="7007", FAKE_LATE="0", FAKE_COUNTERS=json.dumps(COUNTERS), FAKE_FINAL="{}",
+                      FAKE_ANSWER="1")
+        spec = case_spec("ntcp", 4, ports=(7007,))
+        spec["case"]["measure"], spec["budget"]["measure"] = True, 20
+        with mock.patch.dict(os.environ, values):
+            record = self.run_case(spec, fake)
+        self.assertTrue(record["passed"], record)
+        counters, observer = fake.hooks
+        self.assertEqual((type(counters), type(observer)), (case.observe.NtcpCounters, case.observe.Observer))
+        self.assertIs(counters.observer, observer)
+        fields, problems = fake.window
+        self.assertEqual(problems, [])
+        self.assertEqual({phase: s["unanswered"] for phase, s in fields["snapshots"].items()}, dict(begin=[], end=[]))
+        self.assertEqual(fields["owners"]["3"]["counters"], {name: 0 for name in COUNTERS})
+        self.assertEqual(record["counter_snapshot"]["unanswered"], [])
 
     def test_the_measure_problems_and_failures_fail_the_case(self):
         record = self.run_case(self.measured(), Measuring(problems=["p99 too high"]))

@@ -10,14 +10,17 @@ A stack whose server keeps a status file (Native.status: ntcp's shim,
 stacks/ntcp/src/status.rs) tells through it whether every owner serves the
 plugin's ports (unserved(), part of the server's readiness), what each owner
 counted while all of them ran (a snapshot asked for before the server is
-stopped: request_snapshot(), unanswered()), judged once it stopped: problems
-(status_problems()) and deviations (status_deviations()), and whether its
-backend segmented TCP (tso()).
+stopped, or at a measured window's boundaries: request_snapshot(),
+unanswered(), snapshot()), judged once it stopped: problems
+(status_problems()) and deviations (status_deviations()), whether its
+backend segmented TCP (tso()) and which owner a TCP flow belongs to
+(flow_owner(), toeplitz()).
 """
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
+import time
 
 from . import (BROADCAST, CLIENT_ADDRESS, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, NETMASK, PREFIX,
                SERVER_ADDRESS, SERVER_PCI, StackError, cpu_list, daemon_cpus, native_owners, require,
@@ -315,6 +318,73 @@ def request_snapshot(native, token):
 def unanswered(status, token):
     """The owners of <status> whose snapshot does not answer <token> yet."""
     return [m["owner"] for m in owners_of(status) if (m["snapshot"] or {}).get("token") != token]
+
+
+def snapshot(native, token, sleep=time.sleep, poll=0.02):
+    """Ask every owner of the server of <native> for a counter snapshot answering
+    <token> and wait until each answered or NTCP_SNAPSHOT_SECONDS passed. Returns
+    (the status then, the owners that did not answer, the seconds waited)."""
+    request_snapshot(native, token)
+    started = time.monotonic()
+    end = started + NTCP_SNAPSHOT_SECONDS
+    while True:
+        status = server_status(native)
+        waiting = unanswered(status, token)
+        if not waiting or time.monotonic() >= end:
+            return status, waiting, round(time.monotonic() - started, 3)
+        sleep(poll)
+
+
+def toeplitz(key, data):
+    """The Toeplitz hash of RSS under <key> (octets) of <data> (octets): the XOR, over
+    every set bit i of <data> (most significant bit of the first octet first), of the
+    32-bit window of <key> starting at bit i (ntcp's
+    crates/adapters/ntcp-native/src/toeplitz.rs, bit for bit)."""
+    key, data = bytes(key), bytes(data)
+    require(len(key) >= len(data) + 4, f"a {len(key)}-octet key does not cover {len(data)} octets of input")
+    bits, value = len(key) * 8, int.from_bytes(key, "big")
+    result = 0
+    for i in range(len(data) * 8):
+        if data[i // 8] >> (7 - i % 8) & 1:
+            result ^= value >> (bits - 32 - i) & 0xFFFFFFFF
+    return result
+
+
+def ipv4_ports(source, destination, source_port, destination_port):
+    """RSS's IPv4 TCP input: source and destination address, source and destination
+    port, 12 octets in network order."""
+    octets = [int(part) for address in (source, destination) for part in address.split(".")]
+    require(len(octets) == 8 and all(0 <= o < 256 for o in octets), f"not IPv4 addresses: {source}, {destination}")
+    return bytes(octets) + source_port.to_bytes(2, "big") + destination_port.to_bytes(2, "big")
+
+
+def flow_owner(status):
+    """The owner of a TCP flow of the server of <status>, as ntcp routes it
+    (ntcp-native's SharedFlows::owner, flows.rs at the pinned rev): a function of
+    (remote address, remote port, local address, local port), local being the
+    server's. The header's "steering" tells how: "single-queue" (one owner) owns
+    every flow; "rss" mirrors the port's RSS, the flow belonging to
+    table[h & (len(table) - 1)], h the Toeplitz hash under the key of the input of
+    a packet the server receives: remote address, local address, remote port,
+    local port, the key's octets the status's "key" (stacks/ntcp/src/dpdk.rs
+    mirror()), as many as its "key_octets". Raises StackError when the status does
+    not tell, as one under "rss" without "key" (a shim before d1493d4c) does not."""
+    steering = status["steering"]
+    mode = steering.get("mode")
+    if mode == "single-queue":
+        return lambda remote, remote_port, local, local_port: 0
+    require(mode == "rss", f"unknown ntcp steering {steering}")
+    table, key = steering.get("table"), steering.get("key")
+    require(isinstance(table, list) and table and not len(table) & (len(table) - 1),
+            f"ntcp steering table {table!r} is not of a power-of-two length")
+    require(isinstance(key, list) and all(isinstance(o, int) and 0 <= o < 256 for o in key),
+            f"the status records no RSS key (steering {steering})")
+    require(steering.get("key_octets", len(key)) == len(key),
+            f"the status's RSS key has {len(key)} octets, not its key_octets {steering.get('key_octets')}")
+    key = bytes(key)
+    toeplitz(key, bytes(12))
+    return lambda remote, remote_port, local, local_port: table[
+        toeplitz(key, ipv4_ports(remote, local, remote_port, local_port)) & (len(table) - 1)]
 
 
 def status_problems(status, token):

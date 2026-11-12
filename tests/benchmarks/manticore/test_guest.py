@@ -1080,6 +1080,13 @@ class WholeCaseTest(unittest.TestCase):
         result = json.loads((out.parent / "measure.json").read_text())
         self.assertEqual(result["windows"], [dict(name="id-closed-loop-1", start=1700000000.123456,
                                                    end=1700000030.123456, clock="CLOCK_REALTIME")])
+        # the window's observation (guest/agent/observe.py) beside the point's own fields
+        (point,) = result["results"]["points"]
+        observed, bound = point.pop("observe"), point.pop("client_bound")
+        self.assertEqual((sorted(observed["client"]), bound), (["bound", "cpus", "load", "peer", "threshold"], False))
+        # from the fake guest's idle /proc/stat and /proc/schedstat and its ss, whatever the host does
+        self.assertEqual({cpu: row["busy"] for cpu, row in observed["client"]["cpus"].items()}, {"9": 0.0})
+        self.assertEqual((observed["connections"]["exit_status"], observed["connections"]["flows"]), (0, []))
         self.assertEqual(result["results"]["points"], [dict(query="id", mode="closed-loop", concurrency=1,
                                                              offered_rate=None, repeat=1, throughput_rps=0,
                                                              p50_us=1, p99_us=2, p999_us=3, completed=10,
@@ -1144,8 +1151,12 @@ class WholeCaseTest(unittest.TestCase):
         self.assertEqual([c["check"] for c in late["deviation_checks"]], ["late_sends"])
         self.assertEqual((late["arrival"]["dispatch"], late["arrival"]["late_fraction"], late["arrival"]["validity"]),
                          ("group", 0.2, late["validity"]))
-        self.assertEqual([(d["window"], d["phase"], d["checks"], d["arrival"]) for d in result["results"]["deviations"]],
-                         [(p["window"], "window", p["deviation_checks"], p["arrival"]) for p in (points[4], points[9])])
+        # arrival deviations alone: the fake guest's load CPUs are idle, whatever the host's are
+        self.assertEqual([(d["window"], d["kind"], d["phase"], d["checks"], d["arrival"])
+                          for d in result["results"]["deviations"]],
+                         [(p["window"], "arrival", "window", p["deviation_checks"], p["arrival"])
+                          for p in (points[4], points[9])])
+        self.assertEqual([p["client_bound"] for p in points], [False] * 10)
 
     def test_whole_measure_deviation_stays_beside_a_later_failure(self):
         record, out = self.run_case("linux-1", dict(FAKE_XYLEM_LATE_SENDS="1", FAKE_XYLEM_FAILED_AND="1"),
@@ -1157,7 +1168,7 @@ class WholeCaseTest(unittest.TestCase):
         result = json.loads((out.parent / "measure.json").read_text())["results"]
         self.assertEqual([(p["window"], p["valid"]) for p in result["points"][4:]], [("id-poisson-32", True),
                                                                                      ("and00-closed-loop-1", False)])
-        self.assertEqual([d["window"] for d in result["deviations"]], ["id-poisson-32"])
+        self.assertEqual([(d["window"], d["kind"]) for d in result["deviations"]], [("id-poisson-32", "arrival")])
 
     def test_whole_measure_load_failure_fails_case(self):
         record, out = self.run_case("linux-1", dict(FAKE_XYLEM_FAIL="1"), measure=True)
