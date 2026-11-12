@@ -53,6 +53,8 @@ const char *ch_backend_name(void)
     return "demikernel";
 #elif defined(USE_GVISOR)
     return "gvisor";
+#elif defined(USE_NTCP)
+    return "ntcp";
 #else
 #error Unsupported ClickHouse network backend
 #endif

@@ -160,7 +160,7 @@ let
     ${pkgs.util-linux}/bin/flock --exclusive 9
     exec "$@"
   '';
-  backends = [ "linux" "caladan" "seastar" "mtcp" "tas" "vpp" "iip" "ix" "fstack" "demikernel" "gvisor" ];
+  backends = [ "linux" "caladan" "seastar" "mtcp" "tas" "vpp" "iip" "ix" "fstack" "demikernel" "gvisor" "ntcp" ];
 
   # Backend compile definitions belong only on the two C runtime translation
   # units, never on ClickHouse's query threads or backend-neutral C++ frontend.
@@ -171,8 +171,18 @@ let
         seastarPrivateAllocator = backend == "seastar";
         inherit (options) profiling tracepoint sanitizer build_type local_dev;
         # These engines need GCC's C/asm support; the adapter boundary is pure C.
-        compiler = if builtins.elem backend [ "caladan" "fstack" "demikernel" "ix" ] then "gcc" else "clang";
+        # ntcp's shim builds with GCC only (stacks/ntcp).
+        compiler = if builtins.elem backend [ "caladan" "fstack" "demikernel" "ix" "ntcp" ] then "gcc" else "clang";
       };
+      # The DPDK the stack itself was built with, as HAProxy, Knot and Manticore
+      # select it: older stacks expose it as an input rather than passthru.
+      nativeDpdkInputs = lib.unique (lib.filter
+        (dep: lib.isDerivation dep && lib.getName dep == lib.getName mux.custom_dpdk)
+        ((mux.backendLibs.buildInputs or [ ]) ++ (mux.backendLibs.propagatedBuildInputs or [ ])));
+      custom_dpdk =
+        if mux.backendLibs ? dpdk then mux.backendLibs.dpdk
+        else if nativeDpdkInputs == [ ] then mux.custom_dpdk
+        else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
       picFstack =
         if backend == "fstack" then
           mux.backendLibs.overrideAttrs
@@ -228,6 +238,28 @@ let
               message(FATAL_ERROR "${if backend == "demikernel" then "Catnip's" else "Seastar's"} executor must not create a second static EAL")
             endif()
           endforeach()
+        ''}${lib.optionalString (backend == "ntcp") ''
+          # ntcp-mux.pc carries static DPDK's -Wl,--export-dynamic, which comes after ClickHouse's
+          # --no-export-dynamic and wins: every default-visibility symbol would stay live through
+          # --gc-sections, WasmEdge's C API among them, whose driver ClickHouse does not build.
+          # The whole-archived DPDK loads no plugin that resolves symbols of the executable.
+          get_target_property(_ntcp_mux_libraries NtcpMux::ntcp_mux INTERFACE_LINK_LIBRARIES)
+          list(FIND _ntcp_mux_libraries "-Wl,--export-dynamic" _ntcp_export_index)
+          if(_ntcp_export_index LESS 0)
+            message(FATAL_ERROR "ntcp-mux no longer links with -Wl,--export-dynamic")
+          endif()
+          list(REMOVE_ITEM _ntcp_mux_libraries "-Wl,--export-dynamic")
+          set_property(TARGET NtcpMux::ntcp_mux PROPERTY INTERFACE_LINK_LIBRARIES "''${_ntcp_mux_libraries}")
+          # ClickHouse links through lld itself, not Nix's ld wrapper, so nothing names the shim's
+          # shared libraries (intel-ipsec-mb, rdma-core, jansson, libbsd, ...) in the RUNPATH: every
+          # library directory of ntcp-mux.pc, and GCC's for its -latomic; postInstall keeps those
+          # that hold a needed library.
+          foreach(_item IN LISTS _ntcp_mux_libraries)
+            if(_item MATCHES "^-L(/nix/store/.+)$")
+              target_link_options(clickhouse PRIVATE "LINKER:-rpath,''${CMAKE_MATCH_1}")
+            endif()
+          endforeach()
+          target_link_options(clickhouse PRIVATE "LINKER:-rpath,${lib.getLib pkgs.stdenv.cc.cc}/lib")
         ''}add_library(stackbench_ch_native STATIC owner.c backend.c)
         set_target_properties(stackbench_ch_native PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
         # The C11 adapter is not C89/C++-compatible code; keep its own strict C warnings.
@@ -426,6 +458,8 @@ let
           src/IO/ReadBufferFromPocoSocket.cpp programs/server/Server.cpp src/Common/ThreadStatus.cpp \
           stackbench-native/{owner.c,backend.c,owner.h,CMakeLists.txt} \
           >> "$out/nix-support/build-files.sha256"
+      '' + lib.optionalString (backend == "ntcp") ''
+        patchelf --shrink-rpath "$out/bin/clickhouse"
       '' + lib.optionalString (backend == "seastar") ''
         sha256sum stackbench-native/seastar-cabi/SeastarConfig.cmake >> "$out/nix-support/build-files.sha256"
       '' + lib.optionalString (builtins.elem backend [ "demikernel" "seastar" ]) ''
@@ -433,8 +467,12 @@ let
           patchelf --print-needed "$out/bin/clickhouse" | grep -Fx -- "$(patchelf --print-soname "$pmd")" >/dev/null
         done
       '';
+      # The stack's runtime libraries and DPDK, which the guest needs beside
+      # ClickHouse (daemons, plugins, PMDs), as HAProxy, Knot and Manticore
+      # expose them.
       passthru = old.passthru // {
-        inherit core;
+        inherit core backend custom_dpdk;
+        inherit (mux) backendLibs;
         socketMuxPkgs = mux;
         stockCore = false;
         stackbenchBackend = backend;
