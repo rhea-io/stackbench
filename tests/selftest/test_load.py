@@ -342,7 +342,8 @@ class SweepTest(unittest.TestCase):
                                  ("a-poisson-32", 3, "invalid_run", list(validity), True, failed, arrival(value)))
                 self.assertFalse(points[9]["deviation"])
                 self.assertEqual(self.results["deviations"],
-                                 [dict(window="a-poisson-32", phase="window", checks=failed, arrival=arrival(value))])
+                                 [dict(window="a-poisson-32", kind="arrival", phase="window", checks=failed,
+                                       arrival=arrival(value))])
                 self.assertEqual(len(self.windows), 10)
 
     def test_an_open_loop_warmups_late_sends_are_a_deviation(self):
@@ -351,7 +352,8 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(len(self.results["points"]), 10)
         self.assertTrue(all(p["valid"] and not p.get("deviation") for p in self.results["points"]))
         self.assertEqual(self.results["deviations"],
-                         [dict(window="b-poisson-32", phase="warmup", checks=[LATE], arrival=arrival(late()))])
+                         [dict(window="b-poisson-32", kind="arrival", phase="warmup", checks=[LATE],
+                               arrival=arrival(late()))])
 
     def test_a_deviation_stays_beside_a_later_failure(self):
         self.outcomes["a-poisson-32-window"] = (3, late())
@@ -464,6 +466,70 @@ class SweepTest(unittest.TestCase):
                          [(True, None), (False, True)])
         self.assertEqual([d["window"] for d in self.results["deviations"]], ["a-poisson-32"])
 
+    def test_a_list_of_hooks(self):
+        # each begins in order and ends in reverse order, its fields under its own key
+        events = []
+
+        class Keyed(load.StackHook):
+            def __init__(self, key, problems=()):
+                self.key, self.problems = key, list(problems)
+
+            def begin(self, ctx, window):
+                events.append(("begin", self.key, window))
+                return self.key
+
+            def end(self, ctx, window, state):
+                events.append(("end", self.key, window))
+                return dict(seen=state), list(self.problems)
+        self.ctx.load_hook = [Keyed("stack", ["owner 0 dropped"]), Keyed("observe", ["ss failed"])]
+        self.assertEqual(self.sweep(), ["a-closed-loop-1: ss failed", "a-closed-loop-1: owner 0 dropped"])
+        self.assertEqual(events, [("begin", "stack", "a-closed-loop-1"), ("begin", "observe", "a-closed-loop-1"),
+                                  ("end", "observe", "a-closed-loop-1"), ("end", "stack", "a-closed-loop-1")])
+        (point,) = self.results["points"]
+        self.assertEqual((point["stack"], point["observe"], point["valid"]),
+                         (dict(seen="stack"), dict(seen="observe"), False))
+        self.ctx.load_hook = [Keyed("observe"), Keyed("observe")]
+        with self.assertRaisesRegex(ValueError, "share a point record key"):
+            self.sweep()
+
+    def test_a_hook_completes_its_fields_marks_the_point_and_adds_deviations(self):
+        class Marking(load.StackHook):
+            key = "observe"
+
+            def __init__(self, marks=None):
+                self.marks = marks
+
+            def end(self, ctx, window, state):
+                return dict(window=window), []
+
+            def complete(self, fields, point):
+                bound = point["concurrency"] == 8
+                marks = self.marks if self.marks is not None else dict(client_bound=bound)
+                return (dict(fields, completed=point["completed"]), marks,
+                        [dict(phase="window", kind="client_bound", cpu=11, busy=0.95)] if bound else [])
+        self.ctx.load_hook = Marking()
+        self.assertEqual(self.sweep(), [])
+        points = self.results["points"]
+        self.assertEqual([(p["concurrency"], p["client_bound"], p["valid"]) for p in points[:3]],
+                         [(1, False, True), (8, True, True), (32, False, True)])
+        self.assertEqual(points[1]["observe"], dict(window="a-closed-loop-8", completed=10))
+        self.assertEqual([d for d in self.results["deviations"] if d["kind"] == "client_bound"],
+                         [dict(window=f"{w}-closed-loop-8", phase="window", kind="client_bound", cpu=11, busy=0.95)
+                          for w in "ab"])
+        # a mark may not replace the point's own fields
+        self.ctx.load_hook = Marking(dict(valid=True))
+        self.assertEqual(self.sweep(), ["a-closed-loop-1 window: ValueError: load hook marks ['valid'] are the point "
+                                        "record's already"])
+        # a hook's deviation needs a kind of its own, readers filter by it
+        for kind in (None, "arrival"):
+            with self.subTest(kind=kind):
+                class Unkinded(Marking):
+                    def complete(self, fields, point):
+                        return fields, {}, [dict(phase="window", kind=kind)] if kind else [dict(phase="window")]
+                self.ctx.load_hook = Unkinded()
+                self.assertEqual(self.sweep(), [f"a-closed-loop-1 window: ValueError: load hook observe deviations need "
+                                                f"a kind of their own, not [{kind!r}]"])
+
     def test_a_failing_hook_stops_the_sweep(self):
         class Broken(load.StackHook):
             def end(self, ctx, window, state):
@@ -563,6 +629,16 @@ class SweepTest(unittest.TestCase):
                           for e in self.results["summary"][-2:]],
                          [("b", "poisson", 32, "case-peak", 450.0, 2), ("b", "poisson", 32, "fixed", 300.0, 2)])
         self.assertEqual(self.results["settings"], dict(load.settings(), repeats=2, open_loop_rps=dict(b=300.0)))
+
+    def test_hooks_run_around_every_repetition_and_fixed_rate_window(self):
+        self.ctx.config["measure"] = load.settings(2, dict(b=300.0))
+        self.ctx.load_hook = [Hook()]
+        self.assertEqual(self.sweep(), [])
+        windows = [p["window"] for p in self.results["points"]]
+        self.assertEqual(self.ctx.load_hook[0].events, [event for w in windows for event in (("begin", w), ("end", w, w))])
+        self.assertEqual(windows[-4:], ["b-poisson-32-r1", "b-poisson-32-r2", "b-poisson-32-fixed-r1",
+                                        "b-poisson-32-fixed-r2"])
+        self.assertTrue(all(p["stack"] == dict(owners=[dict(accepted=1)]) for p in self.results["points"]))
 
     def test_a_fixed_rate_no_closed_loop_reached_is_a_problem_of_its_point(self):
         self.ctx.config["measure"] = load.settings(1, dict(a=5000.0))

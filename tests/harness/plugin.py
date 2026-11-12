@@ -255,7 +255,7 @@ class Context:
         budget    the case's plugin.Budget
         out       cases/<name>/ of --out; top: the top of --out; work: scratch
         server    the running server (proc, log) or None
-        load_hook the stack's load.StackHook of each measured window, or None
+        load_hook the load.StackHook (or list of them) of each measured window, or None
     Commands go through start/run (owned, bounded, logged under cases/<name>/guest/logs);
     whatever is still running when the case ends is killed with its session.
     With case["flamegraphs"], profile() records a flamegraph of the server.

@@ -39,12 +39,14 @@ An open loop's arrival conformance has no hard limit: Xylem's failed
 ARRIVAL_CHECKS of an open-loop run (warmup or window) are a deviation, not a
 problem. Each open-loop point carries its `sizing`, its `arrival` block
 (arrival()) and `deviation` with its failed `deviation_checks`; every
-deviation also goes into the results' `deviations` (window, phase, checks,
-arrival), each to be explained, and the sweep goes on.
+deviation also goes into the results' `deviations` (window, kind "arrival",
+phase, checks, arrival), each to be explained, and the sweep goes on. Every
+entry of `deviations` has a `kind`: "arrival" for these, its hook's own for
+those a StackHook adds (e.g. "client_bound").
 
 A stack adds its own part to each measured window through Context.load_hook
-(a StackHook): its per-owner counters in the point record and its problems in
-the case's.
+(a StackHook, or a list of them): its per-owner counters in the point record
+and its problems in the case's.
 
 Standard library only and no package imports: the agent derivation installs
 this file in the guest as the top-level module `load`, beside `plugin`.
@@ -127,14 +129,23 @@ class Workload:
 class StackHook:
     """A stack's part of each measured window (Context.load_hook): begin() right before
     the window's run, end() right after with begin()'s state. end() returns (JSON-able
-    fields, e.g. per-owner counters, for the point record's "stack"; problems for the
-    case's). A failing hook fails its point and stops the sweep."""
+    fields, e.g. per-owner counters, for the point record's `key`; problems for the
+    case's). Of a list of hooks, each begins in order and ends in reverse order. Once
+    the point record stands, complete() returns (end()'s fields completed with it, fields
+    to mark the point with, deviations of the window for the results' `deviations`, each with
+    a `kind` of its own, not "arrival"): a deviation neither invalidates its point nor stops
+    the sweep. A failing hook fails its
+    point and stops the sweep."""
+    key = "stack"
 
     def begin(self, ctx, window):
         return None
 
     def end(self, ctx, window, state):
         return {}, []
+
+    def complete(self, fields, point):
+        return fields, {}, []
 
 
 def tail(path, size=TAIL):
@@ -363,7 +374,10 @@ class Sweep:
         self.points, self.deviations, self.problems = [], [], []
         # Each point's repetitions' records, by point_summary()'s key.
         self.repetitions = {}
-        self.hook = ctx.load_hook
+        hooks = ctx.load_hook
+        self.hooks = [] if hooks is None else list(hooks) if isinstance(hooks, (list, tuple)) else [hooks]
+        if len({hook.key for hook in self.hooks}) < len(self.hooks):
+            raise ValueError(f"load hooks share a point record key: {[hook.key for hook in self.hooks]}")
         self.settings = ctx.config["measure"]
         self.xylem = Path(ctx.paths["roots"][LOAD_ROOT]) / XYLEM
 
@@ -383,7 +397,8 @@ class Sweep:
     def deviation(self, window, phase, run, rate, checks):
         """Records an open-loop run's deviation (its failed arrival checks), if any."""
         if checks:
-            self.deviations.append(dict(window=window, phase=phase, checks=checks, arrival=arrival(run, rate)))
+            self.deviations.append(dict(window=window, kind="arrival", phase=phase, checks=checks,
+                                        arrival=arrival(run, rate)))
             self.publish()
 
     def execute(self, workload, label, threads, connections, policy, rate, duration):
@@ -422,10 +437,14 @@ class Sweep:
 
     def measured(self, workload, window, threads, connections, policy, rate, concurrency, sizing, repeat, source):
         """The measured window's point (repetition `repeat` of its point) and run."""
-        state = self.hook.begin(self.ctx, window) if self.hook else None
+        states = [hook.begin(self.ctx, window) for hook in self.hooks]
         code, log, result, error = self.execute(workload, f"{window}-window", threads, connections, policy, rate,
                                                 self.settings["window"])
-        stack, stack_problems = self.hook.end(self.ctx, window, state) if self.hook else ({}, [])
+        stack, stack_problems = {}, []
+        for hook, state in reversed(list(zip(self.hooks, states))):
+            fields, problems = hook.end(self.ctx, window, state)
+            stack[hook.key] = fields
+            stack_problems += problems
         stack_problems = [f"{window}: {text}" for text in stack_problems]
         try:
             if result is None:
@@ -454,8 +473,16 @@ class Sweep:
             point.update(rate_source=source, sizing=sizing, arrival=arrival(run, rate), deviation=bool(checks),
                          deviation_checks=checks)
             self.deviation(window, "window", run, rate, checks)
-        if self.hook:
-            point["stack"] = stack
+        for hook in self.hooks:
+            fields, marks, deviations = hook.complete(stack[hook.key], point)
+            taken = sorted(set(marks) & (set(point) | {h.key for h in self.hooks}))
+            if taken:
+                raise ValueError(f"load hook marks {taken} are the point record's already")
+            kinds = [deviation.get("kind") for deviation in deviations]
+            if not all(isinstance(kind, str) and kind and kind != "arrival" for kind in kinds):
+                raise ValueError(f"load hook {hook.key} deviations need a kind of their own, not {kinds}")
+            point.update({hook.key: fields}, **marks)
+            self.deviations += [dict(window=window, **deviation) for deviation in deviations]
         self.points.append(point)
         self.repetitions.setdefault((workload.name, policy, concurrency, source), []).append(point)
         self.problems.extend(stack_problems)
