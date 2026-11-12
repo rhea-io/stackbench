@@ -2,6 +2,7 @@
 #include "socket_mux.h"
 #include "stack_exec_backend.h"
 #include "caladan_events.h"
+#include "caladan_status.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -30,7 +31,7 @@ struct worker_context;
 struct handle {
     int fd;
     struct worker_context *owner;
-    bool epoll, reuseport, abort_on_close;
+    bool epoll, reuseport, abort_on_close, accepted;
     tcpconn_t *c;
     tcpqueue_t *q;
     bind_token_t *token;
@@ -407,7 +408,7 @@ int mux_connect(int fd, const struct sockaddr *addr, socklen_t len)
     if (h->token) return fail(EOPNOTSUPP); /* Never pass bind tokens to dial. */
     if (h->q) return fail(EOPNOTSUPP);
     if (h->c) {
-        int status = tcp_get_status(h->c);
+        int status = caladan_conn_status(h->c, h->accepted);
         return status == -EINPROGRESS ? fail(EALREADY) :
                status ? result(status) : fail(EISCONN);
     }
@@ -445,6 +446,7 @@ int mux_accept(int fd, struct sockaddr *addr, socklen_t *len)
     int ret = tcp_accept(h->q, &c->c);
     if (ret) { c->c = NULL; mux_close(c->fd); return result(ret); }
     c->abort_on_close = h->abort_on_close;
+    c->accepted = true;
     tcp_set_nonblocking(c->c, true);
     callbacks(c, true);
     if (addr) address_out(tcp_remote_addr(c->c), addr, len);
@@ -474,8 +476,8 @@ int mux_getpeername(int fd, struct sockaddr *addr, socklen_t *len)
 {
     struct handle *h = connection(fd);
     if (!h) return -1;
-    int ret = tcp_get_status(h->c);
-    if (ret) return result(ret == -EINPROGRESS ? -ENOTCONN : ret);
+    int ret = caladan_peer_status(h->c, h->accepted);
+    if (ret) return result(ret);
     return address_out(tcp_remote_addr(h->c), addr, len);
 }
 int mux_fcntl(int fd, int cmd, ...)
@@ -510,7 +512,7 @@ int mux_getsockopt(int fd, int level, int option, void *value, socklen_t *len)
     int v;
     if (level == IPPROTO_TCP) v = 1;
     else switch (option) {
-    case SO_ERROR: v = h->c ? -tcp_get_status(h->c) : 0; break;
+    case SO_ERROR: v = h->c ? -caladan_conn_status(h->c, h->accepted) : 0; break;
     case SO_TYPE: v = SOCK_STREAM; break;
     case SO_DOMAIN: v = AF_INET; break;
     case SO_PROTOCOL: v = IPPROTO_TCP; break;
@@ -552,7 +554,7 @@ int mux_setsockopt(int fd, int level, int option, const void *value, socklen_t l
 int mux_socket_process_error(int fd)
 {
     struct handle *h = connection(fd);
-    return h ? result(tcp_get_status(h->c)) : -1;
+    return h ? result(caladan_conn_status(h->c, h->accepted)) : -1;
 }
 
 static ssize_t vector_io(int fd, const struct iovec *iov, size_t count, int flags, bool write)

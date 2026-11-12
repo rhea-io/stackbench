@@ -24,6 +24,18 @@ if(BACKEND STREQUAL "caladan")
     # The final line is printed only after every case passed.
     set_tests_properties(caladan_simulated_events PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "SIMULATED: caladan readiness cases passed")
+    # SIMULATED connection status (getpeername, SO_ERROR) the same way.
+    add_executable(caladan_status_simulated caladan_status_simulated.c)
+    target_compile_options(caladan_status_simulated PRIVATE -UNDEBUG -Wall -Wextra -Werror
+        $<TARGET_PROPERTY:Caladan::runtime,INTERFACE_COMPILE_OPTIONS>)
+    target_compile_definitions(caladan_status_simulated PRIVATE
+        $<TARGET_PROPERTY:Caladan::runtime,INTERFACE_COMPILE_DEFINITIONS>)
+    target_include_directories(caladan_status_simulated PRIVATE ../src)
+    target_include_directories(caladan_status_simulated SYSTEM PRIVATE
+        $<TARGET_PROPERTY:Caladan::runtime,INTERFACE_INCLUDE_DIRECTORIES>)
+    add_test(NAME caladan_simulated_status COMMAND caladan_status_simulated)
+    set_tests_properties(caladan_simulated_status PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "SIMULATED: caladan status cases passed")
 endif()
 
 if(BACKEND STREQUAL "linux")
