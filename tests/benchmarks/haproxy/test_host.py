@@ -122,14 +122,14 @@ class PlanTest(unittest.TestCase):
                          self.plugin.budget(cases["linux-4"]).seconds("serve") + 2 * h.STEP_SECONDS
                          + stack_native.NTCP_SNAPSHOT_SECONDS)
 
-    def test_measured_cases_sweep_two_http_sizes_through_the_load_frontend(self):
+    def test_measured_cases_sweep_two_h2o_documents_through_the_load_frontend(self):
         h = self.host
         p = peer()
         cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [4])}
         linux = cases["linux-4"]
         self.assertTrue(self.plugin.measures(linux))
         self.assertEqual(self.plugin.load_workloads, ("small", "16k"))
-        self.assertEqual(dict(h.LOAD_SIZES), dict(small=64, **{"16k": 16384}))
+        self.assertEqual(h.LOAD_WORKLOADS, ("small", "16k"))
         # not measured: no load root, no load frontend, no measure budget
         self.assertEqual(self.plugin.case_roots(linux), ("guest",))
         self.assertEqual(self.plugin.budget(linux).measure, 0)
@@ -138,30 +138,41 @@ class PlanTest(unittest.TestCase):
         self.assertNotIn("load", config)
         self.assertNotIn(h.LOAD_FRONTEND, self.plugin.ports)
         self.assertNotIn(h.LOAD_FRONTEND, list(h.FRONTENDS.values()) + list(h.UPSTREAMS.values()))
+        self.assertNotIn(h.UPSTREAM_PORT, list(h.FRONTENDS.values()) + list(h.UPSTREAMS.values())
+                         + [h.LOAD_FRONTEND])
+        # h2o on the peer CPUs after Xylem's load threads (tests/stacks roles: peer 9-15, load 9-12)
+        self.assertEqual(stacks.roles("linux", 4)["peer"][load.LOAD_THREADS:][:h.UPSTREAM_THREADS], [13, 14, 15])
+        self.assertEqual((h.UPSTREAM_THREADS, h.CALIBRATION_CONCURRENCY, h.UPSTREAM_BOUND), (3, 128, 0.7))
+        self.assertEqual(h.calibration_seconds(), 2 * (load.WARMUP_SECONDS + load.WINDOW_SECONDS
+                                                       + 2 * load.GRACE_SECONDS))
         for name in ("linux-4", "ntcp-4"):
             case = replace(cases[name], measure=True, measure_repeats=3,
                            measure_repeats_at=((8, 8),), open_loop_rps=(("small", 1000.0),))
             self.assertEqual(self.plugin.case_roots(case), ("guest", "load"))
-            seconds = h.LOAD_CHECK_SECONDS + h.CLIENT_GRACE + h.KILL_SECONDS + load.seconds(
-                2, repeats=3, fixed=1, at={8: 8})
+            seconds = (h.UPSTREAM_VERSION_SECONDS + h.UPSTREAM_READY_SECONDS + h.LOAD_CHECK_SECONDS
+                       + h.CLIENT_GRACE + h.KILL_SECONDS + h.calibration_seconds()
+                       + load.seconds(2, repeats=3, fixed=1, at={8: 8}) + h.UPSTREAM_STOP_SECONDS + h.KILL_SECONDS)
             self.assertEqual(self.plugin.budget(case).measure, seconds)
             self.assertEqual(self.plugin.budget(case).seconds("serve", measure=True),
                              self.plugin.budget(cases[name]).seconds("serve") + seconds)
             config = self.plugin.guest_config(case, {})
             self.assertEqual(config["measure"], load.settings(3, {"small": 1000.0}, {8: 8}))
-            self.assertEqual(config["load"], dict(frontend=h.LOAD_FRONTEND, sizes=dict(small=64, **{"16k": 16384}),
-                                                  check=h.LOAD_CHECK_SECONDS))
+            self.assertEqual(config["load"], dict(
+                frontend=h.LOAD_FRONTEND, workloads=["small", "16k"], check=h.LOAD_CHECK_SECONDS,
+                upstream=dict(port=h.UPSTREAM_PORT, threads=3, version=h.UPSTREAM_VERSION_SECONDS,
+                              ready=h.UPSTREAM_READY_SECONDS, stop=h.UPSTREAM_STOP_SECONDS),
+                calibration=dict(concurrency=128, bound=0.7)))
         refusal = [c for c in planning.make_cases(self.plugin, self.plugin.variants, [2]) if c.kind == "refuse"]
         self.assertTrue(refusal and not any(self.plugin.measures(c) for c in refusal))
-        # the load frontend: HTTP/1.1 to the upstream's HTTP listener, no session log
-        text = p.haproxy_config(4, "198.18.0.1", "198.18.0.2", log="/run/x.sock", load=h.LOAD_FRONTEND)
+        # the load frontend: HTTP/1.1 to h2o's listener on the peer address, no session log
+        text = p.haproxy_config(4, "198.18.0.1", "198.18.0.2", log="/run/x.sock",
+                                load=(h.LOAD_FRONTEND, h.UPSTREAM_PORT))
         load_section = text[text.index("frontend load\n"):]
         self.assertEqual(load_section, "frontend load\n    mode http\n    bind 198.18.0.1:8090\n    no log\n"
                                        "    default_backend load\nbackend load\n    mode http\n"
-                                       "    server upstream 198.18.0.2:9080\n")
+                                       "    server h2o 198.18.0.2:9090\n")
         self.assertEqual(text[:text.index("frontend load\n")], p.haproxy_config(4, "198.18.0.1", "198.18.0.2",
                                                                                  log="/run/x.sock"))
-        self.assertEqual(p.load_path(16384), "/c/load/fixed/16384")
 
     def test_traffic_budget_holds_every_case_deadline(self):
         h = self.host

@@ -8,16 +8,17 @@ The hooks run today's checks in today's order:
     server         HAProxy with 'nbthread' = the requested owners, the stack's native arguments
     ready          evalsync readiness and measurement, then the ready server's checks (ready)
     client         the traffic cases, each a client process (traffic, one result per case)
-    measure        a measured case: each load size once through the load frontend (load check),
-                   then Xylem's sweep of HTTP/1.1 keep-alive GETs through it (load.py), which
-                   the upstream must have answered
+    measure        a measured case: h2o, the load's upstream; each load document once through
+                   the load frontend (load check); Xylem straight at h2o per workload
+                   (calibration); Xylem's sweep of HTTP/1.1 keep-alive GETs through HAProxy
+                   (load.py); h2o's stop
     stop           Caladan: kthread-signals; stop, release, restart, restart-exchange,
                    restart-stop, restart-release; on a stack with a status file (ntcp) also
                    first-launch-status after release and restart-snapshot before restart-stop
     verdict        data-path, upstream-stop; every check that did not pass is a problem
     refusal        the explicit rejection of the requested owners, no evalsync worker and no
                    upstream connection (unsupported-owners), upstream-stop
-    cleanup        what is still running of the upstream, the diagnostics' summary
+    cleanup        what is still running of the upstream and h2o, the diagnostics' summary
 Each check's result goes to cases/<name>/results/<check>.json with a top-level
 "passed"; haproxy.json holds the rest (diagnostics, session log, launches).
 
@@ -32,13 +33,27 @@ answer it as they start; restart-snapshot asks the restarted owners for it
 again before their stop, so the case phase judges their counters of the
 restart exchange.
 
-The measurement: Xylem (load.py) sends HTTP/1.1 keep-alive GETs of
-/c/load/fixed/<size> to the load frontend (host.py LOAD_FRONTEND, configured
-in measured cases only, logging nothing), which proxies them to the
-upstream's HTTP listener (haproxy_peer: counted per peer, not recorded). The
-upstream answering fewer requests than Xylem completed is a problem. Xylem's
-load threads take the first load.LOAD_THREADS peer CPUs: in a measured case
-the upstream runs on the peer CPUs after them.
+The measurement: Xylem (load.py) sends HTTP/1.1 keep-alive GETs of h2o's
+documents (LOAD_DOCUMENTS, the h2o plugin's set) to the load frontend (host.py
+LOAD_FRONTEND, configured in measured cases only, logging nothing), which
+proxies them to h2o: h2o-linux (the guest root's upstream.json, of the run's
+build type) in the client namespace on the peer address, its threads on the
+peer CPUs after Xylem's load.LOAD_THREADS (upstream_cpus()), started at the
+measurement's beginning and stopped at its end. The Python upstream of the
+traffic cases stays idle through it. Before the sweep, Xylem measures h2o
+alone: per workload a closed loop of host.py's calibration concurrency
+straight at h2o (a warmup and a window of the sweep's lengths, not measure
+windows: HAProxy serves none of it). A HAProxy closed-loop peak of a workload
+(its point's median over the valid repetitions) at the calibration bound or
+more of h2o's calibrated throughput is an `upstream_bound` deviation of the
+case, not a problem: the sweep may have measured h2o there, not HAProxy.
+case.json's `upstream` records h2o (executable, version, build record, CPUs,
+threads, calibration per workload, accepted connections), its `deviations` the
+upstream_bound ones; measure.json's results carry both too (`upstream`,
+`upstream_deviations`). h2o counts no requests (an access log would cost it a
+write per request): Xylem fails a run on any response of status 400 or above,
+so HAProxy's own error responses fail the sweep, and h2o having accepted no
+connection during the sweep is a problem.
 
 Diagnostics, which never change a result (haproxy_diagnostics): HAProxy logs one
 line per session to a receiver on a Unix datagram socket (a UDP one would be a
@@ -48,7 +63,8 @@ captured with the guest root's debugger, each capture bounded and within the
 allowance of host.py.
 
 Helpers next to this file: haproxy_peer (the upstream and the clients, run by
-the guest root's bin/haproxy-test-python), haproxy_diagnostics, haproxy_caladan.
+the guest root's bin/haproxy-test-python), haproxy_diagnostics, haproxy_caladan,
+and the h2o plugin's h2o_documents (its document set's request paths).
 """
 import json
 import math
@@ -57,6 +73,7 @@ from pathlib import Path
 import re
 from signal import SIGINT, SIGKILL, SIGTERM
 import socket
+import statistics
 import time
 import traceback
 import uuid
@@ -65,6 +82,7 @@ from plugin import EVALSYNC_MANAGER, GuestPlugin, Server, base_environment
 import stacks
 from stacks import native as stack_native
 
+import h2o_documents
 import haproxy_caladan
 import haproxy_diagnostics
 import haproxy_peer
@@ -79,6 +97,14 @@ CLIENT_ID = "haproxy"
 VF_KEYS = ("rx_packets", "tx_packets", "rx_bytes", "tx_bytes")
 # The peer CPUs: the clients on the first CLIENT_CPUS of them, the upstream on the rest.
 CLIENT_CPUS = 3
+# In the guest root (default.nix): the measurement's upstream, h2o-linux ({executable, path,
+# package, version, build: its build record, docs, manifest}).
+UPSTREAM = "share/stackbench-plugin/upstream.json"
+# The load workloads (host.py LOAD_WORKLOADS): GETs of the h2o plugin's load documents.
+LOAD_DOCUMENTS = {"small": h2o_documents.SMALL, "16k": h2o_documents.LARGE}
+H2O_READY = "is ready to serve requests with"
+# h2o's owners' statistics (H2O_MUX_STATS), in the work directory: each thread's accepted connections.
+H2O_STATS = "upstream-h2o-stats.json"
 
 
 def describe(error):
@@ -105,6 +131,55 @@ def save(path, value):
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(value, indent=2, default=str) + "\n")
     temporary.replace(path)
+
+
+def h2o_conf(address, port, docs, threads, user=None):
+    """The upstream's h2o.conf (YAML), as the h2o plugin configures h2o (tests/benchmarks/h2o/guest.py
+    h2o_conf(), a function of that plugin's guest module, which is not importable beside this one):
+    <threads> event-loop threads, a SO_REUSEPORT listener each on <address>:<port>, HTTP/1.1 only, static
+    files from <docs>, run as <user> if given."""
+    lines = ([f"user: {user}"] if user else []) + [
+        f"num-threads: {threads}",
+        "tcp-reuseport: ON",
+        "tcp-fastopen: 0",
+        "http1-upgrade-to-http2: OFF",
+        "listen:",
+        f"  host: {address}",
+        f"  port: {port}",
+        "hosts:",
+        "  default:",
+        "    paths:",
+        '      "/":',
+        f"        file.dir: {docs}"]
+    return "\n".join(lines) + "\n"
+
+
+def closed_loop_peaks(repetitions):
+    """{workload: {throughput_rps, window}}: per workload its highest closed-loop point, by the median
+    throughput of the point's valid repetitions (load.Sweep.repetitions); a workload without a valid
+    closed-loop point is left out."""
+    peaks = {}
+    for (name, mode, concurrency, _), points in repetitions.items():
+        valid = [point["throughput_rps"] for point in points if point["valid"]]
+        if mode != load.CLOSED_LOOP or not valid:
+            continue
+        median = statistics.median(valid)
+        if name not in peaks or median > peaks[name]["throughput_rps"]:
+            peaks[name] = dict(throughput_rps=median, concurrency=concurrency, windows=[p["window"] for p in points])
+    return peaks
+
+
+def upstream_bound(peaks, calibration, bound):
+    """The `upstream_bound` deviations: each workload whose HAProxy closed-loop peak reached <bound> of
+    h2o's calibrated throughput."""
+    deviations = []
+    for name, peak in sorted(peaks.items()):
+        calibrated = (calibration.get(name) or {}).get("throughput_rps")
+        if calibrated and peak["throughput_rps"] >= bound * calibrated:
+            deviations.append(dict(kind="upstream_bound", workload=name, haproxy_peak_rps=peak["throughput_rps"],
+                                   haproxy_peak_concurrency=peak["concurrency"], calibration_rps=calibrated,
+                                   ratio=peak["throughput_rps"] / calibrated, bound=bound))
+    return deviations
 
 
 def kernel_listeners(pid, address, ports, proc=Path("/proc")):
@@ -186,6 +261,8 @@ class State:
         self.results = ctx.out / "results"
         self.upstream = self.upstream_log = None
         self.upstream_stopped = False
+        # the measurement's h2o (proc, log) while it runs
+        self.h2o = None
         self.control = ctx.work / "upstream.sock"
         self.config = None
         self.launches = []
@@ -225,10 +302,18 @@ class Haproxy(GuestPlugin):
         return dict(frontend=ctx.config["frontends"], upstream=ctx.config["upstreams"])
 
     def peer_cpus(self, ctx):
-        """(client CPUs, upstream CPUs) of the peer CPUs (tests/stacks roles); in a measured case the
-        upstream's leave Xylem's load threads theirs."""
+        """(client CPUs, upstream CPUs) of the peer CPUs (tests/stacks roles)."""
         peer = ctx.cpus["peer"]
-        return peer[:CLIENT_CPUS], peer[load.LOAD_THREADS if ctx.case.get("measure") else CLIENT_CPUS:]
+        return peer[:CLIENT_CPUS], peer[CLIENT_CPUS:]
+
+    def upstream_cpus(self, ctx):
+        """The measurement's h2o: one peer CPU per thread after Xylem's load threads."""
+        threads = ctx.config["load"]["upstream"]["threads"]
+        cpus = ctx.cpus["peer"][load.LOAD_THREADS:load.LOAD_THREADS + threads]
+        if len(cpus) != threads:
+            raise RuntimeError(f"{threads} h2o threads need {threads} peer CPUs after Xylem's "
+                               f"{load.LOAD_THREADS}, the peer has {ctx.cpus['peer']}")
+        return cpus
 
     def frontend_ports(self, ctx):
         """Every frontend port of the case's configuration, the load frontend's in a measured case."""
@@ -469,8 +554,9 @@ class Haproxy(GuestPlugin):
         path = ctx.work / "haproxy.cfg"
         path.write_text(haproxy_peer.haproxy_config(owners, ctx.server_address, ctx.client_address, self.ports(ctx),
                                                     log=st.receiver.target if st.receiver else None,
-                                                    load=ctx.config["load"]["frontend"] if ctx.case.get("measure")
-                                                    else None))
+                                                    load=(ctx.config["load"]["frontend"],
+                                                          ctx.config["load"]["upstream"]["port"])
+                                                    if ctx.case.get("measure") else None))
         return path
 
     def start_sync(self, ctx, launch, measuring, end):
@@ -789,18 +875,95 @@ class Haproxy(GuestPlugin):
 
     # -- measurement -------------------------------------------------------
 
-    def load_check(self, ctx, record):
-        """Each load size once through the load frontend: its bytes, and the upstream answered
-        exactly these requests from HAProxy (haproxy_peer load-check)."""
+    def start_h2o(self, ctx, record):
+        """h2o (the guest root's upstream.json) in the client namespace on upstream_cpus(), its
+        version first; returns once it reports ready."""
         st = self.state(ctx)
+        u = ctx.config["load"]["upstream"]
+        upstream = read_json(self.root(ctx) / UPSTREAM)
+        if upstream is None:
+            raise RuntimeError(f"the guest root has no {UPSTREAM}")
+        cpus = self.upstream_cpus(ctx)
+        record.update(executable=upstream["executable"], path=upstream["path"], package=upstream["package"],
+                      build=upstream["build"], docs=upstream["docs"], manifest=upstream["manifest"],
+                      address=ctx.client_address, port=u["port"], cpus=cpus, threads=u["threads"])
+        build = (ctx.case.get("build") or {}).get("requested")
+        if upstream["build"]["requested"] != build:
+            raise RuntimeError(f"h2o was built {upstream['build']['requested']}, the case {build}")
+        code, output = load.bounded(ctx, ctx.client_argv([upstream["executable"], "--version"], cpus),
+                                    "upstream-h2o-version", u["version"])
+        if code != 0:
+            raise RuntimeError(f"h2o --version exited with status {code}: {output}")
+        record["version"] = output.strip().splitlines()[0] if output.strip() else None
+        conf = ctx.work / "upstream-h2o.conf"
+        conf.write_text(h2o_conf(ctx.client_address, u["port"], upstream["docs"], u["threads"],
+                                 "root" if os.geteuid() == 0 else None))
+        stats = ctx.work / H2O_STATS
+        stats.unlink(missing_ok=True)
+        argv = ctx.client_argv([upstream["executable"], "-c", str(conf)], cpus)
+        record.update(argv=argv, conf=conf.read_text(), stats=str(stats))
+        proc, log = ctx.start(argv, "upstream-h2o", env=dict(base_environment(), H2O_MUX_STATS=str(stats)))
+        st.h2o = proc, log
+        record["log"] = str(log)
+        end = time.monotonic() + u["ready"]
+        while H2O_READY not in tail(log, 100000):
+            if proc.poll() is not None:
+                raise RuntimeError(f"h2o exited with status {proc.returncode}: {tail(log)}")
+            if time.monotonic() >= end:
+                raise RuntimeError(f"h2o did not report ready within {u['ready']} s: {tail(log)}")
+            time.sleep(0.05)
+
+    def h2o_accepted(self, ctx):
+        """h2o's accepted connections per thread, from its statistics file (None while it has none)."""
+        stats = load.OwnerStats(ctx.work / H2O_STATS).read()
+        return None if stats is None else [owner["accepted"] for owner in stats["owners"]]
+
+    def stop_h2o(self, ctx, record):
+        """SIGTERM and h2o's clean exit within its bound, else SIGKILL; its problems. Its statistics, written
+        once more at its exit, give its accepted connections per thread."""
+        st = self.state(ctx)
+        if st.h2o is None:
+            return []
+        proc, log = st.h2o
+        u = ctx.config["load"]["upstream"]
+        if proc.poll() is not None:
+            st.h2o = None
+            code = ctx.wait(proc, ctx.config["timings"]["reap"])
+            record.update(stop=dict(signal=None, exit_status=code), accepted=self.h2o_accepted(ctx))
+            return [f"h2o exited with status {code} before its stop: {tail(log)}"]
+        problems = []
+        ctx.signal(proc, SIGTERM)
+        try:
+            code, signal = ctx.wait(proc, u["stop"]), "SIGTERM"
+        except Exception:
+            ctx.signal(proc, SIGKILL)
+            code, signal = ctx.wait(proc, ctx.config["timings"]["signal_wait"]), "SIGKILL"
+            problems.append(f"h2o did not exit within {u['stop']} s of SIGTERM")
+        st.h2o = None
+        record["stop"] = dict(signal=signal, exit_status=code)
+        if signal == "SIGTERM" and code != 0:
+            problems.append(f"h2o exited with status {code} on SIGTERM")
+        record["accepted"] = self.h2o_accepted(ctx)
+        return problems
+
+    def load_workloads(self, ctx):
+        """The load workloads: a GET of each one's h2o document, HAProxy's Host header."""
+        return [load.Workload(name, "http", dict(method="GET", path=LOAD_DOCUMENTS[name], host="haproxy.test"),
+                              dict(document=LOAD_DOCUMENTS[name]))
+                for name in ctx.config["load"]["workloads"]]
+
+    def load_check(self, ctx, record, manifest):
+        """Each load document once through the load frontend: status, framing and its bytes
+        against h2o's manifest (haproxy_peer load-check)."""
         l, t = ctx.config["load"], ctx.config["timings"]
         output = ctx.work / "load-check.json"
         output.unlink(missing_ok=True)
         cpus, _ = self.peer_cpus(ctx)
-        argv = ctx.client_argv([self.python(ctx), "-B", str(PEER), "load-check", "--control", str(st.control),
-                                "--address", ctx.client_address, "--haproxy-address", ctx.server_address,
-                                "--port", str(l["frontend"]), "--sizes", ",".join(map(str, l["sizes"].values())),
-                                "--seconds", str(l["check"]), "--output", str(output)], cpus)
+        paths = [LOAD_DOCUMENTS[name] for name in l["workloads"]]
+        argv = ctx.client_argv([self.python(ctx), "-B", str(PEER), "load-check", "--address", ctx.client_address,
+                                "--haproxy-address", ctx.server_address, "--port", str(l["frontend"]),
+                                "--manifest", manifest, "--paths", ",".join(paths), "--seconds", str(l["check"]),
+                                "--output", str(output)], cpus)
         proc, log = ctx.start(argv, "load-check", env=base_environment())
         record.update(argv=argv, log=str(log))
         try:
@@ -815,37 +978,99 @@ class Haproxy(GuestPlugin):
         if not (code == 0 and result and result.get("passed")):
             raise AssertionError((result or {}).get("error") or f"exit status {code} without a result: {tail(log)}")
 
+    def calibrate(self, ctx, workload):
+        """Xylem straight at h2o (from the client namespace to the peer address): a closed loop of the
+        calibration concurrency on Xylem's load threads, a warmup and a window of the sweep's lengths.
+        Returns the window's record; a run that is not clean raises."""
+        l, settings = ctx.config["load"], ctx.config["measure"]
+        concurrency = l["calibration"]["concurrency"]
+        total, pending = load.point_connections(concurrency, workload.pending)
+        threads = load.load_threads(ctx.cpus["peer"], total)
+        target = f"{ctx.client_address}:{l['upstream']['port']}"
+        xylem = Path(ctx.paths["roots"][load.LOAD_ROOT]) / load.XYLEM
+        record = dict(target=target, concurrency=concurrency, threads=threads, connections=total, pending=pending)
+        for phase in ("warmup", "window"):
+            label = f"calibration-{workload.name}-{phase}"
+            profile, output = ctx.work / f"{label}.toml", ctx.work / f"{label}.json"
+            output.unlink(missing_ok=True)
+            profile.write_text(load.profile(f"h2o-{workload.name}", target, workload, threads, total // len(threads),
+                                            load.CLOSED_LOOP, None, settings[phase], output, pending))
+            code, log = load.bounded(ctx, ctx.client_argv([str(xylem), "-P", str(profile)], cpus=threads), label,
+                                     settings[phase] + load.GRACE_SECONDS)
+            try:
+                run = load.summary(json.loads(output.read_text()), load.CONNECTION_DISPATCH)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                raise AssertionError(f"{label}: xylem exited with status {code}, no readable output "
+                                     f"({describe(error)}): {log}")
+            found = load.issues(code, run, False)
+            if found:
+                raise AssertionError(f"{label}: {load.describe(found, log)}")
+            fields = dict(throughput_rps=run["throughput_rps"], p50_us=run["p50_us"], p99_us=run["p99_us"],
+                          p999_us=run["p999_us"], mean_us=run["mean_us"], completed=run["requests"]["completed"],
+                          exit_status=code, verdict=run["verdict"])
+            if phase == "warmup":
+                record["warmup"] = fields
+            else:
+                record.update(fields, window=label)
+        return record
+
     def measure(self, ctx):
-        st = self.state(ctx)
         ctx.measure_results(points=[])
-        record = dict(passed=False)
-        st.summary["load_check"] = record
+        upstream, deviations = dict(), []
+        problems = []
         try:
-            self.load_check(ctx, record)
-            record["passed"] = True
+            problems = self.measure_through_haproxy(ctx, upstream, deviations)
+        finally:
+            problems += self.stop_h2o(ctx, upstream)
+            before, after = upstream.get("accepted_before_sweep"), upstream.get("accepted")
+            if before is not None:
+                accepted = None if after is None or len(after) != len(before) else sum(after) - sum(before)
+                upstream["accepted_in_sweep"] = accepted
+                if not accepted:
+                    problems.append(f"h2o accepted no connection from HAProxy during the sweep "
+                                    f"(its threads' accepted connections {before} before it, {after} at its exit)")
+            ctx.case_fields(upstream=upstream, deviations=deviations)
+            ctx.measure_results(upstream=upstream, upstream_deviations=deviations)
+        return problems
+
+    def measure_through_haproxy(self, ctx, upstream, deviations):
+        """h2o, the load check, h2o's calibration and the sweep through HAProxy; returns the problems,
+        records into `upstream` and adds the upstream_bound `deviations`."""
+        st = self.state(ctx)
+        l = ctx.config["load"]
+        try:
+            self.start_h2o(ctx, upstream)
         except Exception as error:
-            record["error"] = describe(error)
-            return [f"load check: {record['error']}"]
-        workloads = [load.Workload(name, "http", dict(method="GET", path=haproxy_peer.load_path(size),
-                                                      host="haproxy.test"), dict(response_bytes=size))
-                     for name, size in ctx.config["load"]["sizes"].items()]
-        before = self.upstream_stats(ctx)["load"]
-        sweep = load.Sweep(ctx, "haproxy", ctx.config["load"]["frontend"])
+            upstream["error"] = describe(error)
+            if st.h2o is not None:
+                # its failure is this problem: stopped, not judged again by stop_h2o()
+                proc, _ = st.h2o
+                st.h2o = None
+                upstream["stop"] = dict(exit_status=kill(ctx, proc, ctx.config["timings"]["signal_wait"]))
+            return [f"load upstream: {upstream['error']}"]
+        check = dict(passed=False)
+        st.summary["load_check"] = check
+        try:
+            self.load_check(ctx, check, upstream["manifest"])
+            check["passed"] = True
+        except Exception as error:
+            check["error"] = describe(error)
+            return [f"load check: {check['error']}"]
+        workloads = self.load_workloads(ctx)
+        upstream["calibration"] = calibration = {}
+        for workload in workloads:
+            try:
+                calibration[workload.name] = self.calibrate(ctx, workload)
+            except Exception as error:
+                calibration[workload.name] = dict(error=describe(error))
+                return [f"calibration of {workload.name}: {describe(error)}"]
+        upstream["accepted_before_sweep"] = self.h2o_accepted(ctx)
+        if upstream["accepted_before_sweep"] is None:
+            return [f"h2o wrote no statistics ({H2O_STATS}) before the sweep"]
+        sweep = load.Sweep(ctx, "haproxy", l["frontend"])
         problems = sweep.sweep(workloads)
-        after = self.upstream_stats(ctx)["load"]
-        # warmups and the windows of every point; a request the upstream did not answer was not proxied
-        completed = sum(point["completed"] for point in sweep.points)
-        answered = after["requests"].get(ctx.server_address, 0) - before["requests"].get(ctx.server_address, 0)
-        others = {peer: count for peer, count in after["requests"].items() if peer != ctx.server_address}
-        # recorded, no problem: a request HAProxy aborts as Xylem closes its connections fails here
-        failed = sum(after["failed"].values()) - sum(before["failed"].values())
-        st.summary["load_upstream"] = dict(before=before, after=after, answered=answered, failed=failed,
-                                           completed_windows=completed)
-        if answered < completed:
-            problems.append(f"the upstream answered {answered} load requests from HAProxy, fewer than the "
-                            f"{completed} Xylem completed in its measured windows")
-        if others != {peer: count for peer, count in before["requests"].items() if peer != ctx.server_address}:
-            problems.append(f"load requests reached the upstream from other peers than HAProxy: {others}")
+        upstream["haproxy_peaks"] = peaks = closed_loop_peaks(sweep.repetitions)
+        deviations += upstream_bound(peaks, calibration, l["calibration"]["bound"])
         return problems
 
     # -- a stack's status file -----------------------------------------------
@@ -997,6 +1222,11 @@ class Haproxy(GuestPlugin):
                 ctx.wait(st.upstream, ctx.config["timings"]["upstream_exit"])
             except Exception as error:
                 errors.append(f"upstream: {describe(error)}")
+        if st.h2o is not None and st.h2o[0].poll() is None:
+            try:
+                kill(ctx, st.h2o[0], ctx.config["timings"]["signal_wait"])
+            except Exception as error:
+                errors.append(f"h2o: {describe(error)}")
         try:
             self.save_summary(ctx)
         except Exception as error:

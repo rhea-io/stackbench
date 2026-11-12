@@ -2,8 +2,9 @@
 (.#benchmarks.haproxy.<stack>), today's proxy workload (25 traffic cases, the
 lifecycle around them and a restart) and its budgets, the workload
 requirement it declares, the measurement (Xylem's HTTP/1.1 keep-alive GETs
-through HAProxy's load frontend to the upstream's HTTP listener, guest.py
-measure()), and the build-identity and link checks of
+through HAProxy's load frontend to h2o in the client namespace, after a
+calibration of h2o alone, guest.py measure()), and the build-identity and link
+checks of
 benchmarks/haproxy/tests/build_matrix.py before any VM boots.
 
     tests/run.py --benchmark haproxy --all --workers 1,2,4 --pf PF --out DIR
@@ -36,13 +37,27 @@ BUILDS = "share/stackbench-plugin/builds.json"
 FRONTENDS = {"tcp": 8001, "tcp-refused": 8002, "http": 8080, "http-refused": 8081}
 UPSTREAMS = {"tcp": 9001, "tcp-refused": 9002, "http": 9080, "http-refused": 9003}
 # The measurement's HTTP/1.1 frontend, configured in measured cases only, to
-# the upstream's HTTP listener (haproxy_peer.haproxy_config <load>).
+# h2o's listener (haproxy_peer.haproxy_config <load>).
 LOAD_FRONTEND = 8090
-# The load workloads: (name, response body bytes of each GET).
-LOAD_SIZES = (("small", 64), ("16k", 16384))
-LOAD_WORKLOADS = tuple(name for name, _ in LOAD_SIZES)
-# One fetch of each load size before the sweep (haproxy_peer load-check).
+# The load workloads, each a GET of one of h2o's documents (guest.py LOAD_DOCUMENTS).
+LOAD_WORKLOADS = ("small", "16k")
+# One fetch of each load document before the sweep (haproxy_peer load-check).
 LOAD_CHECK_SECONDS = 10
+# The measurement's upstream: h2o (the guest root's upstream.json, h2o-linux of
+# the run's build type) in the client namespace on the peer address, with
+# UPSTREAM_THREADS event-loop threads on the peer CPUs after Xylem's load
+# threads (tests/stacks roles: peer CPUs 9-15, load threads 9-12, h2o 13-15).
+UPSTREAM_PORT = 9090
+UPSTREAM_THREADS = 3
+UPSTREAM_VERSION_SECONDS = 5  # h2o --version
+UPSTREAM_READY_SECONDS = 30  # h2o's start until it reports ready
+UPSTREAM_STOP_SECONDS = 15   # h2o's exit after SIGTERM (then SIGKILL)
+# The calibration before the sweep: per workload a closed loop of Xylem at this
+# concurrency straight at h2o (a warmup and a measured window, of the sweep's
+# lengths). HAProxy's closed-loop peak of a workload at UPSTREAM_BOUND or more of
+# its calibration is an `upstream_bound` deviation of the case.
+CALIBRATION_CONCURRENCY = 128
+UPSTREAM_BOUND = 0.7
 
 # (name, frontend mode, deadline in seconds), run in this order: the short
 # cases first, among them the HTTP/1.1 reverse proxy and the owners' evidence,
@@ -264,11 +279,19 @@ def checks(stack, kind="serve"):
     return phases
 
 
+def calibration_seconds(workloads=len(LOAD_WORKLOADS)):
+    """The calibration: each workload's warmup and window, each with Xylem's grace."""
+    return workloads * (load.WARMUP_SECONDS + load.WINDOW_SECONDS + 2 * load.GRACE_SECONDS)
+
+
 def measure_seconds(case):
-    """The load check, then the load sweep with the case's repetitions and fixed open-loop rates."""
-    return LOAD_CHECK_SECONDS + CLIENT_GRACE + KILL_SECONDS + load.seconds(
-        len(LOAD_WORKLOADS), repeats=case.measure_repeats, fixed=len(case.open_loop_rps),
-        at=dict(case.measure_repeats_at))
+    """h2o's start and version, the load check, the calibration, then the load sweep with the case's
+    repetitions and fixed open-loop rates, and h2o's stop."""
+    return (UPSTREAM_VERSION_SECONDS + UPSTREAM_READY_SECONDS + LOAD_CHECK_SECONDS + CLIENT_GRACE + KILL_SECONDS
+            + calibration_seconds()
+            + load.seconds(len(LOAD_WORKLOADS), repeats=case.measure_repeats, fixed=len(case.open_loop_rps),
+                           at=dict(case.measure_repeats_at))
+            + UPSTREAM_STOP_SECONDS + KILL_SECONDS)
 
 
 def budget(stack, kind="serve", measure=0):
@@ -466,7 +489,12 @@ class HaproxyPlugin(HostPlugin):
                     build=self.identities.get(case.name),
                     **(dict(measure=load.settings(case.measure_repeats, dict(case.open_loop_rps),
                                                   dict(case.measure_repeats_at)),
-                            load=dict(frontend=LOAD_FRONTEND, sizes=dict(LOAD_SIZES), check=LOAD_CHECK_SECONDS))
+                            load=dict(frontend=LOAD_FRONTEND, workloads=list(LOAD_WORKLOADS),
+                                      check=LOAD_CHECK_SECONDS,
+                                      upstream=dict(port=UPSTREAM_PORT, threads=UPSTREAM_THREADS,
+                                                    version=UPSTREAM_VERSION_SECONDS, ready=UPSTREAM_READY_SECONDS,
+                                                    stop=UPSTREAM_STOP_SECONDS),
+                                      calibration=dict(concurrency=CALIBRATION_CONCURRENCY, bound=UPSTREAM_BOUND)))
                        if case.measure else {}))
 
 

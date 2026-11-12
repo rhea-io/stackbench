@@ -9,6 +9,7 @@ HAProxy's close (relays standing in for HAProxy, no VPP). None of it is evidence
 userspace stack; whole Linux cases on loopback run in test_loopback.py."""
 import argparse
 from dataclasses import asdict
+import http.server
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,9 @@ from stacks import native as stack_native
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+# guest.py's h2o_documents, installed beside it in the guest root (default.nix)
+sys.path.append(str(HERE.parent / "h2o"))
+import h2o_documents  # noqa: E402
 import haproxy_caladan  # noqa: E402
 import haproxy_diagnostics  # noqa: E402
 import haproxy_peer as peer  # noqa: E402
@@ -214,6 +218,7 @@ class FakeContext:
         self.server = self.daemon = None
         self.cmd = Commands(tmp / "logs", time.monotonic() + 120)
         self.stopped = []
+        self.windows, self.fields, self.load_hook = [], {}, None
 
     def client_argv(self, argv, cpus=None):
         return list(argv)
@@ -221,8 +226,8 @@ class FakeContext:
     def pinned(self, cpus, argv):
         return list(argv)
 
-    def start(self, argv, name, env=None, cwd=None):
-        return self.cmd.start(argv, name, env=env, cwd=cwd)
+    def start(self, argv, name, env=None, cwd=None, stdout=None):
+        return self.cmd.start(argv, name, env=env, cwd=cwd, stdout=stdout)
 
     def wait(self, proc, seconds):
         return self.cmd.wait(proc, seconds)
@@ -251,6 +256,12 @@ class FakeContext:
 
     def measure_results(self, **fields):
         self.results = dict(getattr(self, "results", {}), **fields)
+
+    def record_measure_window(self, name, start, end):
+        self.windows.append((name, start, end))
+
+    def case_fields(self, **fields):
+        self.fields.update(fields)
 
 
 class ContextTest(Quiet):
@@ -607,165 +618,330 @@ class StatusFileTest(ContextTest):
         self.assertIn("ntcp owner 1 did not finish (running): no counters", result["error"])
 
 
-class MeasureTest(ContextTest):
-    """measure() with the real upstream and load check, the load frontend stood in for by the
-    upstream's own HTTP listener (no HAProxy) and Xylem's sweep by a fake."""
+# A fake h2o: --version, or `-c CONF`: HTTP/1.1 keep-alive static files of CONF's file.dir on its
+# host:port, its accepted connections in H2O_MUX_STATS (rewritten on each, every 0.1 s and at exit),
+# h2o's ready line, a clean exit on SIGTERM. FAKE_H2O_EXIT: exit with that status at once.
+FAKE_H2O = """import http.server, json, os, re, signal, sys, threading
+if sys.argv[1:] == ["--version"]:
+    print("h2o version 2.3.0-fake")
+    sys.exit(0)
+if os.environ.get("FAKE_H2O_EXIT"):
+    print("fake h2o fails", file=sys.stderr)
+    sys.exit(int(os.environ["FAKE_H2O_EXIT"]))
+conf = open(sys.argv[sys.argv.index("-c") + 1]).read()
+host, port = re.search(r"host: (\\S+)", conf).group(1), int(re.search(r"port: (\\d+)", conf).group(1))
+docs, threads = re.search(r"file.dir: (\\S+)", conf).group(1), int(re.search(r"num-threads: (\\d+)", conf).group(1))
+accepted = [0] * threads
+stats = os.environ["H2O_MUX_STATS"]
 
-    def measured(self, stack="linux", owners=2):
-        ctx = self.context(stack=stack, owners=owners)
+lock = threading.Lock()
+
+def write():
+    with lock:
+        with open(stats + ".tmp", "w") as f:
+            f.write(json.dumps({"owners": [{"accepted": n} for n in accepted]}))
+        os.replace(stats + ".tmp", stats)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        body = open(os.path.join(docs, self.path.lstrip("/")), "rb").read()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    def get_request(self):
+        request = super().get_request()
+        accepted[sum(accepted) % threads] += 1
+        write()
+        return request
+
+server = Server((host, port), Handler)
+stop = threading.Event()
+signal.signal(signal.SIGTERM, lambda *_: stop.set())
+threading.Thread(target=server.serve_forever, daemon=True).start()
+write()
+print(f"h2o server (pid:{os.getpid()}) is ready to serve requests with {threads} threads", file=sys.stderr, flush=True)
+while not stop.wait(0.1):
+    write()
+server.shutdown()
+write()
+"""
+# A fake Xylem: one keep-alive GET of the profile's path at its target, then a clean run whose
+# throughput is FAKE_XYLEM_RATES[<experiment name's first word>:<path>] (a JSON file; a missing
+# key fails the run's requests).
+FAKE_XYLEM = """import http.client, json, os, sys
+sys.path.insert(0, {tests!r})
+from selftest import profile_toml
+profile = profile_toml.loads(open(sys.argv[2]).read())
+group = profile["traffic_groups"][0]
+config = group["protocol_config"]
+host, port = group["target"].rsplit(":", 1)
+connection = http.client.HTTPConnection(host, int(port), timeout=5)
+connection.request("GET", config["path"], headers={{"Host": config["host"]}})
+assert connection.getresponse().read() is not None
+connection.close()
+key = profile["experiment"]["name"].split("-")[0] + ":" + config["path"]
+rate = json.load(open(os.environ["FAKE_XYLEM_RATES"])).get(key)
+with open(os.environ["FAKE_XYLEM_RATES"] + ".runs", "a") as runs:
+    runs.write(json.dumps(dict(key=key, target=group["target"], threads=group["threads"],
+                               connections=group["connections_per_thread"])) + "\\n")
+result = {{"experiment": {{"actual_load_loop_start_unix_us": 1700000000123456,
+                         "actual_load_loop_end_unix_us": 1700000030123456}},
+          "verdict": "pass", "validity": [], "thresholds": [],
+          "global": {{"throughput_rps": float(rate or 1),
+                     "latency": {{"p50_us": 1, "p99_us": 2, "p999_us": 3, "mean_us": 2}},
+                     "send_lag": {{"sample_count": 10, "mean_us": 3.0, "p99_us": 9.0, "max_us": 12.0,
+                                  "late_threshold_us": 100.0}},
+                     "requests": {{"sent": 10, "completed": 10, "errors": 0, "timed_out": 0,
+                                  "failed": 0 if rate else 10, "late_sends": 0, "unsent": 0,
+                                  "unsent_capped": False}}}},
+          "traffic_groups": [{{"name": group["name"],
+                              "dispatch": group["traffic_policy"].get("dispatch", "connection")}}],
+          "worker_threads": [{{"thread_id": t, "memory_policy": "none", "memory_nodes": []}}
+                             for t in group["threads"]]}}
+open(profile["output"]["file"], "w").write(json.dumps(result))
+"""
+BUILD = dict(requested="release", layers=dict(app=dict(build_type="release", opt="-O3", debug=False,
+                                                       source="CMAKE_BUILD_TYPE=Release", checked=True)))
+
+
+def measure_root(directory, build=BUILD):
+    """A guest root (fake_root) with the measurement's upstream: a fake h2o, the h2o plugin's documents
+    and its upstream.json; and a load root with a fake Xylem. Returns (guest root, load root)."""
+    directory = Path(directory)
+    root = Path(fake_root(directory / "guest"))
+    h2o_documents.write(directory / "documents")
+    h2o = directory / "h2o/bin/h2o"
+    h2o.parent.mkdir(parents=True)
+    h2o.write_text(f"#!{sys.executable}\n" + FAKE_H2O)
+    h2o.chmod(0o755)
+    (root / "share/stackbench-plugin").mkdir(parents=True)
+    (root / "share/stackbench-plugin/upstream.json").write_text(json.dumps(dict(
+        executable=str(h2o), path=str(h2o.parent.parent), package="h2o-linux-0.0.1", build=build,
+        docs=str(directory / "documents/docs"), manifest=str(directory / "documents/documents.json"))))
+    xylem = directory / "load/bin/xylem"
+    xylem.parent.mkdir(parents=True)
+    xylem.write_text(f"#!{sys.executable}\n" + FAKE_XYLEM.format(tests=str(HERE.parents[1])))
+    xylem.chmod(0o755)
+    return str(root), str(xylem.parent.parent)
+
+
+class MeasureTest(ContextTest):
+    """measure() with a fake h2o (real HTTP on loopback), a fake Xylem (one real GET per run) through
+    the real load check, calibration and load.Sweep; HAProxy's load frontend stood in for by h2o's
+    own port (no HAProxy)."""
+
+    def measured(self, stack="linux", owners=2, rates=None, build=BUILD, env=None):
+        directory = self.tmp / f"measure-{len(list(self.tmp.iterdir()))}"
+        guest, load_root = measure_root(directory, build)
+        ctx = self.context(stack=stack, owners=owners, roots=dict(guest=guest, load=load_root))
         host_case = replace(CASES[f"{stack}-1"], owners=owners, name=f"{stack}-{owners}", measure=True)
-        ctx.case["measure"] = True
+        ctx.case.update(measure=True, build=BUILD)
         ctx.config = HOST.guest_config(host_case, {})
         ctx.config["frontends"], ctx.config["upstreams"] = free_ports()
+        ctx.config["load"]["upstream"]["port"] = free_ports()[0]["tcp"]
+        # h2o's own port stands in for HAProxy's load frontend
+        ctx.config["load"]["frontend"] = ctx.config["load"]["upstream"]["port"]
         ctx.budget = HOST.budget(host_case)
-        self.assertTrue(self.plugin.phase(ctx, "upstream-start", self.plugin.start_upstream))
-        self.addCleanup(lambda: peer.control(self.plugin.state(ctx).control, dict(op="stop"), 5))
-        # the upstream's HTTP listener stands in for HAProxy's load frontend
-        ctx.config["load"]["frontend"] = ctx.config["upstreams"]["http"]
+        self.rates = directory / "rates.json"
+        self.rates.write_text(json.dumps(rates if rates is not None else {
+            "h2o:/b64.bin": 1000, "h2o:/b16384.bin": 1000, "haproxy:/b64.bin": 500, "haproxy:/b16384.bin": 800}))
+        environment = patch.dict(os.environ, dict(FAKE_XYLEM_RATES=str(self.rates), **(env or {})))
+        environment.start()
+        self.addCleanup(environment.stop)
+        # the commands' CPUs, as client_argv() was asked for them
+        self.pinned = []
+        ctx.client_argv = lambda argv, cpus=None: self.pinned.append((list(argv), cpus)) or list(argv)
         return ctx
 
-    def fake_sweep(self, served, completed):
-        """A Sweep that GETs <served> responses of each workload from the upstream and reports
-        <completed> requests in its one point."""
-        test = self
+    def runs(self):
+        return [json.loads(line) for line in (self.rates.parent / "rates.json.runs").read_text().splitlines()]
 
-        class Sweep:
-            def __init__(self, ctx, name, port):
-                self.ctx, self.name, self.port, self.points = ctx, name, port, []
-                test.sweeps.append(self)
-
-            def sweep(self, workloads):
-                self.workloads = workloads
-                with socket.create_connection((self.ctx.server_address, self.port), timeout=5) as sock:
-                    sock.setblocking(False)
-                    reader = peer.HttpReader(sock, time.monotonic() + 10)
-                    for workload in workloads:
-                        for _ in range(served):
-                            peer.send_bytes(sock, peer.http_request("GET", workload.config["path"]),
-                                            time.monotonic() + 10)
-                            body = reader.response(peer.LOAD_MAX_BYTES).body
-                            test.assertEqual(body, peer.load_body(workload.fields["response_bytes"]))
-                self.points = [dict(completed=completed)]
-                return []
-
-        self.sweeps = []
-        return Sweep
-
-    def test_the_load_check_then_the_sweep_the_upstream_answered(self):
+    def test_h2o_on_the_peer_cpus_after_xylems_load_threads(self):
         ctx = self.measured()
-        load = self.module()["load"]
-        with patch.object(load, "Sweep", self.fake_sweep(served=5, completed=10)):
-            self.assertEqual(self.plugin.measure(ctx), [])
-        sweep, = self.sweeps
-        self.assertEqual((sweep.name, sweep.port), ("haproxy", ctx.config["upstreams"]["http"]))
-        self.assertEqual([(w.name, w.protocol, w.config, w.fields, w.pending) for w in sweep.workloads], [
-            ("small", "http", dict(method="GET", path="/c/load/fixed/64", host="haproxy.test"),
-             dict(response_bytes=64), 1),
-            ("16k", "http", dict(method="GET", path="/c/load/fixed/16384", host="haproxy.test"),
-             dict(response_bytes=16384), 1)])
-        st = self.plugin.state(ctx)
-        self.assertTrue(st.summary["load_check"]["passed"])
-        self.assertEqual(st.summary["load_check"]["result"]["upstream_requests"], 2)
-        self.assertEqual(tuple(st.summary["load_upstream"][key] for key in ("answered", "failed", "completed_windows")),
-                         (10, 0, 10))
-        # the load is counted, never recorded: no case records, nothing unexpected
-        stats = self.plugin.upstream_stats(ctx)
-        self.assertEqual((stats["cases"], stats["unexpected"]), (0, []))
-        self.assertEqual(stats["load"]["requests"], {"127.0.0.1": 12})
-        self.assertEqual(stats["load"]["bytes"]["127.0.0.1"] > 6 * 16384, True)
+        self.assertEqual(self.plugin.peer_cpus(ctx), ([9, 10, 11], [12, 13, 14, 15]))
+        self.assertEqual(self.plugin.upstream_cpus(ctx), [13, 14, 15])
+        record = {}
+        self.plugin.start_h2o(ctx, record)
+        self.addCleanup(self.plugin.stop_h2o, ctx, {})
+        upstream = json.loads((Path(ctx.paths["roots"]["guest"]) / "share/stackbench-plugin/upstream.json")
+                              .read_text())
+        conf = ctx.work / "upstream-h2o.conf"
+        self.assertEqual(self.pinned, [([upstream["executable"], "--version"], [13, 14, 15]),
+                                       ([upstream["executable"], "-c", str(conf)], [13, 14, 15])])
+        port = ctx.config["load"]["upstream"]["port"]
+        text = conf.read_text()
+        for line in ("num-threads: 3\n", "tcp-reuseport: ON\n", "http1-upgrade-to-http2: OFF\n",
+                     "  host: 127.0.0.1\n", f"  port: {port}\n", f"        file.dir: {upstream['docs']}\n"):
+            self.assertIn(line, text)
+        self.assertEqual(text.startswith("user: root\n"), os.geteuid() == 0)
+        self.assertEqual({k: record[k] for k in ("version", "cpus", "threads", "port", "build", "package")},
+                         dict(version="h2o version 2.3.0-fake", cpus=[13, 14, 15], threads=3, port=port, build=BUILD,
+                              package="h2o-linux-0.0.1"))
+        self.assertEqual(self.plugin.h2o_accepted(ctx), [0, 0, 0])
+        # HAProxy's load backend is h2o on the peer address
+        self.assertIn(f"backend load\n    mode http\n    server h2o 127.0.0.1:{port}\n",
+                      self.plugin.write_config(ctx, 2).read_text())
 
-    def test_responses_the_upstream_did_not_answer_are_a_problem(self):
+    def test_the_calibration_then_the_sweep_and_an_upstream_bound_workload(self):
         ctx = self.measured()
-        load = self.module()["load"]
-        with patch.object(load, "Sweep", self.fake_sweep(served=1, completed=50)):
-            problems = self.plugin.measure(ctx)
-        self.assertEqual(problems, ["the upstream answered 2 load requests from HAProxy, fewer than the 50 Xylem "
-                                    "completed in its measured windows"])
+        self.assertEqual(self.plugin.measure(ctx), [])
+        upstream, deviations = ctx.fields["upstream"], ctx.fields["deviations"]
+        port = ctx.config["load"]["upstream"]["port"]
+        target = f"127.0.0.1:{port}"
+        for name in ("small", "16k"):
+            calibration = upstream["calibration"][name]
+            self.assertEqual({k: calibration[k] for k in ("target", "concurrency", "threads", "connections",
+                                                          "throughput_rps", "p99_us", "verdict")},
+                             dict(target=target, concurrency=128, threads=[9, 10, 11, 12], connections=128,
+                                  throughput_rps=1000.0, p99_us=2, verdict="pass"))
+            self.assertEqual(calibration["window"], f"calibration-{name}-window")
+        # the calibration first, straight at h2o, then the sweep: 4 load threads x 32 connections each
+        runs = self.runs()
+        self.assertEqual([run["key"] for run in runs[:4]], ["h2o:/b64.bin"] * 2 + ["h2o:/b16384.bin"] * 2)
+        self.assertEqual({(run["target"], tuple(run["threads"]), run["connections"]) for run in runs[:4]},
+                         {(target, (9, 10, 11, 12), 32)})
+        self.assertEqual({run["key"] for run in runs[4:]}, {"haproxy:/b64.bin", "haproxy:/b16384.bin"})
+        # not measure windows: only the sweep's
+        self.assertFalse(any(name.startswith("calibration") for name, _, _ in ctx.windows))
+        self.assertEqual(upstream["haproxy_peaks"]["16k"]["throughput_rps"], 800.0)
+        self.assertEqual(deviations, [dict(kind="upstream_bound", workload="16k", haproxy_peak_rps=800.0,
+                                           haproxy_peak_concurrency=1, calibration_rps=1000.0, ratio=0.8,
+                                           bound=0.7)])
+        self.assertEqual(upstream["stop"], dict(signal="SIGTERM", exit_status=0))
+        self.assertEqual((ctx.results["upstream"], ctx.results["upstream_deviations"]), (upstream, deviations))
+        # every run opened one connection: the sweep's 20, the load check's one before the calibration's 4
+        self.assertEqual(sum(upstream["accepted_before_sweep"]), 1 + 4)
+        self.assertEqual(upstream["accepted_in_sweep"], len(runs) - 4)
+        self.assertTrue(self.plugin.state(ctx).summary["load_check"]["passed"])
+        self.assertEqual([r["path"] for r in self.plugin.state(ctx).summary["load_check"]["result"]["responses"]],
+                         ["/b64.bin", "/b16384.bin"])
+        self.assertIsNone(self.plugin.state(ctx).h2o)
 
-    def test_a_failing_load_check_stops_before_any_sweep(self):
+    def test_a_failed_calibration_stops_before_the_sweep(self):
+        ctx = self.measured(rates={"h2o:/b64.bin": 1000})
+        problems = self.plugin.measure(ctx)
+        self.assertEqual(len(problems), 1)
+        self.assertRegex(problems[0], r"^calibration of 16k: AssertionError: calibration-16k-warmup: .*failed 10")
+        self.assertEqual([run["key"] for run in self.runs()], ["h2o:/b64.bin"] * 2 + ["h2o:/b16384.bin"])
+        self.assertEqual(ctx.fields["upstream"]["stop"], dict(signal="SIGTERM", exit_status=0))
+        self.assertEqual((ctx.fields["deviations"], ctx.windows), ([], []))
+
+    def test_h2o_that_does_not_start_stops_the_measurement(self):
+        ctx = self.measured(env=dict(FAKE_H2O_EXIT="3"))
+        problems = self.plugin.measure(ctx)
+        self.assertEqual(len(problems), 1)
+        self.assertRegex(problems[0], r"^load upstream: RuntimeError: h2o exited with status 3: .*fake h2o fails")
+        self.assertNotIn("load_check", self.plugin.state(ctx).summary)
+        self.assertFalse((self.rates.parent / "rates.json.runs").exists())
+
+    def test_h2o_of_another_build_type_is_refused(self):
+        other = dict(BUILD, requested="relwithdebinfo")
+        ctx = self.measured(build=other)
+        problems = self.plugin.measure(ctx)
+        self.assertEqual(problems, ["load upstream: RuntimeError: h2o was built relwithdebinfo, the case release"])
+        self.assertEqual(self.pinned, [])
+
+    def test_a_failing_load_check_stops_before_any_calibration(self):
         ctx = self.measured()
         ctx.config["load"]["frontend"] = free_ports()[0]["tcp"]
-        load = self.module()["load"]
-        with patch.object(load, "Sweep", self.fake_sweep(served=1, completed=1)):
-            problems = self.plugin.measure(ctx)
-        self.assertEqual(self.sweeps, [])
+        problems = self.plugin.measure(ctx)
         self.assertEqual(len(problems), 1)
         self.assertRegex(problems[0], r"^load check: AssertionError: .*(ConnectionRefusedError|refused)")
+        self.assertFalse((self.rates.parent / "rates.json.runs").exists())
+        self.assertEqual(ctx.fields["upstream"]["stop"], dict(signal="SIGTERM", exit_status=0))
 
-    def test_the_upstream_leaves_xylems_cpus_and_the_launch_waits_for_the_measurement(self):
+    def test_the_launch_waits_for_the_measurement(self):
         ctx = self.measured()
-        self.assertEqual(self.plugin.peer_cpus(ctx), ([9, 10, 11], [13, 14, 15]))
-        self.assertEqual(self.plugin.frontend_ports(ctx), sorted(ctx.config["frontends"].values())
-                         + [ctx.config["load"]["frontend"]])
-        self.assertEqual(self.plugin.frontend_ports(self.context()), sorted(H.FRONTENDS.values()))
-        st = self.plugin.state(ctx)
-        st.config = self.plugin.write_config(ctx, 2)
-        self.assertIn(f"frontend load\n    mode http\n    bind 127.0.0.1:{ctx.config['load']['frontend']}\n",
-                      st.config.read_text())
-        self.assertNotIn("frontend load", self.plugin.write_config(self.context(), 2).read_text())
         started = []
         with patch.object(self.plugin, "start_sync", lambda ctx, launch, measuring, end: started.append(end)), \
                 patch.object(self.plugin, "start_upstream", lambda ctx, record: True):
             self.plugin.prepare(ctx)
         t = ctx.config["timings"]
         self.assertEqual(started, [ctx.budget.client + ctx.budget.measure + ctx.budget.stop + t["evalsync_end"]])
-        self.assertGreater(ctx.budget.measure, 0)
+        self.assertEqual(self.plugin.frontend_ports(ctx), sorted(ctx.config["frontends"].values())
+                         + [ctx.config["load"]["frontend"]])
+        self.assertEqual(self.plugin.frontend_ports(self.context()), sorted(H.FRONTENDS.values()))
+        self.assertNotIn("frontend load", self.plugin.write_config(self.context(), 2).read_text())
+
+
+class UpstreamBoundTest(Quiet):
+    def point(self, throughput, valid=True, window="w"):
+        return dict(throughput_rps=throughput, valid=valid, window=window)
+
+    def test_the_peak_is_the_best_median_of_valid_repetitions(self):
+        module = type(self.plugin).state.__globals__
+        repetitions = {
+            ("small", "closed-loop", 8, None): [self.point(100), self.point(300), self.point(900, valid=False)],
+            ("small", "closed-loop", 32, None): [self.point(250), self.point(260)],
+            ("small", "poisson", 64, "case-peak"): [self.point(5000)],
+            ("16k", "closed-loop", 1, None): [self.point(70, valid=False)]}
+        peaks = module["closed_loop_peaks"](repetitions)
+        self.assertEqual(peaks, dict(small=dict(throughput_rps=255.0, concurrency=32, windows=["w", "w"])))
+
+    def test_a_peak_at_the_bound_deviates_one_below_does_not(self):
+        bound = type(self.plugin).state.__globals__["upstream_bound"]
+        peaks = dict(small=dict(throughput_rps=700.0, concurrency=128), big=dict(throughput_rps=699.0, concurrency=8),
+                     other=dict(throughput_rps=10.0, concurrency=1))
+        calibration = dict(small=dict(throughput_rps=1000.0), big=dict(throughput_rps=1000.0),
+                           other=dict(error="no calibration"))
+        self.assertEqual(bound(peaks, calibration, 0.7),
+                         [dict(kind="upstream_bound", workload="small", haproxy_peak_rps=700.0,
+                               haproxy_peak_concurrency=128, calibration_rps=1000.0, ratio=0.7, bound=0.7)])
 
 
 class LoadCheckTest(Quiet):
-    """haproxy_peer's load check against the real upstream on loopback, the upstream's HTTP
-    listener standing in for HAProxy."""
+    """haproxy_peer's load check against h2o's documents served on loopback, standing in for HAProxy."""
 
-    def upstream(self):
-        _, upstreams = free_ports()
-        control = self.tmp / "upstream.sock"
-        upstream = peer.Upstream("127.0.0.1", "127.0.0.1", dict(frontend={}, upstream=upstreams), control)
-        server = threading.Thread(target=upstream.serve, daemon=True)
-        server.start()
-        self.addCleanup(server.join, 10)
-        self.addCleanup(upstream.stop.set)
-        # the control socket is there from the start, the listeners once serve() runs
-        wait_for(lambda: "http" in upstream.listening)
-        return upstreams, control
+    def serve(self, docs):
+        directory = str(docs)
 
-    def test_failed_load_requests_are_counted_and_the_last_ones_kept(self):
-        upstreams, control = self.upstream()
-        with socket.create_connection(("127.0.0.1", upstreams["http"]), timeout=5) as sock:
-            sock.setblocking(False)
-            reader = peer.HttpReader(sock, time.monotonic() + 10)
-            peer.send_bytes(sock, peer.http_request("GET", peer.load_path(64)), time.monotonic() + 10)
-            self.assertEqual(reader.response(peer.LOAD_MAX_BYTES).body, peer.load_body(64))
-        for _ in range(peer.LOAD_FAILURES_KEPT + 2):
-            with socket.create_connection(("127.0.0.1", upstreams["http"]), timeout=5) as sock:
-                # not a size: the upstream fails the request and closes
-                peer.send_bytes(sock, peer.http_request("GET", "/c/load/fixed/many"), time.monotonic() + 10)
-                peer.expect_closed(sock, time.monotonic() + 10)
-        wait_for(lambda: peer.control(str(control), dict(op="stats"), 5)["load"]["failed"].get("127.0.0.1")
-                 == peer.LOAD_FAILURES_KEPT + 2)
-        stats = peer.control(str(control), dict(op="stats"), 5)
-        self.assertEqual((stats["load"]["requests"], stats["cases"], stats["unexpected"]), ({"127.0.0.1": 1}, 0, []))
-        self.assertEqual(len(stats["load"]["failures"]), peer.LOAD_FAILURES_KEPT)
-        self.assertIn("ValueError", stats["load"]["failures"][-1]["error"])
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
 
-    def test_a_bad_size_or_no_frontend_fails(self):
-        upstreams, control = self.upstream()
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, directory=directory, **kwargs)
 
-        def check(sizes, haproxy="127.0.0.1"):
-            output = self.tmp / "check.json"
-            args = argparse.Namespace(control=str(control), address="127.0.0.1", haproxy_address=haproxy,
-                                      port=upstreams["http"], sizes=sizes, seconds=5, output=output)
-            return peer.load_check_main(args), json.loads(output.read_text())
+            def log_message(self, *args):
+                pass
 
-        code, result = check("0,64,16384")
-        self.assertEqual((code, result["passed"], result["upstream_requests"]), (0, True, 3))
-        self.assertEqual([r["bytes"] for r in result["responses"]], [0, 64, 16384])
-        # nothing listening at HAProxy's address
-        code, result = check("64", haproxy="127.0.0.2")
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def check(self, port, paths, manifest, haproxy="127.0.0.1"):
+        output = self.tmp / "check.json"
+        args = argparse.Namespace(address="127.0.0.1", haproxy_address=haproxy, port=port, manifest=str(manifest),
+                                  paths=paths, seconds=5, output=output)
+        return peer.load_check_main(args), json.loads(output.read_text())
+
+    def test_the_documents_bytes_against_the_manifest(self):
+        h2o_documents.write(self.tmp / "workload")
+        manifest = self.tmp / "workload/documents.json"
+        port = self.serve(self.tmp / "workload/docs")
+        code, result = self.check(port, "/b64.bin,/b16384.bin", manifest)
+        self.assertEqual((code, result["passed"]), (0, True), result)
+        self.assertEqual([(r["path"], r["bytes"]) for r in result["responses"]], [("/b64.bin", 64),
+                                                                                    ("/b16384.bin", 16384)])
+        # another document's bytes
+        (self.tmp / "workload/docs/b64.bin").write_bytes(b"x" * 64)
+        code, result = self.check(port, "/b64.bin", manifest)
+        self.assertEqual(code, 1)
+        self.assertIn("/b64.bin: 64 bytes of SHA-256", result["error"])
+        # not a document of the manifest; nothing listening at HAProxy's address
+        code, result = self.check(port, "/b65.bin", manifest)
+        self.assertIn("load documents ['/b65.bin'] not in", result["error"])
+        code, result = self.check(port, "/b16384.bin", manifest, haproxy="127.0.0.2")
         self.assertEqual(code, 1)
         self.assertIn("ConnectionRefusedError", result["error"])
-        code, result = check(str(peer.LOAD_MAX_BYTES + 1))
-        self.assertEqual(code, 1)
-        self.assertIn("load sizes", result["error"])
 
 
 class TrafficBudgetTest(ContextTest):

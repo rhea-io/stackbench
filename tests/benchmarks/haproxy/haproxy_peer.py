@@ -7,8 +7,8 @@ baseline.py).
     haproxy_peer.py client --case NAME --case-id ID --control SOCKET --address ADDRESS
                            --haproxy-address ADDRESS [--ports JSON] --owners N --seconds S
                            --half-closed-seconds B --output FILE
-    haproxy_peer.py load-check --control SOCKET --address ADDRESS --haproxy-address ADDRESS
-                               --port PORT --sizes N,... --seconds S --output FILE
+    haproxy_peer.py load-check --address ADDRESS --haproxy-address ADDRESS --port PORT
+                               --manifest FILE --paths PATH,... --seconds S --output FILE
 
 HAProxy's servers are the upstream's listeners, so every proxied connection is
 an outbound TCP connection opened by HAProxy's own network stack. In the guest
@@ -21,13 +21,10 @@ upstream's behaviour for its next connections, both exchange events, and the
 upstream reports what it received; all case data crosses HAProxy.
 
 The measurement's load (guest.py measure(), Xylem's HTTP/1.1 keep-alive GETs
-through HAProxy's load frontend) is answered by the same upstream's HTTP
-listener: GET /c/load/fixed/<size> returns <size> bytes of load_body() in one
-send and is only counted per peer (the control's stats "load"), never recorded,
-so that a sweep's millions of requests hold no memory; of the failed ones only
-the last LOAD_FAILURES_KEPT are kept. load-check fetches each size
-once through HAProxy before the sweep and checks the bytes and the upstream's
-count.
+through HAProxy's load frontend) is answered by h2o, not by this upstream:
+load-check fetches each load document once through HAProxy before the sweep
+and checks its status, framing and bytes against h2o's document manifest
+(tests/benchmarks/h2o/h2o_documents.py).
 
 Standard library only: run by the plugin's interpreter in the guest.
 """
@@ -105,16 +102,6 @@ READER_BYTES = READER_QUEUED + READER_EXTRA
 READER_RCVBUF = 16384
 READER_READ = 4096
 READER_CASES = ("tcp-client-half-close-slow-reader", "http-client-half-close-slow-reader")
-
-# The measurement's load: the upstream's HTTP requests of this case name are
-# counted, not recorded.
-LOAD_CASE = "load"
-LOAD_ACTION = "fixed"
-# The largest load response.
-LOAD_MAX_BYTES = 1 << 20
-# The failed load requests kept (a request HAProxy aborts as Xylem closes its
-# connections at a run's end fails here): counted, the last ones kept.
-LOAD_FAILURES_KEPT = 10
 
 
 # One upstream control request, all of it (host.py CONTROL_SECONDS).
@@ -203,20 +190,6 @@ def expect_closed(sock, deadline):
 def payload(seed, size):
     pattern = bytes((i * 73 + seed) % 256 for i in range(256)) + bytes([seed])
     return (pattern * (size // len(pattern) + 1))[:size]
-
-
-_load_bodies = {}
-
-
-def load_body(size):
-    """The <size> bytes of every load response of that size."""
-    if size not in _load_bodies:
-        _load_bodies[size] = payload(size % 251, size)
-    return _load_bodies[size]
-
-
-def load_path(size):
-    return f"/c/{LOAD_CASE}/{LOAD_ACTION}/{size}"
 
 
 def send_until_blocked(sock, data, deadline):
@@ -342,9 +315,10 @@ def haproxy_config(owners, haproxy_address, peer_address, ports=PORTS, log=None,
     an upstream port that is bound but not listening. <log>: a syslog target
     receiving one line per session, the path of a Unix datagram socket
     (haproxy_diagnostics.LogReceiver; an 'address:port' would be UDP).
-    <load>: the port of the measurement's HTTP/1.1 frontend, which proxies
-    to the upstream's HTTP listener and logs nothing (a line per request
-    would load the log receiver and HAProxy with the sweep's millions).
+    <load>: (frontend port, upstream port) of the measurement: an HTTP/1.1
+    frontend proxying to h2o's listener on <peer_address> (guest.py measure()),
+    logging nothing (a line per request would load the log receiver and
+    HAProxy with the sweep's millions).
 
     A datagram log target is a native Linux socket on every backend: HAProxy's
     __do_send_log (src/log.c, not patched) opens it lazily per thread with
@@ -365,9 +339,10 @@ def haproxy_config(owners, haproxy_address, peer_address, ports=PORTS, log=None,
     for name, mode in (("tcp", "tcp"), ("tcp-refused", "tcp"), ("http", "http"), ("http-refused", "http")):
         sections.append(f"backend {name}\n    mode {mode}\n    server upstream {peer_address}:{up[name]}\n")
     if load:
-        sections.append(f"frontend load\n    mode http\n    bind {haproxy_address}:{load}\n    no log\n"
+        frontend, upstream = load
+        sections.append(f"frontend load\n    mode http\n    bind {haproxy_address}:{frontend}\n    no log\n"
                         f"    default_backend load\n"
-                        f"backend load\n    mode http\n    server upstream {peer_address}:{up['http']}\n")
+                        f"backend load\n    mode http\n    server h2o {peer_address}:{upstream}\n")
     return (f"global\n    nbthread {owners}\n    maxconn 4096\n    hard-stop-after 10s\n"
             f"defaults\n" + (f"    log {log} format raw local0 info\n" if log else "")
             + f"    retries 0\n    timeout connect {CONNECT_TIMEOUT}s\n    timeout client 30s\n"
@@ -832,12 +807,6 @@ class Upstream:
         self.signals = {}
         self.unexpected = []
         self.accepted = collections.Counter()
-        # the load's answered requests and response bytes per peer, its failed requests per peer
-        # and the last LOAD_FAILURES_KEPT of them
-        self.load_requests = collections.Counter()
-        self.load_bytes = collections.Counter()
-        self.load_failed = collections.Counter()
-        self.load_failures = collections.deque(maxlen=LOAD_FAILURES_KEPT)
         self.serials = itertools.count(1)
         self.connections = set()
         self.threads = []
@@ -991,14 +960,6 @@ class Upstream:
                                   bytes_out=tally.sent - sent)
                     if case is None:
                         self.note_unexpected(record)
-                    elif case == LOAD_CASE:
-                        with self.lock:
-                            if record["passed"]:
-                                self.load_requests[peer[0]] += 1
-                                self.load_bytes[peer[0]] += record["bytes_out"]
-                            else:
-                                self.load_failed[peer[0]] += 1
-                                self.load_failures.append(dict(record, time=time.time()))
                     else:
                         self.finish(case, record)
                 if not keep:
@@ -1014,13 +975,6 @@ class Upstream:
             size = int(arg)
             respond(payload(size % 251, size))
             return keep, dict(size=size)
-        if action == LOAD_ACTION:
-            # the load's response, in one send; only counted (http_connection)
-            size = int(arg)
-            require(ctx.case == LOAD_CASE and length == 0 and 0 <= size <= LOAD_MAX_BYTES,
-                    f"not a load request: {path!r}, body of {length} bytes")
-            send_bytes(sock, b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + load_body(size), deadline)
-            return keep, None
         if action == "who":
             respond(b"echo:" + path.encode())
             return keep, {}
@@ -1141,9 +1095,7 @@ class Upstream:
         if op in ("stats", "stop"):
             with self.lock:
                 stats = dict(accepted=dict(self.accepted), unexpected=list(self.unexpected),
-                             open_connections=len(self.connections), cases=len(self.records),
-                             load=dict(requests=dict(self.load_requests), bytes=dict(self.load_bytes),
-                                       failed=dict(self.load_failed), failures=list(self.load_failures)))
+                             open_connections=len(self.connections), cases=len(self.records))
             if op == "stop":
                 self.stop.set()
             return stats
@@ -1984,47 +1936,35 @@ def client_main(args):
     return 0 if result["passed"] else 1
 
 
-def load_counts(path, haproxy, timeout):
-    """The upstream's load requests from <haproxy> and from any other peer."""
-    requests = control(path, dict(op="stats"), timeout)["load"]["requests"]
-    return requests.get(haproxy, 0), {peer: count for peer, count in requests.items() if peer != haproxy}
-
-
 def load_check_main(args):
-    """Each of <sizes> fetched once through HAProxy's load frontend on one
-    keep-alive connection: status 200, Content-Length framing and load_body()
-    bytes, and the upstream answered exactly these requests, all from HAProxy's
-    address."""
-    sizes = [int(size) for size in args.sizes.split(",")]
+    """Each of <paths> fetched once through HAProxy's load frontend on one
+    keep-alive connection: status 200, Content-Length framing, and the size
+    and SHA-256 of the document's entry in h2o's manifest (<manifest>)."""
+    paths = args.paths.split(",")
     deadline = time.monotonic() + args.seconds
-    result = dict(port=args.port, sizes=sizes, passed=False)
+    result = dict(port=args.port, paths=paths, passed=False)
     try:
-        require(sizes and all(0 <= size <= LOAD_MAX_BYTES for size in sizes), f"load sizes {sizes}")
-        before, others = load_counts(args.control, args.haproxy_address, CONTROL_SECONDS)
+        documents = {entry["path"]: entry for entry in json.loads(Path(args.manifest).read_text())}
+        missing = [path for path in paths if path not in documents]
+        require(paths and not missing, f"load documents {missing or paths} not in {args.manifest}")
         responses = []
         with socket.create_connection((args.haproxy_address, args.port), timeout=min(CONNECT_TIMEOUT,
                                                                                       remaining(deadline))) as sock:
             require(sock.getsockname()[0] == args.address, f"the client did not use {args.address}")
             sock.setblocking(False)
             reader = HttpReader(sock, deadline)
-            for size in sizes:
-                send_bytes(sock, http_request("GET", load_path(size)), deadline)
-                response = reader.response(LOAD_MAX_BYTES)
-                require(response.status == 200, f"{load_path(size)}: status {response.status}")
-                require(response.framing == "content-length", f"{load_path(size)}: framed by {response.framing}")
-                check_bytes(response.body, load_body(size), f"{load_path(size)} response body")
-                responses.append(dict(path=load_path(size), status=response.status, bytes=len(response.body)))
+            for path in paths:
+                expected = documents[path]
+                send_bytes(sock, http_request("GET", path), deadline)
+                response = reader.response(expected["size"])
+                require(response.status == 200, f"{path}: status {response.status}")
+                require(response.framing == "content-length", f"{path}: framed by {response.framing}")
+                digest = hashlib.sha256(response.body).hexdigest()
+                require(len(response.body) == expected["size"] and digest == expected["sha256"],
+                        f"{path}: {len(response.body)} bytes of SHA-256 {digest}, not the document's "
+                        f"{expected['size']} bytes of {expected['sha256']}")
+                responses.append(dict(path=path, status=response.status, bytes=len(response.body), sha256=digest))
         result["responses"] = responses
-        # the upstream counts a request once its response is sent
-        while True:
-            after, now = load_counts(args.control, args.haproxy_address, CONTROL_SECONDS)
-            if after - before >= len(sizes) or time.monotonic() >= deadline:
-                break
-            time.sleep(0.05)
-        result.update(upstream_requests=after - before, other_peers=now)
-        require(after - before == len(sizes), f"the upstream answered {after - before} load requests from HAProxy, "
-                f"not {len(sizes)}")
-        require(now == others, f"load requests reached the upstream from other peers than HAProxy: {now}")
         result["passed"] = True
     except BaseException as error:
         result.update(error=describe(error), traceback=traceback.format_exc())
@@ -2038,7 +1978,7 @@ def load_check_main(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("role", choices=("upstream", "client", "load-check"))
-    parser.add_argument("--control", required=True)
+    parser.add_argument("--control", help="the upstream's control socket (upstream and client)")
     parser.add_argument("--address", required=True, help="this peer's address")
     parser.add_argument("--haproxy-address", required=True)
     parser.add_argument("--ports", help="JSON port map (default: the VM's fixed ports)")
@@ -2050,14 +1990,17 @@ def main():
                         help="the bound of a stack's half-close timers (stacks.HALF_CLOSED_SECONDS)")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--port", type=int, help="load-check: HAProxy's load frontend")
-    parser.add_argument("--sizes", help="load-check: the response sizes, comma-separated")
+    parser.add_argument("--manifest", help="load-check: h2o's document manifest (documents.json)")
+    parser.add_argument("--paths", help="load-check: the load documents' request paths, comma-separated")
     args = parser.parse_args()
+    if args.role == "load-check":
+        if not (args.port and args.manifest and args.paths and args.output):
+            parser.error("load-check needs --port, --manifest, --paths and --output")
+        return load_check_main(args)
+    if not args.control:
+        parser.error(f"{args.role} needs --control")
     if args.role == "upstream":
         return upstream_main(args)
-    if args.role == "load-check":
-        if not (args.port and args.sizes and args.output):
-            parser.error("load-check needs --port, --sizes and --output")
-        return load_check_main(args)
     if not (args.case and args.case_id and args.output and args.half_closed_seconds):
         parser.error("client needs --case, --case-id, --half-closed-seconds and --output")
     return client_main(args)

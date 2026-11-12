@@ -2,7 +2,10 @@
 # helpers; bin/haproxy-test-python, evalsync's interpreter, which runs the
 # upstream, the clients and the evalsync managers; bin/haproxy-test-gdb, the
 # debugger of the bounded diagnostic captures; the release facts of the pinned
-# source and each variant's known deviations, for the build-identity checks),
+# source and each variant's known deviations, for the build-identity checks;
+# the measurement's upstream, upstream.json: h2o-linux of the run's build type
+# with its build record and the h2o plugin's document set, generated here by its
+# h2o_documents.py, installed beside guest.py),
 # Caladan's worker-TLS probe (a case root of Caladan's cases), the measure-mode
 # load root: xylem (bin/xylem), and the plugin's own sandbox test: whole cases
 # of the real Linux variant on loopback, and the refusal of two owners by the
@@ -19,12 +22,29 @@ let
   builds = pkgs.writeText "stackbench-haproxy-builds.json"
     (builtins.toJSON (lib.mapAttrs (_: value: { known_deviations = value.knownDeviations; }) variants));
 
+  # The measurement's upstream: h2o-linux of the run's build type, serving the
+  # h2o plugin's documents (the same derivation as its workload).
+  h2o = benchmarks.h2o.linux;
+  documents = pkgs.runCommand "stackbench-h2o-workload" { } ''
+    ${pkgs.python3}/bin/python3 -I -B ${../h2o/h2o_documents.py} $out
+  '';
+  upstream = pkgs.writeText "stackbench-haproxy-upstream.json" (builtins.toJSON {
+    executable = "${h2o}/bin/h2o";
+    path = "${h2o}";
+    package = "${h2o.pname}-${h2o.version}";
+    build = h2o.stackbenchVariantBuild;
+    docs = "${documents}/docs";
+    manifest = "${documents}/documents.json";
+  });
+
   guest = pkgs.runCommand "stackbench-haproxy-guest" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     d=$out/share/stackbench-plugin
     install -Dm444 ${./guest.py} $d/guest.py
     for helper in haproxy_peer haproxy_diagnostics haproxy_caladan; do
       install -Dm444 ${./.}/$helper.py $d/$helper.py
     done
+    install -Dm444 ${../h2o/h2o_documents.py} $d/h2o_documents.py
+    install -Dm444 ${upstream} $d/upstream.json
     python3 -I ${./haproxy_release.py} ${haproxy.source} ${haproxy.linux.version} $d/release.json
     install -Dm444 ${builds} $d/builds.json
     mkdir -p $out/bin
