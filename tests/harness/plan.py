@@ -10,6 +10,12 @@ tools if it records a flamegraph. The plan JSON depends only on
 the checkout and the arguments (no host facts, no clock). With --measure the
 serving cases the plugin measures (HostPlugin.measures) are marked, and the
 plan records the run's window and host CPU map.
+
+Every root comes from one build type's tree of the flake (buildTypes.<type>,
+deps/libs/build-type): the run's --build-type, relwithdebinfo when it records
+flamegraphs, else release. Each case records its variant's build record
+(passthru.stackbenchVariantBuild: the type it was built for and each layer's
+optimisation and debug info); cases of different build types are never compared.
 """
 from dataclasses import asdict, dataclass, replace
 
@@ -22,6 +28,10 @@ HOST_TOOLS = ("qemu", "squashfsTools", "utilLinux", "iproute2", "kmod")
 # The guest's flamegraph tools (tests.profileTools), a root of the cases that record one.
 PROFILE_TOOLS = "profileTools"
 GUEST_MEMORY_GIB = 32
+# The run's build types (the flake's buildTypes), the default first; profiling needs debug info.
+BUILD_TYPES = ("release", "relwithdebinfo")
+PROFILING_BUILD_TYPE = "relwithdebinfo"
+BUILD_LAYER_KEYS = {"build_type", "opt", "debug", "source", "checked"}
 
 # The framework's own seconds per case, beside the plugin's budget.
 LEASE_SECONDS = 90          # admission, VF creation and binding
@@ -46,6 +56,43 @@ def parse_workers(text):
     require(workers and len(set(workers)) == len(workers) and all(n in stacks.REQUESTABLE for n in workers),
             f"--workers {text!r}: owner counts from {', '.join(map(str, stacks.REQUESTABLE))}, without repeats")
     return workers
+
+
+def build_type(requested, flamegraphs=False):
+    """The run's build type: --build-type, else relwithdebinfo for flamegraphs, else release;
+    flamegraphs of a release build are refused."""
+    require(requested is None or requested in BUILD_TYPES,
+            f"--build-type {requested!r}: one of {', '.join(BUILD_TYPES)}")
+    if flamegraphs:
+        require(requested in (None, PROFILING_BUILD_TYPE),
+                f"--flamegraphs profiles {PROFILING_BUILD_TYPE} builds (debug info); "
+                f"--build-type {requested} has none")
+        return PROFILING_BUILD_TYPE
+    return requested or BUILD_TYPES[0]
+
+
+def check_build_record(name, build, requested):
+    """A variant's build record ({requested, layers: {layer: {build_type, opt, debug, source, checked}}}),
+    built for the run's type."""
+    require(isinstance(build, dict) and set(build) == {"requested", "layers"},
+            f"{name}: the variant has no build record (passthru.stackbenchVariantBuild)")
+    require(build["requested"] == requested,
+            f"{name}: the variant was built {build['requested']}, the run is {requested}")
+    layers = build["layers"]
+    require(isinstance(layers, dict) and "app" in layers, f"{name}: the build record has no app layer")
+    for layer, record in layers.items():
+        require(isinstance(record, dict) and set(record) == BUILD_LAYER_KEYS,
+                f"{name}: build record of layer {layer!r} is not {sorted(BUILD_LAYER_KEYS)}")
+    return build
+
+
+def one_build_type(builds, what="cases"):
+    """The one build type of `builds` (build records, as case.json's "build"); records of
+    different types, or none, are never compared."""
+    types = {None if not isinstance(b, dict) else b.get("requested") for b in builds}
+    require(types and None not in types, f"{what}: a case without a build record")
+    require(len(types) == 1, f"{what} of different build types ({', '.join(sorted(types))}) are not comparable")
+    return types.pop()
 
 
 def select(plugin, everything, backends):
@@ -170,6 +217,7 @@ def root_requests(plugin, cases, kernel):
 
 
 DESCRIBE = ("let d = v: { drv = v.drvPath; output = v.outputName; path = v.outPath; }; "
+            "b = v: v.stackbenchVariantBuild or null; "
             "p = s: builtins.mapAttrs (_: d) (builtins.listToAttrs (builtins.filter (e: e.value != null) "
             "(map (n: { name = n; value = s.${n}; }) (builtins.attrNames s)))); in x: { ")
 
@@ -179,25 +227,29 @@ def selector(path):
 
 
 def describe_expression(requests):
-    """--apply expression over one top-level flake attribute: {key: {drv, output, path, passthru}};
-    a passthru derivation the variant lacks (or that is null) is left out."""
+    """--apply expression over one top-level flake attribute: {key: {drv, output, path, passthru}},
+    variants with their build record as "build" (null without one); a passthru derivation the
+    variant lacks (or that is null) is left out."""
     items = []
     for key, (path, passthru) in sorted(requests.items()):
         value = "(x" + selector(path[1:]) + ")"
         entries = " ".join(f'"{attribute(name)}" = (x{selector(path[1:] + tuple(inner))} or null);'
                            for name, inner in passthru)
-        items.append(f'"{key}" = d {value} // {{ passthru = p {{ {entries} }}; }};')
+        build = f" build = b {value};" if key.startswith("variant.") else ""
+        items.append(f'"{key}" = d {value} // {{ passthru = p {{ {entries} }};{build} }};')
     return DESCRIBE + " ".join(items) + " }"
 
 
-def evaluate(nix, requests):
-    """Evaluate the requests, one evaluation per top-level flake attribute."""
+def evaluate(nix, requests, build_type):
+    """Evaluate the requests in the flake's tree of `build_type` (buildTypes.<type>), one
+    evaluation per top-level attribute of it."""
+    require(build_type in BUILD_TYPES, f"unknown build type {build_type!r}")
     groups = {}
     for key, (path, passthru) in requests.items():
         groups.setdefault(attribute(path[0]), {})[key] = (path, passthru)
     entries = {}
     for top, group in sorted(groups.items()):
-        entries.update(nix.eval(top, describe_expression(group)))
+        entries.update(nix.eval(f"buildTypes.{build_type}.{top}", describe_expression(group)))
     require(set(entries) == set(requests), "evaluation did not describe every root")
     return entries
 
@@ -220,16 +272,20 @@ def case_root_keys(entries, keys):
     return out
 
 
-def plan_json(plugin, kernel_version, workers, cases, entries, per_case, measure=None):
-    """The plan; `measure` (the run's measure.settings()) only in a run that measures."""
+def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_type, measure=None):
+    """The plan of the run's `build_type`; `measure` (the run's measure.settings()) only in a run
+    that measures. Each case carries its variant's build record."""
     flat = flat_entries(entries)
     host = sorted({flat[k]["drv"] for k in flat if k.startswith("host.")})
     listed = []
     for case in cases:
         roots = sorted({flat[k]["drv"] for k in case_root_keys(entries, per_case[case.name])})
-        listed.append(dict(name=case.name, variant=case.variant.name, owners=case.owners, kind=case.kind, roots=roots)
-                      | (dict(measure=True) if case.measure else {}))
-    plan = dict(benchmark=plugin.name, kernel=kernel_version, workers=list(workers), host_roots=host, cases=listed)
+        build = check_build_record(case.name, entries[f"variant.{case.variant.name}"].get("build"), build_type)
+        listed.append(dict(name=case.name, variant=case.variant.name, owners=case.owners, kind=case.kind, roots=roots,
+                           build=build) | (dict(measure=True) if case.measure else {}))
+    one_build_type([case["build"] for case in listed], f"{plugin.name}: the planned cases")
+    plan = dict(benchmark=plugin.name, kernel=kernel_version, workers=list(workers), build_type=build_type,
+                host_roots=host, cases=listed)
     if measure:
         plan["measure"] = dict(window=measure["window"], vcpus=list(measure["vcpus"]), emulator=measure["emulator"],
                                repeats=measure["repeats"], open_loop_rps=dict(measure["open_loop_rps"]))
@@ -241,7 +297,7 @@ def plan_json(plugin, kernel_version, workers, cases, entries, per_case, measure
 def time_plan(plan, all_timeouts, total, build_seconds, image_seconds, measure_seconds=None):
     """The plan as text; `measure_seconds` {case: seconds} of the measured cases in a run that measures."""
     lines = [f"plan: {plan['benchmark']} on guest kernel {plan['kernel']}, owners {','.join(map(str, plan['workers']))}, "
-             f"{len(plan['cases'])} cases"]
+             f"{len(plan['cases'])} cases, build type {plan['build_type']}"]
     width = max([len(c["name"]) for c in plan["cases"]] + [4])
     lines.append(f"  {'case':<{width}}  {'variant':<12} owners  kind    plugin s  case s  roots")
     for case, t in zip(plan["cases"], all_timeouts):
@@ -255,6 +311,15 @@ def time_plan(plan, all_timeouts, total, build_seconds, image_seconds, measure_s
     lines.append(f"privileged phase: at most {total} s ({MATRIX_SECONDS} s of it for the lock, admission and summary); "
                  f"before it each Nix evaluation or build at most {build_seconds} s, each store image {image_seconds} s")
     lines.append(f"host roots: {len(plan['host_roots'])}")
+    own = {}
+    for case in plan["cases"]:
+        for layer, record in case["build"]["layers"].items():
+            if record["build_type"] != plan["build_type"]:
+                own.setdefault((layer, record["build_type"], record["opt"], record["debug"], record["source"]),
+                               []).append(case["variant"])
+    for (layer, kind, opt, debug, source), variants in sorted(own.items(), key=lambda item: item[0][:2]):
+        lines.append(f"  build: {layer} of {','.join(dict.fromkeys(variants))} is {kind or 'its own'} "
+                     f"({opt}, debug info {'yes' if debug else 'no'}): {source}")
     if plan.get("measure"):
         measure = plan["measure"]
         lines.append(f"measure: window {measure['window']}; vCPUs 0-{len(measure['vcpus']) - 1} on host CPUs "

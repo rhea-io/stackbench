@@ -34,7 +34,7 @@ RESERVED_TOP = ("summary.json", "plan.json", "profile.json", "cases", "logs")
 RESERVED_CASE = ("case.json", "guest", "host", "vm")
 # Fields of cases/<name>/case.json that belong to the framework; a plugin adds
 # others with Context.case_fields().
-RESERVED_FIELDS = ("name", "benchmark", "variant", "owners", "kind", "passed", "run", "roots", "stack",
+RESERVED_FIELDS = ("name", "benchmark", "variant", "owners", "kind", "passed", "run", "roots", "build", "stack",
                    "native_owners", "guest", "server_vf", "client_vf", "server_kernel_inet_sockets", "timeouts",
                    "refused", "served", "exit_status", "diagnostic", "problems", "guest_error", "guest_cleanup",
                    "guest_passed", "cleanup", "error", "traceback", "fetch_error", "fields")

@@ -953,6 +953,7 @@ class MeasureTest(CaseTestBase):
     def measured(self, kind="serve", owners=1):
         spec = case_spec("linux", owners, kind=kind)
         spec["case"]["measure"] = True
+        spec["case"]["build"] = dict(requested="release", layers={})
         spec["budget"]["measure"] = 20
         return spec
 
@@ -965,6 +966,8 @@ class MeasureTest(CaseTestBase):
         self.assertEqual(list(record["steps"])[-4:], ["client", "measure", "stop", "verdict"])
         written = json.loads((self.out / "measure.json").read_text())
         self.assertEqual(written["results"], dict(p99_us=17, loads=[1, 2]))
+        # the measurement names the build it measured
+        self.assertEqual(written["build"], dict(requested="release", layers={}))
         (window,) = written["windows"]
         self.assertEqual((window["name"], window["clock"]), ("steady", "CLOCK_REALTIME"))
         self.assertLess(abs(window["start"] - time.time()), 60)

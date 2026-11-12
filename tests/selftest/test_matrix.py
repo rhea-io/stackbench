@@ -226,6 +226,16 @@ class FakeNix:
 
     def __init__(self):
         self.outputs = {}
+        self.evaluated = []
+        # The build record of each variant, by key: None for the run's type ({requested: type, layers})
+        self.builds = {}
+
+    def build_record(self, key, build_type):
+        build = self.builds.get(key)
+        if build is None:
+            build = dict(requested=build_type, layers=dict(app=dict(build_type=build_type, opt="-O3", debug=False,
+                                                                    source="fake", checked=True)))
+        return build
 
     def entry(self, key):
         entry = dict(drv=store(f"{key}.drv", "d"), output="out", path=store(key))
@@ -236,11 +246,16 @@ class FakeNix:
         attr = next(a for a in argv if "#" in a).split("#")[1]
         if attr in ("tests.kernels", "tests.defaultKernel"):
             return json.dumps(KERNELS if attr == "tests.kernels" else "6_12")
+        self.evaluated.append(attr)
+        build_type = attr.split(".")[1]
         expression = argv[argv.index("--apply") + 1]
         result = {}
-        for key, passthru in re.findall(r'"([^"]+)" = d \([^)]*\) // \{ passthru = p \{ (.*?)\}; \};', expression):
+        for key, passthru, build in re.findall(
+                r'"([^"]+)" = d \([^)]*\) // \{ passthru = p \{ (.*?)\};( build = b \([^)]*\);)? \};', expression):
             result[key] = dict(self.entry(key), passthru={
                 name: self.entry(f"{key}.{name}") for name in re.findall(r'"([^"]+)" = \(', passthru)})
+            if build:
+                result[key]["build"] = self.build_record(key, build_type)
         return json.dumps(result)
 
     def build(self, argv):
@@ -270,7 +285,8 @@ class MatrixTest(unittest.TestCase):
                                       "nix-closure": self.nix.closure, "store-image": image})
 
     def args(self, **changes):
-        values = dict(benchmark="fake", all=True, backend=None, workers="1,2", kernel=None, flamegraphs=False,
+        values = dict(benchmark="fake", all=True, backend=None, workers="1,2", kernel=None, build_type=None,
+                      flamegraphs=False,
                       measure=False, measure_window=None, measure_cpus=None, emulator_cpu=None, measure_repeats=None,
                       measure_open_loop_rps=None, measure_repeats_at=None, plan=False, json=False, pf="ens1f1", state=self.tmp / "state", out=self.tmp / "out",
                       timeout=None, boot_timeout=60, build_timeout=60, image_timeout=60, build_cores=4)
@@ -322,10 +338,18 @@ class MatrixTest(unittest.TestCase):
                           ("fstack-1", 1, "serve", True), ("fstack-2", 2, "refuse", True)])
         self.assertTrue(summary["cleanup"]["passed"])
         plan = self.out("plan.json")
-        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "host_roots", "cases"})
+        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "build_type", "host_roots", "cases"})
+        # One build type, release by default: every root from its tree, every case with its variant's record.
+        self.assertEqual((plan["build_type"], summary["build_type"]), ("release", "release"))
+        self.assertTrue(self.nix.evaluated and all(a.startswith("buildTypes.release.") for a in self.nix.evaluated))
+        self.assertEqual(self.manifests[0]["build_type"], "release")
         boots = set()
         for listed in plan["cases"]:
             record = self.out("cases", listed["name"], "case.json")
+            self.assertEqual(record["build"], listed["build"])
+            self.assertEqual(next(c for c in self.manifests[0]["cases"] if c["name"] == listed["name"])
+                             ["guest"]["case"]["build"], listed["build"])
+            self.assertEqual(record["build"]["requested"], "release")
             self.assertEqual(sorted(record["roots"]), sorted(listed["roots"]))
             self.assertIn(store(f"variant.{record['variant']}.drv", "d"), record["roots"])
             self.assertEqual((record["name"], record["benchmark"], record["kind"], record["passed"]),
@@ -368,6 +392,53 @@ class MatrixTest(unittest.TestCase):
         self.assertTrue(self.boundary.specs[0]["plugin"]["module"].endswith("/share/stackbench-plugin/guest.py"))
         self.assertEqual(self.boundary.specs[3]["paths"]["passthru"].keys(), {"backendLibs", "custom_dpdk"})
         self.assertIn("sudo-check", self.commands.names())
+
+    def test_the_build_type_switch(self):
+        self.assertEqual(planning.build_type(None), "release")
+        self.assertEqual(planning.build_type("relwithdebinfo"), "relwithdebinfo")
+        # flamegraphs profile a build with debug info; a release build cannot give them
+        self.assertEqual(planning.build_type(None, flamegraphs=True), "relwithdebinfo")
+        self.assertEqual(planning.build_type("relwithdebinfo", flamegraphs=True), "relwithdebinfo")
+        with self.assertRaisesRegex(Failure, "--flamegraphs profiles relwithdebinfo builds"):
+            planning.build_type("release", flamegraphs=True)
+        with self.assertRaisesRegex(Failure, "--build-type 'debug'"):
+            planning.build_type("debug")
+        with self.assertRaisesRegex(Failure, "plan error|--flamegraphs profiles"):
+            self.prepare(plan=True, build_type="release", flamegraphs=True)
+        self.assertEqual(self.prepare(plan=True, json=True, pf=None, out=None, flamegraphs=True), 0)
+        self.assertEqual(json.loads(self.stdout)["build_type"], "relwithdebinfo")
+        self.assertTrue(self.nix.evaluated and all(a.startswith("buildTypes.relwithdebinfo.") for a in self.nix.evaluated))
+        self.assertTrue(all(c["build"]["requested"] == "relwithdebinfo" for c in json.loads(self.stdout)["cases"]))
+
+    def test_a_variant_of_another_build_type_or_without_a_record_is_refused(self):
+        self.nix.builds["variant.linux"] = dict(requested="relwithdebinfo", layers=dict(
+            app=dict(build_type="relwithdebinfo", opt="-O2", debug=True, source="fake", checked=True)))
+        with self.assertRaisesRegex(Failure, "linux-1: the variant was built relwithdebinfo, the run is release"):
+            self.prepare(plan=True, pf=None, out=None)
+        self.nix.builds["variant.linux"] = None
+        self.nix.build_record = lambda key, build_type: None
+        with self.assertRaisesRegex(Failure, "the variant has no build record"):
+            self.prepare(plan=True, pf=None, out=None)
+
+    def test_cases_of_different_build_types_are_never_compared(self):
+        release = dict(requested="release", layers={})
+        debug_info = dict(requested="relwithdebinfo", layers={})
+        self.assertEqual(planning.one_build_type([release, release]), "release")
+        with self.assertRaisesRegex(Failure, r"of different build types \(release, relwithdebinfo\) are not comparable"):
+            planning.one_build_type([release, debug_info])
+        with self.assertRaisesRegex(Failure, "a case without a build record"):
+            planning.one_build_type([release, None])
+        # the privileged phase refuses such a manifest before it locks or runs anything
+        boundary = FakeBoundary(FakeGuestPlugin())
+        manifest = dict(build_type="release", out=str(self.tmp / "out"), run_dir=str(self.tmp / "run"),
+                        cases=[dict(name="a", build=release), dict(name="b", build=debug_info)])
+        with self.assertRaisesRegex(Failure, "not comparable"):
+            matrix.execute(manifest, os.getuid(), os.getgid(), boundary=boundary)
+        self.assertEqual(boundary.events, [])
+        self.assertFalse((self.tmp / "out").exists())
+        manifest["cases"] = [dict(name="a", build=debug_info)]
+        with self.assertRaisesRegex(Failure, "not of its build type release"):
+            matrix.execute(manifest, os.getuid(), os.getgid(), boundary=boundary)
 
     def test_plan_is_deterministic_and_needs_neither_root_nor_hardware(self):
         outputs = []
@@ -476,7 +547,7 @@ class MeasuringGuestPlugin(FakeGuestPlugin):
 
 DEFAULT_MEASURE = dict(window="W1", vcpus=list(range(2, 36, 2)), emulator=36, repeats=1, open_loop_rps={})
 BASE_SPEC = {"qemu", "kernel", "initrd", "cmdline", "store_image", "uuid", "nonce", "cpus", "memory_gib", "vfio"}
-BASE_GUEST_CASE = {"name", "variant", "stack", "owners", "native_owners", "kind", "flamegraphs"}
+BASE_GUEST_CASE = {"name", "variant", "stack", "owners", "native_owners", "kind", "flamegraphs", "build"}
 BASE_BUDGET = {"ready", "client", "stop", "refuse", "prepare", "verdict"}
 
 
@@ -512,8 +583,8 @@ class MeasureTest(MatrixTest):
         self.assertNotIn("fstack-1 measures", text)
         # Without --measure the plan is as before, even of a plugin that measures.
         plan = json.loads(self.plan(json=True))
-        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "host_roots", "cases"})
-        self.assertEqual({k for c in plan["cases"] for k in c}, {"name", "variant", "owners", "kind", "roots"})
+        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "build_type", "host_roots", "cases"})
+        self.assertEqual({k for c in plan["cases"] for k in c}, {"name", "variant", "owners", "kind", "roots", "build"})
         self.assertNotIn("measure", self.plan())
 
     def test_refusals(self):
@@ -1180,8 +1251,10 @@ class VariantRootsTest(unittest.TestCase):
         expression = planning.describe_expression({k: v for k, v in requests.items() if k.startswith("variant.")})
         self.assertIn('"variant.tas" = d (x."fake"."tas") // { passthru = p { '
                       '"backendLibs" = (x."fake"."tas"."ownerCore"."mux"."backendLibs" or null); '
-                      '"custom_dpdk" = (x."fake"."tas"."custom_dpdk" or null); }; };', expression)
-        self.assertIn('"variant.stock" = d (x."fake"."stock") // { passthru = p {  }; };', expression)
+                      '"custom_dpdk" = (x."fake"."tas"."custom_dpdk" or null); }; build = b (x."fake"."tas"); };',
+                      expression)
+        self.assertIn('"variant.stock" = d (x."fake"."stock") // { passthru = p {  }; build = b (x."fake"."stock"); };',
+                      expression)
         with self.assertRaisesRegex(Failure, "invalid attribute name"):
             planning.describe_expression({"variant.x": (("benchmarks", "x"), (("lib", ("a", 'b"; c')),))})
 

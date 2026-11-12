@@ -32,7 +32,8 @@ this phase. It
      hugepage files and mounts, kernel settings (sysctls of a flamegraph).
 Results: OUT/guest/case.json (this phase's record) and logs, OUT/case/ (the
 plugin's files for cases/<name>/), OUT/top/ (the plugin's files for --out),
-OUT/measure.json (a measured case's windows and the plugin's results).
+OUT/measure.json (a measured case's windows, the plugin's results and the variant's build
+record, the spec's case "build": measurements of different build types are never compared).
 """
 from contextlib import contextmanager
 import importlib.util
@@ -546,7 +547,8 @@ class CaseRunner:
             try:
                 problems += self.step("measure", self.plugin.measure, self.ctx) or []
             finally:
-                save(self.out / "measure.json", dict(windows=self.windows, results=self.results))
+                save(self.out / "measure.json", dict(build=self.case.get("build"), windows=self.windows,
+                                                     results=self.results))
         if self.ctx.native.get("status"):
             self.step("snapshot", self.counter_snapshot)
         problems += self.step("stop", self.plugin.stop, self.ctx) or []

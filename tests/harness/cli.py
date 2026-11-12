@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import sys
 
-from . import boot, matrix
+from . import boot, matrix, plan as planning
 from .privilege import invoking_user, load_manifest
 from .process import Cancelled, Failure, cancellation, require
 
@@ -30,7 +30,11 @@ def parser(root=ROOT):
     selection.add_argument("--backend", action="append", metavar="VARIANT", help="a variant (repeatable, or a,b)")
     group.add_argument("--workers", default="1,2", metavar="N,N", help="owner counts (default 1,2)")
     group.add_argument("--kernel", dest="matrix_kernel", metavar="K", help="entry of tests.kernels (default: tests.defaultKernel)")
-    group.add_argument("--flamegraphs", action="store_true", help="ask the plugin for flamegraphs")
+    group.add_argument("--build-type", choices=planning.BUILD_TYPES,
+                       help="the build type of every layer the run builds: release (-O3, no debug info) or "
+                            "relwithdebinfo (-O2 with debug info); default release, relwithdebinfo with --flamegraphs")
+    group.add_argument("--flamegraphs", action="store_true",
+                       help="ask the plugin for flamegraphs (of a relwithdebinfo build)")
     group.add_argument("--measure", action="store_true",
                        help="measure the cases the plugin measures, in guests pinned to host CPUs")
     group.add_argument("--measure-window", metavar="ID", help="with --measure (required): the lab's LAB BUSY window")
@@ -77,7 +81,8 @@ def parser(root=ROOT):
 def matrix_args(args):
     """The matrix's arguments under their own names (the boot subcommand shares some)."""
     return argparse.Namespace(benchmark=args.benchmark, all=args.all, backend=args.backend, workers=args.workers,
-                              kernel=args.matrix_kernel, flamegraphs=args.flamegraphs, measure=args.measure,
+                              kernel=args.matrix_kernel, build_type=args.build_type, flamegraphs=args.flamegraphs,
+                              measure=args.measure,
                               measure_window=args.measure_window, measure_cpus=args.measure_cpus,
                               emulator_cpu=args.emulator_cpu, measure_repeats=args.measure_repeats,
                               measure_open_loop_rps=args.measure_open_loop_rps,

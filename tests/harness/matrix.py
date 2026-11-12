@@ -8,6 +8,9 @@ two fresh VFs, a fresh VM with both, the guest's case phase, its results
 fetched into cases/<name>/, VM and lease cleanup, case.json. Ordinary failures
 do not stop the matrix; unconfirmed restoration or cancellation do, and the
 remaining cases are recorded as not run. summary.json comes last.
+Every case is of the run's one build type (plan.py build_type); a manifest whose
+cases name different types is refused before anything runs, and case.json
+("build": the variant's layers) and summary.json ("build_type") carry it.
 With --measure (harness/measure.py) the privileged phase first admits the run's
 host CPU map (host.measure_admission); a measured case's VM is pinned and
 verified (vm.Vm) and the host samples its intrusion during the guest phase.
@@ -75,14 +78,15 @@ def built_view(entries, paths, keys):
     return view
 
 
-def guest_spec(plugin, case, built, timeouts):
+def guest_spec(plugin, case, built, timeouts, build):
     budget = asdict(plugin.budget(case))
     if not case.measure:
         del budget["measure"]
     return dict(schema=CASE_SCHEMA, benchmark=plugin.name, out=GUEST_OUT,
                 network=dict(server=stacks.SERVER_ADDRESS, client=stacks.CLIENT_ADDRESS, prefix=stacks.PREFIX),
                 case=dict(name=case.name, variant=case.variant.name, stack=case.stack, owners=case.owners,
-                          native_owners=case.native_owners, kind=case.kind, flamegraphs=case.flamegraphs)
+                          native_owners=case.native_owners, kind=case.kind, flamegraphs=case.flamegraphs,
+                          build=build)
                 | (dict(measure=True) if case.measure else {}),
                 paths=dict(variant=built["variant"], roots=built["roots"], passthru=built["passthru"],
                            framework=built["framework"]),
@@ -97,6 +101,7 @@ def prepare(args, root):
     measure = measuring.settings(args.measure, args.measure_window, args.measure_cpus, args.emulator_cpu,
                                  stacks.GUEST_CPUS, args.measure_repeats, args.measure_open_loop_rps,
                                  args.measure_repeats_at)
+    build_type = planning.build_type(args.build_type, args.flamegraphs)
     plugin = plugins.load(args.benchmark)
     workers = planning.parse_workers(args.workers)
     variants = planning.select(plugin, args.all, args.backend)
@@ -121,8 +126,8 @@ def prepare(args, root):
         all_timeouts = [planning.timeouts(case, plugin.budget(case), args.boot_timeout) for case in cases]
         total = planning.matrix_seconds(all_timeouts, args.timeout)
         requests, per_case = planning.root_requests(plugin, cases, kernel)
-        entries = planning.evaluate(nix, requests)
-        plan = planning.plan_json(plugin, version, workers, cases, entries, per_case, measure)
+        entries = planning.evaluate(nix, requests, build_type)
+        plan = planning.plan_json(plugin, version, workers, cases, entries, per_case, build_type, measure)
         if args.plan:
             if args.json:
                 print(json.dumps(plan, indent=2))
@@ -168,14 +173,16 @@ def prepare(args, root):
                                     parameters=stacks.kernel_params(case.stack)
                                     + (f"stackbench.observer={stacks.OBSERVER}",),
                                     memory_gib=planning.GUEST_MEMORY_GIB, **pinning)
+            planned = next(c for c in plan["cases"] if c["name"] == case.name)
             manifest_cases.append(dict(
                 name=case.name, variant=case.variant.name, stack=case.stack, owners=case.owners,
                 native_owners=case.native_owners, kind=case.kind,
-                roots=next(c["roots"] for c in plan["cases"] if c["name"] == case.name), image=str(image),
-                agent=paths["guest.agent"], spec=spec.to_json(), guest=guest_spec(plugin, case, built[case.name], timeouts),
+                roots=planned["roots"], build=planned["build"], image=str(image),
+                agent=paths["guest.agent"], spec=spec.to_json(),
+                guest=guest_spec(plugin, case, built[case.name], timeouts, planned["build"]),
                 timeouts=timeouts.to_json()) | (dict(measure=True) if case.measure else {}))
         body = dict(out=str(out), benchmark=plugin.name, kernel=dict(name=kernel, version=version), profile=profile,
-                    plan=plan, cases=manifest_cases,
+                    build_type=build_type, plan=plan, cases=manifest_cases,
                     tools=dict(mount=tools["utilLinux"] + "/bin/mount", umount=tools["utilLinux"] + "/bin/umount",
                                ip=tools["iproute2"] + "/bin/ip", modprobe=tools["kmod"] + "/bin/modprobe",
                                rmmod=tools["kmod"] + "/bin/rmmod"))
@@ -292,7 +299,7 @@ def vf_record(host_vf, guest_vf):
 
 def new_record(manifest, case):
     return dict(name=case["name"], benchmark=manifest["benchmark"], variant=case["variant"], owners=case["owners"],
-                kind=case["kind"], passed=False, run=True, roots=case["roots"], stack=case["stack"],
+                kind=case["kind"], passed=False, run=True, roots=case["roots"], build=case["build"], stack=case["stack"],
                 native_owners=case["native_owners"], guest=dict(kernel=None, boot_id=None), server_vf=None,
                 client_vf=None, server_kernel_inet_sockets=None, timeouts=case["timeouts"]) \
         | (dict(measure=True, measurement_complete=False) if case.get("measure") else {})
@@ -461,13 +468,17 @@ def summarize(manifest, records, cleanup, stopped):
     passed = (len(records) == len(manifest["cases"]) and all(r["passed"] for r in records) and cleanup["passed"]
               and not stopped and len(kernels) == 1)
     return dict(benchmark=manifest["benchmark"], kernel=sorted(kernels)[0] if len(kernels) == 1 else
-                (sorted(kernels) or None), passed=passed, cases=cases, cleanup=cleanup, stopped=stopped,
+                (sorted(kernels) or None), build_type=manifest["build_type"], passed=passed, cases=cases,
+                cleanup=cleanup, stopped=stopped,
                 pf=manifest["profile"]["pf"]["bdf"]) | (dict(measure=manifest["measure"]) if manifest.get("measure") else {})
 
 
 def execute(manifest, uid, gid, boundary=None):
     """The privileged phase of a matrix manifest; returns the exit status."""
     boundary = boundary or Boundary()
+    # Cases of different build types are never measured side by side.
+    require(planning.one_build_type([case.get("build") for case in manifest["cases"]], "the manifest's cases")
+            == manifest["build_type"], f"the manifest's cases are not of its build type {manifest['build_type']}")
     out, run_dir = Path(manifest["out"]), Path(manifest["run_dir"])
     (out / "logs/host").mkdir(parents=True, exist_ok=True)
     commands = Commands(out / "logs/host", time.monotonic() + manifest["timeout"])
