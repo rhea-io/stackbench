@@ -59,6 +59,11 @@ MEASURE_GRPC_MIN_THREADS = max(GRPC_MIN_THREADS,
 STATS_REWRITES, STATS_WAIT_SECONDS = 2, 10
 TOLERANCE = 1e-4
 MIN_ACCEPTED = 18
+# Every owner must accept a connection: the client phase's ~18 leave one of 4 owners on hashed
+# flows without any about 2% of the time, so further connections, each one readiness Predict,
+# follow until the statistics show every owner having accepted one, at most SPREAD_CONNECTIONS
+# ((3/4)^32 ~ 1e-4 for an owner still missing).
+SPREAD_CONNECTIONS = 32
 MIN_BYTES = 440000
 MIN_SAMPLES = 2000
 MIN_MATCHES = 20
@@ -66,6 +71,7 @@ MIN_MATCHES = 20
 READY_SECONDS = 300          # the model's load and the stack's start
 ATTEMPT_SECONDS = 15         # one grpcurl readiness Predict
 REFUSAL_ATTEMPT_SECONDS = 6  # one while a refused server should exit
+SPREAD_SECONDS = 6           # one spread Predict on the warm server
 PREDICT_SECONDS = 60         # one validation Predict
 LOAD_SECONDS = 600           # one validation load
 REFUSAL_SECONDS = 120        # a refused server exits by itself
@@ -85,10 +91,13 @@ ADAPTER = {"linux": ("mux_epoll_wait",), "gvisor": ("gvisor_",), "ix": ("ix_",),
 
 
 def client_seconds(flamegraph):
-    """The client phase: both validation Predicts, both loads, the statistics and the
+    """The client phase: both validation Predicts, both loads, the spread connections
+    with a statistics reading before each and after the last, the statistics and the
     counters; with a flamegraph its load (until perf starts, then until it ends) and
     the profile."""
-    seconds = 2 * PREDICT_SECONDS + sum(LOAD_SECONDS for _ in LOADS) + STATS_WAIT_SECONDS + 2 * QUERY_SECONDS
+    spread = SPREAD_CONNECTIONS * (SPREAD_SECONDS + STATS_WAIT_SECONDS) + STATS_WAIT_SECONDS
+    seconds = 2 * PREDICT_SECONDS + sum(LOAD_SECONDS for _ in LOADS) + spread + STATS_WAIT_SECONDS + \
+        2 * QUERY_SECONDS
     if flamegraph:
         seconds += FLAME["delay"] + profile_seconds(FLAME["seconds"]) + FLAME["load_seconds"] + 120 + KILL_SECONDS
     return seconds
@@ -198,9 +207,9 @@ class TensorflowServingPlugin(HostPlugin):
                       flame=FLAME, grpc_min_threads=MEASURE_GRPC_MIN_THREADS if case.measure else GRPC_MIN_THREADS,
                       stats_rewrites=STATS_REWRITES,
                       tolerance=TOLERANCE, min_accepted=MIN_ACCEPTED, min_bytes=MIN_BYTES, min_samples=MIN_SAMPLES,
-                      min_matches=MIN_MATCHES,
+                      min_matches=MIN_MATCHES, spread_connections=SPREAD_CONNECTIONS,
                       seconds=dict(attempt=ATTEMPT_SECONDS, refusal_attempt=REFUSAL_ATTEMPT_SECONDS,
-                                   predict=PREDICT_SECONDS, load=LOAD_SECONDS, stats=STATS_WAIT_SECONDS,
+                                   predict=PREDICT_SECONDS, spread=SPREAD_SECONDS, load=LOAD_SECONDS, stats=STATS_WAIT_SECONDS,
                                    stop=STOP_SECONDS, kill=KILL_SECONDS),
                       build=self.identities.get(case.name))
         if case.measure:

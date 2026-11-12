@@ -71,6 +71,9 @@ class PlanTest(unittest.TestCase):
         cases = {c.name: c for c in planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2], flamegraphs=True)}
         flame, plain, refuse = (PLUGIN.budget(cases[n]) for n in ("linux-1", "linux-2", "fstack-2"))
         self.assertEqual(flame.ready, 300)
+        # Predicts, loads, 32 spread connections with a statistics reading each and one more, the
+        # statistics and the counters
+        self.assertEqual(plain.client, 2 * 60 + 2 * 600 + 32 * (6 + 10) + 10 + 10 + 2 * 15)
         self.assertEqual(flame.client - plain.client, 10 + 20 + 120 + 1200 + 600 + 45 + 120 + 10)
         self.assertEqual(refuse.seconds("refuse"), 10 + 120 + 60)
         for case in cases.values():
@@ -88,6 +91,7 @@ class PlanTest(unittest.TestCase):
                               load_seconds=45, connections=8, concurrency=32, candidates=1, seed=7))
         self.assertEqual((config["tolerance"], config["min_accepted"], config["min_bytes"], config["min_samples"],
                           config["min_matches"], config["grpc_min_threads"]), (1e-4, 18, 440000, 2000, 20, 64))
+        self.assertEqual((config["spread_connections"], config["seconds"]["spread"]), (32, 6))
         self.assertTrue(config["stock"])
         self.assertFalse(PLUGIN.guest_config(cases["linux-1"], {})["stock"])
         self.assertNotIn("measure", config)

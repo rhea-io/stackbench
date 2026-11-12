@@ -109,6 +109,43 @@ class VerdictTest(unittest.TestCase):
         self.assertTrue(verdicts.check_client_vf(dict(tx_bytes=439999, rx_bytes=500000), 440000))
         self.assertTrue(verdicts.check_client_vf(None, 440000))
 
+    def test_spread(self):
+        row = dict(accepted=5, connected=0, received_bytes=1, sent_bytes=1)
+
+        def run(accepted, limit=8, fail_at=None, owners=4):
+            """Owners whose accepted counts start at `accepted`, each connection accepted by the
+            owner its index picks (3, 1, 3, 2, ...)."""
+            accepted, opened = list(accepted), []
+
+            def read_stats():
+                return dict(backend="ntcp", owners=[dict(row, accepted=a) for a in accepted])
+
+            def connect():
+                opened.append(len(opened))
+                if len(opened) == fail_at:
+                    return ["refused"]
+                accepted[(3, 1, 3, 2, 3, 3, 3, 3)[len(opened) - 1]] += 1
+                return []
+
+            return verdicts.spread(read_stats, owners, connect, limit), opened, accepted
+
+        # every owner has accepted one already: no connection
+        self.assertEqual(run([4, 5, 6, 7])[:2], ((dict(connections=0, limit=8, idle=[]), []), []))
+        # owners 0 and 2 idle: connections until owner 2 (the 4th) and owner 0 (never) accept;
+        # 0 never does, so the limit stops it, and check_stats() fails it
+        (record, problems), opened, accepted = run([0, 3, 0, 1])
+        self.assertEqual((record, problems, len(opened)), (dict(connections=8, limit=8, idle=[0]), [], 8))
+        self.assertTrue(any("owners [0] accepted no" in p for p in verdicts.check_stats(
+            dict(backend="ntcp", owners=[dict(row, accepted=a) for a in accepted]), "ntcp", 4, None, 0, 0)))
+        # only owner 2 idle: the 4th connection reaches it
+        self.assertEqual(run([1, 3, 0, 1])[0], (dict(connections=4, limit=8, idle=[]), []))
+        # a failed connection stops the spread with its problems
+        self.assertEqual(run([1, 3, 0, 1], fail_at=2)[0], (dict(connections=2, limit=8, idle=[2]), ["refused"]))
+        # statistics of other owners or none: nothing to spread over (check_stats() names them)
+        self.assertEqual(run([0, 1, 1])[0], (dict(connections=0, limit=8, idle=None), []))
+        self.assertEqual(verdicts.spread(lambda: None, 4, lambda: self.fail("connected"), 8),
+                         (dict(connections=0, limit=8, idle=None), []))
+
     def test_client_window(self):
         before, loads, after = (dict(tx_bytes=t, rx_bytes=r) for t, r in ((10, 20), (110, 220), (1010, 2020)))
         window = verdicts.client_window(before, after, validation_loads=loads)
@@ -279,7 +316,13 @@ stats = env.get("TFS_ENGINE_STATS")
 while True:
     if stats:
         row = dict(accepted=20, connected=0, received_bytes=500000, sent_bytes=450000)
-        Path(stats + ".tmp").write_text(json.dumps(dict(backend={backend!r}, owners=[row] * owners)))
+        rows = [row] * owners
+        # the last owner accepts nothing until <idle_until> Predicts after the loads
+        calls = Path({calls!r})
+        seen = len(calls.read_text().splitlines()) if calls.exists() else 0
+        if {idle_until!r} is not None and seen < {idle_until!r}:
+            rows = rows[:-1] + [dict(row, accepted=0)]
+        Path(stats + ".tmp").write_text(json.dumps(dict(backend={backend!r}, owners=rows)))
         os.rename(stats + ".tmp", stats)
     time.sleep(0.05)
 """
@@ -292,6 +335,10 @@ if not Path({serving!r}).exists():
     print("Failed to dial target host: connection refused", file=sys.stderr)
     sys.exit(2)
 request = json.loads(args[args.index("-d") + 1])
+loads = Path({loads!r})
+if loads.exists() and len(loads.read_text().splitlines()) >= 2:
+    with open({calls!r}, "a") as calls:
+        calls.write(json.dumps(request) + "\\n")
 expected = [3.5] * len(request["inputs"]["user_id"]["string_val"])
 for item in json.loads(Path({validation!r}).read_text())["requests"]:
     if item["request"] == request:
@@ -353,8 +400,12 @@ class CaseTest(unittest.TestCase):
         (self.tmp / "client/share/tensorflow-serving").mkdir(parents=True)
         (guest / "bin").mkdir()
         self.serving = self.tmp / "serving"
+        # the Predicts after both loads (FAKE_GRPCURL); with idle_until set, the last owner accepts
+        # no connection until there were as many (FAKE_SERVER)
+        self.calls, self.idle_until = self.tmp / "calls.log", None
         self.write(guest / "bin/tfs-grpcurl", FAKE_GRPCURL, serving=str(self.serving),
-                   validation=str(self.validation), offset=0.0)
+                   validation=str(self.validation), offset=0.0, loads=str(self.tmp / "loads.log"),
+                   calls=str(self.calls))
         self.write(self.tmp / "client/bin/tfs-ranking-load", FAKE_LOAD, load_log=str(self.tmp / "loads.log"))
         (guest / "share/stackbench-plugin/predict").mkdir()
         for name in HOST.load_workloads:
@@ -372,7 +423,7 @@ class CaseTest(unittest.TestCase):
         variant = self.tmp / f"variant-{name}"
         self.write(variant / "bin/tensorflow_model_server", FAKE_SERVER, argv_log=str(self.tmp / f"{name}.argv"),
                    refuses=2 not in stacks.supported_owners(stack), backend=name, kernel=stack == "linux",
-                   serving=str(self.serving))
+                   serving=str(self.serving), calls=str(self.calls), idle_until=self.idle_until)
         return str(variant)
 
     def run_case(self, name, flamegraph=False, config=None, budget=None, measure=False):
@@ -427,6 +478,9 @@ class CaseTest(unittest.TestCase):
         tfs = json.loads((out / "case/tfs.json").read_text())
         self.assertEqual([p["max_difference"] for p in tfs["predict"]], [0.0, 0.0])
         self.assertEqual(tfs["stats_totals"]["accepted"], 40)
+        # every owner had accepted a connection: no spread Predict
+        self.assertEqual(tfs["spread"], dict(connections=0, limit=32, idle=[]))
+        self.assertFalse(self.calls.exists())
         self.assertGreater(tfs["client_vf"]["tx_bytes"], tfs["client_vf"]["windows"]["validation_loads"]["tx_bytes"])
         self.assertGreaterEqual(record["server_kernel_inet_sockets"], 1)
         self.assertFalse((out / "top/flamegraphs").exists())
@@ -465,9 +519,33 @@ class CaseTest(unittest.TestCase):
         self.assertEqual([p["traffic_groups"][0]["max_pending_per_connection"] for p in profiles[:10:2]],
                          [1, 4, 4, 4, 4])
 
+    def test_an_idle_owner_gets_further_connections(self):
+        self.idle_until = 3
+        record, out = self.run_case("linux-2")
+        self.assertTrue(record["passed"], json.dumps(record, indent=2)[-3000:])
+        tfs = json.loads((out / "case/tfs.json").read_text())
+        # owner 1 idle before each of 3 readiness Predicts, then every owner had accepted one
+        self.assertEqual(tfs["spread"], dict(connections=3, limit=32, idle=[]))
+        readiness = type(self.guest_plugin).server.__globals__["readiness_request"]("ranking")
+        self.assertEqual([json.loads(line) for line in self.calls.read_text().splitlines()], [readiness] * 3)
+        self.assertEqual([o["accepted"] for o in json.loads((out / "case/stats.json").read_text())["owners"]],
+                         [20, 20])
+        # only the validation exchanges are kept
+        self.assertEqual(len(list((out / "case/predict").iterdir())), 4)
+
+    def test_an_owner_idle_after_every_further_connection_fails(self):
+        self.idle_until = 10 ** 6
+        record, out = self.run_case("linux-2", config=dict(spread_connections=4))
+        self.assertFalse(record["passed"])
+        self.assertIn("owners [1] accepted no connection", record["problems"])
+        self.assertEqual(json.loads((out / "case/tfs.json").read_text())["spread"],
+                         dict(connections=4, limit=4, idle=[1]))
+        self.assertEqual(len(self.calls.read_text().splitlines()), 4)
+
     def test_stock_has_no_engine(self):
         record, out = self.run_case("stock")
         self.assertTrue(record["passed"], json.dumps(record, indent=2)[-3000:])
+        self.assertNotIn("spread", json.loads((out / "case/tfs.json").read_text()))
         self.assertEqual(self.argv["env"], {})
         self.assertIn("--tensorflow_intra_op_parallelism=9", self.argv["argv"])
         self.assertFalse((out / "case/stats.json").exists())
@@ -482,7 +560,8 @@ class CaseTest(unittest.TestCase):
 
     def test_wrong_ratings_fail(self):
         self.write(Path(self.roots["guest"]) / "bin/tfs-grpcurl", FAKE_GRPCURL, serving=str(self.serving),
-                   validation=str(self.validation), offset=0.01)
+                   validation=str(self.validation), offset=0.01, loads=str(self.tmp / "loads.log"),
+                   calls=str(self.calls))
         record, _ = self.run_case("linux-1")
         self.assertFalse(record["passed"])
         self.assertTrue(any("differ from the SavedModel's" in p for p in record["problems"]), record["problems"])

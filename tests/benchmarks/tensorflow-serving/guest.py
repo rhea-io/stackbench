@@ -4,7 +4,9 @@ tfs-ranking-load in the client namespace, perf through the framework's profile()
 Moved from benchmarks/tensorflow-serving/tests/runtime_guest.py (TfsGuest) at
 fd8ed93c: the same server command and thread counts (on the stack's `server` CPU
 role), readiness Predict, validation Predicts, loads, engine statistics, client
-VF window, flamegraph load and refusal record. Measure mode then sweeps the same
+VF window, flamegraph load and refusal record; before the engine statistics are
+judged, readiness Predicts on further connections until every owner has accepted
+one (spread()). Measure mode then sweeps the same
 two loads as Xylem gRPC workloads through the harness's load layer (load.py):
 each load's pool of PredictRequests (the guest root's predict/<load>.bin, those
 tfs-ranking-load gives ghz) in turn, measure_pending calls in flight per
@@ -205,6 +207,8 @@ class TensorflowServing(GuestPlugin):
             return dict(problems=problems)
         if ctx.case["flamegraphs"]:
             problems += [f"flamegraph: {p}" for p in self.flamegraph(ctx)]
+        if not config["stock"]:
+            problems += self.spread(ctx)
         # The last client request has ended. The engine's statistics are taken once it
         # has rewritten them since, then the client VF's counters, which only grow:
         # both cover every client request, and the counters at least the statistics.
@@ -230,6 +234,28 @@ class TensorflowServing(GuestPlugin):
         if ctx.server.proc.poll() is not None:
             problems.append(f"the server exited with status {ctx.server.proc.returncode}")
         return dict(problems=problems)
+
+    def spread(self, ctx):
+        """Readiness Predicts, each on a connection of its own, until every owner has accepted a
+        connection (tfs_verdicts.spread()), at most spread_connections; ctx.tfs["spread"]."""
+        config = ctx.config
+
+        def read_stats():
+            verdicts.await_rewrites(lambda: verdicts.file_identity(self.stats_file(ctx)), config["stats_rewrites"],
+                                    config["seconds"]["stats"])
+            return verdicts.read_json(self.stats_file(ctx))
+
+        def connect():
+            served, code, response, errors = self.predict(ctx, "spread", readiness_request(config["model_name"]),
+                                                          config["seconds"]["spread"], keep=False)
+            return [] if served else [f"spread: Predict failed with status {code}: {(response or errors)[-500:]}"]
+
+        try:
+            ctx.tfs["spread"], problems = verdicts.spread(read_stats, ctx.case["owners"], connect,
+                                                          config["spread_connections"])
+        except verdicts.StatsTimeout as error:
+            return [f"spread: {error}"]
+        return problems
 
     def flamegraph(self, ctx):
         """perf over the server (and the stack's daemon) during a closed-loop

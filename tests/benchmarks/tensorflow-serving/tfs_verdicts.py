@@ -93,7 +93,7 @@ def check_stats(stats, backend, owners, client_vf, min_accepted, min_bytes):
     listed = stats.get("owners")
     if not isinstance(listed, list) or len(listed) != owners:
         return problems + [f"statistics list {len(listed) if isinstance(listed, list) else None} owners, not {owners}"]
-    idle = [i for i, o in enumerate(listed) if int(o.get("accepted", 0)) < 1]
+    idle = idle_owners(listed)
     if idle:
         problems.append(f"owners {idle} accepted no connection")
     total = stats_totals(stats)
@@ -112,6 +112,33 @@ def check_stats(stats, backend, owners, client_vf, min_accepted, min_bytes):
             problems.append(f"client VF received {client_vf['rx_bytes']} bytes, fewer than the owners sent "
                             f"({total['sent_bytes']})")
     return problems
+
+
+def idle_owners(listed):
+    """The indices of the statistics' owners that accepted no connection."""
+    return [i for i, o in enumerate(listed) if int(o.get("accepted", 0)) < 1]
+
+
+def spread(read_stats, owners, connect, limit):
+    """Connections beyond the client phase's, at most `limit`, until the engine statistics show
+    every one of the case's owners having accepted one: the owners divide the flows by hash, so
+    the client phase's few connections leave one of 4 owners without any now and then.
+    read_stats() returns the statistics once rewritten since the last connection ended (None when
+    unreadable), connect() opens one more connection, completes a request on it and returns its
+    problems. Returns (the record: the connections opened, the owners idle at the last reading,
+    None where the statistics are unreadable or list other owners; problems: a failed
+    connection's). Owners still idle are check_stats()'s problem."""
+    opened = 0
+    while True:
+        stats = read_stats()
+        listed = stats.get("owners") if isinstance(stats, dict) else None
+        idle = idle_owners(listed) if isinstance(listed, list) and len(listed) == owners else None
+        if not idle or opened == limit:
+            return dict(connections=opened, limit=limit, idle=idle), []
+        opened += 1
+        problems = connect()
+        if problems:
+            return dict(connections=opened, limit=limit, idle=idle), problems
 
 
 def check_client_vf(client_vf, min_bytes):
@@ -235,4 +262,3 @@ def read_json(path):
         return json.loads(Path(path).read_text())
     except (OSError, ValueError):
         return None
-
