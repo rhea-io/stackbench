@@ -1,11 +1,14 @@
-{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null, gvisor ? null, ntcp ? null }:
+# build_type: the type of every build of this set without one of its own (libs.buildType).
+{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null, gvisor ? null, ntcp ? null, build_type ? "Release" }:
 
 let
+  defaultBuildType = build_type;
+
   makeSocketMuxLib =
     { profiling ? false
     , tracepoint ? false
     , sanitizer ? ""
-    , build_type ? "RelWithDebInfo"
+    , build_type ? defaultBuildType
     , backend ? "linux"
     , compiler ? "gcc"
     , local_dev ? false
@@ -66,6 +69,18 @@ let
             tas.makeTAS { inherit profiling tracepoint sanitizer build_type compiler; }
           else
             "";
+
+        record = libs.buildType.follows {
+          checked = !profiling;
+          inherit build_type profiling;
+          source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (frameworks/socket-mux)";
+        };
+        # The stack layers the package links: ntcp's shim, or the stack's own library.
+        stackLayers = {
+          stack_executor = libs.buildType.recordOf executor;
+          shim = if backend == "ntcp" then libs.buildType.recordOf backendLibs else null;
+          stack = if backendLibs == "" || backend == "ntcp" then null else libs.buildType.recordOf backendLibs;
+        };
       in
       selectedStdenv.mkDerivation rec {
         pname = "socket-mux-${backend}";
@@ -73,7 +88,7 @@ let
 
         src = pkgs.lib.cleanSource ./.;
 
-        dontStrip = if backend == "ix" || pkgs.lib.strings.toLower build_type == "debug" then true else false;
+        dontStrip = backend == "ix" || record.debug;
         # Keep DWARF in the static archive; the binaries that link it split it into their own debug output.
         stripDebugList = [ "bin" ];
 
@@ -82,7 +97,11 @@ let
         inherit backendLibs;
 
         stackbench_backend = backend;
-        passthru.requiresWorkerExecution = executor.requiresWorkerExecution;
+        passthru = {
+          inherit (executor) requiresWorkerExecution;
+          stackbenchBuild = record;
+          stackbenchLayers = stackLayers // { socket_mux = record; };
+        };
 
         buildInputs = [
           backendLibs
@@ -113,6 +132,8 @@ let
 
         buildPhase = ''
           cmake --build build -j$NIX_BUILD_CORES
+        '' + pkgs.lib.optionalString (!profiling) ''
+          ${libs.buildType.check { inherit record; files = [ "build/compile_commands.json" ]; }}
         '';
 
         postInstall = pkgs.lib.optionalString seastarPrivateAllocator ''
@@ -137,7 +158,7 @@ let
     { profiling ? false
     , tracepoint ? false
     , sanitizer ? ""
-    , build_type ? "RelWithDebInfo"
+    , build_type ? defaultBuildType
     , backend ? "linux"
     , compiler ? "gcc"
     , local_dev ? false
@@ -156,7 +177,9 @@ let
           socketMuxLib.backendLibs
         ];
         inherit (socketMuxLib) backendLibs custom_dpdk requiresWorkerExecution;
-        passthru = pkgs.lib.optionalAttrs (backend == "ntcp") {
+        passthru = {
+          inherit (socketMuxLib) stackbenchBuild stackbenchLayers;
+        } // pkgs.lib.optionalAttrs (backend == "ntcp") {
           # nix build .#frameworks.socket-mux.ntcp.tests.loopback
           tests.loopback = ntcpLoopback {
             mux = joined;

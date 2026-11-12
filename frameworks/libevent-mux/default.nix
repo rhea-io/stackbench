@@ -1,10 +1,13 @@
-{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null, gvisor ? null, ntcp ? null }:
+# build_type: the type of every build of this set without one of its own (libs.buildType).
+{ pkgs, libs, ix, mtcp, tas, caladan, seastar, stack-executor, vpp ? null, iip ? null, fstack ? null, demikernel ? null, gvisor ? null, ntcp ? null, build_type ? "Release" }:
 
 let
+  defaultBuildType = build_type;
+
   makeLibeventMux =
     { backend ? "linux"
     , profiling ? false
-    , build_type ? "RelWithDebInfo"
+    , build_type ? defaultBuildType
     , local_dev ? false
     , sanitizer ? ""
     , compiler ? "gcc"
@@ -42,6 +45,11 @@ let
       stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
       deps = [ executor ] ++ pkgs.lib.optional (raw != null) raw
         ++ pkgs.lib.optional (backend == "iip") pkgs.numactl;
+      record = libs.buildType.follows {
+        checked = !profiling;
+        inherit build_type profiling;
+        source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (nixpkgs libevent with frameworks/libevent-mux)";
+      };
     in
     (pkgs.libevent.override { inherit stdenv; sslSupport = false; static = true; }).overrideAttrs (finalAttrs: old: {
       pname = "libevent-mux-${backend}";
@@ -65,9 +73,10 @@ let
           --replace-fail "\''${_IMPORT_PREFIX}/include" "$dev/include"
       '';
       NIX_ENFORCE_NO_NATIVE = 0;
-      dontStrip = backend == "ix" || pkgs.lib.toLower build_type == "debug";
+      dontStrip = backend == "ix" || record.debug;
       cmakeBuildType = build_type;
       cmakeFlags = [
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
         "-DEVENT__LIBRARY_TYPE=STATIC"
         "-DEVENT__DISABLE_OPENSSL=ON"
         "-DEVENT__DISABLE_TESTS=ON"
@@ -76,7 +85,21 @@ let
         "-DLIBEVENT_MUX_BACKEND=${backend}"
         "-DLIBEVENT_MUX_EXECUTOR_PREFIX=${executor}"
       ];
-      passthru = (old.passthru or { }) // { inherit executor; backendLibs = raw; }
+      postBuild = (old.postBuild or "") + pkgs.lib.optionalString (!profiling) ''
+        ${libs.buildType.check { inherit record; }}
+      '';
+      passthru = (old.passthru or { }) // {
+        inherit executor;
+        backendLibs = raw;
+        stackbenchBuild = record;
+        # The layers it links: the executor, and ntcp's shim or the stack's own library.
+        stackbenchLayers = {
+          libevent_mux = record;
+          stack_executor = libs.buildType.recordOf executor;
+          shim = if backend == "ntcp" then libs.buildType.recordOf raw else null;
+          stack = if raw == null || backend == "ntcp" then null else libs.buildType.recordOf raw;
+        };
+      }
         // pkgs.lib.optionalAttrs (backend == "ntcp") {
         # nix build .#frameworks.libevent-mux.ntcp.tests.loopback
         tests.loopback = ntcpLoopback { mux = finalAttrs.finalPackage; inherit stdenv build_type; };

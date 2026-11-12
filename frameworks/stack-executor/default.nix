@@ -1,5 +1,7 @@
-{ pkgs, libs, caladan, seastar, fstack ? null, demikernel ? null }:
+# build_type: the type of every build of this set without one of its own (libs.buildType).
+{ pkgs, libs, caladan, seastar, fstack ? null, demikernel ? null, build_type ? "Release" }:
 let
+  defaultBuildType = build_type;
   # The Caladan worker-TLS checks link the executor under socket-mux, the
   # provider HAProxy runs on; only those checks evaluate this.
   socket-mux = import ../socket-mux {
@@ -8,11 +10,12 @@ let
     mtcp = null;
     tas = null;
     stack-executor = { inherit makeStackExecutor; };
+    build_type = defaultBuildType;
   };
   makeStackExecutor =
     { backend ? "linux"
     , profiling ? false
-    , build_type ? "RelWithDebInfo"
+    , build_type ? defaultBuildType
     , local_dev ? false
     , sanitizer ? ""
     , compiler ? "gcc"
@@ -27,17 +30,22 @@ let
           privateAllocator = seastarPrivateAllocator;
         };
         stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
+        record = libs.buildType.follows {
+          checked = !profiling;
+          inherit build_type profiling;
+          source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (frameworks/stack-executor)";
+        };
         caladanLib = caladan.makeCaladan { inherit profiling sanitizer build_type compiler; };
         backendLibs = pkgs.lib.optional (backend == "caladan") caladanLib
-        ++ pkgs.lib.optional (backend == "seastar") seastarLib
-        ++ pkgs.lib.optional (backend == "iip")
+          ++ pkgs.lib.optional (backend == "seastar") seastarLib
+          ++ pkgs.lib.optional (backend == "iip")
           (libs.makeDPDK { inherit profiling sanitizer build_type compiler; })
-        ++ pkgs.lib.optional (backend == "fstack")
+          ++ pkgs.lib.optional (backend == "fstack")
           (
             assert fstack != null;
             (fstack.makeFStack { inherit profiling sanitizer build_type compiler; }).dpdk
           )
-        ++ pkgs.lib.optional (backend == "demikernel")
+          ++ pkgs.lib.optional (backend == "demikernel")
           (
             assert demikernel != null;
             (demikernel.makeDemikernel { inherit profiling sanitizer build_type compiler; }).dpdk
@@ -121,7 +129,7 @@ let
             version = "0.0.1";
             src = pkgs.lib.cleanSource ./.;
             nativeBuildInputs = [ pkgs.cmake pkgs.ninja pkgs.pkg-config ]
-            ++ pkgs.lib.optional (!sandboxed) pkgs.python3;
+              ++ pkgs.lib.optional (!sandboxed) pkgs.python3;
             buildInputs = [ executor ];
             NIX_ENFORCE_NO_NATIVE = 0;
             cmakeDir = "../tests";
@@ -153,6 +161,7 @@ let
         stackbench_backend = backend;
         passthru = {
           requiresWorkerExecution = builtins.elem backend [ "caladan" "seastar" "iip" "fstack" "demikernel" "gvisor" ];
+          stackbenchBuild = record;
         } // pkgs.lib.optionalAttrs (backend == "caladan") {
           # Kept out of doCheck: nix build .#frameworks.stack-executor.caladan.tests.worker-tls
           tests.worker-tls = workerTlsTests finalAttrs.finalPackage;
@@ -161,13 +170,17 @@ let
           tests.lifecycle = lifecycleTests finalAttrs.finalPackage;
         };
         NIX_ENFORCE_NO_NATIVE = 0;
-        dontStrip = backend == "ix" || pkgs.lib.toLower build_type == "debug";
+        dontStrip = backend == "ix" || record.debug;
         cmakeBuildType = build_type;
         cmakeFlags = [
+          "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
           "-DBACKEND=${backend}"
           "-DPROFILING=${if profiling then "ON" else "OFF"}"
           "-DSANITIZER=${sanitizer}"
         ];
+        postBuild = pkgs.lib.optionalString (!profiling) ''
+          ${libs.buildType.check { inherit record; }}
+        '';
         postInstall = pkgs.lib.optionalString seastarPrivateAllocator ''
           for archive in "$out"/lib*/libstack_executor.a; do
             test -f "$archive" || continue
