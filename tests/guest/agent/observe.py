@@ -28,9 +28,11 @@ ntcp's connections as a cross-check (placed()).
 NtcpCounters (ntcp; the point record's "stack"): an owner counter snapshot at both
 boundaries (stacks.native.snapshot), the per-owner deltas of every counter and refusal, and
 the begin and end values of the GAUGES, which are levels, not counts; a dropped handoff, a
-SYN dropped for room or beyond its share's redirected flows, or a refusal in the window, a
-count that went back, or a snapshot not answered, is a problem of the point. The loss and
-retransmission counters (stacks.native.LOSS_COUNTERS) only grow and are only recorded.
+SYN dropped beyond its share's redirected flows, a listen drop (a SYN or a handshake's last
+ACK a listener dropped for room), or a refusal in the window, a count that went back, or a
+snapshot not answered, is a problem of the point. listen_overflows (each also a listen drop)
+and the loss and retransmission counters (stacks.native.LOSS_COUNTERS) only grow and are
+only recorded.
 Beside it, per owner, its connections as computed and its own-flow frames (received -
 handed_off + handoffs_received): an owner with connections but no frames of its own, or
 none but more than ARP_ALLOWANCE frames, is flagged.

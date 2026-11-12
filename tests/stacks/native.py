@@ -11,7 +11,8 @@ stacks/ntcp/src/status.rs) tells through it whether every owner serves the
 plugin's ports (unserved(), part of the server's readiness), what each owner
 counted while all of them ran (a snapshot asked for before the server is
 stopped, or at a measured window's boundaries: request_snapshot(),
-unanswered(), snapshot()), judged once it stopped: problems
+unanswered(), snapshot()) and each listener's backlog as ntcp took it
+(backlogs()), judged once it stopped: problems
 (status_problems()) and deviations (status_deviations()), whether its
 backend segmented TCP (tso()) and which owner a TCP flow belongs to
 (flow_owner(), toeplitz()).
@@ -313,6 +314,26 @@ def unserved(status, ports):
     return reasons
 
 
+def backlogs(status):
+    """The listen backlog of each port of each owner of <status> as ntcp took it ("backlogs" of a
+    shim at ntcp 2ec7b62: listen()'s, compared as unsigned against somaxconn 4096 as Linux's
+    __sys_listen does, then clamped to max_connections; its listener holds backlog + 1 half-open and
+    backlog + 1 unaccepted connections): {owner: {port: backlog}}. Read while the owners run: an owner
+    that has not listened or has finished names none. Raises StackError for an owner without them, as
+    of a shim before 2ec7b62, or whose ports are not those it lists as listening."""
+    found = {}
+    for member in owners_of(status):
+        owner = f"ntcp owner {member['owner']}"
+        require("backlogs" in member, f"{owner}: the status names no listen backlogs (a shim before ntcp 2ec7b62)")
+        taken = member["backlogs"]
+        require(isinstance(taken, dict) and set(taken) == {str(port) for port in member["listening"]},
+                f"{owner}: backlogs {taken!r} are not of its listening ports {member['listening']}")
+        require(all(isinstance(b, int) and not isinstance(b, bool) and b >= 0 for b in taken.values()),
+                f"{owner}: backlogs {taken!r} are not all non-negative integers")
+        found[str(member["owner"])] = dict(taken)
+    return found
+
+
 def request_snapshot(native, token):
     """Ask every owner of the server of <native> (Native.to_json()) for a snapshot
     of its counters, answered with <token> in its status member: the token is
@@ -426,9 +447,13 @@ def status_problems(status, token):
     counter snapshot with <token> (None: never asked) before it was stopped: an
     owner that did not finish, or did not answer, and, in its snapshot, handoffs
     dropped, SYNs dropped beyond the share's redirected flows (redirects_dropped),
-    SYNs a listener dropped for lack of room (listen_drops, which include
-    listen_overflows) and calls the shim refused for room (EMFILE, ENOMEM): any
-    of them invalidates the case. The retransmission counters
+    what a listener dropped for lack of room (listen_drops: SYNs its full SYN
+    queue, a connection slot or the buffer budget refused, and listen_overflows)
+    and calls the shim refused for room (EMFILE, ENOMEM): any of them
+    invalidates the case. listen_overflows alone, the SYNs and handshakes' last
+    ACKs a full accept queue dropped (ntcp e5f309e: the child stays half-open and
+    completes on the peer's next ACK), is only recorded; each is also in
+    listen_drops. The retransmission counters
     (LOSS_COUNTERS) are only recorded. The snapshot is taken while
     every owner runs: the counters at stop (status["members"][i]["counters"])
     also count the server's shutdown, when an owner may drop or never take in
@@ -457,8 +482,9 @@ def status_problems(status, token):
 
 # ntcp counters that, above zero, invalidate the case (or, grown in a measured
 # window, its point): handoffs dropped, SYNs of an owner's share dropped because
-# redirected_flows of them were held by other owners (ntcp 46ce18d), and SYNs a
-# listener dropped for room.
+# redirected_flows of them were held by other owners (ntcp 46ce18d), and what a
+# listener dropped for room (listen_drops, listen_overflows included; that one
+# alone is only recorded).
 LIMITED_COUNTERS = ("handoffs_dropped", "redirects_dropped", "listen_drops")
 # ntcp's loss and retransmission counters (ntcp 374013c, after Linux's MIB),
 # cumulative per owner: only recorded.

@@ -248,7 +248,7 @@ def ntcp_status(*members, address="198.18.0.1"):
     return {"schema": native.NTCP_STATUS_SCHEMA, "address": address, "owners": len(members),
             "threads": len(members), "steering": {"mode": "rss"}, "tso": {"requested": True, "active": False},
             "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=1 << 20,
-                                  tcp_segmentation=None, listening=[], counters=None, refusals=None,
+                                  tcp_segmentation=None, listening=[], backlogs={}, counters=None, refusals=None,
                                   shim=None, snapshot=None), **m)
                         for i, m in enumerate(members)]}
 
@@ -369,10 +369,26 @@ class StatusFileTest(unittest.TestCase):
         peer["members"][1]["address"] = "198.18.0.2"
         self.assertEqual(native.unserved(peer, [80]), [])
 
+    def test_backlogs_of_each_owner_as_ntcp_took_them(self):
+        status = ntcp_status(dict(listening=[9306, 9308], backlogs={"9306": 0, "9308": 4096}),
+                             dict(state="waiting"))
+        self.assertEqual(native.backlogs(status), {"0": {"9306": 0, "9308": 4096}, "1": {}})
+        # loopback-pair's peer, on another address, is no owner of the server's
+        status["members"][1]["address"] = "198.18.0.2"
+        self.assertEqual(native.backlogs(status), {"0": {"9306": 0, "9308": 4096}})
+        old = ntcp_status(dict(listening=[80]))
+        del old["members"][0]["backlogs"]
+        with self.assertRaisesRegex(stacks.StackError, "ntcp owner 0: the status names no listen backlogs"):
+            native.backlogs(old)
+        for backlogs in ({"80": 4}, {"80": 4, "81": 4, "82": 1}, {"80": -1, "81": 2}, {"80": True, "81": 2}):
+            with self.subTest(backlogs=backlogs), self.assertRaisesRegex(stacks.StackError, "ntcp owner 0: backlogs"):
+                native.backlogs(ntcp_status(dict(listening=[80, 81], backlogs=backlogs)))
+
     def test_counters_that_invalidate_a_case(self):
         self.assertEqual(native.status_problems(ntcp_status(finished(), finished()), TOKEN), [])
-        # time_wait_connections and the other counters are only recorded
-        quiet = ntcp_status(finished(time_wait_connections=900, discarded=50))
+        # time_wait_connections and the other counters are only recorded, listen_overflows too (alone: ntcp counts
+        # each in listen_drops as well)
+        quiet = ntcp_status(finished(time_wait_connections=900, discarded=50, listen_overflows=3))
         self.assertEqual(native.status_problems(quiet, TOKEN), [])
         bad = ntcp_status(finished(handoffs_dropped=2), finished(listen_drops=5, listen_overflows=5),
                           finished(refusals=dict(emfile=1, enomem=3)), dict(state="running"),

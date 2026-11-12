@@ -503,16 +503,18 @@ class CaseRunner:
         """Before the server of a stack that keeps a status file is stopped, while
         all its owners run: ask them for a snapshot of their counters, which the
         case is judged on (server_status()), and wait until every owner answered
-        or NTCP_SNAPSHOT_SECONDS passed."""
+        or NTCP_SNAPSHOT_SECONDS passed. Records each owner's listen backlogs as ntcp
+        took them (stacks.native.backlogs), which the owners name only while they run."""
         status = stack_native.server_status(self.ctx.native)
         if status is None:
             # A server without the stack's library writes no status (ntcp-lab's dpdk_echo).
-            self.record["counter_snapshot"] = None
+            self.record["counter_snapshot"] = self.record["listen_backlogs"] = None
             return
         token = f"{self.case['name']}-before-stop"
         self.snapshot_token = token
-        _, waiting, seconds = stack_native.snapshot(self.ctx.native, token, self.sleep, SNAPSHOT_POLL)
+        status, waiting, seconds = stack_native.snapshot(self.ctx.native, token, self.sleep, SNAPSHOT_POLL)
         self.record["counter_snapshot"] = dict(token=token, unanswered=waiting, seconds=seconds)
+        self.record["listen_backlogs"] = stack_native.backlogs(status)
 
     def serve(self):
         proc = self.start_server()

@@ -555,8 +555,9 @@ class HooksTest(unittest.TestCase):
         _, (_, problems) = self.window(self.hooks(owners), "w2")
         self.assertEqual(problems, ["ntcp owner 0: counter received went back by 5"])
 
-    def test_redirects_and_retransmissions_in_a_window_are_only_recorded(self):
-        growth = dict(redirected=3, **{name: 2 for name in native.LOSS_COUNTERS})
+    def test_redirects_overflows_and_retransmissions_in_a_window_are_only_recorded(self):
+        # listen_overflows alone: ntcp counts each in listen_drops too, which is the window's problem
+        growth = dict(redirected=3, listen_overflows=4, **{name: 2 for name in native.LOSS_COUNTERS})
         owners = Owners(self.status, growth={0: growth})
         _, (fields, problems) = self.window(self.hooks(owners))
         self.assertEqual(problems, [])

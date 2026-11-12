@@ -164,7 +164,7 @@ class ServeTest(CaseTestBase):
 
 
 # A server that keeps ntcp's status file as the shim does (stacks/ntcp/src/status.rs): its owners
-# listen one after another (the last only after `late` seconds, or never), answer counter snapshot
+# listen one after another (the last only after `late` seconds, or never), each with backlog 128, answer counter snapshot
 # requests with FAKE_COUNTERS (unless FAKE_ANSWER is 0), and at SIGTERM each finishes with FAKE_COUNTERS
 # updated by FAKE_FINAL.
 NTCP_SERVER = """
@@ -175,7 +175,8 @@ counters = json.loads(os.environ["FAKE_COUNTERS"])
 final = dict(counters, **json.loads(os.environ["FAKE_FINAL"]))
 answer = os.environ["FAKE_ANSWER"] == "1"
 members = [dict(owner=i, address=config["address"], state="waiting", max_buffer_bytes=None, tcp_segmentation=None,
-                listening=[], counters=None, refusals=None, shim=None, snapshot=None) for i in range(owners)]
+                listening=[], backlogs={}, counters=None, refusals=None, shim=None, snapshot=None)
+           for i in range(owners)]
 shim = dict(epoll_waits=3, empty_epoll_waits=1, deferred_writes=2, deferred_flushes=1,
             events_per_wait={"1": 2, "2": 0, "3": 0, "4": 1, "5-8": 0, "9-16": 0, "17+": 0})
 build = dict(profile="release", opt_level="3", debug=False, debug_level="0", debug_assertions=False)
@@ -188,7 +189,8 @@ def write():
     os.replace(config["status"] + ".tmp", config["status"])
 def stop(*_):
     for m in members:
-        m.update(state="finished", listening=[], counters=final, refusals=dict(emfile=0, enomem=0), shim=shim)
+        m.update(state="finished", listening=[], backlogs={}, counters=final, refusals=dict(emfile=0, enomem=0),
+                 shim=shim)
     write()
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
@@ -196,13 +198,13 @@ write()
 for m in members:
     m.update(state="running", max_buffer_bytes=1 << 20)
 for m in members[:-1]:
-    m["listening"] = [port]
+    m.update(listening=[port], backlogs={str(port): 128})
 write()
 print("ready", flush=True)
 start, request = time.monotonic(), config["status"] + ".snapshot"
 while True:
     if 0 <= late <= time.monotonic() - start and not members[-1]["listening"]:
-        members[-1]["listening"] = [port]
+        members[-1].update(listening=[port], backlogs={str(port): 128})
         write()
     if answer and os.path.exists(request):
         token = open(request).read().strip()
@@ -258,6 +260,9 @@ class NtcpStatusTest(CaseTestBase):
         self.assertEqual((snapshot["token"], snapshot["unanswered"]), (f"{record['name']}-before-stop", []))
         self.assertLess(list(record["steps"]).index("snapshot"), list(record["steps"]).index("stop"))
         self.assertEqual([m["snapshot"]["counters"] for m in status["status"]["members"]], [COUNTERS] * 4)
+        # each owner's listen backlog, which the status names only while the owners run
+        self.assertEqual(record["listen_backlogs"], {str(owner): {"7007": 128} for owner in range(4)})
+        self.assertEqual({str(m["backlogs"]) for m in status["status"]["members"]}, {"{}"})
         self.assertEqual(record["shim_build"], dict(profile="release", opt_level="3", debug=False, debug_level="0",
                                                     debug_assertions=False))
 
@@ -282,6 +287,15 @@ class NtcpStatusTest(CaseTestBase):
         self.assertTrue(record["passed"], record)
         self.assertEqual(record["deviations"], [dict(stack="ntcp", owner=o, counter="time_wait_overflows", value=7)
                                                 for o in range(4)])
+
+    def test_listen_overflows_alone_are_recorded_and_pass(self):
+        # a handshake's last ACK a full accept queue held back (ntcp e5f309e) is an overflow; listen_drops,
+        # which counts it too, is what fails a case
+        record = self.run_ntcp(self.Probing(), late=0, listen_overflows=3)
+        self.assertTrue(record["passed"], record)
+        members = record["server_status"]["status"]["members"]
+        self.assertEqual({m["snapshot"]["counters"]["listen_overflows"] for m in members}, {3})
+        self.assertEqual(record["deviations"], [])
 
     def test_dropped_handoffs_redirects_and_listen_drops_fail_the_case(self):
         record = self.run_ntcp(self.Probing(), late=0, handoffs_dropped=2, listen_drops=1, redirects_dropped=3)
@@ -308,6 +322,7 @@ class NtcpStatusTest(CaseTestBase):
         self.assertIsNone(record["tso"])
         self.assertIsNone(record["deviations"])
         self.assertIsNone(record["counter_snapshot"])
+        self.assertIsNone(record["listen_backlogs"])
         self.assertIsNone(record["shim_build"])
 
     def test_other_stacks_record_no_status_and_no_limitations(self):
@@ -317,6 +332,7 @@ class NtcpStatusTest(CaseTestBase):
         self.assertNotIn("tso", record)
         self.assertNotIn("deviations", record)
         self.assertNotIn("counter_snapshot", record)
+        self.assertNotIn("listen_backlogs", record)
         self.assertNotIn("shim_build", record)
 
 
