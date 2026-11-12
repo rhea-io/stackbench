@@ -137,7 +137,7 @@
                 make = haproxy.makeHaproxy;
               };
               knot = {
-                inherit (knot) default linux ix mtcp tas caladan seastar vpp iip fstack demikernel gvisor tests;
+                inherit (knot) default linux ix mtcp tas caladan seastar vpp iip fstack demikernel gvisor ntcp tests;
                 make = knot.makeKnot;
               };
               clickhouse = {
