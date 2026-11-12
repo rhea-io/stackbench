@@ -136,7 +136,8 @@ class StackHook:
     the window's run, end() right after with begin()'s state. end() returns (JSON-able
     fields, e.g. per-owner counters, for the point record's `key`; problems for the
     case's). Of a list of hooks, each begins in order and ends in reverse order. Once
-    the point record stands, complete() returns (end()'s fields completed with it, fields
+    the point record stands, each completes in order, its `point` marked by those before it, and
+    complete() returns (end()'s fields completed with it, fields
     to mark the point with, deviations of the window for the results' `deviations`, each with
     a `kind` of its own, not "arrival"): a deviation neither invalidates its point nor stops
     the sweep. A failing hook fails its

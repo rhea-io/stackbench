@@ -642,6 +642,29 @@ class SweepTest(unittest.TestCase):
             dict(placement="4/4 active", n=1, valid=1, windows=["a-closed-loop-8-r2"],
                  throughput_rps=dict(median=2000.0, min=2000.0, max=2000.0), p99_us=dict(median=2, min=2, max=2))])
 
+    def test_a_hook_completes_its_point_marked_by_the_hooks_before_it(self):
+        # the first hook's placement is the one the summary groups by; the second sees it and marks beside it
+        class Marking(load.StackHook):
+            key = "owner_stats"
+
+            def complete(self, fields, point):
+                return fields, dict(placement="3-3-1-1" if point["repeat"] == 2 else "2-2-2-2"), []
+
+        class Beside(load.StackHook):
+            key = "observe"
+
+            def complete(self, fields, point):
+                return fields, dict(placement_threads=f"seen {point['placement']}"), []
+        self.ctx.config["measure"] = load.settings(3)
+        self.ctx.load_hook = [Marking(), Beside()]
+        self.assertEqual(self.sweep(), [])
+        points = self.results["points"][3:6]
+        self.assertEqual([(p["placement"], p["placement_threads"]) for p in points],
+                         [("2-2-2-2", "seen 2-2-2-2"), ("3-3-1-1", "seen 3-3-1-1"), ("2-2-2-2", "seen 2-2-2-2")])
+        self.assertEqual([(e["placement"], e["windows"]) for e in self.results["summary"][1]["by_placement"]],
+                         [("2-2-2-2", ["a-closed-loop-8-r1", "a-closed-loop-8-r3"]),
+                          ("3-3-1-1", ["a-closed-loop-8-r2"])])
+
     def test_fixed_open_loop_rates(self):
         self.ctx.config["measure"] = load.settings(2, dict(b=300.0))
         self.assertEqual(self.sweep(), [])

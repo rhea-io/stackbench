@@ -419,6 +419,49 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(observe.placement_of(fields), dict(by="connections", signature=None,
                                                             unknown="the server wrote no status"))
 
+    def test_a_placement_marked_before_stands_with_the_windows_own_beside_it(self):
+        rows = [dict(tid=8, comm="owner_0", run_ns=10 ** 10, state="kept"),
+                dict(tid=9, comm="owner_1", run_ns=0, state="kept")]
+        fields = dict(seconds=10.0, threads=rows, connections=dict(count=8))
+        # unmarked: the window's own, as before
+        record, marks = observe.placed(fields, dict(window="w"))
+        self.assertEqual((record["by"], marks), ("owner_threads", dict(placement="1/2 active")))
+        # marked (Manticore's accepted connections): it stands, the owner threads beside it
+        record, marks = observe.placed(fields, dict(window="w", placement="5-3"))
+        self.assertEqual(marks, dict(placement_threads="1/2 active"))
+        self.assertEqual((record["by"], record["signature"], record["threads"]["signature"]),
+                         ("marked", "5-3", "1/2 active"))
+        self.assertNotIn("connections", record)
+        # on ntcp the connections per owner (ss and the flows' owners) are a cross-check
+        fields["connections"] = dict(owners={"0": 3, "1": 5})
+        record, marks = observe.placed(fields, dict(placement="5-3"))
+        self.assertEqual(marks, dict(placement_threads="1/2 active", placement_connections="5-3",
+                                     placement_agrees=True))
+        self.assertEqual((record["agrees"], record["flags"], record["connections"]["owners"]),
+                         (True, [], {"0": 3, "1": 5}))
+        # a disagreement is a flag of the window, not a problem
+        record, marks = observe.placed(fields, dict(placement="6-2"))
+        self.assertNotIn("placement", marks)
+        self.assertIs(marks["placement_agrees"], False)
+        self.assertEqual(record["flags"], ["connections per owner 5-3 (ss and the flows' owners), placement 6-2"])
+        # either unknown: no verdict either way
+        fields["connections"] = dict(owners=None, owners_unknown="no connections read")
+        record, marks = observe.placed(fields, dict(placement="5-3"))
+        self.assertEqual((marks["placement_connections"], marks["placement_agrees"], record["flags"]),
+                         (None, None, []))
+        fields["connections"] = dict(owners={"0": 3, "1": 5})
+        self.assertEqual(observe.placed(fields, dict(placement=None))[1]["placement_agrees"], None)
+        json.dumps(record)
+
+    def test_the_observer_completes_a_point_marked_before(self):
+        # through complete(): the marked placement is not marked again, the window's own are beside it
+        self.ctx.native = {}
+        observer, (fields, _) = self.observe(FakeSystem(self.tmp, [7]))
+        _, marks, _ = observer.complete(fields, dict(completed=10, concurrency=1, mode="closed-loop",
+                                                     placement="3-2-2-1"))
+        self.assertEqual(marks, dict(client_bound=False, placement_threads=None))
+        self.assertEqual((fields["placement"]["by"], fields["placement"]["signature"]), ("marked", "3-2-2-1"))
+
     def test_a_client_vf_without_irqs_is_a_problem(self):
         self.ctx.native = {}
         (self.proc / "interrupts").write_text("           CPU0\n 1: 0 x y\n")

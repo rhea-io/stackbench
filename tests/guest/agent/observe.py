@@ -19,7 +19,9 @@ client), not a problem. An open-loop point is never marked client_bound: Xylem's
 its load CPUs busy whatever the load, and its arrival conformance (load.arrival) is what tells
 there whether the client kept up. Each point, either mode, is also marked with its window's
 `placement` signature (placement_of(); the results' summary groups repetitions by it): on ntcp
-its connections per owner, elsewhere how many owner threads were active.
+its connections per owner, elsewhere how many owner threads were active. Where a hook before it
+marked the point's placement (Manticore's owners' accepted connections), that one stands and
+these are recorded beside it, ntcp's connections as a cross-check (placed()).
 
 NtcpCounters (ntcp; the point record's "stack"): an owner counter snapshot at both
 boundaries (stacks.native.snapshot), the per-owner deltas of every counter and refusal, and
@@ -239,6 +241,11 @@ def placement(status, flows):
     return counts, None
 
 
+def signature(owners):
+    """The placement signature of counts per owner: sorted down, "3-3-1-1"."""
+    return "-".join(map(str, sorted(owners.values(), reverse=True)))
+
+
 def placement_of(fields):
     """Where a window's load went, from Observer.end()'s `fields`: on a stack that keeps a
     status file (ntcp) its connections per owner, the counts sorted down as `signature`
@@ -250,8 +257,12 @@ def placement_of(fields):
         owners = connections["owners"]
         if owners is None:
             return dict(by="connections", signature=None, unknown=connections["owners_unknown"])
-        return dict(by="connections", signature="-".join(map(str, sorted(owners.values(), reverse=True))),
-                    owners=owners)
+        return dict(by="connections", signature=signature(owners), owners=owners)
+    return owner_threads(fields)
+
+
+def owner_threads(fields):
+    """placement_of() by the owner threads that ran, on any stack."""
     rows = [row for row in fields["threads"] if OWNER_THREAD.fullmatch(row["comm"])]
     if not rows:
         return dict(by="owner_threads", signature=None, unknown="no owner thread")
@@ -360,7 +371,7 @@ class Observer(load.StackHook):
         """The client's TCP segments per completed request and the busy fraction of each load CPU;
         in a closed loop, one at least CLIENT_BOUND busy marks the point client_bound, a deviation
         of its window. An open loop's point is not marked so (client bound None, no threshold).
-        Either's placement mark is the window's placement_of() signature."""
+        Either's placement marks are placed()'s."""
         completed = point["completed"]
         counters = fields["client_tcp"]["counters"]
         fields["client_tcp"]["per_request"] = {name: counters[name] / completed if completed else None
@@ -372,14 +383,36 @@ class Observer(load.StackHook):
                       threshold=CLIENT_BOUND if closed else None)
         client["cpus"] = {str(cpu): busy(fields["cpus"][str(cpu)], fields["cpus"][str(cpu)]["schedstat"],
                                          fields["seconds"]) for cpu in client["load"]}
-        fields["placement"] = placement_of(fields)
+        fields["placement"], marks = placed(fields, point)
         if not closed:
             client["bound"] = None
-            return fields, dict(placement=fields["placement"]["signature"]), []
+            return fields, marks, []
         bound = [dict(phase="window", kind="client_bound", cpu=int(cpu), busy=row["busy"], by=row["by"])
                  for cpu, row in client["cpus"].items() if row["busy"] is not None and row["busy"] >= CLIENT_BOUND]
         client["bound"] = bool(bound)
-        return fields, dict(client_bound=bool(bound), placement=fields["placement"]["signature"]), bound
+        return fields, dict(client_bound=bool(bound), **marks), bound
+
+
+def placed(fields, point):
+    """A window's placement record and the marks of its point: placement_of()'s signature as
+    `placement`. Where a hook before the Observer marked `placement` already (the Manticore
+    plugin's, by the owners' accepted connections), that one stands (`by` "marked") and the
+    window's own are beside it: the owner threads as `placement_threads` and, on ntcp, the
+    connections per owner as `placement_connections`, with `placement_agrees` whether its
+    signature is the marked one (None where either is unknown); a disagreement is flagged,
+    not a problem."""
+    own = placement_of(fields)
+    if "placement" not in point:
+        return own, dict(placement=own["signature"])
+    marked, threads = point["placement"], owner_threads(fields)
+    record, marks = dict(by="marked", signature=marked, threads=threads), dict(placement_threads=threads["signature"])
+    if own["by"] == "connections":
+        agrees = None if marked is None or own["signature"] is None else own["signature"] == marked
+        flags = [f"connections per owner {own['signature']} (ss and the flows' owners), placement {marked}"] \
+            if agrees is False else []
+        record.update(connections=own, agrees=agrees, flags=flags)
+        marks.update(placement_connections=own["signature"], placement_agrees=agrees)
+    return record, marks
 
 
 def deltas(before, after, name, owner, problems):
