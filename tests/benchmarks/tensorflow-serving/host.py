@@ -2,11 +2,12 @@
 sockets, one case with owners null) and one socket-mux variant per stack
 (.#benchmarks.tensorflow-serving.<variant>), today's ranking workload (two
 validation Predicts, the "one" and "ten" loads, the engine statistics and, with
---flamegraphs, one flamegraph per variant on its one-owner case), its budgets
-and the build-identity checks of benchmarks/tensorflow-serving/tests/
+--flamegraphs, one flamegraph per variant on its one-owner case), with --measure
+the same two loads as Xylem's gRPC workloads swept by the harness's load layer,
+its budgets and the build-identity checks of benchmarks/tensorflow-serving/tests/
 runtime_matrix.py (build_variant, IDENTITY) before any VM boots.
 
-    tests/run.py --benchmark tensorflow-serving --all --workers 1,2 [--flamegraphs] --pf PF --out DIR
+    tests/run.py --benchmark tensorflow-serving --all --workers 1,2,4 [--flamegraphs] [--measure] --pf PF --out DIR
 
 The guest side gets the workload and every bound through guest_config().
 """
@@ -15,7 +16,7 @@ import json
 import os
 from pathlib import Path
 
-from harness import elf
+from harness import elf, load
 from harness.plugin import Budget, HostPlugin, Variant, profile_seconds
 import stacks
 
@@ -33,11 +34,15 @@ LOAD_CLIENT = "bin/tfs-ranking-load"
 OWNER_CORE = (("backendLibs", ("ownerCore", "mux", "backendLibs")),
               ("custom_dpdk", ("ownerCore", "mux", "custom_dpdk")))
 
-LOADS = {
-    "one": dict(requests=20000, candidates=1, connections=8, concurrency=32),
-    "ten": dict(requests=2000, candidates=10, connections=8, concurrency=32),
-}
-LOAD_SEEDS = {"one": 1, "ten": 2}
+# The ranking loads (loads.json, which default.nix reads too): ghz's requests (the pool), candidates
+# per request, connections, calls in flight and seed. Measure mode sends the same pools (the guest
+# root's predict/<load>.bin) as Xylem's workloads of the same names.
+SPECS = json.loads((Path(__file__).resolve().parent / "loads.json").read_text())
+LOADS = {name: {key: value for key, value in spec.items() if key != "seed"} for name, spec in SPECS.items()}
+LOAD_SEEDS = {name: spec["seed"] for name, spec in SPECS.items()}
+# Xylem's gRPC calls in flight per connection: ghz's, its calls over its connections (4).
+MEASURE_PENDING = {load["concurrency"] // load["connections"] for load in LOADS.values()}.pop()
+assert all(load["concurrency"] == MEASURE_PENDING * load["connections"] for load in LOADS.values())
 # The flamegraph run: a closed-loop one-candidate load for load_seconds, and perf
 # from <delay> seconds into it for <seconds>.
 FLAME = dict(event="cpu-clock", frequency=499, call_graph="dwarf", seconds=20, delay=10, load_seconds=45,
@@ -45,8 +50,11 @@ FLAME = dict(event="cpu-clock", frequency=499, call_graph="dwarf", seconds=20, d
 # gRPC's synchronous server answers RESOURCE_EXHAUSTED when its last poller takes a
 # call without quota for another one; a thread holds its quota until it runs again
 # while the client's next call is in flight: the quota covers the clients' calls in
-# flight twice. A ceiling only.
+# flight twice. A ceiling only. A case that measures also covers the load layer's
+# largest closed loop (its open loops keep fewer calls in flight unless overloaded).
 GRPC_MIN_THREADS = 2 * max(load["concurrency"] for load in (*LOADS.values(), FLAME))
+MEASURE_GRPC_MIN_THREADS = max(GRPC_MIN_THREADS,
+                               2 * max(concurrency for policy, concurrency in load.SWEEP if policy == load.CLOSED_LOOP))
 # The engine rewrites its statistics file (by rename) every 500 ms.
 STATS_REWRITES, STATS_WAIT_SECONDS = 2, 10
 TOLERANCE = 1e-4
@@ -64,8 +72,6 @@ REFUSAL_SECONDS = 120        # a refused server exits by itself
 STOP_SECONDS = 30            # the server's exit after SIGTERM (then SIGKILL)
 KILL_SECONDS = 10
 QUERY_SECONDS = 15           # the client VF's counters
-# Not ported yet (phase 2): benchmarks/tensorflow-serving/backends.nix has no ntcp backend.
-NOT_PORTED = ("ntcp",)
 
 # Symbols of the engine, its main hook and socket-mux in every socket-mux variant,
 # and per backend one prefix of its native API, defined or imported from the
@@ -75,7 +81,7 @@ ENGINE_SYMBOLS = ("tfs_engine_main", "__wrap_main", "mux_epoll_wait")
 ADAPTER = {"linux": ("mux_epoll_wait",), "gvisor": ("gvisor_",), "ix": ("ix_",), "mtcp": ("mtcp_",),
            "tas": ("tas_",), "caladan": ("tcp_readv2", "tcp_dial_nonblocking", "tcp_qclose"),
            "seastar": ("_ZN7seastar",), "vpp": ("vppcom_",), "iip": ("iip_",), "fstack": ("ff_",),
-           "demikernel": ("demi_",)}
+           "demikernel": ("demi_",), "ntcp": ("ntcp_mux_",)}
 
 
 def client_seconds(flamegraph):
@@ -86,6 +92,12 @@ def client_seconds(flamegraph):
     if flamegraph:
         seconds += FLAME["delay"] + profile_seconds(FLAME["seconds"]) + FLAME["load_seconds"] + 120 + KILL_SECONDS
     return seconds
+
+
+def measure_seconds(case):
+    """The load sweep of both loads with the case's repetitions and fixed open-loop rates."""
+    return load.seconds(len(LOADS), repeats=case.measure_repeats, fixed=len(case.open_loop_rps),
+                        at=dict(case.measure_repeats_at))
 
 
 class BuildError(ValueError):
@@ -153,8 +165,9 @@ class TensorflowServingPlugin(HostPlugin):
     guest_roots = ("guest", "model", "client")
     variants = (Variant(STOCK, "linux", ("benchmarks", "tensorflow-serving", STOCK), per_owner=False),
                 *(Variant(stack, stack, ("benchmarks", "tensorflow-serving", stack), passthru=OWNER_CORE)
-                  for stack in stacks.STACKS if stack not in NOT_PORTED))
+                  for stack in stacks.STACKS))
     ports = (PORT,)
+    load_workloads = tuple(LOADS)
 
     def __init__(self):
         self.identities, self.verified = {}, {}
@@ -163,9 +176,16 @@ class TensorflowServingPlugin(HostPlugin):
         # each variant's one-owner case (stock: its only one)
         return case.kind == "serve" and case.owners in (None, 1)
 
+    def measures(self, case):
+        return case.kind == "serve"
+
+    def case_roots(self, case):
+        return self.guest_roots + (("load",) if case.measure else ())
+
     def budget(self, case):
         return Budget(ready=READY_SECONDS, client=client_seconds(case.flamegraphs),
-                      stop=STOP_SECONDS + KILL_SECONDS, refuse=REFUSAL_SECONDS, prepare=10, verdict=60)
+                      stop=STOP_SECONDS + KILL_SECONDS, refuse=REFUSAL_SECONDS, prepare=10, verdict=60,
+                      measure=measure_seconds(case))
 
     def check_build(self, case, built, commands):
         # both owner counts of a variant run the same build
@@ -174,14 +194,20 @@ class TensorflowServingPlugin(HostPlugin):
         self.identities[case.name] = self.verified[built["variant"]]
 
     def guest_config(self, case, built):
-        return dict(model_name=MODEL_NAME, stock=case.variant.name == STOCK, loads=LOADS, load_seeds=LOAD_SEEDS,
-                    flame=FLAME, grpc_min_threads=GRPC_MIN_THREADS, stats_rewrites=STATS_REWRITES,
-                    tolerance=TOLERANCE, min_accepted=MIN_ACCEPTED, min_bytes=MIN_BYTES, min_samples=MIN_SAMPLES,
-                    min_matches=MIN_MATCHES,
-                    seconds=dict(attempt=ATTEMPT_SECONDS, refusal_attempt=REFUSAL_ATTEMPT_SECONDS,
-                                 predict=PREDICT_SECONDS, load=LOAD_SECONDS, stats=STATS_WAIT_SECONDS,
-                                 stop=STOP_SECONDS, kill=KILL_SECONDS),
-                    build=self.identities.get(case.name))
+        config = dict(model_name=MODEL_NAME, stock=case.variant.name == STOCK, loads=LOADS, load_seeds=LOAD_SEEDS,
+                      flame=FLAME, grpc_min_threads=MEASURE_GRPC_MIN_THREADS if case.measure else GRPC_MIN_THREADS,
+                      stats_rewrites=STATS_REWRITES,
+                      tolerance=TOLERANCE, min_accepted=MIN_ACCEPTED, min_bytes=MIN_BYTES, min_samples=MIN_SAMPLES,
+                      min_matches=MIN_MATCHES,
+                      seconds=dict(attempt=ATTEMPT_SECONDS, refusal_attempt=REFUSAL_ATTEMPT_SECONDS,
+                                   predict=PREDICT_SECONDS, load=LOAD_SECONDS, stats=STATS_WAIT_SECONDS,
+                                   stop=STOP_SECONDS, kill=KILL_SECONDS),
+                      build=self.identities.get(case.name))
+        if case.measure:
+            config.update(measure=load.settings(case.measure_repeats, dict(case.open_loop_rps),
+                                                dict(case.measure_repeats_at)),
+                          measure_pending=MEASURE_PENDING)
+        return config
 
 
 PLUGIN = TensorflowServingPlugin()

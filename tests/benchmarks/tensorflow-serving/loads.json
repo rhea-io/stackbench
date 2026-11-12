@@ -1,0 +1,4 @@
+{
+  "one": { "requests": 20000, "candidates": 1, "connections": 8, "concurrency": 32, "seed": 1 },
+  "ten": { "requests": 2000, "candidates": 10, "connections": 8, "concurrency": 32, "seed": 2 }
+}

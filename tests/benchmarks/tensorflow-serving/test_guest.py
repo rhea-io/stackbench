@@ -3,8 +3,9 @@ selftest.py Verdicts and Flamegraph: ratings, loads, statistics, client VF, coun
 statistics rewrites, refusal, flamegraph frames of a canned perf script with the real inferno
 tools), and whole cases through the guest's real case phase with a fake server, grpcurl, load
 client and perf (GuestArtifacts and Results: Predict exchanges, loads, statistics, refusal
-log, flamegraph files and case.json fields)."""
-from dataclasses import asdict
+log, flamegraph files and case.json fields), and a measured case with a fake Xylem (its gRPC
+workloads)."""
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -238,6 +239,26 @@ class FlamegraphTest(unittest.TestCase):
                                                                            False, 2000, 20)))
 
 
+# Xylem: logs each profile (one JSON line) and writes a clean run of it.
+FAKE_XYLEM = """#!{python}
+import json, sys
+sys.path.insert(0, {tests!r})
+from selftest import profile_toml
+profile = profile_toml.loads(open(sys.argv[2]).read())
+with open({profiles!r}, "a") as log:
+    log.write(json.dumps(profile) + "\\n")
+group = profile["traffic_groups"][0]
+requests = dict(sent=10, completed=10, errors=0, timed_out=0, failed=0, late_sends=0, unsent=0, unsent_capped=False)
+result = dict(experiment=dict(actual_load_loop_start_unix_us=1700000000000000,
+                              actual_load_loop_end_unix_us=1700000030000000),
+              verdict="pass", validity=[], thresholds=[],
+              traffic_groups=[dict(name=group["name"], dispatch=group["traffic_policy"].get("dispatch", "connection"))])
+result["global"] = dict(throughput_rps=1000.0, latency=dict(p50_us=1, p99_us=2, p999_us=3, mean_us=2),
+                        send_lag=dict(sample_count=10, mean_us=1.0, p99_us=2.0, max_us=3.0, late_threshold_us=100.0),
+                        requests=requests)
+open(profile["output"]["file"], "w").write(json.dumps(result))
+"""
+
 FAKE_SERVER = """#!{python}
 import json, os, socket, sys, time
 from pathlib import Path
@@ -335,7 +356,12 @@ class CaseTest(unittest.TestCase):
         self.write(guest / "bin/tfs-grpcurl", FAKE_GRPCURL, serving=str(self.serving),
                    validation=str(self.validation), offset=0.0)
         self.write(self.tmp / "client/bin/tfs-ranking-load", FAKE_LOAD, load_log=str(self.tmp / "loads.log"))
+        (guest / "share/stackbench-plugin/predict").mkdir()
+        for name in HOST.load_workloads:
+            (guest / f"share/stackbench-plugin/predict/{name}.bin").write_bytes(b"\0\0\0\0\2\x0a\0")
         self.roots = dict(guest=str(guest), model=str(self.tmp / "model"), client=str(self.tmp / "client"))
+        self.write(self.tmp / "load/bin/xylem", FAKE_XYLEM, tests=str(HERE.parents[1]),
+                   profiles=str(self.tmp / "xylem.log"))
 
     def write(self, path, template, **values):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -349,8 +375,8 @@ class CaseTest(unittest.TestCase):
                    serving=str(self.serving))
         return str(variant)
 
-    def run_case(self, name, flamegraph=False, config=None, budget=None):
-        host_case = CASES[name]
+    def run_case(self, name, flamegraph=False, config=None, budget=None, measure=False):
+        host_case = replace(CASES[name], measure=measure)
         stack, owners = host_case.stack, host_case.owners
         out = self.tmp / f"out-{name}"
         root = guest_root(out / "root")
@@ -365,8 +391,9 @@ class CaseTest(unittest.TestCase):
         settings = dict(HOST.guest_config(host_case, {}), **(config or {}))
         spec = case_spec(stack, owners if owners is not None else 1, kind=host_case.kind, variant=host_case.variant.name,
                          ports=HOST.ports, config=settings, budget=budget or asdict(HOST.budget(host_case)),
-                         paths=dict(variant=self.variant(host_case.variant.name, stack), roots=self.roots))
-        spec["case"].update(name=name, owners=owners, flamegraphs=flamegraph)
+                         paths=dict(variant=self.variant(host_case.variant.name, stack),
+                                    roots=dict(self.roots, **({"load": str(self.tmp / "load")} if measure else {}))))
+        spec["case"].update(name=name, owners=owners, flamegraphs=flamegraph, **({"measure": True} if measure else {}))
         if flamegraph:
             spec["paths"]["framework"] = dict(profileTools=TOOLS)
         runner = case.CaseRunner(spec, system, self.guest_plugin, out)
@@ -403,6 +430,40 @@ class CaseTest(unittest.TestCase):
         self.assertGreater(tfs["client_vf"]["tx_bytes"], tfs["client_vf"]["windows"]["validation_loads"]["tx_bytes"])
         self.assertGreaterEqual(record["server_kernel_inet_sockets"], 1)
         self.assertFalse((out / "top/flamegraphs").exists())
+
+    def test_a_measured_case_sweeps_both_loads_as_grpc_workloads(self):
+        record, out = self.run_case("linux-2", measure=True)
+        self.assertTrue(record["passed"], json.dumps(record, indent=2)[-3000:])
+        # the client phase as without measuring, the gRPC server's quota for 128 calls in flight
+        self.assertEqual(json.loads((out / "case/load/one.json").read_text())["count"], 20000)
+        self.assertIn("--grpc_max_threads=256", self.argv["argv"])
+        result = json.loads((out / "measure.json").read_text())["results"]
+        self.assertEqual((result["problems"], result["deviations"]), ([], []))
+        points = result["points"]
+        self.assertEqual([(p["window"], p["load"], p["candidates"], p["pool"], p["connections"], p["pending"])
+                          for p in points],
+                         [(f"{name}-{mode}-{c}", name, candidates, pool, connections, pending)
+                          for name, candidates, pool in (("one", 1, 20000), ("ten", 10, 2000))
+                          for mode, c, connections, pending in (("closed-loop", 1, 1, 1), ("closed-loop", 8, 2, 4),
+                                                                ("closed-loop", 32, 8, 4), ("closed-loop", 128, 32, 4),
+                                                                ("poisson", 32, 8, 4))])
+        profiles = [json.loads(line) for line in (self.tmp / "xylem.log").read_text().splitlines()]
+        self.assertEqual(len(profiles), 20)
+        guest = Path(self.roots["guest"])
+        for profile in profiles:
+            group = profile["traffic_groups"][0]
+            name = profile["experiment"]["name"]
+            # the fake guest's server address
+            self.assertEqual((name, group["protocol"], group["target"], group["transport"]),
+                             ("tensorflow-serving", "grpc", "127.0.0.1:8500", "tcp"))
+            self.assertEqual(set(group["protocol_config"]), {"call", "messages_file"})
+            self.assertEqual(group["protocol_config"]["call"], "tensorflow.serving.PredictionService/Predict")
+            self.assertNotIn("busy_poll_us", profile["experiment"])
+        self.assertEqual([p["traffic_groups"][0]["protocol_config"]["messages_file"] for p in profiles[::10]],
+                         [str(guest / "share/stackbench-plugin/predict/one.bin"),
+                          str(guest / "share/stackbench-plugin/predict/ten.bin")])
+        self.assertEqual([p["traffic_groups"][0]["max_pending_per_connection"] for p in profiles[:10:2]],
+                         [1, 4, 4, 4, 4])
 
     def test_stock_has_no_engine(self):
         record, out = self.run_case("stock")

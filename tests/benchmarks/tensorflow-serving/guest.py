@@ -4,9 +4,13 @@ tfs-ranking-load in the client namespace, perf through the framework's profile()
 Moved from benchmarks/tensorflow-serving/tests/runtime_guest.py (TfsGuest) at
 fd8ed93c: the same server command and thread counts (on the stack's `server` CPU
 role), readiness Predict, validation Predicts, loads, engine statistics, client
-VF window, flamegraph load and refusal record. The helper next to this file,
-tfs_verdicts, holds the verdicts; the guest root holds bin/tfs-grpcurl, the
-validation requests with the SavedModel's ratings and the builds' identities, the
+VF window, flamegraph load and refusal record. Measure mode then sweeps the same
+two loads as Xylem gRPC workloads through the harness's load layer (load.py):
+each load's pool of PredictRequests (the guest root's predict/<load>.bin, those
+tfs-ranking-load gives ghz) in turn, measure_pending calls in flight per
+connection as ghz has. The helper next to this file, tfs_verdicts, holds the
+verdicts; the guest root holds bin/tfs-grpcurl, the validation requests with the
+SavedModel's ratings, the builds' identities and the measure's messages, the
 `model` and `client` roots the model base path and the load client.
 """
 import json
@@ -14,6 +18,7 @@ from pathlib import Path
 from signal import SIGKILL, SIGTERM
 import time
 
+import load
 from plugin import GuestPlugin, Server
 import profiling
 
@@ -27,6 +32,8 @@ GRPCURL = "bin/tfs-grpcurl"
 VALIDATION = "share/stackbench-plugin/validation.json"
 PROTOSET = "share/tensorflow-serving/predict.protoset"
 LOAD_CLIENT = "bin/tfs-ranking-load"
+# Each load's gRPC-framed PredictRequests for Xylem's messages_file, in the guest root.
+MESSAGES = "share/stackbench-plugin/predict/{}.bin"
 # The readiness Predict: one user against one title (base64 in string_val).
 READINESS_USER = "MQ=="
 READINESS_TITLE = "VG95IFN0b3J5ICgxOTk1KQ=="
@@ -267,6 +274,19 @@ class TensorflowServing(GuestPlugin):
         ctx.tfs["flamegraph"] = dict(samples=analysis["samples"], matches=analysis["matches"],
                                      commands=record["commands"], problems=found)
         return problems + found
+
+    def measure(self, ctx):
+        """Xylem's sweep of each load: its pool of PredictRequests sent in turn on every load
+        thread, up to measure_pending calls in flight per connection."""
+        workloads = [load.Workload(name, "grpc",
+                                   dict(call=METHOD, messages_file=str(self.root(ctx, "guest") / MESSAGES.format(name))),
+                                   dict(load=name, candidates=spec["candidates"], pool=spec["requests"]),
+                                   pending=ctx.config["measure_pending"])
+                     for name, spec in ctx.config["loads"].items()]
+        problems = load.sweep(ctx, "tensorflow-serving", ctx.ports[0], workloads)
+        if ctx.server.proc.poll() is not None:
+            problems.append(f"the server exited with status {ctx.server.proc.returncode} during the measurement")
+        return problems
 
     # -- lifecycle and verdicts --------------------------------------------
 

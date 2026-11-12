@@ -2,15 +2,32 @@
 # verdicts; bin/tfs-grpcurl; the two validation PredictRequests with the
 # SavedModel's own ratings for them, computed here with TensorFlow so that the
 # guest needs none; each variant's identity as evaluated, for the build-identity
-# checks), the model base path and the load client (case roots of every case),
-# and the plugin's own sandbox test: whole cases of the real stock and Linux
-# variants on loopback.
-{ pkgs, benchmarks, profileTools }:
+# checks; the measure's request messages per load), the model base path and the
+# load client (case roots of every case), the measure-mode load root: xylem
+# (bin/xylem), and the plugin's own sandbox test: whole cases of the real stock
+# and Linux variants on loopback.
+{ pkgs, benchmarks, profileTools, xylem }:
 let
   inherit (pkgs) lib;
   tfs = benchmarks.tensorflow-serving;
   dataset = import ../../../benchmarks/tensorflow-serving/model/dataset.nix { inherit pkgs; };
   checkPython = pkgs.python3.withPackages (ps: [ ps.tensorflow ps.numpy ]);
+  # The ranking loads (host.py's LOADS and LOAD_SEEDS).
+  loads = builtins.fromJSON (builtins.readFile ./loads.json);
+
+  # The measure's gRPC messages per load: tfs-ranking-load's own requests of the load (its pool,
+  # candidates and seed, those ghz sends), serialized and framed by xylem's own encoder.
+  predict = pkgs.runCommand "stackbench-tensorflow-serving-predict" { nativeBuildInputs = [ pkgs.python3 ]; }
+    (''
+      mkdir -p $out
+    '' + lib.concatStrings (lib.mapAttrsToList
+      (name: load: ''
+        python3 -I ${./predict_requests.py} requests ${tfs.client}/bin/tfs-ranking-load \
+          ${toString load.requests} ${toString load.candidates} ${toString load.seed} ${name}.json
+        python3 -I ${xylem.src}/tools/tfs-predict-request.py --framed ${name}.json $out/${name}.bin
+        python3 -I ${./predict_requests.py} check $out/${name}.bin ${toString load.requests}
+      '')
+      loads));
 
   validation = pkgs.runCommand "stackbench-tensorflow-serving-validation"
     {
@@ -27,8 +44,10 @@ let
 
   # The stock binary and the socket-mux variants, with what the build checks compare:
   # paths only (no build of any variant follows from the guest root).
-  variants = lib.filterAttrs (name: value: lib.isDerivation value
-    && (name == "stock" || (value.backend or null) == name)) tfs;
+  variants = lib.filterAttrs
+    (name: value: lib.isDerivation value
+      && (name == "stock" || (value.backend or null) == name))
+    tfs;
   path = value: if value == null then null else builtins.unsafeDiscardStringContext (toString value);
   ownerCore = value: name: if value ? ownerCore then path (value.ownerCore.mux.${name} or null) else null;
   builds = pkgs.writeText "stackbench-tensorflow-serving-builds.json" (builtins.toJSON (lib.mapAttrs
@@ -46,6 +65,8 @@ let
     install -Dm444 ${./tfs_verdicts.py} $d/tfs_verdicts.py
     install -Dm444 ${validation}/validation.json $d/validation.json
     install -Dm444 ${builds} $d/builds.json
+    mkdir -p $d/predict
+    install -m444 ${predict}/*.bin $d/predict/
     mkdir -p $out/bin
     printf '#!%s\nexec %s "$@"\n' ${pkgs.runtimeShell} ${pkgs.grpcurl}/bin/grpcurl > $out/bin/tfs-grpcurl
     chmod 555 $out/bin/tfs-grpcurl
@@ -74,7 +95,9 @@ let
   '';
 in
 {
-  inherit guest validation selftest;
+  inherit guest validation predict selftest;
   model = tfs.model;
   client = tfs.client;
+  # xylem's package installs bin/xylem itself.
+  load = xylem;
 }
