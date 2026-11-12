@@ -1,7 +1,19 @@
-{ pkgs, libs, evalsync, socket-mux }:
+# build_type: the type of HAProxy and every socket-mux build (libs.buildType).
+{ pkgs, libs, evalsync, socket-mux, build_type ? "Release" }:
 
 let
   lib = pkgs.lib;
+  # HAProxy's Makefile: OPT_CFLAGS (-O2) and ARCH_FLAGS (-g) are the build type's.
+  record = libs.buildType.follows {
+    checked = true;
+    inherit build_type;
+    source = "HAProxy's Makefile with OPT_CFLAGS=${libs.buildType.opt build_type} ARCH_FLAGS=${lib.optionalString (libs.buildType.debug build_type) "-g"}, CMAKE_BUILD_TYPE=${build_type} for the link";
+  };
+  # The objects' flags, as `make opts` prints them, against the record.
+  checkCopts = ''
+    COPTS="$COPTS" ${pkgs.python3}/bin/python3 -I -c 'import json, os; json.dump([dict(file="haproxy objects (make opts COPTS)", command="cc " + os.environ["COPTS"])], open("copts-commands.json", "w"))'
+    ${libs.buildType.check { inherit record; files = [ "copts-commands.json" ]; }}
+  '';
   version = "3.2.0";
   source = pkgs.fetchurl {
     name = "haproxy-${version}.tar.gz";
@@ -25,6 +37,8 @@ let
     "USE_LIBCRYPT="
     "USE_CRYPT_H="
     "USE_SLZ="
+    "OPT_CFLAGS=${libs.buildType.opt build_type}"
+    "ARCH_FLAGS=${lib.optionalString (libs.buildType.debug build_type) "-g"}"
   ];
   meta = {
     homepage = "https://www.haproxy.org/";
@@ -59,11 +73,14 @@ let
       enableParallelBuilding = true;
 
       postInstall = licensePostInstall;
+      dontStrip = record.debug;
 
       passthru = {
         inherit source;
         backend = "stock";
         stackbenchBackend = "stock";
+        stackbenchBuild = record;
+        stackbenchVariantBuild = libs.buildType.variant { inherit build_type; layers.app = record; };
       };
       meta = meta // { description = "Upstream HAProxy on Linux kernel sockets (benchmark baseline)"; };
     };
@@ -112,9 +129,9 @@ let
   # macros to test builds.
   makeSocketMuxHaproxy = { backend, compiler, define ? "", pname ? "haproxy-socket-mux-${backend}" }:
     let
-      stdenv = libs.selectStdenv { inherit compiler; build_type = "RelWithDebInfo"; };
+      stdenv = libs.selectStdenv { inherit compiler build_type; };
       mux = socket-mux.makeSocketMux {
-        inherit backend compiler;
+        inherit backend compiler build_type;
         # as Knot: Seastar's allocator stays private to Seastar and its
         # adapter, HAProxy keeps the C library's
         seastarPrivateAllocator = backend == "seastar";
@@ -132,9 +149,10 @@ let
       # Select by the mux's DPDK identity, including backend-specific options.
       nativeDpdkInputs = lib.unique (lib.filter
         (dep: lib.isDerivation dep && lib.getName dep == lib.getName mux.custom_dpdk)
-        ((mux.backendLibs.buildInputs or []) ++ (mux.backendLibs.propagatedBuildInputs or [])));
-      custom_dpdk = if mux.backendLibs ? dpdk then mux.backendLibs.dpdk
-        else if nativeDpdkInputs == [] then mux.custom_dpdk
+        ((mux.backendLibs.buildInputs or [ ]) ++ (mux.backendLibs.propagatedBuildInputs or [ ])));
+      custom_dpdk =
+        if mux.backendLibs ? dpdk then mux.backendLibs.dpdk
+        else if nativeDpdkInputs == [ ] then mux.custom_dpdk
         else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
       buildInfo = {
         schema_version = 1;
@@ -170,7 +188,8 @@ let
         # every object, without HAProxy's own final link
         make "''${flagsArray[@]}" LD=true haproxy
         eval "$(make -s "''${flagsArray[@]}" opts | grep -E '^(COPTS|LDOPTS|OPTIONS_OBJS|OBJS)=')"
-        cmake -S ${./link} -B link -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+        ${checkCopts}
+        cmake -S ${./link} -B link -DCMAKE_BUILD_TYPE=${build_type} \
           -DHAPROXY_BACKEND=${backend} -DHAPROXY_SOURCE_DIR="$PWD" \
           -DHAPROXY_OBJS="$OPTIONS_OBJS $OBJS" -DHAPROXY_LDOPTS="$LDOPTS" -DHAPROXY_COPTS="$COPTS"
         cmake --build link -j$NIX_BUILD_CORES
@@ -185,12 +204,14 @@ let
       '';
       NIX_ENFORCE_NO_NATIVE = 0;
       # as Knot
-      dontStrip = backend == "ix";
+      dontStrip = backend == "ix" || record.debug;
 
-      postInstall = licensePostInstall + lib.concatMapStrings (deviation: ''
-        # known deviation, reported at startup
-        grep -qaF ${lib.escapeShellArg "[socket-mux:${deviation}]"} "$out/bin/haproxy"
-      '') (knownDeviations backend) + lib.optionalString (backend == "fstack" || backend == "demikernel") ''
+      postInstall = licensePostInstall + lib.concatMapStrings
+        (deviation: ''
+          # known deviation, reported at startup
+          grep -qaF ${lib.escapeShellArg "[socket-mux:${deviation}]"} "$out/bin/haproxy"
+        '')
+        (knownDeviations backend) + lib.optionalString (backend == "fstack" || backend == "demikernel") ''
         # the ${backend} build runs exactly one network owner
         grep -qaF ${lib.escapeShellArg fstackOwnerRule} "$out/bin/haproxy"
       '' + lib.optionalString (backend == "mtcp") ''
@@ -216,6 +237,14 @@ let
         inherit (mux) backendLibs;
         knownDeviations = knownDeviations backend;
         stackbenchBackend = backend;
+        stackbenchBuild = record;
+        stackbenchVariantBuild = libs.buildType.variant {
+          inherit build_type;
+          layers = mux.stackbenchLayers // {
+            app = record;
+            dpdk = libs.buildType.recordOf custom_dpdk;
+          };
+        };
       };
       meta = meta // { description = "HAProxy running as socket-mux network owners (${backend} backend)"; };
     };
@@ -295,9 +324,31 @@ let
   # double's simulated shards, the fin-for-reset notice of VPP and Seastar
   # builds is printed, and the controller entry's return is reported.
   wrappedLibcCalls = [
-    "close" "shutdown" "bind" "connect" "listen" "accept" "accept4" "recv" "recvfrom" "recvmsg"
-    "send" "sendto" "sendmsg" "setsockopt" "getsockopt" "getsockname" "getpeername" "read" "write"
-    "readv" "writev" "epoll_ctl" "epoll_wait" "fcntl" "socket"
+    "close"
+    "shutdown"
+    "bind"
+    "connect"
+    "listen"
+    "accept"
+    "accept4"
+    "recv"
+    "recvfrom"
+    "recvmsg"
+    "send"
+    "sendto"
+    "sendmsg"
+    "setsockopt"
+    "getsockopt"
+    "getsockname"
+    "getpeername"
+    "read"
+    "write"
+    "readv"
+    "writev"
+    "epoll_ctl"
+    "epoll_wait"
+    "fcntl"
+    "socket"
   ];
   ownerDouble = pkgs.stdenv.mkDerivation {
     pname = "haproxy-socket-mux-owner-double";
@@ -347,17 +398,21 @@ let
   backendChecks =
     assert (makeHaproxy { }).drvPath == linux.drvPath;
     assert linux.drvPath != stock.drvPath;
-    assert lib.all (backend: backendStatus backend == "implemented"
-      && (makeHaproxy { inherit backend; }).drvPath == variants.${backend}.drvPath
-      && variants.${backend}.backend == backend) implementedBackends;
+    assert lib.all
+      (backend: backendStatus backend == "implemented"
+        && (makeHaproxy { inherit backend; }).drvPath == variants.${backend}.drvPath
+        && variants.${backend}.backend == backend)
+      implementedBackends;
     assert lib.all (backend: !(builtins.tryEval (makeHaproxy { inherit backend; compiler = "clang"; }).drvPath).success)
       gccBackends;
     # Seastar as Knot builds it: clang and Seastar's private allocator
     assert (makeHaproxy { backend = "seastar"; compiler = "clang"; }).drvPath == variants.seastar.drvPath;
     assert builtins.elem "-DSeastar_PRIVATE_ALLOCATOR=ON" variants.seastar.backendLibs.cmakeFlags;
     # resets downgraded to FINs on VPP and Seastar only
-    assert lib.all (backend: variants.${backend}.knownDeviations
-      == (if backend == "vpp" || backend == "seastar" then [ "fin-for-reset" ] else [ ])) implementedBackends;
+    assert lib.all
+      (backend: variants.${backend}.knownDeviations
+        == (if backend == "vpp" || backend == "seastar" then [ "fin-for-reset" ] else [ ]))
+      implementedBackends;
     assert lib.all (backend: backendStatus backend == "unsupported" && !(evaluates backend)) (unsupportedBackends ++ [ "unknown" "lyco" "epoll_uring" ]);
     lib.concatMapStringsSep "\n" (backend: "${backend}: ${backendStatus backend}, evaluates=${lib.boolToString (evaluates backend)}")
       (implementedBackends ++ unsupportedBackends ++ [ "unknown" ]);
@@ -373,9 +428,10 @@ let
     '';
     factory = builtins.seq backendChecks (pkgs.runCommand "haproxy-factory-sanity" { } ''touch "$out"'');
     patches = patchProbe;
-    contracts = pkgs.runCommand "haproxy-socket-mux-contracts" {
-      nativeBuildInputs = [ pkgs.python3 pkgs.coreutils ];
-    } ''
+    contracts = pkgs.runCommand "haproxy-socket-mux-contracts"
+      {
+        nativeBuildInputs = [ pkgs.python3 pkgs.coreutils ];
+      } ''
       echo "AC-8 backend evaluation (makeHaproxy):"
       printf '%s\n' ${lib.escapeShellArg backendChecks}
       echo "mtcp, ix, demikernel and caladan cannot run in the Nix sandbox: their evidence here is their build"
@@ -394,9 +450,10 @@ let
     # device, the identity probe a refused owner and the failure probe the
     # abort reported once an owner failed after the measurement started
     # (TEST BUILDS).
-    linux = pkgs.runCommand "haproxy-linux-runtime" {
-      nativeBuildInputs = [ pkgs.coreutils ];
-    } ''
+    linux = pkgs.runCommand "haproxy-linux-runtime"
+      {
+        nativeBuildInputs = [ pkgs.coreutils ];
+      } ''
       timeout 900 ${evalsync.python}/bin/python -B ${./tests}/linux.py ${linux}/bin/haproxy \
         --gvisor ${variants.gvisor}/bin/haproxy \
         --seastar ${variants.seastar}/bin/haproxy \

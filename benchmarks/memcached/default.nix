@@ -1,11 +1,14 @@
-{ pkgs, libs, evalsync, libevent-mux }:
+# build_type: the type of every build of this set without one of its own (libs.buildType).
+{ pkgs, libs, evalsync, libevent-mux, build_type ? "Release" }:
 
 let
+  defaultBuildType = build_type;
+
   makeMemcached =
     { backend ? "linux"
     , profiling ? false
     , sanitizer ? null
-    , build_type ? "RelWithDebInfo"
+    , build_type ? defaultBuildType
     , local_dev ? false
     }:
     let
@@ -28,7 +31,11 @@ let
         else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       sanitizerArgs = if sanitizer != null then "-DUSE_SANITIZER=${sanitizer}" else "";
-      inlineDebugInfo = backend == "ix" || pkgs.lib.strings.toLower build_type == "debug" || profiling;
+      record = libs.buildType.follows {
+        checked = !profiling;
+        inherit build_type profiling;
+        source = "CMAKE_BUILD_TYPE=${build_type}, benchmarks/memcached CMakeLists.txt's flags of the type";
+      };
     in
     selectedStdenv.mkDerivation (finalAttrs: rec {
       pname = "memcached-${backend}";
@@ -38,8 +45,8 @@ let
       src = pkgs.lib.cleanSource ./.;
 
       # GNU strip corrupts the custom IX ELF layout; match the other IX consumers.
-      dontStrip = inlineDebugInfo;
-      separateDebugInfo = !inlineDebugInfo;
+      # Debug info stays in the binary.
+      dontStrip = backend == "ix" || record.debug;
 
       NIX_ENFORCE_NO_NATIVE = 0;
 
@@ -69,6 +76,8 @@ let
 
       buildPhase = ''
         cmake --build build -j$NIX_BUILD_CORES
+      '' + pkgs.lib.optionalString (!profiling) ''
+        ${libs.buildType.check { inherit record; files = [ "build/compile_commands.json" ]; }}
       '';
 
       installPhase = ''
@@ -89,6 +98,14 @@ let
       # The stack's runtime libraries and DPDK, which the guest needs beside memcached.
       passthru = {
         inherit backend backendLibs custom_dpdk;
+        stackbenchBuild = record;
+        stackbenchVariantBuild = libs.buildType.variant {
+          inherit build_type;
+          layers = muxEvent.stackbenchLayers // {
+            app = record;
+            dpdk = if custom_dpdk == null then null else libs.buildType.recordOf custom_dpdk;
+          };
+        };
       } // pkgs.lib.optionalAttrs (backend == "ntcp") {
         # memcached serving set/get over ntcp's in-process loopback-pair link,
         # and refusing a thread count other than its owners; no NIC:

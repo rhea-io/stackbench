@@ -8,8 +8,9 @@
 # - bundle: Manticore's LIBS_BUNDLE, the archives its configure would
 #   download, under the file names cmake/Get*.cmake look for. Configure still
 #   checks each archive's upstream MD5.
-# - cmakeFlags, patches, stdenv, nativeBuildInputs, buildInputs.
-{ pkgs, lib }:
+# - cmakeFlags, patches, stdenv, nativeBuildInputs, buildInputs, cmakeBuildType (the
+#   build type, libs.buildType) and stackbenchBuild (its record).
+{ pkgs, lib, libs, build_type }:
 
 let
   version = "29.9.0";
@@ -95,6 +96,7 @@ let
   # Optional features off: no TLS, compression, ICU/Jieba/RE2/stemmer,
   # indexer sources, Galera replication, columnar runtime or tests.
   cmakeFlags = [
+    "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
     "-DBUILD_TESTING=OFF"
     "-DMCL_LOCAL_RUNTIME=OFF"
     "-DWITH_GALERA=0"
@@ -112,7 +114,24 @@ let
     "-DWITH_POSTGRESQL=OFF"
     "-DLIBS_BUNDLE=${bundle}"
   ];
-  cmakeBuildType = "RelWithDebInfo";
+  cmakeBuildType = build_type;
+  # searchd's own compiles follow the type (checked against its compile commands);
+  # cmake/external-build.cmake.in builds the bundled libraries (cctz, CRoaring, ...)
+  # RelWithDebInfo and Debug whatever the type.
+  record = libs.buildType.follows {
+    checked = true;
+    inherit build_type;
+    source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (Manticore's CMakeLists.txt)";
+  };
+  bundledRecord = libs.buildType.fixed {
+    opt = "-O2";
+    debug = true;
+    source = "Manticore's cmake/external-build.cmake.in builds the bundled libraries (cctz, CRoaring, ...) "
+      + "RelWithDebInfo (-O2 -g) and Debug for every type; searchd links CMake's pick of those imported "
+      + "configurations, and a release searchd is stripped";
+  };
+  # The compile commands of searchd's own sources (the bundled libraries build apart).
+  check = libs.buildType.check { inherit record; };
 
   stock = stdenv.mkDerivation {
     pname = "manticore-stock";
@@ -125,6 +144,8 @@ let
     '';
 
     ninjaFlags = [ "searchd" ];
+    postBuild = check;
+    dontStrip = record.debug;
 
     installPhase = ''
       runHook preInstall
@@ -133,7 +154,13 @@ let
     '';
 
     passthru = {
-      inherit manticoreSrc columnarSrc bundle bundled stdenv cmakeBuildType;
+      inherit manticoreSrc columnarSrc bundle bundled stdenv cmakeBuildType check;
+      stackbenchBuild = record;
+      stackbenchVariantBuild = libs.buildType.variant {
+        inherit build_type;
+        layers = { app = record; bundled = bundledRecord; };
+      };
+      inherit bundledRecord;
       # A later build applies these to src itself.
       inherit patches cmakeFlags nativeBuildInputs buildInputs;
       source = src;
@@ -151,9 +178,10 @@ let
   # searchd --nodetach on loopback in the sandbox: an RT table over HTTP
   # /sql, a full-text query over HTTP (raw mode) and the MySQL protocol, no
   # child process, exit 0 on SIGTERM.
-  smoke = pkgs.runCommand "manticore-test-stock-smoke-${version}" {
-    nativeBuildInputs = [ pkgs.curl pkgs.procps pkgs.python3 pkgs.mariadb.client ];
-  } ''
+  smoke = pkgs.runCommand "manticore-test-stock-smoke-${version}"
+    {
+      nativeBuildInputs = [ pkgs.curl pkgs.procps pkgs.python3 pkgs.mariadb.client ];
+    } ''
     work=$TMPDIR/manticore
     mkdir -p "$work/data"
     cat > "$work/searchd.conf" <<EOF

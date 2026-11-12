@@ -4,7 +4,7 @@
 # inputs (core.stock.link, the relink kit) with the engine. The engine's C++
 # is compiled once, with the kit's compiler and ABI flags, for every backend;
 # only the final link takes a backend's owner core.
-{ pkgs, lib, core, engine, model, client }:
+{ pkgs, lib, libs, core, engine, model, client, build_type }:
 
 let
   version = "2.21.0";
@@ -37,14 +37,19 @@ let
   # hook, compiled once with the kit's tfs-cxx. tfs_owner.h is the same
   # header for every backend and comes from its source alone
   # (engine.ownerInclude), so these objects depend on no owner-core,
-  # socket-mux or stack build and serve every backend's link. No -g, as for
-  # Bazel's objects:
+  # socket-mux or stack build and serve every backend's link. The build
+  # type's optimisation, but no -g in any type, as for Bazel's objects:
   # debug information would name the kit's headers, and so keep the kit in
   # the variant's runtime closure.
+  engineRecord = libs.buildType.follows
+    {
+      inherit build_type;
+      source = "tfs-cxx ${libs.buildType.opt build_type}, never -g: debug info would keep the relink kit in the closure (tensorflow-serving variant.nix)";
+    } // { debug = false; };
   engineObjects = pkgs.runCommandCC "tensorflow-serving-engine-objects-${version}" { } ''
     ${withoutWrapperEnv}
     compile() {
-      withoutWrapperEnv ${kit}/bin/tfs-cxx -O2 -Wall -Wextra -Werror \
+      withoutWrapperEnv ${kit}/bin/tfs-cxx ${engineRecord.opt} -Wall -Wextra -Werror \
         -I${engine.cxxSources} -I${engine.ownerInclude} \
         -c "$1" -o "$out/lib/tfs-engine/$2.o"
     }
@@ -256,7 +261,18 @@ let
       # The kit is a build input only; the Bazel build is not needed.
       disallowedReferences = [ kit core.stock.build ];
 
-      passthru = { inherit backend ownerCore engineObjects; };
+      passthru = {
+        inherit backend ownerCore engineObjects;
+        stackbenchVariantBuild = libs.buildType.variant {
+          inherit build_type;
+          layers = ownerCore.mux.stackbenchLayers // {
+            app = libs.buildType.recordOf core.stock;
+            engine = engineRecord;
+            owner_core = libs.buildType.recordOf ownerCore;
+            dpdk = libs.buildType.recordOf ownerCore.dpdk;
+          };
+        };
+      };
       meta = {
         description = "TensorFlow Serving ${version} on the socket-mux EventEngine (${backend})";
         platforms = [ "x86_64-linux" ];

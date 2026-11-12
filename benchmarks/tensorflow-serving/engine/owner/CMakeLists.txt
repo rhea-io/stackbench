@@ -17,7 +17,8 @@ find_program(BASH_PROGRAM bash REQUIRED)
 
 add_library(tfs_owner STATIC owner.c backend.c config.c)
 set_target_properties(tfs_owner PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS ON)
-target_compile_options(tfs_owner PRIVATE -O2 -g -Wall -Wextra -Werror)
+# Optimisation and debug info: CMAKE_BUILD_TYPE (engine.nix).
+target_compile_options(tfs_owner PRIVATE -Wall -Wextra -Werror)
 socket_mux_configure_workers(tfs_owner)
 if(TFS_SANITIZE)
   target_compile_options(tfs_owner PRIVATE -fsanitize=${TFS_SANITIZE} -fno-sanitize-recover=all -fno-omit-frame-pointer)
@@ -29,7 +30,7 @@ endif()
 if(TFS_BACKEND STREQUAL "fstack")
   add_library(tfs_fstack_rand OBJECT fstack_rand.c)
   set_target_properties(tfs_fstack_rand PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS ON)
-  target_compile_options(tfs_fstack_rand PRIVATE -O2 -g -Wall -Wextra -Werror)
+  target_compile_options(tfs_fstack_rand PRIVATE -Wall -Wextra -Werror)
 endif()
 
 # A consumer linked against tfs_owner alone; its link line, minus the

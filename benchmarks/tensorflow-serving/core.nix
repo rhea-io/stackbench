@@ -286,12 +286,26 @@ let
   # trimmed by bazel/replay-env.py to what the compiler and linker wrappers
   # read: it runs outside a Nix build, on any directory, and its closure is
   # the toolchain's.
-  stock = pkgs.runCommand "tensorflow-serving-${version}" {
-    outputs = [ "out" "link" ];
-    exportReferencesGraph = [ "toolchain-graph" stdenv.cc ];
-    passthru = { inherit build version boostSrc; };
-    meta.platforms = [ "x86_64-linux" ];
-  } ''
+  stock = pkgs.runCommand "tensorflow-serving-${version}"
+    {
+      outputs = [ "out" "link" ];
+      exportReferencesGraph = [ "toolchain-graph" stdenv.cc ];
+      passthru = {
+        inherit build version boostSrc;
+        # Bazel's flags are the core's own: a build type of TF Serving's would
+        # rebuild TensorFlow. Bazel's local toolchain in -c opt compiles -O2 -g0
+        # (-DNDEBUG, the kit's cxxflags); the binary has no DWARF.
+        stackbenchBuild = {
+          build_type = null;
+          opt = "-O2";
+          debug = false;
+          source = "Bazel -c opt (local toolchain -O2 -g0) with Serving's --config=release (-mavx -msse4.2)";
+          # Bazel writes no compile commands to check.
+          checked = false;
+        };
+      };
+      meta.platforms = [ "x86_64-linux" ];
+    } ''
     mkdir -p $out/bin $link/bin $link/share
     ln -s ${build.out}/bin/tensorflow_model_server $out/bin/tensorflow_model_server
 
@@ -324,9 +338,10 @@ let
   # way the variant installs its engine. The replay environment must not
   # enforce the wrappers' purity (which rejects the caller's paths outside a
   # Nix build), and the kit's closure must hold neither Bazel nor a JDK.
-  relink-kit = pkgs.runCommand "tensorflow-serving-relink-kit-test" {
-    exportReferencesGraph = [ "kit-graph" stock.link ];
-  } ''
+  relink-kit = pkgs.runCommand "tensorflow-serving-relink-kit-test"
+    {
+      exportReferencesGraph = [ "kit-graph" stock.link ];
+    } ''
     kit=${stock.link}
     cd "$TMPDIR"
     mkdir -p $out
@@ -402,9 +417,10 @@ let
 
   # The binary's closure holds neither the relink kit nor the compiler
   # toolchain it references.
-  stock-closure = pkgs.runCommand "tensorflow-serving-stock-closure-test" {
-    exportReferencesGraph = [ "graph" stock.out ];
-  } ''
+  stock-closure = pkgs.runCommand "tensorflow-serving-stock-closure-test"
+    {
+      exportReferencesGraph = [ "graph" stock.out ];
+    } ''
     grep '^/nix/store/' graph | sort -u > closure
     cat closure
     for path in ${stock.link} ${build.link} ${build.record} \

@@ -1,11 +1,12 @@
-{ pkgs, libs, evalsync, socket-mux }:
+# build_type: the type of searchd and every socket-mux build (libs.buildType).
+{ pkgs, libs, evalsync, socket-mux, build_type ? "Release" }:
 
 let
   lib = pkgs.lib;
 
   # Sub-files, each a function of exactly the arguments passed here.
-  stock = import ./stock.nix { inherit pkgs lib; };
-  variant = import ./variant.nix { inherit pkgs lib libs socket-mux stock; };
+  stock = import ./stock.nix { inherit pkgs lib libs build_type; };
+  variant = import ./variant.nix { inherit pkgs lib libs socket-mux stock build_type; };
 
   implementedBackends = import ./backends.nix;
 
@@ -17,7 +18,7 @@ let
   linux = makeManticore { };
 in
 lib.genAttrs implementedBackends (backend: makeManticore { inherit backend; })
-// {
+  // {
   inherit linux;
   default = linux;
   stock = stock.stock;

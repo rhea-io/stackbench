@@ -1,11 +1,14 @@
-{ pkgs, libs, evalsync, socket-mux }:
+# build_type: the type of every build of this set without one of its own (libs.buildType).
+{ pkgs, libs, evalsync, socket-mux, build_type ? "Release" }:
 
 let
+  defaultBuildType = build_type;
+
   makeH2O =
     { profiling ? false
     , tracepoint ? false
     , sanitizer ? ""
-    , build_type ? "RelWithDebInfo"
+    , build_type ? defaultBuildType
     , backend ? "linux"
     , compiler ? "gcc"
     , local_dev ? false
@@ -17,7 +20,11 @@ let
       socketMuxPkg = socket-mux.makeSocketMux {
         inherit profiling tracepoint sanitizer build_type backend compiler local_dev;
       };
-      inlineDebugInfo = backend == "ix" || pkgs.lib.toLower build_type == "debug" || profiling;
+      record = libs.buildType.follows {
+        checked = !profiling;
+        inherit build_type profiling;
+        source = "CMAKE_BUILD_TYPE=${build_type}, benchmarks/h2o CMakeLists.txt's flags of the type";
+      };
       # The DPDK the stack itself was built with, as HAProxy, Knot and Manticore
       # select it: older stacks expose it as an input rather than passthru.
       nativeDpdkInputs = pkgs.lib.unique (pkgs.lib.filter
@@ -32,8 +39,8 @@ let
       pname = "h2o-${backend}";
       version = "0.0.1";
       src = pkgs.lib.cleanSource ./.;
-      dontStrip = inlineDebugInfo;
-      separateDebugInfo = !inlineDebugInfo;
+      # Debug info stays in the binary (IX's ELF layout does not survive strip).
+      dontStrip = backend == "ix" || record.debug;
       stackbenchBackend = backend;
       socketMuxPkgs = socketMuxPkg;
       NIX_ENFORCE_NO_NATIVE = 0;
@@ -43,6 +50,14 @@ let
       passthru = {
         inherit backend custom_dpdk;
         inherit (socketMuxPkg) backendLibs;
+        stackbenchBuild = record;
+        stackbenchVariantBuild = libs.buildType.variant {
+          inherit build_type;
+          layers = socketMuxPkg.stackbenchLayers // {
+            app = record;
+            dpdk = libs.buildType.recordOf custom_dpdk;
+          };
+        };
       };
 
       buildInputs = [ socketMuxPkg evalsync.combined pkgs.openssl pkgs.zlib pkgs.jemalloc ];
@@ -51,6 +66,7 @@ let
 
       cmakeFlags = [
         "-DCMAKE_BUILD_TYPE=${build_type}"
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"
         "-DPROFILING=${if profiling then "ON" else "OFF"}"
         "-DSANITIZER=${sanitizer}"
         "-DWITH_DTRACE=OFF"
@@ -58,6 +74,10 @@ let
         "-DWITH_FUSION=OFF"
         "-DWITH_KTLS=OFF"
       ];
+
+      postBuild = pkgs.lib.optionalString (!profiling) ''
+        ${libs.buildType.check { inherit record; }}
+      '';
 
       postInstall = pkgs.lib.optionalString local_dev ''
         mkdir -p $out/share/h2o/build

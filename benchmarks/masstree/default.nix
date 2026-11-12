@@ -1,11 +1,14 @@
-{ pkgs, libs, evalsync, socket-mux }:
+# build_type: the type of every build of this set without one of its own (libs.buildType).
+{ pkgs, libs, evalsync, socket-mux, build_type ? "Release" }:
 
 let
+  defaultBuildType = build_type;
+
   makeMasstree =
     { profiling ? false
     , tracepoint ? false
     , sanitizer ? ""
-    , build_type ? "RelWithDebInfo"
+    , build_type ? defaultBuildType
     , backend ? "linux"
     , compiler ? "gcc"
     , local_dev ? false
@@ -14,7 +17,15 @@ let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
       tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
       sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
-      inlineDebugInfo = backend == "ix" || pkgs.lib.strings.toLower build_type == "debug" || profiling;
+      record = libs.buildType.follows {
+        checked = !profiling;
+        inherit build_type profiling;
+        source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (benchmarks/masstree)";
+      };
+      jemallocRecord = libs.buildType.follows {
+        inherit build_type;
+        source = "CFLAGS ${libs.buildType.cflags build_type} with frame pointers (benchmarks/masstree jemalloc)";
+      };
 
       selectedStdenv = libs.selectStdenv {
         inherit compiler profiling build_type sanitizer;
@@ -23,9 +34,9 @@ let
       jemalloc' = pkgs.jemalloc.overrideAttrs (old: {
         stdenv = selectedStdenv;
         preConfigure = (old.preConfigure or "") + ''
-          export CFLAGS="-O2 -g -gdwarf -fno-omit-frame-pointer -fno-optimize-sibling-calls -fno-shrink-wrap"
+          export CFLAGS="${libs.buildType.cflags build_type} -fno-omit-frame-pointer -fno-optimize-sibling-calls -fno-shrink-wrap"
         '';
-        dontStrip = true;
+        dontStrip = jemallocRecord.debug;
         doCheck = false;
       });
 
@@ -48,8 +59,8 @@ let
 
       src = pkgs.lib.cleanSource ./.;
 
-      dontStrip = inlineDebugInfo;
-      separateDebugInfo = !inlineDebugInfo;
+      # Debug info stays in the binary (IX's ELF layout does not survive strip).
+      dontStrip = backend == "ix" || record.debug;
 
       stackbenchBackend = backend;
 
@@ -59,6 +70,15 @@ let
       passthru = {
         inherit backend custom_dpdk;
         inherit (socketMuxPkg) backendLibs;
+        stackbenchBuild = record;
+        stackbenchVariantBuild = libs.buildType.variant {
+          inherit build_type;
+          layers = socketMuxPkg.stackbenchLayers // {
+            app = record;
+            jemalloc = jemallocRecord;
+            dpdk = libs.buildType.recordOf custom_dpdk;
+          };
+        };
       };
 
       NIX_ENFORCE_NO_NATIVE = 0;
@@ -87,6 +107,8 @@ let
 
       buildPhase = ''
         cmake --build build -j$NIX_BUILD_CORES
+      '' + pkgs.lib.optionalString (!profiling) ''
+        ${libs.buildType.check { inherit record; files = [ "build/compile_commands.json" ]; }}
       '';
 
       installPhase = ''

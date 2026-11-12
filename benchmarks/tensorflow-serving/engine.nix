@@ -1,5 +1,5 @@
 # gRPC EventEngine over socket-mux: ownerCore { backend } builds it, cxxSources are its sources.
-{ pkgs, lib, libs, socket-mux }:
+{ pkgs, lib, libs, socket-mux, build_type }:
 
 let
   # These engines need GCC's C/asm support (as ClickHouse and HAProxy build
@@ -23,7 +23,7 @@ let
   muxFor = backend: socket-mux.makeSocketMux {
     inherit backend;
     compiler = compilerFor backend;
-    build_type = "Release";
+    inherit build_type;
     # as HAProxy, Knot and ClickHouse: Seastar's allocator stays private to
     # Seastar
     seastarPrivateAllocator = backend == "seastar";
@@ -37,6 +37,11 @@ let
     let
       mux = muxFor backend;
       stdenv = stdenvFor backend;
+      record = libs.buildType.follows {
+        checked = true;
+        inherit build_type;
+        source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (tensorflow-serving engine/owner)";
+      };
       # F-Stack's archive is not PIC; TF Serving is a PIE. As ClickHouse:
       # the same F-Stack rebuilt with -fPIC, found first by pkg-config.
       picFstack = mux.backendLibs.overrideAttrs (old: {
@@ -71,12 +76,14 @@ let
         cmake -S . -B build -G Ninja \
           -DTFS_BACKEND=${lib.escapeShellArg backend} \
           -DTFS_SANITIZE=${lib.escapeShellArg sanitize} \
+          -DCMAKE_BUILD_TYPE=${build_type} -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
           -DSocketMux_DIR=${mux}/lib/socketmux
         runHook postConfigure
       '';
       buildPhase = ''
         runHook preBuild
         cmake --build build -j$NIX_BUILD_CORES
+        ${libs.buildType.check { inherit record; files = [ "build/compile_commands.json" ]; }}
         runHook postBuild
       '';
       installPhase = ''
@@ -232,7 +239,7 @@ let
       '';
       # Keep debug information for profiling the final binaries.
       dontStrip = true;
-      passthru = { inherit backend mux sanitize dpdk; } // lib.optionalAttrs (backend == "fstack") { inherit picFstack; };
+      passthru = { inherit backend mux sanitize dpdk; stackbenchBuild = record; } // lib.optionalAttrs (backend == "fstack") { inherit picFstack; };
       meta.description = "Owner core of the TensorFlow Serving EventEngine on socket-mux (${backend})";
     };
 

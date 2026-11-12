@@ -1,10 +1,13 @@
-{ pkgs, libs, evalsync, socket-mux }:
+# build_type: the type of every build of this set without one of its own (libs.buildType).
+{ pkgs, libs, evalsync, socket-mux, build_type ? "Release" }:
 let
+  defaultBuildType = build_type;
+
   makeSpdk =
     { profiling ? false
     , tracepoint ? false
     , sanitizer ? ""
-    , build_type ? "RelWithDebInfo"
+    , build_type ? defaultBuildType
     , backend ? "linux"
     , compiler ? "gcc"
     , local_dev ? false
@@ -18,7 +21,16 @@ let
       nativeExecution = nativeBatch || builtins.elem backend [ "vpp" "gvisor" ];
       greenExecution = socketMuxPkg.requiresWorkerExecution && !nativeExecution;
       dpdk = socketMuxPkg.custom_dpdk;
-      inlineDebugInfo = backend == "ix" || pkgs.lib.toLower build_type == "debug" || profiling;
+      record = libs.buildType.follows {
+        inherit build_type profiling;
+        source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (benchmarks/spdk)";
+      };
+      # SPDK's mk/spdk.common.mk compiles -g always, -O2 unless --enable-debug (-O0).
+      spdkRecord = libs.buildType.fixed {
+        opt = if pkgs.lib.toLower build_type == "debug" then "-O0" else "-O2";
+        debug = true;
+        source = "SPDK v23.05 mk/spdk.common.mk (-g, -O2 without --enable-debug), unstripped";
+      };
       spdk = stdenv.mkDerivation {
         pname = "spdk";
         version = "23.05";
@@ -64,11 +76,21 @@ let
       pname = "spdk-userspace-${backend}";
       version = "0.0.1";
       src = pkgs.lib.cleanSource ./.;
-      dontStrip = inlineDebugInfo;
-      separateDebugInfo = !inlineDebugInfo;
+      dontStrip = backend == "ix" || record.debug;
       stackbenchBackend = backend;
       socketMuxPkgs = socketMuxPkg;
-      passthru = { inherit spdk; };
+      passthru = {
+        inherit spdk;
+        stackbenchBuild = record;
+        stackbenchVariantBuild = libs.buildType.variant {
+          inherit build_type;
+          layers = socketMuxPkg.stackbenchLayers // {
+            app = record;
+            spdk = spdkRecord;
+            dpdk = libs.buildType.recordOf dpdk;
+          };
+        };
+      };
       NIX_ENFORCE_NO_NATIVE = 0;
       buildInputs = [ pkgs.openssl spdk evalsync.cpp socketMuxPkg ];
       propagatedBuildInputs = [ socketMuxPkg.custom_dpdk spdk ];

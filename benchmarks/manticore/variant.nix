@@ -15,7 +15,7 @@
 #   their 128 KiB stack on top of the static TLS, which libseastar.so's
 #   thread-locals alone exceed (glibc then refuses every thread, and the work
 #   pool, left without threads, never runs searchd's startup).
-{ pkgs, lib, libs, socket-mux, stock }:
+{ pkgs, lib, libs, socket-mux, stock, build_type }:
 
 let
   core = stock.stock;
@@ -35,9 +35,8 @@ let
       mux = socket-mux.makeSocketMux {
         inherit backend;
         compiler = if builtins.elem backend gccBackends then "gcc" else "clang";
-        # as TF Serving and ClickHouse (the other large C++ applications with
-        # a C owner core), so that the stacks they built are reused
-        build_type = "Release";
+        # searchd's type
+        inherit build_type;
         # as HAProxy, Knot and ClickHouse: Seastar's allocator stays private
         # to Seastar, searchd allocates with the C library's malloc (its
         # operator new/delete, src/std/mem.cpp, are plain malloc/free; behind
@@ -49,12 +48,14 @@ let
       nativeDpdkInputs = lib.unique (lib.filter
         (dep: lib.isDerivation dep && lib.getName dep == lib.getName mux.custom_dpdk)
         ((mux.backendLibs.buildInputs or [ ]) ++ (mux.backendLibs.propagatedBuildInputs or [ ])));
-      custom_dpdk = if mux.backendLibs ? dpdk then mux.backendLibs.dpdk
+      custom_dpdk =
+        if mux.backendLibs ? dpdk then mux.backendLibs.dpdk
         else if nativeDpdkInputs == [ ] then mux.custom_dpdk
         else assert builtins.length nativeDpdkInputs == 1; builtins.head nativeDpdkInputs;
       # F-Stack's archive is not PIC; searchd is a PIE. As ClickHouse and TF
       # Serving: the same F-Stack rebuilt with -fPIC, found first by pkg-config.
-      picFstack = if backend != "fstack" then null else mux.backendLibs.overrideAttrs (old: {
+      picFstack = if backend != "fstack" then null else
+      mux.backendLibs.overrideAttrs (old: {
         pname = "fstack-pic";
         env = (old.env or { }) // {
           NIX_CFLAGS_COMPILE = "${old.env.NIX_CFLAGS_COMPILE or ""} -fPIC";
@@ -95,6 +96,9 @@ let
         "-DSocketMux_DIR=${mux}/lib/socketmux"
       ];
       inherit (core) cmakeBuildType;
+      # searchd's and the owner core's compile commands follow the type.
+      postBuild = core.check;
+      dontStrip = backend == "ix" || core.stackbenchBuild.debug;
       env = lib.optionalAttrs (workerCflags != "") { NIX_CFLAGS_COMPILE = workerCflags; };
       preConfigure = ''
         cmakeFlagsArray+=("-DCACHEB=$NIX_BUILD_TOP/manticore-cache")
@@ -112,7 +116,6 @@ let
       ninjaFlags = [ "searchd" ] ++ lib.optional withTests "mux_owner_tests";
       # as HAProxy and Knot build against socket-mux
       NIX_ENFORCE_NO_NATIVE = 0;
-      dontStrip = backend == "ix";
 
       installPhase = ''
         runHook preInstall
@@ -130,6 +133,15 @@ let
         inherit (mux) backendLibs;
         socketMux = mux;
         stackbenchBackend = backend;
+        stackbenchBuild = core.stackbenchBuild;
+        stackbenchVariantBuild = libs.buildType.variant {
+          inherit build_type;
+          layers = mux.stackbenchLayers // {
+            app = core.stackbenchBuild;
+            bundled = core.bundledRecord;
+            dpdk = libs.buildType.recordOf custom_dpdk;
+          };
+        };
       };
 
       meta = core.meta // {
@@ -149,9 +161,10 @@ let
   # full-text queries over HTTP (keep-alive and short connections) and the
   # MySQL protocol, one process, exit 0 on SIGTERM, the statistics file; and
   # settings the owners do not serve are refused by name.
-  smoke = pkgs.runCommand "manticore-test-linux-smoke-${version}" {
-    nativeBuildInputs = [ pkgs.curl pkgs.procps pkgs.python3 pkgs.mariadb.client ];
-  } ''
+  smoke = pkgs.runCommand "manticore-test-linux-smoke-${version}"
+    {
+      nativeBuildInputs = [ pkgs.curl pkgs.procps pkgs.python3 pkgs.mariadb.client ];
+    } ''
     work=$TMPDIR/manticore
     mkdir -p "$work/data"
     conf() {   # conf <file> <extra searchd lines>

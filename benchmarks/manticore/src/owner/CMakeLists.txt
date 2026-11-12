@@ -21,5 +21,6 @@ endif ()
 
 add_library ( mso_owner STATIC owner.c mso_owner.h )
 set_target_properties ( mso_owner PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS ON )
-target_compile_options ( mso_owner PRIVATE -O2 -g -Wall -Wextra -Werror )
+# Optimisation and debug info: searchd's build type.
+target_compile_options ( mso_owner PRIVATE -Wall -Wextra -Werror )
 socket_mux_configure_workers ( mso_owner )

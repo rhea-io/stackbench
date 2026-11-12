@@ -37,8 +37,10 @@ set(MC_CFLAGS
   -DHAVE_CONFIG_H
 )
 
+# Stackbench's build types (deps/libs/build-type): Release -O3 without debug info,
+# RelWithDebInfo -O2 with it.
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
-  list(APPEND MC_CFLAGS -O2)
+  list(APPEND MC_CFLAGS -O3)
 elseif(CMAKE_BUILD_TYPE STREQUAL "Debug")
   list(APPEND MC_CFLAGS -O0 -g)
 else()
