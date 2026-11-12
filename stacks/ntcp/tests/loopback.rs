@@ -2910,6 +2910,10 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
                 now["members"][owner]["listening"],
                 serde_json::json!([PORT])
             );
+            assert_eq!(
+                now["members"][owner]["backlogs"],
+                serde_json::json!({PORT.to_string(): 16})
+            );
         }
         assert_eq!(now["members"][OWNERS]["address"], "198.18.0.2");
         let fds: Vec<i32> = (0..CONNECTIONS)
@@ -2988,6 +2992,7 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         assert_eq!(counter(member, "segmented"), 0, "{owner}");
         assert_eq!(counter(member, "time_wait_overflows"), 0, "{owner}");
         assert_eq!(member["listening"], serde_json::json!([]), "{owner}");
+        assert_eq!(member["backlogs"], serde_json::json!({}), "{owner}");
         assert_eq!(counter(member, "listen_drops"), 0, "{owner}");
         assert_eq!(
             member["refusals"],
@@ -3204,5 +3209,111 @@ fn a_refusal_for_room_is_counted_in_the_status_file() {
     let end = status(&path);
     assert_eq!(end["members"][0]["refusals"]["emfile"], 1);
     assert_eq!(end["members"][1]["refusals"]["emfile"], 0);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn listen_clamps_its_backlog_as_linux_and_the_status_file_names_it() {
+    // (port, listen()'s backlog, ntcp's) under max_connections 5000: as
+    // Linux's __sys_listen, the backlog compared as unsigned against
+    // somaxconn (4096), then max_connections.
+    const BACKLOGS: [(u16, i32, u64); 5] = [
+        (7120, 0, 0),
+        (7121, 16, 16),
+        (7122, 4097, 4096),
+        (7123, -1, 4096),
+        (7124, i32::MIN, 4096),
+    ];
+    let path = status_path("backlog");
+    let config = shared(1, 5000, &path);
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    let path_ref = &path;
+    owners_config(
+        "backlog",
+        &config,
+        vec![
+            Box::new(move || {
+                let listeners: Vec<i32> = BACKLOGS
+                    .iter()
+                    .map(|&(port, backlog, _)| {
+                        let fd = tcp_socket(0);
+                        assert_eq!(bind(fd, Ipv4Addr::UNSPECIFIED, port), 0);
+                        assert_eq!(ntcp_mux_listen(fd, backlog), 0, "{port}");
+                        fd
+                    })
+                    .collect();
+                let member = &status(path_ref)["members"][0];
+                let expected: serde_json::Map<String, serde_json::Value> = BACKLOGS
+                    .iter()
+                    .map(|&(port, _, took)| (port.to_string(), took.into()))
+                    .collect();
+                assert_eq!(member["backlogs"], serde_json::Value::Object(expected));
+                ready_tx.send(()).unwrap();
+                // A backlog of 0 still accepts a connection.
+                let (fd, (ip, _)) = accept(listeners[0], 0);
+                assert!(fd >= 0, "accept: {fd}");
+                assert_eq!(ip, B);
+                assert_eq!(read_exact(fd, 1), [7]);
+                done_tx.send(()).unwrap();
+                assert_eq!(ntcp_mux_close(fd), 0);
+                assert_eq!(ntcp_mux_close(listeners[1]), 0);
+                let member = &status(path_ref)["members"][0];
+                assert_eq!(
+                    member["listening"],
+                    serde_json::json!([7120, 7122, 7123, 7124])
+                );
+                assert_eq!(
+                    member["backlogs"],
+                    serde_json::json!({"7120": 0, "7122": 4096, "7123": 4096, "7124": 4096})
+                );
+                for (i, &fd) in listeners.iter().enumerate() {
+                    if i != 1 {
+                        assert_eq!(ntcp_mux_close(fd), 0);
+                    }
+                }
+            }),
+            Box::new(move || {
+                ready_rx.recv().unwrap();
+                let fd = tcp_socket(0);
+                assert_eq!(connect(fd, A, 7120), 0);
+                assert_eq!(write(fd, &[7]), 1);
+                pump(&done_rx);
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }),
+        ],
+    );
+    let end = status(&path);
+    assert_eq!(end["members"][0]["backlogs"], serde_json::json!({}));
+    std::fs::remove_file(&path).unwrap();
+    // max_connections bounds the backlog below somaxconn.
+    let path = status_path("backlog-limit");
+    let config = shared(1, 8, &path);
+    let path_ref = &path;
+    owners_config(
+        "backlog-limit",
+        &config,
+        vec![
+            Box::new(move || {
+                let listeners: Vec<i32> = [(7125, 9), (7126, -1), (7127, 8)]
+                    .into_iter()
+                    .map(|(port, backlog)| {
+                        let fd = tcp_socket(0);
+                        assert_eq!(bind(fd, Ipv4Addr::UNSPECIFIED, port), 0);
+                        assert_eq!(ntcp_mux_listen(fd, backlog), 0, "{port}");
+                        fd
+                    })
+                    .collect();
+                assert_eq!(
+                    status(path_ref)["members"][0]["backlogs"],
+                    serde_json::json!({"7125": 8, "7126": 8, "7127": 8})
+                );
+                for fd in listeners {
+                    assert_eq!(ntcp_mux_close(fd), 0);
+                }
+            }),
+            Box::new(|| {}),
+        ],
+    );
     std::fs::remove_file(&path).unwrap();
 }

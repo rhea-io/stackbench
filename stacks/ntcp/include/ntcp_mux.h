@@ -45,7 +45,8 @@
  * rewritten whole (renamed over it) at ntcp_mux_init and whenever an owner
  * starts, changes the ports it listens on or finishes (stacks/ntcp/src/
  * status.rs has its form): per owner thread its state ("waiting",
- * "running", "finished"), the local ports it listens on, and once it
+ * "running", "finished"), the local ports it listens on and each
+ * listener's backlog as ntcp took it, and once it
  * finished (ntcp_mux_thread_fini) its ntcp counters (handed_off,
  * handoffs_received, handoffs_dropped, listen_overflows, listen_drops,
  * time_wait_connections, discarded, backend_backpressure, ...),
@@ -78,8 +79,13 @@
  * protocol 0 or IPPROTO_TCP). bind takes INADDR_ANY or the owner's address,
  * else -EADDRNOTAVAIL; port 0 picks a free port (61000-65535), as does listen
  * on an unbound socket; connect on an unbound socket takes a port from
- * 49152-60999 whose flow to the peer the owner owns, and connect from a bound
- * port whose flow another owner owns fails with -EINVAL. A listen backlog is clamped to 1..max_connections. A
+ * 49152-60999 whose flow to the peer the owner owns, in ntcp's RFC 6056
+ * Algorithm 4 order, a port shared by connects to distinct peers as on
+ * Linux, and connect from a bound port whose flow another owner owns fails
+ * with -EINVAL. A listen backlog is clamped as Linux's __sys_listen does,
+ * compared as unsigned against somaxconn (4096): a negative one is 4096, 0
+ * stays 0; then to max_connections. ntcp holds up to backlog + 1 half-open
+ * and backlog + 1 established connections not yet accepted per listener. A
  * nonblocking connect returns -EINPROGRESS and completes through EPOLLOUT and
  * SO_ERROR. shutdown(SHUT_WR) sends a FIN after the written data; SHUT_RD
  * makes later reads return 0 locally. close sends a FIN after the written
@@ -108,7 +114,7 @@
  * never sets errno. ntcp's errors map as follows:
  *
  *   would block (receive, send buffer, accept, connecting)    -EAGAIN
- *   connection or listener table full, no free port            -EMFILE
+ *   connection or listener table full, no port to the peer     -EMFILE
  *   port in use                                                -EADDRINUSE
  *   address not the owner's                                    -EADDRNOTAVAIL
  *   no route or neighbor for the destination                   -ENETUNREACH

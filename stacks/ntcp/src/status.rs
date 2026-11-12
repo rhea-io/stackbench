@@ -13,7 +13,8 @@
 //!               "state": "waiting" | "running" | "finished",
 //!               "max_buffer_bytes": null | B,
 //!               "tcp_segmentation": null | {"max_aggregate_len": ..., ...},
-//!               "listening": [7070], "counters": null | {...},
+//!               "listening": [7070], "backlogs": {"7070": 128},
+//!               "counters": null | {...},
 //!               "refusals": null | {"emfile": 0, "enomem": 0},
 //!               "shim": null | {"epoll_waits": 0, "empty_epoll_waits": 0,
 //!                               "events_per_wait": {"1": 0, "2": 0, "3": 0,
@@ -27,7 +28,12 @@
 //!
 //! "listening" lists the local ports the owner listens on, ascending, each
 //! once: a connection to the shared address is its hash owner's, so the
-//! address serves a port only once every owner listens on it.
+//! address serves a port only once every owner listens on it. "backlogs"
+//! names each of those ports' listener's backlog as ntcp took it: listen()'s
+//! after the clamp of Linux's __sys_listen (compared as unsigned against
+//! somaxconn, 4096, so a negative one is the largest and 0 stays 0) and to
+//! the owner's max_connections. ntcp's listener holds up to backlog + 1
+//! half-open connections and backlog + 1 established ones not yet accepted.
 //! "max_buffer_bytes" (ntcp's buffer budget of the owner's max_connections
 //! on its backend) and "tcp_segmentation" (the TCP segmentation its backend
 //! offers ntcp, whose aggregates the budget charges; null: none, every
@@ -77,6 +83,7 @@ struct Member {
     max_buffer_bytes: Value,
     tcp_segmentation: Value,
     listening: Vec<u16>,
+    backlogs: Map<String, Value>,
     counters: Value,
     refusals: Value,
     shim: Value,
@@ -219,6 +226,7 @@ impl Status {
                 max_buffer_bytes: Value::Null,
                 tcp_segmentation: Value::Null,
                 listening: Vec::new(),
+                backlogs: Map::new(),
                 counters: Value::Null,
                 refusals: Value::Null,
                 shim: Value::Null,
@@ -252,6 +260,7 @@ impl Status {
                     "max_buffer_bytes": m.max_buffer_bytes,
                     "tcp_segmentation": m.tcp_segmentation,
                     "listening": m.listening,
+                    "backlogs": m.backlogs,
                     "counters": m.counters,
                     "refusals": m.refusals,
                     "shim": m.shim,
@@ -280,10 +289,20 @@ impl Status {
         })
     }
 
-    pub fn listening(&self, owner: usize, mut ports: Vec<u16>) -> io::Result<()> {
+    /// The `(port, backlog)` of each listener of `owner`.
+    pub fn listening(&self, owner: usize, listeners: Vec<(u16, usize)>) -> io::Result<()> {
+        let mut ports: Vec<u16> = listeners.iter().map(|&(port, _)| port).collect();
         ports.sort_unstable();
         ports.dedup();
-        self.update(|s| s.members[owner].listening = ports)
+        let backlogs = listeners
+            .into_iter()
+            .map(|(port, backlog)| (port.to_string(), backlog.into()))
+            .collect();
+        self.update(|s| {
+            let member = &mut s.members[owner];
+            member.listening = ports;
+            member.backlogs = backlogs;
+        })
     }
 
     /// The file whose token requests a snapshot.
@@ -314,6 +333,7 @@ impl Status {
             let member = &mut s.members[owner];
             member.state = "finished";
             member.listening.clear();
+            member.backlogs.clear();
             member.counters = counters;
             member.refusals = refusals;
             member.shim = shim;
@@ -407,7 +427,7 @@ mod tests {
             .running(1, 4096, tcp_segmentation(Some(tso)))
             .unwrap();
         status.running(0, 2048, tcp_segmentation(None)).unwrap();
-        status.listening(1, vec![80, 22, 80]).unwrap();
+        status.listening(1, vec![(80, 0), (22, 4096)]).unwrap();
         let second = read();
         assert_eq!(second["members"][1]["state"], "running");
         assert_eq!(second["members"][1]["max_buffer_bytes"], 4096);
@@ -418,6 +438,11 @@ mod tests {
         assert_eq!(second["members"][0]["tcp_segmentation"], Value::Null);
         assert_eq!(second["members"][1]["listening"], json!([22, 80]));
         assert_eq!(second["members"][0]["listening"], json!([]));
+        assert_eq!(
+            second["members"][1]["backlogs"],
+            json!({"22": 4096, "80": 0})
+        );
+        assert_eq!(second["members"][0]["backlogs"], json!({}));
         let ntcp = ntcp_native::Counters {
             handoffs_dropped: 3,
             listen_drops: 2,
@@ -446,6 +471,7 @@ mod tests {
         let third = read();
         assert_eq!(third["members"][1]["state"], "finished");
         assert_eq!(third["members"][1]["listening"], json!([]));
+        assert_eq!(third["members"][1]["backlogs"], json!({}));
         assert_eq!(third["members"][1]["counters"]["handoffs_dropped"], 3);
         assert_eq!(third["members"][1]["counters"]["listen_drops"], 2);
         assert_eq!(third["members"][1]["counters"]["listen_overflows"], 0);

@@ -53,7 +53,8 @@ pub fn of(error: &Error) -> i32 {
         Error::InvalidConfig(_) => libc::EINVAL,
         Error::InvalidHandle => libc::EBADF,
         // The fixed connection or listener table is full, or no
-        // ephemeral port is free.
+        // ephemeral port is free to the peer (ports are shared across
+        // peers).
         Error::Capacity => libc::EMFILE,
         Error::TimeWentBackwards => libc::EINVAL,
         Error::WouldBlock(_) => libc::EAGAIN,

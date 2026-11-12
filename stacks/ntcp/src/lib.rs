@@ -36,6 +36,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// Packets each owner's handoff inbox holds on the loopback link.
 const LOOPBACK_INBOX: usize = 1024;
 
+/// Flows of each owner's share that other owners may hold at once, having
+/// taken their SYNs while it did not listen on their port yet (or anew) and
+/// another owner did: a quarter of an owner's default max_connections. The
+/// table is preallocated, two 16-octet entries per flow (8 KiB per owner).
+/// A SYN beyond it is dropped, as by a full listen queue, and resent.
+const REDIRECTED_FLOWS: usize = 256;
+
 /// What owner i takes at ntcp_mux_thread_init.
 enum Seed {
     Loopback(UnixDatagram),
@@ -74,7 +81,8 @@ struct Current {
 }
 
 impl Current {
-    /// Publish the ports the owner listens on, if they changed.
+    /// Publish the ports the owner listens on and their backlogs, if they
+    /// changed.
     fn publish_listening(&mut self) -> owner::Result<()> {
         if !self.owner.take_listeners_changed() {
             return Ok(());
@@ -83,7 +91,7 @@ impl Current {
             return Ok(());
         };
         status
-            .listening(self.index, self.owner.listening_ports())
+            .listening(self.index, self.owner.listening())
             .map_err(|e| {
                 diagnose(
                     &format!("status file {}", status.path().display()),
@@ -278,6 +286,7 @@ fn shared_flows(
             members,
             inbox_packets,
             packet_bytes: packet_bytes(config),
+            redirected_flows: REDIRECTED_FLOWS,
         },
     )
     .map_err(|e| (errno::of(&e), format!("ntcp shared flows: {e}")))

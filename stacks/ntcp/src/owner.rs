@@ -63,6 +63,10 @@ pub const CONNECT_PORTS: RangeInclusive<u16> = 49152..=60999;
 /// apart from ntcp's own.
 const BIND_PORTS: RangeInclusive<u16> = 61000..=65535;
 
+/// Linux's default net.core.somaxconn (since 5.4), which __sys_listen
+/// clamps a listen backlog to.
+const SOMAXCONN: u32 = 4096;
+
 /// The most descriptors an owner holds at once.
 const MAX_DESCRIPTORS: usize = 1 << 20;
 
@@ -115,6 +119,8 @@ struct Socket {
     local: Option<SocketAddrV4>,
     /// bind(port 0) picked `local`'s port.
     picked_port: bool,
+    /// A listener's backlog as ntcp took it (after the clamp of listen).
+    backlog: usize,
     peer: Option<SocketAddrV4>,
     nodelay: bool,
     reuseaddr: bool,
@@ -144,6 +150,7 @@ impl Socket {
             state: State::Fresh,
             local: None,
             picked_port: false,
+            backlog: 0,
             peer: None,
             nodelay: false,
             reuseaddr: false,
@@ -333,12 +340,12 @@ impl Owner {
         std::mem::take(&mut self.listeners_changed)
     }
 
-    /// The local ports this owner listens on.
-    pub fn listening_ports(&self) -> Vec<u16> {
+    /// The local port and backlog of each listener of this owner.
+    pub fn listening(&self) -> Vec<(u16, usize)> {
         self.listeners
             .values()
             .filter_map(|&fd| match &self.descriptors[fd] {
-                Some(Descriptor::Socket(s)) => s.local.map(|a| a.port()),
+                Some(Descriptor::Socket(s)) => s.local.map(|a| (a.port(), s.backlog)),
                 _ => None,
             })
             .collect()
@@ -768,10 +775,12 @@ impl Owner {
             socket.local = Some(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
             socket.picked_port = true;
         }
-        // As Linux clamps it to somaxconn.
-        let backlog = usize::try_from(backlog)
-            .unwrap_or(0)
-            .clamp(1, self.max_connections);
+        // As Linux's __sys_listen compares it as unsigned against somaxconn:
+        // a negative backlog is the largest, and 0 stays 0, for which ntcp
+        // still holds one connection in each of the listener's SYN and
+        // accept queues (backlog + 1). ntcp refuses one beyond its
+        // connection limit.
+        let backlog = ((backlog as u32).min(SOMAXCONN) as usize).min(self.max_connections);
         // A port bind picked may be one an earlier connection still holds in
         // ntcp: pick another.
         let mut attempts = usize::from(BIND_PORTS.end() - BIND_PORTS.start()) + 1;
@@ -800,7 +809,9 @@ impl Owner {
         };
         self.listeners.insert(listener, fd);
         self.listeners_changed = true;
-        self.socket_mut(fd)?.state = State::Listening(listener);
+        let socket = self.socket_mut(fd)?;
+        socket.state = State::Listening(listener);
+        socket.backlog = backlog;
         Ok(0)
     }
 
