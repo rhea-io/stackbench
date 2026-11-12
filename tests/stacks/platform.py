@@ -10,13 +10,14 @@ every resource it creates, which its cleanup releases in reverse order:
 
 It also reads what the case records of the VFs: their offload state
 (offload_state(), read-only) and, for a kernel stack's server, pins the
-server VF's completion IRQs to the owners' CPUs (pin_queue_irqs()).
+server VF's completion IRQs to the owners' CPUs (pin_queue_irqs()); for every stack it
+pins the client VF's IRQs to the load's CPUs (pin_client_irqs()).
 """
 import json
 import re
 
-from . import (DPDK, HUGEPAGE_MOUNTS, HUGEPAGES, PREFIX, RDMA_MODULES, SERVER_ADDRESS, StackError, native_owners,
-               require)
+from . import (DPDK, HUGEPAGE_MOUNTS, HUGEPAGES, PREFIX, RDMA_MODULES, SERVER_ADDRESS, StackError, cpu_list,
+               native_owners, require)
 from .native import MTCP_NAMESPACE, MTCP_PORT
 
 GVISOR_OFFLOADS = ("tso", "gso", "gro", "lro")
@@ -25,6 +26,8 @@ OFFLOAD_FEATURES = {"tso": "tcp-segmentation-offload", "gso": "generic-segmentat
 CALADAN_SYSCTLS = ("vm.max_map_count=16777216", "kernel.shm_rmid_forced=1")
 # A /proc/interrupts line of an mlx5 completion vector: IRQ, channel, PCI address.
 COMPLETION_IRQ = re.compile(r"^\s*(\d+):.*\smlx5_comp(\d+)@pci:(\S+)\s*$")
+# A /proc/interrupts line of an mlx5 async vector: IRQ, its name, PCI address.
+ASYNC_IRQ = re.compile(r"^\s*(\d+):.*\s(mlx5_async\d+)@pci:(\S+)\s*$")
 
 
 def offloads_off(guest, interface, offloads, prefix=()):
@@ -51,13 +54,18 @@ def offload_state(guest, interface, prefix=()):
     return features
 
 
+def msi_vectors(guest, pci):
+    """The MSI vectors (IRQs) of the device at <pci>, from its msi_irqs."""
+    msi = guest.path(f"/sys/bus/pci/devices/{pci}/msi_irqs")
+    require(msi.is_dir(), f"{pci} has no msi_irqs")
+    return {int(entry.name) for entry in msi.iterdir()}
+
+
 def completion_irqs(guest, pci):
     """The mlx5 completion IRQs of the device at <pci>, {channel: IRQ}, from
     /proc/interrupts, each one of the device's MSI vectors (its msi_irqs) and
     their channels numbered 0 to n-1."""
-    msi = guest.path(f"/sys/bus/pci/devices/{pci}/msi_irqs")
-    require(msi.is_dir(), f"{pci} has no msi_irqs")
-    vectors = {int(entry.name) for entry in msi.iterdir()}
+    vectors = msi_vectors(guest, pci)
     found = {}
     for line in guest.path("/proc/interrupts").read_text().splitlines():
         match = COMPLETION_IRQ.match(line)
@@ -84,15 +92,60 @@ def pin_queue_irqs(guest, pci, cpus):
     pinned = {}
     for channel, irq in sorted(irqs.items()):
         cpu = cpus[channel % len(cpus)]
-        path = guest.path(f"/proc/irq/{irq}/smp_affinity_list")
-        try:
-            path.write_text(f"{cpu}\n")
-            now = path.read_text().strip()
-        except OSError as error:
-            raise StackError(f"IRQ {irq} (mlx5_comp{channel}): pinning to CPU {cpu}: {error}") from None
-        require(now == str(cpu), f"IRQ {irq} (mlx5_comp{channel}): smp_affinity_list is {now!r} after writing {cpu}")
+        pin_irq(guest, irq, f"mlx5_comp{channel}", [cpu])
         pinned[str(irq)] = dict(channel=channel, cpu=cpu)
     return pinned
+
+
+def async_irq(guest, pci):
+    """The one mlx5 async IRQ of the device at <pci>, (IRQ, name), one of its MSI vectors."""
+    vectors = msi_vectors(guest, pci)
+    found = [(int(match.group(1)), match.group(2)) for match in map(ASYNC_IRQ.match,
+                                                                     guest.path("/proc/interrupts").read_text().splitlines())
+             if match and match.group(3) == pci]
+    require(len(found) == 1, f"{pci}: mlx5 async IRQs {found} in /proc/interrupts, not one")
+    (irq, name), = found
+    require(irq in vectors, f"{pci}: IRQ {irq} ({name}) is not one of its MSI vectors")
+    return irq, name
+
+
+def pin_client_irqs(guest, pci, cpus):
+    """Pin the IRQs of the client VF at <pci> to the load's <cpus>: completion vector k
+    (channel k) to cpus[k], as many vectors as CPUs, else it fails; its async vector to all
+    of <cpus>. Each write is read back. Returns ({IRQ: {name, channel, cpu}}, {IRQ: {name,
+    cpus}}) of the completion and the async vectors."""
+    irqs = completion_irqs(guest, pci)
+    require(len(irqs) == len(cpus), f"{pci}: {len(irqs)} completion IRQs for {len(cpus)} load CPUs {cpus}")
+    pinned = {}
+    for channel, irq in sorted(irqs.items()):
+        pin_irq(guest, irq, f"mlx5_comp{channel}", [cpus[channel]])
+        pinned[str(irq)] = dict(name=f"mlx5_comp{channel}@pci:{pci}", channel=channel, cpu=cpus[channel])
+    irq, name = async_irq(guest, pci)
+    pin_irq(guest, irq, name, cpus)
+    return pinned, {str(irq): dict(name=f"{name}@pci:{pci}", cpus=list(cpus))}
+
+
+def pin_irq(guest, irq, name, cpus):
+    """Write <cpus> to IRQ <irq>'s (<name>) smp_affinity_list and read it back: it must
+    name exactly <cpus>."""
+    text = cpu_list(cpus)
+    path = guest.path(f"/proc/irq/{irq}/smp_affinity_list")
+    try:
+        path.write_text(f"{text}\n")
+        now = path.read_text().strip()
+    except OSError as error:
+        raise StackError(f"IRQ {irq} ({name}): pinning to CPU{'s' if len(cpus) > 1 else ''} {text}: {error}") from None
+    require(cpu_set(now) == set(cpus), f"IRQ {irq} ({name}): smp_affinity_list is {now!r} after writing {text}")
+
+
+def cpu_set(text):
+    """The CPUs of a CPU list as the kernel prints it ('0-2,5')."""
+    cpus = set()
+    for part in text.split(","):
+        first, _, last = part.partition("-")
+        require(first.isdecimal() and (last.isdecimal() or not last), f"unreadable CPU list {text!r}")
+        cpus.update(range(int(first), int(last or first) + 1))
+    return cpus
 
 
 def irq_affinity(guest, irqs):

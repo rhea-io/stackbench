@@ -12,7 +12,8 @@ import time
 import unittest
 from unittest import mock
 
-from selftest.support import SERVER_IRQS, TESTS, FakeGuest, case_spec, guest_root, interrupts
+from selftest.support import (CLIENT_IRQS, SERVER_IRQS, TESTS, FakeGuest, case_spec, guest_root, interrupts,
+                               mlx5_lines)
 
 import case
 import plugin
@@ -422,6 +423,94 @@ class VfIrqAndOffloadTest(CaseTestBase):
         record = self.run_case(case_spec("linux", 2), Moving())
         self.assertFalse(record["passed"])
         self.assertIn("server VF IRQ 42 moved to CPUs 9 during the client phase (pinned to 1)", record["problems"])
+
+    def test_pinning_the_client_vfs_irqs_to_the_load_cpus(self):
+        guest = self.guest()
+        pci, peer = "0000:00:04.0", list(range(9, 16))
+        pinned, async_ = case.stack_platform.pin_client_irqs(guest, pci, peer)
+        completions = CLIENT_IRQS["completions"]
+        self.assertEqual(pinned, {str(irq): dict(name=f"mlx5_comp{k}@pci:{pci}", channel=k, cpu=9 + k)
+                                  for k, irq in enumerate(completions)})
+        self.assertEqual(async_, {"60": dict(name=f"mlx5_async0@pci:{pci}", cpus=peer)})
+        self.assertEqual([self.affinity(irq) for irq in completions], [str(cpu) for cpu in peer])
+        self.assertEqual(self.affinity(60), "9,10,11,12,13,14,15")
+        # the server VF's are left alone
+        self.assertEqual({self.affinity(irq) for irq in (SERVER_IRQS["async_"], *SERVER_IRQS["completions"])},
+                         {"0-16"})
+        self.assertEqual(case.stack_platform.cpu_set("9-11,13"), {9, 10, 11, 13})
+
+    def test_client_irqs_that_do_not_match_the_load_cpus_fail(self):
+        pci = "0000:00:04.0"
+
+        def broken(lines, why, cpus=range(9, 16)):
+            (self.root / "proc/interrupts").write_text(interrupts(self.PCI, 40, (41,), lines))
+            with self.assertRaisesRegex(stacks.StackError, why):
+                case.stack_platform.pin_client_irqs(self.guest(), pci, list(cpus))
+        broken(mlx5_lines(pci, 60, range(61, 67)), r"6 completion IRQs for 7 load CPUs \[9, 10, 11, 12, 13, 14, 15\]")
+        broken(mlx5_lines(pci, 60, range(61, 68)), "7 completion IRQs for 8 load CPUs", cpus=range(8, 16))
+        no_async = mlx5_lines(pci, 60, range(61, 68))[1:]
+        broken(no_async, r"mlx5 async IRQs \[\] in /proc/interrupts, not one")
+        two = [*mlx5_lines(pci, 60, range(61, 68)), f" 69:  0  0  PCI-MSIX  9-edge  mlx5_async1@pci:{pci}"]
+        broken(two, "not one")
+        foreign = [f" 70:  0  0  PCI-MSIX  0-edge  mlx5_async0@pci:{pci}", *no_async]
+        broken(foreign, r"IRQ 70 \(mlx5_async0\) is not one of its MSI vectors")
+
+        class Ignoring(type(self.root)):
+            def write_text(self, *_):
+                return 0
+        (self.root / "proc/interrupts").write_text(interrupts(self.PCI, 40, (41,), mlx5_lines(pci, 60, range(61, 68))))
+        guest = self.guest()
+        real = guest.path
+        guest.path = lambda text: Ignoring(real(text)) if "irq/60/" in text else real(text)
+        with self.assertRaisesRegex(stacks.StackError, "IRQ 60 \\(mlx5_async0\\): smp_affinity_list is '0-16' after "
+                                                       "writing 9,10,11,12,13,14,15"):
+            case.stack_platform.pin_client_irqs(guest, pci, list(range(9, 16)))
+
+    def test_every_case_pins_the_client_vfs_irqs_and_checks_them_after_the_client_phase(self):
+        self.hugepages("iip")
+        for stack in ("linux", "iip"):
+            with self.subTest(stack=stack):
+                self.out = self.tmp / f"out-{stack}"
+                record = self.run_case(case_spec(stack, 2), FakePlugin(LISTENER if stack == "linux" else NO_SOCKET))
+                self.assertTrue(record["passed"], record)
+                irqs = record["client_irqs"]
+                self.assertEqual(irqs["cpus"], list(range(9, 16)))
+                self.assertEqual([(p["channel"], p["cpu"]) for p in irqs["pinned"].values()],
+                                 [(k, 9 + k) for k in range(7)])
+                self.assertEqual(irqs["async"], {"60": dict(name="mlx5_async0@pci:0000:00:04.0",
+                                                            cpus=list(range(9, 16)))})
+                self.assertEqual(irqs["after_client"], {**{irq: str(p["cpu"]) for irq, p in irqs["pinned"].items()},
+                                                        "60": "9,10,11,12,13,14,15"})
+                # pinned after the client VF's queues are set
+                calls = self.system.calls
+                self.assertIn(["ip", "netns", "exec", case.CLIENT_NAMESPACE, "ethtool", "-L", "enp0s4", "combined",
+                               str(case.CLIENT_QUEUES)], calls)
+
+    def test_a_client_irq_moved_during_the_client_phase_fails_the_case(self):
+        root = self.root
+
+        class Moving(FakePlugin):
+            def client(self, ctx):
+                (root / "proc/irq/62/smp_affinity_list").write_text("1\n")
+                (root / "proc/irq/60/smp_affinity_list").write_text("9-14\n")
+                return super().client(ctx)
+
+        record = self.run_case(case_spec("linux", 2), Moving())
+        self.assertFalse(record["passed"])
+        self.assertIn("client VF IRQ 62 moved to CPUs 1 during the client phase (pinned to 10)", record["problems"])
+        self.assertIn("client VF IRQ 60 moved to CPUs 9-14 during the client phase (pinned to 9,10,11,12,13,14,15)",
+                      record["problems"])
+
+        class Compact(FakePlugin):
+            def client(self, ctx):
+                (root / "proc/irq/60/smp_affinity_list").write_text("9-15\n")
+                return super().client(ctx)
+
+        # the kernel's compact form of the same CPUs is no move
+        self.out = self.tmp / "out-compact"
+        record = self.run_case(case_spec("linux", 2), Compact())
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(record["client_irqs"]["after_client"]["60"], "9-15")
 
     def test_missing_completion_irqs_fail_a_linux_case_loudly(self):
         (self.root / "proc/interrupts").write_text(interrupts(self.PCI, 40, (41,)))

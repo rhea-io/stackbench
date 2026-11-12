@@ -102,20 +102,27 @@ VF_DEVICE = "0x101e"
 
 # The server VF's mlx5 IRQs in a guest_root: its async vector, then completion vectors 0 to 7.
 SERVER_IRQS = dict(async_=40, completions=tuple(range(41, 49)))
+# The client VF's: its async vector, then one completion vector per queue (case.CLIENT_QUEUES).
+CLIENT_IRQS = dict(async_=60, completions=tuple(range(61, 68)))
 # The guest's CPUs (stacks.roles places every role on 0 to 16).
 GUEST_CPUS = range(17)
 
 
+def mlx5_lines(pci, async_irq, completions):
+    """The /proc/interrupts lines (two CPUs) of <pci>'s mlx5 async and completion IRQs."""
+    lines = [f" {async_irq}:  1  0  PCI-MSIX-{pci}   0-edge      mlx5_async0@pci:{pci}"]
+    return lines + [f" {irq}:  5  7  PCI-MSIX-{pci}  {k + 1}-edge      mlx5_comp{k}@pci:{pci}"
+                    for k, irq in enumerate(completions)]
+
+
 def interrupts(pci, async_irq, completions, other=()):
     """A /proc/interrupts of two CPUs with <pci>'s mlx5 async and completion IRQs and <other> lines."""
-    lines = ["           CPU0       CPU1", f" {async_irq}:  1  0  PCI-MSIX-{pci}   0-edge      mlx5_async0@pci:{pci}"]
-    lines += [f" {irq}:  5  7  PCI-MSIX-{pci}  {k + 1}-edge      mlx5_comp{k}@pci:{pci}"
-              for k, irq in enumerate(completions)]
+    lines = ["           CPU0       CPU1", *mlx5_lines(pci, async_irq, completions)]
     return "\n".join([*lines, *other, "NMI:  0  0   Non-maskable interrupts"]) + "\n"
 
 
 def guest_root(root, server="enp0s3", client="enp0s4", driver="mlx5_core", macs=(SERVER_MAC, CLIENT_MAC)):
-    """A guest /sys with both VFs at their PCI addresses, the server VF's MSI-X IRQs in /proc, the
+    """A guest /sys with both VFs at their PCI addresses, both VFs' MSI-X IRQs in /proc, the
     GUEST_CPUS' /proc/stat and /proc/schedstat (idle, unchanging), and the other paths the case phase
     touches."""
     root = Path(root)
@@ -131,18 +138,17 @@ def guest_root(root, server="enp0s3", client="enp0s4", driver="mlx5_core", macs=
         (root / "proc/sys/net/ipv6/conf" / interface).mkdir(parents=True)
     for directory in ("run/netns", "dev/infiniband", "dev/shm", "sys/module"):
         (root / directory).mkdir(parents=True, exist_ok=True)
-    server_pci, irqs = "0000:00:03.0", (SERVER_IRQS["async_"], *SERVER_IRQS["completions"])
-    (root / "sys/bus/pci/devices" / server_pci / "msi_irqs").mkdir()
-    for irq in irqs:
-        (root / "sys/bus/pci/devices" / server_pci / "msi_irqs" / str(irq)).write_text("msix\n")
-        (root / f"proc/irq/{irq}").mkdir(parents=True)
-        (root / f"proc/irq/{irq}/smp_affinity_list").write_text("0-16\n")
-    (root / "proc/irq/60").mkdir(parents=True)
-    (root / "proc/irq/60/smp_affinity_list").write_text("9-15\n")
-    # the client VF's completion IRQ is no server IRQ
+    server_pci, client_pci = "0000:00:03.0", "0000:00:04.0"
+    for pci, irqs in ((server_pci, SERVER_IRQS), (client_pci, CLIENT_IRQS)):
+        (root / "sys/bus/pci/devices" / pci / "msi_irqs").mkdir()
+        for irq in (irqs["async_"], *irqs["completions"]):
+            (root / "sys/bus/pci/devices" / pci / "msi_irqs" / str(irq)).write_text("msix\n")
+            (root / f"proc/irq/{irq}").mkdir(parents=True)
+            (root / f"proc/irq/{irq}/smp_affinity_list").write_text("0-16\n")
+    # the client VF's completion IRQs are no server IRQs
     (root / "proc/interrupts").write_text(interrupts(server_pci, SERVER_IRQS["async_"], SERVER_IRQS["completions"],
-                                                     [" 60:  0  0  PCI-MSIX-0000:00:04.0  1-edge  "
-                                                      "mlx5_comp0@pci:0000:00:04.0"]))
+                                                     mlx5_lines(client_pci, CLIENT_IRQS["async_"],
+                                                                CLIENT_IRQS["completions"])))
     (root / "proc/stat").write_text("cpu  0 0 0 1700 0 0 0 0 0 0\n" + "".join(
         f"cpu{cpu} 0 0 0 100 0 0 0 0 0 0\n" for cpu in GUEST_CPUS))
     (root / "proc/schedstat").write_text("version 16\ntimestamp 4295000000\n" + "".join(
@@ -258,8 +264,8 @@ def perf_script(samples):
     return "\n".join(lines) + "\n"
 
 
-__all__ = ["AGENT", "Failure", "FakeCommands", "FakeGuest", "FakeProc", "SERVER_IRQS", "TESTS", "case_spec",
-           "guest_root", "interrupts", "perf_script", "spec", "store"]
+__all__ = ["AGENT", "CLIENT_IRQS", "Failure", "FakeCommands", "FakeGuest", "FakeProc", "SERVER_IRQS", "TESTS",
+           "case_spec", "guest_root", "interrupts", "mlx5_lines", "perf_script", "spec", "store"]
 
 
 # ---------------------------------------------------------------------------

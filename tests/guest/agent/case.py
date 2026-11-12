@@ -8,9 +8,11 @@ this phase. It
   2. moves the client VF into its own network namespace with CLIENT_ADDRESS,
      gives the server VF SERVER_ADDRESS and checks reachability, records both
      VFs' offloads (ethtool -k, read-only) and, for the kernel stack with an
-     owner count, pins the server VF's completion IRQs to the owners' CPUs
-     (checked again after the client phase); userspace stacks then lose the
-     kernel address (their native configuration has it);
+     owner count, pins the server VF's completion IRQs to the owners' CPUs;
+     for every stack it pins the client VF's completion IRQs one per peer CPU
+     and its async IRQ to all of them (both VFs' pins checked again after the
+     client phase); userspace stacks then lose the kernel address (their
+     native configuration has it);
   3. sets up the stack's platform, writes its native configuration, runs the
      plugin's before_daemon and starts the stack's daemon, ready, before the
      server (tests/stacks/);
@@ -376,6 +378,10 @@ class CaseRunner:
             cpus = stacks.roles(self.stack, self.case["native_owners"])["target"]
             pinned = stack_platform.pin_queue_irqs(self.system, vfs["server"]["pci"], cpus)
             self.record["server_irqs"] = dict(cpus=cpus, pinned=pinned)
+        # The client VF's completions on the load's CPUs, not the server's.
+        peer = stacks.roles(self.stack, self.case["native_owners"])["peer"]
+        pinned, async_ = stack_platform.pin_client_irqs(self.system, vfs["client"]["pci"], peer)
+        self.record["client_irqs"] = {"cpus": peer, "pinned": pinned, "async": async_}
         if self.stack not in stacks.KERNEL_SOCKETS:
             call(["ip", "addr", "del", f"{self.net['server']}/{self.net['prefix']}", "dev", server], "ip-addr")
 
@@ -451,14 +457,23 @@ class CaseRunner:
         return proc
 
     def irqs_still_pinned(self):
-        """Problems if a pinned IRQ of the server VF moved during the client phase."""
+        """Problems if a pinned IRQ of either VF moved during the client phase."""
+        problems = []
         irqs = self.record.get("server_irqs")
-        if irqs is None:
-            return []
-        now = stack_platform.irq_affinity(self.system, irqs["pinned"])
-        irqs["after_client"] = now
-        return [f"server VF IRQ {irq} moved to CPUs {now[irq]} during the client phase (pinned to {pin['cpu']})"
-                for irq, pin in irqs["pinned"].items() if now[irq] != str(pin["cpu"])]
+        if irqs is not None:
+            now = stack_platform.irq_affinity(self.system, irqs["pinned"])
+            irqs["after_client"] = now
+            problems += [f"server VF IRQ {irq} moved to CPUs {now[irq]} during the client phase (pinned to "
+                         f"{pin['cpu']})" for irq, pin in irqs["pinned"].items() if now[irq] != str(pin["cpu"])]
+        client = self.record["client_irqs"]
+        expected = {irq: [pin["cpu"]] for irq, pin in client["pinned"].items()}
+        expected.update({irq: pin["cpus"] for irq, pin in client["async"].items()})
+        now = stack_platform.irq_affinity(self.system, expected)
+        client["after_client"] = now
+        problems += [f"client VF IRQ {irq} moved to CPUs {now[irq]} during the client phase (pinned to "
+                     f"{stacks.cpu_list(cpus)})" for irq, cpus in expected.items()
+                     if stack_platform.cpu_set(now[irq]) != set(cpus)]
+        return problems
 
     def server_ready(self):
         """Whether the server serves: every owner listens on the plugin's ports, as
