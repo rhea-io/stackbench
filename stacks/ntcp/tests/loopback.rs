@@ -3177,8 +3177,23 @@ fn the_shim_counts_its_deferred_writes_and_the_events_of_each_epoll_wait() {
     }
     let end = status(&path);
     let shim = &end["members"][0]["shim"];
+    assert!(
+        shim["spin_ns"].as_u64().unwrap() <= shim["wait_ns"].as_u64().unwrap(),
+        "{shim}"
+    );
+    let mut counts = shim.clone();
+    for timed in [
+        "wait_ns",
+        "spin_ns",
+        "drives_flush",
+        "drives_service",
+        "polls_empty",
+        "run_ns",
+    ] {
+        counts.as_object_mut().unwrap().remove(timed);
+    }
     assert_eq!(
-        *shim,
+        counts,
         serde_json::json!({
             "epoll_waits": waits.iter().filter(|&&n| n > 0).count(),
             "empty_epoll_waits": waits.iter().filter(|&&n| n == 0).count(),
@@ -3195,6 +3210,229 @@ fn the_shim_counts_its_deferred_writes_and_the_events_of_each_epoll_wait() {
     // The peer waited in no epoll_wait.
     assert_eq!(end["members"][1]["shim"]["epoll_waits"], 0);
     assert_eq!(end["members"][1]["shim"]["empty_epoll_waits"], 0);
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// This owner thread's (owner `owner`'s) shim counts from a counter
+/// snapshot `token` of the status file at `path` it answers itself: it
+/// syncs, a full drive each (it must have no deferred writes), until its
+/// answer is there. Returns the counts as they were before those syncs and
+/// as they are after them (the answering drive is the last, which the
+/// snapshot counts), without the empty polls, which the syncs' are not
+/// told apart from.
+fn own_shim(
+    path: &std::path::Path,
+    owner: usize,
+    token: &str,
+) -> (serde_json::Value, serde_json::Value) {
+    let request = format!("{}.snapshot", path.display());
+    std::fs::write(format!("{request}.tmp"), token).unwrap();
+    std::fs::rename(format!("{request}.tmp"), &request).unwrap();
+    let start = Instant::now();
+    let mut syncs = 0;
+    loop {
+        assert_eq!(ntcp_mux_sync(), 0);
+        syncs += 1;
+        let now = status(path);
+        let snapshot = &now["members"][owner]["snapshot"];
+        if snapshot["token"] == token {
+            std::fs::remove_file(&request).unwrap();
+            let mut after = snapshot["shim"].clone();
+            after.as_object_mut().unwrap().remove("polls_empty");
+            let mut before = after.clone();
+            before["drives_service"] = (after["drives_service"].as_u64().unwrap() - syncs).into();
+            return (before, after);
+        }
+        assert!(start.elapsed() < PATIENCE, "unanswered snapshot: {now}");
+    }
+}
+
+/// The growth of each count of shim counts `before` to `after`, nested
+/// ones (events_per_wait) alike.
+fn shim_growth(before: &serde_json::Value, after: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match (before, after) {
+        (Value::Object(old), Value::Object(new)) => {
+            assert_eq!(
+                old.keys().collect::<Vec<_>>(),
+                new.keys().collect::<Vec<_>>()
+            );
+            Value::Object(
+                new.iter()
+                    .map(|(k, v)| (k.clone(), shim_growth(&old[k], v)))
+                    .collect(),
+            )
+        }
+        (old, new) => Value::from(new.as_u64().unwrap() - old.as_u64().unwrap()),
+    }
+}
+
+#[test]
+fn the_shim_counts_the_time_and_the_drives_of_each_epoll_wait() {
+    const LISTENER: u64 = 100;
+    let path = status_path("spin");
+    let config = shared(1, 8, &path);
+    let (ready_tx, ready_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    let (sent_tx, sent_rx) = channel();
+    let (replied_tx, replied_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    let (phases_tx, phases_rx) = channel();
+    let status_file = path.clone();
+    owners_config(
+        "spin",
+        &config,
+        vec![
+            Box::new(move || {
+                let path = status_file;
+                let listener = tcp_socket(libc::SOCK_NONBLOCK);
+                assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, 7106), 0);
+                assert_eq!(ntcp_mux_listen(listener, 16), 0);
+                let epfd = ntcp_mux_epoll_create();
+                assert!(epfd >= 0);
+                assert_eq!(
+                    epoll_ctl(epfd, libc::EPOLL_CTL_ADD, listener, EPOLLIN, LISTENER),
+                    0
+                );
+                ready_tx.send(()).unwrap();
+                let mut accepted = Vec::new();
+                let start = Instant::now();
+                while accepted.len() < 2 {
+                    if !epoll_wait(epfd, 100).is_empty() {
+                        loop {
+                            let (new, _) = accept(listener, libc::SOCK_NONBLOCK);
+                            if new == -libc::EAGAIN {
+                                break;
+                            }
+                            assert!(new >= 0, "accept: {new}");
+                            accepted.push(new);
+                        }
+                    }
+                    assert!(start.elapsed() < PATIENCE, "accepted {accepted:?}");
+                }
+                assert_eq!(accepted.len(), 2);
+                for (index, &fd) in accepted.iter().enumerate() {
+                    assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
+                    assert_eq!(
+                        epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLIN, index as u64),
+                        0
+                    );
+                }
+                // Idle: nothing arrives while a timed wait waits.
+                let idle = own_shim(&path, 0, "idle");
+                let start = Instant::now();
+                assert!(epoll_wait(epfd, 50).is_empty());
+                let elapsed = start.elapsed().as_nanos() as u64;
+                let ready = own_shim(&path, 0, "ready");
+                // Both requests are in before the wait: its first drive
+                // receives them.
+                go_tx.send(()).unwrap();
+                sent_rx.recv().unwrap();
+                let found = epoll_wait(epfd, 1000);
+                assert_eq!(found.len(), 2, "{found:?}");
+                let woken = own_shim(&path, 0, "woken");
+                // A reply each: the first is driven at once, the second
+                // waits for the next epoll_wait's flush.
+                for ((_, index), reply) in found.into_iter().zip([b"A", b"B"]) {
+                    let fd = accepted[index as usize];
+                    let mut byte = [0; 1];
+                    assert_eq!(read(fd, &mut byte), 1);
+                    assert_eq!(write(fd, reply), 1);
+                }
+                assert!(epoll_wait(epfd, 0).is_empty());
+                let replied = own_shim(&path, 0, "replied");
+                replied_tx.send(()).unwrap();
+                pump(&done_rx);
+                for fd in accepted {
+                    assert_eq!(ntcp_mux_close(fd), 0);
+                }
+                assert_eq!(ntcp_mux_close(listener), 0);
+                assert_eq!(ntcp_mux_close(epfd), 0);
+                phases_tx
+                    .send((idle, ready, woken, replied, elapsed))
+                    .unwrap();
+            }),
+            Box::new(move || {
+                ready_rx.recv().unwrap();
+                let fds: Vec<i32> = (0..2)
+                    .map(|i| {
+                        let fd = tcp_socket(0);
+                        assert_eq!(connect(fd, A, 7106), 0, "connection {i}");
+                        fd
+                    })
+                    .collect();
+                go_rx.recv().unwrap();
+                assert_eq!(write(fds[0], b"a"), 1);
+                assert_eq!(write(fds[1], b"b"), 1);
+                assert_eq!(ntcp_mux_sync(), 0);
+                sent_tx.send(()).unwrap();
+                replied_rx.recv().unwrap();
+                let mut replies = [read_exact(fds[0], 1), read_exact(fds[1], 1)].concat();
+                replies.sort_unstable();
+                assert_eq!(replies, b"AB");
+                for fd in fds {
+                    assert_eq!(ntcp_mux_close(fd), 0);
+                }
+                done_tx.send(()).unwrap();
+            }),
+        ],
+    );
+    let (idle, ready, woken, replied, elapsed) = phases_rx.recv().unwrap();
+    let count = |v: &serde_json::Value, name: &str| v[name].as_u64().unwrap();
+    // The idle wait spun from its first drive to its timeout, sleeping on
+    // the link between its drives.
+    let grown = shim_growth(&idle.1, &ready.0);
+    assert_eq!(count(&grown, "empty_epoll_waits"), 1, "{grown}");
+    assert_eq!(count(&grown, "epoll_waits"), 0, "{grown}");
+    assert!(count(&grown, "wait_ns") >= 50_000_000, "{grown}");
+    assert!(count(&grown, "wait_ns") <= elapsed, "{grown}, {elapsed} ns");
+    assert!(count(&grown, "spin_ns") >= 49_000_000, "{grown}");
+    assert!(
+        count(&grown, "spin_ns") <= count(&grown, "wait_ns"),
+        "{grown}"
+    );
+    assert_eq!(count(&grown, "drives_flush"), 0, "{grown}");
+    assert!(count(&grown, "drives_service") >= 2, "{grown}");
+    // The link has a descriptor: the owner slept through most of its spin,
+    // which its thread's CPU time (run_ns) leaves out.
+    assert!(
+        count(&grown, "run_ns") < count(&grown, "spin_ns") / 2,
+        "{grown}"
+    );
+    // The wake whose first drive found two events: no spin, one full
+    // drive, no flush.
+    let grown = shim_growth(&ready.1, &woken.0);
+    assert_eq!(count(&grown, "epoll_waits"), 1, "{grown}");
+    assert_eq!(grown["events_per_wait"]["2"], 1, "{grown}");
+    assert_eq!(count(&grown, "empty_epoll_waits"), 0, "{grown}");
+    assert_eq!(count(&grown, "spin_ns"), 0, "{grown}");
+    assert!(count(&grown, "wait_ns") > 0, "{grown}");
+    assert_eq!(count(&grown, "drives_service"), 1, "{grown}");
+    assert_eq!(count(&grown, "drives_flush"), 0, "{grown}");
+    // The replies: a flush drive for the first write, one for the
+    // epoll_wait's flush of the second, and that wait's full drive.
+    let grown = shim_growth(&woken.1, &replied.0);
+    assert_eq!(count(&grown, "drives_flush"), 2, "{grown}");
+    assert_eq!(count(&grown, "drives_service"), 1, "{grown}");
+    assert_eq!(count(&grown, "deferred_writes"), 1, "{grown}");
+    assert_eq!(count(&grown, "deferred_flushes"), 1, "{grown}");
+    assert_eq!(count(&grown, "empty_epoll_waits"), 1, "{grown}");
+    assert!(
+        count(&grown, "spin_ns") <= count(&grown, "wait_ns"),
+        "{grown}"
+    );
+    // The peer drove in its blocking calls and syncs but waited in no
+    // epoll_wait: none of that is waiting or spinning.
+    let end = status(&path);
+    let peer = &end["members"][1]["shim"];
+    assert!(count(peer, "drives_service") > 0, "{peer}");
+    assert!(count(peer, "drives_flush") > 0, "{peer}");
+    assert!(count(peer, "run_ns") > 0, "{peer}");
+    assert_eq!(
+        (count(peer, "wait_ns"), count(peer, "spin_ns")),
+        (0, 0),
+        "{peer}"
+    );
     std::fs::remove_file(&path).unwrap();
 }
 

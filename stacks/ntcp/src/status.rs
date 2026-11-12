@@ -22,7 +22,10 @@
 //!                                                   "4": 0, "5-8": 0,
 //!                                                   "9-16": 0, "17+": 0},
 //!                               "deferred_writes": 0,
-//!                               "deferred_flushes": 0, "aborts": 0},
+//!                               "deferred_flushes": 0, "aborts": 0,
+//!                               "wait_ns": 0, "spin_ns": 0,
+//!                               "drives_flush": 0, "drives_service": 0,
+//!                               "polls_empty": 0, "run_ns": 0},
 //!               "snapshot": null | {"token": "...", "counters": {...},
 //!                                   "refusals": {...}, "shim": {...}}},
 //!  ...]}
@@ -49,7 +52,16 @@
 //! (not the first since the last flush) and "deferred_flushes" the drives
 //! that found such writes pending and took them out; "aborts" are closes
 //! that aborted their connection (SO_LINGER on with a zero time: a reset,
-//! no TIME-WAIT).
+//! no TIME-WAIT); "wait_ns" is the time inside epoll_waits and "spin_ns"
+//! the part of it in which nothing was ready (from an epoll_wait's first
+//! service drive to the one that found what it returned, or to its
+//! timeout; on a busy-polled backend all of it runs, on one with a
+//! descriptor it includes the sleeps); "drives_flush" are the drives with
+//! the flush budget (transmit only), "drives_service" the full ones, and
+//! "polls_empty" those full drives that received no packet from the
+//! backend; "run_ns" is the owner thread's CPU time when the counts were
+//! taken (CLOCK_THREAD_CPUTIME_ID, read then only), so that its growth
+//! less spin_ns's is the owner's work on a busy-polled backend.
 //!
 //! "flush" is the configuration's flush mode (config.rs Flush): "deferred",
 //! the default, or "immediate", a diagnostic that drives every accepted
@@ -178,8 +190,9 @@ pub fn refusals(refusals: crate::owner::Refusals) -> Value {
     json!({"emfile": refusals.emfile, "enomem": refusals.enomem})
 }
 
-/// An owner's shim counts as the status file names them.
-pub fn shim(shim: crate::owner::Shim) -> Value {
+/// An owner's shim counts as the status file names them, with `run_ns`,
+/// its thread's CPU time when they were taken.
+pub fn shim(shim: crate::owner::Shim, run_ns: u64) -> Value {
     let events: Map<String, Value> = crate::owner::EVENT_BUCKETS
         .iter()
         .zip(shim.events_per_wait)
@@ -192,6 +205,12 @@ pub fn shim(shim: crate::owner::Shim) -> Value {
         "deferred_writes": shim.deferred_writes,
         "deferred_flushes": shim.deferred_flushes,
         "aborts": shim.aborts,
+        "wait_ns": shim.wait_ns,
+        "spin_ns": shim.spin_ns,
+        "drives_flush": shim.drives_flush,
+        "drives_service": shim.drives_service,
+        "polls_empty": shim.polls_empty,
+        "run_ns": run_ns,
     })
 }
 
@@ -490,6 +509,11 @@ mod tests {
             deferred_writes: 7,
             deferred_flushes: 2,
             aborts: 8,
+            wait_ns: 900,
+            spin_ns: 400,
+            drives_flush: 12,
+            drives_service: 13,
+            polls_empty: 10,
         };
         status
             .finished(
@@ -497,7 +521,7 @@ mod tests {
                 (
                     counters(&ntcp),
                     json!({"emfile": 1, "enomem": 0}),
-                    shim(counts),
+                    shim(counts, 1000),
                 ),
             )
             .unwrap();
@@ -527,7 +551,9 @@ mod tests {
             json!({"epoll_waits": 15, "empty_epoll_waits": 6,
                    "events_per_wait": {"1": 5, "2": 4, "3": 0, "4": 1, "5-8": 2,
                                        "9-16": 0, "17+": 3},
-                   "deferred_writes": 7, "deferred_flushes": 2, "aborts": 8})
+                   "deferred_writes": 7, "deferred_flushes": 2, "aborts": 8,
+                   "wait_ns": 900, "spin_ns": 400, "drives_flush": 12,
+                   "drives_service": 13, "polls_empty": 10, "run_ns": 1000})
         );
         assert_eq!(third["members"][0]["counters"], Value::Null);
         assert_eq!(third["members"][0]["shim"], Value::Null);

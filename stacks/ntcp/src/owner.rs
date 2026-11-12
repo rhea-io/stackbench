@@ -30,7 +30,9 @@
 //! owner first. A round of writes to many connections thus costs two
 //! transmit passes, not one per write. The owner counts how that goes
 //! (`Shim`): the writes it deferred, the drives that took deferred writes
-//! out, and how many events each epoll_wait returned. With "flush":
+//! out, how many events each epoll_wait returned, the drives of each kind
+//! and how long epoll_waits took and spun with nothing ready (two clock
+//! reads per epoll_wait beside its drives' ticks). With "flush":
 //! "immediate" in the configuration (a diagnostic) every accepted write is
 //! driven at once and none is deferred.
 //!
@@ -99,6 +101,24 @@ pub fn monotonic_ns() -> u64 {
     };
     // SAFETY: a valid timespec to write.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// The calling thread's CPU time in nanoseconds (CLOCK_THREAD_CPUTIME_ID:
+/// its run time, as schedstat counts it).
+pub fn thread_cpu_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid timespec to write.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    assert_eq!(
+        result,
+        0,
+        "CLOCK_THREAD_CPUTIME_ID: {}",
+        std::io::Error::last_os_error()
+    );
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
@@ -292,6 +312,25 @@ pub struct Shim {
     /// Closes with SO_LINGER on and a zero time that aborted their
     /// connection (a reset, not a FIN).
     pub aborts: u64,
+    /// Nanoseconds inside epoll_waits, from entering one to its return.
+    pub wait_ns: u64,
+    /// Nanoseconds of those in which nothing was ready: from an epoll_wait's
+    /// first service drive to the one that found the events it returned, or
+    /// to its timeout. Busy-polled (DPDK), the drives and spins between;
+    /// on a backend with a descriptor, its sleeps too. Zero for an
+    /// epoll_wait whose first drive finds events.
+    pub spin_ns: u64,
+    /// Drives with the flush budget (transmit only): a write's (the first
+    /// since the last flush, or every one with Flush::Immediate), a flush of
+    /// deferred writes (epoll_wait, sync, shutdown, close), connect's SYN,
+    /// shutdown's FIN and listen's waits for a closed listener's port.
+    pub drives_flush: u64,
+    /// Full drives: one per pass of epoll_wait's loop, per sync and per step
+    /// of a blocking call or a lingering close.
+    pub drives_service: u64,
+    /// Full drives that received no packet from the backend (handoffs of
+    /// other members aside): their receive poll found none.
+    pub polls_empty: u64,
 }
 
 impl Shim {
@@ -444,7 +483,7 @@ impl Owner {
                 (
                     crate::status::counters(&net.counters()),
                     crate::status::refusals(refusals),
-                    crate::status::shim(shim),
+                    crate::status::shim(shim, thread_cpu_ns()),
                 )
             };
             if let Err(e) = watch.poll(now, take) {
@@ -458,7 +497,11 @@ impl Owner {
     /// Drive with the flush budget until the pending output is out or the
     /// backend pushes back.
     fn flush_now(&mut self) {
-        while let Some(report) = self.drive(FLUSH_BUDGET) {
+        loop {
+            self.shim.drives_flush += 1;
+            let Some(report) = self.drive(FLUSH_BUDGET) else {
+                break;
+            };
             if report.transmitted < FLUSH_BUDGET.transmit || report.tx_blocked {
                 break;
             }
@@ -491,7 +534,9 @@ impl Owner {
         if self.read_left {
             self.drain();
         }
+        self.shim.drives_service += 1;
         let report = self.drive(WORK_BUDGET);
+        self.shim.polls_empty += u64::from(report.is_some_and(|r| r.received == 0));
         self.fresh = true;
         let more = self.drain();
         (report, more)
@@ -870,6 +915,7 @@ impl Owner {
                 }
                 Err(Error::Tcp(ntcp::EndpointError::AddressInUse)) if !picked && releases > 0 => {
                     releases -= 1;
+                    self.shim.drives_flush += 1;
                     self.drive(FLUSH_BUDGET);
                 }
                 Err(e) => return Err(errno::of(&e)),
@@ -1467,26 +1513,42 @@ impl Owner {
         if max == 0 {
             return Err(libc::EINVAL);
         }
+        let entered = monotonic_ns();
         self.flush();
         let deadline = u64::try_from(timeout_ms)
             .ok()
             .map(|ms| self.now().saturating_add(ms.saturating_mul(1_000_000)));
         let mut out = Vec::new();
+        // The tick of the first service drive: nothing was ready from there
+        // until a drive finds events (its own tick) or the timeout.
+        let mut first = None;
         loop {
             let (report, more) = self.service();
+            let tick = self.last_tick;
+            let first = *first.get_or_insert(tick);
             self.collect(epfd, &mut out, max);
             if !out.is_empty() {
                 self.shim.events_per_wait[event_bucket(out.len())] += 1;
+                self.waited(entered, first, tick, monotonic_ns());
                 return Ok(out);
             }
             if deadline.is_some_and(|d| self.now() >= d) {
                 self.shim.empty_epoll_waits += 1;
+                let now = self.last_tick;
+                self.waited(entered, first, now, now);
                 return Ok(out);
             }
             if !more && !report.is_some_and(|r| r.more_work) {
                 self.idle(report, deadline);
             }
         }
+    }
+
+    /// Count an epoll_wait entered at `entered` that spun from `first` to
+    /// `spun` and returned at `returned`.
+    fn waited(&mut self, entered: u64, first: u64, spun: u64, returned: u64) {
+        self.shim.wait_ns += returned.saturating_sub(entered);
+        self.shim.spin_ns += spun.saturating_sub(first);
     }
 
     pub fn sync(&mut self) -> Result<i32> {
@@ -1502,6 +1564,206 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ntcp_native::{ConnectionInfo, Counters, DrainReport, Readiness};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// What a Busy engine saw: its drives by budget.
+    #[derive(Default)]
+    struct Drives {
+        full: u64,
+        flush: u64,
+    }
+
+    /// An engine without connections that is busy-polled as DPDK is (no
+    /// descriptor): its full drives receive `arrivals`' packets, one entry
+    /// each, then none; its listen finds the port in use.
+    struct Busy {
+        drives: Rc<RefCell<Drives>>,
+        arrivals: VecDeque<usize>,
+    }
+
+    impl Engine for Busy {
+        fn connect_from(&mut self, _: SocketAddr, _: Option<u16>) -> ntcp_native::Result<ConnId> {
+            unimplemented!()
+        }
+        fn listen(&mut self, _: u16, _: usize) -> ntcp_native::Result<ListenerId> {
+            Err(Error::Tcp(ntcp::EndpointError::AddressInUse))
+        }
+        fn accept(&mut self, _: ListenerId) -> ntcp_native::Result<ConnId> {
+            unimplemented!()
+        }
+        fn close_listener(&mut self, _: ListenerId) -> ntcp_native::Result<()> {
+            unimplemented!()
+        }
+        fn try_read(&mut self, _: ConnId, _: &mut [u8]) -> ntcp_native::Result<ReadOutcome> {
+            unimplemented!()
+        }
+        fn try_write(&mut self, _: ConnId, _: &[u8]) -> ntcp_native::Result<usize> {
+            unimplemented!()
+        }
+        fn shutdown_write(&mut self, _: ConnId) -> ntcp_native::Result<()> {
+            unimplemented!()
+        }
+        fn close(&mut self, _: ConnId) -> ntcp_native::Result<()> {
+            unimplemented!()
+        }
+        fn abort(&mut self, _: ConnId) -> ntcp_native::Result<()> {
+            unimplemented!()
+        }
+        fn set_nodelay(&mut self, _: ConnId, _: bool) -> ntcp_native::Result<()> {
+            unimplemented!()
+        }
+        fn connection_info(&self, _: ConnId) -> ntcp_native::Result<ConnectionInfo> {
+            unimplemented!()
+        }
+        fn readiness(&mut self, _: ConnId) -> ntcp_native::Result<Readiness> {
+            unimplemented!()
+        }
+        fn acceptable(&self, _: ListenerId) -> ntcp_native::Result<bool> {
+            unimplemented!()
+        }
+        fn drive(&mut self, _: u64, budget: WorkBudget) -> ntcp_native::Result<DriveReport> {
+            let mut drives = self.drives.borrow_mut();
+            if budget.receive == 0 {
+                assert_eq!(budget.transmit, FLUSH_BUDGET.transmit);
+                drives.flush += 1;
+                return Ok(DriveReport::default());
+            }
+            drives.full += 1;
+            Ok(DriveReport {
+                received: self.arrivals.pop_front().unwrap_or(0),
+                ..Default::default()
+            })
+        }
+        fn drain_events(&mut self, _: &mut [Event]) -> DrainReport {
+            DrainReport {
+                written: 0,
+                more: false,
+            }
+        }
+        fn is_stopped(&self) -> bool {
+            false
+        }
+        fn wait_fd(&self) -> Option<std::os::fd::RawFd> {
+            None
+        }
+        fn counters(&self) -> Counters {
+            Counters::default()
+        }
+        fn set_wake_fd(&mut self, _: OwnedFd) -> ntcp_native::Result<()> {
+            unimplemented!()
+        }
+    }
+
+    /// An owner of `max_connections` on a Busy engine whose full drives
+    /// receive `arrivals`, and what the engine saw.
+    fn busy(max_connections: usize, arrivals: &[usize]) -> (Owner, Rc<RefCell<Drives>>) {
+        let drives = Rc::new(RefCell::new(Drives::default()));
+        let net = Busy {
+            drives: drives.clone(),
+            arrivals: arrivals.iter().copied().collect(),
+        };
+        let owner = Owner::new(
+            Ipv4Addr::new(198, 18, 0, 1),
+            max_connections,
+            Flush::Deferred,
+            Box::new(net),
+            monotonic_ns(),
+            None,
+            None,
+        );
+        (owner, drives)
+    }
+
+    #[test]
+    fn a_timed_epoll_wait_with_nothing_ready_spins_until_its_timeout() {
+        let (mut owner, drives) = busy(8, &[]);
+        let epfd = owner.epoll_create().unwrap();
+        let start = std::time::Instant::now();
+        assert!(owner.epoll_wait(epfd, 8, 20).unwrap().is_empty());
+        let elapsed = start.elapsed().as_nanos() as u64;
+        let shim = owner.shim();
+        assert_eq!(shim.empty_epoll_waits, 1);
+        assert!(
+            shim.wait_ns >= 20_000_000 && shim.wait_ns <= elapsed,
+            "{shim:?}, {elapsed} ns"
+        );
+        // From the first drive on: all but the flush (none) and that drive's
+        // start.
+        assert!(
+            shim.spin_ns >= 19_000_000 && shim.spin_ns <= shim.wait_ns,
+            "{shim:?}"
+        );
+        // Busy-polled: a full drive per pass, each an empty poll.
+        let drives = drives.borrow();
+        assert!(drives.full >= 2, "{} drives", drives.full);
+        assert_eq!(shim.drives_service, drives.full);
+        assert_eq!(shim.polls_empty, drives.full);
+        assert_eq!((shim.drives_flush, drives.flush), (0, 0));
+    }
+
+    #[test]
+    fn an_epoll_wait_whose_first_drive_finds_events_does_not_spin() {
+        let (mut owner, drives) = busy(8, &[]);
+        let epfd = owner.epoll_create().unwrap();
+        // A fresh socket is EPOLLOUT at once, and level-triggered stays so.
+        let fd = owner
+            .socket_create(libc::AF_INET, libc::SOCK_STREAM, 0)
+            .unwrap();
+        assert_eq!(
+            owner.epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, Some((EPOLLOUT, 7))),
+            Ok(0)
+        );
+        for _ in 0..100 {
+            let ready = owner.epoll_wait(epfd, 8, 1000).unwrap();
+            assert_eq!(ready, [(EPOLLOUT | EPOLLHUP, 7)]);
+        }
+        let shim = owner.shim();
+        assert_eq!(shim.epoll_waits(), 100);
+        assert_eq!(shim.spin_ns, 0, "{shim:?}");
+        assert!(shim.wait_ns > 0, "{shim:?}");
+        // One full drive a wait, no flush.
+        assert_eq!((shim.drives_service, drives.borrow().full), (100, 100));
+        assert_eq!((shim.drives_flush, drives.borrow().flush), (0, 0));
+        // Idle time outside the waits is neither waiting nor spinning.
+        let waited = shim.wait_ns;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(owner.epoll_wait(epfd, 8, 0).unwrap().len(), 1);
+        let shim = owner.shim();
+        assert_eq!(shim.spin_ns, 0, "{shim:?}");
+        assert!(shim.wait_ns - waited < 10_000_000, "{shim:?}");
+    }
+
+    #[test]
+    fn drives_are_counted_by_kind_and_empty_polls_apart() {
+        let (mut owner, drives) = busy(2, &[3, 0, 1]);
+        // Three full drives (syncs), the first and third receive packets.
+        for _ in 0..3 {
+            assert_eq!(owner.sync(), Ok(0));
+        }
+        let shim = owner.shim();
+        assert_eq!((shim.drives_service, shim.polls_empty), (3, 1), "{shim:?}");
+        // Not epoll_waits: no time waited.
+        assert_eq!((shim.wait_ns, shim.spin_ns), (0, 0));
+        // listen on a named port ntcp holds drives with the flush budget
+        // once per connection it may release, plus one, then gives up.
+        let fd = owner
+            .socket_create(libc::AF_INET, libc::SOCK_STREAM, 0)
+            .unwrap();
+        assert_eq!(
+            owner.bind(fd, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 7000)),
+            Ok(0)
+        );
+        assert_eq!(owner.listen(fd, 1), Err(libc::EADDRINUSE));
+        let shim = owner.shim();
+        assert_eq!(
+            (shim.drives_flush, drives.borrow().flush),
+            (3, 3),
+            "{shim:?}"
+        );
+        assert_eq!((shim.drives_service, drives.borrow().full), (3, 3));
+    }
 
     #[test]
     fn event_counts_fall_in_their_buckets() {

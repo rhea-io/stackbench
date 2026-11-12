@@ -705,7 +705,7 @@ pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
     let counts = (
         status::counters(&current.owner.counters()),
         status::refusals(current.owner.refusals()),
-        status::shim(current.owner.shim()),
+        status::shim(current.owner.shim(), owner::thread_cpu_ns()),
     );
     let global = Arc::clone(&current.global);
     let index = current.index;
