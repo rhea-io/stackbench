@@ -58,6 +58,21 @@ def binary(s, key, value):
         assert extlen == (0 if opcode == 1 else 4)
 
 
+def owners(host, port, threads):
+    """stats conns names the owner of every connection: one listener per thread."""
+    fields = {}
+    with connect(host, port) as s:
+        s.sendall(b"stats conns\r\n")
+        while (response := line(s)) != b"END\r\n":
+            prefix, key, value = response[:-2].split(b" ", 2)
+            assert prefix == b"STAT", response
+            identity, _, name = key.rpartition(b":")
+            fields.setdefault(identity, {})[name] = value
+    listeners = sorted(int(f[b"owner"]) for f in fields.values() if f[b"state"] == b"conn_listening")
+    assert listeners == list(range(threads)), fields
+    assert all(0 <= int(f[b"owner"]) < threads for f in fields.values()), fields
+
+
 def features(host, port, restricted):
     commands = (b"watch", b"lru_crawler metadump all", b"lru_crawler mgdump all")
     for cmd in commands:
@@ -302,6 +317,7 @@ def main():
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                     list(pool.map(client, range(16)))
+                owners(args.host, port, 4)
                 features(args.host, port, args.restricted)
                 # Exercise native hash maintenance and its cooperative pause /
                 # resume handshake before shutting down with sockets queued.

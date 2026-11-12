@@ -2187,6 +2187,11 @@ void process_stats_conns(ADD_STAT add_stats, void *c) {
                 }
                 APPEND_NUM_FMT_STAT("%s:%s", identity, "state", "%s",
                         state_text(sc->state));
+                /* The executor serving it: on native sockets its identity
+                 * is the descriptor alone. */
+                if (owner > 0) {
+                    APPEND_NUM_FMT_STAT("%s:%s", identity, "owner", "%d", owner - 1);
+                }
                 if (sc->resps_suspended) {
                     APPEND_NUM_FMT_STAT("%s:%s", identity, "resps_waiting", "%d", sc->resps_suspended);
                 }
