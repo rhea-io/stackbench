@@ -91,7 +91,7 @@
               inherit pkgs evalsync stack-executor;
               inherit (nixpkgs.lib) nixosSystem;
               xylem = xylem.packages.${system}.default;
-              benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree memcached clickhouse; };
+              benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree memcached clickhouse spdk; };
             };
 
             stackOf = make: { default = make { inherit build_type; }; inherit make; };
@@ -155,7 +155,7 @@
                 make = h2o.makeH2O;
               };
               spdk = {
-                inherit (spdk) default gvisor linux ix mtcp tas caladan seastar vpp iip fstack demikernel lyco;
+                inherit (spdk) default gvisor linux ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp lyco;
                 make = spdk.makeSpdk;
               };
               memcached = {
