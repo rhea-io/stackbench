@@ -2605,9 +2605,13 @@ static struct addrinfo *resolve_address(h2o_configurator_command_t *cmd, yoml_t 
     memset(&hints, 0, sizeof(hints));
     hints.ai_socktype = socktype;
     hints.ai_protocol = protocol;
-    hints.ai_flags = AI_ADDRCONFIG | AI_NUMERICSERV | AI_PASSIVE;
 #if defined (H2O_USE_SOCKET_MUX_POLL)
+    /* A userspace stack's addresses are not the kernel's: AI_ADDRCONFIG would
+     * refuse every IPv4 listener on a host without a kernel IPv4 address. */
+    hints.ai_flags = AI_NUMERICSERV | AI_PASSIVE;
     hints.ai_family = AF_INET;
+#else
+    hints.ai_flags = AI_ADDRCONFIG | AI_NUMERICSERV | AI_PASSIVE;
 #endif
     if ((error = getaddrinfo(hostname, servname, &hints, &res)) != 0) {
         h2o_configurator_errprintf(cmd, node, "failed to resolve address: %s", gai_strerror(error));
