@@ -1,7 +1,9 @@
 """Knot's guest plugin: refusal cases through the guest's real case phase (a fake guest kernel and
 a fake knot-bench, real processes), and the serving hooks (server command, readiness, stop rule,
-verdict) at a fake context. The refusal checks moved from benchmarks/knot/tests/mlx5_control_test.py
+verdict, the measurement: the gate's stop, the measurement's launch, its probe and the Xylem DNS
+load) at a fake context. The refusal checks moved from benchmarks/knot/tests/mlx5_control_test.py
 (NativeRejectionTests); whole serving cases run in test_loopback.py."""
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -11,17 +13,25 @@ import socket
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from selftest import profile_toml
 from selftest.support import FakeGuest, case_spec, guest_root
 
 import case
-from harness import plugins
+from harness import plan as planning, plugins
+import load
 import plugin
 import stacks
 
 HERE = Path(__file__).resolve().parent
 DIAGNOSTIC = "Knot worker lifecycle failed: start/join=-22 network=0"
 CONFIG = dict(idle_ms=700, max_clients=16, churn=0, churn_seconds=600, client_seconds=120, stop_seconds=20, build=None)
+HOST = plugins.load("knot")
+CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4])}
+sys.path.insert(0, str(HERE))
+import knot_load  # noqa: E402  (next to guest.py)
+SEND_LAG = dict(sample_count=10, mean_us=3.0, p99_us=9.0, max_us=12.0, late_threshold_us=100.0)
 
 
 def fake_root(directory):
@@ -150,7 +160,8 @@ class ServingHooksTest(unittest.TestCase):
                                        "--address", "127.0.0.1", "--port", "5353", "--workers", "2",
                                        "--idle-ms", "700", "--max-clients", "16",
                                        "--", "-l", "0,1", "--", "-a", "0,198.18.0.1"])
-        self.assertEqual(server.env, dict(EVALSYNC_EXPERIMENT_ID="knot-x", EVALSYNC_CLIENT_ID="knot"))
+        self.assertEqual(server.env, dict(EVALSYNC_EXPERIMENT_ID="knot-x", EVALSYNC_CLIENT_ID="knot",
+                                          KNOT_MUX_STATS=str(ctx.work / "gate-owner-stats.json")))
         linux = self.context(stack="linux", owners=1)
         self.assertNotIn("--", self.plugin.server(linux).argv)
 
@@ -264,6 +275,254 @@ class ServingHooksTest(unittest.TestCase):
         finally:
             for sock in sockets:
                 sock.close()
+
+
+class FakeProc:
+    def __init__(self, code=None):
+        self.code = code
+
+    def poll(self):
+        return self.code
+
+
+GATE_TOKEN = "ntcp-4-gate-before-stop"
+COUNTERS = {name: 0 for name in (*stacks.native.LIMITED_COUNTERS, *stacks.native.LOSS_COUNTERS,
+                                 *stacks.native.DEVIATION_COUNTERS)}
+
+
+def ntcp_status(owners, state="running", listening=lambda owner: [5353], token=None, counters=lambda owner: {},
+                flush=stacks.native.NTCP_FLUSH, shim=None):
+    """An ntcp-mux-status-v3 status of <owners> in <state> with the shim's flush mode <flush>, its snapshot
+    answering <token> (None: none) with the shim counts <shim>."""
+    def member(owner):
+        found = dict(COUNTERS, **counters(owner))
+        finished = state == "finished"
+        return dict(owner=owner, address="198.18.0.1", state=state, max_buffer_bytes=1 << 20, tcp_segmentation=None,
+                    listening=[] if finished else listening(owner), backlogs={},
+                    counters=found if finished else None, refusals=dict(emfile=0, enomem=0) if finished else None,
+                    shim=None, snapshot=None if token is None else dict(token=token, counters=found,
+                                                                        refusals=dict(emfile=0, enomem=0), shim=shim))
+    return dict(schema=stacks.native.NTCP_STATUS_SCHEMA, address="198.18.0.1", owners=owners, threads=owners,
+                steering=dict(mode="rss"), tso=dict(requested=True, active=False), flush=flush, build={},
+                members=[member(o) for o in range(owners)])
+
+
+def xylem_result(profile, throughput):
+    group = profile["traffic_groups"][0]
+    return {"experiment": dict(actual_load_loop_start_unix_us=1700000000000000,
+                               actual_load_loop_end_unix_us=1700000030000000),
+            "verdict": "pass", "validity": [], "thresholds": [],
+            "global": dict(throughput_rps=throughput, latency=dict(p50_us=1, p99_us=2, p999_us=3, mean_us=2),
+                           send_lag=SEND_LAG,
+                           requests=dict(sent=10, completed=10, errors=0, timed_out=0, failed=0, late_sends=0,
+                                         unsent=0, unsent_capped=False)),
+            "traffic_groups": [dict(name=group["name"],
+                                    dispatch=group["traffic_policy"].get("dispatch", "connection"))],
+            "worker_threads": [{"thread_id": t, "memory_policy": "none", "memory_nodes": []} for t in group["threads"]]}
+
+
+class MeasureTest(unittest.TestCase):
+    """measure() at a fake context of a measured ntcp-4 case: the gate's launch stopped and judged,
+    the measurement's started with its own limits, its readiness, the probe and the sweep."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.plugin = case.load_plugin(HERE / "guest.py")
+        ctx = self.ctx = FakeContext(self.tmp, stack="ntcp", owners=4)
+        ctx.config = HOST.guest_config(replace(CASES["ntcp-4"], measure=True), {})
+        ctx.config["measure_seconds"]["ready"] = 0.5
+        ctx.server_address, ctx.client_address = "198.18.0.1", "198.18.0.2"
+        ctx.paths["roots"]["load"] = str(self.tmp)
+        ctx.native = dict(env={}, args=[], status=str(self.tmp / "ntcp-status.json"), flush=stacks.native.NTCP_FLUSH)
+        ctx.load_hook = None
+        ctx.knot = dict(config=str(self.tmp / "knot.conf"), owners=dict(requested=4, ready=4),
+                        evalsync=dict(experiment="knot-x", client="knot"))
+        (ctx.work / "evalsync.json").write_text(json.dumps(dict(measuring=True, ended=True, done=True,
+                                                                measurement_done=True)))
+        # the gate's launch, running, and its status
+        (self.tmp / "gate.log").write_text("Knot DNS 3.6.2 backend=ntcp workers=4 ready\n")
+        ctx.server = case.Running(FakeProc(), self.tmp / "gate.log")
+        # the gate's owners answer the snapshot asked for before its stop; its stop leaves them finished
+        self.gate_token, self.gate_counters, self.gate_shim = GATE_TOKEN, lambda owner: {}, None
+        self.write_status(ntcp_status(4, token=self.gate_token))
+        ctx.stop_server = self.stop_server
+        ctx.client_argv = lambda argv, cpus=None: argv
+        ctx.restart_server, ctx.run = self.restart_server, self.run_probe
+        ctx.measure_results = self.results
+        ctx.record_measure_window = lambda name, start, end: self.windows.append(name)
+        self.launches, self.probes, self.profiles, self.points, self.windows = [], [], [], [], []
+        self.ready_line, self.exit_code = "Knot DNS 3.6.2 backend=ntcp workers=4 ready\n", None
+        self.listening = lambda owner: [5353]
+        self.probe_report = dict(passed=True, questions=[], problems=[])
+
+    def write_status(self, status):
+        Path(self.ctx.native["status"]).write_text(json.dumps(status))
+
+    def stop_server(self, sig=SIGTERM, seconds=None):
+        ctx = self.ctx
+        if not self.launches:
+            self.write_status(dict(ntcp_status(4, "finished", token=self.gate_token, counters=self.gate_counters,
+                                               flush=ctx.native["flush"], shim=self.gate_shim), gate=True))
+        return FakeContext.stop_server(ctx, sig, seconds)
+
+    def restart_server(self, sig, seconds):
+        """As the case phase's: the stopped server's status, then the plugin's server() started."""
+        # the gate's status and snapshot request are gone: the next launch answers none of them
+        status = Path(self.ctx.native["status"])
+        self.assertFalse(status.exists() or Path(f"{status}.snapshot").exists())
+        server = self.plugin.server(self.ctx)
+        self.launches.append((sig, seconds, server))
+        log = self.tmp / f"server-{len(self.launches)}.log"
+        log.write_text(self.ready_line)
+        self.write_status(ntcp_status(4, listening=self.listening))
+        self.ctx.server = case.Running(FakeProc(self.exit_code), log)
+        return 0
+
+    def run_probe(self, argv, name, seconds):
+        self.assertEqual(name, "measure-probe")
+        self.probes.append((argv, seconds))
+        Path(argv[argv.index("--output") + 1]).write_text(json.dumps(self.probe_report))
+        return (0 if self.probe_report["passed"] else 1), ""
+
+    def results(self, **fields):
+        self.points[:] = fields["points"]
+
+    def bounded(self, ctx, argv, name, seconds, stdout=None):
+        profile = profile_toml.loads(Path(argv[-1]).read_text())
+        self.profiles.append(profile)
+        Path(profile["output"]["file"]).write_text(json.dumps(xylem_result(profile, 1000.0 + len(self.profiles))))
+        return 0, ""
+
+    def run_measure(self):
+        with patch.object(load, "bounded", side_effect=self.bounded):
+            return self.plugin.measure(self.ctx)
+
+    def test_the_gate_stops_and_the_measurement_launch_serves_the_dns_load(self):
+        self.assertEqual(self.run_measure(), [])
+        ctx = self.ctx
+        # the gate's launch: its counter snapshot, SIGTERM for four owners, its exit and evalsync's end and
+        # its final status judged, that status kept
+        self.assertEqual((ctx.knot["gate_snapshot"]["token"], ctx.knot["gate_snapshot"]["unanswered"]),
+                         (GATE_TOKEN, []))
+        self.assertEqual(ctx.signals, [(SIGTERM, 20)])
+        self.assertEqual(ctx.knot["stop"], dict(signal="SIGTERM", exit_status=0))
+        self.assertTrue(ctx.knot["evalsync"]["done"])
+        self.assertEqual(ctx.knot["gate_deviations"], [])
+        self.assertTrue(json.loads((ctx.out / "gate-ntcp-status.json").read_text())["gate"])
+        # the measurement's launch: the same owners, its own limits and statistics, no evalsync
+        ((sig, seconds, server),) = self.launches
+        self.assertEqual((sig, seconds), (SIGTERM, 20))
+        argv = server.argv
+        self.assertEqual([argv[argv.index(flag) + 1] for flag in ("--workers", "--max-clients", "--idle-ms")],
+                         ["4", "1024", "30000"])
+        self.assertEqual(server.env, dict(KNOT_MUX_STATS=str(ctx.work / "owner-stats.json")))
+        record = ctx.knot["measure"]
+        self.assertEqual((record["started"], record["argv"], record["ready"]["owners"]), (True, argv, 4))
+        self.assertEqual(record["limits"], dict(max_clients=1024, idle_ms=30000))
+        # the probe: every question of the load, from the client VF
+        ((probe, probe_seconds),) = self.probes
+        self.assertEqual(probe[probe.index("probe") - 1], str(HERE / "knot_load.py"))
+        self.assertEqual([probe[probe.index(flag) + 1] for flag in ("--address", "--client-address", "--port")],
+                         ["198.18.0.1", "198.18.0.2", "5353"])
+        self.assertEqual((probe_seconds, record["probe"]["passed"]), (30, True))
+        # the sweep: both workloads, DNS over TCP on the port, one query in flight per connection
+        self.assertEqual((len(self.points), len(self.windows), len(self.profiles)), (10, 10, 20))
+        self.assertEqual([p["window"] for p in self.points][::5], ["pairs-closed-loop-1", "wildcard-closed-loop-1"])
+        self.assertEqual([p["names"] for p in self.points], ["exact"] * 5 + ["wildcard"] * 5)
+        for profile in self.profiles:
+            group = profile["traffic_groups"][0]
+            self.assertEqual((group["protocol"], group["transport"], group["target"],
+                              group["max_pending_per_connection"]), ("dns", "tcp", "198.18.0.1:5353", 1))
+            self.assertIn(group["protocol_config"], list(knot_load.WORKLOADS.values()))
+            self.assertEqual(group["protocol_config"]["nxdomain"], "error")
+        self.assertTrue(all(p["valid"] for p in self.points))
+        # no statistics file: unplaced by the owners, no problem
+        self.assertTrue(all(p["owner_stats"]["owners"] is None for p in self.points))
+        # stop() then stops the measurement's launch, with no evalsync of its own
+        ctx.sync_status = 1
+        self.assertEqual(self.plugin.stop(ctx), [])
+        self.assertEqual(ctx.signals, [(SIGTERM, 20), (SIGTERM, 20)])
+        server_json = json.loads((ctx.out / "server.json").read_text())
+        self.assertEqual(server_json["measure"]["stop"], dict(signal="SIGTERM", exit_status=0))
+        self.assertEqual(server_json["stop"], dict(signal="SIGTERM", exit_status=0))
+
+    def test_the_owners_statistics_place_every_point(self):
+        seen = []
+        self.ctx.load_hook = ["observer"]
+        with patch.object(load, "sweep", side_effect=lambda ctx, name, port, workloads, first=():
+                          seen.append((name, port, workloads, first)) or []):
+            self.assertEqual(self.plugin.measure(self.ctx), [])
+        ((name, port, workloads, first),) = seen
+        self.assertEqual((name, port, [w.name for w in workloads]), ("knot", 5353, ["pairs", "wildcard"]))
+        self.assertEqual([(w.protocol, w.pending) for w in workloads], [("dns", 1)] * 2)
+        self.assertEqual([type(hook) for hook in first], [load.OwnerStats])
+        self.assertEqual((first[0].path, first[0].counters), (self.ctx.work / "owner-stats.json", ("accepted",)))
+        self.assertEqual(self.ctx.load_hook, ["observer"])
+
+    def test_an_unclean_gate_stop_measures_nothing(self):
+        self.ctx.exit_status = 1
+        problems = self.run_measure()
+        self.assertEqual(problems, ["the gate's launch: knot-bench exited with status 1 on SIGTERM, not cleanly"])
+        self.assertEqual((self.launches, self.probes, self.profiles), ([], [], []))
+        # stop() has no launch left to stop
+        self.assertEqual(self.plugin.stop(self.ctx), [])
+        self.assertEqual(self.ctx.signals, [(SIGTERM, 20)])
+
+    def test_the_gates_ntcp_counters_are_judged(self):
+        self.gate_counters = lambda owner: dict(listen_drops=3) if owner == 1 else dict(time_wait_overflows=2)
+        problems = self.run_measure()
+        self.assertEqual(problems, ["the gate's launch: ntcp owner 1: listen_drops = 3"])
+        self.assertEqual((self.launches, self.profiles), ([], []))
+        self.assertEqual([(d["owner"], d["counter"], d["value"]) for d in self.ctx.knot["gate_deviations"]],
+                         [(0, "time_wait_overflows", 2), (2, "time_wait_overflows", 2), (3, "time_wait_overflows", 2)])
+        # owners that never answer the snapshot fail the gate's launch too
+        self.setUp()
+        self.gate_token = None
+        self.write_status(ntcp_status(4))
+        with patch.object(stacks.native, "NTCP_SNAPSHOT_SECONDS", 0.05):
+            problems = self.run_measure()
+        self.assertEqual(problems, [f"the gate's launch: ntcp owner {o} did not answer the counter snapshot"
+                                    for o in range(4)])
+        self.assertEqual(self.ctx.knot["gate_snapshot"]["unanswered"], [0, 1, 2, 3])
+
+    def test_the_gate_is_judged_on_the_configurations_flush_mode(self):
+        # the immediate-flush diagnostic: its status names the configuration's mode and passes the gate
+        idle = {name: 0 for name in stacks.native.NTCP_SHIM_COUNTS}
+        self.ctx.native["flush"] = stacks.native.NTCP_IMMEDIATE
+        self.gate_shim = dict(idle, events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS})
+        self.assertEqual(self.run_measure(), [])
+        self.assertEqual(len(self.launches), 1)
+        # an immediate-flush owner that deferred writes fails it
+        self.setUp()
+        self.ctx.native["flush"] = stacks.native.NTCP_IMMEDIATE
+        self.gate_shim = dict(idle, deferred_writes=2,
+                              events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS})
+        self.assertEqual(self.run_measure(), [f"the gate's launch: ntcp owner {o}: 2 writes deferred with flush "
+                                              "'immediate'" for o in range(4)])
+        self.assertEqual(self.launches, [])
+
+    def test_the_measurement_launch_must_serve_on_every_owner(self):
+        self.listening = lambda owner: [] if owner == 3 else [5353]
+        problems = self.run_measure()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("was not ready in 0.5 s: owner 3 does not listen on 5353", problems[0])
+        self.assertEqual((self.probes, self.profiles), ([], []))
+        self.setUp()
+        self.ready_line = "EAL: probing\n"
+        self.assertIn("no ready line", self.run_measure()[0])
+        self.setUp()
+        self.ready_line = "Knot DNS 3.6.2 backend=ntcp workers=2 ready\n"
+        self.assertEqual(self.run_measure(), ["the measurement's knot-bench reported 2 owners ready, 4 requested"])
+        self.setUp()
+        self.exit_code = 1
+        self.assertIn("exited with status 1 before it was ready", self.run_measure()[0])
+
+    def test_a_failed_probe_stops_before_the_load(self):
+        self.probe_report = dict(passed=False, questions=[], problems=["www.example.test. A: rcode SERVFAIL, not NOERROR"])
+        self.assertEqual(self.run_measure(), ["the load's probe: www.example.test. A: rcode SERVFAIL, not NOERROR"])
+        self.assertEqual(self.profiles, [])
+        self.assertFalse(self.ctx.knot["measure"]["probe"]["passed"])
 
 
 if __name__ == "__main__":

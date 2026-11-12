@@ -1,19 +1,24 @@
 """Knot's host plugin: its variants and cases, budgets, guest configuration and the
 build-identity checks before any VM boots (moved from benchmarks/knot/tests/build_matrix.py)."""
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
 import shutil
 import struct
+import sys
 import tempfile
 import unittest
 
 import selftest.support  # noqa: F401  (paths)
-from harness import plan as planning, plugins
+from harness import load, plan as planning, plugins
 from harness.plugin import RESERVED_CASE
+from stacks import native
 
-# Every stack but ntcp (not ported yet, phase 2).
-ELEVEN = ["linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack", "demikernel"]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import knot_load  # noqa: E402  (next to host.py)
+
+TWELVE = ["linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack", "demikernel", "ntcp"]
 SOURCE = dict(version="3.6.2", release=dict(sha256="ab" * 32))
 SYMBOLS = ("kb_answer", "kb_backend", "knot_pkt_parse", "process_query_layer", "mux_socket", "stack_workers_start")
 
@@ -53,15 +58,19 @@ class PlanTest(unittest.TestCase):
     def setUp(self):
         self.knot = plugins.load("knot")
 
-    def test_one_variant_per_stack_and_two_owner_counts_each(self):
-        self.assertEqual([v.name for v in self.knot.variants], ELEVEN)
+    def test_one_variant_per_stack_and_its_owner_counts(self):
+        self.assertEqual([v.name for v in self.knot.variants], TWELVE)
         self.assertTrue(all(v.stack == v.name and v.attribute == ("benchmarks", "knot", v.name) and v.per_owner
                             for v in self.knot.variants))
         cases = planning.make_cases(self.knot, self.knot.variants, [1, 2])
-        self.assertEqual(len(cases), 22)
+        self.assertEqual(len(cases), 24)
         refusals = sorted(c.name for c in cases if c.kind == "refuse")
         self.assertEqual(refusals, ["demikernel-2", "fstack-2"])
         self.assertTrue(all(c.native_owners == 1 for c in cases if c.kind == "refuse"))
+        # four owners: Linux's and ntcp's (tests/stacks), each serving with its owners
+        four = [c for c in planning.make_cases(self.knot, self.knot.variants, [4])]
+        self.assertEqual([(c.name, c.kind, c.native_owners) for c in four], [("linux-4", "serve", 4),
+                                                                              ("ntcp-4", "serve", 4)])
         self.assertEqual(self.knot.ports, (5353,))
         self.assertEqual(self.knot.guest_roots, ("guest",))
 
@@ -69,11 +78,10 @@ class PlanTest(unittest.TestCase):
         for name in ("no-such-stack", "stock"):
             with self.subTest(name=name), self.assertRaisesRegex(Exception, name):
                 planning.select(self.knot, False, [name])
-        with self.assertRaisesRegex(Exception, "does not support stack 'ntcp'"):
-            planning.select(self.knot, False, ["ntcp"])
+        self.assertEqual([v.name for v in planning.select(self.knot, False, ["ntcp"])], ["ntcp"])
 
     def test_budgets_and_guest_configuration_carry_todays_workload(self):
-        cases = {c.name: c for c in planning.make_cases(self.knot, self.knot.variants, [1, 2])}
+        cases = {c.name: c for c in planning.make_cases(self.knot, self.knot.variants, [1, 2, 4])}
         for case in cases.values():
             budget = self.knot.budget(case)
             seconds = budget.seconds(case.kind)
@@ -84,14 +92,59 @@ class PlanTest(unittest.TestCase):
             self.assertEqual((config["idle_ms"], config["max_clients"]), (700, 16))
             self.assertLessEqual(config["client_seconds"], budget.client)
             self.assertLessEqual(config["stop_seconds"], budget.stop)
-            churn = 65536 * case.owners + 1024 if case.stack == "seastar" else 0
+            churn = 65536 * case.owners + 1024 if case.stack in ("seastar", "ntcp") else 0
             self.assertEqual(config["churn"], churn, case.name)
+            self.assertNotIn("measure", config)
             if churn:
                 self.assertGreaterEqual(config["client_seconds"], config["churn_seconds"] + 120)
+                # within its deadline at the rate the client's ports allow (Linux's TIME-WAIT), with room
+                self.assertLessEqual(1.2 * churn * 60 / (60999 - 32768 + 1), config["churn_seconds"], case.name)
+        self.assertEqual({name: self.knot.guest_config(cases[name], {})["churn_seconds"]
+                          for name in ("seastar-2", "ntcp-1", "ntcp-2", "ntcp-4")},
+                         {"seastar-2": 600, "ntcp-1": 600, "ntcp-2": 600, "ntcp-4": 700})
         # no workload requirement: every stack keeps its own defaults (tests/stacks)
         self.assertEqual(self.knot.requirements, ())
         self.assertNotIn("server.json", RESERVED_CASE)
         self.assertNotIn("client.json", RESERVED_CASE)
+
+
+class MeasureTest(unittest.TestCase):
+    def setUp(self):
+        self.knot = plugins.load("knot")
+        self.cases = {c.name: c for c in planning.make_cases(self.knot, self.knot.variants, [1, 2, 4])}
+        self.host = HostModule(type(self.knot).budget.__globals__)
+
+    def test_serving_cases_measure_with_the_load_root(self):
+        self.assertEqual(self.knot.load_workloads, tuple(knot_load.WORKLOADS))
+        for name, case in self.cases.items():
+            self.assertEqual(self.knot.measures(case), case.kind == "serve", name)
+            self.assertEqual(self.knot.case_roots(case), ("guest",))
+            self.assertEqual(self.knot.case_roots(replace(case, measure=True)), ("guest", "load"))
+
+    def test_the_measure_budget_and_settings_follow_the_cases_repetitions(self):
+        plain = replace(self.cases["ntcp-4"], measure=True)
+        repeated = replace(plain, measure_repeats=3, measure_repeats_at=((8, 8),), open_loop_rps=(("pairs", 5e4),))
+        for case in (plain, repeated):
+            with self.subTest(repeats=case.measure_repeats):
+                budget = self.knot.budget(case)
+                sweep = load.seconds(2, repeats=case.measure_repeats, fixed=len(case.open_loop_rps),
+                                     at=dict(case.measure_repeats_at))
+                self.assertEqual(budget.measure, 5 + 20 + 10 + 90 + 30 + sweep)
+                self.assertEqual(budget.seconds("serve", measure=True), budget.seconds("serve") + budget.measure)
+                config = self.knot.guest_config(case, {})
+                self.assertEqual(config["measure"], load.settings(case.measure_repeats, dict(case.open_loop_rps),
+                                                                  dict(case.measure_repeats_at)))
+                self.assertEqual(config["measure_limits"], dict(max_clients=1024, idle_ms=30000))
+                self.assertEqual(config["measure_seconds"], dict(ready=90, probe=30))
+                # the gate keeps its own limits
+                self.assertEqual((config["idle_ms"], config["max_clients"]), (700, 16))
+        self.assertEqual(self.knot.guest_config(repeated, {})["measure"]["repeats_at"], {"8": 8})
+
+    def test_one_owner_holds_every_connection_of_a_point(self):
+        # a closed loop's connections (pending 1: one each), all on one owner, within its limit
+        self.assertGreaterEqual(self.host.MEASURE_MAX_CLIENTS, max(load.CLOSED_LOOP_CONCURRENCIES))
+        # ntcp admits that many per owner
+        self.assertEqual(self.host.MEASURE_MAX_CLIENTS, native.NTCP_MAX_CONNECTIONS)
 
 
 class BuildIdentityTest(unittest.TestCase):

@@ -6,19 +6,43 @@ command, configuration and zones, readiness (evalsync measurement and the
 `backend=<stack> workers=<n> ready` line), client, stop rule and refusal
 diagnostic. Helpers next to this file: knot_zones (configuration), and run by
 the guest root's bin/knot-test-python (evalsync and dnspython): the framework's
-evalsync manager and knot_client (the client, with knot_peer).
+evalsync manager, knot_client (the client, with knot_peer) and knot_load (the
+load's questions and their probe).
+
+Every launch has KNOT_MUX_STATS name its owners' statistics file (the gate's
+GATE_STATS_FILE, the measurement's STATS_FILE), which knot-bench rewrites every
+500 ms with each owner's accepted connections.
+
+Measure mode: the gate's launch, held to --max-clients and --idle-ms of its
+capacity check, cannot carry a sweep's connections, so measure() stops it as
+stop() would (its exit, evalsync's end) and, on a stack that keeps a status
+file (ntcp), judges it as the case phase judges a stopped server: a counter
+snapshot asked for while every owner runs, then stacks.native's
+status_problems and status_deviations of its final status, kept as
+GATE_STATUS_FILE and removed (with the snapshot request) so that the next
+launch starts on none. Then knot-bench starts again on the same owners with
+the measurement's limits and no evalsync. Once that launch reports its owners ready
+(and, on ntcp, every owner listens), knot_load's probe asks each of the load's
+questions once and requires its expected NOERROR answer, then the harness's
+Xylem load (load.py) sweeps knot_load.WORKLOADS over keep-alive DNS over TCP,
+each measured window's point placed by its connections per owner from the
+owners' statistics (load.OwnerStats). stop() then stops the measurement's launch.
 """
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 from signal import SIGINT, SIGTERM
 import time
 
+import load
 from plugin import EVALSYNC_MANAGER, GuestPlugin, Server
 import stacks
+from stacks import native as stack_native
 
+import knot_load
 import knot_zones
 
 HERE = Path(__file__).resolve().parent
@@ -30,6 +54,12 @@ REFUSAL = "Knot worker lifecycle failed: start/join=-22 network=0"
 SYNC_SECONDS = 20       # until the evalsync manager listens
 SYNC_END_SECONDS = 10   # after the server's exit, until the manager saw its end
 TCP_LISTEN = "0A"
+# Each launch's owners' statistics (KNOT_MUX_STATS) in the work directory, and the gate's
+# ntcp status as its launch left it, in the case's output.
+GATE_STATS_FILE, STATS_FILE = "gate-owner-stats.json", "owner-stats.json"
+GATE_STATUS_FILE = "gate-ntcp-status.json"
+LOAD = HERE / "knot_load.py"
+POLL = 0.1
 
 
 def marker(stack):
@@ -99,15 +129,18 @@ class Knot(GuestPlugin):
             time.sleep(0.1)
 
     def server(self, ctx):
+        """The gate's launch, or once measure() moved on, the measurement's (its own limits, no evalsync)."""
+        measuring = "measure" in ctx.knot
+        limits = ctx.config["measure_limits"] if measuring else ctx.config
         argv = [f"{ctx.paths['variant']}/bin/knot-bench", "--config", ctx.knot["config"],
                 "--address", ctx.server_address, "--port", str(ctx.ports[0]), "--workers", str(ctx.case["owners"]),
-                "--idle-ms", str(ctx.config["idle_ms"]), "--max-clients", str(ctx.config["max_clients"])]
+                "--idle-ms", str(limits["idle_ms"]), "--max-clients", str(limits["max_clients"])]
         if ctx.native.get("args"):
             argv += ["--", *ctx.native["args"]]
-        env = {}
-        if ctx.case["kind"] == "serve":
-            env = dict(EVALSYNC_EXPERIMENT_ID=ctx.knot["evalsync"]["experiment"], EVALSYNC_CLIENT_ID=CLIENT_ID)
-        ctx.knot["argv"] = argv
+        env = dict(KNOT_MUX_STATS=str(ctx.work / (STATS_FILE if measuring else GATE_STATS_FILE)))
+        if ctx.case["kind"] == "serve" and not measuring:
+            env.update(EVALSYNC_EXPERIMENT_ID=ctx.knot["evalsync"]["experiment"], EVALSYNC_CLIENT_ID=CLIENT_ID)
+        (ctx.knot["measure"] if measuring else ctx.knot)["argv"] = argv
         return Server(argv, env=env, cwd=str(self.files(ctx)))
 
     def output(self, ctx):
@@ -136,20 +169,36 @@ class Knot(GuestPlugin):
         code, output = ctx.run(argv, "client", ctx.config["client_seconds"])
         return dict(code=code, output=output[-2000:], report=read_json(report))
 
-    def stop(self, ctx):
-        # Today's rule: SIGINT stops two owners, SIGTERM one.
+    def stop_launch(self, ctx, record, coordinated):
+        """Stop the running launch (its record: ctx.knot, or ctx.knot["measure"]) and judge its exit and,
+        if `coordinated` (the gate's launch), evalsync's end; returns the problems."""
+        # Today's rule: SIGINT stops two owners, SIGTERM any other count.
         sig = SIGINT if ctx.case["owners"] == 2 else SIGTERM
         problems = []
         code = ctx.stop_server(sig, ctx.config["stop_seconds"])
-        ctx.knot["stop"] = dict(signal=sig.name, exit_status=code)
+        record["stop"] = dict(signal=sig.name, exit_status=code)
         if code != 0:
             problems.append(f"knot-bench exited with status {code} on {sig.name}, not cleanly")
-        sync = ctx.wait(ctx.sync, SYNC_END_SECONDS)
-        state = self.sync_state(ctx)
-        ctx.knot["evalsync"].update(exit_status=sync, **{k: state.get(k) for k in ("measuring", "ended", "done",
-                                                                                    "measurement_done", "workers")})
-        if sync != 0 or not (state.get("done") and state.get("measurement_done")):
-            problems.append(f"evalsync end/stop missing: {state}")
+        if coordinated:
+            sync = ctx.wait(ctx.sync, SYNC_END_SECONDS)
+            state = self.sync_state(ctx)
+            ctx.knot["evalsync"].update(exit_status=sync, **{k: state.get(k) for k in ("measuring", "ended", "done",
+                                                                                        "measurement_done", "workers")})
+            if sync != 0 or not (state.get("done") and state.get("measurement_done")):
+                problems.append(f"evalsync end/stop missing: {state}")
+        return problems
+
+    def stop(self, ctx):
+        measured = ctx.knot.get("measure")
+        if measured is None:
+            problems = self.stop_launch(ctx, ctx.knot, True)
+            ctx.knot["owner_stats"] = read_json(ctx.work / GATE_STATS_FILE)
+        elif measured.get("started"):
+            problems = self.stop_launch(ctx, measured, False)
+            measured["owner_stats"] = read_json(ctx.work / STATS_FILE)
+        else:
+            # measure() stopped the gate's launch and judged it, and started no other.
+            problems = []
         if ctx.case["stack"] in stacks.KERNEL_SOCKETS:
             # The server released its address and port.
             try:
@@ -163,6 +212,90 @@ class Knot(GuestPlugin):
                 problems.append(f"{ctx.server_address}:{ctx.ports[0]} cannot be bound after the server: {error}")
         self.save_server(ctx)
         return problems
+
+    # -- measure mode --------------------------------------------------------
+
+    def measure_ready(self, ctx, record):
+        """Wait until the measurement's launch reports every owner ready and, where the stack keeps a status
+        file (ntcp), every owner listens on the port; returns the problems."""
+        started, seconds = time.monotonic(), ctx.config["measure_seconds"]["ready"]
+        owners, unserved = ctx.case["owners"], ["not started"]
+        while True:
+            code = ctx.server.proc.poll()
+            if code is not None:
+                return [f"the measurement's knot-bench exited with status {code} before it was ready: "
+                        f"{self.output(ctx)[-400:]}"]
+            found = marker(ctx.case["stack"]).search(self.output(ctx))
+            if found:
+                status = stack_native.server_status(ctx.native)
+                unserved = stack_native.unserved(status, ctx.ports) if status is not None else []
+                if not unserved:
+                    record["ready"] = dict(owners=int(found.group(1)), evidence=found.group(0),
+                                           seconds=round(time.monotonic() - started, 3))
+                    ready = record["ready"]["owners"]
+                    return [] if ready == owners else [f"the measurement's knot-bench reported {ready} owners "
+                                                       f"ready, {owners} requested"]
+            if time.monotonic() - started > seconds:
+                return [f"the measurement's knot-bench was not ready in {seconds} s: "
+                        + ("; ".join(unserved) if found else "no ready line")]
+            time.sleep(POLL)
+
+    def probe(self, ctx, record):
+        """knot_load's probe of every load question; returns the problems."""
+        report = ctx.out / "measure-probe.json"
+        report.unlink(missing_ok=True)
+        argv = ctx.client_argv([self.python(ctx), "-B", str(LOAD), "probe", "--address", ctx.server_address,
+                                "--client-address", ctx.client_address, "--port", str(ctx.ports[0]),
+                                "--output", str(report)])
+        code, output = ctx.run(argv, "measure-probe", ctx.config["measure_seconds"]["probe"])
+        found = read_json(report) or {}
+        record["probe"] = dict(exit_status=code, passed=found.get("passed"), problems=found.get("problems"))
+        if code == 0 and found.get("passed") is True:
+            return []
+        return [f"the load's probe: {problem}" for problem in found.get("problems") or
+                [f"exited with status {code}: {output[-400:]}"]]
+
+    def stop_gate(self, ctx):
+        """End the gate's launch, judged as stop() and, on a stack with a status file, the case phase would
+        judge it; returns the problems."""
+        path = ctx.native.get("status")
+        token = None
+        if path:
+            token = f"{ctx.case['name']}-gate-before-stop"
+            _, waiting, seconds = stack_native.snapshot(ctx.native, token)
+            ctx.knot["gate_snapshot"] = dict(token=token, unanswered=waiting, seconds=seconds)
+        problems = self.stop_launch(ctx, ctx.knot, True)
+        ctx.knot["owner_stats"] = read_json(ctx.work / GATE_STATS_FILE)
+        if path:
+            status = stack_native.server_status(ctx.native)
+            if status is None:
+                problems.append("the gate's server wrote no status")
+            else:
+                shutil.copyfile(path, ctx.out / GATE_STATUS_FILE)
+                problems += stack_native.status_problems(status, token, ctx.native["flush"])
+                ctx.knot["gate_deviations"] = stack_native.status_deviations(status, token)
+            for stale in (Path(path), Path(path + ".snapshot")):
+                stale.unlink(missing_ok=True)
+        return problems
+
+    def measure(self, ctx):
+        ctx.measure_results(points=[])
+        problems = self.stop_gate(ctx)
+        record = ctx.knot["measure"] = dict(started=False, limits=ctx.config["measure_limits"])
+        self.save_server(ctx)
+        if problems:
+            return [f"the gate's launch: {problem}" for problem in problems]
+        # The gate's server exited already: this starts the measurement's (server()).
+        ctx.restart_server(SIGTERM, ctx.config["stop_seconds"])
+        record["started"] = True
+        problems = self.measure_ready(ctx, record) or self.probe(ctx, record)
+        self.save_server(ctx)
+        if problems:
+            return problems
+        workloads = [load.Workload(name, "dns", config, knot_load.FIELDS[name])
+                     for name, config in knot_load.WORKLOADS.items()]
+        # first: it marks the placement the Observer's stands beside
+        return load.sweep(ctx, "knot", ctx.ports[0], workloads, [load.OwnerStats(ctx.work / STATS_FILE)])
 
     def verdict(self, ctx, result):
         problems = []

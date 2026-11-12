@@ -1,8 +1,9 @@
 # The Knot plugin's derivations: the guest root (the guest module, its helpers,
 # today's zone fixtures and bin/knot-test-python, the interpreter with evalsync
-# and dnspython that runs the evalsync manager and the DNS client) and the
-# plugin's own sandbox test: whole cases of the real Linux variant on loopback.
-{ pkgs, evalsync, benchmarks }:
+# and dnspython that runs the evalsync manager, the DNS client and the load's
+# probe), the plugin's own sandbox test: whole cases of the real Linux variant
+# on loopback, and the measure-mode load root: xylem (bin/xylem).
+{ pkgs, evalsync, benchmarks, xylem }:
 let
   inherit (pkgs) lib;
   fixtures = ../../../benchmarks/knot/tests/fixtures;
@@ -11,7 +12,7 @@ let
   guest = pkgs.runCommand "stackbench-knot-guest" { } ''
     d=$out/share/stackbench-plugin
     install -Dm444 ${./guest.py} $d/guest.py
-    for helper in knot_zones knot_client knot_peer; do
+    for helper in knot_zones knot_client knot_peer knot_load; do
       install -Dm444 ${./.}/$helper.py $d/$helper.py
     done
     install -Dm444 ${fixtures}/example.test.zone $d/fixtures/example.test.zone
@@ -41,4 +42,7 @@ let
 in
 {
   inherit guest selftest;
+
+  # xylem's package installs bin/xylem itself.
+  load = xylem;
 }

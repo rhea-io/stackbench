@@ -2,35 +2,69 @@
 workload and budgets, and the build-identity checks of
 benchmarks/knot/tests/build_matrix.py before any VM boots.
 
-    tests/run.py --benchmark knot --all --workers 1,2 --pf PF --out DIR
+    tests/run.py --benchmark knot --all --workers 1,2,4 --pf PF --out DIR
+
+A serving case that measures (--measure) runs the gate, then knot-bench again with
+MEASURE_MAX_CLIENTS and MEASURE_IDLE_MS and the Xylem DNS load of LOAD_WORKLOADS
+(guest.py, knot_load.py).
 """
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 
+from harness import load
 from harness.elf import elf_identity
 from harness.plugin import Budget, HostPlugin, Variant
 import stacks
+from stacks import native
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "benchmarks/knot/source.json"
 PORT = 5353
-# Not ported yet (phase 2): benchmarks/knot/default.nix builds no ntcp backend.
-NOT_PORTED = ("ntcp",)
 IDLE_MS = 700
 MAX_CLIENTS = 16
-# Seastar's churn: more connections than its old per-owner handle cap.
-CHURN_STACKS = ("seastar",)
+# The churn: more short-lived connections than 65536 per owner (knot_client requires it), on
+# Seastar (its old per-owner handle cap) and ntcp (its connection records recycled many times
+# over: NTCP_MAX_CONNECTIONS per owner, compact TIME-WAIT).
+CHURN_STACKS = ("seastar", "ntcp")
 CHURN_SECONDS = 600
+# The client closes each churn connection first, so Linux's own TIME-WAIT bounds its rate: the
+# default ephemeral ports (32768-60999) once per 60 s. A churn gets CHURN_MARGIN times that long,
+# at least CHURN_SECONDS.
+CLIENT_PORTS, TIME_WAIT_SECONDS, CHURN_MARGIN = 60999 - 32768 + 1, 60, 1.25
 CLIENT_SECONDS = 120
 STOP_SECONDS = 20
+# The measurement's launch: room for every connection of a sweep's point on one owner (ntcp
+# admits stacks.native's NTCP_MAX_CONNECTIONS, 1024, per owner), never idle-closed within a run.
+MEASURE_MAX_CLIENTS = 1024
+MEASURE_IDLE_MS = 30000
+MEASURE_READY_SECONDS = 90
+PROBE_SECONDS = 30
+SYNC_END_SECONDS = 10       # guest.py's: after the gate's exit, until the manager saw its end
+# The load workloads of the measurement (knot_load.WORKLOADS).
+LOAD_WORKLOADS = ("pairs", "wildcard")
 # Symbols of the real engine and transport (build_matrix.py).
 SYMBOLS = ("kb_answer", "kb_backend", "knot_pkt_parse", "process_query_layer", "mux_socket", "stack_workers_start")
 
 
 def churn(case):
     return 65536 * case.owners + 1024 if case.stack in CHURN_STACKS else 0
+
+
+def churn_seconds(case):
+    """The churn's deadline: CHURN_MARGIN times what the client's ports allow, at least CHURN_SECONDS."""
+    bound = churn(case) * TIME_WAIT_SECONDS / CLIENT_PORTS
+    return max(CHURN_SECONDS, 10 * math.ceil(CHURN_MARGIN * bound / 10))
+
+
+def measure_seconds(case):
+    """The gate's counter snapshot and stop, the measurement's launch and probe, then the load sweep
+    with the case's repetitions and fixed open-loop rates."""
+    return (native.NTCP_SNAPSHOT_SECONDS + STOP_SECONDS + SYNC_END_SECONDS + MEASURE_READY_SECONDS + PROBE_SECONDS
+            + load.seconds(len(LOAD_WORKLOADS), repeats=case.measure_repeats, fixed=len(case.open_loop_rps),
+                           at=dict(case.measure_repeats_at)))
 
 
 class BuildError(ValueError):
@@ -89,26 +123,39 @@ class KnotPlugin(HostPlugin):
     name = "knot"
     attribute = ("tests", "benchmarks", "knot")
     guest_roots = ("guest",)
-    variants = tuple(Variant(stack, stack, ("benchmarks", "knot", stack)) for stack in stacks.STACKS
-                     if stack not in NOT_PORTED)
+    variants = tuple(Variant(stack, stack, ("benchmarks", "knot", stack)) for stack in stacks.STACKS)
     ports = (PORT,)
+    load_workloads = LOAD_WORKLOADS
 
     def __init__(self):
         self.identities = {}
 
     def client_seconds(self, case):
-        return CLIENT_SECONDS + (CHURN_SECONDS if churn(case) else 0)
+        return CLIENT_SECONDS + (churn_seconds(case) if churn(case) else 0)
+
+    def measures(self, case):
+        return case.kind == "serve"
+
+    def case_roots(self, case):
+        return self.guest_roots + (("load",) if case.measure else ())
 
     def budget(self, case):
-        return Budget(ready=90, client=self.client_seconds(case) + 30, stop=STOP_SECONDS + 20, refuse=30, prepare=30)
+        return Budget(ready=90, client=self.client_seconds(case) + 30, stop=STOP_SECONDS + 20, refuse=30, prepare=30,
+                      measure=measure_seconds(case))
 
     def check_build(self, case, built, commands):
         self.identities[case.name] = build_identity(case, built, SOURCE)
 
     def guest_config(self, case, built):
-        return dict(idle_ms=IDLE_MS, max_clients=MAX_CLIENTS, churn=churn(case), churn_seconds=CHURN_SECONDS,
-                    client_seconds=self.client_seconds(case), stop_seconds=STOP_SECONDS,
-                    build=self.identities.get(case.name))
+        config = dict(idle_ms=IDLE_MS, max_clients=MAX_CLIENTS, churn=churn(case), churn_seconds=churn_seconds(case),
+                      client_seconds=self.client_seconds(case), stop_seconds=STOP_SECONDS,
+                      build=self.identities.get(case.name))
+        if case.measure:
+            config.update(measure=load.settings(case.measure_repeats, dict(case.open_loop_rps),
+                                                dict(case.measure_repeats_at)),
+                          measure_limits=dict(max_clients=MEASURE_MAX_CLIENTS, idle_ms=MEASURE_IDLE_MS),
+                          measure_seconds=dict(ready=MEASURE_READY_SECONDS, probe=PROBE_SECONDS))
+        return config
 
 
 PLUGIN = KnotPlugin()
