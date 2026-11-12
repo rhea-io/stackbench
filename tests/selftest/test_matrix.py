@@ -205,6 +205,7 @@ class FakeBoundary:
         proc = vm.tmp.parent / "proc"
         proc.mkdir()
         (proc / "stat").write_text("".join(f"cpu{c} 10 0 5 900 0 1 1 0 0 0\n" for c in cpus))
+        (proc / "schedstat").write_text("version 16\n" + "".join(f"cpu{c} 0 0 0 0 0 0 150000000 0 0\n" for c in cpus))
         for tid, comm in ((1, "qemu-system-x86"), (10, "CPU 0/KVM")):
             task = proc / f"1/task/{tid}"
             task.mkdir(parents=True)

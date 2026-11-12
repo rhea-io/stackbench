@@ -5,8 +5,8 @@ A run that measures names the lab's LAB BUSY window it runs in (--measure-window
 and pins every measured guest: vCPU n (QEMU's thread "CPU n/KVM") on host CPU
 vcpus[n], every other QEMU thread on the emulator CPU (--measure-cpus,
 --emulator-cpu). While a measured case's guest phase runs, Sampler reads about
-once a second, with CLOCK_REALTIME timestamps, /proc/stat of the pinned CPUs and
-/proc/<qemu>/task/<tid>/{schedstat,status} of every QEMU thread; it writes
+once a second, with CLOCK_REALTIME timestamps, /proc/stat and /proc/schedstat of the
+pinned CPUs and /proc/<qemu>/task/<tid>/{schedstat,status} of every QEMU thread; it writes
 nothing. intrusion() turns the samples into each guest-reported window's
 foreign CPU time per pinned CPU and run-queue wait and nonvoluntary switches per
 QEMU thread. Admission (host.measure_admission) and the pinning itself
@@ -28,6 +28,11 @@ VCPU_THREAD = re.compile(r"^CPU (\d+)/KVM$")
 # /proc/stat cpuN fields, in the kernel's order, and those of busy time.
 STAT_FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq")
 BUSY = ("user", "nice", "system", "irq", "softirq")
+# /proc/schedstat versions whose cpuN line is "cpuN yld_count legacy sched_count sched_goidle
+# ttwu_count ttwu_local rq_cpu_time run_delay pcount" (Documentation/scheduler/sched-stats.rst).
+SCHEDSTAT_VERSIONS = ("15", "16")
+SCHEDSTAT_CPU_FIELDS = 9
+RQ_CPU_TIME = 7
 SAMPLE_SECONDS = 1.0
 # At most a quarter of one sampling period of uncertainty, including observed drift.
 CLOCK_UNCERTAINTY = SAMPLE_SECONDS / 4
@@ -126,14 +131,34 @@ def stat_cpus(text, cpus):
     return found
 
 
+def schedstat_cpus(text, cpus):
+    """{cpu: rq_cpu_time ns} of /proc/schedstat's cpuN lines of `cpus` (versions 15 and 16 only)."""
+    lines = text.splitlines()
+    version = lines[0].split() if lines else []
+    require(len(version) == 2 and version[0] == "version" and version[1] in SCHEDSTAT_VERSIONS,
+            f"/proc/schedstat starts {lines[0] if lines else ''!r}, not version {' or '.join(SCHEDSTAT_VERSIONS)}")
+    wanted = {f"cpu{cpu}": cpu for cpu in cpus}
+    found = {}
+    for line in lines[1:]:
+        fields = line.split()
+        if fields and fields[0] in wanted:
+            require(len(fields) == 1 + SCHEDSTAT_CPU_FIELDS,
+                    f"/proc/schedstat line {line!r} has {len(fields) - 1} fields, not {SCHEDSTAT_CPU_FIELDS}")
+            found[wanted[fields[0]]] = int(fields[RQ_CPU_TIME])
+    missing = sorted(set(cpus) - set(found))
+    require(not missing, f"/proc/schedstat has no line of CPUs {cpu_list(missing)}")
+    return found
+
+
 def sample(proc, pid, cpus, clock=time.time):
-    """One sample: the CLOCK_REALTIME time, the pinned CPUs' /proc/stat and every QEMU thread's
-    run and wait ns (schedstat) and nonvoluntary context switches."""
+    """One sample: the CLOCK_REALTIME time, the pinned CPUs' /proc/stat and /proc/schedstat
+    rq_cpu_time, and every QEMU thread's run and wait ns (schedstat) and nonvoluntary context switches."""
     proc = Path(proc)
     now = clock()
     stat = (proc / "stat").read_text()
     boot = next((int(line.split()[1]) for line in stat.splitlines() if line.startswith("btime ")), None)
-    sampled = dict(time=now, boot=boot, cpus=stat_cpus(stat, cpus), threads={}, gaps=[])
+    sampled = dict(time=now, boot=boot, cpus=stat_cpus(stat, cpus),
+                   rq_cpu_time=schedstat_cpus((proc / "schedstat").read_text(), cpus), threads={}, gaps=[])
     for task in (proc / str(pid) / "task").iterdir():
         try:
             comm = (task / "comm").read_text().rstrip("\n")
@@ -203,16 +228,21 @@ def window_interval(samples, start, end):
 
 
 def intrusion(samples, windows, vcpus, emulator, clk_tck):
-    """Per guest window {name, start, end} (CLOCK_REALTIME): foreign_us per pinned CPU (its busy
-    user+nice+system+irq+softirq time minus the run time of the QEMU threads pinned there), and per
-    QEMU thread (vCPU or emulator) the run-queue wait ns and nonvoluntary context switches.
+    """Per guest window {name, start, end} (CLOCK_REALTIME): per pinned CPU, busy_us (its
+    user+nice+system+irq+softirq time from /proc/stat, tick-sampled at CLK_TCK) and foreign_us (busy_us
+    minus qemu_us, the exact schedstat run time of the QEMU threads pinned there), next to rq_busy_us (the
+    CPU's /proc/schedstat rq_cpu_time, exact ns that non-idle tasks ran there, but credited when a task
+    switches out, so a task on the CPU at an interval edge moves its current run into a later interval)
+    and rq_foreign_us (rq_busy_us minus qemu_us); and per QEMU thread (vCPU or emulator) the run-queue
+    wait ns and nonvoluntary context switches.
     `incomplete` identifies intervals where observed thread totals omit unknown activity; in those
-    windows foreign_us is the residual after observed QEMU time, not a precise foreign-only value.
+    windows foreign_us and rq_foreign_us are residuals after observed QEMU time, not precise foreign-only
+    values.
     QEMU spawns and retires emulator threads (thread-pool workers) routinely: a thread that is not a
     vCPU thread and whose every observation in the window is pinned to exactly the emulator CPU can
     only have run there, so its appearance, disappearance or identity change goes into
     `emulator_churn` instead and leaves the window sampled; the emulator CPU's entry then carries
-    bound="upper", as its foreign_us counts the thread's unobserved run time as foreign."""
+    bound="upper", as its foreign_us and rq_foreign_us count the thread's unobserved run time as foreign."""
     pinned = [*vcpus, emulator]
     result = []
     for window in windows:
@@ -286,8 +316,10 @@ def intrusion(samples, windows, vcpus, emulator, clk_tck):
         for cpu in pinned:
             ticks = sum(last["cpus"][cpu][key] - first["cpus"][cpu][key] for key in BUSY)
             busy_us = ticks * 1_000_000 / clk_tck
+            rq_busy_us = (last["rq_cpu_time"][cpu] - first["rq_cpu_time"][cpu]) / 1000
             cpus[str(cpu)] = dict(role="emulator" if cpu == emulator else "vcpu", busy_us=round(busy_us),
-                                  qemu_us=round(qemu_us[cpu]), foreign_us=round(busy_us - qemu_us[cpu]))
+                                  qemu_us=round(qemu_us[cpu]), foreign_us=round(busy_us - qemu_us[cpu]),
+                                  rq_busy_us=round(rq_busy_us), rq_foreign_us=round(rq_busy_us - qemu_us[cpu]))
         if emulator_churn:
             cpus[str(emulator)]["bound"] = "upper"
         report = dict(entry, status="incomplete" if incomplete else "sampled",
@@ -353,7 +385,9 @@ def clock_alignment(before, after, samples):
 
 
 def host_report(sampler, windows, vcpus, emulator, clk_tck=None, alignment=None):
-    """Convert only bounded guest windows, keeping uncertain edges outside the sampled interval."""
+    """Convert only bounded guest windows, keeping uncertain edges outside the sampled interval.
+    Each window's busy_us/foreign_us are tick-sampled (/proc/stat), rq_busy_us/rq_foreign_us and
+    qemu_us exact (schedstat); see intrusion()."""
     clk_tck = clk_tck or os.sysconf("SC_CLK_TCK")
     alignment = alignment or dict(adequate=False, reason="clock alignment unavailable")
     output = []
@@ -389,6 +423,10 @@ def host_report(sampler, windows, vcpus, emulator, clk_tck=None, alignment=None)
                 limitations="Complete means every window has usable interior samples and no detected sampling "
                             "failures or attribution gaps; it does not mean full-window coverage. Emulator-only QEMU "
                             "threads that come and go (emulator_churn) leave a window complete but make the emulator "
-                            "CPU's foreign_us an upper bound (bound=upper). Sample times mark "
+                            "CPU's foreign_us and rq_foreign_us upper bounds (bound=upper). busy_us is /proc/stat "
+                            "time sampled at clk_tck ticks, so foreign_us = busy_us - qemu_us is no bound either way "
+                            "on a mostly idle CPU; rq_busy_us is /proc/schedstat rq_cpu_time, exact ns of non-idle "
+                            "tasks but credited when a task switches out, so a run spanning a sample moves into a "
+                            "later interval; qemu_us is exact schedstat thread run time. Sample times mark "
                             "the start of counter reads, which occur over time. Clock bounds depend on the stated "
                             "offset assumption; short-lived threads and transient clock steps may be missed.")

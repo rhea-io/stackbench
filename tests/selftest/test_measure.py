@@ -23,7 +23,7 @@ def thread(comm, run_ns, wait_ns, nonvoluntary, cpu=None):
 
 def series():
     """vCPUs 0 and 1 on host CPUs 2 and 4, the emulator on 6; CLK_TCK 100. The window 100..104
-    is measured from the samples at 101 and 103."""
+    is measured from the samples at 101 and 103. rq_cpu_time disagrees with the ticks on CPUs 2 and 6."""
     samples = []
     for t, k in ((99.0, 0), (101.0, 1), (102.0, 2), (103.0, 3), (105.0, 4)):
         threads = {1: thread("qemu-system-x86", 10**8 * k, 1000 * k, 2 * k),
@@ -36,7 +36,8 @@ def series():
         samples.append(dict(time=t, boot=0, cpus={
             2: stat(75 * k, 2.5 * k, 10 * k, 10 * k, 50 * k, 1 * k, 1.5 * k),
             4: stat(50 * k, 0, 0, 50 * k, 0, 0, 0),
-            6: stat(20 * k, 0, 5 * k, 75 * k, 0, 0, 0)}, threads=threads))
+            6: stat(20 * k, 0, 5 * k, 75 * k, 0, 0, 0)},
+            rq_cpu_time={2: 8 * 10**8 * k, 4: 5 * 10**8 * k, 6: 15 * 10**7 * k}, threads=threads))
     return samples
 
 
@@ -70,11 +71,15 @@ class IntrusionTest(unittest.TestCase):
         (window,) = measure.intrusion(series(), windows, [2, 4], 6, 100)
         self.assertEqual((window["name"], window["status"]), ("steady", "sampled"))
         self.assertEqual(window["interval"], dict(start=101.0, end=103.0, samples=3))
-        # CPU 2: (150 user + 5 nice + 20 system + 2 irq + 3 softirq) ticks = 1.8 s busy, 1.5 s of it CPU 0/KVM.
+        # CPU 2: (150 user + 5 nice + 20 system + 2 irq + 3 softirq) ticks = 1.8 s busy, 1.5 s of it CPU 0/KVM;
+        # its rq_cpu_time grew 1.6 s. CPU 6's 300 ms rq_cpu_time is below its QEMU time, kept negative.
         self.assertEqual(window["cpus"], {
-            "2": dict(role="vcpu", busy_us=1_800_000, qemu_us=1_500_000, foreign_us=300_000),
-            "4": dict(role="vcpu", busy_us=1_000_000, qemu_us=1_000_000, foreign_us=0),
-            "6": dict(role="emulator", busy_us=500_000, qemu_us=400_000, foreign_us=100_000)})
+            "2": dict(role="vcpu", busy_us=1_800_000, qemu_us=1_500_000, foreign_us=300_000,
+                      rq_busy_us=1_600_000, rq_foreign_us=100_000),
+            "4": dict(role="vcpu", busy_us=1_000_000, qemu_us=1_000_000, foreign_us=0,
+                      rq_busy_us=1_000_000, rq_foreign_us=0),
+            "6": dict(role="emulator", busy_us=500_000, qemu_us=400_000, foreign_us=100_000,
+                      rq_busy_us=300_000, rq_foreign_us=-100_000)})
         self.assertEqual([(t["comm"], t["role"], t["vcpu"], t["cpu"], t["wait_ns"], t["nonvoluntary_switches"])
                           for t in window["threads"]],
                          [("qemu-system-x86", "emulator", None, 6, 2000, 4), ("IO mon_iothread", "emulator", None, 6, 20, 2),
@@ -115,7 +120,8 @@ class IntrusionTest(unittest.TestCase):
                 threads[3] = dict(thread("worker", worker_ns, worker_ns // 1000, worker_ns // 100_000_000, 2),
                                   starttime=10200)
             return dict(time=t, boot=0, threads=threads, cpus={2: stat(110 * int(t), 0, 0, 0, 0, 0, 0),
-                                                       6: stat(ticks6, 0, 0, 0, 0, 0, 0)})
+                                                       6: stat(ticks6, 0, 0, 0, 0, 0, 0)},
+                        rq_cpu_time={2: 11 * 10**8 * int(t), 6: ticks6 * 10**7})
 
         samples = [at(101.0, 10**8, None, 1000), at(102.0, 2 * 10**8, 3 * 10**8, 1025),
                    at(103.0, 3 * 10**8, 5 * 10**8, 1050)]
@@ -123,8 +129,10 @@ class IntrusionTest(unittest.TestCase):
         (window,) = measure.intrusion(samples, windows, [2], 6, 100)
         self.assertEqual(window["status"], "incomplete")
         self.assertEqual(window["interval"], dict(start=101.0, end=103.0, samples=3))
-        self.assertEqual(window["cpus"]["2"], dict(role="vcpu", busy_us=2_200_000, qemu_us=2_200_000, foreign_us=0))
-        self.assertEqual(window["cpus"]["6"], dict(role="emulator", busy_us=500_000, qemu_us=200_000, foreign_us=300_000))
+        self.assertEqual(window["cpus"]["2"], dict(role="vcpu", busy_us=2_200_000, qemu_us=2_200_000, foreign_us=0,
+                                                   rq_busy_us=2_200_000, rq_foreign_us=0))
+        self.assertEqual(window["cpus"]["6"], dict(role="emulator", busy_us=500_000, qemu_us=200_000, foreign_us=300_000,
+                                                   rq_busy_us=500_000, rq_foreign_us=300_000))
         worker = next(t for t in window["threads"] if t["tid"] == 3)
         self.assertEqual((worker["cpu"], worker["run_ns"], worker["wait_ns"], worker["nonvoluntary_switches"]),
                          (2, 200_000_000, 200_000, 2))
@@ -133,15 +141,17 @@ class IntrusionTest(unittest.TestCase):
     def test_exiting_and_short_lived_threads_are_accounted_up_to_last_observation(self):
         def at(t, threads):
             return dict(time=t, boot=0, threads=threads,
-                        cpus={2: stat(0, 0, 0, 0, 0, 0, 0), 6: stat(100 * t, 0, 0, 0, 0, 0, 0)})
+                        cpus={2: stat(0, 0, 0, 0, 0, 0, 0), 6: stat(100 * t, 0, 0, 0, 0, 0, 0)},
+                        rq_cpu_time={2: 0, 6: 10**9 * t})
 
         samples = [at(0, {1: thread("old", 100_000_000, 10, 1)}),
                    at(1, {1: thread("old", 300_000_000, 30, 3),
                           2: dict(thread("new", 150_000_000, 15, 2), starttime=50)}),
                    at(2, {})]
         (window,) = measure.intrusion(samples, [dict(name="w", start=0, end=2)], [2], 6, 100)
-        self.assertEqual(window["cpus"]["6"], dict(role="emulator", busy_us=2_000_000,
-                                                   qemu_us=200_000, foreign_us=1_800_000, bound="upper"))
+        self.assertEqual(window["cpus"]["6"], dict(role="emulator", busy_us=2_000_000, qemu_us=200_000,
+                                                   foreign_us=1_800_000, rq_busy_us=2_000_000,
+                                                   rq_foreign_us=1_800_000, bound="upper"))
         self.assertEqual([(t["tid"], t["run_ns"], t["wait_ns"], t["nonvoluntary_switches"])
                           for t in window["threads"]], [(1, 200_000_000, 20, 2), (2, 0, 0, 0)])
         self.assertEqual(window["status"], "sampled")
@@ -157,7 +167,8 @@ class IntrusionTest(unittest.TestCase):
 
         def at(t, threads):
             return dict(time=t, boot=0, threads=threads,
-                        cpus={2: stat(0, 0, 0, 0, 0, 0, 0), 6: stat(100 * t, 0, 0, 0, 0, 0, 0)})
+                        cpus={2: stat(0, 0, 0, 0, 0, 0, 0), 6: stat(100 * t, 0, 0, 0, 0, 0, 0)},
+                        rq_cpu_time={2: 0, 6: 10**9 * t})
 
         samples = [at(0, {3: observed(10, 100_000_000)}), at(1, {3: observed(10, 200_000_000)}),
                    at(2, {3: observed(20, 500_000_000)}), at(3, {3: observed(20, 600_000_000)})]
@@ -172,7 +183,8 @@ class IntrusionTest(unittest.TestCase):
     def test_preexisting_thread_missing_from_first_sample_uses_first_observation_as_baseline(self):
         def at(t, threads):
             return dict(time=t, boot=0, threads=threads,
-                        cpus={2: stat(0, 0, 0, 0, 0, 0, 0), 6: stat(100 * t, 0, 0, 0, 0, 0, 0)})
+                        cpus={2: stat(0, 0, 0, 0, 0, 0, 0), 6: stat(100 * t, 0, 0, 0, 0, 0, 0)},
+                        rq_cpu_time={2: 0, 6: 10**9 * t})
 
         samples = [at(10, {}),
                    at(11, {7: dict(thread("worker", 9_000_000_000, 900, 90), starttime=100)}),
@@ -190,10 +202,10 @@ class IntrusionTest(unittest.TestCase):
         for boot, starttime in ((None, 1100), (0, None), (0, 1000)):
             with self.subTest(boot=boot, starttime=starttime):
                 idle = stat(0, 0, 0, 0, 0, 0, 0)
-                samples = [dict(time=10, boot=boot, threads={}, cpus={2: idle, 6: idle}),
+                samples = [dict(time=10, boot=boot, threads={}, cpus={2: idle, 6: idle}, rq_cpu_time={2: 0, 6: 0}),
                            dict(time=11, boot=boot, threads={7: dict(thread("worker", 500, 5, 1, 2),
                                                                     starttime=starttime)},
-                                cpus={2: stat(100, 0, 0, 0, 0, 0, 0), 6: idle})]
+                                cpus={2: stat(100, 0, 0, 0, 0, 0, 0), 6: idle}, rq_cpu_time={2: 10**9, 6: 0})]
                 (window,) = measure.intrusion(samples, [dict(name="w", start=10, end=11)], [2], 6, 100)
                 self.assertEqual(window["status"], "incomplete")
                 self.assertEqual(window["incomplete"],
@@ -227,7 +239,8 @@ class IntrusionTest(unittest.TestCase):
         self.assertEqual(window["emulator_churn"],
                          [dict(tid=20, comm="worker", start=102.0, end=103.0, reason="thread disappeared")])
         self.assertEqual(window["cpus"]["6"], dict(role="emulator", busy_us=500_000, qemu_us=400_000,
-                                                   foreign_us=100_000, bound="upper"))
+                                                   foreign_us=100_000, rq_busy_us=300_000,
+                                                   rq_foreign_us=-100_000, bound="upper"))
         self.assertEqual({"bound" in window["cpus"][cpu] for cpu in ("2", "4")}, {False})
 
         alignment = measure.clock_alignment(ClockAlignmentTest.probe(95, 85, 0),
@@ -326,6 +339,8 @@ class ClockAlignmentTest(unittest.TestCase):
         self.assertEqual(window["interval"], dict(start=101.0, end=103.0, samples=3, last_read_end=103.0))
         self.assertIn("does not mean full-window coverage", report["limitations"])
         self.assertEqual(window["cpus"]["2"]["foreign_us"], 300000)
+        self.assertEqual((window["cpus"]["2"]["rq_busy_us"], window["cpus"]["2"]["rq_foreign_us"]), (1_600_000, 100_000))
+        self.assertIn("rq_cpu_time", report["limitations"])
         self.assertEqual(windows[0]["start"], 90)
 
     def test_sampling_gap_in_interior_window_prevents_completion(self):
@@ -406,6 +421,7 @@ class SamplerTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.proc)
         (self.proc / "stat").write_text("cpu  1 2 3 4 5 6 7 0 0 0\ncpu2 10 1 5 900 3 1 2 0 0 0\n"
                                         "cpu4 20 0 6 800 0 0 0 0 0 0\ncpu6 30 0 7 700 0 0 0 0 0 0\nintr 5\nbtime 5\n")
+        self.schedstat(16)
         for tid, comm, run, wait, switches, cpu in ((1, "qemu-system-x86", 100, 7, 3, 6),
                                                      (10, "CPU 0/KVM", 900, 11, 5, 2)):
             task = self.proc / f"1/task/{tid}"
@@ -416,6 +432,14 @@ class SamplerTest(unittest.TestCase):
             (task / "status").write_text(f"Name:\t{comm}\nvoluntary_ctxt_switches:\t9\n"
                                          f"nonvoluntary_ctxt_switches:\t{switches}\nCpus_allowed_list:\t{cpu}\n")
 
+    def schedstat(self, version, rq_cpu_time=(2000, 4000, 6000)):
+        """A /proc/schedstat of `version` with CPUs 2, 4 and 6 (and their domain lines)."""
+        lines = [f"version {version}", "timestamp 4295000000"]
+        for cpu, ns in zip((2, 4, 6), rq_cpu_time):
+            lines += [f"cpu{cpu} 0 0 11 12 13 14 {ns} {ns + 1} 17",
+                      f"domain0 00000000,00000055 " + " ".join(["0"] * 45)]
+        (self.proc / "schedstat").write_text("\n".join(lines) + "\n")
+
     def tree(self):
         return {str(p): p.read_text() if p.is_file() else None for p in sorted(self.proc.rglob("*"))}
 
@@ -423,10 +447,57 @@ class SamplerTest(unittest.TestCase):
         value = measure.sample(self.proc, 1, [2, 4, 6], clock=lambda: 42.0)
         self.assertEqual((value["time"], value["boot"]), (42.0, 5))
         self.assertEqual(value["cpus"][2], stat(10, 1, 5, 900, 3, 1, 2))
+        self.assertEqual(value["rq_cpu_time"], {2: 2000, 4: 4000, 6: 6000})
         self.assertEqual(value["threads"], {1: dict(thread("qemu-system-x86", 100, 7, 3), starttime=10),
                                             10: dict(thread("CPU 0/KVM", 900, 11, 5), starttime=100)})
         with self.assertRaisesRegex(Failure, "no line of CPUs 8"):
             measure.sample(self.proc, 1, [2, 8])
+
+    def test_rq_cpu_time_of_schedstat_versions_15_and_16(self):
+        for version in (15, 16):
+            with self.subTest(version=version):
+                self.schedstat(version, (729011558656548, 5, 0))
+                self.assertEqual(measure.sample(self.proc, 1, [2, 4, 6])["rq_cpu_time"],
+                                 {2: 729011558656548, 4: 5, 6: 0})
+        with self.assertRaisesRegex(Failure, "/proc/schedstat has no line of CPUs 8"):
+            measure.schedstat_cpus((self.proc / "schedstat").read_text(), [2, 8])
+
+    def test_other_schedstat_versions_and_cpu_lines_fail(self):
+        for text, message in (("version 14\ncpu2 0 0 0 0 0 0 1 2 3\n", "'version 14', not version 15 or 16"),
+                              ("version 17\ncpu2 0 0 0 0 0 0 1 2 3\n", "'version 17', not version 15 or 16"),
+                              ("cpu2 0 0 0 0 0 0 1 2 3\n", "starts 'cpu2 .*', not version"),
+                              ("", "starts '', not version"),
+                              ("version 16\ncpu2 0 0 0 0 0 0 1 2\n", "has 8 fields, not 9"),
+                              ("version 16\ncpu2 0 0 0 0 0 0 1 2 3 4\n", "has 10 fields, not 9")):
+            with self.subTest(text=text):
+                (self.proc / "schedstat").write_text(text)
+                with self.assertRaisesRegex(Failure, message):
+                    measure.sample(self.proc, 1, [2])
+
+    def test_an_unreadable_or_mismatched_schedstat_is_a_sampler_error(self):
+        for setup in (lambda: (self.proc / "schedstat").unlink(), lambda: self.schedstat(17)):
+            with self.subTest(setup=setup):
+                self.schedstat(16)
+                setup()
+                with measure.Sampler(1, [2, 4, 6], proc=self.proc, interval=0.01) as sampler:
+                    pass
+                self.assertEqual(sampler.samples, [])
+                self.assertTrue(sampler.errors)
+
+    def test_fake_proc_rq_cpu_time_per_window(self):
+        first = measure.sample(self.proc, 1, [2, 4, 6], clock=lambda: 1)
+        self.schedstat(16, (2000 + 1_200_000_000, 4000, 6000 + 50_000_000))
+        (self.proc / "1/task/10/schedstat").write_text(f"{900 + 1_000_000_000} 11 4\n")
+        (self.proc / "1/task/1/schedstat").write_text(f"{100 + 80_000_000} 7 4\n")
+        second = measure.sample(self.proc, 1, [2, 4, 6], clock=lambda: 2)
+        (window,) = measure.intrusion([first, second], [dict(name="w", start=1, end=2)], [2, 4], 6, 100)
+        # The fake /proc/stat ticks are unchanged: busy_us 0 while QEMU ran, rq_cpu_time saw it.
+        self.assertEqual(window["cpus"]["2"], dict(role="vcpu", busy_us=0, qemu_us=1_000_000, foreign_us=-1_000_000,
+                                                   rq_busy_us=1_200_000, rq_foreign_us=200_000))
+        self.assertEqual(window["cpus"]["4"], dict(role="vcpu", busy_us=0, qemu_us=0, foreign_us=0,
+                                                   rq_busy_us=0, rq_foreign_us=0))
+        self.assertEqual(window["cpus"]["6"], dict(role="emulator", busy_us=0, qemu_us=80_000, foreign_us=-80_000,
+                                                   rq_busy_us=50_000, rq_foreign_us=-30_000))
 
     def test_fake_proc_affinity_drives_attribution(self):
         task = self.proc / "1/task/3"
