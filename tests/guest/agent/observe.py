@@ -379,7 +379,7 @@ class Observer(load.StackHook):
         client = fields["client"]
         require(point["mode"] in (load.CLOSED_LOOP, load.POISSON), f"a point of mode {point['mode']!r}")
         closed = point["mode"] == load.CLOSED_LOOP
-        client.update(load=load.load_threads(client["peer"], point["concurrency"]),
+        client.update(load=load.load_threads(client["peer"], point["connections"]),
                       threshold=CLIENT_BOUND if closed else None)
         client["cpus"] = {str(cpu): busy(fields["cpus"][str(cpu)], fields["cpus"][str(cpu)]["schedstat"],
                                          fields["seconds"]) for cpu in client["load"]}

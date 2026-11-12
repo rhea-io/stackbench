@@ -696,7 +696,9 @@ class MeasureContractTest(unittest.TestCase):
                 self.assertEqual(windows[-1], ("window", f"id-{mode}-{concurrency}",
                                                 1700000000.123456, 1700000030.123456))
                 self.assertEqual(len(self.points), prior + 1)
-                expected = dict(query="id", mode=mode, concurrency=concurrency, offered_rate=offered_rate, repeat=1,
+                # one request in flight per connection (HTTP/1.1)
+                expected = dict(query="id", mode=mode, concurrency=concurrency, connections=concurrency, pending=1,
+                                offered_rate=offered_rate, repeat=1,
                                 throughput_rps=0, p50_us=7, p99_us=19, p999_us=31, completed=47, errors=0,
                                 timed_out=0, failed=0, window=windows[-1][1], valid=False, exit_status=0,
                                 verdict="pass", validity=[], thresholds=[], requests=REQUESTS)
@@ -705,7 +707,7 @@ class MeasureContractTest(unittest.TestCase):
                         rate_source="case-peak",
                         sizing=dict(offered_rps=450, reference=dict(window="id-closed-loop-8", concurrency=8,
                                                                     throughput_rps=900, mean_us=9),
-                                    in_flight=450 * 9 / 1e6, headroom=4, minimum=32, threads=4,
+                                    in_flight=450 * 9 / 1e6, headroom=4, minimum=32, threads=4, pending=1,
                                     connections_per_thread=8, connections=32),
                         arrival=dict(dispatch="group", offered_rps=450, achieved_rps=0, achieved_ratio=0.0, sent=48,
                                      late_sends=0, late_fraction=0.0, unsent=0, unsent_fraction=0.0,
@@ -1249,7 +1251,8 @@ class WholeCaseTest(unittest.TestCase):
         self.assertEqual({cpu: row["busy"] for cpu, row in observed["client"]["cpus"].items()}, {"9": 0.0})
         self.assertEqual((observed["connections"]["exit_status"], observed["connections"]["flows"]), (0, []))
         self.assertEqual(result["results"]["points"], [dict(query="id", mode="closed-loop", concurrency=1,
-                                                             offered_rate=None, repeat=1, throughput_rps=0,
+                                                             connections=1, pending=1, offered_rate=None,
+                                                             repeat=1, throughput_rps=0,
                                                              p50_us=1, p99_us=2, p999_us=3, completed=10,
                                                              errors=0, timed_out=0, failed=0,
                                                              window="id-closed-loop-1", valid=False,

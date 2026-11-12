@@ -1,15 +1,18 @@
 """Xylem load: the measurement of a case that measures, for any plugin.
 
-A plugin supplies only what Xylem sends: per Workload its protocol and its
-[traffic_groups.protocol_config]. The harness owns the rest of each profile
-(the target: the server address and the plugin's port; transport tcp; the
-threads on the peer CPUs; the connections; one pending request per connection;
-unlimited latency sampling; the traffic policy; the durations) and the sweep:
-per workload, a closed loop at each concurrency of SWEEP, then a Poisson open
-loop offered OPEN_LOOP_FRACTION of the workload's closed-loop peak. The open
+A plugin supplies only what Xylem sends: per Workload its protocol, its
+[traffic_groups.protocol_config] and the requests one connection keeps in
+flight (`pending`, 1 unless the protocol multiplexes, e.g. gRPC's streams).
+The harness owns the rest of each profile (the target: the server address and
+the plugin's port; transport tcp; the threads on the peer CPUs; the
+connections; unlimited latency sampling; the traffic policy; the durations)
+and the sweep: per workload, a closed loop at each concurrency (requests in
+flight) of SWEEP, then a Poisson open loop offered OPEN_LOOP_FRACTION of the
+workload's closed-loop peak. A point of concurrency c keeps min(pending, c)
+requests in flight on each of its connections (point_connections). The open
 loop runs Xylem's group dispatch (each thread's one arrival process sends on
-its longest-idle connection) over connections sized from the closed loop
-(open_loop_sizing). Each point runs a warmup and a measured window. The
+its longest-idle connection with room) over connections sized from the closed
+loop (open_loop_sizing). Each point runs a warmup and a measured window. The
 measured window's load-loop timestamps become a measure window
 (Context.record_measure_window) and its record a point of measure.json's
 results.
@@ -34,7 +37,8 @@ Every run is judged from Xylem's JSON (its verdict, validity checks,
 thresholds, requests and dispatch), not only its exit status, which must agree
 with the verdict. A point is valid only if its run was clean: exit status that
 of its verdict, every check ok, no request errors, timeouts or failures,
-completed requests and throughput. Every point record carries `valid`,
+completed requests and throughput. Every point record carries its
+`connections` and `pending` (requests in flight per connection), `valid`,
 `exit_status`, `verdict`, `validity`, `thresholds` and `requests`. A problem
 stops the sweep; problems accumulate, later ones (returned or raised) beside
 earlier ones, and fail the case.
@@ -72,8 +76,8 @@ WARMUP_SECONDS, WINDOW_SECONDS = 10, 30
 GRACE_SECONDS = 20
 KILL_SECONDS = 10
 CLOSED_LOOP, POISSON = "closed-loop", "poisson"
-# Per workload: (traffic policy, concurrency = threads x connections per thread), in order;
-# an open loop's is its fewest connections (open_loop_sizing).
+# Per workload: (traffic policy, concurrency = requests in flight = threads x connections per thread
+# x requests in flight per connection), in order; an open loop's is its fewest (open_loop_sizing).
 SWEEP = ((CLOSED_LOOP, 1), (CLOSED_LOOP, 8), (CLOSED_LOOP, 32), (CLOSED_LOOP, 128), (POISSON, 32))
 OPEN_LOOP_FRACTION = 0.5
 # Where an open loop's rate comes from: OPEN_LOOP_FRACTION of the case's closed-loop peak, or the
@@ -88,7 +92,8 @@ CLOSED_LOOP_CONCURRENCIES = tuple(c for p, c in SWEEP if p == CLOSED_LOOP)
 SUMMARY_METRICS = ("throughput_rps", "p50_us", "p99_us", "p999_us")
 # ... and per placement of a point's repetitions.
 PLACEMENT_METRICS = ("throughput_rps", "p99_us")
-# An open loop's connections over the requests it keeps in flight (rate x latency).
+# An open loop's room for requests in flight (connections x requests per connection) over those it
+# keeps in flight (rate x latency).
 OPEN_LOOP_HEADROOM = 4
 # Xylem's dispatch of a closed loop and of an open loop.
 CONNECTION_DISPATCH, GROUP_DISPATCH = "connection", "group"
@@ -147,12 +152,19 @@ def seconds(workloads, warmup=WARMUP_SECONDS, window=WINDOW_SECONDS, repeats=1, 
 class Workload:
     """What a plugin supplies of one load: Xylem's `protocol` and its protocol_config
     (`config`: bare keys, values str, int, finite float, bool, lists of them or dicts of them
-    with bare keys, Xylem's inline tables). `name`
-    names its windows (<name>-<policy>-<concurrency>); `fields` go into each point record."""
+    with bare keys, Xylem's inline tables), and `pending`, the most requests one connection
+    keeps in flight (Xylem's max_pending_per_connection: 1 for a protocol without pipelining,
+    gRPC's or HTTP/2's concurrent streams). `name` names its windows
+    (<name>-<policy>-<concurrency>); `fields` go into each point record."""
     name: str
     protocol: str
     config: dict
     fields: dict = field(default_factory=dict)
+    pending: int = 1
+
+    def __post_init__(self):
+        if type(self.pending) is not int or self.pending < 1:
+            raise ValueError(f"workload {self.name}: pending {self.pending!r} is not a positive integer")
 
 
 class StackHook:
@@ -220,16 +232,16 @@ def toml(value):
     raise ValueError(f"no TOML value for {value!r}")
 
 
-def profile(name, target, workload, threads, connections, policy, rate, duration, output):
-    """Xylem's profile of one run: one traffic group of `connections` per thread on `threads`;
-    a `rate` makes an open loop of group dispatch."""
+def profile(name, target, workload, threads, connections, policy, rate, duration, output, pending=1):
+    """Xylem's profile of one run: one traffic group of `connections` per thread on `threads`,
+    each with up to `pending` requests in flight; a `rate` makes an open loop of group dispatch."""
     bad = [key for key in workload.config if not (isinstance(key, str) and KEY.fullmatch(key))]
     if bad:
         raise ValueError(f"protocol_config keys {bad} are not bare TOML keys")
     lines = ["[experiment]", f"name = {toml(name)}", "seed = 1", f"duration = {toml(f'{duration}s')}",
              "[[traffic_groups]]", f"name = {toml(name)}", f"protocol = {toml(workload.protocol)}",
              f"target = {toml(target)}", 'transport = "tcp"', f"threads = {toml(list(threads))}",
-             f"connections_per_thread = {toml(connections)}", "max_pending_per_connection = 1",
+             f"connections_per_thread = {toml(connections)}", f"max_pending_per_connection = {toml(pending)}",
              "[traffic_groups.protocol_config]",
              *(f"{key} = {toml(value)}" for key, value in workload.config.items()),
              "[traffic_groups.sampling_policy]", 'type = "unlimited"',
@@ -239,22 +251,34 @@ def profile(name, target, workload, threads, connections, policy, rate, duration
     return "\n".join(lines) + "\n"
 
 
-def load_threads(peer, concurrency):
+def point_connections(concurrency, pending):
+    """A closed loop's (connections, requests in flight per connection) for `concurrency` requests
+    in flight of a workload whose connections keep up to `pending` each: as many as the
+    concurrency allows on each, all alike."""
+    per_connection = min(pending, concurrency)
+    if concurrency < 1 or concurrency % per_connection:
+        raise ValueError(f"concurrency {concurrency} does not divide over connections of {per_connection} "
+                         f"requests in flight")
+    return concurrency // per_connection, per_connection
+
+
+def load_threads(peer, connections):
     """The peer CPUs of a point's load threads: one per connection up to LOAD_THREADS."""
-    count = min(concurrency, LOAD_THREADS)
-    if concurrency < 1 or concurrency % count:
-        raise ValueError(f"concurrency {concurrency} does not divide over {count} load threads")
+    count = min(connections, LOAD_THREADS)
+    if connections < 1 or connections % count:
+        raise ValueError(f"{connections} connections do not divide over {count} load threads")
     if len(peer) < count:
         raise ValueError(f"{count} load threads need {count} peer CPUs, the stack has {len(peer)}")
     return list(peer[:count])
 
 
-def open_loop_sizing(rate, closed, minimum, threads):
-    """The connections of an open loop offered `rate` on `threads` load threads: OPEN_LOOP_HEADROOM
-    times the requests Little's law keeps in flight (rate x mean latency), at least `minimum`,
-    rounded up to whole connections per thread. The latency is that of the reference, the lowest
-    concurrency of `closed` (valid closed-loop points: window, concurrency, throughput_rps, mean_us)
-    that reached the rate. Returns the sizing record."""
+def open_loop_sizing(rate, closed, minimum, threads, pending=1):
+    """The connections of an open loop offered `rate` on `threads` load threads, each with room for
+    `pending` requests in flight: room for OPEN_LOOP_HEADROOM times the requests Little's law keeps
+    in flight (rate x mean latency), at least `minimum`, rounded up to whole connections per
+    thread. The latency is that of the reference, the lowest concurrency of `closed` (valid
+    closed-loop points: window, concurrency, throughput_rps, mean_us) that reached the rate.
+    Returns the sizing record."""
     reached = [point for point in closed if point["throughput_rps"] >= rate]
     if not reached:
         raise ValueError(f"no valid closed-loop point reached the offered rate {rate}")
@@ -263,9 +287,9 @@ def open_loop_sizing(rate, closed, minimum, threads):
         raise ValueError(f"{reference['window']}: no mean latency to size an open loop by")
     in_flight = rate * reference["mean_us"] / 1e6
     needed = max(minimum, math.ceil(OPEN_LOOP_HEADROOM * rate * reference["mean_us"] / 1e6))
-    per_thread = -(-needed // threads)
+    per_thread = -(-needed // (threads * pending))
     return dict(offered_rps=rate, reference=dict(reference), in_flight=in_flight, headroom=OPEN_LOOP_HEADROOM,
-                minimum=minimum, threads=threads, connections_per_thread=per_thread,
+                minimum=minimum, threads=threads, pending=pending, connections_per_thread=per_thread,
                 connections=per_thread * threads)
 
 
@@ -449,13 +473,13 @@ class Sweep:
                                         arrival=arrival(run, rate)))
             self.publish()
 
-    def execute(self, workload, label, threads, connections, policy, rate, duration):
+    def execute(self, workload, label, threads, connections, pending, policy, rate, duration):
         """One Xylem run: (exit status, output tail, its parsed JSON or None, why not)."""
         profile_path = self.ctx.work / f"{label}.toml"
         output = self.ctx.work / f"{label}.json"
         output.unlink(missing_ok=True)
         profile_path.write_text(profile(self.name, f"{self.ctx.server_address}:{self.port}", workload, threads,
-                                        connections, policy, rate, duration, output))
+                                        connections, policy, rate, duration, output, pending))
         argv = self.ctx.client_argv([str(self.xylem), "-P", str(profile_path)], cpus=threads)
         code, log = bounded(self.ctx, argv, label, duration + GRACE_SECONDS)
         try:
@@ -468,9 +492,9 @@ class Sweep:
             return f"{window} {phase}: xylem exited with status {code}: {log}"
         return f"{window} {phase}: invalid xylem output: {error}"
 
-    def warmup(self, workload, window, threads, connections, policy, rate):
-        code, log, result, error = self.execute(workload, f"{window}-warmup", threads, connections, policy, rate,
-                                                self.settings["warmup"])
+    def warmup(self, workload, window, threads, connections, pending, policy, rate):
+        code, log, result, error = self.execute(workload, f"{window}-warmup", threads, connections, pending, policy,
+                                                rate, self.settings["warmup"])
         open_loop = rate is not None
         try:
             run = summary(result, GROUP_DISPATCH if open_loop else CONNECTION_DISPATCH) if result is not None else None
@@ -483,11 +507,12 @@ class Sweep:
         if found:
             self.stop(f"{window} warmup: {describe(found, log)}")
 
-    def measured(self, workload, window, threads, connections, policy, rate, concurrency, sizing, repeat, source):
+    def measured(self, workload, window, threads, connections, pending, policy, rate, concurrency, sizing, repeat,
+                 source):
         """The measured window's point (repetition `repeat` of its point) and run."""
         states = [hook.begin(self.ctx, window) for hook in self.hooks]
-        code, log, result, error = self.execute(workload, f"{window}-window", threads, connections, policy, rate,
-                                                self.settings["window"])
+        code, log, result, error = self.execute(workload, f"{window}-window", threads, connections, pending, policy,
+                                                rate, self.settings["window"])
         stack, stack_problems = {}, []
         for hook, state in reversed(list(zip(self.hooks, states))):
             fields, problems = hook.end(self.ctx, window, state)
@@ -510,7 +535,8 @@ class Sweep:
             self.stop(self.unreadable(window, "window", code, log, invalid))
         found = issues(code, run, open_loop)
         requests = run["requests"]
-        point = dict(workload.fields, mode=policy, concurrency=concurrency, offered_rate=rate, repeat=repeat,
+        point = dict(workload.fields, mode=policy, concurrency=concurrency, connections=connections * len(threads),
+                     pending=pending, offered_rate=rate, repeat=repeat,
                      throughput_rps=run["throughput_rps"], p50_us=run["p50_us"], p99_us=run["p99_us"],
                      p999_us=run["p999_us"], completed=requests["completed"], errors=requests["errors"],
                      timed_out=requests["timed_out"], failed=requests["failed"], window=window,
@@ -550,7 +576,8 @@ class Sweep:
         if policy == CLOSED_LOOP:
             repeats = self.settings.get("repeats_at", {}).get(str(concurrency), repeats)
         try:
-            threads = load_threads(self.ctx.cpus["peer"], concurrency)
+            total, pending = point_connections(concurrency, workload.pending)
+            threads = load_threads(self.ctx.cpus["peer"], total)
             rate = sizing = None
             if source == CASE_PEAK:
                 if not closed:
@@ -559,16 +586,18 @@ class Sweep:
             elif source == FIXED:
                 rate = self.settings["open_loop_rps"][workload.name]
             if rate is not None:
-                sizing = open_loop_sizing(rate, closed, concurrency, len(threads))
-                concurrency = sizing["connections"]
+                pending = workload.pending
+                sizing = open_loop_sizing(rate, closed, concurrency, len(threads), pending)
+                total = sizing["connections"]
+                concurrency = total * pending
                 window = f"{workload.name}-{policy}-{concurrency}{suffix}"
-            connections = concurrency // len(threads)
-            self.warmup(workload, window, threads, connections, policy, rate)
+            connections = total // len(threads)
+            self.warmup(workload, window, threads, connections, pending, policy, rate)
             phase, base = "window", window
             for repeat in range(1, repeats + 1):
                 window = base if repeats == 1 else f"{base}-r{repeat}"
-                runs.append(self.measured(workload, window, threads, connections, policy, rate, concurrency, sizing,
-                                          repeat, source))
+                runs.append(self.measured(workload, window, threads, connections, pending, policy, rate, concurrency,
+                                          sizing, repeat, source))
         except Stop:
             raise
         except Exception as error:

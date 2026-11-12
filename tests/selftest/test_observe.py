@@ -316,8 +316,10 @@ class HooksTest(unittest.TestCase):
                       schedstat=dict(rq_cpu_time_ns=2000, run_delay_ns=50)),
             "2": dict(dict.fromkeys(observe.CPU_FIELDS, 0), user=90, softirq=10, schedstat=zero)})
         # with the point: segments per request; the load CPU 2, busy 100 of its 100 ticks without schedstat time
-        # of its own, is busy by schedstat's rq_cpu_time: 0
-        completed, marks, deviations = observer.complete(fields, dict(completed=500, concurrency=1, mode="closed-loop"))
+        # of its own, is busy by schedstat's rq_cpu_time: 0. The load threads go by the connections: one,
+        # with 4 requests in flight
+        completed, marks, deviations = observer.complete(fields, dict(completed=500, concurrency=4, connections=1,
+                                                                      mode="closed-loop"))
         self.assertIs(completed, fields)
         self.assertEqual(fields["client_tcp"]["per_request"], dict(TcpInSegs=2.0, TcpOutSegs=5.0, TcpRetransSegs=0.0))
         self.assertEqual(fields["client"]["load"], [2])
@@ -359,7 +361,8 @@ class HooksTest(unittest.TestCase):
         observer, (fields, _) = self.observe(system, during=during)
         # without /proc/schedstat, by ticks: 90 of 91
         self.assertEqual(fields["schedstat_version"], None)
-        _, marks, deviations = observer.complete(fields, dict(completed=0, concurrency=1, mode="closed-loop"))
+        _, marks, deviations = observer.complete(fields, dict(completed=0, concurrency=1, connections=1,
+                                                              mode="closed-loop"))
         self.assertEqual(fields["client_tcp"]["per_request"], dict.fromkeys(observe.PER_REQUEST))
         self.assertEqual(marks, dict(client_bound=True, placement=None))
         self.assertEqual(deviations, [dict(phase="window", kind="client_bound", cpu=2, busy=90 / 91, by="ticks")])
@@ -372,7 +375,8 @@ class HooksTest(unittest.TestCase):
         def during():
             (self.proc / "stat").write_text(STAT.replace("cpu2 9 9 9 9 9 9 9 9", "cpu2 99 9 9 10 9 9 19 9"))
         observer, (fields, _) = self.observe(FakeSystem(self.tmp, [7]), during=during)
-        _, marks, deviations = observer.complete(fields, dict(completed=10, concurrency=1, mode="poisson"))
+        _, marks, deviations = observer.complete(fields, dict(completed=10, concurrency=1, connections=1,
+                                                              mode="poisson"))
         # not client_bound, but placed like a closed loop's point
         self.assertEqual((marks, deviations), (dict(placement=None), []))
         self.assertEqual(fields["placement"], dict(by="owner_threads", signature=None, unknown="no owner thread"))
@@ -400,7 +404,7 @@ class HooksTest(unittest.TestCase):
         # an open loop's point is placed too, though never client_bound
         for mode, expected in (("closed-loop", dict(client_bound=False)), ("poisson", {})):
             with self.subTest(mode=mode):
-                _, marks, _ = observer.complete(fields, dict(completed=10, concurrency=1, mode=mode))
+                _, marks, _ = observer.complete(fields, dict(completed=10, concurrency=1, connections=1, mode=mode))
                 self.assertEqual(marks, dict(expected, placement="3/5 active"))
                 placement = fields["placement"]
                 self.assertEqual((placement["by"], placement["threshold"], placement["active"]),
@@ -457,7 +461,7 @@ class HooksTest(unittest.TestCase):
         # through complete(): the marked placement is not marked again, the window's own are beside it
         self.ctx.native = {}
         observer, (fields, _) = self.observe(FakeSystem(self.tmp, [7]))
-        _, marks, _ = observer.complete(fields, dict(completed=10, concurrency=1, mode="closed-loop",
+        _, marks, _ = observer.complete(fields, dict(completed=10, concurrency=1, connections=1, mode="closed-loop",
                                                      placement="3-2-2-1"))
         self.assertEqual(marks, dict(client_bound=False, placement_threads=None))
         self.assertEqual((fields["placement"]["by"], fields["placement"]["signature"]), ("marked", "3-2-2-1"))

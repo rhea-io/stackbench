@@ -74,6 +74,16 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(profile["output"], dict(format="json", file="/w/o.json"))
         closed = profile_toml.loads(load.profile("bench", "t:1", WORKLOADS[0], [3], 1, "closed-loop", None, 10, "o"))
         self.assertEqual(closed["traffic_groups"][0]["traffic_policy"], {"type": "closed-loop"})
+        streams = profile_toml.loads(load.profile("bench", "t:1", WORKLOADS[0], [3], 2, "closed-loop", None, 10, "o",
+                                                  pending=4))
+        self.assertEqual(streams["traffic_groups"][0]["max_pending_per_connection"], 4)
+
+    def test_a_workload_keeps_a_positive_number_of_requests_in_flight_per_connection(self):
+        self.assertEqual(WORKLOADS[0].pending, 1)
+        self.assertEqual(load.Workload("g", "grpc", {}, pending=4).pending, 4)
+        for pending in (0, -1, 2.0, True, "4"):
+            with self.subTest(pending=pending), self.assertRaisesRegex(ValueError, "not a positive integer"):
+                load.Workload("g", "grpc", {}, pending=pending)
 
     def test_values(self):
         self.assertEqual([load.toml(v) for v in (True, 3, 2.5, 'a"\n', [1, "x"], {}, dict(a=1, b=[dict(c="d")]))],
@@ -100,6 +110,17 @@ class ProfileTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "divide"):
             load.load_threads([3, 4, 5, 6], 6)
 
+    def test_point_connections(self):
+        self.assertEqual([load.point_connections(c, 1) for c, in ((1,), (8,), (128,))], [(1, 1), (8, 1), (128, 1)])
+        # as many requests in flight on each connection as the concurrency allows
+        self.assertEqual([load.point_connections(c, 4) for c, in ((1,), (8,), (32,), (128,))],
+                         [(1, 1), (2, 4), (8, 4), (32, 4)])
+        self.assertEqual(load.point_connections(2, 4), (1, 2))
+        with self.assertRaisesRegex(ValueError, "does not divide"):
+            load.point_connections(6, 4)
+        with self.assertRaisesRegex(ValueError, "does not divide"):
+            load.point_connections(0, 4)
+
     def test_open_loop_sizing(self):
         closed = [dict(window="w-1", concurrency=1, throughput_rps=100.0, mean_us=10.0),
                   dict(window="w-8", concurrency=8, throughput_rps=900.0, mean_us=21000.0),
@@ -107,11 +128,16 @@ class ProfileTest(unittest.TestCase):
         # the lowest concurrency that reached the rate: 4 x 450/s x 21 ms = 37.8, 10 on each of 4 threads
         self.assertEqual(load.open_loop_sizing(450.0, closed, 32, 4),
                          dict(offered_rps=450.0, reference=closed[1], in_flight=450.0 * 21000.0 / 1e6, headroom=4,
-                              minimum=32, threads=4, connections_per_thread=10, connections=40))
+                              minimum=32, threads=4, pending=1, connections_per_thread=10, connections=40))
         self.assertEqual(load.open_loop_sizing(50.0, closed, 32, 4)["reference"], closed[0])
         # at least the minimum
         sizing = load.open_loop_sizing(450.0, [dict(closed[1], mean_us=1000.0)], 32, 4)
         self.assertEqual((sizing["connections_per_thread"], sizing["connections"]), (8, 32))
+        # room for 4 x 37.8 requests on connections of 4 each: 3 on each of 4 threads
+        sizing = load.open_loop_sizing(450.0, closed, 32, 4, pending=4)
+        self.assertEqual((sizing["pending"], sizing["connections_per_thread"], sizing["connections"]), (4, 3, 12))
+        sizing = load.open_loop_sizing(450.0, [dict(closed[1], mean_us=1000.0)], 32, 4, pending=4)
+        self.assertEqual((sizing["connections_per_thread"], sizing["connections"]), (2, 8))
         with self.assertRaisesRegex(ValueError, "reached the offered rate 901"):
             load.open_loop_sizing(901.0, closed, 32, 4)
         with self.assertRaisesRegex(ValueError, "w-8: no mean latency"):
@@ -273,16 +299,16 @@ class SweepTest(unittest.TestCase):
         outcome = self.outcomes.get(name)
         if isinstance(outcome, BaseException):
             raise outcome
-        concurrency = len(group["threads"]) * group["connections_per_thread"]
+        concurrency = len(group["threads"]) * group["connections_per_thread"] * group["max_pending_per_connection"]
         code, value = outcome or (0, result(throughput={1: 100.0, 8: 900.0, 128: 200.0}.get(concurrency, 400.0),
                                             dispatch=group["traffic_policy"].get("dispatch", "connection")))
         if value is not None:
             Path(profile["output"]["file"]).write_text(json.dumps(value))
         return code, f"log of {name}"
 
-    def sweep(self):
+    def sweep(self, workloads=WORKLOADS):
         with patch.object(load, "bounded", side_effect=self.bounded):
-            return load.sweep(self.ctx, "bench", 9308, WORKLOADS)
+            return load.sweep(self.ctx, "bench", 9308, workloads)
 
     def test_clean_sweep(self):
         self.assertEqual(self.sweep(), [])
@@ -306,7 +332,7 @@ class SweepTest(unittest.TestCase):
                 self.assertEqual(point["sizing"], dict(
                     offered_rps=450.0, reference=dict(window=f"{point['query']}-closed-loop-8", concurrency=8,
                                                       throughput_rps=900.0, mean_us=1.5),
-                    in_flight=450.0 * 1.5 / 1e6, headroom=4, minimum=32, threads=4, connections_per_thread=8,
+                    in_flight=450.0 * 1.5 / 1e6, headroom=4, minimum=32, threads=4, pending=1, connections_per_thread=8,
                     connections=32))
         self.assertEqual([(p["query"], p["mode"], p["concurrency"], p["offered_rate"]) for p in points[:5]],
                          [("a", "closed-loop", 1, None), ("a", "closed-loop", 8, None), ("a", "closed-loop", 32, None),
@@ -322,6 +348,35 @@ class SweepTest(unittest.TestCase):
                          dict(type="poisson", rate=450.0, dispatch="group"))
         self.assertTrue(all("dispatch" not in run[3]["traffic_groups"][0]["traffic_policy"]
                             for run in self.runs if "closed-loop" in run[0]))
+
+    def test_several_requests_in_flight_per_connection(self):
+        # a workload of 4 streams per connection: concurrency counts requests in flight
+        streams = [load.Workload(w.name, "grpc", dict(call="a.B/C"), w.fields, pending=4) for w in WORKLOADS]
+        self.assertEqual(self.sweep(streams), [])
+        self.assertEqual([run[0] for run in self.runs],
+                         [f"{w}-{p}-{c}-{phase}" for w in "ab" for p, c in load.SWEEP for phase in ("warmup", "window")])
+        groups = {run[0]: run[3]["traffic_groups"][0] for run in self.runs}
+        self.assertEqual([(g["threads"], g["connections_per_thread"], g["max_pending_per_connection"])
+                          for name, g in groups.items() if name.startswith("a-") and name.endswith("-window")],
+                         [([11], 1, 1), ([11, 17], 1, 4), ([11, 17, 23, 29], 2, 4), ([11, 17, 23, 29], 8, 4),
+                          ([11, 17, 23, 29], 2, 4)])
+        points = self.results["points"]
+        self.assertEqual([(p["window"], p["concurrency"], p["connections"], p["pending"]) for p in points[:5]],
+                         [("a-closed-loop-1", 1, 1, 1), ("a-closed-loop-8", 8, 2, 4), ("a-closed-loop-32", 32, 8, 4),
+                          ("a-closed-loop-128", 128, 32, 4), ("a-poisson-32", 32, 8, 4)])
+        # room for 4 x 450/s x 1.5 us, at least 32 requests: 2 connections of 4 on each of 4 threads
+        self.assertEqual({k: points[4]["sizing"][k] for k in ("minimum", "threads", "pending",
+                                                              "connections_per_thread", "connections")},
+                         dict(minimum=32, threads=4, pending=4, connections_per_thread=2, connections=8))
+        self.assertEqual(groups["a-poisson-32-window"]["traffic_policy"],
+                         dict(type="poisson", rate=450.0, dispatch="group"))
+
+    def test_a_concurrency_the_requests_per_connection_do_not_divide_is_a_problem(self):
+        streams = [load.Workload("a", "grpc", dict(call="a.B/C"), pending=3)]
+        problems = self.sweep(streams)
+        self.assertEqual(problems, ["a-closed-loop-8 warmup: ValueError: concurrency 8 does not divide over "
+                                    "connections of 3 requests in flight"])
+        self.assertEqual([p["window"] for p in self.results["points"]], ["a-closed-loop-1"])
 
     def test_open_loop_connections_cover_its_requests_in_flight(self):
         # 4 x 450/s x 20 ms of the 8-connection closed loop = 36 connections, 9 per thread
@@ -763,7 +818,8 @@ class SweepTest(unittest.TestCase):
         # sized like the case's own open loop, from the lowest closed loop that reached 300/s
         self.assertEqual(fixed["sizing"], dict(
             offered_rps=300.0, reference=dict(window="b-closed-loop-8", concurrency=8, throughput_rps=900.0, mean_us=1.5),
-            in_flight=300.0 * 1.5 / 1e6, headroom=4, minimum=32, threads=4, connections_per_thread=8, connections=32))
+            in_flight=300.0 * 1.5 / 1e6, headroom=4, minimum=32, threads=4, pending=1, connections_per_thread=8,
+            connections=32))
         self.assertEqual(fixed["arrival"]["offered_rps"], 300.0)
         self.assertEqual(points[-3]["rate_source"], "case-peak")
         self.assertEqual([run[0] for run in self.runs[-3:]],
