@@ -45,6 +45,19 @@ let
             substituteInPlace configure \
               --replace-fail 'release_date=$(' 'release_date=2026-10-21 # $('
           '';
+          # Knot's global names that a static DPDK of the ntcp variant defines as well (librte_fib's trie,
+          # librte_vhost's fdset), renamed in config.h, which every core source and the port's engine
+          # force-include.
+          postConfigure = ''
+            cat >> src/config.h <<'EOF'
+
+            /* stackbench: names DPDK also defines (librte_fib, librte_vhost) */
+            #define trie_create knot_trie_create
+            #define trie_free knot_trie_free
+            #define fdset_add knot_fdset_add
+            #define fdset_init knot_fdset_init
+            EOF
+          '';
           configureFlags = [
             "--disable-documentation"
             "--disable-utilities"
@@ -68,6 +81,20 @@ let
             cp src/.libs/{libknotd,libknot,libzscanner,libcontrib}.a $out/lib/
             (cd src; find . -name '*.h' -exec cp --parents '{}' $out/include/knot-source/ \;)
             cp COPYING $out/share/licenses/knot/
+          '';
+          doInstallCheck = true;
+          installCheckPhase = ''
+            runHook preInstallCheck
+            for name in trie_create trie_free fdset_add fdset_init; do
+              for archive in $out/lib/*.a; do
+                if $NM -g $archive | grep -E " [A-Za-z] $name$"; then
+                  echo "$archive still names $name"; exit 1
+                fi
+              done
+              $NM -g --defined-only $out/lib/*.a | grep " T knot_$name$" > /dev/null || { echo "no knot_$name defined"; exit 1; }
+            done
+            echo "PASS knot's trie and fdset names renamed"
+            runHook postInstallCheck
           '';
           dontStrip = true;
         };
