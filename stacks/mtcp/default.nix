@@ -27,7 +27,12 @@ let
       version = "0.0.1";
 
       src = pkgs.lib.cleanSource ./.;
-      dontStrip = if pkgs.lib.strings.toLower build_type == "debug" || profiling then true else false;
+      # Debug info of the debug-info types stays in the archives.
+      dontStrip = profiling || libs.buildType.debug build_type;
+      passthru.stackbenchBuild = libs.buildType.follows {
+        inherit build_type profiling;
+        source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (stacks/mtcp CMakeLists.txt)";
+      };
 
       NIX_ENFORCE_NO_NATIVE = 0;
 

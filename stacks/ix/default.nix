@@ -121,7 +121,8 @@ let
         src = pkgs.lib.cleanSource ./.;
         filter = path: _type: path != toString ./tests;
       };
-      dontStrip = if pkgs.lib.strings.toLower build_type == "debug" || profiling then true else false;
+      # Debug info of the debug-info types stays in the archives.
+      dontStrip = profiling || libs.buildType.debug build_type;
       NIX_ENFORCE_NO_NATIVE = 0;
 
       buildInputs = with pkgs; [
@@ -165,6 +166,10 @@ let
       # Kept out of doCheck so every IX configuration builds as before:
       # nix build .#stacks.ix.default.tests.half-close
       passthru.tests.half-close = halfCloseTest;
+      passthru.stackbenchBuild = libs.buildType.follows {
+        inherit build_type profiling;
+        source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (stacks/ix CMakeLists.txt)";
+      };
     };
 in
 {

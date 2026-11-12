@@ -61,12 +61,17 @@ let
         # Native DPDK and Seastar's allocator follow upstream benchmark settings.
         NIX_ENFORCE_NO_NATIVE = 0;
         hardeningDisable = [ "all" ];
-        dontStrip = profiling || pkgs.lib.toLower build_type == "debug";
+        # Debug info of the debug-info types stays in the library.
+        dontStrip = profiling || libs.buildType.debug build_type;
         doCheck = false; # Native execution requires configured hugepages and NICs.
         passthru = {
           inherit dpdk;
           cxxStandard = 23;
           nativeAllocatorSymbols = ./native-allocator-symbols.map;
+          stackbenchBuild = libs.buildType.follows {
+            inherit build_type profiling;
+            source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (Seastar's own flags are for its Dev, Sanitize and Fuzz types)";
+          };
         };
         meta = {
           description = "Seastar native reactor and TCP/IP stack using shared DPDK";

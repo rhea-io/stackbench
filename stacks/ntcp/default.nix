@@ -36,6 +36,14 @@ let
             shared = false;
             machine = "nehalem";
           }).overrideAttrs (old: {
+            # nixpkgs' meson hook builds buildtype plain (no -O but the
+            # wrapper's fortify -O2) unless told: the switch's type instead.
+            mesonBuildType = if build_type == "Debug" then "debug" else dpdkMesonType;
+            dontStrip = dpdkRecord.debug;
+            postBuild = (old.postBuild or "") + ''
+              ${libs.buildType.check { record = dpdkRecord; }}
+            '';
+            passthru = (old.passthru or { }) // { stackbenchBuild = dpdkRecord; };
             # As ntcp's flake: net/sfc's 128-bit atomics need libatomic, which
             # libdpdk.pc must name for links without the C driver's implicit
             # libraries (rustc's -nodefaultlibs).
@@ -74,9 +82,30 @@ let
         staticDepDirs = pkgs.lib.concatMapStringsSep " " (p: "-L${pkgs.lib.getLib p}/lib")
           ([ pkgs.rdma-core ] ++ dpdkStaticDeps);
 
+        dpdkMesonType = if build_type == "Release" then "release" else "debugoptimized";
+        dpdkRecord = libs.buildType.follows {
+          checked = true;
+          inherit build_type;
+          source = "meson --buildtype=${dpdkMesonType} (ntcp's nixpkgs DPDK recipe, stacks/ntcp)";
+        };
+
         # Cargo's profile, and its directory under target/<triple>.
         profile = if build_type == "Debug" then "debug" else "release";
         cargoProfile = if build_type == "Debug" then "dev" else "release";
+        # The release profile's optimisation and debug-info levels of the build type
+        # (the status file's "build" reports what Cargo built).
+        optLevel = if build_type == "Release" then "3" else "2";
+        debugLevel = if build_type == "RelWithDebInfo" then "2" else "0";
+        shimRecord =
+          if build_type == "Debug" then libs.buildType.follows { inherit build_type; source = "cargo --profile dev"; }
+          else {
+            build_type = libs.buildType.name build_type;
+            opt = "-C opt-level=${optLevel}";
+            debug = debugLevel != "0";
+            # Cargo writes no compile commands; the status file's "build" reports what it built.
+            checked = false;
+            source = "cargo --profile release, CARGO_PROFILE_RELEASE_OPT_LEVEL=${optLevel}, CARGO_PROFILE_RELEASE_DEBUG=${debugLevel} (stacks/ntcp)";
+          };
 
         shim = rustPlatform.buildRustPackage {
           pname = "ntcp-mux";
@@ -94,7 +123,8 @@ let
           };
 
           buildType = profile;
-          CARGO_PROFILE_RELEASE_DEBUG = if build_type == "RelWithDebInfo" then "2" else "0";
+          CARGO_PROFILE_RELEASE_OPT_LEVEL = optLevel;
+          CARGO_PROFILE_RELEASE_DEBUG = debugLevel;
 
           nativeBuildInputs = [
             pkgs.pkg-config
@@ -173,7 +203,7 @@ let
           '';
 
           dontStrip = build_type != "Release";
-          passthru = { inherit dpdk; };
+          passthru = { inherit dpdk; stackbenchBuild = shimRecord; };
           meta = {
             description = "ntcp TCP stack with socket-mux's C ABI, one caller-driven Network per owner thread";
             homepage = "https://github.com/minhuw/ntcp";
@@ -184,14 +214,23 @@ let
       in
       {
         inherit shim;
-        dpdkEcho = import ./dpdk-echo.nix { inherit pkgs ntcp stdenv rustPlatform buildInputs shim; };
+        dpdkEcho = import ./dpdk-echo.nix {
+          inherit pkgs ntcp stdenv rustPlatform buildInputs shim optLevel debugLevel;
+          build = libs.buildType.variant {
+            inherit build_type;
+            layers = {
+              app = shimRecord // { source = "cargo --release, CARGO_PROFILE_RELEASE_OPT_LEVEL=${optLevel}, CARGO_PROFILE_RELEASE_DEBUG=${debugLevel} (stacks/ntcp/dpdk-echo.nix)"; };
+              dpdk = dpdkRecord;
+            };
+          };
+        };
       };
 
   makeNtcp = options: (makeBuild options).shim;
   defaultBuild = makeBuild { };
 in
 {
-  inherit makeNtcp;
+  inherit makeNtcp makeBuild;
   default = defaultBuild.shim;
   inherit (defaultBuild) dpdkEcho;
 }

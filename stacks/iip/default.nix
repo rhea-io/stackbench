@@ -54,7 +54,14 @@ let
           PC
           runHook postInstall
         '';
-        passthru = { inherit dpdk iipSource backendSource; };
+        passthru = {
+          inherit dpdk iipSource backendSource;
+          # The engine compiles inside its consumer, with iip.pc's Cflags.
+          stackbenchBuild = libs.buildType.follows {
+            inherit build_type profiling;
+            source = "iip.pc Cflags ${cflags} (stacks/iip), applied to the consumer's compile";
+          };
+        };
         meta = {
           description = "Native include-based iip TCP/IP engine with DPDK backend";
           homepage = "https://github.com/yasukata/iip";

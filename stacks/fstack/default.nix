@@ -126,8 +126,17 @@ let
         '';
         NIX_ENFORCE_NO_NATIVE = 0;
         hardeningDisable = [ "all" ];
-        dontStrip = build_type == "Debug";
-        passthru = { inherit dpdk; };
+        # The -g of RelWithDebInfo stays in the archive.
+        dontStrip = build_type != "Release";
+        passthru = {
+          inherit dpdk;
+          # lib/Makefile fixes HOST_CFLAGS at -O2 for every type but Debug.
+          stackbenchBuild = libs.buildType.fixed {
+            opt = if build_type == "Debug" then "-O0" else "-O2";
+            debug = build_type != "Release";
+            source = "F-Stack lib/Makefile HOST_CFLAGS -O2${if build_type == "RelWithDebInfo" then ", CONF_CFLAGS=-g" else if build_type == "Debug" then ", DEBUG=-O0 -g" else ""} (stacks/fstack)";
+          };
+        };
         meta = {
           description = "Native F-Stack archive and ff headers; no runtime integration";
           homepage = "https://github.com/F-Stack/f-stack";

@@ -73,7 +73,8 @@ let
       version = "0.0.1";
 
       src = pkgs.lib.cleanSource ./.;
-      dontStrip = if pkgs.lib.strings.toLower build_type == "debug" || profiling then true else false;
+      # Debug info of the debug-info types stays in the archives.
+      dontStrip = profiling || libs.buildType.debug build_type;
       NIX_ENFORCE_NO_NATIVE = 0;
 
       buildInputs = with pkgs; [
@@ -112,6 +113,10 @@ let
       # Kept out of doCheck so every TAS configuration builds as before:
       # nix build .#stacks.tas.default.tests.simulated
       passthru.tests.simulated = simulatedTests finalAttrs.finalPackage;
+      passthru.stackbenchBuild = libs.buildType.follows {
+        inherit build_type profiling;
+        source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (stacks/tas CMakeLists.txt)";
+      };
     });
 in
 {

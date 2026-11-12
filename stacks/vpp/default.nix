@@ -84,7 +84,8 @@ let
           sanitizeFlags = pkgs.lib.optionalString (sanitizer == "address") "-fsanitize=address";
           # Same struct layouts as the package (CLIB_DEBUG only in debug
           # builds), with tcp.c's ASSERTs checked either way.
-          clibFlags = if pkgs.lib.hasInfix "debug" (pkgs.lib.toLower build_type)
+          clibFlags =
+            if pkgs.lib.hasInfix "debug" (pkgs.lib.toLower build_type)
             then "-DCLIB_DEBUG=1" else "-DCLIB_ASSERT_ENABLE=1";
           hardeningDisable = [ "all" ];
           buildPhase = ''
@@ -153,7 +154,8 @@ let
         env.NIX_CFLAGS_COMPILE = "-Wno-error -Wno-array-bounds -Wno-maybe-uninitialized";
         NIX_ENFORCE_NO_NATIVE = 0;
         hardeningDisable = [ "all" ];
-        dontStrip = profiling || pkgs.lib.toLower build_type == "debug";
+        # Debug info of the debug-info types stays in the libraries.
+        dontStrip = profiling || libs.buildType.debug build_type;
         enableParallelBuilding = true;
         doCheck = false;
         passthru = {
@@ -163,6 +165,12 @@ let
           tests.vcl-epoll-half-close = vclEpollHalfClose finalAttrs.finalPackage;
           # nix build .#stacks.vpp.default.tests.tcp-half-close-timers
           tests.tcp-half-close-timers = tcpHalfCloseTimers finalAttrs.finalPackage;
+          # VPP's src/CMakeLists.txt: a type matching "release" compiles -O3 (with LTO);
+          # RelWithDebInfo keeps CMake's -O2 -g.
+          stackbenchBuild = libs.buildType.follows {
+            inherit build_type profiling;
+            source = "CMAKE_BUILD_TYPE=${build_type} (VPP's src/CMakeLists.txt: -O3 and LTO for Release, CMake's -O2 -g for RelWithDebInfo)";
+          };
         };
         meta = {
           description = "Native VPP TCP/session engine and VCL with shared DPDK";

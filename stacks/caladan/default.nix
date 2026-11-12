@@ -121,12 +121,17 @@ let
         ] ++ pkgs.lib.optional pmu "-DPCM_LIBRARY=${pcm}/lib/libpcm.a";
         # Upstream uses custom stacks, GS state and assembly; match its unhardened build.
         hardeningDisable = [ "all" ];
-        dontStrip = profiling || pkgs.lib.toLower build_type == "debug";
+        # Debug info of the debug-info types stays in the archives.
+        dontStrip = profiling || libs.buildType.debug build_type;
         # Tests need a configured host (hugepages, ksched and/or an IOKernel).
         doCheck = false;
         # Kept out of doCheck so every Caladan configuration builds as before:
         # nix build .#stacks.caladan.default.tests.close-after-fin
         passthru.tests.close-after-fin = closeAfterFinTest;
+        passthru.stackbenchBuild = libs.buildType.follows {
+          inherit build_type profiling;
+          source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (stacks/caladan CMakeLists.txt)";
+        };
         meta = {
           description = "Caladan native runtime and IAS IOKernel using shared DPDK";
           homepage = "https://github.com/shenango/caladan";

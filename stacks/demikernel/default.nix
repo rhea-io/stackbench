@@ -140,6 +140,12 @@ let
         passthru = {
           inherit dpdk;
           tests.half-close = halfCloseTests;
+          # Cargo.toml's release profile fixes opt-level 3; the debug-info level follows the type.
+          stackbenchBuild = libs.buildType.fixed {
+            opt = if build_type == "Debug" then "-C opt-level=0" else "-C opt-level=3";
+            debug = build_type != "Release";
+            source = "cargo profile ${profile}${if build_type == "Debug" then "" else ", Cargo.toml opt-level 3, CARGO_PROFILE_RELEASE_DEBUG=${if build_type == "RelWithDebInfo" then "2" else "0"}"} (stacks/demikernel)";
+          };
         };
         meta = {
           description = "Native Demikernel v1.5 prerelease Catnip library; no runtime integration";

@@ -1,7 +1,7 @@
 # ntcp's dpdk_echo example, from the ntcp input as ntcp builds it, on the
 # shim's Rust platform, DPDK and libraries: what it learns of a device's mlx5
 # PMD holds for the shim's.
-{ pkgs, ntcp, stdenv, rustPlatform, buildInputs, shim }:
+{ pkgs, ntcp, stdenv, rustPlatform, buildInputs, shim, optLevel, debugLevel, build }:
 rustPlatform.buildRustPackage {
   pname = "ntcp-dpdk-echo";
   version = "0.0.1";
@@ -22,6 +22,11 @@ rustPlatform.buildRustPackage {
   # ntcp's own CI tests the example; this only builds it.
   doCheck = false;
 
+  # The shim's optimisation and debug-info levels.
+  CARGO_PROFILE_RELEASE_OPT_LEVEL = optLevel;
+  CARGO_PROFILE_RELEASE_DEBUG = debugLevel;
+  dontStrip = debugLevel != "0";
+
   installPhase = ''
     runHook preInstall
     install -Dm755 target/${stdenv.hostPlatform.rust.rustcTargetSpec}/release/examples/dpdk_echo "$out/bin/dpdk_echo"
@@ -29,6 +34,7 @@ rustPlatform.buildRustPackage {
   '';
 
   passthru = {
+    stackbenchVariantBuild = build;
     backendLibs = shim;
     custom_dpdk = shim.dpdk;
   };

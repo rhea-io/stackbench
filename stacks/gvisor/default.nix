@@ -63,7 +63,14 @@ let
           runHook postInstall
         '';
         hardeningDisable = pkgs.lib.optional (build_type == "Debug") "fortify";
-        dontStrip = profiling || build_type == "Debug";
+        # The -g of the C bridge stays in the library of the debug-info types.
+        dontStrip = profiling || libs.buildType.debug build_type;
+        # CGO_CFLAGS fix -O2 -g for every type but Debug; Go's gc compiles optimised.
+        passthru.stackbenchBuild = libs.buildType.fixed {
+          opt = if build_type == "Debug" then "-O0" else "-O2";
+          debug = profiling || libs.buildType.debug build_type;
+          source = "CGO_CFLAGS ${if build_type == "Debug" then "-O0 -g, gc -N -l" else "-O2 -g, gc optimised"} (stacks/gvisor)";
+        };
         meta = {
           description = "Standalone native gVisor Netstack C shared library";
           homepage = "https://gvisor.dev";
