@@ -21,6 +21,13 @@ let
   selectedStdenv = selectStdenv {
     inherit compiler profiling sanitizer build_type;
   };
+  buildType = import ../build-type { inherit pkgs; };
+  # configure_dpdk.sh: meson buildtype release (-O3) or debugoptimized (-O2 -g).
+  record = buildType.follows {
+    checked = !profiling;
+    inherit build_type profiling;
+    source = "meson -Dbuildtype=${{ Release = "release"; RelWithDebInfo = "debugoptimized"; }.${build_type} or "debug"} (deps/libs/dpdk)";
+  };
 in
 selectedStdenv.mkDerivation {
   name = "dpdk";
@@ -45,7 +52,7 @@ selectedStdenv.mkDerivation {
   NIX_ENFORCE_NO_NATIVE = 0;
   hardeningDisable = [ "all" ];
 
-  dontStrip = pkgs.lib.strings.toLower build_type == "debug" || profiling;
+  dontStrip = record.debug;
 
   buildInputs = with pkgs; [
     numactl
@@ -77,7 +84,11 @@ selectedStdenv.mkDerivation {
 
   buildPhase = ''
     meson compile -C $(pwd)/build
+  '' + pkgs.lib.optionalString (!profiling) ''
+    ${buildType.check { inherit record; files = [ "build/compile_commands.json" ]; }}
   '';
+
+  passthru.stackbenchBuild = record;
 
   installPhase = ''
     meson install -C $(pwd)/build

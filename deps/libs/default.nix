@@ -7,9 +7,10 @@ let
   likwid = import ./likwid { inherit pkgs; };
   profile-stdenv = import ./profile-stdenv { inherit pkgs; };
   profile-clang-stdenv = import ./profile-clang-stdenv { inherit pkgs; };
+  buildType = import ./build-type { inherit pkgs; };
 in
 {
-  inherit makeDPDK intel-ipsec-mb selectStdenv likwid profile-stdenv profile-clang-stdenv;
+  inherit makeDPDK intel-ipsec-mb selectStdenv likwid profile-stdenv profile-clang-stdenv buildType;
 
   # Default DPDK package
   dpdk = makeDPDK { };
