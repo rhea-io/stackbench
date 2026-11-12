@@ -6,7 +6,9 @@ before it (or None), the network namespace the server runs in (mTCP's discovery
 namespace, else None), whether the server VF keeps its kernel address, the
 native settings it applies for the plugin's workload requirements and the
 run's diagnostic (stacks.DIAGNOSTICS, None: none) with what it changed (ntcp's
-"flush", which the stopped server's status must name: status_problems()).
+"flush", which the stopped server's status must name: status_problems()), and
+ntcp's EAL lcores (its "lcores", one per owner where a plugin requires
+OWNERS_ON_EAL_LCORES, which the status must name too).
 
 A stack whose server keeps a status file (Native.status: ntcp's shim,
 stacks/ntcp/src/status.rs) tells through it whether every owner serves the
@@ -26,7 +28,7 @@ import re
 import time
 
 from . import (BROADCAST, CLIENT_ADDRESS, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, NETMASK, NTCP_IMMEDIATE_FLUSH,
-               PREFIX, SERVER_ADDRESS, SERVER_PCI, StackError, cpu_list, daemon_cpus, diagnostic as stack_diagnostic,
+               OWNERS_ON_EAL_LCORES, PREFIX, SERVER_ADDRESS, SERVER_PCI, StackError, cpu_list, daemon_cpus, diagnostic as stack_diagnostic,
                native_owners, require, requirements as declared_requirements, roles)
 
 # mTCP finds its port by interface name, address and MAC: a dummy interface of
@@ -61,10 +63,13 @@ VPP_TCP_STATES = {"closewait-time": "CLOSE_WAIT", "finwait2-time": "FIN_WAIT_2"}
 # The native settings with which a stack meets a workload requirement
 # (stacks.REQUIREMENTS) it does not meet as it is: {stack: {requirement:
 # {section: {name: value}}}}; VPP's "tcp" section goes into startup.conf as
-# `tcp { <name> <seconds> }`. Every other stack meets every requirement as it is.
+# `tcp { <name> <seconds> }`; ntcp's "shim" section goes into its NTCP_MUX_CONFIG
+# (stacks/ntcp/src/config.rs). Every other stack meets every requirement as it is.
 REQUIRED_SETTINGS = {
     "vpp": {HALF_CLOSED_RECLAIMED: {"tcp": {"closewait-time": HALF_CLOSED_SECONDS,
                                             "finwait2-time": HALF_CLOSED_SECONDS}}},
+    # The shim's EAL gets an lcore per owner (config.rs Lcores), the default only its main one.
+    "ntcp": {OWNERS_ON_EAL_LCORES: {"shim": {"lcores": "owners"}}},
 }
 # Stacks whose runtime a plugin's check may start on its own (probe_runtime()).
 PROBE_RUNTIMES = ("caladan",)
@@ -92,6 +97,10 @@ NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "deferred_writes", "defe
 # configuration names (the default configuration names none). An immediate-flush owner defers no write.
 NTCP_FLUSH = "deferred"
 NTCP_IMMEDIATE = "immediate"
+# Which EAL lcores the shim starts (its configuration's and status's "lcores", config.rs Lcores): the
+# default, its main lcore alone, and one per owner, which OWNERS_ON_EAL_LCORES configures.
+NTCP_LCORES = "main"
+NTCP_OWNER_LCORES = "owners"
 # The seconds the owners have to answer a counter snapshot request; they look
 # for it every 10 ms of their drives (stacks/ntcp/src/status.rs).
 NTCP_SNAPSHOT_SECONDS = 5
@@ -126,11 +135,14 @@ class Native:
     diagnostic: str = None
     # ntcp's flush mode (NTCP_FLUSH, NTCP_IMMEDIATE); None on every other stack.
     flush: str = None
+    # ntcp's EAL lcores (NTCP_LCORES, NTCP_OWNER_LCORES); None on every other stack.
+    lcores: str = None
 
     def to_json(self):
         return dict(stack=self.stack, owners=self.owners, env=self.env, args=self.args, namespace=self.namespace,
                     kernel_address=self.kernel_address, files=self.files, requirements=self.requirements,
                     settings=self.settings, status=self.status, diagnostic=self.diagnostic, flush=self.flush,
+                    lcores=self.lcores,
                     daemon=None if self.daemon is None else dict(argv=self.daemon.argv, cpus=self.daemon.cpus))
 
 
@@ -256,11 +268,13 @@ gateway={CLIENT_ADDRESS}
         native.status = str(out / NTCP_STATUS)
         immediate = diagnostic == NTCP_IMMEDIATE_FLUSH
         native.flush = NTCP_IMMEDIATE if immediate else NTCP_FLUSH
+        shim = settings.get("shim", {})
+        native.lcores = shim.get("lcores", NTCP_LCORES)
         config = write("ntcp.json", json.dumps(dict(
             io="dpdk", pci=SERVER_PCI, address=SERVER_ADDRESS, owners=workers, prefix_len=PREFIX,
             gateway=CLIENT_ADDRESS, mtu=1500, cpus=roles(stack, workers)["target"],
             max_connections=NTCP_MAX_CONNECTIONS, status=native.status)
-            | (dict(flush=NTCP_IMMEDIATE) if immediate else {})) + "\n")
+            | (dict(flush=NTCP_IMMEDIATE) if immediate else {}) | shim) + "\n")
         native.env["NTCP_MUX_CONFIG"] = config
     elif stack == "gvisor":
         native.env.update(GOMAXPROCS=str(workers), GVISOR_INTERFACE=server_interface,
@@ -487,11 +501,12 @@ def events_at_least(events_per_wait, least):
     return sum(events_per_wait[bucket] for bucket, (first, _) in NTCP_EVENT_BUCKETS.items() if first >= least)
 
 
-def status_problems(status, token, flush=NTCP_FLUSH):
+def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES):
     """Problems of a stopped server's <status>, whose owners were asked for a
     counter snapshot with <token> (None: never asked) before it was stopped and
-    whose configuration named the flush mode <flush> (Native.flush): a status
-    that names another mode (the shim did not take the configuration's), an
+    whose configuration named the flush mode <flush> (Native.flush) and the EAL
+    lcores <lcores> (Native.lcores): a status that names another mode or other
+    lcores (the shim did not take the configuration's), an
     immediate-flush owner whose snapshot counts deferred writes, an
     owner that did not finish, or did not answer, and, in its snapshot, handoffs
     dropped, SYNs dropped beyond the share's redirected flows (redirects_dropped),
@@ -510,6 +525,8 @@ def status_problems(status, token, flush=NTCP_FLUSH):
     problems = tso_problems(status)
     if status.get("flush") != flush:
         problems.append(f"ntcp's status names flush mode {status.get('flush')!r}, the configuration {flush!r}")
+    if status.get("lcores") != lcores:
+        problems.append(f"ntcp's status names EAL lcores {status.get('lcores')!r}, the configuration {lcores!r}")
     for member in owners_of(status):
         owner = f"ntcp owner {member['owner']}"
         if member["state"] != "finished" or member["counters"] is None or member["refusals"] is None:

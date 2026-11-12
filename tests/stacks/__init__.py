@@ -84,6 +84,7 @@ BROADCAST = "198.18.0.255"
 # (native.REQUIRED_SETTINGS) or as it is; a case without requirements gets
 # every stack's own defaults.
 HALF_CLOSED_RECLAIMED = "half-closed-reclaimed-promptly"
+OWNERS_ON_EAL_LCORES = "owners-on-eal-lcores"
 REQUIREMENTS = {
     HALF_CLOSED_RECLAIMED: (
         "Half-closed connections are reclaimed promptly: where the stack ends a half-closed connection on a "
@@ -91,6 +92,10 @@ REQUIREMENTS = {
         "closed, after its own FIN was acknowledged, or while it drains what its application left queued at "
         "its close), that timer fires within HALF_CLOSED_SECONDS, so that a workload keeping such connections "
         "busy for a few times that long within a short deadline sees what the stack does when it fires."),
+    OWNERS_ON_EAL_LCORES: (
+        "The application runs its owners on the lcores of DPDK's EAL, owner i on lcore i (SPDK launches its "
+        "reactors on them): where the stack's library starts EAL before the application, it starts one lcore per "
+        "owner, on that owner's CPU."),
 }
 # The most a stack meeting HALF_CLOSED_RECLAIMED keeps a half-closed connection
 # on such a timer, in whole seconds: the shortest meaningful value

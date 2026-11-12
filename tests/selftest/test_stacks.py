@@ -251,6 +251,45 @@ class ConfigureTest(unittest.TestCase):
         with self.assertRaisesRegex(stacks.StackError, "unknown requirements"):
             native.configure("vpp", 1, self.tmp, self.paths, "enp0s3", 5353, ("short-timers",))
 
+    def test_owners_on_eal_lcores_requirement(self):
+        # ntcp's shim starts an EAL lcore per owner (stacks/ntcp/src/config.rs Lcores); every other stack as it is
+        required = (stacks.OWNERS_ON_EAL_LCORES,)
+        self.assertEqual(stacks.requirements(required), [stacks.OWNERS_ON_EAL_LCORES])
+        baseline = self.configure("ntcp", 4)
+        self.assertEqual(baseline.lcores, native.NTCP_LCORES)
+        self.assertNotIn("lcores", json.loads(Path(baseline.env["NTCP_MUX_CONFIG"]).read_text()))
+        out = self.tmp / "lcores"
+        out.mkdir()
+        ntcp = native.configure("ntcp", 4, out, self.paths, "enp0s3", 4420, required)
+        self.assertEqual(ntcp.lcores, native.NTCP_OWNER_LCORES)
+        self.assertEqual((ntcp.to_json()["lcores"], ntcp.to_json()["requirements"], ntcp.to_json()["settings"]),
+                         ("owners", [stacks.OWNERS_ON_EAL_LCORES], {"shim": {"lcores": "owners"}}))
+        config = json.loads(Path(ntcp.env["NTCP_MUX_CONFIG"]).read_text())
+        self.assertEqual(config, dict(json.loads(Path(baseline.env["NTCP_MUX_CONFIG"]).read_text()),
+                                      status=ntcp.status, lcores="owners"))
+        self.assertEqual(config["cpus"], stacks.roles("ntcp", 4)["target"])
+        for stack in TWELVE:
+            if stack == "ntcp":
+                continue
+            with self.subTest(stack=stack):
+                self.assertEqual(native.required_settings(stack, required), {})
+                configured = self.configure(stack, 1, required)
+                self.assertEqual((configured.settings, configured.lcores), ({}, None))
+
+    def test_the_eal_lcores_the_shim_took(self):
+        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, native.NTCP_FLUSH,
+                                                native.NTCP_LCORES), [])
+        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, native.NTCP_FLUSH,
+                                                native.NTCP_OWNER_LCORES),
+                         ["ntcp's status names EAL lcores 'main', the configuration 'owners'"])
+        owners = ntcp_status(finished())
+        owners["lcores"] = native.NTCP_OWNER_LCORES
+        self.assertEqual(native.status_problems(owners, TOKEN, native.NTCP_FLUSH, native.NTCP_OWNER_LCORES), [])
+        old = ntcp_status(finished())
+        del old["lcores"]
+        self.assertEqual(native.status_problems(old, TOKEN),
+                         ["ntcp's status names EAL lcores None, the configuration 'main'"])
+
     def test_probe_runtime(self):
         # a check's own Caladan runtime of two kthreads, beside the case's configuration
         probe = native.probe_runtime("caladan", 2, self.tmp / "probe", self.paths)
@@ -273,7 +312,7 @@ def ntcp_status(*members, address="198.18.0.1"):
     """An ntcp-mux-status-v3 object (stacks/ntcp/src/status.rs) with <members>."""
     return {"schema": native.NTCP_STATUS_SCHEMA, "address": address, "owners": len(members),
             "threads": len(members), "steering": {"mode": "rss"}, "tso": {"requested": True, "active": False},
-            "flush": native.NTCP_FLUSH,
+            "flush": native.NTCP_FLUSH, "lcores": native.NTCP_LCORES,
             "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=1 << 20,
                                   tcp_segmentation=None, listening=[], backlogs={}, counters=None, refusals=None,
                                   shim=None, snapshot=None), **m)

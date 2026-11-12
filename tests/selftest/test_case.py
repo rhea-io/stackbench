@@ -178,6 +178,8 @@ answer = os.environ["FAKE_ANSWER"] == "1"
 # defers no write, unless FAKE_DEFERRED says it does.
 flush = os.environ.get("FAKE_FLUSH") or config.get("flush", "deferred")
 deferred = int(os.environ.get("FAKE_DEFERRED") or (0 if flush == "immediate" else 2))
+# The EAL lcores the shim takes from its configuration, unless FAKE_LCORES overrides them.
+lcores = os.environ.get("FAKE_LCORES") or config.get("lcores", "main")
 members = [dict(owner=i, address=config["address"], state="waiting", max_buffer_bytes=None, tcp_segmentation=None,
                 listening=[], backlogs={}, counters=None, refusals=None, shim=None, snapshot=None)
            for i in range(owners)]
@@ -188,7 +190,7 @@ build = dict(profile="release", opt_level="3", debug=False, debug_level="0", deb
 def write():
     status = dict(schema="ntcp-mux-status-v3", address=config["address"], owners=owners, threads=owners,
                   steering=dict(mode="rss"), tso=dict(requested=True, active=False), build=build, flush=flush,
-                  members=members)
+                  lcores=lcores, members=members)
     with open(config["status"] + ".tmp", "w") as f:
         json.dump(status, f)
     os.replace(config["status"] + ".tmp", config["status"])
@@ -239,14 +241,14 @@ class NtcpStatusTest(CaseTestBase):
             return super().ready(ctx)
 
     def run_ntcp(self, guest_plugin, late=0.3, budget=None, final=None, answer=True, diagnostic=None, flush="",
-                 deferred="", **counters):
+                 deferred="", lcores="", requirements=(), **counters):
         self.hugepages("ntcp")
         fake = dict(FAKE_PORT="7007", FAKE_LATE=str(late), FAKE_COUNTERS=json.dumps(dict(COUNTERS, **counters)),
                     FAKE_FINAL=json.dumps(final or {}), FAKE_ANSWER="1" if answer else "0", FAKE_FLUSH=flush,
-                    FAKE_DEFERRED=str(deferred))
+                    FAKE_DEFERRED=str(deferred), FAKE_LCORES=lcores)
         os.environ.update(fake)
         self.addCleanup(lambda: [os.environ.pop(k, None) for k in fake])
-        spec = case_spec("ntcp", 4, ports=(7007,), budget=budget)
+        spec = case_spec("ntcp", 4, ports=(7007,), budget=budget, requirements=requirements)
         if diagnostic:
             spec["case"]["diagnostic"] = diagnostic
         return self.run_case(spec, guest_plugin)
@@ -293,6 +295,18 @@ class NtcpStatusTest(CaseTestBase):
         self.assertIsNone(record["diagnostic"])
         self.assertEqual(record["native"]["flush"], "deferred")
         self.assertEqual(record["server_status"]["status"]["flush"], "deferred")
+        self.assertEqual((record["native"]["lcores"], record["server_status"]["status"]["lcores"]), ("main", "main"))
+
+    def test_owners_on_eal_lcores_configures_an_lcore_per_owner(self):
+        record = self.run_ntcp(self.Probing(), late=0, requirements=(stacks.OWNERS_ON_EAL_LCORES,))
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(record["native"]["lcores"], "owners")
+        self.assertEqual(record["server_status"]["status"]["lcores"], "owners")
+
+    def test_a_shim_that_did_not_take_the_eal_lcores_fails_the_case(self):
+        record = self.run_ntcp(self.Probing(), late=0, lcores="main", requirements=(stacks.OWNERS_ON_EAL_LCORES,))
+        self.assertFalse(record["passed"])
+        self.assertIn("ntcp's status names EAL lcores 'main', the configuration 'owners'", record["problems"])
 
     def test_a_shim_that_did_not_take_the_flush_mode_fails_the_case(self):
         record = self.run_ntcp(self.Probing(), late=0, flush="immediate")

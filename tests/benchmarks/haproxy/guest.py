@@ -1089,7 +1089,7 @@ class Haproxy(GuestPlugin):
         record.update(deviations=stack_native.status_deviations(status, token), tso=stack_native.tso(status))
         if token is None:
             raise AssertionError("the case phase asked the first launch for no counter snapshot")
-        problems = stack_native.status_problems(status, token, native["flush"])
+        problems = stack_native.status_problems(status, token, native["flush"], native["lcores"])
         if problems:
             raise AssertionError("; ".join(problems))
         return token

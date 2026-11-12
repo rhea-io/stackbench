@@ -504,7 +504,8 @@ class CaseRunner:
         self.record["tso"] = stack_native.tso(status) if written else None
         token = self.snapshot_token
         self.record["deviations"] = stack_native.status_deviations(status, token) if written else None
-        return stack_native.status_problems(status, token, self.ctx.native["flush"]) if written else []
+        return (stack_native.status_problems(status, token, self.ctx.native["flush"], self.ctx.native["lcores"])
+                if written else [])
 
     def counter_snapshot(self):
         """Before the server of a stack that keeps a status file is stopped, while

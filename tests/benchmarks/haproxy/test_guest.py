@@ -539,9 +539,10 @@ class StatusFileTest(ContextTest):
     first launch judged on the case phase's snapshot before the restart, the request withdrawn,
     then asked of the restarted owners again."""
 
-    def ntcp(self, flush=stack_native.NTCP_FLUSH):
+    def ntcp(self, flush=stack_native.NTCP_FLUSH, lcores=stack_native.NTCP_LCORES):
         status = self.tmp / f"ntcp-status-{len(list(self.tmp.iterdir()))}.json"
-        ctx = self.context(stack="ntcp", owners=2, native=dict(env={}, args=[], status=str(status), flush=flush))
+        ctx = self.context(stack="ntcp", owners=2, native=dict(env={}, args=[], status=str(status), flush=flush,
+                                                                             lcores=lcores))
         return ctx, status
 
     def test_the_first_launch_is_judged_on_the_case_phases_snapshot(self):
@@ -582,6 +583,23 @@ class StatusFileTest(ContextTest):
         stack_native.request_snapshot(ctx.native, TOKEN)
         with self.assertRaisesRegex(AssertionError, "ntcp's status names flush mode 'immediate', the configuration "
                                                     "'deferred'"):
+            self.plugin.first_launch_status(ctx, {})
+
+    def test_the_first_launch_is_judged_on_the_configurations_eal_lcores(self):
+        from selftest.test_stacks import TOKEN, finished, ntcp_status
+        owners = ntcp_status(finished(), finished())
+        owners["lcores"] = stack_native.NTCP_OWNER_LCORES
+        # an EAL lcore per owner, as configured, passes the first launch's check
+        ctx, path = self.ntcp(lcores=stack_native.NTCP_OWNER_LCORES)
+        path.write_text(json.dumps(owners))
+        stack_native.request_snapshot(ctx.native, TOKEN)
+        self.assertEqual(self.plugin.first_launch_status(ctx, {}), TOKEN)
+        # and fails it where the configuration named the default
+        ctx, path = self.ntcp()
+        path.write_text(json.dumps(owners))
+        stack_native.request_snapshot(ctx.native, TOKEN)
+        with self.assertRaisesRegex(AssertionError, "ntcp's status names EAL lcores 'owners', the configuration "
+                                                    "'main'"):
             self.plugin.first_launch_status(ctx, {})
 
     def test_the_restarted_owners_are_asked_again(self):

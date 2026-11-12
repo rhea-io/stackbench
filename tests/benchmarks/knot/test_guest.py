@@ -292,9 +292,9 @@ COUNTERS = {name: 0 for name in (*stacks.native.LIMITED_COUNTERS, *stacks.native
 
 
 def ntcp_status(owners, state="running", listening=lambda owner: [5353], token=None, counters=lambda owner: {},
-                flush=stacks.native.NTCP_FLUSH, shim=None):
-    """An ntcp-mux-status-v3 status of <owners> in <state> with the shim's flush mode <flush>, its snapshot
-    answering <token> (None: none) with the shim counts <shim>."""
+                flush=stacks.native.NTCP_FLUSH, shim=None, lcores=stacks.native.NTCP_LCORES):
+    """An ntcp-mux-status-v3 status of <owners> in <state> with the shim's flush mode <flush> and EAL lcores
+    <lcores>, its snapshot answering <token> (None: none) with the shim counts <shim>."""
     def member(owner):
         found = dict(COUNTERS, **counters(owner))
         finished = state == "finished"
@@ -304,7 +304,7 @@ def ntcp_status(owners, state="running", listening=lambda owner: [5353], token=N
                     shim=None, snapshot=None if token is None else dict(token=token, counters=found,
                                                                         refusals=dict(emfile=0, enomem=0), shim=shim))
     return dict(schema=stacks.native.NTCP_STATUS_SCHEMA, address="198.18.0.1", owners=owners, threads=owners,
-                steering=dict(mode="rss"), tso=dict(requested=True, active=False), flush=flush, build={},
+                steering=dict(mode="rss"), tso=dict(requested=True, active=False), flush=flush, lcores=lcores, build={},
                 members=[member(o) for o in range(owners)])
 
 
@@ -335,7 +335,8 @@ class MeasureTest(unittest.TestCase):
         ctx.config["measure_seconds"]["ready"] = 0.5
         ctx.server_address, ctx.client_address = "198.18.0.1", "198.18.0.2"
         ctx.paths["roots"]["load"] = str(self.tmp)
-        ctx.native = dict(env={}, args=[], status=str(self.tmp / "ntcp-status.json"), flush=stacks.native.NTCP_FLUSH)
+        ctx.native = dict(env={}, args=[], status=str(self.tmp / "ntcp-status.json"), flush=stacks.native.NTCP_FLUSH,
+                          lcores=stacks.native.NTCP_LCORES)
         ctx.load_hook = None
         # the client phase (ntcp-4's churn) ended long ago: its TIME-WAIT is over
         ctx.knot = dict(config=str(self.tmp / "knot.conf"), owners=dict(requested=4, ready=4),
@@ -347,6 +348,7 @@ class MeasureTest(unittest.TestCase):
         ctx.server = case.Running(FakeProc(), self.tmp / "gate.log")
         # the gate's owners answer the snapshot asked for before its stop; its stop leaves them finished
         self.gate_token, self.gate_counters, self.gate_shim = GATE_TOKEN, lambda owner: {}, None
+        self.gate_lcores = stacks.native.NTCP_LCORES
         self.write_status(ntcp_status(4, token=self.gate_token))
         ctx.stop_server = self.stop_server
         ctx.client_argv = lambda argv, cpus=None: argv
@@ -365,7 +367,8 @@ class MeasureTest(unittest.TestCase):
         ctx = self.ctx
         if not self.launches:
             self.write_status(dict(ntcp_status(4, "finished", token=self.gate_token, counters=self.gate_counters,
-                                               flush=ctx.native["flush"], shim=self.gate_shim), gate=True))
+                                               flush=ctx.native["flush"], shim=self.gate_shim,
+                                               lcores=self.gate_lcores), gate=True))
         return FakeContext.stop_server(ctx, sig, seconds)
 
     def restart_server(self, sig, seconds):
@@ -502,6 +505,18 @@ class MeasureTest(unittest.TestCase):
                               events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS})
         self.assertEqual(self.run_measure(), [f"the gate's launch: ntcp owner {o}: 2 writes deferred with flush "
                                               "'immediate'" for o in range(4)])
+        self.assertEqual(self.launches, [])
+
+    def test_the_gate_is_judged_on_the_configurations_eal_lcores(self):
+        # a configuration of an EAL lcore per owner: its status names it and passes the gate
+        self.ctx.native["lcores"] = self.gate_lcores = stacks.native.NTCP_OWNER_LCORES
+        self.assertEqual(self.run_measure(), [])
+        self.assertEqual(len(self.launches), 1)
+        # a status of other lcores than the configuration's fails it
+        self.setUp()
+        self.gate_lcores = stacks.native.NTCP_OWNER_LCORES
+        self.assertEqual(self.run_measure(), ["the gate's launch: ntcp's status names EAL lcores 'owners', the "
+                                              "configuration 'main'"])
         self.assertEqual(self.launches, [])
 
     def test_the_measurement_launch_must_serve_on_every_owner(self):

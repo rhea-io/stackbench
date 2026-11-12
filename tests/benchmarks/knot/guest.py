@@ -292,7 +292,7 @@ class Knot(GuestPlugin):
                 problems.append("the gate's server wrote no status")
             else:
                 shutil.copyfile(path, ctx.out / GATE_STATUS_FILE)
-                problems += stack_native.status_problems(status, token, ctx.native["flush"])
+                problems += stack_native.status_problems(status, token, ctx.native["flush"], ctx.native["lcores"])
                 ctx.knot["gate_deviations"] = stack_native.status_deviations(status, token)
             for stale in (Path(path), Path(path + ".snapshot")):
                 stale.unlink(missing_ok=True)
