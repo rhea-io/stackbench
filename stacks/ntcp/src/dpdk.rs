@@ -148,6 +148,7 @@ pub fn mirror(rss: &Rss, owners: usize) -> Result<Steering, String> {
             "mode": "rss",
             "algorithm": format!("{:?}", rss.algorithm),
             "key_octets": rss.key.len(),
+            "key": rss.key,
             "table": rss.reta,
         }),
     })
@@ -295,6 +296,10 @@ mod tests {
         );
         assert_eq!(steering.description["mode"], "rss");
         assert_eq!(steering.description["key_octets"], 40);
+        assert_eq!(
+            steering.description["key"],
+            json!((0..40).collect::<Vec<u8>>())
+        );
         // mlx5 reports no function: assumed Toeplitz.
         assert!(mirror(&rss(RssAlgorithm::Default, vec![0, 1]), 2).is_ok());
     }
