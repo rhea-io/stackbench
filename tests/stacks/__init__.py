@@ -34,7 +34,11 @@ REQUESTABLE = (1, 2, 4)
 KNOWN_LIMITATIONS = {stack: () for stack in STACKS} | {
     "ntcp": ("ntcp makes protocol progress (ACKs, retransmits, window updates, timers) only inside calls into the "
              "stack. While an owner thread computes without calling in, these are delayed by the length of that "
-             "computation.",),
+             "computation.",
+             "The ntcp-mux shim drives only the first write ntcp accepts after a flush onto the wire at once; "
+             "later writes wait for the owner's next epoll_wait, sync, shutdown, close or blocking wait. An owner "
+             "serving several ready connections in one pass sends the replies after the first only once the rest "
+             "of that pass's work is done. Linux's send() transmits each reply before it returns."),
 }
 
 # Stacks whose server holds kernel INET sockets while serving; every other one
