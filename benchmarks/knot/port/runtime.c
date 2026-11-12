@@ -3,11 +3,13 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <evalsync.h>
@@ -18,15 +20,29 @@
 #error KB_BACKEND must identify the selected backend
 #endif
 
+/* The most owners --workers asks for. */
+#define KB_MAX_WORKERS 4
+/* How often the controller rewrites the owners' statistics (KNOT_MUX_STATS). */
+#define KB_STATS_PERIOD_MS 500
+
+struct kb_service;
+/* One owner's argument and counts: written by that owner only (relaxed), read
+ * by the controller's statistics writer. */
+struct kb_worker {
+	struct kb_service *service;
+	_Atomic uint64_t accepted;
+};
 struct kb_service {
 	struct kb_engine *engine;
 	struct sockaddr_in address;
 	unsigned workers, limit, idle_ms, duration_ms;
 	atomic_bool stop;
 	atomic_int error;
+	struct kb_worker owners[KB_MAX_WORKERS];
 };
 struct kb_owner {
 	struct kb_service *service;
+	_Atomic uint64_t *accepted;
 	struct kb_query *query;
 	struct kb_connection **clients;
 	uint8_t *answer;
@@ -124,6 +140,10 @@ static void accept_clients(struct kb_owner *owner)
 			}
 			return;
 		}
+		/* Every accepted connection, admitted or not. */
+		atomic_store_explicit(owner->accepted,
+		                      atomic_load_explicit(owner->accepted, memory_order_relaxed) + 1,
+		                      memory_order_relaxed);
 		unsigned slot = 0;
 		while (slot < service->limit && owner->clients[slot]) {
 			++slot;
@@ -201,8 +221,9 @@ static void serve(struct kb_owner *owner, unsigned slot, uint32_t events)
 
 static void run_owner(struct mux_worker *worker, void *argument)
 {
-	struct kb_service *service = argument;
-	struct kb_owner owner = { .service = service, .listener = -1, .epoll = -1 };
+	struct kb_worker *self = argument;
+	struct kb_service *service = self->service;
+	struct kb_owner owner = { .service = service, .accepted = &self->accepted, .listener = -1, .epoll = -1 };
 	owner.query = kb_query_new((mux_worker_capabilities() & MUX_WORKER_NATIVE_TLS) != 0);
 	owner.clients = kb_calloc(service->limit, sizeof(*owner.clients));
 	owner.answer = kb_malloc(KB_WIRE_MAX);
@@ -276,6 +297,38 @@ static unsigned number(const char *value, unsigned maximum)
 	unsigned long parsed = strtoul(value, &end, 10);
 	return errno || !*value || *end || parsed == 0 || parsed > maximum ? 0 : parsed;
 }
+/* The owners' statistics at <path>, rewritten whole by a rename: each owner's
+ * accepted connections so far, {"owners": [{"accepted": N}, ...]} in owner
+ * order. Returns 0, or -1 with errno. */
+static int write_stats(const char *path, struct kb_service *service)
+{
+	size_t length = strlen(path);
+	char *temporary = malloc(length + sizeof(".XXXXXX"));
+	if (temporary == NULL) { return -1; }
+	memcpy(temporary, path, length);
+	memcpy(temporary + length, ".XXXXXX", sizeof(".XXXXXX"));
+	int fd = mkstemp(temporary), error = 0;
+	FILE *file = fd < 0 ? NULL : fdopen(fd, "w");
+	if (file == NULL) {
+		error = errno;
+		if (fd >= 0) { close(fd); unlink(temporary); }
+	} else {
+		fchmod(fd, 0644);
+		fputs("{\"owners\": [", file);
+		for (unsigned i = 0; i < service->workers; ++i) {
+			fprintf(file, "%s{\"accepted\": %" PRIu64 "}", i ? ", " : "",
+			        atomic_load_explicit(&service->owners[i].accepted, memory_order_relaxed));
+		}
+		fputs("]}\n", file);
+		if (ferror(file)) { error = errno ? errno : EIO; }
+		if (fclose(file) != 0 && !error) { error = errno; }
+		if (!error && rename(temporary, path) != 0) { error = errno; }
+		if (error) { unlink(temporary); }
+	}
+	free(temporary);
+	errno = error;
+	return error ? -1 : 0;
+}
 int kb_controller(int argc, char **argv)
 {
 	struct kb_service service = { .workers = 1, .limit = 128, .idle_ms = 1000 };
@@ -298,7 +351,7 @@ int kb_controller(int argc, char **argv)
 			if (!port) { return 2; }
 			service.address.sin_port = htons(port);
 		} else if (!strcmp(option, "--workers")) {
-			service.workers = number(value, 2);
+			service.workers = number(value, KB_MAX_WORKERS);
 			if (!service.workers) { return 2; }
 		} else if (!strcmp(option, "--max-clients")) {
 			service.limit = number(value, 4096);
@@ -319,9 +372,16 @@ int kb_controller(int argc, char **argv)
 	signal(SIGPIPE, SIG_IGN);
 	service.engine = kb_engine_load(config);
 	if (service.engine == NULL) { return 1; }
-	struct mux_worker_config configs[2];
+	/* Where KNOT_MUX_STATS names a file, the controller rewrites the owners'
+	 * statistics there every KB_STATS_PERIOD_MS while serving, and once more
+	 * after the owners joined. */
+	const char *stats = getenv("KNOT_MUX_STATS");
+	if (stats != NULL && *stats == '\0') { stats = NULL; }
+	bool served = false, warned = false;
+	struct mux_worker_config configs[KB_MAX_WORKERS];
 	for (unsigned i = 0; i < service.workers; ++i) {
-		configs[i] = (struct mux_worker_config){ .index = i, .cpu = -1, .arg = &service };
+		service.owners[i].service = &service;
+		configs[i] = (struct mux_worker_config){ .index = i, .cpu = -1, .arg = &service.owners[i] };
 	}
 	struct mux_worker_group *group = NULL;
 	int result = mux_workers_start(&group, service.workers, configs, run_owner);
@@ -336,8 +396,17 @@ int kb_controller(int argc, char **argv)
 		if (result == 0) {
 			printf("Knot DNS 3.6.2 backend=%s workers=%u ready\n", kb_backend(), service.workers);
 			fflush(stdout);
+			served = true;
 			uint64_t deadline = service.duration_ms ? now_ms() + service.duration_ms : UINT64_MAX;
+			uint64_t rewrite = 0;
 			while (!interrupted && !atomic_load(&service.stop) && now_ms() < deadline) {
+				if (stats && now_ms() >= rewrite) {
+					if (write_stats(stats, &service) != 0 && !warned) {
+						warned = true;
+						fprintf(stderr, "Knot owners: cannot write %s: %s\n", stats, strerror(errno));
+					}
+					rewrite = now_ms() + KB_STATS_PERIOD_MS;
+				}
 				struct timespec delay = { .tv_nsec = 10000000 };
 				nanosleep(&delay, NULL);
 			}
@@ -347,6 +416,10 @@ int kb_controller(int argc, char **argv)
 	if (group) {
 		int joined = mux_workers_join(group);
 		if (result == 0) { result = joined; }
+	}
+	if (stats && served && write_stats(stats, &service) != 0) {
+		fprintf(stderr, "Knot owners: cannot write %s: %s\n", stats, strerror(errno));
+		if (result == 0) { result = -EIO; }
 	}
 	if (measuring) {
 		if (result || atomic_load(&service.error)) { evalsync_abort(); }

@@ -278,8 +278,18 @@ int main(int argc, char **argv)
 	fprintf(file, "zone:\n  - domain: example.test\n    file: %s\n", argv[1]);
 	assert(fclose(file) == 0);
 	char *arguments[] = {"owner-contract", "--config", path, "--workers", "2", "--duration-ms", "100", NULL};
+	/* KNOT_MUX_STATS: each owner's accepted connections, written whole at exit. */
+	char stats[] = "knot-stats-XXXXXX";
+	int stats_fd = mkstemp(stats); assert(stats_fd >= 0 && close(stats_fd) == 0);
+	assert(setenv("KNOT_MUX_STATS", stats, 1) == 0);
 	assert(kb_controller(7, arguments) == 0);
 	assert(responses == 2 && closes == 2);
+	assert(unsetenv("KNOT_MUX_STATS") == 0);
+	char written[128] = {0};
+	FILE *counts = fopen(stats, "r"); assert(counts);
+	assert(fread(written, 1, sizeof(written) - 1, counts) > 0 && fclose(counts) == 0);
+	assert(strcmp(written, "{\"owners\": [{\"accepted\": 1}, {\"accepted\": 1}]}\n") == 0);
+	assert(unlink(stats) == 0);
 	aborted_accept_case = true;
 	responses = closes = 0;
 	atomic_store(&established, 0);
@@ -303,6 +313,6 @@ int main(int argc, char **argv)
 		assert(closes == 2);
 	}
 	assert(unlink(path) == 0);
-	puts("PASS real owner loop with overlapping fds, single-owner unsupported reuseport, required multi-owner reuseport failure, bounded aborted accepts, subsequent clients, partial IO, buffer cleanup and 14 startup/runtime/allocation failures");
+	puts("PASS real owner loop with overlapping fds, per-owner accepted statistics, single-owner unsupported reuseport, required multi-owner reuseport failure, bounded aborted accepts, subsequent clients, partial IO, buffer cleanup and 14 startup/runtime/allocation failures");
 	return 0;
 }
