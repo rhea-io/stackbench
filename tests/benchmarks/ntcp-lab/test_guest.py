@@ -742,12 +742,13 @@ class SegmentVerdictTest(unittest.TestCase):
             "octets"])
 
     def test_back_to_back_aggregates_are_judged_one_by_one(self):
-        """Two requests' aggregates in one run (as the run rule reads it), each pushed: both pass."""
+        """Two requests' aggregates in one run (as the run rule reads it), each pushed: both pass. The
+        request a round trip before joins their run too (no gap cuts it): the IP ID cuts all three."""
         first = test_capture.aggregate(1, 16384, 10 ** 6, ip_id=100)
         second = test_capture.aggregate(1 + 16384, 16384, 10 ** 6 + 6000, ip_id=500)
         taken = self.capture_of(16384, test_capture.requests(16384, 1, seq=1 - 16384) + first + second)
         self.assertEqual(taken["analysis"]["psh_not_last"], 1)
-        self.assertEqual((taken["aggregates"]["judged"], taken["aggregates"]["cuts"]), (3, dict(ip_id=1, count=0)))
+        self.assertEqual((taken["aggregates"]["judged"], taken["aggregates"]["cuts"]), (3, dict(ip_id=2, count=0)))
         self.assertEqual(verdicts.problems(segment_run(16384, capture=taken)), [])
 
     def test_checksum_deltas_fail_a_segment_run(self):

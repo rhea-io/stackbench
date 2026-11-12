@@ -23,7 +23,10 @@ closed-loop echo connection has one request in flight, written once, so only a
 sender that pushes an aggregate before the request's end puts a PSH inside such
 a run. A run boundary taken only for the gap (contiguous, nothing between, the
 run not ended pushed) is counted, to show whether the bound splits what one WQE
-sent.
+sent. The timestamps are the peer's software receive times, taken per receive
+queue, so a gap between them is no gap on the wire: run 20261112T220230Z split
+segments of one WQE (contiguous, nothing of the flow between, the IP ID + 1)
+up to 146 us apart while other flows' packets were stamped inside the gap.
 
 What a run must hold (problems()): PSH and FIN only on its last segment, and
 every segment but the last of MSS octets, the flow's largest payload, so the
@@ -37,11 +40,15 @@ FIN, one request each: their segments, runs and octets, and how many end in a
 lone short segment after another run (a tail sent apart), are reported.
 
 A segment run (--request-size 16384 or 2000, ntcp_lab_runs.SEGMENT_RUNS) is
-also read aggregate by aggregate (aggregates()). The run rule above can join
-two aggregates of one flow sent back to back, so each run is cut further: a
-segment starts a new aggregate when its IP ID is not the previous segment's
-+ 1 (mod 2^16), mlx5 numbering one LSO WQE's segments on from the header's IP
-ID as Linux's GSO does; or when the aggregate already holds the segments one
+also read aggregate by aggregate (aggregates()), from the runs above without
+the gap bound: contiguous segments of a flow with nothing of that flow between
+them are never split by time (the gaps inside an aggregate above GAP_NS are
+only counted). Such a run can join two aggregates of one flow sent back to
+back, so each run is cut further: a segment starts a new aggregate when its IP
+ID is not the previous segment's + 1 (mod 2^16), mlx5 numbering one LSO WQE's
+segments on from the header's IP ID as Linux's GSO does (ntcp sends every
+aggregate with IP ID 0, so each WQE's segments are 0 to n-1 and the next WQE
+starts at 0 again); or when the aggregate already holds the segments one
 request makes (12 or 2), which cuts aggregates even where the sender numbers
 one on from the last. So no aggregate is longer than a request's, and a pushed
 segment before the end of one is inside it. Every aggregate must carry
@@ -51,11 +58,18 @@ frame above the peer's MTU (IP total length). Messages, a flow's aggregates up
 to one ending in PSH or FIN, must each be one aggregate of the request's shape
 (12 segments ending in 456 octets, 2 ending in 552), where the device puts PSH
 in an aggregate (mlx5; verdicts skip it elsewhere), except a flow's first
-message (it can leave under the initial congestion window, 10 segments, and
-the rest a round trip later) and a message holding a retransmitted segment
-(one whose end is not past the flow's highest end yet), which are counted
-apart; a message of no octets (a bare FIN) and one still open when the
-capture ended are not judged.
+request when it leaves in more than one aggregate and a message holding a
+retransmitted segment (one whose end is not past the flow's highest end yet),
+which are counted apart; a message of no octets (a bare FIN) and one still
+open when the capture ended are not judged. The first request leaves under
+the initial congestion window: 10 segments, PSH on the last of them or not
+(ntcp pushes what the window lets it send), and the rest a round trip later.
+So a flow's first message runs on past a PSH until its octets reach the
+request's (or a FIN ends it), and is exempt from the request's shape when
+they are exactly the request's, recorded as "first request, window-limited"
+with its aggregates' segments and octets; it is judged as any other message
+when it is one aggregate or its octets run past the request's. Every
+aggregate of it still holds the aggregate rules.
 """
 import ipaddress
 import re
@@ -198,7 +212,7 @@ def parse(packets):
 
 def runs_of(flows, gap_ns):
     """Each flow's runs (see the module's description), a flow's in order: [(flow, segments)], what
-    ended them and the longest gap inside one."""
+    ended them and the longest gap inside one. With gap_ns None no gap ends a run."""
     runs, breaks = [], dict(packet=0, sequence=0, message=0, gap=0)
     max_inner_gap = 0
     for flow, segments in flows.items():
@@ -216,7 +230,7 @@ def runs_of(flows, gap_ns):
                 # a FIN takes a sequence number, but LSO steps every segment's by its payload only
                 contiguous = s["seq"] == (last["seq"] + last["length"]) % SEQUENCE
                 gap = s["ts"] - last["ts"]
-                if contiguous and gap <= gap_ns:
+                if contiguous and (gap_ns is None or gap <= gap_ns):
                     current.append(s)
                     max_inner_gap = max(max_inner_gap, gap)
                     continue
@@ -304,14 +318,17 @@ def median(values):
 def aggregates(packets, segments, last, mss, mtu, gap_ns=GAP_NS):
     """A segment run's aggregates and messages (see the module's description), for requests that
     leave as one aggregate of `segments` segments, the last of `last` octets, the others of `mss`;
-    `mtu` bounds every frame's IP total length. Counts what breaks each rule, with examples."""
+    `mtu` bounds every frame's IP total length. Counts what breaks each rule, with examples. No gap
+    cuts an aggregate: those inside one above `gap_ns` are only counted."""
     found, flows = parse(packets)
-    runs, _, _ = runs_of(flows, gap_ns)
+    runs, _, _ = runs_of(flows, None)
+    request = (segments - 1) * mss + last
     keys = ("flags_not_ack", "psh_not_last", "fin_not_last", "non_mss_steps", "over_mtu", "split_messages",
             "wrong_count", "wrong_tail")
     counts, examples = dict.fromkeys(keys, 0), {key: [] for key in keys}
-    cuts, tail_gaps, sizes = dict(ip_id=0, count=0), [], []
+    cuts, tail_gaps, inner_gaps, sizes = dict(ip_id=0, count=0), [], [], []
     apart = dict(first_messages=0, retransmitted_messages=0, bare_fins=0, unterminated=0)
+    first_pieces, first_examples = {}, []
     judged = cwr = 0
 
     def bad(key, flow, aggregate, index, **detail):
@@ -347,14 +364,25 @@ def aggregates(packets, segments, last, mss, mtu, gap_ns=GAP_NS):
                     bad("non_mss_steps", flow, aggregate, index, mss=mss)
             if len(aggregate) > 1:
                 tail_gaps.append(aggregate[-1]["ts"] - aggregate[-2]["ts"])
+            inner_gaps += [b["ts"] - a["ts"] for a, b in zip(aggregate, aggregate[1:])]
             message.append(aggregate)
             if not aggregate[-1]["flags"] & (PSH | FIN):
                 continue
             octets = sum(s["length"] for piece in message for s in piece)
+            # a flow's first request, pushed or not where the window ends it, ends at the request's octets
+            if first and 0 < octets < request and not aggregate[-1]["flags"] & FIN:
+                continue
             if not octets:
                 apart["bare_fins"] += 1
-            elif first and len(message) > 1:
+            elif first and len(message) > 1 and octets == request:
                 apart["first_messages"] += 1
+                key = "+".join(str(len(piece)) for piece in message)
+                first_pieces[key] = first_pieces.get(key, 0) + 1
+                if len(first_examples) < EXAMPLES:
+                    first_examples.append(dict(flow=flow_name(flow), seq=message[0][0]["seq"],
+                                               segments=[len(piece) for piece in message],
+                                               octets=[sum(s["length"] for s in piece) for piece in message],
+                                               pushed=[bool(piece[-1]["flags"] & PSH) for piece in message]))
             elif retransmitted:
                 apart["retransmitted_messages"] += 1
             else:
@@ -373,7 +401,11 @@ def aggregates(packets, segments, last, mss, mtu, gap_ns=GAP_NS):
     return dict(found, flows=len(flows), aggregates=len(sizes), segments=sum(sizes), expected_segments=segments,
                 expected_last=last, mss=mss, mtu=mtu, cuts=cuts, aggregate_segments=histogram(sizes),
                 judged=judged, **apart, **counts, examples=examples, cwr_segments=cwr,
-                tail_gap_ns=dict(median=median(tail_gaps), max=max(tail_gaps, default=None)))
+                first_requests=dict(what="first request, window-limited", segments=dict(sorted(first_pieces.items())),
+                                    examples=first_examples),
+                tail_gap_ns=dict(median=median(tail_gaps), max=max(tail_gaps, default=None)),
+                inner_gap_ns=dict(max=max(inner_gaps, default=None), bound=gap_ns,
+                                  over_bound=sum(gap > gap_ns for gap in inner_gaps)))
 
 
 # What breaks a segment run's aggregates, wherever it runs, and what breaks only the request's shape

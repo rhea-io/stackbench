@@ -1,9 +1,11 @@
 """ntcp-lab's capture reading over synthetic pcaps: runs of the server's segments as mlx5 puts
 one aggregate on the wire, and those that break its rules (PSH or FIN before a run's last
 segment, steps other than MSS), interleaved flows, what ends a run, a segment run's aggregates
-(cut by IP ID and by the request's segment count, and every rule they must hold), and tcpdump's
-argv, totals and `ethtool -k`."""
+(cut by IP ID and by the request's segment count, never by time, and every rule they must hold),
+a flow's first request under the initial window, and tcpdump's argv, totals and `ethtool -k`;
+and over two captures of run 20261112T220230Z on mlx5 (fixtures/)."""
 import ipaddress
+from pathlib import Path
 import struct
 import unittest
 
@@ -283,7 +285,7 @@ class AggregatesTest(unittest.TestCase):
         packets = requests(16384, 1) + apart
         found = aggregated(packets)
         self.assertEqual(analysed(packets)["runs"], 2)
-        self.assertEqual((found["aggregates"], found["cuts"]), (3, dict(ip_id=1, count=0)))
+        self.assertEqual((found["aggregates"], found["cuts"]), (3, dict(ip_id=2, count=0)))
         self.assertEqual(self.broken(found), dict(split_messages=1))
         self.assertEqual(found["examples"]["split_messages"][0]["aggregates"], [11, 1])
 
@@ -303,20 +305,72 @@ class AggregatesTest(unittest.TestCase):
         found = aggregated(aggregate(1, 2000, 0, ip_id=1) + aggregate(2001, 2000, 1000, ip_id=3), 2000)
         self.assertEqual((found["aggregates"], self.broken(found)), (2, {}))
 
-    def test_a_flow_s_first_message_may_leave_under_the_initial_window(self):
-        """10 segments, then the rest a round trip later: counted apart, not judged; a later
-        message split so fails."""
-        def initial_window(seq, start_ns, ip_id):
-            return (aggregate(seq, 10 * MSS, start_ns, psh_at=-1, ip_id=ip_id)
-                    + aggregate(seq + 10 * MSS, 16384 - 10 * MSS, start_ns + 10 ** 5, ip_id=ip_id + 10))
+    @staticmethod
+    def initial_window(seq, start_ns, pushed, ip_id=0):
+        """A 16 KiB request under the initial window: 10 segments (PSH on the 10th with pushed),
+        then the other 2 a round trip later, each aggregate's IP IDs from `ip_id`."""
+        return (aggregate(seq, 10 * MSS, start_ns, psh_at=None if pushed else -1, ip_id=ip_id)
+                + aggregate(seq + 10 * MSS, 16384 - 10 * MSS, start_ns + 10 ** 5, ip_id=ip_id))
 
-        found = aggregated([(0, frame(0, 0, 0x02))] + initial_window(1, 1000, 0)
-                           + requests(16384, 2, seq=1 + 16384, start_ns=10 ** 6))
-        self.assertEqual((found["first_messages"], found["judged"], self.broken(found)), (1, 2, {}))
-        found = aggregated(requests(16384, 1) + initial_window(1 + 16384, 10 ** 6, 200))
-        self.assertEqual((found["first_messages"], found["judged"], self.broken(found)),
-                         (0, 2, dict(split_messages=1)))
+    def test_a_flow_s_first_message_may_leave_under_the_initial_window(self):
+        """10 segments, pushed or not, then the rest a round trip later: counted apart and recorded,
+        not judged."""
+        for pushed in (True, False):
+            with self.subTest(pushed=pushed):
+                found = aggregated([(0, frame(0, 0, 0x02))] + self.initial_window(1, 1000, pushed)
+                                   + requests(16384, 2, seq=1 + 16384, start_ns=10 ** 6))
+                self.assertEqual((found["first_messages"], found["judged"], found["cuts"], self.broken(found)),
+                                 (1, 2, dict(ip_id=3, count=0), {}))
+                self.assertEqual(found["first_requests"], dict(
+                    what="first request, window-limited", segments={"10+2": 1},
+                    examples=[dict(flow=f"{SERVER}:49152>{CLIENT}:{PORT}", seq=1, segments=[10, 2],
+                                   octets=[10 * MSS, 16384 - 10 * MSS], pushed=[pushed, True])]))
+                self.assertEqual(capture.segment_problems("r", dict(exit_status=0, analysis=dict(segments=1),
+                                                                    aggregates=found), shape=True), [])
+
+    def test_only_the_first_request_leaves_under_the_initial_window(self):
+        """A later message split so fails, its first piece pushed or not; a first request whose
+        pieces run past the request's octets is judged."""
+        for pushed, broken, judged in ((True, dict(wrong_count=2, wrong_tail=1), 4), (False, dict(split_messages=1), 3)):
+            with self.subTest(pushed=pushed):
+                found = aggregated(requests(16384, 1) + self.initial_window(1 + 16384, 10 ** 6, pushed, ip_id=0)
+                                   + requests(16384, 1, seq=1 + 2 * 16384, start_ns=2 * 10 ** 6))
+                self.assertEqual((found["first_messages"], found["judged"], self.broken(found)),
+                                 (0, judged, broken))
+        found = aggregated(requests(16384, 1) + self.initial_window(1 + 16384, 10 ** 6, False))
         self.assertEqual(found["examples"]["split_messages"][0]["aggregates"], [10, 2])
+        # 10 segments pushed, then a whole request's 12: one message of 16384 + 14480 octets
+        found = aggregated(aggregate(1, 10 * MSS, 0, ip_id=0) + aggregate(1 + 10 * MSS, 16384, 10 ** 5, ip_id=0))
+        self.assertEqual((found["first_messages"], found["judged"], self.broken(found)),
+                         (0, 1, dict(split_messages=1)))
+        self.assertEqual(found["first_requests"]["segments"], {})
+
+    def test_a_time_gap_inside_one_aggregate_does_not_cut_it(self):
+        """The peer stamps its receive queue's packets in software: segments of one aggregate
+        (contiguous, the IP ID + 1, nothing of the flow between) far apart, another flow's packets
+        between them, are one aggregate; the gap is counted."""
+        gap = 10 * capture.GAP_NS
+        second = [(ts + (gap if k >= 6 else 0), f)
+                  for k, (ts, f) in enumerate(aggregate(1 + 16384, 16384, 10 ** 6, ip_id=0))]
+        other = aggregate(9001, 16384, 10 ** 6 + 3000, sport=49153, ip_id=0, step_ns=gap // 20)
+        packets = sorted(requests(16384, 1) + second + other, key=lambda p: p[0])
+        self.assertEqual(analysed(packets)["breaks"]["gap"], 1)
+        found = aggregated(packets)
+        self.assertEqual({k: found[k] for k in ("flows", "aggregates", "judged", "cuts")},
+                         dict(flows=2, aggregates=3, judged=3, cuts=dict(ip_id=1, count=0)))
+        self.assertEqual(found["aggregate_segments"], {"12": 3})
+        self.assertEqual(self.broken(found), {})
+        self.assertEqual(found["inner_gap_ns"], dict(max=500 + gap, bound=capture.GAP_NS, over_bound=1))
+
+    def test_an_ip_id_restart_still_cuts(self):
+        """A request's segments back to back, but the IP ID back at 0 on the 7th: two aggregates,
+        the message split."""
+        packets = aggregate(1 + 16384, 6 * MSS, 10 ** 6, psh_at=-1, ip_id=0)
+        packets += aggregate(1 + 16384 + 6 * MSS, 16384 - 6 * MSS, 10 ** 6 + 3000, ip_id=0)
+        found = aggregated(requests(16384, 1) + packets)
+        self.assertEqual((found["aggregates"], found["cuts"], found["judged"]), (3, dict(ip_id=2, count=0), 2))
+        self.assertEqual(self.broken(found), dict(split_messages=1))
+        self.assertEqual(found["examples"]["split_messages"][0]["aggregates"], [6, 6])
 
     def test_retransmissions_bare_fins_and_open_messages_are_not_judged(self):
         packets = requests(2000, 2)
@@ -345,6 +399,52 @@ class AggregatesTest(unittest.TestCase):
                          ["r: capture: no data segment of the server's",
                           "r: capture: no message of one request to judge (0 aggregates)"])
         self.assertEqual(capture.segment_problems("r", None, shape=True), ["r: capture: not taken"])
+
+
+class RecordedCaptureTest(unittest.TestCase):
+    """Captures of run 20261112T220230Z (ntcp 32ede9e, mlx5, one worker, 16 flows), cut with the
+    stdlib: capture-16k.pcap holds records 0-399 of 19-members1-auto-16k.pcap (the SYNs, each
+    flow's first request, 10 + 2 segments both pushed, and the requests after), capture-2000.pcap
+    records 1800-2199 of 20-members1-auto-2000.pcap less each flow's records up to its first PSH
+    (so each flow starts at a message). Run judged with a 20 us gap bound, both failed on the
+    request's shape though every split it made continued the IP ID."""
+    FIXTURES = Path(__file__).resolve().parent / "fixtures"
+    KEYS, broken = AggregatesTest.KEYS, AggregatesTest.broken
+
+    def read(self, name, size):
+        packets, partial = capture.read_pcap((self.FIXTURES / name).read_bytes())
+        self.assertFalse(partial)
+        segments = -(-size // MSS)
+        return capture.analyse(packets), capture.aggregates(packets, segments, size - (segments - 1) * MSS, MSS, 1500)
+
+    def judged(self, analysis, found):
+        return capture.segment_problems("r", dict(exit_status=0, stats=dict(dropped=0), analysis=analysis,
+                                                  aggregates=found), shape=True)
+
+    def test_16k(self):
+        analysis, found = self.read("capture-16k.pcap", 16384)
+        self.assertEqual({k: found[k] for k in ("packets", "flows", "aggregates", "judged", "first_messages",
+                                                "retransmitted_messages", "unterminated", "cuts")},
+                         dict(packets=400, flows=16, aggregates=44, judged=11, first_messages=16,
+                              retransmitted_messages=0, unterminated=1, cuts=dict(ip_id=16, count=0)))
+        self.assertEqual(self.broken(found), {})
+        self.assertEqual(found["first_requests"]["segments"], {"10+2": 16})
+        self.assertEqual({(tuple(e["octets"]), tuple(e["pushed"])) for e in found["first_requests"]["examples"]},
+                         {((14480, 1904), (True, True))})
+        self.assertEqual(found["inner_gap_ns"], dict(max=55515, bound=capture.GAP_NS, over_bound=23))
+        self.assertEqual(analysis["breaks"]["gap"], 23)
+        self.assertEqual(self.judged(analysis, found), [])
+
+    def test_2000(self):
+        analysis, found = self.read("capture-2000.pcap", 2000)
+        self.assertEqual({k: found[k] for k in ("packets", "flows", "aggregates", "judged", "first_messages",
+                                                "unterminated", "cuts")},
+                         dict(packets=357, flows=16, aggregates=118, judged=118, first_messages=0, unterminated=0,
+                              cuts=dict(ip_id=0, count=0)))
+        self.assertEqual(found["aggregate_segments"], {"2": 118})
+        self.assertEqual(self.broken(found), {})
+        self.assertEqual(found["inner_gap_ns"], dict(max=21269, bound=capture.GAP_NS, over_bound=1))
+        self.assertEqual(self.judged(analysis, found), [])
 
 
 class PcapTest(unittest.TestCase):

@@ -59,7 +59,9 @@ t<k>_requests with n the request's segments, 12 or 2), the PMD, the mlx5-only
 checks skipped, the workers' t<k>_tso_psh and the peer's deltas of TcpRetransSegs,
 TcpExtTCPOFOQueue, TcpExtTCPDSACK* and its VF's `ethtool -S` *csum_none and
 *wqe_err counters, whichever its driver has; for a segment run the capture's
-gap before each aggregate's last segment and the segments carrying CWR.
+gap before each aggregate's last segment, the gaps inside an aggregate above
+ntcp_lab_capture.GAP_NS (none cuts it), the segments carrying CWR and the
+flows' first requests left under the initial window (exempt from the shape).
 """
 import json
 from pathlib import Path
