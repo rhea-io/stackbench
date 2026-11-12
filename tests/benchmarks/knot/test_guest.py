@@ -12,6 +12,7 @@ from signal import SIGINT, SIGTERM
 import socket
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -336,8 +337,9 @@ class MeasureTest(unittest.TestCase):
         ctx.paths["roots"]["load"] = str(self.tmp)
         ctx.native = dict(env={}, args=[], status=str(self.tmp / "ntcp-status.json"), flush=stacks.native.NTCP_FLUSH)
         ctx.load_hook = None
+        # the client phase (ntcp-4's churn) ended long ago: its TIME-WAIT is over
         ctx.knot = dict(config=str(self.tmp / "knot.conf"), owners=dict(requested=4, ready=4),
-                        evalsync=dict(experiment="knot-x", client="knot"))
+                        evalsync=dict(experiment="knot-x", client="knot"), client_ended_monotonic=time.monotonic() - 1000)
         (ctx.work / "evalsync.json").write_text(json.dumps(dict(measuring=True, ended=True, done=True,
                                                                 measurement_done=True)))
         # the gate's launch, running, and its status
@@ -517,6 +519,44 @@ class MeasureTest(unittest.TestCase):
         self.setUp()
         self.exit_code = 1
         self.assertIn("exited with status 1 before it was ready", self.run_measure()[0])
+
+    def test_after_a_churn_the_probe_waits_until_the_clients_time_wait_is_over(self):
+        self.assertEqual(self.ctx.config["measure_seconds"]["time_wait"], 65)
+        self.ctx.knot["client_ended_monotonic"] = time.monotonic() - 64.7
+        probed = []
+        run_probe = self.ctx.run
+        self.ctx.run = lambda *args: probed.append(time.monotonic()) or run_probe(*args)
+        self.assertEqual(self.run_measure(), [])
+        record = self.ctx.knot["measure"]["time_wait"]
+        self.assertEqual(record["seconds"], 65)
+        self.assertTrue(0.1 < record["waited"] <= 0.3, record)
+        self.assertGreaterEqual(probed[0], self.ctx.knot["client_ended_monotonic"] + 65)
+        # long over: no wait
+        self.setUp()
+        self.assertEqual(self.run_measure(), [])
+        self.assertEqual(self.ctx.knot["measure"]["time_wait"], dict(seconds=65, waited=0.0))
+        # no churn (linux): nothing to wait for, nothing recorded
+        self.setUp()
+        self.ctx.config["measure_seconds"]["time_wait"] = 0
+        del self.ctx.knot["client_ended_monotonic"]
+        self.assertEqual(self.run_measure(), [])
+        self.assertNotIn("time_wait", self.ctx.knot["measure"])
+
+    def test_a_churn_whose_client_end_is_unknown_measures_nothing(self):
+        del self.ctx.knot["client_ended_monotonic"]
+        self.assertEqual(self.run_measure(), ["the client phase's end is unknown: cannot wait out the churn's "
+                                              "TIME-WAIT"])
+        self.assertEqual((self.probes, self.profiles), ([], []))
+
+    def test_the_client_phase_records_its_end(self):
+        (self.tmp / "client").mkdir()
+        ctx = FakeContext(self.tmp / "client", stack="ntcp", owners=4)
+        ctx.knot = dict(owners=dict(requested=4, ready=4))
+        ctx.client_argv = lambda argv, cpus=None: argv
+        ctx.run = lambda argv, name, seconds: (0, "")
+        before = time.monotonic()
+        self.plugin.client(ctx)
+        self.assertTrue(before <= ctx.knot["client_ended_monotonic"] <= time.monotonic())
 
     def test_a_failed_probe_stops_before_the_load(self):
         self.probe_report = dict(passed=False, questions=[], problems=["www.example.test. A: rcode SERVFAIL, not NOERROR"])

@@ -22,7 +22,9 @@ status_problems and status_deviations of its final status, kept as
 GATE_STATUS_FILE and removed (with the snapshot request) so that the next
 launch starts on none. Then knot-bench starts again on the same owners with
 the measurement's limits and no evalsync. Once that launch reports its owners ready
-(and, on ntcp, every owner listens), knot_load's probe asks each of the load's
+(and, on ntcp, every owner listens) and, after a churn, the client's ports left in
+TIME-WAIT are free again (measure_seconds["time_wait"] since the client phase
+ended), knot_load's probe asks each of the load's
 questions once and requires its expected NOERROR answer, then the harness's
 Xylem load (load.py) sweeps knot_load.WORKLOADS over keep-alive DNS over TCP,
 each measured window's point placed by its connections per owner from the
@@ -167,6 +169,8 @@ class Knot(GuestPlugin):
                                 "--workers", str(ctx.case["owners"]), "--output", str(report),
                                 "--churn", str(churn), "--churn-seconds", str(ctx.config["churn_seconds"])])
         code, output = ctx.run(argv, "client", ctx.config["client_seconds"])
+        # When a churn's TIME-WAIT began (time_wait())
+        ctx.knot["client_ended_monotonic"] = time.monotonic()
         return dict(code=code, output=output[-2000:], report=read_json(report))
 
     def stop_launch(self, ctx, record, coordinated):
@@ -240,6 +244,22 @@ class Knot(GuestPlugin):
                         + ("; ".join(unserved) if found else "no ready line")]
             time.sleep(POLL)
 
+    def time_wait(self, ctx, record):
+        """After a churn: the client closes each of its connections first, so the churn ends with the client
+        VF's ephemeral ports to the server in TIME-WAIT (Linux's 60 s), and a new connection from there
+        fails with EADDRNOTAVAIL until they expire. Wait until measure_seconds["time_wait"] passed since
+        the client phase ended; returns the problems."""
+        seconds = ctx.config["measure_seconds"]["time_wait"]
+        if not seconds:
+            return []
+        ended = ctx.knot.get("client_ended_monotonic")
+        if ended is None:
+            return ["the client phase's end is unknown: cannot wait out the churn's TIME-WAIT"]
+        waited = max(0.0, ended + seconds - time.monotonic())
+        time.sleep(waited)
+        record["time_wait"] = dict(seconds=seconds, waited=round(waited, 3))
+        return []
+
     def probe(self, ctx, record):
         """knot_load's probe of every load question; returns the problems."""
         report = ctx.out / "measure-probe.json"
@@ -288,7 +308,7 @@ class Knot(GuestPlugin):
         # The gate's server exited already: this starts the measurement's (server()).
         ctx.restart_server(SIGTERM, ctx.config["stop_seconds"])
         record["started"] = True
-        problems = self.measure_ready(ctx, record) or self.probe(ctx, record)
+        problems = self.measure_ready(ctx, record) or self.time_wait(ctx, record) or self.probe(ctx, record)
         self.save_server(ctx)
         if problems:
             return problems

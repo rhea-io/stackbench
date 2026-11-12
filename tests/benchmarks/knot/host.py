@@ -34,6 +34,10 @@ CHURN_SECONDS = 600
 # default ephemeral ports (32768-60999) once per 60 s. A churn gets CHURN_MARGIN times that long,
 # at least CHURN_SECONDS.
 CLIENT_PORTS, TIME_WAIT_SECONDS, CHURN_MARGIN = 60999 - 32768 + 1, 60, 1.25
+# So a churn ends with the client's ports to the server in TIME-WAIT: before the measurement's
+# load connects from them, it waits until this long passed since the client phase ended (Linux's
+# TIME-WAIT and a margin for its timer).
+CLIENT_TIME_WAIT_SECONDS = TIME_WAIT_SECONDS + 5
 CLIENT_SECONDS = 120
 STOP_SECONDS = 20
 # The measurement's launch: room for every connection of a sweep's point on one owner (ntcp
@@ -59,10 +63,16 @@ def churn_seconds(case):
     return max(CHURN_SECONDS, 10 * math.ceil(CHURN_MARGIN * bound / 10))
 
 
+def time_wait_seconds(case):
+    """How long after a churn's client phase the measurement's load waits for the client's ports."""
+    return CLIENT_TIME_WAIT_SECONDS if churn(case) else 0
+
+
 def measure_seconds(case):
-    """The gate's counter snapshot and stop, the measurement's launch and probe, then the load sweep
-    with the case's repetitions and fixed open-loop rates."""
-    return (native.NTCP_SNAPSHOT_SECONDS + STOP_SECONDS + SYNC_END_SECONDS + MEASURE_READY_SECONDS + PROBE_SECONDS
+    """The gate's counter snapshot and stop, the measurement's launch, after a churn the client's
+    TIME-WAIT, the probe, then the load sweep with the case's repetitions and fixed open-loop rates."""
+    return (native.NTCP_SNAPSHOT_SECONDS + STOP_SECONDS + SYNC_END_SECONDS + MEASURE_READY_SECONDS
+            + time_wait_seconds(case) + PROBE_SECONDS
             + load.seconds(len(LOAD_WORKLOADS), repeats=case.measure_repeats, fixed=len(case.open_loop_rps),
                            at=dict(case.measure_repeats_at)))
 
@@ -154,7 +164,8 @@ class KnotPlugin(HostPlugin):
             config.update(measure=load.settings(case.measure_repeats, dict(case.open_loop_rps),
                                                 dict(case.measure_repeats_at)),
                           measure_limits=dict(max_clients=MEASURE_MAX_CLIENTS, idle_ms=MEASURE_IDLE_MS),
-                          measure_seconds=dict(ready=MEASURE_READY_SECONDS, probe=PROBE_SECONDS))
+                          measure_seconds=dict(ready=MEASURE_READY_SECONDS, time_wait=time_wait_seconds(case),
+                                               probe=PROBE_SECONDS))
         return config
 
 

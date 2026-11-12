@@ -129,16 +129,21 @@ class MeasureTest(unittest.TestCase):
                 budget = self.knot.budget(case)
                 sweep = load.seconds(2, repeats=case.measure_repeats, fixed=len(case.open_loop_rps),
                                      at=dict(case.measure_repeats_at))
-                self.assertEqual(budget.measure, 5 + 20 + 10 + 90 + 30 + sweep)
+                # ntcp-4 churns: its load waits out the client's TIME-WAIT (60 s and a margin)
+                self.assertEqual(budget.measure, 5 + 20 + 10 + 90 + 65 + 30 + sweep)
                 self.assertEqual(budget.seconds("serve", measure=True), budget.seconds("serve") + budget.measure)
                 config = self.knot.guest_config(case, {})
                 self.assertEqual(config["measure"], load.settings(case.measure_repeats, dict(case.open_loop_rps),
                                                                   dict(case.measure_repeats_at)))
                 self.assertEqual(config["measure_limits"], dict(max_clients=1024, idle_ms=30000))
-                self.assertEqual(config["measure_seconds"], dict(ready=90, probe=30))
+                self.assertEqual(config["measure_seconds"], dict(ready=90, time_wait=65, probe=30))
                 # the gate keeps its own limits
                 self.assertEqual((config["idle_ms"], config["max_clients"]), (700, 16))
         self.assertEqual(self.knot.guest_config(repeated, {})["measure"]["repeats_at"], {"8": 8})
+        # without a churn, nothing to wait for
+        linux = replace(self.cases["linux-4"], measure=True)
+        self.assertEqual(self.knot.guest_config(linux, {})["measure_seconds"], dict(ready=90, time_wait=0, probe=30))
+        self.assertEqual(self.knot.budget(linux).measure, 5 + 20 + 10 + 90 + 30 + load.seconds(2))
 
     def test_one_owner_holds_every_connection_of_a_point(self):
         # a closed loop's connections (pending 1: one each), all on one owner, within its limit
