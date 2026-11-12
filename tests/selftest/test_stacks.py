@@ -472,6 +472,19 @@ class StatusFileTest(unittest.TestCase):
         self.assertEqual(native.unanswered(status, TOKEN), [1, 2])
         self.assertEqual(native.unanswered(ntcp_status(finished(), finished()), TOKEN), [])
 
+    def test_the_request_is_read_back_and_withdrawn_before_another_server_starts(self):
+        # a server started next would answer a request left behind as its owners start
+        self.assertIsNone(native.requested_snapshot(self.native))
+        native.request_snapshot(self.native, TOKEN)
+        self.assertEqual(native.requested_snapshot(self.native), TOKEN)
+        native.withdraw_snapshot(self.native)
+        self.assertIsNone(native.requested_snapshot(self.native))
+        self.assertEqual(list(self.tmp.iterdir()), [])
+        native.withdraw_snapshot(self.native)
+        Path(str(self.path) + ".snapshot").write_text("\n")
+        with self.assertRaisesRegex(stacks.StackError, "an empty snapshot request"):
+            native.requested_snapshot(self.native)
+
     def test_time_wait_overflows_are_a_deviation_not_a_problem(self):
         status = ntcp_status(finished(time_wait_overflows=12), finished(), finished(time_wait_overflows=1),
                              dict(state="running"))

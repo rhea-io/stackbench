@@ -361,6 +361,24 @@ def request_snapshot(native, token):
     temporary.replace(path)
 
 
+def requested_snapshot(native):
+    """The token of the snapshot request of the server of <native> (Native.to_json()),
+    None if there is none."""
+    try:
+        token = Path(native["status"] + ".snapshot").read_text().strip()
+    except FileNotFoundError:
+        return None
+    require(token, f"{native['status']}.snapshot: an empty snapshot request")
+    return token
+
+
+def withdraw_snapshot(native):
+    """Remove the snapshot request of <native>'s status file, so that the owners of
+    a server started next do not answer it as they start (an owner answers each
+    token once, the first it sees)."""
+    Path(native["status"] + ".snapshot").unlink(missing_ok=True)
+
+
 def unanswered(status, token):
     """The owners of <status> whose snapshot does not answer <token> yet."""
     return [m["owner"] for m in owners_of(status) if (m["snapshot"] or {}).get("token") != token]
