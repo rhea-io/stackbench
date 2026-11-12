@@ -307,7 +307,7 @@ class HooksTest(unittest.TestCase):
             "2": dict(dict.fromkeys(observe.CPU_FIELDS, 0), user=90, softirq=10, schedstat=zero)})
         # with the point: segments per request; the load CPU 2, busy 100 of its 100 ticks without schedstat time
         # of its own, is busy by schedstat's rq_cpu_time: 0
-        completed, marks, deviations = observer.complete(fields, dict(completed=500, concurrency=1))
+        completed, marks, deviations = observer.complete(fields, dict(completed=500, concurrency=1, mode="closed-loop"))
         self.assertIs(completed, fields)
         self.assertEqual(fields["client_tcp"]["per_request"], dict(TcpInSegs=2.0, TcpOutSegs=5.0, TcpRetransSegs=0.0))
         self.assertEqual(fields["client"]["load"], [2])
@@ -346,10 +346,25 @@ class HooksTest(unittest.TestCase):
         observer, (fields, _) = self.observe(system, during=during)
         # without /proc/schedstat, by ticks: 90 of 91
         self.assertEqual(fields["schedstat_version"], None)
-        _, marks, deviations = observer.complete(fields, dict(completed=0, concurrency=1))
+        _, marks, deviations = observer.complete(fields, dict(completed=0, concurrency=1, mode="closed-loop"))
         self.assertEqual(fields["client_tcp"]["per_request"], dict.fromkeys(observe.PER_REQUEST))
         self.assertEqual(marks, dict(client_bound=True))
         self.assertEqual(deviations, [dict(phase="window", kind="client_bound", cpu=2, busy=90 / 91, by="ticks")])
+        self.assertEqual((fields["client"]["bound"], fields["client"]["threshold"]), (True, observe.CLIENT_BOUND))
+
+    def test_an_open_loop_point_is_never_client_bound(self):
+        # Xylem's pacing spins the load CPU busy: recorded, but the arrival checks judge an open loop
+        self.ctx.native = {}
+
+        def during():
+            (self.proc / "stat").write_text(STAT.replace("cpu2 9 9 9 9 9 9 9 9", "cpu2 99 9 9 10 9 9 19 9"))
+        observer, (fields, _) = self.observe(FakeSystem(self.tmp, [7]), during=during)
+        _, marks, deviations = observer.complete(fields, dict(completed=10, concurrency=1, mode="poisson"))
+        self.assertEqual((marks, deviations), ({}, []))
+        client = fields["client"]
+        self.assertEqual((client["bound"], client["threshold"], client["load"]), (None, None, [2]))
+        self.assertEqual(client["cpus"]["2"], dict(busy=100 / 101, by="ticks", busy_ticks=100 / 101,
+                                                   busy_rq_cpu_time=None, irq=0, softirq=10))
 
     def test_a_client_vf_without_irqs_is_a_problem(self):
         self.ctx.native = {}

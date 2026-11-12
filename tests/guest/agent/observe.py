@@ -12,9 +12,12 @@ inside the window, SS_DELAY_SECONDS after it begins, one bounded `ss` in the cli
 namespace records the established connections to the server address. On a stack that keeps
 a status file (ntcp) each connection gets the owner its flow belongs to
 (stacks.native.flow_owner), where the status tells. With the point: the TCP segments per
-completed request, and how busy each load CPU (load.load_threads) was; one at least
-CLIENT_BOUND busy marks the point client_bound and is a deviation of the window (the
-comparison there may be limited by the client), not a problem.
+completed request, and how busy each load CPU (load.load_threads) was, with its irq and
+softirq ticks. In a closed loop, a load CPU at least CLIENT_BOUND busy marks the point
+client_bound and is a deviation of the window (the comparison there may be limited by the
+client), not a problem. An open-loop point is never marked: Xylem's pacing spins its load
+CPUs busy whatever the load, and its arrival conformance (load.arrival) is what tells there
+whether the client kept up.
 
 NtcpCounters (ntcp; the point record's "stack"): an owner counter snapshot at both
 boundaries (stacks.native.snapshot), the per-owner deltas of every counter and refusal, and
@@ -325,15 +328,22 @@ class Observer(load.StackHook):
 
     def complete(self, fields, point):
         """The client's TCP segments per completed request and the busy fraction of each load CPU;
-        one at least CLIENT_BOUND busy marks the point client_bound, a deviation of its window."""
+        in a closed loop, one at least CLIENT_BOUND busy marks the point client_bound, a deviation
+        of its window. An open loop's point is not marked (client bound None, no threshold)."""
         completed = point["completed"]
         counters = fields["client_tcp"]["counters"]
         fields["client_tcp"]["per_request"] = {name: counters[name] / completed if completed else None
                                                for name in PER_REQUEST}
         client = fields["client"]
-        client.update(load=load.load_threads(client["peer"], point["concurrency"]), threshold=CLIENT_BOUND)
+        require(point["mode"] in (load.CLOSED_LOOP, load.POISSON), f"a point of mode {point['mode']!r}")
+        closed = point["mode"] == load.CLOSED_LOOP
+        client.update(load=load.load_threads(client["peer"], point["concurrency"]),
+                      threshold=CLIENT_BOUND if closed else None)
         client["cpus"] = {str(cpu): busy(fields["cpus"][str(cpu)], fields["cpus"][str(cpu)]["schedstat"],
                                          fields["seconds"]) for cpu in client["load"]}
+        if not closed:
+            client["bound"] = None
+            return fields, {}, []
         bound = [dict(phase="window", kind="client_bound", cpu=int(cpu), busy=row["busy"], by=row["by"])
                  for cpu, row in client["cpus"].items() if row["busy"] is not None and row["busy"] >= CLIENT_BOUND]
         client["bound"] = bool(bound)

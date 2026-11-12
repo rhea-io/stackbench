@@ -1156,7 +1156,12 @@ class WholeCaseTest(unittest.TestCase):
                           for d in result["results"]["deviations"]],
                          [(p["window"], "arrival", "window", p["deviation_checks"], p["arrival"])
                           for p in (points[4], points[9])])
-        self.assertEqual([p["client_bound"] for p in points], [False] * 10)
+        # client_bound judges closed loops alone; an open loop's load CPUs are recorded, not judged
+        self.assertEqual([(p["mode"], p.get("client_bound"), p["observe"]["client"]["bound"]) for p in points],
+                         ([("closed-loop", False, False)] * 4 + [("poisson", None, None)]) * 2)
+        self.assertTrue(all("client_bound" not in p for p in (points[4], points[9])))
+        self.assertEqual(sorted(points[4]["observe"]["client"]["cpus"]["9"]),
+                         ["busy", "busy_rq_cpu_time", "busy_ticks", "by", "irq", "softirq"])
 
     def test_whole_measure_deviation_stays_beside_a_later_failure(self):
         record, out = self.run_case("linux-1", dict(FAKE_XYLEM_LATE_SENDS="1", FAKE_XYLEM_FAILED_AND="1"),
