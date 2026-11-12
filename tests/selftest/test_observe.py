@@ -54,8 +54,9 @@ TcpRetransSegs                  0         0.0
 TcpExtDelayedACKs               3         0.0
 TcpExtTCPPureAcks               {i}         0.0
 """
-QUIET = dict(received=0, transmitted=0, handed_off=0, handoffs_received=0, handoffs_dropped=0, listen_overflows=0,
-             listen_drops=0, time_wait_connections=0, time_wait_overflows=0, retained_input=0)
+QUIET = dict(received=0, transmitted=0, handed_off=0, handoffs_received=0, handoffs_dropped=0, redirected=0,
+             redirects_dropped=0, listen_overflows=0, listen_drops=0, time_wait_connections=0, time_wait_overflows=0,
+             retained_input=0, **{name: 0 for name in native.LOSS_COUNTERS})
 
 
 def task(root, pid, tid, comm, start, run, wait, cpu=3, affinity="0-8"):
@@ -542,15 +543,29 @@ class HooksTest(unittest.TestCase):
         self.assertIsNone(fields["plausibility"]["connections_unknown"])
 
     def test_drops_and_refusals_in_a_window_are_its_problems(self):
-        owners = Owners(self.status, growth={1: dict(handoffs_dropped=2), 2: dict(listen_drops=1, emfile=3)})
+        owners = Owners(self.status, growth={1: dict(handoffs_dropped=2), 2: dict(listen_drops=1, emfile=3),
+                                             3: dict(redirected=4, redirects_dropped=1)})
         _, (fields, problems) = self.window(self.hooks(owners))
         self.assertEqual(problems, ["ntcp owner 1: handoffs_dropped grew by 2", "ntcp owner 2: listen_drops grew by 1",
-                                    "ntcp owner 2: 3 calls refused with EMFILE"])
+                                    "ntcp owner 2: 3 calls refused with EMFILE",
+                                    "ntcp owner 3: redirects_dropped grew by 1"])
         self.assertEqual(fields["owners"]["2"]["refusals"], dict(emfile=3, enomem=0))
         # counters that went back are a problem too
         owners.growth = {0: dict(received=-5)}
         _, (_, problems) = self.window(self.hooks(owners), "w2")
         self.assertEqual(problems, ["ntcp owner 0: counter received went back by 5"])
+
+    def test_redirects_and_retransmissions_in_a_window_are_only_recorded(self):
+        growth = dict(redirected=3, **{name: 2 for name in native.LOSS_COUNTERS})
+        owners = Owners(self.status, growth={0: growth})
+        _, (fields, problems) = self.window(self.hooks(owners))
+        self.assertEqual(problems, [])
+        counters = fields["owners"]["0"]["counters"]
+        self.assertEqual({name: counters[name] for name in growth}, growth)
+        # they only grow: one that went back is a problem
+        owners.growth = {0: dict(timeouts=-1)}
+        _, (_, problems) = self.window(self.hooks(owners), "w2")
+        self.assertEqual(problems, ["ntcp owner 0: counter timeouts went back by 1"])
 
     def test_a_gauge_that_falls_is_no_problem(self):
         # TIME-WAIT connections pile up over one window and expire over the next
@@ -594,6 +609,13 @@ class HooksTest(unittest.TestCase):
         owners = Owners(self.status)
         del owners.counters[2]["retained_input"]
         with self.assertRaisesRegex(Failure, r"ntcp owner 2: the counter snapshots have no \['retained_input'\]"):
+            self.window(self.hooks(owners))
+        # nor one of a shim before ntcp 785e80f, without the redirect and loss counters
+        owners = Owners(self.status)
+        for name in ("redirects_dropped", "dsack_received"):
+            del owners.counters[1][name]
+        with self.assertRaisesRegex(Failure, r"ntcp owner 1: the counter snapshots have no "
+                                             r"\['redirects_dropped', 'dsack_received'\]"):
             self.window(self.hooks(owners))
 
     def test_an_unanswered_snapshot_is_a_problem(self):

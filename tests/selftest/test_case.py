@@ -213,9 +213,9 @@ while True:
     time.sleep(0.01)
 """
 COUNTERS = dict(received=10, transmitted=10, discarded=0, backend_backpressure=0, handed_off=1,
-                handoffs_received=1, handoffs_dropped=0, listen_overflows=0, listen_drops=0,
-                time_wait_connections=4, time_wait_overflows=0, segmented=0, segmentation_refused=0,
-                retained_input=0)
+                handoffs_received=1, handoffs_dropped=0, redirected=0, redirects_dropped=0, listen_overflows=0,
+                listen_drops=0, time_wait_connections=4, time_wait_overflows=0, segmented=0, segmentation_refused=0,
+                retained_input=0, **{name: 0 for name in case.stack_native.LOSS_COUNTERS})
 
 
 class NtcpStatusTest(CaseTestBase):
@@ -283,12 +283,13 @@ class NtcpStatusTest(CaseTestBase):
         self.assertEqual(record["deviations"], [dict(stack="ntcp", owner=o, counter="time_wait_overflows", value=7)
                                                 for o in range(4)])
 
-    def test_dropped_handoffs_and_listen_drops_fail_the_case(self):
-        record = self.run_ntcp(self.Probing(), late=0, handoffs_dropped=2, listen_drops=1)
+    def test_dropped_handoffs_redirects_and_listen_drops_fail_the_case(self):
+        record = self.run_ntcp(self.Probing(), late=0, handoffs_dropped=2, listen_drops=1, redirects_dropped=3)
         self.assertFalse(record["passed"])
         for owner in range(4):
             self.assertIn(f"ntcp owner {owner}: handoffs_dropped = 2", record["problems"])
             self.assertIn(f"ntcp owner {owner}: listen_drops = 1", record["problems"])
+            self.assertIn(f"ntcp owner {owner}: redirects_dropped = 3", record["problems"])
 
     def test_an_owner_that_never_listens_is_never_ready(self):
         record = self.run_ntcp(self.Probing(), late=-1, budget=dict(ready=1, client=30, stop=10, refuse=10))

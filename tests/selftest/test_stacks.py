@@ -329,9 +329,10 @@ def shim(events=None, **counts):
 def finished(refusals=None, final=None, token=TOKEN, shim_counts=None, **counters):
     """A finished owner whose snapshot answering <token> holds <counters>,
     <refusals> and <shim_counts> over quiet defaults; its counters at stop are those, or <final>."""
-    counters = dict(dict(handed_off=3, handoffs_received=2, handoffs_dropped=0, listen_overflows=0, listen_drops=0,
-                         time_wait_connections=7, time_wait_overflows=0, segmented=0, segmentation_refused=0,
-                         discarded=1), **counters)
+    counters = dict(dict(handed_off=3, handoffs_received=2, handoffs_dropped=0, redirected=0, redirects_dropped=0,
+                         listen_overflows=0, listen_drops=0, time_wait_connections=7, time_wait_overflows=0,
+                         segmented=0, segmentation_refused=0, discarded=1,
+                         **{name: 0 for name in native.LOSS_COUNTERS}), **counters)
     refusals = dict(dict(emfile=0, enomem=0), **(refusals or {}))
     counts = shim_counts or shim()
     return dict(state="finished", refusals=refusals, counters=dict(counters, **(final or {})), shim=counts,
@@ -374,12 +375,21 @@ class StatusFileTest(unittest.TestCase):
         quiet = ntcp_status(finished(time_wait_connections=900, discarded=50))
         self.assertEqual(native.status_problems(quiet, TOKEN), [])
         bad = ntcp_status(finished(handoffs_dropped=2), finished(listen_drops=5, listen_overflows=5),
-                          finished(refusals=dict(emfile=1, enomem=3)), dict(state="running"))
+                          finished(refusals=dict(emfile=1, enomem=3)), dict(state="running"),
+                          finished(redirected=9, redirects_dropped=3))
         self.assertEqual(native.status_problems(bad, TOKEN), [
             "ntcp owner 0: handoffs_dropped = 2", "ntcp owner 1: listen_drops = 5",
             "ntcp owner 2: 1 calls refused with EMFILE", "ntcp owner 2: 3 calls refused with ENOMEM",
             "ntcp owner 3 did not finish (running): no counters",
-            "ntcp owner 3 did not answer the counter snapshot"])
+            "ntcp owner 3 did not answer the counter snapshot", "ntcp owner 4: redirects_dropped = 3"])
+        # SYNs redirected to a listening owner, and retransmissions, are only recorded
+        lossy = ntcp_status(finished(redirected=12, **{name: 5 for name in native.LOSS_COUNTERS}))
+        self.assertEqual((native.status_problems(lossy, TOKEN), native.status_deviations(lossy, TOKEN)), ([], []))
+        # a snapshot of a shim before ntcp 785e80f, without them, is refused
+        old = ntcp_status(finished())
+        del old["members"][0]["snapshot"]["counters"]["redirects_dropped"]
+        with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no \['redirects_dropped'\]"):
+            native.status_problems(old, TOKEN)
 
     def test_the_snapshot_is_judged_not_the_counters_at_stop(self):
         # handoffs dropped and refusals during the shutdown, after the snapshot, are only recorded

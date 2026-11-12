@@ -425,9 +425,11 @@ def status_problems(status, token):
     """Problems of a stopped server's <status>, whose owners were asked for a
     counter snapshot with <token> (None: never asked) before it was stopped: an
     owner that did not finish, or did not answer, and, in its snapshot, handoffs
-    dropped, SYNs a listener dropped for lack of room (listen_drops, which
-    include listen_overflows) and calls the shim refused for room (EMFILE,
-    ENOMEM): any of them invalidates the case. The snapshot is taken while
+    dropped, SYNs dropped beyond the share's redirected flows (redirects_dropped),
+    SYNs a listener dropped for lack of room (listen_drops, which include
+    listen_overflows) and calls the shim refused for room (EMFILE, ENOMEM): any
+    of them invalidates the case. The retransmission counters
+    (LOSS_COUNTERS) are only recorded. The snapshot is taken while
     every owner runs: the counters at stop (status["members"][i]["counters"])
     also count the server's shutdown, when an owner may drop or never take in
     the packets handed to an owner that already stopped, and are only recorded, as
@@ -442,13 +444,26 @@ def status_problems(status, token):
             problems.append(f"{owner} did not answer the counter snapshot")
             continue
         counters, refusals = snapshot["counters"], snapshot["refusals"]
-        for name in ("handoffs_dropped", "listen_drops"):
+        missing = [name for name in (*LIMITED_COUNTERS, *LOSS_COUNTERS) if name not in counters]
+        require(not missing, f"{owner}: the counter snapshot has no {missing}")
+        for name in LIMITED_COUNTERS:
             if counters[name]:
                 problems.append(f"{owner}: {name} = {counters[name]}")
         for name, count in sorted(refusals.items()):
             if count:
                 problems.append(f"{owner}: {count} calls refused with {name.upper()}")
     return problems
+
+
+# ntcp counters that, above zero, invalidate the case (or, grown in a measured
+# window, its point): handoffs dropped, SYNs of an owner's share dropped because
+# redirected_flows of them were held by other owners (ntcp 46ce18d), and SYNs a
+# listener dropped for room.
+LIMITED_COUNTERS = ("handoffs_dropped", "redirects_dropped", "listen_drops")
+# ntcp's loss and retransmission counters (ntcp 374013c, after Linux's MIB),
+# cumulative per owner: only recorded.
+LOSS_COUNTERS = ("retransmitted_segments", "timeout_retransmitted_segments", "timeouts", "loss_probes",
+                 "loss_probe_recoveries", "sack_recoveries", "reno_recoveries", "dsack_received")
 
 
 # ntcp counters that, above zero, are a deviation of the case from the stack's

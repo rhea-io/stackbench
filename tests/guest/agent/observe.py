@@ -28,10 +28,12 @@ ntcp's connections as a cross-check (placed()).
 NtcpCounters (ntcp; the point record's "stack"): an owner counter snapshot at both
 boundaries (stacks.native.snapshot), the per-owner deltas of every counter and refusal, and
 the begin and end values of the GAUGES, which are levels, not counts; a dropped handoff, a
-SYN dropped for room or a refusal in the window, a count that went back, or a snapshot not
-answered, is a problem of the point. Beside it, per owner, its connections as computed and
-its own-flow frames (received - handed_off + handoffs_received): an owner with connections
-but no frames of its own, or none but more than ARP_ALLOWANCE frames, is flagged.
+SYN dropped for room or beyond its share's redirected flows, or a refusal in the window, a
+count that went back, or a snapshot not answered, is a problem of the point. The loss and
+retransmission counters (stacks.native.LOSS_COUNTERS) only grow and are only recorded.
+Beside it, per owner, its connections as computed and its own-flow frames (received -
+handed_off + handoffs_received): an owner with connections but no frames of its own, or
+none but more than ARP_ALLOWANCE frames, is flagged.
 
 Every read is in the case phase, which runs on the observer CPU, and `ss` runs pinned
 there: nothing runs on the server or peer CPUs, nothing on the server's path.
@@ -66,7 +68,7 @@ CLIENT_BOUND = 0.9
 # The frames an owner without connections may take in one window: ARP (always queue 0).
 ARP_ALLOWANCE = 16
 # ntcp counters that, grown in a window, invalidate its point; refusals do too.
-LIMITED = ("handoffs_dropped", "listen_drops")
+LIMITED = stack_native.LIMITED_COUNTERS
 # ntcp counters that are levels, not counts (ntcp_native::Counters): the connections in TIME-WAIT now and
 # the input frames retained now. They rise and fall in a window; every other counter only grows.
 GAUGES = ("time_wait_connections", "retained_input")
@@ -472,7 +474,8 @@ class NtcpCounters(load.StackHook):
             if old is None or new is None:
                 owners[str(owner)] = None
                 continue
-            missing = [name for name in GAUGES if name not in old["counters"] or name not in new["counters"]]
+            missing = [name for name in (*GAUGES, *LIMITED, *stack_native.LOSS_COUNTERS)
+                       if name not in old["counters"] or name not in new["counters"]]
             require(not missing, f"ntcp owner {owner}: the counter snapshots have no {missing}")
             gauges = {name: dict(begin=old["counters"][name], end=new["counters"][name]) for name in GAUGES}
             counts = [{k: v for k, v in taken["counters"].items() if k not in GAUGES} for taken in (old, new)]
