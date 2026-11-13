@@ -227,6 +227,71 @@ class ProfileTest(unittest.TestCase):
                     call()
 
 
+    def test_the_runs_own_closed_loop_concurrencies(self):
+        # without, the sweep's own; the run's replace them, the Poisson point still after them
+        self.assertEqual(load.concurrencies(), load.CLOSED_LOOP_CONCURRENCIES)
+        self.assertEqual(load.concurrencies(()), load.CLOSED_LOOP_CONCURRENCIES)
+        self.assertEqual(load.sweep_points(), load.SWEEP)
+        self.assertEqual(load.sweep_points([1, 8, 32, 128, 256]), (*load.SWEEP[:4], ("closed-loop", 256),
+                                                                    load.SWEEP[4]))
+        for bad in ([8, 1], [1, 1], [0, 8], [1, 8.0], [True], ["8"]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "ascending order, each once"):
+                load.concurrencies(bad)
+        # the settings carry them only if given, and repeats at them
+        self.assertEqual(load.settings(3, None, {}, ()), load.settings(3))
+        self.assertEqual(load.settings(3, None, {256: 2, 8: 8}, (1, 8, 32, 128, 256)),
+                         dict(load.settings(3), repeats_at={"8": 8, "256": 2}, concurrencies=[1, 8, 32, 128, 256]))
+        with self.assertRaisesRegex(ValueError, "a closed-loop concurrency of the sweep \\(1, 8, 32, 128\\)"):
+            load.settings(1, None, {256: 2})
+        with self.assertRaisesRegex(ValueError, "a closed-loop concurrency of the sweep \\(1, 8\\)"):
+            load.settings(1, None, {32: 2}, (1, 8))
+        # the budget counts every point and window: 2 x 6 points and the fixed one, 3 windows each but 8 at
+        # concurrency 8
+        self.assertEqual(load.seconds(2, repeats=3, fixed=1, at={8: 8}, closed=(1, 8, 32, 128, 256)),
+                         13 * (10 + 20) + (2 * (3 + 8 + 3 + 3 + 3 + 3) + 3) * (30 + 20))
+        self.assertEqual(load.seconds(2, repeats=3, fixed=1, closed=()), load.seconds(2, repeats=3, fixed=1))
+        # 256 connections over 7 load threads: as evenly as they go, two traffic groups
+        threads = load.load_threads(list(range(9, 16)), 256, "bench")
+        self.assertEqual(threads["connections_per_thread"], [37, 37, 37, 37, 36, 36, 36])
+        self.assertEqual(threads["groups"], [dict(name="bench-1", threads=[9, 10, 11, 12], connections_per_thread=37),
+                                             dict(name="bench-2", threads=[13, 14, 15], connections_per_thread=36)])
+
+    def test_the_fixed_rate_connections_and_points_settings(self):
+        self.assertEqual(load.settings(3, dict(id=1.0), connections=105),
+                         dict(load.settings(3, dict(id=1.0)), open_loop_connections=105))
+        self.assertEqual(load.settings(3, dict(id=1.0), connections=42, points="fixed"),
+                         dict(load.settings(3, dict(id=1.0)), open_loop_connections=42, points="fixed"))
+        self.assertFalse({"open_loop_connections", "points", "concurrencies"} & set(load.settings(3, dict(id=1.0))))
+        for rates, connections in ((None, 10), (dict(id=1.0), 0), (dict(id=1.0), 1.0), (dict(id=1.0), True)):
+            with self.subTest(rates=rates, connections=connections), \
+                    self.assertRaisesRegex(ValueError, "a positive integer, for fixed open-loop rates"):
+                load.settings(1, rates, connections=connections)
+        for rates, connections, points in ((dict(id=1.0), None, "fixed"), (dict(id=1.0), 4, "peak")):
+            with self.subTest(points=points), self.assertRaisesRegex(ValueError, "with fixed open-loop rates and "
+                                                                                 "connections"):
+                load.settings(1, rates, connections=connections, points=points)
+        # only the fixed-rate windows: a warmup and 3 windows of each of 2 fixed-rate points
+        self.assertEqual(load.seconds(2, repeats=3, fixed=2, points="fixed"), 2 * (10 + 20) + 6 * (30 + 20))
+
+    def test_forced_sizing(self):
+        little = load.open_loop_sizing(450.0, [dict(window="w-8", concurrency=8, throughput_rps=900.0,
+                                                    mean_us=21000.0)], 32, 7)
+        self.assertEqual(little["connections"], 42)
+        # 105 over 7 threads: 15 each, not short of little's 42
+        self.assertEqual(load.forced_sizing(450.0, 7, 1, 105, little),
+                         dict(offered_rps=450.0, forced=105, threads=7, pending=1, connections_per_thread=15,
+                              connections=105, little=little, short=False))
+        # 40 rounds up to 42: as many as little's
+        self.assertEqual({k: v for k, v in load.forced_sizing(450.0, 7, 1, 40, little).items()
+                          if k in ("connections_per_thread", "connections", "short")},
+                         dict(connections_per_thread=6, connections=42, short=False))
+        self.assertTrue(load.forced_sizing(450.0, 7, 1, 35, little)["short"])
+        # no Little's-law sizing: none to be short of
+        self.assertEqual(load.forced_sizing(450.0, 7, 1, 42, None, "why"),
+                         dict(offered_rps=450.0, forced=42, threads=7, pending=1, connections_per_thread=6,
+                              connections=42, little=None, short=None, little_unknown="why"))
+
+
 class JudgeTest(unittest.TestCase):
     def test_summary(self):
         run = load.summary(late(), "group")
@@ -1031,6 +1096,78 @@ class SweepTest(unittest.TestCase):
                           for e in self.results["summary"][-2:]],
                          [("b", "poisson", 32, "case-peak", 450.0, 2), ("b", "poisson", 32, "fixed", 300.0, 2)])
         self.assertEqual(self.results["settings"], dict(load.settings(), repeats=2, open_loop_rps=dict(b=300.0)))
+
+    def test_the_runs_own_closed_loop_concurrencies_are_swept(self):
+        self.ctx.cpus = dict(peer=list(range(9, 16)))
+        self.ctx.config["measure"] = load.settings(1, dict(b=300.0), {256: 2}, (1, 8, 32, 128, 256))
+        self.assertEqual(self.sweep(), [])
+        windows = [p["window"] for p in self.results["points"]]
+        self.assertEqual(windows[:8], ["a-closed-loop-1", "a-closed-loop-8", "a-closed-loop-32", "a-closed-loop-128",
+                                       "a-closed-loop-256-r1", "a-closed-loop-256-r2", "a-poisson-35",
+                                       "b-closed-loop-1"])
+        point = self.results["points"][4]
+        self.assertEqual((point["mode"], point["concurrency"], point["connections"], point["repeat"]),
+                         ("closed-loop", 256, 256, 1))
+        self.assertEqual(point["load_threads"], load.load_threads(list(range(9, 16)), 256, "bench"))
+        profile = next(run[3] for run in self.runs if run[0] == "a-closed-loop-256-r1-window")
+        self.assertEqual([(g["threads"], g["connections_per_thread"]) for g in profile["traffic_groups"]],
+                         [([9, 10, 11, 12], 37), ([13, 14, 15], 36)])
+        # the open loops' reference is still the lowest concurrency that reached the rate
+        fixed = self.results["points"][-1]
+        self.assertEqual((fixed["window"], fixed["sizing"]["reference"]["window"]),
+                         ("b-poisson-35-fixed", "b-closed-loop-8"))
+        self.assertEqual(self.results["settings"]["concurrencies"], [1, 8, 32, 128, 256])
+
+    def test_fixed_rate_connections_replace_the_sizing(self):
+        self.ctx.config["measure"] = load.settings(1, dict(b=300.0), connections=10)
+        self.assertEqual(self.sweep(), [])
+        fixed, peak = self.results["points"][-1], self.results["points"][-2]
+        # 10 over 4 threads rounds up to 3 each: fewer than the 32 Little's law sizes, a deviation
+        self.assertEqual((fixed["window"], fixed["connections"], fixed["load_threads"]["connections_per_thread"]),
+                         ("b-poisson-12-fixed", 12, [3, 3, 3, 3]))
+        little = dict(offered_rps=300.0, reference=dict(window="b-closed-loop-8", concurrency=8, throughput_rps=900.0,
+                                                        mean_us=1.5),
+                      in_flight=300.0 * 1.5 / 1e6, headroom=4, minimum=32, threads=4, pending=1,
+                      connections_per_thread=8, connections=32)
+        self.assertEqual(fixed["sizing"], dict(offered_rps=300.0, forced=10, threads=4, pending=1,
+                                               connections_per_thread=3, connections=12, little=little, short=True))
+        self.assertTrue(fixed["valid"])
+        self.assertEqual(self.results["deviations"], [dict(window="b-poisson-12-fixed", kind="sizing", phase="plan",
+                                                           connections=12, little_connections=32, offered_rps=300.0)])
+        self.assertEqual(self.results["problems"], [])
+        # the case-peak open loop keeps its own sizing
+        self.assertEqual((peak["rate_source"], peak["connections"], "forced" in peak["sizing"]), ("case-peak", 32, False))
+        # enough connections: no deviation
+        self.setUp()
+        self.ctx.config["measure"] = load.settings(1, dict(b=300.0), connections=105)
+        self.assertEqual(self.sweep(), [])
+        fixed = self.results["points"][-1]
+        self.assertEqual((fixed["window"], fixed["sizing"]["connections"], fixed["sizing"]["short"]),
+                         ("b-poisson-108-fixed", 108, False))
+        self.assertEqual(self.results["deviations"], [])
+
+    def test_the_fixed_rate_points_alone(self):
+        self.ctx.config["measure"] = load.settings(2, dict(b=300.0, a=200.0), connections=42, points="fixed")
+        self.ctx.load_hook = [Hook()]
+        self.assertEqual(self.sweep(), [])
+        # no closed loop, no case-peak open loop: a warmup and the repetitions of each fixed rate
+        self.assertEqual([run[0] for run in self.runs],
+                         [f"{w}-poisson-44-fixed-only-{phase}" for w in "ab"
+                          for phase in ("warmup", "r1-window", "r2-window")])
+        points = self.results["points"]
+        self.assertEqual([(p["window"], p["offered_rate"], p["rate_source"], p["repeat"]) for p in points],
+                         [("a-poisson-44-fixed-only-r1", 200.0, "fixed", 1), ("a-poisson-44-fixed-only-r2", 200.0,
+                                                                                "fixed", 2),
+                          ("b-poisson-44-fixed-only-r1", 300.0, "fixed", 1), ("b-poisson-44-fixed-only-r2", 300.0,
+                                                                                "fixed", 2)])
+        self.assertEqual(points[0]["sizing"], dict(
+            offered_rps=200.0, forced=42, threads=4, pending=1, connections_per_thread=11, connections=44, little=None,
+            short=None, little_unknown="a run of fixed-rate points alone measures no closed loop to size by"))
+        self.assertTrue(all(p["valid"] and p["stack"] == dict(owners=[dict(accepted=1)]) for p in points))
+        self.assertEqual((self.results["deviations"], self.results["problems"]), ([], []))
+        self.assertEqual([(e["workload"], e["rate_source"], e["n"]) for e in self.results["summary"]],
+                         [("a", "fixed", 2), ("b", "fixed", 2)])
+        self.assertEqual(self.results["settings"]["points"], "fixed")
 
     def test_hooks_run_around_every_repetition_and_fixed_rate_window(self):
         self.ctx.config["measure"] = load.settings(2, dict(b=300.0))

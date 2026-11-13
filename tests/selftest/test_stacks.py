@@ -1,5 +1,6 @@
 """tests/stacks/: owner rules, CPU roles, roots, kernel parameters, native configuration and daemon readiness."""
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import re
@@ -883,6 +884,21 @@ class StatusFileTest(unittest.TestCase):
         self.assertEqual((counted["group"]["memory_pressure_us"], counted["group"]["memory_pressure_us_spread"]),
                          (500, 100))
         self.assertEqual(len(counted["notes"]), 1)
+
+    def test_connection_limits_of_a_load_point(self):
+        # mtd's backlog of 4096: ntcp's owner table, IX's flow table, Linux's somaxconn
+        self.assertEqual([native.connection_limit(stack, 4096)[0] for stack in ("ntcp", "ix", "linux")],
+                         [1024, 1024, 4096])
+        self.assertIn("ntcp: 1024 connections per owner", native.connection_limit("ntcp", 4096)[1])
+        self.assertIn("IX: maximum_flow 1024", native.connection_limit("ix", 4096)[1])
+        # a small backlog bounds them: ntcp's listener holds backlog + 1 unaccepted ones
+        self.assertEqual([native.connection_limit(stack, 128)[0] for stack in ("ntcp", "ix", "linux")],
+                         [129, 128, 128])
+        self.assertEqual(native.connection_limit("linux", 1 << 20)[0], native.SOMAXCONN)
+        # the IX configuration names the same flow table
+        self.assertIn("maximum_flow={IX_MAXIMUM_FLOW}\n", inspect.getsource(native))
+        for stack in ("mtcp", "fstack", "caladan", "gvisor"):
+            self.assertIsNone(native.connection_limit(stack, 4096), stack)
 
     def test_shim_counts_are_parsed_and_only_recorded(self):
         counts = shim(events={"1": 40, "4": 2, "5-8": 3, "17+": 1}, received={"1": 9, "2-3": 6, "32-64": 4},

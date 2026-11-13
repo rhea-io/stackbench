@@ -52,6 +52,14 @@ def parser(root=ROOT):
                        help="with --measure: N measured windows of the closed-loop points at CONCURRENCY instead")
     group.add_argument("--measure-open-loop-rps", metavar="W=RPS,...",
                        help="with --measure: per load workload W, a Poisson point at RPS after the sweep's own")
+    group.add_argument("--measure-concurrency", metavar="C,...",
+                       help="with --measure: the closed-loop concurrencies of the sweep instead of its own (1,8,32,128)")
+    group.add_argument("--measure-open-loop-connections", metavar="N",
+                       help="with --measure-open-loop-rps: N connections at every fixed rate, in every case, "
+                            "instead of each case's Little's-law sizing")
+    group.add_argument("--measure-points", choices=("fixed",),
+                       help="with --measure-open-loop-rps and --measure-open-loop-connections: run the fixed-rate "
+                            "points alone (no closed loop, no case-peak Poisson point)")
     group.add_argument("--plan", action="store_true", help="print the plan and the time plan, run nothing")
     group.add_argument("--json", action="store_true", help="with --plan: the plan as JSON")
     group.add_argument("--pf", metavar="PF", help="the SR-IOV PF (interface name or PCI address) whose VFs the cases lease")
@@ -91,7 +99,10 @@ def matrix_args(args):
                               measure_window=args.measure_window, measure_cpus=args.measure_cpus,
                               emulator_cpu=args.emulator_cpu, measure_repeats=args.measure_repeats,
                               measure_open_loop_rps=args.measure_open_loop_rps,
-                              measure_repeats_at=args.measure_repeats_at, plan=args.plan, json=args.json,
+                              measure_repeats_at=args.measure_repeats_at,
+                              measure_concurrency=args.measure_concurrency,
+                              measure_open_loop_connections=args.measure_open_loop_connections,
+                              measure_points=args.measure_points, plan=args.plan, json=args.json,
                               pf=args.pf, state=args.matrix_state, out=args.matrix_out, timeout=args.matrix_timeout,
                               boot_timeout=args.matrix_boot_timeout, build_timeout=args.matrix_build_timeout,
                               image_timeout=args.matrix_image_timeout, build_cores=args.matrix_build_cores)

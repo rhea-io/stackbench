@@ -28,8 +28,17 @@ workload, a Poisson point at a fixed offered rate (`open_loop_rps`) after the
 sweep's own, sized the same way, and measure every point `repeats` times: one
 warmup, then that many measured windows back to back, each a measure window
 (<window>-r<k> when repeats > 1) and a point record (`repeat` k) of its own;
-`repeats_at` gives closed loops at chosen SWEEP concurrencies a number of
-their own (open loops keep `repeats`).
+`repeats_at` gives closed loops at chosen concurrencies a number of
+their own (open loops keep `repeats`). The run's `concurrencies` replace
+SWEEP's closed-loop ones (CLOSED_LOOP_CONCURRENCIES; concurrencies()), its
+Poisson points still after them; its `open_loop_connections` give every
+fixed-rate point that many connections instead of its sizing's, rounded up to
+whole connections per load thread (forced_sizing(): its sizing records the
+Little's-law sizing beside them as `little` and `short` where they are fewer;
+a short one is a deviation of kind "sizing", not a problem). Its `points`
+"fixed" (which needs both) runs those fixed-rate points alone: no closed loop
+and no case-peak Poisson point, so no Little's-law sizing (`little` None, with
+`little_unknown` saying why) and windows ending in FIXED_ONLY_SUFFIX.
 A closed loop's throughput and mean latency are the median of its valid
 repetitions; the open loop's rate and sizing derive from those. The results'
 `summary` has per point (workload, mode, concurrency, rate source) its
@@ -101,6 +110,10 @@ OPEN_LOOP_FRACTION = 0.5
 # run's fixed rate of the workload (settings()["open_loop_rps"]; its window ends in FIXED_SUFFIX).
 CASE_PEAK, FIXED = "case-peak", "fixed"
 FIXED_SUFFIX = "-fixed"
+# A fixed-rate point's window ending in a run of fixed-rate points alone (settings()["points"] FIXED).
+FIXED_ONLY_SUFFIX = "-fixed-only"
+# The points a run may restrict its sweep to (settings()'s "points"): its fixed-rate ones alone.
+POINTS = (FIXED,)
 # The most measured windows of one point.
 MAX_REPEATS = 10
 # The closed-loop concurrencies of SWEEP, those settings()["repeats_at"] may repeat more often.
@@ -133,45 +146,75 @@ OWNER_STATS_REWRITE_SECONDS = 2.0
 OWNER_STATS_POLL = 0.05
 
 
-def repeats_at(at):
-    """{concurrency: measured windows} of closed loops at CLOSED_LOOP_CONCURRENCIES (Case.measure_repeats_at),
-    checked."""
-    at = dict(at or {})
-    bad = {c: n for c, n in at.items() if type(c) is not int or c not in CLOSED_LOOP_CONCURRENCIES or
+def concurrencies(given=None):
+    """A sweep's closed-loop concurrencies: `given` (Case.measure_concurrencies, settings()'s
+    "concurrencies"), positive integers in ascending order, each once, checked; SWEEP's own
+    (CLOSED_LOOP_CONCURRENCIES) without (None or empty)."""
+    if not given:
+        return CLOSED_LOOP_CONCURRENCIES
+    given = tuple(given)
+    if any(type(c) is not int or c < 1 for c in given) or list(given) != sorted(set(given)):
+        raise ValueError(f"closed-loop concurrencies {list(given)}: positive integers in ascending order, each once")
+    return given
+
+
+def sweep_points(closed=None):
+    """A sweep's points in order, (traffic policy, concurrency): the closed loops at `closed`
+    (concurrencies()), then SWEEP's Poisson ones."""
+    return (*((CLOSED_LOOP, c) for c in concurrencies(closed)), *((p, c) for p, c in SWEEP if p == POISSON))
+
+
+def repeats_at(at, closed=None):
+    """{concurrency: measured windows} of closed loops at the sweep's concurrencies (`closed`,
+    concurrencies()) (Case.measure_repeats_at), checked."""
+    at, closed = dict(at or {}), concurrencies(closed)
+    bad = {c: n for c, n in at.items() if type(c) is not int or c not in closed or
            type(n) is not int or not 1 <= n <= MAX_REPEATS}
     if bad:
         raise ValueError(f"repeats at {bad}: a closed-loop concurrency of the sweep "
-                         f"({', '.join(map(str, CLOSED_LOOP_CONCURRENCIES))}) and an integer from 1 to {MAX_REPEATS} each")
+                         f"({', '.join(map(str, closed))}) and an integer from 1 to {MAX_REPEATS} each")
     return at
 
 
-def settings(repeats=1, open_loop_rps=None, at=None):
+def settings(repeats=1, open_loop_rps=None, at=None, closed=None, connections=None, points=None):
     """The guest's measure settings (a HostPlugin's guest_config()["measure"]): the run's measured
     windows per point (`repeats`, Case.measure_repeats), fixed open-loop rates per workload name
     (`open_loop_rps`, Case.open_loop_rps) and, only if any, the measured windows of closed loops
     at chosen concurrencies instead (`at`, Case.measure_repeats_at; `repeats_at` keyed by the
-    concurrency as JSON's string)."""
+    concurrency as JSON's string), the closed-loop concurrencies in place of SWEEP's (`closed`,
+    Case.measure_concurrencies; `concurrencies`) and the connections of every fixed-rate point
+    (`connections`, Case.open_loop_connections, which needs fixed rates; `open_loop_connections`), and
+    the points the sweep is restricted to (`points`, Case.measure_points: FIXED, which needs fixed rates
+    and connections; `points`)."""
     rates = dict(open_loop_rps or {})
     if type(repeats) is not int or not 1 <= repeats <= MAX_REPEATS:
         raise ValueError(f"repeats {repeats!r}: an integer from 1 to {MAX_REPEATS}")
-    at = repeats_at(at)
+    at = repeats_at(at, closed)
     bad = {name: rate for name, rate in rates.items() if type(name) is not str or not name or
            type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0}
     if bad:
         raise ValueError(f"open-loop rates {bad}: a workload name and a positive finite rate each")
+    if connections is not None and (type(connections) is not int or connections < 1 or not rates):
+        raise ValueError(f"open-loop connections {connections!r}: a positive integer, for fixed open-loop rates")
+    if points is not None and (points not in POINTS or connections is None):
+        raise ValueError(f"points {points!r}: one of {list(POINTS)}, with fixed open-loop rates and connections")
     return dict(warmup=WARMUP_SECONDS, window=WINDOW_SECONDS, repeats=repeats,
                 open_loop_rps={name: float(rate) for name, rate in rates.items()},
-                **({"repeats_at": {str(c): at[c] for c in sorted(at)}} if at else {}))
+                **({"repeats_at": {str(c): at[c] for c in sorted(at)}} if at else {}),
+                **({"concurrencies": list(concurrencies(closed))} if closed else {}),
+                **({"open_loop_connections": connections} if connections is not None else {}),
+                **({"points": points} if points is not None else {}))
 
 
-def seconds(workloads, warmup=WARMUP_SECONDS, window=WINDOW_SECONDS, repeats=1, fixed=0, at=None):
+def seconds(workloads, warmup=WARMUP_SECONDS, window=WINDOW_SECONDS, repeats=1, fixed=0, at=None, closed=None,
+            points=None):
     """The most a sweep of `workloads` workloads takes (for a plugin's Budget.measure): `repeats`
     measured windows per point, `at` {concurrency: measured windows} of the closed loops there
-    instead, and `fixed` points at a fixed open-loop rate beside the SWEEP's."""
-    at = repeats_at(at)
-    points = workloads * len(SWEEP) + fixed
-    windows = workloads * sum(at.get(c, repeats) if p == CLOSED_LOOP else repeats for p, c in SWEEP) + fixed * repeats
-    return points * (warmup + GRACE_SECONDS) + windows * (window + GRACE_SECONDS)
+    instead, and `fixed` points at a fixed open-loop rate beside the sweep's (sweep_points() of the
+    closed-loop concurrencies `closed`), or alone with `points` FIXED."""
+    at, points = repeats_at(at, closed), () if points == FIXED else sweep_points(closed)
+    windows = workloads * sum(at.get(c, repeats) if p == CLOSED_LOOP else repeats for p, c in points) + fixed * repeats
+    return (workloads * len(points) + fixed) * (warmup + GRACE_SECONDS) + windows * (window + GRACE_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -438,6 +481,19 @@ def open_loop_sizing(rate, closed, minimum, threads, pending=1):
                 connections=per_thread * threads)
 
 
+def forced_sizing(rate, threads, pending, connections, little, unknown=None):
+    """The sizing of an open loop offered `rate` on `threads` load threads with room for `pending`
+    requests in flight per connection, given `connections` (settings()'s open_loop_connections) in place
+    of `little`, its open_loop_sizing() (None, `unknown` saying why, without one): rounded up to whole
+    connections per thread, as open_loop_sizing() rounds; `short` where they are fewer than little's
+    (None without little)."""
+    per_thread = -(-connections // threads)
+    record = dict(offered_rps=rate, forced=connections, threads=threads, pending=pending,
+                  connections_per_thread=per_thread, connections=per_thread * threads, little=little,
+                  short=None if little is None else per_thread * threads < little["connections"])
+    return record if little is not None else dict(record, little_unknown=unknown)
+
+
 # -- Xylem's results ----------------------------------------------------------
 
 def loop(result):
@@ -623,6 +679,7 @@ class Sweep:
         if len({hook.key for hook in self.hooks}) < len(self.hooks):
             raise ValueError(f"load hooks share a point record key: {[hook.key for hook in self.hooks]}")
         self.settings = ctx.config["measure"]
+        self.closed = concurrencies(self.settings.get("concurrencies"))
         self.xylem = Path(ctx.paths["roots"][LOAD_ROOT]) / XYLEM
 
     def publish(self):
@@ -749,7 +806,8 @@ class Sweep:
     def point(self, workload, closed, policy, concurrency, source):
         """One point: its warmup and its repetitions' measured windows. A closed loop's valid
         repetitions add it to `closed` (the median of their throughput and mean latency)."""
-        suffix = FIXED_SUFFIX if source == FIXED else ""
+        alone = self.settings.get("points") == FIXED
+        suffix = (FIXED_ONLY_SUFFIX if alone else FIXED_SUFFIX) if source == FIXED else ""
         window = f"{workload.name}-{policy}-{concurrency}{suffix}"
         phase, runs, repeats = "warmup", [], self.settings["repeats"]
         if policy == CLOSED_LOOP:
@@ -766,11 +824,21 @@ class Sweep:
                 rate = self.settings["open_loop_rps"][workload.name]
             if rate is not None:
                 pending = workload.pending
-                sizing = open_loop_sizing(rate, closed, concurrency, threads["threads"], pending)
+                forced = self.settings.get("open_loop_connections") if source == FIXED else None
+                little = None if alone else open_loop_sizing(rate, closed, concurrency, threads["threads"], pending)
+                sizing = little if forced is None else forced_sizing(
+                    rate, threads["threads"], pending, forced, little,
+                    "a run of fixed-rate points alone measures no closed loop to size by" if alone else None)
                 # as many connections on each of the same threads
                 threads = load_threads(threads["cpus"], sizing["connections"], self.name)
                 concurrency = sizing["connections"] * pending
                 window = f"{workload.name}-{policy}-{concurrency}{suffix}"
+                if forced is not None and sizing["short"]:
+                    self.deviations.append(dict(window=window, kind="sizing", phase="plan",
+                                                connections=sizing["connections"],
+                                                little_connections=sizing["little"]["connections"],
+                                                offered_rps=rate))
+                    self.publish()
             self.warmup(workload, window, threads, pending, policy, rate)
             phase, base = "window", window
             for repeat in range(1, repeats + 1):
@@ -790,7 +858,10 @@ class Sweep:
     def workload(self, workload):
         # Its closed-loop points with a valid repetition so far, for the open loops' rate and sizing.
         closed = []
-        for policy, concurrency in SWEEP:
+        if self.settings.get("points") == FIXED:
+            self.point(workload, closed, POISSON, next(c for p, c in SWEEP if p == POISSON), FIXED)
+            return
+        for policy, concurrency in sweep_points(self.closed):
             self.point(workload, closed, policy, concurrency, None if policy == CLOSED_LOOP else CASE_PEAK)
         if workload.name in self.settings["open_loop_rps"]:
             self.point(workload, closed, POISSON, next(c for p, c in SWEEP if p == POISSON), FIXED)

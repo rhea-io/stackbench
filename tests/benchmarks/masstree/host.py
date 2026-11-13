@@ -50,7 +50,9 @@ def measure_seconds(case):
     """The preload, then the load sweep with the case's repetitions and fixed open-loop rates."""
     return PRELOAD_SECONDS + KILL_SECONDS + load.seconds(len(LOAD_WORKLOADS), repeats=case.measure_repeats,
                                                          fixed=len(case.open_loop_rps),
-                                                         at=dict(case.measure_repeats_at))
+                                                         at=dict(case.measure_repeats_at),
+                                                         closed=case.measure_concurrencies,
+                                                         points=case.measure_points)
 
 
 class BuildError(ValueError):
@@ -110,6 +112,8 @@ class MasstreePlugin(HostPlugin):
     variants = tuple(Variant(stack, stack, ("benchmarks", "masstree", stack)) for stack in stacks.STACKS)
     ports = (PORT,)
     load_workloads = LOAD_WORKLOADS
+    # mtd's listen() on the load port (benchmarks/masstree/mtd.cc).
+    listen_backlog = 4096
 
     def __init__(self):
         self.identities, self.verified = {}, {}
@@ -140,7 +144,8 @@ class MasstreePlugin(HostPlugin):
                       build=self.identities.get(case.name))
         if case.measure:
             config["measure"] = load.settings(case.measure_repeats, dict(case.open_loop_rps),
-                                              dict(case.measure_repeats_at))
+                                              dict(case.measure_repeats_at), case.measure_concurrencies,
+                                              case.open_loop_connections, case.measure_points)
         return config
 
 

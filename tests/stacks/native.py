@@ -192,6 +192,11 @@ NTCP_OWNER_LCORES = "owners"
 NTCP_SNAPSHOT_SECONDS = 5
 # Each ntcp owner's connection limit (the address admits owners times this).
 NTCP_MAX_CONNECTIONS = 1024
+# IX's flow table (its configuration's maximum_flow).
+IX_MAXIMUM_FLOW = 1024
+# The guest kernel's net.core.somaxconn (Linux's default since 5.4, which the guest leaves): Linux clamps
+# listen()'s backlog to it, and the ntcp shim compares listen()'s against it as Linux does.
+SOMAXCONN = 4096
 # Where the guest's memory is read from at case start (ntcp_memory()).
 MEMINFO = "/proc/meminfo"
 # The guest kernel's TCP buffer sysctls under its root (kernel_buffers()), read at case start in every case:
@@ -468,7 +473,7 @@ recv_buffer=524288
 mtu=1500
 rx_descriptor=1024
 tx_descriptor=1024
-maximum_flow=1024
+maximum_flow={IX_MAXIMUM_FLOW}
 ''')
         values = parse_ix_cfg(Path(config).read_text())
         ix_owner_cpus(values["cpu"], roles(stack, workers)["target"])
@@ -614,6 +619,24 @@ def unserved(status, ports):
         elif missing:
             reasons.append(f"owner {member['owner']} does not listen on {', '.join(map(str, missing))}")
     return reasons
+
+
+def connection_limit(stack, backlog):
+    """(The most connections a load point may open to a server of <stack> whose load port listens with
+    <backlog> (listen()'s argument) were they all to reach one owner at once, why), or None for a stack
+    of no known limit. ntcp: an owner's connection table (NTCP_MAX_CONNECTIONS), its listener holding
+    backlog + 1 unaccepted connections of a backlog clamped to the table; IX: its flow table
+    (IX_MAXIMUM_FLOW) and listen()'s backlog, beyond which it resets; Linux: listen()'s backlog clamped to
+    somaxconn (its descriptors are unlimited for the load: the agent's LimitNOFILE)."""
+    if stack == "ntcp":
+        return (min(NTCP_MAX_CONNECTIONS, min(backlog, SOMAXCONN, NTCP_MAX_CONNECTIONS) + 1),
+                f"ntcp: {NTCP_MAX_CONNECTIONS} connections per owner, backlog {backlog} clamped to them")
+    if stack == "ix":
+        return (min(IX_MAXIMUM_FLOW, backlog),
+                f"IX: maximum_flow {IX_MAXIMUM_FLOW}, listen() backlog {backlog}")
+    if stack == "linux":
+        return min(backlog, SOMAXCONN), f"Linux: listen() backlog {backlog} clamped to somaxconn {SOMAXCONN}"
+    return None
 
 
 def backlogs(status):

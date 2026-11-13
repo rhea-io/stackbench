@@ -83,23 +83,37 @@ def built_view(entries, paths, keys):
     return view
 
 
+def own_load_settings(case):
+    """The load settings the run gives a measured case itself (plan.OWN_LOAD_SETTINGS, as load.settings()
+    names them), empty where it gives none."""
+    found = dict(concurrencies=list(case.measure_concurrencies), open_loop_connections=case.open_loop_connections,
+                 points=case.measure_points)
+    return {key: found[key] for key in planning.OWN_LOAD_SETTINGS if found[key]}
+
+
 def guest_spec(plugin, case, built, timeouts, build, sources):
     """The guest's case spec; an ntcp case's names the ntcp revision of the run's `sources`
-    (plan.sources()) as its case's `ntcp_rev`."""
+    (plan.sources()) as its case's `ntcp_rev`, and a measured case the load settings the run gives it
+    itself (own_load_settings(): its `load`), which the plugin's configuration must carry."""
     budget = asdict(plugin.budget(case))
     if not case.measure:
         del budget["measure"]
+    config = plugin.guest_config(case, built)
+    own = own_load_settings(case) if case.measure else {}
+    passed = {key: config.get("measure", {}).get(key) for key in own}
+    require(passed == own, f"{case.name}: {plugin.name}'s load settings carry {passed}, not the run's {own}")
     return dict(schema=CASE_SCHEMA, benchmark=plugin.name, out=GUEST_OUT,
                 network=dict(server=stacks.SERVER_ADDRESS, client=stacks.CLIENT_ADDRESS, prefix=stacks.PREFIX),
                 case=dict(name=case.name, variant=case.variant.name, stack=case.stack, owners=case.owners,
                           native_owners=case.native_owners, kind=case.kind, flamegraphs=case.flamegraphs,
                           build=build, diagnostic=case.diagnostic)
                 | (dict(measure=True) if case.measure else {})
+                | (dict(load=own) if own else {})
                 | (dict(ntcp_rev=sources["ntcp"]["rev"]) if case.stack == "ntcp" else {}),
                 paths=dict(variant=built["variant"], roots=built["roots"], passthru=built["passthru"],
                            framework=built["framework"]),
                 plugin=dict(module=f"{built['roots'][plugin.guest_roots[0]]}/{GUEST_MODULE}",
-                            config=plugin.guest_config(case, built), ports=list(plugin.ports)),
+                            config=config, ports=list(plugin.ports)),
                 requirements=stacks.requirements(plugin.requirements),
                 budget=budget, timeouts=dict(guest=timeouts.guest, cleanup=planning.GUEST_CLEANUP_SECONDS))
 
@@ -108,7 +122,8 @@ def prepare(args, root):
     """The unprivileged phase; returns run.py's exit status."""
     measure = measuring.settings(args.measure, args.measure_window, args.measure_cpus, args.emulator_cpu,
                                  stacks.GUEST_CPUS, args.measure_repeats, args.measure_open_loop_rps,
-                                 args.measure_repeats_at)
+                                 args.measure_repeats_at, args.measure_concurrency,
+                                 args.measure_open_loop_connections, args.measure_points)
     build_type = planning.build_type(args.build_type, args.flamegraphs)
     plugin = plugins.load(args.benchmark)
     workers = planning.parse_workers(args.workers)
@@ -127,7 +142,9 @@ def prepare(args, root):
     images = []
     try:
         sweep = dict(repeats=measure["repeats"], open_loop_rps=measure["open_loop_rps"],
-                     repeats_at=measure.get("repeats_at")) if measure else {}
+                     repeats_at=measure.get("repeats_at"), concurrencies=measure.get("concurrencies"),
+                     open_loop_connections=measure.get("open_loop_connections"),
+                     points=measure.get("points")) if measure else {}
         cases = planning.make_cases(plugin, variants, workers, args.flamegraphs, measure is not None, **sweep,
                                     diagnostic=args.diagnostic, everything=args.all)
         refused = planning.refused(plugin, variants, workers)
@@ -327,6 +344,7 @@ def new_record(manifest, case):
                 native_owners=case["native_owners"], guest=dict(kernel=None, boot_id=None), server_vf=None,
                 client_vf=None, server_kernel_inet_sockets=None, timeouts=case["timeouts"]) \
         | (dict(measure=True, measurement_complete=False) if case.get("measure") else {}) \
+        | ({"load": case["guest"]["case"]["load"]} if "load" in case["guest"]["case"] else {}) \
         | (dict(ntcp_rev=case["guest"]["case"]["ntcp_rev"]) if case["stack"] == "ntcp" else {})
 
 

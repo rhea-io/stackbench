@@ -20,7 +20,7 @@ from selftest.support import NTCP_REV, Failure, FakeCommands, FakeGuest, guest_r
 
 import case as guest_case
 import plugin as guest_interface
-from harness import cli, matrix, measure as measure_module, plan as planning, plugins, privilege
+from harness import cli, load, matrix, measure as measure_module, plan as planning, plugins, privilege
 from harness.plugin import Budget, HostPlugin, Variant
 from harness.process import Cancelled, CleanupFailure
 import stacks
@@ -297,7 +297,9 @@ class MatrixTest(unittest.TestCase):
         values = dict(benchmark="fake", all=True, backend=None, workers="1,2", kernel=None, build_type=None,
                       diagnostic=None, flamegraphs=False,
                       measure=False, measure_window=None, measure_cpus=None, emulator_cpu=None, measure_repeats=None,
-                      measure_open_loop_rps=None, measure_repeats_at=None, plan=False, json=False, pf="ens1f1", state=self.tmp / "state", out=self.tmp / "out",
+                      measure_open_loop_rps=None, measure_repeats_at=None, measure_concurrency=None,
+                      measure_open_loop_connections=None, measure_points=None, plan=False, json=False, pf="ens1f1",
+                      state=self.tmp / "state", out=self.tmp / "out",
                       timeout=None, boot_timeout=60, build_timeout=60, image_timeout=60, build_cores=4)
         values.update(changes)
         return argparse.Namespace(**values)
@@ -720,6 +722,39 @@ class MeasuringHostPlugin(FakeHostPlugin):
                       + 5 * sum(n for _, n in case.measure_repeats_at))
 
 
+class VouchingHostPlugin(MeasuringHostPlugin):
+    """Vouches for its listen backlog: the run's own load settings reach its configuration and budget."""
+    listen_backlog = 4096
+
+    def __init__(self, measured=("linux",)):
+        super().__init__()
+        self.measured = measured
+
+    def measures(self, case):
+        return case.stack in self.measured
+
+    def budget(self, case):
+        return Budget(ready=10, client=20, stop=10, refuse=10, measure=load.seconds(
+            len(self.load_workloads), repeats=case.measure_repeats, fixed=len(case.open_loop_rps),
+            at=dict(case.measure_repeats_at), closed=case.measure_concurrencies, points=case.measure_points))
+
+    def guest_config(self, case, built):
+        config = super().guest_config(case, built)
+        if case.measure:
+            config["measure"] = load.settings(case.measure_repeats, dict(case.open_loop_rps),
+                                              dict(case.measure_repeats_at), case.measure_concurrencies,
+                                              case.open_loop_connections, case.measure_points)
+        return config
+
+
+class ForgetfulHostPlugin(VouchingHostPlugin):
+    """Vouches for its backlog but configures the guest without the run's own load settings."""
+
+    def guest_config(self, case, built):
+        return dict(super().guest_config(case, built), measure=load.settings(case.measure_repeats,
+                                                                              dict(case.open_loop_rps)))
+
+
 class MeasuringGuestPlugin(FakeGuestPlugin):
     def __init__(self):
         super().__init__()
@@ -866,6 +901,119 @@ class MeasureTest(MatrixTest):
                          {"stock": (1, ((1, 2), (8, 8))), "linux-1": (1, ((1, 2), (8, 8))), "fstack-1": (1, ())})
         with self.assertRaisesRegex(Failure, "need --measure"):
             planning.make_cases(MeasuringHostPlugin(), FakeHostPlugin.variants, [1], repeats_at={8: 8})
+
+    def test_own_load_settings_are_planned_recorded_and_budgeted(self):
+        self.host_plugin = VouchingHostPlugin()
+        options = dict(measure=True, measure_window="W1", measure_repeats="3", measure_open_loop_rps="q=1500",
+                       measure_concurrency="1,8,32,128,256", measure_open_loop_connections="105",
+                       measure_repeats_at="8=8,256=2")
+        measure = dict(DEFAULT_MEASURE, repeats=3, open_loop_rps=dict(q=1500.0), repeats_at={"8": 8, "256": 2},
+                       concurrencies=[1, 8, 32, 128, 256], open_loop_connections=105)
+        self.assertEqual(json.loads(self.plan(json=True, **options))["measure"], measure)
+        text = self.plan(**options)
+        self.assertIn("  load: 3 measured windows per point (8 at closed-loop concurrency 8; 2 at closed-loop "
+                      "concurrency 256), fixed open-loop rates q=1500 at 105 connections in every case", text)
+        self.assertIn("  load: closed-loop concurrencies 1,8,32,128,256", text)
+        # the extra closed loop's points and windows are budgeted
+        seconds = load.seconds(2, repeats=3, fixed=1, at={8: 8, 256: 2}, closed=(1, 8, 32, 128, 256))
+        self.assertEqual(seconds, load.seconds(2, repeats=3, fixed=1, at={8: 8}) + 2 * (10 + 20 + 2 * (30 + 20)))
+        self.assertIn(f"linux-1 measures: measure {seconds} s", text)
+        self.assertEqual(self.prepare(FakeBoundary(MeasuringGuestPlugin()), **options), 0)
+        manifest = self.manifests[0]
+        self.assertEqual((manifest["measure"], manifest["plan"]["measure"]), (measure, measure))
+        cases = {c["name"]: c for c in manifest["cases"]}
+        own = dict(concurrencies=[1, 8, 32, 128, 256], open_loop_connections=105)
+        self.assertEqual(cases["linux-1"]["guest"]["case"]["load"], own)
+        self.assertEqual(cases["linux-1"]["guest"]["plugin"]["config"]["measure"],
+                         load.settings(3, dict(q=1500.0), {8: 8, 256: 2}, (1, 8, 32, 128, 256), 105))
+        self.assertNotIn("load", cases["fstack-1"]["guest"]["case"])
+        self.assertEqual(self.out("cases/linux-1/case.json")["load"], own)
+        self.assertNotIn("load", self.out("cases/fstack-1/case.json"))
+
+    def test_the_fixed_rate_points_alone(self):
+        self.host_plugin = VouchingHostPlugin()
+        options = dict(measure=True, measure_window="W1", measure_repeats="3", measure_open_loop_rps="q=1500,r=10",
+                       measure_open_loop_connections="42", measure_points="fixed")
+        plan = json.loads(self.plan(json=True, **options))
+        self.assertEqual(plan["measure"], dict(DEFAULT_MEASURE, repeats=3, open_loop_rps=dict(q=1500.0, r=10.0),
+                                               open_loop_connections=42, points="fixed"))
+        text = self.plan(**options)
+        self.assertIn("  load: the fixed-rate points alone (no closed loop, no case-peak Poisson point)", text)
+        # only those windows: a warmup and 3 windows of each of the 2 fixed rates
+        self.assertEqual(load.seconds(2, repeats=3, fixed=2, points="fixed"), 2 * (10 + 20) + 6 * (30 + 20))
+        self.assertIn(f"linux-1 measures: measure {2 * (10 + 20) + 6 * (30 + 20)} s", text)
+        self.assertEqual(self.prepare(FakeBoundary(MeasuringGuestPlugin()), **options), 0)
+        self.assertEqual(self.out("cases/linux-1/case.json")["load"], dict(open_loop_connections=42, points="fixed"))
+
+    def test_own_load_settings_are_refused_where_they_cannot_hold(self):
+        self.host_plugin = VouchingHostPlugin()
+        base = dict(measure=True, measure_window="W1")
+        for changes, message in (
+                (dict(measure_open_loop_connections="10"), "--measure-open-loop-connections sets the fixed-rate "
+                                                           "points' connections: it needs --measure-open-loop-rps"),
+                (dict(measure_open_loop_rps="q=1", measure_open_loop_connections="0"), "'0': a positive integer"),
+                (dict(measure_concurrency="8,1"), "in ascending order, each once"),
+                (dict(measure_concurrency="1,1"), "in ascending order, each once"),
+                (dict(measure_concurrency="0,8"), "is not positive concurrencies"),
+                (dict(measure_concurrency="1,8,x"), "is not positive concurrencies"),
+                (dict(measure_concurrency="1,8", measure_repeats_at="32=2"),
+                 "concurrency 32 is not a closed loop of the load sweep \\(1, 8\\)"),
+                (dict(measure_points="fixed", measure_open_loop_rps="q=1"), "--measure-points fixed runs the "
+                 "fixed-rate points alone, with no closed loop to size them by: it needs --measure-open-loop-rps and "
+                 "--measure-open-loop-connections"),
+                (dict(measure_points="fixed", measure_open_loop_connections="4"), "it needs --measure-open-loop-rps"),
+                (dict(measure_points="fixed", measure_open_loop_rps="q=1", measure_open_loop_connections="4",
+                      measure_concurrency="1,8"), "--measure-points fixed runs no closed loop: --measure-concurrency"),
+                (dict(measure_points="fixed", measure_open_loop_rps="q=1", measure_open_loop_connections="4",
+                      measure_repeats_at="8=2"), "runs no closed loop: --measure-repeats-at refused"),
+                (dict(measure_points="peak", measure_open_loop_rps="q=1", measure_open_loop_connections="4"),
+                 "--measure-points 'peak': one of fixed"),
+                # beyond Linux's backlog of 4096 (somaxconn): a closed loop, or 4096 connections rounded up over
+                # the peer CPUs
+                (dict(measure_concurrency="1,8,8192"), "stock: up to 8192 connections of a load point, beyond "
+                 "linux's 4096 \\(Linux: listen\\(\\) backlog 4096 clamped to somaxconn 4096\\)"),
+                (dict(measure_open_loop_rps="q=1", measure_open_loop_connections="4096"),
+                 "stock: up to 4102 connections of a load point, beyond linux's 4096")):
+            with self.subTest(changes=changes), self.assertRaisesRegex(Failure, message):
+                self.prepare(plan=True, pf=None, out=None, **base, **changes)
+        for changes in (dict(measure_concurrency="1,8,32,128,256"),
+                        dict(measure_open_loop_rps="q=1", measure_open_loop_connections="4")):
+            # without --measure
+            with self.subTest(changes=changes), self.assertRaisesRegex(Failure, "without --measure"):
+                self.prepare(plan=True, pf=None, out=None, **changes)
+            # a plugin that vouches for no listen backlog
+            self.host_plugin = MeasuringHostPlugin()
+            with self.subTest(changes=changes), self.assertRaisesRegex(Failure, "fake vouches for no listen backlog"):
+                self.prepare(plan=True, pf=None, out=None, **base, **changes)
+            # a stack of no known connection limit
+            self.host_plugin = VouchingHostPlugin(measured=("linux", "fstack"))
+            with self.subTest(changes=changes), self.assertRaisesRegex(Failure, "fstack-1: fstack has no known "
+                                                                               "connection limit"):
+                self.prepare(plan=True, pf=None, out=None, **base, **changes)
+            self.host_plugin = VouchingHostPlugin()
+        # a plugin whose configuration leaves the run's settings out fails before any VM boots
+        self.host_plugin = ForgetfulHostPlugin()
+        with self.assertRaisesRegex(Failure, "stock: fake's load settings carry \\{'open_loop_connections': None\\}, "
+                                             "not the run's \\{'open_loop_connections': 4\\}"):
+            self.prepare(FakeBoundary(MeasuringGuestPlugin()), **base, measure_open_loop_rps="q=1",
+                         measure_open_loop_connections="4")
+
+    def test_without_own_load_settings_nothing_changes(self):
+        # a plugin that vouches for its backlog plans as one that does not, without the options
+        plans = []
+        for plugin in (MeasuringHostPlugin(), VouchingHostPlugin()):
+            self.host_plugin = plugin
+            plans.append(self.plan(json=True, measure=True, measure_window="W1", measure_repeats="3",
+                                   measure_open_loop_rps="q=1500", measure_repeats_at="8=8"))
+        self.assertEqual(plans[0], plans[1])
+        self.assertFalse({"concurrencies", "open_loop_connections", "points"} & set(json.loads(plans[0])["measure"]))
+        cases = planning.make_cases(VouchingHostPlugin(), FakeHostPlugin.variants, [1], measure=True)
+        self.assertEqual({(c.measure_concurrencies, c.open_loop_connections, c.measure_points) for c in cases},
+                         {((), None, None)})
+        self.assertEqual(self.prepare(FakeBoundary(MeasuringGuestPlugin()), measure=True, measure_window="W1"), 0)
+        self.assertFalse(any("load" in c["guest"]["case"] for c in self.manifests[0]["cases"]))
+        self.assertNotIn("load", self.out("cases/linux-1/case.json"))
+        self.assertEqual(self.manifests[0]["cases"][1]["guest"]["plugin"]["config"]["measure"], load.settings())
 
     def test_usage_errors_fail_the_unprivileged_phase(self):
         for argv in (["--measure"], ["--measure-window", "W1"], ["--measure", "--measure-window", "W1",

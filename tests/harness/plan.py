@@ -35,6 +35,7 @@ import json
 from pathlib import Path
 import re
 
+from . import load
 from .nix import attribute
 from .plugin import Budget, Case
 from .process import require
@@ -185,7 +186,8 @@ def refused_text(case):
 
 
 def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repeats=1, open_loop_rps=None,
-               repeats_at=None, diagnostic=None, everything=False):
+               repeats_at=None, diagnostic=None, everything=False, concurrencies=None, open_loop_connections=None,
+               points=None):
     """The cases, each of the run's `diagnostic` (stacks.DIAGNOSTICS; a variant of a stack it does
     not apply to is refused); an owner count of `workers` a selected variant's stack neither serves
     nor must refuse (no_cases()) is refused, unless the selection is `everything` (--all), which
@@ -195,10 +197,20 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
     with `measure`, the serving cases the plugin measures (HostPlugin.measures) measure, with the
     run's `repeats`, `repeats_at` ({closed-loop concurrency: repeats}) and fixed `open_loop_rps`
     ({workload: rate}) of their load sweep, and a plugin that measures none of them, or has not a
-    workload of the rates (HostPlugin.load_workloads), is refused."""
+    workload of the rates (HostPlugin.load_workloads), is refused; and, only if given, the closed-loop
+    `concurrencies` in place of the sweep's, the `open_loop_connections` of every fixed-rate point and
+    the sweep's `points` (load.FIXED: the fixed-rate points alone), each refused where a selected stack's
+    connection limit for the plugin's listen backlog (load_connection_check()) does not admit them."""
     rates, at = dict(open_loop_rps or {}), dict(repeats_at or {})
-    require(measure or (repeats == 1 and not rates and not at),
-            "load repetitions and fixed open-loop rates need --measure")
+    require(measure or (repeats == 1 and not rates and not at and not concurrencies and open_loop_connections is None
+                        and points is None),
+            "load repetitions, fixed open-loop rates, connections and points and closed-loop concurrencies need "
+            "--measure")
+    if measure:
+        try:
+            load.settings(repeats, rates, at, concurrencies, open_loop_connections, points)
+        except ValueError as error:
+            require(False, f"{plugin.name}: the load settings: {error}")
     require(diagnostic is None or diagnostic in stacks.DIAGNOSTICS,
             f"--diagnostic {diagnostic!r}: one of {', '.join(stacks.DIAGNOSTICS)}")
     if diagnostic is not None:
@@ -233,9 +245,39 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
                      measure=bool(measure and case.kind == "serve" and plugin.measures(case)),
                      diagnostic=stacks.diagnostic(diagnostic, case.stack)) for case in cases]
     require(not measure or any(case.measure for case in cases), f"{plugin.name} measures no case")
-    return [replace(case, measure_repeats=repeats, open_loop_rps=tuple(sorted(rates.items())),
-                    measure_repeats_at=tuple(sorted(at.items()))) if case.measure
-            else case for case in cases]
+    cases = [replace(case, measure_repeats=repeats, open_loop_rps=tuple(sorted(rates.items())),
+                     measure_repeats_at=tuple(sorted(at.items())), measure_concurrencies=tuple(concurrencies or ()),
+                     open_loop_connections=open_loop_connections, measure_points=points) if case.measure
+             else case for case in cases]
+    load_connection_check(plugin, cases)
+    return cases
+
+
+def load_connection_check(plugin, cases):
+    """Refuses a run that sets the load's connection counts itself (Case.measure_concurrencies,
+    Case.open_loop_connections) where the plugin vouches for no listen backlog (HostPlugin.listen_backlog)
+    or a measured case's stack has no known connection limit for it, or one too low for its most
+    connections: its largest closed-loop concurrency (a connection keeps one request in flight at least)
+    and its fixed-rate connections rounded up over at most one load thread per peer CPU."""
+    measured = [case for case in cases if case.measure and (case.measure_concurrencies
+                                                            or case.open_loop_connections is not None)]
+    if not measured:
+        return
+    require(plugin.listen_backlog is not None, f"{plugin.name} vouches for no listen backlog of its load port: "
+            "--measure-concurrency and --measure-open-loop-connections need it to judge the stacks' connection limits")
+    for case in measured:
+        found = stack_native.connection_limit(case.stack, plugin.listen_backlog)
+        require(found is not None, f"{case.name}: {case.stack} has no known connection limit: "
+                "--measure-concurrency and --measure-open-loop-connections are refused")
+        limit, why = found
+        most = []
+        if case.measure_points is None:
+            most.append(max(load.concurrencies(case.measure_concurrencies)))
+        if case.open_loop_connections is not None:
+            peers = len(stacks.roles(case.stack, case.native_owners)["peer"])
+            most.append(case.open_loop_connections + peers - 1)
+        require(max(most) <= limit, f"{case.name}: up to {max(most)} connections of a load point, beyond "
+                f"{case.stack}'s {limit} ({why})")
 
 
 @dataclass(frozen=True)
@@ -407,7 +449,14 @@ def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_t
                                repeats=measure["repeats"], open_loop_rps=dict(measure["open_loop_rps"]))
         if "repeats_at" in measure:
             plan["measure"]["repeats_at"] = {str(c): n for c, n in measure["repeats_at"].items()}
+        for key in OWN_LOAD_SETTINGS:
+            if key in measure:
+                plan["measure"][key] = measure[key]
     return plan
+
+
+# The load settings a plan records only where the run gives them (measure.settings(), load.settings()).
+OWN_LOAD_SETTINGS = ("concurrencies", "open_loop_connections", "points")
 
 
 def time_plan(plan, all_timeouts, total, build_seconds, image_seconds, measure_seconds=None):
@@ -445,13 +494,20 @@ def time_plan(plan, all_timeouts, total, build_seconds, image_seconds, measure_s
         measure = plan["measure"]
         lines.append(f"measure: window {measure['window']}; vCPUs 0-{len(measure['vcpus']) - 1} on host CPUs "
                      f"{','.join(map(str, measure['vcpus']))}, emulator on host CPU {measure['emulator']}")
-        if measure["repeats"] != 1 or measure["open_loop_rps"] or "repeats_at" in measure:
+        if measure["repeats"] != 1 or measure["open_loop_rps"] or "repeats_at" in measure or \
+                any(key in measure for key in OWN_LOAD_SETTINGS):
             rates = ",".join(f"{name}={int(rate) if float(rate).is_integer() else rate}"
                              for name, rate in measure["open_loop_rps"].items())
             at = "; ".join(f"{n} at closed-loop concurrency {c}" for c, n in measure.get("repeats_at", {}).items())
             lines.append(f"  load: {measure['repeats']} measured windows per point"
                          + (f" ({at})" if at else "")
-                         + (f", fixed open-loop rates {rates}" if rates else ""))
+                         + (f", fixed open-loop rates {rates}" if rates else "")
+                         + (f" at {measure['open_loop_connections']} connections in every case"
+                            if "open_loop_connections" in measure else ""))
+            if "concurrencies" in measure:
+                lines.append(f"  load: closed-loop concurrencies {','.join(map(str, measure['concurrencies']))}")
+            if measure.get("points") == load.FIXED:
+                lines.append("  load: the fixed-rate points alone (no closed loop, no case-peak Poisson point)")
         for name, seconds in (measure_seconds or {}).items():
             lines.append(f"  {name} measures: measure {seconds} s (in its plugin s)")
     return "\n".join(lines)

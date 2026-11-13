@@ -78,19 +78,38 @@ def open_loop_rates(text):
     return rates
 
 
-def repeats_at(text):
+def concurrencies(text):
+    """The closed-loop concurrencies of --measure-concurrency C[,C...]: positive integers in ascending
+    order, each once (load.concurrencies())."""
+    parts = [part.strip() for part in text.split(",")]
+    require(all(re.fullmatch(r"\d+", part) and int(part) > 0 for part in parts),
+            f"--measure-concurrency: {text!r} is not positive concurrencies C,C,...")
+    found = [int(part) for part in parts]
+    require(found == sorted(set(found)), f"--measure-concurrency {text!r}: in ascending order, each once")
+    return found
+
+
+def open_loop_connections(text):
+    """The connections of every fixed-rate point of --measure-open-loop-connections N: a positive integer."""
+    require(re.fullmatch(r"\d+", str(text).strip()) and int(text) > 0,
+            f"--measure-open-loop-connections {text!r}: a positive integer")
+    return int(text)
+
+
+def repeats_at(text, closed=None):
     """{concurrency: measured windows} of --measure-repeats-at CONCURRENCY=N[,CONCURRENCY=N...]:
-    closed-loop concurrencies of the load sweep (load.CLOSED_LOOP_CONCURRENCIES), N from 1 to
+    closed-loop concurrencies of the load sweep (`closed`, load.concurrencies()), N from 1 to
     load.MAX_REPEATS."""
+    closed = load.concurrencies(closed)
     at = {}
     for part in text.split(","):
         concurrency, equals, count = (item.strip() for item in part.partition("="))
         require(equals and re.fullmatch(r"\d+", concurrency) and re.fullmatch(r"\d+", count),
                 f"--measure-repeats-at: {part!r} is not CONCURRENCY=N")
         concurrency, count = int(concurrency), int(count)
-        require(concurrency in load.CLOSED_LOOP_CONCURRENCIES,
+        require(concurrency in closed,
                 f"--measure-repeats-at: concurrency {concurrency} is not a closed loop of the load sweep "
-                f"({', '.join(map(str, load.CLOSED_LOOP_CONCURRENCIES))})")
+                f"({', '.join(map(str, closed))})")
         require(1 <= count <= load.MAX_REPEATS,
                 f"--measure-repeats-at: {part!r}: N is an integer from 1 to {load.MAX_REPEATS}")
         require(concurrency not in at, f"--measure-repeats-at names concurrency {concurrency} more than once")
@@ -98,17 +117,24 @@ def repeats_at(text):
     return dict(sorted(at.items()))
 
 
-def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loop_rps=None, at=None):
-    """The run's measure settings {window, vcpus, emulator, repeats, open_loop_rps[, repeats_at]}
-    from the command line, or None without --measure; refuses what a measure run cannot use.
-    `repeats` (--measure-repeats, default 1), `open_loop_rps` (--measure-open-loop-rps) and `at`
-    (--measure-repeats-at; repeats_at only if given) are the load sweep's (load.settings()); the
-    plan refuses rates of workloads the plugin has not."""
+def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loop_rps=None, at=None, closed=None,
+             connections=None, points=None):
+    """The run's measure settings {window, vcpus, emulator, repeats, open_loop_rps[, repeats_at][,
+    concurrencies][, open_loop_connections][, points]} from the command line, or None without --measure;
+    refuses what a measure run cannot use. `repeats` (--measure-repeats, default 1), `open_loop_rps`
+    (--measure-open-loop-rps), `at` (--measure-repeats-at, of the sweep's closed-loop concurrencies),
+    `closed` (--measure-concurrency: the closed-loop concurrencies in place of the sweep's),
+    `connections` (--measure-open-loop-connections: every fixed-rate point's, which needs fixed rates)
+    and `points` (--measure-points: "fixed", the fixed-rate points alone, which needs fixed rates and
+    connections and has no closed loop to repeat or choose) are the load sweep's (load.settings()), each
+    of the last four only if given; the plan refuses rates of workloads the plugin has not."""
     if not measure:
         given = [flag for flag, value in (("--measure-window", window), ("--measure-cpus", cpus),
                                           ("--emulator-cpu", emulator), ("--measure-repeats", repeats),
                                           ("--measure-open-loop-rps", open_loop_rps),
-                                          ("--measure-repeats-at", at)) if value is not None]
+                                          ("--measure-repeats-at", at), ("--measure-concurrency", closed),
+                                          ("--measure-open-loop-connections", connections),
+                                          ("--measure-points", points)) if value is not None]
         require(not given, f"{', '.join(given)} without --measure")
         return None
     require(window, "--measure needs --measure-window ID (the lab's LAB BUSY window of this run)")
@@ -131,8 +157,24 @@ def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loo
                 f"--measure-repeats {repeats!r}: an integer from 1 to {load.MAX_REPEATS}")
         repeats = int(repeats)
     rates = {} if open_loop_rps is None else open_loop_rates(open_loop_rps)
+    closed = None if closed is None else concurrencies(closed)
+    if connections is not None:
+        require(rates, "--measure-open-loop-connections sets the fixed-rate points' connections: it needs "
+                "--measure-open-loop-rps")
+        connections = open_loop_connections(connections)
+    if points is not None:
+        require(points in load.POINTS, f"--measure-points {points!r}: one of {', '.join(load.POINTS)}")
+        require(rates and connections is not None, f"--measure-points {points} runs the fixed-rate points alone, "
+                "with no closed loop to size them by: it needs --measure-open-loop-rps and "
+                "--measure-open-loop-connections")
+        given = [flag for flag, value in (("--measure-repeats-at", at), ("--measure-concurrency", closed))
+                 if value is not None]
+        require(not given, f"--measure-points {points} runs no closed loop: {', '.join(given)} refused")
     return dict(window=window, vcpus=vcpus, emulator=emulator, repeats=repeats, open_loop_rps=rates,
-                **({} if at is None else dict(repeats_at=repeats_at(at))))
+                **({} if at is None else dict(repeats_at=repeats_at(at, closed))),
+                **({} if closed is None else dict(concurrencies=closed)),
+                **({} if connections is None else dict(open_loop_connections=connections)),
+                **({} if points is None else dict(points=points)))
 
 
 def placement(comm, vcpus, emulator):

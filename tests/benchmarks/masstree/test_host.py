@@ -76,6 +76,39 @@ class PlanTest(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "masstree has no load workload 'get'"):
             planning.make_cases(PLUGIN, PLUGIN.variants, [1], measure=True, open_loop_rps={"get": 1.0})
 
+    def test_the_runs_own_load_settings(self):
+        # mtd listens with a backlog of 4096: c=256 and 105 fixed-rate connections fit every 4-owner stack
+        self.assertEqual(PLUGIN.listen_backlog, 4096)
+        selected = planning.select(PLUGIN, False, ["linux,ntcp,ix"])
+        cases = planning.make_cases(PLUGIN, selected, [4], measure=True, repeats=3,
+                                    open_loop_rps={"get95": 278489.0, "get50": 277787.0}, repeats_at={8: 8},
+                                    concurrencies=(1, 8, 32, 128, 256), open_loop_connections=105)
+        self.assertEqual([c.name for c in cases], ["linux-4", "ix-4", "ntcp-4"])
+        for case in cases:
+            self.assertEqual(PLUGIN.guest_config(case, {})["measure"],
+                             load.settings(3, {"get95": 278489.0, "get50": 277787.0}, {8: 8}, (1, 8, 32, 128, 256),
+                                           105))
+            self.assertEqual(PLUGIN.budget(case).measure, 310 + load.seconds(
+                2, repeats=3, fixed=2, at={8: 8}, closed=(1, 8, 32, 128, 256)))
+            planning.timeouts(case, PLUGIN.budget(case), 300)
+        # the fixed-rate points alone: only their windows
+        cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["ntcp"]), [4], measure=True, repeats=3,
+                                    open_loop_rps={"get95": 278489.0, "get50": 277787.0}, open_loop_connections=42,
+                                    points="fixed")
+        self.assertEqual(PLUGIN.guest_config(cases[0], {})["measure"]["points"], "fixed")
+        self.assertEqual(PLUGIN.budget(cases[0]).measure, 310 + 2 * (10 + 20) + 6 * (30 + 20))
+        # beyond ntcp's and IX's 1024 connections per owner
+        for stack in ("ntcp", "ix"):
+            with self.subTest(stack=stack), self.assertRaisesRegex(Failure, f"{stack}-4: up to 2048 connections"):
+                planning.make_cases(PLUGIN, planning.select(PLUGIN, False, [stack]), [4], measure=True,
+                                    concurrencies=(1, 2048))
+        planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux"]), [4], measure=True,
+                            concurrencies=(1, 2048))
+        # a stack of no known limit
+        with self.assertRaisesRegex(Failure, "mtcp-1: mtcp has no known connection limit"):
+            planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["mtcp"]), [1], measure=True,
+                                concurrencies=(1, 8))
+
     def test_budgets_and_guest_config(self):
         cases = {c.name: c for c in planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2])}
         serve, refuse = PLUGIN.budget(cases["linux-2"]), PLUGIN.budget(cases["fstack-2"])

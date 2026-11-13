@@ -101,8 +101,11 @@ class Case:
     """One case. A case that measures carries the run's load settings (load.settings(),
     load.seconds()): `measure_repeats` measured windows per load point, `measure_repeats_at`
     ((closed-loop concurrency, measured windows there instead), ...) and `open_loop_rps`,
-    ((workload name, fixed open-loop rate), ...) of HostPlugin.load_workloads. `diagnostic` is
-    the run's diagnostic (stacks.DIAGNOSTICS), None in a run without one."""
+    ((workload name, fixed open-loop rate), ...) of HostPlugin.load_workloads, and only where the
+    run gives them (load.settings()): `measure_concurrencies`, the closed-loop concurrencies in place
+    of the sweep's, `open_loop_connections`, every fixed-rate point's connections, and
+    `measure_points`, load.FIXED for the fixed-rate points alone. `diagnostic` is the run's
+    diagnostic (stacks.DIAGNOSTICS), None in a run without one."""
     benchmark: str
     name: str
     variant: Variant
@@ -115,6 +118,9 @@ class Case:
     open_loop_rps: tuple = ()
     measure_repeats_at: tuple = ()
     diagnostic: str = None
+    measure_concurrencies: tuple = ()
+    open_loop_connections: int = None
+    measure_points: str = None
 
     @property
     def stack(self):
@@ -131,7 +137,13 @@ class HostPlugin:
     workload has of every stack; each stack meets them with native settings
     of its own (stacks.native.REQUIRED_SETTINGS), never the plugin's.
     `load_workloads` names the load.Workloads its measure() sweeps, those
-    --measure-open-loop-rps may give a fixed rate."""
+    --measure-open-loop-rps may give a fixed rate. `listen_backlog` is its
+    server's listen() backlog of the load port where the plugin vouches for
+    it: a plan that sets the load's connection counts itself
+    (--measure-concurrency, --measure-open-loop-connections) needs it to
+    judge every stack's connection limit (stacks.native.connection_limit()),
+    and the plugin then passes the case's load settings whole to
+    load.settings() and load.seconds(); a plugin without refuses them."""
     name = None
     attribute = ()
     guest_roots = ("guest",)
@@ -139,6 +151,7 @@ class HostPlugin:
     ports = ()
     requirements = ()
     load_workloads = ()
+    listen_backlog = None
 
     def case_roots(self, case):
         """Attributes under `attribute` delivered to this case's guest."""
