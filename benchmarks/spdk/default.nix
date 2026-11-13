@@ -143,6 +143,11 @@ let
         # (rpc_bdev_malloc_create and posix_sock_create are file-local: t.)
         grep -q ' t rpc_bdev_malloc_create$' target.symbols || { echo "nvmf_tgt_userspace has no Malloc bdev module" >&2; exit 1; }
         grep -q ' t posix_sock_create$' target.symbols || { echo "nvmf_tgt_userspace has no posix sock module" >&2; exit 1; }
+      '' + pkgs.lib.optionalString (backend == "ix") ''
+        # utcp ends each IX owner on its reactor (socket-mux ix.c mux_ix_worker_fini,
+        # IX's ix_close_wait). No IX runtime check runs here: IX's EAL needs an ethdev.
+        grep -q ' T mux_ix_worker_fini$' target.symbols || { echo "nvmf_tgt_userspace has no IX owner end" >&2; exit 1; }
+        grep -q ' [TU] ix_close_wait$' target.symbols || { echo "nvmf_tgt_userspace has no ix_close_wait" >&2; exit 1; }
       '' + pkgs.lib.optionalString dpdkFromStack ''
         grep -q ' T mlx5_' target.symbols || { echo "nvmf_tgt_userspace has no mlx5 PMD" >&2; exit 1; }
         # SPDK's virtio bdev, dropped beside DPDK's net_virtio (CMakeLists.txt).

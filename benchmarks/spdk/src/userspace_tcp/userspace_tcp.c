@@ -604,11 +604,16 @@ struct utcp_thread_state {
     unsigned groups, sockets;
 };
 
-/* Owners whose end failed (utcp_stats.h). */
-static unsigned utcp_end_failures;
+/* Owners whose end failed, and owners utcp started that did not end yet
+ * (utcp_stats.h). */
+static unsigned utcp_end_failures, utcp_owners_running;
 
 unsigned utcp_owner_end_failures(void) {
     return __atomic_load_n(&utcp_end_failures, __ATOMIC_RELAXED);
+}
+
+unsigned utcp_owners_left(void) {
+    return __atomic_load_n(&utcp_owners_running, __ATOMIC_RELAXED);
 }
 
 /* Each owner's accepted connections (utcp_stats.h). */
@@ -649,26 +654,46 @@ static struct utcp_thread_state *ensure_thread_init_barrier(void) {
 #endif
     /* Worker entry has already initialized its native engine context. Native
      * EAL threads still initialize lazily, once per execution owner. */
-    if (!mux_worker_active() && mux_thread_init(&state->initializer) < 0) {
-        errno = mux_errno();
-        return NULL;
+    if (!mux_worker_active()) {
+        if (mux_thread_init(&state->initializer) < 0) {
+            errno = mux_errno();
+            return NULL;
+        }
+#if defined(USE_NTCP) || defined(USE_IX)
+        __atomic_add_fetch(&utcp_owners_running, 1, __ATOMIC_RELAXED);
+#endif
     }
     state->initialized = true;
     return state;
 }
 
+#if defined(USE_NTCP) || defined(USE_IX)
+/* Ends the calling thread's owner. ntcp's shim records its counters and drops
+ * its Network (mux_ntcp_worker_fini), which ntcp_mux_fini needs of every owner.
+ * IX gets the owner's last closes only from the owner's own thread (ix_close
+ * queues the native close in the thread's batch, which only its polls submit),
+ * and closes a connection with unacknowledged data once the peer acknowledged
+ * it: mux_ix_worker_fini polls until IX released every socket the owner closed,
+ * then ends its context. 0, or -1 with mux_errno(). */
+static int utcp_owner_fini(void) {
+#if defined(USE_NTCP)
+    return mux_ntcp_worker_fini();
+#else
+    return mux_ix_worker_fini();
+#endif
+}
+#endif
+
 /* Closes one of the owner's sock groups (count: &owner->groups) or sockets
  * (&owner->sockets). Once the last of both closed, on its own thread, the
- * owner ends: ntcp's shim records its counters and drops its Network
- * (mux_ntcp_worker_fini), which ntcp_mux_fini needs of every owner. In SPDK's
- * target that is each reactor's nvmf poll group teardown: every qpair's socket
- * closed before (lib/nvmf/nvmf.c), nvmf_tcp_poll_group_destroy closes the
- * group's listeners, then its sock group (lib/nvmf/tcp.c). Other backends'
- * owners have no end here: worker execution ends its own, and the rest have
- * none per thread. */
+ * owner ends (utcp_owner_fini). In SPDK's target that is each reactor's nvmf
+ * poll group teardown: every qpair's socket closed before (lib/nvmf/nvmf.c),
+ * nvmf_tcp_poll_group_destroy closes the group's listeners, then its sock
+ * group (lib/nvmf/tcp.c). Other backends' owners have no end here: worker
+ * execution ends its own, and the rest have none per thread. */
 static void utcp_owner_release(struct utcp_thread_state *owner, unsigned *count) {
     unsigned left = __atomic_sub_fetch(count, 1, __ATOMIC_RELAXED);
-#if defined(USE_NTCP)
+#if defined(USE_NTCP) || defined(USE_IX)
     unsigned groups = __atomic_load_n(&owner->groups, __ATOMIC_RELAXED);
     unsigned sockets = __atomic_load_n(&owner->sockets, __ATOMIC_RELAXED);
 
@@ -688,14 +713,15 @@ static void utcp_owner_release(struct utcp_thread_state *owner, unsigned *count)
                 "where the owner cannot end\n", owner->index);
         return;
     }
-    /* ntcp starts an owner once: a later use of this thread fails (EBUSY). */
+    /* ntcp and IX start an owner once: a later use of this thread fails (EBUSY). */
     owner->initialized = false;
-    if (mux_ntcp_worker_fini() < 0) {
+    if (utcp_owner_fini() < 0) {
         int error = mux_errno();
         __atomic_add_fetch(&utcp_end_failures, 1, __ATOMIC_RELAXED);
         fprintf(stderr, "utcp: owner %u cannot end: %s\n", owner->index, strerror(error));
         return;
     }
+    __atomic_sub_fetch(&utcp_owners_running, 1, __ATOMIC_RELAXED);
     fprintf(stderr, "utcp: owner %u ended\n", owner->index);
 #else
     (void)owner;

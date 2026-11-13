@@ -202,7 +202,7 @@ int main(void)
     while (atomic_load(&done) < REACTORS) usleep(1000);
 
     /* The reactor threads still run, their owners ended. */
-    CHECK(utcp_owner_end_failures() == 0);
+    CHECK(utcp_owner_end_failures() == 0 && utcp_owners_left() == 0);
     CHECK(mux_fini() == 0);
     for (int i = 0; i < REACTORS; i++) CHECK(utcp_owner_accepted(i) == atomic_load(&accepted[i]));
     char text[1 << 16];

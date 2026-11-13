@@ -181,14 +181,20 @@ static int owner_stats_finish(void) {
 #ifdef SOCKET_MUX
 /* After the reactors stopped: the stack's teardown, which needs every owner
  * ended (utcp ends each on its reactor, ntcp_mux_fini refuses with EBUSY while
- * one is left). An owner that failed to end or a failed teardown fails the
- * exit. Batch global cleanup belongs to the original EAL-main executor. */
+ * one is left; IX's mux_fini ends only the calling thread's). An owner that
+ * failed to end, one left running or a failed teardown fails the exit. Batch
+ * global cleanup belongs to the original EAL-main executor. */
 static int mux_teardown(void) {
     int failed = 0;
     unsigned ends = utcp_owner_end_failures();
+    unsigned left = utcp_owners_left();
 
     if (ends != 0) {
         fprintf(stderr, "nvmf: %u owners failed to end\n", ends);
+        failed = 1;
+    }
+    if (left != 0) {
+        fprintf(stderr, "nvmf: %u owners did not end\n", left);
         failed = 1;
     }
 #ifndef SPDK_NATIVE_BATCH
