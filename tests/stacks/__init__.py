@@ -19,13 +19,18 @@ STACKS = ("linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "
 # Owner counts a stack serves with. fstack and demikernel have exactly one
 # native EAL owner: they serve with one. ntcp's owners share the one server
 # address, its flows divided among them by hash (stacks/ntcp), and Linux's
-# kernel sockets have no owner limit: both also serve with four. Every other
-# stack serves with one or two.
-OWNERS = {stack: (1,) if stack in ("fstack", "demikernel") else (1, 2, 4) if stack in ("linux", "ntcp") else (1, 2)
-          for stack in STACKS}
+# kernel sockets have no owner limit: both also serve with four. IX gives
+# each owner a CPU of its configuration's cpu list (up to CFG_MAX_CPU 256,
+# stacks/ix/inc/ix/cfg.h) with a queue pair of its own (dp/core/dpdk.c
+# rte_eth_dev_configure, dp/core/init.c init_network_cpu) and the RSS flow
+# groups j % owners of 512 (init.c init_fgs): it also serves with four. Every
+# other stack serves with one or two.
+OWNERS = {stack: (1,) if stack in ("fstack", "demikernel") else (1, 2, 4) if stack in ("linux", "ntcp", "ix")
+          else (1, 2) for stack in STACKS}
 # Owner counts a stack must refuse when asked: the server itself must fail to
 # start with them (a refusal case). A requestable count a stack neither serves
-# nor must refuse makes no case of it.
+# nor must refuse has no case: a run naming the stack (--backend) with it is
+# refused, one of every variant (--all) names it as no case (plan.make_cases).
 REFUSES = {stack: (2,) if stack in ("fstack", "demikernel") else () for stack in STACKS}
 # Owner counts a matrix may request (--workers).
 REQUESTABLE = (1, 2, 4)
@@ -47,6 +52,18 @@ KNOWN_LIMITATIONS = {stack: () for stack in STACKS} | {
              "computation.",
              NTCP_DEFERRED_FLUSH,
              NTCP_SHARED_CPU_WAKEUPS),
+    # stacks/ix: dp/core/syscall.c kern_sys_bpoll (its idle wait commented out), sockets/epoll.c
+    # ix_sock_epoll_wait, inc/ix/config.h CONFIG_STATS, inc/ix/tcp_stats.h, frameworks/socket-mux/src
+    # backend_context.c mux_context_fini and ix.c mux_fini.
+    "ix": ("IX's owners busy-poll and never idle: an epoll_wait or blocking call with nothing ready spins in the "
+           "dataplane until it times out, so an owner's CPU is busy whatever its load.",
+           "IX makes protocol progress (receive, ACKs, retransmits, timers, transmit) only inside calls into the "
+           "stack on the owner's thread. While an owner thread computes without calling in, these are delayed by "
+           "the length of that computation.",
+           "IX's release build counts nothing of its TCP (CONFIG_STATS 0, NET_STATS_INC a no-op): a case records "
+           "no TCP counters of it.",
+           "An IX owner index cannot be used again in the same process once its owner ended.",
+           "socket-mux's IX mux_fini reports no failure: it returns 0 whatever IX's ending did."),
 }
 
 # Diagnostics a run may select (run.py --diagnostic NAME): each a labelled
@@ -150,9 +167,16 @@ def case_kind(stack, owners):
 
 def native_owners(stack, owners):
     """Owners of the stack's native configuration: the requested count, or in a
-    refusal case the largest supported one (the server itself must refuse)."""
-    supported = supported_owners(stack)
-    return owners if owners in supported else max(supported)
+    refusal case the largest supported one (the server itself must refuse); a
+    count of no case is refused. A case of a variant without owner counts
+    (owners None: Variant.per_owner false, e.g. stock or ntcp-lab's ntcp)
+    configures the stack's largest supported count."""
+    if owners is None:
+        return max(supported_owners(stack))
+    kind = case_kind(stack, owners)
+    require(kind is not None, f"{stack} neither serves nor must refuse {owners} owners "
+            f"(serves {list(supported_owners(stack))}, refuses {list(REFUSES[stack])})")
+    return owners if kind == "serve" else max(supported_owners(stack))
 
 
 def diagnostic(name, stack):

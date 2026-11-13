@@ -1,6 +1,8 @@
 """tests/stacks/: owner rules, CPU roles, roots, kernel parameters, native configuration and daemon readiness."""
+import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import unittest
@@ -20,7 +22,7 @@ class OwnerRuleTest(unittest.TestCase):
 
     def test_supported_owner_counts(self):
         for stack in TWELVE:
-            expected = (1,) if stack in ("fstack", "demikernel") else (1, 2, 4) if stack in ("linux", "ntcp") \
+            expected = (1,) if stack in ("fstack", "demikernel") else (1, 2, 4) if stack in ("linux", "ntcp", "ix") \
                 else (1, 2)
             self.assertEqual(stacks.supported_owners(stack), expected, stack)
         self.assertEqual(stacks.REQUESTABLE, (1, 2, 4))
@@ -37,6 +39,28 @@ class OwnerRuleTest(unittest.TestCase):
         # A refusal case configures the stack natively for what it supports; the server must refuse.
         self.assertEqual(stacks.native_owners("fstack", 2), 1)
         self.assertEqual(stacks.native_owners("mtcp", 2), 2)
+        # a variant without owner counts (stock, ntcp-lab's ntcp): the stack's largest supported count
+        self.assertEqual([stacks.native_owners(s, None) for s in ("linux", "ntcp", "mtcp", "fstack")], [4, 4, 2, 1])
+        # a count of no case is refused, never clamped to a supported one
+        for stack, owners, served, refused in (("mtcp", 4, [1, 2], []), ("fstack", 4, [1], [2])):
+            with self.subTest(stack=stack), self.assertRaisesRegex(
+                    stacks.StackError, rf"^{stack} neither serves nor must refuse {owners} owners \(serves "
+                    rf"{re.escape(str(served))}, refuses {re.escape(str(refused))}\)$"):
+                stacks.native_owners(stack, owners)
+
+    def test_ix_serves_one_two_or_four_owners(self):
+        # one CPU of its configuration, a queue pair and the RSS flow groups j % owners of 512 each (stacks/ix)
+        self.assertEqual([stacks.case_kind("ix", n) for n in (1, 2, 4)], ["serve", "serve", "serve"])
+        self.assertEqual([stacks.native_owners("ix", n) for n in (1, 2, 4)], [1, 2, 4])
+        self.assertEqual(stacks.roles("ix", 4)["target"], [0, 1, 2, 3])
+        self.assertEqual(stacks.REFUSES["ix"], ())
+        # every ix case records how IX works beside its results
+        self.assertEqual(len(stacks.KNOWN_LIMITATIONS["ix"]), 5)
+        for limitation, words in zip(stacks.KNOWN_LIMITATIONS["ix"], (
+                "busy-poll and never idle", "only inside calls into the stack", "counts nothing of its TCP",
+                "cannot be used again in the same process", "mux_fini reports no failure")):
+            self.assertIn(words, limitation)
+        self.assertEqual(stacks.known_limitations("ix"), list(stacks.KNOWN_LIMITATIONS["ix"]))
 
     def test_ntcp_owners_share_the_server_address(self):
         # the owners share the one server address (stacks/ntcp): one, two or four
@@ -47,7 +71,7 @@ class OwnerRuleTest(unittest.TestCase):
         self.assertIn("only inside calls into the stack", stacks.KNOWN_LIMITATIONS["ntcp"][0])
         self.assertEqual(stacks.KNOWN_LIMITATIONS["ntcp"][1:], (stacks.NTCP_DEFERRED_FLUSH,
                                                                 stacks.NTCP_SHARED_CPU_WAKEUPS))
-        self.assertEqual({s for s in TWELVE if stacks.KNOWN_LIMITATIONS[s]}, {"ntcp"})
+        self.assertEqual({s for s in TWELVE if stacks.KNOWN_LIMITATIONS[s]}, {"ntcp", "ix"})
         # a DPDK stack without a daemon or a kernel socket: its one owner on CPU 0
         self.assertIn("ntcp", stacks.DPDK)
         self.assertNotIn("ntcp", stacks.KERNEL_SOCKETS)
@@ -137,8 +161,8 @@ class ConfigureTest(unittest.TestCase):
         self.addCleanup(patch.stop)
 
     def configure(self, stack, owners=1, requirements=()):
-        out = self.tmp / f"{stack}-{owners}"
-        out.mkdir()
+        # a directory of its own: a test may configure a stack and owner count more than once
+        out = Path(tempfile.mkdtemp(prefix=f"{stack}-{owners}-", dir=self.tmp))
         return native.configure(stack, owners, out, self.paths, "enp0s3", 5353, requirements)
 
     def test_every_stack(self):
@@ -155,6 +179,7 @@ class ConfigureTest(unittest.TestCase):
         self.assertIn('devices="0000:00:03.0"', text)
         self.assertIn("cpu=[0,1]", text)
         mtcp = self.configure("mtcp", 2)
+        self.assertIsNone(mtcp.ix)
         text = Path(mtcp.args[1]).read_text()
         self.assertIn("num_cores = 2\ncore_mask = 0003\n", text)
         self.assertIn(f"port = {native.MTCP_PORT}\n", text)
@@ -170,6 +195,66 @@ class ConfigureTest(unittest.TestCase):
         self.assertIn('"-a", "0000:00:03.0"', Path(demikernel.env["CONFIG_PATH"]).read_text())
         iip = self.configure("iip", 2)
         self.assertEqual(iip.args[:2], ["-l", "0,1"])
+
+    def test_ix_configuration_and_tcp_are_recorded(self):
+        # case.json's native.ix: the ix.cfg it runs with, parsed, and IX's TCP read from its sources
+        for owners in (1, 2, 4):
+            with self.subTest(owners=owners):
+                ix = self.configure("ix", owners)
+                config = dict(host_addr="198.18.0.1/24", gateway_addr="198.18.0.2", port=5353,
+                              devices="0000:00:03.0", cpu=list(range(owners)), batch=64,
+                              loader_path="/lib64/ld-linux-x86-64.so.2", send_buffer=524288, recv_buffer=524288,
+                              mtu=1500, rx_descriptor=1024, tx_descriptor=1024, maximum_flow=1024)
+                self.assertEqual(ix.to_json()["ix"]["config"], config)
+                self.assertEqual(native.parse_ix_cfg(Path(ix.args[1]).read_text()), config)
+                self.assertEqual(ix.to_json()["ix"]["tcp"], dict(
+                    source=native.IX_SOURCE, mss=1460, receive_window=524140, receive_window_scale=7,
+                    lwip_send_buffer=524288, socket_send_buffer=262140, initial_window=2920,
+                    congestion_control="reno", delayed_ack_us=100000, delayed_ack_bytes=2920, min_rto_us=100000,
+                    sack=False, tso=False, timestamps="if the peer's SYN carries them", nagle=False,
+                    tcp_nodelay_settable=False, reported_socket_buffers=1048576, rx_checksums_verified=False,
+                    paws=False, tx_copies=2, rx_copies=1, listen_backlog="listen()'s, then reset",
+                    native_listen_backlog=None, rss_flow_groups=512,
+                    rss_group_owner="j % owners"))
+        tcp = native.ix_tcp(dict(mtu=9000, recv_buffer=100000, send_buffer=65536, timestamp=1))
+        self.assertEqual((tcp["mss"], tcp["receive_window"], tcp["socket_send_buffer"], tcp["timestamps"]),
+                         (8960, 98560, 65536, "always"))
+        for bad in ("cpu=[0,1]\ncpu=[2]\n", "devices=0000:00:03.0\n", "mtu = 1500\n"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(stacks.StackError, "is not one new name=value"):
+                native.parse_ix_cfg(bad)
+
+    def test_ix_cpu_list_is_the_owners_cpus_ascending(self):
+        # owner i binds cpu[i] and, on SPDK, is the i-th lowest lcore of IX's EAL: the two agree only so
+        self.assertEqual(native.ix_owner_cpus([0, 1, 2, 3], [0, 1, 2, 3]), [0, 1, 2, 3])
+        for cpu, target in (([1, 0], [1, 0]), ([0, 1], [0, 1, 2]), ([0, 2], [0, 1]), ([0, 0], [0, 0])):
+            with self.subTest(cpu=cpu, target=target), self.assertRaisesRegex(
+                    stacks.StackError, "is not the owners' CPUs .+ ascending, each once"):
+                native.ix_owner_cpus(cpu, target)
+        # configure() refuses an ix.cfg whose cpu list is not the owners' CPUs ascending
+        real = stacks.roles
+        with mock.patch.object(native, "roles", lambda stack, owners: dict(real(stack, owners),
+                                                                           target=[3, 2, 1, 0])), \
+                self.assertRaisesRegex(stacks.StackError, r"IX's cpu list \[3, 2, 1, 0\] is not the owners' CPUs "
+                                       r"\[3, 2, 1, 0\] ascending"):
+            self.configure("ix", 4)
+
+    def test_the_ix_record_is_keyed_to_its_sources(self):
+        # the SHA-256 of IX_SOURCE_FILES' lines '<path> NUL <SHA-256> LF'; any other source is refused
+        root = self.tmp / "ix"
+        for name in native.IX_SOURCE_FILES:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(name)
+        expected = hashlib.sha256("".join(f"{name}\0{hashlib.sha256(name.encode()).hexdigest()}\n"
+                                          for name in native.IX_SOURCE_FILES).encode()).hexdigest()
+        self.assertEqual(native.ix_source(root), expected)
+        with self.assertRaisesRegex(stacks.StackError, f"IX's TCP sources .+ are {expected}, not {native.IX_SOURCE} "
+                                    "from which tests/stacks/native.py ix_tcp\\(\\) was read: read it again"):
+            native.check_ix_source(root)
+        with mock.patch.object(native, "IX_SOURCE", expected):
+            self.assertEqual(native.check_ix_source(root), expected)
+        (root / native.IX_SOURCE_FILES[0]).unlink()
+        with self.assertRaises(FileNotFoundError):
+            native.check_ix_source(root)
 
     def test_ntcp_configuration(self):
         # stacks/ntcp/include/ntcp_mux.h: socket-mux reads the file NTCP_MUX_CONFIG names
@@ -272,12 +357,17 @@ class ConfigureTest(unittest.TestCase):
         self.assertEqual(plain.to_json()["settings"], {})
         self.assertEqual(native.half_close_timers("vpp", ()), {})
         for stack in TWELVE:
-            if stack == "vpp":
+            if stack in ("vpp", "ix"):
                 continue
             with self.subTest(stack=stack):
                 self.assertEqual(native.required_settings(stack, required), {})
                 self.assertEqual(native.half_close_timers(stack, required), {})
                 self.assertEqual(self.configure(stack, 1, required).settings, {})
+        # IX is not shown to meet it: refused, never configured under-compliant
+        with self.assertRaisesRegex(stacks.StackError, "^ix is not shown to meet the workload's requirements: "
+                                    "half-closed-reclaimed-promptly: IX ends a fully closed connection in FIN_WAIT_2 "
+                                    "after TCP_FIN_WAIT_TIMEOUT, 20 s"):
+            self.configure("ix", 1, required)
         with self.assertRaisesRegex(stacks.StackError, "unknown requirements"):
             native.configure("vpp", 1, self.tmp, self.paths, "enp0s3", 5353, ("short-timers",))
 
@@ -299,12 +389,57 @@ class ConfigureTest(unittest.TestCase):
                                       status=ntcp.status, lcores="owners"))
         self.assertEqual(config["cpus"], stacks.roles("ntcp", 4)["target"])
         for stack in TWELVE:
-            if stack == "ntcp":
+            if stack in ("ntcp", "ix"):
                 continue
             with self.subTest(stack=stack):
                 self.assertEqual(native.required_settings(stack, required), {})
                 configured = self.configure(stack, 1, required)
                 self.assertEqual((configured.settings, configured.lcores), ({}, None))
+        # IX meets it with its own EAL's -l lcores: owner i on lcore cpu[i], recorded with the case
+        for owners in (1, 2, 4):
+            with self.subTest(ix=owners):
+                ix = self.configure("ix", owners, required)
+                self.assertEqual((ix.settings, ix.to_json()["requirements"]), ({}, [stacks.OWNERS_ON_EAL_LCORES]))
+                self.assertEqual(ix.to_json()["met"], {stacks.OWNERS_ON_EAL_LCORES: native.MEETS_HOW[
+                    ("ix", stacks.OWNERS_ON_EAL_LCORES)]})
+                self.assertTrue(ix.met[stacks.OWNERS_ON_EAL_LCORES].startswith("via its own EAL -l lcores"))
+                self.assertEqual(ix.ix["config"]["cpu"], stacks.roles("ix", owners)["target"])
+        self.assertEqual(self.configure("ix", 2).met, {})
+        self.assertEqual(self.configure("linux", 4, required).met, {})
+
+    def test_every_stack_stands_explicitly_to_every_requirement(self):
+        # (stack, requirement): settings of tests/stacks, as it is, or not shown to meet it (refused)
+        def standing(stack, requirement):
+            if requirement in native.REQUIRED_SETTINGS.get(stack, {}):
+                return "settings"
+            if stack in native.MEETS_AS_IS[requirement]:
+                return "as-is"
+            return "unmet" if requirement in native.UNMET.get(stack, {}) else None
+
+        expected = {(stack, requirement): "as-is" for stack in TWELVE for requirement in stacks.REQUIREMENTS}
+        expected.update({("vpp", stacks.HALF_CLOSED_RECLAIMED): "settings",
+                         ("ntcp", stacks.OWNERS_ON_EAL_LCORES): "settings",
+                         ("ix", stacks.HALF_CLOSED_RECLAIMED): "unmet"})
+        self.assertEqual({key: standing(*key) for key in expected}, expected)
+        self.assertEqual(native.unmet("ix", ()), {})
+        self.assertEqual(native.unmet("linux", tuple(stacks.REQUIREMENTS)), {})
+        self.assertEqual(list(native.unmet("ix", (stacks.OWNERS_ON_EAL_LCORES, stacks.HALF_CLOSED_RECLAIMED))),
+                         [stacks.HALF_CLOSED_RECLAIMED])
+        self.assertEqual(native.met("ix", tuple(stacks.REQUIREMENTS)),
+                         {stacks.OWNERS_ON_EAL_LCORES: native.MEETS_HOW[("ix", stacks.OWNERS_ON_EAL_LCORES)]})
+        # how a stack meets a requirement is only named of one that meets it as it is
+        with mock.patch.dict(native.MEETS_HOW, {("vpp", stacks.HALF_CLOSED_RECLAIMED): "x"}), \
+                self.assertRaisesRegex(stacks.StackError, "MEETS_HOW names .+vpp"):
+            native._standings()
+        with self.assertRaisesRegex(stacks.StackError, "unknown stack 'lwip'"):
+            native.unmet("lwip", ())
+        # a stack named twice, or nowhere, is refused when tests/stacks is read
+        for as_is in (native.MEETS_AS_IS[stacks.HALF_CLOSED_RECLAIMED] + ("vpp",),
+                      tuple(s for s in native.MEETS_AS_IS[stacks.HALF_CLOSED_RECLAIMED] if s != "linux")):
+            with self.subTest(as_is=as_is), \
+                    mock.patch.dict(native.MEETS_AS_IS, {stacks.HALF_CLOSED_RECLAIMED: as_is}), \
+                    self.assertRaisesRegex(stacks.StackError, "not in one"):
+                native._standings()
 
     def test_the_eal_lcores_the_shim_took(self):
         self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, native.NTCP_FLUSH,

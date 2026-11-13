@@ -30,6 +30,7 @@ from .nix import attribute
 from .plugin import Budget, Case
 from .process import require
 import stacks
+from stacks import native as stack_native
 
 HOST_TOOLS = ("qemu", "squashfsTools", "utilLinux", "iproute2", "kmod")
 # The guest's flamegraph tools (tests.profileTools), a root of the cases that record one.
@@ -139,10 +140,46 @@ def select(plugin, everything, backends):
     return [v for v in plugin.variants if v.name in names]
 
 
+def no_cases(variants, workers):
+    """The (variant, owner count) pairs of `variants` (per-owner ones) and `workers` that make no case:
+    counts the variant's stack neither serves nor must refuse (stacks.case_kind None)."""
+    return [(variant, owners) for variant in variants if variant.per_owner for owners in workers
+            if stacks.case_kind(variant.stack, owners) is None]
+
+
+def no_case_text(variant, owners):
+    stack = variant.stack
+    return (f"{variant.name}-{owners} ({stack} serves {list(stacks.supported_owners(stack))} owners, "
+            f"refuses {list(stacks.REFUSES[stack])})")
+
+
+def refused(plugin, variants, workers):
+    """The cases of `variants` and `workers` the plan refuses: those of each variant whose stack is not
+    shown to meet a workload requirement of the plugin (stacks.native.UNMET), never run under-compliant.
+    [dict(name=, variant=, owners=, requirements={requirement: why})], in the variants' order."""
+    found = []
+    for variant in variants:
+        reasons = stack_native.unmet(variant.stack, plugin.requirements)
+        if not reasons:
+            continue
+        counts = [n for n in workers if stacks.case_kind(variant.stack, n)] if variant.per_owner else [None]
+        found += [dict(name=variant.name if owners is None else f"{variant.name}-{owners}", variant=variant.name,
+                       owners=owners, requirements=reasons) for owners in counts]
+    return found
+
+
+def refused_text(case):
+    return f"REFUSED {case['name']}: " + "; ".join(f"{name}: {why}" for name, why in case["requirements"].items())
+
+
 def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repeats=1, open_loop_rps=None,
-               repeats_at=None, diagnostic=None):
+               repeats_at=None, diagnostic=None, everything=False):
     """The cases, each of the run's `diagnostic` (stacks.DIAGNOSTICS; a variant of a stack it does
-    not apply to is refused); with `flamegraphs`, those the plugin profiles (HostPlugin.flamegraph) record one;
+    not apply to is refused); an owner count of `workers` a selected variant's stack neither serves
+    nor must refuse (no_cases()) is refused, unless the selection is `everything` (--all), which
+    has no case of it (the plan names them: plan_json "no_case"); a variant whose stack is not shown
+    to meet the plugin's workload requirements has none either (the plan names them: refused());
+    with `flamegraphs`, those the plugin profiles (HostPlugin.flamegraph) record one;
     with `measure`, the serving cases the plugin measures (HostPlugin.measures) measure, with the
     run's `repeats`, `repeats_at` ({closed-loop concurrency: repeats}) and fixed `open_loop_rps`
     ({workload: rate}) of their load sweep, and a plugin that measures none of them, or has not a
@@ -160,8 +197,14 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
     unknown = [name for name in rates if name not in plugin.load_workloads]
     require(not unknown, f"--measure-open-loop-rps: {plugin.name} has no load workload "
             f"{', '.join(map(repr, unknown))} (workloads: {', '.join(plugin.load_workloads) or 'none'})")
+    missing = no_cases(variants, workers)
+    require(everything or not missing, f"{plugin.name}: no case of "
+            + ", ".join(no_case_text(variant, owners) for variant, owners in missing)
+            + ": select owner counts the stacks serve or must refuse")
     cases = []
     for variant in variants:
+        if stack_native.unmet(variant.stack, plugin.requirements):  # refused()
+            continue
         if not variant.per_owner:
             cases.append(Case(plugin.name, variant.name, variant, None, "serve",
                               stacks.native_owners(variant.stack, 1)))
@@ -172,7 +215,8 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
                 continue
             cases.append(Case(plugin.name, f"{variant.name}-{owners}", variant, owners,
                               kind, stacks.native_owners(variant.stack, owners)))
-    require(cases, f"{plugin.name}: no selected variant serves or must refuse owner counts {workers}")
+    require(cases, f"{plugin.name}: no selected variant serves or must refuse owner counts {workers}"
+            + "".join(f"; {refused_text(case)}" for case in refused(plugin, variants, workers)))
     cases = [replace(case, flamegraphs=bool(flamegraphs and plugin.flamegraph(case)),
                      measure=bool(measure and case.kind == "serve" and plugin.measures(case)),
                      diagnostic=stacks.diagnostic(diagnostic, case.stack)) for case in cases]
@@ -306,9 +350,11 @@ def case_root_keys(entries, keys):
     return out
 
 
-def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_type, measure=None):
+def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_type, measure=None, refused=(),
+              no_case=()):
     """The plan of the run's `build_type`; `measure` (the run's measure.settings()) only in a run
-    that measures. Each case carries its variant's build record."""
+    that measures. Each case carries its variant's build record. `refused` are the cases it refuses
+    (refused()), `no_case` the variants' owner counts of no case (no_case_text() of no_cases())."""
     flat = flat_entries(entries)
     host = sorted({flat[k]["drv"] for k in flat if k.startswith("host.")})
     listed = []
@@ -320,7 +366,7 @@ def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_t
     one_build_type([case["build"] for case in listed], f"{plugin.name}: the planned cases")
     diagnostic = one_diagnostic([case["diagnostic"] for case in listed], f"{plugin.name}: the planned cases")
     plan = dict(benchmark=plugin.name, kernel=kernel_version, workers=list(workers), build_type=build_type,
-                diagnostic=diagnostic, host_roots=host, cases=listed)
+                diagnostic=diagnostic, host_roots=host, cases=listed, refused=list(refused), no_case=list(no_case))
     if measure:
         plan["measure"] = dict(window=measure["window"], vcpus=list(measure["vcpus"]), emulator=measure["emulator"],
                                repeats=measure["repeats"], open_loop_rps=dict(measure["open_loop_rps"]))
@@ -342,6 +388,8 @@ def time_plan(plan, all_timeouts, total, build_seconds, image_seconds, measure_s
         owners = "-" if case["owners"] is None else str(case["owners"])
         lines.append(f"  {case['name']:<{width}}  {case['variant']:<12} {owners:<6}  {case['kind']:<6}  "
                      f"{t.plugin:>8}  {t.case:>6}  {len(case['roots'])}")
+    lines += [f"  {refused_text(case)}" for case in plan["refused"]]
+    lines += [f"  no case: {text}" for text in plan["no_case"]]
     lines.append(f"time plan per case: lease {LEASE_SECONDS} + boot <= {all_timeouts[0].boot if all_timeouts else 0} + guest "
                  f"(setup {GUEST_SETUP_SECONDS} + daemon {DAEMON_SECONDS} + plugin + cleanup {GUEST_CLEANUP_SECONDS} "
                  f"+ margin {AGENT_MARGIN_SECONDS}) + fetch {FETCH_SECONDS} + shutdown {SHUTDOWN_SECONDS} "

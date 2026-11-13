@@ -76,7 +76,7 @@ class HostPluginTest(unittest.TestCase):
         from harness import plugins
         from harness.plan import make_cases
         smoke = plugins.load("smoke")
-        cases = make_cases(smoke, smoke.variants, [1, 2, 4])
+        cases = make_cases(smoke, smoke.variants, [1, 2, 4], everything=True)
         self.assertEqual([(c.name, c.kind) for c in cases],
                          [("linux-1", "serve"), ("linux-2", "serve"), ("linux-4", "serve")])
         self.assertEqual(smoke.guest_config(cases[1], {})["max_owners"], 4)

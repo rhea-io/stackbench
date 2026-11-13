@@ -40,7 +40,7 @@ import manticore_workload as workload  # noqa: E402
 HOST = plugins.load("manticore")
 CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2])}
 # ... and the four-owner ones (linux-4, ntcp-4), for searchd's configuration
-CASES_4 = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [4])}
+CASES_4 = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [4], everything=True)}
 
 
 def body(rows, columns=("id",)):

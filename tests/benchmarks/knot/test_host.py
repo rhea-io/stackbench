@@ -68,9 +68,10 @@ class PlanTest(unittest.TestCase):
         refusals = sorted(c.name for c in cases if c.kind == "refuse")
         self.assertEqual(refusals, ["demikernel-2", "fstack-2"])
         self.assertTrue(all(c.native_owners == 1 for c in cases if c.kind == "refuse"))
-        # four owners: Linux's and ntcp's (tests/stacks), each serving with its owners
-        four = [c for c in planning.make_cases(self.knot, self.knot.variants, [4])]
+        # four owners: Linux's, IX's and ntcp's (tests/stacks), each serving with its owners
+        four = [c for c in planning.make_cases(self.knot, self.knot.variants, [4], everything=True)]
         self.assertEqual([(c.name, c.kind, c.native_owners) for c in four], [("linux-4", "serve", 4),
+                                                                              ("ix-4", "serve", 4),
                                                                               ("ntcp-4", "serve", 4)])
         self.assertEqual(self.knot.ports, (5353,))
         self.assertEqual(self.knot.guest_roots, ("guest",))
@@ -90,7 +91,7 @@ class PlanTest(unittest.TestCase):
             self.assertTrue(self.knot.guest_config(case, {})["capture"])
 
     def test_budgets_and_guest_configuration_carry_todays_workload(self):
-        cases = {c.name: c for c in planning.make_cases(self.knot, self.knot.variants, [1, 2, 4])}
+        cases = {c.name: c for c in planning.make_cases(self.knot, self.knot.variants, [1, 2, 4], everything=True)}
         for case in cases.values():
             budget = self.knot.budget(case)
             seconds = budget.seconds(case.kind)
@@ -120,7 +121,7 @@ class PlanTest(unittest.TestCase):
 class MeasureTest(unittest.TestCase):
     def setUp(self):
         self.knot = plugins.load("knot")
-        self.cases = {c.name: c for c in planning.make_cases(self.knot, self.knot.variants, [1, 2, 4])}
+        self.cases = {c.name: c for c in planning.make_cases(self.knot, self.knot.variants, [1, 2, 4], everything=True)}
         self.host = HostModule(type(self.knot).budget.__globals__)
 
     def test_serving_cases_measure_with_the_load_root(self):

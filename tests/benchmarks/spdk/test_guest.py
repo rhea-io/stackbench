@@ -34,7 +34,7 @@ guest_module = SimpleNamespace(**type(GUEST).server.__globals__)
 import spdk_client as client  # noqa: E402  (next to guest.py)
 
 HOST = plugins.load("spdk")
-CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4])}
+CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4], everything=True)}
 NQN = "nqn.2016-06.io.spdk:stackbench"
 
 # A fake nvmf_tgt_userspace: `--owners N --rpc-socket S --config C` (the listener, namespace and

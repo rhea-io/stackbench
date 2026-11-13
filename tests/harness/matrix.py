@@ -52,6 +52,7 @@ from .privilege import hand_back, reexec_argv, wait_host, write_manifest
 from .process import Cancelled, CleanupFailure, Commands, Failure, defer_cancellation, require, save
 from .vm import Vm, VmSpec, spec_from_system
 import stacks
+from stacks import native as stack_native
 
 KIND = "matrix"
 CASE_SCHEMA = "stackbench-tests-case-v1"
@@ -125,14 +126,19 @@ def prepare(args, root):
         sweep = dict(repeats=measure["repeats"], open_loop_rps=measure["open_loop_rps"],
                      repeats_at=measure.get("repeats_at")) if measure else {}
         cases = planning.make_cases(plugin, variants, workers, args.flamegraphs, measure is not None, **sweep,
-                                    diagnostic=args.diagnostic)
+                                    diagnostic=args.diagnostic, everything=args.all)
+        refused = planning.refused(plugin, variants, workers)
+        no_case = [planning.no_case_text(variant, owners) for variant, owners in planning.no_cases(variants, workers)]
+        if any(case.stack == "ix" for case in cases):
+            stack_native.check_ix_source(root / "stacks/ix")
         nix = Nix(commands, str(root), args.build_cores, args.build_timeout)
         kernel, version = select_kernel(nix.eval("tests.kernels"), args.kernel or nix.eval("tests.defaultKernel"))
         all_timeouts = [planning.timeouts(case, plugin.budget(case), args.boot_timeout) for case in cases]
         total = planning.matrix_seconds(all_timeouts, args.timeout)
         requests, per_case = planning.root_requests(plugin, cases, kernel)
         entries = planning.evaluate(nix, requests, build_type)
-        plan = planning.plan_json(plugin, version, workers, cases, entries, per_case, build_type, measure)
+        plan = planning.plan_json(plugin, version, workers, cases, entries, per_case, build_type, measure, refused,
+                                  no_case)
         if args.plan:
             if args.json:
                 print(json.dumps(plan, indent=2))
@@ -142,6 +148,8 @@ def prepare(args, root):
                                          measure_seconds))
             return 0
         save(out / "plan.json", plan)
+        for case in plan["refused"]:
+            log(planning.refused_text(case))
         if plan["diagnostic"]:
             log(planning.diagnostic_label(plan["diagnostic"]))
         profile = host.probe(args.pf, planning.GUEST_MEMORY_GIB)
@@ -223,6 +231,8 @@ def report(out, code):
     for case in summary["cases"]:
         log(f"{'PASS' if case['passed'] else 'FAIL'} {case['name']}{mark}"
             + ("" if case.get("run", True) else " (not run)"))
+    for case in summary["refused"]:
+        log(planning.refused_text(case))
     log(f"guest kernel {summary.get('kernel')}; cleanup {'passed' if summary['cleanup']['passed'] else 'FAILED'}"
         + (f"; stopped: {summary['stopped']}" if summary.get("stopped") else "")
         + f"; {'PASSED' if summary['passed'] else 'FAILED'}{mark} ({out})")
@@ -480,7 +490,7 @@ def summarize(manifest, records, cleanup, stopped):
               and not stopped and len(kernels) == 1)
     return dict(benchmark=manifest["benchmark"], kernel=sorted(kernels)[0] if len(kernels) == 1 else
                 (sorted(kernels) or None), build_type=manifest["build_type"], diagnostic=manifest["diagnostic"],
-                passed=passed, cases=cases,
+                passed=passed, cases=cases, refused=manifest["plan"]["refused"],
                 cleanup=cleanup, stopped=stopped,
                 pf=manifest["profile"]["pf"]["bdf"]) | (dict(measure=manifest["measure"]) if manifest.get("measure") else {})
 

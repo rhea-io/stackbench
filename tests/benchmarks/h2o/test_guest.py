@@ -34,7 +34,7 @@ import h2o_client as client  # noqa: E402  (next to guest.py)
 import h2o_documents as documents  # noqa: E402
 
 HOST = plugins.load("h2o")
-CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4])}
+CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4], everything=True)}
 COUNT = len(documents.manifest())
 
 # Xylem's send lag of a clean run.

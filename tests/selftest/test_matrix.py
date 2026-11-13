@@ -24,6 +24,7 @@ from harness import cli, matrix, measure as measure_module, plan as planning, pl
 from harness.plugin import Budget, HostPlugin, Variant
 from harness.process import Cancelled, CleanupFailure
 import stacks
+from stacks import StackError, native as stack_native
 
 KERNELS = {"6_12": "6.12.58", "6_6": "6.6.116"}
 CLEAN_EXIT = "import signal, sys, time; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
@@ -324,6 +325,53 @@ class MatrixTest(unittest.TestCase):
         self.stdout = stdout.getvalue()
         return code
 
+    def plan_of(self, json_output=False, **changes):
+        self.assertEqual(self.prepare(plan=True, json=json_output, pf=None, out=None, **changes), 0)
+        return json.loads(self.stdout) if json_output else self.stdout
+
+    def test_the_plan_names_the_owner_counts_of_no_case(self):
+        # every variant (--all): named; variants named (--backend): refused
+        self.assertEqual(self.plan_of(True, workers="1,2,4")["no_case"],
+                         ["fstack-4 (fstack serves [1] owners, refuses [2])"])
+        self.assertIn("  no case: fstack-4 (fstack serves [1] owners, refuses [2])\n", self.plan_of(workers="1,2,4"))
+        self.assertEqual(self.plan_of(True)["no_case"], [])
+        with self.assertRaisesRegex(Failure, "no case of fstack-4"):
+            self.prepare(plan=True, pf=None, out=None, all=False, backend=["linux,fstack"], workers="1,2,4")
+
+    def test_the_plan_and_summary_name_the_refused_cases_and_why(self):
+        class WithIx(FakeHostPlugin):
+            variants = FakeHostPlugin.variants + (Variant("ix", "ix", ("benchmarks", "fake", "ix")),)
+
+        self.host_plugin = WithIx()
+        why = stack_native.UNMET["ix"][stacks.HALF_CLOSED_RECLAIMED]
+        plan = self.plan_of(True, workers="1")
+        self.assertEqual(plan["refused"], [dict(name="ix-1", variant="ix", owners=1,
+                                                requirements={stacks.HALF_CLOSED_RECLAIMED: why})])
+        self.assertNotIn("ix-1", [c["name"] for c in plan["cases"]])
+        self.assertIn(f"  REFUSED ix-1: {stacks.HALF_CLOSED_RECLAIMED}: {why}\n", self.plan_of(workers="1"))
+        self.assertEqual(self.prepare(workers="1"), 0)
+        self.assertEqual(self.out("summary.json")["refused"], plan["refused"])
+        self.assertEqual(self.out("plan.json")["refused"], plan["refused"])
+        self.assertNotIn("ix-1", [c["name"] for c in self.out("summary.json")["cases"]])
+
+    def test_a_plan_with_an_ix_case_checks_the_ix_sources_its_record_was_read_from(self):
+        class OnlyIx(FakeHostPlugin):
+            variants = (Variant("ix", "ix", ("benchmarks", "fake", "ix")),)
+            requirements = ()
+
+        self.host_plugin = OnlyIx()
+        root = self.tmp / "repo/stacks/ix"
+        for name in stack_native.IX_SOURCE_FILES:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(name)
+        with self.assertRaisesRegex(StackError, "IX's TCP sources .+ read it again"):
+            self.prepare(plan=True, pf=None, out=None, workers="4")
+        with mock.patch.object(stack_native, "IX_SOURCE", stack_native.ix_source(root)):
+            self.assertIn("ix-4", [c["name"] for c in self.plan_of(True, workers="4")["cases"]])
+        # a plan without an ix case never reads them
+        self.host_plugin = FakeHostPlugin()
+        self.assertEqual(self.prepare(plan=True, pf=None, out=None), 0)
+
     def out(self, *parts):
         return json.loads((self.tmp / "out").joinpath(*parts).read_text())
 
@@ -338,7 +386,8 @@ class MatrixTest(unittest.TestCase):
                           ("fstack-1", 1, "serve", True), ("fstack-2", 2, "refuse", True)])
         self.assertTrue(summary["cleanup"]["passed"])
         plan = self.out("plan.json")
-        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "build_type", "diagnostic", "host_roots", "cases"})
+        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "build_type", "diagnostic", "host_roots", "cases",
+                                     "refused", "no_case"})
         # One build type, release by default: every root from its tree, every case with its variant's record.
         self.assertEqual((plan["build_type"], summary["build_type"]), ("release", "release"))
         self.assertTrue(self.nix.evaluated and all(a.startswith("buildTypes.release.") for a in self.nix.evaluated))
@@ -670,7 +719,8 @@ class MeasureTest(MatrixTest):
         self.assertNotIn("fstack-1 measures", text)
         # Without --measure the plan is as before, even of a plugin that measures.
         plan = json.loads(self.plan(json=True))
-        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "build_type", "diagnostic", "host_roots", "cases"})
+        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "build_type", "diagnostic", "host_roots", "cases",
+                                     "refused", "no_case"})
         self.assertEqual({k for c in plan["cases"] for k in c}, {"name", "variant", "owners", "kind", "roots", "build", "diagnostic"})
         self.assertNotIn("measure", self.plan())
 
@@ -1359,16 +1409,46 @@ class VariantRootsTest(unittest.TestCase):
         cases = planning.make_cases(FakeHostPlugin(), FakeHostPlugin.variants, [1], flamegraphs=True)
         self.assertFalse(any(c.flamegraphs for c in cases))
 
-    def test_an_owner_count_a_stack_neither_serves_nor_must_refuse_makes_no_case(self):
+    def test_an_owner_count_a_named_stack_neither_serves_nor_must_refuse_is_refused(self):
         host = FakeHostPlugin()
-        cases = planning.make_cases(host, host.variants, [1, 2, 4])
+        # variants named (--backend): the plan is refused, naming each such count and the stack's own
+        with self.assertRaisesRegex(Failure, "^fake: no case of fstack-4 \\(fstack serves \\[1\\] owners, refuses "
+                                    "\\[2\\]\\): select owner counts the stacks serve or must refuse$"):
+            planning.make_cases(host, host.variants, [1, 2, 4])
+        # every variant (--all): no case of it, which the plan names (no_cases())
+        cases = planning.make_cases(host, host.variants, [1, 2, 4], everything=True)
         self.assertEqual([(c.name, c.kind, c.native_owners) for c in cases],
                          [("stock", "serve", 1), ("linux-1", "serve", 1), ("linux-2", "serve", 2),
                           ("linux-4", "serve", 4), ("fstack-1", "serve", 1), ("fstack-2", "refuse", 1)])
+        self.assertEqual([planning.no_case_text(v, n) for v, n in planning.no_cases(host.variants, [1, 2, 4])],
+                         ["fstack-4 (fstack serves [1] owners, refuses [2])"])
+        self.assertEqual(planning.no_cases(host.variants, [1, 2]), [])
         # a selection without any case is refused, not run empty
         with self.assertRaisesRegex(Failure, "no selected variant serves or must refuse owner counts \\[4\\]"):
-            planning.make_cases(host, list(host.variants[2:]), [4])
+            planning.make_cases(host, list(host.variants[2:]), [4], everything=True)
         self.assertEqual(planning.parse_workers("1,2,4"), [1, 2, 4])
+
+    def test_a_stack_not_shown_to_meet_a_requirement_is_refused_with_why(self):
+        class WithIx(FakeHostPlugin):
+            variants = FakeHostPlugin.variants + (Variant("ix", "ix", ("benchmarks", "fake", "ix")),)
+
+        host = WithIx()
+        why = stack_native.UNMET["ix"][stacks.HALF_CLOSED_RECLAIMED]
+        cases = planning.make_cases(host, host.variants, [1, 2, 4], everything=True)
+        self.assertNotIn("ix", {c.stack for c in cases})
+        self.assertEqual(planning.refused(host, host.variants, [1, 2, 4]),
+                         [dict(name=f"ix-{n}", variant="ix", owners=n,
+                               requirements={stacks.HALF_CLOSED_RECLAIMED: why}) for n in (1, 2, 4)])
+        self.assertEqual(planning.refused(host, host.variants[:3], [1, 2]), [])
+        # only refused cases selected: no case, and why
+        with self.assertRaisesRegex(Failure, "no selected variant serves or must refuse owner counts \\[1\\]; "
+                                    "REFUSED ix-1: half-closed-reclaimed-promptly: IX ends a fully closed"):
+            planning.make_cases(host, [host.variants[3]], [1])
+        # a plugin without the requirement has the ix cases
+        host.requirements = ()
+        self.assertEqual([c.name for c in planning.make_cases(host, [host.variants[3]], [1, 2, 4])],
+                         ["ix-1", "ix-2", "ix-4"])
+        self.assertEqual(planning.refused(host, host.variants, [4]), [])
 
     def test_passthru_entries_are_validated(self):
         class Broken(self.Profiling):

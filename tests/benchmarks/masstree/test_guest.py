@@ -31,7 +31,7 @@ guest_module = SimpleNamespace(**type(GUEST).server.__globals__)
 import masstree_client as client  # noqa: E402  (next to guest.py)
 
 HOST = plugins.load("masstree")
-CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4])}
+CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4], everything=True)}
 
 # A fake mtd: `--threads=N --port=P` (N owners named in turn by the handshakes of the accepted
 # connections), a tree answering GET, PUT of column 0, REPLACE, REMOVE and SCAN as mtd does;

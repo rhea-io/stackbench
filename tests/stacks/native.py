@@ -26,14 +26,16 @@ sysctls (kernel_buffers(), read in every case: buffer_differences()), and
 which owner a TCP flow belongs to (flow_owner(), toeplitz()).
 """
 from dataclasses import dataclass, field
+import hashlib
 import json
 from pathlib import Path
 import re
 import time
 
 from . import (BROADCAST, CLIENT_ADDRESS, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, NETMASK, NTCP_IMMEDIATE_FLUSH,
-               OWNERS_ON_EAL_LCORES, PREFIX, SERVER_ADDRESS, SERVER_PCI, StackError, cpu_list, daemon_cpus, diagnostic as stack_diagnostic,
-               native_owners, require, requirements as declared_requirements, roles)
+               OWNERS_ON_EAL_LCORES, PREFIX, REQUIREMENTS, SERVER_ADDRESS, SERVER_PCI, STACKS, StackError, cpu_list,
+               daemon_cpus, diagnostic as stack_diagnostic, known, native_owners, require,
+               requirements as declared_requirements, roles)
 
 # mTCP finds its port by interface name, address and MAC: a dummy interface of
 # this name in the discovery namespace carries them while DPDK owns the VF.
@@ -68,13 +70,87 @@ VPP_TCP_STATES = {"closewait-time": "CLOSE_WAIT", "finwait2-time": "FIN_WAIT_2"}
 # (stacks.REQUIREMENTS) it does not meet as it is: {stack: {requirement:
 # {section: {name: value}}}}; VPP's "tcp" section goes into startup.conf as
 # `tcp { <name> <seconds> }`; ntcp's "shim" section goes into its NTCP_MUX_CONFIG
-# (stacks/ntcp/src/config.rs). Every other stack meets every requirement as it is.
+# (stacks/ntcp/src/config.rs).
 REQUIRED_SETTINGS = {
     "vpp": {HALF_CLOSED_RECLAIMED: {"tcp": {"closewait-time": HALF_CLOSED_SECONDS,
                                             "finwait2-time": HALF_CLOSED_SECONDS}}},
     # The shim's EAL gets an lcore per owner (config.rs Lcores), the default only its main one.
     "ntcp": {OWNERS_ON_EAL_LCORES: {"shim": {"lcores": "owners"}}},
 }
+# The stacks that meet a requirement as they are, without settings of tests/stacks.
+MEETS_AS_IS = {
+    HALF_CLOSED_RECLAIMED: ("linux", "gvisor", "mtcp", "tas", "caladan", "seastar", "iip", "fstack", "demikernel",
+                            "ntcp"),
+    OWNERS_ON_EAL_LCORES: ("linux", "gvisor", "ix", "mtcp", "tas", "caladan", "seastar", "vpp", "iip", "fstack",
+                           "demikernel"),
+}
+# How a stack meets a requirement as it is, where that rests on its configuration: recorded with every case
+# of a plugin declaring it (Native.met, case.json's native.met).
+MEETS_HOW = {
+    # IX's library starts EAL with -l cpu (stacks/ix/dp/core/dpdk.c dpdk_init), an lcore per configured CPU,
+    # lcore id = CPU; SPDK takes that EAL's lcores as its reactors (benchmarks/spdk/src/nvmf_main.c
+    # external_dpdk_init, refusing another count), reactor i the i-th lowest lcore
+    # (userspace_tcp.c ensure_thread_init_barrier over spdk_env_get_next_core, rte_get_next_lcore upward), and
+    # owner i binds IX's cpu[i] (frameworks/socket-mux/src/ix.c mux_thread_init -> ix_init_thread,
+    # dp/core/syscall.c kern_sys_query_gsbase); an EAL lcore registers as no other thread (syscall.c
+    # kern_sys_register_thread). Owner i is lcore i on its CPU because cpu is the owners' CPUs ascending
+    # (ix_owner_cpus(), checked by configure()).
+    ("ix", OWNERS_ON_EAL_LCORES): "via its own EAL -l lcores: cpu=[the owners' CPUs, ascending], owner i on lcore "
+                                  "cpu[i]",
+}
+# The stacks that are not shown to meet a requirement, and why: a case of such a stack for a plugin
+# declaring it is refused by the plan (plan.make_cases: the plan's "refused") and by configure(), never
+# run under-compliant.
+UNMET = {
+    "ix": {
+        HALF_CLOSED_RECLAIMED: (
+            "IX ends a fully closed connection in FIN_WAIT_2 after TCP_FIN_WAIT_TIMEOUT, 20 s "
+            "(stacks/ix/inc/lwip/lwip/tcp_impl.h; dp/net/tcp.c tcp_slowtmr), a compile-time constant no "
+            f"configuration sets, not within {HALF_CLOSED_SECONDS} s (a write-half-closed FIN_WAIT_2 and "
+            "CLOSE_WAIT it keeps without a timer)"),
+    },
+}
+
+
+def _standings():
+    """Every stack, for every requirement, in exactly one of REQUIRED_SETTINGS, MEETS_AS_IS and UNMET."""
+    for requirement in REQUIREMENTS:
+        for stack in STACKS:
+            where = [name for name, holds in (
+                ("REQUIRED_SETTINGS", requirement in REQUIRED_SETTINGS.get(stack, {})),
+                ("MEETS_AS_IS", stack in MEETS_AS_IS[requirement]),
+                ("UNMET", requirement in UNMET.get(stack, {}))) if holds]
+            require(len(where) == 1, f"{stack} stands to requirement {requirement} in {where or 'none'} of "
+                    "REQUIRED_SETTINGS, MEETS_AS_IS and UNMET, not in one")
+    strays = [key for key in MEETS_HOW if key[1] not in MEETS_AS_IS or key[0] not in MEETS_AS_IS[key[1]]]
+    require(not strays, f"MEETS_HOW names {strays}, which do not meet their requirement as they are")
+
+
+_standings()
+
+
+def ix_owner_cpus(cpu, target):
+    """IX's configured cpu list <cpu>, refused unless it is the owners' CPUs <target> (stacks.roles target)
+    ascending, each once: owner i binds cpu[i] (ix_init_thread) and, on SPDK, runs as the i-th lowest
+    lcore of IX's EAL (MEETS_HOW), the same CPU only so."""
+    require(list(cpu) == list(target) and list(target) == sorted(set(target)),
+            f"IX's cpu list {list(cpu)} is not the owners' CPUs {list(target)} ascending, each once: owner i "
+            "would not run on cpu[i] as EAL lcore i")
+    return list(cpu)
+
+
+def met(stack, requirements):
+    """{requirement: how} of the workload requirements <requirements> <stack> meets as it is where that rests
+    on its configuration (MEETS_HOW)."""
+    return {name: MEETS_HOW[(known(stack), name)] for name in declared_requirements(requirements)
+            if (stack, name) in MEETS_HOW}
+
+
+def unmet(stack, requirements):
+    """{requirement: why} of the workload requirements <requirements> (stacks.REQUIREMENTS names)
+    <stack> is not shown to meet (UNMET); empty for a stack that meets them all."""
+    reasons = UNMET.get(known(stack), {})
+    return {name: reasons[name] for name in declared_requirements(requirements) if name in reasons}
 # Stacks whose runtime a plugin's check may start on its own (probe_runtime()).
 PROBE_RUNTIMES = ("caladan",)
 # ntcp's status file, in the native configuration's directory, and its schema.
@@ -121,6 +197,120 @@ KERNEL_BUFFERS = dict(tcp_rmem="proc/sys/net/ipv4/tcp_rmem", tcp_wmem="proc/sys/
 KERNEL_TRIPLES = dict(send="tcp_wmem", receive="tcp_rmem")
 
 
+# IX's TCP as stacks/ix builds it (NO_DUNE, release: no counters to read it from at run time), for its
+# configuration's values (ix_tcp()): what every ix case records beside its parsed ix.cfg (Native.ix,
+# case.json's native.ix), read from these files of stacks/ix, whose contents IX_SOURCE pins
+# (ix_source()). A plan with an ix case is refused once they differ (check_ix_source()): the record is
+# read again, never assumed of another IX.
+IX_SOURCE_FILES = ("dp/core/cfg.c", "dp/core/dpdk.c", "dp/core/init.c", "dp/lwip/misc.c", "dp/net/ip.c",
+                   "dp/net/tcp.c", "dp/net/tcp_api.c", "dp/net/tcp_in.c", "dp/net/tcp_out.c", "inc/ix/ethfg.h",
+                   "inc/ix/ethqueue.h", "inc/lwip/lwip/opt.h", "inc/lwip/lwip/tcp_impl.h", "inc/lwip/lwipopts.h",
+                   "sockets/events.c", "sockets/internal.h", "sockets/kern.c", "sockets/sock.c")
+IX_SOURCE = "ce50235638e2fb8a39b43e585b71306ffedf58396badfd835d1d26f7197796cd"
+# ix.cfg's values as configure() writes them: strings quoted, lists of integers bracketed, integers.
+IX_CFG_LINE = re.compile(r'^([a-z_]+)=("[^"]*"|\[[0-9, ]*\]|-?[0-9]+)$')
+
+
+def ix_source(root):
+    """The SHA-256 of IX_SOURCE_FILES under <root> (stacks/ix of a checkout): of their lines
+    '<path> NUL <file's SHA-256 hex> LF' in IX_SOURCE_FILES' order."""
+    text = "".join(f"{name}\0{hashlib.sha256((Path(root) / name).read_bytes()).hexdigest()}\n"
+                   for name in IX_SOURCE_FILES)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def check_ix_source(root):
+    """Refuses an IX source <root> other than the one ix_tcp() was read from (IX_SOURCE)."""
+    found = ix_source(root)
+    require(found == IX_SOURCE, f"{root}: IX's TCP sources ({', '.join(IX_SOURCE_FILES)}) are {found}, not "
+            f"{IX_SOURCE} from which tests/stacks/native.py ix_tcp() was read: read it again")
+    return found
+
+
+def parse_ix_cfg(text):
+    """The values of an ix.cfg configure() wrote: {name: str, int or list of ints}; any other line is
+    refused."""
+    values = {}
+    for line in text.splitlines():
+        found = IX_CFG_LINE.match(line)
+        require(found and found.group(1) not in values, f"ix.cfg: line {line!r} is not one new name=value")
+        name, value = found.groups()
+        values[name] = (value[1:-1] if value.startswith('"') else
+                        [int(cpu) for cpu in value[1:-1].split(",") if cpu.strip()] if value.startswith("[")
+                        else int(value))
+    return values
+
+
+def ix_tcp(config):
+    """IX's effective TCP for its parsed configuration <config> (parse_ix_cfg()), as read from the
+    sources IX_SOURCE pins (stacks/ix, file:line at IX_SOURCE)."""
+    mss = config["mtu"] - 40
+    return dict(
+        source=IX_SOURCE,
+        # inc/lwip/lwipopts.h:64 TCP_MSS = mtu - 40 (1448 bytes of payload once timestamps are on)
+        mss=mss,
+        # lwipopts.h:65 TCP_WND = recv_buffer / TCP_MSS * TCP_MSS, fixed (no autotuning); :61-62 window
+        # scaling, shift 7, offered on a SYN-ACK only if the peer's SYN offered it (dp/net/tcp_out.c:792-798)
+        receive_window=config["recv_buffer"] // mss * mss,
+        receive_window_scale=7,
+        # lwipopts.h:63 TCP_SND_BUF = send_buffer: lwIP's own send window per connection
+        lwip_send_buffer=config["send_buffer"],
+        # sockets/internal.h:75-76 SND_BUF_SIZE: the socket's send buffer, send_buffer capped at 65535 * 4
+        socket_send_buffer=min(config["send_buffer"], 65535 * 4),
+        # dp/net/tcp_in.c:886,950: cwnd 1 at creation (dp/net/tcp.c:1596) becomes 2 MSS at the handshake
+        initial_window=2 * mss,
+        # tcp_in.c:1200-1232: fast retransmit at 3 duplicate ACKs, inflation beyond, recovery left at the first
+        # new ACK with cwnd = ssthresh (Reno: no NewReno partial-ACK retransmit, no limited transmit)
+        congestion_control="reno",
+        # inc/lwip/lwip/tcp_impl.h:625,642: a delayed ACK after 100 ms (ato unused), at once after 2 MSS
+        delayed_ack_us=100000,
+        delayed_ack_bytes=2 * mss,
+        # tcp_in.c:1245,1398, tcp.c:1196,1220: RTO max(100 ms, srtt + 4 rttvar), backed off per retransmit
+        min_rto_us=100000,
+        # tcp_in.c:1867-1935 tcp_parseopt reads EOL, NOP, MSS, window scale and timestamps only: no SACK
+        sack=False,
+        # dp/core/dpdk.c:109-113: TX offloads are the IPv4, UDP and TCP checksums: no TSO
+        tso=False,
+        # lwipopts.h:26 LWIP_TCP_TIMESTAMPS; tcp_in.c:1914-1929 on once the peer's SYN carries one; its own
+        # SYNs carry one only with the configuration's timestamp (tcp.c:923-924; dp/core/cfg.c:463-470
+        # default 0)
+        timestamps="always" if config.get("timestamp") else "if the peer's SYN carries them",
+        # dp/net/tcp_api.c:973,1148: Nagle off on every PCB; sockets/sock.c:557-558 TCP_NODELAY reads 1,
+        # sock.c:577-578 setting it does nothing
+        nagle=False,
+        tcp_nodelay_settable=False,
+        # sockets/sock.c:559-560: SO_RCVBUF and SO_SNDBUF read 1 MiB whatever the buffers are
+        reported_socket_buffers=1048576,
+        # inc/lwip/lwipopts.h:70-71 CHECKSUM_CHECK_IP/TCP 0: tcp_in.c:213-224's check is compiled out and
+        # dp/net/ip.c:94-146 ip_input checks none; the RX checksum offload is requested (dp/core/dpdk.c:99)
+        # but of an RX mbuf's ol_flags only RTE_MBUF_F_RX_RSS_HASH is read (inc/ix/ethqueue.h:82): a
+        # segment with a bad IP or TCP checksum is taken in
+        rx_checksums_verified=False,
+        # tcp_in.c:1926,1931: ts_recent is only written (and echoed, tcp_out.c:888), never compared with a
+        # segment's TSval: no PAWS (RFC 7323 section 5)
+        paws=False,
+        # TX: the application's bytes into the socket's send ring (sockets/sock.c:735-736, 805-806), which
+        # tcp_write references without copying (sockets/kern.c:196,202; dp/net/tcp_api.c:518 apiflags 0:
+        # PBUF_ROM, tcp_out.c:538,599; inc/lwip/lwip/opt.h:1295 LWIP_NETIF_TX_SINGLE_PBUF 0 forces no copy),
+        # then into a fresh mbuf per segment (tcp_api.c:1288-1290).
+        # RX: the TCP payload stays in its mbuf (dp/lwip/misc.c:96-101 PBUF_ROM; tcp_api.c:371,
+        # sockets/events.c:301) until the application's recv copies it out (sockets/sock.c:113)
+        tx_copies=2,
+        rx_copies=1,
+        # The listen backlog is listen()'s own: beyond it sockets/events.c:252-256 resets a connection
+        # (events.c:238 ix_tcp_close(handle, 1), dp/net/tcp_api.c:641 tcp_close_with_reset). lwIP's own
+        # TCP_DEFAULT_LISTEN_BACKLOG 255 (inc/lwip/lwip/opt.h:1105, tcp_api.c:744) is never enforced:
+        # TCP_LISTEN_BACKLOG is 0 (opt.h:1096), compiling out tcp_in.c:654-659's check, and
+        # dp/net/tcp.c:660 discards it
+        listen_backlog="listen()'s, then reset",
+        native_listen_backlog=None,
+        # dp/core/init.c:444-449: min(the port's RETA size, ETH_MAX_NUM_FG 512, inc/ix/ethfg.h:41) RSS flow
+        # groups (512 where it reports 1); the mlx5 VF reports 512. init.c:470: group j on owner j % owners
+        rss_flow_groups=512,
+        rss_group_owner="j % owners",
+    )
+
+
 @dataclass
 class Daemon:
     stack: str
@@ -152,12 +342,16 @@ class Native:
     lcores: str = None
     # The guest memory ntcp's buffers are sized from (ntcp_memory()); None on every other stack.
     memory: dict = None
+    # IX's parsed ix.cfg and effective TCP (dict(config=parse_ix_cfg(), tcp=ix_tcp())); None on every other stack.
+    ix: dict = None
+    # How it meets the declared requirements it meets as it is by its configuration (met()).
+    met: dict = field(default_factory=dict)
 
     def to_json(self):
         return dict(stack=self.stack, owners=self.owners, env=self.env, args=self.args, namespace=self.namespace,
                     kernel_address=self.kernel_address, files=self.files, requirements=self.requirements,
                     settings=self.settings, status=self.status, diagnostic=self.diagnostic, flush=self.flush,
-                    lcores=self.lcores, memory=self.memory,
+                    lcores=self.lcores, memory=self.memory, ix=self.ix, met=self.met,
                     daemon=None if self.daemon is None else dict(argv=self.daemon.argv, cpus=self.daemon.cpus))
 
 
@@ -218,13 +412,17 @@ def configure(stack, owners, out, paths, server_interface, port, requirements=()
     stack it does not apply to. ntcp's buffers are sized from the memory of
     the guest whose /proc/meminfo is <meminfo> (ntcp_memory(); None: MEMINFO)."""
     diagnostic = stack_diagnostic(diagnostic, stack)
+    missing = unmet(stack, requirements)
+    require(not missing, f"{stack} is not shown to meet the workload's requirements: "
+            + "; ".join(f"{name}: {why}" for name, why in missing.items()))
     settings = required_settings(stack, requirements)
     workers = native_owners(stack, owners)
     out = Path(out)
     runtime = paths.get("backendLibs")
     cpus = cpu_list(roles(stack, workers)["target"])
     native = Native(stack=stack, owners=workers, kernel_address=stack == "linux",
-                    requirements=declared_requirements(requirements), settings=settings, diagnostic=diagnostic)
+                    requirements=declared_requirements(requirements), settings=settings, diagnostic=diagnostic,
+                    met=met(stack, requirements))
 
     def write(name, text):
         path = out / name
@@ -253,6 +451,9 @@ rx_descriptor=1024
 tx_descriptor=1024
 maximum_flow=1024
 ''')
+        values = parse_ix_cfg(Path(config).read_text())
+        ix_owner_cpus(values["cpu"], roles(stack, workers)["target"])
+        native.ix = dict(config=values, tcp=ix_tcp(values))
         native.args = ["--config", config]
     elif stack == "mtcp":
         config = write("mtcp.conf", f'''io = dpdk

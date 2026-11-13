@@ -18,6 +18,7 @@ import unittest
 
 from selftest.support import ar_archive, elf_image
 from harness import load, plan as planning, plugins
+from harness.plugin import Case
 from harness.process import Failure
 import stacks
 from stacks import native as stack_native
@@ -51,7 +52,12 @@ class PlanTest(unittest.TestCase):
         self.assertEqual([v.name for v in self.plugin.variants], STACKS)
         self.assertEqual([v.attribute for v in self.plugin.variants], [("benchmarks", "haproxy", s) for s in STACKS])
         cases = planning.make_cases(self.plugin, self.plugin.variants, [1, 2])
-        self.assertEqual(len(cases), 22)
+        # IX is not shown to reclaim half-closed connections promptly: refused, with why
+        self.assertEqual(len(cases), 20)
+        self.assertNotIn("ix", {c.stack for c in cases})
+        why = {stacks.HALF_CLOSED_RECLAIMED: stack_native.UNMET["ix"][stacks.HALF_CLOSED_RECLAIMED]}
+        self.assertEqual(planning.refused(self.plugin, self.plugin.variants, [1, 2]),
+                         [dict(name=f"ix-{n}", variant="ix", owners=n, requirements=why) for n in (1, 2)])
         refused = sorted(c.name for c in cases if c.kind == "refuse")
         self.assertEqual(refused, sorted(f"{s}-2" for s in STACKS if 2 not in stacks.supported_owners(s)))
         self.assertEqual(refused, ["demikernel-2", "fstack-2"])
@@ -115,7 +121,7 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(checks[checks.index("restart-exchange") + 1:][:2], ["restart-snapshot", "restart-stop"])
             self.assertEqual(h.checks(stack)["restart-snapshot"], h.STEP_SECONDS + stack_native.NTCP_SNAPSHOT_SECONDS)
             self.assertEqual(h.checks(stack)["first-launch-status"], h.STEP_SECONDS)
-        cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [1, 2, 4])}
+        cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [1, 2, 4], everything=True)}
         self.assertEqual(sorted(name for name in cases if name.startswith("ntcp")), ["ntcp-1", "ntcp-2", "ntcp-4"])
         self.assertTrue(all(cases[name].kind == "serve" for name in ("ntcp-1", "ntcp-2", "ntcp-4")))
         self.assertEqual(self.plugin.budget(cases["ntcp-4"]).seconds("serve"),
@@ -125,7 +131,7 @@ class PlanTest(unittest.TestCase):
     def test_measured_cases_sweep_two_h2o_documents_through_the_load_frontend(self):
         h = self.host
         p = peer()
-        cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [4])}
+        cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [4], everything=True)}
         linux = cases["linux-4"]
         self.assertTrue(self.plugin.measures(linux))
         self.assertEqual(self.plugin.load_workloads, ("small", "16k"))
@@ -326,6 +332,9 @@ class BuildTest(unittest.TestCase):
         self.plugin = plugins.load("haproxy")
         self.host = SimpleNamespace(**type(self.plugin).budget.__globals__)
         self.cases = {c.name: c for c in planning.make_cases(self.plugin, self.plugin.variants, [1, 2])}
+        # ix's cases are refused (HALF_CLOSED_RECLAIMED), its variant's build identity is still checked
+        ix = next(v for v in self.plugin.variants if v.stack == "ix")
+        self.cases.update({f"ix-{n}": Case(self.plugin.name, f"ix-{n}", ix, n, "serve", n) for n in (1, 2)})
         self.default_nix = self.tmp / "default.nix"
         self.default_nix.write_text(DEFAULT_NIX)
         self.root = self.tmp / "guest-root"

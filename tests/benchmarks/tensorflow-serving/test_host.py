@@ -40,10 +40,11 @@ class PlanTest(unittest.TestCase):
         self.assertEqual([c.name for c in cases if c.kind == "refuse"], ["fstack-2", "demikernel-2"])
         flames = [c.name for c in cases if c.flamegraphs]
         self.assertEqual(flames, ["stock"] + [f"{s}-1" for s in TWELVE])
-        # four owners: Linux and ntcp serve them, every other stack makes no case of them
-        four = planning.make_cases(PLUGIN, PLUGIN.variants, [4])
+        # four owners: Linux, IX and ntcp serve them, every other stack makes no case of them
+        four = planning.make_cases(PLUGIN, PLUGIN.variants, [4], everything=True)
         self.assertEqual([(c.name, c.kind, c.native_owners) for c in four],
-                         [("stock", "serve", 1), ("linux-4", "serve", 4), ("ntcp-4", "serve", 4)])
+                         [("stock", "serve", 1), ("linux-4", "serve", 4), ("ix-4", "serve", 4),
+                          ("ntcp-4", "serve", 4)])
         stock = cases[0]
         self.assertEqual((stock.owners, stock.stack, stock.native_owners, stock.variant.attribute),
                          (None, "linux", 1, ("benchmarks", "tensorflow-serving", "stock")))
@@ -98,9 +99,9 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(PLUGIN.case_roots(cases["linux-1"]), ("guest", "model", "client"))
 
     def test_measure(self):
-        cases = {c.name: c for c in planning.make_cases(PLUGIN, PLUGIN.variants, [1, 4], measure=True)}
+        cases = {c.name: c for c in planning.make_cases(PLUGIN, PLUGIN.variants, [1, 4], everything=True, measure=True)}
         self.assertEqual(sorted(name for name, c in cases.items() if c.measure),
-                         sorted(["stock", "linux-4", "ntcp-4"] + [f"{s}-1" for s in TWELVE]))
+                         sorted(["stock", "linux-4", "ix-4", "ntcp-4"] + [f"{s}-1" for s in TWELVE]))
         self.assertEqual(PLUGIN.load_workloads, ("one", "ten"))
         measured = cases["ntcp-4"]
         self.assertEqual(PLUGIN.case_roots(measured), ("guest", "model", "client", "load"))

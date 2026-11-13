@@ -31,7 +31,7 @@ guest_module = SimpleNamespace(**type(GUEST).server.__globals__)
 import memcached_client as client  # noqa: E402  (next to guest.py)
 
 HOST = plugins.load("memcached")
-CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4])}
+CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4], everything=True)}
 
 # A fake memcached: `-U 0 -l H -p P -t N -m M [-u root]`, N owners serving the accepted connections
 # in turn (stats conns names them, stats owners counts them), each connection's protocol fixed by its first byte, the text

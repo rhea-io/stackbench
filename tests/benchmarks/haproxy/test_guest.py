@@ -283,6 +283,12 @@ class HooksTest(ContextTest):
         for variant in HOST.variants:
             for owners in (1, 2):
                 stack = variant.stack
+                if stack_native.unmet(stack, HOST.requirements):
+                    # not shown to meet HAProxy's requirements (ix): configure() refuses it, never serves
+                    with self.assertRaisesRegex(stacks.StackError, f"^{stack} is not shown to meet"):
+                        stack_native.configure(stack, owners, self.tmp, {}, "enp0s3", HOST.ports[0],
+                                               HOST.requirements)
+                    continue
                 with self.subTest(stack=stack, owners=owners):
                     directory = self.tmp / f"native-{stack}-{owners}"
                     directory.mkdir()

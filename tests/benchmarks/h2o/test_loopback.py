@@ -32,7 +32,7 @@ class LoopbackTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.host = plugins.load("h2o")
-        self.cases = {c.name: c for c in make_cases(self.host, self.host.variants, [1, 2, 4])}
+        self.cases = {c.name: c for c in make_cases(self.host, self.host.variants, [1, 2, 4], everything=True)}
         self.module = f"{ENV['guest_root']}/share/stackbench-plugin/guest.py"
         self.manifest = json.loads((Path(ENV["workload"]) / "documents.json").read_text())
 

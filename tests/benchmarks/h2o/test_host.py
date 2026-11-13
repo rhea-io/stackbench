@@ -24,15 +24,15 @@ MUX = ["mux_epoll_wait", "stack_workers_start", "stack_controller_run"]
 
 class PlanTest(unittest.TestCase):
     def test_cases(self):
-        cases = planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4], flamegraphs=True)
+        cases = planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4], everything=True, flamegraphs=True)
         names = [c.name for c in cases]
         self.assertEqual(names, [f"{s}-{n}" for s in stacks.STACKS for n in (1, 2, 4)
                                  if stacks.case_kind(s, n) is not None])
-        self.assertEqual(len(names), 26)
+        self.assertEqual(len(names), 27)
         refused = ["fstack-2", "demikernel-2"]
         self.assertEqual([c.name for c in cases if c.kind == "refuse"], refused)
         self.assertEqual({c.kind for c in cases if c.name not in refused}, {"serve"})
-        self.assertEqual([c.name for c in cases if c.owners == 4], ["linux-4", "ntcp-4"])
+        self.assertEqual([c.name for c in cases if c.owners == 4], ["linux-4", "ix-4", "ntcp-4"])
         self.assertFalse(any(c.flamegraphs for c in cases))
         for case in cases:
             self.assertEqual(case.variant.attribute, ("benchmarks", "h2o", case.variant.name))
@@ -65,7 +65,7 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(per_case[case.name][-3:], ["plugin.guest", "plugin.workload", f"variant.{case.variant.name}"])
 
     def test_measure_cases(self):
-        cases = planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4], measure=True)
+        cases = planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4], everything=True, measure=True)
         for case in cases:
             self.assertEqual(case.measure, case.kind == "serve")
             self.assertEqual(PLUGIN.case_roots(case), ("guest", "workload", "load") if case.measure
@@ -147,7 +147,7 @@ class BuildIdentityTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         PLUGIN.identities.clear()
         PLUGIN.verified.clear()
-        self.cases = {c.name: c for c in planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4])}
+        self.cases = {c.name: c for c in planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4], everything=True)}
         guest, workload = self.tmp / "guest", self.tmp / "workload"
         (guest / "share/stackbench-plugin").mkdir(parents=True)
         (guest / "bin").mkdir()

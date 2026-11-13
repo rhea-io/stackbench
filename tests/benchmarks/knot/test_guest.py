@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 DIAGNOSTIC = "Knot worker lifecycle failed: start/join=-22 network=0"
 CONFIG = dict(idle_ms=700, max_clients=16, churn=0, churn_seconds=600, client_seconds=120, stop_seconds=20, build=None)
 HOST = plugins.load("knot")
-CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4])}
+CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4], everything=True)}
 sys.path.insert(0, str(HERE))
 import knot_load  # noqa: E402  (next to guest.py)
 SEND_LAG = dict(sample_count=10, mean_us=3.0, p99_us=9.0, max_us=12.0, late_threshold_us=100.0)

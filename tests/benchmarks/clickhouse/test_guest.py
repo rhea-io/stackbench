@@ -34,7 +34,7 @@ guest_module = SimpleNamespace(**type(GUEST).server.__globals__)
 import clickhouse_client as client  # noqa: E402  (next to guest.py)
 
 HOST = plugins.load("clickhouse")
-CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4])}
+CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4], everything=True)}
 
 # What Xylem 4d71bc9 sent (as xylem 0.1.0) to a server replaying testdata/hello.bin and
 # select_one.bin, for database "bench" and the query "SELECT 1" with settings { max_threads = 1 }.
