@@ -1,0 +1,41 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 361  of event 'cpu-clock:u' (time slices: 1794608024.042062,1794608030.042065)
+# Event count (approx.): 723446888
+#
+# Overhead       Samples  Shared Object     Symbol
+# ........  ............  ................  .................................................................................................................................................................................................................................................
+#
+    23.82%            86  mtd               [.] Masstree::unlocked_tcursor<Masstree::default_query_table_params>::find_unlocked(threadinfo&) [clone .isra.0]
+    16.07%            58  libc.so.6         [.] __send
+    11.08%            40  mtd               [.] msgpack::streaming_parser::consume(unsigned char const*, unsigned char const*, lcdf::String const&)
+     7.76%            28  mtd               [.] tcp_threadfunc(stack_worker*, void*)
+     7.48%            27  libc.so.6         [.] __libc_recv
+     4.16%            15  libc.so.6         [.] __GI___pthread_disable_asynccancel
+     3.88%            14  mtd               [.] kvflush(kvout*)
+     3.88%            14  mtd               [.] msgpack::unparser<kvout>::operator<<(lcdf::Json const&) [clone .isra.0]
+     3.88%            14  mtd               [.] onego(query<value_bag<unsigned short> >&, lcdf::Json&, lcdf::Str, threadinfo&)
+     3.60%            13  mtd               [.] conn::hard_check(int)
+     2.49%             9  mtd               [.] Masstree::tcursor<Masstree::default_query_table_params>::find_locked(threadinfo&) [clone .isra.0]
+     1.94%             7  libc.so.6         [.] __GI___pthread_enable_asynccancel
+     1.94%             7  mtd               [.] lcdf::Json::clear()
+     1.39%             5  libc.so.6         [.] __memmove_evex_unaligned_erms
+     1.11%             4  libc.so.6         [.] epoll_wait
+     1.11%             4  mtd               [.] lcdf::Json::resize(int)
+     1.11%             4  mtd               [.] lcdf::Json::uniqueify_array_insert(bool, int)
+     0.83%             3  mtd               [.] mux_send
+     0.55%             2  mtd               [.] Masstree::tcursor<Masstree::default_query_table_params>::make_new_layer(threadinfo&) [clone .isra.0]
+     0.55%             2  mtd               [.] mux_recv
+     0.28%             1  libc.so.6         [.] __memcmp_evex_movbe
+     0.28%             1  libjemalloc.so.2  [.] malloc
+     0.28%             1  mtd               [.] lcdf::Json::deref()
+     0.28%             1  mtd               [.] msgpack::format::write_string(char*, char const*, int)
+     0.28%             1  mtd               [.] result_t query<value_bag<unsigned short> >::run_put<Masstree::basic_table<Masstree::default_query_table_params> >(Masstree::basic_table<Masstree::default_query_table_params>&, lcdf::Str, lcdf::Json const*, lcdf::Json const*, threadinfo&)
+
+
+#
+# (Tip: To show time in nanoseconds in record/report add --ns)
+#

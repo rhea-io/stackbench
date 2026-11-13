@@ -1,0 +1,53 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 600  of event 'cpu-clock:u'
+# Event count (approx.): 600600600
+#
+# Overhead       Samples  Shared Object      Symbol
+# ........  ............  .................  .........................................................................................................................................................................................................
+#
+    26.50%           159  libc.so.6          [.] __syscall_cancel_arch_end
+    11.67%            70  xylem-echo-server  [.] _RINvNtNtNtCsiaenR2C1gHV_5tokio7runtime4task3raw4pollINtNtNtB6_8blocking4task12BlockingTaskNCNvMNtNtNtB6_9scheduler12multi_thread6workerNtB1v_6Launch6launch0ENtNtBT_8schedule16BlockingScheduleEB8_
+    10.00%            60  xylem-echo-server  [.] _RNCNCNvCs6Z317BXdTMk_17xylem_echo_server10run_server0s2_0B5_
+     8.17%            49  xylem-echo-server  [.] _RNvMs0_NtNtNtCsiaenR2C1gHV_5tokio7runtime2io12registrationNtB5_12Registration10poll_ready
+     4.83%            29  libc.so.6          [.] recv
+     4.67%            28  libc.so.6          [.] send
+     4.00%            24  xylem-echo-server  [.] _RINvNtNtNtCsiaenR2C1gHV_5tokio7runtime4task3raw4pollNCNCNvCs6Z317BXdTMk_17xylem_echo_server10run_server0s2_0INtNtCsgFX3jaOk65H_5alloc4sync3ArcNtNtNtNtB6_9scheduler12multi_thread6handle6HandleEEBU_
+     3.83%            23  xylem-echo-server  [.] _RNvNtNtNtCsiaenR2C1gHV_5tokio7runtime4task5waker11wake_by_val
+     3.33%            20  xylem-echo-server  [.] _RNvMs_NtNtNtCsiaenR2C1gHV_5tokio7runtime2io12scheduled_ioNtB4_11ScheduledIo4wake
+     2.83%            17  xylem-echo-server  [.] _RNvMs_NtNtNtNtCsiaenR2C1gHV_5tokio7runtime9scheduler12multi_thread6workerNtB4_7Context8run_task
+     2.67%            16  xylem-echo-server  [.] _RNvMNtNtNtCsiaenR2C1gHV_5tokio7runtime2io6driverNtB2_6Driver4turn
+     2.33%            14  [vdso]             [.] 0x0000000000000c49
+     2.17%            13  xylem-echo-server  [.] _RNvNtNtNtCsiaenR2C1gHV_5tokio7runtime4task5waker11clone_waker
+     1.50%             9  xylem-echo-server  [.] _RNvMs_NtNtNtNtCsiaenR2C1gHV_5tokio7runtime9scheduler12multi_thread6workerNtB4_7Context13park_internal
+     1.33%             8  xylem-echo-server  [.] _RNvMs1_NtNtCsiaenR2C1gHV_5tokio7process3impNtB5_17GlobalOrphanQueue12reap_orphans
+     1.17%             7  libm.so.6          [.] __ieee754_pow_fma
+     1.17%             7  xylem-echo-server  [.] _RNvMs2_NtNtNtNtCsiaenR2C1gHV_5tokio7runtime9scheduler12multi_thread6workerNtNtB7_6handle6Handle19notify_parked_local
+     1.17%             7  xylem-echo-server  [.] _RNvMs_NtNtCsiaenR2C1gHV_5tokio7runtime4timeNtNtB4_6handle6Handle15process_at_time
+     1.00%             6  xylem-echo-server  [.] _RNCNvMs2_NtNtNtNtCsiaenR2C1gHV_5tokio7runtime9scheduler12multi_thread6workerNtNtB9_6handle6Handle13schedule_task0Bf_
+     1.00%             6  xylem-echo-server  [.] _RNvNtNtNtNtCs8ZKwes1zzDd_3std3sys2io5error4unix17decode_error_kind.1081
+     0.67%             4  libc.so.6          [.] clock_gettime@@GLIBC_2.17
+     0.50%             3  xylem-echo-server  [.] _RNvMNtNtNtNtCs8ZKwes1zzDd_3std3sys3pal4unix4timeNtB2_8Timespec3now
+     0.50%             3  xylem-echo-server  [.] _RNvMs2_NtNtNtNtCsiaenR2C1gHV_5tokio7runtime9scheduler12multi_thread6workerNtNtB7_6handle6Handle13schedule_task
+     0.33%             2  libc.so.6          [.] __errno_location
+     0.33%             2  libc.so.6          [.] __syscall_cancel_arch_start
+     0.33%             2  xylem-echo-server  [.] _RNvMNtNtCsiaenR2C1gHV_5tokio7runtime4timeNtB2_6Driver13park_internal
+     0.33%             2  xylem-echo-server  [.] _RNvMs0_NtNtNtNtCsiaenR2C1gHV_5tokio7runtime9scheduler12multi_thread4parkNtB5_8Unparker6unpark
+     0.17%             1  [vdso]             [.] __vdso_clock_gettime
+     0.17%             1  [vdso]             [.] 0x0000000000000bf0
+     0.17%             1  [vdso]             [.] 0x0000000000000c1b
+     0.17%             1  [vdso]             [.] 0x0000000000000c69
+     0.17%             1  [vdso]             [.] 0x0000000000000c7f
+     0.17%             1  [vdso]             [.] 0x0000000000000cbb
+     0.17%             1  libc.so.6          [.] epoll_wait
+     0.17%             1  libm.so.6          [.] pow@@GLIBC_2.29
+     0.17%             1  xylem-echo-server  [.] _RINvNtNtNtCsiaenR2C1gHV_5tokio7runtime4task3raw8scheduleINtNtCsgFX3jaOk65H_5alloc4sync3ArcNtNtNtNtB6_9scheduler12multi_thread6handle6HandleEECs6Z317BXdTMk_17xylem_echo_server
+     0.17%             1  xylem-echo-server  [.] _RNvMNtNtCsiaenR2C1gHV_5tokio7runtime6signalNtB2_6Driver7process
+
+
+#
+# (Tip: Print event counts in machine readable CSV format with: perf stat -x\;)
+#

@@ -1,0 +1,20 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 1K of event 'cpu-clock'
+# Event count (approx.): 3817635240
+#
+# Overhead       Samples      Pid:Command
+# ........  ............  ...............
+#
+    44.78%           853    33515:sh
+    44.15%           841    59366:dd
+    10.81%           206    59023:python3
+     0.26%             5   189122:searchd
+
+
+#
+# (Tip: To show IPC for sampling periods use perf record -e '{cycles,instructions}:S' and then browse context)
+#

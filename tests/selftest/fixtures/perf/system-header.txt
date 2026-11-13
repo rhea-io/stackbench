@@ -1,0 +1,4 @@
+# perf version : 6.12.58
+# time of first sample : 1794609117.444834
+# time of last sample : 1794609121.260465
+# sample duration :   3815.630 ms

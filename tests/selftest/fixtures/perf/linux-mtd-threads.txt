@@ -1,0 +1,17 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 361  of event 'cpu-clock:u' (time slices: 1794608024.042062,1794608030.042065)
+# Event count (approx.): 723446888
+#
+# Overhead       Samples      Pid:Command
+# ........  ............  ...............
+#
+   100.00%           361     7017:mtd
+
+
+#
+# (Tip: To show time in nanoseconds in record/report add --ns)
+#
