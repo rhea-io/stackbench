@@ -4,6 +4,7 @@ dnspython); knot_client.py adds the DNS protocol checks on top."""
 import errno
 import select
 import socket
+import sys
 import time
 
 # Today's workload (moved from benchmarks/knot/tests/mlx5_client.py, unchanged).
@@ -18,6 +19,28 @@ def require(value, message):
         raise AssertionError(message)
 
 
+def open_connection(address, timeout):
+    """socket.create_connection for an IP literal `address` (host, port), except that a connect
+    that times out first names, on stderr, the local address and port its SYN came from
+    (diagnosis of a churn connection the server never answered)."""
+    host, port = address
+    sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(timeout)
+        started = time.time()
+        try:
+            sock.connect((host, port))
+        except TimeoutError:
+            local = sock.getsockname()
+            print(f"knot_peer: connect from {local[0]}:{local[1]} to {host}:{port} timed out after {timeout} s, "
+                  f"started at {started:.6f} (wall clock)", file=sys.stderr, flush=True)
+            raise
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
 def connect_peer(address, port, deadline=None, source=None):
     """A connection to the server from `source` (the client VF's address). With a
     deadline (the churn), waits out a temporary lack of ephemeral ports."""
@@ -25,7 +48,7 @@ def connect_peer(address, port, deadline=None, source=None):
         remaining = 3 if deadline is None else deadline - time.monotonic()
         require(remaining > 0, "Seastar churn deadline waiting for client port")
         try:
-            sock = socket.create_connection((address, port), timeout=min(3, remaining))
+            sock = open_connection((address, port), timeout=min(3, remaining))
         except OSError as error:
             # Normal active close can occupy every peer ephemeral port in
             # TIME_WAIT. Wait for Linux to release them, without changing close

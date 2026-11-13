@@ -39,6 +39,9 @@ CLIENT_PORTS, TIME_WAIT_SECONDS, CHURN_MARGIN = 60999 - 32768 + 1, 60, 1.25
 # TIME-WAIT and a margin for its timer).
 CLIENT_TIME_WAIT_SECONDS = TIME_WAIT_SECONDS + 5
 CLIENT_SECONDS = 120
+# Diagnosis, opt-in: with this set to 1 on the host, the client phase runs under a headers-only
+# capture of the client VF (guest.py).
+CAPTURE_ENV = "STACKBENCH_KNOT_CAPTURE"
 STOP_SECONDS = 20
 # The measurement's launch: room for every connection of a sweep's point on one owner (ntcp
 # admits stacks.native's NTCP_MAX_CONNECTIONS, 1024, per owner), never idle-closed within a run.
@@ -159,7 +162,8 @@ class KnotPlugin(HostPlugin):
     def guest_config(self, case, built):
         config = dict(idle_ms=IDLE_MS, max_clients=MAX_CLIENTS, churn=churn(case), churn_seconds=churn_seconds(case),
                       client_seconds=self.client_seconds(case), stop_seconds=STOP_SECONDS,
-                      build=self.identities.get(case.name))
+                      build=self.identities.get(case.name),
+                      capture=os.environ.get(CAPTURE_ENV) == "1")
         if case.measure:
             config.update(measure=load.settings(case.measure_repeats, dict(case.open_loop_rps),
                                                 dict(case.measure_repeats_at)),

@@ -573,6 +573,59 @@ class MeasureTest(unittest.TestCase):
         self.plugin.client(ctx)
         self.assertTrue(before <= ctx.knot["client_ended_monotonic"] <= time.monotonic())
 
+    def client_phase(self, capture):
+        """client() of an ntcp-1 case with the capture on or off: (ctx, events, snapshot mock)."""
+        (self.tmp / "client").mkdir()
+        ctx = FakeContext(self.tmp / "client", stack="ntcp", owners=1, config=dict(capture=capture),
+                          native=dict(env={}, args=[], status=str(self.tmp / "client-status.json")))
+        Path(ctx.native["status"]).write_text(json.dumps(ntcp_status(1, token="ntcp-1-before-client")))
+        ctx.server_address, ctx.client_address = "198.18.0.1", "198.18.0.2"
+        ctx.client_interface = "enp0s4"
+        ctx.knot = dict(owners=dict(requested=1, ready=1))
+        events, capture_proc = [], FakeProc()
+        ctx.client_argv = lambda argv, cpus=None: events.append(("argv", cpus, argv)) or argv
+
+        def start(argv, name):
+            log = ctx.work / f"{name}.log"
+            log.write_text("tcpdump: listening on enp0s4\n")
+            events.append(("start", name))
+            return capture_proc, log
+
+        def wait(proc, seconds):
+            self.assertIs(proc, capture_proc)
+            events.append(("wait", seconds))
+            return 0
+
+        ctx.start, ctx.wait = start, wait
+        ctx.signal = lambda proc, sig: events.append(("signal", sig))
+        ctx.run = lambda argv, name, seconds: events.append(("run", name)) or (0, "")
+        with patch.object(stacks.native, "snapshot", return_value=(None, [], 0.01)) as snapshot:
+            self.plugin.client(ctx)
+        return ctx, events, snapshot
+
+    def test_the_client_phase_runs_under_the_capture_when_asked(self):
+        ctx, events, snapshot = self.client_phase(True)
+        snapshot.assert_called_once_with(ctx.native, "ntcp-1-before-client")
+        self.assertEqual(ctx.knot["before_client_snapshot"],
+                         dict(token="ntcp-1-before-client", unanswered=[], seconds=0.01))
+        self.assertTrue((ctx.out / "before-client-ntcp-status.json").exists())
+        self.assertEqual([e[:2] if e[0] != "argv" else e[0] for e in events],
+                         ["argv", ("start", "client-capture"), "argv", ("run", "client"), ("signal", SIGTERM),
+                          ("wait", 10)])
+        _, cpus, argv = events[0]
+        self.assertEqual(cpus, ctx.cpus["observer"])
+        self.assertEqual(argv[0], str(Path(ctx.paths["roots"]["guest"]) / "bin/knot-tcpdump"))
+        self.assertEqual(argv[-1], "tcp and host 198.18.0.1 and port 5353")
+        self.assertIn("--immediate-mode", argv)
+        self.assertEqual(argv[argv.index("-s") + 1], str(14 + 60 + 60))
+        self.assertEqual(argv[argv.index("-w") + 1], str(ctx.out / "client.pcap"))
+        self.assertEqual(ctx.knot["capture"]["exit_status"], 0)
+
+    def test_without_the_capture_only_the_client_runs(self):
+        ctx, events, _ = self.client_phase(False)
+        self.assertEqual([e[0] for e in events], ["argv", "run"])
+        self.assertNotIn("capture", ctx.knot)
+
     def test_a_failed_probe_stops_before_the_load(self):
         self.probe_report = dict(passed=False, questions=[], problems=["www.example.test. A: rcode SERVFAIL, not NOERROR"])
         self.assertEqual(self.run_measure(), ["the load's probe: www.example.test. A: rcode SERVFAIL, not NOERROR"])

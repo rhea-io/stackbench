@@ -9,6 +9,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import selftest.support  # noqa: F401  (paths)
 from harness import load, plan as planning, plugins
@@ -79,6 +80,14 @@ class PlanTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(Exception, name):
                 planning.select(self.knot, False, [name])
         self.assertEqual([v.name for v in planning.select(self.knot, False, ["ntcp"])], ["ntcp"])
+
+    def test_the_client_capture_is_opt_in(self):
+        case = next(c for c in planning.make_cases(self.knot, self.knot.variants, [1]) if c.name == "ntcp-1")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STACKBENCH_KNOT_CAPTURE", None)
+            self.assertFalse(self.knot.guest_config(case, {})["capture"])
+        with patch.dict(os.environ, {"STACKBENCH_KNOT_CAPTURE": "1"}):
+            self.assertTrue(self.knot.guest_config(case, {})["capture"])
 
     def test_budgets_and_guest_configuration_carry_todays_workload(self):
         cases = {c.name: c for c in planning.make_cases(self.knot, self.knot.variants, [1, 2, 4])}

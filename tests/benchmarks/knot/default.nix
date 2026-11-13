@@ -21,6 +21,8 @@ let
     printf '#!%s\nexport PYTHONPATH=%s''${PYTHONPATH:+:$PYTHONPATH}\nexec %s -s "$@"\n' ${pkgs.runtimeShell} \
       ${dnspython} ${evalsync.python}/bin/python > $out/bin/knot-test-python
     chmod 555 $out/bin/knot-test-python
+    # The client VF's capture of a churn (guest.py, STACKBENCH_KNOT_CAPTURE on the host).
+    ln -s ${pkgs.tcpdump}/bin/tcpdump $out/bin/knot-tcpdump
   '';
 
   src = lib.fileset.toSource {

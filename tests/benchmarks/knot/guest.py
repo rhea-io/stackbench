@@ -62,6 +62,16 @@ GATE_STATS_FILE, STATS_FILE = "gate-owner-stats.json", "owner-stats.json"
 GATE_STATUS_FILE = "gate-ntcp-status.json"
 LOAD = HERE / "knot_load.py"
 POLL = 0.1
+# The client phase's capture (config "capture"): tcpdump in the guest root, on the client VF in the
+# client namespace, headers only, bounded, its pcap in the case's output.
+TCPDUMP = "bin/knot-tcpdump"
+CAPTURE_FILE = "client.pcap"
+CAPTURE_SNAPLEN = 14 + 60 + 60
+CAPTURE_PACKETS = 2_000_000
+CAPTURE_BUFFER_KIB = 65536
+CAPTURE_SECONDS = 10
+# ntcp's status with a counter snapshot taken right before the client phase.
+BEFORE_CLIENT_STATUS_FILE = "before-client-ntcp-status.json"
 
 
 def marker(stack):
@@ -157,11 +167,54 @@ class Knot(GuestPlugin):
         ctx.knot["owners"].update(ready=int(found.group(1)), evidence=found.group(0), cpus=ctx.cpus["target"])
         return True
 
+    def start_capture(self, ctx):
+        """tcpdump on the client VF (config "capture"), once it captures: (proc, log, record)."""
+        pcap = ctx.out / CAPTURE_FILE
+        argv = ctx.client_argv([str(self.root(ctx) / TCPDUMP), "-i", ctx.client_interface, "-n",
+                                "-s", str(CAPTURE_SNAPLEN), "-c", str(CAPTURE_PACKETS), "-B", str(CAPTURE_BUFFER_KIB),
+                                "--immediate-mode", "--time-stamp-precision=nano", "-w", str(pcap),
+                                f"tcp and host {ctx.server_address} and port {ctx.ports[0]}"],
+                               cpus=ctx.cpus["observer"])
+        record = ctx.knot["capture"] = dict(argv=argv, pcap=str(pcap), exit_status=None)
+        proc, log = ctx.start(argv, "client-capture")
+        record["log"] = str(log)
+        end = time.monotonic() + CAPTURE_SECONDS
+        while "listening on" not in Path(log).read_text(errors="replace"):
+            if proc.poll() is not None or time.monotonic() > end:
+                ctx.signal(proc, SIGTERM)
+                raise RuntimeError(f"tcpdump did not capture in {CAPTURE_SECONDS} s (exit {proc.poll()}): "
+                                   f"{Path(log).read_text(errors='replace')[-1000:]}")
+            time.sleep(POLL)
+        record["started_wall"] = time.time()
+        return proc, record
+
+    def stop_capture(self, ctx, proc, record):
+        ctx.signal(proc, SIGTERM)
+        record["exit_status"] = ctx.wait(proc, CAPTURE_SECONDS)
+        record["stopped_wall"] = time.time()
+        record["output"] = Path(record["log"]).read_text(errors="replace")[-1000:]
+        if Path(record["pcap"]).exists():
+            os.chmod(record["pcap"], 0o644)
+
     def client(self, ctx):
         port = ctx.ports[0]
         if ctx.case["stack"] in stacks.KERNEL_SOCKETS:
             ctx.knot["kernel_listeners"] = kernel_listeners(ctx.server.pid, port)
+        if ctx.native.get("status"):
+            token = f"{ctx.case['name']}-before-client"
+            _, waiting, seconds = stack_native.snapshot(ctx.native, token)
+            ctx.knot["before_client_snapshot"] = dict(token=token, unanswered=waiting, seconds=seconds)
+            shutil.copyfile(ctx.native["status"], ctx.out / BEFORE_CLIENT_STATUS_FILE)
+        capture = self.start_capture(ctx) if ctx.config.get("capture") else None
         self.save_server(ctx)
+        try:
+            return self.run_client(ctx, port)
+        finally:
+            if capture:
+                self.stop_capture(ctx, *capture)
+                self.save_server(ctx)
+
+    def run_client(self, ctx, port):
         report = ctx.out / "client.json"
         churn = ctx.config["churn"]
         argv = ctx.client_argv([self.python(ctx), "-B", str(HERE / "knot_client.py"), "--address", ctx.server_address,

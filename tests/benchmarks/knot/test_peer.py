@@ -48,7 +48,7 @@ class CapacityTests(unittest.TestCase):
             now[0] += connect_seconds
             outcome = next(outcomes)
             if isinstance(outcome, BaseException):
-                # socket.create_connection closes its socket when connect fails.
+                # open_connection closes its socket when connect fails.
                 Socket(float("inf")).close()
                 raise outcome
             return Socket(outcome)
@@ -61,7 +61,7 @@ class CapacityTests(unittest.TestCase):
 
         with patch.object(peer.time, "monotonic", side_effect=lambda: now[0]), \
              patch.object(peer.time, "sleep", side_effect=lambda s: now.__setitem__(0, now[0] + s)), \
-             patch.object(peer.socket, "create_connection", side_effect=create), \
+             patch.object(peer, "open_connection", side_effect=create), \
              patch.object(peer.select, "select", side_effect=poll):
             yield lambda end: peer.connect_peer(SERVER, PORT, end, CLIENT), sockets, now, deadlines
 
@@ -152,7 +152,7 @@ class ClientPortTests(unittest.TestCase):
         exhausted = OSError(peer.errno.EADDRNOTAVAIL, "ephemeral ports in TIME_WAIT")
         with ExitStack() as stack:
             now, sleep = self.clock(stack)
-            create = stack.enter_context(patch.object(peer.socket, "create_connection",
+            create = stack.enter_context(patch.object(peer, "open_connection",
                                                       side_effect=[exhausted, exhausted, sock]))
             self.assertIs(peer.connect_peer(SERVER, PORT, deadline=61, source=CLIENT), sock)
             self.assertEqual(create.call_count, 3)
@@ -165,7 +165,7 @@ class ClientPortTests(unittest.TestCase):
     def test_port_wait_is_bounded_by_churn_deadline(self):
         with ExitStack() as stack:
             now, _ = self.clock(stack)
-            create = stack.enter_context(patch.object(peer.socket, "create_connection",
+            create = stack.enter_context(patch.object(peer, "open_connection",
                                                       side_effect=OSError(peer.errno.EADDRNOTAVAIL, "no ports")))
             with self.assertRaisesRegex(AssertionError, "churn deadline waiting for client port"):
                 peer.connect_peer(SERVER, PORT, deadline=1, source=CLIENT)
@@ -179,7 +179,7 @@ class ClientPortTests(unittest.TestCase):
                                (peer.errno.ECONNRESET, 61),
                                (peer.errno.EADDRNOTAVAIL, None)]:
             with self.subTest(code=code, deadline=deadline), \
-                 patch.object(peer.socket, "create_connection", side_effect=OSError(code, "failed")) as create, \
+                 patch.object(peer, "open_connection", side_effect=OSError(code, "failed")) as create, \
                  patch.object(peer.time, "monotonic", return_value=0), \
                  patch.object(peer.time, "sleep") as sleep:
                 with self.assertRaises(OSError):
@@ -187,10 +187,42 @@ class ClientPortTests(unittest.TestCase):
                 create.assert_called_once()
                 sleep.assert_not_called()
 
+    def test_a_timed_out_connect_names_its_local_port_and_closes(self):
+        sock = MagicMock()
+        sock.connect.side_effect = TimeoutError("timed out")
+        sock.getsockname.return_value = (CLIENT, 40123)
+        with patch.object(peer.socket, "socket", return_value=sock) as create, \
+             patch.object(peer.sys, "stderr") as stderr:
+            with self.assertRaises(TimeoutError):
+                peer.open_connection((SERVER, PORT), timeout=3)
+        create.assert_called_once_with(peer.socket.AF_INET, peer.socket.SOCK_STREAM)
+        sock.settimeout.assert_called_once_with(3)
+        sock.connect.assert_called_once_with((SERVER, PORT))
+        sock.close.assert_called_once()
+        written = "".join(call.args[0] for call in stderr.write.call_args_list)
+        self.assertIn(f"connect from {CLIENT}:40123 to {SERVER}:{PORT} timed out after 3 s", written)
+
+    def test_other_connect_failures_close_without_a_note(self):
+        sock = MagicMock()
+        sock.connect.side_effect = ConnectionRefusedError(peer.errno.ECONNREFUSED, "refused")
+        with patch.object(peer.socket, "socket", return_value=sock), \
+             patch.object(peer.sys, "stderr") as stderr:
+            with self.assertRaises(ConnectionRefusedError):
+                peer.open_connection((SERVER, PORT), timeout=3)
+        sock.close.assert_called_once()
+        sock.getsockname.assert_not_called()
+        stderr.write.assert_not_called()
+
+    def test_a_connected_socket_is_returned_open(self):
+        sock = MagicMock()
+        with patch.object(peer.socket, "socket", return_value=sock):
+            self.assertIs(peer.open_connection((SERVER, PORT), timeout=3), sock)
+        sock.close.assert_not_called()
+
     def test_a_connection_from_another_address_is_closed_and_refused(self):
         sock = MagicMock()
         sock.getsockname.return_value = ("10.0.0.9", 32768)
-        with patch.object(peer.socket, "create_connection", return_value=sock):
+        with patch.object(peer, "open_connection", return_value=sock):
             with self.assertRaisesRegex(AssertionError, "did not use the second VF"):
                 peer.connect_peer(SERVER, PORT, source=CLIENT)
         sock.close.assert_called_once()
