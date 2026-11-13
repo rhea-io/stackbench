@@ -251,6 +251,11 @@ let
         cat zero-owners.log
         [[ $status == 2 ]] || { echo "TFS_ENGINE_OWNERS=0 exited with $status, not 2" >&2; exit 1; }
         grep -F 'TFS_ENGINE_OWNERS' zero-owners.log
+        status=0
+        TFS_ENGINE_CPU_BASE=-1 "$bin" --version > bad-cpu-base.log 2>&1 || status=$?
+        cat bad-cpu-base.log
+        [[ $status == 2 ]] || { echo "TFS_ENGINE_CPU_BASE=-1 exited with $status, not 2" >&2; exit 1; }
+        grep -F 'TFS_ENGINE_CPU_BASE' bad-cpu-base.log
         runHook postInstallCheck
       '';
 

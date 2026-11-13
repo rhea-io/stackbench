@@ -7,6 +7,9 @@ Usage: check_smoke.py BACKEND SERVER MODEL_BASE_PATH LOAD PROTOSET ML_100K_ZIP
   with the SavedModel's in-process ratings (within 1e-4) for 24 observed
   (user, movie) pairs and for one user against 10 movies;
 - short tfs-ranking-load runs have no errors;
+- its owner threads are tfs_owner_0 and tfs_owner_1, each on CPU
+  TFS_ENGINE_CPU_BASE + k where two adjacent CPUs are the test's, else on the
+  process's CPUs (TFS_ENGINE_CPU_BASE unset);
 - the stats file names BACKEND and shows both owners accepting connections and
   moving bytes in both directions, and counts every connection the test made;
 - SIGTERM ends the owners and the backend: SERVER exits 0 within 60 s, says so,
@@ -52,6 +55,34 @@ def check_zero_owners(server, model):
     assert result.returncode != 0, "TFS_ENGINE_OWNERS=0 must not serve"
     assert "TFS_ENGINE_OWNERS" in result.stdout, "the engine must reject TFS_ENGINE_OWNERS=0"
     print(f"zero owners: exit status {result.returncode}", flush=True)
+
+
+def owner_cpu_base():
+    """The first of two adjacent CPUs of this process, or None: owner k may then run on base + k
+    without leaving the test's CPUs."""
+    ours = os.sched_getaffinity(0)
+    return next((cpu for cpu in sorted(ours) if cpu + 1 in ours), None)
+
+
+def check_owner_cpus(pid, base):
+    """Each owner thread (comm tfs_owner_<k>) on CPU base + k, or on the process's CPUs without a base."""
+    owners = {}
+    for tid in os.listdir(f"/proc/{pid}/task"):
+        try:
+            with open(f"/proc/{pid}/task/{tid}/comm") as f:
+                comm = f.read().rstrip("\n")
+            if comm.startswith("tfs_owner_"):
+                owners.setdefault(comm, []).append(os.sched_getaffinity(int(tid)))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    process = os.sched_getaffinity(pid)
+    print(f"owner threads {sorted(owners)} (CPU base {base}): "
+          f"{ {name: [sorted(cpus) for cpus in found] for name, found in sorted(owners.items())} }", flush=True)
+    assert sorted(owners) == [f"tfs_owner_{k}" for k in range(OWNERS)], owners
+    for k in range(OWNERS):
+        found = owners[f"tfs_owner_{k}"]
+        assert len(found) == 1, (k, found)
+        assert found[0] == ({base + k} if base is not None else process), (k, found[0], base, process)
 
 
 def read_dataset(archive):
@@ -133,7 +164,11 @@ def main(backend, server, model, load, protoset, archive):
         stats = os.path.join(tmp, "stats.json")
         port = free_port()
         target = f"127.0.0.1:{port}"
+        base = owner_cpu_base()
         env = dict(os.environ, TFS_ENGINE_OWNERS=str(OWNERS), TFS_ENGINE_STATS=stats)
+        env.pop("TFS_ENGINE_CPU_BASE", None)
+        if base is not None:
+            env["TFS_ENGINE_CPU_BASE"] = str(base)
         log = open(os.path.join(tmp, "server.log"), "w+")
         proc = subprocess.Popen(server_command(server, port, model), env=env, stdout=log, stderr=log)
         try:
@@ -142,6 +177,7 @@ def main(backend, server, model, load, protoset, archive):
                 assert proc.poll() is None, f"server exited with status {proc.returncode}"
                 assert time.monotonic() < deadline, "server did not answer within 300 s"
                 time.sleep(1)
+            check_owner_cpus(proc.pid, base)
             connections = 1
             connections += check_ratings(protoset, model, archive, target)
             connections += run_load(load, target, 8, 16, 2000, 1, 1)

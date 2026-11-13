@@ -6,7 +6,8 @@
  * - only socket-mux sockets and epolls are passed (no pipe, eventfd, timerfd
  *   or other Linux descriptor), and epolls hold sockets only;
  * - each owner has closed all its descriptors when it exits;
- * - mux_fini is called once, on no owner, after every owner exited.
+ * - mux_fini is called once, on no owner, after every owner exited;
+ * - an owner given a CPU already runs on that CPU alone (the executor pins it).
  * It also makes I/O deterministic partial: sends are short or fail with EAGAIN,
  * receives are short. owner.c and the executor are the real implementations.
  * TFS_FAKE_BUSY_POLL=1 reports the busy-poll capability; the yield counts then
@@ -16,6 +17,7 @@
 #include <stack_exec_backend.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -71,7 +73,12 @@ int stack_exec_backend_init(const char *program, int argc, char **argv)
 }
 int stack_exec_backend_thread_init(const struct stack_worker_config *config)
 {
-    if (self >= 0 || config->cpu != -1) violation("thread init", -1);
+    if (self >= 0 || config->cpu < -1) violation("thread init", -1);
+    if (config->cpu != -1) {
+        cpu_set_t cpus;
+        if (sched_getaffinity(0, sizeof(cpus), &cpus) || CPU_COUNT(&cpus) != 1 || !CPU_ISSET(config->cpu, &cpus))
+            violation("thread init on a CPU not its own", -1);
+    }
     self = (int)config->index;
     atomic_fetch_add(&owner_threads, 1);
     atomic_fetch_add(&active_owners, 1);

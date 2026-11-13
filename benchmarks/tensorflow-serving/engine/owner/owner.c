@@ -667,8 +667,16 @@ static void run_owner(struct stack_worker *worker, void *arg)
      * scheduling point (including cooperative yields). */
     const int yield_after_poll = !(stack_worker_capabilities() & STACK_WORKER_BUSY_POLL);
     const int wait_ms = o->net->config.wait_ms;
-    o->epoll = mux_epoll_create((int)o->capacity + 1);
-    int rc = o->epoll < 0 ? error() : 0;
+    int rc = 0;
+#if !defined(USE_CALADAN)
+    /* A native thread of its own (Caladan's owners are uthreads): named
+     * tfs_owner_<index>, so that its CPUs can be told from /proc. */
+    char name[16];
+    snprintf(name, sizeof(name), "tfs_owner_%u", o->index);
+    rc = -pthread_setname_np(pthread_self(), name);
+#endif
+    o->epoll = rc ? -1 : mux_epoll_create((int)o->capacity + 1);
+    if (!rc && o->epoll < 0) rc = error();
     atomic_store_explicit(&o->startup, rc ? rc : 1, memory_order_release);
     stack_worker_ready(worker);
     if (rc) o->failed = rc;

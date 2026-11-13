@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -196,13 +197,15 @@ static void collect(struct tfs_completion *out, int count, int timeout_ms)
 static void test_config(void)
 {
     static const char *names[] = { "TFS_ENGINE_OWNERS", "TFS_ENGINE_WAIT_MS",
-                                   "TFS_ENGINE_MAX_CONNECTIONS", "TFS_ENGINE_STATS" };
+                                   "TFS_ENGINE_MAX_CONNECTIONS", "TFS_ENGINE_STATS", "TFS_ENGINE_CPU_BASE" };
+    enum { NAMES = sizeof(names) / sizeof(names[0]) };
     struct tfs_net_config c;
     char error[256];
-    for (unsigned i = 0; i < 4; ++i) unsetenv(names[i]);
+    for (unsigned i = 0; i < NAMES; ++i) unsetenv(names[i]);
     CHECK(!tfs_net_config_from_env(&c, error, sizeof(error)));
     CHECK_EQ(c.owners, 1);
     CHECK_EQ(c.wait_ms, 0);
+    CHECK_EQ(c.cpu_base, -1);
     CHECK(!c.stats_path && c.max_connections >= 1 && c.backlog > 0);
     setenv("TFS_ENGINE_OWNERS", "2", 1);
     CHECK(!tfs_net_config_from_env(&c, error, sizeof(error)));
@@ -232,7 +235,21 @@ static void test_config(void)
     setenv("TFS_ENGINE_STATS", "/run/stats.json", 1);
     CHECK(!tfs_net_config_from_env(&c, error, sizeof(error)));
     CHECK(c.stats_path && !strcmp(c.stats_path, "/run/stats.json"));
-    for (unsigned i = 0; i < 4; ++i) unsetenv(names[i]);
+    setenv("TFS_ENGINE_CPU_BASE", "0", 1);
+    CHECK(!tfs_net_config_from_env(&c, error, sizeof(error)));
+    CHECK_EQ(c.cpu_base, 0);
+    setenv("TFS_ENGINE_CPU_BASE", "2147483647", 1);
+    CHECK(!tfs_net_config_from_env(&c, error, sizeof(error)));
+    CHECK_EQ(c.cpu_base, 2147483647);
+    static const char *bad_base[] = { "", "-1", "1x", " 2", "2 ", "+2", "0x2", "2147483648",
+                                      "18446744073709551616" };
+    for (unsigned i = 0; i < sizeof(bad_base) / sizeof(bad_base[0]); ++i) {
+        setenv("TFS_ENGINE_CPU_BASE", bad_base[i], 1);
+        error[0] = '\0';
+        CHECK_EQ(tfs_net_config_from_env(&c, error, sizeof(error)), -EINVAL);
+        CHECK(strstr(error, "TFS_ENGINE_CPU_BASE"));
+    }
+    for (unsigned i = 0; i < NAMES; ++i) unsetenv(names[i]);
 
     struct tfs_net *n = (struct tfs_net *)&c;
     struct tfs_net_config cfg;
@@ -251,7 +268,90 @@ static void test_config(void)
     tfs_net_config_default(&cfg);
     cfg.backlog = 0;
     CHECK(tfs_net_create(&n, &cfg) == -EINVAL);
-    pass("config", "owners_rejected=%zu", sizeof(bad) / sizeof(bad[0]));
+    pass("config", "owners_rejected=%zu cpu_base_rejected=%zu", sizeof(bad) / sizeof(bad[0]),
+         sizeof(bad_base) / sizeof(bad_base[0]));
+}
+
+/* The CPUs of this process's thread named tfs_owner_<k>, for each k < count;
+ * any other tfs_owner_ thread, or a k named twice or never, fails. */
+static void owner_cpus(cpu_set_t *out, unsigned count)
+{
+    unsigned seen[TFS_MAX_OWNERS] = { 0 };
+    DIR *tasks = opendir("/proc/self/task");
+    CHECK(tasks);
+    struct dirent *e;
+    while ((e = readdir(tasks))) {
+        if (e->d_name[0] == '.') continue;
+        pid_t tid = (pid_t)atoi(e->d_name);
+        CHECK(tid > 0);
+        char path[64], comm[32] = { 0 };
+        snprintf(path, sizeof(path), "/proc/self/task/%d/comm", (int)tid);
+        FILE *f = fopen(path, "r");
+        if (!f) continue; /* a thread that has just ended */
+        int named = fgets(comm, sizeof(comm), f) != NULL;
+        fclose(f);
+        unsigned k;
+        char end;
+        if (!named || sscanf(comm, "tfs_owner_%u%c", &k, &end) != 2 || end != '\n') continue;
+        CHECK(k < count);
+        ++seen[k];
+        CHECK(!sched_getaffinity(tid, sizeof(out[k]), &out[k]));
+    }
+    closedir(tasks);
+    for (unsigned k = 0; k < count; ++k) CHECK_EQ(seen[k], 1);
+}
+
+/* cpu_base: owner i on CPU cpu_base + i (the Linux executor pins threads),
+ * only ever on CPUs of this process; one beyond CPU_SETSIZE or INT_MAX is
+ * refused and leaves no owner behind. */
+static void test_cpu_base(void)
+{
+    struct tfs_net *n = NULL;
+    struct tfs_net_config cfg;
+    cpu_set_t cpus[2], want;
+    int base = -1, pair = -1;
+    for (int cpu = 0; cpu < CPU_SETSIZE && pair < 0; ++cpu) {
+        if (!CPU_ISSET(cpu, &caller_cpus)) continue;
+        if (base < 0) base = cpu;
+        if (cpu + 1 < CPU_SETSIZE && CPU_ISSET(cpu + 1, &caller_cpus)) pair = cpu;
+    }
+    CHECK(base >= 0);
+    tfs_net_config_default(&cfg);
+    cfg.cpu_base = base;
+    CHECK(!tfs_net_create(&n, &cfg));
+    owner_cpus(cpus, 1);
+    CPU_ZERO(&want);
+    CPU_SET(base, &want);
+    CHECK(CPU_EQUAL(&cpus[0], &want));
+    CHECK_EQ(tfs_net_destroy(n), 0);
+    if (pair >= 0) {
+        cfg.owners = 2;
+        cfg.cpu_base = pair;
+        CHECK(!tfs_net_create(&n, &cfg));
+        owner_cpus(cpus, 2);
+        for (int i = 0; i < 2; ++i) {
+            CPU_ZERO(&want);
+            CPU_SET(pair + i, &want);
+            CHECK(CPU_EQUAL(&cpus[i], &want));
+        }
+        CHECK_EQ(tfs_net_destroy(n), 0);
+    }
+    cfg.owners = 2;
+    cfg.cpu_base = CPU_SETSIZE - 1;
+    n = NULL;
+    int beyond = tfs_net_create(&n, &cfg);
+    CHECK(beyond < 0 && !n);
+    owner_cpus(cpus, 0);
+    cfg.cpu_base = INT_MAX;
+    CHECK(tfs_net_create(&n, &cfg) == -EINVAL && !n);
+    owner_cpus(cpus, 0);
+    cfg.cpu_base = -2;
+    CHECK(tfs_net_create(&n, &cfg) == -EINVAL && !n);
+    if (pair >= 0)
+        pass("cpu-base", "one_owner_on=%d two_owners_on=%d,%d beyond_cpus=%d", base, pair, pair + 1, beyond);
+    else
+        pass("cpu-base", "one_owner_on=%d two_owners=skipped(no two adjacent CPUs of ours) beyond_cpus=%d",
+             base, beyond);
 }
 
 static void test_listener(void)
@@ -810,6 +910,7 @@ static int entry(int argc, char **argv)
     stats_path = argv[2];
     CHECK(owners >= 1);
     test_config();
+    test_cpu_base();
 
     struct tfs_net_config cfg;
     tfs_net_config_default(&cfg);
@@ -818,6 +919,13 @@ static int entry(int argc, char **argv)
     cfg.stats_path = stats_path;
     CHECK(!tfs_net_create(&net, &cfg));
     CHECK_EQ(tfs_net_owners(net), owners);
+    /* without a CPU base, every owner keeps the caller's CPUs */
+    cpu_set_t *owner_set = calloc(owners, sizeof(*owner_set));
+    CHECK(owner_set);
+    owner_cpus(owner_set, owners);
+    for (unsigned i = 0; i < owners; ++i) CHECK(CPU_EQUAL(&owner_set[i], &caller_cpus));
+    free(owner_set);
+    pass("owner-names", "tfs_owner_0..%u on the caller's %d CPUs", owners - 1, CPU_COUNT(&caller_cpus));
     char *big = malloc(BIG_WRITE);
     CHECK(big);
     memset(big, 'b', BIG_WRITE);

@@ -1,5 +1,6 @@
 #include "tfs_owner.h"
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -42,16 +43,19 @@ static int setting(const char *name, unsigned long min, unsigned long max, unsig
     return -EINVAL;
 }
 
+/* Beside tfs_owner.h's settings, TFS_ENGINE_CPU_BASE (0..INT_MAX): owner i on
+ * CPU base + i where the stack executor pins threads; unset, cpu_base -1. */
 int tfs_net_config_from_env(struct tfs_net_config *config, char *error, size_t error_size)
 {
     if (!config) return -EINVAL;
     if (error && error_size) error[0] = '\0';
     tfs_net_config_default(config);
     unsigned long owners = config->owners, wait_ms = (unsigned long)config->wait_ms;
-    unsigned long connections = config->max_connections;
+    unsigned long connections = config->max_connections, cpu_base = ULONG_MAX;
     if (setting("TFS_ENGINE_OWNERS", 1, TFS_MAX_OWNERS, &owners, error, error_size) ||
         setting("TFS_ENGINE_WAIT_MS", 0, 1000, &wait_ms, error, error_size) ||
-        setting("TFS_ENGINE_MAX_CONNECTIONS", 1, TFS_MAX_CONNECTIONS, &connections, error, error_size))
+        setting("TFS_ENGINE_MAX_CONNECTIONS", 1, TFS_MAX_CONNECTIONS, &connections, error, error_size) ||
+        setting("TFS_ENGINE_CPU_BASE", 0, INT_MAX, &cpu_base, error, error_size))
         return -EINVAL;
     if (connections < owners) {
         if (error && error_size)
@@ -67,6 +71,7 @@ int tfs_net_config_from_env(struct tfs_net_config *config, char *error, size_t e
     config->owners = (unsigned)owners;
     config->wait_ms = (int)wait_ms;
     config->max_connections = (unsigned)connections;
+    config->cpu_base = cpu_base == ULONG_MAX ? -1 : (int)cpu_base;
     config->stats_path = stats;
     return 0;
 }
