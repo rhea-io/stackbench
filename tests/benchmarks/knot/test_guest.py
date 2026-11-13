@@ -288,6 +288,7 @@ class FakeProc:
 
 GATE_TOKEN = "ntcp-4-gate-before-stop"
 COUNTERS = {name: 0 for name in (*stacks.native.LIMITED_COUNTERS, *stacks.native.LOSS_COUNTERS,
+                                 *stacks.native.CHECKSUM_COUNTERS,
                                  *stacks.native.DEVIATION_COUNTERS, *stacks.native.GROUP_COUNTERS,
                                  *stacks.native.MEMBER_MEMORY_COUNTERS)}
 # The owners' shared buffer memory as the shim records it (stacks/ntcp/src/lib.rs GroupMemory).
@@ -312,7 +313,8 @@ def ntcp_status(owners, state="running", listening=lambda owner: [5353], token=N
                     shim=None, snapshot=None if token is None else dict(token=token, counters=found,
                                                                         refusals=refusals, shim=shim))
     return dict(schema=stacks.native.NTCP_STATUS_SCHEMA, address="198.18.0.1", owners=owners, threads=owners,
-                steering=dict(mode="rss"), tso=dict(requested=True, active=False), flush=flush, lcores=lcores, build={},
+                steering=dict(mode="rss"), tso=dict(requested=True, active=False),
+                checksum_offload=dict(requested=True, rx=True, tx=True), flush=flush, lcores=lcores, build={},
                 memory_bytes=24 << 30, memory_source="config", buffer_memory=BUFFER_MEMORY,
                 members=[member(o) for o in range(owners)])
 

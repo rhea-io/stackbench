@@ -499,7 +499,8 @@ class CaseRunner:
 
     def server_status(self):
         """Record the stopped server's status file, if its stack keeps one, its
-        deviations, whether it segmented TCP (None: unknown), how the owners' shared buffer
+        deviations, whether it segmented TCP (None: unknown), its TCP checksum offload and the
+        owners' checksum counters (stacks.native.checksum_offload()), how the owners' shared buffer
         memory was sized (stacks.native.buffer_memory()) and what they counted of it at the
         counter snapshot (stacks.native.memory_counters()), the buffer sizes each owner ran with and
         where they differ from the guest kernel's (stacks.native.tcp_buffers(), buffer_differences()),
@@ -528,6 +529,7 @@ class CaseRunner:
         else:
             self.record["socket_buffers"] = None
         token = self.snapshot_token
+        self.record["checksum_offload"] = stack_native.checksum_offload(status, token) if written else None
         self.record["memory"] = stack_native.memory_counters(status, token) if written else None
         self.record["deviations"] = stack_native.status_deviations(status, token) if written else None
         memory = self.ctx.native["memory"]

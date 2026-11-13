@@ -487,6 +487,7 @@ def ntcp_status(*members, address="198.18.0.1"):
     """An ntcp-mux-status-v3 object (stacks/ntcp/src/status.rs) with <members>."""
     return {"schema": native.NTCP_STATUS_SCHEMA, "address": address, "owners": len(members),
             "threads": len(members), "steering": {"mode": "rss"}, "tso": {"requested": True, "active": False},
+            "checksum_offload": {"requested": True, "rx": True, "tx": True},
             "flush": native.NTCP_FLUSH, "lcores": native.NTCP_LCORES, "memory_bytes": GUEST_MEMORY_BYTES,
             "memory_source": "config", "buffer_memory": BUFFER_MEMORY,
             "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=BUFFER_MEMORY["max"],
@@ -577,7 +578,7 @@ def finished(refusals=None, final=None, token=TOKEN, shim_counts=None, **counter
                          segmented=0, segmentation_refused=0, discarded=1, memory_throttled_writes=0,
                          buffer_bytes=1 << 20, memory_pressure=False, memory_pressures=0, memory_pressure_us=0,
                          memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
-                         **{name: 0 for name in native.LOSS_COUNTERS}), **counters)
+                         **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS)}), **counters)
     refusals = dict(dict(emfile=0, enomem=0, eaddrnotavail=0), **(refusals or {}))
     counts = shim_counts or shim()
     return dict(state="finished", refusals=refusals, counters=dict(counters, **(final or {})), shim=counts,
@@ -646,9 +647,15 @@ class StatusFileTest(unittest.TestCase):
             "ntcp owner 3 did not finish (running): no counters",
             "ntcp owner 3 did not answer the counter snapshot", "ntcp owner 4: redirects_dropped = 3",
             "ntcp owner 5: memory_throttled_writes = 6", "ntcp owner 6: memory_refused_opens = 2"])
-        # SYNs redirected to a listening owner, and retransmissions, are only recorded
-        lossy = ntcp_status(finished(redirected=12, **{name: 5 for name in native.LOSS_COUNTERS}))
+        # SYNs redirected to a listening owner, retransmissions and checksum errors are only recorded
+        lossy = ntcp_status(finished(redirected=12, **{name: 5 for name in (*native.LOSS_COUNTERS,
+                                                                           *native.CHECKSUM_COUNTERS)}))
         self.assertEqual((native.status_problems(lossy, TOKEN), native.status_deviations(lossy, TOKEN)), ([], []))
+        # a snapshot of a shim before ntcp cdcd692, without the checksum counters, is refused
+        old = ntcp_status(finished())
+        del old["members"][0]["snapshot"]["counters"]["ip_header_errors"]
+        with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no \['ip_header_errors'\]"):
+            native.status_problems(old, TOKEN)
         # a snapshot of a shim before ntcp 785e80f, without them, is refused
         old = ntcp_status(finished())
         del old["members"][0]["snapshot"]["counters"]["redirects_dropped"]
@@ -932,6 +939,32 @@ class StatusFileTest(unittest.TestCase):
                          [(native.SCALING_RATIO_DEVIATION, 3)])
         self.assertEqual(native.status_problems(locked, TOKEN), [])
         self.assertEqual(native.status_deviations(ntcp_status(finished(), finished()), TOKEN), [])
+
+    def test_checksum_offload_of_the_port_and_the_owners_checksum_counters(self):
+        status = ntcp_status(finished(tcp_checksum_errors=2, ip_header_errors=1, discarded=3), finished(),
+                             dict(state="waiting", max_buffer_bytes=None))
+        status["checksum_offload"] = dict(requested=True, rx=True, tx=False)
+        self.assertEqual(native.checksum_offload(status, TOKEN), dict(
+            requested=True, rx=True, tx=False,
+            owners={"0": dict(tcp_checksum_errors=2, ip_header_errors=1),
+                    "1": dict(tcp_checksum_errors=0, ip_header_errors=0), "2": None}))
+        # only recorded
+        self.assertEqual(native.status_problems(status, TOKEN), ["ntcp owner 2 did not finish (waiting): no counters",
+                                                                 "ntcp owner 2 did not answer the counter snapshot"])
+        # no owner answered another token
+        self.assertEqual(native.checksum_offload(status, "other")["owners"], {"0": None, "1": None, "2": None})
+        # a status of a shim before ntcp cdcd692, without the header or the counters, is refused
+        for broken in (None, dict(requested=True, rx=True), dict(requested=True, rx=1, tx=False)):
+            with self.subTest(broken=broken):
+                old = ntcp_status(finished())
+                old["checksum_offload"] = broken
+                with self.assertRaisesRegex(stacks.StackError, r"names no checksum_offload"):
+                    native.checksum_offload(old, TOKEN)
+        old = ntcp_status(finished())
+        del old["members"][0]["snapshot"]["counters"]["tcp_checksum_errors"]
+        with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no "
+                                                       r"\['tcp_checksum_errors'\]"):
+            native.checksum_offload(old, TOKEN)
 
     def test_tso_of_the_port_and_its_owners(self):
         segmenting = dict(max_aggregate_len=65535, max_segments=64)

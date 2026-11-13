@@ -43,8 +43,8 @@ ACK a listener dropped for room), a write the buffer budget throttled
 (memory_throttled_writes), an open it refused (memory_refused_opens), or a refusal in the
 window, a count that went back, or a
 snapshot not answered, is a problem of the point. listen_overflows (each also a listen drop)
-and the loss and retransmission counters (stacks.native.LOSS_COUNTERS) only grow and are
-only recorded. So are the shim's counts, and from them the owners' cost: their run time split
+and the loss and retransmission counters (stacks.native.LOSS_COUNTERS) and the checksum counters
+(stacks.native.CHECKSUM_COUNTERS: TCP checksum and IPv4 header errors) only grow and are only recorded. So are the shim's counts, and from them the owners' cost: their run time split
 into spin (inside epoll_waits with nothing ready) and work, the work per completed request and
 the drives per wake (cost()). The owners' shared buffer memory ("memory"): its group counters
 (stacks.native.GROUP_COUNTERS) read once at each boundary, never summed (owners that disagree on the
@@ -641,6 +641,7 @@ class NtcpCounters(load.StackHook):
                 owners[str(owner)] = None
                 continue
             missing = [name for name in dict.fromkeys((*GAUGES, *GROUP, *LIMITED, *stack_native.LOSS_COUNTERS,
+                                                       *stack_native.CHECKSUM_COUNTERS,
                                                        *stack_native.MEMBER_MEMORY_COUNTERS))
                        if name not in old["counters"] or name not in new["counters"]]
             require(not missing, f"ntcp owner {owner}: the counter snapshots have no {missing}")

@@ -967,7 +967,7 @@ def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES, memory_
     ACKs a full accept queue dropped (ntcp e5f309e: the child stays half-open and
     completes on the peer's next ACK), is only recorded; each is also in
     listen_drops. The retransmission counters
-    (LOSS_COUNTERS) are only recorded. The snapshot is taken while
+    (LOSS_COUNTERS) and the checksum counters (CHECKSUM_COUNTERS) are only recorded. The snapshot is taken while
     every owner runs: the counters at stop (status["members"][i]["counters"])
     also count the server's shutdown, when an owner may drop or never take in
     the packets handed to an owner that already stopped, and are only recorded, as
@@ -989,7 +989,8 @@ def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES, memory_
             problems.append(f"{owner} did not answer the counter snapshot")
             continue
         counters, refusals = snapshot["counters"], snapshot["refusals"]
-        missing = [name for name in (*LIMITED_COUNTERS, *LOSS_COUNTERS, *DEVIATION_COUNTERS, *GROUP_COUNTERS)
+        missing = [name for name in (*LIMITED_COUNTERS, *LOSS_COUNTERS, *CHECKSUM_COUNTERS, *DEVIATION_COUNTERS,
+                                     *GROUP_COUNTERS)
                    if name not in counters]
         require(not missing, f"{owner}: the counter snapshot has no {missing}")
         for name in LIMITED_COUNTERS:
@@ -1020,6 +1021,12 @@ LIMITED_COUNTERS = ("handoffs_dropped", "redirects_dropped", "listen_drops", "me
 # cumulative per owner: only recorded.
 LOSS_COUNTERS = ("retransmitted_segments", "timeout_retransmitted_segments", "timeouts", "loss_probes",
                  "loss_probe_recoveries", "sack_recoveries", "reno_recoveries", "dsack_received")
+# ntcp's checksum counters (ntcp 7a7316f, after Linux's MIBs), cumulative per owner and each also in
+# discarded: segments discarded for a wrong TCP checksum (Tcp InCsumErrors) and arriving IPv4 packets and
+# fragments discarded for an error in their header (Ip InHdrErrors). Only recorded: in the case
+# (checksum_offload()) and per measured window as each owner's growth (guest/agent/observe.py
+# NtcpCounters); never a problem or a deviation.
+CHECKSUM_COUNTERS = ("tcp_checksum_errors", "ip_header_errors")
 
 
 # ntcp counters that, above zero, are a deviation of the case from the stack's
@@ -1084,6 +1091,31 @@ def tso(status):
     owners = {str(m["owner"]): None if m["max_buffer_bytes"] is None else m["tcp_segmentation"] is not None
               for m in owners_of(status)}
     return dict(requested=status["tso"]["requested"], active=status["tso"]["active"], owners=owners)
+
+
+def checksum_offload(status, token):
+    """The TCP checksum offload of the server of <status> (a shim at ntcp cdcd692 or later) and what its
+    owners counted against it: dict(requested=, rx=, tx=, owners={owner: {counter: value} or None}). requested,
+    rx and tx are the status header's "checksum_offload": whether the shim asked its port for it (DPDK does)
+    and whether the port verifies received TCP checksums (rx: ntcp trusts the device's good verdict and
+    verifies the rest in software) and completes transmitted ones (tx), ntcp's Port::rx_checksum and
+    Port::tx_checksum. owners holds each owner's CHECKSUM_COUNTERS in its snapshot answering <token>, None for
+    an owner without one. Only recorded. Raises StackError for a status without them (a shim before
+    cdcd692)."""
+    offload = status.get("checksum_offload")
+    require(isinstance(offload, dict) and set(offload) == {"requested", "rx", "tx"}
+            and all(isinstance(offload[k], bool) for k in offload),
+            f"the ntcp status names no checksum_offload {{requested, rx, tx}} ({offload!r}; a shim before ntcp "
+            f"cdcd692)")
+    counters = answered(status, token)
+    owners = {}
+    for member in owners_of(status):
+        found = counters.get(member["owner"])
+        if found is not None:
+            missing = [name for name in CHECKSUM_COUNTERS if name not in found]
+            require(not missing, f"ntcp owner {member['owner']}: the counter snapshot has no {missing}")
+        owners[str(member["owner"])] = None if found is None else {name: found[name] for name in CHECKSUM_COUNTERS}
+    return dict(offload, owners=owners)
 
 
 def tso_problems(status):

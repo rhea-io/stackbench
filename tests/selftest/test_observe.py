@@ -60,11 +60,11 @@ TcpExtTCPPureAcks               {i}         0.0
 # The colocation and switch marks of a point without an owner thread.
 UNOWNED = dict(colocated_ns_per_request=None, owner_involuntary_switches_per_second=None,
                owner_involuntary_switches_per_request=None)
-QUIET = dict(received=0, transmitted=0, handed_off=0, handoffs_received=0, handoffs_dropped=0, redirected=0,
+QUIET = dict(received=0, transmitted=0, discarded=0, handed_off=0, handoffs_received=0, handoffs_dropped=0, redirected=0,
              redirects_dropped=0, listen_overflows=0, listen_drops=0, time_wait_connections=0, time_wait_overflows=0,
              retained_input=0, memory_throttled_writes=0, buffer_bytes=0, memory_pressure=False, memory_pressures=0,
              memory_pressure_us=0, memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
-             **{name: 0 for name in native.LOSS_COUNTERS})
+             **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS)})
 
 
 def task(root, pid, tid, comm, start, run, wait, cpu=3, affinity="0-8", voluntary=0, nonvoluntary=0):
@@ -746,9 +746,11 @@ class HooksTest(unittest.TestCase):
         _, (_, problems) = self.window(self.hooks(owners), "w2")
         self.assertEqual(problems, ["ntcp owner 0: counter received went back by 5"])
 
-    def test_redirects_overflows_and_retransmissions_in_a_window_are_only_recorded(self):
-        # listen_overflows alone: ntcp counts each in listen_drops too, which is the window's problem
-        growth = dict(redirected=3, listen_overflows=4, **{name: 2 for name in native.LOSS_COUNTERS})
+    def test_redirects_overflows_retransmissions_and_checksum_errors_in_a_window_are_only_recorded(self):
+        # listen_overflows alone: ntcp counts each in listen_drops too, which is the window's problem; a TCP
+        # checksum or IPv4 header error is in discarded too, recorded as well
+        growth = dict(redirected=3, listen_overflows=4, discarded=5, tcp_checksum_errors=2, ip_header_errors=3,
+                      **{name: 2 for name in native.LOSS_COUNTERS})
         owners = Owners(self.status, growth={0: growth})
         _, (fields, problems) = self.window(self.hooks(owners))
         self.assertEqual(problems, [])
