@@ -179,6 +179,35 @@ static int owner_stats_finish(void) {
 #endif
 
 #ifdef SOCKET_MUX
+/* After the reactors stopped: the stack's teardown, which needs every owner
+ * ended (utcp ends each on its reactor, ntcp_mux_fini refuses with EBUSY while
+ * one is left). An owner that failed to end or a failed teardown fails the
+ * exit. Batch global cleanup belongs to the original EAL-main executor. */
+static int mux_teardown(void) {
+    int failed = 0;
+    unsigned ends = utcp_owner_end_failures();
+
+    if (ends != 0) {
+        fprintf(stderr, "nvmf: %u owners failed to end\n", ends);
+        failed = 1;
+    }
+#ifndef SPDK_NATIVE_BATCH
+    if (mux_fini() != 0) {
+        int error = mux_errno();
+#ifdef USE_CALADAN
+        /* Caladan's runtime has no global teardown: its mux_fini always fails
+         * with ENOTSUP (socket-mux caladan.c). */
+        if (error == ENOTSUP) {
+            return failed ? -1 : 0;
+        }
+#endif
+        fprintf(stderr, "nvmf: mux_fini failed: %s\n", strerror(error));
+        failed = 1;
+    }
+#endif
+    return failed ? -1 : 0;
+}
+
 static char *socket_mux_option_str = NULL;
 
 static int run_socket_mux(void) {
@@ -335,14 +364,10 @@ stats_failed:
 native_done:
 #endif
     evalsync_fini();
-#ifndef SPDK_NATIVE_BATCH
-    /* Batch global cleanup belongs to the original EAL-main executor. */
-    int cleanup = mux_fini();
-#ifdef SPDK_NATIVE_EXECUTION
-    if (!rc && cleanup) rc = -1;
-#else
-    (void)cleanup;
-#endif
+#ifdef SOCKET_MUX
+    if (mux_teardown() != 0 && rc == 0) {
+        rc = -1;
+    }
 #endif
     return rc;
 }

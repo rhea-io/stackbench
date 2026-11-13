@@ -33,6 +33,8 @@
 
 #undef SO_MARK
 
+struct utcp_thread_state;
+
 struct spdk_utcp_sock {
     struct spdk_sock base;
     int fd;
@@ -51,6 +53,7 @@ struct spdk_utcp_sock {
     struct utcp_poller *poller;
 
     struct spdk_utcp_sock_group_impl *group_impl;
+    struct utcp_thread_state *owner; /* The owner that opened or accepted it. */
 
     TAILQ_ENTRY(spdk_utcp_sock) link;
 };
@@ -62,6 +65,7 @@ struct spdk_utcp_sock_group_impl {
     struct utcp_poller *poller;
     struct spdk_has_data_list socks_with_data;
     int placement_id;
+    struct utcp_thread_state *owner;
 };
 
 /* One network epoll per execution owner, including ungrouped listeners. */
@@ -595,7 +599,17 @@ struct utcp_thread_state {
     bool initialized;
     unsigned index;
     BACKEND_THREAD_INITIALIZER initializer;
+    /* The owner's open sock groups and sockets (atomic: a socket may close on
+     * another thread). */
+    unsigned groups, sockets;
 };
+
+/* Owners whose end failed (utcp_stats.h). */
+static unsigned utcp_end_failures;
+
+unsigned utcp_owner_end_failures(void) {
+    return __atomic_load_n(&utcp_end_failures, __ATOMIC_RELAXED);
+}
 
 /* Each owner's accepted connections (utcp_stats.h). */
 static uint64_t utcp_accepted[UTCP_STATS_OWNERS];
@@ -641,6 +655,52 @@ static struct utcp_thread_state *ensure_thread_init_barrier(void) {
     }
     state->initialized = true;
     return state;
+}
+
+/* Closes one of the owner's sock groups (count: &owner->groups) or sockets
+ * (&owner->sockets). Once the last of both closed, on its own thread, the
+ * owner ends: ntcp's shim records its counters and drops its Network
+ * (mux_ntcp_worker_fini), which ntcp_mux_fini needs of every owner. In SPDK's
+ * target that is each reactor's nvmf poll group teardown: every qpair's socket
+ * closed before (lib/nvmf/nvmf.c), nvmf_tcp_poll_group_destroy closes the
+ * group's listeners, then its sock group (lib/nvmf/tcp.c). Other backends'
+ * owners have no end here: worker execution ends its own, and the rest have
+ * none per thread. */
+static void utcp_owner_release(struct utcp_thread_state *owner, unsigned *count) {
+    unsigned left = __atomic_sub_fetch(count, 1, __ATOMIC_RELAXED);
+#if defined(USE_NTCP)
+    unsigned groups = __atomic_load_n(&owner->groups, __ATOMIC_RELAXED);
+    unsigned sockets = __atomic_load_n(&owner->sockets, __ATOMIC_RELAXED);
+
+    if (mux_worker_active() || !owner->initialized) {
+        return;
+    }
+    if (groups != 0 || sockets != 0) {
+        if (count == &owner->groups && left == 0) {
+            fprintf(stderr, "utcp: owner %u closed its last sock group with %u sockets open: "
+                    "it ends when they close\n", owner->index, sockets);
+        }
+        return;
+    }
+    if (mux_worker_local(&utcp_thread_state_key, sizeof(*owner)) != owner) {
+        __atomic_add_fetch(&utcp_end_failures, 1, __ATOMIC_RELAXED);
+        fprintf(stderr, "utcp: owner %u: its last socket closed on another thread, "
+                "where the owner cannot end\n", owner->index);
+        return;
+    }
+    /* ntcp starts an owner once: a later use of this thread fails (EBUSY). */
+    owner->initialized = false;
+    if (mux_ntcp_worker_fini() < 0) {
+        int error = mux_errno();
+        __atomic_add_fetch(&utcp_end_failures, 1, __ATOMIC_RELAXED);
+        fprintf(stderr, "utcp: owner %u cannot end: %s\n", owner->index, strerror(error));
+        return;
+    }
+    fprintf(stderr, "utcp: owner %u ended\n", owner->index);
+#else
+    (void)owner;
+    (void)left;
+#endif
 }
 
 static struct spdk_sock *utcp_sock_create(const char *ip, int port,
@@ -803,6 +863,8 @@ static struct spdk_sock *utcp_sock_create(const char *ip, int port,
             return NULL;
         }
     }
+    sock->owner = state;
+    __atomic_add_fetch(&state->sockets, 1, __ATOMIC_RELAXED);
     return &sock->base;
 }
 
@@ -894,11 +956,14 @@ static struct spdk_sock *utcp_sock_accept(struct spdk_sock *_sock) {
     }
 
     new_sock->group_impl = group;
+    new_sock->owner = state;
+    __atomic_add_fetch(&state->sockets, 1, __ATOMIC_RELAXED);
     return &new_sock->base;
 }
 
 static int utcp_sock_close(struct spdk_sock *_sock) {
     struct spdk_utcp_sock *sock = __utcp_sock(_sock);
+    struct utcp_thread_state *owner = sock->owner;
     int error = 0;
 
     assert(TAILQ_EMPTY(&_sock->pending_reqs));
@@ -920,6 +985,7 @@ static int utcp_sock_close(struct spdk_sock *_sock) {
     spdk_pipe_destroy(sock->recv_pipe);
     free(sock->recv_buf);
     free(sock);
+    utcp_owner_release(owner, &owner->sockets);
 
     if (error != 0) {
         errno = error;
@@ -1436,6 +1502,8 @@ static struct spdk_sock_group_impl *utcp_sock_group_impl_create(void) {
     }
     TAILQ_INIT(&group_impl->socks_with_data);
     group_impl->placement_id = -1;
+    group_impl->owner = state;
+    __atomic_add_fetch(&state->groups, 1, __ATOMIC_RELAXED);
 
     if (g_spdk_utcp_sock_impl_opts.enable_placement_id == PLACEMENT_CPU) {
         spdk_sock_map_insert(&g_map, spdk_env_get_current_core(),
@@ -1695,6 +1763,7 @@ static int utcp_sock_group_impl_poll(struct spdk_sock_group_impl *_group,
 
 static int utcp_sock_group_impl_close(struct spdk_sock_group_impl *_group) {
     struct spdk_utcp_sock_group_impl *group = __utcp_group_impl(_group);
+    struct utcp_thread_state *owner = group->owner;
     int rc;
 
     if (g_spdk_utcp_sock_impl_opts.enable_placement_id == PLACEMENT_CPU) {
@@ -1704,6 +1773,7 @@ static int utcp_sock_group_impl_close(struct spdk_sock_group_impl *_group) {
     assert(TAILQ_EMPTY(&group->socks_with_data));
     rc = utcp_poller_put(group->poller);
     free(group);
+    utcp_owner_release(owner, &owner->groups);
     return rc;
 }
 

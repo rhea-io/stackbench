@@ -12,4 +12,9 @@
  * (relaxed, at accept), read by anyone. */
 uint64_t utcp_owner_accepted(unsigned owner);
 
+/* Owners whose end failed so far (each described on stderr): utcp ends an
+ * owner on its thread once its last sock group and socket closed, on stacks
+ * that end owners per thread (ntcp). */
+unsigned utcp_owner_end_failures(void);
+
 #endif
