@@ -38,7 +38,12 @@
 //!                               "deferred_flushes": 0, "aborts": 0,
 //!                               "wait_ns": 0, "spin_ns": 0,
 //!                               "drives_flush": 0, "drives_service": 0,
-//!                               "polls_empty": 0, "send_buffer_locks": 0,
+//!                               "polls_empty": 0,
+//!                               "received_per_drive": {"0": 0, "1": 0,
+//!                                                      "2-3": 0, "4-7": 0,
+//!                                                      "8-15": 0, "16-31": 0,
+//!                                                      "32-64": 0},
+//!                               "send_buffer_locks": 0,
 //!                               "receive_buffer_locks": 0,
 //!                               "buffer_refusals": 0, "run_ns": 0},
 //!               "snapshot": null | {"token": "...", "counters": {...},
@@ -106,9 +111,14 @@
 //! descriptor it includes the sleeps); "drives_flush" are the drives with
 //! the flush budget (transmit only), "drives_service" the full ones, and
 //! "polls_empty" those full drives that received no packet from the
-//! backend; "send_buffer_locks" and "receive_buffer_locks" count the
-//! sockets whose direction SO_SNDBUF or SO_RCVBUF locked (set on the
-//! socket, or on the listener it was accepted from), each once, and
+//! backend; "received_per_drive" splits the full drives that returned a
+//! report by how many frames they received from the backend (the buckets
+//! name the counts they hold; at most 64, the drive's receive budget), so
+//! that "0" is "polls_empty", and the counter "received" over the drives of
+//! the other buckets is the mean of those that received any;
+//! "send_buffer_locks" and "receive_buffer_locks" count the sockets whose
+//! direction SO_SNDBUF or SO_RCVBUF locked (set on the socket, or on the
+//! listener it was accepted from), each once, and
 //! "buffer_refusals" the SO_SNDBUF and SO_RCVBUF settings ntcp's buffer
 //! budget refused with ENOMEM, which Linux never refuses (also in
 //! "refusals"' "enomem"); "run_ns" is the owner thread's CPU time when the counts were
@@ -301,6 +311,11 @@ pub fn shim(shim: crate::owner::Shim, run_ns: u64) -> Value {
         .zip(shim.events_per_wait)
         .map(|(&(_, name), count)| (name.to_owned(), count.into()))
         .collect();
+    let received: Map<String, Value> = crate::owner::RECEIVE_BUCKETS
+        .iter()
+        .zip(shim.received_per_drive)
+        .map(|(&(_, name), count)| (name.to_owned(), count.into()))
+        .collect();
     json!({
         "epoll_waits": shim.epoll_waits(),
         "empty_epoll_waits": shim.empty_epoll_waits,
@@ -312,7 +327,8 @@ pub fn shim(shim: crate::owner::Shim, run_ns: u64) -> Value {
         "spin_ns": shim.spin_ns,
         "drives_flush": shim.drives_flush,
         "drives_service": shim.drives_service,
-        "polls_empty": shim.polls_empty,
+        "polls_empty": shim.polls_empty(),
+        "received_per_drive": received,
         "send_buffer_locks": shim.send_locks,
         "receive_buffer_locks": shim.receive_locks,
         "buffer_refusals": shim.buffer_refusals,
@@ -706,7 +722,7 @@ mod tests {
             spin_ns: 400,
             drives_flush: 12,
             drives_service: 13,
-            polls_empty: 10,
+            received_per_drive: [10, 1, 0, 0, 1, 0, 1],
             send_locks: 14,
             receive_locks: 15,
             buffer_refusals: 16,
@@ -775,6 +791,8 @@ mod tests {
                    "deferred_writes": 7, "deferred_flushes": 2, "aborts": 8,
                    "wait_ns": 900, "spin_ns": 400, "drives_flush": 12,
                    "drives_service": 13, "polls_empty": 10,
+                   "received_per_drive": {"0": 10, "1": 1, "2-3": 0, "4-7": 0,
+                                          "8-15": 1, "16-31": 0, "32-64": 1},
                    "send_buffer_locks": 14, "receive_buffer_locks": 15,
                    "buffer_refusals": 16, "run_ns": 1000})
         );

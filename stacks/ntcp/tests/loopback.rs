@@ -3788,6 +3788,7 @@ fn the_shim_counts_its_deferred_writes_and_the_events_of_each_epoll_wait() {
         "drives_flush",
         "drives_service",
         "polls_empty",
+        "received_per_drive",
         "run_ns",
     ] {
         counts.as_object_mut().unwrap().remove(timed);
@@ -4076,6 +4077,162 @@ fn the_shim_counts_the_time_and_the_drives_of_each_epoll_wait() {
         (0, 0),
         "{peer}"
     );
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// This owner thread's (owner `owner`'s) whole counter snapshot `token` of
+/// the status file at `path` it answers itself, syncing until its answer is
+/// there.
+fn own_snapshot(path: &std::path::Path, owner: usize, token: &str) -> serde_json::Value {
+    let request = format!("{}.snapshot", path.display());
+    std::fs::write(format!("{request}.tmp"), token).unwrap();
+    std::fs::rename(format!("{request}.tmp"), &request).unwrap();
+    let start = Instant::now();
+    loop {
+        assert_eq!(ntcp_mux_sync(), 0);
+        let now = status(path);
+        let snapshot = &now["members"][owner]["snapshot"];
+        if snapshot["token"] == token {
+            std::fs::remove_file(&request).unwrap();
+            return snapshot.clone();
+        }
+        assert!(start.elapsed() < PATIENCE, "unanswered snapshot: {now}");
+    }
+}
+
+#[test]
+fn full_drives_are_counted_by_the_frames_they_received() {
+    const CONNECTIONS: usize = 8;
+    // One-byte segments per connection, within its initial window: 72 in
+    // all, more than a drive's receive budget of 64.
+    const ROUNDS: usize = 9;
+    const PORT: u16 = 7107;
+    let path = status_path("received");
+    // Every write of the peer goes out at once, a segment of its own.
+    let mut config = shared(1, CONNECTIONS, &path);
+    let end = config.rfind('}').unwrap();
+    config.replace_range(end.., r#", "flush": "immediate"}"#);
+    let (ready_tx, ready_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    let (sent_tx, sent_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    let (phases_tx, phases_rx) = channel();
+    let status_file = path.clone();
+    owners_config(
+        "received",
+        &config,
+        vec![
+            Box::new(move || {
+                let path = status_file;
+                let listener = tcp_socket(0);
+                assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, PORT), 0);
+                assert_eq!(ntcp_mux_listen(listener, 16), 0);
+                ready_tx.send(()).unwrap();
+                let accepted: Vec<i32> = (0..CONNECTIONS).map(|_| accept(listener, 0).0).collect();
+                assert!(accepted.iter().all(|&fd| fd >= 0), "{accepted:?}");
+                let mut snapshots = vec![own_snapshot(&path, 0, "start")];
+                // Idle: only empty drives.
+                snapshots.push(own_snapshot(&path, 0, "idle"));
+                // `segments` one-byte segments of the peer arrive while
+                // this owner does not drive; its syncs receive them.
+                let mut take = |segments: usize, token: &str| {
+                    go_tx.send(segments).unwrap();
+                    sent_rx.recv().unwrap();
+                    for _ in 0..segments.div_ceil(64) {
+                        assert_eq!(ntcp_mux_sync(), 0);
+                    }
+                    for &fd in &accepted[..segments.min(CONNECTIONS)] {
+                        read_exact(fd, segments / CONNECTIONS.min(segments));
+                    }
+                    snapshots.push(own_snapshot(&path, 0, token));
+                };
+                take(3, "three");
+                take(CONNECTIONS * ROUNDS, "burst");
+                go_tx.send(0).unwrap();
+                for fd in accepted {
+                    assert_eq!(ntcp_mux_close(fd), 0);
+                }
+                assert_eq!(ntcp_mux_close(listener), 0);
+                phases_tx.send(snapshots).unwrap();
+            }),
+            Box::new(move || {
+                ready_rx.recv().unwrap();
+                let fds: Vec<i32> = (0..CONNECTIONS)
+                    .map(|i| {
+                        let fd = tcp_socket(0);
+                        assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
+                        assert_eq!(connect(fd, A, PORT), 0, "connection {i}");
+                        fd
+                    })
+                    .collect();
+                // Driving while waiting: the owner's ACKs come in at once,
+                // so nothing waits for a retransmission.
+                loop {
+                    let segments = pump(&go_rx);
+                    if segments == 0 {
+                        break;
+                    }
+                    let used = segments.min(CONNECTIONS);
+                    for _ in 0..segments / used {
+                        for &fd in &fds[..used] {
+                            assert_eq!(write(fd, b"x"), 1);
+                        }
+                    }
+                    sent_tx.send(()).unwrap();
+                }
+                for fd in fds {
+                    assert_eq!(ntcp_mux_close(fd), 0);
+                }
+                done_tx.send(()).unwrap();
+            }),
+        ],
+    );
+    done_rx.recv().unwrap();
+    let snapshots = phases_rx.recv().unwrap();
+    // Per phase: the growth of the frames ntcp received and of each bucket.
+    let growth = |phase: usize| {
+        let (old, new) = (&snapshots[phase - 1], &snapshots[phase]);
+        let received = new["counters"]["received"].as_u64().unwrap()
+            - old["counters"]["received"].as_u64().unwrap();
+        (
+            received,
+            shim_growth(
+                &old["shim"]["received_per_drive"],
+                &new["shim"]["received_per_drive"],
+            ),
+        )
+    };
+    let buckets = ["0", "1", "2-3", "4-7", "8-15", "16-31", "32-64"];
+    let filled = |bucket: &serde_json::Value| -> Vec<(&'static str, u64)> {
+        buckets
+            .iter()
+            .map(|&name| (name, bucket[name].as_u64().unwrap()))
+            .filter(|&(name, count)| name != "0" && count > 0)
+            .collect()
+    };
+    // Negative control: idle syncs fill the empty bucket alone.
+    let (received, idle) = growth(1);
+    assert_eq!((received, filled(&idle)), (0, vec![]), "{idle}");
+    assert!(idle["0"].as_u64().unwrap() >= 1, "{idle}");
+    // Three segments in one drive.
+    let (received, three) = growth(2);
+    assert_eq!((received, filled(&three)), (3, vec![("2-3", 1)]), "{three}");
+    // 72: the budget's 64 in one drive, the other 8 in the next.
+    let (received, burst) = growth(3);
+    assert_eq!(
+        (received, filled(&burst)),
+        (72, vec![("8-15", 1), ("32-64", 1)]),
+        "{burst}"
+    );
+    // At the end, the empty polls are the empty bucket's.
+    let end = status(&path);
+    for member in [0, 1] {
+        let shim = &end["members"][member]["shim"];
+        assert_eq!(
+            shim["polls_empty"], shim["received_per_drive"]["0"],
+            "{shim}"
+        );
+    }
     std::fs::remove_file(&path).unwrap();
 }
 

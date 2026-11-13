@@ -429,6 +429,37 @@ fn event_bucket(events: usize) -> usize {
         .expect("the last bucket has no bound")
 }
 
+/// The bucket of each count of frames a full drive received from the
+/// backend: the largest count in it, and its name in the status file. ntcp
+/// receives at most WORK_BUDGET.receive frames a drive (handoffs of other
+/// members and retained input aside, which it does not count received).
+pub const RECEIVE_BUCKETS: [(usize, &str); 7] = [
+    (0, "0"),
+    (1, "1"),
+    (3, "2-3"),
+    (7, "4-7"),
+    (15, "8-15"),
+    (31, "16-31"),
+    (WORK_BUDGET.receive, "32-64"),
+];
+const _: () = assert!(WORK_BUDGET.receive == 64, "the last receive bucket's name");
+
+/// The index in RECEIVE_BUCKETS of each count of frames a full drive can
+/// receive: one load per drive, and a count above the budget is out of
+/// bounds (a panic, which aborts).
+const RECEIVE_BUCKET: [u8; WORK_BUDGET.receive + 1] = {
+    let mut table = [0; WORK_BUDGET.receive + 1];
+    let (mut received, mut bucket) = (0, 0);
+    while received <= WORK_BUDGET.receive {
+        if received > RECEIVE_BUCKETS[bucket].0 {
+            bucket += 1;
+        }
+        table[received] = bucket as u8;
+        received += 1;
+    }
+    table
+};
+
 /// The shim's own counts of its hybrid flush, its epoll_waits and its
 /// aborting closes, each only growing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -464,9 +495,10 @@ pub struct Shim {
     /// Full drives: one per pass of epoll_wait's loop, per sync and per step
     /// of a blocking call or a lingering close.
     pub drives_service: u64,
-    /// Full drives that received no packet from the backend (handoffs of
-    /// other members aside): their receive poll found none.
-    pub polls_empty: u64,
+    /// The full drives that returned a report, by RECEIVE_BUCKETS of how
+    /// many frames they received from the backend (handoffs of other
+    /// members aside).
+    pub received_per_drive: [u64; RECEIVE_BUCKETS.len()],
     /// Sockets whose send direction SO_SNDBUF locked, each counted once:
     /// set on it, or on the listener that it was accepted from.
     pub send_locks: u64,
@@ -481,6 +513,12 @@ impl Shim {
     /// The epoll_waits that returned events.
     pub fn epoll_waits(&self) -> u64 {
         self.events_per_wait.iter().sum()
+    }
+
+    /// Full drives that received no packet from the backend (handoffs of
+    /// other members aside): their receive poll found none.
+    pub fn polls_empty(&self) -> u64 {
+        self.received_per_drive[0]
     }
 }
 
@@ -687,7 +725,9 @@ impl Owner {
         }
         self.shim.drives_service += 1;
         let report = self.drive(WORK_BUDGET);
-        self.shim.polls_empty += u64::from(report.is_some_and(|r| r.received == 0));
+        if let Some(r) = report {
+            self.shim.received_per_drive[usize::from(RECEIVE_BUCKET[r.received])] += 1;
+        }
         self.fresh = true;
         let more = self.drain();
         (report, more)
@@ -2029,7 +2069,8 @@ mod tests {
         let drives = drives.borrow();
         assert!(drives.full >= 2, "{} drives", drives.full);
         assert_eq!(shim.drives_service, drives.full);
-        assert_eq!(shim.polls_empty, drives.full);
+        assert_eq!(shim.polls_empty(), drives.full);
+        assert_eq!(shim.received_per_drive.iter().sum::<u64>(), drives.full);
         assert_eq!((shim.drives_flush, drives.flush), (0, 0));
     }
 
@@ -2073,7 +2114,11 @@ mod tests {
             assert_eq!(owner.sync(), Ok(0));
         }
         let shim = owner.shim();
-        assert_eq!((shim.drives_service, shim.polls_empty), (3, 1), "{shim:?}");
+        assert_eq!(
+            (shim.drives_service, shim.polls_empty()),
+            (3, 1),
+            "{shim:?}"
+        );
         // Not epoll_waits: no time waited.
         assert_eq!((shim.wait_ns, shim.spin_ns), (0, 0));
         // listen on a named port ntcp holds drives with the flush budget
@@ -2093,6 +2138,76 @@ mod tests {
             "{shim:?}"
         );
         assert_eq!((shim.drives_service, drives.borrow().full), (3, 3));
+    }
+
+    #[test]
+    fn received_counts_fall_in_their_buckets() {
+        let named = |received: usize| RECEIVE_BUCKETS[usize::from(RECEIVE_BUCKET[received])].1;
+        for (received, bucket) in [
+            (0, "0"),
+            (1, "1"),
+            (2, "2-3"),
+            (3, "2-3"),
+            (4, "4-7"),
+            (7, "4-7"),
+            (8, "8-15"),
+            (15, "8-15"),
+            (16, "16-31"),
+            (31, "16-31"),
+            (32, "32-64"),
+            (WORK_BUDGET.receive, "32-64"),
+        ] {
+            assert_eq!(named(received), bucket, "{received}");
+        }
+        // Every count from none to the budget lies in its bucket, and the
+        // buckets follow on from each other; above the budget there is none.
+        let mut first = 0;
+        for (index, &(most, name)) in RECEIVE_BUCKETS.iter().enumerate() {
+            for received in first..=most {
+                assert_eq!(
+                    usize::from(RECEIVE_BUCKET[received]),
+                    index,
+                    "{received} in {name}"
+                );
+            }
+            first = most + 1;
+        }
+        assert_eq!(first, RECEIVE_BUCKET.len());
+        assert_eq!(RECEIVE_BUCKET.get(WORK_BUDGET.receive + 1), None);
+    }
+
+    #[test]
+    fn full_drives_are_counted_by_the_frames_they_received() {
+        let (mut owner, drives) = busy(2, &[0, 1, 3, 64, 5, 0, 32, 31, 8]);
+        for _ in 0..9 {
+            assert_eq!(owner.sync(), Ok(0));
+        }
+        let shim = owner.shim();
+        assert_eq!(shim.received_per_drive, [2, 1, 1, 1, 1, 1, 2], "{shim:?}");
+        assert_eq!(
+            (shim.drives_service, shim.polls_empty()),
+            (9, 2),
+            "{shim:?}"
+        );
+        // Drives with the flush budget receive nothing and count in no
+        // bucket (listen on a port ntcp holds: three of them).
+        let fd = owner
+            .socket_create(libc::AF_INET, libc::SOCK_STREAM, 0)
+            .unwrap();
+        assert_eq!(
+            owner.bind(fd, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 7000)),
+            Ok(0)
+        );
+        assert_eq!(owner.listen(fd, 1), Err(libc::EADDRINUSE));
+        assert_eq!(drives.borrow().flush, 3);
+        assert_eq!(owner.shim().received_per_drive, shim.received_per_drive);
+    }
+
+    #[test]
+    #[should_panic(expected = "index out of bounds")]
+    fn a_drive_that_received_more_than_its_budget_is_refused_loudly() {
+        let (mut owner, _) = busy(2, &[WORK_BUDGET.receive + 1]);
+        let _ = owner.sync();
     }
 
     #[test]
