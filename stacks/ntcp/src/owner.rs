@@ -40,13 +40,18 @@
 //! packet a member receives for another member's flow is handed to that
 //! member, and an owner that sleeps on its backend's descriptor also wakes
 //! for handoffs (its wake eventfd).
+//!
+//! Probe. With "residence" in the configuration (a diagnostic,
+//! residence.rs) the owner tells its `Probe` of every read, write, close
+//! and drive; without, it has none, and each of those places only tests
+//! for it.
 
 use crate::config::Flush;
 use crate::engine::Engine;
 use crate::errno;
 use ntcp_native::{
     BlockReason, ConnId, ConnectOptions, DriveReport, Error, Event, ListenerId, ReadOutcome,
-    WorkBudget,
+    RxReadTimestamps, WorkBudget,
 };
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -522,6 +527,41 @@ impl Shim {
     }
 }
 
+/// A diagnostic that follows each request through the owner (residence.rs):
+/// told of each read's last-byte timestamps, of each write call and its
+/// writes, which it makes, of each close and of each drive.
+pub trait Probe {
+    /// A read of connection `id` returned data whose last byte has
+    /// `timestamps`.
+    fn read(&mut self, id: ConnId, timestamps: Option<RxReadTimestamps>);
+    /// One write of a write call to connection `id`, made on `net`.
+    fn write(
+        &mut self,
+        net: &mut dyn Engine,
+        id: ConnId,
+        data: &[u8],
+    ) -> ntcp_native::Result<usize>;
+    /// The write call to connection `id` ended, having written some.
+    fn written(&mut self, id: ConnId);
+    /// The owner closed connection `id`.
+    fn closed(&mut self, id: ConnId);
+    /// A drive at `now` with the flush budget (`flush`) or the full one
+    /// returned `report`.
+    fn drove(&mut self, net: &mut dyn Engine, now: u64, flush: bool, report: Option<&DriveReport>);
+    /// What it recorded, for the status file's shim section.
+    fn status(&self) -> serde_json::Value;
+}
+
+/// `shim`'s counts as the status file names them (status::shim), with
+/// `run_ns` and, as "residence", what `probe` recorded.
+fn shim_status(shim: Shim, run_ns: u64, probe: Option<&dyn Probe>) -> serde_json::Value {
+    let mut value = crate::status::shim(shim, run_ns);
+    if let Some(probe) = probe {
+        value["residence"] = probe.status();
+    }
+    value
+}
+
 /// The calls the shim failed for want of room: EMFILE (a connection,
 /// listener or descriptor table full, no free port to bind), ENOMEM (an open
 /// or setter ntcp's buffer budget or the allocator refused) and
@@ -564,6 +604,8 @@ pub struct Owner {
     listeners_changed: bool,
     /// Snapshot requests of the status file, looked for from the drives.
     watch: Option<crate::status::Watch>,
+    /// The residence diagnostic's (set_probe).
+    probe: Option<Box<dyn Probe>>,
 }
 
 fn ipv4(address: SocketAddr) -> SocketAddrV4 {
@@ -607,7 +649,19 @@ impl Owner {
             shim: Shim::default(),
             listeners_changed: false,
             watch,
+            probe: None,
         }
+    }
+
+    /// Tell `probe` of every read, write, close and drive from now on.
+    pub fn set_probe(&mut self, probe: Box<dyn Probe>) {
+        self.probe = Some(probe);
+    }
+
+    /// The owner's shim counts as the status file names them, with
+    /// `run_ns`, its thread's CPU time, and what its probe recorded.
+    pub fn shim_status(&self, run_ns: u64) -> serde_json::Value {
+        shim_status(self.shim(), run_ns, self.probe.as_deref())
     }
 
     /// Count a call that failed with `errno` if it was refused for room.
@@ -660,6 +714,14 @@ impl Owner {
     fn drive(&mut self, budget: WorkBudget) -> Option<DriveReport> {
         let now = self.now();
         let report = self.net.drive(now, budget);
+        if let Some(probe) = &mut self.probe {
+            probe.drove(
+                &mut *self.net,
+                now,
+                budget.receive == 0,
+                report.as_ref().ok(),
+            );
+        }
         // Whatever was written is on its way; a drive that ran out of
         // transmit budget reports more work.
         self.shim.deferred_flushes += u64::from(self.dirty);
@@ -668,11 +730,12 @@ impl Owner {
             && watch.due(now)
         {
             let (net, refusals, shim) = (&self.net, self.refusals, self.shim);
+            let probe = self.probe.as_deref();
             let take = || {
                 (
                     crate::status::counters(&net.counters()),
                     crate::status::refusals(refusals),
-                    crate::status::shim(shim, thread_cpu_ns()),
+                    shim_status(shim, thread_cpu_ns(), probe),
                 )
             };
             if let Err(e) = watch.poll(now, take) {
@@ -703,6 +766,14 @@ impl Owner {
             self.flush_now();
         }
         self.fresh = true;
+    }
+
+    /// A write call to connection `id` ends, having written some.
+    fn written(&mut self, id: ConnId) {
+        if let Some(probe) = &mut self.probe {
+            probe.written(id);
+        }
+        self.wrote();
     }
 
     /// A write was accepted.
@@ -1305,7 +1376,16 @@ impl Owner {
             let mut failure = None;
             for buffer in buffers.iter_mut().filter(|b| !b.is_empty()) {
                 match self.net.try_read(id, buffer) {
-                    Ok(ReadOutcome::Data { len, .. }) => total += len,
+                    Ok(ReadOutcome::Data {
+                        len,
+                        last_byte_timestamps,
+                        ..
+                    }) => {
+                        total += len;
+                        if let Some(probe) = &mut self.probe {
+                            probe.read(id, last_byte_timestamps);
+                        }
+                    }
                     Ok(ReadOutcome::Eof) => {
                         self.socket_mut(fd)?.eof = true;
                         break;
@@ -1394,7 +1474,11 @@ impl Owner {
                 }
                 let mut offset = std::mem::take(&mut skip);
                 while offset < buffer.len() {
-                    match self.net.try_write(id, &buffer[offset..]) {
+                    let written = match &mut self.probe {
+                        None => self.net.try_write(id, &buffer[offset..]),
+                        Some(probe) => probe.write(&mut *self.net, id, &buffer[offset..]),
+                    };
+                    match written {
                         Ok(0) | Err(Error::WouldBlock(_)) => break 'buffers,
                         Ok(n) => {
                             offset += n;
@@ -1409,7 +1493,7 @@ impl Owner {
             }
             if let Some(e) = failure {
                 if total > 0 {
-                    self.wrote();
+                    self.written(id);
                     return Ok(total as isize);
                 }
                 let socket = self.socket_mut(fd)?;
@@ -1425,7 +1509,7 @@ impl Owner {
                 });
             }
             if total == wanted || (nonblocking && total > 0) {
-                self.wrote();
+                self.written(id);
                 return Ok(total as isize);
             }
             if nonblocking {
@@ -1473,6 +1557,9 @@ impl Owner {
                 match socket.state {
                     State::Connecting(id) | State::Connected(id) => {
                         self.connections.remove(&id);
+                        if let Some(probe) = &mut self.probe {
+                            probe.closed(id);
+                        }
                         lingering = self
                             .close_connection(id, socket.linger)
                             .map(|wait| (id, wait));
@@ -2016,6 +2103,86 @@ mod tests {
         fn set_wake_fd(&mut self, _: OwnedFd) -> ntcp_native::Result<()> {
             unimplemented!()
         }
+        // Only a probe asks for these: an owner without one never does.
+        fn try_write_with(
+            &mut self,
+            _: ConnId,
+            _: &[u8],
+            _: ntcp_native::WriteOptions,
+        ) -> ntcp_native::Result<ntcp_native::WriteReceipt> {
+            unimplemented!("a write with options without a probe")
+        }
+        fn drain_timestamps(&mut self, _: &mut [ntcp_native::TimestampEvent]) -> DrainReport {
+            unimplemented!("a timestamp drain without a probe")
+        }
+        fn read_device_clock(&self) -> Option<std::io::Result<u64>> {
+            unimplemented!("a device clock read without a probe")
+        }
+        fn rx_timestamps(&self) -> Option<std::io::Result<crate::engine::RxTimestamps>> {
+            unimplemented!("an RX timestamp status without a probe")
+        }
+    }
+
+    /// What a Recording probe was told of: each drive's tick and kind
+    /// (flush budget or not).
+    #[derive(Default)]
+    struct Told {
+        drives: Vec<(u64, bool)>,
+    }
+
+    struct Recording(Rc<RefCell<Told>>);
+
+    impl Probe for Recording {
+        fn read(&mut self, _: ConnId, _: Option<RxReadTimestamps>) {
+            unimplemented!()
+        }
+        fn write(&mut self, _: &mut dyn Engine, _: ConnId, _: &[u8]) -> ntcp_native::Result<usize> {
+            unimplemented!()
+        }
+        fn written(&mut self, _: ConnId) {
+            unimplemented!()
+        }
+        fn closed(&mut self, _: ConnId) {
+            unimplemented!()
+        }
+        fn drove(&mut self, _: &mut dyn Engine, now: u64, flush: bool, _: Option<&DriveReport>) {
+            self.0.borrow_mut().drives.push((now, flush));
+        }
+        fn status(&self) -> serde_json::Value {
+            serde_json::json!({"drives": self.0.borrow().drives.len()})
+        }
+    }
+
+    #[test]
+    fn a_probe_is_told_of_every_drive_and_its_kind_and_shows_in_the_shim_section() {
+        let (mut owner, drives) = busy(2, &[1, 0]);
+        // Without one, the shim section is as it always was.
+        assert_eq!(owner.shim_status(7), crate::status::shim(owner.shim(), 7));
+        let told = Rc::new(RefCell::new(Told::default()));
+        owner.set_probe(Box::new(Recording(told.clone())));
+        for _ in 0..2 {
+            assert_eq!(owner.sync(), Ok(0));
+        }
+        // listen on a port ntcp holds: three drives with the flush budget.
+        let fd = owner
+            .socket_create(libc::AF_INET, libc::SOCK_STREAM, 0)
+            .unwrap();
+        assert_eq!(
+            owner.bind(fd, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 7000)),
+            Ok(0)
+        );
+        assert_eq!(owner.listen(fd, 1), Err(libc::EADDRINUSE));
+        let kinds: Vec<bool> = told.borrow().drives.iter().map(|&(_, f)| f).collect();
+        assert_eq!(kinds, [false, false, true, true, true]);
+        assert_eq!((drives.borrow().full, drives.borrow().flush), (2, 3));
+        // Each drive's own tick, never going back.
+        let ticks: Vec<u64> = told.borrow().drives.iter().map(|&(t, _)| t).collect();
+        assert!(ticks.windows(2).all(|w| w[0] <= w[1]), "{ticks:?}");
+        let shim = owner.shim_status(7);
+        assert_eq!(shim["residence"], serde_json::json!({"drives": 5}));
+        let mut without = shim.clone();
+        without.as_object_mut().unwrap().remove("residence");
+        assert_eq!(without, crate::status::shim(owner.shim(), 7));
     }
 
     /// The guest's net.core.rmem_max and wmem_max, ntcp's initial sizes.

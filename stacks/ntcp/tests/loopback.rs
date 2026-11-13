@@ -5138,3 +5138,235 @@ fn a_receive_size_the_budget_refuses_is_enomem_and_counted() {
     assert_eq!(end["members"][1]["shim"]["buffer_refusals"], 0);
     std::fs::remove_file(&path).unwrap();
 }
+
+/// Owner 0 serves two of the peer's connections `rounds` times once its
+/// clock calibration had 400 ms: each round the peer writes a request on
+/// both, and once both are readable owner 0 reads them, writes a reply to
+/// each (the first driven at once, the second deferred) and drives no more
+/// for 20 ms, when an epoll_wait flushes the second. Then it writes a byte
+/// no request asked for. Returns the status file once the owners finished;
+/// `residence`: the configuration's, if it names one.
+fn served_rounds(
+    name: &str,
+    port: u16,
+    residence: Option<bool>,
+    rounds: usize,
+) -> serde_json::Value {
+    let path = status_path(name);
+    let mut config = shared(1, 8, &path);
+    if let Some(on) = residence {
+        let end = config.rfind('}').unwrap();
+        config.replace_range(end.., &format!(r#", "residence": {on}}}"#));
+    }
+    let (ready_tx, ready_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    owners_config(
+        name,
+        &config,
+        vec![
+            Box::new(move || {
+                let listener = tcp_socket(libc::SOCK_NONBLOCK);
+                assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, port), 0);
+                assert_eq!(ntcp_mux_listen(listener, 16), 0);
+                let epfd = ntcp_mux_epoll_create();
+                assert!(epfd >= 0);
+                assert_eq!(
+                    epoll_ctl(epfd, libc::EPOLL_CTL_ADD, listener, EPOLLIN, 100),
+                    0
+                );
+                ready_tx.send(()).unwrap();
+                let mut accepted = Vec::new();
+                let start = Instant::now();
+                while accepted.len() < 2 {
+                    if !epoll_wait(epfd, 100).is_empty() {
+                        loop {
+                            let (new, _) = accept(listener, libc::SOCK_NONBLOCK);
+                            if new == -libc::EAGAIN {
+                                break;
+                            }
+                            assert!(new >= 0, "accept: {new}");
+                            accepted.push(new);
+                        }
+                    }
+                    assert!(start.elapsed() < PATIENCE, "accepted {accepted:?}");
+                }
+                assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_DEL, listener, 0, 0), 0);
+                for (index, &fd) in accepted.iter().enumerate() {
+                    assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
+                    assert_eq!(
+                        epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLIN, index as u64),
+                        0
+                    );
+                }
+                // Three clock pairs and more, 100 ms apart, before any request.
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(400) {
+                    epoll_wait(epfd, 20);
+                }
+                go_tx.send(()).unwrap();
+                for round in 0..rounds {
+                    let mut readable = [false; 2];
+                    let start = Instant::now();
+                    while readable != [true, true] {
+                        for (_, index) in epoll_wait(epfd, 100) {
+                            readable[index as usize] = true;
+                        }
+                        assert!(start.elapsed() < PATIENCE, "round {round}: {readable:?}");
+                    }
+                    for &fd in &accepted {
+                        assert_eq!(read_exact(fd, 1), b"q");
+                    }
+                    for &fd in &accepted {
+                        assert_eq!(write(fd, b"r"), 1);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    epoll_wait(epfd, 0);
+                }
+                assert_eq!(write(accepted[0], b"!"), 1);
+                epoll_wait(epfd, 0);
+                pump(&done_rx);
+                for fd in accepted {
+                    assert_eq!(ntcp_mux_close(fd), 0);
+                }
+                assert_eq!(ntcp_mux_close(listener), 0);
+                assert_eq!(ntcp_mux_close(epfd), 0);
+            }),
+            Box::new(move || {
+                ready_rx.recv().unwrap();
+                let fds: Vec<i32> = (0..2)
+                    .map(|i| {
+                        let fd = tcp_socket(0);
+                        assert_eq!(connect(fd, A, port), 0, "connection {i}");
+                        assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
+                        fd
+                    })
+                    .collect();
+                pump(&go_rx);
+                for _ in 0..rounds {
+                    for &fd in &fds {
+                        assert_eq!(write(fd, b"q"), 1);
+                    }
+                    assert_eq!(ntcp_mux_sync(), 0);
+                    for &fd in &fds {
+                        assert_eq!(read_exact(fd, 1), b"r");
+                    }
+                }
+                assert_eq!(read_exact(fds[0], 1), b"!");
+                for fd in fds {
+                    assert_eq!(ntcp_mux_close(fd), 0);
+                }
+                done_tx.send(()).unwrap();
+            }),
+        ],
+    );
+    let end = status(&path);
+    std::fs::remove_file(&path).unwrap();
+    end
+}
+
+/// The count of histogram `name` of `residence` with a lower bound of at
+/// least `least` nanoseconds, below it, and the largest lower bound.
+fn split(residence: &serde_json::Value, name: &str, least: u64) -> (u64, u64, u64) {
+    let histogram = residence["histograms"][name].as_object().unwrap();
+    let (mut above, mut below, mut largest) = (0, 0, 0);
+    for (lower, count) in histogram {
+        let (lower, count) = (lower.parse::<u64>().unwrap(), count.as_u64().unwrap());
+        largest = largest.max(lower);
+        if lower >= least {
+            above += count;
+        } else {
+            below += count;
+        }
+    }
+    (above, below, largest)
+}
+
+#[test]
+fn residence_pairs_each_request_with_its_reply_and_splits_out_the_deferral() {
+    const ROUNDS: u64 = 5;
+    let end = served_rounds("residence", 7190, Some(true), ROUNDS as usize);
+    assert_eq!(end["residence"]["tx_timestamp_phases"], 8, "{end}");
+    assert_eq!(end["residence"]["rx_timestamp_ranges"], 8, "{end}");
+    assert_eq!(end["residence"]["calibration_period_ns"], 100_000_000);
+    let residence = &end["members"][0]["shim"]["residence"];
+    let count = |name: &str| residence["counts"][name].as_u64().unwrap();
+    assert_eq!(
+        residence["rx_timestamps"],
+        serde_json::json!({"supported": true, "queue_enabled": true})
+    );
+    // A sample per request, each from the flush that sent its reply.
+    assert_eq!(count("samples"), 2 * ROUNDS, "{residence}");
+    assert_eq!(count("samples_flush"), 2 * ROUNDS, "{residence}");
+    assert_eq!((count("samples_service"), count("tx_blocked")), (0, 0));
+    assert_eq!(count("stamped_reads"), 2 * ROUNDS, "{residence}");
+    for name in [
+        "unstamped_reads",
+        "uncalibrated_reads",
+        "coalesced_reads",
+        "capacity_writes",
+        "partial_writes",
+        "open_writes",
+        "cancelled",
+        "closed",
+        "closed_events",
+        "unmatched",
+        "negative",
+        "calibration_rejected",
+        "clock_errors",
+    ] {
+        assert_eq!(count(name), 0, "{name}: {residence}");
+    }
+    // The byte no request asked for.
+    assert_eq!(count("continuation_writes"), 1, "{residence}");
+    assert!(count("calibrations") >= 4, "{residence}");
+    // The loopback link's synthetic device clock: 0.8 ns a tick.
+    let fit = &residence["fit"];
+    assert!(
+        (fit["rate_ns_per_tick"].as_f64().unwrap() - 0.8).abs() < 1e-3,
+        "{fit}"
+    );
+    assert!(fit["residual_rms_ns"].as_f64().unwrap() < 1e6, "{fit}");
+    // Each round's second reply waited 20 ms for the flush, its first not.
+    let ms = 1_000_000;
+    let (deferred, prompt, _) = split(residence, "deferral_ns", 16 * ms);
+    assert_eq!((deferred, prompt), (ROUNDS, ROUNDS), "{residence}");
+    let (late, early, lower) = split(residence, "lower_ns", 16 * ms);
+    assert_eq!((late, early), (ROUNDS, ROUNDS), "{residence}");
+    let (_, _, upper) = split(residence, "upper_ns", 0);
+    assert!(upper >= lower, "{residence}");
+    let (above, _, _) = split(residence, "upper_ns", 16 * ms);
+    assert!(above >= ROUNDS, "{residence}");
+    assert!(lower < 1000 * ms, "{residence}");
+}
+
+#[test]
+fn without_residence_the_status_and_the_owners_are_as_before() {
+    // No "residence", and "residence": false, are the same: the header and
+    // the shim sections name none, and the buffer floor has no timestamp
+    // records in its charge.
+    let mut floors = Vec::new();
+    for (name, port, residence) in [
+        ("residence-none", 7191, None),
+        ("residence-off", 7192, Some(false)),
+        ("residence-on", 7193, Some(true)),
+    ] {
+        let end = served_rounds(name, port, residence, 1);
+        let on = residence == Some(true);
+        assert_eq!(end.get("residence").is_some(), on, "{end}");
+        for member in end["members"].as_array().unwrap() {
+            assert_eq!(member["shim"].get("residence").is_some(), on, "{member}");
+        }
+        floors.push(end["members"][0]["buffer_floor"].as_u64().unwrap());
+    }
+    assert_eq!(floors[0], floors[1]);
+    assert!(floors[2] > floors[1], "{floors:?}");
+}
+
+#[test]
+fn a_residence_configuration_that_is_no_boolean_is_einval() {
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let text = LOOPBACK.replace("\"mtu\"", "\"residence\": \"on\", \"mtu\"");
+    assert_eq!(init("residence-bad", &text), -libc::EINVAL);
+    assert_eq!(ntcp_mux_owner_count(), 0);
+}

@@ -10,7 +10,8 @@
  *    "cpus": [0, 1, 2, 3], "max_connections": 1024, "eal_args": [],
  *    "status": "/run/ntcp-status.json", "flush": "deferred" | "immediate",
  *    "lcores": "main" | "owners", "memory_bytes": 25769803776,
- *    "rmem_max": 212992, "wmem_max": 212992}
+ *    "rmem_max": 212992, "wmem_max": 212992,
+ *    "residence": false}
  *
  * "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
  * required; "pci" is required for, and only allowed with, "dpdk", "peer" for
@@ -21,7 +22,14 @@
  * the host's physical memory), as are "rmem_max" and "wmem_max", both or
  * neither (1 to INT_MAX; default: the kernel's net.core.rmem_max and
  * wmem_max, read from /proc/sys/net/core at ntcp_mux_init, which fails if
- * it cannot read them); unknown keys are errors.
+ * it cannot read them); unknown keys are errors. "residence"
+ * (default false) is a diagnostic: every owner records how long each
+ * request stays in it, from the device's RX timestamp of its last byte to
+ * the drive that emits its response (the port enables RX timestamps, and
+ * ntcp_mux_init fails with -ENOTSUP on a device without them;
+ * ntcp_mux_thread_init fails with -ENOTSUP where the queue's device clock
+ * cannot be read); on "loopback-pair" a synthetic device clock stamps the
+ * packets.
  *
  * The owners share "address": ntcp divides its TCP flows among them by the
  * Toeplitz hash of the 4-tuple through a table of owners (ntcp-native's
@@ -84,7 +92,9 @@
  * whose send or receive direction SO_SNDBUF or SO_RCVBUF locked and the
  * SO_SNDBUF and SO_RCVBUF settings refused with -ENOMEM; the status names
  * the configuration's "flush" and "lcores", and the rmem_max and wmem_max
- * in force with where they came from ("socket_buffers"). A port is served once
+ * in force with where they came from ("socket_buffers"), and with "residence"
+ * each owner's shim counts hold what it recorded ("residence"). A port is
+ * served once
  * every owner lists it. A status file that
  * cannot be written fails ntcp_mux_init, ntcp_mux_thread_init and
  * ntcp_mux_thread_fini, and a listen or close whose change it cannot

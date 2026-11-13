@@ -5,13 +5,16 @@
 //!  "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [0, 1, 2, 3],
 //!  "max_connections": 1024, "eal_args": [], "status": "/run/ntcp-status.json",
 //!  "flush": "deferred" | "immediate", "lcores": "main" | "owners",
-//!  "memory_bytes": 25769803776, "rmem_max": 212992, "wmem_max": 212992}
+//!  "memory_bytes": 25769803776, "rmem_max": 212992, "wmem_max": 212992,
+//!  "residence": false}
 //!
 //! "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
 //! required, "pci" and "memory_bytes" for dpdk ("pci" only for it), "peer"
 //! for (and only for) loopback-pair; "gateway", "cpus", "eal_args",
-//! "status", "flush", "lcores", "rmem_max" and "wmem_max" are optional, as
-//! is "memory_bytes" for loopback-pair.
+//! "status", "flush", "lcores", "rmem_max", "wmem_max" and "residence" are
+//! optional, as is "memory_bytes" for loopback-pair. "residence" (default
+//! false), a diagnostic of a build with the "dpdk" feature, has every owner
+//! record how long each request stays in it (residence.rs).
 //! The owners share "address": its TCP flows are divided among them by
 //! hash. "max_connections" bounds each owner's connections, and its buffer
 //! budget is sized for that many. "cpus", if given, has one CPU per owner
@@ -113,9 +116,11 @@ pub struct Config {
     pub memory_bytes: Option<usize>,
     /// The configuration's (rmem_max, wmem_max); None: the kernel's.
     pub socket_buffer_max: Option<(u32, u32)>,
+    /// The residence diagnostic (residence.rs).
+    pub residence: bool,
 }
 
-const KEYS: [&str; 17] = [
+const KEYS: [&str; 18] = [
     "io",
     "pci",
     "address",
@@ -133,6 +138,7 @@ const KEYS: [&str; 17] = [
     "memory_bytes",
     "rmem_max",
     "wmem_max",
+    "residence",
 ];
 
 /// The most owners on the address: DPDK queues and the hash table's
@@ -341,6 +347,14 @@ impl Config {
             (Some(_), Some(_)) => Some((limit("rmem_max")?, limit("wmem_max")?)),
             _ => return Err("\"rmem_max\" and \"wmem_max\" go together".into()),
         };
+        let residence = match object.get("residence") {
+            None => false,
+            Some(Value::Bool(on)) => *on,
+            Some(v) => return Err(format!("\"residence\" is not true or false: {v}")),
+        };
+        if residence && !cfg!(feature = "dpdk") {
+            return Err("\"residence\" needs a build with the \"dpdk\" feature".into());
+        }
         Ok(Self {
             io,
             pci,
@@ -358,6 +372,7 @@ impl Config {
             lcores,
             memory_bytes,
             socket_buffer_max,
+            residence,
         })
     }
 }
@@ -436,6 +451,23 @@ mod tests {
             let config = Config::parse(&text).unwrap();
             assert_eq!(config.flush, flush);
             assert_eq!(flush.name(), mode);
+        }
+    }
+
+    #[test]
+    fn residence_is_off_unless_asked_for_and_a_boolean() {
+        assert!(!Config::parse(DPDK).unwrap().residence);
+        for (value, on) in [("true", true), ("false", false)] {
+            let text = DPDK.replace("\"mtu\"", &format!("\"residence\": {value}, \"mtu\""));
+            assert_eq!(Config::parse(&text).unwrap().residence, on);
+        }
+        for value in ["1", "\"on\"", "null"] {
+            let text = DPDK.replace("\"mtu\"", &format!("\"residence\": {value}, \"mtu\""));
+            let error = Config::parse(&text).unwrap_err();
+            assert!(
+                error.contains("\"residence\" is not true or false"),
+                "{error}"
+            );
         }
     }
 

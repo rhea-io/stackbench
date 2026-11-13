@@ -4,7 +4,8 @@
 use ntcp_io::{PacketIo, PacketLayer, TxOutcome};
 use ntcp_native::{
     ConnId, ConnectOptions, ConnectionInfo, Counters, DrainReport, DriveReport, Event, Instant,
-    ListenerId, Network, ReadOutcome, Readiness, Result, WorkBudget, WriteOptions,
+    ListenerId, Network, ReadOutcome, Readiness, Result, TimestampEvent, WorkBudget, WriteOptions,
+    WriteReceipt,
 };
 use std::io;
 use std::net::SocketAddr;
@@ -16,6 +17,25 @@ pub trait Backend: PacketIo + 'static {
     /// A descriptor that becomes readable when packets arrive, for an idle
     /// owner to sleep on; None busy-polls the backend.
     fn wait_fd(&self) -> Option<RawFd>;
+
+    /// The device clock its packets' hardware RX timestamps count, read
+    /// now; None for a backend that stamps none.
+    fn read_device_clock(&self) -> Option<io::Result<u64>> {
+        None
+    }
+
+    /// Whether its queue's hardware RX timestamps are supported, and enabled
+    /// (None: unknown); None for a backend that stamps none.
+    fn rx_timestamps(&self) -> Option<io::Result<RxTimestamps>> {
+        None
+    }
+}
+
+/// A queue's hardware RX timestamps (ntcp-io-dpdk's RxTimestampStatus).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RxTimestamps {
+    pub supported: bool,
+    pub queue_enabled: Option<bool>,
 }
 
 pub trait Engine {
@@ -25,6 +45,18 @@ pub trait Engine {
     fn close_listener(&mut self, listener: ListenerId) -> Result<()>;
     fn try_read(&mut self, id: ConnId, out: &mut [u8]) -> Result<ReadOutcome>;
     fn try_write(&mut self, id: ConnId, data: &[u8]) -> Result<usize>;
+    /// A write with `options` (the residence diagnostic's timestamped ones).
+    fn try_write_with(
+        &mut self,
+        id: ConnId,
+        data: &[u8],
+        options: WriteOptions,
+    ) -> Result<WriteReceipt>;
+    fn drain_timestamps(&mut self, out: &mut [TimestampEvent]) -> DrainReport;
+    /// Backend::read_device_clock of the Network's backend.
+    fn read_device_clock(&self) -> Option<io::Result<u64>>;
+    /// Backend::rx_timestamps of the Network's backend.
+    fn rx_timestamps(&self) -> Option<io::Result<RxTimestamps>>;
     fn shutdown_write(&mut self, id: ConnId) -> Result<()>;
     fn close(&mut self, id: ConnId) -> Result<()>;
     fn abort(&mut self, id: ConnId) -> Result<()>;
@@ -68,6 +100,23 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn try_write(&mut self, id: ConnId, data: &[u8]) -> Result<usize> {
         Network::try_write(self, id, data, WriteOptions::default()).map(|r| r.accepted)
+    }
+    fn try_write_with(
+        &mut self,
+        id: ConnId,
+        data: &[u8],
+        options: WriteOptions,
+    ) -> Result<WriteReceipt> {
+        Network::try_write(self, id, data, options)
+    }
+    fn drain_timestamps(&mut self, out: &mut [TimestampEvent]) -> DrainReport {
+        Network::drain_timestamps(self, out)
+    }
+    fn read_device_clock(&self) -> Option<io::Result<u64>> {
+        self.backend().read_device_clock()
+    }
+    fn rx_timestamps(&self) -> Option<io::Result<RxTimestamps>> {
+        self.backend().rx_timestamps()
     }
     fn shutdown_write(&mut self, id: ConnId) -> Result<()> {
         Network::shutdown_write(self, id)
@@ -238,5 +287,89 @@ impl Backend for Hub {
 impl Backend for ntcp_io_dpdk::HostedQueue {
     fn wait_fd(&self) -> Option<RawFd> {
         None
+    }
+    fn read_device_clock(&self) -> Option<io::Result<u64>> {
+        // Only with the port's rx_timestamps (the residence diagnostic).
+        self.clock().map(|_| self.read_clock())
+    }
+    fn rx_timestamps(&self) -> Option<io::Result<RxTimestamps>> {
+        self.clock().map(|_| {
+            self.dpdk()
+                .rx_timestamp_status()
+                .map(|status| RxTimestamps {
+                    supported: status.supported,
+                    queue_enabled: status.queue_enabled,
+                })
+        })
+    }
+}
+
+/// A loopback backend whose received packets carry hardware RX timestamps
+/// of a synthetic device clock, a linear function of CLOCK_MONOTONIC that
+/// `read_device_clock` reads, as a device's would: the residence
+/// diagnostic on the loopback link, whose own packets have no timestamps.
+#[cfg(feature = "dpdk")]
+pub struct Stamped<P>(pub P);
+
+#[cfg(feature = "dpdk")]
+impl<P> Stamped<P> {
+    /// Device ticks of 0.8 ns (5 per 4 ns) from an origin of their own.
+    pub fn ticks(monotonic_ns: u64) -> u64 {
+        monotonic_ns + monotonic_ns / 4 + 1_000_000_007
+    }
+
+    const CLOCK: ntcp_io::ClockDescriptor = ntcp_io::ClockDescriptor {
+        domain: ntcp_io::ClockDomain::Device(0),
+        unit: ntcp_io::TimestampUnit::RawTicks { identity: 0 },
+    };
+}
+
+#[cfg(feature = "dpdk")]
+impl<P: PacketIo> PacketIo for Stamped<P> {
+    fn layer(&self) -> PacketLayer {
+        self.0.layer()
+    }
+    fn receive(&mut self, out: &mut [u8]) -> io::Result<Option<usize>> {
+        self.0.receive(out)
+    }
+    fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
+        self.0.transmit(packet)
+    }
+    fn timestamp_capabilities(&self) -> ntcp_io::TimestampCapabilities {
+        ntcp_io::TimestampCapabilities {
+            rx_hardware: true,
+            ..self.0.timestamp_capabilities()
+        }
+    }
+    fn receive_with_metadata(
+        &mut self,
+        out: &mut [u8],
+    ) -> io::Result<Option<ntcp_io::ReceivedPacket>> {
+        let Some(mut packet) = self.0.receive_with_metadata(out)? else {
+            return Ok(None);
+        };
+        packet.timestamps.hardware = Some(ntcp_io::PacketTimestamp {
+            value: Self::ticks(crate::owner::monotonic_ns()),
+            source: ntcp_io::TimestampSource::Hardware,
+            point: ntcp_io::TimestampPoint::DeviceReceive,
+            clock: Self::CLOCK,
+        });
+        Ok(Some(packet))
+    }
+}
+
+#[cfg(feature = "dpdk")]
+impl<P: Backend> Backend for Stamped<P> {
+    fn wait_fd(&self) -> Option<RawFd> {
+        self.0.wait_fd()
+    }
+    fn read_device_clock(&self) -> Option<io::Result<u64>> {
+        Some(Ok(Self::ticks(crate::owner::monotonic_ns())))
+    }
+    fn rx_timestamps(&self) -> Option<io::Result<RxTimestamps>> {
+        Some(Ok(RxTimestamps {
+            supported: true,
+            queue_enabled: Some(true),
+        }))
     }
 }

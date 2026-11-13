@@ -15,6 +15,8 @@ mod dpdk;
 mod engine;
 mod errno;
 mod owner;
+#[cfg(feature = "dpdk")]
+mod residence;
 mod status;
 
 use config::{Config, Io};
@@ -212,6 +214,12 @@ fn network_config(config: &Config, address: Ipv4Addr) -> NetworkConfig {
     // Ticks are CLOCK_MONOTONIC nanoseconds (owner::monotonic_ns).
     network.tcp.connection.timebase.units_per_second = 1_000_000_000;
     network.ephemeral_ports = owner::CONNECT_PORTS;
+    // A read's last byte's RX timestamp, and Scheduled timestamps of writes.
+    #[cfg(feature = "dpdk")]
+    if config.residence {
+        network.tx_timestamp_phases = residence::TX_PHASES;
+        network.rx_timestamp_ranges = residence::RX_RANGES;
+    }
     network
 }
 
@@ -669,6 +677,17 @@ fn status(
         "max_connections_per_owner".into(),
         config.max_connections.into(),
     );
+    #[cfg(feature = "dpdk")]
+    if config.residence {
+        header.insert(
+            "residence".into(),
+            json!({"tx_timestamp_phases": residence::TX_PHASES,
+                   "rx_timestamp_ranges": residence::RX_RANGES,
+                   "calibration_period_ns": residence::CALIBRATION_PERIOD_NS,
+                   "calibration_window": residence::CALIBRATION_WINDOW,
+                   "calibration_reads": residence::CALIBRATION_READS}),
+        );
+    }
     header.insert("memory_bytes".into(), memory.bytes.into());
     header.insert("memory_source".into(), memory.source.into());
     header.insert(
@@ -809,6 +828,21 @@ fn build_owner(
         tcp_segmentation,
         buffers,
     } = match seed {
+        // The diagnostic's synthetic device clock on the loopback link.
+        #[cfg(feature = "dpdk")]
+        Seed::Loopback(socket) if config.residence => build(
+            network,
+            engine::Stamped(Wire(socket)),
+            membership,
+            now,
+            None,
+            share,
+        )
+        .map_err(built)?,
+        #[cfg(feature = "dpdk")]
+        Seed::Peer(hub) if config.residence => {
+            build(network, engine::Stamped(hub), membership, now, None, share).map_err(built)?
+        }
         Seed::Loopback(socket) => {
             build(network, Wire(socket), membership, now, None, share).map_err(built)?
         }
@@ -859,17 +893,31 @@ fn build_owner(
         .status
         .as_ref()
         .map(|status| status::Watch::new(Arc::clone(status), index));
+    #[cfg(feature = "dpdk")]
+    let probe = if config.residence {
+        let probe = residence::Residence::new(&*net, now)
+            .map_err(|why| built((libc::ENOTSUP, format!("the residence diagnostic: {why}"))))?;
+        Some(Box::new(probe))
+    } else {
+        None
+    };
+    #[cfg_attr(not(feature = "dpdk"), allow(unused_mut))]
+    let mut owner = Owner::new(
+        address,
+        config.max_connections,
+        global.limits.socket_buffers(buffers),
+        config.flush,
+        net,
+        now,
+        wake,
+        watch,
+    );
+    #[cfg(feature = "dpdk")]
+    if let Some(probe) = probe {
+        owner.set_probe(probe);
+    }
     Ok((
-        Owner::new(
-            address,
-            config.max_connections,
-            global.limits.socket_buffers(buffers),
-            config.flush,
-            net,
-            now,
-            wake,
-            watch,
-        ),
+        owner,
         floor,
         status::tcp_segmentation(tcp_segmentation),
         status::buffers(buffers),
@@ -979,7 +1027,7 @@ pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
     let counts = (
         status::counters(&current.owner.counters()),
         status::refusals(current.owner.refusals()),
-        status::shim(current.owner.shim(), owner::thread_cpu_ns()),
+        current.owner.shim_status(owner::thread_cpu_ns()),
     );
     let global = Arc::clone(&current.global);
     let index = current.index;

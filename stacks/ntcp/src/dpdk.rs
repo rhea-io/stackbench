@@ -234,6 +234,10 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
     port_config.tcp_segmentation = true;
     // Likewise, per direction (Port::rx_checksum, Port::tx_checksum).
     port_config.checksum_offload = true;
+    // The residence diagnostic's: a device without them fails Port::start
+    // (ENOTSUP), and the mlx5 PMD registers the mbuf timestamp field at
+    // queue setup, which each queue's attach() looks up.
+    port_config.rx_timestamps = config.residence;
     let port = Port::start(eal, port_config.clone())
         .map_err(|e| failed(format!("start DPDK port {device}"), e))?;
     let mac = port
