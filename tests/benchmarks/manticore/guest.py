@@ -1,13 +1,20 @@
 """Manticore's guest side: searchd on the server VF, the HTTP client and
 mariadb in the client namespace.
 
-searchd runs `--nodetach -c <conf>` on the stack's `server` CPU role (beside
-its owners it runs threads of its own: statistics, background pool, timers)
-with an HTTP and a MySQL listener on the server address, an empty buddy_path
-and its data in the case's scratch directory; socket-mux variants get
-net_workers = the case's owners, MANTICORE_MUX_STATS and, after a standalone
-`--`, the stack's native arguments (stack_controller_run splits searchd's
-arguments there). Readiness is one HTTP query from the client namespace. The
+searchd runs `--nodetach -c <conf>` with an HTTP and a MySQL listener on the
+server address, an empty buddy_path and its data in the case's scratch
+directory. Socket-mux variants run on the stack's `target` CPU role, the
+owners' CPUs (those of the server VF's IRQs on Linux), as h2o, mtd and
+memcached do, with net_workers = threads = the case's owners N, the same
+configuration on every backend: owner k (thread owner_<k>) on target CPU k
+(MANTICORE_MUX_CPU_BASE where the stack executor pins threads, OWNER_PINNED;
+ntcp pins its owners itself), and every other thread of searchd (the Timer,
+the work pool work_<k>, the main and statistics threads, a stack's own) on
+the target CPUs; MANTICORE_MUX_STATS and, after a standalone `--`, the
+stack's native arguments (stack_controller_run splits searchd's arguments
+there). Stock (its own netloop, no owners) runs on the `server` role with
+threads = its CPUs. case.json's "searchd" has the thread counts and the CPUs
+of each thread role. Readiness is one HTTP query from the client namespace. The
 client phase runs the whole workload from the client namespace (the setup,
 keep-alive and one-query connections: manticore_client.py; the MySQL query:
 mariadb), then takes the engine statistics once rewritten after the last
@@ -15,7 +22,11 @@ request. The verdict judges every answer against the guest root's
 expected.json. Measure mode checks the answers of its two queries, then sweeps
 them as HTTP GETs through the harness's Xylem load (load.py); on socket-mux
 variants each measured window's point is placed by its connections per owner
-from the owners' statistics (load.OwnerStats). Helper modules (manticore_client, manticore_verdicts,
+from the owners' statistics (load.OwnerStats). After the sweep, every point's
+observed searchd threads (observe.py's thread records) are checked against
+those CPUs (pin_problems(); case.json's "searchd_pins"): a thread allowed a CPU
+outside its role's, or a window without every pinned owner's thread, is a
+problem of the case, so the placement cannot regress unseen. Helper modules (manticore_client, manticore_verdicts,
 manticore_workload) are installed next to this file.
 """
 from decimal import Decimal
@@ -28,6 +39,7 @@ from urllib.parse import quote
 
 import load
 from plugin import GuestPlugin, Server
+from stacks.platform import cpu_set
 
 import manticore_verdicts as verdicts
 import manticore_workload as workload
@@ -46,6 +58,12 @@ ATTEMPT_INTERVAL = 1.0
 LISTEN_BACKLOG = 1024
 # The owners' cumulative statistics (MANTICORE_MUX_STATS; owner.c write_stats()).
 STATS_COUNTERS = ("accepted", "received_bytes", "sent_bytes")
+# Stacks whose owner k runs on target CPU k alone: those whose stack executor pins threads
+# (STACK_WORKER_THREAD_AFFINITY, through MANTICORE_MUX_CPU_BASE) and ntcp, which pins its owners itself.
+# Elsewhere the owners may run on any target CPU.
+OWNER_PINNED = {"linux": "MANTICORE_MUX_CPU_BASE", "tas": "MANTICORE_MUX_CPU_BASE", "vpp": "MANTICORE_MUX_CPU_BASE",
+                "gvisor": "MANTICORE_MUX_CPU_BASE", "ntcp": "ntcp"}
+OWNER = "owner_{}"
 
 
 def save(path, value):
@@ -85,6 +103,52 @@ def searchd_conf(address, ports, directory, data, threads, owners=None, measure=
     if owners is not None:
         lines.append(f"    net_workers = {owners}")
     return "\n".join(lines + ["}", ""])
+
+
+def placement(stock, stack, owners, cpus):
+    """searchd's threads and their CPUs from the case's CPU roles `cpus`: case.json's "searchd".
+    Stock: threads = its `server` CPUs, no owners. Socket-mux: net_workers = threads = `owners`, owner
+    k on target CPU k where OWNER_PINNED (not in a case the stack must refuse, whose target CPUs are
+    fewer than the owners asked for), every thread role on the target CPUs."""
+    if stock:
+        server = list(cpus["server"])
+        return dict(role="server", threads=len(server), net_workers=None,
+                    cpus=dict(process=server, owners=None, work_pool=server, timer=server, other=server),
+                    owners_pinned_by=None)
+    target = list(cpus["target"])
+    if target != list(range(target[0], target[0] + len(target))):
+        raise ValueError(f"the owners' CPUs {target} are not consecutive")
+    pinned = OWNER_PINNED.get(stack) if len(target) == owners else None
+    return dict(role="target", threads=owners, net_workers=owners,
+                cpus=dict(process=target, owners={OWNER.format(k): [cpu] for k, cpu in enumerate(target)}
+                          if pinned else None, work_pool=target, timer=target, other=target),
+                owners_pinned_by=pinned)
+
+
+def pin_problems(points, record):
+    """Each point's observed searchd threads (its "observe" threads: affinity at the window's end and,
+    if it changed, at its beginning) against `record` (placement()): an owner thread allowed any CPU
+    but its own where the owners are pinned, any other thread one outside the process's CPUs, a
+    window without every pinned owner's thread or without thread records."""
+    process, owners = set(record["cpus"]["process"]), record["cpus"]["owners"] or {}
+    problems = []
+    for point in points:
+        window, observed = point["window"], point.get("observe")
+        if not observed or not observed.get("threads"):
+            problems.append(f"{window}: no searchd thread was observed")
+            continue
+        seen = set()
+        for row in observed["threads"]:
+            seen.add(row["comm"])
+            allowed = set(owners[row["comm"]]) if row["comm"] in owners else process
+            for affinity in dict.fromkeys((row["affinity"], row.get("affinity_before", row["affinity"]))):
+                if not cpu_set(affinity) <= allowed:
+                    problems.append(f"{window}: searchd thread {row['comm']} ({row['tid']}) may run on CPUs "
+                                    f"{affinity}, not only {sorted(allowed)}")
+        missing = [name for name in owners if name not in seen]
+        if missing:
+            problems.append(f"{window}: no searchd thread {', '.join(missing)} was observed")
+    return problems
 
 
 def measure_rows(body):
@@ -139,15 +203,18 @@ class Manticore(GuestPlugin):
         data = ctx.work / "data"
         data.mkdir(parents=True, exist_ok=True)
         conf = ctx.work / "searchd.conf"
-        threads = len(ctx.cpus["server"])
-        conf.write_text(searchd_conf(ctx.server_address, ctx.config["ports"], ctx.work, data, threads,
-                                     None if stock else ctx.case["owners"], ctx.case.get("measure", False)))
+        searchd = placement(stock, ctx.case["variant"], ctx.case["owners"], ctx.cpus)
+        conf.write_text(searchd_conf(ctx.server_address, ctx.config["ports"], ctx.work, data, searchd["threads"],
+                                     searchd["net_workers"], ctx.case.get("measure", False)))
         argv = [f"{ctx.paths['variant']}/{EXECUTABLE}", "--nodetach", "-c", str(conf)]
         if ctx.native.get("args"):
             argv += ["--", *ctx.native["args"]]
-        env = {} if stock else dict(MANTICORE_MUX_STATS=str(self.stats_file(ctx)))
-        ctx.manticore.update(argv=argv, env=env, cpus=ctx.cpus["server"], threads=threads, conf=conf.read_text())
-        return Server(argv, env=env, cpus="server")
+        env = {} if stock else dict(MANTICORE_MUX_STATS=str(self.stats_file(ctx)),
+                                    MANTICORE_MUX_CPU_BASE=str(searchd["cpus"]["process"][0]))
+        ctx.manticore.update(argv=argv, env=env, cpus=searchd["cpus"]["process"], threads=searchd["threads"],
+                             searchd=searchd, conf=conf.read_text())
+        ctx.case_fields(searchd=searchd)
+        return Server(argv, env=env, cpus=searchd["role"])
 
     # -- client namespace ----------------------------------------------------
 
@@ -270,7 +337,13 @@ class Manticore(GuestPlugin):
                                    dict(query=name)) for name, sql in queries.items()]
         # first: it marks the placement the Observer's stands beside, and ends after it
         first = [] if ctx.config["stock"] else [load.OwnerStats(self.stats_file(ctx), STATS_COUNTERS)]
-        return load.sweep(ctx, "manticore", ctx.config["ports"]["http"], workloads, first)
+        sweep = load.Sweep(ctx, "manticore", ctx.config["ports"]["http"], first)
+        problems = sweep.sweep(workloads)
+        pins = pin_problems(sweep.points, ctx.manticore["searchd"])
+        record = dict(points=len(sweep.points), problems=pins)
+        ctx.measure_results(pins=record)
+        ctx.case_fields(searchd_pins=record)
+        return problems + pins
 
     # -- lifecycle and verdicts ----------------------------------------------
 

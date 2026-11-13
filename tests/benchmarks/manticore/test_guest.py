@@ -39,6 +39,8 @@ import manticore_workload as workload  # noqa: E402
 
 HOST = plugins.load("manticore")
 CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2])}
+# ... and the four-owner ones (linux-4, ntcp-4), for searchd's configuration
+CASES_4 = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [4])}
 
 
 def body(rows, columns=("id",)):
@@ -76,7 +78,52 @@ def worker_threads(profile):
     group = profile["traffic_groups"][0]
     return [{"thread_id": t, "memory_policy": "none", "memory_nodes": []} for t in group["threads"]]
 
-# A fake searchd: the HTTP listener of its configuration answering the tiny workload
+def searchd_threads(record):
+    """The Observer's thread records (observe.thread_deltas()) of searchd placed as `record`
+    (guest.placement()): each pinned owner on its CPU, the Timer and a work pool thread on the
+    process's CPUs."""
+    process = stacks.cpu_list(record["cpus"]["process"])
+    rows = [dict(tid=100 + k, comm=name, affinity=stacks.cpu_list(cpus), state="kept")
+            for k, (name, cpus) in enumerate((record["cpus"]["owners"] or {}).items())]
+    return rows + [dict(tid=98, comm="Timer", affinity=process, state="kept"),
+                   dict(tid=99, comm="work_0", affinity=process, state="kept")]
+
+
+class Threads(load.StackHook):
+    """The Observer's part of each window for these sweeps: searchd's threads as `record` places them,
+    or `rows` instead."""
+    key = "observe"
+
+    def __init__(self, record, rows=None):
+        self.record, self.rows = record, rows
+
+    def end(self, ctx, window, state):
+        return dict(threads=searchd_threads(self.record) if self.rows is None else self.rows), []
+
+
+def placed_threads(host_case):
+    """observe.threads(), each thread's comm and affinity as searchd of `host_case` placed by
+    guest.placement() would have them: the lowest tids its pinned owners, every other thread on the
+    process's CPUs."""
+    real = observe.threads
+    record = guest_module.placement(host_case.variant.name == "stock", host_case.stack, host_case.owners,
+                                    stacks.roles(host_case.stack, host_case.native_owners))
+    owners = list((record["cpus"]["owners"] or {}).items())
+    process = stacks.cpu_list(record["cpus"]["process"])
+
+    def threads(proc, pids):
+        found = real(proc, pids)
+        for k, key in enumerate(sorted(found, key=lambda key: key[1])):
+            name, cpus = owners[k] if k < len(owners) else (found[key]["comm"], record["cpus"]["process"])
+            found[key] = dict(found[key], comm=name, affinity=stacks.cpu_list(cpus) if k < len(owners) else process)
+        return found
+    return threads
+
+
+LINUX_4 = guest_module.placement(False, "linux", 4, stacks.roles("linux", 4))
+
+
+# A fake searchd: the HTTP listener# A fake searchd: the HTTP listener of its configuration answering the tiny workload
 # (FAKE_WRONG: a wrong term00 on every other connection; FAKE_KEEP_OPEN: never closes
 # after Connection: close), the statistics file of MANTICORE_MUX_STATS, a refusal of
 # net_workers 2 (FAKE_ONE_OWNER), exit 0 on SIGTERM.
@@ -174,12 +221,15 @@ class ConfigurationTest(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
         ctx = type("Ctx", (), {})()
-        ctx.config = HOST.guest_config(CASES["stock" if stock else f"{stack}-{owners}"], {})
+        name = "stock" if stock else f"{stack}-{owners}"
+        ctx.config = HOST.guest_config(CASES.get(name) or CASES_4[name], {})
         ctx.case = dict(owners=None if stock else owners, variant="stock" if stock else stack)
         ctx.paths = dict(variant="/nix/store/v", roots={})
         ctx.native = dict(args=list(args), env={})
         ctx.cpus = stacks.roles(stack, stacks.native_owners(stack, owners))
         ctx.server_address, ctx.work = "198.18.0.1", tmp
+        ctx.fields = {}
+        ctx.case_fields = lambda **fields: ctx.fields.update(fields)
         GUEST.prepare(ctx)
         return ctx
 
@@ -195,20 +245,101 @@ class ConfigurationTest(unittest.TestCase):
         server = GUEST.server(ctx)
         self.assertEqual(server.argv, ["/nix/store/v/bin/searchd", "--nodetach", "-c", str(ctx.work / "searchd.conf"),
                                        "--", "--smp", "2"])
-        self.assertEqual((server.env, server.cpus), (dict(MANTICORE_MUX_STATS=str(ctx.work / "stats.json")), "server"))
+        # on the owners' CPUs, as many threads as owners; Seastar's executor pins no thread, so its owners
+        # may run on either target CPU
+        self.assertEqual((server.env, server.cpus), (dict(MANTICORE_MUX_STATS=str(ctx.work / "stats.json"),
+                                                          MANTICORE_MUX_CPU_BASE="0"), "target"))
         conf = (ctx.work / "searchd.conf").read_text()
         self.assertIn("    net_workers = 2\n", conf)
-        self.assertIn(f"    threads = {len(ctx.cpus['server'])}\n", conf)
+        self.assertIn("    threads = 2\n", conf)
         self.assertIn(f"    data_dir = {ctx.work / 'data'}\n", conf)
         self.assertTrue((ctx.work / "data").is_dir())
-        # a refused second owner is asked for: searchd itself must refuse it
+        self.assertEqual(ctx.fields, dict(searchd=dict(
+            role="target", threads=2, net_workers=2, owners_pinned_by=None,
+            cpus=dict(process=[0, 1], owners=None, work_pool=[0, 1], timer=[0, 1], other=[0, 1]))))
+        self.assertEqual((ctx.manticore["searchd"], ctx.manticore["cpus"], ctx.manticore["threads"]),
+                         (ctx.fields["searchd"], [0, 1], 2))
+        # a refused second owner is asked for: searchd itself must refuse it, on the one owner CPU
         ctx = self.ctx("fstack", 2)
-        GUEST.server(ctx)
+        server = GUEST.server(ctx)
         self.assertIn("    net_workers = 2\n", (ctx.work / "searchd.conf").read_text())
+        self.assertEqual((server.cpus, ctx.fields["searchd"]["cpus"]["process"], ctx.fields["searchd"]["owners_pinned_by"]),
+                         ("target", [0], None))
+        # stock: its own netloop on every server CPU, one thread each
         ctx = self.ctx("linux", 1, stock=True)
         server = GUEST.server(ctx)
-        self.assertEqual((server.argv[-1], server.env), (str(ctx.work / "searchd.conf"), {}))
-        self.assertNotIn("net_workers", (ctx.work / "searchd.conf").read_text())
+        self.assertEqual((server.argv[-1], server.env, server.cpus), (str(ctx.work / "searchd.conf"), {}, "server"))
+        conf = (ctx.work / "searchd.conf").read_text()
+        self.assertNotIn("net_workers", conf)
+        self.assertIn(f"    threads = {len(ctx.cpus['server'])}\n", conf)
+        self.assertEqual(ctx.fields["searchd"], dict(role="server", threads=9, net_workers=None, owners_pinned_by=None,
+                                                     cpus=dict.fromkeys(("process", "work_pool", "timer", "other"),
+                                                                        list(range(9))) | dict(owners=None)))
+
+    def test_each_owner_on_its_target_cpu(self):
+        for stack, owners, base, pinned_by in (("linux", 4, "0", "MANTICORE_MUX_CPU_BASE"), ("ntcp", 4, "0", "ntcp"),
+                                               ("tas", 2, "1", "MANTICORE_MUX_CPU_BASE"),
+                                               ("caladan", 2, "2", None)):
+            with self.subTest(stack=stack, owners=owners):
+                ctx = self.ctx(stack, owners)
+                server = GUEST.server(ctx)
+                target = ctx.cpus["target"]
+                searchd = ctx.fields["searchd"]
+                self.assertEqual((server.cpus, server.env["MANTICORE_MUX_CPU_BASE"], searchd["owners_pinned_by"],
+                                  searchd["threads"], searchd["net_workers"], searchd["cpus"]["process"]),
+                                 ("target", base, pinned_by, owners, owners, target))
+                self.assertEqual(searchd["cpus"]["owners"], None if pinned_by is None else
+                                 {f"owner_{k}": [cpu] for k, cpu in enumerate(target)})
+
+    def test_linux_and_ntcp_run_the_same_searchd_configuration(self):
+        confs = []
+        for stack in ("linux", "ntcp"):
+            ctx = self.ctx(stack, 4)
+            ctx.case["measure"] = True
+            GUEST.server(ctx)
+            confs.append((ctx.work / "searchd.conf").read_text().replace(str(ctx.work), "<work>"))
+        self.assertEqual(confs[0], confs[1])
+        self.assertIn("    threads = 4\n", confs[0])
+        self.assertIn("    net_workers = 4\n", confs[0])
+
+    def test_the_owners_cpus_must_be_consecutive(self):
+        with self.assertRaisesRegex(ValueError, r"the owners' CPUs \[0, 2\] are not consecutive"):
+            guest_module.placement(False, "linux", 2, dict(target=[0, 2], server=list(range(9))))
+
+
+class PinTest(unittest.TestCase):
+    """pin_problems(): every observed searchd thread within its role's CPUs."""
+
+    def point(self, rows, window="w"):
+        return dict(window=window, observe=dict(threads=rows))
+
+    def test_threads_on_their_cpus_pass(self):
+        self.assertEqual(guest_module.pin_problems([self.point(searchd_threads(LINUX_4))], LINUX_4), [])
+        stock = guest_module.placement(True, "linux", None, stacks.roles("linux", 1))
+        self.assertEqual(guest_module.pin_problems([self.point([dict(tid=1, comm="searchd", affinity="0-8")])], stock),
+                         [])
+        # owners not pinned by the stack: any target CPU
+        caladan = guest_module.placement(False, "caladan", 2, stacks.roles("caladan", 2))
+        self.assertEqual(guest_module.pin_problems([self.point([dict(tid=1, comm="owner_0", affinity="2-3")])],
+                                                   caladan), [])
+
+    def test_a_thread_outside_its_cpus_is_a_problem(self):
+        rows = searchd_threads(LINUX_4)
+        # an owner floating over the server CPUs (rel-manticore's linux-4), the Timer on a server CPU off the owners'
+        rows[1] = dict(rows[1], affinity="0-8")
+        rows[4] = dict(rows[4], affinity="4")
+        # an affinity that changed in the window counts at both ends
+        rows[2] = dict(rows[2], affinity_before="0-3")
+        self.assertEqual(guest_module.pin_problems([self.point(rows, "id-closed-loop-32")], LINUX_4), [
+            "id-closed-loop-32: searchd thread owner_1 (101) may run on CPUs 0-8, not only [1]",
+            "id-closed-loop-32: searchd thread owner_2 (102) may run on CPUs 0-3, not only [2]",
+            "id-closed-loop-32: searchd thread Timer (98) may run on CPUs 4, not only [0, 1, 2, 3]"])
+
+    def test_a_window_without_an_owner_or_without_threads_is_a_problem(self):
+        rows = [row for row in searchd_threads(LINUX_4) if row["comm"] not in ("owner_1", "owner_3")]
+        self.assertEqual(guest_module.pin_problems([self.point(rows), dict(window="v"), self.point([], "u")], LINUX_4),
+                         ["w: no searchd thread owner_1, owner_3 was observed",
+                          "v: no searchd thread was observed", "u: no searchd thread was observed"])
 
 
 class MeasureTest(unittest.TestCase):
@@ -227,15 +358,20 @@ class MeasureTest(unittest.TestCase):
                                    client_argv=lambda argv, cpus=None: argv,
                                    measure_results=self.results,
                                    record_measure_window=lambda name, start, end: self.windows.append((name, start, end)),
-                                   load_hook=None)
+                                   load_hook=Threads(LINUX_4), manticore=dict(searchd=LINUX_4),
+                                   case_fields=lambda **fields: self.fields.update(fields))
+        self.fields = {}
         self.failure = None
         self.summary, self.problems = [], []
         # per measured run (its name) the connections each owner accepts, None without statistics
         self.accepted, self.counts = None, [0] * 4
 
     def results(self, **fields):
-        self.points[:] = fields["points"]
-        self.summary, self.problems = fields.get("summary", []), fields.get("problems", [])
+        # merged, as the case phase does (the pin check publishes its record alone)
+        if "points" in fields:
+            self.points[:] = fields["points"]
+            self.summary, self.problems = fields.get("summary", []), fields.get("problems", [])
+        self.pins = fields.get("pins", getattr(self, "pins", None))
 
     def bounded(self, ctx, argv, name, seconds, stdout=None):
         if name.startswith("answer-"):
@@ -338,17 +474,36 @@ class MeasureTest(unittest.TestCase):
                 self.failure = failure
                 self.assertIn(expected, self.run_measure()[0])
 
+    def test_a_searchd_thread_off_its_cpus_fails_the_case(self):
+        self.assertEqual(self.fields, {})
+        rows = searchd_threads(LINUX_4)
+        rows[0] = dict(rows[0], affinity="0-8")
+        self.ctx.load_hook = Threads(LINUX_4, rows)
+        problems = self.run_measure()
+        self.assertEqual(len(problems), 10)
+        self.assertEqual(problems[0], "id-closed-loop-1: searchd thread owner_0 (100) may run on CPUs 0-8, not only [0]")
+        self.assertEqual(self.fields, dict(searchd_pins=dict(points=10, problems=problems)))
+        self.assertEqual(self.pins, self.fields["searchd_pins"])
+        # clean: recorded, no problem
+        self.ctx.load_hook = Threads(LINUX_4)
+        self.assertEqual(self.run_measure(), [])
+        self.assertEqual(self.fields, dict(searchd_pins=dict(points=10, problems=[])))
+
     def test_socket_mux_variants_sweep_with_the_owners_statistics_first(self):
         seen = []
 
-        def sweep(ctx, name, port, workloads, first=()):
-            seen.append(first)
-            return []
+        class Sweep:
+            def __init__(self, ctx, name, port, first=()):
+                seen.append(first)
+                self.points = []
+
+            def sweep(self, workloads):
+                return []
         for stock in (False, True):
             with self.subTest(stock=stock):
                 seen.clear()
                 self.ctx.config["stock"], self.ctx.load_hook = stock, ["observer"]
-                with patch.object(load, "sweep", side_effect=sweep):
+                with patch.object(load, "Sweep", Sweep):
                     self.assertEqual(self.run_measure(), [])
                 (first,) = seen
                 if stock:
@@ -410,7 +565,9 @@ class MeasureContractTest(unittest.TestCase):
                                    cpus={"peer": [11, 17, 23, 29]}, server_address="198.18.0.9",
                                    config={"measure": load.settings(), "ports": {"http": 9308},
                                            "seconds": {"request": 5}, "stock": False}, client_argv=self.client_argv,
-                                   record_measure_window=self.window, measure_results=self.results, load_hook=None)
+                                   record_measure_window=self.window, measure_results=self.results,
+                                   load_hook=Threads(LINUX_4), manticore=dict(searchd=LINUX_4),
+                                   case_fields=lambda **fields: None)
 
     def client_argv(self, argv, cpus=None):
         self.events.append(("client", list(argv), cpus))
@@ -420,7 +577,8 @@ class MeasureContractTest(unittest.TestCase):
         self.events.append(("window", name, start, end))
 
     def results(self, **fields):
-        self.points = list(fields["points"])
+        if "points" in fields:
+            self.points = list(fields["points"])
 
     def bounded(self, ctx, argv, name, seconds, stdout=None):
         if name.startswith("answer-"):
@@ -636,6 +794,7 @@ class MeasureContractTest(unittest.TestCase):
                                      unsent_capped=False, send_lag=SEND_LAG, validity=[]),
                         deviation=False, deviation_checks=[])
                 # no statistics file (the fake server writes none): recorded, the point not marked by it
+                self.points[-1].pop("observe")
                 stats = self.points[-1].pop("owner_stats")
                 self.assertEqual((stats["path"], stats["owners"], stats["unknown"]),
                                  (str(self.tmp / "stats.json"), None, "the server wrote no statistics"))
@@ -1007,7 +1166,14 @@ class WholeCaseTest(unittest.TestCase):
         (self.workload / "queries.json").write_text(json.dumps(QUERIES))
         self.root, self.variant = root, variant
 
-    def run_case(self, name, env=None, measure=False):
+    def run_case(self, name, env=None, measure=False, placed=True):
+        """The case through the guest's case phase. In a measured one, the Observer samples the fake
+        searchd's real threads, which run wherever this test does, none named owner_<k>: `placed`
+        presents them as searchd placed as the plugin says (guest.placement()), the lowest tids as
+        its owners, so that the case's other checks are the ones judged."""
+        if measure and placed:
+            with patch.object(observe, "threads", placed_threads(CASES[name])):
+                return self.run_case(name, env, measure, placed=False)
         host_case = CASES[name]
         if measure:
             from dataclasses import replace
@@ -1169,8 +1335,12 @@ class WholeCaseTest(unittest.TestCase):
                           ["0 connections accepted in the window, the point's run opened 1"]))
         self.assertEqual(stats["owners"], {"0": dict(accepted=0, received_bytes=0, sent_bytes=0)})
         self.assertLess(stats["wait_seconds"], load.OWNER_STATS_REWRITE_SECONDS)
-        self.assertEqual((point.pop("placement_threads"), observed["placement"]["by"],
-                          observed["placement"]["threads"]["unknown"]), (None, "marked", observe.NO_OWNER_THREAD))
+        # presented as placed (run_case()): the fake searchd's lowest thread is owner_0
+        self.assertRegex(point.pop("placement_threads"), r"^[01]/1 active$")
+        self.assertEqual(observed["placement"]["by"], "marked")
+        # the server's CPU time per request: the fake guest's /proc/stat stands still
+        self.assertEqual((point.pop("server_cpu_us_per_request"), observed["server_cpu"]["cpus"],
+                          observed["server_cpu"]["target"]), (0.0, list(range(9)), [0]))
         # from the fake guest's idle /proc/stat and /proc/schedstat and its ss, whatever the host does
         self.assertEqual({cpu: row["busy"] for cpu, row in observed["client"]["cpus"].items()}, {"9": 0.0})
         self.assertEqual((observed["connections"]["exit_status"], observed["connections"]["flows"]), (0, []))
@@ -1186,6 +1356,20 @@ class WholeCaseTest(unittest.TestCase):
                                                                                           unsent=0, unsent_capped=False),
                                                              worker_threads=[dict(thread_id=9, memory_policy="none",
                                                                                   memory_nodes=[])])])
+
+    def test_whole_measure_searchd_threads_off_their_cpus_fail_the_case(self):
+        # the fake searchd as it is: on this test's CPUs, no owner thread
+        record, out = self.run_case("linux-1", measure=True, placed=False)
+        self.assertFalse(record["passed"])
+        result = json.loads((out.parent / "measure.json").read_text())
+        self.assertEqual(len(result["results"]["points"]), 10)
+        pins = result["results"]["pins"]
+        self.assertEqual((pins["points"], record["fields"]["searchd_pins"]), (10, pins))
+        self.assertEqual(record["problems"], pins["problems"])
+        self.assertIn("id-closed-loop-1: no searchd thread owner_0 was observed", pins["problems"])
+        self.assertTrue(any(p.startswith("id-closed-loop-1: searchd thread ") and p.endswith("not only [0]")
+                            for p in pins["problems"]), pins["problems"])
+        self.assertEqual(record["fields"]["searchd"]["cpus"]["owners"], dict(owner_0=[0]))
 
     def test_whole_measure_invalid_data_retains_only_window(self):
         for bad in ("invalid-latency", "missing-count"):
@@ -1251,9 +1435,9 @@ class WholeCaseTest(unittest.TestCase):
                          ([("closed-loop", False, False)] * 4 + [("poisson", None, None)]) * 2)
         self.assertTrue(all("client_bound" not in p for p in (points[4], points[9])))
         # every point, open loop too, is placed by the owners' statistics (the fake Xylem opens no
-        # connection); the fake searchd runs no owner thread
-        self.assertEqual([(p["placement"], p["placement_threads"], p["observe"]["placement"]["by"]) for p in points],
-                         [("0", None, "marked")] * 10)
+        # connection); the fake searchd's one owner thread (as run_case() presents it) is beside it
+        self.assertEqual([(p["placement"], p["placement_threads"][1:], p["observe"]["placement"]["by"]) for p in points],
+                         [("0", "/1 active", "marked")] * 10)
         self.assertEqual(result["results"]["summary"][1]["by_placement"][0]["placement"], "0")
         self.assertEqual(sorted(points[4]["observe"]["client"]["cpus"]["9"]),
                          ["busy", "busy_rq_cpu_time", "busy_ticks", "by", "irq", "softirq"])
