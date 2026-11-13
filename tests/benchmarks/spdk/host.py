@@ -21,9 +21,10 @@ import stacks
 PORT = 4420
 NQN = "nqn.2016-06.io.spdk:stackbench"
 SERIAL = "STACKBENCH0001"
-# In the guest root (default.nix): each variant's identity as evaluated and the client's interpreter.
+# In the guest root (default.nix): each variant's identity as evaluated, the client's interpreter and
+# the measured windows' tcpdump.
 BUILDS = "share/stackbench-plugin/builds.json"
-TOOLS = ("bin/spdk-test-python",)
+TOOLS = ("bin/spdk-test-python", "bin/spdk-tcpdump")
 EXECUTABLE = "bin/nvmf_tgt_userspace"
 # In the client root (the Linux variant): SPDK's initiator.
 PERF = "bin/spdk_nvmf_perf"

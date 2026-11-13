@@ -28,17 +28,20 @@ must each end by the target closing or resetting them, with no read differing. T
 spdk_client is installed next to this file.
 """
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import socket
-from signal import SIGINT, SIGKILL
+from signal import SIGINT, SIGKILL, SIGTERM
 import statistics
 import tempfile
 import time
 
 import load
 from plugin import GuestPlugin, Server
+import spdk_windows as windows
+import stacks
 from stacks import native as stack_native
 
 HERE = Path(__file__).resolve().parent
@@ -47,6 +50,10 @@ EXECUTABLE = "bin/nvmf_tgt_userspace"
 PYTHON = "bin/spdk-test-python"
 PERF = "bin/spdk_nvmf_perf"
 CLIENT = HERE / "spdk_client.py"
+# The receive-window records of each measured window (ReceiveWindows): the target's kernel sockets'
+# sampler, run by the guest root's interpreter, and tcpdump in the guest root.
+WINDOWS = HERE / "spdk_windows.py"
+TCPDUMP = "bin/spdk-tcpdump"
 ATTEMPT_INTERVAL = 1.0
 READY_LINE = "bench ready."
 # The target's line naming who initialized EAL (nvmf_main.c).
@@ -82,6 +89,29 @@ LOAD_THREADS = 4
 VERIFY = dict(threads=4, connections=2, pending=4, read_percent=50)
 # spdk_nvmf_perf's sock implementation: SPDK's own posix one over the client namespace's kernel TCP.
 PERF_SOCK = "posix"
+# utcp's line per queue pair (utcp_sock_set_recvbuf): the sizes the stack took for SO_RCVBUF and
+# SO_SNDBUF (Linux's sk_rcvbuf and sk_sndbuf) after the request.
+BUFFERS_LINE = re.compile(r"^utcp buffers: source port (?P<port>-?\d+) owner (?P<owner>-?\d+) requested (?P<requested>-?\d+) "
+                          r"SO_RCVBUF (?P<rcvbuf>-?\d+) \(errno (?P<rcv_errno>\d+)\) "
+                          r"SO_SNDBUF (?P<sndbuf>-?\d+) \(errno (?P<snd_errno>\d+)\)$", re.M)
+# SPDK's nvmf TCP transport's warning when the sock refused SO_RCVBUF (lib/nvmf/tcp.c
+# nvmf_tcp_qpair_sock_init), once per queue pair: a stack that refuses it is not Linux's.
+RECEIVE_BUFFER_WARNING = "Unable to allocate enough memory for receive buffer"
+# The capture of each measured window (ReceiveWindows): the target's segments to the client on the
+# client VF, headers only, at most CAPTURE_PACKETS, started before the window's run connects, so that it
+# has each connection's SYN-ACK; how long tcpdump has to start capturing, and to exit once signalled.
+CAPTURE_SNAPLEN = 14 + 60 + 60
+CAPTURE_PACKETS = 4000
+CAPTURE_BUFFER_KIB = 4096
+CAPTURE_START_SECONDS = 10
+CAPTURE_STOP_SECONDS = 5
+CAPTURE_POLL = 0.02
+# When the sampler of the target's kernel sockets samples, in seconds after the window's run starts:
+# once early, after the first data, and once WINDOW_LATE_MARGIN before its end; and how long it has
+# to exit once signalled.
+WINDOW_EARLY_SECONDS = 1.5
+WINDOW_LATE_MARGIN = 2.0
+SAMPLER_STOP_SECONDS = 5
 PERF_LINE = re.compile(r"^(?P<what>Total|.+ from core\s+(?P<core>\d+))\s*:\s+(?P<values>(?:-?[0-9.]+\s+){4}-?[0-9.]+)"
                        r"\s*$")
 
@@ -326,6 +356,152 @@ class PollGroups(load.StackHook):
                             for name in sorted(last)}), []
 
 
+def buffer_lines(text):
+    """utcp's lines (BUFFERS_LINE) in the target's log `text`: [dict(source_port=, owner=, requested=,
+    so_rcvbuf=, so_rcvbuf_errno=, so_sndbuf=, so_sndbuf_errno=)], in order."""
+    return [dict(source_port=int(m["port"]), owner=int(m["owner"]), requested=int(m["requested"]),
+                 so_rcvbuf=int(m["rcvbuf"]), so_rcvbuf_errno=int(m["rcv_errno"]), so_sndbuf=int(m["sndbuf"]),
+                 so_sndbuf_errno=int(m["snd_errno"])) for m in BUFFERS_LINE.finditer(text)]
+
+
+def size_counts(lines):
+    """How many of utcp's `lines` name each (SO_RCVBUF, SO_SNDBUF): {"<rcvbuf>/<sndbuf>": count}."""
+    counts = {}
+    for line in lines:
+        key = f"{line['so_rcvbuf']}/{line['so_sndbuf']}"
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def socket_buffers(text):
+    """What the target's log `text` tells of its queue pairs' socket buffers, for case.json: the first
+    accepted queue pair's request and the sizes the stack took (`qpair`, None without one), every
+    distinct (SO_RCVBUF, SO_SNDBUF) with its queue pairs, and SPDK's warnings of a refused SO_RCVBUF.
+    (ntcp's departure from Linux's window under a locked SO_RCVBUF is a deviation of every such case:
+    stacks.native.status_deviations().)"""
+    lines = buffer_lines(text)
+    return dict(qpair=lines[0] if lines else None, qpairs=len(lines), sizes=size_counts(lines),
+                receive_buffer_warnings=text.count(RECEIVE_BUFFER_WARNING))
+
+
+class ReceiveWindows(load.StackHook):
+    """Each measured window's receive windows, recorded only (never a problem): a capture on the client
+    VF of the target's segments to the client (tcpdump in the client namespace on the observer CPU,
+    headers only, at most CAPTURE_PACKETS, from before the run connects; the window each connection
+    advertised: spdk_windows.advertised()), on a stack of kernel sockets the target's connections as
+    `ss -tmie` and TCP_WINDOW_CLAMP show them early in the window and near its end (spdk_windows run in
+    the stack's namespace on the observer CPU), and the socket buffers utcp logged for the window's
+    queue pairs. What a stack does not have is None with the reason. While tcpdump runs (from before the
+    run connects until CAPTURE_PACKETS or the window's end; `started` and `stopped` beside the window's
+    load loop in measure.json tell how long), its packets are tapped in the client VF's receive path, on
+    the CPUs the VF's IRQs are pinned to."""
+    key = "receive_windows"
+
+    def __init__(self, root, python, kernel_sockets, seconds, sleep=time.sleep):
+        self.root, self.python, self.kernel_sockets = Path(root), python, kernel_sockets
+        self.seconds, self.sleep = seconds, sleep
+
+    def begin(self, ctx, window):
+        state = dict(log_offset=len(tail(ctx.server.log, 1 << 30)) if ctx.server else 0, capture=None, sampler=None)
+        state["capture"] = self.start_capture(ctx, window)
+        if self.kernel_sockets:
+            out = Path(ctx.work) / f"{window}-sockets.json"
+            out.unlink(missing_ok=True)
+            argv = ctx.server_argv([self.python, "-I", str(WINDOWS), "--port", str(ctx.config["port"]), "--at",
+                                    str(WINDOW_EARLY_SECONDS), str(max(WINDOW_EARLY_SECONDS,
+                                                                       self.seconds - WINDOW_LATE_MARGIN)),
+                                    "--out", str(out)], cpus="observer")
+            try:
+                proc, log = ctx.start(argv, f"{window}-sockets")
+                state["sampler"] = dict(proc=proc, log=log, out=out, argv=argv)
+            except OSError as error:
+                state["sampler"] = dict(error=f"{type(error).__name__}: {error}", argv=argv)
+        return state
+
+    def start_capture(self, ctx, window):
+        tcpdump = self.root / TCPDUMP
+        if not os.access(tcpdump, os.X_OK):
+            return dict(error=f"the guest root has no {TCPDUMP}")
+        pcap = Path(ctx.work) / f"{window}-windows.pcap"
+        pcap.unlink(missing_ok=True)
+        argv = ctx.client_argv([str(tcpdump), "-i", ctx.client_interface, "-n", "-Q", "in", "-s", str(CAPTURE_SNAPLEN),
+                                "-c", str(CAPTURE_PACKETS), "-B", str(CAPTURE_BUFFER_KIB), "--immediate-mode",
+                                "--time-stamp-precision=nano", "-w", str(pcap),
+                                f"tcp and src host {ctx.server_address} and src port {ctx.config['port']}"],
+                               cpus=ctx.cpus["observer"])
+        try:
+            proc, log = ctx.start(argv, f"{window}-capture")
+        except OSError as error:
+            return dict(error=f"{type(error).__name__}: {error}", argv=argv)
+        end = time.monotonic() + CAPTURE_START_SECONDS
+        while "listening on" not in tail(log):
+            if proc.poll() is not None or time.monotonic() > end:
+                return dict(proc=proc, log=log, pcap=pcap, argv=argv,
+                            error=f"tcpdump did not capture within {CAPTURE_START_SECONDS} s: {tail(log, 500)}")
+            self.sleep(CAPTURE_POLL)
+        return dict(proc=proc, log=log, pcap=pcap, argv=argv, started=time.time())
+
+    def stop(self, ctx, proc, seconds):
+        """Signal `proc` if it still runs: its exit status (None if it outlived the bound and was killed)."""
+        if proc.poll() is None:
+            ctx.signal(proc, SIGTERM)
+        try:
+            return ctx.wait(proc, seconds)
+        except Exception:
+            ctx.signal(proc, SIGKILL)
+            ctx.wait(proc, ctx.config["seconds"]["kill"])
+            return None
+
+    def end(self, ctx, window, state):
+        capture = state["capture"]
+        record = dict(argv=capture.get("argv"), packets_bound=CAPTURE_PACKETS, error=capture.get("error"))
+        if "proc" in capture:
+            ended_by_itself = capture["proc"].poll() is not None
+            record.update(exit_status=self.stop(ctx, capture["proc"], CAPTURE_STOP_SECONDS),
+                          ended_by_itself=ended_by_itself, started=capture.get("started"), stopped=time.time(),
+                          output=tail(capture["log"], 500))
+            try:
+                found = windows.advertised(windows.read_pcap(Path(capture["pcap"]).read_bytes()), ctx.server_address,
+                                           ctx.config["port"])
+                record.update(connections=found, summary=windows.capture_summary(found))
+            except (OSError, windows.ReadError) as error:
+                record.update(connections=None, summary=None, error=record["error"] or f"{type(error).__name__}: {error}")
+        sockets = self.sockets(ctx, state["sampler"])
+        text = tail(ctx.server.log, 1 << 30)[state["log_offset"]:] if ctx.server else ""
+        lines = buffer_lines(text)
+        return dict(capture=record, sockets=sockets, buffers=dict(qpairs=len(lines), sizes=size_counts(lines))), []
+
+    def sockets(self, ctx, sampler):
+        if not self.kernel_sockets:
+            return dict(samples=None, unknown="the stack's sockets are not the kernel's: no ss, no TCP_WINDOW_CLAMP")
+        record = dict(argv=sampler.get("argv"), error=sampler.get("error"))
+        if "proc" in sampler:
+            record["exit_status"] = self.stop(ctx, sampler["proc"], SAMPLER_STOP_SECONDS)
+            try:
+                record["samples"] = json.loads(Path(sampler["out"]).read_text())["samples"]
+            except (OSError, ValueError, KeyError) as error:
+                record.update(samples=None, error=record["error"] or f"no samples: {type(error).__name__}: {error} "
+                                                                     f"{tail(sampler['log'], 500)}")
+        else:
+            record["samples"] = None
+        return record
+
+    def complete(self, fields, point):
+        """Per kernel-socket sample, the spread over its connections of rcv_ssthresh / rb, of the
+        scaling ratio TCP_WINDOW_CLAMP gives and of its gap from Linux's default (the early sample is
+        after the first data); the capture's summary stands as end() made it."""
+        samples = (fields.get("sockets") or {}).get("samples")
+        if samples:
+            fields["sockets"]["summary"] = [
+                dict(after_seconds=s.get("after_seconds"), connections=None if s["connections"] is None
+                     else len(s["connections"]),
+                     ssthresh_per_rb=windows.spread([c["ssthresh_per_rb"] for c in s["connections"] or []]),
+                     ratio=windows.spread([(c["ratio"] or {}).get("r") for c in s["connections"] or []]),
+                     gap=windows.spread([(c["ratio"] or {}).get("gap") for c in s["connections"] or []]))
+                for s in samples]
+        return fields, {}, []
+
+
 class Spdk(GuestPlugin):
     def root(self, ctx, name):
         return Path(ctx.paths["roots"][name])
@@ -344,8 +520,9 @@ class Spdk(GuestPlugin):
         ctx.spdk = dict(build=ctx.config.get("build"), memory=ctx.config["memory"], probes=0, rpc=str(ctx.spdk_rpc),
                         config=str(ctx.out / CONFIG_FILE))
         ctx.spdk_last_probe, ctx.spdk_ready_line = 0.0, False
-        # the active client (start_active()); whether the idle stop left the target stopped
-        ctx.spdk_active, ctx.spdk_down = None, False
+        # the active client (start_active()); whether the idle stop left the target stopped; the logs
+        # of the targets the idle stop stopped and started again
+        ctx.spdk_active, ctx.spdk_down, ctx.spdk_stopped_logs = None, False, []
 
     def server(self, ctx):
         config, owners = ctx.config, ctx.case["owners"]
@@ -521,6 +698,7 @@ class Spdk(GuestPlugin):
         if problems:
             return [f"idle stop: {problem}" for problem in problems]
         # the target exited: this starts it again (server())
+        ctx.spdk_stopped_logs.append(log)
         ctx.restart_server(SIGINT, seconds["stop"])
         ctx.spdk_down = False
         ctx.spdk_ready_line = False
@@ -677,7 +855,10 @@ class Spdk(GuestPlugin):
         # first: it marks the placement the Observer's stands beside
         sweep = load.Sweep(ctx, "spdk", ctx.config["port"],
                            [NvmeOwnerStats(ctx.work / STATS_FILE),
-                            PollGroups(ctx.spdk_rpc, ctx.config["seconds"]["rpc"])], ctx.cpus["peer"][:LOAD_THREADS])
+                            PollGroups(ctx.spdk_rpc, ctx.config["seconds"]["rpc"]),
+                            ReceiveWindows(self.root(ctx, "guest"), str(self.root(ctx, "guest") / PYTHON),
+                                           ctx.case["stack"] in stacks.KERNEL_SOCKETS,
+                                           ctx.config["measure"]["window"])], ctx.cpus["peer"][:LOAD_THREADS])
         problems = sweep.sweep(found)
         if problems:
             return problems
@@ -725,8 +906,19 @@ class Spdk(GuestPlugin):
         if text:
             (ctx.out / STATS_FILE).write_text(text)
 
+    def record_socket_buffers(self, ctx):
+        """The queue pairs' socket buffers (socket_buffers()) of every target the case ran into
+        case.json and spdk.json; SPDK's warnings of a refused SO_RCVBUF are problems."""
+        logs = ctx.spdk_stopped_logs + ([ctx.server.log] if ctx.server else [])
+        record = socket_buffers("".join(tail(log, 1 << 30) for log in logs))
+        ctx.spdk["socket_buffers"] = record
+        ctx.case_fields(socket_buffers=record)
+        warnings = record["receive_buffer_warnings"]
+        return [f"SPDK warned {warnings} times that the sock refused SO_RCVBUF ({RECEIVE_BUFFER_WARNING!r})"] \
+            if warnings else []
+
     def verdict(self, ctx, result):
-        problems = list(result["problems"])
+        problems = list(result["problems"]) + self.record_socket_buffers(ctx)
         ctx.spdk["problems"] = problems
         self.keep_stats(ctx)
         self.save_record(ctx)

@@ -171,7 +171,8 @@ NTCP_STATUS_SCHEMA = "ntcp-mux-status-v3"
 NTCP_EVENT_BUCKETS = {"1": (1, 1), "2": (2, 2), "3": (3, 3), "4": (4, 4), "5-8": (5, 8), "9-16": (9, 16),
                       "17+": (17, None)}
 NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "deferred_writes", "deferred_flushes", "aborts",
-                    "wait_ns", "spin_ns", "drives_flush", "drives_service", "polls_empty", "run_ns")
+                    "wait_ns", "spin_ns", "drives_flush", "drives_service", "polls_empty", "run_ns",
+                    "send_buffer_locks", "receive_buffer_locks", "buffer_refusals")
 # When the shim drives accepted writes onto the wire (its configuration's and status's "flush",
 # stacks/ntcp/src/config.rs Flush): the default, and the ntcp-immediate-flush diagnostic's, which the
 # configuration names (the default configuration names none). An immediate-flush owner defers no write.
@@ -193,6 +194,19 @@ MEMINFO = "/proc/meminfo"
 # SO_RCVBUF and SO_SNDBUF requests are clamped before they are doubled).
 KERNEL_BUFFERS = dict(tcp_rmem="proc/sys/net/ipv4/tcp_rmem", tcp_wmem="proc/sys/net/ipv4/tcp_wmem",
                       rmem_max="proc/sys/net/core/rmem_max", wmem_max="proc/sys/net/core/wmem_max")
+# How the shim takes SO_RCVBUF and SO_SNDBUF (its status's "socket_buffers", stacks/ntcp/src/owner.rs
+# SocketBuffers): the rmem_max and wmem_max it clamps a request to, read from the guest's
+# /proc/sys/net/core at ntcp_mux_init, Linux's floors of the doubled size (SOCK_MIN_RCVBUF, SOCK_MIN_SNDBUF)
+# and the scaling ratio of 256 at which a receive buffer's memory allows a window.
+NTCP_SOCKET_BUFFER_SOURCE = "proc"
+NTCP_SOCKET_BUFFER_FLOORS = dict(min_rcvbuf=2304, min_sndbuf=4608)
+NTCP_SCALING_RATIO = 128
+# Where ntcp's window departs from Linux's once SO_RCVBUF locked a socket's receive buffer: Linux measures its
+# scaling ratio again from the first segment larger than rcv_mss and resets window_clamp from it, also under
+# the lock (net/ipv4/tcp_input.c:255-287, tcp_measure_rcv_mss); ntcp keeps the default ratio
+# (include/net/tcp.h:1784-1813, 1828), a window of half the locked memory. A deviation of every ntcp case
+# whose owners locked a receive buffer (status_deviations()).
+SCALING_RATIO_DEVIATION = "receive_window_scaling_ratio"
 # The kernel triple each of an ntcp owner's buffer directions corresponds to (buffer_differences()).
 KERNEL_TRIPLES = dict(send="tcp_wmem", receive="tcp_rmem")
 
@@ -669,6 +683,35 @@ def kernel_buffers(root):
     return found
 
 
+def socket_buffers(status, kernel):
+    """How the shim of <status> took SO_RCVBUF and SO_SNDBUF (its "socket_buffers": rmem_max, wmem_max,
+    source, min_rcvbuf, min_sndbuf, scaling_ratio) against the guest kernel's <kernel> (kernel_buffers()):
+    (the record, problems). Its rmem_max and wmem_max must be the kernel's, read from /proc
+    (NTCP_SOCKET_BUFFER_SOURCE), and its floors and ratio Linux's: else SPDK's requests, say, would not get
+    on ntcp what they get on Linux. Raises StackError for a status without them (a shim before them)."""
+    taken = status.get("socket_buffers")
+    keys = {"rmem_max", "wmem_max", "source", *NTCP_SOCKET_BUFFER_FLOORS, "scaling_ratio"}
+    require(isinstance(taken, dict) and set(taken) == keys,
+            f"the ntcp status's socket_buffers {taken!r} are not {sorted(keys)} (a shim before SO_RCVBUF/SO_SNDBUF)")
+    problems = [f"ntcp's status names {name} {taken[name]!r}, the guest kernel's is {kernel[name]!r}"
+                for name in ("rmem_max", "wmem_max") if taken[name] != kernel[name]]
+    if taken["source"] != NTCP_SOCKET_BUFFER_SOURCE:
+        problems.append(f"ntcp took rmem_max and wmem_max from {taken['source']!r}, not "
+                        f"{NTCP_SOCKET_BUFFER_SOURCE!r}")
+    expected = dict(NTCP_SOCKET_BUFFER_FLOORS, scaling_ratio=NTCP_SCALING_RATIO)
+    problems += [f"ntcp's status names {name} {taken[name]!r}, Linux's is {value}"
+                 for name, value in expected.items() if taken[name] != value]
+    return dict(taken), problems
+
+
+def receive_buffer_locks(status, token):
+    """{owner: the sockets whose receive buffer SO_RCVBUF locked} of the owners of <status> whose snapshot
+    answers <token> (shim counts' receive_buffer_locks)."""
+    return {member["owner"]: shim_counts(member["snapshot"]["shim"], f"ntcp owner {member['owner']}'s snapshot")
+            ["receive_buffer_locks"] for member in owners_of(status)
+            if token is not None and member["snapshot"] and member["snapshot"]["token"] == token}
+
+
 def window_scale(maximum):
     """The window scale a SYN offers for a receive maximum of <maximum> bytes, as ntcp's (connection.rs
     window_scale): the smallest shift whose largest window holds it, at most 14 (RFC 7323 section 2.3)."""
@@ -1007,10 +1050,12 @@ MEMORY_CONSTRAINED = ("memory_refused_growths", "ledger_split_refusals", "memory
 def status_deviations(status, token):
     """The deviations of a stopped server's <status>, recorded with the case but
     no problem: one dict(stack="ntcp", owner=, counter=, value=) per owner and
-    DEVIATION_COUNTERS counter above zero in its snapshot answering <token>, and
+    DEVIATION_COUNTERS counter above zero in its snapshot answering <token>,
     one dict(stack="ntcp", scope="group", counter="memory_pressures", value=) if
-    the owners' group entered memory pressure. Owners without one have none
-    (status_problems() fails them)."""
+    the owners' group entered memory pressure, and one dict(stack="ntcp",
+    kind=SCALING_RATIO_DEVIATION, sockets=, why=) if its owners locked a receive
+    buffer (SO_RCVBUF). Owners without a snapshot have none (status_problems()
+    fails them)."""
     counters = answered(status, token)
     deviations = [dict(stack="ntcp", owner=owner, counter=name, value=found[name])
                   for owner, found in counters.items() for name in DEVIATION_COUNTERS if found[name]]
@@ -1018,6 +1063,13 @@ def status_deviations(status, token):
     if group and group["memory_pressures"]:
         deviations.append(dict(stack="ntcp", scope="group", counter="memory_pressures",
                                value=group["memory_pressures"]))
+    locked = sum(receive_buffer_locks(status, token).values())
+    if locked:
+        deviations.append(dict(stack="ntcp", kind=SCALING_RATIO_DEVIATION, sockets=locked,
+                               why="Linux resets window_clamp from the scaling ratio it measures from the first "
+                                   "segment larger than rcv_mss, also under SO_RCVBUF's lock (net/ipv4/tcp_input.c:"
+                                   "255-287); ntcp keeps the default ratio, 128 of 256 (include/net/tcp.h:1784-1813, "
+                                   "1828)"))
     return deviations
 
 

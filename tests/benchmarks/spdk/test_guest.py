@@ -34,6 +34,7 @@ HERE = Path(__file__).resolve().parent
 GUEST = case.load_plugin(HERE / "guest.py")
 guest_module = SimpleNamespace(**type(GUEST).server.__globals__)
 import spdk_client as client  # noqa: E402  (next to guest.py)
+import spdk_windows as windows  # noqa: E402
 
 HOST = plugins.load("spdk")
 CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2, 4], everything=True)}
@@ -262,10 +263,18 @@ FAKE_TARGET = textwrap.dedent(f'''\
           file=sys.stderr, flush=True)
     count = 0
     while True:
-        conn, _ = listener.accept()
+        conn, peer = listener.accept()
         owner = 0 if os.environ.get("FAKE_ONE_OWNER") else count % owners
         with lock:
             accepted[owner] += 1
+        # utcp's line per queue pair (userspace_tcp.c utcp_sock_set_recvbuf), or SPDK's warning of a
+        # refused SO_RCVBUF (FAKE_RCVBUF_REFUSED)
+        if os.environ.get("FAKE_RCVBUF_REFUSED"):
+            print("[2026-11-12 00:00:00.000000] tcp.c:2309:nvmf_tcp_qpair_sock_init: *ERROR*: Unable to allocate "
+                  "enough memory for receive buffer size=33344.", file=sys.stderr, flush=True)
+        else:
+            print(f"utcp buffers: source port {{peer[1]}} owner {{owner}} requested 2097152 SO_RCVBUF 425984 "
+                  f"(errno 0) SO_SNDBUF 425984 (errno 0)", file=sys.stderr, flush=True)
         threading.Thread(target=serve, args=(conn, owner), daemon=True).start()
         count += 1
 ''')
@@ -638,6 +647,246 @@ class ConfigTest(unittest.TestCase):
                 load.point_connections(concurrency, spec["pending"])
 
 
+# `ss -tmieHn state established '( sport = :4420 )'` (iproute2 7.0.0, Linux 6.12) of a listener with
+# SO_RCVBUF 212992 after 300000 bytes arrived and 100000 were read, in a network namespace on
+# loopback; then the same without -e, two connections.
+SS_WITH_INODES = '200000 0      127.0.0.1:4420 127.0.0.1:59280 ino:1376526463 sk:32006 cgroup:/user.slice/user-1000.slice/user@1000.service/orca_ptys_orca_daemon_e1e7d9c7_784c_40a4_8242_5d3cf5dcdcc3.slice/orca_pty_orca_daemon_e1e7d9c7_784c_40a4_8242_5d3cf5dcdcc3_26.scope <->\n\t skmem:(r268193,rb425984,t0,tb2626560,f2143,w0,o0,bl0,d1) ts sack cubic wscale:11,2 rto:201 rtt:0.016/0.008 ato:80 mss:32768 pmtu:65535 rcvmss:65483 advmss:65483 cwnd:10 bytes_received:300000 segs_out:5 segs_in:9 data_segs_in:7 send 163840000000bps lastsnd:212 lastrcv:211 lastack:206 pacing_rate 327680000000bps delivered:1 app_limited rcv_rtt:0.072 rcv_space:147497 rcv_ssthresh:347328 minrtt:0.016 snd_wnd:65536 rcv_wnd:122124\n'
+SS_TWO = '200000 0      127.0.0.1:4420 127.0.0.1:38762\n\t skmem:(r268193,rb425984,t0,tb2626560,f2143,w0,o0,bl0,d1) cubic wscale:11,2 rto:201 rtt:0.014/0.007 ato:80 mss:32768 pmtu:65535 rcvmss:65483 advmss:65483 cwnd:10 bytes_received:300000 segs_out:5 segs_in:9 data_segs_in:7 send 187245714286bps lastsnd:204 lastrcv:204 lastack:200 pacing_rate 374491428568bps delivered:1 app_limited rcv_rtt:0.073 rcv_space:147497 rcv_ssthresh:347328 minrtt:0.014 snd_wnd:65536 rcv_wnd:122124\n300000 0      127.0.0.1:4420 127.0.0.1:38768\n\t skmem:(r301920,rb425984,t0,tb2626560,f1184,w0,o0,bl0,d1) cubic wscale:11,2 rto:201 rtt:0.005/0.002 ato:80 mss:32768 pmtu:65535 rcvmss:65483 advmss:65483 cwnd:10 bytes_received:300000 segs_out:5 segs_in:9 data_segs_in:7 send 524288000000bps lastsnd:208 lastrcv:208 lastack:204 pacing_rate 1048576000000bps delivered:1 app_limited rcv_rtt:0.063 rcv_space:147497 rcv_ssthresh:347328 minrtt:0.005 snd_wnd:65536 rcv_wnd:122124\n'
+
+
+def tcp_frame(source, destination, source_port, destination_port, flags, window, wscale=None):
+    """An Ethernet frame of an IPv4 TCP header (options: MSS, and Window Scale `wscale`)."""
+    options = struct.pack("!BBH", 2, 4, 1460) + (struct.pack("!BBBB", 1, 3, 3, wscale) if wscale is not None else b"")
+    tcp = struct.pack("!HHIIBBHHH", source_port, destination_port, 1, 1, (5 + len(options) // 4) << 4, flags,
+                      window, 0, 0) + options
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp), 0, 0, 64, 6, 0, socket.inet_aton(source),
+                     socket.inet_aton(destination))
+    return b"\x02" * 6 + b"\x04" * 6 + b"\x08\x00" + ip + tcp
+
+
+def pcap(frames, cut=0):
+    """A pcap file (microseconds, Ethernet) of `frames`, its last `cut` octets left off."""
+    data = struct.pack("<IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
+    for i, frame in enumerate(frames):
+        data += struct.pack("<IIII", 1, i, len(frame), len(frame)) + frame
+    return data[:len(data) - cut]
+
+
+class WindowsTest(unittest.TestCase):
+    """spdk_windows: ss's text, the scaling ratio, TCP_WINDOW_CLAMP through a duplicate descriptor, the
+    capture's advertised windows; utcp's buffer lines."""
+
+    def test_ss_on_real_text(self):
+        [one] = windows.parse_ss(SS_WITH_INODES)
+        self.assertEqual({k: one[k] for k in ("local", "peer_port", "rcv_space", "rcv_ssthresh", "rcv_wnd", "rb", "r",
+                                               "wscale", "bytes_received")},
+                         dict(local="127.0.0.1:4420", peer_port=59280, rcv_space=147497, rcv_ssthresh=347328,
+                              rcv_wnd=122124, rb=425984, r=268193, wscale=dict(send=11, receive=2),
+                              bytes_received=300000))
+        self.assertEqual(one["ino"], 1376526463)
+        self.assertAlmostEqual(one["ssthresh_per_rb"], 347328 / 425984)
+        two = windows.parse_ss(SS_TWO)
+        self.assertEqual([c["peer_port"] for c in two], [38762, 38768])
+        self.assertEqual([(c["ino"], c["r"]) for c in two], [(None, 268193), (None, 301920)])
+        # an ss without rcv_wnd (before iproute2 6.x) leaves it unknown
+        self.assertIsNone(windows.parse_ss(SS_TWO.replace("rcv_wnd:122124", ""))[0]["rcv_wnd"])
+        self.assertEqual(windows.parse_ss(""), [])
+        for bad in ("\tskmem:(r1,rb2)\n", "0 0 127.0.0.1\n", "0 0 127.0.0.1 x:y:z\n"):
+            with self.assertRaises(windows.ReadError, msg=bad):
+                windows.parse_ss(bad)
+
+    def test_ratio(self):
+        # SO_RCVBUF 212992 at Linux's default ratio: a window clamp of half sk_rcvbuf
+        self.assertEqual(windows.ratio(212992, 425984), dict(r=128.0, gap=0.0))
+        # the loopback sample: the ratio measured again from its segments
+        self.assertEqual(windows.ratio(419328, 425984), dict(r=252.0, gap=0.96875))
+        self.assertIsNone(windows.ratio(None, 425984))
+        self.assertIsNone(windows.ratio(212992, 0))
+        self.assertEqual(windows.spread([3, None, 1, 2]), dict(median=2, min=1, max=3, count=3))
+        self.assertIsNone(windows.spread([None]))
+
+    def test_the_window_clamp_is_read_through_a_duplicate_of_the_holders_descriptor(self):
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+        client = socket.create_connection(listener.getsockname())
+        self.addCleanup(client.close)
+        server, _ = listener.accept()
+        self.addCleanup(server.close)
+        server.setsockopt(socket.IPPROTO_TCP, windows.TCP_WINDOW_CLAMP, 100000)
+        want = server.getsockopt(socket.IPPROTO_TCP, windows.TCP_WINDOW_CLAMP)
+        self.assertEqual(windows.window_clamp(os.fstat(server.fileno()).st_ino), (want, None))
+        # the duplicate closed, the target's descriptor still works
+        server.sendall(b"x")
+        self.assertEqual(client.recv(1), b"x")
+        # negative control: an inode no process holds
+        value, why = windows.window_clamp(1)
+        self.assertIsNone(value)
+        self.assertIn("no process holds socket inode 1", why)
+
+    def test_a_sample_adds_each_connections_clamp_and_ratio(self):
+        ran = []
+
+        def run(argv, **kwargs):
+            ran.append(argv)
+            return SimpleNamespace(returncode=0, stdout=SS_WITH_INODES, stderr="")
+        found = windows.sample(4420, run=run, clamp=lambda ino: (212992, None))
+        self.assertEqual(ran, [[*windows.SS, "( sport = :4420 )"]])
+        [one] = found["connections"]
+        self.assertEqual((found["error"], one["window_clamp"], one["ratio"]), (None, 212992, dict(r=128.0, gap=0.0)))
+        failed = windows.sample(4420, run=lambda argv, **kw: SimpleNamespace(returncode=1, stdout="", stderr="no"))
+        self.assertEqual((failed["connections"], failed["error"]), (None, "ss exited with status 1: no"))
+
+    def test_the_capture_gives_each_connections_advertised_window(self):
+        server, client = "198.18.0.1", "198.18.0.2"
+        frames = [
+            tcp_frame(server, client, 4420, 50000, 0x12, 65535, wscale=2),
+            tcp_frame(server, client, 4420, 50000, 0x10, 50000),
+            tcp_frame(server, client, 4420, 50000, 0x18, 53248),
+            tcp_frame(server, client, 4420, 50000, 0x10, 52000),
+            # a SYN-ACK without window scaling: windows unshifted
+            tcp_frame(server, client, 4420, 50001, 0x12, 29200),
+            tcp_frame(server, client, 4420, 50001, 0x10, 29200),
+            # a connection whose SYN-ACK the capture missed
+            tcp_frame(server, client, 4420, 50002, 0x10, 1000),
+            # negative controls: another port's and another host's segments
+            tcp_frame(server, client, 4421, 50000, 0x10, 1),
+            tcp_frame(client, server, 4420, 50000, 0x10, 1),
+        ]
+        found = windows.advertised(windows.read_pcap(pcap(frames)), server, 4420)
+        self.assertEqual(found, {
+            "50000": dict(wscale=2, syn_ack_window=65535, segments=3, median=208000, max=212992),
+            "50001": dict(wscale=0, syn_ack_window=29200, segments=1, median=29200, max=29200),
+            "50002": dict(wscale=None, syn_ack_window=None, segments=0, median=None, max=None)})
+        self.assertEqual(windows.capture_summary(found), dict(connections=3, with_syn_ack=2, median=118600.0,
+                                                               max=212992, wscales=[0, 2]))
+        # a record cut off as tcpdump was stopped is left out
+        self.assertEqual(len(windows.read_pcap(pcap(frames, cut=3))), len(frames) - 1)
+        with self.assertRaises(windows.ReadError):
+            windows.read_pcap(b"\0" * 24)
+
+    def test_utcp_buffer_lines(self):
+        line = "utcp buffers: source port {} owner {} requested 2097152 SO_RCVBUF {} (errno {}) SO_SNDBUF 425984 (errno 0)"
+        text = "\n".join([line.format(40000, 0, 425984, 0), "accept one connection", line.format(40001, 1, 425984, 0),
+                          line.format(40002, 1, 131072, 0)]) + "\n"
+        record = guest_module.socket_buffers(text)
+        self.assertEqual(record["qpair"], dict(source_port=40000, owner=0, requested=2097152, so_rcvbuf=425984,
+                                               so_rcvbuf_errno=0, so_sndbuf=425984, so_sndbuf_errno=0))
+        self.assertEqual((record["qpairs"], record["sizes"], record["receive_buffer_warnings"]),
+                         (3, {"425984/425984": 2, "131072/425984": 1}, 0))
+        # a refused SO_RCVBUF: utcp's errno and SPDK's warning
+        refused = line.format(40000, 0, -1, 92) + "\n" + guest_module.RECEIVE_BUFFER_WARNING + " size=33344.\n"
+        record = guest_module.socket_buffers(refused)
+        self.assertEqual((record["qpair"]["so_rcvbuf_errno"], record["receive_buffer_warnings"]), (92, 1))
+        self.assertEqual(guest_module.socket_buffers(""),
+                         dict(qpair=None, qpairs=0, sizes={}, receive_buffer_warnings=0))
+
+
+class ReceiveWindowsTest(unittest.TestCase):
+    """The hook with a fake tcpdump and a fake sampler, real processes."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.root = self.tmp / "root"
+        (self.root / "bin").mkdir(parents=True)
+        frames = [tcp_frame("198.18.0.1", "198.18.0.2", 4420, 50000, 0x12, 65535, wscale=2),
+                  tcp_frame("198.18.0.1", "198.18.0.2", 4420, 50000, 0x10, 53248)]
+        (self.tmp / "capture.pcap").write_bytes(pcap(frames))
+        tcpdump = self.root / guest_module.TCPDUMP
+        tcpdump.write_text(f"#!{sys.executable}\n" + textwrap.dedent(f'''\
+            import shutil, sys, time
+            print("listening on enp0s4", file=sys.stderr, flush=True)
+            shutil.copy({str(self.tmp / "capture.pcap")!r}, sys.argv[sys.argv.index("-w") + 1])
+            time.sleep(60)
+        '''))
+        tcpdump.chmod(0o755)
+        samples = [dict(at=1.0, after_seconds=1.5, error=None, connections=windows.parse_ss(SS_TWO)),
+                   dict(at=2.0, after_seconds=28.0, error="ss exited with status 1: x", connections=None)]
+        for record, clamp in zip(samples[0]["connections"], (212992, 340787)):
+            record.update(window_clamp=clamp, ratio=windows.ratio(clamp, record["rb"]))
+        (self.tmp / "samples.json").write_text(json.dumps(dict(port=4420, samples=samples)))
+        self.python = self.tmp / "python"
+        self.python.write_text(f"#!{sys.executable}\n" + textwrap.dedent(f'''\
+            import shutil, sys, time
+            shutil.copy({str(self.tmp / "samples.json")!r}, sys.argv[sys.argv.index("--out") + 1])
+            time.sleep(60)
+        '''))
+        self.python.chmod(0o755)
+        self.log = self.tmp / "server.log"
+        self.log.write_text("utcp buffers: source port 1 owner 0 requested 2097152 SO_RCVBUF 425984 (errno 0) "
+                            "SO_SNDBUF 425984 (errno 0)\n")
+        self.ctx = SimpleNamespace(work=self.tmp, server=SimpleNamespace(log=self.log), config=dict(
+                                       port=4420, seconds=dict(kill=5)), server_address="198.18.0.1",
+                                   client_interface="enp0s4", cpus=dict(observer=[16]), start=self.start,
+                                   server_argv=lambda argv, cpus: (self.argvs.append((cpus, argv)), argv)[1],
+                                   client_argv=lambda argv, cpus=None: (self.argvs.append((cpus, argv)), argv)[1],
+                                   signal=lambda proc, sig: proc.send_signal(sig),
+                                   wait=lambda proc, seconds: proc.wait(seconds))
+        self.argvs, self.procs = [], []
+
+    def start(self, argv, name):
+        log = self.tmp / f"{name}.log"
+        with log.open("wb") as out:
+            proc = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT)
+        self.procs.append(proc)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        return proc, log
+
+    def window(self, hook, more_log=""):
+        state = hook.begin(self.ctx, "w")
+        sampler, deadline = state["sampler"], time.monotonic() + 10
+        while sampler and sampler["proc"].poll() is None and not (self.tmp / "w-sockets.json").exists():
+            self.assertLess(time.monotonic(), deadline, "the fake sampler wrote nothing")
+            time.sleep(0.02)
+        with self.log.open("a") as log:
+            log.write(more_log)
+        fields, problems = hook.end(self.ctx, "w", state)
+        return hook.complete(fields, {}), problems
+
+    def test_a_kernel_stacks_window(self):
+        hook = guest_module.ReceiveWindows(self.root, str(self.python), True, 30)
+        line = "utcp buffers: source port 2 owner 1 requested 2097152 SO_RCVBUF 425984 (errno 0) SO_SNDBUF 425984 (errno 0)\n"
+        (fields, marks, deviations), problems = self.window(hook, line * 2)
+        self.assertEqual((problems, marks, deviations), ([], {}, []))
+        # the capture: on the observer CPU, the target's segments to the client
+        capture = fields["capture"]
+        self.assertEqual(capture["connections"], {"50000": dict(wscale=2, syn_ack_window=65535, segments=1,
+                                                                 median=212992, max=212992)})
+        self.assertEqual((capture["error"], capture["ended_by_itself"], capture["summary"]["max"]), (None, False, 212992))
+        self.assertEqual([cpus for cpus, _ in self.argvs], [[16], "observer"])
+        self.assertIn("tcp and src host 198.18.0.1 and src port 4420", self.argvs[0][1])
+        self.assertEqual(self.argvs[1][1][1:3], ["-I", str(guest_module.WINDOWS)])
+        self.assertEqual(self.argvs[1][1][-4:-1], ["1.5", "28.0", "--out"])
+        # the sampler's samples and their spreads
+        sockets = fields["sockets"]
+        self.assertEqual([s["error"] for s in sockets["samples"]], [None, "ss exited with status 1: x"])
+        early, late = sockets["summary"]
+        self.assertEqual(early["connections"], 2)
+        self.assertEqual((early["ratio"]["min"], early["ratio"]["max"]), (128.0, 340787 * 256 / 425984))
+        self.assertAlmostEqual(early["gap"]["min"], 0.0)
+        self.assertEqual(early["ssthresh_per_rb"]["count"], 2)
+        self.assertEqual((late["connections"], late["ratio"]), (None, None))
+        # only the window's queue pairs' buffer lines
+        self.assertEqual(fields["buffers"], dict(qpairs=2, sizes={"425984/425984": 2}))
+        self.assertTrue(all(proc.poll() is not None for proc in self.procs))
+
+    def test_a_user_space_stacks_window_and_missing_tools_are_recorded_never_problems(self):
+        (self.root / guest_module.TCPDUMP).unlink()
+        hook = guest_module.ReceiveWindows(self.root, str(self.python), False, 30)
+        (fields, _, _), problems = self.window(hook)
+        self.assertEqual(problems, [])
+        self.assertEqual(fields["capture"]["error"], f"the guest root has no {guest_module.TCPDUMP}")
+        self.assertIsNone(fields["sockets"]["samples"])
+        self.assertIn("not the kernel's", fields["sockets"]["unknown"])
+        self.assertEqual(self.procs, [])
+        # a sampler that never writes a sample: recorded, no problem
+        self.python.write_text("#!/bin/sh\nexit 3\n")
+        hook = guest_module.ReceiveWindows(self.root, str(self.python), True, 30)
+        (fields, _, _), problems = self.window(hook)
+        self.assertEqual((problems, fields["sockets"]["exit_status"], fields["sockets"]["samples"]), ([], 3, None))
+        self.assertIn("no samples", fields["sockets"]["error"])
+
+
 class MeasureTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -647,14 +896,18 @@ class MeasureTest(unittest.TestCase):
         self.ctx = SimpleNamespace(work=self.tmp, out=self.tmp,
                                    paths={"roots": dict(guest=str(self.tmp), load=str(self.tmp), client="/c")},
                                    cpus={"peer": [9, 10, 11, 12, 13, 14, 15]}, server_address="198.18.0.1",
-                                   case=dict(owners=4), config=HOST.guest_config(host_case, {}),
+                                   case=dict(owners=4, stack="linux"), config=HOST.guest_config(host_case, {}),
                                    client_argv=lambda argv, cpus=None: argv, measure_results=self.results,
                                    record_measure_window=lambda name, start, end: None,
-                                   load_hook=None, spdk={}, spdk_rpc=self.tmp / "rpc.sock")
+                                   load_hook=None, spdk={}, spdk_rpc=self.tmp / "rpc.sock", server=None,
+                                   server_argv=lambda argv, cpus: argv, start=self.refuse)
         self.verify_code = 0
 
     def results(self, **fields):
         self.fields.update(fields)
+
+    def refuse(self, argv, name):
+        raise OSError(f"{name}: no process starts here")
 
     def bounded(self, ctx, argv, name, seconds, stdout=None):
         if name.startswith("perf-"):
@@ -683,6 +936,11 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual(len(self.profiles), 1 + 30)
         for point in self.fields["points"]:
             self.assertEqual(point["poll_groups"], dict(groups={"g0": dict(io_qpairs=0, completed_nvme_io=0)}))
+            # recorded only: no tcpdump in the guest root, no sampler started
+            receive = point["receive_windows"]
+            self.assertEqual(receive["capture"]["error"], f"the guest root has no {guest_module.TCPDUMP}")
+            self.assertIn("no process starts here", receive["sockets"]["error"])
+            self.assertTrue(point["valid"])
         # 4k at concurrency 128: 8 queues of depth 16 over 4 threads
         point = next(p for p in self.fields["points"] if p["window"] == "4k-randread-closed-loop-128")
         self.assertEqual((point["connections"], point["pending"]), (8, 16))
@@ -839,6 +1097,23 @@ class WholeCaseTest(unittest.TestCase):
         # the fake target's statistics, kept: the probes' and the gate's connections
         kept = json.loads((out / "owner-stats.json").read_text())["owners"]
         self.assertTrue(len(kept) == 4 and all(o["accepted"] >= 1 for o in kept), kept)
+        # the first accepted queue pair's socket buffers, in case.json and spdk.json, and every queue
+        # pair's of both targets: the gate's and the active client's
+        buffers = record["fields"]["socket_buffers"]
+        self.assertEqual(buffers, spdk["socket_buffers"])
+        self.assertEqual({k: buffers["qpair"][k] for k in ("requested", "so_rcvbuf", "so_sndbuf")},
+                         dict(requested=2097152, so_rcvbuf=425984, so_sndbuf=425984))
+        self.assertEqual(buffers["receive_buffer_warnings"], 0)
+        logs = sorted((out.parent / "guest/logs").glob("*-server.log"))
+        self.assertEqual(buffers["qpairs"], sum(len(guest_module.buffer_lines(log.read_text())) for log in logs))
+        self.assertGreater(buffers["qpairs"], sum(o["accepted"] for o in kept))
+
+    def test_a_refused_receive_buffer_fails_the_case(self):
+        record, _ = self.run_case("linux-1", dict(FAKE_RCVBUF_REFUSED="1"))
+        self.assertFalse(record["passed"])
+        warned = [p for p in record["problems"] if "refused SO_RCVBUF" in p]
+        self.assertEqual(len(warned), 1, record["problems"])
+        self.assertIsNone(record["fields"]["socket_buffers"]["qpair"])
 
     def test_owners_ending_on_their_reactors(self):
         # as on ntcp and IX: every owner logs its end at both stops; one that does not fails the case

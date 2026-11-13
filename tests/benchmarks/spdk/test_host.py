@@ -147,8 +147,9 @@ class BuildIdentityTest(unittest.TestCase):
         guest = self.tmp / "guest"
         (guest / "share/stackbench-plugin").mkdir(parents=True)
         (guest / "bin").mkdir()
-        (guest / "bin/spdk-test-python").write_text("#!/bin/sh\n")
-        (guest / "bin/spdk-test-python").chmod(0o755)
+        for tool in ("bin/spdk-test-python", "bin/spdk-tcpdump"):
+            (guest / tool).write_text("#!/bin/sh\n")
+            (guest / tool).chmod(0o755)
         client = self.tmp / "client"
         (client / "bin").mkdir(parents=True)
         (client / "bin/spdk_nvmf_perf").write_text("#!/bin/sh\n")
@@ -213,6 +214,9 @@ class BuildIdentityTest(unittest.TestCase):
         self.check("iip-1", built)
         with self.assertRaisesRegex(Exception, "lacks bin/spdk_nvmf_perf"):
             self.check("iip-1", built, measure=True)
+        (Path(self.roots["guest"]) / "bin/spdk-tcpdump").unlink()
+        with self.assertRaisesRegex(Exception, "lacks bin/spdk-tcpdump"):
+            self.check("iip-1", built)
         (Path(self.roots["guest"]) / "bin/spdk-test-python").unlink()
         with self.assertRaisesRegex(Exception, "lacks bin/spdk-test-python"):
             self.check("iip-1", built)

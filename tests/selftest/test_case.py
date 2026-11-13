@@ -193,6 +193,8 @@ buffers = dict(send=dict(min=4096, initial=65536, max=4 << 20, tuned=True),
                receive=dict(min=4096, initial=65536, max=32 << 20, tuned=True), window_scale=10)
 shim = dict(epoll_waits=3, empty_epoll_waits=1, deferred_writes=deferred, deferred_flushes=min(deferred, 1), aborts=0,
             wait_ns=900, spin_ns=600, drives_flush=4, drives_service=5, polls_empty=2, run_ns=1000,
+            send_buffer_locks=0, receive_buffer_locks=int(os.environ.get("FAKE_RECEIVE_LOCKS", "0")),
+            buffer_refusals=0,
             events_per_wait={"1": 2, "2": 0, "3": 0, "4": 1, "5-8": 0, "9-16": 0, "17+": 0})
 # Keys sorted, as the shim's serde_json writes them.
 refusals = dict(eaddrnotavail=0, emfile=0, enomem=0)
@@ -202,11 +204,16 @@ memory_bytes = int(os.environ.get("FAKE_MEMORY") or config["memory_bytes"])
 limit = memory_bytes // 4096 // 16
 group = dict(low=limit // 4 * 3 * 4096, pressure=limit * 4096, max=limit // 4 * 6 * 4096, batch_bytes=1 << 20)
 build = dict(profile="release", opt_level="3", debug=False, debug_level="0", debug_assertions=False)
+# The guest kernel's rmem_max and wmem_max (the fake guest root's, selftest.support.GUEST_KERNEL_BUFFERS) read
+# from /proc, unless FAKE_RMEM_MAX names another rmem_max.
+socket_buffers = dict(rmem_max=int(os.environ.get("FAKE_RMEM_MAX", "212992")), wmem_max=212992, source="proc",
+                      min_rcvbuf=2304, min_sndbuf=4608, scaling_ratio=128)
 def write():
     status = dict(schema="ntcp-mux-status-v3", address=config["address"], owners=owners, threads=owners,
                   steering=dict(mode="rss"), tso=dict(requested=True, active=False), build=build, flush=flush,
                   lcores=lcores, max_connections_per_owner=config["max_connections"],
-                  memory_bytes=memory_bytes, memory_source="config", buffer_memory=group, members=members)
+                  memory_bytes=memory_bytes, memory_source="config", buffer_memory=group,
+                  socket_buffers=socket_buffers, members=members)
     with open(config["status"] + ".tmp", "w") as f:
         json.dump(status, f)
     os.replace(config["status"] + ".tmp", config["status"])
@@ -260,11 +267,13 @@ class NtcpStatusTest(CaseTestBase):
             return super().ready(ctx)
 
     def run_ntcp(self, guest_plugin, late=0.3, budget=None, final=None, answer=True, diagnostic=None, flush="",
-                 deferred="", lcores="", memory="", requirements=(), **counters):
+                 deferred="", lcores="", memory="", requirements=(), rmem_max="212992", receive_locks="0",
+                 **counters):
         self.hugepages("ntcp")
         fake = dict(FAKE_PORT="7007", FAKE_LATE=str(late), FAKE_COUNTERS=json.dumps(dict(COUNTERS, **counters)),
                     FAKE_FINAL=json.dumps(final or {}), FAKE_ANSWER="1" if answer else "0", FAKE_FLUSH=flush,
-                    FAKE_DEFERRED=str(deferred), FAKE_LCORES=lcores, FAKE_MEMORY=str(memory))
+                    FAKE_DEFERRED=str(deferred), FAKE_LCORES=lcores, FAKE_MEMORY=str(memory),
+                    FAKE_RMEM_MAX=str(rmem_max), FAKE_RECEIVE_LOCKS=str(receive_locks))
         os.environ.update(fake)
         self.addCleanup(lambda: [os.environ.pop(k, None) for k in fake])
         spec = case_spec("ntcp", 4, ports=(7007,), budget=budget, requirements=requirements)
@@ -421,6 +430,26 @@ class NtcpStatusTest(CaseTestBase):
         self.assertEqual(record["memory"]["group"]["memory_pressures"], 2)
         self.assertEqual(record["memory"]["members"]["memory_refused_growths"], 4 * 9)
         self.assertEqual(record["memory"]["members"]["ledger_split_refusals"], 4 * 5)
+
+    def test_the_shims_socket_buffers_are_the_guest_kernels_and_a_locked_receive_buffer_is_a_deviation(self):
+        record = self.run_ntcp(self.Probing(), late=0, receive_locks=3)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(record["socket_buffers"], dict(rmem_max=212992, wmem_max=212992, source="proc",
+                                                        min_rcvbuf=2304, min_sndbuf=4608, scaling_ratio=128))
+        [deviation] = record["deviations"]
+        self.assertEqual((deviation["kind"], deviation["sockets"]), (stacks.native.SCALING_RATIO_DEVIATION, 4 * 3))
+        self.assertIn("tcp_input.c:255-287", deviation["why"])
+
+    def test_no_locked_receive_buffer_is_no_deviation(self):
+        # negative control of the deviation above
+        record = self.run_ntcp(self.Probing(), late=0)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(record["deviations"], [])
+
+    def test_a_shim_whose_rmem_max_is_not_the_guest_kernels_fails_the_case(self):
+        record = self.run_ntcp(self.Probing(), late=0, rmem_max=4 << 20)
+        self.assertFalse(record["passed"])
+        self.assertIn(f"ntcp's status names rmem_max {4 << 20}, the guest kernel's is 212992", record["problems"])
 
     def test_a_shim_that_did_not_take_the_memory_fails_the_case(self):
         record = self.run_ntcp(self.Probing(), late=0, memory=1 << 30)

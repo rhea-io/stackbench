@@ -297,7 +297,10 @@ BUFFER_MEMORY = dict(low=1 << 19, pressure=3 << 18, max=1 << 20, batch_bytes=1 <
 def ntcp_status(owners, state="running", listening=lambda owner: [5353], token=None, counters=lambda owner: {},
                 flush=stacks.native.NTCP_FLUSH, shim=None, lcores=stacks.native.NTCP_LCORES):
     """An ntcp-mux-status-v3 status of <owners> in <state> with the shim's flush mode <flush> and EAL lcores
-    <lcores>, its snapshot answering <token> (None: none) with the shim counts <shim>."""
+    <lcores>, its snapshot answering <token> (None: none) with the shim counts <shim> (None: an idle owner's)."""
+    if shim is None:
+        shim = dict({name: 0 for name in stacks.native.NTCP_SHIM_COUNTS},
+                    events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS})
     def member(owner):
         found = dict(COUNTERS, **counters(owner))
         finished = state == "finished"

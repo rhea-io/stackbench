@@ -881,8 +881,8 @@ class StatusFileTest(unittest.TestCase):
         parsed = native.shim_counts(json.loads(json.dumps(counts)), "owner 0")
         self.assertEqual(parsed, dict(epoll_waits=46, empty_epoll_waits=5, deferred_writes=9, deferred_flushes=4,
                                       aborts=6, wait_ns=9000, spin_ns=7000, drives_flush=50, drives_service=80,
-                                      polls_empty=60, run_ns=12000,
-                                      events_per_wait={"1": 40, "2": 0, "3": 0, "4": 2, "5-8": 3, "9-16": 0,
+                                      polls_empty=60, run_ns=12000, send_buffer_locks=0, receive_buffer_locks=0,
+                                      buffer_refusals=0, events_per_wait={"1": 40, "2": 0, "3": 0, "4": 2, "5-8": 3, "9-16": 0,
                                                        "17+": 1}))
         self.assertEqual(list(parsed["events_per_wait"]), list(native.NTCP_EVENT_BUCKETS))
         # the epoll_waits that returned at least 4 (ntcp's 1 / 2 / 3 / >=4) or 5 events
@@ -906,6 +906,32 @@ class StatusFileTest(unittest.TestCase):
         deferring = ntcp_status(finished(shim_counts=counts), finished())
         self.assertEqual((native.status_problems(deferring, TOKEN), native.status_deviations(deferring, TOKEN)),
                          ([], []))
+
+    def test_socket_buffers_against_the_guest_kernels(self):
+        taken = dict(rmem_max=212992, wmem_max=212992, source="proc", min_rcvbuf=2304, min_sndbuf=4608,
+                     scaling_ratio=128)
+        status = dict(ntcp_status(finished()), socket_buffers=taken)
+        self.assertEqual(native.socket_buffers(status, GUEST_KERNEL_BUFFERS), (taken, []))
+        for change, why in ((dict(rmem_max=4 << 20), f"rmem_max {4 << 20}, the guest kernel's is 212992"),
+                            (dict(wmem_max=1), "wmem_max 1, the guest kernel's is 212992"),
+                            (dict(source="config"), "from 'config', not 'proc'"),
+                            (dict(min_rcvbuf=1), "min_rcvbuf 1, Linux's is 2304"),
+                            (dict(scaling_ratio=256), "scaling_ratio 256, Linux's is 128")):
+            with self.subTest(why=why):
+                _, problems = native.socket_buffers(dict(status, socket_buffers=dict(taken, **change)),
+                                                    GUEST_KERNEL_BUFFERS)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(why, problems[0])
+        with self.assertRaisesRegex(stacks.StackError, "a shim before SO_RCVBUF/SO_SNDBUF"):
+            native.socket_buffers(ntcp_status(finished()), GUEST_KERNEL_BUFFERS)
+        # a locked receive buffer is a deviation of the case, counted over the owners; none, no deviation
+        locked = ntcp_status(finished(shim_counts=shim(receive_buffer_locks=2)),
+                             finished(shim_counts=shim(receive_buffer_locks=1)))
+        self.assertEqual(native.receive_buffer_locks(locked, TOKEN), {0: 2, 1: 1})
+        self.assertEqual([(d["kind"], d["sockets"]) for d in native.status_deviations(locked, TOKEN)],
+                         [(native.SCALING_RATIO_DEVIATION, 3)])
+        self.assertEqual(native.status_problems(locked, TOKEN), [])
+        self.assertEqual(native.status_deviations(ntcp_status(finished(), finished()), TOKEN), [])
 
     def test_tso_of_the_port_and_its_owners(self):
         segmenting = dict(max_aggregate_len=65535, max_segments=64)

@@ -503,7 +503,8 @@ class CaseRunner:
         memory was sized (stacks.native.buffer_memory()) and what they counted of it at the
         counter snapshot (stacks.native.memory_counters()), the buffer sizes each owner ran with and
         where they differ from the guest kernel's (stacks.native.tcp_buffers(), buffer_differences()),
-        and return its problems."""
+        how the shim took SO_RCVBUF and SO_SNDBUF against the guest kernel's rmem_max and wmem_max
+        (stacks.native.socket_buffers(): a mismatch is a problem), and return its problems."""
         path = self.ctx.native.get("status")
         if not path:
             return []
@@ -520,12 +521,19 @@ class CaseRunner:
                 owners, self.record["kernel_buffers"]))
         else:
             self.record["tcp_buffers"] = None
+        buffer_problems = []
+        if written:
+            taken, buffer_problems = stack_native.socket_buffers(status, self.record["kernel_buffers"])
+            self.record["socket_buffers"] = taken
+        else:
+            self.record["socket_buffers"] = None
         token = self.snapshot_token
         self.record["memory"] = stack_native.memory_counters(status, token) if written else None
         self.record["deviations"] = stack_native.status_deviations(status, token) if written else None
         memory = self.ctx.native["memory"]
-        return (stack_native.status_problems(status, token, self.ctx.native["flush"], self.ctx.native["lcores"],
-                                             memory["memory_bytes"] if memory else None)
+        return (buffer_problems + stack_native.status_problems(status, token, self.ctx.native["flush"],
+                                                               self.ctx.native["lcores"],
+                                                               memory["memory_bytes"] if memory else None)
                 if written else [])
 
     def counter_snapshot(self):
