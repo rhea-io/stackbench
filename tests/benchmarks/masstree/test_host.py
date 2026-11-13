@@ -109,6 +109,23 @@ class PlanTest(unittest.TestCase):
             planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["mtcp"]), [1], measure=True,
                                 concurrencies=(1, 8))
 
+    def test_client_timestamps(self):
+        selected = planning.select(PLUGIN, False, ["linux,ntcp,ix"])
+        rates = {"get95": 278489.0, "get50": 277787.0}
+        cases = planning.make_cases(PLUGIN, selected, [4], measure=True, repeats=3, open_loop_rps=rates,
+                                    open_loop_connections=105, points="fixed", timestamps="hardware")
+        for case in cases:
+            self.assertEqual(case.diagnostic, stacks.XYLEM_HARDWARE_TIMESTAMPS)
+            self.assertEqual(PLUGIN.case_roots(case), ("guest", "load", "timestamps"))
+            self.assertEqual(PLUGIN.guest_config(case, {})["measure"],
+                             load.settings(3, rates, connections=105, points="fixed", timestamps="hardware"))
+            self.assertEqual(PLUGIN.budget(case).measure, 310 + 2 * (10 + 20) + 6 * (30 + 20) + 4 * 10)
+            planning.timeouts(case, PLUGIN.budget(case), 300)
+        requests, per_case = planning.root_requests(PLUGIN, cases, "6_12")
+        self.assertEqual(requests["plugin.timestamps"], (("tests", "benchmarks", "masstree", "timestamps"), ()))
+        case = planning.make_cases(PLUGIN, selected[:1], [4], measure=True, timestamps="kernel")[0]
+        self.assertEqual((case.diagnostic, PLUGIN.case_roots(case)), (stacks.XYLEM_KERNEL_TIMESTAMPS, ("guest", "load")))
+
     def test_budgets_and_guest_config(self):
         cases = {c.name: c for c in planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2])}
         serve, refuse = PLUGIN.budget(cases["linux-2"]), PLUGIN.budget(cases["fstack-2"])

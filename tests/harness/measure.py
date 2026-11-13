@@ -118,7 +118,7 @@ def repeats_at(text, closed=None):
 
 
 def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loop_rps=None, at=None, closed=None,
-             connections=None, points=None):
+             connections=None, points=None, timestamps=None):
     """The run's measure settings {window, vcpus, emulator, repeats, open_loop_rps[, repeats_at][,
     concurrencies][, open_loop_connections][, points]} from the command line, or None without --measure;
     refuses what a measure run cannot use. `repeats` (--measure-repeats, default 1), `open_loop_rps`
@@ -126,15 +126,17 @@ def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loo
     `closed` (--measure-concurrency: the closed-loop concurrencies in place of the sweep's),
     `connections` (--measure-open-loop-connections: every fixed-rate point's, which needs fixed rates)
     and `points` (--measure-points: "fixed", the fixed-rate points alone, which needs fixed rates and
-    connections and has no closed loop to repeat or choose) are the load sweep's (load.settings()), each
-    of the last four only if given; the plan refuses rates of workloads the plugin has not."""
+    connections and has no closed loop to repeat or choose) and `timestamps` (--measure-client-timestamps:
+    Xylem's, load.TIMESTAMPS, a diagnostic of its own) are the load sweep's (load.settings()), each of the
+    last five only if given; the plan refuses rates of workloads the plugin has not."""
     if not measure:
         given = [flag for flag, value in (("--measure-window", window), ("--measure-cpus", cpus),
                                           ("--emulator-cpu", emulator), ("--measure-repeats", repeats),
                                           ("--measure-open-loop-rps", open_loop_rps),
                                           ("--measure-repeats-at", at), ("--measure-concurrency", closed),
                                           ("--measure-open-loop-connections", connections),
-                                          ("--measure-points", points)) if value is not None]
+                                          ("--measure-points", points),
+                                          ("--measure-client-timestamps", timestamps)) if value is not None]
         require(not given, f"{', '.join(given)} without --measure")
         return None
     require(window, "--measure needs --measure-window ID (the lab's LAB BUSY window of this run)")
@@ -170,11 +172,14 @@ def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loo
         given = [flag for flag, value in (("--measure-repeats-at", at), ("--measure-concurrency", closed))
                  if value is not None]
         require(not given, f"--measure-points {points} runs no closed loop: {', '.join(given)} refused")
+    require(timestamps is None or timestamps in load.TIMESTAMPS,
+            f"--measure-client-timestamps {timestamps!r}: one of {', '.join(load.TIMESTAMPS)}")
     return dict(window=window, vcpus=vcpus, emulator=emulator, repeats=repeats, open_loop_rps=rates,
                 **({} if at is None else dict(repeats_at=repeats_at(at, closed))),
                 **({} if closed is None else dict(concurrencies=closed)),
                 **({} if connections is None else dict(open_loop_connections=connections)),
-                **({} if points is None else dict(points=points)))
+                **({} if points is None else dict(points=points)),
+                **({} if timestamps is None else dict(client_timestamps=timestamps)))
 
 
 def placement(comm, vcpus, emulator):

@@ -52,7 +52,8 @@ def measure_seconds(case):
                                                          fixed=len(case.open_loop_rps),
                                                          at=dict(case.measure_repeats_at),
                                                          closed=case.measure_concurrencies,
-                                                         points=case.measure_points)
+                                                         points=case.measure_points,
+                                                         timestamps=case.client_timestamps)
 
 
 class BuildError(ValueError):
@@ -125,7 +126,8 @@ class MasstreePlugin(HostPlugin):
         return case.kind == "serve"
 
     def case_roots(self, case):
-        return self.guest_roots + (("load",) if case.measure else ())
+        return self.guest_roots + (("load",) if case.measure else ()) + \
+            ((load.TIMESTAMPS_ROOT,) if case.measure and case.client_timestamps == load.HARDWARE else ())
 
     def budget(self, case):
         return Budget(ready=READY_SECONDS, client=GATE_SECONDS + KILL_SECONDS, stop=STOP_SECONDS + KILL_SECONDS,
@@ -145,7 +147,8 @@ class MasstreePlugin(HostPlugin):
         if case.measure:
             config["measure"] = load.settings(case.measure_repeats, dict(case.open_loop_rps),
                                               dict(case.measure_repeats_at), case.measure_concurrencies,
-                                              case.open_loop_connections, case.measure_points)
+                                              case.open_loop_connections, case.measure_points,
+                                              case.client_timestamps)
         return config
 
 

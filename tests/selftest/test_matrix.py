@@ -298,7 +298,8 @@ class MatrixTest(unittest.TestCase):
                       diagnostic=None, flamegraphs=False,
                       measure=False, measure_window=None, measure_cpus=None, emulator_cpu=None, measure_repeats=None,
                       measure_open_loop_rps=None, measure_repeats_at=None, measure_concurrency=None,
-                      measure_open_loop_connections=None, measure_points=None, plan=False, json=False, pf="ens1f1",
+                      measure_open_loop_connections=None, measure_points=None, measure_client_timestamps=None, plan=False,
+                      json=False, pf="ens1f1",
                       state=self.tmp / "state", out=self.tmp / "out",
                       timeout=None, boot_timeout=60, build_timeout=60, image_timeout=60, build_cores=4)
         values.update(changes)
@@ -736,14 +737,20 @@ class VouchingHostPlugin(MeasuringHostPlugin):
     def budget(self, case):
         return Budget(ready=10, client=20, stop=10, refuse=10, measure=load.seconds(
             len(self.load_workloads), repeats=case.measure_repeats, fixed=len(case.open_loop_rps),
-            at=dict(case.measure_repeats_at), closed=case.measure_concurrencies, points=case.measure_points))
+            at=dict(case.measure_repeats_at), closed=case.measure_concurrencies, points=case.measure_points,
+            timestamps=case.client_timestamps))
+
+    def case_roots(self, case):
+        return self.guest_roots + ((load.TIMESTAMPS_ROOT,) if case.measure and case.client_timestamps == "hardware"
+                                   else ())
 
     def guest_config(self, case, built):
         config = super().guest_config(case, built)
         if case.measure:
             config["measure"] = load.settings(case.measure_repeats, dict(case.open_loop_rps),
                                               dict(case.measure_repeats_at), case.measure_concurrencies,
-                                              case.open_loop_connections, case.measure_points)
+                                              case.open_loop_connections, case.measure_points,
+                                              case.client_timestamps)
         return config
 
 
@@ -1006,14 +1013,73 @@ class MeasureTest(MatrixTest):
             plans.append(self.plan(json=True, measure=True, measure_window="W1", measure_repeats="3",
                                    measure_open_loop_rps="q=1500", measure_repeats_at="8=8"))
         self.assertEqual(plans[0], plans[1])
-        self.assertFalse({"concurrencies", "open_loop_connections", "points"} & set(json.loads(plans[0])["measure"]))
+        self.assertFalse(set(planning.OWN_LOAD_SETTINGS) & set(json.loads(plans[0])["measure"]))
+        self.assertEqual(json.loads(plans[0])["diagnostic"], None)
         cases = planning.make_cases(VouchingHostPlugin(), FakeHostPlugin.variants, [1], measure=True)
-        self.assertEqual({(c.measure_concurrencies, c.open_loop_connections, c.measure_points) for c in cases},
-                         {((), None, None)})
+        self.assertEqual({(c.measure_concurrencies, c.open_loop_connections, c.measure_points, c.client_timestamps,
+                           c.diagnostic) for c in cases}, {((), None, None, None, None)})
         self.assertEqual(self.prepare(FakeBoundary(MeasuringGuestPlugin()), measure=True, measure_window="W1"), 0)
         self.assertFalse(any("load" in c["guest"]["case"] for c in self.manifests[0]["cases"]))
         self.assertNotIn("load", self.out("cases/linux-1/case.json"))
         self.assertEqual(self.manifests[0]["cases"][1]["guest"]["plugin"]["config"]["measure"], load.settings())
+
+    def test_client_timestamps_are_a_diagnostic_labelled_everywhere(self):
+        self.host_plugin = VouchingHostPlugin()
+        name = stacks.XYLEM_HARDWARE_TIMESTAMPS
+        options = dict(measure=True, measure_window="W1", measure_repeats="3", measure_open_loop_rps="q=1500,r=10",
+                       measure_open_loop_connections="105", measure_points="fixed", measure_client_timestamps="hardware")
+        plan = json.loads(self.plan(json=True, **options))
+        self.assertEqual(plan["diagnostic"], name)
+        self.assertEqual({c["diagnostic"] for c in plan["cases"]}, {name})
+        self.assertEqual(plan["measure"], dict(DEFAULT_MEASURE, repeats=3, open_loop_rps=dict(q=1500.0, r=10.0),
+                                               open_loop_connections=105, points="fixed", client_timestamps="hardware"))
+        text = self.plan(**options)
+        self.assertIn(f"DIAGNOSTIC {name} (not a baseline): Xylem takes every latency from the client NIC's", text)
+        self.assertIn("  load: Xylem's latencies from hardware timestamps, split into network_server_us and "
+                      "host_stack_us (DIAGNOSTIC: never compared with other runs)", text)
+        # the fixed-rate windows and the hwstamp_ctl calls around them
+        seconds = 2 * (10 + 20) + 6 * (30 + 20) + 4 * 10
+        self.assertIn(f"linux-1 measures: measure {seconds} s", text)
+        self.assertEqual(self.prepare(FakeBoundary(MeasuringGuestPlugin()), **options), 0)
+        manifest = self.manifests[0]
+        self.assertEqual(manifest["diagnostic"], name)
+        cases = {c["name"]: c for c in manifest["cases"]}
+        self.assertEqual(cases["linux-1"]["guest"]["case"]["load"],
+                         dict(open_loop_connections=105, points="fixed", client_timestamps="hardware"))
+        self.assertIn(load.TIMESTAMPS_ROOT, cases["linux-1"]["guest"]["paths"]["roots"])
+        self.assertNotIn(load.TIMESTAMPS_ROOT, cases["fstack-1"]["guest"]["paths"]["roots"])
+        record = self.out("cases/linux-1/case.json")
+        self.assertEqual((record["diagnostic"], record["load"]["client_timestamps"]), (name, "hardware"))
+        self.assertEqual(self.out("summary.json")["diagnostic"], name)
+        # kernel timestamps need no root
+        plan = json.loads(self.plan(json=True, measure=True, measure_window="W1", measure_client_timestamps="kernel"))
+        self.assertEqual((plan["diagnostic"], plan["measure"]["client_timestamps"]),
+                         (stacks.XYLEM_KERNEL_TIMESTAMPS, "kernel"))
+
+    def test_client_timestamps_are_refused_beside_another_diagnostic_or_without_their_tool(self):
+        self.host_plugin = VouchingHostPlugin()
+        base = dict(measure=True, measure_window="W1")
+        for changes, message in (
+                (dict(measure_client_timestamps="hardware", diagnostic=stacks.NTCP_IMMEDIATE_FLUSH),
+                 "--measure-client-timestamps hardware is the diagnostic xylem-hardware-timestamps: it does not "
+                 "combine with --diagnostic ntcp-immediate-flush"),
+                (dict(diagnostic=stacks.XYLEM_KERNEL_TIMESTAMPS),
+                 "the diagnostic xylem-kernel-timestamps comes with --measure-client-timestamps alone"),
+                (dict(measure_client_timestamps="nic"), "--measure-client-timestamps 'nic': one of hardware, kernel")):
+            with self.subTest(changes=changes), self.assertRaisesRegex(Failure, message):
+                self.prepare(plan=True, pf=None, out=None, **base, **changes)
+        with self.assertRaisesRegex(Failure, "--measure-client-timestamps without --measure"):
+            self.prepare(plan=True, pf=None, out=None, measure_client_timestamps="kernel")
+        # a plugin that delivers no hwstamp_ctl
+        self.host_plugin = MeasuringHostPlugin()
+        with self.assertRaisesRegex(Failure, "fake delivers no timestamps root \\(hwstamp_ctl\\) to stock, linux-1, "
+                                             "linux-2: --measure-client-timestamps hardware is refused"):
+            self.prepare(plan=True, pf=None, out=None, **base, measure_client_timestamps="hardware")
+        # --diagnostic offers only the stacks' own
+        self.assertEqual(cli.parser().parse_args(["--diagnostic", stacks.NTCP_IMMEDIATE_FLUSH]).diagnostic,
+                         stacks.NTCP_IMMEDIATE_FLUSH)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli.parser().parse_args(["--diagnostic", stacks.XYLEM_HARDWARE_TIMESTAMPS])
 
     def test_usage_errors_fail_the_unprivileged_phase(self):
         for argv in (["--measure"], ["--measure-window", "W1"], ["--measure", "--measure-window", "W1",

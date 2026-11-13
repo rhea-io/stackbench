@@ -1,7 +1,7 @@
 # The Masstree plugin's derivations: the guest root (the guest module and its client, each
 # variant's identity as evaluated for the build-identity checks, and bin/masstree-test-python, the
 # client's interpreter), the plugin's own sandbox test: whole cases of the real Linux variant on
-# loopback, and the measure-mode load root: xylem (bin/xylem).
+# loopback, and the measure-mode load roots: xylem (bin/xylem) and linuxptp (bin/hwstamp_ctl).
 { pkgs, benchmarks, xylem }:
 let
   inherit (pkgs) lib;
@@ -54,4 +54,7 @@ in
 
   # xylem's package installs bin/xylem itself.
   load = xylem;
+  # bin/hwstamp_ctl, which switches the client VF's hardware timestamps on for a run of Xylem's
+  # (--measure-client-timestamps hardware).
+  timestamps = pkgs.linuxptp;
 }

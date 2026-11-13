@@ -87,7 +87,7 @@ def own_load_settings(case):
     """The load settings the run gives a measured case itself (plan.OWN_LOAD_SETTINGS, as load.settings()
     names them), empty where it gives none."""
     found = dict(concurrencies=list(case.measure_concurrencies), open_loop_connections=case.open_loop_connections,
-                 points=case.measure_points)
+                 points=case.measure_points, client_timestamps=case.client_timestamps)
     return {key: found[key] for key in planning.OWN_LOAD_SETTINGS if found[key]}
 
 
@@ -123,7 +123,8 @@ def prepare(args, root):
     measure = measuring.settings(args.measure, args.measure_window, args.measure_cpus, args.emulator_cpu,
                                  stacks.GUEST_CPUS, args.measure_repeats, args.measure_open_loop_rps,
                                  args.measure_repeats_at, args.measure_concurrency,
-                                 args.measure_open_loop_connections, args.measure_points)
+                                 args.measure_open_loop_connections, args.measure_points,
+                                 args.measure_client_timestamps)
     build_type = planning.build_type(args.build_type, args.flamegraphs)
     plugin = plugins.load(args.benchmark)
     workers = planning.parse_workers(args.workers)
@@ -144,7 +145,7 @@ def prepare(args, root):
         sweep = dict(repeats=measure["repeats"], open_loop_rps=measure["open_loop_rps"],
                      repeats_at=measure.get("repeats_at"), concurrencies=measure.get("concurrencies"),
                      open_loop_connections=measure.get("open_loop_connections"),
-                     points=measure.get("points")) if measure else {}
+                     points=measure.get("points"), timestamps=measure.get("client_timestamps")) if measure else {}
         cases = planning.make_cases(plugin, variants, workers, args.flamegraphs, measure is not None, **sweep,
                                     diagnostic=args.diagnostic, everything=args.all)
         refused = planning.refused(plugin, variants, workers)

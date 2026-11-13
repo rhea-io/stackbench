@@ -187,7 +187,7 @@ def refused_text(case):
 
 def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repeats=1, open_loop_rps=None,
                repeats_at=None, diagnostic=None, everything=False, concurrencies=None, open_loop_connections=None,
-               points=None):
+               points=None, timestamps=None):
     """The cases, each of the run's `diagnostic` (stacks.DIAGNOSTICS; a variant of a stack it does
     not apply to is refused); an owner count of `workers` a selected variant's stack neither serves
     nor must refuse (no_cases()) is refused, unless the selection is `everything` (--all), which
@@ -200,19 +200,27 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
     workload of the rates (HostPlugin.load_workloads), is refused; and, only if given, the closed-loop
     `concurrencies` in place of the sweep's, the `open_loop_connections` of every fixed-rate point and
     the sweep's `points` (load.FIXED: the fixed-rate points alone), each refused where a selected stack's
-    connection limit for the plugin's listen backlog (load_connection_check()) does not admit them."""
+    connection limit for the plugin's listen backlog (load_connection_check()) does not admit them, and
+    Xylem's client `timestamps` (load.TIMESTAMPS), which make the run their diagnostic
+    (stacks.TIMESTAMP_DIAGNOSTICS: never with another, nor that one without them)."""
     rates, at = dict(open_loop_rps or {}), dict(repeats_at or {})
     require(measure or (repeats == 1 and not rates and not at and not concurrencies and open_loop_connections is None
-                        and points is None),
+                        and points is None and timestamps is None),
             "load repetitions, fixed open-loop rates, connections and points and closed-loop concurrencies need "
             "--measure")
     if measure:
         try:
-            load.settings(repeats, rates, at, concurrencies, open_loop_connections, points)
+            load.settings(repeats, rates, at, concurrencies, open_loop_connections, points, timestamps)
         except ValueError as error:
             require(False, f"{plugin.name}: the load settings: {error}")
     require(diagnostic is None or diagnostic in stacks.DIAGNOSTICS,
             f"--diagnostic {diagnostic!r}: one of {', '.join(stacks.DIAGNOSTICS)}")
+    require(diagnostic is None or "timestamps" not in stacks.DIAGNOSTICS[diagnostic],
+            f"the diagnostic {diagnostic} comes with --measure-client-timestamps alone")
+    if timestamps is not None:
+        require(diagnostic is None, f"--measure-client-timestamps {timestamps} is the diagnostic "
+                f"{stacks.TIMESTAMP_DIAGNOSTICS.get(timestamps)}: it does not combine with --diagnostic {diagnostic}")
+        diagnostic = stacks.TIMESTAMP_DIAGNOSTICS[timestamps]
     if diagnostic is not None:
         applies = stacks.DIAGNOSTICS[diagnostic]["stacks"]
         others = [v.name for v in variants if v.stack not in applies]
@@ -247,9 +255,14 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
     require(not measure or any(case.measure for case in cases), f"{plugin.name} measures no case")
     cases = [replace(case, measure_repeats=repeats, open_loop_rps=tuple(sorted(rates.items())),
                      measure_repeats_at=tuple(sorted(at.items())), measure_concurrencies=tuple(concurrencies or ()),
-                     open_loop_connections=open_loop_connections, measure_points=points) if case.measure
+                     open_loop_connections=open_loop_connections, measure_points=points,
+                     client_timestamps=timestamps) if case.measure
              else case for case in cases]
     load_connection_check(plugin, cases)
+    if timestamps == load.HARDWARE:
+        missing = [case.name for case in cases if case.measure and load.TIMESTAMPS_ROOT not in plugin.case_roots(case)]
+        require(not missing, f"{plugin.name} delivers no {load.TIMESTAMPS_ROOT} root (hwstamp_ctl) to "
+                f"{', '.join(missing)}: --measure-client-timestamps hardware is refused")
     return cases
 
 
@@ -456,7 +469,7 @@ def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_t
 
 
 # The load settings a plan records only where the run gives them (measure.settings(), load.settings()).
-OWN_LOAD_SETTINGS = ("concurrencies", "open_loop_connections", "points")
+OWN_LOAD_SETTINGS = ("concurrencies", "open_loop_connections", "points", "client_timestamps")
 
 
 def time_plan(plan, all_timeouts, total, build_seconds, image_seconds, measure_seconds=None):
@@ -508,6 +521,9 @@ def time_plan(plan, all_timeouts, total, build_seconds, image_seconds, measure_s
                 lines.append(f"  load: closed-loop concurrencies {','.join(map(str, measure['concurrencies']))}")
             if measure.get("points") == load.FIXED:
                 lines.append("  load: the fixed-rate points alone (no closed loop, no case-peak Poisson point)")
+            if "client_timestamps" in measure:
+                lines.append(f"  load: Xylem's latencies from {measure['client_timestamps']} timestamps, split into "
+                             "network_server_us and host_stack_us (DIAGNOSTIC: never compared with other runs)")
         for name, seconds in (measure_seconds or {}).items():
             lines.append(f"  {name} measures: measure {seconds} s (in its plugin s)")
     return "\n".join(lines)

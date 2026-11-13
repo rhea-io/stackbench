@@ -34,9 +34,10 @@ def parser(root=ROOT):
     group.add_argument("--build-type", choices=planning.BUILD_TYPES,
                        help="the build type of every layer the run builds: release (-O3, no debug info) or "
                             "relwithdebinfo (-O2 with debug info); default release, relwithdebinfo with --flamegraphs")
-    group.add_argument("--diagnostic", choices=tuple(stacks.DIAGNOSTICS), metavar="NAME",
-                       help="a labelled diagnostic run, never a baseline: "
-                            + "; ".join(f"{name}: {d['what']}" for name, d in stacks.DIAGNOSTICS.items()))
+    group.add_argument("--diagnostic", choices=tuple(n for n, d in stacks.DIAGNOSTICS.items() if "timestamps" not in d),
+                       metavar="NAME", help="a labelled diagnostic run, never a baseline: "
+                       + "; ".join(f"{name}: {d['what']}" for name, d in stacks.DIAGNOSTICS.items()
+                                   if "timestamps" not in d))
     group.add_argument("--flamegraphs", action="store_true",
                        help="ask the plugin for flamegraphs (of a relwithdebinfo build)")
     group.add_argument("--measure", action="store_true",
@@ -60,6 +61,10 @@ def parser(root=ROOT):
     group.add_argument("--measure-points", choices=("fixed",),
                        help="with --measure-open-loop-rps and --measure-open-loop-connections: run the fixed-rate "
                             "points alone (no closed loop, no case-peak Poisson point)")
+    group.add_argument("--measure-client-timestamps", choices=tuple(stacks.TIMESTAMP_DIAGNOSTICS),
+                       help="with --measure: a labelled diagnostic run whose Xylem takes every latency from the "
+                            "client NIC's (hardware) or kernel's timestamps and splits it into network_server_us "
+                            "and host_stack_us; never compared with other runs")
     group.add_argument("--plan", action="store_true", help="print the plan and the time plan, run nothing")
     group.add_argument("--json", action="store_true", help="with --plan: the plan as JSON")
     group.add_argument("--pf", metavar="PF", help="the SR-IOV PF (interface name or PCI address) whose VFs the cases lease")
@@ -102,7 +107,8 @@ def matrix_args(args):
                               measure_repeats_at=args.measure_repeats_at,
                               measure_concurrency=args.measure_concurrency,
                               measure_open_loop_connections=args.measure_open_loop_connections,
-                              measure_points=args.measure_points, plan=args.plan, json=args.json,
+                              measure_points=args.measure_points,
+                              measure_client_timestamps=args.measure_client_timestamps, plan=args.plan, json=args.json,
                               pf=args.pf, state=args.matrix_state, out=args.matrix_out, timeout=args.matrix_timeout,
                               boot_timeout=args.matrix_boot_timeout, build_timeout=args.matrix_build_timeout,
                               image_timeout=args.matrix_image_timeout, build_cores=args.matrix_build_cores)

@@ -38,7 +38,16 @@ Little's-law sizing beside them as `little` and `short` where they are fewer;
 a short one is a deviation of kind "sizing", not a problem). Its `points`
 "fixed" (which needs both) runs those fixed-rate points alone: no closed loop
 and no case-peak Poisson point, so no Little's-law sizing (`little` None, with
-`little_unknown` saying why) and windows ending in FIXED_ONLY_SUFFIX.
+`little_unknown` saying why) and windows ending in FIXED_ONLY_SUFFIX. Its
+`client_timestamps` (a labelled diagnostic, never compared with other runs)
+has Xylem take each latency from kernel ("kernel") or client-NIC ("hardware")
+timestamps of every traffic group (TIMESTAMPS: on the client interface, whose
+hardware timestamping the sweep switches on with hwstamp_ctl of the case's
+TIMESTAMPS_ROOT before its first run and back as it was after its last,
+recorded as the results' `client_timestamps`); every point then carries
+Xylem's `latency_breakdown` (breakdown(): its network_server_us, NIC to NIC or
+kernel to kernel, and host_stack_us, the client's own stack), without which
+it fails, and its windows end in TIMESTAMP_SUFFIX.
 A closed loop's throughput and mean latency are the median of its valid
 repetitions; the open loop's rate and sizing derive from those. The results'
 `summary` has per point (workload, mode, concurrency, rate source) its
@@ -114,6 +123,21 @@ FIXED_SUFFIX = "-fixed"
 FIXED_ONLY_SUFFIX = "-fixed-only"
 # The points a run may restrict its sweep to (settings()'s "points"): its fixed-rate ones alone.
 POINTS = (FIXED,)
+# Where Xylem may take its timestamps beside user space (settings()'s "client_timestamps"; a group's
+# `timestamps`, Xylem 24b26df xylem-core/src/traffic_group.rs TimestampSourceConfig), the suffix of their
+# windows, and the clock Xylem then reports the latencies in (latency_breakdown's `clock`).
+HARDWARE, KERNEL = "hardware", "kernel"
+TIMESTAMPS = (HARDWARE, KERNEL)
+TIMESTAMP_SUFFIX = {HARDWARE: "-hwts", KERNEL: "-kts"}
+TIMESTAMP_CLOCK = {HARDWARE: "nic_hardware", KERNEL: "kernel_software"}
+# The case's root holding linuxptp's hwstamp_ctl, of a case of hardware timestamps, the most one of its
+# calls takes, and its calls per sweep (the setting before, switching on, back, the setting after).
+TIMESTAMPS_ROOT = "timestamps"
+HWSTAMP_CTL = "bin/hwstamp_ctl"
+HWSTAMP_SECONDS, HWSTAMP_CALLS = 10, 4
+# A part of Xylem's latency_breakdown and what of it a point keeps.
+BREAKDOWN_PARTS = ("service_us", "host_stack_us", "network_server_us")
+BREAKDOWN_FIELDS = ("sample_count", "mean_us", "p50_us", "p99_us", "p999_us", "max_us")
 # The most measured windows of one point.
 MAX_REPEATS = 10
 # The closed-loop concurrencies of SWEEP, those settings()["repeats_at"] may repeat more often.
@@ -176,7 +200,7 @@ def repeats_at(at, closed=None):
     return at
 
 
-def settings(repeats=1, open_loop_rps=None, at=None, closed=None, connections=None, points=None):
+def settings(repeats=1, open_loop_rps=None, at=None, closed=None, connections=None, points=None, timestamps=None):
     """The guest's measure settings (a HostPlugin's guest_config()["measure"]): the run's measured
     windows per point (`repeats`, Case.measure_repeats), fixed open-loop rates per workload name
     (`open_loop_rps`, Case.open_loop_rps) and, only if any, the measured windows of closed loops
@@ -185,7 +209,8 @@ def settings(repeats=1, open_loop_rps=None, at=None, closed=None, connections=No
     Case.measure_concurrencies; `concurrencies`) and the connections of every fixed-rate point
     (`connections`, Case.open_loop_connections, which needs fixed rates; `open_loop_connections`), and
     the points the sweep is restricted to (`points`, Case.measure_points: FIXED, which needs fixed rates
-    and connections; `points`)."""
+    and connections; `points`) and Xylem's timestamps (`timestamps`, Case.client_timestamps: one of
+    TIMESTAMPS; `client_timestamps`)."""
     rates = dict(open_loop_rps or {})
     if type(repeats) is not int or not 1 <= repeats <= MAX_REPEATS:
         raise ValueError(f"repeats {repeats!r}: an integer from 1 to {MAX_REPEATS}")
@@ -198,23 +223,28 @@ def settings(repeats=1, open_loop_rps=None, at=None, closed=None, connections=No
         raise ValueError(f"open-loop connections {connections!r}: a positive integer, for fixed open-loop rates")
     if points is not None and (points not in POINTS or connections is None):
         raise ValueError(f"points {points!r}: one of {list(POINTS)}, with fixed open-loop rates and connections")
+    if timestamps is not None and timestamps not in TIMESTAMPS:
+        raise ValueError(f"client timestamps {timestamps!r}: one of {list(TIMESTAMPS)}")
     return dict(warmup=WARMUP_SECONDS, window=WINDOW_SECONDS, repeats=repeats,
                 open_loop_rps={name: float(rate) for name, rate in rates.items()},
                 **({"repeats_at": {str(c): at[c] for c in sorted(at)}} if at else {}),
                 **({"concurrencies": list(concurrencies(closed))} if closed else {}),
                 **({"open_loop_connections": connections} if connections is not None else {}),
-                **({"points": points} if points is not None else {}))
+                **({"points": points} if points is not None else {}),
+                **({"client_timestamps": timestamps} if timestamps is not None else {}))
 
 
 def seconds(workloads, warmup=WARMUP_SECONDS, window=WINDOW_SECONDS, repeats=1, fixed=0, at=None, closed=None,
-            points=None):
+            points=None, timestamps=None):
     """The most a sweep of `workloads` workloads takes (for a plugin's Budget.measure): `repeats`
     measured windows per point, `at` {concurrency: measured windows} of the closed loops there
     instead, and `fixed` points at a fixed open-loop rate beside the sweep's (sweep_points() of the
-    closed-loop concurrencies `closed`), or alone with `points` FIXED."""
+    closed-loop concurrencies `closed`), or alone with `points` FIXED; with `timestamps` HARDWARE, the
+    hwstamp_ctl calls around it."""
     at, points = repeats_at(at, closed), () if points == FIXED else sweep_points(closed)
     windows = workloads * sum(at.get(c, repeats) if p == CLOSED_LOOP else repeats for p, c in points) + fixed * repeats
-    return (workloads * len(points) + fixed) * (warmup + GRACE_SECONDS) + windows * (window + GRACE_SECONDS)
+    switch = HWSTAMP_CALLS * HWSTAMP_SECONDS if timestamps == HARDWARE else 0
+    return (workloads * len(points) + fixed) * (warmup + GRACE_SECONDS) + windows * (window + GRACE_SECONDS) + switch
 
 
 @dataclass(frozen=True)
@@ -405,10 +435,12 @@ def traffic_groups(name, threads, connections):
     return [dict(name=name if len(groups) == 1 else f"{name}-{k}", **group) for k, group in enumerate(groups, 1)]
 
 
-def profile(name, target, workload, threads, connections, policy, rate, duration, output, pending=1):
+def profile(name, target, workload, threads, connections, policy, rate, duration, output, pending=1,
+            timestamps=None):
     """Xylem's profile of one run: `connections` per thread on `threads` (traffic_groups(): one
     traffic group per connection count), each with up to `pending` requests in flight; a `rate`
-    makes an open loop of group dispatch, whose connections are alike on every thread."""
+    makes an open loop of group dispatch, whose connections are alike on every thread. `timestamps`:
+    every group's Xylem `timestamps` (KERNEL, or {HARDWARE: interface}), none by default."""
     bad = [key for key in workload.config if not (isinstance(key, str) and KEY.fullmatch(key))]
     if bad:
         raise ValueError(f"protocol_config keys {bad} are not bare TOML keys")
@@ -422,6 +454,7 @@ def profile(name, target, workload, threads, connections, policy, rate, duration
                   f"target = {toml(target)}", 'transport = "tcp"', f"threads = {toml(group['threads'])}",
                   f"connections_per_thread = {toml(group['connections_per_thread'])}",
                   f"max_pending_per_connection = {toml(pending)}",
+                  *([f"timestamps = {toml(timestamps)}"] if timestamps is not None else []),
                   "[traffic_groups.protocol_config]",
                   *(f"{key} = {toml(value)}" for key, value in workload.config.items()),
                   "[traffic_groups.sampling_policy]", 'type = "unlimited"',
@@ -572,6 +605,47 @@ def summary(result, dispatch, groups=1):
                 validity=validity, thresholds=thresholds, worker_threads=worker_threads(result))
 
 
+def breakdown(result, timestamps):
+    """Xylem's latency_breakdown of a run of `timestamps` (TIMESTAMPS), global and per traffic group
+    by name: its clock, kernel_split_count and of each BREAKDOWN_PARTS its BREAKDOWN_FIELDS. Raises
+    ValueError (or KeyError, TypeError) where it or its global split (host_stack_us and
+    network_server_us) is missing, those timestamps split every run's latencies, or its global clock is
+    not theirs (TIMESTAMP_CLOCK; "mixed": some latencies fell back to another clock)."""
+    def part(value, name):
+        if type(value) is not dict or any(key not in value for key in BREAKDOWN_FIELDS):
+            raise ValueError(f"latency_breakdown {name} {value!r} is not one of {list(BREAKDOWN_FIELDS)}")
+        return {key: value[key] for key in BREAKDOWN_FIELDS}
+
+    def scope(found, where):
+        if type(found) is not dict or type(found.get("kernel_split_count")) is not int:
+            raise ValueError(f"no latency_breakdown of {where} (Xylem's output of timestamps {timestamps!r})")
+        return dict(clock=found["clock"], kernel_split_count=found["kernel_split_count"],
+                    **{name: None if found[name] is None else part(found[name], name) for name in BREAKDOWN_PARTS})
+
+    entry = dict(groups={group["name"]: scope((group.get("stats") or {}).get("latency_breakdown"),
+                                              f"group {group['name']}")
+                         for group in result["traffic_groups"]})
+    entry["global"] = found = scope(result["global"].get("latency_breakdown"), "the run")
+    missing = [name for name in BREAKDOWN_PARTS if found[name] is None]
+    if missing or not found["kernel_split_count"]:
+        raise ValueError(f"the run's latency_breakdown splits no latency with timestamps {timestamps!r} "
+                         f"(kernel_split_count {found['kernel_split_count']}, no {missing})")
+    clock = TIMESTAMP_CLOCK[timestamps]
+    if found["clock"] != clock:
+        raise ValueError(f"the run's latency_breakdown is of clock {found['clock']!r}, not {clock!r} of timestamps "
+                         f"{timestamps!r}")
+    return entry
+
+
+def hwstamp_settings(text, header):
+    """The (tx_type, rx_filter) hwstamp_ctl's output `text` names under `header` ("current settings"
+    or "new settings"); raises ValueError where it names none."""
+    match = re.search(rf"^{header}:\s*\ntx_type (\d+)\s*\nrx_filter (\d+)\s*$", text, re.M)
+    if match is None:
+        raise ValueError(f"hwstamp_ctl names no {header}: {text!r}")
+    return int(match[1]), int(match[2])
+
+
 def deviation_checks(run, open_loop):
     """An open-loop run's deviation: its failed ARRIVAL_CHECKS, verbatim."""
     return [check for check in run["validity"] if open_loop and not check["ok"] and check["check"] in ARRIVAL_CHECKS]
@@ -680,12 +754,16 @@ class Sweep:
             raise ValueError(f"load hooks share a point record key: {[hook.key for hook in self.hooks]}")
         self.settings = ctx.config["measure"]
         self.closed = concurrencies(self.settings.get("concurrencies"))
+        # Xylem's timestamps, and the client interface's hardware timestamping as the sweep switched it
+        self.timestamps = self.settings.get("client_timestamps")
+        self.switched = None
         self.xylem = Path(ctx.paths["roots"][LOAD_ROOT]) / XYLEM
 
     def publish(self):
         self.ctx.measure_results(settings=self.settings, points=self.points, deviations=self.deviations,
                                  problems=self.problems,
-                                 summary=[point_summary(key, points) for key, points in self.repetitions.items()])
+                                 summary=[point_summary(key, points) for key, points in self.repetitions.items()],
+                                 **({"client_timestamps": self.switched} if self.timestamps else {}))
 
     def problem(self, text):
         self.problems.append(text)
@@ -710,13 +788,50 @@ class Sweep:
         output.unlink(missing_ok=True)
         profile_path.write_text(profile(self.name, f"{self.ctx.server_address}:{self.port}", workload,
                                         threads["cpus"], threads["connections_per_thread"], policy, rate, duration,
-                                        output, pending))
+                                        output, pending, self.profile_timestamps()))
         argv = self.ctx.client_argv([str(self.xylem), "-P", str(profile_path)], cpus=threads["cpus"])
         code, log = bounded(self.ctx, argv, label, duration + GRACE_SECONDS)
         try:
             return code, log, json.loads(output.read_text()), None
         except (OSError, ValueError) as error:
             return code, log, None, error
+
+    def profile_timestamps(self):
+        """Every traffic group's Xylem `timestamps` of the run's client_timestamps; None without."""
+        if self.timestamps == HARDWARE:
+            return {HARDWARE: self.ctx.client_interface}
+        return self.timestamps
+
+    def hwstamp(self, label, *flags):
+        """hwstamp_ctl on the client interface in the client namespace (as root, the agent's user):
+        its output; a failure raises ValueError."""
+        tool = str(Path(self.ctx.paths["roots"][TIMESTAMPS_ROOT]) / HWSTAMP_CTL)
+        code, log = bounded(self.ctx, self.ctx.client_argv([tool, "-i", self.ctx.client_interface, *flags]),
+                            f"hwstamp-{label}", HWSTAMP_SECONDS)
+        if code != 0:
+            raise ValueError(f"hwstamp_ctl {' '.join(flags) or '(read)'} exited with status {code}: {log}")
+        return log
+
+    def switch_on(self):
+        """Switches the client interface's hardware timestamping on (TX on, every RX packet), recording
+        its setting before and the one it took."""
+        before = hwstamp_settings(self.hwstamp("before"), "current settings")
+        self.switched = dict(interface=self.ctx.client_interface, before=before, on=None, after=None,
+                             restored=False)
+        on = hwstamp_settings(self.hwstamp("on", "-t", "1", "-r", "1"), "new settings")
+        self.switched["on"] = on
+        if on[0] != 1 or on[1] == 0:
+            raise ValueError(f"the client interface took tx_type {on[0]}, rx_filter {on[1]}, not hardware "
+                             "timestamps of its transmits and receives")
+
+    def switch_back(self):
+        """Sets the client interface's hardware timestamping back as it was, and reads it again."""
+        before = self.switched["before"]
+        self.hwstamp("back", "-t", str(before[0]), "-r", str(before[1]))
+        self.switched["after"] = after = hwstamp_settings(self.hwstamp("after"), "current settings")
+        self.switched["restored"] = after == before
+        if after != before:
+            raise ValueError(f"the client interface's hardware timestamping is {after}, not {before} as before")
 
     def unreadable(self, window, phase, code, log, error):
         if code != 0:
@@ -765,6 +880,12 @@ class Sweep:
             self.problems.extend(stack_problems)
             self.stop(self.unreadable(window, "window", code, log, invalid))
         found = issues(code, run, open_loop)
+        broken = None
+        if self.timestamps:
+            try:
+                broken = breakdown(result, self.timestamps)
+            except (ValueError, KeyError, TypeError) as error:
+                found.append(("breakdown", f"latency breakdown: {error}"))
         requests = run["requests"]
         point = dict(mode=policy, concurrency=concurrency, connections=sum(threads["connections_per_thread"]),
                      pending=pending, load_threads=threads, offered_rate=rate, repeat=repeat,
@@ -778,6 +899,8 @@ class Sweep:
         if clash:
             raise ValueError(f"workload {workload.name}: fields {clash} are the point record's own")
         point = dict(workload.fields, **point)
+        if self.timestamps:
+            point.update(client_timestamps=self.timestamps, latency_breakdown=broken)
         if open_loop:
             checks = deviation_checks(run, open_loop)
             point.update(rate_source=source, sizing=sizing, arrival=arrival(run, rate), deviation=bool(checks),
@@ -807,7 +930,8 @@ class Sweep:
         """One point: its warmup and its repetitions' measured windows. A closed loop's valid
         repetitions add it to `closed` (the median of their throughput and mean latency)."""
         alone = self.settings.get("points") == FIXED
-        suffix = (FIXED_ONLY_SUFFIX if alone else FIXED_SUFFIX) if source == FIXED else ""
+        suffix = ((FIXED_ONLY_SUFFIX if alone else FIXED_SUFFIX) if source == FIXED else "") + \
+            (TIMESTAMP_SUFFIX[self.timestamps] if self.timestamps else "")
         window = f"{workload.name}-{policy}-{concurrency}{suffix}"
         phase, runs, repeats = "warmup", [], self.settings["repeats"]
         if policy == CLOSED_LOOP:
@@ -874,10 +998,23 @@ class Sweep:
                          f"(workloads: {', '.join(workload.name for workload in workloads)})")
             return list(self.problems)
         try:
+            if self.timestamps == HARDWARE:
+                try:
+                    self.switch_on()
+                except Exception as error:
+                    self.stop(f"the client interface's hardware timestamps: {type(error).__name__}: {error}")
             for workload in workloads:
                 self.workload(workload)
         except Stop:
             pass
+        finally:
+            if self.switched is not None:
+                try:
+                    self.switch_back()
+                except Exception as error:
+                    self.problems.append(f"the client interface's hardware timestamps: {type(error).__name__}: "
+                                         f"{error}")
+                self.publish()
         return list(self.problems)
 
 

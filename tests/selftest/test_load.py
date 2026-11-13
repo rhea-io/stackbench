@@ -41,6 +41,25 @@ def result(throughput=100.0, verdict="pass", validity=(), thresholds=(), dispatc
             "traffic_groups": [dict(name="bench", dispatch=dispatch)], "worker_threads": WORKER_THREADS}
 
 
+def part(p50, p99):
+    """A part of Xylem's latency_breakdown (24b26df xylem-cli/src/output.rs BreakdownPartStats)."""
+    return dict(sample_count=10, mean_us=p50 + 1.0, p50_us=p50, p99_us=p99, p999_us=p99 + 5.0, max_us=p99 + 9.0)
+
+
+# Xylem's latency_breakdown of a run of NIC timestamps (24b26df xylem-cli/src/output.rs LatencyBreakdownStats).
+BREAKDOWN = dict(clock="nic_hardware", kernel_split_count=10, service_us=part(20.0, 40.0),
+                 host_stack_us=part(6.0, 12.0), network_server_us=part(14.0, 30.0))
+
+
+def with_breakdown(value, breakdown=BREAKDOWN):
+    """Xylem's result `value` with `breakdown` as its global and every traffic group's latency_breakdown."""
+    value = json.loads(json.dumps(value))
+    value["global"]["latency_breakdown"] = breakdown
+    for group in value["traffic_groups"]:
+        group["stats"] = dict(latency_breakdown=breakdown)
+    return value
+
+
 def late(validity=(dict(UNSENT, ok=True, observed=0.0), LATE), **requests):
     """An open-loop run whose arrivals deviated: by default 5 of its 10 sends were late."""
     return result(throughput=400.0, verdict="invalid_run", validity=validity, dispatch="group",
@@ -292,6 +311,57 @@ class ProfileTest(unittest.TestCase):
                               connections=42, little=None, short=None, little_unknown="why"))
 
 
+class TimestampsTest(unittest.TestCase):
+    """Xylem's client timestamps (24b26df): the profile's `timestamps`, the breakdown and hwstamp_ctl's output."""
+
+    def test_profiles_take_the_timestamps(self):
+        for timestamps, expected in ((None, None), ("kernel", "kernel"), (dict(hardware="ens5"), dict(hardware="ens5"))):
+            text = load.profile("bench", "t:1", WORKLOADS[0], [9, 10], [2, 1], "closed-loop", None, 1, "o",
+                                timestamps=timestamps)
+            groups = profile_toml.loads(text)["traffic_groups"]
+            self.assertEqual([g.get("timestamps") for g in groups], [expected] * 2)
+        self.assertIn('timestamps = { hardware = "ens5" }\n', load.profile(
+            "bench", "t:1", WORKLOADS[0], [9], 1, "closed-loop", None, 1, "o", timestamps=dict(hardware="ens5")))
+        self.assertEqual(load.settings(1, timestamps="hardware"), dict(load.settings(), client_timestamps="hardware"))
+        self.assertNotIn("client_timestamps", load.settings())
+        with self.assertRaisesRegex(ValueError, "client timestamps 'nic': one of \\['hardware', 'kernel'\\]"):
+            load.settings(1, timestamps="nic")
+        # switching hardware timestamps on and back is budgeted
+        self.assertEqual(load.seconds(2, timestamps="hardware"), load.seconds(2) + 4 * 10)
+        self.assertEqual(load.seconds(2, timestamps="kernel"), load.seconds(2))
+
+    def test_breakdown(self):
+        found = load.breakdown(with_breakdown(result()), "hardware")
+        self.assertEqual(found, {"groups": {"bench": BREAKDOWN}, "global": BREAKDOWN})
+        # only the parts' fields Xylem documents are kept
+        extra = dict(BREAKDOWN, clock="kernel_software", host_stack_us=dict(part(6.0, 12.0), other=1))
+        self.assertEqual(load.breakdown(with_breakdown(result(), extra), "kernel")["global"]["host_stack_us"],
+                         part(6.0, 12.0))
+        # missing, or splitting no latency, it fails
+        for value, message in ((result(), "no latency_breakdown of group bench"),
+                               (with_breakdown(result(), dict(BREAKDOWN, host_stack_us=None, network_server_us=None,
+                                                              kernel_split_count=0)),
+                                "splits no latency with timestamps 'hardware' \\(kernel_split_count 0, no "
+                                "\\['host_stack_us', 'network_server_us'\\]\\)"),
+                               (with_breakdown(result(), dict(BREAKDOWN, kernel_split_count=0)), "kernel_split_count 0"),
+                               (with_breakdown(result(), dict(BREAKDOWN, service_us=dict(p50_us=1))), "service_us"),
+                               # some latencies fell back to another clock
+                               (with_breakdown(result(), dict(BREAKDOWN, clock="mixed")),
+                                "is of clock 'mixed', not 'nic_hardware' of timestamps 'hardware'")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                load.breakdown(value, "hardware")
+        with self.assertRaisesRegex(ValueError,
+                                    "is of clock 'nic_hardware', not 'kernel_software' of timestamps 'kernel'"):
+            load.breakdown(with_breakdown(result()), "kernel")
+
+    def test_hwstamp_ctl_output(self):
+        text = "current settings:\ntx_type 0\nrx_filter 0\nnew settings:\ntx_type 1\nrx_filter 1\n"
+        self.assertEqual(load.hwstamp_settings(text, "current settings"), (0, 0))
+        self.assertEqual(load.hwstamp_settings(text, "new settings"), (1, 1))
+        with self.assertRaisesRegex(ValueError, "names no new settings"):
+            load.hwstamp_settings("current settings:\ntx_type 0\nrx_filter 0\n", "new settings")
+
+
 class JudgeTest(unittest.TestCase):
     def test_summary(self):
         run = load.summary(late(), "group")
@@ -425,7 +495,8 @@ class SweepTest(unittest.TestCase):
         self.ctx = SimpleNamespace(work=self.tmp, paths=dict(roots=dict(load=str(self.tmp / "load"))),
                                    cpus=dict(peer=[11, 17, 23, 29]), server_address="198.18.0.9",
                                    config=dict(measure=load.settings()), load_hook=None,
-                                   client_argv=lambda argv, cpus=None: ["ns", *map(str, cpus), *argv],
+                                   client_argv=lambda argv, cpus=None: ["ns", *map(str, cpus or self.ctx.cpus["peer"]),
+                                                                        *argv],
                                    record_measure_window=lambda *window: self.windows.append(window),
                                    measure_results=lambda **fields: self.results.update(
                                        json.loads(json.dumps(fields))))
@@ -444,6 +515,9 @@ class SweepTest(unittest.TestCase):
                           for g in profile["traffic_groups"])
         code, value = outcome or (0, result(throughput={1: 100.0, 8: 900.0, 128: 200.0}.get(concurrency, 400.0),
                                             dispatch=group["traffic_policy"].get("dispatch", "connection")))
+        if value is not None and "timestamps" in group and outcome is None:
+            source = load.KERNEL if group["timestamps"] == load.KERNEL else load.HARDWARE
+            value = with_breakdown(value, dict(BREAKDOWN, clock=load.TIMESTAMP_CLOCK[source]))
         if value is not None:
             Path(profile["output"]["file"]).write_text(json.dumps(value))
         return code, f"log of {name}"
@@ -1168,6 +1242,111 @@ class SweepTest(unittest.TestCase):
         self.assertEqual([(e["workload"], e["rate_source"], e["n"]) for e in self.results["summary"]],
                          [("a", "fixed", 2), ("b", "fixed", 2)])
         self.assertEqual(self.results["settings"]["points"], "fixed")
+
+    def hwstamp(self, settings, fail=()):
+        """A fake hwstamp_ctl whose interface's setting starts at `settings` (tx_type, rx_filter), as
+        bounded() of its calls: those of `fail` exit 1."""
+        state = dict(settings=settings)
+        sweep_bounded = self.bounded
+
+        def bounded(ctx, argv, name, seconds, stdout=None):
+            if not name.startswith("hwstamp-"):
+                return sweep_bounded(ctx, argv, name, seconds, stdout)
+            self.runs.append((name, argv, seconds, None))
+            if name in fail:
+                return 1, "SIOCSHWTSTAMP failed: Operation not supported"
+            text = "current settings:\ntx_type {}\nrx_filter {}\n".format(*state["settings"])
+            if "-t" in argv:
+                state["settings"] = (int(argv[argv.index("-t") + 1]), int(argv[argv.index("-r") + 1]))
+                text += "new settings:\ntx_type {}\nrx_filter {}\n".format(*state["settings"])
+            return 0, text
+        return bounded
+
+    def timestamped_sweep(self, bounded):
+        with patch.object(load, "bounded", side_effect=bounded):
+            return load.sweep(self.ctx, "bench", 9308, WORKLOADS)
+
+    def test_client_hardware_timestamps(self):
+        self.ctx.client_interface = "ens5"
+        self.ctx.paths["roots"]["timestamps"] = str(self.tmp / "ptp")
+        self.ctx.config["measure"] = load.settings(2, dict(b=300.0, a=200.0), connections=42, points="fixed",
+                                                   timestamps="hardware")
+        self.assertEqual(self.timestamped_sweep(self.hwstamp((0, 0))), [])
+        names = [run[0] for run in self.runs]
+        # switched on before the first run, back after the last, read before and after
+        self.assertEqual(names[:2], ["hwstamp-before", "hwstamp-on"])
+        self.assertEqual(names[-2:], ["hwstamp-back", "hwstamp-after"])
+        self.assertEqual(self.runs[1][1], ["ns", "11", "17", "23", "29", str(self.tmp / "ptp/bin/hwstamp_ctl"), "-i",
+                                           "ens5", "-t", "1", "-r", "1"])
+        self.assertEqual(self.runs[-2][1][-4:], ["-t", "0", "-r", "0"])
+        self.assertEqual(self.results["client_timestamps"], dict(interface="ens5", before=[0, 0], on=[1, 1],
+                                                                 after=[0, 0], restored=True))
+        # every profile takes the client interface's NIC timestamps, every point its breakdown, labelled
+        profiles = [run[3] for run in self.runs if run[3] is not None]
+        self.assertTrue(profiles and all(g["timestamps"] == dict(hardware="ens5")
+                                         for p in profiles for g in p["traffic_groups"]))
+        points = self.results["points"]
+        self.assertEqual([p["window"] for p in points],
+                         [f"{w}-poisson-44-fixed-only-hwts-r{k}" for w in "ab" for k in (1, 2)])
+        self.assertTrue(all(p["valid"] and p["client_timestamps"] == "hardware" and
+                            p["latency_breakdown"] == {"groups": {"bench": BREAKDOWN}, "global": BREAKDOWN}
+                            for p in points))
+        self.assertEqual(points[0]["sizing"]["little"], None)
+
+    def test_client_kernel_timestamps_switch_nothing(self):
+        self.ctx.config["measure"] = load.settings(1, timestamps="kernel")
+        self.assertEqual(self.sweep(), [])
+        self.assertFalse(any(run[0].startswith("hwstamp") for run in self.runs))
+        self.assertEqual(self.results["client_timestamps"], None)
+        self.assertTrue(all(g["timestamps"] == "kernel" for run in self.runs for g in run[3]["traffic_groups"]))
+        self.assertEqual([p["window"] for p in self.results["points"][:5]],
+                         [f"a-{p}-{c}-kts" for p, c in load.SWEEP])
+        # without timestamps, no breakdown and no record of them
+        self.setUp()
+        self.assertEqual(self.sweep(), [])
+        self.assertFalse({"client_timestamps", "latency_breakdown"} & {k for p in self.results["points"] for k in p})
+        self.assertNotIn("client_timestamps", self.results)
+        self.assertFalse(any("timestamps" in g for run in self.runs for g in run[3]["traffic_groups"]))
+
+    def test_a_missing_breakdown_fails_the_point(self):
+        self.ctx.config["measure"] = load.settings(1, timestamps="kernel")
+        self.outcomes["a-closed-loop-8-kts-window"] = (0, result(throughput=900.0))
+        problems = self.sweep()
+        self.assertEqual(problems, ["a-closed-loop-8-kts window: latency breakdown: no latency_breakdown of group "
+                                    "bench (Xylem's output of timestamps 'kernel')"])
+        point = self.results["points"][-1]
+        self.assertEqual((point["window"], point["valid"], point["latency_breakdown"]),
+                         ("a-closed-loop-8-kts", False, None))
+
+    def test_hardware_timestamps_that_do_not_switch_on_stop_the_sweep_and_are_set_back(self):
+        self.ctx.client_interface = "ens5"
+        self.ctx.paths["roots"]["timestamps"] = str(self.tmp / "ptp")
+        self.ctx.config["measure"] = load.settings(1, timestamps="hardware")
+        problems = self.timestamped_sweep(self.hwstamp((0, 0), fail=("hwstamp-on",)))
+        self.assertEqual(problems, ["the client interface's hardware timestamps: ValueError: hwstamp_ctl -t 1 -r 1 "
+                                    "exited with status 1: SIOCSHWTSTAMP failed: Operation not supported"])
+        self.assertEqual([run[0] for run in self.runs], ["hwstamp-before", "hwstamp-on", "hwstamp-back",
+                                                         "hwstamp-after"])
+        self.assertEqual(self.results["client_timestamps"]["restored"], True)
+        self.assertEqual(self.results["points"], [])
+        # one that cannot be read leaves it alone
+        self.setUp()
+        self.ctx.client_interface = "ens5"
+        self.ctx.paths["roots"]["timestamps"] = str(self.tmp / "ptp")
+        self.ctx.config["measure"] = load.settings(1, timestamps="hardware")
+        problems = self.timestamped_sweep(self.hwstamp((0, 0), fail=("hwstamp-before",)))
+        self.assertEqual([run[0] for run in self.runs], ["hwstamp-before"])
+        self.assertEqual(len(problems), 1)
+        # one not set back as it was is a problem beside the points
+        self.setUp()
+        self.ctx.client_interface = "ens5"
+        self.ctx.paths["roots"]["timestamps"] = str(self.tmp / "ptp")
+        self.ctx.config["measure"] = load.settings(1, timestamps="hardware")
+        problems = self.timestamped_sweep(self.hwstamp((1, 4), fail=("hwstamp-back",)))
+        self.assertEqual(problems, ["the client interface's hardware timestamps: ValueError: hwstamp_ctl -t 1 -r 4 "
+                                    "exited with status 1: SIOCSHWTSTAMP failed: Operation not supported"])
+        self.assertEqual(len(self.results["points"]), 10)
+        self.assertEqual(self.results["client_timestamps"]["restored"], False)
 
     def test_hooks_run_around_every_repetition_and_fixed_rate_window(self):
         self.ctx.config["measure"] = load.settings(2, dict(b=300.0))

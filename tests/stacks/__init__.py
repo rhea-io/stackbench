@@ -73,15 +73,35 @@ KNOWN_LIMITATIONS = {stack: () for stack in STACKS} | {
 # what= what it changes and why)}. The name goes into the plan, the manifest,
 # every case's case.json and measure.json and summary.json ("diagnostic"; None
 # in a run without one), and cases of different diagnostics, or of one and of
-# none, are never compared (tests/harness/plan.py one_diagnostic()).
+# none, are never compared (tests/harness/plan.py one_diagnostic()). A
+# diagnostic of the load's client instead (timestamps= the Xylem timestamps it
+# takes, tests/harness/load.py TIMESTAMPS) applies to every stack and comes
+# only with its own plan option (run.py --measure-client-timestamps), never
+# --diagnostic.
 NTCP_IMMEDIATE_FLUSH = "ntcp-immediate-flush"
+XYLEM_HARDWARE_TIMESTAMPS = "xylem-hardware-timestamps"
+XYLEM_KERNEL_TIMESTAMPS = "xylem-kernel-timestamps"
 DIAGNOSTICS = {
     NTCP_IMMEDIATE_FLUSH: dict(
         stacks=("ntcp",), lifts=(NTCP_DEFERRED_FLUSH,),
         what="The ntcp-mux shim drives every write ntcp accepts onto the wire at once (its configuration's "
              "\"flush\": \"immediate\") instead of only the first since the last flush: whether that write deferral "
              "explains part of ntcp's latency. Compare it only with runs of the same diagnostic."),
+    XYLEM_HARDWARE_TIMESTAMPS: dict(
+        stacks=STACKS, lifts=(), timestamps="hardware",
+        what="Xylem takes every latency from the client NIC's hardware timestamps (switched on for the run) and "
+             "splits it into network_server_us (the request leaving the client NIC to the response arriving at it) "
+             "and host_stack_us (the client's own stack, wakeup and syscalls): its latencies are of another clock "
+             "than any other run's. Compare it only with runs of the same diagnostic."),
+    XYLEM_KERNEL_TIMESTAMPS: dict(
+        stacks=STACKS, lifts=(), timestamps="kernel",
+        what="Xylem takes every latency from the client kernel's software timestamps and splits it into "
+             "network_server_us (the client kernel's stack to the driver and back) and host_stack_us (the client's "
+             "own syscalls and wakeup): its latencies are of another clock than any other run's. Compare it only "
+             "with runs of the same diagnostic."),
 }
+# The diagnostic of each Xylem timestamp source (run.py --measure-client-timestamps).
+TIMESTAMP_DIAGNOSTICS = {d["timestamps"]: name for name, d in DIAGNOSTICS.items() if "timestamps" in d}
 
 # Stacks whose server holds kernel INET sockets while serving; every other one
 # serves through its own userspace stack and holds none.

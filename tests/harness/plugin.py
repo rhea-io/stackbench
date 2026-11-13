@@ -104,8 +104,9 @@ class Case:
     ((workload name, fixed open-loop rate), ...) of HostPlugin.load_workloads, and only where the
     run gives them (load.settings()): `measure_concurrencies`, the closed-loop concurrencies in place
     of the sweep's, `open_loop_connections`, every fixed-rate point's connections, and
-    `measure_points`, load.FIXED for the fixed-rate points alone. `diagnostic` is the run's
-    diagnostic (stacks.DIAGNOSTICS), None in a run without one."""
+    `measure_points`, load.FIXED for the fixed-rate points alone, and `client_timestamps`, Xylem's
+    (load.TIMESTAMPS, whose diagnostic the case is of). `diagnostic` is the run's diagnostic
+    (stacks.DIAGNOSTICS), None in a run without one."""
     benchmark: str
     name: str
     variant: Variant
@@ -121,6 +122,7 @@ class Case:
     measure_concurrencies: tuple = ()
     open_loop_connections: int = None
     measure_points: str = None
+    client_timestamps: str = None
 
     @property
     def stack(self):
@@ -143,7 +145,9 @@ class HostPlugin:
     (--measure-concurrency, --measure-open-loop-connections) needs it to
     judge every stack's connection limit (stacks.native.connection_limit()),
     and the plugin then passes the case's load settings whole to
-    load.settings() and load.seconds(); a plugin without refuses them."""
+    load.settings() and load.seconds(); a plugin without refuses them. A plan
+    of hardware client timestamps needs a plugin whose case_roots() deliver
+    load.TIMESTAMPS_ROOT to its measured cases."""
     name = None
     attribute = ()
     guest_roots = ("guest",)
