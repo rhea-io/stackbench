@@ -12,8 +12,8 @@ import time
 import unittest
 from unittest import mock
 
-from selftest.support import (CLIENT_IRQS, GUEST_KERNEL_BUFFERS, GUEST_MEMORY_BYTES, SERVER_IRQS, TESTS, FakeGuest,
-                               case_spec, guest_root, interrupts, mlx5_lines)
+from selftest.support import (CLIENT_IRQS, GUEST_KERNEL_BUFFERS, GUEST_MEMORY_BYTES, NTCP_REV, SERVER_IRQS, TESTS,
+                               FakeGuest, case_spec, guest_root, interrupts, mlx5_lines)
 
 import case
 import plugin
@@ -272,6 +272,22 @@ class NtcpStatusTest(CaseTestBase):
             spec["case"]["diagnostic"] = diagnostic
         return self.run_case(spec, guest_plugin)
 
+    def test_an_ntcp_case_without_its_ntcp_revision_fails(self):
+        self.hugepages("ntcp")
+        for rev in (None, "", "b03d72a", NTCP_REV.upper()):
+            with self.subTest(rev=rev):
+                spec = case_spec("ntcp", 4, ports=(7007,))
+                if rev is None:
+                    del spec["case"]["ntcp_rev"]
+                else:
+                    spec["case"]["ntcp_rev"] = rev
+                fake = FakePlugin()
+                record = self.run_case(spec, fake)
+                self.assertFalse(record["passed"])
+                self.assertIn(f"the ntcp case's spec names no ntcp revision (ntcp_rev {rev!r})", record["error"])
+                # before the server
+                self.assertNotIn("server", fake.events)
+
     def test_ready_only_once_every_owner_listens_and_the_counters_are_recorded(self):
         fake = self.Probing()
         record = self.run_ntcp(fake)
@@ -284,6 +300,8 @@ class NtcpStatusTest(CaseTestBase):
         self.assertTrue(status["written"])
         self.assertEqual([m["counters"] for m in status["status"]["members"]], [COUNTERS] * 4)
         self.assertEqual(record["known_limitations"], list(stacks.KNOWN_LIMITATIONS["ntcp"]))
+        # the ntcp revision the case was built from (the run's sources)
+        self.assertEqual(record["native"]["ntcp_rev"], NTCP_REV)
         self.assertEqual(record["tso"], dict(requested=True, active=False, owners={str(o): False for o in range(4)}))
         self.assertEqual(record["deviations"], [])
         # the guest memory ntcp's buffers are sized from, and how the shim sized each owner's share

@@ -83,7 +83,9 @@ def built_view(entries, paths, keys):
     return view
 
 
-def guest_spec(plugin, case, built, timeouts, build):
+def guest_spec(plugin, case, built, timeouts, build, sources):
+    """The guest's case spec; an ntcp case's names the ntcp revision of the run's `sources`
+    (plan.sources()) as its case's `ntcp_rev`."""
     budget = asdict(plugin.budget(case))
     if not case.measure:
         del budget["measure"]
@@ -92,7 +94,8 @@ def guest_spec(plugin, case, built, timeouts, build):
                 case=dict(name=case.name, variant=case.variant.name, stack=case.stack, owners=case.owners,
                           native_owners=case.native_owners, kind=case.kind, flamegraphs=case.flamegraphs,
                           build=build, diagnostic=case.diagnostic)
-                | (dict(measure=True) if case.measure else {}),
+                | (dict(measure=True) if case.measure else {})
+                | (dict(ntcp_rev=sources["ntcp"]["rev"]) if case.stack == "ntcp" else {}),
                 paths=dict(variant=built["variant"], roots=built["roots"], passthru=built["passthru"],
                            framework=built["framework"]),
                 plugin=dict(module=f"{built['roots'][plugin.guest_roots[0]]}/{GUEST_MODULE}",
@@ -137,8 +140,8 @@ def prepare(args, root):
         total = planning.matrix_seconds(all_timeouts, args.timeout)
         requests, per_case = planning.root_requests(plugin, cases, kernel)
         entries = planning.evaluate(nix, requests, build_type)
-        plan = planning.plan_json(plugin, version, workers, cases, entries, per_case, build_type, measure, refused,
-                                  no_case)
+        plan = planning.plan_json(plugin, version, workers, cases, entries, per_case, build_type,
+                                  planning.sources(commands, root), measure, refused, no_case)
         if args.plan:
             if args.json:
                 print(json.dumps(plan, indent=2))
@@ -194,7 +197,7 @@ def prepare(args, root):
                 native_owners=case.native_owners, kind=case.kind,
                 roots=planned["roots"], build=planned["build"], diagnostic=planned["diagnostic"], image=str(image),
                 agent=paths["guest.agent"], spec=spec.to_json(),
-                guest=guest_spec(plugin, case, built[case.name], timeouts, planned["build"]),
+                guest=guest_spec(plugin, case, built[case.name], timeouts, planned["build"], plan["sources"]),
                 timeouts=timeouts.to_json()) | (dict(measure=True) if case.measure else {}))
         body = dict(out=str(out), benchmark=plugin.name, kernel=dict(name=kernel, version=version), profile=profile,
                     build_type=build_type, diagnostic=plan["diagnostic"], plan=plan, cases=manifest_cases,
@@ -323,7 +326,8 @@ def new_record(manifest, case):
                 diagnostic=case["diagnostic"], stack=case["stack"],
                 native_owners=case["native_owners"], guest=dict(kernel=None, boot_id=None), server_vf=None,
                 client_vf=None, server_kernel_inet_sockets=None, timeouts=case["timeouts"]) \
-        | (dict(measure=True, measurement_complete=False) if case.get("measure") else {})
+        | (dict(measure=True, measurement_complete=False) if case.get("measure") else {}) \
+        | (dict(ntcp_rev=case["guest"]["case"]["ntcp_rev"]) if case["stack"] == "ntcp" else {})
 
 
 def merge_measure(record, directory, sampler, measure, alignment):
@@ -490,7 +494,7 @@ def summarize(manifest, records, cleanup, stopped):
               and not stopped and len(kernels) == 1)
     return dict(benchmark=manifest["benchmark"], kernel=sorted(kernels)[0] if len(kernels) == 1 else
                 (sorted(kernels) or None), build_type=manifest["build_type"], diagnostic=manifest["diagnostic"],
-                passed=passed, cases=cases, refused=manifest["plan"]["refused"],
+                sources=manifest["plan"]["sources"], passed=passed, cases=cases, refused=manifest["plan"]["refused"],
                 cleanup=cleanup, stopped=stopped,
                 pf=manifest["profile"]["pf"]["bdf"]) | (dict(measure=manifest["measure"]) if manifest.get("measure") else {})
 

@@ -16,7 +16,7 @@ import unittest
 from unittest import mock
 import uuid
 
-from selftest.support import Failure, FakeCommands, FakeGuest, guest_root, spec, store
+from selftest.support import NTCP_REV, Failure, FakeCommands, FakeGuest, guest_root, spec, store
 
 import case as guest_case
 import plugin as guest_interface
@@ -27,6 +27,11 @@ import stacks
 from stacks import StackError, native as stack_native
 
 KERNELS = {"6_12": "6.12.58", "6_6": "6.6.116"}
+# The fake checkout's commit, and its flake.lock with the ntcp input at NTCP_REV.
+COMMIT = "11a966026ba1b6bb8fd5e8e1c7e4e4f1e9e2a3b4"
+FLAKE_LOCK = dict(root="root", version=7, nodes=dict(root=dict(inputs=dict(ntcp="ntcp", xylem="xylem")),
+                                                     ntcp=dict(locked=dict(type="github", rev=NTCP_REV)),
+                                                     xylem=dict(inputs=dict(ntcp=["ntcp"]), locked=dict(rev="0" * 40))))
 CLEAN_EXIT = "import signal, sys, time; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
 
 
@@ -283,7 +288,10 @@ class MatrixTest(unittest.TestCase):
             return ""
 
         self.commands = FakeCommands({"nix-eval": self.nix.eval, "nix-build": self.nix.build,
-                                      "nix-closure": self.nix.closure, "store-image": image})
+                                      "nix-closure": self.nix.closure, "store-image": image,
+                                      "git-head": COMMIT + "\n", "git-status": ""})
+        (self.tmp / "repo").mkdir()
+        (self.tmp / "repo/flake.lock").write_text(json.dumps(FLAKE_LOCK))
 
     def args(self, **changes):
         values = dict(benchmark="fake", all=True, backend=None, workers="1,2", kernel=None, build_type=None,
@@ -386,8 +394,15 @@ class MatrixTest(unittest.TestCase):
                           ("fstack-1", 1, "serve", True), ("fstack-2", 2, "refuse", True)])
         self.assertTrue(summary["cleanup"]["passed"])
         plan = self.out("plan.json")
-        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "build_type", "diagnostic", "host_roots", "cases",
-                                     "refused", "no_case"})
+        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "build_type", "diagnostic", "sources",
+                                     "host_roots", "cases", "refused", "no_case"})
+        # the run's sources: the checkout's commit and the ntcp input's locked revision, in summary.json too
+        sources = dict(stackbench=dict(commit=COMMIT, dirty=False), ntcp=dict(rev=NTCP_REV))
+        self.assertEqual((plan["sources"], summary["sources"]), (sources, sources))
+        self.assertIn(("git-head", ["git", "-C", str(self.tmp / "repo"), "rev-parse", "--verify", "HEAD"]),
+                      self.commands.calls)
+        # no ntcp case: no ntcp revision in a case
+        self.assertFalse(any("ntcp_rev" in c["guest"]["case"] for c in self.manifests[0]["cases"]))
         # One build type, release by default: every root from its tree, every case with its variant's record.
         self.assertEqual((plan["build_type"], summary["build_type"]), ("release", "release"))
         self.assertTrue(self.nix.evaluated and all(a.startswith("buildTypes.release.") for a in self.nix.evaluated))
@@ -441,6 +456,46 @@ class MatrixTest(unittest.TestCase):
         self.assertTrue(self.boundary.specs[0]["plugin"]["module"].endswith("/share/stackbench-plugin/guest.py"))
         self.assertEqual(self.boundary.specs[3]["paths"]["passthru"].keys(), {"backendLibs", "custom_dpdk"})
         self.assertIn("sudo-check", self.commands.names())
+
+    def test_the_runs_sources(self):
+        repo, sources = self.tmp / "repo", dict(stackbench=dict(commit=COMMIT, dirty=False), ntcp=dict(rev=NTCP_REV))
+        self.assertEqual(planning.sources(self.commands, repo), sources)
+        self.commands.responses["git-status"] = " M tests/harness/load.py\n"
+        self.assertEqual(planning.sources(self.commands, repo)["stackbench"], dict(commit=COMMIT, dirty=True))
+        self.assertEqual(self.commands.calls[-1], ("git-status", ["git", "-C", str(repo), "status", "--porcelain",
+                                                                  "--untracked-files=no"]))
+        for head in ("", "fatal: not a git repository\n", COMMIT[:12]):
+            with self.subTest(head=head), self.assertRaisesRegex(Failure, "stackbench's commit .* is not a git revision"):
+                planning.sources(FakeCommands({"git-head": head}), repo)
+        locks = dict(no_ntcp=dict(FLAKE_LOCK, nodes=dict(FLAKE_LOCK["nodes"], root=dict(inputs=dict(xylem="xylem")))),
+                     no_rev=dict(FLAKE_LOCK, nodes=dict(FLAKE_LOCK["nodes"], ntcp=dict(locked=dict(type="path")))),
+                     short_rev=dict(FLAKE_LOCK, nodes=dict(FLAKE_LOCK["nodes"], ntcp=dict(locked=dict(rev="b03d72a")))),
+                     follows=dict(FLAKE_LOCK, nodes=dict(FLAKE_LOCK["nodes"], root=dict(inputs=dict(ntcp=["xylem"])))))
+        for name, lock in locks.items():
+            with self.subTest(lock=name), self.assertRaisesRegex(Failure, "the ntcp input's locked revision"):
+                (repo / "flake.lock").write_text(json.dumps(lock))
+                planning.sources(self.commands, repo)
+        (repo / "flake.lock").unlink()
+        with self.assertRaisesRegex(Failure, r"the ntcp input's locked revision .none \(FileNotFoundError"):
+            planning.sources(self.commands, repo)
+        # a checkout without them is no run, nor a plan
+        with self.assertRaisesRegex(Failure, "flake.lock: the ntcp input's locked revision"):
+            self.prepare(plan=True, pf=None, out=None)
+
+    def test_an_ntcp_cases_spec_and_record_name_the_ntcp_revision(self):
+        variant = Variant("ntcp", "ntcp", ("benchmarks", "fake", "ntcp"))
+        sources = dict(stackbench=dict(commit=COMMIT, dirty=False), ntcp=dict(rev=NTCP_REV))
+        built = dict(variant=store("variant"), roots=dict(guest=store("guest")), passthru={}, framework={})
+        timeouts = mock.Mock(guest=100)
+        for stack_variant, expected in ((variant, NTCP_REV), (self.host_plugin.variants[1], None)):
+            with self.subTest(variant=stack_variant.name):
+                (case,) = planning.make_cases(self.host_plugin, [stack_variant], [1])
+                guest = matrix.guest_spec(self.host_plugin, case, built, timeouts, dict(requested="release"), sources)
+                self.assertEqual(guest["case"].get("ntcp_rev"), expected)
+                record = matrix.new_record(dict(benchmark="fake"), dict(
+                    name=case.name, variant=case.variant.name, owners=1, kind=case.kind, roots=[], build={},
+                    diagnostic=None, stack=case.stack, native_owners=1, timeouts={}, guest=guest))
+                self.assertEqual(record.get("ntcp_rev"), expected)
 
     def test_the_build_type_switch(self):
         self.assertEqual(planning.build_type(None), "release")
@@ -719,8 +774,8 @@ class MeasureTest(MatrixTest):
         self.assertNotIn("fstack-1 measures", text)
         # Without --measure the plan is as before, even of a plugin that measures.
         plan = json.loads(self.plan(json=True))
-        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "build_type", "diagnostic", "host_roots", "cases",
-                                     "refused", "no_case"})
+        self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "build_type", "diagnostic", "sources",
+                                     "host_roots", "cases", "refused", "no_case"})
         self.assertEqual({k for c in plan["cases"] for k in c}, {"name", "variant", "owners", "kind", "roots", "build", "diagnostic"})
         self.assertNotIn("measure", self.plan())
 

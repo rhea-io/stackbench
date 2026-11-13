@@ -397,6 +397,10 @@ class CaseRunner:
         return {**paths.get("passthru", {}), **paths.get("framework", {})}
 
     def platform(self, vfs):
+        # An ntcp case records the ntcp revision it was built from (harness/plan.py sources()).
+        rev = self.case.get("ntcp_rev") if self.stack == "ntcp" else None
+        require(self.stack != "ntcp" or (type(rev) is str and len(rev) == 40 and set(rev) <= set("0123456789abcdef")),
+                f"the ntcp case's spec names no ntcp revision (ntcp_rev {rev!r})")
         # Every stack's case: the guest kernel's TCP buffer sizes, beside which ntcp's are recorded.
         self.record["kernel_buffers"] = stack_native.kernel_buffers(self.system.root)
         record = self.record.setdefault("platform", {})
@@ -408,7 +412,7 @@ class CaseRunner:
                                         vfs["server"]["interface"], (self.spec["plugin"]["ports"] or [0])[0],
                                         self.spec.get("requirements", ()), self.diagnostic,
                                         self.system.root / "proc/meminfo")
-        self.record["native"] = native.to_json()
+        self.record["native"] = native.to_json() | (dict(ntcp_rev=rev) if self.stack == "ntcp" else {})
         return native
 
     def run_daemon(self, daemon, name):

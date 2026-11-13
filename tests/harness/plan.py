@@ -23,8 +23,17 @@ selected variants must all be of the stacks the diagnostic applies to, and the
 plan, every case, the manifest and summary.json carry its name ("diagnostic",
 None in a run without one); cases of different diagnostics, or of one and of
 none, are never compared (one_diagnostic()).
+
+The plan records the run's `sources` (sources()): stackbench's commit (the
+checkout's git HEAD, `dirty` where its tracked files differ from it) and the
+ntcp flake input's locked revision (flake.lock), which every ntcp case's guest
+spec, case.json and guest case.json ("native") carry as `ntcp_rev`;
+summary.json carries the sources too. A checkout without either fails.
 """
 from dataclasses import asdict, dataclass, replace
+import json
+from pathlib import Path
+import re
 
 from .nix import attribute
 from .plugin import Budget, Case
@@ -40,6 +49,9 @@ GUEST_MEMORY_GIB = 32
 BUILD_TYPES = ("release", "relwithdebinfo")
 PROFILING_BUILD_TYPE = "relwithdebinfo"
 BUILD_LAYER_KEYS = {"build_type", "opt", "debug", "source", "checked"}
+# The flake input of ntcp's source (flake.nix), whose locked revision every ntcp case records.
+NTCP_INPUT = "ntcp"
+REVISION = re.compile(r"[0-9a-f]{40}")
 
 # The framework's own seconds per case, beside the plugin's budget.
 LEASE_SECONDS = 90          # admission, VF creation and binding
@@ -350,11 +362,33 @@ def case_root_keys(entries, keys):
     return out
 
 
-def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_type, measure=None, refused=(),
-              no_case=()):
-    """The plan of the run's `build_type`; `measure` (the run's measure.settings()) only in a run
-    that measures. Each case carries its variant's build record. `refused` are the cases it refuses
-    (refused()), `no_case` the variants' owner counts of no case (no_case_text() of no_cases())."""
+def sources(commands, root):
+    """The run's sources from the checkout at `root`: stackbench's commit (git HEAD; `dirty` where
+    the tracked files differ from it) and the ntcp flake input's locked revision (flake.lock's
+    NTCP_INPUT). A commit or revision that is missing or not one fails."""
+    _, head = commands.output(["git", "-C", str(root), "rev-parse", "--verify", "HEAD"], "git-head")
+    _, status = commands.output(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
+                                "git-status")
+    commit = head.strip()
+    require(REVISION.fullmatch(commit), f"stackbench's commit {commit!r} at {root} is not a git revision")
+    path = Path(root) / "flake.lock"
+    try:
+        lock = json.loads(path.read_text())
+        node = lock["nodes"][lock["root"]]["inputs"][NTCP_INPUT]
+        rev = lock["nodes"][node]["locked"]["rev"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        rev = f"none ({type(error).__name__}: {error})"
+    require(type(rev) is str and REVISION.fullmatch(rev), f"{path}: the {NTCP_INPUT} input's locked revision {rev!r} "
+            f"is not a git revision")
+    return dict(stackbench=dict(commit=commit, dirty=bool(status.strip())), ntcp=dict(rev=rev))
+
+
+def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_type, sources, measure=None,
+              refused=(), no_case=()):
+    """The plan of the run's `build_type` and `sources` (sources()); `measure` (the run's
+    measure.settings()) only in a run that measures. Each case carries its variant's build record.
+    `refused` are the cases it refuses (refused()), `no_case` the variants' owner counts of no case
+    (no_case_text() of no_cases())."""
     flat = flat_entries(entries)
     host = sorted({flat[k]["drv"] for k in flat if k.startswith("host.")})
     listed = []
@@ -366,7 +400,8 @@ def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_t
     one_build_type([case["build"] for case in listed], f"{plugin.name}: the planned cases")
     diagnostic = one_diagnostic([case["diagnostic"] for case in listed], f"{plugin.name}: the planned cases")
     plan = dict(benchmark=plugin.name, kernel=kernel_version, workers=list(workers), build_type=build_type,
-                diagnostic=diagnostic, host_roots=host, cases=listed, refused=list(refused), no_case=list(no_case))
+                diagnostic=diagnostic, sources=sources, host_roots=host, cases=listed, refused=list(refused),
+                no_case=list(no_case))
     if measure:
         plan["measure"] = dict(window=measure["window"], vcpus=list(measure["vcpus"]), emulator=measure["emulator"],
                                repeats=measure["repeats"], open_loop_rps=dict(measure["open_loop_rps"]))
