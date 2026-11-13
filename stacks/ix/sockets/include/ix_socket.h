@@ -17,6 +17,12 @@ int ix_init_thread(int batch_depth);
 
 void ix_fini();
 
+/* Polls the calling thread until every descriptor it closed is released: a
+ * closed connection's close waits for the peer to acknowledge its data, and
+ * each native close's return releases its descriptor. 0, or -ETIMEDOUT if
+ * some are still open after timeout_ms (-EINVAL on a thread without IX). */
+int ix_close_wait(long timeout_ms);
+
 int ix_socket(int domain, int type, int protocol);
 
 int ix_close(int sockfd);

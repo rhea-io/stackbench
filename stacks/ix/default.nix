@@ -32,7 +32,8 @@ let
       # as Linux scales it, while the application keeps writing (persistence
       # and probes at a zero window or one smaller than a segment, also with
       # a half-close, on outbound connections, and with timestamps the peer
-      # requires on every segment). A second binary from the same objects checks
+      # requires on every segment), and waits for a thread's closes to finish
+      # (ix_close_wait). A second binary from the same objects checks
       # outbound source ports with two simulated IX CPUs, also their release
       # by TIME_WAIT expiry and the LAST_ACK limit, closes before a connect
       # returns, each failure exit of a connect (forced by the harness), and

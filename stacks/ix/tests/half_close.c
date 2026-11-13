@@ -6,8 +6,9 @@
  * Cases 14 and 15 also exhaust the descriptor table of either of two
  * socket-layer CPUs. Cases 16 and 17 close and reopen the peer's window,
  * which for most of them is scaled as Linux scales it, on accepted and on
- * outbound connections, also with timestamps. This is not evidence of
- * behaviour on a NIC or against a real TCP stack.
+ * outbound connections, also with timestamps. Case 18 waits for the
+ * closes of a thread (ix_close_wait). This is not evidence of behaviour on
+ * a NIC or against a real TCP stack.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -1803,6 +1804,79 @@ static void case_zero_window_time_wait(void)
     pass();
 }
 
+/* Case 18: ix_close_wait() polls until every descriptor this thread closed
+ * is released: a close waiting for the peer to acknowledge its data, then
+ * the native close's return. */
+static void case_close_wait(void)
+{
+    static unsigned char data[1000];
+    struct linger lg = { .l_onoff = 1, .l_linger = 0 };
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(IX_PORT2) };
+    struct sim_peer p, q;
+    int fd, listener;
+
+    begin("case 18a (nothing closed: ix_close_wait returns at once, open connections stay)");
+    CHECK(ix_close_wait(0) == 0);
+    CHECK(ready(epfd, keeper_fd) == EPOLLOUT && is_state(&keeper, "ESTABLISHED"));
+    pass();
+
+    begin("case 18b (SO_LINGER close with unacknowledged data: open until the peer's ACK, "
+          "-ETIMEDOUT before it, then the reset)");
+    fd = accept_conn(&p, 40221);
+    CHECK(ix_setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) == 0);
+    p.auto_ack = 0;
+    fill(data, sizeof(data), 18);
+    CHECK(ix_send(fd, data, sizeof(data), 0) == sizeof(data));
+    WAIT(p.rx_len == sizeof(data));
+    CHECK(ix_close(fd) == 0);
+    CHECK(fds[fd].type == FD_RELEASED);
+    /* A stopped clock: nothing retransmits, and the peer never acknowledges. */
+    sim_set_step_us(0);
+    CHECK(ix_close_wait(20) == -ETIMEDOUT);
+    sim_set_step_us(1000);
+    CHECK(fds[fd].type == FD_RELEASED && !p.got_rst);
+    sim_peer_ack(&p);
+    CHECK(ix_close_wait(1000) == 0);
+    CHECK(fds[fd].type == FD_UNUSED);
+    WAIT(p.got_rst && is_state(&p, "NONE"));
+    sim_peer_fini(&p);
+    check_released();
+    pass();
+
+    begin("case 18c (close with unacknowledged data: open until the peer's ACK, then the FIN)");
+    fd = accept_conn(&q, 40222);
+    q.auto_ack = 0;
+    CHECK(ix_send(fd, data, sizeof(data), 0) == sizeof(data));
+    WAIT(q.rx_len == sizeof(data));
+    CHECK(ix_close(fd) == 0);
+    CHECK(fds[fd].type == FD_RELEASED);
+    q.auto_ack = 1;
+    sim_peer_ack(&q);
+    CHECK(ix_close_wait(1000) == 0);
+    CHECK(fds[fd].type == FD_UNUSED);
+    WAIT(q.got_fin);
+    CHECK(!q.got_rst && q.fin_segs == 1);
+    sim_peer_fin(&q);
+    run(5);
+    sim_peer_fini(&q);
+    check_released();
+    pass();
+
+    begin("case 18d (a closed listener: released by its close's return, which ix_close_wait "
+          "issues)");
+    listener = ix_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    CHECK(listener > 0);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    CHECK(ix_bind(listener, (struct sockaddr *) &addr, sizeof(addr)) == 0);
+    CHECK(ix_listen(listener, 64) == 0);
+    CHECK(ix_close(listener) == 0);
+    CHECK(fds[listener].type == FD_RELEASED);
+    CHECK(ix_close_wait(1000) == 0);
+    CHECK(fds[listener].type == FD_UNUSED);
+    check_released();
+    pass();
+}
+
 static const struct {
     const char *name;
     void (*run)(void);
@@ -1837,6 +1911,7 @@ static const struct {
     { "17b", case_zero_window_shut_pending },
     { "17c", case_zero_window_fin_timeout },
     { "17d", case_zero_window_time_wait },
+    { "18", case_close_wait },
 };
 
 /* Without arguments every case runs; otherwise only the numbered ones. */

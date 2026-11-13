@@ -415,6 +415,47 @@ int ix_init_thread(int batch_depth)
     return 0;
 }
 
+/* This thread's descriptors that are closed but not yet released: a
+ * connection whose close waits for the peer to acknowledge its data
+ * (on_tcp_sent issues it), or a native close whose return is outstanding. */
+static int ix_closing(void) {
+    int i, n = 0;
+
+    for (i = 0; i < CORE_MAX_SOCKS; i++) {
+        if (bitmap_test(fds_bitmap[coreid], i) && fds[i + coreid * CORE_MAX_SOCKS].type == FD_RELEASED)
+            n++;
+    }
+    return n;
+}
+
+int ix_close_wait(long timeout_ms) {
+    struct timespec now, end;
+    int closing;
+
+    if (!karr)
+        return -EINVAL;
+
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    end.tv_sec += timeout_ms / 1000;
+    end.tv_nsec += (timeout_ms % 1000) * 1000000;
+    if (end.tv_nsec >= 1000000000) {
+        end.tv_sec++;
+        end.tv_nsec -= 1000000000;
+    }
+
+    while ((closing = ix_closing()) > 0) {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (now.tv_sec > end.tv_sec || (now.tv_sec == end.tv_sec && now.tv_nsec >= end.tv_nsec)) {
+            log_err("%d closed descriptors of CPU %d are still open after %ld ms\n", closing, coreid, timeout_ms);
+            return -ETIMEDOUT;
+        }
+        ix_loop();
+    }
+    /* Submit commands queued by the last event callbacks. */
+    ix_flush();
+    return 0;
+}
+
 void ix_fini() {
     if (!karr)
         return;
