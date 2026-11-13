@@ -141,7 +141,8 @@ static void write_config(const char *extra)
     int n = snprintf(text, sizeof text,
                      "{\"io\": \"loopback-pair\", \"address\": \"" CLIENT "\", \"owners\": 1,\n"
                      " \"peer\": \"" SERVER "\",\n"
-                     " \"prefix_len\": 24, \"mtu\": 1500, \"max_connections\": 16%s}\n", extra);
+                     " \"prefix_len\": 24, \"mtu\": 1500, \"max_connections\": 16,\n"
+                     " \"rmem_max\": 212992, \"wmem_max\": 212992%s}\n", extra);
     CHECK(n > 0 && (size_t)n < sizeof text);
     write_text(config_path, sizeof config_path, text, (size_t)n);
     CHECK(setenv("NTCP_MUX_CONFIG", config_path, 1) == 0);
@@ -536,7 +537,8 @@ static void owner_refusals(void)
     FAILS(mux_getpeername(s, (struct sockaddr *)&a, &length), ENOTCONN);
     REFUSED(mux_accept(s, NULL, NULL));
     REFUSED(mux_shutdown(s, 7));
-    /* socket options: SO_ERROR, the reuse options, TCP_NODELAY and SO_LINGER only */
+    /* socket options: SO_ERROR, the reuse options, TCP_NODELAY, SO_LINGER,
+     * SO_RCVBUF and SO_SNDBUF only */
     length = sizeof value;
     CHECK(mux_getsockopt(s, SOL_SOCKET, SO_ERROR, &value, &length) == 0 && value == 0);
     FAILS(mux_getsockopt(s, SOL_SOCKET, SO_ERROR, NULL, &length), EFAULT);
@@ -566,8 +568,27 @@ static void owner_refusals(void)
     length = sizeof linger;
     CHECK(mux_getsockopt(s, SOL_SOCKET, SO_LINGER, &linger, &length) == 0 &&
           linger.l_onoff == 0 && linger.l_linger == 0);
+    /* SO_RCVBUF and SO_SNDBUF as Linux's: unlocked, ntcp's initial sizes
+     * as Linux's memory (twice the 64 KiB window, the 64 KiB send limit);
+     * set, clamped to the configuration's rmem_max and wmem_max (212992),
+     * doubled, at least SOCK_MIN_RCVBUF and SOCK_MIN_SNDBUF; a short
+     * optlen is EINVAL before a NULL value is EFAULT */
+    length = sizeof value;
+    CHECK(mux_getsockopt(s, SOL_SOCKET, SO_RCVBUF, &value, &length) == 0 && value == 131072);
+    CHECK(mux_getsockopt(s, SOL_SOCKET, SO_SNDBUF, &value, &length) == 0 && value == 65536);
+    int request = 1 << 22;
+    CHECK(mux_setsockopt(s, SOL_SOCKET, SO_RCVBUF, &request, sizeof request) == 0);
+    CHECK(mux_getsockopt(s, SOL_SOCKET, SO_RCVBUF, &value, &length) == 0 && value == 425984);
+    request = 1;
+    CHECK(mux_setsockopt(s, SOL_SOCKET, SO_SNDBUF, &request, sizeof request) == 0);
+    CHECK(mux_getsockopt(s, SOL_SOCKET, SO_SNDBUF, &value, &length) == 0 && value == 4608);
+    FAILS(mux_setsockopt(s, SOL_SOCKET, SO_RCVBUF, &request, sizeof request - 1), EINVAL);
+    FAILS(mux_setsockopt(s, SOL_SOCKET, SO_RCVBUF, NULL, sizeof request - 1), EINVAL);
+    FAILS(mux_setsockopt(s, SOL_SOCKET, SO_RCVBUF, NULL, sizeof request), EFAULT);
+    CHECK(mux_getsockopt(s, SOL_SOCKET, SO_RCVBUF, &value, &length) == 0 && value == 425984);
     static const struct { int level, name; const char *what; } unknown[] = {
-        {SOL_SOCKET, SO_RCVBUF, "SO_RCVBUF"},     {SOL_SOCKET, SO_SNDBUF, "SO_SNDBUF"},
+        {SOL_SOCKET, SO_RCVBUFFORCE, "SO_RCVBUFFORCE"},
+        {SOL_SOCKET, SO_SNDBUFFORCE, "SO_SNDBUFFORCE"},
         {SOL_SOCKET, SO_KEEPALIVE, "SO_KEEPALIVE"}, {SOL_SOCKET, SO_RCVLOWAT, "SO_RCVLOWAT"},
         {SOL_SOCKET, SO_PRIORITY, "SO_PRIORITY"},
         {IPPROTO_TCP, TCP_KEEPIDLE, "TCP_KEEPIDLE"}, {IPPROTO_TCP, TCP_CORK, "TCP_CORK"},

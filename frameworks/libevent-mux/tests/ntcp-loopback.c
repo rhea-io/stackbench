@@ -182,7 +182,13 @@ static void serve(struct stack_worker *worker)
     FAILS(lem_fcntl(l, F_SETFL, O_NONBLOCK | O_APPEND), EOPNOTSUPP);
     int one = 1, size = 1 << 20;
     CHECK(lem_setsockopt(l, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) == 0);
-    FAILS(lem_setsockopt(l, SOL_SOCKET, SO_SNDBUF, &size, sizeof size), ENOPROTOOPT);
+    /* SO_SNDBUF as Linux's: clamped to the configuration's wmem_max
+     * (212992) and doubled. */
+    int got = 0;
+    socklen_t got_length = sizeof got;
+    CHECK(lem_setsockopt(l, SOL_SOCKET, SO_SNDBUF, &size, sizeof size) == 0);
+    CHECK(lem_getsockopt(l, SOL_SOCKET, SO_SNDBUF, &got, &got_length) == 0 && got == 425984);
+    FAILS(lem_setsockopt(l, SOL_SOCKET, SO_SNDBUFFORCE, &size, sizeof size), ENOPROTOOPT);
     struct lem_socket_transfer *transfer = (void *)&one;
     FAILS(lem_socket_release(l, &transfer), EOPNOTSUPP);
     CHECK(transfer == NULL);
@@ -298,7 +304,8 @@ int main(void)
     CHECK(file >= 0);
     static const char config[] =
         "{\"io\": \"loopback-pair\", \"address\": \"" SERVER "\", \"owners\": 1,\n"
-        " \"peer\": \"" CLIENT "\", \"prefix_len\": 24, \"mtu\": 1500, \"max_connections\": 16}\n";
+        " \"peer\": \"" CLIENT "\", \"prefix_len\": 24, \"mtu\": 1500, \"max_connections\": 16,\n"
+        " \"rmem_max\": 212992, \"wmem_max\": 212992}\n";
     CHECK(write(file, config, sizeof config - 1) == (ssize_t)sizeof config - 1);
     CHECK(close(file) == 0);
     CHECK(setenv("NTCP_MUX_CONFIG", config_path, 1) == 0);

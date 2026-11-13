@@ -141,10 +141,15 @@ static void *server(void *unused)
     int listener = mux_socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     CHECK(listener >= 0);
     CHECK(mux_setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) == 0);
-    /* Buffer sizes are ntcp's own: refused, never faked. */
-    int size = 1 << 20;
-    FAILS(mux_setsockopt(listener, SOL_SOCKET, SO_RCVBUF, &size, sizeof size), ENOPROTOOPT);
-    FAILS(mux_setsockopt(listener, SOL_SOCKET, SO_SNDBUF, &size, sizeof size), ENOPROTOOPT);
+    /* Buffer sizes as Linux's: clamped to the configuration's rmem_max and
+     * wmem_max (212992), doubled, and given to the children accepted. */
+    int size = 1 << 20, got = 0;
+    socklen_t got_length = sizeof got;
+    CHECK(mux_setsockopt(listener, SOL_SOCKET, SO_RCVBUF, &size, sizeof size) == 0);
+    CHECK(mux_getsockopt(listener, SOL_SOCKET, SO_RCVBUF, &got, &got_length) == 0 && got == 425984);
+    size = 50000;
+    CHECK(mux_setsockopt(listener, SOL_SOCKET, SO_SNDBUF, &size, sizeof size) == 0);
+    CHECK(mux_getsockopt(listener, SOL_SOCKET, SO_SNDBUF, &got, &got_length) == 0 && got == 100000);
     struct sockaddr_in local = address(SERVER, PORT);
     CHECK(mux_bind(listener, (struct sockaddr *)&local, sizeof local) == 0);
     CHECK(mux_listen(listener, 16) == 0);
@@ -164,6 +169,8 @@ static void *server(void *unused)
     int value = 0;
     socklen_t value_length = sizeof value;
     CHECK(mux_getsockopt(c, IPPROTO_TCP, TCP_NODELAY, &value, &value_length) == 0 && value == 1);
+    CHECK(mux_getsockopt(c, SOL_SOCKET, SO_RCVBUF, &value, &value_length) == 0 && value == 425984);
+    CHECK(mux_getsockopt(c, SOL_SOCKET, SO_SNDBUF, &value, &value_length) == 0 && value == 100000);
     /* An accepted socket blocks; MSG_DONTWAIT does not for this call alone. */
     CHECK(mux_fcntl(c, F_GETFL) >= 0 && !(mux_fcntl(c, F_GETFL) & O_NONBLOCK));
     FAILS(mux_recv(c, buffer, sizeof buffer, MSG_DONTWAIT), EAGAIN);
@@ -331,7 +338,8 @@ int main(void)
     static const char config[] =
         "{\"io\": \"loopback-pair\", \"address\": \"" CLIENT "\", \"owners\": 1,\n"
         " \"peer\": \"" SERVER "\",\n"
-        " \"prefix_len\": 24, \"mtu\": 1500, \"max_connections\": 16}\n";
+        " \"prefix_len\": 24, \"mtu\": 1500, \"max_connections\": 16,\n"
+        " \"rmem_max\": 212992, \"wmem_max\": 212992}\n";
     CHECK(write(file, config, sizeof config - 1) == (ssize_t)(sizeof config - 1));
     CHECK(close(file) == 0);
 
