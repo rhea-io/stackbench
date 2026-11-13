@@ -3,7 +3,12 @@ tfs-ranking-load in the client namespace, perf through the framework's profile()
 
 Moved from benchmarks/tensorflow-serving/tests/runtime_guest.py (TfsGuest) at
 fd8ed93c: the same server command and thread counts (on the stack's `server` CPU
-role), readiness Predict, validation Predicts, loads, engine statistics, client
+role: TF's pools, the engine's callback pool and the gRPC server stay there), with
+owner k (thread tfs_owner_<k>) of a socket-mux variant on the stack's target CPU k
+(the server VF's IRQ CPUs on Linux), as h2o, mtd, memcached, ClickHouse and
+Manticore have theirs: TFS_ENGINE_CPU_BASE where the stack executor pins threads
+(OWNER_PINNED; ntcp pins its owners itself, elsewhere the owners may run on any
+server CPU); case.json's "tfs_threads" has each thread role's CPUs. Then: readiness Predict, validation Predicts, loads, engine statistics, client
 VF window, flamegraph load and refusal record; before the engine statistics are
 judged, readiness Predicts on further connections until every owner has accepted
 one (spread()). Measure mode then sweeps the same
@@ -14,6 +19,10 @@ connection as ghz has. The helper next to this file, tfs_verdicts, holds the
 verdicts; the guest root holds bin/tfs-grpcurl, the validation requests with the
 SavedModel's ratings, the builds' identities and the measure's messages, the
 `model` and `client` roots the model base path and the load client.
+After the sweep, every point's observed server threads (observe.py's thread
+records) are checked against those CPUs (pin_problems(); case.json's
+"tfs_pins"): a thread allowed a CPU outside its role's, or a window without
+every pinned owner's thread, is a problem of the case.
 """
 import json
 from pathlib import Path
@@ -23,6 +32,7 @@ import time
 import load
 from plugin import GuestPlugin, Server
 import profiling
+from stacks.platform import cpu_set
 
 import tfs_verdicts as verdicts
 
@@ -41,6 +51,13 @@ READINESS_USER = "MQ=="
 READINESS_TITLE = "VG95IFN0b3J5ICgxOTk1KQ=="
 ATTEMPT_INTERVAL = 1.0
 CONNECT_SECONDS = 3
+# Stacks whose owner k runs on target CPU k alone: those whose stack executor pins threads
+# (STACK_WORKER_THREAD_AFFINITY, through TFS_ENGINE_CPU_BASE) and ntcp, which pins its owners itself.
+# Elsewhere the owners may run on any server CPU.
+OWNER_PINNED = {"linux": "TFS_ENGINE_CPU_BASE", "tas": "TFS_ENGINE_CPU_BASE", "vpp": "TFS_ENGINE_CPU_BASE",
+                "gvisor": "TFS_ENGINE_CPU_BASE", "ntcp": "ntcp"}
+# The owner core's name of owner k's thread (engine/owner/owner.c run_owner()).
+OWNER = "tfs_owner_{}"
 
 
 def readiness_request(model_name):
@@ -57,6 +74,50 @@ def server_threads(cpus, owners, grpc_min_threads):
     four threads per server CPU but never fewer than grpc_min_threads."""
     compute = max(1, len(cpus) - owners)
     return compute, max(4 * len(cpus), grpc_min_threads)
+
+
+def placement(stock, stack, owners, cpus):
+    """The server's thread roles and their CPUs from the case's CPU roles `cpus`: case.json's
+    "tfs_threads". Every role on the `server` CPUs; on socket-mux variants the owners' CPU base is
+    the first target CPU, and owner k is on target CPU k where OWNER_PINNED (not in a case the stack
+    must refuse, whose target CPUs are fewer than the owners asked for)."""
+    server = list(cpus["server"])
+    roles = dict(process=server, tf_intra_op=server, tf_inter_op=server, grpc=server, other=server)
+    if stock:
+        return dict(role="server", cpu_base=None, owners_pinned_by=None, cpus=dict(roles, owners=None, engine=None))
+    target = list(cpus["target"])
+    if target != list(range(target[0], target[0] + len(target))):
+        raise ValueError(f"the owners' CPUs {target} are not consecutive")
+    pinned = OWNER_PINNED.get(stack) if len(target) == owners else None
+    return dict(role="server", cpu_base=target[0], owners_pinned_by=pinned,
+                cpus=dict(roles, engine=server,
+                          owners={OWNER.format(k): [cpu] for k, cpu in enumerate(target)} if pinned else None))
+
+
+def pin_problems(points, record):
+    """Each point's observed server threads (its "observe" threads: affinity at the window's end and,
+    if it changed, at its beginning) against `record` (placement()): an owner thread allowed any CPU
+    but its own where the owners are pinned, any other thread one outside the process's CPUs, a
+    window without every pinned owner's thread or without thread records."""
+    process, owners = set(record["cpus"]["process"]), record["cpus"]["owners"] or {}
+    problems = []
+    for point in points:
+        window, observed = point["window"], point.get("observe")
+        if not observed or not observed.get("threads"):
+            problems.append(f"{window}: no {PROGRAM} thread was observed")
+            continue
+        seen = set()
+        for row in observed["threads"]:
+            seen.add(row["comm"])
+            allowed = set(owners[row["comm"]]) if row["comm"] in owners else process
+            for affinity in dict.fromkeys((row["affinity"], row.get("affinity_before", row["affinity"]))):
+                if not cpu_set(affinity) <= allowed:
+                    problems.append(f"{window}: {PROGRAM} thread {row['comm']} ({row['tid']}) may run on CPUs "
+                                    f"{affinity}, not only {sorted(allowed)}")
+        missing = [name for name in owners if name not in seen]
+        if missing:
+            problems.append(f"{window}: no {PROGRAM} thread {', '.join(missing)} was observed")
+    return problems
 
 
 def save(path, value):
@@ -98,12 +159,16 @@ class TensorflowServing(GuestPlugin):
                 f"--grpc_max_threads={grpc}"]
         if ctx.native.get("args"):
             argv += ["--", *ctx.native["args"]]
+        threads = placement(stock, ctx.case["stack"], ctx.case["owners"], ctx.cpus)
         env = {} if stock else dict(TFS_ENGINE_OWNERS=str(ctx.case["owners"]),
-                                    TFS_ENGINE_STATS=str(self.stats_file(ctx)), TFS_ENGINE_THREADS=str(compute))
+                                    TFS_ENGINE_STATS=str(self.stats_file(ctx)), TFS_ENGINE_THREADS=str(compute),
+                                    TFS_ENGINE_CPU_BASE=str(threads["cpu_base"]))
         ctx.tfs.update(argv=argv, env=env, cpus=ctx.cpus["server"],
                        threads=dict(tf_intra_op=compute, tf_inter_op=compute,
-                                    engine=None if stock else compute, grpc_max=grpc))
-        return Server(argv, env=env, cpus="server")
+                                    engine=None if stock else compute, grpc_max=grpc),
+                       placement=threads)
+        ctx.case_fields(tfs_threads=threads)
+        return Server(argv, env=env, cpus=threads["role"])
 
     # -- Predict -----------------------------------------------------------
 
@@ -309,10 +374,15 @@ class TensorflowServing(GuestPlugin):
                                    dict(load=name, candidates=spec["candidates"], pool=spec["requests"]),
                                    pending=ctx.config["measure_pending"])
                      for name, spec in ctx.config["loads"].items()]
-        problems = load.sweep(ctx, "tensorflow-serving", ctx.ports[0], workloads)
+        sweep = load.Sweep(ctx, "tensorflow-serving", ctx.ports[0])
+        problems = sweep.sweep(workloads)
         if ctx.server.proc.poll() is not None:
             problems.append(f"the server exited with status {ctx.server.proc.returncode} during the measurement")
-        return problems
+        pins = pin_problems(sweep.points, ctx.tfs["placement"])
+        record = dict(points=len(sweep.points), problems=pins)
+        ctx.measure_results(pins=record)
+        ctx.case_fields(tfs_pins=record)
+        return problems + pins
 
     # -- lifecycle and verdicts --------------------------------------------
 

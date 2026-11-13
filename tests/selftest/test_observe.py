@@ -533,6 +533,29 @@ class HooksTest(unittest.TestCase):
                           fields["switches"]["by_comm"]["Timer"]["wakes_per_request"]), (5.0, None, None))
         json.dumps(fields)
 
+    def test_tf_servings_owner_threads_are_owners(self):
+        # the owner core's tfs_owner_<k> count as owners as Manticore's owner_<k> do: not colocated with
+        # themselves, their preemptions the owners', and the window placed by them
+        self.ctx.native = {}
+        for tid, comm, cpu in ((8, "tfs_owner_0", 0), (9, "tfs_owner_1", 1), (13, "grpc_global_tim", 1)):
+            task(self.proc, 7, tid, comm, 1, 0, 0, cpu=cpu)
+        observer = observe.Observer(FakeSystem(self.tmp, [7]), CLIENT_PCI)
+        state = observer.begin(self.ctx, "w")
+        for tid, comm, cpu, run, voluntary, nonvoluntary in ((8, "tfs_owner_0", 0, 9 * 10 ** 9, 0, 4),
+                                                             (9, "tfs_owner_1", 1, 8 * 10 ** 9, 0, 6),
+                                                             (13, "grpc_global_tim", 1, 2 * 10 ** 6, 10, 0)):
+            task(self.proc, 7, tid, comm, 1, run, 0, cpu=cpu, voluntary=voluntary, nonvoluntary=nonvoluntary)
+        fields, _ = observer.end(self.ctx, "w", state)
+        fields["seconds"] = 10.0
+        _, marks, _ = observer.complete(fields, dict(completed=10, concurrency=1, connections=1, mode="poisson"))
+        self.assertEqual(fields["colocation"]["owners"], ["tfs_owner_0", "tfs_owner_1"])
+        self.assertEqual(fields["colocation"]["cpus"]["1"]["threads"],
+                         [dict(tid=13, comm="grpc_global_tim", run_ns=2 * 10 ** 6)])
+        switches = fields["switches"]
+        self.assertEqual((switches["owners"]["nonvoluntary"], switches["by_comm"]["tfs_owner_0"]["owner"]), (10, True))
+        self.assertEqual((marks["placement"], marks["colocated_ns_per_request"],
+                          marks["owner_involuntary_switches_per_second"]), ("2/2 active", 2 * 10 ** 5, 1.0))
+
     def test_without_an_owner_thread_nothing_is_colocated_but_the_switches_are_counted(self):
         # stock searchd, or a server whose owners have no names of their own
         self.ctx.native = {}

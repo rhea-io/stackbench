@@ -19,8 +19,9 @@ client), not a problem. An open-loop point is never marked client_bound: Xylem's
 its load CPUs busy whatever the load, and its arrival conformance (load.arrival) is what tells
 there whether the client kept up. Each point, either mode, is also marked with its window's
 `placement` signature (placement_of(); the results' summary groups repetitions by it): on ntcp
-its connections per owner, elsewhere how many owner threads were active (Manticore names its
-owner threads; no other server does, and those threads' placement is None, NO_OWNER_THREAD).
+its connections per owner, elsewhere how many owner threads were active (Manticore's and TF
+Serving's socket-mux variants name their owner threads; no other server does, and those threads'
+placement is None, NO_OWNER_THREAD).
 Where a hook before it marked the point's placement (every plugin's owners' accepted connections:
 Manticore's, h2o's, mtd's and memcached's), that one stands and these are recorded beside it,
 ntcp's connections as a cross-check (placed()). Each point, either mode, also gets the server's CPU
@@ -97,9 +98,9 @@ LIMITED = stack_native.LIMITED_COUNTERS
 GAUGES = ("time_wait_connections", "retained_input", "buffer_bytes")
 GROUP = stack_native.GROUP_COUNTERS
 SNAPSHOT_POLL = 0.02
-# Manticore's socket-mux owner threads (comm owner_<k>), and the share of a window one must have
-# run to count as active in its placement.
-OWNER_THREAD = re.compile(r"owner_\d+")
+# The socket-mux owner threads of Manticore (comm owner_<k>) and TF Serving's owner core (tfs_owner_<k>), and the
+# share of a window one must have run to count as active in its placement.
+OWNER_THREAD = re.compile(r"(?:tfs_)?owner_\d+")
 ACTIVE_OWNER = 0.1
 # A thread's context switches in its /proc/<pid>/task/<tid>/status (<kind>_ctxt_switches): a voluntary one
 # is the thread blocking, so each is one wake of it; a nonvoluntary one is the scheduler preempting it.
@@ -107,7 +108,8 @@ SWITCHES = ("voluntary", "nonvoluntary")
 # A thread's counts a window grows.
 COUNTED = ("run_ns", "wait_ns", "timeslices", *(f"{kind}_switches" for kind in SWITCHES))
 # Why the owner threads tell nothing on any other server.
-NO_OWNER_THREAD = "no thread named owner_<k>: only Manticore's socket-mux owners are; elsewhere a hook's placement stands"
+NO_OWNER_THREAD = ("no thread named owner_<k> or tfs_owner_<k>: only Manticore's and TF Serving's socket-mux owners "
+                   "are; elsewhere a hook's placement stands")
 IPV4 = re.compile(r"(\d+\.\d+\.\d+\.\d+):(\d+)")
 
 

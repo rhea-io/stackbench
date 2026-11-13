@@ -4,7 +4,8 @@ statistics rewrites, refusal, flamegraph frames of a canned perf script with the
 tools), and whole cases through the guest's real case phase with a fake server, grpcurl, load
 client and perf (GuestArtifacts and Results: Predict exchanges, loads, statistics, refusal
 log, flamegraph files and case.json fields), and a measured case with a fake Xylem (its gRPC
-workloads)."""
+workloads), the owners' CPUs (placement()) and the check of every measured point's server threads
+against them (pin_problems())."""
 from dataclasses import asdict, replace
 import json
 import os
@@ -22,6 +23,7 @@ from selftest.support import FakeGuest, case_spec, guest_root, perf_script
 
 import case
 from harness import plan as planning, plugins
+import observe
 import profiling
 import stacks
 
@@ -29,10 +31,51 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import tfs_verdicts as verdicts  # noqa: E402
 
+GUEST = case.load_plugin(HERE / "guest.py")
+guest_module = SimpleNamespace(**type(GUEST).server.__globals__)
+
 TOOLS = os.environ.get("STACKBENCH_PROFILE_TOOLS")
 HOST = plugins.load("tensorflow-serving")
 CASES = {c.name: c for c in planning.make_cases(HOST, HOST.variants, [1, 2], flamegraphs=True)}
 GOOD_LOAD = dict(count=20000, errors=0, rps=5000.0, latency_ms=dict(p50=1.0, p90=2.0, p99=3.0, p999=4.0))
+
+
+def place(stack, owners, stock=False):
+    return guest_module.placement(stock, stack, owners, stacks.roles(stack, stacks.native_owners(stack, owners or 1)))
+
+
+LINUX_4 = place("linux", 4)
+
+
+def server_threads(record):
+    """The Observer's thread records (observe.thread_deltas()) of the server placed as `record`
+    (guest.placement()): each pinned owner on its CPU, the main thread, a TF pool thread and a gRPC
+    thread on the process's CPUs."""
+    process = stacks.cpu_list(record["cpus"]["process"])
+    rows = [dict(tid=100 + k, comm=name, affinity=stacks.cpu_list(cpus), state="kept")
+            for k, (name, cpus) in enumerate((record["cpus"]["owners"] or {}).items())]
+    return rows + [dict(tid=97, comm="tensorflow_mode", affinity=process, state="kept"),
+                   dict(tid=98, comm="tf_inter_op", affinity=process, state="kept"),
+                   dict(tid=99, comm="grpcpp_sync_ser", affinity=process, state="kept")]
+
+
+def placed_threads(host_case):
+    """observe.threads(), each thread's comm and affinity as the server of `host_case` placed by
+    guest.placement() would have them: the lowest tids its pinned owners, every other thread on the
+    process's CPUs."""
+    real = observe.threads
+    record = guest_module.placement(host_case.variant.name == "stock", host_case.stack, host_case.owners,
+                                    stacks.roles(host_case.stack, host_case.native_owners))
+    owners = list((record["cpus"]["owners"] or {}).items())
+    process = stacks.cpu_list(record["cpus"]["process"])
+
+    def threads(proc, pids):
+        found = real(proc, pids)
+        for k, key in enumerate(sorted(found, key=lambda key: key[1])):
+            name, cpus = owners[k] if k < len(owners) else (found[key]["comm"], None)
+            found[key] = dict(found[key], comm=name, affinity=stacks.cpu_list(cpus) if cpus else process)
+        return found
+    return threads
 
 
 def tfs_stacks(stock):
@@ -210,6 +253,73 @@ class VerdictTest(unittest.TestCase):
                                                           for f in frames])
 
 
+class PlacementTest(unittest.TestCase):
+    """placement(): every thread role on the server CPUs, owner k on target CPU k where the stack pins it."""
+
+    def test_each_owner_on_its_target_cpu_where_the_stack_pins_it(self):
+        server = list(range(9))
+        for stack, owners, base, pinned_by in (("linux", 4, 0, "TFS_ENGINE_CPU_BASE"), ("ntcp", 4, 0, "ntcp"),
+                                               ("tas", 2, 1, "TFS_ENGINE_CPU_BASE"),
+                                               ("vpp", 2, 0, "TFS_ENGINE_CPU_BASE"), ("caladan", 2, 2, None),
+                                               ("seastar", 2, 0, None)):
+            with self.subTest(stack=stack, owners=owners):
+                record = place(stack, owners)
+                cpus = stacks.roles(stack, stacks.native_owners(stack, owners))
+                self.assertEqual((record["role"], record["cpu_base"], record["owners_pinned_by"]),
+                                 ("server", base, pinned_by))
+                self.assertEqual(record["cpus"]["owners"], None if pinned_by is None else
+                                 {f"tfs_owner_{k}": [cpu] for k, cpu in enumerate(cpus["target"])})
+                for role in ("process", "tf_intra_op", "tf_inter_op", "engine", "grpc", "other"):
+                    self.assertEqual(record["cpus"][role], cpus["server"])
+        self.assertEqual(place("linux", 2, stock=True),
+                         dict(role="server", cpu_base=None, owners_pinned_by=None,
+                              cpus=dict(process=server, tf_intra_op=server, tf_inter_op=server, grpc=server,
+                                        other=server, owners=None, engine=None)))
+        # a refused second owner is asked for (one target CPU): not pinned, the base still the target's
+        refused = place("fstack", 2)
+        self.assertEqual((refused["cpu_base"], refused["owners_pinned_by"], refused["cpus"]["owners"]), (0, None, None))
+
+    def test_the_owners_cpus_must_be_consecutive(self):
+        with self.assertRaisesRegex(ValueError, r"the owners' CPUs \[0, 2\] are not consecutive"):
+            guest_module.placement(False, "linux", 2, dict(target=[0, 2], server=list(range(9))))
+
+
+class PinTest(unittest.TestCase):
+    """pin_problems(): every observed server thread within its role's CPUs."""
+
+    def point(self, rows, window="w"):
+        return dict(window=window, observe=dict(threads=rows))
+
+    def test_threads_on_their_cpus_pass(self):
+        self.assertEqual(guest_module.pin_problems([self.point(server_threads(LINUX_4))], LINUX_4), [])
+        stock = place("linux", None, stock=True)
+        self.assertEqual(guest_module.pin_problems([self.point(server_threads(stock))], stock), [])
+        # owners not pinned by the stack: any server CPU
+        caladan = place("caladan", 2)
+        self.assertEqual(guest_module.pin_problems([self.point([dict(tid=1, comm="tensorflow_mode",
+                                                                     affinity="2-8")])], caladan), [])
+
+    def test_a_thread_outside_its_cpus_is_a_problem(self):
+        rows = server_threads(LINUX_4)
+        # an owner floating over the server CPUs (no CPU base), a gRPC thread on a peer CPU
+        rows[1] = dict(rows[1], affinity="0-8")
+        rows[6] = dict(rows[6], affinity="9")
+        # an affinity that changed in the window counts at both ends
+        rows[2] = dict(rows[2], affinity_before="0-3")
+        self.assertEqual(guest_module.pin_problems([self.point(rows, "one-closed-loop-32")], LINUX_4), [
+            "one-closed-loop-32: tensorflow_model_server thread tfs_owner_1 (101) may run on CPUs 0-8, not only [1]",
+            "one-closed-loop-32: tensorflow_model_server thread tfs_owner_2 (102) may run on CPUs 0-3, not only [2]",
+            "one-closed-loop-32: tensorflow_model_server thread grpcpp_sync_ser (99) may run on CPUs 9, "
+            "not only [0, 1, 2, 3, 4, 5, 6, 7, 8]"])
+
+    def test_a_window_without_an_owner_or_without_threads_is_a_problem(self):
+        rows = [row for row in server_threads(LINUX_4) if row["comm"] not in ("tfs_owner_1", "tfs_owner_3")]
+        self.assertEqual(guest_module.pin_problems([self.point(rows), dict(window="v"), self.point([], "u")], LINUX_4),
+                         ["w: no tensorflow_model_server thread tfs_owner_1, tfs_owner_3 was observed",
+                          "v: no tensorflow_model_server thread was observed",
+                          "u: no tensorflow_model_server thread was observed"])
+
+
 @unittest.skipUnless(TOOLS, "needs STACKBENCH_PROFILE_TOOLS (tests.profileTools, set by tests.selftest)")
 class FlamegraphTest(unittest.TestCase):
     """A canned perf script through the real inferno tools and TF Serving's flamegraph verdict."""
@@ -299,7 +409,7 @@ open(profile["output"]["file"], "w").write(json.dumps(result))
 """
 
 FAKE_SERVER = """#!{python}
-import json, os, signal, socket, sys, time
+import json, os, signal, socket, sys, threading, time
 from pathlib import Path
 # a socket-mux variant's owner core exits with a status on SIGTERM; None: the default action
 on_sigterm = {on_sigterm!r}
@@ -310,6 +420,9 @@ elif on_sigterm is not None:
 argv, env = sys.argv[1:], os.environ
 Path({argv_log!r}).write_text(json.dumps(dict(argv=argv, env={{k: v for k, v in env.items() if k.startswith("TFS_")}})))
 owners = int(env.get("TFS_ENGINE_OWNERS", "0"))
+# a thread per owner beside the main thread, for the Observer
+for _ in range(owners):
+    threading.Thread(target=time.sleep, args=(3600,), daemon=True).start()
 if {refuses!r} and owners > 1:
     time.sleep(1.5)
     print("tfs-engine: cannot start %d owners on {backend}: Invalid argument" % owners, file=sys.stderr, flush=True)
@@ -438,7 +551,14 @@ class CaseTest(unittest.TestCase):
                    on_sigterm=None if name == "stock" else self.sigterm_status)
         return str(variant)
 
-    def run_case(self, name, flamegraph=False, config=None, budget=None, measure=False):
+    def run_case(self, name, flamegraph=False, config=None, budget=None, measure=False, placed=True):
+        """The case through the guest's case phase. In a measured one, the Observer samples the fake
+        server's real threads, which run wherever this test does, none named tfs_owner_<k>: `placed`
+        presents them as the server placed as the plugin says (guest.placement()), the lowest tids as
+        its owners, so that the case's other checks are the ones judged."""
+        if measure and placed:
+            with mock.patch.object(observe, "threads", placed_threads(CASES[name])):
+                return self.run_case(name, flamegraph, config, budget, measure, placed=False)
         host_case = replace(CASES[name], measure=measure)
         stack, owners = host_case.stack, host_case.owners
         out = self.tmp / f"out-{name}"
@@ -474,7 +594,12 @@ class CaseTest(unittest.TestCase):
                                 "--tensorflow_inter_op_parallelism=7", "--grpc_max_threads=64"])
         self.assertEqual(env["TFS_ENGINE_OWNERS"], "2")
         self.assertEqual(env["TFS_ENGINE_THREADS"], "7")
+        # owner k on target CPU k, every other thread on the server CPUs
+        self.assertEqual(env["TFS_ENGINE_CPU_BASE"], "0")
         self.assertEqual(record["server"]["cpus"], stacks.roles("linux", 2)["server"])
+        self.assertEqual(record["fields"]["tfs_threads"], place("linux", 2))
+        self.assertEqual(record["fields"]["tfs_threads"]["cpus"]["owners"], dict(tfs_owner_0=[0], tfs_owner_1=[1]))
+        self.assertNotIn("tfs_pins", record["fields"])
         self.assertEqual(sorted(p.name for p in (out / "case/predict").iterdir()),
                          ["observed-pairs.request.json", "observed-pairs.response.json", "one-user.request.json",
                           "one-user.response.json"])
@@ -530,6 +655,25 @@ class CaseTest(unittest.TestCase):
                           str(guest / "share/stackbench-plugin/predict/ten.bin")])
         self.assertEqual([p["traffic_groups"][0]["max_pending_per_connection"] for p in profiles[:10:2]],
                          [1, 4, 4, 4, 4])
+        # every point's server threads on their CPUs (as run_case() presents them)
+        self.assertEqual(result["pins"], dict(points=10, problems=[]))
+        self.assertEqual(record["fields"]["tfs_pins"], result["pins"])
+        self.assertTrue(all(p["observe"]["threads"] for p in points))
+
+    def test_a_measured_case_with_server_threads_off_their_cpus_fails(self):
+        # the fake server as it is: on this test's CPUs, no owner thread
+        record, out = self.run_case("linux-2", measure=True, placed=False)
+        self.assertFalse(record["passed"])
+        result = json.loads((out / "measure.json").read_text())["results"]
+        self.assertEqual((len(result["points"]), result["problems"]), (10, []))
+        pins = result["pins"]
+        self.assertEqual((pins["points"], record["fields"]["tfs_pins"]), (10, pins))
+        self.assertEqual(record["problems"], pins["problems"])
+        self.assertIn("one-closed-loop-1: no tensorflow_model_server thread tfs_owner_0, tfs_owner_1 was observed",
+                      pins["problems"])
+        process = stacks.roles("linux", 2)["server"]
+        self.assertTrue(any(p.startswith("one-closed-loop-1: tensorflow_model_server thread ") and
+                            p.endswith(f"not only {process}") for p in pins["problems"]), pins["problems"])
 
     def test_an_idle_owner_gets_further_connections(self):
         self.idle_until = 3
@@ -592,6 +736,7 @@ class CaseTest(unittest.TestCase):
         self.assertEqual(self.stop_record(out), dict(signal="SIGTERM", exit_status=-15))
         self.assertNotIn("spread", json.loads((out / "case/tfs.json").read_text()))
         self.assertEqual(self.argv["env"], {})
+        self.assertEqual(record["fields"]["tfs_threads"], place("linux", None, stock=True))
         self.assertIn("--tensorflow_intra_op_parallelism=9", self.argv["argv"])
         self.assertFalse((out / "case/stats.json").exists())
 

@@ -5,6 +5,10 @@ SavedModel's ratings, both loads and the engine's statistics. Real traffic throu
 case logic, but over loopback, not over a VF. Also the validation requests against ML-100K
 (benchmarks/tensorflow-serving/tests/selftest.py test_validation_requests).
 
+The socket-mux server gets no TFS_ENGINE_CPU_BASE here: its owners would pin themselves to the
+guest's owner CPUs 0.., which in the sandbox are the build host's, outside the CPUs the build was
+given.
+
 Runs in the plugin's sandbox test (tests.benchmarks.tensorflow-serving.selftest), which sets
 TFS_VARIANT (.#benchmarks.tensorflow-serving.linux), TFS_STOCK (.stock), TFS_MODEL (.model),
 TFS_CLIENT (.client), TFS_GUEST_ROOT (the plugin's guest root) and TFS_DATASET (ML-100K);
@@ -53,7 +57,15 @@ class LoopbackTest(unittest.TestCase):
                                  paths=dict(variant=variant, roots=dict(guest=ENV["guest_root"], model=ENV["model"],
                                                                         client=ENV["client"])))
         spec["case"].update(name=name, owners=host_case.owners)
-        runner = self.case_module.CaseRunner(spec, system, self.case_module.load_plugin(self.module), out)
+        plugin = self.case_module.load_plugin(self.module)
+        server, self.bases = plugin.server, []
+
+        def unpinned(ctx):
+            found = server(ctx)
+            self.bases.append(found.env.pop("TFS_ENGINE_CPU_BASE", None))
+            return found
+        plugin.server = unpinned
+        runner = self.case_module.CaseRunner(spec, system, plugin, out)
         return runner.run_case(1200), out
 
     def check_served(self, record, out):
@@ -73,6 +85,7 @@ class LoopbackTest(unittest.TestCase):
             with self.subTest(case=name):
                 record, out = self.run_case(name, ENV["variant"])
                 tfs = self.check_served(record, out)
+                self.assertEqual(self.bases, ["0"])
                 stats = json.loads((out / "case/stats.json").read_text())
                 self.assertEqual((stats["backend"], len(stats["owners"])), ("linux", owners))
                 self.assertGreaterEqual(tfs["stats_totals"]["accepted"], 18)
@@ -83,6 +96,7 @@ class LoopbackTest(unittest.TestCase):
     def test_stock_serves_the_model(self):
         record, out = self.run_case("stock", ENV["stock"])
         tfs = self.check_served(record, out)
+        self.assertEqual(self.bases, [None])
         self.assertFalse((out / "case/stats.json").exists())
         # TF Serving dies of SIGTERM: recorded, not judged
         self.assertEqual((tfs["stop"]["signal"], tfs["stop"]["exit_status"]), ("SIGTERM", -15))
