@@ -1423,16 +1423,27 @@ mod tests {
     const CONNECTIONS: usize = 4;
 
     /// An owner at `address` on `wire`, one end of the loopback engine's
-    /// link, whose buffer budget is ntcp's floor of CONNECTIONS and
-    /// `headroom`.
-    fn owner(address: Ipv4Addr, wire: std::os::unix::net::UnixDatagram, headroom: usize) -> Owner {
+    /// link, of CONNECTIONS connections, whose buffer budget is ntcp's floor
+    /// of the `opens` it opens and `headroom`, and whose memory pressure
+    /// begins (and low threshold lies) at that cap: a send limit expands
+    /// with cwnd until the cap itself refuses its ring, where the default
+    /// thresholds (tcp_mem[0] at half the cap) would stop the expansion
+    /// first.
+    fn owner(
+        address: Ipv4Addr,
+        wire: std::os::unix::net::UnixDatagram,
+        opens: usize,
+        headroom: usize,
+    ) -> Owner {
         let mut network = NetworkConfig::new(IpAddr::V4(address), 1500);
         network.tcp.max_connections = CONNECTIONS;
         network.tcp.connection.timebase.units_per_second = 1_000_000_000;
         network.ephemeral_ports = owner::CONNECT_PORTS;
         let wire = Wire(wire);
-        network.tcp.max_buffer_bytes =
-            network.buffer_budget(CONNECTIONS, &wire).unwrap() + headroom;
+        let cap = network.buffer_budget(opens, &wire).unwrap() + headroom;
+        network.tcp.max_buffer_bytes = cap;
+        network.tcp.buffer_pressure_bytes = Some(cap);
+        network.tcp.buffer_low_bytes = Some(cap - 1);
         let now = owner::monotonic_ns();
         let net = Network::new(network, wire, [7; 32], now).unwrap();
         Owner::new(
@@ -1468,12 +1479,15 @@ mod tests {
         far.set_nonblocking(true).unwrap();
         let (server_address, client_address) =
             (Ipv4Addr::new(198, 18, 0, 1), Ipv4Addr::new(198, 18, 0, 2));
-        // Room for the send ring of one connection (2 bytes per byte of its
-        // 64 KiB) and RACK and SACK ledgers of about 1 KiB queued, not for a
-        // full send buffer (70 bytes per byte).
-        let headroom = 2 * 65536 + 70 * 1024;
-        let mut server = owner(server_address, near, headroom);
-        let mut client = owner(client_address, far, CONNECTIONS * 70 * 65536);
+        // The server opens one connection. Room for its send ring at the
+        // initial 64 KiB limit (2 bytes per byte, allocated whole at the
+        // limit) and its per-segment RACK and SACK ledgers (about 9 KB for
+        // 64 KiB queued), not for the ring of a send limit expanded with
+        // cwnd (the 64 KiB ring stays charged beside a new one of 2 bytes
+        // per byte of the new limit).
+        let headroom = 2 * 65536 + 16 * 1024;
+        let mut server = owner(server_address, near, 1, headroom);
+        let mut client = owner(client_address, far, CONNECTIONS, CONNECTIONS * 70 * 65536);
         let stream = libc::SOCK_STREAM | libc::SOCK_NONBLOCK;
         let listener = server.socket_create(libc::AF_INET, stream, 0).unwrap();
         server
@@ -1508,13 +1522,17 @@ mod tests {
         let mut buffer = vec![0u8; 65536];
         let (mut partial, mut refused) = (0, 0);
         while received.len() < data.len() {
-            // Write until the budget refuses: prefixes, then EAGAIN, each
-            // counted as throttled by memory, not by a full send buffer
-            // (64 KiB, which the headroom never lets the queue reach).
+            // Write until EAGAIN. A full send buffer (the limit's room taken)
+            // gives prefixes and EAGAIN as Linux's; once the limit expanded
+            // with cwnd, the budget refuses its larger ring, so a write takes
+            // what the ring holds (a prefix, or EAGAIN), counted as throttled
+            // by memory.
             while sent < data.len() {
                 let offered = &data[sent..data.len().min(sent + 65536)];
                 let throttled = server.counters().memory_throttled_writes;
-                match server.write(accepted, &[offered]) {
+                let result = server.write(accepted, &[offered]);
+                let by_memory = server.counters().memory_throttled_writes > throttled;
+                match result {
                     Ok(n) => {
                         let n = n as usize;
                         assert!(
@@ -1523,18 +1541,17 @@ mod tests {
                             offered.len()
                         );
                         sent += n;
-                        if n < offered.len() {
-                            assert!(server.counters().memory_throttled_writes > throttled);
-                            partial += 1;
-                        }
+                        assert!(!by_memory || n < offered.len(), "a whole write throttled");
+                        partial += usize::from(by_memory);
                     }
                     Err(errno) => {
-                        assert_eq!(errno, libc::EAGAIN, "a write the budget refused");
-                        assert!(server.counters().memory_throttled_writes > throttled);
-                        // Not writable again until the peer's ACKs free
-                        // room: the client has not run since.
-                        assert!(!writable(&mut server, server_epoll), "writable at once");
-                        refused += 1;
+                        assert_eq!(errno, libc::EAGAIN, "a write refused");
+                        if by_memory {
+                            // Not writable again until the peer's ACKs
+                            // free room: the client has not run since.
+                            assert!(!writable(&mut server, server_epoll), "writable at once");
+                            refused += 1;
+                        }
                         break;
                     }
                 }
@@ -1566,7 +1583,7 @@ mod tests {
         assert_eq!(received, data);
         assert!(
             partial > 0 && refused > 0,
-            "{partial} partial writes, {refused} refused"
+            "{partial} partial writes and {refused} refused by memory"
         );
         assert_eq!(server.refusals(), owner::Refusals::default());
     }

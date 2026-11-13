@@ -723,12 +723,19 @@ fn an_owner_whose_memory_share_is_below_its_floor_does_not_start() {
     });
 }
 
-/// Over a stack whose owners share `MEMORY` bytes, owner 0 writes `TOTAL`
-/// bytes to the peer as fast as epoll lets it.
+/// Over a stack whose owner has `MEMORY` bytes (a cap of 1.5 MiB), owner 0
+/// writes `TOTAL` bytes on each of `CONNECTIONS` connections to the peer as
+/// fast as epoll lets it, and closes each once it is written; the peer
+/// reads them all. Each connection is charged about 92 KB at open and its
+/// send ring, 128 KiB, whole at its first write; with per-segment ledgers
+/// that is what a full 64 KiB send buffer holds. Eight open charges and
+/// eight rings pass the cap, so some rings are refused until other
+/// connections close and return theirs.
 #[test]
 fn a_small_memory_share_gives_pressure_and_throttled_writes_never_enomem() {
     const MEMORY: usize = 16 << 20;
-    const TOTAL: usize = 1 << 20;
+    const CONNECTIONS: usize = 8;
+    const TOTAL: usize = 256 * 1024;
     const CHUNK: usize = 64 * 1024;
     let path = status_path("memory");
     let text = LOOPBACK.replace(
@@ -738,51 +745,107 @@ fn a_small_memory_share_gives_pressure_and_throttled_writes_never_enomem() {
             path.display()
         ),
     );
+    // The stream of the connection from local port `port`.
+    let seed = |port: u16| (port % 251) as u8;
     let (ready_tx, ready_rx) = channel();
     let (done_tx, done_rx) = channel();
-    let (counts_tx, counts_rx) = channel();
     pair_config(
         "memory",
         &text,
         move || {
-            let fd = dial(7031, &ready_rx);
-            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            ready_rx.recv().unwrap();
+            let fds: Vec<i32> = (0..CONNECTIONS)
+                .map(|_| {
+                    let fd = tcp_socket(0);
+                    assert_eq!(connect(fd, B, 7031), 0);
+                    assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+                    fd
+                })
+                .collect();
+            let seeds: Vec<u8> = fds.iter().map(|&fd| seed(name(fd, false).1)).collect();
             let epfd = ntcp_mux_epoll_create();
-            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLOUT, 1), 0);
-            let (mut sent, mut partial, mut refused) = (0, 0, 0);
-            while sent < TOTAL {
-                let data: Vec<u8> = (sent..TOTAL.min(sent + CHUNK))
-                    .map(|i| pattern(3, i))
-                    .collect();
-                let n = write(fd, &data);
-                if n == EAGAIN {
-                    refused += 1;
-                    assert_eq!(wait_for(epfd, 1) & EPOLLOUT, EPOLLOUT);
-                    continue;
-                }
-                // Never ENOMEM, nor any other failure: a write the budget
-                // refuses takes what fits.
-                assert!(n > 0, "write: {n} after {sent} bytes");
-                partial += usize::from((n as usize) < data.len());
-                sent += n as usize;
+            for (i, &fd) in fds.iter().enumerate() {
+                assert_eq!(
+                    epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLOUT, i as u64),
+                    0
+                );
             }
-            counts_tx.send((partial, refused)).unwrap();
+            let (mut sent, mut written, start) = (vec![0; CONNECTIONS], 0, Instant::now());
+            while written < CONNECTIONS {
+                assert!(start.elapsed() < PATIENCE, "written {sent:?}");
+                for (_, i) in epoll_wait(epfd, 100) {
+                    let (i, fd) = (i as usize, fds[i as usize]);
+                    let data: Vec<u8> = (sent[i]..TOTAL.min(sent[i] + CHUNK))
+                        .map(|offset| pattern(seeds[i], offset))
+                        .collect();
+                    let n = write(fd, &data);
+                    if n == EAGAIN {
+                        continue;
+                    }
+                    // Never ENOMEM, nor any other failure: a write the
+                    // budget refuses takes what fits.
+                    assert!(n > 0, "write: {n} after {} bytes on {i}", sent[i]);
+                    sent[i] += n as usize;
+                    if sent[i] == TOTAL {
+                        // Its ring returns once the connection is done.
+                        assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_DEL, fd, 0, 0), 0);
+                        assert_eq!(ntcp_mux_close(fd), 0);
+                        written += 1;
+                    }
+                }
+            }
             pump(&done_rx);
             assert_eq!(ntcp_mux_close(epfd), 0);
-            assert_eq!(ntcp_mux_close(fd), 0);
         },
         move || {
-            let fd = serve_one(7031, &ready_tx);
-            let data = read_exact(fd, TOTAL);
-            for (i, &b) in data.iter().enumerate() {
-                assert_eq!(b, pattern(3, i), "byte {i}");
+            let listener = tcp_socket(0);
+            assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, 7031), 0);
+            assert_eq!(ntcp_mux_listen(listener, 16), 0);
+            ready_tx.send(()).unwrap();
+            let epfd = ntcp_mux_epoll_create();
+            let mut streams = Vec::new();
+            for i in 0..CONNECTIONS {
+                let (fd, (ip, port)) = accept(listener, 0);
+                assert!(fd >= 0 && ip == A, "accept: {fd}");
+                assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+                assert_eq!(
+                    epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLIN, i as u64),
+                    0
+                );
+                streams.push((fd, seed(port), Vec::new(), false));
+            }
+            let (mut buffer, start) = (vec![0u8; CHUNK], Instant::now());
+            while !streams.iter().all(|s| s.3) {
+                assert!(start.elapsed() < PATIENCE, "the writer stalled");
+                for (_, i) in epoll_wait(epfd, 100) {
+                    let (fd, _, data, ended) = &mut streams[i as usize];
+                    loop {
+                        let n = read(*fd, &mut buffer);
+                        if n == EAGAIN {
+                            break;
+                        }
+                        assert!(n >= 0, "read: {n}");
+                        if n == 0 {
+                            *ended = true;
+                            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_DEL, *fd, 0, 0), 0);
+                            break;
+                        }
+                        data.extend_from_slice(&buffer[..n as usize]);
+                    }
+                }
+            }
+            for (fd, seed, data, _) in streams {
+                assert_eq!(data.len(), TOTAL);
+                for (i, &b) in data.iter().enumerate() {
+                    assert_eq!(b, pattern(seed, i), "byte {i}");
+                }
+                assert_eq!(ntcp_mux_close(fd), 0);
             }
             done_tx.send(()).unwrap();
-            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_close(epfd), 0);
+            assert_eq!(ntcp_mux_close(listener), 0);
         },
     );
-    let (partial, refused) = counts_rx.recv().unwrap();
-    assert!(partial > 0, "no write was partial ({refused} EAGAIN)");
     let end = status(&path);
     assert_eq!(
         (end["memory_bytes"].as_u64(), &end["memory_source"]),
@@ -807,22 +870,28 @@ fn a_small_memory_share_gives_pressure_and_throttled_writes_never_enomem() {
     );
 }
 
-/// Owners 0 and 1 share one buffer memory. Owner 1 fills a connection's
-/// send buffer to a peer that does not read: its charge (about 4.7 MB) leaves
-/// owner 0, writing to a second peer connection that is not read either,
-/// less than a full send buffer of the cap (memory_cap_for of 76 MiB, about
-/// 7.5 MB; 1 MiB batches): owner 0's writes are throttled and its socket is
-/// not writable. Owner 1 finishes (ntcp_mux_thread_fini): its Network leaves
-/// the group with its charge, and owner 0 becomes writable and writes on,
-/// the peer still not reading. Owner 1 is the one that goes: the loopback
-/// peer sends every frame to owner 0, which hands owner 1 its own.
+/// Owners 0 and 1 share one buffer memory, memory_cap_for of 256 MiB (about
+/// 25.2 MB), which each sees with the other's charge lagging by up to a
+/// batch (1 MiB). A connection that wrote is charged about 232 KB: its open
+/// charge (about 92 KB, mostly its receive ring), its send ring (128 KiB,
+/// whole at its first write) and its per-segment ledgers. Owner 1 fills
+/// ONE connections' send buffers to a peer that does not read (about
+/// 13 MB). Owner 0 opens ZERO connections to it (about 6 MB), then fills
+/// them in turn until the first write of one is refused for memory (by
+/// about its 31st to 45th, at most about 13 MB of its own): its socket is
+/// not writable. Owner 1 finishes (ntcp_mux_thread_fini): its Network
+/// leaves the group with its charge, and owner 0 becomes writable and
+/// writes on, the peer still not reading. Owner 1 is the one that goes: the
+/// loopback peer sends every frame to owner 0, which hands owner 1 its own.
 #[test]
 fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
-    const MEMORY: usize = 76 << 20;
+    const MEMORY: usize = 256 << 20;
     const CHUNK: usize = 64 * 1024;
+    const ONE: usize = 56;
+    const ZERO: usize = 64;
     let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let path = status_path("leave");
-    let text = shared(2, 8, &path).replace(
+    let text = shared(2, 128, &path).replace(
         "\"max_connections\"",
         &format!("\"memory_bytes\": {MEMORY}, \"max_connections\""),
     );
@@ -848,39 +917,51 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
             sent += n as usize;
         }
     };
+    let dial = || {
+        let fd = tcp_socket(0);
+        assert_eq!(connect(fd, B, 7041), 0);
+        assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+        fd
+    };
     std::thread::scope(|s| {
-        // The peer: accepts both connections and reads owner 0's only at
-        // the end.
+        // The peer: accepts every connection and reads the one of owner 0's
+        // that memory throttled, only at the end.
         s.spawn(move || {
             assert_eq!(ntcp_mux_thread_init(2), 0);
             let listener = tcp_socket(0);
             assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, 7041), 0);
-            assert_eq!(ntcp_mux_listen(listener, 16), 0);
+            assert_eq!(ntcp_mux_listen(listener, 128), 0);
             one_listening_tx.send(()).unwrap();
             zero_listening_tx.send(()).unwrap();
-            let (one, _) = accept(listener, 0);
-            let (zero, _) = accept(listener, 0);
-            assert!(one >= 0 && zero >= 0);
-            let sent: usize = pump(&sent_rx);
+            let accepted: Vec<(i32, u16)> = (0..ONE + ZERO)
+                .map(|_| {
+                    let (fd, (_, port)) = accept(listener, 0);
+                    assert!(fd >= 0, "accept: {fd}");
+                    (fd, port)
+                })
+                .collect();
+            let (port, sent): (u16, usize) = pump(&sent_rx);
+            let &(zero, _) = accepted.iter().find(|a| a.1 == port).unwrap();
             let data = read_exact(zero, sent);
             for (i, &b) in data.iter().enumerate() {
                 assert_eq!(b, pattern(5, i), "byte {i} of {sent}");
             }
             read_tx.send(()).unwrap();
             done.wait();
-            for fd in [one, zero, listener] {
+            for (fd, _) in accepted {
                 assert_eq!(ntcp_mux_close(fd), 0);
             }
+            assert_eq!(ntcp_mux_close(listener), 0);
             assert_eq!(ntcp_mux_thread_fini(), 0);
         });
-        // Owner 1 fills its connection, then goes.
+        // Owner 1 fills its connections, then goes.
         s.spawn(move || {
             assert_eq!(ntcp_mux_thread_init(1), 0);
             one_listening_rx.recv().unwrap();
-            let fd = tcp_socket(0);
-            assert_eq!(connect(fd, B, 7041), 0);
-            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
-            assert!(fill(fd, 0) > 0);
+            let fds: Vec<i32> = (0..ONE).map(|_| dial()).collect();
+            for &fd in &fds {
+                assert!(fill(fd, 0) > 0);
+            }
             full_tx.send(()).unwrap();
             pump(&gone_rx);
             assert_eq!(ntcp_mux_thread_fini(), 0);
@@ -890,16 +971,35 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
             assert_eq!(ntcp_mux_thread_init(0), 0);
             zero_listening_rx.recv().unwrap();
             pump(&full_rx);
-            let fd = tcp_socket(0);
-            assert_eq!(connect(fd, B, 7041), 0);
-            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let fds: Vec<i32> = (0..ZERO).map(|_| dial()).collect();
+            // Fill them in turn until one's first write, which allocates
+            // its send ring, is refused for memory: EAGAIN. FIRST fits an
+            // empty send buffer (64 KiB, rounded down to whole segments) and
+            // the ledgers a connection opens with, so memory alone refuses
+            // it.
+            const FIRST: usize = 16 * 1024;
+            let first: Vec<u8> = (0..FIRST).map(|i| pattern(5, i)).collect();
+            let fd = fds
+                .iter()
+                .copied()
+                .find(|&fd| {
+                    let n = write(fd, &first);
+                    if n == EAGAIN {
+                        return true;
+                    }
+                    assert_eq!(n, FIRST as isize, "a first write");
+                    fill(fd, FIRST);
+                    false
+                })
+                .expect("never throttled");
+            let mut before = 0;
             let epfd = ntcp_mux_epoll_create();
             assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLOUT, 1), 0);
             // The peer's stack ACKs what fits its receive window, which
             // frees send storage, until the window is full; then nothing
             // frees room but memory: not writable for 500 ms (several
             // vm_wait retries) while owner 1 holds its memory.
-            let (mut before, start) = (fill(fd, 0), Instant::now());
+            let start = Instant::now();
             while !epoll_wait(epfd, 500).is_empty() {
                 before = fill(fd, before);
                 assert!(start.elapsed() < PATIENCE, "never throttled");
@@ -909,11 +1009,15 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
             let data: Vec<u8> = (before..before + CHUNK).map(|i| pattern(5, i)).collect();
             let n = write(fd, &data);
             assert!(n > 0, "write after owner 1 went: {n}");
-            sent_tx.send(before + n as usize).unwrap();
+            sent_tx
+                .send((name(fd, false).1, before + n as usize))
+                .unwrap();
             pump(&read_rx);
             done.wait();
             assert_eq!(ntcp_mux_close(epfd), 0);
-            assert_eq!(ntcp_mux_close(fd), 0);
+            for fd in fds {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
             assert_eq!(ntcp_mux_thread_fini(), 0);
         });
     });
@@ -922,9 +1026,9 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
         |owner: usize, name: &str| end["members"][owner]["counters"][name].as_u64().unwrap();
     assert!(counter(0, "memory_throttled_writes") > 0);
     assert_eq!(counter(1, "memory_throttled_writes"), 0);
-    // Owner 1's charge when it went was its full send buffer.
+    // Owner 1's charge when it went held every connection's send ring.
     assert!(
-        counter(1, "buffer_bytes") > 4 << 20,
+        counter(1, "buffer_bytes") > ONE as u64 * 2 * 65536,
         "{}",
         counter(1, "buffer_bytes")
     );
