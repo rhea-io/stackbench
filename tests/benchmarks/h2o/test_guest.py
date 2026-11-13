@@ -331,7 +331,7 @@ class MeasureTest(unittest.TestCase):
                                    config=dict(HOST.guest_config(replace(CASES["linux-4"], measure=True), {})),
                                    client_argv=lambda argv, cpus=None: argv, measure_results=self.results,
                                    record_measure_window=lambda name, start, end: self.windows.append(name),
-                                   load_hook=None, h2o={})
+                                   load_hook=None, h2o={}, case=dict(name="linux-4"))
         self.failure = None
 
     def results(self, **fields):

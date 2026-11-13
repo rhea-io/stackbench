@@ -352,6 +352,7 @@ class MeasureTest(unittest.TestCase):
         self.points, self.windows, self.profiles = [], [], []
         self.ctx = SimpleNamespace(work=self.tmp, paths={"roots": dict(guest=str(self.tmp), workload=str(self.tmp),
                                                                         load=str(self.tmp))},
+                                   case=dict(name="linux-4"),
                                    cpus={"peer": [3, 4, 5, 6]}, server_address="198.18.0.1",
                                    config=dict(measure=load.settings(), ports=dict(http=9308),
                                                seconds=dict(request=5), stock=False),
@@ -562,6 +563,7 @@ class MeasureContractTest(unittest.TestCase):
         self.bad_output = None
         self.skip_answer = None
         self.ctx = SimpleNamespace(work=self.tmp, paths={"roots": {k: str(self.tmp) for k in ("guest", "workload", "load")}},
+                                   case=dict(name="linux-4"),
                                    cpus={"peer": [11, 17, 23, 29]}, server_address="198.18.0.9",
                                    config={"measure": load.settings(), "ports": {"http": 9308},
                                            "seconds": {"request": 5}, "stock": False}, client_argv=self.client_argv,
