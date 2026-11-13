@@ -8,7 +8,9 @@ Usage: check_smoke.py BACKEND SERVER MODEL_BASE_PATH LOAD PROTOSET ML_100K_ZIP
   (user, movie) pairs and for one user against 10 movies;
 - short tfs-ranking-load runs have no errors;
 - the stats file names BACKEND and shows both owners accepting connections and
-  moving bytes in both directions, and counts every connection the test made.
+  moving bytes in both directions, and counts every connection the test made;
+- SIGTERM ends the owners and the backend: SERVER exits 0 within 60 s, says so,
+  and its last stats file holds the same.
 """
 
 import base64
@@ -147,6 +149,16 @@ def main(backend, server, model, load, protoset, archive):
             time.sleep(3)
             check_stats(stats, backend, connections)
             assert proc.poll() is None, f"server exited with status {proc.returncode}"
+            # SIGTERM ends the owners, which write the stats file a last time,
+            # and the backend; the process exits 0.
+            proc.send_signal(signal.SIGTERM)
+            status = proc.wait(60)
+            assert status == 0, f"server exited with status {status} after SIGTERM"
+            check_stats(stats, backend, connections)
+            log.seek(0)
+            assert "tfs-owner: SIGTERM: owners and backend ended\n" in log.readlines(), \
+                "no end of the owners and the backend in the server log"
+            print("SIGTERM: exit status 0", flush=True)
         finally:
             if proc.poll() is None:
                 proc.send_signal(signal.SIGTERM)

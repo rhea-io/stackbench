@@ -328,6 +328,76 @@ let
         runHook postInstall
       '';
     };
+
+  # SIGTERM on the ntcp owner core in the sandbox (tests/ntcp_stop.c), over
+  # ntcp's in-process loopback-pair link with 2 and 3 owners on its shared
+  # address and the link's peer as one more owner: the process exits 0,
+  # mux_fini returned 0 and the status file has every owner finished, with
+  # counters; the stats file has every owner's connections.
+  ownerCoreNtcpStop =
+    let
+      stdenv = stdenvFor "ntcp";
+      core = buildOwnerCore { backend = "ntcp"; };
+    in
+    stdenv.mkDerivation {
+      name = "tfs-owner-core-ntcp-stop";
+      src = lib.cleanSource ./engine/tests;
+      nativeBuildInputs = [ pkgs.jq ];
+      dontConfigure = true;
+      buildPhase = ''
+        runHook preBuild
+        read -ra ldflags < ${core}/share/tfs-owner/ldflags
+        cc -std=gnu11 -O1 -g -Wall -Wextra -Werror -I${core}/include \
+          ntcp_stop.c ${core}/lib/libtfs_owner.a "''${ldflags[@]}" -Wl,--wrap=mux_fini -pthread -o ntcp-stop
+        runHook postBuild
+      '';
+      doCheck = true;
+      checkPhase = ''
+        runHook preCheck
+        mkdir -p logs
+        # <owners>
+        stop() {
+          local owners=$1 dir=$TMPDIR/stop-$1 pid rc=0
+          mkdir -p "$dir"
+          echo "{\"io\": \"loopback-pair\", \"address\": \"198.18.0.1\", \"owners\": $owners,
+            \"peer\": \"198.18.0.2\", \"prefix_len\": 24, \"mtu\": 1500, \"max_connections\": 256,
+            \"status\": \"$dir/status.json\"}" > "$dir/ntcp.json"
+          NTCP_MUX_CONFIG=$dir/ntcp.json ./ntcp-stop "$owners" "$dir/stats.json" > "logs/$owners.log" 2>&1 &
+          pid=$!
+          for _ in $(seq 600); do
+            grep -q '^READY ' "logs/$owners.log" && break
+            kill -0 "$pid" 2> /dev/null || break
+            sleep 0.1
+          done
+          grep -q '^READY ' "logs/$owners.log" || { cat "logs/$owners.log"; echo "$owners owners: not ready" >&2; exit 1; }
+          kill -TERM "$pid"
+          wait "$pid" || rc=$?
+          cat "logs/$owners.log"
+          [[ $rc == 0 ]] || { echo "$owners owners: exit status $rc after SIGTERM" >&2; exit 1; }
+          grep -qx 'ntcp-stop: mux_fini 0' "logs/$owners.log"
+          grep -qx 'tfs-owner: SIGTERM: owners and backend ended' "logs/$owners.log"
+          jq -e --argjson owners "$owners" '
+            (.members | length) == $owners + 1 and
+            all(.members[]; .state == "finished" and .counters != null)' "$dir/status.json" > /dev/null
+          jq -e --argjson owners "$owners" '
+            .backend == "ntcp" and (.owners | length) == $owners + 1 and
+            all(.owners[:$owners][]; .connected >= 1) and .owners[$owners].accepted >= $owners' \
+            "$dir/stats.json" > /dev/null
+          echo "PASS ntcp-stop $owners owners and the peer: exit 0, mux_fini 0, $((owners + 1)) members finished" |
+            tee -a "logs/$owners.log"
+        }
+        stop 2
+        stop 3
+        runHook postCheck
+      '';
+      installPhase = ''
+        runHook preInstall
+        mkdir -p "$out"
+        cp -r logs "$out/"
+        grep -h '^PASS' logs/*.log > "$out/summary"
+        runHook postInstall
+      '';
+    };
 in
 {
   ownerCore = { backend }: buildOwnerCore { inherit backend; };
@@ -339,5 +409,6 @@ in
   cxxSources = builtins.path { path = ./engine/cpp; name = "tfs-engine-cxx"; };
   tests = {
     owner-core = ownerCoreTests;
+    owner-core-ntcp-stop = ownerCoreNtcpStop;
   };
 }
