@@ -288,7 +288,10 @@ class FakeProc:
 
 GATE_TOKEN = "ntcp-4-gate-before-stop"
 COUNTERS = {name: 0 for name in (*stacks.native.LIMITED_COUNTERS, *stacks.native.LOSS_COUNTERS,
-                                 *stacks.native.DEVIATION_COUNTERS)}
+                                 *stacks.native.DEVIATION_COUNTERS, *stacks.native.GROUP_COUNTERS,
+                                 *stacks.native.MEMBER_MEMORY_COUNTERS)}
+# The owners' shared buffer memory as the shim records it (stacks/ntcp/src/lib.rs GroupMemory).
+BUFFER_MEMORY = dict(low=1 << 19, pressure=3 << 18, max=1 << 20, batch_bytes=1 << 20)
 
 
 def ntcp_status(owners, state="running", listening=lambda owner: [5353], token=None, counters=lambda owner: {},
@@ -298,13 +301,16 @@ def ntcp_status(owners, state="running", listening=lambda owner: [5353], token=N
     def member(owner):
         found = dict(COUNTERS, **counters(owner))
         finished = state == "finished"
-        return dict(owner=owner, address="198.18.0.1", state=state, max_buffer_bytes=1 << 20, tcp_segmentation=None,
+        refusals = dict(eaddrnotavail=0, emfile=0, enomem=0)
+        return dict(owner=owner, address="198.18.0.1", state=state, max_buffer_bytes=1 << 20,
+                    buffer_floor=1 << 16, tcp_segmentation=None,
                     listening=[] if finished else listening(owner), backlogs={},
-                    counters=found if finished else None, refusals=dict(emfile=0, enomem=0) if finished else None,
+                    counters=found if finished else None, refusals=refusals if finished else None,
                     shim=None, snapshot=None if token is None else dict(token=token, counters=found,
-                                                                        refusals=dict(emfile=0, enomem=0), shim=shim))
+                                                                        refusals=refusals, shim=shim))
     return dict(schema=stacks.native.NTCP_STATUS_SCHEMA, address="198.18.0.1", owners=owners, threads=owners,
                 steering=dict(mode="rss"), tso=dict(requested=True, active=False), flush=flush, lcores=lcores, build={},
+                memory_bytes=24 << 30, memory_source="config", buffer_memory=BUFFER_MEMORY,
                 members=[member(o) for o in range(owners)])
 
 

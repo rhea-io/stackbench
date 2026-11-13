@@ -4,8 +4,9 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
-import selftest.support  # noqa: F401  (paths)
+from selftest.support import GUEST_MEMINFO, GUEST_MEMORY_BYTES
 import stacks
 from stacks import native
 
@@ -127,6 +128,11 @@ class ConfigureTest(unittest.TestCase):
         (self.dpdk / "lib").mkdir(parents=True)
         (self.dpdk / "lib/librte_net_mlx5.so").touch()
         self.paths = dict(backendLibs=str(self.libs), custom_dpdk=str(self.dpdk))
+        meminfo = self.tmp / "meminfo"
+        meminfo.write_text(GUEST_MEMINFO)
+        patch = mock.patch.object(native, "MEMINFO", str(meminfo))
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def configure(self, stack, owners=1, requirements=()):
         out = self.tmp / f"{stack}-{owners}"
@@ -179,8 +185,29 @@ class ConfigureTest(unittest.TestCase):
                 self.assertEqual(config, {"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1",
                                           "owners": owners, "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500,
                                           "cpus": stacks.roles("ntcp", owners)["target"], "max_connections": 1024,
-                                          "status": ntcp.status})
-        self.assertIsNone(self.configure("linux", 4).status)
+                                          "status": ntcp.status, "memory_bytes": GUEST_MEMORY_BYTES})
+                # the guest's memory less its hugepages, read at case start
+                self.assertEqual(ntcp.to_json()["memory"], dict(mem_total=32 << 30, hugepages_total=4096,
+                                                                hugepage_size=2 << 20, memory_bytes=GUEST_MEMORY_BYTES))
+        linux = self.configure("linux", 4)
+        self.assertEqual((linux.status, linux.memory), (None, None))
+
+    def test_ntcp_memory_is_memtotal_less_the_hugepages(self):
+        meminfo = self.tmp / "meminfo-1g"
+        meminfo.write_text("MemTotal:  4194304 kB\nHugePages_Total:  2\nHugepagesize:  1048576 kB\n")
+        self.assertEqual(native.ntcp_memory(meminfo), dict(mem_total=4 << 30, hugepages_total=2,
+                                                           hugepage_size=1 << 30, memory_bytes=2 << 30))
+        for text, why in (("HugePages_Total: 2\nHugepagesize: 2048 kB\n", "MemTotal is not in kB: None"),
+                          ("MemTotal: 4 MB\nHugePages_Total: 2\nHugepagesize: 2048 kB\n", "MemTotal is not in kB"),
+                          ("MemTotal: 4194304 kB\nHugepagesize: 2048 kB\n", "HugePages_Total is not a count"),
+                          ("MemTotal: 4194304 kB\nHugePages_Total: 2 kB\nHugepagesize: 2048 kB\n",
+                           "HugePages_Total is not a count"),
+                          ("MemTotal: 4194304 kB\nHugePages_Total: 2\n", "Hugepagesize is not in kB"),
+                          ("MemTotal: 4194304 kB\nHugePages_Total: 2048\nHugepagesize: 2048 kB\n",
+                           "the hugepages \\(2048 of 2097152 bytes\\) take all of MemTotal")):
+            with self.subTest(text=text), self.assertRaisesRegex(stacks.StackError, why):
+                meminfo.write_text(text)
+                native.ntcp_memory(meminfo)
 
     def test_the_immediate_flush_diagnostic(self):
         # stacks/ntcp/src/config.rs Flush: the default configuration names none, the diagnostic "immediate"
@@ -308,12 +335,20 @@ class ConfigureTest(unittest.TestCase):
                 self.configure(stack)
 
 
+# The owners' shared buffer memory: tcp_init_mem's thresholds of GUEST_MEMORY_BYTES in 1 MiB batches, and an
+# owner's floor of 1024 connections at TSO (stacks/ntcp/src/lib.rs GroupMemory).
+BUFFER_MEMORY = dict(low=1_207_959_552, pressure=1_610_612_736, max=2_415_919_104, batch_bytes=1 << 20)
+BUFFER_FLOOR = 164_560_657
+
+
 def ntcp_status(*members, address="198.18.0.1"):
     """An ntcp-mux-status-v3 object (stacks/ntcp/src/status.rs) with <members>."""
     return {"schema": native.NTCP_STATUS_SCHEMA, "address": address, "owners": len(members),
             "threads": len(members), "steering": {"mode": "rss"}, "tso": {"requested": True, "active": False},
-            "flush": native.NTCP_FLUSH, "lcores": native.NTCP_LCORES,
-            "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=1 << 20,
+            "flush": native.NTCP_FLUSH, "lcores": native.NTCP_LCORES, "memory_bytes": GUEST_MEMORY_BYTES,
+            "memory_source": "config", "buffer_memory": BUFFER_MEMORY,
+            "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=BUFFER_MEMORY["max"],
+                                  buffer_floor=BUFFER_FLOOR,
                                   tcp_segmentation=None, listening=[], backlogs={}, counters=None, refusals=None,
                                   shim=None, snapshot=None), **m)
                         for i, m in enumerate(members)]}
@@ -397,9 +432,11 @@ def finished(refusals=None, final=None, token=TOKEN, shim_counts=None, **counter
     <refusals> and <shim_counts> over quiet defaults; its counters at stop are those, or <final>."""
     counters = dict(dict(handed_off=3, handoffs_received=2, handoffs_dropped=0, redirected=0, redirects_dropped=0,
                          listen_overflows=0, listen_drops=0, time_wait_connections=7, time_wait_overflows=0,
-                         segmented=0, segmentation_refused=0, discarded=1,
+                         segmented=0, segmentation_refused=0, discarded=1, memory_throttled_writes=0,
+                         buffer_bytes=1 << 20, memory_pressure=False, memory_pressures=0, memory_pressure_us=0,
+                         memory_refused_opens=0, memory_refused_growths=0,
                          **{name: 0 for name in native.LOSS_COUNTERS}), **counters)
-    refusals = dict(dict(emfile=0, enomem=0), **(refusals or {}))
+    refusals = dict(dict(emfile=0, enomem=0, eaddrnotavail=0), **(refusals or {}))
     counts = shim_counts or shim()
     return dict(state="finished", refusals=refusals, counters=dict(counters, **(final or {})), shim=counts,
                 snapshot=dict(token=token, counters=counters, refusals=refusals, shim=counts))
@@ -457,13 +494,16 @@ class StatusFileTest(unittest.TestCase):
         quiet = ntcp_status(finished(time_wait_connections=900, discarded=50, listen_overflows=3))
         self.assertEqual(native.status_problems(quiet, TOKEN), [])
         bad = ntcp_status(finished(handoffs_dropped=2), finished(listen_drops=5, listen_overflows=5),
-                          finished(refusals=dict(emfile=1, enomem=3)), dict(state="running"),
-                          finished(redirected=9, redirects_dropped=3))
+                          finished(refusals=dict(emfile=1, enomem=3, eaddrnotavail=2)), dict(state="running"),
+                          finished(redirected=9, redirects_dropped=3), finished(memory_throttled_writes=6),
+                          finished(memory_refused_opens=2))
         self.assertEqual(native.status_problems(bad, TOKEN), [
             "ntcp owner 0: handoffs_dropped = 2", "ntcp owner 1: listen_drops = 5",
-            "ntcp owner 2: 1 calls refused with EMFILE", "ntcp owner 2: 3 calls refused with ENOMEM",
+            "ntcp owner 2: 2 calls refused with EADDRNOTAVAIL", "ntcp owner 2: 1 calls refused with EMFILE",
+            "ntcp owner 2: 3 calls refused with ENOMEM",
             "ntcp owner 3 did not finish (running): no counters",
-            "ntcp owner 3 did not answer the counter snapshot", "ntcp owner 4: redirects_dropped = 3"])
+            "ntcp owner 3 did not answer the counter snapshot", "ntcp owner 4: redirects_dropped = 3",
+            "ntcp owner 5: memory_throttled_writes = 6", "ntcp owner 6: memory_refused_opens = 2"])
         # SYNs redirected to a listening owner, and retransmissions, are only recorded
         lossy = ntcp_status(finished(redirected=12, **{name: 5 for name in native.LOSS_COUNTERS}))
         self.assertEqual((native.status_problems(lossy, TOKEN), native.status_deviations(lossy, TOKEN)), ([], []))
@@ -472,6 +512,51 @@ class StatusFileTest(unittest.TestCase):
         del old["members"][0]["snapshot"]["counters"]["redirects_dropped"]
         with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no \['redirects_dropped'\]"):
             native.status_problems(old, TOKEN)
+        # nor one of a shim before ntcp c703dfa, which counts no memory
+        old = ntcp_status(finished())
+        for name in ("memory_throttled_writes", "memory_pressures"):
+            del old["members"][0]["snapshot"]["counters"][name]
+        with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no "
+                                                       r"\['memory_throttled_writes', 'memory_pressures'\]"):
+            native.status_problems(old, TOKEN)
+        # a shim that took other memory than the configuration's
+        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, memory_bytes=GUEST_MEMORY_BYTES), [])
+        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, memory_bytes=1 << 30),
+                         [f"ntcp's status names memory_bytes {GUEST_MEMORY_BYTES}, the configuration {1 << 30}"])
+
+    def test_buffer_memory_of_the_owners(self):
+        status = ntcp_status({}, dict(state="waiting", max_buffer_bytes=None, buffer_floor=None))
+        self.assertEqual(native.buffer_memory(status), dict(memory_bytes=GUEST_MEMORY_BYTES, memory_source="config",
+                                                            **BUFFER_MEMORY, floors={"0": BUFFER_FLOOR, "1": None}))
+        # loopback-pair's peer, on another address, is no owner of the server's
+        status["members"][1]["address"] = "198.18.0.2"
+        self.assertEqual(list(native.buffer_memory(status)["floors"]), ["0"])
+        old = ntcp_status({})
+        del old["buffer_memory"]
+        with self.assertRaisesRegex(stacks.StackError, "the ntcp status names no memory_bytes and buffer_memory"):
+            native.buffer_memory(old)
+        for memory, source in ((0, "config"), (True, "config"), (GUEST_MEMORY_BYTES, "guess")):
+            with self.subTest(memory=memory, source=source), \
+                    self.assertRaisesRegex(stacks.StackError, "memory_bytes .* is not a size"):
+                native.buffer_memory(dict(ntcp_status({}), memory_bytes=memory, memory_source=source))
+        for change in (dict(low=BUFFER_MEMORY["pressure"]), dict(pressure=BUFFER_MEMORY["max"] + 1),
+                       dict(batch_bytes=0), dict(max=True), dict(batch_bytes=None)):
+            with self.subTest(change=change), \
+                    self.assertRaisesRegex(stacks.StackError, "buffer_memory .* is not low < pressure <= max"):
+                native.buffer_memory(dict(ntcp_status({}), buffer_memory=dict(BUFFER_MEMORY, **change)))
+        old = ntcp_status({})
+        del old["members"][0]["buffer_floor"]
+        with self.assertRaisesRegex(stacks.StackError, "ntcp owner 0: the status names no buffer_floor"):
+            native.buffer_memory(old)
+        # every owner's floor fits the cap; an owner's max_buffer_bytes is the group's
+        fits = BUFFER_MEMORY["max"] // 2
+        self.assertEqual(native.buffer_memory(ntcp_status(dict(buffer_floor=fits), dict(buffer_floor=fits)))["floors"],
+                         {"0": fits, "1": fits})
+        for member in (dict(buffer_floor=fits + 1), dict(max_buffer_bytes=BUFFER_MEMORY["max"] // 2),
+                       dict(buffer_floor=-1), dict(buffer_floor=None)):
+            with self.subTest(member=member), \
+                    self.assertRaisesRegex(stacks.StackError, "ntcp owner 0: buffer_floor .* do not hold together"):
+                native.buffer_memory(ntcp_status(dict(dict(buffer_floor=fits), **member), dict(buffer_floor=fits)))
 
     def test_the_flush_mode_the_shim_took(self):
         # the status names the configuration's mode; an immediate-flush owner defers no write
@@ -537,9 +622,42 @@ class StatusFileTest(unittest.TestCase):
         late = ntcp_status(finished(final=dict(time_wait_overflows=3)), finished(token="older", time_wait_overflows=2))
         self.assertEqual(native.status_deviations(late, TOKEN), [])
         self.assertEqual(native.status_deviations(ntcp_status(finished(time_wait_overflows=2)), None), [])
-        # segmentation counters are only recorded
-        busy = ntcp_status(finished(segmented=500, segmentation_refused=3))
-        self.assertEqual((native.status_problems(busy, TOKEN), native.status_deviations(busy, TOKEN)), ([], []))
+
+    def test_memory_pressure_and_refused_growths_are_a_deviation_not_a_problem(self):
+        # the group's pressure, repeated in every owner, once; an owner's refused growths its own
+        pressure = dict(memory_pressures=2, memory_pressure_us=500)
+        status = ntcp_status(finished(**pressure), finished(memory_refused_growths=7, **pressure),
+                             finished(buffer_bytes=1 << 30, **pressure))
+        self.assertEqual(native.status_problems(status, TOKEN), [])
+        self.assertEqual(native.status_deviations(status, TOKEN), [
+            dict(stack="ntcp", owner=1, counter="memory_refused_growths", value=7),
+            dict(stack="ntcp", scope="group", counter="memory_pressures", value=2)])
+        self.assertEqual(native.memory_counters(status, TOKEN), dict(
+            group=dict(memory_pressure=False, memory_pressures=2, memory_pressure_us=500, memory_pressure_us_spread=0),
+            members=dict(buffer_bytes=(1 << 30) + 2 * (1 << 20), memory_throttled_writes=0, memory_refused_opens=0,
+                         memory_refused_growths=7), notes=[]))
+        self.assertIsNone(native.memory_counters(status, None))
+
+    def test_owners_that_disagree_on_their_groups_pressure_fail_the_case(self):
+        for name, values in (("memory_pressures", (2, 3)), ("memory_pressure", (True, False))):
+            with self.subTest(name=name):
+                status = ntcp_status(finished(**{name: values[0]}), finished(**{name: values[1]}))
+                self.assertEqual(native.status_problems(status, TOKEN), [
+                    f"the counter snapshot: the ntcp owners disagree on their group's {name}: "
+                    f"{{0: {values[0]!r}, 1: {values[1]!r}}}"])
+        # out of pressure the time in it is the group's ended total, the same in every owner
+        apart = ntcp_status(finished(memory_pressure_us=500), finished(memory_pressure_us=400))
+        self.assertEqual(native.status_problems(apart, TOKEN), [
+            "the counter snapshot: the ntcp owners' readings of their group's memory_pressure_us differ by 100: "
+            "{0: 500, 1: 400}"])
+        # in pressure each owner reads it at its own last call: the largest stands, the spread is noted
+        during = ntcp_status(finished(memory_pressure=True, memory_pressure_us=500),
+                             finished(memory_pressure=True, memory_pressure_us=400))
+        self.assertEqual(native.status_problems(during, TOKEN), [])
+        counted = native.memory_counters(during, TOKEN)
+        self.assertEqual((counted["group"]["memory_pressure_us"], counted["group"]["memory_pressure_us_spread"]),
+                         (500, 100))
+        self.assertEqual(len(counted["notes"]), 1)
 
     def test_shim_counts_are_parsed_and_only_recorded(self):
         counts = shim(events={"1": 40, "4": 2, "5-8": 3, "17+": 1}, empty_epoll_waits=5, deferred_writes=9,

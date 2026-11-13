@@ -18,7 +18,9 @@ stopped, or at a measured window's boundaries: request_snapshot(),
 unanswered(), snapshot()) and each listener's backlog as ntcp took it
 (backlogs()), judged once it stopped: problems
 (status_problems()) and deviations (status_deviations()), whether its
-backend segmented TCP (tso()) and which owner a TCP flow belongs to
+backend segmented TCP (tso()), how the owners' shared buffer memory was sized
+(buffer_memory(), from the guest memory ntcp_memory() reads) and what they
+counted of it (memory_counters()), and which owner a TCP flow belongs to
 (flow_owner(), toeplitz()).
 """
 from dataclasses import dataclass, field
@@ -106,6 +108,8 @@ NTCP_OWNER_LCORES = "owners"
 NTCP_SNAPSHOT_SECONDS = 5
 # Each ntcp owner's connection limit (the address admits owners times this).
 NTCP_MAX_CONNECTIONS = 1024
+# Where the guest's memory is read from at case start (ntcp_memory()).
+MEMINFO = "/proc/meminfo"
 
 
 @dataclass
@@ -137,12 +141,14 @@ class Native:
     flush: str = None
     # ntcp's EAL lcores (NTCP_LCORES, NTCP_OWNER_LCORES); None on every other stack.
     lcores: str = None
+    # The guest memory ntcp's buffers are sized from (ntcp_memory()); None on every other stack.
+    memory: dict = None
 
     def to_json(self):
         return dict(stack=self.stack, owners=self.owners, env=self.env, args=self.args, namespace=self.namespace,
                     kernel_address=self.kernel_address, files=self.files, requirements=self.requirements,
                     settings=self.settings, status=self.status, diagnostic=self.diagnostic, flush=self.flush,
-                    lcores=self.lcores,
+                    lcores=self.lcores, memory=self.memory,
                     daemon=None if self.daemon is None else dict(argv=self.daemon.argv, cpus=self.daemon.cpus))
 
 
@@ -165,7 +171,34 @@ def half_close_timers(stack, requirements):
     return {VPP_TCP_STATES[name]: seconds for name, seconds in tcp.items()}
 
 
-def configure(stack, owners, out, paths, server_interface, port, requirements=(), diagnostic=None):
+def ntcp_memory(meminfo):
+    """The memory ntcp's TCP buffers may use in the guest whose /proc/meminfo is <meminfo>, read at case
+    start: MemTotal less the hugepage reservation (HugePages_Total x Hugepagesize, which DPDK takes), as the
+    free buffer pages Linux's tcp_init_mem sizes tcp_mem from. dict(mem_total=, hugepages_total=,
+    hugepage_size=, memory_bytes=), in bytes but for hugepages_total (pages). The shim gives its owners, as
+    one group, tcp_init_mem's thresholds of memory_bytes (stacks/ntcp/src/lib.rs GroupMemory). Raises
+    StackError for a meminfo without the three fields in their units, or with nothing left beside the
+    hugepages."""
+    fields = {}
+    for line in Path(meminfo).read_text().splitlines():
+        name, _, value = line.partition(":")
+        fields[name.strip()] = value.split()
+
+    def field(name, unit):
+        value = fields.get(name)
+        require(value is not None and len(value) == (2 if unit else 1) and value[0].isdigit()
+                and (not unit or value[1] == unit),
+                f"{meminfo}: {name} is not {'a count' if not unit else 'in ' + unit}: {value!r}")
+        return int(value[0])
+    total, pages, size = field("MemTotal", "kB") * 1024, field("HugePages_Total", None), \
+        field("Hugepagesize", "kB") * 1024
+    memory = total - pages * size
+    require(memory > 0, f"{meminfo}: the hugepages ({pages} of {size} bytes) take all of MemTotal {total}")
+    return dict(mem_total=total, hugepages_total=pages, hugepage_size=size, memory_bytes=memory)
+
+
+def configure(stack, owners, out, paths, server_interface, port, requirements=(), diagnostic=None,
+              meminfo=None):
     """The native configuration of <stack> for <owners> owners (a refusal case's
     count is clamped to the supported one: the server must refuse by itself),
     written into <out>. <paths> holds the variant's passthru store paths
@@ -173,7 +206,8 @@ def configure(stack, owners, out, paths, server_interface, port, requirements=()
     interface, <port> the plugin's first listen port, <requirements> the
     plugin's workload requirements (stacks.REQUIREMENTS names), <diagnostic>
     the run's diagnostic (stacks.DIAGNOSTICS, None: none), refused for a
-    stack it does not apply to."""
+    stack it does not apply to. ntcp's buffers are sized from the memory of
+    the guest whose /proc/meminfo is <meminfo> (ntcp_memory(); None: MEMINFO)."""
     diagnostic = stack_diagnostic(diagnostic, stack)
     settings = required_settings(stack, requirements)
     workers = native_owners(stack, owners)
@@ -270,10 +304,11 @@ gateway={CLIENT_ADDRESS}
         native.flush = NTCP_IMMEDIATE if immediate else NTCP_FLUSH
         shim = settings.get("shim", {})
         native.lcores = shim.get("lcores", NTCP_LCORES)
+        native.memory = ntcp_memory(meminfo or MEMINFO)
         config = write("ntcp.json", json.dumps(dict(
             io="dpdk", pci=SERVER_PCI, address=SERVER_ADDRESS, owners=workers, prefix_len=PREFIX,
             gateway=CLIENT_ADDRESS, mtu=1500, cpus=roles(stack, workers)["target"],
-            max_connections=NTCP_MAX_CONNECTIONS, status=native.status)
+            max_connections=NTCP_MAX_CONNECTIONS, status=native.status, memory_bytes=native.memory["memory_bytes"])
             | (dict(flush=NTCP_IMMEDIATE) if immediate else {}) | shim) + "\n")
         native.env["NTCP_MUX_CONFIG"] = config
     elif stack == "gvisor":
@@ -370,6 +405,85 @@ def backlogs(status):
                 f"{owner}: backlogs {taken!r} are not all non-negative integers")
         found[str(member["owner"])] = dict(taken)
     return found
+
+
+def buffer_memory(status):
+    """How the shim of <status> sized its owners' buffer memory (a shim at ntcp c703dfa,
+    stacks/ntcp/src/lib.rs GroupMemory): dict(memory_bytes=, memory_source=, low=, pressure=, max=,
+    batch_bytes=, floors={owner: floor}), an owner's floor None until it started. memory_bytes is the memory
+    the stack may use (memory_source "config": the configuration's; "host": loopback-pair's host memory);
+    low, pressure and max are what Linux's tcp_init_mem gives it (ntcp's memory_cap_for: where memory
+    pressure ends and begins, and the cap), which the owners share as one group, each publishing its charge
+    batch_bytes at a time; an owner's floor is ntcp's buffer_budget of its max_connections, what admits them
+    at their open charge. Raises StackError for a status without them, as of a shim before c703dfa, or
+    whose numbers do not hold together (low < pressure <= max, a batch, every owner's max_buffer_bytes the
+    group's max, which holds every owner's floor)."""
+    require(all(key in status for key in ("memory_bytes", "memory_source", "buffer_memory")),
+            "the ntcp status names no memory_bytes and buffer_memory (a shim before ntcp c703dfa)")
+    size = lambda b: isinstance(b, int) and not isinstance(b, bool) and b >= 0
+    require(size(status["memory_bytes"]) and status["memory_bytes"] > 0
+            and status["memory_source"] in ("config", "host"),
+            f"the ntcp status's memory_bytes {status['memory_bytes']!r} ({status['memory_source']!r}) is not a size")
+    group = status["buffer_memory"]
+    require(isinstance(group, dict) and set(group) == {"low", "pressure", "max", "batch_bytes"}
+            and all(size(b) for b in group.values()) and group["low"] < group["pressure"] <= group["max"]
+            and group["batch_bytes"] > 0,
+            f"the ntcp status's buffer_memory {group!r} is not low < pressure <= max and a batch")
+    owners = owners_of(status)
+    floors = {}
+    for member in owners:
+        owner = f"ntcp owner {member['owner']}"
+        require("buffer_floor" in member, f"{owner}: the status names no buffer_floor (a shim before ntcp c703dfa)")
+        floor, budget = member["buffer_floor"], member["max_buffer_bytes"]
+        require((floor is None and budget is None)
+                or (size(floor) and budget == group["max"] and floor * len(owners) <= group["max"]),
+                f"{owner}: buffer_floor {floor!r} and max_buffer_bytes {budget!r} do not hold together with "
+                f"the {len(owners)} owners' cap {group['max']}")
+        floors[str(member["owner"])] = floor
+    return dict(memory_bytes=status["memory_bytes"], memory_source=status["memory_source"], **group, floors=floors)
+
+
+def group_counters(counters, whose):
+    """The GROUP_COUNTERS of the owners whose snapshot counters are <counters> ({owner: counters}), which
+    ntcp keeps once for the owners' shared buffer memory and repeats in every owner (ntcp c703dfa): read
+    once, never summed. Returns (dict(memory_pressure=, memory_pressures=, memory_pressure_us=,
+    memory_pressure_us_spread=), problems, notes). The pressure state and its entries must be the same in
+    every owner, a disagreement a problem of <whose>. The time in pressure is each owner's reading of the
+    group's at its own last call, so owners asked at different moments while the group is in pressure
+    differ: then the largest stands and their spread is noted; out of pressure they must be equal."""
+    if not counters:
+        return None, [], []
+    values = {name: {owner: c[name] for owner, c in counters.items()} for name in GROUP_COUNTERS}
+    problems, notes = [], []
+    for name in ("memory_pressure", "memory_pressures"):
+        if len(set(values[name].values())) > 1:
+            problems.append(f"{whose}: the ntcp owners disagree on their group's {name}: {values[name]}")
+    times = values["memory_pressure_us"]
+    spread = max(times.values()) - min(times.values())
+    if spread:
+        line = f"{whose}: the ntcp owners' readings of their group's memory_pressure_us differ by {spread}: {times}"
+        (notes if any(values["memory_pressure"].values()) else problems).append(line)
+    return dict(memory_pressure=any(values["memory_pressure"].values()),
+                memory_pressures=max(values["memory_pressures"].values()), memory_pressure_us=max(times.values()),
+                memory_pressure_us_spread=spread), problems, notes
+
+
+def memory_counters(status, token):
+    """The memory counters of a stopped server's <status> in its owners' snapshots answering <token>:
+    dict(group=group_counters()'s, members=the sum over the owners of MEMBER_MEMORY_COUNTERS, notes=),
+    None without any answer."""
+    counters = answered(status, token)
+    if not counters:
+        return None
+    group, _, notes = group_counters(counters, "the counter snapshot")
+    return dict(group=group, members={name: sum(c[name] for c in counters.values()) for name in MEMBER_MEMORY_COUNTERS},
+                notes=notes)
+
+
+def answered(status, token):
+    """{owner: snapshot counters} of the owners of <status> whose snapshot answers <token>."""
+    return {member["owner"]: member["snapshot"]["counters"] for member in owners_of(status)
+            if token is not None and member["snapshot"] and member["snapshot"]["token"] == token}
 
 
 def request_snapshot(native, token):
@@ -501,18 +615,23 @@ def events_at_least(events_per_wait, least):
     return sum(events_per_wait[bucket] for bucket, (first, _) in NTCP_EVENT_BUCKETS.items() if first >= least)
 
 
-def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES):
+def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES, memory_bytes=None):
     """Problems of a stopped server's <status>, whose owners were asked for a
     counter snapshot with <token> (None: never asked) before it was stopped and
     whose configuration named the flush mode <flush> (Native.flush) and the EAL
-    lcores <lcores> (Native.lcores): a status that names another mode or other
-    lcores (the shim did not take the configuration's), an
+    lcores <lcores> (Native.lcores), and, unless None, the memory <memory_bytes>
+    (Native.memory): a status that names another mode, other lcores or other
+    memory (the shim did not take the configuration's), an
     immediate-flush owner whose snapshot counts deferred writes, an
     owner that did not finish, or did not answer, and, in its snapshot, handoffs
     dropped, SYNs dropped beyond the share's redirected flows (redirects_dropped),
+    writes that took fewer bytes than offered, or none, because ntcp's buffer
+    budget refused their send storage (memory_throttled_writes, ntcp 3a78553),
+    opens it refused for memory (memory_refused_opens, ntcp e1664ba),
     what a listener dropped for lack of room (listen_drops: SYNs its full SYN
     queue, a connection slot or the buffer budget refused, and listen_overflows)
-    and calls the shim refused for room (EMFILE, ENOMEM): any of them
+    and calls the shim refused for room (EMFILE, ENOMEM, EADDRNOTAVAIL), and owners
+    that disagree on their group's memory pressure (group_counters()): any of them
     invalidates the case. listen_overflows alone, the SYNs and handshakes' last
     ACKs a full accept queue dropped (ntcp e5f309e: the child stays half-open and
     completes on the peer's next ACK), is only recorded; each is also in
@@ -527,6 +646,9 @@ def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES):
         problems.append(f"ntcp's status names flush mode {status.get('flush')!r}, the configuration {flush!r}")
     if status.get("lcores") != lcores:
         problems.append(f"ntcp's status names EAL lcores {status.get('lcores')!r}, the configuration {lcores!r}")
+    if memory_bytes is not None and status.get("memory_bytes") != memory_bytes:
+        problems.append(f"ntcp's status names memory_bytes {status.get('memory_bytes')!r}, the configuration "
+                        f"{memory_bytes!r}")
     for member in owners_of(status):
         owner = f"ntcp owner {member['owner']}"
         if member["state"] != "finished" or member["counters"] is None or member["refusals"] is None:
@@ -536,7 +658,8 @@ def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES):
             problems.append(f"{owner} did not answer the counter snapshot")
             continue
         counters, refusals = snapshot["counters"], snapshot["refusals"]
-        missing = [name for name in (*LIMITED_COUNTERS, *LOSS_COUNTERS) if name not in counters]
+        missing = [name for name in (*LIMITED_COUNTERS, *LOSS_COUNTERS, *DEVIATION_COUNTERS, *GROUP_COUNTERS)
+                   if name not in counters]
         require(not missing, f"{owner}: the counter snapshot has no {missing}")
         for name in LIMITED_COUNTERS:
             if counters[name]:
@@ -548,15 +671,20 @@ def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES):
             deferred = shim_counts(snapshot["shim"], f"{owner}'s snapshot")["deferred_writes"]
             if deferred:
                 problems.append(f"{owner}: {deferred} writes deferred with flush {NTCP_IMMEDIATE!r}")
+    problems += group_counters(answered(status, token), "the counter snapshot")[1]
     return problems
 
 
 # ntcp counters that, above zero, invalidate the case (or, grown in a measured
 # window, its point): handoffs dropped, SYNs of an owner's share dropped because
-# redirected_flows of them were held by other owners (ntcp 46ce18d), and what a
+# redirected_flows of them were held by other owners (ntcp 46ce18d), what a
 # listener dropped for room (listen_drops, listen_overflows included; that one
-# alone is only recorded).
-LIMITED_COUNTERS = ("handoffs_dropped", "redirects_dropped", "listen_drops")
+# alone is only recorded), writes the buffer budget throttled
+# (memory_throttled_writes, ntcp 3a78553: partial or EAGAIN for want of memory,
+# not of send buffer) and opens it refused (memory_refused_opens, ntcp e1664ba):
+# the owners' memory, not the client's pace, limited the case.
+LIMITED_COUNTERS = ("handoffs_dropped", "redirects_dropped", "listen_drops", "memory_throttled_writes",
+                    "memory_refused_opens")
 # ntcp's loss and retransmission counters (ntcp 374013c, after Linux's MIB),
 # cumulative per owner: only recorded.
 LOSS_COUNTERS = ("retransmitted_segments", "timeout_retransmitted_segments", "timeouts", "loss_probes",
@@ -567,19 +695,38 @@ LOSS_COUNTERS = ("retransmitted_segments", "timeout_retransmitted_segments", "ti
 # ideal behaviour but do not invalidate it: time_wait_overflows counts released
 # connections closed without TIME-WAIT because ntcp already kept its
 # max_time_wait records (Linux's TCPTimeWaitOverflow, which Linux counts and
-# lives with as well).
-DEVIATION_COUNTERS = ("time_wait_overflows",)
+# lives with as well); and memory_refused_growths, storage growths refused (by the
+# cap, pressure or the allocator; ntcp e1664ba), an owner's own.
+DEVIATION_COUNTERS = ("time_wait_overflows", "memory_refused_growths")
+# ntcp's counters of the owners' shared buffer memory (ntcp c703dfa), the same in every owner: under
+# pressure now, entries into pressure (Linux's TCPMemoryPressures) and the time in it. Read once
+# (group_counters()), never summed.
+GROUP_COUNTERS = ("memory_pressure", "memory_pressures", "memory_pressure_us")
+# ntcp's memory counters that are each owner's own, summed over the owners (buffer_bytes, the bytes an owner
+# charged now, a level).
+MEMBER_MEMORY_COUNTERS = ("buffer_bytes", "memory_throttled_writes", "memory_refused_opens", "memory_refused_growths")
+# The counters that, above zero, show the owners were constrained by their memory without a write or open
+# refused for it: an owner's refused growths and the group's entries into pressure. A deviation of the case
+# (status_deviations()) and of a measured window, whose point they mark memory_constrained
+# (guest/agent/observe.py); neither invalidates it.
+MEMORY_CONSTRAINED = ("memory_refused_growths", "memory_pressures")
 
 
 def status_deviations(status, token):
     """The deviations of a stopped server's <status>, recorded with the case but
     no problem: one dict(stack="ntcp", owner=, counter=, value=) per owner and
-    DEVIATION_COUNTERS counter above zero in its snapshot answering <token>.
-    Owners without one have none (status_problems() fails them)."""
-    return [dict(stack="ntcp", owner=member["owner"], counter=name, value=snapshot["counters"][name])
-            for member in owners_of(status)
-            for snapshot in [member["snapshot"]] if token is not None and snapshot and snapshot["token"] == token
-            for name in DEVIATION_COUNTERS if snapshot["counters"][name]]
+    DEVIATION_COUNTERS counter above zero in its snapshot answering <token>, and
+    one dict(stack="ntcp", scope="group", counter="memory_pressures", value=) if
+    the owners' group entered memory pressure. Owners without one have none
+    (status_problems() fails them)."""
+    counters = answered(status, token)
+    deviations = [dict(stack="ntcp", owner=owner, counter=name, value=found[name])
+                  for owner, found in counters.items() for name in DEVIATION_COUNTERS if found[name]]
+    group = group_counters(counters, "the counter snapshot")[0]
+    if group and group["memory_pressures"]:
+        deviations.append(dict(stack="ntcp", scope="group", counter="memory_pressures",
+                               value=group["memory_pressures"]))
+    return deviations
 
 
 def tso(status):

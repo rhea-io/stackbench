@@ -12,8 +12,8 @@ import time
 import unittest
 from unittest import mock
 
-from selftest.support import (CLIENT_IRQS, SERVER_IRQS, TESTS, FakeGuest, case_spec, guest_root, interrupts,
-                               mlx5_lines)
+from selftest.support import (CLIENT_IRQS, GUEST_MEMORY_BYTES, SERVER_IRQS, TESTS, FakeGuest, case_spec, guest_root,
+                               interrupts, mlx5_lines)
 
 import case
 import plugin
@@ -180,30 +180,39 @@ flush = os.environ.get("FAKE_FLUSH") or config.get("flush", "deferred")
 deferred = int(os.environ.get("FAKE_DEFERRED") or (0 if flush == "immediate" else 2))
 # The EAL lcores the shim takes from its configuration, unless FAKE_LCORES overrides them.
 lcores = os.environ.get("FAKE_LCORES") or config.get("lcores", "main")
-members = [dict(owner=i, address=config["address"], state="waiting", max_buffer_bytes=None, tcp_segmentation=None,
-                listening=[], backlogs={}, counters=None, refusals=None, shim=None, snapshot=None)
+members = [dict(owner=i, address=config["address"], state="waiting", max_buffer_bytes=None, buffer_floor=None,
+                tcp_segmentation=None, listening=[], backlogs={}, counters=None, refusals=None, shim=None,
+                snapshot=None)
            for i in range(owners)]
 shim = dict(epoll_waits=3, empty_epoll_waits=1, deferred_writes=deferred, deferred_flushes=min(deferred, 1), aborts=0,
             wait_ns=900, spin_ns=600, drives_flush=4, drives_service=5, polls_empty=2, run_ns=1000,
             events_per_wait={"1": 2, "2": 0, "3": 0, "4": 1, "5-8": 0, "9-16": 0, "17+": 0})
+# Keys sorted, as the shim's serde_json writes them.
+refusals = dict(eaddrnotavail=0, emfile=0, enomem=0)
+# The memory the shim takes from its configuration, unless FAKE_MEMORY overrides it, and tcp_init_mem's
+# thresholds of it, which the owners share (in 4 KiB pages: limit / 16, low 3/4 of it, max twice low).
+memory_bytes = int(os.environ.get("FAKE_MEMORY") or config["memory_bytes"])
+limit = memory_bytes // 4096 // 16
+group = dict(low=limit // 4 * 3 * 4096, pressure=limit * 4096, max=limit // 4 * 6 * 4096, batch_bytes=1 << 20)
 build = dict(profile="release", opt_level="3", debug=False, debug_level="0", debug_assertions=False)
 def write():
     status = dict(schema="ntcp-mux-status-v3", address=config["address"], owners=owners, threads=owners,
                   steering=dict(mode="rss"), tso=dict(requested=True, active=False), build=build, flush=flush,
-                  lcores=lcores, members=members)
+                  lcores=lcores, max_connections_per_owner=config["max_connections"],
+                  memory_bytes=memory_bytes, memory_source="config", buffer_memory=group, members=members)
     with open(config["status"] + ".tmp", "w") as f:
         json.dump(status, f)
     os.replace(config["status"] + ".tmp", config["status"])
 def stop(*_):
     for m in members:
-        m.update(state="finished", listening=[], backlogs={}, counters=final, refusals=dict(emfile=0, enomem=0),
+        m.update(state="finished", listening=[], backlogs={}, counters=final, refusals=refusals,
                  shim=shim)
     write()
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
 write()
 for m in members:
-    m.update(state="running", max_buffer_bytes=1 << 20)
+    m.update(state="running", max_buffer_bytes=group["max"], buffer_floor=1 << 20)
 for m in members[:-1]:
     m.update(listening=[port], backlogs={str(port): 128})
 write()
@@ -217,14 +226,16 @@ while True:
         token = open(request).read().strip()
         if any((m["snapshot"] or {}).get("token") != token for m in members):
             for m in members:
-                m["snapshot"] = dict(token=token, counters=counters, refusals=dict(emfile=0, enomem=0), shim=shim)
+                m["snapshot"] = dict(token=token, counters=counters, refusals=refusals, shim=shim)
             write()
     time.sleep(0.01)
 """
 COUNTERS = dict(received=10, transmitted=10, discarded=0, backend_backpressure=0, handed_off=1,
                 handoffs_received=1, handoffs_dropped=0, redirected=0, redirects_dropped=0, listen_overflows=0,
                 listen_drops=0, time_wait_connections=4, time_wait_overflows=0, segmented=0, segmentation_refused=0,
-                retained_input=0, **{name: 0 for name in case.stack_native.LOSS_COUNTERS})
+                retained_input=0, memory_throttled_writes=0, buffer_bytes=4096, memory_pressure=False,
+                memory_pressures=0, memory_pressure_us=0, memory_refused_opens=0, memory_refused_growths=0,
+                **{name: 0 for name in case.stack_native.LOSS_COUNTERS})
 
 
 class NtcpStatusTest(CaseTestBase):
@@ -241,11 +252,11 @@ class NtcpStatusTest(CaseTestBase):
             return super().ready(ctx)
 
     def run_ntcp(self, guest_plugin, late=0.3, budget=None, final=None, answer=True, diagnostic=None, flush="",
-                 deferred="", lcores="", requirements=(), **counters):
+                 deferred="", lcores="", memory="", requirements=(), **counters):
         self.hugepages("ntcp")
         fake = dict(FAKE_PORT="7007", FAKE_LATE=str(late), FAKE_COUNTERS=json.dumps(dict(COUNTERS, **counters)),
                     FAKE_FINAL=json.dumps(final or {}), FAKE_ANSWER="1" if answer else "0", FAKE_FLUSH=flush,
-                    FAKE_DEFERRED=str(deferred), FAKE_LCORES=lcores)
+                    FAKE_DEFERRED=str(deferred), FAKE_LCORES=lcores, FAKE_MEMORY=str(memory))
         os.environ.update(fake)
         self.addCleanup(lambda: [os.environ.pop(k, None) for k in fake])
         spec = case_spec("ntcp", 4, ports=(7007,), budget=budget, requirements=requirements)
@@ -267,6 +278,20 @@ class NtcpStatusTest(CaseTestBase):
         self.assertEqual(record["known_limitations"], list(stacks.KNOWN_LIMITATIONS["ntcp"]))
         self.assertEqual(record["tso"], dict(requested=True, active=False, owners={str(o): False for o in range(4)}))
         self.assertEqual(record["deviations"], [])
+        # the guest memory ntcp's buffers are sized from, and how the shim sized each owner's share
+        self.assertEqual(record["native"]["memory"], dict(mem_total=32 << 30, hugepages_total=4096,
+                                                          hugepage_size=2 << 20, memory_bytes=GUEST_MEMORY_BYTES))
+        config = json.loads(Path(record["native"]["env"]["NTCP_MUX_CONFIG"]).read_text())
+        self.assertEqual(config["memory_bytes"], GUEST_MEMORY_BYTES)
+        memory = record["buffer_memory"]
+        self.assertEqual((memory["memory_bytes"], memory["memory_source"]), (GUEST_MEMORY_BYTES, "config"))
+        self.assertEqual((memory["max"], memory["batch_bytes"]), (2_415_919_104, 1 << 20))
+        self.assertEqual(memory["floors"], {str(o): 1 << 20 for o in range(4)})
+        # the group's memory counters once, the owners' own summed
+        self.assertEqual(record["memory"], dict(
+            group=dict(memory_pressure=False, memory_pressures=0, memory_pressure_us=0, memory_pressure_us_spread=0),
+            members=dict(buffer_bytes=4 * 4096, memory_throttled_writes=0, memory_refused_opens=0,
+                         memory_refused_growths=0), notes=[]))
         # the owners' counters were asked for before the server was stopped, and every owner answered
         snapshot = record["counter_snapshot"]
         self.assertEqual((snapshot["token"], snapshot["unanswered"]), (f"{record['name']}-before-stop", []))
@@ -348,6 +373,23 @@ class NtcpStatusTest(CaseTestBase):
         self.assertEqual(record["deviations"], [dict(stack="ntcp", owner=o, counter="time_wait_overflows", value=7)
                                                 for o in range(4)])
 
+    def test_memory_pressure_and_refused_growths_are_recorded_deviations_that_pass(self):
+        record = self.run_ntcp(self.Probing(), late=0, memory_pressures=2, memory_refused_growths=9,
+                               memory_pressure=True)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(record["deviations"], [dict(stack="ntcp", owner=o, counter="memory_refused_growths", value=9)
+                                                for o in range(4)]
+                         + [dict(stack="ntcp", scope="group", counter="memory_pressures", value=2)])
+        # the group's entries once, not summed over the owners
+        self.assertEqual(record["memory"]["group"]["memory_pressures"], 2)
+        self.assertEqual(record["memory"]["members"]["memory_refused_growths"], 4 * 9)
+
+    def test_a_shim_that_did_not_take_the_memory_fails_the_case(self):
+        record = self.run_ntcp(self.Probing(), late=0, memory=1 << 30)
+        self.assertFalse(record["passed"])
+        self.assertIn(f"ntcp's status names memory_bytes {1 << 30}, the configuration {GUEST_MEMORY_BYTES}",
+                      record["problems"])
+
     def test_listen_overflows_alone_are_recorded_and_pass(self):
         # a handshake's last ACK a full accept queue held back (ntcp e5f309e) is an overflow; listen_drops,
         # which counts it too, is what fails a case
@@ -357,10 +399,13 @@ class NtcpStatusTest(CaseTestBase):
         self.assertEqual({m["snapshot"]["counters"]["listen_overflows"] for m in members}, {3})
         self.assertEqual(record["deviations"], [])
 
-    def test_dropped_handoffs_redirects_and_listen_drops_fail_the_case(self):
-        record = self.run_ntcp(self.Probing(), late=0, handoffs_dropped=2, listen_drops=1, redirects_dropped=3)
+    def test_dropped_handoffs_redirects_listen_drops_and_memory_refusals_fail_the_case(self):
+        record = self.run_ntcp(self.Probing(), late=0, handoffs_dropped=2, listen_drops=1, redirects_dropped=3,
+                               memory_throttled_writes=5, memory_refused_opens=6)
         self.assertFalse(record["passed"])
         for owner in range(4):
+            self.assertIn(f"ntcp owner {owner}: memory_throttled_writes = 5", record["problems"])
+            self.assertIn(f"ntcp owner {owner}: memory_refused_opens = 6", record["problems"])
             self.assertIn(f"ntcp owner {owner}: handoffs_dropped = 2", record["problems"])
             self.assertIn(f"ntcp owner {owner}: listen_drops = 1", record["problems"])
             self.assertIn(f"ntcp owner {owner}: redirects_dropped = 3", record["problems"])
@@ -380,6 +425,7 @@ class NtcpStatusTest(CaseTestBase):
         self.assertIsNone(record["server_status"]["status"])
         # nothing tells whether it segmented, what it counted, or how the shim was built
         self.assertIsNone(record["tso"])
+        self.assertIsNone(record["buffer_memory"])
         self.assertIsNone(record["deviations"])
         self.assertIsNone(record["counter_snapshot"])
         self.assertIsNone(record["listen_backlogs"])
@@ -1056,9 +1102,15 @@ class MeasureTest(CaseTestBase):
         self.assertEqual(problems, [])
         self.assertEqual({phase: s["unanswered"] for phase, s in fields["snapshots"].items()}, dict(begin=[], end=[]))
         self.assertEqual(fields["owners"]["3"]["counters"], {name: 0 for name in COUNTERS
-                                                             if name not in case.observe.GAUGES})
+                                                             if name not in (*case.observe.GAUGES,
+                                                                             *case.observe.GROUP)})
         self.assertEqual(fields["owners"]["3"]["gauges"], dict(time_wait_connections=dict(begin=4, end=4),
-                                                               retained_input=dict(begin=0, end=0)))
+                                                               retained_input=dict(begin=0, end=0),
+                                                               buffer_bytes=dict(begin=4096, end=4096)))
+        memory = fields["memory"]
+        self.assertEqual((memory["owners"], memory["group"]["memory_pressures"], memory["notes"]),
+                         ([0, 1, 2, 3], 0, []))
+        self.assertEqual(memory["members"]["buffer_bytes"], dict(begin=4 * 4096, end=4 * 4096))
         self.assertEqual(record["counter_snapshot"]["unanswered"], [])
 
     def test_the_measure_problems_and_failures_fail_the_case(self):

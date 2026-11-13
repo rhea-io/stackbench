@@ -29,12 +29,19 @@ NtcpCounters (ntcp; the point record's "stack"): an owner counter snapshot at bo
 boundaries (stacks.native.snapshot), the per-owner deltas of every counter and refusal, and
 the begin and end values of the GAUGES, which are levels, not counts; a dropped handoff, a
 SYN dropped beyond its share's redirected flows, a listen drop (a SYN or a handshake's last
-ACK a listener dropped for room), or a refusal in the window, a count that went back, or a
+ACK a listener dropped for room), a write the buffer budget throttled
+(memory_throttled_writes), an open it refused (memory_refused_opens), or a refusal in the
+window, a count that went back, or a
 snapshot not answered, is a problem of the point. listen_overflows (each also a listen drop)
 and the loss and retransmission counters (stacks.native.LOSS_COUNTERS) only grow and are
 only recorded. So are the shim's counts, and from them the owners' cost: their run time split
 into spin (inside epoll_waits with nothing ready) and work, the work per completed request and
-the drives per wake (cost()).
+the drives per wake (cost()). The owners' shared buffer memory ("memory"): its group counters
+(stacks.native.GROUP_COUNTERS) read once at each boundary, never summed (owners that disagree on the
+pressure state or its entries are a problem of the point), and the owners' own memory counters
+summed. A storage growth refused for memory or an entry of the group into memory pressure
+(stacks.native.MEMORY_CONSTRAINED) in the window is a deviation of the window and marks its point
+memory_constrained, not a problem.
 Beside it, per owner, its connections as computed and its own-flow frames (received -
 handed_off + handoffs_received): an owner with connections but no frames of its own, or
 none but more than ARP_ALLOWANCE frames, is flagged.
@@ -73,9 +80,11 @@ CLIENT_BOUND = 0.9
 ARP_ALLOWANCE = 16
 # ntcp counters that, grown in a window, invalidate its point; refusals do too.
 LIMITED = stack_native.LIMITED_COUNTERS
-# ntcp counters that are levels, not counts (ntcp_native::Counters): the connections in TIME-WAIT now and
-# the input frames retained now. They rise and fall in a window; every other counter only grows.
-GAUGES = ("time_wait_connections", "retained_input")
+# An owner's ntcp counters that are levels, not counts (ntcp_native::Counters): the connections in TIME-WAIT
+# now, the input frames retained now and the buffer bytes it charged now. They rise and fall in a window; every
+# other counter only grows. The group's (stacks.native.GROUP_COUNTERS) are recorded apart.
+GAUGES = ("time_wait_connections", "retained_input", "buffer_bytes")
+GROUP = stack_native.GROUP_COUNTERS
 SNAPSHOT_POLL = 0.02
 # Manticore's socket-mux owner threads (comm owner_<k>), and the share of a window one must have
 # run to count as active in its placement.
@@ -501,11 +510,13 @@ class NtcpCounters(load.StackHook):
             if old is None or new is None:
                 owners[str(owner)] = None
                 continue
-            missing = [name for name in (*GAUGES, *LIMITED, *stack_native.LOSS_COUNTERS)
+            missing = [name for name in dict.fromkeys((*GAUGES, *GROUP, *LIMITED, *stack_native.LOSS_COUNTERS,
+                                                       *stack_native.MEMBER_MEMORY_COUNTERS))
                        if name not in old["counters"] or name not in new["counters"]]
             require(not missing, f"ntcp owner {owner}: the counter snapshots have no {missing}")
             gauges = {name: dict(begin=old["counters"][name], end=new["counters"][name]) for name in GAUGES}
-            counts = [{k: v for k, v in taken["counters"].items() if k not in GAUGES} for taken in (old, new)]
+            counts = [{k: v for k, v in taken["counters"].items() if k not in (*GAUGES, *GROUP)}
+                      for taken in (old, new)]
             counters = deltas(*counts, "counter", owner, problems)
             refusals = deltas(old["refusals"], new["refusals"], "refusals", owner, problems)
             problems += [f"ntcp owner {owner}: {name} grew by {counters[name]}" for name in LIMITED if counters[name] > 0]
@@ -522,17 +533,55 @@ class NtcpCounters(load.StackHook):
                                       cost=cost([shim]))
         snapshots = {phase: {k: v for k, v in taken.items() if k != "answers"}
                      for phase, taken in (("begin", state), ("end", last))}
-        return dict(snapshots=snapshots, owners=owners, shim_notes=notes,
+        memory = self.memory(state, last, owners, problems)
+        return dict(snapshots=snapshots, owners=owners, memory=memory, shim_notes=notes,
                     plausibility=plausibility(owners, *self.observer.placements.get(window, (None, "not observed")))), \
             problems
 
+    @staticmethod
+    def memory(state, last, owners, problems):
+        """The window's buffer memory: the group's counters at both boundaries, from the owners that
+        answered both (stack_native.group_counters(): read once, never summed; a disagreement is a problem),
+        their growth (memory_pressures and memory_pressure_us; a count that went back is a problem), and
+        the owners' own memory counters summed (MEMBER_MEMORY_COUNTERS: growth, buffer_bytes at both
+        boundaries). None without an owner that answered both."""
+        both = [o for o in sorted(set(state["answers"]) & set(last["answers"]))
+                if state["answers"][o] is not None and last["answers"][o] is not None]
+        if not both:
+            return None
+        group, notes = {}, []
+        for phase, taken, at in (("begin", state, "beginning"), ("end", last, "end")):
+            group[phase], found, noted = stack_native.group_counters(
+                {o: taken["answers"][o]["counters"] for o in both}, f"the window's {at}")
+            problems += found
+            notes += noted
+        growth = deltas(*[{k: group[p][k] for k in ("memory_pressures", "memory_pressure_us")}
+                          for p in ("begin", "end")], "the owners' group", None, problems)
+        members = {name: sum(owners[str(o)]["counters"][name] for o in both)
+                   for name in stack_native.MEMBER_MEMORY_COUNTERS if name not in GAUGES}
+        members["buffer_bytes"] = {p: sum(owners[str(o)]["gauges"]["buffer_bytes"][p] for o in both)
+                                   for p in ("begin", "end")}
+        return dict(owners=both, group=dict(group, **growth), members=members, notes=notes)
+
     def complete(self, fields, point):
         """The point's cost(): every owner's shim counts with its completed requests (None without
-        the window's snapshots)."""
+        the window's snapshots); and, with the window's snapshots, its memory_constrained mark: whether
+        an owner's refused growths or the group's entries into memory pressure (MEMORY_CONSTRAINED)
+        grew, each such one a deviation of the window (the group's once)."""
         owners = fields.get("owners")
         shims = [None if row is None else row["shim"] for row in owners.values()] if owners else None
         fields["cost"] = None if shims is None else cost(shims, point["completed"])
-        return fields, {}, []
+        if not owners:
+            return fields, {}, []
+        constrained = [dict(phase="window", kind="memory_constrained", owner=int(owner),
+                            counter="memory_refused_growths", value=row["counters"]["memory_refused_growths"])
+                       for owner, row in owners.items() if row is not None
+                       and row["counters"]["memory_refused_growths"] > 0]
+        memory = fields.get("memory")
+        if memory and memory["group"]["memory_pressures"] > 0:
+            constrained.append(dict(phase="window", kind="memory_constrained", scope="group",
+                                    counter="memory_pressures", value=memory["group"]["memory_pressures"]))
+        return fields, dict(memory_constrained=bool(constrained)), constrained
 
 
 def plausibility(owners, connections, unknown):

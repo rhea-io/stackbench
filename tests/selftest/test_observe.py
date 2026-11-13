@@ -56,7 +56,9 @@ TcpExtTCPPureAcks               {i}         0.0
 """
 QUIET = dict(received=0, transmitted=0, handed_off=0, handoffs_received=0, handoffs_dropped=0, redirected=0,
              redirects_dropped=0, listen_overflows=0, listen_drops=0, time_wait_connections=0, time_wait_overflows=0,
-             retained_input=0, **{name: 0 for name in native.LOSS_COUNTERS})
+             retained_input=0, memory_throttled_writes=0, buffer_bytes=0, memory_pressure=False, memory_pressures=0,
+             memory_pressure_us=0, memory_refused_opens=0, memory_refused_growths=0,
+             **{name: 0 for name in native.LOSS_COUNTERS})
 
 
 def task(root, pid, tid, comm, start, run, wait, cpu=3, affinity="0-8"):
@@ -218,7 +220,8 @@ class Owners:
         self.answering = set(range(owners) if answering is None else answering)
         self.growth = growth or {}
         self.counters = {o: dict(QUIET) for o in range(owners)}
-        self.refusals = {o: dict(emfile=0, enomem=0) for o in range(owners)}
+        # keys sorted, as the shim's serde_json writes them
+        self.refusals = {o: dict(eaddrnotavail=0, emfile=0, enomem=0) for o in range(owners)}
         self.shims = {o: dict(dict.fromkeys(native.NTCP_SHIM_COUNTS, 0),
                               events_per_wait=dict.fromkeys(native.NTCP_EVENT_BUCKETS, 0)) for o in range(owners)}
         self.snapshots = {o: None for o in range(owners)}
@@ -242,7 +245,7 @@ class Owners:
                         shim["events_per_wait"][name] += step
                         shim["epoll_waits"] += step
                         continue
-                    target = (self.refusals if name in ("emfile", "enomem") else
+                    target = (self.refusals if name in self.refusals[owner] else
                               self.shims if name in native.NTCP_SHIM_COUNTS else self.counters)
                     target[owner][name] += step
                 self.snapshots[owner] = dict(token=token, counters=dict(self.counters[owner]),
@@ -502,11 +505,18 @@ class HooksTest(unittest.TestCase):
         self.assertEqual((snapshots["begin"]["token"], snapshots["end"]["token"]), ("v-4-w-begin", "v-4-w-end"))
         self.assertEqual((snapshots["begin"]["unanswered"], snapshots["end"]["unanswered"]), ([], []))
         # each owner's counters grew once between the window's two snapshots; the gauges are levels, at both
-        counts = {name: 0 for name in QUIET if name not in observe.GAUGES}
+        counts = {name: 0 for name in QUIET if name not in (*observe.GAUGES, *observe.GROUP)}
         self.assertEqual(fields["owners"]["0"]["counters"], dict(counts, received=100, transmitted=90))
         self.assertEqual(fields["owners"]["0"]["gauges"], dict(time_wait_connections=dict(begin=1, end=2),
-                                                               retained_input=dict(begin=0, end=0)))
-        self.assertEqual(fields["owners"]["0"]["refusals"], dict(emfile=0, enomem=0))
+                                                               retained_input=dict(begin=0, end=0),
+                                                               buffer_bytes=dict(begin=0, end=0)))
+        # the owners' group memory once (no pressure), their own summed
+        quiet = dict(memory_pressure=False, memory_pressures=0, memory_pressure_us=0, memory_pressure_us_spread=0)
+        self.assertEqual(fields["memory"], dict(
+            owners=[0, 1, 2, 3], group=dict(begin=quiet, end=quiet, memory_pressures=0, memory_pressure_us=0),
+            members=dict(memory_throttled_writes=0, memory_refused_opens=0, memory_refused_growths=0,
+                         buffer_bytes=dict(begin=0, end=0)), notes=[]))
+        self.assertEqual(fields["owners"]["0"]["refusals"], dict(emfile=0, enomem=0, eaddrnotavail=0))
         # the status records no RSS key: the connections' owners are unknown, the frames are kept
         plausibility = fields["plausibility"]
         self.assertEqual(plausibility["owners"], {"0": dict(connections=None, own_flow_frames=100),
@@ -543,13 +553,20 @@ class HooksTest(unittest.TestCase):
         self.assertIsNone(fields["plausibility"]["connections_unknown"])
 
     def test_drops_and_refusals_in_a_window_are_its_problems(self):
-        owners = Owners(self.status, growth={1: dict(handoffs_dropped=2), 2: dict(listen_drops=1, emfile=3),
+        owners = Owners(self.status, growth={1: dict(handoffs_dropped=2, memory_throttled_writes=7,
+                                                 memory_refused_opens=1),
+                                             2: dict(listen_drops=1, emfile=3, eaddrnotavail=1),
                                              3: dict(redirected=4, redirects_dropped=1)})
         _, (fields, problems) = self.window(self.hooks(owners))
-        self.assertEqual(problems, ["ntcp owner 1: handoffs_dropped grew by 2", "ntcp owner 2: listen_drops grew by 1",
+        self.assertEqual(problems, ["ntcp owner 1: handoffs_dropped grew by 2",
+                                    "ntcp owner 1: memory_throttled_writes grew by 7",
+                                    "ntcp owner 1: memory_refused_opens grew by 1",
+                                    "ntcp owner 2: listen_drops grew by 1",
+                                    "ntcp owner 2: 1 calls refused with EADDRNOTAVAIL",
                                     "ntcp owner 2: 3 calls refused with EMFILE",
                                     "ntcp owner 3: redirects_dropped grew by 1"])
-        self.assertEqual(fields["owners"]["2"]["refusals"], dict(emfile=3, enomem=0))
+        self.assertEqual(fields["owners"]["1"]["counters"]["memory_throttled_writes"], 7)
+        self.assertEqual(fields["owners"]["2"]["refusals"], dict(emfile=3, enomem=0, eaddrnotavail=1))
         # counters that went back are a problem too
         owners.growth = {0: dict(received=-5)}
         _, (_, problems) = self.window(self.hooks(owners), "w2")
@@ -568,15 +585,46 @@ class HooksTest(unittest.TestCase):
         _, (_, problems) = self.window(self.hooks(owners), "w2")
         self.assertEqual(problems, ["ntcp owner 0: counter timeouts went back by 1"])
 
+    def test_memory_pressure_and_refused_growths_mark_the_point_memory_constrained(self):
+        # the group entered pressure (repeated in every owner) and an owner had growths refused: recorded,
+        # deviations (the group's once), no problem
+        group = dict(memory_pressures=1, memory_pressure_us=300)
+        owners = Owners(self.status, growth={0: group, 1: group, 3: group,
+                                             2: dict(group, memory_refused_growths=4, buffer_bytes=1 << 20)})
+        hooks = self.hooks(owners)
+        _, (fields, problems) = self.window(hooks)
+        self.assertEqual(problems, [])
+        self.assertNotIn("memory_pressures", fields["owners"]["1"]["counters"])
+        group_fields = fields["memory"]["group"]
+        self.assertEqual((group_fields["memory_pressures"], group_fields["memory_pressure_us"]), (1, 300))
+        self.assertEqual(fields["memory"]["members"]["memory_refused_growths"], 4)
+        self.assertEqual(fields["owners"]["2"]["gauges"]["buffer_bytes"], dict(begin=1 << 20, end=2 << 20))
+        self.assertEqual(fields["memory"]["members"]["buffer_bytes"], dict(begin=1 << 20, end=2 << 20))
+        _, marks, deviations = hooks[0].complete(fields, dict(completed=10))
+        self.assertEqual(marks, dict(memory_constrained=True))
+        self.assertEqual(deviations, [
+            dict(phase="window", kind="memory_constrained", owner=2, counter="memory_refused_growths", value=4),
+            dict(phase="window", kind="memory_constrained", scope="group", counter="memory_pressures", value=1)])
+        # owners that disagree on the group's entries are a problem of the point
+        owners.growth = {1: dict(memory_pressures=1)}
+        _, (_, problems) = self.window(self.hooks(owners), "w2")
+        self.assertEqual(problems, [f"the window's {at}: the ntcp owners disagree on their group's memory_pressures: "
+                                    f"{{0: 2, 1: {one}, 2: 2, 3: 2}}" for at, one in (("beginning", 3), ("end", 4))])
+        # without the window's snapshots, nothing to mark
+        self.assertEqual(hooks[0].complete(dict(snapshots=None), dict(completed=10))[1:], ({}, []))
+
     def test_a_gauge_that_falls_is_no_problem(self):
         # TIME-WAIT connections pile up over one window and expire over the next
-        owners = Owners(self.status, growth={o: dict(time_wait_connections=56, retained_input=2) for o in range(4)})
+        owners = Owners(self.status, growth={o: dict(time_wait_connections=56, retained_input=2, buffer_bytes=4096)
+                                             for o in range(4)})
         _, (_, problems) = self.window(self.hooks(owners))
         self.assertEqual(problems, [])
-        owners.growth = {o: dict(time_wait_connections=-56, retained_input=-2, received=-1) for o in range(4)}
+        owners.growth = {o: dict(time_wait_connections=-56, retained_input=-2, buffer_bytes=-4096, received=-1)
+                         for o in range(4)}
         _, (fields, problems) = self.window(self.hooks(owners), "w2")
         self.assertEqual(fields["owners"]["0"]["gauges"], dict(time_wait_connections=dict(begin=56, end=0),
-                                                               retained_input=dict(begin=2, end=0)))
+                                                               retained_input=dict(begin=2, end=0),
+                                                               buffer_bytes=dict(begin=4096, end=0)))
         self.assertNotIn("time_wait_connections", fields["owners"]["0"]["counters"])
         # a count that went back beside them still is
         self.assertEqual(problems, [f"ntcp owner {o}: counter received went back by 1" for o in range(4)])
@@ -625,7 +673,7 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(fields["owners"]["3"]["cost"], idle)
         # the point's: all owners' over its completed requests
         completed, marks, deviations = hooks[0].complete(fields, dict(completed=800))
-        self.assertEqual((marks, deviations), ({}, []))
+        self.assertEqual((marks, deviations), (dict(memory_constrained=False), []))
         self.assertEqual(completed["cost"], dict(run_ns=20_000_000, spin_ns=12_000_000, work_ns=8_000_000,
                                                  spin_share=0.6, wakes=6, drives=16, drives_per_wake=16 / 6,
                                                  completed=800, work_ns_per_request=10_000))
@@ -656,6 +704,12 @@ class HooksTest(unittest.TestCase):
             del owners.counters[1][name]
         with self.assertRaisesRegex(Failure, r"ntcp owner 1: the counter snapshots have no "
                                              r"\['redirects_dropped', 'dsack_received'\]"):
+            self.window(self.hooks(owners))
+        # nor one of a shim before ntcp c703dfa, which counts no memory
+        owners = Owners(self.status)
+        del owners.counters[3]["memory_throttled_writes"]
+        with self.assertRaisesRegex(Failure,
+                                    r"ntcp owner 3: the counter snapshots have no \['memory_throttled_writes'\]"):
             self.window(self.hooks(owners))
 
     def test_an_unanswered_snapshot_is_a_problem(self):

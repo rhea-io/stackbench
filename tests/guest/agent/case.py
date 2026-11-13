@@ -404,7 +404,8 @@ class CaseRunner:
         directory.mkdir(parents=True, exist_ok=True)
         native = stack_native.configure(self.stack, self.case["owners"], directory, self.paths(),
                                         vfs["server"]["interface"], (self.spec["plugin"]["ports"] or [0])[0],
-                                        self.spec.get("requirements", ()), self.diagnostic)
+                                        self.spec.get("requirements", ()), self.diagnostic,
+                                        self.system.root / "proc/meminfo")
         self.record["native"] = native.to_json()
         return native
 
@@ -492,7 +493,9 @@ class CaseRunner:
 
     def server_status(self):
         """Record the stopped server's status file, if its stack keeps one, its
-        deviations and whether it segmented TCP (None: unknown), and return its problems."""
+        deviations, whether it segmented TCP (None: unknown), how the owners' shared buffer
+        memory was sized (stacks.native.buffer_memory()) and what they counted of it at the
+        counter snapshot (stacks.native.memory_counters()), and return its problems."""
         path = self.ctx.native.get("status")
         if not path:
             return []
@@ -502,9 +505,13 @@ class CaseRunner:
         self.record["server_status"] = dict(path=path, written=written, status=status)
         self.record["shim_build"] = status["build"] if written else None
         self.record["tso"] = stack_native.tso(status) if written else None
+        self.record["buffer_memory"] = stack_native.buffer_memory(status) if written else None
         token = self.snapshot_token
+        self.record["memory"] = stack_native.memory_counters(status, token) if written else None
         self.record["deviations"] = stack_native.status_deviations(status, token) if written else None
-        return (stack_native.status_problems(status, token, self.ctx.native["flush"], self.ctx.native["lcores"])
+        memory = self.ctx.native["memory"]
+        return (stack_native.status_problems(status, token, self.ctx.native["flush"], self.ctx.native["lcores"],
+                                             memory["memory_bytes"] if memory else None)
                 if written else [])
 
     def counter_snapshot(self):
