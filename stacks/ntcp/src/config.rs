@@ -5,13 +5,13 @@
 //!  "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [0, 1, 2, 3],
 //!  "max_connections": 1024, "eal_args": [], "status": "/run/ntcp-status.json",
 //!  "flush": "deferred" | "immediate", "lcores": "main" | "owners",
-//!  "memory_bytes": 25769803776}
+//!  "memory_bytes": 25769803776, "rmem_max": 212992, "wmem_max": 212992}
 //!
 //! "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
 //! required, "pci" and "memory_bytes" for dpdk ("pci" only for it), "peer"
 //! for (and only for) loopback-pair; "gateway", "cpus", "eal_args",
-//! "status", "flush" and "lcores" are optional, as is "memory_bytes" for
-//! loopback-pair.
+//! "status", "flush", "lcores", "rmem_max" and "wmem_max" are optional, as
+//! is "memory_bytes" for loopback-pair.
 //! The owners share "address": its TCP flows are divided among them by
 //! hash. "max_connections" bounds each owner's connections, and its buffer
 //! budget is sized for that many. "cpus", if given, has one CPU per owner
@@ -29,6 +29,10 @@
 //! free buffer pages Linux's tcp_init_mem sizes tcp_mem from (lib.rs
 //! GroupMemory): a positive byte count; loopback-pair without it takes the
 //! host's physical memory.
+//! "rmem_max" and "wmem_max", both or neither, are the net.core.rmem_max
+//! and wmem_max that SO_RCVBUF and SO_SNDBUF requests are clamped to
+//! (owner.rs SocketBuffers), 1 to INT_MAX as the sysctls; without them
+//! ntcp_mux_init reads the kernel's from /proc/sys/net/core.
 
 use serde_json::{Map, Value};
 use std::net::Ipv4Addr;
@@ -107,9 +111,11 @@ pub struct Config {
     /// The memory the owners' TCP buffers are sized from (lib.rs
     /// GroupMemory); None (loopback-pair only): the host's.
     pub memory_bytes: Option<usize>,
+    /// The configuration's (rmem_max, wmem_max); None: the kernel's.
+    pub socket_buffer_max: Option<(u32, u32)>,
 }
 
-const KEYS: [&str; 15] = [
+const KEYS: [&str; 17] = [
     "io",
     "pci",
     "address",
@@ -125,6 +131,8 @@ const KEYS: [&str; 15] = [
     "flush",
     "lcores",
     "memory_bytes",
+    "rmem_max",
+    "wmem_max",
 ];
 
 /// The most owners on the address: DPDK queues and the hash table's
@@ -321,6 +329,18 @@ impl Config {
             }
             (Io::LoopbackPair, None) => None,
         };
+        let limit = |key: &str| -> Result<u32, String> {
+            let bytes = unsigned(object, key)?;
+            u32::try_from(bytes)
+                .ok()
+                .filter(|&b| (1..=i32::MAX as u32).contains(&b))
+                .ok_or_else(|| format!("\"{key}\" {bytes} is not 1 to {}", i32::MAX))
+        };
+        let socket_buffer_max = match (object.get("rmem_max"), object.get("wmem_max")) {
+            (None, None) => None,
+            (Some(_), Some(_)) => Some((limit("rmem_max")?, limit("wmem_max")?)),
+            _ => return Err("\"rmem_max\" and \"wmem_max\" go together".into()),
+        };
         Ok(Self {
             io,
             pci,
@@ -337,6 +357,7 @@ impl Config {
             flush,
             lcores,
             memory_bytes,
+            socket_buffer_max,
         })
     }
 }
@@ -367,7 +388,14 @@ mod tests {
         assert_eq!(config.flush, Flush::Deferred);
         assert_eq!(config.lcores, Lcores::Main);
         assert_eq!(config.memory_bytes, Some(24 << 30));
+        assert_eq!(config.socket_buffer_max, None);
         assert_eq!(config.address_of(1), config.address);
+        let limited = Config::parse(&DPDK.replace(
+            "\"memory_bytes\"",
+            "\"rmem_max\": 212992, \"wmem_max\": 2147483647, \"memory_bytes\"",
+        ))
+        .unwrap();
+        assert_eq!(limited.socket_buffer_max, Some((212992, i32::MAX as u32)));
     }
 
     #[test]
@@ -555,6 +583,35 @@ mod tests {
                         "cpus": [0, 1]}}"#
                 ),
                 "2 CPUs for 3 owner threads",
+            ),
+            (
+                &DPDK.replace("\"memory_bytes\"", "\"rmem_max\": 212992, \"memory_bytes\""),
+                "\"rmem_max\" and \"wmem_max\" go together",
+            ),
+            (
+                &DPDK.replace("\"memory_bytes\"", "\"wmem_max\": 212992, \"memory_bytes\""),
+                "\"rmem_max\" and \"wmem_max\" go together",
+            ),
+            (
+                &DPDK.replace(
+                    "\"memory_bytes\"",
+                    "\"rmem_max\": 0, \"wmem_max\": 212992, \"memory_bytes\"",
+                ),
+                "\"rmem_max\" 0 is not 1 to 2147483647",
+            ),
+            (
+                &DPDK.replace(
+                    "\"memory_bytes\"",
+                    "\"rmem_max\": 212992, \"wmem_max\": 2147483648, \"memory_bytes\"",
+                ),
+                "\"wmem_max\" 2147483648 is not 1 to 2147483647",
+            ),
+            (
+                &DPDK.replace(
+                    "\"memory_bytes\"",
+                    "\"rmem_max\": -1, \"wmem_max\": 212992, \"memory_bytes\"",
+                ),
+                "\"rmem_max\" is not a non-negative integer",
             ),
         ] {
             let error = Config::parse(text).unwrap_err();

@@ -509,8 +509,8 @@ fn socket_options() {
             assert_eq!(getsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY), Ok(0));
             assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
             for (level, option) in [
-                (libc::SOL_SOCKET, libc::SO_RCVBUF),
-                (libc::SOL_SOCKET, libc::SO_SNDBUF),
+                (libc::SOL_SOCKET, libc::SO_RCVBUFFORCE),
+                (libc::SOL_SOCKET, libc::SO_SNDBUFFORCE),
                 (libc::SOL_SOCKET, libc::SO_KEEPALIVE),
                 (libc::IPPROTO_TCP, libc::TCP_CORK),
             ] {
@@ -1960,9 +1960,25 @@ fn failing_calls_on_an_owner_thread_leave_errno_alone() {
                     Box::new(|| ntcp_mux_socket(libc::AF_INET6, libc::SOCK_STREAM, 0) as isize),
                 ),
                 (
-                    "setsockopt SO_RCVBUF",
+                    "setsockopt SO_RCVBUFFORCE",
                     -(libc::ENOPROTOOPT as isize),
-                    Box::new(|| setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, 4096) as isize),
+                    Box::new(|| {
+                        setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, 4096) as isize
+                    }),
+                ),
+                (
+                    "setsockopt SO_RCVBUF of a short optlen",
+                    -(libc::EINVAL as isize),
+                    Box::new(|| unsafe {
+                        let value = 4096i32;
+                        ntcp_mux_setsockopt(
+                            fd,
+                            libc::SOL_SOCKET,
+                            libc::SO_RCVBUF,
+                            (&raw const value).cast(),
+                            3,
+                        ) as isize
+                    }),
                 ),
                 (
                     "bind to the other owner's address",
@@ -3777,6 +3793,9 @@ fn the_shim_counts_its_deferred_writes_and_the_events_of_each_epoll_wait() {
             "deferred_writes": 4,
             "deferred_flushes": 3,
             "aborts": 0,
+            "send_buffer_locks": 0,
+            "receive_buffer_locks": 0,
+            "buffer_refusals": 0,
         }),
         "waits {waits:?}"
     );
@@ -4677,4 +4696,280 @@ fn a_lingering_close_to_an_unresponsive_peer_returns_at_its_time_and_carries_on(
             done_tx.send(()).unwrap();
         },
     );
+}
+
+/// setsockopt(SOL_SOCKET, `name`) with `len` bytes at `value`.
+fn setsockopt_raw(fd: i32, name: i32, value: *const i32, len: libc::socklen_t) -> i32 {
+    unsafe { ntcp_mux_setsockopt(fd, libc::SOL_SOCKET, name, value.cast(), len) }
+}
+
+/// getsockopt(SOL_SOCKET, `name`) into `value` with *len `len`: its result,
+/// the length it left and the 8 bytes at `value` (filled with 0xff first).
+fn getsockopt_raw(fd: i32, name: i32, len: libc::socklen_t) -> (i32, libc::socklen_t, [u8; 8]) {
+    let mut value = [0xffu8; 8];
+    let mut len = len;
+    let result = unsafe {
+        ntcp_mux_getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            name,
+            value.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    (result, len, value)
+}
+
+/// SO_RCVBUF and SO_SNDBUF through the C ABI, with Linux 6.12's default
+/// net.core.rmem_max and wmem_max (212992) in the configuration.
+#[test]
+fn socket_buffers_are_clamped_doubled_locked_and_inherited_as_linux() {
+    let path = status_path("buffers");
+    let text = LOOPBACK.replace(
+        "\"mtu\"",
+        &format!(
+            "\"rmem_max\": 212992, \"wmem_max\": 212992, \"status\": \"{}\", \"mtu\"",
+            path.display()
+        ),
+    );
+    let (ready_tx, ready_rx) = channel();
+    let (second_tx, second_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    let (rcv, snd) = (libc::SO_RCVBUF, libc::SO_SNDBUF);
+    pair_config(
+        "buffers",
+        &text,
+        move || {
+            ready_rx.recv().unwrap();
+            let fd = tcp_socket(0);
+            // Unlocked: Linux's memory for ntcp's initial sizes, twice the
+            // 64 KiB window, the 64 KiB send limit itself.
+            assert_eq!(getsockopt(fd, libc::SOL_SOCKET, rcv), Ok(131072));
+            assert_eq!(getsockopt(fd, libc::SOL_SOCKET, snd), Ok(65536));
+            assert_eq!(connect(fd, B, 7200), 0);
+            assert_eq!(getsockopt(fd, libc::SOL_SOCKET, rcv), Ok(131072));
+            assert_eq!(getsockopt(fd, libc::SOL_SOCKET, snd), Ok(65536));
+            // Clamped to rmem_max and wmem_max, doubled, floored.
+            for (value, rcvbuf, sndbuf) in [
+                (2 << 20, 425984, 425984),
+                (-1, 425984, 425984),
+                (50_000, 100_000, 100_000),
+                (1, 2304, 4608),
+                (0, 2304, 4608),
+            ] {
+                assert_eq!(setsockopt(fd, libc::SOL_SOCKET, rcv, value), 0);
+                assert_eq!(setsockopt(fd, libc::SOL_SOCKET, snd, value), 0);
+                assert_eq!(getsockopt(fd, libc::SOL_SOCKET, rcv), Ok(rcvbuf), "{value}");
+                assert_eq!(getsockopt(fd, libc::SOL_SOCKET, snd), Ok(sndbuf), "{value}");
+            }
+            // Linux's order of checks: the descriptor, a negative or short
+            // optlen (EINVAL), then the value's copy (EFAULT).
+            let value = 65536i32;
+            assert_eq!(setsockopt_raw(9999, rcv, &value, 3), -libc::EBADF);
+            assert_eq!(setsockopt_raw(fd, rcv, &value, 3), -libc::EINVAL);
+            assert_eq!(setsockopt_raw(fd, rcv, std::ptr::null(), 3), -libc::EINVAL);
+            assert_eq!(setsockopt_raw(fd, snd, std::ptr::null(), 4), -libc::EFAULT);
+            assert_eq!(setsockopt_raw(fd, snd, &value, u32::MAX), -libc::EINVAL);
+            // A longer optlen takes the int.
+            assert_eq!(setsockopt_raw(fd, rcv, &value, 8), 0);
+            assert_eq!(getsockopt(fd, libc::SOL_SOCKET, rcv), Ok(131072));
+            // getsockopt: a negative *len is EINVAL, a longer one is cut to
+            // an int's, a shorter one cuts the int.
+            assert_eq!(getsockopt_raw(fd, rcv, u32::MAX).0, -libc::EINVAL);
+            let int = 131072i32.to_ne_bytes();
+            let (result, len, bytes) = getsockopt_raw(fd, rcv, 8);
+            assert_eq!(
+                (result, len, &bytes[..4], &bytes[4..]),
+                (0, 4, &int[..], &[0xff; 4][..])
+            );
+            let (result, len, bytes) = getsockopt_raw(fd, rcv, 2);
+            assert_eq!(
+                (result, len, &bytes[..2], &bytes[2..4]),
+                (0, 2, &int[..2], &[0xff; 2][..])
+            );
+            let mut len = 4;
+            assert_eq!(
+                unsafe {
+                    ntcp_mux_getsockopt(fd, libc::SOL_SOCKET, snd, std::ptr::null_mut(), &mut len)
+                },
+                -libc::EFAULT
+            );
+            len = 0;
+            assert_eq!(
+                unsafe {
+                    ntcp_mux_getsockopt(fd, libc::SOL_SOCKET, snd, std::ptr::null_mut(), &mut len)
+                },
+                0
+            );
+            assert_eq!(
+                unsafe {
+                    ntcp_mux_getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        snd,
+                        (&raw mut len).cast(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                -libc::EFAULT
+            );
+            assert_eq!(getsockopt_raw(9999, snd, 4).0, -libc::EBADF);
+            // A refused connect keeps its sizes for getsockopt.
+            let refused = tcp_socket(0);
+            assert_eq!(setsockopt(refused, libc::SOL_SOCKET, rcv, 212992), 0);
+            assert_eq!(connect(refused, B, 7299), -libc::ECONNREFUSED);
+            assert_eq!(getsockopt(refused, libc::SOL_SOCKET, rcv), Ok(425984));
+            assert_eq!(getsockopt(refused, libc::SOL_SOCKET, snd), Ok(65536));
+            second_tx.send(()).unwrap();
+            let later = tcp_socket(0);
+            assert_eq!(connect(later, B, 7200), 0);
+            pump(&done_rx);
+            for fd in [fd, refused, later] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+        move || {
+            let listener = tcp_socket(0);
+            // Set before listen, as SPDK's utcp sets its listener's.
+            assert_eq!(setsockopt(listener, libc::SOL_SOCKET, rcv, 2 << 20), 0);
+            assert_eq!(setsockopt(listener, libc::SOL_SOCKET, snd, 2 << 20), 0);
+            assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, 7200), 0);
+            assert_eq!(ntcp_mux_listen(listener, 16), 0);
+            assert_eq!(getsockopt(listener, libc::SOL_SOCKET, rcv), Ok(425984));
+            assert_eq!(getsockopt(listener, libc::SOL_SOCKET, snd), Ok(425984));
+            ready_tx.send(()).unwrap();
+            let (child, _) = accept(listener, 0);
+            assert!(child >= 0, "accept: {child}");
+            assert_eq!(getsockopt(child, libc::SOL_SOCKET, rcv), Ok(425984));
+            assert_eq!(getsockopt(child, libc::SOL_SOCKET, snd), Ok(425984));
+            // Changed on the listener: for the children accepted later.
+            assert_eq!(setsockopt(listener, libc::SOL_SOCKET, rcv, 65536), 0);
+            assert_eq!(getsockopt(listener, libc::SOL_SOCKET, rcv), Ok(131072));
+            pump(&second_rx);
+            let (later, _) = accept(listener, 0);
+            assert!(later >= 0, "accept: {later}");
+            assert_eq!(getsockopt(later, libc::SOL_SOCKET, rcv), Ok(131072));
+            assert_eq!(getsockopt(later, libc::SOL_SOCKET, snd), Ok(425984));
+            assert_eq!(getsockopt(child, libc::SOL_SOCKET, rcv), Ok(425984));
+            done_tx.send(()).unwrap();
+            for fd in [child, later, listener] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+        },
+    );
+    let end = status(&path);
+    assert_eq!(
+        end["socket_buffers"],
+        serde_json::json!({"rmem_max": 212992, "wmem_max": 212992, "source": "config",
+                           "min_rcvbuf": 2304, "min_sndbuf": 4608, "scaling_ratio": 128})
+    );
+    // Owner 0: the connection (both), the refused socket (receive).
+    // Owner 1: the listener and its two children (both).
+    for (owner, send, receive) in [(0, 1, 2), (1, 3, 3)] {
+        let shim = &end["members"][owner]["shim"];
+        assert_eq!(
+            (
+                &shim["send_buffer_locks"],
+                &shim["receive_buffer_locks"],
+                &shim["buffer_refusals"]
+            ),
+            (
+                &serde_json::json!(send),
+                &serde_json::json!(receive),
+                &serde_json::json!(0)
+            ),
+            "owner {owner}: {shim}"
+        );
+        assert_eq!(end["members"][owner]["refusals"]["enomem"], 0);
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Without "rmem_max" and "wmem_max" the shim reads the kernel's.
+#[test]
+fn the_kernels_rmem_max_and_wmem_max_clamp_without_a_configured_one() {
+    let read = |name: &str| -> i64 {
+        std::fs::read_to_string(format!("/proc/sys/net/core/{name}"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let (rmem_max, wmem_max) = (read("rmem_max"), read("wmem_max"));
+    let path = status_path("proc-limits");
+    let text = LOOPBACK.replace(
+        "\"mtu\"",
+        &format!("\"status\": \"{}\", \"mtu\"", path.display()),
+    );
+    pair_config(
+        "proc-limits",
+        &text,
+        move || {
+            let fd = tcp_socket(0);
+            assert_eq!(
+                setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, i32::MAX),
+                0
+            );
+            let expect = (wmem_max.min(i64::from(i32::MAX / 2)) * 2) as i32;
+            assert_eq!(
+                getsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDBUF),
+                Ok(expect)
+            );
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+        || {},
+    );
+    let end = status(&path);
+    assert_eq!(end["socket_buffers"]["source"], "proc");
+    assert_eq!(end["socket_buffers"]["rmem_max"], rmem_max);
+    assert_eq!(end["socket_buffers"]["wmem_max"], wmem_max);
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// A receive size whose ring ntcp's buffer budget cannot take: ENOMEM,
+/// counted as a buffer refusal and an ENOMEM refusal; Linux never refuses.
+#[test]
+fn a_receive_size_the_budget_refuses_is_enomem_and_counted() {
+    let path = status_path("buffer-enomem");
+    // A cap of about 1.5 MiB (tcp_init_mem of 16 MiB), rmem_max 64 MiB.
+    let text = LOOPBACK.replace(
+        "\"mtu\"",
+        &format!(
+            "\"memory_bytes\": 16777216, \"rmem_max\": 67108864, \"wmem_max\": 67108864, \
+             \"status\": \"{}\", \"mtu\"",
+            path.display()
+        ),
+    );
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    pair_config(
+        "buffer-enomem",
+        &text,
+        move || {
+            let fd = dial(7201, &ready_rx);
+            let rcv = libc::SO_RCVBUF;
+            assert_eq!(
+                setsockopt(fd, libc::SOL_SOCKET, rcv, 32 << 20),
+                -libc::ENOMEM
+            );
+            assert_eq!(getsockopt(fd, libc::SOL_SOCKET, rcv), Ok(131072));
+            // Negative control: a size the ring holds is taken.
+            assert_eq!(setsockopt(fd, libc::SOL_SOCKET, rcv, 16384), 0);
+            assert_eq!(getsockopt(fd, libc::SOL_SOCKET, rcv), Ok(32768));
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+        move || {
+            let fd = serve_one(7201, &ready_tx);
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+    let end = status(&path);
+    let client = &end["members"][0];
+    assert_eq!(client["shim"]["buffer_refusals"], 1);
+    assert_eq!(client["shim"]["receive_buffer_locks"], 1);
+    assert_eq!(client["refusals"]["enomem"], 1);
+    assert_eq!(end["members"][1]["shim"]["buffer_refusals"], 0);
+    std::fs::remove_file(&path).unwrap();
 }

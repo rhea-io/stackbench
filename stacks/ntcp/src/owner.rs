@@ -45,7 +45,8 @@ use crate::config::Flush;
 use crate::engine::Engine;
 use crate::errno;
 use ntcp_native::{
-    BlockReason, ConnId, DriveReport, Error, Event, ListenerId, ReadOutcome, WorkBudget,
+    BlockReason, ConnId, ConnectOptions, DriveReport, Error, Event, ListenerId, ReadOutcome,
+    WorkBudget,
 };
 use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -149,6 +150,14 @@ struct Socket {
     reuseaddr: bool,
     reuseport: bool,
     linger: Linger,
+    /// The (send, receive) ntcp sizes SO_SNDBUF and SO_RCVBUF locked, None
+    /// for a direction left to ntcp: an unconnected socket's go to its
+    /// listener (listen) or connection (connect, before the SYN); an
+    /// accepted socket has its listener's.
+    locked: (Option<usize>, Option<usize>),
+    /// The connection's or listener's live sizes when last read, which
+    /// getsockopt reports once ntcp no longer has them (a failed connect).
+    sizes: Option<(usize, usize)>,
     /// Pending SO_ERROR (positive errno), 0 for none.
     error: i32,
     /// The last read left something to read: ntcp's next Readable is that
@@ -180,6 +189,8 @@ impl Socket {
             reuseaddr: false,
             reuseport: false,
             linger: Linger::DEFAULT,
+            locked: (None, None),
+            sizes: None,
             error: 0,
             read_left: false,
             eof: false,
@@ -247,6 +258,131 @@ impl Linger {
             _ if !self.on || self.aborts() => None,
             Some(seconds) => Some(Some(u64::from(seconds) * 1_000_000_000)),
             None => Some(None),
+        }
+    }
+}
+
+/// Linux's SOCK_MIN_RCVBUF on x86-64 (include/net/sock.h:2466-2469 at
+/// v6.12.19): TCP_SKB_MIN_TRUESIZE, 2048 + SKB_DATA_ALIGN(sizeof(struct
+/// sk_buff)), 2048 + 256 with a 232-byte sk_buff and 64-byte cache lines.
+/// In bytes of socket memory, as sk_rcvbuf.
+pub const SOCK_MIN_RCVBUF: u32 = 2304;
+/// Linux's SOCK_MIN_SNDBUF, twice TCP_SKB_MIN_TRUESIZE (sock.h:2468).
+pub const SOCK_MIN_SNDBUF: u32 = 2 * SOCK_MIN_RCVBUF;
+
+/// Linux's TCP_RMEM_TO_WIN_SCALE and TCP_DEFAULT_SCALING_RATIO (128 of
+/// 256): the window a receive buffer of socket memory allows is
+/// sk_rcvbuf * scaling_ratio >> 8 (__tcp_win_from_space, tcp_full_space:
+/// include/net/tcp.h:1540-1584 at v6.12.19, master's 1784-1813 and 1828),
+/// half of it at the default ratio.
+pub const TCP_RMEM_TO_WIN_SCALE: u32 = 8;
+pub const TCP_DEFAULT_SCALING_RATIO: usize = 1 << (TCP_RMEM_TO_WIN_SCALE - 1);
+
+/// SO_SNDBUF and SO_RCVBUF as Linux's sk_setsockopt applies them, with the
+/// guest kernel's net.core.wmem_max and rmem_max.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SocketBuffers {
+    /// net.core.rmem_max, at most INT_MAX (a proc_dointvec sysctl).
+    pub rmem_max: u32,
+    /// net.core.wmem_max, at most INT_MAX.
+    pub wmem_max: u32,
+    /// The (send, receive) sizes a connection opens with, ntcp's
+    /// tcp.buffers() initial ones: what an unconnected socket reports.
+    pub initial: (usize, usize),
+}
+
+/// Which buffer of a socket: SO_SNDBUF or SO_RCVBUF.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Direction {
+    Send,
+    Receive,
+}
+
+impl Direction {
+    /// The direction an SOL_SOCKET option names, if it is SO_SNDBUF or
+    /// SO_RCVBUF.
+    pub fn of(name: i32) -> Option<Self> {
+        match name {
+            libc::SO_SNDBUF => Some(Self::Send),
+            libc::SO_RCVBUF => Some(Self::Receive),
+            _ => None,
+        }
+    }
+
+    fn pick<T>(self, (send, receive): (T, T)) -> T {
+        match self {
+            Self::Send => send,
+            Self::Receive => receive,
+        }
+    }
+}
+
+impl SocketBuffers {
+    /// The socket memory setsockopt gives a request `value`: clamped to
+    /// wmem_max or rmem_max as unsigned (net/core/sock.c:1321 and :1353, so
+    /// a negative request is the largest), to INT_MAX / 2, doubled and
+    /// raised to SOCK_MIN_SNDBUF or SOCK_MIN_RCVBUF (:1326-1329,
+    /// __sock_set_rcvbuf :964-977).
+    pub fn memory(&self, direction: Direction, value: i32) -> u32 {
+        let (max, floor) = direction.pick((
+            (self.wmem_max, SOCK_MIN_SNDBUF),
+            (self.rmem_max, SOCK_MIN_RCVBUF),
+        ));
+        let clamped = (value as u32).min(max).min(i32::MAX as u32 / 2);
+        (clamped * 2).max(floor)
+    }
+
+    /// The ntcp size of a request `value`: the size its socket memory
+    /// allows (size_from_memory).
+    pub fn size(&self, direction: Direction, value: i32) -> usize {
+        size_from_memory(direction, self.memory(direction, value) as usize)
+    }
+
+    /// What getsockopt reports for an ntcp size of `bytes`: Linux's socket
+    /// memory for it (memory_from_size), at most INT_MAX.
+    pub fn reported(direction: Direction, bytes: usize) -> i32 {
+        memory_from_size(direction, bytes).min(i32::MAX as usize) as i32
+    }
+}
+
+/// ntcp's size, window bytes to receive or payload bytes to send, for
+/// Linux's sk_rcvbuf or sk_sndbuf `memory`, as ntcp-socket's
+/// buffer_size_from_memory (ntcp cce3865, crates/adapters/ntcp-socket/src/
+/// runtime.rs).
+///
+/// Receive: the window a locked sk_rcvbuf allows, tcp_full_space,
+/// memory * TCP_DEFAULT_SCALING_RATIO >> TCP_RMEM_TO_WIN_SCALE, half of it;
+/// before the SYN it clamps the window and the window scale
+/// (tcp_connect_init, net/ipv4/tcp_output.c:3912-3920 at v6.12.19, master's
+/// :4203; tcp_openreq_init_rwin, net/ipv4/tcp_minisocks.c:431-433, master's
+/// :449). SO_RCVBUF 212992 is 425984 bytes of memory, a 212992-byte window
+/// and window scale 2. Known deviation: Linux measures the ratio again
+/// (skb->len over skb->truesize) from the first segment larger than rcv_mss
+/// and resets window_clamp from it even when SO_RCVBUF locked it
+/// (tcp_measure_rcv_mss, net/ipv4/tcp_input.c:234-253 at v6.12.19,
+/// master's 255-287); ntcp copies payload into its ring, one byte per
+/// window byte, and keeps the default ratio.
+///
+/// Send: no halving. tcp_sendmsg charges the copied payload byte for byte
+/// (sk_wmem_queued_add, net/ipv4/tcp.c:1280 at v6.12.19, master's :1383)
+/// and writes stop once sk_wmem_queued reaches sk_sndbuf
+/// (__sk_stream_memory_free, include/net/sock.h:1355, master's :1417), so
+/// the payload limit is sk_sndbuf itself.
+pub fn size_from_memory(direction: Direction, memory: usize) -> usize {
+    match direction {
+        Direction::Send => memory,
+        Direction::Receive => (memory * TCP_DEFAULT_SCALING_RATIO) >> TCP_RMEM_TO_WIN_SCALE,
+    }
+}
+
+/// Linux's sk_rcvbuf or sk_sndbuf for ntcp's `size`, what getsockopt
+/// reports: the inverse of size_from_memory (receive: __tcp_space_from_win,
+/// include/net/tcp.h:1553-1563), as ntcp-socket's buffer_memory_from_size.
+pub fn memory_from_size(direction: Direction, size: usize) -> usize {
+    match direction {
+        Direction::Send => size,
+        Direction::Receive => {
+            size.saturating_mul(1 << TCP_RMEM_TO_WIN_SCALE) / TCP_DEFAULT_SCALING_RATIO
         }
     }
 }
@@ -331,6 +467,14 @@ pub struct Shim {
     /// Full drives that received no packet from the backend (handoffs of
     /// other members aside): their receive poll found none.
     pub polls_empty: u64,
+    /// Sockets whose send direction SO_SNDBUF locked, each counted once:
+    /// set on it, or on the listener that it was accepted from.
+    pub send_locks: u64,
+    /// Sockets whose receive direction SO_RCVBUF locked, likewise.
+    pub receive_locks: u64,
+    /// SO_SNDBUF and SO_RCVBUF settings ntcp's buffer budget refused
+    /// (ENOMEM), which Linux never refuses.
+    pub buffer_refusals: u64,
 }
 
 impl Shim {
@@ -356,6 +500,7 @@ pub struct Owner {
     address: Ipv4Addr,
     /// ntcp's connection limit, which also bounds a listener's backlog.
     max_connections: usize,
+    buffers: SocketBuffers,
     net: Box<dyn Engine>,
     /// The last tick given to ntcp, which rejects time going backwards.
     last_tick: u64,
@@ -392,9 +537,11 @@ fn ipv4(address: SocketAddr) -> SocketAddrV4 {
 }
 
 impl Owner {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         address: Ipv4Addr,
         max_connections: usize,
+        buffers: SocketBuffers,
         flush: Flush,
         net: Box<dyn Engine>,
         now: u64,
@@ -404,6 +551,7 @@ impl Owner {
         Self {
             address,
             max_connections,
+            buffers,
             net,
             last_tick: now,
             descriptors: Vec::new(),
@@ -654,11 +802,21 @@ impl Owner {
                 let Some(&fd) = self.connections.get(&connection) else {
                     return;
                 };
+                // A failed connect's sizes, for getsockopt once ntcp lets it
+                // go.
+                let connecting = matches!(
+                    self.socket_mut(fd).expect("mapped connection").state,
+                    State::Connecting(_)
+                );
+                let sizes = connecting
+                    .then(|| self.net.buffer_capacities(connection).ok())
+                    .flatten();
                 let socket = self.socket_mut(fd).expect("mapped connection");
                 match socket.state {
                     State::Connecting(_) => {
                         socket.state = State::Failed;
                         socket.error = errno::refused(reason);
+                        socket.sizes = sizes.or(socket.sizes);
                         self.connections.remove(&connection);
                         let _ = self.net.close(connection);
                     }
@@ -924,6 +1082,22 @@ impl Owner {
                 Err(e) => return Err(errno::of(&e)),
             }
         };
+        // The sizes SO_SNDBUF and SO_RCVBUF locked before listen, for the
+        // children it accepts; receive first, the one the budget may refuse.
+        let (send, receive) = self.socket_mut(fd)?.locked;
+        let applied = receive
+            .map_or(Ok(()), |bytes| {
+                self.net.set_listener_receive_buffer(listener, bytes)
+            })
+            .and_then(|()| {
+                send.map_or(Ok(()), |bytes| {
+                    self.net.set_listener_send_buffer(listener, bytes)
+                })
+            });
+        if let Err(e) = applied {
+            let _ = self.net.close_listener(listener);
+            return Err(errno::of(&e));
+        }
         self.listeners.insert(listener, fd);
         self.listeners_changed = true;
         let socket = self.socket_mut(fd)?;
@@ -957,13 +1131,21 @@ impl Owner {
             }
         };
         // Linux's child copies its listener's options when it is created;
-        // here, when it is accepted.
-        let (nodelay, linger) = {
+        // here, when it is accepted. ntcp opened it with the listener's
+        // locked buffer sizes (inet_csk_clone_lock copies sk_userlocks).
+        let (nodelay, linger, locked) = {
             let listener = self.socket_mut(fd)?;
-            (listener.nodelay, listener.linger)
+            (listener.nodelay, listener.linger, listener.locked)
         };
         let info = match self.net.connection_info(id) {
             Ok(info) => info,
+            Err(e) => {
+                let _ = self.net.close(id);
+                return Err(errno::of(&e));
+            }
+        };
+        let sizes = match self.net.buffer_capacities(id) {
+            Ok(sizes) => sizes,
             Err(e) => {
                 let _ = self.net.close(id);
                 return Err(errno::of(&e));
@@ -975,6 +1157,8 @@ impl Owner {
         socket.peer = Some(ipv4(info.peer));
         socket.nodelay = nodelay;
         socket.linger = linger;
+        socket.locked = locked;
+        socket.sizes = Some(sizes);
         let peer = ipv4(info.peer);
         let new = match self.allocate(Descriptor::Socket(socket)) {
             Ok(new) => new,
@@ -986,6 +1170,8 @@ impl Owner {
         if nodelay {
             let _ = self.net.set_nodelay(id, true);
         }
+        self.shim.send_locks += u64::from(locked.0.is_some());
+        self.shim.receive_locks += u64::from(locked.1.is_some());
         self.connections.insert(id, new);
         Ok((new as i32, peer))
     }
@@ -1001,8 +1187,15 @@ impl Owner {
         if peer.ip().is_unspecified() || peer.port() == 0 {
             return Err(libc::EADDRNOTAVAIL);
         }
-        let port = socket.local.map(|a| a.port());
-        let id = match self.net.connect_from(SocketAddr::V4(peer), port) {
+        // Sizes locked before connect open the connection, before its SYN
+        // sets the window scale (tcp_connect_init clamps window_clamp to a
+        // locked sk_rcvbuf).
+        let options = ConnectOptions {
+            local_port: socket.local.map(|a| a.port()),
+            send_buffer: socket.locked.0,
+            receive_buffer: socket.locked.1,
+        };
+        let id = match self.net.connect_with(SocketAddr::V4(peer), options) {
             Ok(id) => id,
             Err(e) => {
                 if matches!(e, Error::AddressNotAvailable) {
@@ -1012,9 +1205,17 @@ impl Owner {
             }
         };
         let info = self.net.connection_info(id);
+        let sizes = match self.net.buffer_capacities(id) {
+            Ok(sizes) => sizes,
+            Err(e) => {
+                let _ = self.net.abort(id);
+                return Err(errno::of(&e));
+            }
+        };
         let socket = self.socket_mut(fd)?;
         socket.state = State::Connecting(id);
         socket.peer = Some(peer);
+        socket.sizes = Some(sizes);
         if let Ok(info) = info {
             socket.local = Some(ipv4(info.local));
         }
@@ -1329,6 +1530,92 @@ impl Owner {
         Ok(self.socket(fd)?.1.linger.get())
     }
 
+    /// setsockopt(SOL_SOCKET, SO_SNDBUF or SO_RCVBUF) with the int `value`,
+    /// or the errno its decoding gave: the request clamped and doubled as
+    /// Linux's sk_setsockopt does (SocketBuffers::memory), the direction
+    /// locked at the size that memory allows (size_from_memory). An unconnected
+    /// socket keeps it for its listener or connection; a listener's
+    /// children accepted from now on take it; a connection takes it now,
+    /// a larger receive size growing its ring, which ntcp's buffer budget
+    /// may refuse (ENOMEM, counted: Linux never refuses).
+    pub fn set_buffer(&mut self, fd: i32, direction: Direction, value: Result<i32>) -> Result<i32> {
+        let buffers = self.buffers;
+        let (fd, socket) = self.socket(fd)?;
+        let bytes = buffers.size(direction, value?);
+        let state = socket.state;
+        let applied = match (state, direction) {
+            (State::Listening(l), Direction::Send) => self.net.set_listener_send_buffer(l, bytes),
+            (State::Listening(l), Direction::Receive) => {
+                self.net.set_listener_receive_buffer(l, bytes)
+            }
+            (State::Connecting(id) | State::Connected(id), Direction::Send) => {
+                self.net.set_send_buffer(id, bytes)
+            }
+            (State::Connecting(id) | State::Connected(id), Direction::Receive) => {
+                self.net.set_receive_buffer(id, bytes)
+            }
+            (State::Fresh | State::Failed, _) => Ok(()),
+        };
+        match applied {
+            Ok(()) => {}
+            // An ended connection keeps the size for getsockopt alone.
+            Err(Error::ConnectionClosed(_) | Error::InvalidHandle | Error::Stopped) => {}
+            Err(e) => {
+                self.shim.buffer_refusals += u64::from(matches!(e, Error::NoMemory));
+                return Err(errno::of(&e));
+            }
+        }
+        let socket = self.socket_mut(fd)?;
+        let (lock, size) = match direction {
+            Direction::Send => (
+                &mut socket.locked.0,
+                socket.sizes.as_mut().map(|s| &mut s.0),
+            ),
+            Direction::Receive => (
+                &mut socket.locked.1,
+                socket.sizes.as_mut().map(|s| &mut s.1),
+            ),
+        };
+        let first = lock.replace(bytes).is_none();
+        if let Some(size) = size {
+            *size = bytes;
+        }
+        match direction {
+            Direction::Send => self.shim.send_locks += u64::from(first),
+            Direction::Receive => self.shim.receive_locks += u64::from(first),
+        }
+        Ok(0)
+    }
+
+    /// getsockopt(SOL_SOCKET, SO_SNDBUF or SO_RCVBUF): the live size of the
+    /// socket's connection or listener (an unconnected socket's: what it
+    /// locked, else what a connection opens with), or the last one read
+    /// once ntcp no longer has it, as Linux's socket memory
+    /// (memory_from_size): unlocked too, the live size autotuning gave.
+    pub fn buffer_of(&mut self, fd: i32, direction: Direction) -> Result<i32> {
+        let initial = self.buffers.initial;
+        let (fd, socket) = self.socket(fd)?;
+        let (state, locked, last) = (socket.state, socket.locked, socket.sizes);
+        let live = match state {
+            State::Fresh => Ok((locked.0.unwrap_or(initial.0), locked.1.unwrap_or(initial.1))),
+            State::Listening(l) => self.net.listener_buffer_capacities(l),
+            State::Connecting(id) | State::Connected(id) => self.net.buffer_capacities(id),
+            State::Failed => Err(Error::InvalidHandle),
+        };
+        let sizes = match live {
+            Ok(sizes) if state == State::Fresh => sizes,
+            Ok(sizes) => {
+                self.socket_mut(fd)?.sizes = Some(sizes);
+                sizes
+            }
+            Err(Error::InvalidHandle) => {
+                last.expect("a connected socket's sizes were read at connect or accept")
+            }
+            Err(e) => return Err(errno::of(&e)),
+        };
+        Ok(SocketBuffers::reported(direction, direction.pick(sizes)))
+    }
+
     pub fn setsockopt(
         &mut self,
         fd: i32,
@@ -1572,6 +1859,7 @@ impl Owner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status;
     use ntcp_native::{ConnectionInfo, Counters, DrainReport, Readiness};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1592,7 +1880,11 @@ mod tests {
     }
 
     impl Engine for Busy {
-        fn connect_from(&mut self, _: SocketAddr, _: Option<u16>) -> ntcp_native::Result<ConnId> {
+        fn connect_with(
+            &mut self,
+            _: SocketAddr,
+            _: ConnectOptions,
+        ) -> ntcp_native::Result<ConnId> {
             unimplemented!()
         }
         fn listen(&mut self, _: u16, _: usize) -> ntcp_native::Result<ListenerId> {
@@ -1620,6 +1912,28 @@ mod tests {
             unimplemented!()
         }
         fn set_nodelay(&mut self, _: ConnId, _: bool) -> ntcp_native::Result<()> {
+            unimplemented!()
+        }
+        fn set_send_buffer(&mut self, _: ConnId, _: usize) -> ntcp_native::Result<()> {
+            unimplemented!()
+        }
+        fn set_receive_buffer(&mut self, _: ConnId, _: usize) -> ntcp_native::Result<()> {
+            unimplemented!()
+        }
+        fn set_listener_send_buffer(&mut self, _: ListenerId, _: usize) -> ntcp_native::Result<()> {
+            unimplemented!()
+        }
+        fn set_listener_receive_buffer(
+            &mut self,
+            _: ListenerId,
+            _: usize,
+        ) -> ntcp_native::Result<()> {
+            unimplemented!()
+        }
+        fn buffer_capacities(&self, _: ConnId) -> ntcp_native::Result<(usize, usize)> {
+            unimplemented!()
+        }
+        fn listener_buffer_capacities(&self, _: ListenerId) -> ntcp_native::Result<(usize, usize)> {
             unimplemented!()
         }
         fn connection_info(&self, _: ConnId) -> ntcp_native::Result<ConnectionInfo> {
@@ -1664,6 +1978,13 @@ mod tests {
         }
     }
 
+    /// The guest's net.core.rmem_max and wmem_max, ntcp's initial sizes.
+    const BUFFERS: SocketBuffers = SocketBuffers {
+        rmem_max: 212_992,
+        wmem_max: 212_992,
+        initial: (65536, 65536),
+    };
+
     /// An owner of `max_connections` on a Busy engine whose full drives
     /// receive `arrivals`, and what the engine saw.
     fn busy(max_connections: usize, arrivals: &[usize]) -> (Owner, Rc<RefCell<Drives>>) {
@@ -1675,6 +1996,7 @@ mod tests {
         let owner = Owner::new(
             Ipv4Addr::new(198, 18, 0, 1),
             max_connections,
+            BUFFERS,
             Flush::Deferred,
             Box::new(net),
             monotonic_ns(),
@@ -1825,5 +2147,69 @@ mod tests {
         assert_eq!(unbounded.get(), [1, 0xA5E3_53F7u32 as i32]);
         assert_eq!(unbounded.set(0, 3).get(), [0, 0xA5E3_53F7u32 as i32]);
         assert!(!unbounded.aborts());
+    }
+
+    #[test]
+    fn buffer_requests_are_clamped_floored_and_doubled_as_linux_does() {
+        use Direction::{Receive, Send};
+        // What Linux 6.12 x86-64 gives with rmem_max = wmem_max = 212992
+        // (getsockopt after setsockopt, run in a network namespace).
+        for (value, rcvbuf, sndbuf) in [
+            (0, 2304, 4608),
+            (1, 2304, 4608),
+            (1000, 2304, 4608),
+            (1152, 2304, 4608),
+            (2304, 4608, 4608),
+            (65536, 131072, 131072),
+            (212992, 425984, 425984),
+            (2 << 20, 425984, 425984),
+            (i32::MAX, 425984, 425984),
+            (-1, 425984, 425984),
+            (i32::MIN, 425984, 425984),
+        ] {
+            assert_eq!(BUFFERS.memory(Receive, value), rcvbuf, "SO_RCVBUF {value}");
+            assert_eq!(BUFFERS.memory(Send, value), sndbuf, "SO_SNDBUF {value}");
+            // ntcp's receive window is half the memory (the clamped request,
+            // undoubled), its send limit all of it; getsockopt reports the
+            // memory again.
+            let (receive, send) = (BUFFERS.size(Receive, value), BUFFERS.size(Send, value));
+            assert_eq!((receive, send), (rcvbuf as usize / 2, sndbuf as usize));
+            assert_eq!(SocketBuffers::reported(Receive, receive), rcvbuf as i32);
+            assert_eq!(SocketBuffers::reported(Send, send), sndbuf as i32);
+        }
+        // 212992 is a 212992-byte window (scale 2) and 425984 bytes to send.
+        assert_eq!(BUFFERS.size(Receive, 2 << 20), 212992);
+        assert_eq!(BUFFERS.size(Send, 2 << 20), 425984);
+        assert_eq!(status::window_scale(BUFFERS.size(Receive, 212992)), 2);
+        // Negative control: a doubled receive size would offer scale 3.
+        assert_eq!(status::window_scale(425984), 3);
+        // Unlocked, the live sizes go back the same way: ntcp's 64 KiB
+        // initial window is 128 KiB of memory, its 64 KiB send limit 64 KiB.
+        assert_eq!(SocketBuffers::reported(Receive, 65536), 131072);
+        assert_eq!(SocketBuffers::reported(Send, 65536), 65536);
+        // Each direction has its own maximum (and floor).
+        let apart = SocketBuffers {
+            rmem_max: 1 << 20,
+            wmem_max: 4096,
+            ..BUFFERS
+        };
+        assert_eq!(apart.memory(Receive, 4 << 20), 2 << 20);
+        assert_eq!(apart.memory(Send, 4 << 20), 8192);
+        // A maximum past INT_MAX / 2 stops there, so that the double is an
+        // int (sock.c:1326, :964).
+        let huge = SocketBuffers {
+            rmem_max: i32::MAX as u32,
+            wmem_max: i32::MAX as u32,
+            ..BUFFERS
+        };
+        assert_eq!(huge.memory(Receive, -1), (i32::MAX as u32 / 2) * 2);
+        assert_eq!(huge.memory(Send, i32::MAX), (i32::MAX as u32 / 2) * 2);
+        // Memory past INT_MAX is reported as INT_MAX.
+        assert_eq!(SocketBuffers::reported(Receive, 65535 << 14), 2_147_450_880);
+        assert_eq!(SocketBuffers::reported(Receive, 1 << 30), i32::MAX);
+        assert_eq!(SocketBuffers::reported(Send, usize::MAX), i32::MAX);
+        assert_eq!(Direction::of(libc::SO_SNDBUF), Some(Send));
+        assert_eq!(Direction::of(libc::SO_RCVBUF), Some(Receive));
+        assert_eq!(Direction::of(libc::SO_RCVBUFFORCE), None);
     }
 }

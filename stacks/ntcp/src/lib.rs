@@ -30,6 +30,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -64,6 +65,9 @@ struct Global {
     config: Config,
     /// The buffer memory the owners share.
     buffer: GroupMemory,
+    /// net.core.rmem_max and wmem_max, which SO_RCVBUF and SO_SNDBUF are
+    /// clamped to.
+    limits: BufferLimits,
     seeds: Vec<Mutex<Option<Seed>>>,
     members: Vec<Membership>,
     status: Option<Arc<Status>>,
@@ -264,6 +268,68 @@ impl Memory {
     }
 }
 
+/// net.core.rmem_max and wmem_max: the configuration's ("config"), else
+/// the kernel's, read from /proc/sys/net/core at ntcp_mux_init ("proc"),
+/// so that SO_RCVBUF and SO_SNDBUF clamp a request as the Linux sockets of
+/// the same host do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct BufferLimits {
+    rmem_max: u32,
+    wmem_max: u32,
+    source: &'static str,
+}
+
+/// Where the kernel's limits are read from.
+const SYSCTL_NET_CORE: &str = "/proc/sys/net/core";
+
+impl BufferLimits {
+    fn of(config: &Config) -> Result<Self, (i32, String)> {
+        if let Some((rmem_max, wmem_max)) = config.socket_buffer_max {
+            return Ok(Self {
+                rmem_max,
+                wmem_max,
+                source: "config",
+            });
+        }
+        let read = |name: &str| sysctl(&Path::new(SYSCTL_NET_CORE).join(name));
+        Ok(Self {
+            rmem_max: read("rmem_max")?,
+            wmem_max: read("wmem_max")?,
+            source: "proc",
+        })
+    }
+
+    /// The owner's SO_SNDBUF and SO_RCVBUF, whose connections open with
+    /// `buffers`' initial sizes.
+    fn socket_buffers(&self, buffers: ntcp::Buffers) -> owner::SocketBuffers {
+        owner::SocketBuffers {
+            rmem_max: self.rmem_max,
+            wmem_max: self.wmem_max,
+            initial: (buffers.send.initial, buffers.receive.initial),
+        }
+    }
+}
+
+/// The value of the int sysctl at `path`, 1 to INT_MAX.
+fn sysctl(path: &Path) -> Result<u32, (i32, String)> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        (
+            e.raw_os_error().unwrap_or(libc::EIO),
+            format!("cannot read {}: {e}", path.display()),
+        )
+    })?;
+    text.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&v| (1..=i32::MAX as u32).contains(&v))
+        .ok_or_else(|| {
+            (
+                libc::EINVAL,
+                format!("{} is not 1 to {}: {text:?}", path.display(), i32::MAX),
+            )
+        })
+}
+
 /// The buffer memory the owners share, as Linux keeps one tcp_mem for every
 /// CPU: the thresholds ntcp's NetworkConfig::memory_cap_for (tcp_init_mem)
 /// gives the memory the stack may use, "low" and "pressure" (where memory
@@ -459,6 +525,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
     let config = Config::parse(&text).map_err(|e| (libc::EINVAL, format!("{path}: {e}")))?;
     let memory = Memory::of(&config)?;
     let buffer = GroupMemory::of(memory.bytes);
+    let limits = BufferLimits::of(&config)?;
     let owners = config.owners;
     #[cfg_attr(not(feature = "dpdk"), allow(unused_mut))]
     let mut global = match config.io {
@@ -505,6 +572,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
                 seeds,
                 config,
                 buffer,
+                limits,
                 status: None,
                 active: AtomicUsize::new(0),
                 #[cfg(feature = "dpdk")]
@@ -531,11 +599,19 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
                     .collect(),
                 config,
                 buffer,
+                limits,
                 status: None,
                 active: AtomicUsize::new(0),
                 port: Some(port),
             };
-            global.status = status(&global.config, memory, buffer, steering.description, tso)?;
+            global.status = status(
+                &global.config,
+                memory,
+                buffer,
+                limits,
+                steering.description,
+                tso,
+            )?;
             global
         }
         #[cfg(not(feature = "dpdk"))]
@@ -553,6 +629,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
             &global.config,
             memory,
             buffer,
+            limits,
             json!({"mode": "loopback"}),
             tso,
         )?;
@@ -565,6 +642,7 @@ fn status(
     config: &Config,
     memory: Memory,
     buffer: GroupMemory,
+    limits: BufferLimits,
     steering: Value,
     tso: Value,
 ) -> Result<Option<Arc<Status>>, (i32, String)> {
@@ -590,6 +668,10 @@ fn status(
         "buffer_memory".into(),
         json!({"low": buffer.low, "pressure": buffer.pressure, "max": buffer.max,
                "batch_bytes": buffer.batch}),
+    );
+    header.insert(
+        "socket_buffers".into(),
+        status::socket_buffers(limits.rmem_max, limits.wmem_max, limits.source),
     );
     let addresses: Vec<_> = (0..config.threads())
         .map(|i| config.address_of(i))
@@ -774,6 +856,7 @@ fn build_owner(
         Owner::new(
             address,
             config.max_connections,
+            global.limits.socket_buffers(buffers),
             config.flush,
             net,
             now,
@@ -1193,6 +1276,22 @@ pub unsafe extern "C" fn ntcp_mux_setsockopt(
             };
             return o.set_linger(fd, linger);
         }
+        if level == libc::SOL_SOCKET
+            && let Some(direction) = owner::Direction::of(name)
+        {
+            // do_sock_setsockopt's negative optlen (net/socket.c:2308), then
+            // sk_setsockopt's int length and its copy (net/core/sock.c:1190,
+            // :1193).
+            let size = if (len as c_int) < size_of::<c_int>() as c_int {
+                Err(libc::EINVAL)
+            } else if value.is_null() {
+                Err(libc::EFAULT)
+            } else {
+                // SAFETY: at least sizeof(int) readable bytes.
+                Ok(unsafe { std::ptr::read_unaligned(value.cast::<c_int>()) })
+            };
+            return o.set_buffer(fd, direction, size);
+        }
         let value = if !value.is_null() && len as usize >= size_of::<c_int>() {
             // SAFETY: at least sizeof(int) readable bytes.
             Some(unsafe { std::ptr::read_unaligned(value.cast::<c_int>()) })
@@ -1201,6 +1300,41 @@ pub unsafe extern "C" fn ntcp_mux_setsockopt(
         };
         o.setsockopt(fd, level, name, value)
     }))
+}
+
+/// Copy an option's value `bytes` out as Linux's sk_getsockopt does
+/// (net/core/sock.c:1706-1709, :2093-2100): a negative *len is EINVAL, a
+/// longer one is cut to the value's length, a shorter one cuts the value;
+/// *len is set to what was copied.
+///
+/// # Safety
+/// `len` is NULL or readable and writable; `value` is NULL or has *len
+/// writable bytes.
+unsafe fn copy_option(
+    bytes: &[u8],
+    value: *mut c_void,
+    len: *mut libc::socklen_t,
+) -> owner::Result<i32> {
+    if len.is_null() {
+        return Err(libc::EFAULT);
+    }
+    // SAFETY: `len` is readable.
+    let requested = unsafe { *len } as c_int;
+    if requested < 0 {
+        return Err(libc::EINVAL);
+    }
+    let n = (requested as usize).min(bytes.len());
+    if n > 0 && value.is_null() {
+        return Err(libc::EFAULT);
+    }
+    // SAFETY: `value` has *len >= n writable bytes, and `len` is writable.
+    unsafe {
+        if n > 0 {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), value.cast::<u8>(), n);
+        }
+        *len = n as libc::socklen_t;
+    }
+    Ok(0)
 }
 
 /// # Safety
@@ -1215,29 +1349,17 @@ pub unsafe extern "C" fn ntcp_mux_getsockopt(
 ) -> c_int {
     ret(with_owner(|o| {
         if (level, name) == (libc::SOL_SOCKET, libc::SO_LINGER) {
-            // Linux's sk_getsockopt: a negative length is EINVAL, a longer
-            // one than struct linger's is cut to it, a shorter one cuts it.
             let linger = o.linger_of(fd)?;
-            if len.is_null() {
-                return Err(libc::EFAULT);
-            }
-            // SAFETY: `len` is readable.
-            let requested = unsafe { *len } as c_int;
-            if requested < 0 {
-                return Err(libc::EINVAL);
-            }
             let bytes: Vec<u8> = linger.iter().flat_map(|v| v.to_ne_bytes()).collect();
-            let n = (requested as usize).min(bytes.len());
-            if n > 0 && value.is_null() {
-                return Err(libc::EFAULT);
-            }
-            // SAFETY: `value` has *len >= n writable bytes, and `len` is
-            // writable.
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), value.cast::<u8>(), n);
-                *len = n as libc::socklen_t;
-            }
-            return Ok(0);
+            // SAFETY: the caller's.
+            return unsafe { copy_option(&bytes, value, len) };
+        }
+        if level == libc::SOL_SOCKET
+            && let Some(direction) = owner::Direction::of(name)
+        {
+            let size = o.buffer_of(fd, direction)?;
+            // SAFETY: the caller's.
+            return unsafe { copy_option(&size.to_ne_bytes(), value, len) };
         }
         if value.is_null() || len.is_null() {
             return Err(libc::EFAULT);
@@ -1480,8 +1602,11 @@ mod tests {
                    "window_scale": 10})
         );
         assert_eq!(buffers.memory.high, group.max);
-        net.connect_from("198.18.0.2:7000".parse().unwrap(), None)
-            .unwrap();
+        net.connect_with(
+            "198.18.0.2:7000".parse().unwrap(),
+            ntcp_native::ConnectOptions::default(),
+        )
+        .unwrap();
         net.drive(now, ntcp_native::WorkBudget::new(64, 64, 64, 64))
             .unwrap();
         let mut packet = [0u8; 2048];
@@ -1511,6 +1636,24 @@ mod tests {
         opens: usize,
         headroom: usize,
     ) -> Owner {
+        owner_limited(address, wire, opens, headroom, LIMITS)
+    }
+
+    /// The guest's net.core.rmem_max and wmem_max (Linux 6.12's defaults).
+    const LIMITS: BufferLimits = BufferLimits {
+        rmem_max: 212_992,
+        wmem_max: 212_992,
+        source: "config",
+    };
+
+    /// `owner` with SO_RCVBUF and SO_SNDBUF clamped to `limits`.
+    fn owner_limited(
+        address: Ipv4Addr,
+        wire: std::os::unix::net::UnixDatagram,
+        opens: usize,
+        headroom: usize,
+        limits: BufferLimits,
+    ) -> Owner {
         let mut network = NetworkConfig::new(IpAddr::V4(address), 1500);
         network.tcp.max_connections = CONNECTIONS;
         network.tcp.connection.timebase.units_per_second = 1_000_000_000;
@@ -1521,10 +1664,12 @@ mod tests {
         network.tcp.buffer_pressure_bytes = Some(cap);
         network.tcp.buffer_low_bytes = Some(cap - 1);
         let now = owner::monotonic_ns();
+        let buffers = limits.socket_buffers(network.tcp.buffers());
         let net = Network::new(network, wire, [7; 32], now).unwrap();
         Owner::new(
             address,
             CONNECTIONS,
+            buffers,
             Flush::Deferred,
             Box::new(net),
             now,
@@ -1662,5 +1807,388 @@ mod tests {
             "{partial} partial writes and {refused} refused by memory"
         );
         assert_eq!(server.refusals(), owner::Refusals::default());
+    }
+
+    /// The TCP flags of the IPv4 segment `packet`.
+    fn tcp_flags(packet: &[u8]) -> u8 {
+        packet[usize::from(packet[0] & 0x0f) * 4 + 13]
+    }
+
+    /// Every packet waiting on `socket`.
+    fn received(socket: &std::os::unix::net::UnixDatagram) -> Vec<Vec<u8>> {
+        let mut packets = Vec::new();
+        let mut buffer = [0u8; 2048];
+        while let Ok(len) = socket.recv(&mut buffer) {
+            packets.push(buffer[..len].to_vec());
+        }
+        packets
+    }
+
+    fn datagram_pair() -> (
+        std::os::unix::net::UnixDatagram,
+        std::os::unix::net::UnixDatagram,
+    ) {
+        let (near, far) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        near.set_nonblocking(true).unwrap();
+        far.set_nonblocking(true).unwrap();
+        (near, far)
+    }
+
+    const SERVER: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+    const CLIENT: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 2);
+    const STREAM: i32 = libc::SOCK_STREAM | libc::SOCK_NONBLOCK;
+    const ROOM: usize = CONNECTIONS * 70 * 65536;
+
+    /// The SYN a nonblocking connect from a fresh socket of `client` sends,
+    /// after `prepare` on that socket, read off the far end of its link.
+    fn syn_of(
+        client: &mut Owner,
+        far: &std::os::unix::net::UnixDatagram,
+        prepare: impl FnOnce(&mut Owner, i32),
+    ) -> Vec<u8> {
+        let fd = client.socket_create(libc::AF_INET, STREAM, 0).unwrap();
+        prepare(client, fd);
+        assert_eq!(
+            client.connect(fd, SocketAddrV4::new(SERVER, 7000)),
+            Err(libc::EINPROGRESS)
+        );
+        let syns: Vec<_> = received(far)
+            .into_iter()
+            .filter(|p| tcp_flags(p) & 0x12 == 0x02)
+            .collect();
+        assert_eq!(syns.len(), 1, "one SYN");
+        client.close(fd).unwrap();
+        syns.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn a_receive_size_locked_before_connect_sets_the_syns_window_scale() {
+        use owner::Direction::Receive;
+        let (near, far) = datagram_pair();
+        let mut client = owner(CLIENT, near, CONNECTIONS, ROOM);
+        // SO_RCVBUF 212992: 425984 bytes of memory, a 212992-byte window at
+        // the default scaling ratio, window scale 2, as Linux's
+        // tcp_connect_init.
+        let syn = syn_of(&mut client, &far, |o, fd| {
+            o.set_buffer(fd, Receive, Ok(212992)).unwrap();
+            assert_eq!(o.buffer_of(fd, Receive), Ok(425984));
+        });
+        assert_eq!(window_scale_option(&syn), Some(2));
+        // Linux's floor (SOCK_MIN_RCVBUF, 2304 of memory) reaches the SYN
+        // too: a 1152-byte window needs no scaling.
+        let syn = syn_of(&mut client, &far, |o, fd| {
+            o.set_buffer(fd, Receive, Ok(1)).unwrap();
+            assert_eq!(o.buffer_of(fd, Receive), Ok(2304));
+        });
+        assert_eq!(window_scale_option(&syn), Some(0));
+        // Negative control: an unlocked socket offers the scale of ntcp's
+        // receive maximum, 32 MiB, and reports twice the initial window.
+        let syn = syn_of(&mut client, &far, |o, fd| {
+            assert_eq!(o.buffer_of(fd, Receive), Ok(131072));
+        });
+        assert_eq!(window_scale_option(&syn), Some(10));
+        // A send size alone leaves the scale alone.
+        let syn = syn_of(&mut client, &far, |o, fd| {
+            o.set_buffer(fd, owner::Direction::Send, Ok(212992))
+                .unwrap();
+        });
+        assert_eq!(window_scale_option(&syn), Some(10));
+        let shim = client.shim();
+        assert_eq!((shim.send_locks, shim.receive_locks), (1, 2));
+    }
+
+    /// Server and client owners over two links, joined by the test, which
+    /// keeps what the server sent: drive both and carry every packet across.
+    struct Relay {
+        server: Owner,
+        client: Owner,
+        server_epoll: i32,
+        client_epoll: i32,
+        server_far: std::os::unix::net::UnixDatagram,
+        client_far: std::os::unix::net::UnixDatagram,
+        from_server: Vec<Vec<u8>>,
+    }
+
+    impl Relay {
+        fn new(server_headroom: usize) -> Self {
+            let (server_near, server_far) = datagram_pair();
+            let (client_near, client_far) = datagram_pair();
+            let mut server = owner(SERVER, server_near, 1, server_headroom);
+            let mut client = owner(CLIENT, client_near, CONNECTIONS, ROOM);
+            let (server_epoll, client_epoll) = (
+                server.epoll_create().unwrap(),
+                client.epoll_create().unwrap(),
+            );
+            Self {
+                server,
+                client,
+                server_epoll,
+                client_epoll,
+                server_far,
+                client_far,
+                from_server: Vec::new(),
+            }
+        }
+
+        fn step(&mut self) {
+            self.server.epoll_wait(self.server_epoll, 8, 0).unwrap();
+            self.client.epoll_wait(self.client_epoll, 8, 0).unwrap();
+            for packet in received(&self.server_far) {
+                self.client_far.send(&packet).unwrap();
+                self.from_server.push(packet);
+            }
+            for packet in received(&self.client_far) {
+                self.server_far.send(&packet).unwrap();
+            }
+        }
+
+        /// A connection from a fresh client socket to `listener` on `port`:
+        /// (the client's socket, the server's accepted one).
+        fn connect(&mut self, listener: i32, port: u16) -> (i32, i32) {
+            let fd = self.client.socket_create(libc::AF_INET, STREAM, 0).unwrap();
+            assert_eq!(
+                self.client.connect(fd, SocketAddrV4::new(SERVER, port)),
+                Err(libc::EINPROGRESS)
+            );
+            for _ in 0..1000 {
+                self.step();
+                match self.server.accept(listener, libc::SOCK_NONBLOCK) {
+                    Ok((accepted, _)) => return (fd, accepted),
+                    Err(errno) => assert_eq!(errno, libc::EAGAIN),
+                }
+            }
+            panic!("never accepted");
+        }
+
+        /// The window scale of the last SYN-ACK the server sent.
+        fn syn_ack_scale(&self) -> Option<u8> {
+            let syn_ack = self
+                .from_server
+                .iter()
+                .rev()
+                .find(|p| tcp_flags(p) & 0x12 == 0x12)
+                .expect("a SYN-ACK");
+            window_scale_option(syn_ack)
+        }
+    }
+
+    #[test]
+    fn a_listeners_locked_sizes_go_to_the_children_it_accepts_and_their_syn_ack() {
+        use owner::Direction::{Receive, Send};
+        let mut relay = Relay::new(CONNECTIONS * 70 * 65536);
+        let listener = relay
+            .server
+            .socket_create(libc::AF_INET, STREAM, 0)
+            .unwrap();
+        // Set before listen, as SPDK's utcp does: kept, then given to the
+        // listener.
+        relay
+            .server
+            .set_buffer(listener, Receive, Ok(2 << 20))
+            .unwrap();
+        relay
+            .server
+            .set_buffer(listener, Send, Ok(100_000))
+            .unwrap();
+        relay
+            .server
+            .bind(listener, SocketAddrV4::new(SERVER, 7000))
+            .unwrap();
+        relay.server.listen(listener, 4).unwrap();
+        assert_eq!(relay.server.buffer_of(listener, Receive), Ok(425984));
+        assert_eq!(relay.server.buffer_of(listener, Send), Ok(200_000));
+        let (_, locked) = relay.connect(listener, 7000);
+        // tcp_openreq_init_rwin: the clamped 212992-byte window, scale 2.
+        assert_eq!(relay.syn_ack_scale(), Some(2));
+        assert_eq!(relay.server.buffer_of(locked, Receive), Ok(425984));
+        assert_eq!(relay.server.buffer_of(locked, Send), Ok(200_000));
+        // Changing the listener's leaves the child accepted already.
+        relay
+            .server
+            .set_buffer(listener, Receive, Ok(65536))
+            .unwrap();
+        relay.server.set_buffer(listener, Send, Ok(4096)).unwrap();
+        assert_eq!(relay.server.buffer_of(locked, Receive), Ok(425984));
+        assert_eq!(relay.server.buffer_of(locked, Send), Ok(200_000));
+        let (_, later) = relay.connect(listener, 7000);
+        assert_eq!(relay.syn_ack_scale(), Some(1));
+        assert_eq!(relay.server.buffer_of(later, Receive), Ok(131072));
+        assert_eq!(relay.server.buffer_of(later, Send), Ok(8192));
+        // Listener, then two children, each direction counted once.
+        let shim = relay.server.shim();
+        assert_eq!((shim.send_locks, shim.receive_locks), (3, 3));
+        // Negative control: an unlocked listener's children offer the
+        // receive maximum's scale and report ntcp's initial sizes.
+        let open = relay
+            .server
+            .socket_create(libc::AF_INET, STREAM, 0)
+            .unwrap();
+        relay.server.close(listener).unwrap();
+        relay
+            .server
+            .bind(open, SocketAddrV4::new(SERVER, 7002))
+            .unwrap();
+        relay.server.listen(open, 4).unwrap();
+        let (_, unlocked) = relay.connect(open, 7002);
+        assert_eq!(relay.syn_ack_scale(), Some(10));
+        assert_eq!(relay.server.buffer_of(unlocked, Receive), Ok(131072));
+        assert_eq!(relay.server.buffer_of(unlocked, Send), Ok(65536));
+        let shim = relay.server.shim();
+        assert_eq!((shim.send_locks, shim.receive_locks), (3, 3));
+    }
+
+    #[test]
+    fn a_locked_send_size_queues_twice_the_request_until_eagain() {
+        use owner::Direction::Send;
+        let mss = 1460;
+        // Bytes a connection queues, none acknowledged (the server does not
+        // run once it accepted), before a write fails with EAGAIN.
+        let queued = |request: Option<i32>| {
+            let mut relay = Relay::new(CONNECTIONS * 70 * 65536);
+            let listener = relay
+                .server
+                .socket_create(libc::AF_INET, STREAM, 0)
+                .unwrap();
+            relay
+                .server
+                .bind(listener, SocketAddrV4::new(SERVER, 7000))
+                .unwrap();
+            relay.server.listen(listener, 4).unwrap();
+            let (fd, _) = relay.connect(listener, 7000);
+            // The client takes the handshake's last ACK in.
+            relay.client.epoll_wait(relay.client_epoll, 8, 0).unwrap();
+            if let Some(request) = request {
+                relay.client.set_buffer(fd, Send, Ok(request)).unwrap();
+            }
+            let limit = relay.client.buffer_of(fd, Send).unwrap() as usize;
+            let chunk = [7u8; 4096];
+            let mut total = 0;
+            loop {
+                match relay.client.write(fd, &[&chunk]) {
+                    Ok(n) => total += n as usize,
+                    Err(errno) => {
+                        assert_eq!(errno, libc::EAGAIN);
+                        break;
+                    }
+                }
+                assert!(total <= 1 << 22, "never EAGAIN");
+            }
+            (limit, total)
+        };
+        // sk_sndbuf is twice SO_SNDBUF and Linux queues that much payload:
+        // 16384 lets 32768 bytes queue (whole segments of them).
+        let (limit, total) = queued(Some(16384));
+        assert_eq!(limit, 32768);
+        assert!(32768 - mss < total && total <= 32768, "queued {total}");
+        // Negative controls: half the request queues half as much, and an
+        // unlocked socket queues ntcp's initial 64 KiB limit.
+        let (limit, total) = queued(Some(8192));
+        assert_eq!(limit, 16384);
+        assert!(16384 - mss < total && total <= 16384, "queued {total}");
+        let (limit, total) = queued(None);
+        assert_eq!(limit, 65536);
+        assert!(65536 - mss < total && total <= 65536, "queued {total}");
+    }
+
+    #[test]
+    fn sizes_set_on_a_connection_are_live_and_kept_once_a_connect_fails() {
+        use owner::Direction::{Receive, Send};
+        let mut relay = Relay::new(CONNECTIONS * 70 * 65536);
+        let listener = relay
+            .server
+            .socket_create(libc::AF_INET, STREAM, 0)
+            .unwrap();
+        relay
+            .server
+            .bind(listener, SocketAddrV4::new(SERVER, 7000))
+            .unwrap();
+        relay.server.listen(listener, 4).unwrap();
+        let (fd, _) = relay.connect(listener, 7000);
+        assert_eq!(relay.client.buffer_of(fd, Receive), Ok(131072));
+        assert_eq!(relay.client.buffer_of(fd, Send), Ok(65536));
+        relay.client.set_buffer(fd, Receive, Ok(50_000)).unwrap();
+        relay.client.set_buffer(fd, Send, Ok(3000)).unwrap();
+        assert_eq!(relay.client.buffer_of(fd, Receive), Ok(100_000));
+        assert_eq!(relay.client.buffer_of(fd, Send), Ok(6000));
+        // A connect the peer refuses: its sizes stay readable once ntcp let
+        // the connection go.
+        let refused = relay
+            .client
+            .socket_create(libc::AF_INET, STREAM, 0)
+            .unwrap();
+        relay
+            .client
+            .set_buffer(refused, Receive, Ok(212992))
+            .unwrap();
+        assert_eq!(
+            relay
+                .client
+                .connect(refused, SocketAddrV4::new(SERVER, 7001)),
+            Err(libc::EINPROGRESS)
+        );
+        for _ in 0..1000 {
+            relay.step();
+            if relay
+                .client
+                .getsockopt(refused, libc::SOL_SOCKET, libc::SO_ERROR)
+                != Ok(0)
+            {
+                break;
+            }
+        }
+        assert_eq!(relay.client.buffer_of(refused, Receive), Ok(425984));
+        assert_eq!(relay.client.buffer_of(refused, Send), Ok(65536));
+        // And can still be set, for getsockopt alone.
+        relay.client.set_buffer(refused, Send, Ok(10_000)).unwrap();
+        assert_eq!(relay.client.buffer_of(refused, Send), Ok(20_000));
+    }
+
+    #[test]
+    fn a_receive_size_the_budget_refuses_is_enomem_and_changes_nothing() {
+        use owner::Direction::Receive;
+        // The server's budget: its one connection's open charge and 64 KiB.
+        let (near, far) = datagram_pair();
+        let limits = BufferLimits {
+            rmem_max: 64 << 20,
+            wmem_max: 64 << 20,
+            source: "config",
+        };
+        let mut server = owner_limited(SERVER, near, 1, 65536, limits);
+        let mut client = owner(CLIENT, far, CONNECTIONS, ROOM);
+        let listener = server.socket_create(libc::AF_INET, STREAM, 0).unwrap();
+        server
+            .bind(listener, SocketAddrV4::new(SERVER, 7000))
+            .unwrap();
+        server.listen(listener, 4).unwrap();
+        let dialer = client.socket_create(libc::AF_INET, STREAM, 0).unwrap();
+        assert_eq!(
+            client.connect(dialer, SocketAddrV4::new(SERVER, 7000)),
+            Err(libc::EINPROGRESS)
+        );
+        let (server_epoll, client_epoll) = (
+            server.epoll_create().unwrap(),
+            client.epoll_create().unwrap(),
+        );
+        let accepted = loop {
+            drive(&mut server, server_epoll, &mut client, client_epoll);
+            match server.accept(listener, libc::SOCK_NONBLOCK) {
+                Ok((fd, _)) => break fd,
+                Err(errno) => assert_eq!(errno, libc::EAGAIN),
+            }
+        };
+        // A 16 MiB window's ring does not fit: ENOMEM, where Linux never
+        // refuses, counted, and the connection keeps its size, unlocked.
+        assert_eq!(
+            server.set_buffer(accepted, Receive, Ok(16 << 20)),
+            Err(libc::ENOMEM)
+        );
+        assert_eq!(server.buffer_of(accepted, Receive), Ok(131072));
+        let shim = server.shim();
+        assert_eq!((shim.buffer_refusals, shim.receive_locks), (1, 0));
+        // Negative control: a size the ring holds already is taken.
+        assert_eq!(server.set_buffer(accepted, Receive, Ok(32768)), Ok(0));
+        assert_eq!(server.buffer_of(accepted, Receive), Ok(65536));
+        let shim = server.shim();
+        assert_eq!((shim.buffer_refusals, shim.receive_locks), (1, 1));
     }
 }

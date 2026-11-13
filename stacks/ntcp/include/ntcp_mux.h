@@ -9,7 +9,8 @@
  *    "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500,
  *    "cpus": [0, 1, 2, 3], "max_connections": 1024, "eal_args": [],
  *    "status": "/run/ntcp-status.json", "flush": "deferred" | "immediate",
- *    "lcores": "main" | "owners", "memory_bytes": 25769803776}
+ *    "lcores": "main" | "owners", "memory_bytes": 25769803776,
+ *    "rmem_max": 212992, "wmem_max": 212992}
  *
  * "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
  * required; "pci" is required for, and only allowed with, "dpdk", "peer" for
@@ -17,7 +18,10 @@
  * "gateway", "cpus", "eal_args", "status", "flush" (default "deferred", see
  * Execution) and "lcores" (default "main", "dpdk" only; "owners" needs
  * "cpus") are optional, as is "memory_bytes" with "loopback-pair" (default:
- * the host's physical memory); unknown keys are errors.
+ * the host's physical memory), as are "rmem_max" and "wmem_max", both or
+ * neither (1 to INT_MAX; default: the kernel's net.core.rmem_max and
+ * wmem_max, read from /proc/sys/net/core at ntcp_mux_init, which fails if
+ * it cannot read them); unknown keys are errors.
  *
  * The owners share "address": ntcp divides its TCP flows among them by the
  * Toeplitz hash of the 4-tuple through a table of owners (ntcp-native's
@@ -76,8 +80,11 @@
  * shim's own counts: the epoll_waits that returned events, by how many
  * (1, 2, 3, 4, 5-8, 9-16, 17+), those that returned none, the writes
  * deferred to the next flush, the drives that took deferred writes
- * out and the closes that aborted their connection (SO_LINGER); the status
- * names the configuration's "flush" and "lcores". A port is served once
+ * out, the closes that aborted their connection (SO_LINGER), the sockets
+ * whose send or receive direction SO_SNDBUF or SO_RCVBUF locked and the
+ * SO_SNDBUF and SO_RCVBUF settings refused with -ENOMEM; the status names
+ * the configuration's "flush" and "lcores", and the rmem_max and wmem_max
+ * in force with where they came from ("socket_buffers"). A port is served once
  * every owner lists it. A status file that
  * cannot be written fails ntcp_mux_init, ntcp_mux_thread_init and
  * ntcp_mux_thread_fini, and a listen or close whose change it cannot
@@ -141,7 +148,22 @@
  * negative *optlen and copies at most sizeof(struct linger)). An accepted
  * socket takes TCP_NODELAY and SO_LINGER from its listener when it is
  * accepted (Linux copies them when the connection is created, before
- * accept). SO_RCVBUF, SO_SNDBUF and every other option fail with
+ * accept). SO_RCVBUF and SO_SNDBUF as Linux's sk_setsockopt: the int
+ * request, clamped as unsigned to rmem_max or wmem_max and to INT_MAX / 2,
+ * doubled and raised to SOCK_MIN_RCVBUF (2304) or SOCK_MIN_SNDBUF (4608),
+ * is the socket memory, and locks the direction against ntcp's autotuning:
+ * a receive window of half that memory (Linux's default scaling ratio,
+ * 128 of 256), a send limit of all of it. Set on an unconnected socket, the
+ * sizes open its connection, before the SYN sets the window scale, or go
+ * to its listener; set on a listener, they go to the connections it
+ * accepts from then on (with their SYN-ACK's window scale); set on a
+ * connection, they apply now, and a larger receive size whose ring ntcp's
+ * buffer budget refuses fails with -ENOMEM (Linux never refuses). getsockopt
+ * reports the live sizes as that memory (twice the window, the send
+ * limit), autotuned ones too, and after a failed connect the last ones.
+ * setsockopt fails with -EINVAL for an optlen below sizeof(int), then
+ * -EFAULT for a NULL value; getsockopt copies as for SO_LINGER, at most an
+ * int. SO_RCVBUFFORCE, SO_SNDBUFFORCE and every other option fail with
  * -ENOPROTOOPT.
  *
  * epoll: level-triggered by default, EPOLLET and EPOLLONESHOT supported,

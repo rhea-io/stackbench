@@ -3,8 +3,8 @@
 
 use ntcp_io::{PacketIo, PacketLayer, TxOutcome};
 use ntcp_native::{
-    ConnId, ConnectionInfo, Counters, DrainReport, DriveReport, Event, Instant, ListenerId,
-    Network, ReadOutcome, Readiness, Result, WorkBudget, WriteOptions,
+    ConnId, ConnectOptions, ConnectionInfo, Counters, DrainReport, DriveReport, Event, Instant,
+    ListenerId, Network, ReadOutcome, Readiness, Result, WorkBudget, WriteOptions,
 };
 use std::io;
 use std::net::SocketAddr;
@@ -19,7 +19,7 @@ pub trait Backend: PacketIo + 'static {
 }
 
 pub trait Engine {
-    fn connect_from(&mut self, peer: SocketAddr, local_port: Option<u16>) -> Result<ConnId>;
+    fn connect_with(&mut self, peer: SocketAddr, options: ConnectOptions) -> Result<ConnId>;
     fn listen(&mut self, port: u16, backlog: usize) -> Result<ListenerId>;
     fn accept(&mut self, listener: ListenerId) -> Result<ConnId>;
     fn close_listener(&mut self, listener: ListenerId) -> Result<()>;
@@ -29,6 +29,14 @@ pub trait Engine {
     fn close(&mut self, id: ConnId) -> Result<()>;
     fn abort(&mut self, id: ConnId) -> Result<()>;
     fn set_nodelay(&mut self, id: ConnId, enabled: bool) -> Result<()>;
+    fn set_send_buffer(&mut self, id: ConnId, bytes: usize) -> Result<()>;
+    fn set_receive_buffer(&mut self, id: ConnId, bytes: usize) -> Result<()>;
+    fn set_listener_send_buffer(&mut self, listener: ListenerId, bytes: usize) -> Result<()>;
+    fn set_listener_receive_buffer(&mut self, listener: ListenerId, bytes: usize) -> Result<()>;
+    /// The live (send, receive) sizes of a connection, in ntcp's bytes of
+    /// payload and window.
+    fn buffer_capacities(&self, id: ConnId) -> Result<(usize, usize)>;
+    fn listener_buffer_capacities(&self, listener: ListenerId) -> Result<(usize, usize)>;
     fn connection_info(&self, id: ConnId) -> Result<ConnectionInfo>;
     fn readiness(&mut self, id: ConnId) -> Result<Readiness>;
     fn acceptable(&self, listener: ListenerId) -> Result<bool>;
@@ -43,8 +51,8 @@ pub trait Engine {
 }
 
 impl<P: Backend> Engine for Network<P> {
-    fn connect_from(&mut self, peer: SocketAddr, local_port: Option<u16>) -> Result<ConnId> {
-        Network::connect_from(self, peer, local_port)
+    fn connect_with(&mut self, peer: SocketAddr, options: ConnectOptions) -> Result<ConnId> {
+        Network::connect_with(self, peer, options)
     }
     fn listen(&mut self, port: u16, backlog: usize) -> Result<ListenerId> {
         Network::listen(self, port, backlog)
@@ -72,6 +80,24 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn set_nodelay(&mut self, id: ConnId, enabled: bool) -> Result<()> {
         Network::set_nodelay(self, id, enabled)
+    }
+    fn set_send_buffer(&mut self, id: ConnId, bytes: usize) -> Result<()> {
+        Network::set_send_buffer(self, id, bytes)
+    }
+    fn set_receive_buffer(&mut self, id: ConnId, bytes: usize) -> Result<()> {
+        Network::set_receive_buffer(self, id, bytes)
+    }
+    fn set_listener_send_buffer(&mut self, listener: ListenerId, bytes: usize) -> Result<()> {
+        Network::set_listener_send_buffer(self, listener, bytes)
+    }
+    fn set_listener_receive_buffer(&mut self, listener: ListenerId, bytes: usize) -> Result<()> {
+        Network::set_listener_receive_buffer(self, listener, bytes)
+    }
+    fn buffer_capacities(&self, id: ConnId) -> Result<(usize, usize)> {
+        Network::buffer_capacities(self, id)
+    }
+    fn listener_buffer_capacities(&self, listener: ListenerId) -> Result<(usize, usize)> {
+        Network::listener_buffer_capacities(self, listener)
     }
     fn connection_info(&self, id: ConnId) -> Result<ConnectionInfo> {
         Network::connection_info(self, id)

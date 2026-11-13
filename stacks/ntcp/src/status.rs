@@ -12,6 +12,9 @@
 //!  "max_connections_per_owner": 1024,
 //!  "memory_bytes": 25769803776, "memory_source": "config" | "host",
 //!  "buffer_memory": {"low": B, "pressure": B, "max": B, "batch_bytes": B},
+//!  "socket_buffers": {"rmem_max": 212992, "wmem_max": 212992,
+//!                     "source": "proc" | "config", "min_rcvbuf": 2304,
+//!                     "min_sndbuf": 4608, "scaling_ratio": 128},
 //!  "members": [{"owner": 0, "address": "198.18.0.1",
 //!               "state": "waiting" | "running" | "finished",
 //!               "max_buffer_bytes": null | B,
@@ -34,7 +37,9 @@
 //!                               "deferred_flushes": 0, "aborts": 0,
 //!                               "wait_ns": 0, "spin_ns": 0,
 //!                               "drives_flush": 0, "drives_service": 0,
-//!                               "polls_empty": 0, "run_ns": 0},
+//!                               "polls_empty": 0, "send_buffer_locks": 0,
+//!                               "receive_buffer_locks": 0,
+//!                               "buffer_refusals": 0, "run_ns": 0},
 //!               "snapshot": null | {"token": "...", "counters": {...},
 //!                                   "refusals": {...}, "shim": {...}}},
 //!  ...]}
@@ -100,9 +105,25 @@
 //! descriptor it includes the sleeps); "drives_flush" are the drives with
 //! the flush budget (transmit only), "drives_service" the full ones, and
 //! "polls_empty" those full drives that received no packet from the
-//! backend; "run_ns" is the owner thread's CPU time when the counts were
+//! backend; "send_buffer_locks" and "receive_buffer_locks" count the
+//! sockets whose direction SO_SNDBUF or SO_RCVBUF locked (set on the
+//! socket, or on the listener it was accepted from), each once, and
+//! "buffer_refusals" the SO_SNDBUF and SO_RCVBUF settings ntcp's buffer
+//! budget refused with ENOMEM, which Linux never refuses (also in
+//! "refusals"' "enomem"); "run_ns" is the owner thread's CPU time when the counts were
 //! taken (CLOCK_THREAD_CPUTIME_ID, read then only), so that its growth
 //! less spin_ns's is the owner's work on a busy-polled backend.
+//!
+//! "socket_buffers" is how SO_SNDBUF and SO_RCVBUF are taken (owner.rs
+//! SocketBuffers): Linux's net.core.rmem_max and wmem_max, which a request
+//! is clamped to before it is doubled, read from /proc/sys/net/core at
+//! ntcp_mux_init ("source": "proc") or the configuration's ("config");
+//! Linux's floors of the doubled size, SOCK_MIN_RCVBUF and SOCK_MIN_SNDBUF
+//! ("min_rcvbuf", "min_sndbuf"); and the scaling ratio, of 256, at which
+//! a receive buffer of socket memory allows a window (Linux's default,
+//! TCP_DEFAULT_SCALING_RATIO): ntcp's receive window is the memory times it
+//! over 256, its send limit the memory itself, and getsockopt reports
+//! ntcp's live sizes as that memory again (owner.rs size_from_memory).
 //!
 //! "flush" is the configuration's flush mode (config.rs Flush): "deferred",
 //! the default, or "immediate", a diagnostic that drives every accepted
@@ -275,7 +296,24 @@ pub fn shim(shim: crate::owner::Shim, run_ns: u64) -> Value {
         "drives_flush": shim.drives_flush,
         "drives_service": shim.drives_service,
         "polls_empty": shim.polls_empty,
+        "send_buffer_locks": shim.send_locks,
+        "receive_buffer_locks": shim.receive_locks,
+        "buffer_refusals": shim.buffer_refusals,
         "run_ns": run_ns,
+    })
+}
+
+/// SO_SNDBUF and SO_RCVBUF's limits and conversion (owner.rs
+/// SocketBuffers), as the status file names them, with where the limits
+/// came from: the configuration or /proc/sys/net/core.
+pub fn socket_buffers(rmem_max: u32, wmem_max: u32, source: &str) -> Value {
+    json!({
+        "rmem_max": rmem_max,
+        "wmem_max": wmem_max,
+        "source": source,
+        "min_rcvbuf": crate::owner::SOCK_MIN_RCVBUF,
+        "min_sndbuf": crate::owner::SOCK_MIN_SNDBUF,
+        "scaling_ratio": crate::owner::TCP_DEFAULT_SCALING_RATIO,
     })
 }
 
@@ -643,6 +681,9 @@ mod tests {
             drives_flush: 12,
             drives_service: 13,
             polls_empty: 10,
+            send_locks: 14,
+            receive_locks: 15,
+            buffer_refusals: 16,
         };
         status
             .finished(
@@ -705,7 +746,9 @@ mod tests {
                                        "9-16": 0, "17+": 3},
                    "deferred_writes": 7, "deferred_flushes": 2, "aborts": 8,
                    "wait_ns": 900, "spin_ns": 400, "drives_flush": 12,
-                   "drives_service": 13, "polls_empty": 10, "run_ns": 1000})
+                   "drives_service": 13, "polls_empty": 10,
+                   "send_buffer_locks": 14, "receive_buffer_locks": 15,
+                   "buffer_refusals": 16, "run_ns": 1000})
         );
         assert_eq!(third["members"][0]["counters"], Value::Null);
         assert_eq!(third["members"][0]["shim"], Value::Null);
