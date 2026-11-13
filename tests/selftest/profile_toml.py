@@ -61,6 +61,7 @@ def _space(text, i):
 def loads(text):
     result = {}
     current = None
+    # the sections so far; a traffic group's own ones (traffic_groups.*) are its, each group's once
     sections = set()
     for line in text.splitlines():
         if not line:
@@ -68,24 +69,26 @@ def loads(text):
         if line.startswith('[') and line.endswith(']'):
             if line == '[[traffic_groups]]':
                 section = 'traffic_groups'
-                if section in sections:
-                    raise ValueError('duplicate traffic_groups')
+                if 'output' in sections:
+                    raise ValueError('traffic_groups after output')
+                sections = {name for name in sections if not name.startswith('traffic_groups.')}
                 current = {}
-                result[section] = [current]
+                result.setdefault(section, []).append(current)
+                sections.add(section)
+                continue
+            section = line[1:-1]
+            if section in ('experiment', 'output'):
+                current = {}
+                result[section] = current
+            elif section in ('traffic_groups.protocol_config', 'traffic_groups.sampling_policy',
+                             'traffic_groups.traffic_policy') and 'traffic_groups' in sections:
+                key = section.split('.')[1]
+                if key in result['traffic_groups'][-1]:
+                    raise ValueError(f'duplicate key: {key}')
+                current = {}
+                result['traffic_groups'][-1][key] = current
             else:
-                section = line[1:-1]
-                if section in ('experiment', 'output'):
-                    current = {}
-                    result[section] = current
-                elif section in ('traffic_groups.protocol_config', 'traffic_groups.sampling_policy',
-                                 'traffic_groups.traffic_policy') and 'traffic_groups' in sections:
-                    key = section.split('.')[1]
-                    if key in result['traffic_groups'][0]:
-                        raise ValueError(f'duplicate key: {key}')
-                    current = {}
-                    result['traffic_groups'][0][key] = current
-                else:
-                    raise ValueError(f'invalid section: {line}')
+                raise ValueError(f'invalid section: {line}')
             if section in sections:
                 raise ValueError(f'duplicate section: {section}')
             sections.add(section)

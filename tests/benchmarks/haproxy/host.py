@@ -43,6 +43,10 @@ LOAD_FRONTEND = 8090
 LOAD_WORKLOADS = ("small", "16k")
 # One fetch of each load document before the sweep (haproxy_peer load-check).
 LOAD_CHECK_SECONDS = 10
+# Xylem's load threads on the first LOAD_THREADS peer CPUs only, not on every
+# one as the other plugins' (load.Sweep cpus): the measurement's upstream needs
+# the rest.
+LOAD_THREADS = 4
 # The measurement's upstream: h2o (the guest root's upstream.json, h2o-linux of
 # the run's build type) in the client namespace on the peer address, with
 # UPSTREAM_THREADS event-loop threads on the peer CPUs after Xylem's load
@@ -490,7 +494,7 @@ class HaproxyPlugin(HostPlugin):
                     **(dict(measure=load.settings(case.measure_repeats, dict(case.open_loop_rps),
                                                   dict(case.measure_repeats_at)),
                             load=dict(frontend=LOAD_FRONTEND, workloads=list(LOAD_WORKLOADS),
-                                      check=LOAD_CHECK_SECONDS,
+                                      check=LOAD_CHECK_SECONDS, threads=LOAD_THREADS,
                                       upstream=dict(port=UPSTREAM_PORT, threads=UPSTREAM_THREADS,
                                                     version=UPSTREAM_VERSION_SECONDS, ready=UPSTREAM_READY_SECONDS,
                                                     stop=UPSTREAM_STOP_SECONDS),

@@ -57,6 +57,11 @@ CONFIG_FILE = "config.json"
 WORKLOADS = {"4k-randread": dict(block_size=4096, read_percent=100, access="random", pending=16),
              "4k-randwrite": dict(block_size=4096, read_percent=0, access="random", pending=16),
              "64k-write": dict(block_size=65536, read_percent=0, access="sequential", pending=8)}
+# Xylem's load threads on the first LOAD_THREADS peer CPUs only (load.Sweep cpus), not on every one as
+# the other plugins': the parity run of spdk_nvmf_perf mirrors a point with as many I/O queues on each
+# of its workers, and host.py PARITY_CONCURRENCY's 8 or 16 queues split evenly over 4 threads, not over
+# the 7 peer CPUs.
+LOAD_THREADS = 4
 # Xylem's readback-compare run: threads x connections x depth, a 50% mix, random, over the first
 # verify_blocks blocks.
 VERIFY = dict(threads=4, connections=2, pending=4, read_percent=50)
@@ -213,11 +218,16 @@ def perf_pattern(spec):
     return ["randrw" if random else "rw", "-M", str(spec["read_percent"])]
 
 
-def parity_shape(spec, concurrency, peer):
-    """The Xylem point's shape at `concurrency`: (load threads, I/O queues per thread, depth)."""
+def parity_shape(spec, concurrency, cpus):
+    """The Xylem point's shape at `concurrency` on load CPUs `cpus`: (load threads' CPUs, I/O queues
+    per thread, depth); a split that is not even raises ValueError (spdk_nvmf_perf has as many queues
+    on every worker)."""
     total, pending = load.point_connections(concurrency, spec["pending"])
-    threads = load.load_threads(peer, total)
-    return threads, total // len(threads), pending
+    threads = load.load_threads(cpus, total)
+    if len(set(threads["connections_per_thread"])) > 1:
+        raise ValueError(f"{total} I/O queues do not split evenly over {threads['threads']} load threads: "
+                         f"{threads['connections_per_thread']}")
+    return threads["cpus"], threads["connections_per_thread"][0], pending
 
 
 def perf_argv(path, config, spec, threads, queues, pending, address, settings):
@@ -262,8 +272,7 @@ class NvmeOwnerStats(load.OwnerStats):
     def complete(self, fields, point):
         if fields["owners"] is None or "unknown" in fields:
             return fields, {}, []
-        sizing = point.get("sizing")
-        controllers = sizing["threads"] if sizing else min(point["connections"], load.LOAD_THREADS)
+        controllers = point["load_threads"]["threads"]
         fields, marks, deviations = super().complete(fields, dict(point, connections=point["connections"]
                                                                   + controllers))
         fields.update(io_connections=point["connections"], admin_connections=controllers)
@@ -473,7 +482,7 @@ class Spdk(GuestPlugin):
         config, settings = ctx.config, ctx.config["measure"]
         spec = WORKLOADS[workload.name]
         concurrency = config["parity_concurrency"]
-        threads, queues, pending = parity_shape(spec, concurrency, ctx.cpus["peer"])
+        threads, queues, pending = parity_shape(spec, concurrency, ctx.cpus["peer"][:LOAD_THREADS])
         argv = perf_argv(str(self.root(ctx, "client") / PERF), config, spec, threads, queues, pending,
                          ctx.server_address, settings)
         record = dict(workload=workload.name, concurrency=concurrency, threads=len(threads),
@@ -486,7 +495,7 @@ class Spdk(GuestPlugin):
         for point in mine:
             result = read_json(ctx.work / f"{point['window']}-window.json")
             try:
-                means.append(load.summary(result, load.CONNECTION_DISPATCH)["mean_us"])
+                means.append(load.summary(result, load.CONNECTION_DISPATCH, len(point["load_threads"]["groups"]))["mean_us"])
             except (ValueError, KeyError, TypeError) as error:
                 return record, [f"parity {workload.name}: {point['window']}: unreadable Xylem output ({error})"]
         if mine:
@@ -526,7 +535,7 @@ class Spdk(GuestPlugin):
         # first: it marks the placement the Observer's stands beside
         sweep = load.Sweep(ctx, "spdk", ctx.config["port"],
                            [NvmeOwnerStats(ctx.work / STATS_FILE),
-                            PollGroups(ctx.spdk_rpc, ctx.config["seconds"]["rpc"])])
+                            PollGroups(ctx.spdk_rpc, ctx.config["seconds"]["rpc"])], ctx.cpus["peer"][:LOAD_THREADS])
         problems = sweep.sweep(found)
         if problems:
             return problems

@@ -449,8 +449,13 @@ class PerfTest(unittest.TestCase):
     def test_argv(self):
         config = HOST.guest_config(replace(CASES["linux-4"], measure=True), {})
         spec = guest_module.WORKLOADS["4k-randread"]
-        threads, queues, pending = guest_module.parity_shape(spec, 128, [9, 10, 11, 12, 13, 14, 15])
+        # Xylem's load threads on the first LOAD_THREADS peer CPUs: 8 queues of 16, 2 on each of 4
+        self.assertEqual(guest_module.LOAD_THREADS, 4)
+        threads, queues, pending = guest_module.parity_shape(spec, 128, [9, 10, 11, 12])
         self.assertEqual((threads, queues, pending), ([9, 10, 11, 12], 2, 16))
+        # spdk_nvmf_perf has as many queues on every worker: 8 over 7 threads do not split evenly
+        with self.assertRaisesRegex(ValueError, r"8 I/O queues do not split evenly over 7 load threads"):
+            guest_module.parity_shape(spec, 128, [9, 10, 11, 12, 13, 14, 15])
         argv = guest_module.perf_argv("/c/bin/spdk_nvmf_perf", config, spec, threads, queues, pending,
                                       "198.18.0.1", config["measure"])
         flag = {argv[i]: argv[i + 1] for i in range(1, len(argv) - 1) if argv[i].startswith("-")}
@@ -461,7 +466,7 @@ class PerfTest(unittest.TestCase):
                                      "subnqn:nqn.2016-06.io.spdk:stackbench")
         self.assertIn("--env-context=--no-huge --legacy-mem", argv)
         spec = guest_module.WORKLOADS["64k-write"]
-        self.assertEqual(guest_module.parity_shape(spec, 128, [9, 10, 11, 12, 13]), ([9, 10, 11, 12], 4, 8))
+        self.assertEqual(guest_module.parity_shape(spec, 128, [9, 10, 11, 12]), ([9, 10, 11, 12], 4, 8))
         self.assertEqual(guest_module.perf_pattern(spec), ["write"])
         self.assertEqual(guest_module.perf_pattern(dict(access="random", read_percent=70)), ["randrw", "-M", "70"])
 
@@ -590,6 +595,9 @@ class MeasureTest(unittest.TestCase):
         # 4k at concurrency 128: 8 queues of depth 16 over 4 threads
         point = next(p for p in self.fields["points"] if p["window"] == "4k-randread-closed-loop-128")
         self.assertEqual((point["connections"], point["pending"]), (8, 16))
+        self.assertEqual((point["load_threads"]["cpus"], point["load_threads"]["connections_per_thread"]), ([9, 10, 11, 12], [2] * 4))
+        # every point's load threads on the first LOAD_THREADS peer CPUs only
+        self.assertTrue(all(set(p["load_threads"]["cpus"]) <= {9, 10, 11, 12} for p in self.fields["points"]))
         parity = self.fields["parity"]
         self.assertEqual([p["workload"] for p in parity], list(HOST.load_workloads))
         first = parity[0]
@@ -613,10 +621,13 @@ class MeasureTest(unittest.TestCase):
     def test_placement_counts_admin_queues(self):
         hook = guest_module.NvmeOwnerStats(self.tmp / "stats.json")
         fields = dict(owners={"0": dict(accepted=6), "1": dict(accepted=6)})
-        fields, marks, deviations = hook.complete(fields, dict(connections=8))
+        # one admin queue per load thread of the point (its record's `load`)
+        point = dict(connections=8, load_threads=load.load_threads([9, 10, 11, 12], 8))
+        fields, marks, deviations = hook.complete(fields, point)
         self.assertEqual((fields["accepted"], fields["connections"], fields["flags"]), (12, 12, []))
         self.assertEqual((fields["io_connections"], fields["admin_connections"], marks), (8, 4, dict(placement="6-6")))
-        fields, _, _ = hook.complete(dict(owners={"0": dict(accepted=3)}), dict(connections=8, sizing=dict(threads=2)))
+        fields, _, _ = hook.complete(dict(owners={"0": dict(accepted=3)}),
+                                     dict(connections=8, load_threads=load.load_threads([9, 10], 8)))
         self.assertEqual(fields["flags"], ["3 connections accepted in the window, the point's run opened 10"])
         unknown = dict(owners=None, unknown="x")
         self.assertEqual(hook.complete(unknown, dict(connections=1)), (unknown, {}, []))

@@ -12,12 +12,12 @@ inside the window, SS_DELAY_SECONDS after it begins, one bounded `ss` in the cli
 namespace records the established connections to the server address. On a stack that keeps
 a status file (ntcp) each connection gets the owner its flow belongs to
 (stacks.native.flow_owner), where the status tells. With the point: the TCP segments per
-completed request, and how busy each load CPU (load.load_threads) was, with its irq and
-softirq ticks. In a closed loop, a load CPU at least CLIENT_BOUND busy marks the point
-client_bound and is a deviation of the window (the comparison there may be limited by the
-client), not a problem. An open-loop point is never marked client_bound: Xylem's pacing spins
-its load CPUs busy whatever the load, and its arrival conformance (load.arrival) is what tells
-there whether the client kept up. Each point, either mode, is also marked with its window's
+completed request, and how busy each load CPU (each of the point's load threads' CPUs, its
+record's `load_threads`) was, with its irq and softirq ticks. In a closed loop, a
+load CPU at least CLIENT_BOUND busy marks the point client_bound and is a deviation of the window
+(the comparison there may be limited by the client), not a problem. An open-loop point is never
+marked client_bound: Xylem's pacing spins its load CPUs busy whatever the load, and its arrival
+conformance (load.arrival) is what tells there whether the client kept up. Each point, either mode, is also marked with its window's
 `placement` signature (placement_of(); the results' summary groups repetitions by it): on ntcp
 its connections per owner, elsewhere how many owner threads were active (Manticore's and TF
 Serving's socket-mux variants name their owner threads; no other server does, and those threads'
@@ -433,7 +433,7 @@ class Observer(load.StackHook):
         client = fields["client"]
         require(point["mode"] in (load.CLOSED_LOOP, load.POISSON), f"a point of mode {point['mode']!r}")
         closed = point["mode"] == load.CLOSED_LOOP
-        client.update(load=load.load_threads(client["peer"], point["connections"]),
+        client.update(load=list(point["load_threads"]["cpus"]),
                       threshold=CLIENT_BOUND if closed else None)
         client["cpus"] = {str(cpu): busy(fields["cpus"][str(cpu)], fields["cpus"][str(cpu)]["schedstat"],
                                          fields["seconds"]) for cpu in client["load"]}

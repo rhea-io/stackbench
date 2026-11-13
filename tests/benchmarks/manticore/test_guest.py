@@ -777,6 +777,7 @@ class MeasureContractTest(unittest.TestCase):
                 self.assertEqual(len(self.points), prior + 1)
                 # one request in flight per connection (HTTP/1.1)
                 expected = dict(query="id", mode=mode, concurrency=concurrency, connections=concurrency, pending=1,
+                                load_threads=load.load_threads([11, 17, 23, 29], concurrency, "manticore"),
                                 offered_rate=offered_rate, repeat=1,
                                 throughput_rps=0, p50_us=7, p99_us=19, p999_us=31, completed=47, errors=0,
                                 timed_out=0, failed=0, window=windows[-1][1], valid=False, exit_status=0,
@@ -1229,7 +1230,7 @@ class WholeCaseTest(unittest.TestCase):
                           "traffic_groups": [{"name": group["name"],
                                               "dispatch": group["traffic_policy"].get("dispatch", "connection")}],
                           "worker_threads": [{"thread_id": t, "memory_policy": "none", "memory_nodes": []}
-                                             for t in group["threads"]]}
+                                             for g in profile["traffic_groups"] for t in g["threads"]]}
                 if profile["experiment"]["duration"] != "10s":
                     if os.environ.get("FAKE_XYLEM_FAILED_WINDOW"):
                         result["global"]["requests"]["failed"] = 1
@@ -1352,8 +1353,9 @@ class WholeCaseTest(unittest.TestCase):
         self.assertEqual({cpu: row["busy"] for cpu, row in observed["client"]["cpus"].items()}, {"9": 0.0})
         self.assertEqual((observed["connections"]["exit_status"], observed["connections"]["flows"]), (0, []))
         self.assertEqual(result["results"]["points"], [dict(query="id", mode="closed-loop", concurrency=1,
-                                                             connections=1, pending=1, offered_rate=None,
-                                                             repeat=1, throughput_rps=0,
+                                                             connections=1, pending=1,
+                                                             load_threads=load.load_threads([9], 1, "manticore"),
+                                                             offered_rate=None, repeat=1, throughput_rps=0,
                                                              p50_us=1, p99_us=2, p999_us=3, completed=10,
                                                              errors=0, timed_out=0, failed=0,
                                                              window="id-closed-loop-1", valid=False,
@@ -1426,7 +1428,15 @@ class WholeCaseTest(unittest.TestCase):
         points = result["results"]["points"]
         self.assertEqual((len(points), len(result["windows"]), result["results"]["problems"]), (10, 10, []))
         self.assertTrue(all(p["valid"] for p in points))
-        self.assertEqual([p["window"] for p in points if p.get("deviation")], ["id-poisson-32", "and00-poisson-32"])
+        # one load thread per peer CPU (9-15): the open loop's at least 32 connections are 5 on each of 7
+        self.assertEqual([p["window"] for p in points if p.get("deviation")], ["id-poisson-35", "and00-poisson-35"])
+        self.assertEqual([(p["load_threads"]["cpus"], p["load_threads"]["connections_per_thread"]) for p in points[:5]],
+                         [([9], [1]), (list(range(9, 16)), [2, 1, 1, 1, 1, 1, 1]),
+                          (list(range(9, 16)), [5, 5, 5, 5, 4, 4, 4]), (list(range(9, 16)), [19, 19] + [18] * 5),
+                          (list(range(9, 16)), [5] * 7)])
+        # and the client_bound judgement looks at every one of them
+        self.assertEqual([p["observe"]["client"]["load"] for p in points[:5]],
+                         [[9]] + [list(range(9, 16))] * 4)
         late = points[4]
         self.assertEqual((late["exit_status"], late["verdict"], late["requests"]["completed"]), (3, "invalid_run", 10))
         self.assertEqual([c["check"] for c in late["deviation_checks"]], ["late_sends"])
@@ -1457,9 +1467,9 @@ class WholeCaseTest(unittest.TestCase):
         self.assertTrue(record["problems"][0].startswith("and00-closed-loop-1 window: errors 0, timed_out 0, "
                                                          "failed 1"), record)
         result = json.loads((out.parent / "measure.json").read_text())["results"]
-        self.assertEqual([(p["window"], p["valid"]) for p in result["points"][4:]], [("id-poisson-32", True),
+        self.assertEqual([(p["window"], p["valid"]) for p in result["points"][4:]], [("id-poisson-35", True),
                                                                                      ("and00-closed-loop-1", False)])
-        self.assertEqual([(d["window"], d["kind"]) for d in result["deviations"]], [("id-poisson-32", "arrival")])
+        self.assertEqual([(d["window"], d["kind"]) for d in result["deviations"]], [("id-poisson-35", "arrival")])
 
     def test_whole_measure_load_failure_fails_case(self):
         record, out = self.run_case("linux-1", dict(FAKE_XYLEM_FAIL="1"), measure=True)

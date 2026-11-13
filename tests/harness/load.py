@@ -9,7 +9,13 @@ connections; unlimited latency sampling; the traffic policy; the durations)
 and the sweep: per workload, a closed loop at each concurrency (requests in
 flight) of SWEEP, then a Poisson open loop offered OPEN_LOOP_FRACTION of the
 workload's closed-loop peak. A point of concurrency c keeps min(pending, c)
-requests in flight on each of its connections (point_connections). The open
+requests in flight on each of its connections (point_connections), on one load
+thread per load CPU (every peer CPU, one per client VF completion queue, unless
+the plugin gives the sweep a share of them: `cpus`), as many threads as it has
+connections, its connections spread over them as evenly as they go: the first
+connections % threads threads one more (load_threads(); Xylem keeps the
+connections of a traffic group alike on its threads, so an uneven split is one
+traffic group per connection count). The open
 loop runs Xylem's group dispatch (each thread's one arrival process sends on
 its longest-idle connection with room) over connections sized from the closed
 loop (open_loop_sizing). Each point runs a warmup and a measured window. The
@@ -40,8 +46,9 @@ thresholds, requests and dispatch), not only its exit status, which must agree
 with the verdict. A point is valid only if its run was clean: exit status that
 of its verdict, every check ok, no request errors, timeouts or failures,
 completed requests and throughput. Every point record carries its
-`connections` and `pending` (requests in flight per connection), `valid`,
-`exit_status`, `verdict`, `validity`, `thresholds`, `requests` and
+`connections` and `pending` (requests in flight per connection),
+`load_threads` (load_threads(): their count, CPUs, connections per thread and
+traffic groups), `valid`, `exit_status`, `verdict`, `validity`, `thresholds`, `requests` and
 `worker_threads`: Xylem's memory policy of each load thread, verbatim (Xylem
 binds a pinned thread's memory to its CPU's NUMA node by default on a host of
 more than one node; the profile leaves that default). A problem
@@ -116,8 +123,6 @@ OPEN_LOOP_HEADROOM = 4
 CONNECTION_DISPATCH, GROUP_DISPATCH = "connection", "group"
 # Xylem's validity checks of an open loop's arrivals against its schedule.
 ARRIVAL_CHECKS = ("late_sends", "unsent")
-# The most load threads, each on a peer CPU of its own.
-LOAD_THREADS = 4
 # Xylem's exit status of each verdict.
 EXIT_STATUS = {"pass": 0, "thresholds_failed": 2, "invalid_run": 3}
 TAIL = 4000
@@ -339,22 +344,47 @@ def toml(value):
     raise ValueError(f"no TOML value for {value!r}")
 
 
+def traffic_groups(name, threads, connections):
+    """The traffic groups of `connections` (per thread: an int, the same on every one of `threads`,
+    or a list, each thread's) on `threads`: one per run of threads with the same count, in order,
+    as dicts of name, threads and connections_per_thread; named `name`, or <name>-<k> (k from 1)
+    where there are several."""
+    threads = list(threads)
+    counts = [connections] * len(threads) if type(connections) is not list else connections
+    if not threads or len(counts) != len(threads) or any(type(n) is not int or n < 1 for n in counts):
+        raise ValueError(f"connections {connections!r} on threads {threads}: a positive integer per thread")
+    groups = []
+    for cpu, count in zip(threads, counts):
+        if groups and groups[-1]["connections_per_thread"] == count:
+            groups[-1]["threads"].append(cpu)
+        else:
+            groups.append(dict(threads=[cpu], connections_per_thread=count))
+    return [dict(name=name if len(groups) == 1 else f"{name}-{k}", **group) for k, group in enumerate(groups, 1)]
+
+
 def profile(name, target, workload, threads, connections, policy, rate, duration, output, pending=1):
-    """Xylem's profile of one run: one traffic group of `connections` per thread on `threads`,
-    each with up to `pending` requests in flight; a `rate` makes an open loop of group dispatch."""
+    """Xylem's profile of one run: `connections` per thread on `threads` (traffic_groups(): one
+    traffic group per connection count), each with up to `pending` requests in flight; a `rate`
+    makes an open loop of group dispatch, whose connections are alike on every thread."""
     bad = [key for key in workload.config if not (isinstance(key, str) and KEY.fullmatch(key))]
     if bad:
         raise ValueError(f"protocol_config keys {bad} are not bare TOML keys")
-    lines = ["[experiment]", f"name = {toml(name)}", "seed = 1", f"duration = {toml(f'{duration}s')}",
-             "[[traffic_groups]]", f"name = {toml(name)}", f"protocol = {toml(workload.protocol)}",
-             f"target = {toml(target)}", 'transport = "tcp"', f"threads = {toml(list(threads))}",
-             f"connections_per_thread = {toml(connections)}", f"max_pending_per_connection = {toml(pending)}",
-             "[traffic_groups.protocol_config]",
-             *(f"{key} = {toml(value)}" for key, value in workload.config.items()),
-             "[traffic_groups.sampling_policy]", 'type = "unlimited"',
-             "[traffic_groups.traffic_policy]", f"type = {toml(policy)}",
-             *([f"rate = {toml(float(rate))}", f"dispatch = {toml(GROUP_DISPATCH)}"] if rate is not None else []),
-             "[output]", 'format = "json"', f"file = {toml(str(output))}"]
+    groups = traffic_groups(name, threads, connections)
+    if rate is not None and len(groups) > 1:
+        raise ValueError(f"an open loop of connections {connections!r} on threads {list(threads)}: "
+                         f"its connections are alike on every thread")
+    lines = ["[experiment]", f"name = {toml(name)}", "seed = 1", f"duration = {toml(f'{duration}s')}"]
+    for group in groups:
+        lines += ["[[traffic_groups]]", f"name = {toml(group['name'])}", f"protocol = {toml(workload.protocol)}",
+                  f"target = {toml(target)}", 'transport = "tcp"', f"threads = {toml(group['threads'])}",
+                  f"connections_per_thread = {toml(group['connections_per_thread'])}",
+                  f"max_pending_per_connection = {toml(pending)}",
+                  "[traffic_groups.protocol_config]",
+                  *(f"{key} = {toml(value)}" for key, value in workload.config.items()),
+                  "[traffic_groups.sampling_policy]", 'type = "unlimited"',
+                  "[traffic_groups.traffic_policy]", f"type = {toml(policy)}",
+                  *([f"rate = {toml(float(rate))}", f"dispatch = {toml(GROUP_DISPATCH)}"] if rate is not None else [])]
+    lines += ["[output]", 'format = "json"', f"file = {toml(str(output))}"]
     return "\n".join(lines) + "\n"
 
 
@@ -369,14 +399,22 @@ def point_connections(concurrency, pending):
     return concurrency // per_connection, per_connection
 
 
-def load_threads(peer, connections):
-    """The peer CPUs of a point's load threads: one per connection up to LOAD_THREADS."""
-    count = min(connections, LOAD_THREADS)
-    if connections < 1 or connections % count:
-        raise ValueError(f"{connections} connections do not divide over {count} load threads")
-    if len(peer) < count:
-        raise ValueError(f"{count} load threads need {count} peer CPUs, the stack has {len(peer)}")
-    return list(peer[:count])
+def load_threads(cpus, connections, name="load"):
+    """A point's load threads (its record's `load_threads`): one per CPU of `cpus` in order, as
+    many as there are `connections` (each thread keeps one at least), the connections spread over
+    them as evenly as they go, the first connections % threads threads one more. Returns
+    dict(threads: their count, cpus, connections_per_thread: each thread's, groups:
+    traffic_groups() of them, named after `name`)."""
+    cpus = list(cpus)
+    if type(connections) is not int or connections < 1:
+        raise ValueError(f"{connections!r} connections: a positive integer")
+    if not cpus or len(set(cpus)) < len(cpus):
+        raise ValueError(f"load CPUs {cpus}: at least one, each once")
+    count = min(connections, len(cpus))
+    base, extra = divmod(connections, count)
+    per_thread = [base + 1] * extra + [base] * (count - extra)
+    return dict(threads=count, cpus=cpus[:count], connections_per_thread=per_thread,
+                groups=traffic_groups(name, cpus[:count], per_thread))
 
 
 def open_loop_sizing(rate, closed, minimum, threads, pending=1):
@@ -439,12 +477,12 @@ def worker_threads(result):
     return found
 
 
-def summary(result, dispatch):
+def summary(result, dispatch, groups=1):
     """What the harness reads of a run's results: throughput, latency, requests, send lag, the
-    traffic group's dispatch (which must be `dispatch`), the verdict with its validity checks
-    and thresholds, and the worker threads' memory policies. Raises ValueError (or KeyError,
-    TypeError) on any missing or invalid field, on another dispatch and on a verdict its checks
-    contradict."""
+    traffic groups' dispatch (which must be `dispatch`; at most `groups` of them, the profile's),
+    the verdict with its validity checks and thresholds, and the worker threads' memory policies.
+    Raises ValueError (or KeyError, TypeError) on any missing or invalid field, on another dispatch
+    and on a verdict its checks contradict."""
     data = result["global"]
     requests, latency, send_lag = data["requests"], data["latency"], data["send_lag"]
     if type(requests) is not dict or type(send_lag) is not dict:
@@ -457,12 +495,13 @@ def summary(result, dispatch):
     if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0 for value in metrics):
         raise ValueError("invalid throughput or latency")
     # Xylem leaves out a traffic group that recorded no request.
-    groups = result["traffic_groups"]
-    if type(groups) is not list or len(groups) > 1 or (not groups and requests["completed"]):
+    found = result["traffic_groups"]
+    if type(found) is not list or len(found) > groups or (not found and requests["completed"]):
         raise ValueError("invalid traffic_groups")
-    found = groups[0]["dispatch"] if groups else None
-    if groups and found != dispatch:
-        raise ValueError(f"dispatch {found!r}, not the profile's {dispatch!r}")
+    other = sorted({group["dispatch"] for group in found} - {dispatch}, key=repr)
+    if other:
+        raise ValueError(f"dispatch {', '.join(map(repr, other))}, not the profile's {dispatch!r}")
+    found = dispatch if found else None
     verdict = result["verdict"]
     if verdict not in EXIT_STATUS:
         raise ValueError(f"unknown verdict {verdict!r}")
@@ -570,8 +609,12 @@ class Sweep:
     """One case's measurement: points, deviations and problems, published to measure.json
     on every change (Context.measure_results)."""
 
-    def __init__(self, ctx, name, port, first=()):
+    def __init__(self, ctx, name, port, first=(), cpus=None):
         self.ctx, self.name, self.port = ctx, name, port
+        # The load threads' CPUs: every peer CPU, or the plugin's share of them.
+        self.cpus = list(ctx.cpus["peer"] if cpus is None else cpus)
+        if not set(self.cpus) <= set(ctx.cpus["peer"]):
+            raise ValueError(f"load CPUs {self.cpus} outside the peer CPUs {ctx.cpus['peer']}")
         self.points, self.deviations, self.problems = [], [], []
         # Each point's repetitions' records, by point_summary()'s key.
         self.repetitions = {}
@@ -602,14 +645,16 @@ class Sweep:
                                         arrival=arrival(run, rate)))
             self.publish()
 
-    def execute(self, workload, label, threads, connections, pending, policy, rate, duration):
-        """One Xylem run: (exit status, output tail, its parsed JSON or None, why not)."""
+    def execute(self, workload, label, threads, pending, policy, rate, duration):
+        """One Xylem run on `threads` (load_threads()): (exit status, output tail, its parsed JSON or
+        None, why not)."""
         profile_path = self.ctx.work / f"{label}.toml"
         output = self.ctx.work / f"{label}.json"
         output.unlink(missing_ok=True)
-        profile_path.write_text(profile(self.name, f"{self.ctx.server_address}:{self.port}", workload, threads,
-                                        connections, policy, rate, duration, output, pending))
-        argv = self.ctx.client_argv([str(self.xylem), "-P", str(profile_path)], cpus=threads)
+        profile_path.write_text(profile(self.name, f"{self.ctx.server_address}:{self.port}", workload,
+                                        threads["cpus"], threads["connections_per_thread"], policy, rate, duration,
+                                        output, pending))
+        argv = self.ctx.client_argv([str(self.xylem), "-P", str(profile_path)], cpus=threads["cpus"])
         code, log = bounded(self.ctx, argv, label, duration + GRACE_SECONDS)
         try:
             return code, log, json.loads(output.read_text()), None
@@ -621,12 +666,13 @@ class Sweep:
             return f"{window} {phase}: xylem exited with status {code}: {log}"
         return f"{window} {phase}: invalid xylem output: {error}"
 
-    def warmup(self, workload, window, threads, connections, pending, policy, rate):
-        code, log, result, error = self.execute(workload, f"{window}-warmup", threads, connections, pending, policy,
-                                                rate, self.settings["warmup"])
+    def warmup(self, workload, window, threads, pending, policy, rate):
+        code, log, result, error = self.execute(workload, f"{window}-warmup", threads, pending, policy, rate,
+                                                self.settings["warmup"])
         open_loop = rate is not None
         try:
-            run = summary(result, GROUP_DISPATCH if open_loop else CONNECTION_DISPATCH) if result is not None else None
+            run = summary(result, GROUP_DISPATCH if open_loop else CONNECTION_DISPATCH,
+                          len(threads["groups"])) if result is not None else None
         except (ValueError, KeyError, TypeError) as invalid:
             run, error = None, invalid
         if run is None:
@@ -636,12 +682,11 @@ class Sweep:
         if found:
             self.stop(f"{window} warmup: {describe(found, log)}")
 
-    def measured(self, workload, window, threads, connections, pending, policy, rate, concurrency, sizing, repeat,
-                 source):
+    def measured(self, workload, window, threads, pending, policy, rate, concurrency, sizing, repeat, source):
         """The measured window's point (repetition `repeat` of its point) and run."""
         states = [hook.begin(self.ctx, window) for hook in self.hooks]
-        code, log, result, error = self.execute(workload, f"{window}-window", threads, connections, pending, policy,
-                                                rate, self.settings["window"])
+        code, log, result, error = self.execute(workload, f"{window}-window", threads, pending, policy, rate,
+                                                self.settings["window"])
         stack, stack_problems = {}, []
         for hook, state in reversed(list(zip(self.hooks, states))):
             fields, problems = hook.end(self.ctx, window, state)
@@ -658,20 +703,24 @@ class Sweep:
         self.ctx.record_measure_window(window, start, end)
         open_loop = rate is not None
         try:
-            run = summary(result, GROUP_DISPATCH if open_loop else CONNECTION_DISPATCH)
+            run = summary(result, GROUP_DISPATCH if open_loop else CONNECTION_DISPATCH, len(threads["groups"]))
         except (ValueError, KeyError, TypeError) as invalid:
             self.problems.extend(stack_problems)
             self.stop(self.unreadable(window, "window", code, log, invalid))
         found = issues(code, run, open_loop)
         requests = run["requests"]
-        point = dict(workload.fields, mode=policy, concurrency=concurrency, connections=connections * len(threads),
-                     pending=pending, offered_rate=rate, repeat=repeat,
+        point = dict(mode=policy, concurrency=concurrency, connections=sum(threads["connections_per_thread"]),
+                     pending=pending, load_threads=threads, offered_rate=rate, repeat=repeat,
                      throughput_rps=run["throughput_rps"], p50_us=run["p50_us"], p99_us=run["p99_us"],
                      p999_us=run["p999_us"], completed=requests["completed"], errors=requests["errors"],
                      timed_out=requests["timed_out"], failed=requests["failed"], window=window,
                      valid=not found and not stack_problems, exit_status=code, verdict=run["verdict"],
                      validity=run["validity"], thresholds=run["thresholds"], requests=requests,
                      worker_threads=run["worker_threads"])
+        clash = sorted(set(workload.fields) & set(point))
+        if clash:
+            raise ValueError(f"workload {workload.name}: fields {clash} are the point record's own")
+        point = dict(workload.fields, **point)
         if open_loop:
             checks = deviation_checks(run, open_loop)
             point.update(rate_source=source, sizing=sizing, arrival=arrival(run, rate), deviation=bool(checks),
@@ -707,7 +756,7 @@ class Sweep:
             repeats = self.settings.get("repeats_at", {}).get(str(concurrency), repeats)
         try:
             total, pending = point_connections(concurrency, workload.pending)
-            threads = load_threads(self.ctx.cpus["peer"], total)
+            threads = load_threads(self.cpus, total, self.name)
             rate = sizing = None
             if source == CASE_PEAK:
                 if not closed:
@@ -717,17 +766,17 @@ class Sweep:
                 rate = self.settings["open_loop_rps"][workload.name]
             if rate is not None:
                 pending = workload.pending
-                sizing = open_loop_sizing(rate, closed, concurrency, len(threads), pending)
-                total = sizing["connections"]
-                concurrency = total * pending
+                sizing = open_loop_sizing(rate, closed, concurrency, threads["threads"], pending)
+                # as many connections on each of the same threads
+                threads = load_threads(threads["cpus"], sizing["connections"], self.name)
+                concurrency = sizing["connections"] * pending
                 window = f"{workload.name}-{policy}-{concurrency}{suffix}"
-            connections = total // len(threads)
-            self.warmup(workload, window, threads, connections, pending, policy, rate)
+            self.warmup(workload, window, threads, pending, policy, rate)
             phase, base = "window", window
             for repeat in range(1, repeats + 1):
                 window = base if repeats == 1 else f"{base}-r{repeat}"
-                runs.append(self.measured(workload, window, threads, connections, pending, policy, rate, concurrency,
-                                          sizing, repeat, source))
+                runs.append(self.measured(workload, window, threads, pending, policy, rate, concurrency, sizing,
+                                          repeat, source))
         except Stop:
             raise
         except Exception as error:
@@ -761,11 +810,11 @@ class Sweep:
         return list(self.problems)
 
 
-def sweep(ctx, name, port, workloads, first=()):
+def sweep(ctx, name, port, workloads, first=(), cpus=None):
     """Measure `workloads` (Workloads) of the server at ctx.server_address:`port` from the
     client namespace with the case's Xylem (its LOAD_ROOT root) and ctx.config["measure"]
     (settings(); a fixed open-loop rate of a workload not among `workloads` is a problem);
-    `name` names Xylem's experiment and traffic group. `first`: the plugin's own StackHooks,
-    for this sweep, before the case's (ctx.load_hook). Returns the problems, every one the
-    sweep met."""
-    return Sweep(ctx, name, port, first).sweep(workloads)
+    `name` names Xylem's experiment and traffic groups. `first`: the plugin's own StackHooks,
+    for this sweep, before the case's (ctx.load_hook). `cpus`: the load threads' CPUs, a share of
+    the peer CPUs (all of them by default). Returns the problems, every one the sweep met."""
+    return Sweep(ctx, name, port, first, cpus).sweep(workloads)

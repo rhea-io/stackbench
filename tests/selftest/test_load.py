@@ -62,7 +62,9 @@ class ProfileTest(unittest.TestCase):
     def test_rejects_invalid_profiles(self):
         for text in ('[experiment]\nname = "unterminated\n', '[experiment]\nseed = 01\n',
                      '[experiment]\nseed = 1\nseed = 2\n', '[experiment]\n[experiment]\n',
-                     '[traffic_groups.protocol_config]\nmethod = "GET"\n'):
+                     '[traffic_groups.protocol_config]\nmethod = "GET"\n',
+                     '[[traffic_groups]]\n[traffic_groups.traffic_policy]\n[traffic_groups.traffic_policy]\n',
+                     '[output]\n[[traffic_groups]]\n'):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 profile_toml.loads(text)
 
@@ -109,12 +111,52 @@ class ProfileTest(unittest.TestCase):
             load.profile("b", "t:1", load.Workload("w", "http", {"a b": 1}), [1], 1, "closed-loop", None, 1, "o")
 
     def test_load_threads(self):
-        self.assertEqual(load.load_threads([3, 4, 5, 6, 7], 1), [3])
-        self.assertEqual(load.load_threads([3, 4, 5, 6, 7], 128), [3, 4, 5, 6])
-        with self.assertRaisesRegex(ValueError, "peer CPUs"):
-            load.load_threads([3, 4], 8)
-        with self.assertRaisesRegex(ValueError, "divide"):
-            load.load_threads([3, 4, 5, 6], 6)
+        # one thread per peer CPU, as many as there are connections, spread as evenly as they go: the
+        # first connections % threads threads one more, one traffic group per count
+        peer = list(range(9, 16))
+        found = {c: load.load_threads(peer, c, "bench") for c in (1, 8, 32, 128)}
+        self.assertEqual({c: (t["threads"], t["cpus"], t["connections_per_thread"]) for c, t in found.items()}, {
+            1: (1, [9], [1]),
+            8: (7, peer, [2, 1, 1, 1, 1, 1, 1]),
+            32: (7, peer, [5, 5, 5, 5, 4, 4, 4]),
+            128: (7, peer, [19, 19, 18, 18, 18, 18, 18])})
+        self.assertEqual({c: sum(t["connections_per_thread"]) for c, t in found.items()}, {c: c for c in found})
+        self.assertEqual(found[1]["groups"], [dict(name="bench", threads=[9], connections_per_thread=1)])
+        self.assertEqual(found[8]["groups"], [dict(name="bench-1", threads=[9], connections_per_thread=2),
+                                              dict(name="bench-2", threads=list(range(10, 16)),
+                                                   connections_per_thread=1)])
+        self.assertEqual(found[128]["groups"], [dict(name="bench-1", threads=[9, 10], connections_per_thread=19),
+                                                dict(name="bench-2", threads=list(range(11, 16)),
+                                                     connections_per_thread=18)])
+        # an even split is one group
+        self.assertEqual(load.load_threads(peer, 14)["groups"], [dict(name="load", threads=peer,
+                                                                      connections_per_thread=2)])
+        self.assertEqual(load.load_threads([3, 4, 5, 6], 6)["connections_per_thread"], [2, 2, 1, 1])
+        for cpus, connections in (([], 1), ([3, 3], 2), ([3], 0), ([3], 1.0), ([3], True)):
+            with self.subTest(cpus=cpus, connections=connections), self.assertRaises(ValueError):
+                load.load_threads(cpus, connections)
+
+    def test_an_uneven_split_is_one_traffic_group_per_count(self):
+        text = load.profile("bench", "198.18.0.1:80", WORKLOADS[0], [9, 10, 11], [2, 1, 1], "closed-loop", None, 30,
+                            "/w/o.json", pending=4)
+        groups = profile_toml.loads(text)["traffic_groups"]
+        self.assertEqual([(g["name"], g["threads"], g["connections_per_thread"], g["max_pending_per_connection"],
+                           g["traffic_policy"]) for g in groups],
+                         [("bench-1", [9], 2, 4, dict(type="closed-loop")),
+                          ("bench-2", [10, 11], 1, 4, dict(type="closed-loop"))])
+        self.assertTrue(all(g["protocol_config"] == dict(method="GET", path="/a?x=1") and g["target"] == "198.18.0.1:80"
+                            for g in groups))
+        # the same count on every thread is one group of the experiment's name
+        same = profile_toml.loads(load.profile("bench", "t:1", WORKLOADS[0], [9, 10], [3, 3], "closed-loop", None, 1,
+                                               "o"))["traffic_groups"]
+        self.assertEqual([(g["name"], g["threads"], g["connections_per_thread"]) for g in same],
+                         [("bench", [9, 10], 3)])
+        # an open loop's connections are alike on every thread
+        with self.assertRaisesRegex(ValueError, "alike on every thread"):
+            load.profile("bench", "t:1", WORKLOADS[0], [9, 10], [2, 1], "poisson", 450, 1, "o")
+        for threads, connections in (([9, 10], [1]), ([9], [0]), ([], 1), ([9], 1.5)):
+            with self.subTest(threads=threads, connections=connections), self.assertRaises(ValueError):
+                load.profile("bench", "t:1", WORKLOADS[0], threads, connections, "closed-loop", None, 1, "o")
 
     def test_point_connections(self):
         self.assertEqual([load.point_connections(c, 1) for c, in ((1,), (8,), (128,))], [(1, 1), (8, 1), (128, 1)])
@@ -195,6 +237,16 @@ class JudgeTest(unittest.TestCase):
         run = load.summary(dict(result(sent=0, completed=0, throughput=0), traffic_groups=[]), "group")
         self.assertIsNone(run["dispatch"])
         self.assertEqual(load.summary(result(), "connection")["worker_threads"], WORKER_THREADS)
+        # a profile of two traffic groups (an uneven split): both, or one of them, of its dispatch
+        two = result()
+        two["traffic_groups"] = [dict(name="bench-1", dispatch="connection"), dict(name="bench-2", dispatch="connection")]
+        self.assertEqual(load.summary(two, "connection", 2)["dispatch"], "connection")
+        self.assertEqual(load.summary(result(), "connection", 2)["dispatch"], "connection")
+        with self.assertRaisesRegex(ValueError, "invalid traffic_groups"):
+            load.summary(two, "connection")
+        two["traffic_groups"][1]["dispatch"] = "group"
+        with self.assertRaisesRegex(ValueError, "dispatch 'group', not the profile's 'connection'"):
+            load.summary(two, "connection", 2)
 
     def test_arrival(self):
         run = load.summary(late(), "group")
@@ -228,7 +280,8 @@ class JudgeTest(unittest.TestCase):
                    ("missing send lag", lambda r: r["global"].pop("send_lag")),
                    ("missing traffic groups", lambda r: r.pop("traffic_groups")),
                    ("no traffic group, completions", lambda r: r.update(traffic_groups=[])),
-                   ("two traffic groups", lambda r: r["traffic_groups"].append(r["traffic_groups"][0])),
+                   ("more traffic groups than the profile's",
+                    lambda r: r["traffic_groups"].append(r["traffic_groups"][0])),
                    ("missing dispatch", lambda r: r["traffic_groups"][0].pop("dispatch")),
                    ("another dispatch", lambda r: r["traffic_groups"][0].update(dispatch="group")),
                    ("missing worker threads", lambda r: r.pop("worker_threads")),
@@ -322,7 +375,8 @@ class SweepTest(unittest.TestCase):
         outcome = self.outcomes.get(name)
         if isinstance(outcome, BaseException):
             raise outcome
-        concurrency = len(group["threads"]) * group["connections_per_thread"] * group["max_pending_per_connection"]
+        concurrency = sum(len(g["threads"]) * g["connections_per_thread"] * g["max_pending_per_connection"]
+                          for g in profile["traffic_groups"])
         code, value = outcome or (0, result(throughput={1: 100.0, 8: 900.0, 128: 200.0}.get(concurrency, 400.0),
                                             dispatch=group["traffic_policy"].get("dispatch", "connection")))
         if value is not None:
@@ -345,6 +399,12 @@ class SweepTest(unittest.TestCase):
                               point["thresholds"], point["requests"]["sent"]), (True, 0, "pass", [], [], 10))
             # verbatim, Xylem's own
             self.assertEqual(point["worker_threads"], WORKER_THREADS)
+            threads = [11] if point["concurrency"] == 1 else [11, 17, 23, 29]
+            per_thread = point["connections"] // len(threads)
+            self.assertEqual(point["load_threads"], dict(threads=len(threads), cpus=threads,
+                                                 connections_per_thread=[per_thread] * len(threads),
+                                                 groups=[dict(name="bench", threads=threads,
+                                                              connections_per_thread=per_thread)]))
             self.assertNotIn("stack", point)
             # the closed loop's points are as before
             open_loop = {"sizing", "arrival", "deviation", "deviation_checks"}
@@ -579,12 +639,51 @@ class SweepTest(unittest.TestCase):
         self.assertEqual([(d["window"], d["checks"]) for d in self.results["deviations"]],
                          [("a-poisson-32", validity)])
 
-    def test_too_few_peer_cpus(self):
-        self.ctx.cpus["peer"] = [11]
-        problems = self.sweep()
-        self.assertEqual(problems, ["a-closed-loop-8 warmup: ValueError: 4 load threads need 4 peer CPUs, "
-                                    "the stack has 1"])
-        self.assertEqual(len(self.results["points"]), 1)
+    def test_one_load_thread_per_peer_cpu(self):
+        # 7 peer CPUs (tests/stacks roles: 9-15): every one a load thread from 7 connections on, the
+        # connections spread as evenly as they go, one traffic group per count, c the total
+        self.ctx.cpus["peer"] = list(range(9, 16))
+        self.assertEqual(self.sweep(WORKLOADS[:1]), [])
+        points = self.results["points"]
+        self.assertEqual([(p["window"], p["connections"], p["load_threads"]["threads"], p["load_threads"]["cpus"],
+                           p["load_threads"]["connections_per_thread"]) for p in points],
+                         [("a-closed-loop-1", 1, 1, [9], [1]),
+                          ("a-closed-loop-8", 8, 7, list(range(9, 16)), [2, 1, 1, 1, 1, 1, 1]),
+                          ("a-closed-loop-32", 32, 7, list(range(9, 16)), [5, 5, 5, 5, 4, 4, 4]),
+                          ("a-closed-loop-128", 128, 7, list(range(9, 16)), [19, 19, 18, 18, 18, 18, 18]),
+                          # the open loop: room for at least 32 requests, 5 connections on each of 7 threads
+                          ("a-poisson-35", 35, 7, list(range(9, 16)), [5] * 7)])
+        self.assertEqual(points[4]["sizing"]["threads"], 7)
+        profiles = {name: profile for name, _, _, profile in self.runs}
+        for point in points:
+            for phase in ("warmup", "window"):
+                name, (argv, profile) = f"{point['window']}-{phase}", next(
+                    (run[1], run[3]) for run in self.runs if run[0] == f"{point['window']}-{phase}")
+                groups = profile["traffic_groups"]
+                # the profile's traffic groups are the point's record
+                self.assertEqual([dict(name=g["name"], threads=g["threads"],
+                                       connections_per_thread=g["connections_per_thread"]) for g in groups],
+                                 point["load_threads"]["groups"], name)
+                self.assertEqual(argv[:len(point["load_threads"]["cpus"]) + 1], ["ns", *map(str, point["load_threads"]["cpus"])])
+        self.assertEqual([(g["name"], g["threads"], g["connections_per_thread"])
+                          for g in profiles["a-closed-loop-32-window"]["traffic_groups"]],
+                         [("bench-1", [9, 10, 11, 12], 5), ("bench-2", [13, 14, 15], 4)])
+        self.assertEqual(profiles["a-poisson-35-window"]["traffic_groups"][0]["traffic_policy"],
+                         dict(type="poisson", rate=450.0, dispatch="group"))
+
+    def test_a_workload_field_the_point_record_has_is_a_problem(self):
+        clash = load.Workload("a", "http", dict(method="GET", path="/a"), dict(load_threads="mine"))
+        self.assertEqual(self.sweep([clash]), ["a-closed-loop-1 window: ValueError: workload a: fields ['load_threads'] "
+                                               "are the point record's own"])
+        self.assertEqual(self.results["points"], [])
+
+    def test_a_plugins_share_of_the_peer_cpus(self):
+        self.ctx.cpus["peer"] = list(range(9, 16))
+        with patch.object(load, "bounded", side_effect=self.bounded):
+            self.assertEqual(load.sweep(self.ctx, "bench", 9308, WORKLOADS[:1], cpus=[9, 10, 11, 12]), [])
+        self.assertEqual({tuple(p["load_threads"]["cpus"]) for p in self.results["points"]}, {(9,), (9, 10, 11, 12)})
+        with self.assertRaisesRegex(ValueError, "outside the peer CPUs"):
+            load.Sweep(self.ctx, "bench", 9308, cpus=[8, 9])
 
     def test_stack_hook(self):
         self.ctx.load_hook = Hook()

@@ -401,7 +401,7 @@ result = dict(experiment=dict(actual_load_loop_start_unix_us=1700000000000000,
               verdict="pass", validity=[], thresholds=[],
               traffic_groups=[dict(name=group["name"], dispatch=group["traffic_policy"].get("dispatch", "connection"))],
               worker_threads=[{{"thread_id": t, "memory_policy": "none", "memory_nodes": []}}
-                              for t in group["threads"]])
+                              for g in profile["traffic_groups"] for t in g["threads"]])
 result["global"] = dict(throughput_rps=1000.0, latency=dict(p50_us=1, p99_us=2, p999_us=3, mean_us=2),
                         send_lag=dict(sample_count=10, mean_us=1.0, p99_us=2.0, max_us=3.0, late_threshold_us=100.0),
                         requests=requests)
@@ -637,7 +637,12 @@ class CaseTest(unittest.TestCase):
                           for name, candidates, pool in (("one", 1, 20000), ("ten", 10, 2000))
                           for mode, c, connections, pending in (("closed-loop", 1, 1, 1), ("closed-loop", 8, 2, 4),
                                                                 ("closed-loop", 32, 8, 4), ("closed-loop", 128, 32, 4),
-                                                                ("poisson", 32, 8, 4))])
+                                                                ("poisson", 56, 14, 4))])
+        # 4 calls in flight per connection on one load thread per peer CPU (9-15), as many as there are
+        # connections: the open loop's room for at least 32 calls is 2 connections on each of 7 threads
+        self.assertEqual([(p["load_threads"]["cpus"], p["load_threads"]["connections_per_thread"]) for p in points[:5]],
+                         [([9], [1]), ([9, 10], [1, 1]), (list(range(9, 16)), [2, 1, 1, 1, 1, 1, 1]),
+                          (list(range(9, 16)), [5, 5, 5, 5, 4, 4, 4]), (list(range(9, 16)), [2] * 7)])
         profiles = [json.loads(line) for line in (self.tmp / "xylem.log").read_text().splitlines()]
         self.assertEqual(len(profiles), 20)
         guest = Path(self.roots["guest"])

@@ -790,6 +790,8 @@ class MeasureTest(ContextTest):
     def test_h2o_on_the_peer_cpus_after_xylems_load_threads(self):
         ctx = self.measured()
         self.assertEqual(self.plugin.peer_cpus(ctx), ([9, 10, 11], [12, 13, 14, 15]))
+        # Xylem's load threads on the first 4 peer CPUs only (host.py LOAD_THREADS), h2o on the rest
+        self.assertEqual(self.plugin.load_cpus(ctx), [9, 10, 11, 12])
         self.assertEqual(self.plugin.upstream_cpus(ctx), [13, 14, 15])
         record = {}
         self.plugin.start_h2o(ctx, record)

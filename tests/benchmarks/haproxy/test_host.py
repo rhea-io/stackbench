@@ -147,7 +147,7 @@ class PlanTest(unittest.TestCase):
         self.assertNotIn(h.UPSTREAM_PORT, list(h.FRONTENDS.values()) + list(h.UPSTREAMS.values())
                          + [h.LOAD_FRONTEND])
         # h2o on the peer CPUs after Xylem's load threads (tests/stacks roles: peer 9-15, load 9-12)
-        self.assertEqual(stacks.roles("linux", 4)["peer"][load.LOAD_THREADS:][:h.UPSTREAM_THREADS], [13, 14, 15])
+        self.assertEqual(stacks.roles("linux", 4)["peer"][h.LOAD_THREADS:][:h.UPSTREAM_THREADS], [13, 14, 15])
         self.assertEqual((h.UPSTREAM_THREADS, h.CALIBRATION_CONCURRENCY, h.UPSTREAM_BOUND), (3, 128, 0.7))
         self.assertEqual(h.calibration_seconds(), 2 * (load.WARMUP_SECONDS + load.WINDOW_SECONDS
                                                        + 2 * load.GRACE_SECONDS))
@@ -164,7 +164,7 @@ class PlanTest(unittest.TestCase):
             config = self.plugin.guest_config(case, {})
             self.assertEqual(config["measure"], load.settings(3, {"small": 1000.0}, {8: 8}))
             self.assertEqual(config["load"], dict(
-                frontend=h.LOAD_FRONTEND, workloads=["small", "16k"], check=h.LOAD_CHECK_SECONDS,
+                frontend=h.LOAD_FRONTEND, workloads=["small", "16k"], check=h.LOAD_CHECK_SECONDS, threads=4,
                 upstream=dict(port=h.UPSTREAM_PORT, threads=3, version=h.UPSTREAM_VERSION_SECONDS,
                               ready=h.UPSTREAM_READY_SECONDS, stop=h.UPSTREAM_STOP_SECONDS),
                 calibration=dict(concurrency=128, bound=0.7)))

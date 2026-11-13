@@ -38,7 +38,7 @@ documents (LOAD_DOCUMENTS, the h2o plugin's set) to the load frontend (host.py
 LOAD_FRONTEND, configured in measured cases only, logging nothing), which
 proxies them to h2o: h2o-linux (the guest root's upstream.json, of the run's
 build type) in the client namespace on the peer address, its threads on the
-peer CPUs after Xylem's load.LOAD_THREADS (upstream_cpus()), started at the
+peer CPUs after Xylem's load threads (load_cpus(), upstream_cpus()), started at the
 measurement's beginning and stopped at its end. The Python upstream of the
 traffic cases stays idle through it. Before the sweep, Xylem measures h2o
 alone: per workload a closed loop of host.py's calibration concurrency
@@ -306,13 +306,18 @@ class Haproxy(GuestPlugin):
         peer = ctx.cpus["peer"]
         return peer[:CLIENT_CPUS], peer[CLIENT_CPUS:]
 
+    def load_cpus(self, ctx):
+        """Xylem's load threads' CPUs: the first of the peer CPUs (host.py LOAD_THREADS), h2o takes
+        the rest."""
+        return ctx.cpus["peer"][:ctx.config["load"]["threads"]]
+
     def upstream_cpus(self, ctx):
         """The measurement's h2o: one peer CPU per thread after Xylem's load threads."""
-        threads = ctx.config["load"]["upstream"]["threads"]
-        cpus = ctx.cpus["peer"][load.LOAD_THREADS:load.LOAD_THREADS + threads]
+        threads, after = ctx.config["load"]["upstream"]["threads"], ctx.config["load"]["threads"]
+        cpus = ctx.cpus["peer"][after:after + threads]
         if len(cpus) != threads:
             raise RuntimeError(f"{threads} h2o threads need {threads} peer CPUs after Xylem's "
-                               f"{load.LOAD_THREADS}, the peer has {ctx.cpus['peer']}")
+                               f"{after}, the peer has {ctx.cpus['peer']}")
         return cpus
 
     def frontend_ports(self, ctx):
@@ -985,20 +990,22 @@ class Haproxy(GuestPlugin):
         l, settings = ctx.config["load"], ctx.config["measure"]
         concurrency = l["calibration"]["concurrency"]
         total, pending = load.point_connections(concurrency, workload.pending)
-        threads = load.load_threads(ctx.cpus["peer"], total)
+        threads = load.load_threads(self.load_cpus(ctx), total, f"h2o-{workload.name}")
         target = f"{ctx.client_address}:{l['upstream']['port']}"
         xylem = Path(ctx.paths["roots"][load.LOAD_ROOT]) / load.XYLEM
-        record = dict(target=target, concurrency=concurrency, threads=threads, connections=total, pending=pending)
+        record = dict(target=target, concurrency=concurrency, threads=threads["cpus"], connections=total,
+                      pending=pending, load_threads=threads)
         for phase in ("warmup", "window"):
             label = f"calibration-{workload.name}-{phase}"
             profile, output = ctx.work / f"{label}.toml", ctx.work / f"{label}.json"
             output.unlink(missing_ok=True)
-            profile.write_text(load.profile(f"h2o-{workload.name}", target, workload, threads, total // len(threads),
-                                            load.CLOSED_LOOP, None, settings[phase], output, pending))
-            code, log = load.bounded(ctx, ctx.client_argv([str(xylem), "-P", str(profile)], cpus=threads), label,
-                                     settings[phase] + load.GRACE_SECONDS)
+            profile.write_text(load.profile(f"h2o-{workload.name}", target, workload, threads["cpus"],
+                                            threads["connections_per_thread"], load.CLOSED_LOOP, None,
+                                            settings[phase], output, pending))
+            code, log = load.bounded(ctx, ctx.client_argv([str(xylem), "-P", str(profile)], cpus=threads["cpus"]),
+                                     label, settings[phase] + load.GRACE_SECONDS)
             try:
-                run = load.summary(json.loads(output.read_text()), load.CONNECTION_DISPATCH)
+                run = load.summary(json.loads(output.read_text()), load.CONNECTION_DISPATCH, len(threads["groups"]))
             except (OSError, ValueError, KeyError, TypeError) as error:
                 raise AssertionError(f"{label}: xylem exited with status {code}, no readable output "
                                      f"({describe(error)}): {log}")
@@ -1067,7 +1074,7 @@ class Haproxy(GuestPlugin):
         upstream["accepted_before_sweep"] = self.h2o_accepted(ctx)
         if upstream["accepted_before_sweep"] is None:
             return [f"h2o wrote no statistics ({H2O_STATS}) before the sweep"]
-        sweep = load.Sweep(ctx, "haproxy", l["frontend"])
+        sweep = load.Sweep(ctx, "haproxy", l["frontend"], cpus=self.load_cpus(ctx))
         problems = sweep.sweep(workloads)
         upstream["haproxy_peaks"] = peaks = closed_loop_peaks(sweep.repetitions)
         deviations += upstream_bound(peaks, calibration, l["calibration"]["bound"])
