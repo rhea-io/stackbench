@@ -39,9 +39,9 @@ into spin (inside epoll_waits with nothing ready) and work, the work per complet
 the drives per wake (cost()). The owners' shared buffer memory ("memory"): its group counters
 (stacks.native.GROUP_COUNTERS) read once at each boundary, never summed (owners that disagree on the
 pressure state or its entries are a problem of the point), and the owners' own memory counters
-summed. A storage growth refused for memory or an entry of the group into memory pressure
-(stacks.native.MEMORY_CONSTRAINED) in the window is a deviation of the window and marks its point
-memory_constrained, not a problem.
+summed. A storage growth refused for memory, a refused SACK split of a ledger entry or an entry of
+the group into memory pressure (stacks.native.MEMORY_CONSTRAINED) in the window is a deviation of the
+window and marks its point memory_constrained, not a problem.
 Beside it, per owner, its connections as computed and its own-flow frames (received -
 handed_off + handoffs_received): an owner with connections but no frames of its own, or
 none but more than ARP_ALLOWANCE frames, is flagged.
@@ -566,17 +566,18 @@ class NtcpCounters(load.StackHook):
     def complete(self, fields, point):
         """The point's cost(): every owner's shim counts with its completed requests (None without
         the window's snapshots); and, with the window's snapshots, its memory_constrained mark: whether
-        an owner's refused growths or the group's entries into memory pressure (MEMORY_CONSTRAINED)
-        grew, each such one a deviation of the window (the group's once)."""
+        an owner's refused growths or refused ledger splits, or the group's entries into memory pressure
+        (MEMORY_CONSTRAINED), grew, each such one a deviation of the window (the group's once)."""
         owners = fields.get("owners")
         shims = [None if row is None else row["shim"] for row in owners.values()] if owners else None
         fields["cost"] = None if shims is None else cost(shims, point["completed"])
         if not owners:
             return fields, {}, []
-        constrained = [dict(phase="window", kind="memory_constrained", owner=int(owner),
-                            counter="memory_refused_growths", value=row["counters"]["memory_refused_growths"])
+        constrained = [dict(phase="window", kind="memory_constrained", owner=int(owner), counter=name,
+                            value=row["counters"][name])
                        for owner, row in owners.items() if row is not None
-                       and row["counters"]["memory_refused_growths"] > 0]
+                       for name in stack_native.MEMORY_CONSTRAINED if name not in GROUP
+                       and row["counters"][name] > 0]
         memory = fields.get("memory")
         if memory and memory["group"]["memory_pressures"] > 0:
             constrained.append(dict(phase="window", kind="memory_constrained", scope="group",

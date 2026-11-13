@@ -20,8 +20,10 @@ unanswered(), snapshot()) and each listener's backlog as ntcp took it
 (status_problems()) and deviations (status_deviations()), whether its
 backend segmented TCP (tso()), how the owners' shared buffer memory was sized
 (buffer_memory(), from the guest memory ntcp_memory() reads) and what they
-counted of it (memory_counters()), and which owner a TCP flow belongs to
-(flow_owner(), toeplitz()).
+counted of it (memory_counters()), the buffer sizes each owner ran with
+(tcp_buffers()) and where they differ from the guest kernel's TCP buffer
+sysctls (kernel_buffers(), read in every case: buffer_differences()), and
+which owner a TCP flow belongs to (flow_owner(), toeplitz()).
 """
 from dataclasses import dataclass, field
 import json
@@ -110,6 +112,13 @@ NTCP_SNAPSHOT_SECONDS = 5
 NTCP_MAX_CONNECTIONS = 1024
 # Where the guest's memory is read from at case start (ntcp_memory()).
 MEMINFO = "/proc/meminfo"
+# The guest kernel's TCP buffer sysctls under its root (kernel_buffers()), read at case start in every case:
+# net.ipv4.tcp_rmem and tcp_wmem ("min default max" in bytes) and net.core.rmem_max and wmem_max (where
+# SO_RCVBUF and SO_SNDBUF requests are clamped before they are doubled).
+KERNEL_BUFFERS = dict(tcp_rmem="proc/sys/net/ipv4/tcp_rmem", tcp_wmem="proc/sys/net/ipv4/tcp_wmem",
+                      rmem_max="proc/sys/net/core/rmem_max", wmem_max="proc/sys/net/core/wmem_max")
+# The kernel triple each of an ntcp owner's buffer directions corresponds to (buffer_differences()).
+KERNEL_TRIPLES = dict(send="tcp_wmem", receive="tcp_rmem")
 
 
 @dataclass
@@ -443,6 +452,84 @@ def buffer_memory(status):
     return dict(memory_bytes=status["memory_bytes"], memory_source=status["memory_source"], **group, floors=floors)
 
 
+def kernel_buffers(root):
+    """The guest kernel's TCP buffer sysctls (KERNEL_BUFFERS) under the guest root <root>: dict(tcp_rmem=[min,
+    default, max], tcp_wmem=[min, default, max], rmem_max=, wmem_max=), in bytes. Raises StackError for one
+    that is missing or is not three sizes (the triples) or one size."""
+    found = {}
+    for name, relative in KERNEL_BUFFERS.items():
+        path = Path(root) / relative
+        require(path.is_file(), f"{path}: the guest kernel names no {name}")
+        fields = path.read_text().split()
+        triple = name in KERNEL_TRIPLES.values()
+        require(len(fields) == (3 if triple else 1) and all(f.isdigit() for f in fields),
+                f"{path}: {name} is not {'three sizes' if triple else 'a size'}: {fields!r}")
+        found[name] = [int(f) for f in fields] if triple else int(fields[0])
+    return found
+
+
+def window_scale(maximum):
+    """The window scale a SYN offers for a receive maximum of <maximum> bytes, as ntcp's (connection.rs
+    window_scale): the smallest shift whose largest window holds it, at most 14 (RFC 7323 section 2.3)."""
+    return next((shift for shift in range(15) if maximum <= 65535 << shift), 14)
+
+
+def tcp_buffers(status):
+    """The buffer sizes each owner of <status> ran with (a shim at ntcp 0947bc8, stacks/ntcp/src/status.rs
+    "buffers": its Network's tcp.buffers()): {owner: dict(send=dict(min=, initial=, max=, tuned=),
+    receive=dict(...), window_scale=)}, None for an owner that never started. A connection opens each
+    direction at initial bytes, autotuning grows a tuned one (max above initial) up to max and memory pressure
+    moderates it down to min; window_scale is the shift every SYN of the owner offers, from the receive max.
+    ntcp's sizes are window and payload bytes, where Linux's tcp_rmem and tcp_wmem count memory. Raises
+    StackError for a member without "buffers" (a shim before ntcp 0947bc8), one whose "buffers" disagree
+    with whether it started (max_buffer_bytes), or sizes that do not hold together (min <= initial <= max,
+    tuned exactly when max exceeds initial, window_scale the receive max's)."""
+    size = lambda b: isinstance(b, int) and not isinstance(b, bool) and b > 0
+    found = {}
+    for member in owners_of(status):
+        owner = f"ntcp owner {member['owner']}"
+        require("buffers" in member, f"{owner}: the status names no buffers (a shim before ntcp 0947bc8)")
+        buffers, started = member["buffers"], member["max_buffer_bytes"] is not None
+        require((buffers is not None) == started,
+                f"{owner}: buffers {buffers!r} with max_buffer_bytes {member['max_buffer_bytes']!r}")
+        if buffers is not None:
+            require(isinstance(buffers, dict) and set(buffers) == {"send", "receive", "window_scale"},
+                    f"{owner}: buffers {buffers!r} are not send, receive and window_scale")
+            for direction in KERNEL_TRIPLES:
+                sizes = buffers[direction]
+                require(isinstance(sizes, dict) and set(sizes) == {"min", "initial", "max", "tuned"}
+                        and all(size(sizes[k]) for k in ("min", "initial", "max"))
+                        and sizes["min"] <= sizes["initial"] <= sizes["max"]
+                        and sizes["tuned"] is (sizes["max"] > sizes["initial"]),
+                        f"{owner}: {direction} buffers {sizes!r} are not min <= initial <= max, tuned when "
+                        f"max exceeds initial")
+            require(buffers["window_scale"] == window_scale(buffers["receive"]["max"]),
+                    f"{owner}: window_scale {buffers['window_scale']!r} is not the receive max "
+                    f"{buffers['receive']['max']}'s, {window_scale(buffers['receive']['max'])}")
+        found[str(member["owner"])] = buffers
+    return found
+
+
+def buffer_differences(buffers, kernel):
+    """Where the ntcp owners' buffer sizes <buffers> (tcp_buffers()) differ from the guest kernel's
+    <kernel> (kernel_buffers()), recorded with the case but no problem: one dict(direction=, ntcp=[min,
+    initial, max], kernel=[min, default, max], owners=[...]) per direction (send: tcp_wmem, receive:
+    tcp_rmem) and distinct triple of the started owners that is not the kernel's. ntcp follows Linux
+    master's maxima, which a guest kernel need not have (6.12's tcp_rmem max is at most 6 MiB, master's
+    32 MiB), opens both directions at 64 KiB (Linux's tcp_wmem[1] is 16 KiB and tcp_rmem[1] 128 KiB of
+    memory), and counts window and payload bytes where Linux counts memory."""
+    differences = []
+    for direction, sysctl in KERNEL_TRIPLES.items():
+        by_triple = {}
+        for owner, sizes in buffers.items():
+            if sizes is not None:
+                triple = [sizes[direction][k] for k in ("min", "initial", "max")]
+                by_triple.setdefault(tuple(triple), []).append(owner)
+        differences += [dict(direction=direction, ntcp=list(triple), kernel=kernel[sysctl], owners=owners)
+                        for triple, owners in by_triple.items() if list(triple) != kernel[sysctl]]
+    return differences
+
+
 def group_counters(counters, whose):
     """The GROUP_COUNTERS of the owners whose snapshot counters are <counters> ({owner: counters}), which
     ntcp keeps once for the owners' shared buffer memory and repeats in every owner (ntcp c703dfa): read
@@ -695,21 +782,25 @@ LOSS_COUNTERS = ("retransmitted_segments", "timeout_retransmitted_segments", "ti
 # ideal behaviour but do not invalidate it: time_wait_overflows counts released
 # connections closed without TIME-WAIT because ntcp already kept its
 # max_time_wait records (Linux's TCPTimeWaitOverflow, which Linux counts and
-# lives with as well); and memory_refused_growths, storage growths refused (by the
-# cap, pressure or the allocator; ntcp e1664ba), an owner's own.
-DEVIATION_COUNTERS = ("time_wait_overflows", "memory_refused_growths")
+# lives with as well); memory_refused_growths, storage growths refused (by the
+# cap, pressure or the allocator; ntcp e1664ba), an owner's own; and
+# ledger_split_refusals, SACK splits of a RACK ledger entry refused (ntcp dda568b,
+# Linux's TCPWQUEUETOOBIG: the entry stays whole and that SACK block informs no
+# loss), an owner's own.
+DEVIATION_COUNTERS = ("time_wait_overflows", "memory_refused_growths", "ledger_split_refusals")
 # ntcp's counters of the owners' shared buffer memory (ntcp c703dfa), the same in every owner: under
 # pressure now, entries into pressure (Linux's TCPMemoryPressures) and the time in it. Read once
 # (group_counters()), never summed.
 GROUP_COUNTERS = ("memory_pressure", "memory_pressures", "memory_pressure_us")
 # ntcp's memory counters that are each owner's own, summed over the owners (buffer_bytes, the bytes an owner
 # charged now, a level).
-MEMBER_MEMORY_COUNTERS = ("buffer_bytes", "memory_throttled_writes", "memory_refused_opens", "memory_refused_growths")
+MEMBER_MEMORY_COUNTERS = ("buffer_bytes", "memory_throttled_writes", "memory_refused_opens", "memory_refused_growths",
+                          "ledger_split_refusals")
 # The counters that, above zero, show the owners were constrained by their memory without a write or open
-# refused for it: an owner's refused growths and the group's entries into pressure. A deviation of the case
-# (status_deviations()) and of a measured window, whose point they mark memory_constrained
-# (guest/agent/observe.py); neither invalidates it.
-MEMORY_CONSTRAINED = ("memory_refused_growths", "memory_pressures")
+# refused for it: an owner's refused growths and refused ledger splits, and the group's entries into
+# pressure. A deviation of the case (status_deviations()) and of a measured window, whose point they mark
+# memory_constrained (guest/agent/observe.py); none invalidates it.
+MEMORY_CONSTRAINED = ("memory_refused_growths", "ledger_split_refusals", "memory_pressures")
 
 
 def status_deviations(status, token):

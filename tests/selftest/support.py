@@ -111,6 +111,21 @@ GUEST_CPUS = range(17)
 GUEST_MEMINFO = ("MemTotal:       33554432 kB\nMemFree:        20000000 kB\nHugePages_Total:    4096\n"
                  "HugePages_Free:     4096\nHugepagesize:       2048 kB\n")
 GUEST_MEMORY_BYTES = 24 << 30
+# The guest kernel's TCP buffer sysctls (stacks.native.kernel_buffers()), as Linux 6.12 boots them with that
+# memory (tcp_init: tcp_rmem max min(6 MiB, free/128), tcp_wmem max min(4 MiB, ...); SK_RMEM_MAX), and the
+# files under the guest root that hold them.
+GUEST_KERNEL_BUFFERS = dict(tcp_rmem=[4096, 131072, 6291456], tcp_wmem=[4096, 16384, 4194304], rmem_max=212992,
+                            wmem_max=212992)
+
+
+def kernel_buffer_files(root, buffers=None):
+    """Write the guest kernel's TCP buffer sysctls <buffers> (None: GUEST_KERNEL_BUFFERS) under <root>, tab
+    separated as the kernel prints the triples."""
+    import stacks.native
+    for name, value in (buffers or GUEST_KERNEL_BUFFERS).items():
+        path = Path(root) / stacks.native.KERNEL_BUFFERS[name]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\t".join(map(str, value)) + "\n" if isinstance(value, list) else f"{value}\n")
 
 
 def mlx5_lines(pci, async_irq, completions):
@@ -128,8 +143,8 @@ def interrupts(pci, async_irq, completions, other=()):
 
 def guest_root(root, server="enp0s3", client="enp0s4", driver="mlx5_core", macs=(SERVER_MAC, CLIENT_MAC)):
     """A guest /sys with both VFs at their PCI addresses, both VFs' MSI-X IRQs in /proc, the
-    GUEST_CPUS' /proc/stat and /proc/schedstat (idle, unchanging), its /proc/meminfo (GUEST_MEMINFO), and the
-    other paths the case phase touches."""
+    GUEST_CPUS' /proc/stat and /proc/schedstat (idle, unchanging), its /proc/meminfo (GUEST_MEMINFO), its TCP
+    buffer sysctls (GUEST_KERNEL_BUFFERS), and the other paths the case phase touches."""
     root = Path(root)
     drivers = root / "sys/bus/pci/drivers"
     (drivers / driver).mkdir(parents=True, exist_ok=True)
@@ -159,6 +174,7 @@ def guest_root(root, server="enp0s3", client="enp0s4", driver="mlx5_core", macs=
     (root / "proc/schedstat").write_text("version 16\ntimestamp 4295000000\n" + "".join(
         f"cpu{cpu} 0 0 0 0 0 0 0 0 0\n" for cpu in GUEST_CPUS))
     (root / "proc/meminfo").write_text(GUEST_MEMINFO)
+    kernel_buffer_files(root)
     for size in (2048, 1048576):
         pool = root / f"sys/kernel/mm/hugepages/hugepages-{size}kB"
         pool.mkdir(parents=True)

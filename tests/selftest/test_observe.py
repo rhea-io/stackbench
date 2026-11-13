@@ -57,7 +57,7 @@ TcpExtTCPPureAcks               {i}         0.0
 QUIET = dict(received=0, transmitted=0, handed_off=0, handoffs_received=0, handoffs_dropped=0, redirected=0,
              redirects_dropped=0, listen_overflows=0, listen_drops=0, time_wait_connections=0, time_wait_overflows=0,
              retained_input=0, memory_throttled_writes=0, buffer_bytes=0, memory_pressure=False, memory_pressures=0,
-             memory_pressure_us=0, memory_refused_opens=0, memory_refused_growths=0,
+             memory_pressure_us=0, memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
              **{name: 0 for name in native.LOSS_COUNTERS})
 
 
@@ -515,7 +515,7 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(fields["memory"], dict(
             owners=[0, 1, 2, 3], group=dict(begin=quiet, end=quiet, memory_pressures=0, memory_pressure_us=0),
             members=dict(memory_throttled_writes=0, memory_refused_opens=0, memory_refused_growths=0,
-                         buffer_bytes=dict(begin=0, end=0)), notes=[]))
+                         ledger_split_refusals=0, buffer_bytes=dict(begin=0, end=0)), notes=[]))
         self.assertEqual(fields["owners"]["0"]["refusals"], dict(emfile=0, enomem=0, eaddrnotavail=0))
         # the status records no RSS key: the connections' owners are unknown, the frames are kept
         plausibility = fields["plausibility"]
@@ -610,6 +610,24 @@ class HooksTest(unittest.TestCase):
         _, (_, problems) = self.window(self.hooks(owners), "w2")
         self.assertEqual(problems, [f"the window's {at}: the ntcp owners disagree on their group's memory_pressures: "
                                     f"{{0: 2, 1: {one}, 2: 2, 3: 2}}" for at, one in (("beginning", 3), ("end", 4))])
+
+    def test_refused_ledger_splits_mark_the_point_memory_constrained(self):
+        # SACK splits of a ledger entry refused (ntcp's TCPWQUEUETOOBIG) in the window, without pressure: a
+        # deviation of the window and its memory_constrained mark, no problem, not an invalid point
+        owners = Owners(self.status, growth={1: dict(ledger_split_refusals=3)})
+        hooks = self.hooks(owners)
+        _, (fields, problems) = self.window(hooks)
+        self.assertEqual(problems, [])
+        self.assertEqual(fields["owners"]["1"]["counters"]["ledger_split_refusals"], 3)
+        self.assertEqual(fields["memory"]["members"]["ledger_split_refusals"], 3)
+        _, marks, deviations = hooks[0].complete(fields, dict(completed=10))
+        self.assertEqual(marks, dict(memory_constrained=True))
+        self.assertEqual(deviations, [dict(phase="window", kind="memory_constrained", owner=1,
+                                           counter="ledger_split_refusals", value=3)])
+        # none refused: unconstrained
+        hooks = self.hooks(Owners(self.status))
+        _, (fields, _) = self.window(hooks, "w2")
+        self.assertEqual(hooks[0].complete(fields, dict(completed=10))[1:], (dict(memory_constrained=False), []))
         # without the window's snapshots, nothing to mark
         self.assertEqual(hooks[0].complete(dict(snapshots=None), dict(completed=10))[1:], ({}, []))
 

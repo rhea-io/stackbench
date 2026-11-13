@@ -397,6 +397,8 @@ class CaseRunner:
         return {**paths.get("passthru", {}), **paths.get("framework", {})}
 
     def platform(self, vfs):
+        # Every stack's case: the guest kernel's TCP buffer sizes, beside which ntcp's are recorded.
+        self.record["kernel_buffers"] = stack_native.kernel_buffers(self.system.root)
         record = self.record.setdefault("platform", {})
         stack_platform.setup(self.stack, self.case["owners"], self.system, vfs["server"]["interface"],
                              vfs["server"]["mac"], self.paths(), record)
@@ -495,7 +497,9 @@ class CaseRunner:
         """Record the stopped server's status file, if its stack keeps one, its
         deviations, whether it segmented TCP (None: unknown), how the owners' shared buffer
         memory was sized (stacks.native.buffer_memory()) and what they counted of it at the
-        counter snapshot (stacks.native.memory_counters()), and return its problems."""
+        counter snapshot (stacks.native.memory_counters()), the buffer sizes each owner ran with and
+        where they differ from the guest kernel's (stacks.native.tcp_buffers(), buffer_differences()),
+        and return its problems."""
         path = self.ctx.native.get("status")
         if not path:
             return []
@@ -506,6 +510,12 @@ class CaseRunner:
         self.record["shim_build"] = status["build"] if written else None
         self.record["tso"] = stack_native.tso(status) if written else None
         self.record["buffer_memory"] = stack_native.buffer_memory(status) if written else None
+        if written:
+            owners = stack_native.tcp_buffers(status)
+            self.record["tcp_buffers"] = dict(owners=owners, differences=stack_native.buffer_differences(
+                owners, self.record["kernel_buffers"]))
+        else:
+            self.record["tcp_buffers"] = None
         token = self.snapshot_token
         self.record["memory"] = stack_native.memory_counters(status, token) if written else None
         self.record["deviations"] = stack_native.status_deviations(status, token) if written else None

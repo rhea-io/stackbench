@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from selftest.support import GUEST_MEMINFO, GUEST_MEMORY_BYTES
+from selftest.support import GUEST_KERNEL_BUFFERS, GUEST_MEMINFO, GUEST_MEMORY_BYTES, kernel_buffer_files
 import stacks
 from stacks import native
 
@@ -339,6 +339,10 @@ class ConfigureTest(unittest.TestCase):
 # owner's floor of 1024 connections at TSO (stacks/ntcp/src/lib.rs GroupMemory).
 BUFFER_MEMORY = dict(low=1_207_959_552, pressure=1_610_612_736, max=2_415_919_104, batch_bytes=1 << 20)
 BUFFER_FLOOR = 164_560_657
+# An owner's buffer sizes as the shim records them at ntcp 0947bc8: NetworkConfig::new's, send tuned up to
+# 4 MiB, receive up to 32 MiB (window scale 10).
+BUFFERS = dict(send=dict(min=4096, initial=65536, max=4 << 20, tuned=True),
+               receive=dict(min=4096, initial=65536, max=32 << 20, tuned=True), window_scale=10)
 
 
 def ntcp_status(*members, address="198.18.0.1"):
@@ -348,7 +352,7 @@ def ntcp_status(*members, address="198.18.0.1"):
             "flush": native.NTCP_FLUSH, "lcores": native.NTCP_LCORES, "memory_bytes": GUEST_MEMORY_BYTES,
             "memory_source": "config", "buffer_memory": BUFFER_MEMORY,
             "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=BUFFER_MEMORY["max"],
-                                  buffer_floor=BUFFER_FLOOR,
+                                  buffer_floor=BUFFER_FLOOR, buffers=BUFFERS,
                                   tcp_segmentation=None, listening=[], backlogs={}, counters=None, refusals=None,
                                   shim=None, snapshot=None), **m)
                         for i, m in enumerate(members)]}
@@ -434,7 +438,7 @@ def finished(refusals=None, final=None, token=TOKEN, shim_counts=None, **counter
                          listen_overflows=0, listen_drops=0, time_wait_connections=7, time_wait_overflows=0,
                          segmented=0, segmentation_refused=0, discarded=1, memory_throttled_writes=0,
                          buffer_bytes=1 << 20, memory_pressure=False, memory_pressures=0, memory_pressure_us=0,
-                         memory_refused_opens=0, memory_refused_growths=0,
+                         memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
                          **{name: 0 for name in native.LOSS_COUNTERS}), **counters)
     refusals = dict(dict(emfile=0, enomem=0, eaddrnotavail=0), **(refusals or {}))
     counts = shim_counts or shim()
@@ -523,6 +527,72 @@ class StatusFileTest(unittest.TestCase):
         self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, memory_bytes=GUEST_MEMORY_BYTES), [])
         self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, memory_bytes=1 << 30),
                          [f"ntcp's status names memory_bytes {GUEST_MEMORY_BYTES}, the configuration {1 << 30}"])
+
+    def test_tcp_buffers_of_the_owners(self):
+        status = ntcp_status({}, dict(state="waiting", max_buffer_bytes=None, buffers=None))
+        self.assertEqual(native.tcp_buffers(status), {"0": BUFFERS, "1": None})
+        # loopback-pair's peer, on another address, is no owner of the server's
+        status["members"][1]["address"] = "198.18.0.2"
+        self.assertEqual(native.tcp_buffers(status), {"0": BUFFERS})
+        old = ntcp_status({})
+        del old["members"][0]["buffers"]
+        with self.assertRaisesRegex(stacks.StackError, "ntcp owner 0: the status names no buffers"):
+            native.tcp_buffers(old)
+        fixed = dict(send=dict(min=4096, initial=65536, max=65536, tuned=False),
+                     receive=dict(min=4096, initial=65536, max=65536, tuned=False), window_scale=1)
+        self.assertEqual(native.tcp_buffers(ntcp_status(dict(buffers=fixed)))["0"], fixed)
+        for buffers, why in (
+                (None, r"buffers None with max_buffer_bytes 2415919104"),
+                (dict(BUFFERS, window_scale=1), r"window_scale 1 is not the receive max 33554432's, 10"),
+                (dict(BUFFERS, receive=dict(BUFFERS["receive"], tuned=False)), r"receive buffers .* are not"),
+                (dict(BUFFERS, send=dict(BUFFERS["send"], min=65537)), r"send buffers .* are not min <= initial"),
+                (dict(BUFFERS, send=dict(BUFFERS["send"], max=True)), r"send buffers .* are not"),
+                (dict(send=BUFFERS["send"], receive=BUFFERS["receive"]),
+                 r"buffers .* are not send, receive and window_scale")):
+            with self.subTest(buffers=buffers), self.assertRaisesRegex(stacks.StackError, "ntcp owner 0: " + why):
+                native.tcp_buffers(ntcp_status(dict(buffers=buffers)))
+        with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: buffers .* with max_buffer_bytes None"):
+            native.tcp_buffers(ntcp_status(dict(state="waiting", max_buffer_bytes=None)))
+
+    def test_window_scale_follows_ntcps(self):
+        # stacks/ntcp/src/status.rs window_scale's table
+        for maximum, shift in ((1, 0), (65535, 0), (65536, 1), (131070, 1), (131071, 2), ((32 << 20) - 1, 10),
+                               (32 << 20, 10), (65535 << 14, 14), (1 << 40, 14)):
+            with self.subTest(maximum=maximum):
+                self.assertEqual(native.window_scale(maximum), shift)
+
+    def test_kernel_buffers_of_the_guest(self):
+        kernel_buffer_files(self.tmp)
+        self.assertEqual(native.kernel_buffers(self.tmp), GUEST_KERNEL_BUFFERS)
+        for name, text, why in (("tcp_rmem", "4096 131072\n", r"tcp_rmem is not three sizes: \['4096', '131072'\]"),
+                                ("tcp_wmem", "4096 -1 4194304\n", "tcp_wmem is not three sizes"),
+                                ("rmem_max", "212992 1\n", "rmem_max is not a size"),
+                                ("wmem_max", "\n", "wmem_max is not a size")):
+            with self.subTest(name=name):
+                root = self.tmp / name
+                kernel_buffer_files(root)
+                (root / native.KERNEL_BUFFERS[name]).write_text(text)
+                with self.assertRaisesRegex(stacks.StackError, why):
+                    native.kernel_buffers(root)
+        root = self.tmp / "missing"
+        kernel_buffer_files(root)
+        (root / native.KERNEL_BUFFERS["wmem_max"]).unlink()
+        with self.assertRaisesRegex(stacks.StackError, "the guest kernel names no wmem_max"):
+            native.kernel_buffers(root)
+
+    def test_buffer_differences_from_the_guest_kernel(self):
+        owners = {"0": BUFFERS, "1": BUFFERS, "2": None}
+        # Linux 6.12's tcp_rmem max is 6 MiB and its default 128 KiB of memory, ntcp's 32 MiB and 64 KiB of
+        # window; its tcp_wmem default 16 KiB of memory, ntcp's 64 KiB of payload (both maxima 4 MiB)
+        self.assertEqual(native.buffer_differences(owners, GUEST_KERNEL_BUFFERS), [
+            dict(direction="send", ntcp=[4096, 65536, 4 << 20], kernel=[4096, 16384, 4194304], owners=["0", "1"]),
+            dict(direction="receive", ntcp=[4096, 65536, 32 << 20], kernel=[4096, 131072, 6291456],
+                 owners=["0", "1"])])
+        same = dict(GUEST_KERNEL_BUFFERS, tcp_rmem=[4096, 65536, 32 << 20], tcp_wmem=[4096, 65536, 4 << 20])
+        self.assertEqual(native.buffer_differences(owners, same), [])
+        other = dict(BUFFERS, receive=dict(min=4096, initial=65536, max=65536, tuned=False), window_scale=1)
+        self.assertEqual(native.buffer_differences({"0": BUFFERS, "1": other}, same), [
+            dict(direction="receive", ntcp=[4096, 65536, 65536], kernel=[4096, 65536, 32 << 20], owners=["1"])])
 
     def test_buffer_memory_of_the_owners(self):
         status = ntcp_status({}, dict(state="waiting", max_buffer_bytes=None, buffer_floor=None))
@@ -623,19 +693,26 @@ class StatusFileTest(unittest.TestCase):
         self.assertEqual(native.status_deviations(late, TOKEN), [])
         self.assertEqual(native.status_deviations(ntcp_status(finished(time_wait_overflows=2)), None), [])
 
-    def test_memory_pressure_and_refused_growths_are_a_deviation_not_a_problem(self):
-        # the group's pressure, repeated in every owner, once; an owner's refused growths its own
+    def test_memory_pressure_refused_growths_and_ledger_splits_are_a_deviation_not_a_problem(self):
+        # the group's pressure, repeated in every owner, once; an owner's refused growths and refused ledger
+        # splits its own
         pressure = dict(memory_pressures=2, memory_pressure_us=500)
         status = ntcp_status(finished(**pressure), finished(memory_refused_growths=7, **pressure),
-                             finished(buffer_bytes=1 << 30, **pressure))
+                             finished(buffer_bytes=1 << 30, ledger_split_refusals=3, **pressure))
         self.assertEqual(native.status_problems(status, TOKEN), [])
         self.assertEqual(native.status_deviations(status, TOKEN), [
             dict(stack="ntcp", owner=1, counter="memory_refused_growths", value=7),
+            dict(stack="ntcp", owner=2, counter="ledger_split_refusals", value=3),
             dict(stack="ntcp", scope="group", counter="memory_pressures", value=2)])
         self.assertEqual(native.memory_counters(status, TOKEN), dict(
             group=dict(memory_pressure=False, memory_pressures=2, memory_pressure_us=500, memory_pressure_us_spread=0),
             members=dict(buffer_bytes=(1 << 30) + 2 * (1 << 20), memory_throttled_writes=0, memory_refused_opens=0,
-                         memory_refused_growths=7), notes=[]))
+                         memory_refused_growths=7, ledger_split_refusals=3), notes=[]))
+        # a shim before ntcp 0947bc8 counts no refused ledger splits
+        old = ntcp_status(finished())
+        del old["members"][0]["snapshot"]["counters"]["ledger_split_refusals"]
+        with self.assertRaisesRegex(stacks.StackError, r"the counter snapshot has no \['ledger_split_refusals'\]"):
+            native.status_problems(old, TOKEN)
         self.assertIsNone(native.memory_counters(status, None))
 
     def test_owners_that_disagree_on_their_groups_pressure_fail_the_case(self):
