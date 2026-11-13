@@ -1874,7 +1874,10 @@ int main(int argc, char **argv)
     CHECK(ix_bind(lfd1, (struct sockaddr *) &addr, sizeof(addr)) == 0);
     CHECK(ix_listen(lfd1, 64) == 0);
     watch(ep1, lfd1, EPOLLIN);
+    /* Each CPU's listeners are on its own list, which only it walks. */
+    CHECK(TAILQ_FIRST(&listen_chain[1]) == sock_of(lfd1) && !TAILQ_NEXT(sock_of(lfd1), entry));
     coreid = 0;
+    CHECK(TAILQ_FIRST(&listen_chain[0]) == sock_of(lfd) && !TAILQ_NEXT(sock_of(lfd), entry));
     /* The listeners and the keeper stay open; every case returns to this. */
     sim_dp_allocs(&baseline);
 

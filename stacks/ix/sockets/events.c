@@ -182,6 +182,7 @@ void on_tcp_listen_return(int fd, struct socket* s, long ret) {
             log_err("fail to close fd from on_tcp_listen_return");
         }
         free_socket(s);
+        return;
     }
     s->data.listener.handle = ret;
 

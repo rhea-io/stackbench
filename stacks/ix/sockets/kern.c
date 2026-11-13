@@ -310,6 +310,7 @@ int ix_enable() {
     int num_flows;
 
     for (i = 0; i < 64; i++) {
+        TAILQ_INIT(&listen_chain[i]);
         TAILQ_INIT(&active_chain[i]);
         TAILQ_INIT(&shutdown_chain[i]);
     }

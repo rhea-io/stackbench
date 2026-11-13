@@ -179,7 +179,7 @@ struct ix_file_handle {
 extern unsigned long* fds_bitmap[MAX_CORES];
 extern struct ix_file_handle* fds;
 
-extern struct socket_list listen_chain;
+extern struct socket_list listen_chain[64];
 extern struct socket_list active_chain[64];
 extern struct socket_list shutdown_chain[64];
 extern __thread int coreid;

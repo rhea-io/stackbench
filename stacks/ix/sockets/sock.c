@@ -20,7 +20,10 @@
 #include "bsyscall.h"
 #include "log.h"
 
-struct socket_list listen_chain = TAILQ_HEAD_INITIALIZER(listen_chain);
+/* Per CPU, as the native listener: tcp_listen_with_backlog() registers it on
+ * the listening CPU's listen_pcbs only, so only that CPU's SYNs reach it and
+ * only that CPU's knocks name it. Each list is its CPU's alone: no lock. */
+struct socket_list listen_chain[64];
 struct socket_list active_chain[64];
 struct socket_list shutdown_chain[64];
 
@@ -128,23 +131,23 @@ static inline size_t copy_to_buf(struct socket* sock, void *buf, size_t len, int
 
 static void listen_chain_add(struct socket* l) {
     assert(l->type == SOCK_LISTENER);
-    TAILQ_INSERT_TAIL(&listen_chain, l, entry);
+    TAILQ_INSERT_TAIL(&listen_chain[coreid], l, entry);
 }
 
 void listen_chain_remove(struct socket* l) {
     assert(l->type == SOCK_LISTENER);
-    TAILQ_REMOVE(&listen_chain, l, entry);
+    TAILQ_REMOVE(&listen_chain[coreid], l, entry);
 }
 
 struct socket* listen_chain_search(hid_t handle, struct ip_tuple* id) {
     struct socket* c = NULL;
 
-    if (TAILQ_EMPTY(&listen_chain)) {
+    if (TAILQ_EMPTY(&listen_chain[coreid])) {
         errno = ENOENT;
         goto out;
     }
 
-    TAILQ_FOREACH(c, &listen_chain, entry) {
+    TAILQ_FOREACH(c, &listen_chain[coreid], entry) {
         socket_lock(c);
 
 
@@ -226,8 +229,6 @@ int ix_sock_close(struct socket* s) {
         ret = 0;
         socket_unlock(s);
     } else if (s->type == SOCK_LISTENER) {
-        // prevent dead lock, always get listener_chain_lock before
-        // socket lock.
         ix_fd_srelease(s);
         /* Knocks still queued for it are rejected from now on. */
         listen_chain_remove(s);
