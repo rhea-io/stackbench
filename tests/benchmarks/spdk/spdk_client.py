@@ -1,10 +1,13 @@
-"""The SPDK plugin's NVMe/TCP initiator in the client namespace: a readiness probe (ICReq and ICResp)
-and the correctness gate's integrity run (one controller with its I/O queues, each writing distinct
-data and reading it back).
+"""The SPDK plugin's NVMe/TCP initiator in the client namespace: a readiness probe (ICReq and ICResp),
+the correctness gate's integrity run (one controller with its I/O queues, each writing distinct
+data and reading it back) and the active stop's run (the same without pause until the target ends
+the connections).
 
     spdk_client.py probe --host H --port P --timeout S
     spdk_client.py integrity --host H --port P --nqn NQN --qpairs N --attempt A --blocks B
                              --block-size 4096 --region-blocks R --timeout S --out FILE
+    spdk_client.py active --host H --port P --nqn NQN --qpairs N --blocks B --block-size 4096
+                          --region-blocks R --timeout S --seconds T --ready FILE --out FILE
 
 NVMe/TCP 1.0 (TP 8000) without digests: an ICReq/ICResp exchange per connection, then capsules.
 The admin queue connects (Fabrics Connect, QID 0, controller ID 0xFFFF), enables the controller
@@ -19,13 +22,16 @@ v23.05's include/spdk/nvmf_spec.h and nvme_spec.h (test_guest checks them).
 
 Each I/O queue of an integrity run writes, at its own region of the namespace (by attempt and
 queue), WRITES of 4 KiB in-capsule, 64 KiB and 128 KiB writes by R2T, of data fixed by attempt,
-queue and LBA, then reads each back and compares. Standard library only.
+queue and LBA, then reads each back and compares. An active run's I/O queues, a thread each, do the
+same round after round (attempt = round), all in flight together, until the target closes or resets
+their connections or ends them by a termination request. Standard library only.
 """
 import argparse
 import json
 import socket
 import struct
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -355,9 +361,83 @@ def integrity(host, port, nqn, qpairs, attempt, blocks, block_size, region_block
     return record
 
 
+def ending(error):
+    """How the target ended a connection whose I/O failed with `error`: "closed" (end of stream),
+    "reset", "terminated" (a termination request), or None if the target did not end it."""
+    if isinstance(error, (ConnectionResetError, BrokenPipeError)):
+        return "reset"
+    if isinstance(error, NvmeError):
+        if str(error).startswith("the target closed the connection"):
+            return "closed"
+        if str(error).startswith("the target ended the connection: termination request"):
+            return "terminated"
+    return None
+
+
+def active(host, port, nqn, qpairs, blocks, block_size, region_blocks, timeout, seconds, ready):
+    """One controller with `qpairs` I/O queues, each writing its region and reading it back round
+    after round, until the target ends its connection; `ready` is written once every queue read back
+    its first round. A queue still running after `seconds`, an I/O that fails other than by the
+    target ending the connection (as a timeout after `timeout` seconds) or a read that differs is a
+    problem."""
+    record = dict(qpairs=qpairs, rounds=[0] * qpairs, writes=0, reads=0, mismatches=0, ends=[None] * qpairs,
+                  problems=[])
+    lock = threading.Lock()
+    deadline = time.monotonic() + seconds
+
+    def run(controller, queue, index):
+        try:
+            while time.monotonic() < deadline:
+                attempt = record["rounds"][index]
+                writes = plan(attempt, index, region_blocks, block_size, blocks, qpairs)
+                for lba, size in writes:
+                    controller.write(queue, lba, pattern(attempt, index, lba, size))
+                    with lock:
+                        record["writes"] += 1
+                for lba, size in writes:
+                    data = controller.read(queue, lba, size)
+                    with lock:
+                        record["reads"] += 1
+                        if data != pattern(attempt, index, lba, size):
+                            record["mismatches"] += 1
+                            record["problems"].append(f"I/O queue {index + 1}: round {attempt}: the read of {size} "
+                                                      f"bytes at LBA {lba} differs from the write")
+                with lock:
+                    record["rounds"][index] += 1
+                    if all(record["rounds"]) and not Path(ready).exists():
+                        Path(ready).write_text("")
+            with lock:
+                record["problems"].append(f"I/O queue {index + 1}: the target kept the connection for {seconds} s")
+        except (OSError, NvmeError) as error:
+            end = ending(error)
+            with lock:
+                record["ends"][index] = end
+                if end is None:
+                    record["problems"].append(f"I/O queue {index + 1}: {type(error).__name__}: {error}")
+
+    controller = None
+    try:
+        controller = Controller(host, port, nqn, timeout)
+        require((controller.blocks, controller.block_size) == (blocks, block_size),
+                f"namespace 1 has {controller.blocks} blocks of {controller.block_size} bytes, not {blocks} of "
+                f"{block_size}")
+        queues = [controller.io_queue() for _ in range(qpairs)]
+        threads = [threading.Thread(target=run, args=(controller, queue, index)) for index, queue in enumerate(queues)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    except (OSError, NvmeError) as error:
+        record["problems"].append(f"{type(error).__name__}: {error}")
+    finally:
+        if controller is not None:
+            controller.close()
+    return record
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("probe", "integrity"))
+    parser.add_argument("command", choices=("probe", "integrity", "active"))
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--timeout", type=float, default=10.0)
@@ -367,6 +447,8 @@ def main(argv=None):
     parser.add_argument("--blocks", type=int)
     parser.add_argument("--block-size", type=int, default=4096)
     parser.add_argument("--region-blocks", type=int, default=128)
+    parser.add_argument("--seconds", type=float, default=60.0)
+    parser.add_argument("--ready", type=Path)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
     if args.command == "probe":
@@ -376,8 +458,12 @@ def main(argv=None):
         except (OSError, NvmeError) as error:
             print(f"probe: {type(error).__name__}: {error}", file=sys.stderr)
             return 1
-    record = integrity(args.host, args.port, args.nqn, args.qpairs, args.attempt, args.blocks, args.block_size,
-                       args.region_blocks, args.timeout)
+    if args.command == "active":
+        record = active(args.host, args.port, args.nqn, args.qpairs, args.blocks, args.block_size,
+                        args.region_blocks, args.timeout, args.seconds, args.ready)
+    else:
+        record = integrity(args.host, args.port, args.nqn, args.qpairs, args.attempt, args.blocks,
+                           args.block_size, args.region_blocks, args.timeout)
     args.out.write_text(json.dumps(record, indent=2) + "\n")
     return 1 if record["problems"] else 0
 

@@ -62,6 +62,10 @@ GATE_SECONDS = 600
 REFUSAL_SECONDS = 120       # a refused target exits by itself
 STOP_SECONDS = 30           # the target's exit after SIGINT (then SIGKILL)
 KILL_SECONDS = 10
+# A functional case's active stop: until every I/O queue of the active client read back a round, and
+# how long the client keeps its I/O going before it gives up on the target ending its connections.
+ACTIVE_SECONDS = 30
+ACTIVE_LIMIT_SECONDS = 300
 RPC_SECONDS = 10
 # Xylem's readback-compare run before the sweep (protocol_config verify) and its range.
 VERIFY_SECONDS, VERIFY_BLOCKS = 10, 4096
@@ -186,9 +190,13 @@ class SpdkPlugin(HostPlugin):
         return self.guest_roots + (("client", "load") if case.measure else ())
 
     def budget(self, case):
-        return Budget(ready=READY_SECONDS, client=GATE_SECONDS + RPC_SECONDS + KILL_SECONDS,
-                      stop=STOP_SECONDS + KILL_SECONDS, refuse=REFUSAL_SECONDS, prepare=10, verdict=30,
-                      measure=measure_seconds(case))
+        # a functional case's client phase also stops the idle target, starts it again and starts the
+        # active client; its stop then waits for the active client's end too (guest.py)
+        functional = case.kind == "serve" and not case.measure
+        return Budget(ready=READY_SECONDS, client=GATE_SECONDS + RPC_SECONDS + KILL_SECONDS
+                      + (STOP_SECONDS + KILL_SECONDS + READY_SECONDS + ACTIVE_SECONDS if functional else 0),
+                      stop=STOP_SECONDS + KILL_SECONDS + (REQUEST_SECONDS + KILL_SECONDS if functional else 0),
+                      refuse=REFUSAL_SECONDS, prepare=10, verdict=30, measure=measure_seconds(case))
 
     def check_build(self, case, built, commands):
         # every owner count of a variant runs the same build; the client root only measured cases
@@ -204,7 +212,8 @@ class SpdkPlugin(HostPlugin):
                       memory=memory(case.stack),
                       seconds=dict(probe=PROBE_SECONDS, request=REQUEST_SECONDS, attempt=ATTEMPT_SECONDS,
                                    gate=GATE_SECONDS, rpc=RPC_SECONDS, stop=STOP_SECONDS, kill=KILL_SECONDS,
-                                   verify=VERIFY_SECONDS, perf_grace=PERF_GRACE_SECONDS),
+                                   verify=VERIFY_SECONDS, perf_grace=PERF_GRACE_SECONDS, active=ACTIVE_SECONDS,
+                                   active_limit=ACTIVE_LIMIT_SECONDS),
                       build=self.identities.get(case.name))
         if case.measure:
             config["measure"] = load.settings(case.measure_repeats, dict(case.open_loop_rps),

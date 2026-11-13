@@ -20,7 +20,12 @@ STATS_FILE in the work directory, rewritten every 500 ms; its admin queues count
 queues: NvmeOwnerStats) and recorded with each poll group's I/O queues and completed I/O
 (PollGroups), then, per workload, runs spdk_nvmf_perf at the Xylem point of PARITY concurrency's
 queues, depth, block size and mix and records both side by side (results' `parity`; no tolerance).
-SIGINT stops the target. The helper module spdk_client is installed next to this file.
+SIGINT stops the target: it must exit 0 within the stop budget, and on a stack whose owners utcp ends
+on their reactors (OWNER_ENDS) every owner must have logged its end. A functional case stops it twice:
+idle after the gate (its connections closed), then, started again, under the active client
+(spdk_client.active: an I/O queue per owner, writing and reading back without pause), whose queues
+must each end by the target closing or resetting them, with no read differing. The helper module
+spdk_client is installed next to this file.
 """
 import json
 from pathlib import Path
@@ -34,6 +39,7 @@ import time
 
 import load
 from plugin import GuestPlugin, Server
+from stacks import native as stack_native
 
 HERE = Path(__file__).resolve().parent
 EXECUTABLE = "bin/nvmf_tgt_userspace"
@@ -49,6 +55,15 @@ EAL_LINE = re.compile(r"^nvmf: EAL (initialized by (?:the stack|SPDK))", re.M)
 # reactor count, or the stack executor's refusal of the owner group.
 REFUSAL = re.compile(r"(^nvmf: \d+ owners requested, the stack's EAL runs \d+ lcores$)|"
                      r"(nvmf: \d+ owners requested, SPDK runs \d+ reactors$)|(^mux_workers_start: .+ \(\d+\)$)", re.M)
+# The stacks whose owners utcp ends, each on its reactor once the owner's last sock group and socket
+# closed (userspace_tcp.c utcp_owner_release), and the line it logs for each: ntcp's shim and IX have
+# an end per owner thread; IX has no status file, so the lines are what shows its owners ended.
+OWNER_ENDS = ("ntcp", "ix")
+OWNER_ENDED = re.compile(r"^utcp: owner (\d+) ended$", re.M)
+# The active client writes this file in the work directory once every I/O queue read back a round.
+ACTIVE_READY = "active.ready"
+# The idle stop's status file (a stack that keeps one: ntcp), kept in the case's directory.
+IDLE_STATUS_FILE = "idle-status.json"
 # The owners' statistics (SPDK_MUX_STATS), in the work directory.
 STATS_FILE = "owner-stats.json"
 CONFIG_FILE = "config.json"
@@ -329,6 +344,8 @@ class Spdk(GuestPlugin):
         ctx.spdk = dict(build=ctx.config.get("build"), memory=ctx.config["memory"], probes=0, rpc=str(ctx.spdk_rpc),
                         config=str(ctx.out / CONFIG_FILE))
         ctx.spdk_last_probe, ctx.spdk_ready_line = 0.0, False
+        # the active client (start_active()); whether the idle stop left the target stopped
+        ctx.spdk_active, ctx.spdk_down = None, False
 
     def server(self, ctx):
         config, owners = ctx.config, ctx.case["owners"]
@@ -447,7 +464,132 @@ class Spdk(GuestPlugin):
             problems += gate_problems(gate, owners)
         if ctx.server.proc.poll() is not None:
             problems.append(f"the target exited with status {ctx.server.proc.returncode} during the client phase")
+        if not problems and not ctx.case.get("measure"):
+            problems += self.idle_stop(ctx) or self.start_active(ctx)
         return dict(problems=problems)
+
+    # -- the functional case's stops -------------------------------------------
+
+    def owner_ends(self, ctx, log):
+        """The owners whose end the target's `log` names, and problems unless that is every owner
+        once; (None, []) on a stack whose owners utcp does not end (OWNER_ENDS)."""
+        if ctx.case["stack"] not in OWNER_ENDS:
+            return None, []
+        ended = sorted(int(n) for n in OWNER_ENDED.findall(tail(log, 1 << 20)))
+        owners = list(range(ctx.case["owners"]))
+        return ended, ([] if ended == owners else
+                       [f"the owners that logged their end (utcp: owner N ended) are {ended}, not {owners}"])
+
+    def idle_stop(self, ctx):
+        """SIGINT to the gate's target, idle: a clean exit within the stop budget, every owner ended
+        and, where the stack keeps a status file (ntcp), that status judged as the case phase judges
+        the last one (a counter snapshot before the stop, stacks.native.status_problems); then the
+        target starts again, without the stale status, and serves (every owner listens, as far as
+        the status tells, and ready()) within the ready budget."""
+        seconds = ctx.config["seconds"]
+        log = ctx.server.log
+        record = ctx.spdk["idle_stop"] = dict(signal="SIGINT")
+        path, token = ctx.native.get("status"), None
+        # as the case phase: a server that wrote no status runs no stack library keeping one
+        if path and stack_native.server_status(ctx.native) is None:
+            path = None
+        if path:
+            token = f"{ctx.case['name']}-idle-before-stop"
+            _, waiting, waited = stack_native.snapshot(ctx.native, token)
+            record["snapshot"] = dict(token=token, unanswered=waiting, seconds=waited)
+        ctx.spdk_down = True
+        try:
+            code = ctx.stop_server(SIGINT, seconds["stop"])
+        except Exception:
+            ctx.stop_server(SIGKILL, seconds["kill"])
+            record.update(signal="SIGKILL", exit_status=None)
+            return [f"idle stop: the target did not exit within {seconds['stop']} s of SIGINT"]
+        record["exit_status"] = code
+        if code != 0:
+            return [f"idle stop: the target exited with status {code} on SIGINT"]
+        ended, problems = self.owner_ends(ctx, log)
+        if ended is not None:
+            record["owners_ended"] = ended
+        if path:
+            status = stack_native.server_status(ctx.native)
+            shutil.copyfile(path, ctx.out / IDLE_STATUS_FILE)
+            memory = ctx.native["memory"]
+            problems += stack_native.status_problems(status, token, ctx.native["flush"], ctx.native["lcores"],
+                                                     memory["memory_bytes"] if memory else None)
+            for stale in (Path(path), Path(path + ".snapshot")):
+                stale.unlink(missing_ok=True)
+        if problems:
+            return [f"idle stop: {problem}" for problem in problems]
+        # the target exited: this starts it again (server())
+        ctx.restart_server(SIGINT, seconds["stop"])
+        ctx.spdk_down = False
+        ctx.spdk_ready_line = False
+        end = time.monotonic() + ctx.budget.ready
+        while not (self.listening(ctx) and self.ready(ctx)):
+            if ctx.server.proc.poll() is not None:
+                return [f"the restarted target exited with status {ctx.server.proc.returncode} before it was ready"]
+            if time.monotonic() > end:
+                return [f"the restarted target was not ready in {ctx.budget.ready} s"]
+            time.sleep(0.05)
+        return []
+
+    def listening(self, ctx):
+        """Whether every owner listens on the plugin's ports, as far as the stack's status file tells
+        (none: True), as the case phase's readiness."""
+        status = stack_native.server_status(ctx.native) if ctx.native.get("status") else None
+        return status is None or not stack_native.unserved(status, ctx.ports)
+
+    def start_active(self, ctx):
+        """The active client against the restarted target, until every I/O queue read back a round
+        (within seconds["active"]); stop() stops the target under it."""
+        config, seconds = ctx.config, ctx.config["seconds"]
+        ready, out = ctx.work / ACTIVE_READY, ctx.out / "active.json"
+        ready.unlink(missing_ok=True)
+        out.unlink(missing_ok=True)
+        proc, log = ctx.start(self.client_command(
+            ctx, "active", "--nqn", config["nqn"], "--qpairs", ctx.case["owners"], "--blocks", config["blocks"],
+            "--block-size", config["block_size"], "--region-blocks", config["gate"]["region_blocks"],
+            "--timeout", seconds["request"], "--seconds", seconds["active_limit"], "--ready", ready, "--out", out),
+            "active")
+        ctx.spdk_active = dict(proc=proc, log=log, out=out)
+        ctx.spdk["active_stop"] = dict(ready=False)
+        end = time.monotonic() + seconds["active"]
+        while not ready.exists():
+            if proc.poll() is not None:
+                return [f"the active client exited with status {proc.returncode} before every I/O queue read back "
+                        f"a round: {tail(log)[-1500:]}"]
+            if time.monotonic() > end:
+                return [f"the active client's I/O queues did not all read back a round in {seconds['active']} s"]
+            time.sleep(0.05)
+        ctx.spdk["active_stop"]["ready"] = True
+        return []
+
+    def end_active(self, ctx, active, stopped):
+        """The active client after the target's exit (at `stopped`): it must exit within
+        seconds["request"] (and kill), every I/O queue ended by the target, no read differing."""
+        seconds = ctx.config["seconds"]
+        proc = active["proc"]
+        try:
+            code = ctx.wait(proc, seconds["request"] + seconds["kill"])
+        except Exception:
+            ctx.signal(proc, SIGKILL)
+            ctx.wait(proc, seconds["kill"])
+            code = None
+        record = ctx.spdk["active_stop"]
+        record.update(exit_status=code, seconds_after_stop=round(time.monotonic() - stopped, 3))
+        if code is None:
+            return [f"active stop: the client's I/O queues did not end within "
+                    f"{seconds['request'] + seconds['kill']} s of the target's exit"]
+        run = read_json(active["out"])
+        if run is None:
+            return [f"active stop: the client exited with status {code} without a record: "
+                    f"{tail(active['log'])[-1500:]}"]
+        record.update(rounds=run["rounds"], ends=run["ends"], writes=run["writes"], reads=run["reads"],
+                      mismatches=run["mismatches"])
+        problems = [f"active stop: {problem}" for problem in run["problems"]]
+        if code != 0 and not problems:
+            problems.append(f"active stop: the client exited with status {code}")
+        return problems
 
     # -- measurement ---------------------------------------------------------
 
@@ -552,16 +694,31 @@ class Spdk(GuestPlugin):
     # -- lifecycle and verdicts ----------------------------------------------
 
     def stop(self, ctx):
-        """SIGINT (the target's shutdown) and a clean exit within the stop budget, else SIGKILL and a problem."""
+        """SIGINT (the target's shutdown) and a clean exit within the stop budget, else SIGKILL and a
+        problem; every owner ended (owner_ends()); under the active client, its end (end_active())."""
         seconds = ctx.config["seconds"]
+        if ctx.spdk_down:
+            # the idle stop failed and recorded why
+            ctx.spdk["stop"] = None
+            return []
+        log = ctx.server.log
         try:
             code, signal = ctx.stop_server(SIGINT, seconds["stop"]), "SIGINT"
         except Exception:
             code, signal = ctx.stop_server(SIGKILL, seconds["kill"]), "SIGKILL"
+        stopped = time.monotonic()
         ctx.spdk["stop"] = dict(signal=signal, exit_status=code)
         if signal != "SIGINT":
-            return [f"the target did not exit within {seconds['stop']} s of SIGINT"]
-        return [] if code == 0 else [f"the target exited with status {code} on SIGINT"]
+            problems = [f"the target did not exit within {seconds['stop']} s of SIGINT"]
+        elif code != 0:
+            problems = [f"the target exited with status {code} on SIGINT"]
+        else:
+            ended, problems = self.owner_ends(ctx, log)
+            if ended is not None:
+                ctx.spdk["stop"]["owners_ended"] = ended
+        if ctx.spdk_active is not None:
+            problems += self.end_active(ctx, ctx.spdk_active, stopped)
+        return problems
 
     def keep_stats(self, ctx):
         text = tail(ctx.work / STATS_FILE, 200000)

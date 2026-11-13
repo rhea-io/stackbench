@@ -9,12 +9,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -46,7 +48,11 @@ NQN = "nqn.2016-06.io.spdk:stackbench"
 # framework_get_reactors and nvmf_get_stats; SPDK_MUX_STATS rewritten (by a rename) every 0.1 s.
 # FAKE_STACK_LCORES: the stack's EAL lcores (refused if not N, as nvmf_main.c); FAKE_CORRUPT: every
 # read returns a changed byte; FAKE_BLOCKS: the namespace's blocks; FAKE_ONE_OWNER: owner 0 accepts
-# every connection; FAKE_REACTORS: the reactors framework_get_reactors names; exit 0 on SIGINT.
+# every connection; FAKE_REACTORS: the reactors framework_get_reactors names; exit 0 on SIGINT, first
+# logging "utcp: owner i ended" for each owner i not in FAKE_OWNER_ENDS_MISSING (a list) with
+# FAKE_OWNER_ENDS, and, with FAKE_HOLD and connections open, first answering nothing more for FAKE_HOLD
+# seconds while it keeps them open (a target that ends none of them before the client gives up). The
+# RPC socket replaces a stale one, as SPDK's does.
 FAKE_TARGET = textwrap.dedent(f'''\
     import json, os, signal, socket, struct, sys, threading, time
     sys.path.insert(0, {str(HERE)!r})
@@ -98,6 +104,8 @@ FAKE_TARGET = textwrap.dedent(f'''\
 
     def rpc_server(path):
         server = socket.socket(socket.AF_UNIX)
+        if os.path.exists(path):
+            os.unlink(path)
         server.bind(path)
         server.listen(8)
         while True:
@@ -119,7 +127,11 @@ FAKE_TARGET = textwrap.dedent(f'''\
             out += chunk
         return out
 
+    frozen = threading.Event()
+
     def pdu(conn):
+        while frozen.is_set():
+            time.sleep(0.05)
         head = receive(conn, 8)
         kind, flags, hlen, pdo, plen = c.COMMON.unpack(head)
         whole = head + receive(conn, plen - 8)
@@ -129,8 +141,11 @@ FAKE_TARGET = textwrap.dedent(f'''\
         cqe = struct.pack("<IIHHHH", dw0, 0, 0, 0, cid, status << 1)
         conn.sendall(c.common(c.CAPSULE_RESP, 0, 24, 0, 24) + cqe)
 
+    live = []
+
     def serve(conn, owner):
         state = dict(qid=None, cc=0)
+        live.append(conn)
         try:
             kind, _, _, _ = pdu(conn)
             assert kind == c.IC_REQ
@@ -211,6 +226,7 @@ FAKE_TARGET = textwrap.dedent(f'''\
         except (EOFError, OSError):
             pass
         finally:
+            live.remove(conn)
             conn.close()
 
     def send_read(conn, cid, body):
@@ -229,7 +245,18 @@ FAKE_TARGET = textwrap.dedent(f'''\
     if os.environ.get("SPDK_MUX_STATS"):
         threading.Thread(target=write_stats, args=(os.environ["SPDK_MUX_STATS"],), daemon=True).start()
     threading.Thread(target=rpc_server, args=(value("--rpc-socket"),), daemon=True).start()
-    signal.signal(signal.SIGINT, lambda *_: os._exit(0))
+    def interrupted(*_):
+        if os.environ.get("FAKE_OWNER_ENDS"):
+            missing = json.loads(os.environ.get("FAKE_OWNER_ENDS_MISSING", "[]"))
+            for i in range(owners):
+                if i not in missing:
+                    print(f"utcp: owner {{i}} ended", file=sys.stderr, flush=True)
+        if os.environ.get("FAKE_HOLD") and live:
+            frozen.set()
+            time.sleep(float(os.environ["FAKE_HOLD"]))
+        os._exit(0)
+
+    signal.signal(signal.SIGINT, interrupted)
     listener = socket.create_server((listen["traddr"], int(listen["trsvcid"])))
     print("[2026-11-12 00:00:00.000000] nvmf_main.c: 300:nvmf_tgt_started: *WARNING*: bench ready.",
           file=sys.stderr, flush=True)
@@ -424,6 +451,54 @@ class ClientTest(unittest.TestCase):
         record = self.run_integrity(self.target(1, blocks=8192), 1)
         self.assertEqual(record["problems"], ["NvmeError: namespace 1 has 8192 blocks of 4096 bytes, not 4096 of 4096"])
 
+    def run_active(self, fake, qpairs, timeout=5, seconds=30, stop=None):
+        """An active run against `fake`, which `stop` ends once every queue read back a round."""
+        ready = self.tmp / "active.ready"
+        result = {}
+        thread = threading.Thread(target=lambda: result.update(client.active(
+            "127.0.0.1", fake.port, NQN, qpairs, 4096, 4096, 128, timeout, seconds, ready)))
+        thread.start()
+        end = time.monotonic() + 10
+        while not ready.exists() and thread.is_alive():
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.01)
+        if stop:
+            stop()
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+        return result
+
+    def test_an_active_run_until_the_target_stops(self):
+        fake = self.target(2, dict(FAKE_OWNER_ENDS="1"))
+        record = self.run_active(fake, 2, stop=lambda: fake.proc.send_signal(signal.SIGINT))
+        self.assertEqual((record["problems"], record["mismatches"]), ([], 0))
+        self.assertTrue(all(end in ("closed", "reset") for end in record["ends"]), record["ends"])
+        self.assertTrue(all(rounds >= 1 for rounds in record["rounds"]), record["rounds"])
+        self.assertGreaterEqual(record["reads"], 2 * len(client.WRITES))
+
+    def test_an_active_run_against_a_target_keeping_its_connections(self):
+        # the target exits, a child holds its connections: no FIN, no reset, each queue times out
+        fake = self.target(2, dict(FAKE_HOLD="3"))
+        record = self.run_active(fake, 2, timeout=1, stop=lambda: fake.proc.send_signal(signal.SIGINT))
+        self.assertEqual(record["ends"], [None, None])
+        self.assertEqual(sorted(p.split(":")[0] for p in record["problems"]), ["I/O queue 1", "I/O queue 2"])
+        self.assertTrue(all("timed out" in p for p in record["problems"]), record["problems"])
+
+    def test_an_active_run_against_a_target_that_never_stops(self):
+        record = self.run_active(self.target(1), 1, seconds=0.5)
+        self.assertEqual(record["ends"], [None])
+        self.assertEqual(record["problems"], ["I/O queue 1: the target kept the connection for 0.5 s"])
+
+    def test_how_the_target_ended_a_connection(self):
+        self.assertEqual(client.ending(ConnectionResetError()), "reset")
+        self.assertEqual(client.ending(BrokenPipeError()), "reset")
+        self.assertEqual(client.ending(client.NvmeError("the target closed the connection (0 of 8 bytes of a PDU)")),
+                         "closed")
+        self.assertEqual(client.ending(client.NvmeError("the target ended the connection: termination request, "
+                                                        "FES 0x1")), "terminated")
+        self.assertIsNone(client.ending(TimeoutError("timed out")))
+        self.assertIsNone(client.ending(client.NvmeError("unexpected PDU type 3")))
+
     def test_no_target(self):
         record = client.integrity("127.0.0.1", free_port(), NQN, 1, 0, 4096, 4096, 128, 1)
         self.assertEqual(len(record["problems"]), 1)
@@ -507,6 +582,22 @@ class VerdictTest(unittest.TestCase):
                          3)
         self.assertEqual(guest_module.refusal_problems(dict(exit_status=0, served=False, diagnostic="mux_workers_start: "
                                                             "x (1)"), 2), ["the target exited with status 0 with 2 owners"])
+
+    def test_owner_ends(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            ctx = lambda stack, owners: SimpleNamespace(case=dict(stack=stack, owners=owners))
+            log.write_text("nvmf: x\nutcp: owner 1 ended\nutcp: owner 0 ended\nnvmf: done\n")
+            self.assertEqual(GUEST.owner_ends(ctx("ix", 2), log), ([0, 1], []))
+            self.assertEqual(GUEST.owner_ends(ctx("ntcp", 2), log), ([0, 1], []))
+            # stacks whose owners utcp does not end are not judged
+            self.assertEqual(GUEST.owner_ends(ctx("linux", 2), log), (None, []))
+            self.assertEqual(GUEST.owner_ends(ctx("ix", 4), log),
+                             ([0, 1], ["the owners that logged their end (utcp: owner N ended) are [0, 1], not "
+                                       "[0, 1, 2, 3]"]))
+            log.write_text("utcp: owner 0 ended\nutcp: owner 0 ended\nutcp: owner 1 cannot end: Timer expired\n")
+            self.assertEqual(GUEST.owner_ends(ctx("ix", 2), log)[1],
+                             ["the owners that logged their end (utcp: owner N ended) are [0, 0], not [0, 1]"])
 
 
 class ConfigTest(unittest.TestCase):
@@ -687,9 +778,12 @@ class WholeCaseTest(unittest.TestCase):
         '''))
         (self.load / "bin/xylem").chmod(0o755)
 
-    def run_case(self, name, env=None, measure=False):
+    def run_case(self, name, env=None, measure=False, owner_ends=None, run=""):
+        """The case through the guest's case phase, in a directory of its own (the case's name and
+        `run`); `owner_ends`, if given, replaces the plugin's OWNER_ENDS (the fake target's kernel
+        sockets serve only a kernel-socket stack's case)."""
         host_case = replace(CASES[name], measure=measure)
-        out = self.tmp / name
+        out = self.tmp / f"{name}{run}"
         root = guest_root(out / "root")
         for size, count in stacks.HUGEPAGES[host_case.stack].items():
             (root / f"sys/kernel/mm/hugepages/hugepages-{size}kB/nr_hugepages").write_text(f"{count}\n")
@@ -707,7 +801,10 @@ class WholeCaseTest(unittest.TestCase):
         saved = {k: os.environ.get(k) for k in (env or {})}
         os.environ.update(env or {})
         try:
-            runner = case.CaseRunner(spec, system, case.load_plugin(HERE / "guest.py"), out)
+            plugin = case.load_plugin(HERE / "guest.py")
+            if owner_ends is not None:
+                type(plugin).owner_ends.__globals__["OWNER_ENDS"] = owner_ends
+            runner = case.CaseRunner(spec, system, plugin, out)
             return runner.run_case(300), out / "case"
         finally:
             for k, v in saved.items():
@@ -720,7 +817,16 @@ class WholeCaseTest(unittest.TestCase):
         record, out = self.run_case("linux-4")
         self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
         spdk = json.loads((out / "spdk.json").read_text())
+        # stopped idle after the gate, started again, stopped under the active client's I/O
+        self.assertEqual(spdk["idle_stop"], dict(signal="SIGINT", exit_status=0))
         self.assertEqual(spdk["stop"], dict(signal="SIGINT", exit_status=0))
+        active = spdk["active_stop"]
+        self.assertEqual((active["ready"], active["exit_status"], active["mismatches"]), (True, 0, 0))
+        self.assertTrue(all(end in ("closed", "reset") for end in active["ends"]) and len(active["ends"]) == 4,
+                        active)
+        self.assertTrue(all(rounds >= 1 for rounds in active["rounds"]), active)
+        self.assertEqual(len(list((out.parent / "guest/logs").glob("*-server.log"))), 2)
+        self.assertTrue(json.loads((out / "active.json").read_text())["problems"] == [])
         self.assertEqual(spdk["argv"][1:5], ["--owners", "4", "--no-pci", "--mem-size"])
         self.assertEqual(spdk["argv"][spdk["argv"].index("--lcores") + 1], "0@0,1@1,2@2,3@3")
         self.assertNotIn("--socket-mux-extras", spdk["argv"])
@@ -733,6 +839,29 @@ class WholeCaseTest(unittest.TestCase):
         # the fake target's statistics, kept: the probes' and the gate's connections
         kept = json.loads((out / "owner-stats.json").read_text())["owners"]
         self.assertTrue(len(kept) == 4 and all(o["accepted"] >= 1 for o in kept), kept)
+
+    def test_owners_ending_on_their_reactors(self):
+        # as on ntcp and IX: every owner logs its end at both stops; one that does not fails the case
+        ends = ("linux",)
+        record, out = self.run_case("linux-2", dict(FAKE_OWNER_ENDS="1"), owner_ends=ends)
+        self.assertTrue(record["passed"], json.dumps(record, indent=1)[-3000:])
+        spdk = json.loads((out / "spdk.json").read_text())
+        self.assertEqual((spdk["idle_stop"]["owners_ended"], spdk["stop"]["owners_ended"]), ([0, 1], [0, 1]))
+        record, out = self.run_case("linux-2", dict(FAKE_OWNER_ENDS="1", FAKE_OWNER_ENDS_MISSING="[1]"),
+                                    owner_ends=ends, run="-missing")
+        self.assertFalse(record["passed"])
+        self.assertEqual(record["problems"], ["idle stop: the owners that logged their end (utcp: owner N ended) are "
+                                              "[0], not [0, 1]"])
+        self.assertIsNone(json.loads((out / "spdk.json").read_text())["stop"])
+
+    def test_a_target_ending_no_connection_on_sigint(self):
+        # the active client's queues time out: the target answered nothing more after SIGINT and kept
+        # its connections until the client gave up
+        record, out = self.run_case("linux-1", dict(FAKE_HOLD="8"))
+        self.assertFalse(record["passed"])
+        self.assertEqual(record["problems"], ["active stop: I/O queue 1: TimeoutError: timed out"])
+        active = json.loads((out / "spdk.json").read_text())["active_stop"]
+        self.assertEqual((active["ends"], active["exit_status"]), ([None], 1))
 
     def test_a_wrong_read_fails_the_case(self):
         record, _ = self.run_case("linux-1", dict(FAKE_CORRUPT="1"))

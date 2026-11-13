@@ -85,7 +85,10 @@ class PlanTest(unittest.TestCase):
     def test_budgets_and_guest_config(self):
         cases = {c.name: c for c in planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4], everything=True)}
         serve, refuse = PLUGIN.budget(cases["linux-4"]), PLUGIN.budget(cases["fstack-2"])
-        self.assertEqual((serve.ready, serve.client, serve.stop), (120, 620, 40))
+        # a functional case: the gate, the idle stop, the restart and the active client; the active stop
+        self.assertEqual((serve.ready, serve.client, serve.stop), (120, 620 + 40 + 120 + 30, 40 + 40))
+        measured = PLUGIN.budget(replace(cases["linux-4"], measure=True))
+        self.assertEqual((measured.client, measured.stop), (620, 40))
         self.assertEqual(refuse.seconds("refuse"), 10 + 120 + 30)
         config = PLUGIN.guest_config(cases["linux-4"], {})
         self.assertEqual((config["port"], config["nqn"], config["blocks"], config["block_size"]),
@@ -95,7 +98,7 @@ class PlanTest(unittest.TestCase):
         self.assertGreaterEqual(config["transport"]["max_io_size"], 131072)
         self.assertLessEqual(config["transport"]["num_shared_buffers"], config["iobuf"]["large_pool_count"])
         self.assertEqual(config["seconds"], dict(probe=5, request=30, attempt=60, gate=600, rpc=10, stop=30, kill=10,
-                                                 verify=10, perf_grace=60))
+                                                 verify=10, perf_grace=60, active=30, active_limit=300))
         self.assertIsNone(config["build"])
         # the reactors are EAL lcores: ntcp's shim starts one per owner
         self.assertEqual((PLUGIN.ports, PLUGIN.requirements, PLUGIN.guest_roots),
