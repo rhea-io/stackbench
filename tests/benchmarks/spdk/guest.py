@@ -56,17 +56,20 @@ WINDOWS = HERE / "spdk_windows.py"
 TCPDUMP = "bin/spdk-tcpdump"
 ATTEMPT_INTERVAL = 1.0
 READY_LINE = "bench ready."
+# The server log's markers are found anywhere in a line, each up to its line's end: the target's
+# stderr lines are whole (one write each), but a stack's own buffered stdout (IX's) shares the log and
+# may leave a partial line before one, as `CPU 03 | Threanvmf: EAL initialized by the stack: ...`.
 # The target's line naming who initialized EAL (nvmf_main.c).
-EAL_LINE = re.compile(r"^nvmf: EAL (initialized by (?:the stack|SPDK))", re.M)
+EAL_LINE = re.compile(r"nvmf: EAL (initialized by (?:the stack|SPDK))")
 # How the target refuses an owner count: its own check of the stack's EAL lcores (nvmf_main.c), its
 # reactor count, or the stack executor's refusal of the owner group.
-REFUSAL = re.compile(r"(^nvmf: \d+ owners requested, the stack's EAL runs \d+ lcores$)|"
-                     r"(nvmf: \d+ owners requested, SPDK runs \d+ reactors$)|(^mux_workers_start: .+ \(\d+\)$)", re.M)
+REFUSAL = re.compile(r"(nvmf: \d+ owners requested, the stack's EAL runs \d+ lcores$)|"
+                     r"(nvmf: \d+ owners requested, SPDK runs \d+ reactors$)|(mux_workers_start: .+ \(\d+\)$)", re.M)
 # The stacks whose owners utcp ends, each on its reactor once the owner's last sock group and socket
 # closed (userspace_tcp.c utcp_owner_release), and the line it logs for each: ntcp's shim and IX have
 # an end per owner thread; IX has no status file, so the lines are what shows its owners ended.
 OWNER_ENDS = ("ntcp", "ix")
-OWNER_ENDED = re.compile(r"^utcp: owner (\d+) ended$", re.M)
+OWNER_ENDED = re.compile(r"utcp: owner (\d+) ended$", re.M)
 # The active client writes this file in the work directory once every I/O queue read back a round.
 ACTIVE_READY = "active.ready"
 # The idle stop's status file (a stack that keeps one: ntcp), kept in the case's directory.
@@ -91,7 +94,7 @@ VERIFY = dict(threads=4, connections=2, pending=4, read_percent=50)
 PERF_SOCK = "posix"
 # utcp's line per queue pair (utcp_sock_set_recvbuf): the sizes the stack took for SO_RCVBUF and
 # SO_SNDBUF (Linux's sk_rcvbuf and sk_sndbuf) after the request.
-BUFFERS_LINE = re.compile(r"^utcp buffers: source port (?P<port>-?\d+) owner (?P<owner>-?\d+) requested (?P<requested>-?\d+) "
+BUFFERS_LINE = re.compile(r"utcp buffers: source port (?P<port>-?\d+) owner (?P<owner>-?\d+) requested (?P<requested>-?\d+) "
                           r"SO_RCVBUF (?P<rcvbuf>-?\d+) \(errno (?P<rcv_errno>\d+)\) "
                           r"SO_SNDBUF (?P<sndbuf>-?\d+) \(errno (?P<snd_errno>\d+)\)$", re.M)
 # SPDK's nvmf TCP transport's warning when the sock refused SO_RCVBUF (lib/nvmf/tcp.c
@@ -112,13 +115,22 @@ CAPTURE_POLL = 0.02
 WINDOW_EARLY_SECONDS = 1.5
 WINDOW_LATE_MARGIN = 2.0
 SAMPLER_STOP_SECONDS = 5
-PERF_LINE = re.compile(r"^(?P<what>Total|.+ from core\s+(?P<core>\d+))\s*:\s+(?P<values>(?:-?[0-9.]+\s+){4}-?[0-9.]+)"
+# Its output's table rows and each table's header (perf_totals()), found anywhere in a line as the
+# server log's markers.
+PERF_LINE = re.compile(r"(?P<what>Total|.+ from core\s+(?P<core>\d+))\s*:\s+(?P<values>(?:-?[0-9.]+\s+){4}-?[0-9.]+)"
                        r"\s*$")
+PERF_HEADER = "Device Information"
 
 
 def save(path, value):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_text(json.dumps(value, indent=2) + "\n")
+
+
+def eal_initializer(text):
+    """Who initialized EAL, as the target's log `text` names it (EAL_LINE), or None."""
+    found = EAL_LINE.search(text)
+    return found[1] if found else None
 
 
 def tail(path, size=4000):
@@ -293,10 +305,10 @@ def perf_totals(text):
     worker's final counts. No Total row raises ValueError."""
     tables, rows, total = 0, [], None
     for line in re.split(r"[\r\n]", text):
-        if line.startswith("Device Information"):
+        if PERF_HEADER in line:
             tables, rows, total = tables + 1, [], None
             continue
-        match = PERF_LINE.match(line)
+        match = PERF_LINE.search(line)
         if not match:
             continue
         values = [float(v) for v in match["values"].split()]
@@ -566,9 +578,9 @@ class Spdk(GuestPlugin):
         ctx.spdk_last_probe = time.monotonic()
         ctx.spdk["probes"] += 1
         log = tail(ctx.server.log, 1 << 20)
-        eal = EAL_LINE.search(log)
+        eal = eal_initializer(log)
         if eal:
-            ctx.spdk["eal"] = eal[1]
+            ctx.spdk["eal"] = eal
         refusal = ctx.case["kind"] == "refuse"
         if not ctx.spdk_ready_line:
             ctx.spdk_ready_line = READY_LINE in log

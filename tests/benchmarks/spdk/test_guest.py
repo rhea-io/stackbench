@@ -516,7 +516,25 @@ class ClientTest(unittest.TestCase):
                          1)
 
 
+# Run 20261113T230435Z-69368764a8f7's ix-1, ix-2 and ix-4 targets' logs (051-server.log): IX's
+# buffered stdout left a partial line before the target's whole stderr line (IX_PARTIALS: those
+# partial lines).
+IX_EAL_LINES = (
+    "CPU 00 | Thread 1054 | 2026-11-13T23:05:23.021599038 <4>: tcp_api_init_cpu: CPU 0 has 64511 ports available "
+    "(507 nvmf: EAL initialized by the stack: its lcores are the reactors, SPDK's core and memory options do not apply",
+    "[memory] populate mempool witnvmf: EAL initialized by the stack: its lcores are the reactors, SPDK's core and "
+    "memory options do not apply",
+    "CPU 03 | Threanvmf: EAL initialized by the stack: its lcores are the reactors, SPDK's core and memory options do "
+    "not apply")
+IX_PARTIALS = [line[:line.index("nvmf: EAL")] for line in IX_EAL_LINES]
+
+
 class PerfTest(unittest.TestCase):
+    def test_totals_after_a_partial_line(self):
+        # every row and header after a partial line of another writer
+        split = "".join(f"EAL: x{line}\n" for line in PERF_OUTPUT.split("\n") if line)
+        self.assertEqual(guest_module.perf_totals(split), guest_module.perf_totals(PERF_OUTPUT))
+
     def test_totals(self):
         found = guest_module.perf_totals(PERF_OUTPUT)
         self.assertEqual(found["total"], dict(iops=234446.83, mib_s=915.81, mean_us=136.46, min_us=39.88,
@@ -607,6 +625,47 @@ class VerdictTest(unittest.TestCase):
             log.write_text("utcp: owner 0 ended\nutcp: owner 0 ended\nutcp: owner 1 cannot end: Timer expired\n")
             self.assertEqual(GUEST.owner_ends(ctx("ix", 2), log)[1],
                              ["the owners that logged their end (utcp: owner N ended) are [0, 0], not [0, 1]"])
+
+    def test_owner_ends_after_a_partial_line(self):
+        # ix-1's log's end (IX_EAL_LINES' run): the rest of IX's stdout line after the target's end line
+        tail_ix1 = ("accept one connection (source port: 59550) on thread 1054, index 0 \n"
+                    "utcp: owner 0 ended\n"
+                    "chunks in ring, total flow groups: 512)\n")
+        # each end line after a partial line IX left in that run's logs (IX_PARTIALS)
+        ends = [f"{partial}utcp: owner {owner} ended\n" for owner, partial in enumerate(IX_PARTIALS)]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            ctx = lambda stack, owners: SimpleNamespace(case=dict(stack=stack, owners=owners))
+            log.write_text(tail_ix1)
+            self.assertEqual(GUEST.owner_ends(ctx("ix", 1), log), ([0], []))
+            log.write_text("".join(ends) + "8040): try to listen on 4420, globally \n")
+            self.assertEqual(GUEST.owner_ends(ctx("ix", 3), log), ([0, 1, 2], []))
+            # a missing end still fails
+            self.assertEqual(GUEST.owner_ends(ctx("ix", 4), log),
+                             ([0, 1, 2], ["the owners that logged their end (utcp: owner N ended) are [0, 1, 2], not "
+                                          "[0, 1, 2, 3]"]))
+            # a duplicate still fails, the second one after a partial line too
+            log.write_text("".join(ends) + IX_PARTIALS[0] + "utcp: owner 1 ended\n")
+            self.assertEqual(GUEST.owner_ends(ctx("ix", 3), log)[1],
+                             ["the owners that logged their end (utcp: owner N ended) are [0, 1, 1, 2], not "
+                              "[0, 1, 2]"])
+            # the marker up to its line's end only
+            log.write_text("utcp: owner 0 ended\nCPU 03 | Threautcp: owner 1 ended early\n")
+            self.assertEqual(GUEST.owner_ends(ctx("ix", 2), log)[0], [0])
+
+    def test_eal_after_a_partial_line(self):
+        for line in IX_EAL_LINES:
+            text = f"CPU 03 | Thread 1072 | 2026-11-13T23:06:22.256621156 <4>: init: cpu 3\n{line}\n" \
+                   "[2026-11-13 23:06:23.140353] app.c: 771:spdk_app_start: *NOTICE*: CPU core locks deactivated.\n"
+            self.assertEqual(guest_module.eal_initializer(text), "initialized by the stack", line)
+        self.assertEqual(guest_module.eal_initializer("x\nnvmf: EAL initialized by SPDK\n"), "initialized by SPDK")
+        self.assertIsNone(guest_module.eal_initializer("nvmf: EAL init\nnvmf: done\n"))
+
+    def test_refusal_after_a_partial_line(self):
+        for line in ("nvmf: 2 owners requested, the stack's EAL runs 1 lcores",
+                     "mux_workers_start: Invalid argument (22)"):
+            refused = dict(exit_status=1, served=False, diagnostic=f"x\n{IX_PARTIALS[1]}{line}\nrest\n")
+            self.assertEqual(guest_module.refusal_problems(refused, 2), [], line)
 
 
 class ConfigTest(unittest.TestCase):
@@ -779,6 +838,15 @@ class WindowsTest(unittest.TestCase):
         self.assertEqual((record["qpair"]["so_rcvbuf_errno"], record["receive_buffer_warnings"]), (92, 1))
         self.assertEqual(guest_module.socket_buffers(""),
                          dict(qpair=None, qpairs=0, sizes={}, receive_buffer_warnings=0))
+
+    def test_utcp_buffer_lines_after_a_partial_line(self):
+        # each line after a partial line IX left in run 20261113T230435Z-69368764a8f7's logs (IX_PARTIALS)
+        line = "utcp buffers: source port {} owner {} requested 2097152 SO_RCVBUF 425984 (errno 0) SO_SNDBUF 425984 (errno 0)"
+        text = "".join(f"{partial}{line.format(40000 + owner, owner)}\n" for owner, partial in enumerate(IX_PARTIALS))
+        lines = guest_module.buffer_lines(text)
+        self.assertEqual([(found["source_port"], found["owner"]) for found in lines], [(40000, 0), (40001, 1), (40002, 2)])
+        # the marker up to its line's end only
+        self.assertEqual(guest_module.buffer_lines(line.format(40000, 0) + " more\n"), [])
 
 
 class ReceiveWindowsTest(unittest.TestCase):
