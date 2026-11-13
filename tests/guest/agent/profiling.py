@@ -10,10 +10,17 @@ a case gets when it records a flamegraph (plugin.HostPlugin.flamegraph).
 Moved from benchmarks/tensorflow-serving/tests/runtime_guest.py (flamegraph,
 sample) and tfs_live.py (parse_folded, samples_by_pid) at fd8ed93c.
 
+A profile point's window (plugin.Context.profile_window, load.Sweep) gets a
+WindowProfile instead: from the observer CPU, perf stat of every owner's CPU and
+perf record of call graphs on one owner's CPU, both running until stopped right
+after the window's run, then perf report, perf script and inferno over the load
+loop's time alone (harness/perf_report.py reads what it writes).
+
 Standard library only (the agent's Python).
 """
 import collections
 import os
+from signal import SIGINT
 from pathlib import Path
 import re
 import time
@@ -148,3 +155,115 @@ class Profiler:
         result.update(folded=str(folded), svg=str(svg), folded_bytes=folded.stat().st_size,
                       svg_bytes=svg.stat().st_size)
         return result
+
+
+# A profile window's perf: the hardware counters perf stat counts on each owner's CPU, its interval,
+# the sampling event and rate of perf record on the profiled owner's CPU (cpu-clock: the guest's
+# hrtimer, with or without a virtual PMU; the counters need one), its call graphs (DWARF: release
+# builds keep .eh_frame, not frame pointers) and its clock (CLOCK_REALTIME, the load loop's).
+WINDOW_COUNTERS = ("instructions", "cycles")
+WINDOW_STAT_INTERVAL_MS = 1000
+WINDOW_EVENT, WINDOW_FREQUENCY, WINDOW_CALL_GRAPH, WINDOW_MMAP = "cpu-clock", 499, "dwarf", "64M"
+WINDOW_CLOCK = "realtime"
+# How long perf gets to start counting before the window's run, and perf's exit status once SIGINT
+# stopped it (perf 6.12: 128 + SIGINT, for record and stat alike).
+WINDOW_START_SECONDS = 1.0
+STOPPED_BY_SIGINT = 128 + SIGINT
+# perf report's flat table of the samples (self time per shared object and symbol, sample counts),
+# and its samples per thread.
+REPORT_ARGS = ("--stdio", "--no-children", "-g", "none", "-n", "--percent-limit", "0")
+WINDOW_FILES = dict(stat="perf-stat.csv", report="perf-report.txt", threads="perf-threads.txt",
+                    folded="perf.folded", svg="perf.svg")
+
+
+class WindowProfile:
+    """perf on a stack's owners over one measure window, on the guest system (case.System): perf stat
+    of WINDOW_COUNTERS per CPU of `owner_cpus` every WINDOW_STAT_INTERVAL_MS and perf record of call
+    graphs on owner `owner`'s CPU (owner_cpus[owner]), both from the observer CPUs `observer`, started
+    by start() and stopped (SIGINT) by stop(); report() writes WINDOW_FILES under `directory` from
+    the samples of the load loop alone. `tools` is the profileTools root, `work` a scratch directory
+    for perf's data, `executable` the server's executable name (its samples' shared object), `place`
+    where `directory` is in the case's results (the record's `directory`, e.g. profile/<window>)."""
+
+    def __init__(self, system, tools, observer, owner_cpus, owner, directory, work, executable, place, perf=None,
+                 clock=time.time, sleep=time.sleep):
+        self.system, self.tools, self.observer = system, Path(tools), list(observer)
+        self.owner_cpus, self.owner = list(owner_cpus), owner
+        require(0 <= owner < len(self.owner_cpus), f"owner {owner} of {len(self.owner_cpus)} owners")
+        self.cpu = self.owner_cpus[owner]
+        require(not set(self.observer) & set(self.owner_cpus),
+                f"observer CPUs {self.observer} are owners' CPUs {self.owner_cpus}")
+        self.directory, self.work, self.executable, self.place = Path(directory), Path(work), executable, place
+        self.perf, self.clock, self.sleep = perf or PERF, clock, sleep
+        self.data = self.work / "perf.data"
+        self.procs, self.record = {}, None
+
+    def start(self):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.work.mkdir(parents=True, exist_ok=True)
+        for key, value in SYSCTLS.items():
+            self.system.set_sysctl(key, value)
+        cpus = ",".join(map(str, self.owner_cpus))
+        stat = self.directory / WINDOW_FILES["stat"]
+        argv = dict(
+            stat=self.system.pinned(self.observer, [
+                self.perf, "stat", "-A", "-a", "-C", cpus, "-e", ",".join(WINDOW_COUNTERS), "-I",
+                str(WINDOW_STAT_INTERVAL_MS), "-x", ",", "-o", str(stat)]),
+            record=self.system.pinned(self.observer, [
+                self.perf, "record", "-e", WINDOW_EVENT, "-F", str(WINDOW_FREQUENCY), "-a", "-C", str(self.cpu),
+                "--call-graph", WINDOW_CALL_GRAPH, "-m", WINDOW_MMAP, "-k", WINDOW_CLOCK, "-o", str(self.data)]))
+        self.record = dict(directory=self.place, owner=self.owner, cpu=self.cpu, owner_cpus=self.owner_cpus, observer=self.observer,
+                           executable=self.executable, counters=list(WINDOW_COUNTERS),
+                           stat_interval_ms=WINDOW_STAT_INTERVAL_MS, event=WINDOW_EVENT, frequency=WINDOW_FREQUENCY,
+                           call_graph=WINDOW_CALL_GRAPH, clock=WINDOW_CLOCK, argv=argv)
+        # perf stat's intervals count from its start (CLOCK_REALTIME just before it).
+        self.record["stat_started"] = self.clock()
+        for name in ("stat", "record"):
+            self.procs[name] = self.system.start(argv[name], f"perf-{name}")
+        self.sleep(WINDOW_START_SECONDS)
+        for name, (proc, log) in self.procs.items():
+            require(proc.poll() is None, f"perf {name} exited ({proc.returncode}) as it started: "
+                    f"{Path(log).read_text(errors='replace')[-2000:]}")
+        return self
+
+    def stop(self):
+        """SIGINT to both, right after the window's run; each must exit as perf does then (STOPPED_BY_SIGINT)."""
+        self.record["stopped"] = self.clock()
+        codes = {}
+        for name, (proc, _) in self.procs.items():
+            self.system.signal(proc, SIGINT)
+        for name, (proc, log) in self.procs.items():
+            codes[name] = self.system.wait(proc, PROFILE_RECORD_GRACE_SECONDS)
+        self.record["exit_status"] = codes
+        for name, code in codes.items():
+            require(code == STOPPED_BY_SIGINT, f"perf {name} exited {code} on SIGINT, not {STOPPED_BY_SIGINT}: "
+                    f"{Path(self.procs[name][1]).read_text(errors='replace')[-2000:]}")
+        require(self.data.exists(), "perf record wrote no data")
+
+    def report(self, start, end):
+        """perf report (WINDOW_FILES report: per shared object and symbol; threads: per thread), perf script
+        and inferno's folded stacks and flamegraph of the samples between `start` and `end` (CLOCK_REALTIME
+        seconds: the load loop); returns the record."""
+        require("exit_status" in self.record, "the profile was not stopped")
+        span = f"{start:.6f},{end:.6f}"
+        files = {name: self.directory / file for name, file in WINDOW_FILES.items()}
+        self.record.update(loop=dict(start=start, end=end), data_bytes=self.data.stat().st_size)
+        for name, sort in (("report", "dso,sym"), ("threads", "pid")):
+            code, log = self.system.run([self.perf, "report", "-i", str(self.data), *REPORT_ARGS, "--sort", sort,
+                                         "--time", span], f"perf-report-{name}", PROFILE_TOOL_SECONDS,
+                                        stdout=files[name])
+            require(code == 0, f"perf report --sort {sort} failed ({code}): {log[-2000:]}")
+        script = self.work / "perf.script"
+        code, log = self.system.run([self.perf, "script", "-i", str(self.data), "-F", SCRIPT_FIELDS, "--no-inline",
+                                     "--time", span], "perf-script", PROFILE_SCRIPT_SECONDS, stdout=script)
+        self.system.restore_sysctls()
+        require(code == 0, f"perf script failed ({code}): {log[-2000:]}")
+        title = f"{self.executable}: owner {self.owner} (CPU {self.cpu}), {WINDOW_EVENT} {WINDOW_FREQUENCY} Hz"
+        for argv, output, label in (([str(self.tools / COLLAPSE), str(script)], files["folded"], "collapse-perf"),
+                                    ([str(self.tools / FLAMEGRAPH), "--title", title, str(files["folded"])],
+                                     files["svg"], "flamegraph")):
+            code, log = self.system.run(argv, label, PROFILE_TOOL_SECONDS, stdout=output)
+            require(code == 0, f"{label} failed ({code}): {log[-2000:]}")
+        self.record.update(script_bytes=script.stat().st_size, files=dict(WINDOW_FILES),
+                           sizes={name: path.stat().st_size for name, path in files.items()})
+        return self.record

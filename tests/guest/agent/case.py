@@ -27,14 +27,18 @@ this phase. It
      cases start the server with the requested owners and poll readiness until
      it exits; a case that
      measures (case["measure"]) runs the plugin's measure step after the client
-     phase and its checks, before stop, and writes OUT/measure.json;
+     phase and its checks, before stop, and writes OUT/measure.json; with a
+     profile point (case["profile_point"]) its load's profile window gets perf
+     on the owners (profile_window(), profiling.WindowProfile: owner PROFILE_OWNER's
+     CPU sampled, every owner's counted) into OUT/case/profile/<window>/;
   5. cleans up, bounded and verified: processes, namespaces, Caladan's modules,
      hugepage files and mounts, kernel settings (sysctls of a flamegraph).
 Results: OUT/guest/case.json (this phase's record) and logs, OUT/case/ (the
 plugin's files for cases/<name>/), OUT/top/ (the plugin's files for --out),
 OUT/measure.json (a measured case's windows, the plugin's results, the variant's build
 record, the spec's case "build", and its "diagnostic" (stacks.DIAGNOSTICS, None: none):
-measurements of different build types or diagnostics are never compared). A case of a
+measurements of different build types or diagnostics are never compared; a case with a
+profile point names it as "profile_point", there and in case.json). A case of a
 diagnostic configures its stack as the diagnostic says (stacks.native.configure) and its
 case.json names it.
 """
@@ -71,6 +75,11 @@ REACHABLE_SECONDS = 30
 POLL = 0.2
 SNAPSHOT_POLL = 0.02
 TAIL = 4000
+# The owner a profile window samples: owner 0, whose CPU target[0] its stack pins it to
+# (stacks.PINNED_OWNERS); the window's connections are new, so which owner gets most of them
+# is known only after it (its owner_stats and the ntcp counters say).
+PROFILE_OWNER = 0
+PROFILE_DIRECTORY = "profile"
 
 
 def tail(path, size=TAIL):
@@ -310,6 +319,8 @@ class CaseRunner:
         self.record = dict(name=self.case["name"], kind=self.kind, stack=self.stack, owners=self.case["owners"],
                            native_owners=self.case["native_owners"], diagnostic=self.diagnostic, passed=False,
                            problems=[], steps={})
+        if self.case.get("profile_point"):
+            self.record["profile_point"] = self.case["profile_point"]
         limitations = stacks.known_limitations(self.stack, self.diagnostic)
         if limitations:
             self.record["known_limitations"] = limitations
@@ -586,7 +597,8 @@ class CaseRunner:
                 problems += self.step("measure", self.plugin.measure, self.ctx) or []
             finally:
                 save(self.out / "measure.json", dict(build=self.case.get("build"), diagnostic=self.diagnostic,
-                                                     windows=self.windows, results=self.results))
+                                                     windows=self.windows, results=self.results)
+                     | ({"profile_point": self.case["profile_point"]} if self.case.get("profile_point") else {}))
         if self.ctx.native.get("status"):
             self.step("snapshot", self.counter_snapshot)
         problems += self.step("stop", self.plugin.stop, self.ctx) or []
@@ -692,6 +704,22 @@ class CaseRunner:
             targets[self.daemon.pid] = "daemon"
         profiler = profiling.Profiler(self.system, tools, self.ctx.cpus["observer"], self.work / "profiles")
         return profiler.record(targets, name, directory, title, seconds, **settings)
+
+    def profile_window(self, name):
+        """plugin.Context.profile_window: perf on the owners of a stack that pins them, started."""
+        point = self.case.get("profile_point")
+        require(point and self.case.get("measure"), "this case runs no profile point")
+        require(self.stack in stacks.PINNED_OWNERS, f"{self.stack} does not pin owner k to target CPU k")
+        tools = self.spec["paths"].get("framework", {}).get("profileTools")
+        require(tools, "no profileTools root in this case's guest")
+        require(self.ctx.server is not None and self.ctx.server.proc.poll() is None, "the server is not running")
+        place = f"{PROFILE_DIRECTORY}/{name}"
+        executable = profiling.executable(self.system.proc, self.ctx.server.pid)
+        require(executable, f"the server's executable (pid {self.ctx.server.pid}) is unknown")
+        profile = profiling.WindowProfile(self.system, tools, self.ctx.cpus["observer"], self.ctx.cpus["target"],
+                                          PROFILE_OWNER, self.out / "case" / place, self.work / "profiles" / name,
+                                          executable, place)
+        return profile.start()
 
     def wait(self, proc, seconds):
         return self.system.wait(proc, seconds)

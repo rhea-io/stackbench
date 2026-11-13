@@ -18,6 +18,9 @@ ones is refused, and the run's log lines are marked with it.
 With --measure (harness/measure.py) the privileged phase first admits the run's
 host CPU map (host.measure_admission); a measured case's VM is pinned and
 verified (vm.Vm) and the host samples its intrusion during the guest phase.
+With --profile-point (plan.py) every measured case's VM boots with a virtual PMU and
+plan.PROFILE_KERNEL_PARAMS, its guest spec, manifest entry and case.json name the profile
+point, and its profile's files land in cases/<name>/profile/<window>/.
 
 --out:
     plan.json, profile.json, summary.json
@@ -28,6 +31,7 @@ verified (vm.Vm) and the host samples its intrusion during the guest phase.
     cases/<name>/measure.json          a measured case's windows, the plugin's results and the host's intrusion
     cases/<name>/vm/                   qemu.json (argv), serial.log
     cases/<name>/guest/                the guest phase's record (case.json) and command logs
+    cases/<name>/profile/<window>/     a profile point's perf files (profiling.WindowProfile)
     cases/<name>/...                   the plugin's files
     ...                                the plugin's top-level files (e.g. flamegraphs/)
 """
@@ -109,6 +113,7 @@ def guest_spec(plugin, case, built, timeouts, build, sources):
                           build=build, diagnostic=case.diagnostic)
                 | (dict(measure=True) if case.measure else {})
                 | (dict(load=own) if own else {})
+                | (dict(profile_point=case.profile_point) if case.profile_point else {})
                 | (dict(ntcp_rev=sources["ntcp"]["rev"]) if case.stack == "ntcp" else {}),
                 paths=dict(variant=built["variant"], roots=built["roots"], passthru=built["passthru"],
                            framework=built["framework"]),
@@ -124,7 +129,7 @@ def prepare(args, root):
                                  stacks.GUEST_CPUS, args.measure_repeats, args.measure_open_loop_rps,
                                  args.measure_repeats_at, args.measure_concurrency,
                                  args.measure_open_loop_connections, args.measure_points,
-                                 args.measure_client_timestamps)
+                                 args.measure_client_timestamps, args.profile_point)
     build_type = planning.build_type(args.build_type, args.flamegraphs)
     plugin = plugins.load(args.benchmark)
     workers = planning.parse_workers(args.workers)
@@ -147,7 +152,8 @@ def prepare(args, root):
                      open_loop_connections=measure.get("open_loop_connections"),
                      points=measure.get("points"), timestamps=measure.get("client_timestamps")) if measure else {}
         cases = planning.make_cases(plugin, variants, workers, args.flamegraphs, measure is not None, **sweep,
-                                    diagnostic=args.diagnostic, everything=args.all)
+                                    diagnostic=args.diagnostic, everything=args.all,
+                                    profile_point=measure.get("profile_point") if measure else None)
         refused = planning.refused(plugin, variants, workers)
         no_case = [planning.no_case_text(variant, owners) for variant, owners in planning.no_cases(variants, workers)]
         if any(case.stack == "ix" for case in cases):
@@ -207,8 +213,9 @@ def prepare(args, root):
                            numa_node=node) if case.measure else {}
             spec = spec_from_system(tools["qemu"], paths["guest.system"], paths["guest.agent"], image,
                                     parameters=stacks.kernel_params(case.stack)
-                                    + (f"stackbench.observer={stacks.OBSERVER}",),
-                                    memory_gib=planning.GUEST_MEMORY_GIB, **pinning)
+                                    + (f"stackbench.observer={stacks.OBSERVER}",)
+                                    + (planning.PROFILE_KERNEL_PARAMS if case.profile_point else ()),
+                                    memory_gib=planning.GUEST_MEMORY_GIB, pmu=bool(case.profile_point), **pinning)
             planned = next(c for c in plan["cases"] if c["name"] == case.name)
             manifest_cases.append(dict(
                 name=case.name, variant=case.variant.name, stack=case.stack, owners=case.owners,
@@ -216,7 +223,8 @@ def prepare(args, root):
                 roots=planned["roots"], build=planned["build"], diagnostic=planned["diagnostic"], image=str(image),
                 agent=paths["guest.agent"], spec=spec.to_json(),
                 guest=guest_spec(plugin, case, built[case.name], timeouts, planned["build"], plan["sources"]),
-                timeouts=timeouts.to_json()) | (dict(measure=True) if case.measure else {}))
+                timeouts=timeouts.to_json()) | (dict(measure=True) if case.measure else {})
+                | (dict(profile_point=case.profile_point) if case.profile_point else {}))
         body = dict(out=str(out), benchmark=plugin.name, kernel=dict(name=kernel, version=version), profile=profile,
                     build_type=build_type, diagnostic=plan["diagnostic"], plan=plan, cases=manifest_cases,
                     tools=dict(mount=tools["utilLinux"] + "/bin/mount", umount=tools["utilLinux"] + "/bin/umount",
@@ -346,6 +354,7 @@ def new_record(manifest, case):
                 client_vf=None, server_kernel_inet_sockets=None, timeouts=case["timeouts"]) \
         | (dict(measure=True, measurement_complete=False) if case.get("measure") else {}) \
         | ({"load": case["guest"]["case"]["load"]} if "load" in case["guest"]["case"] else {}) \
+        | (dict(profile_point=case["profile_point"]) if case.get("profile_point") else {}) \
         | (dict(ntcp_rev=case["guest"]["case"]["ntcp_rev"]) if case["stack"] == "ntcp" else {})
 
 

@@ -6,7 +6,7 @@ case for that count). A
 case's roots are exactly the derivations its guest gets: the guest system and
 agent of the kernel, the plugin's guest roots, the variant and the passthru
 paths and framework derivations its stack needs, and the framework's profiling
-tools if it records a flamegraph. The plan JSON depends only on
+tools if it records a flamegraph or runs a profile point. The plan JSON depends only on
 the checkout and the arguments (no host facts, no clock). With --measure the
 serving cases the plugin measures (HostPlugin.measures) are marked, and the
 plan records the run's window and host CPU map.
@@ -29,6 +29,17 @@ checkout's git HEAD, `dirty` where its tracked files differ from it) and the
 ntcp flake input's locked revision (flake.lock), which every ntcp case's guest
 spec, case.json and guest case.json ("native") carry as `ntcp_rev`;
 summary.json carries the sources too. A checkout without either fails.
+
+A run that measures may name a profile point (--profile-point, measure.profile_point()):
+every measured case runs that load point once more after its sweep, a labelled extra
+window with perf on its owners (load.Sweep, profiling.WindowProfile), in a guest booted
+with a virtual PMU and without the NMI watchdog (PROFILE_KERNEL_PARAMS) for perf's
+hardware counters. The sweep's own windows stay without perf but run in that guest: the
+plan, the measured cases, case.json, measure.json and summary.json carry the profile
+point, and a run with one is never a baseline beside one without. Its plugin must budget
+it (HostPlugin.profile_points), and its measured cases' stacks must pin owner k to target
+CPU k (stacks.PINNED_OWNERS); with --flamegraphs it is refused (both attach perf, and
+flamegraphs change the build type, a profile point keeps the run's).
 """
 from dataclasses import asdict, dataclass, replace
 import json
@@ -49,6 +60,9 @@ GUEST_MEMORY_GIB = 32
 # The run's build types (the flake's buildTypes), the default first; profiling needs debug info.
 BUILD_TYPES = ("release", "relwithdebinfo")
 PROFILING_BUILD_TYPE = "relwithdebinfo"
+# The guest kernel parameters of a case with a profile point beside its stack's: its virtual PMU's
+# counters stay free for perf (the guest kernel's hard lockup detector would hold one per CPU).
+PROFILE_KERNEL_PARAMS = ("nmi_watchdog=0",)
 BUILD_LAYER_KEYS = {"build_type", "opt", "debug", "source", "checked"}
 # The flake input of ntcp's source (flake.nix), whose locked revision every ntcp case records.
 NTCP_INPUT = "ntcp"
@@ -187,7 +201,7 @@ def refused_text(case):
 
 def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repeats=1, open_loop_rps=None,
                repeats_at=None, diagnostic=None, everything=False, concurrencies=None, open_loop_connections=None,
-               points=None, timestamps=None):
+               points=None, timestamps=None, profile_point=None):
     """The cases, each of the run's `diagnostic` (stacks.DIAGNOSTICS; a variant of a stack it does
     not apply to is refused); an owner count of `workers` a selected variant's stack neither serves
     nor must refuse (no_cases()) is refused, unless the selection is `everything` (--all), which
@@ -202,17 +216,28 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
     the sweep's `points` (load.FIXED: the fixed-rate points alone), each refused where a selected stack's
     connection limit for the plugin's listen backlog (load_connection_check()) does not admit them, and
     Xylem's client `timestamps` (load.TIMESTAMPS), which make the run their diagnostic
-    (stacks.TIMESTAMP_DIAGNOSTICS: never with another, nor that one without them)."""
+    (stacks.TIMESTAMP_DIAGNOSTICS: never with another, nor that one without them); with `profile_point`
+    (measure.profile_point(): {workload, point}) every measured case runs it, a plugin that does not budget
+    it (HostPlugin.profile_points), a measured case whose stack does not pin its owners
+    (stacks.PINNED_OWNERS) and `flamegraphs` beside it are refused."""
     rates, at = dict(open_loop_rps or {}), dict(repeats_at or {})
     require(measure or (repeats == 1 and not rates and not at and not concurrencies and open_loop_connections is None
-                        and points is None and timestamps is None),
-            "load repetitions, fixed open-loop rates, connections and points and closed-loop concurrencies need "
-            "--measure")
+                        and points is None and timestamps is None and profile_point is None),
+            "load repetitions, fixed open-loop rates, connections and points, closed-loop concurrencies and a "
+            "profile point need --measure")
     if measure:
         try:
             load.settings(repeats, rates, at, concurrencies, open_loop_connections, points, timestamps)
         except ValueError as error:
             require(False, f"{plugin.name}: the load settings: {error}")
+    point = None
+    if profile_point is not None:
+        point = f"{profile_point['workload']}:{profile_point['point']}"
+        require(not flamegraphs, f"--profile-point {point} and --flamegraphs both attach perf; run them apart")
+        require(plugin.profile_points, f"--profile-point {point}: {plugin.name} does not budget a profile point")
+        require(profile_point["workload"] in plugin.load_workloads,
+                f"--profile-point {point}: {plugin.name} has no load workload {profile_point['workload']!r} "
+                f"(workloads: {', '.join(plugin.load_workloads) or 'none'})")
     require(diagnostic is None or diagnostic in stacks.DIAGNOSTICS,
             f"--diagnostic {diagnostic!r}: one of {', '.join(stacks.DIAGNOSTICS)}")
     require(diagnostic is None or "timestamps" not in stacks.DIAGNOSTICS[diagnostic],
@@ -253,10 +278,14 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
                      measure=bool(measure and case.kind == "serve" and plugin.measures(case)),
                      diagnostic=stacks.diagnostic(diagnostic, case.stack)) for case in cases]
     require(not measure or any(case.measure for case in cases), f"{plugin.name} measures no case")
+    unpinned = [case.name for case in cases if case.measure and point and case.stack not in stacks.PINNED_OWNERS]
+    require(not unpinned, f"--profile-point {point} profiles owner 0's CPU, but the stacks of "
+            f"{', '.join(unpinned)} do not pin owner k to target CPU k (stacks that do: "
+            f"{', '.join(stacks.PINNED_OWNERS)})")
     cases = [replace(case, measure_repeats=repeats, open_loop_rps=tuple(sorted(rates.items())),
                      measure_repeats_at=tuple(sorted(at.items())), measure_concurrencies=tuple(concurrencies or ()),
                      open_loop_connections=open_loop_connections, measure_points=points,
-                     client_timestamps=timestamps) if case.measure
+                     client_timestamps=timestamps, profile_point=point) if case.measure
              else case for case in cases]
     load_connection_check(plugin, cases)
     if timestamps == load.HARDWARE:
@@ -346,7 +375,7 @@ def root_requests(plugin, cases, kernel):
         for name in stacks.framework_roots(case.stack):
             requests[f"framework.{name}"] = (("tests", name, kernel), ())
             keys.append(f"framework.{name}")
-        if case.flamegraphs:
+        if case.flamegraphs or case.profile_point:
             requests[f"framework.{PROFILE_TOOLS}"] = (("tests", PROFILE_TOOLS), ())
             keys.append(f"framework.{PROFILE_TOOLS}")
         roots = plugin.case_roots(case)
@@ -451,7 +480,8 @@ def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_t
         roots = sorted({flat[k]["drv"] for k in case_root_keys(entries, per_case[case.name])})
         build = check_build_record(case.name, entries[f"variant.{case.variant.name}"].get("build"), build_type)
         listed.append(dict(name=case.name, variant=case.variant.name, owners=case.owners, kind=case.kind, roots=roots,
-                           build=build, diagnostic=case.diagnostic) | (dict(measure=True) if case.measure else {}))
+                           build=build, diagnostic=case.diagnostic) | (dict(measure=True) if case.measure else {})
+                      | (dict(profile_point=case.profile_point) if case.profile_point else {}))
     one_build_type([case["build"] for case in listed], f"{plugin.name}: the planned cases")
     diagnostic = one_diagnostic([case["diagnostic"] for case in listed], f"{plugin.name}: the planned cases")
     plan = dict(benchmark=plugin.name, kernel=kernel_version, workers=list(workers), build_type=build_type,
@@ -465,6 +495,8 @@ def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_t
         for key in OWN_LOAD_SETTINGS:
             if key in measure:
                 plan["measure"][key] = measure[key]
+        if "profile_point" in measure:
+            plan["measure"]["profile_point"] = dict(measure["profile_point"])
     return plan
 
 
@@ -524,6 +556,11 @@ def time_plan(plan, all_timeouts, total, build_seconds, image_seconds, measure_s
             if "client_timestamps" in measure:
                 lines.append(f"  load: Xylem's latencies from {measure['client_timestamps']} timestamps, split into "
                              "network_server_us and host_stack_us (DIAGNOSTIC: never compared with other runs)")
+        if "profile_point" in measure:
+            point = measure["profile_point"]
+            lines.append(f"  PROFILE POINT {point['workload']}:{point['point']}: once more after each measured case's "
+                         f"sweep with perf on its owners; its guests boot with a virtual PMU "
+                         f"({', '.join(PROFILE_KERNEL_PARAMS)})")
         for name, seconds in (measure_seconds or {}).items():
             lines.append(f"  {name} measures: measure {seconds} s (in its plugin s)")
     return "\n".join(lines)

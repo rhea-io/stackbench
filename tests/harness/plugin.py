@@ -36,7 +36,8 @@ RESERVED_CASE = ("case.json", "guest", "host", "vm")
 # others with Context.case_fields().
 RESERVED_FIELDS = ("name", "benchmark", "variant", "owners", "kind", "passed", "run", "roots", "build", "stack",
                    "native_owners", "guest", "server_vf", "client_vf", "server_kernel_inet_sockets", "timeouts",
-                   "refused", "served", "exit_status", "diagnostic", "problems", "guest_error", "guest_cleanup",
+                   "refused", "served", "exit_status", "diagnostic", "profile_point", "problems", "guest_error",
+                   "guest_cleanup",
                    "guest_passed", "cleanup", "error", "traceback", "fetch_error", "fields")
 # Framework scripts a plugin runs with its own interpreter (Context.framework_script):
 # the evalsync manager of one server launch (tests/guest/agent/evalsync_manager.py).
@@ -51,6 +52,11 @@ PROFILE_TOOL_SECONDS = 300
 def profile_seconds(seconds):
     """The most one Context.profile() of `seconds` of sampling takes (for a plugin's budget)."""
     return seconds + PROFILE_RECORD_GRACE_SECONDS + PROFILE_SCRIPT_SECONDS + 2 * PROFILE_TOOL_SECONDS
+
+
+# The most one Context.profile_window() takes beyond its window: perf's stop and write-out, its two
+# reports, perf script's DWARF unwinding, inferno's two tools (load.PROFILE_SECONDS, the same).
+PROFILE_WINDOW_SECONDS = PROFILE_RECORD_GRACE_SECONDS + PROFILE_SCRIPT_SECONDS + 4 * PROFILE_TOOL_SECONDS
 
 
 # ---------------------------------------------------------------------------
@@ -105,7 +111,8 @@ class Case:
     run gives them (load.settings()): `measure_concurrencies`, the closed-loop concurrencies in place
     of the sweep's, `open_loop_connections`, every fixed-rate point's connections, and
     `measure_points`, load.FIXED for the fixed-rate points alone, and `client_timestamps`, Xylem's
-    (load.TIMESTAMPS, whose diagnostic the case is of). `diagnostic` is the run's diagnostic
+    (load.TIMESTAMPS, whose diagnostic the case is of). `profile_point` is the run's --profile-point
+    ("WORKLOAD:POINT", None without one; harness/measure.py profile_point()). `diagnostic` is the run's diagnostic
     (stacks.DIAGNOSTICS), None in a run without one."""
     benchmark: str
     name: str
@@ -123,6 +130,7 @@ class Case:
     open_loop_connections: int = None
     measure_points: str = None
     client_timestamps: str = None
+    profile_point: str = None
 
     @property
     def stack(self):
@@ -147,7 +155,9 @@ class HostPlugin:
     and the plugin then passes the case's load settings whole to
     load.settings() and load.seconds(); a plugin without refuses them. A plan
     of hardware client timestamps needs a plugin whose case_roots() deliver
-    load.TIMESTAMPS_ROOT to its measured cases."""
+    load.TIMESTAMPS_ROOT to its measured cases. `profile_points`: whether its
+    measured cases may run a profile point (--profile-point; load.Sweep runs
+    it), its Budget.measure counting it."""
     name = None
     attribute = ()
     guest_roots = ("guest",)
@@ -156,6 +166,7 @@ class HostPlugin:
     requirements = ()
     load_workloads = ()
     listen_backlog = None
+    profile_points = False
 
     def case_roots(self, case):
         """Attributes under `attribute` delivered to this case's guest."""
@@ -283,7 +294,8 @@ class Context:
     whatever is still running when the case ends is killed with its session.
     With case["flamegraphs"], profile() records a flamegraph of the server.
     With case["measure"], measure_window() and measure_results() record the
-    measurement for cases/<name>/measure.json.
+    measurement for cases/<name>/measure.json; with case["profile_point"] too,
+    profile_window() profiles the load sweep's profile point (load.Sweep).
     """
 
     def __init__(self, runner, **values):
@@ -348,6 +360,15 @@ class Context:
         the plugin analyses the folded stacks (profiling.parse_folded, profiling.count)."""
         return self._runner.profile(name, directory, title, seconds, program, event=event, frequency=frequency,
                                     call_graph=call_graph, mmap=mmap)
+
+    def profile_window(self, name):
+        """perf on the stack's owners during the measure window `name` (only with case["profile_point"],
+        whose stack pins owner k to target CPU k, stacks.PINNED_OWNERS): from the observer CPU, perf stat of
+        instructions and cycles on every owner's CPU and perf record of call graphs on owner 0's, started
+        now. Returns the running profiling.WindowProfile: stop() it right after the window's run, then
+        report(start, end) with the load loop's CLOCK_REALTIME boundaries, which writes its files under
+        cases/<name>/profile/<window>/ and returns its record (within PROFILE_WINDOW_SECONDS)."""
+        return self._runner.profile_window(name)
 
     @contextmanager
     def measure_window(self, name):

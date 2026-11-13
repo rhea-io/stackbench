@@ -11,6 +11,9 @@ phase rebuilds the argv from the spec and drives the VM:
         vm.shutdown(timeout)
     # close(): kill QEMU, unmount hugetlbfs, remove the store image
 
+A spec with pmu set (a case with a profile point, harness/plan.py) gives the guest KVM's
+virtual PMU (-cpu host,pmu=on) for perf's hardware counters; every other runs pmu=off.
+
 VFs: spec.vfio lists host PCI addresses, attached in order at guest slots
 00:03.0 and 00:04.0. Per-case roots: extra guest roots go into the closure image.
 
@@ -44,6 +47,8 @@ NONCE = re.compile(r"^[0-9a-f]{32}$")
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 # The fields of a measure spec; a spec without them is as before measure mode.
 MEASURE_FIELDS = ("vcpu_cpus", "emulator_cpu", "numa_node")
+# Fields a spec names only where set; one without them is as before them.
+OPTIONAL_FIELDS = ("pmu",)
 HUGEPAGE_KIB = 1048576
 
 
@@ -62,6 +67,7 @@ class VmSpec:
     vcpu_cpus: tuple = field(default=())
     emulator_cpu: int = -1
     numa_node: int = -1
+    pmu: bool = False
 
     @property
     def measured(self):
@@ -75,6 +81,7 @@ class VmSpec:
         require(Path(self.store_image).is_absolute(), "store image path must be absolute")
         require(isinstance(self.uuid, str) and UUID.match(self.uuid), "VM uuid must be a canonical lower-case UUID")
         require(NONCE.match(self.nonce), "VM nonce must be 32 hex digits")
+        require(type(self.pmu) is bool, "VM pmu must be a bool")
         require(type(self.cpus) is int and self.cpus > 0 and type(self.memory_gib) is int and self.memory_gib > 0,
                 "VM cpus and memory must be positive integers")
         require(isinstance(self.vfio, tuple) and len(self.vfio) <= len(GUEST_SLOTS)
@@ -93,12 +100,16 @@ class VmSpec:
 
     def to_json(self):
         value = asdict(self) | dict(cmdline=list(self.cmdline), vfio=list(self.vfio), vcpu_cpus=list(self.vcpu_cpus))
+        if not self.pmu:
+            del value["pmu"]
         return value if self.measured else {k: v for k, v in value.items() if k not in MEASURE_FIELDS}
 
     @classmethod
     def from_json(cls, value):
         fields = set(cls.__dataclass_fields__)
-        require(isinstance(value, dict) and set(value) in (fields, fields - set(MEASURE_FIELDS)), "malformed VM spec")
+        require(isinstance(value, dict) and set(value) - set(OPTIONAL_FIELDS) in
+                (fields - set(OPTIONAL_FIELDS), fields - set(OPTIONAL_FIELDS) - set(MEASURE_FIELDS)),
+                "malformed VM spec")
         return cls(**value | dict(cmdline=tuple(value["cmdline"]), vfio=tuple(value["vfio"]),
                                   vcpu_cpus=tuple(value.get("vcpu_cpus", ()))))
 
@@ -133,7 +144,7 @@ def qemu_argv(spec, hugepages, serial_log):
         memory = ["-m", f"{spec.memory_gib}G", "-mem-path", str(hugepages), "-mem-prealloc"]
     argv = [spec.qemu, "-name", name, "-uuid", spec.uuid,
             "-nodefaults", "-no-user-config", "-display", "none", "-no-reboot",
-            "-machine", machine, "-cpu", "host,pmu=off",
+            "-machine", machine, "-cpu", f"host,pmu={'on' if spec.pmu else 'off'}",
             "-smp", f"{spec.cpus},sockets=1,cores={spec.cpus},threads=1",
             *memory,
             "-kernel", spec.kernel, "-initrd", spec.initrd, "-append", " ".join(spec.cmdline),

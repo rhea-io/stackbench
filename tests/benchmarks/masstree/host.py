@@ -4,7 +4,8 @@ build-identity checks before any VM boots.
 
     tests/run.py --benchmark masstree --all --workers 1,2,4 --pf PF --out DIR
 
-The guest side gets every bound through guest_config(). Flamegraphs are off.
+The guest side gets every bound through guest_config(). Flamegraphs are off; a profile point
+(--profile-point, load.Sweep) is budgeted.
 """
 import hashlib
 import json
@@ -47,13 +48,14 @@ ADAPTER = {"linux": ("mux_epoll_wait",), "gvisor": ("gvisor_",), "ix": ("ix_",),
 
 
 def measure_seconds(case):
-    """The preload, then the load sweep with the case's repetitions and fixed open-loop rates."""
+    """The preload, then the load sweep with the case's repetitions, fixed open-loop rates and profile point."""
     return PRELOAD_SECONDS + KILL_SECONDS + load.seconds(len(LOAD_WORKLOADS), repeats=case.measure_repeats,
                                                          fixed=len(case.open_loop_rps),
                                                          at=dict(case.measure_repeats_at),
                                                          closed=case.measure_concurrencies,
                                                          points=case.measure_points,
-                                                         timestamps=case.client_timestamps)
+                                                         timestamps=case.client_timestamps,
+                                                         profile=case.profile_point is not None)
 
 
 class BuildError(ValueError):
@@ -115,6 +117,7 @@ class MasstreePlugin(HostPlugin):
     load_workloads = LOAD_WORKLOADS
     # mtd's listen() on the load port (benchmarks/masstree/mtd.cc).
     listen_backlog = 4096
+    profile_points = True
 
     def __init__(self):
         self.identities, self.verified = {}, {}

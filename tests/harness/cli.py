@@ -65,6 +65,11 @@ def parser(root=ROOT):
                        help="with --measure: a labelled diagnostic run whose Xylem takes every latency from the "
                             "client NIC's (hardware) or kernel's timestamps and splits it into network_server_us "
                             "and host_stack_us; never compared with other runs")
+    group.add_argument("--profile-point", metavar="W:POINT",
+                       help="with --measure: after each measured case's sweep, run load workload W's POINT (fixed: "
+                            "its --measure-open-loop-rps point) once more as a labelled extra window with perf on "
+                            "the stack's owner 0 CPU (call graphs) and every owner CPU (instructions, cycles); "
+                            "its guests boot with a virtual PMU")
     group.add_argument("--plan", action="store_true", help="print the plan and the time plan, run nothing")
     group.add_argument("--json", action="store_true", help="with --plan: the plan as JSON")
     group.add_argument("--pf", metavar="PF", help="the SR-IOV PF (interface name or PCI address) whose VFs the cases lease")
@@ -108,7 +113,8 @@ def matrix_args(args):
                               measure_concurrency=args.measure_concurrency,
                               measure_open_loop_connections=args.measure_open_loop_connections,
                               measure_points=args.measure_points,
-                              measure_client_timestamps=args.measure_client_timestamps, plan=args.plan, json=args.json,
+                              measure_client_timestamps=args.measure_client_timestamps, profile_point=args.profile_point,
+                              plan=args.plan, json=args.json,
                               pf=args.pf, state=args.matrix_state, out=args.matrix_out, timeout=args.matrix_timeout,
                               boot_timeout=args.matrix_boot_timeout, build_timeout=args.matrix_build_timeout,
                               image_timeout=args.matrix_image_timeout, build_cores=args.matrix_build_cores)

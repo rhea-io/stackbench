@@ -103,6 +103,15 @@ DIAGNOSTICS = {
 # The diagnostic of each Xylem timestamp source (run.py --measure-client-timestamps).
 TIMESTAMP_DIAGNOSTICS = {d["timestamps"]: name for name, d in DIAGNOSTICS.items() if "timestamps" in d}
 
+# Stacks whose owner k runs on target CPU k (roles()) alone, and what pins it: a profile point
+# (harness/measure.py) samples one owner's CPU, so it needs to know which one that is.
+PINNED_OWNERS = {
+    "ix": "socket-mux pins owner k to its IX configuration's cpu k (frameworks/socket-mux/src/ix.c "
+          "mux_thread_init)",
+    "ntcp": "the ntcp-mux shim pins owner k to its configuration's cpus[k] (stacks/ntcp/src/lib.rs "
+            "ntcp_mux_thread_init, pin())",
+}
+
 # Stacks whose server holds kernel INET sockets while serving; every other one
 # serves through its own userspace stack and holds none.
 KERNEL_SOCKETS = ("linux",)
