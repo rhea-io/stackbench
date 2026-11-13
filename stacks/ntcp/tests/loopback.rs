@@ -3545,6 +3545,11 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         end["tso"],
         serde_json::json!({"requested": false, "active": false})
     );
+    // Nor does it verify or complete TCP checksums: ntcp does in software.
+    assert_eq!(
+        end["checksum_offload"],
+        serde_json::json!({"requested": false, "rx": false, "tx": false})
+    );
     assert_eq!(end["build"]["debug_assertions"], cfg!(debug_assertions));
     assert_eq!(end["flush"], "deferred");
     assert_eq!(end["lcores"], "main");
@@ -3594,6 +3599,9 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         assert_eq!(counter(member, "redirected"), 0, "{owner}");
         assert_eq!(counter(member, "redirects_dropped"), 0, "{owner}");
         assert_eq!(counter(member, "memory_throttled_writes"), 0, "{owner}");
+        // Every frame on the link is ntcp's own, checksummed in software.
+        assert_eq!(counter(member, "tcp_checksum_errors"), 0, "{owner}");
+        assert_eq!(counter(member, "ip_header_errors"), 0, "{owner}");
         for name in [
             "retransmitted_segments",
             "timeout_retransmitted_segments",

@@ -583,6 +583,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
         Io::Dpdk => {
             let (port, queues, steering) = dpdk::start(&config)?;
             let tso = json!({"requested": true, "active": port.tcp_segmentation});
+            let checksums = status::checksum_offload(true, port.rx_checksum, port.tx_checksum);
             debug_assert_eq!(queues.len(), owners);
             let flows = shared_flows(
                 steering.ownership,
@@ -611,6 +612,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
                 limits,
                 steering.description,
                 tso,
+                checksums,
             )?;
             global
         }
@@ -625,6 +627,8 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
     if global.config.io == Io::LoopbackPair {
         // Every frame of the address lands on owner 0's link.
         let tso = json!({"requested": false, "active": false});
+        // Software checksums: the link verifies and completes none.
+        let checksums = status::checksum_offload(false, false, false);
         global.status = status(
             &global.config,
             memory,
@@ -632,6 +636,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
             limits,
             json!({"mode": "loopback"}),
             tso,
+            checksums,
         )?;
     }
     Ok(global)
@@ -645,6 +650,7 @@ fn status(
     limits: BufferLimits,
     steering: Value,
     tso: Value,
+    checksums: Value,
 ) -> Result<Option<Arc<Status>>, (i32, String)> {
     let Some(path) = &config.status else {
         return Ok(None);
@@ -655,6 +661,7 @@ fn status(
     header.insert("threads".into(), config.threads().into());
     header.insert("steering".into(), steering);
     header.insert("tso".into(), tso);
+    header.insert("checksum_offload".into(), checksums);
     header.insert("build".into(), status::build());
     header.insert("flush".into(), config.flush.name().into());
     header.insert("lcores".into(), config.lcores.name().into());

@@ -6,6 +6,7 @@
 //! {"schema": "ntcp-mux-status-v3", "address": "198.18.0.1", "owners": 2,
 //!  "threads": 2, "steering": {"mode": "rss", ...},
 //!  "tso": {"requested": true, "active": false},
+//!  "checksum_offload": {"requested": true, "rx": true, "tx": true},
 //!  "build": {"profile": "release", "opt_level": "3", "debug": false,
 //!            "debug_level": "0" | null, "debug_assertions": false},
 //!  "flush": "deferred" | "immediate", "lcores": "main" | "owners",
@@ -135,6 +136,18 @@
 //! does, the loopback link segments nothing) and whether the port took it:
 //! then every owner's queue offers it ("tcp_segmentation" of its member).
 //!
+//! "checksum_offload" tells whether the shim asked its port for TCP
+//! checksum offload (DPDK does, the loopback link offers none) and, per
+//! direction, whether the port took it (ntcp's Port::rx_checksum and
+//! Port::tx_checksum): "rx", every owner's queue reports the device's
+//! verdict and ntcp verifies in software only what the device did not find
+//! good; "tx", every owner's TCP segments leave with their checksum for the
+//! device to complete. Without, ntcp checksums in software. The owners'
+//! counters "tcp_checksum_errors" (segments discarded for a wrong TCP
+//! checksum, Linux's Tcp InCsumErrors) and "ip_header_errors" (IPv4 packets
+//! and fragments discarded for their header, Linux's Ip InHdrErrors) are
+//! each also in "discarded".
+//!
 //! "build" is what Cargo built the shim as (build.rs): its profile and
 //! optimization level, whether it carries debug info, the debug-info level
 //! the environment set for the profile (CARGO_PROFILE_<P>_DEBUG, null if
@@ -207,6 +220,8 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         redirects_dropped,
         listen_overflows,
         listen_drops,
+        tcp_checksum_errors,
+        ip_header_errors,
         time_wait_connections,
         time_wait_overflows,
         retransmitted_segments,
@@ -246,6 +261,8 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         "redirects_dropped": redirects_dropped,
         "listen_overflows": listen_overflows,
         "listen_drops": listen_drops,
+        "tcp_checksum_errors": tcp_checksum_errors,
+        "ip_header_errors": ip_header_errors,
         "time_wait_connections": time_wait_connections,
         "time_wait_overflows": time_wait_overflows,
         "retransmitted_segments": retransmitted_segments,
@@ -315,6 +332,13 @@ pub fn socket_buffers(rmem_max: u32, wmem_max: u32, source: &str) -> Value {
         "min_sndbuf": crate::owner::SOCK_MIN_SNDBUF,
         "scaling_ratio": crate::owner::TCP_DEFAULT_SCALING_RATIO,
     })
+}
+
+/// The port's TCP checksum offload as the status file names it: whether
+/// the shim asked for it, and whether the port verifies received TCP
+/// checksums (`rx`) and completes transmitted ones (`tx`).
+pub fn checksum_offload(requested: bool, rx: bool, tx: bool) -> Value {
+    json!({"requested": requested, "rx": rx, "tx": tx})
 }
 
 /// What Cargo built the shim as (build.rs).
@@ -668,6 +692,8 @@ mod tests {
             memory_refused_opens: 16,
             memory_refused_growths: 17,
             ledger_split_refusals: 18,
+            tcp_checksum_errors: 19,
+            ip_header_errors: 20,
             ..Default::default()
         };
         let counts = crate::owner::Shim {
@@ -729,6 +755,8 @@ mod tests {
             ("memory_refused_opens", json!(16)),
             ("memory_refused_growths", json!(17)),
             ("ledger_split_refusals", json!(18)),
+            ("tcp_checksum_errors", json!(19)),
+            ("ip_header_errors", json!(20)),
         ] {
             assert_eq!(third["members"][1]["counters"][name], value, "{name}");
         }
@@ -851,6 +879,18 @@ mod tests {
         ] {
             assert_eq!(window_scale(max), shift, "{max}");
         }
+    }
+
+    #[test]
+    fn checksum_offload_names_the_request_and_each_direction() {
+        assert_eq!(
+            checksum_offload(true, true, false),
+            json!({"requested": true, "rx": true, "tx": false})
+        );
+        assert_eq!(
+            checksum_offload(false, false, false),
+            json!({"requested": false, "rx": false, "tx": false})
+        );
     }
 
     fn take_none() -> (Value, Value, Value) {

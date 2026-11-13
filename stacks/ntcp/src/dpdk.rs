@@ -27,6 +27,15 @@
 //! fit in flight per queue, and one the pool cannot hold waits
 //! (WouldBlock) until the ring drains.
 //!
+//! TCP checksums. The port asks for checksum offload
+//! (PortConfig::checksum_offload, PortConfig::new's default, set here as
+//! TSO is): ntcp enables RX TCP checksum verification where rx_offload_capa
+//! has it, then trusts only the device's Good verdict (Bad and Unknown are
+//! verified in software), and TX TCP checksum offload of scalar segments
+//! where tx_offload_capa has it, each only where every queue passes its
+//! check. Started::rx_checksum and tx_checksum (Port::rx_checksum,
+//! Port::tx_checksum) and the status file tell which is in use.
+//!
 //! EAL pins the calling thread to the main lcore's CPU; the caller's
 //! affinity is restored afterwards. Each owner pins its own thread before it
 //! attaches its queue, which registers the thread with EAL on its CPU set.
@@ -55,6 +64,12 @@ pub struct Started {
     pub rx_desc: u16,
     /// Whether the port segments TCP: every attached queue takes aggregates.
     pub tcp_segmentation: bool,
+    /// Whether every attached queue reports the device's TCP checksum
+    /// verdict of what it receives.
+    pub rx_checksum: bool,
+    /// Whether every attached queue leaves its segments' TCP checksums to
+    /// the device.
+    pub tx_checksum: bool,
     _port: Port,
 }
 
@@ -217,6 +232,8 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
     // Where the device offers it; Port::tcp_segmentation tells. Fixed for
     // the port's life, as its MTU and pools are.
     port_config.tcp_segmentation = true;
+    // Likewise, per direction (Port::rx_checksum, Port::tx_checksum).
+    port_config.checksum_offload = true;
     let port = Port::start(eal, port_config.clone())
         .map_err(|e| failed(format!("start DPDK port {device}"), e))?;
     let mac = port
@@ -271,6 +288,8 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
             neighbors,
             rx_desc: port_config.rx_desc,
             tcp_segmentation: port.tcp_segmentation(),
+            rx_checksum: port.rx_checksum(),
+            tx_checksum: port.tx_checksum(),
             _port: port,
         },
         queues,
