@@ -32,6 +32,20 @@ int mux_fini() {
     return 0;
 }
 
+int mux_ix_worker_fini(void) {
+    if (mux_context_index() < 0) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    int rc = ix_close_wait(MUX_IX_CLOSE_WAIT_MS);
+    int fini = mux_context_fini();
+    if (rc) {
+        errno = -rc;
+        return -1;
+    }
+    return fini ? -1 : 0;
+}
+
 int mux_thread_init(BACKEND_THREAD_INITIALIZER *initializer) {
     if (!initializer || initializer->index < 0 || initializer->batch_depth <= 0) {
         errno = EINVAL;

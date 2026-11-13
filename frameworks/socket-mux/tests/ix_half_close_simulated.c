@@ -127,6 +127,7 @@ static void net_reset(int fd)
 /* Native socket-layer doubles. IX itself never starts. */
 int ix_init_global(int argc, char *argv[]) { abort(); }
 int ix_init_thread(int batch_depth, int index) { abort(); }
+int ix_close_wait(long timeout_ms) { abort(); }
 int ix_get_coreid(void) { return CORE; }
 int ix_bind(int fd, const struct sockaddr *addr, socklen_t len) { abort(); }
 int ix_listen(int fd, int backlog) { abort(); }
