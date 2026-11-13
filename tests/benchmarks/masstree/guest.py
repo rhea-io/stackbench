@@ -12,8 +12,12 @@ workloads read and update (masstree_client.preload()), then sweeps WORKLOADS thr
 Xylem load (load.py), each measured window's point placed by its connections per owner from the
 owners' statistics (load.OwnerStats): MASSTREE_MUX_STATS names the file (STATS_FILE in the work
 directory), which mtd rewrites every 500 ms with each owner's accepted connections; its last
-version, written at exit, is kept as owner-stats.json. SIGINT stops mtd (its only clean exit). The
-helper module masstree_client is installed next to this file.
+version, written at exit, is kept as owner-stats.json. Where a stack pins owner k to target CPU k
+(OWNER_PINNED: IX, through socket-mux), every point's observed mtd threads are checked after the
+sweep (pin_problems(); case.json's "mtd_pins"): a thread allowed a CPU outside the target CPUs, or a
+target CPU without exactly one busy thread allowed that CPU alone (mtd names no thread: its owner),
+is a problem of the case. SIGINT stops mtd (its only clean exit). The helper module masstree_client
+is installed next to this file.
 """
 import json
 from pathlib import Path
@@ -23,6 +27,7 @@ import time
 
 import load
 from plugin import GuestPlugin, Server
+from stacks.platform import cpu_set
 
 HERE = Path(__file__).resolve().parent
 EXECUTABLE = "bin/mtd"
@@ -37,6 +42,12 @@ REFUSAL = re.compile(r"^mux_workers_start: .+ \(\d+\)$", re.M)
 WORKLOADS = {"get95": 0.95, "get50": 0.5}
 # The owners' statistics (MASSTREE_MUX_STATS), in the work directory.
 STATS_FILE = "owner-stats.json"
+# Stacks whose owner k runs on target CPU k alone, and what pins it: on IX socket-mux pins each owner
+# to the CPU its index binds (frameworks/socket-mux/src/ix.c mux_thread_init), the configuration's
+# cpu k = target CPU k (tests/stacks/native.py).
+OWNER_PINNED = {"ix": "socket-mux"}
+# The least share of a window a pinned owner runs: IX's owners busy-poll (stacks.KNOWN_LIMITATIONS).
+OWNER_BUSY = 0.5
 
 
 def save(path, value):
@@ -108,6 +119,38 @@ def refusal_problems(record, owners):
     if not REFUSAL.search(record.get("diagnostic") or ""):
         problems.append(f"the refusal is not the executor's refusal of the owner group: "
                         f"{(record.get('diagnostic') or '')[-400:]!r}")
+    return problems
+
+
+def pin_problems(points, target, pinned_by):
+    """Each point's observed mtd threads (its "observe" threads: affinity at the window's end and, if it
+    changed, at its beginning) against the target CPUs `target` of owners `pinned_by` pins (OWNER_PINNED):
+    a thread allowed a CPU outside them, a window without thread records, a target CPU without exactly
+    one thread allowed it alone that ran OWNER_BUSY of the window (a thread that disappeared in it has
+    no window counts: observe.thread_deltas())."""
+    allowed = set(target)
+    problems = []
+    for point in points:
+        window, observed = point["window"], point.get("observe")
+        if not observed or not observed.get("threads"):
+            problems.append(f"{window}: no mtd thread was observed")
+            continue
+        owners = {cpu: [] for cpu in target}
+        for row in observed["threads"]:
+            affinities = [cpu_set(a) for a in dict.fromkeys((row["affinity"], row.get("affinity_before",
+                                                                                       row["affinity"])))]
+            for cpus in affinities:
+                if not cpus <= allowed:
+                    problems.append(f"{window}: mtd thread {row['comm']} ({row['tid']}) may run on CPUs "
+                                    f"{sorted(cpus)}, not only {sorted(allowed)}")
+            alone = affinities[0] if len(affinities) == 1 and len(affinities[0]) == 1 else set()
+            if (alone and alone <= allowed and row.get("state") != "disappeared"
+                    and row["run_ns"] >= OWNER_BUSY * observed["seconds"] * 1e9):
+                owners[min(alone)].append(row["tid"])
+        for cpu, tids in owners.items():
+            if len(tids) != 1:
+                problems.append(f"{window}: {len(tids)} busy mtd threads {tids} are pinned to target CPU {cpu} "
+                                f"alone, not its one owner ({pinned_by} pins owner k to target CPU k)")
     return problems
 
 
@@ -192,8 +235,17 @@ class Masstree(GuestPlugin):
             ctx.measure_results(points=[], problems=problems)
             return problems
         # first: it marks the placement the Observer's stands beside
-        return load.sweep(ctx, "masstree", config["port"], workloads(keys, value_size),
-                          [load.OwnerStats(ctx.work / STATS_FILE)])
+        sweep = load.Sweep(ctx, "masstree", config["port"], [load.OwnerStats(ctx.work / STATS_FILE)])
+        problems = sweep.sweep(workloads(keys, value_size))
+        pinned_by = OWNER_PINNED.get(ctx.case["stack"])
+        if pinned_by is None:
+            return problems
+        pins = pin_problems(sweep.points, ctx.cpus["target"], pinned_by)
+        record = dict(owners_pinned_by=pinned_by, target=list(ctx.cpus["target"]), points=len(sweep.points),
+                      problems=pins)
+        ctx.measure_results(pins=record)
+        ctx.case_fields(mtd_pins=record)
+        return problems + pins
 
     # -- lifecycle and verdicts ----------------------------------------------
 

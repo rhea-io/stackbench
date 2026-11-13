@@ -278,8 +278,9 @@ class MeasureTest(unittest.TestCase):
         host_case = replace(CASES["linux-4"], measure=True)
         self.ctx = SimpleNamespace(work=self.tmp, out=self.tmp, paths={"roots": dict(guest=str(self.tmp),
                                                                                         load=str(self.tmp))},
-                                   cpus={"peer": [9, 10, 11, 12]}, server_address="198.18.0.1",
-                                   case=dict(owners=4), config=HOST.guest_config(host_case, {}),
+                                   cpus={"peer": [9, 10, 11, 12], "target": [0, 1, 2, 3]},
+                                   server_address="198.18.0.1",
+                                   case=dict(owners=4, stack="linux"), config=HOST.guest_config(host_case, {}),
                                    client_argv=lambda argv, cpus=None: argv, measure_results=self.results,
                                    record_measure_window=lambda name, start, end: self.windows.append(name),
                                    load_hook=None, masstree={})
@@ -319,19 +320,62 @@ class MeasureTest(unittest.TestCase):
             self.assertEqual(group["protocol_config"]["keys"]["max"], 100000)
         self.assertEqual(self.ctx.masstree["preload"], self.preload)
 
+    def fake_sweep(self, points, seen=None):
+        class Sweep:
+            def __init__(self, ctx, name, port, first=()):
+                (seen if seen is not None else []).append(first)
+                self.points = points
+
+            def sweep(self, workloads):
+                return []
+        return Sweep
+
     def test_the_owners_statistics_place_every_point(self):
         seen = []
-
-        def sweep(ctx, name, port, workloads, first=()):
-            seen.append(first)
-            return []
         self.ctx.load_hook = ["observer"]
-        with patch.object(load, "sweep", side_effect=sweep):
+        with patch.object(load, "Sweep", self.fake_sweep([], seen)):
             self.assertEqual(self.run_measure(), [])
         (first,) = seen
         self.assertEqual([type(hook) for hook in first], [load.OwnerStats])
         self.assertEqual((first[0].path, first[0].counters), (self.tmp / "owner-stats.json", ("accepted",)))
         self.assertEqual(self.ctx.load_hook, ["observer"])
+
+    def test_ix_owners_are_checked_on_their_own_target_cpus(self):
+        # IX: socket-mux pins owner k to target CPU k; every mtd thread stays on the target CPUs
+        def point(window, rows):
+            return dict(window=window, observe=dict(seconds=10.0, threads=[
+                dict(comm="mtd", tid=tid, affinity=affinity, run_ns=int(share * 1e10), **extra)
+                for tid, affinity, share, extra in rows]))
+
+        good = [(100 + k, str(k), 0.99, {}) for k in range(4)] + [(200, "0-3", 0.0, {}), (201, "1", 0.0, {})]
+        # a thread that disappeared keeps its counts from before the window: never a busy owner
+        points = [point("get95-closed-loop-1", good + [(400, "3", 0.99, dict(state="disappeared"))]),
+                  point("get95-closed-loop-2", good[1:] + [(300, "0-4", 0.0, {}), (301, "2", 0.9, {}),
+                                                           (302, "3", 0.0, dict(affinity_before="0-3"))])]
+        fields, measured = {}, {}
+        self.ctx.case["stack"] = "ix"
+        self.ctx.case_fields = fields.update
+        self.ctx.measure_results = measured.update
+        with patch.object(load, "Sweep", self.fake_sweep(points)):
+            problems = self.run_measure()
+        expected = ["get95-closed-loop-2: mtd thread mtd (300) may run on CPUs [0, 1, 2, 3, 4], not only "
+                    "[0, 1, 2, 3]",
+                    "get95-closed-loop-2: 0 busy mtd threads [] are pinned to target CPU 0 alone, not its one owner "
+                    "(socket-mux pins owner k to target CPU k)",
+                    "get95-closed-loop-2: 2 busy mtd threads [102, 301] are pinned to target CPU 2 alone, not its "
+                    "one owner (socket-mux pins owner k to target CPU k)"]
+        self.assertEqual(problems, expected)
+        record = dict(owners_pinned_by="socket-mux", target=[0, 1, 2, 3], points=2, problems=expected)
+        self.assertEqual((fields, measured), (dict(mtd_pins=record), dict(pins=record)))
+        self.assertEqual(guest_module.pin_problems([dict(window="w", observe=dict(seconds=1.0, threads=[]))], [0], "x"),
+                         ["w: no mtd thread was observed"])
+        # elsewhere (no stack pins mtd's owners but its executor) no check and no record
+        self.assertEqual(guest_module.OWNER_PINNED, {"ix": "socket-mux"})
+        fields.clear()
+        self.ctx.case["stack"] = "linux"
+        with patch.object(load, "Sweep", self.fake_sweep(points)):
+            self.assertEqual(self.run_measure(), [])
+        self.assertEqual(fields, {})
 
     def test_a_failed_preload_stops_before_load(self):
         self.preload = dict(keys=100000, inserted=7, problems=["REPLACE b'key:7' answered [2], not [1]"])
