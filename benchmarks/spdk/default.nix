@@ -89,7 +89,7 @@ let
           ++ pkgs.lib.optional (sanitizer == "thread") "--enable-tsan";
       };
     in
-    stdenv.mkDerivation {
+    stdenv.mkDerivation (finalAttrs: {
       pname = "spdk-userspace-${backend}";
       version = "0.0.1";
       src = pkgs.lib.cleanSource ./.;
@@ -109,6 +109,15 @@ let
             dpdk = libs.buildType.recordOf dpdk;
           };
         };
+      } // pkgs.lib.optionalAttrs (backend == "ntcp") {
+        # Two reactors' utcp sockets over ntcp's in-process loopback-pair link,
+        # each ending its owner, then mux_fini (tests/ntcp_owners.c); no NIC, no EAL:
+        # nix build .#benchmarks.spdk.ntcp.tests.loopback
+        tests.loopback = finalAttrs.finalPackage.overrideAttrs (old: {
+          pname = "${old.pname}-loopback";
+          doCheck = true;
+          checkPhase = "ctest --output-on-failure --no-tests=error --verbose";
+        });
       };
       NIX_ENFORCE_NO_NATIVE = 0;
       buildInputs = [ pkgs.openssl spdk evalsync.cpp socketMuxPkg ];
@@ -155,7 +164,7 @@ let
           cp -r ${socketMuxPkg}/share/* $out/share/
         fi
       '';
-    };
+    });
 in
 {
   inherit makeSpdk;

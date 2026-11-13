@@ -85,8 +85,21 @@ if(BUILD_TESTING)
     add_executable(spdk_nvme_integrity ../tests/nvme_integrity.c)
     target_link_libraries(spdk_nvme_integrity PRIVATE spdk_combined)
     install(TARGETS spdk_external_eal spdk_nvme_integrity RUNTIME DESTINATION libexec/spdk)
-    add_test(NAME mux-loopback COMMAND spdk_mux_smoke)
-    set_tests_properties(mux-loopback PROPERTIES TIMEOUT 15)
+    if(BACKEND STREQUAL "ntcp")
+        # Every owner ends on its reactor (benchmarks.spdk.ntcp.tests.loopback):
+        # two reactors over ntcp's loopback-pair link, SPDK's cores by --wrap.
+        add_executable(spdk_ntcp_owners ../tests/ntcp_owners.c)
+        target_include_directories(spdk_ntcp_owners PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(spdk_ntcp_owners PRIVATE spdk_combined)
+        target_link_options(spdk_ntcp_owners PRIVATE
+            "LINKER:--wrap=spdk_env_get_core_count,--wrap=spdk_env_get_first_core"
+            "LINKER:--wrap=spdk_env_get_next_core,--wrap=spdk_env_get_current_core")
+        add_test(NAME ntcp-owners COMMAND spdk_ntcp_owners)
+        set_tests_properties(ntcp-owners PROPERTIES TIMEOUT 90)
+    else()
+        add_test(NAME mux-loopback COMMAND spdk_mux_smoke)
+        set_tests_properties(mux-loopback PROPERTIES TIMEOUT 15)
+    endif()
 endif()
 
 # Runtime EAL/network checks are run explicitly outside the Nix sandbox.

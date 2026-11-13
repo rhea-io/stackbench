@@ -3,6 +3,8 @@
 
 Run: python3 result/libexec/spdk/runtime_smoke.py [--startup-only] [--evalsync]
 --evalsync additionally needs the monorepo evalsync Python package in this interpreter.
+--ntcp-loopback (the ntcp variant): the target on ntcp's in-process loopback-pair link, one owner
+per reactor, started and stopped; it must exit 0 with every owner finished in ntcp's status file.
 """
 import argparse
 import json
@@ -80,12 +82,16 @@ def main():
     parser.add_argument("--evalsync", action="store_true")
     parser.add_argument("--external-eal", action="store_true",
                         help="initialize shared DPDK before the real target main/mux")
+    parser.add_argument("--ntcp-loopback", action="store_true",
+                        help="ntcp variant: owners on ntcp's loopback-pair link; startup and shutdown only")
     parser.add_argument("--cores", type=int, choices=range(1, 9), default=2)
     parser.add_argument("--log-dir", type=Path, help="retain logs/config/stats here")
     parser.add_argument("--bin-dir", type=Path,
                         default=Path(__file__).resolve().parents[2] / "bin")
     args = parser.parse_args()
     args.bin_dir = args.bin_dir.resolve()
+    # Nothing outside the process reaches ntcp's loopback-pair address.
+    args.startup_only |= args.ntcp_loopback
     # Map small logical core IDs to allowed CPUs, including physical IDs >127.
     cpus = sorted(os.sched_getaffinity(0))[:args.cores]
     require(len(cpus) == args.cores, "not enough allowed CPUs; explicitly use --cores 1 if needed")
@@ -123,9 +129,19 @@ def main():
             return proc, log
 
         try:
-            with socket.socket() as reservation:
-                reservation.bind(("127.0.0.1", 0))
-                port = reservation.getsockname()[1]
+            if args.ntcp_loopback:
+                address, port = "198.18.0.1", 4420
+                status = tmp / "ntcp-status.json"
+                (tmp / "ntcp.json").write_text(json.dumps({
+                    "io": "loopback-pair", "address": address, "owners": args.cores,
+                    "peer": "198.18.0.2", "prefix_len": 24, "mtu": 1500, "max_connections": 64,
+                    "status": str(status)}))
+                env["NTCP_MUX_CONFIG"] = str(tmp / "ntcp.json")
+            else:
+                address = "127.0.0.1"
+                with socket.socket() as reservation:
+                    reservation.bind((address, 0))
+                    port = reservation.getsockname()[1]
             nqn = "nqn.2016-06.io.spdk:stackbench-smoke"
             def call(method, **params):
                 return {"method": method, "params": params}
@@ -139,12 +155,13 @@ def main():
                     call("nvmf_create_subsystem", nqn=nqn, serial_number="STACKBENCHSMOKE", allow_any_host=True),
                     call("nvmf_subsystem_add_ns", nqn=nqn, namespace={"bdev_name": "Malloc0"}),
                     call("nvmf_subsystem_add_listener", nqn=nqn, listen_address={
-                        "trtype": "TCP", "adrfam": "IPv4", "traddr": "127.0.0.1", "trsvcid": str(port)})]}]}
+                        "trtype": "TCP", "adrfam": "IPv4", "traddr": address, "trsvcid": str(port)})]}]}
             (tmp / "config.json").write_text(json.dumps(config))
             target_program = str(helpers / "spdk_external_eal") if args.external_eal else "nvmf_tgt_userspace"
             target, log = launch("target", [target_program, "--no-pci", "--mem-size", str(max(256, 128 + 64 * args.cores)),
                 "--lcores", lcores, "--env-context=--no-huge --legacy-mem", "--iova-mode", "va", "--num-trace-entries", "0",
-                "--disable-cpumask-locks", "--rpc-socket", str(tmp / "rpc.sock"), "--config", str(tmp / "config.json")])
+                "--disable-cpumask-locks", "--rpc-socket", str(tmp / "rpc.sock"), "--config", str(tmp / "config.json"),
+                *(["--owners", str(args.cores)] if args.ntcp_loopback else [])])
             deadline = time.monotonic() + 20
             while True:
                 log.seek(0)
@@ -155,6 +172,10 @@ def main():
                 time.sleep(0.05)
             ready("target")
             require(rpc(tmp / "rpc.sock", "nvmf_get_subsystems"), "target has no NVMe subsystems")
+            if args.ntcp_loopback:
+                members = json.loads(status.read_text())["members"][:args.cores]
+                require(all(m["state"] == "running" and port in m["listening"] for m in members),
+                        f"not every ntcp owner runs and listens on {port}: {members}")
             if not args.startup_only:
                 address = {"trtype": "TCP", "adrfam": "IPv4", "traddr": "127.0.0.1",
                            "trsvcid": str(port)}
@@ -262,6 +283,11 @@ def main():
                 print(f"NVMe/TCP utcp: read {bdev['bytes_read']} bytes, wrote {bdev['bytes_written']} bytes")
             target.send_signal(signal.SIGINT)
             require(target.wait(timeout=10) == 0, "target shutdown failed")
+            if args.ntcp_loopback:
+                members = json.loads(status.read_text())["members"][:args.cores]
+                require(all(m["state"] == "finished" and m["counters"] is not None for m in members),
+                        f"not every ntcp owner finished: {members}")
+                print(f"ntcp loopback-pair: {args.cores} owners finished, target exit 0")
             if args.external_eal:
                 log.seek(0)
                 require("External EAL postinit/ownership/cleanup: PASS" in log.read(),
