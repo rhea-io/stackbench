@@ -37,12 +37,16 @@ NTCP_DEFERRED_FLUSH = (
     "later writes wait for the owner's next epoll_wait, sync, shutdown, close or blocking wait. An owner "
     "serving several ready connections in one pass sends the replies after the first only once the rest "
     "of that pass's work is done. Linux's send() transmits each reply before it returns.")
+# ntcp's owners busy-poll the CPUs they share with the application's other threads (observe.py's colocation).
+NTCP_SHARED_CPU_WAKEUPS = ("ntcp's busy-polling owners pay for every wakeup of application threads sharing their "
+                           "CPUs (e.g. Manticore's Timer, ~1 wake/request).")
 # What every case on a stack records of how the stack works, beside its results.
 KNOWN_LIMITATIONS = {stack: () for stack in STACKS} | {
     "ntcp": ("ntcp makes protocol progress (ACKs, retransmits, window updates, timers) only inside calls into the "
              "stack. While an owner thread computes without calling in, these are delayed by the length of that "
              "computation.",
-             NTCP_DEFERRED_FLUSH),
+             NTCP_DEFERRED_FLUSH,
+             NTCP_SHARED_CPU_WAKEUPS),
 }
 
 # Diagnostics a run may select (run.py --diagnostic NAME): each a labelled

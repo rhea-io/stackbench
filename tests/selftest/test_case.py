@@ -326,7 +326,8 @@ class NtcpStatusTest(CaseTestBase):
         self.assertEqual(record["diagnostic"], stacks.NTCP_IMMEDIATE_FLUSH)
         self.assertEqual((record["native"]["diagnostic"], record["native"]["flush"]),
                          (stacks.NTCP_IMMEDIATE_FLUSH, "immediate"))
-        self.assertEqual(record["known_limitations"], [stacks.KNOWN_LIMITATIONS["ntcp"][0]])
+        self.assertEqual(record["known_limitations"], [stacks.KNOWN_LIMITATIONS["ntcp"][0],
+                                                       stacks.NTCP_SHARED_CPU_WAKEUPS])
         status = record["server_status"]["status"]
         self.assertEqual(status["flush"], "immediate")
         self.assertEqual({m["snapshot"]["shim"]["deferred_writes"] for m in status["members"]}, {0})

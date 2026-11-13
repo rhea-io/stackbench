@@ -31,7 +31,8 @@ repetitions, the valid ones, and the median, min and max over the valid ones
 of throughput and latency percentiles, and `by_placement`: the same per
 `placement` mark of its repetitions (a StackHook's, e.g. observe.py's; None
 without one), with PLACEMENT_METRICS; both with the server's CPU time per completed request where the
-Observer (observe.py) marked it. Every open-loop point says where its
+Observer (observe.py) marked it, the summary also with the other threads' run time on the owners' CPUs per
+request and the owners' involuntary switches per second and per request. Every open-loop point says where its
 rate came from: `rate_source` "case-peak" or "fixed".
 
 Every run is judged from Xylem's JSON (its verdict, validity checks,
@@ -98,12 +99,16 @@ MAX_REPEATS = 10
 # The closed-loop concurrencies of SWEEP, those settings()["repeats_at"] may repeat more often.
 CLOSED_LOOP_CONCURRENCIES = tuple(c for p, c in SWEEP if p == CLOSED_LOOP)
 # What the results' summary gives the median, min and max of.
-SUMMARY_METRICS = ("throughput_rps", "p50_us", "p99_us", "p999_us", "server_cpu_us_per_request")
+SUMMARY_METRICS = ("throughput_rps", "p50_us", "p99_us", "p999_us", "server_cpu_us_per_request",
+                   "colocated_ns_per_request", "owner_involuntary_switches_per_second",
+                   "owner_involuntary_switches_per_request")
 # ... and per placement of a point's repetitions.
 PLACEMENT_METRICS = ("throughput_rps", "p99_us", "server_cpu_us_per_request")
-# Of those, the marks of a StackHook (observe.py's Observer: the server's CPU time per completed request),
-# which a sweep without that hook has on none of its points.
-HOOK_METRICS = ("server_cpu_us_per_request",)
+# Of those, the marks of a StackHook (observe.py's Observer: the server's CPU time per completed request,
+# the run time of other threads on the owners' CPUs per request, the owners' involuntary switches), which a
+# sweep without that hook has on none of its points.
+HOOK_METRICS = ("server_cpu_us_per_request", "colocated_ns_per_request", "owner_involuntary_switches_per_second",
+                "owner_involuntary_switches_per_request")
 # An open loop's room for requests in flight (connections x requests per connection) over those it
 # keeps in flight (rate x latency).
 OPEN_LOOP_HEADROOM = 4

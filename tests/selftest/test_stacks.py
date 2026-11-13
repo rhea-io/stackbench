@@ -45,6 +45,8 @@ class OwnerRuleTest(unittest.TestCase):
         self.assertEqual([stacks.native_owners("ntcp", n) for n in (1, 2, 4)], [1, 2, 4])
         self.assertEqual(stacks.roles("ntcp", 4)["target"], [0, 1, 2, 3])
         self.assertIn("only inside calls into the stack", stacks.KNOWN_LIMITATIONS["ntcp"][0])
+        self.assertEqual(stacks.KNOWN_LIMITATIONS["ntcp"][1:], (stacks.NTCP_DEFERRED_FLUSH,
+                                                                stacks.NTCP_SHARED_CPU_WAKEUPS))
         self.assertEqual({s for s in TWELVE if stacks.KNOWN_LIMITATIONS[s]}, {"ntcp"})
         # a DPDK stack without a daemon or a kernel socket: its one owner on CPU 0
         self.assertIn("ntcp", stacks.DPDK)
@@ -232,7 +234,8 @@ class ConfigureTest(unittest.TestCase):
             native.configure("ntcp", 1, self.tmp, self.paths, "enp0s3", 5353, (), "eager")
         # the case records the limitations without the one the diagnostic lifts
         self.assertEqual(stacks.known_limitations("ntcp"), list(stacks.KNOWN_LIMITATIONS["ntcp"]))
-        self.assertEqual(stacks.known_limitations("ntcp", name), [stacks.KNOWN_LIMITATIONS["ntcp"][0]])
+        self.assertEqual(stacks.known_limitations("ntcp", name), [stacks.KNOWN_LIMITATIONS["ntcp"][0],
+                                                                  stacks.NTCP_SHARED_CPU_WAKEUPS])
         self.assertEqual(stacks.DIAGNOSTICS[name]["lifts"], (stacks.NTCP_DEFERRED_FLUSH,))
 
     def test_refusal_case_keeps_the_supported_native_owners(self):

@@ -54,6 +54,9 @@ TcpRetransSegs                  0         0.0
 TcpExtDelayedACKs               3         0.0
 TcpExtTCPPureAcks               {i}         0.0
 """
+# The colocation and switch marks of a point without an owner thread.
+UNOWNED = dict(colocated_ns_per_request=None, owner_involuntary_switches_per_second=None,
+               owner_involuntary_switches_per_request=None)
 QUIET = dict(received=0, transmitted=0, handed_off=0, handoffs_received=0, handoffs_dropped=0, redirected=0,
              redirects_dropped=0, listen_overflows=0, listen_drops=0, time_wait_connections=0, time_wait_overflows=0,
              retained_input=0, memory_throttled_writes=0, buffer_bytes=0, memory_pressure=False, memory_pressures=0,
@@ -61,14 +64,16 @@ QUIET = dict(received=0, transmitted=0, handed_off=0, handoffs_received=0, hando
              **{name: 0 for name in native.LOSS_COUNTERS})
 
 
-def task(root, pid, tid, comm, start, run, wait, cpu=3, affinity="0-8"):
+def task(root, pid, tid, comm, start, run, wait, cpu=3, affinity="0-8", voluntary=0, nonvoluntary=0):
     """A /proc/<pid>/task/<tid> of a thread as the kernel prints it."""
     directory = Path(root) / str(pid) / "task" / str(tid)
     directory.mkdir(parents=True, exist_ok=True)
     fields = ["S", "1", str(pid), str(pid), "0", "-1"] + ["0"] * 13 + [str(start)] + ["0"] * 16 + [str(cpu)] + ["0"] * 13
     (directory / "stat").write_text(f"{tid} ({comm}) {' '.join(fields)}\n")
     (directory / "schedstat").write_text(f"{run} {wait} {run // 1000}\n")
-    (directory / "status").write_text(f"Name:\t{comm}\nCpus_allowed:\tff\nCpus_allowed_list:\t{affinity}\n")
+    (directory / "status").write_text(f"Name:\t{comm}\nCpus_allowed:\tff\nCpus_allowed_list:\t{affinity}\n"
+                                      f"voluntary_ctxt_switches:\t{voluntary}\n"
+                                      f"nonvoluntary_ctxt_switches:\t{nonvoluntary}\n")
     return directory
 
 
@@ -87,13 +92,14 @@ class ProcTest(unittest.TestCase):
     def test_threads_and_their_window(self):
         # a comm with spaces and parentheses, as the kernel allows
         task(self.tmp, 100, 100, "searchd", 50, 1000, 10)
-        task(self.tmp, 100, 101, "work (1) x", 60, 5000, 20, cpu=1, affinity="1")
+        task(self.tmp, 100, 101, "work (1) x", 60, 5000, 20, cpu=1, affinity="1", voluntary=7, nonvoluntary=2)
         task(self.tmp, 100, 102, "gone", 70, 7000, 30)
         before = observe.threads(self.tmp, [100, 999])
         self.assertEqual(before[(100, 101, 60)], dict(pid=100, tid=101, start=60, comm="work (1) x", cpu=1,
-                                                      affinity="1", run_ns=5000, wait_ns=20, timeslices=5))
+                                                      affinity="1", run_ns=5000, wait_ns=20, timeslices=5,
+                                                      voluntary_switches=7, nonvoluntary_switches=2))
         task(self.tmp, 100, 100, "searchd", 50, 4000, 15, affinity="0-3")
-        task(self.tmp, 100, 101, "work (1) x", 60, 9000, 120, cpu=2, affinity="1")
+        task(self.tmp, 100, 101, "work (1) x", 60, 9000, 120, cpu=2, affinity="1", voluntary=19, nonvoluntary=5)
         shutil.rmtree(self.tmp / "100/task/102")
         # tid 103 is new; tid 102 came back as another thread (another start)
         task(self.tmp, 100, 103, "new", 80, 300, 3)
@@ -105,6 +111,16 @@ class ProcTest(unittest.TestCase):
         self.assertEqual((rows[0]["affinity"], rows[0]["affinity_before"]), ("0-3", "0-8"))
         self.assertEqual(rows[1]["cpu"], 2)
         self.assertNotIn("affinity_before", rows[1])
+        # the context switches grown; a thread seen on another CPU at the beginning says which
+        self.assertEqual((rows[1]["voluntary_switches"], rows[1]["nonvoluntary_switches"], rows[1]["cpu_before"]),
+                         (12, 3, 1))
+        self.assertNotIn("cpu_before", rows[0])
+
+    def test_a_thread_status_without_context_switches_is_refused(self):
+        directory = task(self.tmp, 1, 1, "x", 1, 1, 1)
+        (directory / "status").write_text("Name:\tx\nCpus_allowed_list:\t0\nvoluntary_ctxt_switches:\t1\n")
+        with self.assertRaisesRegex(Failure, "no context switches in its status"):
+            observe.threads(self.tmp, [1])
 
     def test_a_thread_that_is_there_must_be_readable(self):
         (task(self.tmp, 1, 1, "x", 1, 1, 1) / "schedstat").unlink()
@@ -333,8 +349,8 @@ class HooksTest(unittest.TestCase):
         # the server CPUs 0 and 1: CPU 1's 5 user and 3 system ticks over 500 requests
         hz = os.sysconf("SC_CLK_TCK")
         self.assertEqual((marks, deviations, fields["client"]["bound"]),
-                         (dict(client_bound=False, placement=None, server_cpu_us_per_request=8e6 / hz / 500), [],
-                          False))
+                         (dict(client_bound=False, placement=None, server_cpu_us_per_request=8e6 / hz / 500,
+                               **UNOWNED), [], False))
         # searchd alone: no owner thread to place the load by
         self.assertEqual(fields["placement"], dict(by="owner_threads", signature=None, unknown=observe.NO_OWNER_THREAD))
         (row,) = fields["threads"]
@@ -403,7 +419,7 @@ class HooksTest(unittest.TestCase):
         _, marks, deviations = observer.complete(fields, dict(completed=0, concurrency=1, connections=1,
                                                               mode="closed-loop"))
         self.assertEqual(fields["client_tcp"]["per_request"], dict.fromkeys(observe.PER_REQUEST))
-        self.assertEqual(marks, dict(client_bound=True, placement=None, server_cpu_us_per_request=None))
+        self.assertEqual(marks, dict(client_bound=True, placement=None, server_cpu_us_per_request=None, **UNOWNED))
         self.assertEqual(deviations, [dict(phase="window", kind="client_bound", cpu=2, busy=90 / 91, by="ticks")])
         self.assertEqual((fields["client"]["bound"], fields["client"]["threshold"]), (True, observe.CLIENT_BOUND))
 
@@ -417,7 +433,7 @@ class HooksTest(unittest.TestCase):
         _, marks, deviations = observer.complete(fields, dict(completed=10, concurrency=1, connections=1,
                                                               mode="poisson"))
         # not client_bound, but placed like a closed loop's point
-        self.assertEqual((marks, deviations), (dict(placement=None, server_cpu_us_per_request=0.0), []))
+        self.assertEqual((marks, deviations), (dict(placement=None, server_cpu_us_per_request=0.0, **UNOWNED), []))
         self.assertEqual(fields["placement"], dict(by="owner_threads", signature=None, unknown=observe.NO_OWNER_THREAD))
         client = fields["client"]
         self.assertEqual((client["bound"], client["threshold"], client["load"]), (None, None, [2]))
@@ -444,13 +460,94 @@ class HooksTest(unittest.TestCase):
         for mode, expected in (("closed-loop", dict(client_bound=False)), ("poisson", {})):
             with self.subTest(mode=mode):
                 _, marks, _ = observer.complete(fields, dict(completed=10, concurrency=1, connections=1, mode=mode))
-                self.assertEqual(marks, dict(expected, placement="3/5 active", server_cpu_us_per_request=0.0))
+                # the Timer ran on CPU 3, no owner's; no owner was preempted
+                self.assertEqual(marks, dict(expected, placement="3/5 active", server_cpu_us_per_request=0.0,
+                                             colocated_ns_per_request=0.0, owner_involuntary_switches_per_second=0.0,
+                                             owner_involuntary_switches_per_request=0.0))
                 placement = fields["placement"]
                 self.assertEqual((placement["by"], placement["threshold"], placement["active"]),
                                  ("owner_threads", observe.ACTIVE_OWNER, ["owner_0", "owner_2", "owner_3"]))
                 self.assertEqual(placement["threads"]["9"], dict(comm="owner_1", share=0.099, state="kept"))
                 self.assertEqual(placement["threads"]["12"]["state"], "disappeared")
                 json.dumps(fields)
+
+    def test_what_ran_beside_the_owners_on_their_cpus_and_the_threads_switches(self):
+        # target CPUs 0 and 1, a 10 s window of 1000 requests: owner_0 and owner_1, the Timer moving from CPU 0
+        # to 1 and waking once per request, work_0 on CPU 1, stats off them on CPU 5, one thread moving onto
+        # CPU 0 and one off CPU 1, work_1 appearing on CPU 0, and one disappearing from CPU 0
+        self.ctx.native = {}
+        ms = 10 ** 6
+        # (tid, comm, CPU, run ns, voluntary and nonvoluntary switches)
+        begin = ((8, "owner_0", 0, 0, 0, 5), (9, "owner_1", 1, 0, 0, 1), (13, "Timer", 0, 0, 100, 0),
+                 (14, "work_0", 1, 0, 10, 0), (15, "stats", 5, 0, 0, 0), (16, "gone", 0, 5 * ms, 0, 0),
+                 (17, "mover", 5, 0, 0, 0), (18, "leaver", 1, 0, 0, 0))
+        end = ((8, "owner_0", 0, 9000 * ms, 0, 25), (9, "owner_1", 1, 8000 * ms, 0, 31), (13, "Timer", 1, 3 * ms, 1100, 0),
+               (14, "work_0", 1, 2 * ms, 60, 4), (15, "stats", 5, 7 * ms, 0, 0), (17, "mover", 0, ms, 0, 0),
+               (18, "leaver", 6, 4 * ms, 0, 0), (19, "work_1", 0, ms // 2, 3, 0))
+        for tid, comm, cpu, run, voluntary, nonvoluntary in begin:
+            task(self.proc, 7, tid, comm, 1, run, 0, cpu=cpu, voluntary=voluntary, nonvoluntary=nonvoluntary)
+        observer = observe.Observer(FakeSystem(self.tmp, [7]), CLIENT_PCI)
+        state = observer.begin(self.ctx, "w")
+        for tid, comm, cpu, run, voluntary, nonvoluntary in end:
+            task(self.proc, 7, tid, comm, 1, run, 0, cpu=cpu, voluntary=voluntary, nonvoluntary=nonvoluntary)
+        shutil.rmtree(self.proc / "7/task/16")
+        fields, problems = observer.end(self.ctx, "w", state)
+        fields["seconds"] = 10.0
+        _, marks, _ = observer.complete(fields, dict(completed=1000, concurrency=1, connections=1, mode="poisson"))
+        # by the CPU each ran on last: CPU 0 the mover (moved there) and work_1, CPU 1 the Timer (moved there)
+        # and work_0; not the owners, stats, the leaver or searchd on CPU 3; the one gone counts nothing
+        colocation = fields["colocation"]
+        self.assertEqual(colocation, dict(
+            by="last_cpu", target=[0, 1], completed=1000, owners=["owner_0", "owner_1"], cpus={
+                "0": dict(ns=3 * ms // 2, migrated_ns=ms, threads=[dict(tid=17, comm="mover", run_ns=ms),
+                                                                    dict(tid=19, comm="work_1", run_ns=ms // 2)]),
+                "1": dict(ns=5 * ms, migrated_ns=3 * ms, threads=[dict(tid=13, comm="Timer", run_ns=3 * ms),
+                                                                   dict(tid=14, comm="work_0", run_ns=2 * ms)])},
+            ns=13 * ms // 2, migrated_ns=4 * ms, ns_per_request=6500.0,
+            migrated=[dict(tid=13, comm="Timer", cpu_before=0, cpu=1, run_ns=3 * ms),
+                      dict(tid=17, comm="mover", cpu_before=5, cpu=0, run_ns=ms),
+                      dict(tid=18, comm="leaver", cpu_before=1, cpu=6, run_ns=4 * ms)],
+            unaccounted=[dict(tid=16, comm="gone", cpu=0)]))
+        # the Timer wakes once per request; the owners were preempted 20 and 30 times
+        switches = fields["switches"]
+        self.assertEqual(switches["by_comm"]["Timer"], dict(owner=False, threads=1, wakes=1000, nonvoluntary=0,
+                                                           wakes_per_request=1.0, switches_per_request=1.0))
+        self.assertEqual(switches["by_comm"]["work_0"], dict(owner=False, threads=1, wakes=50, nonvoluntary=4,
+                                                            wakes_per_request=0.05, switches_per_request=0.054))
+        self.assertEqual(switches["by_comm"]["work_1"]["wakes"], 3)
+        self.assertTrue(switches["by_comm"]["owner_0"]["owner"])
+        self.assertNotIn("gone", switches["by_comm"])
+        self.assertEqual(switches["unaccounted"], [dict(tid=16, comm="gone", cpu=0)])
+        self.assertEqual(switches["owners"], dict(threads={"8": dict(comm="owner_0", nonvoluntary=20),
+                                                           "9": dict(comm="owner_1", nonvoluntary=30)},
+                                                  nonvoluntary=50, nonvoluntary_per_second=5.0,
+                                                  nonvoluntary_per_request=0.05))
+        self.assertEqual({name: marks[name] for name in UNOWNED},
+                         dict(colocated_ns_per_request=6500.0, owner_involuntary_switches_per_second=5.0,
+                              owner_involuntary_switches_per_request=0.05))
+        # no completed request: nothing per request, the times and switches stay
+        observer.complete(fields, dict(completed=0, concurrency=1, connections=1, mode="poisson"))
+        self.assertEqual((fields["colocation"]["ns"], fields["colocation"]["ns_per_request"]), (13 * ms // 2, None))
+        self.assertEqual((fields["switches"]["owners"]["nonvoluntary_per_second"],
+                          fields["switches"]["owners"]["nonvoluntary_per_request"],
+                          fields["switches"]["by_comm"]["Timer"]["wakes_per_request"]), (5.0, None, None))
+        json.dumps(fields)
+
+    def test_without_an_owner_thread_nothing_is_colocated_but_the_switches_are_counted(self):
+        # stock searchd, or a server whose owners have no names of their own
+        self.ctx.native = {}
+        task(self.proc, 7, 13, "Timer", 1, 0, 0, cpu=0, voluntary=4)
+        observer = observe.Observer(FakeSystem(self.tmp, [7]), CLIENT_PCI)
+        state = observer.begin(self.ctx, "w")
+        task(self.proc, 7, 13, "Timer", 1, 10 ** 6, 0, cpu=0, voluntary=14)
+        fields, _ = observer.end(self.ctx, "w", state)
+        _, marks, _ = observer.complete(fields, dict(completed=10, concurrency=1, connections=1, mode="poisson"))
+        self.assertEqual(fields["colocation"], dict(by="last_cpu", target=[0, 1], completed=10, ns=None,
+                                                    ns_per_request=None, unknown=observe.NO_OWNER_THREAD))
+        self.assertEqual(fields["switches"]["by_comm"]["Timer"]["wakes_per_request"], 1.0)
+        self.assertEqual(fields["switches"]["owners"], dict(threads={}, nonvoluntary=None, nonvoluntary_per_second=None,
+                                                             nonvoluntary_per_request=None))
+        self.assertEqual({name: marks[name] for name in UNOWNED}, UNOWNED)
 
     def test_the_placement_of_an_ntcp_window_by_its_connections_per_owner(self):
         rows = [dict(tid=8, comm="owner_0", run_ns=10 ** 10, state="kept")]
@@ -502,7 +599,8 @@ class HooksTest(unittest.TestCase):
         observer, (fields, _) = self.observe(FakeSystem(self.tmp, [7]))
         _, marks, _ = observer.complete(fields, dict(completed=10, concurrency=1, connections=1, mode="closed-loop",
                                                      placement="3-2-2-1"))
-        self.assertEqual(marks, dict(client_bound=False, placement_threads=None, server_cpu_us_per_request=0.0))
+        self.assertEqual(marks, dict(client_bound=False, placement_threads=None, server_cpu_us_per_request=0.0,
+                                     **UNOWNED))
         self.assertEqual((fields["placement"]["by"], fields["placement"]["signature"]), ("marked", "3-2-2-1"))
 
     def test_a_client_vf_without_irqs_is_a_problem(self):

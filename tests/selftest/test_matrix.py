@@ -462,6 +462,7 @@ class MatrixTest(unittest.TestCase):
             # The shim is configured with the diagnostic's flush mode, and its known limitation is lifted.
             self.assertEqual((guest["native"]["diagnostic"], guest["native"]["flush"]), (name, "immediate"))
             self.assertNotIn(stacks.NTCP_DEFERRED_FLUSH, guest["known_limitations"])
+            self.assertIn(stacks.NTCP_SHARED_CPU_WAKEUPS, guest["known_limitations"])
             self.assertEqual(next(c for c in manifest["cases"] if c["name"] == listed["name"])
                              ["guest"]["case"]["diagnostic"], name)
         self.assertEqual({c["diagnostic"] for c in summary["cases"]}, {name})
@@ -480,7 +481,9 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual((self.out("plan.json")["diagnostic"], self.out("summary.json")["diagnostic"]), (None, None))
         guest = self.out("cases", "ntcp-1", "guest/case.json")
         self.assertEqual((guest["diagnostic"], guest["native"]["flush"]), (None, "deferred"))
+        self.assertEqual(guest["known_limitations"], list(stacks.KNOWN_LIMITATIONS["ntcp"]))
         self.assertIn(stacks.NTCP_DEFERRED_FLUSH, guest["known_limitations"])
+        self.assertIn(stacks.NTCP_SHARED_CPU_WAKEUPS, guest["known_limitations"])
         self.assertIsNone(self.out("cases", "ntcp-1", "case.json")["diagnostic"])
 
     def test_a_diagnostic_is_refused_for_stacks_it_does_not_change(self):

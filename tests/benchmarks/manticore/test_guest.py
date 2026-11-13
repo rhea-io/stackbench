@@ -1341,6 +1341,13 @@ class WholeCaseTest(unittest.TestCase):
         # the server's CPU time per request: the fake guest's /proc/stat stands still
         self.assertEqual((point.pop("server_cpu_us_per_request"), observed["server_cpu"]["cpus"],
                           observed["server_cpu"]["target"]), (0.0, list(range(9)), [0]))
+        # what ran beside the owner on its CPU and the owner's preemptions: the fake searchd's real threads,
+        # whatever the host does to them
+        marks = {name: point.pop(name) for name in ("colocated_ns_per_request", "owner_involuntary_switches_per_second",
+                                                    "owner_involuntary_switches_per_request")}
+        self.assertTrue(all(value is not None and value >= 0 for value in marks.values()), marks)
+        self.assertEqual((observed["colocation"]["target"], observed["colocation"]["owners"]), ([0], ["owner_0"]))
+        self.assertEqual(list(observed["switches"]["owners"]["threads"].values())[0]["comm"], "owner_0")
         # from the fake guest's idle /proc/stat and /proc/schedstat and its ss, whatever the host does
         self.assertEqual({cpu: row["busy"] for cpu, row in observed["client"]["cpus"].items()}, {"9": 0.0})
         self.assertEqual((observed["connections"]["exit_status"], observed["connections"]["flows"]), (0, []))

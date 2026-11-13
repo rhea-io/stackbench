@@ -27,7 +27,12 @@ ntcp's connections as a cross-check (placed()). Each point, either mode, also ge
 time per completed request (server_cpu()): the user, system, irq and softirq ticks (SERVER_CPU_FIELDS) of
 every server CPU (stacks.roles server, the target CPUs among them) in microseconds, divided by its
 completed requests, as the point's `server_cpu_us_per_request`, with the same split into the target
-CPUs and the other server CPUs and each CPU's time in its "server_cpu".
+CPUs and the other server CPUs and each CPU's time in its "server_cpu". Beside it what ran with the
+owners on their CPUs (colocation()): the run time of every server thread that is not an owner on each
+target CPU, by the CPU each ran on last, per completed request as `colocated_ns_per_request` (None where
+no thread is an owner by name); and each thread's context switches from its status (switches()): the
+wakes (voluntary switches) and switches per request of each comm, and the owners' nonvoluntary switches
+per second and per request (`owner_involuntary_switches_per_second` and `_per_request`).
 
 NtcpCounters (ntcp; the point record's "stack"): an owner counter snapshot at both
 boundaries (stacks.native.snapshot), the per-owner deltas of every counter and refusal, and
@@ -96,6 +101,11 @@ SNAPSHOT_POLL = 0.02
 # run to count as active in its placement.
 OWNER_THREAD = re.compile(r"owner_\d+")
 ACTIVE_OWNER = 0.1
+# A thread's context switches in its /proc/<pid>/task/<tid>/status (<kind>_ctxt_switches): a voluntary one
+# is the thread blocking, so each is one wake of it; a nonvoluntary one is the scheduler preempting it.
+SWITCHES = ("voluntary", "nonvoluntary")
+# A thread's counts a window grows.
+COUNTED = ("run_ns", "wait_ns", "timeslices", *(f"{kind}_switches" for kind in SWITCHES))
 # Why the owner threads tell nothing on any other server.
 NO_OWNER_THREAD = "no thread named owner_<k>: only Manticore's socket-mux owners are; elsewhere a hook's placement stands"
 IPV4 = re.compile(r"(\d+\.\d+\.\d+\.\d+):(\d+)")
@@ -179,7 +189,7 @@ def busy(ticks, schedstat, seconds):
 def thread(task):
     """One thread from its /proc/<pid>/task/<tid> directory: tid, start (clock ticks after
     boot), comm, last CPU, affinity (Cpus_allowed_list), schedstat's run_ns, wait_ns and
-    timeslices; None if it is gone."""
+    timeslices, its status's voluntary and nonvoluntary context switches; None if it is gone."""
     try:
         stat = (task / "stat").read_text()
         schedstat = (task / "schedstat").read_text().split()
@@ -190,10 +200,13 @@ def thread(task):
         return None
     fields = stat[stat.rindex(")") + 2:].split()
     affinity = re.search(r"^Cpus_allowed_list:\s*(\S+)$", status, re.M)
+    switches = {name: re.search(rf"^{name}_ctxt_switches:\s*(\d+)$", status, re.M) for name in SWITCHES}
     require(affinity is not None and len(schedstat) == 3, f"{task}: no affinity or schedstat")
+    require(None not in switches.values(), f"{task}: no context switches in its status")
     return dict(tid=int(task.name), start=int(fields[19]), comm=stat[stat.index("(") + 1:stat.rindex(")")],
                 cpu=int(fields[36]), affinity=affinity.group(1), run_ns=int(schedstat[0]),
-                wait_ns=int(schedstat[1]), timeslices=int(schedstat[2]))
+                wait_ns=int(schedstat[1]), timeslices=int(schedstat[2]),
+                **{f"{name}_switches": int(match.group(1)) for name, match in switches.items()})
 
 
 def threads(proc, pids):
@@ -212,15 +225,18 @@ def threads(proc, pids):
 
 
 def thread_deltas(before, after):
-    """Each thread's window: run_ns, wait_ns and timeslices grown, its comm, last CPU and
-    affinity at the end (`kept`); a thread that `appeared` counts from its start, one that
-    `disappeared` keeps what it was at the beginning."""
+    """Each thread's window: run_ns, wait_ns, timeslices and context switches grown, its comm,
+    last CPU and affinity at the end (`kept`, with `cpu_before` and `affinity_before` where they
+    changed); a thread that `appeared` counts from its start, one that `disappeared` keeps what it
+    was at the beginning."""
     rows = []
     for key in sorted(set(before) | set(after)):
         old, new = before.get(key), after.get(key)
         row = dict(new or old, state="kept" if old and new else "appeared" if new else "disappeared")
         if old and new:
-            row.update({name: new[name] - old[name] for name in ("run_ns", "wait_ns", "timeslices")})
+            row.update({name: new[name] - old[name] for name in COUNTED})
+            if old["cpu"] != new["cpu"]:
+                row["cpu_before"] = old["cpu"]
             if old["affinity"] != new["affinity"]:
                 row["affinity_before"] = old["affinity"]
         rows.append(row)
@@ -397,13 +413,21 @@ class Observer(load.StackHook):
         """The client's TCP segments per completed request and the busy fraction of each load CPU;
         in a closed loop, one at least CLIENT_BOUND busy marks the point client_bound, a deviation
         of its window. An open loop's point is not marked so (client bound None, no threshold).
-        Either's placement marks are placed()'s, and its server_cpu_us_per_request server_cpu()'s."""
+        Either's placement marks are placed()'s, its server_cpu_us_per_request server_cpu()'s, its
+        colocated_ns_per_request colocation()'s and its owner_involuntary_switches_per_second and
+        _per_request switches()'s."""
         completed = point["completed"]
         counters = fields["client_tcp"]["counters"]
         fields["client_tcp"]["per_request"] = {name: counters[name] / completed if completed else None
                                                for name in PER_REQUEST}
         fields["server_cpu"] = server_cpu(fields, completed)
-        cpu_marks = dict(server_cpu_us_per_request=fields["server_cpu"]["us_per_request"]["total"])
+        fields["colocation"] = colocation(fields, completed)
+        fields["switches"] = switches(fields, completed)
+        owners = fields["switches"]["owners"]
+        cpu_marks = dict(server_cpu_us_per_request=fields["server_cpu"]["us_per_request"]["total"],
+                         colocated_ns_per_request=fields["colocation"]["ns_per_request"],
+                         owner_involuntary_switches_per_second=owners["nonvoluntary_per_second"],
+                         owner_involuntary_switches_per_request=owners["nonvoluntary_per_request"])
         client = fields["client"]
         require(point["mode"] in (load.CLOSED_LOOP, load.POISSON), f"a point of mode {point['mode']!r}")
         closed = point["mode"] == load.CLOSED_LOOP
@@ -438,6 +462,82 @@ def server_cpu(fields, completed):
     return dict(fields=list(SERVER_CPU_FIELDS), by="ticks", cpus=server, target=target, other=other,
                 per_cpu_us=per_cpu, us=us, completed=completed,
                 us_per_request={name: value / completed if completed else None for name, value in us.items()})
+
+
+def counted(rows):
+    """Of thread rows (Observer.end()'s "threads"): those whose window counts are known (kept or
+    appeared), and those that disappeared in it, whose counts after the beginning are unknown, as
+    [dict(tid, comm, cpu)] (its CPU at the beginning)."""
+    known = [row for row in rows if row["state"] != "disappeared"]
+    gone = [dict(tid=row["tid"], comm=row["comm"], cpu=row["cpu"]) for row in rows if row["state"] == "disappeared"]
+    return known, gone
+
+
+def colocation(fields, completed):
+    """What ran beside the owners on their CPUs over a window, from Observer.end()'s `fields`: the run
+    time of every server thread that is not an owner (OWNER_THREAD) on each target CPU, attributed to
+    the CPU it ran on last (`by` "last_cpu": a window's threads are read at its two boundaries only, so
+    one that migrated in between is put on its CPU at the end). Each target CPU's `ns`, its `threads`
+    and, of its ns, `migrated_ns`: those of threads seen on another CPU at the beginning (`migrated`
+    lists every such thread that either CPU of is a target one); their sum `ns` and `ns_per_request` over
+    `completed`. A thread that disappeared in the window counts nothing (its run time after the beginning
+    is unknown) and is listed in `unaccounted`. Without an owner thread, which server threads are owners
+    is unknown: no times, `unknown` says why."""
+    target = fields["server"]["target"]
+    rows, gone = counted(fields["threads"])
+    record = dict(by="last_cpu", target=target, completed=completed, ns=None, ns_per_request=None)
+    if not any(OWNER_THREAD.fullmatch(row["comm"]) for row in fields["threads"]):
+        return dict(record, unknown=NO_OWNER_THREAD)
+    others = [row for row in rows if not OWNER_THREAD.fullmatch(row["comm"])]
+    cpus = {str(cpu): dict(ns=0, migrated_ns=0, threads=[]) for cpu in target}
+    migrated = []
+    for row in others:
+        moved = "cpu_before" in row
+        if moved and (row["cpu_before"] in target or row["cpu"] in target):
+            migrated.append(dict(tid=row["tid"], comm=row["comm"], cpu_before=row["cpu_before"], cpu=row["cpu"],
+                                 run_ns=row["run_ns"]))
+        if row["cpu"] not in target or not row["run_ns"]:
+            continue
+        entry = cpus[str(row["cpu"])]
+        entry["ns"] += row["run_ns"]
+        entry["migrated_ns"] += row["run_ns"] if moved else 0
+        entry["threads"].append(dict(tid=row["tid"], comm=row["comm"], run_ns=row["run_ns"]))
+    ns = sum(entry["ns"] for entry in cpus.values())
+    return dict(record, owners=sorted(row["comm"] for row in fields["threads"] if OWNER_THREAD.fullmatch(row["comm"])),
+                cpus=cpus, ns=ns, migrated_ns=sum(entry["migrated_ns"] for entry in cpus.values()),
+                ns_per_request=ns / completed if completed else None, migrated=migrated,
+                unaccounted=[thread for thread in gone if not OWNER_THREAD.fullmatch(thread["comm"])])
+
+
+def switches(fields, completed):
+    """The server threads' context switches over a window, from Observer.end()'s `fields`: per comm
+    (`by_comm`) its threads, voluntary switches (`wakes`: each is the thread blocking until a wake) and
+    nonvoluntary ones, whether those are owners (OWNER_THREAD), and the wakes and switches per one of
+    `completed` requests; the owners' (`owners`) nonvoluntary switches, each owner's, their sum and that
+    per second of the window and per request (None without an owner thread, or without a request). A
+    thread that disappeared in the window counts nothing and is listed in `unaccounted`."""
+    rows, gone = counted(fields["threads"])
+
+    def per(value):
+        return value / completed if completed else None
+    by_comm = {}
+    for row in rows:
+        entry = by_comm.setdefault(row["comm"], dict(owner=bool(OWNER_THREAD.fullmatch(row["comm"])), threads=0,
+                                                     wakes=0, nonvoluntary=0))
+        entry["threads"] += 1
+        entry["wakes"] += row["voluntary_switches"]
+        entry["nonvoluntary"] += row["nonvoluntary_switches"]
+    for entry in by_comm.values():
+        entry.update(wakes_per_request=per(entry["wakes"]),
+                     switches_per_request=per(entry["wakes"] + entry["nonvoluntary"]))
+    owners = {str(row["tid"]): dict(comm=row["comm"], nonvoluntary=row["nonvoluntary_switches"])
+              for row in rows if OWNER_THREAD.fullmatch(row["comm"])}
+    total = sum(owner["nonvoluntary"] for owner in owners.values()) if owners else None
+    return dict(by="status", completed=completed, seconds=fields["seconds"], by_comm=by_comm, unaccounted=gone,
+                owners=dict(threads=owners, nonvoluntary=total,
+                            nonvoluntary_per_second=None if total is None or not fields["seconds"]
+                            else total / fields["seconds"],
+                            nonvoluntary_per_request=None if total is None else per(total)))
 
 
 def placed(fields, point):

@@ -690,8 +690,10 @@ class SweepTest(unittest.TestCase):
                                           throughput_rps=dict(median=400.0, min=400.0, max=400.0),
                                           p50_us=dict(median=1, min=1, max=1), p99_us=dict(median=2, min=2, max=2),
                                           p999_us=dict(median=3, min=3, max=3),
-                                          # no Observer, no server CPU time per request
-                                          server_cpu_us_per_request=None,
+                                          # no Observer, no server CPU time per request, colocation or switches
+                                          server_cpu_us_per_request=None, colocated_ns_per_request=None,
+                                          owner_involuntary_switches_per_second=None,
+                                          owner_involuntary_switches_per_request=None,
                                           by_placement=[dict(placement=None, n=1, valid=1, windows=["a-poisson-32"],
                                                              throughput_rps=dict(median=400.0, min=400.0, max=400.0),
                                                              p99_us=dict(median=2, min=2, max=2),
@@ -786,7 +788,9 @@ class SweepTest(unittest.TestCase):
             def complete(self, fields, point):
                 cost = {1: 30.0, 2: 50.0, 3: 10.0}[point["repeat"]]
                 return fields, dict(placement="odd" if point["repeat"] % 2 else "even",
-                                    server_cpu_us_per_request=cost), []
+                                    server_cpu_us_per_request=cost, colocated_ns_per_request=cost * 100,
+                                    owner_involuntary_switches_per_second=cost / 10,
+                                    owner_involuntary_switches_per_request=None), []
         self.ctx.config["measure"] = load.settings(3)
         self.ctx.load_hook = Costing()
         self.outcomes["a-closed-loop-8-r3-window"] = (0, result(timed_out=1))
@@ -794,6 +798,11 @@ class SweepTest(unittest.TestCase):
         entry = self.results["summary"][1]
         self.assertEqual((entry["valid"], entry["server_cpu_us_per_request"]),
                          (2, dict(median=40.0, min=30.0, max=50.0)))
+        # the colocation and the owners' switches in the summary, not per placement
+        self.assertEqual((entry["colocated_ns_per_request"], entry["owner_involuntary_switches_per_second"],
+                          entry["owner_involuntary_switches_per_request"]),
+                         (dict(median=4000.0, min=3000.0, max=5000.0), dict(median=4.0, min=3.0, max=5.0), None))
+        self.assertNotIn("colocated_ns_per_request", entry["by_placement"][0])
         self.assertEqual([(e["placement"], e["server_cpu_us_per_request"]) for e in entry["by_placement"]],
                          [("odd", dict(median=30.0, min=30.0, max=30.0)), ("even", dict(median=50.0, min=50.0, max=50.0))])
 
