@@ -76,11 +76,16 @@ class LoopbackTest(unittest.TestCase):
                 stats = json.loads((out / "case/stats.json").read_text())
                 self.assertEqual((stats["backend"], len(stats["owners"])), ("linux", owners))
                 self.assertGreaterEqual(tfs["stats_totals"]["accepted"], 18)
+                # the owner core ended the owners and the backend
+                self.assertEqual((tfs["stop"]["signal"], tfs["stop"]["exit_status"]), ("SIGTERM", 0))
+                self.assertIn("tfs-owner: SIGTERM: owners and backend ended", tfs["stop"]["output"])
 
     def test_stock_serves_the_model(self):
         record, out = self.run_case("stock", ENV["stock"])
-        self.check_served(record, out)
+        tfs = self.check_served(record, out)
         self.assertFalse((out / "case/stats.json").exists())
+        # TF Serving dies of SIGTERM: recorded, not judged
+        self.assertEqual((tfs["stop"]["signal"], tfs["stop"]["exit_status"]), ("SIGTERM", -15))
 
     @unittest.skipUnless(ENV["dataset"], "needs TFS_DATASET")
     def test_validation_requests(self):

@@ -299,8 +299,14 @@ open(profile["output"]["file"], "w").write(json.dumps(result))
 """
 
 FAKE_SERVER = """#!{python}
-import json, os, socket, sys, time
+import json, os, signal, socket, sys, time
 from pathlib import Path
+# a socket-mux variant's owner core exits with a status on SIGTERM; None: the default action
+on_sigterm = {on_sigterm!r}
+if on_sigterm == "ignore":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+elif on_sigterm is not None:
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(on_sigterm))
 argv, env = sys.argv[1:], os.environ
 Path({argv_log!r}).write_text(json.dumps(dict(argv=argv, env={{k: v for k, v in env.items() if k.startswith("TFS_")}})))
 owners = int(env.get("TFS_ENGINE_OWNERS", "0"))
@@ -405,6 +411,9 @@ class CaseTest(unittest.TestCase):
         # the Predicts after both loads (FAKE_GRPCURL); with idle_until set, the last owner accepts
         # no connection until there were as many (FAKE_SERVER)
         self.calls, self.idle_until = self.tmp / "calls.log", None
+        # a socket-mux variant's exit status on SIGTERM, None (dies of it, as the stock binary) or
+        # "ignore"
+        self.sigterm_status = 0
         self.write(guest / "bin/tfs-grpcurl", FAKE_GRPCURL, serving=str(self.serving),
                    validation=str(self.validation), offset=0.0, loads=str(self.tmp / "loads.log"),
                    calls=str(self.calls))
@@ -425,7 +434,8 @@ class CaseTest(unittest.TestCase):
         variant = self.tmp / f"variant-{name}"
         self.write(variant / "bin/tensorflow_model_server", FAKE_SERVER, argv_log=str(self.tmp / f"{name}.argv"),
                    refuses=2 not in stacks.supported_owners(stack), backend=name, kernel=stack == "linux",
-                   serving=str(self.serving), calls=str(self.calls), idle_until=self.idle_until)
+                   serving=str(self.serving), calls=str(self.calls), idle_until=self.idle_until,
+                   on_sigterm=None if name == "stock" else self.sigterm_status)
         return str(variant)
 
     def run_case(self, name, flamegraph=False, config=None, budget=None, measure=False):
@@ -544,9 +554,42 @@ class CaseTest(unittest.TestCase):
                          dict(connections=4, limit=4, idle=[1]))
         self.assertEqual(len(self.calls.read_text().splitlines()), 4)
 
+    def stop_record(self, out):
+        return {k: v for k, v in json.loads((out / "case/tfs.json").read_text())["stop"].items() if k != "output"}
+
+    def test_a_socket_mux_variant_exits_0_on_sigterm(self):
+        record, out = self.run_case("linux-2")
+        self.assertTrue(record["passed"], json.dumps(record, indent=2)[-3000:])
+        self.assertEqual(self.stop_record(out), dict(signal="SIGTERM", exit_status=0))
+
+    def test_a_failed_end_of_the_owners_fails_the_case(self):
+        # the owner core's exit status when an owner or the backend failed to end
+        self.sigterm_status = 1
+        record, out = self.run_case("linux-2")
+        self.assertFalse(record["passed"])
+        self.assertIn("tensorflow_model_server exited with status 1 on SIGTERM", record["problems"])
+        self.assertEqual(self.stop_record(out), dict(signal="SIGTERM", exit_status=1))
+
+    def test_dying_of_sigterm_fails_a_socket_mux_variant(self):
+        # as before the owner core handled it: no owner ended
+        self.sigterm_status = None
+        record, out = self.run_case("linux-2")
+        self.assertFalse(record["passed"])
+        self.assertIn("tensorflow_model_server exited with status -15 on SIGTERM", record["problems"])
+
+    def test_a_server_ignoring_sigterm_is_killed_and_fails(self):
+        self.sigterm_status = "ignore"
+        record, out = self.run_case("linux-2", config=dict(seconds=dict(HOST.guest_config(CASES["linux-2"], {})["seconds"],
+                                                                      stop=1)))
+        self.assertFalse(record["passed"])
+        self.assertIn("tensorflow_model_server did not exit within 1 s of SIGTERM", record["problems"])
+        self.assertEqual(self.stop_record(out), dict(signal="SIGKILL", exit_status=-9))
+
     def test_stock_has_no_engine(self):
         record, out = self.run_case("stock")
         self.assertTrue(record["passed"], json.dumps(record, indent=2)[-3000:])
+        # TF Serving dies of SIGTERM: recorded, not judged
+        self.assertEqual(self.stop_record(out), dict(signal="SIGTERM", exit_status=-15))
         self.assertNotIn("spread", json.loads((out / "case/tfs.json").read_text()))
         self.assertEqual(self.argv["env"], {})
         self.assertIn("--tensorflow_intra_op_parallelism=9", self.argv["argv"])

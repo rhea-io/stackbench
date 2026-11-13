@@ -317,7 +317,11 @@ class TensorflowServing(GuestPlugin):
     # -- lifecycle and verdicts --------------------------------------------
 
     def stop(self, ctx):
-        # As before: SIGTERM, then SIGKILL; the exit status is recorded, not judged.
+        """SIGTERM, then SIGKILL after the stop budget. A socket-mux variant exits 0 within it: its owner
+        core ends every owner on its thread, writes the stats file a last time and ends the backend
+        (ntcp records every owner finished then), and exits nonzero if either fails. The stock binary
+        has no SIGTERM handler (TF Serving's main never returns), so its exit status is recorded, not
+        judged."""
         seconds = ctx.config["seconds"]
         try:
             code = ctx.stop_server(SIGTERM, seconds["stop"])
@@ -326,7 +330,11 @@ class TensorflowServing(GuestPlugin):
             code = ctx.stop_server(SIGKILL, seconds["kill"])
             signal = "SIGKILL"
         ctx.tfs["stop"] = dict(signal=signal, exit_status=code, output=ctx.server_output()[-2000:])
-        return []
+        if ctx.config["stock"]:
+            return []
+        if signal != "SIGTERM":
+            return [f"{PROGRAM} did not exit within {seconds['stop']} s of SIGTERM"]
+        return [] if code == 0 else [f"{PROGRAM} exited with status {code} on SIGTERM"]
 
     def verdict(self, ctx, result):
         ctx.tfs["problems"] = result["problems"]
