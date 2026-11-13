@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #endif
 #include "tfs_owner.h"
+#include "controller.h"
 #include <socket_mux.h>
 #include <socket_mux_worker.h>
 #include <errno.h>
@@ -153,6 +154,7 @@ struct tfs_net {
     pthread_t stats_thread;
     int stats_running, stats_warned;
     _Atomic int stats_stop;
+    struct tfs_net *next_live;
 };
 
 static void add_stat(_Atomic uint64_t *counter, uint64_t amount)
@@ -757,7 +759,9 @@ static void *zalloc_aligned(size_t size)
     memset(p, 0, size);
     return p;
 }
-int tfs_net_create(struct tfs_net **out, const struct tfs_net_config *cfg)
+/* The nets created and not destroyed; the controller's only. */
+static struct tfs_net *live;
+static int create(struct tfs_net **out, const struct tfs_net_config *cfg)
 {
     if (!out) return -EINVAL;
     *out = NULL;
@@ -818,12 +822,24 @@ int tfs_net_create(struct tfs_net **out, const struct tfs_net_config *cfg)
         goto fail;
     }
     free(configs);
-    *out = n;
+    n->next_live = live;
+    *out = live = n;
     return 0;
 fail:
     free(configs);
     free_net(n);
     return rc;
+}
+struct create_call { struct tfs_net **out; const struct tfs_net_config *cfg; };
+static int create_call(void *arg)
+{
+    struct create_call *c = arg;
+    return create(c->out, c->cfg);
+}
+int tfs_net_create(struct tfs_net **out, const struct tfs_net_config *cfg)
+{
+    struct create_call c = { out, cfg };
+    return tfs_controller_call(create_call, &c);
 }
 unsigned tfs_net_owners(const struct tfs_net *n) { return n ? n->config.owners : 0; }
 int tfs_net_stats(const struct tfs_net *n, struct tfs_owner_stats *out, unsigned count)
@@ -940,22 +956,44 @@ void tfs_net_release_waiters(struct tfs_net *n)
     atomic_fetch_add(&n->sequence, 1);
     futex_wake(&n->sequence, INT_MAX);
 }
-int tfs_net_destroy(struct tfs_net *n)
+/* Releases waiters, stops the owners, which close every socket and end on
+ * their own threads, joins them and the stats writer and writes the stats
+ * file a last time. */
+static int end_owners(struct tfs_net *n)
 {
-    if (!n) return -EINVAL;
     tfs_net_release_waiters(n);
     for (unsigned i = 0; i < n->config.owners; ++i)
         atomic_store_explicit(&n->owners[i].stop, 1, memory_order_release);
     int rc = stack_workers_join(n->group);
+    n->group = NULL;
     if (n->stats_running) {
         atomic_store(&n->stats_stop, 1);
         futex_wake(&n->stats_stop, 1);
         pthread_join(n->stats_thread, NULL);
+        n->stats_running = 0;
     }
     if (n->stats_path) {
         int e = write_stats(n);
         if (!rc) rc = e;
     }
+    return rc;
+}
+int tfs_owner_halt(void)
+{
+    int rc = 0;
+    for (struct tfs_net *n = live; n; n = n->next_live) {
+        int e = end_owners(n);
+        if (!rc) rc = e;
+    }
+    live = NULL;
+    return rc;
+}
+static int destroy(void *arg)
+{
+    struct tfs_net *n = arg;
+    for (struct tfs_net **p = &live; *p; p = &(*p)->next_live)
+        if (*p == n) { *p = n->next_live; break; }
+    int rc = end_owners(n);
     while (atomic_load_explicit(&n->inside, memory_order_acquire)) usleep(100);
     /* Undelivered completions: heap commands are freed here, embedded ones
      * with their connection tables and listeners. */
@@ -972,6 +1010,10 @@ int tfs_net_destroy(struct tfs_net *n)
     }
     free_net(n);
     return rc;
+}
+int tfs_net_destroy(struct tfs_net *n)
+{
+    return n ? tfs_controller_call(destroy, n) : -EINVAL;
 }
 
 int tfs_listener_create(struct tfs_net *n, void *cookie, struct tfs_listener **out)

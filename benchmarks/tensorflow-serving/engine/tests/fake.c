@@ -5,7 +5,8 @@
  * - every descriptor is used only by the owner that created or accepted it;
  * - only socket-mux sockets and epolls are passed (no pipe, eventfd, timerfd
  *   or other Linux descriptor), and epolls hold sockets only;
- * - each owner has closed all its descriptors when it exits.
+ * - each owner has closed all its descriptors when it exits;
+ * - mux_fini is called once, on no owner, after every owner exited.
  * It also makes I/O deterministic partial: sends are short or fail with EAGAIN,
  * receives are short. owner.c and the executor are the real implementations.
  * TFS_FAKE_BUSY_POLL=1 reports the busy-poll capability; the yield counts then
@@ -31,6 +32,7 @@ static _Thread_local int self = -1;
 static _Thread_local unsigned long sequence;
 static _Atomic unsigned long calls, short_sends, eagain_sends, short_receives, owner_threads;
 static _Atomic unsigned long yields, polls;
+static _Atomic int active_owners, finis;
 static int busy_poll = -1;
 
 static void violation(const char *what, int fd)
@@ -72,6 +74,7 @@ int stack_exec_backend_thread_init(const struct stack_worker_config *config)
     if (self >= 0 || config->cpu != -1) violation("thread init", -1);
     self = (int)config->index;
     atomic_fetch_add(&owner_threads, 1);
+    atomic_fetch_add(&active_owners, 1);
     return 0;
 }
 int stack_exec_backend_thread_fini(void)
@@ -80,6 +83,14 @@ int stack_exec_backend_thread_fini(void)
     for (int fd = 0; fd < MAX_FD; ++fd)
         if (atomic_load(&fd_owner[fd]) == self + 1) violation("descriptor open at owner exit", fd);
     self = -1;
+    atomic_fetch_sub(&active_owners, 1);
+    return 0;
+}
+int mux_fini(void)
+{
+    if (self >= 0) violation("mux_fini on an owner", -1);
+    if (atomic_load(&active_owners)) violation("mux_fini with owners running", -1);
+    if (atomic_fetch_add(&finis, 1)) violation("mux_fini twice", -1);
     return 0;
 }
 int stack_exec_backend_listen(int listenfd, int epollfd, const struct stack_worker_config *config)
@@ -213,8 +224,9 @@ __attribute__((destructor)) static void report(void)
     if (!atomic_load(&short_sends)) violation("no short send", -1);
     if (!atomic_load(&eagain_sends)) violation("no EAGAIN send", -1);
     if (!atomic_load(&short_receives)) violation("no short receive", -1);
+    if (atomic_load(&finis) != 1) violation("no mux_fini", -1);
     printf("PASS fake owner rules: mux_calls=%lu owner_threads=%lu short_sends=%lu eagain_sends=%lu "
-           "short_receives=%lu busy_poll=%d polls=%lu yields=%lu violations=0\n",
+           "short_receives=%lu busy_poll=%d polls=%lu yields=%lu mux_fini=1 violations=0\n",
            atomic_load(&calls), atomic_load(&owner_threads), atomic_load(&short_sends),
            atomic_load(&eagain_sends), atomic_load(&short_receives), busy_poll, p, y);
 }
