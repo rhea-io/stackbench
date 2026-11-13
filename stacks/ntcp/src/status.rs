@@ -10,13 +10,17 @@
 //!            "debug_level": "0" | null, "debug_assertions": false},
 //!  "flush": "deferred" | "immediate", "lcores": "main" | "owners",
 //!  "max_connections_per_owner": 1024,
+//!  "memory_bytes": 25769803776, "memory_source": "config" | "host",
+//!  "buffer_memory": {"low": B, "pressure": B, "max": B, "batch_bytes": B},
 //!  "members": [{"owner": 0, "address": "198.18.0.1",
 //!               "state": "waiting" | "running" | "finished",
 //!               "max_buffer_bytes": null | B,
+//!               "buffer_floor": null | B,
 //!               "tcp_segmentation": null | {"max_aggregate_len": ..., ...},
 //!               "listening": [7070], "backlogs": {"7070": 128},
 //!               "counters": null | {...},
-//!               "refusals": null | {"emfile": 0, "enomem": 0},
+//!               "refusals": null | {"emfile": 0, "enomem": 0,
+//!                                   "eaddrnotavail": 0},
 //!               "shim": null | {"epoll_waits": 0, "empty_epoll_waits": 0,
 //!                               "events_per_wait": {"1": 0, "2": 0, "3": 0,
 //!                                                   "4": 0, "5-8": 0,
@@ -38,12 +42,35 @@
 //! somaxconn, 4096, so a negative one is the largest and 0 stays 0) and to
 //! the owner's max_connections. ntcp's listener holds up to backlog + 1
 //! half-open connections and backlog + 1 established ones not yet accepted.
-//! "max_buffer_bytes" (ntcp's buffer budget of the owner's max_connections
-//! on its backend) and "tcp_segmentation" (the TCP segmentation its backend
-//! offers ntcp, whose aggregates the budget charges; null: none, every
-//! segment leaves alone) are filled in when the owner starts. "counters"
-//! (ntcp's `Network::counters` of the owner) and "refusals" (the calls the
-//! shim failed with EMFILE or ENOMEM on the owner) are filled in when the
+//! "memory_bytes" is the memory the owners' TCP buffers are sized from, the
+//! configuration's ("memory_source": "config") or, on loopback-pair without
+//! one, the host's physical memory ("host"). "buffer_memory" is the buffer
+//! memory the owners share as one group (lib.rs GroupMemory, as Linux's one
+//! tcp_mem): what ntcp's memory_cap_for, after Linux's tcp_init_mem, gives
+//! "memory_bytes", "low" and "pressure" (where memory pressure ends and
+//! begins) and "max" (the cap of the owners' charges together), and
+//! "batch_bytes", the charge each owner publishes to the group at a time.
+//! loopback-pair's peer is a group of its own with the same.
+//! "max_buffer_bytes" (the owner's tcp.max_buffer_bytes, the group's
+//! "max"), "buffer_floor" (ntcp's buffer_budget of the owner's
+//! max_connections on its backend, which admits them at their open charge
+//! and leaves no room to write: "max" holds it for every owner) and
+//! "tcp_segmentation" (the TCP segmentation its backend offers ntcp, whose
+//! aggregates the budget charges; null: none, every segment leaves alone) are
+//! filled in when the owner starts. "counters" (ntcp's `Network::counters`
+//! of the owner; "memory_throttled_writes" counts the writes that took fewer
+//! bytes than offered, or none, because the budget refused their send
+//! storage, "memory_refused_opens" the opens it refused, "memory_refused_
+//! growths" the storage growths, "memory_pressures" the entries into memory
+//! pressure and "memory_pressure_us" the time in it; "buffer_bytes", the bytes
+//! the owner charged now, and "memory_pressure", under pressure now, are
+//! levels. The three pressure fields are the group's, the same in every
+//! owner when read at the same moment, never to be summed; the others are
+//! the owner's own) and
+//! "refusals" (the calls the shim failed for room on the owner:
+//! EMFILE for a full table, ENOMEM for an open or setter the budget refused,
+//! EADDRNOTAVAIL for a connect with no ephemeral port left to its peer) are
+//! filled in when the
 //! owner finishes (ntcp_mux_thread_fini), as is "shim", the shim's own
 //! counts (owner.rs `Shim`), each only growing: "epoll_waits" returned
 //! events, "events_per_wait" splits them by how many they returned (the
@@ -102,6 +129,7 @@ struct Member {
     address: Ipv4Addr,
     state: &'static str,
     max_buffer_bytes: Value,
+    buffer_floor: Value,
     tcp_segmentation: Value,
     listening: Vec<u16>,
     backlogs: Map<String, Value>,
@@ -153,6 +181,13 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         sack_recoveries,
         reno_recoveries,
         dsack_received,
+        memory_throttled_writes,
+        buffer_bytes,
+        memory_pressure,
+        memory_pressures,
+        memory_pressure_us,
+        memory_refused_opens,
+        memory_refused_growths,
         ..
     } = *counters;
     json!({
@@ -184,12 +219,23 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         "sack_recoveries": sack_recoveries,
         "reno_recoveries": reno_recoveries,
         "dsack_received": dsack_received,
+        "memory_throttled_writes": memory_throttled_writes,
+        "buffer_bytes": buffer_bytes,
+        "memory_pressure": memory_pressure,
+        "memory_pressures": memory_pressures,
+        "memory_pressure_us": memory_pressure_us,
+        "memory_refused_opens": memory_refused_opens,
+        "memory_refused_growths": memory_refused_growths,
     })
 }
 
 /// An owner's refusals as the status file names them.
 pub fn refusals(refusals: crate::owner::Refusals) -> Value {
-    json!({"emfile": refusals.emfile, "enomem": refusals.enomem})
+    json!({
+        "emfile": refusals.emfile,
+        "enomem": refusals.enomem,
+        "eaddrnotavail": refusals.eaddrnotavail,
+    })
 }
 
 /// An owner's shim counts as the status file names them, with `run_ns`,
@@ -273,6 +319,7 @@ impl Status {
                 address,
                 state: "waiting",
                 max_buffer_bytes: Value::Null,
+                buffer_floor: Value::Null,
                 tcp_segmentation: Value::Null,
                 listening: Vec::new(),
                 backlogs: Map::new(),
@@ -307,6 +354,7 @@ impl Status {
                     "address": m.address.to_string(),
                     "state": m.state,
                     "max_buffer_bytes": m.max_buffer_bytes,
+                    "buffer_floor": m.buffer_floor,
                     "tcp_segmentation": m.tcp_segmentation,
                     "listening": m.listening,
                     "backlogs": m.backlogs,
@@ -327,6 +375,7 @@ impl Status {
     pub fn running(
         &self,
         owner: usize,
+        floor: usize,
         max_buffer_bytes: usize,
         tcp_segmentation: Value,
     ) -> io::Result<()> {
@@ -334,6 +383,7 @@ impl Status {
             let member = &mut s.members[owner];
             member.state = "running";
             member.max_buffer_bytes = max_buffer_bytes.into();
+            member.buffer_floor = floor.into();
             member.tcp_segmentation = tcp_segmentation;
         })
     }
@@ -464,6 +514,7 @@ mod tests {
         assert_eq!(first["members"][1]["state"], "waiting");
         assert_eq!(first["members"][1]["address"], "10.0.0.1");
         assert_eq!(first["members"][1]["max_buffer_bytes"], Value::Null);
+        assert_eq!(first["members"][1]["buffer_floor"], Value::Null);
         let tso = ntcp_io::TcpSegmentationCapabilities {
             max_aggregate_len: 65535,
             max_segments: 64,
@@ -473,13 +524,18 @@ mod tests {
             allow_cwr: false,
         };
         status
-            .running(1, 4096, tcp_segmentation(Some(tso)))
+            .running(1, 1024, 4096, tcp_segmentation(Some(tso)))
             .unwrap();
-        status.running(0, 2048, tcp_segmentation(None)).unwrap();
+        status
+            .running(0, 2048, 4096, tcp_segmentation(None))
+            .unwrap();
         status.listening(1, vec![(80, 0), (22, 4096)]).unwrap();
         let second = read();
         assert_eq!(second["members"][1]["state"], "running");
         assert_eq!(second["members"][1]["max_buffer_bytes"], 4096);
+        assert_eq!(second["members"][1]["buffer_floor"], 1024);
+        assert_eq!(second["members"][0]["buffer_floor"], 2048);
+        assert_eq!(second["members"][0]["max_buffer_bytes"], 4096);
         assert_eq!(
             second["members"][1]["tcp_segmentation"]["max_aggregate_len"],
             65535
@@ -503,6 +559,13 @@ mod tests {
             redirects_dropped: 9,
             retransmitted_segments: 10,
             dsack_received: 11,
+            memory_throttled_writes: 12,
+            buffer_bytes: 13,
+            memory_pressure: true,
+            memory_pressures: 14,
+            memory_pressure_us: 15,
+            memory_refused_opens: 16,
+            memory_refused_growths: 17,
             ..Default::default()
         };
         let counts = crate::owner::Shim {
@@ -522,7 +585,11 @@ mod tests {
                 1,
                 (
                     counters(&ntcp),
-                    json!({"emfile": 1, "enomem": 0}),
+                    refusals(crate::owner::Refusals {
+                        emfile: 1,
+                        enomem: 0,
+                        eaddrnotavail: 2,
+                    }),
                     shim(counts, 1000),
                 ),
             )
@@ -545,9 +612,27 @@ mod tests {
             10
         );
         assert_eq!(third["members"][1]["counters"]["dsack_received"], 11);
+        assert_eq!(
+            third["members"][1]["counters"]["memory_throttled_writes"],
+            12
+        );
+        for (name, value) in [
+            ("buffer_bytes", json!(13)),
+            ("memory_pressure", json!(true)),
+            ("memory_pressures", json!(14)),
+            ("memory_pressure_us", json!(15)),
+            ("memory_refused_opens", json!(16)),
+            ("memory_refused_growths", json!(17)),
+        ] {
+            assert_eq!(third["members"][1]["counters"][name], value, "{name}");
+        }
         assert_eq!(third["members"][1]["counters"]["timeouts"], 0);
         assert_eq!(third["members"][1]["max_buffer_bytes"], 4096);
-        assert_eq!(third["members"][1]["refusals"]["emfile"], 1);
+        assert_eq!(
+            third["members"][1]["refusals"],
+            json!({"emfile": 1, "enomem": 0, "eaddrnotavail": 2})
+        );
+        assert_eq!(third["members"][1]["buffer_floor"], 1024);
         assert_eq!(
             third["members"][1]["shim"],
             json!({"epoll_waits": 15, "empty_epoll_waits": 6,

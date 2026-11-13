@@ -287,7 +287,7 @@ mod tests {
         let config = Config::parse(
             r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 4,
                 "prefix_len": 24, "mtu": 1500, "max_connections": 4, "cpus": [0, 2, 1, 6],
-                "lcores": "owners", "eal_args": ["--log-level=8"]}"#,
+                "lcores": "owners", "eal_args": ["--log-level=8"], "memory_bytes": 1073741824}"#,
         )
         .unwrap();
         assert_eq!(
@@ -307,7 +307,7 @@ mod tests {
         let config = Config::parse(
             r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 1,
                 "prefix_len": 24, "mtu": 1500, "max_connections": 4,
-                "eal_args": ["--log-level=8"]}"#,
+                "eal_args": ["--log-level=8"], "memory_bytes": 1073741824}"#,
         )
         .unwrap();
         assert_eq!(

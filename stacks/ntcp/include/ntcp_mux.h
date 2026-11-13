@@ -9,14 +9,15 @@
  *    "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500,
  *    "cpus": [0, 1, 2, 3], "max_connections": 1024, "eal_args": [],
  *    "status": "/run/ntcp-status.json", "flush": "deferred" | "immediate",
- *    "lcores": "main" | "owners"}
+ *    "lcores": "main" | "owners", "memory_bytes": 25769803776}
  *
  * "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
  * required; "pci" is required for, and only allowed with, "dpdk", "peer" for
- * and with "loopback-pair"; "gateway", "cpus", "eal_args", "status",
- * "flush" (default "deferred", see Execution) and "lcores" (default "main",
- * "dpdk" only; "owners" needs "cpus") are optional; unknown keys are
- * errors.
+ * and with "loopback-pair"; "memory_bytes" is required with "dpdk";
+ * "gateway", "cpus", "eal_args", "status", "flush" (default "deferred", see
+ * Execution) and "lcores" (default "main", "dpdk" only; "owners" needs
+ * "cpus") are optional, as is "memory_bytes" with "loopback-pair" (default:
+ * the host's physical memory); unknown keys are errors.
  *
  * The owners share "address": ntcp divides its TCP flows among them by the
  * Toeplitz hash of the 4-tuple through a table of owners (ntcp-native's
@@ -24,9 +25,15 @@
  * flow is copied to that owner, which takes it in as it drives. Every owner
  * must run (ntcp_mux_thread_init) before the address serves: a flow whose
  * owner has not joined is lost. Each owner admits up to "max_connections"
- * connections with a buffer budget sized for that many; the address admits
- * up to owners * max_connections in all. Owner thread i is pinned to cpus[i]
- * when "cpus" is given (one CPU per owner thread).
+ * connections; the address admits up to owners * max_connections in all.
+ * The owners share one buffer budget, as Linux's tcp_mem is one for every
+ * CPU: the thresholds Linux's tcp_init_mem gives "memory_bytes" (ntcp's
+ * memory_cap_for: about 4.7%, 6.25% and 9.4% of it, where memory pressure
+ * ends, where it begins, and the cap), against their charges together, each
+ * owner publishing its charge in batches of 1 MiB; ntcp_mux_thread_init
+ * fails with -EINVAL if the cap is below what every owner's max_connections
+ * need to open. Owner thread i is pinned to cpus[i] when "cpus" is given
+ * (one CPU per owner thread).
  *
  * With "dpdk", ntcp_mux_init starts EAL with
  * "-a <pci>,dv_flow_en=1 --in-memory --lcores=0@<cpus[0]>" and eal_args
@@ -55,12 +62,17 @@
  * rewritten whole (renamed over it) at ntcp_mux_init and whenever an owner
  * starts, changes the ports it listens on or finishes (stacks/ntcp/src/
  * status.rs has its form): per owner thread its state ("waiting",
- * "running", "finished"), the local ports it listens on and each
+ * "running", "finished"), once it started its buffer budget (the owners'
+ * shared one, whose thresholds and batch the status names once) and ntcp's
+ * admission floor of its connections, the local ports it listens on and
+ * each
  * listener's backlog as ntcp took it, and once it
  * finished (ntcp_mux_thread_fini) its ntcp counters (handed_off,
  * handoffs_received, handoffs_dropped, listen_overflows, listen_drops,
- * time_wait_connections, discarded, backend_backpressure, ...),
- * its refusals for room (calls failed with -EMFILE or -ENOMEM) and the
+ * time_wait_connections, memory_throttled_writes, memory_pressures,
+ * memory_refused_opens, memory_refused_growths, buffer_bytes, discarded,
+ * backend_backpressure, ...), its refusals for room (calls failed with
+ * -EMFILE, -ENOMEM, or -EADDRNOTAVAIL for want of an ephemeral port) and the
  * shim's own counts: the epoll_waits that returned events, by how many
  * (1, 2, 3, 4, 5-8, 9-16, 17+), those that returned none, the writes
  * deferred to the next flush, the drives that took deferred writes

@@ -341,12 +341,15 @@ impl Shim {
 }
 
 /// The calls the shim failed for want of room: EMFILE (a connection,
-/// listener or descriptor table full, no free port) and ENOMEM (ntcp's
-/// buffer budget spent).
+/// listener or descriptor table full, no free port to bind), ENOMEM (an open
+/// or setter ntcp's buffer budget or the allocator refused) and
+/// EADDRNOTAVAIL (a connect with no ephemeral port left to its peer; not the
+/// EADDRNOTAVAIL of an address that is not the owner's).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Refusals {
     pub emfile: u64,
     pub enomem: u64,
+    pub eaddrnotavail: u64,
 }
 
 pub struct Owner {
@@ -999,10 +1002,15 @@ impl Owner {
             return Err(libc::EADDRNOTAVAIL);
         }
         let port = socket.local.map(|a| a.port());
-        let id = self
-            .net
-            .connect_from(SocketAddr::V4(peer), port)
-            .map_err(|e| errno::of(&e))?;
+        let id = match self.net.connect_from(SocketAddr::V4(peer), port) {
+            Ok(id) => id,
+            Err(e) => {
+                if matches!(e, Error::AddressNotAvailable) {
+                    self.refusals.eaddrnotavail += 1;
+                }
+                return Err(errno::of(&e));
+            }
+        };
         let info = self.net.connection_info(id);
         let socket = self.socket_mut(fd)?;
         socket.state = State::Connecting(id);

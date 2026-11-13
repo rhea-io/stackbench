@@ -678,6 +678,14 @@ fn a_malformed_configuration_is_einval() {
             "lcores",
             &LOOPBACK.replace("\"mtu\"", "\"lcores\": \"every\", \"mtu\""),
         ),
+        (
+            "memory-zero",
+            &LOOPBACK.replace("\"mtu\"", "\"memory_bytes\": 0, \"mtu\""),
+        ),
+        (
+            "memory-text",
+            &LOOPBACK.replace("\"mtu\"", "\"memory_bytes\": \"1G\", \"mtu\""),
+        ),
         // The loopback link starts no EAL.
         (
             "lcores-loopback",
@@ -699,6 +707,231 @@ fn a_malformed_configuration_is_einval() {
 // =============================================================================
 // Further cases of the contract
 // =============================================================================
+
+#[test]
+fn an_owner_whose_memory_share_is_below_its_floor_does_not_start() {
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // tcp_init_mem's least cap, 192 pages, cannot open 64 connections of
+    // 64 KiB receive buffers.
+    let text = LOOPBACK
+        .replace("\"max_connections\": 8", "\"max_connections\": 64")
+        .replace("\"mtu\"", "\"memory_bytes\": 1, \"mtu\"");
+    assert_eq!(init("memory-floor", &text), 0);
+    let _stack = Stack;
+    std::thread::scope(|s| {
+        s.spawn(|| assert_eq!(ntcp_mux_thread_init(0), -libc::EINVAL));
+    });
+}
+
+/// Over a stack whose owners share `MEMORY` bytes, owner 0 writes `TOTAL`
+/// bytes to the peer as fast as epoll lets it.
+#[test]
+fn a_small_memory_share_gives_pressure_and_throttled_writes_never_enomem() {
+    const MEMORY: usize = 16 << 20;
+    const TOTAL: usize = 1 << 20;
+    const CHUNK: usize = 64 * 1024;
+    let path = status_path("memory");
+    let text = LOOPBACK.replace(
+        "\"mtu\"",
+        &format!(
+            "\"memory_bytes\": {MEMORY}, \"status\": \"{}\", \"mtu\"",
+            path.display()
+        ),
+    );
+    let (ready_tx, ready_rx) = channel();
+    let (done_tx, done_rx) = channel();
+    let (counts_tx, counts_rx) = channel();
+    pair_config(
+        "memory",
+        &text,
+        move || {
+            let fd = dial(7031, &ready_rx);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let epfd = ntcp_mux_epoll_create();
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLOUT, 1), 0);
+            let (mut sent, mut partial, mut refused) = (0, 0, 0);
+            while sent < TOTAL {
+                let data: Vec<u8> = (sent..TOTAL.min(sent + CHUNK))
+                    .map(|i| pattern(3, i))
+                    .collect();
+                let n = write(fd, &data);
+                if n == EAGAIN {
+                    refused += 1;
+                    assert_eq!(wait_for(epfd, 1) & EPOLLOUT, EPOLLOUT);
+                    continue;
+                }
+                // Never ENOMEM, nor any other failure: a write the budget
+                // refuses takes what fits.
+                assert!(n > 0, "write: {n} after {sent} bytes");
+                partial += usize::from((n as usize) < data.len());
+                sent += n as usize;
+            }
+            counts_tx.send((partial, refused)).unwrap();
+            pump(&done_rx);
+            assert_eq!(ntcp_mux_close(epfd), 0);
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+        move || {
+            let fd = serve_one(7031, &ready_tx);
+            let data = read_exact(fd, TOTAL);
+            for (i, &b) in data.iter().enumerate() {
+                assert_eq!(b, pattern(3, i), "byte {i}");
+            }
+            done_tx.send(()).unwrap();
+            assert_eq!(ntcp_mux_close(fd), 0);
+        },
+    );
+    let (partial, refused) = counts_rx.recv().unwrap();
+    assert!(partial > 0, "no write was partial ({refused} EAGAIN)");
+    let end = status(&path);
+    assert_eq!(
+        (end["memory_bytes"].as_u64(), &end["memory_source"]),
+        (Some(MEMORY as u64), &serde_json::json!("config"))
+    );
+    let (low, pressure, max) = ntcp_native::NetworkConfig::memory_cap_for(MEMORY);
+    assert_eq!(
+        end["buffer_memory"],
+        serde_json::json!({"low": low, "pressure": pressure, "max": max, "batch_bytes": 1 << 20})
+    );
+    let writer = &end["members"][0];
+    assert_eq!(writer["max_buffer_bytes"].as_u64(), Some(max as u64));
+    assert!(writer["buffer_floor"].as_u64().unwrap() < max as u64);
+    let counter = |name: &str| writer["counters"][name].as_u64().unwrap();
+    assert!(counter("memory_throttled_writes") > 0);
+    assert!(counter("memory_pressures") > 0);
+    assert!(counter("memory_refused_growths") > 0);
+    assert_eq!(counter("memory_refused_opens"), 0);
+    assert_eq!(
+        writer["refusals"],
+        serde_json::json!({"emfile": 0, "enomem": 0, "eaddrnotavail": 0})
+    );
+}
+
+/// Owners 0 and 1 share one buffer memory. Owner 1 fills a connection's
+/// send buffer to a peer that does not read: its charge (about 4.7 MB) leaves
+/// owner 0, writing to a second peer connection that is not read either,
+/// less than a full send buffer of the cap (memory_cap_for of 76 MiB, about
+/// 7.5 MB; 1 MiB batches): owner 0's writes are throttled and its socket is
+/// not writable. Owner 1 finishes (ntcp_mux_thread_fini): its Network leaves
+/// the group with its charge, and owner 0 becomes writable and writes on,
+/// the peer still not reading. Owner 1 is the one that goes: the loopback
+/// peer sends every frame to owner 0, which hands owner 1 its own.
+#[test]
+fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
+    const MEMORY: usize = 76 << 20;
+    const CHUNK: usize = 64 * 1024;
+    let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let path = status_path("leave");
+    let text = shared(2, 8, &path).replace(
+        "\"max_connections\"",
+        &format!("\"memory_bytes\": {MEMORY}, \"max_connections\""),
+    );
+    assert_eq!(init("leave", &text), 0);
+    let _stack = Stack;
+    assert_eq!(ntcp_mux_owner_count(), 3);
+    let (one_listening_tx, one_listening_rx) = channel::<()>();
+    let (zero_listening_tx, zero_listening_rx) = channel::<()>();
+    let (full_tx, full_rx) = channel::<()>();
+    let (gone_tx, gone_rx) = channel::<()>();
+    let (sent_tx, sent_rx) = channel();
+    let (read_tx, read_rx) = channel::<()>();
+    let done = &Barrier::new(2);
+    // Write from byte `sent` on until EAGAIN; the bytes written in all.
+    let fill = |fd: i32, mut sent: usize| -> usize {
+        loop {
+            let data: Vec<u8> = (sent..sent + CHUNK).map(|i| pattern(5, i)).collect();
+            let n = write(fd, &data);
+            if n == EAGAIN {
+                return sent;
+            }
+            assert!(n > 0, "write: {n} after {sent} bytes");
+            sent += n as usize;
+        }
+    };
+    std::thread::scope(|s| {
+        // The peer: accepts both connections and reads owner 0's only at
+        // the end.
+        s.spawn(move || {
+            assert_eq!(ntcp_mux_thread_init(2), 0);
+            let listener = tcp_socket(0);
+            assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, 7041), 0);
+            assert_eq!(ntcp_mux_listen(listener, 16), 0);
+            one_listening_tx.send(()).unwrap();
+            zero_listening_tx.send(()).unwrap();
+            let (one, _) = accept(listener, 0);
+            let (zero, _) = accept(listener, 0);
+            assert!(one >= 0 && zero >= 0);
+            let sent: usize = pump(&sent_rx);
+            let data = read_exact(zero, sent);
+            for (i, &b) in data.iter().enumerate() {
+                assert_eq!(b, pattern(5, i), "byte {i} of {sent}");
+            }
+            read_tx.send(()).unwrap();
+            done.wait();
+            for fd in [one, zero, listener] {
+                assert_eq!(ntcp_mux_close(fd), 0);
+            }
+            assert_eq!(ntcp_mux_thread_fini(), 0);
+        });
+        // Owner 1 fills its connection, then goes.
+        s.spawn(move || {
+            assert_eq!(ntcp_mux_thread_init(1), 0);
+            one_listening_rx.recv().unwrap();
+            let fd = tcp_socket(0);
+            assert_eq!(connect(fd, B, 7041), 0);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            assert!(fill(fd, 0) > 0);
+            full_tx.send(()).unwrap();
+            pump(&gone_rx);
+            assert_eq!(ntcp_mux_thread_fini(), 0);
+        });
+        // Owner 0, throttled until owner 1 has gone.
+        s.spawn(move || {
+            assert_eq!(ntcp_mux_thread_init(0), 0);
+            zero_listening_rx.recv().unwrap();
+            pump(&full_rx);
+            let fd = tcp_socket(0);
+            assert_eq!(connect(fd, B, 7041), 0);
+            assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
+            let epfd = ntcp_mux_epoll_create();
+            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLOUT, 1), 0);
+            // The peer's stack ACKs what fits its receive window, which
+            // frees send storage, until the window is full; then nothing
+            // frees room but memory: not writable for 500 ms (several
+            // vm_wait retries) while owner 1 holds its memory.
+            let (mut before, start) = (fill(fd, 0), Instant::now());
+            while !epoll_wait(epfd, 500).is_empty() {
+                before = fill(fd, before);
+                assert!(start.elapsed() < PATIENCE, "never throttled");
+            }
+            gone_tx.send(()).unwrap();
+            assert_eq!(wait_for(epfd, 1) & EPOLLOUT, EPOLLOUT);
+            let data: Vec<u8> = (before..before + CHUNK).map(|i| pattern(5, i)).collect();
+            let n = write(fd, &data);
+            assert!(n > 0, "write after owner 1 went: {n}");
+            sent_tx.send(before + n as usize).unwrap();
+            pump(&read_rx);
+            done.wait();
+            assert_eq!(ntcp_mux_close(epfd), 0);
+            assert_eq!(ntcp_mux_close(fd), 0);
+            assert_eq!(ntcp_mux_thread_fini(), 0);
+        });
+    });
+    let end = status(&path);
+    let counter =
+        |owner: usize, name: &str| end["members"][owner]["counters"][name].as_u64().unwrap();
+    assert!(counter(0, "memory_throttled_writes") > 0);
+    assert_eq!(counter(1, "memory_throttled_writes"), 0);
+    // Owner 1's charge when it went was its full send buffer.
+    assert!(
+        counter(1, "buffer_bytes") > 4 << 20,
+        "{}",
+        counter(1, "buffer_bytes")
+    );
+    for owner in 0..2 {
+        assert_eq!(counter(owner, "memory_refused_opens"), 0, "{owner}");
+    }
+}
 
 const EPOLLIN: u32 = libc::EPOLLIN as u32;
 const EPOLLOUT: u32 = libc::EPOLLOUT as u32;
@@ -2995,6 +3228,14 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
     assert_eq!(end["lcores"], "main");
     let members = end["members"].as_array().unwrap();
     assert_eq!(members.len(), OWNERS + 1);
+    assert_eq!(end["memory_source"], "host");
+    let memory = end["memory_bytes"].as_u64().unwrap() as usize;
+    assert!(memory > 0);
+    let (low, pressure, max) = ntcp_native::NetworkConfig::memory_cap_for(memory);
+    assert_eq!(
+        end["buffer_memory"],
+        serde_json::json!({"low": low, "pressure": pressure, "max": max, "batch_bytes": 1 << 20})
+    );
     // The loopback link segments nothing: every owner's budget is the same.
     let budget = members[0]["max_buffer_bytes"].as_u64().unwrap();
     assert!(budget > 0);
@@ -3002,6 +3243,11 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
     for (owner, member) in members.iter().enumerate() {
         assert_eq!(member["state"], "finished", "{owner}");
         assert_eq!(member["max_buffer_bytes"].as_u64(), Some(budget), "{owner}");
+        // The owners share the host's memory (none was configured), the peer
+        // as a group of its own; each owner's floor admits its connections.
+        assert_eq!(budget, max as u64, "{owner}");
+        let floor = member["buffer_floor"].as_u64().unwrap();
+        assert!(0 < floor && floor * OWNERS as u64 <= budget, "{owner}");
         assert_eq!(
             member["tcp_segmentation"],
             serde_json::Value::Null,
@@ -3015,6 +3261,7 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         // Every owner listened before the first SYN: none was redirected.
         assert_eq!(counter(member, "redirected"), 0, "{owner}");
         assert_eq!(counter(member, "redirects_dropped"), 0, "{owner}");
+        assert_eq!(counter(member, "memory_throttled_writes"), 0, "{owner}");
         for name in [
             "retransmitted_segments",
             "timeout_retransmitted_segments",
@@ -3029,7 +3276,7 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         }
         assert_eq!(
             member["refusals"],
-            serde_json::json!({"emfile": 0, "enomem": 0})
+            serde_json::json!({"emfile": 0, "enomem": 0, "eaddrnotavail": 0})
         );
     }
     // The peer sends everything to owner 0, which hands the other owners'

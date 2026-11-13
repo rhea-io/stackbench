@@ -4,12 +4,14 @@
 //!  "address": "198.18.0.1", "owners": 4, "peer": "198.18.0.2",
 //!  "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [0, 1, 2, 3],
 //!  "max_connections": 1024, "eal_args": [], "status": "/run/ntcp-status.json",
-//!  "flush": "deferred" | "immediate", "lcores": "main" | "owners"}
+//!  "flush": "deferred" | "immediate", "lcores": "main" | "owners",
+//!  "memory_bytes": 25769803776}
 //!
 //! "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
-//! required, "pci" for (and only for) dpdk, "peer" for (and only for)
-//! loopback-pair; "gateway", "cpus", "eal_args", "status", "flush" and
-//! "lcores" are optional.
+//! required, "pci" and "memory_bytes" for dpdk ("pci" only for it), "peer"
+//! for (and only for) loopback-pair; "gateway", "cpus", "eal_args",
+//! "status", "flush" and "lcores" are optional, as is "memory_bytes" for
+//! loopback-pair.
 //! The owners share "address": its TCP flows are divided among them by
 //! hash. "max_connections" bounds each owner's connections, and its buffer
 //! budget is sized for that many. "cpus", if given, has one CPU per owner
@@ -23,6 +25,10 @@
 //! for an application that runs its owners on EAL's lcores (SPDK's
 //! reactors): owner i must then be EAL lcore i. Unknown keys are errors, so
 //! a misspelt option is not silently ignored.
+//! "memory_bytes" is the memory the stack may use for TCP buffers, as the
+//! free buffer pages Linux's tcp_init_mem sizes tcp_mem from (lib.rs
+//! GroupMemory): a positive byte count; loopback-pair without it takes the
+//! host's physical memory.
 
 use serde_json::{Map, Value};
 use std::net::Ipv4Addr;
@@ -98,9 +104,12 @@ pub struct Config {
     pub status: Option<PathBuf>,
     pub flush: Flush,
     pub lcores: Lcores,
+    /// The memory the owners' TCP buffers are sized from (lib.rs
+    /// GroupMemory); None (loopback-pair only): the host's.
+    pub memory_bytes: Option<usize>,
 }
 
-const KEYS: [&str; 14] = [
+const KEYS: [&str; 15] = [
     "io",
     "pci",
     "address",
@@ -115,6 +124,7 @@ const KEYS: [&str; 14] = [
     "status",
     "flush",
     "lcores",
+    "memory_bytes",
 ];
 
 /// The most owners on the address: DPDK queues and the hash table's
@@ -298,6 +308,19 @@ impl Config {
                 return Err("\"lcores\": \"owners\" needs \"cpus\", one per owner's lcore".into());
             }
         }
+        let memory_bytes = match (io, object.get("memory_bytes")) {
+            (_, Some(_)) => {
+                let bytes = unsigned(object, "memory_bytes")?;
+                match usize::try_from(bytes) {
+                    Ok(bytes) if bytes > 0 => Some(bytes),
+                    _ => return Err(format!("\"memory_bytes\" {bytes} is not a positive size")),
+                }
+            }
+            (Io::Dpdk, None) => {
+                return Err("\"memory_bytes\" is required with \"io\": \"dpdk\"".into());
+            }
+            (Io::LoopbackPair, None) => None,
+        };
         Ok(Self {
             io,
             pci,
@@ -313,6 +336,7 @@ impl Config {
             status,
             flush,
             lcores,
+            memory_bytes,
         })
     }
 }
@@ -323,7 +347,8 @@ mod tests {
 
     const DPDK: &str = r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1",
         "owners": 2, "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [3, 4],
-        "max_connections": 1024, "eal_args": ["--log-level=8"], "status": "/run/s.json"}"#;
+        "max_connections": 1024, "eal_args": ["--log-level=8"], "status": "/run/s.json",
+        "memory_bytes": 25769803776}"#;
 
     #[test]
     fn parses_the_documented_dpdk_form() {
@@ -341,6 +366,7 @@ mod tests {
         assert_eq!(config.status, Some(PathBuf::from("/run/s.json")));
         assert_eq!(config.flush, Flush::Deferred);
         assert_eq!(config.lcores, Lcores::Main);
+        assert_eq!(config.memory_bytes, Some(24 << 30));
         assert_eq!(config.address_of(1), config.address);
     }
 
@@ -359,6 +385,7 @@ mod tests {
         assert!(config.eal_args.is_empty());
         assert_eq!(config.flush, Flush::Deferred);
         assert_eq!(config.lcores, Lcores::Main);
+        assert_eq!(config.memory_bytes, None);
         // The peer is the owner thread after the owners.
         assert_eq!(config.threads(), 4);
         assert_eq!(
@@ -474,6 +501,29 @@ mod tests {
             (
                 &DPDK.replace("\"cpus\": [3, 4],", "\"lcores\": \"owners\","),
                 "needs \"cpus\"",
+            ),
+            (
+                &DPDK.replace("\"memory_bytes\": 25769803776", "\"flush\": \"deferred\""),
+                "\"memory_bytes\" is required with \"io\": \"dpdk\"",
+            ),
+            (
+                &DPDK.replace("25769803776", "0"),
+                "\"memory_bytes\" 0 is not a positive size",
+            ),
+            (
+                &DPDK.replace("25769803776", "-1"),
+                "\"memory_bytes\" is not a non-negative integer",
+            ),
+            (
+                &DPDK.replace("25769803776", "\"24G\""),
+                "\"memory_bytes\" is not a non-negative integer",
+            ),
+            (
+                &format!(
+                    r#"{{{loopback}, "address": "10.0.0.1", "owners": 1, "peer": "10.0.0.2",
+                        "memory_bytes": 1.5}}"#
+                ),
+                "\"memory_bytes\" is not a non-negative integer",
             ),
             (
                 &format!(r#"{{{loopback}, "address": "10.0.0.1", "owners": 1}}"#),

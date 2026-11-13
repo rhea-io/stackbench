@@ -62,6 +62,8 @@ struct Membership {
 
 struct Global {
     config: Config,
+    /// The buffer memory the owners share.
+    buffer: GroupMemory,
     seeds: Vec<Mutex<Option<Seed>>>,
     members: Vec<Membership>,
     status: Option<Arc<Status>>,
@@ -212,67 +214,143 @@ fn network_config(config: &Config, address: Ipv4Addr) -> NetworkConfig {
 /// What an owner's Network was built with, for the status file.
 struct Built {
     net: Box<dyn Engine>,
-    max_buffer_bytes: usize,
+    /// ntcp's buffer_budget of the owner's max_connections on its backend.
+    floor: usize,
     tcp_segmentation: Option<ntcp_io::TcpSegmentationCapabilities>,
 }
 
-/// Bytes of an owner's buffer budget per byte of a connection's send
-/// capacity beyond ntcp's admission floor. ntcp charges a connection what it
-/// allocates, and NetworkConfig::buffer_budget, the floor that admits
-/// connections at their open charge beside the output reservations, leaves
-/// no room to write: a connection's writes add a send ring of 2 bytes per
-/// byte of its send capacity and RACK and SACK ledgers of 68 bytes per byte
-/// it holds queued (64 + 4, until ntcp keeps them per segment, its card A),
-/// as buffer_budget's documentation in ntcp tells.
-const SEND_BYTES_PER_BYTE: usize = 2 + 68;
-
-/// An owner's buffer budget (tcp.max_buffer_bytes): `floor`, ntcp's
-/// buffer_budget of `connections` (None: it overflowed), plus
-/// SEND_BYTES_PER_BYTE per byte of each connection's `send_capacity`, so
-/// that every connection can fill its send buffer. Until ntcp sizes the cap
-/// itself (its card E).
-fn buffer_cap(
-    floor: Option<usize>,
-    connections: usize,
-    send_capacity: usize,
-) -> Result<usize, String> {
-    let floor =
-        floor.ok_or_else(|| format!("the buffer budget of {connections} connections overflows"))?;
-    connections
-        .checked_mul(SEND_BYTES_PER_BYTE)
-        .and_then(|bytes| bytes.checked_mul(send_capacity))
-        .and_then(|headroom| floor.checked_add(headroom))
-        .ok_or_else(|| {
-            format!(
-                "the buffer budget of {connections} connections of {send_capacity} send bytes \
-                 overflows"
-            )
-        })
+/// The memory the owners' TCP buffers are sized from: the configuration's
+/// "memory_bytes" ("config"), or on loopback-pair without it the host's
+/// physical memory ("host").
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Memory {
+    bytes: usize,
+    source: &'static str,
 }
 
-/// The Network of `network` (its link set) on `io`, a member of `flows`.
-/// Its buffer budget (buffer_cap) holds the owner's max_connections on this
-/// backend, each with a full send buffer, and on a backend that segments TCP
-/// each output reservation the largest aggregate, read before the Network
-/// reads it.
+impl Memory {
+    fn of(config: &Config) -> Result<Self, (i32, String)> {
+        if let Some(bytes) = config.memory_bytes {
+            return Ok(Self {
+                bytes,
+                source: "config",
+            });
+        }
+        assert_eq!(config.io, Io::LoopbackPair, "dpdk requires memory_bytes");
+        // SAFETY: sysconf reads system values only.
+        let (pages, page) = unsafe {
+            (
+                libc::sysconf(libc::_SC_PHYS_PAGES),
+                libc::sysconf(libc::_SC_PAGESIZE),
+            )
+        };
+        let bytes = usize::try_from(pages)
+            .ok()
+            .zip(usize::try_from(page).ok())
+            .and_then(|(pages, page)| pages.checked_mul(page))
+            .filter(|&bytes| bytes > 0)
+            .ok_or_else(|| {
+                (
+                    libc::EINVAL,
+                    format!("the host's memory is unknown: {pages} pages of {page} bytes"),
+                )
+            })?;
+        Ok(Self {
+            bytes,
+            source: "host",
+        })
+    }
+}
+
+/// The buffer memory the owners share, as Linux keeps one tcp_mem for every
+/// CPU: the thresholds ntcp's NetworkConfig::memory_cap_for (tcp_init_mem)
+/// gives the memory the stack may use, "low" and "pressure" (where memory
+/// pressure ends and begins) and "max" (the cap), for the owners' charges
+/// together (SharedFlowLimits::buffer_memory), each owner publishing its
+/// charge in "batch" bytes (SharedFlowLimits::memory_batch_bytes, Linux's
+/// net.core.mem_pcpu_rsv), so that one owner's view of the others' lags by at
+/// most a batch each. loopback-pair's peer, a group of its own, has the same.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GroupMemory {
+    pub low: usize,
+    pub pressure: usize,
+    pub max: usize,
+    pub batch: usize,
+}
+
+impl GroupMemory {
+    /// SK_MEMORY_PCPU_RESERVE, 1 MiB with 4 KiB pages.
+    const BATCH: usize = ntcp::SharedBufferMemory::DEFAULT_BATCH;
+
+    fn of(memory_bytes: usize) -> Self {
+        let (low, pressure, max) = NetworkConfig::memory_cap_for(memory_bytes);
+        Self {
+            low,
+            pressure,
+            max,
+            batch: Self::BATCH,
+        }
+    }
+
+    fn thresholds(&self) -> ntcp::BufferMemory {
+        ntcp::BufferMemory {
+            low: self.low,
+            pressure: self.pressure,
+            high: self.max,
+        }
+    }
+
+    /// `floor`, ntcp's buffer_budget of an owner's `connections` (None: it
+    /// overflowed), once the cap holds it for each of the group's `members`:
+    /// all of them can open every connection at once.
+    fn admit(
+        &self,
+        members: usize,
+        floor: Option<usize>,
+        connections: usize,
+    ) -> Result<usize, String> {
+        let floor = floor
+            .ok_or_else(|| format!("the buffer budget of {connections} connections overflows"))?;
+        let need = floor
+            .checked_mul(members)
+            .ok_or_else(|| format!("{members} owners of a {floor}-byte buffer floor overflow"))?;
+        if self.max < need {
+            return Err(format!(
+                "the owners' buffer cap, {} bytes, is below the {need} their {members} x \
+                 {connections} connections need to open ({floor} each)",
+                self.max
+            ));
+        }
+        Ok(floor)
+    }
+}
+
+/// The Network of `network` (its link set) on `io`, a member of `flows`,
+/// whose group of `members` shares `group`: checked that it holds every
+/// member's max_connections on this backend, on one that segments TCP each
+/// output reservation also holding the largest aggregate, read before the
+/// Network reads it. The member's own thresholds are the group's, which
+/// ntcp applies to the group's charge.
 fn build<P: engine::Backend>(
     mut network: NetworkConfig,
     io: P,
     membership: &Membership,
     now: ntcp_native::Instant,
     neighbors: Option<&ntcp_native::SharedNeighbors>,
+    (group, members): (GroupMemory, usize),
 ) -> Result<Built, (i32, String)> {
     let connections = network.tcp.max_connections;
-    network.tcp.max_buffer_bytes = buffer_cap(
-        network.buffer_budget(connections, &io),
-        connections,
-        network.tcp.connection.send_capacity,
-    )
-    .map_err(|why| (libc::EINVAL, why))?;
-    let (max_buffer_bytes, tcp_segmentation) = (
-        network.tcp.max_buffer_bytes,
-        io.tcp_segmentation_capabilities(),
-    );
+    let floor = group
+        .admit(
+            members,
+            network.buffer_budget(connections, &io),
+            connections,
+        )
+        .map_err(|why| (libc::EINVAL, why))?;
+    network.tcp.max_buffer_bytes = group.max;
+    network.tcp.buffer_pressure_bytes = Some(group.pressure);
+    network.tcp.buffer_low_bytes = Some(group.low);
+    let tcp_segmentation = io.tcp_segmentation_capabilities();
     let net = Network::with_shared_flows(
         network,
         io,
@@ -285,7 +363,7 @@ fn build<P: engine::Backend>(
     .map_err(|e| (errno::of(&e), e.to_string()))?;
     Ok(Built {
         net: Box::new(net),
-        max_buffer_bytes,
+        floor,
         tcp_segmentation,
     })
 }
@@ -313,6 +391,7 @@ fn shared_flows(
     members: usize,
     inbox_packets: usize,
     config: &Config,
+    group: GroupMemory,
 ) -> Result<SharedFlows, (i32, String)> {
     SharedFlows::new(
         ownership,
@@ -321,11 +400,8 @@ fn shared_flows(
             inbox_packets,
             packet_bytes: packet_bytes(config),
             redirected_flows: REDIRECTED_FLOWS,
-            // A budget per member, each its own tcp thresholds: ntcp's
-            // shared group budget (a batch above 0) waits for its liveness
-            // follow-up.
-            buffer_memory: None,
-            memory_batch_bytes: 0,
+            buffer_memory: Some(group.thresholds()),
+            memory_batch_bytes: group.batch,
         },
     )
     .map_err(|e| (errno::of(&e), format!("ntcp shared flows: {e}")))
@@ -377,6 +453,8 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
         )
     })?;
     let config = Config::parse(&text).map_err(|e| (libc::EINVAL, format!("{path}: {e}")))?;
+    let memory = Memory::of(&config)?;
+    let buffer = GroupMemory::of(memory.bytes);
     let owners = config.owners;
     #[cfg_attr(not(feature = "dpdk"), allow(unused_mut))]
     let mut global = match config.io {
@@ -405,8 +483,14 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
                     format!("loopback peer's epoll: {e}"),
                 )
             })?;
-            let flows = shared_flows(software_ownership(owners), owners, LOOPBACK_INBOX, &config)?;
-            let peer = shared_flows(software_ownership(1), 1, LOOPBACK_INBOX, &config)?;
+            let flows = shared_flows(
+                software_ownership(owners),
+                owners,
+                LOOPBACK_INBOX,
+                &config,
+                buffer,
+            )?;
+            let peer = shared_flows(software_ownership(1), 1, LOOPBACK_INBOX, &config, buffer)?;
             let mut seeds: Vec<_> = members
                 .into_iter()
                 .map(|m| Mutex::new(Some(Seed::Loopback(m))))
@@ -416,6 +500,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
                 members: memberships(&config, flows, Some(peer))?,
                 seeds,
                 config,
+                buffer,
                 status: None,
                 active: AtomicUsize::new(0),
                 #[cfg(feature = "dpdk")]
@@ -432,6 +517,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
                 owners,
                 usize::from(port.rx_desc),
                 &config,
+                buffer,
             )?;
             let mut global = Global {
                 members: memberships(&config, flows, None)?,
@@ -440,11 +526,12 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
                     .map(|q| Mutex::new(Some(Seed::Dpdk(q))))
                     .collect(),
                 config,
+                buffer,
                 status: None,
                 active: AtomicUsize::new(0),
                 port: Some(port),
             };
-            global.status = status(&global.config, steering.description, tso)?;
+            global.status = status(&global.config, memory, buffer, steering.description, tso)?;
             global
         }
         #[cfg(not(feature = "dpdk"))]
@@ -458,7 +545,13 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
     if global.config.io == Io::LoopbackPair {
         // Every frame of the address lands on owner 0's link.
         let tso = json!({"requested": false, "active": false});
-        global.status = status(&global.config, json!({"mode": "loopback"}), tso)?;
+        global.status = status(
+            &global.config,
+            memory,
+            buffer,
+            json!({"mode": "loopback"}),
+            tso,
+        )?;
     }
     Ok(global)
 }
@@ -466,6 +559,8 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
 /// The status file of `config`, if it names one, written at once.
 fn status(
     config: &Config,
+    memory: Memory,
+    buffer: GroupMemory,
     steering: Value,
     tso: Value,
 ) -> Result<Option<Arc<Status>>, (i32, String)> {
@@ -484,6 +579,13 @@ fn status(
     header.insert(
         "max_connections_per_owner".into(),
         config.max_connections.into(),
+    );
+    header.insert("memory_bytes".into(), memory.bytes.into());
+    header.insert("memory_source".into(), memory.source.into());
+    header.insert(
+        "buffer_memory".into(),
+        json!({"low": buffer.low, "pressure": buffer.pressure, "max": buffer.max,
+               "batch_bytes": buffer.batch}),
     );
     let addresses: Vec<_> = (0..config.threads())
         .map(|i| config.address_of(i))
@@ -601,15 +703,22 @@ fn build_owner(
         )
     };
     let setup = |e: ntcp_native::Error| built((errno::of(&e), e.to_string()));
+    // loopback-pair's peer is a group of its own.
+    let members = if index == config.owners {
+        1
+    } else {
+        config.owners
+    };
+    let share = (global.buffer, members);
     let Built {
         mut net,
-        max_buffer_bytes,
+        floor,
         tcp_segmentation,
     } = match seed {
         Seed::Loopback(socket) => {
-            build(network, Wire(socket), membership, now, None).map_err(built)?
+            build(network, Wire(socket), membership, now, None, share).map_err(built)?
         }
-        Seed::Peer(hub) => build(network, hub, membership, now, None).map_err(built)?,
+        Seed::Peer(hub) => build(network, hub, membership, now, None, share).map_err(built)?,
         #[cfg(feature = "dpdk")]
         Seed::Dpdk(handle) => {
             let port = global.port.as_ref().expect("a DPDK port");
@@ -626,7 +735,15 @@ fn build_owner(
                     gateway: config.gateway,
                 },
             };
-            build(network, queue, membership, now, Some(&port.neighbors)).map_err(built)?
+            build(
+                network,
+                queue,
+                membership,
+                now,
+                Some(&port.neighbors),
+                share,
+            )
+            .map_err(built)?
         }
     };
     // An owner that sleeps on its backend also wakes for handoffs; a
@@ -658,7 +775,7 @@ fn build_owner(
             wake,
             watch,
         ),
-        max_buffer_bytes,
+        floor,
         status::tcp_segmentation(tcp_segmentation),
     ))
 }
@@ -715,17 +832,19 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
         );
         return -libc::EBUSY;
     };
-    let built = build_owner(&global, index, seed).and_then(|(owner, budget, segmentation)| {
+    let built = build_owner(&global, index, seed).and_then(|(owner, floor, segmentation)| {
         if let Some(status) = &global.status {
-            status.running(index, budget, segmentation).map_err(|e| {
-                (
-                    e.raw_os_error().unwrap_or(libc::EIO),
-                    format!(
-                        "status file {}: owner {index}: {e}",
-                        status.path().display()
-                    ),
-                )
-            })?;
+            status
+                .running(index, floor, global.buffer.max, segmentation)
+                .map_err(|e| {
+                    (
+                        e.raw_os_error().unwrap_or(libc::EIO),
+                        format!(
+                            "status file {}: owner {index}: {e}",
+                            status.path().display()
+                        ),
+                    )
+                })?;
         }
         Ok(owner)
     });
@@ -1245,4 +1364,210 @@ pub unsafe extern "C" fn ntcp_mux_epoll_wait(
 #[unsafe(no_mangle)]
 pub extern "C" fn ntcp_mux_sync() -> c_int {
     ret(with_owner(|o| o.sync()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use config::Flush;
+
+    #[test]
+    fn the_owners_share_tcp_init_mems_thresholds_in_batches_of_a_mebibyte() {
+        // Our guest: 32 GiB less 8 GiB of hugepages.
+        let memory = 24 << 30;
+        assert_eq!(
+            GroupMemory::of(memory),
+            GroupMemory {
+                low: 1_207_959_552,
+                pressure: 1_610_612_736,
+                max: 2_415_919_104,
+                batch: 1 << 20,
+            }
+        );
+        assert_eq!(
+            GroupMemory::of(memory).thresholds(),
+            ntcp::BufferMemory {
+                low: 1_207_959_552,
+                pressure: 1_610_612_736,
+                high: 2_415_919_104,
+            }
+        );
+        // 4 owners of 1024 connections, TSO and MTU 1500: ntcp c703dfa's
+        // floor of one owner, 4 x 164,560,657 under the cap.
+        assert_eq!(
+            GroupMemory::of(memory).admit(4, Some(164_560_657), 1024),
+            Ok(164_560_657)
+        );
+    }
+
+    #[test]
+    fn a_cap_below_every_owners_floor_fails_loudly() {
+        let group = GroupMemory::of(1 << 30);
+        // An exact fit is enough.
+        assert_eq!(group.admit(2, Some(group.max / 2), 8), Ok(group.max / 2));
+        let short = group.admit(2, Some(group.max / 2 + 1), 8).unwrap_err();
+        assert!(
+            short.contains(&format!("{} bytes", group.max))
+                && short.contains(&format!(
+                    "below the {} their 2 x 8",
+                    (group.max / 2 + 1) * 2
+                )),
+            "{short}"
+        );
+        let floor = group.admit(2, None, 1024).unwrap_err();
+        assert!(floor.contains("1024 connections overflows"), "{floor}");
+        let product = group.admit(usize::MAX, Some(2), 1).unwrap_err();
+        assert!(product.contains("buffer floor overflow"), "{product}");
+    }
+
+    const CONNECTIONS: usize = 4;
+
+    /// An owner at `address` on `wire`, one end of the loopback engine's
+    /// link, whose buffer budget is ntcp's floor of CONNECTIONS and
+    /// `headroom`.
+    fn owner(address: Ipv4Addr, wire: std::os::unix::net::UnixDatagram, headroom: usize) -> Owner {
+        let mut network = NetworkConfig::new(IpAddr::V4(address), 1500);
+        network.tcp.max_connections = CONNECTIONS;
+        network.tcp.connection.timebase.units_per_second = 1_000_000_000;
+        network.ephemeral_ports = owner::CONNECT_PORTS;
+        let wire = Wire(wire);
+        network.tcp.max_buffer_bytes =
+            network.buffer_budget(CONNECTIONS, &wire).unwrap() + headroom;
+        let now = owner::monotonic_ns();
+        let net = Network::new(network, wire, [7; 32], now).unwrap();
+        Owner::new(
+            address,
+            CONNECTIONS,
+            Flush::Deferred,
+            Box::new(net),
+            now,
+            None,
+            None,
+        )
+    }
+
+    /// Drive both owners once, without waiting.
+    fn drive(a: &mut Owner, a_epoll: i32, b: &mut Owner, b_epoll: i32) {
+        a.epoll_wait(a_epoll, 8, 0).unwrap();
+        b.epoll_wait(b_epoll, 8, 0).unwrap();
+    }
+
+    /// Whether `epoll` reports EPOLLOUT for its one socket now.
+    fn writable(owner: &mut Owner, epoll: i32) -> bool {
+        owner
+            .epoll_wait(epoll, 8, 0)
+            .unwrap()
+            .iter()
+            .any(|&(events, _)| events & libc::EPOLLOUT as u32 != 0)
+    }
+
+    #[test]
+    fn a_write_the_budget_refuses_is_partial_or_eagain_and_writable_again_once_the_peer_reads() {
+        let (near, far) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        near.set_nonblocking(true).unwrap();
+        far.set_nonblocking(true).unwrap();
+        let (server_address, client_address) =
+            (Ipv4Addr::new(198, 18, 0, 1), Ipv4Addr::new(198, 18, 0, 2));
+        // Room for the send ring of one connection (2 bytes per byte of its
+        // 64 KiB) and RACK and SACK ledgers of about 1 KiB queued, not for a
+        // full send buffer (70 bytes per byte).
+        let headroom = 2 * 65536 + 70 * 1024;
+        let mut server = owner(server_address, near, headroom);
+        let mut client = owner(client_address, far, CONNECTIONS * 70 * 65536);
+        let stream = libc::SOCK_STREAM | libc::SOCK_NONBLOCK;
+        let listener = server.socket_create(libc::AF_INET, stream, 0).unwrap();
+        server
+            .bind(listener, SocketAddrV4::new(server_address, 7000))
+            .unwrap();
+        server.listen(listener, 4).unwrap();
+        let dialer = client.socket_create(libc::AF_INET, stream, 0).unwrap();
+        assert_eq!(
+            client.connect(dialer, SocketAddrV4::new(server_address, 7000)),
+            Err(libc::EINPROGRESS)
+        );
+        let (server_epoll, client_epoll) = (
+            server.epoll_create().unwrap(),
+            client.epoll_create().unwrap(),
+        );
+        let both = (libc::EPOLLIN | libc::EPOLLOUT) as u32;
+        client
+            .epoll_ctl(client_epoll, libc::EPOLL_CTL_ADD, dialer, Some((both, 0)))
+            .unwrap();
+        let accepted = loop {
+            drive(&mut server, server_epoll, &mut client, client_epoll);
+            match server.accept(listener, libc::SOCK_NONBLOCK) {
+                Ok((fd, _)) => break fd,
+                Err(errno) => assert_eq!(errno, libc::EAGAIN),
+            }
+        };
+        server
+            .epoll_ctl(server_epoll, libc::EPOLL_CTL_ADD, accepted, Some((both, 0)))
+            .unwrap();
+        let data: Vec<u8> = (0..1 << 20).map(|i: u32| (i * 7 % 251) as u8).collect();
+        let (mut sent, mut received) = (0, Vec::with_capacity(data.len()));
+        let mut buffer = vec![0u8; 65536];
+        let (mut partial, mut refused) = (0, 0);
+        while received.len() < data.len() {
+            // Write until the budget refuses: prefixes, then EAGAIN, each
+            // counted as throttled by memory, not by a full send buffer
+            // (64 KiB, which the headroom never lets the queue reach).
+            while sent < data.len() {
+                let offered = &data[sent..data.len().min(sent + 65536)];
+                let throttled = server.counters().memory_throttled_writes;
+                match server.write(accepted, &[offered]) {
+                    Ok(n) => {
+                        let n = n as usize;
+                        assert!(
+                            0 < n && n <= offered.len(),
+                            "wrote {n} of {}",
+                            offered.len()
+                        );
+                        sent += n;
+                        if n < offered.len() {
+                            assert!(server.counters().memory_throttled_writes > throttled);
+                            partial += 1;
+                        }
+                    }
+                    Err(errno) => {
+                        assert_eq!(errno, libc::EAGAIN, "a write the budget refused");
+                        assert!(server.counters().memory_throttled_writes > throttled);
+                        // Not writable again until the peer's ACKs free
+                        // room: the client has not run since.
+                        assert!(!writable(&mut server, server_epoll), "writable at once");
+                        refused += 1;
+                        break;
+                    }
+                }
+            }
+            // The peer reads; its ACKs make the server writable again.
+            let before = received.len();
+            while received.len() == before {
+                drive(&mut server, server_epoll, &mut client, client_epoll);
+                loop {
+                    match client.read(dialer, &mut [&mut buffer]) {
+                        Ok(n) if n > 0 => received.extend_from_slice(&buffer[..n as usize]),
+                        Ok(_) => panic!("the server closed"),
+                        Err(errno) => {
+                            assert_eq!(errno, libc::EAGAIN);
+                            break;
+                        }
+                    }
+                }
+            }
+            if sent < data.len() {
+                let mut waits = 0;
+                while !writable(&mut server, server_epoll) {
+                    waits += 1;
+                    assert!(waits < 10_000, "the server never became writable again");
+                    drive(&mut server, server_epoll, &mut client, client_epoll);
+                }
+            }
+        }
+        assert_eq!(received, data);
+        assert!(
+            partial > 0 && refused > 0,
+            "{partial} partial writes, {refused} refused"
+        );
+        assert_eq!(server.refusals(), owner::Refusals::default());
+    }
 }

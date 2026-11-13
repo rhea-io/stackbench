@@ -73,3 +73,19 @@ pub fn of(error: &Error) -> i32 {
         Error::ConnectionClosed(reason) => closed(*reason),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusals_for_memory_ports_and_slots_are_told_apart() {
+        assert_eq!(of(&Error::NoMemory), libc::ENOMEM);
+        assert_eq!(of(&Error::AddressNotAvailable), libc::EADDRNOTAVAIL);
+        assert_eq!(of(&Error::Capacity), libc::EMFILE);
+        // ntcp-native maps the core's refusal for memory to its own.
+        let core = Error::from(EndpointError::Connection(TcpError::NoMemory));
+        assert!(matches!(core, Error::NoMemory));
+        assert_eq!(of(&core), libc::ENOMEM);
+    }
+}
