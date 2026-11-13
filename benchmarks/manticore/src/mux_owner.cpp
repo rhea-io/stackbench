@@ -282,6 +282,25 @@ void MuxOwnersAddListener ( DWORD uIP, int iPort, const Listener_t & tListener )
 	g_dListeners.Add ( tListener );
 }
 
+// $MANTICORE_MUX_CPU_BASE: unset (-1), or plain decimal digits in 0..INT_MAX
+static bool CpuBase ( int & iBase, CSphString & sError )
+{
+	iBase = -1;
+	const char * sText = getenv ( "MANTICORE_MUX_CPU_BASE" );
+	if ( !sText )
+		return true;
+	int64_t iValue = 0;
+	for ( const char * p = sText; *p && iValue<=INT_MAX; ++p )
+		iValue = ( *p>='0' && *p<='9' ) ? iValue*10 + ( *p-'0' ) : INT64_MAX;
+	if ( !*sText || iValue>INT_MAX )
+	{
+		sError.SetSprintf ( "MANTICORE_MUX_CPU_BASE must be an integer in 0..%d, not \"%s\"", INT_MAX, sText );
+		return false;
+	}
+	iBase = (int)iValue;
+	return true;
+}
+
 bool MuxOwnersStart ( int iOwners, int iBacklog, CSphString & sError )
 {
 	if ( iOwners<1 || iOwners>MSO_MAX_OWNERS )
@@ -289,6 +308,9 @@ bool MuxOwnersStart ( int iOwners, int iBacklog, CSphString & sError )
 		sError.SetSprintf ( "net_workers must be in 1..%d", MSO_MAX_OWNERS );
 		return false;
 	}
+	int iCpuBase;
+	if ( !CpuBase ( iCpuBase, sError ) )
+		return false;
 	if ( g_dListen.IsEmpty() )
 	{
 		sError = "no TCP listener configured";
@@ -311,6 +333,7 @@ bool MuxOwnersStart ( int iOwners, int iBacklog, CSphString & sError )
 	tConfig.listen_count = (unsigned)g_dListen.GetLength();
 	tConfig.backlog = iBacklog>0 ? iBacklog : 1024;
 	tConfig.stats_path = getenv ( "MANTICORE_MUX_STATS" );
+	tConfig.cpu_base = iCpuBase;
 	mso_hooks tHooks { OwnerMain, HookRun, HookEvent, HookAccepted };
 
 	char szError[512];

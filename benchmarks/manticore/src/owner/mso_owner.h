@@ -54,6 +54,8 @@ struct mso_config {
     unsigned listen_count;
     int backlog;                    /* > 0 */
     const char *stats_path;         /* NULL, or the statistics file (copied) */
+    int cpu_base;                   /* -1, or owner i runs on CPU cpu_base + i where the
+                                     * backend lets the stack executor pin threads */
 };
 
 struct mso_hooks {

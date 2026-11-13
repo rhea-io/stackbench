@@ -18,6 +18,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sched.h>
 #include <sys/epoll.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -25,6 +26,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -382,10 +384,39 @@ static int TestMain ( int, char ** )
 	Listener_t tListener { -1, true, Proto_e::HTTP, false, false };
 	MuxOwnersAddListener ( htonl ( INADDR_LOOPBACK ), iPort, tListener );
 	CSphString sError;
+	// an owner CPU base that is not a plain decimal in 0..INT_MAX is refused before any owner starts
+	for ( const char * sBad : { "", "-1", "1x", " 2", "2147483648" } )
+	{
+		setenv ( "MANTICORE_MUX_CPU_BASE", sBad, 1 );
+		CHECK ( !MuxOwnersStart ( 2, 128, sError ) );
+		CHECK ( strstr ( sError.cstr(), "MANTICORE_MUX_CPU_BASE" )!=nullptr );
+	}
+	// owner i on CPU base + i, where two adjacent CPUs are ours; else unpinned, on the process's CPUs
+	cpu_set_t tOurs;
+	REQUIRE ( sched_getaffinity ( 0, sizeof ( tOurs ), &tOurs )==0 );
+	int iBase = -1;
+	for ( int i = 0; i + 1<CPU_SETSIZE && iBase<0; ++i )
+		if ( CPU_ISSET ( i, &tOurs ) && CPU_ISSET ( i + 1, &tOurs ) )
+			iBase = i;
+	if ( iBase>=0 )
+		setenv ( "MANTICORE_MUX_CPU_BASE", std::to_string ( iBase ).c_str(), 1 );
+	else
+		unsetenv ( "MANTICORE_MUX_CPU_BASE" );
 	REQUIRE ( MuxOwnersStart ( 2, 128, sError ) );
 
 	for ( int i = 0; i<2; ++i )
-		OnOwner ( i, [i] { g_dOwnerTid[i] = Tid(); } );
+		OnOwner ( i, [i, iBase, tOurs] {
+			g_dOwnerTid[i] = Tid();
+			cpu_set_t tGot, tWant;
+			CHECK ( sched_getaffinity ( 0, sizeof ( tGot ), &tGot )==0 );
+			CPU_ZERO ( &tWant );
+			CPU_SET ( iBase + i, &tWant );
+			CHECK ( CPU_EQUAL ( &tGot, iBase>=0 ? &tWant : &tOurs ) );
+		} );
+	if ( iBase>=0 )
+		printf ( "owner-unit: owners pinned to CPUs %d and %d\n", iBase, iBase + 1 );
+	else
+		printf ( "owner-unit: no two adjacent CPUs of ours, owners left on the process's CPUs\n" );
 	g_hOwnerTids = { g_dOwnerTid[0], g_dOwnerTid[1] };
 	CHECK ( g_dOwnerTid[0]!=g_dOwnerTid[1] );
 	CHECK ( !g_hOwnerTids.count ( Tid() ) );

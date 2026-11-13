@@ -18,7 +18,8 @@ int MuxRun ( int argc, char ** argv, int ( *fnEntry ) ( int, char ** ) );
 
 /// controller: a TCP listen address (uIP in network byte order) every owner will listen on
 void MuxOwnersAddListener ( DWORD uIP, int iPort, const Listener_t & tListener );
-/// controller: start iOwners owners (statistics to $MANTICORE_MUX_STATS, if set)
+/// controller: start iOwners owners (statistics to $MANTICORE_MUX_STATS, if set; owner i on CPU
+/// $MANTICORE_MUX_CPU_BASE + i, if set, where the backend lets the stack executor pin threads)
 bool MuxOwnersStart ( int iOwners, int iBacklog, CSphString & sError );
 /// controller: stop accepting, end the owners' sessions, wait for the owners
 void MuxOwnersShutdown ();

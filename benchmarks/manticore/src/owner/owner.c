@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <linux/futex.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -373,7 +374,7 @@ int mso_start(const struct mso_config *config, const struct mso_hooks *hooks, vo
 {
     if (message && message_size) message[0] = '\0';
     if (!config || !hooks || !hooks->main || !hooks->run || !hooks->event || !hooks->accepted ||
-        !config->owners || config->owners > MSO_MAX_OWNERS || config->backlog <= 0 ||
+        !config->owners || config->owners > MSO_MAX_OWNERS || config->backlog <= 0 || config->cpu_base < -1 ||
         (config->listen_count && !config->listen) || net.owners)
         return -EINVAL;
 #if defined(USE_FSTACK) || defined(USE_DEMIKERNEL)
@@ -409,6 +410,10 @@ int mso_start(const struct mso_config *config, const struct mso_hooks *hooks, vo
         if (!o->listeners) goto fail;
         for (unsigned k = 0; k < config->listen_count; ++k) o->listeners[k] = -1;
         configs[i] = (struct stack_worker_config){ .index = i, .cpu = -1, .arg = o };
+        if (config->cpu_base >= 0 && (caps & STACK_WORKER_THREAD_AFFINITY)) {
+            if (i > (unsigned)(INT_MAX - config->cpu_base)) { rc = -EINVAL; goto fail; }
+            configs[i].cpu = config->cpu_base + (int)i;
+        }
         /* Where owners otherwise share their kthread's block (Caladan), each
          * takes one of its own: searchd's thread-locals are then the owner's. */
         if (caps & STACK_WORKER_NATIVE_TLS_ON_REQUEST) configs[i].flags = STACK_WORKER_REQUIRE_NATIVE_TLS;
