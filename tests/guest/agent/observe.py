@@ -596,12 +596,25 @@ def cost(shims, completed=None):
     return record
 
 
+def receive(owners):
+    """The full drives of the owners whose counter and shim count growth are `owners` (a list of their
+    rows: counters, shim; None for an owner without both snapshots) by the frames each received from the
+    backend (stack_native.received_per_drive(): the frames per nonempty drive and each bucket's share of
+    the drives), summed over them; None where an owner's is unknown."""
+    if None in owners:
+        return None
+    buckets = {bucket: sum(row["shim"]["received_per_drive"][bucket] for row in owners)
+               for bucket in stack_native.NTCP_RECEIVE_BUCKETS}
+    return stack_native.received_per_drive(sum(row["counters"]["received"] for row in owners), buckets)
+
+
 class NtcpCounters(load.StackHook):
     """ntcp's owner counters over each measured window, and their plausibility against
     `observer`'s connections (which ends first). The shim counts' growth (stack_native.shim_counts(),
     with the epoll_waits that returned at least 4 events) is recorded only: one that went back is a
-    note of the window's "shim_notes", not a problem. From it each owner's cost() and, once the point
-    stands, the point's (all owners', with its completed requests) as the record's "cost"."""
+    note of the window's "shim_notes", not a problem. From it each owner's cost() and receive() (its
+    full drives by the frames they received, with its counter "received") and, once the point stands, the
+    point's (all owners', the cost with its completed requests) as the record's "cost" and "receive"."""
     # The fewest events of an epoll_wait counted in a window's events_4_plus.
     LEAST_EVENTS = 4
     key = "stack"
@@ -655,13 +668,14 @@ class NtcpCounters(load.StackHook):
                          for name, count in refusals.items() if count > 0]
             shims = [stack_native.shim_counts(taken["shim"], f"ntcp owner {owner}'s {phase} snapshot")
                      for phase, taken in (("beginning", old), ("end", new))]
-            shim = deltas(*[{k: v for k, v in s.items() if k != "events_per_wait"} for s in shims], "shim",
+            histograms = ("events_per_wait", "received_per_drive")
+            shim = deltas(*[{k: v for k, v in s.items() if k not in histograms} for s in shims], "shim",
                           owner, notes)
-            shim["events_per_wait"] = deltas(*[s["events_per_wait"] for s in shims], "shim events_per_wait",
-                                             owner, notes)
+            for name in histograms:
+                shim[name] = deltas(*[s[name] for s in shims], f"shim {name}", owner, notes)
             shim["events_4_plus"] = stack_native.events_at_least(shim["events_per_wait"], self.LEAST_EVENTS)
             owners[str(owner)] = dict(counters=counters, gauges=gauges, refusals=refusals, shim=shim,
-                                      cost=cost([shim]))
+                                      cost=cost([shim]), receive=receive([dict(counters=counters, shim=shim)]))
         snapshots = {phase: {k: v for k, v in taken.items() if k != "answers"}
                      for phase, taken in (("begin", state), ("end", last))}
         memory = self.memory(state, last, owners, problems)
@@ -696,12 +710,14 @@ class NtcpCounters(load.StackHook):
 
     def complete(self, fields, point):
         """The point's cost(): every owner's shim counts with its completed requests (None without
-        the window's snapshots); and, with the window's snapshots, its memory_constrained mark: whether
+        the window's snapshots), and its receive(): every owner's full drives by the frames they received;
+        and, with the window's snapshots, its memory_constrained mark: whether
         an owner's refused growths or refused ledger splits, or the group's entries into memory pressure
         (MEMORY_CONSTRAINED), grew, each such one a deviation of the window (the group's once)."""
         owners = fields.get("owners")
         shims = [None if row is None else row["shim"] for row in owners.values()] if owners else None
         fields["cost"] = None if shims is None else cost(shims, point["completed"])
+        fields["receive"] = receive(list(owners.values())) if owners else None
         if not owners:
             return fields, {}, []
         constrained = [dict(phase="window", kind="memory_constrained", owner=int(owner), counter=name,

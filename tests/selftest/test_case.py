@@ -195,7 +195,8 @@ shim = dict(epoll_waits=3, empty_epoll_waits=1, deferred_writes=deferred, deferr
             wait_ns=900, spin_ns=600, drives_flush=4, drives_service=5, polls_empty=2, run_ns=1000,
             send_buffer_locks=0, receive_buffer_locks=int(os.environ.get("FAKE_RECEIVE_LOCKS", "0")),
             buffer_refusals=0,
-            events_per_wait={"1": 2, "2": 0, "3": 0, "4": 1, "5-8": 0, "9-16": 0, "17+": 0})
+            events_per_wait={"1": 2, "2": 0, "3": 0, "4": 1, "5-8": 0, "9-16": 0, "17+": 0},
+            received_per_drive={"0": 2, "1": 1, "2-3": 1, "4-7": 0, "8-15": 0, "16-31": 0, "32-64": 0})
 # Keys sorted, as the shim's serde_json writes them.
 refusals = dict(eaddrnotavail=0, emfile=0, enomem=0)
 # The memory the shim takes from its configuration, unless FAKE_MEMORY overrides it, and tcp_init_mem's

@@ -232,7 +232,9 @@ class FakeSystem:
 class Owners:
     """ntcp's owners answering snapshot requests: on each poll (the snapshot's sleep), every
     owner in `answering` answers the requested token with its counters, which grow by
-    `growth` (owner -> {counter: per answer}) at each answer."""
+    `growth` (owner -> {counter: per answer}) at each answer: an events bucket's name grows it and
+    epoll_waits, polls_empty grows the empty received bucket too, and "received_per_drive" ({bucket: per
+    answer}) grows the received buckets."""
 
     def __init__(self, path, owners=4, answering=None, growth=None, steering=None):
         self.path, self.owners = Path(path), owners
@@ -242,7 +244,9 @@ class Owners:
         # keys sorted, as the shim's serde_json writes them
         self.refusals = {o: dict(eaddrnotavail=0, emfile=0, enomem=0) for o in range(owners)}
         self.shims = {o: dict(dict.fromkeys(native.NTCP_SHIM_COUNTS, 0),
-                              events_per_wait=dict.fromkeys(native.NTCP_EVENT_BUCKETS, 0)) for o in range(owners)}
+                              events_per_wait=dict.fromkeys(native.NTCP_EVENT_BUCKETS, 0),
+                              received_per_drive=dict.fromkeys(native.NTCP_RECEIVE_BUCKETS, 0))
+                      for o in range(owners)}
         self.snapshots = {o: None for o in range(owners)}
         self.steering = steering or dict(mode="rss", algorithm="Default", key_octets=40, table=[0, 1, 2, 3])
         self.write()
@@ -264,6 +268,12 @@ class Owners:
                         shim["events_per_wait"][name] += step
                         shim["epoll_waits"] += step
                         continue
+                    if name == "received_per_drive":
+                        for bucket, drives in step.items():
+                            shim[name][bucket] += drives
+                        continue
+                    if name == "polls_empty":
+                        shim["received_per_drive"]["0"] += step
                     target = (self.refusals if name in self.refusals[owner] else
                               self.shims if name in native.NTCP_SHIM_COUNTS else self.counters)
                     target[owner][name] += step
@@ -825,7 +835,7 @@ class HooksTest(unittest.TestCase):
 
     def test_shim_counts_over_a_window_are_recorded_only(self):
         quiet = dict(dict.fromkeys(native.NTCP_SHIM_COUNTS, 0), events_per_wait=dict.fromkeys(native.NTCP_EVENT_BUCKETS, 0),
-                     events_4_plus=0)
+                     received_per_drive=dict.fromkeys(native.NTCP_RECEIVE_BUCKETS, 0), events_4_plus=0)
         growth = {0: {"1": 30, "2": 4, "4": 2, "5-8": 1, "17+": 1, "empty_epoll_waits": 3, "deferred_writes": 12,
                       "deferred_flushes": 5, "aborts": 7}, 2: {"3": 2, "deferred_writes": 5}}
         owners = Owners(self.status, growth=growth)
@@ -884,8 +894,54 @@ class HooksTest(unittest.TestCase):
         cost = hooks[0].complete(fields, dict(completed=10))[0]["cost"]
         self.assertEqual(cost, dict(run_ns=None, spin_ns=None, work_ns=None, spin_share=None, wakes=None, drives=None,
                                     drives_per_wake=None, completed=10, work_ns_per_request=None))
+        # nor are its received frames per drive
+        self.assertIsNone(hooks[0].complete(fields, dict(completed=10))[0]["receive"])
         # a server without the shim's status has no cost at all
         self.assertIsNone(hooks[0].complete(dict(snapshots=None), dict(completed=10))[0]["cost"])
+        self.assertIsNone(hooks[0].complete(dict(snapshots=None), dict(completed=10))[0]["receive"])
+
+    def test_the_owners_full_drives_are_counted_by_the_frames_they_received(self):
+        # owner 0: 10 full drives, 4 empty, 3 of 1 frame, 2 of 2-3 and 1 of 32-64, 80 frames in all; owner 1:
+        # 2 empty drives; owners 2 and 3 drove none
+        growth = {0: {"drives_service": 10, "polls_empty": 4, "received": 80,
+                      "received_per_drive": {"1": 3, "2-3": 2, "32-64": 1}},
+                  1: {"drives_service": 2, "polls_empty": 2}}
+        owners = Owners(self.status, growth=growth)
+        hooks = self.hooks(owners)
+        _, (fields, problems) = self.window(hooks)
+        self.assertEqual((problems, fields["shim_notes"]), ([], []))
+        none = dict.fromkeys(native.NTCP_RECEIVE_BUCKETS, 0)
+        self.assertEqual(fields["owners"]["0"]["shim"]["received_per_drive"],
+                         dict(none, **{"0": 4, "1": 3, "2-3": 2, "32-64": 1}))
+        shares = dict.fromkeys(native.NTCP_RECEIVE_BUCKETS, 0.0)
+        self.assertEqual(fields["owners"]["0"]["receive"],
+                         dict(drives=10, nonempty=6, received=80, received_per_nonempty_drive=80 / 6,
+                              shares=dict(shares, **{"0": 0.4, "1": 0.3, "2-3": 0.2, "32-64": 0.1})))
+        self.assertEqual(fields["owners"]["1"]["receive"],
+                         dict(drives=2, nonempty=0, received=0, received_per_nonempty_drive=None,
+                              shares=dict(shares, **{"0": 1.0})))
+        # an owner that drove none has no shares and no mean
+        self.assertEqual(fields["owners"]["3"]["receive"],
+                         dict(drives=0, nonempty=0, received=0, received_per_nonempty_drive=None,
+                              shares=dict.fromkeys(native.NTCP_RECEIVE_BUCKETS)))
+        # the point's: every owner's drives together
+        completed = hooks[0].complete(fields, dict(completed=800))[0]
+        self.assertEqual(completed["receive"],
+                         dict(drives=12, nonempty=6, received=80, received_per_nonempty_drive=80 / 6,
+                              shares=dict(shares, **{"0": 0.5, "1": 0.25, "2-3": 2 / 12, "32-64": 1 / 12})))
+        # nothing arrives in a window: only the empty bucket fills
+        owners.growth = {o: {"drives_service": 5, "polls_empty": 5} for o in range(4)}
+        _, (fields, problems) = self.window(hooks, "w2")
+        completed = hooks[0].complete(fields, dict(completed=0))[0]
+        self.assertEqual(completed["receive"], dict(drives=20, nonempty=0, received=0, received_per_nonempty_drive=None,
+                                                    shares=dict(shares, **{"0": 1.0})))
+        # a bucket that went back is a note, and leaves the shares and the mean unknown
+        owners.growth = {0: {"drives_service": 2, "received": 5, "received_per_drive": {"1": -1, "4-7": 1}}}
+        _, (fields, problems) = self.window(hooks, "w3")
+        self.assertEqual((problems, fields["shim_notes"]), ([], ["ntcp owner 0: shim received_per_drive 1 went back by 1"]))
+        self.assertEqual(fields["owners"]["0"]["receive"],
+                         dict(drives=0, nonempty=0, received=5, received_per_nonempty_drive=None,
+                              shares=dict.fromkeys(native.NTCP_RECEIVE_BUCKETS)))
 
     def test_a_snapshot_without_a_gauge_is_refused(self):
         owners = Owners(self.status)

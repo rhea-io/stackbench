@@ -167,9 +167,14 @@ NTCP_STATUS_SCHEMA = "ntcp-mux-status-v3"
 # sleeps too); the drives with the flush budget (transmit only) and the full ones, and the full ones that
 # received no packet; and the owner thread's CPU time when the counts were taken (CLOCK_THREAD_CPUTIME_ID,
 # schedstat's run time), so that on DPDK its growth less spin_ns's is the owner's work. An epoll_wait that
-# returned events is a wake.
+# returned events is a wake. In "received_per_drive", the full drives that returned a report by how many
+# frames they received from the backend (first, last: at most 64, a drive's receive budget), so that "0" is
+# polls_empty, and ntcp's counter "received" over the drives of the others is the mean of those that
+# received any (received_per_drive()).
 NTCP_EVENT_BUCKETS = {"1": (1, 1), "2": (2, 2), "3": (3, 3), "4": (4, 4), "5-8": (5, 8), "9-16": (9, 16),
                       "17+": (17, None)}
+NTCP_RECEIVE_BUCKETS = {"0": (0, 0), "1": (1, 1), "2-3": (2, 3), "4-7": (4, 7), "8-15": (8, 15), "16-31": (16, 31),
+                        "32-64": (32, 64)}
 NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "deferred_writes", "deferred_flushes", "aborts",
                     "wait_ns", "spin_ns", "drives_flush", "drives_service", "polls_empty", "run_ns",
                     "send_buffer_locks", "receive_buffer_locks", "buffer_refusals")
@@ -919,23 +924,46 @@ def flow_owner(status):
 
 def shim_counts(shim, whose):
     """<shim>, the shim counts of an owner (<whose>, for errors) in a status, checked: dict(<each of
-    NTCP_SHIM_COUNTS>, events_per_wait={<each bucket of NTCP_EVENT_BUCKETS>: count}), every count a
-    non-negative integer, epoll_waits the sum of the buckets, spin_ns at most wait_ns and polls_empty at
-    most drives_service. They are recorded, never judged."""
-    require(isinstance(shim, dict) and set(shim) == {*NTCP_SHIM_COUNTS, "events_per_wait"},
-            f"{whose}: shim counts {shim!r} are not {[*NTCP_SHIM_COUNTS, 'events_per_wait']}")
-    events = shim["events_per_wait"]
-    require(isinstance(events, dict) and set(events) == set(NTCP_EVENT_BUCKETS),
-            f"{whose}: events_per_wait {events!r} has not the buckets {list(NTCP_EVENT_BUCKETS)}")
-    counts = [shim[name] for name in NTCP_SHIM_COUNTS] + list(events.values())
+    NTCP_SHIM_COUNTS>, events_per_wait={<each bucket of NTCP_EVENT_BUCKETS>: count},
+    received_per_drive={<each bucket of NTCP_RECEIVE_BUCKETS>: count}), every count a non-negative integer,
+    epoll_waits the sum of the events buckets, spin_ns at most wait_ns, polls_empty at most drives_service and
+    the received buckets' "0", which they sum to at most drives_service. They are recorded, never judged."""
+    histograms = {"events_per_wait": NTCP_EVENT_BUCKETS, "received_per_drive": NTCP_RECEIVE_BUCKETS}
+    require(isinstance(shim, dict) and set(shim) == {*NTCP_SHIM_COUNTS, *histograms},
+            f"{whose}: shim counts {shim!r} are not {[*NTCP_SHIM_COUNTS, *histograms]}")
+    for name, buckets in histograms.items():
+        require(isinstance(shim[name], dict) and set(shim[name]) == set(buckets),
+                f"{whose}: {name} {shim[name]!r} has not the buckets {list(buckets)}")
+    events, received = shim["events_per_wait"], shim["received_per_drive"]
+    counts = [shim[name] for name in NTCP_SHIM_COUNTS] + list(events.values()) + list(received.values())
     require(all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in counts),
             f"{whose}: shim counts {shim!r} are not all non-negative integers")
     require(shim["epoll_waits"] == sum(events.values()),
             f"{whose}: epoll_waits {shim['epoll_waits']} is not the sum of events_per_wait {events}")
     for part, whole in (("spin_ns", "wait_ns"), ("polls_empty", "drives_service")):
         require(shim[part] <= shim[whole], f"{whose}: {part} {shim[part]} exceeds {whole} {shim[whole]}")
+    require(shim["polls_empty"] == received["0"],
+            f"{whose}: polls_empty {shim['polls_empty']} is not received_per_drive's \"0\" {received['0']}")
+    require(sum(received.values()) <= shim["drives_service"],
+            f"{whose}: received_per_drive {received} counts more drives than drives_service {shim['drives_service']}")
     return dict({name: shim[name] for name in NTCP_SHIM_COUNTS},
-                events_per_wait={bucket: events[bucket] for bucket in NTCP_EVENT_BUCKETS})
+                events_per_wait={bucket: events[bucket] for bucket in NTCP_EVENT_BUCKETS},
+                received_per_drive={bucket: received[bucket] for bucket in NTCP_RECEIVE_BUCKETS})
+
+
+def received_per_drive(received, buckets):
+    """The full drives of <buckets> (received_per_drive's counts or their growth, {bucket of
+    NTCP_RECEIVE_BUCKETS: drives}) that received <received> frames from the backend (ntcp's counter
+    "received", or its growth, over the same span): the drives, those that received any (`nonempty`), the
+    frames, the frames per nonempty drive (None without one) and each bucket's share of the drives (None
+    without one). Counts that went back (a note already) leave the shares and the mean unknown."""
+    drives = sum(buckets.values())
+    nonempty = drives - buckets["0"]
+    known = received >= 0 and all(count >= 0 for count in buckets.values())
+    return dict(drives=drives, nonempty=nonempty, received=received,
+                received_per_nonempty_drive=received / nonempty if known and nonempty else None,
+                shares={bucket: buckets[bucket] / drives if known and drives else None
+                        for bucket in NTCP_RECEIVE_BUCKETS})
 
 
 def events_at_least(events_per_wait, least):

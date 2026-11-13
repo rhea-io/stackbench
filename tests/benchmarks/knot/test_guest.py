@@ -301,7 +301,8 @@ def ntcp_status(owners, state="running", listening=lambda owner: [5353], token=N
     <lcores>, its snapshot answering <token> (None: none) with the shim counts <shim> (None: an idle owner's)."""
     if shim is None:
         shim = dict({name: 0 for name in stacks.native.NTCP_SHIM_COUNTS},
-                    events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS})
+                    events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS},
+                    received_per_drive={bucket: 0 for bucket in stacks.native.NTCP_RECEIVE_BUCKETS})
     def member(owner):
         found = dict(COUNTERS, **counters(owner))
         finished = state == "finished"
@@ -506,14 +507,16 @@ class MeasureTest(unittest.TestCase):
         # the immediate-flush diagnostic: its status names the configuration's mode and passes the gate
         idle = {name: 0 for name in stacks.native.NTCP_SHIM_COUNTS}
         self.ctx.native["flush"] = stacks.native.NTCP_IMMEDIATE
-        self.gate_shim = dict(idle, events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS})
+        self.gate_shim = dict(idle, events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS},
+                              received_per_drive={bucket: 0 for bucket in stacks.native.NTCP_RECEIVE_BUCKETS})
         self.assertEqual(self.run_measure(), [])
         self.assertEqual(len(self.launches), 1)
         # an immediate-flush owner that deferred writes fails it
         self.setUp()
         self.ctx.native["flush"] = stacks.native.NTCP_IMMEDIATE
         self.gate_shim = dict(idle, deferred_writes=2,
-                              events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS})
+                              events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS},
+                              received_per_drive={bucket: 0 for bucket in stacks.native.NTCP_RECEIVE_BUCKETS})
         self.assertEqual(self.run_measure(), [f"the gate's launch: ntcp owner {o}: 2 writes deferred with flush "
                                               "'immediate'" for o in range(4)])
         self.assertEqual(self.launches, [])

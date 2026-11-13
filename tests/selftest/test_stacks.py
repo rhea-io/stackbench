@@ -563,11 +563,14 @@ class FlowOwnerTest(unittest.TestCase):
 TOKEN = "case-before-stop"
 
 
-def shim(events=None, **counts):
-    """An owner's shim counts: <counts> and the epoll_waits of each bucket of <events> over none."""
+def shim(events=None, received=None, **counts):
+    """An owner's shim counts: <counts>, the epoll_waits of each bucket of <events> over none and the full
+    drives of each bucket of <received> over none but polls_empty's, the empty ones."""
     events = dict({bucket: 0 for bucket in native.NTCP_EVENT_BUCKETS}, **(events or {}))
+    received = dict({bucket: 0 for bucket in native.NTCP_RECEIVE_BUCKETS}, **{"0": counts.get("polls_empty", 0)},
+                    **(received or {}))
     quiet = dict(dict.fromkeys(native.NTCP_SHIM_COUNTS, 0), epoll_waits=sum(events.values()))
-    return dict(quiet, events_per_wait=events, **counts)
+    return dict(quiet, events_per_wait=events, received_per_drive=received, **counts)
 
 
 def finished(refusals=None, final=None, token=TOKEN, shim_counts=None, **counters):
@@ -882,16 +885,20 @@ class StatusFileTest(unittest.TestCase):
         self.assertEqual(len(counted["notes"]), 1)
 
     def test_shim_counts_are_parsed_and_only_recorded(self):
-        counts = shim(events={"1": 40, "4": 2, "5-8": 3, "17+": 1}, empty_epoll_waits=5, deferred_writes=9,
-                      deferred_flushes=4, aborts=6, wait_ns=9000, spin_ns=7000, drives_flush=50, drives_service=80,
-                      polls_empty=60, run_ns=12000)
+        counts = shim(events={"1": 40, "4": 2, "5-8": 3, "17+": 1}, received={"1": 9, "2-3": 6, "32-64": 4},
+                      empty_epoll_waits=5, deferred_writes=9, deferred_flushes=4, aborts=6, wait_ns=9000, spin_ns=7000,
+                      drives_flush=50, drives_service=80, polls_empty=60, run_ns=12000)
         parsed = native.shim_counts(json.loads(json.dumps(counts)), "owner 0")
         self.assertEqual(parsed, dict(epoll_waits=46, empty_epoll_waits=5, deferred_writes=9, deferred_flushes=4,
                                       aborts=6, wait_ns=9000, spin_ns=7000, drives_flush=50, drives_service=80,
                                       polls_empty=60, run_ns=12000, send_buffer_locks=0, receive_buffer_locks=0,
-                                      buffer_refusals=0, events_per_wait={"1": 40, "2": 0, "3": 0, "4": 2, "5-8": 3, "9-16": 0,
-                                                       "17+": 1}))
+                                      buffer_refusals=0,
+                                      events_per_wait={"1": 40, "2": 0, "3": 0, "4": 2, "5-8": 3, "9-16": 0,
+                                                       "17+": 1},
+                                      received_per_drive={"0": 60, "1": 9, "2-3": 6, "4-7": 0, "8-15": 0,
+                                                          "16-31": 0, "32-64": 4}))
         self.assertEqual(list(parsed["events_per_wait"]), list(native.NTCP_EVENT_BUCKETS))
+        self.assertEqual(list(parsed["received_per_drive"]), list(native.NTCP_RECEIVE_BUCKETS))
         # the epoll_waits that returned at least 4 (ntcp's 1 / 2 / 3 / >=4) or 5 events
         self.assertEqual([native.events_at_least(parsed["events_per_wait"], n) for n in (1, 2, 4, 5, 17)],
                          [46, 6, 6, 4, 1])
@@ -906,7 +913,17 @@ class StatusFileTest(unittest.TestCase):
                             # a shim before the spin counts has none of them
                             ({k: v for k, v in counts.items() if k not in ("spin_ns", "run_ns")}, "are not"),
                             (dict(counts, spin_ns=9001), "spin_ns 9001 exceeds wait_ns 9000"),
-                            (dict(counts, polls_empty=81), "polls_empty 81 exceeds drives_service 80")):
+                            (dict(counts, polls_empty=81), "polls_empty 81 exceeds drives_service 80"),
+                            # a shim before the received buckets has none of them
+                            ({k: v for k, v in counts.items() if k != "received_per_drive"}, "are not"),
+                            (dict(counts, received_per_drive={"0": 60}), "received_per_drive .* has not the buckets"),
+                            (dict(counts, received_per_drive=dict(counts["received_per_drive"], **{"1": -1})),
+                             "non-negative integers"),
+                            # the empty bucket is polls_empty
+                            (dict(counts, polls_empty=59), 'polls_empty 59 is not received_per_drive\'s "0" 60'),
+                            # no more drives received than ran
+                            (dict(counts, received_per_drive=dict(counts["received_per_drive"], **{"8-15": 2})),
+                             "counts more drives than drives_service 80")):
             with self.subTest(why=why), self.assertRaisesRegex(stacks.StackError, f"owner 0: .*{why}"):
                 native.shim_counts(broken, "owner 0")
         # however many writes were deferred, the case is not judged on them
