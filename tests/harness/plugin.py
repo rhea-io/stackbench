@@ -54,9 +54,9 @@ def profile_seconds(seconds):
     return seconds + PROFILE_RECORD_GRACE_SECONDS + PROFILE_SCRIPT_SECONDS + 2 * PROFILE_TOOL_SECONDS
 
 
-# The most one Context.profile_window() takes beyond its window: perf's stop and write-out, its two
-# reports, perf script's DWARF unwinding, inferno's two tools (load.PROFILE_SECONDS, the same).
-PROFILE_WINDOW_SECONDS = PROFILE_RECORD_GRACE_SECONDS + PROFILE_SCRIPT_SECONDS + 4 * PROFILE_TOOL_SECONDS
+# The most one Context.profile_window() takes beyond its window: perf's stop and write-out, its header,
+# its two reports, perf script's DWARF unwinding, inferno's two tools (load.PROFILE_SECONDS, the same).
+PROFILE_WINDOW_SECONDS = PROFILE_RECORD_GRACE_SECONDS + PROFILE_SCRIPT_SECONDS + 5 * PROFILE_TOOL_SECONDS
 
 
 # ---------------------------------------------------------------------------

@@ -174,6 +174,19 @@ STOPPED_BY_SIGINT = 128 + SIGINT
 REPORT_ARGS = ("--stdio", "--no-children", "-g", "none", "-n", "--percent-limit", "0")
 WINDOW_FILES = dict(stat="perf-stat.csv", report="perf-report.txt", threads="perf-threads.txt",
                     folded="perf.folded", svg="perf.svg")
+# perf report --header-only's first and last sample times (CLOCK_REALTIME with WINDOW_CLOCK); perf
+# record -a takes a while to start (it first describes every process), so the samples must be shown to
+# cover the load loop: the first one at its start at the latest, the last within COVER_SECONDS of its end
+# (an owner's busy-polling CPU never idles).
+SAMPLE_TIME = re.compile(r"^# time of (first|last) sample : (\d+\.\d+)\s*$", re.M)
+COVER_SECONDS = 0.5
+
+
+def sample_span(text):
+    """{first, last} sample times of perf report --header-only's text."""
+    found = {kind: float(value) for kind, value in SAMPLE_TIME.findall(text)}
+    require(set(found) == {"first", "last"}, f"perf's header names no first and last sample time: {text[-1000:]}")
+    return found
 
 
 class WindowProfile:
@@ -248,6 +261,13 @@ class WindowProfile:
         span = f"{start:.6f},{end:.6f}"
         files = {name: self.directory / file for name, file in WINDOW_FILES.items()}
         self.record.update(loop=dict(start=start, end=end), data_bytes=self.data.stat().st_size)
+        code, log = self.system.run([self.perf, "report", "-i", str(self.data), "--header-only"], "perf-header",
+                                    PROFILE_TOOL_SECONDS)
+        require(code == 0, f"perf report --header-only failed ({code}): {log[-2000:]}")
+        samples = self.record["samples"] = sample_span(log)
+        require(samples["first"] <= start and samples["last"] >= end - COVER_SECONDS,
+                f"perf sampled from {samples['first']:.3f} to {samples['last']:.3f}, not all of the load loop "
+                f"{start:.3f} to {end:.3f}")
         for name, sort in (("report", "dso,sym"), ("threads", "pid")):
             code, log = self.system.run([self.perf, "report", "-i", str(self.data), *REPORT_ARGS, "--sort", sort,
                                          "--time", span], f"perf-report-{name}", PROFILE_TOOL_SECONDS,

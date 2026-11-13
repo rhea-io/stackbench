@@ -153,7 +153,7 @@ MAX_REPEATS = 10
 # and the most its perf takes beyond its window (plugin.PROFILE_WINDOW_SECONDS, the same).
 PROFILE_POINTS = (FIXED,)
 PROFILE_SUFFIX = "-profile"
-PROFILE_SECONDS = 2520
+PROFILE_SECONDS = 2820
 # The closed-loop concurrencies of SWEEP, those settings()["repeats_at"] may repeat more often.
 CLOSED_LOOP_CONCURRENCIES = tuple(c for p, c in SWEEP if p == CLOSED_LOOP)
 # What the results' summary gives the median, min and max of.

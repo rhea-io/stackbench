@@ -493,6 +493,7 @@ class SweepTest(unittest.TestCase):
         self.runs, self.windows, self.results = [], [], {}
         self.outcomes = {}
         self.ctx = SimpleNamespace(work=self.tmp, paths=dict(roots=dict(load=str(self.tmp / "load"))),
+                                   case=dict(name="bench-4"),
                                    cpus=dict(peer=[11, 17, 23, 29]), server_address="198.18.0.9",
                                    config=dict(measure=load.settings()), load_hook=None,
                                    client_argv=lambda argv, cpus=None: ["ns", *map(str, cpus or self.ctx.cpus["peer"]),
