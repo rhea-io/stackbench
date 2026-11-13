@@ -3357,6 +3357,16 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
             serde_json::Value::Null,
             "{owner}"
         );
+        // ntcp's NetworkConfig::new sizes, which the shim keeps: send limits
+        // autotuned up to 4 MiB, receive rings up to 32 MiB (wscale 10).
+        assert_eq!(
+            member["buffers"],
+            serde_json::json!({
+                "send": {"min": 4096, "initial": 65536, "max": 4194304, "tuned": true},
+                "receive": {"min": 4096, "initial": 65536, "max": 33554432, "tuned": true},
+                "window_scale": 10}),
+            "{owner}"
+        );
         assert_eq!(counter(member, "segmented"), 0, "{owner}");
         assert_eq!(counter(member, "time_wait_overflows"), 0, "{owner}");
         assert_eq!(member["listening"], serde_json::json!([]), "{owner}");

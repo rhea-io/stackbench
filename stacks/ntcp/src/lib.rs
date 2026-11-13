@@ -217,6 +217,8 @@ struct Built {
     /// ntcp's buffer_budget of the owner's max_connections on its backend.
     floor: usize,
     tcp_segmentation: Option<ntcp_io::TcpSegmentationCapabilities>,
+    /// The buffer sizes the Network was built with (its tcp.buffers()).
+    buffers: ntcp::Buffers,
 }
 
 /// The memory the owners' TCP buffers are sized from: the configuration's
@@ -361,10 +363,12 @@ fn build<P: engine::Backend>(
         membership.member,
     )
     .map_err(|e| (errno::of(&e), e.to_string()))?;
+    let buffers = net.config().tcp.buffers();
     Ok(Built {
         net: Box::new(net),
         floor,
         tcp_segmentation,
+        buffers,
     })
 }
 
@@ -663,7 +667,7 @@ fn build_owner(
     global: &Global,
     index: usize,
     seed: Seed,
-) -> Result<(Owner, usize, Value), (i32, String)> {
+) -> Result<(Owner, usize, Value, Value), (i32, String)> {
     let config = &global.config;
     let address = config.address_of(index);
     let membership = &global.members[index];
@@ -714,6 +718,7 @@ fn build_owner(
         mut net,
         floor,
         tcp_segmentation,
+        buffers,
     } = match seed {
         Seed::Loopback(socket) => {
             build(network, Wire(socket), membership, now, None, share).map_err(built)?
@@ -777,6 +782,7 @@ fn build_owner(
         ),
         floor,
         status::tcp_segmentation(tcp_segmentation),
+        status::buffers(buffers),
     ))
 }
 
@@ -832,22 +838,23 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
         );
         return -libc::EBUSY;
     };
-    let built = build_owner(&global, index, seed).and_then(|(owner, floor, segmentation)| {
-        if let Some(status) = &global.status {
-            status
-                .running(index, floor, global.buffer.max, segmentation)
-                .map_err(|e| {
-                    (
-                        e.raw_os_error().unwrap_or(libc::EIO),
-                        format!(
-                            "status file {}: owner {index}: {e}",
-                            status.path().display()
-                        ),
-                    )
-                })?;
-        }
-        Ok(owner)
-    });
+    let built =
+        build_owner(&global, index, seed).and_then(|(owner, floor, segmentation, buffers)| {
+            if let Some(status) = &global.status {
+                status
+                    .running(index, floor, global.buffer.max, segmentation, buffers)
+                    .map_err(|e| {
+                        (
+                            e.raw_os_error().unwrap_or(libc::EIO),
+                            format!(
+                                "status file {}: owner {index}: {e}",
+                                status.path().display()
+                            ),
+                        )
+                    })?;
+            }
+            Ok(owner)
+        });
     match built {
         Ok(owner) => {
             let current = Current {
@@ -1392,8 +1399,9 @@ mod tests {
                 high: 2_415_919_104,
             }
         );
-        // 4 owners of 1024 connections, TSO and MTU 1500: ntcp c703dfa's
-        // floor of one owner, 4 x 164,560,657 under the cap.
+        // 4 owners of 1024 connections, TSO and MTU 1500: the floor of one
+        // owner at ntcp 0947bc8 (as at c703dfa: tuned directions open at
+        // their initial 64 KiB), 4 x 164,560,657 under the cap.
         assert_eq!(
             GroupMemory::of(memory).admit(4, Some(164_560_657), 1024),
             Ok(164_560_657)
@@ -1418,6 +1426,74 @@ mod tests {
         assert!(floor.contains("1024 connections overflows"), "{floor}");
         let product = group.admit(usize::MAX, Some(2), 1).unwrap_err();
         assert!(product.contains("buffer floor overflow"), "{product}");
+    }
+
+    /// The Window Scale option (kind 3) of the IPv4 TCP segment `packet`.
+    fn window_scale_option(packet: &[u8]) -> Option<u8> {
+        let tcp = &packet[usize::from(packet[0] & 0x0f) * 4..];
+        let options = &tcp[20..usize::from(tcp[12] >> 4) * 4];
+        let mut at = 0;
+        while at < options.len() {
+            match options[at] {
+                0 => return None,
+                1 => at += 1,
+                3 => return Some(options[at + 2]),
+                _ => at += usize::from(options[at + 1]),
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn an_owner_takes_ntcps_buffer_defaults_and_its_syn_offers_the_recorded_window_scale() {
+        let config = Config::parse(
+            r#"{"io": "loopback-pair", "address": "198.18.0.1", "owners": 1, "peer": "198.18.0.2",
+                "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#,
+        )
+        .unwrap();
+        let group = GroupMemory::of(24 << 30);
+        let flows = shared_flows(software_ownership(1), 1, LOOPBACK_INBOX, &config, group).unwrap();
+        let members = memberships(&config, flows, None).unwrap();
+        let (near, far) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        near.set_nonblocking(true).unwrap();
+        far.set_nonblocking(true).unwrap();
+        let now = owner::monotonic_ns();
+        let Built {
+            mut net, buffers, ..
+        } = build(
+            network_config(&config, config.address),
+            Wire(near),
+            &members[0],
+            now,
+            None,
+            (group, 1),
+        )
+        .unwrap();
+        // NetworkConfig::new's, untouched: autotuning up to 4 MiB of send
+        // and 32 MiB of receive, as Linux's tcp_wmem and tcp_rmem.
+        let recorded = status::buffers(buffers);
+        assert_eq!(
+            recorded,
+            json!({"send": {"min": 4096, "initial": 65536, "max": 4194304, "tuned": true},
+                   "receive": {"min": 4096, "initial": 65536, "max": 33554432,
+                               "tuned": true},
+                   "window_scale": 10})
+        );
+        assert_eq!(buffers.memory.high, group.max);
+        net.connect_from("198.18.0.2:7000".parse().unwrap(), None)
+            .unwrap();
+        net.drive(now, ntcp_native::WorkBudget::new(64, 64, 64, 64))
+            .unwrap();
+        let mut packet = [0u8; 2048];
+        let len = far.recv(&mut packet).expect("the SYN");
+        let packet = &packet[..len];
+        assert_eq!(packet[9], 6, "not TCP");
+        let flags = packet[usize::from(packet[0] & 0x0f) * 4 + 13];
+        assert_eq!(flags & 0x12, 0x02, "not a SYN");
+        assert_eq!(
+            window_scale_option(packet).map(u64::from),
+            recorded["window_scale"].as_u64()
+        );
     }
 
     const CONNECTIONS: usize = 4;

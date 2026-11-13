@@ -16,6 +16,11 @@
 //!               "state": "waiting" | "running" | "finished",
 //!               "max_buffer_bytes": null | B,
 //!               "buffer_floor": null | B,
+//!               "buffers": null | {"send": {"min": B, "initial": B, "max": B,
+//!                                          "tuned": true},
+//!                                "receive": {"min": B, "initial": B, "max": B,
+//!                                             "tuned": true},
+//!                                "window_scale": 10},
 //!               "tcp_segmentation": null | {"max_aggregate_len": ..., ...},
 //!               "listening": [7070], "backlogs": {"7070": 128},
 //!               "counters": null | {...},
@@ -54,14 +59,23 @@
 //! "max_buffer_bytes" (the owner's tcp.max_buffer_bytes, the group's
 //! "max"), "buffer_floor" (ntcp's buffer_budget of the owner's
 //! max_connections on its backend, which admits them at their open charge
-//! and leaves no room to write: "max" holds it for every owner) and
+//! and leaves no room to write: "max" holds it for every owner), "buffers"
+//! (the buffer sizes in bytes the owner's Network was built with, ntcp's
+//! tcp.buffers(), Linux's tcp_wmem and tcp_rmem: each connection's send
+//! limit and receive ring open at "initial", autotuning grows a "tuned"
+//! direction ("max" above "initial") up to "max" and memory pressure
+//! moderates it down to "min"; "window_scale" is the shift every SYN and
+//! SYN-ACK of the owner offers, which ntcp takes from the receive "max" as
+//! Linux's tcp_select_initial_window from tcp_rmem[2]) and
 //! "tcp_segmentation" (the TCP segmentation its backend offers ntcp, whose
 //! aggregates the budget charges; null: none, every segment leaves alone) are
 //! filled in when the owner starts. "counters" (ntcp's `Network::counters`
 //! of the owner; "memory_throttled_writes" counts the writes that took fewer
 //! bytes than offered, or none, because the budget refused their send
 //! storage, "memory_refused_opens" the opens it refused, "memory_refused_
-//! growths" the storage growths, "memory_pressures" the entries into memory
+//! growths" the storage growths, "ledger_split_refusals" the SACK splits of
+//! a RACK ledger entry refused (Linux's TCPWQUEUETOOBIG: the entry stays
+//! whole), "memory_pressures" the entries into memory
 //! pressure and "memory_pressure_us" the time in it; "buffer_bytes", the bytes
 //! the owner charged now, and "memory_pressure", under pressure now, are
 //! levels. The three pressure fields are the group's, the same in every
@@ -130,6 +144,7 @@ struct Member {
     state: &'static str,
     max_buffer_bytes: Value,
     buffer_floor: Value,
+    buffers: Value,
     tcp_segmentation: Value,
     listening: Vec<u16>,
     backlogs: Map<String, Value>,
@@ -188,6 +203,7 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         memory_pressure_us,
         memory_refused_opens,
         memory_refused_growths,
+        ledger_split_refusals,
         ..
     } = *counters;
     json!({
@@ -226,6 +242,7 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         "memory_pressure_us": memory_pressure_us,
         "memory_refused_opens": memory_refused_opens,
         "memory_refused_growths": memory_refused_growths,
+        "ledger_split_refusals": ledger_split_refusals,
     })
 }
 
@@ -271,6 +288,33 @@ pub fn build() -> Value {
         "debug": env!("NTCP_MUX_DEBUG") == "true",
         "debug_level": if level.is_empty() { Value::Null } else { level.into() },
         "debug_assertions": cfg!(debug_assertions),
+    })
+}
+
+/// The window scale a SYN offers for a receive maximum of `max` bytes, as
+/// ntcp's (connection.rs window_scale, private): the smallest shift whose
+/// largest window holds it, at most 14 (RFC 7323 section 2.3).
+pub fn window_scale(max: usize) -> u8 {
+    (0..=14)
+        .find(|&shift| max <= (65535usize << shift))
+        .unwrap_or(14)
+}
+
+/// An owner's buffer sizes, `buffers` (its Network's tcp.buffers()), as the
+/// status file names them.
+pub fn buffers(buffers: ntcp::Buffers) -> Value {
+    let direction = |sizes: ntcp::BufferSizes| {
+        json!({
+            "min": sizes.min,
+            "initial": sizes.initial,
+            "max": sizes.max,
+            "tuned": sizes.max > sizes.initial,
+        })
+    };
+    json!({
+        "send": direction(buffers.send),
+        "receive": direction(buffers.receive),
+        "window_scale": window_scale(buffers.receive.max),
     })
 }
 
@@ -320,6 +364,7 @@ impl Status {
                 state: "waiting",
                 max_buffer_bytes: Value::Null,
                 buffer_floor: Value::Null,
+                buffers: Value::Null,
                 tcp_segmentation: Value::Null,
                 listening: Vec::new(),
                 backlogs: Map::new(),
@@ -355,6 +400,7 @@ impl Status {
                     "state": m.state,
                     "max_buffer_bytes": m.max_buffer_bytes,
                     "buffer_floor": m.buffer_floor,
+                    "buffers": m.buffers,
                     "tcp_segmentation": m.tcp_segmentation,
                     "listening": m.listening,
                     "backlogs": m.backlogs,
@@ -378,12 +424,14 @@ impl Status {
         floor: usize,
         max_buffer_bytes: usize,
         tcp_segmentation: Value,
+        buffers: Value,
     ) -> io::Result<()> {
         self.update(|s| {
             let member = &mut s.members[owner];
             member.state = "running";
             member.max_buffer_bytes = max_buffer_bytes.into();
             member.buffer_floor = floor.into();
+            member.buffers = buffers;
             member.tcp_segmentation = tcp_segmentation;
         })
     }
@@ -515,6 +563,7 @@ mod tests {
         assert_eq!(first["members"][1]["address"], "10.0.0.1");
         assert_eq!(first["members"][1]["max_buffer_bytes"], Value::Null);
         assert_eq!(first["members"][1]["buffer_floor"], Value::Null);
+        assert_eq!(first["members"][1]["buffers"], Value::Null);
         let tso = ntcp_io::TcpSegmentationCapabilities {
             max_aggregate_len: 65535,
             max_segments: 64,
@@ -524,10 +573,22 @@ mod tests {
             allow_cwr: false,
         };
         status
-            .running(1, 1024, 4096, tcp_segmentation(Some(tso)))
+            .running(
+                1,
+                1024,
+                4096,
+                tcp_segmentation(Some(tso)),
+                json!({"window_scale": 1}),
+            )
             .unwrap();
         status
-            .running(0, 2048, 4096, tcp_segmentation(None))
+            .running(
+                0,
+                2048,
+                4096,
+                tcp_segmentation(None),
+                json!({"window_scale": 2}),
+            )
             .unwrap();
         status.listening(1, vec![(80, 0), (22, 4096)]).unwrap();
         let second = read();
@@ -536,6 +597,8 @@ mod tests {
         assert_eq!(second["members"][1]["buffer_floor"], 1024);
         assert_eq!(second["members"][0]["buffer_floor"], 2048);
         assert_eq!(second["members"][0]["max_buffer_bytes"], 4096);
+        assert_eq!(second["members"][1]["buffers"], json!({"window_scale": 1}));
+        assert_eq!(second["members"][0]["buffers"], json!({"window_scale": 2}));
         assert_eq!(
             second["members"][1]["tcp_segmentation"]["max_aggregate_len"],
             65535
@@ -566,6 +629,7 @@ mod tests {
             memory_pressure_us: 15,
             memory_refused_opens: 16,
             memory_refused_growths: 17,
+            ledger_split_refusals: 18,
             ..Default::default()
         };
         let counts = crate::owner::Shim {
@@ -623,6 +687,7 @@ mod tests {
             ("memory_pressure_us", json!(15)),
             ("memory_refused_opens", json!(16)),
             ("memory_refused_growths", json!(17)),
+            ("ledger_split_refusals", json!(18)),
         ] {
             assert_eq!(third["members"][1]["counters"][name], value, "{name}");
         }
@@ -701,6 +766,48 @@ mod tests {
         assert!(watch.poll(4 * SNAPSHOT_POLL_NS, take_none).is_err());
         std::fs::remove_file(&request).unwrap();
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn buffers_name_each_directions_sizes_and_the_scale_the_receive_max_offers() {
+        let sizes = |min, initial, max| ntcp::BufferSizes { min, initial, max };
+        let memory = ntcp::BufferMemory {
+            low: 1,
+            pressure: 2,
+            high: 3,
+        };
+        let tuned = ntcp::Buffers {
+            send: sizes(4096, 65536, 4 << 20),
+            receive: sizes(4096, 65536, 32 << 20),
+            memory,
+        };
+        assert_eq!(
+            buffers(tuned),
+            json!({"send": {"min": 4096, "initial": 65536, "max": 4194304, "tuned": true},
+                   "receive": {"min": 4096, "initial": 65536, "max": 33554432,
+                               "tuned": true},
+                   "window_scale": 10})
+        );
+        let fixed = ntcp::Buffers {
+            send: sizes(4096, 65536, 65536),
+            receive: sizes(4096, 65536, 65536),
+            ..tuned
+        };
+        assert_eq!(buffers(fixed)["send"]["tuned"], false);
+        assert_eq!(buffers(fixed)["receive"]["tuned"], false);
+        assert_eq!(buffers(fixed)["window_scale"], 1);
+        for (max, shift) in [
+            (1, 0),
+            (65535, 0),
+            (65536, 1),
+            (131070, 1),
+            (131071, 2),
+            ((32 << 20) - 1, 10),
+            (65535 << 14, 14),
+            (usize::MAX, 14),
+        ] {
+            assert_eq!(window_scale(max), shift, "{max}");
+        }
     }
 
     fn take_none() -> (Value, Value, Value) {
