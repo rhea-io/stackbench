@@ -432,6 +432,8 @@ static int utcp_sock_alloc_pipe(struct spdk_utcp_sock *sock, int sz) {
     return 0;
 }
 
+static int utcp_owner_index(const struct utcp_thread_state *owner);
+
 static int utcp_sock_set_recvbuf(struct spdk_sock *_sock, int sz) {
     struct spdk_utcp_sock *sock = __utcp_sock(_sock);
     int min_size;
@@ -461,6 +463,20 @@ static int utcp_sock_set_recvbuf(struct spdk_sock *_sock, int sz) {
     }
 
     _sock->impl_opts.recv_buf_size = sz;
+
+    /* The sizes the stack took (Linux's sk_rcvbuf and sk_sndbuf: the
+     * request clamped and doubled), one line per queue pair, as the accept
+     * line: the live tests compare the stacks' (tests/benchmarks/spdk). */
+    int rcvbuf = -1, sndbuf = -1;
+    socklen_t length = sizeof(rcvbuf);
+    int rcv_errno = mux_getsockopt(sock->fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, &length) ? mux_errno() : 0;
+    length = sizeof(sndbuf);
+    int snd_errno = mux_getsockopt(sock->fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, &length) ? mux_errno() : 0;
+    struct sockaddr_in peer;
+    socklen_t peer_length = sizeof(peer);
+    int port = mux_getpeername(sock->fd, (struct sockaddr *)&peer, &peer_length) ? -1 : ntohs(peer.sin_port);
+    fprintf(stderr, "utcp buffers: source port %d owner %d requested %d SO_RCVBUF %d (errno %d) SO_SNDBUF %d (errno %d)\n",
+            port, utcp_owner_index(sock->owner), sz, rcvbuf, rcv_errno, sndbuf, snd_errno);
 
     return 0;
 }
@@ -614,6 +630,11 @@ unsigned utcp_owner_end_failures(void) {
 
 unsigned utcp_owners_left(void) {
     return __atomic_load_n(&utcp_owners_running, __ATOMIC_RELAXED);
+}
+
+/* An owner's index, -1 for none. */
+static int utcp_owner_index(const struct utcp_thread_state *owner) {
+    return owner ? (int)owner->index : -1;
 }
 
 /* Each owner's accepted connections (utcp_stats.h). */
