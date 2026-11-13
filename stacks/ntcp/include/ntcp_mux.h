@@ -149,9 +149,10 @@
  * never sets errno. ntcp's errors map as follows:
  *
  *   would block (receive, send buffer, accept, connecting)    -EAGAIN
- *   connection or listener table full, no port to the peer     -EMFILE
+ *   connection or listener table full                          -EMFILE
+ *   open or setter refused by the buffer budget or allocator   -ENOMEM
  *   port in use                                                -EADDRINUSE
- *   address not the owner's                                    -EADDRNOTAVAIL
+ *   address not the owner's, no ephemeral port to the peer     -EADDRNOTAVAIL
  *   no route or neighbor for the destination                   -ENETUNREACH
  *   the Network stopped (its packet backend failed)            -ENETDOWN
  *   not connected                                              -ENOTCONN

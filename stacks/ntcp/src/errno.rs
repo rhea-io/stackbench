@@ -52,10 +52,16 @@ pub fn of(error: &Error) -> i32 {
     match error {
         Error::InvalidConfig(_) => libc::EINVAL,
         Error::InvalidHandle => libc::EBADF,
-        // The fixed connection or listener table is full, or no
-        // ephemeral port is free to the peer (ports are shared across
-        // peers).
+        // The fixed connection or listener table, or another fixed-size
+        // table, is full.
         Error::Capacity => libc::EMFILE,
+        // No ephemeral port is free to the peer (ports are shared across
+        // peers), as Linux's __inet_hash_connect.
+        Error::AddressNotAvailable => libc::EADDRNOTAVAIL,
+        // The buffer budget (tcp.max_buffer_bytes) or the allocator refused
+        // an open or a setter. A write refused memory takes a prefix or
+        // would block instead.
+        Error::NoMemory => libc::ENOMEM,
         Error::TimeWentBackwards => libc::EINVAL,
         Error::WouldBlock(_) => libc::EAGAIN,
         Error::Unsupported(_) => libc::EOPNOTSUPP,

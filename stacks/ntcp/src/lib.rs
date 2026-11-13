@@ -216,11 +216,45 @@ struct Built {
     tcp_segmentation: Option<ntcp_io::TcpSegmentationCapabilities>,
 }
 
+/// Bytes of an owner's buffer budget per byte of a connection's send
+/// capacity beyond ntcp's admission floor. ntcp charges a connection what it
+/// allocates, and NetworkConfig::buffer_budget, the floor that admits
+/// connections at their open charge beside the output reservations, leaves
+/// no room to write: a connection's writes add a send ring of 2 bytes per
+/// byte of its send capacity and RACK and SACK ledgers of 68 bytes per byte
+/// it holds queued (64 + 4, until ntcp keeps them per segment, its card A),
+/// as buffer_budget's documentation in ntcp tells.
+const SEND_BYTES_PER_BYTE: usize = 2 + 68;
+
+/// An owner's buffer budget (tcp.max_buffer_bytes): `floor`, ntcp's
+/// buffer_budget of `connections` (None: it overflowed), plus
+/// SEND_BYTES_PER_BYTE per byte of each connection's `send_capacity`, so
+/// that every connection can fill its send buffer. Until ntcp sizes the cap
+/// itself (its card E).
+fn buffer_cap(
+    floor: Option<usize>,
+    connections: usize,
+    send_capacity: usize,
+) -> Result<usize, String> {
+    let floor =
+        floor.ok_or_else(|| format!("the buffer budget of {connections} connections overflows"))?;
+    connections
+        .checked_mul(SEND_BYTES_PER_BYTE)
+        .and_then(|bytes| bytes.checked_mul(send_capacity))
+        .and_then(|headroom| floor.checked_add(headroom))
+        .ok_or_else(|| {
+            format!(
+                "the buffer budget of {connections} connections of {send_capacity} send bytes \
+                 overflows"
+            )
+        })
+}
+
 /// The Network of `network` (its link set) on `io`, a member of `flows`.
-/// ntcp charges each connection what its buffers can grow to (its default
-/// budget admits only about 55), and on a backend that segments TCP each
-/// output reservation the largest aggregate: the budget holds the owner's
-/// max_connections on this backend, read before the Network reads it.
+/// Its buffer budget (buffer_cap) holds the owner's max_connections on this
+/// backend, each with a full send buffer, and on a backend that segments TCP
+/// each output reservation the largest aggregate, read before the Network
+/// reads it.
 fn build<P: engine::Backend>(
     mut network: NetworkConfig,
     io: P,
@@ -229,12 +263,12 @@ fn build<P: engine::Backend>(
     neighbors: Option<&ntcp_native::SharedNeighbors>,
 ) -> Result<Built, (i32, String)> {
     let connections = network.tcp.max_connections;
-    network.tcp.max_buffer_bytes = network.buffer_budget(connections, &io).ok_or_else(|| {
-        (
-            libc::EINVAL,
-            format!("the buffer budget of {connections} connections overflows"),
-        )
-    })?;
+    network.tcp.max_buffer_bytes = buffer_cap(
+        network.buffer_budget(connections, &io),
+        connections,
+        network.tcp.connection.send_capacity,
+    )
+    .map_err(|why| (libc::EINVAL, why))?;
     let (max_buffer_bytes, tcp_segmentation) = (
         network.tcp.max_buffer_bytes,
         io.tcp_segmentation_capabilities(),
@@ -287,6 +321,11 @@ fn shared_flows(
             inbox_packets,
             packet_bytes: packet_bytes(config),
             redirected_flows: REDIRECTED_FLOWS,
+            // A budget per member, each its own tcp thresholds: ntcp's
+            // shared group budget (a batch above 0) waits for its liveness
+            // follow-up.
+            buffer_memory: None,
+            memory_batch_bytes: 0,
         },
     )
     .map_err(|e| (errno::of(&e), format!("ntcp shared flows: {e}")))
