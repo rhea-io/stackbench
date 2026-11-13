@@ -80,8 +80,9 @@ GROUPS = {
     "ntcp": (NTCP_CORE, NTCP_MUX, MUX, NTCP_IO_DPDK, MLX5, EAL, APP, RUST_STD, LIBC, KERNEL, UNCLASSIFIED),
     "ix": (IX_CORE, MUX, IX_DPDK, MLX5, EAL, APP, LIBC, KERNEL, UNCLASSIFIED),
 }
-# perf's names of the guest kernel's shared objects, beside its [k] mark.
-KERNEL_DSO = re.compile(r"^\[(kernel\.kallsyms|guest\.kernel\.kallsyms|[a-z0-9_]+)\]$")
+# perf's names of the guest kernel's shared objects (the kernel's and its modules'), beside its [k] mark;
+# not perf's user-space pseudo-objects.
+KERNEL_DSO = re.compile(r"^\[(?!(vdso|vsyscall|unknown|heap|stack|anon)\])[a-z0-9_.]+\]$")
 
 
 @dataclass(frozen=True)
