@@ -23,7 +23,11 @@ its connections per owner, elsewhere how many owner threads were active (Mantico
 owner threads; no other server does, and those threads' placement is None, NO_OWNER_THREAD).
 Where a hook before it marked the point's placement (every plugin's owners' accepted connections:
 Manticore's, h2o's, mtd's and memcached's), that one stands and these are recorded beside it,
-ntcp's connections as a cross-check (placed()).
+ntcp's connections as a cross-check (placed()). Each point, either mode, also gets the server's CPU
+time per completed request (server_cpu()): the user, system, irq and softirq ticks (SERVER_CPU_FIELDS) of
+every server CPU (stacks.roles server, the target CPUs among them) in microseconds, divided by its
+completed requests, as the point's `server_cpu_us_per_request`, with the same split into the target
+CPUs and the other server CPUs and each CPU's time in its "server_cpu".
 
 NtcpCounters (ntcp; the point record's "stack"): an owner counter snapshot at both
 boundaries (stacks.native.snapshot), the per-owner deltas of every counter and refusal, and
@@ -74,6 +78,8 @@ NSTAT_SECONDS = 10
 # and those counted per completed request.
 NSTAT_REQUIRED = ("TcpInSegs", "TcpOutSegs", "TcpRetransSegs", "TcpExtDelayedACKs")
 PER_REQUEST = ("TcpInSegs", "TcpOutSegs", "TcpRetransSegs")
+# The /proc/stat fields of a server CPU's time that count in the server's CPU time per request.
+SERVER_CPU_FIELDS = ("user", "system", "irq", "softirq")
 # The busy fraction of a load CPU that marks its window client_bound.
 CLIENT_BOUND = 0.9
 # The frames an owner without connections may take in one window: ARP (always queue 0).
@@ -383,18 +389,21 @@ class Observer(load.StackHook):
         fields = dict(seconds=round(after["monotonic"] - before["monotonic"], 6),
                       clock_ticks_per_second=os.sysconf("SC_CLK_TCK"), schedstat_version=after["schedstat_version"],
                       cpus=cpus, threads=thread_deltas(before["threads"], after["threads"]), connections=record,
-                      client_irqs=irqs, client_tcp=dict(counters=counters), client=dict(peer=list(ctx.cpus["peer"])))
+                      client_irqs=irqs, client_tcp=dict(counters=counters), client=dict(peer=list(ctx.cpus["peer"])),
+                      server=dict(cpus=list(ctx.cpus["server"]), target=list(ctx.cpus["target"])))
         return fields, problems
 
     def complete(self, fields, point):
         """The client's TCP segments per completed request and the busy fraction of each load CPU;
         in a closed loop, one at least CLIENT_BOUND busy marks the point client_bound, a deviation
         of its window. An open loop's point is not marked so (client bound None, no threshold).
-        Either's placement marks are placed()'s."""
+        Either's placement marks are placed()'s, and its server_cpu_us_per_request server_cpu()'s."""
         completed = point["completed"]
         counters = fields["client_tcp"]["counters"]
         fields["client_tcp"]["per_request"] = {name: counters[name] / completed if completed else None
                                                for name in PER_REQUEST}
+        fields["server_cpu"] = server_cpu(fields, completed)
+        cpu_marks = dict(server_cpu_us_per_request=fields["server_cpu"]["us_per_request"]["total"])
         client = fields["client"]
         require(point["mode"] in (load.CLOSED_LOOP, load.POISSON), f"a point of mode {point['mode']!r}")
         closed = point["mode"] == load.CLOSED_LOOP
@@ -403,6 +412,7 @@ class Observer(load.StackHook):
         client["cpus"] = {str(cpu): busy(fields["cpus"][str(cpu)], fields["cpus"][str(cpu)]["schedstat"],
                                          fields["seconds"]) for cpu in client["load"]}
         fields["placement"], marks = placed(fields, point)
+        marks.update(cpu_marks)
         if not closed:
             client["bound"] = None
             return fields, marks, []
@@ -410,6 +420,24 @@ class Observer(load.StackHook):
                  for cpu, row in client["cpus"].items() if row["busy"] is not None and row["busy"] >= CLIENT_BOUND]
         client["bound"] = bool(bound)
         return fields, dict(client_bound=bool(bound), **marks), bound
+
+
+def server_cpu(fields, completed):
+    """The server's CPU time over a window, from Observer.end()'s `fields`: the SERVER_CPU_FIELDS ticks
+    of each server CPU in microseconds (`per_cpu_us`), their sum over every server CPU (`total`), its
+    target CPUs and the other ones, and each of those per one of `completed` requests (None without
+    one)."""
+    server, target = fields["server"]["cpus"], fields["server"]["target"]
+    require(set(target) <= set(server), f"owner CPUs {target} outside the server CPUs {server}")
+    hz = fields["clock_ticks_per_second"]
+    per_cpu = {str(cpu): sum(fields["cpus"][str(cpu)][name] for name in SERVER_CPU_FIELDS) * 1e6 / hz
+               for cpu in server}
+    other = [cpu for cpu in server if cpu not in target]
+    us = dict(total=sum(per_cpu.values()), target=sum(per_cpu[str(cpu)] for cpu in target),
+              other=sum(per_cpu[str(cpu)] for cpu in other))
+    return dict(fields=list(SERVER_CPU_FIELDS), by="ticks", cpus=server, target=target, other=other,
+                per_cpu_us=per_cpu, us=us, completed=completed,
+                us_per_request={name: value / completed if completed else None for name, value in us.items()})
 
 
 def placed(fields, point):

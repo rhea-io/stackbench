@@ -330,8 +330,11 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(fields["client"]["cpus"]["2"]["by"], "rq_cpu_time")
         self.assertEqual((fields["client"]["cpus"]["2"]["busy_ticks"], fields["client"]["cpus"]["2"]["softirq"]),
                          (1.0, 10))
+        # the server CPUs 0 and 1: CPU 1's 5 user and 3 system ticks over 500 requests
+        hz = os.sysconf("SC_CLK_TCK")
         self.assertEqual((marks, deviations, fields["client"]["bound"]),
-                         (dict(client_bound=False, placement=None), [], False))
+                         (dict(client_bound=False, placement=None, server_cpu_us_per_request=8e6 / hz / 500), [],
+                          False))
         # searchd alone: no owner thread to place the load by
         self.assertEqual(fields["placement"], dict(by="owner_threads", signature=None, unknown=observe.NO_OWNER_THREAD))
         (row,) = fields["threads"]
@@ -344,6 +347,38 @@ class HooksTest(unittest.TestCase):
         self.assertNotIn("owners", connections)
         self.assertEqual(observer.placements, {})
         json.dumps(fields)
+
+    def test_the_servers_cpu_time_per_request(self):
+        # user, system, irq and softirq ticks of every server CPU, the target ones among them; not nice, idle,
+        # iowait or steal, and no peer CPU's
+        self.ctx.native = {}
+        self.ctx.cpus = dict(self.ctx.cpus, target=[0], server=[0, 1], peer=[2])
+
+        def during():
+            (self.proc / "stat").write_text(STAT.replace("cpu0 1 2 3 4 5 6 7 8", "cpu0 5 9 5 54 5 7 10 8")
+                                            .replace("cpu1 10 20 30 40 50 60 70 80", "cpu1 12 20 30 40 55 60 72 89")
+                                            .replace("cpu2 9 9 9 9 9 9 9 9", "cpu2 99 9 9 9 9 9 9 9"))
+        observer, (fields, _) = self.observe(FakeSystem(self.tmp, [7]), during=during)
+        self.assertEqual(fields["server"], dict(cpus=[0, 1], target=[0]))
+        tick = 1e6 / os.sysconf("SC_CLK_TCK")
+        _, marks, _ = observer.complete(fields, dict(completed=200, concurrency=1, connections=1, mode="poisson"))
+        self.assertEqual(fields["server_cpu"], dict(
+            fields=["user", "system", "irq", "softirq"], by="ticks", cpus=[0, 1], target=[0], other=[1],
+            per_cpu_us={"0": 10 * tick, "1": 4 * tick}, us=dict(total=14 * tick, target=10 * tick, other=4 * tick),
+            completed=200, us_per_request=dict(total=14 * tick / 200, target=10 * tick / 200, other=4 * tick / 200)))
+        self.assertEqual(marks["server_cpu_us_per_request"], 14 * tick / 200)
+        # no completed request: nothing to divide by
+        observer.complete(fields, dict(completed=0, concurrency=1, connections=1, mode="poisson"))
+        self.assertEqual(fields["server_cpu"]["us_per_request"], dict(total=None, target=None, other=None))
+        self.assertEqual(fields["server_cpu"]["us"]["total"], 14 * tick)
+        json.dumps(fields)
+
+    def test_owner_cpus_outside_the_server_cpus_are_refused(self):
+        self.ctx.native = {}
+        self.ctx.cpus = dict(self.ctx.cpus, target=[0, 2], server=[0, 1])
+        observer, (fields, _) = self.observe(FakeSystem(self.tmp, [7]))
+        with self.assertRaisesRegex(Failure, r"owner CPUs \[0, 2\] outside the server CPUs \[0, 1\]"):
+            observer.complete(fields, dict(completed=1, concurrency=1, connections=1, mode="poisson"))
 
     def test_the_kernels_files_under_its_root_and_the_servers_threads_under_its_proc(self):
         # a guest root apart from the /proc of the server's processes (the selftests' FakeGuest)
@@ -368,7 +403,7 @@ class HooksTest(unittest.TestCase):
         _, marks, deviations = observer.complete(fields, dict(completed=0, concurrency=1, connections=1,
                                                               mode="closed-loop"))
         self.assertEqual(fields["client_tcp"]["per_request"], dict.fromkeys(observe.PER_REQUEST))
-        self.assertEqual(marks, dict(client_bound=True, placement=None))
+        self.assertEqual(marks, dict(client_bound=True, placement=None, server_cpu_us_per_request=None))
         self.assertEqual(deviations, [dict(phase="window", kind="client_bound", cpu=2, busy=90 / 91, by="ticks")])
         self.assertEqual((fields["client"]["bound"], fields["client"]["threshold"]), (True, observe.CLIENT_BOUND))
 
@@ -382,7 +417,7 @@ class HooksTest(unittest.TestCase):
         _, marks, deviations = observer.complete(fields, dict(completed=10, concurrency=1, connections=1,
                                                               mode="poisson"))
         # not client_bound, but placed like a closed loop's point
-        self.assertEqual((marks, deviations), (dict(placement=None), []))
+        self.assertEqual((marks, deviations), (dict(placement=None, server_cpu_us_per_request=0.0), []))
         self.assertEqual(fields["placement"], dict(by="owner_threads", signature=None, unknown=observe.NO_OWNER_THREAD))
         client = fields["client"]
         self.assertEqual((client["bound"], client["threshold"], client["load"]), (None, None, [2]))
@@ -409,7 +444,7 @@ class HooksTest(unittest.TestCase):
         for mode, expected in (("closed-loop", dict(client_bound=False)), ("poisson", {})):
             with self.subTest(mode=mode):
                 _, marks, _ = observer.complete(fields, dict(completed=10, concurrency=1, connections=1, mode=mode))
-                self.assertEqual(marks, dict(expected, placement="3/5 active"))
+                self.assertEqual(marks, dict(expected, placement="3/5 active", server_cpu_us_per_request=0.0))
                 placement = fields["placement"]
                 self.assertEqual((placement["by"], placement["threshold"], placement["active"]),
                                  ("owner_threads", observe.ACTIVE_OWNER, ["owner_0", "owner_2", "owner_3"]))
@@ -467,7 +502,7 @@ class HooksTest(unittest.TestCase):
         observer, (fields, _) = self.observe(FakeSystem(self.tmp, [7]))
         _, marks, _ = observer.complete(fields, dict(completed=10, concurrency=1, connections=1, mode="closed-loop",
                                                      placement="3-2-2-1"))
-        self.assertEqual(marks, dict(client_bound=False, placement_threads=None))
+        self.assertEqual(marks, dict(client_bound=False, placement_threads=None, server_cpu_us_per_request=0.0))
         self.assertEqual((fields["placement"]["by"], fields["placement"]["signature"]), ("marked", "3-2-2-1"))
 
     def test_a_client_vf_without_irqs_is_a_problem(self):

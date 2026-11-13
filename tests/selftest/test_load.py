@@ -690,9 +690,12 @@ class SweepTest(unittest.TestCase):
                                           throughput_rps=dict(median=400.0, min=400.0, max=400.0),
                                           p50_us=dict(median=1, min=1, max=1), p99_us=dict(median=2, min=2, max=2),
                                           p999_us=dict(median=3, min=3, max=3),
+                                          # no Observer, no server CPU time per request
+                                          server_cpu_us_per_request=None,
                                           by_placement=[dict(placement=None, n=1, valid=1, windows=["a-poisson-32"],
                                                              throughput_rps=dict(median=400.0, min=400.0, max=400.0),
-                                                             p99_us=dict(median=2, min=2, max=2))]))
+                                                             p99_us=dict(median=2, min=2, max=2),
+                                                             server_cpu_us_per_request=None)]))
 
     def test_repetitions(self):
         self.ctx.config["measure"] = load.settings(3)
@@ -769,9 +772,42 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(entry["throughput_rps"], dict(median=1500.0, min=1000.0, max=2000.0))
         self.assertEqual(entry["by_placement"], [
             dict(placement="3/4 active", n=2, valid=1, windows=["a-closed-loop-8-r1", "a-closed-loop-8-r3"],
-                 throughput_rps=dict(median=1000.0, min=1000.0, max=1000.0), p99_us=dict(median=2, min=2, max=2)),
+                 throughput_rps=dict(median=1000.0, min=1000.0, max=1000.0), p99_us=dict(median=2, min=2, max=2),
+                 server_cpu_us_per_request=None),
             dict(placement="4/4 active", n=1, valid=1, windows=["a-closed-loop-8-r2"],
-                 throughput_rps=dict(median=2000.0, min=2000.0, max=2000.0), p99_us=dict(median=2, min=2, max=2))])
+                 throughput_rps=dict(median=2000.0, min=2000.0, max=2000.0), p99_us=dict(median=2, min=2, max=2),
+                 server_cpu_us_per_request=None)])
+
+    def test_the_servers_cpu_time_per_request_is_summarized_beside_the_throughput(self):
+        # the Observer's mark, per point and per placement, over the valid repetitions
+        class Costing(load.StackHook):
+            key = "observe"
+
+            def complete(self, fields, point):
+                cost = {1: 30.0, 2: 50.0, 3: 10.0}[point["repeat"]]
+                return fields, dict(placement="odd" if point["repeat"] % 2 else "even",
+                                    server_cpu_us_per_request=cost), []
+        self.ctx.config["measure"] = load.settings(3)
+        self.ctx.load_hook = Costing()
+        self.outcomes["a-closed-loop-8-r3-window"] = (0, result(timed_out=1))
+        self.sweep()
+        entry = self.results["summary"][1]
+        self.assertEqual((entry["valid"], entry["server_cpu_us_per_request"]),
+                         (2, dict(median=40.0, min=30.0, max=50.0)))
+        self.assertEqual([(e["placement"], e["server_cpu_us_per_request"]) for e in entry["by_placement"]],
+                         [("odd", dict(median=30.0, min=30.0, max=30.0)), ("even", dict(median=50.0, min=50.0, max=50.0))])
+
+    def test_a_cpu_time_per_request_on_only_some_valid_repetitions_is_refused(self):
+        points = [dict(window="w-r1", valid=True, server_cpu_us_per_request=3.0),
+                  dict(window="w-r2", valid=True, server_cpu_us_per_request=None),
+                  dict(window="w-r3", valid=False)]
+        with self.assertRaisesRegex(ValueError, r"server_cpu_us_per_request: only some valid repetitions of "
+                                                r"\['w-r1', 'w-r2', 'w-r3'\]"):
+            load.spread(points, ("server_cpu_us_per_request",))
+        # none, or only an invalid one, has it: no statistics
+        self.assertIsNone(load.spread([dict(window="w", valid=True), dict(window="v", valid=False,
+                                                                        server_cpu_us_per_request=1.0)],
+                                      ("server_cpu_us_per_request",))["server_cpu_us_per_request"])
 
     def test_a_hook_completes_its_point_marked_by_the_hooks_before_it(self):
         # the first hook's placement is the one the summary groups by; the second sees it and marks beside it
@@ -840,9 +876,11 @@ class SweepTest(unittest.TestCase):
                          ([f"a-closed-loop-8-r{k}" for k in (1, 2, 3, 4)], dict(median=1500.0, min=600.0, max=3000.0)))
         self.assertEqual(entry["by_placement"], [
             dict(placement="odd", n=2, valid=2, windows=["a-closed-loop-8-r1", "a-closed-loop-8-r3"],
-                 throughput_rps=dict(median=1500.0, min=1000.0, max=2000.0), p99_us=dict(median=2, min=2, max=2)),
+                 throughput_rps=dict(median=1500.0, min=1000.0, max=2000.0), p99_us=dict(median=2, min=2, max=2),
+                 server_cpu_us_per_request=None),
             dict(placement="even", n=2, valid=2, windows=["a-closed-loop-8-r2", "a-closed-loop-8-r4"],
-                 throughput_rps=dict(median=1800.0, min=600.0, max=3000.0), p99_us=dict(median=2, min=2, max=2))])
+                 throughput_rps=dict(median=1800.0, min=600.0, max=3000.0), p99_us=dict(median=2, min=2, max=2),
+                 server_cpu_us_per_request=None)])
         self.assertEqual(self.results["settings"], dict(load.settings(), repeats=2, open_loop_rps=dict(b=300.0),
                                                         repeats_at={"8": 4}))
 

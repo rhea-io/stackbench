@@ -30,7 +30,8 @@ repetitions; the open loop's rate and sizing derive from those. The results'
 repetitions, the valid ones, and the median, min and max over the valid ones
 of throughput and latency percentiles, and `by_placement`: the same per
 `placement` mark of its repetitions (a StackHook's, e.g. observe.py's; None
-without one), with PLACEMENT_METRICS. Every open-loop point says where its
+without one), with PLACEMENT_METRICS; both with the server's CPU time per completed request where the
+Observer (observe.py) marked it. Every open-loop point says where its
 rate came from: `rate_source` "case-peak" or "fixed".
 
 Every run is judged from Xylem's JSON (its verdict, validity checks,
@@ -97,9 +98,12 @@ MAX_REPEATS = 10
 # The closed-loop concurrencies of SWEEP, those settings()["repeats_at"] may repeat more often.
 CLOSED_LOOP_CONCURRENCIES = tuple(c for p, c in SWEEP if p == CLOSED_LOOP)
 # What the results' summary gives the median, min and max of.
-SUMMARY_METRICS = ("throughput_rps", "p50_us", "p99_us", "p999_us")
+SUMMARY_METRICS = ("throughput_rps", "p50_us", "p99_us", "p999_us", "server_cpu_us_per_request")
 # ... and per placement of a point's repetitions.
-PLACEMENT_METRICS = ("throughput_rps", "p99_us")
+PLACEMENT_METRICS = ("throughput_rps", "p99_us", "server_cpu_us_per_request")
+# Of those, the marks of a StackHook (observe.py's Observer: the server's CPU time per completed request),
+# which a sweep without that hook has on none of its points.
+HOOK_METRICS = ("server_cpu_us_per_request",)
 # An open loop's room for requests in flight (connections x requests per connection) over those it
 # keeps in flight (rate x latency).
 OPEN_LOOP_HEADROOM = 4
@@ -535,11 +539,18 @@ def point_summary(key, points):
 
 def spread(points, metrics):
     """Of repetitions' records `points`: their count `n`, the `valid` ones' count, their windows,
-    and per `metrics` the median, min and max over the valid ones (None without one)."""
+    and per `metrics` the median, min and max over the valid ones (None without one; for a HOOK_METRICS
+    one also where no valid one has it, and valid ones that do not all have it are refused)."""
     valid = [point for point in points if point["valid"]]
     entry = dict(n=len(points), valid=len(valid), windows=[point["window"] for point in points])
     for metric in metrics:
-        values = [point[metric] for point in valid]
+        if metric in HOOK_METRICS:
+            values = [point.get(metric) for point in valid]
+            if None in values and any(value is not None for value in values):
+                raise ValueError(f"{metric}: only some valid repetitions of {entry['windows']} have it")
+            values = [value for value in values if value is not None]
+        else:
+            values = [point[metric] for point in valid]
         entry[metric] = dict(median=statistics.median(values), min=min(values), max=max(values)) if values else None
     return entry
 
