@@ -543,10 +543,14 @@ class CaseRunner:
         self.record["checksum_offload"] = stack_native.checksum_offload(status, token) if written else None
         self.record["memory"] = stack_native.memory_counters(status, token) if written else None
         self.record["deviations"] = stack_native.status_deviations(status, token) if written else None
+        residence = bool(self.ctx.native.get("residence"))
+        if residence:
+            self.record["residence"] = stack_native.residence_of_status(status, token) if written else None
         memory = self.ctx.native["memory"]
         return (buffer_problems + stack_native.status_problems(status, token, self.ctx.native["flush"],
                                                                self.ctx.native["lcores"],
-                                                               memory["memory_bytes"] if memory else None)
+                                                               memory["memory_bytes"] if memory else None,
+                                                               residence)
                 if written else [])
 
     def counter_snapshot(self):

@@ -183,6 +183,25 @@ flush = os.environ.get("FAKE_FLUSH") or config.get("flush", "deferred")
 deferred = int(os.environ.get("FAKE_DEFERRED") or (0 if flush == "immediate" else 2))
 # The EAL lcores the shim takes from its configuration, unless FAKE_LCORES overrides them.
 lcores = os.environ.get("FAKE_LCORES") or config.get("lcores", "main")
+# The residence diagnostic the shim takes from its configuration, unless FAKE_RESIDENCE ("0", "1") overrides it:
+# its settings in the header and each owner's record in its shim counts, of FAKE_RESIDENCE_SAMPLES samples.
+residence = os.environ.get("FAKE_RESIDENCE", "") == "1" if os.environ.get("FAKE_RESIDENCE") else \
+    config.get("residence", False)
+samples = int(os.environ.get("FAKE_RESIDENCE_SAMPLES") or 2)
+record = dict(rx_timestamps=dict(supported=True, queue_enabled=True),
+              counts=dict({name: 0 for name in ("samples", "samples_flush", "samples_service", "tx_blocked",
+                                                "stamped_reads", "unstamped_reads", "uncalibrated_reads",
+                                                "coalesced_reads", "continuation_writes", "capacity_writes",
+                                                "partial_writes", "open_writes", "cancelled", "closed",
+                                                "closed_events", "unmatched", "negative", "calibrations",
+                                                "calibration_rejected", "clock_errors")},
+                          samples=samples, samples_flush=samples, stamped_reads=samples, calibrations=20),
+              fit=dict(rate_ns_per_tick=0.8, residual_rms_ns=9.0, max_residual_ns=20.0, rate_stderr=1e-9, inliers=16,
+                       outliers=0, samples=16),
+              bucket_scheme="ns: one bucket per value below 16, then 8 per power of two; keys are lower bounds",
+              histograms=dict(lower_ns={"9216": samples} if samples else {},
+                              upper_ns={"11264": samples} if samples else {},
+                              deferral_ns={"512": samples} if samples else {}))
 members = [dict(owner=i, address=config["address"], state="waiting", max_buffer_bytes=None, buffer_floor=None,
                 buffers=None, tcp_segmentation=None, listening=[], backlogs={}, counters=None, refusals=None,
                 shim=None, snapshot=None)
@@ -197,6 +216,8 @@ shim = dict(epoll_waits=3, empty_epoll_waits=1, deferred_writes=deferred, deferr
             buffer_refusals=0,
             events_per_wait={"1": 2, "2": 0, "3": 0, "4": 1, "5-8": 0, "9-16": 0, "17+": 0},
             received_per_drive={"0": 2, "1": 1, "2-3": 1, "4-7": 0, "8-15": 0, "16-31": 0, "32-64": 0})
+if residence:
+    shim["residence"] = record
 # Keys sorted, as the shim's serde_json writes them.
 refusals = dict(eaddrnotavail=0, emfile=0, enomem=0)
 # The memory the shim takes from its configuration, unless FAKE_MEMORY overrides it, and tcp_init_mem's
@@ -216,6 +237,9 @@ def write():
                   lcores=lcores, max_connections_per_owner=config["max_connections"],
                   memory_bytes=memory_bytes, memory_source="config", buffer_memory=group,
                   socket_buffers=socket_buffers, members=members)
+    if residence:
+        status["residence"] = dict(tx_timestamp_phases=8, rx_timestamp_ranges=8, calibration_period_ns=100000000,
+                                   calibration_window=16, calibration_reads=3)
     with open(config["status"] + ".tmp", "w") as f:
         json.dump(status, f)
     os.replace(config["status"] + ".tmp", config["status"])
@@ -270,12 +294,13 @@ class NtcpStatusTest(CaseTestBase):
 
     def run_ntcp(self, guest_plugin, late=0.3, budget=None, final=None, answer=True, diagnostic=None, flush="",
                  deferred="", lcores="", memory="", requirements=(), rmem_max="212992", receive_locks="0",
-                 **counters):
+                 residence="", samples="", **counters):
         self.hugepages("ntcp")
         fake = dict(FAKE_PORT="7007", FAKE_LATE=str(late), FAKE_COUNTERS=json.dumps(dict(COUNTERS, **counters)),
                     FAKE_FINAL=json.dumps(final or {}), FAKE_ANSWER="1" if answer else "0", FAKE_FLUSH=flush,
                     FAKE_DEFERRED=str(deferred), FAKE_LCORES=lcores, FAKE_MEMORY=str(memory),
-                    FAKE_RMEM_MAX=str(rmem_max), FAKE_RECEIVE_LOCKS=str(receive_locks))
+                    FAKE_RMEM_MAX=str(rmem_max), FAKE_RECEIVE_LOCKS=str(receive_locks),
+                    FAKE_RESIDENCE=residence, FAKE_RESIDENCE_SAMPLES=str(samples))
         os.environ.update(fake)
         self.addCleanup(lambda: [os.environ.pop(k, None) for k in fake])
         spec = case_spec("ntcp", 4, ports=(7007,), budget=budget, requirements=requirements)
@@ -364,6 +389,42 @@ class NtcpStatusTest(CaseTestBase):
         status = record["server_status"]["status"]
         self.assertEqual(status["flush"], "immediate")
         self.assertEqual({m["snapshot"]["shim"]["deferred_writes"] for m in status["members"]}, {0})
+
+    def test_the_owner_residence_diagnostic_configures_the_shim_and_records_each_owners_residence(self):
+        name = stacks.NTCP_OWNER_RESIDENCE
+        record = self.run_ntcp(self.Probing(), late=0, diagnostic=name)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual((record["diagnostic"], record["native"]["diagnostic"], record["native"]["residence"]),
+                         (name, name, True))
+        self.assertTrue(json.loads(Path(record["native"]["env"]["NTCP_MUX_CONFIG"]).read_text())["residence"])
+        # it lifts no known limitation, and keeps the deferred flush
+        self.assertEqual(record["known_limitations"], list(stacks.KNOWN_LIMITATIONS["ntcp"]))
+        self.assertEqual(record["native"]["flush"], "deferred")
+        residence = record["residence"]
+        self.assertEqual(residence["diagnostic"], name)
+        self.assertEqual(sorted(residence["owners"]), ["0", "1", "2", "3"])
+        self.assertEqual(residence["summed"]["counts"]["samples"], 8)
+        self.assertEqual(residence["summed"]["quantiles"]["lower_ns"], dict(p50_ns=10240, p99_ns=10240))
+        self.assertEqual(residence["summed"]["quantiles"]["upper_ns"], dict(p50_ns=12288, p99_ns=12288))
+        self.assertEqual(residence["owners"]["2"]["fit"]["rate_ns_per_tick"], 0.8)
+
+    def test_an_owner_residence_case_without_a_sample_fails(self):
+        record = self.run_ntcp(self.Probing(), late=0, diagnostic=stacks.NTCP_OWNER_RESIDENCE, samples=0)
+        self.assertFalse(record["passed"])
+        self.assertIn(f"the {stacks.NTCP_OWNER_RESIDENCE} diagnostic recorded no sample", record["problems"])
+        self.assertEqual(record["residence"]["summed"]["counts"]["samples"], 0)
+
+    def test_a_residence_the_configuration_did_not_ask_for_fails_the_case(self):
+        record = self.run_ntcp(self.Probing(), late=0, residence="1")
+        self.assertFalse(record["passed"])
+        self.assertIn("ntcp's status holds a residence record (ntcp owner 0, ntcp owner 1, ntcp owner 2, ntcp owner 3), "
+                      "the configuration names none", record["problems"])
+        self.assertNotIn("residence", record)
+
+    def test_a_shim_that_did_not_take_the_residence_fails_the_case(self):
+        record = self.run_ntcp(self.Probing(), late=0, diagnostic=stacks.NTCP_OWNER_RESIDENCE, residence="0")
+        self.assertFalse(record["passed"])
+        self.assertIn("ntcp owner 0's snapshot: no residence record (None)", record["error"])
 
     def test_a_baseline_case_names_no_diagnostic_and_its_shim_defers(self):
         record = self.run_ntcp(self.Probing(), late=0)

@@ -52,6 +52,11 @@ pressure state or its entries are a problem of the point), and the owners' own m
 summed. A storage growth refused for memory, a refused SACK split of a ledger entry or an entry of
 the group into memory pressure (stacks.native.MEMORY_CONSTRAINED) in the window is a deviation of the
 window and marks its point memory_constrained, not a problem.
+In a case of the ntcp-owner-residence diagnostic (Native.residence) each owner's residence record
+(stacks.native.residence_record()) grows over the window too: per owner its counts and histograms grown
+with their quantiles and the fit at both ends, and the owners' sums ("residence", labelled with the
+diagnostic); a window in which no owner recorded a sample is a problem of the point, and so is a
+residence record in a case without the diagnostic.
 Beside it, per owner, its connections as computed and its own-flow frames (received -
 handed_off + handoffs_received): an owner with connections but no frames of its own, or
 none but more than ARP_ALLOWANCE frames, is flagged.
@@ -67,6 +72,7 @@ import time
 
 import load
 from process import require
+import stacks
 from stacks import native as stack_native
 
 # When the one read inside a window runs, after the window's run starts, and its bound.
@@ -646,12 +652,12 @@ class NtcpCounters(load.StackHook):
         for phase, taken in (("beginning", state), ("end", last)):
             problems += [f"ntcp owner {owner} did not answer the counter snapshot at the window's {phase} in "
                          f"{stack_native.NTCP_SNAPSHOT_SECONDS} s" for owner in taken["unanswered"]]
-        owners, notes = {}, []
+        owners, notes, residences = {}, [], {}
         for owner in sorted(set(state["answers"]) | set(last["answers"])):
             old, new = state["answers"].get(owner), last["answers"].get(owner)
             # None: an owner that did not answer one of them (a problem already)
             if old is None or new is None:
-                owners[str(owner)] = None
+                owners[str(owner)] = residences[str(owner)] = None
                 continue
             missing = [name for name in dict.fromkeys((*GAUGES, *GROUP, *LIMITED, *stack_native.LOSS_COUNTERS,
                                                        *stack_native.CHECKSUM_COUNTERS,
@@ -676,12 +682,40 @@ class NtcpCounters(load.StackHook):
             shim["events_4_plus"] = stack_native.events_at_least(shim["events_per_wait"], self.LEAST_EVENTS)
             owners[str(owner)] = dict(counters=counters, gauges=gauges, refusals=refusals, shim=shim,
                                       cost=cost([shim]), receive=receive([dict(counters=counters, shim=shim)]))
+            residences[str(owner)] = self.residence(ctx, owner, old, new, problems)
         snapshots = {phase: {k: v for k, v in taken.items() if k != "answers"}
                      for phase, taken in (("begin", state), ("end", last))}
         memory = self.memory(state, last, owners, problems)
-        return dict(snapshots=snapshots, owners=owners, memory=memory, shim_notes=notes,
-                    plausibility=plausibility(owners, *self.observer.placements.get(window, (None, "not observed")))), \
-            problems
+        fields = dict(snapshots=snapshots, owners=owners, memory=memory, shim_notes=notes,
+                      plausibility=plausibility(owners, *self.observer.placements.get(window, (None, "not observed"))))
+        if ctx.native.get("residence"):
+            fields["residence"] = self.residences(residences, problems)
+        return fields, problems
+
+    @staticmethod
+    def residence(ctx, owner, old, new, problems):
+        """Owner `owner`'s residence over the window from its snapshots `old` to `new`
+        (stack_native.residence_growth()), None in a case without the diagnostic, where a residence
+        record is a problem."""
+        if not ctx.native.get("residence"):
+            if any("residence" in taken["shim"] for taken in (old, new)):
+                problems.append(f"ntcp owner {owner}: a residence record without the "
+                                f"{stacks.NTCP_OWNER_RESIDENCE} diagnostic")
+            return None
+        whose = f"ntcp owner {owner}"
+        records = [stack_native.residence_record(taken["shim"].get("residence"), f"{whose}'s {phase} snapshot")
+                   for phase, taken in (("beginning", old), ("end", new))]
+        return stack_native.residence_growth(*records, whose)
+
+    @staticmethod
+    def residences(owners, problems):
+        """The window's residence ({owner: residence()}, None for an owner without both snapshots):
+        each owner's and their sum, labelled with the diagnostic; one without a sample is a problem."""
+        known = [row for row in owners.values() if row is not None]
+        summed = stack_native.residence_summed(known) if known else None
+        if summed is not None and not summed["counts"]["samples"]:
+            problems.append(f"the {stacks.NTCP_OWNER_RESIDENCE} diagnostic recorded no sample")
+        return dict(diagnostic=stacks.NTCP_OWNER_RESIDENCE, owners=owners, summed=summed)
 
     @staticmethod
     def memory(state, last, owners, problems):

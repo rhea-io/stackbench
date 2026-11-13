@@ -6,7 +6,8 @@ before it (or None), the network namespace the server runs in (mTCP's discovery
 namespace, else None), whether the server VF keeps its kernel address, the
 native settings it applies for the plugin's workload requirements and the
 run's diagnostic (stacks.DIAGNOSTICS, None: none) with what it changed (ntcp's
-"flush", which the stopped server's status must name: status_problems()), and
+"flush", which the stopped server's status must name: status_problems(), or its
+"residence", whose record the status must hold: residence_record()), and
 ntcp's EAL lcores (its "lcores", one per owner where a plugin requires
 OWNERS_ON_EAL_LCORES, which the status must name too).
 
@@ -33,7 +34,7 @@ import re
 import time
 
 from . import (BROADCAST, CLIENT_ADDRESS, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, NETMASK, NTCP_IMMEDIATE_FLUSH,
-               OWNERS_ON_EAL_LCORES, PREFIX, REQUIREMENTS, SERVER_ADDRESS, SERVER_PCI, STACKS, StackError, cpu_list,
+               NTCP_OWNER_RESIDENCE, OWNERS_ON_EAL_LCORES, PREFIX, REQUIREMENTS, SERVER_ADDRESS, SERVER_PCI, STACKS, StackError, cpu_list,
                daemon_cpus, diagnostic as stack_diagnostic, known, native_owners, require,
                requirements as declared_requirements, roles)
 
@@ -183,6 +184,31 @@ NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "deferred_writes", "defe
 # configuration names (the default configuration names none). An immediate-flush owner defers no write.
 NTCP_FLUSH = "deferred"
 NTCP_IMMEDIATE = "immediate"
+# The ntcp-owner-residence diagnostic (stacks/ntcp/src/residence.rs), which the configuration names
+# ("residence": true; the default configuration names none). Its status header names its settings
+# (NTCP_RESIDENCE_SETTINGS) and every owner's shim counts hold its record, "residence": whether the queue's
+# RX timestamps are supported and enabled, its counts (NTCP_RESIDENCE_COUNTS, each only growing: the
+# requests sampled, by the kind of the drive that emitted the response (flush budget or full) and those
+# whose drive's transmit was blocked, an underestimate; reads with a mapped RX timestamp, without one,
+# before the clock calibration fitted and after a read with no write between; write calls with no read since
+# the last, writes not timestamped for want of room, a call's writes before its last, timestamps that came
+# before their call ended, ntcp cancelled, of writes of a connection closed before, that matched no write,
+# and negative residences; the clock pairs taken, rejected and the device clock reads that failed), the
+# calibration's latest fit (NTCP_RESIDENCE_FIT, None before one) and three histograms (NTCP_RESIDENCE_HISTOGRAMS:
+# the residence's lower bound, from the RX timestamp to the emitting drive's tick, its upper bound, to that
+# drive's return, and the deferral, from the write's acceptance to that tick), {lower bound in ns: count}
+# with one bucket per nanosecond below 16, then 8 per power of two (residence_bucket()).
+NTCP_RESIDENCE_SETTINGS = ("tx_timestamp_phases", "rx_timestamp_ranges", "calibration_period_ns",
+                           "calibration_window", "calibration_reads")
+NTCP_RESIDENCE_COUNTS = ("samples", "samples_flush", "samples_service", "tx_blocked", "stamped_reads",
+                         "unstamped_reads", "uncalibrated_reads", "coalesced_reads", "continuation_writes",
+                         "capacity_writes", "partial_writes", "open_writes", "cancelled", "closed", "closed_events",
+                         "unmatched", "negative", "calibrations", "calibration_rejected", "clock_errors")
+NTCP_RESIDENCE_FIT = ("rate_ns_per_tick", "residual_rms_ns", "max_residual_ns", "rate_stderr", "inliers", "outliers",
+                      "samples")
+NTCP_RESIDENCE_HISTOGRAMS = ("lower_ns", "upper_ns", "deferral_ns")
+# The quantiles of each histogram a window and a case record (residence_quantiles()), by percent.
+NTCP_RESIDENCE_QUANTILES = (("p50_ns", 50), ("p99_ns", 99))
 # Which EAL lcores the shim starts (its configuration's and status's "lcores", config.rs Lcores): the
 # default, its main lcore alone, and one per owner, which OWNERS_ON_EAL_LCORES configures.
 NTCP_LCORES = "main"
@@ -362,6 +388,8 @@ class Native:
     diagnostic: str = None
     # ntcp's flush mode (NTCP_FLUSH, NTCP_IMMEDIATE); None on every other stack.
     flush: str = None
+    # Whether ntcp's owners record their residence (NTCP_OWNER_RESIDENCE); None on every other stack.
+    residence: bool = None
     # ntcp's EAL lcores (NTCP_LCORES, NTCP_OWNER_LCORES); None on every other stack.
     lcores: str = None
     # The guest memory ntcp's buffers are sized from (ntcp_memory()); None on every other stack.
@@ -375,7 +403,7 @@ class Native:
         return dict(stack=self.stack, owners=self.owners, env=self.env, args=self.args, namespace=self.namespace,
                     kernel_address=self.kernel_address, files=self.files, requirements=self.requirements,
                     settings=self.settings, status=self.status, diagnostic=self.diagnostic, flush=self.flush,
-                    lcores=self.lcores, memory=self.memory, ix=self.ix, met=self.met,
+                    residence=self.residence, lcores=self.lcores, memory=self.memory, ix=self.ix, met=self.met,
                     daemon=None if self.daemon is None else dict(argv=self.daemon.argv, cpus=self.daemon.cpus))
 
 
@@ -536,6 +564,7 @@ gateway={CLIENT_ADDRESS}
         native.status = str(out / NTCP_STATUS)
         immediate = diagnostic == NTCP_IMMEDIATE_FLUSH
         native.flush = NTCP_IMMEDIATE if immediate else NTCP_FLUSH
+        native.residence = diagnostic == NTCP_OWNER_RESIDENCE
         shim = settings.get("shim", {})
         native.lcores = shim.get("lcores", NTCP_LCORES)
         native.memory = ntcp_memory(meminfo or MEMINFO)
@@ -543,7 +572,8 @@ gateway={CLIENT_ADDRESS}
             io="dpdk", pci=SERVER_PCI, address=SERVER_ADDRESS, owners=workers, prefix_len=PREFIX,
             gateway=CLIENT_ADDRESS, mtu=1500, cpus=roles(stack, workers)["target"],
             max_connections=NTCP_MAX_CONNECTIONS, status=native.status, memory_bytes=native.memory["memory_bytes"])
-            | (dict(flush=NTCP_IMMEDIATE) if immediate else {}) | shim) + "\n")
+            | (dict(flush=NTCP_IMMEDIATE) if immediate else {}) | (dict(residence=True) if native.residence else {})
+            | shim) + "\n")
         native.env["NTCP_MUX_CONFIG"] = config
     elif stack == "gvisor":
         native.env.update(GOMAXPROCS=str(workers), GVISOR_INTERFACE=server_interface,
@@ -951,8 +981,9 @@ def shim_counts(shim, whose):
     received_per_drive={<each bucket of NTCP_RECEIVE_BUCKETS>: count}), every count a non-negative integer,
     epoll_waits the sum of the events buckets, spin_ns at most wait_ns, polls_empty at most drives_service and
     the received buckets' "0", which they sum to at most drives_service. They are recorded, never judged."""
+    # The residence diagnostic's record beside them is residence_record()'s.
     histograms = {"events_per_wait": NTCP_EVENT_BUCKETS, "received_per_drive": NTCP_RECEIVE_BUCKETS}
-    require(isinstance(shim, dict) and set(shim) == {*NTCP_SHIM_COUNTS, *histograms},
+    require(isinstance(shim, dict) and set(shim) - {"residence"} == {*NTCP_SHIM_COUNTS, *histograms},
             f"{whose}: shim counts {shim!r} are not {[*NTCP_SHIM_COUNTS, *histograms]}")
     for name, buckets in histograms.items():
         require(isinstance(shim[name], dict) and set(shim[name]) == set(buckets),
@@ -997,13 +1028,176 @@ def events_at_least(events_per_wait, least):
     return sum(events_per_wait[bucket] for bucket, (first, _) in NTCP_EVENT_BUCKETS.items() if first >= least)
 
 
-def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES, memory_bytes=None):
+def residence_bucket(lower):
+    """The bucket of a residence histogram whose lower bound is <lower> ns, (lower, upper) with the
+    upper bound exclusive: one nanosecond wide below 16, else an eighth of its power of two; refused
+    for a value that is no bucket's lower bound."""
+    require(isinstance(lower, int) and lower >= 0, f"residence bucket {lower!r} is not a non-negative integer")
+    width = 1 if lower < 16 else 1 << (lower.bit_length() - 4)
+    require(lower % width == 0, f"{lower} ns is no residence bucket's lower bound")
+    return lower, lower + width
+
+
+def residence_record(record, whose):
+    """<record>, the residence diagnostic's record in an owner's shim counts (<whose>, for errors),
+    checked: dict(rx_timestamps=dict(supported=, queue_enabled=), counts={each of
+    NTCP_RESIDENCE_COUNTS: count}, fit=None or {each of NTCP_RESIDENCE_FIT}, histograms={each of
+    NTCP_RESIDENCE_HISTOGRAMS: {lower bound in ns (an int): count}}), every count a non-negative integer,
+    every key a bucket's lower bound (residence_bucket()), each histogram holding the samples, which the
+    drive kinds split."""
+    require(isinstance(record, dict), f"{whose}: no residence record ({record!r})")
+    require(set(record) == {"rx_timestamps", "counts", "fit", "bucket_scheme", "histograms"},
+            f"{whose}: residence record keys {sorted(record)}")
+    stamps = record["rx_timestamps"]
+    require(isinstance(stamps, dict) and set(stamps) == {"supported", "queue_enabled"}
+            and isinstance(stamps["supported"], bool) and stamps["queue_enabled"] in (True, False, None),
+            f"{whose}: residence rx_timestamps {stamps!r}")
+    counts = record["counts"]
+    require(isinstance(counts, dict) and set(counts) == set(NTCP_RESIDENCE_COUNTS),
+            f"{whose}: residence counts {sorted(counts) if isinstance(counts, dict) else counts!r} are not "
+            f"{list(NTCP_RESIDENCE_COUNTS)}")
+    require(all(isinstance(counts[n], int) and not isinstance(counts[n], bool) and counts[n] >= 0
+                for n in NTCP_RESIDENCE_COUNTS), f"{whose}: residence counts {counts} are not all non-negative")
+    fit = record["fit"]
+    require(fit is None or (isinstance(fit, dict) and set(fit) == set(NTCP_RESIDENCE_FIT)),
+            f"{whose}: residence fit {fit!r}")
+    histograms = record["histograms"]
+    require(isinstance(histograms, dict) and set(histograms) == set(NTCP_RESIDENCE_HISTOGRAMS),
+            f"{whose}: residence histograms {histograms!r}")
+    parsed = {}
+    for name in NTCP_RESIDENCE_HISTOGRAMS:
+        buckets = histograms[name]
+        require(isinstance(buckets, dict) and all(isinstance(k, str) and k.isdigit() for k in buckets),
+                f"{whose}: residence histogram {name} {buckets!r}")
+        parsed[name] = {int(k): v for k, v in buckets.items()}
+        for lower, count in parsed[name].items():
+            residence_bucket(lower)
+            require(isinstance(count, int) and not isinstance(count, bool) and count > 0,
+                    f"{whose}: residence histogram {name} bucket {lower}: {count!r}")
+        require(sum(parsed[name].values()) == counts["samples"],
+                f"{whose}: residence histogram {name} holds {sum(parsed[name].values())} of "
+                f"{counts['samples']} samples")
+    require(counts["samples_flush"] + counts["samples_service"] == counts["samples"],
+            f"{whose}: residence samples {counts['samples']} are not samples_flush + samples_service")
+    return dict(rx_timestamps=dict(stamps), counts=dict(counts), fit=None if fit is None else dict(fit),
+                histograms=parsed)
+
+
+def residence_quantiles(histogram):
+    """{name: ns} of NTCP_RESIDENCE_QUANTILES of <histogram> ({lower bound: count}): each the upper
+    bound of the bucket that holds it (at most an eighth above the value, residence_bucket()), None
+    for an empty one."""
+    total = sum(histogram.values())
+    quantiles = {}
+    for name, percent in NTCP_RESIDENCE_QUANTILES:
+        if not total:
+            quantiles[name] = None
+            continue
+        # the smallest sample with at least <percent> % of them at or below it
+        rank, seen = -(-percent * total // 100), 0
+        for lower in sorted(histogram):
+            seen += histogram[lower]
+            if seen >= rank:
+                quantiles[name] = residence_bucket(lower)[1]
+                break
+    return quantiles
+
+
+def residence_growth(before, after, whose):
+    """The growth of an owner's residence record <before> to <after> (residence_record()s; <whose>,
+    for errors): its counts and histograms grown (a count or bucket that went back is refused: they
+    only grow), each histogram's quantiles over the growth, and the fit at both ends."""
+    counts = {name: after["counts"][name] - before["counts"][name] for name in NTCP_RESIDENCE_COUNTS}
+    back = [name for name, grown in counts.items() if grown < 0]
+    require(not back, f"{whose}: residence counts {back} went back")
+    histograms = {}
+    for name in NTCP_RESIDENCE_HISTOGRAMS:
+        old, new = before["histograms"][name], after["histograms"][name]
+        grown = {lower: new.get(lower, 0) - old.get(lower, 0) for lower in sorted(set(old) | set(new))}
+        require(all(v >= 0 for v in grown.values()), f"{whose}: residence histogram {name} went back")
+        histograms[name] = {lower: count for lower, count in grown.items() if count}
+    return residence_summary(counts, histograms) | dict(fit=dict(begin=before["fit"], end=after["fit"]))
+
+
+def residence_summary(counts, histograms):
+    """dict(counts=<counts>, histograms=<histograms>, quantiles={name: residence_quantiles()})."""
+    return dict(counts=counts, histograms=histograms,
+                quantiles={name: residence_quantiles(h) for name, h in histograms.items()})
+
+
+def residence_summed(rows):
+    """The residence summaries <rows> (residence_summary()s of owners) summed: counts and histogram
+    buckets added, the quantiles of the sums."""
+    counts = {name: sum(row["counts"][name] for row in rows) for name in NTCP_RESIDENCE_COUNTS}
+    histograms = {}
+    for name in NTCP_RESIDENCE_HISTOGRAMS:
+        histograms[name] = {}
+        for row in rows:
+            for lower, count in row["histograms"][name].items():
+                histograms[name][lower] = histograms[name].get(lower, 0) + count
+    return residence_summary(counts, {name: dict(sorted(h.items())) for name, h in histograms.items()})
+
+
+def residence_of_status(status, token):
+    """What the owners of a stopped server's <status> recorded of their residence in their snapshots
+    answering <token> (residence_record()): dict(diagnostic=NTCP_OWNER_RESIDENCE, owners={owner:
+    residence_summary() and rx_timestamps and fit}, summed=residence_summed()); None without an answer."""
+    owners = {}
+    for member in owners_of(status):
+        snapshot = member["snapshot"]
+        if token is None or not snapshot or snapshot["token"] != token:
+            continue
+        record = residence_record(snapshot["shim"].get("residence"), f"ntcp owner {member['owner']}'s snapshot")
+        owners[str(member["owner"])] = residence_summary(record["counts"], record["histograms"]) \
+            | dict(rx_timestamps=record["rx_timestamps"], fit=record["fit"])
+    if not owners:
+        return None
+    return dict(diagnostic=NTCP_OWNER_RESIDENCE, owners=owners, summed=residence_summed(list(owners.values())))
+
+
+def residence_problems(status, token, residence):
+    """status_problems()'s of the residence diagnostic (<residence>: the configuration's)."""
+    problems = []
+    settings = status.get("residence")
+    if not residence:
+        named = [f"ntcp owner {m['owner']}" for m in owners_of(status) for shim in (m["shim"], (m["snapshot"] or {})
+                 .get("shim")) if shim and "residence" in shim]
+        if settings is not None or named:
+            problems.append(f"ntcp's status holds a residence record ({', '.join(sorted(set(named))) or 'header'}), "
+                            "the configuration names none")
+        return problems
+    if not (isinstance(settings, dict) and set(settings) == set(NTCP_RESIDENCE_SETTINGS)):
+        problems.append(f"ntcp's status names residence settings {settings!r}, not {list(NTCP_RESIDENCE_SETTINGS)}")
+    for member in owners_of(status):
+        owner = f"ntcp owner {member['owner']}"
+        if member["shim"] is not None and "residence" not in member["shim"]:
+            problems.append(f"{owner}: its final shim counts hold no residence record")
+        snapshot = member["snapshot"]
+        if token is None or snapshot is None or snapshot["token"] != token:
+            continue
+        record = residence_record(snapshot["shim"].get("residence"), f"{owner}'s snapshot")
+        if not record["rx_timestamps"]["supported"]:
+            problems.append(f"{owner}: its queue does not support RX timestamps")
+        if record["counts"]["clock_errors"]:
+            problems.append(f"{owner}: {record['counts']['clock_errors']} device clock reads failed")
+    summed = residence_of_status(status, token)
+    if summed is not None and not summed["summed"]["counts"]["samples"]:
+        problems.append(f"the {NTCP_OWNER_RESIDENCE} diagnostic recorded no sample")
+    return problems
+
+
+def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES, memory_bytes=None, residence=False):
     """Problems of a stopped server's <status>, whose owners were asked for a
     counter snapshot with <token> (None: never asked) before it was stopped and
     whose configuration named the flush mode <flush> (Native.flush) and the EAL
     lcores <lcores> (Native.lcores), and, unless None, the memory <memory_bytes>
-    (Native.memory): a status that names another mode, other lcores or other
-    memory (the shim did not take the configuration's), an
+    (Native.memory), and the residence diagnostic if <residence> (Native.residence):
+    a status that names another mode, other lcores or other
+    memory (the shim did not take the configuration's), a residence record
+    (header or shim counts) where the configuration named none or none where it
+    named one, and of a residence one an owner whose queue does not support RX
+    timestamps or whose device clock reads failed, and owners that recorded no
+    sample in their snapshots, an
     immediate-flush owner whose snapshot counts deferred writes, an
     owner that did not finish, or did not answer, and, in its snapshot, handoffs
     dropped, SYNs dropped beyond the share's redirected flows (redirects_dropped),
@@ -1031,6 +1225,7 @@ def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES, memory_
     if memory_bytes is not None and status.get("memory_bytes") != memory_bytes:
         problems.append(f"ntcp's status names memory_bytes {status.get('memory_bytes')!r}, the configuration "
                         f"{memory_bytes!r}")
+    problems += residence_problems(status, token, residence)
     for member in owners_of(status):
         owner = f"ntcp owner {member['owner']}"
         if member["state"] != "finished" or member["counters"] is None or member["refusals"] is None:

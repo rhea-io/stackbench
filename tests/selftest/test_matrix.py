@@ -583,6 +583,30 @@ class MatrixTest(unittest.TestCase):
         self.assertIn(f"build type release, DIAGNOSTIC {name}", self.stdout)
         self.assertIn(f"DIAGNOSTIC {name} (not a baseline): ", self.stdout)
 
+    def test_an_owner_residence_run_is_labelled_and_configures_the_shim(self):
+        self.with_ntcp()
+        name = stacks.NTCP_OWNER_RESIDENCE
+        logs = []
+        with mock.patch.object(matrix, "log", logs.append):
+            self.assertEqual(self.prepare(all=False, backend=["ntcp"], workers="1", diagnostic=name), 0)
+        plan, summary = self.out("plan.json"), self.out("summary.json")
+        self.assertEqual((plan["diagnostic"], summary["diagnostic"], self.manifests[0]["diagnostic"]), (name,) * 3)
+        guest = self.out("cases", "ntcp-1", "guest/case.json")
+        self.assertEqual((guest["diagnostic"], guest["native"]["diagnostic"], guest["native"]["residence"],
+                          guest["native"]["flush"]), (name, name, True, "deferred"))
+        # it lifts no known limitation
+        self.assertEqual(guest["known_limitations"], list(stacks.KNOWN_LIMITATIONS["ntcp"]))
+        self.assertEqual(self.out("cases", "ntcp-1", "case.json")["diagnostic"], name)
+        self.assertIn(planning.diagnostic_label(name), logs)
+        self.assertTrue(any(line.startswith(f"PASS ntcp-1 [DIAGNOSTIC {name}]") for line in logs), logs)
+        # refused beside another stack's variants, and never compared with the other diagnostic's cases
+        with self.assertRaisesRegex(Failure, f"--diagnostic {name} changes ntcp only"):
+            self.prepare(plan=True, pf=None, out=None, all=False, backend=["linux", "ntcp"], diagnostic=name)
+        with self.assertRaisesRegex(Failure, "of different diagnostics .* are not comparable"):
+            planning.one_diagnostic([name, stacks.NTCP_IMMEDIATE_FLUSH])
+        self.assertEqual(cli.parser().parse_args(["--benchmark", "fake", "--all", "--diagnostic", name]).diagnostic,
+                         name)
+
     def test_a_baseline_run_names_no_diagnostic_and_keeps_the_deferred_flush(self):
         self.with_ntcp()
         self.assertEqual(self.prepare(all=False, backend=["ntcp"], workers="1"), 0)
@@ -789,6 +813,7 @@ class MeasureTest(MatrixTest):
     test_selection = test_budgets_that_cannot_fit_are_refused = test_a_failing_case_does_not_stop_the_matrix = None
     test_unconfirmed_restoration_stops_the_matrix = test_cancellation_stops_the_matrix_after_cleanup = None
     test_a_diagnostic_run_is_labelled_everywhere = None
+    test_an_owner_residence_run_is_labelled_and_configures_the_shim = None
     test_a_baseline_run_names_no_diagnostic_and_keeps_the_deferred_flush = None
 
     def setUp(self):

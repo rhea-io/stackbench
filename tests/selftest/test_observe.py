@@ -234,9 +234,11 @@ class Owners:
     owner in `answering` answers the requested token with its counters, which grow by
     `growth` (owner -> {counter: per answer}) at each answer: an events bucket's name grows it and
     epoll_waits, polls_empty grows the empty received bucket too, and "received_per_drive" ({bucket: per
-    answer}) grows the received buckets."""
+    answer}) grows the received buckets. With `residence`, each owner's shim counts hold a residence
+    record (stacks/ntcp/src/residence.rs), whose growth "residence" is the samples per answer: each a
+    lower bound in the 1024 ns bucket, an upper in the 2048 ns one and no deferral."""
 
-    def __init__(self, path, owners=4, answering=None, growth=None, steering=None):
+    def __init__(self, path, owners=4, answering=None, growth=None, steering=None, residence=False):
         self.path, self.owners = Path(path), owners
         self.answering = set(range(owners) if answering is None else answering)
         self.growth = growth or {}
@@ -247,6 +249,12 @@ class Owners:
                               events_per_wait=dict.fromkeys(native.NTCP_EVENT_BUCKETS, 0),
                               received_per_drive=dict.fromkeys(native.NTCP_RECEIVE_BUCKETS, 0))
                       for o in range(owners)}
+        if residence:
+            for shim in self.shims.values():
+                shim["residence"] = dict(
+                    rx_timestamps=dict(supported=True, queue_enabled=True),
+                    counts=dict.fromkeys(native.NTCP_RESIDENCE_COUNTS, 0), fit=None, bucket_scheme="ns: ...",
+                    histograms={name: {} for name in native.NTCP_RESIDENCE_HISTOGRAMS})
         self.snapshots = {o: None for o in range(owners)}
         self.steering = steering or dict(mode="rss", algorithm="Default", key_octets=40, table=[0, 1, 2, 3])
         self.write()
@@ -263,6 +271,14 @@ class Owners:
             if (self.snapshots[owner] or {}).get("token") != token:
                 shim = self.shims[owner]
                 for name, step in self.growth.get(owner, {}).items():
+                    if name == "residence":
+                        record = shim["residence"]
+                        for count in ("samples", "samples_flush", "stamped_reads"):
+                            record["counts"][count] += step
+                        for histogram, lower in (("lower_ns", "1024"), ("upper_ns", "2048"), ("deferral_ns", "0")):
+                            buckets = record["histograms"][histogram]
+                            buckets[lower] = buckets.get(lower, 0) + step
+                        continue
                     if name in native.NTCP_EVENT_BUCKETS:
                         # an epoll_wait of that bucket counts in epoll_waits too
                         shim["events_per_wait"][name] += step
@@ -735,6 +751,45 @@ class HooksTest(unittest.TestCase):
             [f"ntcp owner {o}: {counts[str(o)]} connections but no frames of its own" for o in busy[1:]] +
             [f"ntcp owner {idle[0]}: no connections but {observe.ARP_ALLOWANCE + 1} frames of its own"]))
         self.assertIsNone(fields["plausibility"]["connections_unknown"])
+
+    def test_the_residence_of_a_window_per_owner_and_summed(self):
+        self.ctx.native = dict(status=str(self.status), residence=True)
+        owners = Owners(self.status, growth={0: dict(residence=3), 1: dict(residence=1)}, residence=True)
+        _, (fields, problems) = self.window(self.hooks(owners))
+        self.assertEqual(problems, [])
+        residence = fields["residence"]
+        self.assertEqual(residence["diagnostic"], stacks.NTCP_OWNER_RESIDENCE)
+        self.assertEqual(sorted(residence["owners"]), ["0", "1", "2", "3"])
+        zero = residence["owners"]["0"]
+        self.assertEqual((zero["counts"]["samples"], zero["counts"]["samples_flush"]), (3, 3))
+        self.assertEqual(zero["histograms"]["lower_ns"], {1024: 3})
+        self.assertEqual(zero["quantiles"], dict(lower_ns=dict(p50_ns=1152, p99_ns=1152),
+                                                 upper_ns=dict(p50_ns=2304, p99_ns=2304),
+                                                 deferral_ns=dict(p50_ns=1, p99_ns=1)))
+        self.assertEqual(zero["fit"], dict(begin=None, end=None))
+        self.assertEqual(residence["owners"]["2"]["quantiles"]["lower_ns"], dict(p50_ns=None, p99_ns=None))
+        self.assertEqual(residence["summed"]["counts"]["samples"], 4)
+        self.assertEqual(residence["summed"]["histograms"]["upper_ns"], {2048: 4})
+        json.dumps(fields)
+        # a window in which no owner recorded a sample fails its point
+        owners.growth = {}
+        _, (fields, problems) = self.window(self.hooks(owners), "w2")
+        self.assertEqual(problems, [f"the {stacks.NTCP_OWNER_RESIDENCE} diagnostic recorded no sample"])
+        self.assertEqual(fields["residence"]["summed"]["counts"]["samples"], 0)
+        # an owner whose record is missing fails the window loudly
+        del owners.shims[3]["residence"]
+        with self.assertRaisesRegex(stacks.StackError, "ntcp owner 3's beginning snapshot: no residence record"):
+            self.window(self.hooks(owners), "w3")
+
+    def test_a_residence_record_without_the_diagnostic_is_a_problem(self):
+        owners = Owners(self.status, growth={0: dict(residence=1)}, residence=True)
+        _, (fields, problems) = self.window(self.hooks(owners))
+        self.assertNotIn("residence", fields)
+        self.assertEqual(problems, [f"ntcp owner {o}: a residence record without the {stacks.NTCP_OWNER_RESIDENCE} "
+                                    "diagnostic" for o in range(4)])
+        # and none without it, as before
+        _, (fields, problems) = self.window(self.hooks(Owners(self.status, growth={0: dict(received=1)})), "w2")
+        self.assertEqual((problems, "residence" in fields), ([], False))
 
     def test_drops_and_refusals_in_a_window_are_its_problems(self):
         owners = Owners(self.status, growth={1: dict(handoffs_dropped=2, memory_throttled_writes=7,

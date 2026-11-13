@@ -81,6 +81,7 @@ KNOWN_LIMITATIONS = {stack: () for stack in STACKS} | {
 NTCP_IMMEDIATE_FLUSH = "ntcp-immediate-flush"
 XYLEM_HARDWARE_TIMESTAMPS = "xylem-hardware-timestamps"
 XYLEM_KERNEL_TIMESTAMPS = "xylem-kernel-timestamps"
+NTCP_OWNER_RESIDENCE = "ntcp-owner-residence"
 DIAGNOSTICS = {
     NTCP_IMMEDIATE_FLUSH: dict(
         stacks=("ntcp",), lifts=(NTCP_DEFERRED_FLUSH,),
@@ -99,6 +100,13 @@ DIAGNOSTICS = {
              "network_server_us (the client kernel's stack to the driver and back) and host_stack_us (the client's "
              "own syscalls and wakeup): its latencies are of another clock than any other run's. Compare it only "
              "with runs of the same diagnostic."),
+    NTCP_OWNER_RESIDENCE: dict(
+        stacks=("ntcp",), lifts=(),
+        what="Every ntcp-mux owner records how long each request stays in it (its configuration's "
+             "\"residence\": true): from the NIC's RX hardware timestamp of the request's last byte, mapped to "
+             "CLOCK_MONOTONIC by a per-owner clock calibration, to the drive that emits its response (a lower and an "
+             "upper bound, and the write's deferral). It enables RX timestamps on the port, timestamp records on "
+             "every connection and a clock pairing every 100 ms. Compare it only with runs of the same diagnostic."),
 }
 # The diagnostic of each Xylem timestamp source (run.py --measure-client-timestamps).
 TIMESTAMP_DIAGNOSTICS = {d["timestamps"]: name for name, d in DIAGNOSTICS.items() if "timestamps" in d}

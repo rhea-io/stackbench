@@ -297,6 +297,37 @@ class ConfigureTest(unittest.TestCase):
                 meminfo.write_text(text)
                 native.ntcp_memory(meminfo)
 
+    def test_the_owner_residence_diagnostic(self):
+        # stacks/ntcp/src/config.rs "residence": the default configuration names none, the diagnostic true
+        name = stacks.NTCP_OWNER_RESIDENCE
+        baseline = self.configure("ntcp", 4)
+        self.assertEqual((baseline.diagnostic, baseline.residence, baseline.to_json()["residence"]), (None, False, False))
+        self.assertNotIn("residence", json.loads(Path(baseline.env["NTCP_MUX_CONFIG"]).read_text()))
+        out = self.tmp / "residence"
+        out.mkdir()
+        diagnostic = native.configure("ntcp", 4, out, self.paths, "enp0s3", 7000, (), name)
+        self.assertEqual((diagnostic.diagnostic, diagnostic.residence, diagnostic.flush),
+                         (name, True, native.NTCP_FLUSH))
+        self.assertEqual((diagnostic.to_json()["diagnostic"], diagnostic.to_json()["residence"]), (name, True))
+        config = json.loads(Path(diagnostic.env["NTCP_MUX_CONFIG"]).read_text())
+        self.assertEqual(config, dict(json.loads(Path(baseline.env["NTCP_MUX_CONFIG"]).read_text()),
+                                      status=diagnostic.status, residence=True))
+        # the immediate-flush diagnostic records no residence
+        flushed = self.tmp / "flushed"
+        flushed.mkdir()
+        immediate = native.configure("ntcp", 4, flushed, self.paths, "enp0s3", 7000, (), stacks.NTCP_IMMEDIATE_FLUSH)
+        self.assertFalse(immediate.residence)
+        self.assertNotIn("residence", json.loads(Path(immediate.env["NTCP_MUX_CONFIG"]).read_text()))
+        self.assertIsNone(self.configure("linux", 4).residence)
+        for stack in TWELVE:
+            if stack == "ntcp":
+                continue
+            with self.subTest(stack=stack), self.assertRaisesRegex(stacks.StackError, f"not {stack}"):
+                native.configure(stack, 1, self.tmp, self.paths, "enp0s3", 7000, (), name)
+        # it lifts no known limitation
+        self.assertEqual(stacks.known_limitations("ntcp", name), list(stacks.KNOWN_LIMITATIONS["ntcp"]))
+        self.assertEqual(stacks.DIAGNOSTICS[name]["stacks"], ("ntcp",))
+
     def test_the_immediate_flush_diagnostic(self):
         # stacks/ntcp/src/config.rs Flush: the default configuration names none, the diagnostic "immediate"
         name = stacks.NTCP_IMMEDIATE_FLUSH
@@ -589,6 +620,32 @@ def finished(refusals=None, final=None, token=TOKEN, shim_counts=None, **counter
                 snapshot=dict(token=token, counters=counters, refusals=refusals, shim=counts))
 
 
+def residence(samples=0, lower=None, upper=None, deferral=None, supported=True, fit=True, **counts):
+    """An owner's residence record (stacks/ntcp/src/residence.rs): <counts> over none, <samples> of
+    them from flush drives, and histograms {lower bound: count} (each by default all samples in the
+    1024 ns bucket)."""
+    counts = dict(dict.fromkeys(native.NTCP_RESIDENCE_COUNTS, 0), samples=samples, samples_flush=samples,
+                  calibrations=12) | counts
+    histogram = lambda given: {str(k): v for k, v in (given if given is not None else
+                                                       ({1024: samples} if samples else {})).items()}
+    return dict(rx_timestamps=dict(supported=supported, queue_enabled=True), counts=counts,
+                fit=dict(rate_ns_per_tick=0.8, residual_rms_ns=12.5, max_residual_ns=30.0, rate_stderr=1e-9,
+                         inliers=16, outliers=0, samples=16) if fit else None,
+                bucket_scheme="ns: ...",
+                histograms=dict(lower_ns=histogram(lower), upper_ns=histogram(upper), deferral_ns=histogram(deferral)))
+
+
+RESIDENCE_SETTINGS = dict(tx_timestamp_phases=8, rx_timestamp_ranges=8, calibration_period_ns=100_000_000,
+                          calibration_window=16, calibration_reads=3)
+
+
+def residing(*records):
+    """A residence status whose owner i finished with <records>[i] in its snapshot and final shim counts."""
+    status = ntcp_status(*[finished(shim_counts=dict(shim(), residence=record)) for record in records])
+    status["residence"] = dict(RESIDENCE_SETTINGS)
+    return status
+
+
 class StatusFileTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -793,6 +850,108 @@ class StatusFileTest(unittest.TestCase):
         del old["flush"]
         self.assertEqual(native.status_problems(old, TOKEN),
                          ["ntcp's status names flush mode None, the configuration 'deferred'"])
+
+    def test_residence_buckets_and_quantiles(self):
+        # one bucket per nanosecond below 16, then 8 per power of two (stacks/ntcp/src/residence.rs)
+        for lower, bucket in ((0, (0, 1)), (15, (15, 16)), (16, (16, 18)), (30, (30, 32)), (32, (32, 36)),
+                              (9216, (9216, 10240)), (15 << 60, (15 << 60, 1 << 64))):
+            self.assertEqual(native.residence_bucket(lower), bucket)
+        for lower in (17, 33, 10000, -1, "16", 1.0):
+            with self.subTest(lower=lower), self.assertRaisesRegex(stacks.StackError, "residence bucket|lower bound"):
+                native.residence_bucket(lower)
+        # each the upper bound of the bucket holding it
+        self.assertEqual(native.residence_quantiles({}), dict(p50_ns=None, p99_ns=None))
+        self.assertEqual(native.residence_quantiles({1024: 1}), dict(p50_ns=1152, p99_ns=1152))
+        self.assertEqual(native.residence_quantiles({1024: 50, 2048: 49, 1 << 20: 1}), dict(p50_ns=1152, p99_ns=2304))
+        self.assertEqual(native.residence_quantiles({1024: 50, 2048: 48, 1 << 20: 2}),
+                         dict(p50_ns=1152, p99_ns=(1 << 20) + (1 << 17)))
+        self.assertEqual(native.residence_quantiles({8: 1, 9: 1}), dict(p50_ns=9, p99_ns=10))
+
+    def test_a_residence_record_is_checked_and_grows(self):
+        record = native.residence_record(residence(4, lower={1024: 3, 4096: 1}, samples_service=0), "owner 0")
+        self.assertEqual(record["histograms"]["lower_ns"], {1024: 3, 4096: 1})
+        self.assertEqual(record["counts"]["samples"], 4)
+        for broken, why in (
+                (dict(residence(1), extra=1), "residence record keys"),
+                (dict(residence(1), counts=dict(samples=1)), "residence counts"),
+                (residence(2, lower={1024: 1}), "holds 1 of 2 samples"),
+                (residence(1, lower={1000: 1}), "no residence bucket's lower bound"),
+                (residence(1, lower={1024: 0, 2048: 1}), "bucket 1024: 0"),
+                (residence(2, samples_flush=1), "not samples_flush \\+ samples_service"),
+                (dict(residence(1), fit=dict(rate=1)), "residence fit"),
+                (dict(residence(1), rx_timestamps=dict(supported="yes", queue_enabled=None)), "rx_timestamps"),
+                (None, "no residence record")):
+            with self.subTest(why=why), self.assertRaisesRegex(stacks.StackError, why):
+                native.residence_record(broken, "owner 0")
+        # the growth over a window: counts and buckets grown, their quantiles, the fit at both ends
+        before = native.residence_record(residence(2, lower={1024: 2}, deferral={0: 2}, fit=False,
+                                                   uncalibrated_reads=3), "o")
+        after = native.residence_record(residence(5, lower={1024: 3, 65536: 2}, upper={1024: 2, 2048: 3},
+                                                  deferral={0: 5}, uncalibrated_reads=3, tx_blocked=1), "o")
+        grown = native.residence_growth(before, after, "ntcp owner 0")
+        self.assertEqual((grown["counts"]["samples"], grown["counts"]["tx_blocked"], grown["counts"]["calibrations"]),
+                         (3, 1, 0))
+        self.assertEqual(grown["counts"]["uncalibrated_reads"], 0)
+        self.assertEqual(grown["histograms"]["lower_ns"], {1024: 1, 65536: 2})
+        self.assertEqual(grown["histograms"]["upper_ns"], {2048: 3})
+        self.assertEqual(grown["quantiles"]["lower_ns"], dict(p50_ns=73728, p99_ns=73728))
+        self.assertEqual(grown["quantiles"]["deferral_ns"], dict(p50_ns=1, p99_ns=1))
+        self.assertEqual(grown["fit"], dict(begin=None, end=after["fit"]))
+        with self.assertRaisesRegex(stacks.StackError, "ntcp owner 0: residence counts \\['samples', 'samples_flush', "
+                                    "'tx_blocked'\\] went back"):
+            native.residence_growth(after, before, "ntcp owner 0")
+        shrunk = native.residence_record(residence(5, lower={1024: 5}, upper={1024: 2, 2048: 3}, deferral={0: 5},
+                                                   uncalibrated_reads=3, tx_blocked=1), "o")
+        with self.assertRaisesRegex(stacks.StackError, "histogram lower_ns went back"):
+            native.residence_growth(after, shrunk, "ntcp owner 0")
+        # summed over owners
+        summed = native.residence_summed([grown, grown])
+        self.assertEqual(summed["counts"]["samples"], 6)
+        self.assertEqual(summed["histograms"]["lower_ns"], {1024: 2, 65536: 4})
+        self.assertEqual(summed["quantiles"]["lower_ns"], dict(p50_ns=73728, p99_ns=73728))
+
+    def test_the_residence_the_shim_recorded(self):
+        on = dict(residence=True)
+        status = residing(residence(3), residence(0))
+        self.assertEqual(native.status_problems(status, TOKEN, **on), [])
+        summary = native.residence_of_status(status, TOKEN)
+        self.assertEqual(summary["diagnostic"], stacks.NTCP_OWNER_RESIDENCE)
+        self.assertEqual((summary["owners"]["0"]["counts"]["samples"], summary["owners"]["1"]["counts"]["samples"]),
+                         (3, 0))
+        self.assertEqual(summary["summed"]["quantiles"]["lower_ns"], dict(p50_ns=1152, p99_ns=1152))
+        self.assertEqual(summary["owners"]["0"]["rx_timestamps"], dict(supported=True, queue_enabled=True))
+        self.assertIsNone(native.residence_of_status(status, "another token"))
+        # no sample at all fails the case
+        self.assertEqual(native.status_problems(residing(residence(0), residence(0)), TOKEN, **on),
+                         [f"the {stacks.NTCP_OWNER_RESIDENCE} diagnostic recorded no sample"])
+        # an unsupported queue, failed clock reads
+        self.assertEqual(native.status_problems(residing(residence(2, supported=False), residence(1, clock_errors=2)),
+                                                TOKEN, **on),
+                         ["ntcp owner 0: its queue does not support RX timestamps",
+                          "ntcp owner 1: 2 device clock reads failed"])
+        # the header's settings, and the final shim counts' record
+        unsettled = residing(residence(1))
+        del unsettled["residence"]
+        self.assertEqual(native.status_problems(unsettled, TOKEN, **on),
+                         [f"ntcp's status names residence settings None, not {list(native.NTCP_RESIDENCE_SETTINGS)}"])
+        bare = residing(residence(1))
+        bare["members"][0]["shim"] = shim()
+        self.assertEqual(native.status_problems(bare, TOKEN, **on),
+                         ["ntcp owner 0: its final shim counts hold no residence record"])
+        missing = ntcp_status(finished())
+        missing["residence"] = dict(RESIDENCE_SETTINGS)
+        with self.assertRaisesRegex(stacks.StackError, "ntcp owner 0's snapshot: no residence record"):
+            native.status_problems(missing, TOKEN, **on)
+        # a record the configuration did not ask for, in the header or the shim counts
+        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN), [])
+        for unasked, where in ((residing(residence(1)), "ntcp owner 0"), (dict(ntcp_status(finished()),
+                                                                               residence={}), "header")):
+            with self.subTest(where=where):
+                self.assertEqual(native.status_problems(unasked, TOKEN),
+                                 [f"ntcp's status holds a residence record ({where}), the configuration names none"])
+        # the shim counts beside it are those of every case
+        self.assertEqual(native.shim_counts(dict(shim(epoll_waits=0), residence=residence(1)), "o"),
+                         native.shim_counts(shim(epoll_waits=0), "o"))
 
     def test_the_snapshot_is_judged_not_the_counters_at_stop(self):
         # handoffs dropped and refusals during the shutdown, after the snapshot, are only recorded
