@@ -121,7 +121,9 @@ COUNTED = ("run_ns", "wait_ns", "timeslices", *(f"{kind}_switches" for kind in S
 # Why the owner threads tell nothing on any other server.
 NO_OWNER_THREAD = ("no thread named owner_<k> or tfs_owner_<k>: only Manticore's and TF Serving's socket-mux owners "
                    "are; elsewhere a hook's placement stands")
-IPV4 = re.compile(r"(\d+\.\d+\.\d+\.\d+):(\d+)")
+# An address of ss -n: IPv4 or bracketed IPv6, the device its socket is bound to (SO_BINDTODEVICE, e.g. Xylem's
+# sockets of hardware timestamps) as a %<interface> scope, then its port.
+SS_ADDRESS = re.compile(r"(\d+\.\d+\.\d+\.\d+|\[[0-9A-Fa-f:.]+\])(?:%([^\s/:%]+))?:(\d+)")
 
 
 # -- /proc --------------------------------------------------------------------
@@ -261,20 +263,23 @@ def thread_deltas(before, after):
 def connections(text, server_address):
     """The client's established connections to `server_address` in `ss -tnH state
     established` output `text` (Recv-Q Send-Q Local Peer ...), from the server's view:
-    [dict(remote, remote_port, local, local_port)], sorted. Connections to other
-    addresses are left out; a line it cannot read is refused."""
+    [dict(remote, remote_port, remote_interface, local, local_port)], sorted; remote_interface
+    is the device the client's socket is bound to (SS_ADDRESS's scope), None where unbound.
+    Connections to other addresses are left out; a line it cannot read, or one to the server
+    from no IPv4 address, is refused."""
     found = []
     for line in text.splitlines():
         if not line.strip():
             continue
         words = line.split()
         require(len(words) >= 4, f"ss: unreadable line {line!r}")
-        local, peer = IPV4.fullmatch(words[2]), IPV4.fullmatch(words[3])
-        if peer is None or peer.group(1) != server_address:
+        local, peer = SS_ADDRESS.fullmatch(words[2]), SS_ADDRESS.fullmatch(words[3])
+        require(local is not None and peer is not None, f"ss: unreadable line {line!r}")
+        if peer.group(1) != server_address:
             continue
-        require(local is not None, f"ss: unreadable line {line!r}")
-        found.append(dict(remote=local.group(1), remote_port=int(local.group(2)), local=peer.group(1),
-                          local_port=int(peer.group(2))))
+        require(not local.group(1).startswith("["), f"ss: unreadable line {line!r}")
+        found.append(dict(remote=local.group(1), remote_port=int(local.group(3)), remote_interface=local.group(2),
+                          local=peer.group(1), local_port=int(peer.group(3))))
     return sorted(found, key=lambda c: (c["local_port"], c["remote"], c["remote_port"]))
 
 

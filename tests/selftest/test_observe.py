@@ -161,14 +161,34 @@ class ProcTest(unittest.TestCase):
 class ConnectionsTest(unittest.TestCase):
     def test_the_clients_connections_to_the_server_address(self):
         self.assertEqual(observe.connections(SS, "198.18.0.1"), [
-            dict(remote="198.18.0.2", remote_port=40001, local="198.18.0.1", local_port=9308),
-            dict(remote="198.18.0.2", remote_port=40002, local="198.18.0.1", local_port=9308),
-            dict(remote="198.18.0.2", remote_port=40003, local="198.18.0.1", local_port=9312)])
+            dict(remote="198.18.0.2", remote_port=40001, remote_interface=None, local="198.18.0.1", local_port=9308),
+            dict(remote="198.18.0.2", remote_port=40002, remote_interface=None, local="198.18.0.1", local_port=9308),
+            dict(remote="198.18.0.2", remote_port=40003, remote_interface=None, local="198.18.0.1", local_port=9312)])
         self.assertEqual(observe.connections("", "198.18.0.1"), [])
         with self.assertRaisesRegex(Failure, "unreadable line"):
             observe.connections("0 0 198.18.0.1:1\n", "198.18.0.1")
         with self.assertRaisesRegex(Failure, "unreadable line"):
             observe.connections("0 0 [::1]:5 198.18.0.1:9308\n", "198.18.0.1")
+
+    def test_a_socket_bound_to_a_device_names_it(self):
+        # mt-105 (b): Xylem's sockets of hardware timestamps are bound to the client interface
+        line = "0      18     198.18.0.2%enp0s4:45688 198.18.0.1:2117"
+        self.assertEqual(observe.connections(line + "\n" + SS, "198.18.0.1")[0],
+                         dict(remote="198.18.0.2", remote_port=45688, remote_interface="enp0s4", local="198.18.0.1",
+                              local_port=2117))
+        # a scope on the peer too, and bound IPv6 connections elsewhere, are read
+        self.assertEqual(observe.connections("0 0 198.18.0.2%eth1:7 198.18.0.1%eth1:9\n"
+                                             "0 0 [fe80::1]%eth0:51000 [fe80::2]:22\n", "198.18.0.1"),
+                         [dict(remote="198.18.0.2", remote_port=7, remote_interface="eth1", local="198.18.0.1",
+                               local_port=9)])
+        # an empty, double or slashed scope, none before the port, a bare or IPv6 address to the server
+        for words in ("198.18.0.2%:1 198.18.0.1:9", "198.18.0.2%eth0 198.18.0.1:9", "198.18.0.2%a%b:1 198.18.0.1:9",
+                      "198.18.0.2%eth0:x 198.18.0.1:9", "198.18.0.2:1%eth0 198.18.0.1:9",
+                      "198.18.0.2 %eth0:1 198.18.0.1:9", "198.18.0.2%eth/0:1 198.18.0.1:9",
+                      "fe80::1%eth0:1 198.18.0.1:9", "[fe80::1]%eth0:1 198.18.0.1:9",
+                      "198.18.0.2%eth0:1 198.18.0.1%:9", "198.18.0.2:1 *:*"):
+            with self.subTest(words), self.assertRaisesRegex(Failure, "unreadable line"):
+                observe.connections(f"0 0 {words}\n", "198.18.0.1")
 
     def test_the_owner_of_each_connection(self):
         # the verification suite's flows, the server at their destination address
@@ -392,8 +412,8 @@ class HooksTest(unittest.TestCase):
         self.assertEqual((row["comm"], row["state"], row["run_ns"], row["wait_ns"]), ("searchd", "kept", 800, 20))
         connections = fields["connections"]
         self.assertEqual((connections["exit_status"], connections["count"]), (0, 3))
-        self.assertEqual(connections["flows"][0], dict(remote="198.18.0.2", remote_port=40001, local="198.18.0.1",
-                                                       local_port=9308))
+        self.assertEqual(connections["flows"][0], dict(remote="198.18.0.2", remote_port=40001, remote_interface=None,
+                                                       local="198.18.0.1", local_port=9308))
         # a stack without a status file: no owners
         self.assertNotIn("owners", connections)
         self.assertEqual(observer.placements, {})
