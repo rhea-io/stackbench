@@ -2,11 +2,13 @@
 the plugin's interpreter (dnspython parses and checks every reply).
 
     knot_client.py --address A --client-address C --port P --workers N --output FILE
-                   [--churn K --churn-seconds S]
+                   [--churn K --churn-seconds S [--churn-only]]
 
 Moved from benchmarks/knot/tests/mlx5_client.py (and the helpers it took from
 benchmarks/knot/tests/linux.py) with today's workload: 177 protocol-valid
-replies, the capacity probe and, with --churn, K short-lived connections.
+replies, the capacity probe and, with --churn, K short-lived connections; with
+--churn-only those connections alone (the guest runs the churn apart, so that it can
+take the server's counters right before and after it).
 FILE gets the result after each phase; `passed` only once everything passed.
 """
 import argparse
@@ -71,18 +73,10 @@ def closed(sock):
         pass
 
 
-def validate(address, port, workers, churn, churn_seconds, progress, source=None):
+def protocol(connect, exchange, workers):
+    """The protocol phase over connections from `connect`: the protocol-valid replies, the refusals and the
+    capacity probe. Returns (protocol-valid replies, the capacity probe's record)."""
     valid = 0
-
-    def connect(deadline=None):
-        return connect_peer(address, port, deadline, source)
-
-    def exchange(ident, deadline=None):
-        with connect(deadline) as sock:
-            sock.sendall(frame(query(ident=ident % 65536)))
-            answer(sock, ident % 65536)
-        return 1
-
     for ident in range(16):
         valid += exchange(ident)
     with connect() as sock:
@@ -179,8 +173,25 @@ def validate(address, port, workers, churn, churn_seconds, progress, source=None
         valid += exchange(901)
         time.sleep(0.8)
         valid += exchange(902)
-    result = dict(protocol_valid_replies=valid, capacity=capacity,
-                  churn_completed_valid_replies=0, churn_errors=0)
+    return valid, capacity
+
+
+def validate(address, port, workers, churn, churn_seconds, progress, source=None, churn_only=False):
+    """The protocol phase (protocol()) and, with `churn`, the churn after it; with `churn_only`, the churn
+    alone."""
+    def connect(deadline=None):
+        return connect_peer(address, port, deadline, source)
+
+    def exchange(ident, deadline=None):
+        with connect(deadline) as sock:
+            sock.sendall(frame(query(ident=ident % 65536)))
+            answer(sock, ident % 65536)
+        return 1
+
+    result = dict(churn_completed_valid_replies=0, churn_errors=0)
+    if not churn_only:
+        valid, capacity = protocol(connect, exchange, workers)
+        result = dict(protocol_valid_replies=valid, capacity=capacity, **result)
     progress(result)
     if churn:
         require(churn > 65536 * workers, "churn must exceed the old per-owner handle cap")
@@ -213,7 +224,10 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--churn", type=int, default=0)
     parser.add_argument("--churn-seconds", type=int, default=600)
+    parser.add_argument("--churn-only", action="store_true", help="the churn alone, without the protocol phase")
     args = parser.parse_args(argv)
+    if args.churn_only and not args.churn:
+        parser.error("--churn-only needs --churn")
 
     latest = {}
 
@@ -223,7 +237,7 @@ def main(argv=None):
 
     try:
         result = validate(args.address, args.port, args.workers, args.churn, args.churn_seconds, progress,
-                          args.client_address)
+                          args.client_address, args.churn_only)
     except BaseException as error:
         progress(dict(latest, passed=False, error=f"{type(error).__name__}: {error}"))
         raise

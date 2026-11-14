@@ -648,5 +648,142 @@ class MeasureTest(unittest.TestCase):
         self.assertFalse(self.ctx.knot["measure"]["probe"]["passed"])
 
 
+def drops(**counts):
+    """An owner's counters with the discards <counts> by reason over none, and their sum as discarded."""
+    return dict(discarded=sum(counts.values()), drops=dict(COUNTERS["drops"], **counts), drop_events_lost=0)
+
+
+class ChurnTest(unittest.TestCase):
+    """A churn's client of its own after the protocol phase's and, on ntcp, the owners' discards across it:
+    NO_SOCKET and TCP_RESET must stay flat, every other reason is only recorded."""
+    CHURN = 2 * 65536 + 1024
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.plugin = case.load_plugin(HERE / "guest.py")
+
+    def context(self, stack="ntcp", protocol=True, churned=True):
+        """client() of a <stack>-2 case with a churn whose protocol phase passes if <protocol> and whose churn
+        passes if <churned>: the context and the commands run, each (name, argv, seconds)."""
+        directory = self.tmp / f"ctx-{len(list(self.tmp.iterdir()))}"
+        directory.mkdir()
+        native = dict(env={}, args=[], status=str(directory / "ntcp-status.json")) if stack == "ntcp" else None
+        ctx = FakeContext(directory, stack=stack, owners=2, native=native, config=dict(churn=self.CHURN))
+        if native:
+            Path(native["status"]).write_text(json.dumps(ntcp_status(2)))
+        ctx.knot = dict(owners=dict(requested=2, ready=2))
+        ctx.client_argv = lambda argv, cpus=None: argv
+        runs = []
+
+        def run(argv, name, seconds):
+            runs.append((name, argv, seconds))
+            churn = name == "churn"
+            passed = churned if churn else protocol
+            report = dict(churn_completed_valid_replies=self.CHURN if passed else 7, churn_errors=0 if passed else 1)
+            if not churn:
+                report = dict(protocol_valid_replies=177, capacity=dict(admitted=8), churn_completed_valid_replies=0,
+                              churn_errors=0)
+            report.update(passed=passed, **({} if passed else dict(error="TimeoutError: timed out")))
+            Path(argv[argv.index("--output") + 1]).write_text(json.dumps(report))
+            return (0 if passed else 1), f"{name} output\n"
+
+        ctx.run = run
+        return ctx, runs
+
+    def snapshots(self, before, after, answering=(0, 1)):
+        """The snapshot mock's results: before the client phase, then the statuses whose owners <answering> answer
+        the churn's tokens with the counters <before> and <after> ({owner: counters})."""
+        def status(token, counters):
+            found = ntcp_status(2, token=token, counters=lambda owner: counters.get(owner, {}))
+            for member in found["members"]:
+                if member["owner"] not in answering:
+                    member["snapshot"] = None
+            return found
+        return [(None, [], 0.01), (status("ntcp-2-before-churn", before), [], 0.01),
+                (status("ntcp-2-after-churn", after), [], 0.02)]
+
+    def client(self, ctx, results=((None, [], 0.01),)):
+        with patch.object(stacks.native, "snapshot", side_effect=list(results)) as snapshot:
+            result = self.plugin.client(ctx)
+        return result, snapshot
+
+    def test_the_churn_runs_apart_between_the_owners_snapshots(self):
+        ctx, runs = self.context()
+        before, after = {0: drops(NO_SOCKET=3, TCP_RESET=1)}, {0: drops(NO_SOCKET=3, TCP_RESET=1, TCP_CLOSE=2),
+                                                               1: drops(TCP_INVALID_SYN=5)}
+        result, snapshot = self.client(ctx, self.snapshots(before, after))
+        # the protocol phase's client as before, without the churn, then the churn's alone
+        self.assertEqual([name for name, _, _ in runs], ["client", "churn"])
+        protocol, churn = runs[0][1], runs[1][1]
+        self.assertNotIn("--churn", protocol)
+        self.assertEqual(protocol[protocol.index("--output") + 1], str(ctx.out / "client.json"))
+        self.assertEqual(churn[churn.index("--churn") + 1:], [str(self.CHURN), "--churn-seconds", "600", "--churn-only"])
+        self.assertEqual(churn[churn.index("--output") + 1], str(ctx.out / "churn.json"))
+        self.assertEqual(runs[0][2], 120)
+        self.assertTrue(110 < runs[1][2] <= 120, runs[1][2])
+        # the snapshots before (with the before-client one) and after the churn, their statuses kept
+        self.assertEqual([c.args for c in snapshot.call_args_list],
+                         [(ctx.native, f"ntcp-2-{phase}") for phase in ("before-client", "before-churn", "after-churn")])
+        for phase in ("before", "after"):
+            self.assertTrue((ctx.out / f"{phase}-churn-ntcp-status.json").exists())
+            self.assertEqual(ctx.knot[f"{phase}_churn_snapshot"]["token"], f"ntcp-2-{phase}-churn")
+        # discards of other reasons across it, and the protocol phase's before it, are only recorded
+        self.assertEqual(ctx.knot["churn_drops"], dict(
+            flat=["NO_SOCKET", "TCP_RESET"],
+            owners={"0": dict(reasons=dict(TCP_CLOSE=2), total=2, events_lost=0),
+                    "1": dict(reasons=dict(TCP_INVALID_SYN=5), total=5, events_lost=0)},
+            summed=dict(reasons=dict(TCP_CLOSE=2, TCP_INVALID_SYN=5), total=7, events_lost=0), notes=[],
+            problems=[]))
+        self.assertEqual(result["code"], 0)
+        self.assertEqual(result["report"], dict(protocol_valid_replies=177, capacity=dict(admitted=8),
+                                                churn_completed_valid_replies=self.CHURN, churn_errors=0, passed=True))
+        self.assertEqual(result["output"], "client output\nchurn output\n")
+        self.assertEqual(self.plugin.verdict(ctx, result), [])
+        self.assertTrue(json.loads((ctx.out / "server.json").read_text())["churn_drops"])
+
+    def test_no_socket_or_tcp_reset_discards_across_the_churn_fail_the_case(self):
+        for reason in ("NO_SOCKET", "TCP_RESET"):
+            with self.subTest(reason=reason):
+                ctx, _ = self.context()
+                result, _ = self.client(ctx, self.snapshots({}, {1: drops(**{reason: 4, "TCP_CLOSE": 1})}))
+                problem = (f"ntcp owner 1: 4 {reason} discards across the churn (fresh SYNs to the client's reused "
+                           f"ports must reach the listener)")
+                self.assertEqual(ctx.knot["churn_drops"]["problems"], [problem])
+                self.assertEqual(self.plugin.verdict(ctx, result), [problem])
+        # an owner without both snapshots is a problem too
+        ctx, _ = self.context()
+        result, _ = self.client(ctx, self.snapshots({}, {}, answering=(0,)))
+        self.assertEqual(self.plugin.verdict(ctx, result), [
+            "ntcp owner 1 did not answer the counter snapshot before the churn"])
+        self.assertIsNone(ctx.knot["churn_drops"]["owners"]["1"])
+
+    def test_a_failed_churn_is_incomplete_and_keeps_its_error(self):
+        ctx, runs = self.context(churned=False)
+        result, _ = self.client(ctx, self.snapshots({}, {}))
+        self.assertEqual(result["code"], 1)
+        self.assertEqual(result["report"]["error"], "TimeoutError: timed out")
+        self.assertFalse(result["report"]["passed"])
+        self.assertEqual(self.plugin.verdict(ctx, result), [
+            "the DNS client failed (1): TimeoutError: timed out",
+            f"churn incomplete: 7 of {self.CHURN} replies, 1 errors"])
+
+    def test_a_failed_protocol_phase_runs_no_churn(self):
+        ctx, runs = self.context(protocol=False)
+        result, snapshot = self.client(ctx)
+        self.assertEqual([name for name, _, _ in runs], ["client"])
+        snapshot.assert_called_once_with(ctx.native, "ntcp-2-before-client")
+        self.assertNotIn("churn_drops", ctx.knot)
+        self.assertTrue(any("churn incomplete" in p for p in self.plugin.verdict(ctx, result)))
+
+    def test_a_stack_without_a_status_file_churns_without_snapshots(self):
+        ctx, runs = self.context(stack="seastar")
+        result, snapshot = self.client(ctx)
+        self.assertEqual([name for name, _, _ in runs], ["client", "churn"])
+        snapshot.assert_not_called()
+        self.assertNotIn("churn_drops", ctx.knot)
+        self.assertEqual(self.plugin.verdict(ctx, result), [])
+
+
 if __name__ == "__main__":
     unittest.main()

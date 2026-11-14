@@ -9,6 +9,12 @@ the guest root's bin/knot-test-python (evalsync and dnspython): the framework's
 evalsync manager, knot_client (the client, with knot_peer) and knot_load (the
 load's questions and their probe).
 
+A churn (host.CHURN_STACKS) runs as a client of its own once the protocol phase's
+client passed (knot_client --churn-only); on a stack with a status file (ntcp) each
+owner answers a counter snapshot right before and after it, and its NO_SOCKET and
+TCP_RESET discards must stay flat across it (CHURN_FLAT_DROPS); its other discards
+are only recorded (server.json's "churn_drops").
+
 Every launch has KNOT_MUX_STATS name its owners' statistics file (the gate's
 GATE_STATS_FILE, the measurement's STATS_FILE), which knot-bench rewrites every
 500 ms with each owner's accepted connections.
@@ -72,6 +78,16 @@ CAPTURE_BUFFER_KIB = 65536
 CAPTURE_SECONDS = 10
 # ntcp's status with a counter snapshot taken right before the client phase.
 BEFORE_CLIENT_STATUS_FILE = "before-client-ntcp-status.json"
+# A churn runs as a client of its own after the protocol phase's (knot_client --churn-only), its report in
+# CHURN_REPORT_FILE; on a stack with a status file (ntcp) each owner answers a counter snapshot right before and
+# after it, the statuses then kept as CHURN_STATUS_FILES. Across the churn, each owner's discards of the
+# CHURN_FLAT_DROPS reasons (stacks.native.NTCP_DROP_REASONS) must stay flat: NO_SOCKET, a segment that found
+# no connection, TIME-WAIT record or listener (answered by a reset), and TCP_RESET, a reset outside the window
+# or not at RCV.NXT. ntcp's guidance for fresh SYNs to recently reset ports (board card c109, fixed in ntcp
+# b03d72a): such a SYN reaches the listener and is answered, so a churn of the client's ports counts neither.
+CHURN_REPORT_FILE = "churn.json"
+CHURN_STATUS_FILES = dict(before="before-churn-ntcp-status.json", after="after-churn-ntcp-status.json")
+CHURN_FLAT_DROPS = ("NO_SOCKET", "TCP_RESET")
 
 
 def marker(stack):
@@ -215,16 +231,52 @@ class Knot(GuestPlugin):
                 self.save_server(ctx)
 
     def run_client(self, ctx, port):
-        report = ctx.out / "client.json"
-        churn = ctx.config["churn"]
-        argv = ctx.client_argv([self.python(ctx), "-B", str(HERE / "knot_client.py"), "--address", ctx.server_address,
-                                "--client-address", ctx.client_address, "--port", str(port),
-                                "--workers", str(ctx.case["owners"]), "--output", str(report),
-                                "--churn", str(churn), "--churn-seconds", str(ctx.config["churn_seconds"])])
-        code, output = ctx.run(argv, "client", ctx.config["client_seconds"])
+        """The protocol phase's client and, once it passed, a churn's (churn_client()), within the client phase's
+        seconds: their result (merged())."""
+        end = time.monotonic() + ctx.config["client_seconds"]
+        result = self.knot_client(ctx, port, "client", ctx.out / "client.json", ctx.config["client_seconds"])
+        if ctx.config["churn"] and result["code"] == 0 and (result["report"] or {}).get("passed") is True:
+            result = merged(result, self.churn_client(ctx, port, max(1, end - time.monotonic())))
         # When a churn's TIME-WAIT began (time_wait())
         ctx.knot["client_ended_monotonic"] = time.monotonic()
+        return result
+
+    def knot_client(self, ctx, port, name, report, seconds, churn=()):
+        """knot_client.py with the arguments <churn> added, as the command <name> of at most <seconds>, its report in
+        <report>: dict(code=, output=, report=)."""
+        argv = ctx.client_argv([self.python(ctx), "-B", str(HERE / "knot_client.py"), "--address", ctx.server_address,
+                                "--client-address", ctx.client_address, "--port", str(port),
+                                "--workers", str(ctx.case["owners"]), "--output", str(report), *churn])
+        code, output = ctx.run(argv, name, seconds)
         return dict(code=code, output=output[-2000:], report=read_json(report))
+
+    def churn_client(self, ctx, port, seconds):
+        """The churn's client (knot_client --churn-only) and, on a stack with a status file, the owners' counter
+        snapshots right before and after it and their discards across it (churn_drops(), as ctx.knot["churn_drops"]):
+        the client's result."""
+        before = self.churn_snapshot(ctx, "before")
+        result = self.knot_client(ctx, port, "churn", ctx.out / CHURN_REPORT_FILE, seconds,
+                                  ["--churn", str(ctx.config["churn"]),
+                                   "--churn-seconds", str(ctx.config["churn_seconds"]), "--churn-only"])
+        after = self.churn_snapshot(ctx, "after")
+        if before is not None:
+            ctx.knot["churn_drops"] = churn_drops(before, ctx.knot["before_churn_snapshot"]["token"], after,
+                                                  ctx.knot["after_churn_snapshot"]["token"])
+            # kept at once, should the case end before stop() saves it again
+            self.save_server(ctx)
+        return result
+
+    def churn_snapshot(self, ctx, phase):
+        """On a stack with a status file, a counter snapshot of every owner at the churn's <phase> ("before",
+        "after"), recorded as ctx.knot["<phase>_churn_snapshot"] and its status kept as CHURN_STATUS_FILES[phase]:
+        the status, None on another stack."""
+        if not ctx.native.get("status"):
+            return None
+        token = f"{ctx.case['name']}-{phase}-churn"
+        status, waiting, seconds = stack_native.snapshot(ctx.native, token)
+        ctx.knot[f"{phase}_churn_snapshot"] = dict(token=token, unanswered=waiting, seconds=seconds)
+        shutil.copyfile(ctx.native["status"], ctx.out / CHURN_STATUS_FILES[phase])
+        return status
 
     def stop_launch(self, ctx, record, coordinated):
         """Stop the running launch (its record: ctx.knot, or ctx.knot["measure"]) and judge its exit and,
@@ -391,6 +443,7 @@ class Knot(GuestPlugin):
         if churn and not (report.get("churn_completed_valid_replies", 0) >= churn and report.get("churn_errors") == 0):
             problems.append(f"churn incomplete: {report.get('churn_completed_valid_replies')} of {churn} replies, "
                             f"{report.get('churn_errors')} errors")
+        problems += (ctx.knot.get("churn_drops") or {}).get("problems", [])
         return problems
 
     def refusal(self, ctx, record):
@@ -403,6 +456,43 @@ class Knot(GuestPlugin):
         if not (isinstance(record["exit_status"], int) and record["exit_status"] > 0):
             problems.append(f"exit status {record['exit_status']}, not a failure exit")
         return problems
+
+
+def merged(protocol, churn):
+    """The client phase's result of the protocol phase's client <protocol> (dict(code=, output=, report=)) and the
+    churn's <churn> after it: the first failing exit status, both outputs, and the protocol phase's report with the
+    churn's counts, passed only if both passed (the error the churn's, if it failed)."""
+    report = dict(protocol["report"])
+    found = churn["report"] or {}
+    report.update(churn_completed_valid_replies=found.get("churn_completed_valid_replies", 0),
+                  churn_errors=found.get("churn_errors"), passed=found.get("passed") is True)
+    if found.get("passed") is not True:
+        report["error"] = found.get("error") or f"the churn's client exited with status {churn['code']}"
+    return dict(code=protocol["code"] or churn["code"], output=(protocol["output"] + churn["output"])[-2000:],
+                report=report)
+
+
+def churn_drops(before, before_token, after, after_token):
+    """Each owner's discards by reason across a churn, from its counter snapshot answering <before_token> in the
+    status <before> to the one answering <after_token> in <after> (stacks.native.drop_growth()): dict(flat=
+    CHURN_FLAT_DROPS, owners={owner: drop growth, None without both snapshots}, summed=, notes=, problems=). A
+    CHURN_FLAT_DROPS reason that grew, or an owner without both snapshots, is a problem."""
+    answers = [stack_native.answered(status, token) for status, token in ((before, before_token), (after, after_token))]
+    owners, notes, problems = {}, [], []
+    for member in stack_native.owners_of(after):
+        owner = member["owner"]
+        old, new = (found.get(owner) for found in answers)
+        if old is None or new is None:
+            problems.append(f"ntcp owner {owner} did not answer the counter snapshot "
+                            f"{'before' if old is None else 'after'} the churn")
+            owners[str(owner)] = None
+            continue
+        grown = owners[str(owner)] = stack_native.drop_growth(old, new, f"ntcp owner {owner}", notes)
+        problems += [f"ntcp owner {owner}: {count} {reason} discards across the churn (fresh SYNs to the client's "
+                     f"reused ports must reach the listener)"
+                     for reason in CHURN_FLAT_DROPS for count in [grown["reasons"].get(reason, 0)] if count > 0]
+    return dict(flat=list(CHURN_FLAT_DROPS), owners=owners, summed=stack_native.drop_summed(list(owners.values())),
+                notes=notes, problems=problems)
 
 
 PLUGIN = Knot()
