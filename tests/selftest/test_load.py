@@ -42,13 +42,16 @@ def result(throughput=100.0, verdict="pass", validity=(), thresholds=(), dispatc
 
 
 def part(p50, p99):
-    """A part of Xylem's latency_breakdown (24b26df xylem-cli/src/output.rs BreakdownPartStats)."""
+    """A part of Xylem's latency_breakdown (6687195 xylem-cli/src/output.rs BreakdownPartStats)."""
     return dict(sample_count=10, mean_us=p50 + 1.0, p50_us=p50, p99_us=p99, p999_us=p99 + 5.0, max_us=p99 + 9.0)
 
 
-# Xylem's latency_breakdown of a run of NIC timestamps (24b26df xylem-cli/src/output.rs LatencyBreakdownStats).
-BREAKDOWN = dict(clock="nic_hardware", kernel_split_count=10, service_us=part(20.0, 40.0),
-                 host_stack_us=part(6.0, 12.0), network_server_us=part(14.0, 30.0))
+# Xylem's latency_breakdown of a run of NIC timestamps (6687195 xylem-cli/src/output.rs LatencyBreakdownStats).
+BREAKDOWN = dict(clock="nic_hardware", kernel_split_count=10, kernel_split_missing=dict(tx=0, rx=0, clock_mismatch=0),
+                 service_us=part(20.0, 40.0), host_stack_us=part(6.0, 12.0), network_server_us=part(14.0, 30.0))
+# One whose 10 requests none split: Xylem 6687195 on mt-105 (bk)'s mlx5 VF, which makes no software TX timestamp.
+UNSPLIT = dict(BREAKDOWN, clock="user_space", kernel_split_count=0,
+               kernel_split_missing=dict(tx=10, rx=0, clock_mismatch=0), host_stack_us=None, network_server_us=None)
 
 
 def with_breakdown(value, breakdown=BREAKDOWN):
@@ -363,7 +366,7 @@ def ethtool_of(text, interface):
 
 
 class TimestampsTest(unittest.TestCase):
-    """Xylem's client timestamps (24b26df): the profile's `timestamps`, the breakdown and hwstamp_ctl's output."""
+    """Xylem's client timestamps (6687195): the profile's `timestamps`, the breakdown and hwstamp_ctl's output."""
 
     def test_profiles_take_the_timestamps(self):
         for timestamps, expected in ((None, None), ("kernel", "kernel"), (dict(hardware="ens5"), dict(hardware="ens5"))):
@@ -371,6 +374,8 @@ class TimestampsTest(unittest.TestCase):
                                 timestamps=timestamps)
             groups = profile_toml.loads(text)["traffic_groups"]
             self.assertEqual([g.get("timestamps") for g in groups], [expected] * 2)
+            # Xylem's validity checks stay on: kernel_split fails a run of timestamps that split nothing
+            self.assertNotIn("validity", profile_toml.loads(text))
         self.assertIn('timestamps = { hardware = "ens5" }\n', load.profile(
             "bench", "t:1", WORKLOADS[0], [9], 1, "closed-loop", None, 1, "o", timestamps=dict(hardware="ens5")))
         self.assertEqual(load.settings(1, timestamps="hardware"), dict(load.settings(), client_timestamps="hardware"))
@@ -384,26 +389,44 @@ class TimestampsTest(unittest.TestCase):
     def test_breakdown(self):
         found = load.breakdown(with_breakdown(result()), "hardware")
         self.assertEqual(found, {"groups": {"bench": BREAKDOWN}, "global": BREAKDOWN})
-        # only the parts' fields Xylem documents are kept
+        self.assertIsNone(load.unsplit(found, "hardware"))
+        # only the parts' and the missing splits' fields Xylem documents are kept
         extra = dict(BREAKDOWN, clock="kernel_software", host_stack_us=dict(part(6.0, 12.0), other=1))
         self.assertEqual(load.breakdown(with_breakdown(result(), extra), "kernel")["global"]["host_stack_us"],
                          part(6.0, 12.0))
-        # missing, or splitting no latency, it fails
+        # missing, or a part or the missing splits not Xylem's shape, it fails
         for value, message in ((result(), "no latency_breakdown of group bench"),
-                               (with_breakdown(result(), dict(BREAKDOWN, host_stack_us=None, network_server_us=None,
-                                                              kernel_split_count=0)),
-                                "splits no latency with timestamps 'hardware' \\(kernel_split_count 0, no "
-                                "\\['host_stack_us', 'network_server_us'\\]\\)"),
-                               (with_breakdown(result(), dict(BREAKDOWN, kernel_split_count=0)), "kernel_split_count 0"),
                                (with_breakdown(result(), dict(BREAKDOWN, service_us=dict(p50_us=1))), "service_us"),
-                               # some latencies fell back to another clock
-                               (with_breakdown(result(), dict(BREAKDOWN, clock="mixed")),
-                                "is of clock 'mixed', not 'nic_hardware' of timestamps 'hardware'")):
+                               (with_breakdown(result(), {k: v for k, v in BREAKDOWN.items()
+                                                          if k != "kernel_split_missing"}),
+                                "group bench: kernel_split_missing None is not counts of \\['tx', 'rx', "
+                                "'clock_mismatch'\\]"),
+                               (with_breakdown(result(), dict(BREAKDOWN, kernel_split_missing=dict(tx=0, rx=0))),
+                                "kernel_split_missing"),
+                               (with_breakdown(result(), dict(BREAKDOWN, kernel_split_missing=dict(
+                                   tx=0, rx=0, clock_mismatch=0, other=0))), "kernel_split_missing"),
+                               (with_breakdown(result(), dict(BREAKDOWN, kernel_split_missing=dict(
+                                   tx=-1, rx=0, clock_mismatch=0))), "kernel_split_missing"),
+                               (with_breakdown(result(), dict(BREAKDOWN, kernel_split_missing=dict(
+                                   tx=1.0, rx=0, clock_mismatch=0))), "kernel_split_missing")):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 load.breakdown(value, "hardware")
-        with self.assertRaisesRegex(ValueError,
-                                    "is of clock 'nic_hardware', not 'kernel_software' of timestamps 'kernel'"):
-            load.breakdown(with_breakdown(result()), "kernel")
+        # splitting no latency, or some on another clock, is wrong, with the counts of why
+        for value, timestamps, message in (
+                (UNSPLIT, "kernel", "the run's latency_breakdown splits no latency with timestamps 'kernel' "
+                 "(kernel_split_count 0 of 10; without, no TX timestamp 10, no RX timestamp 0, clock mismatch 0; "
+                 "no ['host_stack_us', 'network_server_us'])"),
+                (dict(BREAKDOWN, kernel_split_count=0), "hardware", "splits no latency"),
+                # mt-105 (b): some latencies fell back to user space
+                (dict(BREAKDOWN, clock="mixed", kernel_split_count=7, kernel_split_missing=dict(
+                    tx=3, rx=0, clock_mismatch=0)), "hardware",
+                 "the run's latency_breakdown is of clock 'mixed', not 'nic_hardware' of timestamps 'hardware' "
+                 "(kernel_split_count 7 of 10; without, no TX timestamp 3, no RX timestamp 0, clock mismatch 0)"),
+                (BREAKDOWN, "kernel", "is of clock 'nic_hardware', not 'kernel_software' of timestamps 'kernel'")):
+            with self.subTest(message=message):
+                found = load.breakdown(with_breakdown(result(), value), timestamps)
+                self.assertEqual(found["global"]["kernel_split_missing"], value["kernel_split_missing"])
+                self.assertIn(message, load.unsplit(found, timestamps))
 
     def test_ethtool_timestamping_capabilities(self):
         self.assertEqual(load.timestamping(ETHTOOL_MLX5, "data1"), ["hardware-transmit", "hardware-receive",
@@ -585,7 +608,7 @@ class SweepTest(unittest.TestCase):
 
     def bounded(self, ctx, argv, name, seconds, stdout=None):
         """Xylem's run of `name` (<window>-<phase>): outcomes[name] is (exit status, result or None)
-        or an exception; by default a clean run of the profile's dispatch, its throughput by
+        (or with its log after them) or an exception; by default a clean run of the profile's dispatch, its throughput by
         concurrency (an open loop's 400/s); ethtool -T's is self.ethtool."""
         if name == "ethtool-timestamps":
             self.runs.append((name, argv, seconds, None))
@@ -598,14 +621,14 @@ class SweepTest(unittest.TestCase):
             raise outcome
         concurrency = sum(len(g["threads"]) * g["connections_per_thread"] * g["max_pending_per_connection"]
                           for g in profile["traffic_groups"])
-        code, value = outcome or (0, result(throughput={1: 100.0, 8: 900.0, 128: 200.0}.get(concurrency, 400.0),
-                                            dispatch=group["traffic_policy"].get("dispatch", "connection")))
+        code, value, *log = outcome or (0, result(throughput={1: 100.0, 8: 900.0, 128: 200.0}.get(concurrency, 400.0),
+                                                  dispatch=group["traffic_policy"].get("dispatch", "connection")))
         if value is not None and "timestamps" in group and outcome is None:
             source = load.KERNEL if group["timestamps"] == load.KERNEL else load.HARDWARE
             value = with_breakdown(value, dict(BREAKDOWN, clock=load.TIMESTAMP_CLOCK[source]))
         if value is not None:
             Path(profile["output"]["file"]).write_text(json.dumps(value))
-        return code, f"log of {name}"
+        return code, log[0] if log else f"log of {name}"
 
     def sweep(self, workloads=WORKLOADS):
         with patch.object(load, "bounded", side_effect=self.bounded):
@@ -1441,6 +1464,62 @@ class SweepTest(unittest.TestCase):
         point = self.results["points"][-1]
         self.assertEqual((point["window"], point["valid"], point["latency_breakdown"]),
                          ("a-closed-loop-8-kts", False, None))
+
+    def test_timestamps_that_split_no_request_fail_the_run(self):
+        # Xylem 6687195's kernel_split check (exit 3, results written) of mt-105 (bk)'s mlx5 VF
+        reason = ('none of the 10 completed requests had a kernel split with timestamps = "kernel": 10 lacked a '
+                  "kernel TX timestamp, 0 a kernel RX timestamp, and 0 had TX and RX timestamps of different "
+                  "clocks. Likely fix: no TX timestamps: the interface lacks software-transmit timestamping")
+        check = dict(check="kernel_split", group="bench", observed=0.0, limit=0.0, ok=False, reason=reason)
+        invalid = with_breakdown(result(throughput=900.0, verdict="invalid_run", validity=[check]), UNSPLIT)
+        self.ctx.config["measure"] = load.settings(1, timestamps="kernel")
+        self.outcomes["a-closed-loop-8-kts-window"] = (3, invalid)
+        problems = self.sweep()
+        self.assertEqual(problems, [
+            f"a-closed-loop-8-kts window: invalid run: kernel_split{{group=bench}}: {reason}; latency breakdown: the "
+            "run's latency_breakdown splits no latency with timestamps 'kernel' (kernel_split_count 0 of 10; "
+            "without, no TX timestamp 10, no RX timestamp 0, clock mismatch 0; no ['host_stack_us', "
+            "'network_server_us'])"])
+        # the point keeps its breakdown, with the counts of why none split
+        point = self.results["points"][-1]
+        self.assertEqual((point["window"], point["valid"], point["exit_status"], point["verdict"]),
+                         ("a-closed-loop-8-kts", False, 3, "invalid_run"))
+        self.assertEqual(point["validity"], [check])
+        self.assertEqual(point["latency_breakdown"]["global"]["kernel_split_missing"], dict(tx=10, rx=0,
+                                                                                          clock_mismatch=0))
+        self.assertEqual(point["latency_breakdown"]["groups"]["bench"], UNSPLIT)
+        # in a warmup, open loop too, it stops the sweep before the window
+        self.setUp()
+        self.ctx.config["measure"] = load.settings(1, dict(b=300.0, a=200.0), connections=42, points="fixed",
+                                                   timestamps="kernel")
+        self.outcomes["a-poisson-44-fixed-only-kts-warmup"] = (3, with_breakdown(result(
+            throughput=200.0, verdict="invalid_run", validity=[check], dispatch="group"), UNSPLIT))
+        problems = self.sweep()
+        self.assertEqual(len(problems), 1)
+        self.assertIn(f"a-poisson-44-fixed-only-kts warmup: invalid run: kernel_split{{group=bench}}: {reason}",
+                      problems[0])
+        self.assertEqual([run[0] for run in self.runs], ["ethtool-timestamps", "a-poisson-44-fixed-only-kts-warmup"])
+        self.assertEqual(self.results["points"], [])
+
+    def test_timestamps_a_socket_refuses_fail_the_run_with_xylems_error(self):
+        # Xylem 6687195: SO_TIMESTAMPING (or SO_BINDTODEVICE of hardware timestamps) refused, exit 1, no results
+        for timestamps, error in (
+                ("kernel", "Error: Configuration error: traffic group 'bench': Could not enable kernel software "
+                 "timestamps on TCP connection 0: setsockopt(SOL_SOCKET, SO_TIMESTAMPING, 0x89a) failed: Operation "
+                 "not permitted (os error 1)"),
+                ("hardware", "Error: Configuration error: traffic group 'bench': Could not bind TCP connection 0 to "
+                 "'ens5' for its hardware timestamps: Failed to bind to device 'ens5': No such device (os error 19)")):
+            with self.subTest(timestamps=timestamps):
+                self.setUp()
+                self.ctx.paths["roots"]["timestamps"] = str(self.tmp / "ptp")
+                self.ctx.config["measure"] = load.settings(1, timestamps=timestamps)
+                suffix = load.TIMESTAMP_SUFFIX[timestamps]
+                self.outcomes[f"a-closed-loop-1{suffix}-warmup"] = (1, None, f"INFO starting\n{error}\n")
+                problems = self.timestamped_sweep(self.hwstamp((0, 0)))
+                self.assertEqual(len(problems), 1)
+                self.assertTrue(problems[0].startswith(f"a-closed-loop-1{suffix} warmup: xylem exited with status 1: "
+                                                       f"INFO starting\n{error}\n"), problems[0])
+                self.assertEqual(self.results["points"], [])
 
     def test_hardware_timestamps_that_do_not_switch_on_stop_the_sweep_and_are_set_back(self):
         self.ctx.client_interface = "ens5"

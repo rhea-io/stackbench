@@ -136,7 +136,7 @@ FIXED_ONLY_SUFFIX = "-fixed-only"
 # The points a run may restrict its sweep to (settings()'s "points"): its fixed-rate ones alone.
 POINTS = (FIXED,)
 # Where Xylem may take its timestamps beside user space (settings()'s "client_timestamps"; a group's
-# `timestamps`, Xylem 24b26df xylem-core/src/traffic_group.rs TimestampSourceConfig), the suffix of their
+# `timestamps`, Xylem 6687195 xylem-core/src/traffic_group.rs TimestampSourceConfig), the suffix of their
 # windows, and the clock Xylem then reports the latencies in (latency_breakdown's `clock`).
 HARDWARE, KERNEL = "hardware", "kernel"
 TIMESTAMPS = (HARDWARE, KERNEL)
@@ -154,9 +154,11 @@ ETHTOOL = "ethtool"
 TIMESTAMP_CAPABILITIES = {KERNEL: ("software-transmit", "software-receive"),
                           HARDWARE: ("hardware-transmit", "hardware-receive", "hardware-raw-clock")}
 ETHTOOL_SECONDS = 10
-# A part of Xylem's latency_breakdown and what of it a point keeps.
+# A part of Xylem's latency_breakdown and what of it a point keeps, and why requests had no kernel split
+# (kernel_split_missing, Xylem 6687195: no TX timestamp, no RX timestamp, both of different clocks).
 BREAKDOWN_PARTS = ("service_us", "host_stack_us", "network_server_us")
 BREAKDOWN_FIELDS = ("sample_count", "mean_us", "p50_us", "p99_us", "p999_us", "max_us")
+SPLIT_MISSING = ("tx", "rx", "clock_mismatch")
 # The most measured windows of one point.
 MAX_REPEATS = 10
 # The load points a profile point may name (case["profile_point"] "WORKLOAD:POINT[,...]", profile_points()):
@@ -657,10 +659,10 @@ def summary(result, dispatch, groups=1):
 
 def breakdown(result, timestamps):
     """Xylem's latency_breakdown of a run of `timestamps` (TIMESTAMPS), global and per traffic group
-    by name: its clock, kernel_split_count and of each BREAKDOWN_PARTS its BREAKDOWN_FIELDS. Raises
-    ValueError (or KeyError, TypeError) where it or its global split (host_stack_us and
-    network_server_us) is missing, those timestamps split every run's latencies, or its global clock is
-    not theirs (TIMESTAMP_CLOCK; "mixed": some latencies fell back to another clock)."""
+    by name: its clock, kernel_split_count, kernel_split_missing (SPLIT_MISSING: every group of the
+    run takes those timestamps, so Xylem gives it everywhere) and of each BREAKDOWN_PARTS its
+    BREAKDOWN_FIELDS. Raises ValueError (or KeyError, TypeError) where any is missing; unsplit() judges
+    it."""
     def part(value, name):
         if type(value) is not dict or any(key not in value for key in BREAKDOWN_FIELDS):
             raise ValueError(f"latency_breakdown {name} {value!r} is not one of {list(BREAKDOWN_FIELDS)}")
@@ -669,22 +671,40 @@ def breakdown(result, timestamps):
     def scope(found, where):
         if type(found) is not dict or type(found.get("kernel_split_count")) is not int:
             raise ValueError(f"no latency_breakdown of {where} (Xylem's output of timestamps {timestamps!r})")
+        missing = found.get("kernel_split_missing")
+        if type(missing) is not dict or sorted(missing) != sorted(SPLIT_MISSING) or \
+                any(type(value) is not int or value < 0 for value in missing.values()):
+            raise ValueError(f"latency_breakdown of {where}: kernel_split_missing {missing!r} is not counts of "
+                             f"{list(SPLIT_MISSING)}")
         return dict(clock=found["clock"], kernel_split_count=found["kernel_split_count"],
+                    kernel_split_missing={key: missing[key] for key in SPLIT_MISSING},
                     **{name: None if found[name] is None else part(found[name], name) for name in BREAKDOWN_PARTS})
 
     entry = dict(groups={group["name"]: scope((group.get("stats") or {}).get("latency_breakdown"),
                                               f"group {group['name']}")
                          for group in result["traffic_groups"]})
-    entry["global"] = found = scope(result["global"].get("latency_breakdown"), "the run")
+    entry["global"] = scope(result["global"].get("latency_breakdown"), "the run")
+    return entry
+
+
+def unsplit(entry, timestamps):
+    """What is wrong with breakdown()'s `entry` of a run of `timestamps`, or None: its global split
+    (host_stack_us and network_server_us) is missing, those timestamps split every run's latencies, or
+    its global clock is not theirs (TIMESTAMP_CLOCK; "mixed": some latencies fell back to another
+    clock), each with the counts of the requests Xylem split and of why the others had no split."""
+    found = entry["global"]
+    without = found["kernel_split_missing"]
+    counts = (f"kernel_split_count {found['kernel_split_count']} of {found['service_us']['sample_count']}; "
+              f"without, no TX timestamp {without['tx']}, no RX timestamp {without['rx']}, clock mismatch "
+              f"{without['clock_mismatch']}")
     missing = [name for name in BREAKDOWN_PARTS if found[name] is None]
     if missing or not found["kernel_split_count"]:
-        raise ValueError(f"the run's latency_breakdown splits no latency with timestamps {timestamps!r} "
-                         f"(kernel_split_count {found['kernel_split_count']}, no {missing})")
+        return f"the run's latency_breakdown splits no latency with timestamps {timestamps!r} ({counts}; no {missing})"
     clock = TIMESTAMP_CLOCK[timestamps]
     if found["clock"] != clock:
-        raise ValueError(f"the run's latency_breakdown is of clock {found['clock']!r}, not {clock!r} of timestamps "
-                         f"{timestamps!r}")
-    return entry
+        return (f"the run's latency_breakdown is of clock {found['clock']!r}, not {clock!r} of timestamps "
+                f"{timestamps!r} ({counts})")
+    return None
 
 
 def timestamping(text, interface):
@@ -985,6 +1005,10 @@ class Sweep:
                 broken = breakdown(result, self.timestamps)
             except (ValueError, KeyError, TypeError) as error:
                 found.append(("breakdown", f"latency breakdown: {error}"))
+            else:
+                why = unsplit(broken, self.timestamps)
+                if why is not None:
+                    found.append(("breakdown", f"latency breakdown: {why}"))
         requests = run["requests"]
         point = dict(mode=policy, concurrency=concurrency, connections=sum(threads["connections_per_thread"]),
                      pending=pending, load_threads=threads, offered_rate=rate, repeat=repeat,
