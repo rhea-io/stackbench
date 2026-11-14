@@ -586,6 +586,9 @@ pub struct Owner {
     connections: HashMap<ConnId, Fd>,
     listeners: HashMap<ListenerId, Fd>,
     events: Vec<Event>,
+    /// What the last epoll_wait returned, kept so that its storage serves
+    /// every wait (it grows to the largest `max` asked for, then stays).
+    ready: Vec<(u32, u64)>,
     /// A read left something to read since the last drain.
     read_left: bool,
     /// Writes were accepted that no drive has transmitted yet.
@@ -638,6 +641,7 @@ impl Owner {
             connections: HashMap::new(),
             listeners: HashMap::new(),
             events: vec![Event::NetworkStopped; EVENT_BATCH],
+            ready: Vec::new(),
             read_left: false,
             dirty: false,
             fresh: true,
@@ -1924,12 +1928,9 @@ impl Owner {
         }
     }
 
-    pub fn epoll_wait(
-        &mut self,
-        epfd: i32,
-        max: usize,
-        timeout_ms: i32,
-    ) -> Result<Vec<(u32, u64)>> {
+    /// The events ready on `epfd`, at most `max`, as Linux's epoll_wait;
+    /// they stay valid until the owner's next call.
+    pub fn epoll_wait(&mut self, epfd: i32, max: usize, timeout_ms: i32) -> Result<&[(u32, u64)]> {
         let epfd = Self::index(epfd)?;
         self.epoll_mut(epfd)?;
         if max == 0 {
@@ -1940,7 +1941,8 @@ impl Owner {
         let deadline = u64::try_from(timeout_ms)
             .ok()
             .map(|ms| self.now().saturating_add(ms.saturating_mul(1_000_000)));
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.ready);
+        out.clear();
         // The tick of the first service drive: nothing was ready from there
         // until a drive finds events (its own tick) or the timeout.
         let mut first = None;
@@ -1952,13 +1954,15 @@ impl Owner {
             if !out.is_empty() {
                 self.shim.events_per_wait[event_bucket(out.len())] += 1;
                 self.waited(entered, first, tick, monotonic_ns());
-                return Ok(out);
+                self.ready = out;
+                return Ok(&self.ready);
             }
             if deadline.is_some_and(|d| self.now() >= d) {
                 self.shim.empty_epoll_waits += 1;
                 let now = self.last_tick;
                 self.waited(entered, first, now, now);
-                return Ok(out);
+                self.ready = out;
+                return Ok(&self.ready);
             }
             if !more && !report.is_some_and(|r| r.more_work) {
                 self.idle(report, deadline);
@@ -2239,6 +2243,45 @@ mod tests {
         assert_eq!(shim.polls_empty(), drives.full);
         assert_eq!(shim.received_per_drive.iter().sum::<u64>(), drives.full);
         assert_eq!((shim.drives_flush, drives.flush), (0, 0));
+    }
+
+    #[test]
+    fn every_epoll_wait_returns_only_its_own_events_in_the_same_storage() {
+        let (mut owner, _) = busy(8, &[]);
+        let epfd = owner.epoll_create().unwrap();
+        let fds: Vec<i32> = (0..3)
+            .map(|data| {
+                let fd = owner
+                    .socket_create(libc::AF_INET, libc::SOCK_STREAM, 0)
+                    .unwrap();
+                assert_eq!(
+                    owner.epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, Some((EPOLLOUT, data))),
+                    Ok(0)
+                );
+                fd
+            })
+            .collect();
+        let ready = owner.epoll_wait(epfd, 8, 0).unwrap();
+        assert_eq!(ready, [0u64, 1, 2].map(|data| (EPOLLOUT | EPOLLHUP, data)));
+        let storage = ready.as_ptr();
+        for &fd in &fds[..2] {
+            assert_eq!(owner.epoll_ctl(epfd, libc::EPOLL_CTL_DEL, fd, None), Ok(0));
+        }
+        // Fewer events than the last wait's, none of them left over.
+        let ready = owner.epoll_wait(epfd, 8, 0).unwrap();
+        assert_eq!(ready, [(EPOLLOUT | EPOLLHUP, 2)]);
+        assert_eq!(ready.as_ptr(), storage);
+        // At most max, the rest on the next wait.
+        assert_eq!(
+            owner.epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fds[0], Some((EPOLLOUT, 0))),
+            Ok(0)
+        );
+        assert_eq!(owner.epoll_wait(epfd, 1, 0).unwrap().len(), 1);
+        assert_eq!(owner.epoll_wait(epfd, 8, 0).unwrap().len(), 2);
+        assert!(owner.epoll_wait(epfd, 8, 0).unwrap().as_ptr() == storage);
+        let shim = owner.shim();
+        assert_eq!(shim.epoll_waits(), 5);
+        assert_eq!(shim.events_per_wait[..3], [2, 2, 1]);
     }
 
     #[test]
