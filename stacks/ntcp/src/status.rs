@@ -172,6 +172,17 @@
 //! and fragments discarded for their header, Linux's Ip InHdrErrors) are
 //! each also in "discarded".
 //!
+//! Every "counters" (an owner's final ones and its snapshot's) holds
+//! "drops", ntcp's discards by reason (ntcp_native::Counters::drops, Linux's
+//! per-reason kfree_skb counts): {"ADDRESS_POLICY": 0, ..., "NO_SOCKET": 0,
+//! ..., "TCP_RESET": 0, ...}, one count per ntcp::DropReason under its
+//! name() (Linux's SKB_DROP_REASON_* name without the prefix), each only
+//! growing. "discarded" is their sum
+//! (ntcp fb2ae25: every frame, datagram and segment discarded, received or
+//! to be sent, wider than the received-only count before). The shim never
+//! enables ntcp's per-discard feed, so "drop_events_lost" (discards a full
+//! feed could not report) stays 0.
+//!
 //! "build" is what Cargo built the shim as (build.rs): its profile and
 //! optimization level, whether it carries debug info, the debug-info level
 //! the environment set for the profile (CARGO_PROFILE_<P>_DEBUG, null if
@@ -264,8 +275,14 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         memory_refused_opens,
         memory_refused_growths,
         ledger_split_refusals,
+        drops,
+        drop_events_lost,
         ..
     } = *counters;
+    let drops: Map<String, Value> = drops
+        .iter()
+        .map(|(reason, count)| (reason.name().to_owned(), count.into()))
+        .collect();
     json!({
         "received": received,
         "transmitted": transmitted,
@@ -305,6 +322,8 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         "memory_refused_opens": memory_refused_opens,
         "memory_refused_growths": memory_refused_growths,
         "ledger_split_refusals": ledger_split_refusals,
+        "drops": drops,
+        "drop_events_lost": drop_events_lost,
     })
 }
 
@@ -703,7 +722,17 @@ mod tests {
             json!({"22": 4096, "80": 0})
         );
         assert_eq!(second["members"][0]["backlogs"], json!({}));
+        let mut drops = ntcp::DropRecorder::new();
+        for reason in [
+            ntcp::DropReason::NoSocket,
+            ntcp::DropReason::TcpReset,
+            ntcp::DropReason::TcpReset,
+        ] {
+            drops.record(reason, 0, 60, || ntcp::DropSubject::Unknown);
+        }
         let ntcp = ntcp_native::Counters {
+            drops: drops.counts(),
+            drop_events_lost: 21,
             handoffs_dropped: 3,
             listen_drops: 2,
             time_wait_connections: 5,
@@ -787,9 +816,19 @@ mod tests {
             ("ledger_split_refusals", json!(18)),
             ("tcp_checksum_errors", json!(19)),
             ("ip_header_errors", json!(20)),
+            ("drop_events_lost", json!(21)),
         ] {
             assert_eq!(third["members"][1]["counters"][name], value, "{name}");
         }
+        // Every reason under its name, each reason once.
+        let named = third["members"][1]["counters"]["drops"]
+            .as_object()
+            .unwrap();
+        assert_eq!(named.len(), ntcp::DropReason::COUNT);
+        assert_eq!(named["NO_SOCKET"], 1);
+        assert_eq!(named["TCP_RESET"], 2);
+        assert_eq!(named["TCP_CLOSE"], 0);
+        assert_eq!(named.values().map(|v| v.as_u64().unwrap()).sum::<u64>(), 3);
         assert_eq!(third["members"][1]["counters"]["timeouts"], 0);
         assert_eq!(third["members"][1]["max_buffer_bytes"], 4096);
         assert_eq!(

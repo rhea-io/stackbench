@@ -83,7 +83,8 @@
  * handoffs_received, handoffs_dropped, listen_overflows, listen_drops,
  * time_wait_connections, memory_throttled_writes, memory_pressures,
  * memory_refused_opens, memory_refused_growths, buffer_bytes, discarded,
- * backend_backpressure, ...), its refusals for room (calls failed with
+ * drops (every discard by ntcp::DropReason, which discarded sums),
+ * drop_events_lost, backend_backpressure, ...), its refusals for room (calls failed with
  * -EMFILE, -ENOMEM, or -EADDRNOTAVAIL for want of an ephemeral port) and the
  * shim's own counts: the epoll_waits that returned events, by how many
  * (1, 2, 3, 4, 5-8, 9-16, 17+), those that returned none, the writes

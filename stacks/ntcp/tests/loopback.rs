@@ -3620,6 +3620,15 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         // Every frame on the link is ntcp's own, checksummed in software.
         assert_eq!(counter(member, "tcp_checksum_errors"), 0, "{owner}");
         assert_eq!(counter(member, "ip_header_errors"), 0, "{owner}");
+        // Every discard by reason, which discarded sums; the drop feed stays off.
+        let drops = member["counters"]["drops"].as_object().unwrap();
+        assert!(drops.contains_key("NO_SOCKET") && drops.contains_key("TCP_RESET"));
+        assert_eq!(
+            drops.values().map(|v| v.as_u64().unwrap()).sum::<u64>(),
+            counter(member, "discarded"),
+            "{owner}"
+        );
+        assert_eq!(counter(member, "drop_events_lost"), 0, "{owner}");
         for name in [
             "retransmitted_segments",
             "timeout_retransmitted_segments",
