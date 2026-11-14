@@ -19,7 +19,12 @@ point placed by its connections per owner from the owners' statistics (SPDK_MUX_
 STATS_FILE in the work directory, rewritten every 500 ms; its admin queues counted beside the I/O
 queues: NvmeOwnerStats) and recorded with each poll group's I/O queues and completed I/O
 (PollGroups), then, per workload, runs spdk_nvmf_perf at the Xylem point of PARITY concurrency's
-queues, depth, block size and mix and records both side by side (results' `parity`; no tolerance).
+queues, depth, block size and mix and records both side by side (results' `parity`; no tolerance),
+on the same CPUs as that point's load threads, with their busy fraction over the run (spdk_nvmf_perf
+polls, so it marks no parity run client_bound: PERF_POLLS). The results' `client_bound` says per point
+whether its throughput is a lower bound of the target's (client_bounds()) and `cpu_accounting` what
+CPU time means where SPDK's reactors poll (REACTORS_POLL); case.json's `socket_buffers` what the logged
+sizes are on the stack (SIZES_ARE) and, on IX, the buffers it runs with (`effective`).
 SIGINT stops the target: it must exit 0 within the stop budget, and on a stack whose owners utcp ends
 on their reactors (OWNER_ENDS) every owner must have logged its end. A functional case stops it twice:
 idle after the gate (its connections closed), then, started again, under the active client
@@ -100,6 +105,32 @@ BUFFERS_LINE = re.compile(r"utcp buffers: source port (?P<port>-?\d+) owner (?P<
 # SPDK's nvmf TCP transport's warning when the sock refused SO_RCVBUF (lib/nvmf/tcp.c
 # nvmf_tcp_qpair_sock_init), once per queue pair: a stack that refuses it is not Linux's.
 RECEIVE_BUFFER_WARNING = "Unable to allocate enough memory for receive buffer"
+# What the sizes utcp logs are, per stack (socket_buffers()'s `sizes_are`). IX's are a report only: its
+# setsockopt of SO_RCVBUF and SO_SNDBUF returns 0 and changes nothing (stacks/ix sockets/sock.c:591-594) and its
+# getsockopt reads 1 MiB for either whatever the buffers are (sock.c:560-561); its buffers are ix.cfg's, the
+# same for every connection (native.ix, stacks.native.ix_tcp()), which an ix case records as `effective`.
+SIZES_ARE = {"linux": "the kernel socket's sk_rcvbuf and sk_sndbuf (getsockopt after the request)",
+             "ntcp": "the ntcp-mux shim's SO_RCVBUF and SO_SNDBUF, ntcp's buffers with Linux's semantics (getsockopt "
+                     "after the request)",
+             "ix": "IX's report, not its buffers: IX ignores SO_RCVBUF and SO_SNDBUF (stacks/ix sockets/sock.c:591-594) "
+                   "and reads 1 MiB for either (sock.c:560-561); its buffers are ix.cfg's (effective)"}
+SIZES_UNCHECKED = "the stack's getsockopt after the request, not checked against its buffers"
+# What CPU time means on SPDK's target (the measure results' `cpu_accounting`): its reactors poll, on every
+# stack.
+REACTORS_POLL = ("SPDK's reactors poll without pause (SPDK v23.05 lib/event/reactor.c reactor_run; the target "
+                 "enables no interrupt mode): every target CPU is busy whatever the load, so a point's server CPU "
+                 "time per request is its reactors' wall time per request, not their work, on every stack (and on "
+                 "ntcp the owners' work_ns, run time outside epoll_wait, holds the reactor's own polling between "
+                 "its epoll_waits)")
+# spdk_nvmf_perf's workers poll their I/O queues without pause (nvmf_perf.c work_fn): a worker's CPU is busy
+# whatever the load, so its busy time cannot show the client limits a parity run (its `client`: bound None,
+# each CPU's busy fraction over the run from PROC_STAT's ticks as the evidence).
+PERF_POLLS = ("spdk_nvmf_perf's workers poll their queues without pause (nvmf_perf.c work_fn): their CPUs are "
+              "busy whatever the load, so CPU busy cannot show the client limits the run")
+PROC_STAT = Path("/proc/stat")
+# /proc/stat's per-CPU fields, in its order, and those of an idle CPU.
+CPU_FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
+IDLE_FIELDS = ("idle", "iowait")
 # The capture of each measured window (ReceiveWindows): the target's segments to the client on the
 # client VF, headers only, at most CAPTURE_PACKETS, started before the window's run connects, so that it
 # has each connection's SYN-ACK; how long tcpdump has to start capturing, and to exit once signalled.
@@ -245,6 +276,15 @@ def refusal_problems(record, owners):
     return problems
 
 
+def write_data(spec, config):
+    """How a workload's writes carry their data: None without writes, "in_capsule" where a block fits the
+    transport's in-capsule size, else "r2t" (after the target's R2Ts): Xylem's (xylem-protocols nvme_tcp
+    mod.rs:349, by the controller's IOCCSZ) and spdk_nvmf_perf's choice alike."""
+    if spec["read_percent"] == 100:
+        return None
+    return "in_capsule" if spec["block_size"] <= config["transport"]["in_capsule_data_size"] else "r2t"
+
+
 def workloads(config):
     """The load.Workloads of WORKLOADS over the whole namespace (its LBAs)."""
     found = []
@@ -254,7 +294,8 @@ def workloads(config):
                         lba_count=config["blocks"], verify=False)
         found.append(load.Workload(name, "nvme-tcp", protocol,
                                    dict(block_size=spec["block_size"], read_percent=spec["read_percent"],
-                                        access=spec["access"]), pending=spec["pending"]))
+                                        access=spec["access"], write_data=write_data(spec, config)),
+                                   pending=spec["pending"]))
     return found
 
 
@@ -385,15 +426,90 @@ def size_counts(lines):
     return counts
 
 
-def socket_buffers(text):
-    """What the target's log `text` tells of its queue pairs' socket buffers, for case.json: the first
-    accepted queue pair's request and the sizes the stack took (`qpair`, None without one), every
-    distinct (SO_RCVBUF, SO_SNDBUF) with its queue pairs, and SPDK's warnings of a refused SO_RCVBUF.
-    (ntcp's departure from Linux's window under a locked SO_RCVBUF is a deviation of every such case:
+def socket_buffers(text, stack, ix=None):
+    """What the target's log `text` on `stack` tells of its queue pairs' socket buffers, for case.json: the
+    first accepted queue pair's request and the sizes the stack took (`qpair`, None without one), every
+    distinct (SO_RCVBUF, SO_SNDBUF) with its queue pairs, SPDK's warnings of a refused SO_RCVBUF and what
+    those sizes are (`sizes_are`, SIZES_ARE). On IX (`ix`: native.ix, its parsed ix.cfg and effective TCP)
+    they are its report, and `effective` has the buffers it runs every connection with: ix.cfg's recv_buffer
+    and send_buffer, the fixed receive window and its scale, the socket's send ring and lwIP's send window,
+    beside the size its getsockopt reports and whether every logged size is that report. (ntcp's departure
+    from Linux's window under a locked SO_RCVBUF is a deviation of every such case:
     stacks.native.status_deviations().)"""
     lines = buffer_lines(text)
-    return dict(qpair=lines[0] if lines else None, qpairs=len(lines), sizes=size_counts(lines),
-                receive_buffer_warnings=text.count(RECEIVE_BUFFER_WARNING))
+    record = dict(qpair=lines[0] if lines else None, qpairs=len(lines), sizes=size_counts(lines),
+                  receive_buffer_warnings=text.count(RECEIVE_BUFFER_WARNING),
+                  sizes_are=SIZES_ARE.get(stack, SIZES_UNCHECKED))
+    if (stack == "ix") != (ix is not None):
+        raise ValueError(f"socket buffers on {stack} with{'out' if ix is None else ''} IX's configuration")
+    if ix is None:
+        return record
+    tcp, config = ix["tcp"], ix["config"]
+    reported = tcp["reported_socket_buffers"]
+    record["effective"] = dict(
+        by="ix.cfg", recv_buffer=config["recv_buffer"], send_buffer=config["send_buffer"],
+        receive_window=tcp["receive_window"], receive_window_scale=tcp["receive_window_scale"],
+        socket_send_buffer=tcp["socket_send_buffer"], lwip_send_buffer=tcp["lwip_send_buffer"], reported=reported,
+        logged_as_reported=all(line["so_rcvbuf"] == reported and line["so_sndbuf"] == reported for line in lines)
+        if lines else None)
+    return record
+
+
+def cpu_ticks(text, cpus):
+    """The CPU_FIELDS ticks of each of `cpus` in /proc/stat `text`: {cpu: {field: ticks}}; a CPU it has
+    not raises ValueError."""
+    found = {}
+    for line in text.splitlines():
+        name, *values = line.split()
+        if name.startswith("cpu") and name[3:].isdecimal() and int(name[3:]) in cpus:
+            found[int(name[3:])] = dict(zip(CPU_FIELDS, map(int, values[:len(CPU_FIELDS)])))
+    missing = sorted(set(cpus) - set(found))
+    if missing:
+        raise ValueError(f"/proc/stat has no CPUs {missing}")
+    return found
+
+
+def busy_fractions(before, after):
+    """Each CPU's busy fraction from its cpu_ticks() `before` to `after`: all but IDLE_FIELDS over all
+    CPU_FIELDS ticks (None without a tick): {str(cpu): fraction}."""
+    found = {}
+    for cpu, ticks in after.items():
+        grown = {name: ticks[name] - before[cpu][name] for name in CPU_FIELDS}
+        total = sum(grown.values())
+        found[str(cpu)] = (total - sum(grown[name] for name in IDLE_FIELDS)) / total if total else None
+    return found
+
+
+def client_bounds(repetitions):
+    """Per point of the sweep (load.Sweep's `repetitions`: {(workload, mode, concurrency, rate source): its
+    repetitions' records}, in order) whether its throughput is a lower bound of the target's: `lower_bound`
+    True where a valid repetition is client_bound (observe.py's mark: a load CPU at least its threshold
+    busy, the client limited it), False where every valid one is marked not, None (`why`) for an open loop
+    (never marked: its arrival conformance tells whether the client kept up) or a point without a valid
+    marked repetition; with each repetition's window and mark."""
+    entries = []
+    for (workload, mode, concurrency, source), repetitions in repetitions.items():
+        entry = dict(workload=workload, mode=mode, concurrency=concurrency, rate_source=source,
+                     windows=[point["window"] for point in repetitions],
+                     client_bound=[point.get("client_bound") for point in repetitions])
+        bound = lower_bound([point.get("client_bound") for point in repetitions if point["valid"]])
+        if mode != load.CLOSED_LOOP:
+            entry.update(lower_bound=None, why="an open loop is not marked client_bound: its arrival conformance "
+                                               "(deviation) tells whether the client kept up")
+        elif bound is None:
+            entry.update(lower_bound=None, why="no valid repetition marked client_bound or not")
+        else:
+            entry.update(lower_bound=bound)
+        entries.append(entry)
+    return entries
+
+
+def lower_bound(marks):
+    """Whether repetitions of client_bound `marks` (True, False or None each) make their throughput a lower
+    bound: True with one True, False with every one False, else None."""
+    if True in marks:
+        return True
+    return False if marks and all(mark is False for mark in marks) else None
 
 
 class ReceiveWindows(load.StackHook):
@@ -809,7 +925,9 @@ class Spdk(GuestPlugin):
 
     def parity(self, ctx, points, workload):
         """spdk_nvmf_perf at the shape of the workload's Xylem point of parity concurrency, beside
-        that point's median throughput, MiB/s and mean latency over its valid repetitions:
+        that point's median throughput, MiB/s and mean latency over its valid repetitions, its load CPUs
+        and client_bound marks (and lower_bound()), and the ratio of each; perf's CPUs (`client`, the
+        point's load CPUs) with their busy fraction over the run, bound None (PERF_POLLS):
         (record, problems)."""
         config, settings = ctx.config, ctx.config["measure"]
         spec = WORKLOADS[workload.name]
@@ -833,13 +951,19 @@ class Spdk(GuestPlugin):
         if mine:
             throughput = statistics.median(p["throughput_rps"] for p in mine)
             record["xylem"] = dict(windows=[p["window"] for p in mine], throughput_rps=throughput,
-                                   mib_s=throughput * spec["block_size"] / (1 << 20), mean_us=statistics.median(means))
+                                   mib_s=throughput * spec["block_size"] / (1 << 20), mean_us=statistics.median(means),
+                                   load_cpus=mine[0]["load_threads"]["cpus"],
+                                   client_bound=[p.get("client_bound") for p in mine],
+                                   lower_bound=lower_bound([p.get("client_bound") for p in mine]))
         else:
             record["xylem"] = None
         output = ctx.out / f"perf-{workload.name}.txt"
+        before = cpu_ticks(PROC_STAT.read_text(), threads)
         code, log = self.bounded(ctx, ctx.client_argv(argv, cpus=threads), f"perf-{workload.name}",
                                  settings["warmup"] + settings["window"] + config["seconds"]["perf_grace"],
                                  stdout=output)
+        record["client"] = dict(cpus=list(threads), bound=None, why=PERF_POLLS,
+                                busy=busy_fractions(before, cpu_ticks(PROC_STAT.read_text(), threads)))
         record["exit_status"] = code
         try:
             perf = perf_totals(tail(output, 1 << 20))
@@ -872,6 +996,7 @@ class Spdk(GuestPlugin):
                                            ctx.case["stack"] in stacks.KERNEL_SOCKETS,
                                            ctx.config["measure"]["window"])], ctx.cpus["peer"][:LOAD_THREADS])
         problems = sweep.sweep(found)
+        ctx.measure_results(client_bound=client_bounds(sweep.repetitions), cpu_accounting=REACTORS_POLL)
         if problems:
             return problems
         parity = []
@@ -922,7 +1047,7 @@ class Spdk(GuestPlugin):
         """The queue pairs' socket buffers (socket_buffers()) of every target the case ran into
         case.json and spdk.json; SPDK's warnings of a refused SO_RCVBUF are problems."""
         logs = ctx.spdk_stopped_logs + ([ctx.server.log] if ctx.server else [])
-        record = socket_buffers("".join(tail(log, 1 << 30) for log in logs))
+        record = socket_buffers("".join(tail(log, 1 << 30) for log in logs), ctx.case["stack"], ctx.native.get("ix"))
         ctx.spdk["socket_buffers"] = record
         ctx.case_fields(socket_buffers=record)
         warnings = record["receive_buffer_warnings"]

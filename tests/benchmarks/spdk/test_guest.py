@@ -29,6 +29,7 @@ import case
 import load
 from harness import plan as planning, plugins
 import stacks
+from stacks import native as stack_native
 
 HERE = Path(__file__).resolve().parent
 GUEST = case.load_plugin(HERE / "guest.py")
@@ -827,17 +828,42 @@ class WindowsTest(unittest.TestCase):
         line = "utcp buffers: source port {} owner {} requested 2097152 SO_RCVBUF {} (errno {}) SO_SNDBUF 425984 (errno 0)"
         text = "\n".join([line.format(40000, 0, 425984, 0), "accept one connection", line.format(40001, 1, 425984, 0),
                           line.format(40002, 1, 131072, 0)]) + "\n"
-        record = guest_module.socket_buffers(text)
+        record = guest_module.socket_buffers(text, "linux")
         self.assertEqual(record["qpair"], dict(source_port=40000, owner=0, requested=2097152, so_rcvbuf=425984,
                                                so_rcvbuf_errno=0, so_sndbuf=425984, so_sndbuf_errno=0))
         self.assertEqual((record["qpairs"], record["sizes"], record["receive_buffer_warnings"]),
                          (3, {"425984/425984": 2, "131072/425984": 1}, 0))
+        self.assertIn("sk_rcvbuf", record["sizes_are"])
+        self.assertNotIn("effective", record)
         # a refused SO_RCVBUF: utcp's errno and SPDK's warning
         refused = line.format(40000, 0, -1, 92) + "\n" + guest_module.RECEIVE_BUFFER_WARNING + " size=33344.\n"
-        record = guest_module.socket_buffers(refused)
+        record = guest_module.socket_buffers(refused, "ntcp")
         self.assertEqual((record["qpair"]["so_rcvbuf_errno"], record["receive_buffer_warnings"]), (92, 1))
-        self.assertEqual(guest_module.socket_buffers(""),
-                         dict(qpair=None, qpairs=0, sizes={}, receive_buffer_warnings=0))
+        self.assertIn("shim", record["sizes_are"])
+        self.assertEqual(guest_module.socket_buffers("", "tas"),
+                         dict(qpair=None, qpairs=0, sizes={}, receive_buffer_warnings=0,
+                              sizes_are=guest_module.SIZES_UNCHECKED))
+
+    def test_ix_socket_buffers_are_its_report_beside_its_configurations(self):
+        values = stack_native.parse_ix_cfg('recv_buffer=524288\nsend_buffer=524288\nmtu=1500\n')
+        ix = dict(config=values, tcp=stack_native.ix_tcp(values))
+        line = "utcp buffers: source port {} owner 0 requested 2097152 SO_RCVBUF {} (errno 0) SO_SNDBUF 1048576 (errno 0)\n"
+        record = guest_module.socket_buffers(line.format(40000, 1048576) + line.format(40001, 1048576), "ix", ix)
+        self.assertEqual(record["sizes"], {"1048576/1048576": 2})
+        self.assertIn("IX's report, not its buffers", record["sizes_are"])
+        # 524288 // 1460 * 1460 (MSS mtu - 40); the send ring capped at 65535 * 4
+        self.assertEqual(record["effective"], dict(by="ix.cfg", recv_buffer=524288, send_buffer=524288,
+                                                   receive_window=524140, receive_window_scale=7,
+                                                   socket_send_buffer=262140, lwip_send_buffer=524288,
+                                                   reported=1048576, logged_as_reported=True))
+        record = guest_module.socket_buffers(line.format(40000, 212992), "ix", ix)
+        self.assertFalse(record["effective"]["logged_as_reported"])
+        self.assertIsNone(guest_module.socket_buffers("", "ix", ix)["effective"]["logged_as_reported"])
+        # IX's configuration on IX only
+        with self.assertRaises(ValueError):
+            guest_module.socket_buffers("", "ix")
+        with self.assertRaises(ValueError):
+            guest_module.socket_buffers("", "linux", ix)
 
     def test_utcp_buffer_lines_after_a_partial_line(self):
         # each line after a partial line IX left in run 20261113T230435Z-69368764a8f7's logs (IX_PARTIALS)
@@ -981,15 +1007,26 @@ class MeasureTest(unittest.TestCase):
         if name.startswith("perf-"):
             self.perf.append(argv)
             Path(stdout).write_text(PERF_OUTPUT)
+            # a polling worker: 990 of the run's 1000 ticks busy
+            self.write_stat(self.ticks[0] + 990, self.ticks[1] + 10)
             return 0, ""
         profile = profile_toml.loads(Path(argv[-1]).read_text())
         self.profiles.append(profile)
         Path(profile["output"]["file"]).write_text(json.dumps(xylem_result(profile, 200000.0, 100.0)))
         return (self.verify_code if name == "verify" else 0), ""
 
+    def write_stat(self, busy, idle):
+        """The fake /proc/stat: `busy` ticks of user time and `idle` idle ones on every guest CPU so far."""
+        self.ticks = busy, idle
+        self.stat.write_text("cpu  0 0 0 0 0 0 0 0 0 0\n" + "".join(f"cpu{cpu} {busy} 0 0 {idle} 0 0 0 0 0 0\n"
+                                                               for cpu in range(17)))
+
     def run_measure(self):
+        self.stat = self.tmp / "stat"
+        self.write_stat(0, 1000)
         with patch.object(GUEST, "bounded", side_effect=self.bounded), \
                 patch.object(load, "bounded", side_effect=self.bounded), \
+                patch.dict(type(GUEST).parity.__globals__, PROC_STAT=self.stat), \
                 patch.object(guest_module.PollGroups, "read", return_value={"g0": dict(io_qpairs=1,
                                                                                          completed_nvme_io=5)}):
             return GUEST.measure(self.ctx)
@@ -1019,14 +1056,52 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual([p["workload"] for p in parity], list(HOST.load_workloads))
         first = parity[0]
         self.assertEqual((first["threads"], first["queues_per_thread"], first["pending"]), (4, 2, 16))
+        # no Observer here: the Xylem point has no client_bound mark
         self.assertEqual(first["xylem"], dict(windows=["4k-randread-closed-loop-128"], throughput_rps=200000.0,
-                                              mib_s=200000.0 * 4096 / 2 ** 20, mean_us=100.0))
+                                              mib_s=200000.0 * 4096 / 2 ** 20, mean_us=100.0,
+                                              load_cpus=[9, 10, 11, 12], client_bound=[None], lower_bound=None))
+        # perf on the Xylem point's load CPUs, busy by its polling, never marked client_bound
+        self.assertEqual(first["client"], dict(cpus=[9, 10, 11, 12], bound=None, why=guest_module.PERF_POLLS,
+                                               busy={str(cpu): 0.99 for cpu in (9, 10, 11, 12)}))
+        self.assertEqual(parity[2]["client"]["cpus"], parity[2]["xylem"]["load_cpus"])
+        self.assertEqual([p["write_data"] for p in self.fields["points"] if p["concurrency"] == 128],
+                         [None, "in_capsule", "r2t"])
+        self.assertEqual(self.fields["cpu_accounting"], guest_module.REACTORS_POLL)
+        bounds = self.fields["client_bound"]
+        self.assertEqual(len(bounds), 15)
+        self.assertEqual({(b["mode"], b["lower_bound"]) for b in bounds}, {("closed-loop", None), ("poisson", None)})
         self.assertEqual(first["perf"]["total"]["iops"], 234446.83)
         self.assertAlmostEqual(first["ratio"]["iops"], 200000.0 / 234446.83)
         self.assertAlmostEqual(first["ratio"]["mean_latency"], 100.0 / 136.46)
         self.assertEqual(parity[2]["xylem"]["mib_s"], 200000.0 * 65536 / 2 ** 20)
         self.assertEqual([argv[argv.index("-w") + 1] for argv in self.perf], ["randread", "randwrite", "write"])
         self.assertEqual(self.fields["problems"], [])
+
+    def test_client_bound_points_are_lower_bounds(self):
+        def point(window, bound, valid=True):
+            return dict(window=window, valid=valid, **({} if bound == "unmarked" else dict(client_bound=bound)))
+        found = guest_module.client_bounds({
+            ("4k-randread", "closed-loop", 128, None): [point("a-r1", False), point("a-r2", True)],
+            ("4k-randread", "closed-loop", 8, None): [point("b-r1", False), point("b-r2", True, False)],
+            ("4k-randread", "closed-loop", 1, None): [point("c", "unmarked")],
+            ("4k-randread", "poisson", 32, "case-peak"): [point("d", "unmarked")]})
+        self.assertEqual([(b["concurrency"], b["windows"], b["client_bound"], b["lower_bound"]) for b in found],
+                         [(128, ["a-r1", "a-r2"], [False, True], True),
+                          # an invalid repetition's mark counts for nothing
+                          (8, ["b-r1", "b-r2"], [False, True], False),
+                          (1, ["c"], [None], None), (32, ["d"], [None], None)])
+        self.assertIn("arrival conformance", found[3]["why"])
+        self.assertEqual(found[3]["rate_source"], "case-peak")
+        self.assertEqual([guest_module.lower_bound(m) for m in ([], [None, False], [False, False], [None, True])],
+                         [None, None, False, True])
+
+    def test_busy_fractions(self):
+        before = guest_module.cpu_ticks("cpu  9 9 9 9 9 9 9 9\ncpu9 10 0 10 70 10 0 0 0 0 0\ncpu10 0 0 0 5 0 0 0 0\n", [9, 10])
+        after = guest_module.cpu_ticks("cpu9 40 0 20 90 20 10 10 10 0 0\ncpu10 0 0 0 5 0 0 0 0\n", [9, 10])
+        # cpu9: 70 of 100 ticks neither idle nor iowait; cpu10: no tick
+        self.assertEqual(guest_module.busy_fractions(before, after), {"9": 0.7, "10": None})
+        with self.assertRaises(ValueError):
+            guest_module.cpu_ticks("cpu9 0 0 0 0 0 0 0 0\n", [9, 11])
 
     def test_a_failed_readback_stops_before_the_sweep(self):
         self.verify_code = 3
@@ -1128,6 +1203,8 @@ class WholeCaseTest(unittest.TestCase):
         os.environ.update(env or {})
         try:
             plugin = case.load_plugin(HERE / "guest.py")
+            # the guest's /proc/stat is the fake root's
+            type(plugin).parity.__globals__["PROC_STAT"] = root / "proc/stat"
             if owner_ends is not None:
                 type(plugin).owner_ends.__globals__["OWNER_ENDS"] = owner_ends
             runner = case.CaseRunner(spec, system, plugin, out)
@@ -1248,6 +1325,11 @@ class WholeCaseTest(unittest.TestCase):
                                                                       "nvmf_tgt_poll_group_001"])
         self.assertEqual([p["workload"] for p in results["parity"]], list(HOST.load_workloads))
         self.assertTrue(all(p["perf"]["total"]["iops"] == 234446.83 and p["ratio"] for p in results["parity"]))
+        # the fake root's CPUs never tick; the Observer marked every closed loop, the fake Xylem's CPUs idle
+        self.assertTrue(all(set(p["client"]["busy"].values()) == {None} for p in results["parity"]))
+        self.assertEqual({p["xylem"]["lower_bound"] for p in results["parity"]}, {False})
+        self.assertEqual({b["lower_bound"] for b in results["client_bound"] if b["mode"] == "closed-loop"}, {False})
+        self.assertIn("sk_rcvbuf", record["fields"]["socket_buffers"]["sizes_are"])
         argv = [json.loads(line) for line in (self.tmp / "perf-argv").read_text().splitlines()]
         self.assertEqual([a[a.index("-w") + 1] for a in argv], ["randread", "randwrite", "write"])
         self.assertTrue((out / "perf-64k-write.txt").read_text().startswith("Initialization complete."))
