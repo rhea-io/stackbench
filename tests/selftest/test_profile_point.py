@@ -2,7 +2,8 @@
 guest's virtual PMU (harness/vm.py), its budget (load.seconds, plugin.PROFILE_WINDOW_SECONDS) and the
 load sweep's extra window with perf (load.Sweep, a fake Context.profile_window); the guest's
 WindowProfile against a fake perf that behaves as perf 6.12 does (perf stat runs until SIGINT, then
-exits 130; perf record of `sleep` exits 0 by itself) and prints the real fixtures/perf/ output."""
+raises it again with its default action and dies by it; perf record of `sleep` exits 0 by itself) and
+prints the real fixtures/perf/ output."""
 import gzip
 import json
 from pathlib import Path
@@ -223,7 +224,7 @@ class SweepTest(unittest.TestCase):
 
 
 FAKE_PERF = """#!{python}
-import signal, sys, time
+import os, signal, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 fixtures = Path({fixtures!r})
@@ -236,9 +237,17 @@ if args[0] == "record":
     sys.exit({record_status})
 elif args[0] == "stat":
     Path({log!r}).joinpath(args[0]).write_text(" ".join(args))
+    how, number = {stat_status!r}.split(":")
     def stop(*_):
         out("o").write_text((fixtures / "system-stat.csv").read_text())
-        sys.exit(128 + signal.SIGINT)
+        if how != "signal":
+            sys.exit(int(number))
+        # perf 6.12's sig_atexit: the signal's default action again, then the signal raised again
+        signal.signal(int(number), signal.SIG_DFL)
+        os.kill(os.getpid(), int(number))
+    if how == "early":
+        time.sleep(0.1)
+        stop()
     signal.signal(signal.SIGINT, stop)
     while True:
         time.sleep(0.05)
@@ -291,14 +300,14 @@ class WindowProfileTest(unittest.TestCase):
         self.system.pinned = lambda cpus, argv: (self.pins.append(list(cpus)), list(argv))[1]
         self.binary = elf(self.tmp / "mtd", [".text", ".eh_frame", ".symtab", ".strtab"])
 
-    def profile(self, pmu=True, report="mtd-dwarf-report.txt", record_status=0):
+    def profile(self, pmu=True, report="mtd-dwarf-report.txt", record_status=0, stat_status="signal:2"):
         if pmu:
             caps = self.root / profiling.PMU_DEVICE / "caps"
             caps.mkdir(parents=True)
             (caps / "pmu_name").write_text("skylake\n")
         perf = self.tmp / "perf"
         perf.write_text(FAKE_PERF.format(python=sys.executable, fixtures=str(FIXTURES), log=str(self.tmp / "argv"),
-                                         report=report, record_status=record_status))
+                                         report=report, record_status=record_status, stat_status=stat_status))
         perf.chmod(0o755)
         return profiling.WindowProfile(self.system, [16], [0, 1, 2, 3], 0, self.tmp / "out/profile/w",
                                        self.tmp / "work", "mtd", self.binary, "profile/w", perf=str(perf),
@@ -314,8 +323,8 @@ class WindowProfileTest(unittest.TestCase):
         self.assertEqual((self.tmp / "argv/record").read_text().split(), [
             "record", "-e", "cycles", "-F", "999", "-a", "-C", "0", "--call-graph", "dwarf,16384", "-m", "64M",
             "-k", "monotonic", "-N", "-D", "5000", "-o", str(self.tmp / "work/perf.data"), "--", "sleep", "15"])
-        # perf record ends by itself, perf stat on SIGINT
-        self.assertEqual(record["exit_status"], dict(stat=130, record=0))
+        # perf record ends by itself, perf stat dies by the SIGINT it raises again
+        self.assertEqual(record["exit_status"], dict(stat=-2, record=0))
         self.assertEqual((record["event"], record["event_fallback"], record["pmu"]),
                          ("cycles", False, dict(available=True, device="/" + profiling.PMU_DEVICE, name="skylake")))
         self.assertEqual((record["owner"], record["cpu"], record["directory"], record["binary"]),
@@ -363,6 +372,27 @@ class WindowProfileTest(unittest.TestCase):
         time.sleep(0.3)
         with self.assertRaisesRegex(Exception, "perf record exited 1, not 0"):
             profile.stop()
+
+    def test_perf_stat_stopped_by_our_sigint_as_a_shell_reports_it(self):
+        profile = self.profile(stat_status="exit:130").start()
+        time.sleep(0.3)
+        profile.stop()
+        self.assertEqual(profile.report(*LOOP)["exit_status"], dict(stat=130, record=0))
+
+    def test_perf_stat_ended_otherwise_fails_and_keeps_what_perf_recorded(self):
+        out = self.tmp / "out/profile/w"
+        for status, message in (("exit:1", r"perf stat exited 1, not -2 or 130: "),
+                                ("signal:15", r"perf stat exited -15, not -2 or 130: "),
+                                ("early:130", r"perf stat exited 130 before the SIGINT that stops it: ")):
+            profile = self.profile(stat_status=status).start()
+            time.sleep(0.3)
+            with self.assertRaisesRegex(Exception, message + r".*; kept perf.data.gz, kallsyms.gz$"):
+                profile.stop()
+            self.assertEqual(gzip.decompress((out / "perf.data.gz").read_bytes()), b"perf data " * 1000)
+            self.assertIn(b"do_one_initcall", gzip.decompress((out / "kallsyms.gz").read_bytes()))
+            self.assertFalse((self.tmp / "work/perf.data").exists())
+            shutil.rmtree(self.tmp / "out")
+            shutil.rmtree(self.root / profiling.PMU_DEVICE)
 
     def test_symbols_must_resolve(self):
         # the kernel's addresses hidden

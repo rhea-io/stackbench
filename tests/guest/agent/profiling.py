@@ -33,7 +33,7 @@ import time
 import perf_report
 from plugin import (PROFILE_RECORD_GRACE_SECONDS, PROFILE_SCRIPT_SECONDS, PROFILE_TOOL_SECONDS,
                     PROFILE_WINDOW_STOP_SECONDS, PROFILE_WINDOW_TOOL_SECONDS)
-from process import require
+from process import Failure, require
 
 # Kernel settings for symbolized kernel frames and unprivileged sampling, kept until
 # the record is written and restored by the guest system (System.cleanup at the latest).
@@ -195,10 +195,11 @@ WINDOW_RECORD_DELAY_SECONDS, WINDOW_RECORD_SECONDS = 5, 10
 # or the host's kvm.enable_pmu=N) it logs "no PMU driver, software events only" and registers none.
 # caps/pmu_name names the counters' model (e.g. skylake).
 PMU_DEVICE = "sys/bus/event_source/devices/cpu"
-# How long perf gets to start counting before the window's run, and perf stat's exit status once SIGINT
-# stopped it (perf 6.12: 128 + SIGINT).
+# How long perf gets to start counting before the window's run, and perf stat's exit statuses once our
+# SIGINT stopped it: perf 6.12 restores SIGINT's default action after its cleanup and raises it again
+# (sig_atexit), so it dies by the signal (Popen's -SIGINT); a shell between would report 128 + SIGINT.
 WINDOW_START_SECONDS = 1.0
-STOPPED_BY_SIGINT = 128 + SIGINT
+STOPPED_BY_SIGINT = (-SIGINT, 128 + SIGINT)
 # perf report's flat table of the samples (self time per shared object and symbol, sample counts),
 # and its samples per thread; no call graphs (none is unwound).
 REPORT_ARGS = ("--stdio", "--no-children", "-g", "none", "-n", "--percent-limit", "0")
@@ -342,9 +343,11 @@ class WindowProfile:
         return self
 
     def stop(self):
-        """Right after the window's run: SIGINT to perf stat, which must exit as perf does then
-        (STOPPED_BY_SIGINT), and perf record waited for (it ends by itself; it must exit 0)."""
+        """Right after the window's run: SIGINT to perf stat, which must still run and then exit as our
+        SIGINT stopped it (STOPPED_BY_SIGINT), and perf record waited for (it ends by itself; it must
+        exit 0). If either did not, what perf recorded stays in the profile's directory (keep())."""
         self.record["stopped"] = self.clock()
+        running = {name: proc.poll() is None for name, (proc, _) in self.procs.items()}
         if "stat" in self.procs:
             self.system.signal(self.procs["stat"][0], SIGINT)
         codes = {}
@@ -352,11 +355,30 @@ class WindowProfile:
             left = max(0.0, self.ends - time.monotonic()) if name == "record" else 0.0
             codes[name] = self.system.wait(proc, left + PROFILE_WINDOW_STOP_SECONDS)
         self.record["exit_status"] = codes
+        failed = []
         for name, code in codes.items():
-            expected = STOPPED_BY_SIGINT if name == "stat" else 0
-            require(code == expected, f"perf {name} exited {code}, not {expected}: "
-                    f"{Path(self.procs[name][1]).read_text(errors='replace')[-2000:]}")
+            log = Path(self.procs[name][1]).read_text(errors="replace")[-2000:]
+            if name == "stat" and not running[name]:
+                failed.append(f"perf stat exited {code} before the SIGINT that stops it: {log}")
+            elif code not in (STOPPED_BY_SIGINT if name == "stat" else (0,)):
+                expected = " or ".join(map(str, STOPPED_BY_SIGINT)) if name == "stat" else "0"
+                failed.append(f"perf {name} exited {code}, not {expected}: {log}")
+        if failed:
+            raise Failure("; ".join(failed + [f"kept {', '.join(self.keep())}"]))
         require(self.data.exists(), "perf record wrote no data")
+
+    def keep(self):
+        """The record and the kernel's symbols, gzipped into the profile's directory (WINDOW_FILES data and
+        kallsyms, as far as perf wrote a record); returns the files kept."""
+        kallsyms = self.work / "kallsyms"
+        kallsyms.write_text(self.system.path("/proc/kallsyms").read_text())
+        kept = []
+        for source, name in ((self.data, "data"), (kallsyms, "kallsyms")):
+            if source.exists():
+                gzip_file(source, self.directory / WINDOW_FILES[name])
+                source.unlink()
+                kept.append(WINDOW_FILES[name])
+        return kept
 
     def report(self, start, end):
         """perf report of the record (WINDOW_FILES report: per shared object and symbol; threads: per thread),
@@ -380,12 +402,8 @@ class WindowProfile:
             code, log = self.system.run([self.perf, argv[0], "-i", str(self.data), *argv[1:]], f"perf-{name}",
                                         PROFILE_WINDOW_TOOL_SECONDS, stdout=files[name])
             require(code == 0, f"perf {' '.join(argv)} failed ({code}): {log[-2000:]}")
-        kallsyms = self.work / "kallsyms"
-        kallsyms.write_text(self.system.path("/proc/kallsyms").read_text())
+        self.keep()
         self.system.restore_sysctls()
-        for source, name in ((self.data, "data"), (kallsyms, "kallsyms")):
-            gzip_file(source, files[name])
-            source.unlink()
         self.record.update(files=dict(self.files), sizes={name: path.stat().st_size for name, path in files.items()},
                            rerun=RERUN)
         table = perf_report.parse_report(files["report"].read_text())
