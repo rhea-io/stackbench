@@ -37,8 +37,9 @@ let
 
   # bin/stackbench-agent serves the host over virtio-serial; bin/stackbench-guest
   # holds the guest-side phases. The frames (protocol.py), owned commands
-  # (process.py), the plugin interface (plugin.py), the Xylem load (load.py)
-  # and the stacks (stacks/) are shared with the host harness.
+  # (process.py), the plugin interface (plugin.py), the Xylem load (load.py),
+  # perf's report (perf_report.py) and the stacks (stacks/) are shared with
+  # the host harness.
   agent = pkgs.runCommand "stackbench-agent"
     {
       src = lib.fileset.toSource {
@@ -49,12 +50,13 @@ let
           ../harness/process.py
           ../harness/plugin.py
           ../harness/load.py
+          ../harness/perf_report.py
           (lib.fileset.fileFilter (file: file.hasExt "py") ../stacks)
         ];
       };
     } ''
     lib=$out/lib/stackbench-agent
-    install -Dm444 -t $lib $src/guest/agent/*.py $src/harness/{protocol,process,plugin,load}.py
+    install -Dm444 -t $lib $src/guest/agent/*.py $src/harness/{protocol,process,plugin,load,perf_report}.py
     install -Dm444 -t $lib/stacks $src/stacks/*.py
     mkdir -p $out/bin
     for tool in agent guest; do

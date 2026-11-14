@@ -11,22 +11,28 @@ Moved from benchmarks/tensorflow-serving/tests/runtime_guest.py (flamegraph,
 sample) and tfs_live.py (parse_folded, samples_by_pid) at fd8ed93c.
 
 A profile point's window (plugin.Context.profile_window, load.Sweep) gets a
-WindowProfile instead: from the observer CPU, perf stat of every owner's CPU and
-perf record of call graphs on one owner's CPU (sampling cycles where the guest has
-a hardware PMU, else cpu-clock, labelled a fallback), both running until stopped right
-after the window's run, then perf report, perf script and inferno over the load
-loop's time alone (harness/perf_report.py reads what it writes).
+WindowProfile instead: from the observer CPU, perf stat of every owner's CPU until
+stopped right after the window's run, and a bounded perf record of call graphs on one
+owner's CPU inside the window's load loop (sampling cycles where the guest has a
+hardware PMU, else cpu-clock, labelled a fallback); then perf report's self samples per
+symbol (harness/perf_report.py reads what it writes) and the record kept, gzipped, for
+call graphs on demand: no perf script, no inferno.
 
 Standard library only (the agent's Python).
 """
 import collections
+import gzip
 import os
 from signal import SIGINT
 from pathlib import Path
 import re
+import shutil
+import struct
 import time
 
-from plugin import PROFILE_RECORD_GRACE_SECONDS, PROFILE_SCRIPT_SECONDS, PROFILE_TOOL_SECONDS
+import perf_report
+from plugin import (PROFILE_RECORD_GRACE_SECONDS, PROFILE_SCRIPT_SECONDS, PROFILE_TOOL_SECONDS,
+                    PROFILE_WINDOW_STOP_SECONDS, PROFILE_WINDOW_TOOL_SECONDS)
 from process import require
 
 # Kernel settings for symbolized kernel frames and unprivileged sampling, kept until
@@ -43,12 +49,18 @@ KERNEL_ENTRY = re.compile(r"^(entry_SYSCALL_64[a-z_]*|asm_[a-z_]+|ret_from_fork[
 HEADER = re.compile(r"^\S.*?\s(\d+)/(\d+)\s")
 
 
-def executable(proc, pid):
-    """The executable name of process <pid> (perf truncates its comm to 15 characters)."""
+def executable_path(proc, pid):
+    """The executable of process <pid>, None if unknown."""
     try:
-        return Path(os.readlink(Path(proc) / str(pid) / "exe")).name
+        return Path(os.readlink(Path(proc) / str(pid) / "exe"))
     except OSError:
         return None
+
+
+def executable(proc, pid):
+    """The executable name of process <pid> (perf truncates its comm to 15 characters)."""
+    path = executable_path(proc, pid)
+    return None if path is None else path.name
 
 
 def samples_by_pid(lines):
@@ -161,33 +173,51 @@ class Profiler:
 # A profile window's perf: the hardware counters perf stat counts on each owner's CPU, its interval,
 # the sampling event of perf record on the profiled owner's CPU (cycles where the guest has a hardware
 # PMU; else cpu-clock, the guest's hrtimer, a labelled fallback, and no perf stat runs: there is
-# nothing it could count) and its rate, its call graphs (DWARF: release builds keep .eh_frame, not
-# frame pointers) and its clock (CLOCK_REALTIME, the load loop's).
+# nothing it could count), its rate, its call graphs (DWARF with 16 KiB of user stack per sample:
+# release builds keep .eh_frame, not frame pointers) and its clock: CLOCK_MONOTONIC, since the kernel
+# refuses CLOCK_REALTIME for a hardware event (perf 6.12 on Linux 6.12: "wrong clockid (0)" for
+# cycles with -k realtime); perf's header relates it to CLOCK_REALTIME, the load loop's (REFERENCE).
 WINDOW_COUNTERS = ("instructions", "cycles")
 WINDOW_STAT_INTERVAL_MS = 1000
 WINDOW_EVENTS = dict(hardware="cycles", fallback="cpu-clock")
-WINDOW_FREQUENCY, WINDOW_CALL_GRAPH, WINDOW_MMAP = 499, "dwarf", "64M"
-WINDOW_CLOCK = "realtime"
+WINDOW_FREQUENCY, WINDOW_CALL_GRAPH, WINDOW_MMAP = 999, "dwarf,16384", "64M"
+WINDOW_CLOCK = "monotonic"
+# The record is bounded: perf samples for WINDOW_RECORD_SECONDS from WINDOW_RECORD_DELAY_SECONDS after
+# it starts (perf record -D over `sleep`), then exits by itself, inside the window's load loop: perf
+# starts WINDOW_START_SECONDS before Xylem, whose loop begins once its connections are up and runs for
+# load.WINDOW_SECONDS. 10 s at 999 Hz are ~10,000 samples (a group of 10% of them has a binomial
+# standard error of 0.3%), ~170 MB of stack dumps that perf report reads in ~1.5 s (perf 6.12.58 on
+# the build host, masstree-linux mtd). perf record writes no build-ids and no sample times with -z, so
+# it writes perf.data raw and report() compresses it (gzip level 1: 4.9 MB of those 170 MB in 0.6 s).
+WINDOW_RECORD_DELAY_SECONDS, WINDOW_RECORD_SECONDS = 5, 10
 # The x86 kernel registers its core PMU as event source "cpu" only once it found hardware counters
 # (arch/x86/events/core.c init_hw_perf_events); in a KVM guest without a virtual PMU (-cpu host,pmu=off,
 # or the host's kvm.enable_pmu=N) it logs "no PMU driver, software events only" and registers none.
 # caps/pmu_name names the counters' model (e.g. skylake).
 PMU_DEVICE = "sys/bus/event_source/devices/cpu"
-# How long perf gets to start counting before the window's run, and perf's exit status once SIGINT
-# stopped it (perf 6.12: 128 + SIGINT, for record and stat alike).
+# How long perf gets to start counting before the window's run, and perf stat's exit status once SIGINT
+# stopped it (perf 6.12: 128 + SIGINT).
 WINDOW_START_SECONDS = 1.0
 STOPPED_BY_SIGINT = 128 + SIGINT
 # perf report's flat table of the samples (self time per shared object and symbol, sample counts),
-# and its samples per thread.
+# and its samples per thread; no call graphs (none is unwound).
 REPORT_ARGS = ("--stdio", "--no-children", "-g", "none", "-n", "--percent-limit", "0")
+# What report() leaves in the profile's directory: perf stat's counts, the two reports, the shared
+# objects perf sampled (path and build-id, if it has one; the store paths are the host's too) and,
+# gzipped, perf.data and the guest kernel's symbols: what perf report -g or perf script need to
+# unwind a stack again on the host (RERUN).
 WINDOW_FILES = dict(stat="perf-stat.csv", report="perf-report.txt", threads="perf-threads.txt",
-                    folded="perf.folded", svg="perf.svg")
-# perf report --header-only's first and last sample times (CLOCK_REALTIME with WINDOW_CLOCK); perf
-# record -a takes a while to start (it first describes every process), so the samples must be shown to
-# cover the load loop: the first one at its start at the latest, the last within COVER_SECONDS of its end
-# (an owner's busy-polling CPU never idles).
+                    objects="perf-buildids.txt", data="perf.data.gz", kallsyms="kallsyms.gz")
+RERUN = ("gunzip -k perf.data.gz kallsyms.gz && perf report -i perf.data --kallsyms kallsyms --stdio "
+         "--no-children -g caller --sort dso,sym (or perf script -i perf.data --kallsyms kallsyms)")
+# perf report --header-only's first and last sample times and its reference time (CLOCK_REALTIME
+# and CLOCK_MONOTONIC at one instant). The samples must lie inside the load loop and span the record
+# but for COVER_SECONDS (an owner's busy-polling CPU never idles).
 SAMPLE_TIME = re.compile(r"^# time of (first|last) sample : (\d+\.\d+)\s*$", re.M)
+REFERENCE = re.compile(r"^# reference time: .* = (\d+\.\d+) \(TOD\) = (\d+\.\d+) \(monotonic\)\s*$", re.M)
 COVER_SECONDS = 0.5
+# The section perf names a binary's functions from: the release builds keep it (no DWARF).
+SYMBOL_TABLE = ".symtab"
 
 
 def guest_pmu(root):
@@ -199,31 +229,68 @@ def guest_pmu(root):
 
 
 def sample_span(text):
-    """{first, last} sample times of perf report --header-only's text."""
+    """{first, last} sample times (CLOCK_REALTIME) of perf report --header-only's text, perf having
+    recorded CLOCK_MONOTONIC (`monotonic`: theirs, `offset`: REFERENCE's realtime - monotonic)."""
     found = {kind: float(value) for kind, value in SAMPLE_TIME.findall(text)}
     require(set(found) == {"first", "last"}, f"perf's header names no first and last sample time: {text[-1000:]}")
-    return found
+    require(found["first"] > 0, "perf's header has no sample times (did perf record compress its data?)")
+    reference = REFERENCE.search(text)
+    require(reference, f"perf's header has no reference time of its clock: {text[-1000:]}")
+    offset = float(reference.group(1)) - float(reference.group(2))
+    return dict(first=round(found["first"] + offset, 6), last=round(found["last"] + offset, 6), monotonic=found,
+                offset=round(offset, 6))
+
+
+def kernel_symbols(root):
+    """The guest kernel's symbols /proc/kallsyms names with an address (all show 0 where kptr_restrict hides them)."""
+    lines = (Path(root) / "proc/kallsyms").read_text().splitlines()
+    return sum(1 for line in lines if line.split(" ", 1)[0].strip("0"))
+
+
+def elf_sections(path):
+    """The section names of the little-endian ELF64 file `path`."""
+    with open(path, "rb") as elf:
+        header = elf.read(64)
+        require(header[:6] == b"\x7fELF\x02\x01", f"{path}: not a little-endian ELF64 file")
+        offset, = struct.unpack_from("<Q", header, 0x28)
+        size, count, names = struct.unpack_from("<HHH", header, 0x3a)
+        elf.seek(offset)
+        table = elf.read(size * count)
+        sections = [struct.unpack_from("<IIQQQQ", table, i * size) for i in range(count)]
+        elf.seek(sections[names][4])
+        strings = elf.read(sections[names][5])
+    return {strings[s[0]:strings.index(b"\0", s[0])].decode() for s in sections}
+
+
+def gzip_file(source, target):
+    with open(source, "rb") as raw, gzip.open(target, "wb", compresslevel=1) as packed:
+        shutil.copyfileobj(raw, packed, 1 << 20)
 
 
 class WindowProfile:
     """perf on a stack's owners over one measure window, on the guest system (case.System): perf stat
-    of WINDOW_COUNTERS per CPU of `owner_cpus` every WINDOW_STAT_INTERVAL_MS and perf record of call
-    graphs on owner `owner`'s CPU (owner_cpus[owner]; cycles with the guest's hardware PMU, guest_pmu(),
-    else cpu-clock, a fallback the record names), both from the observer CPUs `observer`, started
-    by start() and stopped (SIGINT) by stop(); report() writes WINDOW_FILES (but stat without a PMU)
-    under `directory` from the samples of the load loop alone. `tools` is the profileTools root, `work` a scratch directory
-    for perf's data, `executable` the server's executable name (its samples' shared object), `place`
-    where `directory` is in the case's results (the record's `directory`, e.g. profile/<window>)."""
+    of WINDOW_COUNTERS per CPU of `owner_cpus` every WINDOW_STAT_INTERVAL_MS until stop(), and a bounded
+    perf record of call graphs on owner `owner`'s CPU (owner_cpus[owner]; cycles with the guest's hardware
+    PMU, guest_pmu(), else cpu-clock, a fallback the record names; WINDOW_RECORD_SECONDS of the window),
+    both from the observer CPUs `observer`, started by start(); report() writes WINDOW_FILES (but stat
+    without a PMU) under `directory`. `work` is a scratch directory for perf's raw data, `executable` the
+    server's executable name (its samples' shared object) and `binary` its path, `place` where `directory`
+    is in the case's results (the record's `directory`, e.g. profile/<window>).
 
-    def __init__(self, system, tools, observer, owner_cpus, owner, directory, work, executable, place, perf=None,
+    Symbols must resolve, or the profile fails: start() checks that the kernel shows its symbols' addresses
+    (kptr_restrict) and that the server's executable has a SYMBOL_TABLE, report() that perf named the
+    functions of all but perf_report.UNRESOLVED_LIMIT percent of the samples."""
+
+    def __init__(self, system, observer, owner_cpus, owner, directory, work, executable, binary, place, perf=None,
                  clock=time.time, sleep=time.sleep):
-        self.system, self.tools, self.observer = system, Path(tools), list(observer)
+        self.system, self.observer = system, list(observer)
         self.owner_cpus, self.owner = list(owner_cpus), owner
         require(0 <= owner < len(self.owner_cpus), f"owner {owner} of {len(self.owner_cpus)} owners")
         self.cpu = self.owner_cpus[owner]
         require(not set(self.observer) & set(self.owner_cpus),
                 f"observer CPUs {self.observer} are owners' CPUs {self.owner_cpus}")
         self.directory, self.work, self.executable, self.place = Path(directory), Path(work), executable, place
+        self.binary = Path(binary)
         self.perf, self.clock, self.sleep = perf or PERF, clock, sleep
         self.data = self.work / "perf.data"
         self.procs, self.record = {}, None
@@ -234,27 +301,40 @@ class WindowProfile:
     def start(self):
         self.directory.mkdir(parents=True, exist_ok=True)
         self.work.mkdir(parents=True, exist_ok=True)
+        sections = elf_sections(self.binary)
+        require(SYMBOL_TABLE in sections, f"the server's executable {self.binary} has no {SYMBOL_TABLE}: perf "
+                "could not name its functions")
         for key, value in SYSCTLS.items():
             self.system.set_sysctl(key, value)
+        symbols = kernel_symbols(self.system.path("/"))
+        require(symbols, "/proc/kallsyms shows no kernel symbol's address: perf could not name the kernel's "
+                "functions")
         cpus = ",".join(map(str, self.owner_cpus))
         stat = self.directory / WINDOW_FILES["stat"]
         argv = dict(record=self.system.pinned(self.observer, [
             self.perf, "record", "-e", self.event, "-F", str(WINDOW_FREQUENCY), "-a", "-C", str(self.cpu),
-            "--call-graph", WINDOW_CALL_GRAPH, "-m", WINDOW_MMAP, "-k", WINDOW_CLOCK, "-o", str(self.data)]))
+            "--call-graph", WINDOW_CALL_GRAPH, "-m", WINDOW_MMAP, "-k", WINDOW_CLOCK, "-N",
+            "-D", str(WINDOW_RECORD_DELAY_SECONDS * 1000), "-o", str(self.data), "--",
+            "sleep", str(WINDOW_RECORD_DELAY_SECONDS + WINDOW_RECORD_SECONDS)]))
         if self.pmu["available"]:
             argv["stat"] = self.system.pinned(self.observer, [
                 self.perf, "stat", "-A", "-a", "-C", cpus, "-e", ",".join(WINDOW_COUNTERS), "-I",
                 str(WINDOW_STAT_INTERVAL_MS), "-x", ",", "-o", str(stat)])
-        self.record = dict(directory=self.place, owner=self.owner, cpu=self.cpu, owner_cpus=self.owner_cpus, observer=self.observer,
-                           executable=self.executable, counters=list(WINDOW_COUNTERS),
-                           stat_interval_ms=WINDOW_STAT_INTERVAL_MS, pmu=self.pmu, event=self.event,
-                           event_fallback=not self.pmu["available"], frequency=WINDOW_FREQUENCY,
-                           call_graph=WINDOW_CALL_GRAPH, clock=WINDOW_CLOCK, argv=argv)
+        self.record = dict(directory=self.place, owner=self.owner, cpu=self.cpu, owner_cpus=self.owner_cpus,
+                           observer=self.observer, executable=self.executable, binary=str(self.binary),
+                           counters=list(WINDOW_COUNTERS), stat_interval_ms=WINDOW_STAT_INTERVAL_MS, pmu=self.pmu,
+                           event=self.event, event_fallback=not self.pmu["available"], frequency=WINDOW_FREQUENCY,
+                           call_graph=WINDOW_CALL_GRAPH, clock=WINDOW_CLOCK,
+                           record_delay_seconds=WINDOW_RECORD_DELAY_SECONDS, record_seconds=WINDOW_RECORD_SECONDS,
+                           checks=dict(kernel_symbols=symbols, sections=sorted(sections & {SYMBOL_TABLE, ".eh_frame",
+                                                                                            ".debug_info"})),
+                           argv=argv)
         # perf stat's intervals count from its start (CLOCK_REALTIME just before it).
         self.record["stat_started"] = self.clock()
         for name in ("stat", "record"):
             if name in argv:
                 self.procs[name] = self.system.start(argv[name], f"perf-{name}")
+        self.ends = time.monotonic() + WINDOW_RECORD_DELAY_SECONDS + WINDOW_RECORD_SECONDS
         self.sleep(WINDOW_START_SECONDS)
         for name, (proc, log) in self.procs.items():
             require(proc.poll() is None, f"perf {name} exited ({proc.returncode}) as it started: "
@@ -262,51 +342,57 @@ class WindowProfile:
         return self
 
     def stop(self):
-        """SIGINT to both, right after the window's run; each must exit as perf does then (STOPPED_BY_SIGINT)."""
+        """Right after the window's run: SIGINT to perf stat, which must exit as perf does then
+        (STOPPED_BY_SIGINT), and perf record waited for (it ends by itself; it must exit 0)."""
         self.record["stopped"] = self.clock()
+        if "stat" in self.procs:
+            self.system.signal(self.procs["stat"][0], SIGINT)
         codes = {}
         for name, (proc, _) in self.procs.items():
-            self.system.signal(proc, SIGINT)
-        for name, (proc, log) in self.procs.items():
-            codes[name] = self.system.wait(proc, PROFILE_RECORD_GRACE_SECONDS)
+            left = max(0.0, self.ends - time.monotonic()) if name == "record" else 0.0
+            codes[name] = self.system.wait(proc, left + PROFILE_WINDOW_STOP_SECONDS)
         self.record["exit_status"] = codes
         for name, code in codes.items():
-            require(code == STOPPED_BY_SIGINT, f"perf {name} exited {code} on SIGINT, not {STOPPED_BY_SIGINT}: "
+            expected = STOPPED_BY_SIGINT if name == "stat" else 0
+            require(code == expected, f"perf {name} exited {code}, not {expected}: "
                     f"{Path(self.procs[name][1]).read_text(errors='replace')[-2000:]}")
         require(self.data.exists(), "perf record wrote no data")
 
     def report(self, start, end):
-        """perf report (WINDOW_FILES report: per shared object and symbol; threads: per thread), perf script
-        and inferno's folded stacks and flamegraph of the samples between `start` and `end` (CLOCK_REALTIME
-        seconds: the load loop); returns the record."""
+        """perf report of the record (WINDOW_FILES report: per shared object and symbol; threads: per thread),
+        whose samples must lie inside the load loop from `start` to `end` (CLOCK_REALTIME seconds), the shared
+        objects it sampled, the kernel's symbols and the record itself, gzipped; returns the record."""
         require("exit_status" in self.record, "the profile was not stopped")
-        span = f"{start:.6f},{end:.6f}"
         files = {name: self.directory / file for name, file in self.files.items()}
         self.record.update(loop=dict(start=start, end=end), data_bytes=self.data.stat().st_size)
         code, log = self.system.run([self.perf, "report", "-i", str(self.data), "--header-only"], "perf-header",
-                                    PROFILE_TOOL_SECONDS)
+                                    PROFILE_WINDOW_TOOL_SECONDS)
         require(code == 0, f"perf report --header-only failed ({code}): {log[-2000:]}")
         samples = self.record["samples"] = sample_span(log)
-        require(samples["first"] <= start and samples["last"] >= end - COVER_SECONDS,
-                f"perf sampled from {samples['first']:.3f} to {samples['last']:.3f}, not all of the load loop "
+        require(samples["first"] >= start and samples["last"] <= end,
+                f"perf sampled from {samples['first']:.3f} to {samples['last']:.3f}, not inside the load loop "
                 f"{start:.3f} to {end:.3f}")
-        for name, sort in (("report", "dso,sym"), ("threads", "pid")):
-            code, log = self.system.run([self.perf, "report", "-i", str(self.data), *REPORT_ARGS, "--sort", sort,
-                                         "--time", span], f"perf-report-{name}", PROFILE_TOOL_SECONDS,
-                                        stdout=files[name])
-            require(code == 0, f"perf report --sort {sort} failed ({code}): {log[-2000:]}")
-        script = self.work / "perf.script"
-        code, log = self.system.run([self.perf, "script", "-i", str(self.data), "-F", SCRIPT_FIELDS, "--no-inline",
-                                     "--time", span], "perf-script", PROFILE_SCRIPT_SECONDS, stdout=script)
+        require(samples["last"] - samples["first"] >= WINDOW_RECORD_SECONDS - COVER_SECONDS,
+                f"perf sampled {samples['last'] - samples['first']:.3f} s, not {WINDOW_RECORD_SECONDS} s")
+        for name, argv in (("report", ["report", *REPORT_ARGS, "--sort", "dso,sym"]),
+                           ("threads", ["report", *REPORT_ARGS, "--sort", "pid"]),
+                           ("objects", ["buildid-list", "--with-hits"])):
+            code, log = self.system.run([self.perf, argv[0], "-i", str(self.data), *argv[1:]], f"perf-{name}",
+                                        PROFILE_WINDOW_TOOL_SECONDS, stdout=files[name])
+            require(code == 0, f"perf {' '.join(argv)} failed ({code}): {log[-2000:]}")
+        kallsyms = self.work / "kallsyms"
+        kallsyms.write_text(self.system.path("/proc/kallsyms").read_text())
         self.system.restore_sysctls()
-        require(code == 0, f"perf script failed ({code}): {log[-2000:]}")
-        title = (f"{self.executable}: owner {self.owner} (CPU {self.cpu}), {self.event} {WINDOW_FREQUENCY} Hz"
-                 + ("" if self.pmu["available"] else " (fallback: the guest has no PMU)"))
-        for argv, output, label in (([str(self.tools / COLLAPSE), str(script)], files["folded"], "collapse-perf"),
-                                    ([str(self.tools / FLAMEGRAPH), "--title", title, str(files["folded"])],
-                                     files["svg"], "flamegraph")):
-            code, log = self.system.run(argv, label, PROFILE_TOOL_SECONDS, stdout=output)
-            require(code == 0, f"{label} failed ({code}): {log[-2000:]}")
-        self.record.update(script_bytes=script.stat().st_size, files=dict(self.files),
-                           sizes={name: path.stat().st_size for name, path in files.items()})
+        for source, name in ((self.data, "data"), (kallsyms, "kallsyms")):
+            gzip_file(source, files[name])
+            source.unlink()
+        self.record.update(files=dict(self.files), sizes={name: path.stat().st_size for name, path in files.items()},
+                           rerun=RERUN)
+        table = perf_report.parse_report(files["report"].read_text())
+        require(table["event"].split(":")[0] == self.event,
+                f"perf report's samples are of {table['event']!r}, not {self.event!r}")
+        found = self.record["resolution"] = perf_report.resolution(table["rows"])
+        require(found["unresolved_percent"] <= perf_report.UNRESOLVED_LIMIT,
+                f"perf named no function for {found['unresolved_percent']}% of the samples (at most "
+                f"{perf_report.UNRESOLVED_LIMIT}%): {found['unresolved_by_dso']}")
         return self.record

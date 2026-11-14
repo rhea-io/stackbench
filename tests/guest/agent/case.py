@@ -714,15 +714,13 @@ class CaseRunner:
         point = self.case.get("profile_point")
         require(point and self.case.get("measure"), "this case runs no profile point")
         require(self.stack in stacks.PINNED_OWNERS, f"{self.stack} does not pin owner k to target CPU k")
-        tools = self.spec["paths"].get("framework", {}).get("profileTools")
-        require(tools, "no profileTools root in this case's guest")
         require(self.ctx.server is not None and self.ctx.server.proc.poll() is None, "the server is not running")
         place = f"{PROFILE_DIRECTORY}/{name}"
-        executable = profiling.executable(self.system.proc, self.ctx.server.pid)
-        require(executable, f"the server's executable (pid {self.ctx.server.pid}) is unknown")
-        profile = profiling.WindowProfile(self.system, tools, self.ctx.cpus["observer"], self.ctx.cpus["target"],
+        binary = profiling.executable_path(self.system.proc, self.ctx.server.pid)
+        require(binary, f"the server's executable (pid {self.ctx.server.pid}) is unknown")
+        profile = profiling.WindowProfile(self.system, self.ctx.cpus["observer"], self.ctx.cpus["target"],
                                           PROFILE_OWNER, self.out / "case" / place, self.work / "profiles" / name,
-                                          executable, place)
+                                          binary.name, binary, place)
         return profile.start()
 
     def wait(self, proc, seconds):

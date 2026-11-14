@@ -1,20 +1,24 @@
 """The report of a profile point (--profile-point; load.Sweep, profiling.WindowProfile) of one case:
 
-    cd tests && python3 -m harness.perf_report OUT/cases/<name> [--json FILE] [--top N]
+    cd tests && python3 -m harness.perf_report OUT/cases/<name> [--json FILE] [--unclassified FILE] [--top N]
     cd tests && python3 -m harness.perf_report --rules
 
 It reads the case's case.json, measure.json (results.profile: the window's point record and its
 perf record) and the profile's files in cases/<name>/<perf record's directory>/:
   perf-report.txt   perf report --stdio --no-children -g none -n --sort dso,sym: self samples per
-                    shared object and symbol of owner 0's CPU over the load loop (parse_report()):
-                    of cycles where the guest had a hardware PMU, else of cpu-clock (the perf
-                    record's `pmu` and `event_fallback` say which; the report labels a fallback)
+                    shared object and symbol of owner 0's CPU over the record's 10 s inside the
+                    load loop (parse_report()): of cycles where the guest had a hardware PMU, else
+                    of cpu-clock (the perf record's `pmu` and `event_fallback` say which; the report
+                    labels a fallback)
   perf-threads.txt  the same per thread (--sort pid; parse_threads())
   perf-stat.csv     perf stat -A -a -C <owner CPUs> -I 1000 -x , of instructions and cycles
                     (parse_stat())
-  perf.folded, perf.svg   the call graphs (inferno), referred to, not read
+  perf.data.gz, kallsyms.gz, perf-buildids.txt   the record with its DWARF stack dumps, the guest
+                    kernel's symbols and the shared objects perf sampled, for call graphs on demand
+                    (the perf record's `rerun`), referred to, not read
 and prints:
-  (a) where the call graphs are, the samples per thread on the sampled CPU;
+  (a) where the record is, the samples per thread on the sampled CPU, and how many perf named no
+      function for (resolution(); the guest failed the case above UNRESOLVED_LIMIT percent);
   (b) per owner CPU: instructions and cycles per second over perf stat's whole intervals inside
       the load loop (counted_in(); a count perf scaled because it shared counters is marked), and per
       request: over the owner's frames per second of the loop on ntcp (its own-flow frames received
@@ -24,7 +28,9 @@ and prints:
       perf's reason where it could not count them;
   (c) the samples per group (classify()), each with its hottest symbols and its share of the event
       (`percent`: the sum of its rows' perf report overhead, weighted by each sample's period, cycles
-      or nanoseconds, so a sampling period perf adapted does not skew it; rounded per row).
+      or nanoseconds, so a sampling period perf adapted does not skew it; rounded per row);
+  (d) the UNCLASSIFIED_TOP hottest symbols no rule classifies, with their share and shared object
+      (also a JSON list, --unclassified FILE): what the rules should name next.
 
 Classification (classify(), RULES): the first rule that matches a sample's shared object (dso) and
 symbol names its group; a sample no rule matches is `unclassified`, a group of its own that no
@@ -210,6 +216,16 @@ def require(value, message):
 
 
 SAMPLES = re.compile(r"^# Samples: (\d+)([KMG]?)\s+of event '([^']+)'")
+LOST = re.compile(r"^# Total Lost Samples: (\d+)\s*$", re.M)
+# perf's symbol of a sample whose address no symbol table names.
+UNRESOLVED = re.compile(r"^0x[0-9a-f]+$")
+# The most of the samples (percent, period-weighted) perf may name no function for: with the kernel's
+# symbols readable it named all but 0.05% (masstree-linux mtd; a stripped git beside it) and 0.11% (a
+# Python process; the vDSO, which has no .symtab), without them it named none of the kernel's, 87.9%
+# and 1.7% of those records' samples (perf 6.12.58 on the build host, fixtures/perf/).
+UNRESOLVED_LIMIT = 1.0
+# How many unclassified symbols the report lists.
+UNCLASSIFIED_TOP = 50
 ROW = re.compile(r"^\s*(\d+\.\d+)%\s+(\d+)\s+(\S+)\s+\[(.)\]\s(.*?)\s*$")
 THREAD = re.compile(r"^\s*(\d+\.\d+)%\s+(\d+)\s+(\d+):(.*?)\s*$")
 SCALE = {"": 1, "K": 1000, "M": 1000 ** 2, "G": 1000 ** 3}
@@ -245,7 +261,23 @@ def parse_report(text):
         require(match, f"perf report: unreadable row {line[:200]!r}")
         rows.append(dict(percent=float(match.group(1)), samples=int(match.group(2)), dso=match.group(3),
                          kernel=match.group(4) == "k", symbol=match.group(5)))
-    return dict(event=total[2], samples=check_total(total[0], total[:2], rows, "perf report"), rows=rows)
+    lost = LOST.search(text)
+    return dict(event=total[2], samples=check_total(total[0], total[:2], rows, "perf report"), rows=rows,
+                lost=int(lost.group(1)) if lost else None)
+
+
+def resolution(rows):
+    """The share of perf report's `rows` (parse_report()) whose symbol perf could not name (UNRESOLVED):
+    {unresolved_percent, unresolved_samples, unresolved_by_dso: {dso: percent}, limit_percent}."""
+    by_dso = {}
+    for row in rows:
+        if UNRESOLVED.match(row["symbol"]):
+            by_dso[row["dso"]] = by_dso.get(row["dso"], 0.0) + row["percent"]
+    return dict(unresolved_percent=round(sum(by_dso.values(), 0.0), 2),
+                unresolved_samples=sum(row["samples"] for row in rows if UNRESOLVED.match(row["symbol"])),
+                unresolved_by_dso={dso: round(percent, 2) for dso, percent in sorted(by_dso.items(),
+                                                                                     key=lambda item: -item[1])},
+                limit_percent=UNRESOLVED_LIMIT)
 
 
 def parse_threads(text):
@@ -360,14 +392,19 @@ def build(case_dir, top=8):
     counts = counted_in(parse_stat(files["stat"].read_text()), perf["stat_started"], loop["start"],
                         loop["end"]) if "stat" in files else {}
     groups = {group: dict(samples=0, percent=0.0, symbols=[]) for group in GROUPS[stack]}
+    unclassified = []
     for row in report["rows"]:
         group = classify(stack, perf["executable"], row["dso"], row["kernel"], row["symbol"])
         groups[group]["samples"] += row["samples"]
         groups[group]["percent"] += row["percent"]
         groups[group]["symbols"].append(dict(samples=row["samples"], dso=row["dso"], symbol=row["symbol"]))
+        if group == UNCLASSIFIED:
+            unclassified.append(dict(percent=row["percent"], samples=row["samples"], dso=row["dso"],
+                                     symbol=row["symbol"]))
     for entry in groups.values():
         entry["percent"] = round(entry["percent"], 2)
         entry["symbols"] = sorted(entry["symbols"], key=lambda s: -s["samples"])[:top]
+    unclassified = sorted(unclassified, key=lambda s: (-s["percent"], -s["samples"]))[:UNCLASSIFIED_TOP]
     requests = owner_requests(stack, point)
     owners = {}
     for owner, cpu in enumerate(perf["owner_cpus"]):
@@ -393,10 +430,14 @@ def build(case_dir, top=8):
                            connections=point["connections"]),
                 loop=dict(loop, seconds=round(seconds, 6)), sampled=dict(owner=perf["owner"], cpu=perf["cpu"],
                 event=perf["event"], fallback=fallback, pmu=pmu, frequency=perf["frequency"],
-                call_graph=perf["call_graph"],
-                samples=report["samples"], folded=str(files["folded"]), svg=str(files["svg"])),
-                threads=threads["threads"], owners=owners, groups=groups,
+                call_graph=perf["call_graph"], record_seconds=perf["record_seconds"], samples=report["samples"],
+                lost=report["lost"], data=str(files["data"]), kallsyms=str(files["kallsyms"]),
+                objects=str(files["objects"]), rerun=perf["rerun"]),
+                resolution=dict(resolution(report["rows"]), **perf["checks"]),
+                threads=threads["threads"], owners=owners, groups=groups, unclassified=unclassified,
                 notes=["groups by symbol name and shared object (no DWARF line tables in a release build)",
+                       f"self samples of a bounded record ({perf['record_seconds']} s inside the load loop); call "
+                       f"graphs on demand: in {directory}, {perf['rerun']}",
                        "inlined DPDK mempool/mbuf code counts for the function it was inlined into",
                        "a group's % is its share of the event (perf report's period-weighted overhead), its samples "
                        "the sample count",
@@ -419,10 +460,16 @@ def text(result):
     s = result["sampled"]
     event = (f"{s['event']} (FALLBACK: the guest has no PMU)" if s["fallback"] else
              f"{s['event']} (hardware, guest PMU {s['pmu']['name']})")
-    lines += [f"(a) owner {s['owner']} on CPU {s['cpu']}: {s['samples']} samples of {event} at {s['frequency']} Hz, "
-              f"{s['call_graph']} call graphs: {s['folded']}, {s['svg']}",
+    r = result["resolution"]
+    lines += [f"(a) owner {s['owner']} on CPU {s['cpu']}: {s['samples']} samples of {event} at {s['frequency']} Hz "
+              f"over {s['record_seconds']} s, {s['lost']} lost, {s['call_graph']} call graphs kept: {s['data']}",
               "    threads on that CPU: " + ", ".join(f"{t['comm']}/{t['tid']} {t['samples']} ({t['percent']}%)"
-                                                     for t in result["threads"])]
+                                                     for t in result["threads"]),
+              f"    symbols: {r['unresolved_percent']}% of the samples unresolved (at most {r['limit_percent']}%"
+              + (", ABOVE THE LIMIT)" if r["unresolved_percent"] > r["limit_percent"] else ")")
+              + (f": {', '.join(f'{dso} {p}%' for dso, p in r['unresolved_by_dso'].items())}"
+                 if r["unresolved_by_dso"] else "")
+              + f"; kernel symbols {r['kernel_symbols']}, executable sections {', '.join(r['sections'])}"]
     lines.append("(b) owner  cpu  instr/s        cycles/s       IPC    requests        instr/req  cycles/req  basis")
     for owner, row in result["owners"].items():
         if "instructions_per_second" in row:
@@ -441,6 +488,10 @@ def text(result):
     for group, entry in result["groups"].items():
         hot = "; ".join(f"{sym['symbol'][:70]} {sym['samples']}" for sym in entry["symbols"][:3])
         lines.append(f"    {group:<18} {entry['samples']:>7}  {entry['percent']:>5}   {hot}")
+    lines += [f"(d) the {len(result['unclassified'])} hottest unclassified symbols (at most {UNCLASSIFIED_TOP}):",
+              "         %  samples  shared object         symbol"]
+    for row in result["unclassified"]:
+        lines.append(f"    {row['percent']:>6.2f}  {row['samples']:>7}  {row['dso'][:20]:<20}  {row['symbol'][:110]}")
     lines += [f"  note: {note}" for note in result["notes"]]
     return "\n".join(lines)
 
@@ -460,6 +511,8 @@ def main(argv=None):
                                      description="The grouped report of a case's profile point.")
     parser.add_argument("case", nargs="?", type=Path, help="OUT/cases/<name> of a run with --profile-point")
     parser.add_argument("--json", type=Path, help="also write the report as JSON here")
+    parser.add_argument("--unclassified", type=Path,
+                        help=f"also write the top {UNCLASSIFIED_TOP} unclassified symbols as a JSON list here")
     parser.add_argument("--top", type=int, default=8, help="hottest symbols kept per group (default 8)")
     parser.add_argument("--rules", action="store_true", help="print the classification rules")
     args = parser.parse_args(argv)
@@ -476,6 +529,8 @@ def main(argv=None):
     print(text(result))
     if args.json:
         args.json.write_text(json.dumps(result, indent=2) + "\n")
+    if args.unclassified:
+        args.unclassified.write_text(json.dumps(result["unclassified"], indent=2) + "\n")
     return 0
 
 

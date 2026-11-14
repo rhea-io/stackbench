@@ -6,7 +6,7 @@ case for that count). A
 case's roots are exactly the derivations its guest gets: the guest system and
 agent of the kernel, the plugin's guest roots, the variant and the passthru
 paths and framework derivations its stack needs, and the framework's profiling
-tools if it records a flamegraph or runs a profile point. The plan JSON depends only on
+tools if it records a flamegraph. The plan JSON depends only on
 the checkout and the arguments (no host facts, no clock). With --measure the
 serving cases the plugin measures (HostPlugin.measures) are marked, and the
 plan records the run's window and host CPU map.
@@ -375,7 +375,7 @@ def root_requests(plugin, cases, kernel):
         for name in stacks.framework_roots(case.stack):
             requests[f"framework.{name}"] = (("tests", name, kernel), ())
             keys.append(f"framework.{name}")
-        if case.flamegraphs or case.profile_point:
+        if case.flamegraphs:
             requests[f"framework.{PROFILE_TOOLS}"] = (("tests", PROFILE_TOOLS), ())
             keys.append(f"framework.{PROFILE_TOOLS}")
         roots = plugin.case_roots(case)

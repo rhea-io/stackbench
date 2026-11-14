@@ -1,8 +1,13 @@
 """The profile point's report (tests/harness/perf_report.py) on real perf 6.12.58 text: fixtures/perf/
 holds perf report and perf stat output recorded on the build host (release masstree-linux mtd under a
 Xylem get95 load on loopback; Xylem's Rust echo server; a system-wide perf record and perf stat -A of
-two CPUs), with perf's trailing column padding stripped by the repository's whitespace hook. The
-classification runs on real symbol names of the release masstree-ntcp and masstree-ix mtd."""
+two CPUs), with perf's trailing column padding stripped by the repository's whitespace hook. mtd-dwarf-*
+are of the window profile's own record (perf record -e cycles -F 999 -a -C 35 --call-graph dwarf,16384
+-m 64M -k monotonic -N -D 5000 -- sleep 15, as root) of release masstree-linux mtd pinned to CPU 35
+under four local Python GET clients, its header's sample and reference times alone; python-user-report.txt
+is of the same record of a pinned Python process (SHA-256, copies, sorting), reported by a user who
+could not read the kernel's symbols (kptr_restrict 1). The classification runs on real symbol names of
+the release masstree-ntcp and masstree-ix mtd."""
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
@@ -84,11 +89,42 @@ class ParseTest(unittest.TestCase):
         with self.assertRaisesRegex(report.ReportError, "not an -A -I -x , row"):
             report.parse_stat(fixture("linux-mtd-stat-process.csv"))
 
-    def test_the_guest_reads_the_sample_span_from_perfs_header(self):
-        self.assertEqual(profiling.sample_span(fixture("system-header.txt")),
-                         dict(first=1794609117.444834, last=1794609121.260465))
+    def test_the_guest_reads_the_sample_span_from_perfs_header_in_realtime(self):
+        # perf records CLOCK_MONOTONIC; its reference time relates it to CLOCK_REALTIME
+        offset = 1794621992.907793 - 10600314.219773913
+        self.assertEqual(profiling.sample_span(fixture("mtd-dwarf-header.txt")),
+                         dict(first=round(10600320.685033 + offset, 6), last=round(10600330.686554 + offset, 6),
+                              monotonic=dict(first=10600320.685033, last=10600330.686554), offset=round(offset, 6)))
         with self.assertRaises(Exception):
             profiling.sample_span("# perf version : 6.12.58\n")
+        # perf record -z leaves both times 0 (perf 6.12.58)
+        with self.assertRaisesRegex(Exception, "no sample times"):
+            profiling.sample_span(fixture("mtd-dwarf-header.txt").replace("10600320.685033", "0.000000"))
+        with self.assertRaisesRegex(Exception, "no reference time"):
+            profiling.sample_span("".join(fixture("mtd-dwarf-header.txt").splitlines(True)[:2]))
+
+    def test_the_window_records_report(self):
+        parsed = report.parse_report(fixture("mtd-dwarf-report.txt"))
+        self.assertEqual((parsed["event"], parsed["samples"], parsed["lost"], len(parsed["rows"])),
+                         ("cycles", 9995, 0, 369))
+        self.assertEqual(parsed["rows"][0], dict(percent=2.6, samples=259, dso="[kernel.kallsyms]", kernel=True,
+                                                 symbol="tcp_sendmsg_locked"))
+        mtd = [row for row in parsed["rows"] if row["dso"] == "mtd"]
+        self.assertEqual(mtd[0]["symbol"], "msgpack::streaming_parser::consume(unsigned char const*, unsigned char "
+                                           "const*, lcdf::String const&)")
+        self.assertEqual(report.parse_threads(fixture("mtd-dwarf-threads.txt"))["threads"][0],
+                         dict(percent=99.31, samples=9922, tid=32120, comm="mtd"))
+
+    def test_resolution(self):
+        # with the kernel's symbols: all named but a stripped git's beside mtd
+        self.assertEqual(report.resolution(report.parse_report(fixture("mtd-dwarf-report.txt"))["rows"]),
+                         dict(unresolved_percent=0.05, unresolved_samples=5, unresolved_by_dso={"git": 0.05},
+                              limit_percent=report.UNRESOLVED_LIMIT))
+        # without them (kptr_restrict 1): every kernel sample, above the limit; the vDSO has no .symtab
+        found = report.resolution(report.parse_report(fixture("python-user-report.txt"))["rows"])
+        self.assertEqual((found["unresolved_percent"], found["unresolved_samples"], found["unresolved_by_dso"]),
+                         (1.72, 173, {"[kernel.kallsyms]": 1.61, "[vdso]": 0.11}))
+        self.assertGreater(found["unresolved_percent"], report.UNRESOLVED_LIMIT)
 
 
 class ClassifyTest(unittest.TestCase):
@@ -184,15 +220,14 @@ class BuildTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
 
-    def case(self, stack, point_stack, pmu=True):
+    def case(self, stack, point_stack, pmu=True, report_fixture="system-report.txt"):
         directory = self.tmp / f"{stack}-2"
-        files = dict(stat="perf-stat.csv", report="perf-report.txt", threads="perf-threads.txt", folded="perf.folded",
-                     svg="perf.svg")
+        files = dict(profiling.WINDOW_FILES)
         place = directory / "profile/q-poisson-32-fixed-profile"
-        place.mkdir(parents=True)
+        place.mkdir(parents=True, exist_ok=True)
         if not pmu:
             del files["stat"]
-        for name, source in (("stat", "system-stat.csv"), ("report", "system-report.txt"),
+        for name, source in (("stat", "system-stat.csv"), ("report", report_fixture),
                              ("threads", "system-threads.txt")):
             if name in files:
                 shutil.copy(FIXTURES / source, place / files[name])
@@ -204,7 +239,9 @@ class BuildTest(unittest.TestCase):
         perf = dict(directory="profile/q-poisson-32-fixed-profile", owner=0, cpu=35, owner_cpus=[35, 37],
                     executable="mtd", counters=["instructions", "cycles"], event=event, event_fallback=not pmu,
                     pmu=dict(available=pmu, device="/sys/bus/event_source/devices/cpu", name="skylake" if pmu else None),
-                    frequency=499, call_graph="dwarf", stat_started=1000.0, loop=self.LOOP, files=files)
+                    frequency=profiling.WINDOW_FREQUENCY, call_graph=profiling.WINDOW_CALL_GRAPH,
+                    record_seconds=profiling.WINDOW_RECORD_SECONDS, stat_started=1000.0, loop=self.LOOP, files=files,
+                    checks=dict(kernel_symbols=91234, sections=[".eh_frame", ".symtab"]), rerun=profiling.RERUN)
         point = dict(completed=27000, throughput_rps=10000.0, offered_rate=10000.0, p99_us=80.0, valid=True,
                      connections=32, **point_stack)
         (directory / "case.json").write_text(json.dumps(dict(name=f"{stack}-2", stack=stack,
@@ -233,9 +270,15 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(result["groups"][report.KERNEL]["percent"],
                          round(sum(row["percent"] for row in report.parse_report(fixture("system-report.txt"))["rows"]
                                    if row["kernel"]), 2))
+        # the host's system-wide record: two thirds of dash's and libc's samples have no symbol
+        self.assertEqual(result["resolution"]["unresolved_percent"], 45.13)
+        self.assertEqual(result["resolution"]["kernel_symbols"], 91234)
         text = report.text(result)
         self.assertIn("(c) group", text)
-        self.assertIn("samples of cycles (hardware, guest PMU skylake)", text)
+        self.assertIn("samples of cycles (hardware, guest PMU skylake) at 999 Hz over 10 s, 0 lost, dwarf,16384 "
+                      "call graphs kept: ", text)
+        self.assertIn("45.13% of the samples unresolved (at most 1.0%, ABOVE THE LIMIT): dash 33.63%", text)
+        self.assertIn(profiling.RERUN, text)
         self.assertNotIn("ESTIMATE]", text)
         self.assertNotIn("FALLBACK", text)
         self.assertNotIn("MULTIPLEXED", text)
@@ -261,6 +304,30 @@ class BuildTest(unittest.TestCase):
         with self.assertRaisesRegex(report.ReportError, "the profile recorded 'cycles'"):
             report.build(directory)
 
+    def test_the_hottest_unclassified_symbols(self):
+        point = dict(stack=dict(plausibility=dict(owners={"0": dict(connections=1, own_flow_frames=1)})))
+        result = report.build(self.case("ntcp", point, report_fixture="python-user-report.txt"))
+        unclassified = result["unclassified"]
+        self.assertEqual(len(unclassified), report.UNCLASSIFIED_TOP)
+        self.assertEqual(unclassified[:2], [
+            dict(percent=60.8, samples=6076, dso="libcrypto.so.3", symbol="sha256_block_data_order_avx2"),
+            dict(percent=3.51, samples=351, dso="libpython3.10.so.1.0", symbol="list_sort_impl")])
+        self.assertEqual([row["percent"] for row in unclassified],
+                         sorted((row["percent"] for row in unclassified), reverse=True))
+        rows = report.parse_report(fixture("python-user-report.txt"))["rows"]
+        left = [row["percent"] for row in rows if report.classify("ntcp", "mtd", row["dso"], row["kernel"],
+                                                                  row["symbol"]) == report.UNCLASSIFIED]
+        self.assertEqual(len(left), 146)
+        self.assertEqual(result["groups"][report.UNCLASSIFIED]["percent"], round(sum(left), 2))
+        self.assertLessEqual(max(sorted(left, reverse=True)[report.UNCLASSIFIED_TOP:]), unclassified[-1]["percent"])
+        text = report.text(result)
+        self.assertIn("(d) the 50 hottest unclassified symbols (at most 50):", text)
+        self.assertIn("     60.80     6076  libcrypto.so.3        sha256_block_data_order_avx2", text)
+        # the window record's own: mtd's PLT stubs are what no rule names
+        result = report.build(self.case("ntcp", point, report_fixture="mtd-dwarf-report.txt"))
+        self.assertEqual(len(result["unclassified"]), 14)
+        self.assertIn(dict(percent=0.02, samples=2, dso="mtd", symbol="memcpy@plt"), result["unclassified"])
+
     def test_ix_estimates_requests_by_connection_share(self):
         directory = self.case("ix", dict(owner_stats=dict(owners={"0": dict(accepted=24), "1": dict(accepted=8)})))
         result = report.build(directory)
@@ -272,9 +339,12 @@ class BuildTest(unittest.TestCase):
     def test_main_writes_json_and_refuses_a_case_without_a_profile(self):
         directory = self.case("ix", dict(owner_stats=dict(owners={"0": dict(accepted=1), "1": dict(accepted=1)})))
         with redirect_stdout(io.StringIO()) as printed:
-            self.assertEqual(report.main([str(directory), "--json", str(self.tmp / "r.json")]), 0)
+            self.assertEqual(report.main([str(directory), "--json", str(self.tmp / "r.json"), "--unclassified",
+                                          str(self.tmp / "u.json")]), 0)
         self.assertIn("ix-2: profile point q:fixed", printed.getvalue())
-        self.assertEqual(json.loads((self.tmp / "r.json").read_text())["case"], "ix-2")
+        result = json.loads((self.tmp / "r.json").read_text())
+        self.assertEqual(result["case"], "ix-2")
+        self.assertEqual(json.loads((self.tmp / "u.json").read_text()), result["unclassified"])
         (directory / "measure.json").write_text(json.dumps(dict(results={})))
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(report.main([str(directory)]), 1)

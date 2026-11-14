@@ -1,0 +1,35 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 9K of event 'cycles'
+# Event count (approx.): 29715998721
+#
+# Overhead       Samples      Pid:Command
+# ........  ............  .....................
+#
+    99.31%          9922    32120:mtd
+     0.13%            13        0:swapper
+     0.10%            11    32391:python3
+     0.04%             5    32442:git
+     0.04%             4    32501:git
+     0.04%             4    32613:git
+     0.04%             4    32462:git
+     0.04%             4    32583:git
+     0.04%             4    32521:git
+     0.04%             4    32554:git
+     0.04%             4    32512:git
+     0.04%             4    32593:git
+     0.03%             3    32620:git
+     0.03%             3    32457:git
+     0.02%             2    32524:git
+     0.01%             1    32492:git
+     0.01%             1    32556:git
+     0.01%             1   260324:node
+     0.00%             1    32178:.perf-wrapped
+
+
+#
+# (Tip: For a higher level overview, try: perf report --sort comm,dso)
+#

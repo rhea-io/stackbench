@@ -1,0 +1,4 @@
+# time of first sample : 10600320.685033
+# time of last sample : 10600330.686554
+# sample duration :  10001.521 ms
+# reference time: 2026-11-14 02:06:32.907793 = 1794621992.907793 (TOD) = 10600314.219773913 (monotonic)

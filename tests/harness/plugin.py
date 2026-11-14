@@ -54,9 +54,14 @@ def profile_seconds(seconds):
     return seconds + PROFILE_RECORD_GRACE_SECONDS + PROFILE_SCRIPT_SECONDS + 2 * PROFILE_TOOL_SECONDS
 
 
-# The most one Context.profile_window() takes beyond its window: perf's stop and write-out, its header,
-# its two reports, perf script's DWARF unwinding, inferno's two tools (load.PROFILE_SECONDS, the same).
-PROFILE_WINDOW_SECONDS = PROFILE_RECORD_GRACE_SECONDS + PROFILE_SCRIPT_SECONDS + 5 * PROFILE_TOOL_SECONDS
+# The bounds of one Context.profile_window() beyond its window: perf's stop (perf record ends by itself
+# inside the window and writes its data; measured 2.5 s for 10 s of DWARF samples) and each of its five
+# steps after it (perf's header, its two reports, the sampled objects, gzip of the data; each 0.03-1.5 s on
+# the build host for 10,000 samples of masstree-linux mtd). Their sum, PROFILE_WINDOW_SECONDS, is
+# load.PROFILE_SECONDS.
+PROFILE_WINDOW_STOP_SECONDS = 30
+PROFILE_WINDOW_TOOL_SECONDS = 30
+PROFILE_WINDOW_SECONDS = PROFILE_WINDOW_STOP_SECONDS + 5 * PROFILE_WINDOW_TOOL_SECONDS
 
 
 # ---------------------------------------------------------------------------
@@ -364,8 +369,9 @@ class Context:
     def profile_window(self, name):
         """perf on the stack's owners during the measure window `name` (only with case["profile_point"],
         whose stack pins owner k to target CPU k, stacks.PINNED_OWNERS): from the observer CPU, perf stat of
-        instructions and cycles on every owner's CPU and perf record of call graphs on owner 0's, started
-        now. Returns the running profiling.WindowProfile: stop() it right after the window's run, then
+        instructions and cycles on every owner's CPU and a bounded perf record of call graphs on owner 0's
+        inside the window's load loop, started now. Returns the running profiling.WindowProfile: stop() it
+        right after the window's run, then
         report(start, end) with the load loop's CLOCK_REALTIME boundaries, which writes its files under
         cases/<name>/profile/<window>/ and returns its record (within PROFILE_WINDOW_SECONDS)."""
         return self._runner.profile_window(name)

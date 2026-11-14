@@ -1,11 +1,13 @@
 """--profile-point: its parsing (harness/measure.py), the plan's refusals and labels (harness/plan.py), the
 guest's virtual PMU (harness/vm.py), its budget (load.seconds, plugin.PROFILE_WINDOW_SECONDS) and the
 load sweep's extra window with perf (load.Sweep, a fake Context.profile_window); the guest's
-WindowProfile against a fake perf that behaves as perf 6.12 does (runs until SIGINT, then exits 130)."""
+WindowProfile against a fake perf that behaves as perf 6.12 does (perf stat runs until SIGINT, then
+exits 130; perf record of `sleep` exits 0 by itself) and prints the real fixtures/perf/ output."""
+import gzip
 import json
-import os
 from pathlib import Path
 import shutil
+import struct
 import sys
 import tempfile
 import time
@@ -16,14 +18,14 @@ from selftest import test_load
 from selftest.support import FakeGuest, guest_root, spec
 
 from harness import load, measure, plan as planning
-from harness.plugin import PROFILE_WINDOW_SECONDS, Budget, HostPlugin, Variant
+from harness.plugin import (PROFILE_WINDOW_SECONDS, PROFILE_WINDOW_STOP_SECONDS, PROFILE_WINDOW_TOOL_SECONDS,
+                            Budget, HostPlugin, Variant)
 from harness.process import Failure
 from harness.vm import VmSpec, qemu_argv
 import case as guest_case
 import profiling
 import stacks
 
-TOOLS = os.environ.get("STACKBENCH_PROFILE_TOOLS")
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "perf"
 
 
@@ -71,8 +73,9 @@ class PlanTest(unittest.TestCase):
         cases = self.cases("ntcp,ix")
         self.assertEqual([(c.name, c.profile_point) for c in cases], [("ntcp-4", "get95:fixed"), ("ix-4", "get95:fixed")])
         self.assertEqual([c.profile_point for c in self.cases("ntcp,ix", point=None)], [None, None])
+        # perf is the guest system's; no flamegraph tools
         requests, per_case = planning.root_requests(Plugin(), cases, "6_12")
-        self.assertIn(f"framework.{planning.PROFILE_TOOLS}", per_case["ix-4"])
+        self.assertNotIn(f"framework.{planning.PROFILE_TOOLS}", per_case["ix-4"])
 
     def test_refusals(self):
         with self.assertRaisesRegex(Failure, "do not pin owner k to target CPU k"):
@@ -126,6 +129,19 @@ class BudgetTest(unittest.TestCase):
         # in a run of fixed-rate points alone too
         alone = load.seconds(2, fixed=2, points=load.FIXED, profile=True) - load.seconds(2, fixed=2, points=load.FIXED)
         self.assertEqual(alone, extra)
+        # perf's stop and five bounded steps after the window, no perf script: 180 s (2820 s with one)
+        self.assertEqual(PROFILE_WINDOW_SECONDS, PROFILE_WINDOW_STOP_SECONDS + 5 * PROFILE_WINDOW_TOOL_SECONDS)
+        self.assertEqual(load.PROFILE_SECONDS, 180)
+        # the fixed-rate points alone, 3 windows each of two workloads, then the profile point
+        self.assertEqual(load.seconds(2, repeats=3, fixed=2, points=load.FIXED, profile=True), 620)
+        self.assertEqual(load.seconds(2, repeats=3, fixed=2, points=load.FIXED), 360)
+
+    def test_the_record_lies_inside_its_window(self):
+        # perf starts WINDOW_START_SECONDS before Xylem: its samples begin 4 s after Xylem started and
+        # end in the first half of its 30 s load loop
+        self.assertEqual(profiling.WINDOW_RECORD_DELAY_SECONDS - profiling.WINDOW_START_SECONDS, 4)
+        self.assertLessEqual(profiling.WINDOW_RECORD_DELAY_SECONDS + profiling.WINDOW_RECORD_SECONDS,
+                             profiling.WINDOW_START_SECONDS + load.WINDOW_SECONDS / 2)
 
 
 class FakeProfile:
@@ -213,30 +229,49 @@ args = sys.argv[1:]
 fixtures = Path({fixtures!r})
 def out(name):
     return Path(args[args.index("-o") + 1])
-if args[0] in ("record", "stat"):
+if args[0] == "record":
+    Path({log!r}).joinpath(args[0]).write_text(" ".join(args))
+    time.sleep(0.2)
+    out("o").write_bytes(b"perf data " * 1000)
+    sys.exit({record_status})
+elif args[0] == "stat":
     Path({log!r}).joinpath(args[0]).write_text(" ".join(args))
     def stop(*_):
-        if args[0] == "record":
-            out("o").write_text("perf data")
-        else:
-            out("o").write_text((fixtures / "system-stat.csv").read_text())
+        out("o").write_text((fixtures / "system-stat.csv").read_text())
         sys.exit(128 + signal.SIGINT)
     signal.signal(signal.SIGINT, stop)
     while True:
         time.sleep(0.05)
 elif args[0] == "report" and "--header-only" in args:
-    sys.stdout.write("# time of first sample : {first}\\n# time of last sample : {last}\\n")
+    sys.stdout.write((fixtures / "mtd-dwarf-header.txt").read_text())
 elif args[0] == "report":
     sort = args[args.index("--sort") + 1]
-    sys.stdout.write((fixtures / ("system-report.txt" if sort == "dso,sym" else "system-threads.txt")).read_text())
-elif args[0] == "script":
-    sys.stdout.write("mtd 7/7 1000.000001: cpu-clock: \\n\\t    1 ntcp_dpdk_receive (/x/mtd)\\n\\t    2 main (/x/mtd)\\n\\n")
+    sys.stdout.write((fixtures / ({report!r} if sort == "dso,sym" else "mtd-dwarf-threads.txt")).read_text())
+elif args[0] == "buildid-list":
+    sys.stdout.write("                                         /nix/store/x-masstree-linux-0.0.1/bin/mtd\\n")
 else:
     sys.exit(2)
 """
+# The load loop around the header fixture's samples (CLOCK_REALTIME: 1794621999.373 to 1794622009.375).
+LOOP = (1794621995.0, 1794622025.0)
 
 
-@unittest.skipUnless(TOOLS, "needs STACKBENCH_PROFILE_TOOLS (tests.profileTools, set by tests.selftest)")
+def elf(path, sections):
+    """A little-endian ELF64 file of section headers alone: the null section, `sections`, .shstrtab."""
+    names = ["", *sections, ".shstrtab"]
+    strings = b"".join(name.encode() + b"\0" for name in names)
+    offsets = [sum(len(n) + 1 for n in names[:i]) for i in range(len(names))]
+    header = bytearray(64)
+    header[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<Q", header, 0x28, 64 + len(strings))
+    struct.pack_into("<HHH", header, 0x3a, 64, len(names), len(names) - 1)
+    table = b"".join(struct.pack("<IIQQQQ", offset, 0, 0, 0, 64 if name == ".shstrtab" else 0,
+                                 len(strings) if name == ".shstrtab" else 0) + bytes(24)
+                     for name, offset in zip(names, offsets))
+    Path(path).write_bytes(bytes(header) + strings + table)
+    return path
+
+
 class WindowProfileTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -246,6 +281,7 @@ class WindowProfileTest(unittest.TestCase):
         kernel.mkdir(parents=True)
         (kernel / "perf_event_paranoid").write_text("2\n")
         (kernel / "kptr_restrict").write_text("1\n")
+        (self.root / "proc/kallsyms").write_text("ffffffff81000000 T _stext\nffffffff81000040 T do_one_initcall\n")
         (self.tmp / "logs").mkdir()
         (self.tmp / "argv").mkdir()
         self.system = FakeGuest(self.root, self.tmp / "logs")
@@ -253,63 +289,119 @@ class WindowProfileTest(unittest.TestCase):
         # perf runs on the observer CPUs (the fake guest pins nothing)
         self.pins = []
         self.system.pinned = lambda cpus, argv: (self.pins.append(list(cpus)), list(argv))[1]
+        self.binary = elf(self.tmp / "mtd", [".text", ".eh_frame", ".symtab", ".strtab"])
 
-    def profile(self, first=1000.0, last=1003.5, pmu=True):
+    def profile(self, pmu=True, report="mtd-dwarf-report.txt", record_status=0):
         if pmu:
             caps = self.root / profiling.PMU_DEVICE / "caps"
             caps.mkdir(parents=True)
             (caps / "pmu_name").write_text("skylake\n")
         perf = self.tmp / "perf"
         perf.write_text(FAKE_PERF.format(python=sys.executable, fixtures=str(FIXTURES), log=str(self.tmp / "argv"),
-                                         first=first, last=last))
+                                         report=report, record_status=record_status))
         perf.chmod(0o755)
-        return profiling.WindowProfile(self.system, TOOLS, [16], [0, 1, 2, 3], 0, self.tmp / "out/profile/w",
-                                       self.tmp / "work", "mtd", "profile/w", perf=str(perf), sleep=lambda s: None)
+        return profiling.WindowProfile(self.system, [16], [0, 1, 2, 3], 0, self.tmp / "out/profile/w",
+                                       self.tmp / "work", "mtd", self.binary, "profile/w", perf=str(perf),
+                                       sleep=lambda s: None)
 
-    def test_perf_until_sigint_then_the_reports_of_the_load_loop(self):
+    def test_a_bounded_record_inside_the_load_loop_then_its_self_samples(self):
         profile = self.profile().start()
-        time.sleep(0.5)
+        time.sleep(0.3)
         profile.stop()
-        record = profile.report(1000.5, 1003.2)
+        record = profile.report(*LOOP)
         stat = (self.tmp / "argv/stat").read_text().split()
         self.assertEqual(stat[:9], ["stat", "-A", "-a", "-C", "0,1,2,3", "-e", "instructions,cycles", "-I", "1000"])
-        recorded = (self.tmp / "argv/record").read_text().split()
-        self.assertEqual(recorded[:16], ["record", "-e", "cycles", "-F", "499", "-a", "-C", "0", "--call-graph",
-                                         "dwarf", "-m", "64M", "-k", "realtime", "-o", str(self.tmp / "work/perf.data")])
-        self.assertEqual(record["exit_status"], dict(stat=130, record=130))
+        self.assertEqual((self.tmp / "argv/record").read_text().split(), [
+            "record", "-e", "cycles", "-F", "999", "-a", "-C", "0", "--call-graph", "dwarf,16384", "-m", "64M",
+            "-k", "monotonic", "-N", "-D", "5000", "-o", str(self.tmp / "work/perf.data"), "--", "sleep", "15"])
+        # perf record ends by itself, perf stat on SIGINT
+        self.assertEqual(record["exit_status"], dict(stat=130, record=0))
         self.assertEqual((record["event"], record["event_fallback"], record["pmu"]),
                          ("cycles", False, dict(available=True, device="/" + profiling.PMU_DEVICE, name="skylake")))
-        self.assertEqual((record["owner"], record["cpu"], record["directory"]), (0, 0, "profile/w"))
-        self.assertEqual(record["samples"], dict(first=1000.0, last=1003.5))
+        self.assertEqual((record["owner"], record["cpu"], record["directory"], record["binary"]),
+                         (0, 0, "profile/w", str(self.binary)))
+        self.assertEqual((record["call_graph"], record["record_seconds"], record["record_delay_seconds"]),
+                         ("dwarf,16384", 10, 5))
+        self.assertEqual((record["samples"]["first"], record["samples"]["last"]), (1794621999.373052, 1794622009.374573))
+        self.assertEqual(record["checks"], dict(kernel_symbols=2, sections=[".eh_frame", ".symtab"]))
+        self.assertEqual(record["resolution"]["unresolved_percent"], 0.05)
         self.assertEqual(self.pins, [[16], [16]])
-        for name in profiling.WINDOW_FILES:
-            self.assertTrue((self.tmp / "out/profile/w" / profiling.WINDOW_FILES[name]).stat().st_size, name)
+        out = self.tmp / "out/profile/w"
+        for name, file in profiling.WINDOW_FILES.items():
+            self.assertTrue((out / file).stat().st_size, name)
+        # the record and the kernel's symbols, gzipped for call graphs on demand; no perf script ran
+        self.assertEqual(gzip.decompress((out / "perf.data.gz").read_bytes()), b"perf data " * 1000)
+        self.assertIn(b"do_one_initcall", gzip.decompress((out / "kallsyms.gz").read_bytes()))
+        self.assertFalse((self.tmp / "work/perf.data").exists())
+        self.assertEqual(record["rerun"], profiling.RERUN)
         self.assertEqual((self.root / "proc/sys/kernel/kptr_restrict").read_text(), "1\n")
 
     def test_without_a_pmu_cpu_clock_is_sampled_as_a_fallback_and_nothing_counted(self):
-        profile = self.profile(pmu=False).start()
-        time.sleep(0.5)
+        profile = self.profile(pmu=False, report="linux-mtd-report.txt").start()
         profile.stop()
-        record = profile.report(1000.5, 1003.2)
+        record = profile.report(*LOOP)
         self.assertFalse((self.tmp / "argv/stat").exists())
         self.assertEqual((self.tmp / "argv/record").read_text().split()[:3], ["record", "-e", "cpu-clock"])
         self.assertEqual((record["event"], record["event_fallback"], record["pmu"]["available"]),
                          ("cpu-clock", True, False))
-        self.assertEqual(record["exit_status"], dict(record=130))
+        self.assertEqual(record["exit_status"], dict(record=0))
         self.assertEqual(sorted(record["files"]), sorted(set(profiling.WINDOW_FILES) - {"stat"}))
         self.assertEqual(self.pins, [[16]])
         self.assertFalse((self.tmp / "out/profile/w" / profiling.WINDOW_FILES["stat"]).exists())
 
-    def test_samples_that_miss_the_loop_fail(self):
-        profile = self.profile(first=1001.0).start()
-        time.sleep(0.5)
+    def test_samples_outside_the_load_loop_fail(self):
+        for loop in ((1794622000.0, LOOP[1]), (LOOP[0], 1794622009.0)):
+            profile = self.profile().start()
+            time.sleep(0.3)
+            profile.stop()
+            with self.assertRaisesRegex(Exception, "not inside the load loop"):
+                profile.report(*loop)
+            shutil.rmtree(self.root / profiling.PMU_DEVICE)
+
+    def test_a_record_that_fails_fails(self):
+        profile = self.profile(record_status=1).start()
+        time.sleep(0.3)
+        with self.assertRaisesRegex(Exception, "perf record exited 1, not 0"):
+            profile.stop()
+
+    def test_symbols_must_resolve(self):
+        # the kernel's addresses hidden
+        (self.root / "proc/kallsyms").write_text("0000000000000000 T _stext\n0000000000000000 T do_one_initcall\n")
+        with self.assertRaisesRegex(Exception, "shows no kernel symbol's address"):
+            self.profile().start()
+        self.assertFalse((self.tmp / "argv/record").exists())
+        (self.root / "proc/kallsyms").write_text("ffffffff81000000 T _stext\n")
+        shutil.rmtree(self.root / profiling.PMU_DEVICE)
+        # a stripped executable
+        self.binary = elf(self.tmp / "mtd", [".text", ".eh_frame"])
+        with self.assertRaisesRegex(Exception, "has no .symtab"):
+            self.profile(pmu=False).start()
+        self.binary = elf(self.tmp / "mtd", [".symtab"])
+        # perf named no function for 1.72% of the samples (the kernel's, unreadable to it)
+        profile = self.profile(pmu=False, report="python-user-report.txt").start()
         profile.stop()
-        with self.assertRaisesRegex(Exception, "not all of the load loop"):
-            profile.report(1000.5, 1003.2)
+        with self.assertRaisesRegex(Exception, r"perf report's samples are of 'cycles', not 'cpu-clock'"):
+            profile.report(*LOOP)
+        shutil.rmtree(self.tmp / "out")
+        profile = self.profile(report="python-user-report.txt").start()
+        time.sleep(0.3)
+        profile.stop()
+        with self.assertRaisesRegex(Exception, r"no function for 1.72% of the samples \(at most 1.0%\): "
+                                               r"\{'\[kernel.kallsyms\]': 1.61, '\[vdso\]': 0.11\}"):
+            profile.report(*LOOP)
+        # what the case keeps to tell why
+        self.assertTrue((self.tmp / "out/profile/w/perf.data.gz").exists())
 
     def test_the_observer_must_not_be_an_owner(self):
         with self.assertRaisesRegex(Exception, "are owners' CPUs"):
-            profiling.WindowProfile(self.system, TOOLS, [0], [0, 1], 0, self.tmp, self.tmp, "mtd", "p")
+            profiling.WindowProfile(self.system, [0], [0, 1], 0, self.tmp, self.tmp, "mtd", self.binary, "p")
+
+    def test_elf_sections(self):
+        self.assertEqual(profiling.elf_sections(elf(self.tmp / "e", [".symtab", ".text"])),
+                         {"", ".symtab", ".text", ".shstrtab"})
+        (self.tmp / "s").write_text("#!/bin/sh\n")
+        with self.assertRaisesRegex(Exception, "not a little-endian ELF64 file"):
+            profiling.elf_sections(self.tmp / "s")
 
 
 class CaseTest(unittest.TestCase):
