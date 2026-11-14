@@ -1212,7 +1212,8 @@ def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES, memory_
     ACKs a full accept queue dropped (ntcp e5f309e: the child stays half-open and
     completes on the peer's next ACK), is only recorded; each is also in
     listen_drops. The retransmission counters
-    (LOSS_COUNTERS) and the checksum counters (CHECKSUM_COUNTERS) are only recorded. The snapshot is taken while
+    (LOSS_COUNTERS), the checksum counters (CHECKSUM_COUNTERS) and the discards by reason (DROP_COUNTERS) are
+    only recorded. The snapshot is taken while
     every owner runs: the counters at stop (status["members"][i]["counters"])
     also count the server's shutdown, when an owner may drop or never take in
     the packets handed to an owner that already stopped, and are only recorded, as
@@ -1235,8 +1236,8 @@ def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES, memory_
             problems.append(f"{owner} did not answer the counter snapshot")
             continue
         counters, refusals = snapshot["counters"], snapshot["refusals"]
-        missing = [name for name in (*LIMITED_COUNTERS, *LOSS_COUNTERS, *CHECKSUM_COUNTERS, *DEVIATION_COUNTERS,
-                                     *GROUP_COUNTERS)
+        missing = [name for name in (*LIMITED_COUNTERS, *LOSS_COUNTERS, *CHECKSUM_COUNTERS, *DROP_COUNTERS,
+                                     *DEVIATION_COUNTERS, *GROUP_COUNTERS)
                    if name not in counters]
         require(not missing, f"{owner}: the counter snapshot has no {missing}")
         for name in LIMITED_COUNTERS:
@@ -1273,6 +1274,32 @@ LOSS_COUNTERS = ("retransmitted_segments", "timeout_retransmitted_segments", "ti
 # (checksum_offload()) and per measured window as each owner's growth (guest/agent/observe.py
 # NtcpCounters); never a problem or a deviation.
 CHECKSUM_COUNTERS = ("tcp_checksum_errors", "ip_header_errors")
+# ntcp's discards by reason (ntcp fb2ae25: ntcp::DropReason, after Linux's enum skb_drop_reason): every owner's
+# counters, a snapshot's and the final ones, hold "drops", {reason: count} with one count per reason under its
+# Linux SKB_DROP_REASON_* name without the prefix (NTCP_DROP_REASONS, ntcp's DropReason::ALL order), each only
+# growing, and "drop_events_lost", the discards ntcp's opt-in per-discard feed had no room to report (the shim
+# never enables the feed). Only recorded: in the case (drop_counts()) and per measured window as each owner's
+# growth and their sum (guest/agent/observe.py NtcpCounters); never a problem or a deviation. Knot's churn
+# judges two reasons of its own (tests/benchmarks/knot/guest.py CHURN_FLAT_DROPS).
+DROP_COUNTERS = ("drops", "drop_events_lost")
+NTCP_DROP_REASONS = (
+    "NOT_SPECIFIED", "DEV_HDR", "OTHERHOST", "UNHANDLED_PROTO", "PKT_TOO_SMALL", "PKT_TOO_BIG", "CPU_BACKLOG",
+    "SOCKET_BACKLOG", "REDIRECT_TABLE_FULL", "ARP_INVALID", "IP_CSUM", "IP_INHDR", "IP_INADDRERRORS",
+    "IP_INVALID_SOURCE", "IP_INVALID_DEST", "IP_NOPROTO", "IPV6_BAD_EXTHDR", "IP_SOURCE_ROUTE_REFUSED",
+    "ADDRESS_POLICY", "FRAG_REASM_TIMEOUT", "DUP_FRAG", "FRAG_INVALID", "FRAG_REASM_CAPACITY", "FRAG_UNSUPPORTED",
+    "ICMP_CSUM", "ICMP_INVALID", "ICMP_SOURCE_QUENCH", "ICMP_NO_SOCKET", "ICMP_OUT_OF_WINDOW",
+    "ICMP_OUTPUT_DROPPED", "UDP_CSUM", "SOCKET_RCVBUFF", "TCP_CSUM", "NO_SOCKET", "TCP_INVALID_OPTION", "TCP_FLAGS",
+    "TCP_CLOSE", "TCP_RESET", "TCP_INVALID_SYN", "TCP_OLD_SEQUENCE", "TCP_INVALID_SEQUENCE",
+    "TCP_INVALID_ACK_SEQUENCE", "TCP_TOO_OLD_ACK", "TCP_ACK_UNSENT_DATA", "TCP_RFC7323_PAWS", "TCP_RFC7323_TW_PAWS",
+    "TCP_MISSING_TIMESTAMP", "TCP_LISTEN_OVERFLOW", "TCP_SYN_QUEUE_OVERFLOW", "TCP_CONNECTION_LIMIT",
+    "MEMORY_REFUSED", "TCP_ZEROWINDOW", "TCP_OVERWINDOW", "TCP_OLD_DATA", "TCP_OFOMERGE", "TCP_ABORT_ON_DATA",
+    "INVALID_METADATA", "IP_OUTNOROUTES", "BACKEND_REFUSED", "NEIGH_FAILED", "NEIGH_QUEUEFULL", "STALE_EGRESS",
+    "SOCKET_CLOSE")
+# What an ntcp owner's counter "discarded" counts since ntcp fb2ae25: drops.total(), every frame, datagram and
+# segment discarded, received or to be sent, and segments a connection answered but did not take; before, only
+# received ones. Every record of ntcp counters names it (a case's "discarded_definition", a window's), so that no
+# report compares the counter with an earlier shim's narrower count.
+DISCARDED_DEFINITION = "drops.total"
 
 
 # ntcp counters that, above zero, are a deviation of the case from the stack's
@@ -1362,6 +1389,63 @@ def checksum_offload(status, token):
             require(not missing, f"ntcp owner {member['owner']}: the counter snapshot has no {missing}")
         owners[str(member["owner"])] = None if found is None else {name: found[name] for name in CHECKSUM_COUNTERS}
     return dict(offload, owners=owners)
+
+
+def drops_of(counters, whose):
+    """The discards by reason in the ntcp counters <counters> of <whose> (an owner's snapshot or final ones):
+    ({reason: count} in NTCP_DROP_REASONS order, drop_events_lost). Raises StackError unless "drops" names exactly
+    NTCP_DROP_REASONS, each a count, and they sum to "discarded" (ntcp's Counters::discarded is drops.total())."""
+    found, lost = counters.get("drops"), counters.get("drop_events_lost")
+    named = isinstance(found, dict) and set(found) == set(NTCP_DROP_REASONS)
+    require(named and all(type(count) is int and count >= 0 for count in found.values()),
+            f"{whose}: drops does not name ntcp's {len(NTCP_DROP_REASONS)} drop reasons, each a count "
+            f"({sorted(set(found) ^ set(NTCP_DROP_REASONS)) if isinstance(found, dict) and not named else found!r})")
+    require(type(lost) is int and lost >= 0, f"{whose}: drop_events_lost is no count ({lost!r})")
+    total = sum(found.values())
+    require(total == counters.get("discarded"),
+            f"{whose}: the drops sum to {total}, discarded is {counters.get('discarded')!r}")
+    return {reason: found[reason] for reason in NTCP_DROP_REASONS}, lost
+
+
+def drop_record(reasons, lost):
+    """The record of discards by reason <reasons> ({reason: count}) and the feed's lost events <lost>:
+    dict(reasons= the reasons of a count other than 0, in NTCP_DROP_REASONS order, total=, events_lost=)."""
+    return dict(reasons={reason: count for reason, count in reasons.items() if count}, total=sum(reasons.values()),
+                events_lost=lost)
+
+
+def drop_growth(before, after, whose, notes):
+    """The growth of the discards by reason of <whose> from its ntcp counters <before> to <after> (drops_of()), a
+    drop_record(). Only recorded: a count that went back is a note of <notes>, never a problem."""
+    (old, old_lost), (new, new_lost) = (drops_of(counters, f"{whose}'s {phase} counters")
+                                        for phase, counters in (("beginning", before), ("end", after)))
+    grown = {reason: new[reason] - old[reason] for reason in NTCP_DROP_REASONS}
+    lost = new_lost - old_lost
+    notes += [f"{whose}: drops {reason} went back by {-count}" for reason, count in grown.items() if count < 0]
+    notes += [f"{whose}: drop_events_lost went back by {-lost}"] if lost < 0 else []
+    return drop_record(grown, lost)
+
+
+def drop_summed(records):
+    """The sum of the drop_record()s <records> (a list; None for an owner without one), None without any."""
+    known = [record for record in records if record is not None]
+    if not known:
+        return None
+    reasons = {reason: sum(record["reasons"].get(reason, 0) for record in known) for reason in NTCP_DROP_REASONS}
+    return drop_record(reasons, sum(record["events_lost"] for record in known))
+
+
+def drop_counts(status, token):
+    """The discards by reason of a stopped server's <status> in its owners' snapshots answering <token>:
+    dict(owners={owner: drop_record() or None for an owner without one}, summed=drop_summed()). Only recorded,
+    beside DISCARDED_DEFINITION (the case's "discarded_definition")."""
+    counters = answered(status, token)
+    owners = {}
+    for member in owners_of(status):
+        found = counters.get(member["owner"])
+        owners[str(member["owner"])] = None if found is None else drop_record(
+            *drops_of(found, f"ntcp owner {member['owner']}'s counter snapshot"))
+    return dict(owners=owners, summed=drop_summed(list(owners.values())))
 
 
 def tso_problems(status):

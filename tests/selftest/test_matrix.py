@@ -500,6 +500,8 @@ class MatrixTest(unittest.TestCase):
                     name=case.name, variant=case.variant.name, owners=1, kind=case.kind, roots=[], build={},
                     diagnostic=None, stack=case.stack, native_owners=1, timeouts={}, guest=guest))
                 self.assertEqual(record.get("ntcp_rev"), expected)
+                # and what its owners' counter discarded counts (ntcp fb2ae25: every discard by reason)
+                self.assertEqual(record.get("discarded_definition"), expected and "drops.total")
 
     def test_the_build_type_switch(self):
         self.assertEqual(planning.build_type(None), "release")

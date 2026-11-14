@@ -64,6 +64,7 @@ QUIET = dict(received=0, transmitted=0, discarded=0, handed_off=0, handoffs_rece
              redirects_dropped=0, listen_overflows=0, listen_drops=0, time_wait_connections=0, time_wait_overflows=0,
              retained_input=0, memory_throttled_writes=0, buffer_bytes=0, memory_pressure=False, memory_pressures=0,
              memory_pressure_us=0, memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
+             drops=dict.fromkeys(native.NTCP_DROP_REASONS, 0), drop_events_lost=0,
              **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS)})
 
 
@@ -232,8 +233,8 @@ class FakeSystem:
 class Owners:
     """ntcp's owners answering snapshot requests: on each poll (the snapshot's sleep), every
     owner in `answering` answers the requested token with its counters, which grow by
-    `growth` (owner -> {counter: per answer}) at each answer: an events bucket's name grows it and
-    epoll_waits, polls_empty grows the empty received bucket too, and "received_per_drive" ({bucket: per
+    `growth` (owner -> {counter: per answer}) at each answer: a drop reason's name grows it and
+    discarded, an events bucket's name grows it and epoll_waits, polls_empty grows the empty received bucket too, and "received_per_drive" ({bucket: per
     answer}) grows the received buckets. With `residence`, each owner's shim counts hold a residence
     record (stacks/ntcp/src/residence.rs), whose growth "residence" is the samples per answer: each a
     lower bound in the 1024 ns bucket, an upper in the 2048 ns one and no deferral."""
@@ -242,7 +243,7 @@ class Owners:
         self.path, self.owners = Path(path), owners
         self.answering = set(range(owners) if answering is None else answering)
         self.growth = growth or {}
-        self.counters = {o: dict(QUIET) for o in range(owners)}
+        self.counters = {o: json.loads(json.dumps(QUIET)) for o in range(owners)}
         # keys sorted, as the shim's serde_json writes them
         self.refusals = {o: dict(eaddrnotavail=0, emfile=0, enomem=0) for o in range(owners)}
         self.shims = {o: dict(dict.fromkeys(native.NTCP_SHIM_COUNTS, 0),
@@ -288,12 +289,17 @@ class Owners:
                         for bucket, drives in step.items():
                             shim[name][bucket] += drives
                         continue
+                    if name in native.NTCP_DROP_REASONS:
+                        # a discard counts in discarded too
+                        self.counters[owner]["drops"][name] += step
+                        self.counters[owner]["discarded"] += step
+                        continue
                     if name == "polls_empty":
                         shim["received_per_drive"]["0"] += step
                     target = (self.refusals if name in self.refusals[owner] else
                               self.shims if name in native.NTCP_SHIM_COUNTS else self.counters)
                     target[owner][name] += step
-                self.snapshots[owner] = dict(token=token, counters=dict(self.counters[owner]),
+                self.snapshots[owner] = dict(token=token, counters=json.loads(json.dumps(self.counters[owner])),
                                              refusals=dict(self.refusals[owner]),
                                              shim=json.loads(json.dumps(shim)))
         self.write()
@@ -705,7 +711,7 @@ class HooksTest(unittest.TestCase):
         self.assertEqual((snapshots["begin"]["token"], snapshots["end"]["token"]), ("v-4-w-begin", "v-4-w-end"))
         self.assertEqual((snapshots["begin"]["unanswered"], snapshots["end"]["unanswered"]), ([], []))
         # each owner's counters grew once between the window's two snapshots; the gauges are levels, at both
-        counts = {name: 0 for name in QUIET if name not in (*observe.GAUGES, *observe.GROUP)}
+        counts = {name: 0 for name in QUIET if name not in (*observe.GAUGES, *observe.GROUP, *native.DROP_COUNTERS)}
         self.assertEqual(fields["owners"]["0"]["counters"], dict(counts, received=100, transmitted=90))
         self.assertEqual(fields["owners"]["0"]["gauges"], dict(time_wait_connections=dict(begin=1, end=2),
                                                                retained_input=dict(begin=0, end=0),
@@ -813,18 +819,54 @@ class HooksTest(unittest.TestCase):
 
     def test_redirects_overflows_retransmissions_and_checksum_errors_in_a_window_are_only_recorded(self):
         # listen_overflows alone: ntcp counts each in listen_drops too, which is the window's problem; a TCP
-        # checksum or IPv4 header error is in discarded too, recorded as well
-        growth = dict(redirected=3, listen_overflows=4, discarded=5, tcp_checksum_errors=2, ip_header_errors=3,
+        # checksum or IPv4 header error is in discarded too (TCP_CSUM, IP_INHDR: a reason grows discarded in
+        # the fake), recorded as well
+        growth = dict(redirected=3, listen_overflows=4, tcp_checksum_errors=2, ip_header_errors=3,
                       **{name: 2 for name in native.LOSS_COUNTERS})
-        owners = Owners(self.status, growth={0: growth})
+        owners = Owners(self.status, growth={0: dict(growth, TCP_CSUM=2, IP_INHDR=3)})
         _, (fields, problems) = self.window(self.hooks(owners))
         self.assertEqual(problems, [])
         counters = fields["owners"]["0"]["counters"]
         self.assertEqual({name: counters[name] for name in growth}, growth)
+        self.assertEqual(counters["discarded"], 5)
+        self.assertEqual(fields["owners"]["0"]["drops"], dict(reasons=dict(IP_INHDR=3, TCP_CSUM=2), total=5,
+                                                              events_lost=0))
         # they only grow: one that went back is a problem
         owners.growth = {0: dict(timeouts=-1)}
         _, (_, problems) = self.window(self.hooks(owners), "w2")
         self.assertEqual(problems, ["ntcp owner 0: counter timeouts went back by 1"])
+
+    def test_discards_by_reason_in_a_window_are_only_recorded(self):
+        owners = Owners(self.status, growth={0: dict(NO_SOCKET=2, TCP_RESET=1),
+                                             2: dict(TCP_CLOSE=3, drop_events_lost=1)})
+        hooks = self.hooks(owners)
+        _, (fields, problems) = self.window(hooks)
+        self.assertEqual(problems, [])
+        self.assertEqual(fields["discarded_definition"], "drops.total")
+        none = dict(reasons={}, total=0, events_lost=0)
+        self.assertEqual({o: row["drops"] for o, row in fields["owners"].items()}, {
+            "0": dict(reasons=dict(NO_SOCKET=2, TCP_RESET=1), total=3, events_lost=0), "1": none,
+            "2": dict(reasons=dict(TCP_CLOSE=3), total=3, events_lost=1), "3": none})
+        self.assertEqual(fields["drops"], dict(summed=dict(reasons=dict(NO_SOCKET=2, TCP_CLOSE=3, TCP_RESET=1),
+                                                           total=6, events_lost=1), notes=[]))
+        # discarded, their sum, grows with every other counter; the drops are no counter of their own
+        counters = fields["owners"]["0"]["counters"]
+        self.assertEqual(counters["discarded"], 3)
+        self.assertFalse(set(native.DROP_COUNTERS) & set(counters))
+        # neither a deviation nor a mark of the point
+        _, marks, deviations = hooks[0].complete(fields, dict(completed=10))
+        self.assertEqual((marks, deviations), (dict(memory_constrained=False), []))
+        # a reason that went back is a note of the window's drops, never a problem
+        owners.growth = {0: dict(NO_SOCKET=-1, TCP_RESET=1)}
+        _, (fields, problems) = self.window(self.hooks(owners), "w2")
+        self.assertEqual(problems, [])
+        self.assertEqual(fields["drops"]["notes"], ["ntcp owner 0: drops NO_SOCKET went back by 1"])
+        self.assertEqual(fields["owners"]["0"]["drops"], dict(reasons=dict(NO_SOCKET=-1, TCP_RESET=1), total=0,
+                                                              events_lost=0))
+        # a snapshot without them, of a shim before ntcp fb2ae25, is refused
+        del owners.counters[1]["drops"]
+        with self.assertRaisesRegex(Failure, r"ntcp owner 1: the counter snapshots have no \['drops'\]"):
+            self.window(self.hooks(owners), "w3")
 
     def test_memory_pressure_and_refused_growths_mark_the_point_memory_constrained(self):
         # the group entered pressure (repeated in every owner) and an owner had growths refused: recorded,

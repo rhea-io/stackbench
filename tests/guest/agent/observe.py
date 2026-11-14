@@ -44,7 +44,12 @@ ACK a listener dropped for room), a write the buffer budget throttled
 window, a count that went back, or a
 snapshot not answered, is a problem of the point. listen_overflows (each also a listen drop)
 and the loss and retransmission counters (stacks.native.LOSS_COUNTERS) and the checksum counters
-(stacks.native.CHECKSUM_COUNTERS: TCP checksum and IPv4 header errors) only grow and are only recorded. So are the shim's counts, and from them the owners' cost: their run time split
+(stacks.native.CHECKSUM_COUNTERS: TCP checksum and IPv4 header errors) only grow and are only recorded.
+So are the owners' discards by reason (stacks.native.DROP_COUNTERS): per owner the growth of each reason
+and of drop_events_lost (stacks.native.drop_growth(), a count that went back a note of the window's
+"drops", never a problem) and their sum, as the window's "drops"; the window names what the counter
+"discarded" counts (stacks.native.DISCARDED_DEFINITION, as "discarded_definition"). So are the shim's
+counts, and from them the owners' cost: their run time split
 into spin (inside epoll_waits with nothing ready) and work, the work per completed request and
 the drives per wake (cost()). The owners' shared buffer memory ("memory"): its group counters
 (stacks.native.GROUP_COUNTERS) read once at each boundary, never summed (owners that disagree on the
@@ -652,7 +657,7 @@ class NtcpCounters(load.StackHook):
         for phase, taken in (("beginning", state), ("end", last)):
             problems += [f"ntcp owner {owner} did not answer the counter snapshot at the window's {phase} in "
                          f"{stack_native.NTCP_SNAPSHOT_SECONDS} s" for owner in taken["unanswered"]]
-        owners, notes, residences = {}, [], {}
+        owners, notes, residences, drop_notes = {}, [], {}, []
         for owner in sorted(set(state["answers"]) | set(last["answers"])):
             old, new = state["answers"].get(owner), last["answers"].get(owner)
             # None: an owner that did not answer one of them (a problem already)
@@ -660,14 +665,15 @@ class NtcpCounters(load.StackHook):
                 owners[str(owner)] = residences[str(owner)] = None
                 continue
             missing = [name for name in dict.fromkeys((*GAUGES, *GROUP, *LIMITED, *stack_native.LOSS_COUNTERS,
-                                                       *stack_native.CHECKSUM_COUNTERS,
+                                                       *stack_native.CHECKSUM_COUNTERS, *stack_native.DROP_COUNTERS,
                                                        *stack_native.MEMBER_MEMORY_COUNTERS))
                        if name not in old["counters"] or name not in new["counters"]]
             require(not missing, f"ntcp owner {owner}: the counter snapshots have no {missing}")
             gauges = {name: dict(begin=old["counters"][name], end=new["counters"][name]) for name in GAUGES}
-            counts = [{k: v for k, v in taken["counters"].items() if k not in (*GAUGES, *GROUP)}
-                      for taken in (old, new)]
+            counts = [{k: v for k, v in taken["counters"].items()
+                       if k not in (*GAUGES, *GROUP, *stack_native.DROP_COUNTERS)} for taken in (old, new)]
             counters = deltas(*counts, "counter", owner, problems)
+            drops = stack_native.drop_growth(old["counters"], new["counters"], f"ntcp owner {owner}", drop_notes)
             refusals = deltas(old["refusals"], new["refusals"], "refusals", owner, problems)
             problems += [f"ntcp owner {owner}: {name} grew by {counters[name]}" for name in LIMITED if counters[name] > 0]
             problems += [f"ntcp owner {owner}: {count} calls refused with {name.upper()}"
@@ -680,13 +686,16 @@ class NtcpCounters(load.StackHook):
             for name in histograms:
                 shim[name] = deltas(*[s[name] for s in shims], f"shim {name}", owner, notes)
             shim["events_4_plus"] = stack_native.events_at_least(shim["events_per_wait"], self.LEAST_EVENTS)
-            owners[str(owner)] = dict(counters=counters, gauges=gauges, refusals=refusals, shim=shim,
+            owners[str(owner)] = dict(counters=counters, gauges=gauges, refusals=refusals, drops=drops, shim=shim,
                                       cost=cost([shim]), receive=receive([dict(counters=counters, shim=shim)]))
             residences[str(owner)] = self.residence(ctx, owner, old, new, problems)
         snapshots = {phase: {k: v for k, v in taken.items() if k != "answers"}
                      for phase, taken in (("begin", state), ("end", last))}
         memory = self.memory(state, last, owners, problems)
+        summed = stack_native.drop_summed([None if row is None else row["drops"] for row in owners.values()])
+        drops = dict(summed=summed, notes=drop_notes)
         fields = dict(snapshots=snapshots, owners=owners, memory=memory, shim_notes=notes,
+                      discarded_definition=stack_native.DISCARDED_DEFINITION, drops=drops,
                       plausibility=plausibility(owners, *self.observer.placements.get(window, (None, "not observed"))))
         if ctx.native.get("residence"):
             fields["residence"] = self.residences(residences, problems)

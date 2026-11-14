@@ -1195,6 +1195,9 @@ class WholeCaseTest(unittest.TestCase):
                                               "members4-rules-isolate-64k": dict(handed_off=7680, requests=1600,
                                                                                  ratio=4.8)})
         self.assertEqual(record["fields"]["auto_steering"], autos)
+        # what dpdk_echo's discarded counts since ntcp fb2ae25: every discard, received or to be sent
+        self.assertEqual((record["fields"]["discarded_definition"], summary["discarded_definition"]),
+                         ("drops.total", "drops.total"))
         isolated = found["members4-rules-isolate"]["argv"]
         self.assertEqual(isolated[isolated.index("--neighbor") + 1], f"{case_spec()['network']['client']}={CLIENT_MAC}")
         self.assertEqual(found["per-address4"]["ips"][0], "127.0.0.1")

@@ -276,6 +276,7 @@ COUNTERS = dict(received=10, transmitted=10, discarded=0, backend_backpressure=0
                 retained_input=0, memory_throttled_writes=0, buffer_bytes=4096, memory_pressure=False,
                 memory_pressures=0, memory_pressure_us=0, memory_refused_opens=0, memory_refused_growths=0,
                 ledger_split_refusals=0, tcp_checksum_errors=0, ip_header_errors=0,
+                drops={name: 0 for name in case.stack_native.NTCP_DROP_REASONS}, drop_events_lost=0,
                 **{name: 0 for name in case.stack_native.LOSS_COUNTERS})
 
 
@@ -343,6 +344,10 @@ class NtcpStatusTest(CaseTestBase):
         self.assertEqual(record["checksum_offload"], dict(
             requested=True, rx=True, tx=False,
             owners={str(o): dict(tcp_checksum_errors=0, ip_header_errors=0) for o in range(4)}))
+        # each owner's discards by reason at the snapshot, and what its discarded counts, only recorded
+        self.assertEqual(record["discarded_definition"], "drops.total")
+        none = dict(reasons={}, total=0, events_lost=0)
+        self.assertEqual(record["drops"], dict(owners={str(o): none for o in range(4)}, summed=none))
         self.assertEqual(record["deviations"], [])
         # the guest memory ntcp's buffers are sized from, and how the shim sized each owner's share
         self.assertEqual(record["native"]["memory"], dict(mem_total=32 << 30, hugepages_total=4096,
@@ -470,6 +475,30 @@ class NtcpStatusTest(CaseTestBase):
         self.assertEqual({m["counters"]["handoffs_dropped"] for m in members}, {3})
         self.assertEqual({m["snapshot"]["counters"]["handoffs_dropped"] for m in members}, {0})
 
+    DROPS = dict(COUNTERS["drops"], NO_SOCKET=2, TCP_RESET=1, TCP_LISTEN_OVERFLOW=4)
+
+    def test_discards_by_reason_are_recorded_never_judged(self):
+        record = self.run_ntcp(self.Probing(), late=0, drops=self.DROPS, discarded=7, drop_events_lost=5)
+        self.assertTrue(record["passed"], record)
+        self.assertEqual(record["problems"], [])
+        self.assertEqual(record["deviations"], [])
+        owner = dict(reasons=dict(NO_SOCKET=2, TCP_RESET=1, TCP_LISTEN_OVERFLOW=4), total=7, events_lost=5)
+        self.assertEqual(record["drops"], dict(owners={str(o): owner for o in range(4)},
+                                               summed=dict(reasons=dict(NO_SOCKET=8, TCP_RESET=4,
+                                                                        TCP_LISTEN_OVERFLOW=16),
+                                                           total=28, events_lost=20)))
+
+    def test_drops_that_do_not_sum_to_discarded_are_no_status_of_this_shim(self):
+        record = self.run_ntcp(self.Probing(), late=0, drops=self.DROPS, discarded=6)
+        self.assertFalse(record["passed"])
+        self.assertIn("ntcp owner 0's counter snapshot: the drops sum to 7, discarded is 6", record["error"])
+
+    def test_a_snapshot_without_drops_is_refused(self):
+        # a shim before ntcp fb2ae25
+        record = self.run_ntcp(self.Probing(), late=0, drops=None)
+        self.assertFalse(record["passed"])
+        self.assertIn("drops does not name ntcp's 63 drop reasons", record["error"])
+
     def test_owners_that_do_not_answer_the_snapshot_fail_the_case(self):
         with mock.patch.object(case.stack_native, "NTCP_SNAPSHOT_SECONDS", 0.5):
             record = self.run_ntcp(self.Probing(), late=0, answer=False)
@@ -560,6 +589,8 @@ class NtcpStatusTest(CaseTestBase):
         # nothing tells whether it segmented, what it counted, or how the shim was built
         self.assertIsNone(record["tso"])
         self.assertIsNone(record["checksum_offload"])
+        self.assertIsNone(record["discarded_definition"])
+        self.assertIsNone(record["drops"])
         self.assertIsNone(record["buffer_memory"])
         self.assertIsNone(record["tcp_buffers"])
         self.assertEqual(record["kernel_buffers"], GUEST_KERNEL_BUFFERS)
@@ -1240,7 +1271,10 @@ class MeasureTest(CaseTestBase):
         self.assertEqual({phase: s["unanswered"] for phase, s in fields["snapshots"].items()}, dict(begin=[], end=[]))
         self.assertEqual(fields["owners"]["3"]["counters"], {name: 0 for name in COUNTERS
                                                              if name not in (*case.observe.GAUGES,
-                                                                             *case.observe.GROUP)})
+                                                                             *case.observe.GROUP,
+                                                                             *case.stack_native.DROP_COUNTERS)})
+        # the discards by reason apart, none grown
+        self.assertEqual(fields["owners"]["3"]["drops"], dict(reasons={}, total=0, events_lost=0))
         self.assertEqual(fields["owners"]["3"]["gauges"], dict(time_wait_connections=dict(begin=4, end=4),
                                                                retained_input=dict(begin=0, end=0),
                                                                buffer_bytes=dict(begin=4096, end=4096)))

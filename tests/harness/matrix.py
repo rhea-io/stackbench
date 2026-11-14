@@ -355,7 +355,8 @@ def new_record(manifest, case):
         | (dict(measure=True, measurement_complete=False) if case.get("measure") else {}) \
         | ({"load": case["guest"]["case"]["load"]} if "load" in case["guest"]["case"] else {}) \
         | (dict(profile_point=case["profile_point"]) if case.get("profile_point") else {}) \
-        | (dict(ntcp_rev=case["guest"]["case"]["ntcp_rev"]) if case["stack"] == "ntcp" else {})
+        | (dict(ntcp_rev=case["guest"]["case"]["ntcp_rev"], discarded_definition=stack_native.DISCARDED_DEFINITION)
+           if case["stack"] == "ntcp" else {})
 
 
 def merge_measure(record, directory, sampler, measure, alignment):

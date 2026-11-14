@@ -605,15 +605,23 @@ def shim(events=None, received=None, **counts):
     return dict(quiet, events_per_wait=events, received_per_drive=received, **counts)
 
 
+def drops(**counts):
+    """An owner's discards by reason: <counts> over none."""
+    return dict(dict.fromkeys(native.NTCP_DROP_REASONS, 0), **counts)
+
+
 def finished(refusals=None, final=None, token=TOKEN, shim_counts=None, **counters):
     """A finished owner whose snapshot answering <token> holds <counters>,
-    <refusals> and <shim_counts> over quiet defaults; its counters at stop are those, or <final>."""
+    <refusals> and <shim_counts> over quiet defaults; its counters at stop are those, or <final>. Its drops
+    are, unless given, its discarded all for NO_SOCKET."""
     counters = dict(dict(handed_off=3, handoffs_received=2, handoffs_dropped=0, redirected=0, redirects_dropped=0,
                          listen_overflows=0, listen_drops=0, time_wait_connections=7, time_wait_overflows=0,
                          segmented=0, segmentation_refused=0, discarded=1, memory_throttled_writes=0,
                          buffer_bytes=1 << 20, memory_pressure=False, memory_pressures=0, memory_pressure_us=0,
                          memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
+                         drop_events_lost=0,
                          **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS)}), **counters)
+    counters.setdefault("drops", drops(NO_SOCKET=counters["discarded"]))
     refusals = dict(dict(emfile=0, enomem=0, eaddrnotavail=0), **(refusals or {}))
     counts = shim_counts or shim()
     return dict(state="finished", refusals=refusals, counters=dict(counters, **(final or {})), shim=counts,
@@ -1157,6 +1165,61 @@ class StatusFileTest(unittest.TestCase):
         with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no "
                                                        r"\['tcp_checksum_errors'\]"):
             native.checksum_offload(old, TOKEN)
+
+    def test_discards_by_reason_are_recorded_and_sum_to_discarded(self):
+        status = ntcp_status(finished(discarded=3, drops=drops(NO_SOCKET=1, TCP_RESET=2), drop_events_lost=4),
+                             finished(), dict(state="waiting", max_buffer_bytes=None))
+        self.assertEqual(native.drop_counts(status, TOKEN), dict(
+            owners={"0": dict(reasons=dict(NO_SOCKET=1, TCP_RESET=2), total=3, events_lost=4),
+                    "1": dict(reasons=dict(NO_SOCKET=1), total=1, events_lost=0), "2": None},
+            summed=dict(reasons=dict(NO_SOCKET=2, TCP_RESET=2), total=4, events_lost=4)))
+        # in Linux's order of the reasons, as ntcp names them
+        self.assertEqual(list(native.drop_counts(status, TOKEN)["owners"]["0"]["reasons"]), ["NO_SOCKET", "TCP_RESET"])
+        self.assertEqual(len(native.NTCP_DROP_REASONS), len(set(native.NTCP_DROP_REASONS)))
+        # only recorded: no problem and no deviation
+        self.assertEqual(native.status_problems(status, TOKEN), ["ntcp owner 2 did not finish (waiting): no counters",
+                                                                 "ntcp owner 2 did not answer the counter snapshot"])
+        self.assertEqual(native.status_deviations(status, TOKEN), [])
+        self.assertEqual(native.drop_counts(status, "other"), dict(owners={"0": None, "1": None, "2": None},
+                                                                   summed=None))
+        # a snapshot of a shim before ntcp fb2ae25, without them, is refused
+        for name in native.DROP_COUNTERS:
+            with self.subTest(missing=name):
+                old = ntcp_status(finished())
+                del old["members"][0]["snapshot"]["counters"][name]
+                message = rf"ntcp owner 0: the counter snapshot has no \['{name}'\]"
+                with self.assertRaisesRegex(stacks.StackError, message):
+                    native.status_problems(old, TOKEN)
+        # drops that are not ntcp's reasons, each a count, summing to discarded
+        for broken, message in ((dict(drops(), TCP_NEW=0), r"drop reasons, each a count \(\['TCP_NEW'\]\)"),
+                                ({k: v for k, v in drops().items() if k != "TCP_CLOSE"}, r"\(\['TCP_CLOSE'\]\)"),
+                                (drops(NO_SOCKET=-1), "each a count"), (drops(NO_SOCKET=True), "each a count"),
+                                (None, r"each a count \(None\)"), (drops(), "the drops sum to 0, discarded is 1"),
+                                (drops(NO_SOCKET=2), "the drops sum to 2, discarded is 1")):
+            with self.subTest(broken=broken), self.assertRaisesRegex(stacks.StackError, message):
+                native.drop_counts(ntcp_status(finished(drops=broken)), TOKEN)
+        with self.assertRaisesRegex(stacks.StackError, "drop_events_lost is no count"):
+            native.drop_counts(ntcp_status(finished(drop_events_lost=None)), TOKEN)
+
+    def test_the_growth_of_discards_by_reason_is_only_recorded(self):
+        before = dict(discarded=3, drops=drops(NO_SOCKET=1, TCP_RESET=2), drop_events_lost=0)
+        after = dict(discarded=7, drops=drops(NO_SOCKET=1, TCP_RESET=5, TCP_CLOSE=1), drop_events_lost=2)
+        notes = []
+        grown = native.drop_growth(before, after, "ntcp owner 1", notes)
+        self.assertEqual((grown, notes), (dict(reasons=dict(TCP_RESET=3, TCP_CLOSE=1), total=4, events_lost=2), []))
+        # a count that went back is a note, never a problem
+        back = native.drop_growth(after, before, "ntcp owner 1", notes)
+        self.assertEqual(back, dict(reasons=dict(TCP_RESET=-3, TCP_CLOSE=-1), total=-4, events_lost=-2))
+        # in ntcp's order of the reasons: TCP_CLOSE before TCP_RESET
+        self.assertEqual(notes, ["ntcp owner 1: drops TCP_CLOSE went back by 1",
+                                 "ntcp owner 1: drops TCP_RESET went back by 3",
+                                 "ntcp owner 1: drop_events_lost went back by 2"])
+        self.assertEqual(native.drop_summed([grown, None, grown]),
+                         dict(reasons=dict(TCP_RESET=6, TCP_CLOSE=2), total=8, events_lost=4))
+        self.assertIsNone(native.drop_summed([None]))
+        with self.assertRaisesRegex(stacks.StackError,
+                                    "ntcp owner 1's end counters: the drops sum to 4, discarded is 7"):
+            native.drop_growth(before, dict(after, drops=drops(TCP_RESET=4)), "ntcp owner 1", [])
 
     def test_tso_of_the_port_and_its_owners(self):
         segmenting = dict(max_aggregate_len=65535, max_segments=64)

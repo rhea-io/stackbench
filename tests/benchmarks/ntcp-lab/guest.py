@@ -23,7 +23,10 @@ device record (the case's identify(): PCI address, kernel driver, vendor and
 device, and the DPDK PMD they imply, mlx5 or unknown) and the client VF's MTU,
 for the mlx5-only checks and the segment runs' frame bound. It then reads the
 runs and their captures; verdict() judges them (ntcp_lab_verdicts.py) and writes
-ntcp-lab.json. Helper modules are installed next to this file.
+ntcp-lab.json. Both name what dpdk_echo's METRIC t<k>_discarded counts (ntcp's
+Counters::discarded, stacks.native.DISCARDED_DEFINITION) as "discarded_definition":
+since ntcp fb2ae25 every discard, received or to be sent, wider than before.
+Helper modules are installed next to this file.
 """
 import json
 import os
@@ -33,6 +36,7 @@ import time
 
 from plugin import GuestPlugin, Server
 import stacks
+from stacks import native as stack_native
 
 import ntcp_lab_capture as capture
 import ntcp_lab_driver as driver
@@ -304,8 +308,9 @@ class NtcpLab(GuestPlugin):
             run.pop("capture")  # in its segmentation
         verdicts.save(ctx.out / SUMMARY, dict(ctx.ntcp_lab, passed=not problems, problems=problems,
                                               driver_exit_status=result["driver_exit_status"], runs=result["runs"],
-                                              **reported))
-        ctx.case_fields(auto_steering={name: r["chosen"] for name, r in reported["auto"].items()},
+                                              discarded_definition=stack_native.DISCARDED_DEFINITION, **reported))
+        ctx.case_fields(discarded_definition=stack_native.DISCARDED_DEFINITION,
+                        auto_steering={name: r["chosen"] for name, r in reported["auto"].items()},
                         isolate_handoff=reported["isolate"],
                         tso_runs={run["name"]: {k: reported["segmentation"][run["name"]][k]
                                                 for k in ("tso_queues", "segmented", "segmentation_refused")}
