@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import sys
 
-from . import boot, matrix, plan as planning
+from . import bare, boot, matrix, plan as planning
 from .privilege import invoking_user, load_manifest
 from .process import Cancelled, Failure, cancellation, require
 import stacks
@@ -75,6 +75,8 @@ def parser(root=ROOT):
     group.add_argument("--plan", action="store_true", help="print the plan and the time plan, run nothing")
     group.add_argument("--json", action="store_true", help="with --plan: the plan as JSON")
     group.add_argument("--pf", metavar="PF", help="the SR-IOV PF (interface name or PCI address) whose VFs the cases lease")
+    group.add_argument("--site", type=Path, metavar="FILE",
+                       help="run on a bare-metal site instead of VMs: its JSON (tests/harness/bare.py)")
     group.add_argument("--state", dest="matrix_state", metavar="DIR", type=Path, default=root / ".cache/stackbench-tests",
                        help="state directory: run manifests, store images, hugetlbfs mounts")
     group.add_argument("--out", dest="matrix_out", metavar="DIR", type=Path, help="results directory (new or empty)")
@@ -117,7 +119,7 @@ def matrix_args(args):
                               measure_points=args.measure_points,
                               measure_client_timestamps=args.measure_client_timestamps, profile_point=args.profile_point,
                               plan=args.plan, json=args.json,
-                              pf=args.pf, state=args.matrix_state, out=args.matrix_out, timeout=args.matrix_timeout,
+                              pf=args.pf, site=args.site, state=args.matrix_state, out=args.matrix_out, timeout=args.matrix_timeout,
                               boot_timeout=args.matrix_boot_timeout, build_timeout=args.matrix_build_timeout,
                               image_timeout=args.matrix_image_timeout, build_cores=args.matrix_build_cores)
 
@@ -138,6 +140,9 @@ def main(argv=None, root=ROOT):
         if args.command == "boot":
             with cancellation():
                 return boot.prepare(args, root)
+        if args.benchmark and args.site:
+            with cancellation():
+                return bare.prepare(matrix_args(args), root)
         if args.benchmark:
             with cancellation():
                 return matrix.prepare(matrix_args(args), root)

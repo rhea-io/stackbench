@@ -328,8 +328,9 @@ class Context:
                                          self._runner.pinned(self.cpus[cpus], list(argv)))
 
     def client_argv(self, argv, cpus=None):
-        """argv in the client namespace on the peer CPUs (or `cpus` of them)."""
-        return self._runner.in_namespace(self.client_namespace, self._runner.pinned(cpus or self.cpus["peer"], list(argv)))
+        """argv in the client namespace (on a bare-metal site: on its client node) on the peer CPUs (or
+        `cpus` of them)."""
+        return self._runner.client_argv(list(argv), cpus or self.cpus["peer"])
 
     def pinned(self, cpus, argv):
         """argv on `cpus` (CPU roles from tests/stacks), in no namespace."""

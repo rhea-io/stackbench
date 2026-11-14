@@ -29,6 +29,13 @@ CALADAN_SYSCTLS = ("vm.max_map_count=16777216", "kernel.shm_rmid_forced=1")
 COMPLETION_IRQ = re.compile(r"^\s*(\d+):.*\smlx5_comp(\d+)@pci:(\S+)\s*$")
 # A /proc/interrupts line of an mlx5 async vector: IRQ, its name, PCI address.
 ASYNC_IRQ = re.compile(r"^\s*(\d+):.*\s(mlx5_async\d+)@pci:(\S+)\s*$")
+# How the kernel driver of a bare-metal site's NIC (stacks.NICS) names its port's IRQs (/proc/interrupts' last
+# word), for the port at {pci} whose netdev is {interface}: a queue's (channel k's, the group) and the port's one
+# other vector (mlx5's async one; i40e's misc one, i40e_vsi_request_irq_msix and i40e_setup_misc_vector; ixgbe's
+# link vector, named as the netdev). i40e requests no IRQ of a vector without a queue.
+IRQ_NAMES = {"mlx5_core": (r"mlx5_comp(\d+)@pci:{pci}", r"mlx5_async\d+@pci:{pci}"),
+             "i40e": (r"i40e-{interface}-TxRx-(\d+)", r"i40e-{pci}:misc"),
+             "ixgbe": (r"{interface}-TxRx-(\d+)", r"{interface}")}
 
 
 def offloads_off(guest, interface, offloads, prefix=()):
@@ -62,10 +69,47 @@ def msi_vectors(guest, pci):
     return {int(entry.name) for entry in msi.iterdir()}
 
 
-def completion_irqs(guest, pci):
-    """The mlx5 completion IRQs of the device at <pci>, {channel: IRQ}, from
+def irq_names(driver, pci, interface):
+    """IRQ_NAMES of <driver> for the port at <pci> with netdev <interface>: (queue, other) regexes of a whole
+    IRQ name, the queue's with the channel as its group."""
+    require(driver in IRQ_NAMES, f"no IRQ naming known of driver {driver!r} (only {', '.join(IRQ_NAMES)})")
+    return tuple(re.compile(pattern.format(pci=re.escape(pci), interface=re.escape(interface or "")))
+                 for pattern in IRQ_NAMES[driver])
+
+
+def named_irqs(guest, pci, pattern):
+    """(IRQ, name, match) of each /proc/interrupts line whose action name (its last word) <pattern> matches
+    whole, each one of the MSI vectors of the device at <pci>."""
+    vectors = msi_vectors(guest, pci)
+    found = []
+    for line in guest.path("/proc/interrupts").read_text().splitlines():
+        words = line.split()
+        if len(words) < 2 or not words[0][:-1].isdecimal() or not words[0].endswith(":"):
+            continue
+        match = pattern.fullmatch(words[-1])
+        if match:
+            irq = int(words[0][:-1])
+            require(irq in vectors, f"{pci}: IRQ {irq} ({words[-1]}) is not one of its MSI vectors")
+            found.append((irq, words[-1], match))
+    return found
+
+
+def completion_irqs(guest, pci, driver="mlx5_core", interface=None):
+    """The completion (queue) IRQs of the device at <pci>, {channel: IRQ}, from
     /proc/interrupts, each one of the device's MSI vectors (its msi_irqs) and
-    their channels numbered 0 to n-1."""
+    their channels numbered 0 to n-1: mlx5's (the guest's VFs) or, on a
+    bare-metal site, its NIC driver's (IRQ_NAMES; i40e and ixgbe name them by
+    the netdev <interface>)."""
+    if driver != "mlx5_core":
+        found = {}
+        for irq, name, match in named_irqs(guest, pci, irq_names(driver, pci, interface)[0]):
+            channel = int(match.group(1))
+            require(channel not in found, f"{pci}: {name} on IRQs {found.get(channel)} and {irq}")
+            found[channel] = irq
+        require(found, f"{pci}: no {driver} queue IRQ of {interface} in /proc/interrupts")
+        require(sorted(found) == list(range(len(found))),
+                f"{pci}: completion channels {sorted(found)} are not 0 to {len(found) - 1}")
+        return found
     vectors = msi_vectors(guest, pci)
     found = {}
     for line in guest.path("/proc/interrupts").read_text().splitlines():
@@ -82,24 +126,30 @@ def completion_irqs(guest, pci):
     return found
 
 
-def pin_queue_irqs(guest, pci, cpus):
-    """Pin the completion IRQs of the device at <pci> to <cpus>, one per queue:
-    mlx5e's channel i completes on vector i, so vector k goes to
-    cpus[k % len(cpus)], those beyond the queues too (mlx5 allocates vectors
-    per CPU, not per channel). Each write is read back; any mismatch, or fewer
-    vectors than queues, fails. Returns {IRQ: {channel, cpu}}."""
-    irqs = completion_irqs(guest, pci)
+def pin_queue_irqs(guest, pci, cpus, driver="mlx5_core", interface=None):
+    """Pin the completion IRQs of the device at <pci> (completion_irqs() of
+    <driver>) to <cpus>, one per queue: mlx5e's channel i completes on vector
+    i, so vector k goes to cpus[k % len(cpus)], those beyond the queues too
+    (mlx5 allocates vectors per CPU, not per channel). Each write is read
+    back; any mismatch, or fewer vectors than queues, fails. Returns {IRQ:
+    {channel, cpu}}."""
+    irqs = completion_irqs(guest, pci, driver, interface)
     require(len(irqs) >= len(cpus), f"{pci}: {len(irqs)} completion IRQs for {len(cpus)} queues")
     pinned = {}
     for channel, irq in sorted(irqs.items()):
         cpu = cpus[channel % len(cpus)]
-        pin_irq(guest, irq, f"mlx5_comp{channel}", [cpu])
+        pin_irq(guest, irq, f"mlx5_comp{channel}" if driver == "mlx5_core" else f"{driver} channel {channel}", [cpu])
         pinned[str(irq)] = dict(channel=channel, cpu=cpu)
     return pinned
 
 
-def async_irq(guest, pci):
-    """The one mlx5 async IRQ of the device at <pci>, (IRQ, name), one of its MSI vectors."""
+def async_irq(guest, pci, driver="mlx5_core", interface=None):
+    """The one mlx5 async IRQ of the device at <pci>, (IRQ, name), one of its MSI vectors; of another
+    <driver>, its one other vector (IRQ_NAMES)."""
+    if driver != "mlx5_core":
+        found = [(irq, name) for irq, name, _ in named_irqs(guest, pci, irq_names(driver, pci, interface)[1])]
+        require(len(found) == 1, f"{pci}: {driver} other IRQs {found} in /proc/interrupts, not one")
+        return found[0]
     vectors = msi_vectors(guest, pci)
     found = [(int(match.group(1)), match.group(2)) for match in map(ASYNC_IRQ.match,
                                                                      guest.path("/proc/interrupts").read_text().splitlines())

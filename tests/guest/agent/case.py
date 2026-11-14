@@ -53,6 +53,7 @@ import threading
 import time
 import traceback
 
+import bare_node
 import observe
 import plugin as interface
 import process
@@ -163,6 +164,8 @@ class System:
         self.tracked = {}
         self.sysctls = {}
         self.caladan = None
+        # (name, function) of what a bare-metal case changed on its node, set back last at cleanup
+        self.restorers = []
 
     def path(self, text):
         return self.root / str(text).lstrip("/")
@@ -293,6 +296,13 @@ class System:
                 require(not self.is_mount(path), f"{path} is still mounted")
             except Exception as error:
                 errors.append(f"mount {path}: {error}")
+        for name, restore in reversed(self.restorers):
+            try:
+                if not stopped:
+                    raise Failure("kept: processes may remain")
+                restore()
+            except Exception as error:
+                errors.append(f"restore {name}: {error}")
         return errors
 
 
@@ -320,11 +330,16 @@ class CaseRunner:
         self.fields = {}
         self.windows, self.results = [], {}
         self.diagnostic = stacks.diagnostic(self.case.get("diagnostic"), self.stack)
+        # A bare-metal site's case (bare_node.py), None in a guest.
+        self.site = spec.get("site")
+        self.client = None
         self.record = dict(name=self.case["name"], kind=self.kind, stack=self.stack, owners=self.case["owners"],
                            native_owners=self.case["native_owners"], diagnostic=self.diagnostic, passed=False,
                            problems=[], steps={})
         if self.case.get("profile_point"):
             self.record["profile_point"] = self.case["profile_point"]
+        if self.site is not None:
+            self.record["site"] = self.site["site"]
         limitations = stacks.known_limitations(self.stack, self.diagnostic)
         if limitations:
             self.record["known_limitations"] = limitations
@@ -342,7 +357,18 @@ class CaseRunner:
             self.record["steps"][name] = round(time.monotonic() - started, 3)
 
     def identify(self):
-        """Both VFs by guest PCI address; their interfaces from sysfs."""
+        """Both VFs by guest PCI address; their interfaces from sysfs. On a bare-metal site its two
+        experiment ports by the PCI addresses and interfaces it names, once its control routes are
+        shown to leave through the control ports (bare_node.check_routes()), and its CPUs as the site
+        places them (bare_node.topology())."""
+        if self.site is not None:
+            self.client = bare_node.Client(self.system, self.site)
+            self.record["control_routes"] = bare_node.check_routes(self.system, self.site, self.client)
+            found = bare_node.identify(self.system, self.site, self.client)
+            self.record["ports"] = found
+            self.record["topology"] = bare_node.topology(self.system, self.site, self.client)
+            self.record["host_facts"] = bare_node.facts(self.system, self.site, self.client)
+            return found
         self.system.call(["modprobe", VF_DRIVER], "modprobe")
         found = {}
         for role in ("server", "client"):
@@ -366,7 +392,41 @@ class CaseRunner:
         self.record["vfs"] = found
         return found
 
+    def bare_network(self, ports):
+        """A bare-metal site's ports: the server port keeps its kernel address (the site's; checked) and
+        offloads; a Linux case gets queues = owners and their completion IRQs pinned one per owner CPU;
+        the client port gets one queue per IRQ CPU of the site, CLIENT_OFFLOADS off and its IRQs on those
+        CPUs (bare_node.setup_client()); the client reaches the server's address before any stack starts.
+        Each change is set back at cleanup. A DPDK stack's server takes a bifurcated PF's traffic from
+        the kernel only while it runs; a port the kernel cannot share is bound to vfio-pci later, in
+        the platform step (bare_node.bind_vfio())."""
+        site, server = self.site, ports["server"]["interface"]
+        address = f"{self.net['server']}/{self.net['prefix']}"
+        found = bare_node.interface_address(self.system, server)
+        require(found == [address], f"{server} has the kernel addresses {found}, not [{address}]")
+        cpus = stacks.roles(self.stack, self.case["native_owners"], site)
+        if self.stack == "linux":
+            self.record["server_channels"] = bare_node.set_server_channels(self.system, site, server,
+                                                                      self.case["native_owners"])
+            irqs = bare_node.pin_server_irqs(self.system, site, cpus["target"])
+            self.record["server_irqs"] = dict(cpus=cpus["target"], pinned=irqs["pinned"], before=irqs["before"])
+        mine, _ = self.client.connection()
+        state = bare_node.setup_client(self.system, self.client, site, CLIENT_OFFLOADS, mine)
+        self.record["client_irqs"] = {"cpus": list(site["client"]["irq_cpus"]), "pinned": state["pinned"],
+                                      "async": state["async_irqs"]}
+        self.record["client_port"] = dict(before=state["before"], control_route=state["control_route"])
+        end = time.monotonic() + REACHABLE_SECONDS
+        ping = self.client.wrap(["ping", "-c", "2", "-W", "2", self.net["server"]])
+        while self.system.status(ping, "ping", 30) != 0:
+            require(time.monotonic() < end, f"{self.net['server']} unreachable from the client node")
+            self.sleep(1)
+        self.record["reachable"] = True
+        self.record["offloads"] = dict(server=stack_platform.offload_state(self.system, server),
+                                       client=state["offloads"])
+
     def network(self, vfs):
+        if self.site is not None:
+            return self.bare_network(vfs)
         server, client = vfs["server"]["interface"], vfs["client"]["interface"]
         ns = ["ip", "netns", "exec", CLIENT_NAMESPACE]
         call = self.system.call
@@ -440,14 +500,24 @@ class CaseRunner:
         # Every stack's case: the guest kernel's TCP buffer sizes, beside which ntcp's are recorded.
         self.record["kernel_buffers"] = stack_native.kernel_buffers(self.system.root)
         record = self.record.setdefault("platform", {})
-        stack_platform.setup(self.stack, self.case["owners"], self.system, vfs["server"]["interface"],
-                             vfs["server"]["mac"], self.paths(), record)
+        if self.site is not None:
+            if self.stack in stacks.DPDK:
+                if self.site["nic"]["dpdk"] == bare_node.VFIO:
+                    bare_node.bind_vfio(self.system, self.site, record)
+                else:
+                    for module in stacks.RDMA_MODULES:
+                        self.system.call(["modprobe", module], "modprobe")
+                    record["rdma_modules"] = list(stacks.RDMA_MODULES)
+                bare_node.reserve_hugepages(self.stack, self.system, record, self.site["server"]["numa_node"])
+        else:
+            stack_platform.setup(self.stack, self.case["owners"], self.system, vfs["server"]["interface"],
+                                 vfs["server"]["mac"], self.paths(), record)
         directory = self.work / "native"
         directory.mkdir(parents=True, exist_ok=True)
         native = stack_native.configure(self.stack, self.case["owners"], directory, self.paths(),
                                         vfs["server"]["interface"], (self.spec["plugin"]["ports"] or [0])[0],
                                         self.spec.get("requirements", ()), self.diagnostic,
-                                        self.system.root / "proc/meminfo")
+                                        self.system.root / "proc/meminfo", self.site)
         self.record["native"] = native.to_json() | (dict(ntcp_rev=rev, ntcp_input=source, ntcp_mux=shim)
                                                     if self.stack == "ntcp" else {})
         return native
@@ -479,18 +549,21 @@ class CaseRunner:
         directory = self.work / "plugin"
         directory.mkdir(parents=True, exist_ok=True)
         # Each measured window's evidence: every stack's threads, CPUs and connections, ntcp's owner counters.
-        observer = observe.Observer(self.system, vfs["client"]["pci"])
+        observer = observe.Observer(self.system, vfs["client"]["pci"], self.client)
         hooks = [observe.NtcpCounters(observer, self.sleep), observer] if native.status else [observer]
         return interface.Context(
             self, case=dict(self.case, benchmark=self.spec["benchmark"]), config=self.spec["plugin"]["config"],
             paths=dict(variant=paths["variant"], roots=paths.get("roots", {}), passthru=paths.get("passthru", {})),
             ports=list(self.spec["plugin"]["ports"]), server_address=self.net["server"],
             client_address=self.net["client"], prefix=self.net["prefix"], server_interface=vfs["server"]["interface"],
-            client_interface=vfs["client"]["interface"], client_namespace=CLIENT_NAMESPACE, vfs=vfs,
-            cpus=stacks.roles(self.stack, self.case["native_owners"]), native=native.to_json(), daemon=None,
+            client_interface=vfs["client"]["interface"],
+            client_namespace=CLIENT_NAMESPACE if self.site is None else None, vfs=vfs,
+            cpus=stacks.roles(self.stack, self.case["native_owners"], self.site), native=native.to_json(), daemon=None,
             budget=self.budget, out=self.out / "case", top=self.out / "top", work=directory, load_hook=hooks)
 
     def counters(self):
+        if self.site is not None:
+            return self.client.json("stats", "--interface", self.client.port["interface"])
         text = self.system.call(["ip", "-n", CLIENT_NAMESPACE, "-j", "-s", "link", "show", "dev",
                                  self.record["vfs"]["client"]["interface"]], "client-counters")
         stats = json.loads(text)[0]["stats64"]
@@ -502,6 +575,9 @@ class CaseRunner:
         require(isinstance(server, interface.Server), "the plugin's server() must return a plugin.Server")
         require(server.cpus in ("target", "server"), f"the server's CPUs are the role target or server, not {server.cpus!r}")
         argv = self.ctx.server_argv(server.argv, server.cpus)
+        if self.site is not None:
+            # Refused before it starts unless its EAL may probe the site's server port alone.
+            self.record["eal"] = bare_node.check_eal(self.ctx.native, self.site)
         proc, log = self.system.start(argv, "server", env=self.ctx.environment(server.env), cwd=server.cwd)
         self.ctx.server = Running(proc, log)
         self.record["server"] = dict(argv=argv, pid=proc.pid, cpus=self.ctx.cpus[server.cpus])
@@ -519,7 +595,8 @@ class CaseRunner:
         client = self.record["client_irqs"]
         expected = {irq: [pin["cpu"]] for irq, pin in client["pinned"].items()}
         expected.update({irq: pin["cpus"] for irq, pin in client["async"].items()})
-        now = stack_platform.irq_affinity(self.system, expected)
+        now = (stack_platform.irq_affinity(self.system, expected) if self.site is None
+               else self.client.json("affinity", *expected))
         client["after_client"] = now
         problems += [f"client VF IRQ {irq} moved to CPUs {now[irq]} during the client phase (pinned to "
                      f"{stacks.cpu_list(cpus)})" for irq, cpus in expected.items()
@@ -617,6 +694,14 @@ class CaseRunner:
                     + "".join(f"; {reason}" for reason in self.unserved))
             self.sleep(POLL)
         self.record["steps"]["ready"] = round(time.monotonic() - started, 3)
+        started_problems = []
+        if self.site is not None:
+            started_problems, held = bare_node.started_problems(
+                self.system, self.ctx.native, self.site, self.system.session_pids(proc),
+                Path(self.ctx.server.log).read_text(errors="replace"),
+                (self.record["platform"].get("vfio") or {}).get("group"))
+            self.record["eal_started"] = dict(problems=started_problems, **(held or {}))
+            require(not started_problems, "; ".join(started_problems))
         before = self.counters()
         with SocketSampler(self.system, lambda: self.ctx.server.proc) as sampler:
             result = self.step("client", self.plugin.client, self.ctx)
@@ -688,6 +773,13 @@ class CaseRunner:
 
     def in_namespace(self, namespace, argv):
         return self.system.in_namespace(namespace, argv)
+
+    def client_argv(self, argv, cpus):
+        """plugin.Context.client_argv: in the client namespace, or on a bare-metal site's client node,
+        on `cpus` (the client node's)."""
+        if self.site is not None:
+            return self.client.wrap(self.system.pinned(cpus, list(argv)))
+        return self.system.in_namespace(self.ctx.client_namespace, self.system.pinned(cpus, list(argv)))
 
     def pinned(self, cpus, argv):
         return self.system.pinned(cpus, argv)
@@ -835,7 +927,8 @@ def main(spec_path, caladan=None):
     spec = json.loads(Path(spec_path).read_text())
     out = Path(spec.get("out", GUEST_OUT))
     (out / "guest/logs").mkdir(parents=True, exist_ok=True)
-    os.sched_setaffinity(0, {stacks.OBSERVER})
+    site = spec.get("site")
+    os.sched_setaffinity(0, {stacks.OBSERVER if site is None else site["server"]["observer_cpu"]})
     seconds = spec["timeouts"]["guest"]
     commands = process.Commands(out / "guest/logs", time.monotonic() + seconds)
     runner = CaseRunner(spec, System(commands, caladan=caladan), None, out)

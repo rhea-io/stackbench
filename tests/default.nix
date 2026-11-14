@@ -26,6 +26,13 @@ let
     kmod = pkgs.kmod;
   };
 
+  # A bare-metal site's tools (tests/harness/bare.py): PATH of the case phase on its server node and
+  # of tests/guest/agent/remote.py on both nodes, whose own tools are never used.
+  bareTools = pkgs.buildEnv {
+    name = "stackbench-bare-tools";
+    paths = with pkgs; [ bash coreutils findutils gnugrep gnutar iproute2 ethtool util-linux procps iputils kmod openssh linuxptp pciutils ];
+  };
+
   # The guest's flamegraph tools beside the guest system's perf (tests/guest/agent/profiling.py),
   # a root of the cases that record a flamegraph.
   profileTools = pkgs.runCommand "stackbench-profile-tools" { } ''
@@ -68,7 +75,7 @@ let
   };
 in
 {
-  inherit defaultKernel hostTools selftest smoke profileTools;
+  inherit defaultKernel hostTools bareTools selftest smoke profileTools;
   benchmarks = plugins;
   kernels = lib.mapAttrs (_: kp: kp.kernel.version) kernelPackages;
   agent = guest.agent;

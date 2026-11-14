@@ -4,6 +4,7 @@ caladan-modules  load Caladan's fake_idle and ksched from a module root built fo
                  this kernel, check that both are live and /dev/ksched opens, then
                  unload both and check that they are gone. Writes a JSON report.
 case             one matrix case from its spec (case.py).
+remote           a bare-metal site's node side of a case and its transfers (remote.py).
 """
 import argparse
 import json
@@ -153,6 +154,9 @@ def main(argv=None):
     phase = phases.add_parser("case")
     phase.add_argument("--spec", type=Path, required=True, help="case spec (JSON) written by the host")
     phase.set_defaults(handler=lambda args: __import__("case").main(args.spec, caladan=Caladan))
+    phase = phases.add_parser("remote", add_help=False)
+    phase.add_argument("rest", nargs=argparse.REMAINDER, help="remote.py's op and its arguments")
+    phase.set_defaults(handler=lambda args: __import__("remote").main(args.rest))
     args = parser.parse_args(argv)
     return args.handler(args)
 

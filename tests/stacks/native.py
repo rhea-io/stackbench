@@ -36,7 +36,7 @@ from pathlib import Path
 import re
 import time
 
-from . import (BROADCAST, CLIENT_ADDRESS, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, NETMASK, NTCP_NO_AUTOCORK,
+from . import (BROADCAST, CLIENT_ADDRESS, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, NETMASK, NICS, NTCP_NO_AUTOCORK,
                NTCP_OWNER_RESIDENCE, OWNERS_ON_EAL_LCORES, PREFIX, REQUIREMENTS, SERVER_ADDRESS, SERVER_PCI, STACKS, StackError, cpu_list,
                daemon_cpus, diagnostic as stack_diagnostic, known, native_owners, require,
                requirements as declared_requirements, roles)
@@ -275,6 +275,9 @@ NTCP_RESIDENCE_QUANTILES = (("p50_ns", 50), ("p99_ns", 99))
 # default, its main lcore alone, and one per owner, which OWNERS_ON_EAL_LCORES configures.
 NTCP_LCORES = "main"
 NTCP_OWNER_LCORES = "owners"
+# The device arguments the shim gives its port without a "devargs" (config.rs DEFAULT_DEVARGS): mlx5's DV flow
+# engine. A bare-metal site's ntcp.json names its NIC's (stacks.NICS).
+NTCP_DEVARGS = "dv_flow_en=1"
 # The seconds the owners have to answer a counter snapshot request; they look
 # for it every 10 ms of their drives (stacks/ntcp/src/status.rs).
 NTCP_SNAPSHOT_SECONDS = 5
@@ -423,6 +426,171 @@ def ix_tcp(config):
     )
 
 
+def site_network(site):
+    """(server PCI, server address, client address, prefix) of the guest (site None) or of a bare-metal
+    site's experiment ports."""
+    if site is None:
+        return SERVER_PCI, SERVER_ADDRESS, CLIENT_ADDRESS, PREFIX
+    return site["server"]["pci"], site["server"]["address"], site["client"]["address"], site["prefix"]
+
+
+# EAL's options that pick the devices it probes (lib/eal/common/eal_common_options.c): -a (allow),
+# -b (block) and the legacy -w as short options (also after its argument-less -v and -h in one
+# cluster, "-va..."), and these long ones, which getopt_long also takes abbreviated ("--al").
+EAL_DEVICE_SHORT = "abw"
+EAL_FLAGS_SHORT = "vh"
+EAL_DEVICE_LONG = ("allow", "block", "vdev", "no-pci", "pci-whitelist", "pci-blacklist")
+PCI_ADDRESS = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
+
+
+def same_device(pci, other):
+    """Whether PCI addresses <pci> and <other> are functions of one device (domain, bus and device alike)."""
+    return pci.rpartition(".")[0] == other.rpartition(".")[0]
+
+
+def check_eal_devices(argv, pci, what, devargs=None, control=None):
+    """Refuses an EAL argument vector <argv> (<what> names it) that does not give EAL exactly one
+    device, the PCI address <pci>: one `-a <pci>[,devargs]`, as a separate argument, and no other
+    option that picks devices (EAL_DEVICE_SHORT, EAL_DEVICE_LONG, abbreviated or with an attached
+    value). EAL without -a probes every device it finds; on a bifurcated mlx5 port a DPDK process
+    takes the port's traffic from the kernel. With <devargs> (a site's NIC's, stacks.NICS; "" for
+    none) the -a value must be exactly <pci> with them. With <control> (the PCI address of the node's
+    control port, which carries its ssh) no argument may name any function of that device, nor may
+    <pci> be one. Returns the -a value."""
+    require(PCI_ADDRESS.fullmatch(pci or ""), f"{what}: {pci!r} is not a PCI address")
+    args, devices, forbidden = list(argv), [], []
+    require(all(isinstance(arg, str) for arg in args), f"{what}: {args!r} is not a list of strings")
+    if control is not None:
+        require(PCI_ADDRESS.fullmatch(control), f"{what}: control port {control!r} is not a PCI address")
+        named = sorted({found for arg in args for found in PCI_ADDRESS.findall(arg) if same_device(found, control)}
+                       | ({pci} if same_device(pci, control) else set()))
+        require(not named, f"{what}: EAL arguments name {named}, a function of the control port's device {control}")
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "-a":
+            require(index + 1 < len(args), f"{what}: -a without a device")
+            devices.append(args[index + 1])
+            index += 2
+            continue
+        if arg.startswith("--"):
+            name = arg[2:].partition("=")[0]
+            if name and any(option.startswith(name) for option in EAL_DEVICE_LONG):
+                forbidden.append(arg)
+        elif arg.startswith("-") and arg[1:].lstrip(EAL_FLAGS_SHORT)[:1] in tuple(EAL_DEVICE_SHORT):
+            forbidden.append(arg)
+        index += 1
+    require(not forbidden, f"{what}: EAL arguments {forbidden} pick devices beside the one -a {pci}")
+    require(len(devices) == 1, f"{what}: {len(devices)} -a arguments {devices}, not exactly one -a {pci}")
+    device = devices[0].partition(",")[0]
+    require(device == pci, f"{what}: EAL may probe {device!r}, not {pci}")
+    if devargs is not None:
+        expected = f"{pci},{devargs}" if devargs else pci
+        require(devices[0] == expected, f"{what}: -a {devices[0]!r}, not {expected!r} (the NIC's device arguments)")
+    return devices[0]
+
+
+def ntcp_eal_argv(config):
+    """The arguments the ntcp-mux shim hands EAL for its parsed ntcp.json <config> (stacks/ntcp/src/dpdk.rs
+    eal_args): the device with its devargs (NTCP_DEVARGS, mlx5's DV flow engine, unless the configuration names
+    them; none if empty), --in-memory, the lcores ("main": lcore 0 on cpus[0]; "owners": lcore i on cpus[i]),
+    then the configuration's eal_args."""
+    cpus = config["cpus"]
+    lcores = (f"0@{cpus[0]}" if config.get("lcores", NTCP_LCORES) == NTCP_LCORES
+              else ",".join(f"{lcore}@{cpu}" for lcore, cpu in enumerate(cpus)))
+    devargs = config.get("devargs", NTCP_DEVARGS)
+    device = f"{config['pci']},{devargs}" if devargs else config["pci"]
+    return ["-a", device, "--in-memory", f"--lcores={lcores}", *config.get("eal_args", [])]
+
+
+def ix_eal_argv(config):
+    """The arguments IX hands EAL for its parsed ix.cfg <config> (parse_ix_cfg()), as stacks/ix
+    dp/core/dpdk.c:129-145 dpdk_init builds them (one of IX_SOURCE_FILES): its cpu list and its first
+    device, CFG.ethdev[0] (a `devices` of more than one PCI address is refused)."""
+    devices = config["devices"]
+    require(PCI_ADDRESS.fullmatch(devices), f"ix.cfg devices {devices!r} is not one PCI address")
+    return ["./ix", "-l", ",".join(map(str, config["cpu"])), "-a", devices, "--iova-mode=pa"]
+
+
+def eal_argv(native):
+    """The EAL argument vector of a DPDK stack's server for its Native <native> (to_json() form), read
+    back from the configuration files configure() wrote; None for a stack whose server starts no EAL of
+    its own (Linux)."""
+    files = {Path(path).name: Path(path) for path in native["files"]}
+    if native["stack"] == "ntcp":
+        return ntcp_eal_argv(json.loads(files["ntcp.json"].read_text()))
+    if native["stack"] == "ix":
+        return ix_eal_argv(parse_ix_cfg(files["ix.cfg"].read_text()))
+    require(native["stack"] == "linux", f"no EAL argument vector known for {native['stack']}")
+    return None
+
+
+# IX's log line of the EAL arguments it gives (stacks/ix dp/core/dpdk.c:142).
+IX_EAL_LOG = re.compile(r"dpdk: given cores (\S+), given devices (\S+)")
+
+
+def started_eal_problems(native, status, log_text, pci, devargs=None, control=None):
+    """What a started DPDK server says of the EAL it initialized, against the argument vector
+    configure()'s files give it (eal_argv()) and the one device <pci> (with <devargs>, never a function of
+    <control>'s device: check_eal_devices()): ntcp's status file names its arguments ("eal_args"), IX logs
+    its cores and device (IX_EAL_LOG). Problems, none for Linux."""
+    expected = eal_argv(native)
+    if expected is None:
+        return []
+    if native["stack"] == "ntcp":
+        found = (status or {}).get("eal_args")
+        if found != expected:
+            return [f"ntcp's status names EAL arguments {found}, not {expected}"]
+        check_eal_devices(found, pci, "ntcp's EAL arguments (status file)", devargs, control)
+        return []
+    logged = IX_EAL_LOG.findall(log_text)
+    if logged != [(expected[2], expected[4])]:
+        return [f"IX logged EAL cores and devices {logged}, not [{(expected[2], expected[4])}]"]
+    return []
+
+
+def vfio_groups(proc, pids):
+    """The VFIO groups (/dev/vfio/<N>) processes <pids> hold open, from their /proc/<pid>/fd: {pid: [N]}."""
+    found = {}
+    for pid in pids:
+        try:
+            descriptors = list((Path(proc) / str(pid) / "fd").iterdir())
+        except FileNotFoundError:
+            continue
+        held = set()
+        for descriptor in descriptors:
+            try:
+                target = Path(descriptor.readlink())
+            except OSError:
+                continue
+            if target.parent == Path("/dev/vfio") and target.name.isdecimal():
+                held.add(target.name)
+        found[pid] = sorted(held, key=int)
+    return found
+
+
+def uverbs_devices(proc, sys, pids):
+    """The PCI devices whose RDMA verbs (/dev/infiniband/uverbs<N>) processes <pids> hold open, from
+    their /proc/<pid>/fd and /sys/class/infiniband_verbs/uverbs<N>/device: {pid: [PCI address]}."""
+    found = {}
+    for pid in pids:
+        held = set()
+        try:
+            descriptors = list((Path(proc) / str(pid) / "fd").iterdir())
+        except FileNotFoundError:
+            continue
+        for descriptor in descriptors:
+            try:
+                target = Path(descriptor.readlink())
+            except OSError:
+                continue
+            if target.parent == Path("/dev/infiniband") and target.name.startswith("uverbs"):
+                device = Path(sys) / "class/infiniband_verbs" / target.name / "device"
+                held.add(device.resolve().name)
+        found[pid] = sorted(held)
+    return found
+
+
 @dataclass
 class Daemon:
     stack: str
@@ -516,7 +684,7 @@ def ntcp_memory(meminfo):
 
 
 def configure(stack, owners, out, paths, server_interface, port, requirements=(), diagnostic=None,
-              meminfo=None):
+              meminfo=None, site=None):
     """The native configuration of <stack> for <owners> owners (a refusal case's
     count is clamped to the supported one: the server must refuse by itself),
     written into <out>. <paths> holds the variant's passthru store paths
@@ -525,7 +693,10 @@ def configure(stack, owners, out, paths, server_interface, port, requirements=()
     plugin's workload requirements (stacks.REQUIREMENTS names), <diagnostic>
     the run's diagnostic (stacks.DIAGNOSTICS, None: none), refused for a
     stack it does not apply to. ntcp's buffers are sized from the memory of
-    the guest whose /proc/meminfo is <meminfo> (ntcp_memory(); None: MEMINFO)."""
+    the guest whose /proc/meminfo is <meminfo> (ntcp_memory(); None: MEMINFO).
+    On a bare-metal <site> (stacks.site_roles()) the server's port, addresses
+    and CPUs are the site's, and only stacks.BARE_STACKS configure."""
+    server_pci, server_address, client_address, prefix = site_network(site)
     diagnostic = stack_diagnostic(diagnostic, stack)
     missing = unmet(stack, requirements)
     require(not missing, f"{stack} is not shown to meet the workload's requirements: "
@@ -534,7 +705,8 @@ def configure(stack, owners, out, paths, server_interface, port, requirements=()
     workers = native_owners(stack, owners)
     out = Path(out)
     runtime = paths.get("backendLibs")
-    cpus = cpu_list(roles(stack, workers)["target"])
+    target = (roles(stack, workers) if site is None else roles(stack, workers, site))["target"]
+    cpus = cpu_list(target)
     native = Native(stack=stack, owners=workers, kernel_address=stack == "linux",
                     requirements=declared_requirements(requirements), settings=settings, diagnostic=diagnostic,
                     met=met(stack, requirements))
@@ -552,10 +724,10 @@ def configure(stack, owners, out, paths, server_interface, port, requirements=()
 
     if stack == "ix":
         # IX reads no port from its configuration; the line names the plugin's.
-        config = write("ix.cfg", f'''host_addr="{SERVER_ADDRESS}/{PREFIX}"
-gateway_addr="{CLIENT_ADDRESS}"
+        config = write("ix.cfg", f'''host_addr="{server_address}/{prefix}"
+gateway_addr="{client_address}"
 port={port}
-devices="{SERVER_PCI}"
+devices="{server_pci}"
 cpu=[{cpus}]
 batch=64
 loader_path="/lib64/ld-linux-x86-64.so.2"
@@ -567,7 +739,7 @@ tx_descriptor=1024
 maximum_flow={IX_MAXIMUM_FLOW}
 ''')
         values = parse_ix_cfg(Path(config).read_text())
-        ix_owner_cpus(values["cpu"], roles(stack, workers)["target"])
+        ix_owner_cpus(values["cpu"], target)
         native.ix = dict(config=values, tcp=ix_tcp(values))
         native.args = ["--config", config]
     elif stack == "mtcp":
@@ -631,11 +803,13 @@ gateway={CLIENT_ADDRESS}
         native.lcores = shim.get("lcores", NTCP_LCORES)
         native.memory = ntcp_memory(meminfo or MEMINFO)
         config = write("ntcp.json", json.dumps(dict(
-            io="dpdk", pci=SERVER_PCI, address=SERVER_ADDRESS, owners=workers, prefix_len=PREFIX,
-            gateway=CLIENT_ADDRESS, mtu=1500, cpus=roles(stack, workers)["target"],
+            io="dpdk", pci=server_pci, address=server_address, owners=workers, prefix_len=prefix,
+            gateway=client_address, mtu=1500, cpus=target,
             max_connections=NTCP_MAX_CONNECTIONS, status=native.status, memory_bytes=native.memory["memory_bytes"])
             | (dict(residence=True) if native.residence else {})
             | ({} if native.autocorking else dict(autocorking=False))
+            | (dict(devargs=NICS[site["nic"]["driver"]]["devargs"], eal_args=list(NICS[site["nic"]["driver"]]["eal_args"]))
+               if site is not None else {})
             | shim) + "\n")
         native.env["NTCP_MUX_CONFIG"] = config
     elif stack == "gvisor":

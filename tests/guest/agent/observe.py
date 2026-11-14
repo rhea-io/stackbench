@@ -99,6 +99,17 @@ none but more than ARP_ALLOWANCE frames, is flagged.
 
 Every read is in the case phase, which runs on the observer CPU, and `ss` runs pinned
 there: nothing runs on the server or peer CPUs, nothing on the server's path.
+
+On a bare-metal site (bare_node.py) the client is another node: its /proc/stat, schedstat,
+interrupts and nstat come from one remote snapshot at each boundary (remote.py snapshot), the
+load CPUs' times as the window's "client_cpus" (the client node's CPU numbers), and `ss` runs
+there pinned to the client node's observer CPU. Each window also records the foreign threads
+(bare_node.foreign(), "foreign"): on the server node those outside the server's processes that ran on
+its owner CPUs or their SMT siblings; on the client node those outside Xylem
+that ran on the load CPUs. They take the place of a guest's host intrusion. The client port's
+counters grown over the window give how much of the link it used (link_utilisation(), the window's
+"link", at the site's speed): either direction at least LINK_BOUND of it marks the point link_bound
+(and link_utilisation), in either mode, a deviation of kind "link_bound" apart from client_bound.
 """
 import os
 from pathlib import Path
@@ -107,6 +118,7 @@ from signal import SIGKILL
 import threading
 import time
 
+import bare_node
 import load
 from process import require
 import stacks
@@ -144,6 +156,13 @@ RUN_DELAY_BOUND = 0.05
 # thread runs pinned to a CPU of its own (load.load_threads()), whose run queue's delay /proc/schedstat counts.
 RUN_DELAY_SOURCE = ("/proc/schedstat cpu<N> run_delay (field 8) of the load thread's CPU: the time every task "
                     "of its run queue waited, the load thread's and any other's queued there (e.g. ksoftirqd)")
+# The client port's counters a bare-metal site's window grows (remote.link_stats()), for link_utilisation().
+LINK_COUNTERS = ("rx_bytes", "rx_packets", "tx_bytes", "tx_packets")
+# What each Ethernet frame takes on the wire beyond the bytes a netdev counts of it (from its MAC header, without
+# the FCS): the preamble and start delimiter (8), the FCS (4) and the interframe gap (12).
+WIRE_OVERHEAD_BYTES = 24
+# The share of the link's speed either direction must carry in a window to mark it link_bound.
+LINK_BOUND = 0.9
 # The frames an owner without connections may take in one window: ARP (always queue 0).
 ARP_ALLOWANCE = 16
 # ntcp counters that, grown in a window, invalidate its point; refusals do too.
@@ -220,16 +239,19 @@ def nstat(text, required=NSTAT_REQUIRED):
     return found
 
 
-def interrupts(text, pci):
+def interrupts(text, pci, irqs=None):
     """The IRQs of the device at `pci` in /proc/interrupts `text`: {irq: dict(name, counts:
-    {cpu: interrupts})}."""
+    {cpu: interrupts})}; those named <...>@pci:<pci> (mlx5's), or with `irqs` those IRQ numbers (the
+    device's MSI vectors, whatever its driver names them)."""
     lines = text.splitlines()
     cpus = [int(word[3:]) for word in lines[0].split()]
     require(cpus and all(word.startswith("CPU") for word in lines[0].split()), "/proc/interrupts: no CPU header")
     found = {}
     for line in lines[1:]:
         words = line.split()
-        if not words or not words[0][:-1].isdecimal() or not words[-1].endswith(f"@pci:{pci}"):
+        if not words or not words[0][:-1].isdecimal():
+            continue
+        if not (words[-1].endswith(f"@pci:{pci}") if irqs is None else words[0][:-1] in irqs):
             continue
         counts = words[1:1 + len(cpus)]
         require(all(c.isdecimal() for c in counts), f"/proc/interrupts: unreadable line {line!r}")
@@ -292,14 +314,34 @@ def busy(ticks, schedstat, seconds, ticks_per_second):
 def run_delays(fields, cpus):
     """How long each load thread (one per CPU of `cpus`, in order: load_threads()) waited to run over the window
     of Observer.end()'s `fields`: [dict(thread, cpu, run_delay_ns, share)], its CPU's run queue delay
-    (RUN_DELAY_SOURCE) and its share of the window; both None where /proc/schedstat was not read."""
+    (RUN_DELAY_SOURCE; on a bare-metal site the client node's, its "client_cpus") and its share of the window;
+    both None where /proc/schedstat was not read."""
     rows = []
     for thread, cpu in enumerate(cpus):
-        schedstat = fields["cpus"][str(cpu)]["schedstat"]
+        schedstat = fields.get("client_cpus", fields["cpus"])[str(cpu)]["schedstat"]
         delay = None if schedstat is None else schedstat["run_delay_ns"]
         share = delay / (fields["seconds"] * 1e9) if delay is not None and fields["seconds"] > 0 else None
         rows.append(dict(thread=thread, cpu=cpu, run_delay_ns=delay, share=share))
     return rows
+
+
+def link_utilisation(counters, seconds, speed_mbps):
+    """How much of the link a window used, from the client port's grown LINK_COUNTERS `counters` over `seconds`
+    at the site's `speed_mbps` (refused unless a positive integer: a site's speed is never guessed): per
+    direction (the client port's rx and tx) its wire bits per second, each frame's bytes and WIRE_OVERHEAD_BYTES,
+    and its share of the speed; `utilisation` the larger share and `bound` whether it is at least LINK_BOUND.
+    Whatever the payload sizes (masstree's, h2o's 16 KiB bodies, SPDK's 64 KiB I/O), the same frames count."""
+    require(type(speed_mbps) is int and speed_mbps > 0, f"the link speed {speed_mbps!r} is not a speed in Mb/s")
+    require(seconds > 0, f"a window of {seconds} s")
+    directions = {}
+    for direction in ("rx", "tx"):
+        frames, octets = counters[f"{direction}_packets"], counters[f"{direction}_bytes"]
+        require(frames >= 0 and octets >= 0, f"the client port's {direction} counters went back: {counters}")
+        bits = (octets + WIRE_OVERHEAD_BYTES * frames) * 8 / seconds
+        directions[direction] = dict(wire_bits_per_second=bits, utilisation=bits / (speed_mbps * 1e6))
+    utilisation = max(row["utilisation"] for row in directions.values())
+    return dict(speed_mbps=speed_mbps, overhead_bytes_per_frame=WIRE_OVERHEAD_BYTES, threshold=LINK_BOUND,
+                directions=directions, utilisation=utilisation, bound=utilisation >= LINK_BOUND)
 
 
 def client_bound(client):
@@ -459,13 +501,17 @@ class Observer(load.StackHook):
     session_pids, call, start, wait, signal, in_namespace, pinned)."""
     key = "observe"
 
-    def __init__(self, system, client_pci):
-        self.system, self.client_pci = system, client_pci
+    def __init__(self, system, client_pci, client=None):
+        # `client`: a bare-metal site's client node (bare_node.Client), None in a guest
+        self.system, self.client_pci, self.client = system, client_pci, client
         # The connections per owner of each window, None if unknown, for NtcpCounters.
         self.placements = {}
 
     def observer_argv(self, ctx, argv):
-        """`argv` in the client namespace on the observer CPU."""
+        """`argv` in the client namespace on the observer CPU (on a bare-metal site: on the client
+        node's observer CPU)."""
+        if self.client is not None:
+            return self.client.wrap(self.system.pinned([self.client.site["client"]["observer_cpu"]], list(argv)))
         return self.system.in_namespace(ctx.client_namespace, self.system.pinned(ctx.cpus["observer"], list(argv)))
 
     def server_nstat(self, ctx, window, phase):
@@ -478,6 +524,8 @@ class Observer(load.StackHook):
         return nstat(self.system.call(argv, f"{window}-server-nstat-{phase}", NSTAT_SECONDS), SERVER_NSTAT_REQUIRED)
 
     def sample(self, ctx, window, phase):
+        if self.client is not None:
+            return self.bare_sample(ctx, window, phase)
         cpus = sorted(set(ctx.cpus["target"]) | set(ctx.cpus["server"]) | set(ctx.cpus["peer"]))
         started = time.monotonic()
         stat = self.system.path("/proc/stat").read_text()
@@ -494,6 +542,51 @@ class Observer(load.StackHook):
                                                                if require(cpu in schedstats, f"/proc/schedstat has no "
                                                                           f"cpu{cpu}") is None},
                     irqs=irqs, threads=found, nstat=counters, server_nstat=server)
+
+    def bare_sample(self, ctx, window, phase):
+        """sample() on a bare-metal site: the server node's CPUs and threads here, the client node's
+        through one remote snapshot; every thread of both nodes for the foreign threads."""
+        cpus = sorted(set(ctx.cpus["target"]) | set(ctx.cpus["server"]))
+        started = time.monotonic()
+        stat = self.system.path("/proc/stat").read_text()
+        version, schedstats = schedstat(self.system.path("/proc/schedstat").read_text())
+        found = threads(self.system.proc, self.system.session_pids(ctx.server.proc))
+        everything = bare_node.remote.all_threads(self.system.proc)
+        remote = self.client.json("snapshot", "--pci", self.client_pci, "--interface", self.client.port["interface"])
+        irqs = interrupts(remote["interrupts"], self.client_pci, set(remote["affinity"]))
+        for irq, record in irqs.items():
+            record["affinity"] = remote["affinity"][str(irq)]
+        peer = list(ctx.cpus["peer"])
+        client_version, client_schedstats = schedstat(remote["schedstat"])
+        return dict(monotonic=started, cpus=cpu_times(stat, cpus), schedstat_version=version,
+                    schedstat=None if schedstats is None else {cpu: schedstats[cpu] for cpu in cpus},
+                    client_cpus=cpu_times(remote["stat"], peer), client_schedstat_version=client_version,
+                    client_schedstat=None if client_schedstats is None else {cpu: client_schedstats[cpu]
+                                                                             for cpu in peer},
+                    irqs=irqs, threads=found, nstat=nstat(remote["nstat"]), all_threads=everything,
+                    client_threads=remote["threads"], client_realtime=remote["realtime"], client_link=remote["link"],
+                    server_nstat=self.server_nstat(ctx, window, phase))
+
+    def bare_end(self, ctx, before, after, fields):
+        """The client node's load CPU times and both nodes' foreign threads of a bare-metal window."""
+        client = {str(cpu): {name: ticks[name] - before["client_cpus"][cpu][name] for name in CPU_FIELDS}
+                  for cpu, ticks in after["client_cpus"].items()}
+        both = before["client_schedstat"] is not None and after["client_schedstat"] is not None
+        for cpu, row in client.items():
+            row["schedstat"] = {name: value - before["client_schedstat"][int(cpu)][name]
+                                for name, value in after["client_schedstat"][int(cpu)].items()} if both else None
+        fields["client_cpus"] = client
+        fields["link"] = dict(speed_mbps=self.client.site["nic"]["speed_mbps"], port=self.client.port["interface"],
+                              counters={name: after["client_link"][name] - before["client_link"][name]
+                                        for name in LINK_COUNTERS})
+        server = bare_node.siblings(self.system, ctx.cpus["target"])
+        mine = set(self.system.session_pids(ctx.server.proc)) | {os.getpid()}
+        fields["foreign"] = dict(
+            server=bare_node.foreign(before["all_threads"], after["all_threads"], server, mine),
+            client=bare_node.foreign(before["client_threads"], after["client_threads"], list(ctx.cpus["peer"]),
+                                bare_node.load_pids(after["client_threads"]) | bare_node.load_pids(before["client_threads"])),
+            client_skew_seconds=round(after["client_realtime"] - before["client_realtime"]
+                                      - (after["monotonic"] - before["monotonic"]), 6))
 
     def begin(self, ctx, window):
         output = Path(ctx.work) / f"{window}-ss.txt"
@@ -558,6 +651,8 @@ class Observer(load.StackHook):
                       client_irqs=irqs, client_tcp=dict(counters=counters), server_tcp=server_tcp,
                       server_tcp_unknown=server_unknown, client=dict(peer=list(ctx.cpus["peer"])),
                       server=dict(cpus=list(ctx.cpus["server"]), target=list(ctx.cpus["target"])))
+        if self.client is not None:
+            self.bare_end(ctx, before, after, fields)
         return fields, problems
 
     def complete(self, fields, point):
@@ -591,19 +686,31 @@ class Observer(load.StackHook):
         closed = point["mode"] == load.CLOSED_LOOP
         client.update(load=list(point["load_threads"]["cpus"]),
                       threshold=CLIENT_BOUND if closed else None)
-        client["cpus"] = {str(cpu): busy(fields["cpus"][str(cpu)], fields["cpus"][str(cpu)]["schedstat"],
+        # On a bare-metal site the load CPUs are the client node's (Observer.bare_end()).
+        load_cpus = fields.get("client_cpus", fields["cpus"])
+        client["cpus"] = {str(cpu): busy(load_cpus[str(cpu)], load_cpus[str(cpu)]["schedstat"],
                                          fields["seconds"], fields["clock_ticks_per_second"])
                           for cpu in client["load"]}
         client["run_delay"] = dict(threshold=RUN_DELAY_BOUND if closed else None, source=RUN_DELAY_SOURCE,
                                    threads=run_delays(fields, client["load"]))
         fields["placement"], marks = placed(fields, point)
         marks.update(cpu_marks)
+        # On a bare-metal site (Observer.bare_end()): whether the window used up the link, either mode, a mark of
+        # its own beside client_bound.
+        link = []
+        if "link" in fields:
+            fields["link"].update(link_utilisation(fields["link"]["counters"], fields["seconds"],
+                                                   fields["link"]["speed_mbps"]))
+            marks.update(link_bound=fields["link"]["bound"], link_utilisation=fields["link"]["utilisation"])
+            if fields["link"]["bound"]:
+                link.append(dict(phase="window", kind="link_bound", utilisation=fields["link"]["utilisation"],
+                                 speed_mbps=fields["link"]["speed_mbps"]))
         if not closed:
             client.update(bound=None, rules=None)
-            return fields, marks, []
+            return fields, marks, link
         bound = client_bound(client)
         client.update(bound=bool(bound), rules=sorted({rule for row in bound for rule in row["rules"]}))
-        return fields, dict(client_bound=bool(bound), **marks), bound
+        return fields, dict(client_bound=bool(bound), **marks), bound + link
 
 
 def server_cpu(fields, completed):

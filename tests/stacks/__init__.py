@@ -261,15 +261,18 @@ def kernel_params(stack):
     return tuple(params)
 
 
-def roles(stack, owners):
+def roles(stack, owners, site=None):
     """CPU roles in the 17-vCPU guest: target (the server's owners), helper (the
     stack's daemon), peer (clients, in the client namespace), observer (the
     agent, the case phase, perf), and server: every CPU but the peer, observer
     and helper ones, the owners among them, for a server that also runs work
     of its own beside its owners (plugin.Server cpus="server", e.g. TF
     Serving's compute pools; benchmarks/tensorflow-serving/tests/tfs_live.py
-    cpu_budget at fd8ed93c)."""
+    cpu_budget at fd8ed93c). On a bare-metal `site` (site_roles()) the roles
+    of its two nodes instead."""
     known(stack)
+    if site is not None:
+        return site_roles(stack, owners, site)
     if stack == "caladan":
         target, helper = list(range(2, owners + 2)), [0, 1]
     elif stack == "tas":
@@ -296,3 +299,42 @@ def daemon_cpus(stack, owners):
 
 def cpu_list(cpus):
     return ",".join(map(str, cpus))
+
+
+# A bare-metal site (tests/harness/bare.py, `run.py --site`): the server's case phase runs on one
+# node as root, the load on another, each over its experiment port, a PF the site names by PCI
+# address and interface (never found by enumerating devices). Only these stacks run there: Linux
+# on the PF's netdev, ntcp and IX through DPDK on the PF (NICS: bifurcated, or bound to vfio-pci
+# for the case), whose EAL may probe that one device alone (native.check_eal_devices()).
+BARE_STACKS = ("linux", "ntcp", "ix")
+# The experiment NICs a site may have, by their kernel driver (the site's nic.driver): how a DPDK stack's server
+# takes the port ("dpdk": "bifurcated", mlx5's, where the kernel keeps the netdev beside DPDK's flows, or
+# "vfio-pci", where the port is bound to vfio-pci for the case and back to its driver after, the kernel without it
+# meanwhile), the device arguments EAL's -a gives it ("devargs": mlx5's DV flow engine; none for the Intel PMDs: i40e
+# takes no dv_flow_en and would ignore it), the ethdev driver DPDK serves it with ("pmd", rte_eth_dev_info's name),
+# and whether it timestamps every frame it receives in hardware (Xylem's hardware timestamps, ntcp's residence
+# diagnostic: mlx5 does; i40e and ixgbe timestamp PTP frames only, DPDK's i40e and ixgbe guides, the kernel's
+# i40e_ptp.c / ixgbe_ptp.c rx_filter HWTSTAMP_FILTER_PTP_V2_EVENT at most).
+# "eal_args" are EAL arguments ntcp's EAL takes on the NIC: i40e's init log at info, whose line of the firmware and
+# admin queue API versions (i40e_ethdev.c eth_i40e_dev_init, "FW %d.%d API %d.%d NVM ...") the server log keeps.
+NICS = {"mlx5_core": dict(dpdk="bifurcated", devargs="dv_flow_en=1", pmd="mlx5_pci", hardware_timestamps=True,
+                          eal_args=()),
+        "i40e": dict(dpdk="vfio-pci", devargs="", pmd="net_i40e", hardware_timestamps=False,
+                     eal_args=("--log-level=pmd.net.i40e.init:info",)),
+        "ixgbe": dict(dpdk="vfio-pci", devargs="", pmd="net_ixgbe", hardware_timestamps=False, eal_args=())}
+
+
+def site_roles(stack, owners, site):
+    """The CPU roles of a case on bare-metal `site` (its JSON: server owner_cpus and observer_cpu,
+    client load_cpus): target the first <owners> owner CPUs (one per physical core, their SMT
+    siblings left idle), server those same CPUs (every application thread stays on the owners'
+    CPUs), no helper, peer the client node's load CPUs and observer the server node's observer CPU.
+    Peer CPUs are the client node's, every other role the server node's."""
+    require(stack in BARE_STACKS, f"{stack} does not run on bare-metal site {site.get('site')!r} "
+            f"(only {', '.join(BARE_STACKS)})")
+    owner_cpus, peer = list(site["server"]["owner_cpus"]), list(site["client"]["load_cpus"])
+    require(type(owners) is int and 1 <= owners <= len(owner_cpus),
+            f"{owners} owners on site {site.get('site')!r}, which has {len(owner_cpus)} owner CPUs")
+    target, observer = owner_cpus[:owners], [site["server"]["observer_cpu"]]
+    require(observer[0] not in owner_cpus, f"the observer CPU {observer[0]} is an owner CPU")
+    return dict(target=target, helper=[], peer=peer, observer=observer, server=list(target))

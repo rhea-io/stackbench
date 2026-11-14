@@ -432,8 +432,9 @@ def describe_expression(requests):
     return DESCRIBE + " ".join(items) + " }"
 
 
-def evaluate(nix, requests, build_type):
-    """Evaluate the requests in the flake's tree of `build_type` (buildTypes.<type>), one
+def evaluate(nix, requests, build_type, machine=None):
+    """Evaluate the requests in the flake's tree of `build_type` (buildTypes.<type>; for a `machine`
+    other than the build host, machines.<machine>.<type>: every DPDK built for that CPU), one
     evaluation per top-level attribute of it."""
     require(build_type in BUILD_TYPES, f"unknown build type {build_type!r}")
     groups = {}
@@ -441,7 +442,8 @@ def evaluate(nix, requests, build_type):
         groups.setdefault(attribute(path[0]), {})[key] = (path, passthru)
     entries = {}
     for top, group in sorted(groups.items()):
-        entries.update(nix.eval(f"buildTypes.{build_type}.{top}", describe_expression(group)))
+        tree = f"buildTypes.{build_type}" if machine is None else f"machines.{attribute(machine)}.{build_type}"
+        entries.update(nix.eval(f"{tree}.{top}", describe_expression(group)))
     require(set(entries) == set(requests), "evaluation did not describe every root")
     return entries
 
