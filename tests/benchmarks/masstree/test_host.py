@@ -119,7 +119,7 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(PLUGIN.case_roots(case), ("guest", "load", "timestamps"))
             self.assertEqual(PLUGIN.guest_config(case, {})["measure"],
                              load.settings(3, rates, connections=105, points="fixed", timestamps="hardware"))
-            self.assertEqual(PLUGIN.budget(case).measure, 310 + 2 * (10 + 20) + 6 * (30 + 20) + 4 * 10)
+            self.assertEqual(PLUGIN.budget(case).measure, 310 + 2 * (10 + 20) + 6 * (30 + 20) + 10 + 4 * 10)
             planning.timeouts(case, PLUGIN.budget(case), 300)
         requests, per_case = planning.root_requests(PLUGIN, cases, "6_12")
         self.assertEqual(requests["plugin.timestamps"], (("tests", "benchmarks", "masstree", "timestamps"), ()))

@@ -1065,8 +1065,8 @@ class MeasureTest(MatrixTest):
         self.assertIn(f"DIAGNOSTIC {name} (not a baseline): Xylem takes every latency from the client NIC's", text)
         self.assertIn("  load: Xylem's latencies from hardware timestamps, split into network_server_us and "
                       "host_stack_us (DIAGNOSTIC: never compared with other runs)", text)
-        # the fixed-rate windows and the hwstamp_ctl calls around them
-        seconds = 2 * (10 + 20) + 6 * (30 + 20) + 4 * 10
+        # the fixed-rate windows, ethtool -T before them and the hwstamp_ctl calls around them
+        seconds = 2 * (10 + 20) + 6 * (30 + 20) + 10 + 4 * 10
         self.assertIn(f"linux-1 measures: measure {seconds} s", text)
         self.assertEqual(self.prepare(FakeBoundary(MeasuringGuestPlugin()), **options), 0)
         manifest = self.manifests[0]

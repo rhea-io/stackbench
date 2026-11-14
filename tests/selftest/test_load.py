@@ -311,6 +311,57 @@ class ProfileTest(unittest.TestCase):
                               connections=42, little=None, short=None, little_unknown="why"))
 
 
+# ethtool -T of the guest's ethtool (6.14) on data1's host: its mlx5_core ConnectX-5 port (the client VF's
+# driver), lo and a tg3 port.
+ETHTOOL_MLX5 = """Time stamping parameters for data1:
+Capabilities:
+\thardware-transmit
+\thardware-receive
+\tsoftware-receive
+\tsoftware-system-clock
+\thardware-raw-clock
+PTP Hardware Clock: 5
+Hardware Transmit Timestamp Modes:
+\toff
+\ton
+Hardware Receive Filter Modes:
+\tnone
+\tall
+"""
+ETHTOOL_LO = """Time stamping parameters for lo:
+Capabilities:
+\tsoftware-transmit
+\tsoftware-receive
+\tsoftware-system-clock
+PTP Hardware Clock: none
+Hardware Transmit Timestamp Modes: none
+Hardware Receive Filter Modes: none
+"""
+ETHTOOL_TG3 = """Time stamping parameters for eno1:
+Capabilities:
+\thardware-transmit
+\tsoftware-transmit
+\thardware-receive
+\tsoftware-receive
+\tsoftware-system-clock
+\thardware-raw-clock
+PTP Hardware Clock: 0
+Hardware Transmit Timestamp Modes:
+\toff
+\ton
+Hardware Receive Filter Modes:
+\tnone
+\tptpv1-l4-event
+\tptpv2-l4-event
+\tptpv2-l2-event
+"""
+
+
+def ethtool_of(text, interface):
+    """ethtool -T output `text` of another interface, as of `interface`."""
+    return text.replace(text.splitlines()[0], f"Time stamping parameters for {interface}:")
+
+
 class TimestampsTest(unittest.TestCase):
     """Xylem's client timestamps (24b26df): the profile's `timestamps`, the breakdown and hwstamp_ctl's output."""
 
@@ -326,9 +377,9 @@ class TimestampsTest(unittest.TestCase):
         self.assertNotIn("client_timestamps", load.settings())
         with self.assertRaisesRegex(ValueError, "client timestamps 'nic': one of \\['hardware', 'kernel'\\]"):
             load.settings(1, timestamps="nic")
-        # switching hardware timestamps on and back is budgeted
-        self.assertEqual(load.seconds(2, timestamps="hardware"), load.seconds(2) + 4 * 10)
-        self.assertEqual(load.seconds(2, timestamps="kernel"), load.seconds(2))
+        # reading the capabilities and switching hardware timestamps on and back is budgeted
+        self.assertEqual(load.seconds(2, timestamps="hardware"), load.seconds(2) + 10 + 4 * 10)
+        self.assertEqual(load.seconds(2, timestamps="kernel"), load.seconds(2) + 10)
 
     def test_breakdown(self):
         found = load.breakdown(with_breakdown(result()), "hardware")
@@ -353,6 +404,34 @@ class TimestampsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,
                                     "is of clock 'nic_hardware', not 'kernel_software' of timestamps 'kernel'"):
             load.breakdown(with_breakdown(result()), "kernel")
+
+    def test_ethtool_timestamping_capabilities(self):
+        self.assertEqual(load.timestamping(ETHTOOL_MLX5, "data1"), ["hardware-transmit", "hardware-receive",
+                                                                     "software-receive", "software-system-clock",
+                                                                     "hardware-raw-clock"])
+        self.assertEqual(load.timestamping(ETHTOOL_LO, "lo"), ["software-transmit", "software-receive",
+                                                               "software-system-clock"])
+        self.assertEqual(len(load.timestamping(ETHTOOL_TG3, "eno1")), 6)
+        self.assertEqual(load.timestamping(ethtool_of(ETHTOOL_TG3, "ens5"), "ens5"), load.timestamping(ETHTOOL_TG3,
+                                                                                                       "eno1"))
+        # none listed is readable
+        self.assertEqual(load.timestamping("Time stamping parameters for x:\nCapabilities:\nPTP Hardware Clock: none\n",
+                                           "x"), [])
+        lines = ETHTOOL_MLX5.splitlines(keepends=True)
+        for text, message in ((ETHTOOL_MLX5, "names no capabilities of ens5"),
+                              ("", "names no capabilities of data1"),
+                              ("netlink error: Operation not supported\n", "names no capabilities of data1"),
+                              ("".join(lines[1:]), "names no capabilities of data1"),
+                              ("".join(lines[:2] + lines[5:]).replace("PTP", "Hardware"), "after the capabilities"),
+                              ("".join(lines[:5]), "no PTP Hardware Clock"),
+                              (ETHTOOL_MLX5.replace("\thardware-receive", "    hardware-receive"),
+                               "unreadable capability"),
+                              (ETHTOOL_MLX5.replace("\thardware-receive", "\thardware-receive (x)"),
+                               "unreadable capability"),
+                              (ETHTOOL_MLX5.replace("\thardware-receive", "\tHardware_Receive"),
+                               "unreadable capability")):
+            with self.subTest(message=message, text=text[:40]), self.assertRaisesRegex(ValueError, message):
+                load.timestamping(text, "ens5" if text is ETHTOOL_MLX5 else "data1")
 
     def test_hwstamp_ctl_output(self):
         text = "current settings:\ntx_type 0\nrx_filter 0\nnew settings:\ntx_type 1\nrx_filter 1\n"
@@ -492,8 +571,10 @@ class SweepTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         self.runs, self.windows, self.results = [], [], {}
         self.outcomes = {}
+        # ethtool -T's (exit status, output) of the client interface
+        self.ethtool = (0, ethtool_of(ETHTOOL_TG3, "ens5"))
         self.ctx = SimpleNamespace(work=self.tmp, paths=dict(roots=dict(load=str(self.tmp / "load"))),
-                                   case=dict(name="bench-4"),
+                                   case=dict(name="bench-4"), client_interface="ens5",
                                    cpus=dict(peer=[11, 17, 23, 29]), server_address="198.18.0.9",
                                    config=dict(measure=load.settings()), load_hook=None,
                                    client_argv=lambda argv, cpus=None: ["ns", *map(str, cpus or self.ctx.cpus["peer"]),
@@ -505,7 +586,10 @@ class SweepTest(unittest.TestCase):
     def bounded(self, ctx, argv, name, seconds, stdout=None):
         """Xylem's run of `name` (<window>-<phase>): outcomes[name] is (exit status, result or None)
         or an exception; by default a clean run of the profile's dispatch, its throughput by
-        concurrency (an open loop's 400/s)."""
+        concurrency (an open loop's 400/s); ethtool -T's is self.ethtool."""
+        if name == "ethtool-timestamps":
+            self.runs.append((name, argv, seconds, None))
+            return self.ethtool
         profile = profile_toml.loads(Path(argv[argv.index("-P") + 1]).read_text())
         self.runs.append((name, argv, seconds, profile))
         group = profile["traffic_groups"][0]
@@ -1274,14 +1358,16 @@ class SweepTest(unittest.TestCase):
                                                    timestamps="hardware")
         self.assertEqual(self.timestamped_sweep(self.hwstamp((0, 0))), [])
         names = [run[0] for run in self.runs]
-        # switched on before the first run, back after the last, read before and after
-        self.assertEqual(names[:2], ["hwstamp-before", "hwstamp-on"])
+        # its capabilities read and switched on before the first run, back after the last, read before and after
+        self.assertEqual(names[:3], ["ethtool-timestamps", "hwstamp-before", "hwstamp-on"])
         self.assertEqual(names[-2:], ["hwstamp-back", "hwstamp-after"])
-        self.assertEqual(self.runs[1][1], ["ns", "11", "17", "23", "29", str(self.tmp / "ptp/bin/hwstamp_ctl"), "-i",
+        self.assertEqual(self.runs[0][1:3], (["ns", "11", "17", "23", "29", "ethtool", "-T", "ens5"], 10))
+        self.assertEqual(self.runs[2][1], ["ns", "11", "17", "23", "29", str(self.tmp / "ptp/bin/hwstamp_ctl"), "-i",
                                            "ens5", "-t", "1", "-r", "1"])
         self.assertEqual(self.runs[-2][1][-4:], ["-t", "0", "-r", "0"])
-        self.assertEqual(self.results["client_timestamps"], dict(interface="ens5", before=[0, 0], on=[1, 1],
-                                                                 after=[0, 0], restored=True))
+        self.assertEqual(self.results["client_timestamps"], dict(
+            interface="ens5", capabilities=load.timestamping(ETHTOOL_TG3, "eno1"), before=[0, 0], on=[1, 1],
+            after=[0, 0], restored=True))
         # every profile takes the client interface's NIC timestamps, every point its breakdown, labelled
         profiles = [run[3] for run in self.runs if run[3] is not None]
         self.assertTrue(profiles and all(g["timestamps"] == dict(hardware="ens5")
@@ -1298,8 +1384,11 @@ class SweepTest(unittest.TestCase):
         self.ctx.config["measure"] = load.settings(1, timestamps="kernel")
         self.assertEqual(self.sweep(), [])
         self.assertFalse(any(run[0].startswith("hwstamp") for run in self.runs))
-        self.assertEqual(self.results["client_timestamps"], None)
-        self.assertTrue(all(g["timestamps"] == "kernel" for run in self.runs for g in run[3]["traffic_groups"]))
+        # its capabilities read before the first run
+        self.assertEqual(self.runs[0][0], "ethtool-timestamps")
+        self.assertEqual(self.results["client_timestamps"], dict(interface="ens5",
+                                                                 capabilities=load.timestamping(ETHTOOL_TG3, "eno1")))
+        self.assertTrue(all(g["timestamps"] == "kernel" for run in self.runs[1:] for g in run[3]["traffic_groups"]))
         self.assertEqual([p["window"] for p in self.results["points"][:5]],
                          [f"a-{p}-{c}-kts" for p, c in load.SWEEP])
         # without timestamps, no breakdown and no record of them
@@ -1307,7 +1396,41 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(self.sweep(), [])
         self.assertFalse({"client_timestamps", "latency_breakdown"} & {k for p in self.results["points"] for k in p})
         self.assertNotIn("client_timestamps", self.results)
+        self.assertFalse(any(run[0] == "ethtool-timestamps" for run in self.runs))
         self.assertFalse(any("timestamps" in g for run in self.runs for g in run[3]["traffic_groups"]))
+
+    def test_timestamps_the_client_interface_cannot_take_stop_the_sweep_before_any_run(self):
+        self.ctx.paths["roots"]["timestamps"] = str(self.tmp / "ptp")
+        missing = ("ens5 has no {} \\(ethtool -T lists {}\\): no request of timestamps '{}' would split its "
+                   "latency")
+        mlx5 = load.timestamping(ETHTOOL_MLX5, "data1")
+        lo = load.timestamping(ETHTOOL_LO, "lo")
+        for timestamps, ethtool, message, capabilities in (
+                # mt-105 (bk): the mlx5 VF makes no software TX timestamps
+                ("kernel", (0, ethtool_of(ETHTOOL_MLX5, "ens5")),
+                 missing.format("software-transmit", ", ".join(mlx5), "kernel"), mlx5),
+                ("hardware", (0, ethtool_of(ETHTOOL_LO, "ens5")),
+                 missing.format("hardware-transmit, hardware-receive, hardware-raw-clock", ", ".join(lo), "hardware"),
+                 lo),
+                ("kernel", (0, "Time stamping parameters for ens5:\nCapabilities:\nPTP Hardware Clock: none\n"),
+                 missing.format("software-transmit, software-receive", "none", "kernel"), []),
+                ("hardware", (1, "netlink error: No such device"),
+                 "ethtool -T ens5 exited with status 1: netlink error: No such device", None),
+                ("kernel", (None, ""), "ethtool -T ens5 exited with status None", None),
+                ("kernel", (0, ETHTOOL_TG3), "ethtool -T names no capabilities of ens5", None)):
+            with self.subTest(timestamps=timestamps, message=message):
+                self.setUp()
+                self.ctx.paths["roots"]["timestamps"] = str(self.tmp / "ptp")
+                self.ctx.config["measure"] = load.settings(1, timestamps=timestamps)
+                self.ethtool = ethtool
+                problems = self.timestamped_sweep(self.hwstamp((0, 0)))
+                self.assertEqual(len(problems), 1)
+                self.assertRegex(problems[0], "^the client interface's timestamping: ValueError: " + message)
+                # no Xylem run and no hwstamp_ctl call
+                self.assertEqual([run[0] for run in self.runs], ["ethtool-timestamps"])
+                self.assertEqual(self.results["points"], [])
+                self.assertEqual(self.results["client_timestamps"],
+                                 None if capabilities is None else dict(interface="ens5", capabilities=capabilities))
 
     def test_a_missing_breakdown_fails_the_point(self):
         self.ctx.config["measure"] = load.settings(1, timestamps="kernel")
@@ -1326,8 +1449,8 @@ class SweepTest(unittest.TestCase):
         problems = self.timestamped_sweep(self.hwstamp((0, 0), fail=("hwstamp-on",)))
         self.assertEqual(problems, ["the client interface's hardware timestamps: ValueError: hwstamp_ctl -t 1 -r 1 "
                                     "exited with status 1: SIOCSHWTSTAMP failed: Operation not supported"])
-        self.assertEqual([run[0] for run in self.runs], ["hwstamp-before", "hwstamp-on", "hwstamp-back",
-                                                         "hwstamp-after"])
+        self.assertEqual([run[0] for run in self.runs], ["ethtool-timestamps", "hwstamp-before", "hwstamp-on",
+                                                         "hwstamp-back", "hwstamp-after"])
         self.assertEqual(self.results["client_timestamps"]["restored"], True)
         self.assertEqual(self.results["points"], [])
         # one that cannot be read leaves it alone
@@ -1336,7 +1459,8 @@ class SweepTest(unittest.TestCase):
         self.ctx.paths["roots"]["timestamps"] = str(self.tmp / "ptp")
         self.ctx.config["measure"] = load.settings(1, timestamps="hardware")
         problems = self.timestamped_sweep(self.hwstamp((0, 0), fail=("hwstamp-before",)))
-        self.assertEqual([run[0] for run in self.runs], ["hwstamp-before"])
+        self.assertEqual([run[0] for run in self.runs], ["ethtool-timestamps", "hwstamp-before"])
+        self.assertNotIn("before", self.results["client_timestamps"])
         self.assertEqual(len(problems), 1)
         # one not set back as it was is a problem beside the points
         self.setUp()

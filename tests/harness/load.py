@@ -42,8 +42,10 @@ and no case-peak Poisson point, so no Little's-law sizing (`little` None, with
 `client_timestamps` (a labelled diagnostic, never compared with other runs)
 has Xylem take each latency from kernel ("kernel") or client-NIC ("hardware")
 timestamps of every traffic group (TIMESTAMPS: on the client interface, whose
-hardware timestamping the sweep switches on with hwstamp_ctl of the case's
-TIMESTAMPS_ROOT before its first run and back as it was after its last,
+timestamping capabilities (ethtool -T) the sweep reads before its first run and
+stops at without one the timestamps need (TIMESTAMP_CAPABILITIES), and whose
+hardware timestamping it switches on with hwstamp_ctl of the case's
+TIMESTAMPS_ROOT before its first run and back as it was after its last, both
 recorded as the results' `client_timestamps`); every point then carries
 Xylem's `latency_breakdown` (breakdown(): its network_server_us, NIC to NIC or
 kernel to kernel, and host_stack_us, the client's own stack), without which
@@ -145,6 +147,13 @@ TIMESTAMP_CLOCK = {HARDWARE: "nic_hardware", KERNEL: "kernel_software"}
 TIMESTAMPS_ROOT = "timestamps"
 HWSTAMP_CTL = "bin/hwstamp_ctl"
 HWSTAMP_SECONDS, HWSTAMP_CALLS = 10, 4
+# What ethtool -T (the guest system's, Nix's ethtool) must list of the client interface for Xylem's timestamps
+# of each TIMESTAMPS, and the most it takes: a send or receive takes a kernel timestamp only where the driver
+# makes one (mlx5_core lists no software-transmit), and without both of a request none splits its latency.
+ETHTOOL = "ethtool"
+TIMESTAMP_CAPABILITIES = {KERNEL: ("software-transmit", "software-receive"),
+                          HARDWARE: ("hardware-transmit", "hardware-receive", "hardware-raw-clock")}
+ETHTOOL_SECONDS = 10
 # A part of Xylem's latency_breakdown and what of it a point keeps.
 BREAKDOWN_PARTS = ("service_us", "host_stack_us", "network_server_us")
 BREAKDOWN_FIELDS = ("sample_count", "mean_us", "p50_us", "p99_us", "p999_us", "max_us")
@@ -276,14 +285,14 @@ def seconds(workloads, warmup=WARMUP_SECONDS, window=WINDOW_SECONDS, repeats=1, 
     """The most a sweep of `workloads` workloads takes (for a plugin's Budget.measure): `repeats`
     measured windows per point, `at` {concurrency: measured windows} of the closed loops there
     instead, and `fixed` points at a fixed open-loop rate beside the sweep's (sweep_points() of the
-    closed-loop concurrencies `closed`), or alone with `points` FIXED; with `timestamps` HARDWARE, the
-    hwstamp_ctl calls around it; with `profile` profile points (a count; True: one), each its warmup, its
-    window and PROFILE_SECONDS of perf."""
+    closed-loop concurrencies `closed`), or alone with `points` FIXED; with `timestamps`, ethtool -T
+    before it and, HARDWARE, the hwstamp_ctl calls around it; with `profile` profile points (a count;
+    True: one), each its warmup, its window and PROFILE_SECONDS of perf."""
     at, points = repeats_at(at, closed), () if points == FIXED else sweep_points(closed)
     profile = int(profile)
     windows = (workloads * sum(at.get(c, repeats) if p == CLOSED_LOOP else repeats for p, c in points) + fixed * repeats
                + profile)
-    switch = HWSTAMP_CALLS * HWSTAMP_SECONDS if timestamps == HARDWARE else 0
+    switch = (ETHTOOL_SECONDS if timestamps else 0) + (HWSTAMP_CALLS * HWSTAMP_SECONDS if timestamps == HARDWARE else 0)
     return ((workloads * len(points) + fixed + profile) * (warmup + GRACE_SECONDS)
             + windows * (window + GRACE_SECONDS) + switch + profile * PROFILE_SECONDS)
 
@@ -678,6 +687,27 @@ def breakdown(result, timestamps):
     return entry
 
 
+def timestamping(text, interface):
+    """The timestamping capabilities `ethtool -T <interface>` output `text` lists, in order (ethtool
+    6.14's: its "Time stamping parameters for <interface>:" and "Capabilities:" lines, one
+    tab-indented name a line, then "PTP Hardware Clock: ..."); raises ValueError where it is of
+    another interface or another shape."""
+    lines = text.splitlines()
+    if lines[:2] != [f"Time stamping parameters for {interface}:", "Capabilities:"]:
+        raise ValueError(f"ethtool -T names no capabilities of {interface}: {text!r}")
+    found = []
+    for line in lines[2:]:
+        if not line[:1].isspace():
+            if not line.startswith("PTP Hardware Clock:"):
+                raise ValueError(f"ethtool -T: {line!r} after the capabilities, not the PTP Hardware Clock")
+            return found
+        match = re.fullmatch(r"\t([a-z]+(?:-[a-z]+)*)", line)
+        if match is None:
+            raise ValueError(f"ethtool -T: unreadable capability {line!r}")
+        found.append(match[1])
+    raise ValueError(f"ethtool -T: no PTP Hardware Clock after the capabilities: {text!r}")
+
+
 def hwstamp_settings(text, header):
     """The (tx_type, rx_filter) hwstamp_ctl's output `text` names under `header` ("current settings"
     or "new settings"); raises ValueError where it names none."""
@@ -795,9 +825,10 @@ class Sweep:
             raise ValueError(f"load hooks share a point record key: {[hook.key for hook in self.hooks]}")
         self.settings = ctx.config["measure"]
         self.closed = concurrencies(self.settings.get("concurrencies"))
-        # Xylem's timestamps, and the client interface's hardware timestamping as the sweep switched it
+        # Xylem's timestamps, and the client interface's timestamping capabilities and hardware timestamping
+        # as the sweep read and switched it
         self.timestamps = self.settings.get("client_timestamps")
-        self.switched = None
+        self.client_timestamps = None
         self.xylem = Path(ctx.paths["roots"][LOAD_ROOT]) / XYLEM
         # The profile points (profile_points()), and the records of those run.
         self.profile_points = profile_points(ctx.case.get("profile_point"))
@@ -807,7 +838,7 @@ class Sweep:
         self.ctx.measure_results(settings=self.settings, points=self.points, deviations=self.deviations,
                                  problems=self.problems,
                                  summary=[point_summary(key, points) for key, points in self.repetitions.items()],
-                                 **({"client_timestamps": self.switched} if self.timestamps else {}),
+                                 **({"client_timestamps": self.client_timestamps} if self.timestamps else {}),
                                  **(dict(profiles=self.profiled) if self.profile_points else {}))
 
     def problem(self, text):
@@ -857,24 +888,39 @@ class Sweep:
             raise ValueError(f"hwstamp_ctl {' '.join(flags) or '(read)'} exited with status {code}: {log}")
         return log
 
+    def capabilities(self):
+        """Reads the client interface's timestamping capabilities with ethtool -T in the client namespace,
+        recording them; raises ValueError where it fails or they lack one the run's timestamps need."""
+        interface = self.ctx.client_interface
+        code, log = bounded(self.ctx, self.ctx.client_argv([ETHTOOL, "-T", interface]), "ethtool-timestamps",
+                            ETHTOOL_SECONDS)
+        if code != 0:
+            raise ValueError(f"ethtool -T {interface} exited with status {code}: {log}")
+        found = timestamping(log, interface)
+        self.client_timestamps = dict(interface=interface, capabilities=found)
+        missing = [name for name in TIMESTAMP_CAPABILITIES[self.timestamps] if name not in found]
+        if missing:
+            raise ValueError(f"{interface} has no {', '.join(missing)} (ethtool -T lists "
+                             f"{', '.join(found) or 'none'}): no request of timestamps {self.timestamps!r} would split "
+                             "its latency")
+
     def switch_on(self):
         """Switches the client interface's hardware timestamping on (TX on, every RX packet), recording
         its setting before and the one it took."""
         before = hwstamp_settings(self.hwstamp("before"), "current settings")
-        self.switched = dict(interface=self.ctx.client_interface, before=before, on=None, after=None,
-                             restored=False)
+        self.client_timestamps.update(before=before, on=None, after=None, restored=False)
         on = hwstamp_settings(self.hwstamp("on", "-t", "1", "-r", "1"), "new settings")
-        self.switched["on"] = on
+        self.client_timestamps["on"] = on
         if on[0] != 1 or on[1] == 0:
             raise ValueError(f"the client interface took tx_type {on[0]}, rx_filter {on[1]}, not hardware "
                              "timestamps of its transmits and receives")
 
     def switch_back(self):
         """Sets the client interface's hardware timestamping back as it was, and reads it again."""
-        before = self.switched["before"]
+        before = self.client_timestamps["before"]
         self.hwstamp("back", "-t", str(before[0]), "-r", str(before[1]))
-        self.switched["after"] = after = hwstamp_settings(self.hwstamp("after"), "current settings")
-        self.switched["restored"] = after == before
+        self.client_timestamps["after"] = after = hwstamp_settings(self.hwstamp("after"), "current settings")
+        self.client_timestamps["restored"] = after == before
         if after != before:
             raise ValueError(f"the client interface's hardware timestamping is {after}, not {before} as before")
 
@@ -1072,6 +1118,11 @@ class Sweep:
                          f"(workloads: {', '.join(workload.name for workload in workloads)})")
             return list(self.problems)
         try:
+            if self.timestamps:
+                try:
+                    self.capabilities()
+                except Exception as error:
+                    self.stop(f"the client interface's timestamping: {type(error).__name__}: {error}")
             if self.timestamps == HARDWARE:
                 try:
                     self.switch_on()
@@ -1082,7 +1133,7 @@ class Sweep:
         except Stop:
             pass
         finally:
-            if self.switched is not None:
+            if self.client_timestamps is not None and "before" in self.client_timestamps:
                 try:
                     self.switch_back()
                 except Exception as error:
