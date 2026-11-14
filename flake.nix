@@ -28,7 +28,7 @@
     # xylem, the latency measurement tool of the live tests' measure mode, with
     # its own nixpkgs and Rust toolchain; its ntcp input is stackbench's.
     xylem = {
-      url = "github:minhuw/xylem/24b26df376e666e3e511580a7a2ab594a8916508";
+      url = "github:minhuw/xylem/1a3225f9afa2487d4ef1f96169aaea3ece94bbee";
       inputs.ntcp.follows = "ntcp";
     };
   };
