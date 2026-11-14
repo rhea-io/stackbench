@@ -86,20 +86,38 @@
     },
     "ntcp": {
       "inputs": {
-        "nixpkgs": "nixpkgs_2"
+        "nixpkgs": "nixpkgs_2",
+        "packetdrill": "packetdrill"
       },
       "locked": {
-        "lastModified": 1794600897,
-        "narHash": "sha256-YW2sQTHOKr/U6CLmS81r+9GwBvTh48PiHkruqfErW6s=",
+        "lastModified": 1794624961,
+        "narHash": "sha256-VZtG7sy0PwArwVzUqrO9pf3aI4v5LA8afgJkrh7hqjs=",
         "owner": "minhuw",
         "repo": "ntcp",
-        "rev": "cdcd6922cff394bfed3c6e051760b4ff9394b4fc",
+        "rev": "fb2ae25684cf1f03ade510819852de08e4effe05",
         "type": "github"
       },
       "original": {
         "owner": "minhuw",
         "repo": "ntcp",
-        "rev": "cdcd6922cff394bfed3c6e051760b4ff9394b4fc",
+        "rev": "fb2ae25684cf1f03ade510819852de08e4effe05",
+        "type": "github"
+      }
+    },
+    "packetdrill": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1790108857,
+        "narHash": "sha256-ocDJZAgkFP23HLGqiV1hV+Z5pa+wjOVBTprvk34j36U=",
+        "owner": "google",
+        "repo": "packetdrill",
+        "rev": "83f72d3f9085d0e26eb4d206fe4d7cfab5b6d872",
+        "type": "github"
+      },
+      "original": {
+        "owner": "google",
+        "repo": "packetdrill",
+        "rev": "83f72d3f9085d0e26eb4d206fe4d7cfab5b6d872",
         "type": "github"
       }
     },
