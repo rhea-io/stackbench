@@ -374,6 +374,10 @@ class TimestampsTest(unittest.TestCase):
                                 timestamps=timestamps)
             groups = profile_toml.loads(text)["traffic_groups"]
             self.assertEqual([g.get("timestamps") for g in groups], [expected] * 2)
+            # Xylem 1a3225f's wait for TX timestamps and the drain outlasting it are the profile's own
+            experiment = profile_toml.loads(text)["experiment"]
+            self.assertEqual((experiment.get("tx_timestamp_timeout"), experiment.get("drain_timeout")),
+                             (None, None) if timestamps is None else ("10ms", "1000ms"))
             # Xylem's validity checks stay on: kernel_split fails a run of timestamps that split nothing
             self.assertNotIn("validity", profile_toml.loads(text))
         self.assertIn('timestamps = { hardware = "ens5" }\n', load.profile(
@@ -382,6 +386,21 @@ class TimestampsTest(unittest.TestCase):
         self.assertNotIn("client_timestamps", load.settings())
         with self.assertRaisesRegex(ValueError, "client timestamps 'nic': one of \\['hardware', 'kernel'\\]"):
             load.settings(1, timestamps="nic")
+        self.assertEqual(load.timestamp_timeouts(), dict(tx_timestamp_timeout_ms=10, drain_timeout_ms=1000))
+        # a drain that does not outlast the wait for TX timestamps fails the plan (its settings) and the profile
+        for tx, drain in ((1000, 1000), (2000, 1000), (0, 1000), (10, 1.5), ("10ms", 1000)):
+            with self.subTest(tx=tx, drain=drain), patch.object(load, "TX_TIMESTAMP_TIMEOUT_MS", tx), \
+                    patch.object(load, "DRAIN_TIMEOUT_MS", drain):
+                message = (f"Xylem's drain_timeout {drain!r} ms must outlast its tx_timestamp_timeout {tx!r} ms "
+                           "\\(positive integers\\)")
+                with self.assertRaisesRegex(ValueError, message):
+                    load.settings(1, timestamps="kernel")
+                with self.assertRaisesRegex(ValueError, message):
+                    load.profile("bench", "t:1", WORKLOADS[0], [9], 1, "closed-loop", None, 1, "o", timestamps="kernel")
+                # without timestamps neither is Xylem's to use
+                self.assertNotIn("drain_timeout", load.profile("bench", "t:1", WORKLOADS[0], [9], 1, "closed-loop",
+                                                               None, 1, "o"))
+                self.assertNotIn("client_timestamps", load.settings(1))
         # reading the capabilities and switching hardware timestamps on and back is budgeted
         self.assertEqual(load.seconds(2, timestamps="hardware"), load.seconds(2) + 10 + 4 * 10)
         self.assertEqual(load.seconds(2, timestamps="kernel"), load.seconds(2) + 10)
@@ -408,20 +427,39 @@ class TimestampsTest(unittest.TestCase):
                                (with_breakdown(result(), dict(BREAKDOWN, kernel_split_missing=dict(
                                    tx=-1, rx=0, clock_mismatch=0))), "kernel_split_missing"),
                                (with_breakdown(result(), dict(BREAKDOWN, kernel_split_missing=dict(
-                                   tx=1.0, rx=0, clock_mismatch=0))), "kernel_split_missing")):
+                                   tx=1.0, rx=0, clock_mismatch=0))), "kernel_split_missing"),
+                               # a clock of every latency's yet one unsplit: Xylem 1a3225f measures that one in
+                               # cycles and reports "mixed", so this contradicts itself
+                               (with_breakdown(result(), dict(BREAKDOWN, kernel_split_count=9, kernel_split_missing=dict(
+                                   tx=1, rx=0, clock_mismatch=0))),
+                                "group bench: clock 'nic_hardware' contradicts kernel_split_count 9 of 10 and "
+                                "kernel_split_missing \\{'tx': 1, 'rx': 0, 'clock_mismatch': 0\\}"),
+                               (with_breakdown(result(), dict(BREAKDOWN, clock="kernel_software", kernel_split_count=0)),
+                                "clock 'kernel_software' contradicts kernel_split_count 0 of 10"),
+                               (with_breakdown(result(), dict(BREAKDOWN, kernel_split_missing=dict(
+                                   tx=0, rx=0, clock_mismatch=1))), "clock 'nic_hardware' contradicts"),
+                               (with_breakdown(result(), dict(BREAKDOWN, service_us=None)),
+                                "clock 'nic_hardware' contradicts kernel_split_count 10 of None")):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 load.breakdown(value, "hardware")
         # splitting no latency, or some on another clock, is wrong, with the counts of why
         for value, timestamps, message in (
                 (UNSPLIT, "kernel", "the run's latency_breakdown splits no latency with timestamps 'kernel' "
-                 "(kernel_split_count 0 of 10; without, no TX timestamp 10, no RX timestamp 0, clock mismatch 0; "
-                 "no ['host_stack_us', 'network_server_us'])"),
-                (dict(BREAKDOWN, kernel_split_count=0), "hardware", "splits no latency"),
-                # mt-105 (b): some latencies fell back to user space
+                 "(kernel_split_count 0 of 10; without, no TX timestamp 10 (within tx_timestamp_timeout 10 ms), "
+                 "no RX timestamp 0, clock mismatch 0; no ['host_stack_us', 'network_server_us'])"),
+                (dict(UNSPLIT, kernel_split_missing=dict(tx=0, rx=10, clock_mismatch=0)), "hardware",
+                 "(kernel_split_count 0 of 10; without, no TX timestamp 0, no RX timestamp 10, clock mismatch 0; "),
+                # mt-105 (b) before Xylem 1a3225f; since, the TX timestamps of 3 came later than the wait
                 (dict(BREAKDOWN, clock="mixed", kernel_split_count=7, kernel_split_missing=dict(
                     tx=3, rx=0, clock_mismatch=0)), "hardware",
                  "the run's latency_breakdown is of clock 'mixed', not 'nic_hardware' of timestamps 'hardware' "
-                 "(kernel_split_count 7 of 10; without, no TX timestamp 3, no RX timestamp 0, clock mismatch 0)"),
+                 "(kernel_split_count 7 of 10; without, no TX timestamp 3 (within tx_timestamp_timeout 10 ms), "
+                 "no RX timestamp 0, clock mismatch 0)"),
+                # one of 10 alone is as wrong
+                (dict(BREAKDOWN, clock="mixed", kernel_split_count=9, kernel_split_missing=dict(
+                    tx=1, rx=0, clock_mismatch=0)), "kernel",
+                 "is of clock 'mixed', not 'kernel_software' of timestamps 'kernel' (kernel_split_count 9 of 10; "
+                 "without, no TX timestamp 1 (within tx_timestamp_timeout 10 ms), no RX timestamp 0"),
                 (BREAKDOWN, "kernel", "is of clock 'nic_hardware', not 'kernel_software' of timestamps 'kernel'")):
             with self.subTest(message=message):
                 found = load.breakdown(with_breakdown(result(), value), timestamps)
@@ -1401,6 +1439,11 @@ class SweepTest(unittest.TestCase):
         self.assertTrue(all(p["valid"] and p["client_timestamps"] == "hardware" and
                             p["latency_breakdown"] == {"groups": {"bench": BREAKDOWN}, "global": BREAKDOWN}
                             for p in points))
+        # with Xylem 1a3225f's wait for TX timestamps and the drain, each point's own record of them
+        self.assertTrue(all(p["experiment"]["tx_timestamp_timeout"] == "10ms" and
+                            p["experiment"]["drain_timeout"] == "1000ms" for p in profiles))
+        self.assertTrue(all(p["timestamp_timeouts"] == dict(tx_timestamp_timeout_ms=10, drain_timeout_ms=1000)
+                            for p in points))
         self.assertEqual(points[0]["sizing"]["little"], None)
 
     def test_client_kernel_timestamps_switch_nothing(self):
@@ -1417,7 +1460,8 @@ class SweepTest(unittest.TestCase):
         # without timestamps, no breakdown and no record of them
         self.setUp()
         self.assertEqual(self.sweep(), [])
-        self.assertFalse({"client_timestamps", "latency_breakdown"} & {k for p in self.results["points"] for k in p})
+        self.assertFalse({"client_timestamps", "timestamp_timeouts", "latency_breakdown"} &
+                         {k for p in self.results["points"] for k in p})
         self.assertNotIn("client_timestamps", self.results)
         self.assertFalse(any(run[0] == "ethtool-timestamps" for run in self.runs))
         self.assertFalse(any("timestamps" in g for run in self.runs for g in run[3]["traffic_groups"]))
@@ -1465,6 +1509,39 @@ class SweepTest(unittest.TestCase):
         self.assertEqual((point["window"], point["valid"], point["latency_breakdown"]),
                          ("a-closed-loop-8-kts", False, None))
 
+    def test_hardware_timestamps_that_miss_one_tx_timestamp_fail_the_point(self):
+        # Xylem 1a3225f: a TX timestamp later than tx_timestamp_timeout leaves its latency in cycles, the run's
+        # clock "mixed" (xylem-core/src/stats/breakdown.rs BreakdownClock::from_bits), its run still clean
+        mixed = dict(BREAKDOWN, clock="mixed", kernel_split_count=9, kernel_split_missing=dict(tx=1, rx=0,
+                                                                                              clock_mismatch=0))
+        # Xylem never reports its NIC clock with a latency unsplit; if it did, the point fails on that
+        contradicting = dict(BREAKDOWN, kernel_split_count=9, kernel_split_missing=dict(tx=1, rx=0, clock_mismatch=0))
+        for value, message in (
+                (mixed, "latency breakdown: the run's latency_breakdown is of clock 'mixed', not 'nic_hardware' of "
+                 "timestamps 'hardware' (kernel_split_count 9 of 10; without, no TX timestamp 1 (within "
+                 "tx_timestamp_timeout 10 ms), no RX timestamp 0, clock mismatch 0)"),
+                (contradicting, "latency breakdown: latency_breakdown of group bench: clock 'nic_hardware' contradicts "
+                 "kernel_split_count 9 of 10 and kernel_split_missing {'tx': 1, 'rx': 0, 'clock_mismatch': 0}")):
+            with self.subTest(clock=value["clock"]):
+                self.setUp()
+                self.ctx.paths["roots"]["timestamps"] = str(self.tmp / "ptp")
+                self.ctx.config["measure"] = load.settings(2, dict(b=300.0, a=200.0), connections=42, points="fixed",
+                                                           timestamps="hardware")
+                self.outcomes["a-poisson-44-fixed-only-hwts-r2-window"] = (0, with_breakdown(result(
+                    throughput=200.0, dispatch="group"), value))
+                problems = self.timestamped_sweep(self.hwstamp((0, 0)))
+                self.assertEqual(problems, [f"a-poisson-44-fixed-only-hwts-r2 window: {message}"])
+                points = {p["window"]: p for p in self.results["points"]}
+                point = points["a-poisson-44-fixed-only-hwts-r2"]
+                self.assertEqual((point["valid"], point["exit_status"], point["verdict"]), (False, 0, "pass"))
+                # the point keeps its timeouts, and its breakdown where Xylem's output holds together
+                self.assertEqual(point["timestamp_timeouts"], dict(tx_timestamp_timeout_ms=10, drain_timeout_ms=1000))
+                self.assertEqual(point["latency_breakdown"],
+                                 {"groups": {"bench": mixed}, "global": mixed} if value is mixed else None)
+                self.assertTrue(points["a-poisson-44-fixed-only-hwts-r1"]["valid"])
+                # the interface's timestamping is set back
+                self.assertEqual([run[0] for run in self.runs][-2:], ["hwstamp-back", "hwstamp-after"])
+
     def test_timestamps_that_split_no_request_fail_the_run(self):
         # Xylem 6687195's kernel_split check (exit 3, results written) of mt-105 (bk)'s mlx5 VF
         reason = ('none of the 10 completed requests had a kernel split with timestamps = "kernel": 10 lacked a '
@@ -1478,8 +1555,8 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(problems, [
             f"a-closed-loop-8-kts window: invalid run: kernel_split{{group=bench}}: {reason}; latency breakdown: the "
             "run's latency_breakdown splits no latency with timestamps 'kernel' (kernel_split_count 0 of 10; "
-            "without, no TX timestamp 10, no RX timestamp 0, clock mismatch 0; no ['host_stack_us', "
-            "'network_server_us'])"])
+            "without, no TX timestamp 10 (within tx_timestamp_timeout 10 ms), no RX timestamp 0, clock mismatch 0; "
+            "no ['host_stack_us', 'network_server_us'])"])
         # the point keeps its breakdown, with the counts of why none split
         point = self.results["points"][-1]
         self.assertEqual((point["window"], point["valid"], point["exit_status"], point["verdict"]),

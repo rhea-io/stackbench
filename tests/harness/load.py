@@ -49,7 +49,10 @@ TIMESTAMPS_ROOT before its first run and back as it was after its last, both
 recorded as the results' `client_timestamps`); every point then carries
 Xylem's `latency_breakdown` (breakdown(): its network_server_us, NIC to NIC or
 kernel to kernel, and host_stack_us, the client's own stack), without which
-it fails, and its windows end in TIMESTAMP_SUFFIX.
+it fails, and is valid only where Xylem split every latency on the
+timestamps' clock (unsplit()); its profiles set Xylem's tx_timestamp_timeout
+and drain_timeout (timestamp_timeouts(), each point's `timestamp_timeouts`),
+and its windows end in TIMESTAMP_SUFFIX.
 A closed loop's throughput and mean latency are the median of its valid
 repetitions; the open loop's rate and sizing derive from those. The results'
 `summary` has per point (workload, mode, concurrency, rate source) its
@@ -159,6 +162,12 @@ ETHTOOL_SECONDS = 10
 BREAKDOWN_PARTS = ("service_us", "host_stack_us", "network_server_us")
 BREAKDOWN_FIELDS = ("sample_count", "mean_us", "p50_us", "p99_us", "p999_us", "max_us")
 SPLIT_MISSING = ("tx", "rx", "clock_mismatch")
+# Xylem 1a3225f's experiment.tx_timestamp_timeout and drain_timeout (both its defaults), written into every profile
+# of timestamps and recorded with each of its points (timestamp_timeouts()): a response that arrives before its
+# request's TX timestamp completes the request at once, but its latency sample waits this long for the stamp and is
+# then measured in cycles (kernel_split_missing.tx; the run's clock "mixed"). The drain at the run's end waits for
+# those samples too, so it must outlast the wait, or it gives up on stamps still due.
+TX_TIMESTAMP_TIMEOUT_MS, DRAIN_TIMEOUT_MS = 10, 1000
 # The most measured windows of one point.
 MAX_REPEATS = 10
 # The load points a profile point may name (case["profile_point"] "WORKLOAD:POINT[,...]", profile_points()):
@@ -273,6 +282,8 @@ def settings(repeats=1, open_loop_rps=None, at=None, closed=None, connections=No
         raise ValueError(f"points {points!r}: one of {list(POINTS)}, with fixed open-loop rates and connections")
     if timestamps is not None and timestamps not in TIMESTAMPS:
         raise ValueError(f"client timestamps {timestamps!r}: one of {list(TIMESTAMPS)}")
+    if timestamps is not None:
+        timestamp_timeouts()
     return dict(warmup=WARMUP_SECONDS, window=WINDOW_SECONDS, repeats=repeats,
                 open_loop_rps={name: float(rate) for name, rate in rates.items()},
                 **({"repeats_at": {str(c): at[c] for c in sorted(at)}} if at else {}),
@@ -492,7 +503,8 @@ def profile(name, target, workload, threads, connections, policy, rate, duration
     """Xylem's profile of one run: `connections` per thread on `threads` (traffic_groups(): one
     traffic group per connection count), each with up to `pending` requests in flight; a `rate`
     makes an open loop of group dispatch, whose connections are alike on every thread. `timestamps`:
-    every group's Xylem `timestamps` (KERNEL, or {HARDWARE: interface}), none by default."""
+    every group's Xylem `timestamps` (KERNEL, or {HARDWARE: interface}), none by default; with them,
+    the experiment's tx_timestamp_timeout and drain_timeout (timestamp_timeouts())."""
     bad = [key for key in workload.config if not (isinstance(key, str) and KEY.fullmatch(key))]
     if bad:
         raise ValueError(f"protocol_config keys {bad} are not bare TOML keys")
@@ -501,6 +513,9 @@ def profile(name, target, workload, threads, connections, policy, rate, duration
         raise ValueError(f"an open loop of connections {connections!r} on threads {list(threads)}: "
                          f"its connections are alike on every thread")
     lines = ["[experiment]", f"name = {toml(name)}", "seed = 1", f"duration = {toml(f'{duration}s')}"]
+    if timestamps is not None:
+        tx, drain = timestamp_timeouts().values()
+        lines += [f"tx_timestamp_timeout = {toml(f'{tx}ms')}", f"drain_timeout = {toml(f'{drain}ms')}"]
     for group in groups:
         lines += ["[[traffic_groups]]", f"name = {toml(group['name'])}", f"protocol = {toml(workload.protocol)}",
                   f"target = {toml(target)}", 'transport = "tcp"', f"threads = {toml(group['threads'])}",
@@ -514,6 +529,17 @@ def profile(name, target, workload, threads, connections, policy, rate, duration
                   *([f"rate = {toml(float(rate))}", f"dispatch = {toml(GROUP_DISPATCH)}"] if rate is not None else [])]
     lines += ["[output]", 'format = "json"', f"file = {toml(str(output))}"]
     return "\n".join(lines) + "\n"
+
+
+def timestamp_timeouts():
+    """Xylem's timeouts of a run of timestamps: dict(tx_timestamp_timeout_ms=TX_TIMESTAMP_TIMEOUT_MS,
+    drain_timeout_ms=DRAIN_TIMEOUT_MS); raises ValueError unless both are positive integers and the drain
+    outlasts the wait for a TX timestamp."""
+    tx, drain = TX_TIMESTAMP_TIMEOUT_MS, DRAIN_TIMEOUT_MS
+    if type(tx) is not int or type(drain) is not int or not 0 < tx < drain:
+        raise ValueError(f"Xylem's drain_timeout {drain!r} ms must outlast its tx_timestamp_timeout {tx!r} ms (positive "
+                         "integers), or the drain gives up on latency samples still waiting for their TX timestamps")
+    return dict(tx_timestamp_timeout_ms=tx, drain_timeout_ms=drain)
 
 
 def point_connections(concurrency, pending):
@@ -661,8 +687,9 @@ def breakdown(result, timestamps):
     """Xylem's latency_breakdown of a run of `timestamps` (TIMESTAMPS), global and per traffic group
     by name: its clock, kernel_split_count, kernel_split_missing (SPLIT_MISSING: every group of the
     run takes those timestamps, so Xylem gives it everywhere) and of each BREAKDOWN_PARTS its
-    BREAKDOWN_FIELDS. Raises ValueError (or KeyError, TypeError) where any is missing; unsplit() judges
-    it."""
+    BREAKDOWN_FIELDS. Raises ValueError (or KeyError, TypeError) where any is missing, or where a scope of
+    one kernel clock (TIMESTAMP_CLOCK's) did not split each of its latencies: Xylem's clock is that of every
+    service latency, and one without a split is measured in cycles ("mixed"). unsplit() judges it."""
     def part(value, name):
         if type(value) is not dict or any(key not in value for key in BREAKDOWN_FIELDS):
             raise ValueError(f"latency_breakdown {name} {value!r} is not one of {list(BREAKDOWN_FIELDS)}")
@@ -676,9 +703,16 @@ def breakdown(result, timestamps):
                 any(type(value) is not int or value < 0 for value in missing.values()):
             raise ValueError(f"latency_breakdown of {where}: kernel_split_missing {missing!r} is not counts of "
                              f"{list(SPLIT_MISSING)}")
-        return dict(clock=found["clock"], kernel_split_count=found["kernel_split_count"],
+        kept = dict(clock=found["clock"], kernel_split_count=found["kernel_split_count"],
                     kernel_split_missing={key: missing[key] for key in SPLIT_MISSING},
                     **{name: None if found[name] is None else part(found[name], name) for name in BREAKDOWN_PARTS})
+        if kept["clock"] in TIMESTAMP_CLOCK.values():
+            samples = (kept["service_us"] or {}).get("sample_count")
+            if kept["kernel_split_count"] != samples or any(missing.values()):
+                raise ValueError(f"latency_breakdown of {where}: clock {kept['clock']!r} contradicts "
+                                 f"kernel_split_count {kept['kernel_split_count']} of {samples} and "
+                                 f"kernel_split_missing {missing!r}")
+        return kept
 
     entry = dict(groups={group["name"]: scope((group.get("stats") or {}).get("latency_breakdown"),
                                               f"group {group['name']}")
@@ -691,12 +725,15 @@ def unsplit(entry, timestamps):
     """What is wrong with breakdown()'s `entry` of a run of `timestamps`, or None: its global split
     (host_stack_us and network_server_us) is missing, those timestamps split every run's latencies, or
     its global clock is not theirs (TIMESTAMP_CLOCK; "mixed": some latencies fell back to another
-    clock), each with the counts of the requests Xylem split and of why the others had no split."""
+    clock, as one whose TX timestamp did not come within TX_TIMESTAMP_TIMEOUT_MS does), each with the
+    counts of the requests Xylem split and of why the others had no split. So a point stands only where
+    Xylem split every latency on the timestamps' own clock."""
     found = entry["global"]
     without = found["kernel_split_missing"]
     counts = (f"kernel_split_count {found['kernel_split_count']} of {found['service_us']['sample_count']}; "
-              f"without, no TX timestamp {without['tx']}, no RX timestamp {without['rx']}, clock mismatch "
-              f"{without['clock_mismatch']}")
+              f"without, no TX timestamp {without['tx']}"
+              + (f" (within tx_timestamp_timeout {TX_TIMESTAMP_TIMEOUT_MS} ms)" if without["tx"] else "")
+              + f", no RX timestamp {without['rx']}, clock mismatch {without['clock_mismatch']}")
     missing = [name for name in BREAKDOWN_PARTS if found[name] is None]
     if missing or not found["kernel_split_count"]:
         return f"the run's latency_breakdown splits no latency with timestamps {timestamps!r} ({counts}; no {missing})"
@@ -1023,7 +1060,8 @@ class Sweep:
             raise ValueError(f"workload {workload.name}: fields {clash} are the point record's own")
         point = dict(workload.fields, **point)
         if self.timestamps:
-            point.update(client_timestamps=self.timestamps, latency_breakdown=broken)
+            point.update(client_timestamps=self.timestamps, timestamp_timeouts=timestamp_timeouts(),
+                         latency_breakdown=broken)
         if open_loop:
             checks = deviation_checks(run, open_loop)
             point.update(rate_source=source, sizing=sizing, arrival=arrival(run, rate), deviation=bool(checks),
