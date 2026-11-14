@@ -43,26 +43,33 @@
           inherit pkgs pyproject-nix uv2nix pyproject-build-systems;
         };
 
-        # Libs provides shared utilities (DPDK, stdenv selection, etc.)
-        libs = import ./deps/libs { inherit pkgs; };
-
-        # Network stacks
-        ix = import ./stacks/ix { inherit pkgs libs; };
-        mtcp = import ./stacks/mtcp { inherit pkgs libs; };
-        tas = import ./stacks/tas { inherit pkgs libs; };
-        caladan = import ./stacks/caladan { inherit pkgs libs; };
-        seastar = import ./stacks/seastar { inherit pkgs libs; };
-        iip = import ./stacks/iip { inherit pkgs libs; };
-        vpp = import ./stacks/vpp { inherit pkgs libs; };
-        fstack = import ./stacks/fstack { inherit pkgs libs; };
-        gvisor = import ./stacks/gvisor { inherit pkgs libs; };
-        demikernel = import ./stacks/demikernel { inherit pkgs libs; };
-        ntcpStack = import ./stacks/ntcp { inherit pkgs libs ntcp; };
+        # The libs (shared utilities: DPDK, stdenv selection, etc.) and network stacks of
+        # one CPU (`machine`, deps/libs; null: the build host's).
+        stacksFor = machine:
+          let
+            libs = import ./deps/libs { inherit pkgs machine; };
+          in
+          {
+            inherit libs;
+            ix = import ./stacks/ix { inherit pkgs libs; };
+            mtcp = import ./stacks/mtcp { inherit pkgs libs; };
+            tas = import ./stacks/tas { inherit pkgs libs; };
+            caladan = import ./stacks/caladan { inherit pkgs libs; };
+            seastar = import ./stacks/seastar { inherit pkgs libs; };
+            iip = import ./stacks/iip { inherit pkgs libs; };
+            vpp = import ./stacks/vpp { inherit pkgs libs; };
+            fstack = import ./stacks/fstack { inherit pkgs libs; };
+            gvisor = import ./stacks/gvisor { inherit pkgs libs; };
+            demikernel = import ./stacks/demikernel { inherit pkgs libs; };
+            ntcpStack = import ./stacks/ntcp { inherit pkgs libs ntcp; };
+          };
+        native = stacksFor null;
+        inherit (native) libs ix mtcp tas caladan seastar iip vpp fstack gvisor demikernel ntcpStack;
 
         # Everything a run builds, of one build type (libs.buildType: the run's
         # one switch, tests/run.py --build-type): the stacks, frameworks,
-        # benchmarks and the live test framework.
-        tree = build_type:
+        # benchmarks and the live test framework, of one CPU's stacks (stacksFor).
+        tree = { libs, ix, mtcp, tas, caladan, seastar, iip, vpp, fstack, gvisor, demikernel, ntcpStack }: build_type:
           let
             # Independent network interfaces share only executor support.
             stack-executor = import ./frameworks/stack-executor { inherit pkgs libs caladan seastar fstack demikernel build_type; };
@@ -170,7 +177,12 @@
           };
 
         # The release tree is the flake's own; buildTypes.<name> is each type's.
-        trees = builtins.mapAttrs (_: tree) libs.buildType.switch;
+        trees = builtins.mapAttrs (_: tree native) libs.buildType.switch;
+        # Machines other than the build host (a bare-metal site's, tests/harness/bare.py):
+        # machines.<cpu>.<build type>, every DPDK built for that CPU.
+        machines = builtins.listToAttrs (map
+          (cpu: { name = cpu; value = builtins.mapAttrs (_: tree (stacksFor cpu)) libs.buildType.switch; })
+          [ "skylake-avx512" ]);
         release = trees.release;
 
       in
@@ -181,6 +193,7 @@
 
           # nix build .#buildTypes.relwithdebinfo.benchmarks.h2o.ntcp
           buildTypes = trees;
+          inherit machines;
 
           deps = {
             dpdk = libs.dpdk;
