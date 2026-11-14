@@ -12,7 +12,8 @@ sample) and tfs_live.py (parse_folded, samples_by_pid) at fd8ed93c.
 
 A profile point's window (plugin.Context.profile_window, load.Sweep) gets a
 WindowProfile instead: from the observer CPU, perf stat of every owner's CPU and
-perf record of call graphs on one owner's CPU, both running until stopped right
+perf record of call graphs on one owner's CPU (sampling cycles where the guest has
+a hardware PMU, else cpu-clock, labelled a fallback), both running until stopped right
 after the window's run, then perf report, perf script and inferno over the load
 loop's time alone (harness/perf_report.py reads what it writes).
 
@@ -158,13 +159,20 @@ class Profiler:
 
 
 # A profile window's perf: the hardware counters perf stat counts on each owner's CPU, its interval,
-# the sampling event and rate of perf record on the profiled owner's CPU (cpu-clock: the guest's
-# hrtimer, with or without a virtual PMU; the counters need one), its call graphs (DWARF: release
-# builds keep .eh_frame, not frame pointers) and its clock (CLOCK_REALTIME, the load loop's).
+# the sampling event of perf record on the profiled owner's CPU (cycles where the guest has a hardware
+# PMU; else cpu-clock, the guest's hrtimer, a labelled fallback, and no perf stat runs: there is
+# nothing it could count) and its rate, its call graphs (DWARF: release builds keep .eh_frame, not
+# frame pointers) and its clock (CLOCK_REALTIME, the load loop's).
 WINDOW_COUNTERS = ("instructions", "cycles")
 WINDOW_STAT_INTERVAL_MS = 1000
-WINDOW_EVENT, WINDOW_FREQUENCY, WINDOW_CALL_GRAPH, WINDOW_MMAP = "cpu-clock", 499, "dwarf", "64M"
+WINDOW_EVENTS = dict(hardware="cycles", fallback="cpu-clock")
+WINDOW_FREQUENCY, WINDOW_CALL_GRAPH, WINDOW_MMAP = 499, "dwarf", "64M"
 WINDOW_CLOCK = "realtime"
+# The x86 kernel registers its core PMU as event source "cpu" only once it found hardware counters
+# (arch/x86/events/core.c init_hw_perf_events); in a KVM guest without a virtual PMU (-cpu host,pmu=off,
+# or the host's kvm.enable_pmu=N) it logs "no PMU driver, software events only" and registers none.
+# caps/pmu_name names the counters' model (e.g. skylake).
+PMU_DEVICE = "sys/bus/event_source/devices/cpu"
 # How long perf gets to start counting before the window's run, and perf's exit status once SIGINT
 # stopped it (perf 6.12: 128 + SIGINT, for record and stat alike).
 WINDOW_START_SECONDS = 1.0
@@ -182,6 +190,14 @@ SAMPLE_TIME = re.compile(r"^# time of (first|last) sample : (\d+\.\d+)\s*$", re.
 COVER_SECONDS = 0.5
 
 
+def guest_pmu(root):
+    """{available, device, name}: whether the guest kernel under `root` has a hardware PMU (PMU_DEVICE)."""
+    device = Path(root) / PMU_DEVICE
+    name = device / "caps" / "pmu_name"
+    return dict(available=device.is_dir(), device=f"/{PMU_DEVICE}",
+                name=name.read_text().strip() if name.is_file() else None)
+
+
 def sample_span(text):
     """{first, last} sample times of perf report --header-only's text."""
     found = {kind: float(value) for kind, value in SAMPLE_TIME.findall(text)}
@@ -192,9 +208,10 @@ def sample_span(text):
 class WindowProfile:
     """perf on a stack's owners over one measure window, on the guest system (case.System): perf stat
     of WINDOW_COUNTERS per CPU of `owner_cpus` every WINDOW_STAT_INTERVAL_MS and perf record of call
-    graphs on owner `owner`'s CPU (owner_cpus[owner]), both from the observer CPUs `observer`, started
-    by start() and stopped (SIGINT) by stop(); report() writes WINDOW_FILES under `directory` from
-    the samples of the load loop alone. `tools` is the profileTools root, `work` a scratch directory
+    graphs on owner `owner`'s CPU (owner_cpus[owner]; cycles with the guest's hardware PMU, guest_pmu(),
+    else cpu-clock, a fallback the record names), both from the observer CPUs `observer`, started
+    by start() and stopped (SIGINT) by stop(); report() writes WINDOW_FILES (but stat without a PMU)
+    under `directory` from the samples of the load loop alone. `tools` is the profileTools root, `work` a scratch directory
     for perf's data, `executable` the server's executable name (its samples' shared object), `place`
     where `directory` is in the case's results (the record's `directory`, e.g. profile/<window>)."""
 
@@ -210,6 +227,9 @@ class WindowProfile:
         self.perf, self.clock, self.sleep = perf or PERF, clock, sleep
         self.data = self.work / "perf.data"
         self.procs, self.record = {}, None
+        self.pmu = guest_pmu(system.root)
+        self.event = WINDOW_EVENTS["hardware" if self.pmu["available"] else "fallback"]
+        self.files = {name: file for name, file in WINDOW_FILES.items() if name != "stat" or self.pmu["available"]}
 
     def start(self):
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -218,21 +238,23 @@ class WindowProfile:
             self.system.set_sysctl(key, value)
         cpus = ",".join(map(str, self.owner_cpus))
         stat = self.directory / WINDOW_FILES["stat"]
-        argv = dict(
-            stat=self.system.pinned(self.observer, [
+        argv = dict(record=self.system.pinned(self.observer, [
+            self.perf, "record", "-e", self.event, "-F", str(WINDOW_FREQUENCY), "-a", "-C", str(self.cpu),
+            "--call-graph", WINDOW_CALL_GRAPH, "-m", WINDOW_MMAP, "-k", WINDOW_CLOCK, "-o", str(self.data)]))
+        if self.pmu["available"]:
+            argv["stat"] = self.system.pinned(self.observer, [
                 self.perf, "stat", "-A", "-a", "-C", cpus, "-e", ",".join(WINDOW_COUNTERS), "-I",
-                str(WINDOW_STAT_INTERVAL_MS), "-x", ",", "-o", str(stat)]),
-            record=self.system.pinned(self.observer, [
-                self.perf, "record", "-e", WINDOW_EVENT, "-F", str(WINDOW_FREQUENCY), "-a", "-C", str(self.cpu),
-                "--call-graph", WINDOW_CALL_GRAPH, "-m", WINDOW_MMAP, "-k", WINDOW_CLOCK, "-o", str(self.data)]))
+                str(WINDOW_STAT_INTERVAL_MS), "-x", ",", "-o", str(stat)])
         self.record = dict(directory=self.place, owner=self.owner, cpu=self.cpu, owner_cpus=self.owner_cpus, observer=self.observer,
                            executable=self.executable, counters=list(WINDOW_COUNTERS),
-                           stat_interval_ms=WINDOW_STAT_INTERVAL_MS, event=WINDOW_EVENT, frequency=WINDOW_FREQUENCY,
+                           stat_interval_ms=WINDOW_STAT_INTERVAL_MS, pmu=self.pmu, event=self.event,
+                           event_fallback=not self.pmu["available"], frequency=WINDOW_FREQUENCY,
                            call_graph=WINDOW_CALL_GRAPH, clock=WINDOW_CLOCK, argv=argv)
         # perf stat's intervals count from its start (CLOCK_REALTIME just before it).
         self.record["stat_started"] = self.clock()
         for name in ("stat", "record"):
-            self.procs[name] = self.system.start(argv[name], f"perf-{name}")
+            if name in argv:
+                self.procs[name] = self.system.start(argv[name], f"perf-{name}")
         self.sleep(WINDOW_START_SECONDS)
         for name, (proc, log) in self.procs.items():
             require(proc.poll() is None, f"perf {name} exited ({proc.returncode}) as it started: "
@@ -259,7 +281,7 @@ class WindowProfile:
         seconds: the load loop); returns the record."""
         require("exit_status" in self.record, "the profile was not stopped")
         span = f"{start:.6f},{end:.6f}"
-        files = {name: self.directory / file for name, file in WINDOW_FILES.items()}
+        files = {name: self.directory / file for name, file in self.files.items()}
         self.record.update(loop=dict(start=start, end=end), data_bytes=self.data.stat().st_size)
         code, log = self.system.run([self.perf, "report", "-i", str(self.data), "--header-only"], "perf-header",
                                     PROFILE_TOOL_SECONDS)
@@ -278,12 +300,13 @@ class WindowProfile:
                                      "--time", span], "perf-script", PROFILE_SCRIPT_SECONDS, stdout=script)
         self.system.restore_sysctls()
         require(code == 0, f"perf script failed ({code}): {log[-2000:]}")
-        title = f"{self.executable}: owner {self.owner} (CPU {self.cpu}), {WINDOW_EVENT} {WINDOW_FREQUENCY} Hz"
+        title = (f"{self.executable}: owner {self.owner} (CPU {self.cpu}), {self.event} {WINDOW_FREQUENCY} Hz"
+                 + ("" if self.pmu["available"] else " (fallback: the guest has no PMU)"))
         for argv, output, label in (([str(self.tools / COLLAPSE), str(script)], files["folded"], "collapse-perf"),
                                     ([str(self.tools / FLAMEGRAPH), "--title", title, str(files["folded"])],
                                      files["svg"], "flamegraph")):
             code, log = self.system.run(argv, label, PROFILE_TOOL_SECONDS, stdout=output)
             require(code == 0, f"{label} failed ({code}): {log[-2000:]}")
-        self.record.update(script_bytes=script.stat().st_size, files=dict(WINDOW_FILES),
+        self.record.update(script_bytes=script.stat().st_size, files=dict(self.files),
                            sizes={name: path.stat().st_size for name, path in files.items()})
         return self.record

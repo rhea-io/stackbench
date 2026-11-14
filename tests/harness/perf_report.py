@@ -6,7 +6,9 @@
 It reads the case's case.json, measure.json (results.profile: the window's point record and its
 perf record) and the profile's files in cases/<name>/<perf record's directory>/:
   perf-report.txt   perf report --stdio --no-children -g none -n --sort dso,sym: self samples per
-                    shared object and symbol of owner 0's CPU over the load loop (parse_report())
+                    shared object and symbol of owner 0's CPU over the load loop (parse_report()):
+                    of cycles where the guest had a hardware PMU, else of cpu-clock (the perf
+                    record's `pmu` and `event_fallback` say which; the report labels a fallback)
   perf-threads.txt  the same per thread (--sort pid; parse_threads())
   perf-stat.csv     perf stat -A -a -C <owner CPUs> -I 1000 -x , of instructions and cycles
                     (parse_stat())
@@ -14,12 +16,15 @@ perf record) and the profile's files in cases/<name>/<perf record's directory>/:
 and prints:
   (a) where the call graphs are, the samples per thread on the sampled CPU;
   (b) per owner CPU: instructions and cycles per second over perf stat's whole intervals inside
-      the load loop (counted_in()), and per request: over the owner's frames per second of the
-      loop on ntcp (its own-flow frames received in the window: received - handed_off +
-      handoffs_received, observe.plausibility()), over its share of the window's accepted
-      connections times the completed requests on IX (owner_stats; an ESTIMATE, labelled so);
-      unavailable, with perf's reason, where the guest had no hardware counters;
-  (c) the samples per group (classify()), each with its hottest symbols.
+      the load loop (counted_in(); a count perf scaled because it shared counters is marked), and per
+      request: over the owner's frames per second of the loop on ntcp (its own-flow frames received
+      in the window: received - handed_off + handoffs_received, observe.plausibility()), over its
+      share of the window's accepted connections times the completed requests on IX (owner_stats;
+      an ESTIMATE, labelled so); unavailable where the guest had no PMU (no perf stat ran) or with
+      perf's reason where it could not count them;
+  (c) the samples per group (classify()), each with its hottest symbols and its share of the event
+      (`percent`: the sum of its rows' perf report overhead, weighted by each sample's period, cycles
+      or nanoseconds, so a sampling period perf adapted does not skew it; rounded per row).
 
 Classification (classify(), RULES): the first rule that matches a sample's shared object (dso) and
 symbol names its group; a sample no rule matches is `unclassified`, a group of its own that no
@@ -260,40 +265,45 @@ def parse_threads(text):
 
 
 def parse_stat(text):
-    """perf stat -A -I <ms> -x , output: {cpu: {event: [(seconds since its start, count or None, why None)]}},
-    each list in time order (an interval ends at its time, begins at the one before or at 0)."""
+    """perf stat -A -I <ms> -x , output: {cpu: {event: [(seconds since its start, count or None, why None,
+    percent of the interval it was counted)]}}, each list in time order (an interval ends at its time,
+    begins at the one before or at 0; below 100 percent perf multiplexed the counter and scaled its count)."""
     found = {}
     for line in text.splitlines():
         if not line.strip() or line.startswith("#"):
             continue
         fields = line.split(",")
-        require(len(fields) >= 5 and re.fullmatch(r"CPU\d+", fields[1]),
+        require(len(fields) >= 7 and re.fullmatch(r"CPU\d+", fields[1]),
                 f"perf stat: not an -A -I -x , row: {line[:200]!r}")
-        time, cpu, value, event = float(fields[0]), int(fields[1][3:]), fields[2], fields[4]
+        time, cpu, value, event, share = float(fields[0]), int(fields[1][3:]), fields[2], fields[4], float(fields[6])
         count, why = (int(value), None) if re.fullmatch(r"\d+", value) else (None, value)
-        found.setdefault(cpu, {}).setdefault(event, []).append((time, count, why))
+        found.setdefault(cpu, {}).setdefault(event, []).append((time, count, why, share))
     require(found, "perf stat: no counts")
     return found
 
 
 def counted_in(stat, started, start, end):
     """Per CPU and event, the counts of perf stat's intervals wholly inside [start, end] (CLOCK_REALTIME;
-    perf stat started at `started`): {cpu: {event: {count, seconds, intervals} or {unavailable: why}}}."""
+    perf stat started at `started`): {cpu: {event: {count, seconds, intervals[, multiplexed: the least percent
+    of an interval it was counted]} or {unavailable: why}}}."""
     result = {}
     for cpu, events in stat.items():
         for event, rows in events.items():
             inside, previous = [], 0.0
-            for time, count, why in rows:
+            for time, count, why, share in rows:
                 if started + previous >= start and started + time <= end:
-                    inside.append((time - previous, count, why))
+                    inside.append((time - previous, count, why, share))
                 previous = time
             if not inside:
                 entry = dict(unavailable="no whole interval inside the load loop")
-            elif any(count is None for _, count, _ in inside):
-                entry = dict(unavailable=next(why for _, count, why in inside if count is None))
+            elif any(count is None for _, count, _, _ in inside):
+                entry = dict(unavailable=next(why for _, count, why, _ in inside if count is None))
             else:
-                entry = dict(count=sum(count for _, count, _ in inside),
-                             seconds=round(sum(seconds for seconds, _, _ in inside), 6), intervals=len(inside))
+                entry = dict(count=sum(count for _, count, _, _ in inside),
+                             seconds=round(sum(seconds for seconds, _, _, _ in inside), 6), intervals=len(inside))
+                least = min(share for _, _, _, share in inside)
+                if least < 100:
+                    entry["multiplexed"] = least
             result.setdefault(cpu, {})[event] = entry
     return result
 
@@ -339,17 +349,24 @@ def build(case_dir, top=8):
     directory = case_dir / perf["directory"]
     files = {name: directory / file for name, file in perf["files"].items()}
     report = parse_report(files["report"].read_text())
+    require(report["event"].split(":")[0] == perf["event"],
+            f"perf report's samples are of {report['event']!r}, the profile recorded {perf['event']!r}")
+    pmu, fallback = perf["pmu"], perf["event_fallback"]
+    require(fallback is not pmu["available"], f"the profile's event_fallback {fallback} beside its PMU {pmu}")
     threads = parse_threads(files["threads"].read_text())
     loop = perf["loop"]
     seconds = loop["end"] - loop["start"]
-    counts = counted_in(parse_stat(files["stat"].read_text()), perf["stat_started"], loop["start"], loop["end"])
-    groups = {group: dict(samples=0, symbols=[]) for group in GROUPS[stack]}
+    require(("stat" in files) is pmu["available"], f"the profile's files {sorted(files)} beside its PMU {pmu}")
+    counts = counted_in(parse_stat(files["stat"].read_text()), perf["stat_started"], loop["start"],
+                        loop["end"]) if "stat" in files else {}
+    groups = {group: dict(samples=0, percent=0.0, symbols=[]) for group in GROUPS[stack]}
     for row in report["rows"]:
         group = classify(stack, perf["executable"], row["dso"], row["kernel"], row["symbol"])
         groups[group]["samples"] += row["samples"]
+        groups[group]["percent"] += row["percent"]
         groups[group]["symbols"].append(dict(samples=row["samples"], dso=row["dso"], symbol=row["symbol"]))
     for entry in groups.values():
-        entry["percent"] = round(100 * entry["samples"] / report["samples"], 2)
+        entry["percent"] = round(entry["percent"], 2)
         entry["symbols"] = sorted(entry["symbols"], key=lambda s: -s["samples"])[:top]
     requests = owner_requests(stack, point)
     owners = {}
@@ -365,6 +382,8 @@ def build(case_dir, top=8):
                 row[f"{event}_per_request"] = round(entry["count"] / entry["seconds"] / rate, 1)
         if all("count" in row[e] for e in ("instructions", "cycles")) and row["cycles"]["count"]:
             row["ipc"] = round(row["instructions"]["count"] / row["cycles"]["count"], 3)
+        if not pmu["available"]:
+            row["counters_unavailable"] = f"the guest has no PMU (no {pmu['device']})"
         owners[str(owner)] = row
     build_record = case.get("build") or {}
     return dict(case=case["name"], stack=stack, build_type=build_record.get("requested"),
@@ -373,13 +392,18 @@ def build(case_dir, top=8):
                            completed=point["completed"], p99_us=point["p99_us"], valid=point["valid"],
                            connections=point["connections"]),
                 loop=dict(loop, seconds=round(seconds, 6)), sampled=dict(owner=perf["owner"], cpu=perf["cpu"],
-                event=perf["event"], frequency=perf["frequency"], call_graph=perf["call_graph"],
+                event=perf["event"], fallback=fallback, pmu=pmu, frequency=perf["frequency"],
+                call_graph=perf["call_graph"],
                 samples=report["samples"], folded=str(files["folded"]), svg=str(files["svg"])),
                 threads=threads["threads"], owners=owners, groups=groups,
                 notes=["groups by symbol name and shared object (no DWARF line tables in a release build)",
                        "inlined DPDK mempool/mbuf code counts for the function it was inlined into",
+                       "a group's % is its share of the event (perf report's period-weighted overhead), its samples "
+                       "the sample count",
                        "per-request counts: perf stat's whole intervals in the load loop as a rate, over the "
                        "owner's requests per second of the loop"]
+                + ([f"FALLBACK: the guest had no hardware PMU (no {pmu['device']}): samples are cpu-clock "
+                    "(hrtimer) ticks, not cycles, and the counters are unavailable"] if fallback else [])
                 + (["IX requests per owner are an ESTIMATE: completed x the owner's share of accepted connections"]
                    if stack == "ix" else
                    ["ntcp requests per owner are its own-flow frames received (requests and their ACKs alike)"]))
@@ -393,7 +417,9 @@ def text(result):
              f"{result['point']['connections']} connections, valid {result['point']['valid']}; load loop "
              f"{result['loop']['seconds']:.3f} s"]
     s = result["sampled"]
-    lines += [f"(a) owner {s['owner']} on CPU {s['cpu']}: {s['samples']} samples of {s['event']} at {s['frequency']} Hz, "
+    event = (f"{s['event']} (FALLBACK: the guest has no PMU)" if s["fallback"] else
+             f"{s['event']} (hardware, guest PMU {s['pmu']['name']})")
+    lines += [f"(a) owner {s['owner']} on CPU {s['cpu']}: {s['samples']} samples of {event} at {s['frequency']} Hz, "
               f"{s['call_graph']} call graphs: {s['folded']}, {s['svg']}",
               "    threads on that CPU: " + ", ".join(f"{t['comm']}/{t['tid']} {t['samples']} ({t['percent']}%)"
                                                      for t in result["threads"])]
@@ -403,10 +429,12 @@ def text(result):
             lines.append(f"    {owner:>5}  {row['cpu']:>3}  {row['instructions_per_second']:>13,}  "
                          f"{row['cycles_per_second']:>13,}  {row.get('ipc', 0):>5}  {row['requests']:>14,.1f}  "
                          f"{row['instructions_per_request']:>9,}  {row['cycles_per_request']:>10,}  {row['basis']}"
-                         + (" [ESTIMATE]" if row["estimate"] else ""))
+                         + (" [ESTIMATE]" if row["estimate"] else "")
+                         + "".join(f" [{e} MULTIPLEXED: counted {row[e]['multiplexed']}% of the time, scaled]"
+                                   for e in ("instructions", "cycles") if "multiplexed" in row[e]))
         else:
-            why = "; ".join(f"{e}: {row[e].get('unavailable')}" for e in ("instructions", "cycles")
-                            if "unavailable" in row[e])
+            why = row.get("counters_unavailable") or "; ".join(
+                f"{e}: {row[e].get('unavailable')}" for e in ("instructions", "cycles") if "unavailable" in row[e])
             lines.append(f"    {owner:>5}  {row['cpu']:>3}  counters unavailable ({why}); requests {row['requests']} "
                          f"({row['basis']})")
     lines.append(f"(c) group               samples      %   hottest symbols")

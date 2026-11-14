@@ -254,7 +254,11 @@ class WindowProfileTest(unittest.TestCase):
         self.pins = []
         self.system.pinned = lambda cpus, argv: (self.pins.append(list(cpus)), list(argv))[1]
 
-    def profile(self, first=1000.0, last=1003.5):
+    def profile(self, first=1000.0, last=1003.5, pmu=True):
+        if pmu:
+            caps = self.root / profiling.PMU_DEVICE / "caps"
+            caps.mkdir(parents=True)
+            (caps / "pmu_name").write_text("skylake\n")
         perf = self.tmp / "perf"
         perf.write_text(FAKE_PERF.format(python=sys.executable, fixtures=str(FIXTURES), log=str(self.tmp / "argv"),
                                          first=first, last=last))
@@ -270,15 +274,31 @@ class WindowProfileTest(unittest.TestCase):
         stat = (self.tmp / "argv/stat").read_text().split()
         self.assertEqual(stat[:9], ["stat", "-A", "-a", "-C", "0,1,2,3", "-e", "instructions,cycles", "-I", "1000"])
         recorded = (self.tmp / "argv/record").read_text().split()
-        self.assertEqual(recorded[:16], ["record", "-e", "cpu-clock", "-F", "499", "-a", "-C", "0", "--call-graph",
+        self.assertEqual(recorded[:16], ["record", "-e", "cycles", "-F", "499", "-a", "-C", "0", "--call-graph",
                                          "dwarf", "-m", "64M", "-k", "realtime", "-o", str(self.tmp / "work/perf.data")])
         self.assertEqual(record["exit_status"], dict(stat=130, record=130))
+        self.assertEqual((record["event"], record["event_fallback"], record["pmu"]),
+                         ("cycles", False, dict(available=True, device="/" + profiling.PMU_DEVICE, name="skylake")))
         self.assertEqual((record["owner"], record["cpu"], record["directory"]), (0, 0, "profile/w"))
         self.assertEqual(record["samples"], dict(first=1000.0, last=1003.5))
         self.assertEqual(self.pins, [[16], [16]])
         for name in profiling.WINDOW_FILES:
             self.assertTrue((self.tmp / "out/profile/w" / profiling.WINDOW_FILES[name]).stat().st_size, name)
         self.assertEqual((self.root / "proc/sys/kernel/kptr_restrict").read_text(), "1\n")
+
+    def test_without_a_pmu_cpu_clock_is_sampled_as_a_fallback_and_nothing_counted(self):
+        profile = self.profile(pmu=False).start()
+        time.sleep(0.5)
+        profile.stop()
+        record = profile.report(1000.5, 1003.2)
+        self.assertFalse((self.tmp / "argv/stat").exists())
+        self.assertEqual((self.tmp / "argv/record").read_text().split()[:3], ["record", "-e", "cpu-clock"])
+        self.assertEqual((record["event"], record["event_fallback"], record["pmu"]["available"]),
+                         ("cpu-clock", True, False))
+        self.assertEqual(record["exit_status"], dict(record=130))
+        self.assertEqual(sorted(record["files"]), sorted(set(profiling.WINDOW_FILES) - {"stat"}))
+        self.assertEqual(self.pins, [[16]])
+        self.assertFalse((self.tmp / "out/profile/w" / profiling.WINDOW_FILES["stat"]).exists())
 
     def test_samples_that_miss_the_loop_fail(self):
         profile = self.profile(first=1001.0).start()

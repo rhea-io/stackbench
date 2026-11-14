@@ -64,13 +64,17 @@ class ParseTest(unittest.TestCase):
     def test_perf_stat_per_cpu_intervals(self):
         stat = report.parse_stat(fixture("system-stat.csv"))
         self.assertEqual(sorted(stat), [35, 37])
-        self.assertEqual(stat[35]["instructions"][0], (1.001019723, 7959413559, None))
+        self.assertEqual(stat[35]["instructions"][0], (1.001019723, 7959413559, None, 100.0))
         self.assertEqual(len(stat[37]["cycles"]), 4)
         counted = report.counted_in(stat, 1000.0, 1000.5, 1003.2)
         self.assertEqual(counted[35]["instructions"], dict(count=7959221616 + 7958164324,
                                                            seconds=round(3.005072343 - 1.001019723, 6), intervals=2))
         self.assertEqual(report.counted_in(stat, 1000.0, 1000.5, 1001.5)[35]["cycles"],
                          dict(unavailable="no whole interval inside the load loop"))
+        # an interval perf multiplexed (it counted the event 62.5% of the time and scaled the count)
+        shared = report.parse_stat("1.0,CPU1,100,,cycles,625000000,62.50,,\n2.0,CPU1,100,,cycles,1000000000,100.00,,\n")
+        self.assertEqual(report.counted_in(shared, 0.0, 0.0, 2.0)[1]["cycles"],
+                         dict(count=200, seconds=2.0, intervals=2, multiplexed=62.5))
 
     def test_counters_a_guest_without_a_pmu_cannot_count(self):
         # perf's <not supported> (real: perf stat -e cycles:pp on the host), in the -A layout
@@ -180,18 +184,27 @@ class BuildTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
 
-    def case(self, stack, point_stack):
+    def case(self, stack, point_stack, pmu=True):
         directory = self.tmp / f"{stack}-2"
         files = dict(stat="perf-stat.csv", report="perf-report.txt", threads="perf-threads.txt", folded="perf.folded",
                      svg="perf.svg")
         place = directory / "profile/q-poisson-32-fixed-profile"
         place.mkdir(parents=True)
+        if not pmu:
+            del files["stat"]
         for name, source in (("stat", "system-stat.csv"), ("report", "system-report.txt"),
                              ("threads", "system-threads.txt")):
-            shutil.copy(FIXTURES / source, place / files[name])
+            if name in files:
+                shutil.copy(FIXTURES / source, place / files[name])
+        event = "cycles" if pmu else "cpu-clock"
+        if pmu:
+            # the host's cpu-clock report as a cycles one: only its header names the event
+            report_file = place / files["report"]
+            report_file.write_text(report_file.read_text().replace("of event 'cpu-clock'", "of event 'cycles:P'"))
         perf = dict(directory="profile/q-poisson-32-fixed-profile", owner=0, cpu=35, owner_cpus=[35, 37],
-                    executable="mtd", counters=["instructions", "cycles"], event="cpu-clock", frequency=499,
-                    call_graph="dwarf", stat_started=1000.0, loop=self.LOOP, files=files)
+                    executable="mtd", counters=["instructions", "cycles"], event=event, event_fallback=not pmu,
+                    pmu=dict(available=pmu, device="/sys/bus/event_source/devices/cpu", name="skylake" if pmu else None),
+                    frequency=499, call_graph="dwarf", stat_started=1000.0, loop=self.LOOP, files=files)
         point = dict(completed=27000, throughput_rps=10000.0, offered_rate=10000.0, p99_us=80.0, valid=True,
                      connections=32, **point_stack)
         (directory / "case.json").write_text(json.dumps(dict(name=f"{stack}-2", stack=stack,
@@ -217,9 +230,36 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(owner["instructions_per_request"],
                          round((7959221616 + 7958164324) / round(seconds, 6) / rate, 1))
         self.assertEqual(owner["ipc"], round((7959221616 + 7958164324) / (2998981546 + 2998980197), 3))
+        self.assertEqual(result["groups"][report.KERNEL]["percent"],
+                         round(sum(row["percent"] for row in report.parse_report(fixture("system-report.txt"))["rows"]
+                                   if row["kernel"]), 2))
         text = report.text(result)
         self.assertIn("(c) group", text)
+        self.assertIn("samples of cycles (hardware, guest PMU skylake)", text)
         self.assertNotIn("ESTIMATE]", text)
+        self.assertNotIn("FALLBACK", text)
+        self.assertNotIn("MULTIPLEXED", text)
+
+    def test_without_a_pmu_the_samples_are_a_labelled_cpu_clock_fallback_and_nothing_is_counted(self):
+        directory = self.case("ntcp", dict(stack=dict(plausibility=dict(owners={
+            "0": dict(connections=20, own_flow_frames=20250), "1": dict(connections=12, own_flow_frames=6750)}))),
+            pmu=False)
+        result = report.build(directory)
+        self.assertTrue(result["sampled"]["fallback"])
+        self.assertEqual(result["owners"]["0"]["counters_unavailable"],
+                         "the guest has no PMU (no /sys/bus/event_source/devices/cpu)")
+        self.assertNotIn("instructions_per_request", result["owners"]["0"])
+        text = report.text(result)
+        self.assertIn("samples of cpu-clock (FALLBACK: the guest has no PMU)", text)
+        self.assertIn("counters unavailable (the guest has no PMU", text)
+        self.assertIn("note: FALLBACK", text)
+
+    def test_a_report_of_another_event_than_the_profiles_is_refused(self):
+        directory = self.case("ix", dict(owner_stats=dict(owners={"0": dict(accepted=1), "1": dict(accepted=1)})))
+        place = directory / "profile/q-poisson-32-fixed-profile/perf-report.txt"
+        place.write_text(place.read_text().replace("'cycles:P'", "'cpu-clock'"))
+        with self.assertRaisesRegex(report.ReportError, "the profile recorded 'cycles'"):
+            report.build(directory)
 
     def test_ix_estimates_requests_by_connection_share(self):
         directory = self.case("ix", dict(owner_stats=dict(owners={"0": dict(accepted=24), "1": dict(accepted=8)})))
