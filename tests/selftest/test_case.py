@@ -246,6 +246,7 @@ def write():
     status = dict(schema="ntcp-mux-status-v3", address=config["address"], owners=owners, threads=owners,
                   steering=dict(mode="rss"), tso=dict(requested=True, active=False),
                   checksum_offload=dict(requested=True, rx=True, tx=False), mbufs_per_queue=16383, build=build,
+                  timer_wheel=dict(preset="datacenter", tick_ns=1024, slots=64, levels=13, coverage_ns=63 << 46),
                   flush=flush,
                   lcores=lcores, max_connections_per_owner=config["max_connections"],
                   memory_bytes=memory_bytes, memory_source="config", buffer_memory=group,
@@ -384,6 +385,8 @@ class NtcpStatusTest(CaseTestBase):
         # the port's mbufs per queue, and its buffer shortages at the snapshot: the port's once, from owner 0,
         # never summed; each owner's tx_nombuf and their sum
         self.assertEqual(record["mbufs_per_queue"], 16383)
+        self.assertEqual(record["timer_wheel"], dict(preset="datacenter", tick_ns=1024, slots=64, levels=13,
+                                                     coverage_ns=63 << 46))
         self.assertEqual(record["buffer_shortages"], dict(
             port=dict(rx_nombuf=5, rx_missed=6), port_owner=0,
             owners={str(o): dict(tx_nombuf=1) for o in range(4)}, tx_nombuf=4))
@@ -636,6 +639,7 @@ class NtcpStatusTest(CaseTestBase):
         self.assertIsNone(record["tso"])
         self.assertIsNone(record["checksum_offload"])
         self.assertIsNone(record["mbufs_per_queue"])
+        self.assertIsNone(record["timer_wheel"])
         self.assertIsNone(record["buffer_shortages"])
         self.assertIsNone(record["discarded_definition"])
         self.assertIsNone(record["drops"])

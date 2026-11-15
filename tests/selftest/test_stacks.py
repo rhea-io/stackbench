@@ -517,12 +517,17 @@ BUFFERS = dict(send=dict(min=4096, initial=65536, max=4 << 20, tuned=True),
                receive=dict(min=4096, initial=65536, max=32 << 20, tuned=True), window_scale=10)
 
 
+# ntcp's Datacenter timer wheel in nanoseconds, as a shim at ntcp f8fabc1 names it (since ntcp 9ec0cd9 Internet's
+# geometry).
+TIMER_WHEEL = dict(preset="datacenter", tick_ns=1024, slots=64, levels=13, coverage_ns=63 << 46)
+
+
 def ntcp_status(*members, address="198.18.0.1"):
     """An ntcp-mux-status-v3 object (stacks/ntcp/src/status.rs) with <members>."""
     return {"schema": native.NTCP_STATUS_SCHEMA, "address": address, "owners": len(members),
             "threads": len(members), "steering": {"mode": "rss"}, "tso": {"requested": True, "active": False},
             "checksum_offload": {"requested": True, "rx": True, "tx": True}, "mbufs_per_queue": 16383,
-            "flush": native.NTCP_FLUSH, "lcores": native.NTCP_LCORES, "memory_bytes": GUEST_MEMORY_BYTES,
+            "timer_wheel": dict(TIMER_WHEEL), "flush": native.NTCP_FLUSH, "lcores": native.NTCP_LCORES, "memory_bytes": GUEST_MEMORY_BYTES,
             "memory_source": "config", "buffer_memory": BUFFER_MEMORY,
             "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=BUFFER_MEMORY["max"],
                                   buffer_floor=BUFFER_FLOOR, buffers=BUFFERS,
@@ -1277,6 +1282,16 @@ class StatusFileTest(unittest.TestCase):
         deferring = ntcp_status(finished(shim_counts=counts), finished())
         self.assertEqual((native.status_problems(deferring, TOKEN), native.status_deviations(deferring, TOKEN)),
                          ([], []))
+
+    def test_the_timer_wheel_is_recorded_and_a_status_without_one_refused(self):
+        status = ntcp_status(finished(), finished())
+        self.assertEqual(native.timer_wheel(status), TIMER_WHEEL)
+        with self.assertRaisesRegex(stacks.StackError, "names no timer_wheel .a shim before ntcp 2ebe2dd"):
+            native.timer_wheel({k: v for k, v in status.items() if k != "timer_wheel"})
+        for broken in (None, dict(TIMER_WHEEL, slots=0), dict(TIMER_WHEEL, preset=""), dict(TIMER_WHEEL, extra=1),
+                       {k: v for k, v in TIMER_WHEEL.items() if k != "levels"}, dict(TIMER_WHEEL, tick_ns=True)):
+            with self.subTest(broken=broken), self.assertRaisesRegex(stacks.StackError, "is not .'preset'"):
+                native.timer_wheel(dict(status, timer_wheel=broken))
 
     def test_the_mbufs_per_queue_and_the_buffer_shortages_are_only_recorded(self):
         status = ntcp_status(finished(rx_nombuf=3, rx_missed=9, tx_nombuf=1),

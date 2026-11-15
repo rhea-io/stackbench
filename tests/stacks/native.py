@@ -1692,6 +1692,24 @@ def mbufs_per_queue(status):
     return value
 
 
+# The owners' timer wheel a shim names (ntcp's EndpointConfig::timer_wheel, stacks/ntcp/src/lib.rs TIMER_WHEEL):
+# the preset and the geometry ntcp resolved it to in the owners' nanosecond timebase.
+NTCP_TIMER_WHEEL_KEYS = ("preset", "tick_ns", "slots", "levels", "coverage_ns")
+
+
+def timer_wheel(status):
+    """The owners' timer wheel the shim of <status> configured (the status header's "timer_wheel", since ntcp
+    2ebe2dd): dict(preset=, tick_ns=, slots=, levels=, coverage_ns=). Raises StackError for a status without it
+    (a shim before ntcp 2ebe2dd) or one that is malformed."""
+    require("timer_wheel" in status, "the ntcp status names no timer_wheel (a shim before ntcp 2ebe2dd)")
+    wheel = status["timer_wheel"]
+    require(isinstance(wheel, dict) and set(wheel) == set(NTCP_TIMER_WHEEL_KEYS)
+            and isinstance(wheel["preset"], str) and wheel["preset"]
+            and all(type(wheel[k]) is int and wheel[k] > 0 for k in NTCP_TIMER_WHEEL_KEYS[1:]),
+            f"the ntcp status's timer_wheel {wheel!r} is not {list(NTCP_TIMER_WHEEL_KEYS)} with a name and counts")
+    return {key: wheel[key] for key in NTCP_TIMER_WHEEL_KEYS}
+
+
 def buffer_shortages(counters, whose):
     """The packet buffer shortages in <counters> ({owner: ntcp counters}, a snapshot's or their growth over a
     window; <whose> names them in errors): dict(port={PORT_BUFFER_COUNTERS} as the lowest owner read them,
