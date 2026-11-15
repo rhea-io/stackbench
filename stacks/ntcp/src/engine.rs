@@ -335,6 +335,9 @@ impl<P: PacketIo> PacketIo for Stamped<P> {
     fn transmit(&mut self, packet: &[u8]) -> io::Result<TxOutcome> {
         self.0.transmit(packet)
     }
+    fn device_counters(&self) -> ntcp_io::DeviceCounters {
+        self.0.device_counters()
+    }
     fn timestamp_capabilities(&self) -> ntcp_io::TimestampCapabilities {
         ntcp_io::TimestampCapabilities {
             rx_hardware: true,

@@ -3568,6 +3568,8 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         end["checksum_offload"],
         serde_json::json!({"requested": false, "rx": false, "tx": false})
     );
+    // No port, no mbuf pools.
+    assert_eq!(end["mbufs_per_queue"], serde_json::Value::Null);
     assert_eq!(end["build"]["debug_assertions"], cfg!(debug_assertions));
     assert_eq!(end["flush"], "deferred");
     assert_eq!(end["lcores"], "main");
@@ -3587,6 +3589,10 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
     let counter = |m: &serde_json::Value, name: &str| m["counters"][name].as_u64().unwrap();
     for (owner, member) in members.iter().enumerate() {
         assert_eq!(member["state"], "finished", "{owner}");
+        // The loopback link has no packet buffers to run short of.
+        for name in ["rx_nombuf", "rx_missed", "tx_nombuf"] {
+            assert_eq!(counter(member, name), 0, "{owner} {name}");
+        }
         assert_eq!(member["max_buffer_bytes"].as_u64(), Some(budget), "{owner}");
         // The owners share the host's memory (none was configured), the peer
         // as a group of its own; each owner's floor admits its connections.

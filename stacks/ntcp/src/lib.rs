@@ -592,6 +592,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
             let (port, queues, steering) = dpdk::start(&config)?;
             let tso = json!({"requested": true, "active": port.tcp_segmentation});
             let checksums = status::checksum_offload(true, port.rx_checksum, port.tx_checksum);
+            let mbufs = port.mbufs_per_queue;
             debug_assert_eq!(queues.len(), owners);
             let flows = shared_flows(
                 steering.ownership,
@@ -621,6 +622,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
                 steering.description,
                 tso,
                 checksums,
+                Some(mbufs),
             )?;
             global
         }
@@ -645,12 +647,15 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
             json!({"mode": "loopback"}),
             tso,
             checksums,
+            None,
         )?;
     }
     Ok(global)
 }
 
-/// The status file of `config`, if it names one, written at once.
+/// The status file of `config`, if it names one, written at once; `mbufs`
+/// is the mbufs of each port queue's pool, None without a port.
+#[allow(clippy::too_many_arguments)]
 fn status(
     config: &Config,
     memory: Memory,
@@ -659,6 +664,7 @@ fn status(
     steering: Value,
     tso: Value,
     checksums: Value,
+    mbufs: Option<u32>,
 ) -> Result<Option<Arc<Status>>, (i32, String)> {
     let Some(path) = &config.status else {
         return Ok(None);
@@ -670,6 +676,7 @@ fn status(
     header.insert("steering".into(), steering);
     header.insert("tso".into(), tso);
     header.insert("checksum_offload".into(), checksums);
+    header.insert("mbufs_per_queue".into(), mbufs.into());
     header.insert("build".into(), status::build());
     header.insert("flush".into(), config.flush.name().into());
     header.insert("lcores".into(), config.lcores.name().into());

@@ -21,11 +21,14 @@
 //! without it, and every segment leaves alone (Started::tcp_segmentation
 //! and the status file tell). The mbufs keep ntcp's defaults, as its
 //! dpdk_echo does: 2048 octets of data room after the headroom (above the
-//! 74 an aggregate's headers need in its first mbuf) and 4095 per queue,
-//! of which the rings hold 2048; an aggregate of up to 64 KiB is a chain of
-//! at most 32 of them until the device sent it, so about 63 aggregates
-//! fit in flight per queue, and one the pool cannot hold waits
-//! (WouldBlock) until the ring drains.
+//! 74 an aggregate's headers need in its first mbuf) and 16383 per queue
+//! (PortConfig::mbufs_per_queue, about 40 MB of hugepages a queue; the
+//! status file names it), of which the rings hold 2048; an aggregate of up
+//! to 64 KiB is a chain of at most 32 of them until the device sent it, so
+//! about 447 aggregates fit in flight per queue beyond the rings, and one
+//! the pool cannot hold waits (WouldBlock) until the ring drains: a failed
+//! allocation counts in the owner's tx_nombuf, the port's receive
+//! shortages in rx_nombuf and rx_missed.
 //!
 //! TCP checksums. The port asks for checksum offload
 //! (PortConfig::checksum_offload, PortConfig::new's default, set here as
@@ -70,6 +73,8 @@ pub struct Started {
     /// Whether every attached queue leaves its segments' TCP checksums to
     /// the device.
     pub tx_checksum: bool,
+    /// The mbufs of each queue's pool (PortConfig::mbufs_per_queue).
+    pub mbufs_per_queue: u32,
     _port: Port,
 }
 
@@ -294,6 +299,7 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
             tcp_segmentation: port.tcp_segmentation(),
             rx_checksum: port.rx_checksum(),
             tx_checksum: port.tx_checksum(),
+            mbufs_per_queue: port_config.mbufs_per_queue,
             _port: port,
         },
         queues,

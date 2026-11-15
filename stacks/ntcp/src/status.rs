@@ -7,6 +7,7 @@
 //!  "threads": 2, "steering": {"mode": "rss", ...},
 //!  "tso": {"requested": true, "active": false},
 //!  "checksum_offload": {"requested": true, "rx": true, "tx": true},
+//!  "mbufs_per_queue": 16383 | null,
 //!  "build": {"profile": "release", "opt_level": "3", "debug": false,
 //!            "debug_level": "0" | null, "debug_assertions": false},
 //!  "flush": "deferred" | "immediate", "lcores": "main" | "owners",
@@ -187,6 +188,20 @@
 //! enables ntcp's per-discard feed, so "drop_events_lost" (discards a full
 //! feed could not report) stays 0.
 //!
+//! Every "counters" also holds the packet buffers the port ran short of
+//! (ntcp_native::Counters, ntcp_io::DeviceCounters), none of them in
+//! "drops" or "discarded": "rx_nombuf", the port's receive buffer
+//! allocation failures, and "rx_missed", the packets the device dropped
+//! with no receive buffer posted (DPDK imissed), are the port's, the same
+//! in every owner read at the same moment, never to be summed; "tx_nombuf"
+//! is the owner's own transmit attempts that found its queue's pool empty
+//! (also in "backend_backpressure"). All three only grow, 0 on the loopback
+//! link. They are read with the counters, at a snapshot and when the owner
+//! finishes: a DPDK port's statistics call, never made on a drive's path.
+//!
+//! "mbufs_per_queue" is the mbufs of each port queue's pool
+//! (PortConfig::mbufs_per_queue), null on the loopback link.
+//!
 //! "build" is what Cargo built the shim as (build.rs): its profile and
 //! optimization level, whether it carries debug info, the debug-info level
 //! the environment set for the profile (CARGO_PROFILE_<P>_DEBUG, null if
@@ -281,13 +296,16 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         ledger_split_refusals,
         drops,
         drop_events_lost,
+        rx_nombuf,
+        rx_missed,
+        tx_nombuf,
         ..
     } = *counters;
     let drops: Map<String, Value> = drops
         .iter()
         .map(|(reason, count)| (reason.name().to_owned(), count.into()))
         .collect();
-    json!({
+    let mut value = json!({
         "received": received,
         "transmitted": transmitted,
         "segmented": segmented,
@@ -328,7 +346,12 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         "ledger_split_refusals": ledger_split_refusals,
         "drops": drops,
         "drop_events_lost": drop_events_lost,
-    })
+    });
+    // Beside json!'s: one macro of them all passes its recursion limit.
+    value["rx_nombuf"] = rx_nombuf.into();
+    value["rx_missed"] = rx_missed.into();
+    value["tx_nombuf"] = tx_nombuf.into();
+    value
 }
 
 /// An owner's refusals as the status file names them.
@@ -758,6 +781,9 @@ mod tests {
             ledger_split_refusals: 18,
             tcp_checksum_errors: 19,
             ip_header_errors: 20,
+            rx_nombuf: 22,
+            rx_missed: 23,
+            tx_nombuf: 24,
             ..Default::default()
         };
         let counts = crate::owner::Shim {
@@ -823,6 +849,9 @@ mod tests {
             ("tcp_checksum_errors", json!(19)),
             ("ip_header_errors", json!(20)),
             ("drop_events_lost", json!(21)),
+            ("rx_nombuf", json!(22)),
+            ("rx_missed", json!(23)),
+            ("tx_nombuf", json!(24)),
         ] {
             assert_eq!(third["members"][1]["counters"][name], value, "{name}");
         }
