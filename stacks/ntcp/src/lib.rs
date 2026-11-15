@@ -2113,10 +2113,11 @@ mod tests {
     /// What a Hooked engine answers in place of its Network.
     #[derive(Default)]
     struct Hooks {
-        /// The next try_reads to answer WouldBlock(OutputReserved), as
-        /// ntcp's do while the connection's output is reserved (an ACK the
-        /// backend refused), received data unread.
-        reserved_reads: usize,
+        /// The next try_reads to answer WouldBlock(Receive), as ntcp's do
+        /// with nothing received, received data unread.
+        empty_reads: usize,
+        /// The next try_read to fail with this error instead.
+        read_error: Option<fn() -> ntcp_native::Error>,
         /// The connection whose Readable the next flush drive raises, as
         /// ntcp's does when it releases the connection's output reservation.
         flush_readable: Option<ntcp_native::ConnId>,
@@ -2161,11 +2162,14 @@ mod tests {
             out: &mut [u8],
         ) -> ntcp_native::Result<ntcp_native::ReadOutcome> {
             let mut hooks = self.hooks.borrow_mut();
-            if hooks.reserved_reads > 0 {
-                hooks.reserved_reads -= 1;
+            if hooks.empty_reads > 0 {
+                hooks.empty_reads -= 1;
                 return Err(ntcp_native::Error::WouldBlock(
-                    ntcp_native::BlockReason::OutputReserved,
+                    ntcp_native::BlockReason::Receive,
                 ));
+            }
+            if let Some(error) = hooks.read_error.take() {
+                return Err(error());
             }
             self.net.try_read(id, out)
         }
@@ -2305,7 +2309,7 @@ mod tests {
     }
 
     #[test]
-    fn a_read_while_the_output_is_reserved_finds_nothing_eagain_or_it_blocks() {
+    fn a_read_that_finds_nothing_is_eagain_or_it_blocks_and_any_other_error_is_its_errno() {
         let hooks = Rc::new(RefCell::new(Hooks::default()));
         let mut relay = Relay::hooked(ROOM, hooks.clone());
         let listener = listening(&mut relay, 7000);
@@ -2315,20 +2319,32 @@ mod tests {
             relay.step();
         }
         let mut data = [0u8; 4];
-        // Nonblocking: EAGAIN, as with nothing received; the data stays.
-        hooks.borrow_mut().reserved_reads = 1;
+        // Since ntcp 911b4d7 (c151) a read finds nothing only when nothing
+        // arrived (or the handshake goes on), never for an output
+        // reservation. Nonblocking: EAGAIN; the data stays.
+        hooks.borrow_mut().empty_reads = 1;
         assert_eq!(
             relay.server.read(server, &mut [&mut data]),
             Err(libc::EAGAIN)
         );
-        assert_eq!(hooks.borrow().reserved_reads, 0);
-        // Blocking: it blocks (drives) until the output is released, then
-        // reads, as Linux's tcp_recvmsg waits; never EAGAIN.
-        hooks.borrow_mut().reserved_reads = 2;
+        assert_eq!(hooks.borrow().empty_reads, 0);
+        // Blocking: it blocks (drives) until data is readable, then reads,
+        // as Linux's tcp_recvmsg waits; never EAGAIN.
+        hooks.borrow_mut().empty_reads = 2;
         relay.server.set_nonblocking(server, false).unwrap();
-        assert_eq!(relay.server.read(server, &mut [&mut data]), Ok(2));
-        assert_eq!(&data[..2], b"ab");
-        assert_eq!(hooks.borrow().reserved_reads, 0);
+        let mut one = [0u8; 1];
+        assert_eq!(relay.server.read(server, &mut [&mut one]), Ok(1));
+        assert_eq!(&one, b"a");
+        assert_eq!(hooks.borrow().empty_reads, 0);
+        // Any other error is no empty read: its errno, blocking or not.
+        hooks.borrow_mut().read_error = Some(|| ntcp_native::Error::InvalidHandle);
+        assert_eq!(
+            relay.server.read(server, &mut [&mut data]),
+            Err(errno::of(&ntcp_native::Error::InvalidHandle))
+        );
+        assert_ne!(errno::of(&ntcp_native::Error::InvalidHandle), libc::EAGAIN);
+        assert_eq!(relay.server.read(server, &mut [&mut data]), Ok(1));
+        assert_eq!(&data[..1], b"b");
     }
 
     /// A Network whose set_nodelay fails while `refuse` is set, as ntcp's
@@ -2887,13 +2903,16 @@ mod tests {
     }
 
     #[test]
-    fn a_read_that_found_the_output_reserved_takes_the_readable_of_its_release_for_an_arrival() {
-        // While a's output is reserved ntcp makes its data no readable and
-        // its read finds nothing; the flush drive that releases it raises
-        // Readable for that data. The read had no own Readable to queue, so
-        // that one is an arrival: it wakes a's EPOLLET registration (no
-        // other comes for the data) and, with no full drive since the last
-        // drain, is no pickup.
+    fn a_read_that_found_nothing_takes_a_readable_a_flush_drive_raises_for_an_arrival() {
+        // Up to ntcp cad8b1b a read on a connection whose output was
+        // reserved found nothing, and the flush drive that released it
+        // raised Readable for that data. Since 911b4d7 (c151) data is
+        // readable under a reservation and no flush drive raises a Readable
+        // for earlier data; the fake engine still does, as a broken ntcp
+        // guarantee would. The read had no own Readable to queue, so that
+        // one is an arrival: it wakes a's EPOLLET registration (no other
+        // comes for the data) and, with no full drive since the last drain,
+        // is no pickup, counted in readable_after_flush_only.
         let hooks = Rc::new(RefCell::new(Hooks::default()));
         let mut relay = Relay::hooked(ROOM, hooks.clone());
         let listener = listening(&mut relay, 7000);
@@ -2918,7 +2937,7 @@ mod tests {
             relay.step();
         }
         let mut one = [0u8; 1];
-        hooks.borrow_mut().reserved_reads = 1;
+        hooks.borrow_mut().empty_reads = 1;
         assert_eq!(relay.server.read(a, &mut [&mut one]), Err(libc::EAGAIN));
         // b's read leaves something: the next full drive drains first.
         assert_eq!(relay.server.read(b, &mut [&mut one]), Ok(1));

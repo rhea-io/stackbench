@@ -90,17 +90,17 @@
         "packetdrill": "packetdrill"
       },
       "locked": {
-        "lastModified": 1794751441,
-        "narHash": "sha256-9Uw+6MLyCd8rv8hjeKUomhLuepEeuhvMQCeiDpHVjqA=",
+        "lastModified": 1794811435,
+        "narHash": "sha256-LwgvMVelM06Wqy6rmIArUVqsJZSk2IDx8JdAnO4Y9zI=",
         "owner": "minhuw",
         "repo": "ntcp",
-        "rev": "814c3314a0bcc04f6c106cf1086b36079b73a19d",
+        "rev": "f8fabc101ddef748ef6b95e5168d02dec6546878",
         "type": "github"
       },
       "original": {
         "owner": "minhuw",
         "repo": "ntcp",
-        "rev": "814c3314a0bcc04f6c106cf1086b36079b73a19d",
+        "rev": "f8fabc101ddef748ef6b95e5168d02dec6546878",
         "type": "github"
       }
     },
