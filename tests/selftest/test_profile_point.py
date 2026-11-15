@@ -1,4 +1,4 @@
-"""--profile-point: its parsing (harness/measure.py), the plan's refusals and labels (harness/plan.py), the
+"""--profile-point: its parsing (harness/measure.py, load.profile_points), the plan's refusals and labels (harness/plan.py), the
 guest's virtual PMU (harness/vm.py), its budget (load.seconds, plugin.PROFILE_WINDOW_SECONDS) and the
 load sweep's extra window with perf (load.Sweep, a fake Context.profile_window); the guest's
 WindowProfile against a fake perf that behaves as perf 6.12 does (perf stat runs until SIGINT, then
@@ -37,13 +37,31 @@ class SettingsTest(unittest.TestCase):
         return measure.settings(True, "W1", None, None, stacks.GUEST_CPUS, open_loop_rps=rates, profile=profile)
 
     def test_a_fixed_point_of_a_workload_with_a_rate(self):
-        self.assertEqual(self.settings("get95:fixed")["profile_point"], dict(workload="get95", point="fixed"))
-        self.assertNotIn("profile_point", self.settings(None))
+        self.assertEqual(self.settings("get95:fixed")["profile_points"], [dict(workload="get95", point="fixed")])
+        self.assertNotIn("profile_points", self.settings(None))
+
+    def test_closed_loop_points_and_lists_in_order(self):
+        self.assertEqual(self.settings("get95:closed-loop-128")["profile_points"],
+                         [dict(workload="get95", point="closed-loop-128")])
+        # a closed loop needs no rate
+        self.assertEqual(self.settings("get50:closed-loop-8, get95:fixed")["profile_points"],
+                         [dict(workload="get50", point="closed-loop-8"), dict(workload="get95", point="fixed")])
+        self.assertEqual(load.profile_points("a:fixed,a:closed-loop-128"),
+                         [("a", "fixed", load.POISSON, None), ("a", "closed-loop-128", load.CLOSED_LOOP, 128)])
+        self.assertEqual(load.profile_points(None), [])
+        # with the fixed-rate points alone too
+        alone = measure.settings(True, "W1", None, None, stacks.GUEST_CPUS, open_loop_rps="get95=10000",
+                                 connections="105", points="fixed", profile="get95:fixed,get95:closed-loop-128")
+        self.assertEqual(len(alone["profile_points"]), 2)
 
     def test_refusals(self):
-        for profile, message in (("get95", "is not WORKLOAD:POINT"), (":fixed", "is not WORKLOAD:POINT"),
-                                 ("get95:closed-loop-8", "POINT is one of fixed"),
-                                 ("get50:fixed", "needs --measure-open-loop-rps get50=RPS")):
+        for profile, message in (("get95", "WORKLOAD:POINT, POINT one of fixed, closed-loop-C"),
+                                 (":fixed", "WORKLOAD:POINT"), ("get95:closed-loop-0", "WORKLOAD:POINT"),
+                                 ("get95:closed-loop-", "WORKLOAD:POINT"), ("get95:closed-loop", "WORKLOAD:POINT"),
+                                 ("get95:fixed,", "WORKLOAD:POINT"),
+                                 ("get95:fixed,get95:fixed", "each once"),
+                                 ("get50:fixed", "needs --measure-open-loop-rps get50=RPS"),
+                                 ("get95:closed-loop-8,get50:fixed", "needs --measure-open-loop-rps get50=RPS")):
             with self.assertRaisesRegex(Failure, message):
                 self.settings(profile)
         with self.assertRaisesRegex(Failure, "--profile-point without --measure"):
@@ -65,11 +83,11 @@ class Plugin(HostPlugin):
 
 
 class PlanTest(unittest.TestCase):
-    POINT = dict(workload="get95", point="fixed")
+    POINT = [dict(workload="get95", point="fixed")]
 
     def cases(self, backends, plugin=Plugin(), point=POINT, **changes):
         variants = planning.select(plugin, False, [backends])
-        options = dict(measure=True, open_loop_rps=dict(get95=10000.0), profile_point=point) | changes
+        options = dict(measure=True, open_loop_rps=dict(get95=10000.0), profile_points=point) | changes
         return planning.make_cases(plugin, variants, [4], **options)
 
     def test_every_measured_case_runs_it(self):
@@ -101,12 +119,37 @@ class PlanTest(unittest.TestCase):
         per_case = {c.name: [f"variant.{c.variant.name}"] for c in cases}
         sources = dict(stackbench=dict(commit="0" * 40, dirty=False), ntcp=dict(rev="1" * 40))
         plan = planning.plan_json(Plugin(), "6.12.58", [4], cases, entries, per_case, "release", sources, settings)
-        self.assertEqual(plan["measure"]["profile_point"], self.POINT)
+        self.assertEqual(plan["measure"]["profile_points"], self.POINT)
         self.assertEqual([c["profile_point"] for c in plan["cases"]], ["get95:fixed", "get95:fixed"])
         timeouts = [planning.timeouts(c, Plugin().budget(c), 60) for c in cases]
         text = planning.time_plan(plan, timeouts, 1000, 60, 60)
-        self.assertIn("PROFILE POINT get95:fixed", text)
+        self.assertIn("PROFILE POINT get95:fixed: each once more", text)
         self.assertIn("nmi_watchdog=0", text)
+        # two
+        points = [dict(workload="get95", point="fixed"), dict(workload="get95", point="closed-loop-128")]
+        cases = self.cases("ntcp,ix", point=points)
+        self.assertEqual({c.profile_point for c in cases}, {"get95:fixed,get95:closed-loop-128"})
+        settings["profile_points"] = points
+        plan = planning.plan_json(Plugin(), "6.12.58", [4], cases, entries, per_case, "release", sources, settings)
+        self.assertEqual(plan["measure"]["profile_points"], points)
+        self.assertIn("PROFILE POINTS get95:fixed,get95:closed-loop-128: each once more",
+                      planning.time_plan(plan, timeouts, 1000, 60, 60))
+
+    def test_a_closed_loop_point_beyond_the_sweep_needs_the_stacks_connection_limits(self):
+        closed = [dict(workload="get95", point="closed-loop-128")]
+        # in the sweep's concurrencies: as without it
+        self.assertEqual(len(self.cases("ntcp,ix", point=closed)), 2)
+        self.assertFalse(planning.profile_beyond(self.cases("ntcp", point=closed)[0]))
+        # beyond them: a plugin that vouches for no listen backlog is refused
+        beyond = [dict(workload="get95", point="closed-loop-512")]
+        with self.assertRaisesRegex(Failure, "closed-loop profile points beyond the sweep need it"):
+            self.cases("ntcp", point=beyond)
+        backlog = type("Backlog", (Plugin,), dict(listen_backlog=4096))()
+        with self.assertRaisesRegex(Failure, "up to 100000 connections of a load point"):
+            self.cases("ntcp", plugin=backlog, point=[dict(workload="get95", point="closed-loop-100000")])
+        # with the fixed-rate points alone every closed-loop point is beyond the sweep
+        alone = self.cases("ntcp", plugin=backlog, point=closed, open_loop_connections=105, points=load.FIXED)
+        self.assertTrue(planning.profile_beyond(alone[0]))
 
 
 class VmTest(unittest.TestCase):
@@ -129,6 +172,9 @@ class BudgetTest(unittest.TestCase):
         extra = load.seconds(2, fixed=1, profile=True) - load.seconds(2, fixed=1)
         self.assertEqual(extra, load.WARMUP_SECONDS + load.WINDOW_SECONDS + 2 * load.GRACE_SECONDS
                          + load.PROFILE_SECONDS)
+        # each profile point as much
+        self.assertEqual(load.seconds(2, fixed=1, profile=2) - load.seconds(2, fixed=1), 2 * extra)
+        self.assertEqual(load.seconds(2, fixed=1, profile=1), load.seconds(2, fixed=1, profile=True))
         # in a run of fixed-rate points alone too
         alone = load.seconds(2, fixed=2, points=load.FIXED, profile=True) - load.seconds(2, fixed=2, points=load.FIXED)
         self.assertEqual(alone, extra)
@@ -138,6 +184,7 @@ class BudgetTest(unittest.TestCase):
         # the fixed-rate points alone, 3 windows each of two workloads, then the profile point
         self.assertEqual(load.seconds(2, repeats=3, fixed=2, points=load.FIXED, profile=True), 620)
         self.assertEqual(load.seconds(2, repeats=3, fixed=2, points=load.FIXED), 360)
+        self.assertEqual(load.seconds(2, repeats=3, fixed=2, points=load.FIXED, profile=2), 880)
 
     def test_the_record_lies_inside_its_window(self):
         # perf starts WINDOW_START_SECONDS before Xylem: its samples begin 4 s after Xylem started and
@@ -185,7 +232,7 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(len(self.results["points"]), 2 * (10 + 1))
         self.assertNotIn(window, [p["window"] for p in self.results["points"]])
         self.assertEqual(self.results["summary"][-1]["n"], 2)
-        profile = self.results["profile"]
+        profile, = self.results["profiles"]
         self.assertEqual((profile["workload"], profile["point"], profile["window"]), ("b", "fixed", window))
         self.assertEqual(profile["perf"], dict(directory=f"profile/{window}"))
         self.assertEqual((profile["record"]["rate_source"], profile["record"]["offered_rate"]), ("fixed", 300.0))
@@ -205,7 +252,7 @@ class SweepTest(unittest.TestCase):
                         windows)
         # the fixed-rate points alone, the profile point outside them
         self.assertEqual(len(self.results["points"]), 2 * 2)
-        profile = self.results["profile"]
+        profile, = self.results["profiles"]
         fixed = [p for p in self.results["points"] if p["window"].startswith("b-poisson-")]
         self.assertEqual(profile["window"], windows[-1][:-len("-window")])
         self.assertEqual((profile["record"]["rate_source"], profile["record"]["offered_rate"]), ("fixed", 300.0))
@@ -214,15 +261,40 @@ class SweepTest(unittest.TestCase):
     def test_a_profile_point_without_its_fixed_rate_is_a_problem(self):
         self.ctx.config["measure"] = load.settings(1, dict(a=300.0))
         self.assertEqual(self.sweep(), ["the profile point b:fixed has no fixed open-loop rate"])
-        self.ctx.case["profile_point"] = "c:fixed"
-        self.assertEqual(self.sweep()[-1:], ["the profile point's workload 'c' is not one the sweep has "
-                                             "(workloads: a, b)"])
+        self.ctx.case["profile_point"] = "a:fixed,c:closed-loop-8"
+        self.assertEqual(self.sweep()[-1:], ["the profile point c:closed-loop-8's workload 'c' is not one the sweep "
+                                             "has (workloads: a, b)"])
 
     def test_a_case_without_one_publishes_no_profile(self):
         del self.ctx.case["profile_point"]
         self.assertEqual(self.sweep(), [])
-        self.assertNotIn("profile", self.results)
+        self.assertNotIn("profiles", self.results)
         self.assertFalse([e for e in self.events if e[0] in ("start", "stop", "report")])
+
+    def test_a_closed_loop_point_and_the_fixed_one_in_order(self):
+        self.ctx.case["profile_point"] = "b:closed-loop-128,b:fixed"
+        self.assertEqual(self.sweep(), [])
+        closed, fixed = "b-closed-loop-128-profile", "b-poisson-32-fixed-profile"
+        self.assertEqual([run[0] for run in self.runs[-4:]], [f"{closed}-warmup", f"{closed}-window",
+                                                               f"{fixed}-warmup", f"{fixed}-window"])
+        self.assertEqual(self.runs[-3][3]["traffic_groups"][0]["traffic_policy"], dict(type="closed-loop"))
+        self.assertEqual(len(self.results["points"]), 2 * (10 + 1))
+        self.assertEqual([(p["point"], p["window"]) for p in self.results["profiles"]],
+                         [("closed-loop-128", closed), ("fixed", fixed)])
+        record = self.results["profiles"][0]["record"]
+        self.assertEqual((record["mode"], record["concurrency"], record["offered_rate"]), ("closed-loop", 128, None))
+        self.assertEqual([e for e in self.events if e[0] in ("start", "stop")],
+                         [("start", closed), ("stop", closed), ("start", fixed), ("stop", fixed)])
+
+    def test_a_closed_loop_point_in_a_run_of_fixed_rate_points_alone(self):
+        self.ctx.config["measure"] = load.settings(2, dict(a=300.0, b=300.0), connections=8, points=load.FIXED)
+        self.ctx.case["profile_point"] = "b:fixed,b:closed-loop-128"
+        self.assertEqual(self.sweep(), [])
+        windows = [run[0] for run in self.runs]
+        self.assertEqual(windows[-2:], ["b-closed-loop-128-profile-warmup", "b-closed-loop-128-profile-window"])
+        self.assertEqual(len(self.results["points"]), 2 * 2)
+        self.assertEqual([p["point"] for p in self.results["profiles"]], ["fixed", "closed-loop-128"])
+        self.assertEqual(self.results["profiles"][1]["record"]["connections"], 128)
 
 
 FAKE_PERF = """#!{python}

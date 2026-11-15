@@ -117,24 +117,27 @@ def repeats_at(text, closed=None):
     return dict(sorted(at.items()))
 
 
-def profile_point(text, rates):
-    """{workload, point} of --profile-point WORKLOAD:POINT: the load point a measured case runs once
-    more after its sweep, as a labelled extra window with perf attached (load.Sweep). POINT is one of
-    load.PROFILE_POINTS: `fixed`, the workload's fixed-rate open loop, which `rates`
-    (--measure-open-loop-rps) must give."""
-    workload, colon, point = text.strip().partition(":")
-    require(colon and workload and point, f"--profile-point {text!r} is not WORKLOAD:POINT")
-    require(point in load.PROFILE_POINTS, f"--profile-point {text!r}: POINT is one of "
-            f"{', '.join(load.PROFILE_POINTS)}")
-    require(workload in rates, f"--profile-point {text!r}: the fixed-rate point of {workload!r} needs "
-            f"--measure-open-loop-rps {workload}=RPS")
-    return dict(workload=workload, point=point)
+def profile_points(text, rates):
+    """[{workload, point}] of --profile-point WORKLOAD:POINT[,WORKLOAD:POINT...] (load.profile_points()): the
+    load points a measured case runs once more after its sweep, in order, each as a labelled extra window
+    with perf attached (load.Sweep). POINT is one of load.PROFILE_POINTS: `fixed`, the workload's fixed-rate
+    open loop, which `rates` (--measure-open-loop-rps) must give, or `closed-loop-C`, its closed loop at
+    concurrency C."""
+    try:
+        found = load.profile_points(text.strip())
+    except ValueError as error:
+        require(False, f"--profile-point {text!r}: {error}")
+    require(found, f"--profile-point {text!r} names no WORKLOAD:POINT")
+    for workload, point, _, _ in found:
+        require(point != load.FIXED or workload in rates, f"--profile-point {text!r}: the fixed-rate point of "
+                f"{workload!r} needs --measure-open-loop-rps {workload}=RPS")
+    return [dict(workload=workload, point=point) for workload, point, _, _ in found]
 
 
 def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loop_rps=None, at=None, closed=None,
              connections=None, points=None, timestamps=None, profile=None):
     """The run's measure settings {window, vcpus, emulator, repeats, open_loop_rps[, repeats_at][,
-    concurrencies][, open_loop_connections][, points][, client_timestamps][, profile_point]} from the command line, or None without --measure;
+    concurrencies][, open_loop_connections][, points][, client_timestamps][, profile_points]} from the command line, or None without --measure;
     refuses what a measure run cannot use. `repeats` (--measure-repeats, default 1), `open_loop_rps`
     (--measure-open-loop-rps), `at` (--measure-repeats-at, of the sweep's closed-loop concurrencies),
     `closed` (--measure-concurrency: the closed-loop concurrencies in place of the sweep's),
@@ -143,7 +146,7 @@ def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loo
     connections and has no closed loop to repeat or choose) and `timestamps` (--measure-client-timestamps:
     Xylem's, load.TIMESTAMPS, a diagnostic of its own) are the load sweep's (load.settings()), each of the
     last five only if given; the plan refuses rates of workloads the plugin has not. `profile`
-    (--profile-point; profile_point only if given) is profile_point()'s."""
+    (--profile-point; profile_points only if given) is profile_points()'s."""
     if not measure:
         given = [flag for flag, value in (("--measure-window", window), ("--measure-cpus", cpus),
                                           ("--emulator-cpu", emulator), ("--measure-repeats", repeats),
@@ -196,7 +199,7 @@ def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loo
                 **({} if connections is None else dict(open_loop_connections=connections)),
                 **({} if points is None else dict(points=points)),
                 **({} if timestamps is None else dict(client_timestamps=timestamps)),
-                **({} if profile is None else dict(profile_point=profile_point(profile, rates))))
+                **({} if profile is None else dict(profile_points=profile_points(profile, rates))))
 
 
 def placement(comm, vcpus, emulator):

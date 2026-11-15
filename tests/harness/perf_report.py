@@ -1,10 +1,13 @@
-"""The report of a profile point (--profile-point; load.Sweep, profiling.WindowProfile) of one case:
+"""The report of the profile points (--profile-point; load.Sweep, profiling.WindowProfile) of one case:
 
-    cd tests && python3 -m harness.perf_report OUT/cases/<name> [--json FILE] [--unclassified FILE] [--top N]
+    cd tests && python3 -m harness.perf_report OUT/cases/<name> [--window W] [--json FILE] [--unclassified FILE]
+        [--top N]
     cd tests && python3 -m harness.perf_report --rules
 
-It reads the case's case.json, measure.json (results.profile: the window's point record and its
-perf record) and the profile's files in cases/<name>/<perf record's directory>/:
+one report per profile point (window W's alone with --window; --json writes the list of them,
+--unclassified {window: its unclassified symbols}). It reads the case's case.json, measure.json
+(results.profiles: each window's point record and its perf record) and each profile's files in
+cases/<name>/<perf record's directory>/:
   perf-report.txt   perf report --stdio --no-children -g none -n --sort dso,sym: self samples per
                     shared object and symbol of owner 0's CPU over the record's 10 s inside the
                     load loop (parse_report()): of cycles where the guest had a hardware PMU, else
@@ -25,7 +28,9 @@ and prints:
       in the window: received - handed_off + handoffs_received, observe.plausibility()), over its
       share of the window's accepted connections times the completed requests on IX (owner_stats;
       an ESTIMATE, labelled so); unavailable where the guest had no PMU (no perf stat ran) or with
-      perf's reason where it could not count them;
+      perf's reason where it could not count them; on ntcp also each owner's shim counts over the whole
+      window (shim_counts(): run_ns, spin_ns, wait_ns, work_ns = run_ns - spin_ns, the spin share), which
+      tell how much of the owner's cycles went to busy-polling with nothing ready;
   (c) the samples per group (classify()), each with its hottest symbols and its share of the event
       (`percent`: the sum of its rows' perf report overhead, weighted by each sample's period, cycles
       or nanoseconds, so a sampling period perf adapted does not skew it; rounded per row);
@@ -369,14 +374,49 @@ def owner_requests(stack, point):
                         estimate=True) for owner, n in accepted.items()}
 
 
-def build(case_dir, top=8):
-    """The report of the profile point of the case at `case_dir`, as a dict."""
+# An ntcp owner's shim counts (stacks/native.py NTCP_SHIM_COUNTS) a report gives beside its counters.
+SHIM_TIMES = ("run_ns", "spin_ns", "wait_ns")
+
+
+def shim_counts(stack, point):
+    """{owner: {run_ns, spin_ns, wait_ns, work_ns, spin_share}} of an ntcp window's point record: each owner's
+    shim counts over the window (observe.cost()'s parts), None for an owner without them; {} on another stack."""
+    if stack != "ntcp":
+        return {}
+    owners = (point.get("stack") or {}).get("owners") or {}
+    found = {}
+    for owner, record in owners.items():
+        shim = (record or {}).get("shim") or {}
+        if not all(type(shim.get(name)) is int for name in SHIM_TIMES):
+            found[owner] = None
+            continue
+        times = {name: shim[name] for name in SHIM_TIMES}
+        found[owner] = dict(times, work_ns=times["run_ns"] - times["spin_ns"],
+                            spin_share=round(times["spin_ns"] / times["run_ns"], 4) if times["run_ns"] else None)
+    return found
+
+
+def windows(case_dir):
+    """The windows of the case's profile points (results.profiles) with a perf record, in order."""
+    measure = read_json(Path(case_dir) / "measure.json")
+    return [profile["window"] for profile in measure.get("results", {}).get("profiles") or [] if profile.get("perf")]
+
+
+def build(case_dir, top=8, window=None):
+    """The report of the profile point of the case at `case_dir` whose window is `window` (None: the case's
+    only one), as a dict."""
     case_dir = Path(case_dir)
     case, measure = read_json(case_dir / "case.json"), read_json(case_dir / "measure.json")
     stack = case["stack"]
     require(stack in RULES, f"no classification rules for stack {stack!r} (rules: {', '.join(RULES)})")
-    profile = measure.get("results", {}).get("profile")
-    require(profile and profile.get("perf"), f"{case_dir}: measure.json has no profile point with its perf record")
+    profiles = [profile for profile in measure.get("results", {}).get("profiles") or [] if profile.get("perf")]
+    require(profiles, f"{case_dir}: measure.json has no profile point with its perf record")
+    named = [profile["window"] for profile in profiles]
+    require(window is not None or len(profiles) == 1,
+            f"{case_dir}: profile points of windows {', '.join(named)}: name one")
+    require(window is None or window in named, f"{case_dir}: no profile point of window {window!r} "
+            f"(windows: {', '.join(named)})")
+    profile = profiles[0] if window is None else profiles[named.index(window)]
     perf, point = profile["perf"], profile["record"]
     directory = case_dir / perf["directory"]
     files = {name: directory / file for name, file in perf["files"].items()}
@@ -406,6 +446,7 @@ def build(case_dir, top=8):
         entry["symbols"] = sorted(entry["symbols"], key=lambda s: -s["samples"])[:top]
     unclassified = sorted(unclassified, key=lambda s: (-s["percent"], -s["samples"]))[:UNCLASSIFIED_TOP]
     requests = owner_requests(stack, point)
+    shims = shim_counts(stack, point)
     owners = {}
     for owner, cpu in enumerate(perf["owner_cpus"]):
         events = counts.get(cpu, {})
@@ -421,13 +462,17 @@ def build(case_dir, top=8):
             row["ipc"] = round(row["instructions"]["count"] / row["cycles"]["count"], 3)
         if not pmu["available"]:
             row["counters_unavailable"] = f"the guest has no PMU (no {pmu['device']})"
+        if stack == "ntcp":
+            row["shim"] = shims.get(str(owner))
         owners[str(owner)] = row
     build_record = case.get("build") or {}
     return dict(case=case["name"], stack=stack, build_type=build_record.get("requested"),
-                profile_point=case.get("profile_point"), window=profile["window"],
+                profile_point=f"{profile['workload']}:{profile['point']}", window=profile["window"],
+                deviations=[d for d in measure["results"].get("deviations") or [] if d.get("window") == profile["window"]],
                 point=dict(offered_rate=point.get("offered_rate"), throughput_rps=point["throughput_rps"],
                            completed=point["completed"], p99_us=point["p99_us"], valid=point["valid"],
-                           connections=point["connections"]),
+                           connections=point["connections"], mode=point.get("mode"),
+                           concurrency=point.get("concurrency"), client_bound=point.get("client_bound")),
                 loop=dict(loop, seconds=round(seconds, 6)), sampled=dict(owner=perf["owner"], cpu=perf["cpu"],
                 event=perf["event"], fallback=fallback, pmu=pmu, frequency=perf["frequency"],
                 call_graph=perf["call_graph"], record_seconds=perf["record_seconds"], samples=report["samples"],
@@ -447,7 +492,9 @@ def build(case_dir, top=8):
                     "(hrtimer) ticks, not cycles, and the counters are unavailable"] if fallback else [])
                 + (["IX requests per owner are an ESTIMATE: completed x the owner's share of accepted connections"]
                    if stack == "ix" else
-                   ["ntcp requests per owner are its own-flow frames received (requests and their ACKs alike)"]))
+                   ["ntcp requests per owner are its own-flow frames received (requests and their ACKs alike)",
+                    "ntcp shim counts are the whole window's (the record samples 10 s of it): spin_ns is the run "
+                    "time inside epoll_waits that found nothing ready, work_ns = run_ns - spin_ns"]))
 
 
 def text(result):
@@ -456,7 +503,12 @@ def text(result):
              f"  point: offered {result['point']['offered_rate']} rps, achieved {result['point']['throughput_rps']:.1f} "
              f"rps, {result['point']['completed']} completed, p99 {result['point']['p99_us']} us, "
              f"{result['point']['connections']} connections, valid {result['point']['valid']}; load loop "
-             f"{result['loop']['seconds']:.3f} s"]
+             f"{result['loop']['seconds']:.3f} s"
+             + ("; CLIENT-BOUND (a load CPU busy beyond the observer's bound: the point measures the client too)"
+                if result["point"]["client_bound"] else ""),
+             "  deviations of the window: " + ("; ".join(
+                 f"{d.get('kind')} ({', '.join(f'{k}={v}' for k, v in d.items() if k not in ('window', 'kind'))[:300]})"
+                 for d in result["deviations"]) or "none")]
     s = result["sampled"]
     event = (f"{s['event']} (FALLBACK: the guest has no PMU)" if s["fallback"] else
              f"{s['event']} (hardware, guest PMU {s['pmu']['name']})")
@@ -484,6 +536,13 @@ def text(result):
                 f"{e}: {row[e].get('unavailable')}" for e in ("instructions", "cycles") if "unavailable" in row[e])
             lines.append(f"    {owner:>5}  {row['cpu']:>3}  counters unavailable ({why}); requests {row['requests']} "
                          f"({row['basis']})")
+    shims = [(owner, row["shim"]) for owner, row in result["owners"].items() if "shim" in row]
+    if shims:
+        lines.append("    owner  shim run_ns      spin_ns         wait_ns         work_ns         spin share")
+        for owner, shim in shims:
+            lines.append(f"    {owner:>5}  " + ("shim counts unavailable" if shim is None else
+                                                 f"{shim['run_ns']:>15,} {shim['spin_ns']:>15,} {shim['wait_ns']:>15,} "
+                                                 f"{shim['work_ns']:>15,} {shim['spin_share']}"))
     lines.append(f"(c) group               samples      %   hottest symbols")
     for group, entry in result["groups"].items():
         hot = "; ".join(f"{sym['symbol'][:70]} {sym['samples']}" for sym in entry["symbols"][:3])
@@ -510,9 +569,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="python3 -m harness.perf_report",
                                      description="The grouped report of a case's profile point.")
     parser.add_argument("case", nargs="?", type=Path, help="OUT/cases/<name> of a run with --profile-point")
-    parser.add_argument("--json", type=Path, help="also write the report as JSON here")
+    parser.add_argument("--window", help="the profile point of this window alone (default: every one)")
+    parser.add_argument("--json", type=Path, help="also write the reports as a JSON list here")
     parser.add_argument("--unclassified", type=Path,
-                        help=f"also write the top {UNCLASSIFIED_TOP} unclassified symbols as a JSON list here")
+                        help=f"also write each window's top {UNCLASSIFIED_TOP} unclassified symbols as JSON here")
     parser.add_argument("--top", type=int, default=8, help="hottest symbols kept per group (default 8)")
     parser.add_argument("--rules", action="store_true", help="print the classification rules")
     args = parser.parse_args(argv)
@@ -522,15 +582,17 @@ def main(argv=None):
     if args.case is None:
         parser.error("name a case directory, or --rules")
     try:
-        result = build(args.case, args.top)
+        results = [build(args.case, args.top, window) for window in
+                   ([args.window] if args.window else windows(args.case) or [None])]
     except (ReportError, OSError, KeyError, TypeError) as error:
         print(f"FAIL: {type(error).__name__}: {error}", file=sys.stderr)
         return 1
-    print(text(result))
+    print("\n\n".join(text(result) for result in results))
     if args.json:
-        args.json.write_text(json.dumps(result, indent=2) + "\n")
+        args.json.write_text(json.dumps(results, indent=2) + "\n")
     if args.unclassified:
-        args.unclassified.write_text(json.dumps(result["unclassified"], indent=2) + "\n")
+        args.unclassified.write_text(json.dumps({result["window"]: result["unclassified"] for result in results},
+                                                indent=2) + "\n")
     return 0
 
 

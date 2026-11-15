@@ -30,13 +30,13 @@ ntcp flake input's locked revision (flake.lock), which every ntcp case's guest
 spec, case.json and guest case.json ("native") carry as `ntcp_rev`;
 summary.json carries the sources too. A checkout without either fails.
 
-A run that measures may name a profile point (--profile-point, measure.profile_point()):
-every measured case runs that load point once more after its sweep, a labelled extra
+A run that measures may name profile points (--profile-point, measure.profile_points()):
+every measured case runs each load point once more after its sweep, a labelled extra
 window with perf on its owners (load.Sweep, profiling.WindowProfile), in a guest booted
 with a virtual PMU and without the NMI watchdog (PROFILE_KERNEL_PARAMS) for perf's
 hardware counters. The sweep's own windows stay without perf but run in that guest: the
 plan, the measured cases, case.json, measure.json and summary.json carry the profile
-point, and a run with one is never a baseline beside one without. Its plugin must budget
+points, and a run with one is never a baseline beside one without. Its plugin must budget
 it (HostPlugin.profile_points), and its measured cases' stacks must pin owner k to target
 CPU k (stacks.PINNED_OWNERS); with --flamegraphs it is refused (both attach perf, and
 flamegraphs change the build type, a profile point keeps the run's).
@@ -201,7 +201,7 @@ def refused_text(case):
 
 def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repeats=1, open_loop_rps=None,
                repeats_at=None, diagnostic=None, everything=False, concurrencies=None, open_loop_connections=None,
-               points=None, timestamps=None, profile_point=None):
+               points=None, timestamps=None, profile_points=None):
     """The cases, each of the run's `diagnostic` (stacks.DIAGNOSTICS; a variant of a stack it does
     not apply to is refused); an owner count of `workers` a selected variant's stack neither serves
     nor must refuse (no_cases()) is refused, unless the selection is `everything` (--all), which
@@ -216,13 +216,14 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
     the sweep's `points` (load.FIXED: the fixed-rate points alone), each refused where a selected stack's
     connection limit for the plugin's listen backlog (load_connection_check()) does not admit them, and
     Xylem's client `timestamps` (load.TIMESTAMPS), which make the run their diagnostic
-    (stacks.TIMESTAMP_DIAGNOSTICS: never with another, nor that one without them); with `profile_point`
-    (measure.profile_point(): {workload, point}) every measured case runs it, a plugin that does not budget
-    it (HostPlugin.profile_points), a measured case whose stack does not pin its owners
-    (stacks.PINNED_OWNERS) and `flamegraphs` beside it are refused."""
+    (stacks.TIMESTAMP_DIAGNOSTICS: never with another, nor that one without them); with `profile_points`
+    (measure.profile_points(): [{workload, point}]) every measured case runs them (Case.profile_point: them
+    as "WORKLOAD:POINT[,...]"), a plugin that does not budget them (HostPlugin.profile_points), a measured
+    case whose stack does not pin its owners (stacks.PINNED_OWNERS) and `flamegraphs` beside them are
+    refused."""
     rates, at = dict(open_loop_rps or {}), dict(repeats_at or {})
     require(measure or (repeats == 1 and not rates and not at and not concurrencies and open_loop_connections is None
-                        and points is None and timestamps is None and profile_point is None),
+                        and points is None and timestamps is None and not profile_points),
             "load repetitions, fixed open-loop rates, connections and points, closed-loop concurrencies and a "
             "profile point need --measure")
     if measure:
@@ -231,13 +232,14 @@ def make_cases(plugin, variants, workers, flamegraphs=False, measure=False, repe
         except ValueError as error:
             require(False, f"{plugin.name}: the load settings: {error}")
     point = None
-    if profile_point is not None:
-        point = f"{profile_point['workload']}:{profile_point['point']}"
+    if profile_points:
+        point = ",".join(f"{p['workload']}:{p['point']}" for p in profile_points)
         require(not flamegraphs, f"--profile-point {point} and --flamegraphs both attach perf; run them apart")
         require(plugin.profile_points, f"--profile-point {point}: {plugin.name} does not budget a profile point")
-        require(profile_point["workload"] in plugin.load_workloads,
-                f"--profile-point {point}: {plugin.name} has no load workload {profile_point['workload']!r} "
-                f"(workloads: {', '.join(plugin.load_workloads) or 'none'})")
+        for profile_point in profile_points:
+            require(profile_point["workload"] in plugin.load_workloads,
+                    f"--profile-point {point}: {plugin.name} has no load workload {profile_point['workload']!r} "
+                    f"(workloads: {', '.join(plugin.load_workloads) or 'none'})")
     require(diagnostic is None or diagnostic in stacks.DIAGNOSTICS,
             f"--diagnostic {diagnostic!r}: one of {', '.join(stacks.DIAGNOSTICS)}")
     require(diagnostic is None or "timestamps" not in stacks.DIAGNOSTICS[diagnostic],
@@ -300,26 +302,39 @@ def load_connection_check(plugin, cases):
     Case.open_loop_connections) where the plugin vouches for no listen backlog (HostPlugin.listen_backlog)
     or a measured case's stack has no known connection limit for it, or one too low for its most
     connections: its largest closed-loop concurrency (a connection keeps one request in flight at least)
-    and its fixed-rate connections rounded up over at most one load thread per peer CPU."""
+    and its fixed-rate connections rounded up over at most one load thread per peer CPU; a closed-loop
+    profile point beyond the sweep's concurrencies (profile_beyond()) too."""
     measured = [case for case in cases if case.measure and (case.measure_concurrencies
-                                                            or case.open_loop_connections is not None)]
+                                                            or case.open_loop_connections is not None
+                                                            or profile_beyond(case))]
     if not measured:
         return
     require(plugin.listen_backlog is not None, f"{plugin.name} vouches for no listen backlog of its load port: "
-            "--measure-concurrency and --measure-open-loop-connections need it to judge the stacks' connection limits")
+            "--measure-concurrency, --measure-open-loop-connections and closed-loop profile points beyond the sweep "
+            "need it to judge the stacks' connection limits")
     for case in measured:
         found = stack_native.connection_limit(case.stack, plugin.listen_backlog)
         require(found is not None, f"{case.name}: {case.stack} has no known connection limit: "
-                "--measure-concurrency and --measure-open-loop-connections are refused")
+                "--measure-concurrency, --measure-open-loop-connections and closed-loop profile points beyond the "
+                "sweep are refused")
         limit, why = found
         most = []
         if case.measure_points is None:
             most.append(max(load.concurrencies(case.measure_concurrencies)))
+        most += [c for _, _, policy, c in load.profile_points(case.profile_point) if policy == load.CLOSED_LOOP]
         if case.open_loop_connections is not None:
             peers = len(stacks.roles(case.stack, case.native_owners)["peer"])
             most.append(case.open_loop_connections + peers - 1)
         require(max(most) <= limit, f"{case.name}: up to {max(most)} connections of a load point, beyond "
                 f"{case.stack}'s {limit} ({why})")
+
+
+def profile_beyond(case):
+    """Whether a measured case's closed-loop profile points (Case.profile_point) reach a concurrency its
+    sweep does not (in a run of fixed-rate points alone: any)."""
+    sweep = () if case.measure_points == load.FIXED else load.concurrencies(case.measure_concurrencies)
+    return any(policy == load.CLOSED_LOOP and c > max(sweep, default=0)
+               for _, _, policy, c in load.profile_points(case.profile_point))
 
 
 @dataclass(frozen=True)
@@ -495,8 +510,8 @@ def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_t
         for key in OWN_LOAD_SETTINGS:
             if key in measure:
                 plan["measure"][key] = measure[key]
-        if "profile_point" in measure:
-            plan["measure"]["profile_point"] = dict(measure["profile_point"])
+        if "profile_points" in measure:
+            plan["measure"]["profile_points"] = [dict(point) for point in measure["profile_points"]]
     return plan
 
 
@@ -556,11 +571,11 @@ def time_plan(plan, all_timeouts, total, build_seconds, image_seconds, measure_s
             if "client_timestamps" in measure:
                 lines.append(f"  load: Xylem's latencies from {measure['client_timestamps']} timestamps, split into "
                              "network_server_us and host_stack_us (DIAGNOSTIC: never compared with other runs)")
-        if "profile_point" in measure:
-            point = measure["profile_point"]
-            lines.append(f"  PROFILE POINT {point['workload']}:{point['point']}: once more after each measured case's "
-                         f"sweep with perf on its owners; its guests boot with a virtual PMU "
-                         f"({', '.join(PROFILE_KERNEL_PARAMS)})")
+        if "profile_points" in measure:
+            points = ",".join(f"{point['workload']}:{point['point']}" for point in measure["profile_points"])
+            lines.append(f"  PROFILE POINT{'S' if len(measure['profile_points']) > 1 else ''} {points}: each once "
+                         f"more after each measured case's sweep with perf on its owners; its guests boot with a "
+                         f"virtual PMU ({', '.join(PROFILE_KERNEL_PARAMS)})")
         for name, seconds in (measure_seconds or {}).items():
             lines.append(f"  {name} measures: measure {seconds} s (in its plugin s)")
     return "\n".join(lines)

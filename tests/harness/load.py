@@ -82,14 +82,15 @@ phase, checks, arrival), each to be explained, and the sweep goes on. Every
 entry of `deviations` has a `kind`: "arrival" for these, its hook's own for
 those a StackHook adds (e.g. "client_bound").
 
-A case with a profile point (case["profile_point"], "WORKLOAD:POINT", --profile-point; POINT one of
-PROFILE_POINTS: `fixed`, the workload's fixed-rate open loop) runs that point once more after the
-workload's sweep: its warmup and one window (<window>-profile), with every hook and perf on the
-stack's owners (Context.profile_window: started after the hooks begin, stopped right after the run,
-before they end; its reports once the point record stands). That window is a measure window of its
-own, but its point is neither among the results' `points` nor in their `summary`: it is the results'
-`profile` (workload, point, window, record: its point record, perf: the profile's record), so the
-measured repetitions stay as without it.
+A case with profile points (case["profile_point"], "WORKLOAD:POINT[,WORKLOAD:POINT...]",
+--profile-point, profile_points(); POINT `fixed`, the workload's fixed-rate open loop, or
+`closed-loop-C`, its closed loop at concurrency C, in the sweep or not, also in a run of fixed-rate
+points alone) runs each once more after its workload's sweep, in their order: its warmup and one window
+(<window>-profile), with every hook and perf on the stack's owners (Context.profile_window: started
+after the hooks begin, stopped right after the run, before they end; its reports once the point record
+stands). That window is a measure window of its own, but its point is neither among the results'
+`points` nor in their `summary`: it is one of the results' `profiles` (workload, point, window, record:
+its point record, perf: the profile's record), so the measured repetitions stay as without it.
 
 A stack adds its own part to each measured window through Context.load_hook
 (a StackHook, or a list of them): its per-owner counters in the point record
@@ -149,9 +150,11 @@ BREAKDOWN_PARTS = ("service_us", "host_stack_us", "network_server_us")
 BREAKDOWN_FIELDS = ("sample_count", "mean_us", "p50_us", "p99_us", "p999_us", "max_us")
 # The most measured windows of one point.
 MAX_REPEATS = 10
-# The load points a profile point may name (case["profile_point"] "WORKLOAD:POINT"), its window's suffix,
-# and the most its perf takes beyond its window (plugin.PROFILE_WINDOW_SECONDS, the same).
-PROFILE_POINTS = (FIXED,)
+# The load points a profile point may name (case["profile_point"] "WORKLOAD:POINT[,...]", profile_points()):
+# the fixed-rate open loop, or a closed loop at concurrency C (CLOSED_LOOP-C); its window's suffix, and the
+# most its perf takes beyond its window (plugin.PROFILE_WINDOW_SECONDS, the same).
+PROFILE_POINTS = (FIXED, f"{CLOSED_LOOP}-C")
+PROFILE_CLOSED_LOOP = re.compile(rf"{CLOSED_LOOP}-([1-9][0-9]*)")
 PROFILE_SUFFIX = "-profile"
 PROFILE_SECONDS = 180
 # The closed-loop concurrencies of SWEEP, those settings()["repeats_at"] may repeat more often.
@@ -194,6 +197,26 @@ def concurrencies(given=None):
     if any(type(c) is not int or c < 1 for c in given) or list(given) != sorted(set(given)):
         raise ValueError(f"closed-loop concurrencies {list(given)}: positive integers in ascending order, each once")
     return given
+
+
+def profile_points(text):
+    """The profile points of case["profile_point"] (`text`: "WORKLOAD:POINT[,WORKLOAD:POINT...]", None or
+    empty: none) in order, each once: [(workload, point, policy, concurrency)], POINT one of PROFILE_POINTS:
+    FIXED (policy POISSON, its concurrency the open loop's, None here) or CLOSED_LOOP-C (CLOSED_LOOP, C)."""
+    if not text:
+        return []
+    found = []
+    for part in text.split(","):
+        workload, colon, point = part.strip().partition(":")
+        closed = PROFILE_CLOSED_LOOP.fullmatch(point)
+        if not (colon and workload and (point == FIXED or closed)):
+            raise ValueError(f"profile point {part.strip()!r}: WORKLOAD:POINT, POINT one of {', '.join(PROFILE_POINTS)}")
+        found.append((workload, point, CLOSED_LOOP, int(closed.group(1))) if closed else
+                     (workload, point, POISSON, None))
+    named = [f"{w}:{p}" for w, p, _, _ in found]
+    if len(set(named)) < len(named):
+        raise ValueError(f"profile points {text!r}: each once")
+    return found
 
 
 def sweep_points(closed=None):
@@ -254,14 +277,15 @@ def seconds(workloads, warmup=WARMUP_SECONDS, window=WINDOW_SECONDS, repeats=1, 
     measured windows per point, `at` {concurrency: measured windows} of the closed loops there
     instead, and `fixed` points at a fixed open-loop rate beside the sweep's (sweep_points() of the
     closed-loop concurrencies `closed`), or alone with `points` FIXED; with `timestamps` HARDWARE, the
-    hwstamp_ctl calls around it; with `profile`, a profile point (its warmup, its window and
-    PROFILE_SECONDS of perf)."""
+    hwstamp_ctl calls around it; with `profile` profile points (a count; True: one), each its warmup, its
+    window and PROFILE_SECONDS of perf."""
     at, points = repeats_at(at, closed), () if points == FIXED else sweep_points(closed)
+    profile = int(profile)
     windows = (workloads * sum(at.get(c, repeats) if p == CLOSED_LOOP else repeats for p, c in points) + fixed * repeats
-               + bool(profile))
+               + profile)
     switch = HWSTAMP_CALLS * HWSTAMP_SECONDS if timestamps == HARDWARE else 0
-    return ((workloads * len(points) + fixed + bool(profile)) * (warmup + GRACE_SECONDS)
-            + windows * (window + GRACE_SECONDS) + switch + (PROFILE_SECONDS if profile else 0))
+    return ((workloads * len(points) + fixed + profile) * (warmup + GRACE_SECONDS)
+            + windows * (window + GRACE_SECONDS) + switch + profile * PROFILE_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -775,20 +799,16 @@ class Sweep:
         self.timestamps = self.settings.get("client_timestamps")
         self.switched = None
         self.xylem = Path(ctx.paths["roots"][LOAD_ROOT]) / XYLEM
-        # The profile point's (workload, point), None without one, and once run its record.
-        point = ctx.case.get("profile_point")
-        self.profile_point = None if point is None else tuple(point.split(":"))
-        if self.profile_point is not None and (len(self.profile_point) != 2 or
-                                               self.profile_point[1] not in PROFILE_POINTS):
-            raise ValueError(f"profile point {point!r}: WORKLOAD:POINT, POINT one of {', '.join(PROFILE_POINTS)}")
-        self.profiled = None
+        # The profile points (profile_points()), and the records of those run.
+        self.profile_points = profile_points(ctx.case.get("profile_point"))
+        self.profiled = []
 
     def publish(self):
         self.ctx.measure_results(settings=self.settings, points=self.points, deviations=self.deviations,
                                  problems=self.problems,
                                  summary=[point_summary(key, points) for key, points in self.repetitions.items()],
                                  **({"client_timestamps": self.switched} if self.timestamps else {}),
-                                 **({} if self.profile_point is None else dict(profile=self.profiled)))
+                                 **(dict(profiles=self.profiled) if self.profile_points else {}))
 
     def problem(self, text):
         self.problems.append(text)
@@ -881,10 +901,11 @@ class Sweep:
 
     def measured(self, workload, window, threads, pending, policy, rate, concurrency, sizing, repeat, source,
                  profile=False):
-        """The measured window's point (repetition `repeat` of its point) and run; a `profile` window's
-        point is the results' `profile`, beside its perf (Context.profile_window), not one of the points."""
+        """The measured window's point (repetition `repeat` of its point) and run; the window of a profile
+        point (`profile`, its POINT) is one of the results' `profiles`, beside its perf (Context.profile_window),
+        not one of the points."""
         states = [hook.begin(self.ctx, window) for hook in self.hooks]
-        profiler = self.ctx.profile_window(window) if profile else None
+        profiler = self.ctx.profile_window(window) if profile is not None else None
         try:
             code, log, result, error = self.execute(workload, f"{window}-window", threads, pending, policy, rate,
                                                     self.settings["window"])
@@ -949,10 +970,10 @@ class Sweep:
             point.update({hook.key: fields}, **marks)
             self.deviations += [dict(window=window, **deviation) for deviation in deviations]
         if profiler is not None:
-            self.profiled = dict(workload=workload.name, point=self.profile_point[1], window=window, record=point,
-                                 perf=None)
+            profiled = dict(workload=workload.name, point=profile, window=window, record=point, perf=None)
+            self.profiled.append(profiled)
             self.publish()
-            self.profiled["perf"] = profiler.report(start, end)
+            profiled["perf"] = profiler.report(start, end)
         else:
             self.points.append(point)
             self.repetitions.setdefault((workload.name, policy, concurrency, source), []).append(point)
@@ -964,10 +985,10 @@ class Sweep:
             raise Stop(stack_problems[0])
         return point, run
 
-    def point(self, workload, closed, policy, concurrency, source, profile=False):
+    def point(self, workload, closed, policy, concurrency, source, profile=None):
         """One point: its warmup and its repetitions' measured windows. A closed loop's valid
-        repetitions add it to `closed` (the median of their throughput and mean latency). A `profile`
-        point has one window, profiled (measured())."""
+        repetitions add it to `closed` (the median of their throughput and mean latency). A profile
+        point (`profile`: its POINT) has one window, profiled (measured())."""
         alone = self.settings.get("points") == FIXED
         suffix = ((FIXED_ONLY_SUFFIX if alone else FIXED_SUFFIX) if source == FIXED else "") + \
             (PROFILE_SUFFIX if profile else "") + (TIMESTAMP_SUFFIX[self.timestamps] if self.timestamps else "")
@@ -1029,21 +1050,23 @@ class Sweep:
                 self.point(workload, closed, policy, concurrency, None if policy == CLOSED_LOOP else CASE_PEAK)
             if workload.name in self.settings["open_loop_rps"]:
                 self.point(workload, closed, POISSON, fixed, FIXED)
-        # the profile point after the workload's fixed-rate point, in a run of fixed-rate points alone too
-        if self.profile_point == (workload.name, FIXED):
-            self.point(workload, closed, POISSON, fixed, FIXED, profile=True)
+        # its profile points after its sweep, in a run of fixed-rate points alone too
+        for name, point, policy, concurrency in self.profile_points:
+            if name == workload.name:
+                self.point(workload, closed, policy, fixed if point == FIXED else concurrency,
+                           FIXED if point == FIXED else None, profile=point)
 
     def sweep(self, workloads):
         self.publish()
         unknown = sorted(set(self.settings["open_loop_rps"]) - {workload.name for workload in workloads})
-        if self.profile_point is not None and self.profile_point[0] not in {workload.name for workload in workloads}:
-            self.problem(f"the profile point's workload {self.profile_point[0]!r} is not one the sweep has "
-                         f"(workloads: {', '.join(workload.name for workload in workloads)})")
-            return list(self.problems)
-        if self.profile_point is not None and self.profile_point[1] == FIXED and \
-                self.profile_point[0] not in self.settings["open_loop_rps"]:
-            self.problem(f"the profile point {':'.join(self.profile_point)} has no fixed open-loop rate")
-            return list(self.problems)
+        for name, point, _, _ in self.profile_points:
+            if name not in {workload.name for workload in workloads}:
+                self.problem(f"the profile point {name}:{point}'s workload {name!r} is not one the sweep has "
+                             f"(workloads: {', '.join(workload.name for workload in workloads)})")
+                return list(self.problems)
+            if point == FIXED and name not in self.settings["open_loop_rps"]:
+                self.problem(f"the profile point {name}:{point} has no fixed open-loop rate")
+                return list(self.problems)
         if unknown:
             self.problem(f"fixed open-loop rates of workloads {unknown} the sweep has not "
                          f"(workloads: {', '.join(workload.name for workload in workloads)})")

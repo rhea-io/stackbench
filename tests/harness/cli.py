@@ -65,11 +65,12 @@ def parser(root=ROOT):
                        help="with --measure: a labelled diagnostic run whose Xylem takes every latency from the "
                             "client NIC's (hardware) or kernel's timestamps and splits it into network_server_us "
                             "and host_stack_us; never compared with other runs")
-    group.add_argument("--profile-point", metavar="W:POINT",
+    group.add_argument("--profile-point", metavar="W:POINT[,W:POINT...]",
                        help="with --measure: after each measured case's sweep, run load workload W's POINT (fixed: "
-                            "its --measure-open-loop-rps point) once more as a labelled extra window with perf on "
-                            "the stack's owner 0 CPU (call graphs) and every owner CPU (instructions, cycles); "
-                            "its guests boot with a virtual PMU")
+                            "its --measure-open-loop-rps point; closed-loop-C: its closed loop at concurrency C, "
+                            "also with --measure-points fixed) once more as a labelled extra window with perf on "
+                            "the stack's owner 0 CPU (call graphs) and every owner CPU (instructions, cycles), "
+                            "each point in order; its guests boot with a virtual PMU")
     group.add_argument("--plan", action="store_true", help="print the plan and the time plan, run nothing")
     group.add_argument("--json", action="store_true", help="with --plan: the plan as JSON")
     group.add_argument("--pf", metavar="PF", help="the SR-IOV PF (interface name or PCI address) whose VFs the cases lease")

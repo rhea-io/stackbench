@@ -20,7 +20,7 @@ host CPU map (host.measure_admission); a measured case's VM is pinned and
 verified (vm.Vm) and the host samples its intrusion during the guest phase.
 With --profile-point (plan.py) every measured case's VM boots with a virtual PMU and
 plan.PROFILE_KERNEL_PARAMS, its guest spec, manifest entry and case.json name the profile
-point, and its profile's files land in cases/<name>/profile/<window>/.
+points, and each one's files land in cases/<name>/profile/<window>/.
 
 --out:
     plan.json, profile.json, summary.json
@@ -153,7 +153,7 @@ def prepare(args, root):
                      points=measure.get("points"), timestamps=measure.get("client_timestamps")) if measure else {}
         cases = planning.make_cases(plugin, variants, workers, args.flamegraphs, measure is not None, **sweep,
                                     diagnostic=args.diagnostic, everything=args.all,
-                                    profile_point=measure.get("profile_point") if measure else None)
+                                    profile_points=measure.get("profile_points") if measure else None)
         refused = planning.refused(plugin, variants, workers)
         no_case = [planning.no_case_text(variant, owners) for variant, owners in planning.no_cases(variants, workers)]
         if any(case.stack == "ix" for case in cases):

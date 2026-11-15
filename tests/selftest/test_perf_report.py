@@ -250,8 +250,8 @@ class BuildTest(unittest.TestCase):
         (directory / "case.json").write_text(json.dumps(dict(name=f"{stack}-2", stack=stack,
                                                              build=dict(requested="release"),
                                                              profile_point="q:fixed")))
-        (directory / "measure.json").write_text(json.dumps(dict(results=dict(profile=dict(
-            workload="q", point="fixed", window="q-poisson-32-fixed-profile", record=point, perf=perf)))))
+        (directory / "measure.json").write_text(json.dumps(dict(results=dict(profiles=[dict(
+            workload="q", point="fixed", window="q-poisson-32-fixed-profile", record=point, perf=perf)]))))
         return directory
 
     def test_ntcp_counts_per_own_flow_frame(self):
@@ -339,6 +339,24 @@ class BuildTest(unittest.TestCase):
         self.assertIn("[ESTIMATE]", report.text(result))
         self.assertEqual(list(result["groups"]), list(report.GROUPS["ix"]))
 
+    def test_ntcp_gives_each_owners_shim_counts(self):
+        shim = dict(run_ns=30_000_000_000, spin_ns=17_000_000_000, wait_ns=24_000_000_000, epoll_waits=5)
+        directory = self.case("ntcp", dict(stack=dict(
+            plausibility=dict(owners={"0": dict(connections=20, own_flow_frames=20250),
+                                      "1": dict(connections=12, own_flow_frames=6750)}),
+            owners={"0": dict(shim=shim), "1": dict(shim=None)})))
+        result = report.build(directory)
+        self.assertEqual(result["owners"]["0"]["shim"], dict(run_ns=30_000_000_000, spin_ns=17_000_000_000,
+                                                             wait_ns=24_000_000_000, work_ns=13_000_000_000,
+                                                             spin_share=0.5667))
+        self.assertIsNone(result["owners"]["1"]["shim"])
+        text = report.text(result)
+        self.assertIn("     0   30,000,000,000  17,000,000,000  24,000,000,000  13,000,000,000 0.5667", text)
+        self.assertIn("     1  shim counts unavailable", text)
+        # none on IX
+        directory = self.case("ix", dict(owner_stats=dict(owners={"0": dict(accepted=1), "1": dict(accepted=1)})))
+        self.assertNotIn("shim", report.build(directory)["owners"]["0"])
+
     def test_the_vdso_names_its_functions_once_perf_has_it(self):
         raw, named = (report.parse_report(fixture(name))["rows"] for name in ("ntcp-vdso-raw-report.txt",
                                                                                "ntcp-vdso-report.txt"))
@@ -354,15 +372,53 @@ class BuildTest(unittest.TestCase):
         self.assertEqual([row for row in raw if row["dso"] != "[vdso]" and row["symbol"] != "pvclock_gtod_notify"],
                          [row for row in named if row["dso"] != "[vdso]" and row["symbol"] != "pvclock_gtod_notify"])
 
+    def test_one_report_per_profile_point(self):
+        directory = self.case("ix", dict(owner_stats=dict(owners={"0": dict(accepted=24), "1": dict(accepted=8)})))
+        measure = json.loads((directory / "measure.json").read_text())
+        fixed = measure["results"]["profiles"][0]
+        closed = dict(fixed, point="closed-loop-128", window="q-closed-loop-128-profile",
+                      record=dict(fixed["record"], mode="closed-loop", concurrency=128, client_bound=True,
+                                  connections=128))
+        measure["results"]["profiles"].append(closed)
+        measure["results"]["deviations"] = [dict(window="q-closed-loop-128-profile", kind="client_bound",
+                                                 phase="window", cpu=9, busy=0.97, by="ticks")]
+        (directory / "measure.json").write_text(json.dumps(measure))
+        self.assertEqual(report.windows(directory), ["q-poisson-32-fixed-profile", "q-closed-loop-128-profile"])
+        with self.assertRaisesRegex(report.ReportError, "profile points of windows q-poisson-32-fixed-profile, "
+                                                        "q-closed-loop-128-profile: name one"):
+            report.build(directory)
+        with self.assertRaisesRegex(report.ReportError, "no profile point of window 'w'"):
+            report.build(directory, window="w")
+        result = report.build(directory, window="q-closed-loop-128-profile")
+        self.assertEqual((result["profile_point"], result["point"]["concurrency"], result["point"]["client_bound"]),
+                         ("q:closed-loop-128", 128, True))
+        text = report.text(result)
+        self.assertIn("ix-2: profile point q:closed-loop-128 (q-closed-loop-128-profile)", text)
+        self.assertIn("CLIENT-BOUND", text)
+        self.assertIn("deviations of the window: client_bound (phase=window, cpu=9, busy=0.97, by=ticks)", text)
+        self.assertIn("deviations of the window: none",
+                      report.text(report.build(directory, window="q-poisson-32-fixed-profile")))
+        with redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(report.main([str(directory), "--json", str(self.tmp / "r.json"), "--unclassified",
+                                          str(self.tmp / "u.json")]), 0)
+        self.assertEqual([r["window"] for r in json.loads((self.tmp / "r.json").read_text())],
+                         ["q-poisson-32-fixed-profile", "q-closed-loop-128-profile"])
+        self.assertIn("profile point q:fixed", printed.getvalue())
+        self.assertIn("profile point q:closed-loop-128", printed.getvalue())
+        with redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(report.main([str(directory), "--window", "q-closed-loop-128-profile"]), 0)
+        self.assertNotIn("profile point q:fixed", printed.getvalue())
+
     def test_main_writes_json_and_refuses_a_case_without_a_profile(self):
         directory = self.case("ix", dict(owner_stats=dict(owners={"0": dict(accepted=1), "1": dict(accepted=1)})))
         with redirect_stdout(io.StringIO()) as printed:
             self.assertEqual(report.main([str(directory), "--json", str(self.tmp / "r.json"), "--unclassified",
                                           str(self.tmp / "u.json")]), 0)
         self.assertIn("ix-2: profile point q:fixed", printed.getvalue())
-        result = json.loads((self.tmp / "r.json").read_text())
+        result, = json.loads((self.tmp / "r.json").read_text())
         self.assertEqual(result["case"], "ix-2")
-        self.assertEqual(json.loads((self.tmp / "u.json").read_text()), result["unclassified"])
+        self.assertEqual(json.loads((self.tmp / "u.json").read_text()),
+                         {"q-poisson-32-fixed-profile": result["unclassified"]})
         (directory / "measure.json").write_text(json.dumps(dict(results={})))
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(report.main([str(directory)]), 1)

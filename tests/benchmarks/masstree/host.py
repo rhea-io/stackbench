@@ -48,14 +48,14 @@ ADAPTER = {"linux": ("mux_epoll_wait",), "gvisor": ("gvisor_",), "ix": ("ix_",),
 
 
 def measure_seconds(case):
-    """The preload, then the load sweep with the case's repetitions, fixed open-loop rates and profile point."""
+    """The preload, then the load sweep with the case's repetitions, fixed open-loop rates and profile points."""
     return PRELOAD_SECONDS + KILL_SECONDS + load.seconds(len(LOAD_WORKLOADS), repeats=case.measure_repeats,
                                                          fixed=len(case.open_loop_rps),
                                                          at=dict(case.measure_repeats_at),
                                                          closed=case.measure_concurrencies,
                                                          points=case.measure_points,
                                                          timestamps=case.client_timestamps,
-                                                         profile=case.profile_point is not None)
+                                                         profile=len(load.profile_points(case.profile_point)))
 
 
 class BuildError(ValueError):
