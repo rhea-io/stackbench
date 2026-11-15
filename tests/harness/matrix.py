@@ -40,6 +40,7 @@ from dataclasses import asdict
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -95,9 +96,26 @@ def own_load_settings(case):
     return {key: found[key] for key in planning.OWN_LOAD_SETTINGS if found[key]}
 
 
+# The ntcp-mux shim's store path (stacks/ntcp), which an ntcp variant's backendLibs is.
+NTCP_MUX = re.compile(r"/nix/store/[0-9a-z]{32}-ntcp-mux-[0-9][0-9A-Za-z.]*")
+
+
+def ntcp_mux(case, built, sources):
+    """The ntcp-mux shim an ntcp case runs: its store path (the variant's backendLibs, which the
+    variant links whole) and the stackbench commit whose stacks/ntcp it was built from (the run's
+    `sources`, plan.sources(); `dirty` where the checkout differed from it). A backendLibs that is
+    not the shim fails."""
+    path = built["passthru"].get("backendLibs")
+    require(isinstance(path, str) and NTCP_MUX.fullmatch(path),
+            f"{case.name}: the variant's backendLibs {path!r} is not the ntcp-mux shim")
+    stackbench = sources["stackbench"]
+    return dict(path=path, commit=stackbench["commit"], dirty=stackbench["dirty"])
+
+
 def guest_spec(plugin, case, built, timeouts, build, sources):
     """The guest's case spec; an ntcp case's names the ntcp revision of the run's `sources`
-    (plan.sources()) as its case's `ntcp_rev`, and a measured case the load settings the run gives it
+    (plan.sources()) as its case's `ntcp_rev` and the shim it runs as its `ntcp_mux` (ntcp_mux()),
+    and a measured case the load settings the run gives it
     itself (own_load_settings(): its `load`), which the plugin's configuration must carry."""
     budget = asdict(plugin.budget(case))
     if not case.measure:
@@ -114,7 +132,8 @@ def guest_spec(plugin, case, built, timeouts, build, sources):
                 | (dict(measure=True) if case.measure else {})
                 | (dict(load=own) if own else {})
                 | (dict(profile_point=case.profile_point) if case.profile_point else {})
-                | (dict(ntcp_rev=sources["ntcp"]["rev"]) if case.stack == "ntcp" else {}),
+                | (dict(ntcp_rev=sources["ntcp"]["rev"], ntcp_mux=ntcp_mux(case, built, sources))
+                   if case.stack == "ntcp" else {}),
                 paths=dict(variant=built["variant"], roots=built["roots"], passthru=built["passthru"],
                            framework=built["framework"]),
                 plugin=dict(module=f"{built['roots'][plugin.guest_roots[0]]}/{GUEST_MODULE}",
@@ -355,7 +374,8 @@ def new_record(manifest, case):
         | (dict(measure=True, measurement_complete=False) if case.get("measure") else {}) \
         | ({"load": case["guest"]["case"]["load"]} if "load" in case["guest"]["case"] else {}) \
         | (dict(profile_point=case["profile_point"]) if case.get("profile_point") else {}) \
-        | (dict(ntcp_rev=case["guest"]["case"]["ntcp_rev"], discarded_definition=stack_native.DISCARDED_DEFINITION)
+        | (dict(ntcp_rev=case["guest"]["case"]["ntcp_rev"], ntcp_mux=case["guest"]["case"]["ntcp_mux"],
+                discarded_definition=stack_native.DISCARDED_DEFINITION)
            if case["stack"] == "ntcp" else {})
 
 

@@ -412,6 +412,15 @@ class CaseRunner:
         rev = self.case.get("ntcp_rev") if self.stack == "ntcp" else None
         require(self.stack != "ntcp" or (type(rev) is str and len(rev) == 40 and set(rev) <= set("0123456789abcdef")),
                 f"the ntcp case's spec names no ntcp revision (ntcp_rev {rev!r})")
+        # and the shim it runs: the variant's backendLibs, built from that stackbench commit
+        shim = self.case.get("ntcp_mux") if self.stack == "ntcp" else None
+        require(self.stack != "ntcp" or (
+            isinstance(shim, dict) and set(shim) == {"path", "commit", "dirty"}
+            and shim["path"] == self.paths().get("backendLibs") and type(shim["dirty"]) is bool
+            and type(shim["commit"]) is str and len(shim["commit"]) == 40
+            and set(shim["commit"]) <= set("0123456789abcdef")),
+            f"the ntcp case's spec names not the shim of its backendLibs {self.paths().get('backendLibs')!r} "
+            f"(ntcp_mux {shim!r})")
         # Every stack's case: the guest kernel's TCP buffer sizes, beside which ntcp's are recorded.
         self.record["kernel_buffers"] = stack_native.kernel_buffers(self.system.root)
         record = self.record.setdefault("platform", {})
@@ -423,7 +432,7 @@ class CaseRunner:
                                         vfs["server"]["interface"], (self.spec["plugin"]["ports"] or [0])[0],
                                         self.spec.get("requirements", ()), self.diagnostic,
                                         self.system.root / "proc/meminfo")
-        self.record["native"] = native.to_json() | (dict(ntcp_rev=rev) if self.stack == "ntcp" else {})
+        self.record["native"] = native.to_json() | (dict(ntcp_rev=rev, ntcp_mux=shim) if self.stack == "ntcp" else {})
         return native
 
     def run_daemon(self, daemon, name):

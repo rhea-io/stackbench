@@ -27,7 +27,8 @@ none, are never compared (one_diagnostic()).
 The plan records the run's `sources` (sources()): stackbench's commit (the
 checkout's git HEAD, `dirty` where its tracked files differ from it) and the
 ntcp flake input's locked revision (flake.lock), which every ntcp case's guest
-spec, case.json and guest case.json ("native") carry as `ntcp_rev`;
+spec, case.json and guest case.json ("native") carry as `ntcp_rev`, beside
+the ntcp-mux shim's store path and that commit as `ntcp_mux`;
 summary.json carries the sources too. A checkout without either fails.
 
 A run that measures may name profile points (--profile-point, measure.profile_points()):

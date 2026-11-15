@@ -12,8 +12,8 @@ import time
 import unittest
 from unittest import mock
 
-from selftest.support import (CLIENT_IRQS, GUEST_KERNEL_BUFFERS, GUEST_MEMORY_BYTES, NTCP_REV, SERVER_IRQS, TESTS,
-                               FakeGuest, case_spec, guest_root, interrupts, mlx5_lines)
+from selftest.support import (CLIENT_IRQS, GUEST_KERNEL_BUFFERS, GUEST_MEMORY_BYTES, NTCP_MUX, NTCP_REV, SERVER_IRQS,
+                               TESTS, FakeGuest, case_spec, guest_root, interrupts, mlx5_lines)
 
 import case
 import plugin
@@ -325,6 +325,24 @@ class NtcpStatusTest(CaseTestBase):
                 # before the server
                 self.assertNotIn("server", fake.events)
 
+    def test_an_ntcp_case_without_the_shim_of_its_backendlibs_fails(self):
+        self.hugepages("ntcp")
+        other = dict(NTCP_MUX, path=NTCP_MUX["path"].replace("m" * 32, "o" * 32))
+        for shim in (None, dict(NTCP_MUX, commit="7e26e26"), dict(NTCP_MUX, dirty=None), other,
+                     dict(NTCP_MUX, extra=1)):
+            with self.subTest(shim=shim):
+                spec = case_spec("ntcp", 4, ports=(7007,))
+                if shim is None:
+                    del spec["case"]["ntcp_mux"]
+                else:
+                    spec["case"]["ntcp_mux"] = shim
+                fake = FakePlugin()
+                record = self.run_case(spec, fake)
+                self.assertFalse(record["passed"])
+                self.assertIn(f"the ntcp case's spec names not the shim of its backendLibs {NTCP_MUX['path']!r} "
+                              f"(ntcp_mux {shim!r})", record["error"])
+                self.assertNotIn("server", fake.events)
+
     def test_ready_only_once_every_owner_listens_and_the_counters_are_recorded(self):
         fake = self.Probing()
         record = self.run_ntcp(fake)
@@ -339,6 +357,8 @@ class NtcpStatusTest(CaseTestBase):
         self.assertEqual(record["known_limitations"], list(stacks.KNOWN_LIMITATIONS["ntcp"]))
         # the ntcp revision the case was built from (the run's sources)
         self.assertEqual(record["native"]["ntcp_rev"], NTCP_REV)
+        # and the shim it ran: the variant's backendLibs and the stackbench commit it was built from
+        self.assertEqual(record["native"]["ntcp_mux"], NTCP_MUX)
         self.assertEqual(record["tso"], dict(requested=True, active=False, owners={str(o): False for o in range(4)}))
         # the port's TCP checksum offload and each owner's checksum counters at the snapshot, only recorded
         self.assertEqual(record["checksum_offload"], dict(

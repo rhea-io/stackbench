@@ -244,7 +244,9 @@ class FakeNix:
         return build
 
     def entry(self, key):
-        entry = dict(drv=store(f"{key}.drv", "d"), output="out", path=store(key))
+        # an ntcp variant's backendLibs is the shim, by its name
+        name = "ntcp-mux-0.0.1" if key.endswith(".ntcp.backendLibs") else key
+        entry = dict(drv=store(f"{key}.drv", "d"), output="out", path=store(name))
         self.outputs[entry["drv"]] = entry["path"]
         return entry
 
@@ -488,20 +490,33 @@ class MatrixTest(unittest.TestCase):
 
     def test_an_ntcp_cases_spec_and_record_name_the_ntcp_revision(self):
         variant = Variant("ntcp", "ntcp", ("benchmarks", "fake", "ntcp"))
-        sources = dict(stackbench=dict(commit=COMMIT, dirty=False), ntcp=dict(rev=NTCP_REV))
-        built = dict(variant=store("variant"), roots=dict(guest=store("guest")), passthru={}, framework={})
+        sources = dict(stackbench=dict(commit=COMMIT, dirty=True), ntcp=dict(rev=NTCP_REV))
+        shim = store("ntcp-mux-0.0.1")
+        built = dict(variant=store("variant"), roots=dict(guest=store("guest")), passthru=dict(backendLibs=shim),
+                     framework={})
         timeouts = mock.Mock(guest=100)
-        for stack_variant, expected in ((variant, NTCP_REV), (self.host_plugin.variants[1], None)):
+        mux = dict(path=shim, commit=COMMIT, dirty=True)
+        for stack_variant, expected, expected_mux in ((variant, NTCP_REV, mux),
+                                                      (self.host_plugin.variants[1], None, None)):
             with self.subTest(variant=stack_variant.name):
                 (case,) = planning.make_cases(self.host_plugin, [stack_variant], [1])
                 guest = matrix.guest_spec(self.host_plugin, case, built, timeouts, dict(requested="release"), sources)
                 self.assertEqual(guest["case"].get("ntcp_rev"), expected)
+                # and the shim it runs: the variant's backendLibs, built from the run's stackbench commit
+                self.assertEqual(guest["case"].get("ntcp_mux"), expected_mux)
                 record = matrix.new_record(dict(benchmark="fake"), dict(
                     name=case.name, variant=case.variant.name, owners=1, kind=case.kind, roots=[], build={},
                     diagnostic=None, stack=case.stack, native_owners=1, timeouts={}, guest=guest))
                 self.assertEqual(record.get("ntcp_rev"), expected)
+                self.assertEqual(record.get("ntcp_mux"), expected_mux)
                 # and what its owners' counter discarded counts (ntcp fb2ae25: every discard by reason)
                 self.assertEqual(record.get("discarded_definition"), expected and "drops.total")
+        # a backendLibs that is not the shim, or none, fails
+        (case,) = planning.make_cases(self.host_plugin, [variant], [1])
+        for passthru in ({}, dict(backendLibs=store("tas-0.1")), dict(backendLibs=shim + "/lib")):
+            with self.subTest(passthru=passthru), self.assertRaisesRegex(Failure, "is not the ntcp-mux shim"):
+                matrix.guest_spec(self.host_plugin, case, dict(built, passthru=passthru), timeouts,
+                                  dict(requested="release"), sources)
 
     def test_the_build_type_switch(self):
         self.assertEqual(planning.build_type(None), "release")
