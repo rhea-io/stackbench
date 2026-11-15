@@ -111,6 +111,18 @@ class PlanTest(unittest.TestCase):
             for name in (HOST["CAPTURE_ENV"], HOST["WORKLOADS_ENV"]):
                 os.environ.pop(name, None)
 
+    def test_a_profile_point_is_budgeted_on_stacks_that_pin_their_owners(self):
+        parity = 10 + 30 + 60
+        cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["ntcp"]), [4], measure=True,
+                                    concurrencies=(1, 8), profile_points=[dict(workload="4k-randread",
+                                                                               point="closed-loop-8")])
+        self.assertEqual(cases[0].profile_point, "4k-randread:closed-loop-8")
+        self.assertEqual(PLUGIN.budget(cases[0]).measure,
+                         30 + load.seconds(3, closed=(1, 8), profile=1) + 3 * parity)
+        with self.assertRaisesRegex(Failure, "linux-4"):
+            planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux"]), [4], measure=True,
+                                profile_points=[dict(workload="4k-randread", point="closed-loop-8")])
+
     def test_budgets_and_guest_config(self):
         cases = {c.name: c for c in planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4], everything=True)}
         serve, refuse = PLUGIN.budget(cases["linux-4"]), PLUGIN.budget(cases["fstack-2"])

@@ -112,13 +112,14 @@ def parity_seconds():
 
 
 def measure_seconds(case):
-    """Xylem's readback-compare run, the load sweep with the case's load settings, then one parity run per
-    workload (those of WORKLOADS_ENV where it is set)."""
+    """Xylem's readback-compare run, the load sweep with the case's load settings and profile points, then
+    one parity run per workload (those of WORKLOADS_ENV where it is set)."""
     count = len(chosen_workloads() or LOAD_WORKLOADS)
     return (VERIFY_SECONDS + load.GRACE_SECONDS
             + load.seconds(count, repeats=case.measure_repeats, fixed=len(case.open_loop_rps),
                            at=dict(case.measure_repeats_at), closed=case.measure_concurrencies,
-                           points=case.measure_points, timestamps=case.client_timestamps)
+                           points=case.measure_points, timestamps=case.client_timestamps,
+                           profile=len(load.profile_points(case.profile_point)))
             + count * parity_seconds())
 
 
@@ -200,6 +201,8 @@ class SpdkPlugin(HostPlugin):
     load_workloads = LOAD_WORKLOADS
     # utcp's listen() on the load port (benchmarks/spdk/src/userspace_tcp/userspace_tcp.c utcp_sock_create).
     listen_backlog = 512
+    # A profile point (--profile-point, load.Sweep) is budgeted; only stacks that pin their owners run one.
+    profile_points = True
 
     def __init__(self):
         self.identities, self.verified = {}, {}
