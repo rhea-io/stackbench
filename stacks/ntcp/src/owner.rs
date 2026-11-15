@@ -602,6 +602,76 @@ const RECEIVE_BUCKET: [u8; WORK_BUDGET.receive + 1] = {
     table
 };
 
+/// The buckets of the frames a drive transmitted (DriveReport::transmitted:
+/// a TSO aggregate counts its segments), by their largest count and name:
+/// each count to 8, then powers of two.
+pub const TRANSMIT_BUCKETS: [(usize, &str); 14] = [
+    (0, "0"),
+    (1, "1"),
+    (2, "2"),
+    (3, "3"),
+    (4, "4"),
+    (5, "5"),
+    (6, "6"),
+    (7, "7"),
+    (8, "8"),
+    (16, "9-16"),
+    (32, "17-32"),
+    (64, "33-64"),
+    (128, "65-128"),
+    (usize::MAX, "129+"),
+];
+
+/// The index in TRANSMIT_BUCKETS of `transmitted` frames.
+pub fn transmit_bucket(transmitted: usize) -> usize {
+    if transmitted <= 8 {
+        return transmitted;
+    }
+    // 9-16 -> 9, 17-32 -> 10, ...: the bits of transmitted - 1, plus 5.
+    let bits = (usize::BITS - (transmitted - 1).leading_zeros()) as usize;
+    (bits + 5).min(TRANSMIT_BUCKETS.len() - 1)
+}
+
+/// The buckets of the bytes a write call asked to write: "0", then powers
+/// of two ([2^(k-1), 2^k) at index k) up to a mebibyte, then the rest.
+pub const WRITE_BYTE_BUCKETS: usize = 22;
+
+/// The index of a write call of `bytes` in the WRITE_BYTE_BUCKETS, and its
+/// name.
+pub fn write_byte_bucket(bytes: usize) -> usize {
+    ((usize::BITS - bytes.leading_zeros()) as usize).min(WRITE_BYTE_BUCKETS - 1)
+}
+
+pub fn write_byte_bucket_name(index: usize) -> String {
+    match index {
+        0 => "0".to_owned(),
+        last if last == WRITE_BYTE_BUCKETS - 1 => format!("{}+", 1usize << (last - 1)),
+        k => format!("{}-{}", 1usize << (k - 1), (1usize << k) - 1),
+    }
+}
+
+/// The buckets of the non-empty slices of a write call (a write or send is
+/// one; a writev or sendmsg its non-empty iovecs), by their largest count
+/// and name.
+pub const WRITE_SLICE_BUCKETS: [(usize, &str); 8] = [
+    (0, "0"),
+    (1, "1"),
+    (2, "2"),
+    (3, "3"),
+    (4, "4"),
+    (8, "5-8"),
+    (16, "9-16"),
+    (usize::MAX, "17+"),
+];
+
+/// The index in WRITE_SLICE_BUCKETS of a call of `slices`.
+pub fn write_slice_bucket(slices: usize) -> usize {
+    WRITE_SLICE_BUCKETS
+        .iter()
+        .position(|&(most, _)| slices <= most)
+        .expect("the last bucket takes every count")
+}
+
 /// The shim's own counts of its hybrid flush, its epoll_waits and its
 /// aborting closes, each only growing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -676,6 +746,17 @@ pub struct Shim {
     /// ntcp refused.
     pub nodelay_calls: u64,
     pub nodelay_failures: u64,
+    /// The drives with the flush budget (drives_flush) and the full drives
+    /// (drives_service) that returned a report, by TRANSMIT_BUCKETS of the
+    /// frames they transmitted.
+    pub transmitted_per_flush_drive: [u64; TRANSMIT_BUCKETS.len()],
+    pub transmitted_per_service_drive: [u64; TRANSMIT_BUCKETS.len()],
+    /// The write calls on a socket (write, send, writev, sendmsg), by
+    /// WRITE_BYTE_BUCKETS of the bytes they asked to write and by
+    /// WRITE_SLICE_BUCKETS of their non-empty slices: what ntcp is offered,
+    /// before it is taken.
+    pub write_bytes: [u64; WRITE_BYTE_BUCKETS],
+    pub write_slices: [u64; WRITE_SLICE_BUCKETS.len()],
 }
 
 impl Shim {
@@ -728,22 +809,34 @@ pub trait Probe {
 pub const CONNECTIONS_LISTED: usize = 64;
 
 /// `shim`'s counts as the status file names them (status::shim), with
-/// `run_ns`, the established connections of `descriptors` and whether
-/// each has TCP_NODELAY on, and, as "residence", `probe`'s record.
+/// `run_ns`, the established connections of `descriptors`, whether each
+/// has TCP_NODELAY on and, for those listed, its TCP state from `net`
+/// (status::transport), and, as "residence", `probe`'s record.
 fn shim_status(
     shim: Shim,
     run_ns: u64,
+    net: &dyn Engine,
     descriptors: &[Option<Descriptor>],
     probe: Option<serde_json::Value>,
 ) -> serde_json::Value {
     let mut value = crate::status::shim(shim, run_ns);
     let established = descriptors.iter().filter_map(|d| match d {
-        Some(Descriptor::Socket(s)) if matches!(s.state, State::Connected(_)) && !s.closed => {
-            Some((s.local, s.peer, s.nodelay))
-        }
+        Some(Descriptor::Socket(s)) if !s.closed => match s.state {
+            State::Connected(id) => Some((s.local, s.peer, s.nodelay, id)),
+            _ => None,
+        },
         _ => None,
     });
-    value["connections"] = crate::status::connections(established, CONNECTIONS_LISTED);
+    // A listed connection is the Network's until the application closes
+    // it: an error (InvalidHandle) is recorded as such, which the harness
+    // judges a failure.
+    let tcp = |id: ConnId| {
+        Some(match net.transport_info(id) {
+            Ok(info) => crate::status::transport(&info),
+            Err(e) => serde_json::json!({"error": format!("{e:?}")}),
+        })
+    };
+    value["connections"] = crate::status::connections(established, CONNECTIONS_LISTED, tcp);
     if let Some(probe) = probe {
         value["residence"] = probe;
     }
@@ -877,6 +970,7 @@ impl Owner {
         shim_status(
             self.shim(),
             run_ns,
+            &*self.net,
             &self.descriptors,
             self.probe.as_deref().map(|p| p.status()),
         )
@@ -976,6 +1070,7 @@ impl Owner {
                     shim_status(
                         shim,
                         thread_cpu_ns(),
+                        &**net,
                         descriptors,
                         probe.map(|p| p.snapshot()),
                     ),
@@ -997,6 +1092,7 @@ impl Owner {
             let Some(report) = self.drive(FLUSH_BUDGET) else {
                 break;
             };
+            self.shim.transmitted_per_flush_drive[transmit_bucket(report.transmitted)] += 1;
             if report.transmitted < FLUSH_BUDGET.transmit || report.tx_blocked {
                 break;
             }
@@ -1041,6 +1137,7 @@ impl Owner {
         let report = self.drive(WORK_BUDGET);
         if let Some(r) = report {
             self.shim.received_per_drive[usize::from(RECEIVE_BUCKET[r.received])] += 1;
+            self.shim.transmitted_per_service_drive[transmit_bucket(r.transmitted)] += 1;
         }
         self.fresh = true;
         // ntcp tells, as the drive returns, whether drain_events has anything
@@ -1780,6 +1877,11 @@ impl Owner {
     pub fn write(&mut self, fd: i32, buffers: &[&[u8]]) -> Result<isize> {
         let fd = Self::index(fd)?;
         let wanted: usize = buffers.iter().map(|b| b.len()).sum();
+        if matches!(self.descriptors.get(fd), Some(Some(Descriptor::Socket(_)))) {
+            let slices = buffers.iter().filter(|b| !b.is_empty()).count();
+            self.shim.write_bytes[write_byte_bucket(wanted)] += 1;
+            self.shim.write_slices[write_slice_bucket(slices)] += 1;
+        }
         if wanted == 0 {
             self.socket_mut(fd)?;
             return Ok(0);
@@ -2484,6 +2586,9 @@ mod tests {
             unimplemented!()
         }
         fn listener_buffer_capacities(&self, _: ListenerId) -> ntcp_native::Result<(usize, usize)> {
+            unimplemented!()
+        }
+        fn transport_info(&self, _: ConnId) -> ntcp_native::Result<ntcp::TransportInfo> {
             unimplemented!()
         }
         fn connection_info(&self, _: ConnId) -> ntcp_native::Result<ConnectionInfo> {

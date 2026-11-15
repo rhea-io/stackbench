@@ -70,6 +70,8 @@ pub trait Engine {
     fn buffer_capacities(&self, id: ConnId) -> Result<(usize, usize)>;
     fn listener_buffer_capacities(&self, listener: ListenerId) -> Result<(usize, usize)>;
     fn connection_info(&self, id: ConnId) -> Result<ConnectionInfo>;
+    /// Network::transport_info: the connection's TCP state now (TCP_INFO).
+    fn transport_info(&self, id: ConnId) -> Result<ntcp::TransportInfo>;
     fn readiness(&mut self, id: ConnId) -> Result<Readiness>;
     fn acceptable(&self, listener: ListenerId) -> Result<bool>;
     fn drive(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport>;
@@ -147,6 +149,9 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn listener_buffer_capacities(&self, listener: ListenerId) -> Result<(usize, usize)> {
         Network::listener_buffer_capacities(self, listener)
+    }
+    fn transport_info(&self, id: ConnId) -> Result<ntcp::TransportInfo> {
+        Network::transport_info(self, id)
     }
     fn connection_info(&self, id: ConnId) -> Result<ConnectionInfo> {
         Network::connection_info(self, id)

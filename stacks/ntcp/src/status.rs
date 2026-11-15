@@ -54,6 +54,17 @@
 //!                               "accepted_nodelay": 0, "accepted_nagle": 0,
 //!                               "connected_nodelay": 0, "connected_nagle": 0,
 //!                               "nodelay_calls": 0, "nodelay_failures": 0,
+//!                               "transmitted_per_flush_drive": {"0": 0,
+//!                                   "1": 0, ..., "8": 0, "9-16": 0,
+//!                                   "17-32": 0, "33-64": 0, "65-128": 0,
+//!                                   "129+": 0},
+//!                               "transmitted_per_service_drive": {...},
+//!                               "write_bytes": {"0": 0, "1-1": 0,
+//!                                   "2-3": 0, ..., "524288-1048575": 0,
+//!                                   "1048576+": 0},
+//!                               "write_slices": {"0": 0, "1": 0, "2": 0,
+//!                                   "3": 0, "4": 0, "5-8": 0, "9-16": 0,
+//!                                   "17+": 0},
 //!                               "run_ns": 0,
 //!                               "connections": {"open": 0, "nagle": 0,
 //!                                               "listed": [...]}},
@@ -148,6 +159,15 @@
 //! set_nodelay (setsockopt TCP_NODELAY on a connection, and applying it at
 //! accept or establishment) and "nodelay_failures" those ntcp refused (an
 //! accept or connect whose TCP_NODELAY ntcp refuses fails with the errno);
+//! "transmitted_per_flush_drive" and "transmitted_per_service_drive" split
+//! the drives with the flush budget and the full drives that returned a
+//! report by the frames each transmitted (ntcp's DriveReport::transmitted,
+//! a TSO aggregate counted by its segments: owner.rs TRANSMIT_BUCKETS, each
+//! count to 8, then powers of two), so that the output a write's flush
+//! drive left for a later drive shows; "write_bytes" and "write_slices"
+//! split the write calls on a socket (write, send, writev, sendmsg) by the
+//! bytes they asked to write (powers of two, "0" and "1048576+" at the
+//! ends) and by their non-empty slices;
 //! "run_ns" is the owner thread's CPU time when the counts were
 //! taken (CLOCK_THREAD_CPUTIME_ID, read then only), so that its growth
 //! less spin_ns's is the owner's work on a busy-polled backend.
@@ -155,8 +175,16 @@
 //! were taken (those the application holds and that have not ended): "open"
 //! of them, "nagle" of those with TCP_NODELAY off, and "listed", the first
 //! CONNECTIONS_LISTED (owner.rs) by descriptor, each {"local": "a.b.c.d:p",
-//! "peer": "a.b.c.d:p", "nodelay": true}, so that a capture's connection can
-//! be matched to its option by its tuple. It is no count.
+//! "peer": "a.b.c.d:p", "nodelay": true, "tcp": {...}}, so that a capture's
+//! connection can be matched to its option by its tuple. "tcp" is its TCP
+//! state from ntcp's Network::transport_info when the counts were taken
+//! (transport(): state, cwnd, ssthresh, mss, unacked, sacked, lost,
+//! retransmitted, total_retrans, srtt/min_rtt/rttvar/rto in microseconds,
+//! notsent_bytes, send and receive use and capacity, buffer_charge, the
+//! busy, rwnd-limited and sndbuf-limited microseconds, delivered_segments),
+//! or {"error": "..."} where ntcp refused to read it (InvalidHandle: the
+//! shim lists a connection ntcp no longer has, which the harness fails). It
+//! is no count.
 //!
 //! "socket_buffers" is how SO_SNDBUF and SO_RCVBUF are taken (owner.rs
 //! SocketBuffers): Linux's net.core.rmem_max and wmem_max, which a request
@@ -424,6 +452,22 @@ pub fn shim(shim: crate::owner::Shim, run_ns: u64) -> Value {
         .zip(shim.received_per_drive)
         .map(|(&(_, name), count)| (name.to_owned(), count.into()))
         .collect();
+    let transmitted = |counts: [u64; crate::owner::TRANSMIT_BUCKETS.len()]| -> Map<String, Value> {
+        crate::owner::TRANSMIT_BUCKETS
+            .iter()
+            .zip(counts)
+            .map(|(&(_, name), count)| (name.to_owned(), count.into()))
+            .collect()
+    };
+    let bytes: Map<String, Value> = (0..crate::owner::WRITE_BYTE_BUCKETS)
+        .zip(shim.write_bytes)
+        .map(|(index, count)| (crate::owner::write_byte_bucket_name(index), count.into()))
+        .collect();
+    let slices: Map<String, Value> = crate::owner::WRITE_SLICE_BUCKETS
+        .iter()
+        .zip(shim.write_slices)
+        .map(|(&(_, name), count)| (name.to_owned(), count.into()))
+        .collect();
     json!({
         "epoll_waits": shim.epoll_waits(),
         "empty_epoll_waits": shim.empty_epoll_waits,
@@ -438,6 +482,10 @@ pub fn shim(shim: crate::owner::Shim, run_ns: u64) -> Value {
         "drives_service": shim.drives_service,
         "polls_empty": shim.polls_empty(),
         "received_per_drive": received,
+        "transmitted_per_flush_drive": transmitted(shim.transmitted_per_flush_drive),
+        "transmitted_per_service_drive": transmitted(shim.transmitted_per_service_drive),
+        "write_bytes": bytes,
+        "write_slices": slices,
         "send_buffer_locks": shim.send_locks,
         "receive_buffer_locks": shim.receive_locks,
         "buffer_refusals": shim.buffer_refusals,
@@ -453,22 +501,67 @@ pub fn shim(shim: crate::owner::Shim, run_ns: u64) -> Value {
 }
 
 /// An owner's established connections as the shim section's "connections"
-/// names them: of `established`, each (local, peer, TCP_NODELAY), how many,
-/// how many with TCP_NODELAY off, and the first `listed`.
-pub fn connections(
-    established: impl Iterator<Item = (Option<SocketAddrV4>, Option<SocketAddrV4>, bool)>,
+/// names them: of `established`, each (local, peer, TCP_NODELAY, handle),
+/// how many, how many with TCP_NODELAY off, and the first `listed`, each
+/// with what `tcp` gives of its handle as "tcp" (none for None).
+pub fn connections<I>(
+    established: impl Iterator<Item = (Option<SocketAddrV4>, Option<SocketAddrV4>, bool, I)>,
     listed: usize,
+    mut tcp: impl FnMut(I) -> Option<Value>,
 ) -> Value {
     let (mut open, mut nagle, mut named) = (0u64, 0u64, Vec::new());
-    for (local, peer, nodelay) in established {
+    for (local, peer, nodelay, handle) in established {
         open += 1;
         nagle += u64::from(!nodelay);
         if named.len() < listed {
-            named.push(json!({"local": local.map(|a| a.to_string()),
-                              "peer": peer.map(|a| a.to_string()), "nodelay": nodelay}));
+            let mut entry = json!({"local": local.map(|a| a.to_string()),
+                                   "peer": peer.map(|a| a.to_string()), "nodelay": nodelay});
+            if let Some(info) = tcp(handle) {
+                entry["tcp"] = info;
+            }
+            named.push(entry);
         }
     }
     json!({"open": open, "nagle": nagle, "listed": named})
+}
+
+/// A connection's TCP state (ntcp's TransportInfo, getsockopt(TCP_INFO)'s
+/// analogue) as a listed connection's "tcp" names it: bytes, microseconds
+/// and segment counts as ntcp gives them; "state" as ntcp names it; an RTT
+/// without a sample is null.
+pub fn transport(info: &ntcp::TransportInfo) -> Value {
+    json!({
+        "state": format!("{:?}", info.state),
+        "recovery": info.recovery,
+        "loss": info.loss,
+        "cwnd": info.cwnd,
+        "ssthresh": info.ssthresh,
+        "mss": info.mss,
+        "max_send_window": info.max_send_window,
+        "unacked": info.unacked,
+        "sacked": info.sacked,
+        "lost": info.lost,
+        "retransmitted": info.retransmitted,
+        "total_retrans": info.total_retrans,
+        "reordering_events": info.reordering_events,
+        "rto_backoff": info.rto_backoff,
+        "rtt_us": info.rtt_us,
+        "min_rtt_us": info.min_rtt_us,
+        "rttvar_us": info.rttvar_us,
+        "rto_us": info.rto_us,
+        "notsent_bytes": info.notsent_bytes,
+        "send_used": info.send_used,
+        "send_capacity": info.send_capacity,
+        "send_space": info.send_space,
+        "receive_used": info.receive_used,
+        "receive_capacity": info.receive_capacity,
+        "buffer_charge": info.buffer_charge,
+        "busy_time_us": info.busy_time_us,
+        "rwnd_limited_us": info.rwnd_limited_us,
+        "sndbuf_limited_us": info.sndbuf_limited_us,
+        "delivered_segments": info.delivered_segments,
+        "delivered_segments_valid": info.delivered_segments_valid,
+    })
 }
 
 /// SO_SNDBUF and SO_RCVBUF's limits and conversion (owner.rs
@@ -977,6 +1070,16 @@ mod tests {
             connected_nagle: 20,
             nodelay_calls: 21,
             nodelay_failures: 22,
+            transmitted_per_flush_drive: [1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3],
+            transmitted_per_service_drive: [4, 1, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0],
+            write_bytes: {
+                let mut bytes = [0; crate::owner::WRITE_BYTE_BUCKETS];
+                bytes[5] = 6;
+                bytes[13] = 7;
+                bytes[21] = 1;
+                bytes
+            },
+            write_slices: [0, 8, 9, 0, 0, 0, 0, 1],
         };
         status
             .finished(
@@ -1047,8 +1150,23 @@ mod tests {
             json!({"emfile": 1, "enomem": 0, "eaddrnotavail": 2})
         );
         assert_eq!(third["members"][1]["buffer_floor"], 1024);
+        let mut shim = third["members"][1]["shim"].clone();
+        let histograms: Map<String, Value> = [
+            "transmitted_per_flush_drive",
+            "transmitted_per_service_drive",
+            "write_bytes",
+            "write_slices",
+        ]
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_owned(),
+                shim.as_object_mut().unwrap().remove(name).unwrap(),
+            )
+        })
+        .collect();
         assert_eq!(
-            third["members"][1]["shim"],
+            shim,
             json!({"epoll_waits": 15, "empty_epoll_waits": 6,
                    "events_per_wait": {"1": 5, "2": 4, "3": 0, "4": 1, "5-8": 2,
                                        "9-16": 0, "17+": 3},
@@ -1064,6 +1182,23 @@ mod tests {
                    "accepted_nagle": 18, "connected_nodelay": 19,
                    "connected_nagle": 20, "nodelay_calls": 21,
                    "nodelay_failures": 22, "run_ns": 1000})
+        );
+        assert_eq!(
+            Value::Object(histograms),
+            json!({"transmitted_per_flush_drive": {"0": 1, "1": 0, "2": 0, "3": 2, "4": 0,
+                       "5": 0, "6": 0, "7": 0, "8": 0, "9-16": 0, "17-32": 0, "33-64": 0,
+                       "65-128": 0, "129+": 3},
+                   "transmitted_per_service_drive": {"0": 4, "1": 1, "2": 0, "3": 0, "4": 0,
+                       "5": 0, "6": 0, "7": 0, "8": 0, "9-16": 5, "17-32": 0, "33-64": 0,
+                       "65-128": 0, "129+": 0},
+                   "write_bytes": {"0": 0, "1-1": 0, "2-3": 0, "4-7": 0, "8-15": 0,
+                       "16-31": 6, "32-63": 0, "64-127": 0, "128-255": 0, "256-511": 0,
+                       "512-1023": 0, "1024-2047": 0, "2048-4095": 0, "4096-8191": 7,
+                       "8192-16383": 0, "16384-32767": 0, "32768-65535": 0,
+                       "65536-131071": 0, "131072-262143": 0, "262144-524287": 0,
+                       "524288-1048575": 0, "1048576+": 1},
+                   "write_slices": {"0": 0, "1": 8, "2": 9, "3": 0, "4": 0, "5-8": 0,
+                       "9-16": 0, "17+": 1}})
         );
         assert_eq!(third["members"][0]["counters"], Value::Null);
         assert_eq!(third["members"][0]["shim"], Value::Null);

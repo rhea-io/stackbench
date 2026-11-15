@@ -3849,9 +3849,36 @@ fn the_shim_counts_its_deferred_writes_and_the_events_of_each_epoll_wait() {
         "drives_service",
         "polls_empty",
         "received_per_drive",
+        "transmitted_per_flush_drive",
+        "transmitted_per_service_drive",
         "run_ns",
     ] {
         counts.as_object_mut().unwrap().remove(timed);
+    }
+    // Every drive that returned a report, by the frames it transmitted.
+    let drives = |name: &str| -> u64 {
+        shim[name]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|v| v.as_u64().unwrap())
+            .sum()
+    };
+    assert_eq!(drives("transmitted_per_flush_drive"), count("drives_flush"));
+    assert_eq!(
+        drives("transmitted_per_service_drive"),
+        count("drives_service")
+    );
+    // The eight one-byte writes, one slice each, and no other.
+    for (histogram, bucket) in [("write_bytes", "1-1"), ("write_slices", "1")] {
+        let taken = counts.as_object_mut().unwrap().remove(histogram).unwrap();
+        let taken = taken.as_object().unwrap();
+        assert_eq!(taken[bucket], 8, "{histogram}");
+        assert_eq!(
+            taken.values().map(|v| v.as_u64().unwrap()).sum::<u64>(),
+            8,
+            "{histogram}"
+        );
     }
     assert_eq!(
         counts,

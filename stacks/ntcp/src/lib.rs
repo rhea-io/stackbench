@@ -2290,6 +2290,12 @@ mod tests {
         ) -> ntcp_native::Result<ntcp_native::ConnectionInfo> {
             self.net.connection_info(id)
         }
+        fn transport_info(
+            &self,
+            id: ntcp_native::ConnId,
+        ) -> ntcp_native::Result<ntcp::TransportInfo> {
+            self.net.transport_info(id)
+        }
         fn readiness(
             &mut self,
             id: ntcp_native::ConnId,
@@ -2375,8 +2381,9 @@ mod tests {
         assert_eq!(&data[..1], b"b");
     }
 
-    /// A Network whose set_nodelay fails while `refuse` is set, as ntcp's
-    /// does for a connection it no longer has; the rest is the Network's.
+    /// A Network whose set_nodelay and transport_info fail while `refuse`
+    /// is set, as ntcp's do for a connection it no longer has; the rest is
+    /// the Network's.
     struct Refusing {
         net: Network<Wire>,
         refuse: Rc<Cell<bool>>,
@@ -2472,6 +2479,12 @@ mod tests {
             listener: ListenerId,
         ) -> ntcp_native::Result<(usize, usize)> {
             Engine::listener_buffer_capacities(&self.net, listener)
+        }
+        fn transport_info(&self, id: ConnId) -> ntcp_native::Result<ntcp::TransportInfo> {
+            if self.refuse.get() {
+                return Err(ntcp_native::Error::InvalidHandle);
+            }
+            Engine::transport_info(&self.net, id)
         }
         fn connection_info(&self, id: ConnId) -> ntcp_native::Result<ntcp_native::ConnectionInfo> {
             Engine::connection_info(&self.net, id)
@@ -2625,6 +2638,59 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_connections_tcp_state_follows_its_writes_and_an_error_is_recorded() {
+        let refuse = Rc::new(Cell::new(false));
+        let mut relay = Relay::refusing(&refuse, &Rc::default());
+        let listener = nodelay_listener(&mut relay, 7000, true);
+        let (client, accepted) = relay.connect(listener, 7000);
+        // A PDU as SPDK writes it: a header and its data, one writev.
+        let (header, data) = ([1u8; 24], [2u8; 4096]);
+        assert_eq!(relay.server.write(accepted, &[&header, &data]), Ok(4120));
+        // Not carried across: the client acknowledges nothing yet.
+        relay.server.epoll_wait(relay.server_epoll, 8, 0).unwrap();
+        let status = relay.server.shim_status(0);
+        let tcp = &status["connections"]["listed"][0]["tcp"];
+        assert_eq!(tcp["unacked"], 3, "{tcp}");
+        assert_eq!(tcp["notsent_bytes"], 0, "{tcp}");
+        assert!(tcp["busy_time_us"].as_u64().is_some(), "{tcp}");
+        // The writev's size and slices, and a write of one slice.
+        assert_eq!(status["write_bytes"]["4096-8191"], 1);
+        assert_eq!(status["write_slices"]["2"], 1);
+        assert_eq!(relay.client.write(client, &[b"x"]), Ok(1));
+        let client_status = relay.client.shim_status(0);
+        assert_eq!(client_status["write_bytes"]["1-1"], 1);
+        assert_eq!(client_status["write_slices"]["1"], 1);
+        let sum = |h: &serde_json::Value| {
+            h.as_object()
+                .unwrap()
+                .values()
+                .map(|v| v.as_u64().unwrap())
+                .sum::<u64>()
+        };
+        assert_eq!(sum(&status["write_bytes"]), 1);
+        // Each drive with its frames: the write's flush drive sent the three
+        // segments of the PDU at once (no segmentation offload here).
+        let shim = relay.server.shim();
+        assert_eq!(
+            shim.transmitted_per_flush_drive.iter().sum::<u64>(),
+            shim.drives_flush
+        );
+        assert!(shim.transmitted_per_flush_drive[3] >= 1, "{shim:?}");
+        assert_eq!(
+            shim.transmitted_per_service_drive.iter().sum::<u64>(),
+            shim.drives_service
+        );
+        // ntcp refusing the read is recorded as the listed connection's
+        // error, for the harness to fail.
+        refuse.set(true);
+        let status = relay.server.shim_status(0);
+        assert_eq!(
+            status["connections"]["listed"][0]["tcp"],
+            serde_json::json!({"error": "InvalidHandle"})
+        );
+    }
+
+    #[test]
     fn the_shim_status_lists_each_established_connection_with_its_nodelay() {
         let mut relay = Relay::new(ROOM);
         let delayed = nodelay_listener(&mut relay, 7000, false);
@@ -2643,7 +2709,22 @@ mod tests {
             relay.server.peername(nagle).unwrap().to_string(),
             relay.server.peername(nodelay).unwrap().to_string(),
         );
-        let listed = connections["listed"].as_array().unwrap().to_vec();
+        let mut listed = connections["listed"].as_array().unwrap().to_vec();
+        // Each listed one with its TCP state, read from ntcp.
+        for entry in &mut listed {
+            let tcp = entry
+                .as_object_mut()
+                .unwrap()
+                .remove("tcp")
+                .expect("a listed connection's tcp");
+            assert_eq!(tcp["state"], "Established", "{tcp}");
+            assert!(tcp["mss"].as_u64().unwrap() > 0, "{tcp}");
+            assert!(
+                tcp["cwnd"].as_u64().unwrap() >= tcp["mss"].as_u64().unwrap(),
+                "{tcp}"
+            );
+            assert_eq!(tcp["notsent_bytes"], 0, "{tcp}");
+        }
         assert_eq!(
             listed,
             [
@@ -2658,14 +2739,19 @@ mod tests {
             .setsockopt(nagle, libc::IPPROTO_TCP, libc::TCP_NODELAY, Some(1))
             .unwrap();
         relay.server.close(nodelay).unwrap();
-        let status = relay.server.shim_status(0);
+        let mut status = relay.server.shim_status(0);
+        status["connections"]["listed"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("tcp")
+            .unwrap();
         assert_eq!(
             status["connections"],
             serde_json::json!({"open": 1, "nagle": 0, "listed": [
                 {"local": "198.18.0.1:7000", "peer": nagle_peer, "nodelay": true}]})
         );
         // At most `listed` are named; every one is counted.
-        let named = status::connections((0..3).map(|_| (None, None, false)), 2);
+        let named = status::connections((0..3).map(|_| (None, None, false, ())), 2, |_| None);
         assert_eq!(named["open"], 3);
         assert_eq!(named["nagle"], 3);
         assert_eq!(named["listed"].as_array().unwrap().len(), 2);
