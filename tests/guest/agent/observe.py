@@ -65,7 +65,8 @@ In a case of the ntcp-owner-residence diagnostic (Native.residence) each owner's
 with their quantiles and the fit at both ends, and the owners' sums ("residence", labelled with the
 diagnostic); a window in which no owner recorded a sample is a problem of the point, and so is a
 residence record in a case without the diagnostic. Per owner (and summed) it also records the residence's split at
-the pickup (pickup_ns, in_owner_ns), the requests served ahead overall and of the samples at or above the window's
+the pickup (pickup_ns, in_owner_ns), the arrivals' Readables that a flush drive raised and that are no pickup
+(readable_after_flush_only, the growth of the owner's shim count), the requests served ahead overall and of the samples at or above the window's
 lower-bound p99 bucket, the drive durations by kind with the longest of each in the window, and its "queueing":
 the owner's requests (responses), work (run_ns less spin_ns of its shim counts), the window's length (its record's
 tick_ns growth), S, the arrival rate, rho and the M/D/1 p99 beside the measured p99s (stacks.native.queueing(),
@@ -777,6 +778,7 @@ class NtcpCounters(load.StackHook):
         records = [stack_native.residence_record(taken["shim"].get("residence"), f"{whose}'s {phase} snapshot")
                    for phase, taken in (("beginning", old), ("end", new))]
         grown = stack_native.residence_growth(*records, whose)
+        grown["readable_after_flush_only"] = shim["readable_after_flush_only"]
         grown["queueing"] = stack_native.queueing(grown["counts"]["responses"], shim["run_ns"] - shim["spin_ns"],
                                                   grown["window_ns"], grown["quantiles"])
         return grown
@@ -790,6 +792,8 @@ class NtcpCounters(load.StackHook):
         if summed is not None and not summed["counts"]["samples"]:
             problems.append(f"the {stacks.NTCP_OWNER_RESIDENCE} diagnostic recorded no sample")
         if summed is not None:
+            summed["readable_after_flush_only"] = (sum(row["readable_after_flush_only"] for row in known)
+                                                   if len(known) == len(owners) else None)
             summed["queueing"] = (stack_native.queueing_summed([row["queueing"] for row in known], summed["quantiles"])
                                   if len(known) == len(owners) else None)
         return dict(diagnostic=stacks.NTCP_OWNER_RESIDENCE, model=stack_native.NTCP_RESIDENCE_MODEL, owners=owners,

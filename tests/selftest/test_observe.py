@@ -803,7 +803,8 @@ class HooksTest(unittest.TestCase):
 
     def test_the_residence_of_a_window_per_owner_and_summed(self):
         self.ctx.native = dict(status=str(self.status), residence=True)
-        owners = Owners(self.status, growth={0: dict(residence=3, run_ns=30_000, wait_ns=10_000, spin_ns=10_000),
+        owners = Owners(self.status, growth={0: dict(residence=3, run_ns=30_000, wait_ns=10_000, spin_ns=10_000,
+                                                     readable_after_flush_only=2),
                                              1: dict(residence=1, run_ns=5_000)}, residence=True)
         # guest CPUs 0-2's LOC interrupts and steal grow over the window (steal: /proc/stat's 8th field)
         hooks = self.hooks(owners)
@@ -825,6 +826,10 @@ class HooksTest(unittest.TestCase):
         self.assertEqual((zero["drives"]["rx"]["count"], zero["longest"]["rx"]),
                          (3, dict(ns=1024, tick_ns=3_000_000_000)))
         self.assertEqual(zero["window_ns"], 1_000_000_000)
+        # the arrivals' Readables a flush drive raised (no pickup), per owner and summed
+        self.assertEqual(zero["readable_after_flush_only"], 2)
+        self.assertEqual(fields["residence"]["owners"]["1"]["readable_after_flush_only"], 0)
+        self.assertEqual(fields["residence"]["summed"]["readable_after_flush_only"], 2)
         queueing = zero["queueing"]
         self.assertEqual((queueing["requests"], queueing["work_ns"], queueing["window_ns"]), (3, 20_000, 1_000_000_000))
         self.assertAlmostEqual(queueing["service_ns"], 20_000 / 3)

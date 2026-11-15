@@ -1212,7 +1212,7 @@ class StatusFileTest(unittest.TestCase):
                                       aborts=6, wait_ns=9000, spin_ns=7000, clock_reads=181, drives_flush=50,
                                       drives_service=80,
                                       polls_empty=60, run_ns=12000, send_buffer_locks=0, receive_buffer_locks=0,
-                                      buffer_refusals=0,
+                                      buffer_refusals=0, readable_after_flush_only=0,
                                       events_per_wait={"1": 40, "2": 0, "3": 0, "4": 2, "5-8": 3, "9-16": 0,
                                                        "17+": 1},
                                       received_per_drive={"0": 60, "1": 9, "2-3": 6, "4-7": 0, "8-15": 0,

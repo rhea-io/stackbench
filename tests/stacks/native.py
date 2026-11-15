@@ -170,7 +170,10 @@ NTCP_STATUS_SCHEMA = "ntcp-mux-status-v3"
 # to its timeout: on a busy-polled backend, DPDK, run time; on one with a descriptor, the loopback link, its
 # sleeps too); the owner's CLOCK_MONOTONIC reads (clock_reads: at least one per drive, for its tick; the shim's
 # owner.rs Shim names the others); the drives with the flush budget (transmit only) and the full ones, and the
-# full ones that received no packet; and the owner thread's CPU time when the counts were taken
+# full ones that received no packet; the arrivals' Readables a drain handed out with no full drive since the
+# last drain, which a flush drive raised as it released the connection's output reservation
+# (readable_after_flush_only: woken as arrivals, but no pickup for the residence diagnostic); and the owner
+# thread's CPU time when the counts were taken
 # (CLOCK_THREAD_CPUTIME_ID, schedstat's run time), so that on DPDK its growth less spin_ns's is the owner's work.
 # An epoll_wait that returned events is a wake. In "received_per_drive", the full drives that returned a report by how many
 # frames they received from the backend (first, last: at most 64, a drive's receive budget), so that "0" is
@@ -182,7 +185,7 @@ NTCP_RECEIVE_BUCKETS = {"0": (0, 0), "1": (1, 1), "2-3": (2, 3), "4-7": (4, 7), 
                         "32-64": (32, 64)}
 NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "deferred_writes", "deferred_flushes", "aborts",
                     "wait_ns", "spin_ns", "clock_reads", "drives_flush", "drives_service", "polls_empty", "run_ns",
-                    "send_buffer_locks", "receive_buffer_locks", "buffer_refusals")
+                    "send_buffer_locks", "receive_buffer_locks", "buffer_refusals", "readable_after_flush_only")
 # When the shim drives accepted writes onto the wire (its configuration's and status's "flush",
 # stacks/ntcp/src/config.rs Flush): the default, and the ntcp-immediate-flush diagnostic's, which the
 # configuration names (the default configuration names none). An immediate-flush owner defers no write.
