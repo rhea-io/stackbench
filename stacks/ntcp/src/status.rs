@@ -11,6 +11,8 @@
 //!  "build": {"profile": "release", "opt_level": "3", "debug": false,
 //!            "debug_level": "0" | null, "debug_assertions": false},
 //!  "flush": "deferred" | "immediate", "lcores": "main" | "owners",
+//!  "timer_wheel": {"preset": "datacenter", "tick_ns": 1024, "slots": 64,
+//!                  "levels": 13, "coverage_ns": N},
 //!  "max_connections_per_owner": 1024,
 //!  "memory_bytes": 25769803776, "memory_source": "config" | "host",
 //!  "buffer_memory": {"low": B, "pressure": B, "max": B, "batch_bytes": B},
@@ -172,6 +174,11 @@
 //! write at once, so that its owners defer none. "lcores" is the
 //! configuration's EAL lcores (config.rs Lcores): "main", the default, or
 //! "owners", an EAL lcore per owner on which each owner runs.
+//! "timer_wheel" is the owners' timer wheel (ntcp's
+//! EndpointConfig::timer_wheel, lib.rs TIMER_WHEEL): its preset and the
+//! geometry ntcp resolves it to in the owners' nanosecond timebase, level
+//! 0's granule ("tick_ns", a power of two), the slots of each level, the
+//! levels and the longest delay a timer can be filed for ("coverage_ns").
 //!
 //! With "residence" in the configuration (a diagnostic, residence.rs) the
 //! header's "residence" names its settings ({"tx_timestamp_phases",

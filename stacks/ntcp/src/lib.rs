@@ -214,6 +214,11 @@ fn network_config(config: &Config, address: Ipv4Addr) -> NetworkConfig {
     // Ticks are CLOCK_MONOTONIC nanoseconds (owner::monotonic_ns).
     network.tcp.connection.timebase.units_per_second = 1_000_000_000;
     network.ephemeral_ports = owner::CONNECT_PORTS;
+    // The owner timer wheel's geometry, named rather than left to ntcp's
+    // default (Internet). Since ntcp 9ec0cd9 Datacenter's geometry is
+    // Internet's: 64 slots a level, 13 levels, a timer late by under 12.7%
+    // of its time. At ntcp f8fabc1 only TIME-WAIT records' timers are on it.
+    network.tcp.timer_wheel = TIMER_WHEEL;
     // A read's last byte's RX timestamp, and Scheduled timestamps of writes.
     #[cfg(feature = "dpdk")]
     if config.residence {
@@ -221,6 +226,25 @@ fn network_config(config: &Config, address: Ipv4Addr) -> NetworkConfig {
         network.rx_timestamp_ranges = residence::RX_RANGES;
     }
     network
+}
+
+/// The owners' timer wheel (ntcp's EndpointConfig::timer_wheel), and its
+/// name in the status file.
+const TIMER_WHEEL: ntcp::TimerWheel = ntcp::TimerWheel::Datacenter;
+const TIMER_WHEEL_NAME: &str = "datacenter";
+
+/// The status file's "timer_wheel": the owners' preset and its geometry in
+/// their timebase (nanoseconds), as ntcp resolves it for `config`; an error
+/// if ntcp refuses it (as Network::new would).
+fn timer_wheel(config: &Config) -> Result<Value, String> {
+    let network = network_config(config, config.address);
+    let geometry = network
+        .tcp
+        .timer_wheel_geometry()
+        .map_err(|e| format!("ntcp refuses the timer wheel {TIMER_WHEEL:?}: {e:?}"))?;
+    Ok(json!({"preset": TIMER_WHEEL_NAME, "tick_ns": geometry.tick,
+              "slots": geometry.slots, "levels": geometry.levels,
+              "coverage_ns": geometry.coverage}))
 }
 
 /// What an owner's Network was built with, for the status file.
@@ -680,6 +704,10 @@ fn status(
     header.insert("build".into(), status::build());
     header.insert("flush".into(), config.flush.name().into());
     header.insert("lcores".into(), config.lcores.name().into());
+    header.insert(
+        "timer_wheel".into(),
+        timer_wheel(config).map_err(|e| (libc::EINVAL, e))?,
+    );
     header.insert(
         "max_connections_per_owner".into(),
         config.max_connections.into(),

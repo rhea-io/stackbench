@@ -3573,6 +3573,21 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
     assert_eq!(end["build"]["debug_assertions"], cfg!(debug_assertions));
     assert_eq!(end["flush"], "deferred");
     assert_eq!(end["lcores"], "main");
+    // The timer wheel is named, not left to ntcp's default: Datacenter's
+    // geometry in nanoseconds, as ntcp resolves it. Since ntcp 9ec0cd9 that
+    // is Internet's: a 1024 ns tick, 64 slots, 13 levels, 63 << 46 ns.
+    let g = ntcp::TimerWheel::Datacenter
+        .geometry(1_000_000_000)
+        .unwrap();
+    assert_eq!(
+        end["timer_wheel"],
+        serde_json::json!({"preset": "datacenter", "tick_ns": g.tick, "slots": g.slots,
+                           "levels": g.levels, "coverage_ns": g.coverage})
+    );
+    assert_eq!(end["timer_wheel"]["tick_ns"], 1024);
+    assert_eq!(end["timer_wheel"]["slots"], 64);
+    assert_eq!(end["timer_wheel"]["levels"], 13);
+    assert_eq!(end["timer_wheel"]["coverage_ns"], 63u64 << 46);
     let members = end["members"].as_array().unwrap();
     assert_eq!(members.len(), OWNERS + 1);
     assert_eq!(end["memory_source"], "host");
