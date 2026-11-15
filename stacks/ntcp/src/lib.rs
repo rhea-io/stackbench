@@ -2492,6 +2492,101 @@ mod tests {
         assert_eq!(relay.server.shim().readable_after_flush_only, 1);
     }
 
+    #[test]
+    fn a_reads_own_readable_is_the_next_drains_exactly_when_ntcp_reports_it_readable() {
+        // The read path no longer asks Network::readiness whether a read left
+        // something to read: ntcp's try_read queues the read's own Readable
+        // then, and the next drain, before any full drive, hands it out. For
+        // every way a read ends, the next drain hands out a Readable exactly
+        // when readiness would have reported the connection readable.
+        let mut relay = Relay::new(ROOM);
+        let listener = listening(&mut relay, 7000);
+        let (client, server) = relay.connect(listener, 7000);
+        let id = relay.server.connection_of(server);
+        let read = |relay: &mut Relay, len: usize, expect: &[u8], readable: bool| {
+            let mut buffer = vec![0u8; len];
+            let got = relay.server.read(server, &mut [&mut buffer]).unwrap() as usize;
+            assert_eq!(&buffer[..got], expect);
+            assert_eq!(relay.server.net_readable(id), readable, "{expect:?}");
+            assert_eq!(
+                relay.server.drain_takes_own_readable(server),
+                readable,
+                "{expect:?}"
+            );
+        };
+        let carry = |relay: &mut Relay| {
+            for _ in 0..5 {
+                relay.step();
+            }
+        };
+        assert_eq!(relay.client.write(client, &[b"abc"]), Ok(3));
+        carry(&mut relay);
+        // A full buffer that leaves some: readable.
+        read(&mut relay, 1, b"a", true);
+        // A short read that takes the rest in ESTABLISHED: not readable.
+        read(&mut relay, 8, b"bc", false);
+        // Two buffers, the first filled, the second finding nothing: the
+        // read hit empty, nothing to drain.
+        assert_eq!(relay.client.write(client, &[b"d"]), Ok(1));
+        carry(&mut relay);
+        let (mut one, mut more) = ([0u8; 1], [0u8; 4]);
+        assert_eq!(relay.server.read(server, &mut [&mut one, &mut more]), Ok(1));
+        assert!(!relay.server.net_readable(id));
+        // Data and the peer's FIN: a short read that takes all the data in
+        // CLOSE-WAIT leaves the end of the stream to read: readable.
+        assert_eq!(relay.client.write(client, &[b"ef"]), Ok(2));
+        assert_eq!(relay.client.shutdown(client, libc::SHUT_WR), Ok(0));
+        carry(&mut relay);
+        read(&mut relay, 8, b"ef", true);
+        // The end of the stream itself: still readable (read_closed).
+        read(&mut relay, 8, b"", true);
+    }
+
+    #[test]
+    fn a_read_that_found_the_output_reserved_takes_the_readable_of_its_release_for_an_arrival() {
+        // While a's output is reserved ntcp makes its data no readable and
+        // its read finds nothing; the flush drive that releases it raises
+        // Readable for that data. The read had no own Readable to queue, so
+        // that one is an arrival: it wakes a's EPOLLET registration (no
+        // other comes for the data) and, with no full drive since the last
+        // drain, is no pickup.
+        let hooks = Rc::new(RefCell::new(Hooks::default()));
+        let mut relay = Relay::hooked(ROOM, hooks.clone());
+        let listener = listening(&mut relay, 7000);
+        let (client_a, a) = relay.connect(listener, 7000);
+        let (client_b, b) = relay.connect(listener, 7000);
+        let id = relay.server.connection_of(a);
+        let edge = (libc::EPOLLIN | libc::EPOLLET) as u32;
+        for (fd, data) in [(a, 1), (b, 2)] {
+            relay
+                .server
+                .epoll_ctl(
+                    relay.server_epoll,
+                    libc::EPOLL_CTL_ADD,
+                    fd,
+                    Some((edge, data)),
+                )
+                .unwrap();
+        }
+        assert_eq!(relay.client.write(client_a, &[b"x"]), Ok(1));
+        assert_eq!(relay.client.write(client_b, &[b"ab"]), Ok(2));
+        for _ in 0..5 {
+            relay.step();
+        }
+        let mut one = [0u8; 1];
+        hooks.borrow_mut().reserved_reads = 1;
+        assert_eq!(relay.server.read(a, &mut [&mut one]), Err(libc::EAGAIN));
+        // b's read leaves something: the next full drive drains first.
+        assert_eq!(relay.server.read(b, &mut [&mut one]), Ok(1));
+        hooks.borrow_mut().flush_readable = Some(id);
+        assert_eq!(relay.server.write(b, &[b"y"]), Ok(1));
+        let ready = relay.server.epoll_wait(relay.server_epoll, 8, 0).unwrap();
+        assert!(ready.iter().any(|&(_, data)| data == 1), "{ready:?}");
+        assert_eq!(relay.server.shim().readable_after_flush_only, 1);
+        assert_eq!(relay.server.read(a, &mut [&mut one]), Ok(1));
+        assert_eq!(&one, b"x");
+    }
+
     /// A listener of `relay`'s server on `port`.
     fn listening(relay: &mut Relay, port: u16) -> i32 {
         let listener = relay

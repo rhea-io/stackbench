@@ -21,8 +21,13 @@
 //! its own sake: that event wakes no EPOLLET registration, which Linux
 //! wakes for arrivals only. ntcp raises Readable on every arrival of data
 //! or the peer's FIN, also while earlier data is unread, but at most once
-//! per connection per drain: a read's own is drained before the next
-//! drive, so that an arrival is never taken for it.
+//! per connection per drain. ntcp queues a read's own Readable as the read
+//! returns, and only a full drive receives arrivals (a flush drive's
+//! budget receives nothing), so the first drain after a read, which runs
+//! before the next full drive, hands out its own and no arrival of it: a
+//! Readable that drain hands out for a socket read since the last drain
+//! is the read's own. The shim does not ask ntcp whether the read left
+//! something.
 //!
 //! Hybrid flush. A write that ntcp accepts is driven onto the wire at once
 //! only if it is the first since the last flush; later writes only mark
@@ -192,9 +197,10 @@ struct Socket {
     sizes: Option<(usize, usize)>,
     /// Pending SO_ERROR (positive errno), 0 for none.
     error: i32,
-    /// The last read left something to read: ntcp's next Readable is that
+    /// The number of the drain after this socket's last read that did not
+    /// find it empty (0: none): a Readable that drain hands out is the
     /// read's own.
-    read_left: bool,
+    read_drain: u64,
     /// A read returned the end of the stream.
     eof: bool,
     /// shutdown(SHUT_RD): reads return 0.
@@ -224,7 +230,7 @@ impl Socket {
             locked: (None, None),
             sizes: None,
             error: 0,
-            read_left: false,
+            read_drain: 0,
             eof: false,
             read_shut: false,
             write_shut: false,
@@ -744,7 +750,8 @@ pub struct Owner {
     /// What the last epoll_wait returned, kept so that its storage serves
     /// every wait (it grows to the largest `max` asked for, then stays).
     ready: Vec<(u32, u64)>,
-    /// A read left something to read since the last drain.
+    /// A read since the last drain did not find its socket empty: drain
+    /// before the next full drive.
     read_left: bool,
     /// A full drive ran whose events no drain has handed out yet (one that
     /// reported none pending without a probe left nothing to hand out).
@@ -752,6 +759,8 @@ pub struct Owner {
     /// The drain going on (or the last) came after such a full drive: an
     /// arrival's Readable it hands out is that drive's.
     drain_after_full: bool,
+    /// The drains begun so far, the one going on included.
+    drains: u64,
     /// Writes were accepted that no drive has transmitted yet.
     dirty: bool,
     /// No write since the last flush: the next one is driven at once.
@@ -810,6 +819,7 @@ impl Owner {
             read_left: false,
             full_undrained: false,
             drain_after_full: false,
+            drains: 0,
             dirty: false,
             fresh: true,
             flush,
@@ -1006,6 +1016,7 @@ impl Owner {
     fn drain(&mut self) -> bool {
         self.read_left = false;
         self.drain_after_full = std::mem::take(&mut self.full_undrained);
+        self.drains += 1;
         // A drain hands out at most one event per connection: a few rounds
         // take them all; the bound only guards a livelock.
         for _ in 0..1024 {
@@ -1130,8 +1141,9 @@ impl Owner {
             }
             Event::Readable(id) => {
                 if let Some(fd) = self.connection_fd(id) {
+                    let drains = self.drains;
                     let socket = self.socket_mut(fd).expect("mapped connection");
-                    let arrival = !std::mem::take(&mut socket.read_left);
+                    let arrival = std::mem::take(&mut socket.read_drain) != drains;
                     // Drained after the full drive that received it (a
                     // flush drive receives nothing): that drive's tick. With
                     // no full drive since the last drain, a flush drive
@@ -1670,11 +1682,12 @@ impl Owner {
                     }
                 }
             }
-            // The read re-armed Readable: ntcp raises it at once if the
-            // read left something to read.
-            let left = !empty && self.net.readiness(id).is_ok_and(|r| r.readable);
-            self.socket_mut(fd)?.read_left = left;
-            self.read_left |= left;
+            // The read re-armed Readable (ntcp's read_once) and ntcp queued
+            // its own Readable if it left something to read: the next drain
+            // hands it out, before the next full drive (module docs).
+            let next = self.drains + 1;
+            self.socket_mut(fd)?.read_drain = if empty { 0 } else { next };
+            self.read_left |= !empty;
             if total > 0 {
                 return Ok(total as isize);
             }
@@ -2278,6 +2291,21 @@ impl Owner {
             State::Connecting(id) | State::Connected(id) => id,
             state => panic!("descriptor {fd} holds no connection ({state:?})"),
         }
+    }
+
+    /// What ntcp reports of connection `id` now (Network::readiness, which
+    /// the read path does not ask).
+    pub(crate) fn net_readable(&mut self, id: ConnId) -> bool {
+        self.net.readiness(id).is_ok_and(|r| r.readable)
+    }
+
+    /// Drain as before the next full drive: whether it handed out a
+    /// Readable of socket `fd` read since the last drain (the read's own).
+    pub(crate) fn drain_takes_own_readable(&mut self, fd: i32) -> bool {
+        assert!(self.read_left, "no read since the last drain");
+        assert_ne!(self.socket(fd).unwrap().1.read_drain, 0, "not read");
+        self.drain();
+        self.socket(fd).unwrap().1.read_drain == 0
     }
 
     /// The descriptor the shim maps connection `id` to.
