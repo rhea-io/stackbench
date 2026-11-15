@@ -5392,6 +5392,50 @@ fn residence_pairs_each_request_with_its_reply_and_splits_out_the_deferral() {
     let (above, _, _) = split(residence, "upper_ns", 16 * ms);
     assert!(above >= ROUNDS, "{residence}");
     assert!(lower < 1000 * ms, "{residence}");
+    // Every request was a response, and every sample split at its pickup:
+    // the drive that received it, before the owner read both. The 20 ms
+    // are the second reply's time in the owner, none a pickup wait.
+    assert_eq!(count("responses"), 2 * ROUNDS, "{residence}");
+    assert_eq!(
+        (count("unsplit"), count("ahead_unknown")),
+        (0, 0),
+        "{residence}"
+    );
+    let (late, early, _) = split(residence, "in_owner_ns", 16 * ms);
+    assert_eq!((late, early), (ROUNDS, ROUNDS), "{residence}");
+    let (late, early, _) = split(residence, "pickup_ns", 16 * ms);
+    assert_eq!((late, early), (0, 2 * ROUNDS), "{residence}");
+    // Both requests of a round were picked up before either reply left,
+    // and after the last round's: none was served ahead of any.
+    let ahead = residence["ahead"]["by_lower_ns"].as_object().unwrap();
+    let mut served = std::collections::BTreeMap::new();
+    for row in ahead.values() {
+        for (count, n) in row.as_object().unwrap() {
+            *served.entry(count.clone()).or_insert(0) += n.as_u64().unwrap();
+        }
+    }
+    assert_eq!(
+        served,
+        std::collections::BTreeMap::from([("0".to_string(), 2 * ROUNDS)]),
+        "{residence}"
+    );
+    // Drives of every kind were timed, and the longest of each kept (no
+    // snapshot was asked for: since the start).
+    let drives = &residence["drives"];
+    for kind in ["idle", "rx", "flush"] {
+        let histogram = drives[format!("{kind}_ns")].as_object().unwrap();
+        assert!(!histogram.is_empty(), "{kind}: {drives}");
+        let longest = &drives["longest"][kind];
+        let ns = longest["ns"].as_u64().unwrap();
+        let largest = histogram
+            .keys()
+            .map(|k| k.parse::<u64>().unwrap())
+            .max()
+            .unwrap();
+        assert!(ns >= largest, "{kind}: {drives}");
+        assert!(longest["tick_ns"].as_u64().unwrap() <= residence["tick_ns"].as_u64().unwrap());
+    }
+    assert_eq!(end["residence"]["emissions"], 1024, "{end}");
 }
 
 #[test]

@@ -692,7 +692,8 @@ fn status(
                    "rx_timestamp_ranges": residence::RX_RANGES,
                    "calibration_period_ns": residence::CALIBRATION_PERIOD_NS,
                    "calibration_window": residence::CALIBRATION_WINDOW,
-                   "calibration_reads": residence::CALIBRATION_READS}),
+                   "calibration_reads": residence::CALIBRATION_READS,
+                   "emissions": residence::EMISSIONS}),
         );
     }
     header.insert("memory_bytes".into(), memory.bytes.into());
@@ -2327,6 +2328,99 @@ mod tests {
         assert_eq!(relay.server.buffer_of(unlocked, Send), Ok(65536));
         let shim = relay.server.shim();
         assert_eq!((shim.send_locks, shim.receive_locks), (3, 3));
+    }
+
+    /// What an Arrivals probe was told of: each arrival (connection, tick)
+    /// and the tick of each full drive.
+    #[derive(Default)]
+    struct Told {
+        arrivals: Vec<(ntcp_native::ConnId, u64)>,
+        full: Vec<u64>,
+    }
+
+    /// A probe that records arrivals and full drives, and writes as an
+    /// owner without one.
+    struct Arrivals(std::rc::Rc<std::cell::RefCell<Told>>);
+
+    impl owner::Probe for Arrivals {
+        fn arrived(&mut self, id: ntcp_native::ConnId, tick: u64) {
+            self.0.borrow_mut().arrivals.push((id, tick));
+        }
+        fn read(&mut self, _: ntcp_native::ConnId, _: Option<ntcp_native::RxReadTimestamps>) {}
+        fn write(
+            &mut self,
+            net: &mut dyn engine::Engine,
+            id: ntcp_native::ConnId,
+            data: &[u8],
+        ) -> ntcp_native::Result<usize> {
+            net.try_write(id, data)
+        }
+        fn written(&mut self, _: ntcp_native::ConnId) {}
+        fn closed(&mut self, _: ntcp_native::ConnId) {}
+        fn drove(
+            &mut self,
+            _: &mut dyn engine::Engine,
+            now: u64,
+            flush: bool,
+            _: Option<&ntcp_native::DriveReport>,
+        ) {
+            if !flush {
+                self.0.borrow_mut().full.push(now);
+            }
+        }
+        fn status(&self) -> serde_json::Value {
+            serde_json::Value::Null
+        }
+        fn snapshot(&mut self) -> serde_json::Value {
+            serde_json::Value::Null
+        }
+    }
+
+    #[test]
+    fn a_probe_is_told_of_each_arrival_with_the_tick_of_the_drive_that_received_it() {
+        let mut relay = Relay::new(ROOM);
+        let listener = listening(&mut relay, 7000);
+        let (client, server) = relay.connect(listener, 7000);
+        let id = relay.server.connection_of(server);
+        let told = std::rc::Rc::new(std::cell::RefCell::new(Told::default()));
+        relay.server.set_probe(Box::new(Arrivals(told.clone())));
+        relay
+            .server
+            .epoll_ctl(
+                relay.server_epoll,
+                libc::EPOLL_CTL_ADD,
+                server,
+                Some((libc::EPOLLIN as u32, 1)),
+            )
+            .unwrap();
+        // Steps until the server was told of `n` arrivals.
+        let arrive = |relay: &mut Relay, n: usize| {
+            for _ in 0..20 {
+                if told.borrow().arrivals.len() >= n {
+                    break;
+                }
+                relay.step();
+            }
+            let told = told.borrow();
+            assert_eq!(told.arrivals.len(), n, "{:?}", told.arrivals);
+            let (arrived, tick) = told.arrivals[n - 1];
+            assert_eq!(arrived, id);
+            // A full drive's tick, the latest before the event's drain.
+            assert!(told.full.contains(&tick), "{tick} {:?}", told.full);
+        };
+        assert_eq!(relay.client.write(client, &[b"ab"]), Ok(2));
+        arrive(&mut relay, 1);
+        // A read that leaves something raises Readable for it: no arrival.
+        let mut one = [0u8; 1];
+        assert_eq!(relay.server.read(server, &mut [&mut one]), Ok(1));
+        for _ in 0..3 {
+            relay.step();
+        }
+        assert_eq!(told.borrow().arrivals.len(), 1);
+        assert_eq!(relay.server.read(server, &mut [&mut one]), Ok(1));
+        assert_eq!(relay.client.write(client, &[b"c"]), Ok(1));
+        arrive(&mut relay, 2);
+        assert!(told.borrow().arrivals[1].1 > told.borrow().arrivals[0].1);
     }
 
     /// A listener of `relay`'s server on `port`.

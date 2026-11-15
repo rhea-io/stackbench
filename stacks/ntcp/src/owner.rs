@@ -61,8 +61,10 @@
 //!
 //! Probe. With "residence" in the configuration (a diagnostic,
 //! residence.rs) the owner tells its `Probe` of every read, write, close
-//! and drive; without, it has none, and each of those places only tests
-//! for it.
+//! and drive, and of every Readable a drive's arrival raised; without, it
+//! has none, and each of those places only tests for it. A snapshot takes
+//! the probe's record with `Probe::snapshot`, the final status with
+//! `Probe::status`.
 
 use crate::config::Flush;
 use crate::engine::Engine;
@@ -663,6 +665,10 @@ impl Shim {
 /// told of each read's last-byte timestamps, of each write call and its
 /// writes, which it makes, of each close and of each drive.
 pub trait Probe {
+    /// The full drive at `tick` received an arrival of data (or the peer's
+    /// FIN) on connection `id`: ntcp raised Readable for it, not for what a
+    /// read left.
+    fn arrived(&mut self, id: ConnId, tick: u64);
     /// A read of connection `id` returned data whose last byte has
     /// `timestamps`.
     fn read(&mut self, id: ConnId, timestamps: Option<RxReadTimestamps>);
@@ -682,14 +688,17 @@ pub trait Probe {
     fn drove(&mut self, net: &mut dyn Engine, now: u64, flush: bool, report: Option<&DriveReport>);
     /// What it recorded, for the status file's shim section.
     fn status(&self) -> serde_json::Value;
+    /// status() for a counter snapshot, which may start a span anew (the
+    /// residence diagnostic's longest drives).
+    fn snapshot(&mut self) -> serde_json::Value;
 }
 
 /// `shim`'s counts as the status file names them (status::shim), with
-/// `run_ns` and, as "residence", what `probe` recorded.
-fn shim_status(shim: Shim, run_ns: u64, probe: Option<&dyn Probe>) -> serde_json::Value {
+/// `run_ns` and, as "residence", `probe`'s record.
+fn shim_status(shim: Shim, run_ns: u64, probe: Option<serde_json::Value>) -> serde_json::Value {
     let mut value = crate::status::shim(shim, run_ns);
     if let Some(probe) = probe {
-        value["residence"] = probe.status();
+        value["residence"] = probe;
     }
     value
 }
@@ -806,7 +815,11 @@ impl Owner {
     /// The owner's shim counts as the status file names them, with
     /// `run_ns`, its thread's CPU time, and what its probe recorded.
     pub fn shim_status(&self, run_ns: u64) -> serde_json::Value {
-        shim_status(self.shim(), run_ns, self.probe.as_deref())
+        shim_status(
+            self.shim(),
+            run_ns,
+            self.probe.as_deref().map(|p| p.status()),
+        )
     }
 
     /// Count a call that failed with `errno` if it was refused for room.
@@ -887,12 +900,12 @@ impl Owner {
             && watch.due(now)
         {
             let (net, refusals, shim) = (&self.net, self.refusals, self.shim);
-            let probe = self.probe.as_deref();
+            let probe = self.probe.as_deref_mut();
             let take = || {
                 (
                     crate::status::counters(&net.counters()),
                     crate::status::refusals(refusals),
-                    shim_status(shim, thread_cpu_ns(), probe),
+                    shim_status(shim, thread_cpu_ns(), probe.map(|p| p.snapshot())),
                 )
             };
             if let Err(e) = watch.poll(now, take) {
@@ -1098,6 +1111,11 @@ impl Owner {
                 if let Some(fd) = self.connection_fd(id) {
                     let socket = self.socket_mut(fd).expect("mapped connection");
                     let arrival = !std::mem::take(&mut socket.read_left);
+                    // Drained after the full drive that received it (a
+                    // flush drive receives nothing): that drive's tick.
+                    if arrival && let Some(probe) = &mut self.probe {
+                        probe.arrived(id, self.last_tick);
+                    }
                     self.notify(fd, EPOLLIN | EPOLLRDHUP, arrival);
                 }
             }
@@ -2416,11 +2434,15 @@ mod tests {
     #[derive(Default)]
     struct Told {
         drives: Vec<(u64, bool)>,
+        snapshots: u64,
     }
 
     struct Recording(Rc<RefCell<Told>>);
 
     impl Probe for Recording {
+        fn arrived(&mut self, _: ConnId, _: u64) {
+            unimplemented!()
+        }
         fn read(&mut self, _: ConnId, _: Option<RxReadTimestamps>) {
             unimplemented!()
         }
@@ -2438,6 +2460,10 @@ mod tests {
         }
         fn status(&self) -> serde_json::Value {
             serde_json::json!({"drives": self.0.borrow().drives.len()})
+        }
+        fn snapshot(&mut self) -> serde_json::Value {
+            self.0.borrow_mut().snapshots += 1;
+            self.status()
         }
     }
 
@@ -2656,6 +2682,30 @@ mod tests {
         set(None);
         let _ = owner.sync();
         assert_eq!(counts(), (9, 5));
+    }
+
+    #[test]
+    fn a_probe_changes_none_of_the_owners_clock_reads() {
+        // The residence diagnostic reads the clock itself (monotonic_ns),
+        // never through Owner::now: clock_reads, the readings and every
+        // drive's tick are the same with a probe as without.
+        let run = |probe: bool| {
+            let (mut owner, drives) = busy_counted(2);
+            if probe {
+                owner.set_probe(Box::new(Recording(Rc::new(RefCell::new(Told::default())))));
+            }
+            let epfd = owner.epoll_create().unwrap();
+            owner.dirty = true;
+            assert!(owner.epoll_wait(epfd, 8, 1).unwrap().is_empty());
+            assert_eq!(owner.sync(), Ok(0));
+            owner.fresh = true;
+            owner.wrote();
+            let ticks = drives.borrow().ticks.clone();
+            (owner.shim().clock_reads, readings(), ticks)
+        };
+        let without = run(false);
+        assert!(without.0 > 1000, "{}", without.0);
+        assert_eq!(run(true), without);
     }
 
     #[test]

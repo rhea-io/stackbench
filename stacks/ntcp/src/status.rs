@@ -152,15 +152,25 @@
 //! With "residence" in the configuration (a diagnostic, residence.rs) the
 //! header's "residence" names its settings ({"tx_timestamp_phases",
 //! "rx_timestamp_ranges", "calibration_period_ns", "calibration_window",
-//! "calibration_reads"}), and every "shim" section, a snapshot's and the
-//! final one, holds what the owner recorded as "residence":
+//! "calibration_reads", "emissions"}), and every "shim" section, a
+//! snapshot's and the final one, holds what the owner recorded as
+//! "residence":
 //! {"rx_timestamps": {"supported": true, "queue_enabled": true | null},
-//!  "counts": {"samples": 0, ...}, "fit": null | {"rate_ns_per_tick": 0.8,
-//!  "residual_rms_ns": ..., "max_residual_ns": ..., "rate_stderr": ...,
-//!  "inliers": 16, "outliers": 0, "samples": 16},
-//!  "bucket_scheme": "...", "histograms": {"lower_ns": {"<lower bound>": n},
-//!  "upper_ns": {...}, "deferral_ns": {...}}}: the counts (residence.rs
-//! Counts) and histograms only grow, the fit is the calibration's latest.
+//!  "counts": {"responses": 0, "samples": 0, ...}, "fit": null |
+//!  {"rate_ns_per_tick": 0.8, "residual_rms_ns": ..., "max_residual_ns": ...,
+//!  "rate_stderr": ..., "inliers": 16, "outliers": 0, "samples": 16},
+//!  "bucket_scheme": "...", "tick_ns": ...,
+//!  "histograms": {"lower_ns": {"<lower bound>": n}, "upper_ns": {...},
+//!  "deferral_ns": {...}, "pickup_ns": {...}, "in_owner_ns": {...}},
+//!  "ahead": {"columns": "...", "by_lower_ns": {"<lower bound>":
+//!  {"<requests' lower bound>": n}}},
+//!  "drives": {"idle_ns": {...}, "rx_ns": {...}, "flush_ns": {...},
+//!  "longest": {"idle": null | {"ns": ..., "tick_ns": ...}, "rx": ...,
+//!  "flush": ...}}}: the counts (residence.rs Counts) and histograms only
+//! grow, the fit is the calibration's latest, "tick_ns" the latest drive's
+//! tick (a snapshot is answered after the drive of that tick), and
+//! "longest" the longest drive of each kind since the owner last answered
+//! a snapshot (or started).
 //! Without it neither key is there.
 //!
 //! "tso" tells whether the shim asked its port for TCP segmentation (DPDK

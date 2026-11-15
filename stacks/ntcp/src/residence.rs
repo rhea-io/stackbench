@@ -32,6 +32,44 @@
 //! Cancelled timestamps, partial writes, writes whose timestamp came before
 //! their call ended (a blocking write that drove), writes of a connection
 //! closed before theirs came, and residences that came out negative.
+//!
+//! Pickup. The owner tells of every Readable that a full drive's arrival
+//! raised (owner.rs; not one a read raised for what it left), with that
+//! drive's tick: the connection's latest is its pickup, the tick of the
+//! drive that received the frames of its unread data's last byte (flush
+//! drives receive nothing). A sample splits its lower bound at its
+//! request's pickup: the pickup wait, pickup tick - rx, and the time in the
+//! owner, emitting tick - pickup tick (they sum to the lower bound). A
+//! frame stamped while its pickup drive ran (after its tick, at or before
+//! its return: the device took it between the tick and the drive's poll of
+//! the queue) waited 0, and its time in the owner is emitting tick - rx;
+//! such samples are counted stamped_in_pickup. A sample whose request had
+//! no pickup (data that came before its connection was accepted), or whose
+//! rx is after its pickup drive returned, or whose pickup tick is after its
+//! emitting tick, is counted unsplit.
+//!
+//! Ahead. Each sample is an emission at its drive's tick. Of a split
+//! sample, the requests served ahead are the owner's samples whose
+//! emitting tick t has rx < t <= pickup tick: the responses the owner
+//! emitted while the request waited to be picked up (none for a frame
+//! stamped in its pickup drive). The owner keeps the
+//! ticks of its last EMISSIONS emitting drives; a sample whose rx is older
+//! than all of them while some were let go is counted ahead_unknown. The
+//! count goes into a histogram by the sample's lower bound's bucket
+//! (rows, BUCKET_SCHEME) and the count's (columns, AHEAD_COLUMNS), so that
+//! those of any range of residences, a window's above its p99 among them,
+//! are read from the rows.
+//!
+//! Drives. Every drive's duration, from its tick to a read of the clock as
+//! it returns (before the timestamps are drained; the upper bound's end),
+//! falls in a histogram of its kind: flush (the flush budget), rx (a full
+//! drive that received a frame from the backend) or idle (a full drive
+//! that received none, or failed). The longest of each kind since the owner
+//! last answered a snapshot (or started) is kept with its tick; answering a
+//! snapshot starts the next span. That read of the clock is the
+//! diagnostic's only one per drive; it reads none per read, one per
+//! timestamped write (its acceptance) and the clock pairs every
+//! CALIBRATION_PERIOD_NS. None of them is in the shim's clock_reads.
 
 use crate::engine::{Engine, RxTimestamps};
 use crate::owner::{Probe, monotonic_ns};
@@ -68,10 +106,23 @@ pub const CALIBRATION_READS: usize = 3;
 pub const BUCKET_SCHEME: &str = "ns: one bucket per value below 16, then 8 per power of two; \
                                  keys are lower bounds";
 
+/// The emitting drives whose ticks and emissions each owner keeps for the
+/// requests served ahead.
+pub const EMISSIONS: usize = 1024;
+
+/// The ahead histogram's columns: BUCKET_SCHEME's buckets of the count below
+/// 4096, and a last one, keyed 4096, for 4096 or more.
+pub const AHEAD_COLUMNS: &str = "requests: BUCKET_SCHEME's buckets below 4096, then one keyed 4096 \
+                                 for 4096 or more; keys are lower bounds";
+
 /// Events drained at a time.
 const EVENT_BATCH: usize = 64;
 
 const BUCKETS: usize = 16 + 60 * 8;
+
+/// The column of 4096 or more (bucket(4096)).
+const AHEAD_LAST: usize = 80;
+const AHEAD_WIDTH: usize = AHEAD_LAST + 1;
 
 /// The bucket of `value` nanoseconds.
 fn bucket(value: u64) -> usize {
@@ -120,8 +171,20 @@ impl Histogram {
 /// What the probe counted, each only growing (the status file's "counts").
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Counts {
+    /// Write calls that answered a read (wrote some after a read): the
+    /// owner's responses, sampled or not.
+    pub responses: u64,
     /// Responses whose residence was recorded.
     pub samples: u64,
+    /// Samples whose request had no pickup, or one not between its rx and
+    /// its emitting tick: no pickup wait, time in the owner or ahead.
+    pub unsplit: u64,
+    /// Split samples whose frame was stamped while its pickup drive ran
+    /// (after its tick): a pickup wait of 0.
+    pub stamped_in_pickup: u64,
+    /// Split samples whose rx came before every emission the owner kept,
+    /// some having been let go: no ahead count.
+    pub ahead_unknown: u64,
     /// Of them, those emitted by a drive with the flush budget and by a
     /// full one.
     pub samples_flush: u64,
@@ -170,7 +233,11 @@ pub struct Counts {
 impl Counts {
     fn to_json(self) -> Value {
         json!({
+            "responses": self.responses,
             "samples": self.samples,
+            "unsplit": self.unsplit,
+            "stamped_in_pickup": self.stamped_in_pickup,
+            "ahead_unknown": self.ahead_unknown,
             "samples_flush": self.samples_flush,
             "samples_service": self.samples_service,
             "tx_blocked": self.tx_blocked,
@@ -207,14 +274,27 @@ fn fit_json(fit: &ClockFit, samples: usize) -> Value {
     })
 }
 
+/// The drive that picked a connection's data up: its tick, its return
+/// (its tick where not known) and the owner's emissions (samples) by then.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Pickup {
+    tick: u64,
+    end: u64,
+    emitted: u64,
+}
+
 /// What a connection's last read left for its response.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Request {
     /// No read since the last write call.
     #[default]
     None,
-    /// A read, its last byte's monotonic time if known.
-    Read(Option<u64>),
+    /// A read: its last byte's monotonic time if known, and the
+    /// connection's pickup then.
+    Read {
+        at: Option<u64>,
+        pickup: Option<Pickup>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -223,9 +303,27 @@ enum Part {
     Open,
     /// Not its call's last write.
     Partial,
-    /// Its call's last: the request's last byte arrived at this time.
-    Last(u64),
+    /// Its call's last: the request's last byte arrived at `at`, and was
+    /// picked up by `pickup`.
+    Last { at: u64, pickup: Option<Pickup> },
 }
+
+/// A drive's kind (Residence::drove).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DriveKind {
+    /// A full drive that received no frame from the backend, or failed.
+    Idle = 0,
+    /// A full drive that received at least one.
+    Rx = 1,
+    /// A drive with the flush budget.
+    Flush = 2,
+}
+
+const DRIVE_KINDS: [(DriveKind, &str); 3] = [
+    (DriveKind::Idle, "idle"),
+    (DriveKind::Rx, "rx"),
+    (DriveKind::Flush, "flush"),
+];
 
 #[derive(Clone, Copy, Debug)]
 struct Pending {
@@ -239,6 +337,8 @@ struct Pending {
 #[derive(Default)]
 struct Connection {
     request: Request,
+    /// The drive that received its latest arrival.
+    pickup: Option<Pickup>,
     /// Its timestamped writes whose timestamps are not drained, oldest
     /// first; those of the write call going on are the Open ones.
     pending: VecDeque<Pending>,
@@ -255,6 +355,23 @@ pub struct Ledger<K> {
     lower: Histogram,
     upper: Histogram,
     deferral: Histogram,
+    pickup: Histogram,
+    in_owner: Histogram,
+    /// The requests served ahead, BUCKETS rows (the lower bound's bucket)
+    /// of AHEAD_WIDTH columns.
+    ahead: Box<[u64]>,
+    /// The samples so far (emissions), and of the last EMISSIONS emitting
+    /// drives, oldest first, each one's tick and the emissions by its end;
+    /// `forgot`: some were let go.
+    emitted: u64,
+    emissions: VecDeque<(u64, u64)>,
+    forgot: bool,
+    /// Drive durations by DriveKind, the longest of each since the last
+    /// snapshot (ns, tick), and the latest drive's tick and return.
+    drives: [Histogram; 3],
+    longest: [Option<(u64, u64)>; 3],
+    tick: u64,
+    end: u64,
     cookie: u64,
 }
 
@@ -267,7 +384,67 @@ impl<K: Copy + Eq + Hash> Ledger<K> {
             lower: Histogram::new(),
             upper: Histogram::new(),
             deferral: Histogram::new(),
+            pickup: Histogram::new(),
+            in_owner: Histogram::new(),
+            ahead: vec![0; BUCKETS * AHEAD_WIDTH].into_boxed_slice(),
+            emitted: 0,
+            emissions: VecDeque::with_capacity(EMISSIONS),
+            forgot: false,
+            drives: [Histogram::new(), Histogram::new(), Histogram::new()],
+            longest: [None; 3],
+            tick: 0,
+            end: 0,
             cookie: 0,
+        }
+    }
+
+    /// A full drive at `tick` received the arrival of data on `id`: its
+    /// unread data's last byte was picked up then.
+    pub fn arrived(&mut self, id: K, tick: u64) {
+        // The latest drive's return, if it is that drive.
+        let end = if tick == self.tick { self.end } else { tick };
+        self.connections.entry(id).or_default().pickup = Some(Pickup {
+            tick,
+            end,
+            emitted: self.emitted,
+        });
+    }
+
+    /// A drive of `kind` at `tick` returned at `end`.
+    pub fn drove(&mut self, kind: DriveKind, tick: u64, end: u64) {
+        let ns = end.saturating_sub(tick);
+        let kind = kind as usize;
+        self.drives[kind].record(ns);
+        if self.longest[kind].is_none_or(|(longest, _)| ns > longest) {
+            self.longest[kind] = Some((ns, tick));
+        }
+        self.tick = tick;
+        self.end = end.max(tick);
+    }
+
+    /// The emissions whose tick is at most `at`, None if some of them may
+    /// have been let go.
+    fn emitted_by(&self, at: u64) -> Option<u64> {
+        let kept = self.emissions.partition_point(|&(tick, _)| tick <= at);
+        match kept {
+            0 if self.forgot => None,
+            0 => Some(0),
+            _ => Some(self.emissions[kept - 1].1),
+        }
+    }
+
+    /// A sample emitted at `tick`.
+    fn emitted(&mut self, tick: u64) {
+        self.emitted += 1;
+        match self.emissions.back_mut() {
+            Some(last) if last.0 == tick => last.1 = self.emitted,
+            _ => {
+                if self.emissions.len() == EMISSIONS {
+                    self.emissions.pop_front();
+                    self.forgot = true;
+                }
+                self.emissions.push_back((tick, self.emitted));
+            }
         }
     }
 
@@ -309,7 +486,10 @@ impl<K: Copy + Eq + Hash> Ledger<K> {
         if connection.request != Request::None {
             self.counts.coalesced_reads += 1;
         }
-        connection.request = Request::Read(at);
+        connection.request = Request::Read {
+            at,
+            pickup: connection.pickup,
+        };
     }
 
     /// The timestamp request for the next write to `id`, None for a write
@@ -317,7 +497,7 @@ impl<K: Copy + Eq + Hash> Ledger<K> {
     /// last, or one for which ntcp would hold TX_PHASES of them.
     pub fn request(&mut self, id: K) -> Option<TxTimestampRequest> {
         let connection = self.connections.get(&id)?;
-        if !matches!(connection.request, Request::Read(Some(_))) {
+        if !matches!(connection.request, Request::Read { at: Some(_), .. }) {
             return None;
         }
         if connection.pending.len() >= TX_PHASES {
@@ -358,20 +538,25 @@ impl<K: Copy + Eq + Hash> Ledger<K> {
         let Some(connection) = self.connections.get_mut(&id) else {
             return;
         };
-        let at = match std::mem::take(&mut connection.request) {
+        let (at, pickup) = match std::mem::take(&mut connection.request) {
             Request::None => {
                 self.counts.continuation_writes += 1;
                 return;
             }
-            Request::Read(None) => return,
-            Request::Read(Some(at)) => at,
+            Request::Read { at, pickup } => {
+                self.counts.responses += 1;
+                match at {
+                    None => return,
+                    Some(at) => (at, pickup),
+                }
+            }
         };
-        let mut last = Some(at);
+        let mut last = Some(Part::Last { at, pickup });
         for pending in connection.pending.iter_mut().rev() {
             if pending.part != Part::Open {
                 break;
             }
-            pending.part = last.take().map_or(Part::Partial, Part::Last);
+            pending.part = last.take().unwrap_or(Part::Partial);
         }
     }
 
@@ -383,15 +568,15 @@ impl<K: Copy + Eq + Hash> Ledger<K> {
     }
 
     /// A timestamp of `id` drained after a drive with the flush budget
-    /// (`flush`) or the full one, whose transmit was `blocked`; `returned`
-    /// reads when that drive returned (once a drive).
+    /// (`flush`) or the full one, whose transmit was `blocked`, and which
+    /// returned at `returned`.
     pub fn observed(
         &mut self,
         id: K,
         observation: TxTimestampEvent,
         flush: bool,
         blocked: bool,
-        returned: &mut impl FnMut() -> u64,
+        returned: u64,
     ) {
         let Some(connection) = self.connections.get_mut(&id) else {
             self.counts.closed_events += 1;
@@ -425,7 +610,7 @@ impl<K: Copy + Eq + Hash> Ledger<K> {
                 return;
             }
         };
-        let at = match pending.part {
+        let (at, pickup) = match pending.part {
             Part::Open => {
                 self.counts.open_writes += 1;
                 return;
@@ -434,14 +619,43 @@ impl<K: Copy + Eq + Hash> Ledger<K> {
                 self.counts.partial_writes += 1;
                 return;
             }
-            Part::Last(at) => at,
+            Part::Last { at, pickup } => (at, pickup),
         };
         let Some(lower) = tick.checked_sub(at) else {
             self.counts.negative += 1;
             return;
         };
+        match pickup {
+            Some(pickup) if at <= pickup.end && pickup.tick <= tick => {
+                let picked = pickup.tick.max(at);
+                if at > pickup.tick {
+                    self.counts.stamped_in_pickup += 1;
+                }
+                self.pickup.record(picked - at);
+                self.in_owner.record(tick - picked);
+                // Stamped in its pickup drive, it waited behind none.
+                let by_rx = if at > pickup.tick {
+                    Some(pickup.emitted)
+                } else {
+                    self.emitted_by(at)
+                };
+                match by_rx {
+                    Some(before) => {
+                        let ahead = pickup
+                            .emitted
+                            .checked_sub(before)
+                            .expect("emissions by the pickup include those by its rx");
+                        let column = bucket(ahead).min(AHEAD_LAST);
+                        self.ahead[bucket(lower) * AHEAD_WIDTH + column] += 1;
+                    }
+                    None => self.counts.ahead_unknown += 1,
+                }
+            }
+            _ => self.counts.unsplit += 1,
+        }
+        self.emitted(tick);
         self.lower.record(lower);
-        self.upper.record(returned().saturating_sub(at));
+        self.upper.record(returned.saturating_sub(at));
         self.deferral
             .record(tick.saturating_sub(pending.accepted_ns));
         self.counts.samples += 1;
@@ -453,18 +667,67 @@ impl<K: Copy + Eq + Hash> Ledger<K> {
         self.counts.tx_blocked += u64::from(blocked);
     }
 
+    /// The ahead histogram as the status file names it: {row's lower bound:
+    /// {column's lower bound: count}}, of the rows and columns that counted
+    /// any.
+    fn ahead_json(&self) -> Value {
+        Value::Object(
+            self.ahead
+                .as_chunks::<AHEAD_WIDTH>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.iter().any(|&count| count != 0))
+                .map(|(index, row)| {
+                    let columns = row
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &count)| count != 0)
+                        .map(|(column, &count)| (lower_bound(column).to_string(), count.into()))
+                        .collect();
+                    (lower_bound(index).to_string(), Value::Object(columns))
+                })
+                .collect(),
+        )
+    }
+
     /// What it recorded, beside `rx_timestamps`, as the status file's
     /// shim section names it ("residence").
     pub fn to_json(&self, rx_timestamps: RxTimestamps) -> Value {
+        let drives = |name: &str| {
+            let (kind, _) = DRIVE_KINDS.iter().find(|(_, n)| *n == name).unwrap();
+            self.drives[*kind as usize].to_json()
+        };
+        let longest: serde_json::Map<String, Value> = DRIVE_KINDS
+            .iter()
+            .map(|&(kind, name)| {
+                let value = self.longest[kind as usize]
+                    .map(|(ns, tick)| json!({"ns": ns, "tick_ns": tick}));
+                (name.to_string(), value.unwrap_or(Value::Null))
+            })
+            .collect();
         json!({
             "rx_timestamps": {"supported": rx_timestamps.supported,
                               "queue_enabled": rx_timestamps.queue_enabled},
             "counts": self.counts.to_json(),
             "fit": self.calibration.fit().map(|fit| fit_json(fit, self.calibration.len())),
             "bucket_scheme": BUCKET_SCHEME,
+            "tick_ns": self.tick,
             "histograms": {"lower_ns": self.lower.to_json(), "upper_ns": self.upper.to_json(),
-                           "deferral_ns": self.deferral.to_json()},
+                           "deferral_ns": self.deferral.to_json(),
+                           "pickup_ns": self.pickup.to_json(),
+                           "in_owner_ns": self.in_owner.to_json()},
+            "ahead": {"columns": AHEAD_COLUMNS, "by_lower_ns": self.ahead_json()},
+            "drives": {"idle_ns": drives("idle"), "rx_ns": drives("rx"),
+                       "flush_ns": drives("flush"), "longest": longest},
         })
+    }
+
+    /// to_json() for a snapshot: the longest drives start anew after it.
+    pub fn snapshot_json(&mut self, rx_timestamps: RxTimestamps) -> Value {
+        let value = self.to_json(rx_timestamps);
+        self.longest = [None; 3];
+        value
     }
 }
 
@@ -515,6 +778,10 @@ fn pair(net: &dyn Engine) -> io::Result<(u64, u64)> {
 }
 
 impl Probe for Residence {
+    fn arrived(&mut self, id: ConnId, tick: u64) {
+        self.ledger.arrived(id, tick);
+    }
+
     fn read(&mut self, id: ConnId, timestamps: Option<RxReadTimestamps>) {
         self.ledger.read(id, timestamps);
     }
@@ -564,9 +831,17 @@ impl Probe for Residence {
     }
 
     fn drove(&mut self, net: &mut dyn Engine, now: u64, flush: bool, report: Option<&DriveReport>) {
+        // The diagnostic's one clock read per drive: its return.
+        let returned = monotonic_ns();
+        let kind = if flush {
+            DriveKind::Flush
+        } else if report.is_some_and(|r| r.received > 0) {
+            DriveKind::Rx
+        } else {
+            DriveKind::Idle
+        };
+        self.ledger.drove(kind, now, returned);
         let blocked = report.is_some_and(|r| r.tx_blocked);
-        let mut at = None;
-        let mut returned = || *at.get_or_insert_with(monotonic_ns);
         // Every drive: ntcp holds each timestamped write until drained.
         while !self.events.is_empty() {
             let drained = net.drain_timestamps(&mut self.events);
@@ -576,7 +851,7 @@ impl Probe for Residence {
                     event.observation,
                     flush,
                     blocked,
-                    &mut returned,
+                    returned,
                 );
             }
             if !drained.more || drained.written == 0 {
@@ -599,6 +874,10 @@ impl Probe for Residence {
 
     fn status(&self) -> Value {
         self.ledger.to_json(self.rx_timestamps)
+    }
+
+    fn snapshot(&mut self) -> Value {
+        self.ledger.snapshot_json(self.rx_timestamps)
     }
 }
 
@@ -778,13 +1057,7 @@ mod tests {
         let request = requests[0].unwrap();
         assert!(request.scheduled);
         assert!(!request.acknowledged && !request.software_transmit && !request.hardware_transmit);
-        let mut drives = 0;
-        let mut returned = || {
-            drives += 1;
-            2_100_012_000
-        };
-        ledger.observed(7, scheduled(99, 2_100_010_000), true, false, &mut returned);
-        assert_eq!(drives, 1);
+        ledger.observed(7, scheduled(99, 2_100_010_000), true, false, 2_100_012_000);
         let counts = ledger.counts();
         assert_eq!(
             (
@@ -815,15 +1088,9 @@ mod tests {
             let at = i as u64 * 10;
             respond(&mut ledger, 1, rx, &[(at, at + 10)], rx);
         }
-        let mut returned = || 2_100_005_000;
+        let returned = 2_100_005_000;
         for target in [9, 19, 29] {
-            ledger.observed(
-                1,
-                scheduled(target, 2_100_004_000),
-                false,
-                true,
-                &mut returned,
-            );
+            ledger.observed(1, scheduled(target, 2_100_004_000), false, true, returned);
         }
         let counts = ledger.counts();
         assert_eq!(
@@ -844,7 +1111,7 @@ mod tests {
         // is one of a later target, which takes the earlier writes with it.
         respond(&mut ledger, 1, 2_100_010_000, &[(30, 40)], 2_100_010_000);
         respond(&mut ledger, 1, 2_100_011_000, &[(40, 50)], 2_100_011_000);
-        ledger.observed(1, scheduled(5, 2_100_020_000), false, false, &mut returned);
+        ledger.observed(1, scheduled(5, 2_100_020_000), false, false, returned);
         assert_eq!(ledger.counts().unmatched, 3);
         assert_eq!(ledger.counts().samples, 3);
     }
@@ -864,15 +1131,9 @@ mod tests {
         let cookies: Vec<u64> = requests.iter().map(|r| r.unwrap().cookie).collect();
         assert_eq!(cookies.len(), 3);
         assert!(cookies.windows(2).all(|w| w[0] < w[1]));
-        let mut returned = || 2_100_009_000;
+        let returned = 2_100_009_000;
         for target in [9, 19, 29] {
-            ledger.observed(
-                2,
-                scheduled(target, 2_100_008_000),
-                false,
-                false,
-                &mut returned,
-            );
+            ledger.observed(2, scheduled(target, 2_100_008_000), false, false, returned);
         }
         let counts = ledger.counts();
         assert_eq!((counts.samples, counts.partial_writes), (1, 2));
@@ -882,14 +1143,14 @@ mod tests {
     #[test]
     fn what_is_no_sample_is_counted() {
         let mut ledger = calibrated();
-        let mut returned = || 2_200_000_000;
+        let returned = 2_200_000_000;
         // A continuation: a write call with no read since the last.
         respond(&mut ledger, 3, 2_100_000_000, &[(0, 10)], 2_100_000_000);
         assert_eq!(ledger.request(3), None);
         ledger.written(3);
         assert_eq!(ledger.counts().continuation_writes, 1);
         // A cancelled timestamp is lost.
-        ledger.observed(3, cancelled(9), false, false, &mut returned);
+        ledger.observed(3, cancelled(9), false, false, returned);
         assert_eq!((ledger.counts().cancelled, ledger.counts().samples), (1, 0));
         // A read without a hardware stamp, and two reads before a write.
         ledger.read(3, None);
@@ -906,7 +1167,7 @@ mod tests {
         // drove): no sample.
         assert!(ledger.request(3).is_some());
         ledger.accepted(3, range(10, 20), 2_100_100_000);
-        ledger.observed(3, scheduled(19, 2_100_200_000), false, false, &mut returned);
+        ledger.observed(3, scheduled(19, 2_100_200_000), false, false, returned);
         ledger.written(3);
         assert_eq!(ledger.counts().open_writes, 1);
         // ntcp holds TX_PHASES of them: the next is written without.
@@ -923,23 +1184,215 @@ mod tests {
         // A close loses what its writes wait for, and what comes after.
         ledger.closed(4);
         assert_eq!(ledger.counts().closed, TX_PHASES as u64);
-        ledger.observed(4, scheduled(0, 2_100_000_100), false, false, &mut returned);
+        ledger.observed(4, scheduled(0, 2_100_000_100), false, false, returned);
         assert_eq!(ledger.counts().closed_events, 1);
         // A residence that comes out negative (a calibration error).
         respond(&mut ledger, 5, 2_100_000_000, &[(0, 1)], 2_000_000_000);
-        ledger.observed(5, scheduled(0, 2_099_999_999), false, false, &mut returned);
+        ledger.observed(5, scheduled(0, 2_099_999_999), false, false, returned);
         assert_eq!(ledger.counts().negative, 1);
         // A stage or clock not asked for is unmatched.
         respond(&mut ledger, 5, 2_100_000_000, &[(1, 2)], 2_100_000_000);
         let mut acknowledged = scheduled(1, 2_100_000_100);
         acknowledged.stage = TxTimestampStage::Acknowledged;
-        ledger.observed(5, acknowledged, false, false, &mut returned);
+        ledger.observed(5, acknowledged, false, false, returned);
         assert_eq!(ledger.counts().unmatched, 1);
         // None of these is a sample, and every histogram is empty.
         assert_eq!(ledger.counts().samples, 0);
         for name in ["lower_ns", "upper_ns", "deferral_ns"] {
             assert_eq!(histogram(&ledger, name), json!({}), "{name}");
         }
+    }
+
+    #[test]
+    fn a_sample_splits_at_its_pickup_and_counts_the_responses_emitted_while_it_waited() {
+        let mut ledger = calibrated();
+        // Connection 9: RX at 2.099998 s, picked up 1 us later, emitted at
+        // 2.1000005 s, with nothing emitted before it.
+        ledger.arrived(9, 2_099_999_000);
+        respond(&mut ledger, 9, 2_099_998_000, &[(0, 1)], 2_099_999_100);
+        ledger.observed(9, scheduled(0, 2_100_000_500), false, false, 2_100_000_600);
+        // Connection 1: RX at 2.1 s, picked up at +2 us after connection
+        // 9's response left, emitted at +5 us: one served ahead.
+        ledger.arrived(1, 2_100_002_000);
+        respond(&mut ledger, 1, 2_100_000_000, &[(0, 1)], 2_100_002_100);
+        ledger.observed(1, scheduled(0, 2_100_005_000), true, false, 2_100_005_100);
+        // Connection 2: RX after connection 9's emission, picked up after
+        // connection 1's: one ahead (connection 1's).
+        ledger.arrived(2, 2_100_006_000);
+        respond(&mut ledger, 2, 2_100_000_600, &[(0, 1)], 2_100_006_100);
+        ledger.observed(2, scheduled(0, 2_100_007_000), true, false, 2_100_007_100);
+        // An emission at a tick is by that tick, not after it.
+        assert_eq!(ledger.emitted_by(2_100_000_500), Some(1));
+        assert_eq!(ledger.emitted_by(2_100_000_499), Some(0));
+        let counts = ledger.counts();
+        assert_eq!(
+            (
+                counts.responses,
+                counts.samples,
+                counts.unsplit,
+                counts.ahead_unknown
+            ),
+            (3, 3, 0, 0)
+        );
+        let key = |ns: u64| lower_bound(bucket(ns)).to_string();
+        let pickup = histogram(&ledger, "pickup_ns");
+        assert_eq!(pickup[key(1_000)], 1, "{pickup}");
+        assert_eq!(pickup[key(2_000)], 1, "{pickup}");
+        assert_eq!(pickup[key(5_400)], 1, "{pickup}");
+        let in_owner = histogram(&ledger, "in_owner_ns");
+        assert_eq!(in_owner[key(1_500)], 1, "{in_owner}");
+        assert_eq!(in_owner[key(3_000)], 1, "{in_owner}");
+        assert_eq!(in_owner[key(1_000)], 1, "{in_owner}");
+        // Rows by the lower bound's bucket, columns by the count.
+        let ahead = ledger.to_json(RxTimestamps {
+            supported: true,
+            queue_enabled: None,
+        })["ahead"]["by_lower_ns"]
+            .clone();
+        let mut expected = serde_json::Map::new();
+        for (lower, served) in [(2_500, "0"), (5_000, "1"), (6_400, "1")] {
+            let row = expected
+                .entry(key(lower))
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .unwrap();
+            *row.entry(served).or_insert(json!(0)) =
+                json!(row.get(served).and_then(Value::as_u64).unwrap_or(0) + 1);
+        }
+        assert_eq!(ahead, Value::Object(expected));
+    }
+
+    #[test]
+    fn a_sample_without_a_pickup_between_its_rx_and_its_tick_is_unsplit() {
+        let mut ledger = calibrated();
+        // No arrival told of (data before the accept).
+        respond(&mut ledger, 1, 2_100_000_000, &[(0, 1)], 2_100_000_100);
+        ledger.observed(1, scheduled(0, 2_100_001_000), true, false, 2_100_001_100);
+        // A pickup before the RX stamp: the arrival of earlier data.
+        ledger.arrived(2, 2_099_000_000);
+        respond(&mut ledger, 2, 2_100_000_000, &[(0, 1)], 2_100_000_100);
+        ledger.observed(2, scheduled(0, 2_100_001_000), true, false, 2_100_001_100);
+        let counts = ledger.counts();
+        assert_eq!((counts.samples, counts.unsplit), (2, 2));
+        assert_eq!(histogram(&ledger, "pickup_ns"), json!({}));
+        assert_eq!(histogram(&ledger, "in_owner_ns"), json!({}));
+        // Unstamped requests are responses, not samples.
+        ledger.read(3, None);
+        assert_eq!(ledger.request(3), None);
+        ledger.written(3);
+        assert_eq!((ledger.counts().responses, ledger.counts().samples), (3, 2));
+    }
+
+    #[test]
+    fn an_rx_older_than_every_kept_emission_has_no_ahead_count() {
+        let mut ledger = calibrated();
+        let base = 2_100_000_000;
+        // EMISSIONS + 1 emitting drives a microsecond apart: the first
+        // (base + 1 us) is let go.
+        for i in 0..=EMISSIONS as u64 {
+            let tick = base + 1_000 * (i + 1);
+            ledger.arrived(1, tick - 10);
+            respond(&mut ledger, 1, tick - 20, &[(i, i + 1)], tick - 5);
+            ledger.observed(1, scheduled(i, tick), false, false, tick + 1);
+        }
+        assert_eq!(ledger.counts().ahead_unknown, 0);
+        let (rx, pickup, emitted) = (base + 2_500, base + 1_000_000_000, base + 1_000_000_100);
+        // RX at base + 2.5 us, after the oldest kept emission (base + 2 us):
+        // every later one (EMISSIONS - 1) was ahead.
+        ledger.arrived(2, pickup);
+        respond(&mut ledger, 2, rx, &[(0, 1)], pickup + 10);
+        ledger.observed(2, scheduled(0, emitted), false, false, emitted + 1);
+        assert_eq!(ledger.counts().ahead_unknown, 0);
+        let row = |ledger: &Ledger<u32>| {
+            ledger.ahead[bucket(emitted - rx) * AHEAD_WIDTH..][..AHEAD_WIDTH].to_vec()
+        };
+        assert_eq!(row(&ledger)[bucket(EMISSIONS as u64 - 1)], 1);
+        // That emission let base + 2 us go: the same RX is now unknown.
+        ledger.arrived(3, pickup);
+        respond(&mut ledger, 3, rx, &[(0, 1)], pickup + 10);
+        ledger.observed(3, scheduled(0, emitted), false, false, emitted + 1);
+        assert_eq!(ledger.counts().ahead_unknown, 1);
+        assert_eq!(ledger.counts().unsplit, 0);
+        assert_eq!(row(&ledger).iter().sum::<u64>(), 1);
+    }
+
+    #[test]
+    fn a_frame_stamped_while_its_pickup_drive_ran_waited_none() {
+        let mut ledger = calibrated();
+        let tick = 2_100_000_000;
+        // The drive at `tick` returned 2 us later; the frame was stamped
+        // 1 us into it.
+        ledger.drove(DriveKind::Rx, tick, tick + 2_000);
+        ledger.arrived(1, tick);
+        respond(&mut ledger, 1, tick + 1_000, &[(0, 1)], tick + 2_500);
+        ledger.observed(1, scheduled(0, tick + 5_000), true, false, tick + 5_100);
+        let counts = ledger.counts();
+        assert_eq!((counts.stamped_in_pickup, counts.unsplit), (1, 0));
+        let key = |ns: u64| lower_bound(bucket(ns)).to_string();
+        assert_eq!(histogram(&ledger, "pickup_ns"), json!({"0": 1}));
+        assert_eq!(histogram(&ledger, "in_owner_ns"), json!({key(4_000): 1}));
+        let ahead = ledger.to_json(RxTimestamps {
+            supported: true,
+            queue_enabled: None,
+        })["ahead"]["by_lower_ns"]
+            .clone();
+        assert_eq!(ahead, json!({key(4_000): {"0": 1}}));
+        // Stamped after that drive returned: not picked up by it.
+        ledger.drove(DriveKind::Rx, tick + 10_000, tick + 12_000);
+        ledger.arrived(2, tick + 10_000);
+        respond(&mut ledger, 2, tick + 12_500, &[(0, 1)], tick + 13_000);
+        ledger.observed(2, scheduled(0, tick + 15_000), true, false, tick + 15_100);
+        assert_eq!(ledger.counts().unsplit, 1);
+        // Told of an arrival for another drive than the latest timed one,
+        // its return is unknown: its tick.
+        ledger.arrived(3, tick + 20_000);
+        respond(&mut ledger, 3, tick + 20_500, &[(0, 1)], tick + 21_000);
+        ledger.observed(3, scheduled(0, tick + 25_000), true, false, tick + 25_100);
+        assert_eq!(ledger.counts().unsplit, 2);
+    }
+
+    #[test]
+    fn ahead_columns_end_with_one_for_4096_or_more() {
+        assert_eq!(bucket(4095), AHEAD_LAST - 1);
+        assert_eq!(bucket(4096), AHEAD_LAST);
+        assert_eq!(lower_bound(AHEAD_LAST), 4096);
+        assert_eq!(bucket(1 << 40).min(AHEAD_LAST), AHEAD_LAST);
+    }
+
+    #[test]
+    fn drives_are_timed_by_kind_and_the_longest_starts_anew_at_each_snapshot() {
+        let mut ledger = calibrated();
+        ledger.drove(DriveKind::Idle, 100, 150);
+        ledger.drove(DriveKind::Idle, 200, 400);
+        ledger.drove(DriveKind::Rx, 500, 510);
+        ledger.drove(DriveKind::Flush, 600, 620);
+        // A clock read before the tick (another CPU's) is no negative time.
+        ledger.drove(DriveKind::Flush, 700, 690);
+        let stamps = RxTimestamps {
+            supported: true,
+            queue_enabled: None,
+        };
+        let first = ledger.snapshot_json(stamps);
+        assert_eq!(first["tick_ns"], 700);
+        assert_eq!(
+            first["drives"]["longest"],
+            json!({"idle": {"ns": 200, "tick_ns": 200}, "rx": {"ns": 10, "tick_ns": 500},
+                   "flush": {"ns": 20, "tick_ns": 600}})
+        );
+        assert_eq!(first["drives"]["idle_ns"], json!({"48": 1, "192": 1}));
+        assert_eq!(first["drives"]["rx_ns"], json!({"10": 1}));
+        assert_eq!(first["drives"]["flush_ns"], json!({"0": 1, "20": 1}));
+        let second = ledger.to_json(stamps);
+        assert_eq!(
+            second["drives"]["longest"],
+            json!({"idle": null, "rx": null, "flush": null})
+        );
+        assert_eq!(second["drives"]["idle_ns"], first["drives"]["idle_ns"]);
+        ledger.drove(DriveKind::Rx, 800, 803);
+        assert_eq!(
+            ledger.to_json(stamps)["drives"]["longest"]["rx"],
+            json!({"ns": 3, "tick_ns": 800})
+        );
     }
 
     #[test]
@@ -961,12 +1414,23 @@ mod tests {
             }
             .to_json()
         );
-        assert_eq!(status["counts"].as_object().unwrap().len(), 20);
+        assert_eq!(status["counts"].as_object().unwrap().len(), 24);
         assert_eq!(status["bucket_scheme"], BUCKET_SCHEME);
         assert_eq!(
             status["histograms"],
-            json!({"lower_ns": {}, "upper_ns": {}, "deferral_ns": {}})
+            json!({"lower_ns": {}, "upper_ns": {}, "deferral_ns": {}, "pickup_ns": {},
+                   "in_owner_ns": {}})
         );
+        assert_eq!(
+            status["ahead"],
+            json!({"columns": AHEAD_COLUMNS, "by_lower_ns": {}})
+        );
+        assert_eq!(
+            status["drives"],
+            json!({"idle_ns": {}, "rx_ns": {}, "flush_ns": {},
+                   "longest": {"idle": null, "rx": null, "flush": null}})
+        );
+        assert_eq!(status["tick_ns"], 0);
         assert_eq!(
             Ledger::<u32>::new().to_json(RxTimestamps {
                 supported: true,
