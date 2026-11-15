@@ -62,7 +62,14 @@
 //! Probe. With "residence" in the configuration (a diagnostic,
 //! residence.rs) the owner tells its `Probe` of every read, write, close
 //! and drive, and of every Readable a drive's arrival raised; without, it
-//! has none, and each of those places only tests for it. A snapshot takes
+//! has none, and each of those places only tests for it. An arrival's
+//! Readable that a drain hands out with no full drive since the last drain
+//! was raised by a flush drive: one that released the connection's output
+//! reservation, while which ntcp made the data received no readable (its
+//! frames came in an earlier full drive, of a tick not known). It wakes as
+//! an arrival, as Linux's release_sock wakes for the backlog it processes,
+//! but the probe is not told of it; `Shim::readable_after_flush_only`
+//! counts it. A snapshot takes
 //! the probe's record with `Probe::snapshot`, the final status with
 //! `Probe::status`.
 
@@ -646,6 +653,10 @@ pub struct Shim {
     /// SO_SNDBUF and SO_RCVBUF settings ntcp's buffer budget refused
     /// (ENOMEM), which Linux never refuses.
     pub buffer_refusals: u64,
+    /// Readables of arrivals a drain handed out with no full drive since
+    /// the last drain: a flush drive raised them as it released the
+    /// connection's output reservation (module docs, Probe).
+    pub readable_after_flush_only: u64,
 }
 
 impl Shim {
@@ -735,6 +746,12 @@ pub struct Owner {
     ready: Vec<(u32, u64)>,
     /// A read left something to read since the last drain.
     read_left: bool,
+    /// A full drive ran whose events no drain has handed out yet (one that
+    /// reported none pending without a probe left nothing to hand out).
+    full_undrained: bool,
+    /// The drain going on (or the last) came after such a full drive: an
+    /// arrival's Readable it hands out is that drive's.
+    drain_after_full: bool,
     /// Writes were accepted that no drive has transmitted yet.
     dirty: bool,
     /// No write since the last flush: the next one is driven at once.
@@ -791,6 +808,8 @@ impl Owner {
             events: vec![Event::NetworkStopped; EVENT_BATCH],
             ready: Vec::new(),
             read_left: false,
+            full_undrained: false,
+            drain_after_full: false,
             dirty: false,
             fresh: true,
             flush,
@@ -979,12 +998,14 @@ impl Owner {
         // failed reports nothing: its events (NetworkStopped among them) are
         // drained.
         let skip = self.probe.is_none() && report.is_some_and(|r| !r.events_pending);
+        self.full_undrained = !skip;
         let more = if skip { false } else { self.drain() };
         (report, more)
     }
 
     fn drain(&mut self) -> bool {
         self.read_left = false;
+        self.drain_after_full = std::mem::take(&mut self.full_undrained);
         // A drain hands out at most one event per connection: a few rounds
         // take them all; the bound only guards a livelock.
         for _ in 0..1024 {
@@ -1112,8 +1133,15 @@ impl Owner {
                     let socket = self.socket_mut(fd).expect("mapped connection");
                     let arrival = !std::mem::take(&mut socket.read_left);
                     // Drained after the full drive that received it (a
-                    // flush drive receives nothing): that drive's tick.
-                    if arrival && let Some(probe) = &mut self.probe {
+                    // flush drive receives nothing): that drive's tick. With
+                    // no full drive since the last drain, a flush drive
+                    // raised it (module docs, Probe): no tick of its frames.
+                    let after_flush = arrival && !self.drain_after_full;
+                    self.shim.readable_after_flush_only += u64::from(after_flush);
+                    if arrival
+                        && !after_flush
+                        && let Some(probe) = &mut self.probe
+                    {
                         probe.arrived(id, self.last_tick);
                     }
                     self.notify(fd, EPOLLIN | EPOLLRDHUP, arrival);

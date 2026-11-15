@@ -2069,6 +2069,11 @@ mod tests {
         /// ntcp's do while the connection's output is reserved (an ACK the
         /// backend refused), received data unread.
         reserved_reads: usize,
+        /// The connection whose Readable the next flush drive raises, as
+        /// ntcp's does when it releases the connection's output reservation.
+        flush_readable: Option<ntcp_native::ConnId>,
+        /// That Readable, raised: the next drain hands it out first.
+        raised: Option<ntcp_native::ConnId>,
     }
 
     /// An owner's Network whose answers `hooks` changes; the rest is the
@@ -2219,9 +2224,22 @@ mod tests {
             now: u64,
             budget: ntcp_native::WorkBudget,
         ) -> ntcp_native::Result<ntcp_native::DriveReport> {
+            let mut hooks = self.hooks.borrow_mut();
+            if budget.receive == 0
+                && let Some(id) = hooks.flush_readable.take()
+            {
+                hooks.raised = Some(id);
+            }
             self.net.drive(now, budget)
         }
         fn drain_events(&mut self, out: &mut [Event]) -> ntcp_native::DrainReport {
+            if let Some(id) = self.hooks.borrow_mut().raised.take() {
+                out[0] = Event::Readable(id);
+                return ntcp_native::DrainReport {
+                    written: 1,
+                    more: true,
+                };
+            }
             self.net.drain_events(out)
         }
         fn is_stopped(&self) -> bool {
@@ -2421,6 +2439,57 @@ mod tests {
         assert_eq!(relay.client.write(client, &[b"c"]), Ok(1));
         arrive(&mut relay, 2);
         assert!(told.borrow().arrivals[1].1 > told.borrow().arrivals[0].1);
+    }
+
+    #[test]
+    fn an_arrivals_readable_a_flush_drive_raised_wakes_but_is_no_pickup_and_is_counted() {
+        let hooks = Rc::new(RefCell::new(Hooks::default()));
+        let mut relay = Relay::hooked(ROOM, hooks.clone());
+        let listener = listening(&mut relay, 7000);
+        let (client_a, a) = relay.connect(listener, 7000);
+        let (client_b, b) = relay.connect(listener, 7000);
+        let id = relay.server.connection_of(a);
+        let told = std::rc::Rc::new(std::cell::RefCell::new(Told::default()));
+        relay.server.set_probe(Box::new(Arrivals(told.clone())));
+        let edge = (libc::EPOLLIN | libc::EPOLLET) as u32;
+        for (fd, data) in [(a, 1), (b, 2)] {
+            relay
+                .server
+                .epoll_ctl(
+                    relay.server_epoll,
+                    libc::EPOLL_CTL_ADD,
+                    fd,
+                    Some((edge, data)),
+                )
+                .unwrap();
+        }
+        assert_eq!(relay.client.write(client_a, &[b"x"]), Ok(1));
+        assert_eq!(relay.client.write(client_b, &[b"ab"]), Ok(2));
+        for _ in 0..20 {
+            if told.borrow().arrivals.len() >= 2 {
+                break;
+            }
+            relay.step();
+        }
+        assert_eq!(told.borrow().arrivals.len(), 2);
+        // b's read leaves something: the next full drive drains first.
+        let mut one = [0u8; 1];
+        assert_eq!(relay.server.read(b, &mut [&mut one]), Ok(1));
+        // A write's flush drive releases a's output: Readable for its data.
+        hooks.borrow_mut().flush_readable = Some(id);
+        assert_eq!(relay.server.write(b, &[b"y"]), Ok(1));
+        assert!(hooks.borrow().raised.is_some());
+        let ready = relay.server.epoll_wait(relay.server_epoll, 8, 0).unwrap();
+        // It wakes a's EPOLLET registration, as an arrival does,
+        assert!(ready.iter().any(|&(_, data)| data == 1), "{ready:?}");
+        // but its data came in an earlier full drive: no pickup, counted.
+        assert_eq!(
+            told.borrow().arrivals.len(),
+            2,
+            "{:?}",
+            told.borrow().arrivals
+        );
+        assert_eq!(relay.server.shim().readable_after_flush_only, 1);
     }
 
     /// A listener of `relay`'s server on `port`.

@@ -3850,6 +3850,8 @@ fn the_shim_counts_its_deferred_writes_and_the_events_of_each_epoll_wait() {
             "send_buffer_locks": 0,
             "receive_buffer_locks": 0,
             "buffer_refusals": 0,
+            // No output was reserved.
+            "readable_after_flush_only": 0,
         }),
         "waits {waits:?}"
     );

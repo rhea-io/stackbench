@@ -47,7 +47,9 @@
 //!                                                      "32-64": 0},
 //!                               "send_buffer_locks": 0,
 //!                               "receive_buffer_locks": 0,
-//!                               "buffer_refusals": 0, "run_ns": 0},
+//!                               "buffer_refusals": 0,
+//!                               "readable_after_flush_only": 0,
+//!                               "run_ns": 0},
 //!               "snapshot": null | {"token": "...", "counters": {...},
 //!                                   "refusals": {...}, "shim": {...}}},
 //!  ...]}
@@ -128,7 +130,10 @@
 //! listener it was accepted from), each once, and
 //! "buffer_refusals" the SO_SNDBUF and SO_RCVBUF settings ntcp's buffer
 //! budget refused with ENOMEM, which Linux never refuses (also in
-//! "refusals"' "enomem"); "run_ns" is the owner thread's CPU time when the counts were
+//! "refusals"' "enomem"); "readable_after_flush_only" counts the arrivals'
+//! Readables a drain handed out with no full drive since the last drain,
+//! which a flush drive raised as it released the connection's output
+//! reservation (owner.rs module docs, Probe); "run_ns" is the owner thread's CPU time when the counts were
 //! taken (CLOCK_THREAD_CPUTIME_ID, read then only), so that its growth
 //! less spin_ns's is the owner's work on a busy-polled backend.
 //!
@@ -405,6 +410,7 @@ pub fn shim(shim: crate::owner::Shim, run_ns: u64) -> Value {
         "send_buffer_locks": shim.send_locks,
         "receive_buffer_locks": shim.receive_locks,
         "buffer_refusals": shim.buffer_refusals,
+        "readable_after_flush_only": shim.readable_after_flush_only,
         "run_ns": run_ns,
     })
 }
@@ -813,6 +819,7 @@ mod tests {
             send_locks: 14,
             receive_locks: 15,
             buffer_refusals: 16,
+            readable_after_flush_only: 18,
         };
         status
             .finished(
@@ -895,7 +902,8 @@ mod tests {
                    "received_per_drive": {"0": 10, "1": 1, "2-3": 0, "4-7": 0,
                                           "8-15": 1, "16-31": 0, "32-64": 1},
                    "send_buffer_locks": 14, "receive_buffer_locks": 15,
-                   "buffer_refusals": 16, "run_ns": 1000})
+                   "buffer_refusals": 16, "readable_after_flush_only": 18,
+                   "run_ns": 1000})
         );
         assert_eq!(third["members"][0]["counters"], Value::Null);
         assert_eq!(third["members"][0]["shim"], Value::Null);
