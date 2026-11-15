@@ -37,6 +37,7 @@
 //!                               "deferred_writes": 0,
 //!                               "deferred_flushes": 0, "aborts": 0,
 //!                               "wait_ns": 0, "spin_ns": 0,
+//!                               "clock_reads": 0,
 //!                               "drives_flush": 0, "drives_service": 0,
 //!                               "polls_empty": 0,
 //!                               "received_per_drive": {"0": 0, "1": 0,
@@ -108,7 +109,10 @@
 //! the part of it in which nothing was ready (from an epoll_wait's first
 //! service drive to the one that found what it returned, or to its
 //! timeout; on a busy-polled backend all of it runs, on one with a
-//! descriptor it includes the sleeps); "drives_flush" are the drives with
+//! descriptor it includes the sleeps); "clock_reads" counts the owner's
+//! reads of CLOCK_MONOTONIC (owner.rs `Shim::clock_reads`: drive ticks,
+//! timeout checks, an epoll_wait's entry and return, sleeps on a backend's
+//! descriptor); "drives_flush" are the drives with
 //! the flush budget (transmit only), "drives_service" the full ones, and
 //! "polls_empty" those full drives that received no packet from the
 //! backend; "received_per_drive" splits the full drives that returned a
@@ -358,6 +362,7 @@ pub fn shim(shim: crate::owner::Shim, run_ns: u64) -> Value {
         "aborts": shim.aborts,
         "wait_ns": shim.wait_ns,
         "spin_ns": shim.spin_ns,
+        "clock_reads": shim.clock_reads,
         "drives_flush": shim.drives_flush,
         "drives_service": shim.drives_service,
         "polls_empty": shim.polls_empty(),
@@ -763,6 +768,7 @@ mod tests {
             aborts: 8,
             wait_ns: 900,
             spin_ns: 400,
+            clock_reads: 17,
             drives_flush: 12,
             drives_service: 13,
             received_per_drive: [10, 1, 0, 0, 1, 0, 1],
@@ -842,7 +848,8 @@ mod tests {
                    "events_per_wait": {"1": 5, "2": 4, "3": 0, "4": 1, "5-8": 2,
                                        "9-16": 0, "17+": 3},
                    "deferred_writes": 7, "deferred_flushes": 2, "aborts": 8,
-                   "wait_ns": 900, "spin_ns": 400, "drives_flush": 12,
+                   "wait_ns": 900, "spin_ns": 400, "clock_reads": 17,
+                   "drives_flush": 12,
                    "drives_service": 13, "polls_empty": 10,
                    "received_per_drive": {"0": 10, "1": 1, "2-3": 0, "4-7": 0,
                                           "8-15": 1, "16-31": 0, "32-64": 1},

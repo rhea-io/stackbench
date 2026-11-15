@@ -3808,10 +3808,22 @@ fn the_shim_counts_its_deferred_writes_and_the_events_of_each_epoll_wait() {
         shim["spin_ns"].as_u64().unwrap() <= shim["wait_ns"].as_u64().unwrap(),
         "{shim}"
     );
+    // Each drive reads the clock, and each epoll_wait at least once more on
+    // entry.
+    let count = |name: &str| shim[name].as_u64().unwrap();
+    assert!(
+        count("clock_reads")
+            >= count("drives_flush")
+                + count("drives_service")
+                + count("epoll_waits")
+                + count("empty_epoll_waits"),
+        "{shim}"
+    );
     let mut counts = shim.clone();
     for timed in [
         "wait_ns",
         "spin_ns",
+        "clock_reads",
         "drives_flush",
         "drives_service",
         "polls_empty",
@@ -3889,8 +3901,8 @@ fn both_counters(path: &std::path::Path, token: &str) -> [serde_json::Value; 2] 
 /// syncs, a full drive each (it must have no deferred writes), until its
 /// answer is there. Returns the counts as they were before those syncs and
 /// as they are after them (the answering drive is the last, which the
-/// snapshot counts), without the empty polls, which the syncs' are not
-/// told apart from.
+/// snapshot counts; each sync is a full drive and its clock read), without
+/// the empty polls, which the syncs' are not told apart from.
 fn own_shim(
     path: &std::path::Path,
     owner: usize,
@@ -3911,7 +3923,9 @@ fn own_shim(
             let mut after = snapshot["shim"].clone();
             after.as_object_mut().unwrap().remove("polls_empty");
             let mut before = after.clone();
-            before["drives_service"] = (after["drives_service"].as_u64().unwrap() - syncs).into();
+            for synced in ["drives_service", "clock_reads"] {
+                before[synced] = (after[synced].as_u64().unwrap() - syncs).into();
+            }
             return (before, after);
         }
         assert!(start.elapsed() < PATIENCE, "unanswered snapshot: {now}");
@@ -4080,6 +4094,9 @@ fn the_shim_counts_the_time_and_the_drives_of_each_epoll_wait() {
     assert!(count(&grown, "wait_ns") > 0, "{grown}");
     assert_eq!(count(&grown, "drives_service"), 1, "{grown}");
     assert_eq!(count(&grown, "drives_flush"), 0, "{grown}");
+    // Four clock reads: the entry, the timeout's base, that drive's tick
+    // and the return.
+    assert_eq!(count(&grown, "clock_reads"), 4, "{grown}");
     // The replies: a flush drive for the first write, one for the
     // epoll_wait's flush of the second, and that wait's full drive.
     let grown = shim_growth(&woken.1, &replied.0);
@@ -4099,6 +4116,10 @@ fn the_shim_counts_the_time_and_the_drives_of_each_epoll_wait() {
     assert!(count(peer, "drives_service") > 0, "{peer}");
     assert!(count(peer, "drives_flush") > 0, "{peer}");
     assert!(count(peer, "run_ns") > 0, "{peer}");
+    assert!(
+        count(peer, "clock_reads") >= count(peer, "drives_service") + count(peer, "drives_flush"),
+        "{peer}"
+    );
     assert_eq!(
         (count(peer, "wait_ns"), count(peer, "spin_ns")),
         (0, 0),
