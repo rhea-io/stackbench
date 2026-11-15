@@ -957,7 +957,16 @@ impl Owner {
             self.shim.received_per_drive[usize::from(RECEIVE_BUCKET[r.received])] += 1;
         }
         self.fresh = true;
-        let more = self.drain();
+        // ntcp tells, as the drive returns, whether drain_events has anything
+        // (DriveReport::events_pending): with nothing pending a drain made
+        // before any other call on the Network hands out nothing. Between the
+        // drive and here only the snapshot watch's counters() (a read) runs,
+        // and the probe: the residence diagnostic drains timestamps, which can
+        // queue events, so with a probe the drain always runs. A drive that
+        // failed reports nothing: its events (NetworkStopped among them) are
+        // drained.
+        let skip = self.probe.is_none() && report.is_some_and(|r| !r.events_pending);
+        let more = if skip { false } else { self.drain() };
         (report, more)
     }
 
@@ -2248,6 +2257,10 @@ mod tests {
         full: u64,
         flush: u64,
         ticks: Vec<(u64, bool)>,
+        /// Its drain_events calls.
+        drains: u64,
+        /// What its full drives report of events_pending; None: they fail.
+        pending: Option<bool>,
     }
 
     /// An engine without connections that is busy-polled as DPDK is (no
@@ -2341,12 +2354,17 @@ mod tests {
                 });
             }
             drives.full += 1;
+            let Some(pending) = drives.pending else {
+                return Err(Error::Stopped);
+            };
             Ok(DriveReport {
                 received: self.arrivals.pop_front().unwrap_or(0),
+                events_pending: pending,
                 ..Default::default()
             })
         }
         fn drain_events(&mut self, _: &mut [Event]) -> DrainReport {
+            self.drives.borrow_mut().drains += 1;
             DrainReport {
                 written: 0,
                 more: false,
@@ -2456,7 +2474,10 @@ mod tests {
     /// An owner of `max_connections` on a Busy engine whose full drives
     /// receive `arrivals`, and what the engine saw.
     fn busy(max_connections: usize, arrivals: &[usize]) -> (Owner, Rc<RefCell<Drives>>) {
-        let drives = Rc::new(RefCell::new(Drives::default()));
+        let drives = Rc::new(RefCell::new(Drives {
+            pending: Some(true),
+            ..Default::default()
+        }));
         let net = Busy {
             drives: drives.clone(),
             arrivals: arrivals.iter().copied().collect(),
@@ -2496,7 +2517,10 @@ mod tests {
     /// transmitting their whole budget.
     fn busy_counted(full_flushes: usize) -> (Owner, Rc<RefCell<Drives>>) {
         TEST_CLOCK.with(|clock| clock.set(0));
-        let drives = Rc::new(RefCell::new(Drives::default()));
+        let drives = Rc::new(RefCell::new(Drives {
+            pending: Some(true),
+            ..Default::default()
+        }));
         let net = Busy {
             drives: drives.clone(),
             arrivals: VecDeque::new(),
@@ -2595,6 +2619,47 @@ mod tests {
         assert_eq!(owner.shim().clock_reads, 7);
         // The status file names the count.
         assert_eq!(owner.shim_status(0)["clock_reads"], 7);
+    }
+
+    #[test]
+    fn a_service_drive_drains_only_when_ntcp_reports_events_pending() {
+        let (mut owner, drives) = busy(8, &[]);
+        let set = |pending| drives.borrow_mut().pending = pending;
+        let counts = || (drives.borrow().full, drives.borrow().drains);
+        // Pending: each service drive drains.
+        for _ in 0..3 {
+            assert_eq!(owner.sync(), Ok(0));
+        }
+        assert_eq!(counts(), (3, 3));
+        // Nothing pending: no drain, however many passes.
+        set(Some(false));
+        let epfd = owner.epoll_create().unwrap();
+        assert!(owner.epoll_wait(epfd, 8, 0).unwrap().is_empty());
+        for _ in 0..3 {
+            assert_eq!(owner.sync(), Ok(0));
+        }
+        assert_eq!(counts(), (7, 3));
+        // A read that left something to read drains before the drive.
+        owner.read_left = true;
+        assert_eq!(owner.sync(), Ok(0));
+        assert_eq!(counts(), (8, 4));
+        // A failed drive reports nothing: its events are drained.
+        set(None);
+        let _ = owner.sync();
+        assert_eq!(counts(), (9, 5));
+    }
+
+    #[test]
+    fn with_a_probe_between_drive_and_drain_every_service_drive_drains() {
+        // The residence diagnostic's probe drains timestamps after the drive,
+        // which may queue events the drive's report does not show.
+        let (mut owner, drives) = busy(8, &[]);
+        drives.borrow_mut().pending = Some(false);
+        owner.set_probe(Box::new(Recording(Rc::new(RefCell::new(Told::default())))));
+        for _ in 0..3 {
+            assert_eq!(owner.sync(), Ok(0));
+        }
+        assert_eq!((drives.borrow().full, drives.borrow().drains), (3, 3));
     }
 
     #[test]
