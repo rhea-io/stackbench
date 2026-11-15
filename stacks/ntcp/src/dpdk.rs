@@ -142,6 +142,14 @@ pub fn eal_args(config: &Config, cpu: usize) -> Vec<String> {
     args
 }
 
+/// The configuration's mbufs per queue, if it names them, over ntcp's
+/// default; Port::start refuses a count that does not exceed the rings.
+fn mbufs(port_config: &mut PortConfig, config: &Config) {
+    if let Some(mbufs) = config.mbufs_per_queue {
+        port_config.mbufs_per_queue = mbufs;
+    }
+}
+
 unsafe extern "C" {
     // DPDK's EAL (lib/eal/common/eal_common_lcore.c), linked with
     // ntcp-io-dpdk's: the index of an lcore among EAL's enabled lcores, of
@@ -229,6 +237,7 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
 
     let device = args[1].clone();
     let mut port_config = PortConfig::new(device.clone());
+    mbufs(&mut port_config, config);
     port_config.queues = owners as u16;
     port_config.mtu = config.mtu;
     // ntcp answers ARP itself: unmatched traffic reaches queue 0.
@@ -329,6 +338,21 @@ mod tests {
                 "--log-level=8"
             ]
         );
+    }
+
+    #[test]
+    fn a_port_takes_the_configurations_mbufs_per_queue_or_ntcps_default() {
+        let dpdk = r#"{"io": "dpdk", "pci": "0000:00:03.0", "address": "198.18.0.1", "owners": 1,
+            "prefix_len": 24, "mtu": 1500, "max_connections": 4, "memory_bytes": 1073741824"#;
+        let port = |extra: &str| {
+            let config = Config::parse(&format!("{dpdk}{extra}}}")).unwrap();
+            let mut port_config = PortConfig::new("0000:00:03.0,dv_flow_en=1".to_owned());
+            mbufs(&mut port_config, &config);
+            port_config.mbufs_per_queue
+        };
+        assert_eq!(port(""), PortConfig::new(String::new()).mbufs_per_queue);
+        assert_eq!(port(""), 16383);
+        assert_eq!(port(r#", "mbufs_per_queue": 4095"#), 4095);
     }
 
     #[test]

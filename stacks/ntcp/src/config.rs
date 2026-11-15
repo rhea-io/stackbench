@@ -6,13 +6,13 @@
 //!  "max_connections": 1024, "eal_args": [], "status": "/run/ntcp-status.json",
 //!  "flush": "deferred" | "immediate", "lcores": "main" | "owners",
 //!  "memory_bytes": 25769803776, "rmem_max": 212992, "wmem_max": 212992,
-//!  "residence": false}
+//!  "mbufs_per_queue": 16383, "residence": false}
 //!
 //! "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
 //! required, "pci" and "memory_bytes" for dpdk ("pci" only for it), "peer"
 //! for (and only for) loopback-pair; "gateway", "cpus", "eal_args",
-//! "status", "flush", "lcores", "rmem_max", "wmem_max" and "residence" are
-//! optional, as is "memory_bytes" for loopback-pair. "residence" (default
+//! "status", "flush", "lcores", "rmem_max", "wmem_max", "mbufs_per_queue"
+//! and "residence" are optional, as is "memory_bytes" for loopback-pair. "residence" (default
 //! false), a diagnostic of a build with the "dpdk" feature, has every owner
 //! record how long each request stays in it (residence.rs).
 //! The owners share "address": its TCP flows are divided among them by
@@ -36,6 +36,11 @@
 //! and wmem_max that SO_RCVBUF and SO_SNDBUF requests are clamped to
 //! (owner.rs SocketBuffers), 1 to INT_MAX as the sysctls; without them
 //! ntcp_mux_init reads the kernel's from /proc/sys/net/core.
+//! "mbufs_per_queue" (dpdk only) is the mbufs of each port queue's pool
+//! (ntcp's PortConfig::mbufs_per_queue), a positive count that must exceed
+//! the queue's ring descriptors (ntcp refuses the port otherwise); without
+//! it the port takes ntcp's default, 16383 (about 40 MB of hugepages a
+//! queue). The status file names the effective count.
 
 use serde_json::{Map, Value};
 use std::net::Ipv4Addr;
@@ -116,11 +121,14 @@ pub struct Config {
     pub memory_bytes: Option<usize>,
     /// The configuration's (rmem_max, wmem_max); None: the kernel's.
     pub socket_buffer_max: Option<(u32, u32)>,
+    /// The mbufs of each port queue's pool (dpdk only); None: ntcp's
+    /// default.
+    pub mbufs_per_queue: Option<u32>,
     /// The residence diagnostic (residence.rs).
     pub residence: bool,
 }
 
-const KEYS: [&str; 18] = [
+const KEYS: [&str; 19] = [
     "io",
     "pci",
     "address",
@@ -136,6 +144,7 @@ const KEYS: [&str; 18] = [
     "flush",
     "lcores",
     "memory_bytes",
+    "mbufs_per_queue",
     "rmem_max",
     "wmem_max",
     "residence",
@@ -335,6 +344,24 @@ impl Config {
             }
             (Io::LoopbackPair, None) => None,
         };
+        let mbufs_per_queue = match (io, object.get("mbufs_per_queue")) {
+            (_, None) => None,
+            (Io::LoopbackPair, Some(_)) => {
+                return Err("\"mbufs_per_queue\" is only for \"io\": \"dpdk\"".into());
+            }
+            (Io::Dpdk, Some(_)) => {
+                let mbufs = unsigned(object, "mbufs_per_queue")?;
+                match u32::try_from(mbufs) {
+                    Ok(mbufs) if mbufs > 0 => Some(mbufs),
+                    _ => {
+                        return Err(format!(
+                            "\"mbufs_per_queue\" {mbufs} is not 1 to {}",
+                            u32::MAX
+                        ));
+                    }
+                }
+            }
+        };
         let limit = |key: &str| -> Result<u32, String> {
             let bytes = unsigned(object, key)?;
             u32::try_from(bytes)
@@ -372,6 +399,7 @@ impl Config {
             lcores,
             memory_bytes,
             socket_buffer_max,
+            mbufs_per_queue,
             residence,
         })
     }
@@ -411,6 +439,13 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(limited.socket_buffer_max, Some((212992, i32::MAX as u32)));
+        assert_eq!(config.mbufs_per_queue, None);
+        let mbufs = Config::parse(&DPDK.replace(
+            "\"memory_bytes\"",
+            "\"mbufs_per_queue\": 4095, \"memory_bytes\"",
+        ))
+        .unwrap();
+        assert_eq!(mbufs.mbufs_per_queue, Some(4095));
     }
 
     #[test]
@@ -540,6 +575,18 @@ mod tests {
                 "1 to",
             ),
             (&DPDK.replace("eal_args", "eal_arg"), "unknown key"),
+            (
+                &DPDK.replace("\"mtu\"", "\"mbufs_per_queue\": 0, \"mtu\""),
+                "\"mbufs_per_queue\" 0 is not 1 to",
+            ),
+            (
+                &DPDK.replace("\"mtu\"", "\"mbufs_per_queue\": 4294967296, \"mtu\""),
+                "\"mbufs_per_queue\" 4294967296 is not 1 to",
+            ),
+            (
+                &DPDK.replace("\"mtu\"", "\"mbufs_per_queue\": \"4095\", \"mtu\""),
+                "\"mbufs_per_queue\" is not a non-negative integer",
+            ),
             (&DPDK.replace("\"/run/s.json\"", "\"\""), "not a file path"),
             (&DPDK.replace("\"/run/s.json\"", "7"), "not a file path"),
             (
@@ -608,6 +655,13 @@ mod tests {
                         "pci": "x"}}"#
                 ),
                 "only for",
+            ),
+            (
+                &format!(
+                    r#"{{{loopback}, "address": "10.0.0.1", "owners": 1, "peer": "10.0.0.2",
+                        "mbufs_per_queue": 4095}}"#
+                ),
+                "\"mbufs_per_queue\" is only for \"io\": \"dpdk\"",
             ),
             (
                 &format!(
