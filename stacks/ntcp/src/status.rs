@@ -230,7 +230,12 @@
 //! for it from its drives at most every SNAPSHOT_POLL_NS and answers a
 //! token it has not answered with its "snapshot": the token, its counters,
 //! refusals and shim counts at that moment. An owner that cannot answer says so on
-//! stderr once and answers no more.
+//! stderr once and answers no more. Each owner watches the status file's
+//! directory with inotify for the request file being renamed into place or
+//! closed after a write (IN_MOVED_TO, IN_CLOSE_WRITE): a look is one
+//! nonblocking read of its inotify descriptor, and the request file is read
+//! only at the first look and after such an event of it (or a queue
+//! overflow), not at every look.
 
 use serde_json::{Map, Value, json};
 use std::io;
@@ -240,8 +245,8 @@ use std::sync::{Arc, Mutex};
 
 pub const SCHEMA: &str = "ntcp-mux-status-v3";
 
-/// How often an owner looks for a snapshot request: one open of a file
-/// that mostly does not exist, at most every 10 ms of its drives.
+/// How often an owner looks for a snapshot request: one nonblocking read of
+/// its inotify descriptor, at most every 10 ms of its drives.
 pub const SNAPSHOT_POLL_NS: u64 = 10_000_000;
 
 struct Member {
@@ -652,17 +657,105 @@ pub struct Watch {
     request: PathBuf,
     due: u64,
     answered: Option<String>,
+    /// The inotify descriptor watching the status file's directory.
+    inotify: std::os::fd::OwnedFd,
+    /// The request file's name in that directory.
+    name: Vec<u8>,
+    /// The request file may have changed since it was last read: read it
+    /// at the next look (the first look reads it).
+    changed: bool,
+    /// The request file's reads (open and read_to_string), for tests.
+    reads: u64,
 }
 
+/// What the inotify watch reports of the request file.
+const WATCHED: u32 = libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE;
+
 impl Watch {
-    pub fn new(status: Arc<Status>, owner: usize) -> Self {
+    /// The watch of `owner`: refused if inotify cannot watch the status
+    /// file's directory.
+    pub fn new(status: Arc<Status>, owner: usize) -> io::Result<Self> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
         let request = status.request_path();
-        Self {
+        let directory = request
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = request
+            .file_name()
+            .expect("a request file name")
+            .as_bytes()
+            .to_vec();
+        // SAFETY: no pointers.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a descriptor inotify_init1 just returned, owned here alone.
+        let inotify = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let path = std::ffi::CString::new(directory.as_os_str().as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        // SAFETY: a valid descriptor and NUL-terminated path.
+        if unsafe { libc::inotify_add_watch(fd, path.as_ptr(), WATCHED) } < 0 {
+            let e = io::Error::last_os_error();
+            return Err(io::Error::new(
+                e.kind(),
+                format!("inotify on {}: {e}", directory.display()),
+            ));
+        }
+        Ok(Self {
             status,
             owner,
             request,
             due: 0,
             answered: None,
+            inotify,
+            name,
+            changed: true,
+            reads: 0,
+        })
+    }
+
+    /// Take what inotify queued: whether the request file was renamed into
+    /// place or written, or the queue overflowed (anything may have).
+    fn take_events(&mut self) -> io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        const HEADER: usize = std::mem::size_of::<libc::inotify_event>();
+        // Room for a few events with names; aligned for inotify_event.
+        #[repr(C, align(8))]
+        struct Buffer([u8; 4096]);
+        let mut buffer = Buffer([0; 4096]);
+        let mut changed = false;
+        loop {
+            // SAFETY: reads into `buffer`, which outlives the call.
+            let n = unsafe {
+                libc::read(
+                    self.inotify.as_raw_fd(),
+                    buffer.0.as_mut_ptr().cast(),
+                    buffer.0.len(),
+                )
+            };
+            if n < 0 {
+                let e = io::Error::last_os_error();
+                return match e.kind() {
+                    io::ErrorKind::WouldBlock => Ok(changed),
+                    io::ErrorKind::Interrupted => continue,
+                    _ => Err(e),
+                };
+            }
+            let (n, mut at) = (n as usize, 0);
+            while at + HEADER <= n {
+                // SAFETY: the kernel wrote a whole event at `at`, aligned
+                // (events are padded to the header's alignment).
+                let event = unsafe { &*buffer.0.as_ptr().add(at).cast::<libc::inotify_event>() };
+                let len = event.len as usize;
+                let name = &buffer.0[at + HEADER..at + HEADER + len];
+                let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(len)];
+                changed |= event.mask & libc::IN_Q_OVERFLOW != 0
+                    || (event.mask & WATCHED != 0 && name == self.name.as_slice());
+                at += HEADER + len;
+            }
         }
     }
 
@@ -679,6 +772,13 @@ impl Watch {
         take: impl FnOnce() -> (Value, Value, Value),
     ) -> io::Result<()> {
         self.due = now.saturating_add(SNAPSHOT_POLL_NS);
+        // Before the file is read: a change after that read is the next
+        // look's.
+        self.changed |= self.take_events()?;
+        if !std::mem::take(&mut self.changed) {
+            return Ok(());
+        }
+        self.reads += 1;
         let token = match std::fs::read_to_string(&self.request) {
             Ok(text) => text.trim().to_owned(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -926,7 +1026,7 @@ mod tests {
         );
         let read =
             || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
-        let mut watch = Watch::new(Arc::clone(&status), 1);
+        let mut watch = Watch::new(Arc::clone(&status), 1).unwrap();
         let mut taken = 0;
         let mut take = |n: u64| {
             taken += 1;
@@ -964,6 +1064,67 @@ mod tests {
         assert!(watch.poll(4 * SNAPSHOT_POLL_NS, take_none).is_err());
         std::fs::remove_file(&request).unwrap();
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_look_reads_the_request_only_once_it_was_renamed_into_place_or_written() {
+        let path = std::env::temp_dir().join(format!(
+            "ntcp-mux-status-inotify-{}.json",
+            std::process::id()
+        ));
+        let address: Ipv4Addr = "10.0.0.1".parse().unwrap();
+        let status = Arc::new(Status::new(path.clone(), Map::new(), &[address]).unwrap());
+        let request = status.request_path();
+        let token = |path: &Path| -> Value {
+            serde_json::from_str::<Value>(&std::fs::read_to_string(path).unwrap()).unwrap()
+                ["members"][0]["snapshot"]["token"]
+                .clone()
+        };
+        let take = || (json!({}), json!({}), json!({}));
+        // A request made before the watch: the first look reads it.
+        std::fs::write(&request, "early").unwrap();
+        let mut watch = Watch::new(Arc::clone(&status), 0).unwrap();
+        watch.poll(0, take).unwrap();
+        assert_eq!((token(&path), watch.reads), (json!("early"), 1));
+        // Nothing changed: no read, however many looks; the status file's
+        // own rewrites (renamed into the same directory) are not the
+        // request's.
+        for i in 1..=5 {
+            status.listening(0, vec![(7000 + i as u16, 1)]).unwrap();
+            watch.poll(i * SNAPSHOT_POLL_NS, take).unwrap();
+        }
+        assert_eq!(watch.reads, 1);
+        // A path no look reads without an event: a directory in its place
+        // (made without one, as removing the file is) would fail a read.
+        std::fs::remove_file(&request).unwrap();
+        std::fs::create_dir(&request).unwrap();
+        watch.poll(6 * SNAPSHOT_POLL_NS, take).unwrap();
+        assert_eq!(watch.reads, 1);
+        std::fs::remove_dir(&request).unwrap();
+        // Renamed into place, as the harness requests: read and answered.
+        let staged = PathBuf::from(format!("{}.tmp", request.display()));
+        std::fs::write(&staged, "renamed\n").unwrap();
+        std::fs::rename(&staged, &request).unwrap();
+        watch.poll(7 * SNAPSHOT_POLL_NS, take).unwrap();
+        assert_eq!((token(&path), watch.reads), (json!("renamed"), 2));
+        // Written in place: read once it is closed.
+        std::fs::write(&request, "written").unwrap();
+        watch.poll(8 * SNAPSHOT_POLL_NS, take).unwrap();
+        assert_eq!((token(&path), watch.reads), (json!("written"), 3));
+        watch.poll(9 * SNAPSHOT_POLL_NS, take).unwrap();
+        assert_eq!(watch.reads, 3);
+        std::fs::remove_file(&request).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // A directory inotify cannot watch (none) is refused.
+        let missing = std::env::temp_dir().join(format!("ntcp-mux-no-dir-{}", std::process::id()));
+        let orphan = Status {
+            path: missing.join("status.json"),
+            state: Mutex::new(State {
+                header: Map::new(),
+                members: Vec::new(),
+            }),
+        };
+        assert!(Watch::new(Arc::new(orphan), 0).is_err());
     }
 
     #[test]

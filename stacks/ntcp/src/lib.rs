@@ -900,7 +900,14 @@ fn build_owner(
     let watch = global
         .status
         .as_ref()
-        .map(|status| status::Watch::new(Arc::clone(status), index));
+        .map(|status| status::Watch::new(Arc::clone(status), index))
+        .transpose()
+        .map_err(|e| {
+            (
+                e.raw_os_error().unwrap_or(libc::EIO),
+                format!("snapshot watch of owner {index}: {e}"),
+            )
+        })?;
     #[cfg(feature = "dpdk")]
     let probe = if config.residence {
         let probe = residence::Residence::new(&*net, now)
