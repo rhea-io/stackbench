@@ -211,7 +211,7 @@ members = [dict(owner=i, address=config["address"], state="waiting", max_buffer_
 buffers = dict(send=dict(min=4096, initial=65536, max=4 << 20, tuned=True),
                receive=dict(min=4096, initial=65536, max=32 << 20, tuned=True), window_scale=10)
 shim = dict(epoll_waits=3, empty_epoll_waits=1, deferred_writes=deferred, deferred_flushes=min(deferred, 1), aborts=0,
-            wait_ns=900, spin_ns=600, drives_flush=4, drives_service=5, polls_empty=2, run_ns=1000,
+            wait_ns=900, spin_ns=600, clock_reads=13, drives_flush=4, drives_service=5, polls_empty=2, run_ns=1000,
             send_buffer_locks=0, receive_buffer_locks=int(os.environ.get("FAKE_RECEIVE_LOCKS", "0")),
             buffer_refusals=0,
             events_per_wait={"1": 2, "2": 0, "3": 0, "4": 1, "5-8": 0, "9-16": 0, "17+": 0},

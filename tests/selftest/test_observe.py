@@ -254,8 +254,9 @@ class Owners:
     """ntcp's owners answering snapshot requests: on each poll (the snapshot's sleep), every
     owner in `answering` answers the requested token with its counters, which grow by
     `growth` (owner -> {counter: per answer}) at each answer: a drop reason's name grows it and
-    discarded, an events bucket's name grows it and epoll_waits, polls_empty grows the empty received bucket too, and "received_per_drive" ({bucket: per
-    answer}) grows the received buckets. With `residence`, each owner's shim counts hold a residence
+    discarded, an events bucket's name grows it and epoll_waits, polls_empty grows the empty received bucket too,
+    drives_flush and drives_service grow clock_reads too (each drive reads the clock), and "received_per_drive"
+    ({bucket: per answer}) grows the received buckets. With `residence`, each owner's shim counts hold a residence
     record (stacks/ntcp/src/residence.rs), whose growth "residence" is the samples per answer: each a
     lower bound in the 1024 ns bucket, an upper in the 2048 ns one and no deferral."""
 
@@ -316,6 +317,8 @@ class Owners:
                         continue
                     if name == "polls_empty":
                         shim["received_per_drive"]["0"] += step
+                    if name in ("drives_flush", "drives_service"):
+                        shim["clock_reads"] += step
                     target = (self.refusals if name in self.refusals[owner] else
                               self.shims if name in native.NTCP_SHIM_COUNTS else self.counters)
                     target[owner][name] += step
@@ -978,28 +981,34 @@ class HooksTest(unittest.TestCase):
 
     def test_the_owners_cost_splits_their_run_time_into_spin_and_work(self):
         # owner 0 woke 4 times with 10 drives, spinning 3 of its 10 ms; owner 1 spun 9 of its 10 ms
-        # and woke twice with 6 drives; owners 2 and 3 never ran
+        # and woke twice with 6 drives; owners 2 and 3 never ran. Each read the clock once per drive and
+        # once per epoll_wait's entry.
         growth = {0: {"1": 4, "wait_ns": 4_000_000, "spin_ns": 3_000_000, "run_ns": 10_000_000, "drives_flush": 4,
-                      "drives_service": 6, "polls_empty": 2},
+                      "drives_service": 6, "polls_empty": 2, "clock_reads": 4},
                   1: {"1": 1, "2": 1, "empty_epoll_waits": 7, "wait_ns": 9_500_000, "spin_ns": 9_000_000,
-                      "run_ns": 10_000_000, "drives_flush": 1, "drives_service": 5, "polls_empty": 5}}
+                      "run_ns": 10_000_000, "drives_flush": 1, "drives_service": 5, "polls_empty": 5,
+                      "clock_reads": 9}}
         owners = Owners(self.status, growth=growth)
         hooks = self.hooks(owners)
         _, (fields, problems) = self.window(hooks)
         self.assertEqual((problems, fields["shim_notes"]), ([], []))
         self.assertEqual(fields["owners"]["0"]["cost"], dict(run_ns=10_000_000, spin_ns=3_000_000, work_ns=7_000_000,
-                                                             spin_share=0.3, wakes=4, drives=10, drives_per_wake=2.5))
+                                                             spin_share=0.3, clock_reads=14, wakes=4, drives=10,
+                                                             drives_per_wake=2.5))
         self.assertEqual(fields["owners"]["1"]["shim"]["polls_empty"], 5)
-        idle = dict(run_ns=0, spin_ns=0, work_ns=0, spin_share=None, wakes=0, drives=0, drives_per_wake=None)
+        idle = dict(run_ns=0, spin_ns=0, work_ns=0, spin_share=None, clock_reads=0, wakes=0, drives=0,
+                    drives_per_wake=None)
         self.assertEqual(fields["owners"]["3"]["cost"], idle)
         # the point's: all owners' over its completed requests
         completed, marks, deviations = hooks[0].complete(fields, dict(completed=800))
         self.assertEqual((marks, deviations), (dict(memory_constrained=False), []))
         self.assertEqual(completed["cost"], dict(run_ns=20_000_000, spin_ns=12_000_000, work_ns=8_000_000,
-                                                 spin_share=0.6, wakes=6, drives=16, drives_per_wake=16 / 6,
-                                                 completed=800, work_ns_per_request=10_000))
-        # nothing completed: no work per request
-        self.assertIsNone(hooks[0].complete(fields, dict(completed=0))[0]["cost"]["work_ns_per_request"])
+                                                 spin_share=0.6, clock_reads=29, wakes=6, drives=16,
+                                                 drives_per_wake=16 / 6, completed=800, work_ns_per_request=10_000,
+                                                 clock_reads_per_request=29 / 800))
+        # nothing completed: no work or clock reads per request
+        idle_point = hooks[0].complete(fields, dict(completed=0))[0]["cost"]
+        self.assertEqual((idle_point["work_ns_per_request"], idle_point["clock_reads_per_request"]), (None, None))
 
     def test_a_cost_without_every_owners_snapshots_is_unknown(self):
         owners = Owners(self.status, answering=[0, 1, 2], growth={0: {"run_ns": 5, "drives_service": 1}})
@@ -1009,8 +1018,9 @@ class HooksTest(unittest.TestCase):
         self.assertIsNone(fields["owners"]["3"])
         self.assertEqual(fields["owners"]["0"]["cost"]["run_ns"], 5)
         cost = hooks[0].complete(fields, dict(completed=10))[0]["cost"]
-        self.assertEqual(cost, dict(run_ns=None, spin_ns=None, work_ns=None, spin_share=None, wakes=None, drives=None,
-                                    drives_per_wake=None, completed=10, work_ns_per_request=None))
+        self.assertEqual(cost, dict(run_ns=None, spin_ns=None, work_ns=None, spin_share=None, clock_reads=None,
+                                    wakes=None, drives=None, drives_per_wake=None, completed=10,
+                                    work_ns_per_request=None, clock_reads_per_request=None))
         # nor are its received frames per drive
         self.assertIsNone(hooks[0].complete(fields, dict(completed=10))[0]["receive"])
         # a server without the shim's status has no cost at all

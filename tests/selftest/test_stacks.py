@@ -1070,10 +1070,11 @@ class StatusFileTest(unittest.TestCase):
     def test_shim_counts_are_parsed_and_only_recorded(self):
         counts = shim(events={"1": 40, "4": 2, "5-8": 3, "17+": 1}, received={"1": 9, "2-3": 6, "32-64": 4},
                       empty_epoll_waits=5, deferred_writes=9, deferred_flushes=4, aborts=6, wait_ns=9000, spin_ns=7000,
-                      drives_flush=50, drives_service=80, polls_empty=60, run_ns=12000)
+                      clock_reads=181, drives_flush=50, drives_service=80, polls_empty=60, run_ns=12000)
         parsed = native.shim_counts(json.loads(json.dumps(counts)), "owner 0")
         self.assertEqual(parsed, dict(epoll_waits=46, empty_epoll_waits=5, deferred_writes=9, deferred_flushes=4,
-                                      aborts=6, wait_ns=9000, spin_ns=7000, drives_flush=50, drives_service=80,
+                                      aborts=6, wait_ns=9000, spin_ns=7000, clock_reads=181, drives_flush=50,
+                                      drives_service=80,
                                       polls_empty=60, run_ns=12000, send_buffer_locks=0, receive_buffer_locks=0,
                                       buffer_refusals=0,
                                       events_per_wait={"1": 40, "2": 0, "3": 0, "4": 2, "5-8": 3, "9-16": 0,
@@ -1096,6 +1097,9 @@ class StatusFileTest(unittest.TestCase):
                             # a shim before the spin counts has none of them
                             ({k: v for k, v in counts.items() if k not in ("spin_ns", "run_ns")}, "are not"),
                             (dict(counts, spin_ns=9001), "spin_ns 9001 exceeds wait_ns 9000"),
+                            # a shim before the clock count has none; every drive reads the clock
+                            ({k: v for k, v in counts.items() if k != "clock_reads"}, "are not"),
+                            (dict(counts, clock_reads=129), "clock_reads 129 are fewer than the drives 130"),
                             (dict(counts, polls_empty=81), "polls_empty 81 exceeds drives_service 80"),
                             # a shim before the received buckets has none of them
                             ({k: v for k, v in counts.items() if k != "received_per_drive"}, "are not"),

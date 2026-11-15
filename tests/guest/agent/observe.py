@@ -50,8 +50,8 @@ and of drop_events_lost (stacks.native.drop_growth(), a count that went back a n
 "drops", never a problem) and their sum, as the window's "drops"; the window names what the counter
 "discarded" counts (stacks.native.DISCARDED_DEFINITION, as "discarded_definition"). So are the shim's
 counts, and from them the owners' cost: their run time split
-into spin (inside epoll_waits with nothing ready) and work, the work per completed request and
-the drives per wake (cost()). The owners' shared buffer memory ("memory"): its group counters
+into spin (inside epoll_waits with nothing ready) and work, the work and the clock reads per completed
+request and the drives per wake (cost()). The owners' shared buffer memory ("memory"): its group counters
 (stacks.native.GROUP_COUNTERS) read once at each boundary, never summed (owners that disagree on the
 pressure state or its entries are a problem of the point), and the owners' own memory counters
 summed. A storage growth refused for memory, a refused SACK split of a ledger entry or an entry of
@@ -593,22 +593,23 @@ def deltas(before, after, name, owner, problems):
 def cost(shims, completed=None):
     """What the owners whose shim counts grew by `shims` (a list; None for an owner without both
     snapshots) spent: their run time (run_ns), the part of it spinning with nothing ready
-    (spin_ns), the rest (work_ns), the spin share of the run time, the wakes (epoll_waits that
-    returned events), the drives (flush and full) and the drives per wake; given `completed`
-    requests, the work per request. None where a count is unknown or a ratio has nothing to divide
+    (spin_ns), the rest (work_ns), the spin share of the run time, their CLOCK_MONOTONIC reads
+    (clock_reads), the wakes (epoll_waits that returned events), the drives (flush and full) and the
+    drives per wake; given `completed` requests, the work and the clock reads per request. None where a count is unknown or a ratio has nothing to divide
     by. spin_ns is time inside epoll_waits: on DPDK, which is busy-polled, it all runs, so work_ns is
     the owners' work; on a backend with a descriptor (the loopback link) it includes their sleeps,
     and work_ns is none of that."""
     known = None not in shims
     total = (lambda name: sum(shim[name] for shim in shims)) if known else (lambda name: None)
-    run, spin, wakes = total("run_ns"), total("spin_ns"), total("epoll_waits")
+    run, spin, wakes, clock = total("run_ns"), total("spin_ns"), total("epoll_waits"), total("clock_reads")
     drives = total("drives_flush") + total("drives_service") if known else None
     work = run - spin if known else None
     ratio = lambda part, whole: part / whole if part is not None and whole else None
-    record = dict(run_ns=run, spin_ns=spin, work_ns=work, spin_share=ratio(spin, run), wakes=wakes, drives=drives,
-                  drives_per_wake=ratio(drives, wakes))
+    record = dict(run_ns=run, spin_ns=spin, work_ns=work, spin_share=ratio(spin, run), clock_reads=clock, wakes=wakes,
+                  drives=drives, drives_per_wake=ratio(drives, wakes))
     if completed is not None:
-        record.update(completed=completed, work_ns_per_request=ratio(work, completed))
+        record.update(completed=completed, work_ns_per_request=ratio(work, completed),
+                      clock_reads_per_request=ratio(clock, completed))
     return record
 
 

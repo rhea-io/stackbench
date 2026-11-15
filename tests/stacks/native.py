@@ -165,10 +165,11 @@ NTCP_STATUS_SCHEMA = "ntcp-mux-status-v3"
 # (SO_LINGER on with a zero time: a reset, no TIME-WAIT); the nanoseconds inside epoll_waits and the part of
 # them in which nothing was ready (from an epoll_wait's first full drive to the one that found its events, or
 # to its timeout: on a busy-polled backend, DPDK, run time; on one with a descriptor, the loopback link, its
-# sleeps too); the drives with the flush budget (transmit only) and the full ones, and the full ones that
-# received no packet; and the owner thread's CPU time when the counts were taken (CLOCK_THREAD_CPUTIME_ID,
-# schedstat's run time), so that on DPDK its growth less spin_ns's is the owner's work. An epoll_wait that
-# returned events is a wake. In "received_per_drive", the full drives that returned a report by how many
+# sleeps too); the owner's CLOCK_MONOTONIC reads (clock_reads: at least one per drive, for its tick; the shim's
+# owner.rs Shim names the others); the drives with the flush budget (transmit only) and the full ones, and the
+# full ones that received no packet; and the owner thread's CPU time when the counts were taken
+# (CLOCK_THREAD_CPUTIME_ID, schedstat's run time), so that on DPDK its growth less spin_ns's is the owner's work.
+# An epoll_wait that returned events is a wake. In "received_per_drive", the full drives that returned a report by how many
 # frames they received from the backend (first, last: at most 64, a drive's receive budget), so that "0" is
 # polls_empty, and ntcp's counter "received" over the drives of the others is the mean of those that
 # received any (received_per_drive()).
@@ -177,7 +178,7 @@ NTCP_EVENT_BUCKETS = {"1": (1, 1), "2": (2, 2), "3": (3, 3), "4": (4, 4), "5-8":
 NTCP_RECEIVE_BUCKETS = {"0": (0, 0), "1": (1, 1), "2-3": (2, 3), "4-7": (4, 7), "8-15": (8, 15), "16-31": (16, 31),
                         "32-64": (32, 64)}
 NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "deferred_writes", "deferred_flushes", "aborts",
-                    "wait_ns", "spin_ns", "drives_flush", "drives_service", "polls_empty", "run_ns",
+                    "wait_ns", "spin_ns", "clock_reads", "drives_flush", "drives_service", "polls_empty", "run_ns",
                     "send_buffer_locks", "receive_buffer_locks", "buffer_refusals")
 # When the shim drives accepted writes onto the wire (its configuration's and status's "flush",
 # stacks/ntcp/src/config.rs Flush): the default, and the ntcp-immediate-flush diagnostic's, which the
@@ -979,7 +980,8 @@ def shim_counts(shim, whose):
     """<shim>, the shim counts of an owner (<whose>, for errors) in a status, checked: dict(<each of
     NTCP_SHIM_COUNTS>, events_per_wait={<each bucket of NTCP_EVENT_BUCKETS>: count},
     received_per_drive={<each bucket of NTCP_RECEIVE_BUCKETS>: count}), every count a non-negative integer,
-    epoll_waits the sum of the events buckets, spin_ns at most wait_ns, polls_empty at most drives_service and
+    epoll_waits the sum of the events buckets, spin_ns at most wait_ns, clock_reads at least the drives (each reads
+    the clock for its tick), polls_empty at most drives_service and
     the received buckets' "0", which they sum to at most drives_service. They are recorded, never judged."""
     # The residence diagnostic's record beside them is residence_record()'s.
     histograms = {"events_per_wait": NTCP_EVENT_BUCKETS, "received_per_drive": NTCP_RECEIVE_BUCKETS}
@@ -996,6 +998,8 @@ def shim_counts(shim, whose):
             f"{whose}: epoll_waits {shim['epoll_waits']} is not the sum of events_per_wait {events}")
     for part, whole in (("spin_ns", "wait_ns"), ("polls_empty", "drives_service")):
         require(shim[part] <= shim[whole], f"{whose}: {part} {shim[part]} exceeds {whole} {shim[whole]}")
+    drives = shim["drives_flush"] + shim["drives_service"]
+    require(shim["clock_reads"] >= drives, f"{whose}: clock_reads {shim['clock_reads']} are fewer than the drives {drives}")
     require(shim["polls_empty"] == received["0"],
             f"{whose}: polls_empty {shim['polls_empty']} is not received_per_drive's \"0\" {received['0']}")
     require(sum(received.values()) <= shim["drives_service"],
