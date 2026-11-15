@@ -194,6 +194,29 @@ NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "deferred_writes", "defe
                     "nodelay_failures")
 # The most established connections a shim's "connections" names per owner (owner.rs CONNECTIONS_LISTED).
 NTCP_CONNECTIONS_LISTED = 64
+# The shim's histograms of the drives by the frames each transmitted (stacks/ntcp/src/owner.rs TRANSMIT_BUCKETS: a TSO
+# aggregate counts its segments), one of the drives with the flush budget and one of the full drives; of the write calls
+# on a socket by the bytes they asked to write (WRITE_BYTE_BUCKETS: powers of two) and by their non-empty slices
+# (WRITE_SLICE_BUCKETS). Each bucket by its name: (first, last), last None for the open end.
+NTCP_TRANSMIT_BUCKETS = {**{str(n): (n, n) for n in range(9)}, "9-16": (9, 16), "17-32": (17, 32), "33-64": (33, 64),
+                         "65-128": (65, 128), "129+": (129, None)}
+NTCP_WRITE_BYTE_BUCKETS = {"0": (0, 0), **{f"{1 << (k - 1)}-{(1 << k) - 1}": (1 << (k - 1), (1 << k) - 1)
+                                           for k in range(1, 21)}, "1048576+": (1 << 20, None)}
+NTCP_WRITE_SLICE_BUCKETS = {"0": (0, 0), "1": (1, 1), "2": (2, 2), "3": (3, 3), "4": (4, 4), "5-8": (5, 8),
+                            "9-16": (9, 16), "17+": (17, None)}
+# A listed connection's "tcp" (stacks/ntcp/src/status.rs transport(), ntcp's TransportInfo): its state's name, flags,
+# counts, and RTTs that are None without a sample.
+NTCP_TRANSPORT_FLAGS = ("recovery", "loss", "delivered_segments_valid")
+NTCP_TRANSPORT_COUNTS = ("cwnd", "ssthresh", "mss", "max_send_window", "unacked", "sacked", "lost", "retransmitted",
+                         "total_retrans", "reordering_events", "rto_backoff", "rttvar_us", "rto_us", "notsent_bytes",
+                         "send_used", "send_capacity", "send_space", "receive_used", "receive_capacity",
+                         "buffer_charge", "busy_time_us", "rwnd_limited_us", "sndbuf_limited_us", "delivered_segments")
+NTCP_TRANSPORT_SAMPLES = ("rtt_us", "min_rtt_us")
+# Every histogram of the shim counts, by its buckets (shim_counts()).
+NTCP_SHIM_HISTOGRAMS = {"events_per_wait": NTCP_EVENT_BUCKETS, "received_per_drive": NTCP_RECEIVE_BUCKETS,
+                        "transmitted_per_flush_drive": NTCP_TRANSMIT_BUCKETS,
+                        "transmitted_per_service_drive": NTCP_TRANSMIT_BUCKETS,
+                        "write_bytes": NTCP_WRITE_BYTE_BUCKETS, "write_slices": NTCP_WRITE_SLICE_BUCKETS}
 # When the shim drives accepted writes onto the wire (its configuration's and status's "flush",
 # stacks/ntcp/src/config.rs Flush): the default, and the ntcp-immediate-flush diagnostic's, which the
 # configuration names (the default configuration names none). An immediate-flush owner defers no write.
@@ -1024,14 +1047,14 @@ def shim_counts(shim, whose):
     the received buckets' "0", which they sum to at most drives_service. They are recorded, never judged."""
     # The residence diagnostic's record beside them is residence_record()'s, the connections
     # shim_connections()'.
-    histograms = {"events_per_wait": NTCP_EVENT_BUCKETS, "received_per_drive": NTCP_RECEIVE_BUCKETS}
+    histograms = NTCP_SHIM_HISTOGRAMS
     require(isinstance(shim, dict) and set(shim) - {"residence", "connections"} == {*NTCP_SHIM_COUNTS, *histograms},
             f"{whose}: shim counts {shim!r} are not {[*NTCP_SHIM_COUNTS, *histograms]}")
     for name, buckets in histograms.items():
         require(isinstance(shim[name], dict) and set(shim[name]) == set(buckets),
                 f"{whose}: {name} {shim[name]!r} has not the buckets {list(buckets)}")
     events, received = shim["events_per_wait"], shim["received_per_drive"]
-    counts = [shim[name] for name in NTCP_SHIM_COUNTS] + list(events.values()) + list(received.values())
+    counts = [shim[name] for name in NTCP_SHIM_COUNTS] + [c for name in histograms for c in shim[name].values()]
     require(all(isinstance(c, int) and not isinstance(c, bool) and c >= 0 for c in counts),
             f"{whose}: shim counts {shim!r} are not all non-negative integers")
     require(shim["epoll_waits"] == sum(events.values()),
@@ -1044,16 +1067,21 @@ def shim_counts(shim, whose):
             f"{whose}: polls_empty {shim['polls_empty']} is not received_per_drive's \"0\" {received['0']}")
     require(sum(received.values()) <= shim["drives_service"],
             f"{whose}: received_per_drive {received} counts more drives than drives_service {shim['drives_service']}")
+    for name, drives in (("transmitted_per_flush_drive", "drives_flush"),
+                         ("transmitted_per_service_drive", "drives_service")):
+        require(sum(shim[name].values()) <= shim[drives],
+                f"{whose}: {name} {shim[name]} counts more drives than {drives} {shim[drives]}")
     return dict({name: shim[name] for name in NTCP_SHIM_COUNTS},
-                events_per_wait={bucket: events[bucket] for bucket in NTCP_EVENT_BUCKETS},
-                received_per_drive={bucket: received[bucket] for bucket in NTCP_RECEIVE_BUCKETS})
+                **{name: {bucket: shim[name][bucket] for bucket in buckets} for name, buckets in histograms.items()})
 
 
 def shim_connections(shim, whose):
     """<shim>'s "connections", the established connections of an owner (<whose>, for errors) when its
     shim counts were taken, checked: dict(open=, nagle= those with TCP_NODELAY off, listed=[dict(local=,
-    peer=, nodelay=)], the first NTCP_CONNECTIONS_LISTED by descriptor, each address "a.b.c.d:port" or None),
-    None for a shim that names none (before stackbench's ntcp-mux recorded them). Recorded, never judged."""
+    peer=, nodelay=[, tcp=])], the first NTCP_CONNECTIONS_LISTED by descriptor, each address "a.b.c.d:port" or
+    None, "tcp" its TCP state (transport(): since ntcp 2ebe2dd), or dict(error=) where ntcp refused to read it),
+    None for a shim that names none (before stackbench's ntcp-mux recorded them). Recorded; transport_errors()
+    names the errors."""
     if "connections" not in shim:
         return None
     taken = shim["connections"]
@@ -1065,12 +1093,39 @@ def shim_connections(shim, whose):
             f"{NTCP_CONNECTIONS_LISTED} of them listed")
     address = lambda a: a is None or isinstance(a, str) and re.fullmatch(r"\d+\.\d+\.\d+\.\d+:\d+", a)
     for entry in taken["listed"]:
-        require(isinstance(entry, dict) and set(entry) == {"local", "peer", "nodelay"} and address(entry["local"])
-                and address(entry["peer"]) and isinstance(entry["nodelay"], bool),
+        require(isinstance(entry, dict) and set(entry) - {"tcp"} == {"local", "peer", "nodelay"}
+                and address(entry["local"]) and address(entry["peer"]) and isinstance(entry["nodelay"], bool),
                 f"{whose}: a listed connection {entry!r} is not local, peer and nodelay")
+        if "tcp" in entry:
+            transport(entry["tcp"], f"{whose}: listed connection {entry['local']} -> {entry['peer']}")
     require(sum(not entry["nodelay"] for entry in taken["listed"]) <= taken["nagle"],
             f"{whose}: connections lists more with TCP_NODELAY off than nagle {taken['nagle']}")
     return dict(open=taken["open"], nagle=taken["nagle"], listed=[dict(entry) for entry in taken["listed"]])
+
+
+def transport(tcp, whose):
+    """<tcp>, a listed connection's TCP state (<whose>, for errors), checked: its state's name, the flags
+    NTCP_TRANSPORT_FLAGS, the non-negative NTCP_TRANSPORT_COUNTS and NTCP_TRANSPORT_SAMPLES (None without a
+    sample); or dict(error=) where ntcp refused to read it."""
+    if isinstance(tcp, dict) and set(tcp) == {"error"}:
+        require(isinstance(tcp["error"], str) and tcp["error"], f"{whose}: tcp error {tcp['error']!r} is no message")
+        return dict(tcp)
+    keys = {"state", *NTCP_TRANSPORT_FLAGS, *NTCP_TRANSPORT_COUNTS, *NTCP_TRANSPORT_SAMPLES}
+    count = lambda n: isinstance(n, int) and not isinstance(n, bool) and n >= 0
+    require(isinstance(tcp, dict) and set(tcp) == keys and isinstance(tcp["state"], str) and tcp["state"]
+            and all(isinstance(tcp[k], bool) for k in NTCP_TRANSPORT_FLAGS)
+            and all(count(tcp[k]) for k in NTCP_TRANSPORT_COUNTS)
+            and all(tcp[k] is None or count(tcp[k]) for k in NTCP_TRANSPORT_SAMPLES),
+            f"{whose}: tcp {tcp!r} is not {sorted(keys)} with a state, flags and counts")
+    return dict(tcp)
+
+
+def transport_errors(connections, whose):
+    """The problems of <connections> (shim_connections()'s, of <whose>; None names none): each listed
+    connection whose TCP state ntcp refused to read (InvalidHandle: the shim lists one ntcp no longer has)."""
+    return [f"{whose}: ntcp refused the TCP state of listed connection {entry['local']} -> {entry['peer']}: "
+            f"{entry['tcp']['error']}" for entry in (connections or {}).get("listed", ())
+            if "error" in entry.get("tcp", {})]
 
 
 def received_per_drive(received, buckets):

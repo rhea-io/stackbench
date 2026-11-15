@@ -74,6 +74,13 @@ NTCP_RESIDENCE_MODEL; summed: the M/D/1 p99 of all owners' requests). With it, e
 interrupts (/proc/interrupts LOC) and steal time (/proc/stat steal, USER_HZ ticks and microseconds) grown over the
 window are the window's "vcpus" (vcpu_counts()); the host puts each beside its vCPU's CPU in the window's intrusion
 (harness.measure.guest_beside()).
+Each window also takes a snapshot halfway through its run (the case's measure "window" over 2,
+NtcpCounters.mid_snapshot(), in a thread of the observer's): per owner its listed connections with
+their TCP state then ("connections_mid", while Xylem's connections are open; the end snapshot comes
+after they closed), and the window's shim histograms summed over the owners ("histograms": drives by
+the frames they transmitted, write calls by bytes and slices). An owner that does not answer the
+mid snapshot, or a listed connection whose TCP state ntcp refused to read (in any snapshot), is a
+problem of the point.
 Beside it, per owner, its connections as computed and its own-flow frames (received -
 handed_off + handoffs_received): an owner with connections but no frames of its own, or
 none but more than ARP_ALLOWANCE frames, is flagged.
@@ -85,6 +92,7 @@ import os
 from pathlib import Path
 import re
 from signal import SIGKILL
+import threading
 import time
 
 import load
@@ -121,6 +129,8 @@ LIMITED = stack_native.LIMITED_COUNTERS
 GAUGES = ("time_wait_connections", "retained_input", "buffer_bytes")
 GROUP = stack_native.GROUP_COUNTERS
 SNAPSHOT_POLL = 0.02
+# How long end() waits for a mid-window snapshot that already began, beyond its own bound.
+MID_GRACE_SECONDS = 5
 # The socket-mux owner threads of Manticore (comm owner_<k>) and TF Serving's owner core (tfs_owner_<k>), and the
 # share of a window one must have run to count as active in its placement.
 OWNER_THREAD = re.compile(r"(?:tfs_)?owner_\d+")
@@ -670,6 +680,46 @@ def receive(owners):
     return stack_native.received_per_drive(sum(row["counters"]["received"] for row in owners), buckets)
 
 
+class Later:
+    """`task` run in a thread `delay` seconds from now, unless finish() comes first."""
+
+    def __init__(self, delay, task):
+        self.task, self.result, self.error = task, None, None
+        self.cancelled = threading.Event()
+        self.thread = threading.Thread(target=self.run, args=(delay,), daemon=True)
+        self.thread.start()
+
+    def run(self, delay):
+        if self.cancelled.wait(delay):
+            return
+        try:
+            self.result = self.task()
+        except Exception as error:  # re-raised by finish()
+            self.error = error
+
+    def finish(self, timeout):
+        """The task's result, None if it had not begun; its error re-raised. One that outlives `timeout` fails."""
+        self.cancelled.set()
+        self.thread.join(timeout)
+        require(not self.thread.is_alive(), f"a mid-window snapshot outlived {timeout} s")
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+def histograms(owners):
+    """The shim histograms (stack_native.NTCP_SHIM_HISTOGRAMS but events and received, which the owners'
+    rows keep) grown over a window, summed over the owners whose rows are `owners` ({owner: row}, None for an
+    owner without both snapshots); None where an owner's is unknown."""
+    rows = list(owners.values())
+    names = [name for name in stack_native.NTCP_SHIM_HISTOGRAMS if name not in ("events_per_wait",
+                                                                                 "received_per_drive")]
+    if not rows or None in rows:
+        return None
+    return {name: {bucket: sum(row["shim"][name][bucket] for row in rows)
+                   for bucket in stack_native.NTCP_SHIM_HISTOGRAMS[name]} for name in names}
+
+
 def nodelay(owners):
     """TCP_NODELAY over a window of the owners whose rows are `owners` ({owner: row}, None for an owner without
     both snapshots): the connections accepted and connects established with it off and the set_nodelay calls
@@ -698,8 +748,8 @@ class NtcpCounters(load.StackHook):
     LEAST_EVENTS = 4
     key = "stack"
 
-    def __init__(self, observer, sleep=time.sleep):
-        self.observer, self.sleep = observer, sleep
+    def __init__(self, observer, sleep=time.sleep, later=Later):
+        self.observer, self.sleep, self.later = observer, sleep, later
 
     def snapshot(self, ctx, window, phase):
         token = f"{ctx.case['name']}-{window}-{phase}"
@@ -717,15 +767,32 @@ class NtcpCounters(load.StackHook):
         return taken
 
     def begin(self, ctx, window):
-        return self.snapshot(ctx, window, "begin")
+        taken = self.snapshot(ctx, window, "begin")
+        seconds = (ctx.config.get("measure") or {}).get("window")
+        if taken is not None and seconds:
+            taken["mid"] = self.later(seconds / 2, lambda: self.snapshot(ctx, window, "mid"))
+        return taken
+
+    def mid_snapshot(self, state, problems):
+        """The mid-window snapshot begin() scheduled in `state` (None where it took none or the run ended
+        first), its unanswered owners a problem."""
+        later = state.pop("mid", None) if state is not None else None
+        if later is None:
+            return None
+        taken = later.finish(stack_native.NTCP_SNAPSHOT_SECONDS + MID_GRACE_SECONDS)
+        if taken is not None:
+            problems += [f"ntcp owner {owner} did not answer the counter snapshot halfway through the window in "
+                         f"{stack_native.NTCP_SNAPSHOT_SECONDS} s" for owner in taken["unanswered"]]
+        return taken
 
     def end(self, ctx, window, state):
+        problems = []
+        mid = self.mid_snapshot(state, problems)
         last = self.snapshot(ctx, window, "end")
         if state is None and last is None:
-            return dict(snapshots=None), []
-        problems = []
+            return dict(snapshots=None), problems
         if state is None or last is None:
-            return dict(snapshots=None), [f"the ntcp status was {'not ' if state is None else ''}written at the "
+            return dict(snapshots=None), problems + [f"the ntcp status was {'not ' if state is None else ''}written at the "
                                           f"window's beginning and {'not ' if last is None else ''}at its end"]
         for phase, taken in (("beginning", state), ("end", last)):
             problems += [f"ntcp owner {owner} did not answer the counter snapshot at the window's {phase} in "
@@ -755,26 +822,32 @@ class NtcpCounters(load.StackHook):
                          for name, count in refusals.items() if count > 0]
             shims = [stack_native.shim_counts(taken["shim"], f"ntcp owner {owner}'s {phase} snapshot")
                      for phase, taken in (("beginning", old), ("end", new))]
-            histograms = ("events_per_wait", "received_per_drive")
-            shim = deltas(*[{k: v for k, v in s.items() if k not in histograms} for s in shims], "shim",
+            named = stack_native.NTCP_SHIM_HISTOGRAMS
+            shim = deltas(*[{k: v for k, v in s.items() if k not in named} for s in shims], "shim",
                           owner, notes)
-            for name in histograms:
+            for name in named:
                 shim[name] = deltas(*[s[name] for s in shims], f"shim {name}", owner, notes)
             shim["events_4_plus"] = stack_native.events_at_least(shim["events_per_wait"], self.LEAST_EVENTS)
             connections = stack_native.shim_connections(new["shim"], f"ntcp owner {owner}'s end snapshot")
+            problems += stack_native.transport_errors(connections, f"ntcp owner {owner}'s end snapshot")
+            middle = (mid or {}).get("answers", {}).get(owner)
+            connections_mid = None if middle is None else stack_native.shim_connections(
+                middle["shim"], f"ntcp owner {owner}'s mid-window snapshot")
+            problems += stack_native.transport_errors(connections_mid, f"ntcp owner {owner}'s mid-window snapshot")
             owners[str(owner)] = dict(counters=counters, gauges=gauges, refusals=refusals, drops=drops, shim=shim,
                                       cost=cost([shim]), receive=receive([dict(counters=counters, shim=shim)]),
-                                      connections=connections)
+                                      connections=connections, connections_mid=connections_mid)
             residences[str(owner)] = self.residence(ctx, owner, old, new, shim, problems)
         snapshots = {phase: {k: v for k, v in taken.items() if k not in ("answers", "vcpus")}
                      for phase, taken in (("begin", state), ("end", last))}
+        snapshots["mid"] = None if mid is None else {k: v for k, v in mid.items() if k not in ("answers", "vcpus")}
         memory = self.memory(state, last, owners, problems)
         summed = stack_native.drop_summed([None if row is None else row["drops"] for row in owners.values()])
         drops = dict(summed=summed, notes=drop_notes)
         both = {owner: row["counters"] for owner, row in owners.items() if row is not None}
         buffers = stack_native.buffer_shortages({int(o): c for o, c in both.items()}, "the window's growth")
         fields = dict(snapshots=snapshots, owners=owners, memory=memory, shim_notes=notes, buffers=buffers,
-                      nodelay=nodelay(owners),
+                      nodelay=nodelay(owners), histograms=histograms(owners),
                       discarded_definition=stack_native.DISCARDED_DEFINITION, drops=drops,
                       plausibility=plausibility(owners, *self.observer.placements.get(window, (None, "not observed"))))
         if ctx.native.get("residence"):

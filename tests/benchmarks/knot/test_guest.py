@@ -26,6 +26,9 @@ import plugin
 import stacks
 
 HERE = Path(__file__).resolve().parent
+# The ntcp shim's transmit and write histograms, all zero.
+QUIET_HISTOGRAMS = {name: dict.fromkeys(buckets, 0) for name, buckets in stacks.native.NTCP_SHIM_HISTOGRAMS.items()
+                    if name not in ("events_per_wait", "received_per_drive")}
 DIAGNOSTIC = "Knot worker lifecycle failed: start/join=-22 network=0"
 CONFIG = dict(idle_ms=700, max_clients=16, churn=0, churn_seconds=600, client_seconds=120, stop_seconds=20, build=None)
 HOST = plugins.load("knot")
@@ -303,7 +306,8 @@ def ntcp_status(owners, state="running", listening=lambda owner: [5353], token=N
     if shim is None:
         shim = dict({name: 0 for name in stacks.native.NTCP_SHIM_COUNTS},
                     events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS},
-                    received_per_drive={bucket: 0 for bucket in stacks.native.NTCP_RECEIVE_BUCKETS})
+                    received_per_drive={bucket: 0 for bucket in stacks.native.NTCP_RECEIVE_BUCKETS},
+                    **QUIET_HISTOGRAMS)
     def member(owner):
         found = dict(COUNTERS, **counters(owner))
         finished = state == "finished"
@@ -509,7 +513,8 @@ class MeasureTest(unittest.TestCase):
         idle = {name: 0 for name in stacks.native.NTCP_SHIM_COUNTS}
         self.ctx.native["flush"] = stacks.native.NTCP_IMMEDIATE
         self.gate_shim = dict(idle, events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS},
-                              received_per_drive={bucket: 0 for bucket in stacks.native.NTCP_RECEIVE_BUCKETS})
+                              received_per_drive={bucket: 0 for bucket in stacks.native.NTCP_RECEIVE_BUCKETS},
+                              **QUIET_HISTOGRAMS)
         self.assertEqual(self.run_measure(), [])
         self.assertEqual(len(self.launches), 1)
         # an immediate-flush owner that deferred writes fails it
@@ -517,7 +522,8 @@ class MeasureTest(unittest.TestCase):
         self.ctx.native["flush"] = stacks.native.NTCP_IMMEDIATE
         self.gate_shim = dict(idle, deferred_writes=2,
                               events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS},
-                              received_per_drive={bucket: 0 for bucket in stacks.native.NTCP_RECEIVE_BUCKETS})
+                              received_per_drive={bucket: 0 for bucket in stacks.native.NTCP_RECEIVE_BUCKETS},
+                              **QUIET_HISTOGRAMS)
         self.assertEqual(self.run_measure(), [f"the gate's launch: ntcp owner {o}: 2 writes deferred with flush "
                                               "'immediate'" for o in range(4)])
         self.assertEqual(self.launches, [])

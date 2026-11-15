@@ -609,7 +609,12 @@ def shim(events=None, received=None, **counts):
     received = dict({bucket: 0 for bucket in native.NTCP_RECEIVE_BUCKETS}, **{"0": counts.get("polls_empty", 0)},
                     **(received or {}))
     quiet = dict(dict.fromkeys(native.NTCP_SHIM_COUNTS, 0), epoll_waits=sum(events.values()))
-    return dict(quiet, events_per_wait=events, received_per_drive=received, **counts)
+    return dict(quiet, events_per_wait=events, received_per_drive=received, **QUIET_HISTOGRAMS, **counts)
+
+
+# The shim's other histograms, all zero (stacks/ntcp/src/owner.rs TRANSMIT_BUCKETS and the write buckets).
+QUIET_HISTOGRAMS = {name: dict.fromkeys(buckets, 0) for name, buckets in native.NTCP_SHIM_HISTOGRAMS.items()
+                    if name not in ("events_per_wait", "received_per_drive")}
 
 
 def drops(**counts):
@@ -1245,7 +1250,7 @@ class StatusFileTest(unittest.TestCase):
                                       events_per_wait={"1": 40, "2": 0, "3": 0, "4": 2, "5-8": 3, "9-16": 0,
                                                        "17+": 1},
                                       received_per_drive={"0": 60, "1": 9, "2-3": 6, "4-7": 0, "8-15": 0,
-                                                          "16-31": 0, "32-64": 4}))
+                                                          "16-31": 0, "32-64": 4}, **QUIET_HISTOGRAMS))
         self.assertEqual(list(parsed["events_per_wait"]), list(native.NTCP_EVENT_BUCKETS))
         self.assertEqual(list(parsed["received_per_drive"]), list(native.NTCP_RECEIVE_BUCKETS))
         # the epoll_waits that returned at least 4 (ntcp's 1 / 2 / 3 / >=4) or 5 events
@@ -1275,6 +1280,15 @@ class StatusFileTest(unittest.TestCase):
                             (dict(counts, polls_empty=59), 'polls_empty 59 is not received_per_drive\'s "0" 60'),
                             # no more drives received than ran
                             (dict(counts, received_per_drive=dict(counts["received_per_drive"], **{"8-15": 2})),
+                             "counts more drives than drives_service 80"),
+                            # a shim before the transmit and write histograms has none of them
+                            ({k: v for k, v in counts.items() if k != "write_slices"}, "are not"),
+                            (dict(counts, write_bytes={"0": 0}), "write_bytes .* has not the buckets"),
+                            # no more drives transmitted than ran, of either kind
+                            (dict(counts, transmitted_per_flush_drive=dict(QUIET_HISTOGRAMS[
+                                "transmitted_per_flush_drive"], **{"3": 51})), "counts more drives than drives_flush 50"),
+                            (dict(counts, transmitted_per_service_drive=dict(QUIET_HISTOGRAMS[
+                                "transmitted_per_service_drive"], **{"0": 81})),
                              "counts more drives than drives_service 80")):
             with self.subTest(why=why), self.assertRaisesRegex(stacks.StackError, f"owner 0: .*{why}"):
                 native.shim_counts(broken, "owner 0")

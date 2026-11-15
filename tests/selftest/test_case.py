@@ -227,7 +227,13 @@ shim = dict(epoll_waits=3, empty_epoll_waits=1, deferred_writes=deferred, deferr
             connections=dict(open=1, nagle=0, listed=[dict(local="198.18.0.1:7007", peer="198.18.0.2:40000",
                                                            nodelay=True)]),
             events_per_wait={"1": 2, "2": 0, "3": 0, "4": 1, "5-8": 0, "9-16": 0, "17+": 0},
-            received_per_drive={"0": 2, "1": 1, "2-3": 1, "4-7": 0, "8-15": 0, "16-31": 0, "32-64": 0})
+            received_per_drive={"0": 2, "1": 1, "2-3": 1, "4-7": 0, "8-15": 0, "16-31": 0, "32-64": 0},
+            transmitted_per_flush_drive=dict.fromkeys([*map(str, range(9)), "9-16", "17-32", "33-64", "65-128",
+                                                       "129+"], 0),
+            transmitted_per_service_drive=dict.fromkeys([*map(str, range(9)), "9-16", "17-32", "33-64", "65-128",
+                                                         "129+"], 0),
+            write_bytes=dict.fromkeys(["0", *(f"{1 << (k - 1)}-{(1 << k) - 1}" for k in range(1, 21)), "1048576+"], 0),
+            write_slices=dict.fromkeys(["0", "1", "2", "3", "4", "5-8", "9-16", "17+"], 0))
 if residence:
     shim["residence"] = record
 # Keys sorted, as the shim's serde_json writes them.
@@ -1337,7 +1343,10 @@ class MeasureTest(CaseTestBase):
         self.assertIs(counters.observer, observer)
         fields, problems = fake.window
         self.assertEqual(problems, [])
-        self.assertEqual({phase: s["unanswered"] for phase, s in fields["snapshots"].items()}, dict(begin=[], end=[]))
+        self.assertEqual({phase: s["unanswered"] for phase, s in fields["snapshots"].items() if s is not None},
+                         dict(begin=[], end=[]))
+        # the fake's windows end before their middle: no mid-window snapshot was taken
+        self.assertIsNone(fields["snapshots"]["mid"])
         self.assertEqual(fields["owners"]["3"]["counters"], {name: 0 for name in COUNTERS
                                                              if name not in (*case.observe.GAUGES,
                                                                              *case.observe.GROUP,

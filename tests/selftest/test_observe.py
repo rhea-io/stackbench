@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -273,7 +274,9 @@ class Owners:
         self.refusals = {o: dict(eaddrnotavail=0, emfile=0, enomem=0) for o in range(owners)}
         self.shims = {o: dict(dict.fromkeys(native.NTCP_SHIM_COUNTS, 0),
                               events_per_wait=dict.fromkeys(native.NTCP_EVENT_BUCKETS, 0),
-                              received_per_drive=dict.fromkeys(native.NTCP_RECEIVE_BUCKETS, 0))
+                              received_per_drive=dict.fromkeys(native.NTCP_RECEIVE_BUCKETS, 0),
+                              **{name: dict.fromkeys(buckets, 0) for name, buckets in native.NTCP_SHIM_HISTOGRAMS.items()
+                                 if name not in ("events_per_wait", "received_per_drive")})
                       for o in range(owners)}
         if residence:
             for shim in self.shims.values():
@@ -326,9 +329,15 @@ class Owners:
                         shim["events_per_wait"][name] += step
                         shim["epoll_waits"] += step
                         continue
-                    if name == "received_per_drive":
+                    if name in native.NTCP_SHIM_HISTOGRAMS:
+                        # a histogram ({bucket: per answer}); a drive by its frames counts as a drive too
                         for bucket, drives in step.items():
                             shim[name][bucket] += drives
+                        kind = dict(transmitted_per_flush_drive="drives_flush",
+                                    transmitted_per_service_drive="drives_service").get(name)
+                        if kind:
+                            shim[kind] += sum(step.values())
+                            shim["clock_reads"] += sum(step.values())
                         continue
                     if name in native.NTCP_DROP_REASONS:
                         # a discard counts in discarded too
@@ -364,7 +373,7 @@ class HooksTest(unittest.TestCase):
         self.status = self.tmp / native.NTCP_STATUS
         self.ctx = SimpleNamespace(case=dict(name="v-4"), cpus=cpus, work=self.tmp, client_namespace="client-ns",
                                    server_address="198.18.0.1", server=SimpleNamespace(proc=None),
-                                   native=dict(status=str(self.status)))
+                                   native=dict(status=str(self.status)), config={})
 
     def observe(self, system, window="w", during=None):
         observer = observe.Observer(system, CLIENT_PCI)
@@ -736,9 +745,9 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(system.signals, [9])
         self.assertEqual(problems, ["ss in the client namespace outlived its bound: ss: errors\n"])
 
-    def hooks(self, owners, system=None):
+    def hooks(self, owners, system=None, later=None):
         observer = observe.Observer(system or FakeSystem(self.tmp, [7]), CLIENT_PCI)
-        return [observe.NtcpCounters(observer, owners.poll), observer]
+        return [observe.NtcpCounters(observer, owners.poll, later or observe.Later), observer]
 
     def window(self, hooks, window="w"):
         states = [hook.begin(self.ctx, window) for hook in hooks]
@@ -1055,7 +1064,9 @@ class HooksTest(unittest.TestCase):
 
     def test_shim_counts_over_a_window_are_recorded_only(self):
         quiet = dict(dict.fromkeys(native.NTCP_SHIM_COUNTS, 0), events_per_wait=dict.fromkeys(native.NTCP_EVENT_BUCKETS, 0),
-                     received_per_drive=dict.fromkeys(native.NTCP_RECEIVE_BUCKETS, 0), events_4_plus=0)
+                     received_per_drive=dict.fromkeys(native.NTCP_RECEIVE_BUCKETS, 0), events_4_plus=0,
+                     **{name: dict.fromkeys(buckets, 0) for name, buckets in native.NTCP_SHIM_HISTOGRAMS.items()
+                        if name not in ("events_per_wait", "received_per_drive")})
         growth = {0: {"1": 30, "2": 4, "4": 2, "5-8": 1, "17+": 1, "empty_epoll_waits": 3, "deferred_writes": 12,
                       "deferred_flushes": 5, "aborts": 7}, 2: {"3": 2, "deferred_writes": 5}}
         owners = Owners(self.status, growth=growth)
@@ -1078,6 +1089,82 @@ class HooksTest(unittest.TestCase):
         owners.shims[3]["epoll_waits"] += 1
         with self.assertRaisesRegex(stacks.StackError, "ntcp owner 3.s beginning snapshot: epoll_waits 1 is not the sum"):
             self.window(self.hooks(owners), "w3")
+
+    def test_a_mid_window_snapshot_lists_each_owners_connections_with_their_tcp_state(self):
+        tcp = dict(dict.fromkeys(native.NTCP_TRANSPORT_COUNTS, 3), state="Established", recovery=False, loss=False,
+                   delivered_segments_valid=True, rtt_us=41, min_rtt_us=None)
+        growth = {1: dict(transmitted_per_flush_drive={"1": 4, "3": 2}, transmitted_per_service_drive={"0": 5},
+                          write_bytes={"4096-8191": 6}, write_slices={"2": 6}),
+                  2: dict(transmitted_per_flush_drive={"3": 1})}
+        owners = Owners(self.status, growth=growth)
+        for owner in range(4):
+            owners.shims[owner]["connections"] = dict(open=0, nagle=0, listed=[])
+        listed = [dict(local="198.18.0.1:4420", peer="198.18.0.2:40000", nodelay=True, tcp=tcp)]
+        owners.shims[1]["connections"] = dict(open=1, nagle=0, listed=listed)
+        delays = []
+
+        class Now:
+            """The task at once, as if its delay had passed."""
+
+            def __init__(self, delay, task):
+                delays.append(delay)
+                self.result = task()
+
+            def finish(self, timeout):
+                return self.result
+
+        self.ctx.config = dict(measure=dict(window=30))
+        _, (fields, problems) = self.window(self.hooks(owners, later=Now))
+        self.assertEqual((problems, delays), ([], [15.0]))
+        self.assertEqual(fields["snapshots"]["mid"], dict(token="v-4-w-mid", unanswered=[],
+                                                          seconds=fields["snapshots"]["mid"]["seconds"]))
+        self.assertEqual(fields["owners"]["1"]["connections_mid"], dict(open=1, nagle=0, listed=listed))
+        self.assertEqual(fields["owners"]["0"]["connections_mid"], dict(open=0, nagle=0, listed=[]))
+        # the window's histograms grew by two answers each (mid and end), summed over the owners
+        transmit = dict.fromkeys(native.NTCP_TRANSMIT_BUCKETS, 0)
+        self.assertEqual(fields["histograms"]["transmitted_per_flush_drive"], dict(transmit, **{"1": 8, "3": 6}))
+        self.assertEqual(fields["histograms"]["transmitted_per_service_drive"], dict(transmit, **{"0": 10}))
+        self.assertEqual(fields["histograms"]["write_bytes"]["4096-8191"], 12)
+        self.assertEqual(fields["histograms"]["write_slices"], dict(dict.fromkeys(native.NTCP_WRITE_SLICE_BUCKETS, 0),
+                                                                    **{"2": 12}))
+        self.assertEqual(fields["owners"]["1"]["shim"]["drives_flush"], 12)
+        # a listed connection whose TCP state ntcp refused to read is a problem, at the middle and at the end
+        owners.shims[1]["connections"]["listed"] = [dict(listed[0], tcp=dict(error="InvalidHandle"))]
+        _, (fields, problems) = self.window(self.hooks(owners, later=Now), "w2")
+        self.assertEqual(problems, [f"ntcp owner 1's {phase} snapshot: ntcp refused the TCP state of listed connection "
+                                    f"198.18.0.1:4420 -> 198.18.0.2:40000: InvalidHandle"
+                                    for phase in ("end", "mid-window")])
+        # an owner that does not answer it is a problem; malformed TCP state is refused
+        owners.answering = {0, 1, 2}
+        _, (fields, problems) = self.window(self.hooks(owners, later=Now), "w3")
+        self.assertIn("ntcp owner 3 did not answer the counter snapshot halfway through the window in "
+                      f"{native.NTCP_SNAPSHOT_SECONDS} s", problems)
+        owners.answering = {0, 1, 2, 3}
+        owners.shims[1]["connections"]["listed"] = [dict(listed[0], tcp=dict(tcp, cwnd=-1))]
+        with self.assertRaisesRegex(stacks.StackError, "listed connection .* is not .* with a state, flags and counts"):
+            self.window(self.hooks(owners, later=Now), "w4")
+        # without a measured window's length, no mid snapshot
+        self.ctx.config = {}
+        owners.shims[1]["connections"]["listed"] = listed
+        _, (fields, problems) = self.window(self.hooks(owners, later=Now), "w5")
+        self.assertEqual((problems, fields["snapshots"]["mid"], fields["owners"]["1"]["connections_mid"]),
+                         ([], None, None))
+
+    def test_the_mid_window_snapshot_runs_later_in_a_thread_and_not_once_cancelled(self):
+        ran = []
+        later = observe.Later(0.05, lambda: ran.append(1) or "taken")
+        time.sleep(0.5)
+        self.assertEqual((later.finish(1), ran), ("taken", [1]))
+        cancelled = observe.Later(60, lambda: ran.append(2))
+        self.assertIsNone(cancelled.finish(1))
+        self.assertEqual(ran, [1])
+
+        def failing():
+            raise ValueError("the status went away")
+        broken = observe.Later(0, failing)
+        time.sleep(0.2)
+        with self.assertRaisesRegex(ValueError, "the status went away"):
+            broken.finish(1)
 
     def test_each_owners_connections_and_the_windows_nodelay_are_recorded_only(self):
         growth = {1: dict(accepted_nodelay=2, accepted_nagle=1, nodelay_calls=3, nodelay_failures=1),
