@@ -178,14 +178,22 @@ NTCP_STATUS_SCHEMA = "ntcp-mux-status-v3"
 # An epoll_wait that returned events is a wake. In "received_per_drive", the full drives that returned a report by how many
 # frames they received from the backend (first, last: at most 64, a drive's receive budget), so that "0" is
 # polls_empty, and ntcp's counter "received" over the drives of the others is the mean of those that
-# received any (received_per_drive()).
+# received any (received_per_drive()). TCP_NODELAY (stacks/ntcp/src/owner.rs): the connections accepted with it
+# on (from their listener) and off (Nagle holds their sub-MSS tails), the connects established with it on and
+# off, the calls of ntcp's set_nodelay and those ntcp refused (an accept or connect it refuses fails with the
+# errno). Beside the counts, a shim at this stackbench's ntcp-mux names its established connections when the
+# counts were taken ("connections", shim_connections()): no count.
 NTCP_EVENT_BUCKETS = {"1": (1, 1), "2": (2, 2), "3": (3, 3), "4": (4, 4), "5-8": (5, 8), "9-16": (9, 16),
                       "17+": (17, None)}
 NTCP_RECEIVE_BUCKETS = {"0": (0, 0), "1": (1, 1), "2-3": (2, 3), "4-7": (4, 7), "8-15": (8, 15), "16-31": (16, 31),
                         "32-64": (32, 64)}
 NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "deferred_writes", "deferred_flushes", "aborts",
                     "wait_ns", "spin_ns", "clock_reads", "drives_flush", "drives_service", "polls_empty", "run_ns",
-                    "send_buffer_locks", "receive_buffer_locks", "buffer_refusals", "readable_after_flush_only")
+                    "send_buffer_locks", "receive_buffer_locks", "buffer_refusals", "readable_after_flush_only",
+                    "accepted_nodelay", "accepted_nagle", "connected_nodelay", "connected_nagle", "nodelay_calls",
+                    "nodelay_failures")
+# The most established connections a shim's "connections" names per owner (owner.rs CONNECTIONS_LISTED).
+NTCP_CONNECTIONS_LISTED = 64
 # When the shim drives accepted writes onto the wire (its configuration's and status's "flush",
 # stacks/ntcp/src/config.rs Flush): the default, and the ntcp-immediate-flush diagnostic's, which the
 # configuration names (the default configuration names none). An immediate-flush owner defers no write.
@@ -1014,9 +1022,10 @@ def shim_counts(shim, whose):
     epoll_waits the sum of the events buckets, spin_ns at most wait_ns, clock_reads at least the drives (each reads
     the clock for its tick), polls_empty at most drives_service and
     the received buckets' "0", which they sum to at most drives_service. They are recorded, never judged."""
-    # The residence diagnostic's record beside them is residence_record()'s.
+    # The residence diagnostic's record beside them is residence_record()'s, the connections
+    # shim_connections()'.
     histograms = {"events_per_wait": NTCP_EVENT_BUCKETS, "received_per_drive": NTCP_RECEIVE_BUCKETS}
-    require(isinstance(shim, dict) and set(shim) - {"residence"} == {*NTCP_SHIM_COUNTS, *histograms},
+    require(isinstance(shim, dict) and set(shim) - {"residence", "connections"} == {*NTCP_SHIM_COUNTS, *histograms},
             f"{whose}: shim counts {shim!r} are not {[*NTCP_SHIM_COUNTS, *histograms]}")
     for name, buckets in histograms.items():
         require(isinstance(shim[name], dict) and set(shim[name]) == set(buckets),
@@ -1038,6 +1047,30 @@ def shim_counts(shim, whose):
     return dict({name: shim[name] for name in NTCP_SHIM_COUNTS},
                 events_per_wait={bucket: events[bucket] for bucket in NTCP_EVENT_BUCKETS},
                 received_per_drive={bucket: received[bucket] for bucket in NTCP_RECEIVE_BUCKETS})
+
+
+def shim_connections(shim, whose):
+    """<shim>'s "connections", the established connections of an owner (<whose>, for errors) when its
+    shim counts were taken, checked: dict(open=, nagle= those with TCP_NODELAY off, listed=[dict(local=,
+    peer=, nodelay=)], the first NTCP_CONNECTIONS_LISTED by descriptor, each address "a.b.c.d:port" or None),
+    None for a shim that names none (before stackbench's ntcp-mux recorded them). Recorded, never judged."""
+    if "connections" not in shim:
+        return None
+    taken = shim["connections"]
+    count = lambda n: isinstance(n, int) and not isinstance(n, bool) and n >= 0
+    require(isinstance(taken, dict) and set(taken) == {"open", "nagle", "listed"} and count(taken["open"])
+            and count(taken["nagle"]) and taken["nagle"] <= taken["open"] and isinstance(taken["listed"], list)
+            and len(taken["listed"]) == min(taken["open"], NTCP_CONNECTIONS_LISTED),
+            f"{whose}: connections {taken!r} are not open, nagle (at most open) and the first "
+            f"{NTCP_CONNECTIONS_LISTED} of them listed")
+    address = lambda a: a is None or isinstance(a, str) and re.fullmatch(r"\d+\.\d+\.\d+\.\d+:\d+", a)
+    for entry in taken["listed"]:
+        require(isinstance(entry, dict) and set(entry) == {"local", "peer", "nodelay"} and address(entry["local"])
+                and address(entry["peer"]) and isinstance(entry["nodelay"], bool),
+                f"{whose}: a listed connection {entry!r} is not local, peer and nodelay")
+    require(sum(not entry["nodelay"] for entry in taken["listed"]) <= taken["nagle"],
+            f"{whose}: connections lists more with TCP_NODELAY off than nagle {taken['nagle']}")
+    return dict(open=taken["open"], nagle=taken["nagle"], listed=[dict(entry) for entry in taken["listed"]])
 
 
 def received_per_drive(received, buckets):

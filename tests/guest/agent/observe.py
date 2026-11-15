@@ -670,13 +670,30 @@ def receive(owners):
     return stack_native.received_per_drive(sum(row["counters"]["received"] for row in owners), buckets)
 
 
+def nodelay(owners):
+    """TCP_NODELAY over a window of the owners whose rows are `owners` ({owner: row}, None for an owner without
+    both snapshots): the connections accepted and connects established with it off and the set_nodelay calls
+    ntcp refused (their growth, summed), and the established connections at the window's end with it off of
+    those open (summed; None where an owner's shim names none). Recorded only."""
+    rows = [row for row in owners.values() if row is not None]
+    grown = {name: sum(row["shim"][name] for row in rows)
+             for name in ("accepted_nagle", "connected_nagle", "nodelay_failures")}
+    ends = [row["connections"] for row in rows]
+    known = bool(ends) and None not in ends
+    return dict(grown, owners=len(rows), unknown_owners=len(owners) - len(rows),
+                open=sum(c["open"] for c in ends) if known else None,
+                nagle=sum(c["nagle"] for c in ends) if known else None)
+
+
 class NtcpCounters(load.StackHook):
     """ntcp's owner counters over each measured window, and their plausibility against
     `observer`'s connections (which ends first). The shim counts' growth (stack_native.shim_counts(),
     with the epoll_waits that returned at least 4 events) is recorded only: one that went back is a
     note of the window's "shim_notes", not a problem. From it each owner's cost() and receive() (its
     full drives by the frames they received, with its counter "received") and, once the point stands, the
-    point's (all owners', the cost with its completed requests) as the record's "cost" and "receive"."""
+    point's (all owners', the cost with its completed requests) as the record's "cost" and "receive". Each
+    owner's established connections at the window's end with their TCP_NODELAY (shim_connections():
+    "connections", matched to a capture by their tuple) and the window's nodelay() are recorded only."""
     # The fewest events of an epoll_wait counted in a window's events_4_plus.
     LEAST_EVENTS = 4
     key = "stack"
@@ -744,8 +761,10 @@ class NtcpCounters(load.StackHook):
             for name in histograms:
                 shim[name] = deltas(*[s[name] for s in shims], f"shim {name}", owner, notes)
             shim["events_4_plus"] = stack_native.events_at_least(shim["events_per_wait"], self.LEAST_EVENTS)
+            connections = stack_native.shim_connections(new["shim"], f"ntcp owner {owner}'s end snapshot")
             owners[str(owner)] = dict(counters=counters, gauges=gauges, refusals=refusals, drops=drops, shim=shim,
-                                      cost=cost([shim]), receive=receive([dict(counters=counters, shim=shim)]))
+                                      cost=cost([shim]), receive=receive([dict(counters=counters, shim=shim)]),
+                                      connections=connections)
             residences[str(owner)] = self.residence(ctx, owner, old, new, shim, problems)
         snapshots = {phase: {k: v for k, v in taken.items() if k not in ("answers", "vcpus")}
                      for phase, taken in (("begin", state), ("end", last))}
@@ -755,6 +774,7 @@ class NtcpCounters(load.StackHook):
         both = {owner: row["counters"] for owner, row in owners.items() if row is not None}
         buffers = stack_native.buffer_shortages({int(o): c for o, c in both.items()}, "the window's growth")
         fields = dict(snapshots=snapshots, owners=owners, memory=memory, shim_notes=notes, buffers=buffers,
+                      nodelay=nodelay(owners),
                       discarded_definition=stack_native.DISCARDED_DEFINITION, drops=drops,
                       plausibility=plausibility(owners, *self.observer.placements.get(window, (None, "not observed"))))
         if ctx.native.get("residence"):

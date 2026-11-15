@@ -1079,6 +1079,33 @@ class HooksTest(unittest.TestCase):
         with self.assertRaisesRegex(stacks.StackError, "ntcp owner 3.s beginning snapshot: epoll_waits 1 is not the sum"):
             self.window(self.hooks(owners), "w3")
 
+    def test_each_owners_connections_and_the_windows_nodelay_are_recorded_only(self):
+        growth = {1: dict(accepted_nodelay=2, accepted_nagle=1, nodelay_calls=3, nodelay_failures=1),
+                  3: dict(connected_nagle=2)}
+        owners = Owners(self.status, growth=growth)
+        listed = [dict(local="198.18.0.1:4420", peer="198.18.0.2:40000", nodelay=True),
+                  dict(local="198.18.0.1:4420", peer="198.18.0.2:40002", nodelay=False)]
+        for owner in range(4):
+            owners.shims[owner]["connections"] = dict(open=0, nagle=0, listed=[])
+        owners.shims[1]["connections"] = dict(open=2, nagle=1, listed=listed)
+        _, (fields, problems) = self.window(self.hooks(owners))
+        self.assertEqual((problems, fields["shim_notes"]), ([], []))
+        self.assertEqual(fields["owners"]["1"]["connections"], dict(open=2, nagle=1, listed=listed))
+        self.assertEqual(fields["owners"]["0"]["connections"], dict(open=0, nagle=0, listed=[]))
+        self.assertEqual(fields["owners"]["1"]["shim"]["nodelay_failures"], 1)
+        self.assertEqual(fields["nodelay"], dict(accepted_nagle=1, connected_nagle=2, nodelay_failures=1, owners=4,
+                                                 unknown_owners=0, open=2, nagle=1))
+        # a shim that names no connections leaves them unknown
+        del owners.shims[2]["connections"]
+        _, (fields, problems) = self.window(self.hooks(owners), "w2")
+        self.assertEqual(problems, [])
+        self.assertIsNone(fields["owners"]["2"]["connections"])
+        self.assertEqual((fields["nodelay"]["open"], fields["nodelay"]["nagle"]), (None, None))
+        # malformed ones are refused
+        owners.shims[1]["connections"] = dict(open=1, nagle=2, listed=listed[:1])
+        with self.assertRaisesRegex(stacks.StackError, "ntcp owner 1's end snapshot: connections"):
+            self.window(self.hooks(owners), "w3")
+
     def test_the_owners_cost_splits_their_run_time_into_spin_and_work(self):
         # owner 0 woke 4 times with 10 drives, spinning 3 of its 10 ms; owner 1 spun 9 of its 10 ms
         # and woke twice with 6 drives; owners 2 and 3 never ran. Each read the clock once per drive and

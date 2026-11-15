@@ -1203,6 +1203,28 @@ class StatusFileTest(unittest.TestCase):
         for stack in ("mtcp", "fstack", "caladan", "gvisor"):
             self.assertIsNone(native.connection_limit(stack, 4096), stack)
 
+    def test_a_shims_connections_are_checked_and_only_recorded(self):
+        listed = [dict(local="198.18.0.1:4420", peer="198.18.0.2:40000", nodelay=True),
+                  dict(local="198.18.0.1:4420", peer=None, nodelay=False)]
+        counts = shim(connections=dict(open=2, nagle=1, listed=listed))
+        self.assertEqual(native.shim_connections(counts, "owner 0"), dict(open=2, nagle=1, listed=listed))
+        # beside the counts, not one of them
+        self.assertNotIn("connections", native.shim_counts(counts, "owner 0"))
+        self.assertIsNone(native.shim_connections(shim(), "owner 0"))
+        # at most NTCP_CONNECTIONS_LISTED are named
+        many = [dict(listed[0], peer=f"198.18.0.2:{40000 + i}") for i in range(native.NTCP_CONNECTIONS_LISTED)]
+        self.assertEqual(native.shim_connections(shim(connections=dict(open=100, nagle=0, listed=many)), "o")["open"],
+                         100)
+        for broken, why in ((dict(open=2, nagle=3, listed=listed), "are not open"),
+                            (dict(open=3, nagle=1, listed=listed), "are not open"),
+                            (dict(open=2, nagle=1, listed=listed, extra=1), "are not open"),
+                            (dict(open=2, nagle=0, listed=listed), "more with TCP_NODELAY off"),
+                            (dict(open=1, nagle=0, listed=[dict(listed[0], nodelay=1)]), "is not local, peer"),
+                            (dict(open=1, nagle=0, listed=[dict(listed[0], local="198.18.0.1")]),
+                             "is not local, peer")):
+            with self.assertRaisesRegex(stacks.StackError, f"owner 0: .*{why}"):
+                native.shim_connections(shim(connections=broken), "owner 0")
+
     def test_shim_counts_are_parsed_and_only_recorded(self):
         counts = shim(events={"1": 40, "4": 2, "5-8": 3, "17+": 1}, received={"1": 9, "2-3": 6, "32-64": 4},
                       empty_epoll_waits=5, deferred_writes=9, deferred_flushes=4, aborts=6, wait_ns=9000, spin_ns=7000,
@@ -1212,7 +1234,9 @@ class StatusFileTest(unittest.TestCase):
                                       aborts=6, wait_ns=9000, spin_ns=7000, clock_reads=181, drives_flush=50,
                                       drives_service=80,
                                       polls_empty=60, run_ns=12000, send_buffer_locks=0, receive_buffer_locks=0,
-                                      buffer_refusals=0, readable_after_flush_only=0,
+                                      buffer_refusals=0, readable_after_flush_only=0, accepted_nodelay=0,
+                                      accepted_nagle=0, connected_nodelay=0, connected_nagle=0, nodelay_calls=0,
+                                      nodelay_failures=0,
                                       events_per_wait={"1": 40, "2": 0, "3": 0, "4": 2, "5-8": 3, "9-16": 0,
                                                        "17+": 1},
                                       received_per_drive={"0": 60, "1": 9, "2-3": 6, "4-7": 0, "8-15": 0,
