@@ -663,6 +663,19 @@ pub struct Shim {
     /// the last drain: a flush drive raised them as it released the
     /// connection's output reservation (module docs, Probe).
     pub readable_after_flush_only: u64,
+    /// Connections accepted with TCP_NODELAY on (taken from their
+    /// listener), and with it off: Nagle holds their sub-MSS tails.
+    pub accepted_nodelay: u64,
+    pub accepted_nagle: u64,
+    /// Connects established with TCP_NODELAY on (set before or while
+    /// connecting), and with it off.
+    pub connected_nodelay: u64,
+    pub connected_nagle: u64,
+    /// Calls of ntcp's set_nodelay (setsockopt TCP_NODELAY on a
+    /// connection, and applying it at accept or establishment), and those
+    /// ntcp refused.
+    pub nodelay_calls: u64,
+    pub nodelay_failures: u64,
 }
 
 impl Shim {
@@ -710,10 +723,27 @@ pub trait Probe {
     fn snapshot(&mut self) -> serde_json::Value;
 }
 
+/// Established connections the status lists per owner
+/// (status::connections), the first by descriptor.
+pub const CONNECTIONS_LISTED: usize = 64;
+
 /// `shim`'s counts as the status file names them (status::shim), with
-/// `run_ns` and, as "residence", `probe`'s record.
-fn shim_status(shim: Shim, run_ns: u64, probe: Option<serde_json::Value>) -> serde_json::Value {
+/// `run_ns`, the established connections of `descriptors` and whether
+/// each has TCP_NODELAY on, and, as "residence", `probe`'s record.
+fn shim_status(
+    shim: Shim,
+    run_ns: u64,
+    descriptors: &[Option<Descriptor>],
+    probe: Option<serde_json::Value>,
+) -> serde_json::Value {
     let mut value = crate::status::shim(shim, run_ns);
+    let established = descriptors.iter().filter_map(|d| match d {
+        Some(Descriptor::Socket(s)) if matches!(s.state, State::Connected(_)) && !s.closed => {
+            Some((s.local, s.peer, s.nodelay))
+        }
+        _ => None,
+    });
+    value["connections"] = crate::status::connections(established, CONNECTIONS_LISTED);
     if let Some(probe) = probe {
         value["residence"] = probe;
     }
@@ -847,6 +877,7 @@ impl Owner {
         shim_status(
             self.shim(),
             run_ns,
+            &self.descriptors,
             self.probe.as_deref().map(|p| p.status()),
         )
     }
@@ -937,12 +968,17 @@ impl Owner {
             && watch.due(now)
         {
             let (net, refusals, shim) = (&self.net, self.refusals, self.shim);
-            let probe = self.probe.as_deref_mut();
+            let (descriptors, probe) = (&self.descriptors, self.probe.as_deref_mut());
             let take = || {
                 (
                     crate::status::counters(&net.counters()),
                     crate::status::refusals(refusals),
-                    shim_status(shim, thread_cpu_ns(), probe.map(|p| p.snapshot())),
+                    shim_status(
+                        shim,
+                        thread_cpu_ns(),
+                        descriptors,
+                        probe.map(|p| p.snapshot()),
+                    ),
                 )
             };
             if let Err(e) = watch.poll(now, take) {
@@ -1140,9 +1176,26 @@ impl Owner {
                 let established = socket.state == State::Connecting(id);
                 let nodelay = socket.nodelay;
                 if established {
-                    socket.state = State::Connected(id);
-                    if nodelay {
-                        let _ = self.net.set_nodelay(id, true);
+                    // TCP_NODELAY set before the connection existed applies
+                    // now; a connection ntcp refuses it fails the connect.
+                    let applied = if nodelay {
+                        self.set_nodelay(id, true)
+                    } else {
+                        Ok(())
+                    };
+                    let socket = self.socket_mut(fd).expect("mapped connection");
+                    match applied {
+                        Ok(()) => {
+                            socket.state = State::Connected(id);
+                            self.shim.connected_nodelay += u64::from(nodelay);
+                            self.shim.connected_nagle += u64::from(!nodelay);
+                        }
+                        Err(e) => {
+                            socket.state = State::Failed;
+                            socket.error = errno::of(&e);
+                            self.connections.remove(id);
+                            let _ = self.net.abort(id);
+                        }
                     }
                 }
                 self.notify(fd, ANY, true);
@@ -1551,6 +1604,12 @@ impl Owner {
         socket.locked = locked;
         socket.sizes = Some(sizes);
         let peer = ipv4(info.peer);
+        // A connection that ntcp refuses its listener's TCP_NODELAY is
+        // closed: it would run with Nagle on behind the option's back.
+        if nodelay && let Err(e) = self.set_nodelay(id, true) {
+            let _ = self.net.close(id);
+            return Err(errno::of(&e));
+        }
         let new = match self.allocate(Descriptor::Socket(socket)) {
             Ok(new) => new,
             Err(e) => {
@@ -1558,9 +1617,8 @@ impl Owner {
                 return Err(e);
             }
         };
-        if nodelay {
-            let _ = self.net.set_nodelay(id, true);
-        }
+        self.shim.accepted_nodelay += u64::from(nodelay);
+        self.shim.accepted_nagle += u64::from(!nodelay);
         self.shim.send_locks += u64::from(locked.0.is_some());
         self.shim.receive_locks += u64::from(locked.1.is_some());
         self.connections.insert(id, new);
@@ -2035,6 +2093,14 @@ impl Owner {
         Ok(SocketBuffers::reported(direction, direction.pick(sizes)))
     }
 
+    /// ntcp's set_nodelay of connection `id`, counted.
+    fn set_nodelay(&mut self, id: ConnId, on: bool) -> ntcp_native::Result<()> {
+        self.shim.nodelay_calls += 1;
+        let applied = self.net.set_nodelay(id, on);
+        self.shim.nodelay_failures += u64::from(applied.is_err());
+        applied
+    }
+
     pub fn setsockopt(
         &mut self,
         fd: i32,
@@ -2052,7 +2118,7 @@ impl Owner {
                 socket.nodelay = on;
                 let state = socket.state;
                 if let State::Connected(id) | State::Connecting(id) = state {
-                    match self.net.set_nodelay(id, on) {
+                    match self.set_nodelay(id, on) {
                         Ok(()) => {}
                         // An ended connection keeps the option.
                         Err(Error::ConnectionClosed(_) | Error::InvalidHandle) => {}
@@ -2541,8 +2607,10 @@ mod tests {
     #[test]
     fn a_probe_is_told_of_every_drive_and_its_kind_and_shows_in_the_shim_section() {
         let (mut owner, drives) = busy(2, &[1, 0]);
-        // Without one, the shim section is as it always was.
-        assert_eq!(owner.shim_status(7), crate::status::shim(owner.shim(), 7));
+        // Without one, the shim section is its counts and connections.
+        let mut plain = crate::status::shim(owner.shim(), 7);
+        plain["connections"] = serde_json::json!({"open": 0, "nagle": 0, "listed": []});
+        assert_eq!(owner.shim_status(7), plain);
         let told = Rc::new(RefCell::new(Told::default()));
         owner.set_probe(Box::new(Recording(told.clone())));
         for _ in 0..2 {
@@ -2567,7 +2635,9 @@ mod tests {
         assert_eq!(shim["residence"], serde_json::json!({"drives": 5}));
         let mut without = shim.clone();
         without.as_object_mut().unwrap().remove("residence");
-        assert_eq!(without, crate::status::shim(owner.shim(), 7));
+        plain = crate::status::shim(owner.shim(), 7);
+        plain["connections"] = serde_json::json!({"open": 0, "nagle": 0, "listed": []});
+        assert_eq!(without, plain);
     }
 
     /// The guest's net.core.rmem_max and wmem_max, ntcp's initial sizes.

@@ -159,7 +159,9 @@
  * negative *optlen and copies at most sizeof(struct linger)). An accepted
  * socket takes TCP_NODELAY and SO_LINGER from its listener when it is
  * accepted (Linux copies them when the connection is created, before
- * accept). SO_RCVBUF and SO_SNDBUF as Linux's sk_setsockopt: the int
+ * accept). A connection whose TCP_NODELAY ntcp refuses is not left with
+ * Nagle on: accept closes it and fails with the errno, and a connect fails
+ * with it as SO_ERROR. SO_RCVBUF and SO_SNDBUF as Linux's sk_setsockopt: the int
  * request, clamped as unsigned to rmem_max or wmem_max and to INT_MAX / 2,
  * doubled and raised to SOCK_MIN_RCVBUF (2304) or SOCK_MIN_SNDBUF (4608),
  * is the socket memory, and locks the direction against ntcp's autotuning:

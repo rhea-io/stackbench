@@ -49,7 +49,12 @@
 //!                               "receive_buffer_locks": 0,
 //!                               "buffer_refusals": 0,
 //!                               "readable_after_flush_only": 0,
-//!                               "run_ns": 0},
+//!                               "accepted_nodelay": 0, "accepted_nagle": 0,
+//!                               "connected_nodelay": 0, "connected_nagle": 0,
+//!                               "nodelay_calls": 0, "nodelay_failures": 0,
+//!                               "run_ns": 0,
+//!                               "connections": {"open": 0, "nagle": 0,
+//!                                               "listed": [...]}},
 //!               "snapshot": null | {"token": "...", "counters": {...},
 //!                                   "refusals": {...}, "shim": {...}}},
 //!  ...]}
@@ -133,9 +138,23 @@
 //! "refusals"' "enomem"); "readable_after_flush_only" counts the arrivals'
 //! Readables a drain handed out with no full drive since the last drain,
 //! which a flush drive raised as it released the connection's output
-//! reservation (owner.rs module docs, Probe); "run_ns" is the owner thread's CPU time when the counts were
+//! reservation (owner.rs module docs, Probe); "accepted_nodelay" and
+//! "accepted_nagle" count
+//! the connections accepted with TCP_NODELAY on (taken from their listener)
+//! and off, "connected_nodelay" and "connected_nagle" the connects
+//! established with it on and off, "nodelay_calls" the calls of ntcp's
+//! set_nodelay (setsockopt TCP_NODELAY on a connection, and applying it at
+//! accept or establishment) and "nodelay_failures" those ntcp refused (an
+//! accept or connect whose TCP_NODELAY ntcp refuses fails with the errno);
+//! "run_ns" is the owner thread's CPU time when the counts were
 //! taken (CLOCK_THREAD_CPUTIME_ID, read then only), so that its growth
 //! less spin_ns's is the owner's work on a busy-polled backend.
+//! "connections" is the owner's established connections when the counts
+//! were taken (those the application holds and that have not ended): "open"
+//! of them, "nagle" of those with TCP_NODELAY off, and "listed", the first
+//! CONNECTIONS_LISTED (owner.rs) by descriptor, each {"local": "a.b.c.d:p",
+//! "peer": "a.b.c.d:p", "nodelay": true}, so that a capture's connection can
+//! be matched to its option by its tuple. It is no count.
 //!
 //! "socket_buffers" is how SO_SNDBUF and SO_RCVBUF are taken (owner.rs
 //! SocketBuffers): Linux's net.core.rmem_max and wmem_max, which a request
@@ -239,7 +258,7 @@
 
 use serde_json::{Map, Value, json};
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -416,8 +435,33 @@ pub fn shim(shim: crate::owner::Shim, run_ns: u64) -> Value {
         "receive_buffer_locks": shim.receive_locks,
         "buffer_refusals": shim.buffer_refusals,
         "readable_after_flush_only": shim.readable_after_flush_only,
+        "accepted_nodelay": shim.accepted_nodelay,
+        "accepted_nagle": shim.accepted_nagle,
+        "connected_nodelay": shim.connected_nodelay,
+        "connected_nagle": shim.connected_nagle,
+        "nodelay_calls": shim.nodelay_calls,
+        "nodelay_failures": shim.nodelay_failures,
         "run_ns": run_ns,
     })
+}
+
+/// An owner's established connections as the shim section's "connections"
+/// names them: of `established`, each (local, peer, TCP_NODELAY), how many,
+/// how many with TCP_NODELAY off, and the first `listed`.
+pub fn connections(
+    established: impl Iterator<Item = (Option<SocketAddrV4>, Option<SocketAddrV4>, bool)>,
+    listed: usize,
+) -> Value {
+    let (mut open, mut nagle, mut named) = (0u64, 0u64, Vec::new());
+    for (local, peer, nodelay) in established {
+        open += 1;
+        nagle += u64::from(!nodelay);
+        if named.len() < listed {
+            named.push(json!({"local": local.map(|a| a.to_string()),
+                              "peer": peer.map(|a| a.to_string()), "nodelay": nodelay}));
+        }
+    }
+    json!({"open": open, "nagle": nagle, "listed": named})
 }
 
 /// SO_SNDBUF and SO_RCVBUF's limits and conversion (owner.rs
@@ -919,7 +963,13 @@ mod tests {
             send_locks: 14,
             receive_locks: 15,
             buffer_refusals: 16,
-            readable_after_flush_only: 18,
+            readable_after_flush_only: 23,
+            accepted_nodelay: 17,
+            accepted_nagle: 18,
+            connected_nodelay: 19,
+            connected_nagle: 20,
+            nodelay_calls: 21,
+            nodelay_failures: 22,
         };
         status
             .finished(
@@ -1002,8 +1052,11 @@ mod tests {
                    "received_per_drive": {"0": 10, "1": 1, "2-3": 0, "4-7": 0,
                                           "8-15": 1, "16-31": 0, "32-64": 1},
                    "send_buffer_locks": 14, "receive_buffer_locks": 15,
-                   "buffer_refusals": 16, "readable_after_flush_only": 18,
-                   "run_ns": 1000})
+                   "buffer_refusals": 16, "readable_after_flush_only": 23,
+                   "accepted_nodelay": 17,
+                   "accepted_nagle": 18, "connected_nodelay": 19,
+                   "connected_nagle": 20, "nodelay_calls": 21,
+                   "nodelay_failures": 22, "run_ns": 1000})
         );
         assert_eq!(third["members"][0]["counters"], Value::Null);
         assert_eq!(third["members"][0]["shim"], Value::Null);

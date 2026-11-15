@@ -1569,7 +1569,9 @@ pub extern "C" fn ntcp_mux_sync() -> c_int {
 mod tests {
     use super::*;
     use config::Flush;
-    use ntcp_native::Event;
+    use ntcp_native::{ConnId, Event, ListenerId};
+    use std::cell::Cell;
+    use std::net::SocketAddr;
     use std::rc::Rc;
 
     #[test]
@@ -1726,7 +1728,7 @@ mod tests {
         headroom: usize,
         limits: BufferLimits,
     ) -> Owner {
-        owner_over(address, wire, opens, headroom, limits, |net| net)
+        owner_wrapped(address, wire, opens, headroom, limits, |net| Box::new(net))
     }
 
     /// `owner_limited` over `wrap` of its Network.
@@ -1737,6 +1739,20 @@ mod tests {
         headroom: usize,
         limits: BufferLimits,
         wrap: impl FnOnce(Box<dyn engine::Engine>) -> Box<dyn engine::Engine>,
+    ) -> Owner {
+        owner_wrapped(address, wire, opens, headroom, limits, |net| {
+            wrap(Box::new(net))
+        })
+    }
+
+    /// `owner_limited` on the engine `wrap` makes of its Network.
+    fn owner_wrapped(
+        address: Ipv4Addr,
+        wire: std::os::unix::net::UnixDatagram,
+        opens: usize,
+        headroom: usize,
+        limits: BufferLimits,
+        wrap: impl FnOnce(Network<Wire>) -> Box<dyn Engine>,
     ) -> Owner {
         let mut network = NetworkConfig::new(IpAddr::V4(address), 1500);
         network.tcp.max_connections = CONNECTIONS;
@@ -1755,7 +1771,7 @@ mod tests {
             CONNECTIONS,
             buffers,
             Flush::Deferred,
-            wrap(Box::new(net)),
+            wrap(net),
             now,
             None,
             None,
@@ -2010,8 +2026,33 @@ mod tests {
         ) -> Self {
             let (server_near, server_far) = datagram_pair();
             let (client_near, client_far) = datagram_pair();
-            let mut server = owner_over(SERVER, server_near, 1, server_headroom, LIMITS, wrap);
-            let mut client = owner(CLIENT, client_near, CONNECTIONS, ROOM);
+            let server = owner_over(SERVER, server_near, 1, server_headroom, LIMITS, wrap);
+            let client = owner(CLIENT, client_near, CONNECTIONS, ROOM);
+            Self::of(server, client, server_far, client_far)
+        }
+
+        /// A relay whose server's and client's engines refuse set_nodelay
+        /// while their flag is set.
+        fn refusing(server_refuses: &Rc<Cell<bool>>, client_refuses: &Rc<Cell<bool>>) -> Self {
+            let (server_near, server_far) = datagram_pair();
+            let (client_near, client_far) = datagram_pair();
+            let wrapped = |address, near, opens, refuse: &Rc<Cell<bool>>| {
+                let refuse = Rc::clone(refuse);
+                owner_wrapped(address, near, opens, ROOM, LIMITS, move |net| {
+                    Box::new(Refusing { net, refuse })
+                })
+            };
+            let server = wrapped(SERVER, server_near, CONNECTIONS, server_refuses);
+            let client = wrapped(CLIENT, client_near, CONNECTIONS, client_refuses);
+            Self::of(server, client, server_far, client_far)
+        }
+
+        fn of(
+            mut server: Owner,
+            mut client: Owner,
+            server_far: std::os::unix::net::UnixDatagram,
+            client_far: std::os::unix::net::UnixDatagram,
+        ) -> Self {
             let (server_epoll, client_epoll) = (
                 server.epoll_create().unwrap(),
                 client.epoll_create().unwrap(),
@@ -2288,6 +2329,302 @@ mod tests {
         assert_eq!(relay.server.read(server, &mut [&mut data]), Ok(2));
         assert_eq!(&data[..2], b"ab");
         assert_eq!(hooks.borrow().reserved_reads, 0);
+    }
+
+    /// A Network whose set_nodelay fails while `refuse` is set, as ntcp's
+    /// does for a connection it no longer has; the rest is the Network's.
+    struct Refusing {
+        net: Network<Wire>,
+        refuse: Rc<Cell<bool>>,
+    }
+
+    impl Engine for Refusing {
+        fn connect_with(
+            &mut self,
+            peer: SocketAddr,
+            options: ntcp_native::ConnectOptions,
+        ) -> ntcp_native::Result<ConnId> {
+            Engine::connect_with(&mut self.net, peer, options)
+        }
+        fn listen(&mut self, port: u16, backlog: usize) -> ntcp_native::Result<ListenerId> {
+            Engine::listen(&mut self.net, port, backlog)
+        }
+        fn accept(&mut self, listener: ListenerId) -> ntcp_native::Result<ConnId> {
+            Engine::accept(&mut self.net, listener)
+        }
+        fn close_listener(&mut self, listener: ListenerId) -> ntcp_native::Result<()> {
+            Engine::close_listener(&mut self.net, listener)
+        }
+        fn try_read(
+            &mut self,
+            id: ConnId,
+            out: &mut [u8],
+        ) -> ntcp_native::Result<ntcp_native::ReadOutcome> {
+            Engine::try_read(&mut self.net, id, out)
+        }
+        fn try_write(&mut self, id: ConnId, data: &[u8]) -> ntcp_native::Result<usize> {
+            Engine::try_write(&mut self.net, id, data)
+        }
+        fn try_write_with(
+            &mut self,
+            id: ConnId,
+            data: &[u8],
+            options: ntcp_native::WriteOptions,
+        ) -> ntcp_native::Result<ntcp_native::WriteReceipt> {
+            Engine::try_write_with(&mut self.net, id, data, options)
+        }
+        fn drain_timestamps(
+            &mut self,
+            out: &mut [ntcp_native::TimestampEvent],
+        ) -> ntcp_native::DrainReport {
+            Engine::drain_timestamps(&mut self.net, out)
+        }
+        fn read_device_clock(&self) -> Option<std::io::Result<u64>> {
+            Engine::read_device_clock(&self.net)
+        }
+        fn rx_timestamps(&self) -> Option<std::io::Result<engine::RxTimestamps>> {
+            Engine::rx_timestamps(&self.net)
+        }
+        fn shutdown_write(&mut self, id: ConnId) -> ntcp_native::Result<()> {
+            Engine::shutdown_write(&mut self.net, id)
+        }
+        fn close(&mut self, id: ConnId) -> ntcp_native::Result<()> {
+            Engine::close(&mut self.net, id)
+        }
+        fn abort(&mut self, id: ConnId) -> ntcp_native::Result<()> {
+            Engine::abort(&mut self.net, id)
+        }
+        fn set_nodelay(&mut self, id: ConnId, enabled: bool) -> ntcp_native::Result<()> {
+            if self.refuse.get() {
+                return Err(ntcp_native::Error::InvalidHandle);
+            }
+            Engine::set_nodelay(&mut self.net, id, enabled)
+        }
+        fn set_send_buffer(&mut self, id: ConnId, bytes: usize) -> ntcp_native::Result<()> {
+            Engine::set_send_buffer(&mut self.net, id, bytes)
+        }
+        fn set_receive_buffer(&mut self, id: ConnId, bytes: usize) -> ntcp_native::Result<()> {
+            Engine::set_receive_buffer(&mut self.net, id, bytes)
+        }
+        fn set_listener_send_buffer(
+            &mut self,
+            listener: ListenerId,
+            bytes: usize,
+        ) -> ntcp_native::Result<()> {
+            Engine::set_listener_send_buffer(&mut self.net, listener, bytes)
+        }
+        fn set_listener_receive_buffer(
+            &mut self,
+            listener: ListenerId,
+            bytes: usize,
+        ) -> ntcp_native::Result<()> {
+            Engine::set_listener_receive_buffer(&mut self.net, listener, bytes)
+        }
+        fn buffer_capacities(&self, id: ConnId) -> ntcp_native::Result<(usize, usize)> {
+            Engine::buffer_capacities(&self.net, id)
+        }
+        fn listener_buffer_capacities(
+            &self,
+            listener: ListenerId,
+        ) -> ntcp_native::Result<(usize, usize)> {
+            Engine::listener_buffer_capacities(&self.net, listener)
+        }
+        fn connection_info(&self, id: ConnId) -> ntcp_native::Result<ntcp_native::ConnectionInfo> {
+            Engine::connection_info(&self.net, id)
+        }
+        fn readiness(&mut self, id: ConnId) -> ntcp_native::Result<ntcp_native::Readiness> {
+            Engine::readiness(&mut self.net, id)
+        }
+        fn acceptable(&self, listener: ListenerId) -> ntcp_native::Result<bool> {
+            Engine::acceptable(&self.net, listener)
+        }
+        fn drive(
+            &mut self,
+            now: ntcp_native::Instant,
+            budget: ntcp_native::WorkBudget,
+        ) -> ntcp_native::Result<ntcp_native::DriveReport> {
+            Engine::drive(&mut self.net, now, budget)
+        }
+        fn drain_events(&mut self, out: &mut [ntcp_native::Event]) -> ntcp_native::DrainReport {
+            Engine::drain_events(&mut self.net, out)
+        }
+        fn is_stopped(&self) -> bool {
+            Engine::is_stopped(&self.net)
+        }
+        fn wait_fd(&self) -> Option<std::os::fd::RawFd> {
+            Engine::wait_fd(&self.net)
+        }
+        fn counters(&self) -> ntcp_native::Counters {
+            Engine::counters(&self.net)
+        }
+        fn set_wake_fd(&mut self, fd: std::os::fd::OwnedFd) -> ntcp_native::Result<()> {
+            Engine::set_wake_fd(&mut self.net, fd)
+        }
+    }
+
+    /// A listener on `port` of `relay`'s server, with TCP_NODELAY `nodelay`.
+    fn nodelay_listener(relay: &mut Relay, port: u16, nodelay: bool) -> i32 {
+        let listener = relay
+            .server
+            .socket_create(libc::AF_INET, STREAM, 0)
+            .unwrap();
+        let on = i32::from(nodelay);
+        relay
+            .server
+            .setsockopt(listener, libc::IPPROTO_TCP, libc::TCP_NODELAY, Some(on))
+            .unwrap();
+        relay
+            .server
+            .bind(listener, SocketAddrV4::new(SERVER, port))
+            .unwrap();
+        relay.server.listen(listener, 4).unwrap();
+        listener
+    }
+
+    #[test]
+    fn an_accepted_connection_ntcp_refuses_its_listeners_nodelay_is_closed_and_counted() {
+        let (server_refuses, client_refuses) = (Rc::new(Cell::new(true)), Rc::default());
+        let mut relay = Relay::refusing(&server_refuses, &client_refuses);
+        let listener = nodelay_listener(&mut relay, 7000, true);
+        let fd = relay
+            .client
+            .socket_create(libc::AF_INET, STREAM, 0)
+            .unwrap();
+        assert_eq!(
+            relay.client.connect(fd, SocketAddrV4::new(SERVER, 7000)),
+            Err(libc::EINPROGRESS)
+        );
+        let refused = (0..1000)
+            .find_map(|_| {
+                relay.step();
+                match relay.server.accept(listener, libc::SOCK_NONBLOCK) {
+                    Err(libc::EAGAIN) => None,
+                    other => Some(other),
+                }
+            })
+            .expect("an accept that finds the connection");
+        // The errno of ntcp's refusal, and nothing left to accept.
+        assert_eq!(refused, Err(libc::EBADF));
+        assert_eq!(
+            relay.server.accept(listener, libc::SOCK_NONBLOCK),
+            Err(libc::EAGAIN)
+        );
+        let shim = relay.server.shim();
+        assert_eq!((shim.nodelay_calls, shim.nodelay_failures), (1, 1));
+        assert_eq!((shim.accepted_nodelay, shim.accepted_nagle), (0, 0));
+        // The client's connection ends: the server closed its side.
+        let ended = (0..1000).any(|_| {
+            relay.step();
+            let mut byte = [0u8; 1];
+            relay.client.read(fd, &mut [&mut byte]) != Err(libc::EAGAIN)
+        });
+        assert!(ended, "the refused connection never ended at the client");
+        // Negative control: accepted once ntcp takes the option.
+        server_refuses.set(false);
+        let (_, accepted) = relay.connect(listener, 7000);
+        assert_eq!(
+            relay
+                .server
+                .getsockopt(accepted, libc::IPPROTO_TCP, libc::TCP_NODELAY),
+            Ok(1)
+        );
+        let shim = relay.server.shim();
+        assert_eq!((shim.nodelay_calls, shim.nodelay_failures), (2, 1));
+        assert_eq!((shim.accepted_nodelay, shim.accepted_nagle), (1, 0));
+    }
+
+    #[test]
+    fn a_connect_ntcp_refuses_its_nodelay_fails_with_the_errno_and_is_counted() {
+        let (server_refuses, client_refuses) = (Rc::default(), Rc::new(Cell::new(false)));
+        let mut relay = Relay::refusing(&server_refuses, &client_refuses);
+        let listener = nodelay_listener(&mut relay, 7000, false);
+        let connect = |relay: &mut Relay| {
+            let fd = relay
+                .client
+                .socket_create(libc::AF_INET, STREAM, 0)
+                .unwrap();
+            relay
+                .client
+                .setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, Some(1))
+                .unwrap();
+            assert_eq!(
+                relay.client.connect(fd, SocketAddrV4::new(SERVER, 7000)),
+                Err(libc::EINPROGRESS)
+            );
+            for _ in 0..1000 {
+                relay.step();
+                let _ = relay.server.accept(listener, libc::SOCK_NONBLOCK);
+                match relay
+                    .client
+                    .getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR)
+                {
+                    Ok(0) if relay.client.write(fd, &[b"x"]) == Err(libc::EAGAIN) => {}
+                    other => return (fd, other),
+                }
+            }
+            panic!("the connect never ended");
+        };
+        // Negative control first: established, the option applied once.
+        let (_, established) = connect(&mut relay);
+        assert_eq!(established, Ok(0));
+        let shim = relay.client.shim();
+        assert_eq!((shim.nodelay_calls, shim.nodelay_failures), (1, 0));
+        assert_eq!((shim.connected_nodelay, shim.connected_nagle), (1, 0));
+        // Refused at establishment: the connect fails with its errno.
+        client_refuses.set(true);
+        let (fd, failed) = connect(&mut relay);
+        assert_eq!(failed, Ok(libc::EBADF));
+        assert_eq!(relay.client.write(fd, &[b"x"]), Err(libc::ENOTCONN));
+        let shim = relay.client.shim();
+        assert_eq!((shim.nodelay_calls, shim.nodelay_failures), (2, 1));
+        assert_eq!((shim.connected_nodelay, shim.connected_nagle), (1, 0));
+    }
+
+    #[test]
+    fn the_shim_status_lists_each_established_connection_with_its_nodelay() {
+        let mut relay = Relay::new(ROOM);
+        let delayed = nodelay_listener(&mut relay, 7000, false);
+        let prompt = nodelay_listener(&mut relay, 7001, true);
+        let (_, nagle) = relay.connect(delayed, 7000);
+        let (_, nodelay) = relay.connect(prompt, 7001);
+        let shim = relay.server.shim();
+        assert_eq!((shim.accepted_nodelay, shim.accepted_nagle), (1, 1));
+        let status = relay.server.shim_status(0);
+        let connections = &status["connections"];
+        assert_eq!(
+            (connections["open"].as_u64(), connections["nagle"].as_u64()),
+            (Some(2), Some(1))
+        );
+        let (nagle_peer, nodelay_peer) = (
+            relay.server.peername(nagle).unwrap().to_string(),
+            relay.server.peername(nodelay).unwrap().to_string(),
+        );
+        let listed = connections["listed"].as_array().unwrap().to_vec();
+        assert_eq!(
+            listed,
+            [
+                serde_json::json!({"local": "198.18.0.1:7000", "peer": nagle_peer, "nodelay": false}),
+                serde_json::json!({"local": "198.18.0.1:7001", "peer": nodelay_peer, "nodelay": true}),
+            ]
+        );
+        // setsockopt on the connection changes what is listed, and a
+        // closed one is not.
+        relay
+            .server
+            .setsockopt(nagle, libc::IPPROTO_TCP, libc::TCP_NODELAY, Some(1))
+            .unwrap();
+        relay.server.close(nodelay).unwrap();
+        let status = relay.server.shim_status(0);
+        assert_eq!(
+            status["connections"],
+            serde_json::json!({"open": 1, "nagle": 0, "listed": [
+                {"local": "198.18.0.1:7000", "peer": nagle_peer, "nodelay": true}]})
+        );
+        // At most `listed` are named; every one is counted.
+        let named = status::connections((0..3).map(|_| (None, None, false)), 2);
+        assert_eq!(named["open"], 3);
+        assert_eq!(named["nagle"], 3);
+        assert_eq!(named["listed"].as_array().unwrap().len(), 2);
     }
 
     #[test]

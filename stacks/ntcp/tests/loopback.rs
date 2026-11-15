@@ -3852,6 +3852,13 @@ fn the_shim_counts_its_deferred_writes_and_the_events_of_each_epoll_wait() {
             "buffer_refusals": 0,
             // No output was reserved.
             "readable_after_flush_only": 0,
+            "accepted_nodelay": 0,
+            "accepted_nagle": 6,
+            "connected_nodelay": 0,
+            "connected_nagle": 0,
+            "nodelay_calls": 0,
+            "nodelay_failures": 0,
+            "connections": {"open": 0, "nagle": 0, "listed": []},
         }),
         "waits {waits:?}"
     );
@@ -3941,7 +3948,7 @@ fn own_shim(
 }
 
 /// The growth of each count of shim counts `before` to `after`, nested
-/// ones (events_per_wait) alike.
+/// ones (events_per_wait) alike; "connections" is no count.
 fn shim_growth(before: &serde_json::Value, after: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     match (before, after) {
@@ -3952,6 +3959,7 @@ fn shim_growth(before: &serde_json::Value, after: &serde_json::Value) -> serde_j
             );
             Value::Object(
                 new.iter()
+                    .filter(|(k, _)| k.as_str() != "connections")
                     .map(|(k, v)| (k.clone(), shim_growth(&old[k], v)))
                     .collect(),
             )
