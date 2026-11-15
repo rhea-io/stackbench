@@ -912,14 +912,22 @@ impl Owner {
 
     fn drive(&mut self, budget: WorkBudget) -> Option<DriveReport> {
         let now = self.now();
-        let report = self.net.drive(now, budget);
+        let flush = budget.receive == 0;
+        let report = match self.net.drive(now, budget) {
+            Ok(report) => Some(report),
+            // The network stopped, at this drive (ntcp stops it on every
+            // backend error) or before: the drain hands out NetworkStopped.
+            Err(Error::Stopped | Error::Backend(_)) if self.net.is_stopped() => None,
+            // Any other error leaves the network running with the drive's
+            // work cut short and some of it lost, such as a close or a
+            // listener's close that maintenance dropped.
+            Err(e) => panic!(
+                "the {} drive failed and left the network running: {e}",
+                if flush { "flush" } else { "service" }
+            ),
+        };
         if let Some(probe) = &mut self.probe {
-            probe.drove(
-                &mut *self.net,
-                now,
-                budget.receive == 0,
-                report.as_ref().ok(),
-            );
+            probe.drove(&mut *self.net, now, flush, report.as_ref());
         }
         // Whatever was written is on its way; a drive that ran out of
         // transmit budget reports more work.
@@ -942,7 +950,7 @@ impl Owner {
                 self.watch = None;
             }
         }
-        report.ok()
+        report
     }
 
     /// Drive with the flush budget until the pending output is out or the
@@ -2342,8 +2350,12 @@ mod tests {
         ticks: Vec<(u64, bool)>,
         /// Its drain_events calls.
         drains: u64,
-        /// What its full drives report of events_pending; None: they fail.
+        /// What its full drives report of events_pending; None: every drive
+        /// fails, with `error` (None: Stopped).
         pending: Option<bool>,
+        error: Option<fn() -> Error>,
+        /// What is_stopped tells.
+        stopped: bool,
     }
 
     /// An engine without connections that is busy-polled as DPDK is (no
@@ -2429,6 +2441,9 @@ mod tests {
             if budget.receive == 0 {
                 assert_eq!(budget.transmit, FLUSH_BUDGET.transmit);
                 drives.flush += 1;
+                if drives.pending.is_none() {
+                    return Err(drives.error.map_or(Error::Stopped, |error| error()));
+                }
                 let full = self.full_flushes > 0;
                 self.full_flushes -= usize::from(full);
                 return Ok(DriveReport {
@@ -2438,7 +2453,7 @@ mod tests {
             }
             drives.full += 1;
             let Some(pending) = drives.pending else {
-                return Err(Error::Stopped);
+                return Err(drives.error.map_or(Error::Stopped, |error| error()));
             };
             Ok(DriveReport {
                 received: self.arrivals.pop_front().unwrap_or(0),
@@ -2454,7 +2469,7 @@ mod tests {
             }
         }
         fn is_stopped(&self) -> bool {
-            false
+            self.drives.borrow().stopped
         }
         fn wait_fd(&self) -> Option<std::os::fd::RawFd> {
             None
@@ -2734,10 +2749,72 @@ mod tests {
         owner.read_left = true;
         assert_eq!(owner.sync(), Ok(0));
         assert_eq!(counts(), (8, 4));
-        // A failed drive reports nothing: its events are drained.
+        // A drive of a stopped network reports nothing: its events are
+        // drained.
         set(None);
+        drives.borrow_mut().stopped = true;
         let _ = owner.sync();
         assert_eq!(counts(), (9, 5));
+    }
+
+    /// A failing Busy engine: every drive fails with `error`, and
+    /// is_stopped tells `stopped`.
+    fn failing(error: fn() -> Error, stopped: bool) -> (Owner, Rc<RefCell<Drives>>) {
+        let (owner, drives) = busy(8, &[]);
+        let mut d = drives.borrow_mut();
+        (d.pending, d.error, d.stopped) = (None, Some(error), stopped);
+        drop(d);
+        (owner, drives)
+    }
+
+    /// A close ntcp's maintenance refused (driver.rs, close_listener's arm),
+    /// which it returns without stopping the network.
+    fn invalid_state() -> Error {
+        Error::Tcp(ntcp::EndpointError::Connection(ntcp::Error::InvalidState))
+    }
+
+    #[test]
+    fn a_stopped_networks_drives_report_nothing_and_their_events_are_drained() {
+        let backend = || Error::Backend(std::io::Error::other("the port went away"));
+        let errors: [fn() -> Error; 2] = [|| Error::Stopped, backend];
+        for error in errors {
+            let (mut owner, drives) = failing(error, true);
+            // A service drive's events are drained.
+            assert_eq!(owner.sync(), Ok(0));
+            assert_eq!((drives.borrow().full, drives.borrow().drains), (1, 1));
+            // A flush stops at the first drive.
+            owner.dirty = true;
+            owner.flush();
+            assert_eq!(drives.borrow().flush, 1);
+        }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the service drive failed and left the network running: TCP: Connection(InvalidState)"
+    )]
+    fn a_service_drive_that_fails_and_leaves_the_network_running_panics() {
+        let (mut owner, _) = failing(invalid_state, false);
+        let _ = owner.sync();
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the flush drive failed and left the network running: TCP: Connection(InvalidState)"
+    )]
+    fn a_flush_drive_that_fails_and_leaves_the_network_running_panics() {
+        let (mut owner, _) = failing(invalid_state, false);
+        owner.dirty = true;
+        owner.flush();
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the service drive failed and left the network running: packet backend: lost"
+    )]
+    fn a_backend_error_that_leaves_the_network_running_panics() {
+        let (mut owner, _) = failing(|| Error::Backend(std::io::Error::other("lost")), false);
+        let _ = owner.sync();
     }
 
     #[test]
