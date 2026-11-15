@@ -233,7 +233,8 @@ socket_buffers = dict(rmem_max=int(os.environ.get("FAKE_RMEM_MAX", "212992")), w
 def write():
     status = dict(schema="ntcp-mux-status-v3", address=config["address"], owners=owners, threads=owners,
                   steering=dict(mode="rss"), tso=dict(requested=True, active=False),
-                  checksum_offload=dict(requested=True, rx=True, tx=False), build=build, flush=flush,
+                  checksum_offload=dict(requested=True, rx=True, tx=False), mbufs_per_queue=16383, build=build,
+                  flush=flush,
                   lcores=lcores, max_connections_per_owner=config["max_connections"],
                   memory_bytes=memory_bytes, memory_source="config", buffer_memory=group,
                   socket_buffers=socket_buffers, members=members)
@@ -277,7 +278,7 @@ COUNTERS = dict(received=10, transmitted=10, discarded=0, backend_backpressure=0
                 memory_pressures=0, memory_pressure_us=0, memory_refused_opens=0, memory_refused_growths=0,
                 ledger_split_refusals=0, tcp_checksum_errors=0, ip_header_errors=0,
                 drops={name: 0 for name in case.stack_native.NTCP_DROP_REASONS}, drop_events_lost=0,
-                **{name: 0 for name in case.stack_native.LOSS_COUNTERS})
+                rx_nombuf=5, rx_missed=6, tx_nombuf=1, **{name: 0 for name in case.stack_native.LOSS_COUNTERS})
 
 
 class NtcpStatusTest(CaseTestBase):
@@ -368,6 +369,12 @@ class NtcpStatusTest(CaseTestBase):
         self.assertEqual(record["discarded_definition"], "drops.total")
         none = dict(reasons={}, total=0, events_lost=0)
         self.assertEqual(record["drops"], dict(owners={str(o): none for o in range(4)}, summed=none))
+        # the port's mbufs per queue, and its buffer shortages at the snapshot: the port's once, from owner 0,
+        # never summed; each owner's tx_nombuf and their sum
+        self.assertEqual(record["mbufs_per_queue"], 16383)
+        self.assertEqual(record["buffer_shortages"], dict(
+            port=dict(rx_nombuf=5, rx_missed=6), port_owner=0,
+            owners={str(o): dict(tx_nombuf=1) for o in range(4)}, tx_nombuf=4))
         self.assertEqual(record["deviations"], [])
         # the guest memory ntcp's buffers are sized from, and how the shim sized each owner's share
         self.assertEqual(record["native"]["memory"], dict(mem_total=32 << 30, hugepages_total=4096,
@@ -609,6 +616,8 @@ class NtcpStatusTest(CaseTestBase):
         # nothing tells whether it segmented, what it counted, or how the shim was built
         self.assertIsNone(record["tso"])
         self.assertIsNone(record["checksum_offload"])
+        self.assertIsNone(record["mbufs_per_queue"])
+        self.assertIsNone(record["buffer_shortages"])
         self.assertIsNone(record["discarded_definition"])
         self.assertIsNone(record["drops"])
         self.assertIsNone(record["buffer_memory"])

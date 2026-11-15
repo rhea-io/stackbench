@@ -519,7 +519,7 @@ def ntcp_status(*members, address="198.18.0.1"):
     """An ntcp-mux-status-v3 object (stacks/ntcp/src/status.rs) with <members>."""
     return {"schema": native.NTCP_STATUS_SCHEMA, "address": address, "owners": len(members),
             "threads": len(members), "steering": {"mode": "rss"}, "tso": {"requested": True, "active": False},
-            "checksum_offload": {"requested": True, "rx": True, "tx": True},
+            "checksum_offload": {"requested": True, "rx": True, "tx": True}, "mbufs_per_queue": 16383,
             "flush": native.NTCP_FLUSH, "lcores": native.NTCP_LCORES, "memory_bytes": GUEST_MEMORY_BYTES,
             "memory_source": "config", "buffer_memory": BUFFER_MEMORY,
             "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=BUFFER_MEMORY["max"],
@@ -619,7 +619,7 @@ def finished(refusals=None, final=None, token=TOKEN, shim_counts=None, **counter
                          segmented=0, segmentation_refused=0, discarded=1, memory_throttled_writes=0,
                          buffer_bytes=1 << 20, memory_pressure=False, memory_pressures=0, memory_pressure_us=0,
                          memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
-                         drop_events_lost=0,
+                         drop_events_lost=0, rx_nombuf=0, rx_missed=0, tx_nombuf=0,
                          **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS)}), **counters)
     counters.setdefault("drops", drops(NO_SOCKET=counters["discarded"]))
     refusals = dict(dict(emfile=0, enomem=0, eaddrnotavail=0), **(refusals or {}))
@@ -1116,6 +1116,32 @@ class StatusFileTest(unittest.TestCase):
         # however many writes were deferred, the case is not judged on them
         deferring = ntcp_status(finished(shim_counts=counts), finished())
         self.assertEqual((native.status_problems(deferring, TOKEN), native.status_deviations(deferring, TOKEN)),
+                         ([], []))
+
+    def test_the_mbufs_per_queue_and_the_buffer_shortages_are_only_recorded(self):
+        status = ntcp_status(finished(rx_nombuf=3, rx_missed=9, tx_nombuf=1),
+                             finished(rx_nombuf=4, rx_missed=10, tx_nombuf=2))
+        self.assertEqual(native.mbufs_per_queue(status), 16383)
+        self.assertIsNone(native.mbufs_per_queue(dict(status, mbufs_per_queue=None)))
+        for value in (0, -1, "16383", True):
+            with self.subTest(value=value), self.assertRaisesRegex(stacks.StackError, "no count of mbufs"):
+                native.mbufs_per_queue(dict(status, mbufs_per_queue=value))
+        with self.assertRaisesRegex(stacks.StackError, "names no mbufs_per_queue .a shim before ntcp 814c331"):
+            native.mbufs_per_queue({k: v for k, v in status.items() if k != "mbufs_per_queue"})
+        # the port's from one owner (read a moment apart, they differ), never summed; tx_nombuf per owner and summed
+        self.assertEqual(native.buffer_shortages(native.answered(status, TOKEN), "the snapshot"), dict(
+            port=dict(rx_nombuf=3, rx_missed=9), port_owner=0, owners={"0": dict(tx_nombuf=1), "1": dict(tx_nombuf=2)},
+            tx_nombuf=3))
+        self.assertIsNone(native.buffer_shortages({}, "the snapshot"))
+        old = ntcp_status(finished(), finished())
+        for member in old["members"]:
+            del member["snapshot"]["counters"]["rx_missed"]
+        with self.assertRaisesRegex(stacks.StackError, r"the snapshot: ntcp owner 0's counters have no count "
+                                                       r"\['rx_missed'\] \(a shim before ntcp 814c331\)"):
+            native.buffer_shortages(native.answered(old, TOKEN), "the snapshot")
+        # none of them is a deviation or a problem
+        shortage = ntcp_status(finished(rx_nombuf=100, rx_missed=100, tx_nombuf=100))
+        self.assertEqual((native.status_problems(shortage, TOKEN), native.status_deviations(shortage, TOKEN)),
                          ([], []))
 
     def test_socket_buffers_against_the_guest_kernels(self):

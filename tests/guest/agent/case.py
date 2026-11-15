@@ -527,7 +527,9 @@ class CaseRunner:
         counter snapshot (stacks.native.memory_counters()), the buffer sizes each owner ran with and
         where they differ from the guest kernel's (stacks.native.tcp_buffers(), buffer_differences()),
         how the shim took SO_RCVBUF and SO_SNDBUF against the guest kernel's rmem_max and wmem_max
-        (stacks.native.socket_buffers(): a mismatch is a problem), and return its problems."""
+        (stacks.native.socket_buffers(): a mismatch is a problem), the mbufs of each port queue's pool
+        (stacks.native.mbufs_per_queue()) and the packet buffers the port ran short of at the counter snapshot
+        (stacks.native.buffer_shortages()), and return its problems."""
         path = self.ctx.native.get("status")
         if not path:
             return []
@@ -554,6 +556,9 @@ class CaseRunner:
         self.record["checksum_offload"] = stack_native.checksum_offload(status, token) if written else None
         self.record["discarded_definition"] = stack_native.DISCARDED_DEFINITION if written else None
         self.record["drops"] = stack_native.drop_counts(status, token) if written else None
+        self.record["mbufs_per_queue"] = stack_native.mbufs_per_queue(status) if written else None
+        self.record["buffer_shortages"] = stack_native.buffer_shortages(
+            stack_native.answered(status, token), "the counter snapshot") if written else None
         self.record["memory"] = stack_native.memory_counters(status, token) if written else None
         self.record["deviations"] = stack_native.status_deviations(status, token) if written else None
         residence = bool(self.ctx.native.get("residence"))

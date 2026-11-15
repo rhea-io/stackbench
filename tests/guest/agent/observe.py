@@ -48,7 +48,10 @@ and the loss and retransmission counters (stacks.native.LOSS_COUNTERS) and the c
 So are the owners' discards by reason (stacks.native.DROP_COUNTERS): per owner the growth of each reason
 and of drop_events_lost (stacks.native.drop_growth(), a count that went back a note of the window's
 "drops", never a problem) and their sum, as the window's "drops"; the window names what the counter
-"discarded" counts (stacks.native.DISCARDED_DEFINITION, as "discarded_definition"). So are the shim's
+"discarded" counts (stacks.native.DISCARDED_DEFINITION, as "discarded_definition"). So are the packet
+buffers the port ran short of (stacks.native.buffer_shortages(), as the window's "buffers"): the growth of the
+port's rx_nombuf and rx_missed as the lowest owner read it, never summed, and of each owner's tx_nombuf and their
+sum, none of them in "drops". So are the shim's
 counts, and from them the owners' cost: their run time split
 into spin (inside epoll_waits with nothing ready) and work, the work and the clock reads per completed
 request and the drives per wake (cost()). The owners' shared buffer memory ("memory"): its group counters
@@ -672,7 +675,9 @@ class NtcpCounters(load.StackHook):
                 continue
             missing = [name for name in dict.fromkeys((*GAUGES, *GROUP, *LIMITED, *stack_native.LOSS_COUNTERS,
                                                        *stack_native.CHECKSUM_COUNTERS, *stack_native.DROP_COUNTERS,
-                                                       *stack_native.MEMBER_MEMORY_COUNTERS))
+                                                       *stack_native.MEMBER_MEMORY_COUNTERS,
+                                                       *stack_native.PORT_BUFFER_COUNTERS,
+                                                       *stack_native.OWNER_BUFFER_COUNTERS))
                        if name not in old["counters"] or name not in new["counters"]]
             require(not missing, f"ntcp owner {owner}: the counter snapshots have no {missing}")
             gauges = {name: dict(begin=old["counters"][name], end=new["counters"][name]) for name in GAUGES}
@@ -700,7 +705,9 @@ class NtcpCounters(load.StackHook):
         memory = self.memory(state, last, owners, problems)
         summed = stack_native.drop_summed([None if row is None else row["drops"] for row in owners.values()])
         drops = dict(summed=summed, notes=drop_notes)
-        fields = dict(snapshots=snapshots, owners=owners, memory=memory, shim_notes=notes,
+        both = {owner: row["counters"] for owner, row in owners.items() if row is not None}
+        buffers = stack_native.buffer_shortages({int(o): c for o, c in both.items()}, "the window's growth")
+        fields = dict(snapshots=snapshots, owners=owners, memory=memory, shim_notes=notes, buffers=buffers,
                       discarded_definition=stack_native.DISCARDED_DEFINITION, drops=drops,
                       plausibility=plausibility(owners, *self.observer.placements.get(window, (None, "not observed"))))
         if ctx.native.get("residence"):

@@ -1299,6 +1299,16 @@ NTCP_DROP_REASONS = (
     "MEMORY_REFUSED", "TCP_ZEROWINDOW", "TCP_OVERWINDOW", "TCP_OLD_DATA", "TCP_OFOMERGE", "TCP_ABORT_ON_DATA",
     "INVALID_METADATA", "IP_OUTNOROUTES", "BACKEND_REFUSED", "NEIGH_FAILED", "NEIGH_QUEUEFULL", "STALE_EGRESS",
     "SOCKET_CLOSE")
+# The packet buffers an ntcp server's port ran short of (ntcp 814c331: ntcp_native::Counters, read from
+# PacketIo::device_counters with the counters), none of them a discard (not in drops or discarded). rx_nombuf
+# (receive buffer allocation failures, DPDK rx_nombuf) and rx_missed (packets the device dropped with no receive
+# buffer posted, DPDK imissed) are the port's, repeated in every owner: read once, from the lowest owner that
+# answered, never summed. tx_nombuf counts each owner's own transmit attempts that found its queue's pool empty
+# (also in backend_backpressure), summed over the owners. Only recorded: in the case (buffer_shortages() of the
+# counter snapshot) and per measured window (guest/agent/observe.py NtcpCounters); never a problem or a
+# deviation.
+PORT_BUFFER_COUNTERS = ("rx_nombuf", "rx_missed")
+OWNER_BUFFER_COUNTERS = ("tx_nombuf",)
 # What an ntcp owner's counter "discarded" counts since ntcp fb2ae25: drops.total(), every frame, datagram and
 # segment discarded, received or to be sent, and segments a connection answered but did not take; before, only
 # received ones. Every record of ntcp counters names it (a case's "discarded_definition", a window's), so that no
@@ -1409,6 +1419,37 @@ def drops_of(counters, whose):
     require(total == counters.get("discarded"),
             f"{whose}: the drops sum to {total}, discarded is {counters.get('discarded')!r}")
     return {reason: found[reason] for reason in NTCP_DROP_REASONS}, lost
+
+
+def mbufs_per_queue(status):
+    """The mbufs of each port queue's pool the shim of <status> started its port with (the status header's
+    "mbufs_per_queue", ntcp's PortConfig::mbufs_per_queue: 16383 by default since ntcp 814c331, about 40 MB of
+    hugepages a queue), None on the loopback link. Raises StackError for a status without it (a shim before ntcp
+    814c331) or a value that is no positive count."""
+    require("mbufs_per_queue" in status,
+            "the ntcp status names no mbufs_per_queue (a shim before ntcp 814c331)")
+    value = status["mbufs_per_queue"]
+    require(value is None or (type(value) is int and value > 0),
+            f"the ntcp status's mbufs_per_queue {value!r} is no count of mbufs")
+    return value
+
+
+def buffer_shortages(counters, whose):
+    """The packet buffer shortages in <counters> ({owner: ntcp counters}, a snapshot's or their growth over a
+    window; <whose> names them in errors): dict(port={PORT_BUFFER_COUNTERS} as the lowest owner read them,
+    port_owner= that owner, owners={owner: {OWNER_BUFFER_COUNTERS}}, tx_nombuf= their sum). The port's counters
+    are the same in every owner, so they are taken from one and never summed. None without counters. Raises
+    StackError for an owner whose counters lack one or hold no count (a shim before ntcp 814c331)."""
+    if not counters:
+        return None
+    for owner, found in counters.items():
+        missing = [n for n in (*PORT_BUFFER_COUNTERS, *OWNER_BUFFER_COUNTERS) if type(found.get(n)) is not int]
+        require(not missing, f"{whose}: ntcp owner {owner}'s counters have no count {missing} (a shim before ntcp "
+                             f"814c331)")
+    first = min(counters)
+    owners = {str(owner): {n: counters[owner][n] for n in OWNER_BUFFER_COUNTERS} for owner in sorted(counters)}
+    return dict(port={n: counters[first][n] for n in PORT_BUFFER_COUNTERS}, port_owner=first, owners=owners,
+                tx_nombuf=sum(row["tx_nombuf"] for row in owners.values()))
 
 
 def drop_record(reasons, lost):

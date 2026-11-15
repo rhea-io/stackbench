@@ -65,7 +65,8 @@ QUIET = dict(received=0, transmitted=0, discarded=0, handed_off=0, handoffs_rece
              retained_input=0, memory_throttled_writes=0, buffer_bytes=0, memory_pressure=False, memory_pressures=0,
              memory_pressure_us=0, memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
              drops=dict.fromkeys(native.NTCP_DROP_REASONS, 0), drop_events_lost=0,
-             **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS)})
+             **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS, *native.PORT_BUFFER_COUNTERS,
+                                     *native.OWNER_BUFFER_COUNTERS)})
 
 
 def task(root, pid, tid, comm, start, run, wait, cpu=3, affinity="0-8", voluntary=0, nonvoluntary=0):
@@ -858,6 +859,28 @@ class HooksTest(unittest.TestCase):
         owners.growth = {0: dict(timeouts=-1)}
         _, (_, problems) = self.window(self.hooks(owners), "w2")
         self.assertEqual(problems, ["ntcp owner 0: counter timeouts went back by 1"])
+
+    def test_the_ports_buffer_shortages_are_taken_once_and_the_owners_tx_ones_summed(self):
+        # the port's counters grow alike in every owner (each reads the port's), tx_nombuf is each owner's own;
+        # none is a discard
+        port = dict(rx_nombuf=7, rx_missed=11)
+        owners = Owners(self.status, growth={o: dict(port, tx_nombuf=o) for o in range(4)})
+        _, (fields, problems) = self.window(self.hooks(owners))
+        self.assertEqual(problems, [])
+        self.assertEqual(fields["buffers"], dict(port=port, port_owner=0,
+                                                 owners={str(o): dict(tx_nombuf=o) for o in range(4)}, tx_nombuf=6))
+        self.assertEqual(fields["drops"]["summed"]["total"], 0)
+        self.assertEqual({fields["owners"][str(o)]["counters"]["discarded"] for o in range(4)}, {0})
+        # an owner without both snapshots: the port's from the lowest that has them
+        owners = Owners(self.status, answering=[1, 2, 3], growth={o: dict(port, tx_nombuf=1) for o in range(4)})
+        _, (fields, problems) = self.window(self.hooks(owners), "w2")
+        self.assertEqual(len(problems), 2, problems)
+        self.assertEqual((fields["buffers"]["port_owner"], fields["buffers"]["port"], fields["buffers"]["tx_nombuf"]),
+                         (1, port, 3))
+        # they only grow: one that went back is a problem
+        owners = Owners(self.status, growth={2: dict(rx_missed=-1)})
+        _, (_, problems) = self.window(self.hooks(owners), "w3")
+        self.assertEqual(problems, ["ntcp owner 2: counter rx_missed went back by 1"])
 
     def test_discards_by_reason_in_a_window_are_only_recorded(self):
         owners = Owners(self.status, growth={0: dict(NO_SOCKET=2, TCP_RESET=1),
