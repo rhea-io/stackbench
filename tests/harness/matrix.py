@@ -114,7 +114,7 @@ def ntcp_mux(case, built, sources):
 
 def guest_spec(plugin, case, built, timeouts, build, sources):
     """The guest's case spec; an ntcp case's names the ntcp revision of the run's `sources`
-    (plan.sources()) as its case's `ntcp_rev` and the shim it runs as its `ntcp_mux` (ntcp_mux()),
+    (plan.sources()) as its case's `ntcp_rev`, the input it was taken from as its `ntcp_input`, and the shim it runs as its `ntcp_mux` (ntcp_mux()),
     and a measured case the load settings the run gives it
     itself (own_load_settings(): its `load`), which the plugin's configuration must carry."""
     budget = asdict(plugin.budget(case))
@@ -132,7 +132,8 @@ def guest_spec(plugin, case, built, timeouts, build, sources):
                 | (dict(measure=True) if case.measure else {})
                 | (dict(load=own) if own else {})
                 | (dict(profile_point=case.profile_point) if case.profile_point else {})
-                | (dict(ntcp_rev=sources["ntcp"]["rev"], ntcp_mux=ntcp_mux(case, built, sources))
+                | (dict(ntcp_rev=sources["ntcp"]["rev"], ntcp_input=sources["ntcp"]["input"],
+                         ntcp_mux=ntcp_mux(case, built, sources))
                    if case.stack == "ntcp" else {}),
                 paths=dict(variant=built["variant"], roots=built["roots"], passthru=built["passthru"],
                            framework=built["framework"]),
@@ -374,7 +375,8 @@ def new_record(manifest, case):
         | (dict(measure=True, measurement_complete=False) if case.get("measure") else {}) \
         | ({"load": case["guest"]["case"]["load"]} if "load" in case["guest"]["case"] else {}) \
         | (dict(profile_point=case["profile_point"]) if case.get("profile_point") else {}) \
-        | (dict(ntcp_rev=case["guest"]["case"]["ntcp_rev"], ntcp_mux=case["guest"]["case"]["ntcp_mux"],
+        | (dict(ntcp_rev=case["guest"]["case"]["ntcp_rev"], ntcp_input=case["guest"]["case"]["ntcp_input"],
+                ntcp_mux=case["guest"]["case"]["ntcp_mux"],
                 discarded_definition=stack_native.DISCARDED_DEFINITION)
            if case["stack"] == "ntcp" else {})
 

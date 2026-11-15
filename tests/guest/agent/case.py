@@ -412,6 +412,10 @@ class CaseRunner:
         rev = self.case.get("ntcp_rev") if self.stack == "ntcp" else None
         require(self.stack != "ntcp" or (type(rev) is str and len(rev) == 40 and set(rev) <= set("0123456789abcdef")),
                 f"the ntcp case's spec names no ntcp revision (ntcp_rev {rev!r})")
+        # and the flake input it was taken from (github, or an unmerged local branch as git+file)
+        source = self.case.get("ntcp_input") if self.stack == "ntcp" else None
+        require(self.stack != "ntcp" or (type(source) is str and source.startswith(("github:", "git+"))),
+                f"the ntcp case's spec names no ntcp input (ntcp_input {source!r})")
         # and the shim it runs: the variant's backendLibs, built from that stackbench commit
         shim = self.case.get("ntcp_mux") if self.stack == "ntcp" else None
         require(self.stack != "ntcp" or (
@@ -432,7 +436,8 @@ class CaseRunner:
                                         vfs["server"]["interface"], (self.spec["plugin"]["ports"] or [0])[0],
                                         self.spec.get("requirements", ()), self.diagnostic,
                                         self.system.root / "proc/meminfo")
-        self.record["native"] = native.to_json() | (dict(ntcp_rev=rev, ntcp_mux=shim) if self.stack == "ntcp" else {})
+        self.record["native"] = native.to_json() | (dict(ntcp_rev=rev, ntcp_input=source, ntcp_mux=shim)
+                                                    if self.stack == "ntcp" else {})
         return native
 
     def run_daemon(self, daemon, name):

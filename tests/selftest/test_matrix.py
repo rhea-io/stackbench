@@ -30,7 +30,8 @@ KERNELS = {"6_12": "6.12.58", "6_6": "6.6.116"}
 # The fake checkout's commit, and its flake.lock with the ntcp input at NTCP_REV.
 COMMIT = "11a966026ba1b6bb8fd5e8e1c7e4e4f1e9e2a3b4"
 FLAKE_LOCK = dict(root="root", version=7, nodes=dict(root=dict(inputs=dict(ntcp="ntcp", xylem="xylem")),
-                                                     ntcp=dict(locked=dict(type="github", rev=NTCP_REV)),
+                                                     ntcp=dict(locked=dict(type="github", owner="minhuw",
+                                                                                  repo="ntcp", rev=NTCP_REV)),
                                                      xylem=dict(inputs=dict(ntcp=["ntcp"]), locked=dict(rev="0" * 40))))
 CLEAN_EXIT = "import signal, sys, time; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
 
@@ -403,7 +404,7 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(set(plan), {"benchmark", "kernel", "workers", "build_type", "diagnostic", "sources",
                                      "host_roots", "cases", "refused", "no_case"})
         # the run's sources: the checkout's commit and the ntcp input's locked revision, in summary.json too
-        sources = dict(stackbench=dict(commit=COMMIT, dirty=False), ntcp=dict(rev=NTCP_REV))
+        sources = dict(stackbench=dict(commit=COMMIT, dirty=False), ntcp=dict(rev=NTCP_REV, input="github:minhuw/ntcp"))
         self.assertEqual((plan["sources"], summary["sources"]), (sources, sources))
         self.assertIn(("git-head", ["git", "-C", str(self.tmp / "repo"), "rev-parse", "--verify", "HEAD"]),
                       self.commands.calls)
@@ -464,7 +465,7 @@ class MatrixTest(unittest.TestCase):
         self.assertIn("sudo-check", self.commands.names())
 
     def test_the_runs_sources(self):
-        repo, sources = self.tmp / "repo", dict(stackbench=dict(commit=COMMIT, dirty=False), ntcp=dict(rev=NTCP_REV))
+        repo, sources = self.tmp / "repo", dict(stackbench=dict(commit=COMMIT, dirty=False), ntcp=dict(rev=NTCP_REV, input="github:minhuw/ntcp"))
         self.assertEqual(planning.sources(self.commands, repo), sources)
         self.commands.responses["git-status"] = " M tests/harness/load.py\n"
         self.assertEqual(planning.sources(self.commands, repo)["stackbench"], dict(commit=COMMIT, dirty=True))
@@ -481,6 +482,18 @@ class MatrixTest(unittest.TestCase):
             with self.subTest(lock=name), self.assertRaisesRegex(Failure, "the ntcp input's locked revision"):
                 (repo / "flake.lock").write_text(json.dumps(lock))
                 planning.sources(self.commands, repo)
+        # an unmerged local branch, pinned by its commit: its file URL and branch are the source
+        local = dict(FLAKE_LOCK, nodes=dict(FLAKE_LOCK["nodes"], ntcp=dict(locked=dict(
+            type="git", url="file:///home/minhu/projects/ntcp", ref="n0cc-fix", rev=NTCP_REV, lastModified=1))))
+        (repo / "flake.lock").write_text(json.dumps(local))
+        self.assertEqual(planning.sources(self.commands, repo)["ntcp"],
+                         dict(rev=NTCP_REV, input="git+file:///home/minhu/projects/ntcp?ref=n0cc-fix"))
+        for locked in (dict(type="path", path="/x", rev=NTCP_REV), dict(type="github", owner="minhuw", rev=NTCP_REV),
+                       dict(type="git", rev=NTCP_REV)):
+            with self.subTest(locked=locked), self.assertRaisesRegex(Failure, "is neither a github nor a git input"):
+                (repo / "flake.lock").write_text(json.dumps(dict(FLAKE_LOCK, nodes=dict(FLAKE_LOCK["nodes"],
+                                                                                        ntcp=dict(locked=locked)))))
+                planning.sources(self.commands, repo)
         (repo / "flake.lock").unlink()
         with self.assertRaisesRegex(Failure, r"the ntcp input's locked revision .none \(FileNotFoundError"):
             planning.sources(self.commands, repo)
@@ -490,7 +503,7 @@ class MatrixTest(unittest.TestCase):
 
     def test_an_ntcp_cases_spec_and_record_name_the_ntcp_revision(self):
         variant = Variant("ntcp", "ntcp", ("benchmarks", "fake", "ntcp"))
-        sources = dict(stackbench=dict(commit=COMMIT, dirty=True), ntcp=dict(rev=NTCP_REV))
+        sources = dict(stackbench=dict(commit=COMMIT, dirty=True), ntcp=dict(rev=NTCP_REV, input="github:minhuw/ntcp"))
         shim = store("ntcp-mux-0.0.1")
         built = dict(variant=store("variant"), roots=dict(guest=store("guest")), passthru=dict(backendLibs=shim),
                      framework={})
@@ -502,12 +515,14 @@ class MatrixTest(unittest.TestCase):
                 (case,) = planning.make_cases(self.host_plugin, [stack_variant], [1])
                 guest = matrix.guest_spec(self.host_plugin, case, built, timeouts, dict(requested="release"), sources)
                 self.assertEqual(guest["case"].get("ntcp_rev"), expected)
+                self.assertEqual(guest["case"].get("ntcp_input"), expected and "github:minhuw/ntcp")
                 # and the shim it runs: the variant's backendLibs, built from the run's stackbench commit
                 self.assertEqual(guest["case"].get("ntcp_mux"), expected_mux)
                 record = matrix.new_record(dict(benchmark="fake"), dict(
                     name=case.name, variant=case.variant.name, owners=1, kind=case.kind, roots=[], build={},
                     diagnostic=None, stack=case.stack, native_owners=1, timeouts={}, guest=guest))
                 self.assertEqual(record.get("ntcp_rev"), expected)
+                self.assertEqual(record.get("ntcp_input"), expected and "github:minhuw/ntcp")
                 self.assertEqual(record.get("ntcp_mux"), expected_mux)
                 # and what its owners' counter discarded counts (ntcp fb2ae25: every discard by reason)
                 self.assertEqual(record.get("discarded_definition"), expected and "drops.total")

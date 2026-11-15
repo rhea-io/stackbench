@@ -117,7 +117,7 @@ class PlanTest(unittest.TestCase):
         entries = {f"variant.{c.variant.name}": dict(drv="/nix/store/x.drv", output="out", path="/nix/store/x",
                                                      build=build) for c in cases}
         per_case = {c.name: [f"variant.{c.variant.name}"] for c in cases}
-        sources = dict(stackbench=dict(commit="0" * 40, dirty=False), ntcp=dict(rev="1" * 40))
+        sources = dict(stackbench=dict(commit="0" * 40, dirty=False), ntcp=dict(rev="1" * 40, input="github:minhuw/ntcp"))
         plan = planning.plan_json(Plugin(), "6.12.58", [4], cases, entries, per_case, "release", sources, settings)
         self.assertEqual(plan["measure"]["profile_points"], self.POINT)
         self.assertEqual([c["profile_point"] for c in plan["cases"]], ["get95:fixed", "get95:fixed"])

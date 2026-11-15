@@ -184,6 +184,7 @@ def guest_root(root, server="enp0s3", client="enp0s4", driver="mlx5_core", macs=
 
 # The ntcp revision of the fake run's sources (harness/plan.py sources()).
 NTCP_REV = "b03d72ab1f159d9871af6edd0331a725f4f0db48"
+NTCP_INPUT = "github:minhuw/ntcp"
 # The shim an ntcp case runs (harness/matrix.py ntcp_mux()): its store path, the variant's backendLibs, and
 # the fake run's stackbench commit.
 NTCP_MUX = dict(path=store("ntcp-mux-0.0.1", "m"), commit="7e26e26c4a25c62ba0b01ffc79d3196b70bdb666", dirty=False)
@@ -198,7 +199,8 @@ def case_spec(stack="linux", owners=1, kind="serve", variant="v", ports=(7007,),
                 network=dict(server=server, client=client, prefix=24),
                 case=dict(name=f"{variant}-{owners}", variant=variant, stack=stack, owners=owners,
                           native_owners=stacks.native_owners(stack, owners), kind=kind, flamegraphs=False)
-                | (dict(ntcp_rev=NTCP_REV, ntcp_mux=dict(NTCP_MUX)) if stack == "ntcp" else {}),
+                | (dict(ntcp_rev=NTCP_REV, ntcp_input=NTCP_INPUT, ntcp_mux=dict(NTCP_MUX))
+                   if stack == "ntcp" else {}),
                 vfs=dict(server=dict(pci="0000:00:03.0", mac=SERVER_MAC, vendor="0x15b3", device=VF_DEVICE),
                          client=dict(pci="0000:00:04.0", mac=CLIENT_MAC, vendor="0x15b3", device=VF_DEVICE)),
                 paths=dict(dict(variant=store("variant"), roots={},

@@ -26,9 +26,11 @@ none, are never compared (one_diagnostic()).
 
 The plan records the run's `sources` (sources()): stackbench's commit (the
 checkout's git HEAD, `dirty` where its tracked files differ from it) and the
-ntcp flake input's locked revision (flake.lock), which every ntcp case's guest
-spec, case.json and guest case.json ("native") carry as `ntcp_rev`, beside
-the ntcp-mux shim's store path and that commit as `ntcp_mux`;
+ntcp flake input's locked revision and where it was taken from (flake.lock),
+which every ntcp case's guest spec, case.json and guest case.json ("native")
+carry as `ntcp_rev` and `ntcp_input` (e.g. "github:minhuw/ntcp", or
+"git+file:///...?ref=BRANCH" for an unmerged local branch), beside the
+ntcp-mux shim's store path and that commit as `ntcp_mux`;
 summary.json carries the sources too. A checkout without either fails.
 
 A run that measures may name profile points (--profile-point, measure.profile_points()):
@@ -464,8 +466,9 @@ def case_root_keys(entries, keys):
 
 def sources(commands, root):
     """The run's sources from the checkout at `root`: stackbench's commit (git HEAD; `dirty` where
-    the tracked files differ from it) and the ntcp flake input's locked revision (flake.lock's
-    NTCP_INPUT). A commit or revision that is missing or not one fails."""
+    the tracked files differ from it) and the ntcp flake input's locked revision and source (flake.lock's
+    NTCP_INPUT, flake_input()). A commit or revision that is missing or not one fails, as does a source
+    that is neither a github nor a git input."""
     _, head = commands.output(["git", "-C", str(root), "rev-parse", "--verify", "HEAD"], "git-head")
     _, status = commands.output(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
                                 "git-status")
@@ -475,12 +478,30 @@ def sources(commands, root):
     try:
         lock = json.loads(path.read_text())
         node = lock["nodes"][lock["root"]]["inputs"][NTCP_INPUT]
-        rev = lock["nodes"][node]["locked"]["rev"]
+        locked = lock["nodes"][node]["locked"]
+        rev = locked["rev"]
     except (OSError, ValueError, KeyError, TypeError) as error:
-        rev = f"none ({type(error).__name__}: {error})"
+        locked, rev = None, f"none ({type(error).__name__}: {error})"
     require(type(rev) is str and REVISION.fullmatch(rev), f"{path}: the {NTCP_INPUT} input's locked revision {rev!r} "
             f"is not a git revision")
-    return dict(stackbench=dict(commit=commit, dirty=bool(status.strip())), ntcp=dict(rev=rev))
+    source = flake_input(locked)
+    require(source is not None, f"{path}: the {NTCP_INPUT} input's locked source {locked!r} is neither a github nor "
+            f"a git input")
+    return dict(stackbench=dict(commit=commit, dirty=bool(status.strip())), ntcp=dict(rev=rev, input=source))
+
+
+def flake_input(locked):
+    """The flake reference, without its revision, of a flake.lock `locked` node: "github:OWNER/REPO" or
+    "git+URL" with "?ref=REF" when it names one; None for any other type or a malformed node."""
+    if not isinstance(locked, dict):
+        return None
+    fields = {key: locked.get(key) for key in ("type", "owner", "repo", "url", "ref")}
+    if fields["type"] == "github" and all(isinstance(fields[k], str) and fields[k] for k in ("owner", "repo")):
+        return f"github:{fields['owner']}/{fields['repo']}"
+    if fields["type"] == "git" and isinstance(fields["url"], str) and fields["url"]:
+        ref = fields["ref"]
+        return f"git+{fields['url']}" + (f"?ref={ref}" if isinstance(ref, str) and ref else "")
+    return None
 
 
 def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_type, sources, measure=None,
