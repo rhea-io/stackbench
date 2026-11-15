@@ -105,8 +105,13 @@ DIAGNOSTICS = {
         what="Every ntcp-mux owner records how long each request stays in it (its configuration's "
              "\"residence\": true): from the NIC's RX hardware timestamp of the request's last byte, mapped to "
              "CLOCK_MONOTONIC by a per-owner clock calibration, to the drive that emits its response (a lower and an "
-             "upper bound, and the write's deferral). It enables RX timestamps on the port, timestamp records on "
-             "every connection and a clock pairing every 100 ms. Compare it only with runs of the same diagnostic."),
+             "upper bound, and the write's deferral), split at the drive that picked the request up (pickup wait, "
+             "time in the owner), with the responses the owner emitted while it waited, every drive's duration by "
+             "kind (idle, rx, flush) and the longest of each per window; per window each owner's M/D/1 p99 beside "
+             "the measured one and each vCPU's local timer interrupts and steal. It enables RX timestamps on the "
+             "port, timestamp records on every connection, a clock pairing every 100 ms and one clock read per "
+             "drive. Compare it only with runs of the same diagnostic (shims since residence-plus read the clock "
+             "once more per drive than earlier ones)."),
 }
 # The diagnostic of each Xylem timestamp source (run.py --measure-client-timestamps).
 TIMESTAMP_DIAGNOSTICS = {d["timestamps"]: name for name, d in DIAGNOSTICS.items() if "timestamps" in d}

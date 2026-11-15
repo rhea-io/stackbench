@@ -2,6 +2,8 @@
 import hashlib
 import inspect
 import json
+import math
+import random
 from pathlib import Path
 import re
 import shutil
@@ -628,23 +630,44 @@ def finished(refusals=None, final=None, token=TOKEN, shim_counts=None, **counter
                 snapshot=dict(token=token, counters=counters, refusals=refusals, shim=counts))
 
 
-def residence(samples=0, lower=None, upper=None, deferral=None, supported=True, fit=True, **counts):
+def residence(samples=0, lower=None, upper=None, deferral=None, supported=True, fit=True, pickup=None, in_owner=None,
+              ahead=None, drives=None, longest=None, tick_ns=1_000_000_000, **counts):
     """An owner's residence record (stacks/ntcp/src/residence.rs): <counts> over none, <samples> of
-    them from flush drives, and histograms {lower bound: count} (each by default all samples in the
-    1024 ns bucket)."""
+    them from flush drives, each a response, histograms {lower bound: count} (each by default all samples in the
+    1024 ns bucket; the split ones in the 512 ns one), ahead rows {lower bound: {count: samples}} (by default all
+    samples none ahead, in the 1024 ns row), drive histograms {kind: {lower bound: count}} (by default 4 idle drives
+    in the 512 ns bucket and one rx drive per sample in the 1024 ns one), the longest of each kind (by default one
+    of each counted kind at its bucket's lower bound, at tick 5) and <tick_ns>."""
+    without = counts.pop("counts_without", None)
     counts = dict(dict.fromkeys(native.NTCP_RESIDENCE_COUNTS, 0), samples=samples, samples_flush=samples,
-                  calibrations=12) | counts
-    histogram = lambda given: {str(k): v for k, v in (given if given is not None else
-                                                       ({1024: samples} if samples else {})).items()}
+                  responses=samples, calibrations=12) | counts
+    split = counts["samples"] - counts["unsplit"]
+    histogram = lambda given, default: {str(k): v for k, v in (given if given is not None else
+                                                                ({default: samples} if samples else {})).items()}
+    splitted = lambda given: {str(k): v for k, v in (given if given is not None else
+                                                      ({512: split} if split else {})).items()}
+    known = split - counts["ahead_unknown"]
+    ahead = ahead if ahead is not None else ({1024: {0: known}} if known else {})
+    drives = drives if drives is not None else dict(idle={512: 4}, rx={1024: samples} if samples else {}, flush={})
+    longest = longest if longest is not None else {kind: dict(ns=min(h), tick_ns=5) if h else None
+                                                    for kind, h in drives.items()}
     return dict(rx_timestamps=dict(supported=supported, queue_enabled=True), counts=counts,
                 fit=dict(rate_ns_per_tick=0.8, residual_rms_ns=12.5, max_residual_ns=30.0, rate_stderr=1e-9,
                          inliers=16, outliers=0, samples=16) if fit else None,
-                bucket_scheme="ns: ...",
-                histograms=dict(lower_ns=histogram(lower), upper_ns=histogram(upper), deferral_ns=histogram(deferral)))
+                bucket_scheme="ns: ...", tick_ns=tick_ns,
+                histograms=dict(lower_ns=histogram(lower, 1024), upper_ns=histogram(upper, 1024),
+                                deferral_ns=histogram(deferral, 1024), pickup_ns=splitted(pickup),
+                                in_owner_ns=splitted(in_owner)),
+                ahead=dict(columns="requests: ...",
+                           by_lower_ns={str(row): {str(c): n for c, n in columns.items()}
+                                        for row, columns in ahead.items()}),
+                drives=dict({f"{kind}_ns": {str(k): v for k, v in h.items()} for kind, h in drives.items()},
+                            longest=longest)) | ({} if without is None else dict(
+        counts={k: v for k, v in counts.items() if k != without}))
 
 
 RESIDENCE_SETTINGS = dict(tx_timestamp_phases=8, rx_timestamp_ranges=8, calibration_period_ns=100_000_000,
-                          calibration_window=16, calibration_reads=3)
+                          calibration_window=16, calibration_reads=3, emissions=1024)
 
 
 def residing(*records):
@@ -888,7 +911,25 @@ class StatusFileTest(unittest.TestCase):
                 (residence(2, samples_flush=1), "not samples_flush \\+ samples_service"),
                 (dict(residence(1), fit=dict(rate=1)), "residence fit"),
                 (dict(residence(1), rx_timestamps=dict(supported="yes", queue_enabled=None)), "rx_timestamps"),
-                (None, "no residence record")):
+                (None, "no residence record"),
+                # the pickup split, ahead, drives and tick each fail loud when missing or inconsistent
+                ({k: v for k, v in residence(1).items() if k != "ahead"}, "residence record keys"),
+                ({k: v for k, v in residence(1).items() if k != "drives"}, "residence record keys"),
+                ({k: v for k, v in residence(1).items() if k != "tick_ns"}, "residence record keys"),
+                (dict(residence(1), tick_ns=-1), "residence tick_ns"),
+                (residence(1, counts_without="responses"), "residence counts"),
+                (dict(residence(1), histograms={k: v for k, v in residence(1)["histograms"].items()
+                                                if k != "in_owner_ns"}), "residence histograms"),
+                (residence(2, unsplit=1, pickup={512: 2}), "pickup_ns holds 2 of 1 samples"),
+                (residence(2, ahead_unknown=1, ahead={1024: {0: 2}}), "ahead holds 2 of 1 samples"),
+                (residence(1, ahead={1024: {8192: 1}}), "column 8192 is past 4096"),
+                (residence(1, ahead={1000: {0: 1}}), "no residence bucket's lower bound"),
+                (residence(2, responses=1), "samples 2 exceed the responses 1"),
+                (residence(2, unsplit=3), "exceed the samples 2"),
+                (residence(1, longest=dict(idle=dict(ns=4096, tick_ns=1), rx=None, flush=None)),
+                 "longest idle drive of 4096 ns is in no bucket"),
+                (residence(1, longest=dict(idle=None, rx=None)), "residence longest drives"),
+                (dict(residence(1), drives=dict(residence(1)["drives"], busy_ns={})), "residence drives")):
             with self.subTest(why=why), self.assertRaisesRegex(stacks.StackError, why):
                 native.residence_record(broken, "owner 0")
         # the growth over a window: counts and buckets grown, their quantiles, the fit at both ends
@@ -905,8 +946,8 @@ class StatusFileTest(unittest.TestCase):
         self.assertEqual(grown["quantiles"]["lower_ns"], dict(p50_ns=73728, p99_ns=73728))
         self.assertEqual(grown["quantiles"]["deferral_ns"], dict(p50_ns=1, p99_ns=1))
         self.assertEqual(grown["fit"], dict(begin=None, end=after["fit"]))
-        with self.assertRaisesRegex(stacks.StackError, "ntcp owner 0: residence counts \\['samples', 'samples_flush', "
-                                    "'tx_blocked'\\] went back"):
+        with self.assertRaisesRegex(stacks.StackError, "ntcp owner 0: residence counts \\['responses', 'samples', "
+                                    "'samples_flush', 'tx_blocked'\\] went back"):
             native.residence_growth(after, before, "ntcp owner 0")
         shrunk = native.residence_record(residence(5, lower={1024: 5}, upper={1024: 2, 2048: 3}, deferral={0: 5},
                                                    uncalibrated_reads=3, tx_blocked=1), "o")
@@ -917,6 +958,101 @@ class StatusFileTest(unittest.TestCase):
         self.assertEqual(summed["counts"]["samples"], 6)
         self.assertEqual(summed["histograms"]["lower_ns"], {1024: 2, 65536: 4})
         self.assertEqual(summed["quantiles"]["lower_ns"], dict(p50_ns=73728, p99_ns=73728))
+
+    def test_a_residence_window_grows_its_split_ahead_and_drives(self):
+        before = native.residence_record(residence(
+            2, lower={1024: 2}, pickup={0: 2}, in_owner={1024: 2}, ahead={1024: {0: 2}},
+            drives=dict(idle={512: 10}, rx={1024: 2}, flush={256: 1}), tick_ns=1_000_000_000), "o")
+        # 100 samples more: 98 at ~1 us none ahead, 2 at 64 us with 3 and 5 ahead; one unsplit, one ahead_unknown
+        after = native.residence_record(residence(
+            104, lower={1024: 100, 65536: 4}, unsplit=1, ahead_unknown=1, pickup={0: 99, 61440: 4},
+            in_owner={1024: 103}, ahead={1024: {0: 100}, 65536: {3: 1, 5: 1}},
+            drives=dict(idle={512: 30, 1 << 20: 1}, rx={1024: 104}, flush={256: 1}),
+            longest=dict(idle=dict(ns=(1 << 20) + 5, tick_ns=1_200_000_000), rx=dict(ns=1100, tick_ns=1_100_000_000),
+                         flush=None), tick_ns=1_500_000_000), "o")
+        grown = native.residence_growth(before, after, "ntcp owner 0")
+        self.assertEqual(grown["window_ns"], 500_000_000)
+        self.assertEqual((grown["counts"]["samples"], grown["counts"]["unsplit"], grown["counts"]["ahead_unknown"]),
+                         (102, 1, 1))
+        self.assertEqual(grown["histograms"]["pickup_ns"], {0: 97, 61440: 4})
+        self.assertEqual(grown["ahead"]["by_lower_ns"], {1024: {0: 98}, 65536: {3: 1, 5: 1}})
+        self.assertEqual(grown["ahead"]["overall"], dict(columns={0: 98, 3: 1, 5: 1}, samples=100, mean=0.08))
+        # the window's lower p99 falls in the 65536 bucket: the samples at or above it had 3 and 5 ahead
+        self.assertEqual(grown["quantiles"]["lower_ns"]["p99_ns"], 73728)
+        self.assertEqual(grown["ahead"]["above_p99"], dict(from_lower_ns=65536, columns={3: 1, 5: 1}, samples=2,
+                                                           mean=4.0))
+        self.assertEqual(grown["drives"]["idle"], dict(histogram={512: 20, 1 << 20: 1}, count=21,
+                                                       quantiles=dict(p50_ns=576, p99_ns=(1 << 20) + (1 << 17))))
+        self.assertEqual(grown["drives"]["flush"]["count"], 0)
+        self.assertEqual(grown["longest"]["idle"], dict(ns=(1 << 20) + 5, tick_ns=1_200_000_000))
+        with self.assertRaisesRegex(stacks.StackError, "ahead row 1024 went back"):
+            native.residence_growth(after, native.residence_record(residence(
+                104, lower={1024: 100, 65536: 4}, unsplit=1, ahead_unknown=1, pickup={0: 99, 61440: 4},
+                in_owner={1024: 103}, ahead={1024: {0: 2}, 65536: {3: 100}}, tick_ns=2_000_000_000), "o"),
+                "ntcp owner 0")
+        # the same counts at an earlier tick: only the tick went back
+        earlier = dict(after, tick_ns=after["tick_ns"] - 500_000_000)
+        with self.assertRaisesRegex(stacks.StackError, "tick_ns went back by 500000000"):
+            native.residence_growth(after, earlier, "ntcp owner 0")
+        summed = native.residence_summed([grown, grown])
+        self.assertEqual(summed["ahead"]["above_p99"]["columns"], {3: 2, 5: 2})
+        self.assertEqual(summed["drives"]["idle"]["count"], 42)
+        self.assertEqual(summed["longest"], dict(idle=dict(ns=(1 << 20) + 5, tick_ns=1_200_000_000),
+                                                 rx=dict(ns=1100, tick_ns=1_100_000_000), flush=None))
+
+    def test_the_md1_prediction(self):
+        # P(W = 0) = 1 - rho; P(W <= S) = (1 - rho) e^rho (Erlang's first term alone)
+        service, rho = 1000.0, 0.5
+        self.assertAlmostEqual(native.md1_wait_cdf(0, rho / service, service), 0.5)
+        self.assertAlmostEqual(native.md1_wait_cdf(service, rho / service, service), 0.5 * math.exp(0.5), places=12)
+        self.assertEqual(native.md1_sojourn_cdf(service - 1, rho / service, service), 0.0)
+        # a quantile in the atom at W = 0 is S itself
+        self.assertEqual(native.md1_sojourn_quantile([(1.0, 0.005 / service, service)], 99), service)
+        # unstable and malformed queues
+        self.assertIsNone(native.md1_sojourn_quantile([(1.0, 1 / service, service)], 99))
+        with self.assertRaisesRegex(stacks.StackError, "mixture weights"):
+            native.md1_sojourn_quantile([(0.5, rho / service, service)], 99)
+        # against a seeded simulation of FCFS (Lindley's recursion) at n0cd's per-owner rates, S = 6.44 us
+        rng = random.Random(1)
+        for rate in (43.1e3, 76.8e3, 87.2e3):
+            lam, service = rate / 1e9, 6440.0
+            wait, sojourns = 0.0, []
+            for _ in range(400_000):
+                wait = max(0.0, wait + service - rng.expovariate(lam))
+                sojourns.append(wait + service)
+            sojourns.sort()
+            simulated = sojourns[int(0.99 * len(sojourns))]
+            model = native.md1_sojourn_quantile([(1.0, lam, service)], 99)
+            with self.subTest(rate=rate):
+                self.assertLess(abs(model - simulated) / simulated, 0.03, (model, simulated))
+        # n0cd's numbers (mg1.out, simulated per owner): 17.9, 27.7, 32.1 us
+        self.assertEqual([round(native.md1_sojourn_quantile([(1.0, r / 1e9, 6440.0)], 99) / 1000, 1)
+                          for r in (43.1e3, 76.8e3, 87.2e3)], [17.9, 27.6, 32.3])
+        # several owners' requests together lie between the owners'
+        alone = [native.md1_sojourn_quantile([(1.0, r / 1e9, 6440.0)], 99) for r in (43.1e3, 87.2e3)]
+        both = native.md1_sojourn_quantile([(0.5, 43.1e3 / 1e9, 6440.0), (0.5, 87.2e3 / 1e9, 6440.0)], 99)
+        self.assertTrue(alone[0] < both < alone[1], (alone, both))
+
+    def test_an_owners_queueing(self):
+        quantiles = dict(lower_ns=dict(p50_ns=8192, p99_ns=30720), upper_ns=dict(p50_ns=9216, p99_ns=32768))
+        # 2.3M responses in 30 s, 14.8 s of work: S 6.43 us, 76.7k/s, rho 0.49
+        row = native.queueing(2_300_000, 14_800_000_000, 30_000_000_000, quantiles)
+        self.assertAlmostEqual(row["service_ns"], 6434.78, places=2)
+        self.assertAlmostEqual(row["rate_per_second"], 76666.67, places=2)
+        self.assertAlmostEqual(row["rho"], 14.8 / 30)
+        self.assertEqual(row["model_p99_ns"], native.md1_sojourn_quantile([(1.0, 2.3e6 / 30e9, 14.8e9 / 2.3e6)], 99))
+        self.assertEqual((row["lower_p99_ns"], row["upper_p99_ns"]), (30720, 32768))
+        self.assertAlmostEqual(row["lower_over_model"], 30720 / row["model_p99_ns"])
+        # nothing to divide by, or an unstable queue: no model
+        for requests, work, window in ((0, 1, 1), (10, 1, 0), (10, 2_000, 1_000)):
+            with self.subTest(requests=requests, work=work, window=window):
+                self.assertIsNone(native.queueing(requests, work, window, quantiles)["model_p99_ns"])
+        summed = native.queueing_summed([row, native.queueing(1_300_000, 8_400_000_000, 30_000_000_000, quantiles)],
+                                        quantiles)
+        self.assertEqual(summed["requests"], 3_600_000)
+        self.assertTrue(native.queueing(1_300_000, 8_400_000_000, 30_000_000_000, quantiles)["model_p99_ns"]
+                        < summed["model_p99_ns"] < row["model_p99_ns"])
+        self.assertIsNone(native.queueing_summed([row, native.queueing(0, 0, 1, quantiles)], quantiles)["model_p99_ns"])
 
     def test_the_residence_the_shim_recorded(self):
         on = dict(residence=True)

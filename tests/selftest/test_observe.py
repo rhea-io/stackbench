@@ -48,6 +48,7 @@ INTERRUPTS = """           CPU0       CPU1       CPU2
  60:          2          0          0  PCI-MSIX-0000:00:04.0   0-edge      mlx5_async0@pci:0000:00:04.0
  61:          5        {c1}          0  PCI-MSIX-0000:00:04.0   1-edge      mlx5_comp0@pci:0000:00:04.0
 NMI:          0          0          0   Non-maskable interrupts
+LOC:        {l0}        {l1}         30   Local timer interrupts
 """
 NSTAT = """#kernel
 IpInReceives                    {i}         0.0
@@ -140,7 +141,7 @@ class ProcTest(unittest.TestCase):
         self.assertEqual(observe.nstat(NSTAT.format(i=7, o=9))["TcpOutSegs"], 9)
         with self.assertRaisesRegex(Failure, r"nstat shows no \['TcpRetransSegs'\]"):
             observe.nstat("TcpInSegs 1 0.0\nTcpOutSegs 1 0.0\nTcpExtDelayedACKs 1 0.0\n")
-        self.assertEqual(observe.interrupts(INTERRUPTS.format(c1=4), CLIENT_PCI), {
+        self.assertEqual(observe.interrupts(INTERRUPTS.format(c1=4, l0=10, l1=20), CLIENT_PCI), {
             60: dict(name="mlx5_async0@pci:0000:00:04.0", counts={0: 2, 1: 0, 2: 0}),
             61: dict(name="mlx5_comp0@pci:0000:00:04.0", counts={0: 5, 1: 4, 2: 0})})
 
@@ -259,7 +260,9 @@ class Owners:
     drives_flush and drives_service grow clock_reads too (each drive reads the clock), and "received_per_drive"
     ({bucket: per answer}) grows the received buckets. With `residence`, each owner's shim counts hold a residence
     record (stacks/ntcp/src/residence.rs), whose growth "residence" is the samples per answer: each a
-    lower bound in the 1024 ns bucket, an upper in the 2048 ns one and no deferral."""
+    response, a lower bound in the 1024 ns bucket, an upper in the 2048 ns one, no deferral, a pickup wait of 0, its
+    time in the owner in the 1024 ns bucket, none ahead, and one rx drive in the 1024 ns bucket (the longest rx drive);
+    its tick_ns grows by a second at every answer."""
 
     def __init__(self, path, owners=4, answering=None, growth=None, steering=None, residence=False):
         self.path, self.owners = Path(path), owners
@@ -277,7 +280,11 @@ class Owners:
                 shim["residence"] = dict(
                     rx_timestamps=dict(supported=True, queue_enabled=True),
                     counts=dict.fromkeys(native.NTCP_RESIDENCE_COUNTS, 0), fit=None, bucket_scheme="ns: ...",
-                    histograms={name: {} for name in native.NTCP_RESIDENCE_HISTOGRAMS})
+                    tick_ns=1_000_000_000,
+                    histograms={name: {} for name in (*native.NTCP_RESIDENCE_HISTOGRAMS, *native.NTCP_RESIDENCE_SPLIT)},
+                    ahead=dict(columns="requests: ...", by_lower_ns={}),
+                    drives=dict({f"{kind}_ns": {} for kind in native.NTCP_RESIDENCE_DRIVES},
+                                longest=dict.fromkeys(native.NTCP_RESIDENCE_DRIVES)))
         self.snapshots = {o: None for o in range(owners)}
         self.steering = steering or dict(mode="rss", algorithm="Default", key_octets=40, table=[0, 1, 2, 3])
         self.write()
@@ -293,14 +300,26 @@ class Owners:
         for owner in self.answering:
             if (self.snapshots[owner] or {}).get("token") != token:
                 shim = self.shims[owner]
+                # (a test may have taken either away from the record, for the hook to refuse)
+                if "tick_ns" in shim.get("residence", {}):
+                    shim["residence"]["tick_ns"] += 1_000_000_000
+                if "drives" in shim.get("residence", {}):
+                    # a snapshot starts the longest drives anew
+                    shim["residence"]["drives"]["longest"] = dict.fromkeys(native.NTCP_RESIDENCE_DRIVES)
                 for name, step in self.growth.get(owner, {}).items():
                     if name == "residence":
                         record = shim["residence"]
-                        for count in ("samples", "samples_flush", "stamped_reads"):
+                        for count in ("responses", "samples", "samples_flush", "stamped_reads"):
                             record["counts"][count] += step
-                        for histogram, lower in (("lower_ns", "1024"), ("upper_ns", "2048"), ("deferral_ns", "0")):
+                        for histogram, lower in (("lower_ns", "1024"), ("upper_ns", "2048"), ("deferral_ns", "0"),
+                                                 ("pickup_ns", "0"), ("in_owner_ns", "1024")):
                             buckets = record["histograms"][histogram]
                             buckets[lower] = buckets.get(lower, 0) + step
+                        row = record["ahead"]["by_lower_ns"].setdefault("1024", {})
+                        row["0"] = row.get("0", 0) + step
+                        drives = record["drives"]
+                        drives["rx_ns"]["1024"] = drives["rx_ns"].get("1024", 0) + step
+                        drives["longest"]["rx"] = dict(ns=1024, tick_ns=record["tick_ns"])
                         continue
                     if name in native.NTCP_EVENT_BUCKETS:
                         # an epoll_wait of that bucket counts in epoll_waits too
@@ -336,7 +355,7 @@ class HooksTest(unittest.TestCase):
         self.proc = self.tmp / "proc"
         self.proc.mkdir()
         (self.proc / "stat").write_text(STAT)
-        (self.proc / "interrupts").write_text(INTERRUPTS.format(c1=4))
+        (self.proc / "interrupts").write_text(INTERRUPTS.format(c1=4, l0=10, l1=20))
         for irq in (60, 61):
             (self.proc / f"irq/{irq}").mkdir(parents=True)
             (self.proc / f"irq/{irq}/smp_affinity_list").write_text("0-2\n")
@@ -364,7 +383,7 @@ class HooksTest(unittest.TestCase):
             (self.proc / "stat").write_text(STAT.replace("cpu1 10 20 30", "cpu1 15 20 33")
                                             .replace("cpu2 9 9 9 9 9 9 9 9", "cpu2 99 9 9 9 9 9 19 9"))
             (self.proc / "schedstat").write_text(SCHEDSTAT.replace("cpu1 0 0 10 5 7 3 5000 600", "cpu1 0 0 10 5 7 3 7000 650"))
-            (self.proc / "interrupts").write_text(INTERRUPTS.format(c1=40))
+            (self.proc / "interrupts").write_text(INTERRUPTS.format(c1=40, l0=10, l1=20))
             (self.proc / "irq/61/smp_affinity_list").write_text("1\n")
             system.tcp = [1100, 2700]
         observer, (fields, problems) = self.observe(system, during=during)
@@ -784,9 +803,38 @@ class HooksTest(unittest.TestCase):
 
     def test_the_residence_of_a_window_per_owner_and_summed(self):
         self.ctx.native = dict(status=str(self.status), residence=True)
-        owners = Owners(self.status, growth={0: dict(residence=3), 1: dict(residence=1)}, residence=True)
-        _, (fields, problems) = self.window(self.hooks(owners))
+        owners = Owners(self.status, growth={0: dict(residence=3, run_ns=30_000, wait_ns=10_000, spin_ns=10_000),
+                                             1: dict(residence=1, run_ns=5_000)}, residence=True)
+        # guest CPUs 0-2's LOC interrupts and steal grow over the window (steal: /proc/stat's 8th field)
+        hooks = self.hooks(owners)
+        states = [hook.begin(self.ctx, "w") for hook in hooks]
+        (self.proc / "interrupts").write_text(INTERRUPTS.format(c1=4, l0=110, l1=20))
+        (self.proc / "stat").write_text(STAT.replace("cpu1 10 20 30 40 50 60 70 80", "cpu1 10 20 30 40 50 60 70 83"))
+        _, (fields, problems) = [hook.end(self.ctx, "w", state) for hook, state in reversed(list(zip(hooks, states)))]
         self.assertEqual(problems, [])
+        ticks = os.sysconf("SC_CLK_TCK")
+        self.assertEqual(fields["vcpus"], dict(clock_ticks_per_second=ticks, cpus={
+            "0": dict(loc=100, steal_ticks=0, steal_us=0), "1": dict(loc=0, steal_ticks=3, steal_us=3_000_000 // ticks),
+            "2": dict(loc=0, steal_ticks=0, steal_us=0)}))
+        self.assertNotIn("vcpus", fields["snapshots"]["begin"])
+        # the split, ahead and drives of the window, and the owner's queueing beside its measured p99
+        zero = fields["residence"]["owners"]["0"]
+        self.assertEqual((zero["histograms"]["pickup_ns"], zero["histograms"]["in_owner_ns"]), ({0: 3}, {1024: 3}))
+        self.assertEqual(zero["ahead"]["overall"], dict(columns={0: 3}, samples=3, mean=0.0))
+        self.assertEqual(zero["ahead"]["above_p99"], dict(from_lower_ns=1024, columns={0: 3}, samples=3, mean=0.0))
+        self.assertEqual((zero["drives"]["rx"]["count"], zero["longest"]["rx"]),
+                         (3, dict(ns=1024, tick_ns=3_000_000_000)))
+        self.assertEqual(zero["window_ns"], 1_000_000_000)
+        queueing = zero["queueing"]
+        self.assertEqual((queueing["requests"], queueing["work_ns"], queueing["window_ns"]), (3, 20_000, 1_000_000_000))
+        self.assertAlmostEqual(queueing["service_ns"], 20_000 / 3)
+        self.assertAlmostEqual(queueing["rho"], 2e-5)
+        self.assertEqual(queueing["model_p99_ns"], native.md1_sojourn_quantile([(1.0, 3e-9, 20_000 / 3)], 99))
+        self.assertEqual(queueing["lower_p99_ns"], 1152)
+        # an owner without a request has no model, and so has the owners' sum then
+        self.assertIsNone(fields["residence"]["owners"]["2"]["queueing"]["model_p99_ns"])
+        self.assertIsNone(fields["residence"]["summed"]["queueing"]["model_p99_ns"])
+        self.assertEqual(fields["residence"]["model"], native.NTCP_RESIDENCE_MODEL)
         residence = fields["residence"]
         self.assertEqual(residence["diagnostic"], stacks.NTCP_OWNER_RESIDENCE)
         self.assertEqual(sorted(residence["owners"]), ["0", "1", "2", "3"])
@@ -795,7 +843,9 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(zero["histograms"]["lower_ns"], {1024: 3})
         self.assertEqual(zero["quantiles"], dict(lower_ns=dict(p50_ns=1152, p99_ns=1152),
                                                  upper_ns=dict(p50_ns=2304, p99_ns=2304),
-                                                 deferral_ns=dict(p50_ns=1, p99_ns=1)))
+                                                 deferral_ns=dict(p50_ns=1, p99_ns=1),
+                                                 pickup_ns=dict(p50_ns=1, p99_ns=1),
+                                                 in_owner_ns=dict(p50_ns=1152, p99_ns=1152)))
         self.assertEqual(zero["fit"], dict(begin=None, end=None))
         self.assertEqual(residence["owners"]["2"]["quantiles"]["lower_ns"], dict(p50_ns=None, p99_ns=None))
         self.assertEqual(residence["summed"]["counts"]["samples"], 4)
@@ -806,10 +856,32 @@ class HooksTest(unittest.TestCase):
         _, (fields, problems) = self.window(self.hooks(owners), "w2")
         self.assertEqual(problems, [f"the {stacks.NTCP_OWNER_RESIDENCE} diagnostic recorded no sample"])
         self.assertEqual(fields["residence"]["summed"]["counts"]["samples"], 0)
-        # an owner whose record is missing fails the window loudly
+        # every owner with a request: the sum's model is that of all their requests
+        owners.growth = {o: dict(residence=1 + o, run_ns=10_000) for o in range(4)}
+        _, (fields, problems) = self.window(self.hooks(owners), "w2b")
+        self.assertEqual(problems, [])
+        summed = fields["residence"]["summed"]["queueing"]
+        self.assertEqual(summed["requests"], 10)
+        self.assertIsNotNone(summed["model_p99_ns"])
+        # an owner whose record is missing, or lacks a new field, fails the window loudly
+        owners.growth = {}
+        for field in ("ahead", "drives", "tick_ns"):
+            removed = owners.shims[3]["residence"].pop(field)
+            why = "ntcp owner 3's beginning snapshot: residence record keys"
+            with self.subTest(field=field), self.assertRaisesRegex(stacks.StackError, why):
+                self.window(self.hooks(owners), f"w-{field}")
+            owners.shims[3]["residence"][field] = removed
+        del owners.shims[3]["residence"]["histograms"]["pickup_ns"]
+        with self.assertRaisesRegex(stacks.StackError, "ntcp owner 3's beginning snapshot: residence histograms"):
+            self.window(self.hooks(owners), "w-pickup")
         del owners.shims[3]["residence"]
         with self.assertRaisesRegex(stacks.StackError, "ntcp owner 3's beginning snapshot: no residence record"):
             self.window(self.hooks(owners), "w3")
+        # a guest without a LOC row fails a residence window loudly
+        (self.proc / "interrupts").write_text("\n".join(INTERRUPTS.format(c1=4, l0=1, l1=1).splitlines()[:-1]))
+        owners = Owners(self.status, growth={0: dict(residence=1)}, residence=True)
+        with self.assertRaisesRegex(Failure, "/proc/interrupts has 0 LOC rows"):
+            self.window(self.hooks(owners), "w4")
 
     def test_a_residence_record_without_the_diagnostic_is_a_problem(self):
         owners = Owners(self.status, growth={0: dict(residence=1)}, residence=True)

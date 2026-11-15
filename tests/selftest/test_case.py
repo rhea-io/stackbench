@@ -189,19 +189,28 @@ residence = os.environ.get("FAKE_RESIDENCE", "") == "1" if os.environ.get("FAKE_
     config.get("residence", False)
 samples = int(os.environ.get("FAKE_RESIDENCE_SAMPLES") or 2)
 record = dict(rx_timestamps=dict(supported=True, queue_enabled=True),
-              counts=dict({name: 0 for name in ("samples", "samples_flush", "samples_service", "tx_blocked",
+              counts=dict({name: 0 for name in ("responses", "samples", "unsplit", "stamped_in_pickup",
+                                                "ahead_unknown", "samples_flush", "samples_service", "tx_blocked",
                                                 "stamped_reads", "unstamped_reads", "uncalibrated_reads",
                                                 "coalesced_reads", "continuation_writes", "capacity_writes",
                                                 "partial_writes", "open_writes", "cancelled", "closed",
                                                 "closed_events", "unmatched", "negative", "calibrations",
                                                 "calibration_rejected", "clock_errors")},
-                          samples=samples, samples_flush=samples, stamped_reads=samples, calibrations=20),
+                          responses=samples, samples=samples, samples_flush=samples, stamped_reads=samples,
+                          calibrations=20),
               fit=dict(rate_ns_per_tick=0.8, residual_rms_ns=9.0, max_residual_ns=20.0, rate_stderr=1e-9, inliers=16,
                        outliers=0, samples=16),
               bucket_scheme="ns: one bucket per value below 16, then 8 per power of two; keys are lower bounds",
+              tick_ns=5_000_000_000,
               histograms=dict(lower_ns={"9216": samples} if samples else {},
                               upper_ns={"11264": samples} if samples else {},
-                              deferral_ns={"512": samples} if samples else {}))
+                              deferral_ns={"512": samples} if samples else {},
+                              pickup_ns={"1024": samples} if samples else {},
+                              in_owner_ns={"7680": samples} if samples else {}),
+              ahead=dict(columns="requests: ...", by_lower_ns={"9216": {"1": samples}} if samples else {}),
+              drives=dict(idle_ns={"512": 40}, rx_ns={"4096": samples} if samples else {}, flush_ns={},
+                          longest=dict(idle=dict(ns=560, tick_ns=4_000_000_000),
+                                       rx=dict(ns=4100, tick_ns=4_500_000_000) if samples else None, flush=None)))
 members = [dict(owner=i, address=config["address"], state="waiting", max_buffer_bytes=None, buffer_floor=None,
                 buffers=None, tcp_segmentation=None, listening=[], backlogs={}, counters=None, refusals=None,
                 shim=None, snapshot=None)
@@ -240,7 +249,7 @@ def write():
                   socket_buffers=socket_buffers, members=members)
     if residence:
         status["residence"] = dict(tx_timestamp_phases=8, rx_timestamp_ranges=8, calibration_period_ns=100000000,
-                                   calibration_window=16, calibration_reads=3)
+                                   calibration_window=16, calibration_reads=3, emissions=1024)
     with open(config["status"] + ".tmp", "w") as f:
         json.dump(status, f)
     os.replace(config["status"] + ".tmp", config["status"])
@@ -439,6 +448,13 @@ class NtcpStatusTest(CaseTestBase):
         self.assertEqual(residence["summed"]["quantiles"]["lower_ns"], dict(p50_ns=10240, p99_ns=10240))
         self.assertEqual(residence["summed"]["quantiles"]["upper_ns"], dict(p50_ns=12288, p99_ns=12288))
         self.assertEqual(residence["owners"]["2"]["fit"]["rate_ns_per_tick"], 0.8)
+        # the pickup split, the requests served ahead and the drives, per owner and summed
+        self.assertEqual(residence["summed"]["histograms"]["pickup_ns"], {1024: 8})
+        self.assertEqual(residence["summed"]["ahead"]["above_p99"],
+                         dict(from_lower_ns=9216, columns={1: 8}, samples=8, mean=1.0))
+        self.assertEqual(residence["summed"]["drives"]["idle"]["count"], 160)
+        self.assertEqual(residence["owners"]["0"]["longest"]["rx"], dict(ns=4100, tick_ns=4_500_000_000))
+        self.assertEqual(residence["owners"]["0"]["tick_ns"], 5_000_000_000)
 
     def test_an_owner_residence_case_without_a_sample_fails(self):
         record = self.run_ntcp(self.Probing(), late=0, diagnostic=stacks.NTCP_OWNER_RESIDENCE, samples=0)

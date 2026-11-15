@@ -391,6 +391,7 @@ def merge_measure(record, directory, sampler, measure, alignment):
     value = json.loads(path.read_text())
     value["host"] = measuring.host_report(sampler, value.get("windows", []), measure["vcpus"], measure["emulator"],
                                           alignment=alignment)
+    measuring.guest_beside(value["host"], value.get("results", {}).get("points", []))
     if record.get("guest_passed") is not True:
         value["host"]["complete"] = False
         value["host"]["incomplete_reason"] = "guest case was not confirmed successful; measurement windows may be missing"

@@ -27,8 +27,11 @@ sysctls (kernel_buffers(), read in every case: buffer_differences()), and
 which owner a TCP flow belongs to (flow_owner(), toeplitz()).
 """
 from dataclasses import dataclass, field
+import decimal
+from decimal import Decimal
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -199,15 +202,40 @@ NTCP_IMMEDIATE = "immediate"
 # the residence's lower bound, from the RX timestamp to the emitting drive's tick, its upper bound, to that
 # drive's return, and the deferral, from the write's acceptance to that tick), {lower bound in ns: count}
 # with one bucket per nanosecond below 16, then 8 per power of two (residence_bucket()).
+# Beside them (stacks/ntcp/src/residence.rs, its module docs): every write call that answered a read
+# ("responses", sampled or not); each sample's lower bound split at its request's pickup, the tick of the full
+# drive that received its last byte (NTCP_RESIDENCE_SPLIT: pickup_ns, pickup tick - rx; in_owner_ns, emitting
+# tick - pickup tick; a frame stamped while its pickup drive ran waited 0, "stamped_in_pickup"; a sample with no
+# pickup, or one not between its rx and its tick, is "unsplit"); of a split sample the requests served ahead, the
+# owner's samples emitted at a tick t with rx < t <= pickup tick ("ahead": rows by the sample's lower-bound bucket,
+# columns by the count's, the last, 4096, for 4096 or more; "ahead_unknown" where the rx predates the 1024
+# emissions the owner keeps, NTCP_RESIDENCE_SETTINGS "emissions"); every drive's duration, tick to return, by kind
+# (NTCP_RESIDENCE_DRIVES: flush budget; a full drive that received a frame; one that received none or failed),
+# the longest of each since the owner last answered a snapshot ("longest", {ns, tick_ns} or None); and the latest
+# drive's tick ("tick_ns"; a snapshot is answered after the drive of that tick).
 NTCP_RESIDENCE_SETTINGS = ("tx_timestamp_phases", "rx_timestamp_ranges", "calibration_period_ns",
-                           "calibration_window", "calibration_reads")
-NTCP_RESIDENCE_COUNTS = ("samples", "samples_flush", "samples_service", "tx_blocked", "stamped_reads",
+                           "calibration_window", "calibration_reads", "emissions")
+NTCP_RESIDENCE_COUNTS = ("responses", "samples", "unsplit", "stamped_in_pickup", "ahead_unknown", "samples_flush",
+                         "samples_service", "tx_blocked", "stamped_reads",
                          "unstamped_reads", "uncalibrated_reads", "coalesced_reads", "continuation_writes",
                          "capacity_writes", "partial_writes", "open_writes", "cancelled", "closed", "closed_events",
                          "unmatched", "negative", "calibrations", "calibration_rejected", "clock_errors")
 NTCP_RESIDENCE_FIT = ("rate_ns_per_tick", "residual_rms_ns", "max_residual_ns", "rate_stderr", "inliers", "outliers",
                       "samples")
+# The histograms of every sample, and those of the split ones (each holding samples - unsplit).
 NTCP_RESIDENCE_HISTOGRAMS = ("lower_ns", "upper_ns", "deferral_ns")
+NTCP_RESIDENCE_SPLIT = ("pickup_ns", "in_owner_ns")
+NTCP_RESIDENCE_DRIVES = ("idle", "rx", "flush")
+# The ahead histogram's last column: 4096 or more requests.
+NTCP_RESIDENCE_AHEAD_LAST = 4096
+# The M/D/1 prediction of an owner's residence p99 a window records (md1_sojourn_quantile()), by percent.
+NTCP_RESIDENCE_MODEL_PERCENT = 99
+NTCP_RESIDENCE_MODEL = ("M/D/1 FCFS per owner: Poisson arrivals at lam = requests / window (requests: the owner's "
+                        "responses; window: the growth of its record's tick_ns), deterministic service S = work_ns / "
+                        "requests (work_ns: its run_ns less spin_ns), rho = lam * S = work_ns / window; sojourn T = W "
+                        "+ S, P(W <= t) = (1 - rho) * sum_{k=0}^{floor(t/S)} (lam * (k*S - t))^k / k! * "
+                        "exp(-lam * (k*S - t)) (Erlang 1909); p99 = the least t with P(T <= t) >= 0.99, to 1 ns; None "
+                        "without a request or with rho >= 1")
 # The quantiles of each histogram a window and a case record (residence_quantiles()), by percent.
 NTCP_RESIDENCE_QUANTILES = (("p50_ns", 50), ("p99_ns", 99))
 # Which EAL lcores the shim starts (its configuration's and status's "lcores", config.rs Lcores): the
@@ -1042,15 +1070,43 @@ def residence_bucket(lower):
     return lower, lower + width
 
 
+def residence_lower(value):
+    """The lower bound of the residence bucket (residence_bucket()) that holds <value> ns."""
+    require(isinstance(value, int) and not isinstance(value, bool) and value >= 0, f"{value!r} is no nanosecond count")
+    width = 1 if value < 16 else 1 << (value.bit_length() - 4)
+    return value - value % width
+
+
+def residence_histogram(buckets, whose, name, columns=False):
+    """<buckets>, a residence histogram of the status ({lower bound as a string: count}), checked and parsed
+    ({lower bound: count}): every key a bucket's lower bound (residence_bucket()), every count positive; with
+    <columns>, an ahead row's (none past NTCP_RESIDENCE_AHEAD_LAST)."""
+    require(isinstance(buckets, dict) and all(isinstance(k, str) and k.isdigit() for k in buckets),
+            f"{whose}: residence histogram {name} {buckets!r}")
+    parsed = {int(k): v for k, v in buckets.items()}
+    for lower, count in parsed.items():
+        residence_bucket(lower)
+        require(isinstance(count, int) and not isinstance(count, bool) and count > 0,
+                f"{whose}: residence histogram {name} bucket {lower}: {count!r}")
+        require(not columns or lower <= NTCP_RESIDENCE_AHEAD_LAST,
+                f"{whose}: residence histogram {name} column {lower} is past {NTCP_RESIDENCE_AHEAD_LAST}")
+    return parsed
+
+
 def residence_record(record, whose):
     """<record>, the residence diagnostic's record in an owner's shim counts (<whose>, for errors),
     checked: dict(rx_timestamps=dict(supported=, queue_enabled=), counts={each of
-    NTCP_RESIDENCE_COUNTS: count}, fit=None or {each of NTCP_RESIDENCE_FIT}, histograms={each of
-    NTCP_RESIDENCE_HISTOGRAMS: {lower bound in ns (an int): count}}), every count a non-negative integer,
-    every key a bucket's lower bound (residence_bucket()), each histogram holding the samples, which the
-    drive kinds split."""
+    NTCP_RESIDENCE_COUNTS: count}, fit=None or {each of NTCP_RESIDENCE_FIT}, bucket_scheme, tick_ns (an int),
+    histograms={each of NTCP_RESIDENCE_HISTOGRAMS and NTCP_RESIDENCE_SPLIT: {lower bound in ns: count}},
+    ahead=dict(columns, by_lower_ns={row's lower bound: {column's lower bound: count}}),
+    drives={"<kind>_ns" of each of NTCP_RESIDENCE_DRIVES: histogram, longest={kind: None or dict(ns=, tick_ns=)}}),
+    every count a non-negative integer, every key a bucket's lower bound (residence_bucket()), each sample
+    histogram holding the samples, which the drive kinds split, each split one the samples less the unsplit,
+    the ahead rows those less the ahead_unknown, and each longest drive in a bucket its kind's histogram
+    counted. A record that lacks any of them is refused."""
     require(isinstance(record, dict), f"{whose}: no residence record ({record!r})")
-    require(set(record) == {"rx_timestamps", "counts", "fit", "bucket_scheme", "histograms"},
+    require(set(record) == {"rx_timestamps", "counts", "fit", "bucket_scheme", "tick_ns", "histograms", "ahead",
+                            "drives"},
             f"{whose}: residence record keys {sorted(record)}")
     stamps = record["rx_timestamps"]
     require(isinstance(stamps, dict) and set(stamps) == {"supported", "queue_enabled"}
@@ -1065,95 +1121,261 @@ def residence_record(record, whose):
     fit = record["fit"]
     require(fit is None or (isinstance(fit, dict) and set(fit) == set(NTCP_RESIDENCE_FIT)),
             f"{whose}: residence fit {fit!r}")
+    tick = record["tick_ns"]
+    require(isinstance(tick, int) and not isinstance(tick, bool) and tick >= 0, f"{whose}: residence tick_ns {tick!r}")
     histograms = record["histograms"]
-    require(isinstance(histograms, dict) and set(histograms) == set(NTCP_RESIDENCE_HISTOGRAMS),
+    require(isinstance(histograms, dict) and set(histograms) == {*NTCP_RESIDENCE_HISTOGRAMS, *NTCP_RESIDENCE_SPLIT},
             f"{whose}: residence histograms {histograms!r}")
+    split = counts["samples"] - counts["unsplit"]
+    require(split >= 0 and counts["stamped_in_pickup"] <= split and counts["ahead_unknown"] <= split,
+            f"{whose}: residence unsplit {counts['unsplit']}, stamped_in_pickup {counts['stamped_in_pickup']} or "
+            f"ahead_unknown {counts['ahead_unknown']} exceed the samples {counts['samples']}")
+    require(counts["samples"] <= counts["responses"],
+            f"{whose}: residence samples {counts['samples']} exceed the responses {counts['responses']}")
     parsed = {}
-    for name in NTCP_RESIDENCE_HISTOGRAMS:
-        buckets = histograms[name]
-        require(isinstance(buckets, dict) and all(isinstance(k, str) and k.isdigit() for k in buckets),
-                f"{whose}: residence histogram {name} {buckets!r}")
-        parsed[name] = {int(k): v for k, v in buckets.items()}
-        for lower, count in parsed[name].items():
-            residence_bucket(lower)
-            require(isinstance(count, int) and not isinstance(count, bool) and count > 0,
-                    f"{whose}: residence histogram {name} bucket {lower}: {count!r}")
-        require(sum(parsed[name].values()) == counts["samples"],
-                f"{whose}: residence histogram {name} holds {sum(parsed[name].values())} of "
-                f"{counts['samples']} samples")
+    for name in (*NTCP_RESIDENCE_HISTOGRAMS, *NTCP_RESIDENCE_SPLIT):
+        parsed[name] = residence_histogram(histograms[name], whose, name)
+        holds = counts["samples"] if name in NTCP_RESIDENCE_HISTOGRAMS else split
+        require(sum(parsed[name].values()) == holds,
+                f"{whose}: residence histogram {name} holds {sum(parsed[name].values())} of {holds} samples")
     require(counts["samples_flush"] + counts["samples_service"] == counts["samples"],
             f"{whose}: residence samples {counts['samples']} are not samples_flush + samples_service")
+    ahead = record["ahead"]
+    require(isinstance(ahead, dict) and set(ahead) == {"columns", "by_lower_ns"}
+            and isinstance(ahead["by_lower_ns"], dict), f"{whose}: residence ahead {ahead!r}")
+    rows = {}
+    for row, columns in ahead["by_lower_ns"].items():
+        require(isinstance(row, str) and row.isdigit(), f"{whose}: residence ahead row {row!r}")
+        residence_bucket(int(row))
+        rows[int(row)] = residence_histogram(columns, whose, f"ahead row {row}", columns=True)
+        require(rows[int(row)], f"{whose}: residence ahead row {row} is empty")
+    known = split - counts["ahead_unknown"]
+    require(sum(sum(r.values()) for r in rows.values()) == known,
+            f"{whose}: residence ahead holds {sum(sum(r.values()) for r in rows.values())} of {known} samples")
+    drives = record["drives"]
+    require(isinstance(drives, dict) and set(drives) == {*(f"{k}_ns" for k in NTCP_RESIDENCE_DRIVES), "longest"},
+            f"{whose}: residence drives {drives!r}")
+    timed = {kind: residence_histogram(drives[f"{kind}_ns"], whose, f"drives {kind}_ns")
+             for kind in NTCP_RESIDENCE_DRIVES}
+    longest = drives["longest"]
+    require(isinstance(longest, dict) and set(longest) == set(NTCP_RESIDENCE_DRIVES),
+            f"{whose}: residence longest drives {longest!r}")
+    for kind, drive in longest.items():
+        if drive is None:
+            continue
+        require(isinstance(drive, dict) and set(drive) == {"ns", "tick_ns"}
+                and all(isinstance(drive[k], int) and drive[k] >= 0 for k in drive),
+                f"{whose}: residence longest {kind} drive {drive!r}")
+        require(residence_lower(drive["ns"]) in timed[kind],
+                f"{whose}: residence longest {kind} drive of {drive['ns']} ns is in no bucket its histogram counted")
     return dict(rx_timestamps=dict(stamps), counts=dict(counts), fit=None if fit is None else dict(fit),
-                histograms=parsed)
+                histograms=parsed, ahead=rows, drives=timed, longest={k: v and dict(v) for k, v in longest.items()},
+                tick_ns=tick)
 
 
 def residence_quantiles(histogram):
     """{name: ns} of NTCP_RESIDENCE_QUANTILES of <histogram> ({lower bound: count}): each the upper
     bound of the bucket that holds it (at most an eighth above the value, residence_bucket()), None
     for an empty one."""
+    return {name: None if lower is None else residence_bucket(lower)[1]
+            for name, lower in ((name, residence_quantile_bucket(histogram, percent))
+                                for name, percent in NTCP_RESIDENCE_QUANTILES)}
+
+
+def residence_quantile_bucket(histogram, percent):
+    """The lower bound of the bucket of <histogram> ({lower bound: count}) that holds its <percent> % quantile,
+    the smallest sample with at least <percent> % of them at or below it; None for an empty one."""
     total = sum(histogram.values())
-    quantiles = {}
-    for name, percent in NTCP_RESIDENCE_QUANTILES:
-        if not total:
-            quantiles[name] = None
-            continue
-        # the smallest sample with at least <percent> % of them at or below it
-        rank, seen = -(-percent * total // 100), 0
-        for lower in sorted(histogram):
-            seen += histogram[lower]
-            if seen >= rank:
-                quantiles[name] = residence_bucket(lower)[1]
-                break
-    return quantiles
+    if not total:
+        return None
+    rank, seen = -(-percent * total // 100), 0
+    for lower in sorted(histogram):
+        seen += histogram[lower]
+        if seen >= rank:
+            return lower
+    raise AssertionError("unreachable")
+
+
+def grown_histogram(old, new, whose, name):
+    """<new> less <old> ({lower bound: count}), the buckets that grew; one that went back is refused."""
+    grown = {lower: new.get(lower, 0) - old.get(lower, 0) for lower in sorted(set(old) | set(new))}
+    require(all(v >= 0 for v in grown.values()), f"{whose}: residence histogram {name} went back")
+    return {lower: count for lower, count in grown.items() if count}
 
 
 def residence_growth(before, after, whose):
     """The growth of an owner's residence record <before> to <after> (residence_record()s; <whose>,
-    for errors): its counts and histograms grown (a count or bucket that went back is refused: they
-    only grow), each histogram's quantiles over the growth, and the fit at both ends."""
+    for errors): its counts, histograms, ahead rows and drive histograms grown (a count or bucket that went back
+    is refused: they only grow), their summary (residence_summary()), the fit at both ends, the window's length
+    (window_ns: the growth of tick_ns, the ticks of the drives after which the owner answered each) and the longest
+    drive of each kind since the owner answered <before> (<after>'s "longest", when <before> is the snapshot it
+    answered last, as a window's beginning one is)."""
     counts = {name: after["counts"][name] - before["counts"][name] for name in NTCP_RESIDENCE_COUNTS}
     back = [name for name, grown in counts.items() if grown < 0]
     require(not back, f"{whose}: residence counts {back} went back")
-    histograms = {}
-    for name in NTCP_RESIDENCE_HISTOGRAMS:
-        old, new = before["histograms"][name], after["histograms"][name]
-        grown = {lower: new.get(lower, 0) - old.get(lower, 0) for lower in sorted(set(old) | set(new))}
-        require(all(v >= 0 for v in grown.values()), f"{whose}: residence histogram {name} went back")
-        histograms[name] = {lower: count for lower, count in grown.items() if count}
-    return residence_summary(counts, histograms) | dict(fit=dict(begin=before["fit"], end=after["fit"]))
+    histograms = {name: grown_histogram(before["histograms"][name], after["histograms"][name], whose, name)
+                  for name in (*NTCP_RESIDENCE_HISTOGRAMS, *NTCP_RESIDENCE_SPLIT)}
+    ahead = {}
+    for row in sorted(set(before["ahead"]) | set(after["ahead"])):
+        grown = grown_histogram(before["ahead"].get(row, {}), after["ahead"].get(row, {}), whose, f"ahead row {row}")
+        if grown:
+            ahead[row] = grown
+    drives = {kind: grown_histogram(before["drives"][kind], after["drives"][kind], whose, f"drives {kind}_ns")
+              for kind in NTCP_RESIDENCE_DRIVES}
+    window = after["tick_ns"] - before["tick_ns"]
+    require(window >= 0, f"{whose}: residence tick_ns went back by {-window}")
+    return residence_summary(counts, histograms, ahead, drives) | dict(
+        fit=dict(begin=before["fit"], end=after["fit"]), window_ns=window, longest=after["longest"])
 
 
-def residence_summary(counts, histograms):
-    """dict(counts=<counts>, histograms=<histograms>, quantiles={name: residence_quantiles()})."""
+def ahead_summary(ahead, lower):
+    """The requests served ahead (<ahead>, rows {lower-bound bucket: {count's bucket: samples}}) of all split
+    samples and of those whose lower bound lies in the bucket of <lower>'s (the lower_ns histogram's) p99 or
+    above (residence_quantile_bucket()): each {count's bucket: samples}, their samples and the mean of the
+    columns' lower bounds (exact below 16 requests)."""
+    def summed(rows):
+        columns = {}
+        for row in rows:
+            for column, count in row.items():
+                columns[column] = columns.get(column, 0) + count
+        n = sum(columns.values())
+        return dict(columns=dict(sorted(columns.items())), samples=n,
+                    mean=sum(c * k for c, k in columns.items()) / n if n else None)
+    threshold = residence_quantile_bucket(lower, NTCP_RESIDENCE_MODEL_PERCENT)
+    return dict(overall=summed(ahead.values()),
+                above_p99=dict(from_lower_ns=threshold,
+                               **summed(r for b, r in ahead.items() if threshold is not None and b >= threshold)))
+
+
+def residence_summary(counts, histograms, ahead, drives):
+    """dict(counts=<counts>, histograms=<histograms>, quantiles={name: residence_quantiles()}, ahead=<ahead> rows
+    with ahead_summary(), drives=<drives> histograms with their counts and quantiles)."""
     return dict(counts=counts, histograms=histograms,
-                quantiles={name: residence_quantiles(h) for name, h in histograms.items()})
+                quantiles={name: residence_quantiles(h) for name, h in histograms.items()},
+                ahead=dict(by_lower_ns=ahead, **ahead_summary(ahead, histograms["lower_ns"])),
+                drives={kind: dict(histogram=h, count=sum(h.values()), quantiles=residence_quantiles(h))
+                        for kind, h in drives.items()})
 
 
 def residence_summed(rows):
-    """The residence summaries <rows> (residence_summary()s of owners) summed: counts and histogram
-    buckets added, the quantiles of the sums."""
+    """The residence summaries <rows> (residence_summary()s of owners) summed: counts, histogram buckets, ahead
+    cells and drive buckets added, the summary of the sums, and the longest drive of each kind over the rows
+    that name one."""
     counts = {name: sum(row["counts"][name] for row in rows) for name in NTCP_RESIDENCE_COUNTS}
-    histograms = {}
-    for name in NTCP_RESIDENCE_HISTOGRAMS:
-        histograms[name] = {}
-        for row in rows:
-            for lower, count in row["histograms"][name].items():
-                histograms[name][lower] = histograms[name].get(lower, 0) + count
-    return residence_summary(counts, {name: dict(sorted(h.items())) for name, h in histograms.items()})
+    add = lambda target, source: [target.__setitem__(k, target.get(k, 0) + v) for k, v in source.items()]
+    histograms = {name: {} for name in (*NTCP_RESIDENCE_HISTOGRAMS, *NTCP_RESIDENCE_SPLIT)}
+    ahead, drives = {}, {kind: {} for kind in NTCP_RESIDENCE_DRIVES}
+    for row in rows:
+        for name in histograms:
+            add(histograms[name], row["histograms"][name])
+        for lower, columns in row["ahead"]["by_lower_ns"].items():
+            add(ahead.setdefault(lower, {}), columns)
+        for kind in drives:
+            add(drives[kind], row["drives"][kind]["histogram"])
+    ordered = lambda h: dict(sorted(h.items()))
+    summary = residence_summary(counts, {n: ordered(h) for n, h in histograms.items()},
+                                {lower: ordered(c) for lower, c in sorted(ahead.items())},
+                                {kind: ordered(h) for kind, h in drives.items()})
+    named = [row["longest"] for row in rows if "longest" in row]
+    if named:
+        summary["longest"] = {kind: max((l[kind] for l in named if l[kind] is not None), key=lambda d: d["ns"],
+                                        default=None) for kind in NTCP_RESIDENCE_DRIVES}
+    return summary
+
+
+def md1_wait_cdf(t, rate, service):
+    """P(W <= <t>) of the M/D/1 queue's FCFS wait W, arrivals at <rate> per ns, service <service> ns (rate *
+    service < 1): (1 - rho) * sum_{k=0}^{floor(t/S)} (rate * (k*S - t))^k / k! * exp(-rate * (k*S - t)) (Erlang),
+    summed in decimal arithmetic precise enough for its alternating terms (each at most exp(2 * rate * t))."""
+    if t < 0:
+        return 0.0
+    rho = rate * service
+    x = rate * t
+    with decimal.localcontext() as context:
+        context.prec = 40 + int(2 * x / 2.302585)
+        lam, s, at = Decimal(repr(rate)), Decimal(repr(service)), Decimal(repr(t))
+        total, factorial = (lam * at).exp(), Decimal(1)
+        for k in range(1, int(t // service) + 1):
+            factorial *= k
+            y = lam * (k * s - at)
+            total += y ** k / factorial * (-y).exp()
+        p = (1 - Decimal(repr(rho))) * total
+    return min(max(float(p), 0.0), 1.0)
+
+
+def md1_sojourn_cdf(t, rate, service):
+    """P(T <= <t>) of the M/D/1 sojourn T = W + S (md1_wait_cdf())."""
+    return md1_wait_cdf(t - service, rate, service) if t >= service else 0.0
+
+
+def md1_sojourn_quantile(owners, percent):
+    """The least t in ns (to 1 ns) with sum_i w_i * P(T_i <= t) >= <percent> % over <owners> [(w_i, rate per ns,
+    service ns)], weights summing to 1, each queue an M/D/1 (md1_sojourn_cdf()): one owner's sojourn quantile, or
+    that of the requests of several; None if any queue has rate * service >= 1."""
+    require(owners and abs(sum(w for w, _, _ in owners) - 1) < 1e-9, f"M/D/1 mixture weights {owners!r}")
+    if any(rate * service >= 1 for _, rate, service in owners):
+        return None
+    q = percent / 100
+    cdf = lambda t: sum(w * md1_sojourn_cdf(t, rate, service) for w, rate, service in owners)
+    low = min(service for _, _, service in owners)
+    if cdf(low) >= q:
+        return low
+    high = 2 * max(service for _, _, service in owners)
+    while cdf(high) < q:
+        low, high = high, high * 2
+    while high - low > 1:
+        middle = (low + high) / 2
+        low, high = (middle, high) if cdf(middle) < q else (low, middle)
+    return math.ceil(high)
+
+
+def queueing(requests, work_ns, window_ns, quantiles):
+    """An owner's queueing over a window (NTCP_RESIDENCE_MODEL): its <requests> (responses), <work_ns> (run_ns
+    less spin_ns) and <window_ns>, the service time S = work / requests, the arrival rate per second, rho = work /
+    window, the M/D/1 sojourn p99 at that rate and S (md1_sojourn_quantile()) and beside it the measured lower and
+    upper bounds' p99 (<quantiles>: residence_quantiles() of lower_ns and upper_ns, bucket upper bounds) and the
+    lower p99 over the model's. None where unknown (no request, an empty window, rho >= 1)."""
+    service = work_ns / requests if requests and work_ns is not None else None
+    rate = requests / window_ns if window_ns else None
+    model = (md1_sojourn_quantile([(1.0, rate, service)], NTCP_RESIDENCE_MODEL_PERCENT)
+             if service and rate else None)
+    measured = quantiles["lower_ns"]["p99_ns"]
+    return dict(requests=requests, work_ns=work_ns, window_ns=window_ns, service_ns=service,
+                rate_per_second=None if rate is None else rate * 1e9,
+                rho=work_ns / window_ns if window_ns and work_ns is not None else None,
+                model_p99_ns=model, lower_p99_ns=measured, upper_p99_ns=quantiles["upper_ns"]["p99_ns"],
+                lower_over_model=measured / model if measured and model else None)
+
+
+def queueing_summed(owners, quantiles):
+    """The owners' queueing() rows <owners> together: their requests, work and the M/D/1 p99 of all their
+    requests (each owner's queue weighted by its requests: md1_sojourn_quantile()) beside the summed record's
+    measured p99s (<quantiles>); None where any owner's is unknown."""
+    known = all(o["service_ns"] and o["rate_per_second"] for o in owners)
+    total = sum(o["requests"] for o in owners)
+    queues = [(o["requests"] / total, o["rate_per_second"] / 1e9, o["service_ns"]) for o in owners] if total else []
+    model = md1_sojourn_quantile(queues, NTCP_RESIDENCE_MODEL_PERCENT) if known and total else None
+    measured = quantiles["lower_ns"]["p99_ns"]
+    return dict(requests=total, work_ns=sum(o["work_ns"] for o in owners) if known else None, model_p99_ns=model,
+                lower_p99_ns=measured, upper_p99_ns=quantiles["upper_ns"]["p99_ns"],
+                lower_over_model=measured / model if measured and model else None)
 
 
 def residence_of_status(status, token):
     """What the owners of a stopped server's <status> recorded of their residence in their snapshots
     answering <token> (residence_record()): dict(diagnostic=NTCP_OWNER_RESIDENCE, owners={owner:
-    residence_summary() and rx_timestamps and fit}, summed=residence_summed()); None without an answer."""
+    residence_summary() and rx_timestamps, fit, longest and tick_ns}, summed=residence_summed()); None without an
+    answer."""
     owners = {}
     for member in owners_of(status):
         snapshot = member["snapshot"]
         if token is None or not snapshot or snapshot["token"] != token:
             continue
         record = residence_record(snapshot["shim"].get("residence"), f"ntcp owner {member['owner']}'s snapshot")
-        owners[str(member["owner"])] = residence_summary(record["counts"], record["histograms"]) \
-            | dict(rx_timestamps=record["rx_timestamps"], fit=record["fit"])
+        owners[str(member["owner"])] = residence_summary(record["counts"], record["histograms"], record["ahead"],
+                                                         record["drives"]) \
+            | dict(rx_timestamps=record["rx_timestamps"], fit=record["fit"], longest=record["longest"],
+                   tick_ns=record["tick_ns"])
     if not owners:
         return None
     return dict(diagnostic=NTCP_OWNER_RESIDENCE, owners=owners, summed=residence_summed(list(owners.values())))

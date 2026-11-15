@@ -501,6 +501,24 @@ def clock_alignment(before, after, samples):
     return result
 
 
+def guest_beside(host, points):
+    """Put each measured point's guest vCPU counts (its record's stack "vcpus": per guest CPU n the window's local
+    timer interrupts and steal, the ntcp-owner-residence diagnostic's) beside vCPU n's host CPU (host["vcpus"][n])
+    in that window's intrusion record (host_report()), as its cpus[<cpu>]["guest"] = dict(vcpu=n, loc, steal_ticks,
+    steal_us), next to its rq_foreign_us. A window the host did not sample has no CPUs to put them beside; a guest
+    CPU the run has no vCPU for is refused."""
+    windows = {w["name"]: w for w in host["windows"] if w.get("status") != "unsampled"}
+    for point in points:
+        guest = (point.get("stack") or {}).get("vcpus")
+        window = windows.get(point.get("window"))
+        if not guest or window is None:
+            continue
+        for vcpu, row in guest["cpus"].items():
+            require(int(vcpu) < len(host["vcpus"]), f"guest CPU {vcpu} of window {point['window']} has no vCPU "
+                    f"(--measure-cpus {host['vcpus']})")
+            window["cpus"][str(host["vcpus"][int(vcpu)])]["guest"] = dict(vcpu=int(vcpu), **row)
+
+
 def host_report(sampler, windows, vcpus, emulator, clk_tck=None, alignment=None):
     """Convert only bounded guest windows, keeping uncertain edges outside the sampled interval.
     Each window's busy_us/foreign_us are tick-sampled (/proc/stat), rq_busy_us/rq_foreign_us and

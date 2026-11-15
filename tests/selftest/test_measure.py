@@ -595,5 +595,32 @@ class SamplerTest(unittest.TestCase):
         self.assertTrue(sampler.errors)
 
 
+
+class GuestBesideTest(unittest.TestCase):
+    def host(self):
+        cpu = lambda: dict(role="vcpu", busy_us=1, qemu_us=1, foreign_us=0, rq_busy_us=1, rq_foreign_us=0)
+        return dict(vcpus=[2, 4], windows=[dict(name="w", status="sampled", cpus={"2": cpu(), "4": cpu(), "6": cpu()}),
+                                           dict(name="u", status="unsampled")])
+
+    def test_each_guest_vcpus_counts_go_beside_its_host_cpu(self):
+        host = self.host()
+        guest = dict(cpus={"0": dict(loc=100, steal_ticks=3, steal_us=30_000),
+                           "1": dict(loc=7, steal_ticks=0, steal_us=0)})
+        points = [dict(window="w", stack=dict(vcpus=guest)), dict(window="u", stack=dict(vcpus=guest)),
+                  dict(window="w", stack=dict()), dict(window="w", stack=None)]
+        measure.guest_beside(host, points)
+        cpus = host["windows"][0]["cpus"]
+        self.assertEqual(cpus["2"]["guest"], dict(vcpu=0, loc=100, steal_ticks=3, steal_us=30_000))
+        self.assertEqual(cpus["4"]["guest"], dict(vcpu=1, loc=7, steal_ticks=0, steal_us=0))
+        self.assertEqual(cpus["2"]["rq_foreign_us"], 0)
+        self.assertNotIn("guest", cpus["6"])
+        # an unsampled window has no CPUs to put them beside
+        self.assertNotIn("cpus", host["windows"][1])
+
+    def test_a_guest_cpu_without_a_vcpu_is_refused(self):
+        with self.assertRaisesRegex(Failure, "guest CPU 2 of window w has no vCPU"):
+            measure.guest_beside(self.host(), [dict(window="w", stack=dict(vcpus=dict(cpus={"2": dict(loc=1)})))])
+
+
 if __name__ == "__main__":
     unittest.main()

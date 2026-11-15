@@ -64,7 +64,15 @@ In a case of the ntcp-owner-residence diagnostic (Native.residence) each owner's
 (stacks.native.residence_record()) grows over the window too: per owner its counts and histograms grown
 with their quantiles and the fit at both ends, and the owners' sums ("residence", labelled with the
 diagnostic); a window in which no owner recorded a sample is a problem of the point, and so is a
-residence record in a case without the diagnostic.
+residence record in a case without the diagnostic. Per owner (and summed) it also records the residence's split at
+the pickup (pickup_ns, in_owner_ns), the requests served ahead overall and of the samples at or above the window's
+lower-bound p99 bucket, the drive durations by kind with the longest of each in the window, and its "queueing":
+the owner's requests (responses), work (run_ns less spin_ns of its shim counts), the window's length (its record's
+tick_ns growth), S, the arrival rate, rho and the M/D/1 p99 beside the measured p99s (stacks.native.queueing(),
+NTCP_RESIDENCE_MODEL; summed: the M/D/1 p99 of all owners' requests). With it, each guest vCPU's local timer
+interrupts (/proc/interrupts LOC) and steal time (/proc/stat steal, USER_HZ ticks and microseconds) grown over the
+window are the window's "vcpus" (vcpu_counts()); the host puts each beside its vCPU's CPU in the window's intrusion
+(harness.measure.guest_beside()).
 Beside it, per owner, its connections as computed and its own-flow frames (received -
 handed_off + handoffs_received): an owner with connections but no frames of its own, or
 none but more than ARP_ALLOWANCE frames, is flagged.
@@ -191,6 +199,39 @@ def interrupts(text, pci):
         require(all(c.isdecimal() for c in counts), f"/proc/interrupts: unreadable line {line!r}")
         found[int(words[0][:-1])] = dict(name=words[-1], counts=dict(zip(cpus, map(int, counts))))
     return found
+
+
+def vcpu_counts(interrupts_text, stat_text):
+    """Each guest CPU's local timer interrupts (/proc/interrupts `interrupts_text`, its LOC row) and steal ticks
+    (/proc/stat `stat_text`): {cpu: dict(loc=, steal_ticks=)}; a CPU one names and the other not is refused."""
+    lines = interrupts_text.splitlines()
+    cpus = [int(word[3:]) for word in lines[0].split()]
+    require(cpus and all(word.startswith("CPU") for word in lines[0].split()), "/proc/interrupts: no CPU header")
+    rows = [line.split() for line in lines[1:] if line.split()[:1] == ["LOC:"]]
+    require(len(rows) == 1, f"/proc/interrupts has {len(rows)} LOC rows")
+    counts = rows[0][1:1 + len(cpus)]
+    require(len(counts) == len(cpus) and all(c.isdecimal() for c in counts), f"/proc/interrupts: LOC row {rows[0]}")
+    steal = {}
+    for line in stat_text.splitlines():
+        name, *values = line.split()
+        if name.startswith("cpu") and name[3:].isdecimal():
+            require(len(values) >= len(CPU_FIELDS), f"/proc/stat: short line {line!r}")
+            steal[int(name[3:])] = int(values[CPU_FIELDS.index("steal")])
+    require(sorted(steal) == sorted(cpus), f"/proc/stat names CPUs {sorted(steal)}, /proc/interrupts {cpus}")
+    return {cpu: dict(loc=int(count), steal_ticks=steal[cpu]) for cpu, count in zip(cpus, counts)}
+
+
+def vcpu_growth(before, after, ticks_per_second):
+    """vcpu_counts() <before> to <after>: per guest CPU (a string) the LOC interrupts and steal ticks grown and the
+    steal in microseconds (whole ticks: USER_HZ resolution); a count that went back or a CPU that came or went is
+    refused."""
+    require(set(before) == set(after), f"guest CPUs {sorted(before)} became {sorted(after)}")
+    grown = {}
+    for cpu in sorted(after):
+        loc, steal = (after[cpu][k] - before[cpu][k] for k in ("loc", "steal_ticks"))
+        require(loc >= 0 and steal >= 0, f"guest CPU {cpu}: LOC or steal went back ({loc}, {steal})")
+        grown[str(cpu)] = dict(loc=loc, steal_ticks=steal, steal_us=steal * 1_000_000 // ticks_per_second)
+    return grown
 
 
 def busy(ticks, schedstat, seconds):
@@ -650,7 +691,12 @@ class NtcpCounters(load.StackHook):
         status, waiting, seconds = stack_native.snapshot(ctx.native, token, self.sleep, SNAPSHOT_POLL)
         answers = {member["owner"]: None if member["owner"] in waiting else member["snapshot"]
                    for member in stack_native.owners_of(status)}
-        return dict(token=token, unanswered=waiting, seconds=seconds, answers=answers)
+        taken = dict(token=token, unanswered=waiting, seconds=seconds, answers=answers)
+        if ctx.native.get("residence"):
+            system = self.observer.system
+            taken["vcpus"] = vcpu_counts(system.path("/proc/interrupts").read_text(),
+                                         system.path("/proc/stat").read_text())
+        return taken
 
     def begin(self, ctx, window):
         return self.snapshot(ctx, window, "begin")
@@ -699,8 +745,8 @@ class NtcpCounters(load.StackHook):
             shim["events_4_plus"] = stack_native.events_at_least(shim["events_per_wait"], self.LEAST_EVENTS)
             owners[str(owner)] = dict(counters=counters, gauges=gauges, refusals=refusals, drops=drops, shim=shim,
                                       cost=cost([shim]), receive=receive([dict(counters=counters, shim=shim)]))
-            residences[str(owner)] = self.residence(ctx, owner, old, new, problems)
-        snapshots = {phase: {k: v for k, v in taken.items() if k != "answers"}
+            residences[str(owner)] = self.residence(ctx, owner, old, new, shim, problems)
+        snapshots = {phase: {k: v for k, v in taken.items() if k not in ("answers", "vcpus")}
                      for phase, taken in (("begin", state), ("end", last))}
         memory = self.memory(state, last, owners, problems)
         summed = stack_native.drop_summed([None if row is None else row["drops"] for row in owners.values()])
@@ -712,13 +758,16 @@ class NtcpCounters(load.StackHook):
                       plausibility=plausibility(owners, *self.observer.placements.get(window, (None, "not observed"))))
         if ctx.native.get("residence"):
             fields["residence"] = self.residences(residences, problems)
+            fields["vcpus"] = dict(clock_ticks_per_second=os.sysconf("SC_CLK_TCK"),
+                                   cpus=vcpu_growth(state["vcpus"], last["vcpus"], os.sysconf("SC_CLK_TCK")))
         return fields, problems
 
     @staticmethod
-    def residence(ctx, owner, old, new, problems):
+    def residence(ctx, owner, old, new, shim, problems):
         """Owner `owner`'s residence over the window from its snapshots `old` to `new`
-        (stack_native.residence_growth()), None in a case without the diagnostic, where a residence
-        record is a problem."""
+        (stack_native.residence_growth()) with its queueing (stack_native.queueing(): its responses, its work, the
+        run_ns less spin_ns of its shim counts' growth `shim`, and the window's length), None in a case without the
+        diagnostic, where a residence record is a problem."""
         if not ctx.native.get("residence"):
             if any("residence" in taken["shim"] for taken in (old, new)):
                 problems.append(f"ntcp owner {owner}: a residence record without the "
@@ -727,7 +776,10 @@ class NtcpCounters(load.StackHook):
         whose = f"ntcp owner {owner}"
         records = [stack_native.residence_record(taken["shim"].get("residence"), f"{whose}'s {phase} snapshot")
                    for phase, taken in (("beginning", old), ("end", new))]
-        return stack_native.residence_growth(*records, whose)
+        grown = stack_native.residence_growth(*records, whose)
+        grown["queueing"] = stack_native.queueing(grown["counts"]["responses"], shim["run_ns"] - shim["spin_ns"],
+                                                  grown["window_ns"], grown["quantiles"])
+        return grown
 
     @staticmethod
     def residences(owners, problems):
@@ -737,7 +789,11 @@ class NtcpCounters(load.StackHook):
         summed = stack_native.residence_summed(known) if known else None
         if summed is not None and not summed["counts"]["samples"]:
             problems.append(f"the {stacks.NTCP_OWNER_RESIDENCE} diagnostic recorded no sample")
-        return dict(diagnostic=stacks.NTCP_OWNER_RESIDENCE, owners=owners, summed=summed)
+        if summed is not None:
+            summed["queueing"] = (stack_native.queueing_summed([row["queueing"] for row in known], summed["quantiles"])
+                                  if len(known) == len(owners) else None)
+        return dict(diagnostic=stacks.NTCP_OWNER_RESIDENCE, model=stack_native.NTCP_RESIDENCE_MODEL, owners=owners,
+                    summed=summed)
 
     @staticmethod
     def memory(state, last, owners, problems):
