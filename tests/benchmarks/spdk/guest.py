@@ -24,7 +24,9 @@ on the same CPUs as that point's load threads, with their busy fraction over the
 polls, so it marks no parity run client_bound: PERF_POLLS). The results' `client_bound` says per point
 whether its throughput is a lower bound of the target's (client_bounds()) and `cpu_accounting` what
 CPU time means where SPDK's reactors poll (REACTORS_POLL); case.json's `socket_buffers` what the logged
-sizes are on the stack (SIZES_ARE) and, on IX, the buffers it runs with (`effective`).
+sizes are on the stack (SIZES_ARE) and, on IX, the buffers it runs with (`effective`). Opt-in labelled
+diagnostics (host.py CAPTURE_ENV, WORKLOADS_ENV): a headers-only capture of each measured window's segments
+both ways on the client VF, kept in the case's output (SegmentCapture), and a sweep of some WORKLOADS only.
 SIGINT stops the target: it must exit 0 within the stop budget, and on a stack whose owners utcp ends
 on their reactors (OWNER_ENDS) every owner must have logged its end. A functional case stops it twice:
 idle after the gate (its connections closed), then, started again, under the active client
@@ -140,6 +142,18 @@ CAPTURE_BUFFER_KIB = 4096
 CAPTURE_START_SECONDS = 10
 CAPTURE_STOP_SECONDS = 5
 CAPTURE_POLL = 0.02
+# The opt-in segment capture of each measured window (config "capture", host.py CAPTURE_ENV; SegmentCapture), a
+# labelled diagnostic: both directions of the load port on the client VF, headers only (SEGMENT_SNAPLEN), from
+# before the window's run connects for at most SEGMENT_SECONDS (tcpdump -G/-W: it stops at the first packet after
+# them) and SEGMENT_PACKETS, kept in the case's output as <window>-segments.pcap; and the client VF's offloads
+# that merge received segments before the capture taps them (MERGING_OFFLOADS, from `ethtool -k`).
+SEGMENT_SNAPLEN = 128
+SEGMENT_SECONDS = 5
+SEGMENT_PACKETS = 400_000
+SEGMENT_BUFFER_KIB = 65536
+SEGMENT_FILE = "{window}-segments.pcap"
+MERGING_OFFLOADS = ("generic-receive-offload", "large-receive-offload", "rx-gro-hw")
+COMMAND_SECONDS = 10
 # When the sampler of the target's kernel sockets samples, in seconds after the window's run starts:
 # once early, after the first data, and once WINDOW_LATE_MARGIN before its end; and how long it has
 # to exit once signalled.
@@ -286,9 +300,17 @@ def write_data(spec, config):
 
 
 def workloads(config):
-    """The load.Workloads of WORKLOADS over the whole namespace (its LBAs)."""
+    """The load.Workloads of WORKLOADS over the whole namespace (its LBAs); with config "workloads" (host.py
+    WORKLOADS_ENV, a labelled diagnostic), only those named there."""
+    chosen = config.get("workloads")
+    if chosen is not None:
+        unknown = [name for name in chosen if name not in WORKLOADS]
+        if unknown or not chosen:
+            raise ValueError(f"workloads {chosen!r}: some of {list(WORKLOADS)}")
     found = []
     for name, spec in WORKLOADS.items():
+        if chosen is not None and name not in chosen:
+            continue
         protocol = dict(subnqn=config["nqn"], nsid=1, block_size=spec["block_size"],
                         read_percent=spec["read_percent"], access=spec["access"], lba_start=0,
                         lba_count=config["blocks"], verify=False)
@@ -512,6 +534,77 @@ def lower_bound(marks):
     return False if marks and all(mark is False for mark in marks) else None
 
 
+def stop_bounded(ctx, proc, seconds):
+    """Signal `proc` if it still runs: its exit status (None if it outlived the bound and was killed)."""
+    if proc.poll() is None:
+        ctx.signal(proc, SIGTERM)
+    try:
+        return ctx.wait(proc, seconds)
+    except Exception:
+        ctx.signal(proc, SIGKILL)
+        ctx.wait(proc, ctx.config["seconds"]["kill"])
+        return None
+
+
+def merging_offloads(text):
+    """`ethtool -k` output's MERGING_OFFLOADS: {name: dict(on=, fixed=)}, those it lists."""
+    found = {}
+    for line in text.splitlines():
+        name, _, state = line.strip().partition(": ")
+        if name in MERGING_OFFLOADS:
+            found[name] = dict(on=state.split()[0] == "on", fixed="[fixed]" in state)
+    return found
+
+
+class SegmentCapture(load.StackHook):
+    """Each measured window's segments on the client VF, a labelled diagnostic (config "capture"): tcpdump in
+    the client namespace on the observer CPU, both directions of the load port, headers only, from before the
+    run connects (each connection's handshake names its tuple, matched to the ntcp shim's connections by it)
+    for at most SEGMENT_SECONDS and SEGMENT_PACKETS, the pcap kept in the case's output; with the client VF's
+    MERGING_OFFLOADS when it started (on, received segments reach the capture merged: a gap inside a burst of
+    the target's shows as separate packets, segments of one burst as one). tcpdump that does not capture, or
+    exits other than 0 or by SIGTERM, is a problem of the window."""
+    key = "segment_capture"
+
+    def __init__(self, root, sleep=time.sleep):
+        self.root, self.sleep = Path(root), sleep
+
+    def begin(self, ctx, window):
+        _, text = ctx.run(ctx.client_argv(["ethtool", "-k", ctx.client_interface]), f"{window}-ethtool-k",
+                          COMMAND_SECONDS, check=True)
+        pcap = ctx.out / SEGMENT_FILE.format(window=window)
+        pcap.unlink(missing_ok=True)
+        argv = ctx.client_argv([str(self.root / TCPDUMP), "-i", ctx.client_interface, "-n", "-s", str(SEGMENT_SNAPLEN),
+                                "-c", str(SEGMENT_PACKETS), "-B", str(SEGMENT_BUFFER_KIB), "-G", str(SEGMENT_SECONDS),
+                                "-W", "1", "--immediate-mode", "--time-stamp-precision=nano", "-w", str(pcap),
+                                f"tcp and host {ctx.server_address} and port {ctx.config['port']}"],
+                               cpus=ctx.cpus["observer"])
+        proc, log = ctx.start(argv, f"{window}-segments")
+        end = time.monotonic() + CAPTURE_START_SECONDS
+        while "listening on" not in tail(log):
+            if proc.poll() is not None or time.monotonic() > end:
+                stop_bounded(ctx, proc, CAPTURE_STOP_SECONDS)
+                raise RuntimeError(f"{window}: segment capture did not start within {CAPTURE_START_SECONDS} s: "
+                                   f"{tail(log, 500)}")
+            self.sleep(CAPTURE_POLL)
+        return dict(proc=proc, log=log, pcap=pcap, argv=argv, started=time.time(), offloads=merging_offloads(text))
+
+    def end(self, ctx, window, state):
+        proc = state["proc"]
+        ended_by_itself = proc.poll() is not None
+        status = stop_bounded(ctx, proc, CAPTURE_STOP_SECONDS)
+        pcap = Path(state["pcap"])
+        if pcap.exists():
+            os.chmod(pcap, 0o644)
+        record = dict(argv=state["argv"], pcap=pcap.name, bytes=pcap.stat().st_size if pcap.exists() else None,
+                      snaplen=SEGMENT_SNAPLEN, seconds_bound=SEGMENT_SECONDS, packets_bound=SEGMENT_PACKETS,
+                      started=state["started"], stopped=time.time(), ended_by_itself=ended_by_itself,
+                      exit_status=status, output=tail(state["log"], 500), offloads=state["offloads"])
+        problems = [] if status in (0, -SIGTERM) else [f"segment capture: tcpdump exited with status {status}: "
+                                                       f"{tail(state['log'], 300)}"]
+        return record, problems
+
+
 class ReceiveWindows(load.StackHook):
     """Each measured window's receive windows, recorded only (never a problem): a capture on the client
     VF of the target's segments to the client (tcpdump in the client namespace on the observer CPU,
@@ -570,15 +663,7 @@ class ReceiveWindows(load.StackHook):
         return dict(proc=proc, log=log, pcap=pcap, argv=argv, started=time.time())
 
     def stop(self, ctx, proc, seconds):
-        """Signal `proc` if it still runs: its exit status (None if it outlived the bound and was killed)."""
-        if proc.poll() is None:
-            ctx.signal(proc, SIGTERM)
-        try:
-            return ctx.wait(proc, seconds)
-        except Exception:
-            ctx.signal(proc, SIGKILL)
-            ctx.wait(proc, ctx.config["seconds"]["kill"])
-            return None
+        return stop_bounded(ctx, proc, seconds)
 
     def end(self, ctx, window, state):
         capture = state["capture"]
@@ -994,7 +1079,9 @@ class Spdk(GuestPlugin):
                             PollGroups(ctx.spdk_rpc, ctx.config["seconds"]["rpc"]),
                             ReceiveWindows(self.root(ctx, "guest"), str(self.root(ctx, "guest") / PYTHON),
                                            ctx.case["stack"] in stacks.KERNEL_SOCKETS,
-                                           ctx.config["measure"]["window"])], ctx.cpus["peer"][:LOAD_THREADS])
+                                           ctx.config["measure"]["window"])]
+                           + ([SegmentCapture(self.root(ctx, "guest"))] if ctx.config.get("capture") else []),
+                           ctx.cpus["peer"][:LOAD_THREADS])
         problems = sweep.sweep(found)
         ctx.measure_results(client_bound=client_bounds(sweep.repetitions), cpu_accounting=REACTORS_POLL)
         if problems:

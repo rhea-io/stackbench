@@ -981,6 +981,99 @@ class ReceiveWindowsTest(unittest.TestCase):
         self.assertIn("no samples", fields["sockets"]["error"])
 
 
+class SegmentCaptureTest(unittest.TestCase):
+    """The opt-in segment capture with a fake tcpdump and ethtool output, real processes."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.root, self.out = self.tmp / "root", self.tmp / "out"
+        (self.root / "bin").mkdir(parents=True)
+        self.out.mkdir()
+        self.tcpdump(exit_after=None)
+        self.argvs, self.procs, self.runs = [], [], []
+        self.ctx = SimpleNamespace(out=self.out, config=dict(port=4420, seconds=dict(kill=5)),
+                                   server_address="198.18.0.1", client_interface="enp0s4", cpus=dict(observer=[16]),
+                                   start=self.start, run=self.fake_run,
+                                   client_argv=lambda argv, cpus=None: (self.argvs.append((cpus, argv)), argv)[1],
+                                   signal=lambda proc, sig: proc.send_signal(sig),
+                                   wait=lambda proc, seconds: proc.wait(seconds))
+
+    def tcpdump(self, exit_after, status=0, listening=True):
+        """A fake tcpdump that writes its pcap, then sleeps, or exits `status` after `exit_after` s."""
+        tcpdump = self.root / guest_module.TCPDUMP
+        tcpdump.write_text(f"#!{sys.executable}\n" + textwrap.dedent(f'''\
+            import signal, sys, time
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+            if {listening!r}:
+                print("listening on enp0s4", file=sys.stderr, flush=True)
+            open(sys.argv[sys.argv.index("-w") + 1], "wb").write(b"pcap")
+            time.sleep({60 if exit_after is None else exit_after!r})
+            sys.exit({status!r})
+        '''))
+        tcpdump.chmod(0o755)
+
+    def start(self, argv, name):
+        log = self.tmp / f"{name}.log"
+        with log.open("wb") as out:
+            proc = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT)
+        self.procs.append(proc)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        return proc, log
+
+    def fake_run(self, argv, name, seconds, check=False):
+        self.runs.append((argv, name, seconds, check))
+        return 0, ("Features for enp0s4:\ngeneric-receive-offload: on\nlarge-receive-offload: off [fixed]\n"
+                   "rx-gro-hw: off\ntcp-segmentation-offload: on\n")
+
+    def test_a_window_is_captured_both_ways_and_kept_with_the_offloads(self):
+        hook = guest_module.SegmentCapture(self.root)
+        state = hook.begin(self.ctx, "4k-randread-closed-loop-8")
+        fields, problems = hook.end(self.ctx, "4k-randread-closed-loop-8", state)
+        self.assertEqual(problems, [])
+        argv = self.argvs[-1][1]
+        self.assertEqual(self.argvs[-1][0], [16])
+        self.assertEqual(argv[-1], "tcp and host 198.18.0.1 and port 4420")
+        self.assertNotIn("-Q", argv)
+        for flag, value in (("-s", "128"), ("-G", "5"), ("-W", "1"), ("-c", "400000"), ("-i", "enp0s4")):
+            self.assertEqual(argv[argv.index(flag) + 1], value, flag)
+        self.assertEqual(self.runs[0][0], ["ethtool", "-k", "enp0s4"])
+        self.assertEqual(fields["pcap"], "4k-randread-closed-loop-8-segments.pcap")
+        self.assertEqual((self.out / fields["pcap"]).read_bytes(), b"pcap")
+        self.assertEqual((fields["bytes"], fields["exit_status"], fields["ended_by_itself"]), (4, 0, False))
+        self.assertEqual(fields["offloads"], {"generic-receive-offload": dict(on=True, fixed=False),
+                                              "large-receive-offload": dict(on=False, fixed=True),
+                                              "rx-gro-hw": dict(on=False, fixed=False)})
+        json.dumps(fields)
+
+    def test_a_capture_that_ends_itself_is_kept_and_one_that_fails_is_a_problem(self):
+        hook = guest_module.SegmentCapture(self.root)
+        self.tcpdump(exit_after=0)
+        state = hook.begin(self.ctx, "w")
+        state["proc"].wait(10)
+        fields, problems = hook.end(self.ctx, "w", state)
+        self.assertEqual((problems, fields["ended_by_itself"], fields["exit_status"]), ([], True, 0))
+        self.tcpdump(exit_after=0, status=2)
+        state = hook.begin(self.ctx, "w2")
+        state["proc"].wait(10)
+        _, problems = hook.end(self.ctx, "w2", state)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("tcpdump exited with status 2", problems[0])
+        # one that never captures fails the window at once
+        self.tcpdump(exit_after=0, status=1, listening=False)
+        with self.assertRaisesRegex(RuntimeError, "segment capture did not start"):
+            hook.begin(self.ctx, "w3")
+
+    def test_workloads_are_all_or_those_chosen(self):
+        config = dict(nqn="n", blocks=8, transport=dict(in_capsule_data_size=4096))
+        self.assertEqual([w.name for w in guest_module.workloads(config)], list(guest_module.WORKLOADS))
+        self.assertEqual([w.name for w in guest_module.workloads(dict(config, workloads=["4k-randread"]))],
+                         ["4k-randread"])
+        for bad in ([], ["read"]):
+            with self.assertRaisesRegex(ValueError, "some of"):
+                guest_module.workloads(dict(config, workloads=bad))
+
+
 class MeasureTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())

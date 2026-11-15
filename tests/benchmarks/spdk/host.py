@@ -88,17 +88,38 @@ ADAPTER = {"linux": ("mux_epoll_wait",), "gvisor": ("gvisor_",), "ix": ("ix_",),
            "demikernel": ("demi_",), "ntcp": ("ntcp_mux_",)}
 
 
+# Diagnosis, opt-in, each a labelled diagnostic of its run (name it in --measure-window): with CAPTURE_ENV set to 1
+# on the host, every measured window runs under a headers-only capture of the client VF, both directions, kept in
+# the case's output (guest.py SegmentCapture); WORKLOADS_ENV, comma-separated names of LOAD_WORKLOADS, sweeps only
+# those (and runs only their parity runs).
+CAPTURE_ENV = "STACKBENCH_SPDK_CAPTURE"
+WORKLOADS_ENV = "STACKBENCH_SPDK_WORKLOADS"
+
+
+def chosen_workloads():
+    """WORKLOADS_ENV's workloads, None where it is not set; refused unless each is of LOAD_WORKLOADS."""
+    given = os.environ.get(WORKLOADS_ENV)
+    if given is None:
+        return None
+    names = given.split(",")
+    require(names and len(set(names)) == len(names) and all(name in LOAD_WORKLOADS for name in names),
+            f"{WORKLOADS_ENV}={given!r}: distinct names of {', '.join(LOAD_WORKLOADS)}, comma-separated")
+    return names
+
+
 def parity_seconds():
     return load.WARMUP_SECONDS + load.WINDOW_SECONDS + PERF_GRACE_SECONDS
 
 
 def measure_seconds(case):
-    """Xylem's readback-compare run, the load sweep with the case's repetitions and fixed open-loop
-    rates, then one parity run per workload."""
+    """Xylem's readback-compare run, the load sweep with the case's load settings, then one parity run per
+    workload (those of WORKLOADS_ENV where it is set)."""
+    count = len(chosen_workloads() or LOAD_WORKLOADS)
     return (VERIFY_SECONDS + load.GRACE_SECONDS
-            + load.seconds(len(LOAD_WORKLOADS), repeats=case.measure_repeats, fixed=len(case.open_loop_rps),
-                           at=dict(case.measure_repeats_at))
-            + len(LOAD_WORKLOADS) * parity_seconds())
+            + load.seconds(count, repeats=case.measure_repeats, fixed=len(case.open_loop_rps),
+                           at=dict(case.measure_repeats_at), closed=case.measure_concurrencies,
+                           points=case.measure_points, timestamps=case.client_timestamps)
+            + count * parity_seconds())
 
 
 def memory(stack):
@@ -177,6 +198,8 @@ class SpdkPlugin(HostPlugin):
     # The reactors run on EAL's lcores, the stack's where its library started EAL first (nvmf_main.c).
     requirements = (stacks.OWNERS_ON_EAL_LCORES,)
     load_workloads = LOAD_WORKLOADS
+    # utcp's listen() on the load port (benchmarks/spdk/src/userspace_tcp/userspace_tcp.c utcp_sock_create).
+    listen_backlog = 512
 
     def __init__(self):
         self.identities, self.verified = {}, {}
@@ -218,8 +241,14 @@ class SpdkPlugin(HostPlugin):
                       build=self.identities.get(case.name))
         if case.measure:
             config["measure"] = load.settings(case.measure_repeats, dict(case.open_loop_rps),
-                                              dict(case.measure_repeats_at))
-            config.update(verify_blocks=VERIFY_BLOCKS, parity_concurrency=PARITY_CONCURRENCY)
+                                              dict(case.measure_repeats_at), case.measure_concurrencies,
+                                              case.open_loop_connections, case.measure_points,
+                                              case.client_timestamps)
+            config.update(verify_blocks=VERIFY_BLOCKS, parity_concurrency=PARITY_CONCURRENCY,
+                          capture=os.environ.get(CAPTURE_ENV) == "1")
+            chosen = chosen_workloads()
+            if chosen is not None:
+                config["workloads"] = chosen
         return config
 
 

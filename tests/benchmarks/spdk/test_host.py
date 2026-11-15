@@ -82,6 +82,35 @@ class PlanTest(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "spdk has no load workload 'read'"):
             planning.make_cases(PLUGIN, PLUGIN.variants, [1], measure=True, open_loop_rps={"read": 1.0})
 
+    def test_the_diagnostic_capture_workloads_and_the_runs_own_load_settings(self):
+        cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux,ntcp"]), [4], measure=True,
+                                    concurrencies=(1, 8))
+        planning.load_connection_check(PLUGIN, cases)
+        self.assertEqual(PLUGIN.listen_backlog, 512)
+        parity = 10 + 30 + 60
+        old = {name: os.environ.pop(name, None) for name in (HOST["CAPTURE_ENV"], HOST["WORKLOADS_ENV"])}
+        self.addCleanup(lambda: [os.environ.update({k: v}) for k, v in old.items() if v is not None])
+        for case in cases:
+            config = PLUGIN.guest_config(case, {})
+            self.assertEqual(config["measure"]["concurrencies"], [1, 8])
+            self.assertFalse(config["capture"])
+            self.assertNotIn("workloads", config)
+            self.assertEqual(PLUGIN.budget(case).measure, 30 + load.seconds(3, closed=(1, 8)) + 3 * parity)
+        os.environ[HOST["CAPTURE_ENV"]] = "1"
+        os.environ[HOST["WORKLOADS_ENV"]] = "4k-randread"
+        try:
+            config = PLUGIN.guest_config(cases[1], {})
+            self.assertTrue(config["capture"])
+            self.assertEqual(config["workloads"], ["4k-randread"])
+            self.assertEqual(PLUGIN.budget(cases[1]).measure, 30 + load.seconds(1, closed=(1, 8)) + parity)
+            for bad in ("", "read", "4k-randread,4k-randread"):
+                os.environ[HOST["WORKLOADS_ENV"]] = bad
+                with self.assertRaisesRegex(HOST["BuildError"], "STACKBENCH_SPDK_WORKLOADS"):
+                    PLUGIN.guest_config(cases[1], {})
+        finally:
+            for name in (HOST["CAPTURE_ENV"], HOST["WORKLOADS_ENV"]):
+                os.environ.pop(name, None)
+
     def test_budgets_and_guest_config(self):
         cases = {c.name: c for c in planning.make_cases(PLUGIN, PLUGIN.variants, [1, 2, 4], everything=True)}
         serve, refuse = PLUGIN.budget(cases["linux-4"]), PLUGIN.budget(cases["fstack-2"])
