@@ -204,13 +204,24 @@ STOPPED_BY_SIGINT = (-SIGINT, 128 + SIGINT)
 # and its samples per thread; no call graphs (none is unwound).
 REPORT_ARGS = ("--stdio", "--no-children", "-g", "none", "-n", "--percent-limit", "0")
 # What report() leaves in the profile's directory: perf stat's counts, the two reports, the shared
-# objects perf sampled (path and build-id, if it has one; the store paths are the host's too) and,
-# gzipped, perf.data and the guest kernel's symbols: what perf report -g or perf script need to
-# unwind a stack again on the host (RERUN).
+# objects perf sampled (path and build-id, if it has one; the store paths are the host's too), the
+# guest kernel's vDSO (start() writes it) and, gzipped, perf.data and the guest kernel's symbols: what
+# perf report -g or perf script need to unwind a stack again on the host (RERUN, of the vDSO's build-id).
 WINDOW_FILES = dict(stat="perf-stat.csv", report="perf-report.txt", threads="perf-threads.txt",
-                    objects="perf-buildids.txt", data="perf.data.gz", kallsyms="kallsyms.gz")
-RERUN = ("gunzip -k perf.data.gz kallsyms.gz && perf report -i perf.data --kallsyms kallsyms --stdio "
-         "--no-children -g caller --sort dso,sym (or perf script -i perf.data --kallsyms kallsyms)")
+                    objects="perf-buildids.txt", vdso="vdso.so", data="perf.data.gz", kallsyms="kallsyms.gz")
+RERUN = ("gunzip -k perf.data.gz kallsyms.gz && mkdir -p {cache}/.build-id/{head} && cp vdso.so {cache}/.build-id/"
+         "{head}/{tail} && perf --buildid-dir {cache} report -i perf.data --kallsyms kallsyms --stdio --no-children "
+         "-g caller --sort dso,sym (or perf --buildid-dir {cache} script -i perf.data --kallsyms kallsyms)")
+# perf names a [vdso] function only from a copy of the vDSO's image in a build-id cache, which perf record
+# -N writes none of (nor copies of the server's executable and libraries, which perf reads where they are).
+# The kernel maps one image into every process, so start() copies the agent's own [vdso] mapping
+# (/proc/self/maps and /proc/self/mem) to WINDOW_FILES vdso and into the build-id cache VDSO_CACHE in the
+# work directory, as the file .build-id/<first 2 hex digits>/<the other 38> (the form perf 6.12 reads
+# first, util/build-id.c __dso__build_id_filename); perf report reads that cache (perf --buildid-dir).
+VDSO_CACHE = "buildid"
+VDSO_MAPPING = "[vdso]"
+# An ELF note of the GNU build-id (elf.h NT_GNU_BUILD_ID) in a PT_NOTE segment.
+PT_NOTE, NT_GNU_BUILD_ID = 4, 3
 # perf report --header-only's first and last sample times and its reference time (CLOCK_REALTIME
 # and CLOCK_MONOTONIC at one instant). The samples must lie inside the load loop and span the record
 # but for COVER_SECONDS (an owner's busy-polling CPU never idles).
@@ -263,6 +274,38 @@ def elf_sections(path):
     return {strings[s[0]:strings.index(b"\0", s[0])].decode() for s in sections}
 
 
+def elf_build_id(data):
+    """The GNU build-id (hex) of the little-endian ELF64 image `data`, from its PT_NOTE segments."""
+    require(data[:6] == b"\x7fELF\x02\x01", "not a little-endian ELF64 image")
+    offset, = struct.unpack_from("<Q", data, 0x20)
+    size, count = struct.unpack_from("<HH", data, 0x36)
+    for index in range(count):
+        kind, _, start, _, _, length = struct.unpack_from("<IIQQQQ", data, offset + index * size)
+        position, end = start, start + length
+        while kind == PT_NOTE and position + 12 <= end:
+            name, desc, note = struct.unpack_from("<III", data, position)
+            position += 12
+            label = data[position:position + name]
+            position += (name + 3) & ~3
+            if note == NT_GNU_BUILD_ID and label == b"GNU\0":
+                return data[position:position + desc].hex()
+            position += (desc + 3) & ~3
+    raise Failure("the ELF image has no GNU build-id note")
+
+
+def own_vdso(proc):
+    """The image of the vDSO the kernel maps into this process (`proc`: its /proc/self), with its build-id."""
+    found = [line.split()[0] for line in (Path(proc) / "maps").read_text().splitlines()
+             if line.split()[-1:] == [VDSO_MAPPING]]
+    require(len(found) == 1, f"{proc}/maps names {len(found)} {VDSO_MAPPING} mappings, not one")
+    start, end = (int(address, 16) for address in found[0].split("-"))
+    with open(Path(proc) / "mem", "rb") as memory:
+        memory.seek(start)
+        data = memory.read(end - start)
+    require(len(data) == end - start, f"read {len(data)} bytes of the {end - start}-byte {VDSO_MAPPING} mapping")
+    return data, elf_build_id(data)
+
+
 def gzip_file(source, target):
     with open(source, "rb") as raw, gzip.open(target, "wb", compresslevel=1) as packed:
         shutil.copyfileobj(raw, packed, 1 << 20)
@@ -279,8 +322,9 @@ class WindowProfile:
     is in the case's results (the record's `directory`, e.g. profile/<window>).
 
     Symbols must resolve, or the profile fails: start() checks that the kernel shows its symbols' addresses
-    (kptr_restrict) and that the server's executable has a SYMBOL_TABLE, report() that perf named the
-    functions of all but perf_report.UNRESOLVED_LIMIT percent of the samples."""
+    (kptr_restrict) and that the server's executable has a SYMBOL_TABLE and gives perf the vDSO (VDSO_CACHE),
+    report() that any vDSO perf sampled is that one and that perf named the functions of all but
+    perf_report.UNRESOLVED_LIMIT percent of the samples."""
 
     def __init__(self, system, observer, owner_cpus, owner, directory, work, executable, binary, place, perf=None,
                  clock=time.time, sleep=time.sleep):
@@ -310,6 +354,11 @@ class WindowProfile:
         symbols = kernel_symbols(self.system.path("/"))
         require(symbols, "/proc/kallsyms shows no kernel symbol's address: perf could not name the kernel's "
                 "functions")
+        image, build_id = own_vdso(self.system.path("/proc/self"))
+        (self.directory / WINDOW_FILES["vdso"]).write_bytes(image)
+        cached = self.work / VDSO_CACHE / ".build-id" / build_id[:2] / build_id[2:]
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        cached.write_bytes(image)
         cpus = ",".join(map(str, self.owner_cpus))
         stat = self.directory / WINDOW_FILES["stat"]
         argv = dict(record=self.system.pinned(self.observer, [
@@ -329,7 +378,7 @@ class WindowProfile:
                            record_delay_seconds=WINDOW_RECORD_DELAY_SECONDS, record_seconds=WINDOW_RECORD_SECONDS,
                            checks=dict(kernel_symbols=symbols, sections=sorted(sections & {SYMBOL_TABLE, ".eh_frame",
                                                                                             ".debug_info"})),
-                           argv=argv)
+                           vdso=dict(build_id=build_id, bytes=len(image), cache=VDSO_CACHE), argv=argv)
         # perf stat's intervals count from its start (CLOCK_REALTIME just before it).
         self.record["stat_started"] = self.clock()
         for name in ("stat", "record"):
@@ -387,7 +436,8 @@ class WindowProfile:
         require("exit_status" in self.record, "the profile was not stopped")
         files = {name: self.directory / file for name, file in self.files.items()}
         self.record.update(loop=dict(start=start, end=end), data_bytes=self.data.stat().st_size)
-        code, log = self.system.run([self.perf, "report", "-i", str(self.data), "--header-only"], "perf-header",
+        perf = [self.perf, "--buildid-dir", str(self.work / VDSO_CACHE)]
+        code, log = self.system.run([*perf, "report", "-i", str(self.data), "--header-only"], "perf-header",
                                     PROFILE_WINDOW_TOOL_SECONDS)
         require(code == 0, f"perf report --header-only failed ({code}): {log[-2000:]}")
         samples = self.record["samples"] = sample_span(log)
@@ -399,13 +449,18 @@ class WindowProfile:
         for name, argv in (("report", ["report", *REPORT_ARGS, "--sort", "dso,sym"]),
                            ("threads", ["report", *REPORT_ARGS, "--sort", "pid"]),
                            ("objects", ["buildid-list", "--with-hits"])):
-            code, log = self.system.run([self.perf, argv[0], "-i", str(self.data), *argv[1:]], f"perf-{name}",
+            code, log = self.system.run([*perf, argv[0], "-i", str(self.data), *argv[1:]], f"perf-{name}",
                                         PROFILE_WINDOW_TOOL_SECONDS, stdout=files[name])
             require(code == 0, f"perf {' '.join(argv)} failed ({code}): {log[-2000:]}")
         self.keep()
         self.system.restore_sysctls()
+        vdso = self.record["vdso"]["build_id"]
         self.record.update(files=dict(self.files), sizes={name: path.stat().st_size for name, path in files.items()},
-                           rerun=RERUN)
+                           rerun=RERUN.format(cache=VDSO_CACHE, head=vdso[:2], tail=vdso[2:]))
+        sampled = {line.split()[0] for line in files["objects"].read_text().splitlines()
+                   if line.split()[1:] == [VDSO_MAPPING]}
+        require(sampled <= {vdso}, f"perf sampled a vDSO of build-id {', '.join(sorted(sampled))}, the agent's is "
+                f"{vdso}: perf could not name its functions")
         table = perf_report.parse_report(files["report"].read_text())
         require(table["event"].split(":")[0] == self.event,
                 f"perf report's samples are of {table['event']!r}, not {self.event!r}")

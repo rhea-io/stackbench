@@ -6,8 +6,11 @@ are of the window profile's own record (perf record -e cycles -F 999 -a -C 35 --
 -m 64M -k monotonic -N -D 5000 -- sleep 15, as root) of release masstree-linux mtd pinned to CPU 35
 under four local Python GET clients, its header's sample and reference times alone; python-user-report.txt
 is of the same record of a pinned Python process (SHA-256, copies, sorting), reported by a user who
-could not read the kernel's symbols (kptr_restrict 1). The classification runs on real symbol names of
-the release masstree-ntcp and masstree-ix mtd."""
+could not read the kernel's symbols (kptr_restrict 1). ntcp-vdso-raw-report.txt is the window profile's
+own perf-report.txt of release masstree-ntcp's owner 0 on the data1 guest (mt-fb2a p2, perf record -N,
+no vDSO in any build-id cache), ntcp-vdso-report.txt the same perf.data reported by the same perf on the
+build host with the guest's vDSO (fixtures/perf/guest-vdso.elf) in the build-id cache of --buildid-dir.
+The classification runs on real symbol names of the release masstree-ntcp and masstree-ix mtd."""
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
@@ -335,6 +338,21 @@ class BuildTest(unittest.TestCase):
         self.assertTrue(result["owners"]["1"]["estimate"])
         self.assertIn("[ESTIMATE]", report.text(result))
         self.assertEqual(list(result["groups"]), list(report.GROUPS["ix"]))
+
+    def test_the_vdso_names_its_functions_once_perf_has_it(self):
+        raw, named = (report.parse_report(fixture(name))["rows"] for name in ("ntcp-vdso-raw-report.txt",
+                                                                               "ntcp-vdso-report.txt"))
+        self.assertEqual(report.resolution(raw), dict(unresolved_percent=8.48, unresolved_samples=849,
+                                                      unresolved_by_dso={"[vdso]": 8.48}, limit_percent=1.0))
+        self.assertEqual(report.resolution(named), dict(unresolved_percent=0.0, unresolved_samples=0,
+                                                        unresolved_by_dso={}, limit_percent=1.0))
+        vdso = [row for row in named if row["dso"] == "[vdso]"]
+        self.assertEqual(vdso, [dict(percent=8.49, samples=849, dso="[vdso]", kernel=False,
+                                     symbol="__vdso_clock_gettime")])
+        self.assertEqual(report.classify("ntcp", "mtd", "[vdso]", False, "__vdso_clock_gettime"), "libc")
+        # every other row as before
+        self.assertEqual([row for row in raw if row["dso"] != "[vdso]" and row["symbol"] != "pvclock_gtod_notify"],
+                         [row for row in named if row["dso"] != "[vdso]" and row["symbol"] != "pvclock_gtod_notify"])
 
     def test_main_writes_json_and_refuses_a_case_without_a_profile(self):
         directory = self.case("ix", dict(owner_stats=dict(owners={"0": dict(accepted=1), "1": dict(accepted=1)})))

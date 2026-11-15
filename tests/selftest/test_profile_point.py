@@ -3,7 +3,9 @@ guest's virtual PMU (harness/vm.py), its budget (load.seconds, plugin.PROFILE_WI
 load sweep's extra window with perf (load.Sweep, a fake Context.profile_window); the guest's
 WindowProfile against a fake perf that behaves as perf 6.12 does (perf stat runs until SIGINT, then
 raises it again with its default action and dies by it; perf record of `sleep` exits 0 by itself) and
-prints the real fixtures/perf/ output."""
+prints the real fixtures/perf/ output: perf report names the [vdso] functions only with the guest's vDSO
+in the build-id cache of --buildid-dir (ntcp-vdso-report.txt; else ntcp-vdso-raw-report.txt, as perf
+6.12 printed it after perf record -N)."""
 import gzip
 import json
 from pathlib import Path
@@ -18,7 +20,7 @@ from unittest.mock import patch
 from selftest import test_load
 from selftest.support import FakeGuest, guest_root, spec
 
-from harness import load, measure, plan as planning
+from harness import load, measure, perf_report, plan as planning
 from harness.plugin import (PROFILE_WINDOW_SECONDS, PROFILE_WINDOW_STOP_SECONDS, PROFILE_WINDOW_TOOL_SECONDS,
                             Budget, HostPlugin, Variant)
 from harness.process import Failure
@@ -228,6 +230,10 @@ import os, signal, sys, time
 from pathlib import Path
 args = sys.argv[1:]
 fixtures = Path({fixtures!r})
+cache = None
+if args[0] == "--buildid-dir":
+    cache, args = Path(args[1]), args[2:]
+vdso = cache is not None and (cache / ".build-id" / {vdso!r}[:2] / {vdso!r}[2:]).is_file()
 def out(name):
     return Path(args[args.index("-o") + 1])
 if args[0] == "record":
@@ -255,14 +261,32 @@ elif args[0] == "report" and "--header-only" in args:
     sys.stdout.write((fixtures / "mtd-dwarf-header.txt").read_text())
 elif args[0] == "report":
     sort = args[args.index("--sort") + 1]
-    sys.stdout.write((fixtures / ({report!r} if sort == "dso,sym" else "mtd-dwarf-threads.txt")).read_text())
+    report = {report!r} if vdso or {report!r} != "ntcp-vdso-report.txt" else "ntcp-vdso-raw-report.txt"
+    sys.stdout.write((fixtures / (report if sort == "dso,sym" else "mtd-dwarf-threads.txt")).read_text())
 elif args[0] == "buildid-list":
-    sys.stdout.write("                                         /nix/store/x-masstree-linux-0.0.1/bin/mtd\\n")
+    sys.stdout.write("                                         /nix/store/x-masstree-linux-0.0.1/bin/mtd\\n"
+                     + {sampled!r} + " [vdso]\\n")
 else:
     sys.exit(2)
 """
 # The load loop around the header fixture's samples (CLOCK_REALTIME: 1794621999.373 to 1794622009.375).
 LOOP = (1794621995.0, 1794622025.0)
+# The guest kernel's vDSO (linux 6.12.58 of the test guest, from its vmlinux), its build-id, and where the
+# fake /proc/self/maps maps it (two pages, as the kernel does).
+GUEST_VDSO = FIXTURES / "guest-vdso.elf"
+GUEST_VDSO_BUILD_ID = "7826e64db52ba6e74e8f023deb51d30691621ab5"
+VDSO_START, VDSO_END = 0x7000, 0x9000
+
+
+def fake_self(root, image=None, mappings=1):
+    """The agent's /proc/self under `root`: its maps with `mappings` [vdso] lines and its mem holding the
+    vDSO `image` (GUEST_VDSO's, page-padded) there."""
+    image = GUEST_VDSO.read_bytes() if image is None else image
+    self_dir = Path(root) / "proc/self"
+    self_dir.mkdir(parents=True, exist_ok=True)
+    (self_dir / "maps").write_text("00400000-00401000 r-xp 00000000 00:1f 42  /nix/store/x-python3/bin/python3\n"
+                                   + f"{VDSO_START:08x}-{VDSO_END:08x} r-xp 00000000 00:00 0  [vdso]\n" * mappings)
+    (self_dir / "mem").write_bytes(bytes(VDSO_START) + image.ljust(VDSO_END - VDSO_START, b"\0"))
 
 
 def elf(path, sections):
@@ -299,15 +323,18 @@ class WindowProfileTest(unittest.TestCase):
         self.pins = []
         self.system.pinned = lambda cpus, argv: (self.pins.append(list(cpus)), list(argv))[1]
         self.binary = elf(self.tmp / "mtd", [".text", ".eh_frame", ".symtab", ".strtab"])
+        fake_self(self.root)
 
-    def profile(self, pmu=True, report="mtd-dwarf-report.txt", record_status=0, stat_status="signal:2"):
+    def profile(self, pmu=True, report="mtd-dwarf-report.txt", record_status=0, stat_status="signal:2",
+                sampled=GUEST_VDSO_BUILD_ID):
         if pmu:
             caps = self.root / profiling.PMU_DEVICE / "caps"
             caps.mkdir(parents=True)
             (caps / "pmu_name").write_text("skylake\n")
         perf = self.tmp / "perf"
         perf.write_text(FAKE_PERF.format(python=sys.executable, fixtures=str(FIXTURES), log=str(self.tmp / "argv"),
-                                         report=report, record_status=record_status, stat_status=stat_status))
+                                         report=report, record_status=record_status, stat_status=stat_status,
+                                         vdso=GUEST_VDSO_BUILD_ID, sampled=sampled))
         perf.chmod(0o755)
         return profiling.WindowProfile(self.system, [16], [0, 1, 2, 3], 0, self.tmp / "out/profile/w",
                                        self.tmp / "work", "mtd", self.binary, "profile/w", perf=str(perf),
@@ -342,7 +369,8 @@ class WindowProfileTest(unittest.TestCase):
         self.assertEqual(gzip.decompress((out / "perf.data.gz").read_bytes()), b"perf data " * 1000)
         self.assertIn(b"do_one_initcall", gzip.decompress((out / "kallsyms.gz").read_bytes()))
         self.assertFalse((self.tmp / "work/perf.data").exists())
-        self.assertEqual(record["rerun"], profiling.RERUN)
+        self.assertEqual(record["rerun"], profiling.RERUN.format(cache="buildid", head="78",
+                                                                 tail=GUEST_VDSO_BUILD_ID[2:]))
         self.assertEqual((self.root / "proc/sys/kernel/kptr_restrict").read_text(), "1\n")
 
     def test_without_a_pmu_cpu_clock_is_sampled_as_a_fallback_and_nothing_counted(self):
@@ -421,6 +449,67 @@ class WindowProfileTest(unittest.TestCase):
             profile.report(*LOOP)
         # what the case keeps to tell why
         self.assertTrue((self.tmp / "out/profile/w/perf.data.gz").exists())
+
+    def test_the_vdso_resolves_from_the_agents_own_mapping(self):
+        # ntcp's owner 0 calls clock_gettime through the vDSO: 8.48% of its cycles (mt-fb2a p2)
+        profile = self.profile(report="ntcp-vdso-report.txt").start()
+        cached = self.tmp / "work" / profiling.VDSO_CACHE / ".build-id" / "78" / GUEST_VDSO_BUILD_ID[2:]
+        image = (self.root / "proc/self/mem").read_bytes()[VDSO_START:VDSO_END]
+        self.assertEqual(cached.read_bytes(), image)
+        time.sleep(0.3)
+        profile.stop()
+        record = profile.report(*LOOP)
+        self.assertEqual(record["vdso"], dict(build_id=GUEST_VDSO_BUILD_ID, bytes=VDSO_END - VDSO_START,
+                                              cache=profiling.VDSO_CACHE))
+        self.assertEqual(record["resolution"]["unresolved_percent"], 0.0)
+        table = perf_report.parse_report((self.tmp / "out/profile/w/perf-report.txt").read_text())
+        self.assertIn(dict(percent=8.49, samples=849, dso="[vdso]", kernel=False, symbol="__vdso_clock_gettime"),
+                      table["rows"])
+        # the vDSO goes with the record, and the command for call graphs on demand puts it in a cache
+        self.assertEqual((self.tmp / "out/profile/w/vdso.so").read_bytes(), image)
+        self.assertEqual(record["files"]["vdso"], "vdso.so")
+        self.assertIn(f"cp vdso.so buildid/.build-id/78/{GUEST_VDSO_BUILD_ID[2:]} && perf --buildid-dir buildid "
+                      "report -i perf.data", record["rerun"])
+
+    def test_without_the_vdso_in_the_cache_its_samples_stay_unresolved(self):
+        profile = self.profile(report="ntcp-vdso-report.txt").start()
+        shutil.rmtree(self.tmp / "work" / profiling.VDSO_CACHE)
+        time.sleep(0.3)
+        profile.stop()
+        with self.assertRaisesRegex(Exception, r"no function for 8.48% of the samples \(at most 1.0%\): "
+                                               r"\{'\[vdso\]': 8.48\}"):
+            profile.report(*LOOP)
+
+    def test_a_sampled_vdso_of_another_build_id_fails(self):
+        other = "23c8b6fbf59b07e5fa17d3baa451e8887ee4d106"
+        profile = self.profile(report="ntcp-vdso-report.txt", sampled=other).start()
+        time.sleep(0.3)
+        profile.stop()
+        with self.assertRaisesRegex(Exception, f"perf sampled a vDSO of build-id {other}, the agent's is "
+                                               f"{GUEST_VDSO_BUILD_ID}: perf could not name its functions"):
+            profile.report(*LOOP)
+
+    def test_the_agents_vdso(self):
+        self.assertEqual(profiling.elf_build_id(GUEST_VDSO.read_bytes()), GUEST_VDSO_BUILD_ID)
+        image, build_id = profiling.own_vdso(self.root / "proc/self")
+        self.assertEqual((len(image), build_id), (VDSO_END - VDSO_START, GUEST_VDSO_BUILD_ID))
+        for mappings in (0, 2):
+            fake_self(self.root, mappings=mappings)
+            with self.assertRaisesRegex(Exception, f"names {mappings} \\[vdso\\] mappings, not one"):
+                profiling.own_vdso(self.root / "proc/self")
+        fake_self(self.root, image=b"#!/bin/sh\n")
+        with self.assertRaisesRegex(Exception, "not a little-endian ELF64 image"):
+            profiling.own_vdso(self.root / "proc/self")
+        # the ELF header alone: no program header, no note
+        fake_self(self.root, image=GUEST_VDSO.read_bytes()[:0x38] + bytes(2) + GUEST_VDSO.read_bytes()[0x3a:0x40])
+        with self.assertRaisesRegex(Exception, "has no GNU build-id note"):
+            profiling.own_vdso(self.root / "proc/self")
+        fake_self(self.root)
+        # a profile without it never starts perf
+        (self.root / "proc/self/maps").write_text("")
+        with self.assertRaisesRegex(Exception, "names 0 \\[vdso\\] mappings"):
+            self.profile().start()
+        self.assertFalse((self.tmp / "argv/record").exists())
 
     def test_the_observer_must_not_be_an_owner(self):
         with self.assertRaisesRegex(Exception, "are owners' CPUs"):
