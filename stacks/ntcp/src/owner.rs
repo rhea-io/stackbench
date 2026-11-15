@@ -1605,7 +1605,16 @@ impl Owner {
                         break;
                     }
                     Ok(ReadOutcome::EmptyBuffer) => {}
-                    Err(Error::WouldBlock(BlockReason::Receive | BlockReason::Connecting)) => {
+                    // Nothing is readable now: none arrived, the handshake
+                    // goes on, or the connection's output is reserved (an
+                    // ACK the backend refused), while which ntcp makes no
+                    // received data readable; the drive that releases it
+                    // raises Readable for that data.
+                    Err(Error::WouldBlock(
+                        BlockReason::Receive
+                        | BlockReason::Connecting
+                        | BlockReason::OutputReserved,
+                    )) => {
                         empty = true;
                         break;
                     }

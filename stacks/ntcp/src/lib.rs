@@ -1562,6 +1562,7 @@ mod tests {
     use super::*;
     use config::Flush;
     use ntcp_native::Event;
+    use std::rc::Rc;
 
     #[test]
     fn the_owners_share_tcp_init_mems_thresholds_in_batches_of_a_mebibyte() {
@@ -1717,6 +1718,18 @@ mod tests {
         headroom: usize,
         limits: BufferLimits,
     ) -> Owner {
+        owner_over(address, wire, opens, headroom, limits, |net| net)
+    }
+
+    /// `owner_limited` over `wrap` of its Network.
+    fn owner_over(
+        address: Ipv4Addr,
+        wire: std::os::unix::net::UnixDatagram,
+        opens: usize,
+        headroom: usize,
+        limits: BufferLimits,
+        wrap: impl FnOnce(Box<dyn engine::Engine>) -> Box<dyn engine::Engine>,
+    ) -> Owner {
         let mut network = NetworkConfig::new(IpAddr::V4(address), 1500);
         network.tcp.max_connections = CONNECTIONS;
         network.tcp.connection.timebase.units_per_second = 1_000_000_000;
@@ -1734,7 +1747,7 @@ mod tests {
             CONNECTIONS,
             buffers,
             Flush::Deferred,
-            Box::new(net),
+            wrap(Box::new(net)),
             now,
             None,
             None,
@@ -1974,9 +1987,22 @@ mod tests {
 
     impl Relay {
         fn new(server_headroom: usize) -> Self {
+            Self::over(server_headroom, |net| net)
+        }
+
+        /// `new`, the server's Network answering as `hooks` say.
+        fn hooked(server_headroom: usize, hooks: Rc<RefCell<Hooks>>) -> Self {
+            Self::over(server_headroom, move |net| Box::new(Hooked { net, hooks }))
+        }
+
+        /// `new`, the server over `wrap` of its Network.
+        fn over(
+            server_headroom: usize,
+            wrap: impl FnOnce(Box<dyn engine::Engine>) -> Box<dyn engine::Engine>,
+        ) -> Self {
             let (server_near, server_far) = datagram_pair();
             let (client_near, client_far) = datagram_pair();
-            let mut server = owner(SERVER, server_near, 1, server_headroom);
+            let mut server = owner_over(SERVER, server_near, 1, server_headroom, LIMITS, wrap);
             let mut client = owner(CLIENT, client_near, CONNECTIONS, ROOM);
             let (server_epoll, client_epoll) = (
                 server.epoll_create().unwrap(),
@@ -2033,6 +2059,209 @@ mod tests {
                 .expect("a SYN-ACK");
             window_scale_option(syn_ack)
         }
+    }
+
+    /// What a Hooked engine answers in place of its Network.
+    #[derive(Default)]
+    struct Hooks {
+        /// The next try_reads to answer WouldBlock(OutputReserved), as
+        /// ntcp's do while the connection's output is reserved (an ACK the
+        /// backend refused), received data unread.
+        reserved_reads: usize,
+    }
+
+    /// An owner's Network whose answers `hooks` changes; the rest is the
+    /// Network's.
+    struct Hooked {
+        net: Box<dyn engine::Engine>,
+        hooks: Rc<RefCell<Hooks>>,
+    }
+
+    impl engine::Engine for Hooked {
+        fn connect_with(
+            &mut self,
+            peer: std::net::SocketAddr,
+            options: ntcp_native::ConnectOptions,
+        ) -> ntcp_native::Result<ntcp_native::ConnId> {
+            self.net.connect_with(peer, options)
+        }
+        fn listen(
+            &mut self,
+            port: u16,
+            backlog: usize,
+        ) -> ntcp_native::Result<ntcp_native::ListenerId> {
+            self.net.listen(port, backlog)
+        }
+        fn accept(
+            &mut self,
+            listener: ntcp_native::ListenerId,
+        ) -> ntcp_native::Result<ntcp_native::ConnId> {
+            self.net.accept(listener)
+        }
+        fn close_listener(&mut self, listener: ntcp_native::ListenerId) -> ntcp_native::Result<()> {
+            self.net.close_listener(listener)
+        }
+        fn try_read(
+            &mut self,
+            id: ntcp_native::ConnId,
+            out: &mut [u8],
+        ) -> ntcp_native::Result<ntcp_native::ReadOutcome> {
+            let mut hooks = self.hooks.borrow_mut();
+            if hooks.reserved_reads > 0 {
+                hooks.reserved_reads -= 1;
+                return Err(ntcp_native::Error::WouldBlock(
+                    ntcp_native::BlockReason::OutputReserved,
+                ));
+            }
+            self.net.try_read(id, out)
+        }
+        fn try_write(
+            &mut self,
+            id: ntcp_native::ConnId,
+            data: &[u8],
+        ) -> ntcp_native::Result<usize> {
+            self.net.try_write(id, data)
+        }
+        fn try_write_with(
+            &mut self,
+            id: ntcp_native::ConnId,
+            data: &[u8],
+            options: ntcp_native::WriteOptions,
+        ) -> ntcp_native::Result<ntcp_native::WriteReceipt> {
+            self.net.try_write_with(id, data, options)
+        }
+        fn drain_timestamps(
+            &mut self,
+            out: &mut [ntcp_native::TimestampEvent],
+        ) -> ntcp_native::DrainReport {
+            self.net.drain_timestamps(out)
+        }
+        fn read_device_clock(&self) -> Option<std::io::Result<u64>> {
+            self.net.read_device_clock()
+        }
+        fn rx_timestamps(&self) -> Option<std::io::Result<engine::RxTimestamps>> {
+            self.net.rx_timestamps()
+        }
+        fn shutdown_write(&mut self, id: ntcp_native::ConnId) -> ntcp_native::Result<()> {
+            self.net.shutdown_write(id)
+        }
+        fn close(&mut self, id: ntcp_native::ConnId) -> ntcp_native::Result<()> {
+            self.net.close(id)
+        }
+        fn abort(&mut self, id: ntcp_native::ConnId) -> ntcp_native::Result<()> {
+            self.net.abort(id)
+        }
+        fn set_nodelay(
+            &mut self,
+            id: ntcp_native::ConnId,
+            enabled: bool,
+        ) -> ntcp_native::Result<()> {
+            self.net.set_nodelay(id, enabled)
+        }
+        fn set_send_buffer(
+            &mut self,
+            id: ntcp_native::ConnId,
+            bytes: usize,
+        ) -> ntcp_native::Result<()> {
+            self.net.set_send_buffer(id, bytes)
+        }
+        fn set_receive_buffer(
+            &mut self,
+            id: ntcp_native::ConnId,
+            bytes: usize,
+        ) -> ntcp_native::Result<()> {
+            self.net.set_receive_buffer(id, bytes)
+        }
+        fn set_listener_send_buffer(
+            &mut self,
+            listener: ntcp_native::ListenerId,
+            bytes: usize,
+        ) -> ntcp_native::Result<()> {
+            self.net.set_listener_send_buffer(listener, bytes)
+        }
+        fn set_listener_receive_buffer(
+            &mut self,
+            listener: ntcp_native::ListenerId,
+            bytes: usize,
+        ) -> ntcp_native::Result<()> {
+            self.net.set_listener_receive_buffer(listener, bytes)
+        }
+        fn buffer_capacities(
+            &self,
+            id: ntcp_native::ConnId,
+        ) -> ntcp_native::Result<(usize, usize)> {
+            self.net.buffer_capacities(id)
+        }
+        fn listener_buffer_capacities(
+            &self,
+            listener: ntcp_native::ListenerId,
+        ) -> ntcp_native::Result<(usize, usize)> {
+            self.net.listener_buffer_capacities(listener)
+        }
+        fn connection_info(
+            &self,
+            id: ntcp_native::ConnId,
+        ) -> ntcp_native::Result<ntcp_native::ConnectionInfo> {
+            self.net.connection_info(id)
+        }
+        fn readiness(
+            &mut self,
+            id: ntcp_native::ConnId,
+        ) -> ntcp_native::Result<ntcp_native::Readiness> {
+            self.net.readiness(id)
+        }
+        fn acceptable(&self, listener: ntcp_native::ListenerId) -> ntcp_native::Result<bool> {
+            self.net.acceptable(listener)
+        }
+        fn drive(
+            &mut self,
+            now: u64,
+            budget: ntcp_native::WorkBudget,
+        ) -> ntcp_native::Result<ntcp_native::DriveReport> {
+            self.net.drive(now, budget)
+        }
+        fn drain_events(&mut self, out: &mut [Event]) -> ntcp_native::DrainReport {
+            self.net.drain_events(out)
+        }
+        fn is_stopped(&self) -> bool {
+            self.net.is_stopped()
+        }
+        fn wait_fd(&self) -> Option<std::os::fd::RawFd> {
+            self.net.wait_fd()
+        }
+        fn counters(&self) -> ntcp_native::Counters {
+            self.net.counters()
+        }
+        fn set_wake_fd(&mut self, fd: std::os::fd::OwnedFd) -> ntcp_native::Result<()> {
+            self.net.set_wake_fd(fd)
+        }
+    }
+
+    #[test]
+    fn a_read_while_the_output_is_reserved_finds_nothing_eagain_or_it_blocks() {
+        let hooks = Rc::new(RefCell::new(Hooks::default()));
+        let mut relay = Relay::hooked(ROOM, hooks.clone());
+        let listener = listening(&mut relay, 7000);
+        let (client, server) = relay.connect(listener, 7000);
+        assert_eq!(relay.client.write(client, &[b"ab"]), Ok(2));
+        for _ in 0..5 {
+            relay.step();
+        }
+        let mut data = [0u8; 4];
+        // Nonblocking: EAGAIN, as with nothing received; the data stays.
+        hooks.borrow_mut().reserved_reads = 1;
+        assert_eq!(
+            relay.server.read(server, &mut [&mut data]),
+            Err(libc::EAGAIN)
+        );
+        assert_eq!(hooks.borrow().reserved_reads, 0);
+        // Blocking: it blocks (drives) until the output is released, then
+        // reads, as Linux's tcp_recvmsg waits; never EAGAIN.
+        hooks.borrow_mut().reserved_reads = 2;
+        relay.server.set_nonblocking(server, false).unwrap();
+        assert_eq!(relay.server.read(server, &mut [&mut data]), Ok(2));
+        assert_eq!(&data[..2], b"ab");
+        assert_eq!(hooks.borrow().reserved_reads, 0);
     }
 
     #[test]
