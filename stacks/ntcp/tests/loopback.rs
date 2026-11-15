@@ -4100,9 +4100,9 @@ fn the_shim_counts_the_time_and_the_drives_of_each_epoll_wait() {
     assert!(count(&grown, "wait_ns") > 0, "{grown}");
     assert_eq!(count(&grown, "drives_service"), 1, "{grown}");
     assert_eq!(count(&grown, "drives_flush"), 0, "{grown}");
-    // Four clock reads: the entry, the timeout's base, that drive's tick
-    // and the return.
-    assert_eq!(count(&grown, "clock_reads"), 4, "{grown}");
+    // Two clock reads: the entry's, the timeout's base too, and that
+    // drive's, which ends the wait.
+    assert_eq!(count(&grown, "clock_reads"), 2, "{grown}");
     // The replies: a flush drive for the first write, one for the
     // epoll_wait's flush of the second, and that wait's full drive.
     let grown = shim_growth(&woken.1, &replied.0);

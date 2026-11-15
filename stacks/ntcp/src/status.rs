@@ -106,14 +106,16 @@
 //! (not the first since the last flush) and "deferred_flushes" the drives
 //! that found such writes pending and took them out; "aborts" are closes
 //! that aborted their connection (SO_LINGER on with a zero time: a reset,
-//! no TIME-WAIT); "wait_ns" is the time inside epoll_waits and "spin_ns"
-//! the part of it in which nothing was ready (from an epoll_wait's first
-//! service drive to the one that found what it returned, or to its
-//! timeout; on a busy-polled backend all of it runs, on one with a
-//! descriptor it includes the sleeps); "clock_reads" counts the owner's
-//! reads of CLOCK_MONOTONIC (owner.rs `Shim::clock_reads`: drive ticks,
-//! timeout checks, an epoll_wait's entry and return, sleeps on a backend's
-//! descriptor); "drives_flush" are the drives with
+//! no TIME-WAIT); "wait_ns" is the time inside epoll_waits (from the entry,
+//! after the flush it begins with, to the tick of the drive that ended it)
+//! and "spin_ns" the part of it in which nothing was ready (from the tick of
+//! an epoll_wait's first service drive to the tick of the one that found
+//! what it returned, or of the first at or past its timeout; on a
+//! busy-polled backend all of it runs, on one with a descriptor it includes
+//! the sleeps); "clock_reads" counts the owner's reads of CLOCK_MONOTONIC
+//! (owner.rs `Shim::clock_reads`: one per drive, one per epoll_wait's entry,
+//! one per sleep on a backend's descriptor and a lingering close's);
+//! "drives_flush" are the drives with
 //! the flush budget (transmit only), "drives_service" the full ones, and
 //! "polls_empty" those full drives that received no packet from the
 //! backend; "received_per_drive" splits the full drives that returned a
