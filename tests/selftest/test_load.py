@@ -41,17 +41,24 @@ def result(throughput=100.0, verdict="pass", validity=(), thresholds=(), dispatc
             "traffic_groups": [dict(name="bench", dispatch=dispatch)], "worker_threads": WORKER_THREADS}
 
 
-def part(p50, p99):
+def part(p50, p99, samples=10):
     """A part of Xylem's latency_breakdown (6687195 xylem-cli/src/output.rs BreakdownPartStats)."""
-    return dict(sample_count=10, mean_us=p50 + 1.0, p50_us=p50, p99_us=p99, p999_us=p99 + 5.0, max_us=p99 + 9.0)
+    return dict(sample_count=samples, mean_us=p50 + 1.0, p50_us=p50, p99_us=p99, p999_us=p99 + 5.0, max_us=p99 + 9.0)
+
+
+def round_trip(samples=10):
+    """Xylem 0ded393's user_round_trip_us of `samples` split requests."""
+    return part(20.0, 41.0, samples)
 
 
 # Xylem's latency_breakdown of a run of NIC timestamps (6687195 xylem-cli/src/output.rs LatencyBreakdownStats).
 BREAKDOWN = dict(clock="nic_hardware", kernel_split_count=10, kernel_split_missing=dict(tx=0, rx=0, clock_mismatch=0),
-                 service_us=part(20.0, 40.0), host_stack_us=part(6.0, 12.0), network_server_us=part(14.0, 30.0))
+                 service_us=part(20.0, 40.0), host_stack_us=part(6.0, 12.0), network_server_us=part(14.0, 30.0),
+                 user_round_trip_us=round_trip())
 # One whose 10 requests none split: Xylem 6687195 on mt-105 (bk)'s mlx5 VF, which makes no software TX timestamp.
 UNSPLIT = dict(BREAKDOWN, clock="user_space", kernel_split_count=0,
-               kernel_split_missing=dict(tx=10, rx=0, clock_mismatch=0), host_stack_us=None, network_server_us=None)
+               kernel_split_missing=dict(tx=10, rx=0, clock_mismatch=0), host_stack_us=None, network_server_us=None,
+               user_round_trip_us=None)
 
 
 def with_breakdown(value, breakdown=BREAKDOWN):
@@ -431,10 +438,11 @@ class TimestampsTest(unittest.TestCase):
                                # a clock of every latency's yet one unsplit: Xylem 1a3225f measures that one in
                                # cycles and reports "mixed", so this contradicts itself
                                (with_breakdown(result(), dict(BREAKDOWN, kernel_split_count=9, kernel_split_missing=dict(
-                                   tx=1, rx=0, clock_mismatch=0))),
+                                   tx=1, rx=0, clock_mismatch=0), user_round_trip_us=round_trip(9))),
                                 "group bench: clock 'nic_hardware' contradicts kernel_split_count 9 of 10 and "
                                 "kernel_split_missing \\{'tx': 1, 'rx': 0, 'clock_mismatch': 0\\}"),
-                               (with_breakdown(result(), dict(BREAKDOWN, clock="kernel_software", kernel_split_count=0)),
+                               (with_breakdown(result(), dict(BREAKDOWN, clock="kernel_software", kernel_split_count=0,
+                                                              user_round_trip_us=None)),
                                 "clock 'kernel_software' contradicts kernel_split_count 0 of 10"),
                                (with_breakdown(result(), dict(BREAKDOWN, kernel_split_missing=dict(
                                    tx=0, rx=0, clock_mismatch=1))), "clock 'nic_hardware' contradicts"),
@@ -442,22 +450,52 @@ class TimestampsTest(unittest.TestCase):
                                 "clock 'nic_hardware' contradicts kernel_split_count 10 of None")):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 load.breakdown(value, "hardware")
+        # Xylem 0ded393's user-space round trip: kept per group and globally where requests split, null where none did
+        self.assertEqual(found["groups"]["bench"]["user_round_trip_us"], round_trip())
+        self.assertEqual(found["global"]["user_round_trip_us"], round_trip())
+        self.assertEqual(load.breakdown(with_breakdown(result(), dict(
+            BREAKDOWN, user_round_trip_us=dict(round_trip(), other=1))), "hardware")["global"]["user_round_trip_us"],
+                         round_trip())
+        self.assertIsNone(load.breakdown(with_breakdown(result(), UNSPLIT), "kernel")["global"]["user_round_trip_us"])
+        # without it, or of other requests than the split ones, it fails, in any scope
+        without = {k: v for k, v in BREAKDOWN.items() if k != "user_round_trip_us"}
+        global_short = with_breakdown(result())
+        global_short["global"]["latency_breakdown"] = dict(BREAKDOWN, user_round_trip_us=round_trip(9))
+        for value, message in (
+                (with_breakdown(result(), without),
+                 "latency_breakdown of group bench has no \\['user_round_trip_us'\\] "
+                 "\\(Xylem's output of timestamps 'hardware'\\)"),
+                (with_breakdown(result(), {k: v for k, v in UNSPLIT.items() if k != "user_round_trip_us"}),
+                 "group bench has no \\['user_round_trip_us'\\]"),
+                (with_breakdown(result(), dict(BREAKDOWN, user_round_trip_us=round_trip(9))),
+                 "latency_breakdown of group bench: user_round_trip_us of 9 samples is not of the kernel_split_count "
+                 "10 split requests"),
+                (with_breakdown(result(), dict(BREAKDOWN, user_round_trip_us=round_trip(11))), "of 11 samples"),
+                (with_breakdown(result(), dict(BREAKDOWN, user_round_trip_us=None)),
+                 "user_round_trip_us of None samples is not of the kernel_split_count 10"),
+                (with_breakdown(result(), dict(UNSPLIT, user_round_trip_us=round_trip(0))),
+                 "user_round_trip_us of 0 samples is not of the kernel_split_count 0"),
+                (with_breakdown(result(), dict(BREAKDOWN, user_round_trip_us=dict(p50_us=1))), "user_round_trip_us"),
+                (global_short, "latency_breakdown of the run: user_round_trip_us of 9 samples")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                load.breakdown(value, "hardware")
         # splitting no latency, or some on another clock, is wrong, with the counts of why
         for value, timestamps, message in (
                 (UNSPLIT, "kernel", "the run's latency_breakdown splits no latency with timestamps 'kernel' "
                  "(kernel_split_count 0 of 10; without, no TX timestamp 10 (within tx_timestamp_timeout 10 ms), "
-                 "no RX timestamp 0, clock mismatch 0; no ['host_stack_us', 'network_server_us'])"),
+                 "no RX timestamp 0, clock mismatch 0; no ['host_stack_us', 'network_server_us', "
+                 "'user_round_trip_us'])"),
                 (dict(UNSPLIT, kernel_split_missing=dict(tx=0, rx=10, clock_mismatch=0)), "hardware",
                  "(kernel_split_count 0 of 10; without, no TX timestamp 0, no RX timestamp 10, clock mismatch 0; "),
                 # mt-105 (b) before Xylem 1a3225f; since, the TX timestamps of 3 came later than the wait
                 (dict(BREAKDOWN, clock="mixed", kernel_split_count=7, kernel_split_missing=dict(
-                    tx=3, rx=0, clock_mismatch=0)), "hardware",
+                    tx=3, rx=0, clock_mismatch=0), user_round_trip_us=round_trip(7)), "hardware",
                  "the run's latency_breakdown is of clock 'mixed', not 'nic_hardware' of timestamps 'hardware' "
                  "(kernel_split_count 7 of 10; without, no TX timestamp 3 (within tx_timestamp_timeout 10 ms), "
                  "no RX timestamp 0, clock mismatch 0)"),
                 # one of 10 alone is as wrong
                 (dict(BREAKDOWN, clock="mixed", kernel_split_count=9, kernel_split_missing=dict(
-                    tx=1, rx=0, clock_mismatch=0)), "kernel",
+                    tx=1, rx=0, clock_mismatch=0), user_round_trip_us=round_trip(9)), "kernel",
                  "is of clock 'mixed', not 'kernel_software' of timestamps 'kernel' (kernel_split_count 9 of 10; "
                  "without, no TX timestamp 1 (within tx_timestamp_timeout 10 ms), no RX timestamp 0"),
                 (BREAKDOWN, "kernel", "is of clock 'nic_hardware', not 'kernel_software' of timestamps 'kernel'")):
@@ -1509,13 +1547,46 @@ class SweepTest(unittest.TestCase):
         self.assertEqual((point["window"], point["valid"], point["latency_breakdown"]),
                          ("a-closed-loop-8-kts", False, None))
 
+    def test_a_breakdown_without_the_split_requests_round_trip_fails_the_point(self):
+        # Xylem 0ded393's user_round_trip_us: every point of timestamps keeps it, per group and globally
+        self.ctx.config["measure"] = load.settings(1, timestamps="kernel")
+        self.assertEqual(self.sweep(), [])
+        points = self.results["points"]
+        self.assertTrue(points and all(p["valid"] and p["latency_breakdown"]["global"]["user_round_trip_us"] ==
+                                       p["latency_breakdown"]["groups"]["bench"]["user_round_trip_us"] == round_trip()
+                                       for p in points))
+        # a run of every request split that lacks it, or whose round trip is not of the split requests, fails
+        kernel = dict(BREAKDOWN, clock="kernel_software")
+        for value, message in (
+                ({k: v for k, v in kernel.items() if k != "user_round_trip_us"},
+                 "latency_breakdown of group bench has no ['user_round_trip_us'] (Xylem's output of timestamps "
+                 "'kernel')"),
+                (dict(kernel, user_round_trip_us=round_trip(9)),
+                 "latency_breakdown of group bench: user_round_trip_us of 9 samples is not of the kernel_split_count "
+                 "10 split requests")):
+            with self.subTest(message=message):
+                self.setUp()
+                self.ctx.config["measure"] = load.settings(1, timestamps="kernel")
+                self.outcomes["a-closed-loop-8-kts-window"] = (0, with_breakdown(result(throughput=900.0), value))
+                problems = self.sweep()
+                self.assertEqual(problems, [f"a-closed-loop-8-kts window: latency breakdown: {message}"])
+                point = self.results["points"][-1]
+                self.assertEqual((point["window"], point["valid"], point["exit_status"], point["latency_breakdown"]),
+                                 ("a-closed-loop-8-kts", False, 0, None))
+                # the point before stands with its round trip
+                before = self.results["points"][0]
+                self.assertEqual((before["window"], before["valid"]), ("a-closed-loop-1-kts", True))
+                self.assertEqual(before["latency_breakdown"]["global"]["user_round_trip_us"], round_trip())
+
     def test_hardware_timestamps_that_miss_one_tx_timestamp_fail_the_point(self):
         # Xylem 1a3225f: a TX timestamp later than tx_timestamp_timeout leaves its latency in cycles, the run's
         # clock "mixed" (xylem-core/src/stats/breakdown.rs BreakdownClock::from_bits), its run still clean
         mixed = dict(BREAKDOWN, clock="mixed", kernel_split_count=9, kernel_split_missing=dict(tx=1, rx=0,
-                                                                                              clock_mismatch=0))
+                                                                                              clock_mismatch=0),
+                     user_round_trip_us=round_trip(9))
         # Xylem never reports its NIC clock with a latency unsplit; if it did, the point fails on that
-        contradicting = dict(BREAKDOWN, kernel_split_count=9, kernel_split_missing=dict(tx=1, rx=0, clock_mismatch=0))
+        contradicting = dict(BREAKDOWN, kernel_split_count=9, user_round_trip_us=round_trip(9),
+                             kernel_split_missing=dict(tx=1, rx=0, clock_mismatch=0))
         for value, message in (
                 (mixed, "latency breakdown: the run's latency_breakdown is of clock 'mixed', not 'nic_hardware' of "
                  "timestamps 'hardware' (kernel_split_count 9 of 10; without, no TX timestamp 1 (within "
@@ -1556,7 +1627,7 @@ class SweepTest(unittest.TestCase):
             f"a-closed-loop-8-kts window: invalid run: kernel_split{{group=bench}}: {reason}; latency breakdown: the "
             "run's latency_breakdown splits no latency with timestamps 'kernel' (kernel_split_count 0 of 10; "
             "without, no TX timestamp 10 (within tx_timestamp_timeout 10 ms), no RX timestamp 0, clock mismatch 0; "
-            "no ['host_stack_us', 'network_server_us'])"])
+            "no ['host_stack_us', 'network_server_us', 'user_round_trip_us'])"])
         # the point keeps its breakdown, with the counts of why none split
         point = self.results["points"][-1]
         self.assertEqual((point["window"], point["valid"], point["exit_status"], point["verdict"]),

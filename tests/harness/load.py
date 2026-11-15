@@ -48,8 +48,9 @@ hardware timestamping it switches on with hwstamp_ctl of the case's
 TIMESTAMPS_ROOT before its first run and back as it was after its last, both
 recorded as the results' `client_timestamps`); every point then carries
 Xylem's `latency_breakdown` (breakdown(): its network_server_us, NIC to NIC or
-kernel to kernel, and host_stack_us, the client's own stack), without which
-it fails, and is valid only where Xylem split every latency on the
+kernel to kernel, host_stack_us, the client's own stack, and
+user_round_trip_us, the two together per split request), without which it
+fails, and is valid only where Xylem split every latency on the
 timestamps' clock (unsplit()); its profiles set Xylem's tx_timestamp_timeout
 and drain_timeout (timestamp_timeouts(), each point's `timestamp_timeouts`),
 and its windows end in TIMESTAMP_SUFFIX.
@@ -159,7 +160,10 @@ TIMESTAMP_CAPABILITIES = {KERNEL: ("software-transmit", "software-receive"),
 ETHTOOL_SECONDS = 10
 # A part of Xylem's latency_breakdown and what of it a point keeps, and why requests had no kernel split
 # (kernel_split_missing, Xylem 6687195: no TX timestamp, no RX timestamp, both of different clocks).
-BREAKDOWN_PARTS = ("service_us", "host_stack_us", "network_server_us")
+# SPLIT_PART (Xylem 0ded393) is the user-space round trip of each split request, send call's return to receive
+# call's return: the percentiles of host_stack_us + network_server_us per request, which theirs do not give.
+SPLIT_PART = "user_round_trip_us"
+BREAKDOWN_PARTS = ("service_us", "host_stack_us", "network_server_us", SPLIT_PART)
 BREAKDOWN_FIELDS = ("sample_count", "mean_us", "p50_us", "p99_us", "p999_us", "max_us")
 SPLIT_MISSING = ("tx", "rx", "clock_mismatch")
 # Xylem 1a3225f's experiment.tx_timestamp_timeout and drain_timeout (both its defaults), written into every profile
@@ -687,9 +691,10 @@ def breakdown(result, timestamps):
     """Xylem's latency_breakdown of a run of `timestamps` (TIMESTAMPS), global and per traffic group
     by name: its clock, kernel_split_count, kernel_split_missing (SPLIT_MISSING: every group of the
     run takes those timestamps, so Xylem gives it everywhere) and of each BREAKDOWN_PARTS its
-    BREAKDOWN_FIELDS. Raises ValueError (or KeyError, TypeError) where any is missing, or where a scope of
-    one kernel clock (TIMESTAMP_CLOCK's) did not split each of its latencies: Xylem's clock is that of every
-    service latency, and one without a split is measured in cycles ("mixed"). unsplit() judges it."""
+    BREAKDOWN_FIELDS. Raises ValueError (or KeyError, TypeError) where any is missing, where SPLIT_PART is
+    not of each split request alone (null without a split, else of kernel_split_count samples), or where a
+    scope of one kernel clock (TIMESTAMP_CLOCK's) did not split each of its latencies: Xylem's clock is that
+    of every service latency, and one without a split is measured in cycles ("mixed"). unsplit() judges it."""
     def part(value, name):
         if type(value) is not dict or any(key not in value for key in BREAKDOWN_FIELDS):
             raise ValueError(f"latency_breakdown {name} {value!r} is not one of {list(BREAKDOWN_FIELDS)}")
@@ -703,9 +708,18 @@ def breakdown(result, timestamps):
                 any(type(value) is not int or value < 0 for value in missing.values()):
             raise ValueError(f"latency_breakdown of {where}: kernel_split_missing {missing!r} is not counts of "
                              f"{list(SPLIT_MISSING)}")
+        absent = [name for name in BREAKDOWN_PARTS if name not in found]
+        if absent:
+            raise ValueError(f"latency_breakdown of {where} has no {absent} (Xylem's output of timestamps "
+                             f"{timestamps!r})")
         kept = dict(clock=found["clock"], kernel_split_count=found["kernel_split_count"],
                     kernel_split_missing={key: missing[key] for key in SPLIT_MISSING},
                     **{name: None if found[name] is None else part(found[name], name) for name in BREAKDOWN_PARTS})
+        split = kept["kernel_split_count"]
+        samples = None if kept[SPLIT_PART] is None else kept[SPLIT_PART]["sample_count"]
+        if samples != (split or None):
+            raise ValueError(f"latency_breakdown of {where}: {SPLIT_PART} of {samples} samples is not of the "
+                             f"kernel_split_count {split} split requests")
         if kept["clock"] in TIMESTAMP_CLOCK.values():
             samples = (kept["service_us"] or {}).get("sample_count")
             if kept["kernel_split_count"] != samples or any(missing.values()):
@@ -723,7 +737,7 @@ def breakdown(result, timestamps):
 
 def unsplit(entry, timestamps):
     """What is wrong with breakdown()'s `entry` of a run of `timestamps`, or None: its global split
-    (host_stack_us and network_server_us) is missing, those timestamps split every run's latencies, or
+    (host_stack_us, network_server_us and SPLIT_PART) is missing, those timestamps split every run's latencies, or
     its global clock is not theirs (TIMESTAMP_CLOCK; "mixed": some latencies fell back to another
     clock, as one whose TX timestamp did not come within TX_TIMESTAMP_TIMEOUT_MS does), each with the
     counts of the requests Xylem split and of why the others had no split. So a point stands only where
