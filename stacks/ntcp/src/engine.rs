@@ -45,6 +45,9 @@ pub trait Engine {
     fn close_listener(&mut self, listener: ListenerId) -> Result<()>;
     fn try_read(&mut self, id: ConnId, out: &mut [u8]) -> Result<ReadOutcome>;
     fn try_write(&mut self, id: ConnId, data: &[u8]) -> Result<usize>;
+    /// Network::try_write_vectored: `bufs` as one send, PUSH only on the
+    /// last byte taken; partial at the first slice it cannot take whole.
+    fn try_write_vectored(&mut self, id: ConnId, bufs: &[io::IoSlice<'_>]) -> Result<WriteReceipt>;
     /// A write with `options` (the residence diagnostic's timestamped ones).
     fn try_write_with(
         &mut self,
@@ -110,6 +113,9 @@ impl<P: Backend> Engine for Network<P> {
         options: WriteOptions,
     ) -> Result<WriteReceipt> {
         Network::try_write(self, id, data, options)
+    }
+    fn try_write_vectored(&mut self, id: ConnId, bufs: &[io::IoSlice<'_>]) -> Result<WriteReceipt> {
+        Network::try_write_vectored(self, id, bufs)
     }
     fn drain_timestamps(&mut self, out: &mut [TimestampEvent]) -> DrainReport {
         Network::drain_timestamps(self, out)

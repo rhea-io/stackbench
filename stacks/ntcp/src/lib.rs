@@ -1942,6 +1942,13 @@ mod tests {
         packet[usize::from(packet[0] & 0x0f) * 4 + 13]
     }
 
+    /// The TCP payload bytes of the IPv4 segment `packet`.
+    fn tcp_payload(packet: &[u8]) -> usize {
+        let ip = usize::from(packet[0] & 0x0f) * 4;
+        let total = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+        total - ip - usize::from(packet[ip + 12] >> 4) * 4
+    }
+
     /// Every packet waiting on `socket`.
     fn received(socket: &std::os::unix::net::UnixDatagram) -> Vec<Vec<u8>> {
         let mut packets = Vec::new();
@@ -2208,6 +2215,13 @@ mod tests {
         ) -> ntcp_native::Result<usize> {
             self.net.try_write(id, data)
         }
+        fn try_write_vectored(
+            &mut self,
+            id: ntcp_native::ConnId,
+            bufs: &[std::io::IoSlice<'_>],
+        ) -> ntcp_native::Result<ntcp_native::WriteReceipt> {
+            self.net.try_write_vectored(id, bufs)
+        }
         fn try_write_with(
             &mut self,
             id: ntcp_native::ConnId,
@@ -2415,6 +2429,13 @@ mod tests {
         }
         fn try_write(&mut self, id: ConnId, data: &[u8]) -> ntcp_native::Result<usize> {
             Engine::try_write(&mut self.net, id, data)
+        }
+        fn try_write_vectored(
+            &mut self,
+            id: ConnId,
+            bufs: &[std::io::IoSlice<'_>],
+        ) -> ntcp_native::Result<ntcp_native::WriteReceipt> {
+            Engine::try_write_vectored(&mut self.net, id, bufs)
         }
         fn try_write_with(
             &mut self,
@@ -2688,6 +2709,159 @@ mod tests {
             status["connections"]["listed"][0]["tcp"],
             serde_json::json!({"error": "InvalidHandle"})
         );
+    }
+
+    /// The data segments of `packets` (IPv4 TCP) from stream offset `start`
+    /// on: (the offset of the end of its payload, whether it has PSH), in
+    /// order of their sequence numbers, each offset once.
+    fn pushes(packets: &[Vec<u8>], start: u32) -> Vec<(u32, bool)> {
+        let mut segments: Vec<(u32, bool)> = packets
+            .iter()
+            .filter(|p| tcp_payload(p) > 0)
+            .map(|p| {
+                let ip = usize::from(p[0] & 0x0f) * 4;
+                let seq = u32::from_be_bytes(p[ip + 4..ip + 8].try_into().unwrap());
+                let end = seq.wrapping_sub(start).wrapping_add(tcp_payload(p) as u32);
+                (end, tcp_flags(p) & 0x08 != 0)
+            })
+            // Those that end after `start`; earlier ones wrap around.
+            .filter(|&(end, _)| end != 0 && end < 1 << 31)
+            .collect();
+        segments.sort();
+        segments.dedup();
+        segments
+    }
+
+    /// The sequence number of the next byte `relay`'s server sends on its
+    /// one connection: the end of the last segment it sent.
+    fn next_sequence(relay: &Relay) -> u32 {
+        relay
+            .from_server
+            .iter()
+            .map(|p| {
+                let ip = usize::from(p[0] & 0x0f) * 4;
+                let seq = u32::from_be_bytes(p[ip + 4..ip + 8].try_into().unwrap());
+                let syn = u32::from(tcp_flags(p) & 0x02 != 0);
+                seq.wrapping_add(tcp_payload(p) as u32 + syn)
+            })
+            .max_by_key(|&end| end.wrapping_sub(relay_isn(relay)))
+            .unwrap()
+    }
+
+    /// The server's initial sequence number, from its SYN-ACK.
+    fn relay_isn(relay: &Relay) -> u32 {
+        let p = relay
+            .from_server
+            .iter()
+            .find(|p| tcp_flags(p) & 0x12 == 0x12)
+            .expect("a SYN-ACK");
+        let ip = usize::from(p[0] & 0x0f) * 4;
+        u32::from_be_bytes(p[ip + 4..ip + 8].try_into().unwrap())
+    }
+
+    /// Carry `relay` until the client has read `bytes` from `fd`.
+    fn read_at_client(relay: &mut Relay, fd: i32, bytes: usize) {
+        let (mut read, mut buffer) = (0, vec![0u8; 65536]);
+        for _ in 0..10_000 {
+            relay.step();
+            match relay.client.read(fd, &mut [&mut buffer]) {
+                Ok(n) => read += n as usize,
+                Err(libc::EAGAIN) => {}
+                Err(e) => panic!("read: {e}"),
+            }
+            if read == bytes {
+                return;
+            }
+        }
+        panic!("the client read {read} of {bytes} bytes");
+    }
+
+    #[test]
+    fn a_writev_is_one_send_with_one_push_at_the_end_of_what_ntcp_took() {
+        let mut relay = Relay::new(ROOM);
+        let listener = nodelay_listener(&mut relay, 7000, true);
+        let (client, accepted) = relay.connect(listener, 7000);
+        for _ in 0..20 {
+            relay.step();
+        }
+        // A PDU as SPDK writes it, header and data in one writev: its
+        // segments carry PSH only at the end of the 4120 bytes (per-slice
+        // writes pushed after the header too).
+        let start = next_sequence(&relay);
+        let (header, data) = ([1u8; 24], [2u8; 4096]);
+        assert_eq!(relay.server.write(accepted, &[&header, &data]), Ok(4120));
+        read_at_client(&mut relay, client, 4120);
+        let sent = pushes(&relay.from_server, start);
+        assert_eq!(
+            sent.iter().filter(|&&(_, psh)| psh).collect::<Vec<_>>(),
+            [&(4120, true)],
+            "{sent:?}"
+        );
+        assert_eq!(sent.last(), Some(&(4120, true)));
+        // Negative control: the same bytes in two writes push twice.
+        let start = next_sequence(&relay);
+        assert_eq!(relay.server.write(accepted, &[&header]), Ok(24));
+        assert_eq!(relay.server.write(accepted, &[&data]), Ok(4096));
+        read_at_client(&mut relay, client, 4120);
+        let sent = pushes(&relay.from_server, start);
+        let pushed: Vec<u32> = sent
+            .iter()
+            .filter(|&&(_, psh)| psh)
+            .map(|&(end, _)| end)
+            .collect();
+        assert_eq!(pushed, [24, 4120], "{sent:?}");
+        // Empty slices are skipped, and a call of only empty ones sends
+        // nothing.
+        let start = next_sequence(&relay);
+        assert_eq!(
+            relay.server.write(accepted, &[&[], &header, &[], &data]),
+            Ok(4120)
+        );
+        read_at_client(&mut relay, client, 4120);
+        let sent = pushes(&relay.from_server, start);
+        assert_eq!(sent.iter().filter(|&&(_, psh)| psh).count(), 1, "{sent:?}");
+        assert_eq!(sent.last(), Some(&(4120, true)));
+        let before = relay.from_server.len();
+        assert_eq!(relay.server.write(accepted, &[&[], &[]]), Ok(0));
+        for _ in 0..5 {
+            relay.step();
+        }
+        assert!(
+            relay.from_server[before..]
+                .iter()
+                .all(|p| tcp_payload(p) == 0),
+            "an empty writev sent data"
+        );
+    }
+
+    #[test]
+    fn a_writev_ntcp_takes_part_of_returns_the_bytes_taken_pushed_at_their_end() {
+        let mut relay = Relay::new(ROOM);
+        let listener = nodelay_listener(&mut relay, 7000, true);
+        let (client, accepted) = relay.connect(listener, 7000);
+        for _ in 0..20 {
+            relay.step();
+        }
+        // More than the send buffer takes: the first slice whole and part
+        // of the second, as sendmsg's copy, PUSH at the last byte taken and
+        // not at the first slice's end.
+        let start = next_sequence(&relay);
+        let (first, second) = (vec![3u8; 1000], vec![4u8; 1 << 20]);
+        let taken = relay.server.write(accepted, &[&first, &second]).unwrap() as usize;
+        assert!(
+            taken > first.len() && taken < first.len() + second.len(),
+            "took {taken}"
+        );
+        read_at_client(&mut relay, client, taken);
+        let sent = pushes(&relay.from_server, start);
+        assert_eq!(sent.last(), Some(&(taken as u32, true)), "{sent:?}");
+        // (ntcp pushes at the ends of its first flights too; per-slice
+        // writes also pushed the segment holding the first slice's end.)
+        let holding = sent.iter().find(|&&(end, _)| end >= 1000).unwrap();
+        assert!(!holding.1, "a push at the first slice's end: {sent:?}");
+        // The call counts once, as a write of two slices.
+        let shim = relay.server.shim();
+        assert_eq!(shim.write_slices[2], 1);
     }
 
     #[test]

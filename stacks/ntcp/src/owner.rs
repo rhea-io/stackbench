@@ -804,6 +804,10 @@ pub trait Probe {
     fn snapshot(&mut self) -> serde_json::Value;
 }
 
+/// The slices of a write call (writev, sendmsg) the shim hands ntcp from
+/// the stack; a call of more takes a vector.
+const VECTORED_ON_STACK: usize = 8;
+
 /// Established connections the status lists per owner
 /// (status::connections), the first by descriptor.
 pub const CONNECTIONS_LISTED: usize = 64;
@@ -1911,26 +1915,59 @@ impl Owner {
             let nonblocking = socket.nonblocking;
             let mut failure = None;
             let mut skip = total;
-            'buffers: for buffer in buffers {
-                if skip >= buffer.len() {
-                    skip -= buffer.len();
-                    continue;
+            // A call of several slices (writev, sendmsg) is one send, as
+            // Linux's: PUSH only on the last byte ntcp takes, so no slice's
+            // end splits a segment or a TSO group; ntcp takes the slices up
+            // to the first it cannot take whole, and that many bytes are
+            // the call's, as sendmsg's copy. The residence diagnostic
+            // writes slice by slice, each with its timestamps.
+            if buffers.len() > 1 && self.probe.is_none() {
+                let slices = buffers.iter().filter_map(|buffer| {
+                    let from = skip;
+                    skip = skip.saturating_sub(buffer.len());
+                    (from < buffer.len()).then(|| std::io::IoSlice::new(&buffer[from..]))
+                });
+                // The slices of a usual call stay on the stack.
+                let mut on_stack = [std::io::IoSlice::new(&[]); VECTORED_ON_STACK];
+                let on_heap: Vec<_>;
+                let rest = if buffers.len() <= VECTORED_ON_STACK {
+                    let mut count = 0;
+                    for slice in slices {
+                        on_stack[count] = slice;
+                        count += 1;
+                    }
+                    &on_stack[..count]
+                } else {
+                    on_heap = slices.collect();
+                    &on_heap[..]
+                };
+                match self.net.try_write_vectored(id, rest) {
+                    Ok(receipt) => total += receipt.accepted,
+                    Err(Error::WouldBlock(_)) => {}
+                    Err(e) => failure = Some(e),
                 }
-                let mut offset = std::mem::take(&mut skip);
-                while offset < buffer.len() {
-                    let written = match &mut self.probe {
-                        None => self.net.try_write(id, &buffer[offset..]),
-                        Some(probe) => probe.write(&mut *self.net, id, &buffer[offset..]),
-                    };
-                    match written {
-                        Ok(0) | Err(Error::WouldBlock(_)) => break 'buffers,
-                        Ok(n) => {
-                            offset += n;
-                            total += n;
-                        }
-                        Err(e) => {
-                            failure = Some(e);
-                            break 'buffers;
+            } else {
+                'buffers: for buffer in buffers {
+                    if skip >= buffer.len() {
+                        skip -= buffer.len();
+                        continue;
+                    }
+                    let mut offset = std::mem::take(&mut skip);
+                    while offset < buffer.len() {
+                        let written = match &mut self.probe {
+                            None => self.net.try_write(id, &buffer[offset..]),
+                            Some(probe) => probe.write(&mut *self.net, id, &buffer[offset..]),
+                        };
+                        match written {
+                            Ok(0) | Err(Error::WouldBlock(_)) => break 'buffers,
+                            Ok(n) => {
+                                offset += n;
+                                total += n;
+                            }
+                            Err(e) => {
+                                failure = Some(e);
+                                break 'buffers;
+                            }
                         }
                     }
                 }
@@ -2552,6 +2589,13 @@ mod tests {
             unimplemented!()
         }
         fn try_write(&mut self, _: ConnId, _: &[u8]) -> ntcp_native::Result<usize> {
+            unimplemented!()
+        }
+        fn try_write_vectored(
+            &mut self,
+            _: ConnId,
+            _: &[std::io::IoSlice<'_>],
+        ) -> ntcp_native::Result<ntcp_native::WriteReceipt> {
             unimplemented!()
         }
         fn shutdown_write(&mut self, _: ConnId) -> ntcp_native::Result<()> {
