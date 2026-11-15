@@ -1561,6 +1561,7 @@ pub extern "C" fn ntcp_mux_sync() -> c_int {
 mod tests {
     use super::*;
     use config::Flush;
+    use ntcp_native::Event;
 
     #[test]
     fn the_owners_share_tcp_init_mems_thresholds_in_batches_of_a_mebibyte() {
@@ -2097,6 +2098,95 @@ mod tests {
         assert_eq!(relay.server.buffer_of(unlocked, Send), Ok(65536));
         let shim = relay.server.shim();
         assert_eq!((shim.send_locks, shim.receive_locks), (3, 3));
+    }
+
+    /// A listener of `relay`'s server on `port`.
+    fn listening(relay: &mut Relay, port: u16) -> i32 {
+        let listener = relay
+            .server
+            .socket_create(libc::AF_INET, STREAM, 0)
+            .unwrap();
+        relay
+            .server
+            .bind(listener, SocketAddrV4::new(SERVER, port))
+            .unwrap();
+        relay.server.listen(listener, 4).unwrap();
+        listener
+    }
+
+    #[test]
+    fn a_slot_ntcp_gives_again_maps_only_its_new_connection() {
+        let mut relay = Relay::new(ROOM);
+        let listener = listening(&mut relay, 7000);
+        let (client, server) = relay.connect(listener, 7000);
+        let old = relay.server.connection_of(server);
+        assert_eq!(relay.server.mapped(old), Some(server as usize));
+        relay.server.close(server).unwrap();
+        relay.client.close(client).unwrap();
+        assert_eq!(relay.server.mapped(old), None);
+        for _ in 0..20 {
+            relay.step();
+        }
+        // ntcp gives the last slot it freed first; the shim the lowest
+        // free descriptor.
+        let (client, again) = relay.connect(listener, 7000);
+        let new = relay.server.connection_of(again);
+        assert_ne!(new, old);
+        // The same slot, a later generation, the same Network.
+        assert_eq!(new.slot(), old.slot());
+        assert!(new.generation() > old.generation());
+        assert_eq!(new.instance(), old.instance());
+        assert_eq!(again, server);
+        assert_eq!(relay.server.mapped(old), None);
+        assert_eq!(relay.server.mapped(new), Some(again as usize));
+        let edge = (libc::EPOLLIN | libc::EPOLLET) as u32;
+        relay
+            .server
+            .epoll_ctl(
+                relay.server_epoll,
+                libc::EPOLL_CTL_ADD,
+                again,
+                Some((edge, 9)),
+            )
+            .unwrap();
+        // The old connection's event reaches no socket.
+        relay.server.raise(Event::Readable(old));
+        assert!(
+            relay
+                .server
+                .epoll_wait(relay.server_epoll, 8, 0)
+                .unwrap()
+                .is_empty()
+        );
+        // The new one's reaches the descriptor that holds it.
+        assert_eq!(relay.client.write(client, &[b"ping"]), Ok(4));
+        let mut seen = false;
+        for _ in 0..100 {
+            relay.client.epoll_wait(relay.client_epoll, 8, 0).unwrap();
+            for packet in received(&relay.client_far) {
+                relay.server_far.send(&packet).unwrap();
+            }
+            let ready = relay.server.epoll_wait(relay.server_epoll, 8, 0).unwrap();
+            if ready.contains(&(libc::EPOLLIN as u32, 9)) {
+                seen = true;
+                break;
+            }
+            assert!(ready.is_empty(), "{ready:?}");
+        }
+        assert!(seen, "the new connection's data never reached its socket");
+    }
+
+    #[test]
+    #[should_panic(expected = "which does not hold it")]
+    fn a_mapped_connection_whose_socket_does_not_hold_it_panics() {
+        let mut relay = Relay::new(ROOM);
+        let listener = listening(&mut relay, 7000);
+        let (client, server) = relay.connect(listener, 7000);
+        relay.server.forget(server);
+        assert_eq!(relay.client.write(client, &[b"ping"]), Ok(4));
+        for _ in 0..100 {
+            relay.step();
+        }
     }
 
     #[test]

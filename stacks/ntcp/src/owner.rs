@@ -45,6 +45,15 @@
 //! reads the time once per iteration. A backend with a descriptor reads it
 //! again before it sleeps, for how long.
 //!
+//! Tables. Descriptors are indices of one table, as Linux's fd array; ntcp's
+//! connection and listener ids find their descriptor by the slot of ntcp's
+//! table they name (`Slots`, ConnId::slot and ListenerId::slot), and an epoll
+//! instance its registrations by descriptor, so that no lookup hashes. A
+//! slot's id is checked whole (instance, slot and generation), so the id of a connection the shim let go finds
+//! nothing, never the slot's next connection; a descriptor reused while a
+//! registration of its last socket is left, or mapped to a socket that does
+//! not hold the id, is a bug of the shim and panics.
+//!
 //! Shared flows. Every owner on the address is a member of its flows: a
 //! packet a member receives for another member's flow is handed to that
 //! member, and an owner that sleeps on its backend's descriptor also wakes
@@ -62,7 +71,7 @@ use ntcp_native::{
     BlockReason, ConnId, ConnectOptions, DriveReport, Error, Event, ListenerId, ReadOutcome,
     RxReadTimestamps, WorkBudget,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::ops::RangeInclusive;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -402,6 +411,8 @@ pub fn memory_from_size(direction: Direction, size: usize) -> usize {
 }
 
 struct Registration {
+    /// The generation of the descriptor it registered (Owner::generations).
+    generation: u64,
     events: u32,
     data: u64,
     /// On the instance's ready list.
@@ -412,10 +423,112 @@ struct Registration {
 
 #[derive(Default)]
 struct Epoll {
-    registrations: HashMap<Fd, Registration>,
+    /// By descriptor.
+    registrations: Vec<Option<Registration>>,
     /// Registered sockets that may be ready, each at most once (`queued`),
     /// in the order they were listed.
     ready: VecDeque<Fd>,
+}
+
+impl Epoll {
+    fn registration(&mut self, fd: Fd) -> Option<&mut Registration> {
+        self.registrations.get_mut(fd)?.as_mut()
+    }
+
+    fn register(&mut self, fd: Fd, registration: Registration) {
+        if fd >= self.registrations.len() {
+            self.registrations.resize_with(fd + 1, || None);
+        }
+        self.registrations[fd] = Some(registration);
+    }
+
+    fn unregister(&mut self, fd: Fd) -> Option<Registration> {
+        self.registrations.get_mut(fd)?.take()
+    }
+
+    /// The registered descriptors.
+    fn registered(&self) -> impl Iterator<Item = Fd> + '_ {
+        (0..self.registrations.len()).filter(|&fd| self.registrations[fd].is_some())
+    }
+}
+
+/// An ntcp handle: a connection's or a listener's. Two handles are the same
+/// exactly when their instance, slot and generation all are.
+pub(crate) trait Handle: Copy + Eq + std::fmt::Debug {
+    /// The index of its entry in its Network's table, below
+    /// tcp.max_connections or tcp.max_listeners.
+    fn slot(&self) -> usize;
+}
+
+impl Handle for ConnId {
+    fn slot(&self) -> usize {
+        ConnId::slot(self)
+    }
+}
+
+impl Handle for ListenerId {
+    fn slot(&self) -> usize {
+        ListenerId::slot(self)
+    }
+}
+
+/// ntcp ids (ConnId, ListenerId) to the descriptors that hold them, by the
+/// slot of ntcp's table each names. ntcp gives a slot to another id only
+/// once the shim closed the last one, which the shim removes first: an id
+/// finds its descriptor only if the slot holds that very id.
+struct Slots<I> {
+    entries: Vec<Option<(I, Fd)>>,
+}
+
+impl<I: Handle> Slots<I> {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn get(&self, id: I) -> Option<Fd> {
+        match self.entries.get(id.slot()) {
+            Some(&Some((held, fd))) if held == id => Some(fd),
+            _ => None,
+        }
+    }
+
+    /// Map `id` to `fd`; its slot must be free.
+    fn insert(&mut self, id: I, fd: Fd) {
+        let slot = id.slot();
+        if slot >= self.entries.len() {
+            self.entries.resize_with(slot + 1, || None);
+        }
+        let entry = &mut self.entries[slot];
+        assert!(
+            entry.is_none(),
+            "ntcp gave {id:?} the slot of {entry:?}, which the shim still holds"
+        );
+        *entry = Some((id, fd));
+    }
+
+    fn remove(&mut self, id: I) -> Option<Fd> {
+        let entry = self.entries.get_mut(id.slot())?;
+        match *entry {
+            Some((held, _)) if held == id => entry.take().map(|(_, fd)| fd),
+            _ => None,
+        }
+    }
+
+    /// Unmap whatever id `fd` holds, by a scan: for a socket whose state no
+    /// longer names its id (a connect the network's stop failed).
+    fn release(&mut self, fd: Fd) {
+        for entry in &mut self.entries {
+            if entry.is_some_and(|(_, held)| held == fd) {
+                *entry = None;
+            }
+        }
+    }
+
+    fn descriptors(&self) -> impl Iterator<Item = Fd> + '_ {
+        self.entries.iter().flatten().map(|&(_, fd)| fd)
+    }
 }
 
 enum Descriptor {
@@ -602,8 +715,11 @@ pub struct Owner {
     /// The last tick given to ntcp, which rejects time going backwards.
     last_tick: u64,
     descriptors: Vec<Option<Descriptor>>,
-    connections: HashMap<ConnId, Fd>,
-    listeners: HashMap<ListenerId, Fd>,
+    /// Per descriptor, how often it was allocated: what an epoll
+    /// registration checks it still registers.
+    generations: Vec<u64>,
+    connections: Slots<ConnId>,
+    listeners: Slots<ListenerId>,
     events: Vec<Event>,
     /// What the last epoll_wait returned, kept so that its storage serves
     /// every wait (it grows to the largest `max` asked for, then stays).
@@ -660,8 +776,9 @@ impl Owner {
             net,
             last_tick: now,
             descriptors: Vec::new(),
-            connections: HashMap::new(),
-            listeners: HashMap::new(),
+            generations: Vec::new(),
+            connections: Slots::new(),
+            listeners: Slots::new(),
             events: vec![Event::NetworkStopped; EVENT_BATCH],
             ready: Vec::new(),
             read_left: false,
@@ -721,8 +838,8 @@ impl Owner {
     /// The local port and backlog of each listener of this owner.
     pub fn listening(&self) -> Vec<(u16, usize)> {
         self.listeners
-            .values()
-            .filter_map(|&fd| match &self.descriptors[fd] {
+            .descriptors()
+            .filter_map(|fd| match &self.descriptors[fd] {
                 Some(Descriptor::Socket(s)) => s.local.map(|a| (a.port(), s.backlog)),
                 _ => None,
             })
@@ -920,10 +1037,41 @@ impl Owner {
         }
     }
 
+    /// The descriptor of connection `id`, if the shim still maps it. Its
+    /// socket holds `id` (or lost it to a connect the network's stop
+    /// failed); any other is a bug of the shim.
+    fn connection_fd(&self, id: ConnId) -> Option<Fd> {
+        let fd = self.connections.get(id)?;
+        match &self.descriptors[fd] {
+            Some(Descriptor::Socket(Socket {
+                state: State::Connecting(held) | State::Connected(held),
+                ..
+            })) if *held == id => Some(fd),
+            Some(Descriptor::Socket(Socket {
+                state: State::Failed,
+                ..
+            })) => Some(fd),
+            _ => panic!("connection {id:?} maps descriptor {fd}, which does not hold it"),
+        }
+    }
+
+    /// The descriptor of listener `id`, if the shim still maps it, which
+    /// listens on it.
+    fn listener_fd(&self, id: ListenerId) -> Option<Fd> {
+        let fd = self.listeners.get(id)?;
+        match &self.descriptors[fd] {
+            Some(Descriptor::Socket(Socket {
+                state: State::Listening(held),
+                ..
+            })) if *held == id => Some(fd),
+            _ => panic!("listener {id:?} maps descriptor {fd}, which does not hold it"),
+        }
+    }
+
     fn apply(&mut self, event: Event) {
         match event {
             Event::Connected(id) => {
-                let Some(&fd) = self.connections.get(&id) else {
+                let Some(fd) = self.connection_fd(id) else {
                     return;
                 };
                 let socket = self.socket_mut(fd).expect("mapped connection");
@@ -938,19 +1086,19 @@ impl Owner {
                 self.notify(fd, ANY, true);
             }
             Event::Readable(id) => {
-                if let Some(&fd) = self.connections.get(&id) {
+                if let Some(fd) = self.connection_fd(id) {
                     let socket = self.socket_mut(fd).expect("mapped connection");
                     let arrival = !std::mem::take(&mut socket.read_left);
                     self.notify(fd, EPOLLIN | EPOLLRDHUP, arrival);
                 }
             }
             Event::Writable(id) => {
-                if let Some(&fd) = self.connections.get(&id) {
+                if let Some(fd) = self.connection_fd(id) {
                     self.notify(fd, EPOLLOUT, true);
                 }
             }
             Event::Closed { connection, reason } => {
-                let Some(&fd) = self.connections.get(&connection) else {
+                let Some(fd) = self.connection_fd(connection) else {
                     return;
                 };
                 // A failed connect's sizes, for getsockopt once ntcp lets it
@@ -968,7 +1116,7 @@ impl Owner {
                         socket.state = State::Failed;
                         socket.error = errno::refused(reason);
                         socket.sizes = sizes.or(socket.sizes);
-                        self.connections.remove(&connection);
+                        self.connections.remove(connection);
                         let _ = self.net.close(connection);
                     }
                     _ => {
@@ -981,7 +1129,7 @@ impl Owner {
                 self.notify(fd, ANY, true);
             }
             Event::Acceptable(listener) => {
-                if let Some(&fd) = self.listeners.get(&listener) {
+                if let Some(fd) = self.listener_fd(listener) {
                     self.notify(fd, EPOLLIN, true);
                 }
             }
@@ -1012,13 +1160,25 @@ impl Owner {
     fn allocate(&mut self, descriptor: Descriptor) -> Result<Fd> {
         if let Some(fd) = self.descriptors.iter().position(Option::is_none) {
             self.descriptors[fd] = Some(descriptor);
+            self.generations[fd] += 1;
             return Ok(fd);
         }
         if self.descriptors.len() >= MAX_DESCRIPTORS {
             return Err(libc::EMFILE);
         }
         self.descriptors.push(Some(descriptor));
+        self.generations.push(1);
         Ok(self.descriptors.len() - 1)
+    }
+
+    /// `registration` of `epoll`, checked to register descriptor `fd` as it
+    /// is now: close unregisters a descriptor from every instance, so one
+    /// left for an earlier socket of `fd` is a bug of the shim.
+    fn checked(generations: &[u64], fd: Fd, registration: &Registration) {
+        assert_eq!(
+            registration.generation, generations[fd],
+            "an epoll registration of descriptor {fd} outlived its socket"
+        );
     }
 
     fn index(fd: i32) -> Result<Fd> {
@@ -1112,9 +1272,14 @@ impl Owner {
         }
         let watchers = std::mem::take(&mut socket.watchers);
         for &epfd in &watchers {
-            if let Ok(epoll) = self.epoll_mut(epfd)
-                && let Some(registration) = epoll.registrations.get_mut(&fd)
-                && !registration.queued
+            let Some(Some(Descriptor::Epoll(epoll))) = self.descriptors.get_mut(epfd) else {
+                continue;
+            };
+            let Some(registration) = epoll.registration(fd) else {
+                continue;
+            };
+            Self::checked(&self.generations, fd, registration);
+            if !registration.queued
                 && !registration.disabled
                 && key & (registration.events | EPOLLERR | EPOLLHUP) != 0
                 && (edge || registration.events & EPOLLET == 0)
@@ -1596,7 +1761,7 @@ impl Owner {
                 let mut lingering = None;
                 match socket.state {
                     State::Connecting(id) | State::Connected(id) => {
-                        self.connections.remove(&id);
+                        self.connections.remove(id);
                         if let Some(probe) = &mut self.probe {
                             probe.closed(id);
                         }
@@ -1605,15 +1770,17 @@ impl Owner {
                             .map(|wait| (id, wait));
                     }
                     State::Listening(listener) => {
-                        self.listeners.remove(&listener);
+                        self.listeners.remove(listener);
                         self.listeners_changed = true;
                         let _ = self.net.close_listener(listener);
                     }
-                    State::Fresh | State::Failed => {}
+                    // A connect the network's stop failed is still mapped.
+                    State::Failed => self.connections.release(fd),
+                    State::Fresh => {}
                 }
                 for epfd in socket.watchers {
                     if let Ok(epoll) = self.epoll_mut(epfd) {
-                        epoll.registrations.remove(&fd);
+                        epoll.unregister(fd);
                         epoll.ready.retain(|&f| f != fd);
                     }
                 }
@@ -1622,8 +1789,8 @@ impl Owner {
                 }
             }
             Descriptor::Epoll(epoll) => {
-                for socket in epoll.registrations.keys() {
-                    if let Ok(socket) = self.socket_mut(*socket) {
+                for socket in epoll.registered() {
+                    if let Ok(socket) = self.socket_mut(socket) {
                         socket.watchers.retain(|&e| e != fd);
                     }
                 }
@@ -1885,7 +2052,7 @@ impl Owner {
         match op {
             libc::EPOLL_CTL_ADD | libc::EPOLL_CTL_MOD => {
                 let (events, data) = event.ok_or(libc::EFAULT)?;
-                let exists = self.epoll_mut(epfd)?.registrations.contains_key(&fd);
+                let exists = self.epoll_mut(epfd)?.registration(fd).is_some();
                 if op == libc::EPOLL_CTL_ADD && exists {
                     return Err(libc::EEXIST);
                 }
@@ -1895,10 +2062,18 @@ impl Owner {
                 // Readiness the socket has now is reported, as Linux polls a
                 // new registration.
                 let ready = self.readiness(fd) & (events | EPOLLERR | EPOLLHUP) != 0;
+                let generation = self.generations[fd];
                 let epoll = self.epoll_mut(epfd)?;
-                let old = epoll.registrations.get(&fd);
+                let old = epoll.registration(fd);
+                if let Some(old) = &old {
+                    assert_eq!(
+                        old.generation, generation,
+                        "a registration outlived its socket"
+                    );
+                }
                 let queued = old.is_some_and(|r| r.queued);
                 let mut registration = Registration {
+                    generation,
                     events,
                     data,
                     queued,
@@ -1908,14 +2083,14 @@ impl Owner {
                     registration.queued = true;
                     epoll.ready.push_back(fd);
                 }
-                epoll.registrations.insert(fd, registration);
+                epoll.register(fd, registration);
                 if !exists {
                     self.socket_mut(fd)?.watchers.push(epfd);
                 }
             }
             libc::EPOLL_CTL_DEL => {
                 let epoll = self.epoll_mut(epfd)?;
-                if epoll.registrations.remove(&fd).is_none() {
+                if epoll.unregister(fd).is_none() {
                     return Err(libc::ENOENT);
                 }
                 epoll.ready.retain(|&f| f != fd);
@@ -1938,9 +2113,13 @@ impl Owner {
             let Some(fd) = epoll.ready.pop_front() else {
                 break;
             };
-            let Some(registration) = epoll.registrations.get_mut(&fd) else {
+            let Some(Some(Descriptor::Epoll(epoll))) = self.descriptors.get_mut(epfd) else {
+                unreachable!("epoll");
+            };
+            let Some(registration) = epoll.registration(fd) else {
                 continue;
             };
+            Self::checked(&self.generations, fd, registration);
             registration.queued = false;
             if registration.disabled {
                 continue;
@@ -1948,7 +2127,7 @@ impl Owner {
             let events = registration.events;
             let mask = self.readiness(fd) & (events | EPOLLERR | EPOLLHUP);
             let epoll = self.epoll_mut(epfd).expect("epoll");
-            let registration = epoll.registrations.get_mut(&fd).expect("registration");
+            let registration = epoll.registration(fd).expect("registration");
             if mask != 0 {
                 out.push((mask, registration.data));
                 if events & EPOLLONESHOT != 0 {
@@ -2023,6 +2202,34 @@ impl Owner {
             return Err(libc::ENETDOWN);
         }
         Ok(0)
+    }
+}
+
+/// What the crate's tests of real Networks look at and break.
+#[cfg(test)]
+impl Owner {
+    /// The connection socket `fd` holds.
+    pub(crate) fn connection_of(&mut self, fd: i32) -> ConnId {
+        match self.socket(fd).expect("socket").1.state {
+            State::Connecting(id) | State::Connected(id) => id,
+            state => panic!("descriptor {fd} holds no connection ({state:?})"),
+        }
+    }
+
+    /// The descriptor the shim maps connection `id` to.
+    pub(crate) fn mapped(&self, id: ConnId) -> Option<Fd> {
+        self.connections.get(id)
+    }
+
+    /// Take `event` as if a drain handed it out.
+    pub(crate) fn raise(&mut self, event: Event) {
+        self.apply(event);
+    }
+
+    /// A bug of the shim: socket `fd` forgets its connection, which stays
+    /// mapped to it.
+    pub(crate) fn forget(&mut self, fd: i32) {
+        self.socket(fd).expect("socket").1.state = State::Fresh;
     }
 }
 
@@ -2388,6 +2595,123 @@ mod tests {
         assert_eq!(owner.shim().clock_reads, 7);
         // The status file names the count.
         assert_eq!(owner.shim_status(0)["clock_reads"], 7);
+    }
+
+    #[test]
+    fn a_reused_descriptor_starts_unregistered() {
+        let (mut owner, _) = busy(8, &[]);
+        let epfd = owner.epoll_create().unwrap();
+        let fd = owner
+            .socket_create(libc::AF_INET, libc::SOCK_STREAM, 0)
+            .unwrap();
+        assert_eq!(
+            owner.epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, Some((EPOLLOUT, 1))),
+            Ok(0)
+        );
+        assert_eq!(owner.close(fd), Ok(0));
+        // Linux's lowest free descriptor: the same one, a new socket.
+        let again = owner
+            .socket_create(libc::AF_INET, libc::SOCK_STREAM, 0)
+            .unwrap();
+        assert_eq!(again, fd);
+        assert!(owner.epoll_wait(epfd, 8, 0).unwrap().is_empty());
+        assert_eq!(
+            owner.epoll_ctl(epfd, libc::EPOLL_CTL_MOD, again, Some((EPOLLOUT, 2))),
+            Err(libc::ENOENT)
+        );
+        assert_eq!(
+            owner.epoll_ctl(epfd, libc::EPOLL_CTL_ADD, again, Some((EPOLLOUT, 2))),
+            Ok(0)
+        );
+        assert_eq!(
+            owner.epoll_wait(epfd, 8, 0).unwrap(),
+            [(EPOLLOUT | EPOLLHUP, 2)]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "an epoll registration of descriptor 1 outlived its socket")]
+    fn a_registration_left_for_a_reused_descriptor_panics() {
+        let (mut owner, _) = busy(8, &[]);
+        let epfd = owner.epoll_create().unwrap();
+        let fd = owner
+            .socket_create(libc::AF_INET, libc::SOCK_STREAM, 0)
+            .unwrap();
+        assert_eq!(
+            owner.epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, Some((EPOLLOUT, 1))),
+            Ok(0)
+        );
+        // A bug of the shim: the descriptor is given again without close's
+        // unregistering it.
+        owner.generations[fd as usize] += 1;
+        let _ = owner.epoll_wait(epfd, 8, 0);
+    }
+
+    /// A handle of ntcp's identity: an instance, a slot and a generation.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct Id {
+        instance: u64,
+        slot: usize,
+        generation: u64,
+    }
+
+    impl Handle for Id {
+        fn slot(&self) -> usize {
+            self.slot
+        }
+    }
+
+    #[test]
+    fn an_id_finds_its_descriptor_only_while_its_slot_holds_it() {
+        let id = |slot, generation| Id {
+            instance: 3,
+            slot,
+            generation,
+        };
+        let mut slots = Slots::new();
+        slots.insert(id(5, 1), 40);
+        slots.insert(id(0, 1), 41);
+        assert_eq!(
+            (slots.get(id(5, 1)), slots.get(id(0, 1))),
+            (Some(40), Some(41))
+        );
+        // Another generation or instance of the slot finds nothing.
+        assert_eq!(slots.get(id(5, 2)), None);
+        assert_eq!(
+            slots.get(Id {
+                instance: 4,
+                ..id(5, 1)
+            }),
+            None
+        );
+        assert_eq!(slots.get(id(7, 1)), None);
+        assert_eq!(slots.remove(id(5, 2)), None);
+        assert_eq!(slots.remove(id(5, 1)), Some(40));
+        // The slot given again: the old id finds nothing, the new one its own.
+        slots.insert(id(5, 2), 40);
+        assert_eq!((slots.get(id(5, 1)), slots.get(id(5, 2))), (None, Some(40)));
+        let mut held: Vec<Fd> = slots.descriptors().collect();
+        held.sort();
+        assert_eq!(held, [40, 41]);
+    }
+
+    #[test]
+    #[should_panic(expected = "which the shim still holds")]
+    fn an_id_given_a_slot_the_shim_holds_panics() {
+        let mut slots = Slots::new();
+        let first = Id {
+            instance: 3,
+            slot: 2,
+            generation: 1,
+        };
+        slots.insert(first, 10);
+        slots.insert(
+            Id {
+                generation: 2,
+                ..first
+            },
+            11,
+        );
     }
 
     #[test]
