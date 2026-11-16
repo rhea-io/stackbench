@@ -1351,8 +1351,10 @@ class WholeCaseTest(unittest.TestCase):
         self.assertTrue(all(value is not None and value >= 0 for value in marks.values()), marks)
         self.assertEqual((observed["colocation"]["target"], observed["colocation"]["owners"]), ([0], ["owner_0"]))
         self.assertEqual(list(observed["switches"]["owners"]["threads"].values())[0]["comm"], "owner_0")
-        # from the fake guest's idle /proc/stat and /proc/schedstat and its ss, whatever the host does
-        self.assertEqual({cpu: row["busy"] for cpu, row in observed["client"]["cpus"].items()}, {"9": 0.0})
+        # the fake guest's /proc/stat stands still: no tick counted in the window, so the load CPU's busy fraction
+        # is not known (observe.busy()); its rq_cpu_time, beside it, is 0; and its ss, whatever the host does
+        self.assertEqual({cpu: (row["busy"], row["busy_rq_cpu_time"]) for cpu, row in observed["client"]["cpus"].items()},
+                         {"9": (None, 0.0)})
         self.assertEqual((observed["connections"]["exit_status"], observed["connections"]["flows"]), (0, []))
         self.assertEqual(result["results"]["points"], [dict(query="id", mode="closed-loop", concurrency=1,
                                                              connections=1, pending=1,
@@ -1459,7 +1461,7 @@ class WholeCaseTest(unittest.TestCase):
                          [("0", "/1 active", "marked")] * 10)
         self.assertEqual(result["results"]["summary"][1]["by_placement"][0]["placement"], "0")
         self.assertEqual(sorted(points[4]["observe"]["client"]["cpus"]["9"]),
-                         ["busy", "busy_rq_cpu_time", "busy_ticks", "by", "irq", "softirq"])
+                         ["busy", "busy_rq_cpu_time", "busy_ticks", "by", "irq", "irq_softirq_share", "softirq"])
 
     def test_whole_measure_deviation_stays_beside_a_later_failure(self):
         record, out = self.run_case("linux-1", dict(FAKE_XYLEM_LATE_SENDS="1", FAKE_XYLEM_FAILED_AND="1"),

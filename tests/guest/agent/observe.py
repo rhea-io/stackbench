@@ -17,7 +17,8 @@ address. On a stack that keeps
 a status file (ntcp) each connection gets the owner its flow belongs to
 (stacks.native.flow_owner), where the status tells. With the point: the TCP segments per
 completed request, and how busy each load CPU (each of the point's load threads' CPUs, its
-record's `load_threads`) was, with its irq and softirq ticks. In a closed loop, a
+record's `load_threads`) was: all of the window but its idle and iowait time (busy()), so with its irq, softirq
+and steal time, with its irq and softirq ticks and their share of the window beside it. In a closed loop, a
 load CPU at least CLIENT_BOUND busy marks the point client_bound and is a deviation of the window
 (the comparison there may be limited by the client), not a problem. An open-loop point is never
 marked client_bound: Xylem's pacing spins its load CPUs busy whatever the load, and its arrival
@@ -253,15 +254,23 @@ def vcpu_growth(before, after, ticks_per_second):
     return grown
 
 
-def busy(ticks, schedstat, seconds):
-    """A CPU's busy fraction over a window: by its rq_cpu_time where schedstat has it, else by
-    its ticks (all but idle and iowait); with both and its irq and softirq ticks."""
+def busy(ticks, schedstat, seconds, ticks_per_second):
+    """A CPU's busy fraction over a window of `seconds`: all of it but its idle and iowait time (by="idle"), so
+    its user, nice, system, irq, softirq and steal time and the short runs between idles the tick does not
+    sample. /proc/stat's idle and iowait are exact (the guest's NO_HZ idle accounting), the other fields
+    tick-sampled. With it its irq and softirq ticks and their share of the window (irq_softirq_share), and for
+    comparison its busy fraction by its ticks (busy_ticks: all but idle and iowait of their sum, which misses
+    those short runs) and by its rq_cpu_time where schedstat has it (busy_rq_cpu_time: the time tasks ran, which
+    leaves out interrupts and softirqs taken while the CPU idles). A CPU /proc/stat counted no tick of is not
+    known busy (None)."""
     total = sum(ticks[name] for name in CPU_FIELDS)
     by_ticks = (total - ticks["idle"] - ticks["iowait"]) / total if total else None
     by_time = schedstat["rq_cpu_time_ns"] / (seconds * 1e9) if schedstat is not None and seconds > 0 else None
-    by = "rq_cpu_time" if by_time is not None else "ticks"
-    return dict(busy=by_time if by_time is not None else by_ticks, by=by, busy_ticks=by_ticks,
-                busy_rq_cpu_time=by_time, irq=ticks["irq"], softirq=ticks["softirq"])
+    window = seconds * ticks_per_second
+    by_idle = 1 - (ticks["idle"] + ticks["iowait"]) / window if window > 0 and total else None
+    share = (ticks["irq"] + ticks["softirq"]) / window if window > 0 else None
+    return dict(busy=by_idle, by="idle", busy_ticks=by_ticks, busy_rq_cpu_time=by_time, irq=ticks["irq"],
+                softirq=ticks["softirq"], irq_softirq_share=share)
 
 
 def thread(task):
@@ -534,7 +543,8 @@ class Observer(load.StackHook):
         client.update(load=list(point["load_threads"]["cpus"]),
                       threshold=CLIENT_BOUND if closed else None)
         client["cpus"] = {str(cpu): busy(fields["cpus"][str(cpu)], fields["cpus"][str(cpu)]["schedstat"],
-                                         fields["seconds"]) for cpu in client["load"]}
+                                         fields["seconds"], fields["clock_ticks_per_second"])
+                          for cpu in client["load"]}
         fields["placement"], marks = placed(fields, point)
         marks.update(cpu_marks)
         if not closed:

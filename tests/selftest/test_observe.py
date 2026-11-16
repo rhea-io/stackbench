@@ -155,11 +155,22 @@ class ProcTest(unittest.TestCase):
             61: dict(name="mlx5_comp0@pci:0000:00:04.0", counts={0: 5, 1: 4, 2: 0})})
 
     def test_busy(self):
-        ticks = dict(dict.fromkeys(observe.CPU_FIELDS, 0), user=60, softirq=30, irq=2, idle=8)
-        self.assertEqual(observe.busy(ticks, None, 1.0), dict(busy=0.92, by="ticks", busy_ticks=0.92,
-                                                              busy_rq_cpu_time=None, irq=2, softirq=30))
-        self.assertEqual(observe.busy(ticks, dict(rq_cpu_time_ns=5e8, run_delay_ns=0), 1.0)["busy"], 0.5)
-        self.assertEqual(observe.busy(dict.fromkeys(observe.CPU_FIELDS, 0), None, 1.0)["busy"], None)
+        # a 1 s window of 100 ticks: all but its 20 idle and 5 iowait ones, so its irq, softirq and steal ticks and
+        # the 10 ticks of short runs the tick missed (the fields sum to 90) too
+        ticks = dict(dict.fromkeys(observe.CPU_FIELDS, 0), user=30, softirq=30, irq=2, steal=3, idle=20, iowait=5)
+        self.assertEqual(observe.busy(ticks, None, 1.0, 100), dict(busy=0.75, by="idle", busy_ticks=65 / 90,
+                                                                   busy_rq_cpu_time=None, irq=2, softirq=30,
+                                                                   irq_softirq_share=0.32))
+        # rq_cpu_time, beside it, leaves out the interrupts and softirqs taken while the CPU idled
+        rq = observe.busy(ticks, dict(rq_cpu_time_ns=3e8, run_delay_ns=0), 1.0, 100)
+        self.assertEqual((rq["busy"], rq["by"], rq["busy_rq_cpu_time"]), (0.75, "idle", 0.3))
+        # the same ticks over 2 s: the CPU idled the 100 ticks /proc/stat has not counted yet
+        self.assertEqual(observe.busy(ticks, None, 2.0, 100)["busy"], 0.875)
+        # no window, or no tick counted in it: not known
+        self.assertEqual(observe.busy(ticks, None, 0.0, 100)["busy"], None)
+        self.assertEqual(observe.busy(dict.fromkeys(observe.CPU_FIELDS, 0), None, 1.0, 100),
+                         dict(busy=None, by="idle", busy_ticks=None, busy_rq_cpu_time=None, irq=0, softirq=0,
+                              irq_softirq_share=0.0))
 
     def test_the_real_proc(self):
         # the kernel's own format: this process's threads and CPU 0
@@ -434,22 +445,23 @@ class HooksTest(unittest.TestCase):
             "1": dict(dict.fromkeys(observe.CPU_FIELDS, 0), user=5, system=3,
                       schedstat=dict(rq_cpu_time_ns=2000, run_delay_ns=50)),
             "2": dict(dict.fromkeys(observe.CPU_FIELDS, 0), user=90, softirq=10, schedstat=zero)})
-        # with the point: segments per request; the load CPU 2, busy 100 of its 100 ticks without schedstat time
-        # of its own, is busy by schedstat's rq_cpu_time: 0. The load threads go by the connections: one,
-        # with 4 requests in flight
+        # with the point, over a window of 1 s: segments per request; the load CPU 2, 90 user and 10 softirq ticks
+        # and none idle, is busy all of the window though schedstat's rq_cpu_time saw no task run there: a closed
+        # loop's client bound. The load threads go by the connections: one, with 4 requests in flight
+        hz = os.sysconf("SC_CLK_TCK")
+        fields["seconds"] = 1.0
         completed, marks, deviations = observer.complete(fields, dict(completed=500, concurrency=4, connections=1, load_threads=LOAD,
                                                                       mode="closed-loop"))
         self.assertIs(completed, fields)
         self.assertEqual(fields["client_tcp"]["per_request"], dict(TcpInSegs=2.0, TcpOutSegs=5.0, TcpRetransSegs=0.0))
         self.assertEqual(fields["client"]["load"], [2])
-        self.assertEqual(fields["client"]["cpus"]["2"]["by"], "rq_cpu_time")
-        self.assertEqual((fields["client"]["cpus"]["2"]["busy_ticks"], fields["client"]["cpus"]["2"]["softirq"]),
-                         (1.0, 10))
+        self.assertEqual(fields["client"]["cpus"]["2"], dict(busy=1.0, by="idle", busy_ticks=1.0, busy_rq_cpu_time=0.0,
+                                                             irq=0, softirq=10, irq_softirq_share=10 / hz))
         # the server CPUs 0 and 1: CPU 1's 5 user and 3 system ticks over 500 requests
-        hz = os.sysconf("SC_CLK_TCK")
         self.assertEqual((marks, deviations, fields["client"]["bound"]),
-                         (dict(client_bound=False, placement=None, server_cpu_us_per_request=8e6 / hz / 500,
-                               **UNOWNED), [], False))
+                         (dict(client_bound=True, placement=None, server_cpu_us_per_request=8e6 / hz / 500,
+                               **UNOWNED), [dict(phase="window", kind="client_bound", cpu=2, busy=1.0, by="idle")],
+                          True))
         # searchd alone: no owner thread to place the load by
         self.assertEqual(fields["placement"], dict(by="owner_threads", signature=None, unknown=observe.NO_OWNER_THREAD))
         (row,) = fields["threads"]
@@ -577,13 +589,15 @@ class HooksTest(unittest.TestCase):
             (self.proc / "stat").write_text(STAT.replace("cpu2 9 9 9 9 9 9 9 9", "cpu2 99 9 9 10 9 9 9 9"))
         system = FakeSystem(self.tmp, [7])
         observer, (fields, _) = self.observe(system, during=during)
-        # without /proc/schedstat, by ticks: 90 of 91
+        # without /proc/schedstat; over a window of 1 s, all but its one idle tick
         self.assertEqual(fields["schedstat_version"], None)
+        hz = os.sysconf("SC_CLK_TCK")
+        fields["seconds"] = 1.0
         _, marks, deviations = observer.complete(fields, dict(completed=0, concurrency=1, connections=1, load_threads=LOAD,
                                                               mode="closed-loop"))
         self.assertEqual(fields["client_tcp"]["per_request"], dict.fromkeys(observe.PER_REQUEST))
         self.assertEqual(marks, dict(client_bound=True, placement=None, server_cpu_us_per_request=None, **UNOWNED))
-        self.assertEqual(deviations, [dict(phase="window", kind="client_bound", cpu=2, busy=90 / 91, by="ticks")])
+        self.assertEqual(deviations, [dict(phase="window", kind="client_bound", cpu=2, busy=1 - 1 / hz, by="idle")])
         self.assertEqual((fields["client"]["bound"], fields["client"]["threshold"]), (True, observe.CLIENT_BOUND))
 
     def test_every_load_cpu_of_the_point_may_mark_it_client_bound(self):
@@ -594,12 +608,41 @@ class HooksTest(unittest.TestCase):
         def during():
             (self.proc / "stat").write_text(STAT.replace("cpu2 9 9 9 9 9 9 9 9", "cpu2 99 9 9 10 9 9 9 9"))
         observer, (fields, _) = self.observe(FakeSystem(self.tmp, [7]), during=during)
+        hz = os.sysconf("SC_CLK_TCK")
+        fields["seconds"] = 1.0
         threads = load.load_threads([1, 2], 8)
         _, marks, deviations = observer.complete(fields, dict(completed=10, concurrency=8, connections=8,
                                                               load_threads=threads, mode="closed-loop"))
         self.assertEqual((fields["client"]["load"], sorted(fields["client"]["cpus"])), ([1, 2], ["1", "2"]))
-        self.assertEqual(deviations, [dict(phase="window", kind="client_bound", cpu=2, busy=90 / 91, by="ticks")])
+        self.assertEqual(deviations, [dict(phase="window", kind="client_bound", cpu=2, busy=1 - 1 / hz, by="idle")])
         self.assertTrue(marks["client_bound"])
+
+    def test_a_load_cpu_busy_with_interrupts_marks_the_point_client_bound_and_an_idle_one_does_not(self):
+        # Xylem's CPU 2 takes the client VF's interrupts: over a window of 1 s its thread runs 15% of it (rq_cpu_time,
+        # waiting 9 s), irq and softirq take 82% and it idles 3%. The negative control idles 50% and waits for I/O
+        # 20% beside 20% softirq.
+        self.ctx.native = {}
+        hz = os.sysconf("SC_CLK_TCK")
+        for line, busy, share, bound in (("cpu2 19 9 14 12 9 19 81 9", 1 - 3 / hz, 82 / hz, True),
+                                         ("cpu2 19 9 9 59 29 9 29 9", 1 - 70 / hz, 20 / hz, False)):
+            with self.subTest(line=line):
+                (self.proc / "stat").write_text(STAT)
+                (self.proc / "schedstat").write_text(SCHEDSTAT)
+
+                def during():
+                    (self.proc / "stat").write_text(STAT.replace("cpu2 9 9 9 9 9 9 9 9", line))
+                    (self.proc / "schedstat").write_text(SCHEDSTAT.replace("cpu2 0 0 0 0 0 0 0 0 0",
+                                                                            "cpu2 0 0 0 0 0 0 150000000 9000000000 0"))
+                observer, (fields, _) = self.observe(FakeSystem(self.tmp, [7]), during=during)
+                fields["seconds"] = 1.0
+                _, marks, deviations = observer.complete(fields, dict(completed=10, concurrency=1, connections=1,
+                                                                      load_threads=LOAD, mode="closed-loop"))
+                row = fields["client"]["cpus"]["2"]
+                self.assertEqual((row["busy"], row["by"], row["busy_rq_cpu_time"], row["irq_softirq_share"]),
+                                 (busy, "idle", 0.15, share))
+                self.assertEqual((marks["client_bound"], fields["client"]["bound"]), (bound, bound))
+                self.assertEqual(deviations, [dict(phase="window", kind="client_bound", cpu=2, busy=busy, by="idle")]
+                                 if bound else [])
 
     def test_an_open_loop_point_is_never_client_bound(self):
         # Xylem's pacing spins the load CPU busy: recorded, but the arrival checks judge an open loop
@@ -608,6 +651,8 @@ class HooksTest(unittest.TestCase):
         def during():
             (self.proc / "stat").write_text(STAT.replace("cpu2 9 9 9 9 9 9 9 9", "cpu2 99 9 9 10 9 9 19 9"))
         observer, (fields, _) = self.observe(FakeSystem(self.tmp, [7]), during=during)
+        hz = os.sysconf("SC_CLK_TCK")
+        fields["seconds"] = 1.0
         _, marks, deviations = observer.complete(fields, dict(completed=10, concurrency=1, connections=1, load_threads=LOAD,
                                                               mode="poisson"))
         # not client_bound, but placed like a closed loop's point
@@ -615,8 +660,8 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(fields["placement"], dict(by="owner_threads", signature=None, unknown=observe.NO_OWNER_THREAD))
         client = fields["client"]
         self.assertEqual((client["bound"], client["threshold"], client["load"]), (None, None, [2]))
-        self.assertEqual(client["cpus"]["2"], dict(busy=100 / 101, by="ticks", busy_ticks=100 / 101,
-                                                   busy_rq_cpu_time=None, irq=0, softirq=10))
+        self.assertEqual(client["cpus"]["2"], dict(busy=1 - 1 / hz, by="idle", busy_ticks=100 / 101,
+                                                   busy_rq_cpu_time=None, irq=0, softirq=10, irq_softirq_share=10 / hz))
 
     def test_the_placement_of_a_window_by_its_active_owner_threads(self):
         # owners 0, 2 and 3 run most of the 10 s window, owner 1 under ACTIVE_OWNER of it; one that
