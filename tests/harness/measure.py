@@ -359,7 +359,11 @@ def intrusion(samples, windows, vcpus, emulator, clk_tck):
     vCPU thread and whose every observation in the window is pinned to exactly the emulator CPU can
     only have run there, so its appearance, disappearance or identity change goes into
     `emulator_churn` instead and leaves the window sampled; the emulator CPU's entry then carries
-    bound="upper", as its foreign_us and rq_foreign_us count the thread's unobserved run time as foreign."""
+    bound="upper", as its foreign_us and rq_foreign_us count the thread's unobserved run time as foreign.
+    Such a thread that exits while a sample reads its /proc files (a sampling gap of a thread read whole
+    earlier in the window) has exited: it counts up to its last whole read and is listed in
+    `vanished_mid_read` (tid, comm, last_read, vanished), with the same bound. Every other sampling gap (a
+    vCPU thread, one not confined to the emulator CPU, or one never read whole before) is incomplete."""
     pinned = [*vcpus, emulator]
     result = []
     for window in windows:
@@ -372,8 +376,18 @@ def intrusion(samples, windows, vcpus, emulator, clk_tck):
         qemu_us = dict.fromkeys(pinned, 0.0)
         per_thread = []
         inside = [s for s in samples if window["start"] <= s["time"] <= window["end"]]
-        incomplete = [dict(tid=tid, start=s["time"], end=s["time"], reason="thread sampling gap")
-                      for s in inside for tid in s.get("gaps", [])]
+        def emulator_only(observed):
+            return all(o.get("affinity") == [emulator] and not VCPU_THREAD.match(o["comm"]) for o in observed)
+
+        incomplete, vanished = [], []
+        for index, s in enumerate(inside):
+            for tid in s.get("gaps", []):
+                earlier = [t for t in inside[:index] if tid in t["threads"]]
+                if earlier and emulator_only(t["threads"][tid] for t in inside if tid in t["threads"]):
+                    vanished.append(dict(tid=tid, comm=earlier[-1]["threads"][tid]["comm"],
+                                         last_read=earlier[-1]["time"], vanished=s["time"]))
+                else:
+                    incomplete.append(dict(tid=tid, start=s["time"], end=s["time"], reason="thread sampling gap"))
         emulator_churn = []
         counters = ("run_ns", "wait_ns", "nonvoluntary")
         tids = sorted({tid for s in inside for tid in s["threads"]})
@@ -410,8 +424,7 @@ def intrusion(samples, windows, vcpus, emulator, clk_tck):
                     active[1] = current
                     active[2].append(current.get("affinity", []))
                     active[4] = s["time"]
-            observed = [s["threads"][tid] for s in inside if tid in s["threads"]]
-            if all(o.get("affinity") == [emulator] and not VCPU_THREAD.match(o["comm"]) for o in observed):
+            if emulator_only(s["threads"][tid] for s in inside if tid in s["threads"]):
                 emulator_churn += events
             else:
                 incomplete += [{key: value for key, value in event.items() if key != "comm"} for event in events]
@@ -437,7 +450,7 @@ def intrusion(samples, windows, vcpus, emulator, clk_tck):
             cpus[str(cpu)] = dict(role="emulator" if cpu == emulator else "vcpu", busy_us=round(busy_us),
                                   qemu_us=round(qemu_us[cpu]), foreign_us=round(busy_us - qemu_us[cpu]),
                                   rq_busy_us=round(rq_busy_us), rq_foreign_us=round(rq_busy_us - qemu_us[cpu]))
-        if emulator_churn:
+        if emulator_churn or vanished:
             cpus[str(emulator)]["bound"] = "upper"
         report = dict(entry, status="incomplete" if incomplete else "sampled",
                       interval=dict(start=first["time"], end=last["time"], samples=count),
@@ -446,6 +459,8 @@ def intrusion(samples, windows, vcpus, emulator, clk_tck):
             report["incomplete"] = incomplete
         if emulator_churn:
             report["emulator_churn"] = emulator_churn
+        if vanished:
+            report["vanished_mid_read"] = vanished
         result.append(report)
     return result
 
@@ -557,7 +572,8 @@ def host_report(sampler, windows, vcpus, emulator, clk_tck=None, alignment=None)
                 complete=complete, sample_interval_seconds=getattr(sampler, "interval", SAMPLE_SECONDS),
                 limitations="Complete means every window has usable interior samples and no detected sampling "
                             "failures or attribution gaps; it does not mean full-window coverage. Emulator-only QEMU "
-                            "threads that come and go (emulator_churn) leave a window complete but make the emulator "
+                            "threads that come and go (emulator_churn), or exit while a sample reads them "
+                            "(vanished_mid_read), leave a window complete but make the emulator "
                             "CPU's foreign_us and rq_foreign_us upper bounds (bound=upper). busy_us is /proc/stat "
                             "time sampled at clk_tck ticks, so foreign_us = busy_us - qemu_us is no bound either way "
                             "on a mostly idle CPU; rq_busy_us is /proc/schedstat rq_cpu_time, exact ns of non-idle "

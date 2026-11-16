@@ -299,6 +299,67 @@ class IntrusionTest(unittest.TestCase):
         self.assertIn(dict(tid=20, start=102.0, end=103.0, reason="thread disappeared"), window["incomplete"])
         self.assertNotIn("emulator_churn", window)
 
+    def vanishing(self, affinity=(6,), comm="worker"):
+        """churn()'s worker read whole at 101 and 102 (50 ms more run time at 102), then exiting while the sample
+        at 103 reads its /proc files (a sampling gap)."""
+        samples = self.churn((101.0, 102.0), affinity, comm)
+        samples[1]["threads"][20]["run_ns"] = 50 * 10**6
+        samples[2]["gaps"] = [20]
+        return samples
+
+    def test_an_emulator_worker_that_vanishes_mid_read_has_exited(self):
+        (window,) = measure.intrusion(self.vanishing(), [dict(name="w", start=101, end=103)], [2, 4], 6, 100)
+        self.assertEqual(window["status"], "sampled")
+        self.assertNotIn("incomplete", window)
+        self.assertEqual(window["vanished_mid_read"], [dict(tid=20, comm="worker", last_read=102.0, vanished=103.0)])
+        self.assertEqual(window["emulator_churn"],
+                         [dict(tid=20, comm="worker", start=102.0, end=103.0, reason="thread disappeared")])
+        # counted up to its last whole read: its 50 ms beside the 400 ms of the other QEMU threads
+        self.assertEqual([t["run_ns"] for t in window["threads"] if t["tid"] == 20], [50 * 10**6])
+        self.assertEqual(window["cpus"]["6"], dict(role="emulator", busy_us=500_000, qemu_us=450_000,
+                                                   foreign_us=50_000, rq_busy_us=300_000,
+                                                   rq_foreign_us=-150_000, bound="upper"))
+
+        alignment = measure.clock_alignment(ClockAlignmentTest.probe(95, 85, 0),
+                                            ClockAlignmentTest.probe(110, 100, 15), [])
+        samples = series()
+        samples[1:4] = self.vanishing()
+        for sample in samples:
+            sample["time_after"] = sample["time"]
+        sampler = type("Sampler", (), dict(samples=samples, errors=[]))()
+        report = measure.host_report(sampler, [dict(name="w", start=90, end=94)], [2, 4], 6, 100, alignment)
+        self.assertTrue(report["complete"])
+        self.assertEqual(len(report["windows"][0]["vanished_mid_read"]), 1)
+        self.assertIn("vanished_mid_read", report["limitations"])
+
+    def test_a_vcpu_thread_that_vanishes_mid_read_is_incomplete(self):
+        # the negative control: a vCPU thread's lost run time may be the guest's, wherever it is pinned
+        for comm, affinity in (("CPU 0/KVM", (2,)), ("CPU 2/KVM", (6,))):
+            with self.subTest(comm=comm):
+                (window,) = measure.intrusion(self.vanishing(affinity, comm), [dict(name="w", start=101, end=103)],
+                                              [2, 4], 6, 100)
+                self.assertEqual(window["status"], "incomplete")
+                self.assertEqual(window["incomplete"], [
+                    dict(tid=20, start=103.0, end=103.0, reason="thread sampling gap"),
+                    dict(tid=20, start=102.0, end=103.0, reason="thread disappeared")])
+                self.assertNotIn("vanished_mid_read", window)
+                self.assertNotIn("bound", window["cpus"]["6"])
+
+    def test_a_worker_not_confined_to_the_emulator_cpu_or_never_read_whole_that_vanishes_is_incomplete(self):
+        for affinity in ((2, 6), (2,)):
+            with self.subTest(affinity=affinity):
+                (window,) = measure.intrusion(self.vanishing(affinity), [dict(name="w", start=101, end=103)],
+                                              [2, 4], 6, 100)
+                self.assertEqual(window["status"], "incomplete")
+                self.assertIn(dict(tid=20, start=103.0, end=103.0, reason="thread sampling gap"), window["incomplete"])
+                self.assertNotIn("vanished_mid_read", window)
+        # read whole only after the gap: nothing tells where it ran before
+        samples = self.churn((103.0,))
+        samples[1]["gaps"] = [20]
+        (window,) = measure.intrusion(samples, [dict(name="w", start=101, end=103)], [2, 4], 6, 100)
+        self.assertIn(dict(tid=20, start=102.0, end=102.0, reason="thread sampling gap"), window["incomplete"])
+        self.assertNotIn("vanished_mid_read", window)
+
     def test_a_tid_reused_by_a_vcpu_thread_is_incomplete(self):
         samples = self.churn((101.0, 102.0, 103.0))
         samples[2]["threads"][20] = dict(thread("CPU 2/KVM", 10, 0, 0), affinity=[6], starttime=20500)
@@ -571,6 +632,44 @@ class SamplerTest(unittest.TestCase):
                                                   [2, 4], 6, 100)
                     self.assertEqual(window["status"], "incomplete")
                     self.assertIn(dict(tid=3, start=11, end=11, reason="thread sampling gap"), window["incomplete"])
+
+    def test_an_emulator_worker_vanishing_while_read_has_exited_and_a_vcpu_thread_fails(self):
+        # read whole once, then gone while the next sample reads its status (ENOENT or ESRCH)
+        original = Path.read_text
+        for comm, cpu, vanished in (("worker", 6, True), ("CPU 2/KVM", 6, False), ("worker", 2, False)):
+            for error in (FileNotFoundError, ProcessLookupError):
+                with self.subTest(comm=comm, cpu=cpu, error=error):
+                    task = self.proc / "1/task/3"
+                    task.mkdir(exist_ok=True)
+                    (task / "comm").write_text(f"{comm}\n")
+                    (task / "stat").write_text(f"3 ({comm}) S " + "0 " * 18 + "550 0\n")
+                    (task / "schedstat").write_text("300000000 30 1\n")
+                    (task / "status").write_text(f"Cpus_allowed_list:\t{cpu}\nnonvoluntary_ctxt_switches:\t3\n")
+                    first = measure.sample(self.proc, 1, [2, 4, 6], clock=lambda: 10)
+                    (task / "schedstat").write_text("400000000 40 1\n")
+                    second = measure.sample(self.proc, 1, [2, 4, 6], clock=lambda: 11)
+
+                    def read_text(path, *args, **kwargs):
+                        if path == task / "status":
+                            raise error()
+                        return original(path, *args, **kwargs)
+                    with patch.object(Path, "read_text", read_text):
+                        third = measure.sample(self.proc, 1, [2, 4, 6], clock=lambda: 12)
+                    self.assertEqual(third["gaps"], [3])
+                    (window,) = measure.intrusion([first, second, third], [dict(name="w", start=10, end=12)],
+                                                  [2, 4], 6, 100)
+                    worker = next(t for t in window["threads"] if t["tid"] == 3)
+                    self.assertEqual(worker["run_ns"], 100_000_000)
+                    if vanished:
+                        self.assertEqual(window["status"], "sampled")
+                        self.assertEqual(window["vanished_mid_read"],
+                                         [dict(tid=3, comm="worker", last_read=11, vanished=12)])
+                        self.assertEqual(window["cpus"]["6"]["bound"], "upper")
+                    else:
+                        self.assertEqual(window["status"], "incomplete")
+                        self.assertIn(dict(tid=3, start=12, end=12, reason="thread sampling gap"),
+                                      window["incomplete"])
+                        self.assertNotIn("vanished_mid_read", window)
 
     def test_samples_while_running_and_writes_nothing(self):
         before = self.tree()
