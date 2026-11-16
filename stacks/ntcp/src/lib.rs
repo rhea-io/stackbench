@@ -1277,20 +1277,44 @@ pub unsafe extern "C" fn ntcp_mux_read(fd: c_int, buffer: *mut c_void, len: usiz
 pub unsafe extern "C" fn ntcp_mux_readv(fd: c_int, iov: *const libc::iovec, count: c_int) -> isize {
     ret_size(with_owner(|o| {
         // SAFETY: the caller's contract.
-        let iov = unsafe { iovecs(iov, count) }?;
-        let mut buffers = iov
-            .iter()
-            .filter(|v| v.iov_len != 0)
-            .map(|v| {
-                if v.iov_base.is_null() {
-                    return Err(libc::EFAULT);
-                }
-                // SAFETY: the caller's contract.
-                Ok(unsafe { std::slice::from_raw_parts_mut(v.iov_base.cast::<u8>(), v.iov_len) })
-            })
-            .collect::<owner::Result<Vec<_>>>()?;
-        o.read(fd, &mut buffers)
+        unsafe { readv(o, fd, iovecs(iov, count)?) }
     }))
+}
+
+/// -EFAULT if a non-empty iovec of `iov` has no buffer.
+fn check_bases(iov: &[libc::iovec]) -> owner::Result<()> {
+    if iov.iter().any(|v| v.iov_len != 0 && v.iov_base.is_null()) {
+        return Err(libc::EFAULT);
+    }
+    Ok(())
+}
+
+/// Read from `fd` of `o` into the non-empty buffers of `iov`, gathered in
+/// `o`'s Scratch (no allocation).
+///
+/// # Safety
+/// Each iovec of `iov` is a valid writable buffer.
+unsafe fn readv(o: &mut Owner, fd: c_int, iov: &[libc::iovec]) -> owner::Result<isize> {
+    check_bases(iov)?;
+    let buffers = iov.iter().filter(|v| v.iov_len != 0).map(|v| {
+        // SAFETY: the caller's contract; the base is not NULL.
+        unsafe { std::slice::from_raw_parts_mut(v.iov_base.cast::<u8>(), v.iov_len) }
+    });
+    o.with_slices(|o, scratch| scratch.gather(buffers, |buffers| o.read(fd, buffers)))
+}
+
+/// Write the non-empty buffers of `iov` to `fd` of `o`, gathered in `o`'s
+/// Scratch (no allocation).
+///
+/// # Safety
+/// Each iovec of `iov` is a valid readable buffer.
+unsafe fn writev(o: &mut Owner, fd: c_int, iov: &[libc::iovec]) -> owner::Result<isize> {
+    check_bases(iov)?;
+    let buffers = iov.iter().filter(|v| v.iov_len != 0).map(|v| {
+        // SAFETY: the caller's contract; the base is not NULL.
+        unsafe { std::slice::from_raw_parts(v.iov_base.cast::<u8>(), v.iov_len) }
+    });
+    o.with_slices(|o, scratch| scratch.gather(buffers, |buffers| o.write(fd, buffers)))
 }
 
 /// # Safety
@@ -1321,19 +1345,7 @@ pub unsafe extern "C" fn ntcp_mux_writev(
 ) -> isize {
     ret_size(with_owner(|o| {
         // SAFETY: the caller's contract.
-        let iov = unsafe { iovecs(iov, count) }?;
-        let buffers = iov
-            .iter()
-            .filter(|v| v.iov_len != 0)
-            .map(|v| {
-                if v.iov_base.is_null() {
-                    return Err(libc::EFAULT);
-                }
-                // SAFETY: the caller's contract.
-                Ok(unsafe { std::slice::from_raw_parts(v.iov_base.cast::<u8>(), v.iov_len) })
-            })
-            .collect::<owner::Result<Vec<_>>>()?;
-        o.write(fd, &buffers)
+        unsafe { writev(o, fd, iovecs(iov, count)?) }
     }))
 }
 
@@ -2838,6 +2850,212 @@ mod tests {
                 .all(|p| tcp_payload(p) == 0),
             "an empty writev sent data"
         );
+    }
+
+    thread_local! {
+        /// The allocations (alloc, alloc_zeroed, realloc) on this thread,
+        /// outside an Uncounted engine's calls.
+        static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+        /// The Uncounted engine calls going on on this thread.
+        static UNCOUNTED: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// The system allocator, counting each thread's allocations.
+    struct Counting;
+
+    fn counted() {
+        if UNCOUNTED.with(Cell::get) == 0 {
+            ALLOCATIONS.with(|n| n.set(n.get() + 1));
+        }
+    }
+
+    // SAFETY: the system allocator's calls, counted.
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            counted();
+            // SAFETY: the caller's contract.
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            counted();
+            // SAFETY: the caller's contract.
+            unsafe { std::alloc::System.alloc_zeroed(layout) }
+        }
+        unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+            counted();
+            // SAFETY: the caller's contract.
+            unsafe { std::alloc::System.realloc(at, layout, size) }
+        }
+        unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
+            // SAFETY: the caller's contract.
+            unsafe { std::alloc::System.dealloc(at, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    /// `f`'s result and the allocations it made on this thread.
+    fn allocations<R>(f: impl FnOnce() -> R) -> (R, u64) {
+        let before = ALLOCATIONS.with(Cell::get);
+        let result = f();
+        (result, ALLOCATIONS.with(Cell::get) - before)
+    }
+
+    /// An engine whose calls' allocations are not counted: ntcp's own (its
+    /// send ring grows per write), not the shim's.
+    struct Uncounted(Box<dyn Engine>);
+
+    /// Leaves the allocations uncounted while it lives.
+    struct Pause;
+
+    impl Pause {
+        fn new() -> Self {
+            UNCOUNTED.with(|n| n.set(n.get() + 1));
+            Self
+        }
+    }
+
+    impl Drop for Pause {
+        fn drop(&mut self) {
+            UNCOUNTED.with(|n| n.set(n.get() - 1));
+        }
+    }
+
+    /// An Engine method of Uncounted (`mut`: of `&mut self`): the
+    /// engine's, paused.
+    macro_rules! uncounted {
+        (mut $name:ident($($arg:ident: $ty:ty),*) -> $out:ty) => {
+            fn $name(&mut self, $($arg: $ty),*) -> $out {
+                let _pause = Pause::new();
+                self.0.$name($($arg),*)
+            }
+        };
+        (ref $name:ident($($arg:ident: $ty:ty),*) -> $out:ty) => {
+            fn $name(&self, $($arg: $ty),*) -> $out {
+                let _pause = Pause::new();
+                self.0.$name($($arg),*)
+            }
+        };
+    }
+
+    impl Engine for Uncounted {
+        uncounted!(mut connect_with(peer: SocketAddr, options: ntcp_native::ConnectOptions)
+            -> ntcp_native::Result<ConnId>);
+        uncounted!(mut listen(port: u16, backlog: usize) -> ntcp_native::Result<ListenerId>);
+        uncounted!(mut accept(listener: ListenerId) -> ntcp_native::Result<ConnId>);
+        uncounted!(mut close_listener(listener: ListenerId) -> ntcp_native::Result<()>);
+        uncounted!(mut try_read(id: ConnId, out: &mut [u8])
+            -> ntcp_native::Result<ntcp_native::ReadOutcome>);
+        uncounted!(mut try_write(id: ConnId, data: &[u8]) -> ntcp_native::Result<usize>);
+        uncounted!(mut try_write_vectored(id: ConnId, bufs: &[std::io::IoSlice<'_>])
+            -> ntcp_native::Result<ntcp_native::WriteReceipt>);
+        uncounted!(mut try_write_with(id: ConnId, data: &[u8], options: ntcp_native::WriteOptions)
+            -> ntcp_native::Result<ntcp_native::WriteReceipt>);
+        uncounted!(mut drain_timestamps(out: &mut [ntcp_native::TimestampEvent])
+            -> ntcp_native::DrainReport);
+        uncounted!(ref read_device_clock() -> Option<std::io::Result<u64>>);
+        uncounted!(ref rx_timestamps() -> Option<std::io::Result<engine::RxTimestamps>>);
+        uncounted!(mut shutdown_write(id: ConnId) -> ntcp_native::Result<()>);
+        uncounted!(mut close(id: ConnId) -> ntcp_native::Result<()>);
+        uncounted!(mut abort(id: ConnId) -> ntcp_native::Result<()>);
+        uncounted!(mut set_nodelay(id: ConnId, enabled: bool) -> ntcp_native::Result<()>);
+        uncounted!(mut set_send_buffer(id: ConnId, bytes: usize) -> ntcp_native::Result<()>);
+        uncounted!(mut set_receive_buffer(id: ConnId, bytes: usize) -> ntcp_native::Result<()>);
+        uncounted!(mut set_listener_send_buffer(listener: ListenerId, bytes: usize)
+            -> ntcp_native::Result<()>);
+        uncounted!(mut set_listener_receive_buffer(listener: ListenerId, bytes: usize)
+            -> ntcp_native::Result<()>);
+        uncounted!(ref buffer_capacities(id: ConnId) -> ntcp_native::Result<(usize, usize)>);
+        uncounted!(ref listener_buffer_capacities(listener: ListenerId)
+            -> ntcp_native::Result<(usize, usize)>);
+        uncounted!(ref connection_info(id: ConnId)
+            -> ntcp_native::Result<ntcp_native::ConnectionInfo>);
+        uncounted!(ref transport_info(id: ConnId) -> ntcp_native::Result<ntcp::TransportInfo>);
+        uncounted!(mut readiness(id: ConnId) -> ntcp_native::Result<ntcp_native::Readiness>);
+        uncounted!(ref acceptable(listener: ListenerId) -> ntcp_native::Result<bool>);
+        uncounted!(mut drive(now: ntcp_native::Instant, budget: ntcp_native::WorkBudget)
+            -> ntcp_native::Result<ntcp_native::DriveReport>);
+        uncounted!(mut drain_events(out: &mut [Event]) -> ntcp_native::DrainReport);
+        uncounted!(ref is_stopped() -> bool);
+        uncounted!(ref failure() -> Option<String>);
+        uncounted!(ref wait_fd() -> Option<std::os::fd::RawFd>);
+        uncounted!(ref counters() -> ntcp_native::Counters);
+        uncounted!(mut set_wake_fd(fd: std::os::fd::OwnedFd) -> ntcp_native::Result<()>);
+    }
+
+    /// The iovecs of `buffer` cut in `slice`-byte pieces.
+    fn cut(buffer: &mut [u8], slice: usize) -> Vec<libc::iovec> {
+        buffer
+            .chunks_mut(slice)
+            .map(|c| libc::iovec {
+                iov_base: c.as_mut_ptr().cast(),
+                iov_len: c.len(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn readv_writev_and_epoll_wait_allocate_nothing_once_warm() {
+        // The count sees the shim's allocations, not its engines'.
+        assert_eq!(allocations(|| Vec::<u8>::with_capacity(1)).1, 1);
+        let uncounted = |net| Box::new(Uncounted(net)) as Box<dyn Engine>;
+        let (server_near, server_far) = datagram_pair();
+        let (client_near, client_far) = datagram_pair();
+        let server = owner_over(SERVER, server_near, 1, ROOM, LIMITS, uncounted);
+        let client = owner_over(CLIENT, client_near, CONNECTIONS, ROOM, LIMITS, uncounted);
+        let mut relay = Relay::of(server, client, server_far, client_far);
+        let listener = nodelay_listener(&mut relay, 7000, true);
+        let (client, accepted) = relay.connect(listener, 7000);
+        for _ in 0..20 {
+            relay.step();
+        }
+        const SLICE: usize = 16;
+        // Up to SLICES_ON_STACK on the stack, more (up to UIO_MAXIOV) in
+        // the owner's Scratch: SPDK's 2-slice pipe readv, its 4-16-slice
+        // writes at c=8 and 17-64 at c=128, and beyond.
+        for slices in [1, 2, 8, 16, 64, 65, 1024] {
+            let mut sent: Vec<u8> = (0..slices * SLICE).map(|i| (i * 7 % 251) as u8).collect();
+            let mut got = vec![0u8; sent.len()];
+            // Per round: the writev's, the readvs', the epoll_waits'.
+            let mut rounds = Vec::new();
+            for round in 0..10u8 {
+                sent[0] = round;
+                let out = cut(&mut sent, SLICE);
+                // SAFETY: `out` cuts `sent`, which outlives the call.
+                let (written, by_write) =
+                    allocations(|| unsafe { writev(&mut relay.server, accepted, &out) });
+                assert_eq!(written, Ok(sent.len() as isize), "{slices} slices");
+                let (mut read, mut by_reads, mut by_waits) = (0, 0, 0);
+                for _ in 0..1000 {
+                    if read == got.len() {
+                        break;
+                    }
+                    relay.step();
+                    let into = cut(&mut got[read..], SLICE);
+                    // SAFETY: `into` cuts `got`, which outlives the call.
+                    let (result, n) =
+                        allocations(|| unsafe { readv(&mut relay.client, client, &into) });
+                    by_reads += n;
+                    match result {
+                        Ok(n) => read += n as usize,
+                        Err(e) => assert_eq!(e, libc::EAGAIN),
+                    }
+                    let (_, n) = allocations(|| {
+                        relay.server.epoll_wait(relay.server_epoll, 8, 0).unwrap();
+                        relay.client.epoll_wait(relay.client_epoll, 8, 0).unwrap();
+                    });
+                    by_waits += n;
+                }
+                assert_eq!(got, sent, "{slices} slices, round {round}");
+                rounds.push((by_write, by_reads, by_waits));
+            }
+            // The first round warms up: a Scratch grows to the call.
+            assert!(
+                rounds[1..].iter().all(|&r| r == (0, 0, 0)),
+                "{slices} slices: allocations per round {rounds:?}"
+            );
+        }
     }
 
     #[test]

@@ -817,9 +817,69 @@ pub trait Probe {
     fn snapshot(&mut self) -> serde_json::Value;
 }
 
-/// The slices of a write call (writev, sendmsg) the shim hands ntcp from
-/// the stack; a call of more takes a vector.
-const VECTORED_ON_STACK: usize = 8;
+/// The slices of a call (readv, writev, recvmsg, sendmsg) gathered on the
+/// stack: SPDK's sock layer hands a sendmsg at most IOV_BATCH_SIZE (64)
+/// iovecs, so all its calls fit; a call of more (up to UIO_MAXIOV) takes
+/// the owner's Scratch.
+pub const SLICES_ON_STACK: usize = 64;
+
+/// Room for a call's slices past SLICES_ON_STACK, kept by the owner: it
+/// grows to the most slices a call has had and never shrinks, so a steady
+/// load allocates nothing. It holds no slice between calls.
+#[derive(Default)]
+pub struct Scratch(Vec<[usize; 2]>);
+
+impl Scratch {
+    /// `f` of `items` gathered in one slice: on the stack if their
+    /// iterator's upper bound is at most SLICES_ON_STACK, else here.
+    pub fn gather<T, R>(
+        &mut self,
+        items: impl IntoIterator<Item = T>,
+        f: impl FnOnce(&mut [T]) -> R,
+    ) -> R {
+        // A slice reference or an IoSlice: two words, nothing to drop.
+        const {
+            assert!(
+                size_of::<T>() == size_of::<[usize; 2]>()
+                    && align_of::<T>() == align_of::<[usize; 2]>()
+                    && !std::mem::needs_drop::<T>()
+            )
+        };
+        let mut items = items.into_iter();
+        match items.size_hint().1 {
+            Some(most) if most <= SLICES_ON_STACK => {
+                let mut on_stack =
+                    [const { std::mem::MaybeUninit::<T>::uninit() }; SLICES_ON_STACK];
+                let mut count = 0;
+                for (slot, item) in on_stack.iter_mut().zip(&mut items) {
+                    slot.write(item);
+                    count += 1;
+                }
+                assert!(items.next().is_none(), "more than the {most} items told");
+                // SAFETY: the first `count` are written.
+                f(unsafe { std::slice::from_raw_parts_mut(on_stack.as_mut_ptr().cast(), count) })
+            }
+            most => {
+                let mut gathered: Vec<T> = recycled(std::mem::take(&mut self.0));
+                gathered.reserve(most.unwrap_or(0));
+                gathered.extend(items);
+                let result = f(&mut gathered);
+                self.0 = recycled(gathered);
+                result
+            }
+        }
+    }
+}
+
+/// `vector`'s allocation, emptied, as a vector of `U`.
+fn recycled<T, U>(mut vector: Vec<T>) -> Vec<U> {
+    const { assert!(size_of::<T>() == size_of::<U>() && align_of::<T>() == align_of::<U>()) };
+    vector.clear();
+    let mut vector = std::mem::ManuallyDrop::new(vector);
+    // SAFETY: an empty vector whose allocation has the size and alignment
+    // of `capacity` U's, as of as many T's.
+    unsafe { Vec::from_raw_parts(vector.as_mut_ptr().cast(), 0, vector.capacity()) }
+}
 
 /// Established connections the status lists per owner
 /// (status::connections), the first by descriptor.
@@ -890,6 +950,10 @@ pub struct Owner {
     /// What the last epoll_wait returned, kept so that its storage serves
     /// every wait (it grows to the largest `max` asked for, then stays).
     ready: Vec<(u32, u64)>,
+    /// The slices of a readv or writev call (with_slices).
+    call_slices: Scratch,
+    /// The IoSlices a vectored write hands ntcp.
+    vectored: Scratch,
     /// A read since the last drain did not find its socket empty: drain
     /// before the next full drive.
     read_left: bool,
@@ -959,6 +1023,8 @@ impl Owner {
             listeners: Slots::new(),
             events: vec![Event::NetworkStopped; EVENT_BATCH],
             ready: Vec::new(),
+            call_slices: Scratch::default(),
+            vectored: Scratch::default(),
             read_left: false,
             full_undrained: false,
             drain_after_full: false,
@@ -978,6 +1044,15 @@ impl Owner {
             #[cfg(test)]
             clock: monotonic_ns,
         }
+    }
+
+    /// `f` of the owner and its Scratch for a call's slices, taken out for
+    /// the call.
+    pub fn with_slices<R>(&mut self, f: impl FnOnce(&mut Self, &mut Scratch) -> R) -> R {
+        let mut scratch = std::mem::take(&mut self.call_slices);
+        let result = f(self, &mut scratch);
+        self.call_slices = scratch;
+        result
     }
 
     /// Tell `probe` of every read, write, close and drive from now on.
@@ -1954,21 +2029,10 @@ impl Owner {
                     skip = skip.saturating_sub(buffer.len());
                     (from < buffer.len()).then(|| std::io::IoSlice::new(&buffer[from..]))
                 });
-                // The slices of a usual call stay on the stack.
-                let mut on_stack = [std::io::IoSlice::new(&[]); VECTORED_ON_STACK];
-                let on_heap: Vec<_>;
-                let rest = if buffers.len() <= VECTORED_ON_STACK {
-                    let mut count = 0;
-                    for slice in slices {
-                        on_stack[count] = slice;
-                        count += 1;
-                    }
-                    &on_stack[..count]
-                } else {
-                    on_heap = slices.collect();
-                    &on_heap[..]
-                };
-                match self.net.try_write_vectored(id, rest) {
+                let mut vectored = std::mem::take(&mut self.vectored);
+                let written = vectored.gather(slices, |rest| self.net.try_write_vectored(id, rest));
+                self.vectored = vectored;
+                match written {
                     Ok(receipt) => total += receipt.accepted,
                     Err(Error::WouldBlock(_)) => {}
                     Err(e) => failure = Some(e),
