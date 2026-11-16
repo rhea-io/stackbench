@@ -10,7 +10,7 @@
 //!  "mbufs_per_queue": 16383 | null,
 //!  "build": {"profile": "release", "opt_level": "3", "debug": false,
 //!            "debug_level": "0" | null, "debug_assertions": false},
-//!  "flush": "deferred" | "immediate", "lcores": "main" | "owners",
+//!  "lcores": "main" | "owners",
 //!  "autocorking": true | false,
 //!  "timer_wheel": {"preset": "datacenter", "tick_ns": 1024, "slots": 64,
 //!                  "levels": 13, "coverage_ns": N},
@@ -38,8 +38,7 @@
 //!                               "events_per_wait": {"1": 0, "2": 0, "3": 0,
 //!                                                   "4": 0, "5-8": 0,
 //!                                                   "9-16": 0, "17+": 0},
-//!                               "deferred_writes": 0,
-//!                               "deferred_flushes": 0, "aborts": 0,
+//!                               "aborts": 0,
 //!                               "wait_ns": 0, "spin_ns": 0,
 //!                               "clock_reads": 0,
 //!                               "drives_flush": 0, "drives_service": 0,
@@ -123,12 +122,10 @@
 //! counts (owner.rs `Shim`), each only growing: "epoll_waits" returned
 //! events, "events_per_wait" splits them by how many they returned (the
 //! buckets name the counts they hold), "empty_epoll_waits" returned none;
-//! "deferred_writes" are writes ntcp accepted that were not driven at once
-//! (not the first since the last flush) and "deferred_flushes" the drives
-//! that found such writes pending and took them out; "aborts" are closes
+//! "aborts" are closes
 //! that aborted their connection (SO_LINGER on with a zero time: a reset,
-//! no TIME-WAIT); "wait_ns" is the time inside epoll_waits (from the entry,
-//! after the flush it begins with, to the tick of the drive that ended it)
+//! no TIME-WAIT); "wait_ns" is the time inside epoll_waits (from the entry
+//! to the tick of the drive that ended it)
 //! and "spin_ns" the part of it in which nothing was ready (from the tick of
 //! an epoll_wait's first service drive to the tick of the one that found
 //! what it returned, or of the first at or past its timeout; on a
@@ -200,10 +197,7 @@
 //! over 256, its send limit the memory itself, and getsockopt reports
 //! ntcp's live sizes as that memory again (owner.rs size_from_memory).
 //!
-//! "flush" is the configuration's flush mode (config.rs Flush): "deferred",
-//! the default, or "immediate", a diagnostic that drives with the flush
-//! budget after every write call's push. Since each write call is pushed,
-//! no owner defers a write in either mode. "lcores" is the
+//! "lcores" is the
 //! configuration's EAL lcores (config.rs Lcores): "main", the default, or
 //! "owners", an EAL lcore per owner on which each owner runs.
 //! "autocorking" is the configuration's (config.rs; ntcp's
@@ -492,8 +486,6 @@ pub fn shim(shim: crate::owner::Shim, run_ns: u64) -> Value {
         "epoll_waits": shim.epoll_waits(),
         "empty_epoll_waits": shim.empty_epoll_waits,
         "events_per_wait": events,
-        "deferred_writes": shim.deferred_writes,
-        "deferred_flushes": shim.deferred_flushes,
         "aborts": shim.aborts,
         "wait_ns": shim.wait_ns,
         "spin_ns": shim.spin_ns,
@@ -1073,8 +1065,6 @@ mod tests {
         let counts = crate::owner::Shim {
             events_per_wait: [5, 4, 0, 1, 2, 0, 3],
             empty_epoll_waits: 6,
-            deferred_writes: 7,
-            deferred_flushes: 2,
             aborts: 8,
             wait_ns: 900,
             spin_ns: 400,
@@ -1194,7 +1184,7 @@ mod tests {
             json!({"epoll_waits": 15, "empty_epoll_waits": 6,
                    "events_per_wait": {"1": 5, "2": 4, "3": 0, "4": 1, "5-8": 2,
                                        "9-16": 0, "17+": 3},
-                   "deferred_writes": 7, "deferred_flushes": 2, "aborts": 8,
+                   "aborts": 8,
                    "wait_ns": 900, "spin_ns": 400, "clock_reads": 17,
                    "drives_flush": 12,
                    "drives_service": 13, "polls_empty": 10,
@@ -1252,7 +1242,7 @@ mod tests {
             (
                 json!({"handoffs_dropped": n}),
                 json!({"emfile": 0, "enomem": 0}),
-                json!({"deferred_writes": n}),
+                json!({"aborts": n}),
             )
         };
         // No request: nothing answered, and the next look is due later.
@@ -1268,7 +1258,7 @@ mod tests {
         let snapshot = &read()["members"][1]["snapshot"];
         assert_eq!(snapshot["token"], "first");
         assert_eq!(snapshot["counters"]["handoffs_dropped"], 2);
-        assert_eq!(snapshot["shim"]["deferred_writes"], 2);
+        assert_eq!(snapshot["shim"]["aborts"], 2);
         assert_eq!(read()["members"][0]["snapshot"], Value::Null);
         std::fs::write(&request, "second").unwrap();
         watch.poll(3 * SNAPSHOT_POLL_NS, || take(4)).unwrap();

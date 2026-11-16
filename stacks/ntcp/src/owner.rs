@@ -51,12 +51,11 @@
 //! backend room or stopped at the frame limit reports more work: the owner
 //! drives before it sleeps, and it sleeps no later than the earliest of its
 //! last drive's deadline and those its pushes reported since (`idle`). No
-//! write is deferred to a later flush any more (the `Shim` counts of
-//! deferral stay 0); with "flush": "immediate" in the configuration (a
-//! diagnostic) a drive with the flush budget follows each write call's push.
-//! The owner counts (`Shim`) how many events each epoll_wait returned, the
-//! drives of each kind and how long epoll_waits took and spun with nothing
-//! ready, and every read of the clock it makes (`Shim::clock_reads`).
+//! write waits for a later flush (the hybrid flush that drove only the
+//! first write since the last flush at once is retired). The owner counts
+//! (`Shim`) how many events each epoll_wait returned, the drives of each
+//! kind and how long epoll_waits took and spun with nothing ready, and
+//! every read of the clock it makes (`Shim::clock_reads`).
 //!
 //! Clock. Every drive, a flush's too, and every push reads the clock afresh
 //! for the tick it gives ntcp (`Owner::now`), never one taken before. An
@@ -101,7 +100,6 @@
 //! the probe's record with `Probe::snapshot`, the final status with
 //! `Probe::status`.
 
-use crate::config::Flush;
 use crate::engine::Engine;
 use crate::errno;
 use ntcp_native::{
@@ -695,20 +693,14 @@ pub fn write_slice_bucket(slices: usize) -> usize {
         .expect("the last bucket takes every count")
 }
 
-/// The shim's own counts of its hybrid flush, its epoll_waits and its
-/// aborting closes, each only growing.
+/// The shim's own counts of its epoll_waits, drives, clock reads and
+/// aborting closes, among others, each only growing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Shim {
     /// The epoll_waits that returned events, by EVENT_BUCKETS of how many.
     pub events_per_wait: [u64; EVENT_BUCKETS.len()],
     /// The epoll_waits that returned none (their timeout passed).
     pub empty_epoll_waits: u64,
-    /// Writes ntcp accepted that were not driven at once, and the drives
-    /// that took such writes out: the hybrid flush's, which every write
-    /// call's push replaced, so both stay 0 (kept for the status file's
-    /// schema until the flush setting is retired).
-    pub deferred_writes: u64,
-    pub deferred_flushes: u64,
     /// Closes with SO_LINGER on and a zero time that aborted their
     /// connection (a reset, not a FIN).
     pub aborts: u64,
@@ -731,8 +723,7 @@ pub struct Shim {
     /// counter snapshot is answered, nor the residence diagnostic's own.
     pub clock_reads: u64,
     /// Drives with the flush budget (transmit only): connect's SYN, listen's
-    /// waits for a closed listener's port, a write call's with
-    /// Flush::Immediate (after its push) and the final flush of the output
+    /// waits for a closed listener's port and the final flush of the output
     /// pushes left (`Owner::flush`). Pushes are not drives.
     pub drives_flush: u64,
     /// Full drives: one per pass of epoll_wait's loop, per sync and per step
@@ -985,7 +976,6 @@ pub struct Owner {
     /// Whether a drive found the network stopped and logged its failure:
     /// once per owner.
     stop_logged: bool,
-    flush: Flush,
     next_bind_port: u16,
     stopped: bool,
     /// Signalled by the members that hand this owner packets; polled with
@@ -1018,7 +1008,6 @@ impl Owner {
         address: Ipv4Addr,
         max_connections: usize,
         buffers: SocketBuffers,
-        flush: Flush,
         net: Box<dyn Engine>,
         now: u64,
         wake: Option<OwnedFd>,
@@ -1045,7 +1034,6 @@ impl Owner {
             push_work: false,
             push_deadline: None,
             stop_logged: false,
-            flush,
             next_bind_port: *BIND_PORTS.start(),
             stopped: false,
             wake,
@@ -1274,16 +1262,12 @@ impl Owner {
         }
     }
 
-    /// A write call to connection `id` ends, having written some: push it
-    /// (and, with Flush::Immediate, drive with the flush budget).
+    /// A write call to connection `id` ends, having written some: push it.
     fn written(&mut self, id: ConnId) {
         if let Some(probe) = &mut self.probe {
             probe.written(id);
         }
         self.push(id);
-        if self.flush == Flush::Immediate {
-            self.flush_now();
-        }
     }
 
     /// One full drive and the events it raised; whether events remain.
@@ -2992,7 +2976,6 @@ mod tests {
             Ipv4Addr::new(198, 18, 0, 1),
             max_connections,
             BUFFERS,
-            Flush::Deferred,
             Box::new(net),
             monotonic_ns(),
             None,
@@ -3035,7 +3018,6 @@ mod tests {
             Ipv4Addr::new(198, 18, 0, 1),
             8,
             BUFFERS,
-            Flush::Deferred,
             Box::new(net),
             0,
             None,
@@ -3121,7 +3103,6 @@ mod tests {
         let shim = owner.shim();
         assert_eq!((shim.clock_reads, readings()), (5, 5));
         assert_eq!((shim.drives_flush, shim.drives_service), (3, 1));
-        assert_eq!((shim.deferred_writes, shim.deferred_flushes), (0, 0));
         // From the entry to the finding drive's tick.
         assert_eq!((shim.wait_ns, shim.spin_ns), (STEP, 0));
         // sync: one service drive and its reading.

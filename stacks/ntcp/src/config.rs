@@ -4,25 +4,23 @@
 //!  "address": "198.18.0.1", "owners": 4, "peer": "198.18.0.2",
 //!  "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [0, 1, 2, 3],
 //!  "max_connections": 1024, "eal_args": [], "status": "/run/ntcp-status.json",
-//!  "flush": "deferred" | "immediate", "lcores": "main" | "owners",
+//!  "lcores": "main" | "owners",
 //!  "memory_bytes": 25769803776, "rmem_max": 212992, "wmem_max": 212992,
 //!  "mbufs_per_queue": 16383, "residence": false, "autocorking": true}
 //!
 //! "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
 //! required, "pci" and "memory_bytes" for dpdk ("pci" only for it), "peer"
 //! for (and only for) loopback-pair; "gateway", "cpus", "eal_args",
-//! "status", "flush", "lcores", "rmem_max", "wmem_max", "mbufs_per_queue",
+//! "status", "lcores", "rmem_max", "wmem_max", "mbufs_per_queue",
 //! "residence" and "autocorking" are optional, as is "memory_bytes" for loopback-pair. "residence" (default
 //! false), a diagnostic of a build with the "dpdk" feature, has every owner
 //! record how long each request stays in it (residence.rs).
 //! The owners share "address": its TCP flows are divided among them by
 //! hash. "max_connections" bounds each owner's connections, and its buffer
 //! budget is sized for that many. "cpus", if given, has one CPU per owner
-//! thread. "flush" (default "deferred") is what follows a write call's push
-//! (owner.rs): "deferred" nothing, what the push left waiting for the next
-//! drive; "immediate", a diagnostic, a drive with the flush budget. (Up to
-//! the push, "deferred" drove only the first write since the last flush at
-//! once.) "lcores" (default "main", dpdk
+//! thread. (A "flush" mode was retired with the hybrid flush: every write
+//! call is pushed, owner.rs; a configuration naming it is refused as an
+//! unknown key.) "lcores" (default "main", dpdk
 //! only) is which EAL lcores ntcp_mux_init starts (dpdk.rs eal_args): "main"
 //! its main lcore alone, the owners joining EAL as registered threads,
 //! "owners" one lcore per owner, lcore i on cpus[i] (so it needs "cpus"),
@@ -58,27 +56,6 @@ pub enum Io {
     /// Tests only: the owners, on one address, and a peer owner on another,
     /// joined by AF_UNIX datagram pairs that carry raw IPv4 packets.
     LoopbackPair,
-}
-
-/// When an owner drives the writes ntcp accepts onto the wire.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Flush {
-    /// Each write call's push alone; what it left waits for the next drive.
-    #[default]
-    Deferred,
-    /// A drive with the flush budget after each write call's push: a
-    /// diagnostic.
-    Immediate,
-}
-
-impl Flush {
-    /// The name of the mode in the configuration and the status file.
-    pub fn name(self) -> &'static str {
-        match self {
-            Flush::Deferred => "deferred",
-            Flush::Immediate => "immediate",
-        }
-    }
 }
 
 /// Which EAL lcores ntcp_mux_init starts.
@@ -120,7 +97,6 @@ pub struct Config {
     pub eal_args: Vec<String>,
     /// Where the shim keeps its status file (crate::status).
     pub status: Option<PathBuf>,
-    pub flush: Flush,
     pub lcores: Lcores,
     /// The memory the owners' TCP buffers are sized from (lib.rs
     /// GroupMemory); None (loopback-pair only): the host's.
@@ -136,7 +112,7 @@ pub struct Config {
     pub autocorking: bool,
 }
 
-const KEYS: [&str; 20] = [
+const KEYS: [&str; 19] = [
     "io",
     "pci",
     "address",
@@ -149,7 +125,6 @@ const KEYS: [&str; 20] = [
     "max_connections",
     "eal_args",
     "status",
-    "flush",
     "lcores",
     "memory_bytes",
     "mbufs_per_queue",
@@ -316,16 +291,6 @@ impl Config {
             Some(Value::String(path)) if !path.is_empty() => Some(PathBuf::from(path)),
             Some(v) => return Err(format!("\"status\" is not a file path: {v}")),
         };
-        let flush = match object.get("flush") {
-            None => Flush::Deferred,
-            Some(Value::String(mode)) if mode == "deferred" => Flush::Deferred,
-            Some(Value::String(mode)) if mode == "immediate" => Flush::Immediate,
-            Some(v) => {
-                return Err(format!(
-                    "\"flush\" is not \"deferred\" or \"immediate\": {v}"
-                ));
-            }
-        };
         let lcores = match object.get("lcores") {
             None => Lcores::Main,
             Some(Value::String(mode)) if mode == "main" => Lcores::Main,
@@ -409,7 +374,6 @@ impl Config {
             max_connections: max_connections as usize,
             eal_args,
             status,
-            flush,
             lcores,
             memory_bytes,
             socket_buffer_max,
@@ -443,7 +407,6 @@ mod tests {
         assert_eq!(config.max_connections, 1024);
         assert_eq!(config.eal_args, ["--log-level=8"]);
         assert_eq!(config.status, Some(PathBuf::from("/run/s.json")));
-        assert_eq!(config.flush, Flush::Deferred);
         assert_eq!(config.lcores, Lcores::Main);
         assert_eq!(config.memory_bytes, Some(24 << 30));
         assert_eq!(config.socket_buffer_max, None);
@@ -476,7 +439,6 @@ mod tests {
             (&None, None, &None, &None)
         );
         assert!(config.eal_args.is_empty());
-        assert_eq!(config.flush, Flush::Deferred);
         assert_eq!(config.lcores, Lcores::Main);
         assert_eq!(config.memory_bytes, None);
         // The peer is the owner thread after the owners.
@@ -489,19 +451,6 @@ mod tests {
             config.address_of(3),
             "10.0.0.2".parse::<Ipv4Addr>().unwrap()
         );
-    }
-
-    #[test]
-    fn flush_names_its_mode() {
-        for (mode, flush) in [
-            ("deferred", Flush::Deferred),
-            ("immediate", Flush::Immediate),
-        ] {
-            let text = DPDK.replace("\"mtu\"", &format!("\"flush\": \"{mode}\", \"mtu\""));
-            let config = Config::parse(&text).unwrap();
-            assert_eq!(config.flush, flush);
-            assert_eq!(flush.name(), mode);
-        }
     }
 
     #[test]
@@ -621,13 +570,10 @@ mod tests {
             ),
             (&DPDK.replace("\"/run/s.json\"", "\"\""), "not a file path"),
             (&DPDK.replace("\"/run/s.json\"", "7"), "not a file path"),
+            // The hybrid flush's mode is retired: an unknown key.
             (
-                &DPDK.replace("\"mtu\"", "\"flush\": \"eager\", \"mtu\""),
-                "\"flush\" is not \"deferred\" or \"immediate\"",
-            ),
-            (
-                &DPDK.replace("\"mtu\"", "\"flush\": true, \"mtu\""),
-                "\"flush\" is not",
+                &DPDK.replace("\"mtu\"", "\"flush\": \"deferred\", \"mtu\""),
+                "unknown key",
             ),
             (
                 &DPDK.replace("\"mtu\"", "\"lcores\": \"all\", \"mtu\""),
@@ -642,7 +588,7 @@ mod tests {
                 "needs \"cpus\"",
             ),
             (
-                &DPDK.replace("\"memory_bytes\": 25769803776", "\"flush\": \"deferred\""),
+                &DPDK.replace("\"memory_bytes\": 25769803776", "\"lcores\": \"main\""),
                 "\"memory_bytes\" is required with \"io\": \"dpdk\"",
             ),
             (

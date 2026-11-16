@@ -8,15 +8,15 @@
  *    "address": "198.18.0.1", "owners": 4, "peer": "198.18.0.2",
  *    "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500,
  *    "cpus": [0, 1, 2, 3], "max_connections": 1024, "eal_args": [],
- *    "status": "/run/ntcp-status.json", "flush": "deferred" | "immediate",
+ *    "status": "/run/ntcp-status.json",
  *    "lcores": "main" | "owners", "memory_bytes": 25769803776,
  *    "rmem_max": 212992, "wmem_max": 212992,
- *    "residence": false}
+ *    "residence": false, "autocorking": true}
  *
  * "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
  * required; "pci" is required for, and only allowed with, "dpdk", "peer" for
  * and with "loopback-pair"; "memory_bytes" is required with "dpdk";
- * "gateway", "cpus", "eal_args", "status", "flush" (default "deferred", see
+ * "gateway", "cpus", "eal_args", "status", "autocorking" (default true, see
  * Execution) and "lcores" (default "main", "dpdk" only; "owners" needs
  * "cpus") are optional, as is "memory_bytes" with "loopback-pair" (default:
  * the host's physical memory), as are "rmem_max" and "wmem_max", both or
@@ -87,13 +87,11 @@
  * drop_events_lost, backend_backpressure, ...), its refusals for room (calls failed with
  * -EMFILE, -ENOMEM, or -EADDRNOTAVAIL for want of an ephemeral port) and the
  * shim's own counts: the epoll_waits that returned events, by how many
- * (1, 2, 3, 4, 5-8, 9-16, 17+), those that returned none, the writes
- * deferred to the next flush, the drives that took deferred writes
- * out, the closes that aborted their connection (SO_LINGER), the sockets
- * whose send or receive direction SO_SNDBUF or SO_RCVBUF locked and the
- * SO_SNDBUF and SO_RCVBUF settings refused with -ENOMEM; the status names
- * the configuration's "flush" and "lcores", and the rmem_max and wmem_max
- * in force with where they came from ("socket_buffers"), and with "residence"
+ * (1, 2, 3, 4, 5-8, 9-16, 17+), those that returned none, the closes that
+ * aborted their connection (SO_LINGER), the sockets whose send or receive
+ * direction SO_SNDBUF or SO_RCVBUF locked and the SO_SNDBUF and SO_RCVBUF
+ * settings refused with -ENOMEM; the status names the configuration's
+ * "lcores" and "autocorking", and the rmem_max and wmem_max in force with where they came from ("socket_buffers"), and with "residence"
  * each owner's shim counts hold what it recorded ("residence"). A port is
  * served once
  * every owner lists it. A status file that
@@ -103,17 +101,17 @@
  *
  * Execution. There is no stack thread and no daemon. Each owner thread calls
  * ntcp_mux_thread_init(owner) once; that builds its own ntcp Network, which
- * only that thread's calls drive. ntcp_mux_epoll_wait and ntcp_mux_sync first
- * flush pending writes, then drive the Network and take its events until a
- * registration is ready or the timeout passes (0: one pass, -1: forever;
- * ntcp_mux_sync makes one pass). Blocking calls drive the Network until they
- * complete. A write that ntcp accepts is driven onto the wire at once only if
- * it is the first since the last flush; later ones wait for the next
- * ntcp_mux_epoll_wait, ntcp_mux_sync, ntcp_mux_shutdown or ntcp_mux_close, or
- * the next blocking wait, so a round of writes costs two transmit passes.
- * With "flush": "immediate", a diagnostic of what that deferral costs, every
- * write that ntcp accepts is driven onto the wire at once (one transmit pass
- * per write) and none waits.
+ * only that thread's calls drive. ntcp_mux_epoll_wait and ntcp_mux_sync drive
+ * the Network and take its events until a registration is ready or the
+ * timeout passes (0: one pass, -1: forever; ntcp_mux_sync makes one pass).
+ * Blocking calls drive the Network until they complete. Every write call that
+ * ntcp accepts bytes of ends by pushing its connection onto the wire, as
+ * Linux's sendmsg ends in tcp_push, and so do setsockopt(TCP_NODELAY, 1) and
+ * shutdown(SHUT_WR); no write waits for a later call. With "autocorking"
+ * (ntcp's tcp.autocorking, Linux's tcp_autocorking) a push on a device that
+ * completes frames later (DPDK) holds a small write while the connection's
+ * last data frame is still in the device; the next drive sends it. false is
+ * a diagnostic.
  *
  * Descriptors. Sockets and epoll instances are small non-negative integers in
  * a namespace of the owner thread alone: they are not Linux descriptors, and

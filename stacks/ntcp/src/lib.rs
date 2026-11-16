@@ -705,7 +705,6 @@ fn status(
     header.insert("checksum_offload".into(), checksums);
     header.insert("mbufs_per_queue".into(), mbufs.into());
     header.insert("build".into(), status::build());
-    header.insert("flush".into(), config.flush.name().into());
     header.insert("lcores".into(), config.lcores.name().into());
     header.insert("autocorking".into(), config.autocorking.into());
     header.insert(
@@ -953,7 +952,6 @@ fn build_owner(
         address,
         config.max_connections,
         global.limits.socket_buffers(buffers),
-        config.flush,
         net,
         now,
         wake,
@@ -1612,7 +1610,6 @@ pub extern "C" fn ntcp_mux_sync() -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use config::Flush;
     use ntcp_native::{ConnId, Event, ListenerId};
     use std::cell::Cell;
     use std::net::SocketAddr;
@@ -1821,16 +1818,7 @@ mod tests {
         let now = owner::monotonic_ns();
         let buffers = limits.socket_buffers(network.tcp.buffers());
         let net = Network::new(network, wire, [7; 32], now).unwrap();
-        Owner::new(
-            address,
-            CONNECTIONS,
-            buffers,
-            Flush::Deferred,
-            wrap(net),
-            now,
-            None,
-            None,
-        )
+        Owner::new(address, CONNECTIONS, buffers, wrap(net), now, None, None)
     }
 
     /// Drive both owners once, without waiting.
@@ -2813,7 +2801,6 @@ mod tests {
         let shim = relay.server.shim();
         assert_eq!(shim.drives_flush, flushes);
         assert_eq!(shim.clock_reads, clock + 2);
-        assert_eq!((shim.deferred_writes, shim.deferred_flushes), (0, 0));
         // setsockopt(TCP_NODELAY, 1) pushes, turning it off does not.
         let nodelay = |relay: &mut Relay, on| {
             relay

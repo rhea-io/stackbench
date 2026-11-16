@@ -671,9 +671,10 @@ fn a_malformed_configuration_is_einval() {
             &LOOPBACK.replace("\"198.18.0.2\"", "\"localhost\""),
         ),
         ("unknown", &LOOPBACK.replace("\"mtu\"", "\"mtus\"")),
+        // The hybrid flush's mode is retired: an unknown key.
         (
             "flush",
-            &LOOPBACK.replace("\"mtu\"", "\"flush\": \"eager\", \"mtu\""),
+            &LOOPBACK.replace("\"mtu\"", "\"flush\": \"deferred\", \"mtu\""),
         ),
         (
             "lcores",
@@ -3617,7 +3618,8 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
     // No port, no mbuf pools.
     assert_eq!(end["mbufs_per_queue"], serde_json::Value::Null);
     assert_eq!(end["build"]["debug_assertions"], cfg!(debug_assertions));
-    assert_eq!(end["flush"], "deferred");
+    // The retired flush mode is not named.
+    assert_eq!(end.get("flush"), None);
     assert_eq!(end["lcores"], "main");
     assert_eq!(end["autocorking"], true);
     // The timer wheel is named, not left to ntcp's default: Datacenter's
@@ -3804,7 +3806,7 @@ fn the_shim_defers_no_write_and_counts_the_events_of_each_epoll_wait() {
                 let [Some(zero), Some(one), ..] = by_byte else {
                     unreachable!()
                 };
-                // Rounds of writes, each write call pushed: none deferred,
+                // Rounds of writes, each write call pushed,
                 // whatever follows (epoll_wait, sync, close).
                 assert_eq!(write(zero, b"1"), 1);
                 assert_eq!(write(one, b"2"), 1);
@@ -3929,8 +3931,6 @@ fn the_shim_defers_no_write_and_counts_the_events_of_each_epoll_wait() {
             "epoll_waits": waits.iter().filter(|&&n| n > 0).count(),
             "empty_epoll_waits": waits.iter().filter(|&&n| n == 0).count(),
             "events_per_wait": events_per_wait,
-            "deferred_writes": 0,
-            "deferred_flushes": 0,
             "aborts": 0,
             "send_buffer_locks": 0,
             "receive_buffer_locks": 0,
@@ -4203,8 +4203,6 @@ fn the_shim_counts_the_time_and_the_drives_of_each_epoll_wait() {
     assert_eq!(count(&grown, "drives_flush"), 0, "{grown}");
     assert_eq!(count(&grown, "drives_service"), 1, "{grown}");
     assert_eq!(count(&grown, "clock_reads"), 4, "{grown}");
-    assert_eq!(count(&grown, "deferred_writes"), 0, "{grown}");
-    assert_eq!(count(&grown, "deferred_flushes"), 0, "{grown}");
     assert_eq!(count(&grown, "empty_epoll_waits"), 1, "{grown}");
     assert!(
         count(&grown, "spin_ns") <= count(&grown, "wait_ns"),
@@ -4257,10 +4255,9 @@ fn full_drives_are_counted_by_the_frames_they_received() {
     const ROUNDS: usize = 9;
     const PORT: u16 = 7107;
     let path = status_path("received");
-    // Every write of the peer goes out at once, a segment of its own.
-    let mut config = shared(1, CONNECTIONS, &path);
-    let end = config.rfind('}').unwrap();
-    config.replace_range(end.., r#", "flush": "immediate"}"#);
+    // Every write of the peer goes out at once (its push), a segment of
+    // its own.
+    let config = shared(1, CONNECTIONS, &path);
     let (ready_tx, ready_rx) = channel();
     let (go_tx, go_rx) = channel();
     let (sent_tx, sent_rx) = channel();
@@ -4390,7 +4387,7 @@ fn full_drives_are_counted_by_the_frames_they_received() {
 /// "2" second); then it drives no more until the peer has looked for
 /// 300 ms. Returns what the peer received in those 300 ms, sorted, and the
 /// status file once the owners finished. `extra`: further keys of the
-/// configuration (", \"flush\": ..."), if any.
+/// configuration (", \"autocorking\": false"), if any.
 fn a_round_of_two_writes(name: &str, port: u16, extra: &str) -> (Vec<u8>, serde_json::Value) {
     const LISTENER: u64 = 100;
     let path = status_path(name);
@@ -4513,21 +4510,9 @@ fn a_round_of_two_writes(name: &str, port: u16, extra: &str) -> (Vec<u8>, serde_
 }
 
 #[test]
-fn immediate_flush_drives_every_write_of_a_round_at_once() {
-    let (window, end) = a_round_of_two_writes("flush-immediate", 7103, r#", "flush": "immediate""#);
-    // Both bytes left before the next epoll_wait.
-    assert_eq!(window, b"12");
-    assert_eq!(end["flush"], "immediate");
-    let shim = &end["members"][0]["shim"];
-    assert_eq!(shim["deferred_writes"], 0, "{shim}");
-    assert_eq!(shim["deferred_flushes"], 0, "{shim}");
-}
-
-#[test]
-fn by_default_a_rounds_second_write_is_pushed_and_none_is_deferred() {
+fn every_write_of_a_round_is_pushed_at_once() {
     for (name, port, extra, autocorking) in [
-        ("flush-default", 7104, "", true),
-        ("flush-deferred", 7105, r#", "flush": "deferred""#, true),
+        ("push-default", 7104, "", true),
         ("no-autocork", 7109, r#", "autocorking": false"#, false),
     ] {
         let (window, end) = a_round_of_two_writes(name, port, extra);
@@ -4535,12 +4520,8 @@ fn by_default_a_rounds_second_write_is_pushed_and_none_is_deferred() {
         // loopback link completes frames at once, so autocorking or not,
         // nothing is held.
         assert_eq!(window, b"12", "{name}");
-        assert_eq!(end["flush"], "deferred", "{name}");
         assert_eq!(end["autocorking"], autocorking, "{name}");
         let member = &end["members"][0];
-        let shim = &member["shim"];
-        assert_eq!(shim["deferred_writes"], 0, "{name}: {shim}");
-        assert_eq!(shim["deferred_flushes"], 0, "{name}: {shim}");
         assert_eq!(member["counters"]["autocorked"], 0, "{name}");
         assert!(
             member["counters"]["out_segments"].as_u64().unwrap() >= 2,
