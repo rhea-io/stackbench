@@ -80,6 +80,9 @@ pub trait Engine {
     fn drive(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport>;
     fn drain_events(&mut self, out: &mut [Event]) -> DrainReport;
     fn is_stopped(&self) -> bool;
+    /// Network::failure, as text: why the network stopped, where an error
+    /// (a drive's, since ntcp 911b4d7) stopped it.
+    fn failure(&self) -> Option<String>;
     fn wait_fd(&self) -> Option<RawFd>;
     fn counters(&self) -> Counters;
     /// The eventfd other members of the shared flows signal when they hand
@@ -176,6 +179,9 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn is_stopped(&self) -> bool {
         Network::is_stopped(self)
+    }
+    fn failure(&self) -> Option<String> {
+        Network::failure(self).map(|e| e.to_string())
     }
     fn wait_fd(&self) -> Option<RawFd> {
         self.backend().wait_fd()

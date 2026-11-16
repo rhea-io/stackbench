@@ -890,6 +890,9 @@ pub struct Owner {
     drains: u64,
     /// Writes were accepted that no drive has transmitted yet.
     dirty: bool,
+    /// Whether a drive found the network stopped and logged its failure:
+    /// once per owner.
+    stop_logged: bool,
     /// No write since the last flush: the next one is driven at once.
     fresh: bool,
     flush: Flush,
@@ -948,6 +951,7 @@ impl Owner {
             drain_after_full: false,
             drains: 0,
             dirty: false,
+            stop_logged: false,
             fresh: true,
             flush,
             next_bind_port: *BIND_PORTS.start(),
@@ -1042,18 +1046,28 @@ impl Owner {
     fn drive(&mut self, budget: WorkBudget) -> Option<DriveReport> {
         let now = self.now();
         let flush = budget.receive == 0;
+        let kind = if flush { "flush" } else { "service" };
         let report = match self.net.drive(now, budget) {
             Ok(report) => Some(report),
-            // The network stopped, at this drive (ntcp stops it on every
-            // backend error) or before: the drain hands out NetworkStopped.
-            Err(Error::Stopped | Error::Backend(_)) if self.net.is_stopped() => None,
-            // Any other error leaves the network running with the drive's
-            // work cut short and some of it lost, such as a close or a
-            // listener's close that maintenance dropped.
-            Err(e) => panic!(
-                "the {} drive failed and left the network running: {e}",
-                if flush { "flush" } else { "service" }
-            ),
+            // The network stopped, at this drive or before: since ntcp
+            // 911b4d7 every drive error but Stopped and TimeWentBackwards
+            // stops it first, its cause in failure(). The drain hands out
+            // NetworkStopped; the cause is logged once.
+            Err(e) if self.net.is_stopped() => {
+                if !self.stop_logged {
+                    self.stop_logged = true;
+                    let failure = self.net.failure();
+                    crate::diagnose(
+                        &format!("the {kind} drive found the network stopped ({e})"),
+                        failure.as_deref().unwrap_or("ntcp recorded no failure"),
+                    );
+                }
+                None
+            }
+            // An error from a network that runs on is the shim's: Stopped
+            // there is a broken ntcp contract, TimeWentBackwards a clock the
+            // shim read wrong; nothing was done.
+            Err(e) => panic!("the {kind} drive failed and left the network running: {e}"),
         };
         if let Some(probe) = &mut self.probe {
             probe.drove(&mut *self.net, now, flush, report.as_ref());
@@ -2680,6 +2694,12 @@ mod tests {
         fn is_stopped(&self) -> bool {
             self.drives.borrow().stopped
         }
+        fn failure(&self) -> Option<String> {
+            let drives = self.drives.borrow();
+            drives
+                .stopped
+                .then(|| "the fake engine stopped".to_string())
+        }
         fn wait_fd(&self) -> Option<std::os::fd::RawFd> {
             None
         }
@@ -2988,18 +3008,47 @@ mod tests {
 
     #[test]
     fn a_stopped_networks_drives_report_nothing_and_their_events_are_drained() {
+        // Since ntcp 911b4d7 any error but Stopped and TimeWentBackwards
+        // stops the network first: an invariant error and an ambiguous time
+        // jump as much as a backend's.
         let backend = || Error::Backend(std::io::Error::other("the port went away"));
-        let errors: [fn() -> Error; 2] = [|| Error::Stopped, backend];
+        let jump = || {
+            Error::Tcp(ntcp::EndpointError::Connection(
+                ntcp::Error::AmbiguousTimeJump,
+            ))
+        };
+        let errors: [fn() -> Error; 4] = [|| Error::Stopped, backend, jump, invalid_state];
         for error in errors {
             let (mut owner, drives) = failing(error, true);
+            assert!(!owner.stop_logged);
             // A service drive's events are drained.
             assert_eq!(owner.sync(), Ok(0));
             assert_eq!((drives.borrow().full, drives.borrow().drains), (1, 1));
+            assert!(owner.stop_logged);
             // A flush stops at the first drive.
             owner.dirty = true;
             owner.flush();
             assert_eq!(drives.borrow().flush, 1);
         }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the service drive failed and left the network running: native network has stopped"
+    )]
+    fn a_stopped_error_from_a_running_network_panics() {
+        let (mut owner, _) = failing(|| Error::Stopped, false);
+        let _ = owner.sync();
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "the flush drive failed and left the network running: network time went backwards"
+    )]
+    fn time_that_went_backwards_panics() {
+        let (mut owner, _) = failing(|| Error::TimeWentBackwards, false);
+        owner.dirty = true;
+        owner.flush();
     }
 
     #[test]

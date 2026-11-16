@@ -2345,6 +2345,9 @@ mod tests {
         fn is_stopped(&self) -> bool {
             self.net.is_stopped()
         }
+        fn failure(&self) -> Option<String> {
+            self.net.failure()
+        }
         fn wait_fd(&self) -> Option<std::os::fd::RawFd> {
             self.net.wait_fd()
         }
@@ -2528,6 +2531,9 @@ mod tests {
         }
         fn is_stopped(&self) -> bool {
             Engine::is_stopped(&self.net)
+        }
+        fn failure(&self) -> Option<String> {
+            Engine::failure(&self.net)
         }
         fn wait_fd(&self) -> Option<std::os::fd::RawFd> {
             Engine::wait_fd(&self.net)
