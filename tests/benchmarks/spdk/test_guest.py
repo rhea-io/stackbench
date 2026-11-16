@@ -1389,6 +1389,25 @@ class WholeCaseTest(unittest.TestCase):
         logs = sorted((out.parent / "guest/logs").glob("*-server.log"))
         self.assertEqual(buffers["qpairs"], sum(len(guest_module.buffer_lines(log.read_text())) for log in logs))
         self.assertGreater(buffers["qpairs"], sum(o["accepted"] for o in kept))
+        # the client VF's IRQs on the peer CPUs no load thread runs on, round robin, the async vector on all three
+        irqs = record["client_irqs"]
+        self.assertEqual((irqs["rule"], irqs["load"], irqs["cpus"]), ("peer-minus-load", [9, 10, 11, 12], [13, 14, 15]))
+        self.assertEqual([(p["channel"], p["cpu"]) for p in irqs["pinned"].values()],
+                         [(0, 13), (1, 14), (2, 15), (3, 13), (4, 14), (5, 15), (6, 13)])
+        self.assertEqual([p["cpus"] for p in irqs["async"].values()], [[13, 14, 15]])
+        self.assertEqual(irqs["applied"], irqs["after_client"])
+        self.assertTrue(all(case.stack_platform.cpu_set(cpus) <= {13, 14, 15} for cpus in irqs["applied"].values()),
+                        irqs["applied"])
+
+    def test_the_client_irqs_go_to_the_peer_cpus_without_a_load_thread(self):
+        # peer less the load CPUs (Xylem's first LOAD_THREADS, the verify run's first VERIFY threads), not fixed CPUs
+        self.assertEqual(GUEST.client_irq_cpus(list(range(9, 16))),
+                         dict(rule=guest_module.CLIENT_IRQ_RULE, load=[9, 10, 11, 12], cpus=[13, 14, 15]))
+        self.assertEqual(GUEST.client_irq_cpus([20, 21, 22, 23, 24])["cpus"], [24])
+        # (negative control) no peer CPU left: refused loudly
+        for peer in ([9, 10, 11, 12], [9, 10]):
+            with self.assertRaisesRegex(ValueError, "runs no load thread"):
+                GUEST.client_irq_cpus(peer)
 
     def test_a_refused_receive_buffer_fails_the_case(self):
         record, _ = self.run_case("linux-1", dict(FAKE_RCVBUF_REFUSED="1"))

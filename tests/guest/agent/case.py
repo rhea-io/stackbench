@@ -66,6 +66,9 @@ SCHEMA = "stackbench-tests-case-v1"
 GUEST_OUT = "/run/stackbench/out"
 CLIENT_NAMESPACE = "stackbench-client"
 CLIENT_QUEUES = 7
+# The client VF's IRQ placement of a plugin that chooses none (GuestPlugin.client_irq_cpus): completion vector k
+# on peer CPU k, each load thread's CPU taking its own queue's completions, the async vector on every peer CPU.
+CLIENT_IRQ_RULE = "load"
 CLIENT_OFFLOADS = ("tso", "gso", "gro", "tx")
 VF_DRIVER = "mlx5_core"
 COUNTERS = ("tx_bytes", "rx_bytes", "tx_packets", "rx_packets")
@@ -397,10 +400,18 @@ class CaseRunner:
             cpus = stacks.roles(self.stack, self.case["native_owners"])["target"]
             pinned = stack_platform.pin_queue_irqs(self.system, vfs["server"]["pci"], cpus)
             self.record["server_irqs"] = dict(cpus=cpus, pinned=pinned)
-        # The client VF's completions on the load's CPUs, not the server's.
+        # The client VF's completions on the load's CPUs, not the server's, or round robin on the peer CPUs the
+        # plugin chose (GuestPlugin.client_irq_cpus); with the rule and the affinity each vector took.
         peer = stacks.roles(self.stack, self.case["native_owners"])["peer"]
-        pinned, async_ = stack_platform.pin_client_irqs(self.system, vfs["client"]["pci"], peer)
-        self.record["client_irqs"] = {"cpus": peer, "pinned": pinned, "async": async_}
+        chosen = self.plugin.client_irq_cpus(list(peer))
+        require(chosen is None or (type(chosen) is dict and type(chosen.get("rule")) is str and chosen.get("cpus")
+                                   and set(chosen["cpus"]) <= set(peer)),
+                f"the plugin's client IRQ CPUs {chosen!r}: no rule, or not among the peer CPUs {peer}")
+        placement = dict(rule=CLIENT_IRQ_RULE, cpus=peer) if chosen is None else dict(chosen)
+        pinned, async_ = stack_platform.pin_client_irqs(self.system, vfs["client"]["pci"], placement["cpus"],
+                                                        round_robin=chosen is not None)
+        applied = stack_platform.irq_affinity(self.system, [*pinned, *async_])
+        self.record["client_irqs"] = {**placement, "pinned": pinned, "async": async_, "applied": applied}
         if self.stack not in stacks.KERNEL_SOCKETS:
             call(["ip", "addr", "del", f"{self.net['server']}/{self.net['prefix']}", "dev", server], "ip-addr")
 

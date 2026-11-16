@@ -11,7 +11,8 @@ every resource it creates, which its cleanup releases in reverse order:
 It also reads what the case records of the VFs: their offload state
 (offload_state(), read-only) and, for a kernel stack's server, pins the
 server VF's completion IRQs to the owners' CPUs (pin_queue_irqs()); for every stack it
-pins the client VF's IRQs to the load's CPUs (pin_client_irqs()).
+pins the client VF's IRQs to the load's CPUs, or round robin to the CPUs a plugin
+chose (pin_client_irqs()).
 """
 import json
 import re
@@ -109,17 +110,22 @@ def async_irq(guest, pci):
     return irq, name
 
 
-def pin_client_irqs(guest, pci, cpus):
+def pin_client_irqs(guest, pci, cpus, round_robin=False):
     """Pin the IRQs of the client VF at <pci> to the load's <cpus>: completion vector k
-    (channel k) to cpus[k], as many vectors as CPUs, else it fails; its async vector to all
+    (channel k) to cpus[k], as many vectors as CPUs, else it fails; with <round_robin>
+    to cpus[k % len(cpus)], at least as many vectors as CPUs. Its async vector to all
     of <cpus>. Each write is read back. Returns ({IRQ: {name, channel, cpu}}, {IRQ: {name,
     cpus}}) of the completion and the async vectors."""
     irqs = completion_irqs(guest, pci)
-    require(len(irqs) == len(cpus), f"{pci}: {len(irqs)} completion IRQs for {len(cpus)} load CPUs {cpus}")
+    if round_robin:
+        require(cpus and len(irqs) >= len(cpus), f"{pci}: {len(irqs)} completion IRQs for CPUs {cpus}")
+    else:
+        require(len(irqs) == len(cpus), f"{pci}: {len(irqs)} completion IRQs for {len(cpus)} load CPUs {cpus}")
     pinned = {}
     for channel, irq in sorted(irqs.items()):
-        pin_irq(guest, irq, f"mlx5_comp{channel}", [cpus[channel]])
-        pinned[str(irq)] = dict(name=f"mlx5_comp{channel}@pci:{pci}", channel=channel, cpu=cpus[channel])
+        cpu = cpus[channel % len(cpus)]
+        pin_irq(guest, irq, f"mlx5_comp{channel}", [cpu])
+        pinned[str(irq)] = dict(name=f"mlx5_comp{channel}@pci:{pci}", channel=channel, cpu=cpu)
     irq, name = async_irq(guest, pci)
     pin_irq(guest, irq, name, cpus)
     return pinned, {str(irq): dict(name=f"{name}@pci:{pci}", cpus=list(cpus))}

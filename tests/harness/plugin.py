@@ -232,6 +232,14 @@ class GuestPlugin:
         started with ctx.start_daemon and stopped before this returns). Its time
         belongs to the prepare budget."""
 
+    def client_irq_cpus(self, peer):
+        """Where the client VF's IRQs go, of the `peer` CPUs (the case's network setup, before any other
+        hook; no Context yet). None, the default, keeps them on the load: completion vector k on peer CPU k,
+        the async vector on all of them. Otherwise dict(rule: its name, cpus: the peer CPUs the completion
+        vectors go to round robin and the async vector to, and what else the rule took them from, recorded
+        with them)."""
+        return None
+
     def prepare(self, ctx):
         """Optional setup before the server, e.g. an upstream in the client namespace."""
 

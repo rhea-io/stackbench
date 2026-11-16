@@ -463,6 +463,13 @@ class WholeCaseTest(unittest.TestCase):
         self.assertEqual(sorted(masstree["gate"]["per_owner"]), ["0", "1", "2", "3"])
         self.assertEqual(json.loads((out / "gate.json").read_text())["keys"], 300)
         self.assertFalse((out.parent / "measure.json").exists())
+        # (negative control of spdk's client IRQ placement) masstree chooses none: completion vector k on peer CPU k,
+        # where its load thread k runs, the async vector on all of them, as before
+        self.assertIsNone(GUEST.client_irq_cpus(list(range(9, 16))))
+        irqs = record["client_irqs"]
+        self.assertEqual((irqs["rule"], irqs["cpus"]), (case.CLIENT_IRQ_RULE, list(range(9, 16))))
+        self.assertEqual([(p["channel"], p["cpu"]) for p in irqs["pinned"].values()], [(k, 9 + k) for k in range(7)])
+        self.assertEqual([p["cpus"] for p in irqs["async"].values()], [list(range(9, 16))])
 
     def test_a_wrong_answer_fails_the_case(self):
         record, _ = self.run_case("linux-1", dict(FAKE_WRONG="1"))

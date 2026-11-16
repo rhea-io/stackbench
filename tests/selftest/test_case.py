@@ -808,6 +808,22 @@ class VfIrqAndOffloadTest(CaseTestBase):
                          {"0-16"})
         self.assertEqual(case.stack_platform.cpu_set("9-11,13"), {9, 10, 11, 13})
 
+    def test_pinning_the_client_vfs_irqs_round_robin_to_chosen_cpus(self):
+        # 7 completion vectors over 3 CPUs: channel k on cpus[k % 3], the async vector on all 3
+        guest = self.guest()
+        pci = "0000:00:04.0"
+        pinned, async_ = case.stack_platform.pin_client_irqs(guest, pci, [13, 14, 15], round_robin=True)
+        completions = CLIENT_IRQS["completions"]
+        self.assertEqual([(p["channel"], p["cpu"]) for p in pinned.values()],
+                         [(0, 13), (1, 14), (2, 15), (3, 13), (4, 14), (5, 15), (6, 13)])
+        self.assertEqual([self.affinity(irq) for irq in completions], ["13", "14", "15", "13", "14", "15", "13"])
+        self.assertEqual((async_, self.affinity(60)), ({"60": dict(name=f"mlx5_async0@pci:{pci}", cpus=[13, 14, 15])},
+                                                        "13,14,15"))
+        # (negative controls) no CPU, or more CPUs than vectors, fails
+        for cpus, why in (([], r"7 completion IRQs for CPUs \[\]"), (list(range(8, 16)), "7 completion IRQs for CPUs")):
+            with self.assertRaisesRegex(stacks.StackError, why):
+                case.stack_platform.pin_client_irqs(guest, pci, cpus, round_robin=True)
+
     def test_client_irqs_that_do_not_match_the_load_cpus_fail(self):
         pci = "0000:00:04.0"
 
@@ -843,7 +859,11 @@ class VfIrqAndOffloadTest(CaseTestBase):
                 record = self.run_case(case_spec(stack, 2), FakePlugin(LISTENER if stack == "linux" else NO_SOCKET))
                 self.assertTrue(record["passed"], record)
                 irqs = record["client_irqs"]
-                self.assertEqual(irqs["cpus"], list(range(9, 16)))
+                # a plugin that chooses no placement: the default rule, as before
+                self.assertEqual((irqs["rule"], irqs["cpus"]), (case.CLIENT_IRQ_RULE, list(range(9, 16))))
+                self.assertNotIn("load", irqs)
+                self.assertEqual(irqs["applied"], {**{irq: str(p["cpu"]) for irq, p in irqs["pinned"].items()},
+                                                   "60": "9,10,11,12,13,14,15"})
                 self.assertEqual([(p["channel"], p["cpu"]) for p in irqs["pinned"].values()],
                                  [(k, 9 + k) for k in range(7)])
                 self.assertEqual(irqs["async"], {"60": dict(name="mlx5_async0@pci:0000:00:04.0",
@@ -854,6 +874,37 @@ class VfIrqAndOffloadTest(CaseTestBase):
                 calls = self.system.calls
                 self.assertIn(["ip", "netns", "exec", case.CLIENT_NAMESPACE, "ethtool", "-L", "enp0s4", "combined",
                                str(case.CLIENT_QUEUES)], calls)
+
+    def test_a_plugin_that_chooses_the_client_irq_cpus_gets_them_round_robin_and_recorded(self):
+        class Spare(FakePlugin):
+            def client_irq_cpus(self, peer):
+                self.events.append(("client_irq_cpus", peer))
+                return dict(rule="peer-minus-load", load=peer[:4], cpus=peer[4:])
+
+        chooser = Spare()
+        record = self.run_case(case_spec("linux", 2), chooser)
+        self.assertTrue(record["passed"], record)
+        self.assertIn(("client_irq_cpus", list(range(9, 16))), chooser.events)
+        irqs = record["client_irqs"]
+        self.assertEqual((irqs["rule"], irqs["load"], irqs["cpus"]), ("peer-minus-load", [9, 10, 11, 12], [13, 14, 15]))
+        self.assertEqual([(p["channel"], p["cpu"]) for p in irqs["pinned"].values()],
+                         [(0, 13), (1, 14), (2, 15), (3, 13), (4, 14), (5, 15), (6, 13)])
+        self.assertEqual(irqs["async"], {"60": dict(name="mlx5_async0@pci:0000:00:04.0", cpus=[13, 14, 15])})
+        # the affinity each vector took, and still had after the client phase
+        applied = {**{irq: str(p["cpu"]) for irq, p in irqs["pinned"].items()}, "60": "13,14,15"}
+        self.assertEqual((irqs["applied"], irqs["after_client"]), (applied, applied))
+
+        # (negative controls) CPUs outside the peer ones, or none, fail the case before its server starts
+        for chosen in (dict(rule="x", cpus=[16]), dict(rule="x", cpus=[]), dict(cpus=[13])):
+            class Wrong(FakePlugin):
+                def client_irq_cpus(self, peer, chosen=chosen):
+                    return chosen
+            with self.subTest(chosen=chosen):
+                self.out = self.tmp / f"out-wrong-{len(chosen)}-{chosen['cpus']}"
+                record = self.run_case(case_spec("linux", 2), Wrong())
+                self.assertFalse(record["passed"])
+                self.assertIn("the plugin's client IRQ CPUs", record["error"])
+                self.assertNotIn("client_irqs", record)
 
     def test_a_client_irq_moved_during_the_client_phase_fails_the_case(self):
         root = self.root

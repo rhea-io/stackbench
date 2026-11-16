@@ -14,7 +14,8 @@ ICReq/ICResp exchange from the client namespace. The client phase checks the rea
 (one per owner), then runs the correctness gate: integrity runs (spdk_client.integrity: one
 controller, an I/O queue per owner, each writing in capsule and by R2T and reading back) until
 every owner's poll group (nvmf_get_stats) completed I/O. Measure mode runs Xylem's readback-compare
-mode once, sweeps WORKLOADS through the harness's Xylem load (load.py), each measured window's
+mode once, sweeps WORKLOADS through the harness's Xylem load (load.py) on the first LOAD_THREADS peer CPUs, the
+client VF's IRQs on the other peer CPUs (client_irq_cpus(), CLIENT_IRQ_RULE), each measured window's
 point placed by its connections per owner from the owners' statistics (SPDK_MUX_STATS names
 STATS_FILE in the work directory, rewritten every 500 ms; its admin queues counted beside the I/O
 queues: NvmeOwnerStats) and recorded with each poll group's I/O queues and completed I/O
@@ -95,6 +96,10 @@ WORKLOADS = {"4k-randread": dict(block_size=4096, read_percent=100, access="rand
 # of its workers, and host.py PARITY_CONCURRENCY's 8 or 16 queues split evenly over 4 threads, not over
 # the 7 peer CPUs.
 LOAD_THREADS = 4
+# The client VF's IRQs (Spdk.client_irq_cpus) go round robin to the peer CPUs that run no load thread, not
+# one to each peer CPU as every other plugin's: with 4 load threads, a load CPU taking an I/O queue's receive
+# softirqs delayed its thread for 40% of a window (c178).
+CLIENT_IRQ_RULE = "peer-minus-load"
 # Xylem's readback-compare run: threads x connections x depth, a 50% mix, random, over the first
 # verify_blocks blocks.
 VERIFY = dict(threads=4, connections=2, pending=4, read_percent=50)
@@ -744,6 +749,18 @@ class ReceiveWindows(load.StackHook):
 class Spdk(GuestPlugin):
     def root(self, ctx, name):
         return Path(ctx.paths["roots"][name])
+
+    def client_irq_cpus(self, peer):
+        """The client VF's IRQs on the peer CPUs no load thread of the case runs on (CLIENT_IRQ_RULE: the peer
+        CPUs less the measured windows' and the parity runs' first LOAD_THREADS and the verify run's first
+        VERIFY threads), so the client's receive softirqs never queue ahead of a load thread on its CPU (c178).
+        None left raises."""
+        load_cpus = sorted(set(peer[:LOAD_THREADS]) | set(peer[:VERIFY["threads"]]))
+        spare = [cpu for cpu in peer if cpu not in load_cpus]
+        if not spare:
+            raise ValueError(f"spdk: no peer CPU of {peer} runs no load thread (load CPUs {load_cpus}) to take the "
+                             "client VF's IRQs")
+        return dict(rule=CLIENT_IRQ_RULE, load=load_cpus, cpus=spare)
 
     def save_record(self, ctx):
         save(ctx.out / "spdk.json", ctx.spdk)
