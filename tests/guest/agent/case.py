@@ -584,7 +584,7 @@ class CaseRunner:
         if residence:
             self.record["residence"] = stack_native.residence_of_status(status, token) if written else None
         memory = self.ctx.native["memory"]
-        return (buffer_problems + stack_native.status_problems(status, token, self.ctx.native["flush"],
+        return (buffer_problems + stack_native.status_problems(status, token,
                                                                self.ctx.native["lcores"],
                                                                memory["memory_bytes"] if memory else None,
                                                                residence, self.ctx.native["autocorking"])

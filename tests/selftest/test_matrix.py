@@ -585,7 +585,7 @@ class MatrixTest(unittest.TestCase):
 
     def test_a_diagnostic_run_is_labelled_everywhere(self):
         self.with_ntcp()
-        name = stacks.NTCP_IMMEDIATE_FLUSH
+        name = stacks.NTCP_NO_AUTOCORK
         logs = []
         with mock.patch.object(matrix, "log", logs.append):
             self.assertEqual(self.prepare(all=False, backend=["ntcp"], diagnostic=name), 0)
@@ -599,10 +599,9 @@ class MatrixTest(unittest.TestCase):
             self.assertTrue(record["passed"], record)
             guest = self.out("cases", listed["name"], "guest/case.json")
             self.assertEqual(guest["diagnostic"], name)
-            # The shim is configured with the diagnostic's flush mode, and its known limitation is lifted.
-            self.assertEqual((guest["native"]["diagnostic"], guest["native"]["flush"]), (name, "immediate"))
-            self.assertNotIn(stacks.NTCP_DEFERRED_FLUSH, guest["known_limitations"])
-            self.assertIn(stacks.NTCP_SHARED_CPU_WAKEUPS, guest["known_limitations"])
+            # The shim is configured without autocorking; the diagnostic lifts no known limitation.
+            self.assertEqual((guest["native"]["diagnostic"], guest["native"]["autocorking"]), (name, False))
+            self.assertEqual(guest["known_limitations"], list(stacks.KNOWN_LIMITATIONS["ntcp"]))
             self.assertEqual(next(c for c in manifest["cases"] if c["name"] == listed["name"])
                              ["guest"]["case"]["diagnostic"], name)
         self.assertEqual({c["diagnostic"] for c in summary["cases"]}, {name})
@@ -625,7 +624,7 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual((plan["diagnostic"], summary["diagnostic"], self.manifests[0]["diagnostic"]), (name,) * 3)
         guest = self.out("cases", "ntcp-1", "guest/case.json")
         self.assertEqual((guest["diagnostic"], guest["native"]["diagnostic"], guest["native"]["residence"],
-                          guest["native"]["flush"]), (name, name, True, "deferred"))
+                          guest["native"]["autocorking"]), (name, name, True, True))
         # it lifts no known limitation
         self.assertEqual(guest["known_limitations"], list(stacks.KNOWN_LIMITATIONS["ntcp"]))
         self.assertEqual(self.out("cases", "ntcp-1", "case.json")["diagnostic"], name)
@@ -635,24 +634,24 @@ class MatrixTest(unittest.TestCase):
         with self.assertRaisesRegex(Failure, f"--diagnostic {name} changes ntcp only"):
             self.prepare(plan=True, pf=None, out=None, all=False, backend=["linux", "ntcp"], diagnostic=name)
         with self.assertRaisesRegex(Failure, "of different diagnostics .* are not comparable"):
-            planning.one_diagnostic([name, stacks.NTCP_IMMEDIATE_FLUSH])
+            planning.one_diagnostic([name, stacks.NTCP_NO_AUTOCORK])
         self.assertEqual(cli.parser().parse_args(["--benchmark", "fake", "--all", "--diagnostic", name]).diagnostic,
                          name)
 
-    def test_a_baseline_run_names_no_diagnostic_and_keeps_the_deferred_flush(self):
+    def test_a_baseline_run_names_no_diagnostic_and_autocorks(self):
         self.with_ntcp()
         self.assertEqual(self.prepare(all=False, backend=["ntcp"], workers="1"), 0)
         self.assertEqual((self.out("plan.json")["diagnostic"], self.out("summary.json")["diagnostic"]), (None, None))
         guest = self.out("cases", "ntcp-1", "guest/case.json")
-        self.assertEqual((guest["diagnostic"], guest["native"]["flush"]), (None, "deferred"))
+        self.assertEqual((guest["diagnostic"], guest["native"]["autocorking"]), (None, True))
+        self.assertNotIn("flush", guest["native"])
         self.assertEqual(guest["known_limitations"], list(stacks.KNOWN_LIMITATIONS["ntcp"]))
-        self.assertIn(stacks.NTCP_DEFERRED_FLUSH, guest["known_limitations"])
         self.assertIn(stacks.NTCP_SHARED_CPU_WAKEUPS, guest["known_limitations"])
         self.assertIsNone(self.out("cases", "ntcp-1", "case.json")["diagnostic"])
 
     def test_a_diagnostic_is_refused_for_stacks_it_does_not_change(self):
         self.with_ntcp()
-        name = stacks.NTCP_IMMEDIATE_FLUSH
+        name = stacks.NTCP_NO_AUTOCORK
         for backend in (["linux", "ntcp"], ["fstack"], None):
             with self.subTest(backend=backend):
                 with self.assertRaisesRegex(Failure, f"--diagnostic {name} changes ntcp only; variants .* are not "
@@ -668,7 +667,7 @@ class MatrixTest(unittest.TestCase):
             stacks.diagnostic(name, "linux")
 
     def test_diagnostic_and_baseline_cases_are_never_compared(self):
-        name = stacks.NTCP_IMMEDIATE_FLUSH
+        name = stacks.NTCP_NO_AUTOCORK
         self.assertEqual(planning.one_diagnostic([name, name]), name)
         self.assertIsNone(planning.one_diagnostic([None, None]))
         with self.assertRaisesRegex(Failure, rf"of different diagnostics \(none \(baseline\), {name}\) are not "
@@ -846,7 +845,7 @@ class MeasureTest(MatrixTest):
     test_unconfirmed_restoration_stops_the_matrix = test_cancellation_stops_the_matrix_after_cleanup = None
     test_a_diagnostic_run_is_labelled_everywhere = None
     test_an_owner_residence_run_is_labelled_and_configures_the_shim = None
-    test_a_baseline_run_names_no_diagnostic_and_keeps_the_deferred_flush = None
+    test_a_baseline_run_names_no_diagnostic_and_autocorks = None
 
     def setUp(self):
         super().setUp()
@@ -1118,9 +1117,9 @@ class MeasureTest(MatrixTest):
         self.host_plugin = VouchingHostPlugin()
         base = dict(measure=True, measure_window="W1")
         for changes, message in (
-                (dict(measure_client_timestamps="hardware", diagnostic=stacks.NTCP_IMMEDIATE_FLUSH),
+                (dict(measure_client_timestamps="hardware", diagnostic=stacks.NTCP_NO_AUTOCORK),
                  "--measure-client-timestamps hardware is the diagnostic xylem-hardware-timestamps: it does not "
-                 "combine with --diagnostic ntcp-immediate-flush"),
+                 "combine with --diagnostic ntcp-no-autocork"),
                 (dict(diagnostic=stacks.XYLEM_KERNEL_TIMESTAMPS),
                  "the diagnostic xylem-kernel-timestamps comes with --measure-client-timestamps alone"),
                 (dict(measure_client_timestamps="nic"), "--measure-client-timestamps 'nic': one of hardware, kernel")):
@@ -1134,8 +1133,8 @@ class MeasureTest(MatrixTest):
                                              "linux-2: --measure-client-timestamps hardware is refused"):
             self.prepare(plan=True, pf=None, out=None, **base, measure_client_timestamps="hardware")
         # --diagnostic offers only the stacks' own
-        self.assertEqual(cli.parser().parse_args(["--diagnostic", stacks.NTCP_IMMEDIATE_FLUSH]).diagnostic,
-                         stacks.NTCP_IMMEDIATE_FLUSH)
+        self.assertEqual(cli.parser().parse_args(["--diagnostic", stacks.NTCP_NO_AUTOCORK]).diagnostic,
+                         stacks.NTCP_NO_AUTOCORK)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cli.parser().parse_args(["--diagnostic", stacks.XYLEM_HARDWARE_TIMESTAMPS])
 

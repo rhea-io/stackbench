@@ -6,7 +6,7 @@ before it (or None), the network namespace the server runs in (mTCP's discovery
 namespace, else None), whether the server VF keeps its kernel address, the
 native settings it applies for the plugin's workload requirements and the
 run's diagnostic (stacks.DIAGNOSTICS, None: none) with what it changed (ntcp's
-"flush", which the stopped server's status must name: status_problems(), or its
+"autocorking", which the stopped server's status must name: status_problems(), or its
 "residence", whose record the status must hold: residence_record()), and
 ntcp's EAL lcores (its "lcores", one per owner where a plugin requires
 OWNERS_ON_EAL_LCORES, which the status must name too).
@@ -36,8 +36,7 @@ from pathlib import Path
 import re
 import time
 
-from . import (BROADCAST, CLIENT_ADDRESS, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, NETMASK, NTCP_IMMEDIATE_FLUSH,
-               NTCP_NO_AUTOCORK,
+from . import (BROADCAST, CLIENT_ADDRESS, HALF_CLOSED_RECLAIMED, HALF_CLOSED_SECONDS, NETMASK, NTCP_NO_AUTOCORK,
                NTCP_OWNER_RESIDENCE, OWNERS_ON_EAL_LCORES, PREFIX, REQUIREMENTS, SERVER_ADDRESS, SERVER_PCI, STACKS, StackError, cpu_list,
                daemon_cpus, diagnostic as stack_diagnostic, known, native_owners, require,
                requirements as declared_requirements, roles)
@@ -188,7 +187,7 @@ NTCP_EVENT_BUCKETS = {"1": (1, 1), "2": (2, 2), "3": (3, 3), "4": (4, 4), "5-8":
                       "17+": (17, None)}
 NTCP_RECEIVE_BUCKETS = {"0": (0, 0), "1": (1, 1), "2-3": (2, 3), "4-7": (4, 7), "8-15": (8, 15), "16-31": (16, 31),
                         "32-64": (32, 64)}
-NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "deferred_writes", "deferred_flushes", "aborts",
+NTCP_SHIM_COUNTS = ("epoll_waits", "empty_epoll_waits", "aborts",
                     "wait_ns", "spin_ns", "clock_reads", "drives_flush", "drives_service", "polls_empty", "run_ns",
                     "send_buffer_locks", "receive_buffer_locks", "buffer_refusals", "readable_after_flush_only",
                     "accepted_nodelay", "accepted_nagle", "connected_nodelay", "connected_nagle", "nodelay_calls",
@@ -218,11 +217,6 @@ NTCP_SHIM_HISTOGRAMS = {"events_per_wait": NTCP_EVENT_BUCKETS, "received_per_dri
                         "transmitted_per_flush_drive": NTCP_TRANSMIT_BUCKETS,
                         "transmitted_per_service_drive": NTCP_TRANSMIT_BUCKETS,
                         "write_bytes": NTCP_WRITE_BYTE_BUCKETS, "write_slices": NTCP_WRITE_SLICE_BUCKETS}
-# When the shim drives accepted writes onto the wire (its configuration's and status's "flush",
-# stacks/ntcp/src/config.rs Flush): the default, and the ntcp-immediate-flush diagnostic's, which the
-# configuration names (the default configuration names none). An immediate-flush owner defers no write.
-NTCP_FLUSH = "deferred"
-NTCP_IMMEDIATE = "immediate"
 # Whether the shim's pushes autocork (its configuration's and status's "autocorking", stacks/ntcp/src/config.rs;
 # ntcp's tcp.autocorking): the default, on, and the ntcp-no-autocork diagnostic's, off, which the configuration
 # names (the default configuration names none). An owner that does not autocork counts no autocorked push.
@@ -454,8 +448,6 @@ class Native:
     settings: dict = field(default_factory=dict)
     status: str = None
     diagnostic: str = None
-    # ntcp's flush mode (NTCP_FLUSH, NTCP_IMMEDIATE); None on every other stack.
-    flush: str = None
     # Whether ntcp's pushes autocork (NTCP_AUTOCORKING, False with NTCP_NO_AUTOCORK); None on every other stack.
     autocorking: bool = None
     # Whether ntcp's owners record their residence (NTCP_OWNER_RESIDENCE); None on every other stack.
@@ -472,7 +464,7 @@ class Native:
     def to_json(self):
         return dict(stack=self.stack, owners=self.owners, env=self.env, args=self.args, namespace=self.namespace,
                     kernel_address=self.kernel_address, files=self.files, requirements=self.requirements,
-                    settings=self.settings, status=self.status, diagnostic=self.diagnostic, flush=self.flush,
+                    settings=self.settings, status=self.status, diagnostic=self.diagnostic,
                     autocorking=self.autocorking,
                     residence=self.residence, lcores=self.lcores, memory=self.memory, ix=self.ix, met=self.met,
                     daemon=None if self.daemon is None else dict(argv=self.daemon.argv, cpus=self.daemon.cpus))
@@ -633,8 +625,6 @@ gateway={CLIENT_ADDRESS}
     elif stack == "ntcp":
         # The owners share the one server address, one port queue each.
         native.status = str(out / NTCP_STATUS)
-        immediate = diagnostic == NTCP_IMMEDIATE_FLUSH
-        native.flush = NTCP_IMMEDIATE if immediate else NTCP_FLUSH
         native.autocorking = diagnostic != NTCP_NO_AUTOCORK
         native.residence = diagnostic == NTCP_OWNER_RESIDENCE
         shim = settings.get("shim", {})
@@ -644,7 +634,7 @@ gateway={CLIENT_ADDRESS}
             io="dpdk", pci=SERVER_PCI, address=SERVER_ADDRESS, owners=workers, prefix_len=PREFIX,
             gateway=CLIENT_ADDRESS, mtu=1500, cpus=roles(stack, workers)["target"],
             max_connections=NTCP_MAX_CONNECTIONS, status=native.status, memory_bytes=native.memory["memory_bytes"])
-            | (dict(flush=NTCP_IMMEDIATE) if immediate else {}) | (dict(residence=True) if native.residence else {})
+            | (dict(residence=True) if native.residence else {})
             | ({} if native.autocorking else dict(autocorking=False))
             | shim) + "\n")
         native.env["NTCP_MUX_CONFIG"] = config
@@ -1513,21 +1503,20 @@ def residence_problems(status, token, residence):
     return problems
 
 
-def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES, memory_bytes=None, residence=False,
+def status_problems(status, token, lcores=NTCP_LCORES, memory_bytes=None, residence=False,
                     autocorking=NTCP_AUTOCORKING):
     """Problems of a stopped server's <status>, whose owners were asked for a
     counter snapshot with <token> (None: never asked) before it was stopped and
-    whose configuration named the flush mode <flush> (Native.flush) and the EAL
-    lcores <lcores> (Native.lcores), and, unless None, the memory <memory_bytes>
+    whose configuration named the EAL lcores <lcores> (Native.lcores), and, unless None, the memory <memory_bytes>
     (Native.memory), and the residence diagnostic if <residence> (Native.residence), and whether its pushes
     autocork, <autocorking> (Native.autocorking):
-    a status that names another mode, other lcores, another autocorking or other
-    memory (the shim did not take the configuration's), a residence record
+    a status that names other lcores, another autocorking or other
+    memory (the shim did not take the configuration's), or a flush mode (a shim from before the
+    hybrid flush's retirement, which deferred writes), a residence record
     (header or shim counts) where the configuration named none or none where it
     named one, and of a residence one an owner whose queue does not support RX
     timestamps or whose device clock reads failed, and owners that recorded no
-    sample in their snapshots, an
-    immediate-flush owner whose snapshot counts deferred writes, an owner that does not autocork whose
+    sample in their snapshots, an owner that does not autocork whose
     snapshot counts autocorked pushes, an
     owner that did not finish, or did not answer, and, in its snapshot, handoffs
     dropped, SYNs dropped beyond the share's redirected flows (redirects_dropped),
@@ -1549,8 +1538,9 @@ def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES, memory_
     the packets handed to an owner that already stopped, and are only recorded, as
     are the shim counts (shim_counts())."""
     problems = tso_problems(status)
-    if status.get("flush") != flush:
-        problems.append(f"ntcp's status names flush mode {status.get('flush')!r}, the configuration {flush!r}")
+    if "flush" in status:
+        problems.append(f"ntcp's status names flush mode {status['flush']!r}: a shim from before the hybrid "
+                        "flush's retirement")
     if status.get("lcores") != lcores:
         problems.append(f"ntcp's status names EAL lcores {status.get('lcores')!r}, the configuration {lcores!r}")
     if status.get("autocorking") is not autocorking:
@@ -1579,10 +1569,6 @@ def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES, memory_
         for name, count in sorted(refusals.items()):
             if count:
                 problems.append(f"{owner}: {count} calls refused with {name.upper()}")
-        if flush == NTCP_IMMEDIATE:
-            deferred = shim_counts(snapshot["shim"], f"{owner}'s snapshot")["deferred_writes"]
-            if deferred:
-                problems.append(f"{owner}: {deferred} writes deferred with flush {NTCP_IMMEDIATE!r}")
         if not autocorking and counters["autocorked"]:
             problems.append(f"{owner}: {counters['autocorked']} pushes autocorked with autocorking off")
     problems += group_counters(answered(status, token), "the counter snapshot")[1]

@@ -72,8 +72,7 @@ class OwnerRuleTest(unittest.TestCase):
         self.assertEqual([stacks.native_owners("ntcp", n) for n in (1, 2, 4)], [1, 2, 4])
         self.assertEqual(stacks.roles("ntcp", 4)["target"], [0, 1, 2, 3])
         self.assertIn("only inside calls into the stack", stacks.KNOWN_LIMITATIONS["ntcp"][0])
-        self.assertEqual(stacks.KNOWN_LIMITATIONS["ntcp"][1:], (stacks.NTCP_DEFERRED_FLUSH,
-                                                                stacks.NTCP_SHARED_CPU_WAKEUPS))
+        self.assertEqual(stacks.KNOWN_LIMITATIONS["ntcp"][1:], (stacks.NTCP_SHARED_CPU_WAKEUPS,))
         self.assertEqual({s for s in TWELVE if stacks.KNOWN_LIMITATIONS[s]}, {"ntcp", "ix"})
         # a DPDK stack without a daemon or a kernel socket: its one owner on CPU 0
         self.assertIn("ntcp", stacks.DPDK)
@@ -308,18 +307,18 @@ class ConfigureTest(unittest.TestCase):
         out = self.tmp / "residence"
         out.mkdir()
         diagnostic = native.configure("ntcp", 4, out, self.paths, "enp0s3", 7000, (), name)
-        self.assertEqual((diagnostic.diagnostic, diagnostic.residence, diagnostic.flush),
-                         (name, True, native.NTCP_FLUSH))
+        self.assertEqual((diagnostic.diagnostic, diagnostic.residence, diagnostic.autocorking),
+                         (name, True, True))
         self.assertEqual((diagnostic.to_json()["diagnostic"], diagnostic.to_json()["residence"]), (name, True))
         config = json.loads(Path(diagnostic.env["NTCP_MUX_CONFIG"]).read_text())
         self.assertEqual(config, dict(json.loads(Path(baseline.env["NTCP_MUX_CONFIG"]).read_text()),
                                       status=diagnostic.status, residence=True))
-        # the immediate-flush diagnostic records no residence
-        flushed = self.tmp / "flushed"
-        flushed.mkdir()
-        immediate = native.configure("ntcp", 4, flushed, self.paths, "enp0s3", 7000, (), stacks.NTCP_IMMEDIATE_FLUSH)
-        self.assertFalse(immediate.residence)
-        self.assertNotIn("residence", json.loads(Path(immediate.env["NTCP_MUX_CONFIG"]).read_text()))
+        # the no-autocork diagnostic records no residence
+        uncorked = self.tmp / "uncorked"
+        uncorked.mkdir()
+        no_autocork = native.configure("ntcp", 4, uncorked, self.paths, "enp0s3", 7000, (), stacks.NTCP_NO_AUTOCORK)
+        self.assertFalse(no_autocork.residence)
+        self.assertNotIn("residence", json.loads(Path(no_autocork.env["NTCP_MUX_CONFIG"]).read_text()))
         self.assertIsNone(self.configure("linux", 4).residence)
         for stack in TWELVE:
             if stack == "ntcp":
@@ -329,33 +328,6 @@ class ConfigureTest(unittest.TestCase):
         # it lifts no known limitation
         self.assertEqual(stacks.known_limitations("ntcp", name), list(stacks.KNOWN_LIMITATIONS["ntcp"]))
         self.assertEqual(stacks.DIAGNOSTICS[name]["stacks"], ("ntcp",))
-
-    def test_the_immediate_flush_diagnostic(self):
-        # stacks/ntcp/src/config.rs Flush: the default configuration names none, the diagnostic "immediate"
-        name = stacks.NTCP_IMMEDIATE_FLUSH
-        baseline = self.configure("ntcp", 4)
-        self.assertEqual((baseline.diagnostic, baseline.flush), (None, native.NTCP_FLUSH))
-        self.assertNotIn("flush", json.loads(Path(baseline.env["NTCP_MUX_CONFIG"]).read_text()))
-        out = self.tmp / "diagnostic"
-        out.mkdir()
-        diagnostic = native.configure("ntcp", 4, out, self.paths, "enp0s3", 5353, (), name)
-        self.assertEqual((diagnostic.diagnostic, diagnostic.flush), (name, native.NTCP_IMMEDIATE))
-        self.assertEqual(diagnostic.to_json()["diagnostic"], name)
-        config = json.loads(Path(diagnostic.env["NTCP_MUX_CONFIG"]).read_text())
-        self.assertEqual(config, dict(json.loads(Path(baseline.env["NTCP_MUX_CONFIG"]).read_text()),
-                                      status=diagnostic.status, flush="immediate"))
-        for stack in TWELVE:
-            if stack == "ntcp":
-                continue
-            with self.subTest(stack=stack), self.assertRaisesRegex(stacks.StackError, f"not {stack}"):
-                native.configure(stack, 1, self.tmp, self.paths, "enp0s3", 5353, (), name)
-        with self.assertRaisesRegex(stacks.StackError, "unknown diagnostic 'eager'"):
-            native.configure("ntcp", 1, self.tmp, self.paths, "enp0s3", 5353, (), "eager")
-        # the case records the limitations without the one the diagnostic lifts
-        self.assertEqual(stacks.known_limitations("ntcp"), list(stacks.KNOWN_LIMITATIONS["ntcp"]))
-        self.assertEqual(stacks.known_limitations("ntcp", name), [stacks.KNOWN_LIMITATIONS["ntcp"][0],
-                                                                  stacks.NTCP_SHARED_CPU_WAKEUPS])
-        self.assertEqual(stacks.DIAGNOSTICS[name]["lifts"], (stacks.NTCP_DEFERRED_FLUSH,))
 
     def test_refusal_case_keeps_the_supported_native_owners(self):
         fstack = self.configure("fstack", 2)
@@ -502,14 +474,14 @@ class ConfigureTest(unittest.TestCase):
         out = self.tmp / "no-autocork"
         out.mkdir()
         diagnostic = native.configure("ntcp", 4, out, self.paths, "enp0s3", 7000, (), name)
-        self.assertEqual((diagnostic.diagnostic, diagnostic.autocorking, diagnostic.flush, diagnostic.residence),
-                         (name, False, native.NTCP_FLUSH, False))
+        self.assertEqual((diagnostic.diagnostic, diagnostic.autocorking, diagnostic.residence),
+                         (name, False, False))
         self.assertEqual((diagnostic.to_json()["diagnostic"], diagnostic.to_json()["autocorking"]), (name, False))
         config = json.loads(Path(diagnostic.env["NTCP_MUX_CONFIG"]).read_text())
         self.assertEqual(config, dict(json.loads(Path(baseline.env["NTCP_MUX_CONFIG"]).read_text()),
                                       status=diagnostic.status, autocorking=False))
         # the other ntcp diagnostics autocork; other stacks record none and refuse it
-        for other in (stacks.NTCP_IMMEDIATE_FLUSH, stacks.NTCP_OWNER_RESIDENCE):
+        for other in (stacks.NTCP_OWNER_RESIDENCE,):
             other_out = self.tmp / other
             other_out.mkdir()
             self.assertTrue(native.configure("ntcp", 4, other_out, self.paths, "enp0s3", 7000, (), other).autocorking)
@@ -524,14 +496,12 @@ class ConfigureTest(unittest.TestCase):
         self.assertEqual(stacks.DIAGNOSTICS[name]["stacks"], ("ntcp",))
 
     def test_the_eal_lcores_the_shim_took(self):
-        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, native.NTCP_FLUSH,
-                                                native.NTCP_LCORES), [])
-        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, native.NTCP_FLUSH,
-                                                native.NTCP_OWNER_LCORES),
+        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, native.NTCP_LCORES), [])
+        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, native.NTCP_OWNER_LCORES),
                          ["ntcp's status names EAL lcores 'main', the configuration 'owners'"])
         owners = ntcp_status(finished())
         owners["lcores"] = native.NTCP_OWNER_LCORES
-        self.assertEqual(native.status_problems(owners, TOKEN, native.NTCP_FLUSH, native.NTCP_OWNER_LCORES), [])
+        self.assertEqual(native.status_problems(owners, TOKEN, native.NTCP_OWNER_LCORES), [])
         old = ntcp_status(finished())
         del old["lcores"]
         self.assertEqual(native.status_problems(old, TOKEN),
@@ -575,7 +545,7 @@ def ntcp_status(*members, address="198.18.0.1"):
     return {"schema": native.NTCP_STATUS_SCHEMA, "address": address, "owners": len(members),
             "threads": len(members), "steering": {"mode": "rss"}, "tso": {"requested": True, "active": False},
             "checksum_offload": {"requested": True, "rx": True, "tx": True}, "mbufs_per_queue": 16383,
-            "timer_wheel": dict(TIMER_WHEEL), "flush": native.NTCP_FLUSH, "lcores": native.NTCP_LCORES, "autocorking": True,
+            "timer_wheel": dict(TIMER_WHEEL), "lcores": native.NTCP_LCORES, "autocorking": True,
             "memory_bytes": GUEST_MEMORY_BYTES,
             "memory_source": "config", "buffer_memory": BUFFER_MEMORY,
             "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=BUFFER_MEMORY["max"],
@@ -934,22 +904,14 @@ class StatusFileTest(unittest.TestCase):
                     self.assertRaisesRegex(stacks.StackError, "ntcp owner 0: buffer_floor .* do not hold together"):
                 native.buffer_memory(ntcp_status(dict(dict(buffer_floor=fits), **member), dict(buffer_floor=fits)))
 
-    def test_the_flush_mode_the_shim_took(self):
-        # the status names the configuration's mode; an immediate-flush owner defers no write
-        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, native.NTCP_FLUSH), [])
-        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, native.NTCP_IMMEDIATE),
-                         ["ntcp's status names flush mode 'deferred', the configuration 'immediate'"])
-        immediate = ntcp_status(finished(), finished(shim_counts=shim(deferred_writes=4, deferred_flushes=2)))
-        immediate["flush"] = native.NTCP_IMMEDIATE
-        self.assertEqual(native.status_problems(immediate, TOKEN, native.NTCP_IMMEDIATE),
-                         ["ntcp owner 1: 4 writes deferred with flush 'immediate'"])
-        # deferred writes are the default mode's own: only recorded
-        deferring = ntcp_status(finished(shim_counts=shim(deferred_writes=4, deferred_flushes=2)))
-        self.assertEqual(native.status_problems(deferring, TOKEN), [])
+    def test_a_status_that_names_a_flush_mode_is_a_shim_before_the_retirement(self):
+        # since the hybrid flush's retirement the shim names no flush mode; one that does deferred writes
+        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN), [])
         old = ntcp_status(finished())
-        del old["flush"]
+        old["flush"] = "deferred"
         self.assertEqual(native.status_problems(old, TOKEN),
-                         ["ntcp's status names flush mode None, the configuration 'deferred'"])
+                         ["ntcp's status names flush mode 'deferred': a shim from before the hybrid flush's "
+                          "retirement"])
 
     def test_residence_buckets_and_quantiles(self):
         # one bucket per nanosecond below 16, then 8 per power of two (stacks/ntcp/src/residence.rs)
@@ -1296,11 +1258,10 @@ class StatusFileTest(unittest.TestCase):
 
     def test_shim_counts_are_parsed_and_only_recorded(self):
         counts = shim(events={"1": 40, "4": 2, "5-8": 3, "17+": 1}, received={"1": 9, "2-3": 6, "32-64": 4},
-                      empty_epoll_waits=5, deferred_writes=9, deferred_flushes=4, aborts=6, wait_ns=9000, spin_ns=7000,
+                      empty_epoll_waits=5, aborts=6, wait_ns=9000, spin_ns=7000,
                       clock_reads=181, drives_flush=50, drives_service=80, polls_empty=60, run_ns=12000)
         parsed = native.shim_counts(json.loads(json.dumps(counts)), "owner 0")
-        self.assertEqual(parsed, dict(epoll_waits=46, empty_epoll_waits=5, deferred_writes=9, deferred_flushes=4,
-                                      aborts=6, wait_ns=9000, spin_ns=7000, clock_reads=181, drives_flush=50,
+        self.assertEqual(parsed, dict(epoll_waits=46, empty_epoll_waits=5, aborts=6, wait_ns=9000, spin_ns=7000, clock_reads=181, drives_flush=50,
                                       drives_service=80,
                                       polls_empty=60, run_ns=12000, send_buffer_locks=0, receive_buffer_locks=0,
                                       buffer_refusals=0, readable_after_flush_only=0, accepted_nodelay=0,
@@ -1320,8 +1281,10 @@ class StatusFileTest(unittest.TestCase):
         # a malformed count is refused
         for broken, why in ((None, "are not"), (dict(counts, extra=1), "are not"),
                             (dict(counts, events_per_wait={"1": 46}), "has not the buckets"),
-                            (dict(counts, deferred_writes=-1), "non-negative integers"),
-                            (dict(counts, deferred_writes=True), "non-negative integers"),
+                            (dict(counts, aborts=-1), "non-negative integers"),
+                            (dict(counts, aborts=True), "non-negative integers"),
+                            # a shim before the hybrid flush's retirement counts its deferrals
+                            (dict(counts, deferred_writes=0, deferred_flushes=0), "are not"),
                             (dict(counts, epoll_waits=45), "is not the sum"),
                             # a shim before the spin counts has none of them
                             ({k: v for k, v in counts.items() if k not in ("spin_ns", "run_ns")}, "are not"),
@@ -1351,9 +1314,9 @@ class StatusFileTest(unittest.TestCase):
                              "counts more drives than drives_service 80")):
             with self.subTest(why=why), self.assertRaisesRegex(stacks.StackError, f"owner 0: .*{why}"):
                 native.shim_counts(broken, "owner 0")
-        # however many writes were deferred, the case is not judged on them
-        deferring = ntcp_status(finished(shim_counts=counts), finished())
-        self.assertEqual((native.status_problems(deferring, TOKEN), native.status_deviations(deferring, TOKEN)),
+        # the shim counts are not judged
+        counted = ntcp_status(finished(shim_counts=counts), finished())
+        self.assertEqual((native.status_problems(counted, TOKEN), native.status_deviations(counted, TOKEN)),
                          ([], []))
 
     def test_the_timer_wheel_is_recorded_and_a_status_without_one_refused(self):

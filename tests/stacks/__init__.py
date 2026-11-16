@@ -35,13 +35,6 @@ REFUSES = {stack: (2,) if stack in ("fstack", "demikernel") else () for stack in
 # Owner counts a matrix may request (--workers).
 REQUESTABLE = (1, 2, 4)
 
-# The ntcp-mux shim's deferred flush (stacks/ntcp/src/owner.rs), a known
-# limitation of ntcp that the ntcp-immediate-flush diagnostic lifts.
-NTCP_DEFERRED_FLUSH = (
-    "The ntcp-mux shim drives only the first write ntcp accepts after a flush onto the wire at once; "
-    "later writes wait for the owner's next epoll_wait, sync, shutdown, close or blocking wait. An owner "
-    "serving several ready connections in one pass sends the replies after the first only once the rest "
-    "of that pass's work is done. Linux's send() transmits each reply before it returns.")
 # ntcp's owners busy-poll the CPUs they share with the application's other threads (observe.py's colocation).
 NTCP_SHARED_CPU_WAKEUPS = ("ntcp's busy-polling owners pay for every wakeup of application threads sharing their "
                            "CPUs (e.g. Manticore's Timer, ~1 wake/request).")
@@ -50,7 +43,6 @@ KNOWN_LIMITATIONS = {stack: () for stack in STACKS} | {
     "ntcp": ("ntcp makes protocol progress (ACKs, retransmits, window updates, timers) only inside calls into the "
              "stack. While an owner thread computes without calling in, these are delayed by the length of that "
              "computation.",
-             NTCP_DEFERRED_FLUSH,
              NTCP_SHARED_CPU_WAKEUPS),
     # stacks/ix: dp/core/syscall.c kern_sys_bpoll (its idle wait commented out), sockets/epoll.c
     # ix_sock_epoll_wait, inc/ix/config.h CONFIG_STATS, inc/ix/tcp_stats.h, frameworks/socket-mux/src
@@ -78,17 +70,11 @@ KNOWN_LIMITATIONS = {stack: () for stack in STACKS} | {
 # takes, tests/harness/load.py TIMESTAMPS) applies to every stack and comes
 # only with its own plan option (run.py --measure-client-timestamps), never
 # --diagnostic.
-NTCP_IMMEDIATE_FLUSH = "ntcp-immediate-flush"
 NTCP_NO_AUTOCORK = "ntcp-no-autocork"
 XYLEM_HARDWARE_TIMESTAMPS = "xylem-hardware-timestamps"
 XYLEM_KERNEL_TIMESTAMPS = "xylem-kernel-timestamps"
 NTCP_OWNER_RESIDENCE = "ntcp-owner-residence"
 DIAGNOSTICS = {
-    NTCP_IMMEDIATE_FLUSH: dict(
-        stacks=("ntcp",), lifts=(NTCP_DEFERRED_FLUSH,),
-        what="The ntcp-mux shim drives every write ntcp accepts onto the wire at once (its configuration's "
-             "\"flush\": \"immediate\") instead of only the first since the last flush: whether that write deferral "
-             "explains part of ntcp's latency. Compare it only with runs of the same diagnostic."),
     NTCP_NO_AUTOCORK: dict(
         stacks=("ntcp",), lifts=(),
         what="The ntcp-mux shim's pushes never autocork (its configuration's \"autocorking\": false, ntcp's "

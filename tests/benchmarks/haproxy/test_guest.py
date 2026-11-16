@@ -545,11 +545,10 @@ class StatusFileTest(ContextTest):
     first launch judged on the case phase's snapshot before the restart, the request withdrawn,
     then asked of the restarted owners again."""
 
-    def ntcp(self, flush=stack_native.NTCP_FLUSH, lcores=stack_native.NTCP_LCORES):
+    def ntcp(self, lcores=stack_native.NTCP_LCORES, autocorking=stack_native.NTCP_AUTOCORKING):
         status = self.tmp / f"ntcp-status-{len(list(self.tmp.iterdir()))}.json"
-        ctx = self.context(stack="ntcp", owners=2, native=dict(env={}, args=[], status=str(status), flush=flush,
-                                                                             lcores=lcores,
-                                                                             autocorking=stack_native.NTCP_AUTOCORKING))
+        ctx = self.context(stack="ntcp", owners=2, native=dict(env={}, args=[], status=str(status), lcores=lcores,
+                                                                             autocorking=autocorking))
         return ctx, status
 
     def test_the_first_launch_is_judged_on_the_case_phases_snapshot(self):
@@ -575,21 +574,20 @@ class StatusFileTest(ContextTest):
         with self.assertRaisesRegex(AssertionError, "the first launch wrote no status"):
             self.plugin.first_launch_status(ctx, {})
 
-    def test_the_first_launch_is_judged_on_the_configurations_flush_mode(self):
+    def test_the_first_launch_is_judged_on_the_configurations_autocorking(self):
         from selftest.test_stacks import TOKEN, finished, ntcp_status
-        immediate = ntcp_status(finished(), finished())
-        immediate["flush"] = stack_native.NTCP_IMMEDIATE
-        # the immediate-flush diagnostic's status passes the first launch's check
-        ctx, path = self.ntcp(flush=stack_native.NTCP_IMMEDIATE)
-        path.write_text(json.dumps(immediate))
+        uncorked = ntcp_status(finished(), finished())
+        uncorked["autocorking"] = False
+        # the no-autocork diagnostic's status passes the first launch's check
+        ctx, path = self.ntcp(autocorking=False)
+        path.write_text(json.dumps(uncorked))
         stack_native.request_snapshot(ctx.native, TOKEN)
         self.assertEqual(self.plugin.first_launch_status(ctx, {}), TOKEN)
-        # and fails it where the configuration named the default mode
+        # and fails it where the configuration named the default
         ctx, path = self.ntcp()
-        path.write_text(json.dumps(immediate))
+        path.write_text(json.dumps(uncorked))
         stack_native.request_snapshot(ctx.native, TOKEN)
-        with self.assertRaisesRegex(AssertionError, "ntcp's status names flush mode 'immediate', the configuration "
-                                                    "'deferred'"):
+        with self.assertRaisesRegex(AssertionError, "ntcp's status names autocorking False, the configuration True"):
             self.plugin.first_launch_status(ctx, {})
 
     def test_the_first_launch_is_judged_on_the_configurations_eal_lcores(self):

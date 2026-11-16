@@ -947,7 +947,7 @@ class Spdk(GuestPlugin):
             status = stack_native.server_status(ctx.native)
             shutil.copyfile(path, ctx.out / IDLE_STATUS_FILE)
             memory = ctx.native["memory"]
-            problems += stack_native.status_problems(status, token, ctx.native["flush"], ctx.native["lcores"],
+            problems += stack_native.status_problems(status, token, ctx.native["lcores"],
                                                      memory["memory_bytes"] if memory else None,
                                                      autocorking=ctx.native["autocorking"])
             for stale in (Path(path), Path(path + ".snapshot")):

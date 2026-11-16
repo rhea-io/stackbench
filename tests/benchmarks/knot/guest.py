@@ -397,7 +397,7 @@ class Knot(GuestPlugin):
                 problems.append("the gate's server wrote no status")
             else:
                 shutil.copyfile(path, ctx.out / GATE_STATUS_FILE)
-                problems += stack_native.status_problems(status, token, ctx.native["flush"], ctx.native["lcores"],
+                problems += stack_native.status_problems(status, token, ctx.native["lcores"],
                                                          residence=bool(ctx.native.get("residence")),
                                                          autocorking=ctx.native["autocorking"])
                 ctx.knot["gate_deviations"] = stack_native.status_deviations(status, token)

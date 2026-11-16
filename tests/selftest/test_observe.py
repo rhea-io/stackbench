@@ -1282,24 +1282,24 @@ class HooksTest(unittest.TestCase):
                      received_per_drive=dict.fromkeys(native.NTCP_RECEIVE_BUCKETS, 0), events_4_plus=0,
                      **{name: dict.fromkeys(buckets, 0) for name, buckets in native.NTCP_SHIM_HISTOGRAMS.items()
                         if name not in ("events_per_wait", "received_per_drive")})
-        growth = {0: {"1": 30, "2": 4, "4": 2, "5-8": 1, "17+": 1, "empty_epoll_waits": 3, "deferred_writes": 12,
-                      "deferred_flushes": 5, "aborts": 7}, 2: {"3": 2, "deferred_writes": 5}}
+        growth = {0: {"1": 30, "2": 4, "4": 2, "5-8": 1, "17+": 1, "empty_epoll_waits": 3, "nodelay_calls": 12,
+                      "send_buffer_locks": 5, "aborts": 7}, 2: {"3": 2, "nodelay_calls": 5}}
         owners = Owners(self.status, growth=growth)
         _, (fields, problems) = self.window(self.hooks(owners))
         self.assertEqual((problems, fields["shim_notes"]), ([], []))
         self.assertEqual(fields["owners"]["0"]["shim"], dict(
-            quiet, epoll_waits=38, empty_epoll_waits=3, deferred_writes=12, deferred_flushes=5, aborts=7,
+            quiet, epoll_waits=38, empty_epoll_waits=3, nodelay_calls=12, send_buffer_locks=5, aborts=7,
             events_4_plus=4,
             events_per_wait=dict(quiet["events_per_wait"], **{"1": 30, "2": 4, "4": 2, "5-8": 1, "17+": 1})))
         self.assertEqual(fields["owners"]["1"]["shim"], quiet)
         # a shim count that went back is a note of the window, not a problem
-        owners.growth = {2: dict(deferred_writes=-2, **{"3": -1})}
+        owners.growth = {2: dict(nodelay_calls=-2, **{"3": -1})}
         _, (fields, problems) = self.window(self.hooks(owners), "w2")
         self.assertEqual(problems, [])
-        self.assertEqual(fields["shim_notes"], ["ntcp owner 2: shim deferred_writes went back by 2",
-                                                "ntcp owner 2: shim epoll_waits went back by 1",
+        self.assertEqual(fields["shim_notes"], ["ntcp owner 2: shim epoll_waits went back by 1",
+                                                "ntcp owner 2: shim nodelay_calls went back by 2",
                                                 "ntcp owner 2: shim events_per_wait 3 went back by 1"])
-        self.assertEqual(fields["owners"]["2"]["shim"]["deferred_writes"], -2)
+        self.assertEqual(fields["owners"]["2"]["shim"]["nodelay_calls"], -2)
         # a snapshot whose shim counts are malformed is refused
         owners.shims[3]["epoll_waits"] += 1
         with self.assertRaisesRegex(stacks.StackError, "ntcp owner 3.s beginning snapshot: epoll_waits 1 is not the sum"):

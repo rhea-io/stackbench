@@ -300,9 +300,9 @@ BUFFER_MEMORY = dict(low=1 << 19, pressure=3 << 18, max=1 << 20, batch_bytes=1 <
 
 
 def ntcp_status(owners, state="running", listening=lambda owner: [5353], token=None, counters=lambda owner: {},
-                flush=stacks.native.NTCP_FLUSH, shim=None, lcores=stacks.native.NTCP_LCORES, autocorking=True):
-    """An ntcp-mux-status-v3 status of <owners> in <state> with the shim's flush mode <flush> and EAL lcores
-    <lcores>, its snapshot answering <token> (None: none) with the shim counts <shim> (None: an idle owner's)."""
+                shim=None, lcores=stacks.native.NTCP_LCORES, autocorking=True):
+    """An ntcp-mux-status-v3 status of <owners> in <state> with the shim's EAL lcores <lcores> and
+    <autocorking>, its snapshot answering <token> (None: none) with the shim counts <shim> (None: an idle owner's)."""
     if shim is None:
         shim = dict({name: 0 for name in stacks.native.NTCP_SHIM_COUNTS},
                     events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS},
@@ -320,7 +320,7 @@ def ntcp_status(owners, state="running", listening=lambda owner: [5353], token=N
                                                                         refusals=refusals, shim=shim))
     return dict(schema=stacks.native.NTCP_STATUS_SCHEMA, address="198.18.0.1", owners=owners, threads=owners,
                 steering=dict(mode="rss"), tso=dict(requested=True, active=False),
-                checksum_offload=dict(requested=True, rx=True, tx=True), flush=flush, lcores=lcores,
+                checksum_offload=dict(requested=True, rx=True, tx=True), lcores=lcores,
                 autocorking=autocorking, build={},
                 memory_bytes=24 << 30, memory_source="config", buffer_memory=BUFFER_MEMORY,
                 members=[member(o) for o in range(owners)])
@@ -353,7 +353,7 @@ class MeasureTest(unittest.TestCase):
         ctx.config["measure_seconds"]["ready"] = 0.5
         ctx.server_address, ctx.client_address = "198.18.0.1", "198.18.0.2"
         ctx.paths["roots"]["load"] = str(self.tmp)
-        ctx.native = dict(env={}, args=[], status=str(self.tmp / "ntcp-status.json"), flush=stacks.native.NTCP_FLUSH,
+        ctx.native = dict(env={}, args=[], status=str(self.tmp / "ntcp-status.json"),
                           lcores=stacks.native.NTCP_LCORES, autocorking=stacks.native.NTCP_AUTOCORKING)
         ctx.load_hook = None
         # the client phase (ntcp-4's churn) ended long ago: its TIME-WAIT is over
@@ -385,7 +385,7 @@ class MeasureTest(unittest.TestCase):
         ctx = self.ctx
         if not self.launches:
             self.write_status(dict(ntcp_status(4, "finished", token=self.gate_token, counters=self.gate_counters,
-                                               flush=ctx.native["flush"], shim=self.gate_shim,
+                                               autocorking=ctx.native["autocorking"], shim=self.gate_shim,
                                                lcores=self.gate_lcores), gate=True))
         return FakeContext.stop_server(ctx, sig, seconds)
 
@@ -509,24 +509,17 @@ class MeasureTest(unittest.TestCase):
                                     for o in range(4)])
         self.assertEqual(self.ctx.knot["gate_snapshot"]["unanswered"], [0, 1, 2, 3])
 
-    def test_the_gate_is_judged_on_the_configurations_flush_mode(self):
-        # the immediate-flush diagnostic: its status names the configuration's mode and passes the gate
-        idle = {name: 0 for name in stacks.native.NTCP_SHIM_COUNTS}
-        self.ctx.native["flush"] = stacks.native.NTCP_IMMEDIATE
-        self.gate_shim = dict(idle, events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS},
-                              received_per_drive={bucket: 0 for bucket in stacks.native.NTCP_RECEIVE_BUCKETS},
-                              **QUIET_HISTOGRAMS)
+    def test_the_gate_is_judged_on_the_configurations_autocorking(self):
+        # the no-autocork diagnostic: its status names the configuration's setting and passes the gate
+        self.ctx.native["autocorking"] = False
         self.assertEqual(self.run_measure(), [])
         self.assertEqual(len(self.launches), 1)
-        # an immediate-flush owner that deferred writes fails it
+        # an owner that autocorked with autocorking off fails it
         self.setUp()
-        self.ctx.native["flush"] = stacks.native.NTCP_IMMEDIATE
-        self.gate_shim = dict(idle, deferred_writes=2,
-                              events_per_wait={bucket: 0 for bucket in stacks.native.NTCP_EVENT_BUCKETS},
-                              received_per_drive={bucket: 0 for bucket in stacks.native.NTCP_RECEIVE_BUCKETS},
-                              **QUIET_HISTOGRAMS)
-        self.assertEqual(self.run_measure(), [f"the gate's launch: ntcp owner {o}: 2 writes deferred with flush "
-                                              "'immediate'" for o in range(4)])
+        self.ctx.native["autocorking"] = False
+        self.gate_counters = lambda owner: dict(autocorked=2)
+        self.assertEqual(self.run_measure(), [f"the gate's launch: ntcp owner {o}: 2 pushes autocorked with "
+                                              "autocorking off" for o in range(4)])
         self.assertEqual(self.launches, [])
 
     def test_the_gate_is_judged_on_the_configurations_eal_lcores(self):
