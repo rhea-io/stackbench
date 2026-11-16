@@ -1038,8 +1038,9 @@ class Spdk(GuestPlugin):
         """spdk_nvmf_perf at the shape of the workload's Xylem point of parity concurrency, beside
         that point's median throughput, MiB/s and mean latency over its valid repetitions, its load CPUs
         and client_bound marks (and lower_bound()), and the ratio of each; perf's CPUs (`client`, the
-        point's load CPUs) with their busy fraction over the run, bound None (PERF_POLLS):
-        (record, problems)."""
+        point's load CPUs) with their busy fraction over the run, bound None (PERF_POLLS), and each poll
+        group's I/O queue pairs and completed I/O over the run with its reactor's lcore (`poll_groups`: where
+        perf's queues were placed): (record, problems)."""
         config, settings = ctx.config, ctx.config["measure"]
         spec = WORKLOADS[workload.name]
         concurrency = config["parity_concurrency"]
@@ -1069,6 +1070,13 @@ class Spdk(GuestPlugin):
         else:
             record["xylem"] = None
         output = ctx.out / f"perf-{workload.name}.txt"
+        groups = PollGroups(ctx.spdk_rpc, config["seconds"]["rpc"])
+        try:
+            lcores = thread_lcores(rpc(ctx.spdk_rpc, "framework_get_reactors",
+                                       timeout=config["seconds"]["rpc"])["reactors"])
+            served = groups.read()
+        except (OSError, RpcError, KeyError, ValueError) as error:
+            return record, [f"parity {workload.name}: poll groups: {type(error).__name__}: {error}"]
         before = cpu_ticks(PROC_STAT.read_text(), threads)
         code, log = self.bounded(ctx, ctx.client_argv(argv, cpus=threads), f"perf-{workload.name}",
                                  settings["warmup"] + settings["window"] + config["seconds"]["perf_grace"],
@@ -1076,6 +1084,12 @@ class Spdk(GuestPlugin):
         record["client"] = dict(cpus=list(threads), bound=None, why=PERF_POLLS,
                                 busy=busy_fractions(before, cpu_ticks(PROC_STAT.read_text(), threads)))
         record["exit_status"] = code
+        try:
+            last = groups.read()
+        except (OSError, RpcError, KeyError, ValueError) as error:
+            return record, [f"parity {workload.name}: poll groups: {type(error).__name__}: {error}"]
+        record["poll_groups"] = {name: dict({key: last[name][key] - served.get(name, {}).get(key, 0)
+                                             for key in last[name]}, lcore=lcores.get(name)) for name in sorted(last)}
         try:
             perf = perf_totals(tail(output, 1 << 20))
         except ValueError as error:

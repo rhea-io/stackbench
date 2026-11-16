@@ -50,8 +50,8 @@ NQN = "nqn.2016-06.io.spdk:stackbench"
 # framework_get_reactors and nvmf_get_stats; SPDK_MUX_STATS rewritten (by a rename) every 0.1 s.
 # FAKE_STACK_LCORES: the stack's EAL lcores (refused if not N, as nvmf_main.c); FAKE_CORRUPT: every
 # read returns a changed byte; FAKE_BLOCKS: the namespace's blocks; FAKE_ONE_OWNER: owner 0 accepts
-# every connection; FAKE_REACTORS: the reactors framework_get_reactors names; exit 0 on SIGINT, first
-# logging "utcp: owner i ended" for each owner i not in FAKE_OWNER_ENDS_MISSING (a list) with
+# every connection; FAKE_REACTORS: the reactors framework_get_reactors names (reactor i runs poll group i);
+# exit 0 on SIGINT, first logging "utcp: owner i ended" for each owner i not in FAKE_OWNER_ENDS_MISSING (a list) with
 # FAKE_OWNER_ENDS, and, with FAKE_HOLD and connections open, first answering nothing more for FAKE_HOLD
 # seconds while it keeps them open (a target that ends none of them before the client gives up). The
 # RPC socket replaces a stale one, as SPDK's does.
@@ -98,7 +98,8 @@ FAKE_TARGET = textwrap.dedent(f'''\
                                                           trsvcid=listen["trsvcid"])])]
         if method == "framework_get_reactors":
             reactors = int(os.environ.get("FAKE_REACTORS", owners))
-            return dict(tick_rate=1, reactors=[dict(lcore=i) for i in range(reactors)])
+            return dict(tick_rate=1, reactors=[dict(lcore=i, lw_threads=[dict(name=g["name"]) for g in groups[i:i + 1]])
+                                               for i in range(reactors)])
         if method == "nvmf_get_stats":
             with lock:
                 return dict(tick_rate=1, poll_groups=[dict(g) for g in groups])
@@ -1121,8 +1122,14 @@ class MeasureTest(unittest.TestCase):
                 patch.object(load, "bounded", side_effect=self.bounded), \
                 patch.dict(type(GUEST).parity.__globals__, PROC_STAT=self.stat), \
                 patch.object(guest_module.PollGroups, "read", return_value={"g0": dict(io_qpairs=1,
-                                                                                         completed_nvme_io=5)}):
+                                                                                         completed_nvme_io=5)}), \
+                patch.dict(type(GUEST).measure.__globals__, rpc=self.rpc):
             return GUEST.measure(self.ctx)
+
+    def rpc(self, path, method, params=None, timeout=10.0):
+        if method != "framework_get_reactors":
+            raise OSError(f"{method}: no target here")
+        return dict(reactors=[dict(lcore=0, lw_threads=[dict(name="app_thread"), dict(name="g0")])])
 
     def test_verify_sweep_and_parity(self):
         self.assertEqual(self.run_measure(), [])
@@ -1163,6 +1170,8 @@ class MeasureTest(unittest.TestCase):
         bounds = self.fields["client_bound"]
         self.assertEqual(len(bounds), 15)
         self.assertEqual({(b["mode"], b["lower_bound"]) for b in bounds}, {("closed-loop", None), ("poisson", None)})
+        # where perf's queues were placed: each poll group over its run, with its reactor's lcore
+        self.assertEqual(first["poll_groups"], {"g0": dict(io_qpairs=0, completed_nvme_io=0, lcore=0)})
         self.assertEqual(first["perf"]["total"]["iops"], 234446.83)
         self.assertAlmostEqual(first["ratio"]["iops"], 200000.0 / 234446.83)
         self.assertAlmostEqual(first["ratio"]["mean_latency"], 100.0 / 136.46)
@@ -1453,6 +1462,9 @@ class WholeCaseTest(unittest.TestCase):
                                                                       "nvmf_tgt_poll_group_001"])
         self.assertEqual([p["workload"] for p in results["parity"]], list(HOST.load_workloads))
         self.assertTrue(all(p["perf"]["total"]["iops"] == 234446.83 and p["ratio"] for p in results["parity"]))
+        # each poll group over perf's run, with its reactor's lcore
+        self.assertEqual({name: group["lcore"] for name, group in results["parity"][0]["poll_groups"].items()},
+                         {"nvmf_tgt_poll_group_000": 0, "nvmf_tgt_poll_group_001": 1})
         # the fake root's CPUs never tick; the Observer marked every closed loop, the fake Xylem's CPUs idle
         self.assertTrue(all(set(p["client"]["busy"].values()) == {None} for p in results["parity"]))
         self.assertEqual({p["xylem"]["lower_bound"] for p in results["parity"]}, {False})
