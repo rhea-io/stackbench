@@ -257,7 +257,8 @@ class FakeGuest(guest_case.System):
             self.counter += self.counters_step
             n = self.counter
             return "".join(f"{name} {n} 0.0\n" for name in ("TcpInSegs", "TcpOutSegs", "TcpRetransSegs",
-                                                             "TcpExtDelayedACKs"))
+                                                             "TcpExtDelayedACKs", "TcpExtTCPOrigDataSent",
+                                                             "TcpExtTCPAutoCorking"))
         return ""
 
     def status(self, argv, name="command", seconds=30):

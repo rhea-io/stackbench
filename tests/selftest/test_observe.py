@@ -59,6 +59,14 @@ TcpRetransSegs                  0         0.0
 TcpExtDelayedACKs               3         0.0
 TcpExtTCPPureAcks               {i}         0.0
 """
+# The server namespace's nstat on a linux case (every counter shown, -z).
+SERVER_NSTAT = """#kernel
+TcpInSegs                       {i}         0.0
+TcpOutSegs                      {o}         0.0
+TcpRetransSegs                  {r}         0.0
+TcpExtTCPOrigDataSent           {d}         0.0
+TcpExtTCPAutoCorking            {c}         0.0
+"""
 # The colocation and switch marks of a point without an owner thread.
 UNOWNED = dict(colocated_ns_per_request=None, owner_involuntary_switches_per_second=None,
                owner_involuntary_switches_per_request=None)
@@ -213,26 +221,30 @@ class ConnectionsTest(unittest.TestCase):
 
 class FakeSystem:
     """case.System's side for Observer under the guest `root`: ss's output is `ss`, its exit
-    `code`; a `slow` ss outlives its bound; nstat shows `tcp` (TcpInSegs, TcpOutSegs)."""
+    `code`; a `slow` ss outlives its bound; nstat shows `tcp` (TcpInSegs, TcpOutSegs), and in the server's
+    namespace `server_tcp` (SERVER_NSTAT's i, o, r, d, c)."""
 
     def __init__(self, root, pids, ss=SS, code=0, slow=False):
         self.root, self.proc, self.pids = Path(root), Path(root) / "proc", pids
         self.ss_text, self.code, self.slow = ss, code, slow
         self.started, self.signals, self.calls = [], [], []
         self.tcp = [100, 200]
+        self.server_tcp = dict(i=200, o=100, r=0, d=90, c=5)
 
     def path(self, text):
         return self.root / text.lstrip("/")
 
     def call(self, argv, name, seconds):
         self.calls.append((name, argv))
+        if "-server-nstat-" in name:
+            return SERVER_NSTAT.format(**self.server_tcp)
         return NSTAT.format(i=self.tcp[0], o=self.tcp[1])
 
     def session_pids(self, proc):
         return list(self.pids)
 
     def in_namespace(self, namespace, argv):
-        return ["ip", "netns", "exec", namespace, *argv]
+        return ["ip", "netns", "exec", namespace, *argv] if namespace else list(argv)
 
     def pinned(self, cpus, argv):
         return ["taskset", "-c", stacks.cpu_list(cpus), *argv]
@@ -450,6 +462,70 @@ class HooksTest(unittest.TestCase):
         self.assertNotIn("owners", connections)
         self.assertEqual(observer.placements, {})
         json.dumps(fields)
+
+    def test_a_linux_server_namespaces_tcp_counters_of_a_window(self):
+        # the server on the guest kernel's TCP, in the root namespace: its nstat there too, at both boundaries
+        system = FakeSystem(self.tmp, [7])
+        self.ctx.native = dict(stack="linux", namespace=None)
+
+        def during():
+            system.server_tcp = dict(i=1200, o=2100, r=3, d=1590, c=405)
+        observer, (fields, problems) = self.observe(system, during=during)
+        self.assertEqual(problems, [])
+        nstat = ["taskset", "-c", "16", "nstat", "-a", "-s", "-z"]
+        self.assertEqual(system.calls, [call for phase in ("begin", "end")
+                                        for call in ((f"w-nstat-{phase}", ["ip", "netns", "exec", "client-ns", *nstat]),
+                                                     (f"w-server-nstat-{phase}", nstat))])
+        self.assertEqual((fields["server_tcp"]["namespace"], fields["server_tcp_unknown"]), (None, None))
+        counters = fields["server_tcp"]["counters"]
+        self.assertEqual({name: counters[name] for name in observe.SERVER_NSTAT_REQUIRED},
+                         dict(TcpOutSegs=2000, TcpRetransSegs=3, TcpExtTCPOrigDataSent=1500, TcpExtTCPAutoCorking=400))
+        # the client's are its own namespace's
+        self.assertEqual(fields["client_tcp"]["counters"]["TcpOutSegs"], 0)
+        observer.complete(fields, dict(completed=500, concurrency=1, connections=1, load_threads=LOAD,
+                                       mode="closed-loop"))
+        self.assertEqual(fields["server_tcp"]["per_request"],
+                         dict(TcpOutSegs=4.0, TcpRetransSegs=0.006, TcpExtTCPOrigDataSent=3.0,
+                              TcpExtTCPAutoCorking=0.8))
+        observer.complete(fields, dict(completed=0, concurrency=1, connections=1, load_threads=LOAD, mode="poisson"))
+        self.assertEqual(fields["server_tcp"]["per_request"], dict.fromkeys(observe.SERVER_NSTAT_REQUIRED))
+        json.dumps(fields)
+
+    def test_the_server_namespaces_counters_are_checked(self):
+        # (negative controls) an nstat without a required counter is refused; a counter that went back is a
+        # problem of the window
+        system = FakeSystem(self.tmp, [7])
+        self.ctx.native = dict(stack="linux", namespace=None)
+        with self.assertRaisesRegex(Failure, r"nstat shows no \['TcpExtTCPAutoCorking'\]"):
+            observe.nstat(SERVER_NSTAT.format(i=1, o=1, r=0, d=1, c=0).replace("TcpExtTCPAutoCorking", "TcpExtX"),
+                          observe.SERVER_NSTAT_REQUIRED)
+        # the client's nstat need not show them
+        self.assertNotIn("TcpExtTCPAutoCorking", observe.nstat(NSTAT.format(i=1, o=1)))
+
+        def during():
+            system.server_tcp = dict(system.server_tcp, o=90)
+        _, (fields, problems) = self.observe(system, during=during)
+        self.assertEqual(problems, ["server nstat TcpOutSegs went back by 10"])
+        self.assertEqual(fields["server_tcp"]["counters"]["TcpOutSegs"], -10)
+
+    def test_no_server_tcp_counters_off_the_kernels_tcp(self):
+        # ntcp (or any userspace stack) and a case naming no stack: no nstat in the server's namespace, the
+        # reason recorded instead
+        for native, why in ((dict(stack="ntcp", namespace=None),
+                             "the server runs on ntcp's TCP, not the guest kernel's: nstat does not count it"),
+                            (dict(stack="mtcp", namespace="mtcp-ns"),
+                             "the server runs on mtcp's TCP, not the guest kernel's: nstat does not count it"),
+                            ({}, "the case names no stack")):
+            with self.subTest(native=native):
+                system = FakeSystem(self.tmp, [7])
+                self.ctx.native = native
+                observer, (fields, problems) = self.observe(system)
+                self.assertEqual(problems, [])
+                self.assertEqual([name for name, _ in system.calls], ["w-nstat-begin", "w-nstat-end"])
+                self.assertEqual((fields["server_tcp"], fields["server_tcp_unknown"]), (None, why))
+                observer.complete(fields, dict(completed=5, concurrency=1, connections=1, load_threads=LOAD,
+                                               mode="poisson"))
+                self.assertIsNone(fields["server_tcp"])
 
     def test_the_servers_cpu_time_per_request(self):
         # user, system, irq and softirq ticks of every server CPU, the target ones among them; not nice, idle,

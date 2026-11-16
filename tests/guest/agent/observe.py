@@ -7,9 +7,13 @@ schedstat run and wait times of every thread of the server's processes (its sess
 comm, last CPU and affinity; the /proc/stat ticks and, where /proc/schedstat has them, the
 run and wait times of each server CPU (stacks.roles target and server) and peer CPU; the
 client namespace's TCP counters (nstat) and the client VF's IRQs (affinity, interrupts per
-CPU); all as deltas. Threads that appeared or disappeared in the window are listed. Once
-inside the window, SS_DELAY_SECONDS after it begins, one bounded `ss` in the client
-namespace records the established connections to the server address. On a stack that keeps
+CPU); all as deltas. Where the server runs on the guest kernel's TCP (stacks.KERNEL_SOCKETS: linux),
+the server namespace's TCP counters too (nstat in the stack's namespace, SERVER_NSTAT_REQUIRED among
+them; with the point, those per completed request), as "server_tcp"; on any other stack nstat does not
+count the server's TCP, and "server_tcp" is None with the reason in "server_tcp_unknown". Threads that
+appeared or disappeared in the window are listed. Once inside the window, SS_DELAY_SECONDS after it
+begins, one bounded `ss` in the client namespace records the established connections to the server
+address. On a stack that keeps
 a status file (ntcp) each connection gets the owner its flow belongs to
 (stacks.native.flow_owner), where the status tells. With the point: the TCP segments per
 completed request, and how busy each load CPU (each of the point's load threads' CPUs, its
@@ -115,6 +119,10 @@ NSTAT_SECONDS = 10
 # and those counted per completed request.
 NSTAT_REQUIRED = ("TcpInSegs", "TcpOutSegs", "TcpRetransSegs", "TcpExtDelayedACKs")
 PER_REQUEST = ("TcpInSegs", "TcpOutSegs", "TcpRetransSegs")
+# Server TCP counters nstat must show where the server runs on the guest kernel's TCP, each also counted per
+# completed request: the segments it sent and retransmitted, those of them carrying new data, and the sends
+# Linux held back to cork small writes while earlier data sat in the qdisc or the driver (tcp_should_autocork).
+SERVER_NSTAT_REQUIRED = ("TcpOutSegs", "TcpRetransSegs", "TcpExtTCPOrigDataSent", "TcpExtTCPAutoCorking")
 # The /proc/stat fields of a server CPU's time that count in the server's CPU time per request.
 SERVER_CPU_FIELDS = ("user", "system", "irq", "softirq")
 # The busy fraction of a load CPU that marks its window client_bound.
@@ -181,8 +189,8 @@ def schedstat(text):
     return version, found
 
 
-def nstat(text):
-    """`nstat -a -s -z` output `text`: {counter: value}."""
+def nstat(text, required=NSTAT_REQUIRED):
+    """`nstat -a -s -z` output `text`: {counter: value}, which must show every one of `required`."""
     found = {}
     for line in text.splitlines():
         if not line.strip() or line.startswith("#"):
@@ -190,7 +198,7 @@ def nstat(text):
         words = line.split()
         require(len(words) >= 2 and words[1].isdecimal(), f"nstat: unreadable line {line!r}")
         found[words[0]] = int(words[1])
-    missing = [name for name in NSTAT_REQUIRED if name not in found]
+    missing = [name for name in required if name not in found]
     require(not missing, f"nstat shows no {missing}")
     return found
 
@@ -405,6 +413,15 @@ class Observer(load.StackHook):
         """`argv` in the client namespace on the observer CPU."""
         return self.system.in_namespace(ctx.client_namespace, self.system.pinned(ctx.cpus["observer"], list(argv)))
 
+    def server_nstat(self, ctx, window, phase):
+        """The server namespace's nstat counters (SERVER_NSTAT_REQUIRED among them), None where nstat does
+        not count the server's TCP (server_tcp_unknown())."""
+        if server_tcp_unknown(ctx) is not None:
+            return None
+        argv = self.system.in_namespace(ctx.native.get("namespace"),
+                                        self.system.pinned(ctx.cpus["observer"], list(NSTAT)))
+        return nstat(self.system.call(argv, f"{window}-server-nstat-{phase}", NSTAT_SECONDS), SERVER_NSTAT_REQUIRED)
+
     def sample(self, ctx, window, phase):
         cpus = sorted(set(ctx.cpus["target"]) | set(ctx.cpus["server"]) | set(ctx.cpus["peer"]))
         started = time.monotonic()
@@ -416,11 +433,12 @@ class Observer(load.StackHook):
             record["affinity"] = self.system.path(f"/proc/irq/{irq}/smp_affinity_list").read_text().strip()
         found = threads(self.system.proc, self.system.session_pids(ctx.server.proc))
         counters = nstat(self.system.call(self.observer_argv(ctx, NSTAT), f"{window}-nstat-{phase}", NSTAT_SECONDS))
+        server = self.server_nstat(ctx, window, phase)
         return dict(monotonic=started, cpus=cpu_times(stat, cpus), schedstat_version=version,
                     schedstat=None if schedstats is None else {cpu: schedstats[cpu] for cpu in cpus
                                                                if require(cpu in schedstats, f"/proc/schedstat has no "
                                                                           f"cpu{cpu}") is None},
-                    irqs=irqs, threads=found, nstat=counters)
+                    irqs=irqs, threads=found, nstat=counters, server_nstat=server)
 
     def begin(self, ctx, window):
         output = Path(ctx.work) / f"{window}-ss.txt"
@@ -475,17 +493,22 @@ class Observer(load.StackHook):
             record.update(owners=owners, owners_unknown=why)
             self.placements[window] = owners, why
         counters = deltas(before["nstat"], after["nstat"], "client nstat", None, problems)
+        server_unknown = server_tcp_unknown(ctx)
+        server_tcp = None if server_unknown else dict(
+            namespace=ctx.native.get("namespace"),
+            counters=deltas(before["server_nstat"], after["server_nstat"], "server nstat", None, problems))
         fields = dict(seconds=round(after["monotonic"] - before["monotonic"], 6),
                       clock_ticks_per_second=os.sysconf("SC_CLK_TCK"), schedstat_version=after["schedstat_version"],
                       cpus=cpus, threads=thread_deltas(before["threads"], after["threads"]), connections=record,
-                      client_irqs=irqs, client_tcp=dict(counters=counters), client=dict(peer=list(ctx.cpus["peer"])),
+                      client_irqs=irqs, client_tcp=dict(counters=counters), server_tcp=server_tcp,
+                      server_tcp_unknown=server_unknown, client=dict(peer=list(ctx.cpus["peer"])),
                       server=dict(cpus=list(ctx.cpus["server"]), target=list(ctx.cpus["target"])))
         return fields, problems
 
     def complete(self, fields, point):
-        """The client's TCP segments per completed request and the busy fraction of each load CPU;
-        in a closed loop, one at least CLIENT_BOUND busy marks the point client_bound, a deviation
-        of its window. An open loop's point is not marked so (client bound None, no threshold).
+        """The client's TCP segments per completed request, the server's SERVER_NSTAT_REQUIRED counts per
+        completed request where recorded, and the busy fraction of each load CPU; in a closed loop, one at
+        least CLIENT_BOUND busy marks the point client_bound, a deviation of its window. An open loop's point is not marked so (client bound None, no threshold).
         Either's placement marks are placed()'s, its server_cpu_us_per_request server_cpu()'s, its
         colocated_ns_per_request colocation()'s and its owner_involuntary_switches_per_second and
         _per_request switches()'s."""
@@ -493,6 +516,10 @@ class Observer(load.StackHook):
         counters = fields["client_tcp"]["counters"]
         fields["client_tcp"]["per_request"] = {name: counters[name] / completed if completed else None
                                                for name in PER_REQUEST}
+        if fields["server_tcp"] is not None:
+            server = fields["server_tcp"]["counters"]
+            fields["server_tcp"]["per_request"] = {name: server[name] / completed if completed else None
+                                                   for name in SERVER_NSTAT_REQUIRED}
         fields["server_cpu"] = server_cpu(fields, completed)
         fields["colocation"] = colocation(fields, completed)
         fields["switches"] = switches(fields, completed)
@@ -633,6 +660,17 @@ def placed(fields, point):
         record.update(connections=own, agrees=agrees, flags=flags)
         marks.update(placement_connections=own["signature"], placement_agrees=agrees)
     return record, marks
+
+
+def server_tcp_unknown(ctx):
+    """Why the server namespace's nstat does not count the server's TCP: None where the server runs on the
+    guest kernel's (stacks.KERNEL_SOCKETS)."""
+    stack = ctx.native.get("stack")
+    if stack in stacks.KERNEL_SOCKETS:
+        return None
+    if stack is None:
+        return "the case names no stack"
+    return f"the server runs on {stack}'s TCP, not the guest kernel's: nstat does not count it"
 
 
 def deltas(before, after, name, owner, problems):
