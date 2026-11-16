@@ -355,6 +355,14 @@ impl<P: PacketIo> PacketIo for Stamped<P> {
     fn device_counters(&self) -> ntcp_io::DeviceCounters {
         self.0.device_counters()
     }
+    // Its device's completion, which autocorking asks (ntcp aa41627): a
+    // wrapper that answered the default (Synchronous) would never hold.
+    fn tx_completion(&self) -> ntcp_io::TxCompletion {
+        self.0.tx_completion()
+    }
+    fn tx_submissions_completed(&self) -> u64 {
+        self.0.tx_submissions_completed()
+    }
     fn timestamp_capabilities(&self) -> ntcp_io::TimestampCapabilities {
         ntcp_io::TimestampCapabilities {
             rx_hardware: true,
@@ -391,5 +399,68 @@ impl<P: Backend> Backend for Stamped<P> {
             supported: true,
             queue_enabled: Some(true),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ntcp_io::TxCompletion;
+
+    /// A device that completes what it transmits as `completion` says:
+    /// NextPoll as DPDK's PMD, Counter as an AF_XDP completion ring.
+    struct Device {
+        completion: TxCompletion,
+        completed: u64,
+    }
+
+    impl PacketIo for Device {
+        fn layer(&self) -> PacketLayer {
+            PacketLayer::Ip
+        }
+        fn receive(&mut self, _: &mut [u8]) -> io::Result<Option<usize>> {
+            Ok(None)
+        }
+        fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> {
+            Ok(TxOutcome::Submitted)
+        }
+        fn tx_completion(&self) -> TxCompletion {
+            self.completion
+        }
+        fn tx_submissions_completed(&self) -> u64 {
+            self.completed
+        }
+    }
+
+    #[cfg(feature = "dpdk")]
+    #[test]
+    fn stamped_reports_its_inner_devices_tx_completion() {
+        for completion in [
+            TxCompletion::NextPoll,
+            TxCompletion::Counter,
+            TxCompletion::Synchronous,
+        ] {
+            let stamped = Stamped(Device {
+                completion,
+                completed: 7,
+            });
+            assert_eq!(stamped.tx_completion(), completion);
+            assert_eq!(stamped.tx_submissions_completed(), 7);
+        }
+        // Over the loopback link (the diagnostic's own use) it stays
+        // synchronous.
+        let (a, _b) = UnixDatagram::pair().unwrap();
+        assert_eq!(Stamped(Wire(a)).tx_completion(), TxCompletion::Synchronous);
+    }
+
+    /// The loopback link's ends copy each packet into the kernel's socket
+    /// at send: done when transmit returns, so autocorking never holds on
+    /// them.
+    #[test]
+    fn the_loopback_links_ends_complete_synchronously() {
+        let (a, b) = UnixDatagram::pair().unwrap();
+        assert_eq!(Wire(a).tx_completion(), TxCompletion::Synchronous);
+        let hub = Hub::new(vec![b]).unwrap();
+        assert_eq!(hub.tx_completion(), TxCompletion::Synchronous);
     }
 }
