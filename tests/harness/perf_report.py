@@ -9,7 +9,8 @@ one report per profile point (window W's alone with --window; --json writes the 
 (results.profiles: each window's point record and its perf record) and each profile's files in
 cases/<name>/<perf record's directory>/:
   perf-report.txt   perf report --stdio --no-children -g none -n --sort dso,sym: self samples per
-                    shared object and symbol of owner 0's CPU over the record's 10 s inside the
+                    shared object and symbol of the sampled owner's CPU (owner 0's, or the one the
+                    plugin chose: the perf record's owner and choice) over the record's 10 s inside the
                     load loop (parse_report()): of cycles where the guest had a hardware PMU, else
                     of cpu-clock (the perf record's `pmu` and `event_fallback` say which; the report
                     labels a fallback)

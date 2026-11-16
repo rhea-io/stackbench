@@ -18,7 +18,8 @@ mode once, sweeps WORKLOADS through the harness's Xylem load (load.py), each mea
 point placed by its connections per owner from the owners' statistics (SPDK_MUX_STATS names
 STATS_FILE in the work directory, rewritten every 500 ms; its admin queues counted beside the I/O
 queues: NvmeOwnerStats) and recorded with each poll group's I/O queues and completed I/O
-(PollGroups), then, per workload, runs spdk_nvmf_perf at the Xylem point of PARITY concurrency's
+(PollGroups); a profile window samples the owner whose poll groups hold the most of its I/O queues
+(qpair_owner), then, per workload, runs spdk_nvmf_perf at the Xylem point of PARITY concurrency's
 queues, depth, block size and mix and records both side by side (results' `parity`; no tolerance),
 on the same CPUs as that point's load threads, with their busy fraction over the run (spdk_nvmf_perf
 polls, so it marks no parity run client_bound: PERF_POLLS). The results' `client_bound` says per point
@@ -246,6 +247,31 @@ def served_groups(stats):
     """The poll groups (in their order) that completed I/O on an I/O queue pair."""
     return [index for index, group in enumerate(stats["poll_groups"])
             if group.get("io_qpairs", 0) > 0 and group.get("completed_nvme_io", 0) > 0]
+
+
+def thread_lcores(reactors):
+    """{SPDK thread name (a poll group's): the lcore of the reactor running it} of framework_get_reactors'
+    `reactors` (owner k runs on lcore k, lcores())."""
+    return {thread["name"]: reactor["lcore"] for reactor in reactors for thread in reactor["lw_threads"]}
+
+
+def qpair_owner(reactors, stats):
+    """The owner a profile window samples (Context.profile_owner), from framework_get_reactors' `reactors`
+    (each lcore's lw_threads: where each poll group runs) and nvmf_get_stats' `stats`: the lcore (owner k
+    runs on lcore k, lcores()) whose poll groups hold the most I/O queue pairs now (current_io_qpairs; the
+    lowest lcore of a tie), and how it chose: each owner's I/O queue pairs and each poll group's lcore."""
+    where = thread_lcores(reactors)
+    qpairs = {lcore: 0 for lcore in where.values()}
+    for group in stats["poll_groups"]:
+        if group["name"] not in where:
+            raise ValueError(f"poll group {group['name']!r} runs on no reactor framework_get_reactors names")
+        qpairs[where[group["name"]]] += group["current_io_qpairs"]
+    if not any(qpairs.values()):
+        raise ValueError("no poll group holds an I/O queue pair")
+    owner = min(qpairs, key=lambda lcore: (-qpairs[lcore], lcore))
+    groups = {group["name"]: where[group["name"]] for group in stats["poll_groups"]}
+    return owner, dict(by="current_io_qpairs", io_qpairs={str(k): v for k, v in sorted(qpairs.items())},
+                       poll_groups=groups)
 
 
 def gate_problems(gate, owners):
@@ -1073,6 +1099,10 @@ class Spdk(GuestPlugin):
             return problems
         ctx.measure_results(verify=record)
         found = workloads(ctx.config)
+        seconds = ctx.config["seconds"]["rpc"]
+        ctx.profile_owner = lambda: qpair_owner(
+            rpc(ctx.spdk_rpc, "framework_get_reactors", timeout=seconds)["reactors"],
+            rpc(ctx.spdk_rpc, "nvmf_get_stats", timeout=seconds))
         # first: it marks the placement the Observer's stands beside
         sweep = load.Sweep(ctx, "spdk", ctx.config["port"],
                            [NvmeOwnerStats(ctx.work / STATS_FILE),

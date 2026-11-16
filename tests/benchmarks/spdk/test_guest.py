@@ -1229,6 +1229,41 @@ class MeasureTest(unittest.TestCase):
         self.assertIn("nvmf_get_stats", problems[0])
 
 
+    def test_the_profiled_owner_holds_the_most_io_queues_now(self):
+        # SPDK v23.05's framework_get_reactors and nvmf_get_stats: poll group k need not run on lcore k
+        reactors = [dict(lcore=lcore, lw_threads=[dict(name="app_thread", id=1)] * (lcore == 0)
+                         + [dict(name=f"nvmf_tgt_poll_group_{(lcore - 1) % 4}", id=lcore + 2)]) for lcore in range(4)]
+        stats = dict(tick_rate=1, poll_groups=[dict(name=f"nvmf_tgt_poll_group_{g}", io_qpairs=9, current_io_qpairs=q,
+                                                    completed_nvme_io=5) for g, q in enumerate((0, 1, 0, 1))])
+        owner, choice = guest_module.qpair_owner(reactors, stats)
+        # a tie: the lowest lcore (poll group 3 runs on lcore 0, poll group 1 on lcore 2)
+        self.assertEqual((owner, choice["io_qpairs"]), (0, {"0": 1, "1": 0, "2": 1, "3": 0}))
+        self.assertEqual((choice["by"], choice["poll_groups"]["nvmf_tgt_poll_group_1"]), ("current_io_qpairs", 2))
+        stats["poll_groups"][0]["current_io_qpairs"] = 2
+        self.assertEqual(guest_module.qpair_owner(reactors, stats)[0], 1)
+        for group in stats["poll_groups"]:
+            group["current_io_qpairs"] = 0
+        with self.assertRaisesRegex(ValueError, "no poll group holds an I/O queue pair"):
+            guest_module.qpair_owner(reactors, stats)
+        with self.assertRaisesRegex(ValueError, "nvmf_tgt_poll_group_3' runs on no reactor"):
+            guest_module.qpair_owner(reactors[1:], stats)
+
+    def test_the_sweep_lets_a_profile_window_choose_the_owner_over_rpc(self):
+        self.assertEqual(self.run_measure(), [])
+        calls = []
+
+        def answer(path, method, params=None, timeout=10.0):
+            calls.append((path, method, timeout))
+            if method == "framework_get_reactors":
+                return dict(reactors=[dict(lcore=0, lw_threads=[dict(name="g0")])])
+            return dict(poll_groups=[dict(name="g0", current_io_qpairs=2)])
+        with patch.dict(type(GUEST).measure.__globals__, rpc=answer):
+            self.assertEqual(self.ctx.profile_owner()[0], 0)
+        seconds = self.ctx.config["seconds"]["rpc"]
+        self.assertEqual(calls, [(self.tmp / "rpc.sock", "framework_get_reactors", seconds),
+                                 (self.tmp / "rpc.sock", "nvmf_get_stats", seconds)])
+
+
 class WholeCaseTest(unittest.TestCase):
     """The guest's real case phase with the fake target, perf and guest root."""
 

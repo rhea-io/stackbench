@@ -14,7 +14,8 @@ A profile point's window (plugin.Context.profile_window, load.Sweep) gets a
 WindowProfile instead: from the observer CPU, perf stat of every owner's CPU until
 stopped right after the window's run, and a bounded perf record of call graphs on one
 owner's CPU inside the window's load loop (sampling cycles where the guest has a
-hardware PMU, else cpu-clock, labelled a fallback); then perf report's self samples per
+hardware PMU, else cpu-clock, labelled a fallback; the owner given, or the one a
+plugin's choice names once the window's connections are up); then perf report's self samples per
 symbol (harness/perf_report.py reads what it writes) and the record kept, gzipped, for
 call graphs on demand: no perf script, no inferno.
 
@@ -28,6 +29,7 @@ from pathlib import Path
 import re
 import shutil
 import struct
+import threading
 import time
 
 import perf_report
@@ -200,6 +202,12 @@ PMU_DEVICE = "sys/bus/event_source/devices/cpu"
 # (sig_atexit), so it dies by the signal (Popen's -SIGINT); a shell between would report 128 + SIGINT.
 WINDOW_START_SECONDS = 1.0
 STOPPED_BY_SIGINT = (-SIGINT, 128 + SIGINT)
+# A profile whose owner is chosen (WindowProfile `choose`: e.g. where SPDK placed the window's I/O queue pairs,
+# known only once Xylem connected) records every owner's CPU, asks choose() WINDOW_CHOOSE_SECONDS after perf
+# stat started, from a thread of its own (which starts no process: the agent's Commands start them from its main
+# thread only), and reports the chosen owner's CPU alone (perf report --cpu). Its record holds about one owner's
+# samples per owner CPU.
+WINDOW_CHOOSE_SECONDS = 3.0
 # perf report's flat table of the samples (self time per shared object and symbol, sample counts),
 # and its samples per thread; no call graphs (none is unwound).
 REPORT_ARGS = ("--stdio", "--no-children", "-g", "none", "-n", "--percent-limit", "0")
@@ -319,7 +327,10 @@ class WindowProfile:
     both from the observer CPUs `observer`, started by start(); report() writes WINDOW_FILES (but stat
     without a PMU) under `directory`. `work` is a scratch directory for perf's raw data, `executable` the
     server's executable name (its samples' shared object) and `binary` its path, `place` where `directory`
-    is in the case's results (the record's `directory`, e.g. profile/<window>).
+    is in the case's results (the record's `directory`, e.g. profile/<window>). With `choose` (and owner None),
+    perf record samples every owner's CPU and the reports are of the owner choose() names (returning (owner,
+    how it chose: a dict, the record's `choice`)), asked WINDOW_CHOOSE_SECONDS after start() from a thread of
+    its own; its failure fails stop().
 
     Symbols must resolve, or the profile fails: start() checks that the kernel shows its symbols' addresses
     (kptr_restrict) and that the server's executable has a SYMBOL_TABLE and gives perf the vDSO (VDSO_CACHE),
@@ -327,11 +338,16 @@ class WindowProfile:
     perf_report.UNRESOLVED_LIMIT percent of the samples."""
 
     def __init__(self, system, observer, owner_cpus, owner, directory, work, executable, binary, place, perf=None,
-                 clock=time.time, sleep=time.sleep):
+                 clock=time.time, sleep=time.sleep, choose=None):
         self.system, self.observer = system, list(observer)
-        self.owner_cpus, self.owner = list(owner_cpus), owner
-        require(0 <= owner < len(self.owner_cpus), f"owner {owner} of {len(self.owner_cpus)} owners")
-        self.cpu = self.owner_cpus[owner]
+        self.owner_cpus, self.owner, self.choose = list(owner_cpus), owner, choose
+        if choose is None:
+            require(owner is not None and 0 <= owner < len(self.owner_cpus),
+                    f"owner {owner} of {len(self.owner_cpus)} owners")
+        else:
+            require(owner is None, f"owner {owner} given beside a choice of the owner")
+        self.cpu = None if owner is None else self.owner_cpus[owner]
+        self.chooser, self.choice_error = None, None
         require(not set(self.observer) & set(self.owner_cpus),
                 f"observer CPUs {self.observer} are owners' CPUs {self.owner_cpus}")
         self.directory, self.work, self.executable, self.place = Path(directory), Path(work), executable, place
@@ -362,9 +378,9 @@ class WindowProfile:
         cpus = ",".join(map(str, self.owner_cpus))
         stat = self.directory / WINDOW_FILES["stat"]
         argv = dict(record=self.system.pinned(self.observer, [
-            self.perf, "record", "-e", self.event, "-F", str(WINDOW_FREQUENCY), "-a", "-C", str(self.cpu),
-            "--call-graph", WINDOW_CALL_GRAPH, "-m", WINDOW_MMAP, "-k", WINDOW_CLOCK, "-N",
-            "-D", str(WINDOW_RECORD_DELAY_SECONDS * 1000), "-o", str(self.data), "--",
+            self.perf, "record", "-e", self.event, "-F", str(WINDOW_FREQUENCY), "-a", "-C",
+            cpus if self.choose else str(self.cpu), "--call-graph", WINDOW_CALL_GRAPH, "-m", WINDOW_MMAP,
+            "-k", WINDOW_CLOCK, "-N", "-D", str(WINDOW_RECORD_DELAY_SECONDS * 1000), "-o", str(self.data), "--",
             "sleep", str(WINDOW_RECORD_DELAY_SECONDS + WINDOW_RECORD_SECONDS)]))
         if self.pmu["available"]:
             argv["stat"] = self.system.pinned(self.observer, [
@@ -381,21 +397,45 @@ class WindowProfile:
                            vdso=dict(build_id=build_id, bytes=len(image), cache=VDSO_CACHE), argv=argv)
         # perf stat's intervals count from its start (CLOCK_REALTIME just before it).
         self.record["stat_started"] = self.clock()
+        started = time.monotonic()
         for name in ("stat", "record"):
             if name in argv:
                 self.procs[name] = self.system.start(argv[name], f"perf-{name}")
-        self.ends = time.monotonic() + WINDOW_RECORD_DELAY_SECONDS + WINDOW_RECORD_SECONDS
+        self.ends = started + WINDOW_RECORD_DELAY_SECONDS + WINDOW_RECORD_SECONDS
+        if self.choose:
+            self.chooser = threading.Thread(target=self.chosen, args=(started,), daemon=True)
+            self.chooser.start()
         self.sleep(WINDOW_START_SECONDS)
         for name, (proc, log) in self.procs.items():
             require(proc.poll() is None, f"perf {name} exited ({proc.returncode}) as it started: "
                     f"{Path(log).read_text(errors='replace')[-2000:]}")
         return self
 
+    def chosen(self, started):
+        """The chooser thread: WINDOW_CHOOSE_SECONDS after perf stat started (monotonic `started`), the owner
+        choose() names, whose CPU the reports are of; a failure is kept for stop()."""
+        try:
+            self.sleep(max(0.0, started + WINDOW_CHOOSE_SECONDS - time.monotonic()))
+            owner, choice = self.choose()
+            require(type(owner) is int and 0 <= owner < len(self.owner_cpus),
+                    f"the chosen owner {owner!r} is none of {len(self.owner_cpus)} owners")
+            self.owner, self.cpu = owner, self.owner_cpus[owner]
+            self.record.update(owner=owner, cpu=self.cpu,
+                               choice=dict(choice, seconds=round(time.monotonic() - started, 3)))
+        except Exception as error:
+            self.choice_error = error
+
     def stop(self):
         """Right after the window's run: SIGINT to perf stat, which must still run and then exit as our
         SIGINT stopped it (STOPPED_BY_SIGINT), and perf record waited for (it ends by itself; it must
-        exit 0). If either did not, what perf recorded stays in the profile's directory (keep())."""
+        exit 0); an owner to report must have been chosen. If any did not, what perf recorded stays in the
+        profile's directory (keep())."""
         self.record["stopped"] = self.clock()
+        if self.chooser is not None:
+            self.chooser.join(PROFILE_WINDOW_STOP_SECONDS)
+            if self.chooser.is_alive():
+                self.choice_error = Failure(f"no owner chosen within {PROFILE_WINDOW_STOP_SECONDS} s of the "
+                                            "window's end")
         running = {name: proc.poll() is None for name, (proc, _) in self.procs.items()}
         if "stat" in self.procs:
             self.system.signal(self.procs["stat"][0], SIGINT)
@@ -404,7 +444,8 @@ class WindowProfile:
             left = max(0.0, self.ends - time.monotonic()) if name == "record" else 0.0
             codes[name] = self.system.wait(proc, left + PROFILE_WINDOW_STOP_SECONDS)
         self.record["exit_status"] = codes
-        failed = []
+        failed = [] if self.choice_error is None else [
+            f"choosing the owner failed: {type(self.choice_error).__name__}: {self.choice_error}"]
         for name, code in codes.items():
             log = Path(self.procs[name][1]).read_text(errors="replace")[-2000:]
             if name == "stat" and not running[name]:
@@ -446,8 +487,9 @@ class WindowProfile:
                 f"{start:.3f} to {end:.3f}")
         require(samples["last"] - samples["first"] >= WINDOW_RECORD_SECONDS - COVER_SECONDS,
                 f"perf sampled {samples['last'] - samples['first']:.3f} s, not {WINDOW_RECORD_SECONDS} s")
-        for name, argv in (("report", ["report", *REPORT_ARGS, "--sort", "dso,sym"]),
-                           ("threads", ["report", *REPORT_ARGS, "--sort", "pid"]),
+        only = ["--cpu", str(self.cpu)] if self.choose else []
+        for name, argv in (("report", ["report", *REPORT_ARGS, *only, "--sort", "dso,sym"]),
+                           ("threads", ["report", *REPORT_ARGS, *only, "--sort", "pid"]),
                            ("objects", ["buildid-list", "--with-hits"])):
             code, log = self.system.run([*perf, argv[0], "-i", str(self.data), *argv[1:]], f"perf-{name}",
                                         PROFILE_WINDOW_TOOL_SECONDS, stdout=files[name])

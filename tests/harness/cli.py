@@ -69,7 +69,8 @@ def parser(root=ROOT):
                        help="with --measure: after each measured case's sweep, run load workload W's POINT (fixed: "
                             "its --measure-open-loop-rps point; closed-loop-C: its closed loop at concurrency C, "
                             "also with --measure-points fixed) once more as a labelled extra window with perf on "
-                            "the stack's owner 0 CPU (call graphs) and every owner CPU (instructions, cycles), "
+                            "the stack's owner 0 CPU, or the owner its plugin chooses (call graphs), and every owner CPU "
+                            "(instructions, cycles), "
                             "each point in order; its guests boot with a virtual PMU")
     group.add_argument("--plan", action="store_true", help="print the plan and the time plan, run nothing")
     group.add_argument("--json", action="store_true", help="with --plan: the plan as JSON")

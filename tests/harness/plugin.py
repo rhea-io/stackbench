@@ -295,6 +295,9 @@ class Context:
         out       cases/<name>/ of --out; top: the top of --out; work: scratch
         server    the running server (proc, log) or None
         load_hook the load.StackHook (or list of them) of each measured window, or None
+        profile_owner  None (a profile window samples owner 0), or a callable the profile window
+                  calls once the window's connections are up: (owner it samples, a dict of how it
+                  chose; profiling.WindowProfile `choose`)
     Commands go through start/run (owned, bounded, logged under cases/<name>/guest/logs);
     whatever is still running when the case ends is killed with its session.
     With case["flamegraphs"], profile() records a flamegraph of the server.
@@ -307,6 +310,7 @@ class Context:
         self._runner = runner
         self.server = None
         self.load_hook = None
+        self.profile_owner = None
         for key, value in values.items():
             setattr(self, key, value)
 
@@ -370,7 +374,7 @@ class Context:
         """perf on the stack's owners during the measure window `name` (only with case["profile_point"],
         whose stack pins owner k to target CPU k, stacks.PINNED_OWNERS): from the observer CPU, perf stat of
         instructions and cycles on every owner's CPU and a bounded perf record of call graphs on owner 0's
-        inside the window's load loop, started now. Returns the running profiling.WindowProfile: stop() it
+        (or profile_owner's choice's) inside the window's load loop, started now. Returns the running profiling.WindowProfile: stop() it
         right after the window's run, then
         report(start, end) with the load loop's CLOCK_REALTIME boundaries, which writes its files under
         cases/<name>/profile/<window>/ and returns its record (within PROFILE_WINDOW_SECONDS)."""

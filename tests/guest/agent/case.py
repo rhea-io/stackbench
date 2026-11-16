@@ -77,7 +77,8 @@ SNAPSHOT_POLL = 0.02
 TAIL = 4000
 # The owner a profile window samples: owner 0, whose CPU target[0] its stack pins it to
 # (stacks.PINNED_OWNERS); the window's connections are new, so which owner gets most of them
-# is known only after it (its owner_stats and the ntcp counters say).
+# is known only after it (its owner_stats and the ntcp counters say), or once they are up to a
+# plugin that sets Context.profile_owner (profiling.WindowProfile `choose`).
 PROFILE_OWNER = 0
 PROFILE_DIRECTORY = "profile"
 
@@ -743,9 +744,10 @@ class CaseRunner:
         place = f"{PROFILE_DIRECTORY}/{name}"
         binary = profiling.executable_path(self.system.proc, self.ctx.server.pid)
         require(binary, f"the server's executable (pid {self.ctx.server.pid}) is unknown")
+        choose = self.ctx.profile_owner
         profile = profiling.WindowProfile(self.system, self.ctx.cpus["observer"], self.ctx.cpus["target"],
-                                          PROFILE_OWNER, self.out / "case" / place, self.work / "profiles" / name,
-                                          binary.name, binary, place)
+                                          None if choose else PROFILE_OWNER, self.out / "case" / place,
+                                          self.work / "profiles" / name, binary.name, binary, place, choose=choose)
         return profile.start()
 
     def wait(self, proc, seconds):

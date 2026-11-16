@@ -22,7 +22,7 @@ from selftest.support import FakeGuest, guest_root, spec
 
 from harness import load, measure, perf_report, plan as planning
 from harness.plugin import (PROFILE_WINDOW_SECONDS, PROFILE_WINDOW_STOP_SECONDS, PROFILE_WINDOW_TOOL_SECONDS,
-                            Budget, HostPlugin, Variant)
+                            Budget, Context, HostPlugin, Variant)
 from harness.process import Failure
 from harness.vm import VmSpec, qemu_argv
 import case as guest_case
@@ -398,7 +398,7 @@ class WindowProfileTest(unittest.TestCase):
         fake_self(self.root)
 
     def profile(self, pmu=True, report="mtd-dwarf-report.txt", record_status=0, stat_status="signal:2",
-                sampled=GUEST_VDSO_BUILD_ID):
+                sampled=GUEST_VDSO_BUILD_ID, choose=None):
         if pmu:
             caps = self.root / profiling.PMU_DEVICE / "caps"
             caps.mkdir(parents=True)
@@ -408,9 +408,9 @@ class WindowProfileTest(unittest.TestCase):
                                          report=report, record_status=record_status, stat_status=stat_status,
                                          vdso=GUEST_VDSO_BUILD_ID, sampled=sampled))
         perf.chmod(0o755)
-        return profiling.WindowProfile(self.system, [16], [0, 1, 2, 3], 0, self.tmp / "out/profile/w",
-                                       self.tmp / "work", "mtd", self.binary, "profile/w", perf=str(perf),
-                                       sleep=lambda s: None)
+        return profiling.WindowProfile(self.system, [16], [4, 5, 6, 7] if choose else [0, 1, 2, 3],
+                                       None if choose else 0, self.tmp / "out/profile/w", self.tmp / "work", "mtd",
+                                       self.binary, "profile/w", perf=str(perf), sleep=lambda s: None, choose=choose)
 
     def test_a_bounded_record_inside_the_load_loop_then_its_self_samples(self):
         profile = self.profile().start()
@@ -583,6 +583,41 @@ class WindowProfileTest(unittest.TestCase):
             self.profile().start()
         self.assertFalse((self.tmp / "argv/record").exists())
 
+    def test_a_chosen_owner_is_reported_from_a_record_of_every_owner(self):
+        asked = []
+        profile = self.profile(choose=lambda: (asked.append(1), (2, dict(by="test")))[1]).start()
+        time.sleep(0.3)
+        profile.stop()
+        with patch.object(self.system, "run", wraps=self.system.run) as run:
+            record = profile.report(*LOOP)
+        self.assertEqual((self.tmp / "argv/record").read_text().split()[5:8], ["-a", "-C", "4,5,6,7"])
+        reports = [argv for (argv, name, *_), _ in run.call_args_list if name in ("perf-report", "perf-threads")]
+        self.assertEqual([argv[argv.index("--cpu") + 1] for argv in reports], ["6", "6"])
+        self.assertEqual((record["owner"], record["cpu"], record["choice"]["by"], len(asked)), (2, 6, "test", 1))
+        self.assertLess(record["choice"]["seconds"], 1)
+        self.assertEqual(record["exit_status"], dict(stat=-2, record=0))
+        # a given owner's reports are of its record alone
+        shutil.rmtree(self.root / profiling.PMU_DEVICE)
+        profile = self.profile().start()
+        profile.stop()
+        with patch.object(self.system, "run", wraps=self.system.run) as run:
+            profile.report(*LOOP)
+        self.assertFalse(any("--cpu" in argv for (argv, *_), _ in run.call_args_list))
+
+    def test_a_failed_choice_fails_the_profile(self):
+        def fails():
+            raise ValueError("no poll group holds an I/O queue pair")
+        for choose, message in ((fails, "ValueError: no poll group holds an I/O queue pair"),
+                                (lambda: (4, {}), "the chosen owner 4 is none of 4 owners")):
+            profile = self.profile(choose=choose).start()
+            time.sleep(0.3)
+            with self.assertRaisesRegex(Exception, "^choosing the owner failed: .*" + message):
+                profile.stop()
+            shutil.rmtree(self.root / profiling.PMU_DEVICE)
+        with self.assertRaisesRegex(Exception, "owner 0 given beside a choice"):
+            profiling.WindowProfile(self.system, [16], [0], 0, self.tmp, self.tmp, "mtd", self.binary, "p",
+                                    choose=lambda: (0, {}))
+
     def test_the_observer_must_not_be_an_owner(self):
         with self.assertRaisesRegex(Exception, "are owners' CPUs"):
             profiling.WindowProfile(self.system, [0], [0, 1], 0, self.tmp, self.tmp, "mtd", self.binary, "p")
@@ -598,6 +633,8 @@ class WindowProfileTest(unittest.TestCase):
 class CaseTest(unittest.TestCase):
     def test_the_profiled_owner_is_owner_0(self):
         self.assertEqual(guest_case.PROFILE_OWNER, 0)
+        # unless a plugin chooses it
+        self.assertIsNone(Context(None).profile_owner)
         self.assertEqual(set(stacks.PINNED_OWNERS), {"ix", "ntcp"})
 
 
