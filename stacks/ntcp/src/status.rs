@@ -272,6 +272,15 @@
 //! link. They are read with the counters, at a snapshot and when the owner
 //! finishes: a DPDK port's statistics call, never made on a drive's path.
 //!
+//! Every "counters" also holds ntcp's autocorking counts (ntcp aa41627),
+//! after Linux's MIB: "autocorked" (TCPAutoCorking), the pushes that began
+//! holding a connection's small write while its last data frame was still
+//! in the device, and "out_segments" (Tcp OutSegs), the TCP segments the
+//! backend took that carried no retransmitted sequence space, an
+//! aggregate's counted one by one. Both only grow; "autocorked" stays 0 on
+//! the loopback link (its ends complete at send) and while the shim never
+//! pushes.
+//!
 //! "mbufs_per_queue" is the mbufs of each port queue's pool
 //! (PortConfig::mbufs_per_queue), null on the loopback link.
 //!
@@ -377,6 +386,8 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         rx_nombuf,
         rx_missed,
         tx_nombuf,
+        autocorked,
+        out_segments,
         ..
     } = *counters;
     let drops: Map<String, Value> = drops
@@ -429,6 +440,8 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
     value["rx_nombuf"] = rx_nombuf.into();
     value["rx_missed"] = rx_missed.into();
     value["tx_nombuf"] = tx_nombuf.into();
+    value["autocorked"] = autocorked.into();
+    value["out_segments"] = out_segments.into();
     value
 }
 
@@ -1048,6 +1061,8 @@ mod tests {
             rx_nombuf: 22,
             rx_missed: 23,
             tx_nombuf: 24,
+            autocorked: 25,
+            out_segments: 26,
             ..Default::default()
         };
         let counts = crate::owner::Shim {
@@ -1133,6 +1148,8 @@ mod tests {
             ("rx_nombuf", json!(22)),
             ("rx_missed", json!(23)),
             ("tx_nombuf", json!(24)),
+            ("autocorked", json!(25)),
+            ("out_segments", json!(26)),
         ] {
             assert_eq!(third["members"][1]["counters"][name], value, "{name}");
         }
