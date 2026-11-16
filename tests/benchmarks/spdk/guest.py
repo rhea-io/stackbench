@@ -532,7 +532,7 @@ def client_bounds(repetitions):
     """Per point of the sweep (load.Sweep's `repetitions`: {(workload, mode, concurrency, rate source): its
     repetitions' records}, in order) whether its throughput is a lower bound of the target's: `lower_bound`
     True where a valid repetition is client_bound (observe.py's mark: a load CPU at least its threshold
-    busy, the client limited it), False where every valid one is marked not, None (`why`) for an open loop
+    busy or a load thread that waited to run at least its share of the window, the client limited it), False where every valid one is marked not, None (`why`) for an open loop
     (never marked: its arrival conformance tells whether the client kept up) or a point without a valid
     marked repetition; with each repetition's window and mark."""
     entries = []

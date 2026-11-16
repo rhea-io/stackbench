@@ -18,9 +18,11 @@ a status file (ntcp) each connection gets the owner its flow belongs to
 (stacks.native.flow_owner), where the status tells. With the point: the TCP segments per
 completed request, and how busy each load CPU (each of the point's load threads' CPUs, its
 record's `load_threads`) was: all of the window but its idle and iowait time (busy()), so with its irq, softirq
-and steal time, with its irq and softirq ticks and their share of the window beside it. In a closed loop, a
-load CPU at least CLIENT_BOUND busy marks the point client_bound and is a deviation of the window
-(the comparison there may be limited by the client), not a problem. An open-loop point is never
+and steal time, with its irq and softirq ticks and their share of the window beside it, and how long each load
+thread waited to run (run_delays(): its CPU's run queue delay, RUN_DELAY_SOURCE, and its share of the window). In
+a closed loop, a load CPU at least CLIENT_BOUND busy (rule "busy") or a load thread that waited at least
+RUN_DELAY_BOUND of the window (rule "run_delay") marks the point client_bound and is a deviation of the window
+(the comparison there may be limited by the client), not a problem; the window records which rules fired. An open-loop point is never
 marked client_bound: Xylem's pacing spins its load CPUs busy whatever the load, and its arrival
 conformance (load.arrival) is what tells there whether the client kept up. Each point, either mode, is also marked with its window's
 `placement` signature (placement_of(); the results' summary groups repetitions by it): on ntcp
@@ -131,6 +133,15 @@ SERVER_NSTAT_REQUIRED = ("TcpOutSegs", "TcpRetransSegs", "TcpExtTCPOrigDataSent"
 SERVER_CPU_FIELDS = ("user", "system", "irq", "softirq")
 # The busy fraction of a load CPU that marks its window client_bound.
 CLIENT_BOUND = 0.9
+# The share of the window a load thread waited on its CPU's run queue that marks its window client_bound: the
+# thread was runnable but not run, e.g. behind ksoftirqd taking the client's receive softirqs while the CPU
+# still idles between them, which its busy fraction does not see.
+RUN_DELAY_BOUND = 0.05
+# Where a load thread's run delay is read: Xylem's threads live only inside the window's run, between the hooks'
+# begin() and end(), so their own /proc/<pid>/task/<tid>/schedstat is never read at its boundaries; each load
+# thread runs pinned to a CPU of its own (load.load_threads()), whose run queue's delay /proc/schedstat counts.
+RUN_DELAY_SOURCE = ("/proc/schedstat cpu<N> run_delay (field 8) of the load thread's CPU: the time every task "
+                    "of its run queue waited, the load thread's and any other's queued there (e.g. ksoftirqd)")
 # The frames an owner without connections may take in one window: ARP (always queue 0).
 ARP_ALLOWANCE = 16
 # ntcp counters that, grown in a window, invalidate its point; refusals do too.
@@ -274,6 +285,36 @@ def busy(ticks, schedstat, seconds, ticks_per_second):
     share = (ticks["irq"] + ticks["softirq"]) / window if window > 0 else None
     return dict(busy=by_idle, by="idle", busy_ticks=by_ticks, busy_rq_cpu_time=by_time, irq=ticks["irq"],
                 softirq=ticks["softirq"], irq_softirq_share=share)
+
+
+def run_delays(fields, cpus):
+    """How long each load thread (one per CPU of `cpus`, in order: load_threads()) waited to run over the window
+    of Observer.end()'s `fields`: [dict(thread, cpu, run_delay_ns, share)], its CPU's run queue delay
+    (RUN_DELAY_SOURCE) and its share of the window; both None where /proc/schedstat was not read."""
+    rows = []
+    for thread, cpu in enumerate(cpus):
+        schedstat = fields["cpus"][str(cpu)]["schedstat"]
+        delay = None if schedstat is None else schedstat["run_delay_ns"]
+        share = delay / (fields["seconds"] * 1e9) if delay is not None and fields["seconds"] > 0 else None
+        rows.append(dict(thread=thread, cpu=cpu, run_delay_ns=delay, share=share))
+    return rows
+
+
+def client_bound(client):
+    """The client_bound deviations of a closed loop's window from the Observer's `client` record (its load CPUs'
+    busy fractions and threads' run delays): one per load CPU at least CLIENT_BOUND busy (rule "busy") or whose
+    load thread waited at least RUN_DELAY_BOUND of the window (rule "run_delay"), with the rules that fired."""
+    delays = {row["cpu"]: row for row in client["run_delay"]["threads"]}
+    bound = []
+    for cpu in client["load"]:
+        row, delay = client["cpus"][str(cpu)], delays[cpu]
+        rules = [name for name, value, threshold in (("busy", row["busy"], CLIENT_BOUND),
+                                                     ("run_delay", delay["share"], RUN_DELAY_BOUND))
+                 if value is not None and value >= threshold]
+        if rules:
+            bound.append(dict(phase="window", kind="client_bound", cpu=cpu, busy=row["busy"], by=row["by"],
+                              run_delay_share=delay["share"], rules=rules))
+    return bound
 
 
 def thread(task):
@@ -519,8 +560,11 @@ class Observer(load.StackHook):
 
     def complete(self, fields, point):
         """The client's TCP segments per completed request, the server's SERVER_NSTAT_REQUIRED counts per
-        completed request where recorded, and the busy fraction of each load CPU; in a closed loop, one at
-        least CLIENT_BOUND busy marks the point client_bound, a deviation of its window. An open loop's point is not marked so (client bound None, no threshold).
+        completed request where recorded, the busy fraction of each load CPU and the run delay of each load
+        thread; in a closed loop, a CPU at least CLIENT_BOUND busy or a thread that waited at least RUN_DELAY_BOUND
+        of the window marks the point client_bound, a deviation of its window (client_bound()), the rules that
+        fired as the client's `rules`. An open loop's point is not marked so (client bound and rules None, no
+        thresholds).
         Either's placement marks are placed()'s, its server_cpu_us_per_request server_cpu()'s, its
         colocated_ns_per_request colocation()'s and its owner_involuntary_switches_per_second and
         _per_request switches()'s."""
@@ -548,14 +592,15 @@ class Observer(load.StackHook):
         client["cpus"] = {str(cpu): busy(fields["cpus"][str(cpu)], fields["cpus"][str(cpu)]["schedstat"],
                                          fields["seconds"], fields["clock_ticks_per_second"])
                           for cpu in client["load"]}
+        client["run_delay"] = dict(threshold=RUN_DELAY_BOUND if closed else None, source=RUN_DELAY_SOURCE,
+                                   threads=run_delays(fields, client["load"]))
         fields["placement"], marks = placed(fields, point)
         marks.update(cpu_marks)
         if not closed:
-            client["bound"] = None
+            client.update(bound=None, rules=None)
             return fields, marks, []
-        bound = [dict(phase="window", kind="client_bound", cpu=int(cpu), busy=row["busy"], by=row["by"])
-                 for cpu, row in client["cpus"].items() if row["busy"] is not None and row["busy"] >= CLIENT_BOUND]
-        client["bound"] = bool(bound)
+        bound = client_bound(client)
+        client.update(bound=bool(bound), rules=sorted({rule for row in bound for rule in row["rules"]}))
         return fields, dict(client_bound=bool(bound), **marks), bound
 
 

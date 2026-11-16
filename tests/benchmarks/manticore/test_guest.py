@@ -1329,7 +1329,9 @@ class WholeCaseTest(unittest.TestCase):
         # the window's observation (guest/agent/observe.py) beside the point's own fields
         (point,) = result["results"]["points"]
         observed, bound = point.pop("observe"), point.pop("client_bound")
-        self.assertEqual((sorted(observed["client"]), bound), (["bound", "cpus", "load", "peer", "threshold"], False))
+        self.assertEqual((sorted(observed["client"]), bound),
+                         (["bound", "cpus", "load", "peer", "rules", "run_delay", "threshold"], False))
+        self.assertEqual(observed["client"]["rules"], [])
         # placed by the owners' statistics: the fake Xylem opens no connection, so its one owner accepted none;
         # the fake searchd runs no owner thread
         stats = point.pop("owner_stats")
@@ -1355,6 +1357,8 @@ class WholeCaseTest(unittest.TestCase):
         # is not known (observe.busy()); its rq_cpu_time, beside it, is 0; and its ss, whatever the host does
         self.assertEqual({cpu: (row["busy"], row["busy_rq_cpu_time"]) for cpu, row in observed["client"]["cpus"].items()},
                          {"9": (None, 0.0)})
+        # nor did its run queue's delay grow: the load thread waited none of the window to run
+        self.assertEqual([(row["cpu"], row["share"]) for row in observed["client"]["run_delay"]["threads"]], [(9, 0.0)])
         self.assertEqual((observed["connections"]["exit_status"], observed["connections"]["flows"]), (0, []))
         self.assertEqual(result["results"]["points"], [dict(query="id", mode="closed-loop", concurrency=1,
                                                              connections=1, pending=1,
