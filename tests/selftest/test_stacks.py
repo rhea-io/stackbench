@@ -632,7 +632,8 @@ def finished(refusals=None, final=None, token=TOKEN, shim_counts=None, **counter
                          buffer_bytes=1 << 20, memory_pressure=False, memory_pressures=0, memory_pressure_us=0,
                          memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
                          drop_events_lost=0, rx_nombuf=0, rx_missed=0, tx_nombuf=0,
-                         **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS)}), **counters)
+                         **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS,
+                                                 *native.AUTOCORK_COUNTERS)}), **counters)
     counters.setdefault("drops", drops(NO_SOCKET=counters["discarded"]))
     refusals = dict(dict(emfile=0, enomem=0, eaddrnotavail=0), **(refusals or {}))
     counts = shim_counts or shim()
@@ -762,6 +763,15 @@ class StatusFileTest(unittest.TestCase):
         old = ntcp_status(finished())
         del old["members"][0]["snapshot"]["counters"]["redirects_dropped"]
         with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no \['redirects_dropped'\]"):
+            native.status_problems(old, TOKEN)
+        # autocorking is only recorded; a snapshot of a shim before ntcp aa41627, without its counts, is refused
+        corked = ntcp_status(finished(autocorked=9, out_segments=90))
+        self.assertEqual((native.status_problems(corked, TOKEN), native.status_deviations(corked, TOKEN)), ([], []))
+        old = ntcp_status(finished())
+        for name in native.AUTOCORK_COUNTERS:
+            del old["members"][0]["snapshot"]["counters"][name]
+        with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no "
+                                                       r"\['autocorked', 'out_segments'\]"):
             native.status_problems(old, TOKEN)
         # nor one of a shim before ntcp c703dfa, which counts no memory
         old = ntcp_status(finished())

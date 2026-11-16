@@ -76,7 +76,7 @@ QUIET = dict(received=0, transmitted=0, discarded=0, handed_off=0, handoffs_rece
              memory_pressure_us=0, memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
              drops=dict.fromkeys(native.NTCP_DROP_REASONS, 0), drop_events_lost=0,
              **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS, *native.PORT_BUFFER_COUNTERS,
-                                     *native.OWNER_BUFFER_COUNTERS)})
+                                     *native.OWNER_BUFFER_COUNTERS, *native.AUTOCORK_COUNTERS)})
 
 
 def task(root, pid, tid, comm, start, run, wait, cpu=3, affinity="0-8", voluntary=0, nonvoluntary=0):
@@ -1088,6 +1088,39 @@ class HooksTest(unittest.TestCase):
         owners = Owners(self.status, growth={2: dict(rx_missed=-1)})
         _, (_, problems) = self.window(self.hooks(owners), "w3")
         self.assertEqual(problems, ["ntcp owner 2: counter rx_missed went back by 1"])
+
+    def test_autocorking_per_owner_and_summed_beside_out_segments(self):
+        growth = {0: dict(autocorked=3, out_segments=40), 1: dict(out_segments=20), 2: dict(autocorked=1, out_segments=10),
+                  3: dict(out_segments=10)}
+        owners = Owners(self.status, growth=growth)
+        hooks = self.hooks(owners)
+        _, (fields, problems) = self.window(hooks)
+        self.assertEqual(problems, [])
+        self.assertEqual(fields["autocork"]["owners"], {str(o): dict(dict(autocorked=0), **row) for o, row in growth.items()})
+        self.assertEqual(fields["autocork"]["summed"], dict(autocorked=4, out_segments=80, autocorked_per_out_segment=0.05))
+        # with the point, the sum per completed request; neither a deviation nor a mark
+        _, marks, deviations = hooks[0].complete(fields, dict(completed=20))
+        self.assertEqual(fields["autocork"]["per_request"], dict(autocorked=0.2, out_segments=4.0))
+        self.assertEqual((marks, deviations), (dict(memory_constrained=False), []))
+        # no segment out: no ratio; no request: no per-request value
+        _, (fields, _) = self.window(self.hooks(Owners(self.status)), "w2")
+        self.assertEqual(fields["autocork"]["summed"], dict(autocorked=0, out_segments=0, autocorked_per_out_segment=None))
+        hooks[0].complete(fields, dict(completed=0))
+        self.assertEqual(fields["autocork"]["per_request"], dict(autocorked=None, out_segments=None))
+        # an owner without both snapshots: its row None, no sum
+        _, (fields, problems) = self.window(self.hooks(Owners(self.status, answering=[0, 1, 2], growth=growth)), "w3")
+        self.assertEqual(len(problems), 2, problems)
+        self.assertEqual((fields["autocork"]["owners"]["3"], fields["autocork"]["summed"]), (None, None))
+        hooks[0].complete(fields, dict(completed=20))
+        self.assertNotIn("per_request", fields["autocork"])
+        # they only grow: one that went back is a problem
+        owners.growth = {1: dict(out_segments=-1)}
+        _, (_, problems) = self.window(self.hooks(owners), "w4")
+        self.assertEqual(problems, ["ntcp owner 1: counter out_segments went back by 1"])
+        # a snapshot without them, of a shim before ntcp aa41627, is refused
+        del owners.counters[2]["autocorked"]
+        with self.assertRaisesRegex(Failure, r"ntcp owner 2: the counter snapshots have no \['autocorked'\]"):
+            self.window(self.hooks(owners), "w5")
 
     def test_discards_by_reason_in_a_window_are_only_recorded(self):
         owners = Owners(self.status, growth={0: dict(NO_SOCKET=2, TCP_RESET=1),

@@ -56,7 +56,10 @@ and of drop_events_lost (stacks.native.drop_growth(), a count that went back a n
 "discarded" counts (stacks.native.DISCARDED_DEFINITION, as "discarded_definition"). So are the packet
 buffers the port ran short of (stacks.native.buffer_shortages(), as the window's "buffers"): the growth of the
 port's rx_nombuf and rx_missed as the lowest owner read it, never summed, and of each owner's tx_nombuf and their
-sum, none of them in "drops". So are the shim's
+sum, none of them in "drops". So is autocorking (autocorking(), as the window's "autocork"): each owner's growth of
+autocorked and out_segments (stacks.native.AUTOCORK_COUNTERS) and their sum with autocorked per out segment, as a
+linux case's server_tcp gives TcpExtTCPAutoCorking and TcpOutSegs; with the point, the sum per completed request.
+So are the shim's
 counts, and from them the owners' cost: their run time split
 into spin (inside epoll_waits with nothing ready) and work, the work and the clock reads per completed
 request and the drives per wake (cost()). The owners' shared buffer memory ("memory"): its group counters
@@ -856,7 +859,8 @@ class NtcpCounters(load.StackHook):
                                                        *stack_native.CHECKSUM_COUNTERS, *stack_native.DROP_COUNTERS,
                                                        *stack_native.MEMBER_MEMORY_COUNTERS,
                                                        *stack_native.PORT_BUFFER_COUNTERS,
-                                                       *stack_native.OWNER_BUFFER_COUNTERS))
+                                                       *stack_native.OWNER_BUFFER_COUNTERS,
+                                                       *stack_native.AUTOCORK_COUNTERS))
                        if name not in old["counters"] or name not in new["counters"]]
             require(not missing, f"ntcp owner {owner}: the counter snapshots have no {missing}")
             gauges = {name: dict(begin=old["counters"][name], end=new["counters"][name]) for name in GAUGES}
@@ -895,7 +899,7 @@ class NtcpCounters(load.StackHook):
         both = {owner: row["counters"] for owner, row in owners.items() if row is not None}
         buffers = stack_native.buffer_shortages({int(o): c for o, c in both.items()}, "the window's growth")
         fields = dict(snapshots=snapshots, owners=owners, memory=memory, shim_notes=notes, buffers=buffers,
-                      nodelay=nodelay(owners), histograms=histograms(owners),
+                      autocork=autocorking(owners), nodelay=nodelay(owners), histograms=histograms(owners),
                       discarded_definition=stack_native.DISCARDED_DEFINITION, drops=drops,
                       plausibility=plausibility(owners, *self.observer.placements.get(window, (None, "not observed"))))
         if ctx.native.get("residence"):
@@ -974,6 +978,11 @@ class NtcpCounters(load.StackHook):
         owners = fields.get("owners")
         shims = [None if row is None else row["shim"] for row in owners.values()] if owners else None
         fields["cost"] = None if shims is None else cost(shims, point["completed"])
+        summed = (fields.get("autocork") or {}).get("summed")
+        if summed is not None:
+            completed = point["completed"]
+            fields["autocork"]["per_request"] = {name: summed[name] / completed if completed else None
+                                                 for name in stack_native.AUTOCORK_COUNTERS}
         fields["receive"] = receive(list(owners.values())) if owners else None
         if not owners:
             return fields, {}, []
@@ -987,6 +996,21 @@ class NtcpCounters(load.StackHook):
             constrained.append(dict(phase="window", kind="memory_constrained", scope="group",
                                     counter="memory_pressures", value=memory["group"]["memory_pressures"]))
         return fields, dict(memory_constrained=bool(constrained)), constrained
+
+
+def autocorking(owners):
+    """The window's autocorking from `owners` ({owner: its row of NtcpCounters.end, None without both snapshots}):
+    each owner's growth of stack_native.AUTOCORK_COUNTERS (None for such an owner) and, where every owner has it,
+    their sum with autocorked per out segment (None without a segment out), the ratio a linux case's server_tcp
+    gives as TcpExtTCPAutoCorking / TcpOutSegs; the sum is None otherwise."""
+    rows = {owner: None if row is None else {name: row["counters"][name] for name in stack_native.AUTOCORK_COUNTERS}
+            for owner, row in owners.items()}
+    summed = None
+    if rows and all(row is not None for row in rows.values()):
+        summed = {name: sum(row[name] for row in rows.values()) for name in stack_native.AUTOCORK_COUNTERS}
+        summed["autocorked_per_out_segment"] = (summed["autocorked"] / summed["out_segments"]
+                                                if summed["out_segments"] else None)
+    return dict(owners=rows, summed=summed)
 
 
 def plausibility(owners, connections, unknown):

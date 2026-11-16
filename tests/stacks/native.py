@@ -1554,7 +1554,7 @@ def status_problems(status, token, flush=NTCP_FLUSH, lcores=NTCP_LCORES, memory_
             continue
         counters, refusals = snapshot["counters"], snapshot["refusals"]
         missing = [name for name in (*LIMITED_COUNTERS, *LOSS_COUNTERS, *CHECKSUM_COUNTERS, *DROP_COUNTERS,
-                                     *DEVIATION_COUNTERS, *GROUP_COUNTERS)
+                                     *DEVIATION_COUNTERS, *GROUP_COUNTERS, *AUTOCORK_COUNTERS)
                    if name not in counters]
         require(not missing, f"{owner}: the counter snapshot has no {missing}")
         for name in LIMITED_COUNTERS:
@@ -1591,6 +1591,13 @@ LOSS_COUNTERS = ("retransmitted_segments", "timeout_retransmitted_segments", "ti
 # (checksum_offload()) and per measured window as each owner's growth (guest/agent/observe.py
 # NtcpCounters); never a problem or a deviation.
 CHECKSUM_COUNTERS = ("tcp_checksum_errors", "ip_header_errors")
+# ntcp's autocorking counts (ntcp aa41627, after Linux's MIB), cumulative per owner: the pushes that began holding a
+# connection's small write while its last data frame was still in the device (autocorked, Linux's TCPAutoCorking) and
+# the TCP segments the backend took less retransmissions (out_segments, Linux's Tcp OutSegs). Only recorded: per
+# measured window as each owner's growth and their sum, autocorked per out segment beside a linux case's
+# TcpExtTCPAutoCorking / TcpOutSegs (guest/agent/observe.py NtcpCounters, autocorking()); never a problem or a
+# deviation.
+AUTOCORK_COUNTERS = ("autocorked", "out_segments")
 # ntcp's discards by reason (ntcp fb2ae25: ntcp::DropReason, after Linux's enum skb_drop_reason): every owner's
 # counters, a snapshot's and the final ones, hold "drops", {reason: count} with one count per reason under its
 # Linux SKB_DROP_REASON_* name without the prefix (NTCP_DROP_REASONS, ntcp's DropReason::ALL order), each only
