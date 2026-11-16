@@ -27,7 +27,13 @@
 //! before the next full drive, hands out its own and no arrival of it: a
 //! Readable that drain hands out for a socket read since the last drain
 //! is the read's own. The shim does not ask ntcp whether the read left
-//! something.
+//! something. These are ntcp-native's guarantees since 911b4d7 (lines as at
+//! f8fabc1): try_read's doc (lib.rs:1837-1854: a read leaves its Readable
+//! queued iff readiness would report it readable, also while the
+//! connection's output is reserved), Connection::raised (lib.rs:68-87) and
+//! readiness (lib.rs:1642-1644), which share one readable predicate with no
+//! term for a reservation since c151, and Network::drive (driver.rs:94: a
+//! drive with `budget.receive` 0 receives nothing).
 //!
 //! Hybrid flush. A write that ntcp accepts is driven onto the wire at once
 //! only if it is the first since the last flush; later writes only mark
@@ -69,12 +75,17 @@
 //! and drive, and of every Readable a drive's arrival raised; without, it
 //! has none, and each of those places only tests for it. An arrival's
 //! Readable that a drain hands out with no full drive since the last drain
-//! was raised by a flush drive: one that released the connection's output
-//! reservation, while which ntcp made the data received no readable (its
-//! frames came in an earlier full drive, of a tick not known). It wakes as
+//! was raised by a flush drive. Up to ntcp cad8b1b that was one that
+//! released the connection's output reservation, while which ntcp made the
+//! data received no readable (its frames came in an earlier full drive, of
+//! a tick not known). Since 911b4d7 (c151) data stays readable while the
+//! output is reserved (ntcp-native lib.rs:1852-1854; raised, lib.rs:68-87,
+//! and readiness, lib.rs:1642-1644, no longer exclude it), so no flush
+//! drive raises a Readable for earlier data. Such a Readable still wakes as
 //! an arrival, as Linux's release_sock wakes for the backlog it processes,
 //! but the probe is not told of it; `Shim::readable_after_flush_only`
-//! counts it. A snapshot takes
+//! counts it, and a nonzero count now means ntcp broke that guarantee.
+//! A snapshot takes
 //! the probe's record with `Probe::snapshot`, the final status with
 //! `Probe::status`.
 
@@ -730,8 +741,10 @@ pub struct Shim {
     /// (ENOMEM), which Linux never refuses.
     pub buffer_refusals: u64,
     /// Readables of arrivals a drain handed out with no full drive since
-    /// the last drain: a flush drive raised them as it released the
-    /// connection's output reservation (module docs, Probe).
+    /// the last drain: a flush drive raised them (module docs, Probe). Up to
+    /// ntcp cad8b1b, as it released the connection's output reservation;
+    /// since 911b4d7 data stays readable under a reservation, so this is 0
+    /// by construction and a nonzero count means a broken ntcp guarantee.
     pub readable_after_flush_only: u64,
     /// Connections accepted with TCP_NODELAY on (taken from their
     /// listener), and with it off: Nagle holds their sub-MSS tails.

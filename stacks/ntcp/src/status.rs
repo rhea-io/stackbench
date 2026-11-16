@@ -150,8 +150,10 @@
 //! budget refused with ENOMEM, which Linux never refuses (also in
 //! "refusals"' "enomem"); "readable_after_flush_only" counts the arrivals'
 //! Readables a drain handed out with no full drive since the last drain,
-//! which a flush drive raised as it released the connection's output
-//! reservation (owner.rs module docs, Probe); "accepted_nodelay" and
+//! which a flush drive raised (owner.rs module docs, Probe): up to ntcp
+//! cad8b1b as it released the connection's output reservation; since
+//! 911b4d7, where data stays readable under a reservation, 0 by
+//! construction, a nonzero count a broken ntcp guarantee; "accepted_nodelay" and
 //! "accepted_nagle" count
 //! the connections accepted with TCP_NODELAY on (taken from their listener)
 //! and off, "connected_nodelay" and "connected_nagle" the connects
