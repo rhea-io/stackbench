@@ -475,6 +475,54 @@ class ConfigureTest(unittest.TestCase):
                     self.assertRaisesRegex(stacks.StackError, "not in one"):
                 native._standings()
 
+    def test_the_autocorking_the_shim_took(self):
+        # the status names the configuration's; an owner that does not autocork counts no autocorked push
+        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN), [])
+        self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, autocorking=False),
+                         ["ntcp's status names autocorking True, the configuration False"])
+        off = ntcp_status(finished(), finished(autocorked=3))
+        off["autocorking"] = False
+        self.assertEqual(native.status_problems(off, TOKEN, autocorking=False),
+                         ["ntcp owner 1: 3 pushes autocorked with autocorking off"])
+        # autocorked pushes are the default's own: only recorded
+        self.assertEqual(native.status_problems(ntcp_status(finished(autocorked=3)), TOKEN), [])
+        # a status of a shim before it, which names none, is refused
+        old = ntcp_status(finished())
+        del old["autocorking"]
+        self.assertEqual(native.status_problems(old, TOKEN),
+                         ["ntcp's status names autocorking None, the configuration True"])
+
+    def test_the_no_autocork_diagnostic(self):
+        # stacks/ntcp/src/config.rs "autocorking": the default configuration names none, the diagnostic false
+        name = stacks.NTCP_NO_AUTOCORK
+        baseline = self.configure("ntcp", 4)
+        self.assertEqual((baseline.diagnostic, baseline.autocorking, baseline.to_json()["autocorking"]),
+                         (None, True, True))
+        self.assertNotIn("autocorking", json.loads(Path(baseline.env["NTCP_MUX_CONFIG"]).read_text()))
+        out = self.tmp / "no-autocork"
+        out.mkdir()
+        diagnostic = native.configure("ntcp", 4, out, self.paths, "enp0s3", 7000, (), name)
+        self.assertEqual((diagnostic.diagnostic, diagnostic.autocorking, diagnostic.flush, diagnostic.residence),
+                         (name, False, native.NTCP_FLUSH, False))
+        self.assertEqual((diagnostic.to_json()["diagnostic"], diagnostic.to_json()["autocorking"]), (name, False))
+        config = json.loads(Path(diagnostic.env["NTCP_MUX_CONFIG"]).read_text())
+        self.assertEqual(config, dict(json.loads(Path(baseline.env["NTCP_MUX_CONFIG"]).read_text()),
+                                      status=diagnostic.status, autocorking=False))
+        # the other ntcp diagnostics autocork; other stacks record none and refuse it
+        for other in (stacks.NTCP_IMMEDIATE_FLUSH, stacks.NTCP_OWNER_RESIDENCE):
+            other_out = self.tmp / other
+            other_out.mkdir()
+            self.assertTrue(native.configure("ntcp", 4, other_out, self.paths, "enp0s3", 7000, (), other).autocorking)
+        self.assertIsNone(self.configure("linux", 4).autocorking)
+        for stack in TWELVE:
+            if stack == "ntcp":
+                continue
+            with self.subTest(stack=stack), self.assertRaisesRegex(stacks.StackError, f"not {stack}"):
+                native.configure(stack, 1, self.tmp, self.paths, "enp0s3", 7000, (), name)
+        # it lifts no known limitation and applies to ntcp alone
+        self.assertEqual(stacks.known_limitations("ntcp", name), list(stacks.KNOWN_LIMITATIONS["ntcp"]))
+        self.assertEqual(stacks.DIAGNOSTICS[name]["stacks"], ("ntcp",))
+
     def test_the_eal_lcores_the_shim_took(self):
         self.assertEqual(native.status_problems(ntcp_status(finished()), TOKEN, native.NTCP_FLUSH,
                                                 native.NTCP_LCORES), [])
@@ -527,7 +575,8 @@ def ntcp_status(*members, address="198.18.0.1"):
     return {"schema": native.NTCP_STATUS_SCHEMA, "address": address, "owners": len(members),
             "threads": len(members), "steering": {"mode": "rss"}, "tso": {"requested": True, "active": False},
             "checksum_offload": {"requested": True, "rx": True, "tx": True}, "mbufs_per_queue": 16383,
-            "timer_wheel": dict(TIMER_WHEEL), "flush": native.NTCP_FLUSH, "lcores": native.NTCP_LCORES, "memory_bytes": GUEST_MEMORY_BYTES,
+            "timer_wheel": dict(TIMER_WHEEL), "flush": native.NTCP_FLUSH, "lcores": native.NTCP_LCORES, "autocorking": True,
+            "memory_bytes": GUEST_MEMORY_BYTES,
             "memory_source": "config", "buffer_memory": BUFFER_MEMORY,
             "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=BUFFER_MEMORY["max"],
                                   buffer_floor=BUFFER_FLOOR, buffers=BUFFERS,

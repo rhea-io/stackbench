@@ -1097,7 +1097,8 @@ class Haproxy(GuestPlugin):
         if token is None:
             raise AssertionError("the case phase asked the first launch for no counter snapshot")
         problems = stack_native.status_problems(status, token, native["flush"], native["lcores"],
-                                                residence=bool(native.get("residence")))
+                                                residence=bool(native.get("residence")),
+                                                autocorking=native["autocorking"])
         if problems:
             raise AssertionError("; ".join(problems))
         return token

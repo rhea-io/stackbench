@@ -548,7 +548,8 @@ class StatusFileTest(ContextTest):
     def ntcp(self, flush=stack_native.NTCP_FLUSH, lcores=stack_native.NTCP_LCORES):
         status = self.tmp / f"ntcp-status-{len(list(self.tmp.iterdir()))}.json"
         ctx = self.context(stack="ntcp", owners=2, native=dict(env={}, args=[], status=str(status), flush=flush,
-                                                                             lcores=lcores))
+                                                                             lcores=lcores,
+                                                                             autocorking=stack_native.NTCP_AUTOCORKING))
         return ctx, status
 
     def test_the_first_launch_is_judged_on_the_case_phases_snapshot(self):

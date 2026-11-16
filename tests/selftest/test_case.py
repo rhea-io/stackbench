@@ -183,6 +183,9 @@ flush = os.environ.get("FAKE_FLUSH") or config.get("flush", "deferred")
 deferred = int(os.environ.get("FAKE_DEFERRED") or (0 if flush == "immediate" else 2))
 # The EAL lcores the shim takes from its configuration, unless FAKE_LCORES overrides them.
 lcores = os.environ.get("FAKE_LCORES") or config.get("lcores", "main")
+# Whether the shim's pushes autocork, from its configuration, unless FAKE_AUTOCORKING ("0", "1") overrides it.
+autocorking = os.environ["FAKE_AUTOCORKING"] == "1" if os.environ.get("FAKE_AUTOCORKING") else \
+    config.get("autocorking", True)
 # The residence diagnostic the shim takes from its configuration, unless FAKE_RESIDENCE ("0", "1") overrides it:
 # its settings in the header and each owner's record in its shim counts, of FAKE_RESIDENCE_SAMPLES samples.
 residence = os.environ.get("FAKE_RESIDENCE", "") == "1" if os.environ.get("FAKE_RESIDENCE") else \
@@ -254,7 +257,7 @@ def write():
                   checksum_offload=dict(requested=True, rx=True, tx=False), mbufs_per_queue=16383, build=build,
                   timer_wheel=dict(preset="datacenter", tick_ns=1024, slots=64, levels=13, coverage_ns=63 << 46),
                   flush=flush,
-                  lcores=lcores, max_connections_per_owner=config["max_connections"],
+                  lcores=lcores, autocorking=autocorking, max_connections_per_owner=config["max_connections"],
                   memory_bytes=memory_bytes, memory_source="config", buffer_memory=group,
                   socket_buffers=socket_buffers, members=members)
     if residence:
@@ -316,13 +319,13 @@ class NtcpStatusTest(CaseTestBase):
 
     def run_ntcp(self, guest_plugin, late=0.3, budget=None, final=None, answer=True, diagnostic=None, flush="",
                  deferred="", lcores="", memory="", requirements=(), rmem_max="212992", receive_locks="0",
-                 residence="", samples="", **counters):
+                 residence="", samples="", autocorking="", **counters):
         self.hugepages("ntcp")
         fake = dict(FAKE_PORT="7007", FAKE_LATE=str(late), FAKE_COUNTERS=json.dumps(dict(COUNTERS, **counters)),
                     FAKE_FINAL=json.dumps(final or {}), FAKE_ANSWER="1" if answer else "0", FAKE_FLUSH=flush,
                     FAKE_DEFERRED=str(deferred), FAKE_LCORES=lcores, FAKE_MEMORY=str(memory),
                     FAKE_RMEM_MAX=str(rmem_max), FAKE_RECEIVE_LOCKS=str(receive_locks),
-                    FAKE_RESIDENCE=residence, FAKE_RESIDENCE_SAMPLES=str(samples))
+                    FAKE_RESIDENCE=residence, FAKE_RESIDENCE_SAMPLES=str(samples), FAKE_AUTOCORKING=autocorking)
         os.environ.update(fake)
         self.addCleanup(lambda: [os.environ.pop(k, None) for k in fake])
         spec = case_spec("ntcp", 4, ports=(7007,), budget=budget, requirements=requirements)
@@ -522,6 +525,29 @@ class NtcpStatusTest(CaseTestBase):
         record = self.run_ntcp(self.Probing(), late=0, lcores="main", requirements=(stacks.OWNERS_ON_EAL_LCORES,))
         self.assertFalse(record["passed"])
         self.assertIn("ntcp's status names EAL lcores 'main', the configuration 'owners'", record["problems"])
+
+    def test_a_no_autocork_case_records_it(self):
+        record = self.run_ntcp(self.Probing(), late=0, diagnostic=stacks.NTCP_NO_AUTOCORK)
+        self.assertTrue(record["passed"], record.get("problems"))
+        self.assertEqual((record["native"]["autocorking"], record["server_status"]["status"]["autocorking"]),
+                         (False, False))
+
+    def test_a_default_case_autocorks(self):
+        record = self.run_ntcp(self.Probing(), late=0)
+        self.assertTrue(record["passed"], record.get("problems"))
+        self.assertEqual((record["native"]["autocorking"], record["server_status"]["status"]["autocorking"]),
+                         (True, True))
+
+    def test_a_shim_that_autocorks_in_a_no_autocork_case_fails_it(self):
+        record = self.run_ntcp(self.Probing(), late=0, diagnostic=stacks.NTCP_NO_AUTOCORK, autocorking="1")
+        self.assertFalse(record["passed"])
+        self.assertIn("ntcp's status names autocorking True, the configuration False", record["problems"])
+
+    def test_an_autocorked_push_in_a_no_autocork_case_fails_it(self):
+        record = self.run_ntcp(self.Probing(), late=0, diagnostic=stacks.NTCP_NO_AUTOCORK, autocorked=2)
+        self.assertFalse(record["passed"])
+        self.assertNotIn("error", record)
+        self.assertIn("ntcp owner 0: 2 pushes autocorked with autocorking off", record["problems"])
 
     def test_a_shim_that_did_not_take_the_flush_mode_fails_the_case(self):
         record = self.run_ntcp(self.Probing(), late=0, flush="immediate")

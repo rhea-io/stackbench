@@ -79,6 +79,7 @@ KNOWN_LIMITATIONS = {stack: () for stack in STACKS} | {
 # only with its own plan option (run.py --measure-client-timestamps), never
 # --diagnostic.
 NTCP_IMMEDIATE_FLUSH = "ntcp-immediate-flush"
+NTCP_NO_AUTOCORK = "ntcp-no-autocork"
 XYLEM_HARDWARE_TIMESTAMPS = "xylem-hardware-timestamps"
 XYLEM_KERNEL_TIMESTAMPS = "xylem-kernel-timestamps"
 NTCP_OWNER_RESIDENCE = "ntcp-owner-residence"
@@ -88,6 +89,13 @@ DIAGNOSTICS = {
         what="The ntcp-mux shim drives every write ntcp accepts onto the wire at once (its configuration's "
              "\"flush\": \"immediate\") instead of only the first since the last flush: whether that write deferral "
              "explains part of ntcp's latency. Compare it only with runs of the same diagnostic."),
+    NTCP_NO_AUTOCORK: dict(
+        stacks=("ntcp",), lifts=(),
+        what="The ntcp-mux shim's pushes never autocork (its configuration's \"autocorking\": false, ntcp's "
+             "tcp.autocorking, Linux's net.ipv4.tcp_autocorking 0): every write call's push sends what the "
+             "connection may send at once, instead of holding a small write while an earlier data frame of the "
+             "connection is still in the DPDK device: whether autocorking explains part of ntcp's cost or latency. "
+             "Compare it only with runs of the same diagnostic."),
     XYLEM_HARDWARE_TIMESTAMPS: dict(
         stacks=STACKS, lifts=(), timestamps="hardware",
         what="Xylem takes every latency from the client NIC's hardware timestamps (switched on for the run) and "

@@ -587,7 +587,7 @@ class CaseRunner:
         return (buffer_problems + stack_native.status_problems(status, token, self.ctx.native["flush"],
                                                                self.ctx.native["lcores"],
                                                                memory["memory_bytes"] if memory else None,
-                                                               residence)
+                                                               residence, self.ctx.native["autocorking"])
                 if written else [])
 
     def counter_snapshot(self):

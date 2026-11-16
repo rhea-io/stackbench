@@ -300,7 +300,7 @@ BUFFER_MEMORY = dict(low=1 << 19, pressure=3 << 18, max=1 << 20, batch_bytes=1 <
 
 
 def ntcp_status(owners, state="running", listening=lambda owner: [5353], token=None, counters=lambda owner: {},
-                flush=stacks.native.NTCP_FLUSH, shim=None, lcores=stacks.native.NTCP_LCORES):
+                flush=stacks.native.NTCP_FLUSH, shim=None, lcores=stacks.native.NTCP_LCORES, autocorking=True):
     """An ntcp-mux-status-v3 status of <owners> in <state> with the shim's flush mode <flush> and EAL lcores
     <lcores>, its snapshot answering <token> (None: none) with the shim counts <shim> (None: an idle owner's)."""
     if shim is None:
@@ -320,7 +320,8 @@ def ntcp_status(owners, state="running", listening=lambda owner: [5353], token=N
                                                                         refusals=refusals, shim=shim))
     return dict(schema=stacks.native.NTCP_STATUS_SCHEMA, address="198.18.0.1", owners=owners, threads=owners,
                 steering=dict(mode="rss"), tso=dict(requested=True, active=False),
-                checksum_offload=dict(requested=True, rx=True, tx=True), flush=flush, lcores=lcores, build={},
+                checksum_offload=dict(requested=True, rx=True, tx=True), flush=flush, lcores=lcores,
+                autocorking=autocorking, build={},
                 memory_bytes=24 << 30, memory_source="config", buffer_memory=BUFFER_MEMORY,
                 members=[member(o) for o in range(owners)])
 
@@ -353,7 +354,7 @@ class MeasureTest(unittest.TestCase):
         ctx.server_address, ctx.client_address = "198.18.0.1", "198.18.0.2"
         ctx.paths["roots"]["load"] = str(self.tmp)
         ctx.native = dict(env={}, args=[], status=str(self.tmp / "ntcp-status.json"), flush=stacks.native.NTCP_FLUSH,
-                          lcores=stacks.native.NTCP_LCORES)
+                          lcores=stacks.native.NTCP_LCORES, autocorking=stacks.native.NTCP_AUTOCORKING)
         ctx.load_hook = None
         # the client phase (ntcp-4's churn) ended long ago: its TIME-WAIT is over
         ctx.knot = dict(config=str(self.tmp / "knot.conf"), owners=dict(requested=4, ready=4),
