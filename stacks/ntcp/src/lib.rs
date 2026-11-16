@@ -219,6 +219,9 @@ fn network_config(config: &Config, address: Ipv4Addr) -> NetworkConfig {
     // Internet's: 64 slots a level, 13 levels, a timer late by under 12.7%
     // of its time. At ntcp f8fabc1 only TIME-WAIT records' timers are on it.
     network.tcp.timer_wheel = TIMER_WHEEL;
+    // Whether a push holds a small write while the device has the
+    // connection's last data frame (ntcp aa41627, Linux's tcp_autocorking).
+    network.tcp.autocorking = config.autocorking;
     // A read's last byte's RX timestamp, and Scheduled timestamps of writes.
     #[cfg(feature = "dpdk")]
     if config.residence {
@@ -704,6 +707,7 @@ fn status(
     header.insert("build".into(), status::build());
     header.insert("flush".into(), config.flush.name().into());
     header.insert("lcores".into(), config.lcores.name().into());
+    header.insert("autocorking".into(), config.autocorking.into());
     header.insert(
         "timer_wheel".into(),
         timer_wheel(config).map_err(|e| (libc::EINVAL, e))?,
@@ -1599,7 +1603,7 @@ pub unsafe extern "C" fn ntcp_mux_epoll_wait(
     }))
 }
 
-/// Flush pending writes and drive the calling owner's Network once.
+/// Drive the calling owner's Network once.
 #[unsafe(no_mangle)]
 pub extern "C" fn ntcp_mux_sync() -> c_int {
     ret(with_owner(|o| o.sync()))
@@ -1678,6 +1682,17 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn the_configurations_autocorking_is_ntcps_tcp_autocorking_and_named_in_the_status() {
+        const BASE: &str = r#"{"io": "loopback-pair", "address": "198.18.0.1", "owners": 1,
+            "peer": "198.18.0.2", "prefix_len": 24, "mtu": 1500, "max_connections": 8"#;
+        for (extra, on) in [("", true), (r#", "autocorking": false"#, false)] {
+            let config = Config::parse(&format!("{BASE}{extra}}}")).unwrap();
+            assert_eq!(config.autocorking, on);
+            assert_eq!(network_config(&config, config.address).tcp.autocorking, on);
+        }
     }
 
     #[test]
@@ -2165,11 +2180,21 @@ mod tests {
         empty_reads: usize,
         /// The next try_read to fail with this error instead.
         read_error: Option<fn() -> ntcp_native::Error>,
-        /// The connection whose Readable the next flush drive raises, as
-        /// ntcp's does when it releases the connection's output reservation.
+        /// The connection whose Readable the next flush drive or push raises,
+        /// as ntcp's did when it released the connection's output
+        /// reservation.
         flush_readable: Option<ntcp_native::ConnId>,
         /// That Readable, raised: the next drain hands it out first.
         raised: Option<ntcp_native::ConnId>,
+        /// The connections pushed, in order.
+        pushes: Vec<ntcp_native::ConnId>,
+        /// The reports the next pushes give in place of the Network's (the
+        /// Network's push still runs).
+        push_reports: std::collections::VecDeque<ntcp_native::PushReport>,
+        /// The next pushes fail with this error instead.
+        push_error: Option<fn() -> ntcp_native::Error>,
+        /// What is_stopped tells besides the Network.
+        stopped: bool,
     }
 
     /// An owner's Network whose answers `hooks` changes; the rest is the
@@ -2344,6 +2369,22 @@ mod tests {
             }
             self.net.drive(now, budget)
         }
+        fn push(
+            &mut self,
+            id: ntcp_native::ConnId,
+            now: u64,
+        ) -> ntcp_native::Result<ntcp_native::PushReport> {
+            let mut hooks = self.hooks.borrow_mut();
+            if let Some(id) = hooks.flush_readable.take() {
+                hooks.raised = Some(id);
+            }
+            hooks.pushes.push(id);
+            if let Some(error) = hooks.push_error {
+                return Err(error());
+            }
+            let report = self.net.push(id, now)?;
+            Ok(hooks.push_reports.pop_front().unwrap_or(report))
+        }
         fn drain_events(&mut self, out: &mut [Event]) -> ntcp_native::DrainReport {
             if let Some(id) = self.hooks.borrow_mut().raised.take() {
                 out[0] = Event::Readable(id);
@@ -2355,7 +2396,7 @@ mod tests {
             self.net.drain_events(out)
         }
         fn is_stopped(&self) -> bool {
-            self.net.is_stopped()
+            self.hooks.borrow().stopped || self.net.is_stopped()
         }
         fn failure(&self) -> Option<String> {
             self.net.failure()
@@ -2538,6 +2579,13 @@ mod tests {
         ) -> ntcp_native::Result<ntcp_native::DriveReport> {
             Engine::drive(&mut self.net, now, budget)
         }
+        fn push(
+            &mut self,
+            id: ConnId,
+            now: ntcp_native::Instant,
+        ) -> ntcp_native::Result<ntcp_native::PushReport> {
+            Engine::push(&mut self.net, id, now)
+        }
         fn drain_events(&mut self, out: &mut [ntcp_native::Event]) -> ntcp_native::DrainReport {
             Engine::drain_events(&mut self.net, out)
         }
@@ -2684,7 +2732,16 @@ mod tests {
         let (client, accepted) = relay.connect(listener, 7000);
         // A PDU as SPDK writes it: a header and its data, one writev.
         let (header, data) = ([1u8; 24], [2u8; 4096]);
+        let (out, drives) = (relay.server.counters().out_segments, relay.server.shim());
         assert_eq!(relay.server.write(accepted, &[&header, &data]), Ok(4120));
+        // The write's push sent the three segments of the PDU at once (no
+        // segmentation offload here), without a drive.
+        assert_eq!(relay.server.counters().out_segments - out, 3);
+        let shim = relay.server.shim();
+        assert_eq!(
+            (shim.drives_flush, shim.drives_service),
+            (drives.drives_flush, drives.drives_service)
+        );
         // Not carried across: the client acknowledges nothing yet.
         relay.server.epoll_wait(relay.server_epoll, 8, 0).unwrap();
         let status = relay.server.shim_status(0);
@@ -2707,14 +2764,12 @@ mod tests {
                 .sum::<u64>()
         };
         assert_eq!(sum(&status["write_bytes"]), 1);
-        // Each drive with its frames: the write's flush drive sent the three
-        // segments of the PDU at once (no segmentation offload here).
+        // Each drive with its frames.
         let shim = relay.server.shim();
         assert_eq!(
             shim.transmitted_per_flush_drive.iter().sum::<u64>(),
             shim.drives_flush
         );
-        assert!(shim.transmitted_per_flush_drive[3] >= 1, "{shim:?}");
         assert_eq!(
             shim.transmitted_per_service_drive.iter().sum::<u64>(),
             shim.drives_service
@@ -2727,6 +2782,138 @@ mod tests {
             status["connections"]["listed"][0]["tcp"],
             serde_json::json!({"error": "InvalidHandle"})
         );
+    }
+
+    /// A hooked relay with a connection on port `port`: (relay, hooks,
+    /// client fd, the server's accepted fd, its connection).
+    fn pushed_relay(port: u16) -> (Relay, Rc<RefCell<Hooks>>, i32, i32, ntcp_native::ConnId) {
+        let hooks = Rc::new(RefCell::new(Hooks::default()));
+        let mut relay = Relay::hooked(ROOM, Rc::clone(&hooks));
+        let listener = nodelay_listener(&mut relay, port, true);
+        let (client, accepted) = relay.connect(listener, port);
+        let id = relay.server.connection_of(accepted);
+        hooks.borrow_mut().pushes.clear();
+        (relay, hooks, client, accepted, id)
+    }
+
+    #[test]
+    fn every_write_call_is_pushed_once_and_so_are_nodelay_and_shut_wr() {
+        let (mut relay, hooks, _client, accepted, id) = pushed_relay(7300);
+        let pushes = || hooks.borrow().pushes.clone();
+        let flushes = relay.server.shim().drives_flush;
+        let clock = relay.server.shim().clock_reads;
+        // A writev of three slices is one call, one push; a write of one
+        // buffer another; an empty write none.
+        assert_eq!(relay.server.write(accepted, &[b"ab", b"cd", b"e"]), Ok(5));
+        assert_eq!(pushes(), [id]);
+        assert_eq!(relay.server.write(accepted, &[b"f"]), Ok(1));
+        assert_eq!(relay.server.write(accepted, &[b""]), Ok(0));
+        assert_eq!(pushes(), [id, id]);
+        // No drive follows a write call; each push reads the clock once.
+        let shim = relay.server.shim();
+        assert_eq!(shim.drives_flush, flushes);
+        assert_eq!(shim.clock_reads, clock + 2);
+        assert_eq!((shim.deferred_writes, shim.deferred_flushes), (0, 0));
+        // setsockopt(TCP_NODELAY, 1) pushes, turning it off does not.
+        let nodelay = |relay: &mut Relay, on| {
+            relay
+                .server
+                .setsockopt(accepted, libc::IPPROTO_TCP, libc::TCP_NODELAY, Some(on))
+        };
+        assert_eq!(nodelay(&mut relay, 0), Ok(0));
+        assert_eq!(pushes().len(), 2);
+        assert_eq!(nodelay(&mut relay, 1), Ok(0));
+        assert_eq!(pushes(), [id, id, id]);
+        // shutdown(SHUT_RD) pushes nothing, SHUT_WR its FIN, once.
+        assert_eq!(relay.server.shutdown(accepted, libc::SHUT_RD), Ok(0));
+        assert_eq!(pushes().len(), 3);
+        assert_eq!(relay.server.shutdown(accepted, libc::SHUT_WR), Ok(0));
+        assert_eq!(pushes(), [id, id, id, id]);
+        assert_eq!(relay.server.shutdown(accepted, libc::SHUT_WR), Ok(0));
+        assert_eq!(pushes().len(), 4);
+        // A write call ntcp takes nothing of pushes nothing.
+        assert_eq!(relay.server.write(accepted, &[b"g"]), Err(libc::EPIPE));
+        assert_eq!(pushes().len(), 4);
+        assert_eq!(relay.server.shim().drives_flush, flushes);
+    }
+
+    #[test]
+    fn a_push_at_the_frame_limit_is_pushed_again_until_done_or_blocked() {
+        let (mut relay, hooks, _client, accepted, id) = pushed_relay(7301);
+        let more = ntcp_native::PushReport {
+            more: true,
+            more_work: true,
+            ..Default::default()
+        };
+        let blocked = ntcp_native::PushReport {
+            tx_blocked: true,
+            ..more
+        };
+        // Pushed again while more output is selectable, until a push sends
+        // all (then the Network's own report: nothing left).
+        hooks.borrow_mut().push_reports = [more, more].into();
+        assert_eq!(relay.server.write(accepted, &[b"a"]), Ok(1));
+        assert_eq!(hooks.borrow().pushes, [id; 3]);
+        // A blocked push is not repeated: the next drive retries it.
+        hooks.borrow_mut().pushes.clear();
+        hooks.borrow_mut().push_reports = [more, blocked, more].into();
+        assert_eq!(relay.server.write(accepted, &[b"b"]), Ok(1));
+        assert_eq!(hooks.borrow().pushes, [id; 2]);
+        assert!(relay.server.push_pending().0);
+    }
+
+    #[test]
+    fn a_pushs_work_and_deadline_wait_for_the_next_drive_and_the_earliest_counts() {
+        let (mut relay, hooks, _client, accepted, _) = pushed_relay(7302);
+        assert_eq!(relay.server.push_pending(), (false, None));
+        let report = |more_work, deadline| ntcp_native::PushReport {
+            more_work,
+            next_deadline: Some(deadline),
+            ..Default::default()
+        };
+        // Autocorking held the first (more work, its deadline now), the
+        // second reported a later deadline: the earliest is kept, and the
+        // work.
+        hooks.borrow_mut().push_reports = [report(true, 5), report(false, 9)].into();
+        assert_eq!(relay.server.write(accepted, &[b"a"]), Ok(1));
+        assert_eq!(relay.server.write(accepted, &[b"b"]), Ok(1));
+        assert_eq!(relay.server.push_pending(), (true, Some(5)));
+        // The next drive (any: here an epoll_wait's) takes both over.
+        relay.server.epoll_wait(relay.server_epoll, 8, 0).unwrap();
+        assert_eq!(relay.server.push_pending(), (false, None));
+        // A push without either leaves none.
+        hooks.borrow_mut().push_reports = [ntcp_native::PushReport::default()].into();
+        assert_eq!(relay.server.write(accepted, &[b"c"]), Ok(1));
+        assert_eq!(relay.server.push_pending(), (false, None));
+    }
+
+    #[test]
+    fn a_push_that_finds_the_network_stopped_leaves_the_drain_to_the_next_drive() {
+        let (mut relay, hooks, _client, accepted, id) = pushed_relay(7303);
+        {
+            let mut hooks = hooks.borrow_mut();
+            hooks.push_error = Some(|| ntcp_native::Error::Stopped);
+            hooks.stopped = true;
+        }
+        // The write's bytes were taken: the call returns them, and the
+        // owner drives before it sleeps.
+        assert_eq!(relay.server.write(accepted, &[b"a"]), Ok(1));
+        assert_eq!(hooks.borrow().pushes, [id]);
+        assert!(relay.server.push_pending().0);
+        // Logged once, whatever pushes follow.
+        assert_eq!(relay.server.write(accepted, &[b"b"]), Ok(1));
+        assert_eq!(hooks.borrow().pushes, [id, id]);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "a push failed and left the network running: handle belongs to another instance or generation"
+    )]
+    fn a_push_that_fails_and_leaves_the_network_running_panics() {
+        // InvalidHandle too: the write just took bytes of the connection.
+        let (mut relay, hooks, _client, accepted, _) = pushed_relay(7304);
+        hooks.borrow_mut().push_error = Some(|| ntcp_native::Error::InvalidHandle);
+        let _ = relay.server.write(accepted, &[b"a"]);
     }
 
     /// The data segments of `packets` (IPv4 TCP) from stream offset `start`
@@ -2976,6 +3163,8 @@ mod tests {
         uncounted!(ref acceptable(listener: ListenerId) -> ntcp_native::Result<bool>);
         uncounted!(mut drive(now: ntcp_native::Instant, budget: ntcp_native::WorkBudget)
             -> ntcp_native::Result<ntcp_native::DriveReport>);
+        uncounted!(mut push(id: ConnId, now: ntcp_native::Instant)
+            -> ntcp_native::Result<ntcp_native::PushReport>);
         uncounted!(mut drain_events(out: &mut [Event]) -> ntcp_native::DrainReport);
         uncounted!(ref is_stopped() -> bool);
         uncounted!(ref failure() -> Option<String>);

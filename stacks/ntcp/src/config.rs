@@ -6,22 +6,23 @@
 //!  "max_connections": 1024, "eal_args": [], "status": "/run/ntcp-status.json",
 //!  "flush": "deferred" | "immediate", "lcores": "main" | "owners",
 //!  "memory_bytes": 25769803776, "rmem_max": 212992, "wmem_max": 212992,
-//!  "mbufs_per_queue": 16383, "residence": false}
+//!  "mbufs_per_queue": 16383, "residence": false, "autocorking": true}
 //!
 //! "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
 //! required, "pci" and "memory_bytes" for dpdk ("pci" only for it), "peer"
 //! for (and only for) loopback-pair; "gateway", "cpus", "eal_args",
-//! "status", "flush", "lcores", "rmem_max", "wmem_max", "mbufs_per_queue"
-//! and "residence" are optional, as is "memory_bytes" for loopback-pair. "residence" (default
+//! "status", "flush", "lcores", "rmem_max", "wmem_max", "mbufs_per_queue",
+//! "residence" and "autocorking" are optional, as is "memory_bytes" for loopback-pair. "residence" (default
 //! false), a diagnostic of a build with the "dpdk" feature, has every owner
 //! record how long each request stays in it (residence.rs).
 //! The owners share "address": its TCP flows are divided among them by
 //! hash. "max_connections" bounds each owner's connections, and its buffer
 //! budget is sized for that many. "cpus", if given, has one CPU per owner
-//! thread. "flush" (default "deferred") is when the owner drives accepted
-//! writes onto the wire (owner.rs): "deferred" drives the first since the
-//! last flush at once and leaves the rest to the next flush, "immediate",
-//! a diagnostic, drives every one at once. "lcores" (default "main", dpdk
+//! thread. "flush" (default "deferred") is what follows a write call's push
+//! (owner.rs): "deferred" nothing, what the push left waiting for the next
+//! drive; "immediate", a diagnostic, a drive with the flush budget. (Up to
+//! the push, "deferred" drove only the first write since the last flush at
+//! once.) "lcores" (default "main", dpdk
 //! only) is which EAL lcores ntcp_mux_init starts (dpdk.rs eal_args): "main"
 //! its main lcore alone, the owners joining EAL as registered threads,
 //! "owners" one lcore per owner, lcore i on cpus[i] (so it needs "cpus"),
@@ -41,6 +42,11 @@
 //! the queue's ring descriptors (ntcp refuses the port otherwise); without
 //! it the port takes ntcp's default, 16383 (about 40 MB of hugepages a
 //! queue). The status file names the effective count.
+//! "autocorking" (default true) is ntcp's tcp.autocorking (Linux's
+//! net.ipv4.tcp_autocorking): whether a push (owner.rs) on a device that
+//! completes frames later holds a small write while an earlier data frame
+//! of its connection is still in the device. false is a diagnostic; the
+//! status file names the setting.
 
 use serde_json::{Map, Value};
 use std::net::Ipv4Addr;
@@ -57,11 +63,11 @@ pub enum Io {
 /// When an owner drives the writes ntcp accepts onto the wire.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Flush {
-    /// The first write since the last flush at once, later ones at the next
-    /// flush (epoll_wait, sync, shutdown, close, a blocking call's drive).
+    /// Each write call's push alone; what it left waits for the next drive.
     #[default]
     Deferred,
-    /// Every write at once: a diagnostic of what the deferral costs.
+    /// A drive with the flush budget after each write call's push: a
+    /// diagnostic.
     Immediate,
 }
 
@@ -126,9 +132,11 @@ pub struct Config {
     pub mbufs_per_queue: Option<u32>,
     /// The residence diagnostic (residence.rs).
     pub residence: bool,
+    /// ntcp's tcp.autocorking.
+    pub autocorking: bool,
 }
 
-const KEYS: [&str; 19] = [
+const KEYS: [&str; 20] = [
     "io",
     "pci",
     "address",
@@ -148,6 +156,7 @@ const KEYS: [&str; 19] = [
     "rmem_max",
     "wmem_max",
     "residence",
+    "autocorking",
 ];
 
 /// The most owners on the address: DPDK queues and the hash table's
@@ -382,6 +391,11 @@ impl Config {
         if residence && !cfg!(feature = "dpdk") {
             return Err("\"residence\" needs a build with the \"dpdk\" feature".into());
         }
+        let autocorking = match object.get("autocorking") {
+            None => true,
+            Some(Value::Bool(on)) => *on,
+            Some(v) => return Err(format!("\"autocorking\" is not true or false: {v}")),
+        };
         Ok(Self {
             io,
             pci,
@@ -401,6 +415,7 @@ impl Config {
             socket_buffer_max,
             mbufs_per_queue,
             residence,
+            autocorking,
         })
     }
 }
@@ -486,6 +501,23 @@ mod tests {
             let config = Config::parse(&text).unwrap();
             assert_eq!(config.flush, flush);
             assert_eq!(flush.name(), mode);
+        }
+    }
+
+    #[test]
+    fn autocorking_is_on_unless_turned_off_and_a_boolean() {
+        assert!(Config::parse(DPDK).unwrap().autocorking);
+        for (value, on) in [("true", true), ("false", false)] {
+            let text = DPDK.replace("\"mtu\"", &format!("\"autocorking\": {value}, \"mtu\""));
+            assert_eq!(Config::parse(&text).unwrap().autocorking, on);
+        }
+        for value in ["0", "\"off\"", "null"] {
+            let text = DPDK.replace("\"mtu\"", &format!("\"autocorking\": {value}, \"mtu\""));
+            let error = Config::parse(&text).unwrap_err();
+            assert!(
+                error.contains("\"autocorking\" is not true or false"),
+                "{value}: {error}"
+            );
         }
     }
 

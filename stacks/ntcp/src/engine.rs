@@ -4,8 +4,8 @@
 use ntcp_io::{PacketIo, PacketLayer, TxOutcome};
 use ntcp_native::{
     ConnId, ConnectOptions, ConnectionInfo, Counters, DrainReport, DriveReport, Event, Instant,
-    ListenerId, Network, ReadOutcome, Readiness, Result, TimestampEvent, WorkBudget, WriteOptions,
-    WriteReceipt,
+    ListenerId, Network, PushReport, ReadOutcome, Readiness, Result, TimestampEvent, WorkBudget,
+    WriteOptions, WriteReceipt,
 };
 use std::io;
 use std::net::SocketAddr;
@@ -78,6 +78,10 @@ pub trait Engine {
     fn readiness(&mut self, id: ConnId) -> Result<Readiness>;
     fn acceptable(&self, listener: ListenerId) -> Result<bool>;
     fn drive(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport>;
+    /// Network::push (ntcp aa41627): Linux's tcp_push of connection `id`
+    /// alone, at `now`, where a write call, setsockopt(TCP_NODELAY, 1) or
+    /// shutdown(SHUT_WR) ends.
+    fn push(&mut self, id: ConnId, now: Instant) -> Result<PushReport>;
     fn drain_events(&mut self, out: &mut [Event]) -> DrainReport;
     fn is_stopped(&self) -> bool;
     /// Network::failure, as text: why the network stopped, where an error
@@ -173,6 +177,9 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn drive(&mut self, now: Instant, budget: WorkBudget) -> Result<DriveReport> {
         Network::drive(self, now, budget)
+    }
+    fn push(&mut self, id: ConnId, now: Instant) -> Result<PushReport> {
+        Network::push(self, id, now)
     }
     fn drain_events(&mut self, out: &mut [Event]) -> DrainReport {
         Network::drain_events(self, out)

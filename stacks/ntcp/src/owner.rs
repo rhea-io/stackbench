@@ -35,21 +35,32 @@
 //! term for a reservation since c151, and Network::drive (driver.rs:94: a
 //! drive with `budget.receive` 0 receives nothing).
 //!
-//! Hybrid flush. A write that ntcp accepts is driven onto the wire at once
-//! only if it is the first since the last flush; later writes only mark
-//! the owner dirty, and epoll_wait, sync, shutdown and close flush a dirty
-//! owner first. A round of writes to many connections thus costs two
-//! transmit passes, not one per write. The owner counts how that goes
-//! (`Shim`): the writes it deferred, the drives that took deferred writes
-//! out, how many events each epoll_wait returned, the drives of each kind
-//! and how long epoll_waits took and spun with nothing ready, and every
-//! read of the clock it makes (`Shim::clock_reads`). With "flush":
-//! "immediate" in the configuration (a diagnostic) every accepted write is
-//! driven at once and none is deferred.
+//! Push. Where Linux's sendmsg ends in tcp_push, the owner pushes the
+//! connection (ntcp's `Network::push`, since aa41627): once at the end of
+//! every write call that ntcp accepted bytes of (all the slices of a writev
+//! or sendmsg, or the writes of one buffer, are one call), and after
+//! setsockopt(TCP_NODELAY, 1) and shutdown(SHUT_WR) on a connection, which
+//! Linux pushes inside the call. A push sends that connection's output
+//! alone, again while it stops at ntcp's frame limit with backend room
+//! left; timers, input and the other connections' output stay with the
+//! drives. With autocorking (ntcp's `tcp.autocorking`, the configuration's
+//! "autocorking", on by default) a push on a device that completes frames
+//! later (DPDK) holds a small write while an earlier data frame of the
+//! connection is still in the device, as Linux's tcp_should_autocork; the
+//! next drive sends it. A push that held output, left output for want of
+//! backend room or stopped at the frame limit reports more work: the owner
+//! drives before it sleeps, and it sleeps no later than the earliest of its
+//! last drive's deadline and those its pushes reported since (`idle`). No
+//! write is deferred to a later flush any more (the `Shim` counts of
+//! deferral stay 0); with "flush": "immediate" in the configuration (a
+//! diagnostic) a drive with the flush budget follows each write call's push.
+//! The owner counts (`Shim`) how many events each epoll_wait returned, the
+//! drives of each kind and how long epoll_waits took and spun with nothing
+//! ready, and every read of the clock it makes (`Shim::clock_reads`).
 //!
-//! Clock. Every drive, a flush's too, reads the clock afresh for the tick it
-//! gives ntcp (`Owner::now`), never one taken before. An epoll_wait reads it
-//! once more on entry, after its flush, for the base of its timeout and of
+//! Clock. Every drive, a flush's too, and every push reads the clock afresh
+//! for the tick it gives ntcp (`Owner::now`), never one taken before. An
+//! epoll_wait reads it once more on entry for the base of its timeout and of
 //! its wait_ns; each pass of its loop then reads it only for the pass's
 //! drive, whose tick also tells whether the timeout passed and, for the pass
 //! that finds events, ends the wait: one read per pass, as Linux's busy poll
@@ -72,7 +83,8 @@
 //!
 //! Probe. With "residence" in the configuration (a diagnostic,
 //! residence.rs) the owner tells its `Probe` of every read, write, close
-//! and drive, and of every Readable a drive's arrival raised; without, it
+//! and drive, each push as a drive with the flush budget (it transmits
+//! only), and of every Readable a drive's arrival raised; without, it
 //! has none, and each of those places only tests for it. An arrival's
 //! Readable that a drain hands out with no full drive since the last drain
 //! was raised by a flush drive. Up to ntcp cad8b1b that was one that
@@ -691,19 +703,17 @@ pub struct Shim {
     pub events_per_wait: [u64; EVENT_BUCKETS.len()],
     /// The epoll_waits that returned none (their timeout passed).
     pub empty_epoll_waits: u64,
-    /// Writes ntcp accepted that were not driven at once: not the first
-    /// since the last flush, they marked the owner dirty (none with
-    /// Flush::Immediate).
+    /// Writes ntcp accepted that were not driven at once, and the drives
+    /// that took such writes out: the hybrid flush's, which every write
+    /// call's push replaced, so both stay 0 (kept for the status file's
+    /// schema until the flush setting is retired).
     pub deferred_writes: u64,
-    /// Drives that found deferred writes pending and took them out: a
-    /// flush (epoll_wait, sync, shutdown, close), or another drive that
-    /// came first (a blocking call's, connect's, listen's).
     pub deferred_flushes: u64,
     /// Closes with SO_LINGER on and a zero time that aborted their
     /// connection (a reset, not a FIN).
     pub aborts: u64,
-    /// Nanoseconds inside epoll_waits: from an epoll_wait's entry, after the
-    /// flush of deferred writes it begins with, to the tick of the drive
+    /// Nanoseconds inside epoll_waits: from an epoll_wait's entry to the
+    /// tick of the drive
     /// that found the events it returned or the first at or past its
     /// timeout (that drive's own work and the collection of the events
     /// after its tick are not in it).
@@ -715,15 +725,15 @@ pub struct Shim {
     /// descriptor, its sleeps too. Zero for an epoll_wait whose first drive
     /// finds events.
     pub spin_ns: u64,
-    /// Reads of CLOCK_MONOTONIC (Owner::now): one per drive, one per
-    /// epoll_wait's entry, one per sleep on a backend's descriptor and those
+    /// Reads of CLOCK_MONOTONIC (Owner::now): one per drive, one per push,
+    /// one per epoll_wait's entry, one per sleep on a backend's descriptor and those
     /// of a lingering close's deadline. Not the thread CPU time read when a
     /// counter snapshot is answered, nor the residence diagnostic's own.
     pub clock_reads: u64,
-    /// Drives with the flush budget (transmit only): a write's (the first
-    /// since the last flush, or every one with Flush::Immediate), a flush of
-    /// deferred writes (epoll_wait, sync, shutdown, close), connect's SYN,
-    /// shutdown's FIN and listen's waits for a closed listener's port.
+    /// Drives with the flush budget (transmit only): connect's SYN, listen's
+    /// waits for a closed listener's port, a write call's with
+    /// Flush::Immediate (after its push) and the final flush of the output
+    /// pushes left (`Owner::flush`). Pushes are not drives.
     pub drives_flush: u64,
     /// Full drives: one per pass of epoll_wait's loop, per sync and per step
     /// of a blocking call or a lingering close.
@@ -808,7 +818,8 @@ pub trait Probe {
     /// The owner closed connection `id`.
     fn closed(&mut self, id: ConnId);
     /// A drive at `now` with the flush budget (`flush`) or the full one
-    /// returned `report`.
+    /// returned `report`; a push is told as a drive with the flush budget,
+    /// its report the frames it transmitted and whether it was blocked.
     fn drove(&mut self, net: &mut dyn Engine, now: u64, flush: bool, report: Option<&DriveReport>);
     /// What it recorded, for the status file's shim section.
     fn status(&self) -> serde_json::Value;
@@ -965,13 +976,15 @@ pub struct Owner {
     drain_after_full: bool,
     /// The drains begun so far, the one going on included.
     drains: u64,
-    /// Writes were accepted that no drive has transmitted yet.
-    dirty: bool,
+    /// A push since the last drive reported more work (output autocorking
+    /// held, output left for backend room or the frame limit): drive before
+    /// sleeping.
+    push_work: bool,
+    /// The earliest next deadline the pushes since the last drive reported.
+    push_deadline: Option<u64>,
     /// Whether a drive found the network stopped and logged its failure:
     /// once per owner.
     stop_logged: bool,
-    /// No write since the last flush: the next one is driven at once.
-    fresh: bool,
     flush: Flush,
     next_bind_port: u16,
     stopped: bool,
@@ -1029,9 +1042,9 @@ impl Owner {
             full_undrained: false,
             drain_after_full: false,
             drains: 0,
-            dirty: false,
+            push_work: false,
+            push_deadline: None,
             stop_logged: false,
-            fresh: true,
             flush,
             next_bind_port: *BIND_PORTS.start(),
             stopped: false,
@@ -1142,14 +1155,7 @@ impl Owner {
             // stops it first, its cause in failure(). The drain hands out
             // NetworkStopped; the cause is logged once.
             Err(e) if self.net.is_stopped() => {
-                if !self.stop_logged {
-                    self.stop_logged = true;
-                    let failure = self.net.failure();
-                    crate::diagnose(
-                        &format!("the {kind} drive found the network stopped ({e})"),
-                        failure.as_deref().unwrap_or("ntcp recorded no failure"),
-                    );
-                }
+                self.log_stop(&format!("the {kind} drive"), &e);
                 None
             }
             // An error from a network that runs on is the shim's: Stopped
@@ -1160,10 +1166,10 @@ impl Owner {
         if let Some(probe) = &mut self.probe {
             probe.drove(&mut *self.net, now, flush, report.as_ref());
         }
-        // Whatever was written is on its way; a drive that ran out of
-        // transmit budget reports more work.
-        self.shim.deferred_flushes += u64::from(self.dirty);
-        self.dirty = false;
+        // The drive sent what the pushes since the last left, and its report
+        // has the network's next deadline, theirs included.
+        self.push_work = false;
+        self.push_deadline = None;
         if let Some(watch) = &mut self.watch
             && watch.due(now)
         {
@@ -1205,30 +1211,78 @@ impl Owner {
         }
     }
 
-    /// Flush a dirty owner; the next write is driven at once.
-    pub fn flush(&mut self) {
-        if self.dirty {
-            self.flush_now();
+    /// Log, once per owner, that `what` found the network stopped with
+    /// `error`, and why ntcp stopped it (Network::failure). The next drain
+    /// hands out NetworkStopped.
+    fn log_stop(&mut self, what: &str, error: &Error) {
+        if !self.stop_logged {
+            self.stop_logged = true;
+            let failure = self.net.failure();
+            crate::diagnose(
+                &format!("{what} found the network stopped ({error})"),
+                failure.as_deref().unwrap_or("ntcp recorded no failure"),
+            );
         }
-        self.fresh = true;
     }
 
-    /// A write call to connection `id` ends, having written some.
+    /// Send what pushes left for the next drive (more work they reported),
+    /// before the owner ends.
+    pub fn flush(&mut self) {
+        if self.push_work {
+            self.flush_now();
+        }
+    }
+
+    /// Linux's tcp_push of connection `id` (Network::push), where a write
+    /// call, setsockopt(TCP_NODELAY, 1) or shutdown(SHUT_WR) ends: again
+    /// while a push stops at ntcp's frame limit with backend room left. Its
+    /// more work and deadline are kept for the next sleep (`idle`).
+    ///
+    /// Each call site has just called ntcp successfully on `id` (a write it
+    /// took bytes of, set_nodelay, shutdown_write) with no drive between, so
+    /// ntcp cannot have released, closed or aborted it: an error of a
+    /// network that runs on, InvalidHandle among them, is a bug and panics,
+    /// as a drive's. A network that stopped is logged once (`log_stop`); the
+    /// next drive drains its NetworkStopped.
+    fn push(&mut self, id: ConnId) {
+        loop {
+            let now = self.now();
+            let report = match self.net.push(id, now) {
+                Ok(report) => report,
+                Err(e) if self.net.is_stopped() => {
+                    self.log_stop("a push", &e);
+                    self.push_work = true;
+                    return;
+                }
+                Err(e) => panic!("a push failed and left the network running: {e}"),
+            };
+            if let Some(probe) = &mut self.probe {
+                let sent = DriveReport {
+                    transmitted: report.transmitted,
+                    tx_blocked: report.tx_blocked,
+                    ..Default::default()
+                };
+                probe.drove(&mut *self.net, now, true, Some(&sent));
+            }
+            self.push_work |= report.more_work;
+            if let Some(deadline) = report.next_deadline {
+                self.push_deadline = Some(self.push_deadline.map_or(deadline, |d| d.min(deadline)));
+            }
+            if !report.more || report.tx_blocked {
+                return;
+            }
+        }
+    }
+
+    /// A write call to connection `id` ends, having written some: push it
+    /// (and, with Flush::Immediate, drive with the flush budget).
     fn written(&mut self, id: ConnId) {
         if let Some(probe) = &mut self.probe {
             probe.written(id);
         }
-        self.wrote();
-    }
-
-    /// A write was accepted.
-    fn wrote(&mut self) {
-        if self.fresh || self.flush == Flush::Immediate {
+        self.push(id);
+        if self.flush == Flush::Immediate {
             self.flush_now();
-            self.fresh = false;
-        } else {
-            self.shim.deferred_writes += 1;
-            self.dirty = true;
         }
     }
 
@@ -1245,7 +1299,6 @@ impl Owner {
             self.shim.received_per_drive[usize::from(RECEIVE_BUCKET[r.received])] += 1;
             self.shim.transmitted_per_service_drive[transmit_bucket(r.transmitted)] += 1;
         }
-        self.fresh = true;
         // ntcp tells, as the drive returns, whether drain_events has anything
         // (DriveReport::events_pending): with nothing pending a drain made
         // before any other call on the Network hands out nothing. Between the
@@ -1280,17 +1333,27 @@ impl Owner {
     }
 
     /// Wait for packets, the next ntcp timer or `deadline`, whichever comes
-    /// first; a backend without a descriptor (DPDK) is busy-polled.
+    /// first, the timers as the last drive's `report` and the pushes since
+    /// tell them; a backend without a descriptor (DPDK) is busy-polled. A
+    /// push since the last drive that reported more work does not wait: the
+    /// caller drives first.
     fn idle(&mut self, report: Option<DriveReport>, deadline: Option<u64>) {
+        if self.push_work {
+            return;
+        }
         let Some(fd) = self.net.wait_fd() else {
             std::hint::spin_loop();
             return;
         };
         let now = self.now();
         let mut until = now.saturating_add(MAX_IDLE_NS);
-        for limit in [deadline, report.and_then(|r| r.next_deadline)]
-            .into_iter()
-            .flatten()
+        for limit in [
+            deadline,
+            report.and_then(|r| r.next_deadline),
+            self.push_deadline,
+        ]
+        .into_iter()
+        .flatten()
         {
             until = until.min(limit);
         }
@@ -2102,18 +2165,20 @@ impl Owner {
         let State::Connected(id) = socket.state else {
             return Err(libc::ENOTCONN);
         };
-        // The FIN follows the data written before it.
-        self.flush();
         let socket = self.socket_mut(fd)?;
-        if write && !socket.write_shut && !socket.closed {
+        let shut = write && !socket.write_shut && !socket.closed;
+        if shut {
             self.net.shutdown_write(id).map_err(|e| errno::of(&e))?;
         }
         let socket = self.socket_mut(fd)?;
         socket.read_shut |= read;
         socket.write_shut |= write;
         self.notify(fd, ANY, true);
-        // The FIN leaves at once.
-        self.flush_now();
+        // The FIN leaves at once, behind the data written before it, as
+        // Linux's tcp_shutdown pushes it.
+        if shut {
+            self.push(id);
+        }
         Ok(0)
     }
 
@@ -2122,7 +2187,6 @@ impl Owner {
         if !matches!(self.descriptors.get(fd), Some(Some(_))) {
             return Err(libc::EBADF);
         }
-        self.flush();
         match self.descriptors[fd].take().expect("checked") {
             Descriptor::Socket(socket) => {
                 let mut lingering = None;
@@ -2343,6 +2407,12 @@ impl Owner {
                 let state = socket.state;
                 if let State::Connected(id) | State::Connecting(id) = state {
                     match self.set_nodelay(id, on) {
+                        // Linux's do_tcp_setsockopt pushes what Nagle held
+                        // (tcp_push_pending_frames). A connecting socket
+                        // has written nothing; the establishment and an
+                        // accept apply an inherited option before any write
+                        // and push nothing either.
+                        Ok(()) if on && state == State::Connected(id) => self.push(id),
                         Ok(()) => {}
                         // An ended connection keeps the option.
                         Err(Error::ConnectionClosed(_) | Error::InvalidHandle) => {}
@@ -2526,9 +2596,7 @@ impl Owner {
         if max == 0 {
             return Err(libc::EINVAL);
         }
-        // The flush's drives read the clock for themselves; the wait and its
-        // timeout count from after them.
-        self.flush();
+        // Its first drive sends what the pushes since the last left.
         let entered = self.now();
         let deadline = u64::try_from(timeout_ms)
             .ok()
@@ -2571,7 +2639,6 @@ impl Owner {
     }
 
     pub fn sync(&mut self) -> Result<i32> {
-        self.flush();
         self.service();
         if self.stopped && self.net.is_stopped() {
             return Err(libc::ENETDOWN);
@@ -2583,6 +2650,12 @@ impl Owner {
 /// What the crate's tests of real Networks look at and break.
 #[cfg(test)]
 impl Owner {
+    /// Whether a push since the last drive left work, and the earliest
+    /// deadline the pushes since reported.
+    pub(crate) fn push_pending(&self) -> (bool, Option<u64>) {
+        (self.push_work, self.push_deadline)
+    }
+
     /// The connection socket `fd` holds.
     pub(crate) fn connection_of(&mut self, fd: i32) -> ConnId {
         match self.socket(fd).expect("socket").1.state {
@@ -2646,6 +2719,12 @@ mod tests {
         error: Option<fn() -> Error>,
         /// What is_stopped tells.
         stopped: bool,
+        /// Each push's tick, and the reports the next pushes give (then
+        /// the default: nothing sent, nothing left).
+        pushes: Vec<u64>,
+        push_report: VecDeque<ntcp_native::PushReport>,
+        /// What wait_fd tells (None: busy-polled, as DPDK).
+        wait: Option<std::os::fd::RawFd>,
     }
 
     /// An engine without connections that is busy-polled as DPDK is (no
@@ -2761,6 +2840,16 @@ mod tests {
                 ..Default::default()
             })
         }
+        /// A push the test set up: its report, or a failure (`error`, None:
+        /// Stopped) where `pending` is None.
+        fn push(&mut self, _: ConnId, now: u64) -> ntcp_native::Result<ntcp_native::PushReport> {
+            let mut drives = self.drives.borrow_mut();
+            drives.pushes.push(now);
+            if drives.pending.is_none() {
+                return Err(drives.error.map_or(Error::Stopped, |error| error()));
+            }
+            Ok(drives.push_report.pop_front().unwrap_or_default())
+        }
         fn drain_events(&mut self, _: &mut [Event]) -> DrainReport {
             self.drives.borrow_mut().drains += 1;
             DrainReport {
@@ -2778,7 +2867,7 @@ mod tests {
                 .then(|| "the fake engine stopped".to_string())
         }
         fn wait_fd(&self) -> Option<std::os::fd::RawFd> {
-            None
+            self.drives.borrow().wait
         }
         fn counters(&self) -> Counters {
             Counters::default()
@@ -2992,7 +3081,7 @@ mod tests {
     }
 
     #[test]
-    fn every_drive_flushes_too_reads_the_clock_afresh_and_the_wait_begins_after_the_flush() {
+    fn every_drive_reads_the_clock_afresh_and_an_epoll_wait_drives_what_pushes_left_first() {
         let (mut owner, drives) = busy_counted(2);
         let epfd = owner.epoll_create().unwrap();
         let fd = owner
@@ -3002,11 +3091,22 @@ mod tests {
             owner.epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, Some((EPOLLOUT, 7))),
             Ok(0)
         );
-        // Deferred writes pending: the flush drives until one transmits less
-        // than its budget, three drives.
-        owner.dirty = true;
+        // Output a push left (it reported more work): the final flush
+        // drives until one transmits less than its budget, three drives,
+        // and the first drive takes the push's work.
+        owner.push_work = true;
+        owner.push_deadline = Some(1);
+        owner.flush();
+        assert_eq!((owner.push_work, owner.push_deadline), (false, None));
+        // Without such work it drives nothing.
+        owner.flush();
+        assert_eq!(drives.borrow().flush, 3);
+        // An epoll_wait with a push's work pending flushes nothing first:
+        // its first service drive sends it.
+        owner.push_work = true;
         let ready = owner.epoll_wait(epfd, 8, 1000).unwrap();
         assert_eq!(ready, [(EPOLLOUT | EPOLLHUP, 7)]);
+        assert!(!owner.push_work);
         // Readings 1-3 the flush drives', 4 the entry, 5 the service drive's:
         // each drive its own, none a tick another drive or the entry took.
         assert_eq!(
@@ -3021,20 +3121,45 @@ mod tests {
         let shim = owner.shim();
         assert_eq!((shim.clock_reads, readings()), (5, 5));
         assert_eq!((shim.drives_flush, shim.drives_service), (3, 1));
-        assert_eq!(shim.deferred_flushes, 1);
-        // From the entry, after the flush, to the finding drive's tick.
+        assert_eq!((shim.deferred_writes, shim.deferred_flushes), (0, 0));
+        // From the entry to the finding drive's tick.
         assert_eq!((shim.wait_ns, shim.spin_ns), (STEP, 0));
-        // sync: nothing to flush, one service drive and its reading.
+        // sync: one service drive and its reading.
         assert_eq!(owner.sync(), Ok(0));
         assert_eq!(drives.borrow().ticks.last(), Some(&(6 * STEP, false)));
         assert_eq!(owner.shim().clock_reads, 6);
-        // A write's flush (the first since the last): one drive, one reading.
-        owner.fresh = true;
-        owner.wrote();
-        assert_eq!(drives.borrow().ticks.last(), Some(&(7 * STEP, true)));
-        assert_eq!(owner.shim().clock_reads, 7);
         // The status file names the count.
-        assert_eq!(owner.shim_status(0)["clock_reads"], 7);
+        assert_eq!(owner.shim_status(0)["clock_reads"], 6);
+    }
+
+    #[test]
+    fn idle_does_not_sleep_while_a_push_left_work_and_wakes_by_a_pushs_deadline() {
+        let (mut owner, drives) = busy(8, &[]);
+        // A descriptor nothing makes readable: idle sleeps on it.
+        let (quiet, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        drives.borrow_mut().wait = Some(quiet.as_raw_fd());
+        let ms = std::time::Duration::from_millis;
+        // No timer, no deadline, no push: the longest sleep.
+        let start = std::time::Instant::now();
+        owner.idle(None, None);
+        assert!(start.elapsed() >= ms(9), "{:?}", start.elapsed());
+        // A push's deadline 2 ms ahead ends the sleep there.
+        owner.push_deadline = Some(monotonic_ns() + 2_000_000);
+        let start = std::time::Instant::now();
+        owner.idle(None, None);
+        let slept = start.elapsed();
+        assert!(slept >= ms(1) && slept < ms(9), "{slept:?}");
+        // A push that left work: no sleep, not even a clock read, whatever
+        // the caller's deadline; the caller drives first.
+        owner.push_work = true;
+        let reads = owner.shim().clock_reads;
+        let start = std::time::Instant::now();
+        owner.idle(None, Some(monotonic_ns() + 1_000_000_000));
+        assert!(start.elapsed() < ms(5), "{:?}", start.elapsed());
+        assert_eq!(owner.shim().clock_reads, reads);
+        // The drive that sends it clears both.
+        assert_eq!(owner.sync(), Ok(0));
+        assert_eq!(owner.push_pending(), (false, None));
     }
 
     #[test]
@@ -3103,7 +3228,7 @@ mod tests {
             assert_eq!((drives.borrow().full, drives.borrow().drains), (1, 1));
             assert!(owner.stop_logged);
             // A flush stops at the first drive.
-            owner.dirty = true;
+            owner.push_work = true;
             owner.flush();
             assert_eq!(drives.borrow().flush, 1);
         }
@@ -3124,7 +3249,7 @@ mod tests {
     )]
     fn time_that_went_backwards_panics() {
         let (mut owner, _) = failing(|| Error::TimeWentBackwards, false);
-        owner.dirty = true;
+        owner.push_work = true;
         owner.flush();
     }
 
@@ -3143,7 +3268,7 @@ mod tests {
     )]
     fn a_flush_drive_that_fails_and_leaves_the_network_running_panics() {
         let (mut owner, _) = failing(invalid_state, false);
-        owner.dirty = true;
+        owner.push_work = true;
         owner.flush();
     }
 
@@ -3167,11 +3292,10 @@ mod tests {
                 owner.set_probe(Box::new(Recording(Rc::new(RefCell::new(Told::default())))));
             }
             let epfd = owner.epoll_create().unwrap();
-            owner.dirty = true;
+            owner.push_work = true;
+            owner.flush();
             assert!(owner.epoll_wait(epfd, 8, 1).unwrap().is_empty());
             assert_eq!(owner.sync(), Ok(0));
-            owner.fresh = true;
-            owner.wrote();
             let ticks = drives.borrow().ticks.clone();
             (owner.shim().clock_reads, readings(), ticks)
         };

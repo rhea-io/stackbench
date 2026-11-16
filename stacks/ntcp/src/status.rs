@@ -11,6 +11,7 @@
 //!  "build": {"profile": "release", "opt_level": "3", "debug": false,
 //!            "debug_level": "0" | null, "debug_assertions": false},
 //!  "flush": "deferred" | "immediate", "lcores": "main" | "owners",
+//!  "autocorking": true | false,
 //!  "timer_wheel": {"preset": "datacenter", "tick_ns": 1024, "slots": 64,
 //!                  "levels": 13, "coverage_ns": N},
 //!  "max_connections_per_owner": 1024,
@@ -200,10 +201,14 @@
 //! ntcp's live sizes as that memory again (owner.rs size_from_memory).
 //!
 //! "flush" is the configuration's flush mode (config.rs Flush): "deferred",
-//! the default, or "immediate", a diagnostic that drives every accepted
-//! write at once, so that its owners defer none. "lcores" is the
+//! the default, or "immediate", a diagnostic that drives with the flush
+//! budget after every write call's push. Since each write call is pushed,
+//! no owner defers a write in either mode. "lcores" is the
 //! configuration's EAL lcores (config.rs Lcores): "main", the default, or
 //! "owners", an EAL lcore per owner on which each owner runs.
+//! "autocorking" is the configuration's (config.rs; ntcp's
+//! tcp.autocorking): true, the default, or false, a diagnostic under which
+//! no push holds a write (the owners' "autocorked" stays 0).
 //! "timer_wheel" is the owners' timer wheel (ntcp's
 //! EndpointConfig::timer_wheel, lib.rs TIMER_WHEEL): its preset and the
 //! geometry ntcp resolves it to in the owners' nanosecond timebase, level

@@ -550,7 +550,7 @@ fn socket_options() {
 }
 
 #[test]
-fn a_second_write_in_a_round_waits_for_the_flush() {
+fn a_second_write_in_a_round_is_pushed_at_once() {
     let (ready_tx, ready_rx) = channel();
     let (written_tx, written_rx) = channel();
     let (checked_tx, checked_rx) = channel();
@@ -559,12 +559,12 @@ fn a_second_write_in_a_round_waits_for_the_flush() {
         "flush",
         move || {
             let fd = dial(7005, &ready_rx);
-            // No Nagle: only the flush decides when the second byte leaves.
+            // No Nagle: only the push decides when the second byte leaves.
             assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
             assert_eq!(write(fd, b"a"), 1);
             assert_eq!(write(fd, b"b"), 1);
             written_tx.send(()).unwrap();
-            // Not driving: the second byte stays in the stack.
+            // Not driving: each write call's push sent its byte.
             checked_rx.recv().unwrap();
             assert_eq!(ntcp_mux_sync(), 0);
             synced_tx.send(()).unwrap();
@@ -577,10 +577,11 @@ fn a_second_write_in_a_round_waits_for_the_flush() {
             assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
             assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
             pump(&written_rx);
-            // The first write went out at once; the second has not.
+            // Both writes went out at once (the loopback link completes
+            // frames synchronously: nothing autocorks).
             let mut received = Vec::new();
             let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(300) {
+            while received.len() < 2 && start.elapsed() < Duration::from_millis(300) {
                 assert_eq!(ntcp_mux_sync(), 0);
                 let mut buffer = [0; 16];
                 let n = read(fd, &mut buffer);
@@ -590,7 +591,7 @@ fn a_second_write_in_a_round_waits_for_the_flush() {
                     assert_eq!(n, -(libc::EAGAIN as isize));
                 }
             }
-            assert_eq!(received, b"a");
+            assert_eq!(received, b"ab");
             checked_tx.send(()).unwrap();
             pump(&synced_rx);
             let start = Instant::now();
@@ -1662,7 +1663,7 @@ fn collect(fd: i32, window: Option<Duration>) -> (Vec<u8>, bool) {
 }
 
 #[test]
-fn the_first_write_after_a_flush_leaves_at_once_and_shutdown_flushes_the_rest() {
+fn every_write_call_leaves_at_once_and_shutdown_pushes_the_fin() {
     let (ready_tx, ready_rx) = channel();
     let (written_tx, written_rx) = channel();
     let (checked_tx, checked_rx) = channel();
@@ -1670,20 +1671,20 @@ fn the_first_write_after_a_flush_leaves_at_once_and_shutdown_flushes_the_rest() 
     let (flushed_tx, flushed_rx) = channel();
     let (done_tx, done_rx) = channel();
     pair(
-        "flush-again",
+        "push-shutdown",
         move || {
             let fd = dial(7014, &ready_rx);
             assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
             assert_eq!(write(fd, b"a"), 1);
             assert_eq!(write(fd, b"b"), 1);
             assert_eq!(ntcp_mux_sync(), 0);
-            // The first write since the flush leaves at once, the next waits.
+            // Every write call is pushed, before and after a drive alike.
             assert_eq!(write(fd, b"c"), 1);
             assert_eq!(write(fd, b"d"), 1);
             written_tx.send(()).unwrap();
             checked_rx.recv().unwrap();
-            // shutdown flushes "d" first; this owner drives no more until
-            // the peer has it.
+            // shutdown pushes the FIN; this owner drives no more until the
+            // peer has it.
             assert_eq!(ntcp_mux_shutdown(fd, libc::SHUT_WR), 0);
             shut_tx.send(()).unwrap();
             flushed_rx.recv().unwrap();
@@ -1694,15 +1695,13 @@ fn the_first_write_after_a_flush_leaves_at_once_and_shutdown_flushes_the_rest() 
             let fd = serve_one(7014, &ready_tx);
             assert_eq!(ntcp_mux_set_nonblocking(fd, 1), 0);
             pump(&written_rx);
-            let (first, _) = collect(fd, Some(Duration::from_millis(300)));
-            assert_eq!(first, b"abc");
+            let (first, eof) = collect(fd, Some(Duration::from_millis(300)));
+            assert_eq!((first.as_slice(), eof), (&b"abcd"[..], false));
             checked_tx.send(()).unwrap();
             pump(&shut_rx);
-            let (second, _) = collect(fd, Some(Duration::from_millis(300)));
-            assert_eq!(second, b"d");
-            flushed_tx.send(()).unwrap();
-            let (rest, eof) = collect(fd, None);
+            let (rest, eof) = collect(fd, Some(Duration::from_millis(300)));
             assert!(rest.is_empty() && eof, "{rest:?}");
+            flushed_tx.send(()).unwrap();
             done_tx.send(()).unwrap();
             assert_eq!(ntcp_mux_close(fd), 0);
         },
@@ -2949,7 +2948,7 @@ fn an_epollet_registration_with_data_unread_is_reported_for_each_later_segment_a
         move || {
             let fd = serve_one(7047, &ready_tx);
             assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
-            // The first write after a flush, and shutdown, leave at once.
+            // Every write call is pushed, and shutdown pushes its FIN.
             loop {
                 match pump(&send_rx) {
                     Some(message) => assert_eq!(write(fd, message), message.len() as isize),
@@ -3043,7 +3042,7 @@ fn an_epollet_registration_is_not_reported_for_packets_another_socket_receives()
             let (watched_port, other_port) = pump(&ports_rx);
             let by_port = |port| *fds.iter().find(|&&fd| name(fd, true).1 == port).unwrap();
             let (watched, other) = (by_port(watched_port), by_port(other_port));
-            // The first write after a flush leaves at once.
+            // Every write call is pushed at once.
             loop {
                 let (to_watched, message) = pump(&send_rx);
                 let fd = if to_watched { watched } else { other };
@@ -3620,6 +3619,7 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
     assert_eq!(end["build"]["debug_assertions"], cfg!(debug_assertions));
     assert_eq!(end["flush"], "deferred");
     assert_eq!(end["lcores"], "main");
+    assert_eq!(end["autocorking"], true);
     // The timer wheel is named, not left to ntcp's default: Datacenter's
     // geometry in nanoseconds, as ntcp resolves it. Since ntcp 9ec0cd9 that
     // is Internet's: a 1024 ns tick, 64 slots, 13 levels, 63 << 46 ns.
@@ -3748,7 +3748,7 @@ fn event_bucket(events: usize) -> &'static str {
 }
 
 #[test]
-fn the_shim_counts_its_deferred_writes_and_the_events_of_each_epoll_wait() {
+fn the_shim_defers_no_write_and_counts_the_events_of_each_epoll_wait() {
     const CONNECTIONS: usize = 6;
     const LISTENER: u64 = 100;
     let path = status_path("shim");
@@ -3804,21 +3804,17 @@ fn the_shim_counts_its_deferred_writes_and_the_events_of_each_epoll_wait() {
                 let [Some(zero), Some(one), ..] = by_byte else {
                     unreachable!()
                 };
-                // A round of two writes: the second is deferred, and the
-                // epoll_wait's flush takes it out.
+                // Rounds of writes, each write call pushed: none deferred,
+                // whatever follows (epoll_wait, sync, close).
                 assert_eq!(write(zero, b"1"), 1);
                 assert_eq!(write(one, b"2"), 1);
                 assert!(counted_wait(&mut waits, epfd, 16, 0).is_empty());
-                // Three writes: two deferred, sync's flush takes them out.
                 assert_eq!(write(zero, b"3"), 1);
                 assert_eq!(write(one, b"4"), 1);
                 assert_eq!(write(zero, b"5"), 1);
                 assert_eq!(ntcp_mux_sync(), 0);
-                // One write is driven at once: nothing deferred, and the
-                // flush finds nothing to take out.
                 assert_eq!(write(zero, b"6"), 1);
                 assert_eq!(ntcp_mux_sync(), 0);
-                // Two writes: close's flush takes the second out.
                 assert_eq!(write(zero, b"7"), 1);
                 assert_eq!(write(one, b"8"), 1);
                 assert_eq!(ntcp_mux_close(zero), 0);
@@ -3933,8 +3929,8 @@ fn the_shim_counts_its_deferred_writes_and_the_events_of_each_epoll_wait() {
             "epoll_waits": waits.iter().filter(|&&n| n > 0).count(),
             "empty_epoll_waits": waits.iter().filter(|&&n| n == 0).count(),
             "events_per_wait": events_per_wait,
-            "deferred_writes": 4,
-            "deferred_flushes": 3,
+            "deferred_writes": 0,
+            "deferred_flushes": 0,
             "aborts": 0,
             "send_buffer_locks": 0,
             "receive_buffer_locks": 0,
@@ -4002,7 +3998,7 @@ fn both_counters(path: &std::path::Path, token: &str) -> [serde_json::Value; 2] 
 
 /// This owner thread's (owner `owner`'s) shim counts from a counter
 /// snapshot `token` of the status file at `path` it answers itself: it
-/// syncs, a full drive each (it must have no deferred writes), until its
+/// syncs, a full drive each, until its
 /// answer is there. Returns the counts as they were before those syncs and
 /// as they are after them (the answering drive is the last, which the
 /// snapshot counts; each sync is a full drive and its clock read), without
@@ -4121,8 +4117,7 @@ fn the_shim_counts_the_time_and_the_drives_of_each_epoll_wait() {
                 let found = epoll_wait(epfd, 1000);
                 assert_eq!(found.len(), 2, "{found:?}");
                 let woken = own_shim(&path, 0, "woken");
-                // A reply each: the first is driven at once, the second
-                // waits for the next epoll_wait's flush.
+                // A reply each, each write call pushed at once.
                 for ((_, index), reply) in found.into_iter().zip([b"A", b"B"]) {
                     let fd = accepted[index as usize];
                     let mut byte = [0; 1];
@@ -4202,13 +4197,14 @@ fn the_shim_counts_the_time_and_the_drives_of_each_epoll_wait() {
     // Two clock reads: the entry's, the timeout's base too, and that
     // drive's, which ends the wait.
     assert_eq!(count(&grown, "clock_reads"), 2, "{grown}");
-    // The replies: a flush drive for the first write, one for the
-    // epoll_wait's flush of the second, and that wait's full drive.
+    // The replies: a push each (no drive, a clock read each), and the
+    // epoll_wait's full drive (its entry's and its drive's reads).
     let grown = shim_growth(&woken.1, &replied.0);
-    assert_eq!(count(&grown, "drives_flush"), 2, "{grown}");
+    assert_eq!(count(&grown, "drives_flush"), 0, "{grown}");
     assert_eq!(count(&grown, "drives_service"), 1, "{grown}");
-    assert_eq!(count(&grown, "deferred_writes"), 1, "{grown}");
-    assert_eq!(count(&grown, "deferred_flushes"), 1, "{grown}");
+    assert_eq!(count(&grown, "clock_reads"), 4, "{grown}");
+    assert_eq!(count(&grown, "deferred_writes"), 0, "{grown}");
+    assert_eq!(count(&grown, "deferred_flushes"), 0, "{grown}");
     assert_eq!(count(&grown, "empty_epoll_waits"), 1, "{grown}");
     assert!(
         count(&grown, "spin_ns") <= count(&grown, "wait_ns"),
@@ -4393,20 +4389,14 @@ fn full_drives_are_counted_by_the_frames_they_received() {
 /// epoll_wait that finds both writable, writes a byte to each ("1" first,
 /// "2" second); then it drives no more until the peer has looked for
 /// 300 ms. Returns what the peer received in those 300 ms, sorted, and the
-/// status file once the owners finished. `flush`: the configuration's
-/// "flush", if it names one.
-fn a_round_of_two_writes(
-    name: &str,
-    port: u16,
-    flush: Option<&str>,
-) -> (Vec<u8>, serde_json::Value) {
+/// status file once the owners finished. `extra`: further keys of the
+/// configuration (", \"flush\": ..."), if any.
+fn a_round_of_two_writes(name: &str, port: u16, extra: &str) -> (Vec<u8>, serde_json::Value) {
     const LISTENER: u64 = 100;
     let path = status_path(name);
     let mut config = shared(1, 8, &path);
-    if let Some(mode) = flush {
-        let end = config.rfind('}').unwrap();
-        config.replace_range(end.., &format!(r#", "flush": "{mode}"}}"#));
-    }
+    let end = config.rfind('}').unwrap();
+    config.replace_range(end.., &format!("{extra}}}"));
     let (ready_tx, ready_rx) = channel();
     let (written_tx, written_rx) = channel();
     let (checked_tx, checked_rx) = channel();
@@ -4445,7 +4435,8 @@ fn a_round_of_two_writes(
                 }
                 assert_eq!(accepted.len(), 2);
                 for (index, &fd) in accepted.iter().enumerate() {
-                    // No Nagle: only the flush decides when a byte leaves.
+                    // No Nagle: only the push or a flush decides when a byte
+                    // leaves.
                     assert_eq!(setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1), 0);
                     assert_eq!(
                         epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLOUT, index as u64),
@@ -4461,7 +4452,7 @@ fn a_round_of_two_writes(
                 written_tx.send(()).unwrap();
                 // Not driving until the peer looked.
                 checked_rx.recv().unwrap();
-                // The next epoll_wait flushes what was deferred.
+                // The next epoll_wait drives what is left.
                 epoll_wait(epfd, 0);
                 flushed_tx.send(()).unwrap();
                 pump(&done_rx);
@@ -4523,7 +4514,7 @@ fn a_round_of_two_writes(
 
 #[test]
 fn immediate_flush_drives_every_write_of_a_round_at_once() {
-    let (window, end) = a_round_of_two_writes("flush-immediate", 7103, Some("immediate"));
+    let (window, end) = a_round_of_two_writes("flush-immediate", 7103, r#", "flush": "immediate""#);
     // Both bytes left before the next epoll_wait.
     assert_eq!(window, b"12");
     assert_eq!(end["flush"], "immediate");
@@ -4533,18 +4524,28 @@ fn immediate_flush_drives_every_write_of_a_round_at_once() {
 }
 
 #[test]
-fn deferred_flush_is_the_default_and_leaves_a_rounds_second_write_to_the_flush() {
-    for (name, port, flush) in [
-        ("flush-default", 7104, None),
-        ("flush-deferred", 7105, Some("deferred")),
+fn by_default_a_rounds_second_write_is_pushed_and_none_is_deferred() {
+    for (name, port, extra, autocorking) in [
+        ("flush-default", 7104, "", true),
+        ("flush-deferred", 7105, r#", "flush": "deferred""#, true),
+        ("no-autocork", 7109, r#", "autocorking": false"#, false),
     ] {
-        let (window, end) = a_round_of_two_writes(name, port, flush);
-        // The first write left at once, the second waited for epoll_wait.
-        assert_eq!(window, b"1", "{name}");
+        let (window, end) = a_round_of_two_writes(name, port, extra);
+        // Each write call's push sent it before the next epoll_wait; the
+        // loopback link completes frames at once, so autocorking or not,
+        // nothing is held.
+        assert_eq!(window, b"12", "{name}");
         assert_eq!(end["flush"], "deferred", "{name}");
-        let shim = &end["members"][0]["shim"];
-        assert_eq!(shim["deferred_writes"], 1, "{name}: {shim}");
-        assert_eq!(shim["deferred_flushes"], 1, "{name}: {shim}");
+        assert_eq!(end["autocorking"], autocorking, "{name}");
+        let member = &end["members"][0];
+        let shim = &member["shim"];
+        assert_eq!(shim["deferred_writes"], 0, "{name}: {shim}");
+        assert_eq!(shim["deferred_flushes"], 0, "{name}: {shim}");
+        assert_eq!(member["counters"]["autocorked"], 0, "{name}");
+        assert!(
+            member["counters"]["out_segments"].as_u64().unwrap() >= 2,
+            "{name}: {member}"
+        );
     }
 }
 
@@ -5295,8 +5296,8 @@ fn a_receive_size_the_budget_refuses_is_enomem_and_counted() {
 /// Owner 0 serves two of the peer's connections `rounds` times once its
 /// clock calibration had 400 ms: each round the peer writes a request on
 /// both, and once both are readable owner 0 reads them, writes a reply to
-/// each (the first driven at once, the second deferred) and drives no more
-/// for 20 ms, when an epoll_wait flushes the second. Then it writes a byte
+/// each (each write call pushed at once) and drives no more for 20 ms,
+/// until an epoll_wait. Then it writes a byte
 /// no request asked for. Returns the status file once the owners finished;
 /// `residence`: the configuration's, if it names one.
 fn served_rounds(
@@ -5480,20 +5481,22 @@ fn residence_pairs_each_request_with_its_reply_and_splits_out_the_deferral() {
         "{fit}"
     );
     assert!(fit["residual_rms_ns"].as_f64().unwrap() < 1e6, "{fit}");
-    // Each round's second reply waited 20 ms for the flush, its first not.
+    // Each reply was pushed by its write call, neither waiting the 20 ms
+    // before the round's next epoll_wait (a push is told as a drive with
+    // the flush budget).
     let ms = 1_000_000;
     let (deferred, prompt, _) = split(residence, "deferral_ns", 16 * ms);
-    assert_eq!((deferred, prompt), (ROUNDS, ROUNDS), "{residence}");
+    assert_eq!((deferred, prompt), (0, 2 * ROUNDS), "{residence}");
     let (late, early, lower) = split(residence, "lower_ns", 16 * ms);
-    assert_eq!((late, early), (ROUNDS, ROUNDS), "{residence}");
+    assert_eq!((late, early), (0, 2 * ROUNDS), "{residence}");
     let (_, _, upper) = split(residence, "upper_ns", 0);
     assert!(upper >= lower, "{residence}");
     let (above, _, _) = split(residence, "upper_ns", 16 * ms);
-    assert!(above >= ROUNDS, "{residence}");
+    assert_eq!(above, 0, "{residence}");
     assert!(lower < 1000 * ms, "{residence}");
     // Every request was a response, and every sample split at its pickup:
-    // the drive that received it, before the owner read both. The 20 ms
-    // are the second reply's time in the owner, none a pickup wait.
+    // the drive that received it, before the owner read both. Neither
+    // reply's time in the owner nor its pickup wait has the 20 ms.
     assert_eq!(count("responses"), 2 * ROUNDS, "{residence}");
     assert_eq!(
         (count("unsplit"), count("ahead_unknown")),
@@ -5501,7 +5504,7 @@ fn residence_pairs_each_request_with_its_reply_and_splits_out_the_deferral() {
         "{residence}"
     );
     let (late, early, _) = split(residence, "in_owner_ns", 16 * ms);
-    assert_eq!((late, early), (ROUNDS, ROUNDS), "{residence}");
+    assert_eq!((late, early), (0, 2 * ROUNDS), "{residence}");
     let (late, early, _) = split(residence, "pickup_ns", 16 * ms);
     assert_eq!((late, early), (0, 2 * ROUNDS), "{residence}");
     // Both requests of a round were picked up before either reply left,

@@ -24,7 +24,11 @@
 //! and upper bound, and tick - the write's acceptance, its deferral. Each
 //! falls in a histogram of BUCKET_SCHEME, and is counted by the kind of its
 //! drive (flush budget or full) and, if that drive's transmit was blocked
-//! (tx_blocked: an underestimate), as blocked.
+//! (tx_blocked: an underestimate), as blocked. The owner tells of each of
+//! its pushes (owner.rs, Network::push at the end of a write call) as of a
+//! drive with the flush budget, of the push's tick and return: a push
+//! transmits only, and emits a write call's response at once unless
+//! autocorking holds it for the next drive.
 //!
 //! What is not a sample is counted: reads without a hardware timestamp or
 //! before a fit, write calls with no read since the last (continuations),
