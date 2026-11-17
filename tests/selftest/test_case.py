@@ -577,7 +577,7 @@ class NtcpStatusTest(CaseTestBase):
         # a shim before ntcp fb2ae25
         record = self.run_ntcp(self.Probing(), late=0, drops=None)
         self.assertFalse(record["passed"])
-        self.assertIn("drops does not name ntcp's 64 drop reasons", record["error"])
+        self.assertIn("drops does not name ntcp's 67 drop reasons", record["error"])
 
     def test_owners_that_do_not_answer_the_snapshot_fail_the_case(self):
         with mock.patch.object(case.stack_native, "NTCP_SNAPSHOT_SECONDS", 0.5):

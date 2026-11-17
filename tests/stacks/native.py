@@ -1610,18 +1610,22 @@ AUTOCORK_COUNTERS = ("autocorked", "out_segments")
 # growth and their sum (guest/agent/observe.py NtcpCounters); never a problem or a deviation. Knot's churn
 # judges two reasons of its own (tests/benchmarks/knot/guest.py CHURN_FLAT_DROPS). Since ntcp 6579535, IPV6DISABLED
 # (Linux's ip6_rcv_core with disable_ipv6: an IPv6 packet at a port that receives only IPv4) follows IP_NOPROTO.
+# Since ntcp 239fc292: IPV6_NDISC_IGNORED (bf37551, an ND or MLD message ntcp does not process, Linux's
+# ndisc_rcv/igmp6 ignoring it; ICMP_INVALID before) follows ICMP_INVALID, and PROTO_MEM (an in-order or out-of-order
+# segment refused for receive memory, Linux's TCPRcvQDrop/TCPOFODrop with SKB_DROP_REASON_PROTO_MEM) and
+# TCP_OFO_QUEUE_PRUNE (out-of-order data a prune dropped, Linux's tcp_prune_ofo_queue) follow TCP_OFOMERGE: 67.
 DROP_COUNTERS = ("drops", "drop_events_lost")
 NTCP_DROP_REASONS = (
     "NOT_SPECIFIED", "DEV_HDR", "OTHERHOST", "UNHANDLED_PROTO", "PKT_TOO_SMALL", "PKT_TOO_BIG", "CPU_BACKLOG",
     "SOCKET_BACKLOG", "REDIRECT_TABLE_FULL", "ARP_INVALID", "IP_CSUM", "IP_INHDR", "IP_INADDRERRORS",
     "IP_INVALID_SOURCE", "IP_INVALID_DEST", "IP_NOPROTO", "IPV6DISABLED", "IPV6_BAD_EXTHDR",
     "IP_SOURCE_ROUTE_REFUSED", "ADDRESS_POLICY", "FRAG_REASM_TIMEOUT", "DUP_FRAG", "FRAG_INVALID", "FRAG_REASM_CAPACITY",
-    "FRAG_UNSUPPORTED", "ICMP_CSUM", "ICMP_INVALID", "ICMP_SOURCE_QUENCH", "ICMP_NO_SOCKET", "ICMP_OUT_OF_WINDOW",
+    "FRAG_UNSUPPORTED", "ICMP_CSUM", "ICMP_INVALID", "IPV6_NDISC_IGNORED", "ICMP_SOURCE_QUENCH", "ICMP_NO_SOCKET", "ICMP_OUT_OF_WINDOW",
     "ICMP_OUTPUT_DROPPED", "UDP_CSUM", "SOCKET_RCVBUFF", "TCP_CSUM", "NO_SOCKET", "TCP_INVALID_OPTION", "TCP_FLAGS",
     "TCP_CLOSE", "TCP_RESET", "TCP_INVALID_SYN", "TCP_OLD_SEQUENCE", "TCP_INVALID_SEQUENCE",
     "TCP_INVALID_ACK_SEQUENCE", "TCP_TOO_OLD_ACK", "TCP_ACK_UNSENT_DATA", "TCP_RFC7323_PAWS", "TCP_RFC7323_TW_PAWS",
     "TCP_MISSING_TIMESTAMP", "TCP_LISTEN_OVERFLOW", "TCP_SYN_QUEUE_OVERFLOW", "TCP_CONNECTION_LIMIT",
-    "MEMORY_REFUSED", "TCP_ZEROWINDOW", "TCP_OVERWINDOW", "TCP_OLD_DATA", "TCP_OFOMERGE", "TCP_ABORT_ON_DATA",
+    "MEMORY_REFUSED", "TCP_ZEROWINDOW", "TCP_OVERWINDOW", "TCP_OLD_DATA", "TCP_OFOMERGE", "PROTO_MEM", "TCP_OFO_QUEUE_PRUNE", "TCP_ABORT_ON_DATA",
     "INVALID_METADATA", "IP_OUTNOROUTES", "BACKEND_REFUSED", "NEIGH_FAILED", "NEIGH_QUEUEFULL", "STALE_EGRESS",
     "SOCKET_CLOSE")
 # The packet buffers an ntcp server's port ran short of (ntcp 814c331: ntcp_native::Counters, read from
