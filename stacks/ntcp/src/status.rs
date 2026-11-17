@@ -8,6 +8,7 @@
 //!  "tso": {"requested": true, "active": false},
 //!  "checksum_offload": {"requested": true, "rx": true, "tx": true},
 //!  "mbufs_per_queue": 16383 | null,
+//!  "eal_args": ["-a", "0000:00:03.0,dv_flow_en=1", "--in-memory", ...] | null,
 //!  "build": {"profile": "release", "opt_level": "3", "debug": false,
 //!            "debug_level": "0" | null, "debug_assertions": false},
 //!  "lcores": "main" | "owners",
@@ -297,6 +298,10 @@
 //!
 //! "mbufs_per_queue" is the mbufs of each port queue's pool
 //! (PortConfig::mbufs_per_queue), null on the loopback link.
+//!
+//! "eal_args" are the arguments EAL was initialized with (dpdk.rs
+//! eal_args), null on the loopback link: whoever runs the stack can check
+//! which devices EAL may probe (the one -a of "pci" and "devargs").
 //!
 //! "build" is what Cargo built the shim as (build.rs): its profile and
 //! optimization level, whether it carries debug info, the debug-info level

@@ -75,6 +75,9 @@ pub struct Started {
     pub tx_checksum: bool,
     /// The mbufs of each queue's pool (PortConfig::mbufs_per_queue).
     pub mbufs_per_queue: u32,
+    /// The arguments EAL was initialized with (eal_args), as the status
+    /// file's header names them.
+    pub eal_args: Vec<String>,
     _port: Port,
 }
 
@@ -115,8 +118,8 @@ fn failed(context: String, e: io::Error) -> (i32, String) {
     )
 }
 
-/// The EAL arguments: the device with mlx5's DV flow engine, no shared
-/// hugepage files, the lcores, then the configured extras. With "lcores":
+/// The EAL arguments: the device with its "devargs" (by default mlx5's DV
+/// flow engine; none when empty), no shared hugepage files, the lcores, then the configured extras. With "lcores":
 /// "main" one lcore on `cpu`; with "owners" lcore i on cpus[i], which
 /// Config::parse requires.
 pub fn eal_args(config: &Config, cpu: usize) -> Vec<String> {
@@ -132,9 +135,15 @@ pub fn eal_args(config: &Config, cpu: usize) -> Vec<String> {
             .collect::<Vec<_>>()
             .join(","),
     };
+    let pci = config.pci.as_deref().unwrap_or_default();
+    let device = if config.devargs.is_empty() {
+        pci.to_owned()
+    } else {
+        format!("{pci},{}", config.devargs)
+    };
     let mut args = vec![
         "-a".to_owned(),
-        format!("{},dv_flow_en=1", config.pci.as_deref().unwrap_or_default()),
+        device,
         "--in-memory".to_owned(),
         format!("--lcores={lcores}"),
     ];
@@ -309,6 +318,7 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
             rx_checksum: port.rx_checksum(),
             tx_checksum: port.tx_checksum(),
             mbufs_per_queue: port_config.mbufs_per_queue,
+            eal_args: args,
             _port: port,
         },
         queues,
@@ -337,6 +347,19 @@ mod tests {
                 "--lcores=0@0,1@2,2@1,3@6",
                 "--log-level=8"
             ]
+        );
+    }
+
+    #[test]
+    fn eal_gets_the_device_without_devargs_when_they_are_empty() {
+        let config = Config::parse(
+            r#"{"io": "dpdk", "pci": "0000:5e:00.0", "devargs": "", "address": "10.10.1.2", "owners": 1,
+                "prefix_len": 24, "mtu": 1500, "max_connections": 4, "memory_bytes": 1073741824}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            eal_args(&config, 5),
+            ["-a", "0000:5e:00.0", "--in-memory", "--lcores=0@5"]
         );
     }
 

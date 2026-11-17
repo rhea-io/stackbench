@@ -620,6 +620,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
             let tso = json!({"requested": true, "active": port.tcp_segmentation});
             let checksums = status::checksum_offload(true, port.rx_checksum, port.tx_checksum);
             let mbufs = port.mbufs_per_queue;
+            let eal_args = port.eal_args.clone();
             debug_assert_eq!(queues.len(), owners);
             let flows = shared_flows(
                 steering.ownership,
@@ -650,6 +651,7 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
                 tso,
                 checksums,
                 Some(mbufs),
+                Some(eal_args),
             )?;
             global
         }
@@ -675,13 +677,15 @@ fn init(path: &CStr) -> Result<Global, (i32, String)> {
             tso,
             checksums,
             None,
+            None,
         )?;
     }
     Ok(global)
 }
 
 /// The status file of `config`, if it names one, written at once; `mbufs`
-/// is the mbufs of each port queue's pool, None without a port.
+/// is the mbufs of each port queue's pool and `eal_args` the arguments EAL
+/// was initialized with, both None without a port.
 #[allow(clippy::too_many_arguments)]
 fn status(
     config: &Config,
@@ -692,6 +696,7 @@ fn status(
     tso: Value,
     checksums: Value,
     mbufs: Option<u32>,
+    eal_args: Option<Vec<String>>,
 ) -> Result<Option<Arc<Status>>, (i32, String)> {
     let Some(path) = &config.status else {
         return Ok(None);
@@ -704,6 +709,7 @@ fn status(
     header.insert("tso".into(), tso);
     header.insert("checksum_offload".into(), checksums);
     header.insert("mbufs_per_queue".into(), mbufs.into());
+    header.insert("eal_args".into(), eal_args.into());
     header.insert("build".into(), status::build());
     header.insert("lcores".into(), config.lcores.name().into());
     header.insert("autocorking".into(), config.autocorking.into());

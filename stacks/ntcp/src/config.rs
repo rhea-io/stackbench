@@ -1,6 +1,6 @@
 //! The JSON configuration ntcp_mux_init reads (NTCP_MUX_CONFIG):
 //!
-//! {"io": "dpdk" | "loopback-pair", "pci": "0000:00:03.0",
+//! {"io": "dpdk" | "loopback-pair", "pci": "0000:00:03.0", "devargs": "dv_flow_en=1",
 //!  "address": "198.18.0.1", "owners": 4, "peer": "198.18.0.2",
 //!  "prefix_len": 24, "gateway": "198.18.0.2", "mtu": 1500, "cpus": [0, 1, 2, 3],
 //!  "max_connections": 1024, "eal_args": [], "status": "/run/ntcp-status.json",
@@ -10,7 +10,7 @@
 //!
 //! "io", "address", "owners", "prefix_len", "mtu" and "max_connections" are
 //! required, "pci" and "memory_bytes" for dpdk ("pci" only for it), "peer"
-//! for (and only for) loopback-pair; "gateway", "cpus", "eal_args",
+//! for (and only for) loopback-pair; "devargs", "gateway", "cpus", "eal_args",
 //! "status", "lcores", "rmem_max", "wmem_max", "mbufs_per_queue",
 //! "residence" and "autocorking" are optional, as is "memory_bytes" for loopback-pair. "residence" (default
 //! false), a diagnostic of a build with the "dpdk" feature, has every owner
@@ -27,6 +27,11 @@
 //! for an application that runs its owners on EAL's lcores (SPDK's
 //! reactors): owner i must then be EAL lcore i. Unknown keys are errors, so
 //! a misspelt option is not silently ignored.
+//! "devargs" (dpdk only, default "dv_flow_en=1": mlx5's DV flow engine) are
+//! the device arguments EAL's -a gives the "pci" device (dpdk.rs eal_args),
+//! "" for none, as a PMD other than mlx5 (i40e, ixgbe) takes. No entry of
+//! "eal_args" may pick devices (-a, -b, --vdev, ...): EAL probes the "pci"
+//! device alone.
 //! "memory_bytes" is the memory the stack may use for TCP buffers, as the
 //! free buffer pages Linux's tcp_init_mem sizes tcp_mem from (lib.rs
 //! GroupMemory): a positive byte count; loopback-pair without it takes the
@@ -82,6 +87,8 @@ impl Lcores {
 pub struct Config {
     pub io: Io,
     pub pci: Option<String>,
+    /// The device arguments of "pci" (dpdk only).
+    pub devargs: String,
     /// The address the owners share.
     pub address: Ipv4Addr,
     /// Owners on `address`: queues of the DPDK port, members of its flows.
@@ -112,9 +119,10 @@ pub struct Config {
     pub autocorking: bool,
 }
 
-const KEYS: [&str; 19] = [
+const KEYS: [&str; 20] = [
     "io",
     "pci",
+    "devargs",
     "address",
     "owners",
     "peer",
@@ -209,6 +217,23 @@ impl Config {
             }
             (Io::LoopbackPair, None) => None,
         };
+        let devargs = match (io, object.get("devargs")) {
+            (Io::Dpdk, None) => DEFAULT_DEVARGS.to_owned(),
+            (Io::Dpdk, Some(Value::String(args)))
+                if !args.starts_with(',')
+                    && !args.ends_with(',')
+                    && !args.contains(char::is_whitespace) =>
+            {
+                args.clone()
+            }
+            (Io::Dpdk, Some(v)) => {
+                return Err(format!("\"devargs\" is not a device argument list: {v}"));
+            }
+            (Io::LoopbackPair, Some(_)) => {
+                return Err("\"devargs\" is only for \"io\": \"dpdk\"".into());
+            }
+            (Io::LoopbackPair, None) => String::new(),
+        };
         let address = address(
             object.get("address").ok_or("\"address\" is required")?,
             "\"address\"",
@@ -285,6 +310,11 @@ impl Config {
             .unwrap_or_default();
         if io == Io::LoopbackPair && !eal_args.is_empty() {
             return Err("\"eal_args\" is only for \"io\": \"dpdk\"".into());
+        }
+        if let Some(arg) = eal_args.iter().find(|arg| selects_devices(arg)) {
+            return Err(format!(
+                "an entry of \"eal_args\" selects devices ({arg}): EAL probes \"pci\" alone"
+            ));
         }
         let status = match object.get("status") {
             None => None,
@@ -364,6 +394,7 @@ impl Config {
         Ok(Self {
             io,
             pci,
+            devargs,
             address,
             owners,
             peer,
@@ -381,6 +412,36 @@ impl Config {
             residence,
             autocorking,
         })
+    }
+}
+
+/// The device arguments of "pci" without "devargs": mlx5's DV flow engine.
+pub const DEFAULT_DEVARGS: &str = "dv_flow_en=1";
+
+/// Whether an EAL argument picks the devices EAL probes (DPDK's
+/// eal_common_options.c): -a/-b/-w as short options, alone, with their
+/// value attached or after EAL's argument-less -v/-h in one cluster
+/// ("-va..."), or a long option getopt_long would take for --allow,
+/// --block, --vdev, --no-pci or the legacy --pci-whitelist and
+/// --pci-blacklist (abbreviations included).
+fn selects_devices(arg: &str) -> bool {
+    const LONG: [&str; 6] = [
+        "allow",
+        "block",
+        "vdev",
+        "no-pci",
+        "pci-whitelist",
+        "pci-blacklist",
+    ];
+    if let Some(long) = arg.strip_prefix("--") {
+        let name = long.split('=').next().unwrap_or_default();
+        return !name.is_empty() && LONG.iter().any(|option| option.starts_with(name));
+    }
+    match arg.strip_prefix('-') {
+        Some(short) => short
+            .trim_start_matches(['v', 'h'])
+            .starts_with(['a', 'b', 'w']),
+        None => false,
     }
 }
 
@@ -494,6 +555,67 @@ mod tests {
             let config = Config::parse(&text).unwrap();
             assert_eq!(config.lcores, lcores);
             assert_eq!(lcores.name(), mode);
+        }
+    }
+
+    #[test]
+    fn devargs_default_to_mlx5s_and_may_be_none() {
+        assert_eq!(Config::parse(DPDK).unwrap().devargs, "dv_flow_en=1");
+        let none = DPDK.replace(
+            "\"pci\": \"0000:00:03.0\",",
+            "\"pci\": \"0000:00:03.0\", \"devargs\": \"\",",
+        );
+        assert_eq!(Config::parse(&none).unwrap().devargs, "");
+        for bad in [
+            "\",dv_flow_en=1\"",
+            "\"a=1,\"",
+            "\"a=1 -a 0000:01:00.0\"",
+            "1",
+        ] {
+            let text = DPDK.replace(
+                "\"pci\": \"0000:00:03.0\",",
+                &format!("\"pci\": \"0000:00:03.0\", \"devargs\": {bad},"),
+            );
+            let error = Config::parse(&text).unwrap_err();
+            assert!(error.contains("\"devargs\""), "{bad}: {error}");
+        }
+    }
+
+    #[test]
+    fn eal_args_may_not_select_devices() {
+        for arg in [
+            "-a",
+            "-a0000:3b:00.0",
+            "-b",
+            "-b0000:3b:00.0",
+            "-w0000:3b:00.0",
+            "-va0000:3b:00.0",
+            "--allow",
+            "--allow=0000:3b:00.0",
+            "--al=0000:3b:00.0",
+            "--block=0000:3b:00.1",
+            "--vdev=net_tap0",
+            "--no-pci",
+            "--pci-whitelist=0000:3b:00.0",
+        ] {
+            let text = DPDK.replace(
+                "\"--log-level=8\"",
+                &format!("\"--log-level=8\", \"{arg}\""),
+            );
+            let error = Config::parse(&text).unwrap_err();
+            assert!(error.contains("selects devices"), "{arg}: {error}");
+        }
+        for arg in [
+            "--in-memory",
+            "-d/nix/store/b-dpdk/lib",
+            "-l3",
+            "--log-level=lib.eal:8",
+        ] {
+            let text = DPDK.replace(
+                "\"--log-level=8\"",
+                &format!("\"--log-level=8\", \"{arg}\""),
+            );
+            assert!(Config::parse(&text).is_ok(), "{arg}");
         }
     }
 
