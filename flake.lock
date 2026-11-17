@@ -87,20 +87,21 @@
     "ntcp": {
       "inputs": {
         "nixpkgs": "nixpkgs_2",
-        "packetdrill": "packetdrill"
+        "packetdrill": "packetdrill",
+        "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1794828785,
-        "narHash": "sha256-gq15AwPbsz4pHPuPi2d5aDcIqubd8ROLdu0nkVc1InY=",
+        "lastModified": 1794892685,
+        "narHash": "sha256-Oh1uhCOT4J+wdNPQCNXimSB1KvPXI13DGT9/dJ3iIlI=",
         "owner": "minhuw",
         "repo": "ntcp",
-        "rev": "013a23460339ab56eafa4295fbc190cb5a094821",
+        "rev": "ad6f2348cc65c3a066694d7ad890815523e09570",
         "type": "github"
       },
       "original": {
         "owner": "minhuw",
         "repo": "ntcp",
-        "rev": "013a23460339ab56eafa4295fbc190cb5a094821",
+        "rev": "ad6f2348cc65c3a066694d7ad890815523e09570",
         "type": "github"
       }
     },
@@ -181,6 +182,27 @@
     "rust-overlay": {
       "inputs": {
         "nixpkgs": [
+          "ntcp",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1794820811,
+        "narHash": "sha256-z43rmhOmnCG4gN2EcSm4tzHUSRg7DG5SaGscYreafzg=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "2ff7d39b901d79ee26d26f9fa32f90511eecaa0e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "rust-overlay_2": {
+      "inputs": {
+        "nixpkgs": [
           "xylem",
           "nixpkgs"
         ]
@@ -259,7 +281,7 @@
         "ntcp": [
           "ntcp"
         ],
-        "rust-overlay": "rust-overlay"
+        "rust-overlay": "rust-overlay_2"
       },
       "locked": {
         "lastModified": 1794763090,
