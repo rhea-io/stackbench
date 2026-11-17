@@ -920,12 +920,14 @@ static void *driven_client(void *unused)
     return NULL;
 }
 
-/* ---- hybrid-flush: a second write waits for a flush ---------------------
- * The first write after a flush is driven at once; a later one only marks
- * the owner dirty, until epoll_wait, sync, shutdown or close flushes it. The
- * writer makes no call while the reader checks; TCP_NODELAY keeps Nagle out. */
+/* ---- push: every write call leaves at once -------------------------------
+ * A write call ntcp takes bytes of ends by pushing its connection onto the
+ * wire, as Linux's sendmsg ends in tcp_push, and so does shutdown(SHUT_WR):
+ * the reader gets every byte, and the FIN, while the writer makes no further
+ * call. TCP_NODELAY keeps Nagle out, and the loopback link completes frames
+ * as it sends them, so nothing autocorks. */
 
-static void *flush_server(void *unused)
+static void *push_server(void *unused)
 {
     (void)unused;
     become(1);
@@ -934,74 +936,48 @@ static void *flush_server(void *unused)
     advance(1);
     int c = accept_one(l);
     advance(2);
-    /* sync: 'A' is on the wire, 'B' not until the client's next flush. */
-    read_exact(c, b, 1);
-    CHECK(b[0] == 'A');
-    for (int i = 0; i < 40; ++i) {
-        CHECK(mux_sync() == 0);
-        usleep(2500);
-        FAILS(mux_read(c, b, sizeof b), EAGAIN);
-    }
+    /* 'A' and 'B', each pushed by its own write call. */
+    read_exact(c, b, 2);
+    CHECK(!memcmp(b, "AB", 2));
     advance(3);
-    read_exact(c, b, 1);
-    CHECK(b[0] == 'B');
-    advance(4);
-    /* epoll_wait flushes */
+    /* 'C', 'D' and the FIN that shutdown pushed behind them. */
     read_exact(c, b, 2);
     CHECK(!memcmp(b, "CD", 2));
-    advance(5);
-    /* shutdown flushes */
-    read_exact(c, b, 2);
-    CHECK(!memcmp(b, "EF", 2));
-    advance(6);
     read_eof(c);
-    /* close flushes */
-    CHECK(mux_sync() == 0);
-    CHECK(mux_write(c, "G", 1) == 1);
-    CHECK(mux_write(c, "H", 1) == 1);
+    advance(4);
+    CHECK(mux_write(c, "E", 1) == 1);
+    CHECK(mux_write(c, "F", 1) == 1);
     CHECK(mux_close(c) == 0);
-    advance(7);
-    await_quiet(8);
-    await_driving(9);
+    advance(5);
+    /* The client reads 'E' and 'F' while this owner makes no call. */
+    await_quiet(6);
+    await_driving(7);
     CHECK(mux_close(l) == 0);
     retire();
     return NULL;
 }
-static void *flush_client(void *unused)
+static void *push_client(void *unused)
 {
     (void)unused;
     become(0);
     char b[4];
-    int ep = mux_epoll_create1(0);
-    CHECK(ep >= 0);
-    struct epoll_event events[1];
     await_driving(1);
     int s = connect_to(PORT);
     await_driving(2);
-    CHECK(mux_sync() == 0);
     CHECK(mux_write(s, "A", 1) == 1);
     CHECK(mux_write(s, "B", 1) == 1);
     await_quiet(3);
-    CHECK(mux_sync() == 0);
-    await_driving(4);
-    CHECK(mux_sync() == 0);
     CHECK(mux_write(s, "C", 1) == 1);
     CHECK(mux_write(s, "D", 1) == 1);
-    CHECK(mux_epoll_wait(ep, events, 1, 0) == 0);
-    await_quiet(5);
-    CHECK(mux_sync() == 0);
-    CHECK(mux_write(s, "E", 1) == 1);
-    CHECK(mux_write(s, "F", 1) == 1);
     CHECK(mux_shutdown(s, SHUT_WR) == 0);
-    await_quiet(6);
-    await_driving(7);
+    await_quiet(4);
+    await_driving(5);
     read_exact(s, b, 2);
-    CHECK(!memcmp(b, "GH", 2));
-    advance(8);
+    CHECK(!memcmp(b, "EF", 2));
+    advance(6);
     read_eof(s);
-    advance(9);
+    advance(7);
     CHECK(mux_close(s) == 0);
-    CHECK(mux_close(ep) == 0);
     retire();
     return NULL;
 }
@@ -1360,7 +1336,7 @@ static void case_executor(void)
 }
 
 static void case_owner_driven(void) { init_pair(""); run_owners(driven_client, driven_server); fini_pair(); }
-static void case_hybrid_flush(void) { init_pair(""); run_owners(flush_client, flush_server); fini_pair(); }
+static void case_push(void) { init_pair(""); run_owners(push_client, push_server); fini_pair(); }
 static void case_bulk(void) { init_pair(""); run_owners(bulk_client, bulk_server); fini_pair(); }
 static void case_epoll(void) { init_pair(""); run_owners(epoll_client, epoll_server); fini_pair(); }
 
@@ -1371,7 +1347,7 @@ int main(int argc, char **argv)
     static const struct { const char *name; void (*run)(void); } cases[] = {
         {"api", case_api},           {"config", case_config},
         {"errors", case_errors},     {"pinning", case_pinning},
-        {"owner-driven", case_owner_driven}, {"hybrid-flush", case_hybrid_flush},
+        {"owner-driven", case_owner_driven}, {"push", case_push},
         {"bulk", case_bulk},         {"epoll", case_epoll},
         {"executor", case_executor},
     };

@@ -188,7 +188,7 @@ if(BACKEND STREQUAL "ntcp")
     add_executable(ntcp_contract ntcp_contract.c)
     target_compile_options(ntcp_contract PRIVATE -UNDEBUG -Wall -Wextra -Werror)
     target_link_libraries(ntcp_contract PRIVATE socket_mux Threads::Threads)
-    foreach(case api config errors pinning owner-driven hybrid-flush bulk epoll executor)
+    foreach(case api config errors pinning owner-driven push bulk epoll executor)
         add_test(NAME ntcp_contract_${case} COMMAND ntcp_contract ${case})
         set_tests_properties(ntcp_contract_${case} PROPERTIES TIMEOUT 90
             PASS_REGULAR_EXPRESSION "ntcp contract: ${case} passed")
