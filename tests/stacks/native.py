@@ -1604,14 +1604,15 @@ AUTOCORK_COUNTERS = ("autocorked", "out_segments")
 # growing, and "drop_events_lost", the discards ntcp's opt-in per-discard feed had no room to report (the shim
 # never enables the feed). Only recorded: in the case (drop_counts()) and per measured window as each owner's
 # growth and their sum (guest/agent/observe.py NtcpCounters); never a problem or a deviation. Knot's churn
-# judges two reasons of its own (tests/benchmarks/knot/guest.py CHURN_FLAT_DROPS).
+# judges two reasons of its own (tests/benchmarks/knot/guest.py CHURN_FLAT_DROPS). Since ntcp 6579535, IPV6DISABLED
+# (Linux's ip6_rcv_core with disable_ipv6: an IPv6 packet at a port that receives only IPv4) follows IP_NOPROTO.
 DROP_COUNTERS = ("drops", "drop_events_lost")
 NTCP_DROP_REASONS = (
     "NOT_SPECIFIED", "DEV_HDR", "OTHERHOST", "UNHANDLED_PROTO", "PKT_TOO_SMALL", "PKT_TOO_BIG", "CPU_BACKLOG",
     "SOCKET_BACKLOG", "REDIRECT_TABLE_FULL", "ARP_INVALID", "IP_CSUM", "IP_INHDR", "IP_INADDRERRORS",
-    "IP_INVALID_SOURCE", "IP_INVALID_DEST", "IP_NOPROTO", "IPV6_BAD_EXTHDR", "IP_SOURCE_ROUTE_REFUSED",
-    "ADDRESS_POLICY", "FRAG_REASM_TIMEOUT", "DUP_FRAG", "FRAG_INVALID", "FRAG_REASM_CAPACITY", "FRAG_UNSUPPORTED",
-    "ICMP_CSUM", "ICMP_INVALID", "ICMP_SOURCE_QUENCH", "ICMP_NO_SOCKET", "ICMP_OUT_OF_WINDOW",
+    "IP_INVALID_SOURCE", "IP_INVALID_DEST", "IP_NOPROTO", "IPV6DISABLED", "IPV6_BAD_EXTHDR",
+    "IP_SOURCE_ROUTE_REFUSED", "ADDRESS_POLICY", "FRAG_REASM_TIMEOUT", "DUP_FRAG", "FRAG_INVALID", "FRAG_REASM_CAPACITY",
+    "FRAG_UNSUPPORTED", "ICMP_CSUM", "ICMP_INVALID", "ICMP_SOURCE_QUENCH", "ICMP_NO_SOCKET", "ICMP_OUT_OF_WINDOW",
     "ICMP_OUTPUT_DROPPED", "UDP_CSUM", "SOCKET_RCVBUFF", "TCP_CSUM", "NO_SOCKET", "TCP_INVALID_OPTION", "TCP_FLAGS",
     "TCP_CLOSE", "TCP_RESET", "TCP_INVALID_SYN", "TCP_OLD_SEQUENCE", "TCP_INVALID_SEQUENCE",
     "TCP_INVALID_ACK_SEQUENCE", "TCP_TOO_OLD_ACK", "TCP_ACK_UNSENT_DATA", "TCP_RFC7323_PAWS", "TCP_RFC7323_TW_PAWS",

@@ -1430,6 +1430,21 @@ class StatusFileTest(unittest.TestCase):
         with self.assertRaisesRegex(stacks.StackError, "drop_events_lost is no count"):
             native.drop_counts(ntcp_status(finished(drop_events_lost=None)), TOKEN)
 
+    def test_ipv6disabled_follows_ip_noproto(self):
+        # ntcp 6579535: an IPv6 packet at a port that receives only IPv4, in DropReason::ALL order
+        reasons = native.NTCP_DROP_REASONS
+        self.assertEqual(reasons[reasons.index("IP_NOPROTO"):reasons.index("IP_NOPROTO") + 3],
+                         ("IP_NOPROTO", "IPV6DISABLED", "IPV6_BAD_EXTHDR"))
+        self.assertEqual(len(reasons), 64)
+        status = ntcp_status(finished(discarded=2, drops=drops(IPV6DISABLED=2)))
+        self.assertEqual(native.drop_counts(status, TOKEN)["summed"],
+                         dict(reasons=dict(IPV6DISABLED=2), total=2, events_lost=0))
+        # a shim before ntcp 6579535, without it, is refused
+        old = {reason: count for reason, count in drops().items() if reason != "IPV6DISABLED"}
+        with self.assertRaisesRegex(stacks.StackError,
+                                    r"drops does not name ntcp's 64 drop reasons, each a count \(\['IPV6DISABLED'\]\)"):
+            native.drop_counts(ntcp_status(finished(discarded=0, drops=old)), TOKEN)
+
     def test_the_growth_of_discards_by_reason_is_only_recorded(self):
         before = dict(discarded=3, drops=drops(NO_SOCKET=1, TCP_RESET=2), drop_events_lost=0)
         after = dict(discarded=7, drops=drops(NO_SOCKET=1, TCP_RESET=5, TCP_CLOSE=1), drop_events_lost=2)
