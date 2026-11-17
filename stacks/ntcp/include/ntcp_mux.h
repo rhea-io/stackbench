@@ -75,8 +75,10 @@
  * starts, changes the ports it listens on or finishes (stacks/ntcp/src/
  * status.rs has its form): per owner thread its state ("waiting",
  * "running", "finished"), once it started its buffer budget (the owners'
- * shared one, whose thresholds and batch the status names once) and ntcp's
- * admission floor of its connections, the local ports it listens on and
+ * shared one, whose thresholds and batch the status names once), ntcp's
+ * admission floor of its connections and the received frames its Network
+ * may hold by reference (rx_frame_budget; an owner on a DPDK queue that
+ * allows none fails ntcp_mux_thread_init), the local ports it listens on and
  * each
  * listener's backlog as ntcp took it, and once it
  * finished (ntcp_mux_thread_fini) its ntcp counters (handed_off,
@@ -84,7 +86,8 @@
  * time_wait_connections, memory_throttled_writes, memory_pressures,
  * memory_refused_opens, memory_refused_growths, buffer_bytes, the receive
  * memory counts prune_called, rcv_pruned, ofo_pruned, rcv_collapsed,
- * rcv_queue_drops and ofo_drops, discarded,
+ * rcv_queue_drops and ofo_drops, the received-frame counts rx_frames_held,
+ * rx_frames_copied and rx_frames_collapsed, discarded,
  * drops (every discard by ntcp::DropReason, which discarded sums),
  * drop_events_lost, backend_backpressure, ...), its refusals for room (calls failed with
  * -EMFILE, -ENOMEM, or -EADDRNOTAVAIL for want of an ephemeral port) and the

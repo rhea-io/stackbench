@@ -3697,6 +3697,16 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
             serde_json::Value::Null,
             "{owner}"
         );
+        // The loopback link copies what it receives: no frame budget, no
+        // frame held, copied or collapsed.
+        assert_eq!(
+            member["rx_frame_budget"],
+            serde_json::Value::Null,
+            "{owner}"
+        );
+        for name in ["rx_frames_held", "rx_frames_copied", "rx_frames_collapsed"] {
+            assert_eq!(counter(member, name), 0, "{owner} {name}");
+        }
         // ntcp's NetworkConfig::new sizes, which the shim keeps: send limits
         // autotuned up to 4 MiB, receive rings up to 32 MiB (wscale 10).
         assert_eq!(

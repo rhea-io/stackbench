@@ -258,6 +258,9 @@ struct Built {
     tcp_segmentation: Option<ntcp_io::TcpSegmentationCapabilities>,
     /// The buffer sizes the Network was built with (its tcp.buffers()).
     buffers: ntcp::Buffers,
+    /// The received frames the Network may hold by reference, F (None: its
+    /// backend copies them).
+    rx_frame_budget: Option<usize>,
 }
 
 /// The memory the owners' TCP buffers are sized from: the configuration's
@@ -454,6 +457,10 @@ fn build<P: engine::Backend>(
     network.tcp.buffer_pressure_bytes = Some(group.pressure);
     network.tcp.buffer_low_bytes = Some(group.low);
     let tcp_segmentation = io.tcp_segmentation_capabilities();
+    // What Network::with_shared_flows takes (ntcp's NetworkConfig::
+    // frame_budget): the configuration's, which it refuses above the
+    // backend's, else the backend's. The shim sets none.
+    let rx_frame_budget = network.rx_frame_budget.or(io.rx_frame_budget());
     let net = Network::with_shared_flows(
         network,
         io,
@@ -470,7 +477,23 @@ fn build<P: engine::Backend>(
         floor,
         tcp_segmentation,
         buffers,
+        rx_frame_budget,
     })
+}
+
+/// A DPDK owner's frame budget F, `budget` as its Network took it from its
+/// queue of `mbufs` per queue pool: refused unless it can hold at least one
+/// received frame, since a Network with none copies every arrival, as on a
+/// copying backend, which no DPDK owner is meant to be.
+#[cfg_attr(not(feature = "dpdk"), allow(dead_code))]
+fn held_frame_budget(budget: Option<usize>, mbufs: u32) -> Result<usize, String> {
+    match budget {
+        Some(frames) if frames > 0 => Ok(frames),
+        _ => Err(format!(
+            "its DPDK queue lets ntcp hold no received frame (rx_frame_budget {budget:?} \
+             of {mbufs} mbufs per queue): every arrival would be copied"
+        )),
+    }
 }
 
 /// The largest IP packet an owner takes in, which its handoffs carry: its
@@ -822,11 +845,20 @@ fn wake_fd() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok((fd, other))
 }
 
-fn build_owner(
-    global: &Global,
-    index: usize,
-    seed: Seed,
-) -> Result<(Owner, usize, Value, Value), (i32, String)> {
+/// An owner build_owner made, and what the status file records of it when
+/// it starts running.
+struct Started {
+    owner: Owner,
+    /// ntcp's buffer_budget of the owner's max_connections on its backend.
+    floor: usize,
+    tcp_segmentation: Value,
+    buffers: Value,
+    /// The received frames its Network may hold by reference, F (None: its
+    /// backend copies them).
+    rx_frame_budget: Option<usize>,
+}
+
+fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i32, String)> {
     let config = &global.config;
     let address = config.address_of(index);
     let membership = &global.members[index];
@@ -878,6 +910,7 @@ fn build_owner(
         floor,
         tcp_segmentation,
         buffers,
+        rx_frame_budget,
     } = match seed {
         // The diagnostic's synthetic device clock on the loopback link.
         #[cfg(feature = "dpdk")]
@@ -914,7 +947,7 @@ fn build_owner(
                     gateway: config.gateway,
                 },
             };
-            build(
+            let owner = build(
                 network,
                 queue,
                 membership,
@@ -922,7 +955,10 @@ fn build_owner(
                 Some(&port.neighbors),
                 share,
             )
-            .map_err(built)?
+            .map_err(built)?;
+            held_frame_budget(owner.rx_frame_budget, port.mbufs_per_queue)
+                .map_err(|why| built((libc::EINVAL, why)))?;
+            owner
         }
     };
     // An owner that sleeps on its backend also wakes for handoffs; a
@@ -973,12 +1009,13 @@ fn build_owner(
     if let Some(probe) = probe {
         owner.set_probe(probe);
     }
-    Ok((
+    Ok(Started {
         owner,
         floor,
-        status::tcp_segmentation(tcp_segmentation),
-        status::buffers(buffers),
-    ))
+        tcp_segmentation: status::tcp_segmentation(tcp_segmentation),
+        buffers: status::buffers(buffers),
+        rx_frame_budget,
+    })
 }
 
 /// Make the calling thread owner `owner`: pin it (when the configuration
@@ -1033,11 +1070,24 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
         );
         return -libc::EBUSY;
     };
-    let built =
-        build_owner(&global, index, seed).and_then(|(owner, floor, segmentation, buffers)| {
+    let built = build_owner(&global, index, seed).and_then(
+        |Started {
+             owner,
+             floor,
+             tcp_segmentation,
+             buffers,
+             rx_frame_budget,
+         }| {
             if let Some(status) = &global.status {
                 status
-                    .running(index, floor, global.buffer.max, segmentation, buffers)
+                    .running(
+                        index,
+                        floor,
+                        global.buffer.max,
+                        tcp_segmentation,
+                        buffers,
+                        rx_frame_budget,
+                    )
                     .map_err(|e| {
                         (
                             e.raw_os_error().unwrap_or(libc::EIO),
@@ -1049,7 +1099,8 @@ pub extern "C" fn ntcp_mux_thread_init(owner: c_int) -> c_int {
                     })?;
             }
             Ok(owner)
-        });
+        },
+    );
     match built {
         Ok(owner) => {
             let current = Current {
@@ -1705,6 +1756,23 @@ mod tests {
     }
 
     #[test]
+    fn a_dpdk_owner_without_a_frame_budget_is_refused() {
+        // ntcp's F of 4 queues at the default geometry: 16383 - 1024 -
+        // 2 x 1024 - 384 x 4.
+        assert_eq!(held_frame_budget(Some(11_775), 16383), Ok(11_775));
+        assert_eq!(held_frame_budget(Some(1), 4096), Ok(1));
+        // 4095 mbufs leave none past the rings and caches.
+        let refused = held_frame_budget(Some(0), 4095).unwrap_err();
+        assert!(
+            refused.contains("rx_frame_budget Some(0) of 4095 mbufs per queue"),
+            "{refused}"
+        );
+        // A queue that copies (no budget) is refused alike.
+        let refused = held_frame_budget(None, 16383).unwrap_err();
+        assert!(refused.contains("rx_frame_budget None"), "{refused}");
+    }
+
+    #[test]
     fn an_owner_takes_ntcps_buffer_defaults_and_its_syn_offers_the_recorded_window_scale() {
         let config = Config::parse(
             r#"{"io": "loopback-pair", "address": "198.18.0.1", "owners": 1, "peer": "198.18.0.2",
@@ -1719,7 +1787,10 @@ mod tests {
         far.set_nonblocking(true).unwrap();
         let now = owner::monotonic_ns();
         let Built {
-            mut net, buffers, ..
+            mut net,
+            buffers,
+            rx_frame_budget,
+            ..
         } = build(
             network_config(&config, config.address),
             Wire(near),
@@ -1740,6 +1811,8 @@ mod tests {
                    "window_scale": 10})
         );
         assert_eq!(buffers.memory.high, group.max);
+        // The loopback link copies what it receives: no frame budget.
+        assert_eq!(rx_frame_budget, None);
         net.connect_with(
             "198.18.0.2:7000".parse().unwrap(),
             ntcp_native::ConnectOptions::default(),

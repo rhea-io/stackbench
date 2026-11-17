@@ -32,6 +32,7 @@
 //!                                             "tuned": true},
 //!                                "window_scale": 10},
 //!               "tcp_segmentation": null | {"max_aggregate_len": ..., ...},
+//!               "rx_frame_budget": null | F,
 //!               "listening": [7070], "backlogs": {"7070": 128},
 //!               "counters": null | {...},
 //!               "refusals": null | {"emfile": 0, "enomem": 0,
@@ -103,8 +104,12 @@
 //! SYN-ACK of the owner offers, which ntcp takes from the receive "max" as
 //! Linux's tcp_select_initial_window from tcp_rmem[2]) and
 //! "tcp_segmentation" (the TCP segmentation its backend offers ntcp, whose
-//! aggregates the budget charges; null: none, every segment leaves alone) are
-//! filled in when the owner starts. "counters" (ntcp's `Network::counters`
+//! aggregates the budget charges; null: none, every segment leaves alone) and
+//! "rx_frame_budget" (F, the received frames the owner's Network may hold by
+//! reference, ntcp's PacketIo::rx_frame_budget of its backend: a DPDK queue's
+//! mbufs_per_queue less its rings and the lcore caches, lib.rs
+//! held_frame_budget, which refuses an owner with none; null on the loopback
+//! link, whose frames are copied) are filled in when the owner starts. "counters" (ntcp's `Network::counters`
 //! of the owner; "memory_throttled_writes" counts the writes that took fewer
 //! bytes than offered, or none, because the budget refused their send
 //! storage, "memory_refused_opens" the opens it refused, "memory_refused_
@@ -297,6 +302,17 @@
 //! refused for memory (both of those drops' PROTO_MEM). Each is the owner's
 //! own and only grows.
 //!
+//! Every "counters" also holds ntcp's received-frame counts (ntcp 26a5e79a,
+//! n0bw stage 1b), the owner's own: "rx_frames_held", a level, the frames of
+//! its DPDK queue's pool handed to ntcp and not yet given back (unread in a
+//! receive queue, retained input, a handoff in another owner's inbox: read
+//! from the queue when the counters are taken); "rx_frames_copied", arrivals
+//! taken in as heap copies instead of held (past 3/4 of "rx_frame_budget"
+//! frames out, or a scatter chain the device received into); and
+//! "rx_frames_collapsed", held frames copied into heap frames and given back
+//! past 3/4 of it, to bring the frames out down to 1/2. Both only grow; on
+//! the loopback link all three stay 0.
+//!
 //! "mbufs_per_queue" is the mbufs of each port queue's pool
 //! (PortConfig::mbufs_per_queue), null on the loopback link.
 //!
@@ -344,6 +360,7 @@ struct Member {
     buffer_floor: Value,
     buffers: Value,
     tcp_segmentation: Value,
+    rx_frame_budget: Value,
     listening: Vec<u16>,
     backlogs: Map<String, Value>,
     counters: Value,
@@ -417,6 +434,9 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         rcv_collapsed,
         rcv_queue_drops,
         ofo_drops,
+        rx_frames_held,
+        rx_frames_copied,
+        rx_frames_collapsed,
         ..
     } = *counters;
     let drops: Map<String, Value> = drops
@@ -477,6 +497,9 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
     value["rcv_collapsed"] = rcv_collapsed.into();
     value["rcv_queue_drops"] = rcv_queue_drops.into();
     value["ofo_drops"] = ofo_drops.into();
+    value["rx_frames_held"] = rx_frames_held.into();
+    value["rx_frames_copied"] = rx_frames_copied.into();
+    value["rx_frames_collapsed"] = rx_frames_collapsed.into();
     value
 }
 
@@ -720,6 +743,7 @@ impl Status {
                 buffer_floor: Value::Null,
                 buffers: Value::Null,
                 tcp_segmentation: Value::Null,
+                rx_frame_budget: Value::Null,
                 listening: Vec::new(),
                 backlogs: Map::new(),
                 counters: Value::Null,
@@ -756,6 +780,7 @@ impl Status {
                     "buffer_floor": m.buffer_floor,
                     "buffers": m.buffers,
                     "tcp_segmentation": m.tcp_segmentation,
+                    "rx_frame_budget": m.rx_frame_budget,
                     "listening": m.listening,
                     "backlogs": m.backlogs,
                     "counters": m.counters,
@@ -779,6 +804,7 @@ impl Status {
         max_buffer_bytes: usize,
         tcp_segmentation: Value,
         buffers: Value,
+        rx_frame_budget: Option<usize>,
     ) -> io::Result<()> {
         self.update(|s| {
             let member = &mut s.members[owner];
@@ -787,6 +813,7 @@ impl Status {
             member.buffer_floor = floor.into();
             member.buffers = buffers;
             member.tcp_segmentation = tcp_segmentation;
+            member.rx_frame_budget = rx_frame_budget.into();
         })
     }
 
@@ -1013,6 +1040,7 @@ mod tests {
         assert_eq!(first["members"][1]["max_buffer_bytes"], Value::Null);
         assert_eq!(first["members"][1]["buffer_floor"], Value::Null);
         assert_eq!(first["members"][1]["buffers"], Value::Null);
+        assert_eq!(first["members"][1]["rx_frame_budget"], Value::Null);
         let tso = ntcp_io::TcpSegmentationCapabilities {
             max_aggregate_len: 65535,
             max_segments: 64,
@@ -1028,6 +1056,7 @@ mod tests {
                 4096,
                 tcp_segmentation(Some(tso)),
                 json!({"window_scale": 1}),
+                Some(11_775),
             )
             .unwrap();
         status
@@ -1037,6 +1066,7 @@ mod tests {
                 4096,
                 tcp_segmentation(None),
                 json!({"window_scale": 2}),
+                None,
             )
             .unwrap();
         status.listening(1, vec![(80, 0), (22, 4096)]).unwrap();
@@ -1053,6 +1083,8 @@ mod tests {
             65535
         );
         assert_eq!(second["members"][0]["tcp_segmentation"], Value::Null);
+        assert_eq!(second["members"][1]["rx_frame_budget"], 11_775);
+        assert_eq!(second["members"][0]["rx_frame_budget"], Value::Null);
         assert_eq!(second["members"][1]["listening"], json!([22, 80]));
         assert_eq!(second["members"][0]["listening"], json!([]));
         assert_eq!(
@@ -1102,6 +1134,9 @@ mod tests {
             rcv_collapsed: 30,
             rcv_queue_drops: 31,
             ofo_drops: 32,
+            rx_frames_held: 33,
+            rx_frames_copied: 34,
+            rx_frames_collapsed: 35,
             ..Default::default()
         };
         let counts = crate::owner::Shim {
@@ -1193,6 +1228,9 @@ mod tests {
             ("rcv_collapsed", json!(30)),
             ("rcv_queue_drops", json!(31)),
             ("ofo_drops", json!(32)),
+            ("rx_frames_held", json!(33)),
+            ("rx_frames_copied", json!(34)),
+            ("rx_frames_collapsed", json!(35)),
         ] {
             assert_eq!(third["members"][1]["counters"][name], value, "{name}");
         }
@@ -1212,6 +1250,7 @@ mod tests {
             json!({"emfile": 1, "enomem": 0, "eaddrnotavail": 2})
         );
         assert_eq!(third["members"][1]["buffer_floor"], 1024);
+        assert_eq!(third["members"][1]["rx_frame_budget"], 11_775);
         let mut shim = third["members"][1]["shim"].clone();
         let histograms: Map<String, Value> = [
             "transmitted_per_flush_drive",
