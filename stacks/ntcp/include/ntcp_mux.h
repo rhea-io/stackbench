@@ -82,7 +82,9 @@
  * finished (ntcp_mux_thread_fini) its ntcp counters (handed_off,
  * handoffs_received, handoffs_dropped, listen_overflows, listen_drops,
  * time_wait_connections, memory_throttled_writes, memory_pressures,
- * memory_refused_opens, memory_refused_growths, buffer_bytes, discarded,
+ * memory_refused_opens, memory_refused_growths, buffer_bytes, the receive
+ * memory counts prune_called, rcv_pruned, ofo_pruned, rcv_collapsed,
+ * rcv_queue_drops and ofo_drops, discarded,
  * drops (every discard by ntcp::DropReason, which discarded sums),
  * drop_events_lost, backend_backpressure, ...), its refusals for room (calls failed with
  * -EMFILE, -ENOMEM, or -EADDRNOTAVAIL for want of an ephemeral port) and the

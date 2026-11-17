@@ -875,6 +875,19 @@ fn a_small_memory_share_gives_pressure_and_throttled_writes_never_enomem() {
     assert!(counter("memory_pressures") > 0);
     assert!(counter("memory_refused_growths") > 0);
     assert_eq!(counter("memory_refused_opens"), 0);
+    // Both members name ntcp 239fc292's receive memory counts.
+    for member in [writer, &end["members"][1]] {
+        for name in [
+            "prune_called",
+            "rcv_pruned",
+            "ofo_pruned",
+            "rcv_collapsed",
+            "rcv_queue_drops",
+            "ofo_drops",
+        ] {
+            assert!(member["counters"][name].is_u64(), "{name}: {member}");
+        }
+    }
     assert_eq!(
         writer["refusals"],
         serde_json::json!({"emfile": 0, "enomem": 0, "eaddrnotavail": 0})

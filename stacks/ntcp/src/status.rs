@@ -281,6 +281,20 @@
 //! the loopback link (its ends complete at send) and while the shim never
 //! pushes.
 //!
+//! Every "counters" also holds ntcp's receive memory counts (ntcp 239fc292,
+//! n0bw stage 1), by Linux's TcpExt names: "prune_called" (PruneCalled),
+//! the segments that found their connection's receive memory past its
+//! limit or the budget without room and started a prune; "rcv_pruned"
+//! (RcvPruned), the prunes that could not bring the queue within its
+//! limit; "ofo_pruned" (OfoPruned), the prunes that dropped out-of-order
+//! data and reset SACK (those frames are drops' TCP_OFO_QUEUE_PRUNE);
+//! "rcv_collapsed" (TCPRcvCollapsed), received frames freed by copying them
+//! into 4 KiB frames; "rcv_queue_drops" (TCPRcvQDrop), in-order segments
+//! refused for memory with unread data queued, each answered by a
+//! zero-window ACK; and "ofo_drops" (TCPOFODrop), out-of-order segments
+//! refused for memory (both of those drops' PROTO_MEM). Each is the owner's
+//! own and only grows.
+//!
 //! "mbufs_per_queue" is the mbufs of each port queue's pool
 //! (PortConfig::mbufs_per_queue), null on the loopback link.
 //!
@@ -388,6 +402,12 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
         tx_nombuf,
         autocorked,
         out_segments,
+        prune_called,
+        rcv_pruned,
+        ofo_pruned,
+        rcv_collapsed,
+        rcv_queue_drops,
+        ofo_drops,
         ..
     } = *counters;
     let drops: Map<String, Value> = drops
@@ -442,6 +462,12 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
     value["tx_nombuf"] = tx_nombuf.into();
     value["autocorked"] = autocorked.into();
     value["out_segments"] = out_segments.into();
+    value["prune_called"] = prune_called.into();
+    value["rcv_pruned"] = rcv_pruned.into();
+    value["ofo_pruned"] = ofo_pruned.into();
+    value["rcv_collapsed"] = rcv_collapsed.into();
+    value["rcv_queue_drops"] = rcv_queue_drops.into();
+    value["ofo_drops"] = ofo_drops.into();
     value
 }
 
@@ -1061,6 +1087,12 @@ mod tests {
             tx_nombuf: 24,
             autocorked: 25,
             out_segments: 26,
+            prune_called: 27,
+            rcv_pruned: 28,
+            ofo_pruned: 29,
+            rcv_collapsed: 30,
+            rcv_queue_drops: 31,
+            ofo_drops: 32,
             ..Default::default()
         };
         let counts = crate::owner::Shim {
@@ -1146,6 +1178,12 @@ mod tests {
             ("tx_nombuf", json!(24)),
             ("autocorked", json!(25)),
             ("out_segments", json!(26)),
+            ("prune_called", json!(27)),
+            ("rcv_pruned", json!(28)),
+            ("ofo_pruned", json!(29)),
+            ("rcv_collapsed", json!(30)),
+            ("rcv_queue_drops", json!(31)),
+            ("ofo_drops", json!(32)),
         ] {
             assert_eq!(third["members"][1]["counters"][name], value, "{name}");
         }
