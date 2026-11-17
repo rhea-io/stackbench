@@ -3645,6 +3645,7 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
     // No port, no mbuf pools and no EAL.
     assert_eq!(end["mbufs_per_queue"], serde_json::Value::Null);
     assert_eq!(end["eal_args"], serde_json::Value::Null);
+    assert_eq!(end["driver"], serde_json::Value::Null);
     assert_eq!(end["build"]["debug_assertions"], cfg!(debug_assertions));
     // The retired flush mode is not named.
     assert_eq!(end.get("flush"), None);

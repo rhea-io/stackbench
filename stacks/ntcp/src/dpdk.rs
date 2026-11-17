@@ -78,6 +78,9 @@ pub struct Started {
     /// The arguments EAL was initialized with (eal_args), as the status
     /// file's header names them.
     pub eal_args: Vec<String>,
+    /// The ethdev driver serving the port (Port::driver_name: mlx5_pci,
+    /// net_i40e, ...).
+    pub driver: String,
     _port: Port,
 }
 
@@ -180,12 +183,12 @@ pub fn lcore_index() -> Option<usize> {
 pub fn mirror(rss: &Rss, owners: usize) -> Result<Steering, String> {
     match rss.algorithm {
         RssAlgorithm::Toeplitz => {}
-        // mlx5 does not report its function, Toeplitz; the handoff
-        // counters show a wrong guess.
+        // A device may not report its function (mlx5 does not; its default
+        // is Toeplitz); the handoff counters show a wrong guess.
         RssAlgorithm::Default => crate::diagnose(
             "RSS",
-            "the device does not report its hash function: assuming Toeplitz \
-             (mlx5's); handed_off in the status file shows a wrong guess",
+            "the device does not report its hash function: assuming Toeplitz, \
+             the PMD's default; handed_off in the status file shows a wrong guess",
         ),
         other => return Err(format!("the device hashes with {other:?}, not Toeplitz")),
     }
@@ -266,6 +269,9 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
     let mac = port
         .mac_address()
         .map_err(|e| failed("read the port's MAC address".into(), e))?;
+    let driver = port
+        .driver_name()
+        .map_err(|e| failed("read the port's driver".into(), e))?;
     // Fixed before any owner joins, for the port's life.
     let steering = if owners == 1 {
         Steering {
@@ -319,6 +325,7 @@ pub fn start(config: &Config) -> Result<(Started, Vec<QueueHandle>, Steering), (
             tx_checksum: port.tx_checksum(),
             mbufs_per_queue: port_config.mbufs_per_queue,
             eal_args: args,
+            driver,
             _port: port,
         },
         queues,
