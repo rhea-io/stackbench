@@ -5,7 +5,8 @@ budgets and the build-identity checks before any VM boots.
 
     tests/run.py --benchmark h2o --all --workers 1,2,4 --pf PF --out DIR
 
-The guest side gets every bound through guest_config(). Flamegraphs are off.
+The guest side gets every bound through guest_config(). Flamegraphs are off; a profile point
+(--profile-point, load.Sweep) is budgeted.
 """
 import hashlib
 import json
@@ -53,13 +54,14 @@ def client_seconds():
 
 
 def measure_seconds(case):
-    """The load documents' gate, then their load sweep with the case's load settings."""
+    """The load documents' gate, then their load sweep with the case's load settings and profile points."""
     return CLIENT_SECONDS + KILL_SECONDS + load.seconds(len(LOAD_WORKLOADS), repeats=case.measure_repeats,
                                                         fixed=len(case.open_loop_rps),
                                                         at=dict(case.measure_repeats_at),
                                                         closed=case.measure_concurrencies,
                                                         points=case.measure_points,
-                                                        timestamps=case.client_timestamps)
+                                                        timestamps=case.client_timestamps,
+                                                        profile=len(load.profile_points(case.profile_point)))
 
 
 class BuildError(ValueError):
@@ -125,6 +127,8 @@ class H2OPlugin(HostPlugin):
     load_workloads = LOAD_WORKLOADS
     # h2o's listen() on the load port (benchmarks/h2o/src/main.c: H2O_SOMAXCONN).
     listen_backlog = 65535
+    # A profile point (--profile-point, load.Sweep) is budgeted; only stacks that pin their owners run one.
+    profile_points = True
 
     def __init__(self):
         self.identities, self.verified = {}, {}

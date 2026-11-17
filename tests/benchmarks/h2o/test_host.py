@@ -127,6 +127,21 @@ class PlanTest(unittest.TestCase):
             planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["mtcp"]), [1], measure=True,
                                 concurrencies=(1, 8))
 
+    def test_a_profile_point_is_budgeted_on_stacks_that_pin_their_owners(self):
+        cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["ntcp"]), [4], measure=True, repeats=3,
+                                    concurrencies=(32, 128),
+                                    profile_points=[dict(workload="small", point="closed-loop-128")])
+        self.assertEqual(cases[0].profile_point, "small:closed-loop-128")
+        self.assertEqual(PLUGIN.budget(cases[0]).measure,
+                         610 + load.seconds(2, repeats=3, closed=(32, 128), profile=1))
+        planning.timeouts(cases[0], PLUGIN.budget(cases[0]), 300)
+        with self.assertRaisesRegex(Failure, "linux-4"):
+            planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["linux"]), [4], measure=True,
+                                profile_points=[dict(workload="small", point="closed-loop-128")])
+        with self.assertRaisesRegex(Failure, "h2o has no load workload 'large'"):
+            planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["ntcp"]), [4], measure=True,
+                                profile_points=[dict(workload="large", point="closed-loop-128")])
+
     def test_variants(self):
         self.assertEqual([v.name for v in PLUGIN.variants], list(stacks.STACKS))
         self.assertTrue(all(v.per_owner and v.passthru == () and v.stack == v.name for v in PLUGIN.variants))
