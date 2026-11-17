@@ -894,13 +894,19 @@ fn a_small_memory_share_gives_pressure_and_throttled_writes_never_enomem() {
 /// writable again only once ACKs free queued space (sk_stream_wspace >=
 /// sk_stream_min_wspace), and only once memory is there. So:
 /// 1. while owner 1 holds its memory, owner 0 holds X until it stays
-///    unwritable (500 ms), every write it takes within the cap. Not "X is
+///    unwritable (500 ms) or a write it is offered takes nothing because
+///    memory refused it, every write it takes within the cap. Not "X is
 ///    not writable": the refused write arms a retry after a random delay,
 ///    as sk_stream_wait_memory retries after vm_wait, and the growth up to
 ///    the moderated limit may then fit the room left (a refusal of a
 ///    doubling step part-way through X's hold), so X may take some bytes
 ///    first, though never past what a fill takes, so that its queue stays
-///    within the peer's receive window;
+///    within the peer's receive window. And not "X stays unwritable":
+///    writability does not ask whether memory is there (ntcp 8523e67,
+///    Linux's tcp_poll and __sk_stream_is_writeable), so an X refused with
+///    nothing queued is writable while every write it is offered takes
+///    nothing (EAGAIN), and level-triggered EPOLLOUT reports it on every
+///    wait;
 /// 2. owner 1 finishes (ntcp_mux_thread_fini): its Network leaves the group
 ///    with its charge. X's queue, less than the peer's receive window, was
 ///    ACKed meanwhile, so X becomes writable without the peer reading; the
@@ -1183,11 +1189,14 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
             // an ACK to free while the peer does not read, so X would never
             // be writable in step 2.
             let mut before = sent;
+            // Owner 0's writes memory refused so far; only X writes now.
+            let mut refused = throttled(&own("x-0".into()));
             let start = Instant::now();
             for write in 1.. {
                 if before >= full || epoll_wait(epfd, 500).is_empty() {
                     break;
                 }
+                let offered = before;
                 before = fill_to(fd, before, full);
                 let [zero, one] = both_counters(file, &format!("x-{write}"));
                 let (c0, c1) = (counter(&zero, "buffer_bytes"), counter(&one, "buffer_bytes"));
@@ -1195,6 +1204,16 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
                     c0 + c1 <= cap,
                     "X beside owner 1: owners' charges {c0} + {c1} past high {high} + lag {lag}"
                 );
+                // Writable, and its write took nothing: held, if memory
+                // refused that write.
+                if before == offered {
+                    assert!(
+                        throttled(&zero) > refused,
+                        "X was writable and took nothing of write {write}, but memory refused none"
+                    );
+                    break;
+                }
+                refused = throttled(&zero);
                 assert!(start.elapsed() < PATIENCE, "X never stalled beside owner 1");
             }
             // 2. Owner 1 goes; X, its queue ACKed, becomes writable, and the
