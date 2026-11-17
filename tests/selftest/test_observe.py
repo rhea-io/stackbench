@@ -76,7 +76,8 @@ QUIET = dict(received=0, transmitted=0, discarded=0, handed_off=0, handoffs_rece
              memory_pressure_us=0, memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
              drops=dict.fromkeys(native.NTCP_DROP_REASONS, 0), drop_events_lost=0,
              **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS, *native.PORT_BUFFER_COUNTERS,
-                                     *native.OWNER_BUFFER_COUNTERS, *native.AUTOCORK_COUNTERS)})
+                                     *native.OWNER_BUFFER_COUNTERS, *native.AUTOCORK_COUNTERS,
+                                     *native.RECEIVE_MEMORY_COUNTERS)})
 
 
 def task(root, pid, tid, comm, start, run, wait, cpu=3, affinity="0-8", voluntary=0, nonvoluntary=0):
@@ -1182,6 +1183,35 @@ class HooksTest(unittest.TestCase):
         del owners.counters[2]["autocorked"]
         with self.assertRaisesRegex(Failure, r"ntcp owner 2: the counter snapshots have no \['autocorked'\]"):
             self.window(self.hooks(owners), "w5")
+
+    def test_receive_memory_counts_per_owner_and_summed(self):
+        # ntcp 239fc292's prunes, collapses and drops for receive memory: each owner's growth and their sum
+        growth = {0: dict(prune_called=4, rcv_collapsed=7, ofo_pruned=1), 1: dict(rcv_queue_drops=2),
+                  2: dict(ofo_drops=3, rcv_pruned=1), 3: {}}
+        owners = Owners(self.status, growth=growth)
+        hooks = self.hooks(owners)
+        _, (fields, problems) = self.window(hooks)
+        self.assertEqual(problems, [])
+        quiet = dict.fromkeys(native.RECEIVE_MEMORY_COUNTERS, 0)
+        self.assertEqual(fields["receive_memory"]["owners"], {str(o): dict(quiet, **row) for o, row in growth.items()})
+        self.assertEqual(fields["receive_memory"]["summed"], dict(prune_called=4, rcv_pruned=1, ofo_pruned=1,
+                                                                  rcv_collapsed=7, rcv_queue_drops=2, ofo_drops=3))
+        self.assertEqual(fields["owners"]["0"]["counters"]["rcv_collapsed"], 7)
+        # only recorded: neither a deviation nor a mark
+        _, marks, deviations = hooks[0].complete(fields, dict(completed=20))
+        self.assertEqual((marks, deviations), (dict(memory_constrained=False), []))
+        # an owner without both snapshots: its row None, no sum
+        _, (fields, problems) = self.window(self.hooks(Owners(self.status, answering=[0, 1, 2], growth=growth)), "w2")
+        self.assertEqual(len(problems), 2, problems)
+        self.assertEqual((fields["receive_memory"]["owners"]["3"], fields["receive_memory"]["summed"]), (None, None))
+        # they only grow: one that went back is a problem
+        owners.growth = {2: dict(ofo_drops=-1)}
+        _, (_, problems) = self.window(self.hooks(owners), "w3")
+        self.assertEqual(problems, ["ntcp owner 2: counter ofo_drops went back by 1"])
+        # a snapshot without them, of a shim before ntcp 239fc292, is refused
+        del owners.counters[1]["prune_called"]
+        with self.assertRaisesRegex(Failure, r"ntcp owner 1: the counter snapshots have no \['prune_called'\]"):
+            self.window(self.hooks(owners), "w4")
 
     def test_discards_by_reason_in_a_window_are_only_recorded(self):
         owners = Owners(self.status, growth={0: dict(NO_SOCKET=2, TCP_RESET=1),

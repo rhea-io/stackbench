@@ -652,7 +652,8 @@ def finished(refusals=None, final=None, token=TOKEN, shim_counts=None, **counter
                          memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
                          drop_events_lost=0, rx_nombuf=0, rx_missed=0, tx_nombuf=0,
                          **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS,
-                                                 *native.AUTOCORK_COUNTERS)}), **counters)
+                                                 *native.AUTOCORK_COUNTERS, *native.RECEIVE_MEMORY_COUNTERS)}),
+                    **counters)
     counters.setdefault("drops", drops(NO_SOCKET=counters["discarded"]))
     refusals = dict(dict(emfile=0, enomem=0, eaddrnotavail=0), **(refusals or {}))
     counts = shim_counts or shim()
@@ -791,6 +792,17 @@ class StatusFileTest(unittest.TestCase):
             del old["members"][0]["snapshot"]["counters"][name]
         with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no "
                                                        r"\['autocorked', 'out_segments'\]"):
+            native.status_problems(old, TOKEN)
+        # receive memory counts are only recorded; a snapshot of a shim before ntcp 239fc292, without them, is refused
+        pruned = ntcp_status(finished(prune_called=3, rcv_pruned=1, ofo_pruned=1, rcv_collapsed=5, rcv_queue_drops=2,
+                                      ofo_drops=4))
+        self.assertEqual((native.status_problems(pruned, TOKEN), native.status_deviations(pruned, TOKEN)), ([], []))
+        old = ntcp_status(finished())
+        for name in native.RECEIVE_MEMORY_COUNTERS:
+            del old["members"][0]["snapshot"]["counters"][name]
+        with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no "
+                                                       r"\['prune_called', 'rcv_pruned', 'ofo_pruned', 'rcv_collapsed', "
+                                                       r"'rcv_queue_drops', 'ofo_drops'\]"):
             native.status_problems(old, TOKEN)
         # nor one of a shim before ntcp c703dfa, which counts no memory
         old = ntcp_status(finished())

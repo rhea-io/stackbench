@@ -1560,7 +1560,8 @@ def status_problems(status, token, lcores=NTCP_LCORES, memory_bytes=None, reside
             continue
         counters, refusals = snapshot["counters"], snapshot["refusals"]
         missing = [name for name in (*LIMITED_COUNTERS, *LOSS_COUNTERS, *CHECKSUM_COUNTERS, *DROP_COUNTERS,
-                                     *DEVIATION_COUNTERS, *GROUP_COUNTERS, *AUTOCORK_COUNTERS)
+                                     *DEVIATION_COUNTERS, *GROUP_COUNTERS, *AUTOCORK_COUNTERS,
+                                     *RECEIVE_MEMORY_COUNTERS)
                    if name not in counters]
         require(not missing, f"{owner}: the counter snapshot has no {missing}")
         for name in LIMITED_COUNTERS:
@@ -1602,6 +1603,16 @@ CHECKSUM_COUNTERS = ("tcp_checksum_errors", "ip_header_errors")
 # TcpExtTCPAutoCorking / TcpOutSegs (guest/agent/observe.py NtcpCounters, autocorking()); never a problem or a
 # deviation.
 AUTOCORK_COUNTERS = ("autocorked", "out_segments")
+# ntcp's receive memory counts (ntcp 239fc292, n0bw stage 1, after Linux's TcpExt MIB), cumulative per owner and each
+# the owner's own: prunes started because a segment found its connection's receive memory past its limit or the
+# budget without room (prune_called, PruneCalled), prunes that could not bring the queue within its limit
+# (rcv_pruned, RcvPruned), prunes that dropped out-of-order data and reset SACK (ofo_pruned, OfoPruned; those
+# frames are drops' TCP_OFO_QUEUE_PRUNE), received frames freed by copying them into 4 KiB frames (rcv_collapsed,
+# TCPRcvCollapsed), and in-order and out-of-order segments refused for memory (rcv_queue_drops, TCPRcvQDrop;
+# ofo_drops, TCPOFODrop; both drops' PROTO_MEM). Only recorded: per measured window as each owner's growth and their
+# sum (guest/agent/observe.py NtcpCounters, receive_memory()); never a problem or a deviation.
+RECEIVE_MEMORY_COUNTERS = ("prune_called", "rcv_pruned", "ofo_pruned", "rcv_collapsed", "rcv_queue_drops",
+                           "ofo_drops")
 # ntcp's discards by reason (ntcp fb2ae25: ntcp::DropReason, after Linux's enum skb_drop_reason): every owner's
 # counters, a snapshot's and the final ones, hold "drops", {reason: count} with one count per reason under its
 # Linux SKB_DROP_REASON_* name without the prefix (NTCP_DROP_REASONS, ntcp's DropReason::ALL order), each only

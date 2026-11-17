@@ -300,7 +300,8 @@ COUNTERS = dict(received=10, transmitted=10, discarded=0, backend_backpressure=0
                 ledger_split_refusals=0, tcp_checksum_errors=0, ip_header_errors=0,
                 drops={name: 0 for name in case.stack_native.NTCP_DROP_REASONS}, drop_events_lost=0,
                 rx_nombuf=5, rx_missed=6, tx_nombuf=1, autocorked=0, out_segments=10,
-                **{name: 0 for name in case.stack_native.LOSS_COUNTERS})
+                **{name: 0 for name in (*case.stack_native.LOSS_COUNTERS,
+                                        *case.stack_native.RECEIVE_MEMORY_COUNTERS)})
 
 
 class NtcpStatusTest(CaseTestBase):
