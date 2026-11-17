@@ -99,6 +99,34 @@ class PlanTest(unittest.TestCase):
         with self.assertRaisesRegex(Failure, "h2o has no load workload 'large'"):
             planning.make_cases(PLUGIN, PLUGIN.variants, [1], measure=True, open_loop_rps={"large": 1.0})
 
+    def test_the_runs_own_load_settings(self):
+        # h2o listens with a backlog of 65535: ntcp and IX take their tables' 1024 per owner, Linux somaxconn
+        self.assertEqual(PLUGIN.listen_backlog, 65535)
+        selected = planning.select(PLUGIN, False, ["linux,ntcp,ix"])
+        cases = planning.make_cases(PLUGIN, selected, [4], measure=True, repeats=3,
+                                    open_loop_rps={"small": 211077.0, "16k": 102699.0}, repeats_at={128: 5},
+                                    concurrencies=(32, 128), open_loop_connections=105)
+        self.assertEqual([c.name for c in cases], ["linux-4", "ix-4", "ntcp-4"])
+        for case in cases:
+            self.assertEqual(PLUGIN.guest_config(case, {})["measure"],
+                             load.settings(3, {"small": 211077.0, "16k": 102699.0}, {128: 5}, (32, 128), 105))
+            self.assertEqual(PLUGIN.budget(case).measure, 610 + load.seconds(
+                2, repeats=3, fixed=2, at={128: 5}, closed=(32, 128)))
+            planning.timeouts(case, PLUGIN.budget(case), 300)
+        # the fixed-rate points alone: only their windows
+        cases = planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["ntcp"]), [4], measure=True, repeats=3,
+                                    open_loop_rps={"small": 211077.0, "16k": 102699.0}, open_loop_connections=42,
+                                    points="fixed")
+        self.assertEqual(PLUGIN.guest_config(cases[0], {})["measure"]["points"], "fixed")
+        self.assertEqual(PLUGIN.budget(cases[0]).measure, 610 + 2 * (10 + 20) + 6 * (30 + 20))
+        for stack in ("ntcp", "ix"):
+            with self.subTest(stack=stack), self.assertRaisesRegex(Failure, f"{stack}-4: up to 2048 connections"):
+                planning.make_cases(PLUGIN, planning.select(PLUGIN, False, [stack]), [4], measure=True,
+                                    concurrencies=(1, 2048))
+        with self.assertRaisesRegex(Failure, "mtcp-1: mtcp has no known connection limit"):
+            planning.make_cases(PLUGIN, planning.select(PLUGIN, False, ["mtcp"]), [1], measure=True,
+                                concurrencies=(1, 8))
+
     def test_variants(self):
         self.assertEqual([v.name for v in PLUGIN.variants], list(stacks.STACKS))
         self.assertTrue(all(v.per_owner and v.passthru == () and v.stack == v.name for v in PLUGIN.variants))

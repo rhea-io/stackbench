@@ -53,10 +53,13 @@ def client_seconds():
 
 
 def measure_seconds(case):
-    """The load documents' gate, then their load sweep with the case's repetitions and fixed open-loop rates."""
+    """The load documents' gate, then their load sweep with the case's load settings."""
     return CLIENT_SECONDS + KILL_SECONDS + load.seconds(len(LOAD_WORKLOADS), repeats=case.measure_repeats,
                                                         fixed=len(case.open_loop_rps),
-                                                        at=dict(case.measure_repeats_at))
+                                                        at=dict(case.measure_repeats_at),
+                                                        closed=case.measure_concurrencies,
+                                                        points=case.measure_points,
+                                                        timestamps=case.client_timestamps)
 
 
 class BuildError(ValueError):
@@ -120,6 +123,8 @@ class H2OPlugin(HostPlugin):
     variants = tuple(Variant(stack, stack, ("benchmarks", "h2o", stack)) for stack in stacks.STACKS)
     ports = (PORT,)
     load_workloads = LOAD_WORKLOADS
+    # h2o's listen() on the load port (benchmarks/h2o/src/main.c: H2O_SOMAXCONN).
+    listen_backlog = 65535
 
     def __init__(self):
         self.identities, self.verified = {}, {}
@@ -151,7 +156,9 @@ class H2OPlugin(HostPlugin):
                       build=self.identities.get(case.name))
         if case.measure:
             config["measure"] = load.settings(case.measure_repeats, dict(case.open_loop_rps),
-                                              dict(case.measure_repeats_at))
+                                              dict(case.measure_repeats_at), case.measure_concurrencies,
+                                              case.open_loop_connections, case.measure_points,
+                                              case.client_timestamps)
         return config
 
 
