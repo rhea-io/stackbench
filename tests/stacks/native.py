@@ -1735,7 +1735,7 @@ def status_problems(status, token, lcores=NTCP_LCORES, memory_bytes=None, reside
         counters, refusals = snapshot["counters"], snapshot["refusals"]
         missing = [name for name in (*LIMITED_COUNTERS, *LOSS_COUNTERS, *CHECKSUM_COUNTERS, *DROP_COUNTERS,
                                      *DEVIATION_COUNTERS, *GROUP_COUNTERS, *AUTOCORK_COUNTERS,
-                                     *RECEIVE_MEMORY_COUNTERS)
+                                     *RECEIVE_MEMORY_COUNTERS, *RX_FRAME_COUNTERS)
                    if name not in counters]
         require(not missing, f"{owner}: the counter snapshot has no {missing}")
         for name in LIMITED_COUNTERS:
@@ -1787,6 +1787,16 @@ AUTOCORK_COUNTERS = ("autocorked", "out_segments")
 # sum (guest/agent/observe.py NtcpCounters, receive_memory()); never a problem or a deviation.
 RECEIVE_MEMORY_COUNTERS = ("prune_called", "rcv_pruned", "ofo_pruned", "rcv_collapsed", "rcv_queue_drops",
                            "ofo_drops")
+# ntcp's received-frame counts (ntcp 26a5e79a, n0bw stage 1b), each the owner's own: rx_frames_held, a level, the
+# frames of its DPDK queue's pool ntcp holds by reference now (unread in a receive queue, retained input, a handoff
+# in another owner's inbox); rx_frames_copied, arrivals taken in as heap copies instead of held (past 3/4 of the
+# owner's frame budget F, rx_frame_budgets(), or a scatter chain); and rx_frames_collapsed, held frames copied into
+# heap frames and given back past 3/4 F, to bring the frames out down to 1/2 F; those two cumulative. Only recorded:
+# per measured window as each owner's held at both ends and growth of the other two, and their sum
+# (guest/agent/observe.py NtcpCounters, rx_frames()); a copy or collapse there is flagged, never a problem, a
+# deviation or a mark.
+RX_FRAME_COUNTERS = ("rx_frames_held", "rx_frames_copied", "rx_frames_collapsed")
+RX_FRAME_COPIES = ("rx_frames_copied", "rx_frames_collapsed")
 # ntcp's discards by reason (ntcp fb2ae25: ntcp::DropReason, after Linux's enum skb_drop_reason): every owner's
 # counters, a snapshot's and the final ones, hold "drops", {reason: count} with one count per reason under its
 # Linux SKB_DROP_REASON_* name without the prefix (NTCP_DROP_REASONS, ntcp's DropReason::ALL order), each only
@@ -1946,6 +1956,32 @@ def mbufs_per_queue(status):
     require(value is None or (type(value) is int and value > 0),
             f"the ntcp status's mbufs_per_queue {value!r} is no count of mbufs")
     return value
+
+
+def rx_frame_budgets(status):
+    """Each owner's frame budget F the shim of <status> started it with (its member's "rx_frame_budget", since ntcp
+    26a5e79a: how many received frames its Network may hold by reference, ntcp's PacketIo::rx_frame_budget of its
+    DPDK queue, F = mbufs_per_queue - rx_desc - 2 x tx_desc - 1.5 x cache x queues), {owner: F}; None for an owner
+    that never started and for every owner on the loopback link (mbufs_per_queue None), whose frames are copied.
+    Raises StackError for a status without it (a shim before ntcp 26a5e79a), for a started owner on a DPDK port
+    without a positive F (with none, every arrival is copied; the shim refuses to start such an owner) and for one on
+    the loopback link with one."""
+    dpdk = mbufs_per_queue(status) is not None
+    budgets = {}
+    for member in owners_of(status):
+        owner = f"ntcp owner {member['owner']}"
+        require("rx_frame_budget" in member,
+                f"{owner}: the status names no rx_frame_budget (a shim before ntcp 26a5e79a)")
+        frames = member["rx_frame_budget"]
+        if dpdk and member["max_buffer_bytes"] is not None:
+            require(type(frames) is int and frames > 0,
+                    f"{owner}: rx_frame_budget {frames!r} on a DPDK port: ntcp holds no received frame, every "
+                    f"arrival is copied")
+        else:
+            require(frames is None, f"{owner}: rx_frame_budget {frames!r} "
+                                    f"{'on the loopback link' if not dpdk else 'before it started'}")
+        budgets[str(member["owner"])] = frames
+    return budgets
 
 
 # The owners' timer wheel a shim names (ntcp's EndpointConfig::timer_wheel, stacks/ntcp/src/lib.rs TIMER_WHEEL):

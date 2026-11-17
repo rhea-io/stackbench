@@ -63,6 +63,12 @@ autocorked and out_segments (stacks.native.AUTOCORK_COUNTERS) and their sum with
 linux case's server_tcp gives TcpExtTCPAutoCorking and TcpOutSegs; with the point, the sum per completed request.
 So are the receive memory counts (receive_memory(), as the window's "receive_memory"): each owner's growth of
 stacks.native.RECEIVE_MEMORY_COUNTERS (ntcp 239fc292's prunes, collapses and drops for receive memory) and their sum.
+So are the received frames (rx_frames(), as the window's "rx_frames", beside "buffers"' rx_nombuf and rx_missed): each
+owner's rx_frames_held (ntcp 26a5e79a's frames of its DPDK queue held by reference, a level) at both boundaries and its
+growth of rx_frames_copied and rx_frames_collapsed (stacks.native.RX_FRAME_COPIES), their sum, and "flagged", every
+owner's copy or collapse in the window (frames ntcp copied instead of holding them by reference): an observation,
+never a problem, a deviation or a mark. The shared-flow handoffs (handed_off, handoffs_received) are each owner's
+counters' growth, as every count.
 So are the shim's
 counts, and from them the owners' cost: their run time split
 into spin (inside epoll_waits with nothing ready) and work, the work and the clock reads per completed
@@ -168,9 +174,9 @@ ARP_ALLOWANCE = 16
 # ntcp counters that, grown in a window, invalidate its point; refusals do too.
 LIMITED = stack_native.LIMITED_COUNTERS
 # An owner's ntcp counters that are levels, not counts (ntcp_native::Counters): the connections in TIME-WAIT
-# now, the input frames retained now and the buffer bytes it charged now. They rise and fall in a window; every
+# now, the input frames retained now, the buffer bytes it charged now and its queue's received frames it holds now. They rise and fall in a window; every
 # other counter only grows. The group's (stacks.native.GROUP_COUNTERS) are recorded apart.
-GAUGES = ("time_wait_connections", "retained_input", "buffer_bytes")
+GAUGES = ("time_wait_connections", "retained_input", "buffer_bytes", "rx_frames_held")
 GROUP = stack_native.GROUP_COUNTERS
 SNAPSHOT_POLL = 0.02
 # How long end() waits for a mid-window snapshot that already began, beyond its own bound.
@@ -1015,7 +1021,8 @@ class NtcpCounters(load.StackHook):
                                                        *stack_native.PORT_BUFFER_COUNTERS,
                                                        *stack_native.OWNER_BUFFER_COUNTERS,
                                                        *stack_native.AUTOCORK_COUNTERS,
-                                                       *stack_native.RECEIVE_MEMORY_COUNTERS))
+                                                       *stack_native.RECEIVE_MEMORY_COUNTERS,
+                                                       *stack_native.RX_FRAME_COUNTERS))
                        if name not in old["counters"] or name not in new["counters"]]
             require(not missing, f"ntcp owner {owner}: the counter snapshots have no {missing}")
             gauges = {name: dict(begin=old["counters"][name], end=new["counters"][name]) for name in GAUGES}
@@ -1054,7 +1061,7 @@ class NtcpCounters(load.StackHook):
         both = {owner: row["counters"] for owner, row in owners.items() if row is not None}
         buffers = stack_native.buffer_shortages({int(o): c for o, c in both.items()}, "the window's growth")
         fields = dict(snapshots=snapshots, owners=owners, memory=memory, shim_notes=notes, buffers=buffers,
-                      autocork=autocorking(owners), receive_memory=receive_memory(owners), nodelay=nodelay(owners),
+                      rx_frames=rx_frames(owners), autocork=autocorking(owners), receive_memory=receive_memory(owners), nodelay=nodelay(owners),
                       histograms=histograms(owners),
                       discarded_definition=stack_native.DISCARDED_DEFINITION, drops=drops,
                       plausibility=plausibility(owners, *self.observer.placements.get(window, (None, "not observed"))))
@@ -1181,6 +1188,25 @@ def receive_memory(owners):
     if rows and all(row is not None for row in rows.values()):
         summed = {name: sum(row[name] for row in rows.values()) for name in stack_native.RECEIVE_MEMORY_COUNTERS}
     return dict(owners=rows, summed=summed)
+
+
+def rx_frames(owners):
+    """The window's received frames from `owners` ({owner: its row of NtcpCounters.end, None without both
+    snapshots}): per owner (None for such an owner) rx_frames_held at both boundaries, {begin, end}, and the growth of
+    each of stack_native.RX_FRAME_COPIES; where every owner has them, their sum (None otherwise); and "flagged",
+    {owner, counter, value} for each owner's copy or collapse above 0, frames ntcp copied instead of holding them by
+    reference (past 3/4 of the owner's frame budget, or a scatter chain). Only recorded."""
+    rows = {owner: None if row is None else dict(rx_frames_held=row["gauges"]["rx_frames_held"],
+                                                 **{name: row["counters"][name] for name in stack_native.RX_FRAME_COPIES})
+            for owner, row in owners.items()}
+    summed = None
+    if rows and all(row is not None for row in rows.values()):
+        summed = dict(rx_frames_held={phase: sum(row["rx_frames_held"][phase] for row in rows.values())
+                                      for phase in ("begin", "end")},
+                      **{name: sum(row[name] for row in rows.values()) for name in stack_native.RX_FRAME_COPIES})
+    flagged = [dict(owner=int(owner), counter=name, value=row[name]) for owner, row in rows.items()
+               if row is not None for name in stack_native.RX_FRAME_COPIES if row[name] > 0]
+    return dict(owners=rows, summed=summed, flagged=flagged)
 
 
 def plausibility(owners, connections, unknown):

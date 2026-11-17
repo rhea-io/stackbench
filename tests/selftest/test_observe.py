@@ -77,7 +77,7 @@ QUIET = dict(received=0, transmitted=0, discarded=0, handed_off=0, handoffs_rece
              drops=dict.fromkeys(native.NTCP_DROP_REASONS, 0), drop_events_lost=0,
              **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS, *native.PORT_BUFFER_COUNTERS,
                                      *native.OWNER_BUFFER_COUNTERS, *native.AUTOCORK_COUNTERS,
-                                     *native.RECEIVE_MEMORY_COUNTERS)})
+                                     *native.RECEIVE_MEMORY_COUNTERS, *native.RX_FRAME_COUNTERS)})
 
 
 def task(root, pid, tid, comm, start, run, wait, cpu=3, affinity="0-8", voluntary=0, nonvoluntary=0):
@@ -950,7 +950,8 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(fields["owners"]["0"]["counters"], dict(counts, received=100, transmitted=90))
         self.assertEqual(fields["owners"]["0"]["gauges"], dict(time_wait_connections=dict(begin=1, end=2),
                                                                retained_input=dict(begin=0, end=0),
-                                                               buffer_bytes=dict(begin=0, end=0)))
+                                                               buffer_bytes=dict(begin=0, end=0),
+                                                               rx_frames_held=dict(begin=0, end=0)))
         # the owners' group memory once (no pressure), their own summed
         quiet = dict(memory_pressure=False, memory_pressures=0, memory_pressure_us=0, memory_pressure_us_spread=0)
         self.assertEqual(fields["memory"], dict(
@@ -1184,6 +1185,56 @@ class HooksTest(unittest.TestCase):
         with self.assertRaisesRegex(Failure, r"ntcp owner 2: the counter snapshots have no \['autocorked'\]"):
             self.window(self.hooks(owners), "w5")
 
+    def test_received_frames_per_owner_summed_and_their_copies_flagged(self):
+        # ntcp 26a5e79a's frames held by reference (a level) and the arrivals copied or held frames collapsed instead
+        growth = {0: dict(rx_frames_held=3), 1: dict(rx_frames_held=1, rx_frames_copied=5), 2: dict(rx_frames_collapsed=2),
+                  3: {}}
+        owners = Owners(self.status, growth=growth)
+        for o, held in enumerate((100, 40, 7, 0)):
+            owners.counters[o]["rx_frames_held"] = held
+        hooks = self.hooks(owners)
+        _, (fields, problems) = self.window(hooks)
+        self.assertEqual(problems, [])
+        frames = fields["rx_frames"]
+        # each owner answers once at either boundary: held grows by its step, the copies by theirs
+        self.assertEqual(frames["owners"], {
+            "0": dict(rx_frames_held=dict(begin=103, end=106), rx_frames_copied=0, rx_frames_collapsed=0),
+            "1": dict(rx_frames_held=dict(begin=41, end=42), rx_frames_copied=5, rx_frames_collapsed=0),
+            "2": dict(rx_frames_held=dict(begin=7, end=7), rx_frames_copied=0, rx_frames_collapsed=2),
+            "3": dict(rx_frames_held=dict(begin=0, end=0), rx_frames_copied=0, rx_frames_collapsed=0)})
+        self.assertEqual(frames["summed"], dict(rx_frames_held=dict(begin=151, end=155), rx_frames_copied=5,
+                                                rx_frames_collapsed=2))
+        self.assertEqual(frames["flagged"], [dict(owner=1, counter="rx_frames_copied", value=5),
+                                             dict(owner=2, counter="rx_frames_collapsed", value=2)])
+        # held is a level, recorded at both boundaries, not a count's growth
+        self.assertEqual(fields["owners"]["0"]["gauges"]["rx_frames_held"], dict(begin=103, end=106))
+        self.assertNotIn("rx_frames_held", fields["owners"]["0"]["counters"])
+        self.assertEqual(fields["owners"]["1"]["counters"]["rx_frames_copied"], 5)
+        # the shared-flow handoffs are each owner's counters' growth, as every count
+        self.assertEqual(fields["owners"]["1"]["counters"]["handed_off"], 0)
+        self.assertEqual(fields["owners"]["1"]["counters"]["handoffs_received"], 0)
+        # flagged copies are only recorded: neither a problem, a deviation nor a mark
+        _, marks, deviations = hooks[0].complete(fields, dict(completed=20))
+        self.assertEqual((marks, deviations), (dict(memory_constrained=False), []))
+        # a window without copies flags none, and held may fall
+        owners.growth = {0: dict(rx_frames_held=-50)}
+        _, (fields, problems) = self.window(self.hooks(owners), "w2")
+        self.assertEqual((problems, fields["rx_frames"]["flagged"]), ([], []))
+        self.assertEqual(fields["rx_frames"]["owners"]["0"]["rx_frames_held"], dict(begin=56, end=6))
+        # an owner without both snapshots: its row None, no sum
+        _, (fields, problems) = self.window(self.hooks(Owners(self.status, answering=[0, 1, 2], growth=growth)), "w3")
+        self.assertEqual(len(problems), 2, problems)
+        self.assertEqual((fields["rx_frames"]["owners"]["3"], fields["rx_frames"]["summed"]), (None, None))
+        self.assertEqual(len(fields["rx_frames"]["flagged"]), 2)
+        # a count that went back is a problem, as for every count
+        owners.growth = {2: dict(rx_frames_copied=-1)}
+        _, (_, problems) = self.window(self.hooks(owners), "w4")
+        self.assertEqual(problems, ["ntcp owner 2: counter rx_frames_copied went back by 1"])
+        # a snapshot without them, of a shim before ntcp 26a5e79a, is refused
+        del owners.counters[3]["rx_frames_held"]
+        with self.assertRaisesRegex(Failure, r"ntcp owner 3: the counter snapshots have no \['rx_frames_held'\]"):
+            self.window(self.hooks(owners), "w5")
+
     def test_receive_memory_counts_per_owner_and_summed(self):
         # ntcp 239fc292's prunes, collapses and drops for receive memory: each owner's growth and their sum
         growth = {0: dict(prune_called=4, rcv_collapsed=7, ofo_pruned=1), 1: dict(rcv_queue_drops=2),
@@ -1293,16 +1344,19 @@ class HooksTest(unittest.TestCase):
 
     def test_a_gauge_that_falls_is_no_problem(self):
         # TIME-WAIT connections pile up over one window and expire over the next
-        owners = Owners(self.status, growth={o: dict(time_wait_connections=56, retained_input=2, buffer_bytes=4096)
+        owners = Owners(self.status, growth={o: dict(time_wait_connections=56, retained_input=2, buffer_bytes=4096,
+                                                     rx_frames_held=24)
                                              for o in range(4)})
         _, (_, problems) = self.window(self.hooks(owners))
         self.assertEqual(problems, [])
-        owners.growth = {o: dict(time_wait_connections=-56, retained_input=-2, buffer_bytes=-4096, received=-1)
+        owners.growth = {o: dict(time_wait_connections=-56, retained_input=-2, buffer_bytes=-4096, rx_frames_held=-24,
+                                 received=-1)
                          for o in range(4)}
         _, (fields, problems) = self.window(self.hooks(owners), "w2")
         self.assertEqual(fields["owners"]["0"]["gauges"], dict(time_wait_connections=dict(begin=56, end=0),
                                                                retained_input=dict(begin=2, end=0),
-                                                               buffer_bytes=dict(begin=4096, end=0)))
+                                                               buffer_bytes=dict(begin=4096, end=0),
+                                                               rx_frames_held=dict(begin=24, end=0)))
         self.assertNotIn("time_wait_connections", fields["owners"]["0"]["counters"])
         # a count that went back beside them still is
         self.assertEqual(problems, [f"ntcp owner {o}: counter received went back by 1" for o in range(4)])

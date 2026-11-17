@@ -213,7 +213,7 @@ record = dict(rx_timestamps=dict(supported=True, queue_enabled=True),
                           longest=dict(idle=dict(ns=560, tick_ns=4_000_000_000),
                                        rx=dict(ns=4100, tick_ns=4_500_000_000) if samples else None, flush=None)))
 members = [dict(owner=i, address=config["address"], state="waiting", max_buffer_bytes=None, buffer_floor=None,
-                buffers=None, tcp_segmentation=None, listening=[], backlogs={}, counters=None, refusals=None,
+                buffers=None, tcp_segmentation=None, rx_frame_budget=None, listening=[], backlogs={}, counters=None, refusals=None,
                 shim=None, snapshot=None)
            for i in range(owners)]
 # Each owner's buffer sizes once it runs: ntcp 0947bc8's NetworkConfig::new, send tuned up to 4 MiB, receive up
@@ -274,7 +274,8 @@ def stop(*_):
 signal.signal(signal.SIGTERM, stop)
 write()
 for m in members:
-    m.update(state="running", max_buffer_bytes=group["max"], buffer_floor=1 << 20, buffers=buffers)
+    m.update(state="running", max_buffer_bytes=group["max"], buffer_floor=1 << 20, buffers=buffers,
+             rx_frame_budget=11775)
 for m in members[:-1]:
     m.update(listening=[port], backlogs={str(port): 128})
 write()
@@ -301,7 +302,8 @@ COUNTERS = dict(received=10, transmitted=10, discarded=0, backend_backpressure=0
                 drops={name: 0 for name in case.stack_native.NTCP_DROP_REASONS}, drop_events_lost=0,
                 rx_nombuf=5, rx_missed=6, tx_nombuf=1, autocorked=0, out_segments=10,
                 **{name: 0 for name in (*case.stack_native.LOSS_COUNTERS,
-                                        *case.stack_native.RECEIVE_MEMORY_COUNTERS)})
+                                        *case.stack_native.RECEIVE_MEMORY_COUNTERS,
+                                        *case.stack_native.RX_FRAME_COUNTERS)})
 
 
 class NtcpStatusTest(CaseTestBase):
@@ -412,6 +414,8 @@ class NtcpStatusTest(CaseTestBase):
         # the port's mbufs per queue, and its buffer shortages at the snapshot: the port's once, from owner 0,
         # never summed; each owner's tx_nombuf and their sum
         self.assertEqual(record["mbufs_per_queue"], 16383)
+        # each owner's frame budget F as it started, the received frames its Network may hold by reference
+        self.assertEqual(record["rx_frame_budget"], {str(o): 11775 for o in range(4)})
         self.assertEqual(record["timer_wheel"], dict(preset="datacenter", tick_ns=1024, slots=64, levels=13,
                                                      coverage_ns=63 << 46))
         self.assertEqual(record["buffer_shortages"], dict(
@@ -671,6 +675,7 @@ class NtcpStatusTest(CaseTestBase):
         self.assertIsNone(record["tso"])
         self.assertIsNone(record["checksum_offload"])
         self.assertIsNone(record["mbufs_per_queue"])
+        self.assertIsNone(record["rx_frame_budget"])
         self.assertIsNone(record["timer_wheel"])
         self.assertIsNone(record["buffer_shortages"])
         self.assertIsNone(record["discarded_definition"])
@@ -1415,7 +1420,12 @@ class MeasureTest(CaseTestBase):
         self.assertEqual(fields["owners"]["3"]["drops"], dict(reasons={}, total=0, events_lost=0))
         self.assertEqual(fields["owners"]["3"]["gauges"], dict(time_wait_connections=dict(begin=4, end=4),
                                                                retained_input=dict(begin=0, end=0),
-                                                               buffer_bytes=dict(begin=4096, end=4096)))
+                                                               buffer_bytes=dict(begin=4096, end=4096),
+                                                               rx_frames_held=dict(begin=0, end=0)))
+        # and the received frames: none held, copied or collapsed, none flagged
+        self.assertEqual(fields["rx_frames"]["summed"], dict(rx_frames_held=dict(begin=0, end=0), rx_frames_copied=0,
+                                                             rx_frames_collapsed=0))
+        self.assertEqual(fields["rx_frames"]["flagged"], [])
         memory = fields["memory"]
         self.assertEqual((memory["owners"], memory["group"]["memory_pressures"], memory["notes"]),
                          ([0, 1, 2, 3], 0, []))

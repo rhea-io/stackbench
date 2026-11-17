@@ -550,7 +550,8 @@ def ntcp_status(*members, address="198.18.0.1"):
             "memory_source": "config", "buffer_memory": BUFFER_MEMORY,
             "members": [dict(dict(owner=i, address=address, state="running", max_buffer_bytes=BUFFER_MEMORY["max"],
                                   buffer_floor=BUFFER_FLOOR, buffers=BUFFERS,
-                                  tcp_segmentation=None, listening=[], backlogs={}, counters=None, refusals=None,
+                                  tcp_segmentation=None, rx_frame_budget=11775, listening=[], backlogs={},
+                                  counters=None, refusals=None,
                                   shim=None, snapshot=None), **m)
                         for i, m in enumerate(members)]}
 
@@ -652,7 +653,8 @@ def finished(refusals=None, final=None, token=TOKEN, shim_counts=None, **counter
                          memory_refused_opens=0, memory_refused_growths=0, ledger_split_refusals=0,
                          drop_events_lost=0, rx_nombuf=0, rx_missed=0, tx_nombuf=0,
                          **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS,
-                                                 *native.AUTOCORK_COUNTERS, *native.RECEIVE_MEMORY_COUNTERS)}),
+                                                 *native.AUTOCORK_COUNTERS, *native.RECEIVE_MEMORY_COUNTERS,
+                                                 *native.RX_FRAME_COUNTERS)}),
                     **counters)
     counters.setdefault("drops", drops(NO_SOCKET=counters["discarded"]))
     refusals = dict(dict(emfile=0, enomem=0, eaddrnotavail=0), **(refusals or {}))
@@ -803,6 +805,16 @@ class StatusFileTest(unittest.TestCase):
         with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no "
                                                        r"\['prune_called', 'rcv_pruned', 'ofo_pruned', 'rcv_collapsed', "
                                                        r"'rcv_queue_drops', 'ofo_drops'\]"):
+            native.status_problems(old, TOKEN)
+        # received-frame counts too; copies are only recorded; a snapshot of a shim before ntcp 26a5e79a is refused
+        copied = ntcp_status(finished(rx_frames_held=900, rx_frames_copied=12, rx_frames_collapsed=40))
+        self.assertEqual((native.status_problems(copied, TOKEN), native.status_deviations(copied, TOKEN)), ([], []))
+        old = ntcp_status(finished())
+        for name in native.RX_FRAME_COUNTERS:
+            del old["members"][0]["snapshot"]["counters"][name]
+        with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no "
+                                                       r"\['rx_frames_held', 'rx_frames_copied', "
+                                                       r"'rx_frames_collapsed'\]"):
             native.status_problems(old, TOKEN)
         # nor one of a shim before ntcp c703dfa, which counts no memory
         old = ntcp_status(finished())
@@ -1340,6 +1352,33 @@ class StatusFileTest(unittest.TestCase):
                        {k: v for k, v in TIMER_WHEEL.items() if k != "levels"}, dict(TIMER_WHEEL, tick_ns=True)):
             with self.subTest(broken=broken), self.assertRaisesRegex(stacks.StackError, "is not .'preset'"):
                 native.timer_wheel(dict(status, timer_wheel=broken))
+
+    def test_each_owners_frame_budget_is_recorded_and_a_dpdk_owner_needs_one(self):
+        # ntcp 26a5e79a's F per owner, as the shim started it: 4 queues of 16383 mbufs
+        status = ntcp_status({}, {}, {}, {})
+        self.assertEqual(native.rx_frame_budgets(status), {str(o): 11775 for o in range(4)})
+        # an owner that never started has none yet
+        waiting = ntcp_status({}, dict(state="waiting", max_buffer_bytes=None, rx_frame_budget=None))
+        self.assertEqual(native.rx_frame_budgets(waiting), {"0": 11775, "1": None})
+        # the loopback link copies: no owner has one
+        loopback = dict(ntcp_status(dict(rx_frame_budget=None)), mbufs_per_queue=None)
+        self.assertEqual(native.rx_frame_budgets(loopback), {"0": None})
+        # a started DPDK owner without a positive F would copy every arrival: refused
+        for frames in (0, None, -1, "11775", True):
+            with self.subTest(frames=frames), self.assertRaisesRegex(
+                    stacks.StackError, f"ntcp owner 1: rx_frame_budget {re.escape(repr(frames))} on a DPDK port: "
+                                       f"ntcp holds no received frame"):
+                native.rx_frame_budgets(ntcp_status({}, dict(rx_frame_budget=frames)))
+        with self.assertRaisesRegex(stacks.StackError, "ntcp owner 0: rx_frame_budget 64 on the loopback link"):
+            native.rx_frame_budgets(dict(ntcp_status(dict(rx_frame_budget=64)), mbufs_per_queue=None))
+        with self.assertRaisesRegex(stacks.StackError, "ntcp owner 1: rx_frame_budget 8 before it started"):
+            native.rx_frame_budgets(ntcp_status({}, dict(state="waiting", max_buffer_bytes=None, rx_frame_budget=8)))
+        # a shim before ntcp 26a5e79a names none
+        old = ntcp_status({})
+        del old["members"][0]["rx_frame_budget"]
+        with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the status names no rx_frame_budget \(a shim "
+                                                       r"before ntcp 26a5e79a\)"):
+            native.rx_frame_budgets(old)
 
     def test_the_mbufs_per_queue_and_the_buffer_shortages_are_only_recorded(self):
         status = ntcp_status(finished(rx_nombuf=3, rx_missed=9, tx_nombuf=1),
