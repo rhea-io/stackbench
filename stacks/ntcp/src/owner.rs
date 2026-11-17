@@ -739,7 +739,8 @@ pub struct Shim {
     /// Sockets whose receive direction SO_RCVBUF locked, likewise.
     pub receive_locks: u64,
     /// SO_SNDBUF and SO_RCVBUF settings ntcp's buffer budget refused
-    /// (ENOMEM), which Linux never refuses.
+    /// (ENOMEM), which Linux never refuses. 0 since ntcp 239fc292, whose
+    /// buffer setters allocate nothing (a receive size is a limit too).
     pub buffer_refusals: u64,
     /// Readables of arrivals a drain handed out with no full drive since
     /// the last drain: a flush drive raised them (module docs, Probe). Up to
@@ -2284,9 +2285,11 @@ impl Owner {
     /// Linux's sk_setsockopt does (SocketBuffers::memory), the direction
     /// locked at the size that memory allows (size_from_memory). An unconnected
     /// socket keeps it for its listener or connection; a listener's
-    /// children accepted from now on take it; a connection takes it now,
-    /// a larger receive size growing its ring, which ntcp's buffer budget
-    /// may refuse (ENOMEM, counted: Linux never refuses).
+    /// children accepted from now on take it; a connection takes it now.
+    /// Since ntcp 239fc292 neither size allocates (a receive size is a
+    /// limit; received data is charged as it is held), so the budget
+    /// refuses none, as Linux never does; a NoMemory ntcp gave would be
+    /// ENOMEM, counted.
     pub fn set_buffer(&mut self, fd: i32, direction: Direction, value: Result<i32>) -> Result<i32> {
         let buffers = self.buffers;
         let (fd, socket) = self.socket(fd)?;

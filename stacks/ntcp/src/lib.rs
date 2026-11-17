@@ -3834,7 +3834,7 @@ mod tests {
     }
 
     #[test]
-    fn a_receive_size_the_budget_refuses_is_enomem_and_changes_nothing() {
+    fn a_receive_size_past_the_budget_is_taken_and_allocates_nothing() {
         use owner::Direction::Receive;
         // The server's budget: its one connection's open charge and 64 KiB.
         let (near, far) = datagram_pair();
@@ -3866,19 +3866,20 @@ mod tests {
                 Err(errno) => assert_eq!(errno, libc::EAGAIN),
             }
         };
-        // A 16 MiB window's ring does not fit: ENOMEM, where Linux never
-        // refuses, counted, and the connection keeps its size, unlocked.
-        assert_eq!(
-            server.set_buffer(accepted, Receive, Ok(16 << 20)),
-            Err(libc::ENOMEM)
-        );
-        assert_eq!(server.buffer_of(accepted, Receive), Ok(131072));
+        // A 16 MiB window, far past the budget, is taken and locked, as
+        // Linux takes it: since ntcp 239fc292 (n0bw stage 1) a receive size
+        // is a limit, which allocates nothing (received data is charged
+        // frame by frame while it is held), so nothing is refused.
+        let charged = server.counters().buffer_bytes;
+        assert_eq!(server.set_buffer(accepted, Receive, Ok(16 << 20)), Ok(0));
+        assert_eq!(server.buffer_of(accepted, Receive), Ok(32 << 20));
+        assert_eq!(server.counters().buffer_bytes, charged);
         let shim = server.shim();
-        assert_eq!((shim.buffer_refusals, shim.receive_locks), (1, 0));
-        // Negative control: a size the ring holds already is taken.
+        assert_eq!((shim.buffer_refusals, shim.receive_locks), (0, 1));
+        // A smaller size afterwards is taken too, the lock counted once.
         assert_eq!(server.set_buffer(accepted, Receive, Ok(32768)), Ok(0));
         assert_eq!(server.buffer_of(accepted, Receive), Ok(65536));
         let shim = server.shim();
-        assert_eq!((shim.buffer_refusals, shim.receive_locks), (1, 1));
+        assert_eq!((shim.buffer_refusals, shim.receive_locks), (0, 1));
     }
 }

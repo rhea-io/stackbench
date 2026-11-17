@@ -95,7 +95,7 @@
 //! and leaves no room to write: "max" holds it for every owner), "buffers"
 //! (the buffer sizes in bytes the owner's Network was built with, ntcp's
 //! tcp.buffers(), Linux's tcp_wmem and tcp_rmem: each connection's send
-//! limit and receive ring open at "initial", autotuning grows a "tuned"
+//! limit and receive window open at "initial", autotuning grows a "tuned"
 //! direction ("max" above "initial") up to "max" and memory pressure
 //! moderates it down to "min"; "window_scale" is the shift every SYN and
 //! SYN-ACK of the owner offers, which ntcp takes from the receive "max" as
@@ -146,7 +146,8 @@
 //! listener it was accepted from), each once, and
 //! "buffer_refusals" the SO_SNDBUF and SO_RCVBUF settings ntcp's buffer
 //! budget refused with ENOMEM, which Linux never refuses (also in
-//! "refusals"' "enomem"); "readable_after_flush_only" counts the arrivals'
+//! "refusals"' "enomem"; 0 since ntcp 239fc292, whose setters allocate
+//! nothing); "readable_after_flush_only" counts the arrivals'
 //! Readables a drain handed out with no full drive since the last drain,
 //! which a flush drive raised (owner.rs module docs, Probe): up to ntcp
 //! cad8b1b as it released the connection's output reservation; since

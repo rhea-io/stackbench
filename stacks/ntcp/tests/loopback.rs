@@ -713,10 +713,12 @@ fn a_malformed_configuration_is_einval() {
 #[test]
 fn an_owner_whose_memory_share_is_below_its_floor_does_not_start() {
     let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    // tcp_init_mem's least cap, 192 pages, cannot open 64 connections of
-    // 64 KiB receive buffers.
+    // tcp_init_mem's least cap, 192 pages, cannot open 256 connections:
+    // their output reservations and open charges, about 4.5 KB each (since
+    // ntcp 239fc292 an open charge holds no receive ring), need about
+    // 1.16 MB.
     let text = LOOPBACK
-        .replace("\"max_connections\": 8", "\"max_connections\": 64")
+        .replace("\"max_connections\": 8", "\"max_connections\": 256")
         .replace("\"mtu\"", "\"memory_bytes\": 1, \"mtu\"");
     assert_eq!(init("memory-floor", &text), 0);
     let _stack = Stack;
@@ -728,25 +730,32 @@ fn an_owner_whose_memory_share_is_below_its_floor_does_not_start() {
 /// Over a stack whose owner has `MEMORY` bytes (a cap of 1.5 MiB), owner 0
 /// writes `TOTAL` bytes on each of `CONNECTIONS` connections to the peer as
 /// fast as epoll lets it, and closes each once it is written; the peer
-/// reads them all. Each connection is charged about 92 KB at open and its
-/// send ring, 128 KiB, whole at its first write; with per-segment ledgers
-/// that is what a full 64 KiB send buffer holds. Eight open charges and
-/// eight rings pass the cap, so some rings are refused until other
+/// reads them all. Each connection is charged about 1.6 KB at open (no
+/// receive ring since ntcp 239fc292: received data is charged while it is
+/// held) and its send ring, 128 KiB, whole at its first write; with
+/// per-segment ledgers that is what a full 64 KiB send buffer holds.
+/// Sixteen rings pass the cap, which holds about eleven, so some are refused
+/// (memory_refused_growths: a send growth refused at write) until other
 /// connections close and return theirs.
 #[test]
 fn a_small_memory_share_gives_pressure_and_throttled_writes_never_enomem() {
     const MEMORY: usize = 16 << 20;
-    const CONNECTIONS: usize = 8;
+    const CONNECTIONS: usize = 16;
     const TOTAL: usize = 256 * 1024;
     const CHUNK: usize = 64 * 1024;
     let path = status_path("memory");
-    let text = LOOPBACK.replace(
-        "\"mtu\"",
-        &format!(
-            "\"memory_bytes\": {MEMORY}, \"status\": \"{}\", \"mtu\"",
-            path.display()
-        ),
-    );
+    let text = LOOPBACK
+        .replace(
+            "\"max_connections\": 8",
+            &format!("\"max_connections\": {CONNECTIONS}"),
+        )
+        .replace(
+            "\"mtu\"",
+            &format!(
+                "\"memory_bytes\": {MEMORY}, \"status\": \"{}\", \"mtu\"",
+                path.display()
+            ),
+        );
     // The stream of the connection from local port `port`.
     let seed = |port: u16| (port % 251) as u8;
     let (ready_tx, ready_rx) = channel();
@@ -872,9 +881,14 @@ fn a_small_memory_share_gives_pressure_and_throttled_writes_never_enomem() {
     );
 }
 
-/// Owners 0 and 1 share one buffer memory, memory_cap_for of 256 MiB (high
-/// about 25.2 MB, the smallest whose cap holds both owners' floors at 128
-/// connections; pressure and low below it), which each sees with the
+/// Owners 0 and 1 share one buffer memory, memory_cap_for of 160 MiB (high
+/// about 15.7 MB; pressure and low below it): owner 1's holds peak at about
+/// 12 MB and keep about 9.7 MB, and each of owner 0's fills adds about
+/// 140 KB, so the refusal comes at about fill 39 of ROOM. (Up to ntcp
+/// ad6f234 each connection's open charge also held its receive ring, about
+/// 90 KB, and 256 MiB put the refusal near fill 36; since 239fc292 the
+/// open charge is about 1.6 KB, and at 256 MiB all ROOM fills stayed
+/// about 6.7 MB below high.) Each owner sees the cap with the
 /// other's unpublished reserve missing: at most (members - 1) × batch
 /// (1 MiB). The peer does not read. Owner 1 holds ONE + SPARE connections,
 /// each written until the peer's receive window is full and its send buffer
@@ -934,7 +948,7 @@ fn a_small_memory_share_gives_pressure_and_throttled_writes_never_enomem() {
 /// owner 0, which hands owner 1 its own.
 #[test]
 fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
-    const MEMORY: usize = 256 << 20;
+    const MEMORY: usize = 160 << 20;
     const MAX_CONNECTIONS: usize = 128;
     const CHUNK: usize = 64 * 1024;
     const ONE: usize = 56;
@@ -5226,10 +5240,13 @@ fn the_kernels_rmem_max_and_wmem_max_clamp_without_a_configured_one() {
     std::fs::remove_file(&path).unwrap();
 }
 
-/// A receive size whose ring ntcp's buffer budget cannot take: ENOMEM,
-/// counted as a buffer refusal and an ENOMEM refusal; Linux never refuses.
+/// A receive size far past ntcp's buffer budget is taken, as Linux takes
+/// it: since ntcp 239fc292 (n0bw stage 1) a receive size is a limit, which
+/// allocates nothing (received data is charged frame by frame while it is
+/// held), so no setter is refused for memory. Up to ad6f234 it grew the
+/// connection's ring at once, which the budget refused with ENOMEM.
 #[test]
-fn a_receive_size_the_budget_refuses_is_enomem_and_counted() {
+fn a_receive_size_past_the_budget_is_taken_and_no_refusal() {
     let path = status_path("buffer-enomem");
     // A cap of about 1.5 MiB (tcp_init_mem of 16 MiB), rmem_max 64 MiB.
     let text = LOOPBACK.replace(
@@ -5248,12 +5265,11 @@ fn a_receive_size_the_budget_refuses_is_enomem_and_counted() {
         move || {
             let fd = dial(7201, &ready_rx);
             let rcv = libc::SO_RCVBUF;
-            assert_eq!(
-                setsockopt(fd, libc::SOL_SOCKET, rcv, 32 << 20),
-                -libc::ENOMEM
-            );
-            assert_eq!(getsockopt(fd, libc::SOL_SOCKET, rcv), Ok(131072));
-            // Negative control: a size the ring holds is taken.
+            // 32 MiB, doubled as Linux's sk_setsockopt does, against a cap
+            // of about 1.5 MiB.
+            assert_eq!(setsockopt(fd, libc::SOL_SOCKET, rcv, 32 << 20), 0);
+            assert_eq!(getsockopt(fd, libc::SOL_SOCKET, rcv), Ok(64 << 20));
+            // A smaller size afterwards is taken too.
             assert_eq!(setsockopt(fd, libc::SOL_SOCKET, rcv, 16384), 0);
             assert_eq!(getsockopt(fd, libc::SOL_SOCKET, rcv), Ok(32768));
             done_tx.send(()).unwrap();
@@ -5267,9 +5283,9 @@ fn a_receive_size_the_budget_refuses_is_enomem_and_counted() {
     );
     let end = status(&path);
     let client = &end["members"][0];
-    assert_eq!(client["shim"]["buffer_refusals"], 1);
+    assert_eq!(client["shim"]["buffer_refusals"], 0);
     assert_eq!(client["shim"]["receive_buffer_locks"], 1);
-    assert_eq!(client["refusals"]["enomem"], 1);
+    assert_eq!(client["refusals"]["enomem"], 0);
     assert_eq!(end["members"][1]["shim"]["buffer_refusals"], 0);
     std::fs::remove_file(&path).unwrap();
 }
