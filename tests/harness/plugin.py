@@ -55,13 +55,16 @@ def profile_seconds(seconds):
 
 
 # The bounds of one Context.profile_window() beyond its window: perf's stop (perf record ends by itself
-# inside the window and writes its data; measured 2.5 s for 10 s of DWARF samples) and each of its five
+# inside the window and writes its data; measured 2.5 s for 10 s of DWARF samples) and each of its seven
 # steps after it (perf's header, its two reports, the sampled objects, gzip of the data; each 0.03-1.5 s on
-# the build host for 10,000 samples of masstree-linux mtd). Their sum, PROFILE_WINDOW_SECONDS, is
-# load.PROFILE_SECONDS.
+# the build host for 10,000 samples of masstree-linux mtd; with --profile-counters misses also the misses'
+# header and report). Their sum, PROFILE_WINDOW_SECONDS, is load.PROFILE_SECONDS.
 PROFILE_WINDOW_STOP_SECONDS = 30
 PROFILE_WINDOW_TOOL_SECONDS = 30
-PROFILE_WINDOW_SECONDS = PROFILE_WINDOW_STOP_SECONDS + 5 * PROFILE_WINDOW_TOOL_SECONDS
+PROFILE_WINDOW_SECONDS = PROFILE_WINDOW_STOP_SECONDS + 7 * PROFILE_WINDOW_TOOL_SECONDS
+# What a profile window may count beyond instructions and cycles (--profile-counters, the guest case's
+# profile_counters): the front end's and the data side's misses (profiling.MISSES).
+PROFILE_COUNTERS = ("misses",)
 
 
 # ---------------------------------------------------------------------------
@@ -382,7 +385,8 @@ class Context:
     def profile_window(self, name):
         """perf on the stack's owners during the measure window `name` (only with case["profile_point"],
         whose stack pins owner k to target CPU k, stacks.PINNED_OWNERS): from the observer CPU, perf stat of
-        instructions and cycles on every owner's CPU and a bounded perf record of call graphs on owner 0's
+        instructions and cycles (with case["profile_counters"] misses, profiling.MISSES, the misses too) on
+        every owner's CPU and a bounded perf record of call graphs on owner 0's
         (or profile_owner's choice's) inside the window's load loop, started now. Returns the running profiling.WindowProfile: stop() it
         right after the window's run, then
         report(start, end) with the load loop's CLOCK_REALTIME boundaries, which writes its files under

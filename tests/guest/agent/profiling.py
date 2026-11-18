@@ -33,7 +33,7 @@ import threading
 import time
 
 import perf_report
-from plugin import (PROFILE_RECORD_GRACE_SECONDS, PROFILE_SCRIPT_SECONDS, PROFILE_TOOL_SECONDS,
+from plugin import (PROFILE_COUNTERS, PROFILE_RECORD_GRACE_SECONDS, PROFILE_SCRIPT_SECONDS, PROFILE_TOOL_SECONDS,
                     PROFILE_WINDOW_STOP_SECONDS, PROFILE_WINDOW_TOOL_SECONDS)
 from process import Failure, require
 
@@ -197,6 +197,46 @@ WINDOW_RECORD_DELAY_SECONDS, WINDOW_RECORD_SECONDS = 5, 10
 # or the host's kvm.enable_pmu=N) it logs "no PMU driver, software events only" and registers none.
 # caps/pmu_name names the counters' model (e.g. skylake).
 PMU_DEVICE = "sys/bus/event_source/devices/cpu"
+# A profile window with counters MISSES (--profile-counters misses, case["profile_counters"]) also counts
+# the front end's and the data side's misses (MISS_EVENTS) on every owner's CPU, and samples them per symbol,
+# none of them multiplexed. The guest's virtual PMU has the host's 8 general-purpose and 3 fixed counters
+# (Guava: Xeon Gold 6230R, no SMT), and every guest event takes a host counter while its vCPU runs, where
+# the host's NMI watchdog holds fixed counter 1 (cycles), so a guest's cycles takes a general-purpose one.
+# What the host multiplexes the guest cannot see (its perf stat still reads 100%), so the layout must fit.
+# perf stat of instructions (fixed 0), cycles and the 5 misses takes 6 general-purpose counters on each
+# owner's CPU, the cycles record 1 more on the CPUs it samples: 7. A record sampling the misses beside it
+# would take 6 more (cycles, the 5 misses; instructions a 7th once perf stat holds fixed 0): 12 or more on
+# one CPU, which none has. So the window runs two passes, one after the other, and every owner is in both:
+#   counting  perf stat of WINDOW_COUNTERS and the misses on every owner's CPU, bounded to its first
+#             MISS_STAT_SECONDS (perf stat -- sleep, exits 0 by itself), around the cycles record
+#             (WINDOW_RECORD_DELAY_SECONDS to + WINDOW_RECORD_SECONDS), so the counts per request and the
+#             cycles per symbol are of one span; every interval of every counter must be counted all of
+#             the time (report(): perf's percent 100, no <not counted>/<not supported>);
+#   sampling  from MISS_RECORD_DELAY_SECONDS, after perf stat ended (report() checks that its last interval
+#             ended before the first sample), a perf record without call graphs of MISS_SAMPLED and the
+#             misses on every owner's CPU for MISS_RECORD_SECONDS, each event at MISS_FREQUENCY: its sample
+#             periods add up to the CPU's counts, per symbol (perf report --cpu of the profiled owner's CPU).
+# Both end inside the window's load loop (load.WINDOW_SECONDS, from about WINDOW_START_SECONDS after perf
+# started). The counts per request are then of perf stat's whole intervals inside the loop, ~14 s, not ~29.
+# Before them start() probes the events with perf stat on the first owner's CPU for MISS_PROBE_SECONDS
+# (MISS_FILES probe). An event the probe finds <not supported> is counted as its MISS_SUBSTITUTES entry
+# where it has one and the probe counts that; the record's `misses` names each substitution
+# (events[].counted, substitutions) and perf_report's report prints it. Anything else fails the profile:
+# an event with no substitute or whose substitute is not counted either, or a probe that read no count.
+MISSES = "misses"
+MISS_EVENTS = (("L1-icache-load-misses", "front end"), ("iTLB-load-misses", "front end"),
+               ("branch-misses", "front end"), ("L1-dcache-load-misses", "data"), ("LLC-load-misses", "data"))
+# Skylake's LLC-load-misses needs the offcore response MSRs, which KVM does not virtualize (perf stat in the
+# data1 guest: <not supported>): the loads that retired with an L3 miss stand in for it
+# (MEM_LOAD_RETIRED.L3_MISS, event 0xd1 umask 0x20, counted without PEBS).
+MISS_SUBSTITUTES = {"LLC-load-misses": "cpu/event=0xd1,umask=0x20,name=mem_load_retired.l3_miss/"}
+MISS_SAMPLED = ("cycles", "instructions")
+MISS_STAT_SECONDS = WINDOW_RECORD_DELAY_SECONDS + WINDOW_RECORD_SECONDS + 1
+MISS_RECORD_DELAY_SECONDS, MISS_RECORD_SECONDS = MISS_STAT_SECONDS + 1, 10
+MISS_FREQUENCY, MISS_PROBE_SECONDS = 499, 0.1
+MISS_FILES = dict(misses_data="perf-misses.data.gz", misses_report="perf-misses-report.txt",
+                  probe="perf-probe.csv")
+NOT_SUPPORTED = "<not supported>"
 # How long perf gets to start counting before the window's run, and perf stat's exit statuses once our
 # SIGINT stopped it: perf 6.12 restores SIGINT's default action after its cleanup and raises it again
 # (sig_atexit), so it dies by the signal (Popen's -SIGINT); a shell between would report 128 + SIGINT.
@@ -314,6 +354,59 @@ def own_vdso(proc):
     return data, elf_build_id(data)
 
 
+def event_name(spec):
+    """The name perf prints for the event `spec` (a raw cpu/.../ event's name= term)."""
+    found = re.search(r"[/,]name=([^,/]+)", spec)
+    return found.group(1) if found else spec
+
+
+def probed(text):
+    """{event name: what perf stat -x , (no -A, no -I) read of it: its count (an int), or perf's reason
+    (<not supported>, <not counted>)} of its text; an event named twice, or a row of no event, fails."""
+    found = {}
+    for line in text.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split(",")
+        require(len(fields) >= 3 and fields[2], f"perf stat's probe: not a -x , row: {line[:200]!r}")
+        name = perf_report.stat_event(fields[2])
+        require(name not in found, f"perf stat's probe names {name} twice")
+        found[name] = int(fields[0]) if re.fullmatch(r"\d+", fields[0]) else fields[0]
+    return found
+
+
+def miss_events(found):
+    """The MISS_EVENTS as the guest counts them (`found`: probed()): [{event, side, spec, counted (the name
+    perf counts it as), substitute (whether that is its MISS_SUBSTITUTES entry)}]. An event the probe found
+    <not supported> is counted as its substitute if it has one the probe counted; any other event the probe
+    read no count of fails."""
+    events = []
+    for event, side in MISS_EVENTS:
+        spec = event
+        if found.get(event) == NOT_SUPPORTED and event in MISS_SUBSTITUTES:
+            spec = MISS_SUBSTITUTES[event]
+            require(type(found.get(event_name(spec))) is int, f"the guest's PMU counts neither {event} "
+                    f"({found.get(event)}) nor its substitute {event_name(spec)} ({found.get(event_name(spec))})")
+        require(type(found.get(event_name(spec))) is int, f"the guest's PMU does not count {event} "
+                f"({found.get(event)}" + ("; no substitute" if event not in MISS_SUBSTITUTES else "") + ")")
+        events.append(dict(event=event, side=side, spec=spec, counted=event_name(spec), substitute=spec != event))
+    return events
+
+
+def event_totals(text):
+    """{event: {samples, count}} of perf report --stdio's sections, one per sampled event: its samples
+    (perf's rounded count) and its event count, the sum of its sample periods."""
+    totals, event = {}, None
+    for line in text.splitlines():
+        samples = perf_report.SAMPLES.match(line)
+        if samples:
+            event = samples.group(3)
+            totals[event] = dict(samples=int(samples.group(1)) * perf_report.SCALE[samples.group(2)], count=None)
+        elif event is not None and line.startswith("# Event count (approx.): "):
+            totals[event]["count"] = int(line.rsplit(" ", 1)[1])
+    return totals
+
+
 def gzip_file(source, target):
     with open(source, "rb") as raw, gzip.open(target, "wb", compresslevel=1) as packed:
         shutil.copyfileobj(raw, packed, 1 << 20)
@@ -335,10 +428,15 @@ class WindowProfile:
     Symbols must resolve, or the profile fails: start() checks that the kernel shows its symbols' addresses
     (kptr_restrict) and that the server's executable has a SYMBOL_TABLE and gives perf the vDSO (VDSO_CACHE),
     report() that any vDSO perf sampled is that one and that perf named the functions of all but
-    perf_report.UNRESOLVED_LIMIT percent of the samples."""
+    perf_report.UNRESOLVED_LIMIT percent of the samples.
+
+    With `counters` MISSES (and a hardware PMU) the window runs MISSES' two passes (see MISS_EVENTS): perf
+    stat counts the MISS_EVENTS (start()'s probe says as which events: MISS_FILES probe, the record's `misses`)
+    beside WINDOW_COUNTERS on every owner's CPU for MISS_STAT_SECONDS, which report() checks were counted all
+    of the time; then a perf record samples them with MISS_SAMPLED on every owner's CPU (MISS_FILES)."""
 
     def __init__(self, system, observer, owner_cpus, owner, directory, work, executable, binary, place, perf=None,
-                 clock=time.time, sleep=time.sleep, choose=None):
+                 clock=time.time, sleep=time.sleep, choose=None, counters=None):
         self.system, self.observer = system, list(observer)
         self.owner_cpus, self.owner, self.choose = list(owner_cpus), owner, choose
         if choose is None:
@@ -358,6 +456,12 @@ class WindowProfile:
         self.pmu = guest_pmu(system.root)
         self.event = WINDOW_EVENTS["hardware" if self.pmu["available"] else "fallback"]
         self.files = {name: file for name, file in WINDOW_FILES.items() if name != "stat" or self.pmu["available"]}
+        require(counters in (None, *PROFILE_COUNTERS), f"profile counters {counters!r}: one of "
+                f"{', '.join(PROFILE_COUNTERS)}")
+        require(counters is None or self.pmu["available"],
+                f"profile counters {counters}: the guest has no hardware PMU (no {self.pmu['device']})")
+        self.counters = counters
+        self.misses_data = self.work / "perf-misses.data"
 
     def start(self):
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -377,6 +481,9 @@ class WindowProfile:
         cached.write_bytes(image)
         cpus = ",".join(map(str, self.owner_cpus))
         stat = self.directory / WINDOW_FILES["stat"]
+        # the misses' probe runs before any other perf, so that its events have the CPU's counters alone
+        misses = self.probe() if self.counters else None
+        specs = [*WINDOW_COUNTERS, *(e["spec"] for e in misses["events"])] if misses else list(WINDOW_COUNTERS)
         argv = dict(record=self.system.pinned(self.observer, [
             self.perf, "record", "-e", self.event, "-F", str(WINDOW_FREQUENCY), "-a", "-C",
             cpus if self.choose else str(self.cpu), "--call-graph", WINDOW_CALL_GRAPH, "-m", WINDOW_MMAP,
@@ -384,24 +491,37 @@ class WindowProfile:
             "sleep", str(WINDOW_RECORD_DELAY_SECONDS + WINDOW_RECORD_SECONDS)]))
         if self.pmu["available"]:
             argv["stat"] = self.system.pinned(self.observer, [
-                self.perf, "stat", "-A", "-a", "-C", cpus, "-e", ",".join(WINDOW_COUNTERS), "-I",
-                str(WINDOW_STAT_INTERVAL_MS), "-x", ",", "-o", str(stat)])
+                self.perf, "stat", "-A", "-a", "-C", cpus, "-e", ",".join(specs), "-I",
+                str(WINDOW_STAT_INTERVAL_MS), "-x", ",", "-o", str(stat),
+                *(["--", "sleep", str(MISS_STAT_SECONDS)] if misses else [])])
+        if misses:
+            argv["misses"] = self.system.pinned(self.observer, [
+                self.perf, "record", "-e", ",".join([*MISS_SAMPLED, *(e["spec"] for e in misses["events"])]),
+                "-F", str(MISS_FREQUENCY), "-a", "-C", cpus, "-k", WINDOW_CLOCK, "-N", "-D",
+                str(MISS_RECORD_DELAY_SECONDS * 1000), "-o", str(self.misses_data), "--",
+                "sleep", str(MISS_RECORD_DELAY_SECONDS + MISS_RECORD_SECONDS)])
+        # `counters`: the names perf stat prints for what it counts (perf_report reads its intervals by them)
         self.record = dict(directory=self.place, owner=self.owner, cpu=self.cpu, owner_cpus=self.owner_cpus,
                            observer=self.observer, executable=self.executable, binary=str(self.binary),
-                           counters=list(WINDOW_COUNTERS), stat_interval_ms=WINDOW_STAT_INTERVAL_MS, pmu=self.pmu,
-                           event=self.event, event_fallback=not self.pmu["available"], frequency=WINDOW_FREQUENCY,
-                           call_graph=WINDOW_CALL_GRAPH, clock=WINDOW_CLOCK,
+                           counters=[event_name(spec) for spec in specs], stat_interval_ms=WINDOW_STAT_INTERVAL_MS,
+                           pmu=self.pmu, event=self.event, event_fallback=not self.pmu["available"],
+                           frequency=WINDOW_FREQUENCY, call_graph=WINDOW_CALL_GRAPH, clock=WINDOW_CLOCK,
                            record_delay_seconds=WINDOW_RECORD_DELAY_SECONDS, record_seconds=WINDOW_RECORD_SECONDS,
                            checks=dict(kernel_symbols=symbols, sections=sorted(sections & {SYMBOL_TABLE, ".eh_frame",
                                                                                             ".debug_info"})),
-                           vdso=dict(build_id=build_id, bytes=len(image), cache=VDSO_CACHE), argv=argv)
+                           vdso=dict(build_id=build_id, bytes=len(image), cache=VDSO_CACHE), argv=argv,
+                           **({} if misses is None else dict(misses=misses)))
         # perf stat's intervals count from its start (CLOCK_REALTIME just before it).
         self.record["stat_started"] = self.clock()
         started = time.monotonic()
-        for name in ("stat", "record"):
+        for name in ("stat", "record", "misses"):
             if name in argv:
                 self.procs[name] = self.system.start(argv[name], f"perf-{name}")
-        self.ends = started + WINDOW_RECORD_DELAY_SECONDS + WINDOW_RECORD_SECONDS
+        # when each perf that ends by itself does
+        self.ends = dict(record=started + WINDOW_RECORD_DELAY_SECONDS + WINDOW_RECORD_SECONDS)
+        if misses:
+            self.ends.update(stat=started + MISS_STAT_SECONDS,
+                             misses=started + MISS_RECORD_DELAY_SECONDS + MISS_RECORD_SECONDS)
         if self.choose:
             self.chooser = threading.Thread(target=self.chosen, args=(started,), daemon=True)
             self.chooser.start()
@@ -410,6 +530,25 @@ class WindowProfile:
             require(proc.poll() is None, f"perf {name} exited ({proc.returncode}) as it started: "
                     f"{Path(log).read_text(errors='replace')[-2000:]}")
         return self
+
+    def probe(self):
+        """MISSES' record of the events it counts (miss_events()) by perf stat's probe of every MISS_EVENTS
+        and MISS_SUBSTITUTES entry on the first owner's CPU (MISS_FILES probe)."""
+        cpu = self.owner_cpus[0]
+        specs = [spec for event, _ in MISS_EVENTS for spec in (event, MISS_SUBSTITUTES.get(event)) if spec]
+        output = self.directory / MISS_FILES["probe"]
+        code, log = self.system.run(self.system.pinned(self.observer, [
+            self.perf, "stat", "-a", "-C", str(cpu), "-e", ",".join(specs), "-x", ",", "-o", str(output), "--",
+            "sleep", str(MISS_PROBE_SECONDS)]), "perf-probe", PROFILE_WINDOW_TOOL_SECONDS)
+        require(code == 0, f"perf stat's probe of the misses' events failed ({code}): {log[-2000:]}")
+        found = probed(output.read_text())
+        require(sorted(found) == sorted(map(event_name, specs)), f"perf stat's probe read {sorted(found)}, not "
+                f"{sorted(map(event_name, specs))}")
+        events = miss_events(found)
+        return dict(probe=dict(cpu=cpu, seconds=MISS_PROBE_SECONDS, read=found), events=events,
+                    substitutions={e["event"]: e["counted"] for e in events if e["substitute"]},
+                    stat_seconds=MISS_STAT_SECONDS, sampled=list(MISS_SAMPLED), frequency=MISS_FREQUENCY,
+                    record_delay_seconds=MISS_RECORD_DELAY_SECONDS, record_seconds=MISS_RECORD_SECONDS)
 
     def chosen(self, started):
         """The chooser thread: WINDOW_CHOOSE_SECONDS after perf stat started (monotonic `started`), the owner
@@ -428,8 +567,9 @@ class WindowProfile:
     def stop(self):
         """Right after the window's run: SIGINT to perf stat, which must still run and then exit as our
         SIGINT stopped it (STOPPED_BY_SIGINT), and perf record waited for (it ends by itself; it must
-        exit 0); an owner to report must have been chosen. If any did not, what perf recorded stays in the
-        profile's directory (keep())."""
+        exit 0); an owner to report must have been chosen. With MISSES perf stat ends by itself too (exit
+        0), and so does the misses' record. If any did not, what perf recorded stays in the profile's
+        directory (keep())."""
         self.record["stopped"] = self.clock()
         if self.chooser is not None:
             self.chooser.join(PROFILE_WINDOW_STOP_SECONDS)
@@ -437,43 +577,48 @@ class WindowProfile:
                 self.choice_error = Failure(f"no owner chosen within {PROFILE_WINDOW_STOP_SECONDS} s of the "
                                             "window's end")
         running = {name: proc.poll() is None for name, (proc, _) in self.procs.items()}
-        if "stat" in self.procs:
+        if "stat" in self.procs and "stat" not in self.ends:
             self.system.signal(self.procs["stat"][0], SIGINT)
         codes = {}
         for name, (proc, _) in self.procs.items():
-            left = max(0.0, self.ends - time.monotonic()) if name == "record" else 0.0
+            left = max(0.0, self.ends[name] - time.monotonic()) if name in self.ends else 0.0
             codes[name] = self.system.wait(proc, left + PROFILE_WINDOW_STOP_SECONDS)
         self.record["exit_status"] = codes
         failed = [] if self.choice_error is None else [
             f"choosing the owner failed: {type(self.choice_error).__name__}: {self.choice_error}"]
         for name, code in codes.items():
             log = Path(self.procs[name][1]).read_text(errors="replace")[-2000:]
-            if name == "stat" and not running[name]:
+            signalled = name == "stat" and name not in self.ends
+            if signalled and not running[name]:
                 failed.append(f"perf stat exited {code} before the SIGINT that stops it: {log}")
-            elif code not in (STOPPED_BY_SIGINT if name == "stat" else (0,)):
-                expected = " or ".join(map(str, STOPPED_BY_SIGINT)) if name == "stat" else "0"
-                failed.append(f"perf {name} exited {code}, not {expected}: {log}")
+            elif code not in (STOPPED_BY_SIGINT if signalled else (0,)):
+                expected = " or ".join(map(str, STOPPED_BY_SIGINT)) if signalled else "0"
+                failed.append(f"perf {'record of the misses' if name == 'misses' else name} exited {code}, not "
+                              f"{expected}: {log}")
         if failed:
             raise Failure("; ".join(failed + [f"kept {', '.join(self.keep())}"]))
         require(self.data.exists(), "perf record wrote no data")
 
     def keep(self):
         """The record and the kernel's symbols, gzipped into the profile's directory (WINDOW_FILES data and
-        kallsyms, as far as perf wrote a record); returns the files kept."""
+        kallsyms, as far as perf wrote a record, and MISS_FILES misses_data, the misses' record); returns the
+        files kept."""
         kallsyms = self.work / "kallsyms"
         kallsyms.write_text(self.system.path("/proc/kallsyms").read_text())
         kept = []
-        for source, name in ((self.data, "data"), (kallsyms, "kallsyms")):
+        for source, file in ((self.data, WINDOW_FILES["data"]), (kallsyms, WINDOW_FILES["kallsyms"]),
+                             (self.misses_data, MISS_FILES["misses_data"])):
             if source.exists():
-                gzip_file(source, self.directory / WINDOW_FILES[name])
+                gzip_file(source, self.directory / file)
                 source.unlink()
-                kept.append(WINDOW_FILES[name])
+                kept.append(file)
         return kept
 
     def report(self, start, end):
         """perf report of the record (WINDOW_FILES report: per shared object and symbol; threads: per thread),
         whose samples must lie inside the load loop from `start` to `end` (CLOCK_REALTIME seconds), the shared
-        objects it sampled, the kernel's symbols and the record itself, gzipped; returns the record."""
+        objects it sampled, the kernel's symbols and the record itself, gzipped; with MISSES also the check
+        of perf stat's counts (counted_fully()) and the misses' report (report_misses()); returns the record."""
         require("exit_status" in self.record, "the profile was not stopped")
         files = {name: self.directory / file for name, file in self.files.items()}
         self.record.update(loop=dict(start=start, end=end), data_bytes=self.data.stat().st_size)
@@ -494,6 +639,9 @@ class WindowProfile:
             code, log = self.system.run([*perf, argv[0], "-i", str(self.data), *argv[1:]], f"perf-{name}",
                                         PROFILE_WINDOW_TOOL_SECONDS, stdout=files[name])
             require(code == 0, f"perf {' '.join(argv)} failed ({code}): {log[-2000:]}")
+        if self.counters:
+            self.counted_fully(files["stat"])
+            self.report_misses(perf, start, end)
         self.keep()
         self.system.restore_sysctls()
         vdso = self.record["vdso"]["build_id"]
@@ -511,3 +659,56 @@ class WindowProfile:
                 f"perf named no function for {found['unresolved_percent']}% of the samples (at most "
                 f"{perf_report.UNRESOLVED_LIMIT}%): {found['unresolved_by_dso']}")
         return self.record
+
+    def counted_fully(self, stat):
+        """MISSES' counting pass: perf stat's file `stat` must hold every counter (the record's `counters`) on
+        every owner's CPU and nothing else, each interval counted (no <not counted>, <not supported>) all of
+        it (perf's percent 100: not multiplexed), over MISS_STAT_SECONDS; its end (CLOCK_REALTIME, from
+        stat_started, which precedes perf stat's own start by its startup) goes to the record's `misses`."""
+        found = perf_report.parse_stat(stat.read_text())
+        names = self.record["counters"]
+        require(sorted(found) == sorted(self.owner_cpus), f"perf stat counted CPUs {sorted(found)}, not the owners' "
+                f"{sorted(self.owner_cpus)}")
+        last = 0.0
+        for cpu, events in sorted(found.items()):
+            require(sorted(events) == sorted(names), f"perf stat counted {sorted(events)} on CPU {cpu}, not "
+                    f"{sorted(names)}")
+            for name in names:
+                for seconds, count, why, share in events[name]:
+                    require(count is not None, f"perf stat could not count {name} on CPU {cpu} in its interval "
+                            f"ending at {seconds} s: {why}")
+                    require(share >= 100, f"perf stat multiplexed {name} on CPU {cpu}: it counted it {share}% of "
+                            f"its interval ending at {seconds} s (scaled)")
+                    last = max(last, seconds)
+        require(last >= MISS_STAT_SECONDS - COVER_SECONDS, f"perf stat counted {last} s, not {MISS_STAT_SECONDS} s")
+        self.record["misses"].update(stat_counted_seconds=last, stat_ended=round(self.record["stat_started"] + last, 6))
+
+    def report_misses(self, perf, start, end):
+        """perf report of the misses' record on the profiled owner's CPU (MISS_FILES misses_report: per shared
+        object and symbol, a section per event), whose samples must lie inside the load loop, after perf stat's
+        last interval (counted_fully()), and span MISS_RECORD_SECONDS; each event's samples and count
+        (event_totals()) go to the record's `misses`."""
+        misses = self.record["misses"]
+        require(self.misses_data.exists(), "perf record of the misses wrote no data")
+        code, log = self.system.run([*perf, "report", "-i", str(self.misses_data), "--header-only"],
+                                    "perf-misses-header", PROFILE_WINDOW_TOOL_SECONDS)
+        require(code == 0, f"perf report --header-only of the misses failed ({code}): {log[-2000:]}")
+        samples = misses["samples"] = sample_span(log)
+        require(samples["first"] >= start and samples["last"] <= end,
+                f"perf sampled the misses from {samples['first']:.3f} to {samples['last']:.3f}, not inside the "
+                f"load loop {start:.3f} to {end:.3f}")
+        require(samples["first"] >= misses["stat_ended"],
+                f"perf sampled the misses from {samples['first']:.3f}, before perf stat's last interval ended at "
+                f"{misses['stat_ended']:.3f}: the two passes shared the counters")
+        require(samples["last"] - samples["first"] >= MISS_RECORD_SECONDS - COVER_SECONDS,
+                f"perf sampled the misses {samples['last'] - samples['first']:.3f} s, not {MISS_RECORD_SECONDS} s")
+        output = self.directory / MISS_FILES["misses_report"]
+        code, log = self.system.run([*perf, "report", "-i", str(self.misses_data), *REPORT_ARGS, "--cpu",
+                                     str(self.cpu), "--sort", "dso,sym"], "perf-misses-report",
+                                    PROFILE_WINDOW_TOOL_SECONDS, stdout=output)
+        require(code == 0, f"perf report of the misses failed ({code}): {log[-2000:]}")
+        totals = misses["totals"] = event_totals(output.read_text())
+        wanted = [*MISS_SAMPLED, *(event["counted"] for event in misses["events"])]
+        require(sorted(totals) == sorted(wanted), f"perf report of the misses has events {sorted(totals)}, not "
+                f"{sorted(wanted)}")
+        misses.update(cpu=self.cpu, files=dict(MISS_FILES))

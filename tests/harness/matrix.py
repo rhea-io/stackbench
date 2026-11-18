@@ -112,8 +112,9 @@ def ntcp_mux(case, built, sources):
     return dict(path=path, commit=stackbench["commit"], dirty=stackbench["dirty"])
 
 
-def guest_spec(plugin, case, built, timeouts, build, sources):
-    """The guest's case spec; an ntcp case's names the ntcp revision of the run's `sources`
+def guest_spec(plugin, case, built, timeouts, build, sources, profile_counters=None):
+    """The guest's case spec (a profiled case's with the run's `profile_counters`, --profile-counters);
+    an ntcp case's names the ntcp revision of the run's `sources`
     (plan.sources()) as its case's `ntcp_rev`, the input it was taken from as its `ntcp_input`, and the shim it runs as its `ntcp_mux` (ntcp_mux()),
     and a measured case the load settings the run gives it
     itself (own_load_settings(): its `load`), which the plugin's configuration must carry."""
@@ -132,6 +133,7 @@ def guest_spec(plugin, case, built, timeouts, build, sources):
                 | (dict(measure=True) if case.measure else {})
                 | (dict(load=own) if own else {})
                 | (dict(profile_point=case.profile_point) if case.profile_point else {})
+                | (dict(profile_counters=profile_counters) if case.profile_point and profile_counters else {})
                 | (dict(ntcp_rev=sources["ntcp"]["rev"], ntcp_input=sources["ntcp"]["input"],
                          ntcp_mux=ntcp_mux(case, built, sources))
                    if case.stack == "ntcp" else {}),
@@ -149,7 +151,7 @@ def prepare(args, root):
                                  stacks.GUEST_CPUS, args.measure_repeats, args.measure_open_loop_rps,
                                  args.measure_repeats_at, args.measure_concurrency,
                                  args.measure_open_loop_connections, args.measure_points,
-                                 args.measure_client_timestamps, args.profile_point)
+                                 args.measure_client_timestamps, args.profile_point, args.profile_counters)
     build_type = planning.build_type(args.build_type, args.flamegraphs)
     plugin = plugins.load(args.benchmark)
     workers = planning.parse_workers(args.workers)
@@ -242,7 +244,8 @@ def prepare(args, root):
                 native_owners=case.native_owners, kind=case.kind,
                 roots=planned["roots"], build=planned["build"], diagnostic=planned["diagnostic"], image=str(image),
                 agent=paths["guest.agent"], spec=spec.to_json(),
-                guest=guest_spec(plugin, case, built[case.name], timeouts, planned["build"], plan["sources"]),
+                guest=guest_spec(plugin, case, built[case.name], timeouts, planned["build"], plan["sources"],
+                                 measure.get("profile_counters") if measure else None),
                 timeouts=timeouts.to_json()) | (dict(measure=True) if case.measure else {})
                 | (dict(profile_point=case.profile_point) if case.profile_point else {}))
         body = dict(out=str(out), benchmark=plugin.name, kernel=dict(name=kernel, version=version), profile=profile,

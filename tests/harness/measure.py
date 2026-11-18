@@ -20,6 +20,7 @@ import threading
 import time
 
 from . import load
+from .plugin import PROFILE_COUNTERS
 from .process import require
 
 WINDOW = re.compile(r"[A-Za-z0-9._-]+")
@@ -135,7 +136,7 @@ def profile_points(text, rates):
 
 
 def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loop_rps=None, at=None, closed=None,
-             connections=None, points=None, timestamps=None, profile=None):
+             connections=None, points=None, timestamps=None, profile=None, counters=None):
     """The run's measure settings {window, vcpus, emulator, repeats, open_loop_rps[, repeats_at][,
     concurrencies][, open_loop_connections][, points][, client_timestamps][, profile_points]} from the command line, or None without --measure;
     refuses what a measure run cannot use. `repeats` (--measure-repeats, default 1), `open_loop_rps`
@@ -146,7 +147,8 @@ def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loo
     connections and has no closed loop to repeat or choose) and `timestamps` (--measure-client-timestamps:
     Xylem's, load.TIMESTAMPS, a diagnostic of its own) are the load sweep's (load.settings()), each of the
     last five only if given; the plan refuses rates of workloads the plugin has not. `profile`
-    (--profile-point; profile_points only if given) is profile_points()'s."""
+    (--profile-point; profile_points only if given) is profile_points()'s, `counters` (--profile-counters;
+    profile_counters only if given) the profile windows' extra counters (plugin.PROFILE_COUNTERS)."""
     if not measure:
         given = [flag for flag, value in (("--measure-window", window), ("--measure-cpus", cpus),
                                           ("--emulator-cpu", emulator), ("--measure-repeats", repeats),
@@ -155,7 +157,8 @@ def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loo
                                           ("--measure-open-loop-connections", connections),
                                           ("--measure-points", points),
                                           ("--measure-client-timestamps", timestamps),
-                                          ("--profile-point", profile)) if value is not None]
+                                          ("--profile-point", profile), ("--profile-counters", counters))
+                 if value is not None]
         require(not given, f"{', '.join(given)} without --measure")
         return None
     require(window, "--measure needs --measure-window ID (the lab's LAB BUSY window of this run)")
@@ -191,6 +194,9 @@ def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loo
         given = [flag for flag, value in (("--measure-repeats-at", at), ("--measure-concurrency", closed))
                  if value is not None]
         require(not given, f"--measure-points {points} runs no closed loop: {', '.join(given)} refused")
+    require(counters is None or profile is not None, f"--profile-counters {counters} without --profile-point")
+    require(counters in (None, *PROFILE_COUNTERS), f"--profile-counters {counters!r}: one of "
+            f"{', '.join(PROFILE_COUNTERS)}")
     require(timestamps is None or timestamps in load.TIMESTAMPS,
             f"--measure-client-timestamps {timestamps!r}: one of {', '.join(load.TIMESTAMPS)}")
     return dict(window=window, vcpus=vcpus, emulator=emulator, repeats=repeats, open_loop_rps=rates,
@@ -199,7 +205,8 @@ def settings(measure, window, cpus, emulator, guest_cpus, repeats=None, open_loo
                 **({} if connections is None else dict(open_loop_connections=connections)),
                 **({} if points is None else dict(points=points)),
                 **({} if timestamps is None else dict(client_timestamps=timestamps)),
-                **({} if profile is None else dict(profile_points=profile_points(profile, rates))))
+                **({} if profile is None else dict(profile_points=profile_points(profile, rates))),
+                **({} if counters is None else dict(profile_counters=counters)))
 
 
 def placement(comm, vcpus, emulator):

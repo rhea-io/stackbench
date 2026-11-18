@@ -84,6 +84,13 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(report.counted_in(shared, 0.0, 0.0, 2.0)[1]["cycles"],
                          dict(count=200, seconds=2.0, intervals=2, multiplexed=62.5))
 
+    def test_perf_stat_names_a_cache_events_pmu_after_it(self):
+        # perf stat -A -I -x , in the data1 guest (push-prof's perf-stat.csv); its plain output names none
+        stat = report.parse_stat("1.001025329,CPU0,7497977,,L1-icache-load-misses [cpu],1006025808,100.00,,\n"
+                                 "1.001025329,CPU0,5471,,mem_load_retired.l3_miss,1005907885,100.00,,\n")
+        self.assertEqual(sorted(stat[0]), ["L1-icache-load-misses", "mem_load_retired.l3_miss"])
+        self.assertEqual(report.stat_event("cycles"), "cycles")
+
     def test_counters_a_guest_without_a_pmu_cannot_count(self):
         # perf's <not supported> (real: perf stat -e cycles:pp on the host), in the -A layout
         stat = report.parse_stat("1.000500000,CPU0,<not supported>,,instructions,0,100.00,,\n"
@@ -285,6 +292,39 @@ class BuildTest(unittest.TestCase):
         self.assertNotIn("ESTIMATE]", text)
         self.assertNotIn("FALLBACK", text)
         self.assertNotIn("MULTIPLEXED", text)
+
+    def test_misses_must_be_counted_on_every_owner_and_never_multiplexed(self):
+        point = dict(stack=dict(plausibility=dict(owners={
+            "0": dict(connections=20, own_flow_frames=20250), "1": dict(connections=12, own_flow_frames=6750)})))
+        directory = self.case("ntcp", point)
+        place = directory / "profile/q-poisson-32-fixed-profile"
+        measure = json.loads((directory / "measure.json").read_text())
+        perf = measure["results"]["profiles"][0]["perf"]
+        events = [dict(event="branch-misses", side="front end", spec="branch-misses", counted="branch-misses",
+                       substitute=False)]
+        perf.update(counters=["instructions", "cycles", "branch-misses"], misses=dict(
+            events=events, substitutions={}, stat_seconds=16, cpu=35, frequency=499, record_seconds=10,
+            totals={"branch-misses": dict(samples=9000, count=40000)},
+            files=dict(misses_data="perf-misses.data.gz", misses_report="perf-misses-report.txt")))
+        (directory / "measure.json").write_text(json.dumps(measure))
+        rows = "".join(f"{t:.9f},CPU{cpu},{100 * cpu},,branch-misses,1002014872,{share},,\n"
+                       for t in (1.001019723, 2.003298376, 3.005072343) for cpu in (35, 37)
+                       for share in ["62.50" if (t, cpu) == (2.003298376, 37) else "100.00"])
+        stat = place / "perf-stat.csv"
+        stat.write_text(fixture("system-stat.csv") + rows)
+        with self.assertRaisesRegex(report.ReportError, r"owner 1 \(CPU 37\): perf stat multiplexed branch-misses "
+                                                        r"\(counted 62.5% of an interval\)"):
+            report.build(directory)
+        stat.write_text(fixture("system-stat.csv") + rows.replace("62.50", "100.00"))
+        result = report.build(directory)
+        self.assertEqual(result["owners"]["1"]["branch-misses_per_request"],
+                         round(2 * 3700 / round(3.005072343 - 1.001019723, 6) / (6750 / 2.7), 1))
+        self.assertEqual(result["misses"]["intervals"], 2)
+        self.assertNotIn("SUBSTITUTED", report.text(result))
+        stat.write_text(fixture("system-stat.csv"))
+        with self.assertRaisesRegex(report.ReportError, "perf stat did not count branch-misses in the load loop: "
+                                                        "not counted"):
+            report.build(directory)
 
     def test_without_a_pmu_the_samples_are_a_labelled_cpu_clock_fallback_and_nothing_is_counted(self):
         directory = self.case("ntcp", dict(stack=dict(plausibility=dict(owners={

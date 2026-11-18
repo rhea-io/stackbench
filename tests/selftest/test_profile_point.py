@@ -21,8 +21,8 @@ from selftest import test_load
 from selftest.support import FakeGuest, guest_root, spec
 
 from harness import load, measure, perf_report, plan as planning
-from harness.plugin import (PROFILE_WINDOW_SECONDS, PROFILE_WINDOW_STOP_SECONDS, PROFILE_WINDOW_TOOL_SECONDS,
-                            Budget, Context, HostPlugin, Variant)
+from harness.plugin import (PROFILE_COUNTERS, PROFILE_WINDOW_SECONDS, PROFILE_WINDOW_STOP_SECONDS,
+                            PROFILE_WINDOW_TOOL_SECONDS, Budget, Context, HostPlugin, Variant)
 from harness.process import Failure
 from harness.vm import VmSpec, qemu_argv
 import case as guest_case
@@ -66,6 +66,15 @@ class SettingsTest(unittest.TestCase):
                 self.settings(profile)
         with self.assertRaisesRegex(Failure, "--profile-point without --measure"):
             measure.settings(False, None, None, None, stacks.GUEST_CPUS, profile="get95:fixed")
+        with self.assertRaisesRegex(Failure, "--profile-counters misses without --profile-point"):
+            measure.settings(True, "W1", None, None, stacks.GUEST_CPUS, open_loop_rps="get95=10000",
+                             counters="misses")
+
+    def test_profile_counters_only_if_given(self):
+        settings = measure.settings(True, "W1", None, None, stacks.GUEST_CPUS, open_loop_rps="get95=10000",
+                                    profile="get95:fixed", counters="misses")
+        self.assertEqual(settings["profile_counters"], "misses")
+        self.assertNotIn("profile_counters", self.settings("get95:fixed"))
 
 
 class Plugin(HostPlugin):
@@ -178,13 +187,13 @@ class BudgetTest(unittest.TestCase):
         # in a run of fixed-rate points alone too
         alone = load.seconds(2, fixed=2, points=load.FIXED, profile=True) - load.seconds(2, fixed=2, points=load.FIXED)
         self.assertEqual(alone, extra)
-        # perf's stop and five bounded steps after the window, no perf script: 180 s (2820 s with one)
-        self.assertEqual(PROFILE_WINDOW_SECONDS, PROFILE_WINDOW_STOP_SECONDS + 5 * PROFILE_WINDOW_TOOL_SECONDS)
-        self.assertEqual(load.PROFILE_SECONDS, 180)
+        # perf's stop and seven bounded steps after the window, no perf script: 240 s (2820 s with one)
+        self.assertEqual(PROFILE_WINDOW_SECONDS, PROFILE_WINDOW_STOP_SECONDS + 7 * PROFILE_WINDOW_TOOL_SECONDS)
+        self.assertEqual(load.PROFILE_SECONDS, 240)
         # the fixed-rate points alone, 3 windows each of two workloads, then the profile point
-        self.assertEqual(load.seconds(2, repeats=3, fixed=2, points=load.FIXED, profile=True), 620)
+        self.assertEqual(load.seconds(2, repeats=3, fixed=2, points=load.FIXED, profile=True), 680)
         self.assertEqual(load.seconds(2, repeats=3, fixed=2, points=load.FIXED), 360)
-        self.assertEqual(load.seconds(2, repeats=3, fixed=2, points=load.FIXED, profile=2), 880)
+        self.assertEqual(load.seconds(2, repeats=3, fixed=2, points=load.FIXED, profile=2), 1000)
 
     def test_the_record_lies_inside_its_window(self):
         # perf starts WINDOW_START_SECONDS before Xylem: its samples begin 4 s after Xylem started and
@@ -308,11 +317,24 @@ if args[0] == "--buildid-dir":
 vdso = cache is not None and (cache / ".build-id" / {vdso!r}[:2] / {vdso!r}[2:]).is_file()
 def out(name):
     return Path(args[args.index("-o") + 1])
+data = Path(args[args.index("-i") + 1]).name if "-i" in args else ""
 if args[0] == "record":
-    Path({log!r}).joinpath(args[0]).write_text(" ".join(args))
+    name = "record-misses" if out("o").name == "perf-misses.data" else "record"
+    Path({log!r}).joinpath(name).write_text(" ".join(args))
     time.sleep(0.2)
     out("o").write_bytes(b"perf data " * 1000)
     sys.exit({record_status})
+elif args[0] == "stat" and "-I" not in args:
+    # the misses' probe: perf stat of `sleep`, which exits 0 by itself
+    Path({log!r}).joinpath("probe").write_text(" ".join(args))
+    out("o").write_text("# started on Tue Nov 17 23:49:12 2026\\n\\n" + "".join(
+        f"{{value}},,{{name}},100000,100.00,,\\n" for name, value in {probe!r}.items()))
+elif args[0] == "stat" and "--" in args:
+    # the misses' counting pass: perf stat -I of `sleep`, which ends by itself
+    Path({log!r}).joinpath(args[0]).write_text(" ".join(args))
+    time.sleep(0.1)
+    out("o").write_text(Path({stat_file!r}).read_text())
+    sys.exit({bounded_status})
 elif args[0] == "stat":
     Path({log!r}).joinpath(args[0]).write_text(" ".join(args))
     how, number = {stat_status!r}.split(":")
@@ -330,7 +352,18 @@ elif args[0] == "stat":
     while True:
         time.sleep(0.05)
 elif args[0] == "report" and "--header-only" in args:
-    sys.stdout.write((fixtures / "mtd-dwarf-header.txt").read_text())
+    text = (fixtures / "mtd-dwarf-header.txt").read_text()
+    # the misses' record: the cycles record's span, {misses_shift} s later
+    for kind in ("first sample : 10600320.685033", "last sample : 10600330.686554"):
+        label, _, value = kind.rpartition(" ")
+        text = text.replace(kind, f"{{label}} {{float(value) + {misses_shift}:.6f}}") if data == "perf-misses.data" else text
+    sys.stdout.write(text)
+elif args[0] == "report" and data == "perf-misses.data":
+    for event, count in (("cycles", 59000000000), ("instructions", 110000000000), ("L1-icache-load-misses", 9000000),
+                         ("iTLB-load-misses", 40000), ("branch-misses", 3000000), ("L1-dcache-load-misses", 700000000),
+                         ("mem_load_retired.l3_miss", 2000000)):
+        sys.stdout.write(f"# Samples: 9K of event '{{event}}'\\n# Event count (approx.): {{count}}\\n#\\n"
+                         "     2.60%           259  mtd                   [.] onego\\n\\n")
 elif args[0] == "report":
     sort = args[args.index("--sort") + 1]
     report = {report!r} if vdso or {report!r} != "ntcp-vdso-report.txt" else "ntcp-vdso-raw-report.txt"
@@ -343,6 +376,31 @@ else:
 """
 # The load loop around the header fixture's samples (CLOCK_REALTIME: 1794621999.373 to 1794622009.375).
 LOOP = (1794621995.0, 1794622025.0)
+# With the misses: perf stat's start, 5.4 s before the cycles record's first sample, so that its 16 s end
+# before the misses' record samples the header fixture's span MISSES_SHIFT s later (from 17.4 s).
+STAT_STARTED, MISSES_SHIFT = 1794621994.0, 12
+# The misses' events as perf stat -x , of `sleep` reads them in the data1 guest (push-prof's perf-probe.csv):
+# KVM does not virtualize the offcore response LLC-load-misses needs.
+PROBE = {"L1-icache-load-misses": "312178", "iTLB-load-misses": "1077", "branch-misses": "3636",
+         "L1-dcache-load-misses": "1312514", "LLC-load-misses": "<not supported>", "mem_load_retired.l3_miss": "66"}
+# The names perf stat -A -I -x , prints there for what the misses' counting pass counts (a generic cache
+# event's with its PMU after it), and those names as the record's counters.
+MISS_STAT_NAMES = ("instructions", "cycles", "L1-icache-load-misses [cpu]", "iTLB-load-misses [cpu]",
+                   "branch-misses", "L1-dcache-load-misses [cpu]", "mem_load_retired.l3_miss")
+MISS_COUNTED = ["instructions", "cycles", "L1-icache-load-misses", "iTLB-load-misses", "branch-misses",
+                "L1-dcache-load-misses", "mem_load_retired.l3_miss"]
+
+
+def misses_stat(cpus, seconds=16, odd=None):
+    """perf stat -A -I 1000 -x , of the misses' counting pass on `cpus` for `seconds` (in the layout of the
+    data1 guest's perf-stat.csv), 1000 per interval, but `odd` {(cpu, name, interval from 1): (value, percent)}."""
+    rows = ["# started on Wed Nov 18 07:22:01 2026", ""]
+    for interval in range(1, seconds + 1):
+        for name in MISS_STAT_NAMES:
+            for cpu in cpus:
+                value, share = (odd or {}).get((cpu, name.split(" ")[0], interval), ("1000", "100.00"))
+                rows.append(f"{interval + 0.001025329:.9f},CPU{cpu},{value},,{name},1006054300,{share},,")
+    return "\n".join(rows) + "\n"
 # The guest kernel's vDSO (linux 6.12.58 of the test guest, from its vmlinux), its build-id, and where the
 # fake /proc/self/maps maps it (two pages, as the kernel does).
 GUEST_VDSO = FIXTURES / "guest-vdso.elf"
@@ -398,19 +456,27 @@ class WindowProfileTest(unittest.TestCase):
         fake_self(self.root)
 
     def profile(self, pmu=True, report="mtd-dwarf-report.txt", record_status=0, stat_status="signal:2",
-                sampled=GUEST_VDSO_BUILD_ID, choose=None):
+                sampled=GUEST_VDSO_BUILD_ID, choose=None, counters=None, probe=PROBE, stat=None, bounded_status=0,
+                misses_shift=MISSES_SHIFT):
         if pmu:
             caps = self.root / profiling.PMU_DEVICE / "caps"
             caps.mkdir(parents=True)
             (caps / "pmu_name").write_text("skylake\n")
+        cpus = [4, 5, 6, 7] if choose else [0, 1, 2, 3]
+        stat_file = self.tmp / "misses-stat.csv"
+        stat_file.write_text(misses_stat(cpus) if stat is None else stat)
         perf = self.tmp / "perf"
         perf.write_text(FAKE_PERF.format(python=sys.executable, fixtures=str(FIXTURES), log=str(self.tmp / "argv"),
                                          report=report, record_status=record_status, stat_status=stat_status,
-                                         vdso=GUEST_VDSO_BUILD_ID, sampled=sampled))
+                                         vdso=GUEST_VDSO_BUILD_ID, sampled=sampled, probe=probe,
+                                         stat_file=str(stat_file), bounded_status=bounded_status,
+                                         misses_shift=misses_shift))
         perf.chmod(0o755)
-        return profiling.WindowProfile(self.system, [16], [4, 5, 6, 7] if choose else [0, 1, 2, 3],
-                                       None if choose else 0, self.tmp / "out/profile/w", self.tmp / "work", "mtd",
-                                       self.binary, "profile/w", perf=str(perf), sleep=lambda s: None, choose=choose)
+        # with the misses, perf stat starts at STAT_STARTED (its intervals end before the misses' samples)
+        clock = (lambda: STAT_STARTED) if counters else time.time
+        return profiling.WindowProfile(self.system, [16], cpus, None if choose else 0, self.tmp / "out/profile/w",
+                                       self.tmp / "work", "mtd", self.binary, "profile/w", perf=str(perf),
+                                       clock=clock, sleep=lambda s: None, choose=choose, counters=counters)
 
     def test_a_bounded_record_inside_the_load_loop_then_its_self_samples(self):
         profile = self.profile().start()
@@ -444,6 +510,166 @@ class WindowProfileTest(unittest.TestCase):
         self.assertEqual(record["rerun"], profiling.RERUN.format(cache="buildid", head="78",
                                                                  tail=GUEST_VDSO_BUILD_ID[2:]))
         self.assertEqual((self.root / "proc/sys/kernel/kptr_restrict").read_text(), "1\n")
+
+    def test_misses_are_counted_on_every_owner_then_sampled_per_symbol(self):
+        profile = self.profile(counters=profiling.MISSES).start()
+        time.sleep(0.3)
+        profile.stop()
+        with patch.object(self.system, "run", wraps=self.system.run) as run:
+            record = profile.report(*LOOP)
+        argv = {name: (self.tmp / "argv" / name).read_text().split() for name in ("probe", "stat", "record-misses")}
+        # the probe: every event and its substitute on the first owner's CPU, before any other perf
+        self.assertEqual(argv["probe"], [
+            "stat", "-a", "-C", "0", "-e", "L1-icache-load-misses,iTLB-load-misses,branch-misses,L1-dcache-load-misses,"
+            "LLC-load-misses,cpu/event=0xd1,umask=0x20,name=mem_load_retired.l3_miss/", "-x", ",", "-o",
+            str(self.tmp / "out/profile/w/perf-probe.csv"), "--", "sleep", "0.1"])
+        # LLC-load-misses (offcore response) is not supported here: the L3 misses of retired loads stand for it
+        events = ["L1-icache-load-misses", "iTLB-load-misses", "branch-misses", "L1-dcache-load-misses",
+                  "cpu/event=0xd1,umask=0x20,name=mem_load_retired.l3_miss/"]
+        # the counting pass: every owner's CPU, bounded to the window's first 16 s
+        self.assertEqual(argv["stat"], [
+            "stat", "-A", "-a", "-C", "0,1,2,3", "-e", ",".join(["instructions", "cycles", *events]), "-I", "1000",
+            "-x", ",", "-o", str(self.tmp / "out/profile/w/perf-stat.csv"), "--", "sleep", "16"])
+        # the cycles record is owner 0's, as without
+        self.assertEqual((self.tmp / "argv/record").read_text().split()[5:8], ["-a", "-C", "0"])
+        # the sampling pass: every owner's CPU from 17 s, for 10 s, after perf stat ended
+        self.assertEqual(argv["record-misses"], [
+            "record", "-e", ",".join(["cycles", "instructions", *events]), "-F", "499", "-a", "-C", "0,1,2,3", "-k",
+            "monotonic", "-N", "-D", "17000", "-o", str(self.tmp / "work/perf-misses.data"), "--", "sleep", "27"])
+        reports = [argv for (argv, name, *_), _ in run.call_args_list if name == "perf-misses-report"]
+        self.assertEqual(reports[0][reports[0].index("--cpu"):][:2], ["--cpu", "0"])
+        self.assertEqual(record["counters"], MISS_COUNTED)
+        self.assertEqual(record["exit_status"], dict(stat=0, record=0, misses=0))
+        misses = record["misses"]
+        self.assertEqual([(e["event"], e["side"], e["counted"], e["substitute"]) for e in misses["events"]], [
+            ("L1-icache-load-misses", "front end", "L1-icache-load-misses", False),
+            ("iTLB-load-misses", "front end", "iTLB-load-misses", False),
+            ("branch-misses", "front end", "branch-misses", False),
+            ("L1-dcache-load-misses", "data", "L1-dcache-load-misses", False),
+            ("LLC-load-misses", "data", "mem_load_retired.l3_miss", True)])
+        self.assertEqual(misses["substitutions"], {"LLC-load-misses": "mem_load_retired.l3_miss"})
+        self.assertEqual(misses["probe"], dict(cpu=0, seconds=0.1, read=dict(
+            {name: int(value) for name, value in PROBE.items() if value.isdigit()},
+            **{"LLC-load-misses": "<not supported>"})))
+        self.assertEqual((misses["stat_seconds"], misses["record_delay_seconds"], misses["record_seconds"]), (16, 17, 10))
+        self.assertEqual((misses["stat_counted_seconds"], misses["stat_ended"]), (16.001025329, 1794622010.001025))
+        self.assertEqual(misses["cpu"], 0)
+        self.assertEqual(misses["totals"]["mem_load_retired.l3_miss"], dict(samples=9000, count=2000000))
+        self.assertGreater(misses["samples"]["first"], misses["stat_ended"])
+        self.assertAlmostEqual(misses["samples"]["last"] - misses["samples"]["first"], 10.0015, places=4)
+        out = self.tmp / "out/profile/w"
+        self.assertEqual(gzip.decompress((out / "perf-misses.data.gz").read_bytes()), b"perf data " * 1000)
+        for name in ("perf-misses-report.txt", "perf-probe.csv", "perf.data.gz", "perf-stat.csv"):
+            self.assertTrue((out / name).stat().st_size, name)
+        self.assertFalse((self.tmp / "work/perf-misses.data").exists())
+        # and perf_report gives every owner's misses per request
+        case = self.tmp / "case"
+        shutil.copytree(out, case / "profile/w")
+        point = dict(completed=27000, throughput_rps=900.0, offered_rate=900.0, p99_us=80.0, valid=True, connections=4,
+                     stack=dict(plausibility=dict(owners={str(o): dict(own_flow_frames=7500) for o in range(4)})))
+        (case / "case.json").write_text(json.dumps(dict(name="ntcp-4", stack="ntcp")))
+        (case / "measure.json").write_text(json.dumps(dict(results=dict(profiles=[dict(
+            workload="get95", point="fixed", window="w", record=point, perf=record)]))))
+        result = perf_report.build(case)
+        # 1000 per 1-s interval, 15 whole intervals in the loop (1 to 16 s after perf stat started), 250 requests/s
+        for owner in result["owners"].values():
+            self.assertEqual([owner[f"{name}_per_request"] for name in MISS_COUNTED], [4.0] * 7)
+            self.assertEqual(owner["mem_load_retired.l3_miss"]["intervals"], 15)
+        text = perf_report.text(result)
+        self.assertIn("misses per request (perf stat, not multiplexed): owner  cpu  L1-icache-load-misses  "
+                      "iTLB-load-misses  branch-misses  L1-dcache-load-misses  mem_load_retired.l3_miss (for "
+                      "LLC-load-misses)", text)
+        self.assertIn("      3    3  L1-icache-load-misses=4.0  iTLB-load-misses=4.0  branch-misses=4.0  "
+                      "L1-dcache-load-misses=4.0  mem_load_retired.l3_miss=4.0", text)
+        self.assertIn("note: SUBSTITUTED: the guest's PMU does not support LLC-load-misses; counted as "
+                      "mem_load_retired.l3_miss instead", text)
+
+    def test_an_event_the_guest_cannot_count_fails_before_perf_starts(self):
+        for probe, message in (
+                (dict(PROBE, **{"L1-icache-load-misses": "<not supported>"}),
+                 r"does not count L1-icache-load-misses \(<not supported>; no substitute\)"),
+                (dict(PROBE, **{"mem_load_retired.l3_miss": "<not supported>"}),
+                 r"counts neither LLC-load-misses \(<not supported>\) nor its substitute mem_load_retired.l3_miss "
+                 r"\(<not supported>\)"),
+                # a substitute stands in for an event the PMU lacks, not for one it could not count this once
+                (dict(PROBE, **{"LLC-load-misses": "<not counted>"}),
+                 r"does not count LLC-load-misses \(<not counted>\)"),
+                ({name: value for name, value in PROBE.items() if name != "branch-misses"},
+                 r"perf stat's probe read \[.*\], not \[.*'branch-misses'.*\]")):
+            with self.assertRaisesRegex(Exception, message):
+                self.profile(counters=profiling.MISSES, probe=probe).start()
+            self.assertFalse((self.tmp / "argv/stat").exists())
+            self.assertFalse((self.tmp / "argv/record").exists())
+            shutil.rmtree(self.root / profiling.PMU_DEVICE)
+
+    def test_a_multiplexed_or_uncounted_interval_fails(self):
+        for odd, message in (
+                ({(2, "L1-dcache-load-misses", 9): ("625", "62.50")},
+                 r"perf stat multiplexed L1-dcache-load-misses on CPU 2: it counted it 62.5% of its interval ending "
+                 r"at 9.001025329 s \(scaled\)"),
+                ({(1, "cycles", 3): ("<not counted>", "0.00")},
+                 r"perf stat could not count cycles on CPU 1 in its interval ending at 3.001025329 s: <not counted>"),
+                ({(0, "mem_load_retired.l3_miss", 16): ("<not supported>", "100.00")},
+                 r"could not count mem_load_retired.l3_miss on CPU 0 .*: <not supported>")):
+            profile = self.profile(counters=profiling.MISSES, stat=misses_stat([0, 1, 2, 3], odd=odd)).start()
+            time.sleep(0.3)
+            profile.stop()
+            with self.assertRaisesRegex(Exception, message):
+                profile.report(*LOOP)
+            shutil.rmtree(self.root / profiling.PMU_DEVICE)
+        for stat, message in ((misses_stat([0, 2, 3]), r"perf stat counted CPUs \[0, 2, 3\], not the owners' "
+                                                       r"\[0, 1, 2, 3\]"),
+                              (misses_stat([0, 1, 2, 3], seconds=12), "perf stat counted 12.001025329 s, not 16 s")):
+            profile = self.profile(counters=profiling.MISSES, stat=stat).start()
+            time.sleep(0.3)
+            profile.stop()
+            with self.assertRaisesRegex(Exception, message):
+                profile.report(*LOOP)
+            shutil.rmtree(self.root / profiling.PMU_DEVICE)
+
+    def test_misses_sampled_while_perf_stat_counted_fail(self):
+        profile = self.profile(counters=profiling.MISSES, misses_shift=10).start()
+        time.sleep(0.3)
+        profile.stop()
+        with self.assertRaisesRegex(Exception, r"perf sampled the misses from 1794622009.373, before perf stat's last "
+                                               r"interval ended at 1794622010.001: the two passes shared the counters"):
+            profile.report(*LOOP)
+
+    def test_the_counting_pass_must_end_by_itself_with_0(self):
+        profile = self.profile(counters=profiling.MISSES, bounded_status=1).start()
+        time.sleep(0.3)
+        with self.assertRaisesRegex(Exception, r"perf stat exited 1, not 0: .*; kept perf.data.gz, kallsyms.gz, "
+                                               r"perf-misses.data.gz$"):
+            profile.stop()
+
+    def test_a_chosen_owners_misses_are_reported(self):
+        profile = self.profile(counters=profiling.MISSES, choose=lambda: (2, dict(by="test"))).start()
+        time.sleep(0.3)
+        profile.stop()
+        with patch.object(self.system, "run", wraps=self.system.run) as run:
+            record = profile.report(*LOOP)
+        self.assertEqual((self.tmp / "argv/record-misses").read_text().split()[6:8], ["-C", "4,5,6,7"])
+        reports = {name: argv[argv.index("--cpu") + 1] for (argv, name, *_), _ in run.call_args_list
+                   if name in ("perf-report", "perf-misses-report")}
+        self.assertEqual(reports, {"perf-report": "6", "perf-misses-report": "6"})
+        self.assertEqual((record["misses"]["cpu"], record["misses"]["probe"]["cpu"]), (6, 4))
+
+    def test_misses_need_a_pmu(self):
+        with self.assertRaisesRegex(Exception, "profile counters misses: the guest has no hardware PMU"):
+            self.profile(pmu=False, counters=profiling.MISSES)
+        with self.assertRaisesRegex(Exception, "profile counters 'all': one of misses"):
+            profiling.WindowProfile(self.system, [16], [0, 1], 0, self.tmp, self.tmp, "mtd", self.binary, "p",
+                                    counters="all")
+        self.assertEqual(PROFILE_COUNTERS, (profiling.MISSES,))
+
+    def test_the_two_passes_fit_the_window(self):
+        # perf stat outlasts the cycles record, the misses' record starts after perf stat ended and ends inside
+        # the load loop (WINDOW_SECONDS from about WINDOW_START_SECONDS after perf started), with room to spare
+        self.assertGreater(profiling.MISS_STAT_SECONDS,
+                           profiling.WINDOW_RECORD_DELAY_SECONDS + profiling.WINDOW_RECORD_SECONDS)
+        self.assertGreaterEqual(profiling.MISS_RECORD_DELAY_SECONDS, profiling.MISS_STAT_SECONDS + 1)
+        self.assertLessEqual(profiling.MISS_RECORD_DELAY_SECONDS + profiling.MISS_RECORD_SECONDS + 3,
+                             profiling.WINDOW_START_SECONDS + load.WINDOW_SECONDS)
 
     def test_without_a_pmu_cpu_clock_is_sampled_as_a_fallback_and_nothing_counted(self):
         profile = self.profile(pmu=False, report="linux-mtd-report.txt").start()

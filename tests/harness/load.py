@@ -180,7 +180,7 @@ MAX_REPEATS = 10
 PROFILE_POINTS = (FIXED, f"{CLOSED_LOOP}-C")
 PROFILE_CLOSED_LOOP = re.compile(rf"{CLOSED_LOOP}-([1-9][0-9]*)")
 PROFILE_SUFFIX = "-profile"
-PROFILE_SECONDS = 180
+PROFILE_SECONDS = 240
 # The closed-loop concurrencies of SWEEP, those settings()["repeats_at"] may repeat more often.
 CLOSED_LOOP_CONCURRENCIES = tuple(c for p, c in SWEEP if p == CLOSED_LOOP)
 # What the results' summary gives the median, min and max of.

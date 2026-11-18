@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 
 from . import bare, boot, matrix, plan as planning
+from .plugin import PROFILE_COUNTERS
 from .privilege import invoking_user, load_manifest
 from .process import Cancelled, Failure, cancellation, require
 import stacks
@@ -72,6 +73,14 @@ def parser(root=ROOT):
                             "the stack's owner 0 CPU, or the owner its plugin chooses (call graphs), and every owner CPU "
                             "(instructions, cycles), "
                             "each point in order; its guests boot with a virtual PMU")
+    group.add_argument("--profile-counters", choices=PROFILE_COUNTERS,
+                       help="with --profile-point: misses, in two passes of each profile window, none "
+                            "multiplexed: perf stat also counts the front end's (L1-icache-load-misses, "
+                            "iTLB-load-misses, branch-misses) and the data side's misses (L1-dcache-load-misses, "
+                            "LLC-load-misses or, where the guest's PMU lacks it, mem_load_retired.l3_miss, named so) "
+                            "on every owner CPU over the window's first half (around the cycles record), then a perf "
+                            "record samples them per symbol on every owner CPU; an interval not counted all of "
+                            "the time, or an event the guest cannot count, fails the case")
     group.add_argument("--plan", action="store_true", help="print the plan and the time plan, run nothing")
     group.add_argument("--json", action="store_true", help="with --plan: the plan as JSON")
     group.add_argument("--pf", metavar="PF", help="the SR-IOV PF (interface name or PCI address) whose VFs the cases lease")
@@ -118,6 +127,7 @@ def matrix_args(args):
                               measure_open_loop_connections=args.measure_open_loop_connections,
                               measure_points=args.measure_points,
                               measure_client_timestamps=args.measure_client_timestamps, profile_point=args.profile_point,
+                              profile_counters=args.profile_counters,
                               plan=args.plan, json=args.json,
                               pf=args.pf, site=args.site, state=args.matrix_state, out=args.matrix_out, timeout=args.matrix_timeout,
                               boot_timeout=args.matrix_boot_timeout, build_timeout=args.matrix_build_timeout,

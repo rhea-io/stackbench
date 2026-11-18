@@ -302,6 +302,7 @@ class MatrixTest(unittest.TestCase):
                       measure=False, measure_window=None, measure_cpus=None, emulator_cpu=None, measure_repeats=None,
                       measure_open_loop_rps=None, measure_repeats_at=None, measure_concurrency=None,
                       measure_open_loop_connections=None, measure_points=None, measure_client_timestamps=None, profile_point=None,
+                      profile_counters=None,
                       plan=False,
                       json=False, pf="ens1f1",
                       state=self.tmp / "state", out=self.tmp / "out",

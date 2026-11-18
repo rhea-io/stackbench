@@ -536,6 +536,8 @@ def plan_json(plugin, kernel_version, workers, cases, entries, per_case, build_t
                 plan["measure"][key] = measure[key]
         if "profile_points" in measure:
             plan["measure"]["profile_points"] = [dict(point) for point in measure["profile_points"]]
+        if "profile_counters" in measure:
+            plan["measure"]["profile_counters"] = measure["profile_counters"]
     return plan
 
 
@@ -600,6 +602,10 @@ def time_plan(plan, all_timeouts, total, build_seconds, image_seconds, measure_s
             lines.append(f"  PROFILE POINT{'S' if len(measure['profile_points']) > 1 else ''} {points}: each once "
                          f"more after each measured case's sweep with perf on its owners; its guests boot with a "
                          f"virtual PMU ({', '.join(PROFILE_KERNEL_PARAMS)})")
+        if "profile_counters" in measure:
+            lines.append(f"  PROFILE COUNTERS {measure['profile_counters']}: front-end and data misses counted on "
+                         "every owner CPU over each profile window's first half, then sampled per symbol (two "
+                         "passes, no multiplexing)")
         for name, seconds in (measure_seconds or {}).items():
             lines.append(f"  {name} measures: measure {seconds} s (in its plugin s)")
     return "\n".join(lines)

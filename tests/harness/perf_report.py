@@ -16,7 +16,11 @@ cases/<name>/<perf record's directory>/:
                     labels a fallback)
   perf-threads.txt  the same per thread (--sort pid; parse_threads())
   perf-stat.csv     perf stat -A -a -C <owner CPUs> -I 1000 -x , of instructions and cycles
-                    (parse_stat())
+                    (parse_stat()), with --profile-counters misses also of the front end's and the data
+                    side's misses (profiling.MISS_EVENTS, as the perf record's `misses` names them)
+  perf-misses-report.txt, perf-misses.data.gz, perf-probe.csv   with --profile-counters misses: the
+                    misses sampled per symbol after perf stat ended, the record, perf stat's probe of
+                    the events; referred to, not read
   perf.data.gz, kallsyms.gz, perf-buildids.txt   the record with its DWARF stack dumps, the guest
                     kernel's symbols and the shared objects perf sampled, for call graphs on demand
                     (the perf record's `rerun`), referred to, not read
@@ -29,7 +33,9 @@ and prints:
       in the window: received - handed_off + handoffs_received, observe.plausibility()), over its
       share of the window's accepted connections times the completed requests on IX (owner_stats;
       an ESTIMATE, labelled so); unavailable where the guest had no PMU (no perf stat ran) or with
-      perf's reason where it could not count them; on ntcp also each owner's shim counts over the whole
+      perf's reason where it could not count them; with --profile-counters misses each miss counter per
+      request too, every counter counted on every owner and none multiplexed (else the report fails), and
+      each event perf counted as a substitute named; on ntcp also each owner's shim counts over the whole
       window (shim_counts(): run_ns, spin_ns, wait_ns, work_ns = run_ns - spin_ns, the spin share), which
       tell how much of the owner's cycles went to busy-polling with nothing ready;
   (c) the samples per group (classify()), each with its hottest symbols and its share of the event
@@ -302,9 +308,19 @@ def parse_threads(text):
                 threads=rows)
 
 
+# The PMU perf stat 6.12 names after a generic hardware-cache event it counts on more than one way
+# ("L1-icache-load-misses [cpu]" in the data1 guest's -A -I output, not in its plain output).
+STAT_PMU = re.compile(r" \[[a-z0-9_]+\]$")
+
+
+def stat_event(name):
+    """The event perf stat prints as `name`, without a STAT_PMU suffix."""
+    return STAT_PMU.sub("", name)
+
+
 def parse_stat(text):
-    """perf stat -A -I <ms> -x , output: {cpu: {event: [(seconds since its start, count or None, why None,
-    percent of the interval it was counted)]}}, each list in time order (an interval ends at its time,
+    """perf stat -A -I <ms> -x , output: {cpu: {event (stat_event()): [(seconds since its start, count or None,
+    why None, percent of the interval it was counted)]}}, each list in time order (an interval ends at its time,
     begins at the one before or at 0; below 100 percent perf multiplexed the counter and scaled its count)."""
     found = {}
     for line in text.splitlines():
@@ -313,7 +329,8 @@ def parse_stat(text):
         fields = line.split(",")
         require(len(fields) >= 7 and re.fullmatch(r"CPU\d+", fields[1]),
                 f"perf stat: not an -A -I -x , row: {line[:200]!r}")
-        time, cpu, value, event, share = float(fields[0]), int(fields[1][3:]), fields[2], fields[4], float(fields[6])
+        time, cpu, value, share = float(fields[0]), int(fields[1][3:]), fields[2], float(fields[6])
+        event = stat_event(fields[4])
         count, why = (int(value), None) if re.fullmatch(r"\d+", value) else (None, value)
         found.setdefault(cpu, {}).setdefault(event, []).append((time, count, why, share))
     require(found, "perf stat: no counts")
@@ -466,6 +483,23 @@ def build(case_dir, top=8, window=None):
         if stack == "ntcp":
             row["shim"] = shims.get(str(owner))
         owners[str(owner)] = row
+    misses = perf.get("misses")
+    if misses:
+        # --profile-counters misses: every owner's counters counted, none multiplexed (the guest checked each
+        # interval; this checks those inside the loop again)
+        for owner, row in owners.items():
+            for event in perf["counters"]:
+                require("count" in row[event], f"owner {owner} (CPU {row['cpu']}): perf stat did not count {event} "
+                        f"in the load loop: {row[event].get('unavailable')}")
+                require("multiplexed" not in row[event], f"owner {owner} (CPU {row['cpu']}): perf stat multiplexed "
+                        f"{event} (counted {row[event].get('multiplexed')}% of an interval)")
+        misses = dict(events=misses["events"], substitutions=misses["substitutions"],
+                      stat_seconds=misses["stat_seconds"], intervals=min(row[e]["intervals"] for row in owners.values()
+                                                                        for e in perf["counters"]),
+                      sampled=dict(cpu=misses["cpu"], events=list(misses["totals"]), totals=misses["totals"],
+                                   frequency=misses["frequency"], record_seconds=misses["record_seconds"],
+                                   report=str(directory / misses["files"]["misses_report"]),
+                                   data=str(directory / misses["files"]["misses_data"])))
     build_record = case.get("build") or {}
     return dict(case=case["name"], stack=stack, build_type=build_record.get("requested"),
                 profile_point=f"{profile['workload']}:{profile['point']}", window=profile["window"],
@@ -481,6 +515,7 @@ def build(case_dir, top=8, window=None):
                 objects=str(files["objects"]), rerun=perf["rerun"]),
                 resolution=dict(resolution(report["rows"]), **perf["checks"]),
                 threads=threads["threads"], owners=owners, groups=groups, unclassified=unclassified,
+                **({} if misses is None else dict(misses=misses)),
                 notes=["groups by symbol name and shared object (no DWARF line tables in a release build)",
                        f"self samples of a bounded record ({perf['record_seconds']} s inside the load loop); call "
                        f"graphs on demand: in {directory}, {perf['rerun']}",
@@ -491,6 +526,13 @@ def build(case_dir, top=8, window=None):
                        "owner's requests per second of the loop"]
                 + ([f"FALLBACK: the guest had no hardware PMU (no {pmu['device']}): samples are cpu-clock "
                     "(hrtimer) ticks, not cycles, and the counters are unavailable"] if fallback else [])
+                + ([f"misses (--profile-counters misses): perf stat counted every counter on every owner over the "
+                    f"window's first {misses['stat_seconds']} s ({misses['intervals']} whole intervals in the load "
+                    f"loop), each 100% of every interval; then a record sampled the misses per symbol on every "
+                    f"owner's CPU (no counter shared with perf stat): {misses['sampled']['report']} is CPU "
+                    f"{misses['sampled']['cpu']}'s"] if misses else [])
+                + [f"SUBSTITUTED: the guest's PMU does not support {event}; counted as {counted} instead"
+                   for event, counted in (misses or {}).get("substitutions", {}).items()]
                 + (["IX requests per owner are an ESTIMATE: completed x the owner's share of accepted connections"]
                    if stack == "ix" else
                    ["ntcp requests per owner are its own-flow frames received (requests and their ACKs alike)",
@@ -537,6 +579,18 @@ def text(result):
                 f"{e}: {row[e].get('unavailable')}" for e in ("instructions", "cycles") if "unavailable" in row[e])
             lines.append(f"    {owner:>5}  {row['cpu']:>3}  counters unavailable ({why}); requests {row['requests']} "
                          f"({row['basis']})")
+    misses = result.get("misses")
+    if misses:
+        names = [event["counted"] for event in misses["events"]]
+        lines.append("    misses per request (perf stat, not multiplexed): owner  cpu  " + "  ".join(
+            f"{event['counted']}" + (f" (for {event['event']})" if event["substitute"] else "")
+            for event in misses["events"]))
+        for owner, row in result["owners"].items():
+            lines.append(f"    {owner:>5}  {row['cpu']:>3}  " + "  ".join(
+                f"{name}={row.get(f'{name}_per_request')}" for name in names))
+        sampled = misses["sampled"]
+        lines.append(f"    misses per symbol: CPU {sampled['cpu']}'s samples of {', '.join(sampled['events'])} "
+                     f"({sampled['record_seconds']} s at {sampled['frequency']} Hz each) in {sampled['report']}")
     shims = [(owner, row["shim"]) for owner, row in result["owners"].items() if "shim" in row]
     if shims:
         lines.append("    owner  shim run_ns      spin_ns         wait_ns         work_ns         spin share")

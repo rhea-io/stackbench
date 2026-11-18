@@ -30,7 +30,8 @@ this phase. It
      phase and its checks, before stop, and writes OUT/measure.json; with a
      profile point (case["profile_point"]) its load's profile window gets perf
      on the owners (profile_window(), profiling.WindowProfile: owner PROFILE_OWNER's
-     CPU sampled, every owner's counted) into OUT/case/profile/<window>/;
+     CPU sampled, every owner's counted; with case["profile_counters"] the misses too)
+     into OUT/case/profile/<window>/;
   5. cleans up, bounded and verified: processes, namespaces, Caladan's modules,
      hugepage files and mounts, kernel settings (sysctls of a flamegraph).
 Results: OUT/guest/case.json (this phase's record) and logs, OUT/case/ (the
@@ -38,7 +39,8 @@ plugin's files for cases/<name>/), OUT/top/ (the plugin's files for --out),
 OUT/measure.json (a measured case's windows, the plugin's results, the variant's build
 record, the spec's case "build", and its "diagnostic" (stacks.DIAGNOSTICS, None: none):
 measurements of different build types or diagnostics are never compared; a case with a
-profile point names it as "profile_point", there and in case.json). A case of a
+profile point names it as "profile_point", there and in case.json, and its counters beyond
+instructions and cycles (--profile-counters) as "profile_counters"). A case of a
 diagnostic configures its stack as the diagnostic says (stacks.native.configure) and its
 case.json names it.
 """
@@ -336,8 +338,9 @@ class CaseRunner:
         self.record = dict(name=self.case["name"], kind=self.kind, stack=self.stack, owners=self.case["owners"],
                            native_owners=self.case["native_owners"], diagnostic=self.diagnostic, passed=False,
                            problems=[], steps={})
-        if self.case.get("profile_point"):
-            self.record["profile_point"] = self.case["profile_point"]
+        for key in ("profile_point", "profile_counters"):
+            if self.case.get(key):
+                self.record[key] = self.case[key]
         if self.site is not None:
             self.record["site"] = self.site["site"]
         limitations = stacks.known_limitations(self.stack, self.diagnostic)
@@ -745,7 +748,7 @@ class CaseRunner:
             finally:
                 save(self.out / "measure.json", dict(build=self.case.get("build"), diagnostic=self.diagnostic,
                                                      windows=self.windows, results=self.results)
-                     | ({"profile_point": self.case["profile_point"]} if self.case.get("profile_point") else {}))
+                     | {key: self.case[key] for key in ("profile_point", "profile_counters") if self.case.get(key)})
         if self.ctx.native.get("status"):
             self.step("snapshot", self.counter_snapshot)
         problems += self.step("stop", self.plugin.stop, self.ctx) or []
@@ -871,7 +874,8 @@ class CaseRunner:
         choose = self.ctx.profile_owner
         profile = profiling.WindowProfile(self.system, self.ctx.cpus["observer"], self.ctx.cpus["target"],
                                           None if choose else PROFILE_OWNER, self.out / "case" / place,
-                                          self.work / "profiles" / name, binary.name, binary, place, choose=choose)
+                                          self.work / "profiles" / name, binary.name, binary, place, choose=choose,
+                                          counters=self.case.get("profile_counters"))
         return profile.start()
 
     def wait(self, proc, seconds):
