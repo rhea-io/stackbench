@@ -33,7 +33,15 @@
 //! connection's output is reserved), Connection::raised (lib.rs:68-87) and
 //! readiness (lib.rs:1642-1644), which share one readable predicate with no
 //! term for a reservation since c151, and Network::drive (driver.rs:94: a
-//! drive with `budget.receive` 0 receives nothing).
+//! drive with `budget.receive` 0 receives nothing). An accept is the same:
+//! ntcp installs the connection with a read armed and refreshes it
+//! (ntcp-native a78a47c8 lib.rs:1319, 1620-1621), so data or a FIN that
+//! came before the accept, in a full drive whose drain could not name the
+//! connection yet, raises Readable as the accept returns. That is the
+//! accept's own, no arrival: an EPOLLET registration learns of the data by
+//! its EPOLL_CTL_ADD poll, as Linux's ep_insert polls, and the probe has
+//! no tick of its frames (residence.rs: no pickup). The first drain after
+//! an accept also runs before the next full drive.
 //!
 //! Push. Where Linux's sendmsg ends in tcp_push, the owner pushes the
 //! connection (ntcp's `Network::push`, since aa41627): once at the end of
@@ -219,8 +227,8 @@ struct Socket {
     /// Pending SO_ERROR (positive errno), 0 for none.
     error: i32,
     /// The number of the drain after this socket's last read that did not
-    /// find it empty (0: none): a Readable that drain hands out is the
-    /// read's own.
+    /// find it empty, or after its accept (0: none): a Readable that drain
+    /// hands out is the read's or the accept's own.
     read_drain: u64,
     /// A read returned the end of the stream.
     eof: bool,
@@ -957,8 +965,8 @@ pub struct Owner {
     call_slices: Scratch,
     /// The IoSlices a vectored write hands ntcp.
     vectored: Scratch,
-    /// A read since the last drain did not find its socket empty: drain
-    /// before the next full drive.
+    /// A read since the last drain did not find its socket empty, or an
+    /// accept: drain before the next full drive.
     read_left: bool,
     /// A full drive ran whose events no drain has handed out yet (one that
     /// reported none pending without a probe left nothing to hand out).
@@ -1873,6 +1881,11 @@ impl Owner {
         self.shim.send_locks += u64::from(locked.0.is_some());
         self.shim.receive_locks += u64::from(locked.1.is_some());
         self.connections.insert(id, new);
+        // What came before the accept is readable at once: ntcp queued the
+        // accept's own Readable for it, which the next drain hands out,
+        // before the next full drive (module docs).
+        self.socket_mut(new)?.read_drain = self.drains + 1;
+        self.read_left = true;
         Ok((new as i32, peer))
     }
 

@@ -3502,6 +3502,110 @@ mod tests {
     }
 
     #[test]
+    fn an_accepts_readable_for_data_that_came_before_it_is_its_own_no_arrival() {
+        // ntcp installs an accepted connection with a read armed, so data
+        // that came before the accept raises Readable as accept returns
+        // (c194). It is the accept's own: no arrival to count as one a
+        // flush drive raised, nor a pickup, whether the next drain runs
+        // early for another socket's read or after a full drive.
+        let mut relay = Relay::new(ROOM);
+        let listener = listening(&mut relay, 7000);
+        let (client_a, a) = relay.connect(listener, 7000);
+        let told = std::rc::Rc::new(std::cell::RefCell::new(Told::default()));
+        relay.server.set_probe(Box::new(Arrivals(told.clone())));
+        // A client connection whose byte the server received before it
+        // accepted the connection.
+        let waiting = |relay: &mut Relay, byte: &[u8]| {
+            let fd = relay
+                .client
+                .socket_create(libc::AF_INET, STREAM, 0)
+                .unwrap();
+            assert_eq!(
+                relay.client.connect(fd, SocketAddrV4::new(SERVER, 7000)),
+                Err(libc::EINPROGRESS)
+            );
+            for _ in 0..1000 {
+                relay.step();
+                match relay.client.write(fd, &[byte]) {
+                    Ok(1) => break,
+                    other => assert_eq!(other, Err(libc::EAGAIN)),
+                }
+            }
+            for _ in 0..5 {
+                relay.step();
+            }
+            fd
+        };
+        let edge = (libc::EPOLLIN | libc::EPOLLET) as u32;
+        let accept_edge = |relay: &mut Relay, data: u64| {
+            let (fd, _) = relay.server.accept(listener, libc::SOCK_NONBLOCK).unwrap();
+            relay
+                .server
+                .epoll_ctl(
+                    relay.server_epoll,
+                    libc::EPOLL_CTL_ADD,
+                    fd,
+                    Some((edge, data)),
+                )
+                .unwrap();
+            fd
+        };
+        let mut one = [0u8; 1];
+        // An accept after a read that left something: the next drain runs
+        // before the next full drive, for the read's own Readable, and
+        // hands out the accept's too.
+        assert_eq!(relay.client.write(client_a, &[b"ab"]), Ok(2));
+        let client_b = waiting(&mut relay, b"b");
+        assert_eq!(told.borrow().arrivals.len(), 1);
+        assert_eq!(relay.server.read(a, &mut [&mut one]), Ok(1));
+        let b = accept_edge(&mut relay, 2);
+        // Its EPOLL_CTL_ADD poll reports the byte, once.
+        let ready = relay.server.epoll_wait(relay.server_epoll, 8, 0).unwrap();
+        assert_eq!(ready, [(libc::EPOLLIN as u32, 2)]);
+        assert_eq!(relay.server.shim().readable_after_flush_only, 0);
+        // An accept with nothing read since the last drain: the next drain
+        // follows a full drive, whose tick is not the byte's.
+        let c = {
+            let _client_c = waiting(&mut relay, b"c");
+            accept_edge(&mut relay, 3)
+        };
+        let ready = relay.server.epoll_wait(relay.server_epoll, 8, 0).unwrap();
+        assert_eq!(ready, [(libc::EPOLLIN as u32, 3)]);
+        assert!(
+            relay
+                .server
+                .epoll_wait(relay.server_epoll, 8, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            told.borrow().arrivals.len(),
+            1,
+            "{:?}",
+            told.borrow().arrivals
+        );
+        assert_eq!(relay.server.shim().readable_after_flush_only, 0);
+        for (fd, byte) in [(b, b"b"), (c, b"c")] {
+            assert_eq!(relay.server.read(fd, &mut [&mut one]), Ok(1));
+            assert_eq!(&one, byte);
+        }
+        // A later byte is an arrival, with the tick of the full drive that
+        // received it.
+        assert_eq!(relay.client.write(client_b, &[b"d"]), Ok(1));
+        for _ in 0..20 {
+            if told.borrow().arrivals.len() >= 2 {
+                break;
+            }
+            relay.step();
+        }
+        let told = told.borrow();
+        assert_eq!(told.arrivals.len(), 2, "{:?}", told.arrivals);
+        assert_eq!(told.arrivals[1].0, relay.server.connection_of(b));
+        assert!(told.full.contains(&told.arrivals[1].1));
+        assert_eq!(relay.server.shim().readable_after_flush_only, 0);
+    }
+
+    #[test]
     fn an_arrivals_readable_a_flush_drive_raised_wakes_but_is_no_pickup_and_is_counted() {
         let hooks = Rc::new(RefCell::new(Hooks::default()));
         let mut relay = Relay::hooked(ROOM, hooks.clone());
