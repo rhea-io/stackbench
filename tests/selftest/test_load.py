@@ -1427,6 +1427,17 @@ class SweepTest(unittest.TestCase):
                          [("a", "fixed", 2), ("b", "fixed", 2)])
         self.assertEqual(self.results["settings"]["points"], "fixed")
 
+    def test_the_fixed_rate_points_alone_of_the_workloads_named_only(self):
+        # c200: a fixed rate for b alone runs b's point alone; a, without a rate, has none (no warmup of it)
+        self.ctx.config["measure"] = load.settings(2, dict(b=300.0), connections=42, points="fixed")
+        self.assertEqual(self.sweep(), [])
+        self.assertEqual([run[0] for run in self.runs],
+                         [f"b-poisson-44-fixed-only-{phase}" for phase in ("warmup", "r1-window", "r2-window")])
+        self.assertEqual([(p["window"], p["offered_rate"]) for p in self.results["points"]],
+                         [("b-poisson-44-fixed-only-r1", 300.0), ("b-poisson-44-fixed-only-r2", 300.0)])
+        self.assertEqual([(e["workload"], e["n"]) for e in self.results["summary"]], [("b", 2)])
+        self.assertEqual((self.results["deviations"], self.results["problems"]), ([], []))
+
     def hwstamp(self, settings, fail=()):
         """A fake hwstamp_ctl whose interface's setting starts at `settings` (tx_type, rx_filter), as
         bounded() of its calls: those of `fail` exit 1."""

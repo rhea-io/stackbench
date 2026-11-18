@@ -36,8 +36,8 @@ fixed-rate point that many connections instead of its sizing's, rounded up to
 whole connections per load thread (forced_sizing(): its sizing records the
 Little's-law sizing beside them as `little` and `short` where they are fewer;
 a short one is a deviation of kind "sizing", not a problem). Its `points`
-"fixed" (which needs both) runs those fixed-rate points alone: no closed loop
-and no case-peak Poisson point, so no Little's-law sizing (`little` None, with
+"fixed" (which needs both) runs those fixed-rate points alone, of the workloads
+that have a fixed rate only: no closed loop and no case-peak Poisson point, so no Little's-law sizing (`little` None, with
 `little_unknown` saying why) and windows ending in FIXED_ONLY_SUFFIX. Its
 `client_timestamps` (a labelled diagnostic, never compared with other runs)
 has Xylem take each latency from kernel ("kernel") or client-NIC ("hardware")
@@ -1166,7 +1166,9 @@ class Sweep:
         closed = []
         fixed = next(c for p, c in SWEEP if p == POISSON)
         if self.settings.get("points") == FIXED:
-            self.point(workload, closed, POISSON, fixed, FIXED)
+            # a workload without a fixed rate has no point of its own then (seconds() counts `fixed` alone)
+            if workload.name in self.settings["open_loop_rps"]:
+                self.point(workload, closed, POISSON, fixed, FIXED)
         else:
             for policy, concurrency in sweep_points(self.closed):
                 self.point(workload, closed, policy, concurrency, None if policy == CLOSED_LOOP else CASE_PEAK)
