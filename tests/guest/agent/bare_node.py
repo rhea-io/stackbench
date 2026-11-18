@@ -26,10 +26,17 @@ it back to its driver at cleanup with its addresses, refusing loud if the netdev
 as it was.
 
 What the case changes on either node it records first and sets back at cleanup: the server
-port's channels and IRQ affinities (Linux), its driver (vfio-pci), the client port's channels,
-offloads and IRQ affinities, the hugepages a DPDK stack needs on the port's NUMA node (sysfs, at
+port's channels, IRQ affinities and XPS (Linux), its driver (vfio-pci), the client port's channels,
+offloads, IRQ affinities and XPS, the hugepages a DPDK stack needs on the port's NUMA node (sysfs, at
 run time). Each case records both nodes' host facts (remote.host_facts()) and a `top -H` snapshot
 of each at its start.
+
+Each kernel port a case uses has its queues aligned (align_server_queues(), remote.setup_port()):
+queue pair q's IRQ on the CPU of the owner or load thread that uses it (the server's owner CPU
+q, the client's load CPU q) and tx-q's XPS on that same CPU (and rx-q), checked as read back
+and recorded as the case's queue_map. A reply then leaves on the queue whose RX interrupts its
+own CPU, where a NIC that steers a flow's RX after its TX (i40e's Flow Director ATR, on by the
+driver's default, recorded only) brings the flow back.
 """
 import json
 import os
@@ -138,10 +145,7 @@ def identify(system, site, client):
 def client_cores(site):
     """The client node's roles of remote.topology(): (cores, others)."""
     client = site["client"]
-    others = dict(observer=[client["observer_cpu"]])
-    if client["irq_cpus"] != client["load_cpus"]:
-        others["irq"] = list(client["irq_cpus"])
-    return dict(load=list(client["load_cpus"])), others
+    return dict(load=list(client["load_cpus"])), dict(observer=[client["observer_cpu"]])
 
 
 def topology(system, site, client):
@@ -194,9 +198,38 @@ def pin_server_irqs(system, site, cpus):
                                                                     server["interface"]))
 
 
+def align_server_queues(system, site, interface, cpus):
+    """A Linux case's server port: one queue pair per owner CPU of `cpus` (set_server_channels()), pair q's IRQ
+    pinned to cpus[q] (pin_server_irqs()) and tx-q's XPS on that CPU and rx-q (remote.set_xps()), checked as
+    read back (remote.check_alignment()). The XPS it had is recorded before the channels change (a driver sets
+    its own XPS when they do) and set back after them at cleanup, each queue read back. Returns the channels,
+    the IRQs, the XPS before and the queue map."""
+    node, server = LocalNode(system), site["server"]
+    remote.check_port(interface, server["interface"])
+    before = remote.xps_state(node, interface)
+
+    def restore():
+        errors = remote.restore_xps(node, interface, server["interface"], before)
+        require(not errors, f"server XPS not restored: {errors}")
+    system.restorers.append(("server XPS", restore))
+    counts = set_server_channels(system, site, interface, len(cpus))
+    irqs = pin_server_irqs(system, site, cpus)
+    remote.set_xps(node, interface, server["interface"], cpus)
+    queues = remote.check_alignment(remote.queue_map(node, server["pci"], interface, site["nic"]["driver"]), cpus,
+                                    f"the server port {interface}")
+    return dict(channels=counts, irqs=irqs, xps_before=before, queues=queues)
+
+
+def server_queues(system, site):
+    """The server port's queue map now (remote.queue_map())."""
+    server = site["server"]
+    return remote.queue_map(LocalNode(system), server["pci"], server["interface"], site["nic"]["driver"])
+
+
 def setup_client(system, client, site, offloads, control):
-    """The client port's queues (one per IRQ CPU), offloads and IRQs (remote.setup_port()), its control route
-    checked first, all set back at cleanup."""
+    """The client port's queues (one per load CPU, the site's irq_cpus), offloads, IRQs and XPS
+    (remote.setup_port(), which sets back a setup that fails), its control route checked first, all set back
+    at cleanup."""
     cpus = list(site["client"]["irq_cpus"])
     state = client.json("setup", "--pci", client.port["pci"], "--interface", client.port["interface"], "--driver",
                         client.port["driver"], "--queues", len(cpus), "--irq-cpus", stacks.cpu_list(cpus),
@@ -440,6 +473,6 @@ def load_pids(threads):
     return {row["pid"] for row in threads if row["pid"] == row["tid"] and row["comm"].startswith("xylem")}
 
 
-__all__ = ["Client", "bind_vfio", "check_eal", "check_routes", "facts", "foreign", "identify", "interface_address",
-           "load_pids", "pin_server_irqs", "reserve_hugepages", "set_server_channels", "setup_client",
-           "siblings", "started_problems", "topology"]
+__all__ = ["Client", "align_server_queues", "bind_vfio", "check_eal", "check_routes", "facts", "foreign", "identify",
+           "interface_address", "load_pids", "pin_server_irqs", "reserve_hugepages", "server_queues",
+           "set_server_channels", "setup_client", "siblings", "started_problems", "topology"]

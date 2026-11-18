@@ -394,9 +394,11 @@ class CaseRunner:
 
     def bare_network(self, ports):
         """A bare-metal site's ports: the server port keeps its kernel address (the site's; checked) and
-        offloads; a Linux case gets queues = owners and their completion IRQs pinned one per owner CPU;
-        the client port gets one queue per IRQ CPU of the site, CLIENT_OFFLOADS off and its IRQs on those
-        CPUs (bare_node.setup_client()); the client reaches the server's address before any stack starts.
+        offloads; a Linux case gets queues = owners, their completion IRQs pinned one per owner CPU and each
+        TX queue's XPS on its pair's IRQ CPU (bare_node.align_server_queues()); the client port gets one queue
+        per load CPU of the site, CLIENT_OFFLOADS off and its IRQs and XPS likewise on those CPUs
+        (bare_node.setup_client()); the queue map of each, as read back, is the record's queue_map; the client
+        reaches the server's address before any stack starts.
         Each change is set back at cleanup. A DPDK stack's server takes a bifurcated PF's traffic from
         the kernel only while it runs; a port the kernel cannot share is bound to vfio-pci later, in
         the platform step (bare_node.bind_vfio())."""
@@ -405,16 +407,20 @@ class CaseRunner:
         found = bare_node.interface_address(self.system, server)
         require(found == [address], f"{server} has the kernel addresses {found}, not [{address}]")
         cpus = stacks.roles(self.stack, self.case["native_owners"], site)
+        queues = self.record["queue_map"] = {}
         if self.stack == "linux":
-            self.record["server_channels"] = bare_node.set_server_channels(self.system, site, server,
-                                                                      self.case["native_owners"])
-            irqs = bare_node.pin_server_irqs(self.system, site, cpus["target"])
+            aligned = bare_node.align_server_queues(self.system, site, server, cpus["target"])
+            self.record["server_channels"] = aligned["channels"]
+            irqs = aligned["irqs"]
             self.record["server_irqs"] = dict(cpus=cpus["target"], pinned=irqs["pinned"], before=irqs["before"])
+            self.record["server_xps"] = dict(before=aligned["xps_before"])
+            queues["server"] = aligned["queues"]
         mine, _ = self.client.connection()
         state = bare_node.setup_client(self.system, self.client, site, CLIENT_OFFLOADS, mine)
         self.record["client_irqs"] = {"cpus": list(site["client"]["irq_cpus"]), "pinned": state["pinned"],
                                       "async": state["async_irqs"]}
         self.record["client_port"] = dict(before=state["before"], control_route=state["control_route"])
+        queues["client"] = state["queues"]
         end = time.monotonic() + REACHABLE_SECONDS
         ping = self.client.wrap(["ping", "-c", "2", "-W", "2", self.net["server"]])
         while self.system.status(ping, "ping", 30) != 0:
@@ -603,6 +609,20 @@ class CaseRunner:
                      if stack_platform.cpu_set(now[irq]) != set(cpus)]
         return problems
 
+    def queues_still_aligned(self, phase):
+        """On a bare-metal site, problems if either port's queue map (IRQ CPUs, XPS) is not as it was set up once
+        `phase` ran: the map then is queue_map's after_<phase>."""
+        if self.site is None:
+            return []
+        queues = self.record["queue_map"]
+        after = dict(client=self.client.json("queues", "--pci", self.client.port["pci"], "--interface",
+                                             self.client.port["interface"], "--driver", self.client.port["driver"]))
+        if "server" in queues:
+            after["server"] = bare_node.server_queues(self.system, self.site)
+        queues[f"after_{phase}"] = after
+        return [f"the {role} port's queue map changed during the {phase} phase: {queues[role]} -> {rows}"
+                for role, rows in after.items() if rows != queues[role]]
+
     def server_ready(self):
         """Whether the server serves: every owner listens on the plugin's ports, as
         far as the stack's status file tells (stacks.native.unserved), and the
@@ -706,7 +726,7 @@ class CaseRunner:
         with SocketSampler(self.system, lambda: self.ctx.server.proc) as sampler:
             result = self.step("client", self.plugin.client, self.ctx)
         after = self.counters()
-        problems = self.irqs_still_pinned()
+        problems = self.irqs_still_pinned() + self.queues_still_aligned("client")
         delta = {key: after[key] - before[key] for key in COUNTERS}
         self.record["client_vf"] = dict(before=before, after=after, delta=delta)
         self.record["server_kernel_inet_sockets"] = sampler.maximum
@@ -721,6 +741,7 @@ class CaseRunner:
         if self.case.get("measure"):
             try:
                 problems += self.step("measure", self.plugin.measure, self.ctx) or []
+                problems += self.queues_still_aligned("measure")
             finally:
                 save(self.out / "measure.json", dict(build=self.case.get("build"), diagnostic=self.diagnostic,
                                                      windows=self.windows, results=self.results)

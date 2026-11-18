@@ -21,7 +21,7 @@ NIC's kernel driver, one of stacks.NICS), dpdk (how DPDK takes the port: NICS[dr
 (the link's speed as ethtool shows it on the nodes, checked each case)}, server: {PORT, owner_cpus
 (one per physical core on the port's NUMA node; a case of N owners takes the first N), observer_cpu},
 client: {PORT, load_cpus (likewise), irq_cpus (the client port's queues, one IRQ each: the load CPUs
-themselves, or CPUs on none of their cores), observer_cpu, ssh (the server node's ssh words to reach
+themselves, each queue's IRQ and XPS on the load CPU that uses it, bare_node.py), observer_cpu, ssh (the server node's ssh words to reach
 the client node, after the site tools' ssh)}, nodes: {server, client: {ssh: this host's ssh words up
 to the node, store: the nix copy store URI, ssh_options: NIX_SSHOPTS, measure: the node's measure lock
 wrapper, gcroots and nix_store (where and with which nix-store every copied root becomes a GC root of the
@@ -155,10 +155,10 @@ def load_site(path):
             f"{path}: {len(site['server']['owner_cpus'])} owner CPUs for up to {max(stacks.REQUESTABLE)} owners")
     client = site["client"]
     check_cpus(path, "client", client.get("irq_cpus"), "irq_cpus")
-    require(client["irq_cpus"] == client["load_cpus"] or not set(client["irq_cpus"]) & set(client["load_cpus"]),
-            f"{path}: client irq_cpus {client['irq_cpus']} are neither the load CPUs nor apart from them")
-    require(client["observer_cpu"] not in client["irq_cpus"] or client["irq_cpus"] != client["load_cpus"],
-            f"{path}: client observer_cpu {client['observer_cpu']} is an IRQ CPU")
+    # IRQ CPUs apart from the load's leave a load thread's TX queue (XPS) on another CPU than its RX IRQ (c199)
+    require(client["irq_cpus"] == client["load_cpus"],
+            f"{path}: client irq_cpus {client['irq_cpus']} are not the load CPUs {client['load_cpus']}: each client "
+            "queue's IRQ and XPS go to the load CPU that uses it")
     words = client.get("ssh")
     require(isinstance(words, list) and words and all(type(w) is str and w for w in words),
             f"{path}: client ssh {words!r} (the server node's ssh words to the client node)")
@@ -412,10 +412,12 @@ def bare_record(plan_case, case, site, timeouts, spec):
 
 
 def merge_guest(record, guest, measure):
-    """The case phase's record into case.json, as matrix.merge_guest does without VFs."""
+    """The case phase's record into case.json, as matrix.merge_guest does without VFs, with both ports' queue maps
+    (bare_node.py: per queue pair its IRQ CPUs and XPS, as set up and after each phase)."""
     record["guest"] = dict(kernel=(guest.get("guest") or {}).get("kernel"), boot_id=None)
     ports = guest.get("ports") or {}
     record["server_port"], record["client_port"] = ports.get("server"), ports.get("client")
+    record["queue_map"] = guest.get("queue_map")
     delta = (guest.get("client_vf") or {}).get("delta")
     if delta and record["client_port"] is not None:
         record["client_port"] = dict(record["client_port"], **delta)

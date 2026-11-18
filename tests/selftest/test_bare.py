@@ -16,6 +16,7 @@ from unittest import mock
 from selftest.support import GUEST_MEMINFO, interrupts
 import selftest.support  # noqa: F401  (paths)
 import bare_node
+import case as guest_case
 import observe as guest_observe
 import process as guest_process
 import remote
@@ -36,7 +37,7 @@ SITE = dict(site="c220g5", prefix=24, root="/tmp/stackbench-c220g5", irqbalance=
             nic=dict(driver="i40e", dpdk="vfio-pci", speed_mbps=10000),
             server=dict(NODE, address="10.10.1.2", mac="3c:fd:fe:b0:f1:18", firmware="5.05", owner_cpus=[2, 4, 6, 8], observer_cpu=10),
             client=dict(NODE, address="10.10.1.1", mac="3c:fd:fe:b0:f1:ec", firmware="8.50", load_cpus=[2, 4, 6, 8, 10, 12],
-                        irq_cpus=[14, 16], observer_cpu=18, ssh=["-i", "/users/minhuw/.ssh/c220", "minhuw@10.0.0.1"]),
+                        irq_cpus=[2, 4, 6, 8, 10, 12], observer_cpu=18, ssh=["-i", "/users/minhuw/.ssh/c220", "minhuw@10.0.0.1"]),
             notes=["server FW 5.05, below DPDK's validated 9.56"],
             nodes=dict(server=dict(NODE_ACCESS, ssh=["ssh", "-F", "cfg", "node-1"], store="ssh-ng://node-1",
                                    agent_identity="/home/x/id_ed25519"),
@@ -257,12 +258,15 @@ class PortGuardTest(unittest.TestCase):
 
 
 class FakeEthtool(remote.Node):
-    """A node whose ethtool keeps the port's channels and offloads, with the port's IRQs in /proc."""
+    """A node whose ethtool keeps the port's channels and offloads, with the port's IRQs in /proc and its queues in
+    sysfs: each change of the channels makes as many rx-/tx- queue pairs, tx-q's XPS on CPU q (as i40e sets it) and
+    on no RX queue."""
 
-    def __init__(self, root, irqs):
+    def __init__(self, root, irqs, channels=32):
         super().__init__(root, self.respond)
-        self.channels, self.features, self.calls = 32, dict(tso="on", gso="on", gro="on", tx="on"), []
-        root = Path(root)
+        self.channels, self.features, self.calls = channels, dict(tso="on", gso="on", gro="on", tx="on"), []
+        self.refuse = set()
+        root = self.root
         names = remote.stack_platform.OFFLOAD_FEATURES
         self.names = {value: key for key, value in names.items()}
         (root / "proc").mkdir(parents=True)
@@ -272,6 +276,23 @@ class FakeEthtool(remote.Node):
             (root / f"sys/bus/pci/devices/{PCI}/msi_irqs/{irq}").write_text("msix\n")
             (root / f"proc/irq/{irq}").mkdir(parents=True)
             (root / f"proc/irq/{irq}/smp_affinity_list").write_text("0-31\n")
+        self.make_queues()
+
+    def make_queues(self):
+        base = self.root / f"sys/class/net/{PORT}/queues"
+        if base.exists():
+            shutil.rmtree(base)
+        for queue in range(self.channels):
+            (base / f"rx-{queue}").mkdir(parents=True)
+            (base / f"tx-{queue}").mkdir(parents=True)
+            (base / f"tx-{queue}/xps_cpus").write_text(remote.mask_text([queue]) + "\n")
+            (base / f"tx-{queue}/xps_rxqs").write_text("00000000\n")
+
+    def xps(self):
+        """Each tx queue's (CPUs, RX queues) as sysfs holds them."""
+        base = self.root / f"sys/class/net/{PORT}/queues"
+        return {int(entry.name[3:]): tuple(remote.mask_bits((entry / name).read_text()) for name in remote.XPS_FILES)
+                for entry in base.iterdir() if entry.name.startswith("tx-")}
 
     def respond(self, argv, seconds):
         self.calls.append(argv)
@@ -280,7 +301,10 @@ class FakeEthtool(remote.Node):
             return f"Channel parameters for {PORT}:\nPre-set maximums:\nCombined:\t63\nCurrent hardware settings:\n" \
                    f"Combined:\t{self.channels}\n"
         if argv[1] == "-L":
+            if int(argv[4]) in self.refuse:
+                raise remote.RemoteError(f"ethtool -L {argv[4]} failed")
             self.channels = int(argv[4])
+            self.make_queues()
             return ""
         if argv[1] == "-k":
             names = remote.stack_platform.OFFLOAD_FEATURES
@@ -290,6 +314,46 @@ class FakeEthtool(remote.Node):
             self.features.update(zip(words[::2], words[1::2]))
             return ""
         raise AssertionError(argv)
+
+
+class FakeI40e(FakeEthtool):
+    """FakeEthtool of an i40e port with 40 queue pairs, as c220g5's X710: the misc IRQ 46 and the TxRx IRQs 47 on,
+    one per channel, each named i40e-<interface>-TxRx-<channel> in /proc/interrupts."""
+
+    def __init__(self, root):
+        super().__init__(root, list(range(46, 87)), channels=40)
+        self.write_interrupts()
+
+    def write_interrupts(self):
+        lines = ["           CPU0       CPU1", f" 46:  1  0  IR-PCI-MSIX-{PCI}  0-edge      i40e-{PCI}:misc"]
+        lines += [f" {47 + k}:  5  7  IR-PCI-MSIX-{PCI}  {k + 1}-edge      i40e-{PORT}-TxRx-{k}"
+                  for k in range(self.channels)]
+        (self.root / "proc/interrupts").write_text("\n".join(lines) + "\n")
+
+    def respond(self, argv, seconds):
+        found = super().respond(argv, seconds)
+        if argv[1] == "-L":
+            self.write_interrupts()
+        return found
+
+    def system(self):
+        """The case's System over this node, as bare_node takes it."""
+        return SimpleNamespace(root=self.root, path=self.path, restorers=[],
+                               call=lambda argv, name="command", seconds=30, check=True: self.respond(argv, seconds))
+
+    def affinity(self, irqs):
+        return {irq: (self.root / f"proc/irq/{irq}/smp_affinity_list").read_text().strip() for irq in irqs}
+
+
+def cleanup(system):
+    """System.cleanup()'s restorers: each tried, last first; their errors."""
+    errors = []
+    for name, restore in reversed(system.restorers):
+        try:
+            restore()
+        except Exception as error:
+            errors.append(f"restore {name}: {error}")
+    return errors
 
 
 class ClientPortTest(unittest.TestCase):
@@ -304,11 +368,165 @@ class ClientPortTest(unittest.TestCase):
         affinity = {irq: (root / f"proc/irq/{irq}/smp_affinity_list").read_text().strip() for irq in irqs}
         # completion vector k on CPU k % 3, those beyond the queues too; the async one on all of them
         self.assertEqual(affinity, {154: "1,2,3", 155: "1", 156: "2", 157: "3", 158: "1"})
+        # tx-q's XPS on its pair's IRQ CPU and on rx-q
+        self.assertEqual(node.xps(), {0: ([1], [0]), 1: ([2], [1]), 2: ([3], [2])})
         self.assertEqual(state["before"]["channels"], 32)
         self.assertEqual(state["before"]["irqs"], {str(irq): "0-31" for irq in irqs})
         self.assertEqual(remote.restore_port(node, state["before"], PORT), [])
         self.assertEqual((node.channels, node.features), (32, dict(tso="on", gso="on", gro="on", tx="on")))
         self.assertEqual({(root / f"proc/irq/{irq}/smp_affinity_list").read_text().strip() for irq in irqs}, {"0-31"})
+        self.assertEqual(node.xps(), {q: ([q], []) for q in range(32)})
+
+
+class QueueAlignmentTest(unittest.TestCase):
+    """c199: each queue pair's IRQ and its TX queue's XPS on the CPU of the owner or load thread that uses it."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.node = FakeI40e(self.root)
+        # the c220g5 site's layout: owners on CPUs 1-4, the client's six load CPUs 1-6
+        self.site = dict(SITE, server=dict(SITE["server"], owner_cpus=[1, 2, 3, 4]),
+                         client=dict(SITE["client"], load_cpus=[1, 2, 3, 4, 5, 6], irq_cpus=[1, 2, 3, 4, 5, 6]))
+
+    def test_masks_read_and_write_as_sysfs_prints_them(self):
+        self.assertEqual(remote.mask_text([1]), "00000002")
+        self.assertEqual(remote.mask_text([33, 0]), "00000002,00000001")
+        self.assertEqual(remote.mask_bits("00000000,00000006\n"), [1, 2])
+        self.assertEqual(remote.mask_bits("0"), [])
+        with self.assertRaisesRegex(remote.RemoteError, "unreadable bitmap"):
+            remote.mask_bits("0x2")
+
+    def test_the_server_port_is_aligned_for_1_2_and_4_owners_and_set_back(self):
+        before = self.node.xps()
+        for owners in (1, 2, 4):
+            with self.subTest(owners=owners):
+                cpus = self.site["server"]["owner_cpus"][:owners]
+                system = self.node.system()
+                found = bare_node.align_server_queues(system, self.site, PORT, cpus)
+                self.assertEqual(self.node.channels, owners)
+                self.assertEqual([(row["queue"], row["rx_queue"], row["tx_queue"], row["irq"], row["irq_cpus"],
+                                   row["xps_cpus"], row["xps_rxqs"]) for row in found["queues"]],
+                                 [(q, f"rx-{q}", f"tx-{q}", 47 + q, [cpu], [cpu], [q]) for q, cpu in enumerate(cpus)])
+                self.assertEqual(self.node.xps(), {q: ([cpu], [q]) for q, cpu in enumerate(cpus)})
+                self.assertEqual(found["xps_before"]["0"], dict(xps_cpus="00000001", xps_rxqs="00000000"))
+                self.assertEqual(len(found["xps_before"]), 40)
+                self.assertEqual(remote.alignment_problems(bare_node.server_queues(system, self.site), cpus), [])
+                # XPS is set back last, after the channels the driver reset it with
+                self.assertEqual([name for name, _ in system.restorers], ["server XPS", "server channels",
+                                                                          "server IRQs"])
+                self.assertEqual(cleanup(system), [])
+                self.assertEqual((self.node.channels, self.node.xps()), (40, before))
+
+    def test_the_client_port_is_aligned_on_its_load_cpus_and_set_back(self):
+        cpus = self.site["client"]["load_cpus"]
+        state = remote.setup_port(self.node, PORT, PORT, PCI, len(cpus), cpus, ["tso"], "i40e")
+        self.assertEqual([(row["irq"], row["irq_cpus"], row["xps_cpus"], row["xps_rxqs"]) for row in state["queues"]],
+                         [(47 + q, [cpu], [cpu], [q]) for q, cpu in enumerate(cpus)])
+        self.assertEqual(self.node.affinity([46]), {46: "1,2,3,4,5,6"})
+        self.assertEqual(remote.restore_port(self.node, state["before"], PORT), [])
+        self.assertEqual((self.node.channels, self.node.xps()), (40, {q: ([q], []) for q in range(40)}))
+        self.assertEqual(set(self.node.affinity(range(46, 87)).values()), {"0-31"})
+
+    def test_the_old_off_by_one_is_refused(self):
+        # bare-c220 (addendum B): queue q's IRQ on owner CPU q + 1, its XPS left at the driver's CPU q, CPU 4 on none
+        cpus = self.site["server"]["owner_cpus"]
+        system = self.node.system()
+        bare_node.set_server_channels(system, self.site, PORT, 4)
+        bare_node.pin_server_irqs(system, self.site, cpus)
+        rows = bare_node.server_queues(system, self.site)
+        self.assertEqual([(row["irq_cpus"], row["xps_cpus"]) for row in rows], [([1], [0]), ([2], [1]), ([3], [2]),
+                                                                                ([4], [3])])
+        problems = remote.alignment_problems(rows, cpus)
+        self.assertEqual(len(problems), 8)
+        self.assertIn("queue 0: tx-0 XPS on CPUs [0], not on CPU 1, where its RX IRQ 47 is pinned", problems)
+        self.assertIn("queue 3: tx-3 XPS on RX queues [], not rx-3", problems)
+        with self.assertRaisesRegex(remote.RemoteError, "not aligned on the CPUs \\[1, 2, 3, 4\\]: queue 0: tx-0 XPS"):
+            remote.check_alignment(rows, cpus, "the server port")
+        # and the IRQs the other way round: XPS right, IRQ q on CPU q
+        remote.set_xps(self.node, PORT, PORT, cpus)
+        bare_node.pin_server_irqs(system, self.site, [0, 1, 2, 3])
+        self.assertIn("queue 0: IRQ 47 pinned to CPUs [0], not CPU 1",
+                      remote.alignment_problems(bare_node.server_queues(system, self.site), cpus))
+        self.assertEqual(cleanup(system), [])
+
+    def test_a_queue_count_that_is_not_one_per_cpu_is_refused(self):
+        system = self.node.system()
+        bare_node.set_server_channels(system, self.site, PORT, 2)
+        with self.assertRaisesRegex(remote.RemoteError, r"tx queues \[0, 1\], rx queues \[0, 1\] for the CPUs \[1, 2, 3\]"):
+            remote.set_xps(self.node, PORT, PORT, [1, 2, 3])
+        self.assertIn("queues [0, 1] for the CPUs [1, 2, 3], not one each",
+                      remote.alignment_problems(bare_node.server_queues(system, self.site), [1, 2, 3]))
+        with self.assertRaisesRegex(remote.RemoteError, "refusing to touch"):
+            remote.set_xps(self.node, "eno1", PORT, [1, 2])
+        self.assertEqual(cleanup(system), [])
+
+    def test_a_server_alignment_that_fails_is_set_back_at_cleanup(self):
+        before = self.node.xps()
+        system = self.node.system()
+        with mock.patch.object(remote, "queue_map", return_value=[]), \
+                self.assertRaisesRegex(remote.RemoteError, "the server port enp94s0f0np0's queues are not aligned"):
+            bare_node.align_server_queues(system, self.site, PORT, [1, 2])
+        self.assertEqual(self.node.channels, 2)
+        self.assertEqual(cleanup(system), [])
+        self.assertEqual((self.node.channels, self.node.xps()), (40, before))
+        self.assertEqual(set(self.node.affinity(range(47, 87)).values()), {"0-31"})
+
+    def test_a_client_setup_that_fails_sets_the_port_back_before_it_raises(self):
+        before = self.node.xps()
+        with mock.patch.object(remote, "queue_map", return_value=[]), \
+                self.assertRaisesRegex(remote.RemoteError, r"not aligned .*\(the port was set back\)"):
+            remote.setup_port(self.node, PORT, PORT, PCI, 2, [1, 2], ["tso"], "i40e")
+        self.assertEqual((self.node.channels, self.node.features["tso"], self.node.xps()), (40, "on", before))
+        self.assertEqual(set(self.node.affinity(range(46, 87)).values()), {"0-31"})
+
+    def test_xps_that_cannot_be_set_back_fails_loud(self):
+        system = self.node.system()
+        bare_node.align_server_queues(system, self.site, PORT, [1, 2])
+        self.node.refuse.add(40)
+        errors = cleanup(system)
+        # the channels stay at 2, so tx-2 to tx-39 are not there to take their XPS back
+        self.assertEqual(errors[0], "restore server channels: ethtool -L 40 failed")
+        self.assertEqual(errors[1], "restore server XPS: server XPS not restored: ['38 tx queues are gone (tx-2 to "
+                                    "tx-39; 2 of 40 left): their XPS is not set back']")
+        self.assertEqual(len(errors), 2)
+        # the client's: restore_port returns every queue's error
+        self.node.refuse.clear()
+        self.node.respond(["ethtool", "-L", PORT, "combined", "40"], 30)
+        state = remote.setup_port(self.node, PORT, PORT, PCI, 2, [1, 2], ["tso"], "i40e")
+        self.node.refuse.add(40)
+        errors = remote.restore_port(self.node, state["before"], PORT)
+        self.assertEqual(errors, ["channels: ethtool -L 40 failed",
+                                  "38 tx queues are gone (tx-2 to tx-39; 2 of 40 left): their XPS is not set back"])
+
+    def test_a_queue_map_that_changes_during_a_phase_is_a_problem(self):
+        system = self.node.system()
+        server = bare_node.align_server_queues(system, self.site, PORT, [1, 2])["queues"]
+        client = [dict(row, irq_cpus=[5]) for row in server]
+        answers = [client]
+        runner = SimpleNamespace(site=self.site, system=system, record=dict(queue_map=dict(server=server, client=client)),
+                                 client=SimpleNamespace(port=dict(pci=PCI, interface=PORT, driver="i40e"),
+                                                        json=lambda op, *args: answers[0]))
+        self.assertEqual(guest_case.CaseRunner.queues_still_aligned(runner, "client"), [])
+        self.assertEqual(runner.record["queue_map"]["after_client"], dict(client=client, server=server))
+        # the driver resets tx-1's XPS to its own CPU 1 during the measure phase
+        (self.root / f"sys/class/net/{PORT}/queues/tx-1/xps_cpus").write_text("00000002\n")
+        problems = guest_case.CaseRunner.queues_still_aligned(runner, "measure")
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("the server port's queue map changed during the measure phase"))
+        self.assertEqual(runner.record["queue_map"]["after_measure"]["server"][1]["xps_cpus"], [1])
+        # a guest case has no queue map
+        self.assertEqual(guest_case.CaseRunner.queues_still_aligned(SimpleNamespace(site=None), "client"), [])
+        self.assertEqual(cleanup(system), [])
+
+    def test_the_queues_op_reads_the_map(self):
+        cpus = [1, 2]
+        remote.setup_port(self.node, PORT, PORT, PCI, 2, cpus, ["tso"], "i40e")
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(remote.main(["queues", "--pci", PCI, "--interface", PORT, "--driver", "i40e"], self.node), 0)
+        rows = json.loads(out.getvalue())
+        self.assertEqual(remote.alignment_problems(rows, cpus), [])
+        self.assertEqual([row["irq"] for row in rows], [47, 48])
 
 
 class RemoteRunTest(unittest.TestCase):
@@ -460,6 +678,9 @@ class SiteFileTest(unittest.TestCase):
                             (dict(server=dict(SITE["server"], pci="0000:3b:00.1")), "on the control port's device"),
                             (dict(client=dict(SITE["client"], interface="eno1")), "on the control port's device"),
                             (dict(client=dict(SITE["client"], irq_cpus=[12, 14])), "irq_cpus"),
+                            # c199: IRQ CPUs apart from the load's (the c220g5 site's 7, 8) cannot be aligned
+                            (dict(client=dict(SITE["client"], irq_cpus=[14, 16])), "not the load CPUs"),
+                            (dict(client=dict(SITE["client"], irq_cpus=[2, 4])), "not the load CPUs"),
                             (dict(extra=1), "unknown keys")):
             with self.subTest(why=why), self.assertRaisesRegex(Failure, why):
                 self.load(dict(SITE, **change))
@@ -499,7 +720,7 @@ class SiteFileTest(unittest.TestCase):
         self.assertEqual(spec["site"]["site"], "c220g5")
         self.assertEqual(spec["site"]["nic"], SITE["nic"])
         self.assertEqual(spec["site"]["server"]["control"], CONTROL)
-        self.assertEqual(spec["site"]["client"]["irq_cpus"], [14, 16])
+        self.assertEqual(spec["site"]["client"]["irq_cpus"], [2, 4, 6, 8, 10, 12])
         self.assertEqual(spec["site"]["client"]["ssh"][0], "/nix/store/t/bin/ssh")
         self.assertEqual(spec["site"]["client"]["helper"][-2:], ["/nix/store/a/bin/stackbench-guest", "remote"])
         self.assertEqual(spec["site"]["ssh_client"], "128.105.144.10")
@@ -843,6 +1064,17 @@ class StartedPortTest(unittest.TestCase):
                 found_problems, _ = bare_node.started_problems(system, found, SITE, [7], "", "30")
                 self.assertEqual(len(found_problems), 1)
                 self.assertIn("not all of them", found_problems[0])
+
+
+class MergeGuestTest(unittest.TestCase):
+    def test_the_queue_map_reaches_case_json(self):
+        queues = dict(server=[dict(queue=0, irq=47, irq_cpus=[1], xps_cpus=[1], xps_rxqs=[0])], client=[])
+        record = {}
+        harness_bare.merge_guest(record, dict(passed=True, queue_map=queues), False)
+        self.assertEqual(record["queue_map"], queues)
+        record = {}
+        harness_bare.merge_guest(record, dict(passed=False), False)
+        self.assertIsNone(record["queue_map"])
 
 
 class GuestGateTest(unittest.TestCase):

@@ -17,9 +17,11 @@ Nix tools on PATH:
              NUMA node (nothing is enumerated)
   topology   the CPUs a case uses (topology()): refused unless each of its own CPUs has a physical
              core of its own on the port's NUMA node, CPU 0's core not among them
-  setup      the client port's queues, offloads and IRQ pins (after checking that the node's
-             control route leaves through its control port, not the experiment port), as JSON
-             with what it was before; `restore` sets that back
+  setup      the client port's queues, offloads, IRQ pins and XPS, each TX queue on its pair's
+             IRQ CPU (after checking that the node's control route leaves through its control
+             port, not the experiment port), as JSON with what it was before and the queue map;
+             `restore` sets that back
+  queues     the port's queue map (queue_map(): per queue pair its IRQ CPUs and XPS)
   stats      the port's counters; `affinity` IRQs' affinities; `facts` the node's host facts
   hold       prints "held" and waits until standard input ends (the node's measure lock is
              held by whoever runs it through ~/bin/measure)
@@ -53,6 +55,9 @@ SPOOL = Path("/run/stackbench-remote")
 HEADER = 16
 NSTAT = ("nstat", "-a", "-s", "-z")
 COMMAND_SECONDS = 30
+# A TX queue's XPS files in sysfs (queues/tx-N): the CPUs whose senders take it and, where the kernel has it, the RX
+# queues whose sockets do.
+XPS_FILES = ("xps_cpus", "xps_rxqs")
 # /proc/cpuinfo flags a case records of the node's TSC (host_facts()).
 TSC_FLAGS = ("constant_tsc", "nonstop_tsc", "tsc_known_freq", "rdtscp")
 
@@ -387,26 +392,167 @@ def port_irqs(node, pci):
     return irqs
 
 
+def mask_bits(text):
+    """The bits of a kernel bitmap as sysfs prints it (hex, in comma-separated 32-bit words: '00000000,00000006')."""
+    digits = text.strip().replace(",", "")
+    require(digits and all(c in "0123456789abcdefABCDEF" for c in digits), f"unreadable bitmap {text!r}")
+    value = int(digits, 16)
+    return sorted(bit for bit in range(value.bit_length()) if value >> bit & 1)
+
+
+def mask_text(bits):
+    """A kernel bitmap of `bits` as sysfs takes it (mask_bits()' format)."""
+    digits = format(sum(1 << bit for bit in set(bits)), "x")
+    digits = digits.zfill(-(-len(digits) // 8) * 8)
+    return ",".join(digits[start:start + 8] for start in range(0, len(digits), 8))
+
+
+def port_queues(node, interface, kind):
+    """The port's `kind` ("rx", "tx") queue numbers, from sysfs queues/<kind>-N: 0 to n-1, else refused."""
+    base = node.path(f"/sys/class/net/{interface}/queues")
+    require(base.is_dir(), f"{interface} has no sysfs queues")
+    found = sorted(int(entry.name[len(kind) + 1:]) for entry in base.iterdir() if entry.name.startswith(f"{kind}-"))
+    require(found and found == list(range(len(found))), f"{interface}: {kind} queues {found} are not 0 to n-1")
+    return found
+
+
+def xps_state(node, interface):
+    """Each TX queue's XPS as sysfs prints it: {queue: {xps_cpus: bitmap, xps_rxqs: bitmap}}, xps_rxqs only where
+    the kernel has it; a TX queue without xps_cpus (a kernel without XPS) is refused."""
+    found = {}
+    for queue in port_queues(node, interface, "tx"):
+        base = node.path(f"/sys/class/net/{interface}/queues/tx-{queue}")
+        require((base / "xps_cpus").exists(), f"{interface}: tx-{queue} has no xps_cpus")
+        found[str(queue)] = {name: (base / name).read_text().strip() for name in XPS_FILES if (base / name).exists()}
+    return found
+
+
+def write_mask(path, text):
+    """Writes bitmap `text` to sysfs `path` and reads it back: refused unless it holds the same bits."""
+    path.write_text(f"{text}\n")
+    now = path.read_text().strip()
+    require(mask_bits(now) == mask_bits(text), f"{path} is {now!r} after writing {text!r}")
+
+
+def set_xps(node, interface, configured, cpus):
+    """TX queue q's XPS: CPU cpus[q] alone (xps_cpus) and RX queue q alone (xps_rxqs, where the kernel has it), so a
+    sender on the CPU of queue q's IRQ, or a socket last fed by rx-q, transmits on tx-q, and a NIC that steers a
+    flow's RX after its TX (i40e's Flow Director ATR) brings the flow's RX back to that queue and CPU. Refused
+    unless the port has as many TX and RX queues as `cpus`; each write is read back. Returns xps_state()."""
+    check_port(interface, configured)
+    queues = port_queues(node, interface, "tx")
+    require(len(queues) == len(cpus) and port_queues(node, interface, "rx") == queues,
+            f"{interface}: tx queues {queues}, rx queues {port_queues(node, interface, 'rx')} for the CPUs {list(cpus)}")
+    for queue, cpu in zip(queues, cpus):
+        base = node.path(f"/sys/class/net/{interface}/queues/tx-{queue}")
+        write_mask(base / "xps_cpus", mask_text([cpu]))
+        if (base / "xps_rxqs").exists():
+            write_mask(base / "xps_rxqs", mask_text([queue]))
+    return xps_state(node, interface)
+
+
+def restore_xps(node, interface, configured, before):
+    """Sets each TX queue's XPS back as xps_state() found it (after the channels: a driver may set its own XPS
+    when they change), each written and read back. Returns the errors (each queue is tried)."""
+    check_port(interface, configured)
+    errors, now = [], {str(queue) for queue in port_queues(node, interface, "tx")}
+    gone = sorted(int(queue) for queue in set(before) - now)
+    if gone:
+        errors.append(f"{len(gone)} tx queues are gone (tx-{gone[0]} to tx-{gone[-1]}; {len(now)} of {len(before)} "
+                      "left): their XPS is not set back")
+    for queue, files in before.items():
+        if queue not in now:
+            continue
+        for name, text in files.items():
+            try:
+                write_mask(node.path(f"/sys/class/net/{interface}/queues/tx-{int(queue)}/{name}"), text)
+            except Exception as error:
+                errors.append(f"tx-{queue} {name}: {error}")
+    return errors
+
+
+def queue_map(node, pci, interface, driver):
+    """The port's queue pairs as the node has them: per pair q (rx-q and tx-q, its driver's completion IRQ of
+    channel q, stacks.platform.completion_irqs) the IRQ, the CPUs it is pinned to (smp_affinity_list) and those it
+    fires on (effective_affinity_list, where the kernel has it), and tx-q's XPS CPUs and RX queues (None without
+    xps_rxqs)."""
+    irqs = stack_platform.completion_irqs(node, pci, driver, interface)
+    xps = xps_state(node, interface)
+    rx = port_queues(node, interface, "rx")
+    rows = []
+    for queue in sorted(int(q) for q in xps):
+        irq, pinned, effective = irqs.get(queue), None, None
+        if irq is not None:
+            base = node.path(f"/proc/irq/{irq}")
+            pinned = sorted(stack_platform.cpu_set((base / "smp_affinity_list").read_text().strip()))
+            text = (base / "effective_affinity_list").read_text().strip() \
+                if (base / "effective_affinity_list").exists() else ""
+            effective = sorted(stack_platform.cpu_set(text)) if text else None
+        rows.append(dict(queue=queue, rx_queue=f"rx-{queue}" if queue in rx else None, tx_queue=f"tx-{queue}",
+                         irq=irq, irq_cpus=pinned, effective_cpus=effective,
+                         xps_cpus=mask_bits(xps[str(queue)]["xps_cpus"]),
+                         xps_rxqs=mask_bits(xps[str(queue)]["xps_rxqs"]) if "xps_rxqs" in xps[str(queue)] else None))
+    return rows
+
+
+def alignment_problems(rows, cpus):
+    """What keeps queue_map()'s `rows` from being aligned on `cpus`: one queue pair per CPU, pair q's IRQ pinned
+    to cpus[q] alone, tx-q's XPS on that CPU alone and, where the kernel has xps_rxqs, on rx-q alone."""
+    problems = []
+    if [row["queue"] for row in rows] != list(range(len(cpus))):
+        problems.append(f"queues {[row['queue'] for row in rows]} for the CPUs {list(cpus)}, not one each")
+    for row, cpu in zip(rows, cpus):
+        name = f"queue {row['queue']}"
+        if row["rx_queue"] is None or row["irq"] is None:
+            problems.append(f"{name}: rx queue {row['rx_queue']}, IRQ {row['irq']}: not a pair")
+            continue
+        if row["irq_cpus"] != [cpu]:
+            problems.append(f"{name}: IRQ {row['irq']} pinned to CPUs {row['irq_cpus']}, not CPU {cpu}")
+        if row["xps_cpus"] != [cpu]:
+            problems.append(f"{name}: {row['tx_queue']} XPS on CPUs {row['xps_cpus']}, not on CPU {cpu}, where "
+                            f"its RX IRQ {row['irq']} is pinned")
+        if row["xps_rxqs"] is not None and row["xps_rxqs"] != [row["queue"]]:
+            problems.append(f"{name}: {row['tx_queue']} XPS on RX queues {row['xps_rxqs']}, not {row['rx_queue']}")
+    return problems
+
+
+def check_alignment(rows, cpus, what):
+    """Refuses `what` (a port's queue_map() rows) unless they are aligned on `cpus` (alignment_problems())."""
+    problems = alignment_problems(rows, cpus)
+    require(not problems, f"{what}'s queues are not aligned on the CPUs {list(cpus)}: {'; '.join(problems)}")
+    return rows
+
+
 def setup_port(node, interface, configured, pci, queues, cpus, offloads, driver="mlx5_core"):
     """The client port: `queues` combined channels, `offloads` off, completion IRQs pinned one per CPU
-    of `cpus` (round robin, stacks.platform.pin_queue_irqs, as `driver` names them) and its other IRQ
-    to all of them. Returns what it was before (restore_port()) and the pins."""
+    of `cpus` (round robin, stacks.platform.pin_queue_irqs, as `driver` names them), its other IRQ
+    to all of them and each TX queue's XPS on its pair's IRQ CPU (set_xps()), checked as read back
+    (check_alignment()). Returns what it was before (restore_port()), the pins and the queue map; a
+    setup that fails sets the port back before it raises."""
     check_port(interface, configured)
     features = stack_platform.offload_state(node, interface)
     before = dict(interface=interface, pci=pci, channels=channels(node, interface), irqs=port_irqs(node, pci),
-                  offloads={name: features.get(stack_platform.OFFLOAD_FEATURES[name]) for name in offloads})
-    node.call(["ethtool", "-L", interface, "combined", str(queues)], "ethtool-queues")
-    require(channels(node, interface) == queues, f"{interface}: not {queues} combined channels")
-    stack_platform.offloads_off(node, interface, offloads)
-    pinned = stack_platform.pin_queue_irqs(node, pci, cpus, driver, interface)
-    irq, name = stack_platform.async_irq(node, pci, driver, interface)
-    stack_platform.pin_irq(node, irq, name, cpus)
+                  offloads={name: features.get(stack_platform.OFFLOAD_FEATURES[name]) for name in offloads},
+                  xps=xps_state(node, interface))
+    try:
+        node.call(["ethtool", "-L", interface, "combined", str(queues)], "ethtool-queues")
+        require(channels(node, interface) == queues, f"{interface}: not {queues} combined channels")
+        stack_platform.offloads_off(node, interface, offloads)
+        pinned = stack_platform.pin_queue_irqs(node, pci, cpus, driver, interface)
+        irq, name = stack_platform.async_irq(node, pci, driver, interface)
+        stack_platform.pin_irq(node, irq, name, cpus)
+        xps = set_xps(node, interface, configured, cpus)
+        rows = check_alignment(queue_map(node, pci, interface, driver), cpus, f"the client port {interface}")
+    except Exception as error:
+        errors = restore_port(node, before, configured)
+        raise RemoteError(f"{error}; setting the port back failed too: {'; '.join(errors)}" if errors
+                          else f"{error} (the port was set back)") from None
     return dict(before=before, pinned=pinned, async_irqs={str(irq): dict(name=name, cpus=list(cpus))},
-                offloads=stack_platform.offload_state(node, interface))
+                offloads=stack_platform.offload_state(node, interface), xps=xps, queues=rows)
 
 
 def restore_port(node, before, configured):
-    """Sets the port back as setup_port() found it: channels, offloads, IRQ affinities. Returns the
+    """Sets the port back as setup_port() found it: channels, offloads, IRQ affinities, then XPS. Returns the
     errors (each step is tried)."""
     interface, errors = check_port(before["interface"], configured), []
     try:
@@ -428,7 +574,7 @@ def restore_port(node, before, configured):
                     f"IRQ {irq} not back on {affinity}")
         except Exception as error:
             errors.append(f"IRQ {irq}: {error}")
-    return errors
+    return errors + restore_xps(node, interface, configured, before["xps"])
 
 
 def link_stats(node, interface):
@@ -517,7 +663,8 @@ def hugepage_facts(node):
 
 def host_facts(node, interface, pci, driver):
     """What a case records of a node: kernel, the port's identity, driver and firmware (ethtool -i), its link
-    (ethtool), offloads, private flags, channels and rings, lspci's view of it, lscpu's topology and caches
+    (ethtool), offloads, private flags (i40e's Flow Director ATR among them), channels, rings and interrupt
+    coalescing (all read only), lspci's view of it, lscpu's topology and caches
     (which CPUs share an L3), the NUMA nodes' CPUs, hugepages overall and per node, the IOMMU and the port's
     IOMMU group (iommu_facts()), the CPU frequency governor and idle states (read only), the TSC's flags
     (TSC_FLAGS) and the clocksource, the kernel command line and whether irqbalance runs."""
@@ -526,6 +673,7 @@ def host_facts(node, interface, pci, driver):
                        ("ethtool", ["ethtool", interface]), ("ethtool_priv_flags", ["ethtool", "--show-priv-flags",
                                                                                     interface]),
                        ("ethtool_l", ["ethtool", "-l", interface]), ("ethtool_g", ["ethtool", "-g", interface]),
+                       ("ethtool_c", ["ethtool", "-c", interface]),
                        ("lspci", ["lspci", "-vvv", "-s", pci]),
                        ("lscpu", ["lscpu", "-J"]), ("lscpu_e", ["lscpu", "-e=CPU,CORE,SOCKET,NODE,CACHE,ONLINE"]),
                        ("lscpu_caches", ["lscpu", "-C"])):
@@ -571,11 +719,11 @@ def main(argv=None, node=None):
     op.add_argument("--helper", required=True, help="JSON: the helper's words on the client node")
     op.add_argument("--root", required=True)
     op.add_argument("argv", nargs=argparse.REMAINDER)
-    for name in ("snapshot", "port", "stats", "facts", "setup", "restore", "topology"):
+    for name in ("snapshot", "port", "stats", "facts", "setup", "restore", "topology", "queues"):
         op = ops.add_parser(name)
         op.add_argument("--interface")
         op.add_argument("--pci")
-        if name in ("port", "facts", "setup"):
+        if name in ("port", "facts", "setup", "queues"):
             op.add_argument("--driver", required=True, help="the site's NIC driver")
         if name == "snapshot":
             op.add_argument("--no-nstat", action="store_true")
@@ -626,6 +774,8 @@ def main(argv=None, node=None):
         return emit(topology(node, args.numa_node, json.loads(args.cores), json.loads(args.others)))
     if args.op == "stats":
         return emit(link_stats(node, args.interface))
+    if args.op == "queues":
+        return emit(queue_map(node, args.pci, args.interface, args.driver))
     if args.op == "facts":
         return emit(host_facts(node, args.interface, args.pci, args.driver))
     if args.op == "setup":
