@@ -104,7 +104,7 @@ let
             debug = debugLevel != "0";
             # Cargo writes no compile commands; the status file's "build" reports what it built.
             checked = false;
-            source = "cargo --profile release, CARGO_PROFILE_RELEASE_OPT_LEVEL=${optLevel}, CARGO_PROFILE_RELEASE_DEBUG=${debugLevel} (stacks/ntcp)";
+            source = "cargo --profile release (codegen-units 1), CARGO_PROFILE_RELEASE_OPT_LEVEL=${optLevel}, CARGO_PROFILE_RELEASE_DEBUG=${debugLevel} (stacks/ntcp)";
           };
 
         shim = rustPlatform.buildRustPackage {
