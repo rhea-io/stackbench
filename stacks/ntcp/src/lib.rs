@@ -1832,6 +1832,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_owners_network_tells_its_next_deadline_the_syns_retransmission_once_it_left() {
+        let config = Config::parse(
+            r#"{"io": "loopback-pair", "address": "198.18.0.1", "owners": 1, "peer": "198.18.0.2",
+                "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#,
+        )
+        .unwrap();
+        let group = GroupMemory::of(24 << 30);
+        let flows = shared_flows(software_ownership(1), 1, LOOPBACK_INBOX, &config, group).unwrap();
+        let members = memberships(&config, flows, None).unwrap();
+        let (near, far) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        near.set_nonblocking(true).unwrap();
+        far.set_nonblocking(true).unwrap();
+        let now = owner::monotonic_ns();
+        let Built { mut net, .. } = build(
+            network_config(&config, config.address),
+            Wire(near),
+            &members[0],
+            now,
+            None,
+            (group, 1),
+        )
+        .unwrap();
+        let budget = ntcp_native::WorkBudget::new(64, 64, 64, 64);
+        net.drive(now, budget).unwrap();
+        // Nothing open: nothing due (only input or a call gives it work).
+        assert_eq!(net.next_deadline(), None);
+        net.connect_with(
+            "198.18.0.2:7000".parse().unwrap(),
+            ntcp_native::ConnectOptions::default(),
+        )
+        .unwrap();
+        // The connect queued a SYN a drive sends: due now.
+        assert_eq!(net.next_deadline(), Some(now));
+        // Drive until a drive leaves no more work (then nothing is due at
+        // once), at most a few: the SYN goes out.
+        let mut drives = Vec::new();
+        for tick in 1..=4 {
+            let report = net.drive(now + tick * 1_000, budget).unwrap();
+            drives.push((report, net.next_deadline()));
+            if !report.more_work {
+                break;
+            }
+        }
+        let (last, _) = drives.last().unwrap();
+        let offsets: Vec<_> = drives
+            .iter()
+            .map(|(r, d)| (r.transmitted, r.more_work, d.map(|d| d as i64 - now as i64)))
+            .collect();
+        assert!(!last.more_work, "{offsets:?}");
+        let at = now + drives.len() as u64 * 1_000;
+        let mut packet = [0u8; 2048];
+        far.recv(&mut packet).expect("the SYN");
+        // Sent and unanswered: its retransmission, RFC 6298's initial RTO
+        // of 1 s (ntcp's, as Linux's TCP_TIMEOUT_INIT), a tick in the
+        // owner's nanoseconds.
+        let deadline = net.next_deadline().expect("the SYN's retransmission");
+        assert!(
+            (at + 900_000_000..=at + 1_100_000_000).contains(&deadline),
+            "{} {offsets:?}",
+            deadline - now
+        );
+    }
+
     /// The ones' complement sum of `bytes` (RFC 1071), as IPv4 and ICMP
     /// headers carry it.
     fn internet_checksum(bytes: &[u8]) -> u16 {
@@ -2552,6 +2616,9 @@ mod tests {
             let report = self.net.push(id, now)?;
             Ok(hooks.push_reports.pop_front().unwrap_or(report))
         }
+        fn next_deadline(&self) -> Option<ntcp_native::Instant> {
+            self.net.next_deadline()
+        }
         fn drain_events(&mut self, out: &mut [Event]) -> ntcp_native::DrainReport {
             if let Some(id) = self.hooks.borrow_mut().raised.take() {
                 out[0] = Event::Readable(id);
@@ -2755,6 +2822,9 @@ mod tests {
             now: ntcp_native::Instant,
         ) -> ntcp_native::Result<ntcp_native::PushReport> {
             Engine::push(&mut self.net, id, now)
+        }
+        fn next_deadline(&self) -> Option<ntcp_native::Instant> {
+            Engine::next_deadline(&self.net)
         }
         fn drain_events(&mut self, out: &mut [ntcp_native::Event]) -> ntcp_native::DrainReport {
             Engine::drain_events(&mut self.net, out)
@@ -3031,32 +3101,30 @@ mod tests {
         hooks.borrow_mut().push_reports = [more, blocked, more].into();
         assert_eq!(relay.server.write(accepted, &[b"b"]), Ok(1));
         assert_eq!(hooks.borrow().pushes, [id; 2]);
-        assert!(relay.server.push_pending().0);
+        assert!(relay.server.push_pending());
     }
 
     #[test]
-    fn a_pushs_work_and_deadline_wait_for_the_next_drive_and_the_earliest_counts() {
+    fn a_pushs_work_waits_for_the_next_drive() {
         let (mut relay, hooks, _client, accepted, _) = pushed_relay(7302);
-        assert_eq!(relay.server.push_pending(), (false, None));
-        let report = |more_work, deadline| ntcp_native::PushReport {
+        assert!(!relay.server.push_pending());
+        let report = |more_work| ntcp_native::PushReport {
             more_work,
-            next_deadline: Some(deadline),
             ..Default::default()
         };
-        // Autocorking held the first (more work, its deadline now), the
-        // second reported a later deadline: the earliest is kept, and the
-        // work.
-        hooks.borrow_mut().push_reports = [report(true, 5), report(false, 9)].into();
+        // Autocorking held the first (more work), the second left none: the
+        // work is kept.
+        hooks.borrow_mut().push_reports = [report(true), report(false)].into();
         assert_eq!(relay.server.write(accepted, &[b"a"]), Ok(1));
         assert_eq!(relay.server.write(accepted, &[b"b"]), Ok(1));
-        assert_eq!(relay.server.push_pending(), (true, Some(5)));
-        // The next drive (any: here an epoll_wait's) takes both over.
+        assert!(relay.server.push_pending());
+        // The next drive (any: here an epoll_wait's) takes it over.
         relay.server.epoll_wait(relay.server_epoll, 8, 0).unwrap();
-        assert_eq!(relay.server.push_pending(), (false, None));
-        // A push without either leaves none.
+        assert!(!relay.server.push_pending());
+        // A push without more work leaves none.
         hooks.borrow_mut().push_reports = [ntcp_native::PushReport::default()].into();
         assert_eq!(relay.server.write(accepted, &[b"c"]), Ok(1));
-        assert_eq!(relay.server.push_pending(), (false, None));
+        assert!(!relay.server.push_pending());
     }
 
     #[test]
@@ -3071,7 +3139,7 @@ mod tests {
         // owner drives before it sleeps.
         assert_eq!(relay.server.write(accepted, &[b"a"]), Ok(1));
         assert_eq!(hooks.borrow().pushes, [id]);
-        assert!(relay.server.push_pending().0);
+        assert!(relay.server.push_pending());
         // Logged once, whatever pushes follow.
         assert_eq!(relay.server.write(accepted, &[b"b"]), Ok(1));
         assert_eq!(hooks.borrow().pushes, [id, id]);
@@ -3337,6 +3405,7 @@ mod tests {
             -> ntcp_native::Result<ntcp_native::DriveReport>);
         uncounted!(mut push(id: ConnId, now: ntcp_native::Instant)
             -> ntcp_native::Result<ntcp_native::PushReport>);
+        uncounted!(ref next_deadline() -> Option<ntcp_native::Instant>);
         uncounted!(mut drain_events(out: &mut [Event]) -> ntcp_native::DrainReport);
         uncounted!(ref is_stopped() -> bool);
         uncounted!(ref failure() -> Option<String>);

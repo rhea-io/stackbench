@@ -82,6 +82,12 @@ pub trait Engine {
     /// alone, at `now`, where a write call, setsockopt(TCP_NODELAY, 1) or
     /// shutdown(SHUT_WR) ends.
     fn push(&mut self, id: ConnId, now: Instant) -> Result<PushReport>;
+    /// Network::next_deadline (ntcp 208759a0): the tick by which the
+    /// network next has work for a drive (its current tick when a drive now
+    /// would), for an owner about to sleep, asked after its last drive and
+    /// pushes; None: only input or a call gives it work. Ticks are the
+    /// owner's CLOCK_MONOTONIC nanoseconds, as every Instant it passes.
+    fn next_deadline(&self) -> Option<Instant>;
     fn drain_events(&mut self, out: &mut [Event]) -> DrainReport;
     fn is_stopped(&self) -> bool;
     /// Network::failure, as text: why the network stopped, where an error
@@ -183,6 +189,9 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn push(&mut self, id: ConnId, now: Instant) -> Result<PushReport> {
         Network::push(self, id, now)
+    }
+    fn next_deadline(&self) -> Option<Instant> {
+        Network::next_deadline(self)
     }
     fn drain_events(&mut self, out: &mut [Event]) -> DrainReport {
         Network::drain_events(self, out)

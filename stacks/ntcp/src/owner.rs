@@ -980,8 +980,6 @@ pub struct Owner {
     /// held, output left for backend room or the frame limit): drive before
     /// sleeping.
     push_work: bool,
-    /// The earliest next deadline the pushes since the last drive reported.
-    push_deadline: Option<u64>,
     /// Whether a drive found the network stopped and logged its failure:
     /// once per owner.
     stop_logged: bool,
@@ -1041,7 +1039,6 @@ impl Owner {
             drain_after_full: false,
             drains: 0,
             push_work: false,
-            push_deadline: None,
             stop_logged: false,
             next_bind_port: *BIND_PORTS.start(),
             stopped: false,
@@ -1167,10 +1164,9 @@ impl Owner {
         if let Some(probe) = &mut self.probe {
             probe.drove(&mut *self.net, now, flush, report.as_ref());
         }
-        // The drive sent what the pushes since the last left, and its report
-        // has the network's next deadline, theirs included.
+        // The drive sent what the pushes since the last left; the network's
+        // next deadline, theirs included, is asked for before a sleep.
         self.push_work = false;
-        self.push_deadline = None;
         if let Some(watch) = &mut self.watch
             && watch.due(now)
         {
@@ -1237,7 +1233,8 @@ impl Owner {
     /// Linux's tcp_push of connection `id` (Network::push), where a write
     /// call, setsockopt(TCP_NODELAY, 1) or shutdown(SHUT_WR) ends: again
     /// while a push stops at ntcp's frame limit with backend room left. Its
-    /// more work and deadline are kept for the next sleep (`idle`).
+    /// more work is kept for the next sleep (`idle`), which asks the network
+    /// for its next deadline, the timers the push armed included.
     ///
     /// Each call site has just called ntcp successfully on `id` (a write it
     /// took bytes of, set_nodelay, shutdown_write) with no drive between, so
@@ -1266,9 +1263,6 @@ impl Owner {
                 probe.drove(&mut *self.net, now, true, Some(&sent));
             }
             self.push_work |= report.more_work;
-            if let Some(deadline) = report.next_deadline {
-                self.push_deadline = Some(self.push_deadline.map_or(deadline, |d| d.min(deadline)));
-            }
             if !report.more || report.tx_blocked {
                 return;
             }
@@ -1330,10 +1324,11 @@ impl Owner {
     }
 
     /// Wait for packets, the next ntcp timer or `deadline`, whichever comes
-    /// first, the timers as the last drive's `report` and the pushes since
-    /// tell them; a backend without a descriptor (DPDK) is busy-polled. A
-    /// push since the last drive that reported more work does not wait: the
-    /// caller drives first.
+    /// first, the timers as the network's next deadline tells them, asked
+    /// once here, after the last drive (`report`) and the pushes since (ntcp
+    /// 208759a0: neither reports it); a backend without a descriptor (DPDK)
+    /// is busy-polled and never asks. A push since the last drive that
+    /// reported more work does not wait: the caller drives first.
     fn idle(&mut self, report: Option<DriveReport>, deadline: Option<u64>) {
         if self.push_work {
             return;
@@ -1344,14 +1339,7 @@ impl Owner {
         };
         let now = self.now();
         let mut until = now.saturating_add(MAX_IDLE_NS);
-        for limit in [
-            deadline,
-            report.and_then(|r| r.next_deadline),
-            self.push_deadline,
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for limit in [deadline, self.net.next_deadline()].into_iter().flatten() {
             until = until.min(limit);
         }
         let wait = until.saturating_sub(now);
@@ -2654,10 +2642,9 @@ impl Owner {
 /// What the crate's tests of real Networks look at and break.
 #[cfg(test)]
 impl Owner {
-    /// Whether a push since the last drive left work, and the earliest
-    /// deadline the pushes since reported.
-    pub(crate) fn push_pending(&self) -> (bool, Option<u64>) {
-        (self.push_work, self.push_deadline)
+    /// Whether a push since the last drive left work.
+    pub(crate) fn push_pending(&self) -> bool {
+        self.push_work
     }
 
     /// The connection socket `fd` holds.
@@ -2729,6 +2716,9 @@ mod tests {
         push_report: VecDeque<ntcp_native::PushReport>,
         /// What wait_fd tells (None: busy-polled, as DPDK).
         wait: Option<std::os::fd::RawFd>,
+        /// What next_deadline tells, and how often it was asked.
+        deadline: Option<u64>,
+        deadline_asks: u64,
     }
 
     /// An engine without connections that is busy-polled as DPDK is (no
@@ -2853,6 +2843,11 @@ mod tests {
                 return Err(drives.error.map_or(Error::Stopped, |error| error()));
             }
             Ok(drives.push_report.pop_front().unwrap_or_default())
+        }
+        fn next_deadline(&self) -> Option<u64> {
+            let mut drives = self.drives.borrow_mut();
+            drives.deadline_asks += 1;
+            drives.deadline
         }
         fn drain_events(&mut self, _: &mut [Event]) -> DrainReport {
             self.drives.borrow_mut().drains += 1;
@@ -3100,9 +3095,8 @@ mod tests {
         // drives until one transmits less than its budget, three drives,
         // and the first drive takes the push's work.
         owner.push_work = true;
-        owner.push_deadline = Some(1);
         owner.flush();
-        assert_eq!((owner.push_work, owner.push_deadline), (false, None));
+        assert!(!owner.push_work);
         // Without such work it drives nothing.
         owner.flush();
         assert_eq!(drives.borrow().flush, 3);
@@ -3137,33 +3131,63 @@ mod tests {
     }
 
     #[test]
-    fn idle_does_not_sleep_while_a_push_left_work_and_wakes_by_a_pushs_deadline() {
+    fn idle_sleeps_until_the_networks_next_deadline_asked_once_and_never_while_a_push_left_work() {
         let (mut owner, drives) = busy(8, &[]);
         // A descriptor nothing makes readable: idle sleeps on it.
         let (quiet, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
         drives.borrow_mut().wait = Some(quiet.as_raw_fd());
         let ms = std::time::Duration::from_millis;
-        // No timer, no deadline, no push: the longest sleep.
+        let asks = || drives.borrow().deadline_asks;
+        // No timer, no deadline, no push: the longest sleep, the network
+        // asked once.
         let start = std::time::Instant::now();
         owner.idle(None, None);
         assert!(start.elapsed() >= ms(9), "{:?}", start.elapsed());
-        // A push's deadline 2 ms ahead ends the sleep there.
-        owner.push_deadline = Some(monotonic_ns() + 2_000_000);
+        assert_eq!(asks(), 1);
+        // The network's next deadline 2 ms ahead (a timer a drive or push
+        // armed) ends the sleep there.
+        drives.borrow_mut().deadline = Some(monotonic_ns() + 2_000_000);
         let start = std::time::Instant::now();
         owner.idle(None, None);
         let slept = start.elapsed();
         assert!(slept >= ms(1) && slept < ms(9), "{slept:?}");
-        // A push that left work: no sleep, not even a clock read, whatever
-        // the caller's deadline; the caller drives first.
+        assert_eq!(asks(), 2);
+        // The caller's deadline, earlier than the network's, ends it first.
+        drives.borrow_mut().deadline = Some(monotonic_ns() + 1_000_000_000);
+        let start = std::time::Instant::now();
+        owner.idle(None, Some(monotonic_ns() + 2_000_000));
+        let slept = start.elapsed();
+        assert!(slept >= ms(1) && slept < ms(9), "{slept:?}");
+        assert_eq!(asks(), 3);
+        // Work due now (the network's current tick, or one past): no sleep.
+        drives.borrow_mut().deadline = Some(0);
+        let start = std::time::Instant::now();
+        owner.idle(None, None);
+        assert!(start.elapsed() < ms(5), "{:?}", start.elapsed());
+        assert_eq!(asks(), 4);
+        // A push that left work: no sleep, not even a clock read or an ask,
+        // whatever the deadlines; the caller drives first.
+        drives.borrow_mut().deadline = None;
         owner.push_work = true;
         let reads = owner.shim().clock_reads;
         let start = std::time::Instant::now();
         owner.idle(None, Some(monotonic_ns() + 1_000_000_000));
         assert!(start.elapsed() < ms(5), "{:?}", start.elapsed());
-        assert_eq!(owner.shim().clock_reads, reads);
-        // The drive that sends it clears both.
+        assert_eq!((owner.shim().clock_reads, asks()), (reads, 4));
+        // The drive that sends it clears it.
         assert_eq!(owner.sync(), Ok(0));
-        assert_eq!(owner.push_pending(), (false, None));
+        assert!(!owner.push_pending());
+        // Busy-polled (DPDK: no descriptor): no sleep and no ask, whatever
+        // the network's deadline.
+        drives.borrow_mut().wait = None;
+        drives.borrow_mut().deadline = Some(monotonic_ns() + 1_000_000_000);
+        let reads = owner.shim().clock_reads;
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            owner.idle(None, None);
+        }
+        assert!(start.elapsed() < ms(5), "{:?}", start.elapsed());
+        assert_eq!((owner.shim().clock_reads, asks()), (reads, 4));
     }
 
     #[test]
