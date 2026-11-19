@@ -303,7 +303,8 @@ COUNTERS = dict(received=10, transmitted=10, discarded=0, backend_backpressure=0
                 rx_nombuf=5, rx_missed=6, tx_nombuf=1, autocorked=0, out_segments=10,
                 **{name: 0 for name in (*case.stack_native.LOSS_COUNTERS,
                                         *case.stack_native.RECEIVE_MEMORY_COUNTERS,
-                                        *case.stack_native.RX_FRAME_COUNTERS)})
+                                        *case.stack_native.RX_FRAME_COUNTERS,
+                                        *case.stack_native.ICMP_COUNTERS)})
 
 
 class NtcpStatusTest(CaseTestBase):
@@ -1426,6 +1427,8 @@ class MeasureTest(CaseTestBase):
         self.assertEqual(fields["rx_frames"]["summed"], dict(rx_frames_held=dict(begin=0, end=0), rx_frames_copied=0,
                                                              rx_frames_collapsed=0))
         self.assertEqual(fields["rx_frames"]["flagged"], [])
+        # and the ICMP output: none originated, none not sent
+        self.assertEqual(fields["icmp"]["summed"], dict.fromkeys(case.stack_native.ICMP_COUNTERS, 0))
         memory = fields["memory"]
         self.assertEqual((memory["owners"], memory["group"]["memory_pressures"], memory["notes"]),
                          ([0, 1, 2, 3], 0, []))

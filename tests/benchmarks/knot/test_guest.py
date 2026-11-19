@@ -294,7 +294,8 @@ COUNTERS = {name: 0 for name in (*stacks.native.LIMITED_COUNTERS, *stacks.native
                                  *stacks.native.CHECKSUM_COUNTERS,
                                  *stacks.native.DEVIATION_COUNTERS, *stacks.native.GROUP_COUNTERS,
                                  *stacks.native.MEMBER_MEMORY_COUNTERS, *stacks.native.AUTOCORK_COUNTERS,
-                                 *stacks.native.RECEIVE_MEMORY_COUNTERS, *stacks.native.RX_FRAME_COUNTERS)}
+                                 *stacks.native.RECEIVE_MEMORY_COUNTERS, *stacks.native.RX_FRAME_COUNTERS,
+                                 *stacks.native.ICMP_COUNTERS)}
 COUNTERS.update(discarded=0, drops=dict.fromkeys(stacks.native.NTCP_DROP_REASONS, 0), drop_events_lost=0)
 # The owners' shared buffer memory as the shim records it (stacks/ntcp/src/lib.rs GroupMemory).
 BUFFER_MEMORY = dict(low=1 << 19, pressure=3 << 18, max=1 << 20, batch_bytes=1 << 20)

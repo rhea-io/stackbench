@@ -1735,7 +1735,7 @@ def status_problems(status, token, lcores=NTCP_LCORES, memory_bytes=None, reside
         counters, refusals = snapshot["counters"], snapshot["refusals"]
         missing = [name for name in (*LIMITED_COUNTERS, *LOSS_COUNTERS, *CHECKSUM_COUNTERS, *DROP_COUNTERS,
                                      *DEVIATION_COUNTERS, *GROUP_COUNTERS, *AUTOCORK_COUNTERS,
-                                     *RECEIVE_MEMORY_COUNTERS, *RX_FRAME_COUNTERS)
+                                     *RECEIVE_MEMORY_COUNTERS, *RX_FRAME_COUNTERS, *ICMP_COUNTERS)
                    if name not in counters]
         require(not missing, f"{owner}: the counter snapshot has no {missing}")
         for name in LIMITED_COUNTERS:
@@ -1797,6 +1797,19 @@ RECEIVE_MEMORY_COUNTERS = ("prune_called", "rcv_pruned", "ofo_pruned", "rcv_coll
 # deviation or a mark.
 RX_FRAME_COUNTERS = ("rx_frames_held", "rx_frames_copied", "rx_frames_collapsed")
 RX_FRAME_COPIES = ("rx_frames_copied", "rx_frames_collapsed")
+# ntcp's ICMP output counts (ntcp 401e56c4: Network::icmp_counters, the ICMP messages an owner's Network originates
+# within Linux's rate limits), cumulative per owner and each the owner's own: Echo Replies and errors queued
+# (icmp_echo_replies, icmp_errors), messages not queued for a full queue or a message past a slot (icmp_dropped), Echo
+# Requests not answered for an unauthorized reversed source route (icmp_unauthorized_routes), queued messages
+# discarded at the drain (icmp_unsent) and messages the rate limits refused (icmp_rate_limited_global and
+# icmp_rate_limited_host, Linux's Icmp RateLimitGlobal and RateLimitHost). Recorded per measured window as each
+# owner's growth and their sum (guest/agent/observe.py NtcpCounters, icmp()). Each of ICMP_DEVIATION_COUNTERS, a
+# message the owner did not send, above zero is a deviation of the case (status_deviations()) and, grown in a
+# measured window, of the window; none is a problem.
+ICMP_COUNTERS = ("icmp_echo_replies", "icmp_errors", "icmp_dropped", "icmp_unauthorized_routes", "icmp_unsent",
+                 "icmp_rate_limited_global", "icmp_rate_limited_host")
+ICMP_DEVIATION_COUNTERS = ("icmp_dropped", "icmp_unauthorized_routes", "icmp_unsent", "icmp_rate_limited_global",
+                           "icmp_rate_limited_host")
 # ntcp's discards by reason (ntcp fb2ae25: ntcp::DropReason, after Linux's enum skb_drop_reason): every owner's
 # counters, a snapshot's and the final ones, hold "drops", {reason: count} with one count per reason under its
 # Linux SKB_DROP_REASON_* name without the prefix (NTCP_DROP_REASONS, ntcp's DropReason::ALL order), each only
@@ -1868,7 +1881,7 @@ MEMORY_CONSTRAINED = ("memory_refused_growths", "ledger_split_refusals", "memory
 def status_deviations(status, token):
     """The deviations of a stopped server's <status>, recorded with the case but
     no problem: one dict(stack="ntcp", owner=, counter=, value=) per owner and
-    DEVIATION_COUNTERS counter above zero in its snapshot answering <token>,
+    DEVIATION_COUNTERS or ICMP_DEVIATION_COUNTERS counter above zero in its snapshot answering <token>,
     one dict(stack="ntcp", scope="group", counter="memory_pressures", value=) if
     the owners' group entered memory pressure, and one dict(stack="ntcp",
     kind=SCALING_RATIO_DEVIATION, sockets=, why=) if its owners locked a receive
@@ -1876,7 +1889,8 @@ def status_deviations(status, token):
     fails them)."""
     counters = answered(status, token)
     deviations = [dict(stack="ntcp", owner=owner, counter=name, value=found[name])
-                  for owner, found in counters.items() for name in DEVIATION_COUNTERS if found[name]]
+                  for owner, found in counters.items() for name in (*DEVIATION_COUNTERS, *ICMP_DEVIATION_COUNTERS)
+                  if found[name]]
     group = group_counters(counters, "the counter snapshot")[0]
     if group and group["memory_pressures"]:
         deviations.append(dict(stack="ntcp", scope="group", counter="memory_pressures",

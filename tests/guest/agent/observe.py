@@ -67,8 +67,11 @@ So are the received frames (rx_frames(), as the window's "rx_frames", beside "bu
 owner's rx_frames_held (ntcp 26a5e79a's frames of its DPDK queue held by reference, a level) at both boundaries and its
 growth of rx_frames_copied and rx_frames_collapsed (stacks.native.RX_FRAME_COPIES), their sum, and "flagged", every
 owner's copy or collapse in the window (frames ntcp copied instead of holding them by reference): an observation,
-never a problem, a deviation or a mark. The shared-flow handoffs (handed_off, handoffs_received) are each owner's
-counters' growth, as every count.
+never a problem, a deviation or a mark. So is the owners' ICMP output (icmp(), as the window's "icmp"): each
+owner's growth of stacks.native.ICMP_COUNTERS (ntcp 401e56c4's ICMP messages originated, dropped, unsent, rate limited
+or refused for their route) and their sum; each owner's message not sent (stacks.native.ICMP_DEVIATION_COUNTERS) is a
+deviation of the window of kind "icmp", neither a problem nor a mark. The shared-flow handoffs (handed_off,
+handoffs_received) are each owner's counters' growth, as every count.
 So are the shim's
 counts, and from them the owners' cost: their run time split
 into spin (inside epoll_waits with nothing ready) and work, the work and the clock reads per completed
@@ -1022,7 +1025,8 @@ class NtcpCounters(load.StackHook):
                                                        *stack_native.OWNER_BUFFER_COUNTERS,
                                                        *stack_native.AUTOCORK_COUNTERS,
                                                        *stack_native.RECEIVE_MEMORY_COUNTERS,
-                                                       *stack_native.RX_FRAME_COUNTERS))
+                                                       *stack_native.RX_FRAME_COUNTERS,
+                                                       *stack_native.ICMP_COUNTERS))
                        if name not in old["counters"] or name not in new["counters"]]
             require(not missing, f"ntcp owner {owner}: the counter snapshots have no {missing}")
             gauges = {name: dict(begin=old["counters"][name], end=new["counters"][name]) for name in GAUGES}
@@ -1061,7 +1065,7 @@ class NtcpCounters(load.StackHook):
         both = {owner: row["counters"] for owner, row in owners.items() if row is not None}
         buffers = stack_native.buffer_shortages({int(o): c for o, c in both.items()}, "the window's growth")
         fields = dict(snapshots=snapshots, owners=owners, memory=memory, shim_notes=notes, buffers=buffers,
-                      rx_frames=rx_frames(owners), autocork=autocorking(owners), receive_memory=receive_memory(owners), nodelay=nodelay(owners),
+                      rx_frames=rx_frames(owners), icmp=icmp(owners), autocork=autocorking(owners), receive_memory=receive_memory(owners), nodelay=nodelay(owners),
                       histograms=histograms(owners),
                       discarded_definition=stack_native.DISCARDED_DEFINITION, drops=drops,
                       plausibility=plausibility(owners, *self.observer.placements.get(window, (None, "not observed"))))
@@ -1137,7 +1141,9 @@ class NtcpCounters(load.StackHook):
         the window's snapshots), and its receive(): every owner's full drives by the frames they received;
         and, with the window's snapshots, its memory_constrained mark: whether
         an owner's refused growths or refused ledger splits, or the group's entries into memory pressure
-        (MEMORY_CONSTRAINED), grew, each such one a deviation of the window (the group's once)."""
+        (MEMORY_CONSTRAINED), grew, each such one a deviation of the window (the group's once). Each owner's
+        ICMP message not sent (stack_native.ICMP_DEVIATION_COUNTERS: dropped, unsent, rate limited or refused for
+        its route) that grew is a deviation of the window too, of kind "icmp"; it marks nothing."""
         owners = fields.get("owners")
         shims = [None if row is None else row["shim"] for row in owners.values()] if owners else None
         fields["cost"] = None if shims is None else cost(shims, point["completed"])
@@ -1158,7 +1164,10 @@ class NtcpCounters(load.StackHook):
         if memory and memory["group"]["memory_pressures"] > 0:
             constrained.append(dict(phase="window", kind="memory_constrained", scope="group",
                                     counter="memory_pressures", value=memory["group"]["memory_pressures"]))
-        return fields, dict(memory_constrained=bool(constrained)), constrained
+        unsent = [dict(phase="window", kind="icmp", owner=int(owner), counter=name, value=row["counters"][name])
+                  for owner, row in owners.items() if row is not None
+                  for name in stack_native.ICMP_DEVIATION_COUNTERS if row["counters"][name] > 0]
+        return fields, dict(memory_constrained=bool(constrained)), constrained + unsent
 
 
 def autocorking(owners):
@@ -1187,6 +1196,19 @@ def receive_memory(owners):
     summed = None
     if rows and all(row is not None for row in rows.values()):
         summed = {name: sum(row[name] for row in rows.values()) for name in stack_native.RECEIVE_MEMORY_COUNTERS}
+    return dict(owners=rows, summed=summed)
+
+
+def icmp(owners):
+    """The window's ICMP output from `owners` ({owner: its row of NtcpCounters.end, None without both snapshots}):
+    each owner's growth of stack_native.ICMP_COUNTERS (ntcp 401e56c4's ICMP messages queued, dropped, unsent, rate
+    limited or refused for their route; None for such an owner) and, where every owner has it, their sum (None
+    otherwise). Those not sent are deviations of the window (NtcpCounters.complete())."""
+    rows = {owner: None if row is None else {name: row["counters"][name] for name in stack_native.ICMP_COUNTERS}
+            for owner, row in owners.items()}
+    summed = None
+    if rows and all(row is not None for row in rows.values()):
+        summed = {name: sum(row[name] for row in rows.values()) for name in stack_native.ICMP_COUNTERS}
     return dict(owners=rows, summed=summed)
 
 

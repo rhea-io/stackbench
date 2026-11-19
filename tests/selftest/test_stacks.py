@@ -654,7 +654,7 @@ def finished(refusals=None, final=None, token=TOKEN, shim_counts=None, **counter
                          drop_events_lost=0, rx_nombuf=0, rx_missed=0, tx_nombuf=0,
                          **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS,
                                                  *native.AUTOCORK_COUNTERS, *native.RECEIVE_MEMORY_COUNTERS,
-                                                 *native.RX_FRAME_COUNTERS)}),
+                                                 *native.RX_FRAME_COUNTERS, *native.ICMP_COUNTERS)}),
                     **counters)
     counters.setdefault("drops", drops(NO_SOCKET=counters["discarded"]))
     refusals = dict(dict(emfile=0, enomem=0, eaddrnotavail=0), **(refusals or {}))
@@ -1221,6 +1221,34 @@ class StatusFileTest(unittest.TestCase):
         with self.assertRaisesRegex(stacks.StackError, r"the counter snapshot has no \['ledger_split_refusals'\]"):
             native.status_problems(old, TOKEN)
         self.assertIsNone(native.memory_counters(status, None))
+
+    def test_icmp_messages_not_sent_are_a_deviation_not_a_problem(self):
+        # ntcp 401e56c4's ICMP output: what an owner queued is only recorded, each message it did not send (dropped,
+        # unsent, rate limited, refused for its route) a deviation of the owner's own
+        sent = ntcp_status(finished(icmp_echo_replies=40, icmp_errors=9))
+        self.assertEqual((native.status_problems(sent, TOKEN), native.status_deviations(sent, TOKEN)), ([], []))
+        status = ntcp_status(finished(icmp_errors=5, icmp_dropped=1, icmp_unsent=2),
+                             finished(icmp_rate_limited_global=3, icmp_rate_limited_host=4),
+                             finished(icmp_echo_replies=6, icmp_unauthorized_routes=7))
+        self.assertEqual(native.status_problems(status, TOKEN), [])
+        self.assertEqual(native.status_deviations(status, TOKEN), [
+            dict(stack="ntcp", owner=0, counter="icmp_dropped", value=1),
+            dict(stack="ntcp", owner=0, counter="icmp_unsent", value=2),
+            dict(stack="ntcp", owner=1, counter="icmp_rate_limited_global", value=3),
+            dict(stack="ntcp", owner=1, counter="icmp_rate_limited_host", value=4),
+            dict(stack="ntcp", owner=2, counter="icmp_unauthorized_routes", value=7)])
+        # of the shutdown alone, or of another snapshot, none
+        late = ntcp_status(finished(final=dict(icmp_unsent=3)), finished(token="older", icmp_dropped=2))
+        self.assertEqual(native.status_deviations(late, TOKEN), [])
+        # a snapshot of a shim before ntcp 401e56c4's counters is refused
+        old = ntcp_status(finished())
+        for name in native.ICMP_COUNTERS:
+            del old["members"][0]["snapshot"]["counters"][name]
+        with self.assertRaisesRegex(stacks.StackError, r"ntcp owner 0: the counter snapshot has no "
+                                                       r"\['icmp_echo_replies', 'icmp_errors', 'icmp_dropped', "
+                                                       r"'icmp_unauthorized_routes', 'icmp_unsent', "
+                                                       r"'icmp_rate_limited_global', 'icmp_rate_limited_host'\]"):
+            native.status_problems(old, TOKEN)
 
     def test_owners_that_disagree_on_their_groups_pressure_fail_the_case(self):
         for name, values in (("memory_pressures", (2, 3)), ("memory_pressure", (True, False))):

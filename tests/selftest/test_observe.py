@@ -77,7 +77,8 @@ QUIET = dict(received=0, transmitted=0, discarded=0, handed_off=0, handoffs_rece
              drops=dict.fromkeys(native.NTCP_DROP_REASONS, 0), drop_events_lost=0,
              **{name: 0 for name in (*native.LOSS_COUNTERS, *native.CHECKSUM_COUNTERS, *native.PORT_BUFFER_COUNTERS,
                                      *native.OWNER_BUFFER_COUNTERS, *native.AUTOCORK_COUNTERS,
-                                     *native.RECEIVE_MEMORY_COUNTERS, *native.RX_FRAME_COUNTERS)})
+                                     *native.RECEIVE_MEMORY_COUNTERS, *native.RX_FRAME_COUNTERS,
+                                     *native.ICMP_COUNTERS)})
 
 
 def task(root, pid, tid, comm, start, run, wait, cpu=3, affinity="0-8", voluntary=0, nonvoluntary=0):
@@ -1263,6 +1264,49 @@ class HooksTest(unittest.TestCase):
         del owners.counters[1]["prune_called"]
         with self.assertRaisesRegex(Failure, r"ntcp owner 1: the counter snapshots have no \['prune_called'\]"):
             self.window(self.hooks(owners), "w4")
+
+    def test_icmp_output_per_owner_summed_and_each_message_not_sent_a_deviation(self):
+        # ntcp 401e56c4's ICMP output: each owner's growth and their sum
+        growth = {0: dict(icmp_echo_replies=5, icmp_errors=2), 1: dict(icmp_errors=1, icmp_unsent=3),
+                  2: dict(icmp_rate_limited_global=4, icmp_rate_limited_host=1, icmp_dropped=2),
+                  3: dict(icmp_unauthorized_routes=6)}
+        owners = Owners(self.status, growth=growth)
+        hooks = self.hooks(owners)
+        _, (fields, problems) = self.window(hooks)
+        self.assertEqual(problems, [])
+        quiet = dict.fromkeys(native.ICMP_COUNTERS, 0)
+        self.assertEqual(fields["icmp"]["owners"], {str(o): dict(quiet, **row) for o, row in growth.items()})
+        self.assertEqual(fields["icmp"]["summed"], dict(icmp_echo_replies=5, icmp_errors=3, icmp_dropped=2,
+                                                       icmp_unauthorized_routes=6, icmp_unsent=3,
+                                                       icmp_rate_limited_global=4, icmp_rate_limited_host=1))
+        self.assertEqual(fields["owners"]["1"]["counters"]["icmp_unsent"], 3)
+        # a message not sent is a deviation of the window, each owner's and counter's; the queued ones are not;
+        # none marks the point
+        _, marks, deviations = hooks[0].complete(fields, dict(completed=20))
+        self.assertEqual(marks, dict(memory_constrained=False))
+        self.assertEqual(deviations, [
+            dict(phase="window", kind="icmp", owner=1, counter="icmp_unsent", value=3),
+            dict(phase="window", kind="icmp", owner=2, counter="icmp_dropped", value=2),
+            dict(phase="window", kind="icmp", owner=2, counter="icmp_rate_limited_global", value=4),
+            dict(phase="window", kind="icmp", owner=2, counter="icmp_rate_limited_host", value=1),
+            dict(phase="window", kind="icmp", owner=3, counter="icmp_unauthorized_routes", value=6)])
+        # a window in which only queued messages grew has none
+        owners.growth = {0: dict(icmp_echo_replies=9), 1: dict(icmp_errors=1)}
+        _, (fields, problems) = self.window(self.hooks(owners), "w2")
+        self.assertEqual(problems, [])
+        self.assertEqual(hooks[0].complete(fields, dict(completed=20))[1:], (dict(memory_constrained=False), []))
+        # an owner without both snapshots: its row None, no sum
+        _, (fields, problems) = self.window(self.hooks(Owners(self.status, answering=[0, 1, 2], growth=growth)), "w3")
+        self.assertEqual(len(problems), 2, problems)
+        self.assertEqual((fields["icmp"]["owners"]["3"], fields["icmp"]["summed"]), (None, None))
+        # they only grow: one that went back is a problem
+        owners.growth = {2: dict(icmp_unsent=-1)}
+        _, (_, problems) = self.window(self.hooks(owners), "w4")
+        self.assertEqual(problems, ["ntcp owner 2: counter icmp_unsent went back by 1"])
+        # a snapshot without them, of a shim before ntcp 401e56c4's counters, is refused
+        del owners.counters[0]["icmp_errors"]
+        with self.assertRaisesRegex(Failure, r"ntcp owner 0: the counter snapshots have no \['icmp_errors'\]"):
+            self.window(self.hooks(owners), "w5")
 
     def test_discards_by_reason_in_a_window_are_only_recorded(self):
         owners = Owners(self.status, growth={0: dict(NO_SOCKET=2, TCP_RESET=1),
