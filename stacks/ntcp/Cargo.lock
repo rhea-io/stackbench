@@ -103,7 +103,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "ntcp"
 version = "0.0.1"
-source = "git+https://github.com/minhuw/ntcp?rev=a78a47c88321fe1a9d1fec04db658f5cf8d53006#a78a47c88321fe1a9d1fec04db658f5cf8d53006"
+source = "git+https://github.com/minhuw/ntcp?rev=8034140e052328742afcd2b0161d5f624573bc30#8034140e052328742afcd2b0161d5f624573bc30"
 dependencies = [
  "hmac",
  "ntcp-buffer",
@@ -115,7 +115,7 @@ dependencies = [
 [[package]]
 name = "ntcp-arp"
 version = "0.0.1"
-source = "git+https://github.com/minhuw/ntcp?rev=a78a47c88321fe1a9d1fec04db658f5cf8d53006#a78a47c88321fe1a9d1fec04db658f5cf8d53006"
+source = "git+https://github.com/minhuw/ntcp?rev=8034140e052328742afcd2b0161d5f624573bc30#8034140e052328742afcd2b0161d5f624573bc30"
 dependencies = [
  "ntcp-ethernet",
 ]
@@ -123,12 +123,12 @@ dependencies = [
 [[package]]
 name = "ntcp-buffer"
 version = "0.0.1"
-source = "git+https://github.com/minhuw/ntcp?rev=a78a47c88321fe1a9d1fec04db658f5cf8d53006#a78a47c88321fe1a9d1fec04db658f5cf8d53006"
+source = "git+https://github.com/minhuw/ntcp?rev=8034140e052328742afcd2b0161d5f624573bc30#8034140e052328742afcd2b0161d5f624573bc30"
 
 [[package]]
 name = "ntcp-ethernet"
 version = "0.0.1"
-source = "git+https://github.com/minhuw/ntcp?rev=a78a47c88321fe1a9d1fec04db658f5cf8d53006#a78a47c88321fe1a9d1fec04db658f5cf8d53006"
+source = "git+https://github.com/minhuw/ntcp?rev=8034140e052328742afcd2b0161d5f624573bc30#8034140e052328742afcd2b0161d5f624573bc30"
 dependencies = [
  "ntcp-ip",
  "ntcp-ip-common",
@@ -138,7 +138,7 @@ dependencies = [
 [[package]]
 name = "ntcp-host"
 version = "0.0.1"
-source = "git+https://github.com/minhuw/ntcp?rev=a78a47c88321fe1a9d1fec04db658f5cf8d53006#a78a47c88321fe1a9d1fec04db658f5cf8d53006"
+source = "git+https://github.com/minhuw/ntcp?rev=8034140e052328742afcd2b0161d5f624573bc30#8034140e052328742afcd2b0161d5f624573bc30"
 dependencies = [
  "ntcp",
  "ntcp-arp",
@@ -148,12 +148,13 @@ dependencies = [
  "ntcp-ip-common",
  "ntcp-ip6",
  "ntcp-path",
+ "siphasher",
 ]
 
 [[package]]
 name = "ntcp-icmp"
 version = "0.0.1"
-source = "git+https://github.com/minhuw/ntcp?rev=a78a47c88321fe1a9d1fec04db658f5cf8d53006#a78a47c88321fe1a9d1fec04db658f5cf8d53006"
+source = "git+https://github.com/minhuw/ntcp?rev=8034140e052328742afcd2b0161d5f624573bc30#8034140e052328742afcd2b0161d5f624573bc30"
 dependencies = [
  "ntcp",
  "ntcp-ip",
@@ -164,7 +165,7 @@ dependencies = [
 [[package]]
 name = "ntcp-io"
 version = "0.0.1"
-source = "git+https://github.com/minhuw/ntcp?rev=a78a47c88321fe1a9d1fec04db658f5cf8d53006#a78a47c88321fe1a9d1fec04db658f5cf8d53006"
+source = "git+https://github.com/minhuw/ntcp?rev=8034140e052328742afcd2b0161d5f624573bc30#8034140e052328742afcd2b0161d5f624573bc30"
 dependencies = [
  "libc",
  "ntcp-buffer",
@@ -173,7 +174,7 @@ dependencies = [
 [[package]]
 name = "ntcp-io-dpdk"
 version = "0.0.1"
-source = "git+https://github.com/minhuw/ntcp?rev=a78a47c88321fe1a9d1fec04db658f5cf8d53006#a78a47c88321fe1a9d1fec04db658f5cf8d53006"
+source = "git+https://github.com/minhuw/ntcp?rev=8034140e052328742afcd2b0161d5f624573bc30#8034140e052328742afcd2b0161d5f624573bc30"
 dependencies = [
  "cc",
  "ntcp-io",
@@ -184,7 +185,7 @@ dependencies = [
 [[package]]
 name = "ntcp-ip"
 version = "0.0.1"
-source = "git+https://github.com/minhuw/ntcp?rev=a78a47c88321fe1a9d1fec04db658f5cf8d53006#a78a47c88321fe1a9d1fec04db658f5cf8d53006"
+source = "git+https://github.com/minhuw/ntcp?rev=8034140e052328742afcd2b0161d5f624573bc30#8034140e052328742afcd2b0161d5f624573bc30"
 dependencies = [
  "ntcp",
  "ntcp-ip-common",
@@ -193,12 +194,12 @@ dependencies = [
 [[package]]
 name = "ntcp-ip-common"
 version = "0.0.1"
-source = "git+https://github.com/minhuw/ntcp?rev=a78a47c88321fe1a9d1fec04db658f5cf8d53006#a78a47c88321fe1a9d1fec04db658f5cf8d53006"
+source = "git+https://github.com/minhuw/ntcp?rev=8034140e052328742afcd2b0161d5f624573bc30#8034140e052328742afcd2b0161d5f624573bc30"
 
 [[package]]
 name = "ntcp-ip6"
 version = "0.0.1"
-source = "git+https://github.com/minhuw/ntcp?rev=a78a47c88321fe1a9d1fec04db658f5cf8d53006#a78a47c88321fe1a9d1fec04db658f5cf8d53006"
+source = "git+https://github.com/minhuw/ntcp?rev=8034140e052328742afcd2b0161d5f624573bc30#8034140e052328742afcd2b0161d5f624573bc30"
 dependencies = [
  "ntcp",
  "ntcp-ip-common",
@@ -219,13 +220,14 @@ dependencies = [
 [[package]]
 name = "ntcp-native"
 version = "0.0.1"
-source = "git+https://github.com/minhuw/ntcp?rev=a78a47c88321fe1a9d1fec04db658f5cf8d53006#a78a47c88321fe1a9d1fec04db658f5cf8d53006"
+source = "git+https://github.com/minhuw/ntcp?rev=8034140e052328742afcd2b0161d5f624573bc30#8034140e052328742afcd2b0161d5f624573bc30"
 dependencies = [
  "hmac",
  "ntcp",
  "ntcp-arp",
  "ntcp-ethernet",
  "ntcp-host",
+ "ntcp-icmp",
  "ntcp-io",
  "ntcp-ip",
  "ntcp-ip6",
@@ -235,7 +237,7 @@ dependencies = [
 [[package]]
 name = "ntcp-path"
 version = "0.0.1"
-source = "git+https://github.com/minhuw/ntcp?rev=a78a47c88321fe1a9d1fec04db658f5cf8d53006#a78a47c88321fe1a9d1fec04db658f5cf8d53006"
+source = "git+https://github.com/minhuw/ntcp?rev=8034140e052328742afcd2b0161d5f624573bc30#8034140e052328742afcd2b0161d5f624573bc30"
 dependencies = [
  "siphasher",
 ]
