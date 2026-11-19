@@ -35,8 +35,11 @@ serde_json = "1"
 [profile.dev]
 panic = "abort"
 
-# One codegen unit: the owner's hot path inlines across what Cargo's 16
-# units would split.
+# One codegen unit and fat LTO: the owner's hot path inlines across what
+# Cargo's 16 units and the crate boundaries would split. Cargo runs LTO only
+# for a unit whose crate types all take it, which "staticlib" with "rlib"
+# don't: default.nix builds the archive as a staticlib alone and checks it.
 [profile.release]
 panic = "abort"
 codegen-units = 1
+lto = "fat"

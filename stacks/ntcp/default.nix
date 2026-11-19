@@ -104,7 +104,7 @@ let
             debug = debugLevel != "0";
             # Cargo writes no compile commands; the status file's "build" reports what it built.
             checked = false;
-            source = "cargo --profile release (codegen-units 1), CARGO_PROFILE_RELEASE_OPT_LEVEL=${optLevel}, CARGO_PROFILE_RELEASE_DEBUG=${debugLevel} (stacks/ntcp)";
+            source = "cargo rustc --crate-type staticlib --profile release (codegen-units 1, fat LTO), CARGO_PROFILE_RELEASE_OPT_LEVEL=${optLevel}, CARGO_PROFILE_RELEASE_DEBUG=${debugLevel} (stacks/ntcp)";
           };
 
         shim = rustPlatform.buildRustPackage {
@@ -132,9 +132,10 @@ let
           ];
           inherit buildInputs;
 
-          # The library's flags for C and C++ consumers, from the archive just built.
+          # The archive as a staticlib alone (Cargo passes no -C lto for a unit that
+          # is also an rlib), and the library's flags for C and C++ consumers.
           postBuild = ''
-            cargo rustc --frozen --offline --lib --profile ${cargoProfile} \
+            cargo rustc --frozen --offline --lib --crate-type staticlib --profile ${cargoProfile} \
               --target ${stdenv.hostPlatform.rust.rustcTargetSpec} \
               -j "$NIX_BUILD_CORES" -- --print native-static-libs 2> native-static-libs.log
             native=$(sed -n 's/^note: native-static-libs: //p' native-static-libs.log | tail -n 1)
@@ -156,6 +157,21 @@ let
             for lib in common_mlx5 net_mlx5 mempool_ring bus_pci eal; do
               grep -q -- "-l:librte_$lib.a" dpdk-libs || { echo "libdpdk.pc does not link librte_$lib.a" >&2; exit 1; }
             done
+          '' + pkgs.lib.optionalString (cargoProfile == "release") ''
+            # Fat LTO leaves one Rust object, the shim's, beside compiler_builtins'
+            # (never part of LTO); without it every crate brings its own.
+            archive=target/${stdenv.hostPlatform.rust.rustcTargetSpec}/${profile}/libntcp_mux.a
+            $AR t "$archive" > members
+            { grep '\.rcgu\.o$' members | grep -v '^compiler_builtins-' || true; } > rust-objects
+            if [ "$(wc -l < rust-objects)" != 1 ] || ! grep -q '^ntcp_mux-' rust-objects; then
+              cat rust-objects >&2
+              echo "libntcp_mux.a holds $(wc -l < rust-objects) Rust objects, not one fat-LTO ntcp_mux object" >&2
+              exit 1
+            fi
+          '' + pkgs.lib.optionalString (debugLevel != "0") ''
+            $AR p "$archive" "$(cat rust-objects)" > lto.o
+            $READELF -S -W lto.o | grep -q ' \.debug_info ' || { echo "the fat-LTO object has no debug info" >&2; exit 1; }
+            rm lto.o
           '';
 
           preCheck = ''
