@@ -1103,6 +1103,10 @@ impl Owner {
         self.net.counters()
     }
 
+    pub fn icmp_counters(&self) -> ntcp_native::IcmpOutputCounters {
+        self.net.icmp_counters()
+    }
+
     /// Whether a listener opened or closed since the last call.
     pub fn take_listeners_changed(&mut self) -> bool {
         std::mem::take(&mut self.listeners_changed)
@@ -1174,7 +1178,7 @@ impl Owner {
             let (descriptors, probe) = (&self.descriptors, self.probe.as_deref_mut());
             let take = || {
                 (
-                    crate::status::counters(&net.counters()),
+                    crate::status::counters(&net.counters(), &net.icmp_counters()),
                     crate::status::refusals(refusals),
                     shim_status(
                         shim,
@@ -2871,6 +2875,9 @@ mod tests {
         }
         fn counters(&self) -> Counters {
             Counters::default()
+        }
+        fn icmp_counters(&self) -> ntcp_native::IcmpOutputCounters {
+            ntcp_native::IcmpOutputCounters::default()
         }
         fn set_wake_fd(&mut self, _: OwnedFd) -> ntcp_native::Result<()> {
             unimplemented!()

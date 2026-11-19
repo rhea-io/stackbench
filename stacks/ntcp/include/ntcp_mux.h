@@ -87,7 +87,10 @@
  * memory_refused_opens, memory_refused_growths, buffer_bytes, the receive
  * memory counts prune_called, rcv_pruned, ofo_pruned, rcv_collapsed,
  * rcv_queue_drops and ofo_drops, the received-frame counts rx_frames_held,
- * rx_frames_copied and rx_frames_collapsed, discarded,
+ * rx_frames_copied and rx_frames_collapsed, the ICMP output counts
+ * icmp_echo_replies, icmp_errors, icmp_dropped, icmp_unauthorized_routes,
+ * icmp_unsent, icmp_rate_limited_global and icmp_rate_limited_host,
+ * discarded,
  * drops (every discard by ntcp::DropReason, which discarded sums),
  * drop_events_lost, backend_backpressure, ...), its refusals for room (calls failed with
  * -EMFILE, -ENOMEM, or -EADDRNOTAVAIL for want of an ephemeral port) and the

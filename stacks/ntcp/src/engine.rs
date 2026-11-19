@@ -3,9 +3,9 @@
 
 use ntcp_io::{PacketIo, PacketLayer, TxOutcome};
 use ntcp_native::{
-    ConnId, ConnectOptions, ConnectionInfo, Counters, DrainReport, DriveReport, Event, Instant,
-    ListenerId, Network, PushReport, ReadOutcome, Readiness, Result, TimestampEvent, WorkBudget,
-    WriteOptions, WriteReceipt,
+    ConnId, ConnectOptions, ConnectionInfo, Counters, DrainReport, DriveReport, Event,
+    IcmpOutputCounters, Instant, ListenerId, Network, PushReport, ReadOutcome, Readiness, Result,
+    TimestampEvent, WorkBudget, WriteOptions, WriteReceipt,
 };
 use std::io;
 use std::net::SocketAddr;
@@ -89,6 +89,9 @@ pub trait Engine {
     fn failure(&self) -> Option<String>;
     fn wait_fd(&self) -> Option<RawFd>;
     fn counters(&self) -> Counters;
+    /// Network::icmp_counters (ntcp 401e56c4): the ICMP messages the
+    /// Network originated, dropped, left unsent or rate limited.
+    fn icmp_counters(&self) -> IcmpOutputCounters;
     /// The eventfd other members of the shared flows signal when they hand
     /// this Network a packet.
     fn set_wake_fd(&mut self, fd: OwnedFd) -> Result<()>;
@@ -195,6 +198,9 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn counters(&self) -> Counters {
         Network::counters(self)
+    }
+    fn icmp_counters(&self) -> IcmpOutputCounters {
+        Network::icmp_counters(self)
     }
     fn set_wake_fd(&mut self, fd: OwnedFd) -> Result<()> {
         Network::set_neighbor_wake_fd(self, fd)

@@ -1133,7 +1133,7 @@ pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
     };
     current.owner.flush();
     let counts = (
-        status::counters(&current.owner.counters()),
+        status::counters(&current.owner.counters(), &current.owner.icmp_counters()),
         status::refusals(current.owner.refusals()),
         current.owner.shim_status(owner::thread_cpu_ns()),
     );
@@ -1832,6 +1832,100 @@ mod tests {
         );
     }
 
+    /// The ones' complement sum of `bytes` (RFC 1071), as IPv4 and ICMP
+    /// headers carry it.
+    fn internet_checksum(bytes: &[u8]) -> u16 {
+        let mut sum: u32 = bytes
+            .chunks(2)
+            .map(|pair| u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)])))
+            .sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[test]
+    fn an_owner_answers_an_echo_request_and_its_counters_name_the_icmp_it_sent() {
+        let config = Config::parse(
+            r#"{"io": "loopback-pair", "address": "198.18.0.1", "owners": 1, "peer": "198.18.0.2",
+                "prefix_len": 24, "mtu": 1500, "max_connections": 8}"#,
+        )
+        .unwrap();
+        // ntcp 401e56c4 charges the owner's ICMP output queue to its budget:
+        // NetworkConfig::new's 64 messages of 160 B of slots each, 10,240 B
+        // for any number of connections.
+        let (wire, _) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let wire = Wire(wire);
+        let mut quiet = network_config(&config, config.address);
+        assert_eq!(quiet.icmp_output_messages, 64);
+        let with = quiet.buffer_budget(8, &wire).unwrap();
+        quiet.icmp_output_messages = 0;
+        assert_eq!(with - quiet.buffer_budget(8, &wire).unwrap(), 10_240);
+        let group = GroupMemory::of(24 << 30);
+        let flows = shared_flows(software_ownership(1), 1, LOOPBACK_INBOX, &config, group).unwrap();
+        let members = memberships(&config, flows, None).unwrap();
+        let (near, far) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        near.set_nonblocking(true).unwrap();
+        far.set_nonblocking(true).unwrap();
+        let now = owner::monotonic_ns();
+        let Built { mut net, .. } = build(
+            network_config(&config, config.address),
+            Wire(near),
+            &members[0],
+            now,
+            None,
+            (group, 1),
+        )
+        .unwrap();
+        let named = |net: &dyn Engine| {
+            let value = status::counters(&net.counters(), &net.icmp_counters());
+            [
+                "icmp_echo_replies",
+                "icmp_errors",
+                "icmp_dropped",
+                "icmp_unauthorized_routes",
+                "icmp_unsent",
+                "icmp_rate_limited_global",
+                "icmp_rate_limited_host",
+            ]
+            .map(|name| value[name].as_u64().unwrap())
+        };
+        assert_eq!(named(&*net), [0; 7]);
+        // An Echo Request from the peer, 198.18.0.2 to 198.18.0.1, with 4
+        // bytes of data.
+        let mut request = vec![
+            0x45, 0, 0, 32, 0x12, 0x34, 0, 0, 64, 1, 0, 0, 198, 18, 0, 2, 198, 18, 0, 1,
+        ];
+        let header = internet_checksum(&request);
+        request[10..12].copy_from_slice(&header.to_be_bytes());
+        let mut echo = vec![8, 0, 0, 0, 0xab, 0xcd, 0, 1, 1, 2, 3, 4];
+        let sum = internet_checksum(&echo);
+        echo[2..4].copy_from_slice(&sum.to_be_bytes());
+        request.extend_from_slice(&echo);
+        far.send(&request).unwrap();
+        let budget = ntcp_native::WorkBudget::new(64, 64, 64, 64);
+        let mut reply = [0u8; 2048];
+        let mut len = None;
+        for tick in 1..=10 {
+            net.drive(now + tick * 1_000_000, budget).unwrap();
+            if let Ok(n) = far.recv(&mut reply) {
+                len = Some(n);
+                break;
+            }
+        }
+        let reply = &reply[..len.expect("no Echo Reply")];
+        let ihl = usize::from(reply[0] & 0x0f) * 4;
+        assert_eq!(
+            (reply[9], &reply[12..20]),
+            (1, &[198, 18, 0, 1, 198, 18, 0, 2][..])
+        );
+        // Type 0 (Echo Reply), the request's identifier, sequence and data.
+        assert_eq!(reply[ihl], 0);
+        assert_eq!(&reply[ihl + 4..], &echo[4..]);
+        assert_eq!(named(&*net), [1, 0, 0, 0, 0, 0, 0]);
+    }
+
     const CONNECTIONS: usize = 4;
 
     /// An owner at `address` on `wire`, one end of the loopback engine's
@@ -2480,6 +2574,9 @@ mod tests {
         fn counters(&self) -> ntcp_native::Counters {
             self.net.counters()
         }
+        fn icmp_counters(&self) -> ntcp_native::IcmpOutputCounters {
+            self.net.icmp_counters()
+        }
         fn set_wake_fd(&mut self, fd: std::os::fd::OwnedFd) -> ntcp_native::Result<()> {
             self.net.set_wake_fd(fd)
         }
@@ -2673,6 +2770,9 @@ mod tests {
         }
         fn counters(&self) -> ntcp_native::Counters {
             Engine::counters(&self.net)
+        }
+        fn icmp_counters(&self) -> ntcp_native::IcmpOutputCounters {
+            Engine::icmp_counters(&self.net)
         }
         fn set_wake_fd(&mut self, fd: std::os::fd::OwnedFd) -> ntcp_native::Result<()> {
             Engine::set_wake_fd(&mut self.net, fd)
@@ -3242,6 +3342,7 @@ mod tests {
         uncounted!(ref failure() -> Option<String>);
         uncounted!(ref wait_fd() -> Option<std::os::fd::RawFd>);
         uncounted!(ref counters() -> ntcp_native::Counters);
+        uncounted!(ref icmp_counters() -> ntcp_native::IcmpOutputCounters);
         uncounted!(mut set_wake_fd(fd: std::os::fd::OwnedFd) -> ntcp_native::Result<()>);
     }
 

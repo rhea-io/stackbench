@@ -3707,6 +3707,19 @@ fn owners_on_one_address_each_accept_the_flows_they_own() {
         for name in ["rx_frames_held", "rx_frames_copied", "rx_frames_collapsed"] {
             assert_eq!(counter(member, name), 0, "{owner} {name}");
         }
+        // TCP alone between the owners: no ICMP message originated, none
+        // dropped, unsent, refused or rate limited.
+        for name in [
+            "icmp_echo_replies",
+            "icmp_errors",
+            "icmp_dropped",
+            "icmp_unauthorized_routes",
+            "icmp_unsent",
+            "icmp_rate_limited_global",
+            "icmp_rate_limited_host",
+        ] {
+            assert_eq!(counter(member, name), 0, "{owner} {name}");
+        }
         // ntcp's NetworkConfig::new sizes, which the shim keeps: send limits
         // autotuned up to 4 MiB, receive rings up to 32 MiB (wscale 10).
         assert_eq!(

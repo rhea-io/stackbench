@@ -313,6 +313,20 @@
 //! past 3/4 of it, to bring the frames out down to 1/2. Both only grow; on
 //! the loopback link all three stay 0.
 //!
+//! Every "counters" also holds ntcp's ICMP output counts (ntcp 401e56c4,
+//! Network::icmp_counters: the ICMP messages the owner's Network originates
+//! within Linux's rate limits), each the owner's own and only growing:
+//! "icmp_echo_replies", Echo Replies queued for answered Echo Requests;
+//! "icmp_errors", errors queued (Port and Protocol Unreachables, reassembly
+//! Time Exceeded, IPv6 Parameter Problems); "icmp_dropped", messages not
+//! queued for a full queue or a message larger than a slot;
+//! "icmp_unauthorized_routes", Echo Requests not answered because their
+//! reversed source route is not authorized; "icmp_unsent", queued messages
+//! discarded at the drain (no route or source, too large for the path, no
+//! identifier or neighbor, refused by the backend, or displaced); and
+//! "icmp_rate_limited_global" and "icmp_rate_limited_host", messages the
+//! rate limits refused (Linux's Icmp RateLimitGlobal and RateLimitHost).
+//!
 //! "mbufs_per_queue" is the mbufs of each port queue's pool
 //! (PortConfig::mbufs_per_queue), null on the loopback link.
 //!
@@ -379,9 +393,12 @@ pub struct Status {
     state: Mutex<State>,
 }
 
-/// An owner's ntcp counters as the status file names them. Fields a later
-/// ntcp adds are left out until they are named here.
-pub fn counters(counters: &ntcp_native::Counters) -> Value {
+/// An owner's ntcp counters as the status file names them, with its ICMP
+/// output counters `icmp` (Network::icmp_counters) as "icmp_<field>".
+/// Fields a later ntcp adds to Counters are left out until they are named
+/// here; IcmpOutputCounters is named whole, so that a later field of it
+/// fails the build until it is named.
+pub fn counters(counters: &ntcp_native::Counters, icmp: &ntcp_native::IcmpOutputCounters) -> Value {
     let ntcp_native::Counters {
         received,
         transmitted,
@@ -500,6 +517,22 @@ pub fn counters(counters: &ntcp_native::Counters) -> Value {
     value["rx_frames_held"] = rx_frames_held.into();
     value["rx_frames_copied"] = rx_frames_copied.into();
     value["rx_frames_collapsed"] = rx_frames_collapsed.into();
+    let ntcp_native::IcmpOutputCounters {
+        echo_replies,
+        errors,
+        dropped,
+        unauthorized_routes,
+        unsent,
+        rate_limited_global,
+        rate_limited_host,
+    } = *icmp;
+    value["icmp_echo_replies"] = echo_replies.into();
+    value["icmp_errors"] = errors.into();
+    value["icmp_dropped"] = dropped.into();
+    value["icmp_unauthorized_routes"] = unauthorized_routes.into();
+    value["icmp_unsent"] = unsent.into();
+    value["icmp_rate_limited_global"] = rate_limited_global.into();
+    value["icmp_rate_limited_host"] = rate_limited_host.into();
     value
 }
 
@@ -1174,7 +1207,18 @@ mod tests {
             .finished(
                 1,
                 (
-                    counters(&ntcp),
+                    counters(
+                        &ntcp,
+                        &ntcp_native::IcmpOutputCounters {
+                            echo_replies: 36,
+                            errors: 37,
+                            dropped: 38,
+                            unauthorized_routes: 39,
+                            unsent: 40,
+                            rate_limited_global: 41,
+                            rate_limited_host: 42,
+                        },
+                    ),
                     refusals(crate::owner::Refusals {
                         emfile: 1,
                         enomem: 0,
@@ -1231,6 +1275,13 @@ mod tests {
             ("rx_frames_held", json!(33)),
             ("rx_frames_copied", json!(34)),
             ("rx_frames_collapsed", json!(35)),
+            ("icmp_echo_replies", json!(36)),
+            ("icmp_errors", json!(37)),
+            ("icmp_dropped", json!(38)),
+            ("icmp_unauthorized_routes", json!(39)),
+            ("icmp_unsent", json!(40)),
+            ("icmp_rate_limited_global", json!(41)),
+            ("icmp_rate_limited_host", json!(42)),
         ] {
             assert_eq!(third["members"][1]["counters"][name], value, "{name}");
         }
