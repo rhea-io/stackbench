@@ -19,6 +19,11 @@ let
       };
       socketMuxPkg = socket-mux.makeSocketMux {
         inherit profiling tracepoint sanitizer build_type backend compiler local_dev;
+        # H2O links jemalloc; keep Seastar's allocator private to Seastar
+        # and its adapter (as Knot, HAProxy, ClickHouse and Manticore do).
+        seastarPrivateAllocator = backend == "seastar"
+          && sanitizer == ""
+          && builtins.elem build_type [ "Release" "RelWithDebInfo" ];
       };
       record = libs.buildType.follows {
         checked = !profiling;

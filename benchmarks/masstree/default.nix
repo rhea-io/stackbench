@@ -42,6 +42,11 @@ let
 
       socketMuxPkg = socket-mux.makeSocketMux {
         inherit tracepoint sanitizer build_type backend compiler profiling local_dev;
+        # Masstree links jemalloc; keep Seastar's allocator private to Seastar
+        # and its adapter (as Knot, HAProxy, ClickHouse and Manticore do).
+        seastarPrivateAllocator = backend == "seastar"
+          && sanitizer == ""
+          && builtins.elem build_type [ "Release" "RelWithDebInfo" ];
       };
       # Older stacks expose their actual DPDK as an input rather than passthru
       # (as Knot, HAProxy and Manticore select it).
