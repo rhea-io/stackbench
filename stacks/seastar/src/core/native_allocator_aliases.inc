@@ -1,4 +1,9 @@
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-attributes"
+#endif
+
 // Private C ABI allocator aliases: exact function entry points, no forwarding cost.
 extern "C" void* sb_seastar__Znwm(size_t) __attribute__((visibility("default"), alias("_Znwm")));
 extern "C" void* sb_seastar__Znam(size_t) __attribute__((visibility("default"), alias("_Znam")));
@@ -35,3 +40,7 @@ extern "C" __typeof__(::malloc_usable_size) sb_seastar_malloc_usable_size __attr
 extern "C" __typeof__(::malloc_trim) sb_seastar_malloc_trim __attribute__((visibility("default"), alias("malloc_trim")));
 extern "C" __typeof__(::free_sized) sb_seastar_free_sized __attribute__((visibility("default"), alias("free_sized")));
 extern "C" __typeof__(::free_aligned_sized) sb_seastar_free_aligned_sized __attribute__((visibility("default"), alias("free_aligned_sized")));
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
