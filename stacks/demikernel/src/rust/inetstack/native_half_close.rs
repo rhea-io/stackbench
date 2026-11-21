@@ -1259,9 +1259,9 @@ fn native_half_close_simulated_close_releases_descriptor() {
     request.finish(&mut net);
     assert!(request.eof);
 
-    // Released descriptors are reused oldest first, once 1024 have been handed out: c, the first, comes back from the
-    // 1025th socket() call.
-    for _ in 1..1024 {
+    // Released descriptors are reused oldest first, once 16384 have been handed out: c, the first, comes back from the
+    // 16385th socket() call.
+    for _ in 1..16384 {
         let qd: QDesc = net.client.socket(AF_INET_VALUE, SOCK_STREAM, 0).unwrap();
         assert_ne!(qd, c);
         net.client.close(qd).unwrap();
@@ -1278,19 +1278,19 @@ fn native_half_close_simulated_close_releases_descriptor() {
     }
 }
 
-/// Under socket churn with at most 1024 sockets open, every descriptor stays in 500 to 1523, the range the socket-mux
+/// Under socket churn with at most 16384 sockets open, every descriptor stays in 500 to 16883, the range the socket-mux
 /// adapter indexes, and no descriptor is handed out while it is still open.
 #[test]
 fn native_half_close_simulated_descriptor_reuse_stays_in_range() {
     simulated("descriptor reuse under socket churn");
     let mut net: Net = Net::new();
     let (listener, c, s) = net.connect();
-    let in_range = |qd: QDesc| (500..1524).contains(&u32::from(qd));
+    let in_range = |qd: QDesc| (500..16884).contains(&u32::from(qd));
     assert!(in_range(c));
-    // 1023 sockets stay open, one of them connected, while 3000 more are opened and closed one at a time; every 100th
+    // 16383 sockets stay open, one of them connected, while 3000 more are opened and closed one at a time; every 100th
     // of those connects first, so its connection outlives its descriptor.
     let mut open: HashSet<QDesc> = HashSet::from([c]);
-    while open.len() < 1023 {
+    while open.len() < 16383 {
         let qd: QDesc = net.client.socket(AF_INET_VALUE, SOCK_STREAM, 0).unwrap();
         assert!(in_range(qd), "descriptor {:?} out of range", qd);
         assert!(open.insert(qd), "descriptor {:?} handed out while open", qd);

@@ -48,9 +48,9 @@ pub trait IoQueue {
 /// I/O queue descriptors table.
 ///
 /// Released descriptors are reused oldest first, once [Self::FRESH_QDS] descriptors have been handed out.  From then on
-/// a closed descriptor waits only for those released before it, the length of the free list: with 1023 open, it is
+/// a closed descriptor waits only for those released before it, the length of the free list: with 16383 open, it is
 /// handed out again by the very next allocation.  While at most [Self::FRESH_QDS] descriptors are open, all of them
-/// stay below `BASE_QD + FRESH_QDS`, in 500 to 1523, the range the socket-mux Demikernel adapter indexes.
+/// stay below `BASE_QD + FRESH_QDS`, in 500 to 16883, the range the socket-mux Demikernel adapter indexes.
 pub struct IoQueueTable<T: IoQueue> {
     table: Vec<Option<T>>,
     free: VecDeque<usize>,
@@ -72,7 +72,7 @@ impl<T: IoQueue> IoQueueTable<T> {
     const BASE_QD: u32 = 500;
 
     /// Number of distinct descriptors handed out before released ones are reused.
-    const FRESH_QDS: usize = 1024;
+    const FRESH_QDS: usize = 16384;
 
     /// Creates an I/O queue descriptors table.
     pub fn new() -> Self {
