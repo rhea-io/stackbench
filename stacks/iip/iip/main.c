@@ -51,7 +51,7 @@
 #define IIP_CONF_TCP_SSTHRESH_INIT	(256)
 #endif
 #ifndef IIP_CONF_TCP_CONN_HT_SIZE
-#define IIP_CONF_TCP_CONN_HT_SIZE	(829) /* generally bigger is faster at the cost of memory consumption */
+#define IIP_CONF_TCP_CONN_HT_SIZE	(32771) /* generally bigger is faster at the cost of memory consumption */
 #endif
 #ifndef IIP_CONF_TCP_TIMESTAMP_ENABLE
 #define IIP_CONF_TCP_TIMESTAMP_ENABLE	(1)
@@ -1333,6 +1333,31 @@ static uint16_t iip_run(void *_mem, uint8_t mac[], uint32_t ip4_be, void *pkt[],
 									}
 								}
 								if (PB_TCP_HDR_HAS_SYN(p->buf)) {
+									if (conn && conn->state == __IIP_TCP_STATE_TIME_WAIT && !PB_TCP_HDR_HAS_ACK(p->buf)) {
+										/* RFC 1122 §4.2.2.13 / RFC 6191: reopen a TIME_WAIT 4-tuple on a new SYN. */
+										uint32_t old_seq = __iip_ntohl(conn->seq_be);
+										iip_ops_tcp_closed(conn, conn->local_mac, conn->local_ip4_be, conn->local_port_be,
+												conn->peer_mac, conn->peer_ip4_be, conn->peer_port_be,
+												conn->opaque, opaque);
+										{
+											uint8_t q;
+											for (q = 0; q < 5; q++) {
+												struct pb *qpb, *_qn;
+												__iip_q_for_each_safe(conn->head[q], qpb, _qn, 0) {
+													__iip_assert(qpb->pkt);
+													__iip_dequeue_obj(conn->head[q], qpb, 0);
+													__iip_free_pb(s, qpb, opaque);
+												}
+											}
+										}
+										__iip_dequeue_obj(s->tcp.conns_ht[(conn->peer_ip4_be + conn->local_port_be + conn->peer_port_be) % IIP_CONF_TCP_CONN_HT_SIZE], conn, 1);
+										__iip_dequeue_obj(s->tcp.conns, conn, 0);
+										__iip_memset(conn, 0, sizeof(struct iip_tcp_conn));
+										__iip_enqueue_obj(s->pool.conn, conn, 0);
+										if ((int32_t)(s->tcp.iss - old_seq) <= 0)
+											s->tcp.iss = old_seq + 65536U;
+										conn = NULL;
+									}
 									if (conn) { /* connect */
 										if (!PB_TCP_HDR_HAS_ACK(p->buf)) /* invalid, just ignore */
 											conn = NULL;

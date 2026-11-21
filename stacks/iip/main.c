@@ -47,7 +47,7 @@
 #define NUM_RX_DESC (1024)
 #define NUM_TX_DESC NUM_RX_DESC
 #define NUM_NETSTACK_PB (8192)
-#define NUM_NETSTACK_TCP_CONN (512)
+#define NUM_NETSTACK_TCP_CONN (32768)
 #define ETH_RX_BATCH (32)
 #define ETH_TX_BATCH (32)
 
@@ -542,7 +542,7 @@ static void iip_dpdk_engine_init(struct iip_dpdk_engine *engine, void *app_globa
 			}
 		}
 		{ /* allocate and associate memory for  tcp connection */
-			uint16_t i;
+			uint32_t i;
 			for (i = 0; i < NUM_NETSTACK_TCP_CONN; i++) {
 				void *conn = rte_zmalloc(NULL, iip_tcp_conn_size(), 8);
 				assert(conn);
