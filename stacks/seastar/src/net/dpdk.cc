@@ -2245,7 +2245,8 @@ inline std::optional<packet> dpdk_qp<true>::from_mbuf(rte_mbuf* m)
 template <bool HugetlbfsMemBackend>
 inline bool dpdk_qp<HugetlbfsMemBackend>::refill_one_cluster(rte_mbuf* head)
 {
-    for (; head != nullptr; head = head->next) {
+    while (head != nullptr) {
+        rte_mbuf* next = head->next;
         if (!refill_rx_mbuf(head)) {
             //
             // If we failed to allocate a new buffer - push the rest of the
@@ -2254,7 +2255,13 @@ inline bool dpdk_qp<HugetlbfsMemBackend>::refill_one_cluster(rte_mbuf* head)
             _rx_free_pkts.push_back(head);
             return false;
         }
+        // Restore the DPDK mempool invariant (like rte_pktmbuf_prefree_seg):
+        // LRO PMDs such as ixgbe assume pooled mbufs have next == nullptr and
+        // nb_segs == 1 and only overwrite next on non-final segments.
+        head->next = nullptr;
+        head->nb_segs = 1;
         _rx_free_bufs.push_back(head);
+        head = next;
     }
 
     return true;
