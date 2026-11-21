@@ -30,6 +30,7 @@ use crate::runtime::{
         rte_eth_macaddr_get,
         rte_eth_promiscuous_enable,
         rte_eth_rss_ip,
+        rte_eth_rx_mq_mode_RTE_ETH_MQ_RX_NONE as RTE_ETH_MQ_RX_NONE,
         rte_eth_rx_mq_mode_RTE_ETH_MQ_RX_RSS as RTE_ETH_MQ_RX_RSS,
         rte_eth_rx_offload_tcp_cksum,
         rte_eth_rx_offload_udp_cksum,
@@ -42,6 +43,7 @@ use crate::runtime::{
         rte_eth_tx_queue_setup,
         rte_eth_txconf,
         rte_ether_addr,
+        rte_socket_id,
         RTE_ETHER_MAX_JUMBO_FRAME_LEN,
         RTE_ETHER_MAX_LEN,
         RTE_ETH_DEV_NO_OWNER,
@@ -264,8 +266,13 @@ impl DPDKRuntime {
         if udp_checksum_offload {
             port_conf.rxmode.offloads |= unsafe { rte_eth_rx_offload_udp_cksum() as u64 };
         }
-        port_conf.rxmode.mq_mode = RTE_ETH_MQ_RX_RSS;
-        port_conf.rx_adv_conf.rss_conf.rss_hf = unsafe { rte_eth_rss_ip() as u64 } | dev_info.flow_type_rss_offloads;
+        let rss_hf: u64 = unsafe { rte_eth_rss_ip() as u64 } & dev_info.flow_type_rss_offloads;
+        port_conf.rxmode.mq_mode = if rss_hf != 0 {
+            RTE_ETH_MQ_RX_RSS
+        } else {
+            RTE_ETH_MQ_RX_NONE
+        };
+        port_conf.rx_adv_conf.rss_conf.rss_hf = rss_hf;
 
         port_conf.txmode.mq_mode = RTE_ETH_MQ_TX_NONE;
         if tcp_checksum_offload {
@@ -306,7 +313,7 @@ impl DPDKRuntime {
             }
         }
 
-        let socket_id: u32 = 0;
+        let socket_id: u32 = unsafe { rte_socket_id() };
 
         unsafe {
             for i in 0..rx_rings {
