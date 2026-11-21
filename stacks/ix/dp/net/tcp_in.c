@@ -309,17 +309,24 @@ tcp_input(struct eth_fg *cur_fg, struct pbuf *p, ipX_addr_t *cur_src_addr, ipX_a
      in the TIME-WAIT state. */
   pcb = tcp_input_find_list(&lwip_context,&cur_fg->tw_pcbs, cur_src_addr, cur_dest_addr);
   if (pcb) {
-	  /* We don't really care enough to move this PCB to the front
-	     of the list since we are not very likely to receive that
-	     many segments for connections in TIME-WAIT. */
-	  LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_input: packed for TIME_WAITing connection.\n"));
-	  tcp_timewait_input(&lwip_context, pcb, cur_src_addr, cur_dest_addr);
-	  pbuf_free(p);
-	  return;
+	  /* RFC 1122 §4.2.2.13 / RFC 6191: a fresh SYN with seqno > rcv_nxt
+	     for a listening port reopens a TIME-WAIT 4-tuple immediately
+	     instead of sending RST/ACK. */
+	  bool tw_reopen = ((lwip_context.flags & (TCP_SYN | TCP_ACK | TCP_RST | TCP_FIN)) == TCP_SYN) &&
+			   TCP_SEQ_GT(lwip_context.seqno, pcb->rcv_nxt);
+	  if (!tw_reopen) {
+		  /* We don't really care enough to move this PCB to the front
+		     of the list since we are not very likely to receive that
+		     many segments for connections in TIME-WAIT. */
+		  LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_input: packed for TIME_WAITing connection.\n"));
+		  tcp_timewait_input(&lwip_context, pcb, cur_src_addr, cur_dest_addr);
+		  pbuf_free(p);
+		  return;
+	  }
   }
 
-  /* Finally, if we still did not get a match, we check all PCBs that
-     are LISTENing for incoming connections. */
+  /* Finally, if we still did not get a match (or are checking whether a
+     TIME-WAIT 4-tuple can reopen), check all PCBs that are LISTENing. */
   lpcb = NULL;
   hlist_for_each(&percpu_get(tcp_cpu_lists).listen_pcbs, n) {
 	  lpcb = hlist_entry(n,struct tcp_pcb_listen,link);
@@ -362,9 +369,36 @@ tcp_input(struct eth_fg *cur_fg, struct pbuf *p, ipX_addr_t *cur_src_addr, ipX_a
   }
 #endif /* SO_REUSE */
   if (lpcb != NULL) {
+	  if (pcb != NULL) {
+		  /* Advance ISS past the old TIME-WAIT snd_nxt, then release
+		     the TIME-WAIT PCB identically to tcp_slowtmr(). */
+		  if (TCP_SEQ_LEQ(cur_fg->iss, pcb->snd_nxt))
+			  cur_fg->iss = pcb->snd_nxt + 65536;
+		  tcp_pcb_purge(pcb);
+		  if (pcb->link.prev != NULL) {
+			  hlist_del(&pcb->link);
+			  pcb->link.prev = NULL;
+			  pcb->link.next = NULL;
+		  }
+		  assert(pcb->local_port);
+		  if (!pcb->reuse_port)
+			  free_port(pcb->local_port, pcb);
+		  assert(pcb->allocated != 0);
+		  pcb->allocated = 0;
+		  memp_free(MEMP_TCP_PCB, pcb);
+		  pcb = NULL;
+	  }
 	  LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_input: packed for LISTENing connection.\n"));
 
 	  tcp_listen_input(&lwip_context,lpcb,idx,cur_src_addr,cur_dest_addr);
+	  pbuf_free(p);
+	  return;
+  }
+
+  if (pcb != NULL) {
+	  /* No listener matched the SYN; handle on the existing TIME-WAIT PCB. */
+	  LWIP_DEBUGF(TCP_INPUT_DEBUG, ("tcp_input: packed for TIME_WAITing connection.\n"));
+	  tcp_timewait_input(&lwip_context, pcb, cur_src_addr, cur_dest_addr);
 	  pbuf_free(p);
 	  return;
   }
