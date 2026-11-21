@@ -14,7 +14,7 @@ static int close_error[QLIMIT], close_calls[QLIMIT];
  * its qd and pending accepts; a connecting socket cannot be closed. Freed qds
  * are handed out again oldest first once NATIVE_FRESH_QDS distinct qds were
  * handed out, the native reuse threshold this run sets. */
-#define NATIVE_FRESH_QDS 1024
+#define NATIVE_FRESH_QDS (QLIMIT - QBASE)
 static unsigned short bound_port[QLIMIT];
 static int native_open[QLIMIT], native_linger[QLIMIT], shutdown_calls[QLIMIT];
 static int freed[QLIMIT], freed_head, freed_tail;

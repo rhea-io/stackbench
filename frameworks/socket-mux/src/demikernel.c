@@ -9,6 +9,7 @@
 #include <netinet/tcp.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/uio.h>
@@ -18,12 +19,11 @@
 /* Native runtime/queue/mod.rs BASE_QD=500. These are auxiliary qd-indexed
  * records, never substitute descriptors. Native close frees the qd of an
  * inactive or connected socket (a listener keeps its qd) and reuses freed qds
- * oldest first once 1024 distinct qds were handed out, so with release every
- * qd stays in this table while at most 1024 sockets are open; adopt() closes
- * and refuses any qd this table cannot hold.
- * ponytail: bounded scans; use active lists if measured polling cost warrants. */
+ * oldest first once 16384 distinct qds were handed out, so with release every
+ * qd stays in this table while at most 16384 sockets are open; adopt() closes
+ * and refuses any qd this table cannot hold. */
 #define QBASE 500
-#define QLIMIT 1524
+#define QLIMIT 16884
 #define EP_COUNT 64
 struct token { demi_qtoken_t qt; int pending, quarantined; };
 struct socket_state {
@@ -38,9 +38,15 @@ struct socket_state {
     size_t offset;
 };
 static struct socket_state sockets[QLIMIT];
+static uint16_t active_fds[QLIMIT - QBASE], active_pos[QLIMIT];
+static int active_count;
+static uint16_t closing_fds[QLIMIT - QBASE], closing_pos[QLIMIT];
+static int closing_count;
 static struct {
-    int used, cloexec, cursor;
+    int used, cloexec, cursor, member_count;
     unsigned char member[QLIMIT];
+    uint16_t member_fds[QLIMIT - QBASE];
+    uint16_t member_pos[QLIMIT];
     struct epoll_event interest[QLIMIT];
 } epolls[EP_COUNT];
 static atomic_int phase;
@@ -86,6 +92,46 @@ static int linger_native(int fd)
 {
     return demi_setsockopt(fd, SOL_SOCKET, SO_LINGER, &abort_on_close, sizeof(abort_on_close));
 }
+static void active_add(int fd)
+{
+    active_pos[fd] = (uint16_t)active_count;
+    active_fds[active_count++] = (uint16_t)fd;
+}
+static void active_del(int fd)
+{
+    int pos = active_pos[fd], last = --active_count;
+    if (pos != last) {
+        uint16_t moved = active_fds[last];
+        active_fds[pos] = moved;
+        active_pos[moved] = (uint16_t)pos;
+    }
+}
+static void closing_add(int fd)
+{
+    closing_pos[fd] = (uint16_t)closing_count;
+    closing_fds[closing_count++] = (uint16_t)fd;
+}
+static void closing_del(int fd)
+{
+    int pos = closing_pos[fd], last = --closing_count;
+    if (pos != last) {
+        uint16_t moved = closing_fds[last];
+        closing_fds[pos] = moved;
+        closing_pos[moved] = (uint16_t)pos;
+    }
+}
+static void epoll_remove(int ep, int fd)
+{
+    if (!epolls[ep].member[fd]) return;
+    epolls[ep].member[fd] = 0;
+    int pos = epolls[ep].member_pos[fd], last = --epolls[ep].member_count;
+    if (pos != last) {
+        uint16_t moved = epolls[ep].member_fds[last];
+        epolls[ep].member_fds[pos] = moved;
+        epolls[ep].member_pos[moved] = (uint16_t)pos;
+    }
+    if (epolls[ep].cursor >= epolls[ep].member_count) epolls[ep].cursor = 0;
+}
 /* A qd without a free record never becomes visible: close it natively,
  * resetting an accepted connection the application never saw. */
 static int adopt(int fd, int child)
@@ -97,6 +143,7 @@ static int adopt(int fd, int child)
     }
     sockets[fd].used = 1;
     sockets[fd].accepted = -1;
+    active_add(fd);
     return fd;
 }
 int mux_init(struct mux_initializer *init)
@@ -165,6 +212,8 @@ static int drain_closed(int fd)
         free_sga(&s->tx) && !error) error = errno;
     if (s->qd_freed && !s->rx.sga_buf && !s->tx.sga_buf && !s->connect.pending &&
         !s->accept.pending && !s->pop.pending && !s->push.pending) {
+        closing_del(fd);
+        active_del(fd);
         memset(s, 0, sizeof(*s));
         --admitted;
     }
@@ -175,8 +224,12 @@ static int close_socket(int fd)
     struct socket_state *s = &sockets[fd];
     /* Never resurrect the public handle, retry native close, or infer qd
      * reclamation from a failed one. */
-    s->closing = 1;
-    for (int i = 0; i < EP_COUNT; ++i) epolls[i].member[fd] = 0;
+    if (!s->closing) {
+        s->closing = 1;
+        closing_add(fd);
+    }
+    for (int i = 0; i < EP_COUNT; ++i)
+        if (epolls[i].used && epolls[i].member[fd]) epoll_remove(i, fd);
     progress(fd); /* Available results decide whether close must wait. */
     /* Linux answers the SYN-ACK of a socket closed while connecting with RST. */
     if (s->connect.pending) s->linger_abort = 1;
@@ -310,19 +363,24 @@ int mux_sync(void)
     if (ready()) return -1;
     int error = demi_poll();
     /* Even a poll/operation error must not strand independent completions. */
-    for (int fd = QBASE; fd < QLIMIT; ++fd) if (sockets[fd].used) progress(fd);
+    int n = active_count;
+    for (int i = 0; i < n; ++i) progress(active_fds[i]);
     /* Late accepted children must not escape a closed listener. Reset them
      * once, as Linux does, retaining state even when native close fails. */
-    for (int fd = QBASE; fd < QLIMIT; ++fd) {
+    for (int i = 0; i < closing_count; ++i) {
+        int fd = closing_fds[i];
         struct socket_state *s = &sockets[fd];
-        if (!s->used || !s->closing || s->accepted < 0) continue;
+        if (s->accepted < 0) continue;
         int child = s->accepted;
         s->accepted = -1;
         sockets[child].linger_abort = 1;
         if (close_socket(child) && !error) error = errno;
     }
-    for (int fd = QBASE; fd < QLIMIT; ++fd)
-        if (sockets[fd].used && sockets[fd].closing && drain_closed(fd) && !error) error = errno;
+    for (int i = 0; i < closing_count; ) {
+        int fd = closing_fds[i];
+        if (drain_closed(fd) && !error) error = errno;
+        if (i < closing_count && closing_fds[i] == fd) ++i;
+    }
     return result(error);
 }
 static int arm(struct socket_state *s, int fd)
@@ -636,8 +694,16 @@ int mux_epoll_ctl(int ep, int op, int fd, struct epoll_event *event)
     int member = epolls[ep].member[fd];
     if (op == EPOLL_CTL_ADD && member) return fail(EEXIST);
     if (op != EPOLL_CTL_ADD && !member) return fail(ENOENT);
-    epolls[ep].member[fd] = op != EPOLL_CTL_DEL;
-    if (op != EPOLL_CTL_DEL) epolls[ep].interest[fd] = *event;
+    if (op == EPOLL_CTL_DEL) {
+        epoll_remove(ep, fd);
+        return 0;
+    }
+    if (op == EPOLL_CTL_ADD) {
+        epolls[ep].member[fd] = 1;
+        epolls[ep].member_pos[fd] = (uint16_t)epolls[ep].member_count;
+        epolls[ep].member_fds[epolls[ep].member_count++] = (uint16_t)fd;
+    }
+    epolls[ep].interest[fd] = *event;
     return 0;
 }
 /* Linux tcp_poll: a reset or failed connection is closed both ways, with ERR
@@ -666,10 +732,11 @@ int mux_epoll_wait(int ep, struct epoll_event *events, int count, int timeout)
     uint64_t start = now_ms();
     do {
         if (mux_sync()) return -1;
-        int found = 0, cursor = epolls[ep].cursor;
-        for (int i = 0; i < QLIMIT - QBASE && found < count; ++i) {
-            int fd = QBASE + (cursor + i) % (QLIMIT - QBASE);
-            if (!epolls[ep].member[fd]) continue;
+        int found = 0, n = epolls[ep].member_count;
+        int cursor = n ? epolls[ep].cursor % n : 0;
+        for (int i = 0; i < n && found < count; ++i) {
+            int idx = (cursor + i) % n;
+            int fd = epolls[ep].member_fds[idx];
             struct socket_state *s = &sockets[fd];
             uint32_t interest = epolls[ep].interest[fd].events;
             /* Local accept admission exhaustion must not starve existing qds. */
@@ -681,7 +748,7 @@ int mux_epoll_wait(int ep, struct epoll_event *events, int count, int timeout)
             uint32_t mask = readiness(s) & (interest | EPOLLERR | EPOLLHUP);
             if (!mask) continue;
             events[found] = epolls[ep].interest[fd]; events[found++].events = mask;
-            epolls[ep].cursor = (fd - QBASE + 1) % (QLIMIT - QBASE);
+            epolls[ep].cursor = (idx + 1) % n;
         }
         if (found) return found;
     } while (timeout < 0 || now_ms() - start < (uint64_t)timeout);

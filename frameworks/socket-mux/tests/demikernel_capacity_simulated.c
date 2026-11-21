@@ -24,20 +24,25 @@ int main(int argc, char **argv)
     *(char *)fake[sockets[client].pop.qt].qr.qr_value.sga.sga_buf = 'x';
     for (int fd = QBASE + 2; fd < QLIMIT; ++fd)
         assert(mux_socket(AF_INET, SOCK_STREAM, 0) == fd);
-    assert(admitted == 1024);
+    assert(admitted == QLIMIT - QBASE);
     ERROR(mux_socket(AF_INET, SOCK_STREAM, 0), EMFILE);
     int ep = mux_epoll_create1(0);
     assert(ep >= 0);
-    struct epoll_event ev = {.events = EPOLLIN, .data.u64 = UINT64_C(0x123456789abcdef0)};
-    assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, listener, &ev));
-    ev.data.u64 = UINT64_C(0xfedcba9876543210);
-    assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, client, &ev));
+    struct epoll_event lev = {.events = EPOLLIN, .data.u64 = UINT64_C(0x123456789abcdef0)};
+    struct epoll_event cev = {.events = EPOLLIN, .data.u64 = UINT64_C(0xfedcba9876543210)};
+    if (argc == 1) {
+        assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, listener, &lev));
+        assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, client, &cev));
+    } else {
+        assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, client, &cev));
+        assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, listener, &lev));
+    }
     struct epoll_event events[2];
     /* count=2 forces scanning past an already-found client event to listener. */
     for (int i = 0; i < 2; ++i) {
         assert(mux_epoll_wait(ep, events, 2, 0) == 1);
         assert(events[0].events == EPOLLIN);
-        assert(events[0].data.u64 == ev.data.u64);
+        assert(events[0].data.u64 == cev.data.u64);
         assert(accepts == 0);
         ERROR(mux_accept(listener, NULL, NULL), EMFILE);
         assert(accepts == 0);
@@ -56,7 +61,7 @@ int main(int argc, char **argv)
         assert(native_open[fd] == (fd == listener));
     }
     assert(sockets[listener].closing);
-    /* After 1024 distinct qds native hands out the oldest freed one. */
+    /* After QLIMIT - QBASE distinct qds native hands out the oldest freed one. */
     int allocated = next_fd;
     int fd = mux_socket(AF_INET, SOCK_STREAM, 0);
     assert(fd == client && next_fd == allocated && admitted == 2);

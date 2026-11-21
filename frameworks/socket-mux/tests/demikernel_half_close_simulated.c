@@ -3,16 +3,16 @@
  * native C ABI. The doubles model the native close/shutdown semantics (close
  * frees a connection's qd and ends its pop with ECANCELED, a listener keeps
  * its qd, SHUT_WR queues a FIN, SO_LINGER {1, 0} aborts at close, and freed
- * qds are handed out again oldest first once 1024 distinct qds were handed
+ * qds are handed out again oldest first once 16384 distinct qds were handed
  * out). No native stack, EAL or device is started. */
 #include "../src/demikernel.c"
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
 #define ERROR(call, e) do { errno = 0; assert((call) == -1); assert(errno == (e)); } while (0)
-#define NATIVE_QDS 2048
-#define NATIVE_FRESH_QDS 1024 /* The native reuse threshold this run sets. */
-#define TOKENS 16384
+#define NATIVE_QDS (QLIMIT + 512)
+#define NATIVE_FRESH_QDS (QLIMIT - QBASE) /* The native reuse threshold this run sets. */
+#define TOKENS 524288
 #define MSS 4
 int mux_backend;
 static int allocs, frees, pushes, socket_calls;
@@ -28,7 +28,7 @@ static struct {
     unsigned gen;
     char log[64];
 } native[NATIVE_QDS];
-static unsigned next_token;
+static unsigned next_token, first_live_token = 1;
 static struct {
     int fd, ready, consumed, wait_error;
     unsigned gen;
@@ -50,10 +50,15 @@ static int submit(demi_qtoken_t *qt, int fd, demi_opcode_t op)
     fake[*qt].fd = fd; fake[*qt].op = op; fake[*qt].gen = native[fd].gen;
     return 0;
 }
+static void advance_live_tokens(void)
+{
+    while (first_live_token <= next_token && fake[first_live_token].consumed)
+        ++first_live_token;
+}
 /* Operations are bound to the connection, not to its qd number. */
 static int outstanding(int fd, demi_opcode_t op)
 {
-    for (unsigned t = 1; t <= next_token; ++t)
+    for (unsigned t = first_live_token; t <= next_token; ++t)
         if (fake[t].gen == native[fd].gen && fake[t].op == op && !fake[t].consumed) return 1;
     return 0;
 }
@@ -73,6 +78,7 @@ int demi_wait(demi_qresult_t *qr, demi_qtoken_t qt, const struct timespec *timeo
     if (fake[qt].wait_error) return fake[qt].wait_error;
     if (!fake[qt].ready) return ETIMEDOUT;
     *qr = fake[qt].qr; fake[qt].consumed = 1;
+    advance_live_tokens();
     return 0;
 }
 /* Native hands out NATIVE_FRESH_QDS distinct qds, then reuses freed ones
@@ -110,7 +116,7 @@ int demi_close(int fd)
     native[fd].open = 0;
     free_qds[free_tail++ % NATIVE_QDS] = fd;
     /* Pops are bound to the closed connection and end with ECANCELED. */
-    for (unsigned t = 1; cancel_on_close && t <= next_token; ++t)
+    for (unsigned t = first_live_token; cancel_on_close && t <= next_token; ++t)
         if (fake[t].gen == native[fd].gen && fake[t].op == DEMI_OPC_POP && !fake[t].ready && !fake[t].consumed)
             complete(t, ECANCELED);
     return 0;
@@ -591,7 +597,7 @@ static void capacity_cases(void)
     for (int i = 0; i < slots; ++i) assert(!mux_close(QBASE + i));
     assert(!admitted);
     for (int i = 0; i < slots; ++i) assert(!sockets[QBASE + i].used && native[QBASE + i].closes == 1);
-    /* After 1024 distinct qds native hands freed ones back, oldest first:
+    /* After 16384 distinct qds native hands freed ones back, oldest first:
      * released records serve them again, every slot. */
     for (int i = 0; i < slots; ++i) assert(mux_socket(AF_INET, SOCK_STREAM, 0) == QBASE + i);
     calls = socket_calls;
@@ -650,7 +656,7 @@ static void check_records(void)
 {
     static char pending[NATIVE_QDS];
     memset(pending, 0, sizeof(pending));
-    for (unsigned t = 1; t <= next_token; ++t) if (!fake[t].consumed) pending[fake[t].fd] = 1;
+    for (unsigned t = first_live_token; t <= next_token; ++t) if (!fake[t].consumed) pending[fake[t].fd] = 1;
     for (int fd = QBASE; fd < QLIMIT; ++fd)
         if (!sockets[fd].used) assert(!native[fd].open && !pending[fd]);
 }
@@ -676,7 +682,7 @@ static void reuse_cases(void)
     static int held[HELD];
     const int slots = QLIMIT - QBASE;
     char buf[4];
-    /* More than 1024 sockets churn one at a time through the rest of the
+    /* More than 16384 sockets churn one at a time through the rest of the
      * table while 1000 stay open: every adopt succeeds, with native qds
      * handed back inside the table. */
     for (int i = 0; i < HELD; ++i) held[i] = connected();
