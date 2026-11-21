@@ -179,8 +179,15 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 	/* Enable TX offloading */
 	txconf = &dev_info.default_txconf;
 	txconf->offloads = port_conf.txmode.offloads;
-	txconf->tx_rs_thresh = 64;
-	txconf->tx_free_thresh = 64;
+	/*
+	 * Respect non-zero PMD defaults (e.g. stock DPDK ixgbe caps
+	 * tx_rs_thresh at 32; upstream Caladan only raised it to 64 via a
+	 * local DPDK patch).
+	 */
+	if (!txconf->tx_free_thresh)
+		txconf->tx_free_thresh = txconf->tx_rs_thresh ? txconf->tx_rs_thresh : 64;
+	if (!txconf->tx_rs_thresh)
+		txconf->tx_rs_thresh = txconf->tx_free_thresh < 64 ? txconf->tx_free_thresh : 64;
 
 	/* Allocate and set up 1 TX queue per Ethernet port. */
 	for (q = 0; q < tx_rings; q++) {
