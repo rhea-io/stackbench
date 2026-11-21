@@ -42,15 +42,17 @@ static void __app_exit(void *opaque);
 #include <iip-dpdk/main.c>
 #pragma GCC diagnostic pop
 
-#define HANDLE_COUNT 1024
+#define HANDLE_COUNT 32768
 /* Emergency slots keep rejected handshakes owned until native close completes. */
 #define SLOT_COUNT (HANDLE_COUNT + NUM_NETSTACK_TCP_CONN)
 /* Room for pipelined small writes while their buffers await native ACKs.
  * The shared PB/mbuf reserve below still bounds aggregate admission. */
 #define TX_LIMIT 256
 /* Each admitted TX PB can need a recovery PB. Also leave three urgent
- * control PBs per native connection and one RX burst inside the engine. */
-#define TX_PB_RESERVE ((NUM_NETSTACK_PB + 3 * NUM_NETSTACK_TCP_CONN + ETH_RX_BATCH) / 2)
+ * control PBs per active connection (capped at 512 so TIME_WAIT capacity
+ * above 512 cannot push TX_PB_RESERVE past NUM_NETSTACK_PB) and one RX burst. */
+#define TX_CONTROL_CONNS (NUM_NETSTACK_TCP_CONN < 512 ? NUM_NETSTACK_TCP_CONN : 512)
+#define TX_PB_RESERVE ((NUM_NETSTACK_PB + 3 * TX_CONTROL_CONNS + ETH_RX_BATCH) / 2)
 #define TX_CHUNK 512 /* below minimum native MSS minus timestamp options */
 enum slot_kind { FREE, SOCKET, LISTENER, CONNECTION, EPOLL, CLOSING };
 struct rx_packet {
@@ -548,7 +550,7 @@ int mux_listen(int fd, int backlog)
     unsigned old = current->bound_ports[s->local.sin_port];
     if (old && old != (unsigned)fd + 1) return fail(EADDRINUSE);
     current->bound_ports[s->local.sin_port] = fd + 1;
-    s->backlog = backlog < 512 ? backlog : 512;
+    s->backlog = backlog < 4096 ? backlog : 4096;
     s->kind = LISTENER;
     return 0;
 }

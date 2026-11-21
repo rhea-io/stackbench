@@ -726,8 +726,8 @@ static void shutdown_case(bool graceful, bool reserve)
 static void send_budget(void)
 {
     /* Leave one TX allocation above the budget for one recovery PB per
-     * admitted write, three control PBs per native connection, and RX. */
-    const unsigned reserve = (NUM_NETSTACK_PB + 3 * NUM_NETSTACK_TCP_CONN + ETH_RX_BATCH) / 2;
+     * admitted write, three control PBs per active connection, and RX. */
+    const unsigned reserve = TX_PB_RESERVE;
     const unsigned count = reserve + 1;
     struct workspace *w = calloc(1, sizeof(*w));
     struct pb *packets = calloc(count, sizeof(*packets));
