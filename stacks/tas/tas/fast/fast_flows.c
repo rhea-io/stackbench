@@ -36,7 +36,8 @@
 #include "fastemu.h"
 #include "tcp_common.h"
 
-#define TCP_MSS (config.mtu - 50)
+/* 20B IP + 20B TCP + 12B padded TCP timestamp option (flow_tx_segment) = 52B. */
+#define TCP_MSS (config.mtu - 52)
 #define TCP_MAX_RTT 100000
 
 //#define SKIP_ACK 1
