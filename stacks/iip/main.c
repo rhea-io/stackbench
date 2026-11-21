@@ -518,11 +518,13 @@ static void iip_dpdk_engine_init(struct iip_dpdk_engine *engine, void *app_globa
 	engine->lcore_id = rte_lcore_id();
 	engine->queue_id = core_idx;
 	{ /* set queue id */
+		unsigned sid = rte_lcore_to_socket_id(rte_lcore_id());
 		uint16_t portid;
 		RTE_ETH_FOREACH_DEV(portid) {
+			assert(sid < RTE_MAX_LCORE && pktmbuf_pool[sid]);
 			io_opaque[core_idx][portid].portid = portid;
 			io_opaque[core_idx][portid].queueid = core_idx;
-			io_opaque[core_idx][portid].socketid = rte_socket_id_by_idx(rte_lcore_to_socket_id(rte_lcore_id()));
+			io_opaque[core_idx][portid].socketid = sid;
 		}
 	}
 	if (__iosub_max_epoll_wait_ms) { /* enable rx interrupt */
@@ -814,32 +816,35 @@ static void iip_dpdk_init(int *argcp, char *const **argvp)
 	iip_dpdk_parse_args(argc, argv);
 
 	{
-		uint32_t num_socket = rte_socket_count();
-		{
-			uint32_t i;
-			for (i = 0; i < num_socket; i++) {
-				printf("create mbuf pool for socket %u\n", i);
-				{
-					char mempool_name[32] = { 0 };
-					snprintf(mempool_name, sizeof(mempool_name), "mem-%u", i);
-					/* A retained TCP PB can own both a header and payload mbuf;
-					 * transmission clones both segments while the originals stay
-					 * alive until ACK. Budget these concurrent objects for every
-					 * engine, plus NIC ring ownership. Taking max(rings, PBs)
-					 * allowed a valid queued burst to exhaust the pool before TX
-					 * could allocate its clones. This is startup capacity only. */
-					uint32_t ring_mbufs = rte_eth_dev_count_avail() * rte_lcore_count()
-							* (NUM_RX_DESC + NUM_TX_DESC) * 2;
-					uint32_t owner_mbufs = NUM_NETSTACK_PB * rte_lcore_count() * 4;
-					uint32_t nb_mbufs = ring_mbufs + owner_mbufs;
-					printf("mbuf pool for socket %u: %u entries\n", i, nb_mbufs);
-					assert((pktmbuf_pool[i] = rte_pktmbuf_pool_create(mempool_name,
-									nb_mbufs,
-									512, 0,
-									0xffff /* large buffer */,
-									rte_socket_id_by_idx(i))) != NULL);
-				}
-			}
+		uint32_t socket_lcores[RTE_MAX_LCORE] = { 0 };
+		unsigned lcore_id;
+		RTE_LCORE_FOREACH(lcore_id) {
+			unsigned sid = rte_lcore_to_socket_id(lcore_id);
+			assert(sid < RTE_MAX_LCORE);
+			socket_lcores[sid]++;
+		}
+		for (unsigned sid = 0; sid < RTE_MAX_LCORE; sid++) {
+			if (!socket_lcores[sid])
+				continue;
+			printf("create mbuf pool for socket %u (%u lcores)\n", sid, socket_lcores[sid]);
+			char mempool_name[32] = { 0 };
+			snprintf(mempool_name, sizeof(mempool_name), "mem-%u", sid);
+			/* A retained TCP PB can own both a header and payload mbuf;
+			 * transmission clones both segments while the originals stay
+			 * alive until ACK. Budget these concurrent objects for every
+			 * engine, plus NIC ring ownership. Taking max(rings, PBs)
+			 * allowed a valid queued burst to exhaust the pool before TX
+			 * could allocate its clones. This is startup capacity only. */
+			uint32_t ring_mbufs = rte_eth_dev_count_avail() * socket_lcores[sid]
+					* (NUM_RX_DESC + NUM_TX_DESC) * 2;
+			uint32_t owner_mbufs = NUM_NETSTACK_PB * socket_lcores[sid] * 4;
+			uint32_t nb_mbufs = ring_mbufs + owner_mbufs;
+			printf("mbuf pool for socket %u: %u entries\n", sid, nb_mbufs);
+			assert((pktmbuf_pool[sid] = rte_pktmbuf_pool_create(mempool_name,
+							nb_mbufs,
+							512, 0,
+							0xffff /* large buffer */,
+							sid)) != NULL);
 		}
 	}
 
@@ -948,13 +953,16 @@ static void iip_dpdk_init(int *argcp, char *const **argvp)
 
 				printf("configuring port %u with %d queues (tx %u rx %u)\n", portid, num_queue, nb_txd, nb_rxd);
 				{
-					uint16_t i;
-					for (i = 0; i < num_queue; i++) {
-						assert(rte_eth_rx_queue_setup(portid, i, nb_rxd,
+					unsigned lcore_id;
+					RTE_LCORE_FOREACH(lcore_id) {
+						uint16_t q = rte_lcore_index(lcore_id);
+						unsigned sid = rte_lcore_to_socket_id(lcore_id);
+						assert(sid < RTE_MAX_LCORE && pktmbuf_pool[sid]);
+						assert(rte_eth_rx_queue_setup(portid, q, nb_rxd,
 									rte_eth_dev_socket_id(portid),
 									&dev_info.default_rxconf,
-									pktmbuf_pool[rte_socket_id_by_idx(rte_lcore_to_socket_id(i))]) >= 0);
-						assert(rte_eth_tx_queue_setup(portid, i, nb_txd,
+									pktmbuf_pool[sid]) >= 0);
+						assert(rte_eth_tx_queue_setup(portid, q, nb_txd,
 									rte_eth_dev_socket_id(portid),
 									&dev_info.default_txconf) >= 0);
 					}
