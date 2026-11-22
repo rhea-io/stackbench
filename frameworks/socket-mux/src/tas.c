@@ -5,6 +5,7 @@
 #endif
 
 #include<errno.h>
+#include<sched.h>
 #include<stdarg.h>
 #include<stdio.h>
 #include<tas_sockets.h>
@@ -26,15 +27,18 @@ int mux_init(struct mux_initializer *initializer) {
         return ret;
     }
 
-    cpu_set_t cpuset;
-	char hex_string[20];
+    cpu_set_t orig_cpuset, cpuset;
+    char hex_string[20];
 
-    if (sched_getaffinity(0, sizeof(cpuset), &cpuset) < 0) {
+    if (sched_getaffinity(0, sizeof(orig_cpuset), &orig_cpuset) < 0) {
         perror("sched_getaffinity");
         exit(-1);
     }
 
-    CPU_CLR(0, &cpuset);
+    cpuset = orig_cpuset;
+    if (CPU_COUNT(&cpuset) > 1) {
+        CPU_CLR(0, &cpuset);
+    }
     cpu_set_to_hex_string(&cpuset, hex_string, sizeof(hex_string));
 
     int dpdk_argc = 6;
@@ -46,7 +50,17 @@ int mux_init(struct mux_initializer *initializer) {
         "-c",
         hex_string,
     };
-    return rte_eal_init(dpdk_argc, dpdk_argv);
+    ret = rte_eal_init(dpdk_argc, dpdk_argv);
+    if (ret < 0) {
+        return ret;
+    }
+
+    if (sched_setaffinity(0, sizeof(orig_cpuset), &orig_cpuset) < 0) {
+        perror("sched_setaffinity");
+        return -1;
+    }
+
+    return ret;
 }
 
 int mux_fini() {
