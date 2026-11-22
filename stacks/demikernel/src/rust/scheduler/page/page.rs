@@ -77,6 +77,11 @@ impl WakerPage {
         self.completed.load() & (1 << ix) != 0
     }
 
+    /// Returns the raw completed bitmap for the target [WakerPage].
+    pub fn completed_bits(&self) -> u64 {
+        self.completed.load()
+    }
+
     /// Sets the completed flag for the `ix` future in the target [WakerPage].
     pub fn mark_completed(&self, ix: usize) {
         debug_assert!(ix < WAKER_BIT_LENGTH);

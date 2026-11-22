@@ -54,6 +54,7 @@ use crate::{
             QType,
         },
         timer::TimerRc,
+        types::demi_qtoken_t,
     },
     scheduler::{
         Scheduler,
@@ -677,6 +678,11 @@ impl InetStack {
                 handle.take_key();
             }
         }
+    }
+
+    /// Copies up to `out.len()` queue tokens of already-completed operations into `out` without polling or consuming them.
+    pub fn ready_qtokens(&self, out: &mut [demi_qtoken_t]) -> usize {
+        self.scheduler.completed_keys::<OperationTask>(out)
     }
 
     /// Given a handle representing a task in our scheduler. Return the results of this future

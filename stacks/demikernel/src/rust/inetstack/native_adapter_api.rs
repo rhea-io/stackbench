@@ -448,3 +448,80 @@ fn native_adapter_api_duplicate_reset_of_closed_connection() {
     server.poll_bg_work();
     assert!(server_rt.pop_frame_unchecked().is_none(), "a reset must not elicit another reset");
 }
+
+#[test]
+fn native_adapter_api_ready_qtokens() {
+    let (mut client, client_rt) = stack(ALICE_IPV4, ALICE_MAC, 1200);
+    let (mut server, server_rt) = stack(BOB_IPV4, BOB_MAC, 1200);
+    let mut out = [0u64; 16];
+
+    // Background TCP/ARP tasks must never appear in ready_qtokens.
+    exchange(&mut client, &client_rt, &mut server, &server_rt);
+    assert_eq!(client.ready_qtokens(&mut out), 0);
+    assert_eq!(server.ready_qtokens(&mut out), 0);
+
+    let listener = server.socket(AF_INET_VALUE, SOCK_STREAM, 0).unwrap();
+    server.bind(listener, SocketAddrV4::new(BOB_IPV4, 2119)).unwrap();
+    server.listen(listener, 8).unwrap();
+    let accept_qt = server.accept(listener).unwrap();
+    let c = client.socket(AF_INET_VALUE, SOCK_STREAM, 0).unwrap();
+    let connect_qt = client.connect(c, SocketAddrV4::new(BOB_IPV4, 2119)).unwrap();
+
+    let mut client_ready = 0;
+    let mut server_ready = 0;
+    let mut c_out = [0u64; 16];
+    let mut s_out = [0u64; 16];
+    for _ in 0..100 {
+        exchange(&mut client, &client_rt, &mut server, &server_rt);
+        client_ready = client.ready_qtokens(&mut c_out);
+        server_ready = server.ready_qtokens(&mut s_out);
+        if client_ready > 0 && server_ready > 0 {
+            break;
+        }
+    }
+    assert_eq!(client_ready, 1);
+    assert_eq!(c_out[0], u64::from(connect_qt));
+    assert_eq!(server_ready, 1);
+    assert_eq!(s_out[0], u64::from(accept_qt));
+
+    // Non-consuming check.
+    assert_eq!(client.ready_qtokens(&mut c_out), 1);
+    assert_eq!(server.ready_qtokens(&mut s_out), 1);
+
+    let ch = client.scheduler.from_raw_handle(connect_qt.into()).unwrap();
+    let sh = server.scheduler.from_raw_handle(accept_qt.into()).unwrap();
+    assert!(matches!(client.take_operation(ch).1, OperationResult::Connect));
+    let accepted = match server.take_operation(sh).1 {
+        OperationResult::Accept((qd, _)) => qd,
+        other => panic!("unexpected accept result: {:?}", other),
+    };
+    assert_eq!(client.ready_qtokens(&mut out), 0);
+    assert_eq!(server.ready_qtokens(&mut out), 0);
+
+    let pop_qt = server.pop(accepted, None).unwrap();
+    let push_qt = client.push2(c, b"ready-qtokens").unwrap();
+    client_ready = 0;
+    server_ready = 0;
+    for _ in 0..100 {
+        exchange(&mut client, &client_rt, &mut server, &server_rt);
+        client_ready = client.ready_qtokens(&mut c_out);
+        server_ready = server.ready_qtokens(&mut s_out);
+        if client_ready > 0 && server_ready > 0 {
+            break;
+        }
+    }
+    assert_eq!(client_ready, 1);
+    assert_eq!(c_out[0], u64::from(push_qt));
+    assert_eq!(server_ready, 1);
+    assert_eq!(s_out[0], u64::from(pop_qt));
+
+    let push_h = client.scheduler.from_raw_handle(push_qt.into()).unwrap();
+    let pop_h = server.scheduler.from_raw_handle(pop_qt.into()).unwrap();
+    assert!(matches!(client.take_operation(push_h).1, OperationResult::Push));
+    match server.take_operation(pop_h).1 {
+        OperationResult::Pop(_, buf) => assert_eq!(&buf[..], b"ready-qtokens"),
+        other => panic!("unexpected pop result: {:?}", other),
+    }
+    assert_eq!(client.ready_qtokens(&mut out), 0);
+    assert_eq!(server.ready_qtokens(&mut out), 0);
+}

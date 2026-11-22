@@ -22,6 +22,7 @@ use crate::{
         logging,
         types::{
             demi_qresult_t,
+            demi_qtoken_t,
             demi_sgarray_t,
         },
         QDesc,
@@ -255,6 +256,17 @@ impl LibOS {
         // (which would otherwise cause the operation to be freed).
         handle.take_key();
         Err(Fail::new(libc::EAGAIN, "operation not completed"))
+    }
+
+    /// Copies up to `out.len()` already-completed operation queue tokens into `out` without polling or consuming them.
+    pub fn ready_qtokens(&self, out: &mut [demi_qtoken_t]) -> Result<usize, Fail> {
+        match self {
+            LibOS::NetworkLibOS(libos) => libos.ready_qtokens(out),
+            LibOS::MemoryLibOS(_) => Err(Fail::new(
+                libc::ENOTSUP,
+                "ready_qtokens() is not supported on memory liboses",
+            )),
+        }
     }
 
     /// Waits for an I/O operation to complete or a timeout to expire.

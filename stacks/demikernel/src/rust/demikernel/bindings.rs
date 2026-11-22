@@ -740,6 +740,42 @@ pub extern "C" fn demi_try_wait(qr_out: *mut demi_qresult_t, qt: demi_qtoken_t) 
 }
 
 #[no_mangle]
+pub extern "C" fn demi_ready_qtokens(
+    qts_out: *mut demi_qtoken_t,
+    max_qts: libc::size_t,
+    count_out: *mut libc::size_t,
+) -> c_int {
+    trace!("demi_ready_qtokens() {:?} {:?} {:?}", qts_out, max_qts, count_out);
+
+    if count_out.is_null() || (max_qts > 0 && qts_out.is_null()) {
+        return libc::EINVAL;
+    }
+
+    let ret: Result<i32, Fail> = do_syscall(|libos| {
+        let out: &mut [demi_qtoken_t] = if max_qts == 0 {
+            &mut []
+        } else {
+            unsafe { slice::from_raw_parts_mut(qts_out, max_qts) }
+        };
+        match libos.ready_qtokens(out) {
+            Ok(n) => {
+                unsafe { *count_out = n };
+                0
+            },
+            Err(e) => {
+                trace!("demi_ready_qtokens() failed: {:?}", e);
+                e.errno
+            },
+        }
+    });
+
+    match ret {
+        Ok(ret) => ret,
+        Err(e) => e.errno,
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn demi_getsockname(qd: c_int, saddr: *mut sockaddr, size: *mut Socklen) -> c_int {
     get_socket_name(qd, saddr, size, false)
 }

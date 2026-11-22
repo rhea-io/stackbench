@@ -25,6 +25,11 @@ int main(void)
     demi_qresult_t qr;
     assert(demi_try_wait(NULL, 0) == EINVAL);
     assert(demi_try_wait(&qr, 0) == ENOSYS);
+    demi_qtoken_t ready_qt = 0;
+    size_t ready_count = 0;
+    assert(demi_ready_qtokens(NULL, 1, &ready_count) == EINVAL);
+    assert(demi_ready_qtokens(&ready_qt, 1, NULL) == EINVAL);
+    assert(demi_ready_qtokens(&ready_qt, 1, &ready_count) == ENOSYS);
     size_t mss = 123;
     assert(demi_tcp_mss(0, NULL) == EINVAL);
     assert(demi_tcp_mss(0, &mss) == ENOSYS);

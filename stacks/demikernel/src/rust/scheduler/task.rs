@@ -24,6 +24,7 @@ use ::std::{
 pub trait Task: Future<Output = ()> + Unpin + Any {
     fn get_name(&self) -> String;
     fn as_any(self: Box<Self>) -> Box<dyn Any>;
+    fn as_any_ref(&self) -> &dyn Any;
 }
 
 /// This trait is just for convenience of having defined associated types because we cannot define them on the struct
@@ -92,6 +93,10 @@ impl<R: Unpin + Clone + Any> Task for TaskWithResult<R> {
     }
 
     fn as_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+
+    fn as_any_ref(&self) -> &dyn Any {
         self
     }
 }

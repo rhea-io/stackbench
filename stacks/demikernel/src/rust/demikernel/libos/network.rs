@@ -10,6 +10,7 @@ use crate::{
         fail::Fail,
         types::{
             demi_qresult_t,
+            demi_qtoken_t,
             demi_sgarray_t,
         },
         QDesc,
@@ -254,6 +255,21 @@ impl NetworkLibOS {
             NetworkLibOS::Catnip(libos) => libos.pop(sockqd, size),
             #[cfg(feature = "catloop-libos")]
             NetworkLibOS::Catloop(libos) => libos.pop(sockqd, size),
+        }
+    }
+
+    /// Copies up to `out.len()` already-completed operation queue tokens into `out` without polling or consuming them.
+    #[allow(unreachable_patterns)]
+    pub fn ready_qtokens(&self, out: &mut [demi_qtoken_t]) -> Result<usize, Fail> {
+        match self {
+            #[cfg(feature = "catpowder-libos")]
+            NetworkLibOS::Catpowder(libos) => Ok(libos.ready_qtokens(out)),
+            #[cfg(feature = "catnip-libos")]
+            NetworkLibOS::Catnip(libos) => Ok(libos.ready_qtokens(out)),
+            _ => Err(Fail::new(
+                libc::ENOTSUP,
+                "ready_qtokens() is not supported on this libos",
+            )),
         }
     }
 

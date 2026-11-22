@@ -120,6 +120,10 @@ extern "C"
     /* Non-polling completion check for a queue token: writes *qr_out and returns 0 if already completed,
      * EAGAIN if still pending, or positive errno on failure. */
     extern int demi_try_wait(demi_qresult_t *qr_out, demi_qtoken_t qt);
+    /* Copies up to max_qts already-completed operation queue tokens into qts_out
+     * without polling or consuming them, writing the count to *count_out.
+     * Returns 0 on success or positive errno on failure. */
+    extern int demi_ready_qtokens(demi_qtoken_t *qts_out, size_t max_qts, size_t *count_out);
     /* TCP/IPv4 address queries: copy at most *len bytes, return the full address size in *len. */
     extern int demi_getsockname(int qd, struct sockaddr *addr, socklen_t *len);
     extern int demi_getpeername(int qd, struct sockaddr *addr, socklen_t *len);

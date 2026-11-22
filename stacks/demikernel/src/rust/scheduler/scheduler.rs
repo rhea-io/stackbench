@@ -116,6 +116,36 @@ impl Scheduler {
         Some(SchedulerHandle::new(key, page.clone()))
     }
 
+    /// Copies up to `out.len()` keys of completed tasks of type `T` into `out` without consuming them.
+    pub fn completed_keys<T: Task + 'static>(&self, out: &mut [u64]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let inner: Ref<Inner> = self.inner.borrow();
+        let mut count: usize = 0;
+
+        for (page_ix, page) in inner.pages.iter().enumerate() {
+            let completed: u64 = page.completed_bits();
+            if completed == 0 {
+                continue;
+            }
+            for subpage_ix in BitIter::from(completed) {
+                if count == out.len() {
+                    return count;
+                }
+                let ix: usize = (page_ix << WAKER_BIT_LENGTH_SHIFT) + subpage_ix;
+                if let Some(task) = inner.slab.get(ix) {
+                    if task.as_any_ref().is::<T>() {
+                        out[count] = ix as u64;
+                        count += 1;
+                    }
+                }
+            }
+        }
+
+        count
+    }
+
     /// Poll all futures which are ready to run again. Tasks in our scheduler are notified when
     /// relevant data or events happen. The relevant event have callback function (the waker) which
     /// they can invoke to notify the scheduler that future should be polled again.
@@ -350,6 +380,91 @@ mod tests {
         scheduler.poll();
         assert!(!completed.get(), "cancelled handshake timer completed later");
         assert!(sent.is_err(), "cancelled task retained its timer receiver");
+    }
+
+    #[test]
+    fn native_adapter_api_completed_keys_filters_task_type() {
+        type TargetTask = TaskWithResult<u32>;
+        let scheduler = Scheduler::default();
+
+        // Pending target task must be skipped.
+        let pending_handle = scheduler
+            .insert(TargetTask::new(
+                String::from("pending target"),
+                Box::pin(std::future::pending::<u32>()),
+            ))
+            .unwrap();
+
+        // Completed task of a different TaskWithResult type (e.g., BackgroundTask = TaskWithResult<()>)
+        // must be filtered out.
+        let other_handle = scheduler
+            .insert(DummyTask::new(
+                String::from("completed background"),
+                Box::pin(async {}),
+            ))
+            .unwrap();
+
+        // Two completed target tasks.
+        let target_a = scheduler
+            .insert(TargetTask::new(
+                String::from("completed target a"),
+                Box::pin(async { 11u32 }),
+            ))
+            .unwrap();
+        let target_b = scheduler
+            .insert(TargetTask::new(
+                String::from("completed target b"),
+                Box::pin(async { 22u32 }),
+            ))
+            .unwrap();
+
+        scheduler.poll();
+        assert!(!pending_handle.has_completed());
+        assert!(other_handle.has_completed());
+        assert!(target_a.has_completed());
+        assert!(target_b.has_completed());
+
+        let key_a = target_a.clone().into_raw();
+        let key_b = target_b.clone().into_raw();
+
+        // Output slice bound is respected (0 and 1).
+        let mut empty: [u64; 0] = [];
+        assert_eq!(scheduler.completed_keys::<TargetTask>(&mut empty), 0);
+
+        let mut one = [u64::MAX; 1];
+        assert_eq!(scheduler.completed_keys::<TargetTask>(&mut one), 1);
+        assert!(one[0] == key_a || one[0] == key_b);
+
+        // Non-consuming: repeated calls still see both completed target tasks, and not other_handle.
+        let mut all = [u64::MAX; 8];
+        let n1 = scheduler.completed_keys::<TargetTask>(&mut all);
+        assert_eq!(n1, 2);
+        let mut got1 = all[..n1].to_vec();
+        got1.sort();
+        let mut expected = vec![key_a, key_b];
+        expected.sort();
+        assert_eq!(got1, expected);
+
+        let n2 = scheduler.completed_keys::<TargetTask>(&mut all);
+        assert_eq!(n2, 2);
+
+        // Taking one removes it from subsequent completed_keys() results.
+        let taken = TargetTask::from(scheduler.take(target_a).as_any());
+        assert_eq!(taken.into_result(), Some(11u32));
+
+        let n3 = scheduler.completed_keys::<TargetTask>(&mut all);
+        assert_eq!(n3, 1);
+        assert_eq!(all[0], key_b);
+
+        // Taking the remaining target leaves zero TargetTask completions (other_handle is still filtered out).
+        let taken = TargetTask::from(scheduler.take(target_b).as_any());
+        assert_eq!(taken.into_result(), Some(22u32));
+        assert_eq!(scheduler.completed_keys::<TargetTask>(&mut all), 0);
+
+        // Clean up remaining handles.
+        let _ = scheduler.take(other_handle);
+        drop(pending_handle);
+        scheduler.poll();
     }
 
     #[bench]
