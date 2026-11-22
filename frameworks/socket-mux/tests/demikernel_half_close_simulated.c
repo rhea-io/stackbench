@@ -71,12 +71,12 @@ static void complete(demi_qtoken_t qt, int error)
 }
 int demi_init(int argc, char *const argv[]) { (void)argc; (void)argv; abort(); }
 int demi_poll(void) { assert(is_owner); return 0; }
-int demi_wait(demi_qresult_t *qr, demi_qtoken_t qt, const struct timespec *timeout)
+int demi_try_wait(demi_qresult_t *qr, demi_qtoken_t qt)
 {
-    assert(is_owner && timeout && !timeout->tv_sec && !timeout->tv_nsec);
+    assert(is_owner && qr != NULL);
     assert(qt && qt <= next_token && !fake[qt].consumed);
     if (fake[qt].wait_error) return fake[qt].wait_error;
-    if (!fake[qt].ready) return ETIMEDOUT;
+    if (!fake[qt].ready) return EAGAIN;
     *qr = fake[qt].qr; fake[qt].consumed = 1;
     advance_live_tokens();
     return 0;

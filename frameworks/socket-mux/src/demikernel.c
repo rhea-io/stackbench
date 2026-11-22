@@ -2,7 +2,6 @@
 #include "socket_mux.h"
 #include <demi/libos.h>
 #include <demi/sga.h>
-#include <demi/wait.h>
 #include <rte_lcore.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -274,9 +273,8 @@ static int completion(int fd, struct token *t, demi_opcode_t op, demi_qresult_t 
 {
     if (!t->pending || t->quarantined) return 0;
     if (owner()) return -1;
-    const struct timespec zero = {0};
-    int e = demi_wait(qr, t->qt, &zero);
-    if (e == ETIMEDOUT) return 0;
+    int e = demi_try_wait(qr, t->qt);
+    if (e == EAGAIN) return 0;
     if (e || qr->qr_qd != fd || qr->qr_qt != t->qt ||
         (qr->qr_opcode != op && qr->qr_opcode != DEMI_OPC_FAILED)) {
         /* No proof of this token's result: retain ownership, never wait on a
@@ -387,20 +385,22 @@ static int arm(struct socket_state *s, int fd)
 {
     if (s->closing) return fail(EBADF);
     if (s->terminal) return fail(s->terminal);
-    int e = 0;
     if (s->listener && s->accepted < 0 && !s->accept.pending) {
         if (admitted == QLIMIT - QBASE) return fail(EMFILE);
         /* Original accept allocates a child before scheduling. A submission
          * error does not prove reclamation: retain its reservation, no retry. */
         ++admitted;
-        e = demi_accept(&s->accept.qt, fd);
-        if (e) terminal(s, e);
-        else s->accept.pending = 1;
+        int e = demi_accept(&s->accept.qt, fd);
+        if (e) { terminal(s, e); return fail(e); }
+        s->accept.pending = 1;
+        return 1;
     } else if (s->connected && !s->rx.sga_buf && !s->eof && !s->pop.pending) {
-        e = demi_pop(&s->pop.qt, fd);
-        if (!e) s->pop.pending = 1;
+        int e = demi_pop(&s->pop.qt, fd);
+        if (e) return fail(e);
+        s->pop.pending = 1;
+        return 1;
     }
-    return result(e);
+    return 0;
 }
 static int address(const struct sockaddr *addr, socklen_t len)
 {
@@ -441,7 +441,7 @@ int mux_accept(int fd, struct sockaddr *addr, socklen_t *len)
     if (addr && !len) return fail(EFAULT);
     struct socket_state *s = lookup(fd); if (!s) return -1;
     if (!s->listener) return fail(EINVAL);
-    if (arm(s, fd)) return -1;
+    if (arm(s, fd) < 0) return -1;
     progress(fd);
     if (s->accepted < 0 && s->dropped) { s->dropped = 0; return fail(EMFILE); }
     if (s->accepted < 0) return fail(s->terminal ? s->terminal : EAGAIN);
@@ -595,7 +595,7 @@ static ssize_t io(int fd, const struct iovec *iov, size_t count, int flags, int 
         if (!s->tx.sga_buf) return fail(ENOMEM);
         data = s->tx.sga_segs[0].sgaseg_buf;
     } else {
-        if (arm(s, fd)) return -1;
+        if (arm(s, fd) < 0) return -1;
         progress(fd);
         if (s->terminal) return io_error(s, 0);
         if (s->eof) return 0;
@@ -731,8 +731,20 @@ int mux_epoll_wait(int ep, struct epoll_event *events, int count, int timeout)
     if (epoll_fd(ep)) return -1;
     uint64_t start = now_ms();
     do {
+        int n = epolls[ep].member_count;
+        for (int i = 0; i < n; ++i) {
+            int fd = epolls[ep].member_fds[i];
+            struct socket_state *s = &sockets[fd];
+            uint32_t interest = epolls[ep].interest[fd].events;
+            /* Local accept admission exhaustion must not starve existing qds. */
+            int accept_full = s->listener && s->accepted < 0 && !s->accept.pending &&
+                              admitted == QLIMIT - QBASE;
+            if ((interest & (EPOLLIN | EPOLLRDHUP)) && !accept_full &&
+                arm(s, fd) < 0 && !s->terminal) return -1;
+        }
         if (mux_sync()) return -1;
-        int found = 0, n = epolls[ep].member_count;
+        int found = 0;
+        n = epolls[ep].member_count;
         int cursor = n ? epolls[ep].cursor % n : 0;
         for (int i = 0; i < n && found < count; ++i) {
             int idx = (cursor + i) % n;
@@ -742,9 +754,11 @@ int mux_epoll_wait(int ep, struct epoll_event *events, int count, int timeout)
             /* Local accept admission exhaustion must not starve existing qds. */
             int accept_full = s->listener && s->accepted < 0 && !s->accept.pending &&
                               admitted == QLIMIT - QBASE;
-            if ((interest & (EPOLLIN | EPOLLRDHUP)) && !accept_full &&
-                arm(s, fd) && !s->terminal) return -1;
-            progress(fd);
+            if ((interest & (EPOLLIN | EPOLLRDHUP)) && !accept_full) {
+                int armed = arm(s, fd);
+                if (armed < 0 && !s->terminal) return -1;
+                if (armed > 0) progress(fd);
+            }
             uint32_t mask = readiness(s) & (interest | EPOLLERR | EPOLLHUP);
             if (!mask) continue;
             events[found] = epolls[ep].interest[fd]; events[found++].events = mask;

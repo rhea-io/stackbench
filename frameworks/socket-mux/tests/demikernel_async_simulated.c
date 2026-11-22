@@ -54,14 +54,14 @@ static void finish(struct token *t, int error)
     assert(t->pending && !fake[t->qt].consumed);
     complete(t->qt, error);
 }
-int demi_wait(demi_qresult_t *qr, demi_qtoken_t qt, const struct timespec *timeout)
+int demi_try_wait(demi_qresult_t *qr, demi_qtoken_t qt)
 {
     assert(!forbid_native_cleanup);
-    assert(is_owner && !timeout->tv_sec && !timeout->tv_nsec);
+    assert(is_owner && qr != NULL);
     assert(qt && qt <= next_token && !fake[qt].consumed);
     ++fake[qt].waits;
     if (fake[qt].wait_error) return fake[qt].wait_error;
-    if (!fake[qt].ready) return ETIMEDOUT;
+    if (!fake[qt].ready) return EAGAIN;
     *qr = fake[qt].qr; fake[qt].consumed = 1; return 0;
 }
 int demi_init(int argc, char *const argv[]) { (void)argc; (void)argv; abort(); }
@@ -259,7 +259,15 @@ int main(void)
     assert(!mux_epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL));
     uint64_t start = now_ms(); assert(!mux_epoll_wait(ep, &ev, 1, 3)); assert(now_ms() - start >= 3);
     /* EOF SGA is freed exactly once and remains level-triggered. */
-    ERROR(mux_read(fd, out, 1), EAGAIN); finish(&s->pop, 0);
+    ERROR(mux_read(fd, out, 1), EAGAIN);
+    /* A single epoll wait with a pending pop polls once and checks the token once. */
+    ev = (struct epoll_event){.events = EPOLLIN, .data.fd = fd};
+    assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev));
+    int polls_before = polled, waits_before = fake[s->pop.qt].waits;
+    assert(mux_epoll_wait(ep, &ev, 1, 0) == 0);
+    assert(polled == polls_before + 1 && fake[s->pop.qt].waits == waits_before + 1);
+    assert(!mux_epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL));
+    finish(&s->pop, 0);
     fake[s->pop.qt].qr.qr_value.sga = demi_sgaalloc(0);
     assert(mux_read(fd, out, 1) == 0 && frees == 3);
     assert(mux_read(fd, out, 1) == 0 && pops == 2 && frees == 3);
