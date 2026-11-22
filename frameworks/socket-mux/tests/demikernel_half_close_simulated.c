@@ -81,6 +81,16 @@ int demi_try_wait(demi_qresult_t *qr, demi_qtoken_t qt)
     advance_live_tokens();
     return 0;
 }
+int demi_ready_qtokens(demi_qtoken_t *qts_out, size_t max_qts, size_t *count_out)
+{
+    assert(is_owner);
+    if (!count_out || (max_qts && !qts_out)) return EINVAL;
+    size_t count = 0;
+    for (unsigned t = first_live_token; t <= next_token && count < max_qts; ++t)
+        if (fake[t].ready && !fake[t].consumed) qts_out[count++] = t;
+    *count_out = count;
+    return 0;
+}
 /* Native hands out NATIVE_FRESH_QDS distinct qds, then reuses freed ones
  * oldest first, and hands out fresh ones only while none is free. */
 static int native_alloc(void)

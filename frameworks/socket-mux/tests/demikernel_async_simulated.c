@@ -64,6 +64,17 @@ int demi_try_wait(demi_qresult_t *qr, demi_qtoken_t qt)
     if (!fake[qt].ready) return EAGAIN;
     *qr = fake[qt].qr; fake[qt].consumed = 1; return 0;
 }
+int demi_ready_qtokens(demi_qtoken_t *qts_out, size_t max_qts, size_t *count_out)
+{
+    assert(!forbid_native_cleanup);
+    assert(is_owner);
+    if (!count_out || (max_qts && !qts_out)) return EINVAL;
+    size_t count = 0;
+    for (unsigned t = 1; t <= next_token && count < max_qts; ++t)
+        if (fake[t].ready && !fake[t].consumed) qts_out[count++] = t;
+    *count_out = count;
+    return 0;
+}
 int demi_init(int argc, char *const argv[]) { (void)argc; (void)argv; abort(); }
 int demi_poll(void)
 {
@@ -260,12 +271,12 @@ int main(void)
     uint64_t start = now_ms(); assert(!mux_epoll_wait(ep, &ev, 1, 3)); assert(now_ms() - start >= 3);
     /* EOF SGA is freed exactly once and remains level-triggered. */
     ERROR(mux_read(fd, out, 1), EAGAIN);
-    /* A single epoll wait with a pending pop polls once and checks the token once. */
+    /* A single epoll wait with a pending unready pop polls once and skips demi_try_wait. */
     ev = (struct epoll_event){.events = EPOLLIN, .data.fd = fd};
     assert(!mux_epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev));
     int polls_before = polled, waits_before = fake[s->pop.qt].waits;
     assert(mux_epoll_wait(ep, &ev, 1, 0) == 0);
-    assert(polled == polls_before + 1 && fake[s->pop.qt].waits == waits_before + 1);
+    assert(polled == polls_before + 1 && fake[s->pop.qt].waits == waits_before);
     assert(!mux_epoll_ctl(ep, EPOLL_CTL_DEL, fd, NULL));
     finish(&s->pop, 0);
     fake[s->pop.qt].qr.qr_value.sga = demi_sgaalloc(0);
@@ -308,6 +319,66 @@ int main(void)
     for (int i = 0; i < EP_COUNT; ++i) assert(mux_epoll_create(1) == i);
     ERROR(mux_epoll_create(1), EMFILE);
     for (int i = 0; i < EP_COUNT; ++i) assert(!mux_close(i));
+    /* O(K) epoll: idle armed sockets never incur demi_try_wait; SO_ERROR clearing
+     * updates readiness; closing an epoll clears ep_mask so fd reuse sees no ghosts. */
+    {
+        int ep_ok = mux_epoll_create1(0); assert(ep_ok == 0);
+        int socks[8], idle_waits[8];
+        for (int i = 0; i < 8; ++i) {
+            socks[i] = mux_socket(AF_INET, SOCK_STREAM, 0);
+            ERROR(mux_connect(socks[i], (void *)&addr, sizeof(addr)), EINPROGRESS);
+            finish(&sockets[socks[i]].connect, 0);
+            assert(!mux_sync() && sockets[socks[i]].connected);
+            ev = (struct epoll_event){.events = EPOLLIN, .data.fd = socks[i]};
+            assert(!mux_epoll_ctl(ep_ok, EPOLL_CTL_ADD, socks[i], &ev));
+            assert(sockets[socks[i]].ep_mask == (UINT64_C(1) << ep_ok));
+        }
+        struct epoll_event ready_evs[8];
+        assert(mux_epoll_wait(ep_ok, ready_evs, 8, 0) == 0);
+        assert(epolls[ep_ok].unarmed_count == 0 && epolls[ep_ok].ready_count == 0);
+        for (int i = 0; i < 8; ++i) {
+            assert(sockets[socks[i]].pop.pending);
+            idle_waits[i] = fake[sockets[socks[i]].pop.qt].waits;
+        }
+        demi_qtoken_t ready_qt = sockets[socks[5]].pop.qt;
+        finish(&sockets[socks[5]].pop, 0);
+        demi_sgarray_t msg_sga = demi_sgaalloc(2); memcpy(msg_sga.sga_buf, "ok", 2);
+        fake[ready_qt].qr.qr_value.sga = msg_sga;
+        polls_before = polled;
+        assert(mux_epoll_wait(ep_ok, ready_evs, 8, 0) == 1);
+        assert(polled == polls_before + 1);
+        assert(ready_evs[0].data.fd == socks[5] && ready_evs[0].events == EPOLLIN);
+        for (int i = 0; i < 8; ++i) {
+            if (i == 5) assert(fake[ready_qt].waits == idle_waits[5] + 1);
+            else assert(fake[sockets[socks[i]].pop.qt].waits == idle_waits[i]);
+        }
+        assert(mux_read(socks[5], out, sizeof(out)) == 2 && !memcmp(out, "ok", 2));
+        assert(epolls[ep_ok].ready_count == 0 && epolls[ep_ok].unarmed_count == 1);
+        assert(mux_epoll_wait(ep_ok, ready_evs, 8, 0) == 0);
+        assert(epolls[ep_ok].unarmed_count == 0 && sockets[socks[5]].pop.pending);
+        /* SO_ERROR clearing drops EPOLLERR while preserving EPOLLIN | EPOLLHUP. */
+        finish(&sockets[socks[5]].pop, ECONNRESET);
+        assert(mux_epoll_wait(ep_ok, ready_evs, 8, 0) == 1);
+        assert(ready_evs[0].data.fd == socks[5] &&
+               ready_evs[0].events == (EPOLLIN | EPOLLERR | EPOLLHUP));
+        int so_err = 0; socklen_t so_len = sizeof(so_err);
+        assert(!mux_getsockopt(socks[5], SOL_SOCKET, SO_ERROR, &so_err, &so_len) &&
+               so_err == ECONNRESET);
+        assert(mux_epoll_wait(ep_ok, ready_evs, 8, 0) == 1);
+        assert(ready_evs[0].data.fd == socks[5] && ready_evs[0].events == (EPOLLIN | EPOLLHUP));
+        /* Closing ep_ok clears ep_mask on all members; reusing ep == 0 sees no stale events. */
+        assert(!mux_close(ep_ok));
+        for (int i = 0; i < 8; ++i) assert(sockets[socks[i]].ep_mask == 0);
+        int ep_reused = mux_epoll_create1(0); assert(ep_reused == 0);
+        finish(&sockets[socks[1]].pop, ECONNRESET);
+        assert(!mux_sync());
+        assert(mux_epoll_wait(ep_reused, ready_evs, 8, 0) == 0);
+        assert(epolls[ep_reused].ready_count == 0 && epolls[ep_reused].unarmed_count == 0);
+        assert(!mux_close(ep_reused));
+        for (int i = 0; i < 8; ++i) assert(!mux_close(socks[i]));
+        assert(!mux_sync());
+        for (int i = 0; i < 8; ++i) assert(!sockets[socks[i]].used);
+    }
     /* Completion identity is checked before state transitions. */
     int bad = mux_socket(AF_INET, SOCK_STREAM, 0);
     ERROR(mux_connect(bad, (void *)&addr, sizeof(addr)), EINPROGRESS);

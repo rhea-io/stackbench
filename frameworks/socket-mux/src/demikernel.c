@@ -24,6 +24,8 @@
 #define QBASE 500
 #define QLIMIT 16884
 #define EP_COUNT 64
+#define QT_MAP_CAP 131072u
+#define QT_MAP_MASK (QT_MAP_CAP - 1u)
 struct token { demi_qtoken_t qt; int pending, quarantined; };
 struct socket_state {
     int used, connected, listener, accepted, error, terminal, eof, cloexec;
@@ -32,20 +34,30 @@ struct socket_state {
      * dropped: an accepted child was refused; qd_freed: native close freed it;
      * reset: native failed the connection, its error pending until reported. */
     int wr_shut, shut_pending, linger_abort, dropped, qd_freed, reset;
+    uint64_t ep_mask;
     struct token accept, connect, pop, push;
     demi_sgarray_t rx, tx;
     size_t offset;
 };
 static struct socket_state sockets[QLIMIT];
-static uint16_t active_fds[QLIMIT - QBASE], active_pos[QLIMIT];
-static int active_count;
+static struct {
+    demi_qtoken_t qt;
+    uint16_t fd;
+    unsigned char used;
+} qt_map[QT_MAP_CAP];
 static uint16_t closing_fds[QLIMIT - QBASE], closing_pos[QLIMIT];
 static int closing_count;
 static struct {
-    int used, cloexec, cursor, member_count;
+    int used, cloexec, cursor, member_count, ready_count, unarmed_count;
     unsigned char member[QLIMIT];
     uint16_t member_fds[QLIMIT - QBASE];
     uint16_t member_pos[QLIMIT];
+    unsigned char ready_flag[QLIMIT];
+    uint16_t ready_fds[QLIMIT - QBASE];
+    uint16_t ready_pos[QLIMIT];
+    unsigned char unarmed_flag[QLIMIT];
+    uint16_t unarmed_fds[QLIMIT - QBASE];
+    uint16_t unarmed_pos[QLIMIT];
     struct epoll_event interest[QLIMIT];
 } epolls[EP_COUNT];
 static atomic_int phase;
@@ -66,10 +78,129 @@ static struct socket_state *lookup(int fd)
     if (fd < QBASE || fd >= QLIMIT || !sockets[fd].used || sockets[fd].closing) { fail(EBADF); return NULL; }
     return &sockets[fd];
 }
+static uint32_t qt_hash(demi_qtoken_t qt)
+{
+    return (uint32_t)(qt ^ (qt >> 17)) & QT_MAP_MASK;
+}
+static void qt_map_add(demi_qtoken_t qt, int fd)
+{
+    uint32_t i = qt_hash(qt);
+    while (qt_map[i].used) {
+        if (qt_map[i].qt == qt) {
+            qt_map[i].fd = (uint16_t)fd;
+            return;
+        }
+        i = (i + 1u) & QT_MAP_MASK;
+    }
+    qt_map[i].qt = qt;
+    qt_map[i].fd = (uint16_t)fd;
+    qt_map[i].used = 1;
+}
+static int qt_map_find(demi_qtoken_t qt)
+{
+    uint32_t i = qt_hash(qt);
+    while (qt_map[i].used) {
+        if (qt_map[i].qt == qt) return (int)qt_map[i].fd;
+        i = (i + 1u) & QT_MAP_MASK;
+    }
+    return -1;
+}
+static void qt_map_del(demi_qtoken_t qt)
+{
+    uint32_t i = qt_hash(qt);
+    while (qt_map[i].used && qt_map[i].qt != qt) i = (i + 1u) & QT_MAP_MASK;
+    if (!qt_map[i].used) return;
+    uint32_t hole = i;
+    for (;;) {
+        i = (i + 1u) & QT_MAP_MASK;
+        if (!qt_map[i].used) break;
+        uint32_t h = qt_hash(qt_map[i].qt);
+        if (((hole - h) & QT_MAP_MASK) < ((i - h) & QT_MAP_MASK)) {
+            qt_map[hole] = qt_map[i];
+            hole = i;
+        }
+    }
+    qt_map[hole].used = 0;
+}
+/* Linux tcp_poll: a reset or failed connection is closed both ways, with ERR
+ * until its error is reported; HUP needs both directions closed; after
+ * SHUT_WR sends fail at once, so OUT. */
+static uint32_t readiness(struct socket_state *s)
+{
+    uint32_t events = !s->terminal ? 0 : s->reset && !s->error ? EPOLLHUP : EPOLLERR | EPOLLHUP;
+    if (s->listener) return events | (s->accepted >= 0 || s->dropped ? EPOLLIN : 0);
+    if (s->terminal) return events | EPOLLIN | EPOLLRDHUP | EPOLLOUT;
+    if (s->rx.sga_buf || s->eof) events |= EPOLLIN;
+    if (s->eof) events |= EPOLLRDHUP | (s->wr_shut ? EPOLLHUP : 0);
+    if (s->connected && (s->wr_shut || (!s->tx.sga_buf && !s->push.pending))) events |= EPOLLOUT;
+    return events;
+}
+static void epoll_ready_add(int ep, int fd)
+{
+    if (epolls[ep].ready_flag[fd]) return;
+    epolls[ep].ready_flag[fd] = 1;
+    epolls[ep].ready_pos[fd] = (uint16_t)epolls[ep].ready_count;
+    epolls[ep].ready_fds[epolls[ep].ready_count++] = (uint16_t)fd;
+}
+static void epoll_ready_del(int ep, int fd)
+{
+    if (!epolls[ep].ready_flag[fd]) return;
+    epolls[ep].ready_flag[fd] = 0;
+    int pos = epolls[ep].ready_pos[fd], last = --epolls[ep].ready_count;
+    if (pos != last) {
+        uint16_t moved = epolls[ep].ready_fds[last];
+        epolls[ep].ready_fds[pos] = moved;
+        epolls[ep].ready_pos[moved] = (uint16_t)pos;
+    }
+    if (epolls[ep].cursor >= epolls[ep].ready_count) epolls[ep].cursor = 0;
+}
+static void epoll_unarmed_add(int ep, int fd)
+{
+    if (epolls[ep].unarmed_flag[fd]) return;
+    epolls[ep].unarmed_flag[fd] = 1;
+    epolls[ep].unarmed_pos[fd] = (uint16_t)epolls[ep].unarmed_count;
+    epolls[ep].unarmed_fds[epolls[ep].unarmed_count++] = (uint16_t)fd;
+}
+static void epoll_unarmed_del(int ep, int fd)
+{
+    if (!epolls[ep].unarmed_flag[fd]) return;
+    epolls[ep].unarmed_flag[fd] = 0;
+    int pos = epolls[ep].unarmed_pos[fd], last = --epolls[ep].unarmed_count;
+    if (pos != last) {
+        uint16_t moved = epolls[ep].unarmed_fds[last];
+        epolls[ep].unarmed_fds[pos] = moved;
+        epolls[ep].unarmed_pos[moved] = (uint16_t)pos;
+    }
+}
+static void sync_epoll_one(int ep, int fd)
+{
+    struct socket_state *s = &sockets[fd];
+    uint32_t interest = epolls[ep].interest[fd].events;
+    uint32_t mask = readiness(s) & (interest | EPOLLERR | EPOLLHUP);
+    if (mask) epoll_ready_add(ep, fd);
+    else epoll_ready_del(ep, fd);
+    int want_arm = (interest & (EPOLLIN | EPOLLRDHUP)) && !s->closing && !s->terminal &&
+                   ((s->listener && s->accepted < 0 && !s->accept.pending) ||
+                    (s->connected && !s->rx.sga_buf && !s->eof && !s->pop.pending));
+    if (want_arm) epoll_unarmed_add(ep, fd);
+    else epoll_unarmed_del(ep, fd);
+}
+static void sync_epoll(int fd)
+{
+    uint64_t mask = sockets[fd].ep_mask;
+    while (mask) {
+        int ep = __builtin_ctzll(mask);
+        mask &= mask - 1;
+        sync_epoll_one(ep, fd);
+    }
+}
 static void terminal(struct socket_state *s, int e)
 {
     /* Preserve the first terminal cause without re-latching cleared SO_ERROR. */
-    if (!s->terminal) s->error = s->terminal = e;
+    if (!s->terminal) {
+        s->error = s->terminal = e;
+        sync_epoll((int)(s - sockets));
+    }
 }
 /* The native connection failed first (reset, refusal, timeout): as in Linux
  * both directions are closed and the error is reported once (io_error). */
@@ -90,20 +221,6 @@ static int free_sga(demi_sgarray_t *sga)
 static int linger_native(int fd)
 {
     return demi_setsockopt(fd, SOL_SOCKET, SO_LINGER, &abort_on_close, sizeof(abort_on_close));
-}
-static void active_add(int fd)
-{
-    active_pos[fd] = (uint16_t)active_count;
-    active_fds[active_count++] = (uint16_t)fd;
-}
-static void active_del(int fd)
-{
-    int pos = active_pos[fd], last = --active_count;
-    if (pos != last) {
-        uint16_t moved = active_fds[last];
-        active_fds[pos] = moved;
-        active_pos[moved] = (uint16_t)pos;
-    }
 }
 static void closing_add(int fd)
 {
@@ -129,7 +246,9 @@ static void epoll_remove(int ep, int fd)
         epolls[ep].member_fds[pos] = moved;
         epolls[ep].member_pos[moved] = (uint16_t)pos;
     }
-    if (epolls[ep].cursor >= epolls[ep].member_count) epolls[ep].cursor = 0;
+    epoll_ready_del(ep, fd);
+    epoll_unarmed_del(ep, fd);
+    sockets[fd].ep_mask &= ~(UINT64_C(1) << ep);
 }
 /* A qd without a free record never becomes visible: close it natively,
  * resetting an accepted connection the application never saw. */
@@ -142,7 +261,6 @@ static int adopt(int fd, int child)
     }
     sockets[fd].used = 1;
     sockets[fd].accepted = -1;
-    active_add(fd);
     return fd;
 }
 int mux_init(struct mux_initializer *init)
@@ -212,7 +330,6 @@ static int drain_closed(int fd)
     if (s->qd_freed && !s->rx.sga_buf && !s->tx.sga_buf && !s->connect.pending &&
         !s->accept.pending && !s->pop.pending && !s->push.pending) {
         closing_del(fd);
-        active_del(fd);
         memset(s, 0, sizeof(*s));
         --admitted;
     }
@@ -227,8 +344,12 @@ static int close_socket(int fd)
         s->closing = 1;
         closing_add(fd);
     }
-    for (int i = 0; i < EP_COUNT; ++i)
-        if (epolls[i].used && epolls[i].member[fd]) epoll_remove(i, fd);
+    uint64_t mask = s->ep_mask;
+    while (mask) {
+        int ep = __builtin_ctzll(mask);
+        mask &= mask - 1;
+        epoll_remove(ep, fd);
+    }
     progress(fd); /* Available results decide whether close must wait. */
     /* Linux answers the SYN-ACK of a socket closed while connecting with RST. */
     if (s->connect.pending) s->linger_abort = 1;
@@ -280,9 +401,11 @@ static int completion(int fd, struct token *t, demi_opcode_t op, demi_qresult_t 
         /* No proof of this token's result: retain ownership, never wait on a
          * possibly consumed/stale token again. Runtime reclamation stays blocked. */
         t->quarantined = 1;
+        qt_map_del(t->qt);
         return fail(e ? e : EPROTO);
     }
     t->pending = 0;
+    qt_map_del(t->qt);
     return 1;
 }
 /* Native SHUT_WR queues the FIN behind data the stack accepted, so it waits
@@ -353,7 +476,26 @@ static void progress(int fd)
         s->tx_retry = 0;
         int e = demi_push(&s->push.qt, fd, &s->tx);
         if (e) { s->tx_uncertain = 1; terminal(s, e); } /* Not safe to retry/free. */
-        else s->push.pending = 1;
+        else { s->push.pending = 1; qt_map_add(s->push.qt, fd); }
+    }
+    sync_epoll(fd);
+}
+static int reap_ready(void)
+{
+    demi_qtoken_t qts[512];
+    for (;;) {
+        size_t n = 0;
+        int e = demi_ready_qtokens(qts, sizeof(qts) / sizeof(qts[0]), &n);
+        if (e) return e;
+        int progressed = 0;
+        for (size_t i = 0; i < n; ++i) {
+            int fd = qt_map_find(qts[i]);
+            if (fd >= 0) {
+                progress(fd);
+                progressed = 1;
+            }
+        }
+        if (n < sizeof(qts) / sizeof(qts[0]) || !progressed) return 0;
     }
 }
 int mux_sync(void)
@@ -361,8 +503,8 @@ int mux_sync(void)
     if (ready()) return -1;
     int error = demi_poll();
     /* Even a poll/operation error must not strand independent completions. */
-    int n = active_count;
-    for (int i = 0; i < n; ++i) progress(active_fds[i]);
+    int reap_error = reap_ready();
+    if (!error) error = reap_error;
     /* Late accepted children must not escape a closed listener. Reset them
      * once, as Linux does, retaining state even when native close fails. */
     for (int i = 0; i < closing_count; ++i) {
@@ -393,11 +535,15 @@ static int arm(struct socket_state *s, int fd)
         int e = demi_accept(&s->accept.qt, fd);
         if (e) { terminal(s, e); return fail(e); }
         s->accept.pending = 1;
+        qt_map_add(s->accept.qt, fd);
+        sync_epoll(fd);
         return 1;
     } else if (s->connected && !s->rx.sga_buf && !s->eof && !s->pop.pending) {
         int e = demi_pop(&s->pop.qt, fd);
         if (e) return fail(e);
         s->pop.pending = 1;
+        qt_map_add(s->pop.qt, fd);
+        sync_epoll(fd);
         return 1;
     }
     return 0;
@@ -420,7 +566,7 @@ int mux_listen(int fd, int backlog)
 {
     struct socket_state *s = lookup(fd); if (!s) return -1;
     int e = demi_listen(fd, backlog);
-    if (!e) s->listener = 1;
+    if (!e) { s->listener = 1; sync_epoll(fd); }
     return result(e);
 }
 int mux_connect(int fd, const struct sockaddr *addr, socklen_t len)
@@ -434,6 +580,8 @@ int mux_connect(int fd, const struct sockaddr *addr, socklen_t len)
     int e = demi_connect(&s->connect.qt, fd, addr, len);
     if (e) return fail(e);
     s->connect.pending = 1;
+    qt_map_add(s->connect.qt, fd);
+    sync_epoll(fd);
     return fail(EINPROGRESS);
 }
 int mux_accept(int fd, struct sockaddr *addr, socklen_t *len)
@@ -443,11 +591,12 @@ int mux_accept(int fd, struct sockaddr *addr, socklen_t *len)
     if (!s->listener) return fail(EINVAL);
     if (arm(s, fd) < 0) return -1;
     progress(fd);
-    if (s->accepted < 0 && s->dropped) { s->dropped = 0; return fail(EMFILE); }
+    if (s->accepted < 0 && s->dropped) { s->dropped = 0; sync_epoll(fd); return fail(EMFILE); }
     if (s->accepted < 0) return fail(s->terminal ? s->terminal : EAGAIN);
     int child = s->accepted;
     if (addr && result(demi_getpeername(child, addr, len))) return -1;
     s->accepted = -1;
+    sync_epoll(fd);
     return child;
 }
 static int getname(int fd, struct sockaddr *addr, socklen_t *len, int peer)
@@ -463,7 +612,13 @@ int mux_remote_getsockname(int cpu, int fd, struct sockaddr *a, socklen_t *n)
 int mux_close(int fd)
 {
     if (ready()) return -1;
-    if (fd >= 0 && fd < EP_COUNT && epolls[fd].used) { memset(&epolls[fd], 0, sizeof(epolls[fd])); return 0; }
+    if (fd >= 0 && fd < EP_COUNT && epolls[fd].used) {
+        uint64_t bit = ~(UINT64_C(1) << fd);
+        for (int i = 0; i < epolls[fd].member_count; ++i)
+            sockets[epolls[fd].member_fds[i]].ep_mask &= bit;
+        memset(&epolls[fd], 0, sizeof(epolls[fd]));
+        return 0;
+    }
     struct socket_state *s = lookup(fd); if (!s) return -1;
     return close_socket(fd);
 }
@@ -478,7 +633,9 @@ int mux_shutdown(int fd, int how)
     if (s->wr_shut) return 0;
     s->wr_shut = s->shut_pending = 1;
     /* Also when only the native call finds the failure; it stays latched. */
-    return shut_native(fd) ? fail(ENOTCONN) : 0;
+    int e = shut_native(fd);
+    sync_epoll(fd);
+    return e ? fail(ENOTCONN) : 0;
 }
 int mux_fcntl(int fd, int cmd, ...)
 {
@@ -519,7 +676,7 @@ int mux_getsockopt(int fd, int level, int opt, void *value, socklen_t *len)
     }
     size_t n = *len < sizeof(v) ? *len : sizeof(v);
     memcpy(value, &v, n); *len = sizeof(v);
-    if (opt == SO_ERROR) s->error = 0;
+    if (level == SOL_SOCKET && opt == SO_ERROR) { s->error = 0; sync_epoll(fd); }
     return 0;
 }
 int mux_setsockopt(int fd, int level, int opt, const void *value, socklen_t len)
@@ -569,6 +726,7 @@ static ssize_t io_error(struct socket_state *s, int sending)
     if (!s->reset) return fail(s->terminal);
     int e = s->error;
     s->error = 0;
+    sync_epoll((int)(s - sockets));
     return e ? fail(e) : sending ? fail(EPIPE) : 0;
 }
 static ssize_t io(int fd, const struct iovec *iov, size_t count, int flags, int sending)
@@ -623,10 +781,15 @@ static ssize_t io(int fd, const struct iovec *iov, size_t count, int flags, int 
             return fail(e);
         }
         s->push.pending = s->tx_accepted = 1;
+        qt_map_add(s->push.qt, fd);
+        sync_epoll(fd);
         /* Accepted into one bounded adapter buffer, not native completion. */
     } else if (!(flags & MSG_PEEK)) {
         s->offset += n;
-        if (s->offset == s->rx.sga_segs[0].sgaseg_len && free_sga(&s->rx)) terminal(s, errno);
+        if (s->offset == s->rx.sga_segs[0].sgaseg_len) {
+            if (free_sga(&s->rx)) terminal(s, errno);
+            sync_epoll(fd);
+        }
     }
     return n;
 }
@@ -702,22 +865,28 @@ int mux_epoll_ctl(int ep, int op, int fd, struct epoll_event *event)
         epolls[ep].member[fd] = 1;
         epolls[ep].member_pos[fd] = (uint16_t)epolls[ep].member_count;
         epolls[ep].member_fds[epolls[ep].member_count++] = (uint16_t)fd;
+        sockets[fd].ep_mask |= UINT64_C(1) << ep;
     }
     epolls[ep].interest[fd] = *event;
+    sync_epoll_one(ep, fd);
     return 0;
 }
-/* Linux tcp_poll: a reset or failed connection is closed both ways, with ERR
- * until its error is reported; HUP needs both directions closed; after
- * SHUT_WR sends fail at once, so OUT. */
-static uint32_t readiness(struct socket_state *s)
+static int arm_epoll(int ep, int check_progress)
 {
-    uint32_t events = !s->terminal ? 0 : s->reset && !s->error ? EPOLLHUP : EPOLLERR | EPOLLHUP;
-    if (s->listener) return events | (s->accepted >= 0 || s->dropped ? EPOLLIN : 0);
-    if (s->terminal) return events | EPOLLIN | EPOLLRDHUP | EPOLLOUT;
-    if (s->rx.sga_buf || s->eof) events |= EPOLLIN;
-    if (s->eof) events |= EPOLLRDHUP | (s->wr_shut ? EPOLLHUP : 0);
-    if (s->connected && (s->wr_shut || (!s->tx.sga_buf && !s->push.pending))) events |= EPOLLOUT;
-    return events;
+    for (int i = 0, rem = epolls[ep].unarmed_count; i < epolls[ep].unarmed_count && rem > 0; --rem) {
+        int fd = epolls[ep].unarmed_fds[i];
+        struct socket_state *s = &sockets[fd];
+        /* Local accept admission exhaustion must not starve existing qds. */
+        int accept_full = s->listener && s->accepted < 0 && !s->accept.pending &&
+                          admitted == QLIMIT - QBASE;
+        if (!accept_full) {
+            int armed = arm(s, fd);
+            if (armed < 0 && !s->terminal) return -1;
+            if (check_progress && armed > 0) progress(fd);
+        }
+        if (i < epolls[ep].unarmed_count && epolls[ep].unarmed_fds[i] == fd) ++i;
+    }
+    return 0;
 }
 static uint64_t now_ms(void)
 {
@@ -731,40 +900,25 @@ int mux_epoll_wait(int ep, struct epoll_event *events, int count, int timeout)
     if (epoll_fd(ep)) return -1;
     uint64_t start = now_ms();
     do {
-        int n = epolls[ep].member_count;
-        for (int i = 0; i < n; ++i) {
-            int fd = epolls[ep].member_fds[i];
-            struct socket_state *s = &sockets[fd];
-            uint32_t interest = epolls[ep].interest[fd].events;
-            /* Local accept admission exhaustion must not starve existing qds. */
-            int accept_full = s->listener && s->accepted < 0 && !s->accept.pending &&
-                              admitted == QLIMIT - QBASE;
-            if ((interest & (EPOLLIN | EPOLLRDHUP)) && !accept_full &&
-                arm(s, fd) < 0 && !s->terminal) return -1;
-        }
+        if (arm_epoll(ep, 0)) return -1;
         if (mux_sync()) return -1;
-        int found = 0;
-        n = epolls[ep].member_count;
-        int cursor = n ? epolls[ep].cursor % n : 0;
-        for (int i = 0; i < n && found < count; ++i) {
-            int idx = (cursor + i) % n;
-            int fd = epolls[ep].member_fds[idx];
-            struct socket_state *s = &sockets[fd];
-            uint32_t interest = epolls[ep].interest[fd].events;
-            /* Local accept admission exhaustion must not starve existing qds. */
-            int accept_full = s->listener && s->accepted < 0 && !s->accept.pending &&
-                              admitted == QLIMIT - QBASE;
-            if ((interest & (EPOLLIN | EPOLLRDHUP)) && !accept_full) {
-                int armed = arm(s, fd);
-                if (armed < 0 && !s->terminal) return -1;
-                if (armed > 0) progress(fd);
+        if (arm_epoll(ep, 1)) return -1;
+        int n = epolls[ep].ready_count;
+        if (n) {
+            int found = 0;
+            int cursor = epolls[ep].cursor % n;
+            for (int i = 0; i < n && found < count; ++i) {
+                int idx = (cursor + i) % n;
+                int fd = epolls[ep].ready_fds[idx];
+                struct socket_state *s = &sockets[fd];
+                uint32_t interest = epolls[ep].interest[fd].events;
+                uint32_t mask = readiness(s) & (interest | EPOLLERR | EPOLLHUP);
+                if (!mask) continue;
+                events[found] = epolls[ep].interest[fd]; events[found++].events = mask;
+                epolls[ep].cursor = (idx + 1) % n;
             }
-            uint32_t mask = readiness(s) & (interest | EPOLLERR | EPOLLHUP);
-            if (!mask) continue;
-            events[found] = epolls[ep].interest[fd]; events[found++].events = mask;
-            epolls[ep].cursor = (idx + 1) % n;
+            if (found) return found;
         }
-        if (found) return found;
     } while (timeout < 0 || now_ms() - start < (uint64_t)timeout);
     return 0;
 }
