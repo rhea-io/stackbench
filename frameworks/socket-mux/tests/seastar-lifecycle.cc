@@ -330,10 +330,158 @@ static void fini_pending(bool exceptional) {
     assert(!lookup(fd).connection && !lookup(fd).error);
     assert(!mux_seastar_worker_fini());
 }
+static void epoll_ready_list() {
+    start_worker();
+    int ep1 = mux_epoll_create1(0), ep2 = mux_epoll_create1(0);
+    int s[4];
+    std::shared_ptr<ss::connection_control> c[4];
+    for (int i = 0; i < 4; ++i) {
+        s[i] = new_socket();
+        c[i] = std::make_shared<ss::connection_control>();
+        attach_connection(s[i], c[i]);
+    }
+
+    // 1. Multiple epoll fds watching the same socket + no spurious wakeups
+    //    from write completion when only EPOLLIN is registered.
+    epoll_event ev{};
+    ev.events = EPOLLIN; ev.data.u64 = 10;
+    assert(!mux_epoll_ctl(ep1, EPOLL_CTL_ADD, s[0], &ev));
+    ev.events = EPOLLOUT; ev.data.u64 = 20;
+    assert(!mux_epoll_ctl(ep2, EPOLL_CTL_ADD, s[0], &ev));
+    ev.events = EPOLLIN; ev.data.u64 = 11;
+    assert(!mux_epoll_ctl(ep1, EPOLL_CTL_ADD, s[1], &ev));
+
+    epoll_event got[8]{};
+    assert(mux_epoll_wait(ep1, got, 4, 0) == 0);
+    assert(mux_epoll_wait(ep2, got, 4, 0) == 1 && got[0].data.u64 == 20 && got[0].events == EPOLLOUT);
+
+    int ep1_sig = lookup(ep1).changed->signals;
+    int ep2_sig = lookup(ep2).changed->signals;
+    assert(mux_send(s[0], "a", 1, 0) == 1);
+    assert(mux_epoll_wait(ep2, got, 4, 0) == 0); // Writing suppresses EPOLLOUT.
+    assert(lookup(ep1).changed->signals == ep1_sig);
+    c[0]->write.succeed();
+    deferred::all();
+    assert(lookup(ep1).changed->signals == ep1_sig); // No spurious wakeup on EPOLLIN-only epoll.
+    assert(lookup(ep2).changed->signals == ep2_sig + 1); // EPOLLOUT epoll was signaled.
+    assert(mux_epoll_wait(ep1, got, 4, 0) == 0);
+    assert(mux_epoll_wait(ep2, got, 4, 0) == 1 && got[0].data.u64 == 20 && got[0].events == EPOLLOUT);
+
+    int total_sig = deferred::signals;
+    assert(mux_send(s[1], "b", 1, 0) == 1);
+    c[1]->write.succeed();
+    deferred::all();
+    assert(deferred::signals == total_sig); // Zero signals when only EPOLLIN is registered.
+
+    // 2. Level-triggered persistence across repeated waits, partial reads, and full drain.
+    c[0]->read.succeed(ss::temporary_buffer<char>(4));
+    deferred::all();
+    assert(mux_epoll_wait(ep1, got, 4, 0) == 1 && got[0].data.u64 == 10 && got[0].events == EPOLLIN);
+    assert(mux_epoll_wait(ep1, got, 4, 0) == 1 && got[0].data.u64 == 10 && got[0].events == EPOLLIN);
+    char buf[4];
+    assert(mux_recv(s[0], buf, 2, 0) == 2);
+    assert(mux_epoll_wait(ep1, got, 4, 0) == 1 && got[0].data.u64 == 10 && got[0].events == EPOLLIN);
+    c[0]->read = {};
+    assert(mux_recv(s[0], buf, 2, 0) == 2);
+    assert(mux_epoll_wait(ep1, got, 4, 0) == 0); // Drained socket unlinked from ready list.
+
+    // 3. EPOLL_CTL_MOD and EPOLL_CTL_DEL.
+    ep1_sig = lookup(ep1).changed->signals;
+    ev.events = EPOLLOUT; ev.data.u64 = 100;
+    assert(!mux_epoll_ctl(ep1, EPOLL_CTL_MOD, s[0], &ev));
+    assert(lookup(ep1).changed->signals == ep1_sig + 1);
+    assert(mux_epoll_wait(ep1, got, 4, 0) == 1 && got[0].data.u64 == 100 && got[0].events == EPOLLOUT);
+    ev.events = EPOLLIN; ev.data.u64 = 101;
+    assert(!mux_epoll_ctl(ep1, EPOLL_CTL_MOD, s[0], &ev));
+    assert(mux_epoll_wait(ep1, got, 4, 0) == 0);
+    assert(!mux_epoll_ctl(ep2, EPOLL_CTL_DEL, s[0], nullptr));
+    assert(mux_epoll_wait(ep2, got, 4, 0) == 0);
+    assert(lookup(ep2).registrations.empty() && lookup(s[0]).watches.size() == 1);
+    assert(mux_epoll_ctl(ep2, EPOLL_CTL_DEL, s[0], nullptr) == -1 && mux_errno() == ENOENT);
+    assert(mux_epoll_ctl(ep2, EPOLL_CTL_MOD, s[0], &ev) == -1 && mux_errno() == ENOENT);
+
+    // 4. Round-robin fairness when ready > maxevents (and single pass when maxevents > ready).
+    for (int i = 0; i < 4; ++i) {
+        ev.events = EPOLLOUT; ev.data.u64 = uint64_t(i + 1);
+        int op = (i < 2) ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
+        assert(!mux_epoll_ctl(ep1, op, s[i], &ev));
+    }
+    assert(mux_epoll_wait(ep1, got, 2, 0) == 2 && got[0].data.u64 == 1 && got[1].data.u64 == 2);
+    assert(mux_epoll_wait(ep1, got, 2, 0) == 2 && got[0].data.u64 == 3 && got[1].data.u64 == 4);
+    assert(mux_epoll_wait(ep1, got, 2, 0) == 2 && got[0].data.u64 == 1 && got[1].data.u64 == 2);
+    assert(mux_epoll_wait(ep1, got, 3, 0) == 3
+        && got[0].data.u64 == 3 && got[1].data.u64 == 4 && got[2].data.u64 == 1);
+    assert(mux_epoll_wait(ep1, got, 8, 0) == 4
+        && got[0].data.u64 == 2 && got[1].data.u64 == 3 && got[2].data.u64 == 4 && got[3].data.u64 == 1);
+
+    // 5. Closing a socket while ready on multiple epolls.
+    ev.events = EPOLLOUT; ev.data.u64 = 202;
+    assert(!mux_epoll_ctl(ep2, EPOLL_CTL_ADD, s[1], &ev));
+    ev.events = EPOLLOUT; ev.data.u64 = 203;
+    assert(!mux_epoll_ctl(ep2, EPOLL_CTL_ADD, s[2], &ev));
+    assert(!mux_close(s[1])); assert_bad(s[1]);
+    assert(mux_epoll_wait(ep1, got, 8, 0) == 3
+        && got[0].data.u64 == 3 && got[1].data.u64 == 4 && got[2].data.u64 == 1);
+    assert(mux_epoll_wait(ep2, got, 8, 0) == 1 && got[0].data.u64 == 203);
+
+    // 6. Closing an epoll fd while sockets are ready on it.
+    assert(lookup(s[2]).watches.size() == 2);
+    assert(!mux_close(ep2)); assert_bad(ep2);
+    assert(lookup(s[2]).watches.size() == 1);
+    c[2]->read.succeed(ss::temporary_buffer<char>(4));
+    deferred::all();
+    assert(mux_epoll_wait(ep1, got, 8, 0) == 3
+        && got[0].data.u64 == 3 && got[1].data.u64 == 4 && got[2].data.u64 == 1);
+
+    // 7. Shutdown transitions, implicit EPOLLERR|EPOLLHUP with events==0, and accept transitions.
+    assert(!mux_shutdown(s[3], SHUT_WR)); // Drops EPOLLOUT readiness on s[3].
+    assert(mux_epoll_wait(ep1, got, 8, 0) == 2 && got[0].data.u64 == 3 && got[1].data.u64 == 1);
+    ev.events = EPOLLIN | EPOLLRDHUP; ev.data.u64 = 40;
+    assert(!mux_epoll_ctl(ep1, EPOLL_CTL_MOD, s[3], &ev));
+    assert(mux_epoll_wait(ep1, got, 8, 0) == 2); // s[3] still unready for IN/RDHUP.
+    assert(!mux_shutdown(s[3], SHUT_RD)); // Adds EPOLLIN | EPOLLRDHUP.
+    assert(mux_epoll_wait(ep1, got, 8, 0) == 3 && got[2].data.u64 == 40
+        && got[2].events == (EPOLLIN | EPOLLRDHUP));
+
+    int err_ep = mux_epoll_create1(0);
+    int err_fd = new_socket();
+    auto err_c = std::make_shared<ss::connection_control>();
+    attach_connection(err_fd, err_c);
+    ev.events = 0; ev.data.u64 = 55;
+    assert(!mux_epoll_ctl(err_ep, EPOLL_CTL_ADD, err_fd, &ev));
+    assert(mux_epoll_wait(err_ep, got, 4, 0) == 0);
+    int err_sig = lookup(err_ep).changed->signals;
+    err_c->read.fail(ECONNRESET);
+    deferred::all();
+    assert(lookup(err_ep).changed->signals == err_sig + 1);
+    assert(mux_epoll_wait(err_ep, got, 4, 0) == 1 && got[0].data.u64 == 55
+        && got[0].events == (EPOLLERR | EPOLLHUP));
+
+    int lfd = new_socket();
+    assert(!bind_port(lfd, 2345) && !mux_listen(lfd, 8));
+    auto* listener = ss::listener_state::ports.at(2345);
+    ev.events = EPOLLIN; ev.data.u64 = 66;
+    assert(!mux_epoll_ctl(err_ep, EPOLL_CTL_ADD, lfd, &ev));
+    assert(mux_epoll_wait(err_ep, got, 4, 0) == 1 && got[0].data.u64 == 55); // Listener not ready yet.
+    auto accepted_c = std::make_shared<ss::connection_control>();
+    listener->accept.succeed(ss::accept_result{ss::make_connection(accepted_c), ss::make_ipv4_address(1, 5678)});
+    deferred::all();
+    assert(mux_epoll_wait(err_ep, got, 4, 0) == 2 && got[1].data.u64 == 66 && got[1].events == EPOLLIN);
+    listener->accept = {};
+    int child = mux_accept(lfd, nullptr, nullptr);
+    assert(child >= 0);
+    assert(mux_epoll_wait(err_ep, got, 4, 0) == 1 && got[0].data.u64 == 55); // Listener unqueued after accept.
+
+    assert(!mux_close(child) && !mux_close(lfd) && !mux_close(err_fd) && !mux_close(err_ep));
+    assert(!mux_close(s[0]) && !mux_close(s[2]) && !mux_close(s[3]) && !mux_close(ep1));
+    assert(!mux_seastar_worker_fini());
+}
 int main() {
     native_configured = true;
     for (bool inline_ready : {false, true}) {
         deferred::inline_ready = inline_ready;
+        std::fprintf(stderr, "lifecycle: inline_ready=%d, epoll ready-list contracts\n", inline_ready);
+        epoll_ready_list(); idle();
         std::fprintf(stderr, "lifecycle: inline_ready=%d, 70000 ordinary connections\n", inline_ready);
         churn(); idle();
         std::fprintf(stderr, "lifecycle: 5000 completed native refusals\n");

@@ -12,24 +12,32 @@
 #include <cstdarg>
 #include <cstring>
 #include <fcntl.h>
-#include <map>
 #include <memory>
 #include <netinet/tcp.h>
 #include <optional>
 #include <system_error>
 #include <sys/uio.h>
+#include <unordered_map>
 #include <vector>
 
 namespace ss = seastar;
 namespace {
 struct owner;
+struct epoll_watch {
+    int epfd;
+    int fd;
+    epoll_event event;
+    epoll_watch* ready_prev = nullptr;
+    epoll_watch* ready_next = nullptr;
+    bool queued = false;
+};
 struct handle {
     // Cleared before retirement; closed callbacks never access worker storage.
     owner* worker;
     bool epoll = false, bound = false, reuseport = false;
     bool connecting = false, reading = false, accepting = false, writing = false;
     bool eof = false, read_shutdown = false, write_shutdown = false, closing = false;
-    int error = 0, socket_error = 0, cursor = -1;
+    int error = 0, socket_error = 0;
     ss::socket_address local = ss::make_ipv4_address(0, 0);
     std::optional<ss::socket> dial;
     std::optional<ss::server_socket> listener;
@@ -39,11 +47,14 @@ struct handle {
     ss::temporary_buffer<char> received;
     std::optional<ss::accept_result> accepted;
     std::optional<ss::future<>> connect_done, read_done, accept_done, write_done;
-    std::map<int, epoll_event> registrations;
+    std::unordered_map<int, std::unique_ptr<epoll_watch>> registrations;
+    epoll_watch* ready_head = nullptr;
+    epoll_watch* ready_tail = nullptr;
+    std::optional<ss::condition_variable> changed;
+    std::vector<epoll_watch*> watches;
     explicit handle(owner& w) : worker(&w) {}
 };
 struct owner {
-    ss::condition_variable changed;
     std::vector<std::unique_ptr<handle>> slots;
     std::vector<int> free_slots;
 };
@@ -93,6 +104,7 @@ int allocate(bool epoll) {
     auto& w = current();
     auto h = std::make_unique<handle>(w);
     h->epoll = epoll;
+    if (epoll) h->changed.emplace();
     if (!w.free_slots.empty()) {
         int fd = w.free_slots.back();
         w.free_slots.pop_back();
@@ -106,8 +118,60 @@ int allocate(bool epoll) {
     w.slots.push_back(std::move(h));
     return int(w.slots.size() - 1);
 }
+unsigned readiness(const handle& h) noexcept {
+    unsigned mask = 0;
+    if (h.received.size() || h.accepted || h.eof || h.read_shutdown) mask |= EPOLLIN;
+    if (h.eof || h.read_shutdown) mask |= EPOLLRDHUP;
+    if (h.connection && h.sink && !h.connecting && !h.writing && !h.write_shutdown && !h.error) mask |= EPOLLOUT;
+    if (h.error) mask |= EPOLLERR | EPOLLHUP;
+    return mask;
+}
+void ready_unlink(handle& ep, epoll_watch& w) noexcept {
+    if (!w.queued) return;
+    if (w.ready_prev) w.ready_prev->ready_next = w.ready_next;
+    else ep.ready_head = w.ready_next;
+    if (w.ready_next) w.ready_next->ready_prev = w.ready_prev;
+    else ep.ready_tail = w.ready_prev;
+    w.ready_prev = w.ready_next = nullptr;
+    w.queued = false;
+}
+void ready_append(handle& ep, epoll_watch& w) noexcept {
+    if (w.queued) return;
+    w.ready_prev = ep.ready_tail;
+    w.ready_next = nullptr;
+    if (ep.ready_tail) ep.ready_tail->ready_next = &w;
+    else ep.ready_head = &w;
+    ep.ready_tail = &w;
+    w.queued = true;
+}
+void detach_watch(handle& h, epoll_watch* pw) noexcept {
+    for (size_t i = 0; i < h.watches.size(); ++i) {
+        if (h.watches[i] == pw) {
+            h.watches[i] = h.watches.back();
+            h.watches.pop_back();
+            return;
+        }
+    }
+}
+void sync_watch(handle& ep, epoll_watch& w, const handle& h, bool signal) noexcept {
+    unsigned mask = readiness(h) & (w.event.events | EPOLLERR | EPOLLHUP);
+    if (mask) {
+        if (!w.queued) {
+            ready_append(ep, w);
+            if (signal) ep.changed->signal();
+        }
+    } else {
+        ready_unlink(ep, w);
+    }
+}
+void sync_epoll(handle& h, bool signal = true) noexcept {
+    if (!h.worker || h.closing) return;
+    auto& slots = h.worker->slots;
+    for (epoll_watch* pw : h.watches) sync_watch(*slots[pw->epfd], *pw, h, signal);
+}
 void failed(handle& h, int error) noexcept {
     h.error = h.socket_error = error;
+    sync_epoll(h);
 }
 void receive_start(handle& h) {
     if (h.reading || h.received.size() || h.eof || h.read_shutdown || h.closing || h.error) return;
@@ -121,7 +185,7 @@ void receive_start(handle& h) {
                 h.eof = !h.received.size();
             }
         } catch (...) { if (!h.read_shutdown && !h.closing) failed(h, exception_error()); }
-        if (h.worker) h.worker->changed.signal();
+        sync_epoll(h);
     });
 }
 void connected(handle& h, ss::connected_socket c) {
@@ -132,6 +196,7 @@ void connected(handle& h, ss::connected_socket c) {
     h.source.emplace(h.connection->input().detach());
     h.sink.emplace(h.connection->output().detach());
     receive_start(h);
+    sync_epoll(h);
 }
 void accept_start(handle& h) {
     if (h.accepting || h.accepted || h.closing || h.error) return;
@@ -140,7 +205,7 @@ void accept_start(handle& h) {
         h.accepting = false;
         try { h.accepted.emplace(f.get()); }
         catch (...) { if (!h.closing) failed(h, exception_error()); }
-        if (h.worker) h.worker->changed.signal();
+        sync_epoll(h);
     });
 }
 void drain(std::optional<ss::future<>>& f) {
@@ -216,14 +281,6 @@ int address_out(const ss::socket_address& a, sockaddr* addr, socklen_t* len) {
     *len = a.length();
     return 0;
 }
-unsigned readiness(const handle& h) {
-    unsigned mask = 0;
-    if (h.received.size() || h.accepted || h.eof || h.read_shutdown) mask |= EPOLLIN;
-    if (h.eof || h.read_shutdown) mask |= EPOLLRDHUP;
-    if (h.connection && h.sink && !h.connecting && !h.writing && !h.write_shutdown && !h.error) mask |= EPOLLOUT;
-    if (h.error) mask |= EPOLLERR | EPOLLHUP;
-    return mask;
-}
 ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write) {
     auto& h = connection(fd);
     if (flags & ~(MSG_DONTWAIT | (write ? MSG_NOSIGNAL : MSG_PEEK))) reject(EOPNOTSUPP);
@@ -250,6 +307,7 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
             offset += n;
         }
         h.writing = true;
+        sync_epoll(h, false);
         h.write_done = h.sink->put(std::move(buffer)).then_wrapped([&h](ss::future<> f) {
             h.writing = false;
             try { f.get(); }
@@ -257,7 +315,7 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
                 int error = exception_error();
                 if (!h.closing && !(h.write_shutdown && error == ESHUTDOWN)) failed(h, error);
             }
-            if (h.worker) h.worker->changed.signal();
+            sync_epoll(h);
         });
         if (h.error) reject(h.error);
         return total;
@@ -282,6 +340,7 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
     if (!(flags & MSG_PEEK)) {
         h.received.trim_front(total);
         receive_start(h);
+        sync_epoll(h, false);
     }
     return total;
 }
@@ -366,8 +425,21 @@ int mux_socket(int domain, int type, int protocol) try {
 int mux_close(int fd) try {
     auto& h = lookup(fd);
     auto& w = current();
-    for (auto& e : w.slots) if (e && e->epoll) e->registrations.erase(fd);
-    h.registrations.clear();
+    if (h.epoll) {
+        for (auto& [sfd, pw] : h.registrations) {
+            ready_unlink(h, *pw);
+            detach_watch(*w.slots[sfd], &*pw);
+        }
+        h.registrations.clear();
+        h.ready_head = h.ready_tail = nullptr;
+    } else {
+        for (epoll_watch* pw : h.watches) {
+            auto& ep = *w.slots[pw->epfd];
+            ready_unlink(ep, *pw);
+            ep.registrations.erase(fd);
+        }
+        h.watches.clear();
+    }
     auto closed = std::move(w.slots[fd]);
     w.free_slots.push_back(fd);
     int error = close_handle(*closed);
@@ -414,6 +486,7 @@ int mux_connect(int fd, const sockaddr* addr, socklen_t len) try {
     if (!a.port() || a.as_posix_sockaddr_in().sin_addr.s_addr == INADDR_ANY) reject(EINVAL);
     h.dial.emplace(ss::engine().net().socket());
     h.connecting = true;
+    sync_epoll(h, false);
     h.connect_done = h.dial->connect(a).then_wrapped([&h](ss::future<ss::connected_socket> f) {
         h.connecting = false;
         try {
@@ -421,7 +494,7 @@ int mux_connect(int fd, const sockaddr* addr, socklen_t len) try {
             if (h.closing) h.connection.emplace(std::move(c));
             else connected(h, std::move(c));
         } catch (...) { if (!h.closing) failed(h, exception_error()); }
-        if (h.worker) h.worker->changed.signal();
+        sync_epoll(h);
     });
     if (h.error) reject(h.error);
     return h.connecting ? fail(EINPROGRESS) : 0;
@@ -441,10 +514,12 @@ int mux_accept(int fd, sockaddr* addr, socklen_t* len) try {
         if (addr) address_out(h.accepted->remote_address, addr, len);
         h.accepted.reset();
         accept_start(h);
+        sync_epoll(h, false);
     } catch (...) {
         h.accepted.reset();
         mux_close(child);
         accept_start(h);
+        sync_epoll(h, false);
         throw;
     }
     return child;
@@ -463,7 +538,7 @@ int mux_shutdown(int fd, int how) try {
         h.connection->shutdown_input();
         h.received = {};
     }
-    if (h.worker) h.worker->changed.signal();
+    sync_epoll(h);
     return 0;
 } API_CATCH
 int mux_getsockname(int fd, sockaddr* addr, socklen_t* len) try {
@@ -587,7 +662,7 @@ int mux_epoll_create1(int flags) try {
 int mux_epoll_create(int size) { return size > 0 ? mux_epoll_create1(0) : fail(EINVAL); }
 int mux_epoll_ctl(int epfd, int op, int fd, epoll_event* event) try {
     auto& e = lookup(epfd);
-    socket_handle(fd);
+    auto& h = socket_handle(fd);
     if (!e.epoll) reject(EINVAL);
     if (op != EPOLL_CTL_ADD && op != EPOLL_CTL_MOD && op != EPOLL_CTL_DEL) reject(EINVAL);
     if (op != EPOLL_CTL_DEL) {
@@ -597,11 +672,23 @@ int mux_epoll_ctl(int epfd, int op, int fd, epoll_event* event) try {
     auto p = e.registrations.find(fd);
     if (op == EPOLL_CTL_ADD) {
         if (p != e.registrations.end()) reject(EEXIST);
-        e.registrations.emplace(fd, *event);
+        auto watch = std::make_unique<epoll_watch>(epoll_watch{epfd, fd, *event});
+        epoll_watch* pw = watch.get();
+        h.watches.reserve(h.watches.size() + 1);
+        e.registrations.emplace(fd, std::move(watch));
+        h.watches.push_back(pw);
+        sync_watch(e, *pw, h, true);
     } else {
         if (p == e.registrations.end()) reject(ENOENT);
-        if (op == EPOLL_CTL_DEL) e.registrations.erase(p);
-        else p->second = *event;
+        epoll_watch* pw = p->second.get();
+        if (op == EPOLL_CTL_DEL) {
+            ready_unlink(e, *pw);
+            detach_watch(h, pw);
+            e.registrations.erase(p);
+        } else {
+            pw->event = *event;
+            sync_watch(e, *pw, h, true);
+        }
     }
     return 0;
 } API_CATCH
@@ -615,18 +702,25 @@ int mux_epoll_wait(int epfd, epoll_event* events, int maxevents, int timeout) tr
     ss::thread::yield();
     for (;;) {
         int n = 0;
-        auto p = e.registrations.upper_bound(e.cursor);
-        for (size_t scanned = 0; scanned < e.registrations.size() && n < maxevents; ++scanned) {
-            if (p == e.registrations.end()) p = e.registrations.begin();
-            e.cursor = p->first;
-            unsigned mask = readiness(lookup(p->first)) & (p->second.events | EPOLLERR | EPOLLHUP);
-            if (mask) { events[n] = p->second; events[n++].events = mask; }
-            ++p;
+        epoll_watch* last = e.ready_tail;
+        while (e.ready_head && n < maxevents) {
+            epoll_watch* pw = e.ready_head;
+            ready_unlink(e, *pw);
+            auto& s = w.slots[pw->fd];
+            if (s && !s->closing) {
+                unsigned mask = readiness(*s) & (pw->event.events | EPOLLERR | EPOLLHUP);
+                if (mask) {
+                    events[n] = pw->event;
+                    events[n++].events = mask;
+                    ready_append(e, *pw);
+                }
+            }
+            if (pw == last) break;
         }
         if (n || !timeout || (timeout > 0 && ss::steady_clock_type::now() >= deadline)) return n;
         try {
-            if (timeout < 0) w.changed.wait().get();
-            else w.changed.wait(deadline).get();
+            if (timeout < 0) e.changed->wait().get();
+            else e.changed->wait(deadline).get();
         } catch (const ss::condition_variable_timed_out&) { return 0; }
     }
 } API_CATCH

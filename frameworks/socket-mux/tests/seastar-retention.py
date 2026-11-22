@@ -72,8 +72,9 @@ for adapter, prefix, table, access, fini in (
         teardown = body(source, f"{fini}(void)")
         assert teardown.index("owner_slot() = nullptr") < teardown.index("delete p")
         assert not re.search(r"\bdrain\b|\.get\(", teardown)
-        assert "if (h.worker) h.worker->changed.signal();" in source
-        assert "h.worker.changed" not in source and "shared_ptr" not in source
+        sync = body(source, "sync_epoll(handle& h")
+        assert "if (!h.worker || h.closing) return;" in sync
+        assert "h.worker->changed" not in source and "h.worker.changed" not in source and "shared_ptr" not in source
     else:
         assert "free_slots" not in allocate  # Never reuse a retained libevent fd.
     options = body(source, f"{prefix}_setsockopt(int fd")

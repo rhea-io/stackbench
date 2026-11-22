@@ -273,9 +273,10 @@ using steady_clock_type = std::chrono::steady_clock;
 struct condition_variable_timed_out {};
 struct condition_variable {
     bool alive = true;
+    int signals = 0;
     condition_variable() { ++deferred::live_owners; }
     ~condition_variable() { alive = false; --deferred::live_owners; }
-    void signal() { assert(alive); ++deferred::signals; }
+    void signal() { assert(alive); ++signals; ++deferred::signals; }
     future<> wait() { assert(false); return promise<>().get_future(); }
     future<> wait(steady_clock_type::time_point) { return wait(); }
 };
