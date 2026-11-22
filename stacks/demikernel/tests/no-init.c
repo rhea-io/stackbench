@@ -22,6 +22,9 @@ int main(void)
     assert(demi_setsockopt(0, SOL_SOCKET, SO_LINGER, NULL, sizeof(abort_on_close)) == EINVAL);
     assert(demi_setsockopt(0, SOL_SOCKET, SO_LINGER, &abort_on_close, sizeof(abort_on_close)) == ENOSYS);
     assert(demi_poll() == ENOSYS);
+    demi_qresult_t qr;
+    assert(demi_try_wait(NULL, 0) == EINVAL);
+    assert(demi_try_wait(&qr, 0) == ENOSYS);
     size_t mss = 123;
     assert(demi_tcp_mss(0, NULL) == EINVAL);
     assert(demi_tcp_mss(0, &mss) == ENOSYS);

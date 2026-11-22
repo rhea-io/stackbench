@@ -715,6 +715,31 @@ pub extern "C" fn demi_poll() -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn demi_try_wait(qr_out: *mut demi_qresult_t, qt: demi_qtoken_t) -> c_int {
+    trace!("demi_try_wait() {:?} {:?}", qr_out, qt);
+
+    if qr_out.is_null() {
+        return libc::EINVAL;
+    }
+
+    let ret: Result<i32, Fail> = do_syscall(|libos| match libos.try_wait(qt.into()) {
+        Ok(r) => {
+            unsafe { *qr_out = r };
+            0
+        },
+        Err(e) => {
+            trace!("demi_try_wait() failed: {:?}", e);
+            e.errno
+        },
+    });
+
+    match ret {
+        Ok(ret) => ret,
+        Err(e) => e.errno,
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn demi_getsockname(qd: c_int, saddr: *mut sockaddr, size: *mut Socklen) -> c_int {
     get_socket_name(qd, saddr, size, false)
 }

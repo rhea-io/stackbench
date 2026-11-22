@@ -117,6 +117,9 @@ extern "C"
 
     /* Single native progress pass; no wait or background thread. Positive errno on failure. */
     extern int demi_poll(void);
+    /* Non-polling completion check for a queue token: writes *qr_out and returns 0 if already completed,
+     * EAGAIN if still pending, or positive errno on failure. */
+    extern int demi_try_wait(demi_qresult_t *qr_out, demi_qtoken_t qt);
     /* TCP/IPv4 address queries: copy at most *len bytes, return the full address size in *len. */
     extern int demi_getsockname(int qd, struct sockaddr *addr, socklen_t *len);
     extern int demi_getpeername(int qd, struct sockaddr *addr, socklen_t *len);

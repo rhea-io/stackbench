@@ -241,6 +241,22 @@ impl LibOS {
         Ok(qr)
     }
 
+    /// Checks whether a pending I/O operation has already completed without polling.
+    pub fn try_wait(&mut self, qt: QToken) -> Result<demi_qresult_t, Fail> {
+        trace!("try_wait(): qt={:?}", qt);
+
+        let mut handle: SchedulerHandle = self.schedule(qt)?;
+
+        if handle.has_completed() {
+            return self.pack_result(handle, qt);
+        }
+
+        // Return this operation to the scheduling queue by removing the associated key
+        // (which would otherwise cause the operation to be freed).
+        handle.take_key();
+        Err(Fail::new(libc::EAGAIN, "operation not completed"))
+    }
+
     /// Waits for an I/O operation to complete or a timeout to expire.
     pub fn timedwait(&mut self, qt: QToken, abstime: Option<SystemTime>) -> Result<demi_qresult_t, Fail> {
         trace!("timedwait() qt={:?}, timeout={:?}", qt, abstime);
