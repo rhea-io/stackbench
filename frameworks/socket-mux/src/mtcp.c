@@ -325,19 +325,27 @@ ssize_t mux_sendto(int sockfd, const void *buf, size_t len, int flags, const str
 }
 
 ssize_t mux_sendmsg(int sockfd, const struct msghdr *msg, int flags) {
-    int len = 0, ret = 0, i;
+    if (!msg || (msg->msg_iovlen > 0 && !msg->msg_iov)) {
+        errno = EFAULT;
+        return -1;
+    }
+
+    ssize_t len = 0, ret = 0;
+    size_t i;
     for (i = 0; i < msg->msg_iovlen; i++) {
+        if (msg->msg_iov[i].iov_len == 0) {
+            continue;
+        }
         ret = mux_send(sockfd, msg->msg_iov[i].iov_base, msg->msg_iov[i].iov_len, flags);
-        if (ret < 0 || ret == 0) {
+        if (ret <= 0) {
             break;
         }
         len += ret;
+        if ((size_t)ret < msg->msg_iov[i].iov_len) {
+            break;
+        }
     }
-    if (len > 0)
-        return len;
-    if (ret < 0)
-        return ret;
-    return 0;
+    return len > 0 ? len : (ret < 0 ? ret : 0);
 }
 
 int mux_epoll_create(int size) {

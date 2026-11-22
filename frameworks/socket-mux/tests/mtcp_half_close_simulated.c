@@ -40,9 +40,12 @@ static struct sim {
     int type, stream, state, error;     /* error: close reason as errno, 0 if orderly */
     int nonblock, abort_on_close, shut_wr, room, pending_accept;
     size_t accepted, fin_at;            /* bytes accepted for sending; FIN position */
+    size_t tx_cap;                      /* when > 0, max bytes before send buffer fills */
     int fins;                           /* FIN requests the engine acted on */
     char rx[32];
     size_t rx_len;
+    char tx[64];
+    size_t tx_len;
     int registered;
     uint32_t interest;
     uint64_t data;
@@ -301,7 +304,7 @@ int mtcp_shutdown(mctx_t mctx, int fd, int how)
     return 0;
 }
 /* StreamSendError, then the send buffer. */
-static ssize_t accept_data(mctx_t mctx, int fd, size_t len)
+static ssize_t accept_data(mctx_t mctx, int fd, const char *buf, size_t len)
 {
     struct sim *s = slot(mctx, fd);
     if (!s) return -1;
@@ -311,6 +314,15 @@ static ssize_t accept_data(mctx_t mctx, int fd, size_t len)
     if (s->shut_wr) return fail(EPIPE);
     if (s->state != ESTABLISHED && s->state != CLOSE_WAIT) return fail(ENOTCONN);
     if (!s->room) return fail(EAGAIN);
+    if (s->tx_cap) {
+        if (len > s->tx_cap) len = s->tx_cap;
+        s->tx_cap -= len;
+        if (!s->tx_cap) s->room = 0;
+    }
+    if (buf && s->tx_len + len <= sizeof(s->tx)) {
+        memcpy(s->tx + s->tx_len, buf, len);
+        s->tx_len += len;
+    }
     s->accepted += len;
     return len;
 }
@@ -318,14 +330,14 @@ ssize_t mtcp_write(mctx_t mctx, int fd, const char *buf, size_t len)
 {
     CALL(write);
     assert(buf && len);
-    return accept_data(mctx, fd, len);
+    return accept_data(mctx, fd, buf, len);
 }
 int mtcp_writev(mctx_t mctx, int fd, const struct iovec *iov, int count)
 {
     CALL(writev);
     size_t len = 0;
     for (int i = 0; i < count; ++i) len += iov[i].iov_len;
-    return accept_data(mctx, fd, len);
+    return accept_data(mctx, fd, NULL, len);
 }
 /* Buffered data first, then end of input: 0 after the peer's FIN or an
  * orderly end, the error after a failure. */
@@ -798,6 +810,92 @@ static void check_events(int ep)
          "field, at most 64 per native wait; native wait errors passed through");
 }
 
+/* mux_sendmsg: stop on partial write, skip zero-length iovecs, propagate errors. */
+static void check_sendmsg(int ep)
+{
+    int fd = connected();
+    int writes = calls.write;
+
+    /* NULL msghdr or non-empty NULL msg_iov fails with EFAULT without calling mtcp_write. */
+    struct msghdr bad = {.msg_iov = NULL, .msg_iovlen = 1};
+    ERROR(mux_sendmsg(fd, NULL, 0), EFAULT);
+    ERROR(mux_sendmsg(fd, &bad, 0), EFAULT);
+    assert(calls.write == writes);
+
+    /* Empty msg_iovlen or all-zero-length iovecs return 0 without calling mtcp_write. */
+    struct msghdr empty = {.msg_iov = NULL, .msg_iovlen = 0};
+    assert(mux_sendmsg(fd, &empty, 0) == 0);
+    struct iovec zeroes[] = {{NULL, 0}, {(void *)"x", 0}};
+    struct msghdr zero_msg = {.msg_iov = zeroes, .msg_iovlen = 2};
+    assert(mux_sendmsg(fd, &zero_msg, 0) == 0);
+    assert(calls.write == writes);
+
+    /* Partial write on first iovec stops immediately: next iovec is not sent. */
+    struct iovec partial_iov[] = {{(void *)"hello", 5}, {(void *)"world", 5}};
+    struct msghdr partial_msg = {.msg_iov = partial_iov, .msg_iovlen = 2};
+    sim[fd].tx_cap = 3;
+    assert(mux_sendmsg(fd, &partial_msg, 0) == 3);
+    assert(calls.write == writes + 1);
+    assert(sim[fd].accepted == 3 && sim[fd].tx_len == 3 && !memcmp(sim[fd].tx, "hel", 3));
+    writes = calls.write;
+
+    /* Partial write on a later iovec returns accumulated bytes and stops before the tail iovec. */
+    sim[fd].room = 1;
+    sim[fd].tx_cap = 5;
+    sim[fd].tx_len = 0;
+    struct iovec partial_mid_iov[] = {{(void *)"ab", 2}, {(void *)"cdefg", 5}, {(void *)"hij", 3}};
+    struct msghdr partial_mid_msg = {.msg_iov = partial_mid_iov, .msg_iovlen = 3};
+    assert(mux_sendmsg(fd, &partial_mid_msg, 0) == 5);
+    assert(calls.write == writes + 2);
+    assert(sim[fd].tx_len == 5 && !memcmp(sim[fd].tx, "abcde", 5));
+    writes = calls.write;
+
+    /* Leading, middle, and trailing zero-length iovecs are skipped; non-empty iovecs are sent. */
+    sim[fd].room = 1;
+    sim[fd].tx_cap = 0;
+    sim[fd].tx_len = 0;
+    struct iovec skip_iov[] = {
+        {NULL, 0},
+        {(void *)"foo", 3},
+        {NULL, 0},
+        {(void *)"bar", 3},
+        {(void *)"ignored", 0},
+    };
+    struct msghdr skip_msg = {.msg_iov = skip_iov, .msg_iovlen = 5};
+    assert(mux_sendmsg(fd, &skip_msg, 0) == 6);
+    assert(calls.write == writes + 2);
+    assert(sim[fd].tx_len == 6 && !memcmp(sim[fd].tx, "foobar", 6));
+    writes = calls.write;
+
+    /* First non-empty iovec fails: returns -1 with errno preserved and stops. */
+    sim[fd].room = 0;
+    struct iovec fail_first_iov[] = {{NULL, 0}, {(void *)"ab", 2}, {(void *)"cd", 2}};
+    struct msghdr fail_first_msg = {.msg_iov = fail_first_iov, .msg_iovlen = 3};
+    ERROR(mux_sendmsg(fd, &fail_first_msg, 0), EAGAIN);
+    assert(calls.write == writes + 1);
+    writes = calls.write;
+
+    /* Later iovec fails with EAGAIN after earlier bytes were sent: returns accumulated len. */
+    sim[fd].room = 1;
+    sim[fd].tx_cap = 2;
+    sim[fd].tx_len = 0;
+    struct iovec fail_later_iov[] = {{(void *)"xy", 2}, {(void *)"zw", 2}};
+    struct msghdr fail_later_msg = {.msg_iov = fail_later_iov, .msg_iovlen = 2};
+    assert(mux_sendmsg(fd, &fail_later_msg, 0) == 2);
+    assert(calls.write == writes + 2);
+    assert(sim[fd].tx_len == 2 && !memcmp(sim[fd].tx, "xy", 2));
+    writes = calls.write;
+
+    /* Error propagation after SHUT_WR (EPIPE) on first non-empty iovec. */
+    assert(!mux_shutdown(fd, SHUT_WR));
+    ERROR(mux_sendmsg(fd, &fail_first_msg, 0), EPIPE);
+    assert(calls.write == writes + 1);
+
+    close_released(ep, fd);
+    puts("SIMULATED: mux_sendmsg stops on partial writes, skips zero-length iovecs, returns -1 "
+         "with errno on first error, and returns accumulated bytes when a later iovec hits EAGAIN");
+}
+
 /* Closing the network epoll clears every native interest; fini waits for
  * the engine's pending closes. */
 static void teardown(int ep)
@@ -829,6 +927,7 @@ int main(int argc, char **argv)
     check_readiness(ep);
     check_abort(ep);
     check_events(ep);
+    check_sendmsg(ep);
     teardown(ep);
     puts("SIMULATED: mTCP socket-mux half-close contract checks passed");
     return 0;
