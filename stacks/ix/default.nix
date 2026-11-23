@@ -8,6 +8,7 @@ let
     , build_type ? "RelWithDebInfo"
     , compiler ? "gcc"
     , local_dev ? false
+    , latency_trace ? false
     }:
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
@@ -19,7 +20,7 @@ let
       };
 
       custom_dpdk = libs.makeDPDK {
-        inherit profiling build_type compiler sanitizer;
+        inherit profiling build_type compiler sanitizer latency_trace;
       };
 
       # SIMULATED write half-close regression test: this tree's lwIP TCP,
@@ -164,6 +165,7 @@ let
         cp -r build $out/share/ix/build
       '';
 
+      passthru.dpdk = custom_dpdk;
       # Kept out of doCheck so every IX configuration builds as before:
       # nix build .#stacks.ix.default.tests.half-close
       passthru.tests.half-close = halfCloseTest;

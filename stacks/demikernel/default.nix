@@ -5,6 +5,7 @@ let
     , compiler ? "gcc"
     , profiling ? false
     , sanitizer ? ""
+    , latency_trace ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "Demikernel: unsupported build_type";
@@ -13,7 +14,7 @@ let
       assert pkgs.lib.assertMsg (sanitizer == "") "Demikernel: sanitizers are not supported";
       let
         stdenv = libs.selectStdenv { inherit build_type compiler profiling sanitizer; };
-        dpdk = libs.makeDPDK { inherit build_type compiler profiling sanitizer; };
+        dpdk = libs.makeDPDK { inherit build_type compiler profiling sanitizer latency_trace; };
         toolchain = import ./toolchain.nix { inherit pkgs; };
         profile = if build_type == "Debug" then "debug" else "release";
         # bindgen 0.60.1 panics on Clang 14+ _Complex _Float16 intrinsics.

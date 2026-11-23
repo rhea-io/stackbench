@@ -6,6 +6,7 @@ let
     , profiling ? false
     , sanitizer ? ""
     , privateAllocator ? false
+    , latency_trace ? false
     }:
       assert pkgs.lib.assertMsg
         (!privateAllocator ||
@@ -17,7 +18,7 @@ let
         "Seastar: supported sanitizer is address (upstream also enables UBSan)";
       let
         stdenv = libs.selectStdenv { inherit compiler profiling sanitizer build_type; };
-        dpdk = libs.makeDPDK { inherit compiler profiling sanitizer build_type; };
+        dpdk = libs.makeDPDK { inherit compiler profiling sanitizer build_type latency_trace; };
       in
       stdenv.mkDerivation {
         pname = "seastar";

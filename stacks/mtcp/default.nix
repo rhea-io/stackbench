@@ -8,6 +8,7 @@ let
     , build_type ? "RelWithDebInfo"
     , compiler ? "gcc"
     , local_dev ? false
+    , latency_trace ? false
     }:
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
@@ -19,7 +20,7 @@ let
       };
 
       custom_dpdk = libs.makeDPDK {
-        inherit profiling build_type compiler sanitizer;
+        inherit profiling build_type compiler sanitizer latency_trace;
       };
     in
     selectedStdenv.mkDerivation rec {
@@ -29,6 +30,7 @@ let
       src = pkgs.lib.cleanSource ./.;
       # Debug info of the debug-info types stays in the archives.
       dontStrip = profiling || libs.buildType.debug build_type;
+      passthru.dpdk = custom_dpdk;
       passthru.stackbenchBuild = libs.buildType.follows {
         inherit build_type profiling;
         source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (stacks/mtcp CMakeLists.txt)";

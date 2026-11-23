@@ -5,6 +5,7 @@ let
     , compiler ? "gcc"
     , profiling ? false
     , sanitizer ? ""
+    , latency_trace ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "iip: build_type must be Debug, Release or RelWithDebInfo";
@@ -16,7 +17,7 @@ let
         "iip: sanitizer builds are not supported";
       let
         stdenv = libs.selectStdenv { inherit build_type compiler profiling sanitizer; };
-        dpdk = libs.makeDPDK { inherit build_type compiler profiling sanitizer; };
+        dpdk = libs.makeDPDK { inherit build_type compiler profiling sanitizer latency_trace; };
         # Vendored from github.com/yasukata/iip (iip/) and iip-dpdk (./).
         # The former nine production fixes are incorporated into the native sources.
         iipRev = "e423db4bee7c75d028a5f5ae0cb3a4a249caa940";

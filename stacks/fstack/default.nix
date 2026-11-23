@@ -5,6 +5,7 @@ let
     , compiler ? "gcc"
     , profiling ? false
     , sanitizer ? ""
+    , latency_trace ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "F-Stack: unsupported build_type";
@@ -14,7 +15,7 @@ let
       let
         stdenv = libs.selectStdenv { inherit build_type compiler profiling sanitizer; };
         dpdk = (libs.makeDPDK {
-          inherit build_type compiler profiling sanitizer;
+          inherit build_type compiler profiling sanitizer latency_trace;
           dpdk_option = "-Denable_driver_sdk=true";
         }).overrideAttrs (old: {
           # Native ff_dpdk_if.c unconditionally includes and calls the bonding PMD.
