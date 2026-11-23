@@ -45,7 +45,7 @@ foreach(target base net runtime)
   target_include_directories(${target} PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/inc>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/caladan>)
-  target_compile_definitions(${target} PUBLIC _GNU_SOURCE $<$<CONFIG:Debug>:DEBUG>)
+  target_compile_definitions(${target} PUBLIC _GNU_SOURCE $<$<CONFIG:Debug>:DEBUG> $<$<CONFIG:Release>:BUILD_OPTIMIZED=1>)
   target_compile_options(${target} PUBLIC -m64 -mxsavec -mxsave -mfsgsbase -mssse3)
   target_compile_options(${target} PRIVATE -Wall)
   if(NOT CONFIG_NO_UINTR)
