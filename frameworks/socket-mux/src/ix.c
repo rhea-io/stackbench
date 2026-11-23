@@ -19,6 +19,36 @@
 #include "backend_context.h"
 #include "socket_profile.h"
 #include "socket_mux_tp.h"
+#ifdef MUX_LATENCY_TRACE
+#include <pthread.h>
+#include "mux_trace.h"
+static _Thread_local struct mux_trace_worker *mux_trace_tls = NULL;
+static pthread_key_t ix_trace_key;
+static pthread_once_t ix_trace_key_once = PTHREAD_ONCE_INIT;
+static int ix_trace_key_ready = 0;
+
+static void ix_trace_thread_fini(void *arg) {
+    struct mux_trace_worker *tw = (struct mux_trace_worker *)arg;
+    if (tw) {
+        mux_trace_worker_fini(tw);
+        if (mux_trace_tls == tw) mux_trace_tls = NULL;
+    }
+}
+
+static void ix_trace_key_init(void) {
+    if (pthread_key_create(&ix_trace_key, ix_trace_thread_fini) == 0) {
+        ix_trace_key_ready = 1;
+    }
+}
+
+static void ix_trace_fini_tls(void) {
+    if (mux_trace_tls) {
+        if (ix_trace_key_ready) pthread_setspecific(ix_trace_key, NULL);
+        mux_trace_worker_fini(mux_trace_tls);
+        mux_trace_tls = NULL;
+    }
+}
+#endif
 
 int mux_init(struct mux_initializer *initializer) {
     printf("use IX backend\n");
@@ -28,6 +58,9 @@ int mux_init(struct mux_initializer *initializer) {
 }
 
 int mux_fini() {
+#ifdef MUX_LATENCY_TRACE
+    ix_trace_fini_tls();
+#endif
     mux_context_fini();
     return 0;
 }
@@ -37,6 +70,9 @@ int mux_ix_worker_fini(void) {
         errno = ENOTSUP;
         return -1;
     }
+#ifdef MUX_LATENCY_TRACE
+    ix_trace_fini_tls();
+#endif
     int rc = ix_close_wait(MUX_IX_CLOSE_WAIT_MS);
     int fini = mux_context_fini();
     if (rc) {
@@ -78,6 +114,13 @@ int mux_thread_init(BACKEND_THREAD_INITIALIZER *initializer) {
         errno = error;
         return -1;
     }
+#ifdef MUX_LATENCY_TRACE
+    mux_trace_tls = mux_trace_worker_init((uint32_t)initializer->index, "ix");
+    if (mux_trace_tls) {
+        pthread_once(&ix_trace_key_once, ix_trace_key_init);
+        if (ix_trace_key_ready) pthread_setspecific(ix_trace_key, mux_trace_tls);
+    }
+#endif
     return 0;
 }
 
@@ -118,6 +161,9 @@ int mux_socket(int domain, int type, int protocol) {
 int mux_close(int sockfd) {
     LIKWID_SWITCH_TO_STACK_REGION;
     int rc = ix_close(sockfd);
+#ifdef MUX_LATENCY_TRACE
+    if (rc == 0 && mux_trace_tls) mux_trace_on_close(mux_trace_tls, sockfd);
+#endif
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
@@ -136,6 +182,9 @@ int mux_shutdown(int sockfd, int how) {
 int mux_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     LIKWID_SWITCH_TO_STACK_REGION;
     int rc = ix_bind(sockfd, addr, addrlen);
+#ifdef MUX_LATENCY_TRACE
+    if (rc == 0 && mux_trace_tls) mux_trace_on_bind(mux_trace_tls, sockfd, addr, addrlen);
+#endif
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
@@ -156,8 +205,35 @@ int mux_listen(int sockfd, int backlog) {
 
 int mux_accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
     LIKWID_SWITCH_TO_STACK_REGION;
+#ifdef MUX_LATENCY_TRACE
+    struct sockaddr_storage peer_ss;
+    socklen_t peer_len = sizeof(peer_ss);
+    struct sockaddr *use_addr = addr ? addr : (mux_trace_tls ? (struct sockaddr *)&peer_ss : NULL);
+    socklen_t *use_len = addr ? addrlen : (mux_trace_tls ? &peer_len : NULL);
+    int rc = ix_accept(sockfd, use_addr, use_len);
+    if (rc < 0 && errno < 0) errno = -errno;
+    if (rc >= 0 && mux_trace_tls) {
+        const struct sockaddr *peer_p = (use_addr && use_len) ? use_addr : NULL;
+        socklen_t p_len = (use_addr && use_len) ? *use_len : 0;
+        if (!peer_p || p_len < (socklen_t)sizeof(struct sockaddr_in)) {
+            peer_len = sizeof(peer_ss);
+            if (ix_getpeername(rc, (struct sockaddr *)&peer_ss, &peer_len) == 0) {
+                peer_p = (const struct sockaddr *)&peer_ss;
+                p_len = peer_len;
+            }
+        }
+        struct sockaddr_storage local_ss;
+        socklen_t local_len = sizeof(local_ss);
+        const struct sockaddr *local_p = NULL;
+        if (ix_getsockname(rc, (struct sockaddr *)&local_ss, &local_len) == 0) {
+            local_p = (const struct sockaddr *)&local_ss;
+        }
+        mux_trace_on_accept(mux_trace_tls, sockfd, rc, peer_p, p_len, local_p, local_len);
+    }
+#else
     int rc = ix_accept(sockfd, addr, addrlen);
     if (rc < 0 && errno < 0) errno = -errno;
+#endif
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }
@@ -225,7 +301,13 @@ int mux_getpeername(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
 
 ssize_t mux_read(int sockfd, void *buf, size_t count) {
     LIKWID_SWITCH_TO_STACK_REGION;
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+#endif
     int rc = ix_read(sockfd, buf, count);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls && rc > 0) mux_trace_on_recv(mux_trace_tls, sockfd, rc, t_enter);
+#endif
     LIKWID_EXIT_FROM_STACK_REGION;
 #if defined (TRACEPOINT_ENABLED)
     if (lttng_ust_tracepoint_enabled(socket_mux, rx_message) && (rc > 0)) {
@@ -245,7 +327,13 @@ ssize_t mux_readv(int sockfd, const struct iovec *iov, int iovcnt) {
     msg.msg_controllen = 0;
     msg.msg_flags = 0;
 
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+#endif
     ssize_t rc = ix_recvmsg(sockfd, &msg, 0);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls && rc > 0) mux_trace_on_recv(mux_trace_tls, sockfd, rc, t_enter);
+#endif
 #if defined (TRACEPOINT_ENABLED)
     if (lttng_ust_tracepoint_enabled(socket_mux, rx_message) && (rc > 0)) {
         lttng_ust_do_tracepoint(socket_mux, rx_message, gettid(), sockfd, rc);
@@ -256,7 +344,15 @@ ssize_t mux_readv(int sockfd, const struct iovec *iov, int iovcnt) {
 
 ssize_t mux_recv(int sockfd, void *buf, size_t len, int flags) {
     LIKWID_SWITCH_TO_STACK_REGION;
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = (mux_trace_tls && !(flags & MSG_PEEK)) ? mux_trace_rdtsc() : 0;
+#endif
     int rc = ix_recv(sockfd, buf, len, flags);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls && rc > 0 && !(flags & MSG_PEEK)) {
+        mux_trace_on_recv(mux_trace_tls, sockfd, rc, t_enter);
+    }
+#endif
     LIKWID_EXIT_FROM_STACK_REGION;
 #if defined (TRACEPOINT_ENABLED)
     if (lttng_ust_tracepoint_enabled(socket_mux, rx_message) && (rc > 0)) {
@@ -268,7 +364,15 @@ ssize_t mux_recv(int sockfd, void *buf, size_t len, int flags) {
 
 ssize_t mux_recvfrom(int sockfd, void *buf, size_t len, int flags, struct sockaddr *src_addr, socklen_t *addrlen) {
     LIKWID_SWITCH_TO_STACK_REGION;
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = (mux_trace_tls && !(flags & MSG_PEEK)) ? mux_trace_rdtsc() : 0;
+#endif
     int rc = ix_recvfrom(sockfd, buf, len, flags, src_addr, addrlen);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls && rc > 0 && !(flags & MSG_PEEK)) {
+        mux_trace_on_recv(mux_trace_tls, sockfd, rc, t_enter);
+    }
+#endif
     LIKWID_EXIT_FROM_STACK_REGION;
 #if defined (TRACEPOINT_ENABLED)
     if (lttng_ust_tracepoint_enabled(socket_mux, rx_message) && (rc > 0)) {
@@ -280,7 +384,15 @@ ssize_t mux_recvfrom(int sockfd, void *buf, size_t len, int flags, struct sockad
 
 ssize_t mux_recvmsg(int sockfd, struct msghdr *msg, int flags) {
     LIKWID_SWITCH_TO_STACK_REGION;
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = (mux_trace_tls && !(flags & MSG_PEEK)) ? mux_trace_rdtsc() : 0;
+#endif
     int rc = ix_recvmsg(sockfd, msg, flags);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls && rc > 0 && !(flags & MSG_PEEK)) {
+        mux_trace_on_recv(mux_trace_tls, sockfd, rc, t_enter);
+    }
+#endif
     LIKWID_EXIT_FROM_STACK_REGION;
 #if defined (TRACEPOINT_ENABLED)
     if (lttng_ust_tracepoint_enabled(socket_mux, rx_message) && (rc > 0)) {
@@ -292,7 +404,13 @@ ssize_t mux_recvmsg(int sockfd, struct msghdr *msg, int flags) {
 
 ssize_t mux_write(int sockfd, const void *buf, size_t count) {
     LIKWID_SWITCH_TO_STACK_REGION;
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+#endif
     int rc = ix_write(sockfd, buf, count);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls && rc > 0) mux_trace_on_send(mux_trace_tls, sockfd, rc, t_enter);
+#endif
     LIKWID_EXIT_FROM_STACK_REGION;
 #if defined (TRACEPOINT_ENABLED)
     if (lttng_ust_tracepoint_enabled(socket_mux, tx_message) && (rc > 0)) {
@@ -304,7 +422,13 @@ ssize_t mux_write(int sockfd, const void *buf, size_t count) {
 
 ssize_t mux_writev(int sockfd, const struct iovec *iov, int iovcnt) {
     LIKWID_SWITCH_TO_STACK_REGION;
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+#endif
     int rc = ix_writev(sockfd, iov, iovcnt);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls && rc > 0) mux_trace_on_send(mux_trace_tls, sockfd, rc, t_enter);
+#endif
     LIKWID_EXIT_FROM_STACK_REGION;
 #if defined (TRACEPOINT_ENABLED)
     if (lttng_ust_tracepoint_enabled(socket_mux, tx_message) && (rc > 0)) {
@@ -316,7 +440,13 @@ ssize_t mux_writev(int sockfd, const struct iovec *iov, int iovcnt) {
 
 ssize_t mux_send(int sockfd, const void *buf, size_t len, int flags) {
     LIKWID_SWITCH_TO_STACK_REGION;
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+#endif
     int rc = ix_send(sockfd, buf, len, flags);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls && rc > 0) mux_trace_on_send(mux_trace_tls, sockfd, rc, t_enter);
+#endif
     LIKWID_EXIT_FROM_STACK_REGION;
 #if defined (TRACEPOINT_ENABLED)
     if (lttng_ust_tracepoint_enabled(socket_mux, tx_message) && (rc > 0)) {
@@ -328,7 +458,13 @@ ssize_t mux_send(int sockfd, const void *buf, size_t len, int flags) {
 
 ssize_t mux_sendto(int sockfd, const void *buf, size_t len, int flags, const struct sockaddr *dest_addr, socklen_t addrlen) {
     LIKWID_SWITCH_TO_STACK_REGION;
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+#endif
     int rc = ix_sendto(sockfd, buf, len, flags, dest_addr, addrlen);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls && rc > 0) mux_trace_on_send(mux_trace_tls, sockfd, rc, t_enter);
+#endif
     LIKWID_EXIT_FROM_STACK_REGION;
 #if defined (TRACEPOINT_ENABLED)
     if (lttng_ust_tracepoint_enabled(socket_mux, tx_message) && (rc > 0)) {
@@ -339,7 +475,13 @@ ssize_t mux_sendto(int sockfd, const void *buf, size_t len, int flags, const str
 }
 
 ssize_t mux_sendmsg(int sockfd, const struct msghdr *msg, int flags) {
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+#endif
     ssize_t rc = ix_sendmsg(sockfd, msg, flags);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls && rc > 0) mux_trace_on_send(mux_trace_tls, sockfd, rc, t_enter);
+#endif
 #if defined (TRACEPOINT_ENABLED)
     if (lttng_ust_tracepoint_enabled(socket_mux, tx_message) && (rc > 0)) {
         lttng_ust_do_tracepoint(socket_mux, tx_message, gettid(), sockfd, rc);
@@ -385,7 +527,24 @@ int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeou
     }
     if (!events) { errno = EFAULT; return -1; }
     LIKWID_SWITCH_TO_STACK_REGION;
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls && timeout != 0) {
+        mux_trace_idle_enter(mux_trace_tls);
+    }
+#endif
     int rc = ix_epoll_wait(epfd, events, maxevents, timeout);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls) {
+        if (timeout != 0) {
+            mux_trace_idle_exit(mux_trace_tls);
+            if (rc > 0) {
+                mux_trace_on_epoll_ret(mux_trace_tls, rc);
+            }
+        } else if (rc >= 0) {
+            mux_trace_on_epoll_poll_ret(mux_trace_tls, rc);
+        }
+    }
+#endif
     LIKWID_EXIT_FROM_STACK_REGION;
     return rc;
 }

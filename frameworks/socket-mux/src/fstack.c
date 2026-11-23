@@ -1,5 +1,6 @@
 #if defined(USE_FSTACK)
 #include "socket_mux.h"
+#include "mux_trace.h"
 #include <pthread.h>
 #include <ff_api.h>
 #include <ff_epoll.h>
@@ -20,6 +21,9 @@ static atomic_int phase; /* 0: fresh, 1: claimed, 2: ready, 3: terminal */
 static _Thread_local struct thread *owner_context;
 static _Thread_local int worker, used;
 static _Thread_local unsigned handles;
+#ifdef MUX_LATENCY_TRACE
+static _Thread_local struct mux_trace_worker *mux_trace_tls = NULL;
+#endif
 static int fail(int error) { errno = error; return -1; }
 static int result(int rv) { return rv < 0 ? fail(-rv) : rv; }
 static int owner(void)
@@ -71,12 +75,19 @@ int mux_thread_init(BACKEND_THREAD_INITIALIZER *init)
     if (owner()) return -1;
     if (used) return fail(EALREADY);
     worker = used = 1;
+#ifdef MUX_LATENCY_TRACE
+    mux_trace_tls = mux_trace_worker_init((uint32_t)init->index, "fstack");
+#endif
     return 0;
 }
 int mux_fstack_worker_fini(void)
 {
     if (owner()) return -1;
     if (handles) return fail(EBUSY);
+#ifdef MUX_LATENCY_TRACE
+    mux_trace_worker_fini(mux_trace_tls);
+    mux_trace_tls = NULL;
+#endif
     worker = 0;
     return 0;
 }
@@ -123,6 +134,9 @@ int mux_close(int fd)
     if (descriptor(fd)) return -1;
     int rc = ff_close(fd);
     if (!rc && handles) --handles;
+#ifdef MUX_LATENCY_TRACE
+    if (!rc && mux_trace_tls) mux_trace_on_close(mux_trace_tls, fd);
+#endif
     return rc;
 }
 int mux_shutdown(int fd, int how)
@@ -152,7 +166,11 @@ static void address_output(struct sockaddr *addr, socklen_t *len,
 int mux_bind(int fd, const struct sockaddr *addr, socklen_t len)
 {
     if (address_input(addr, len) || descriptor(fd)) return -1;
-    return ff_bind(fd, (const struct linux_sockaddr *)addr, len);
+    int rc = ff_bind(fd, (const struct linux_sockaddr *)addr, len);
+#ifdef MUX_LATENCY_TRACE
+    if (!rc && mux_trace_tls) mux_trace_on_bind(mux_trace_tls, fd, addr, len);
+#endif
+    return rc;
 }
 int mux_connect(int fd, const struct sockaddr *addr, socklen_t len)
 {
@@ -166,10 +184,30 @@ int mux_accept(int fd, struct sockaddr *addr, socklen_t *len)
     if (descriptor(fd)) return -1;
     struct sockaddr_storage storage = {0};
     socklen_t size = sizeof(storage);
+#ifdef MUX_LATENCY_TRACE
+    int want_peer = (addr != NULL) || (mux_trace_tls != NULL);
+    int accepted = ff_accept4(fd, want_peer ? (struct linux_sockaddr *)&storage : NULL,
+                              want_peer ? &size : NULL, SOCK_NONBLOCK);
+    if (accepted >= 0) {
+        if (addr) address_output(addr, len, &storage, size);
+        if (mux_trace_tls) {
+            struct sockaddr_storage local_ss = {0};
+            socklen_t local_len = sizeof(local_ss);
+            const struct sockaddr *local_p = NULL;
+            if (ff_getsockname(accepted, (void *)&local_ss, &local_len) == 0)
+                local_p = (const struct sockaddr *)&local_ss;
+            mux_trace_on_accept(mux_trace_tls, fd, accepted,
+                                (const struct sockaddr *)&storage, size,
+                                local_p, local_len);
+        }
+    }
+    return created(accepted);
+#else
     int accepted = ff_accept4(fd, addr ? (struct linux_sockaddr *)&storage : NULL,
                              addr ? &size : NULL, SOCK_NONBLOCK);
     if (accepted >= 0 && addr) address_output(addr, len, &storage, size);
     return created(accepted);
+#endif
 }
 static int getname(int fd, struct sockaddr *addr, socklen_t *len, int peer)
 {
@@ -265,23 +303,55 @@ ssize_t mux_recv(int fd, void *buf, size_t len, int flags)
 {
     int native = message_flags(flags, 0);
     if (native < 0 || buffer(buf, len) || descriptor(fd)) return -1;
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = (mux_trace_tls && !(flags & MSG_PEEK)) ? mux_trace_rdtsc() : 0;
+    ssize_t rc = ff_recv(fd, buf, len, native);
+    if (mux_trace_tls && rc > 0 && !(flags & MSG_PEEK))
+        mux_trace_on_recv(mux_trace_tls, fd, rc, t_enter);
+    return rc;
+#else
     return ff_recv(fd, buf, len, native);
+#endif
 }
 ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
 {
     int native = message_flags(flags, 1);
     if (native < 0 || buffer(buf, len) || descriptor(fd)) return -1;
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+    ssize_t rc = ff_send(fd, buf, len, native);
+    if (mux_trace_tls && rc > 0)
+        mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
+    return rc;
+#else
     return ff_send(fd, buf, len, native);
+#endif
 }
 ssize_t mux_read(int fd, void *buf, size_t len)
 {
     if (buffer(buf, len) || descriptor(fd)) return -1;
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+    ssize_t rc = ff_read(fd, buf, len);
+    if (mux_trace_tls && rc > 0)
+        mux_trace_on_recv(mux_trace_tls, fd, rc, t_enter);
+    return rc;
+#else
     return ff_read(fd, buf, len);
+#endif
 }
 ssize_t mux_write(int fd, const void *buf, size_t len)
 {
     if (buffer(buf, len) || descriptor(fd)) return -1;
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+    ssize_t rc = ff_write(fd, buf, len);
+    if (mux_trace_tls && rc > 0)
+        mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
+    return rc;
+#else
     return ff_write(fd, buf, len);
+#endif
 }
 static int vectors(const struct iovec *iov, size_t count)
 {
@@ -303,7 +373,17 @@ static ssize_t vector_io(int fd, const struct iovec *iov, int count, int sending
     /* Native kern I/O may advance vectors, including on an error. */
     struct iovec copy[IOV_MAX];
     if (count) memcpy(copy, iov, count * sizeof(*iov));
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+    ssize_t rc = sending ? ff_writev(fd, copy, count) : ff_readv(fd, copy, count);
+    if (mux_trace_tls && rc > 0) {
+        if (sending) mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
+        else mux_trace_on_recv(mux_trace_tls, fd, rc, t_enter);
+    }
+    return rc;
+#else
     return sending ? ff_writev(fd, copy, count) : ff_readv(fd, copy, count);
+#endif
 }
 ssize_t mux_readv(int fd, const struct iovec *iov, int count) { return vector_io(fd, iov, count, 0); }
 ssize_t mux_writev(int fd, const struct iovec *iov, int count) { return vector_io(fd, iov, count, 1); }
@@ -314,7 +394,15 @@ ssize_t mux_sendto(int fd, const void *buf, size_t len, int flags, const struct 
     if (!addr && size) return fail(EINVAL);
     if (addr && address_input(addr, size)) return -1;
     if (descriptor(fd)) return -1;
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+    ssize_t rc = ff_sendto(fd, buf, len, native, (const struct linux_sockaddr *)addr, size);
+    if (mux_trace_tls && rc > 0)
+        mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
+    return rc;
+#else
     return ff_sendto(fd, buf, len, native, (const struct linux_sockaddr *)addr, size);
+#endif
 }
 ssize_t mux_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *addr, socklen_t *size)
 {
@@ -323,8 +411,15 @@ ssize_t mux_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *
     if (native < 0 || buffer(buf, len) || descriptor(fd)) return -1;
     struct sockaddr_storage storage = {0};
     socklen_t actual = sizeof(storage);
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = (mux_trace_tls && !(flags & MSG_PEEK)) ? mux_trace_rdtsc() : 0;
+#endif
     ssize_t rc = ff_recvfrom(fd, buf, len, native, addr ? (void *)&storage : NULL,
                              addr ? &actual : NULL);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls && rc > 0 && !(flags & MSG_PEEK))
+        mux_trace_on_recv(mux_trace_tls, fd, rc, t_enter);
+#endif
     if (rc >= 0 && addr) address_output(addr, size, &storage, actual);
     return rc;
 }
@@ -347,7 +442,16 @@ static ssize_t message_io(int fd, struct msghdr *msg, int flags, int sending)
         copy.msg_name = &storage;
         copy.msg_namelen = sizeof(storage);
     }
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = (mux_trace_tls && (sending || !(flags & MSG_PEEK))) ? mux_trace_rdtsc() : 0;
+#endif
     ssize_t rc = sending ? ff_sendmsg(fd, &copy, native) : ff_recvmsg(fd, &copy, native);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls && rc > 0) {
+        if (sending) mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
+        else if (!(flags & MSG_PEEK)) mux_trace_on_recv(mux_trace_tls, fd, rc, t_enter);
+    }
+#endif
     if (rc >= 0 && !sending) {
         if (msg->msg_name) address_output(msg->msg_name, &msg->msg_namelen, &storage, copy.msg_namelen);
         /* FreeBSD reports these receive-result flags; never leak BSD bits.
@@ -456,6 +560,10 @@ int mux_epoll_wait(int ep, struct epoll_event *events, int count, int timeout)
     if (count <= 0 || count > INT_MAX / (int)sizeof(*events)) return fail(EINVAL);
     if (!events) return fail(EFAULT);
     if (descriptor(ep) || mux_sync()) return -1;
-    return ff_kevent_do_each(ep, NULL, 0, events, count, NULL, kevent_to_epoll);
+    int rc = ff_kevent_do_each(ep, NULL, 0, events, count, NULL, kevent_to_epoll);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls && rc >= 0) mux_trace_on_epoll_poll_ret(mux_trace_tls, rc);
+#endif
+    return rc;
 }
 #endif

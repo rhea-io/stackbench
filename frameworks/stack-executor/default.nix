@@ -20,35 +20,40 @@ let
     , sanitizer ? ""
     , compiler ? "gcc"
     , seastarPrivateAllocator ? false
+    , latency_trace ? false
     , ...
     }:
       assert pkgs.lib.assertMsg (!seastarPrivateAllocator || backend == "seastar")
         "Private Seastar allocator is only available for the Seastar backend";
       let
-        seastarLib = seastar.makeSeastar {
+        seastarLib = seastar.makeSeastar ({
           inherit profiling sanitizer build_type compiler;
           privateAllocator = seastarPrivateAllocator;
-        };
+        } // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; });
         stdenv = libs.selectStdenv { inherit compiler profiling build_type sanitizer; };
         record = libs.buildType.follows {
           checked = !profiling;
           inherit build_type profiling;
           source = "CMAKE_BUILD_TYPE=${build_type}, CMake's flags of the type (frameworks/stack-executor)";
         };
-        caladanLib = caladan.makeCaladan { inherit profiling sanitizer build_type compiler; };
+        caladanLib = caladan.makeCaladan ({ inherit profiling sanitizer build_type compiler; }
+          // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; });
         backendLibs = pkgs.lib.optional (backend == "caladan") caladanLib
           ++ pkgs.lib.optional (backend == "seastar") seastarLib
           ++ pkgs.lib.optional (backend == "iip")
-          (libs.makeDPDK { inherit profiling sanitizer build_type compiler; })
+          (libs.makeDPDK ({ inherit profiling sanitizer build_type compiler; }
+            // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; }))
           ++ pkgs.lib.optional (backend == "fstack")
           (
             assert fstack != null;
-            (fstack.makeFStack { inherit profiling sanitizer build_type compiler; }).dpdk
+            (fstack.makeFStack ({ inherit profiling sanitizer build_type compiler; }
+              // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })).dpdk
           )
           ++ pkgs.lib.optional (backend == "demikernel")
           (
             assert demikernel != null;
-            (demikernel.makeDemikernel { inherit profiling sanitizer build_type compiler; }).dpdk
+            (demikernel.makeDemikernel ({ inherit profiling sanitizer build_type compiler; }
+              // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })).dpdk
           );
         # Per-worker TLS blocks on Caladan (tests/worker_tls_*.c), with this
         # configuration's toolchain:

@@ -2,6 +2,9 @@
 #define _GNU_SOURCE
 #include "iip.h"
 #include "socket_mux.h"
+#ifdef MUX_LATENCY_TRACE
+#include "mux_trace.h"
+#endif
 #include <arpa/inet.h>
 #include <assert.h>
 #include <fcntl.h>
@@ -84,6 +87,10 @@ struct owner {
     uint16_t bound_ports[UINT16_MAX + 1U];
     int free_head, reserve_head, blocked_head;
     bool stopping;
+#ifdef MUX_LATENCY_TRACE
+    struct mux_trace_worker *trace;
+    bool trace_suppress;
+#endif
 };
 static struct owner *owners[RTE_MAX_LCORE];
 static _Thread_local struct owner *current;
@@ -398,6 +405,9 @@ int mux_thread_init(BACKEND_THREAD_INITIALIZER *init)
     o->reserve_head = HANDLE_COUNT;
     owners[lcore] = current = o;
     iip_dpdk_engine_init(&o->engine, o);
+#ifdef MUX_LATENCY_TRACE
+    o->trace = mux_trace_worker_init((uint32_t)init->index, "iip");
+#endif
     return 0;
 }
 /* Finalization only, between native runs. The callback, not abort, releases
@@ -454,6 +464,10 @@ int mux_iip_worker_fini(void)
         } while (now_ns() < deadline);
     }
     current = NULL;
+#ifdef MUX_LATENCY_TRACE
+    mux_trace_worker_fini(o->trace);
+    o->trace = NULL;
+#endif
     if (!rc) { owners[rte_lcore_id()] = NULL; free(o); }
     /* On EBUSY stable provider-owned objects remain; no worker/config pointers. */
     return rc ? fail(-rc) : 0;
@@ -502,6 +516,9 @@ int mux_close(int fd)
         }
     }
     discard_rx(s);
+#ifdef MUX_LATENCY_TRACE
+    if (current->trace) mux_trace_on_close(current->trace, fd);
+#endif
     s->kind = CLOSING;
     if (s->conn) close_native(s);
     else release(s);
@@ -537,6 +554,9 @@ int mux_bind(int fd, const struct sockaddr *addr, socklen_t len)
     if (current->bound_ports[a.sin_port]) return fail(EADDRINUSE);
     current->bound_ports[a.sin_port] = fd + 1;
     s->local = a;
+#ifdef MUX_LATENCY_TRACE
+    if (current->trace) mux_trace_on_bind(current->trace, fd, addr, len);
+#endif
     return 0;
 }
 int mux_connect(int fd, const struct sockaddr *addr, socklen_t len)
@@ -581,6 +601,13 @@ int mux_accept(int fd, struct sockaddr *addr, socklen_t *len)
     s->pending--;
     if (addr) address_copy(&c->peer, addr, len);
     ready(s);
+#ifdef MUX_LATENCY_TRACE
+    if (current->trace) {
+        mux_trace_on_accept_ip4(current->trace, fd, child,
+                                ntohl(c->peer.sin_addr.s_addr), ntohs(c->peer.sin_port),
+                                ntohl(c->local.sin_addr.s_addr), ntohs(c->local.sin_port));
+    }
+#endif
     return child;
 }
 int mux_fcntl(int fd, int cmd, ...)
@@ -720,6 +747,9 @@ ssize_t mux_recv(int fd, void *buf, size_t len, int flags)
     }
     if (len && !buf) return fail(EFAULT);
     if (!len) return 0;
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = (current->trace && !current->trace_suppress) ? mux_trace_rdtsc() : 0;
+#endif
     while (!s->rx_head) {
         if (s->error) return fail(s->error);
         if (s->eof || s->shut) return 0;
@@ -732,7 +762,13 @@ ssize_t mux_recv(int fd, void *buf, size_t len, int flags)
         struct rx_packet *p = s->rx_head;
         size_t n = p->length < len - done ? p->length : len - done;
         const void *data = rte_pktmbuf_read(p->mbuf, p->offset, n, (char *)buf + done);
-        if (!data) return done ? (ssize_t)done : fail(EIO);
+        if (!data) {
+#ifdef MUX_LATENCY_TRACE
+            if (current->trace && !current->trace_suppress && done > 0)
+                mux_trace_on_recv(current->trace, fd, (ssize_t)done, t_enter);
+#endif
+            return done ? (ssize_t)done : fail(EIO);
+        }
         if (data != (char *)buf + done) memcpy((char *)buf + done, data, n);
         done += n; p->offset += n; p->length -= n;
         if (!p->length) {
@@ -743,6 +779,10 @@ ssize_t mux_recv(int fd, void *buf, size_t len, int flags)
         }
     }
     ready(s);
+#ifdef MUX_LATENCY_TRACE
+    if (current->trace && !current->trace_suppress && done > 0)
+        mux_trace_on_recv(current->trace, fd, (ssize_t)done, t_enter);
+#endif
     return done;
 }
 ssize_t mux_read(int fd, void *buf, size_t len) { return mux_recv(fd, buf, len, 0); }
@@ -754,6 +794,9 @@ ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
     if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL)) return fail(ENOTSUP);
     if (len && !buf) return fail(EFAULT);
     if (!len) return 0;
+#ifdef MUX_LATENCY_TRACE
+    uint64_t t_enter = (current->trace && !current->trace_suppress) ? mux_trace_rdtsc() : 0;
+#endif
     for (;;) {
         if (s->error) return fail(s->error);
         if (s->shut || !s->conn || s->conn->state != __IIP_TCP_STATE_ESTABLISHED) return fail(EPIPE);
@@ -773,6 +816,10 @@ ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
     iip_tcp_send(current->engine.workspace, s->conn, m, 0x08, current->engine.opaque);
     s->tx_pending++;
     ready(s);
+#ifdef MUX_LATENCY_TRACE
+    if (current->trace && !current->trace_suppress && n > 0)
+        mux_trace_on_send(current->trace, fd, (ssize_t)n, t_enter);
+#endif
     return n;
 }
 ssize_t mux_write(int fd, const void *buf, size_t len) { return mux_send(fd, buf, len, 0); }
@@ -787,15 +834,40 @@ static ssize_t vector_io(int fd, const struct iovec *iov, size_t count, int flag
         total += iov[i].iov_len;
     }
     if (!total) return send ? mux_send(fd, NULL, 0, flags) : mux_recv(fd, NULL, 0, flags);
+#ifdef MUX_LATENCY_TRACE
+    struct mux_trace_worker *tw = current ? current->trace : NULL;
+    uint64_t t_enter = (tw && !(flags & MSG_PEEK)) ? mux_trace_rdtsc() : 0;
+    if (tw) current->trace_suppress = true;
+#endif
     size_t done = 0;
     for (size_t i = 0; i < count; i++) {
         if (!iov[i].iov_len) continue;
         ssize_t rc = send ? mux_send(fd, iov[i].iov_base, iov[i].iov_len, flags | (done ? MSG_DONTWAIT : 0)) :
             mux_recv(fd, iov[i].iov_base, iov[i].iov_len, flags | (done ? MSG_DONTWAIT : 0));
-        if (rc < 0) return done ? (ssize_t)done : rc;
+        if (rc < 0) {
+#ifdef MUX_LATENCY_TRACE
+            if (tw) {
+                current->trace_suppress = false;
+                if (done > 0 && !(flags & MSG_PEEK)) {
+                    if (send) mux_trace_on_send(tw, fd, (ssize_t)done, t_enter);
+                    else mux_trace_on_recv(tw, fd, (ssize_t)done, t_enter);
+                }
+            }
+#endif
+            return done ? (ssize_t)done : rc;
+        }
         done += rc;
         if ((size_t)rc != iov[i].iov_len) break;
     }
+#ifdef MUX_LATENCY_TRACE
+    if (tw) {
+        current->trace_suppress = false;
+        if (done > 0 && !(flags & MSG_PEEK)) {
+            if (send) mux_trace_on_send(tw, fd, (ssize_t)done, t_enter);
+            else mux_trace_on_recv(tw, fd, (ssize_t)done, t_enter);
+        }
+    }
+#endif
     return done;
 }
 ssize_t mux_readv(int fd, const struct iovec *iov, int count)
@@ -876,8 +948,14 @@ int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeou
             }
             if (fd == last) break; /* one pass over this ready batch */
         }
+#ifdef MUX_LATENCY_TRACE
+        if (current->trace) mux_trace_on_epoll_poll_ret(current->trace, count);
+#endif
         if (count) return count;
     } while (timeout < 0 || (timeout > 0 && now_ns() - start < (uint64_t)timeout * 1000000ULL));
+#ifdef MUX_LATENCY_TRACE
+    if (current->trace && timeout != 0) mux_trace_idle_exit(current->trace);
+#endif
     return 0;
 }
 #endif

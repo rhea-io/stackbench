@@ -18,16 +18,18 @@ let
       assert pkgs.lib.assertMsg (!seastarPrivateAllocator || backend == "seastar")
         "Private Seastar allocator is only available for the Seastar backend";
       let
-        executor = stack-executor.makeStackExecutor {
+        executor = stack-executor.makeStackExecutor ({
           inherit backend profiling build_type local_dev sanitizer compiler seastarPrivateAllocator;
-        };
+        } // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; });
 
-        custom_dpdk = if backend == "vpp" || backend == "fstack" || backend == "demikernel" || backend == "ntcp" || (backend == "caladan" && backendLibs ? dpdk) then backendLibs.dpdk else
-        libs.makeDPDK ({
-          inherit profiling build_type compiler sanitizer;
-        } // pkgs.lib.optionalAttrs (latency_trace && backend != "linux" && backend != "lyco" && backend != "epoll_uring") {
-          inherit latency_trace;
-        });
+        custom_dpdk =
+          if pkgs.lib.isDerivation backendLibs && backendLibs ? dpdk then backendLibs.dpdk
+          else
+            libs.makeDPDK ({
+              inherit profiling build_type compiler sanitizer;
+            } // pkgs.lib.optionalAttrs (latency_trace && backend != "linux" && backend != "lyco" && backend != "epoll_uring") {
+              inherit latency_trace;
+            });
 
         profilingArgs = if profiling then "-DPROFILING=ON" else "";
         tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
@@ -48,30 +50,37 @@ let
             gvisor.makeGvisor { inherit profiling sanitizer build_type compiler; }
           else if backend == "demikernel" then
             assert demikernel != null;
-            demikernel.makeDemikernel { inherit profiling sanitizer build_type compiler; }
+            demikernel.makeDemikernel ({ inherit profiling sanitizer build_type compiler; }
+              // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "fstack" then
             assert fstack != null;
-            fstack.makeFStack { inherit profiling sanitizer build_type compiler; }
+            fstack.makeFStack ({ inherit profiling sanitizer build_type compiler; }
+              // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "iip" then
             assert iip != null;
-            iip.makeIIP { inherit profiling sanitizer build_type compiler; }
+            iip.makeIIP ({ inherit profiling sanitizer build_type compiler; }
+              // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "vpp" then
             assert vpp != null;
             vpp.makeVPP { inherit profiling sanitizer build_type compiler; }
           else if backend == "seastar" then
             seastar.makeSeastar
-              {
+              ({
                 inherit profiling sanitizer build_type compiler;
                 privateAllocator = seastarPrivateAllocator;
-              }
+              } // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "caladan" then
             caladan.makeCaladan
               ({ inherit profiling sanitizer build_type compiler; }
                 // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "ix" then
-            ix.makeIX { inherit profiling tracepoint sanitizer build_type compiler; }
+            ix.makeIX
+              ({ inherit profiling tracepoint sanitizer build_type compiler; }
+                // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "mtcp" then
-            mtcp.makeMTCP { inherit profiling tracepoint sanitizer build_type compiler; }
+            mtcp.makeMTCP
+              ({ inherit profiling tracepoint sanitizer build_type compiler; }
+                // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "tas" then
             tas.makeTAS { inherit profiling tracepoint sanitizer build_type compiler; }
           else

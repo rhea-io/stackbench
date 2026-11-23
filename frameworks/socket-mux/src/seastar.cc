@@ -1,4 +1,5 @@
 #include "socket_mux.h"
+#include "mux_trace.h"
 #include <stack_exec.h>
 #include <stack_exec_seastar.h>
 
@@ -57,6 +58,9 @@ struct handle {
 struct owner {
     std::vector<std::unique_ptr<handle>> slots;
     std::vector<int> free_slots;
+#ifdef MUX_LATENCY_TRACE
+    mux_trace_worker* trace = nullptr;
+#endif
 };
 static const char owner_key = 0;
 static bool native_configured = false;
@@ -293,6 +297,10 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
         total += iov[i].iov_len;
     }
     if (!total) return 0;
+#ifdef MUX_LATENCY_TRACE
+    mux_trace_worker* tw = h.worker ? h.worker->trace : nullptr;
+    uint64_t t_enter = (tw && (write || !(flags & MSG_PEEK))) ? mux_trace_rdtsc() : 0;
+#endif
     if (write) {
         if (h.error) reject(h.error);
         if (!h.sink || h.write_shutdown) reject(EPIPE);
@@ -318,6 +326,9 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
             sync_epoll(h);
         });
         if (h.error) reject(h.error);
+#ifdef MUX_LATENCY_TRACE
+        if (tw && total > 0) mux_trace_on_send(tw, fd, static_cast<ssize_t>(total), t_enter);
+#endif
         return total;
     }
     if (!h.received.size()) {
@@ -341,6 +352,9 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
         h.received.trim_front(total);
         receive_start(h);
         sync_epoll(h, false);
+#ifdef MUX_LATENCY_TRACE
+        if (tw && total > 0) mux_trace_on_recv(tw, fd, static_cast<ssize_t>(total), t_enter);
+#endif
     }
     return total;
 }
@@ -384,6 +398,9 @@ int mux_thread_init(seastar_thread_initializer* init) try {
     auto& p = owner_slot();
     if (p) return -EBUSY;
     p = new owner;
+#ifdef MUX_LATENCY_TRACE
+    p->trace = mux_trace_worker_init(static_cast<uint32_t>(init->index), "seastar");
+#endif
     return 0;
 } catch (...) { return -exception_error(); }
 int mux_seastar_worker_fini(void) try {
@@ -395,6 +412,10 @@ int mux_seastar_worker_fini(void) try {
         if (!w.slots[fd] || w.slots[fd]->closing) continue;
         if (mux_close(int(fd)) && !error) error = mux_errno();
     }
+#ifdef MUX_LATENCY_TRACE
+    mux_trace_worker_fini(w.trace);
+    w.trace = nullptr;
+#endif
     // mux_close transfers every pending handle to a native future continuation
     // and clears its worker pointer. None can access this owner or worker-local
     // storage after fini, even if a peer never releases a send-capacity waiter.
@@ -442,6 +463,9 @@ int mux_close(int fd) try {
     }
     auto closed = std::move(w.slots[fd]);
     w.free_slots.push_back(fd);
+#ifdef MUX_LATENCY_TRACE
+    if (w.trace) mux_trace_on_close(w.trace, fd);
+#endif
     int error = close_handle(*closed);
     retire(std::move(closed));
     return error ? fail(error) : 0;
@@ -464,6 +488,10 @@ int mux_bind(int fd, const sockaddr* addr, socklen_t len) try {
         if (p && !p->closing && p->bound && p->local.port() == a.port()) reject(EADDRINUSE);
     h.local = a;
     h.bound = true;
+#ifdef MUX_LATENCY_TRACE
+    auto& w = current();
+    if (w.trace) mux_trace_on_bind(w.trace, fd, &h.local.as_posix_sockaddr(), h.local.length());
+#endif
     return 0;
 } API_CATCH
 int mux_listen(int fd, int backlog) try {
@@ -512,6 +540,16 @@ int mux_accept(int fd, sockaddr* addr, socklen_t* len) try {
         auto& c = lookup(child);
         connected(c, std::move(h.accepted->connection));
         if (addr) address_out(h.accepted->remote_address, addr, len);
+#ifdef MUX_LATENCY_TRACE
+        auto& w = current();
+        if (w.trace) {
+            const auto& peer = h.accepted->remote_address;
+            const auto& local = c.local;
+            mux_trace_on_accept(w.trace, fd, child,
+                                &peer.as_posix_sockaddr(), peer.length(),
+                                &local.as_posix_sockaddr(), local.length());
+        }
+#endif
         h.accepted.reset();
         accept_start(h);
         sync_epoll(h, false);
@@ -717,11 +755,41 @@ int mux_epoll_wait(int epfd, epoll_event* events, int maxevents, int timeout) tr
             }
             if (pw == last) break;
         }
-        if (n || !timeout || (timeout > 0 && ss::steady_clock_type::now() >= deadline)) return n;
+        if (n || !timeout || (timeout > 0 && ss::steady_clock_type::now() >= deadline)) {
+#ifdef MUX_LATENCY_TRACE
+            if (w.trace) {
+                if (!timeout)
+                    mux_trace_on_epoll_poll_ret(w.trace, n);
+                else if (n > 0)
+                    mux_trace_on_epoll_ret(w.trace, n);
+            }
+#endif
+            return n;
+        }
+#ifdef MUX_LATENCY_TRACE
+        if (w.trace)
+            mux_trace_idle_enter(w.trace);
+#endif
         try {
             if (timeout < 0) e.changed->wait().get();
             else e.changed->wait(deadline).get();
-        } catch (const ss::condition_variable_timed_out&) { return 0; }
+        } catch (const ss::condition_variable_timed_out&) {
+#ifdef MUX_LATENCY_TRACE
+            if (w.trace)
+                mux_trace_idle_exit(w.trace);
+#endif
+            return 0;
+        } catch (...) {
+#ifdef MUX_LATENCY_TRACE
+            if (w.trace)
+                mux_trace_idle_exit(w.trace);
+#endif
+            throw;
+        }
+#ifdef MUX_LATENCY_TRACE
+        if (w.trace)
+            mux_trace_idle_exit(w.trace);
+#endif
     }
 } API_CATCH
 } // extern C

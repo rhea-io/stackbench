@@ -143,6 +143,13 @@ _Static_assert(sizeof(struct sb_rec_clock_sync) == 64, "sb_rec_clock_sync must b
 _Static_assert(sizeof(struct sb_rec_idle_edge) == 64, "sb_rec_idle_edge must be 64 bytes");
 _Static_assert(sizeof(struct sb_rec_mux_req) == 64, "sb_rec_mux_req must be 64 bytes");
 _Static_assert(sizeof(union sb_trace_rec) == 64, "sb_trace_rec must be 64 bytes");
+#else
+static_assert(sizeof(struct sb_trace_ctrl) == 64, "sb_trace_ctrl must be 64 bytes");
+static_assert(sizeof(struct sb_ring_header) == 128, "sb_ring_header must be 128 bytes");
+static_assert(sizeof(struct sb_rec_clock_sync) == 64, "sb_rec_clock_sync must be 64 bytes");
+static_assert(sizeof(struct sb_rec_idle_edge) == 64, "sb_rec_idle_edge must be 64 bytes");
+static_assert(sizeof(struct sb_rec_mux_req) == 64, "sb_rec_mux_req must be 64 bytes");
+static_assert(sizeof(union sb_trace_rec) == 64, "sb_trace_rec must be 64 bytes");
 #endif
 
 static inline uint64_t mux_trace_rdtsc(void)
@@ -189,7 +196,11 @@ static inline int mux_trace_enabled(void) { return 0; }
 static inline struct mux_trace_worker *mux_trace_worker_init(uint32_t worker_id, const char *backend_name)
 {
     (void)worker_id; (void)backend_name;
+#ifdef __cplusplus
+    return nullptr;
+#else
     return NULL;
+#endif
 }
 static inline void mux_trace_worker_fini(struct mux_trace_worker *w) { (void)w; }
 
