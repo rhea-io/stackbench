@@ -19,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 TESTS_ROOT = Path(__file__).resolve().parents[1]
@@ -329,6 +330,8 @@ def rec_ebpf_sched(
     prev_pid: int = 0,
     next_pid: int = 0,
     prev_state: int = 0,
+    prev_tgid: int = 0,
+    next_tgid: int = 0,
 ) -> bytes:
     return join.REC_EBPF_SCHED_STRUCT.pack(
         join.SB_REC_EBPF_SCHED,
@@ -339,7 +342,8 @@ def rec_ebpf_sched(
         prev_pid,
         next_pid,
         prev_state,
-        b"\x00" * 32,
+        prev_tgid,
+        next_tgid,
     )
 
 
@@ -2055,6 +2059,534 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(w1["buckets_ns"]["exec"], (r1_t5x - r1_t4e) - 1_200)
             self.assertEqual(sum(w1["buckets_ns"].values()), r1_t6 - r1_t1)
 
+    def test_5h_same_tgid_suppresses_preempt_while_external_tgid_counts(self) -> None:
+        """Same-tgid sched_switch (e.g. gVisor worker <-> unlisted Go M thread) is NOT preempt; external tgid IS preempt."""
+        # Direct unit check on build_sched_intervals (including legacy prev_tgid=next_tgid=0 compat)
+        direct_recs = [
+            # Same tgid=7000, unlisted go_m_tid=7055 -> must NOT be preemption
+            join.SchedRec(join.SB_SCHED_SWITCH, 0, 7002, 10_000, 7002, 7055, 0, 7000, 7000),
+            join.SchedRec(join.SB_SCHED_SWITCH, 0, 7055, 11_500, 7055, 7002, 0, 7000, 7000),
+            # Different tgid (7000 -> 9999) -> MUST be preemption [20_000, 21_200)
+            join.SchedRec(join.SB_SCHED_SWITCH, 0, 7002, 20_000, 7002, 9999, 0, 7000, 9999),
+            join.SchedRec(join.SB_SCHED_SWITCH, 0, 9999, 21_200, 9999, 7002, 0, 9999, 7000),
+            # Legacy record (tgid=0, 0) with unlisted next_pid=8888 -> still counts as preemption [30_000, 30_500)
+            join.SchedRec(join.SB_SCHED_SWITCH, 0, 7002, 30_000, 7002, 8888, 0, 0, 0),
+            join.SchedRec(join.SB_SCHED_SWITCH, 0, 8888, 30_500, 8888, 7002, 0, 0, 0),
+        ]
+        preempt_by_tid, _, _, _ = join.build_sched_intervals(direct_recs, internal_tids={7000, 7002})
+        self.assertEqual(preempt_by_tid[7002], [(20_000, 21_200), (30_000, 30_500)])
+
+        # Full join_trace check with gVisor worker tid=7002, unlisted Go M tid=7055 (same tgid=7000), external tid=9999 (tgid=9999)
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t5h_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 96_000_000_000
+            mono_end = mono_base + 50_000_000
+            tsc = lambda m: 2 * m
+            cli, srv = ip4("10.96.0.2"), ip4("10.96.0.1")
+            cport, sport = 57100, 2117
+            cli_isn, srv_isn = 120_000, 220_000
+
+            gvisor_tgid = 7000
+            worker_tid = 7002
+            go_m_tid = 7055  # unlisted Go runtime OS thread, NOT in any ring header
+            ext_tid = 9999
+            ext_tgid = 9999
+            cpu = 2
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+            (tdir / "ebpf_meta.json").write_text(
+                json.dumps(
+                    {
+                        "mode": "afpacket",
+                        "pid": 7900,
+                        "iface": "enp3s0f0",
+                        "driver_name": "ixgbe",
+                        "hw_rx_ts": False,
+                        "phc_index": -1,
+                        "phc_sync": [],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            # R0: switched to same-tgid Go M thread for 1,500 ns -> 0 preempt
+            r0_t1 = mono_base + 2_000_000
+            r0_t2 = r0_t1 + 400
+            r0_t3 = r0_t2 + 800
+            r0_t4e = r0_t3 + 100
+            r0_t4x = r0_t4e + 500
+            r0_t5e = r0_t4x + 3_000
+            r0_t5x = r0_t5e + 500
+            r0_t6 = r0_t5x + 300
+
+            # R1: preempted by external tgid=9999 for 1,200 ns -> 1,200 preempt_direct
+            r1_t1 = mono_base + 6_000_000
+            r1_t2 = r1_t1 + 400
+            r1_t3 = r1_t2 + 800
+            r1_t4e = r1_t3 + 100
+            r1_t4x = r1_t4e + 500
+            r1_t5e = r1_t4x + 3_000
+            r1_t5x = r1_t5e + 500
+            r1_t6 = r1_t5x + 300
+
+            ebpf_recs = [
+                rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=cpu, tid=0, ts=mono_base + 100, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn),
+                rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=cpu, tid=go_m_tid, ts=mono_base + 200, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
+                rec_ebpf_pkt(is_rx=True, flags=join.SB_EBPF_FLAG_HAS_T1_SW, cpu=cpu, tid=0, t2_or_t6_mono_ns=r0_t2, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=r0_t1, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn, payload_len=64),
+                rec_ebpf_pkt(is_rx=False, flags=0, cpu=cpu, tid=go_m_tid, t2_or_t6_mono_ns=r0_t6, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn, payload_len=64),
+                rec_ebpf_pkt(is_rx=True, flags=join.SB_EBPF_FLAG_HAS_T1_SW, cpu=cpu, tid=0, t2_or_t6_mono_ns=r1_t2, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=r1_t1, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn + 64, payload_len=64),
+                rec_ebpf_pkt(is_rx=False, flags=0, cpu=cpu, tid=go_m_tid, t2_or_t6_mono_ns=r1_t6, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn + 64, payload_len=64),
+                # R0: intra-process switch (worker_tid <-> unlisted go_m_tid, same tgid=7000)
+                rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=worker_tid, mono_ns=r0_t4x + 500, prev_pid=worker_tid, next_pid=go_m_tid, prev_state=0, prev_tgid=gvisor_tgid, next_tgid=gvisor_tgid),
+                rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=go_m_tid, mono_ns=r0_t4x + 2_000, prev_pid=go_m_tid, next_pid=worker_tid, prev_state=0, prev_tgid=gvisor_tgid, next_tgid=gvisor_tgid),
+                # R1: external process preemption (tgid=7000 -> tgid=9999) for 1,200 ns
+                rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=worker_tid, mono_ns=r1_t4x + 500, prev_pid=worker_tid, next_pid=ext_tid, prev_state=0, prev_tgid=gvisor_tgid, next_tgid=ext_tgid),
+                rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=ext_tid, mono_ns=r1_t4x + 1_700, prev_pid=ext_tid, next_pid=worker_tid, prev_state=0, prev_tgid=ext_tgid, next_tgid=gvisor_tgid),
+            ]
+            mux_recs = [
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_mux_req(
+                    cpu=cpu, tid=worker_tid, t5_send_exit=tsc(r0_t5x),
+                    dt3_epoll_ret=tsc(r0_t5x) - tsc(r0_t3),
+                    dt4_recv_enter=tsc(r0_t5x) - tsc(r0_t4e),
+                    dt4_recv_exit=tsc(r0_t5x) - tsc(r0_t4x),
+                    dt5_send_enter=tsc(r0_t5x) - tsc(r0_t5e),
+                    cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                    rx_bytes_end=64, tx_bytes_end=64, rx_len=64, tx_len=64,
+                    worker_id=0, has_t3=True,
+                ),
+                rec_mux_req(
+                    cpu=cpu, tid=worker_tid, t5_send_exit=tsc(r1_t5x),
+                    dt3_epoll_ret=tsc(r1_t5x) - tsc(r1_t3),
+                    dt4_recv_enter=tsc(r1_t5x) - tsc(r1_t4e),
+                    dt4_recv_exit=tsc(r1_t5x) - tsc(r1_t4x),
+                    dt5_send_enter=tsc(r1_t5x) - tsc(r1_t5e),
+                    cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                    rx_bytes_end=128, tx_bytes_end=128, rx_len=64, tx_len=64,
+                    worker_id=0, has_t3=True,
+                ),
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end)),
+            ]
+
+            write_ring_file(tdir / "ebpf_7900.ring", kind=join.SB_RING_EBPF, pid=7900, tid=7900, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="ixgbe", records=ebpf_recs)
+            write_ring_file(tdir / "mux_7000_w0.ring", kind=join.SB_RING_MUX, pid=gvisor_tgid, tid=worker_tid, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="gvisor", records=mux_recs)
+
+            report = join.join_trace(tdir, stack="gvisor", waterfalls_k=10)
+            validate_report_schema(self, report)
+
+            self.assertEqual(report["metadata"]["matched_requests"], 2)
+            self.assertEqual(report["metadata"]["conservation_max_err_ns"], 0)
+
+            wf_by_id = {w["request_id"]: w for w in report["waterfalls"]}
+            w0 = wf_by_id[0]
+            self.assertEqual(w0["buckets_ns"]["preempt_direct"], 0)
+            self.assertEqual(w0["buckets_ns"]["exec"], (r0_t2 - r0_t1) + (r0_t5x - r0_t4e))
+            self.assertEqual(sum(w0["buckets_ns"].values()), r0_t6 - r0_t1)
+
+            w1 = wf_by_id[1]
+            self.assertEqual(w1["buckets_ns"]["preempt_direct"], 1_200)
+            self.assertEqual(w1["buckets_ns"]["exec"], (r1_t2 - r1_t1) + (r1_t5x - r1_t4e) - 1_200)
+            self.assertEqual(sum(w1["buckets_ns"].values()), r1_t6 - r1_t1)
+
+    def test_5i_afpacket_gvisor_join_and_own_softirq_exclusion(self) -> None:
+        """Full synthetic afpacket join for gVisor: own NET_RX_SOFTIRQ covering t2 is excluded up to t3, while later NET_RX_SOFTIRQ during [T4_enter, T5_exit) counts in preempt_direct."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t5i_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 97_000_000_000
+            mono_end = mono_base + 50_000_000
+            tsc = lambda m: 2 * m
+            cli, srv = ip4("10.97.0.2"), ip4("10.97.0.1")
+            cport, sport = 57200, 2117
+            cli_isn, srv_isn = 300_000, 400_000
+
+            gvisor_pid = 8100
+            worker_tid = 8102
+            go_tx_tid = 8110
+            cpu = 3
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+            (tdir / "ebpf_meta.json").write_text(
+                json.dumps(
+                    {
+                        "mode": "afpacket",
+                        "pid": 8900,
+                        "iface": "enp3s0f0",
+                        "driver_name": "ixgbe",
+                        "hw_rx_ts": False,
+                        "phc_index": -1,
+                        "phc_sync": [],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            t1 = mono_base + 5_000_000
+            t2 = t1 + 500
+            t3 = t2 + 2_000
+            t4e = t3 + 150
+            t4x = t4e + 600
+            t5e = t4x + 2_500
+            t5x = t5e + 500
+            t6 = t5x + 400
+
+            ebpf_recs = [
+                rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=cpu, tid=0, ts=mono_base + 100, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn),
+                rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=cpu, tid=go_tx_tid, ts=mono_base + 200, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
+                # Own NET_RX_SOFTIRQ wraps [t1 - 200, t2 + 600): in afpacket mode, packet_rcv runs
+                # inside this same softirq right after netif_receive_skb (t2), so [t1, t2 + 600) is
+                # own delivery and must NOT count as preempt_direct.
+                rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_ENTRY, cpu=cpu, tid=0, mono_ns=t1 - 200, prev_pid=join.LINUX_NET_RX_SOFTIRQ),
+                rec_ebpf_pkt(is_rx=True, flags=join.SB_EBPF_FLAG_HAS_T1_SW, cpu=cpu, tid=0, t2_or_t6_mono_ns=t2, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=t1, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn, payload_len=64),
+                rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_EXIT, cpu=cpu, tid=0, mono_ns=t2 + 600, prev_pid=join.LINUX_NET_RX_SOFTIRQ),
+                # A second NET_RX_SOFTIRQ during [T4_enter, T5_exit) (800 ns) MUST count as preempt_direct.
+                rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_ENTRY, cpu=cpu, tid=worker_tid, mono_ns=t4x + 300, prev_pid=join.LINUX_NET_RX_SOFTIRQ),
+                rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_EXIT, cpu=cpu, tid=worker_tid, mono_ns=t4x + 1_100, prev_pid=join.LINUX_NET_RX_SOFTIRQ),
+                rec_ebpf_pkt(is_rx=False, flags=0, cpu=cpu, tid=go_tx_tid, t2_or_t6_mono_ns=t6, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn, payload_len=80),
+            ]
+            mux_recs = [
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_ENTER, cpu=cpu, ts=tsc(t1 - 3_000), tid=worker_tid, port_or_worker=0),
+                rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_EXIT, cpu=cpu, ts=tsc(t3), tid=worker_tid, port_or_worker=0),
+                rec_mux_req(
+                    cpu=cpu, tid=worker_tid, t5_send_exit=tsc(t5x),
+                    dt3_epoll_ret=tsc(t5x) - tsc(t3),
+                    dt4_recv_enter=tsc(t5x) - tsc(t4e),
+                    dt4_recv_exit=tsc(t5x) - tsc(t4x),
+                    dt5_send_enter=tsc(t5x) - tsc(t5e),
+                    cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                    rx_bytes_end=64, tx_bytes_end=80, rx_len=64, tx_len=80,
+                    worker_id=0, has_t3=True,
+                ),
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end)),
+            ]
+
+            write_ring_file(tdir / "ebpf_8900.ring", kind=join.SB_RING_EBPF, pid=8900, tid=8900, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="ixgbe", records=ebpf_recs)
+            write_ring_file(tdir / "mux_8100_w0.ring", kind=join.SB_RING_MUX, pid=gvisor_pid, tid=worker_tid, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="gvisor", records=mux_recs)
+
+            report = join.join_trace(tdir, stack="gvisor", waterfalls_k=5)
+            validate_report_schema(self, report)
+
+            meta = report["metadata"]
+            self.assertEqual(meta["stack"], "gvisor")
+            self.assertEqual(meta["driver_name"], "ixgbe")
+            self.assertEqual(meta["matched_requests"], 1)
+            self.assertEqual(meta["unmatched_mux_requests"], 0)
+            self.assertEqual(meta["conservation_max_err_ns"], 0)
+
+            wf = report["waterfalls"][0]
+            self.assertEqual(wf["total_ns"], t6 - t1)
+            self.assertEqual(wf["buckets_ns"]["preempt_direct"], 800)
+            self.assertEqual(wf["buckets_ns"]["preempt_indirect"], 0)
+            self.assertEqual(wf["buckets_ns"]["exec"], (t2 - t1) + (t5x - t4e) - 800)
+            self.assertEqual(wf["buckets_ns"]["notify_sync"], t4e - t2)
+            self.assertEqual(wf["buckets_ns"]["queue"], t6 - t5x)
+            self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
+
+    def test_5j_epoll_uring_batched_recv_and_sync_tx(self) -> None:
+        """Batched-recv + batched io_uring_enter sync TX (epoll_uring): disjoint user exec,
+        disjoint kernel TX slice per request, preempt_indirect on reqs 3..9, exact conservation."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t5j_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 98_000_000_000
+            mono_end = mono_base + 50_000_000
+            tsc = lambda m: 2 * m
+            cli, srv = ip4("10.98.0.2"), ip4("10.98.0.1")
+            sport = 2117
+            worker_pid = 8500
+            worker_tid = 8501
+            ext_tid = 9999
+            cpu = 2
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+            (tdir / "ebpf_meta.json").write_text(
+                json.dumps(
+                    {
+                        "mode": "linux",
+                        "pid": 8590,
+                        "iface": "enp3s0f0",
+                        "driver_name": "ixgbe",
+                        "hw_rx_ts": False,
+                        "phc_index": -1,
+                        "phc_sync": [],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            batch_n = 10
+            t3 = mono_base + 5_005_000
+            t4e = t3 + 500  # shared across all 10 RECV CQEs reaped in mux_ring_poll()
+            t4x = t4e + 50
+            preempt_lo = t4e + 2_400
+            preempt_hi = t4e + 3_900  # 1,500 ns involuntary preemption during request 2
+            preempt_ns = preempt_hi - preempt_lo
+
+            ebpf_recs: list[bytes] = []
+            mux_recs: list[bytes] = [
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_ENTER, cpu=cpu, ts=tsc(mono_base + 1_000_000), tid=worker_tid, port_or_worker=0),
+                rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_EXIT, cpu=cpu, ts=tsc(t3), tid=worker_tid, port_or_worker=0),
+            ]
+
+            # Involuntary preemption of worker_tid during request 2's user execution
+            ebpf_recs.append(
+                rec_ebpf_sched(
+                    subtype=join.SB_SCHED_SWITCH,
+                    cpu=cpu,
+                    tid=worker_tid,
+                    mono_ns=preempt_lo,
+                    prev_pid=worker_tid,
+                    next_pid=ext_tid,
+                    prev_state=0,
+                    prev_tgid=worker_pid,
+                    next_tgid=ext_tid,
+                )
+            )
+            ebpf_recs.append(
+                rec_ebpf_sched(
+                    subtype=join.SB_SCHED_SWITCH,
+                    cpu=cpu,
+                    tid=ext_tid,
+                    mono_ns=preempt_hi,
+                    prev_pid=ext_tid,
+                    next_pid=worker_tid,
+                    prev_state=0,
+                    prev_tgid=ext_tid,
+                    next_tgid=worker_pid,
+                )
+            )
+
+            # Staggered t5_exit (1,000 ns actual user exec each; req 2 spans the 1,500 ns preemption)
+            t5x_list: list[int] = []
+            cur = t4e
+            for i in range(batch_n):
+                cur += 1_000 + (preempt_ns if i == 2 else 0)
+                t5x_list.append(cur)
+            last_t5x = t5x_list[-1]  # t4e + 11,500
+
+            t1_list: list[int] = []
+            t2_list: list[int] = []
+            t6_list: list[int] = []
+            for i in range(batch_n):
+                cport = 58000 + i
+                cli_isn = 100_000 + i * 1_000
+                srv_isn = 200_000 + i * 1_000
+                t1 = mono_base + 5_000_000 + i * 200
+                t2 = t1 + 150
+                t5x = t5x_list[i]
+                t5e = t5x - 30
+                t6 = last_t5x + (i + 1) * 400  # staggered sync kernel TX in io_uring_enter()
+                t1_list.append(t1)
+                t2_list.append(t2)
+                t6_list.append(t6)
+
+                ebpf_recs.append(
+                    rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=cpu, tid=0, ts=mono_base + 100, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn)
+                )
+                ebpf_recs.append(
+                    rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=cpu, tid=worker_tid, ts=mono_base + 200, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn)
+                )
+                ebpf_recs.append(
+                    rec_ebpf_pkt(is_rx=True, flags=join.SB_EBPF_FLAG_HAS_T1_SW, cpu=cpu, tid=0, t2_or_t6_mono_ns=t2, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=t1, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn, payload_len=64)
+                )
+                ebpf_recs.append(
+                    rec_ebpf_pkt(is_rx=False, flags=0, cpu=cpu, tid=worker_tid, t2_or_t6_mono_ns=t6, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn, payload_len=64)
+                )
+                mux_recs.append(
+                    rec_mux_req(
+                        cpu=cpu,
+                        tid=worker_tid,
+                        t5_send_exit=tsc(t5x),
+                        dt3_epoll_ret=tsc(t5x) - tsc(t3),
+                        dt4_recv_enter=tsc(t5x) - tsc(t4e),
+                        dt4_recv_exit=tsc(t5x) - tsc(t4x),
+                        dt5_send_enter=tsc(t5x) - tsc(t5e),
+                        cli_ip=cli,
+                        srv_ip=srv,
+                        cli_port=cport,
+                        srv_port=sport,
+                        rx_bytes_end=64,
+                        tx_bytes_end=64,
+                        rx_len=64,
+                        tx_len=64,
+                        worker_id=0,
+                        has_t3=True,
+                    )
+                )
+
+            mux_recs.append(
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end))
+            )
+
+            write_ring_file(tdir / "ebpf_8590.ring", kind=join.SB_RING_EBPF, pid=8590, tid=8590, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="ixgbe", records=ebpf_recs)
+            write_ring_file(tdir / "mux_8500_w0.ring", kind=join.SB_RING_MUX, pid=worker_pid, tid=worker_tid, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="epoll_uring", records=mux_recs)
+
+            report = join.join_trace(tdir, stack="linux", waterfalls_k=batch_n)
+            validate_report_schema(self, report)
+
+            meta = report["metadata"]
+            self.assertEqual(meta["matched_requests"], batch_n)
+            self.assertEqual(meta["conservation_max_err_ns"], 0)
+
+            wf_by_id = {w["request_id"]: w for w in report["waterfalls"]}
+            total_exec_ns = 0
+            for i in range(batch_n):
+                w = wf_by_id[i]
+                b = w["buckets_ns"]
+                self.assertEqual(w["total_ns"], t6_list[i] - t1_list[i])
+                self.assertEqual(sum(b.values()), w["total_ns"])
+                # Disjoint user exec (1,000 ns) + disjoint sync kernel TX (400 ns) + RX softirq (150 ns)
+                self.assertEqual(b["exec"], 150 + 1_000 + 400, f"req {i}: {b}")
+                self.assertEqual(b["notify_sync"], t4e - t2_list[i], f"req {i}: {b}")
+                if i < 3:
+                    self.assertEqual(b["preempt_indirect"], 0, f"req {i}: {b}")
+                    self.assertEqual(b["preempt_direct"], preempt_ns, f"req {i}: {b}")
+                else:
+                    self.assertEqual(b["preempt_indirect"], preempt_ns, f"req {i}: {b}")
+                    self.assertEqual(b["preempt_direct"], 0, f"req {i}: {b}")
+                self.assertEqual(b["queue"], 9_000 + i * 400, f"req {i}: {b}")
+                self.assertEqual(w["preceding_requests"], list(range(i)))
+                total_exec_ns += b["exec"]
+
+            # Total worker+RX CPU exec cannot exceed total non-preempted CPU wall time
+            total_rx_cpu_ns = batch_n * 150
+            total_worker_cpu_wall_ns = (t6_list[-1] - t4e) - preempt_ns
+            self.assertLessEqual(total_exec_ns, total_rx_cpu_ns + total_worker_cpu_wall_ns)
+            self.assertEqual(total_exec_ns - total_rx_cpu_ns, total_worker_cpu_wall_ns)
+
+    def test_5k_scale_15k_requests_c500_performance(self) -> None:
+        """Scale/performance regression test: N=15,000 requests, C=500 overlapping in-flight
+        concurrency + scheduler preemptions must complete in < 2.0s with 0 conservation error."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t5k_") as tmp:
+            tdir = Path(tmp)
+            n_reqs = 15_000
+            conc = 500
+            mono_base = 200_000_000_000
+            step_ns = 1_000
+            mono_end = mono_base + (n_reqs + conc + 100) * step_ns
+            tsc = lambda m: 2 * m
+            cli, srv = ip4("10.99.0.2"), ip4("10.99.0.1")
+            sport = 2117
+            worker_pid = 9100
+            worker_tid = 9101
+            ext_tid = 9999
+            cpu = 4
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+            (tdir / "ebpf_meta.json").write_text(
+                json.dumps(
+                    {
+                        "mode": "linux",
+                        "pid": 9190,
+                        "iface": "enp3s0f0",
+                        "driver_name": "ixgbe",
+                        "hw_rx_ts": False,
+                        "phc_index": -1,
+                        "phc_sync": [],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            ebpf_recs: list[bytes] = []
+            mux_recs: list[bytes] = [
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_ENTER, cpu=cpu, ts=tsc(mono_base + 1_000), tid=worker_tid, port_or_worker=0),
+                rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_EXIT, cpu=cpu, ts=tsc(mono_base + conc * step_ns), tid=worker_tid, port_or_worker=0),
+            ]
+
+            for c in range(conc):
+                cport = 40_000 + c
+                cli_isn = 1_000_000 + c * 10_000
+                srv_isn = 5_000_000 + c * 10_000
+                ebpf_recs.append(
+                    rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=cpu, tid=0, ts=mono_base + 100, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn)
+                )
+                ebpf_recs.append(
+                    rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=cpu, tid=worker_tid, ts=mono_base + 200, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn)
+                )
+
+            req_len = 64
+            resp_len = 64
+            for i in range(n_reqs):
+                c = i % conc
+                seq_idx = i // conc
+                cport = 40_000 + c
+                cli_isn = 1_000_000 + c * 10_000
+                srv_isn = 5_000_000 + c * 10_000
+                rx_off = seq_idx * req_len
+                tx_off = seq_idx * resp_len
+
+                t1 = mono_base + (i + 10) * step_ns
+                t2 = t1 + 100
+                # Worker processes req i ~conc steps later -> C=500 overlapping concurrent requests
+                t4e = mono_base + (i + 10 + conc) * step_ns
+                t4x = t4e + 100
+                t5e = t4x + 500
+                t5x = t5e + 200
+                t6 = t5x + 150
+
+                ebpf_recs.append(
+                    rec_ebpf_pkt(is_rx=True, flags=join.SB_EBPF_FLAG_HAS_T1_SW, cpu=cpu, tid=0, t2_or_t6_mono_ns=t2, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=t1, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn + rx_off, payload_len=req_len)
+                )
+                ebpf_recs.append(
+                    rec_ebpf_pkt(is_rx=False, flags=0, cpu=cpu, tid=worker_tid, t2_or_t6_mono_ns=t6, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn + tx_off, payload_len=resp_len)
+                )
+                mux_recs.append(
+                    rec_mux_req(
+                        cpu=cpu,
+                        tid=worker_tid,
+                        t5_send_exit=tsc(t5x),
+                        dt3_epoll_ret=0,
+                        dt4_recv_enter=tsc(t5x) - tsc(t4e),
+                        dt4_recv_exit=tsc(t5x) - tsc(t4x),
+                        dt5_send_enter=tsc(t5x) - tsc(t5e),
+                        cli_ip=cli,
+                        srv_ip=srv,
+                        cli_port=cport,
+                        srv_port=sport,
+                        rx_bytes_end=rx_off + req_len,
+                        tx_bytes_end=tx_off + resp_len,
+                        rx_len=req_len,
+                        tx_len=resp_len,
+                        worker_id=0,
+                        has_t3=False,
+                    )
+                )
+                # Inject 150 scheduler preemptions (every 100th request) so every wait window
+                # overlaps ~5 preemptions in worker_preempt_acc.
+                if i % 100 == 50:
+                    ebpf_recs.append(
+                        rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=worker_tid, mono_ns=t4x + 100, prev_pid=worker_tid, next_pid=ext_tid, prev_state=0, prev_tgid=worker_pid, next_tgid=ext_tid)
+                    )
+                    ebpf_recs.append(
+                        rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=ext_tid, mono_ns=t4x + 300, prev_pid=ext_tid, next_pid=worker_tid, prev_state=0, prev_tgid=ext_tid, next_tgid=worker_pid)
+                    )
+
+            mux_recs.append(
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end))
+            )
+
+            write_ring_file(tdir / "ebpf_9190.ring", kind=join.SB_RING_EBPF, pid=9190, tid=9190, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="ixgbe", records=ebpf_recs)
+            write_ring_file(tdir / "mux_9100_w0.ring", kind=join.SB_RING_MUX, pid=worker_pid, tid=worker_tid, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="epoll_uring", records=mux_recs)
+
+            t0_wall = time.perf_counter()
+            report = join.join_trace(tdir, stack="linux", waterfalls_k=10)
+            elapsed_s = time.perf_counter() - t0_wall
+
+            validate_report_schema(self, report)
+            meta = report["metadata"]
+            self.assertEqual(meta["matched_requests"], n_reqs)
+            self.assertEqual(meta["conservation_max_err_ns"], 0)
+            self.assertLess(elapsed_s, 2.0, f"join_trace took {elapsed_s:.3f}s for N={n_reqs}, C={conc}")
+            self.assertGreater(report["buckets_ns"]["preempt_indirect"]["mean"], 0.0)
+            for wf in report["waterfalls"]:
+                self.assertLessEqual(len(wf["preceding_requests"]), 32)
+
     def test_6_cli_ctrl_and_join_end_to_end(self) -> None:
         """End-to-end CLI integration: stackbench-trace-ctrl (init/open/close/pulse) + stackbench-trace-join."""
         with tempfile.TemporaryDirectory(prefix="sb_trace_t6_") as tmp:
@@ -2413,6 +2945,34 @@ class TestLatencyTraceHarnessIntegration(unittest.TestCase):
                 self.assertEqual(dpdk_ebpf_argv[dpdk_ebpf_argv.index("--cpus") + 1], "0,1,2")
                 _, dpdk_problems = sess_dpdk.finish()
                 self.assertEqual(dpdk_problems, [])
+
+            # 2b. gVisor stack launches --mode afpacket with --iface and --srv-port (no DPDK trace env)
+            sys_gvisor = StubSystem(canned_report)
+            gvisor_work = tmp_path / "work_gvisor"
+            gvisor_out = tmp_path / "out_gvisor"
+            sess_gvisor = latency_trace.LatencyTraceSession(
+                system=sys_gvisor,
+                stack="gvisor",
+                work_dir=gvisor_work,
+                out_dir=gvisor_out,
+                trace_tools=tools_dir,
+                server_interface="enp0s3",
+                cpus=[2, 0, 1],
+                port=2117,
+                sleep=lambda _: None,
+            )
+            self.assertEqual(
+                sess_gvisor.env_vars(),
+                {"STACKBENCH_TRACE_DIR": str(gvisor_work)},
+            )
+            sess_gvisor.start()
+            gvisor_ebpf_argv = sys_gvisor.events[1][2]
+            self.assertEqual(gvisor_ebpf_argv[gvisor_ebpf_argv.index("--mode") + 1], "afpacket")
+            self.assertEqual(gvisor_ebpf_argv[gvisor_ebpf_argv.index("--iface") + 1], "enp0s3")
+            self.assertEqual(gvisor_ebpf_argv[gvisor_ebpf_argv.index("--srv-port") + 1], "2117")
+            self.assertEqual(gvisor_ebpf_argv[gvisor_ebpf_argv.index("--cpus") + 1], "0,1,2")
+            _, gvisor_problems = sess_gvisor.finish()
+            self.assertEqual(gvisor_problems, [])
 
             # 3. Conservation error & join failure produce problems
             bad_report = json.loads(json.dumps(canned_report))

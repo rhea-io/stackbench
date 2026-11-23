@@ -221,7 +221,9 @@ struct sb_rec_ebpf_sched {
     uint32_t prev_pid;
     uint32_t next_pid;
     uint64_t prev_state;
-    uint8_t  pad[32];
+    uint32_t prev_tgid;
+    uint32_t next_tgid;
+    uint8_t  pad[24];
 };
 
 union sb_trace_rec {
@@ -242,9 +244,14 @@ union sb_trace_rec {
 
 #define SB_EBPF_CPU_MASK_WORDS 16 /* 16 * 64 = 1024 CPUs */
 
+/* sb_ebpf_cfg.enable_net mode constants */
+#define SB_EBPF_NET_OFF      0U
+#define SB_EBPF_NET_LINUX    1U
+#define SB_EBPF_NET_AFPACKET 2U
+
 struct sb_ebpf_cfg {
     uint32_t active;
-    uint32_t enable_net;
+    uint32_t enable_net;    /* SB_EBPF_NET_OFF (0), SB_EBPF_NET_LINUX (1), SB_EBPF_NET_AFPACKET (2) */
     uint32_t target_ifindex;
     uint32_t target_srv_port;
     uint32_t filter_cpus;   /* 0=all CPUs, 1=apply cpu_mask */

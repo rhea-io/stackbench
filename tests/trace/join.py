@@ -14,7 +14,7 @@ Pure Python 3.10+ stdlib only. Executable as CLI and importable as a module.
 from __future__ import annotations
 
 import argparse
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 import json
@@ -92,7 +92,7 @@ REC_DPDK_PKT_STRUCT = struct.Struct("<BBHIQQIIHHIIHHHH12s")
 REC_IDLE_EDGE_STRUCT = struct.Struct("<BBBBHHQIIII32s")
 REC_MUX_REQ_STRUCT = struct.Struct("<BBHIQIIIIIIHHIIIII")
 REC_EBPF_PKT_STRUCT = struct.Struct("<BBHIQQQIIHHII12s")
-REC_EBPF_SCHED_STRUCT = struct.Struct("<BBHIQIIQ32s")
+REC_EBPF_SCHED_STRUCT = struct.Struct("<BBHIQIIQII24x")
 
 assert CTRL_STRUCT.size == 64
 assert RING_HDR_STRUCT.size == 128
@@ -269,6 +269,8 @@ class SchedRec:
     prev_pid: int
     next_pid: int
     prev_state: int
+    prev_tgid: int = 0
+    next_tgid: int = 0
 
 
 @dataclass
@@ -325,11 +327,13 @@ def intersect_intervals(a: list[Interval], b: list[Interval]) -> list[Interval]:
     i = j = 0
     na, nb = len(a), len(b)
     while i < na and j < nb:
-        lo = max(a[i][0], b[j][0])
-        hi = min(a[i][1], b[j][1])
+        a0, a1 = a[i]
+        b0, b1 = b[j]
+        lo = a0 if a0 > b0 else b0
+        hi = a1 if a1 < b1 else b1
         if hi > lo:
             res.append((lo, hi))
-        if a[i][1] < b[j][1]:
+        if a1 < b1:
             i += 1
         else:
             j += 1
@@ -340,8 +344,14 @@ def subtract_intervals(a: list[Interval], b: list[Interval]) -> list[Interval]:
     if not a or not b:
         return list(a)
     res: list[Interval] = []
-    j = 0
     nb = len(b)
+    a0 = a[0][0]
+    if nb > 16 and b[0][1] <= a0:
+        j = bisect_right(b, (a0, 1 << 63))
+        if j > 0:
+            j -= 1
+    else:
+        j = 0
     for lo, hi in a:
         cur = lo
         while j < nb and b[j][1] <= cur:
@@ -357,19 +367,27 @@ def subtract_intervals(a: list[Interval], b: list[Interval]) -> list[Interval]:
             k += 1
         if cur < hi:
             res.append((cur, hi))
+        j = k
     return res
 
 
 def union_intervals(*lists: list[Interval]) -> list[Interval]:
+    non_empty = [lst for lst in lists if lst]
+    if not non_empty:
+        return []
+    if len(non_empty) == 1:
+        return list(non_empty[0])
     combined: list[Interval] = []
-    for lst in lists:
-        if lst:
-            combined.extend(lst)
+    for lst in non_empty:
+        combined.extend(lst)
     return merge_intervals(combined)
 
 
 def total_interval_len(ivs: list[Interval]) -> int:
-    return sum(hi - lo for lo, hi in ivs)
+    total = 0
+    for lo, hi in ivs:
+        total += hi - lo
+    return total
 
 
 def take_interval_prefix(ivs: list[Interval], length: int) -> list[Interval]:
@@ -406,9 +424,68 @@ def slice_intervals(ivs: list[Interval], lo: int, hi: int) -> list[Interval]:
         if a >= hi:
             break
         if b > lo:
-            out.append((max(a, lo), min(b, hi)))
+            out.append((a if a > lo else lo, b if b < hi else hi))
         idx += 1
     return out
+
+
+def intervals_overlap(ivs: list[Interval], lo: int, hi: int) -> bool:
+    """Return True iff sorted disjoint `ivs` overlaps [lo, hi)."""
+    if not ivs or hi <= lo:
+        return False
+    idx = bisect_right(ivs, (lo, 1 << 63))
+    if idx > 0 and ivs[idx - 1][1] > lo:
+        return True
+    if idx < len(ivs) and ivs[idx][0] < hi:
+        return True
+    return False
+
+
+def insert_merged_interval(acc: list[Interval], lo: int, hi: int) -> None:
+    """Insert [lo, hi) into a sorted disjoint non-adjacent interval list `acc`.
+
+    Handles monotonic tail-append and tail-merge in amortized O(1); falls back
+    to bisect_left merge when inserted out of order.
+    """
+    if hi <= lo:
+        return
+    if not acc:
+        acc.append((lo, hi))
+        return
+    last_lo, last_hi = acc[-1]
+    if lo > last_hi:
+        acc.append((lo, hi))
+        return
+    if lo >= last_lo:
+        if hi > last_hi:
+            acc[-1] = (last_lo, hi)
+        return
+    pos = bisect_left(acc, (lo, hi))
+    if pos > 0 and acc[pos - 1][1] >= lo:
+        start = pos - 1
+        lo = acc[start][0]
+        if acc[start][1] > hi:
+            hi = acc[start][1]
+    else:
+        start = pos
+    end = pos
+    n = len(acc)
+    while end < n and acc[end][0] <= hi:
+        if acc[end][1] > hi:
+            hi = acc[end][1]
+        end += 1
+    if start == end:
+        acc.insert(start, (lo, hi))
+    elif end == start + 1:
+        acc[start] = (lo, hi)
+    else:
+        acc[start:end] = [(lo, hi)]
+
+
+def extend_merged_intervals(acc: list[Interval], ivs: Iterable[Interval]) -> None:
+    """Merge an iterable of half-open intervals into sorted disjoint `acc`."""
+    for lo, hi in ivs:
+        insert_merged_interval(acc, lo, hi)
 
 
 # ============================================================================
@@ -974,7 +1051,8 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
                 prev_pid,
                 next_pid,
                 prev_state,
-                _,
+                prev_tgid,
+                next_tgid,
             ) = REC_EBPF_SCHED_STRUCT.unpack_from(mv, off)
             sched_recs.append(
                 SchedRec(
@@ -985,6 +1063,8 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
                     prev_pid=prev_pid,
                     next_pid=next_pid,
                     prev_state=prev_state,
+                    prev_tgid=prev_tgid,
+                    next_tgid=next_tgid,
                 )
             )
 
@@ -1191,14 +1271,18 @@ def build_sched_intervals(
         st = r.subtype
         if st == SB_SCHED_SWITCH:
             # Prev task switched out: switching to swapper (next_pid == 0) is idle,
-            # never involuntary preemption. Switching between two threads belonging
-            # to the traced stack/benchmark processes (internal_tids) is internal
-            # protocol-stack execution/queueing, not external OS preemption.
+            # never involuntary preemption. Switching between two threads in the
+            # same process (prev_tgid == next_tgid != 0, e.g. gVisor Go runtime M
+            # threads) or between traced stack/benchmark threads (internal_tids)
+            # is internal execution/queueing, not external OS preemption.
             if r.prev_pid != 0 and r.next_pid != 0 and r.prev_state == 0:
                 is_internal_switch = (
-                    internal_tids is not None
-                    and r.prev_pid in internal_tids
-                    and r.next_pid in internal_tids
+                    (r.prev_tgid != 0 and r.prev_tgid == r.next_tgid)
+                    or (
+                        internal_tids is not None
+                        and r.prev_pid in internal_tids
+                        and r.next_pid in internal_tids
+                    )
                 )
                 # TASK_RUNNING -> involuntary preemption by another external runnable task
                 if not is_internal_switch and r.prev_pid not in preempt_open:
@@ -1689,7 +1773,7 @@ def join_trace(
     for req in matched:
         reqs_by_worker[(req.mux.pid, req.mux.worker_id)].append(req)
     for w_reqs in reqs_by_worker.values():
-        w_reqs.sort(key=lambda r: (r.t4_enter, r.t6))
+        w_reqs.sort(key=lambda r: (r.t5_exit, r.t4_enter, r.t6))
 
     # Sorted unique DPDK RX burst timestamps per (port_id, queue_id), including
     # ACK-only/unmatched bursts, so multi-chunk RTC drive() calls telescope cleanly.
@@ -1700,6 +1784,8 @@ def join_trace(
             _tmp_burst_ts[(p.port_id, p.queue_id)].add(p.t1_mono_ns)
     for pq, ts_set in _tmp_burst_ts.items():
         dpdk_rx_burst_ts_by_pq[pq] = sorted(ts_set)
+
+    ebpf_mode = str(ebpf_meta.get("mode", "") or "")
 
     # Precompute preemption intervals per request's serving tid/cpus
     def req_preempt_ivs(r: MatchedRequest, lo: int, hi: int) -> list[Interval]:
@@ -1717,8 +1803,24 @@ def join_trace(
                 sliced = slice_intervals(rx_s_ivs, lo, hi)
                 # On Linux, [T1, T2) runs inside NET_RX_SOFTIRQ on r.rx_pkt.cpu:
                 # that softirq is this request's own kernel RX exec, not preemption.
-                if r.source == "ebpf" and c == r.rx_pkt.cpu and r.t2 > r.t1:
-                    sliced = subtract_intervals(sliced, [(r.t1, r.t2)])
+                # In afpacket mode (gVisor), netif_receive_skb fires right before
+                # packet_rcv inside that same RX softirq, so the remainder of that
+                # single softirq up to t3_eff is also this request's own delivery.
+                if r.source == "ebpf" and c == r.rx_pkt.cpu:
+                    own_excl: list[Interval] = []
+                    if r.t2 > r.t1:
+                        own_excl.append((r.t1, r.t2))
+                    if ebpf_mode == "afpacket":
+                        t3_eff = r.t3 if r.t3 is not None else r.t4_enter
+                        idx = bisect_right(rx_s_ivs, (r.t2, 1 << 63))
+                        if idx > 0:
+                            s_lo, s_hi = rx_s_ivs[idx - 1]
+                            if s_lo <= r.t2 <= s_hi:
+                                excl_hi = min(s_hi, t3_eff)
+                                if excl_hi > s_lo:
+                                    own_excl.append((s_lo, excl_hi))
+                    if own_excl:
+                        sliced = subtract_intervals(sliced, merge_intervals(own_excl))
                 if sliced:
                     ivs.extend(sliced)
         return merge_intervals(ivs)
@@ -1747,79 +1849,60 @@ def join_trace(
             if req.source == "dpdk":
                 chunk_req_counts[(req.rx_pkt.port_id, req.rx_pkt.queue_id, req.rx_pkt.t1_mono_ns)] += 1
 
-        # Maintain active preceding requests whose t5_exit > current t_start
+        # Precompute worker-wide user execution union and monotonic t5_exit list
+        all_worker_user_exec = merge_intervals(
+            (p.t4_enter, min(p.t6, p.t5_exit))
+            for p in w_reqs
+            if min(p.t6, p.t5_exit) > p.t4_enter
+        )
+        t5_exits = [p.t5_exit for p in w_reqs]
+
+        # Running sorted disjoint interval accumulators across earlier requests p
+        worker_busy_acc: list[Interval] = []
+        worker_preempt_acc: list[Interval] = []
+        worker_rtc_drive_acc: list[Interval] = []
+        worker_rtc_drive_preempt_acc: list[Interval] = []
+        claimed_sync_tx_acc: list[Interval] = []
+        seen_t3s: list[int] = []
+        preempt_queried_by_key: dict[tuple[int, int, int], list[Interval]] = defaultdict(list)
+        rtc_preempt_queried_by_key: dict[tuple[int, int, int], list[Interval]] = defaultdict(list)
+        mux_idle_pw = mux_idle_by_pw.get(w_key)
+
         for idx, r in enumerate(w_reqs):
             t_start = r.t_start
             t6 = r.t6
             L = r.total_ns
             full: list[Interval] = [(t_start, t6)] if t6 > t_start else []
-            wait_span: list[Interval] = [(t_start, r.t4_enter)] if r.t4_enter > t_start else []
-
-            # Find preceding requests on the same worker overlapping wait_span
-            prev_busy_raw: list[Interval] = []
-            preempt_indirect_raw: list[Interval] = []
-            preceding_ids: list[int] = []
+            exec_end = min(t6, r.t5_exit)
             t3_eff = r.t3 if r.t3 is not None else r.t4_enter
+
             # For same-thread RTC (ntcp), scope [r.t2, rtc_burst_end) to r's own
             # Network::drive() burst if an earlier request returned from epoll_wait
             # after r.t2 and before r.t3.
             rtc_burst_end = t3_eff
+            if seen_t3s and rtc_burst_end > r.t2:
+                t3_pos = bisect_left(seen_t3s, r.t2)
+                if t3_pos < len(seen_t3s) and seen_t3s[t3_pos] < rtc_burst_end:
+                    rtc_burst_end = seen_t3s[t3_pos]
 
-            if wait_span:
-                # Scan backwards while preceding requests could still overlap t_start
-                j = idx - 1
-                while j >= 0:
-                    p = w_reqs[j]
-                    if p.t3 is not None and r.t2 <= p.t3 < rtc_burst_end:
-                        rtc_burst_end = p.t3
-                    # Worker thread finishes serving `p` at `p.t5_exit` (even if
-                    # deferred/corked/split-process TX completes later at p.t6).
-                    p_busy_end = p.t5_exit
-                    if p_busy_end <= t_start:
-                        # Earlier requests with even earlier t4_enter might still have longer busy span,
-                        # stop after a modest lookback if well before t_start
-                        if idx - j > 32:
-                            break
-                        j -= 1
-                        continue
-                    ov_lo = max(t_start, p.t4_enter)
-                    ov_hi = min(r.t4_enter, p_busy_end)
-                    if ov_hi > ov_lo:
-                        preceding_ids.append(p.request_id)
-                        prev_busy_raw.append((ov_lo, ov_hi))
-                        p_pre = prev_exec_preempt_ivs(p, ov_lo, ov_hi)
-                        if p_pre:
-                            preempt_indirect_raw.extend(p_pre)
-                    # For same-thread RTC stacks (e.g. ntcp), an earlier burst's inline
-                    # Network::drive() span [p.t1, p.t3) also keeps the worker busy while
-                    # this packet is waiting in the NIC RX ring [t_start, r.t1).
-                    if (
-                        t_start < r.t1
-                        and p.source == "dpdk"
-                        and p.rx_pkt.pid == p.mux.pid
-                        and p.rx_pkt.tid == p.mux.tid
-                        and p.mux.tid != 0
-                        and p.t3 is not None
-                        and p.t3 > p.t1
-                        and p.t1 < r.t1
-                    ):
-                        drv_lo = max(t_start, p.t1)
-                        drv_hi = min(r.t1, p.t3)
-                        if drv_hi > drv_lo:
-                            if not preceding_ids or preceding_ids[-1] != p.request_id:
-                                preceding_ids.append(p.request_id)
-                            prev_busy_raw.append((drv_lo, drv_hi))
-                            p_pre_drv = prev_exec_preempt_ivs(p, drv_lo, drv_hi)
-                            if p_pre_drv:
-                                preempt_indirect_raw.extend(p_pre_drv)
-                    j -= 1
+            # Up to 32 most recent overlapping preceding requests on this worker (ascending order)
+            first_ov = bisect_right(t5_exits, t_start)
+            if first_ov < idx:
+                start_ov = max(first_ov, idx - 32)
+                r.preceding_requests = [w_reqs[k].request_id for k in range(start_ov, idx)]
+            else:
+                r.preceding_requests = []
 
-            preceding_ids.reverse()
-            r.preceding_requests = preceding_ids
-            prev_busy = merge_intervals(prev_busy_raw)
-
-            # Bucket 1: preempt_indirect (preemption of preceding queued requests)
-            preempt_indirect_ivs = intersect_intervals(wait_span, merge_intervals(preempt_indirect_raw))
+            # Bucket 1: preempt_indirect (preemption of preceding queued/batched requests
+            # inside wait_and_batch_span = [t_start, exec_end))
+            if exec_end > t_start:
+                preempt_indirect_ivs = slice_intervals(worker_preempt_acc, t_start, exec_end)
+                if t_start < r.t1 and worker_rtc_drive_preempt_acc:
+                    rtc_pre = slice_intervals(worker_rtc_drive_preempt_acc, t_start, r.t1)
+                    if rtc_pre:
+                        preempt_indirect_ivs = union_intervals(preempt_indirect_ivs, rtc_pre)
+            else:
+                preempt_indirect_ivs = []
             rem = subtract_intervals(full, preempt_indirect_ivs)
 
             # Bucket 2: preempt_direct (preemption of this request / its active CPUs)
@@ -1827,23 +1910,23 @@ def join_trace(
             preempt_direct_ivs = intersect_intervals(rem, r_pre)
             rem = subtract_intervals(rem, preempt_direct_ivs)
 
-            # Gather idle & wakeup intervals for [t_start, r.t4_enter)
-            dpdk_idle = slice_intervals(
-                dpdk_idle_by_pq.get((r.rx_pkt.port_id, r.rx_pkt.queue_id), []),
-                t_start,
-                r.t4_enter,
-            )
-            mux_idle_full = mux_idle_by_pw.get(w_key) or mux_idle_by_tid.get(r.mux.tid) or []
+            # Gather worker idle intervals (lazily slice sub-ranges only where needed)
+            mux_idle_full = mux_idle_pw or mux_idle_by_tid.get(r.mux.tid) or []
             has_mux_idle = len(mux_idle_full) > 0
-            mux_idle = slice_intervals(mux_idle_full, t_start, r.t4_enter)
-            wake_ivs = slice_intervals(wakeup_by_tid.get(r.mux.tid, []), t_start, r.t4_enter)
 
-            # Bucket 3: exec ([T4_enter, min(T6, T5_exit)) + non-queued RX stack execution)
-            # - Stopping exec at min(T6, T5_exit) handles both inline synchronous TX
+            # Bucket 3: exec ([T4_enter, min(T6, T5_exit)) minus earlier worker busy +
+            # non-queued RX stack execution + epoll_uring synchronous io_uring_enter TX)
+            # - Stopping user exec at min(T6, T5_exit) handles inline synchronous TX
             #   (T6 <= T5_exit: exec ends at NIC submit T6) and deferred/corked/split-
             #   process TX (T6 > T5_exit: worker already returned from send() at T5_exit,
-            #   so [T5_exit, T6) is TX queueing in iokerneld/cork/qdisc, not worker exec,
             #   enforcing the 1-core ceiling E[exec] <= 1 / RPS).
+            # - Subtracting worker_busy_acc from [T4_enter, exec_end) keeps batched-recv
+            #   backends (e.g. epoll_uring where B RECV CQEs share T4_enter before
+            #   sequential processing) strictly disjoint across requests.
+            # - For epoll_uring deferred synchronous io_uring_enter TX (source=="ebpf",
+            #   T6 > T5_exit, tx_pkt.tid == mux.tid), claim only this request's own
+            #   non-overlapping kernel TX CPU slice in (T5_exit, T6) minus all user exec,
+            #   earlier claimed sync TX slices, and mux_idle.
             # - On Linux: [T1, T2) is kernel softirq/TCP RX stack execution while the
             #   mux worker may still sleep in epoll_wait (mux_idle), so mux_idle must
             #   NOT mask kernel RX execution.
@@ -1853,8 +1936,11 @@ def join_trace(
             #   notification. For a burst of B packets, 1/B of [T2, T3) is this
             #   request's RX exec and (B-1)/B is intra-burst queueing; when not queued
             #   behind preceding requests, [T3, T4_enter) is userspace epoll dispatch.
-            exec_end = min(t6, r.t5_exit)
-            exec_tail = intersect_intervals(rem, [(r.t4_enter, exec_end)]) if exec_end > r.t4_enter else []
+            exec_tail = (
+                subtract_intervals(slice_intervals(rem, r.t4_enter, exec_end), worker_busy_acc)
+                if exec_end > r.t4_enter
+                else []
+            )
             rx_exec: list[Interval] = []
             is_linux = (r.source == "ebpf")
             is_same_thread_rtc = (
@@ -1864,10 +1950,7 @@ def join_trace(
                 and r.mux.tid != 0
             )
             if is_linux and r.t2 > r.t1:
-                rx_exec = subtract_intervals(
-                    intersect_intervals(rem, [(r.t1, r.t2)]),
-                    prev_busy,
-                )
+                rx_exec = subtract_intervals(slice_intervals(rem, r.t1, r.t2), worker_busy_acc)
             elif is_same_thread_rtc:
                 rtc_parts: list[Interval] = []
                 # Telescope multi-chunk drive() calls (e.g. ntcp RX_BURST_LEN=8 inside
@@ -1880,8 +1963,8 @@ def join_trace(
                     rtc_chunk_end = pq_ts[next_idx]
                 if rtc_chunk_end > r.t2:
                     rtc_rx_free = subtract_intervals(
-                        intersect_intervals(rem, [(r.t2, rtc_chunk_end)]),
-                        prev_busy,
+                        slice_intervals(rem, r.t2, rtc_chunk_end),
+                        worker_busy_acc,
                     )
                     n_chunk = chunk_req_counts.get(
                         (r.rx_pkt.port_id, r.rx_pkt.queue_id, r.rx_pkt.t1_mono_ns), 1
@@ -1890,43 +1973,72 @@ def join_trace(
                     free_len = total_interval_len(rtc_rx_free)
                     if free_len > 0:
                         rtc_parts.extend(take_interval_prefix(rtc_rx_free, free_len // batch_len))
-                if r.t3 is not None and r.t4_enter > r.t3 and not prev_busy:
-                    rtc_parts.extend(intersect_intervals(rem, [(r.t3, r.t4_enter)]))
-                rx_exec = merge_intervals(rtc_parts)
-            exec_ivs = union_intervals(exec_tail, rx_exec)
+                if r.t3 is not None and r.t4_enter > r.t3:
+                    has_prev_busy = intervals_overlap(worker_busy_acc, t_start, exec_end) or (
+                        t_start < r.t1 and intervals_overlap(worker_rtc_drive_acc, t_start, r.t1)
+                    )
+                    if not has_prev_busy:
+                        rtc_parts.extend(slice_intervals(rem, r.t3, r.t4_enter))
+                rx_exec = merge_intervals(rtc_parts) if rtc_parts else []
+
+            sync_tx_exec: list[Interval] = []
+            if (
+                is_linux
+                and (headers[r.mux.ring_idx].driver_name == "epoll_uring" or stack == "epoll_uring")
+                and t6 > r.t5_exit
+                and r.tx_pkt.tid == r.mux.tid
+                and r.mux.tid != 0
+            ):
+                tx_cand = slice_intervals(rem, r.t5_exit, t6)
+                if tx_cand and all_worker_user_exec:
+                    tx_cand = subtract_intervals(tx_cand, all_worker_user_exec)
+                if tx_cand and claimed_sync_tx_acc:
+                    tx_cand = subtract_intervals(tx_cand, claimed_sync_tx_acc)
+                if tx_cand and mux_idle_full:
+                    tx_cand = subtract_intervals(tx_cand, mux_idle_full)
+                if tx_cand:
+                    sync_tx_exec = tx_cand
+                    extend_merged_intervals(claimed_sync_tx_acc, sync_tx_exec)
+
+            exec_ivs = union_intervals(exec_tail, rx_exec, sync_tx_exec)
             rem_wait = subtract_intervals(rem, exec_ivs)
 
-            # Bucket 4: notify_sync (idle / wakeup / cross-boundary handoff in wait_span)
+            # Bucket 4: notify_sync (idle / wakeup / cross-boundary handoff in [t_start, r.t4_enter))
             notify_parts: list[Interval] = []
             if r.t1 > t_start:
                 if is_linux:
-                    notify_parts.extend(subtract_intervals([(t_start, r.t1)], prev_busy))
+                    span_01 = subtract_intervals([(t_start, r.t1)], worker_busy_acc)
                 else:
-                    notify_parts.extend(
-                        subtract_intervals(
-                            intersect_intervals([(t_start, r.t1)], dpdk_idle),
-                            prev_busy,
-                        )
+                    dpdk_idle_01 = slice_intervals(
+                        dpdk_idle_by_pq.get((r.rx_pkt.port_id, r.rx_pkt.queue_id), []),
+                        t_start,
+                        r.t1,
                     )
+                    span_01 = subtract_intervals(dpdk_idle_01, worker_busy_acc) if dpdk_idle_01 else []
+                if span_01 and worker_rtc_drive_acc:
+                    span_01 = subtract_intervals(span_01, worker_rtc_drive_acc)
+                if span_01:
+                    notify_parts.extend(span_01)
 
             if not is_same_thread_rtc:
                 if t3_eff > r.t2:
-                    span_23 = [(r.t2, t3_eff)]
                     if has_mux_idle:
-                        notify_parts.extend(
-                            subtract_intervals(
-                                intersect_intervals(span_23, union_intervals(mux_idle, wake_ivs)),
-                                prev_busy,
-                            )
-                        )
+                        mux_idle_23 = slice_intervals(mux_idle_full, r.t2, t3_eff)
+                        wake_23 = slice_intervals(wakeup_by_tid.get(r.mux.tid, []), r.t2, t3_eff)
+                        idle_23 = union_intervals(mux_idle_23, wake_23)
+                        if idle_23:
+                            notify_parts.extend(subtract_intervals(idle_23, worker_busy_acc))
                     else:
-                        notify_parts.extend(subtract_intervals(span_23, prev_busy))
+                        notify_parts.extend(subtract_intervals([(r.t2, t3_eff)], worker_busy_acc))
 
                 if r.t3 is not None and r.t4_enter > r.t3:
-                    notify_parts.extend(subtract_intervals([(r.t3, r.t4_enter)], prev_busy))
+                    notify_parts.extend(subtract_intervals([(r.t3, r.t4_enter)], worker_busy_acc))
 
-            notify_mask = merge_intervals(notify_parts)
-            notify_sync_ivs = intersect_intervals(rem_wait, notify_mask)
+            if notify_parts:
+                notify_mask = merge_intervals(notify_parts)
+                notify_sync_ivs = intersect_intervals(rem_wait, notify_mask)
+            else:
+                notify_sync_ivs = []
 
             # Bucket 5: queue (remaining busy wait time)
             queue_ivs = subtract_intervals(rem_wait, notify_sync_ivs)
@@ -1964,6 +2076,39 @@ def join_trace(
                 "preempt_direct": b_pre_dir,
                 "preempt_indirect": b_pre_ind,
             }
+
+            # Update per-worker running accumulators for subsequent requests
+            if r.t5_exit > r.t4_enter:
+                insert_merged_interval(worker_busy_acc, r.t4_enter, r.t5_exit)
+                pkey = (r.mux.tid, r.mux.cpu, r.tx_pkt.cpu)
+                queried = preempt_queried_by_key[pkey]
+                new_spans = subtract_intervals([(r.t4_enter, r.t5_exit)], queried)
+                if new_spans:
+                    for s_lo, s_hi in new_spans:
+                        p_pre = prev_exec_preempt_ivs(r, s_lo, s_hi)
+                        if p_pre:
+                            extend_merged_intervals(worker_preempt_acc, p_pre)
+                    insert_merged_interval(queried, r.t4_enter, r.t5_exit)
+
+            if is_same_thread_rtc and r.t3 is not None and r.t3 > r.t1:
+                insert_merged_interval(worker_rtc_drive_acc, r.t1, r.t3)
+                pkey = (r.mux.tid, r.mux.cpu, r.tx_pkt.cpu)
+                rtc_queried = rtc_preempt_queried_by_key[pkey]
+                new_rtc_spans = subtract_intervals([(r.t1, r.t3)], rtc_queried)
+                if new_rtc_spans:
+                    for s_lo, s_hi in new_rtc_spans:
+                        p_pre_drv = prev_exec_preempt_ivs(r, s_lo, s_hi)
+                        if p_pre_drv:
+                            extend_merged_intervals(worker_rtc_drive_preempt_acc, p_pre_drv)
+                    insert_merged_interval(rtc_queried, r.t1, r.t3)
+
+            if r.t3 is not None:
+                if not seen_t3s or r.t3 > seen_t3s[-1]:
+                    seen_t3s.append(r.t3)
+                elif r.t3 < seen_t3s[-1]:
+                    t3_pos = bisect_left(seen_t3s, r.t3)
+                    if t3_pos == len(seen_t3s) or seen_t3s[t3_pos] != r.t3:
+                        seen_t3s.insert(t3_pos, r.t3)
 
     # 8. Aggregate statistics & metadata
     # Determine driver_name and hw_rx_ts

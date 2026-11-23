@@ -75,7 +75,7 @@ class LatencyTraceSession:
             check=True,
         )
 
-        mode = "linux" if self.stack == "linux" else "dpdk"
+        mode = "linux" if self.stack == "linux" else ("afpacket" if self.stack == "gvisor" else "dpdk")
         argv = [
             self._tool("stackbench-ebpf-trace"),
             "--trace-dir", str(self.trace_dir),
@@ -83,7 +83,7 @@ class LatencyTraceSession:
         ]
         if self.cpus:
             argv += ["--cpus", ",".join(str(cpu) for cpu in self.cpus)]
-        if self.stack == "linux":
+        if mode in ("linux", "afpacket"):
             if self.server_interface:
                 argv += ["--iface", str(self.server_interface)]
             if self.port > 0:

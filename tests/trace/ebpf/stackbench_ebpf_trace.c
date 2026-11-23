@@ -617,7 +617,7 @@ static void write_ebpf_meta_json(const char *trace_dir,
 static void usage(const char *prog)
 {
     fprintf(stderr,
-            "Usage: %s --trace-dir <dir> --mode <linux|dpdk> "
+            "Usage: %s --trace-dir <dir> --mode <linux|dpdk|afpacket> "
             "[--iface <dev>] [--cpus <list>] [--srv-port <port>] [--ring-mb <N>]\n",
             prog);
 }
@@ -684,17 +684,22 @@ int main(int argc, char **argv)
         }
     }
 
-    if (!trace_dir || !mode || (strcmp(mode, "linux") != 0 && strcmp(mode, "dpdk") != 0)) {
+    if (!trace_dir || !mode ||
+        (strcmp(mode, "linux") != 0 && strcmp(mode, "dpdk") != 0 &&
+         strcmp(mode, "afpacket") != 0)) {
         usage(argv[0]);
         return 2;
     }
 
     bool linux_mode = (strcmp(mode, "linux") == 0);
+    bool afpacket_mode = (strcmp(mode, "afpacket") == 0);
+    bool net_mode = linux_mode || afpacket_mode;
 
     struct sb_ebpf_cfg cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.active = 0;
-    cfg.enable_net = linux_mode ? 1U : 0U;
+    cfg.enable_net = linux_mode ? SB_EBPF_NET_LINUX
+                                : (afpacket_mode ? SB_EBPF_NET_AFPACKET : SB_EBPF_NET_OFF);
     cfg.target_srv_port = srv_port;
     if (!parse_cpulist(cpus_spec, &cfg)) {
         fprintf(stderr, "Invalid --cpus specification: %s\n", cpus_spec);
@@ -711,7 +716,7 @@ int main(int argc, char **argv)
     memset(&nic, 0, sizeof(nic));
     nic.phc_index = -1;
     nic.ptp_fd = -1;
-    if (linux_mode && iface && iface[0] != '\0') {
+    if (net_mode && iface && iface[0] != '\0') {
         probe_nic_hw_ts(iface, &nic);
         cfg.target_ifindex = nic.ifindex;
     }
@@ -749,14 +754,20 @@ int main(int argc, char **argv)
         goto err_ring;
     }
 
-    if (!linux_mode) {
+    if (linux_mode) {
+        /* Prefer low-overhead fentry/tcp_queue_rcv; kprobe fallback only if fentry fails. */
+        bpf_program__set_autoload(skel->progs.handle_netif_receive_skb, false);
+        bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv_kprobe, false);
+    } else if (afpacket_mode) {
         bpf_program__set_autoload(skel->progs.handle_inet_sock_set_state, false);
         bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv, false);
         bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv_kprobe, false);
-        bpf_program__set_autoload(skel->progs.handle_net_dev_xmit, false);
     } else {
-        /* Prefer low-overhead fentry/tcp_queue_rcv; kprobe fallback only if fentry fails. */
+        bpf_program__set_autoload(skel->progs.handle_inet_sock_set_state, false);
+        bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv, false);
         bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv_kprobe, false);
+        bpf_program__set_autoload(skel->progs.handle_netif_receive_skb, false);
+        bpf_program__set_autoload(skel->progs.handle_net_dev_xmit, false);
     }
 
     int err = collector_bpf__load(skel);
@@ -770,6 +781,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "stackbench-ebpf-trace: collector_bpf__open() fallback failed\n");
             goto err_ring;
         }
+        bpf_program__set_autoload(skel->progs.handle_netif_receive_skb, false);
         bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv, false);
         err = collector_bpf__load(skel);
     }
@@ -778,8 +790,10 @@ int main(int argc, char **argv)
         goto err_skel;
     }
 
-    if (skel->bss)
+    if (skel->bss) {
         skel->bss->g_active = 0U;
+        skel->bss->g_capture_syn = afpacket_mode ? 1U : 0U;
+    }
 
     int cfg_fd = bpf_map__fd(skel->maps.cfg_map);
     uint32_t cfg_key = 0;
@@ -884,8 +898,10 @@ int main(int argc, char **argv)
     }
 
     /* Clean shutdown: pause BPF emission, drain remaining ringbuf, final PHC sync & metadata */
-    if (skel->bss)
+    if (skel->bss) {
         __atomic_store_n(&skel->bss->g_active, 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&skel->bss->g_capture_syn, 0U, __ATOMIC_RELEASE);
+    }
     cfg.active = 0;
     (void)bpf_map_update_elem(cfg_fd, &cfg_key, &cfg, BPF_ANY);
     (void)ring_buffer__consume(rb);
