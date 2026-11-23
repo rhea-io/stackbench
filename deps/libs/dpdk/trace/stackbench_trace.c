@@ -209,19 +209,29 @@ sb_ctrl_open(const char *trace_dir)
 	int n;
 
 	n = snprintf(path, sizeof(path), "%s/ctrl", trace_dir);
-	if (n <= 0 || (size_t)n >= sizeof(path))
+	if (n <= 0 || (size_t)n >= sizeof(path)) {
+		fprintf(stderr, "stackbench_dpdk_trace: ctrl path too long for dir=%s\n",
+			trace_dir);
 		return NULL;
+	}
 
 	fd = open(path, O_RDWR | O_CREAT, 0644);
-	if (fd < 0)
+	if (fd < 0) {
+		fprintf(stderr, "stackbench_dpdk_trace: open(%s) failed: %s\n",
+			path, strerror(errno));
 		return NULL;
+	}
 
 	if (fstat(fd, &st) != 0) {
+		fprintf(stderr, "stackbench_dpdk_trace: fstat(%s) failed: %s\n",
+			path, strerror(errno));
 		close(fd);
 		return NULL;
 	}
 	if (st.st_size < (off_t)sizeof(struct sb_trace_ctrl)) {
 		if (ftruncate(fd, (off_t)sizeof(struct sb_trace_ctrl)) != 0) {
+			fprintf(stderr, "stackbench_dpdk_trace: ftruncate(%s) failed: %s\n",
+				path, strerror(errno));
 			close(fd);
 			return NULL;
 		}
@@ -235,8 +245,11 @@ sb_ctrl_open(const char *trace_dir)
 			   PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	}
 	close(fd);
-	if (map == MAP_FAILED)
+	if (map == MAP_FAILED) {
+		fprintf(stderr, "stackbench_dpdk_trace: mmap(%s) failed: %s\n",
+			path, strerror(errno));
 		return NULL;
+	}
 
 	ctrl = (struct sb_trace_ctrl *)map;
 	if (__atomic_load_n(&ctrl->magic, __ATOMIC_ACQUIRE) == 0U) {
@@ -264,17 +277,25 @@ sb_ring_open(struct sb_ring *r, const char *path, uint32_t kind,
 	int fd;
 
 	memset(r, 0, sizeof(*r));
-	if (ring_bytes < sizeof(struct sb_ring_header) + sizeof(union sb_trace_rec))
+	if (ring_bytes < sizeof(struct sb_ring_header) + sizeof(union sb_trace_rec)) {
+		fprintf(stderr, "stackbench_dpdk_trace: invalid ring_bytes=%llu for %s\n",
+			(unsigned long long)ring_bytes, path);
 		return -1;
+	}
 
 	capacity = (ring_bytes - sizeof(struct sb_ring_header)) /
 		   sizeof(union sb_trace_rec);
 
 	fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-	if (fd < 0)
+	if (fd < 0) {
+		fprintf(stderr, "stackbench_dpdk_trace: open(%s) failed: %s\n",
+			path, strerror(errno));
 		return -1;
+	}
 
 	if (ftruncate(fd, (off_t)ring_bytes) != 0) {
+		fprintf(stderr, "stackbench_dpdk_trace: ftruncate(%s) failed: %s\n",
+			path, strerror(errno));
 		close(fd);
 		return -1;
 	}
@@ -287,8 +308,11 @@ sb_ring_open(struct sb_ring *r, const char *path, uint32_t kind,
 			   MAP_SHARED, fd, 0);
 	}
 	close(fd);
-	if (map == MAP_FAILED)
+	if (map == MAP_FAILED) {
+		fprintf(stderr, "stackbench_dpdk_trace: mmap(%s) failed: %s\n",
+			path, strerror(errno));
 		return -1;
+	}
 
 	sb_prefault_ring_pages(map, (size_t)ring_bytes);
 
@@ -947,8 +971,11 @@ stackbench_trace_on_start(uint16_t port_id)
 	if (trace_dir == NULL)
 		return;
 
-	if (port_id >= RTE_MAX_ETHPORTS || !rte_eth_dev_is_valid_port(port_id))
+	if (port_id >= RTE_MAX_ETHPORTS || !rte_eth_dev_is_valid_port(port_id)) {
+		fprintf(stderr, "stackbench_dpdk_trace: port %u invalid on start\n",
+			(unsigned int)port_id);
 		return;
+	}
 
 	pthread_mutex_lock(&g_trace_lock);
 
@@ -961,6 +988,8 @@ stackbench_trace_on_start(uint16_t port_id)
 	}
 
 	if (rte_eth_dev_info_get(port_id, &info) != 0) {
+		fprintf(stderr, "stackbench_dpdk_trace: rte_eth_dev_info_get(port=%u) failed\n",
+			(unsigned int)port_id);
 		pthread_mutex_unlock(&g_trace_lock);
 		return;
 	}
@@ -989,115 +1018,158 @@ stackbench_trace_on_start(uint16_t port_id)
 	tid = sb_gettid_cached();
 	cpu = sb_getcpu();
 
-	if (info.nb_rx_queues > 0U &&
-	    sb_ensure_queue_arrays(&port->rx_q, &port->rx_cb,
-				   &port->rx_cap, info.nb_rx_queues) == 0) {
-		for (q = 0U; q < info.nb_rx_queues; q++) {
-			struct sb_queue_ctx *ctx;
-			const struct rte_eth_rxtx_callback *cb;
-			char path[PATH_MAX];
-			int n;
+	if (info.nb_rx_queues > 0U) {
+		if (sb_ensure_queue_arrays(&port->rx_q, &port->rx_cb,
+					   &port->rx_cap, info.nb_rx_queues) != 0) {
+			fprintf(stderr,
+				"stackbench_dpdk_trace: port %u rx queue array alloc failed (queues=%u)\n",
+				(unsigned int)port_id, (unsigned int)info.nb_rx_queues);
+		} else {
+			for (q = 0U; q < info.nb_rx_queues; q++) {
+				struct sb_queue_ctx *ctx;
+				const struct rte_eth_rxtx_callback *cb;
+				char path[PATH_MAX];
+				int n;
 
-			if (port->rx_cb[q] != NULL) {
-				ctx = port->rx_q[q];
+				if (port->rx_cb[q] != NULL) {
+					ctx = port->rx_q[q];
+					ctx->hw_rx_ts = (uint8_t)hw_rx_ts;
+					ctx->ts_off = ts_off;
+					ctx->ts_flag_mask = ts_flag_mask;
+					if (ctx->ring.hdr != NULL)
+						ctx->ring.hdr->hw_rx_ts = hw_rx_ts;
+					sb_emit_clock_sync(ctx, tid, cpu);
+					continue;
+				}
+
+				n = snprintf(path, sizeof(path),
+					     "%s/dpdk_%u_rx_p%u_q%u.ring",
+					     trace_dir, pid, (unsigned int)port_id,
+					     (unsigned int)q);
+				if (n <= 0 || (size_t)n >= sizeof(path)) {
+					fprintf(stderr,
+						"stackbench_dpdk_trace: rx ring path too long for dir=%s\n",
+						trace_dir);
+					continue;
+				}
+
+				ctx = (struct sb_queue_ctx *)calloc(1, sizeof(*ctx));
+				if (ctx == NULL) {
+					fprintf(stderr,
+						"stackbench_dpdk_trace: port %u rx q%u calloc failed\n",
+						(unsigned int)port_id, (unsigned int)q);
+					continue;
+				}
+
+				if (sb_ring_open(&ctx->ring, path, SB_RING_DPDK_RX,
+						 pid, tid, port_id, q, hw_rx_ts,
+						 tsc_hz, port->driver_name,
+						 ring_bytes) != 0) {
+					free(ctx);
+					continue;
+				}
+
+				ctx->port_id = port_id;
+				ctx->queue_id = q;
 				ctx->hw_rx_ts = (uint8_t)hw_rx_ts;
 				ctx->ts_off = ts_off;
 				ctx->ts_flag_mask = ts_flag_mask;
-				if (ctx->ring.hdr != NULL)
-					ctx->ring.hdr->hw_rx_ts = hw_rx_ts;
+				ctx->sync_interval_tsc = sync_interval_tsc;
+
 				sb_emit_clock_sync(ctx, tid, cpu);
-				continue;
+
+				cb = rte_eth_add_rx_callback(port_id, q, sb_dpdk_rx_cb, ctx);
+				if (cb == NULL) {
+					fprintf(stderr,
+						"stackbench_dpdk_trace: rte_eth_add_rx_callback(port=%u, q=%u) failed\n",
+						(unsigned int)port_id, (unsigned int)q);
+					sb_ring_close(&ctx->ring);
+					free(ctx);
+					continue;
+				}
+
+				port->rx_q[q] = ctx;
+				port->rx_cb[q] = cb;
+				fprintf(stderr,
+					"stackbench_dpdk_trace: port %u rx q%u (%s) mapped %s (cap=%llu, hw_rx_ts=%u)\n",
+					(unsigned int)port_id, (unsigned int)q,
+					port->driver_name[0] ? port->driver_name : "unknown",
+					path, (unsigned long long)ctx->ring.capacity,
+					(unsigned int)hw_rx_ts);
 			}
-
-			n = snprintf(path, sizeof(path),
-				     "%s/dpdk_%u_rx_p%u_q%u.ring",
-				     trace_dir, pid, (unsigned int)port_id,
-				     (unsigned int)q);
-			if (n <= 0 || (size_t)n >= sizeof(path))
-				continue;
-
-			ctx = (struct sb_queue_ctx *)calloc(1, sizeof(*ctx));
-			if (ctx == NULL)
-				continue;
-
-			if (sb_ring_open(&ctx->ring, path, SB_RING_DPDK_RX,
-					 pid, tid, port_id, q, hw_rx_ts,
-					 tsc_hz, port->driver_name,
-					 ring_bytes) != 0) {
-				free(ctx);
-				continue;
-			}
-
-			ctx->port_id = port_id;
-			ctx->queue_id = q;
-			ctx->hw_rx_ts = (uint8_t)hw_rx_ts;
-			ctx->ts_off = ts_off;
-			ctx->ts_flag_mask = ts_flag_mask;
-			ctx->sync_interval_tsc = sync_interval_tsc;
-
-			sb_emit_clock_sync(ctx, tid, cpu);
-
-			cb = rte_eth_add_rx_callback(port_id, q, sb_dpdk_rx_cb, ctx);
-			if (cb == NULL) {
-				sb_ring_close(&ctx->ring);
-				free(ctx);
-				continue;
-			}
-
-			port->rx_q[q] = ctx;
-			port->rx_cb[q] = cb;
 		}
 	}
 
-	if (info.nb_tx_queues > 0U &&
-	    sb_ensure_queue_arrays(&port->tx_q, &port->tx_cb,
-				   &port->tx_cap, info.nb_tx_queues) == 0) {
-		for (q = 0U; q < info.nb_tx_queues; q++) {
-			struct sb_queue_ctx *ctx;
-			const struct rte_eth_rxtx_callback *cb;
-			char path[PATH_MAX];
-			int n;
+	if (info.nb_tx_queues > 0U) {
+		if (sb_ensure_queue_arrays(&port->tx_q, &port->tx_cb,
+					   &port->tx_cap, info.nb_tx_queues) != 0) {
+			fprintf(stderr,
+				"stackbench_dpdk_trace: port %u tx queue array alloc failed (queues=%u)\n",
+				(unsigned int)port_id, (unsigned int)info.nb_tx_queues);
+		} else {
+			for (q = 0U; q < info.nb_tx_queues; q++) {
+				struct sb_queue_ctx *ctx;
+				const struct rte_eth_rxtx_callback *cb;
+				char path[PATH_MAX];
+				int n;
 
-			if (port->tx_cb[q] != NULL) {
-				sb_emit_clock_sync(port->tx_q[q], tid, cpu);
-				continue;
+				if (port->tx_cb[q] != NULL) {
+					sb_emit_clock_sync(port->tx_q[q], tid, cpu);
+					continue;
+				}
+
+				n = snprintf(path, sizeof(path),
+					     "%s/dpdk_%u_tx_p%u_q%u.ring",
+					     trace_dir, pid, (unsigned int)port_id,
+					     (unsigned int)q);
+				if (n <= 0 || (size_t)n >= sizeof(path)) {
+					fprintf(stderr,
+						"stackbench_dpdk_trace: tx ring path too long for dir=%s\n",
+						trace_dir);
+					continue;
+				}
+
+				ctx = (struct sb_queue_ctx *)calloc(1, sizeof(*ctx));
+				if (ctx == NULL) {
+					fprintf(stderr,
+						"stackbench_dpdk_trace: port %u tx q%u calloc failed\n",
+						(unsigned int)port_id, (unsigned int)q);
+					continue;
+				}
+
+				if (sb_ring_open(&ctx->ring, path, SB_RING_DPDK_TX,
+						 pid, tid, port_id, q, 0U,
+						 tsc_hz, port->driver_name,
+						 ring_bytes) != 0) {
+					free(ctx);
+					continue;
+				}
+
+				ctx->port_id = port_id;
+				ctx->queue_id = q;
+				ctx->hw_rx_ts = 0U;
+				ctx->sync_interval_tsc = sync_interval_tsc;
+
+				sb_emit_clock_sync(ctx, tid, cpu);
+
+				cb = rte_eth_add_tx_callback(port_id, q, sb_dpdk_tx_cb, ctx);
+				if (cb == NULL) {
+					fprintf(stderr,
+						"stackbench_dpdk_trace: rte_eth_add_tx_callback(port=%u, q=%u) failed\n",
+						(unsigned int)port_id, (unsigned int)q);
+					sb_ring_close(&ctx->ring);
+					free(ctx);
+					continue;
+				}
+
+				port->tx_q[q] = ctx;
+				port->tx_cb[q] = cb;
+				fprintf(stderr,
+					"stackbench_dpdk_trace: port %u tx q%u (%s) mapped %s (cap=%llu)\n",
+					(unsigned int)port_id, (unsigned int)q,
+					port->driver_name[0] ? port->driver_name : "unknown",
+					path, (unsigned long long)ctx->ring.capacity);
 			}
-
-			n = snprintf(path, sizeof(path),
-				     "%s/dpdk_%u_tx_p%u_q%u.ring",
-				     trace_dir, pid, (unsigned int)port_id,
-				     (unsigned int)q);
-			if (n <= 0 || (size_t)n >= sizeof(path))
-				continue;
-
-			ctx = (struct sb_queue_ctx *)calloc(1, sizeof(*ctx));
-			if (ctx == NULL)
-				continue;
-
-			if (sb_ring_open(&ctx->ring, path, SB_RING_DPDK_TX,
-					 pid, tid, port_id, q, 0U,
-					 tsc_hz, port->driver_name,
-					 ring_bytes) != 0) {
-				free(ctx);
-				continue;
-			}
-
-			ctx->port_id = port_id;
-			ctx->queue_id = q;
-			ctx->hw_rx_ts = 0U;
-			ctx->sync_interval_tsc = sync_interval_tsc;
-
-			sb_emit_clock_sync(ctx, tid, cpu);
-
-			cb = rte_eth_add_tx_callback(port_id, q, sb_dpdk_tx_cb, ctx);
-			if (cb == NULL) {
-				sb_ring_close(&ctx->ring);
-				free(ctx);
-				continue;
-			}
-
-			port->tx_q[q] = ctx;
-			port->tx_cb[q] = cb;
 		}
 	}
 
