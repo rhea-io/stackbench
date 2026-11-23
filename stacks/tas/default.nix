@@ -8,6 +8,7 @@ let
     , build_type ? "RelWithDebInfo"
     , compiler ? "gcc"
     , local_dev ? false
+    , latency_trace ? false
     }:
     let
       profilingArgs = if profiling then "-DPROFILING=ON" else "";
@@ -20,7 +21,7 @@ let
 
       dpdk_option = "-Ddisable_libs=flow_classify";
       custom_dpdk = libs.makeDPDK {
-        inherit profiling build_type compiler sanitizer dpdk_option;
+        inherit profiling build_type compiler sanitizer dpdk_option latency_trace;
       };
 
       configureTAS = extraArgs: ''
@@ -110,6 +111,7 @@ let
         cp -r build $out/share/tas/build
       '';
 
+      passthru.dpdk = custom_dpdk;
       # Kept out of doCheck so every TAS configuration builds as before:
       # nix build .#stacks.tas.default.tests.simulated
       passthru.tests.simulated = simulatedTests finalAttrs.finalPackage;
