@@ -88,6 +88,13 @@
               linux = masstree.makeMasstree { backend = "linux"; latency_trace = true; };
               ntcp = masstree.makeMasstree { backend = "ntcp"; latency_trace = true; };
               caladan = masstree.makeMasstree { backend = "caladan"; latency_trace = true; };
+              epoll_uring = masstree.makeMasstree { backend = "epoll_uring"; latency_trace = true; };
+              seastar = masstree.makeMasstree { backend = "seastar"; latency_trace = true; };
+              fstack = masstree.makeMasstree { backend = "fstack"; latency_trace = true; };
+              mtcp = masstree.makeMasstree { backend = "mtcp"; latency_trace = true; };
+              iip = masstree.makeMasstree { backend = "iip"; latency_trace = true; };
+              demikernel = masstree.makeMasstree { backend = "demikernel"; latency_trace = true; };
+              ix = masstree.makeMasstree { backend = "ix"; latency_trace = true; };
               make = args: masstree.makeMasstree (args // { latency_trace = true; });
             };
             benchmarks-trace = {
@@ -142,7 +149,7 @@
                 make = libevent-mux.makeLibeventMux;
               };
               socket-mux = {
-                inherit (socket-mux) default gvisor ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp linux lyco;
+                inherit (socket-mux) default gvisor ix mtcp tas caladan seastar vpp iip fstack demikernel ntcp linux lyco epoll_uring;
                 make = socket-mux.makeSocketMux;
               };
             };
@@ -163,7 +170,7 @@
               };
               inherit tensorflow-serving manticore;
               masstree = {
-                inherit (masstree) default gvisor ix mtcp tas caladan seastar vpp iip fstack demikernel linux ntcp lyco;
+                inherit (masstree) default gvisor ix mtcp tas caladan seastar vpp iip fstack demikernel linux ntcp lyco epoll_uring;
                 make = masstree.makeMasstree;
               };
               h2o = {
