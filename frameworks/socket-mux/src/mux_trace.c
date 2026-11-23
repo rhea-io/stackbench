@@ -83,9 +83,14 @@ struct mux_trace_worker {
     uint64_t              sync_interval_tsc;
     uint64_t              last_sync_tsc;
     uint64_t              last_epoll_ret;
+    uint64_t              idle_coalesce_tsc;
+    uint64_t              pending_idle_enter;
+    uint64_t              pending_idle_exit;
     uint32_t              last_active;
+    uint16_t              pending_idle_cpu;
     uint8_t               has_epoll_ret;
     uint8_t               in_idle;
+    uint8_t               has_pending_idle;
     struct mux_trace_conn *table;
     uint32_t              table_cap;
     uint32_t              table_count;
@@ -370,11 +375,46 @@ static void emit_idle_edge(struct mux_trace_worker *w, uint8_t state,
     ring_commit(w);
 }
 
+static void flush_pending_idle(struct mux_trace_worker *w)
+{
+    if (!w->has_pending_idle)
+        return;
+    emit_idle_edge(w, 1, w->pending_idle_enter, w->pending_idle_cpu);
+    emit_idle_edge(w, 0, w->pending_idle_exit, w->pending_idle_cpu);
+    w->has_pending_idle = 0;
+}
+
+static inline void enter_idle_or_coalesce(struct mux_trace_worker *w, uint64_t ts, uint16_t cpu)
+{
+    w->in_idle = 1;
+    if (w->has_pending_idle &&
+        ts >= w->pending_idle_exit &&
+        (ts - w->pending_idle_exit) <= w->idle_coalesce_tsc) {
+        /* Coalesce: keep pending_idle_enter/cpu; clear has_pending_idle while in_idle == 1. */
+        w->has_pending_idle = 0;
+    } else {
+        flush_pending_idle(w);
+        w->pending_idle_enter = ts;
+        w->pending_idle_cpu = cpu;
+    }
+}
+
 static inline int check_ctrl_active(struct mux_trace_worker *w, uint32_t active, uint64_t now_tsc)
 {
     if (__builtin_expect(active != w->last_active, 0)) {
+        if (w->last_active != 0 && active == 0) {
+            if (w->in_idle) {
+                w->in_idle = 0;
+                w->pending_idle_exit = now_tsc;
+                w->has_pending_idle = 1;
+            }
+            if (w->has_pending_idle) {
+                flush_pending_idle(w);
+            }
+        }
         w->last_active = active;
         w->in_idle = 0;
+        w->has_pending_idle = 0;
         emit_clock_sync(w);
     } else if (active &&
                __builtin_expect(now_tsc >= w->last_sync_tsc &&
@@ -410,6 +450,16 @@ static long parse_ring_mb(void)
     return val;
 }
 
+static void prefault_ring_pages(void *map, size_t len)
+{
+    long page_sz = sysconf(_SC_PAGESIZE);
+    size_t step = (page_sz > 0) ? (size_t)page_sz : 4096U;
+    volatile uint8_t *p = (volatile uint8_t *)map;
+    for (size_t off = 0; off < len; off += step) {
+        p[off] = 0;
+    }
+}
+
 int mux_trace_enabled(void)
 {
     const char *dir = getenv("STACKBENCH_TRACE_DIR");
@@ -442,6 +492,7 @@ struct mux_trace_worker *mux_trace_worker_init(uint32_t worker_id, const char *b
     w->worker_id = worker_id;
     w->tid = (uint32_t)syscall(SYS_gettid);
     w->sync_interval_tsc = (tsc_hz > 0) ? (tsc_hz / 20ULL) : 150000000ULL;
+    w->idle_coalesce_tsc = (tsc_hz >= 500000ULL) ? (tsc_hz / 500000ULL) : 4000ULL;
 
     /* 1. Open and mmap <dir>/ctrl (64 bytes). */
     char ctrl_path[PATH_MAX];
@@ -472,10 +523,15 @@ struct mux_trace_worker *mux_trace_worker_init(uint32_t worker_id, const char *b
             trace_preempt_enable(in_rt);
             return NULL;
         }
+        (void)posix_fallocate(ctrl_fd, 0, (off_t)sizeof(struct sb_trace_ctrl));
     }
 
     void *ctrl_map = mmap(NULL, sizeof(struct sb_trace_ctrl),
-                          PROT_READ | PROT_WRITE, MAP_SHARED, ctrl_fd, 0);
+                          PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ctrl_fd, 0);
+    if (ctrl_map == MAP_FAILED) {
+        ctrl_map = mmap(NULL, sizeof(struct sb_trace_ctrl),
+                        PROT_READ | PROT_WRITE, MAP_SHARED, ctrl_fd, 0);
+    }
     close(ctrl_fd);
     if (ctrl_map == MAP_FAILED) {
         fprintf(stderr, "mux_trace: mmap(%s) failed: %s\n", ctrl_path, strerror(errno));
@@ -530,9 +586,14 @@ struct mux_trace_worker *mux_trace_worker_init(uint32_t worker_id, const char *b
         trace_preempt_enable(in_rt);
         return NULL;
     }
+    (void)posix_fallocate(ring_fd, 0, (off_t)ring_bytes);
 
     void *ring_map = mmap(NULL, ring_bytes, PROT_READ | PROT_WRITE,
                           MAP_SHARED | MAP_POPULATE, ring_fd, 0);
+    if (ring_map == MAP_FAILED) {
+        ring_map = mmap(NULL, ring_bytes, PROT_READ | PROT_WRITE,
+                        MAP_SHARED, ring_fd, 0);
+    }
     close(ring_fd);
     if (ring_map == MAP_FAILED) {
         fprintf(stderr, "mux_trace: mmap(%s) failed: %s\n", ring_path, strerror(errno));
@@ -542,6 +603,10 @@ struct mux_trace_worker *mux_trace_worker_init(uint32_t worker_id, const char *b
         trace_preempt_enable(in_rt);
         return NULL;
     }
+
+    /* Write-prefault every 4 KiB page before publishing magic so the first
+     * active pulse never hits kernel page-mkwrite / block-allocation faults. */
+    prefault_ring_pages(ring_map, ring_bytes);
 
     w->ring_bytes = ring_bytes;
     w->hdr = (struct sb_ring_header *)ring_map;
@@ -581,6 +646,17 @@ void mux_trace_worker_fini(struct mux_trace_worker *w)
 {
     if (!w)
         return;
+
+    if (w->hdr) {
+        if (w->in_idle) {
+            w->in_idle = 0;
+            w->pending_idle_exit = mux_trace_rdtsc();
+            w->has_pending_idle = 1;
+        }
+        if (w->has_pending_idle) {
+            flush_pending_idle(w);
+        }
+    }
 
     int in_rt = trace_preempt_disable();
     if (w->hdr)
@@ -693,6 +769,8 @@ void mux_trace_on_recv(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t
 
     uint64_t t_exit = mux_trace_rdtsc();
     int active = check_ctrl_active(w, raw_active, t_exit);
+    if (active && __builtin_expect(w->has_pending_idle, 0))
+        flush_pending_idle(w);
 
     struct mux_trace_conn *c = conn_find(w, fd);
     if (!c || c->is_listener)
@@ -742,6 +820,8 @@ void mux_trace_on_send(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t
     uint16_t cpu = 0;
     uint64_t t5_exit = mux_trace_rdtscp(&cpu);
     int active = check_ctrl_active(w, raw_active, t5_exit);
+    if (active && __builtin_expect(w->has_pending_idle, 0))
+        flush_pending_idle(w);
 
     struct mux_trace_conn *c = conn_find(w, fd);
     if (!c || c->is_listener)
@@ -782,6 +862,39 @@ void mux_trace_on_send(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t
     c->req_rx_bytes = 0;
 }
 
+void mux_trace_on_tx_submit(struct mux_trace_worker *w, uint64_t enter_ts, uint32_t submitted)
+{
+    if (!w || submitted == 0)
+        return;
+
+    uint32_t raw_active = __atomic_load_n(&w->ctrl->active, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(raw_active == 0 && w->last_active == 0, 1))
+        return;
+
+    uint16_t cpu = 0;
+    uint64_t exit_ts = mux_trace_rdtscp(&cpu);
+    if (!check_ctrl_active(w, raw_active, exit_ts))
+        return;
+
+    if (__builtin_expect(w->has_pending_idle, 0))
+        flush_pending_idle(w);
+
+    union sb_trace_rec *slot = ring_reserve(w);
+    if (slot) {
+        struct sb_rec_tx_submit *r = &slot->tx_submit;
+        r->type = SB_REC_TX_SUBMIT;
+        r->flags = 0;
+        r->cpu = cpu;
+        r->tid = w->tid;
+        r->enter_ts = enter_ts;
+        r->exit_ts = exit_ts;
+        r->worker_id = w->worker_id;
+        r->submitted = submitted;
+        memset(r->pad, 0, sizeof(r->pad));
+        ring_commit(w);
+    }
+}
+
 void mux_trace_idle_enter(struct mux_trace_worker *w)
 {
     if (!w)
@@ -794,8 +907,7 @@ void mux_trace_idle_enter(struct mux_trace_worker *w)
     if (!check_ctrl_active(w, raw_active, ts))
         return;
     if (!w->in_idle) {
-        w->in_idle = 1;
-        emit_idle_edge(w, 1, ts, cpu);
+        enter_idle_or_coalesce(w, ts, cpu);
     }
 }
 
@@ -812,7 +924,8 @@ void mux_trace_idle_exit(struct mux_trace_worker *w)
         return;
     if (w->in_idle) {
         w->in_idle = 0;
-        emit_idle_edge(w, 0, ts, cpu);
+        w->pending_idle_exit = ts;
+        w->has_pending_idle = 1;
     }
 }
 
@@ -826,7 +939,9 @@ void mux_trace_on_epoll_ret(struct mux_trace_worker *w, int rc)
     uint64_t ts = mux_trace_rdtsc();
     w->last_epoll_ret = ts;
     w->has_epoll_ret = 1;
-    check_ctrl_active(w, raw_active, ts);
+    int active = check_ctrl_active(w, raw_active, ts);
+    if (active && __builtin_expect(w->has_pending_idle, 0))
+        flush_pending_idle(w);
 }
 
 void mux_trace_on_epoll_poll_ret(struct mux_trace_worker *w, int rc)
@@ -842,15 +957,20 @@ void mux_trace_on_epoll_poll_ret(struct mux_trace_worker *w, int rc)
     if (rc > 0) {
         w->last_epoll_ret = ts;
         w->has_epoll_ret = 1;
-        if (active && w->in_idle) {
-            w->in_idle = 0;
-            emit_idle_edge(w, 0, ts, cpu);
+        if (active) {
+            if (w->in_idle) {
+                w->in_idle = 0;
+                w->pending_idle_exit = ts;
+                w->has_pending_idle = 1;
+            }
+            if (w->has_pending_idle) {
+                flush_pending_idle(w);
+            }
         }
     } else {
-        /* rc == 0: edge-trigger enter_idle on first idle poll. */
+        /* rc == 0: edge-trigger enter_idle or coalesce with pending idle. */
         if (active && !w->in_idle) {
-            w->in_idle = 1;
-            emit_idle_edge(w, 1, ts, cpu);
+            enter_idle_or_coalesce(w, ts, cpu);
         }
     }
 }

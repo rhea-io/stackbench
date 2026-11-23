@@ -70,6 +70,7 @@ struct mux_ring {
     struct uring_trace_op *ops;
     uint32_t ops_cap;
     uint32_t ops_free_head;
+    uint32_t pending_sends;
 #endif
 };
 
@@ -759,6 +760,7 @@ int mux_submit_send(struct mux_ring *ring, int fd, const void *buf, size_t len,
         if (real_fd >= 0) {
             mux_trace_on_send(tw, real_fd, (ssize_t)len, t_enter);
         }
+        ring->pending_sends++;
     }
 #endif
     return 0;
@@ -794,6 +796,20 @@ int mux_submit_accept(struct mux_ring *ring, int fd,
 }
 
 int mux_ring_submit(struct mux_ring *ring) {
+#ifdef MUX_LATENCY_TRACE
+    if (ring->pending_sends > 0 && ring->ops) {
+        struct mux_trace_worker *tw = epoll_uring_trace_worker();
+        if (tw) {
+            uint64_t t_enter = mux_trace_rdtsc();
+            int rc = io_uring_submit(&ring->ring);
+            ring->pending_sends = 0;
+            if (rc > 0)
+                mux_trace_on_tx_submit(tw, t_enter, (uint32_t)rc);
+            return rc;
+        }
+    }
+    ring->pending_sends = 0;
+#endif
     return io_uring_submit(&ring->ring);
 }
 

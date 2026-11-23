@@ -62,6 +62,7 @@ static void test_wire_layout(void)
     assert(sizeof(struct sb_rec_clock_sync) == 64);
     assert(sizeof(struct sb_rec_idle_edge) == 64);
     assert(sizeof(struct sb_rec_mux_req) == 64);
+    assert(sizeof(struct sb_rec_tx_submit) == 64);
     assert(sizeof(union sb_trace_rec) == 64);
 
     /* Exact field offsets for sb_ring_header */
@@ -99,6 +100,17 @@ static void test_wire_layout(void)
     assert(offsetof(struct sb_rec_mux_req, rx_len) == 52);
     assert(offsetof(struct sb_rec_mux_req, tx_len) == 56);
     assert(offsetof(struct sb_rec_mux_req, worker_id) == 60);
+
+    /* Exact field offsets for sb_rec_tx_submit */
+    assert(offsetof(struct sb_rec_tx_submit, type) == 0);
+    assert(offsetof(struct sb_rec_tx_submit, flags) == 1);
+    assert(offsetof(struct sb_rec_tx_submit, cpu) == 2);
+    assert(offsetof(struct sb_rec_tx_submit, tid) == 4);
+    assert(offsetof(struct sb_rec_tx_submit, enter_ts) == 8);
+    assert(offsetof(struct sb_rec_tx_submit, exit_ts) == 16);
+    assert(offsetof(struct sb_rec_tx_submit, worker_id) == 24);
+    assert(offsetof(struct sb_rec_tx_submit, submitted) == 28);
+    assert(offsetof(struct sb_rec_tx_submit, pad) == 32);
 }
 
 static void test_disabled_without_env(void)
@@ -190,36 +202,77 @@ int main(void)
     /* Open measurement window (0 -> 1). */
     __atomic_store_n(&ctrl->active, 1U, __ATOMIC_RELEASE);
 
-    /* (d) Idle edge transitions (blocking enter/exit + non-blocking poll). */
-    mux_trace_idle_enter(w); /* triggers 0->1 CLOCK_SYNC + enter_idle */
-    spin_cycles(5000);
-    mux_trace_idle_exit(w);  /* emits exit_idle */
-    mux_trace_on_epoll_poll_ret(w, 0); /* emits enter_idle */
-    spin_cycles(5000);
-    mux_trace_on_epoll_poll_ret(w, 1); /* emits exit_idle + records last_epoll_ret (t3) */
-
-    uint64_t idx_before_req = hdr->write_idx;
-    assert(idx_before_req == 6);
+    /* (d) Idle coalescing: consecutive empty spins with < 2 us gap merge into 1 IDLE_EDGE pair. */
+    uint64_t t_idle_first = mux_trace_rdtsc();
+    mux_trace_idle_enter(w); /* triggers 0->1 CLOCK_SYNC + starts pending idle (0 IDLE_EDGE yet) */
+    assert(hdr->write_idx == 2);
     assert(recs[1].type == SB_REC_CLOCK_SYNC);
     assert(recs[1].clock_sync.mono_ns >= recs[0].clock_sync.mono_ns);
     assert(recs[1].clock_sync.rdtsc_lo <= recs[1].clock_sync.rdtsc_mid);
 
+    spin_cycles(5000);
+    mux_trace_idle_exit(w);  /* defers emit so next spin can coalesce */
+    assert(hdr->write_idx == 2);
+
+    mux_trace_on_epoll_poll_ret(w, 0); /* < 2 us gap: coalesces with pending idle (still 0 writes) */
+    assert(hdr->write_idx == 2);
+
+    spin_cycles(5000);
+    mux_trace_on_epoll_poll_ret(w, 1); /* real event: flushes 1 merged pair + records last_epoll_ret (t3) */
+
+    assert(hdr->write_idx == 4);
     assert(recs[2].type == SB_REC_IDLE_EDGE);
     assert(recs[2].idle_edge.layer == 1);
     assert(recs[2].idle_edge.state == 1);
     assert(recs[2].idle_edge.port_or_worker == wid);
+    assert(recs[2].idle_edge.ts >= t_idle_first);
 
     assert(recs[3].type == SB_REC_IDLE_EDGE);
     assert(recs[3].idle_edge.layer == 1);
     assert(recs[3].idle_edge.state == 0);
     assert(recs[3].idle_edge.ts > recs[2].idle_edge.ts);
+    assert(recs[3].idle_edge.ts - recs[2].idle_edge.ts >= 10000ULL);
 
-    assert(recs[4].type == SB_REC_IDLE_EDGE);
-    assert(recs[4].idle_edge.state == 1);
+    /* (d2) Idle separation when epoll_ret intervenes -> 2 distinct pairs. */
+    uint64_t idx_sep_epoll = hdr->write_idx;
+    mux_trace_idle_enter(w);
+    spin_cycles(5000);
+    mux_trace_idle_exit(w);
+    mux_trace_on_epoll_ret(w, 1); /* flushes pair 1 */
+    assert(hdr->write_idx == idx_sep_epoll + 2);
+    mux_trace_idle_enter(w);
+    spin_cycles(5000);
+    mux_trace_idle_exit(w);
+    mux_trace_on_epoll_ret(w, 1); /* flushes pair 2 */
+    assert(hdr->write_idx == idx_sep_epoll + 4);
+    assert(recs[idx_sep_epoll + 0].type == SB_REC_IDLE_EDGE && recs[idx_sep_epoll + 0].idle_edge.state == 1);
+    assert(recs[idx_sep_epoll + 1].type == SB_REC_IDLE_EDGE && recs[idx_sep_epoll + 1].idle_edge.state == 0);
+    assert(recs[idx_sep_epoll + 2].type == SB_REC_IDLE_EDGE && recs[idx_sep_epoll + 2].idle_edge.state == 1);
+    assert(recs[idx_sep_epoll + 3].type == SB_REC_IDLE_EDGE && recs[idx_sep_epoll + 3].idle_edge.state == 0);
+    assert(recs[idx_sep_epoll + 2].idle_edge.ts > recs[idx_sep_epoll + 1].idle_edge.ts);
 
-    assert(recs[5].type == SB_REC_IDLE_EDGE);
-    assert(recs[5].idle_edge.state == 0);
-    assert(recs[5].idle_edge.ts > recs[4].idle_edge.ts);
+    /* (d3) Idle separation when gap > 2 us (no intervening epoll_ret) -> 2 distinct pairs. */
+    uint64_t idx_sep_gap = hdr->write_idx;
+    uint64_t long_gap_cycles = (hdr->tsc_hz_hint >= 500000ULL)
+        ? (hdr->tsc_hz_hint / 100000ULL) /* 10 us > 2 us coalesce threshold */
+        : 40000ULL;
+    mux_trace_idle_enter(w);
+    spin_cycles(5000);
+    mux_trace_idle_exit(w);
+    assert(hdr->write_idx == idx_sep_gap); /* still deferred */
+    spin_cycles(long_gap_cycles);
+    mux_trace_on_epoll_poll_ret(w, 0); /* gap > 2 us -> flushes pair 1, starts pair 2 */
+    assert(hdr->write_idx == idx_sep_gap + 2);
+    spin_cycles(5000);
+    mux_trace_on_epoll_poll_ret(w, 1); /* flushes pair 2 + updates last_epoll_ret (t3) */
+    assert(hdr->write_idx == idx_sep_gap + 4);
+    assert(recs[idx_sep_gap + 0].type == SB_REC_IDLE_EDGE && recs[idx_sep_gap + 0].idle_edge.state == 1);
+    assert(recs[idx_sep_gap + 1].type == SB_REC_IDLE_EDGE && recs[idx_sep_gap + 1].idle_edge.state == 0);
+    assert(recs[idx_sep_gap + 2].type == SB_REC_IDLE_EDGE && recs[idx_sep_gap + 2].idle_edge.state == 1);
+    assert(recs[idx_sep_gap + 3].type == SB_REC_IDLE_EDGE && recs[idx_sep_gap + 3].idle_edge.state == 0);
+    assert(recs[idx_sep_gap + 2].idle_edge.ts > recs[idx_sep_gap + 1].idle_edge.ts);
+
+    uint64_t idx_before_req = hdr->write_idx;
 
     /* (b) + (c) Multi-read request assembly + EAGAIN guard. */
     spin_cycles(5000);
@@ -304,31 +357,94 @@ int main(void)
     assert(req3->rx_bytes_end == 8U);
     assert(req3->tx_bytes_end == 9U);
 
-    /* Close window (1 -> 0): must emit a CLOCK_SYNC on transition and stop emitting MUX_REQ. */
+    /* (e) SB_REC_TX_SUBMIT while active (+ pending idle flush ordering). */
+    uint64_t idx_before_tx_sub = hdr->write_idx;
+    mux_trace_idle_enter(w);
+    spin_cycles(2000);
+    mux_trace_idle_exit(w);
+    assert(hdr->write_idx == idx_before_tx_sub); /* deferred */
+
+    /* submitted == 0 must emit nothing */
+    mux_trace_on_tx_submit(w, mux_trace_rdtsc(), 0U);
+    assert(hdr->write_idx == idx_before_tx_sub);
+
+    uint64_t tx_sub_enter = mux_trace_rdtsc();
+    spin_cycles(5000);
+    mux_trace_on_tx_submit(w, tx_sub_enter, 4U);
+    /* Must flush pending idle pair BEFORE SB_REC_TX_SUBMIT. */
+    assert(hdr->write_idx == idx_before_tx_sub + 3);
+    assert(recs[idx_before_tx_sub + 0].type == SB_REC_IDLE_EDGE && recs[idx_before_tx_sub + 0].idle_edge.state == 1);
+    assert(recs[idx_before_tx_sub + 1].type == SB_REC_IDLE_EDGE && recs[idx_before_tx_sub + 1].idle_edge.state == 0);
+    const struct sb_rec_tx_submit *txs = &recs[idx_before_tx_sub + 2].tx_submit;
+    assert(txs->type == SB_REC_TX_SUBMIT);
+    assert(txs->flags == 0);
+    assert(txs->tid == hdr->tid);
+    assert(txs->worker_id == wid);
+    assert(txs->submitted == 4U);
+    assert(txs->enter_ts == tx_sub_enter);
+    assert(txs->exit_ts >= txs->enter_ts + 5000ULL);
+
+    /* (f) Window-close flush with pending coalesced idle span (1 -> 0):
+     * pending idle must be flushed BEFORE closing CLOCK_SYNC, and paused hooks emit nothing. */
     uint64_t idx_before_close = hdr->write_idx;
+    mux_trace_idle_enter(w);
+    spin_cycles(3000);
+    mux_trace_idle_exit(w); /* pending idle (not yet written) */
+    assert(hdr->write_idx == idx_before_close);
+
     __atomic_store_n(&ctrl->active, 0U, __ATOMIC_RELEASE);
     mux_trace_on_recv(w, 5999, 10, mux_trace_rdtsc());
     mux_trace_on_send(w, 5999, 11, mux_trace_rdtsc());
-    assert(hdr->write_idx == idx_before_close + 1);
-    assert(recs[idx_before_close].type == SB_REC_CLOCK_SYNC);
+    mux_trace_on_tx_submit(w, mux_trace_rdtsc(), 3U); /* paused: must emit nothing */
+    assert(hdr->write_idx == idx_before_close + 3);
+    assert(recs[idx_before_close + 0].type == SB_REC_IDLE_EDGE && recs[idx_before_close + 0].idle_edge.state == 1);
+    assert(recs[idx_before_close + 1].type == SB_REC_IDLE_EDGE && recs[idx_before_close + 1].idle_edge.state == 0);
+    assert(recs[idx_before_close + 1].idle_edge.ts > recs[idx_before_close + 0].idle_edge.ts);
+    assert(recs[idx_before_close + 2].type == SB_REC_CLOCK_SYNC);
 
     /* Re-open window (0 -> 1) and verify fd 5999 still accumulated the 10 RX / 11 TX bytes while paused. */
+    uint64_t idx_before_reopen = hdr->write_idx;
     __atomic_store_n(&ctrl->active, 1U, __ATOMIC_RELEASE);
     mux_trace_on_recv(w, 5999, 5, mux_trace_rdtsc());
     mux_trace_on_send(w, 5999, 6, mux_trace_rdtsc());
     /* One CLOCK_SYNC for 0->1 + one MUX_REQ */
-    assert(hdr->write_idx == idx_before_close + 3);
-    assert(recs[idx_before_close + 1].type == SB_REC_CLOCK_SYNC);
-    const struct sb_rec_mux_req *req4 = &recs[idx_before_close + 2].mux_req;
+    assert(hdr->write_idx == idx_before_reopen + 2);
+    assert(recs[idx_before_reopen + 0].type == SB_REC_CLOCK_SYNC);
+    const struct sb_rec_mux_req *req4 = &recs[idx_before_reopen + 1].mux_req;
     assert(req4->type == SB_REC_MUX_REQ);
     assert(req4->rx_bytes_end == 8U + 10U + 5U);
     assert(req4->tx_bytes_end == 9U + 11U + 6U);
     assert(req4->rx_len == 5U);
     assert(req4->tx_len == 6U);
 
+    /* (g) Window-close flush with OPEN in_idle (1 -> 0) on next hook call. */
+    uint64_t idx_open_close = hdr->write_idx;
+    mux_trace_idle_enter(w);
+    spin_cycles(3000);
+    assert(hdr->write_idx == idx_open_close);
+    __atomic_store_n(&ctrl->active, 0U, __ATOMIC_RELEASE);
+    mux_trace_idle_exit(w); /* closes open in_idle + flushes + emits closing CLOCK_SYNC */
+    assert(hdr->write_idx == idx_open_close + 3);
+    assert(recs[idx_open_close + 0].type == SB_REC_IDLE_EDGE && recs[idx_open_close + 0].idle_edge.state == 1);
+    assert(recs[idx_open_close + 1].type == SB_REC_IDLE_EDGE && recs[idx_open_close + 1].idle_edge.state == 0);
+    assert(recs[idx_open_close + 1].idle_edge.ts >= recs[idx_open_close + 0].idle_edge.ts + 3000ULL);
+    assert(recs[idx_open_close + 2].type == SB_REC_CLOCK_SYNC);
+
+    /* (h) worker_fini flushes open in_idle before unmapping. */
+    __atomic_store_n(&ctrl->active, 1U, __ATOMIC_RELEASE);
+    uint64_t idx_before_fini = hdr->write_idx;
+    mux_trace_idle_enter(w); /* emits 0->1 CLOCK_SYNC + starts open in_idle */
+    spin_cycles(3000);
+    assert(hdr->write_idx == idx_before_fini + 1);
+    mux_trace_worker_fini(w);
+    assert(hdr->write_idx == idx_before_fini + 3);
+    assert(recs[idx_before_fini + 0].type == SB_REC_CLOCK_SYNC);
+    assert(recs[idx_before_fini + 1].type == SB_REC_IDLE_EDGE && recs[idx_before_fini + 1].idle_edge.state == 1);
+    assert(recs[idx_before_fini + 2].type == SB_REC_IDLE_EDGE && recs[idx_before_fini + 2].idle_edge.state == 0);
+    assert(recs[idx_before_fini + 2].idle_edge.ts >= recs[idx_before_fini + 1].idle_edge.ts + 3000ULL);
+
     munmap((void *)ring_mem, ring_sz);
     munmap(ctrl, sizeof(struct sb_trace_ctrl));
-    mux_trace_worker_fini(w);
 
     /* Cleanup temp directory. */
     char path[512];

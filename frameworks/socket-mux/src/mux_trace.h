@@ -72,6 +72,7 @@ enum sb_rec_type {
     SB_REC_EBPF_RX    = 7,
     SB_REC_EBPF_TX    = 8,
     SB_REC_EBPF_SCHED = 9,
+    SB_REC_TX_SUBMIT  = 10,
 };
 
 struct sb_rec_clock_sync {
@@ -128,12 +129,25 @@ struct sb_rec_mux_req {
     uint32_t worker_id;
 };
 
+struct sb_rec_tx_submit {
+    uint8_t  type;            /* SB_REC_TX_SUBMIT (10) */
+    uint8_t  flags;           /* 0 */
+    uint16_t cpu;
+    uint32_t tid;
+    uint64_t enter_ts;        /* rdtsc before io_uring_submit() */
+    uint64_t exit_ts;         /* rdtsc after io_uring_submit() */
+    uint32_t worker_id;
+    uint32_t submitted;       /* io_uring_submit() return value (> 0) */
+    uint8_t  pad[32];
+};
+
 union sb_trace_rec {
     uint8_t                  raw[64];
     uint8_t                  type;
     struct sb_rec_clock_sync clock_sync;
     struct sb_rec_idle_edge  idle_edge;
     struct sb_rec_mux_req    mux_req;
+    struct sb_rec_tx_submit  tx_submit;
 };
 
 #ifndef __cplusplus
@@ -142,6 +156,7 @@ _Static_assert(sizeof(struct sb_ring_header) == 128, "sb_ring_header must be 128
 _Static_assert(sizeof(struct sb_rec_clock_sync) == 64, "sb_rec_clock_sync must be 64 bytes");
 _Static_assert(sizeof(struct sb_rec_idle_edge) == 64, "sb_rec_idle_edge must be 64 bytes");
 _Static_assert(sizeof(struct sb_rec_mux_req) == 64, "sb_rec_mux_req must be 64 bytes");
+_Static_assert(sizeof(struct sb_rec_tx_submit) == 64, "sb_rec_tx_submit must be 64 bytes");
 _Static_assert(sizeof(union sb_trace_rec) == 64, "sb_trace_rec must be 64 bytes");
 #else
 static_assert(sizeof(struct sb_trace_ctrl) == 64, "sb_trace_ctrl must be 64 bytes");
@@ -149,6 +164,7 @@ static_assert(sizeof(struct sb_ring_header) == 128, "sb_ring_header must be 128 
 static_assert(sizeof(struct sb_rec_clock_sync) == 64, "sb_rec_clock_sync must be 64 bytes");
 static_assert(sizeof(struct sb_rec_idle_edge) == 64, "sb_rec_idle_edge must be 64 bytes");
 static_assert(sizeof(struct sb_rec_mux_req) == 64, "sb_rec_mux_req must be 64 bytes");
+static_assert(sizeof(struct sb_rec_tx_submit) == 64, "sb_rec_tx_submit must be 64 bytes");
 static_assert(sizeof(union sb_trace_rec) == 64, "sb_trace_rec must be 64 bytes");
 #endif
 
@@ -183,6 +199,7 @@ void mux_trace_on_close(struct mux_trace_worker *w, int fd);
 
 void mux_trace_on_recv(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t_enter);
 void mux_trace_on_send(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t_enter);
+void mux_trace_on_tx_submit(struct mux_trace_worker *w, uint64_t enter_ts, uint32_t submitted);
 
 void mux_trace_idle_enter(struct mux_trace_worker *w);
 void mux_trace_idle_exit(struct mux_trace_worker *w);
@@ -239,6 +256,10 @@ static inline void mux_trace_on_recv(struct mux_trace_worker *w, int fd, ssize_t
 static inline void mux_trace_on_send(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t_enter)
 {
     (void)w; (void)fd; (void)n; (void)t_enter;
+}
+static inline void mux_trace_on_tx_submit(struct mux_trace_worker *w, uint64_t enter_ts, uint32_t submitted)
+{
+    (void)w; (void)enter_ts; (void)submitted;
 }
 static inline void mux_trace_idle_enter(struct mux_trace_worker *w) { (void)w; }
 static inline void mux_trace_idle_exit(struct mux_trace_worker *w) { (void)w; }
