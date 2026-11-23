@@ -75,7 +75,7 @@ class LatencyTraceSession:
             check=True,
         )
 
-        mode = "linux" if self.stack == "linux" else ("afpacket" if self.stack == "gvisor" else "dpdk")
+        mode = "linux" if self.stack in ("linux", "epoll_uring") else ("afpacket" if self.stack == "gvisor" else "dpdk")
         argv = [
             self._tool("stackbench-ebpf-trace"),
             "--trace-dir", str(self.trace_dir),

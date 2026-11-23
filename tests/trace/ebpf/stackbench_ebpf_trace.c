@@ -257,6 +257,16 @@ static int ensure_dir(const char *path)
     return mkdir(path, 0755);
 }
 
+static void prefault_ring_pages(void *map, size_t len)
+{
+    long page_sz = sysconf(_SC_PAGESIZE);
+    size_t step = (page_sz > 0) ? (size_t)page_sz : 4096U;
+    volatile uint8_t *p = (volatile uint8_t *)map;
+    for (size_t off = 0; off < len; off += step) {
+        p[off] = 0;
+    }
+}
+
 static struct sb_trace_ctrl *open_or_create_ctrl(const char *trace_dir, int *fd_out)
 {
     char path[PATH_MAX];
@@ -282,10 +292,15 @@ static struct sb_trace_ctrl *open_or_create_ctrl(const char *trace_dir, int *fd_
             close(fd);
             return NULL;
         }
+        (void)posix_fallocate(fd, 0, (off_t)sizeof(struct sb_trace_ctrl));
     }
 
     void *mem = mmap(NULL, sizeof(struct sb_trace_ctrl), PROT_READ | PROT_WRITE,
-                     MAP_SHARED, fd, 0);
+                     MAP_SHARED | MAP_POPULATE, fd, 0);
+    if (mem == MAP_FAILED) {
+        mem = mmap(NULL, sizeof(struct sb_trace_ctrl), PROT_READ | PROT_WRITE,
+                   MAP_SHARED, fd, 0);
+    }
     if (mem == MAP_FAILED) {
         close(fd);
         return NULL;
@@ -332,17 +347,23 @@ static bool init_ring_writer(struct ring_writer *rw,
         close(fd);
         return false;
     }
+    (void)posix_fallocate(fd, 0, (off_t)map_size);
 
-    void *mem = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *mem = mmap(NULL, map_size, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_POPULATE, fd, 0);
+    if (mem == MAP_FAILED) {
+        mem = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    }
     if (mem == MAP_FAILED) {
         fprintf(stderr, "stackbench-ebpf-trace: mmap(%s) failed: %s\n", path, strerror(errno));
         close(fd);
         return false;
     }
 
+    prefault_ring_pages(mem, map_size);
+
     struct sb_ring_header *hdr = (struct sb_ring_header *)mem;
     memset(hdr, 0, sizeof(*hdr));
-    hdr->magic = SB_RING_MAGIC;
     hdr->version = SB_RING_VERSION;
     hdr->kind = SB_RING_EBPF;
     hdr->pid = pid;
@@ -357,6 +378,7 @@ static bool init_ring_writer(struct ring_writer *rw,
     if (driver_name && driver_name[0] != '\0') {
         snprintf(hdr->driver_name, sizeof(hdr->driver_name), "%s", driver_name);
     }
+    __atomic_store_n(&hdr->magic, SB_RING_MAGIC, __ATOMIC_RELEASE);
 
     rw->fd = fd;
     rw->map_size = map_size;

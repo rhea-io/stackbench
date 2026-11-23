@@ -50,6 +50,7 @@ SB_REC_MUX_REQ = 6
 SB_REC_EBPF_RX = 7
 SB_REC_EBPF_TX = 8
 SB_REC_EBPF_SCHED = 9
+SB_REC_TX_SUBMIT = 10
 
 SB_DELTA_NONE = 0xFFFFFFFF
 
@@ -93,6 +94,7 @@ REC_IDLE_EDGE_STRUCT = struct.Struct("<BBBBHHQIIII32s")
 REC_MUX_REQ_STRUCT = struct.Struct("<BBHIQIIIIIIHHIIIII")
 REC_EBPF_PKT_STRUCT = struct.Struct("<BBHIQQQIIHHII12s")
 REC_EBPF_SCHED_STRUCT = struct.Struct("<BBHIQIIQII24x")
+REC_TX_SUBMIT_STRUCT = struct.Struct("<BBHIQQII32s")
 
 assert CTRL_STRUCT.size == 64
 assert RING_HDR_STRUCT.size == 128
@@ -103,6 +105,7 @@ assert REC_IDLE_EDGE_STRUCT.size == 64
 assert REC_MUX_REQ_STRUCT.size == 64
 assert REC_EBPF_PKT_STRUCT.size == 64
 assert REC_EBPF_SCHED_STRUCT.size == 64
+assert REC_TX_SUBMIT_STRUCT.size == 64
 
 MAX_T0_SANITY_NS = 50_000_000  # 50 ms upper sanity bound for T1 - T0
 MAX_SKB_TS_DIFF_NS = 60_000_000_000  # 60 s tolerance for mono vs realtime check
@@ -271,6 +274,18 @@ class SchedRec:
     prev_state: int
     prev_tgid: int = 0
     next_tgid: int = 0
+
+
+@dataclass
+class TxSubmitRec:
+    ring_idx: int
+    pid: int
+    cpu: int
+    tid: int
+    enter_ts: int
+    exit_ts: int
+    worker_id: int
+    submitted: int
 
 
 @dataclass
@@ -766,6 +781,7 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
     list[IdleEdgeRec],
     list[MuxReqRec],
     list[SchedRec],
+    list[TxSubmitRec],
 ]:
     raw = path.read_bytes()
     if len(raw) < RING_HDR_STRUCT.size:
@@ -817,6 +833,7 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
     idle_edges: list[IdleEdgeRec] = []
     mux_reqs: list[MuxReqRec] = []
     sched_recs: list[SchedRec] = []
+    tx_submits: list[TxSubmitRec] = []
 
     mv = memoryview(raw)
     base = RING_HDR_STRUCT.size
@@ -1067,8 +1084,32 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
                     next_tgid=next_tgid,
                 )
             )
+        elif rtype == SB_REC_TX_SUBMIT:
+            (
+                _t,
+                _flags,
+                cpu,
+                rtid,
+                enter_ts,
+                exit_ts,
+                worker_id,
+                submitted,
+                _,
+            ) = REC_TX_SUBMIT_STRUCT.unpack_from(mv, off)
+            tx_submits.append(
+                TxSubmitRec(
+                    ring_idx=ring_idx,
+                    pid=pid,
+                    cpu=cpu,
+                    tid=rtid,
+                    enter_ts=enter_ts,
+                    exit_ts=exit_ts,
+                    worker_id=worker_id,
+                    submitted=submitted,
+                )
+            )
 
-    return hdr, clock_syncs, conn_isns, rx_pkts, tx_pkts, idle_edges, mux_reqs, sched_recs
+    return hdr, clock_syncs, conn_isns, rx_pkts, tx_pkts, idle_edges, mux_reqs, sched_recs, tx_submits
 
 
 # ============================================================================
@@ -1392,9 +1433,10 @@ def join_trace(
     all_idle_edges: list[IdleEdgeRec] = []
     all_mux_reqs: list[MuxReqRec] = []
     all_sched_recs: list[SchedRec] = []
+    all_tx_submits: list[TxSubmitRec] = []
 
     for ridx, rpath in enumerate(ring_paths):
-        hdr, cs, isns, rxs, txs, idles, muxs, scheds = read_ring_file(rpath, ridx)
+        hdr, cs, isns, rxs, txs, idles, muxs, scheds, tx_subs = read_ring_file(rpath, ridx)
         headers.append(hdr)
         all_clock_syncs.extend(cs)
         all_conn_isns.extend(isns)
@@ -1403,6 +1445,7 @@ def join_trace(
         all_idle_edges.extend(idles)
         all_mux_reqs.extend(muxs)
         all_sched_recs.extend(scheds)
+        all_tx_submits.extend(tx_subs)
 
     # 1. Build RDTSC -> CLOCK_MONOTONIC calibrators (per-ring, per-PID, global)
     ring_anchors: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
@@ -1584,6 +1627,23 @@ def join_trace(
     for e in all_idle_edges:
         cal = get_tsc_cal(e.ring_idx, e.pid)
         e.mono_ns = cal.to_mono_ns(e.raw_ts)
+
+    _tx_sub_pw_raw: dict[tuple[int, int], list[Interval]] = defaultdict(list)
+    _tx_sub_tid_raw: dict[int, list[Interval]] = defaultdict(list)
+    for rec in all_tx_submits:
+        cal = get_tsc_cal(rec.ring_idx, rec.pid)
+        lo = cal.to_mono_ns(rec.enter_ts)
+        hi = cal.to_mono_ns(rec.exit_ts)
+        if hi > lo:
+            _tx_sub_pw_raw[(rec.pid, rec.worker_id)].append((lo, hi))
+            if rec.tid != 0:
+                _tx_sub_tid_raw[rec.tid].append((lo, hi))
+    tx_submit_by_pw: dict[tuple[int, int], list[Interval]] = {
+        k: merge_intervals(v) for k, v in _tx_sub_pw_raw.items()
+    }
+    tx_submit_by_tid: dict[int, list[Interval]] = {
+        k: merge_intervals(v) for k, v in _tx_sub_tid_raw.items()
+    }
 
     # 5. Build CONN_ISN lookup maps (exact SYN/SYN-ACK preferred over linux_rx/tx_base)
     rx_isn_4t: dict[tuple[int, int, int, int], tuple[int, int]] = {}  # -> (priority, base_seq)
@@ -1840,6 +1900,7 @@ def join_trace(
         return merge_intervals(ivs)
 
     conservation_max_err_ns = 0
+    claimed_kernel_exec_by_cpu: dict[int, list[Interval]] = defaultdict(list)
 
     for w_key, w_reqs in reqs_by_worker.items():
         # Count matched requests per (port, queue, burst_t1) chunk so TCP-coalesced
@@ -1867,6 +1928,7 @@ def join_trace(
         preempt_queried_by_key: dict[tuple[int, int, int], list[Interval]] = defaultdict(list)
         rtc_preempt_queried_by_key: dict[tuple[int, int, int], list[Interval]] = defaultdict(list)
         mux_idle_pw = mux_idle_by_pw.get(w_key)
+        tx_sub_pw = tx_submit_by_pw.get(w_key)
 
         for idx, r in enumerate(w_reqs):
             t_start = r.t_start
@@ -1950,7 +2012,13 @@ def join_trace(
                 and r.mux.tid != 0
             )
             if is_linux and r.t2 > r.t1:
-                rx_exec = subtract_intervals(slice_intervals(rem, r.t1, r.t2), worker_busy_acc)
+                rx_cand = subtract_intervals(slice_intervals(rem, r.t1, r.t2), all_worker_user_exec)
+                rx_claimed = claimed_kernel_exec_by_cpu.get(r.rx_pkt.cpu)
+                if rx_cand and rx_claimed:
+                    rx_cand = subtract_intervals(rx_cand, rx_claimed)
+                if rx_cand:
+                    rx_exec = rx_cand
+                    extend_merged_intervals(claimed_kernel_exec_by_cpu[r.rx_pkt.cpu], rx_exec)
             elif is_same_thread_rtc:
                 rtc_parts: list[Interval] = []
                 # Telescope multi-chunk drive() calls (e.g. ntcp RX_BURST_LEN=8 inside
@@ -1981,24 +2049,32 @@ def join_trace(
                         rtc_parts.extend(slice_intervals(rem, r.t3, r.t4_enter))
                 rx_exec = merge_intervals(rtc_parts) if rtc_parts else []
 
+            tx_sub_full = tx_sub_pw or tx_submit_by_tid.get(r.mux.tid) or []
+            has_tx_submit = len(tx_sub_full) > 0
             sync_tx_exec: list[Interval] = []
             if (
                 is_linux
-                and (headers[r.mux.ring_idx].driver_name == "epoll_uring" or stack == "epoll_uring")
+                and (has_tx_submit or headers[r.mux.ring_idx].driver_name == "epoll_uring" or stack == "epoll_uring")
                 and t6 > r.t5_exit
                 and r.tx_pkt.tid == r.mux.tid
                 and r.mux.tid != 0
             ):
                 tx_cand = slice_intervals(rem, r.t5_exit, t6)
+                if tx_cand and has_tx_submit:
+                    tx_cand = intersect_intervals(tx_cand, slice_intervals(tx_sub_full, r.t5_exit, t6))
                 if tx_cand and all_worker_user_exec:
                     tx_cand = subtract_intervals(tx_cand, all_worker_user_exec)
                 if tx_cand and claimed_sync_tx_acc:
                     tx_cand = subtract_intervals(tx_cand, claimed_sync_tx_acc)
+                tx_kern_claimed = claimed_kernel_exec_by_cpu.get(r.tx_pkt.cpu)
+                if tx_cand and tx_kern_claimed:
+                    tx_cand = subtract_intervals(tx_cand, tx_kern_claimed)
                 if tx_cand and mux_idle_full:
                     tx_cand = subtract_intervals(tx_cand, mux_idle_full)
                 if tx_cand:
                     sync_tx_exec = tx_cand
                     extend_merged_intervals(claimed_sync_tx_acc, sync_tx_exec)
+                    extend_merged_intervals(claimed_kernel_exec_by_cpu[r.tx_pkt.cpu], sync_tx_exec)
 
             exec_ivs = union_intervals(exec_tail, rx_exec, sync_tx_exec)
             rem_wait = subtract_intervals(rem, exec_ivs)

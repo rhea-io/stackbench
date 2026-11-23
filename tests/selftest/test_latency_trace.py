@@ -347,6 +347,29 @@ def rec_ebpf_sched(
     )
 
 
+def rec_tx_submit(
+    *,
+    cpu: int,
+    tid: int,
+    enter_ts: int,
+    exit_ts: int,
+    worker_id: int,
+    submitted: int,
+    flags: int = 0,
+) -> bytes:
+    return join.REC_TX_SUBMIT_STRUCT.pack(
+        join.SB_REC_TX_SUBMIT,
+        flags,
+        cpu,
+        tid,
+        enter_ts,
+        exit_ts,
+        worker_id,
+        submitted,
+        b"\x00" * 32,
+    )
+
+
 def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
     """Validate required JSON schema fields and 5-bucket conservation invariants."""
     for top_key in ("metadata", "stages_ns", "buckets_ns", "waterfalls"):
@@ -2456,6 +2479,164 @@ class LatencyTraceTest(unittest.TestCase):
             total_worker_cpu_wall_ns = (t6_list[-1] - t4e) - preempt_ns
             self.assertLessEqual(total_exec_ns, total_rx_cpu_ns + total_worker_cpu_wall_ns)
             self.assertEqual(total_exec_ns - total_rx_cpu_ns, total_worker_cpu_wall_ns)
+
+    def test_5l_tx_submit_bracket_and_rx_disjointness(self) -> None:
+        """SB_REC_TX_SUBMIT auto-detection (independent of --stack / driver_name),
+        pre-submit batching gap attributed to queue (not exec), disjoint sync TX slices,
+        and per-CPU claimed_rx_exec disjointness for overlapping [t1, t2)."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t5l_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 99_000_000_000
+            mono_end = mono_base + 50_000_000
+            tsc = lambda m: 2 * m
+            cli, srv = ip4("10.99.0.2"), ip4("10.99.0.1")
+            sport = 2117
+            worker_pid = 8600
+            worker_tid = 8601
+            cpu = 2
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+            (tdir / "ebpf_meta.json").write_text(
+                json.dumps(
+                    {
+                        "mode": "linux",
+                        "pid": 8690,
+                        "iface": "enp3s0f0",
+                        "driver_name": "ixgbe",
+                        "hw_rx_ts": False,
+                        "phc_index": -1,
+                        "phc_sync": [],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            # Two requests with overlapping RX [t1, t2) on the same CPU:
+            # r1: [0, 400), r2: [200, 600) -> overlap [200, 400) must not be double-counted.
+            t1_1 = mono_base + 5_000_000
+            t2_1 = t1_1 + 400
+            t1_2 = t1_1 + 200
+            t2_2 = t1_1 + 600
+
+            t3 = t1_1 + 1_000
+            t4e = t3 + 500
+            t4x = t4e + 50
+            t5x_1 = t4e + 1_000
+            t5e_1 = t5x_1 - 30
+            t5x_2 = t5x_1 + 1_000
+            t5e_2 = t5x_2 - 30
+
+            # 5 us pre-submit batching gap after r1.t5_exit (4 us after r2.t5_exit)
+            submit_enter = t5x_1 + 5_000
+            t6_1 = submit_enter + 400
+            t6_2 = t6_1 + 500
+            submit_exit = t6_2 + 100
+
+            ebpf_recs: list[bytes] = []
+            mux_recs: list[bytes] = [
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_ENTER, cpu=cpu, ts=tsc(mono_base + 1_000_000), tid=worker_tid, port_or_worker=0),
+                rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_EXIT, cpu=cpu, ts=tsc(t3), tid=worker_tid, port_or_worker=0),
+            ]
+
+            reqs_spec = [
+                (59000, 100_000, 200_000, t1_1, t2_1, t5e_1, t5x_1, t6_1),
+                (59001, 101_000, 201_000, t1_2, t2_2, t5e_2, t5x_2, t6_2),
+            ]
+            for cport, cli_isn, srv_isn, t1, t2, t5e, t5x, t6 in reqs_spec:
+                ebpf_recs.append(
+                    rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=cpu, tid=0, ts=mono_base + 100, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn)
+                )
+                ebpf_recs.append(
+                    rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=cpu, tid=worker_tid, ts=mono_base + 200, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn)
+                )
+                ebpf_recs.append(
+                    rec_ebpf_pkt(is_rx=True, flags=join.SB_EBPF_FLAG_HAS_T1_SW, cpu=cpu, tid=0, t2_or_t6_mono_ns=t2, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=t1, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn, payload_len=64)
+                )
+                ebpf_recs.append(
+                    rec_ebpf_pkt(is_rx=False, flags=0, cpu=cpu, tid=worker_tid, t2_or_t6_mono_ns=t6, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn, payload_len=64)
+                )
+                mux_recs.append(
+                    rec_mux_req(
+                        cpu=cpu,
+                        tid=worker_tid,
+                        t5_send_exit=tsc(t5x),
+                        dt3_epoll_ret=tsc(t5x) - tsc(t3),
+                        dt4_recv_enter=tsc(t5x) - tsc(t4e),
+                        dt4_recv_exit=tsc(t5x) - tsc(t4x),
+                        dt5_send_enter=tsc(t5x) - tsc(t5e),
+                        cli_ip=cli,
+                        srv_ip=srv,
+                        cli_port=cport,
+                        srv_port=sport,
+                        rx_bytes_end=64,
+                        tx_bytes_end=64,
+                        rx_len=64,
+                        tx_len=64,
+                        worker_id=0,
+                        has_t3=True,
+                    )
+                )
+
+            mux_recs.append(
+                rec_tx_submit(
+                    cpu=cpu,
+                    tid=worker_tid,
+                    enter_ts=tsc(submit_enter),
+                    exit_ts=tsc(submit_exit),
+                    worker_id=0,
+                    submitted=2,
+                )
+            )
+            mux_recs.append(
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end))
+            )
+
+            write_ring_file(tdir / "ebpf_8690.ring", kind=join.SB_RING_EBPF, pid=8690, tid=8690, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="ixgbe", records=ebpf_recs)
+            # Use driver_name="linux" + stack="linux" to prove SB_REC_TX_SUBMIT auto-detection
+            # works completely independent of --stack and driver_name!
+            write_ring_file(tdir / "mux_8600_w0.ring", kind=join.SB_RING_MUX, pid=worker_pid, tid=worker_tid, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="linux", records=mux_recs)
+
+            report = join.join_trace(tdir, stack="linux", waterfalls_k=2)
+            validate_report_schema(self, report)
+
+            meta = report["metadata"]
+            self.assertEqual(meta["matched_requests"], 2)
+            self.assertEqual(meta["conservation_max_err_ns"], 0)
+
+            wf_by_id = {w["request_id"]: w for w in report["waterfalls"]}
+            w1, w2 = wf_by_id[0], wf_by_id[1]
+            b1, b2 = w1["buckets_ns"], w2["buckets_ns"]
+
+            self.assertEqual(sum(b1.values()), t6_1 - t1_1)
+            self.assertEqual(sum(b2.values()), t6_2 - t1_2)
+
+            # r1: rx_exec=[t1_1, t2_1)=400 + user_exec=[t4e, t5x_1)=1000 + sync_tx=[submit_enter, t6_1)=400
+            # Pre-submit batching gap [r1.t5_exit, submit_enter)=5000 goes strictly to queue (NOT exec).
+            self.assertEqual(b1["exec"], 400 + 1_000 + 400)
+            self.assertEqual(b1["notify_sync"], t4e - t2_1)
+            self.assertEqual(b1["queue"], submit_enter - t5x_1)
+            self.assertEqual(b1["preempt_direct"], 0)
+            self.assertEqual(b1["preempt_indirect"], 0)
+
+            # r2: rx_exec=[t2_1, t2_2)=200 (overlap [t1_2, t2_1)=200 goes to queue!)
+            #     + user_exec=[t5x_1, t5x_2)=1000
+            #     + sync_tx=[t6_1, t6_2)=500 ([submit_enter, t6_1)=400 goes to queue!)
+            self.assertEqual(b2["exec"], 200 + 1_000 + 500)
+            self.assertEqual(b2["notify_sync"], t4e - t2_2)
+            self.assertEqual(
+                b2["queue"],
+                (t2_1 - t1_2) + (t5x_1 - t4e) + (submit_enter - t5x_2) + (t6_1 - submit_enter),
+            )
+            self.assertEqual(b2["preempt_direct"], 0)
+            self.assertEqual(b2["preempt_indirect"], 0)
+
+            # Total attributed exec across both requests must not exceed active CPU time:
+            # union RX softirq (600) + user exec (2000) + TX submit up to t6_2 (900) = 3500 ns.
+            total_active_cpu_ns = (t2_2 - t1_1) + (t5x_2 - t4e) + (t6_2 - submit_enter)
+            self.assertLessEqual(b1["exec"] + b2["exec"], total_active_cpu_ns)
+            self.assertEqual(b1["exec"] + b2["exec"], total_active_cpu_ns)
 
     def test_5k_scale_15k_requests_c500_performance(self) -> None:
         """Scale/performance regression test: N=15,000 requests, C=500 overlapping in-flight
