@@ -1,0 +1,81 @@
+diff -ruN a/lib/ethdev/meson.build b/lib/ethdev/meson.build
+--- a/lib/ethdev/meson.build
++++ b/lib/ethdev/meson.build
+@@ -18,6 +18,7 @@
+         'sff_8079.c',
+         'sff_8472.c',
+         'sff_8636.c',
++        'stackbench_trace.c',
+ )
+ 
+ headers = files(
+diff -ruN a/lib/ethdev/rte_ethdev.c b/lib/ethdev/rte_ethdev.c
+--- a/lib/ethdev/rte_ethdev.c
++++ b/lib/ethdev/rte_ethdev.c
+@@ -36,6 +36,7 @@
+ #include "ethdev_private.h"
+ #include "ethdev_trace.h"
+ #include "sff_telemetry.h"
++#include "stackbench_trace.h"
+ 
+ #define ETH_XSTATS_ITER_NUM	0x100
+ 
+@@ -1318,10 +1319,9 @@
+ 	return 0;
+ }
+ 
+-RTE_EXPORT_SYMBOL(rte_eth_dev_configure)
+-int
+-rte_eth_dev_configure(uint16_t port_id, uint16_t nb_rx_q, uint16_t nb_tx_q,
+-		      const struct rte_eth_conf *dev_conf)
++static int
++rte_eth_dev_configure_impl(uint16_t port_id, uint16_t nb_rx_q, uint16_t nb_tx_q,
++			   const struct rte_eth_conf *dev_conf)
+ {
+ 	enum rte_eth_hash_function algorithm;
+ 	struct rte_eth_dev *dev;
+@@ -1652,6 +1652,29 @@
+ 	return ret;
+ }
+ 
++RTE_EXPORT_SYMBOL(rte_eth_dev_configure)
++int
++rte_eth_dev_configure(uint16_t port_id, uint16_t nb_rx_q, uint16_t nb_tx_q,
++		      const struct rte_eth_conf *dev_conf)
++{
++	struct rte_eth_conf sb_conf;
++	int added_rx_ts = 0;
++	int ret;
++
++	if (dev_conf != NULL &&
++	    stackbench_trace_prepare_conf(port_id, dev_conf, &sb_conf,
++					  &added_rx_ts)) {
++		ret = rte_eth_dev_configure_impl(port_id, nb_rx_q, nb_tx_q,
++						 &sb_conf);
++		if (ret < 0 && added_rx_ts)
++			ret = rte_eth_dev_configure_impl(port_id, nb_rx_q,
++							 nb_tx_q, dev_conf);
++		return ret;
++	}
++
++	return rte_eth_dev_configure_impl(port_id, nb_rx_q, nb_tx_q, dev_conf);
++}
++
+ static void
+ eth_dev_mac_restore(struct rte_eth_dev *dev,
+ 			struct rte_eth_dev_info *dev_info)
+@@ -1824,10 +1847,12 @@
+ 		eth_dev_mac_restore(dev, &dev_info);
+ 
+ 	diag = dev->dev_ops->dev_start(dev);
+-	if (diag == 0)
++	if (diag == 0) {
+ 		dev->data->dev_started = 1;
+-	else
++		stackbench_trace_on_start(port_id);
++	} else {
+ 		return eth_err(port_id, diag);
++	}
+ 
+ 	ret = eth_dev_config_restore(dev, &dev_info, restore_flags, port_id);
+ 	if (ret != 0) {

@@ -3,13 +3,17 @@
           , dpdk_option ? ""
           , sanitizer ? ""
           , compiler ? "gcc"
+          , latency_trace ? false
           }:
 let
   profilingOption = if profiling then "ON" else "OFF";
   dpdk_configure_script = pkgs.stdenv.mkDerivation {
     pname = "dpdk-configure-script";
     version = "0.1.0";
-    src = ./.;
+    src = pkgs.lib.fileset.toSource {
+      root = ./.;
+      fileset = ./configure_dpdk.sh;
+    };
     installPhase = ''
       mkdir -p $out/bin
       cp ./configure_dpdk.sh $out/bin/configure_dpdk.sh
@@ -29,7 +33,7 @@ let
     source = "meson -Dbuildtype=${{ Release = "release"; RelWithDebInfo = "debugoptimized"; }.${build_type} or "debug"} (deps/libs/dpdk)";
   };
 in
-selectedStdenv.mkDerivation {
+selectedStdenv.mkDerivation ({
   name = "dpdk";
   src = pkgs.fetchFromGitHub {
     repo = "dpdk";
@@ -46,7 +50,7 @@ selectedStdenv.mkDerivation {
     ./patches/packed-indirect-id.patch
     ./patches/vfio-user-map-capacity.patch
     ./patches/mlx5-rx-mempool-range.patch
-  ];
+  ] ++ pkgs.lib.optional latency_trace ./patches/stackbench-latency-trace.patch;
 
   # disable all hardening and enable native binary for performance benchmarking
   NIX_ENFORCE_NO_NATIVE = 0;
@@ -93,4 +97,9 @@ selectedStdenv.mkDerivation {
   installPhase = ''
     meson install -C $(pwd)/build
   '';
-}
+} // pkgs.lib.optionalAttrs latency_trace {
+  postPatch = ''
+    install -m 644 ${./trace/stackbench_trace.h} lib/ethdev/stackbench_trace.h
+    install -m 644 ${./trace/stackbench_trace.c} lib/ethdev/stackbench_trace.c
+  '';
+})
