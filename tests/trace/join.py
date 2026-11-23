@@ -1663,6 +1663,16 @@ def join_trace(
     for w_reqs in reqs_by_worker.values():
         w_reqs.sort(key=lambda r: (r.t4_enter, r.t6))
 
+    # Sorted unique DPDK RX burst timestamps per (port_id, queue_id), including
+    # ACK-only/unmatched bursts, so multi-chunk RTC drive() calls telescope cleanly.
+    dpdk_rx_burst_ts_by_pq: dict[tuple[int, int], list[int]] = {}
+    _tmp_burst_ts: dict[tuple[int, int], set[int]] = defaultdict(set)
+    for p in all_rx_pkts:
+        if p.source == "dpdk":
+            _tmp_burst_ts[(p.port_id, p.queue_id)].add(p.t1_mono_ns)
+    for pq, ts_set in _tmp_burst_ts.items():
+        dpdk_rx_burst_ts_by_pq[pq] = sorted(ts_set)
+
     # Precompute preemption intervals per request's serving tid/cpus
     def req_preempt_ivs(r: MatchedRequest, lo: int, hi: int) -> list[Interval]:
         ivs: list[Interval] = []
@@ -1702,13 +1712,12 @@ def join_trace(
     conservation_max_err_ns = 0
 
     for w_key, w_reqs in reqs_by_worker.items():
-        # Count how many matched requests share each raw epoll_wait return (t3),
-        # so multi-rx_burst or coalesced Network::drive() batches on same-thread
-        # RTC stacks (ntcp) never double-count wall-clock time across requests.
-        t3_raw_counts: dict[int, int] = defaultdict(int)
+        # Count matched requests per (port, queue, burst_t1) chunk so TCP-coalesced
+        # multi-request packets never double-count wall-clock time within a chunk.
+        chunk_req_counts: dict[tuple[int, int, int], int] = defaultdict(int)
         for req in w_reqs:
-            if req.t3 is not None and req.mux.dt3_epoll_ret != SB_DELTA_NONE:
-                t3_raw_counts[req.mux.t5_send_exit_raw - req.mux.dt3_epoll_ret] += 1
+            if req.source == "dpdk":
+                chunk_req_counts[(req.rx_pkt.port_id, req.rx_pkt.queue_id, req.rx_pkt.t1_mono_ns)] += 1
 
         # Maintain active preceding requests whose t5_exit > current t_start
         for idx, r in enumerate(w_reqs):
@@ -1833,17 +1842,23 @@ def join_trace(
                 )
             elif is_same_thread_rtc:
                 rtc_parts: list[Interval] = []
-                if rtc_burst_end > r.t2:
+                # Telescope multi-chunk drive() calls (e.g. ntcp RX_BURST_LEN=8 inside
+                # WORK_BUDGET=64): chunk c is processed strictly in [t2_c, t2_{c+1}),
+                # while [t2_{c+1}, rtc_burst_end) is intra-drive queueing behind later chunks.
+                pq_ts = dpdk_rx_burst_ts_by_pq.get((r.rx_pkt.port_id, r.rx_pkt.queue_id), ())
+                next_idx = bisect_right(pq_ts, r.t2)
+                rtc_chunk_end = rtc_burst_end
+                if next_idx < len(pq_ts) and pq_ts[next_idx] < rtc_chunk_end:
+                    rtc_chunk_end = pq_ts[next_idx]
+                if rtc_chunk_end > r.t2:
                     rtc_rx_free = subtract_intervals(
-                        intersect_intervals(rem, [(r.t2, rtc_burst_end)]),
+                        intersect_intervals(rem, [(r.t2, rtc_chunk_end)]),
                         prev_busy,
                     )
-                    n_t3 = (
-                        t3_raw_counts.get(r.mux.t5_send_exit_raw - r.mux.dt3_epoll_ret, 1)
-                        if r.t3 is not None and r.mux.dt3_epoll_ret != SB_DELTA_NONE
-                        else 1
+                    n_chunk = chunk_req_counts.get(
+                        (r.rx_pkt.port_id, r.rx_pkt.queue_id, r.rx_pkt.t1_mono_ns), 1
                     )
-                    batch_len = max(1, r.rx_pkt.batch_len, n_t3)
+                    batch_len = max(1, r.rx_pkt.batch_len, n_chunk)
                     free_len = total_interval_len(rtc_rx_free)
                     if free_len > 0:
                         rtc_parts.extend(take_interval_prefix(rtc_rx_free, free_len // batch_len))

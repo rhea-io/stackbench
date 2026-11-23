@@ -1790,10 +1790,13 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(wf["buckets_ns"]["exec"], 3_000 + 200 + (t6 - t4e))
             self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
 
-            # Second epoll_wait batch (2 reqs sharing b2_t3): denom=2 -> RX exec <= 6,000 ns total (3,000 + 2,000 = 5,000)
+            # Second epoll_wait batch: chunk 1 at b2_t1a processed in [b2_t1a, b2_t1b) = 2,000 ns
+            # (with [b2_t1b, b2_t3) = 4,000 ns intra-drive queue), chunk 2 at b2_t1b processed in
+            # [b2_t1b, b2_t3) = 4,000 ns -> exact telescoping sum 2,000 + 4,000 == 6,000 ns!
             w1, w2 = wf_by_id[1], wf_by_id[2]
-            self.assertEqual(w1["buckets_ns"]["exec"], (6_000 // 2) + 100 + (b2_r1_t6 - b2_r1_t4e))
-            self.assertEqual(w2["buckets_ns"]["exec"], (4_000 // 2) + (b2_r2_t6 - b2_r2_t4e))
+            self.assertEqual(w1["buckets_ns"]["exec"], 2_000 + 100 + (b2_r1_t6 - b2_r1_t4e))
+            self.assertEqual(w1["buckets_ns"]["queue"], 4_000)
+            self.assertEqual(w2["buckets_ns"]["exec"], 4_000 + (b2_r2_t6 - b2_r2_t4e))
             self.assertEqual(w1["buckets_ns"]["notify_sync"], 0)
             self.assertEqual(w2["buckets_ns"]["notify_sync"], 0)
 
