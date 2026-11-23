@@ -710,9 +710,9 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(w0["stages_ns"]["t5_enter_to_t5_exit"], 500)
             self.assertEqual(w0["stages_ns"]["t5_exit_to_t6"], 1_100)
             self.assertEqual(w0["buckets_ns"], {
-                "exec": 6_000,
+                "exec": 4_900,
                 "notify_sync": 1_500,
-                "queue": 0,
+                "queue": 1_100,
                 "preempt_direct": 0,
                 "preempt_indirect": 0,
             })
@@ -1090,7 +1090,8 @@ class LatencyTraceTest(unittest.TestCase):
             wf = report["waterfalls"][0]
             self.assertNotIn("t0_to_t1", wf["stages_ns"])
             self.assertEqual(wf["total_ns"], t6 - t1)
-            self.assertEqual(wf["buckets_ns"]["exec"], (t6 - t1))
+            self.assertEqual(wf["buckets_ns"]["exec"], (t5x - t1))
+            self.assertEqual(wf["buckets_ns"]["queue"], (t6 - t5x))
             self.assertEqual(wf["buckets_ns"]["notify_sync"], 0)
             self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
 
@@ -1367,9 +1368,9 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(
                 w0["buckets_ns"],
                 {
-                    "exec": 7_600,
+                    "exec": 7_000,
                     "notify_sync": 2_200,
-                    "queue": 0,
+                    "queue": 600,
                     "preempt_direct": 4_200,
                     "preempt_indirect": 0,
                 },
@@ -1382,9 +1383,9 @@ class LatencyTraceTest(unittest.TestCase):
             # All 5 buckets are non-zero on R1 and sum identically to T6 - T0!
             self.assertEqual(w1["buckets_ns"]["preempt_indirect"], 4_200)
             self.assertEqual(w1["buckets_ns"]["preempt_direct"], 500)
-            self.assertEqual(w1["buckets_ns"]["exec"], (r1_t6 - r1_t4e) - 500)
+            self.assertEqual(w1["buckets_ns"]["exec"], (r1_t5x - r1_t4e) - 500)
             self.assertEqual(w1["buckets_ns"]["notify_sync"], 300)  # [r1_t3, r1_t4e)
-            self.assertEqual(w1["buckets_ns"]["queue"], 6_300 + 200)  # R0 exec overlap + [r0_t6, r1_t3)
+            self.assertEqual(w1["buckets_ns"]["queue"], (6_300 + 200) + (r1_t6 - r1_t5x))
             self.assertEqual(sum(w1["buckets_ns"].values()), expected_r1_total)
 
     def test_5_linux_ebpf_ixgbe_without_t0(self) -> None:
@@ -1517,7 +1518,8 @@ class LatencyTraceTest(unittest.TestCase):
 
             wf = report["waterfalls"][0]
             self.assertEqual(wf["total_ns"], t6 - t1)
-            self.assertEqual(wf["buckets_ns"]["exec"], (t2 - t1) + (t6 - t4e))
+            self.assertEqual(wf["buckets_ns"]["exec"], (t2 - t1) + (t5x - t4e))
+            self.assertEqual(wf["buckets_ns"]["queue"], (t6 - t5x))
             self.assertEqual(wf["buckets_ns"]["notify_sync"], (t4e - t2))
             self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
 
@@ -1745,6 +1747,68 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(wf["buckets_ns"]["notify_sync"], 0)
             self.assertEqual(wf["buckets_ns"]["queue"], 9_000)  # 3/4 of 12,000 ns burst
             self.assertEqual(wf["buckets_ns"]["exec"], 3_000 + 200 + (t6 - t4e))
+            self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
+
+    def test_5e_deferred_tx_post_t5_exit_goes_to_queue(self) -> None:
+        """Deferred TX (Caladan iokerneld backlog / ntcp autocorking where t6 > t5_exit) attributes [t5_exit, t6) to queue, never exec."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t5e_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 80_000_000_000
+            mono_end = mono_base + 100_000_000
+            tsc = lambda m: 2 * m
+            cli, srv = ip4("10.80.0.2"), ip4("10.80.0.1")
+            cport, sport = 55000, 2117
+            cli_isn, srv_isn = 30_000, 40_000
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+
+            # Caladan worker runs [t4e, t5x] = 865 ns, then iokerneld TX queue adds 50,000 ns ([t5x, t6]).
+            t1 = mono_base + 1_000_000
+            t3 = t1 + 1_000
+            t4e = t3 + 100
+            t4x = t4e + 111
+            t5e = t4x + 544
+            t5x = t5e + 210
+            t6 = t5x + 50_000
+
+            dpdk_rx_recs = [
+                rec_clock_sync(flags=0, cpu=2, tid=8001, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=2, tid=8001, ts=tsc(mono_base + 100), cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn),
+                rec_dpdk_pkt(is_rx=True, flags=0, cpu=2, tid=8001, rdtsc=tsc(t1), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn, payload_len=64),
+                rec_clock_sync(flags=0, cpu=2, tid=8001, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end)),
+            ]
+            dpdk_tx_recs = [
+                rec_clock_sync(flags=0, cpu=2, tid=8001, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=2, tid=8001, ts=tsc(mono_base + 100), cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
+                rec_dpdk_pkt(is_rx=False, flags=0, cpu=2, tid=8001, rdtsc=tsc(t6), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn, payload_len=64),
+                rec_clock_sync(flags=0, cpu=2, tid=8001, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end)),
+            ]
+            mux_recs = [
+                rec_clock_sync(flags=0, cpu=4, tid=8002, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_mux_req(
+                    cpu=4, tid=8002, t5_send_exit=tsc(t5x),
+                    dt3_epoll_ret=tsc(t5x) - tsc(t3),
+                    dt4_recv_enter=tsc(t5x) - tsc(t4e),
+                    dt4_recv_exit=tsc(t5x) - tsc(t4x),
+                    dt5_send_enter=tsc(t5x) - tsc(t5e),
+                    cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                    rx_bytes_end=64, tx_bytes_end=64, rx_len=64, tx_len=64,
+                    worker_id=0, has_t3=True,
+                ),
+                rec_clock_sync(flags=0, cpu=4, tid=8002, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end)),
+            ]
+
+            write_ring_file(tdir / "dpdk_8000_rx_p0_q0.ring", kind=join.SB_RING_DPDK_RX, pid=8000, tid=8001, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="net_ixgbe", records=dpdk_rx_recs)
+            write_ring_file(tdir / "dpdk_8000_tx_p0_q0.ring", kind=join.SB_RING_DPDK_TX, pid=8000, tid=8001, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="net_ixgbe", records=dpdk_tx_recs)
+            write_ring_file(tdir / "mux_8001_w0.ring", kind=join.SB_RING_MUX, pid=8001, tid=8002, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="caladan", records=mux_recs)
+
+            report = join.join_trace(tdir, stack="caladan", waterfalls_k=5)
+            validate_report_schema(self, report)
+
+            wf = report["waterfalls"][0]
+            self.assertEqual(wf["buckets_ns"]["exec"], 865)          # strictly [t4e, t5x]
+            self.assertEqual(wf["buckets_ns"]["queue"], 50_000)      # [t5x, t6] TX queue in iokerneld
+            self.assertEqual(wf["buckets_ns"]["notify_sync"], 1_100) # [t1, t4e]
             self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
 
     def test_6_cli_ctrl_and_join_end_to_end(self) -> None:

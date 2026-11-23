@@ -1699,7 +1699,9 @@ def join_trace(
                 j = idx - 1
                 while j >= 0:
                     p = w_reqs[j]
-                    p_busy_end = max(p.t6, p.t5_exit)
+                    # Worker thread finishes serving `p` at `p.t5_exit` (even if
+                    # deferred/corked/split-process TX completes later at p.t6).
+                    p_busy_end = p.t5_exit
                     if p_busy_end <= t_start:
                         # Earlier requests with even earlier t4_enter might still have longer busy span,
                         # stop after a modest lookback if well before t_start
@@ -1763,7 +1765,12 @@ def join_trace(
             mux_idle = slice_intervals(mux_idle_full, t_start, r.t4_enter)
             wake_ivs = slice_intervals(wakeup_by_tid.get(r.mux.tid, []), t_start, r.t4_enter)
 
-            # Bucket 3: exec ([T4_enter, T6) + non-queued RX stack execution)
+            # Bucket 3: exec ([T4_enter, min(T6, T5_exit)) + non-queued RX stack execution)
+            # - Stopping exec at min(T6, T5_exit) handles both inline synchronous TX
+            #   (T6 <= T5_exit: exec ends at NIC submit T6) and deferred/corked/split-
+            #   process TX (T6 > T5_exit: worker already returned from send() at T5_exit,
+            #   so [T5_exit, T6) is TX queueing in iokerneld/cork/qdisc, not worker exec,
+            #   enforcing the 1-core ceiling E[exec] <= 1 / RPS).
             # - On Linux: [T1, T2) is kernel softirq/TCP RX stack execution while the
             #   mux worker may still sleep in epoll_wait (mux_idle), so mux_idle must
             #   NOT mask kernel RX execution.
@@ -1773,7 +1780,8 @@ def join_trace(
             #   notification. For a burst of B packets, 1/B of [T2, T3) is this
             #   request's RX exec and (B-1)/B is intra-burst queueing; when not queued
             #   behind preceding requests, [T3, T4_enter) is userspace epoll dispatch.
-            exec_tail = intersect_intervals(rem, [(r.t4_enter, t6)]) if t6 > r.t4_enter else []
+            exec_end = min(t6, r.t5_exit)
+            exec_tail = intersect_intervals(rem, [(r.t4_enter, exec_end)]) if exec_end > r.t4_enter else []
             rx_exec: list[Interval] = []
             is_linux = (r.source == "ebpf")
             is_same_thread_rtc = (
