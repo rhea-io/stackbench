@@ -1702,7 +1702,15 @@ def join_trace(
     conservation_max_err_ns = 0
 
     for w_key, w_reqs in reqs_by_worker.items():
-        # Maintain active preceding requests whose t6 > current t_start
+        # Count how many matched requests share each raw epoll_wait return (t3),
+        # so multi-rx_burst or coalesced Network::drive() batches on same-thread
+        # RTC stacks (ntcp) never double-count wall-clock time across requests.
+        t3_raw_counts: dict[int, int] = defaultdict(int)
+        for req in w_reqs:
+            if req.t3 is not None and req.mux.dt3_epoll_ret != SB_DELTA_NONE:
+                t3_raw_counts[req.mux.t5_send_exit_raw - req.mux.dt3_epoll_ret] += 1
+
+        # Maintain active preceding requests whose t5_exit > current t_start
         for idx, r in enumerate(w_reqs):
             t_start = r.t_start
             t6 = r.t6
@@ -1830,7 +1838,12 @@ def join_trace(
                         intersect_intervals(rem, [(r.t2, rtc_burst_end)]),
                         prev_busy,
                     )
-                    batch_len = max(1, r.rx_pkt.batch_len)
+                    n_t3 = (
+                        t3_raw_counts.get(r.mux.t5_send_exit_raw - r.mux.dt3_epoll_ret, 1)
+                        if r.t3 is not None and r.mux.dt3_epoll_ret != SB_DELTA_NONE
+                        else 1
+                    )
+                    batch_len = max(1, r.rx_pkt.batch_len, n_t3)
                     free_len = total_interval_len(rtc_rx_free)
                     if free_len > 0:
                         rtc_parts.extend(take_interval_prefix(rtc_rx_free, free_len // batch_len))

@@ -1701,6 +1701,8 @@ class LatencyTraceTest(unittest.TestCase):
 
             # Burst of B=4 packets pulled in one rte_eth_rx_burst at t1; Network::drive() takes 12,000 ns
             # -> 3,000 ns (1/4) RX exec + 9,000 ns (3/4) intra-burst queue, and 0 notify_sync.
+            # Also verify a second epoll_wait returning 2 requests from two B=1 rx_bursts sharing the
+            # same t3 divides by max(batch_len, n_sharing_t3) = 2 so total RX exec <= wall clock.
             t1 = mono_base + 1_000_000
             t3 = t1 + 12_000
             t4e = t3 + 200
@@ -1709,16 +1711,34 @@ class LatencyTraceTest(unittest.TestCase):
             t6 = t5e + 2_400
             t5x = t6 + 400
 
+            b2_t1a = mono_base + 2_000_000
+            b2_t1b = b2_t1a + 2_000
+            b2_t3 = b2_t1a + 6_000  # 2 separate batch_len=1 rx_bursts before same epoll_wait return
+            b2_r1_t4e = b2_t3 + 100
+            b2_r1_t4x = b2_r1_t4e + 400
+            b2_r1_t5e = b2_r1_t4x + 500
+            b2_r1_t6 = b2_r1_t5e + 2_000
+            b2_r1_t5x = b2_r1_t6 + 200
+            b2_r2_t4e = b2_r1_t5x + 100
+            b2_r2_t4x = b2_r2_t4e + 400
+            b2_r2_t5e = b2_r2_t4x + 500
+            b2_r2_t6 = b2_r2_t5e + 2_000
+            b2_r2_t5x = b2_r2_t6 + 200
+
             dpdk_rx_recs = [
                 rec_clock_sync(flags=0, cpu=1, tid=7001, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
                 rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=1, tid=7001, ts=tsc(mono_base + 100), cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn),
                 rec_dpdk_pkt(is_rx=True, flags=0, cpu=1, tid=7001, rdtsc=tsc(t1), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn, payload_len=64, batch_len=4, batch_idx=2),
+                rec_dpdk_pkt(is_rx=True, flags=0, cpu=1, tid=7001, rdtsc=tsc(b2_t1a), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn + 64, payload_len=64, batch_len=1, batch_idx=0),
+                rec_dpdk_pkt(is_rx=True, flags=0, cpu=1, tid=7001, rdtsc=tsc(b2_t1b), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn + 128, payload_len=64, batch_len=1, batch_idx=0),
                 rec_clock_sync(flags=0, cpu=1, tid=7001, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end)),
             ]
             dpdk_tx_recs = [
                 rec_clock_sync(flags=0, cpu=1, tid=7001, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
                 rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=1, tid=7001, ts=tsc(mono_base + 100), cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
                 rec_dpdk_pkt(is_rx=False, flags=0, cpu=1, tid=7001, rdtsc=tsc(t6), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn, payload_len=64),
+                rec_dpdk_pkt(is_rx=False, flags=0, cpu=1, tid=7001, rdtsc=tsc(b2_r1_t6), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn + 64, payload_len=64),
+                rec_dpdk_pkt(is_rx=False, flags=0, cpu=1, tid=7001, rdtsc=tsc(b2_r2_t6), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn + 128, payload_len=64),
                 rec_clock_sync(flags=0, cpu=1, tid=7001, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end)),
             ]
             mux_recs = [
@@ -1733,6 +1753,26 @@ class LatencyTraceTest(unittest.TestCase):
                     rx_bytes_end=64, tx_bytes_end=64, rx_len=64, tx_len=64,
                     worker_id=0, has_t3=True,
                 ),
+                rec_mux_req(
+                    cpu=1, tid=7001, t5_send_exit=tsc(b2_r1_t5x),
+                    dt3_epoll_ret=tsc(b2_r1_t5x) - tsc(b2_t3),
+                    dt4_recv_enter=tsc(b2_r1_t5x) - tsc(b2_r1_t4e),
+                    dt4_recv_exit=tsc(b2_r1_t5x) - tsc(b2_r1_t4x),
+                    dt5_send_enter=tsc(b2_r1_t5x) - tsc(b2_r1_t5e),
+                    cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                    rx_bytes_end=128, tx_bytes_end=128, rx_len=64, tx_len=64,
+                    worker_id=0, has_t3=True,
+                ),
+                rec_mux_req(
+                    cpu=1, tid=7001, t5_send_exit=tsc(b2_r2_t5x),
+                    dt3_epoll_ret=tsc(b2_r2_t5x) - tsc(b2_t3),
+                    dt4_recv_enter=tsc(b2_r2_t5x) - tsc(b2_r2_t4e),
+                    dt4_recv_exit=tsc(b2_r2_t5x) - tsc(b2_r2_t4x),
+                    dt5_send_enter=tsc(b2_r2_t5x) - tsc(b2_r2_t5e),
+                    cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                    rx_bytes_end=192, tx_bytes_end=192, rx_len=64, tx_len=64,
+                    worker_id=0, has_t3=True,
+                ),
                 rec_clock_sync(flags=0, cpu=1, tid=7001, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end)),
             ]
 
@@ -1743,11 +1783,19 @@ class LatencyTraceTest(unittest.TestCase):
             report = join.join_trace(tdir, stack="ntcp", waterfalls_k=5)
             validate_report_schema(self, report)
 
-            wf = report["waterfalls"][0]
+            wf_by_id = {w["request_id"]: w for w in report["waterfalls"]}
+            wf = wf_by_id[0]
             self.assertEqual(wf["buckets_ns"]["notify_sync"], 0)
             self.assertEqual(wf["buckets_ns"]["queue"], 9_000)  # 3/4 of 12,000 ns burst
             self.assertEqual(wf["buckets_ns"]["exec"], 3_000 + 200 + (t6 - t4e))
             self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
+
+            # Second epoll_wait batch (2 reqs sharing b2_t3): denom=2 -> RX exec <= 6,000 ns total (3,000 + 2,000 = 5,000)
+            w1, w2 = wf_by_id[1], wf_by_id[2]
+            self.assertEqual(w1["buckets_ns"]["exec"], (6_000 // 2) + 100 + (b2_r1_t6 - b2_r1_t4e))
+            self.assertEqual(w2["buckets_ns"]["exec"], (4_000 // 2) + (b2_r2_t6 - b2_r2_t4e))
+            self.assertEqual(w1["buckets_ns"]["notify_sync"], 0)
+            self.assertEqual(w2["buckets_ns"]["notify_sync"], 0)
 
     def test_5e_deferred_tx_post_t5_exit_goes_to_queue(self) -> None:
         """Deferred TX (Caladan iokerneld backlog / ntcp autocorking where t6 > t5_exit) attributes [t5_exit, t6) to queue, never exec."""
