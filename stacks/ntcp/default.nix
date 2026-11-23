@@ -11,6 +11,7 @@ let
     , compiler ? "gcc"
     , profiling ? false
     , sanitizer ? ""
+    , latency_trace ? false
     }:
       assert pkgs.lib.assertMsg (builtins.elem build_type [ "Debug" "Release" "RelWithDebInfo" ])
         "ntcp: unsupported build_type";
@@ -56,7 +57,12 @@ let
                   "    ext_deps += libatomic_dep" \
                   "    ext_deps += libatomic_dep
                   pkgconfig_extra_libs += '-latomic'"
+            '' + pkgs.lib.optionalString latency_trace ''
+              install -m 644 ${../../deps/libs/dpdk/trace/stackbench_trace.h} lib/ethdev/stackbench_trace.h
+              install -m 644 ${../../deps/libs/dpdk/trace/stackbench_trace.c} lib/ethdev/stackbench_trace.c
             '';
+          } // pkgs.lib.optionalAttrs latency_trace {
+            patches = (old.patches or [ ]) ++ [ ../../deps/libs/dpdk/patches/stackbench-latency-trace.patch ];
           });
 
         # Libraries libdpdk.pc names only for static linking (Requires.private

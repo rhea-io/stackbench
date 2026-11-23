@@ -12,12 +12,13 @@ let
     , hw_timestamp ? false
     , uintr ? false
     , build_tests ? true
+    , latency_trace ? false
     }:
       assert pkgs.lib.assertMsg (!directpath && ias && !spdk && !hw_timestamp)
         "Caladan: native IAS is required; DirectPath, SPDK and hardware timestamps are excluded";
       let
         stdenv = libs.selectStdenv { inherit compiler profiling sanitizer build_type; };
-        dpdk = libs.makeDPDK { inherit compiler profiling sanitizer build_type; };
+        dpdk = libs.makeDPDK { inherit compiler profiling sanitizer build_type latency_trace; };
         # Upstream .gitmodules points deps/pcm to opcm/pcm; match its gitlink.
         pcm = stdenv.mkDerivation {
           pname = "caladan-pcm";
@@ -127,6 +128,7 @@ let
         doCheck = false;
         # Kept out of doCheck so every Caladan configuration builds as before:
         # nix build .#stacks.caladan.default.tests.close-after-fin
+        passthru.dpdk = dpdk;
         passthru.tests.close-after-fin = closeAfterFinTest;
         passthru.stackbenchBuild = libs.buildType.follows {
           inherit build_type profiling;
