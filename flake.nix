@@ -86,6 +86,7 @@
             masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux build_type; };
             masstree-trace = {
               linux = masstree.makeMasstree { backend = "linux"; latency_trace = true; };
+              gvisor = masstree.makeMasstree { backend = "gvisor"; latency_trace = true; };
               ntcp = masstree.makeMasstree { backend = "ntcp"; latency_trace = true; };
               caladan = masstree.makeMasstree { backend = "caladan"; latency_trace = true; };
               epoll_uring = masstree.makeMasstree { backend = "epoll_uring"; latency_trace = true; };
@@ -95,6 +96,8 @@
               iip = masstree.makeMasstree { backend = "iip"; latency_trace = true; };
               demikernel = masstree.makeMasstree { backend = "demikernel"; latency_trace = true; };
               ix = masstree.makeMasstree { backend = "ix"; latency_trace = true; };
+              tas = masstree.makeMasstree { backend = "tas"; latency_trace = true; };
+              vpp = masstree.makeMasstree { backend = "vpp"; latency_trace = true; };
               make = args: masstree.makeMasstree (args // { latency_trace = true; });
             };
             benchmarks-trace = {
