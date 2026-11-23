@@ -84,6 +84,15 @@
 
             # Benchmarks
             masstree = import ./benchmarks/masstree { inherit pkgs libs evalsync socket-mux build_type; };
+            masstree-trace = {
+              linux = masstree.makeMasstree { backend = "linux"; latency_trace = true; };
+              ntcp = masstree.makeMasstree { backend = "ntcp"; latency_trace = true; };
+              caladan = masstree.makeMasstree { backend = "caladan"; latency_trace = true; };
+              make = args: masstree.makeMasstree (args // { latency_trace = true; });
+            };
+            benchmarks-trace = {
+              masstree = masstree-trace;
+            };
             h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux build_type; };
             spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux build_type; };
             memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync libevent-mux build_type; };
@@ -95,7 +104,7 @@
 
             # Live test framework (NixOS guest, host tools, self-tests)
             tests = import ./tests {
-              inherit pkgs evalsync stack-executor;
+              inherit pkgs evalsync stack-executor benchmarks-trace;
               inherit (nixpkgs.lib) nixosSystem;
               xylem = xylem.packages.${system}.default;
               benchmarks = { inherit knot haproxy tensorflow-serving manticore h2o masstree memcached clickhouse spdk; };
@@ -105,7 +114,7 @@
             ntcpBuild = ntcpStack.makeBuild { inherit build_type; };
           in
           {
-            inherit tests;
+            inherit tests benchmarks-trace;
 
             stacks = {
               gvisor = stackOf gvisor.makeGvisor;
@@ -189,7 +198,11 @@
       {
         # Use legacyPackages for nested structure (nix build .#stacks.ix, etc.)
         legacyPackages = {
-          inherit (release) stacks frameworks tests benchmarks;
+          inherit (release) stacks frameworks tests benchmarks benchmarks-trace;
+
+          tools = {
+            latency-trace = release.tests.traceTools;
+          };
 
           # nix build .#buildTypes.relwithdebinfo.benchmarks.h2o.ntcp
           buildTypes = trees;
