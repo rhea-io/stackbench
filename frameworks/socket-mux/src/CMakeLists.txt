@@ -66,6 +66,13 @@ if (TRACEPOINT)
     )
 endif()
 
+if (MUX_LATENCY_TRACE)
+    target_sources(socket_mux PRIVATE mux_trace.c)
+    target_compile_definitions(socket_mux PRIVATE
+        MUX_LATENCY_TRACE=1
+    )
+endif()
+
 target_compile_options(socket_mux PRIVATE -Werror=return-type)
 target_compile_options(socket_mux PUBLIC ${SANITIZER_FLAGS})
 

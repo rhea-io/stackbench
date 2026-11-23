@@ -7,6 +7,7 @@ let
   makeSocketMuxLib =
     { profiling ? false
     , tracepoint ? false
+    , latency_trace ? false
     , sanitizer ? ""
     , build_type ? defaultBuildType
     , backend ? "linux"
@@ -21,13 +22,16 @@ let
           inherit backend profiling build_type local_dev sanitizer compiler seastarPrivateAllocator;
         };
 
-        custom_dpdk = if backend == "vpp" || backend == "fstack" || backend == "demikernel" || backend == "ntcp" then backendLibs.dpdk else
-        libs.makeDPDK {
+        custom_dpdk = if backend == "vpp" || backend == "fstack" || backend == "demikernel" || backend == "ntcp" || (backend == "caladan" && backendLibs ? dpdk) then backendLibs.dpdk else
+        libs.makeDPDK ({
           inherit profiling build_type compiler sanitizer;
-        };
+        } // pkgs.lib.optionalAttrs (latency_trace && backend != "linux" && backend != "lyco" && backend != "epoll_uring") {
+          inherit latency_trace;
+        });
 
         profilingArgs = if profiling then "-DPROFILING=ON" else "";
         tracepointArgs = if tracepoint then "-DTRACEPOINT=ON" else "";
+        latencyTraceArgs = if latency_trace then "-DMUX_LATENCY_TRACE=ON" else "";
         sanitizerArgs = if sanitizer != "" then "-DSANITIZER=${sanitizer}" else "";
 
         selectedStdenv = libs.selectStdenv {
@@ -37,7 +41,8 @@ let
         backendLibs =
           if backend == "ntcp" then
             assert ntcp != null;
-            ntcp.makeNtcp { inherit profiling sanitizer build_type compiler; }
+            ntcp.makeNtcp ({ inherit profiling sanitizer build_type compiler; }
+              // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "gvisor" then
             assert gvisor != null;
             gvisor.makeGvisor { inherit profiling sanitizer build_type compiler; }
@@ -60,7 +65,9 @@ let
                 privateAllocator = seastarPrivateAllocator;
               }
           else if backend == "caladan" then
-            caladan.makeCaladan { inherit profiling sanitizer build_type compiler; }
+            caladan.makeCaladan
+              ({ inherit profiling sanitizer build_type compiler; }
+                // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "ix" then
             ix.makeIX { inherit profiling tracepoint sanitizer build_type compiler; }
           else if backend == "mtcp" then
@@ -127,7 +134,7 @@ let
         ];
 
         configurePhase = ''
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend} -DStackExecutor_DIR=${executor}/lib/cmake/StackExecutor
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${build_type} ${profilingArgs} ${tracepointArgs} ${latencyTraceArgs} ${sanitizerArgs} -DCMAKE_INSTALL_PREFIX=$out -DBACKEND=${backend} -DStackExecutor_DIR=${executor}/lib/cmake/StackExecutor
         '';
 
         buildPhase = ''
@@ -157,6 +164,7 @@ let
   makeSocketMux =
     { profiling ? false
     , tracepoint ? false
+    , latency_trace ? false
     , sanitizer ? ""
     , build_type ? defaultBuildType
     , backend ? "linux"
@@ -166,7 +174,7 @@ let
     }:
     let
       socketMuxLib = makeSocketMuxLib {
-        inherit profiling tracepoint sanitizer build_type backend compiler local_dev seastarPrivateAllocator;
+        inherit profiling tracepoint latency_trace sanitizer build_type backend compiler local_dev seastarPrivateAllocator;
       };
     in
     let

@@ -3,6 +3,7 @@ find_dependency(Threads)
 find_dependency(StackExecutor CONFIG)
 
 set(TRACEPOINT @TRACEPOINT@)
+set(MUX_LATENCY_TRACE @MUX_LATENCY_TRACE@)
 set(BACKEND @BACKEND@)
 
 # The Seastar implementation dependency is already provided by StackExecutor.

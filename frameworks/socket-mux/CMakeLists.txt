@@ -14,6 +14,7 @@ set(SANITIZER "" CACHE STRING "enable sanitizer (address, thread, or empty for n
 set_property(CACHE SANITIZER PROPERTY STRINGS "" "address" "thread")
 option(TRACEPOINT "compile lttng tracepoint" OFF)
 option(PROFILING "whether compile binary for profiling" OFF)
+option(MUX_LATENCY_TRACE "Enable compile-time latency breakdown flight recorder" OFF)
 
 if (BACKEND STREQUAL "vpp")
     find_package(VPPCom REQUIRED)

@@ -1,5 +1,6 @@
 #if defined(USE_CALADAN)
 #include "socket_mux.h"
+#include "mux_trace.h"
 #include "stack_exec_backend.h"
 #include "caladan_events.h"
 #include "caladan_status.h"
@@ -58,6 +59,9 @@ struct worker_context {
     void *execution_worker;
     poll_waiter_t waiter;
     poll_trigger_t wake;
+#ifdef MUX_LATENCY_TRACE
+    struct mux_trace_worker *trace;
+#endif
 };
 /* Only membership in a runtime kthread is pthread-local, never ownership. A
  * worker with its own TLS block holds it there between the executor's attach
@@ -216,6 +220,10 @@ int mux_socket_release(int fd, struct mux_socket_transfer **out)
         for (struct registration *r = e->regs; r; r = r->next)
             if (r->socket == h) return fail(EBUSY);
     callbacks(h, false); /* TCP lock joins all callbacks before owner detaches. */
+#ifdef MUX_LATENCY_TRACE
+    struct worker_context *w = context();
+    if (w && w->trace) mux_trace_on_close(w->trace, fd);
+#endif
     detach(h);
     *out = (struct mux_socket_transfer *)h;
     return 0;
@@ -229,6 +237,16 @@ int mux_socket_acquire(struct mux_socket_transfer *token)
     if (attach(h) < 0) return -1;
     atomic_store_explicit(&h->ready, 0, memory_order_relaxed);
     callbacks(h, true); /* Installation snapshots current readiness. */
+#ifdef MUX_LATENCY_TRACE
+    struct worker_context *w = context();
+    if (w && w->trace && h->c && h->accepted) {
+        struct netaddr rem = tcp_remote_addr(h->c);
+        struct netaddr loc = tcp_local_addr(h->c);
+        preempt_disable();
+        mux_trace_on_accept_ip4(w->trace, -1, h->fd, rem.ip, rem.port, loc.ip, loc.port);
+        preempt_enable();
+    }
+#endif
     return h->fd;
 }
 int mux_socket_discard(struct mux_socket_transfer *token)
@@ -282,6 +300,11 @@ int mux_thread_init(struct caladan_thread_initializer *init)
     poll_trigger_init(&w->wake);
     poll_arm(&w->waiter, &w->wake, 0);
     set_uthread_specific((uintptr_t)w);
+#ifdef MUX_LATENCY_TRACE
+    preempt_disable();
+    w->trace = mux_trace_worker_init(w->index, "caladan");
+    preempt_enable();
+#endif
     return 0;
 }
 int mux_caladan_worker_fini(void)
@@ -290,6 +313,12 @@ int mux_caladan_worker_fini(void)
     struct worker_context *w = context();
     while (w->handles)
         if (mux_close(w->handles->fd)) return -1;
+#ifdef MUX_LATENCY_TRACE
+    preempt_disable();
+    mux_trace_worker_fini(w->trace);
+    preempt_enable();
+    w->trace = NULL;
+#endif
     poll_disarm(&w->wake);
     set_uthread_specific(0);
     worker_free(w->slots);
@@ -365,6 +394,10 @@ int mux_close(int fd)
         }
     }
     detach(h);
+#ifdef MUX_LATENCY_TRACE
+    struct worker_context *w = context();
+    if (w && w->trace) mux_trace_on_close(w->trace, fd);
+#endif
     worker_free(h);
     return 0;
 }
@@ -398,6 +431,14 @@ int mux_bind(int fd, const struct sockaddr *addr, socklen_t len)
     int ret = tcp_reserve_port(&local, h->reuseport, &h->token);
     if (ret) return result(ret);
     h->local = get_netaddr(h->token);
+#ifdef MUX_LATENCY_TRACE
+    struct worker_context *w = context();
+    if (w && w->trace) {
+        preempt_disable();
+        mux_trace_on_bind_ip4(w->trace, fd, h->local.ip, h->local.port);
+        preempt_enable();
+    }
+#endif
     return 0;
 }
 int mux_connect(int fd, const struct sockaddr *addr, socklen_t len)
@@ -449,6 +490,16 @@ int mux_accept(int fd, struct sockaddr *addr, socklen_t *len)
     c->accepted = true;
     tcp_set_nonblocking(c->c, true);
     callbacks(c, true);
+#ifdef MUX_LATENCY_TRACE
+    struct worker_context *w = context();
+    if (w && w->trace) {
+        struct netaddr rem = tcp_remote_addr(c->c);
+        struct netaddr loc = tcp_local_addr(c->c);
+        preempt_disable();
+        mux_trace_on_accept_ip4(w->trace, fd, c->fd, rem.ip, rem.port, loc.ip, loc.port);
+        preempt_enable();
+    }
+#endif
     if (addr) address_out(tcp_remote_addr(c->c), addr, len);
     return c->fd;
 }
@@ -572,8 +623,21 @@ static ssize_t vector_io(int fd, const struct iovec *iov, size_t count, int flag
         total += iov[i].iov_len;
     }
     if (!total) return 0; /* Also avoids Caladan's empty-writev undefined ret. */
+#ifdef MUX_LATENCY_TRACE
+    struct worker_context *w = context();
+    struct mux_trace_worker *tw = w ? w->trace : NULL;
+    uint64_t t_enter = (tw && !(flags & MSG_PEEK)) ? mux_trace_rdtsc() : 0;
+    ssize_t rc = result(write ? tcp_writev2(h->c, iov, (int)count, true) :
+                        tcp_readv2(h->c, iov, (int)count, !!(flags & MSG_PEEK), true));
+    if (tw && rc > 0 && !(flags & MSG_PEEK)) {
+        if (write) mux_trace_on_send(tw, fd, rc, t_enter);
+        else mux_trace_on_recv(tw, fd, rc, t_enter);
+    }
+    return rc;
+#else
     return result(write ? tcp_writev2(h->c, iov, (int)count, true) :
                   tcp_readv2(h->c, iov, (int)count, !!(flags & MSG_PEEK), true));
+#endif
 }
 ssize_t mux_readv(int fd, const struct iovec *iov, int count)
 { return vector_io(fd, iov, (size_t)count, 0, false); }
@@ -699,10 +763,22 @@ int mux_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int time
             last->next = NULL;
         }
         if (n || timeout == 0 || (timeout > 0 && microtime() >= deadline)) {
+#ifdef MUX_LATENCY_TRACE
+            if (w->trace) {
+                if (timeout == 0)
+                    mux_trace_on_epoll_poll_ret(w->trace, n);
+                else if (n > 0)
+                    mux_trace_on_epoll_ret(w->trace, n);
+            }
+#endif
             return n;
         }
         /* Armed for the worker's entire lifetime: events between the snapshot
          * and this wait remain queued. No TCP call holds the waiter lock. */
+#ifdef MUX_LATENCY_TRACE
+        if (w->trace)
+            mux_trace_idle_enter(w->trace);
+#endif
         bool timed = timeout > 0;
         if (timed) {
             timer_init(&timer, timeout_wake, (unsigned long)w);
@@ -710,6 +786,10 @@ int mux_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int time
         }
         poll_wait(&w->waiter);
         if (timed) timer_cancel(&timer); /* joins expiry races */
+#ifdef MUX_LATENCY_TRACE
+        if (w->trace)
+            mux_trace_idle_exit(w->trace);
+#endif
     }
 }
 #endif
