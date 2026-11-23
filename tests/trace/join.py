@@ -80,6 +80,8 @@ SB_SCHED_IRQ_EXIT = 4
 SB_SCHED_SOFTIRQ_ENTRY = 5
 SB_SCHED_SOFTIRQ_EXIT = 6
 
+LINUX_NET_RX_SOFTIRQ = 3  # enum { HI, TIMER, NET_TX, NET_RX, ... }
+
 CTRL_STRUCT = struct.Struct("<IIIIQQ32s")
 RING_HDR_STRUCT = struct.Struct("<IIIIIIIIQQQQ32s32s")
 
@@ -1165,7 +1167,8 @@ class PacketIndex:
 
 def build_sched_intervals(sched_recs: list[SchedRec]) -> tuple[
     dict[int, list[Interval]],  # involuntary preempt intervals by tid
-    dict[int, list[Interval]],  # irq+softirq intervals by cpu
+    dict[int, list[Interval]],  # hard irq + non-NET_RX softirq intervals by cpu
+    dict[int, list[Interval]],  # NET_RX_SOFTIRQ (vec=3) intervals by cpu
     dict[int, list[Interval]],  # wakeup wait intervals (sched_waking -> sched_switch) by tid
 ]:
     ordered = sorted(sched_recs, key=lambda r: r.mono_ns)
@@ -1179,13 +1182,15 @@ def build_sched_intervals(sched_recs: list[SchedRec]) -> tuple[
     irq_open: dict[tuple[int, int], int] = {}
     softirq_open: dict[tuple[int, int], int] = {}
     irq_by_cpu: dict[int, list[Interval]] = defaultdict(list)
+    net_rx_softirq_by_cpu: dict[int, list[Interval]] = defaultdict(list)
 
     for r in ordered:
         st = r.subtype
         if st == SB_SCHED_SWITCH:
-            # Prev task switched out
-            if r.prev_pid != 0 and r.prev_state == 0:
-                # TASK_RUNNING -> involuntary preemption
+            # Prev task switched out: switching to swapper (next_pid == 0) is idle,
+            # never involuntary preemption.
+            if r.prev_pid != 0 and r.next_pid != 0 and r.prev_state == 0:
+                # TASK_RUNNING -> involuntary preemption by another runnable task
                 if r.prev_pid not in preempt_open:
                     preempt_open[r.prev_pid] = r.mono_ns
             # Next task switched in
@@ -1210,11 +1215,15 @@ def build_sched_intervals(sched_recs: list[SchedRec]) -> tuple[
         elif st == SB_SCHED_SOFTIRQ_EXIT:
             t0 = softirq_open.pop((r.cpu, r.prev_pid), None)
             if t0 is not None and r.mono_ns > t0:
-                irq_by_cpu[r.cpu].append((t0, r.mono_ns))
+                if r.prev_pid == LINUX_NET_RX_SOFTIRQ:
+                    net_rx_softirq_by_cpu[r.cpu].append((t0, r.mono_ns))
+                else:
+                    irq_by_cpu[r.cpu].append((t0, r.mono_ns))
 
     return (
         {tid: merge_intervals(ivs) for tid, ivs in preempt_by_tid.items()},
         {cpu: merge_intervals(ivs) for cpu, ivs in irq_by_cpu.items()},
+        {cpu: merge_intervals(ivs) for cpu, ivs in net_rx_softirq_by_cpu.items()},
         {tid: merge_intervals(ivs) for tid, ivs in wakeup_by_tid.items()},
     )
 
@@ -1644,7 +1653,7 @@ def join_trace(
         )
 
     # 7. Build scheduler & idle intervals for 5-bucket conservation attribution
-    preempt_by_tid, irq_by_cpu, wakeup_by_tid = build_sched_intervals(all_sched_recs)
+    preempt_by_tid, irq_by_cpu, net_rx_softirq_by_cpu, wakeup_by_tid = build_sched_intervals(all_sched_recs)
     dpdk_idle_by_pq, mux_idle_by_pw, mux_idle_by_tid = build_idle_intervals(all_idle_edges)
 
     # Group matched requests by worker (mux pid, worker_id) to find preceding requests
@@ -1665,6 +1674,15 @@ def join_trace(
             c_ivs = irq_by_cpu.get(c)
             if c_ivs:
                 ivs.extend(slice_intervals(c_ivs, lo, hi))
+            rx_s_ivs = net_rx_softirq_by_cpu.get(c)
+            if rx_s_ivs:
+                sliced = slice_intervals(rx_s_ivs, lo, hi)
+                # On Linux, [T1, T2) runs inside NET_RX_SOFTIRQ on r.rx_pkt.cpu:
+                # that softirq is this request's own kernel RX exec, not preemption.
+                if r.source == "ebpf" and c == r.rx_pkt.cpu and r.t2 > r.t1:
+                    sliced = subtract_intervals(sliced, [(r.t1, r.t2)])
+                if sliced:
+                    ivs.extend(sliced)
         return merge_intervals(ivs)
 
     def prev_exec_preempt_ivs(p: MatchedRequest, lo: int, hi: int) -> list[Interval]:
@@ -1676,6 +1694,9 @@ def join_trace(
             c_ivs = irq_by_cpu.get(c)
             if c_ivs:
                 ivs.extend(slice_intervals(c_ivs, lo, hi))
+            rx_s_ivs = net_rx_softirq_by_cpu.get(c)
+            if rx_s_ivs:
+                ivs.extend(slice_intervals(rx_s_ivs, lo, hi))
         return merge_intervals(ivs)
 
     conservation_max_err_ns = 0
@@ -1693,12 +1714,19 @@ def join_trace(
             prev_busy_raw: list[Interval] = []
             preempt_indirect_raw: list[Interval] = []
             preceding_ids: list[int] = []
+            t3_eff = r.t3 if r.t3 is not None else r.t4_enter
+            # For same-thread RTC (ntcp), scope [r.t2, rtc_burst_end) to r's own
+            # Network::drive() burst if an earlier request returned from epoll_wait
+            # after r.t2 and before r.t3.
+            rtc_burst_end = t3_eff
 
             if wait_span:
                 # Scan backwards while preceding requests could still overlap t_start
                 j = idx - 1
                 while j >= 0:
                     p = w_reqs[j]
+                    if p.t3 is not None and r.t2 <= p.t3 < rtc_burst_end:
+                        rtc_burst_end = p.t3
                     # Worker thread finishes serving `p` at `p.t5_exit` (even if
                     # deferred/corked/split-process TX completes later at p.t6).
                     p_busy_end = p.t5_exit
@@ -1790,7 +1818,6 @@ def join_trace(
                 and r.rx_pkt.tid == r.mux.tid
                 and r.mux.tid != 0
             )
-            t3_eff = r.t3 if r.t3 is not None else r.t4_enter
             if is_linux and r.t2 > r.t1:
                 rx_exec = subtract_intervals(
                     intersect_intervals(rem, [(r.t1, r.t2)]),
@@ -1798,9 +1825,9 @@ def join_trace(
                 )
             elif is_same_thread_rtc:
                 rtc_parts: list[Interval] = []
-                if t3_eff > r.t2:
+                if rtc_burst_end > r.t2:
                     rtc_rx_free = subtract_intervals(
-                        intersect_intervals(rem, [(r.t2, t3_eff)]),
+                        intersect_intervals(rem, [(r.t2, rtc_burst_end)]),
                         prev_busy,
                     )
                     batch_len = max(1, r.rx_pkt.batch_len)

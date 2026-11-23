@@ -1811,6 +1811,75 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(wf["buckets_ns"]["notify_sync"], 1_100) # [t1, t4e]
             self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
 
+    def test_5f_linux_own_net_rx_softirq_and_swapper_not_preempt(self) -> None:
+        """On Linux with rx_cpu == mux_cpu, NET_RX_SOFTIRQ over [T1,T2) is own RX exec (not preempt_direct), and swapper/0 is never preempt."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t5f_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 90_000_000_000
+            mono_end = mono_base + 50_000_000
+            tsc = lambda m: 2 * m
+            cli, srv = ip4("10.90.0.2"), ip4("10.90.0.1")
+            cport, sport = 56000, 2117
+            cli_isn, srv_isn = 60_000, 70_000
+            worker_tid, cpu = 9001, 0
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+            (tdir / "ebpf_meta.json").write_text(
+                json.dumps({"mode": "linux", "pid": 9000, "iface": "enp6s0f1", "driver_name": "ixgbe", "hw_rx_ts": False, "phc_index": -1, "phc_sync": []}),
+                encoding="utf-8",
+            )
+
+            t1 = mono_base + 5_000_000
+            t2 = t1 + 3_700
+            t3 = t2 + 4_000
+            t4e = t3 + 150
+            t4x = t4e + 1_500
+            t5e = t4x + 1_000
+            t6 = t5e + 3_000
+            t5x = t6 + 500
+
+            ebpf_recs = [
+                rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=cpu, tid=0, ts=mono_base + 100, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn),
+                rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=cpu, tid=0, ts=mono_base + 100, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
+                # Even if a sched_switch to swapper/0 (next_pid=0) had prev_state=0, it must never count as preemption.
+                rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=worker_tid, mono_ns=t1 - 2_000, prev_pid=worker_tid, next_pid=0, prev_state=0),
+                # NET_RX_SOFTIRQ (vec=3) wraps [t1 - 200, t2 + 500): [t1, t2) is own RX exec, only [t2, t2+500) after T2 delays mtd wakeup.
+                rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_ENTRY, cpu=cpu, tid=0, mono_ns=t1 - 200, prev_pid=join.LINUX_NET_RX_SOFTIRQ),
+                rec_ebpf_pkt(is_rx=True, flags=join.SB_EBPF_FLAG_HAS_T1_SW, cpu=cpu, tid=0, t2_or_t6_mono_ns=t2, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=t1, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn, payload_len=64),
+                rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_EXIT, cpu=cpu, tid=0, mono_ns=t2 + 500, prev_pid=join.LINUX_NET_RX_SOFTIRQ),
+                rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=0, mono_ns=t3 - 200, prev_pid=0, next_pid=worker_tid, prev_state=0),
+                rec_ebpf_pkt(is_rx=False, flags=0, cpu=cpu, tid=worker_tid, t2_or_t6_mono_ns=t6, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn, payload_len=64),
+            ]
+            mux_recs = [
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_ENTER, cpu=cpu, ts=tsc(t1 - 3_000), tid=worker_tid, port_or_worker=0),
+                rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_EXIT, cpu=cpu, ts=tsc(t3), tid=worker_tid, port_or_worker=0),
+                rec_mux_req(
+                    cpu=cpu, tid=worker_tid, t5_send_exit=tsc(t5x),
+                    dt3_epoll_ret=tsc(t5x) - tsc(t3),
+                    dt4_recv_enter=tsc(t5x) - tsc(t4e),
+                    dt4_recv_exit=tsc(t5x) - tsc(t4x),
+                    dt5_send_enter=tsc(t5x) - tsc(t5e),
+                    cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                    rx_bytes_end=64, tx_bytes_end=64, rx_len=64, tx_len=64,
+                    worker_id=0, has_t3=True,
+                ),
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end)),
+            ]
+
+            write_ring_file(tdir / "ebpf_9000.ring", kind=join.SB_RING_EBPF, pid=9000, tid=9000, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="ixgbe", records=ebpf_recs)
+            write_ring_file(tdir / "mux_9001_w0.ring", kind=join.SB_RING_MUX, pid=9001, tid=worker_tid, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="linux", records=mux_recs)
+
+            report = join.join_trace(tdir, stack="linux", waterfalls_k=5)
+            validate_report_schema(self, report)
+
+            wf = report["waterfalls"][0]
+            self.assertEqual(wf["buckets_ns"]["exec"], (t2 - t1) + (t6 - t4e))
+            self.assertEqual(wf["buckets_ns"]["preempt_direct"], 500)  # only [t2, t2+500) post-T2 softirq
+            self.assertEqual(wf["buckets_ns"]["notify_sync"], (t3 - (t2 + 500)) + (t4e - t3))
+            self.assertEqual(wf["buckets_ns"]["queue"], 0)
+            self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
+
     def test_6_cli_ctrl_and_join_end_to_end(self) -> None:
         """End-to-end CLI integration: stackbench-trace-ctrl (init/open/close/pulse) + stackbench-trace-join."""
         with tempfile.TemporaryDirectory(prefix="sb_trace_t6_") as tmp:
