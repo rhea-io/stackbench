@@ -1521,6 +1521,99 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(wf["buckets_ns"]["notify_sync"], (t4e - t2))
             self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
 
+    def test_5b_inline_synchronous_tx_no_clamp(self) -> None:
+        """Inline synchronous TX (t5_enter <= t6 < t5_exit, as in Linux/ntcp) must NOT clamp t6 or inflate total_ns."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t5b_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 50_000_000_000
+            tsc = lambda m: 2 * m  # 2 GHz
+            cli, srv = ip4("10.50.0.2"), ip4("10.50.0.1")
+            cport, sport = 52000, 2117
+            cli_isn, srv_isn = 50_000, 80_000
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_base + 100_000_000)
+
+            # Req 0: t5_enter < t6 < t5_exit (post-TX return tail = 1,500 ns)
+            r0_t1 = mono_base + 1_000_000
+            r0_t4e = r0_t1 + 200
+            r0_t4x = r0_t4e + 400
+            r0_t5e = r0_t4x + 600
+            r0_t6 = r0_t5e + 1_800
+            r0_t5x = r0_t6 + 1_500  # send() returns 1,500 ns AFTER tx_burst
+
+            # Req 1 arrives during Req 0's post-TX send() return tail [r0_t6, r0_t5x]
+            r1_t1 = r0_t6 + 300
+            r1_t4e = r0_t5x + 100  # queued behind r0 until r0_t5x (1,200 ns), then 100 ns before recv
+            r1_t4x = r1_t4e + 400
+            r1_t5e = r1_t4x + 600
+            r1_t6 = r1_t5e + 1_700
+            r1_t5x = r1_t6 + 1_100
+
+            dpdk_rx_recs = [
+                rec_clock_sync(flags=0, cpu=1, tid=5001, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=1, tid=5001, ts=tsc(mono_base + 100), cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn),
+                rec_dpdk_pkt(is_rx=True, flags=0, cpu=1, tid=5001, rdtsc=tsc(r0_t1), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn, payload_len=64),
+                rec_dpdk_pkt(is_rx=True, flags=0, cpu=1, tid=5001, rdtsc=tsc(r1_t1), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn + 64, payload_len=64),
+                rec_clock_sync(flags=0, cpu=1, tid=5001, rdtsc_lo=tsc(mono_base + 100_000_000), mono_ns=mono_base + 100_000_000, rdtsc_mid=tsc(mono_base + 100_000_000)),
+            ]
+            dpdk_tx_recs = [
+                rec_clock_sync(flags=0, cpu=1, tid=5001, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=1, tid=5001, ts=tsc(mono_base + 100), cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
+                rec_dpdk_pkt(is_rx=False, flags=0, cpu=1, tid=5001, rdtsc=tsc(r0_t6), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn, payload_len=64),
+                rec_dpdk_pkt(is_rx=False, flags=0, cpu=1, tid=5001, rdtsc=tsc(r1_t6), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn + 64, payload_len=64),
+                rec_clock_sync(flags=0, cpu=1, tid=5001, rdtsc_lo=tsc(mono_base + 100_000_000), mono_ns=mono_base + 100_000_000, rdtsc_mid=tsc(mono_base + 100_000_000)),
+            ]
+            mux_recs = [
+                rec_clock_sync(flags=0, cpu=1, tid=5001, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_mux_req(
+                    cpu=1, tid=5001, t5_send_exit=tsc(r0_t5x),
+                    dt3_epoll_ret=0,
+                    dt4_recv_enter=tsc(r0_t5x) - tsc(r0_t4e),
+                    dt4_recv_exit=tsc(r0_t5x) - tsc(r0_t4x),
+                    dt5_send_enter=tsc(r0_t5x) - tsc(r0_t5e),
+                    cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                    rx_bytes_end=64, tx_bytes_end=64, rx_len=64, tx_len=64,
+                    worker_id=0, has_t3=False,
+                ),
+                rec_mux_req(
+                    cpu=1, tid=5001, t5_send_exit=tsc(r1_t5x),
+                    dt3_epoll_ret=0,
+                    dt4_recv_enter=tsc(r1_t5x) - tsc(r1_t4e),
+                    dt4_recv_exit=tsc(r1_t5x) - tsc(r1_t4x),
+                    dt5_send_enter=tsc(r1_t5x) - tsc(r1_t5e),
+                    cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                    rx_bytes_end=128, tx_bytes_end=128, rx_len=64, tx_len=64,
+                    worker_id=0, has_t3=False,
+                ),
+                rec_clock_sync(flags=0, cpu=1, tid=5001, rdtsc_lo=tsc(mono_base + 100_000_000), mono_ns=mono_base + 100_000_000, rdtsc_mid=tsc(mono_base + 100_000_000)),
+            ]
+
+            write_ring_file(tdir / "dpdk_5000_rx_p0_q0.ring", kind=join.SB_RING_DPDK_RX, pid=5000, tid=5001, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="net_ixgbe", records=dpdk_rx_recs)
+            write_ring_file(tdir / "dpdk_5000_tx_p0_q0.ring", kind=join.SB_RING_DPDK_TX, pid=5000, tid=5001, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="net_ixgbe", records=dpdk_tx_recs)
+            write_ring_file(tdir / "mux_5000_w0.ring", kind=join.SB_RING_MUX, pid=5000, tid=5001, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="ntcp", records=mux_recs)
+
+            report = join.join_trace(tdir, stack="ntcp", waterfalls_k=5)
+            validate_report_schema(self, report)
+
+            meta = report["metadata"]
+            self.assertEqual(meta["matched_requests"], 2)
+            self.assertEqual(meta["monotonic_clamp_count"], 0)
+            self.assertEqual(meta["conservation_max_err_ns"], 0)
+
+            wf_by_id = {w["request_id"]: w for w in report["waterfalls"]}
+            w0 = wf_by_id[0]
+            self.assertEqual(w0["total_ns"], r0_t6 - r0_t1)  # 3,000 ns (NOT r0_t5x - r0_t1 = 4,500 ns)
+            self.assertEqual(w0["stages_ns"]["t5_enter_to_t6"], 1_800)
+            self.assertEqual(w0["stages_ns"]["t5_enter_to_t5_exit"], 3_300)
+            self.assertEqual(w0["stages_ns"]["t5_exit_to_t6"], 0)
+
+            w1 = wf_by_id[1]
+            self.assertEqual(w1["total_ns"], r1_t6 - r1_t1)
+            self.assertEqual(w1["preceding_requests"], [0])
+            self.assertEqual(w1["buckets_ns"]["queue"], r0_t5x - r1_t1)  # 1,200 ns queued behind r0's send() return
+            self.assertEqual(w1["buckets_ns"]["exec"], r1_t6 - r1_t4e)
+            self.assertEqual(w1["buckets_ns"]["notify_sync"], r1_t4e - r0_t5x)  # 100 ns
+
     def test_6_cli_ctrl_and_join_end_to_end(self) -> None:
         """End-to-end CLI integration: stackbench-trace-ctrl (init/open/close/pulse) + stackbench-trace-join."""
         with tempfile.TemporaryDirectory(prefix="sb_trace_t6_") as tmp:

@@ -795,34 +795,67 @@ int main(int argc, char **argv)
                          phc_samples, n_phc_samples);
 
     uint32_t last_active = 0;
+    uint64_t close_deadline_ns = 0;
     uint64_t last_phc_sample_ns = clock_ns(CLOCK_MONOTONIC);
 
     while (!g_stop) {
         uint32_t cur_active = __atomic_load_n(&ctrl->active, __ATOMIC_ACQUIRE) ? 1U : 0U;
-        if (cur_active != last_active) {
-            cfg.active = cur_active;
+        uint64_t now_ns = clock_ns(CLOCK_MONOTONIC);
+
+        if (cur_active && !last_active) {
+            /* Window just opened: activate eBPF immediately. */
+            close_deadline_ns = 0;
+            cfg.active = 1U;
             (void)bpf_map_update_elem(cfg_fd, &cfg_key, &cfg, BPF_ANY);
-            last_active = cur_active;
+            last_active = 1U;
             if (nic.hw_rx_ts && phc_samples && n_phc_samples < MAX_PHC_SYNC_SAMPLES) {
                 if (sample_phc_sync(nic.ptp_fd, &phc_samples[n_phc_samples], &mono_minus_rt_ns)) {
                     n_phc_samples++;
                     last_phc_sample_ns = clock_ns(CLOCK_MONOTONIC);
                 }
             }
-        } else if (cur_active && nic.hw_rx_ts && phc_samples &&
-                   n_phc_samples < MAX_PHC_SYNC_SAMPLES) {
-            uint64_t now_ns = clock_ns(CLOCK_MONOTONIC);
-            if (now_ns >= last_phc_sample_ns + 50000000ULL) { /* ~50 ms */
+        } else if (!cur_active && last_active) {
+            /* Brief 2 ms close grace so in-flight TX packets right at window close are captured. */
+            if (close_deadline_ns == 0) {
+                close_deadline_ns = now_ns + 2000000ULL;
+            } else if (now_ns >= close_deadline_ns) {
+                close_deadline_ns = 0;
+                cfg.active = 0U;
+                (void)bpf_map_update_elem(cfg_fd, &cfg_key, &cfg, BPF_ANY);
+                last_active = 0U;
+                if (nic.hw_rx_ts && phc_samples && n_phc_samples < MAX_PHC_SYNC_SAMPLES) {
+                    if (sample_phc_sync(nic.ptp_fd, &phc_samples[n_phc_samples], &mono_minus_rt_ns)) {
+                        n_phc_samples++;
+                        last_phc_sample_ns = clock_ns(CLOCK_MONOTONIC);
+                    }
+                }
+            }
+        } else if (cur_active && last_active) {
+            close_deadline_ns = 0;
+            if (nic.hw_rx_ts && phc_samples && n_phc_samples < MAX_PHC_SYNC_SAMPLES &&
+                now_ns >= last_phc_sample_ns + 50000000ULL) { /* ~50 ms */
                 if (sample_phc_sync(nic.ptp_fd, &phc_samples[n_phc_samples], &mono_minus_rt_ns))
                     n_phc_samples++;
                 last_phc_sample_ns = now_ns;
             }
         }
 
-        int rc = ring_buffer__poll(rb, 5);
-        if (rc < 0 && rc != -EINTR) {
-            fprintf(stderr, "stackbench-ebpf-trace: ring_buffer__poll() error: %d\n", rc);
-            break;
+        if (!last_active) {
+            /* While waiting for window open, poll ctrl every 200 us instead of blocking 5 ms
+             * in ring_buffer__poll(), eliminating open-boundary lag vs shared-mmap mux rings. */
+            int rc = ring_buffer__consume(rb);
+            if (rc < 0 && rc != -EINTR) {
+                fprintf(stderr, "stackbench-ebpf-trace: ring_buffer__consume() error: %d\n", rc);
+                break;
+            }
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 200000L };
+            (void)nanosleep(&ts, NULL);
+        } else {
+            int rc = ring_buffer__poll(rb, 1);
+            if (rc < 0 && rc != -EINTR) {
+                fprintf(stderr, "stackbench-ebpf-trace: ring_buffer__poll() error: %d\n", rc);
+                break;
+            }
         }
     }
 

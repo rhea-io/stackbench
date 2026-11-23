@@ -122,6 +122,7 @@ STAGE_NAMES = (
     "t4_enter_to_t4_exit",
     "t4_exit_to_t5_enter",
     "t5_enter_to_t5_exit",
+    "t5_enter_to_t6",
     "t5_exit_to_t6",
 )
 
@@ -1500,7 +1501,7 @@ def join_trace(
         )
         tx_pkt = tx_index.find_covering(
             m.cli_ip, m.cli_port, m.srv_ip, m.srv_port,
-            tx_end_seq, m.t5_exit_mono_ns, prefer_before=False,
+            tx_end_seq, m.t5_enter_mono_ns, prefer_before=False,
         )
         if rx_pkt is None or tx_pkt is None:
             unmatched_count += 1
@@ -1543,8 +1544,13 @@ def join_trace(
         if t5_exit < t5_enter:
             t5_exit = t5_enter
             monotonic_clamp_count += 1
-        if t6 < t5_exit:
-            t6 = t5_exit
+        # Inline synchronous TX (Linux send()->net_dev_xmit and ntcp
+        # write()->rte_eth_tx_burst) legitimately fires t6 inside
+        # [t5_enter, t5_exit], whereas split-process / queued TX (e.g.
+        # Caladan iokerneld) fires t6 after t5_exit. Only t6 < t5_enter
+        # is a true monotonic violation.
+        if t6 < t5_enter:
+            t6 = t5_enter
             monotonic_clamp_count += 1
 
         use_t0 = (dpdk_hw_rx_ts if rx_pkt.source == "dpdk" else ebpf_hw_rx_ts) and (t0 is not None)
@@ -1562,7 +1568,8 @@ def join_trace(
             "t4_enter_to_t4_exit": t4_exit - t4_enter,
             "t4_exit_to_t5_enter": t5_enter - t4_exit,
             "t5_enter_to_t5_exit": t5_exit - t5_enter,
-            "t5_exit_to_t6": t6 - t5_exit,
+            "t5_enter_to_t6": t6 - t5_enter,
+            "t5_exit_to_t6": max(0, t6 - t5_exit),
         }
 
         matched.append(
@@ -1644,15 +1651,16 @@ def join_trace(
                 j = idx - 1
                 while j >= 0:
                     p = w_reqs[j]
-                    if p.t6 <= t_start:
-                        # Earlier requests with even earlier t4_enter might still have longer t6,
+                    p_busy_end = max(p.t6, p.t5_exit)
+                    if p_busy_end <= t_start:
+                        # Earlier requests with even earlier t4_enter might still have longer busy span,
                         # stop after a modest lookback if well before t_start
                         if idx - j > 32:
                             break
                         j -= 1
                         continue
                     ov_lo = max(t_start, p.t4_enter)
-                    ov_hi = min(r.t4_enter, p.t6)
+                    ov_hi = min(r.t4_enter, p_busy_end)
                     if ov_hi > ov_lo:
                         preceding_ids.append(p.request_id)
                         prev_busy_raw.append((ov_lo, ov_hi))
