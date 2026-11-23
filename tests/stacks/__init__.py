@@ -74,6 +74,7 @@ NTCP_NO_AUTOCORK = "ntcp-no-autocork"
 XYLEM_HARDWARE_TIMESTAMPS = "xylem-hardware-timestamps"
 XYLEM_KERNEL_TIMESTAMPS = "xylem-kernel-timestamps"
 NTCP_OWNER_RESIDENCE = "ntcp-owner-residence"
+LATENCY_BREAKDOWN = "latency-breakdown"
 DIAGNOSTICS = {
     NTCP_NO_AUTOCORK: dict(
         stacks=("ntcp",), lifts=(),
@@ -106,6 +107,14 @@ DIAGNOSTICS = {
              "port, timestamp records on every connection, a clock pairing every 100 ms and one clock read per "
              "drive. Compare it only with runs of the same diagnostic (shims since residence-plus read the clock "
              "once more per drive than earlier ones)."),
+    LATENCY_BREAKDOWN: dict(
+        stacks=("linux", "ntcp", "caladan"), lifts=(),
+        what="Runs the opt-in traced latency_trace=true build (DPDK ethdev RX/TX ring + socket-mux per-worker "
+             "ring + Linux CO-RE eBPF collector + offline 5-bucket joiner into latency-breakdown.json), "
+             "decomposing per-request latency into exec, notify_sync, queue, preempt_direct, and "
+             "preempt_indirect. Dynamically uses hardware NIC RX timestamps (T0->T6) where supported and "
+             "degrades cleanly to software/poll timestamps (T1->T6) otherwise. Never compared against baseline "
+             "runs."),
 }
 # The diagnostic of each Xylem timestamp source (run.py --measure-client-timestamps).
 TIMESTAMP_DIAGNOSTICS = {d["timestamps"]: name for name, d in DIAGNOSTICS.items() if "timestamps" in d}

@@ -5,7 +5,7 @@
 # `benchmarks` (the flake's benchmark sets), `profileTools` (the framework's
 # flamegraph tools) and `xylem` (the latency measurement tool, a measure-mode
 # load) are what plugins may take beside pkgs.
-{ pkgs, nixosSystem, evalsync, stack-executor, benchmarks, xylem }:
+{ pkgs, nixosSystem, evalsync, stack-executor, benchmarks, benchmarks-trace ? { }, xylem }:
 let
   inherit (pkgs) lib;
 
@@ -40,10 +40,15 @@ let
     ln -s ${pkgs.inferno}/bin/inferno-collapse-perf ${pkgs.inferno}/bin/inferno-flamegraph $out/bin/
   '';
 
+  # Opt-in per-request latency breakdown tools (tests/trace): CO-RE eBPF collector,
+  # control window helper, and offline 5-bucket joiner.
+  traceTools = import ./trace { inherit pkgs; };
+
   # Plugins: their guest roots and client tools as derivations. A plugin's
   # default.nix takes the inputs it names of { pkgs, evalsync, stack-executor,
-  # benchmarks, profileTools, xylem } and may add `selftest`, which tests.selftest builds.
-  pluginInputs = { inherit pkgs evalsync stack-executor benchmarks profileTools xylem; };
+  # benchmarks, benchmarks-trace, profileTools, traceTools, xylem } and may add
+  # `selftest`, which tests.selftest builds.
+  pluginInputs = { inherit pkgs evalsync stack-executor benchmarks benchmarks-trace profileTools traceTools xylem; };
   importPlugin = path:
     let f = import path; in f (builtins.intersectAttrs (builtins.functionArgs f) pluginInputs);
   smoke = importPlugin ./smoke;
@@ -70,12 +75,12 @@ let
   };
 
   selftest = import ./selftest {
-    inherit pkgs kernelPackages guests profileTools;
+    inherit pkgs kernelPackages guests profileTools traceTools;
     plugins = { inherit smoke; } // plugins;
   };
 in
 {
-  inherit defaultKernel hostTools bareTools selftest smoke profileTools;
+  inherit defaultKernel hostTools bareTools selftest smoke profileTools traceTools;
   benchmarks = plugins;
   kernels = lib.mapAttrs (_: kp: kp.kernel.version) kernelPackages;
   agent = guest.agent;

@@ -5,7 +5,7 @@
 # perf matches the kernel and that Caladan's modules carry the kernel's vermagic.
 # Every plugin's test_*.py (tests/smoke, tests/benchmarks/<name>) runs here too,
 # and a plugin's own `selftest` derivation is built as a dependency.
-{ pkgs, kernelPackages, guests, plugins, profileTools }:
+{ pkgs, kernelPackages, guests, plugins, profileTools, traceTools }:
 let
   inherit (pkgs) lib;
 
@@ -17,6 +17,7 @@ let
       ../guest/agent
       ../stacks
       ../smoke
+      ../trace
       (lib.fileset.maybeMissing ../benchmarks)
       ./.
     ];
@@ -47,6 +48,8 @@ pkgs.runCommand "stackbench-tests-selftest"
   nativeBuildInputs = [ pkgs.python310 pkgs.python3 pkgs.kmod ];
   # the profiling pipeline's tools, for its test on a canned perf script
   STACKBENCH_PROFILE_TOOLS = profileTools;
+  # the latency-breakdown tracer tools, for offline ctrl/join selftests
+  STACKBENCH_TRACE_TOOLS = traceTools;
   pluginSelftests = lib.concatStringsSep " " (lib.mapAttrsToList (_: p: toString (p.selftest or "")) plugins);
 } ''
   ${lib.concatStrings (lib.mapAttrsToList kernelCheck kernelPackages)}

@@ -1,0 +1,267 @@
+#ifndef SB_TRACE_WIRE_H
+#define SB_TRACE_WIRE_H
+
+#ifdef __bpf__
+/* Minimal fixed-width types for BPF target without libc <stdint.h>. */
+typedef unsigned char      uint8_t;
+typedef unsigned short     uint16_t;
+typedef unsigned int       uint32_t;
+typedef unsigned long long uint64_t;
+typedef signed char        int8_t;
+typedef short              int16_t;
+typedef int                int32_t;
+typedef long long          int64_t;
+#else
+#include <stdint.h>
+#endif
+
+/* ============================================================================
+ * 1. Control file (<STACKBENCH_TRACE_DIR>/ctrl, 64 bytes)
+ * ============================================================================ */
+
+#define SB_CTRL_MAGIC   0x53425443U /* "SBTC" */
+#define SB_CTRL_VERSION 1U
+
+struct sb_trace_ctrl {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t active;        /* 0=paused, 1=open */
+    uint32_t window_id;
+    uint64_t open_mono_ns;
+    uint64_t close_mono_ns;
+    uint8_t  pad[32];
+};
+
+/* ============================================================================
+ * 2. Ring file header (128 bytes)
+ * ============================================================================ */
+
+#define SB_RING_MAGIC   0x53425247U /* "SBRG" */
+#define SB_RING_VERSION 1U
+
+enum sb_ring_kind {
+    SB_RING_DPDK_RX = 1,
+    SB_RING_DPDK_TX = 2,
+    SB_RING_MUX     = 3,
+    SB_RING_EBPF    = 4,
+};
+
+struct sb_ring_header {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t kind;
+    uint32_t pid;
+    uint32_t tid;
+    uint32_t port_or_worker;
+    uint32_t queue_id;
+    uint32_t hw_rx_ts;        /* 1 if NIC HW RX timestamps + clock/PHC active, else 0 */
+    uint64_t capacity;
+    uint64_t write_idx;
+    uint64_t dropped;
+    uint64_t tsc_hz_hint;
+    char     driver_name[32];
+    uint8_t  reserved[32];    /* bytes 96..127 -> exact 128-byte header */
+};
+
+/* ============================================================================
+ * 3. 64-byte Trace Records (all little-endian; IPs/ports host byte order,
+ *    server-centric: cli_ip/cli_port = client, srv_ip/srv_port = server)
+ * ============================================================================ */
+
+enum sb_rec_type {
+    SB_REC_CLOCK_SYNC = 1,
+    SB_REC_CONN_ISN   = 2,
+    SB_REC_DPDK_RX    = 3,
+    SB_REC_DPDK_TX    = 4,
+    SB_REC_IDLE_EDGE  = 5,
+    SB_REC_MUX_REQ    = 6,
+    SB_REC_EBPF_RX    = 7,
+    SB_REC_EBPF_TX    = 8,
+    SB_REC_EBPF_SCHED = 9,
+};
+
+/* Flag & enum constants */
+#define SB_DELTA_NONE              0xFFFFFFFFU
+
+#define SB_CLOCK_SYNC_HAS_NIC_CLK  (1U << 0)
+#define SB_CLOCK_SYNC_HAS_PHC_NS   (1U << 1)
+
+#define SB_CONN_ISN_CLI_SYN        0U
+#define SB_CONN_ISN_SRV_SYNACK     1U
+#define SB_CONN_ISN_LINUX_RX_BASE  2U
+#define SB_CONN_ISN_LINUX_TX_BASE  3U
+
+#define SB_DPDK_FLAG_HAS_T0_HW     (1U << 0)
+
+#define SB_IDLE_LAYER_DPDK_RX      0U
+#define SB_IDLE_LAYER_MUX_EPOLL    1U
+#define SB_IDLE_STATE_EXIT         0U
+#define SB_IDLE_STATE_ENTER        1U
+
+#define SB_MUX_FLAG_HAS_T3         (1U << 0)
+
+#define SB_EBPF_FLAG_HAS_T0_HW     (1U << 0)
+#define SB_EBPF_FLAG_HAS_T1_SW     (1U << 1)
+
+#define SB_SCHED_SWITCH            1U
+#define SB_SCHED_WAKING            2U
+#define SB_SCHED_IRQ_ENTRY         3U
+#define SB_SCHED_IRQ_EXIT          4U
+#define SB_SCHED_SOFTIRQ_ENTRY     5U
+#define SB_SCHED_SOFTIRQ_EXIT      6U
+
+struct sb_rec_clock_sync {
+    uint8_t  type;          /* SB_REC_CLOCK_SYNC (1) */
+    uint8_t  flags;         /* bit0=has_nic_clk, bit1=has_phc_ns */
+    uint16_t cpu;
+    uint32_t tid;
+    uint64_t rdtsc_lo;
+    uint64_t mono_ns;
+    uint64_t rdtsc_mid;
+    uint64_t nic_clk_ticks;
+    uint64_t rdtsc_hi;
+    uint64_t aux;
+    uint8_t  pad[8];
+};
+
+struct sb_rec_conn_isn {
+    uint8_t  type;          /* SB_REC_CONN_ISN (2) */
+    uint8_t  dir;           /* 0=cli->srv SYN, 1=srv->cli SYN-ACK, 2=linux_rx_base, 3=linux_tx_base */
+    uint16_t cpu;
+    uint32_t tid;
+    uint64_t ts;
+    uint32_t cli_ip;
+    uint32_t srv_ip;
+    uint16_t cli_port;
+    uint16_t srv_port;
+    uint32_t first_data_seq;
+    uint64_t byte_offset;
+    uint8_t  pad[24];
+};
+
+struct sb_rec_dpdk_pkt {
+    uint8_t  type;          /* SB_REC_DPDK_RX (3) or SB_REC_DPDK_TX (4) */
+    uint8_t  flags;         /* bit0=has_t0_hw */
+    uint16_t cpu;
+    uint32_t tid;
+    uint64_t rdtsc;
+    uint64_t t0_nic_raw;
+    uint32_t cli_ip;
+    uint32_t srv_ip;
+    uint16_t cli_port;
+    uint16_t srv_port;
+    uint32_t tcp_seq;
+    uint32_t payload_len;
+    uint16_t port_id;
+    uint16_t queue_id;
+    uint16_t batch_len;
+    uint16_t batch_idx;
+    uint8_t  pad[12];
+};
+
+struct sb_rec_idle_edge {
+    uint8_t  type;          /* SB_REC_IDLE_EDGE (5) */
+    uint8_t  layer;         /* 0=dpdk_rx, 1=mux_epoll */
+    uint8_t  state;         /* 1=enter_idle, 0=exit_idle */
+    uint8_t  pad0;
+    uint16_t cpu;
+    uint16_t pad1;
+    uint64_t ts;
+    uint32_t tid;
+    uint32_t port_or_worker;
+    uint32_t queue_id;
+    uint32_t pad2;
+    uint8_t  pad[32];
+};
+
+struct sb_rec_mux_req {
+    uint8_t  type;          /* SB_REC_MUX_REQ (6) */
+    uint8_t  flags;         /* bit0=has_t3 */
+    uint16_t cpu;
+    uint32_t tid;
+    uint64_t t5_send_exit;
+    uint32_t dt3_epoll_ret;
+    uint32_t dt4_recv_enter;
+    uint32_t dt4_recv_exit;
+    uint32_t dt5_send_enter;
+    uint32_t cli_ip;
+    uint32_t srv_ip;
+    uint16_t cli_port;
+    uint16_t srv_port;
+    uint32_t rx_bytes_end;
+    uint32_t tx_bytes_end;
+    uint32_t rx_len;
+    uint32_t tx_len;
+    uint32_t worker_id;
+};
+
+struct sb_rec_ebpf_pkt {
+    uint8_t  type;          /* SB_REC_EBPF_RX (7) or SB_REC_EBPF_TX (8) */
+    uint8_t  flags;         /* bit0=has_t0_hw, bit1=has_t1_sw */
+    uint16_t cpu;
+    uint32_t tid;
+    uint64_t t2_or_t6_mono_ns;
+    uint64_t t0_hwtstamp_ns;
+    uint64_t t1_skb_tstamp_ns;
+    uint32_t cli_ip;
+    uint32_t srv_ip;
+    uint16_t cli_port;
+    uint16_t srv_port;
+    uint32_t tcp_seq;
+    uint32_t payload_len;
+    uint8_t  pad[12];
+};
+
+struct sb_rec_ebpf_sched {
+    uint8_t  type;          /* SB_REC_EBPF_SCHED (9) */
+    uint8_t  subtype;       /* 1=sched_switch, 2=sched_waking, 3=irq_entry, 4=irq_exit, 5=softirq_entry, 6=softirq_exit */
+    uint16_t cpu;
+    uint32_t tid;
+    uint64_t mono_ns;
+    uint32_t prev_pid;
+    uint32_t next_pid;
+    uint64_t prev_state;
+    uint8_t  pad[32];
+};
+
+union sb_trace_rec {
+    uint8_t                  raw[64];
+    uint8_t                  type;
+    struct sb_rec_clock_sync clock_sync;
+    struct sb_rec_conn_isn   conn_isn;
+    struct sb_rec_dpdk_pkt   dpdk_pkt;
+    struct sb_rec_idle_edge  idle_edge;
+    struct sb_rec_mux_req    mux_req;
+    struct sb_rec_ebpf_pkt   ebpf_pkt;
+    struct sb_rec_ebpf_sched ebpf_sched;
+};
+
+/* ============================================================================
+ * 4. eBPF collector runtime configuration map value
+ * ============================================================================ */
+
+#define SB_EBPF_CPU_MASK_WORDS 16 /* 16 * 64 = 1024 CPUs */
+
+struct sb_ebpf_cfg {
+    uint32_t active;
+    uint32_t enable_net;
+    uint32_t target_ifindex;
+    uint32_t target_srv_port;
+    uint32_t filter_cpus;   /* 0=all CPUs, 1=apply cpu_mask */
+    uint32_t pad0;
+    uint64_t cpu_mask[SB_EBPF_CPU_MASK_WORDS];
+};
+
+/* Compile-time layout assertions */
+_Static_assert(sizeof(struct sb_trace_ctrl) == 64, "sb_trace_ctrl must be 64 bytes");
+_Static_assert(sizeof(struct sb_ring_header) == 128, "sb_ring_header must be 128 bytes");
+_Static_assert(sizeof(struct sb_rec_clock_sync) == 64, "sb_rec_clock_sync must be 64 bytes");
+_Static_assert(sizeof(struct sb_rec_conn_isn) == 64, "sb_rec_conn_isn must be 64 bytes");
+_Static_assert(sizeof(struct sb_rec_dpdk_pkt) == 64, "sb_rec_dpdk_pkt must be 64 bytes");
+_Static_assert(sizeof(struct sb_rec_idle_edge) == 64, "sb_rec_idle_edge must be 64 bytes");
+_Static_assert(sizeof(struct sb_rec_mux_req) == 64, "sb_rec_mux_req must be 64 bytes");
+_Static_assert(sizeof(struct sb_rec_ebpf_pkt) == 64, "sb_rec_ebpf_pkt must be 64 bytes");
+_Static_assert(sizeof(struct sb_rec_ebpf_sched) == 64, "sb_rec_ebpf_sched must be 64 bytes");
+_Static_assert(sizeof(union sb_trace_rec) == 64, "sb_trace_rec must be 64 bytes");
+
+#endif /* SB_TRACE_WIRE_H */

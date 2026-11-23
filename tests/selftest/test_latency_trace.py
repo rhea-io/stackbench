@@ -1,0 +1,1920 @@
+"""Comprehensive offline synthetic unit tests for Stackbench's per-request
+latency breakdown tracer (ctrl, ring format, clock calibration, join.py,
+and 5-bucket conservation).
+
+Runs completely offline with zero QEMU VMs, zero NIC access, and zero eBPF
+kernel loading. Uses only Python 3 stdlib (+ compiled stackbench-trace-ctrl
+binary from PATH or freshly compiled in a TemporaryDirectory).
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TESTS_ROOT = Path(__file__).resolve().parents[1]
+for _p in (TESTS_ROOT, TESTS_ROOT / "guest" / "agent", TESTS_ROOT / "harness"):
+    if str(_p) not in sys.path:
+        sys.path.append(str(_p))
+
+TRACE_DIR_SRC = TESTS_ROOT / "trace"
+JOIN_PY_PATH = TRACE_DIR_SRC / "join.py"
+CTRL_C_PATH = TRACE_DIR_SRC / "ebpf" / "stackbench_trace_ctrl.c"
+EBPF_INC_DIR = TRACE_DIR_SRC / "ebpf"
+
+
+def _find_trace_tool(name: str) -> str | None:
+    tools_dir = os.environ.get("STACKBENCH_TRACE_TOOLS")
+    if tools_dir:
+        candidate = Path(tools_dir) / "bin" / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which(name)
+
+
+def _load_join_module():
+    spec = importlib.util.spec_from_file_location("stackbench_trace_join", JOIN_PY_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["stackbench_trace_join"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+join = _load_join_module()
+
+
+def ip4(text: str) -> int:
+    """Host-byte-order uint32 IPv4 address matching ntohl() wire contract."""
+    return struct.unpack("!I", socket.inet_aton(text))[0]
+
+
+def write_ctrl_file(
+    trace_dir: Path,
+    *,
+    active: int = 0,
+    window_id: int = 1,
+    open_mono_ns: int = 1_000_000_000,
+    close_mono_ns: int = 1_100_000_000,
+) -> Path:
+    path = trace_dir / "ctrl"
+    raw = join.CTRL_STRUCT.pack(
+        join.SB_CTRL_MAGIC,
+        join.SB_CTRL_VERSION,
+        active,
+        window_id,
+        open_mono_ns,
+        close_mono_ns,
+        b"\x00" * 32,
+    )
+    path.write_bytes(raw)
+    return path
+
+
+def write_ring_file(
+    path: Path,
+    *,
+    kind: int,
+    pid: int,
+    tid: int,
+    port_or_worker: int,
+    queue_id: int,
+    hw_rx_ts: bool,
+    records: list[bytes],
+    tsc_hz_hint: int = 2_000_000_000,
+    driver_name: str = "",
+    capacity: int | None = None,
+    dropped: int = 0,
+) -> Path:
+    cap = capacity if capacity is not None else max(len(records), 16)
+    assert cap >= len(records)
+    drv = driver_name.encode("utf-8")[:31].ljust(32, b"\x00")
+    hdr = join.RING_HDR_STRUCT.pack(
+        join.SB_RING_MAGIC,
+        join.SB_RING_VERSION,
+        kind,
+        pid,
+        tid,
+        port_or_worker,
+        queue_id,
+        1 if hw_rx_ts else 0,
+        cap,
+        len(records),
+        dropped,
+        tsc_hz_hint,
+        drv,
+        b"\x00" * 32,
+    )
+    body = b"".join(records) + b"\x00" * ((cap - len(records)) * join.REC_SIZE)
+    path.write_bytes(hdr + body)
+    return path
+
+
+def rec_clock_sync(
+    *,
+    flags: int,
+    cpu: int,
+    tid: int,
+    rdtsc_lo: int,
+    mono_ns: int,
+    rdtsc_mid: int,
+    nic_clk_ticks: int = 0,
+    rdtsc_hi: int | None = None,
+    aux: int = 0,
+) -> bytes:
+    if rdtsc_hi is None:
+        rdtsc_hi = rdtsc_mid
+    return join.REC_CLOCK_SYNC_STRUCT.pack(
+        join.SB_REC_CLOCK_SYNC,
+        flags,
+        cpu,
+        tid,
+        rdtsc_lo,
+        mono_ns,
+        rdtsc_mid,
+        nic_clk_ticks,
+        rdtsc_hi,
+        aux,
+        b"\x00" * 8,
+    )
+
+
+def rec_conn_isn(
+    *,
+    direction: int,
+    cpu: int,
+    tid: int,
+    ts: int,
+    cli_ip: int,
+    srv_ip: int,
+    cli_port: int,
+    srv_port: int,
+    first_data_seq: int,
+    byte_offset: int = 0,
+) -> bytes:
+    return join.REC_CONN_ISN_STRUCT.pack(
+        join.SB_REC_CONN_ISN,
+        direction,
+        cpu,
+        tid,
+        ts,
+        cli_ip,
+        srv_ip,
+        cli_port,
+        srv_port,
+        first_data_seq & 0xFFFFFFFF,
+        byte_offset,
+        b"\x00" * 24,
+    )
+
+
+def rec_dpdk_pkt(
+    *,
+    is_rx: bool,
+    flags: int,
+    cpu: int,
+    tid: int,
+    rdtsc: int,
+    t0_nic_raw: int,
+    cli_ip: int,
+    srv_ip: int,
+    cli_port: int,
+    srv_port: int,
+    tcp_seq: int,
+    payload_len: int,
+    port_id: int = 0,
+    queue_id: int = 0,
+    batch_len: int = 1,
+    batch_idx: int = 0,
+) -> bytes:
+    return join.REC_DPDK_PKT_STRUCT.pack(
+        join.SB_REC_DPDK_RX if is_rx else join.SB_REC_DPDK_TX,
+        flags,
+        cpu,
+        tid,
+        rdtsc,
+        t0_nic_raw,
+        cli_ip,
+        srv_ip,
+        cli_port,
+        srv_port,
+        tcp_seq & 0xFFFFFFFF,
+        payload_len,
+        port_id,
+        queue_id,
+        batch_len,
+        batch_idx,
+        b"\x00" * 12,
+    )
+
+
+def rec_idle_edge(
+    *,
+    layer: int,
+    state: int,
+    cpu: int,
+    ts: int,
+    tid: int,
+    port_or_worker: int,
+    queue_id: int = 0,
+) -> bytes:
+    return join.REC_IDLE_EDGE_STRUCT.pack(
+        join.SB_REC_IDLE_EDGE,
+        layer,
+        state,
+        0,
+        cpu,
+        0,
+        ts,
+        tid,
+        port_or_worker,
+        queue_id,
+        0,
+        b"\x00" * 32,
+    )
+
+
+def rec_mux_req(
+    *,
+    cpu: int,
+    tid: int,
+    t5_send_exit: int,
+    dt3_epoll_ret: int,
+    dt4_recv_enter: int,
+    dt4_recv_exit: int,
+    dt5_send_enter: int,
+    cli_ip: int,
+    srv_ip: int,
+    cli_port: int,
+    srv_port: int,
+    rx_bytes_end: int,
+    tx_bytes_end: int,
+    rx_len: int,
+    tx_len: int,
+    worker_id: int,
+    has_t3: bool = True,
+) -> bytes:
+    flags = join.SB_MUX_FLAG_HAS_T3 if has_t3 else 0
+    return join.REC_MUX_REQ_STRUCT.pack(
+        join.SB_REC_MUX_REQ,
+        flags,
+        cpu,
+        tid,
+        t5_send_exit,
+        dt3_epoll_ret if has_t3 else join.SB_DELTA_NONE,
+        dt4_recv_enter,
+        dt4_recv_exit,
+        dt5_send_enter,
+        cli_ip,
+        srv_ip,
+        cli_port,
+        srv_port,
+        rx_bytes_end & 0xFFFFFFFF,
+        tx_bytes_end & 0xFFFFFFFF,
+        rx_len,
+        tx_len,
+        worker_id,
+    )
+
+
+def rec_ebpf_pkt(
+    *,
+    is_rx: bool,
+    flags: int,
+    cpu: int,
+    tid: int,
+    t2_or_t6_mono_ns: int,
+    t0_hwtstamp_ns: int,
+    t1_skb_tstamp_ns: int,
+    cli_ip: int,
+    srv_ip: int,
+    cli_port: int,
+    srv_port: int,
+    tcp_seq: int,
+    payload_len: int,
+) -> bytes:
+    return join.REC_EBPF_PKT_STRUCT.pack(
+        join.SB_REC_EBPF_RX if is_rx else join.SB_REC_EBPF_TX,
+        flags,
+        cpu,
+        tid,
+        t2_or_t6_mono_ns,
+        t0_hwtstamp_ns,
+        t1_skb_tstamp_ns,
+        cli_ip,
+        srv_ip,
+        cli_port,
+        srv_port,
+        tcp_seq & 0xFFFFFFFF,
+        payload_len,
+        b"\x00" * 12,
+    )
+
+
+def rec_ebpf_sched(
+    *,
+    subtype: int,
+    cpu: int,
+    tid: int,
+    mono_ns: int,
+    prev_pid: int = 0,
+    next_pid: int = 0,
+    prev_state: int = 0,
+) -> bytes:
+    return join.REC_EBPF_SCHED_STRUCT.pack(
+        join.SB_REC_EBPF_SCHED,
+        subtype,
+        cpu,
+        tid,
+        mono_ns,
+        prev_pid,
+        next_pid,
+        prev_state,
+        b"\x00" * 32,
+    )
+
+
+def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
+    """Validate required JSON schema fields and 5-bucket conservation invariants."""
+    for top_key in ("metadata", "stages_ns", "buckets_ns", "waterfalls"):
+        tc.assertIn(top_key, report)
+
+    meta = report["metadata"]
+    for key in (
+        "stack",
+        "driver_name",
+        "hw_rx_ts",
+        "window_ms",
+        "matched_requests",
+        "unmatched_mux_requests",
+        "unmatched_rate",
+        "clock_sync_pairs",
+        "conservation_max_err_ns",
+        "clock_bit_width",
+    ):
+        tc.assertIn(key, meta)
+    tc.assertIsInstance(meta["hw_rx_ts"], bool)
+    tc.assertEqual(meta["conservation_max_err_ns"], 0)
+
+    stages = report["stages_ns"]
+    for sname in join.STAGE_NAMES:
+        tc.assertIn(sname, stages)
+        for stat_k in ("count", "mean", "min", "p50", "p90", "p95", "p99", "p999", "max"):
+            tc.assertIn(stat_k, stages[sname])
+
+    buckets = report["buckets_ns"]
+    for bname in join.BUCKET_NAMES:
+        tc.assertIn(bname, buckets)
+        for stat_k in ("mean", "share_pct", "p50", "p95", "p99", "tail_p99_mean"):
+            tc.assertIn(stat_k, buckets[bname])
+
+    if meta["matched_requests"] > 0:
+        share_sum = sum(buckets[b]["share_pct"] for b in join.BUCKET_NAMES)
+        tc.assertAlmostEqual(share_sum, 100.0, delta=0.05)
+
+    for wf in report["waterfalls"]:
+        for key in ("request_id", "conn", "total_ns", "stages_ns", "buckets_ns", "preceding_requests"):
+            tc.assertIn(key, wf)
+        bsum = sum(wf["buckets_ns"][b] for b in join.BUCKET_NAMES)
+        tc.assertEqual(bsum, wf["total_ns"])
+        for b in join.BUCKET_NAMES:
+            tc.assertGreaterEqual(wf["buckets_ns"][b], 0)
+
+
+class LatencyTraceTest(unittest.TestCase):
+    """Offline synthetic tests covering DPDK (64-bit, 40-bit wrap, ixgbe fallback),
+    Linux eBPF (PHC T0 + full preemption/indirect preemption, ixgbe fallback),
+    and end-to-end CLI execution."""
+
+    def test_1_dpdk_mlx5_with_64bit_t0(self) -> None:
+        """DPDK (ntcp) WITH 64-bit mlx5 NIC HW RX timestamps: exact stage times & 5-bucket conservation."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t1_") as tmp:
+            tdir = Path(tmp)
+            # 2 GHz TSC: tsc = 2 * mono_ns; 1 GHz NIC clock: nic = 500_000_000_000 + mono_ns
+            nic_base = 500_000_000_000
+            mono_base = 10_000_000_000
+            tsc = lambda m: 2 * m
+            nic = lambda m: nic_base + m
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_base + 100_000_000)
+
+            cli = ip4("10.0.0.2")
+            srv = ip4("10.0.0.1")
+            cport, sport = 41000, 2117
+            cli_isn = 0x10000000
+            srv_isn = 0x20000000
+
+            rx_recs: list[bytes] = []
+            tx_recs: list[bytes] = []
+            mux_recs: list[bytes] = []
+
+            # Clock sync anchors spanning the window
+            for off in (0, 50_000_000, 100_000_000):
+                m = mono_base + off
+                rx_recs.append(
+                    rec_clock_sync(
+                        flags=join.SB_CLOCK_SYNC_HAS_NIC_CLK,
+                        cpu=33,
+                        tid=1001,
+                        rdtsc_lo=tsc(m) - 20,
+                        mono_ns=m,
+                        rdtsc_mid=tsc(m) + 20,
+                        nic_clk_ticks=nic(m + 20),
+                        rdtsc_hi=tsc(m) + 60,
+                    )
+                )
+                mux_recs.append(
+                    rec_clock_sync(
+                        flags=0,
+                        cpu=33,
+                        tid=1001,
+                        rdtsc_lo=tsc(m) - 10,
+                        mono_ns=m,
+                        rdtsc_mid=tsc(m) + 10,
+                    )
+                )
+
+            # SYN and SYN-ACK ISNs
+            rx_recs.append(
+                rec_conn_isn(
+                    direction=join.SB_CONN_ISN_CLI_SYN,
+                    cpu=33,
+                    tid=1001,
+                    ts=tsc(mono_base + 1_000),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    first_data_seq=cli_isn,
+                )
+            )
+            tx_recs.append(
+                rec_conn_isn(
+                    direction=join.SB_CONN_ISN_SRV_SYNACK,
+                    cpu=33,
+                    tid=1001,
+                    ts=tsc(mono_base + 2_000),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    first_data_seq=srv_isn,
+                )
+            )
+
+            # Request 0: arrives while DPDK RX was idle [t0-500, t1], mux epoll idle [t1, t3]
+            # Stages:
+            #   t0 -> t1 = 1_500 ns  (idle -> notify_sync)
+            #   t1 -> t2 = 0 ns      (DPDK: T2 == T1)
+            #   t2 -> t3 = 800 ns    (mux idle -> notify_sync)
+            #   t3 -> t4_enter = 200 ns (notify_sync)
+            #   t4_enter -> t4_exit = 400 ns (exec)
+            #   t4_exit -> t5_enter = 3_000 ns (exec)
+            #   t5_enter -> t5_exit = 500 ns (exec)
+            #   t5_exit -> t6 = 1_100 ns (exec)
+            # Total L = T6 - T0 = 7_500 ns: notify_sync = 2_500, exec = 5_000, queue = 0
+            r0_t0 = mono_base + 10_000_000
+            r0_t1 = r0_t0 + 1_500
+            r0_t3 = r0_t1 + 800
+            r0_t4e = r0_t3 + 200
+            r0_t4x = r0_t4e + 400
+            r0_t5e = r0_t4x + 3_000
+            r0_t5x = r0_t5e + 500
+            r0_t6 = r0_t5x + 1_100
+
+            rx_recs.append(
+                rec_idle_edge(
+                    layer=join.SB_IDLE_LAYER_DPDK_RX,
+                    state=join.SB_IDLE_STATE_ENTER,
+                    cpu=33,
+                    ts=tsc(r0_t0 - 500),
+                    tid=1001,
+                    port_or_worker=0,
+                    queue_id=0,
+                )
+            )
+            rx_recs.append(
+                rec_idle_edge(
+                    layer=join.SB_IDLE_LAYER_DPDK_RX,
+                    state=join.SB_IDLE_STATE_EXIT,
+                    cpu=33,
+                    ts=tsc(r0_t1),
+                    tid=1001,
+                    port_or_worker=0,
+                    queue_id=0,
+                )
+            )
+            mux_recs.append(
+                rec_idle_edge(
+                    layer=join.SB_IDLE_LAYER_MUX_EPOLL,
+                    state=join.SB_IDLE_STATE_ENTER,
+                    cpu=33,
+                    ts=tsc(r0_t0 - 200),
+                    tid=1001,
+                    port_or_worker=0,
+                )
+            )
+            mux_recs.append(
+                rec_idle_edge(
+                    layer=join.SB_IDLE_LAYER_MUX_EPOLL,
+                    state=join.SB_IDLE_STATE_EXIT,
+                    cpu=33,
+                    ts=tsc(r0_t3),
+                    tid=1001,
+                    port_or_worker=0,
+                )
+            )
+
+            rx_recs.append(
+                rec_dpdk_pkt(
+                    is_rx=True,
+                    flags=join.SB_DPDK_FLAG_HAS_T0_HW,
+                    cpu=33,
+                    tid=1001,
+                    rdtsc=tsc(r0_t1),
+                    t0_nic_raw=nic(r0_t0),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=cli_isn,
+                    payload_len=64,
+                )
+            )
+            tx_recs.append(
+                rec_dpdk_pkt(
+                    is_rx=False,
+                    flags=0,
+                    cpu=33,
+                    tid=1001,
+                    rdtsc=tsc(r0_t6),
+                    t0_nic_raw=0,
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=srv_isn,
+                    payload_len=128,
+                )
+            )
+            mux_recs.append(
+                rec_mux_req(
+                    cpu=33,
+                    tid=1001,
+                    t5_send_exit=tsc(r0_t5x),
+                    dt3_epoll_ret=tsc(r0_t5x) - tsc(r0_t3),
+                    dt4_recv_enter=tsc(r0_t5x) - tsc(r0_t4e),
+                    dt4_recv_exit=tsc(r0_t5x) - tsc(r0_t4x),
+                    dt5_send_enter=tsc(r0_t5x) - tsc(r0_t5e),
+                    cli_ip=cli,
+                    srv_ip=0,  # verify 3-tuple fallback when mux srv_ip == 0
+                    cli_port=cport,
+                    srv_port=sport,
+                    rx_bytes_end=64,
+                    tx_bytes_end=128,
+                    rx_len=64,
+                    tx_len=128,
+                    worker_id=0,
+                )
+            )
+
+            # Request 1: queued behind Request 0 while worker is busy!
+            # Arrives at r1_t0 = r0_t4x + 1_000 (while r0 is executing), T1 = r1_t0 + 600 (busy -> queue),
+            # processed immediately after r0 finishes: r1_t4e = r0_t6 + 300
+            r1_t0 = r0_t4x + 1_000
+            r1_t1 = r1_t0 + 600
+            r1_t3 = r0_t6 + 100
+            r1_t4e = r0_t6 + 300
+            r1_t4x = r1_t4e + 400
+            r1_t5e = r1_t4x + 2_000
+            r1_t5x = r1_t5e + 400
+            r1_t6 = r1_t5x + 900
+
+            rx_recs.append(
+                rec_dpdk_pkt(
+                    is_rx=True,
+                    flags=join.SB_DPDK_FLAG_HAS_T0_HW,
+                    cpu=33,
+                    tid=1001,
+                    rdtsc=tsc(r1_t1),
+                    t0_nic_raw=nic(r1_t0),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=cli_isn + 64,
+                    payload_len=64,
+                )
+            )
+            tx_recs.append(
+                rec_dpdk_pkt(
+                    is_rx=False,
+                    flags=0,
+                    cpu=33,
+                    tid=1001,
+                    rdtsc=tsc(r1_t6),
+                    t0_nic_raw=0,
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=srv_isn + 128,
+                    payload_len=128,
+                )
+            )
+            mux_recs.append(
+                rec_mux_req(
+                    cpu=33,
+                    tid=1001,
+                    t5_send_exit=tsc(r1_t5x),
+                    dt3_epoll_ret=tsc(r1_t5x) - tsc(r1_t3),
+                    dt4_recv_enter=tsc(r1_t5x) - tsc(r1_t4e),
+                    dt4_recv_exit=tsc(r1_t5x) - tsc(r1_t4x),
+                    dt5_send_enter=tsc(r1_t5x) - tsc(r1_t5e),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    rx_bytes_end=128,
+                    tx_bytes_end=256,
+                    rx_len=64,
+                    tx_len=128,
+                    worker_id=0,
+                )
+            )
+
+            write_ring_file(
+                tdir / "dpdk_1001_rx_p0_q0.ring",
+                kind=join.SB_RING_DPDK_RX,
+                pid=1001,
+                tid=1001,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=True,
+                driver_name="mlx5_pci",
+                records=rx_recs,
+            )
+            write_ring_file(
+                tdir / "dpdk_1001_tx_p0_q0.ring",
+                kind=join.SB_RING_DPDK_TX,
+                pid=1001,
+                tid=1001,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=True,
+                driver_name="mlx5_pci",
+                records=tx_recs,
+            )
+            write_ring_file(
+                tdir / "mux_1001_w0.ring",
+                kind=join.SB_RING_MUX,
+                pid=1001,
+                tid=1001,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="ntcp",
+                records=mux_recs,
+            )
+
+            report = join.join_trace(tdir, stack="ntcp", waterfalls_k=10)
+            validate_report_schema(self, report)
+
+            meta = report["metadata"]
+            self.assertEqual(meta["stack"], "ntcp")
+            self.assertEqual(meta["driver_name"], "mlx5_pci")
+            self.assertTrue(meta["hw_rx_ts"])
+            self.assertEqual(meta["matched_requests"], 2)
+            self.assertEqual(meta["unmatched_mux_requests"], 0)
+            self.assertEqual(meta["clock_bit_width"], 64)
+            self.assertAlmostEqual(meta["window_ms"], 100.0, places=3)
+
+            wf_by_id = {w["request_id"]: w for w in report["waterfalls"]}
+            w0 = wf_by_id[0]
+            self.assertEqual(w0["total_ns"], 7_500)
+            self.assertEqual(w0["stages_ns"]["t0_to_t1"], 1_500)
+            self.assertEqual(w0["stages_ns"]["t1_to_t2"], 0)
+            self.assertEqual(w0["stages_ns"]["t2_to_t3"], 800)
+            self.assertEqual(w0["stages_ns"]["t3_to_t4_enter"], 200)
+            self.assertEqual(w0["stages_ns"]["t4_enter_to_t4_exit"], 400)
+            self.assertEqual(w0["stages_ns"]["t4_exit_to_t5_enter"], 3_000)
+            self.assertEqual(w0["stages_ns"]["t5_enter_to_t5_exit"], 500)
+            self.assertEqual(w0["stages_ns"]["t5_exit_to_t6"], 1_100)
+            self.assertEqual(w0["buckets_ns"], {
+                "exec": 5_000,
+                "notify_sync": 2_500,
+                "queue": 0,
+                "preempt_direct": 0,
+                "preempt_indirect": 0,
+            })
+
+            w1 = wf_by_id[1]
+            expected_r1_total = r1_t6 - r1_t0
+            self.assertEqual(w1["total_ns"], expected_r1_total)
+            self.assertEqual(w1["preceding_requests"], [0])
+            self.assertGreater(w1["buckets_ns"]["queue"], 0)
+            self.assertEqual(sum(w1["buckets_ns"].values()), expected_r1_total)
+
+    def test_2_dpdk_e810_40bit_wrap_and_split_process(self) -> None:
+        """Split-process Caladan/DPDK (different PIDs) with Intel E810 40-bit counter crossing (1 << 40)."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t2_") as tmp:
+            tdir = Path(tmp)
+            # 2 GHz TSC; 40-bit NIC counter at 1 tick/ns wrapping across 2^40 right in the middle!
+            mask40 = (1 << 40) - 1
+            mono_base = 50_000_000_000
+            # At mono_base, nic_clk = (1 << 40) - 20_000_000 (20 ms before 40-bit wrap)
+            nic_offset = (1 << 40) - 20_000_000
+            tsc = lambda m: 2 * m
+            nic40 = lambda m: (nic_offset + (m - mono_base)) & mask40
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_base + 60_000_000)
+
+            cli = ip4("10.10.0.5")
+            srv = ip4("10.10.0.1")
+            cport, sport = 52000, 2117
+            cli_isn = 0xFFFFFFE0  # Also exercise 32-bit TCP seq wraparound!
+            srv_isn = 0xFFFFFFF0
+
+            rx_recs: list[bytes] = []
+            tx_recs: list[bytes] = []
+            mux_recs: list[bytes] = []
+
+            # Split PIDs: iokernel DPDK is pid 2001, app mux is pid 2002
+            for off in (0, 15_000_000, 30_000_000, 45_000_000, 60_000_000):
+                m = mono_base + off
+                rx_recs.append(
+                    rec_clock_sync(
+                        flags=join.SB_CLOCK_SYNC_HAS_NIC_CLK,
+                        cpu=35,
+                        tid=2001,
+                        rdtsc_lo=tsc(m) - 10,
+                        mono_ns=m,
+                        rdtsc_mid=tsc(m) + 10,
+                        nic_clk_ticks=nic40(m + 10),
+                        rdtsc_hi=tsc(m) + 30,
+                    )
+                )
+                mux_recs.append(
+                    rec_clock_sync(
+                        flags=0,
+                        cpu=37,
+                        tid=2002,
+                        rdtsc_lo=tsc(m) - 10,
+                        mono_ns=m,
+                        rdtsc_mid=tsc(m) + 10,
+                    )
+                )
+
+            rx_recs.append(
+                rec_conn_isn(
+                    direction=join.SB_CONN_ISN_CLI_SYN,
+                    cpu=35,
+                    tid=2001,
+                    ts=tsc(mono_base + 500),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    first_data_seq=cli_isn,
+                )
+            )
+            tx_recs.append(
+                rec_conn_isn(
+                    direction=join.SB_CONN_ISN_SRV_SYNACK,
+                    cpu=35,
+                    tid=2001,
+                    ts=tsc(mono_base + 800),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    first_data_seq=srv_isn,
+                )
+            )
+
+            # 3 requests: before wrap, straddling exact 2^40 wrap (t0 before wrap, t1 after wrap!), and after wrap
+            req_offsets_and_t0_dt = [
+                (10_000_000, 2_000),   # well before 2^40 wrap
+                (19_999_200, 1_500),   # t0 = 2^40 - 800, t1 = +700 (straddles wrap!)
+                (25_000_000, 1_200),   # after 2^40 wrap
+            ]
+            rx_cum = 0
+            tx_cum = 0
+            for idx, (off, t0_dt) in enumerate(req_offsets_and_t0_dt):
+                t0 = mono_base + off
+                t1 = t0 + t0_dt
+                t3 = t1 + 500
+                t4e = t3 + 200
+                t4x = t4e + 300
+                t5e = t4x + 2_500
+                t5x = t5e + 400
+                t6 = t5x + 800
+
+                rx_len = 64
+                tx_len = 96
+                rx_seq = (cli_isn + rx_cum) & 0xFFFFFFFF
+                tx_seq = (srv_isn + tx_cum) & 0xFFFFFFFF
+                rx_cum += rx_len
+                tx_cum += tx_len
+
+                rx_recs.append(
+                    rec_dpdk_pkt(
+                        is_rx=True,
+                        flags=join.SB_DPDK_FLAG_HAS_T0_HW,
+                        cpu=35,
+                        tid=2001,
+                        rdtsc=tsc(t1),
+                        t0_nic_raw=nic40(t0),
+                        cli_ip=cli,
+                        srv_ip=srv,
+                        cli_port=cport,
+                        srv_port=sport,
+                        tcp_seq=rx_seq,
+                        payload_len=rx_len,
+                    )
+                )
+                tx_recs.append(
+                    rec_dpdk_pkt(
+                        is_rx=False,
+                        flags=0,
+                        cpu=35,
+                        tid=2001,
+                        rdtsc=tsc(t6),
+                        t0_nic_raw=0,
+                        cli_ip=cli,
+                        srv_ip=srv,
+                        cli_port=cport,
+                        srv_port=sport,
+                        tcp_seq=tx_seq,
+                        payload_len=tx_len,
+                    )
+                )
+                mux_recs.append(
+                    rec_mux_req(
+                        cpu=37,
+                        tid=2002,
+                        t5_send_exit=tsc(t5x),
+                        dt3_epoll_ret=tsc(t5x) - tsc(t3),
+                        dt4_recv_enter=tsc(t5x) - tsc(t4e),
+                        dt4_recv_exit=tsc(t5x) - tsc(t4x),
+                        dt5_send_enter=tsc(t5x) - tsc(t5e),
+                        cli_ip=cli,
+                        srv_ip=srv,
+                        cli_port=cport,
+                        srv_port=sport,
+                        rx_bytes_end=rx_cum,
+                        tx_bytes_end=tx_cum,
+                        rx_len=rx_len,
+                        tx_len=tx_len,
+                        worker_id=0,
+                    )
+                )
+
+            # Verify test fixture actually crosses 2^40
+            self.assertGreater(nic40(mono_base + 19_999_200), (1 << 40) - 10_000)
+            self.assertLess(nic40(mono_base + 19_999_200 + 1_500), 10_000)
+
+            write_ring_file(
+                tdir / "dpdk_2001_rx_p0_q0.ring",
+                kind=join.SB_RING_DPDK_RX,
+                pid=2001,
+                tid=2001,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=True,
+                driver_name="net_ice",
+                records=rx_recs,
+            )
+            write_ring_file(
+                tdir / "dpdk_2001_tx_p0_q0.ring",
+                kind=join.SB_RING_DPDK_TX,
+                pid=2001,
+                tid=2001,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=True,
+                driver_name="net_ice",
+                records=tx_recs,
+            )
+            write_ring_file(
+                tdir / "mux_2002_w0.ring",
+                kind=join.SB_RING_MUX,
+                pid=2002,
+                tid=2002,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="caladan",
+                records=mux_recs,
+            )
+
+            report = join.join_trace(tdir, stack="caladan", waterfalls_k=10)
+            validate_report_schema(self, report)
+
+            meta = report["metadata"]
+            self.assertEqual(meta["clock_bit_width"], 40)
+            self.assertTrue(meta["hw_rx_ts"])
+            self.assertEqual(meta["matched_requests"], 3)
+            self.assertEqual(meta["t0_invalid_count"], 0)
+
+            wf_by_id = {w["request_id"]: w for w in report["waterfalls"]}
+            for idx, (_off, expected_t0_dt) in enumerate(req_offsets_and_t0_dt):
+                w = wf_by_id[idx]
+                self.assertEqual(w["stages_ns"]["t0_to_t1"], expected_t0_dt)
+                self.assertEqual(w["total_ns"], expected_t0_dt + 500 + 200 + 300 + 2_500 + 400 + 800)
+
+    def test_2b_dpdk_bug1961_32bit_truncation_and_sanity_fallback(self) -> None:
+        """DPDK Bug 1961: 32-bit truncated mbuf timestamps vs 64-bit read_clock + >50ms sanity fallback."""
+        anchors = [
+            (1_000_000_000, (1 << 42) + 100_000),
+            (1_050_000_000, (1 << 42) + 50_100_000),
+        ]
+        # Packet t0 truncated to low 32 bits, 2_500 ns before t1 = 1_020_000_000
+        t1 = 1_020_000_000
+        true_nic_t0 = (1 << 42) + 20_100_000 - 2_500
+        t0_trunc32 = true_nic_t0 & 0xFFFFFFFF
+
+        width = join.detect_nic_clock_bit_width(anchors, [t0_trunc32])
+        self.assertEqual(width, 32)
+        cal = join.NicClockCalibrator(anchors, width)
+        self.assertEqual(cal.convert(t0_trunc32, t1), t1 - 2_500)
+
+        # Bogus t0 (80 ms in the past -> exceeds 50 ms MAX_T0_SANITY_NS) must return None, not negative/huge
+        bogus_t0 = ((1 << 42) + 20_100_000 - 80_000_000) & 0xFFFFFFFF
+        self.assertIsNone(cal.convert(bogus_t0, t1))
+
+        # Bogus t0 in the future (T1 - T0 < 0) must also return None
+        future_t0 = ((1 << 42) + 20_100_000 + 5_000) & 0xFFFFFFFF
+        self.assertIsNone(cal.convert(future_t0, t1))
+
+    def test_3_dpdk_ixgbe_without_t0(self) -> None:
+        """DPDK (ixgbe X520 fallback) WITHOUT T0: L = T6 - T1, hw_rx_ts == False."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t3_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 20_000_000_000
+            tsc = lambda m: 2 * m
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_base + 50_000_000)
+
+            cli = ip4("10.0.1.9")
+            srv = ip4("10.0.1.1")
+            cport, sport = 33000, 2117
+            cli_isn, srv_isn = 10_000, 20_000
+
+            rx_recs = [
+                rec_clock_sync(flags=0, cpu=39, tid=3001, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_clock_sync(flags=0, cpu=39, tid=3001, rdtsc_lo=tsc(mono_base + 50_000_000), mono_ns=mono_base + 50_000_000, rdtsc_mid=tsc(mono_base + 50_000_000)),
+                rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=39, tid=3001, ts=tsc(mono_base + 100), cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn),
+            ]
+            tx_recs = [
+                rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=39, tid=3001, ts=tsc(mono_base + 200), cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
+            ]
+            mux_recs = [
+                rec_clock_sync(flags=0, cpu=39, tid=3001, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_clock_sync(flags=0, cpu=39, tid=3001, rdtsc_lo=tsc(mono_base + 50_000_000), mono_ns=mono_base + 50_000_000, rdtsc_mid=tsc(mono_base + 50_000_000)),
+            ]
+
+            t1 = mono_base + 5_000_000
+            t3 = t1 + 600
+            t4e = t3 + 150
+            t4x = t4e + 250
+            t5e = t4x + 1_800
+            t5x = t5e + 300
+            t6 = t5x + 700
+
+            rx_recs.append(
+                rec_dpdk_pkt(
+                    is_rx=True,
+                    flags=0,  # no HAS_T0_HW
+                    cpu=39,
+                    tid=3001,
+                    rdtsc=tsc(t1),
+                    t0_nic_raw=0,
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=cli_isn,
+                    payload_len=48,
+                )
+            )
+            tx_recs.append(
+                rec_dpdk_pkt(
+                    is_rx=False,
+                    flags=0,
+                    cpu=39,
+                    tid=3001,
+                    rdtsc=tsc(t6),
+                    t0_nic_raw=0,
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=srv_isn,
+                    payload_len=64,
+                )
+            )
+            mux_recs.append(
+                rec_mux_req(
+                    cpu=39,
+                    tid=3001,
+                    t5_send_exit=tsc(t5x),
+                    dt3_epoll_ret=tsc(t5x) - tsc(t3),
+                    dt4_recv_enter=tsc(t5x) - tsc(t4e),
+                    dt4_recv_exit=tsc(t5x) - tsc(t4x),
+                    dt5_send_enter=tsc(t5x) - tsc(t5e),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    rx_bytes_end=48,
+                    tx_bytes_end=64,
+                    rx_len=48,
+                    tx_len=64,
+                    worker_id=0,
+                )
+            )
+
+            write_ring_file(
+                tdir / "dpdk_3001_rx_p0_q0.ring",
+                kind=join.SB_RING_DPDK_RX,
+                pid=3001,
+                tid=3001,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="net_ixgbe",
+                records=rx_recs,
+            )
+            write_ring_file(
+                tdir / "dpdk_3001_tx_p0_q0.ring",
+                kind=join.SB_RING_DPDK_TX,
+                pid=3001,
+                tid=3001,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="net_ixgbe",
+                records=tx_recs,
+            )
+            write_ring_file(
+                tdir / "mux_3001_w0.ring",
+                kind=join.SB_RING_MUX,
+                pid=3001,
+                tid=3001,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="ntcp",
+                records=mux_recs,
+            )
+
+            report = join.join_trace(tdir, stack="ntcp", waterfalls_k=5)
+            validate_report_schema(self, report)
+
+            meta = report["metadata"]
+            self.assertFalse(meta["hw_rx_ts"])
+            self.assertEqual(meta["driver_name"], "net_ixgbe")
+            self.assertEqual(meta["matched_requests"], 1)
+            self.assertEqual(report["stages_ns"]["t0_to_t1"]["count"], 0)
+
+            wf = report["waterfalls"][0]
+            self.assertNotIn("t0_to_t1", wf["stages_ns"])
+            self.assertEqual(wf["total_ns"], t6 - t1)
+            self.assertEqual(wf["buckets_ns"]["exec"], (t6 - t4e))
+            self.assertEqual(wf["buckets_ns"]["notify_sync"], (t4e - t1))
+            self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
+
+    def test_4_linux_ebpf_with_phc_t0_and_all_5_buckets(self) -> None:
+        """Linux eBPF WITH PHC T0 + sched_switch(prev_state==0), irq, softirq, sched_waking,
+        and queued preceding request preemption (preempt_indirect) -> exact 5-bucket conservation."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t4_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 100_000_000_000
+            phc_offset = 1_700_000_000_000_000_000  # PHC epoch in ns
+            tsc = lambda m: 2 * m
+            phc = lambda m: phc_offset + m
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_base + 100_000_000)
+
+            (tdir / "ebpf_meta.json").write_text(
+                json.dumps(
+                    {
+                        "mode": "linux",
+                        "pid": 4000,
+                        "iface": "enp5s0f0np0",
+                        "driver_name": "mlx5_core",
+                        "hw_rx_ts": True,
+                        "phc_index": 0,
+                        "mono_minus_realtime_ns": -phc_offset,
+                        "phc_sync": [
+                            {"phc_ns": phc(mono_base), "mono_ns": mono_base, "bracket_ns": 80, "method": "ptp_sys_offset_extended"},
+                            {"phc_ns": phc(mono_base + 50_000_000), "mono_ns": mono_base + 50_000_000, "bracket_ns": 75, "method": "ptp_sys_offset_extended"},
+                            {"phc_ns": phc(mono_base + 100_000_000), "mono_ns": mono_base + 100_000_000, "bracket_ns": 90, "method": "ptp_sys_offset_extended"},
+                        ],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            cli = ip4("10.20.0.10")
+            srv = ip4("10.20.0.1")
+            cport, sport = 45000, 2117
+            cli_isn, srv_isn = 500_000, 900_000
+            worker_tid = 4101
+            worker_cpu = 41
+
+            ebpf_recs: list[bytes] = [
+                rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=worker_cpu, tid=0, ts=mono_base + 100, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn),
+                rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=worker_cpu, tid=0, ts=mono_base + 200, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
+            ]
+            mux_recs: list[bytes] = [
+                rec_clock_sync(flags=0, cpu=worker_cpu, tid=worker_tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_clock_sync(flags=0, cpu=worker_cpu, tid=worker_tid, rdtsc_lo=tsc(mono_base + 100_000_000), mono_ns=mono_base + 100_000_000, rdtsc_mid=tsc(mono_base + 100_000_000)),
+            ]
+
+            # === Request 0 (preceding request on worker_tid/worker_cpu) ===
+            # T0 = 10_000_000
+            # T1 = +1_000   (T0->T1 = 1_000 notify_sync)
+            # T2 = +1_500   (T1->T2 = 500 exec)
+            # T3 = +2_500   (T2->T3 = 1_000: sched_waking [T2+100, T3-100] + mux idle -> notify_sync)
+            # T4e = +2_700  (T3->T4e = 200 notify_sync)
+            # T4x = +3_000  (300)
+            # T5e = +13_000 (10_000 window during which R0 gets involuntarily preempted + IRQ + softirq!)
+            #   - Involuntary sched_switch (prev_state=0): [T4x+1_000, T4x+4_000) -> 3_000 ns preempt_direct
+            #   - IRQ on worker_cpu:                       [T4x+5_000, T4x+5_800) -> 800 ns
+            #   - Softirq overlapping IRQ:                 [T4x+5_500, T4x+6_200) -> merged [5_000, 6_200) = 1_200 ns
+            #   - Voluntary sleep (prev_state=1) elsewhere (outside R0) should NOT count as preemption
+            # T5x = +13_400 (400)
+            # T6  = +14_000 (600)
+            # Total R0 = 14_000 ns:
+            #   preempt_direct = 3_000 + 1_200 = 4_200 ns
+            #   preempt_indirect = 0 ns
+            #   notify_sync = 1_000 (t0->t1) + 1_000 (t2->t3) + 200 (t3->t4e) = 2_200 ns
+            #   exec = 500 (t1->t2) + (14_000 - 2_700 - 4_200) = 500 + 7_100 = 7_600 ns
+            #   queue = 0 ns
+            #   Sum = 4_200 + 0 + 2_200 + 7_600 + 0 = 14_000 ns!
+            r0_t0 = mono_base + 10_000_000
+            r0_t1 = r0_t0 + 1_000
+            r0_t2 = r0_t0 + 1_500
+            r0_t3 = r0_t0 + 2_500
+            r0_t4e = r0_t0 + 2_700
+            r0_t4x = r0_t0 + 3_000
+            r0_t5e = r0_t0 + 13_000
+            r0_t5x = r0_t0 + 13_400
+            r0_t6 = r0_t0 + 14_000
+
+            # Voluntary sleep before R0 arrives (prev_state == 1 -> TASK_INTERRUPTIBLE, must NOT count as preempt)
+            ebpf_recs.append(rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=worker_cpu, tid=worker_tid, mono_ns=r0_t0 - 5_000, prev_pid=worker_tid, next_pid=0, prev_state=1))
+            ebpf_recs.append(rec_ebpf_sched(subtype=join.SB_SCHED_WAKING, cpu=worker_cpu, tid=0, mono_ns=r0_t2 + 100, prev_pid=0, next_pid=worker_tid))
+            ebpf_recs.append(rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=worker_cpu, tid=0, mono_ns=r0_t3 - 100, prev_pid=0, next_pid=worker_tid, prev_state=0))
+
+            # Involuntary preemption of worker_tid during R0 compute [r0_t4x+1_000, r0_t4x+4_000)
+            ebpf_recs.append(rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=worker_cpu, tid=worker_tid, mono_ns=r0_t4x + 1_000, prev_pid=worker_tid, next_pid=9999, prev_state=0))
+            ebpf_recs.append(rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=worker_cpu, tid=9999, mono_ns=r0_t4x + 4_000, prev_pid=9999, next_pid=worker_tid, prev_state=0))
+
+            # Overlapping IRQ + softirq on worker_cpu during R0 compute -> merged [r0_t4x+5_000, r0_t4x+6_200)
+            ebpf_recs.append(rec_ebpf_sched(subtype=join.SB_SCHED_IRQ_ENTRY, cpu=worker_cpu, tid=worker_tid, mono_ns=r0_t4x + 5_000, prev_pid=42))
+            ebpf_recs.append(rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_ENTRY, cpu=worker_cpu, tid=worker_tid, mono_ns=r0_t4x + 5_500, prev_pid=1))
+            ebpf_recs.append(rec_ebpf_sched(subtype=join.SB_SCHED_IRQ_EXIT, cpu=worker_cpu, tid=worker_tid, mono_ns=r0_t4x + 5_800, prev_pid=42))
+            ebpf_recs.append(rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_EXIT, cpu=worker_cpu, tid=worker_tid, mono_ns=r0_t4x + 6_200, prev_pid=1))
+
+            mux_recs.append(rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_ENTER, cpu=worker_cpu, ts=tsc(r0_t0 - 1_000), tid=worker_tid, port_or_worker=0))
+            mux_recs.append(rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_EXIT, cpu=worker_cpu, ts=tsc(r0_t3), tid=worker_tid, port_or_worker=0))
+
+            ebpf_recs.append(
+                rec_ebpf_pkt(
+                    is_rx=True,
+                    flags=join.SB_EBPF_FLAG_HAS_T0_HW | join.SB_EBPF_FLAG_HAS_T1_SW,
+                    cpu=worker_cpu,
+                    tid=0,
+                    t2_or_t6_mono_ns=r0_t2,
+                    t0_hwtstamp_ns=phc(r0_t0),
+                    t1_skb_tstamp_ns=r0_t1,
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=cli_isn,
+                    payload_len=64,
+                )
+            )
+            ebpf_recs.append(
+                rec_ebpf_pkt(
+                    is_rx=False,
+                    flags=0,
+                    cpu=worker_cpu,
+                    tid=worker_tid,
+                    t2_or_t6_mono_ns=r0_t6,
+                    t0_hwtstamp_ns=0,
+                    t1_skb_tstamp_ns=0,
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=srv_isn,
+                    payload_len=80,
+                )
+            )
+            mux_recs.append(
+                rec_mux_req(
+                    cpu=worker_cpu,
+                    tid=worker_tid,
+                    t5_send_exit=tsc(r0_t5x),
+                    dt3_epoll_ret=tsc(r0_t5x) - tsc(r0_t3),
+                    dt4_recv_enter=tsc(r0_t5x) - tsc(r0_t4e),
+                    dt4_recv_exit=tsc(r0_t5x) - tsc(r0_t4x),
+                    dt5_send_enter=tsc(r0_t5x) - tsc(r0_t5e),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    rx_bytes_end=64,
+                    tx_bytes_end=80,
+                    rx_len=64,
+                    tx_len=80,
+                    worker_id=0,
+                )
+            )
+
+            # === Request 1 (arrives while R0 is executing -> gets BOTH queue AND preempt_indirect,
+            #     PLUS its own notify_sync, exec, and preempt_direct!) ===
+            # R1 arrives at r1_t0 = r0_t4x + 500 (right before R0's involuntary preempt & IRQ/softirq!)
+            # During [r1_t0, r0_t6) = [r0_t4x+500, r0_t4x+11_000) (10_500 ns):
+            #   - R0 is preempted for 3_000 + 1_200 = 4_200 ns -> R1 preempt_indirect = 4_200 ns!
+            #   - R0 executes cleanly for 10_500 - 4_200 = 6_300 ns -> R1 queue = 6_300 ns!
+            # After R0 finishes at r0_t6:
+            #   - r1_t3 = r0_t6 + 200 (mux handoff after R0) -> 200 ns queue/notify
+            #   - r1_t4e = r0_t6 + 500 (300 ns notify_sync)
+            #   - r1_t4x = r1_t4e + 300
+            #   - r1_t5e = r1_t4x + 2_000 (during which a 500 ns IRQ hits worker_cpu -> preempt_direct = 500 ns!)
+            #   - r1_t5x = r1_t5e + 400
+            #   - r1_t6  = r1_t5x + 600
+            r1_t0 = r0_t4x + 500
+            r1_t1 = r1_t0 + 400
+            r1_t2 = r1_t1 + 300
+            r1_t3 = r0_t6 + 200
+            r1_t4e = r0_t6 + 500
+            r1_t4x = r1_t4e + 300
+            r1_t5e = r1_t4x + 2_000
+            r1_t5x = r1_t5e + 400
+            r1_t6 = r1_t5x + 600
+
+            # Direct IRQ preemption during R1's own execution [r1_t4x+500, r1_t4x+1_000) = 500 ns
+            ebpf_recs.append(rec_ebpf_sched(subtype=join.SB_SCHED_IRQ_ENTRY, cpu=worker_cpu, tid=worker_tid, mono_ns=r1_t4x + 500, prev_pid=43))
+            ebpf_recs.append(rec_ebpf_sched(subtype=join.SB_SCHED_IRQ_EXIT, cpu=worker_cpu, tid=worker_tid, mono_ns=r1_t4x + 1_000, prev_pid=43))
+
+            ebpf_recs.append(
+                rec_ebpf_pkt(
+                    is_rx=True,
+                    flags=join.SB_EBPF_FLAG_HAS_T0_HW | join.SB_EBPF_FLAG_HAS_T1_SW,
+                    cpu=worker_cpu,
+                    tid=0,
+                    t2_or_t6_mono_ns=r1_t2,
+                    t0_hwtstamp_ns=phc(r1_t0),
+                    t1_skb_tstamp_ns=r1_t1,
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=cli_isn + 64,
+                    payload_len=64,
+                )
+            )
+            ebpf_recs.append(
+                rec_ebpf_pkt(
+                    is_rx=False,
+                    flags=0,
+                    cpu=worker_cpu,
+                    tid=worker_tid,
+                    t2_or_t6_mono_ns=r1_t6,
+                    t0_hwtstamp_ns=0,
+                    t1_skb_tstamp_ns=0,
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=srv_isn + 80,
+                    payload_len=80,
+                )
+            )
+            mux_recs.append(
+                rec_mux_req(
+                    cpu=worker_cpu,
+                    tid=worker_tid,
+                    t5_send_exit=tsc(r1_t5x),
+                    dt3_epoll_ret=tsc(r1_t5x) - tsc(r1_t3),
+                    dt4_recv_enter=tsc(r1_t5x) - tsc(r1_t4e),
+                    dt4_recv_exit=tsc(r1_t5x) - tsc(r1_t4x),
+                    dt5_send_enter=tsc(r1_t5x) - tsc(r1_t5e),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    rx_bytes_end=128,
+                    tx_bytes_end=160,
+                    rx_len=64,
+                    tx_len=80,
+                    worker_id=0,
+                )
+            )
+
+            write_ring_file(
+                tdir / "ebpf_4000.ring",
+                kind=join.SB_RING_EBPF,
+                pid=4000,
+                tid=4000,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=True,
+                driver_name="mlx5_core",
+                records=ebpf_recs,
+            )
+            write_ring_file(
+                tdir / "mux_4100_w0.ring",
+                kind=join.SB_RING_MUX,
+                pid=4100,
+                tid=worker_tid,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="linux",
+                records=mux_recs,
+            )
+
+            report = join.join_trace(tdir, stack="linux", waterfalls_k=10)
+            validate_report_schema(self, report)
+
+            meta = report["metadata"]
+            self.assertEqual(meta["stack"], "linux")
+            self.assertEqual(meta["driver_name"], "mlx5_core")
+            self.assertTrue(meta["hw_rx_ts"])
+            self.assertEqual(meta["matched_requests"], 2)
+
+            wf_by_id = {w["request_id"]: w for w in report["waterfalls"]}
+            w0 = wf_by_id[0]
+            self.assertEqual(w0["total_ns"], 14_000)
+            self.assertEqual(
+                w0["buckets_ns"],
+                {
+                    "exec": 7_600,
+                    "notify_sync": 2_200,
+                    "queue": 0,
+                    "preempt_direct": 4_200,
+                    "preempt_indirect": 0,
+                },
+            )
+
+            w1 = wf_by_id[1]
+            expected_r1_total = r1_t6 - r1_t0
+            self.assertEqual(w1["total_ns"], expected_r1_total)
+            self.assertEqual(w1["preceding_requests"], [0])
+            # All 5 buckets are non-zero on R1 and sum identically to T6 - T0!
+            self.assertEqual(w1["buckets_ns"]["preempt_indirect"], 4_200)
+            self.assertEqual(w1["buckets_ns"]["preempt_direct"], 500)
+            self.assertEqual(w1["buckets_ns"]["exec"], (r1_t6 - r1_t4e) - 500)
+            self.assertEqual(w1["buckets_ns"]["notify_sync"], 300)  # [r1_t3, r1_t4e)
+            self.assertEqual(w1["buckets_ns"]["queue"], 6_300 + 200)  # R0 exec overlap + [r0_t6, r1_t3)
+            self.assertEqual(sum(w1["buckets_ns"].values()), expected_r1_total)
+
+    def test_5_linux_ebpf_ixgbe_without_t0(self) -> None:
+        """Linux eBPF WITHOUT T0 (ixgbe fallback, hw_rx_ts=False): L = T6 - T1 conservation."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t5_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 200_000_000_000
+            tsc = lambda m: 2 * m
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_base + 50_000_000)
+            (tdir / "ebpf_meta.json").write_text(
+                json.dumps(
+                    {
+                        "mode": "linux",
+                        "pid": 5000,
+                        "iface": "enp3s0f0",
+                        "driver_name": "ixgbe",
+                        "hw_rx_ts": False,
+                        "phc_index": -1,
+                        "phc_sync": [],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+            cli = ip4("10.30.0.7")
+            srv = ip4("10.30.0.1")
+            cport, sport = 55000, 2117
+            cli_isn, srv_isn = 777_000, 888_000
+
+            t1 = mono_base + 4_000_000
+            t2 = t1 + 600
+            t3 = t2 + 900
+            t4e = t3 + 200
+            t4x = t4e + 300
+            t5e = t4x + 2_200
+            t5x = t5e + 400
+            t6 = t5x + 700
+
+            ebpf_recs = [
+                # Also verify LINUX_RX_BASE fallback (dir=2) when SYN wasn't seen!
+                rec_conn_isn(direction=join.SB_CONN_ISN_LINUX_RX_BASE, cpu=43, tid=0, ts=t2, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn, byte_offset=0),
+                rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=43, tid=0, ts=mono_base + 100, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
+                rec_ebpf_pkt(
+                    is_rx=True,
+                    flags=join.SB_EBPF_FLAG_HAS_T1_SW,  # no HAS_T0_HW
+                    cpu=43,
+                    tid=0,
+                    t2_or_t6_mono_ns=t2,
+                    t0_hwtstamp_ns=0,
+                    t1_skb_tstamp_ns=t1,
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=cli_isn,
+                    payload_len=32,
+                ),
+                rec_ebpf_pkt(
+                    is_rx=False,
+                    flags=0,
+                    cpu=43,
+                    tid=5101,
+                    t2_or_t6_mono_ns=t6,
+                    t0_hwtstamp_ns=0,
+                    t1_skb_tstamp_ns=0,
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=srv_isn,
+                    payload_len=64,
+                ),
+            ]
+            mux_recs = [
+                rec_clock_sync(flags=0, cpu=43, tid=5101, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_clock_sync(flags=0, cpu=43, tid=5101, rdtsc_lo=tsc(mono_base + 50_000_000), mono_ns=mono_base + 50_000_000, rdtsc_mid=tsc(mono_base + 50_000_000)),
+                rec_mux_req(
+                    cpu=43,
+                    tid=5101,
+                    t5_send_exit=tsc(t5x),
+                    dt3_epoll_ret=tsc(t5x) - tsc(t3),
+                    dt4_recv_enter=tsc(t5x) - tsc(t4e),
+                    dt4_recv_exit=tsc(t5x) - tsc(t4x),
+                    dt5_send_enter=tsc(t5x) - tsc(t5e),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    rx_bytes_end=32,
+                    tx_bytes_end=64,
+                    rx_len=32,
+                    tx_len=64,
+                    worker_id=0,
+                ),
+            ]
+
+            write_ring_file(
+                tdir / "ebpf_5000.ring",
+                kind=join.SB_RING_EBPF,
+                pid=5000,
+                tid=5000,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="ixgbe",
+                records=ebpf_recs,
+            )
+            write_ring_file(
+                tdir / "mux_5100_w0.ring",
+                kind=join.SB_RING_MUX,
+                pid=5100,
+                tid=5101,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="linux",
+                records=mux_recs,
+            )
+
+            report = join.join_trace(tdir, stack="linux", waterfalls_k=5)
+            validate_report_schema(self, report)
+
+            meta = report["metadata"]
+            self.assertFalse(meta["hw_rx_ts"])
+            self.assertEqual(meta["driver_name"], "ixgbe")
+            self.assertEqual(meta["matched_requests"], 1)
+            self.assertEqual(report["stages_ns"]["t0_to_t1"]["count"], 0)
+
+            wf = report["waterfalls"][0]
+            self.assertEqual(wf["total_ns"], t6 - t1)
+            self.assertEqual(wf["buckets_ns"]["exec"], (t2 - t1) + (t6 - t4e))
+            self.assertEqual(wf["buckets_ns"]["notify_sync"], (t4e - t2))
+            self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
+
+    def test_6_cli_ctrl_and_join_end_to_end(self) -> None:
+        """End-to-end CLI integration: stackbench-trace-ctrl (init/open/close/pulse) + stackbench-trace-join."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t6_") as tmp:
+            tmp_path = Path(tmp)
+            tdir = tmp_path / "trace_data"
+            out_json = tmp_path / "report.json"
+
+            # Use stackbench-trace-ctrl from STACKBENCH_TRACE_TOOLS or PATH, otherwise compile it locally
+            ctrl_bin = _find_trace_tool("stackbench-trace-ctrl")
+            if ctrl_bin is None:
+                cc = shutil.which("cc") or shutil.which("gcc")
+                self.assertIsNotNone(cc, "C compiler required when stackbench-trace-ctrl is not on PATH")
+                built_ctrl = tmp_path / "stackbench-trace-ctrl"
+                subprocess.run(
+                    [cc, "-O2", "-Wall", "-Wextra", "-Werror", f"-I{EBPF_INC_DIR}", str(CTRL_C_PATH), "-o", str(built_ctrl)],
+                    check=True,
+                )
+                ctrl_bin = str(built_ctrl)
+
+            # 1. init -> active=0, window_id=0
+            subprocess.run([ctrl_bin, "init", str(tdir)], check=True)
+            c0 = join.read_ctrl(tdir)
+            self.assertIsNotNone(c0)
+            assert c0 is not None
+            self.assertEqual(c0.magic, join.SB_CTRL_MAGIC)
+            self.assertEqual(c0.version, join.SB_CTRL_VERSION)
+            self.assertEqual(c0.active, 0)
+            self.assertEqual(c0.window_id, 0)
+
+            # 2. open -> active=1, window_id=1, open_mono_ns > 0
+            subprocess.run([ctrl_bin, "open", str(tdir)], check=True)
+            c1 = join.read_ctrl(tdir)
+            assert c1 is not None
+            self.assertEqual(c1.active, 1)
+            self.assertEqual(c1.window_id, 1)
+            self.assertGreater(c1.open_mono_ns, 0)
+            self.assertEqual(c1.close_mono_ns, 0)
+
+            # 3. close -> active=0, close_mono_ns >= open_mono_ns
+            subprocess.run([ctrl_bin, "close", str(tdir)], check=True)
+            c2 = join.read_ctrl(tdir)
+            assert c2 is not None
+            self.assertEqual(c2.active, 0)
+            self.assertEqual(c2.window_id, 1)
+            self.assertGreaterEqual(c2.close_mono_ns, c2.open_mono_ns)
+
+            # 4. pulse 15ms -> window_id=2, active=0, close - open >= 10ms
+            subprocess.run([ctrl_bin, "pulse", str(tdir), "15"], check=True)
+            c3 = join.read_ctrl(tdir)
+            assert c3 is not None
+            self.assertEqual(c3.active, 0)
+            self.assertEqual(c3.window_id, 2)
+            self.assertGreaterEqual(c3.close_mono_ns - c3.open_mono_ns, 10_000_000)
+
+            # Write a synthetic trace inside the ctrl window and invoke CLI joiner
+            mono_base = c3.open_mono_ns
+            tsc = lambda m: 2 * m
+            cli, srv = ip4("10.40.0.2"), ip4("10.40.0.1")
+            cport, sport = 49000, 2117
+            cli_isn, srv_isn = 100, 200
+
+            t1 = mono_base + 1_000_000
+            t2 = t1 + 400
+            t3 = t2 + 500
+            t4e = t3 + 100
+            t4x = t4e + 200
+            t5e = t4x + 1_500
+            t5x = t5e + 300
+            t6 = t5x + 600
+
+            write_ring_file(
+                tdir / "ebpf_6000.ring",
+                kind=join.SB_RING_EBPF,
+                pid=6000,
+                tid=6000,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="ixgbe",
+                records=[
+                    rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=45, tid=0, ts=mono_base, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn),
+                    rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=45, tid=0, ts=mono_base, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
+                    rec_ebpf_pkt(is_rx=True, flags=join.SB_EBPF_FLAG_HAS_T1_SW, cpu=45, tid=0, t2_or_t6_mono_ns=t2, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=t1, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn, payload_len=50),
+                    rec_ebpf_pkt(is_rx=False, flags=0, cpu=45, tid=6101, t2_or_t6_mono_ns=t6, t0_hwtstamp_ns=0, t1_skb_tstamp_ns=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn, payload_len=70),
+                ],
+            )
+            write_ring_file(
+                tdir / "mux_6100_w0.ring",
+                kind=join.SB_RING_MUX,
+                pid=6100,
+                tid=6101,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="linux",
+                records=[
+                    rec_clock_sync(flags=0, cpu=45, tid=6101, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                    rec_clock_sync(flags=0, cpu=45, tid=6101, rdtsc_lo=tsc(c3.close_mono_ns), mono_ns=c3.close_mono_ns, rdtsc_mid=tsc(c3.close_mono_ns)),
+                    rec_mux_req(
+                        cpu=45,
+                        tid=6101,
+                        t5_send_exit=tsc(t5x),
+                        dt3_epoll_ret=tsc(t5x) - tsc(t3),
+                        dt4_recv_enter=tsc(t5x) - tsc(t4e),
+                        dt4_recv_exit=tsc(t5x) - tsc(t4x),
+                        dt5_send_enter=tsc(t5x) - tsc(t5e),
+                        cli_ip=cli,
+                        srv_ip=srv,
+                        cli_port=cport,
+                        srv_port=sport,
+                        rx_bytes_end=50,
+                        tx_bytes_end=70,
+                        rx_len=50,
+                        tx_len=70,
+                        worker_id=0,
+                    ),
+                ],
+            )
+
+            join_bin = _find_trace_tool("stackbench-trace-join")
+            cmd = (
+                [join_bin]
+                if join_bin is not None
+                else [sys.executable, "-B", "-E", "-s", str(JOIN_PY_PATH)]
+            )
+            cmd.extend(["--trace-dir", str(tdir), "--stack", "linux", "--out", str(out_json), "--waterfalls", "5"])
+            subprocess.run(cmd, check=True)
+
+            self.assertTrue(out_json.is_file())
+            report = json.loads(out_json.read_text(encoding="utf-8"))
+            validate_report_schema(self, report)
+            self.assertEqual(report["metadata"]["stack"], "linux")
+            self.assertEqual(report["metadata"]["matched_requests"], 1)
+            self.assertGreaterEqual(report["metadata"]["window_ms"], 10.0)
+            self.assertEqual(len(report["waterfalls"]), 1)
+            self.assertEqual(report["waterfalls"][0]["total_ns"], t6 - t1)
+
+
+class TestLatencyTraceHarnessIntegration(unittest.TestCase):
+    """Offline tests for Phase 1D wiring: plan/root_requests, bare.check_timestamps,
+    and guest LatencyTraceSession / LatencyTraceHook lifecycle."""
+
+    def test_plan_and_root_requests_latency_breakdown(self) -> None:
+        from harness import plan as planning, plugins
+        from harness.process import Failure
+        import stacks
+
+        plugin = plugins.load("masstree")
+        selected = planning.select(plugin, False, ["linux,ntcp,caladan"])
+        cases = planning.make_cases(
+            plugin,
+            selected,
+            [1],
+            diagnostic=stacks.LATENCY_BREAKDOWN,
+            measure=True,
+        )
+        self.assertEqual(sorted(c.name for c in cases), ["caladan-1", "linux-1", "ntcp-1"])
+        for case in cases:
+            self.assertEqual(case.diagnostic, stacks.LATENCY_BREAKDOWN)
+            self.assertEqual(case.variant.attribute, ("benchmarks-trace", "masstree", case.stack))
+
+        requests, per_case = planning.root_requests(plugin, cases, "6_12")
+        trace_key = f"framework.{planning.TRACE_TOOLS}"
+        self.assertEqual(requests[trace_key], (("tests", planning.TRACE_TOOLS), ()))
+        for case in cases:
+            self.assertIn(trace_key, per_case[case.name])
+            self.assertEqual(
+                requests[f"variant.{case.variant.name}"][0],
+                ("benchmarks-trace", "masstree", case.stack),
+            )
+
+        # Baseline run remains untouched
+        baseline = planning.make_cases(plugin, selected, [1])
+        base_requests, base_per_case = planning.root_requests(plugin, baseline, "6_12")
+        self.assertNotIn(trace_key, base_requests)
+        for case in baseline:
+            self.assertIsNone(case.diagnostic)
+            self.assertEqual(case.variant.attribute, ("benchmarks", "masstree", case.stack))
+            self.assertNotIn(trace_key, base_per_case[case.name])
+
+        # Unsupported stack (ix) is refused
+        ix_only = planning.select(plugin, False, ["ix"])
+        with self.assertRaisesRegex(Failure, "latency-breakdown"):
+            planning.make_cases(plugin, ix_only, [1], diagnostic=stacks.LATENCY_BREAKDOWN)
+
+        # Plugin without supports_latency_breakdown (smoke) is refused
+        smoke = plugins.load("smoke")
+        smoke_linux = planning.select(smoke, False, ["linux"])
+        with self.assertRaisesRegex(Failure, "has no latency-trace build"):
+            planning.make_cases(smoke, smoke_linux, [1], diagnostic=stacks.LATENCY_BREAKDOWN)
+
+    def test_bare_check_timestamps_allows_latency_breakdown_without_hw_ts(self) -> None:
+        from harness import bare
+        import stacks
+
+        self.assertFalse(stacks.NICS["ixgbe"]["hardware_timestamps"])
+        ixgbe_site = {"site": "test-ixgbe", "nic": {"driver": "ixgbe"}}
+        # Must NOT raise even though ixgbe has hardware_timestamps=False
+        bare.check_timestamps(ixgbe_site, None, stacks.LATENCY_BREAKDOWN)
+        bare.check_timestamps(ixgbe_site, {"client_timestamps": "kernel"}, stacks.LATENCY_BREAKDOWN)
+
+    def test_latency_trace_session_and_hook_lifecycle(self) -> None:
+        import latency_trace
+
+        class StubProc:
+            def __init__(self, argv: list[str]) -> None:
+                self.args = argv
+                self.pid = 4242
+                self.returncode: int | None = None
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+        class StubSystem:
+            def __init__(self, report_payload: dict, join_rc: int = 0) -> None:
+                self.events: list[tuple] = []
+                self.report_payload = report_payload
+                self.join_rc = join_rc
+
+            def run(self, argv, name, seconds, env=None, check=False, stdout=None):
+                self.events.append(("run", name, list(argv)))
+                if name == "latency-trace-join":
+                    if self.join_rc == 0:
+                        out_idx = argv.index("--out") + 1
+                        out_path = Path(argv[out_idx])
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        out_path.write_text(json.dumps(self.report_payload), encoding="utf-8")
+                    return self.join_rc, ""
+                return 0, ""
+
+            def start(self, argv, name, env=None, cwd=None, stdout=None):
+                self.events.append(("start", name, list(argv)))
+                proc = StubProc(list(argv))
+                tdir_idx = argv.index("--trace-dir") + 1
+                tdir = Path(argv[tdir_idx])
+                (tdir / "ebpf_meta.json").write_text('{"mode": "test"}\n', encoding="utf-8")
+                log_path = tdir / "ebpf.log"
+                log_path.write_text("", encoding="utf-8")
+                return proc, log_path
+
+            def signal(self, proc, sig):
+                self.events.append(("signal", int(sig)))
+                if sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+                    proc.returncode = 0
+
+            def wait(self, proc, seconds):
+                self.events.append(("wait", seconds))
+                if proc.returncode is None:
+                    proc.returncode = 0
+                return proc.returncode
+
+        canned_report = {
+            "metadata": {
+                "stack": "linux",
+                "driver_name": "ixgbe",
+                "hw_rx_ts": False,
+                "window_ms": 100.0,
+                "matched_requests": 42,
+                "unmatched_mux_requests": 0,
+                "unmatched_rate": 0.0,
+                "clock_sync_pairs": 4,
+                "conservation_max_err_ns": 0,
+            },
+            "stages_ns": {"total": {"count": 42, "p50": 5000.0, "p99": 9000.0}},
+            "buckets_ns": {"exec": {"mean": 3000.0, "share_pct": 60.0}},
+            "waterfalls": [],
+        }
+
+        with tempfile.TemporaryDirectory(prefix="sb_trace_sess_") as tmp:
+            tmp_path = Path(tmp)
+            tools_dir = tmp_path / "tools"
+            work_dir = tmp_path / "work" / "latency-trace"
+            out_dir = tmp_path / "out" / "case"
+
+            # 1. Linux stack lifecycle + hook
+            sys_linux = StubSystem(canned_report)
+            sess_linux = latency_trace.LatencyTraceSession(
+                system=sys_linux,
+                stack="linux",
+                work_dir=work_dir,
+                out_dir=out_dir,
+                trace_tools=tools_dir,
+                server_interface="enp0s3",
+                cpus=[0, 1, 2],
+                port=2117,
+                sleep=lambda _: None,
+            )
+            self.assertEqual(sess_linux.env_vars(), {"STACKBENCH_TRACE_DIR": str(work_dir)})
+
+            sess_linux.start()
+            hook = latency_trace.LatencyTraceHook(sess_linux)
+            self.assertEqual(hook.key, "latency_trace")
+            state = hook.begin(None, "get95-c8")
+            fields, hook_problems = hook.end(None, "get95-c8", state)
+            self.assertEqual(fields, {"window": "get95-c8", "traced": True})
+            self.assertEqual(hook_problems, [])
+
+            summary, problems = sess_linux.finish()
+            self.assertEqual(problems, [])
+            self.assertIsNotNone(summary)
+            assert summary is not None
+            self.assertEqual(summary["report"], "latency-breakdown.json")
+            self.assertEqual(summary["metadata"]["matched_requests"], 42)
+            self.assertTrue((out_dir / "latency-breakdown.json").is_file())
+
+            # Verify exact ordering: init -> ebpf start -> open -> close -> finish(close -> SIGINT -> wait -> join)
+            names = [e[1] if e[0] in ("run", "start") else e[0] for e in sys_linux.events]
+            self.assertEqual(
+                names,
+                [
+                    "latency-trace-init",
+                    "latency-trace-ebpf",
+                    "latency-trace-open",
+                    "latency-trace-close",
+                    "latency-trace-close",
+                    "signal",
+                    "wait",
+                    "latency-trace-join",
+                ],
+            )
+            ebpf_argv = sys_linux.events[1][2]
+            self.assertIn("--mode", ebpf_argv)
+            self.assertEqual(ebpf_argv[ebpf_argv.index("--mode") + 1], "linux")
+            self.assertEqual(ebpf_argv[ebpf_argv.index("--iface") + 1], "enp0s3")
+            self.assertEqual(ebpf_argv[ebpf_argv.index("--srv-port") + 1], "2117")
+            self.assertEqual(ebpf_argv[ebpf_argv.index("--cpus") + 1], "0,1,2")
+
+            # 2. DPDK stacks (ntcp / caladan) env vars & ebpf args
+            for dpdk_stack in ("ntcp", "caladan"):
+                sys_dpdk = StubSystem(canned_report)
+                dpdk_work = tmp_path / f"work_{dpdk_stack}"
+                dpdk_out = tmp_path / f"out_{dpdk_stack}"
+                sess_dpdk = latency_trace.LatencyTraceSession(
+                    system=sys_dpdk,
+                    stack=dpdk_stack,
+                    work_dir=dpdk_work,
+                    out_dir=dpdk_out,
+                    trace_tools=tools_dir,
+                    server_interface="enp0s3",
+                    cpus=[2, 0, 1],
+                    port=2117,
+                    sleep=lambda _: None,
+                )
+                self.assertEqual(
+                    sess_dpdk.env_vars(),
+                    {
+                        "STACKBENCH_TRACE_DIR": str(dpdk_work),
+                        "STACKBENCH_DPDK_TRACE": "1",
+                    },
+                )
+                sess_dpdk.start()
+                dpdk_ebpf_argv = sys_dpdk.events[1][2]
+                self.assertEqual(dpdk_ebpf_argv[dpdk_ebpf_argv.index("--mode") + 1], "dpdk")
+                self.assertNotIn("--iface", dpdk_ebpf_argv)
+                self.assertNotIn("--srv-port", dpdk_ebpf_argv)
+                self.assertEqual(dpdk_ebpf_argv[dpdk_ebpf_argv.index("--cpus") + 1], "0,1,2")
+                _, dpdk_problems = sess_dpdk.finish()
+                self.assertEqual(dpdk_problems, [])
+
+            # 3. Conservation error & join failure produce problems
+            bad_report = json.loads(json.dumps(canned_report))
+            bad_report["metadata"]["conservation_max_err_ns"] = 7
+            sys_err = StubSystem(bad_report)
+            sess_err = latency_trace.LatencyTraceSession(
+                system=sys_err,
+                stack="linux",
+                work_dir=tmp_path / "work_err",
+                out_dir=tmp_path / "out_err",
+                trace_tools=tools_dir,
+                server_interface="enp0s3",
+                cpus=[0],
+                port=2117,
+                sleep=lambda _: None,
+            )
+            sess_err.start()
+            _, err_problems = sess_err.finish()
+            self.assertTrue(any("conservation" in p for p in err_problems), err_problems)
+
+            sys_fail = StubSystem(canned_report, join_rc=2)
+            sess_fail = latency_trace.LatencyTraceSession(
+                system=sys_fail,
+                stack="linux",
+                work_dir=tmp_path / "work_fail",
+                out_dir=tmp_path / "out_fail",
+                trace_tools=tools_dir,
+                server_interface="enp0s3",
+                cpus=[0],
+                port=2117,
+                sleep=lambda _: None,
+            )
+            sess_fail.start()
+            _, fail_problems = sess_fail.finish()
+            self.assertTrue(any("stackbench-trace-join failed" in p for p in fail_problems), fail_problems)
+
+
+if __name__ == "__main__":
+    unittest.main()

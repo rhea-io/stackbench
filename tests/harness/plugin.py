@@ -175,6 +175,12 @@ class HostPlugin:
     load_workloads = ()
     listen_backlog = None
     profile_points = False
+    supports_latency_breakdown = False
+
+    def variant_for_diagnostic(self, variant, diagnostic):
+        """Variant to build for `diagnostic` (stacks.DIAGNOSTICS, None: baseline);
+        returns `variant` unchanged by default."""
+        return variant
 
     def case_roots(self, case):
         """Attributes under `attribute` delivered to this case's guest."""

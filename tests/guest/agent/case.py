@@ -56,6 +56,7 @@ import time
 import traceback
 
 import bare_node
+import latency_trace
 import observe
 import plugin as interface
 import process
@@ -329,6 +330,7 @@ class CaseRunner:
         self.budget = interface.Budget(**spec["budget"])
         self.ctx = None
         self.daemon = None
+        self.latency_trace = None
         self.fields = {}
         self.windows, self.results = [], {}
         self.diagnostic = stacks.diagnostic(self.case.get("diagnostic"), self.stack)
@@ -534,6 +536,8 @@ class CaseRunner:
     def run_daemon(self, daemon, name):
         """A daemon of tests/stacks on its CPUs, polled until ready; returns (proc, log)."""
         env = interface.base_environment()
+        if self.latency_trace is not None:
+            env.update(self.latency_trace.env_vars())
         proc, log = self.system.start(self.system.pinned(daemon.cpus, daemon.argv), name, env=env)
         end = time.monotonic() + stack_native.DAEMON_READY_SECONDS
         while not stack_native.daemon_ready(daemon, Path(log).read_text(errors="replace"), self.system.root):
@@ -560,6 +564,8 @@ class CaseRunner:
         # Each measured window's evidence: every stack's threads, CPUs and connections, ntcp's owner counters.
         observer = observe.Observer(self.system, vfs["client"]["pci"], self.client)
         hooks = [observe.NtcpCounters(observer, self.sleep), observer] if native.status else [observer]
+        if self.latency_trace is not None:
+            hooks.append(latency_trace.LatencyTraceHook(self.latency_trace))
         return interface.Context(
             self, case=dict(self.case, benchmark=self.spec["benchmark"]), config=self.spec["plugin"]["config"],
             paths=dict(variant=paths["variant"], roots=paths.get("roots", {}), passthru=paths.get("passthru", {})),
@@ -587,7 +593,10 @@ class CaseRunner:
         if self.site is not None:
             # Refused before it starts unless its EAL may probe the site's server port alone.
             self.record["eal"] = bare_node.check_eal(self.ctx.native, self.site)
-        proc, log = self.system.start(argv, "server", env=self.ctx.environment(server.env), cwd=server.cwd)
+        env = self.ctx.environment(server.env)
+        if self.latency_trace is not None:
+            env.update(self.latency_trace.env_vars())
+        proc, log = self.system.start(argv, "server", env=env, cwd=server.cwd)
         self.ctx.server = Running(proc, log)
         self.record["server"] = dict(argv=argv, pid=proc.pid, cpus=self.ctx.cpus[server.cpus])
         return proc
@@ -729,7 +738,14 @@ class CaseRunner:
             require(not started_problems, "; ".join(started_problems))
         before = self.counters()
         with SocketSampler(self.system, lambda: self.ctx.server.proc) as sampler:
-            result = self.step("client", self.plugin.client, self.ctx)
+            if self.latency_trace is not None and not self.case.get("measure"):
+                self.latency_trace.open_window()
+                try:
+                    result = self.step("client", self.plugin.client, self.ctx)
+                finally:
+                    self.latency_trace.close_window()
+            else:
+                result = self.step("client", self.plugin.client, self.ctx)
         after = self.counters()
         problems = self.irqs_still_pinned() + self.queues_still_aligned("client")
         delta = {key: after[key] - before[key] for key in COUNTERS}
@@ -755,6 +771,11 @@ class CaseRunner:
             self.step("snapshot", self.counter_snapshot)
         problems += self.step("stop", self.plugin.stop, self.ctx) or []
         problems += self.server_status()
+        if self.latency_trace is not None:
+            summary, trace_problems = self.step("latency-trace", self.latency_trace.finish)
+            if summary is not None:
+                self.record["latency_breakdown"] = summary
+            problems += trace_problems
         problems += self.step("verdict", self.plugin.verdict, self.ctx, result) or []
         return problems
 
@@ -782,10 +803,32 @@ class CaseRunner:
         problems += self.step("refusal", self.plugin.refusal, self.ctx, record) or []
         return problems
 
+    def start_latency_trace(self, vfs, native):
+        trace_tools = self.spec["paths"].get("framework", {}).get("traceTools")
+        require(trace_tools, "no traceTools root in this case's guest")
+        roles = stacks.roles(self.stack, self.case["native_owners"], self.site)
+        cpus = sorted(set(roles.get("target", ())) | set(roles.get("server", ())) | set(roles.get("helper", ())))
+        port = (self.spec["plugin"]["ports"] or [0])[0]
+        session = latency_trace.LatencyTraceSession(
+            system=self.system,
+            stack=self.stack,
+            work_dir=self.work / "latency-trace",
+            out_dir=self.out / "case",
+            trace_tools=trace_tools,
+            server_interface=vfs["server"]["interface"],
+            cpus=cpus,
+            port=port,
+            sleep=self.sleep,
+        )
+        session.start()
+        self.latency_trace = session
+
     def execute(self):
         vfs = self.step("identify", self.identify)
         self.step("network", self.network, vfs)
         native = self.step("platform", self.platform, vfs)
+        if self.diagnostic == stacks.LATENCY_BREAKDOWN:
+            self.step("latency-trace-start", self.start_latency_trace, vfs, native)
         self.ctx = self.context(vfs, native)
         self.step("before-daemon", self.plugin.before_daemon, self.ctx)
         self.step("daemon", self.start_daemon, native)

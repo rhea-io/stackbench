@@ -1,0 +1,1893 @@
+#!/usr/bin/env python3
+"""Offline joiner and 5-bucket latency conservation analyzer for Stackbench.
+
+Reads binary trace files produced in STACKBENCH_TRACE_DIR:
+  - ctrl                           (64B window control file)
+  - ebpf_meta.json                 (optional eBPF/PHC metadata)
+  - dpdk_<pid>_rx_p<port>_q<q>.ring
+  - dpdk_<pid>_tx_p<port>_q<q>.ring
+  - mux_<pid>_w<wid>.ring
+  - ebpf_<pid>.ring
+
+Pure Python 3.10+ stdlib only. Executable as CLI and importable as a module.
+"""
+from __future__ import annotations
+
+import argparse
+from bisect import bisect_right
+from collections import defaultdict
+from dataclasses import dataclass, field
+import json
+import math
+from pathlib import Path
+import socket
+import struct
+import sys
+from typing import Any, Iterable, Optional
+
+# ============================================================================
+# Binary Wire Format Constants (matches sb_trace_wire.h / DPDK / socket-mux)
+# ============================================================================
+
+SB_CTRL_MAGIC = 0x53425443  # "SBTC"
+SB_CTRL_VERSION = 1
+
+SB_RING_MAGIC = 0x53425247  # "SBRG"
+SB_RING_VERSION = 1
+
+SB_RING_DPDK_RX = 1
+SB_RING_DPDK_TX = 2
+SB_RING_MUX = 3
+SB_RING_EBPF = 4
+
+SB_REC_NONE = 0
+SB_REC_CLOCK_SYNC = 1
+SB_REC_CONN_ISN = 2
+SB_REC_DPDK_RX = 3
+SB_REC_DPDK_TX = 4
+SB_REC_IDLE_EDGE = 5
+SB_REC_MUX_REQ = 6
+SB_REC_EBPF_RX = 7
+SB_REC_EBPF_TX = 8
+SB_REC_EBPF_SCHED = 9
+
+SB_DELTA_NONE = 0xFFFFFFFF
+
+SB_CLOCK_SYNC_HAS_NIC_CLK = 1 << 0
+SB_CLOCK_SYNC_HAS_PHC_NS = 1 << 1
+
+SB_CONN_ISN_CLI_SYN = 0
+SB_CONN_ISN_SRV_SYNACK = 1
+SB_CONN_ISN_LINUX_RX_BASE = 2
+SB_CONN_ISN_LINUX_TX_BASE = 3
+
+SB_DPDK_FLAG_HAS_T0_HW = 1 << 0
+
+SB_IDLE_LAYER_DPDK_RX = 0
+SB_IDLE_LAYER_MUX_EPOLL = 1
+SB_IDLE_STATE_EXIT = 0
+SB_IDLE_STATE_ENTER = 1
+
+SB_MUX_FLAG_HAS_T3 = 1 << 0
+
+SB_EBPF_FLAG_HAS_T0_HW = 1 << 0
+SB_EBPF_FLAG_HAS_T1_SW = 1 << 1
+
+SB_SCHED_SWITCH = 1
+SB_SCHED_WAKING = 2
+SB_SCHED_IRQ_ENTRY = 3
+SB_SCHED_IRQ_EXIT = 4
+SB_SCHED_SOFTIRQ_ENTRY = 5
+SB_SCHED_SOFTIRQ_EXIT = 6
+
+CTRL_STRUCT = struct.Struct("<IIIIQQ32s")
+RING_HDR_STRUCT = struct.Struct("<IIIIIIIIQQQQ32s32s")
+
+REC_SIZE = 64
+REC_CLOCK_SYNC_STRUCT = struct.Struct("<BBHIQQQQQQ8s")
+REC_CONN_ISN_STRUCT = struct.Struct("<BBHIQIIHHIQ24s")
+REC_DPDK_PKT_STRUCT = struct.Struct("<BBHIQQIIHHIIHHHH12s")
+REC_IDLE_EDGE_STRUCT = struct.Struct("<BBBBHHQIIII32s")
+REC_MUX_REQ_STRUCT = struct.Struct("<BBHIQIIIIIIHHIIIII")
+REC_EBPF_PKT_STRUCT = struct.Struct("<BBHIQQQIIHHII12s")
+REC_EBPF_SCHED_STRUCT = struct.Struct("<BBHIQIIQ32s")
+
+assert CTRL_STRUCT.size == 64
+assert RING_HDR_STRUCT.size == 128
+assert REC_CLOCK_SYNC_STRUCT.size == 64
+assert REC_CONN_ISN_STRUCT.size == 64
+assert REC_DPDK_PKT_STRUCT.size == 64
+assert REC_IDLE_EDGE_STRUCT.size == 64
+assert REC_MUX_REQ_STRUCT.size == 64
+assert REC_EBPF_PKT_STRUCT.size == 64
+assert REC_EBPF_SCHED_STRUCT.size == 64
+
+MAX_T0_SANITY_NS = 50_000_000  # 50 ms upper sanity bound for T1 - T0
+MAX_SKB_TS_DIFF_NS = 60_000_000_000  # 60 s tolerance for mono vs realtime check
+
+BUCKET_NAMES = (
+    "exec",
+    "notify_sync",
+    "queue",
+    "preempt_direct",
+    "preempt_indirect",
+)
+
+STAGE_NAMES = (
+    "total",
+    "t0_to_t1",
+    "t1_to_t2",
+    "t2_to_t3",
+    "t3_to_t4_enter",
+    "t4_enter_to_t4_exit",
+    "t4_exit_to_t5_enter",
+    "t5_enter_to_t5_exit",
+    "t5_exit_to_t6",
+)
+
+
+# ============================================================================
+# Data Classes
+# ============================================================================
+
+@dataclass
+class CtrlState:
+    magic: int
+    version: int
+    active: int
+    window_id: int
+    open_mono_ns: int
+    close_mono_ns: int
+
+
+@dataclass
+class RingHeader:
+    path: Path
+    kind: int
+    pid: int
+    tid: int
+    port_or_worker: int
+    queue_id: int
+    hw_rx_ts: bool
+    capacity: int
+    write_idx: int
+    dropped: int
+    tsc_hz_hint: int
+    driver_name: str
+
+
+@dataclass
+class ClockSyncRec:
+    ring_idx: int
+    pid: int
+    port_id: int
+    flags: int
+    cpu: int
+    tid: int
+    rdtsc_lo: int
+    mono_ns: int
+    rdtsc_mid: int
+    nic_clk_ticks: int
+    rdtsc_hi: int
+    aux: int
+
+
+@dataclass
+class ConnIsnRec:
+    dir: int
+    cpu: int
+    tid: int
+    ts: int
+    cli_ip: int
+    srv_ip: int
+    cli_port: int
+    srv_port: int
+    first_data_seq: int
+    byte_offset: int
+
+
+@dataclass
+class PktRec:
+    source: str  # "dpdk" or "ebpf"
+    is_rx: bool
+    ring_idx: int
+    pid: int
+    flags: int
+    cpu: int
+    tid: int
+    raw_ts: int           # rdtsc for dpdk; t2_or_t6_mono_ns for ebpf
+    t0_raw: int           # t0_nic_raw for dpdk; t0_hwtstamp_ns for ebpf
+    t1_sw_raw: int        # 0 for dpdk; t1_skb_tstamp_ns for ebpf
+    cli_ip: int
+    srv_ip: int
+    cli_port: int
+    srv_port: int
+    tcp_seq: int
+    payload_len: int
+    port_id: int = 0
+    queue_id: int = 0
+    batch_len: int = 0
+    batch_idx: int = 0
+    # Calibrated CLOCK_MONOTONIC timestamps (ns)
+    t0_mono_ns: Optional[int] = None
+    t1_mono_ns: int = 0
+    t2_or_t6_mono_ns: int = 0
+
+
+@dataclass
+class IdleEdgeRec:
+    ring_idx: int
+    pid: int
+    layer: int
+    state: int
+    cpu: int
+    raw_ts: int
+    tid: int
+    port_or_worker: int
+    queue_id: int
+    mono_ns: int = 0
+
+
+@dataclass
+class MuxReqRec:
+    ring_idx: int
+    pid: int
+    flags: int
+    cpu: int
+    tid: int
+    t5_send_exit_raw: int
+    dt3_epoll_ret: int
+    dt4_recv_enter: int
+    dt4_recv_exit: int
+    dt5_send_enter: int
+    cli_ip: int
+    srv_ip: int
+    cli_port: int
+    srv_port: int
+    rx_bytes_end: int
+    tx_bytes_end: int
+    rx_len: int
+    tx_len: int
+    worker_id: int
+    # Calibrated CLOCK_MONOTONIC timestamps (ns)
+    t3_mono_ns: Optional[int] = None
+    t4_enter_mono_ns: int = 0
+    t4_exit_mono_ns: int = 0
+    t5_enter_mono_ns: int = 0
+    t5_exit_mono_ns: int = 0
+
+
+@dataclass
+class SchedRec:
+    subtype: int
+    cpu: int
+    tid: int
+    mono_ns: int
+    prev_pid: int
+    next_pid: int
+    prev_state: int
+
+
+@dataclass
+class MatchedRequest:
+    request_id: int
+    source: str
+    conn_key: tuple[int, int, int, int]
+    mux: MuxReqRec
+    rx_pkt: PktRec
+    tx_pkt: PktRec
+    t0: Optional[int]
+    t1: int
+    t2: int
+    t3: Optional[int]
+    t4_enter: int
+    t4_exit: int
+    t5_enter: int
+    t5_exit: int
+    t6: int
+    t_start: int
+    total_ns: int
+    stages_ns: dict[str, Optional[int]] = field(default_factory=dict)
+    buckets_ns: dict[str, int] = field(default_factory=dict)
+    preceding_requests: list[int] = field(default_factory=list)
+
+
+# ============================================================================
+# Interval Algebra (exact half-open integer intervals [lo, hi))
+# ============================================================================
+
+Interval = tuple[int, int]
+
+
+def merge_intervals(ivs: Iterable[Interval]) -> list[Interval]:
+    cleaned = [(lo, hi) for lo, hi in ivs if hi > lo]
+    if not cleaned:
+        return []
+    cleaned.sort()
+    merged: list[Interval] = [cleaned[0]]
+    for lo, hi in cleaned[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi:
+            if hi > prev_hi:
+                merged[-1] = (prev_lo, hi)
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def intersect_intervals(a: list[Interval], b: list[Interval]) -> list[Interval]:
+    if not a or not b:
+        return []
+    res: list[Interval] = []
+    i = j = 0
+    na, nb = len(a), len(b)
+    while i < na and j < nb:
+        lo = max(a[i][0], b[j][0])
+        hi = min(a[i][1], b[j][1])
+        if hi > lo:
+            res.append((lo, hi))
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return res
+
+
+def subtract_intervals(a: list[Interval], b: list[Interval]) -> list[Interval]:
+    if not a or not b:
+        return list(a)
+    res: list[Interval] = []
+    j = 0
+    nb = len(b)
+    for lo, hi in a:
+        cur = lo
+        while j < nb and b[j][1] <= cur:
+            j += 1
+        k = j
+        while k < nb and b[k][0] < hi:
+            if b[k][0] > cur:
+                res.append((cur, b[k][0]))
+            if b[k][1] > cur:
+                cur = b[k][1]
+            if cur >= hi:
+                break
+            k += 1
+        if cur < hi:
+            res.append((cur, hi))
+    return res
+
+
+def union_intervals(*lists: list[Interval]) -> list[Interval]:
+    combined: list[Interval] = []
+    for lst in lists:
+        if lst:
+            combined.extend(lst)
+    return merge_intervals(combined)
+
+
+def total_interval_len(ivs: list[Interval]) -> int:
+    return sum(hi - lo for lo, hi in ivs)
+
+
+def slice_intervals(ivs: list[Interval], lo: int, hi: int) -> list[Interval]:
+    """Fast subset of sorted disjoint intervals overlapping [lo, hi)."""
+    if not ivs or hi <= lo:
+        return []
+    # Find first interval with end > lo via binary search on start, stepping back 1
+    idx = bisect_right(ivs, (lo, 1 << 63))
+    if idx > 0:
+        idx -= 1
+    out: list[Interval] = []
+    n = len(ivs)
+    while idx < n:
+        a, b = ivs[idx]
+        if a >= hi:
+            break
+        if b > lo:
+            out.append((max(a, lo), min(b, hi)))
+        idx += 1
+    return out
+
+
+# ============================================================================
+# Modular Arithmetic & Clock Calibrators
+# ============================================================================
+
+def mod_signed_diff(a: int, b: int, width_bits: int) -> int:
+    """Compute signed difference (a - b) mod 2^W in [-2^(W-1), 2^(W-1) - 1]."""
+    mask = (1 << width_bits) - 1
+    half = 1 << (width_bits - 1)
+    d = (a - b) & mask
+    if d >= half:
+        d -= 1 << width_bits
+    return d
+
+
+class TscCalibrator:
+    """Piecewise-linear rdtsc -> CLOCK_MONOTONIC ns calibrator.
+
+    Stores exact integer anchors (tsc_x2 = rdtsc_lo + rdtsc_mid, mono_ns) so
+    large 64-bit RDTSC / CLOCK_MONOTONIC values never lose precision to float64.
+    """
+
+    def __init__(self, anchors: list[tuple[int, int, int]], tsc_hz_hint: int = 0):
+        # anchors: (tsc_mid_x2, mono_ns, bracket_tsc)
+        self.tsc_hz_hint = tsc_hz_hint
+        self.tscs_x2: list[int] = []
+        self.monos: list[int] = []
+
+        if not anchors:
+            return
+
+        # Sort by tsc_mid_x2; on ties prefer smaller bracket
+        sorted_a = sorted(anchors, key=lambda x: (x[0], x[2]))
+        filtered: list[tuple[int, int]] = []
+        for tsc_x2, mono, _br in sorted_a:
+            if not filtered:
+                filtered.append((tsc_x2, mono))
+            else:
+                prev_t, prev_m = filtered[-1]
+                if tsc_x2 > prev_t and mono > prev_m:
+                    filtered.append((tsc_x2, mono))
+
+        self.tscs_x2 = [t for t, _ in filtered]
+        self.monos = [m for _, m in filtered]
+
+    def has_anchors(self) -> bool:
+        return len(self.tscs_x2) > 0
+
+    def to_mono_ns_from_x2(self, tsc_x2: int) -> int:
+        n = len(self.tscs_x2)
+        if n >= 2:
+            idx = bisect_right(self.tscs_x2, tsc_x2) - 1
+            if idx < 0:
+                idx = 0
+            elif idx >= n - 1:
+                idx = n - 2
+            t0, t1 = self.tscs_x2[idx], self.tscs_x2[idx + 1]
+            m0, m1 = self.monos[idx], self.monos[idx + 1]
+            dt = tsc_x2 - t0
+            return m0 + int(round((dt * (m1 - m0)) / (t1 - t0)))
+        if n == 1:
+            dt = tsc_x2 - self.tscs_x2[0]
+            if self.tsc_hz_hint > 0:
+                return self.monos[0] + int(round((dt * 500_000_000.0) / self.tsc_hz_hint))
+            return self.monos[0] + (dt // 2)
+        if self.tsc_hz_hint > 0:
+            return int(round((tsc_x2 * 500_000_000.0) / self.tsc_hz_hint))
+        return tsc_x2 // 2
+
+    def to_mono_ns(self, tsc: int) -> int:
+        return self.to_mono_ns_from_x2(tsc * 2)
+
+
+def detect_nic_clock_bit_width(
+    anchors: list[tuple[int, int]],
+    pkt_t0_values: list[int],
+) -> int:
+    """Detect effective NIC timestamp counter width W in {32, 40, 48, 64}.
+
+    Handles DPDK Bug 1961 (truncated mbuf timestamps vs full 64-bit read_clock)
+    and sub-64-bit NIC counter wraparound (e.g., Intel E810 40-bit counter).
+    """
+    if not anchors:
+        return 64
+
+    sorted_anc = sorted(anchors, key=lambda x: x[0])
+    max_pkt = max(pkt_t0_values) if pkt_t0_values else 0
+    max_anc = max(nic for _, nic in sorted_anc)
+
+    def has_wrap_near(bits: int) -> bool:
+        limit = 1 << bits
+        half = 1 << (bits - 1)
+        if max_anc >= limit:
+            return False
+        if pkt_t0_values and max_pkt >= limit:
+            return False
+        for i in range(len(sorted_anc) - 1):
+            c0 = sorted_anc[i][1]
+            c1 = sorted_anc[i + 1][1]
+            if c0 > c1 and (c0 - c1) > half:
+                return True
+        # Check packet-vs-anchor wrap when packets straddle wrap edge
+        if pkt_t0_values:
+            anc0 = sorted_anc[0][1]
+            for v in pkt_t0_values:
+                if abs(v - anc0) > half and abs(mod_signed_diff(v, anc0, bits)) < (half // 4):
+                    return True
+        return False
+
+    # Pass 1: detect explicit wraparound of a sub-64-bit counter (anchors & packets in [0, 2^W))
+    for bits in (32, 40, 48):
+        if has_wrap_near(bits):
+            return bits
+
+    # Pass 2: detect DPDK Bug 1961 (mbuf t0 truncated to W bits while read_clock >= 2^W)
+    if pkt_t0_values:
+        for bits in (32, 40, 48):
+            limit = 1 << bits
+            if max_pkt < limit and max_anc >= limit:
+                return bits
+
+    return 64
+
+
+class NicClockCalibrator:
+    """Wrap-safe DPDK NIC raw clock ticks -> CLOCK_MONOTONIC ns calibrator.
+
+    Uses integer anchor timestamps + small-delta scaling to avoid float64 loss.
+    """
+
+    def __init__(self, anchors: list[tuple[int, int]], width_bits: int):
+        # anchors: sorted list of (mono_ns, nic_clk_ticks)
+        self.width_bits = width_bits
+        self.anchors = sorted(anchors, key=lambda x: x[0])
+        self.monos = [m for m, _ in self.anchors]
+
+    def convert(self, t0_nic_raw: int, t1_mono_ns: int) -> Optional[int]:
+        n = len(self.anchors)
+        if n < 2 or t0_nic_raw == 0:
+            return None
+
+        idx = bisect_right(self.monos, t1_mono_ns) - 1
+        if idx < 0:
+            idx = 0
+        elif idx >= n - 1:
+            idx = n - 2
+
+        m0, c0 = self.anchors[idx]
+        m1, c1 = self.anchors[idx + 1]
+        dt_ns = m1 - m0
+        if dt_ns <= 0:
+            return None
+
+        d_ticks = mod_signed_diff(c1, c0, self.width_bits)
+        if d_ticks <= 0:
+            return None
+
+        # Anchor to whichever endpoint is closer in time to t1_mono_ns
+        if abs(t1_mono_ns - m0) <= abs(t1_mono_ns - m1):
+            ref_m, ref_c = m0, c0
+        else:
+            ref_m, ref_c = m1, c1
+
+        delta_ticks = mod_signed_diff(t0_nic_raw, ref_c, self.width_bits)
+        t0_mono = ref_m + int(round((delta_ticks * dt_ns) / d_ticks))
+
+        # Sanity check: 0 <= T1 - T0 <= 50 ms
+        diff = t1_mono_ns - t0_mono
+        if diff < 0 or diff > MAX_T0_SANITY_NS:
+            return None
+        return t0_mono
+
+
+class PhcCalibrator:
+    """Piecewise-linear Linux PHC ns -> CLOCK_MONOTONIC ns calibrator.
+
+    Uses exact integer anchors because epoch PHC timestamps (~1.7e18 ns) exceed
+    IEEE 754 float64 53-bit significand precision (~9e15).
+    """
+
+    def __init__(self, samples: list[tuple[int, int]]):
+        # samples: (phc_ns, mono_ns)
+        sorted_s = sorted(samples, key=lambda x: x[0])
+        filtered: list[tuple[int, int]] = []
+        for phc, mono in sorted_s:
+            if not filtered:
+                filtered.append((phc, mono))
+            else:
+                prev_p, prev_m = filtered[-1]
+                if phc > prev_p and mono > prev_m:
+                    filtered.append((phc, mono))
+        self.phcs = [p for p, _ in filtered]
+        self.monos = [m for _, m in filtered]
+
+    def convert(self, t0_phc_ns: int, t_ref_mono_ns: int) -> Optional[int]:
+        n = len(self.phcs)
+        if n == 0 or t0_phc_ns == 0:
+            return None
+        if n >= 2:
+            idx = bisect_right(self.phcs, t0_phc_ns) - 1
+            if idx < 0:
+                idx = 0
+            elif idx >= n - 1:
+                idx = n - 2
+            p0, p1 = self.phcs[idx], self.phcs[idx + 1]
+            m0, m1 = self.monos[idx], self.monos[idx + 1]
+            dp = t0_phc_ns - p0
+            t0_mono = m0 + int(round((dp * (m1 - m0)) / (p1 - p0)))
+        else:
+            # Single anchor: assume nominal 1:1 ns frequency
+            t0_mono = self.monos[0] + (t0_phc_ns - self.phcs[0])
+
+        diff = t_ref_mono_ns - t0_mono
+        if diff < 0 or diff > MAX_T0_SANITY_NS:
+            return None
+        return t0_mono
+
+
+# ============================================================================
+# Binary Readers
+# ============================================================================
+
+def read_ctrl(trace_dir: Path) -> Optional[CtrlState]:
+    ctrl_path = trace_dir / "ctrl"
+    if not ctrl_path.is_file():
+        return None
+    raw = ctrl_path.read_bytes()
+    if len(raw) < CTRL_STRUCT.size:
+        return None
+    magic, version, active, window_id, open_ns, close_ns, _ = CTRL_STRUCT.unpack_from(raw, 0)
+    if magic != SB_CTRL_MAGIC or version != SB_CTRL_VERSION:
+        raise ValueError(f"Invalid ctrl header in {ctrl_path}: magic=0x{magic:08x} ver={version}")
+    return CtrlState(
+        magic=magic,
+        version=version,
+        active=active,
+        window_id=window_id,
+        open_mono_ns=open_ns,
+        close_mono_ns=close_ns,
+    )
+
+
+def read_ebpf_meta(trace_dir: Path) -> dict[str, Any]:
+    meta_path = trace_dir / "ebpf_meta.json"
+    if not meta_path.is_file():
+        return {}
+    return json.loads(meta_path.read_text(encoding="utf-8"))
+
+
+def read_ring_file(path: Path, ring_idx: int) -> tuple[
+    RingHeader,
+    list[ClockSyncRec],
+    list[ConnIsnRec],
+    list[PktRec],
+    list[PktRec],
+    list[IdleEdgeRec],
+    list[MuxReqRec],
+    list[SchedRec],
+]:
+    raw = path.read_bytes()
+    if len(raw) < RING_HDR_STRUCT.size:
+        raise ValueError(f"Ring file {path} smaller than 128-byte header ({len(raw)} B)")
+
+    (
+        magic,
+        version,
+        kind,
+        pid,
+        tid,
+        port_or_worker,
+        queue_id,
+        hw_rx_ts,
+        capacity,
+        write_idx,
+        dropped,
+        tsc_hz_hint,
+        driver_bytes,
+        _reserved,
+    ) = RING_HDR_STRUCT.unpack_from(raw, 0)
+
+    if magic != SB_RING_MAGIC or version != SB_RING_VERSION:
+        raise ValueError(f"Invalid ring header in {path}: magic=0x{magic:08x} ver={version}")
+
+    driver_name = driver_bytes.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    hdr = RingHeader(
+        path=path,
+        kind=kind,
+        pid=pid,
+        tid=tid,
+        port_or_worker=port_or_worker,
+        queue_id=queue_id,
+        hw_rx_ts=bool(hw_rx_ts),
+        capacity=capacity,
+        write_idx=write_idx,
+        dropped=dropped,
+        tsc_hz_hint=tsc_hz_hint,
+        driver_name=driver_name,
+    )
+
+    max_file_slots = (len(raw) - RING_HDR_STRUCT.size) // REC_SIZE
+    n_slots = min(write_idx, capacity, max_file_slots)
+
+    clock_syncs: list[ClockSyncRec] = []
+    conn_isns: list[ConnIsnRec] = []
+    rx_pkts: list[PktRec] = []
+    tx_pkts: list[PktRec] = []
+    idle_edges: list[IdleEdgeRec] = []
+    mux_reqs: list[MuxReqRec] = []
+    sched_recs: list[SchedRec] = []
+
+    mv = memoryview(raw)
+    base = RING_HDR_STRUCT.size
+    for i in range(n_slots):
+        off = base + i * REC_SIZE
+        rtype = mv[off]
+        if rtype == SB_REC_NONE:
+            continue
+        elif rtype == SB_REC_CLOCK_SYNC:
+            (
+                _t,
+                flags,
+                cpu,
+                rtid,
+                rdtsc_lo,
+                mono_ns,
+                rdtsc_mid,
+                nic_clk_ticks,
+                rdtsc_hi,
+                aux,
+                _,
+            ) = REC_CLOCK_SYNC_STRUCT.unpack_from(mv, off)
+            clock_syncs.append(
+                ClockSyncRec(
+                    ring_idx=ring_idx,
+                    pid=pid,
+                    port_id=port_or_worker if kind in (SB_RING_DPDK_RX, SB_RING_DPDK_TX) else 0,
+                    flags=flags,
+                    cpu=cpu,
+                    tid=rtid,
+                    rdtsc_lo=rdtsc_lo,
+                    mono_ns=mono_ns,
+                    rdtsc_mid=rdtsc_mid,
+                    nic_clk_ticks=nic_clk_ticks,
+                    rdtsc_hi=rdtsc_hi,
+                    aux=aux,
+                )
+            )
+        elif rtype == SB_REC_CONN_ISN:
+            (
+                _t,
+                direction,
+                cpu,
+                rtid,
+                ts,
+                cli_ip,
+                srv_ip,
+                cli_port,
+                srv_port,
+                first_data_seq,
+                byte_offset,
+                _,
+            ) = REC_CONN_ISN_STRUCT.unpack_from(mv, off)
+            conn_isns.append(
+                ConnIsnRec(
+                    dir=direction,
+                    cpu=cpu,
+                    tid=rtid,
+                    ts=ts,
+                    cli_ip=cli_ip,
+                    srv_ip=srv_ip,
+                    cli_port=cli_port,
+                    srv_port=srv_port,
+                    first_data_seq=first_data_seq,
+                    byte_offset=byte_offset,
+                )
+            )
+        elif rtype in (SB_REC_DPDK_RX, SB_REC_DPDK_TX):
+            (
+                _t,
+                flags,
+                cpu,
+                rtid,
+                rdtsc,
+                t0_nic_raw,
+                cli_ip,
+                srv_ip,
+                cli_port,
+                srv_port,
+                tcp_seq,
+                payload_len,
+                port_id,
+                qid,
+                batch_len,
+                batch_idx,
+                _,
+            ) = REC_DPDK_PKT_STRUCT.unpack_from(mv, off)
+            pkt = PktRec(
+                source="dpdk",
+                is_rx=(rtype == SB_REC_DPDK_RX),
+                ring_idx=ring_idx,
+                pid=pid,
+                flags=flags,
+                cpu=cpu,
+                tid=rtid,
+                raw_ts=rdtsc,
+                t0_raw=t0_nic_raw,
+                t1_sw_raw=0,
+                cli_ip=cli_ip,
+                srv_ip=srv_ip,
+                cli_port=cli_port,
+                srv_port=srv_port,
+                tcp_seq=tcp_seq,
+                payload_len=payload_len,
+                port_id=port_id,
+                queue_id=qid,
+                batch_len=batch_len,
+                batch_idx=batch_idx,
+            )
+            if pkt.is_rx:
+                rx_pkts.append(pkt)
+            else:
+                tx_pkts.append(pkt)
+        elif rtype == SB_REC_IDLE_EDGE:
+            (
+                _t,
+                layer,
+                state,
+                _pad0,
+                cpu,
+                _pad1,
+                ts,
+                rtid,
+                pow_id,
+                qid,
+                _pad2,
+                _,
+            ) = REC_IDLE_EDGE_STRUCT.unpack_from(mv, off)
+            idle_edges.append(
+                IdleEdgeRec(
+                    ring_idx=ring_idx,
+                    pid=pid,
+                    layer=layer,
+                    state=state,
+                    cpu=cpu,
+                    raw_ts=ts,
+                    tid=rtid,
+                    port_or_worker=pow_id,
+                    queue_id=qid,
+                )
+            )
+        elif rtype == SB_REC_MUX_REQ:
+            (
+                _t,
+                flags,
+                cpu,
+                rtid,
+                t5_send_exit,
+                dt3,
+                dt4_enter,
+                dt4_exit,
+                dt5_enter,
+                cli_ip,
+                srv_ip,
+                cli_port,
+                srv_port,
+                rx_bytes_end,
+                tx_bytes_end,
+                rx_len,
+                tx_len,
+                worker_id,
+            ) = REC_MUX_REQ_STRUCT.unpack_from(mv, off)
+            mux_reqs.append(
+                MuxReqRec(
+                    ring_idx=ring_idx,
+                    pid=pid,
+                    flags=flags,
+                    cpu=cpu,
+                    tid=rtid,
+                    t5_send_exit_raw=t5_send_exit,
+                    dt3_epoll_ret=dt3,
+                    dt4_recv_enter=dt4_enter,
+                    dt4_recv_exit=dt4_exit,
+                    dt5_send_enter=dt5_enter,
+                    cli_ip=cli_ip,
+                    srv_ip=srv_ip,
+                    cli_port=cli_port,
+                    srv_port=srv_port,
+                    rx_bytes_end=rx_bytes_end,
+                    tx_bytes_end=tx_bytes_end,
+                    rx_len=rx_len,
+                    tx_len=tx_len,
+                    worker_id=worker_id,
+                )
+            )
+        elif rtype in (SB_REC_EBPF_RX, SB_REC_EBPF_TX):
+            (
+                _t,
+                flags,
+                cpu,
+                rtid,
+                t2_or_t6,
+                t0_hw,
+                t1_sw,
+                cli_ip,
+                srv_ip,
+                cli_port,
+                srv_port,
+                tcp_seq,
+                payload_len,
+                _,
+            ) = REC_EBPF_PKT_STRUCT.unpack_from(mv, off)
+            pkt = PktRec(
+                source="ebpf",
+                is_rx=(rtype == SB_REC_EBPF_RX),
+                ring_idx=ring_idx,
+                pid=pid,
+                flags=flags,
+                cpu=cpu,
+                tid=rtid,
+                raw_ts=t2_or_t6,
+                t0_raw=t0_hw,
+                t1_sw_raw=t1_sw,
+                cli_ip=cli_ip,
+                srv_ip=srv_ip,
+                cli_port=cli_port,
+                srv_port=srv_port,
+                tcp_seq=tcp_seq,
+                payload_len=payload_len,
+            )
+            if pkt.is_rx:
+                rx_pkts.append(pkt)
+            else:
+                tx_pkts.append(pkt)
+        elif rtype == SB_REC_EBPF_SCHED:
+            (
+                _t,
+                subtype,
+                cpu,
+                rtid,
+                mono_ns,
+                prev_pid,
+                next_pid,
+                prev_state,
+                _,
+            ) = REC_EBPF_SCHED_STRUCT.unpack_from(mv, off)
+            sched_recs.append(
+                SchedRec(
+                    subtype=subtype,
+                    cpu=cpu,
+                    tid=rtid,
+                    mono_ns=mono_ns,
+                    prev_pid=prev_pid,
+                    next_pid=next_pid,
+                    prev_state=prev_state,
+                )
+            )
+
+    return hdr, clock_syncs, conn_isns, rx_pkts, tx_pkts, idle_edges, mux_reqs, sched_recs
+
+
+# ============================================================================
+# Statistics Helpers
+# ============================================================================
+
+def percentile(sorted_vals: list[int | float], p: float) -> float:
+    n = len(sorted_vals)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return float(sorted_vals[0])
+    idx = p * (n - 1)
+    lo = int(math.floor(idx))
+    hi = int(math.ceil(idx))
+    if lo == hi:
+        return float(sorted_vals[lo])
+    frac = idx - lo
+    return float(sorted_vals[lo]) + frac * (float(sorted_vals[hi]) - float(sorted_vals[lo]))
+
+
+def summarize_stage(values: list[int]) -> dict[str, Any]:
+    n = len(values)
+    if n == 0:
+        return {
+            "count": 0,
+            "mean": 0.0,
+            "min": 0,
+            "p50": 0.0,
+            "p90": 0.0,
+            "p95": 0.0,
+            "p99": 0.0,
+            "p999": 0.0,
+            "max": 0,
+        }
+    s = sorted(values)
+    return {
+        "count": n,
+        "mean": round(sum(s) / n, 3),
+        "min": int(s[0]),
+        "p50": round(percentile(s, 0.50), 3),
+        "p90": round(percentile(s, 0.90), 3),
+        "p95": round(percentile(s, 0.95), 3),
+        "p99": round(percentile(s, 0.99), 3),
+        "p999": round(percentile(s, 0.999), 3),
+        "max": int(s[-1]),
+    }
+
+
+def format_ipv4_host(ip_host: int) -> str:
+    return socket.inet_ntoa(struct.pack(">I", ip_host & 0xFFFFFFFF))
+
+
+def format_conn(conn_key: tuple[int, int, int, int]) -> str:
+    cli_ip, cli_port, srv_ip, srv_port = conn_key
+    return f"{format_ipv4_host(cli_ip)}:{cli_port}->{format_ipv4_host(srv_ip)}:{srv_port}"
+
+
+# ============================================================================
+# Packet Index & Matching
+# ============================================================================
+
+def seq_in_packet(target_seq: int, pkt_seq: int, payload_len: int) -> bool:
+    if payload_len <= 0:
+        return False
+    return ((target_seq - pkt_seq) & 0xFFFFFFFF) < payload_len
+
+
+class PacketIndex:
+    """Fast per-connection TCP sequence matcher with 4-tuple + 3-tuple lookup."""
+
+    def __init__(self, pkts: list[PktRec]):
+        self.by_4t_end: dict[tuple[int, int, int, int, int], list[PktRec]] = defaultdict(list)
+        self.by_3t_end: dict[tuple[int, int, int, int], list[PktRec]] = defaultdict(list)
+        self.by_4t_ts: dict[tuple[int, int, int, int], tuple[list[int], list[PktRec]]] = {}
+        self.by_3t_ts: dict[tuple[int, int, int], tuple[list[int], list[PktRec]]] = {}
+
+        tmp_4t: dict[tuple[int, int, int, int], list[PktRec]] = defaultdict(list)
+        tmp_3t: dict[tuple[int, int, int], list[PktRec]] = defaultdict(list)
+
+        for p in pkts:
+            if p.payload_len <= 0:
+                continue
+            end_seq = (p.tcp_seq + p.payload_len) & 0xFFFFFFFF
+            k4 = (p.cli_ip, p.cli_port, p.srv_ip, p.srv_port)
+            k3 = (p.cli_ip, p.cli_port, p.srv_port)
+            self.by_4t_end[(*k4, end_seq)].append(p)
+            self.by_3t_end[(*k3, end_seq)].append(p)
+            tmp_4t[k4].append(p)
+            tmp_3t[k3].append(p)
+
+        for k4, lst in tmp_4t.items():
+            lst.sort(key=lambda x: x.t2_or_t6_mono_ns)
+            self.by_4t_ts[k4] = ([x.t2_or_t6_mono_ns for x in lst], lst)
+
+        for k3, lst in tmp_3t.items():
+            lst.sort(key=lambda x: x.t2_or_t6_mono_ns)
+            self.by_3t_ts[k3] = ([x.t2_or_t6_mono_ns for x in lst], lst)
+
+    @staticmethod
+    def _pick_closest(cands: list[PktRec], ref_ts: int, prefer_before: bool) -> Optional[PktRec]:
+        if not cands:
+            return None
+        if len(cands) == 1:
+            return cands[0]
+        if prefer_before:
+            before = [p for p in cands if p.t2_or_t6_mono_ns <= ref_ts + 500_000]
+            pool = before if before else cands
+        else:
+            after = [p for p in cands if p.t2_or_t6_mono_ns >= ref_ts - 500_000]
+            pool = after if after else cands
+        return min(pool, key=lambda p: abs(p.t2_or_t6_mono_ns - ref_ts))
+
+    def find_covering(
+        self,
+        cli_ip: int,
+        cli_port: int,
+        srv_ip: int,
+        srv_port: int,
+        end_seq: int,
+        ref_ts: int,
+        prefer_before: bool,
+    ) -> Optional[PktRec]:
+        target_seq = (end_seq - 1) & 0xFFFFFFFF
+
+        # Fast path: exact end_seq match
+        if srv_ip != 0:
+            cands = self.by_4t_end.get((cli_ip, cli_port, srv_ip, srv_port, end_seq))
+            if cands:
+                return self._pick_closest(cands, ref_ts, prefer_before)
+        cands3 = self.by_3t_end.get((cli_ip, cli_port, srv_port, end_seq))
+        if cands3 and (srv_ip == 0 or not self.by_4t_ts.get((cli_ip, cli_port, srv_ip, srv_port))):
+            return self._pick_closest(cands3, ref_ts, prefer_before)
+
+        # Fallback: covering segment search (handles coalesced / segmented TCP streams)
+        entry = (
+            self.by_4t_ts.get((cli_ip, cli_port, srv_ip, srv_port))
+            if srv_ip != 0
+            else None
+        )
+        if entry is None:
+            entry = self.by_3t_ts.get((cli_ip, cli_port, srv_port))
+        if entry is None:
+            return None
+
+        ts_list, pkt_list = entry
+        n = len(pkt_list)
+        pos = bisect_right(ts_list, ref_ts)
+
+        # Search outward in a local window first for O(1) amortized lookup
+        matches: list[PktRec] = []
+        lo = max(0, pos - 64)
+        hi = min(n, pos + 64)
+        for i in range(lo, hi):
+            p = pkt_list[i]
+            if seq_in_packet(target_seq, p.tcp_seq, p.payload_len):
+                matches.append(p)
+        if matches:
+            return self._pick_closest(matches, ref_ts, prefer_before)
+
+        # Full scan fallback for large queues/outliers
+        for i in range(0, lo):
+            p = pkt_list[i]
+            if seq_in_packet(target_seq, p.tcp_seq, p.payload_len):
+                matches.append(p)
+        for i in range(hi, n):
+            p = pkt_list[i]
+            if seq_in_packet(target_seq, p.tcp_seq, p.payload_len):
+                matches.append(p)
+        return self._pick_closest(matches, ref_ts, prefer_before)
+
+
+# ============================================================================
+# Scheduler / Idle Interval Builders
+# ============================================================================
+
+def build_sched_intervals(sched_recs: list[SchedRec]) -> tuple[
+    dict[int, list[Interval]],  # involuntary preempt intervals by tid
+    dict[int, list[Interval]],  # irq+softirq intervals by cpu
+    dict[int, list[Interval]],  # wakeup wait intervals (sched_waking -> sched_switch) by tid
+]:
+    ordered = sorted(sched_recs, key=lambda r: r.mono_ns)
+
+    preempt_open: dict[int, int] = {}
+    preempt_by_tid: dict[int, list[Interval]] = defaultdict(list)
+
+    waking_open: dict[int, int] = {}
+    wakeup_by_tid: dict[int, list[Interval]] = defaultdict(list)
+
+    irq_open: dict[tuple[int, int], int] = {}
+    softirq_open: dict[tuple[int, int], int] = {}
+    irq_by_cpu: dict[int, list[Interval]] = defaultdict(list)
+
+    for r in ordered:
+        st = r.subtype
+        if st == SB_SCHED_SWITCH:
+            # Prev task switched out
+            if r.prev_pid != 0 and r.prev_state == 0:
+                # TASK_RUNNING -> involuntary preemption
+                if r.prev_pid not in preempt_open:
+                    preempt_open[r.prev_pid] = r.mono_ns
+            # Next task switched in
+            if r.next_pid != 0:
+                t_pre = preempt_open.pop(r.next_pid, None)
+                if t_pre is not None and r.mono_ns > t_pre:
+                    preempt_by_tid[r.next_pid].append((t_pre, r.mono_ns))
+                t_wake = waking_open.pop(r.next_pid, None)
+                if t_wake is not None and r.mono_ns > t_wake:
+                    wakeup_by_tid[r.next_pid].append((t_wake, r.mono_ns))
+        elif st == SB_SCHED_WAKING:
+            if r.next_pid != 0:
+                waking_open[r.next_pid] = r.mono_ns
+        elif st == SB_SCHED_IRQ_ENTRY:
+            irq_open[(r.cpu, r.prev_pid)] = r.mono_ns
+        elif st == SB_SCHED_IRQ_EXIT:
+            t0 = irq_open.pop((r.cpu, r.prev_pid), None)
+            if t0 is not None and r.mono_ns > t0:
+                irq_by_cpu[r.cpu].append((t0, r.mono_ns))
+        elif st == SB_SCHED_SOFTIRQ_ENTRY:
+            softirq_open[(r.cpu, r.prev_pid)] = r.mono_ns
+        elif st == SB_SCHED_SOFTIRQ_EXIT:
+            t0 = softirq_open.pop((r.cpu, r.prev_pid), None)
+            if t0 is not None and r.mono_ns > t0:
+                irq_by_cpu[r.cpu].append((t0, r.mono_ns))
+
+    return (
+        {tid: merge_intervals(ivs) for tid, ivs in preempt_by_tid.items()},
+        {cpu: merge_intervals(ivs) for cpu, ivs in irq_by_cpu.items()},
+        {tid: merge_intervals(ivs) for tid, ivs in wakeup_by_tid.items()},
+    )
+
+
+def build_idle_intervals(idle_edges: list[IdleEdgeRec]) -> tuple[
+    dict[tuple[int, int], list[Interval]],  # dpdk_rx by (port_id, queue_id)
+    dict[tuple[int, int], list[Interval]],  # mux_epoll by (pid, worker_id)
+    dict[int, list[Interval]],              # mux_epoll by tid
+]:
+    ordered = sorted(idle_edges, key=lambda e: e.mono_ns)
+
+    dpdk_open: dict[tuple[int, int], int] = {}
+    dpdk_idle: dict[tuple[int, int], list[Interval]] = defaultdict(list)
+
+    mux_pw_open: dict[tuple[int, int], int] = {}
+    mux_pw_idle: dict[tuple[int, int], list[Interval]] = defaultdict(list)
+
+    mux_tid_open: dict[int, int] = {}
+    mux_tid_idle: dict[int, list[Interval]] = defaultdict(list)
+
+    for e in ordered:
+        if e.layer == SB_IDLE_LAYER_DPDK_RX:
+            key = (e.port_or_worker, e.queue_id)
+            if e.state == SB_IDLE_STATE_ENTER:
+                if key not in dpdk_open:
+                    dpdk_open[key] = e.mono_ns
+            elif e.state == SB_IDLE_STATE_EXIT:
+                t0 = dpdk_open.pop(key, None)
+                if t0 is not None and e.mono_ns > t0:
+                    dpdk_idle[key].append((t0, e.mono_ns))
+        elif e.layer == SB_IDLE_LAYER_MUX_EPOLL:
+            key_pw = (e.pid, e.port_or_worker)
+            if e.state == SB_IDLE_STATE_ENTER:
+                if key_pw not in mux_pw_open:
+                    mux_pw_open[key_pw] = e.mono_ns
+                if e.tid != 0 and e.tid not in mux_tid_open:
+                    mux_tid_open[e.tid] = e.mono_ns
+            elif e.state == SB_IDLE_STATE_EXIT:
+                t0 = mux_pw_open.pop(key_pw, None)
+                if t0 is not None and e.mono_ns > t0:
+                    mux_pw_idle[key_pw].append((t0, e.mono_ns))
+                if e.tid != 0:
+                    t0_tid = mux_tid_open.pop(e.tid, None)
+                    if t0_tid is not None and e.mono_ns > t0_tid:
+                        mux_tid_idle[e.tid].append((t0_tid, e.mono_ns))
+
+    return (
+        {k: merge_intervals(v) for k, v in dpdk_idle.items()},
+        {k: merge_intervals(v) for k, v in mux_pw_idle.items()},
+        {k: merge_intervals(v) for k, v in mux_tid_idle.items()},
+    )
+
+
+# ============================================================================
+# Main Join & 5-Bucket Analysis Pipeline
+# ============================================================================
+
+def join_trace(
+    trace_dir: Path,
+    stack: str,
+    waterfalls_k: int = 10,
+) -> dict[str, Any]:
+    ctrl = read_ctrl(trace_dir)
+    ebpf_meta = read_ebpf_meta(trace_dir)
+
+    ring_paths = sorted(trace_dir.glob("*.ring"))
+    headers: list[RingHeader] = []
+    all_clock_syncs: list[ClockSyncRec] = []
+    all_conn_isns: list[ConnIsnRec] = []
+    all_rx_pkts: list[PktRec] = []
+    all_tx_pkts: list[PktRec] = []
+    all_idle_edges: list[IdleEdgeRec] = []
+    all_mux_reqs: list[MuxReqRec] = []
+    all_sched_recs: list[SchedRec] = []
+
+    for ridx, rpath in enumerate(ring_paths):
+        hdr, cs, isns, rxs, txs, idles, muxs, scheds = read_ring_file(rpath, ridx)
+        headers.append(hdr)
+        all_clock_syncs.extend(cs)
+        all_conn_isns.extend(isns)
+        all_rx_pkts.extend(rxs)
+        all_tx_pkts.extend(txs)
+        all_idle_edges.extend(idles)
+        all_mux_reqs.extend(muxs)
+        all_sched_recs.extend(scheds)
+
+    # 1. Build RDTSC -> CLOCK_MONOTONIC calibrators (per-ring, per-PID, global)
+    ring_anchors: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
+    pid_anchors: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
+    global_anchors: list[tuple[int, int, int]] = []
+    pid_tsc_hint: dict[int, int] = {}
+    global_tsc_hint = 0
+
+    for h in headers:
+        if h.tsc_hz_hint > 0:
+            pid_tsc_hint[h.pid] = h.tsc_hz_hint
+            if global_tsc_hint == 0:
+                global_tsc_hint = h.tsc_hz_hint
+
+    for cs in all_clock_syncs:
+        tsc_mid_x2 = cs.rdtsc_lo + cs.rdtsc_mid
+        bracket = max(0, cs.rdtsc_mid - cs.rdtsc_lo)
+        item = (tsc_mid_x2, cs.mono_ns, bracket)
+        ring_anchors[cs.ring_idx].append(item)
+        pid_anchors[cs.pid].append(item)
+        global_anchors.append(item)
+
+    ring_cal: dict[int, TscCalibrator] = {
+        idx: TscCalibrator(ancs, headers[idx].tsc_hz_hint)
+        for idx, ancs in ring_anchors.items()
+    }
+    pid_cal: dict[int, TscCalibrator] = {
+        pid: TscCalibrator(ancs, pid_tsc_hint.get(pid, global_tsc_hint))
+        for pid, ancs in pid_anchors.items()
+    }
+    global_cal = TscCalibrator(global_anchors, global_tsc_hint)
+
+    def get_tsc_cal(ring_idx: int, pid: int) -> TscCalibrator:
+        rc = ring_cal.get(ring_idx)
+        if rc and len(rc.tscs_x2) >= 2:
+            return rc
+        pc = pid_cal.get(pid)
+        if pc and len(pc.tscs_x2) >= 2:
+            return pc
+        if len(global_cal.tscs_x2) >= 2:
+            return global_cal
+        if rc and rc.has_anchors():
+            return rc
+        if pc and pc.has_anchors():
+            return pc
+        if global_cal.has_anchors():
+            return global_cal
+        return TscCalibrator([], headers[ring_idx].tsc_hz_hint if ring_idx < len(headers) else global_tsc_hint)
+
+    # 2. Build DPDK NIC clock calibrators (per-port + global) with wrap-width detection
+    dpdk_rx_headers = [h for h in headers if h.kind == SB_RING_DPDK_RX]
+    ebpf_headers = [h for h in headers if h.kind == SB_RING_EBPF]
+
+    dpdk_hw_rx_ts = any(h.hw_rx_ts for h in dpdk_rx_headers)
+    ebpf_hw_rx_ts = bool(ebpf_meta.get("hw_rx_ts", False)) or any(h.hw_rx_ts for h in ebpf_headers)
+
+    nic_anchors_by_port: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    nic_anchors_all: list[tuple[int, int]] = []
+    for cs in all_clock_syncs:
+        if cs.flags & SB_CLOCK_SYNC_HAS_NIC_CLK:
+            cal = get_tsc_cal(cs.ring_idx, cs.pid)
+            if cs.rdtsc_hi > cs.rdtsc_mid and len(cal.tscs_x2) >= 2:
+                nic_mono = cal.to_mono_ns_from_x2(cs.rdtsc_mid + cs.rdtsc_hi)
+            else:
+                nic_mono = cs.mono_ns
+            pair = (nic_mono, cs.nic_clk_ticks)
+            nic_anchors_by_port[cs.port_id].append(pair)
+            nic_anchors_all.append(pair)
+
+    dpdk_t0_raws_by_port: dict[int, list[int]] = defaultdict(list)
+    dpdk_t0_raws_all: list[int] = []
+    for p in all_rx_pkts:
+        if p.source == "dpdk" and (p.flags & SB_DPDK_FLAG_HAS_T0_HW) and p.t0_raw != 0:
+            dpdk_t0_raws_by_port[p.port_id].append(p.t0_raw)
+            dpdk_t0_raws_all.append(p.t0_raw)
+
+    nic_cal_by_port: dict[int, NicClockCalibrator] = {}
+    detected_bit_width = 64
+    if nic_anchors_all:
+        detected_bit_width = detect_nic_clock_bit_width(nic_anchors_all, dpdk_t0_raws_all)
+        for port_id, ancs in nic_anchors_by_port.items():
+            w = detect_nic_clock_bit_width(ancs, dpdk_t0_raws_by_port.get(port_id, []))
+            nic_cal_by_port[port_id] = NicClockCalibrator(ancs, w)
+            detected_bit_width = min(detected_bit_width, w)
+        nic_cal_global: Optional[NicClockCalibrator] = NicClockCalibrator(
+            nic_anchors_all, detected_bit_width
+        )
+    else:
+        nic_cal_global = None
+
+    # 3. Build Linux PHC calibrator from ebpf_meta.json
+    phc_samples_raw = ebpf_meta.get("phc_sync", []) or []
+    phc_pairs: list[tuple[int, int]] = []
+    for s in phc_samples_raw:
+        if "phc_ns" in s and "mono_ns" in s:
+            phc_pairs.append((int(s["phc_ns"]), int(s["mono_ns"])))
+    phc_cal = PhcCalibrator(phc_pairs)
+    mono_minus_rt_ns: Optional[int] = (
+        int(ebpf_meta["mono_minus_realtime_ns"])
+        if "mono_minus_realtime_ns" in ebpf_meta and ebpf_meta["mono_minus_realtime_ns"] is not None
+        else None
+    )
+
+    # 4. Calibrate all packet, mux, and idle-edge timestamps to CLOCK_MONOTONIC ns
+    t0_invalid_count = 0
+
+    for p in all_rx_pkts:
+        if p.source == "dpdk":
+            cal = get_tsc_cal(p.ring_idx, p.pid)
+            t1 = cal.to_mono_ns(p.raw_ts)
+            p.t1_mono_ns = t1
+            p.t2_or_t6_mono_ns = t1
+            if dpdk_hw_rx_ts and (p.flags & SB_DPDK_FLAG_HAS_T0_HW) and p.t0_raw != 0:
+                ncal = nic_cal_by_port.get(p.port_id) or nic_cal_global
+                if ncal is not None:
+                    t0 = ncal.convert(p.t0_raw, t1)
+                    if t0 is None:
+                        t0_invalid_count += 1
+                    p.t0_mono_ns = t0
+        else:  # ebpf
+            t2 = p.raw_ts
+            p.t2_or_t6_mono_ns = t2
+            # Determine T1 (skb->tstamp may be CLOCK_MONOTONIC or CLOCK_REALTIME)
+            t1 = t2
+            if (p.flags & SB_EBPF_FLAG_HAS_T1_SW) and p.t1_sw_raw != 0:
+                if abs(t2 - p.t1_sw_raw) <= MAX_SKB_TS_DIFF_NS:
+                    t1 = p.t1_sw_raw
+                elif mono_minus_rt_ns is not None:
+                    cand = p.t1_sw_raw + mono_minus_rt_ns
+                    if abs(t2 - cand) <= MAX_SKB_TS_DIFF_NS:
+                        t1 = cand
+            if t1 > t2:
+                t1 = t2
+            p.t1_mono_ns = t1
+            if ebpf_hw_rx_ts and (p.flags & SB_EBPF_FLAG_HAS_T0_HW) and p.t0_raw != 0:
+                t0 = phc_cal.convert(p.t0_raw, t1)
+                if t0 is None:
+                    t0_invalid_count += 1
+                p.t0_mono_ns = t0
+
+    for p in all_tx_pkts:
+        if p.source == "dpdk":
+            cal = get_tsc_cal(p.ring_idx, p.pid)
+            t6 = cal.to_mono_ns(p.raw_ts)
+            p.t1_mono_ns = t6
+            p.t2_or_t6_mono_ns = t6
+        else:
+            p.t1_mono_ns = p.raw_ts
+            p.t2_or_t6_mono_ns = p.raw_ts
+
+    for m in all_mux_reqs:
+        cal = get_tsc_cal(m.ring_idx, m.pid)
+        t5_exit_raw = m.t5_send_exit_raw
+        m.t5_exit_mono_ns = cal.to_mono_ns(t5_exit_raw)
+        m.t5_enter_mono_ns = (
+            cal.to_mono_ns(t5_exit_raw - m.dt5_send_enter)
+            if m.dt5_send_enter != SB_DELTA_NONE
+            else m.t5_exit_mono_ns
+        )
+        m.t4_exit_mono_ns = (
+            cal.to_mono_ns(t5_exit_raw - m.dt4_recv_exit)
+            if m.dt4_recv_exit != SB_DELTA_NONE
+            else m.t5_enter_mono_ns
+        )
+        m.t4_enter_mono_ns = (
+            cal.to_mono_ns(t5_exit_raw - m.dt4_recv_enter)
+            if m.dt4_recv_enter != SB_DELTA_NONE
+            else m.t4_exit_mono_ns
+        )
+        if (m.flags & SB_MUX_FLAG_HAS_T3) and m.dt3_epoll_ret != SB_DELTA_NONE:
+            m.t3_mono_ns = cal.to_mono_ns(t5_exit_raw - m.dt3_epoll_ret)
+        else:
+            m.t3_mono_ns = None
+
+    for e in all_idle_edges:
+        cal = get_tsc_cal(e.ring_idx, e.pid)
+        e.mono_ns = cal.to_mono_ns(e.raw_ts)
+
+    # 5. Build CONN_ISN lookup maps (exact SYN/SYN-ACK preferred over linux_rx/tx_base)
+    rx_isn_4t: dict[tuple[int, int, int, int], tuple[int, int]] = {}  # -> (priority, base_seq)
+    rx_isn_3t: dict[tuple[int, int, int], tuple[int, int]] = {}
+    tx_isn_4t: dict[tuple[int, int, int, int], tuple[int, int]] = {}
+    tx_isn_3t: dict[tuple[int, int, int], tuple[int, int]] = {}
+
+    for rec in all_conn_isns:
+        k4 = (rec.cli_ip, rec.cli_port, rec.srv_ip, rec.srv_port)
+        k3 = (rec.cli_ip, rec.cli_port, rec.srv_port)
+        base_seq = (rec.first_data_seq - rec.byte_offset) & 0xFFFFFFFF
+
+        if rec.dir in (SB_CONN_ISN_CLI_SYN, SB_CONN_ISN_LINUX_RX_BASE):
+            prio = 2 if rec.dir == SB_CONN_ISN_CLI_SYN else 1
+            cur = rx_isn_4t.get(k4)
+            if cur is None or prio > cur[0]:
+                rx_isn_4t[k4] = (prio, base_seq)
+            cur3 = rx_isn_3t.get(k3)
+            if cur3 is None or prio > cur3[0]:
+                rx_isn_3t[k3] = (prio, base_seq)
+        elif rec.dir in (SB_CONN_ISN_SRV_SYNACK, SB_CONN_ISN_LINUX_TX_BASE):
+            prio = 2 if rec.dir == SB_CONN_ISN_SRV_SYNACK else 1
+            cur = tx_isn_4t.get(k4)
+            if cur is None or prio > cur[0]:
+                tx_isn_4t[k4] = (prio, base_seq)
+            cur3 = tx_isn_3t.get(k3)
+            if cur3 is None or prio > cur3[0]:
+                tx_isn_3t[k3] = (prio, base_seq)
+
+    rx_index = PacketIndex(all_rx_pkts)
+    tx_index = PacketIndex(all_tx_pkts)
+
+    # 6. Join each SB_REC_MUX_REQ with its RX and TX packets
+    # Sort mux requests chronologically for deterministic request_id assignment
+    all_mux_reqs.sort(key=lambda m: (m.t4_enter_mono_ns, m.t5_exit_mono_ns))
+
+    matched: list[MatchedRequest] = []
+    unmatched_count = 0
+    monotonic_clamp_count = 0
+
+    for m in all_mux_reqs:
+        k4 = (m.cli_ip, m.cli_port, m.srv_ip, m.srv_port)
+        k3 = (m.cli_ip, m.cli_port, m.srv_port)
+
+        rx_entry = rx_isn_4t.get(k4) if m.srv_ip != 0 else None
+        if rx_entry is None:
+            rx_entry = rx_isn_3t.get(k3)
+        tx_entry = tx_isn_4t.get(k4) if m.srv_ip != 0 else None
+        if tx_entry is None:
+            tx_entry = tx_isn_3t.get(k3)
+
+        if rx_entry is None or tx_entry is None:
+            unmatched_count += 1
+            continue
+
+        rx_end_seq = (rx_entry[1] + m.rx_bytes_end) & 0xFFFFFFFF
+        tx_end_seq = (tx_entry[1] + m.tx_bytes_end) & 0xFFFFFFFF
+
+        rx_pkt = rx_index.find_covering(
+            m.cli_ip, m.cli_port, m.srv_ip, m.srv_port,
+            rx_end_seq, m.t4_exit_mono_ns, prefer_before=True,
+        )
+        tx_pkt = tx_index.find_covering(
+            m.cli_ip, m.cli_port, m.srv_ip, m.srv_port,
+            tx_end_seq, m.t5_exit_mono_ns, prefer_before=False,
+        )
+        if rx_pkt is None or tx_pkt is None:
+            unmatched_count += 1
+            continue
+
+        # Enforce monotonic timestamp chain
+        t0 = rx_pkt.t0_mono_ns
+        t1 = rx_pkt.t1_mono_ns
+        t2 = rx_pkt.t2_or_t6_mono_ns
+        t3 = m.t3_mono_ns
+        t4_enter = m.t4_enter_mono_ns
+        t4_exit = m.t4_exit_mono_ns
+        t5_enter = m.t5_enter_mono_ns
+        t5_exit = m.t5_exit_mono_ns
+        t6 = tx_pkt.t2_or_t6_mono_ns
+
+        if t0 is not None and t1 < t0:
+            t1 = t0
+            monotonic_clamp_count += 1
+        if t2 < t1:
+            t2 = t1
+            monotonic_clamp_count += 1
+        if t3 is not None:
+            if t3 < t2:
+                t3 = t2
+                monotonic_clamp_count += 1
+            if t4_enter < t3:
+                t4_enter = t3
+                monotonic_clamp_count += 1
+        else:
+            if t4_enter < t2:
+                t4_enter = t2
+                monotonic_clamp_count += 1
+        if t4_exit < t4_enter:
+            t4_exit = t4_enter
+            monotonic_clamp_count += 1
+        if t5_enter < t4_exit:
+            t5_enter = t4_exit
+            monotonic_clamp_count += 1
+        if t5_exit < t5_enter:
+            t5_exit = t5_enter
+            monotonic_clamp_count += 1
+        if t6 < t5_exit:
+            t6 = t5_exit
+            monotonic_clamp_count += 1
+
+        use_t0 = (dpdk_hw_rx_ts if rx_pkt.source == "dpdk" else ebpf_hw_rx_ts) and (t0 is not None)
+        t_start = t0 if use_t0 and t0 is not None else t1
+        total_ns = t6 - t_start
+
+        resolved_srv_ip = m.srv_ip if m.srv_ip != 0 else rx_pkt.srv_ip
+        req_id = len(matched)
+        stages = {
+            "total": total_ns,
+            "t0_to_t1": (t1 - t0) if (use_t0 and t0 is not None) else None,
+            "t1_to_t2": t2 - t1,
+            "t2_to_t3": (t3 - t2) if t3 is not None else None,
+            "t3_to_t4_enter": (t4_enter - t3) if t3 is not None else None,
+            "t4_enter_to_t4_exit": t4_exit - t4_enter,
+            "t4_exit_to_t5_enter": t5_enter - t4_exit,
+            "t5_enter_to_t5_exit": t5_exit - t5_enter,
+            "t5_exit_to_t6": t6 - t5_exit,
+        }
+
+        matched.append(
+            MatchedRequest(
+                request_id=req_id,
+                source=rx_pkt.source,
+                conn_key=(m.cli_ip, m.cli_port, resolved_srv_ip, m.srv_port),
+                mux=m,
+                rx_pkt=rx_pkt,
+                tx_pkt=tx_pkt,
+                t0=t0 if use_t0 else None,
+                t1=t1,
+                t2=t2,
+                t3=t3,
+                t4_enter=t4_enter,
+                t4_exit=t4_exit,
+                t5_enter=t5_enter,
+                t5_exit=t5_exit,
+                t6=t6,
+                t_start=t_start,
+                total_ns=total_ns,
+                stages_ns=stages,
+            )
+        )
+
+    # 7. Build scheduler & idle intervals for 5-bucket conservation attribution
+    preempt_by_tid, irq_by_cpu, wakeup_by_tid = build_sched_intervals(all_sched_recs)
+    dpdk_idle_by_pq, mux_idle_by_pw, mux_idle_by_tid = build_idle_intervals(all_idle_edges)
+
+    # Group matched requests by worker (mux pid, worker_id) to find preceding requests
+    reqs_by_worker: dict[tuple[int, int], list[MatchedRequest]] = defaultdict(list)
+    for req in matched:
+        reqs_by_worker[(req.mux.pid, req.mux.worker_id)].append(req)
+    for w_reqs in reqs_by_worker.values():
+        w_reqs.sort(key=lambda r: (r.t4_enter, r.t6))
+
+    # Precompute preemption intervals per request's serving tid/cpus
+    def req_preempt_ivs(r: MatchedRequest, lo: int, hi: int) -> list[Interval]:
+        ivs: list[Interval] = []
+        t_ivs = preempt_by_tid.get(r.mux.tid)
+        if t_ivs:
+            ivs.extend(slice_intervals(t_ivs, lo, hi))
+        cpus = {r.mux.cpu, r.rx_pkt.cpu, r.tx_pkt.cpu}
+        for c in cpus:
+            c_ivs = irq_by_cpu.get(c)
+            if c_ivs:
+                ivs.extend(slice_intervals(c_ivs, lo, hi))
+        return merge_intervals(ivs)
+
+    def prev_exec_preempt_ivs(p: MatchedRequest, lo: int, hi: int) -> list[Interval]:
+        ivs: list[Interval] = []
+        t_ivs = preempt_by_tid.get(p.mux.tid)
+        if t_ivs:
+            ivs.extend(slice_intervals(t_ivs, lo, hi))
+        for c in {p.mux.cpu, p.tx_pkt.cpu}:
+            c_ivs = irq_by_cpu.get(c)
+            if c_ivs:
+                ivs.extend(slice_intervals(c_ivs, lo, hi))
+        return merge_intervals(ivs)
+
+    conservation_max_err_ns = 0
+
+    for w_key, w_reqs in reqs_by_worker.items():
+        # Maintain active preceding requests whose t6 > current t_start
+        for idx, r in enumerate(w_reqs):
+            t_start = r.t_start
+            t6 = r.t6
+            L = r.total_ns
+            full: list[Interval] = [(t_start, t6)] if t6 > t_start else []
+            wait_span: list[Interval] = [(t_start, r.t4_enter)] if r.t4_enter > t_start else []
+
+            # Find preceding requests on the same worker overlapping wait_span
+            prev_busy_raw: list[Interval] = []
+            preempt_indirect_raw: list[Interval] = []
+            preceding_ids: list[int] = []
+
+            if wait_span:
+                # Scan backwards while preceding requests could still overlap t_start
+                j = idx - 1
+                while j >= 0:
+                    p = w_reqs[j]
+                    if p.t6 <= t_start:
+                        # Earlier requests with even earlier t4_enter might still have longer t6,
+                        # stop after a modest lookback if well before t_start
+                        if idx - j > 32:
+                            break
+                        j -= 1
+                        continue
+                    ov_lo = max(t_start, p.t4_enter)
+                    ov_hi = min(r.t4_enter, p.t6)
+                    if ov_hi > ov_lo:
+                        preceding_ids.append(p.request_id)
+                        prev_busy_raw.append((ov_lo, ov_hi))
+                        p_pre = prev_exec_preempt_ivs(p, ov_lo, ov_hi)
+                        if p_pre:
+                            preempt_indirect_raw.extend(p_pre)
+                    j -= 1
+
+            preceding_ids.reverse()
+            r.preceding_requests = preceding_ids
+            prev_busy = merge_intervals(prev_busy_raw)
+
+            # Bucket 1: preempt_indirect (preemption of preceding queued requests)
+            preempt_indirect_ivs = intersect_intervals(wait_span, merge_intervals(preempt_indirect_raw))
+            rem = subtract_intervals(full, preempt_indirect_ivs)
+
+            # Bucket 2: preempt_direct (preemption of this request / its active CPUs)
+            r_pre = req_preempt_ivs(r, t_start, t6)
+            preempt_direct_ivs = intersect_intervals(rem, r_pre)
+            rem = subtract_intervals(rem, preempt_direct_ivs)
+
+            # Gather idle & wakeup intervals for [t_start, r.t4_enter)
+            dpdk_idle = slice_intervals(
+                dpdk_idle_by_pq.get((r.rx_pkt.port_id, r.rx_pkt.queue_id), []),
+                t_start,
+                r.t4_enter,
+            )
+            mux_idle_full = mux_idle_by_pw.get(w_key) or mux_idle_by_tid.get(r.mux.tid) or []
+            has_mux_idle = len(mux_idle_full) > 0
+            mux_idle = slice_intervals(mux_idle_full, t_start, r.t4_enter)
+            wake_ivs = slice_intervals(wakeup_by_tid.get(r.mux.tid, []), t_start, r.t4_enter)
+
+            # Bucket 3: exec ([T4_enter, T6) + non-queued Linux kernel RX [T1, T2))
+            # Note: on Linux, [T1, T2) is kernel softirq/TCP RX stack execution
+            # while the mux worker is still sleeping in epoll_wait (mux_idle), so
+            # mux_idle must NOT mask kernel RX execution.
+            exec_tail = intersect_intervals(rem, [(r.t4_enter, t6)]) if t6 > r.t4_enter else []
+            rx_exec: list[Interval] = []
+            is_linux = (r.source == "ebpf")
+            if is_linux and r.t2 > r.t1:
+                rx_exec = subtract_intervals(
+                    intersect_intervals(rem, [(r.t1, r.t2)]),
+                    prev_busy,
+                )
+            exec_ivs = union_intervals(exec_tail, rx_exec)
+            rem_wait = subtract_intervals(rem, exec_ivs)
+
+            # Bucket 4: notify_sync (idle / wakeup / handoff intervals in wait_span)
+            notify_parts: list[Interval] = []
+            if r.t1 > t_start:
+                if is_linux:
+                    notify_parts.extend(subtract_intervals([(t_start, r.t1)], prev_busy))
+                else:
+                    notify_parts.extend(
+                        subtract_intervals(
+                            intersect_intervals([(t_start, r.t1)], dpdk_idle),
+                            prev_busy,
+                        )
+                    )
+
+            t3_eff = r.t3 if r.t3 is not None else r.t4_enter
+            if t3_eff > r.t2:
+                span_23 = [(r.t2, t3_eff)]
+                if has_mux_idle:
+                    notify_parts.extend(
+                        subtract_intervals(
+                            intersect_intervals(span_23, union_intervals(mux_idle, wake_ivs)),
+                            prev_busy,
+                        )
+                    )
+                else:
+                    notify_parts.extend(subtract_intervals(span_23, prev_busy))
+
+            if r.t3 is not None and r.t4_enter > r.t3:
+                notify_parts.extend(subtract_intervals([(r.t3, r.t4_enter)], prev_busy))
+
+            notify_mask = merge_intervals(notify_parts)
+            notify_sync_ivs = intersect_intervals(rem_wait, notify_mask)
+
+            # Bucket 5: queue (remaining busy wait time)
+            queue_ivs = subtract_intervals(rem_wait, notify_sync_ivs)
+
+            b_exec = total_interval_len(exec_ivs)
+            b_notify = total_interval_len(notify_sync_ivs)
+            b_queue = total_interval_len(queue_ivs)
+            b_pre_dir = total_interval_len(preempt_direct_ivs)
+            b_pre_ind = total_interval_len(preempt_indirect_ivs)
+
+            bucket_sum = b_exec + b_notify + b_queue + b_pre_dir + b_pre_ind
+            err = abs(bucket_sum - L)
+            if err > conservation_max_err_ns:
+                conservation_max_err_ns = err
+
+            if not (
+                b_exec >= 0
+                and b_notify >= 0
+                and b_queue >= 0
+                and b_pre_dir >= 0
+                and b_pre_ind >= 0
+                and bucket_sum == L
+            ):
+                raise AssertionError(
+                    f"5-bucket conservation violated for req {r.request_id}: "
+                    f"sum={bucket_sum} != L={L} "
+                    f"(exec={b_exec}, notify={b_notify}, queue={b_queue}, "
+                    f"pre_dir={b_pre_dir}, pre_ind={b_pre_ind})"
+                )
+
+            r.buckets_ns = {
+                "exec": b_exec,
+                "notify_sync": b_notify,
+                "queue": b_queue,
+                "preempt_direct": b_pre_dir,
+                "preempt_indirect": b_pre_ind,
+            }
+
+    # 8. Aggregate statistics & metadata
+    # Determine driver_name and hw_rx_ts
+    has_dpdk_pkts = any(p.source == "dpdk" for p in all_rx_pkts)
+    if has_dpdk_pkts:
+        driver_name = next((h.driver_name for h in dpdk_rx_headers if h.driver_name), "unknown")
+        hw_rx_ts_final = dpdk_hw_rx_ts and (
+            any(r.t0 is not None for r in matched) if matched else True
+        )
+    else:
+        driver_name = (
+            str(ebpf_meta.get("driver_name") or "")
+            or next((h.driver_name for h in ebpf_headers if h.driver_name), "unknown")
+        )
+        hw_rx_ts_final = ebpf_hw_rx_ts and (
+            any(r.t0 is not None for r in matched) if matched else True
+        )
+
+    if ctrl is not None and ctrl.close_mono_ns > ctrl.open_mono_ns > 0:
+        window_ms = round((ctrl.close_mono_ns - ctrl.open_mono_ns) / 1_000_000.0, 3)
+    elif matched:
+        t_min = min(r.t_start for r in matched)
+        t_max = max(r.t6 for r in matched)
+        window_ms = round((t_max - t_min) / 1_000_000.0, 3)
+    else:
+        window_ms = 0.0
+
+    total_mux = len(all_mux_reqs)
+    unmatched_rate = round((unmatched_count / total_mux), 6) if total_mux > 0 else 0.0
+
+    stages_ns: dict[str, dict[str, Any]] = {}
+    for sname in STAGE_NAMES:
+        vals = [int(r.stages_ns[sname]) for r in matched if r.stages_ns.get(sname) is not None]
+        stages_ns[sname] = summarize_stage(vals)
+
+    totals_sorted = sorted(r.total_ns for r in matched)
+    overall_p99 = percentile(totals_sorted, 0.99) if totals_sorted else 0.0
+    tail_reqs = [r for r in matched if r.total_ns >= overall_p99]
+    sum_total_ns = sum(r.total_ns for r in matched)
+
+    buckets_ns: dict[str, dict[str, Any]] = {}
+    for bname in BUCKET_NAMES:
+        bvals = [r.buckets_ns[bname] for r in matched]
+        bsorted = sorted(bvals)
+        n = len(bvals)
+        b_sum = sum(bvals)
+        tail_vals = [r.buckets_ns[bname] for r in tail_reqs]
+        buckets_ns[bname] = {
+            "mean": round(b_sum / n, 3) if n > 0 else 0.0,
+            "share_pct": round((100.0 * b_sum / sum_total_ns), 3) if sum_total_ns > 0 else 0.0,
+            "p50": round(percentile(bsorted, 0.50), 3) if n > 0 else 0.0,
+            "p95": round(percentile(bsorted, 0.95), 3) if n > 0 else 0.0,
+            "p99": round(percentile(bsorted, 0.99), 3) if n > 0 else 0.0,
+            "tail_p99_mean": round(sum(tail_vals) / len(tail_vals), 3) if tail_vals else 0.0,
+        }
+
+    # Top K slowest request waterfalls
+    slowest = sorted(matched, key=lambda r: r.total_ns, reverse=True)[: max(0, waterfalls_k)]
+    waterfalls: list[dict[str, Any]] = []
+    for r in slowest:
+        waterfalls.append(
+            {
+                "request_id": r.request_id,
+                "conn": format_conn(r.conn_key),
+                "total_ns": r.total_ns,
+                "stages_ns": {k: v for k, v in r.stages_ns.items() if v is not None},
+                "buckets_ns": dict(r.buckets_ns),
+                "preceding_requests": list(r.preceding_requests),
+            }
+        )
+
+    return {
+        "metadata": {
+            "stack": stack,
+            "driver_name": driver_name,
+            "hw_rx_ts": bool(hw_rx_ts_final),
+            "window_ms": window_ms,
+            "matched_requests": len(matched),
+            "unmatched_mux_requests": unmatched_count,
+            "unmatched_rate": unmatched_rate,
+            "clock_sync_pairs": len(all_clock_syncs) + len(phc_pairs),
+            "conservation_max_err_ns": conservation_max_err_ns,
+            "clock_bit_width": detected_bit_width if has_dpdk_pkts else 64,
+            "t0_invalid_count": t0_invalid_count,
+            "monotonic_clamp_count": monotonic_clamp_count,
+        },
+        "stages_ns": stages_ns,
+        "buckets_ns": buckets_ns,
+        "waterfalls": waterfalls,
+    }
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="stackbench-trace-join",
+        description="Offline joiner and 5-bucket latency conservation analyzer for Stackbench",
+    )
+    parser.add_argument("--trace-dir", required=True, help="Directory containing trace files")
+    parser.add_argument("--stack", required=True, help="Stack name (e.g. linux, ntcp, caladan)")
+    parser.add_argument("--out", required=True, help="Output JSON report path")
+    parser.add_argument(
+        "--waterfalls",
+        type=int,
+        default=10,
+        help="Number of slowest request waterfalls to emit (default: 10)",
+    )
+    args = parser.parse_args(argv)
+
+    trace_dir = Path(args.trace_dir)
+    if not trace_dir.is_dir():
+        print(f"stackbench-trace-join: trace directory not found: {trace_dir}", file=sys.stderr)
+        return 1
+
+    report = join_trace(trace_dir=trace_dir, stack=args.stack, waterfalls_k=args.waterfalls)
+
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

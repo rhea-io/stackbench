@@ -7,6 +7,7 @@ build-identity checks before any VM boots.
 The guest side gets every bound through guest_config(). Flamegraphs are off; a profile point
 (--profile-point, load.Sweep) is budgeted.
 """
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -19,6 +20,8 @@ import stacks
 PORT = 2117
 # In the guest root (default.nix): each variant's identity as evaluated and the client's interpreter.
 BUILDS = "share/stackbench-plugin/builds.json"
+BUILDS_TRACE = "share/stackbench-plugin/builds-trace.json"
+TRACE_SYMBOL = "mux_trace_worker_init"
 TOOLS = ("bin/masstree-test-python",)
 EXECUTABLE = "bin/mtd"
 
@@ -84,7 +87,8 @@ def build_identity(case, built):
     executable = output / EXECUTABLE
     require(executable.is_file() and os.access(executable, os.X_OK), f"{case.name}: {executable} is not an executable")
     root = Path(built["roots"]["guest"])
-    identities = json.loads((root / BUILDS).read_text())
+    builds_path = BUILDS_TRACE if case.diagnostic == stacks.LATENCY_BREAKDOWN else BUILDS
+    identities = json.loads((root / builds_path).read_text())
     require(name in identities, f"{case.name}: no evaluated identity of {name}")
     identity = identities[name]
     require(identity["path"] == str(output), f"{case.name}: built {output}, evaluated {identity['path']}")
@@ -101,6 +105,9 @@ def build_identity(case, built):
     require(not missing, f"{case.name}: not the socket-mux build, missing {missing}")
     require(any(s.startswith(ADAPTER[name]) for s in symbols),
             f"{case.name}: no {'|'.join(ADAPTER[name])} symbol of the {name} backend")
+    if case.diagnostic == stacks.LATENCY_BREAKDOWN:
+        require(TRACE_SYMBOL in binary.defined,
+                f"{case.name}: not the latency-trace build, missing {TRACE_SYMBOL}")
     for tool in TOOLS:
         require(os.access(root / tool, os.X_OK), f"{case.name}: the guest root lacks {tool}")
     return dict(variant=name, backend=identity["backend"], output=str(output), executable=str(executable),
@@ -118,9 +125,15 @@ class MasstreePlugin(HostPlugin):
     # mtd's listen() on the load port (benchmarks/masstree/mtd.cc).
     listen_backlog = 4096
     profile_points = True
+    supports_latency_breakdown = True
 
     def __init__(self):
         self.identities, self.verified = {}, {}
+
+    def variant_for_diagnostic(self, variant, diagnostic):
+        if diagnostic == stacks.LATENCY_BREAKDOWN and variant.stack in ("linux", "ntcp", "caladan"):
+            return replace(variant, attribute=("benchmarks-trace", "masstree", variant.stack))
+        return variant
 
     def flamegraph(self, case):
         return False
