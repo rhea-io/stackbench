@@ -2258,6 +2258,23 @@ def join_trace(
 
     monotonic_clamp_count = sum(monotonic_clamps_by_stage.values())
 
+    mux_ring_count = sum(1 for h in headers if h.kind == SB_RING_MUX)
+    ebpf_ring_count = sum(1 for h in headers if h.kind == SB_RING_EBPF)
+    dpdk_ring_count = sum(1 for h in headers if h.kind in (SB_RING_DPDK_RX, SB_RING_DPDK_TX))
+    mux_records_total = sum(h.write_idx for h in headers if h.kind == SB_RING_MUX)
+    mux_records_dropped = sum(h.dropped for h in headers if h.kind == SB_RING_MUX)
+    ebpf_records_dropped = sum(h.dropped for h in headers if h.kind == SB_RING_EBPF)
+    dpdk_records_dropped = sum(h.dropped for h in headers if h.kind in (SB_RING_DPDK_RX, SB_RING_DPDK_TX))
+    tx_submit_count = len(all_tx_submits)
+
+    if mux_ring_count == 0 or len(all_clock_syncs) == 0:
+        print(
+            f"stackbench-trace-join: WARNING: trace_dir={trace_dir} has "
+            f"mux_rings={mux_ring_count} ebpf_rings={ebpf_ring_count} "
+            f"dpdk_rings={dpdk_ring_count} clock_syncs={len(all_clock_syncs)}",
+            file=sys.stderr,
+        )
+
     return {
         "metadata": {
             "stack": stack,
@@ -2274,6 +2291,14 @@ def join_trace(
             "monotonic_clamp_count": monotonic_clamp_count,
             "stale_t3_dropped_count": stale_t3_dropped_count,
             "monotonic_clamps_by_stage": dict(sorted(monotonic_clamps_by_stage.items())),
+            "mux_ring_count": mux_ring_count,
+            "ebpf_ring_count": ebpf_ring_count,
+            "dpdk_ring_count": dpdk_ring_count,
+            "mux_records_total": mux_records_total,
+            "mux_records_dropped": mux_records_dropped,
+            "ebpf_records_dropped": ebpf_records_dropped,
+            "dpdk_records_dropped": dpdk_records_dropped,
+            "tx_submit_count": tx_submit_count,
         },
         "stages_ns": stages_ns,
         "buckets_ns": buckets_ns,

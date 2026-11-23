@@ -54,19 +54,16 @@ static struct sb_trace_ctrl *map_ctrl(const char *trace_dir, bool create_or_rese
 
     int flags = O_RDWR | (create_or_reset ? O_CREAT : 0);
     int fd = open(path, flags, 0644);
-    if (fd < 0 && !create_or_reset && errno == ENOENT) {
-        /* Auto-initialize if missing on open/pulse for convenience */
-        if (ensure_dir(trace_dir) != 0) {
-            fprintf(stderr, "stackbench-trace-ctrl: cannot create %s: %s\n",
-                    trace_dir, strerror(errno));
-            return NULL;
-        }
-        fd = open(path, O_RDWR | O_CREAT, 0644);
-        create_or_reset = true;
-    }
     if (fd < 0) {
-        fprintf(stderr, "stackbench-trace-ctrl: open(%s) failed: %s\n",
-                path, strerror(errno));
+        if (!create_or_reset && errno == ENOENT) {
+            fprintf(stderr,
+                    "stackbench-trace-ctrl: open(%s) failed: %s "
+                    "(run 'init' first; trace dir may have been removed)\n",
+                    path, strerror(errno));
+        } else {
+            fprintf(stderr, "stackbench-trace-ctrl: open(%s) failed: %s\n",
+                    path, strerror(errno));
+        }
         return NULL;
     }
 
@@ -78,14 +75,22 @@ static struct sb_trace_ctrl *map_ctrl(const char *trace_dir, bool create_or_rese
         return NULL;
     }
 
-    bool need_init = create_or_reset || (st.st_size < (off_t)sizeof(struct sb_trace_ctrl));
-    if (st.st_size < (off_t)sizeof(struct sb_trace_ctrl)) {
-        if (ftruncate(fd, (off_t)sizeof(struct sb_trace_ctrl)) != 0) {
-            fprintf(stderr, "stackbench-trace-ctrl: ftruncate(%s) failed: %s\n",
-                    path, strerror(errno));
-            close(fd);
-            return NULL;
+    if (create_or_reset) {
+        if (st.st_size < (off_t)sizeof(struct sb_trace_ctrl)) {
+            if (ftruncate(fd, (off_t)sizeof(struct sb_trace_ctrl)) != 0) {
+                fprintf(stderr, "stackbench-trace-ctrl: ftruncate(%s) failed: %s\n",
+                        path, strerror(errno));
+                close(fd);
+                return NULL;
+            }
         }
+    } else if (st.st_size < (off_t)sizeof(struct sb_trace_ctrl)) {
+        fprintf(stderr,
+                "stackbench-trace-ctrl: invalid ctrl file %s: size %lld < %zu "
+                "(run 'init' first)\n",
+                path, (long long)st.st_size, sizeof(struct sb_trace_ctrl));
+        close(fd);
+        return NULL;
     }
 
     void *mem = mmap(NULL, sizeof(struct sb_trace_ctrl), PROT_READ | PROT_WRITE,
@@ -98,11 +103,20 @@ static struct sb_trace_ctrl *map_ctrl(const char *trace_dir, bool create_or_rese
     }
 
     struct sb_trace_ctrl *ctrl = (struct sb_trace_ctrl *)mem;
-    if (need_init || ctrl->magic != SB_CTRL_MAGIC || ctrl->version != SB_CTRL_VERSION) {
+    if (create_or_reset) {
         memset(ctrl, 0, sizeof(*ctrl));
         ctrl->magic = SB_CTRL_MAGIC;
         ctrl->version = SB_CTRL_VERSION;
         __atomic_store_n(&ctrl->active, 0U, __ATOMIC_RELEASE);
+    } else if (ctrl->magic != SB_CTRL_MAGIC || ctrl->version != SB_CTRL_VERSION) {
+        fprintf(stderr,
+                "stackbench-trace-ctrl: invalid or uninitialized ctrl %s "
+                "(magic=0x%08x version=%u, expected magic=0x%08x version=%u; run 'init' first)\n",
+                path, (unsigned)ctrl->magic, (unsigned)ctrl->version,
+                (unsigned)SB_CTRL_MAGIC, (unsigned)SB_CTRL_VERSION);
+        munmap(ctrl, sizeof(*ctrl));
+        close(fd);
+        return NULL;
     }
 
     *fd_out = fd;

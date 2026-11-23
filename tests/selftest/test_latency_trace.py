@@ -387,9 +387,28 @@ def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
         "clock_sync_pairs",
         "conservation_max_err_ns",
         "clock_bit_width",
+        "mux_ring_count",
+        "ebpf_ring_count",
+        "dpdk_ring_count",
+        "mux_records_total",
+        "mux_records_dropped",
+        "ebpf_records_dropped",
+        "dpdk_records_dropped",
+        "tx_submit_count",
     ):
         tc.assertIn(key, meta)
     tc.assertIsInstance(meta["hw_rx_ts"], bool)
+    for int_key in (
+        "mux_ring_count",
+        "ebpf_ring_count",
+        "dpdk_ring_count",
+        "mux_records_total",
+        "mux_records_dropped",
+        "ebpf_records_dropped",
+        "dpdk_records_dropped",
+        "tx_submit_count",
+    ):
+        tc.assertIsInstance(meta[int_key], int)
     tc.assertEqual(meta["conservation_max_err_ns"], 0)
 
     stages = report["stages_ns"]
@@ -2604,6 +2623,14 @@ class LatencyTraceTest(unittest.TestCase):
             meta = report["metadata"]
             self.assertEqual(meta["matched_requests"], 2)
             self.assertEqual(meta["conservation_max_err_ns"], 0)
+            self.assertEqual(meta["mux_ring_count"], 1)
+            self.assertEqual(meta["ebpf_ring_count"], 1)
+            self.assertEqual(meta["dpdk_ring_count"], 0)
+            self.assertEqual(meta["mux_records_total"], len(mux_recs))
+            self.assertEqual(meta["mux_records_dropped"], 0)
+            self.assertEqual(meta["ebpf_records_dropped"], 0)
+            self.assertEqual(meta["dpdk_records_dropped"], 0)
+            self.assertEqual(meta["tx_submit_count"], 1)
 
             wf_by_id = {w["request_id"]: w for w in report["waterfalls"]}
             w1, w2 = wf_by_id[0], wf_by_id[1]
@@ -2902,8 +2929,202 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(report["metadata"]["stack"], "linux")
             self.assertEqual(report["metadata"]["matched_requests"], 1)
             self.assertGreaterEqual(report["metadata"]["window_ms"], 10.0)
+            self.assertEqual(report["metadata"]["mux_ring_count"], 1)
+            self.assertEqual(report["metadata"]["ebpf_ring_count"], 1)
+            self.assertEqual(report["metadata"]["dpdk_ring_count"], 0)
+            self.assertEqual(report["metadata"]["mux_records_total"], 3)
+            self.assertEqual(report["metadata"]["mux_records_dropped"], 0)
+            self.assertEqual(report["metadata"]["ebpf_records_dropped"], 0)
+            self.assertEqual(report["metadata"]["dpdk_records_dropped"], 0)
+            self.assertEqual(report["metadata"]["tx_submit_count"], 0)
             self.assertEqual(len(report["waterfalls"]), 1)
             self.assertEqual(report["waterfalls"][0]["total_ns"], t6 - t1)
+
+    def test_6b_ctrl_fail_fast_and_join_ring_observability(self) -> None:
+        """stackbench-trace-ctrl open/close/pulse must fail fast when ctrl is missing or invalid,
+        and join.py must report exact ring counters and warn on missing mux/clock_sync rings."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t6b_") as tmp:
+            tmp_path = Path(tmp)
+
+            ctrl_bin = _find_trace_tool("stackbench-trace-ctrl")
+            if ctrl_bin is None:
+                cc = shutil.which("cc") or shutil.which("gcc")
+                self.assertIsNotNone(cc, "C compiler required when stackbench-trace-ctrl is not on PATH")
+                built_ctrl = tmp_path / "stackbench-trace-ctrl"
+                subprocess.run(
+                    [cc, "-O2", "-Wall", "-Wextra", "-Werror", f"-I{EBPF_INC_DIR}", str(CTRL_C_PATH), "-o", str(built_ctrl)],
+                    check=True,
+                )
+                ctrl_bin = str(built_ctrl)
+
+            # 1. Missing trace_dir (e.g. deleted before pulse): open/close/pulse fail and do NOT recreate dir or ctrl
+            missing_dir = tmp_path / "deleted_trace_dir"
+            for argv in (
+                [ctrl_bin, "open", str(missing_dir)],
+                [ctrl_bin, "close", str(missing_dir)],
+                [ctrl_bin, "pulse", str(missing_dir), "10"],
+            ):
+                res = subprocess.run(argv, capture_output=True, text=True)
+                self.assertNotEqual(res.returncode, 0, f"{argv} unexpectedly succeeded")
+                self.assertIn("open(", res.stderr)
+                self.assertIn("init", res.stderr)
+                self.assertFalse(missing_dir.exists(), f"{argv} recreated missing trace_dir")
+                self.assertFalse((missing_dir / "ctrl").exists(), f"{argv} created ctrl")
+
+            # 2. Existing trace_dir without ctrl: open/close/pulse fail and do NOT create ctrl
+            empty_dir = tmp_path / "empty_trace_dir"
+            empty_dir.mkdir()
+            for argv in (
+                [ctrl_bin, "open", str(empty_dir)],
+                [ctrl_bin, "close", str(empty_dir)],
+                [ctrl_bin, "pulse", str(empty_dir), "10"],
+            ):
+                res = subprocess.run(argv, capture_output=True, text=True)
+                self.assertNotEqual(res.returncode, 0, f"{argv} unexpectedly succeeded")
+                self.assertIn("init", res.stderr)
+                self.assertFalse((empty_dir / "ctrl").exists(), f"{argv} created ctrl")
+
+            # 3. Invalid/uninitialized ctrl (bad magic/version or truncated): fail fast, do NOT overwrite
+            bad_dir = tmp_path / "bad_ctrl_dir"
+            bad_dir.mkdir()
+            bad_ctrl = bad_dir / "ctrl"
+            zero_bytes = b"\x00" * 64
+            bad_ctrl.write_bytes(zero_bytes)
+            for argv in (
+                [ctrl_bin, "open", str(bad_dir)],
+                [ctrl_bin, "close", str(bad_dir)],
+                [ctrl_bin, "pulse", str(bad_dir), "10"],
+            ):
+                res = subprocess.run(argv, capture_output=True, text=True)
+                self.assertNotEqual(res.returncode, 0, f"{argv} unexpectedly succeeded on zeroed ctrl")
+                self.assertIn("invalid", res.stderr)
+                self.assertEqual(bad_ctrl.read_bytes(), zero_bytes)
+
+            bad_ctrl.write_bytes(b"short")
+            res = subprocess.run([ctrl_bin, "open", str(bad_dir)], capture_output=True, text=True)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("invalid", res.stderr)
+            self.assertEqual(bad_ctrl.read_bytes(), b"short")
+
+            # 4. join.py ring summary counters with non-zero drops across mux, ebpf, and dpdk rings
+            ring_dir = tmp_path / "ring_counters"
+            ring_dir.mkdir()
+            mono_base = 10_000_000_000
+            tsc = lambda m: 2 * m
+            write_ctrl_file(ring_dir, open_mono_ns=mono_base, close_mono_ns=mono_base + 50_000_000)
+
+            write_ring_file(
+                ring_dir / "mux_100_w0.ring",
+                kind=join.SB_RING_MUX,
+                pid=100,
+                tid=101,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="linux",
+                records=[
+                    rec_clock_sync(flags=0, cpu=1, tid=101, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                    rec_tx_submit(cpu=1, tid=101, enter_ts=tsc(mono_base + 1000), exit_ts=tsc(mono_base + 2000), worker_id=0, submitted=1),
+                ],
+                dropped=7,
+            )
+            write_ring_file(
+                ring_dir / "mux_100_w1.ring",
+                kind=join.SB_RING_MUX,
+                pid=100,
+                tid=102,
+                port_or_worker=1,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="linux",
+                records=[
+                    rec_clock_sync(flags=0, cpu=2, tid=102, rdtsc_lo=tsc(mono_base + 50_000_000), mono_ns=mono_base + 50_000_000, rdtsc_mid=tsc(mono_base + 50_000_000)),
+                    rec_tx_submit(cpu=2, tid=102, enter_ts=tsc(mono_base + 3000), exit_ts=tsc(mono_base + 4000), worker_id=1, submitted=2),
+                    rec_tx_submit(cpu=2, tid=102, enter_ts=tsc(mono_base + 5000), exit_ts=tsc(mono_base + 6000), worker_id=1, submitted=1),
+                ],
+                dropped=11,
+            )
+            write_ring_file(
+                ring_dir / "ebpf_200.ring",
+                kind=join.SB_RING_EBPF,
+                pid=200,
+                tid=200,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="ixgbe",
+                records=[],
+                dropped=3,
+            )
+            write_ring_file(
+                ring_dir / "dpdk_300_rx_p0_q0.ring",
+                kind=join.SB_RING_DPDK_RX,
+                pid=300,
+                tid=301,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="net_ixgbe",
+                records=[],
+                dropped=5,
+            )
+            write_ring_file(
+                ring_dir / "dpdk_300_tx_p0_q0.ring",
+                kind=join.SB_RING_DPDK_TX,
+                pid=300,
+                tid=301,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="net_ixgbe",
+                records=[],
+                dropped=13,
+            )
+
+            report = join.join_trace(ring_dir, stack="linux", waterfalls_k=5)
+            validate_report_schema(self, report)
+            meta = report["metadata"]
+            self.assertEqual(meta["mux_ring_count"], 2)
+            self.assertEqual(meta["ebpf_ring_count"], 1)
+            self.assertEqual(meta["dpdk_ring_count"], 2)
+            self.assertEqual(meta["mux_records_total"], 5)
+            self.assertEqual(meta["mux_records_dropped"], 18)
+            self.assertEqual(meta["ebpf_records_dropped"], 3)
+            self.assertEqual(meta["dpdk_records_dropped"], 18)
+            self.assertEqual(meta["tx_submit_count"], 3)
+
+            # 5. Missing mux rings / clock syncs emits a single-line warning to stderr and exits 0
+            no_mux_dir = tmp_path / "no_mux"
+            no_mux_dir.mkdir()
+            write_ctrl_file(no_mux_dir, open_mono_ns=mono_base, close_mono_ns=mono_base + 50_000_000)
+            write_ring_file(
+                no_mux_dir / "ebpf_400.ring",
+                kind=join.SB_RING_EBPF,
+                pid=400,
+                tid=400,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="ixgbe",
+                records=[],
+            )
+            out_json = tmp_path / "no_mux_report.json"
+            join_bin = _find_trace_tool("stackbench-trace-join")
+            cmd = (
+                [join_bin]
+                if join_bin is not None
+                else [sys.executable, "-B", "-E", "-s", str(JOIN_PY_PATH)]
+            )
+            cmd.extend(["--trace-dir", str(no_mux_dir), "--stack", "linux", "--out", str(out_json)])
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("WARNING:", res.stderr)
+            self.assertIn("mux_rings=0", res.stderr)
+            self.assertIn("clock_syncs=0", res.stderr)
+            no_mux_report = json.loads(out_json.read_text(encoding="utf-8"))
+            validate_report_schema(self, no_mux_report)
+            self.assertEqual(no_mux_report["metadata"]["mux_ring_count"], 0)
+            self.assertEqual(no_mux_report["metadata"]["ebpf_ring_count"], 1)
 
 
 class TestLatencyTraceHarnessIntegration(unittest.TestCase):
