@@ -192,6 +192,10 @@ static __always_inline int cpu_allowed(const struct sb_ebpf_cfg *cfg, uint32_t c
     uint32_t word = cpu >> 6;
     if (word >= SB_EBPF_CPU_MASK_WORDS)
         return 0;
+    /* Prevent Clang from folding the bounds check onto a separate register
+     * copy and indexing cfg->cpu_mask[] with an unbounded register. */
+    barrier_var(word);
+    word &= (SB_EBPF_CPU_MASK_WORDS - 1U);
     return (cfg->cpu_mask[word] >> (cpu & 63U)) & 1ULL ? 1 : 0;
 }
 
