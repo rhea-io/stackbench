@@ -750,16 +750,36 @@ int main(int argc, char **argv)
     }
 
     if (!linux_mode) {
+        bpf_program__set_autoload(skel->progs.handle_inet_sock_set_state, false);
         bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv, false);
-        bpf_program__set_autoload(skel->progs.handle_netif_receive_skb, false);
+        bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv_kprobe, false);
         bpf_program__set_autoload(skel->progs.handle_net_dev_xmit, false);
+    } else {
+        /* Prefer low-overhead fentry/tcp_queue_rcv; kprobe fallback only if fentry fails. */
+        bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv_kprobe, false);
     }
 
     int err = collector_bpf__load(skel);
+    if (err != 0 && linux_mode) {
+        fprintf(stderr,
+                "stackbench-ebpf-trace: fentry/tcp_queue_rcv load failed (%d), falling back to kprobe\n",
+                err);
+        collector_bpf__destroy(skel);
+        skel = collector_bpf__open();
+        if (!skel) {
+            fprintf(stderr, "stackbench-ebpf-trace: collector_bpf__open() fallback failed\n");
+            goto err_ring;
+        }
+        bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv, false);
+        err = collector_bpf__load(skel);
+    }
     if (err != 0) {
         fprintf(stderr, "stackbench-ebpf-trace: collector_bpf__load() failed: %d\n", err);
         goto err_skel;
     }
+
+    if (skel->bss)
+        skel->bss->g_active = 0U;
 
     int cfg_fd = bpf_map__fd(skel->maps.cfg_map);
     uint32_t cfg_key = 0;
@@ -807,6 +827,8 @@ int main(int argc, char **argv)
             close_deadline_ns = 0;
             cfg.active = 1U;
             (void)bpf_map_update_elem(cfg_fd, &cfg_key, &cfg, BPF_ANY);
+            if (skel->bss)
+                __atomic_store_n(&skel->bss->g_active, 1U, __ATOMIC_RELEASE);
             last_active = 1U;
             if (nic.hw_rx_ts && phc_samples && n_phc_samples < MAX_PHC_SYNC_SAMPLES) {
                 if (sample_phc_sync(nic.ptp_fd, &phc_samples[n_phc_samples], &mono_minus_rt_ns)) {
@@ -820,6 +842,8 @@ int main(int argc, char **argv)
                 close_deadline_ns = now_ns + 2000000ULL;
             } else if (now_ns >= close_deadline_ns) {
                 close_deadline_ns = 0;
+                if (skel->bss)
+                    __atomic_store_n(&skel->bss->g_active, 0U, __ATOMIC_RELEASE);
                 cfg.active = 0U;
                 (void)bpf_map_update_elem(cfg_fd, &cfg_key, &cfg, BPF_ANY);
                 last_active = 0U;
@@ -860,6 +884,8 @@ int main(int argc, char **argv)
     }
 
     /* Clean shutdown: pause BPF emission, drain remaining ringbuf, final PHC sync & metadata */
+    if (skel->bss)
+        __atomic_store_n(&skel->bss->g_active, 0U, __ATOMIC_RELEASE);
     cfg.active = 0;
     (void)bpf_map_update_elem(cfg_fd, &cfg_key, &cfg, BPF_ANY);
     (void)ring_buffer__consume(rb);

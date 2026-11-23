@@ -370,6 +370,25 @@ def total_interval_len(ivs: list[Interval]) -> int:
     return sum(hi - lo for lo, hi in ivs)
 
 
+def take_interval_prefix(ivs: list[Interval], length: int) -> list[Interval]:
+    """Return disjoint sub-intervals from the start of `ivs` totaling min(length, total_interval_len(ivs))."""
+    if length <= 0 or not ivs:
+        return []
+    out: list[Interval] = []
+    rem = length
+    for lo, hi in ivs:
+        span = hi - lo
+        if span <= rem:
+            out.append((lo, hi))
+            rem -= span
+            if rem == 0:
+                break
+        else:
+            out.append((lo, lo + rem))
+            break
+    return out
+
+
 def slice_intervals(ivs: list[Interval], lo: int, hi: int) -> list[Interval]:
     """Fast subset of sorted disjoint intervals overlapping [lo, hi)."""
     if not ivs or hi <= lo:
@@ -411,6 +430,8 @@ class TscCalibrator:
     large 64-bit RDTSC / CLOCK_MONOTONIC values never lose precision to float64.
     """
 
+    MIN_ANCHOR_SPACING_NS = 10_000_000  # 10 ms between piecewise knots
+
     def __init__(self, anchors: list[tuple[int, int, int]], tsc_hz_hint: int = 0):
         # anchors: (tsc_mid_x2, mono_ns, bracket_tsc)
         self.tsc_hz_hint = tsc_hz_hint
@@ -422,8 +443,27 @@ class TscCalibrator:
 
         # Sort by tsc_mid_x2; on ties prefer smaller bracket
         sorted_a = sorted(anchors, key=lambda x: (x[0], x[2]))
+
+        # Thin closely-spaced anchors (e.g. multiple processes emitting CLOCK_SYNC
+        # within microseconds of window open/close) by keeping the tightest-bracket
+        # anchor per >= 10 ms bucket. This prevents microsecond-wide segments with
+        # clock_gettime jitter from distorting local slope.
+        buckets: list[tuple[int, int, int]] = []
+        for item in sorted_a:
+            if not buckets:
+                buckets.append(item)
+            elif (item[1] - buckets[-1][1]) < self.MIN_ANCHOR_SPACING_NS:
+                if item[2] < buckets[-1][2]:
+                    buckets[-1] = item
+            else:
+                buckets.append(item)
+
+        if len(buckets) < 2 and len(sorted_a) >= 2:
+            # Short synthetic window (< 10 ms): keep earliest and latest anchors.
+            buckets = [sorted_a[0], sorted_a[-1]]
+
         filtered: list[tuple[int, int]] = []
-        for tsc_x2, mono, _br in sorted_a:
+        for tsc_x2, mono, _br in buckets:
             if not filtered:
                 filtered.append((tsc_x2, mono))
             else:
@@ -1293,20 +1333,24 @@ def join_trace(
     global_cal = TscCalibrator(global_anchors, global_tsc_hint)
 
     def get_tsc_cal(ring_idx: int, pid: int) -> TscCalibrator:
+        # All RDTSC rings on the same x86_64 host share one synchronized
+        # invariant TSC. Prefer the host-wide calibrator so cross-process
+        # pairs (e.g. Caladan iokerneld + mtd) have zero relative clock_gettime
+        # offset/slope skew.
+        if len(global_cal.tscs_x2) >= 2:
+            return global_cal
         rc = ring_cal.get(ring_idx)
         if rc and len(rc.tscs_x2) >= 2:
             return rc
         pc = pid_cal.get(pid)
         if pc and len(pc.tscs_x2) >= 2:
             return pc
-        if len(global_cal.tscs_x2) >= 2:
+        if global_cal.has_anchors():
             return global_cal
         if rc and rc.has_anchors():
             return rc
         if pc and pc.has_anchors():
             return pc
-        if global_cal.has_anchors():
-            return global_cal
         return TscCalibrator([], headers[ring_idx].tsc_hz_hint if ring_idx < len(headers) else global_tsc_hint)
 
     # 2. Build DPDK NIC clock calibrators (per-port + global) with wrap-width detection
@@ -1475,7 +1519,8 @@ def join_trace(
 
     matched: list[MatchedRequest] = []
     unmatched_count = 0
-    monotonic_clamp_count = 0
+    stale_t3_dropped_count = 0
+    monotonic_clamps_by_stage: dict[str, int] = defaultdict(int)
 
     for m in all_mux_reqs:
         k4 = (m.cli_ip, m.cli_port, m.srv_ip, m.srv_port)
@@ -1520,30 +1565,33 @@ def join_trace(
 
         if t0 is not None and t1 < t0:
             t1 = t0
-            monotonic_clamp_count += 1
+            monotonic_clamps_by_stage["t1_lt_t0"] += 1
         if t2 < t1:
             t2 = t1
-            monotonic_clamp_count += 1
+            monotonic_clamps_by_stage["t2_lt_t1"] += 1
+        if t3 is not None and t3 < t2:
+            # Packet arrived after the worker's last epoll_wait returned (e.g.
+            # Caladan iokerneld delivered it while mtd was already awake draining
+            # a batch). That earlier epoll_wait did not wake this request.
+            t3 = None
+            stale_t3_dropped_count += 1
         if t3 is not None:
-            if t3 < t2:
-                t3 = t2
-                monotonic_clamp_count += 1
             if t4_enter < t3:
                 t4_enter = t3
-                monotonic_clamp_count += 1
+                monotonic_clamps_by_stage["t4_enter_lt_t3"] += 1
         else:
             if t4_enter < t2:
                 t4_enter = t2
-                monotonic_clamp_count += 1
+                monotonic_clamps_by_stage["t4_enter_lt_t2"] += 1
         if t4_exit < t4_enter:
             t4_exit = t4_enter
-            monotonic_clamp_count += 1
+            monotonic_clamps_by_stage["t4_exit_lt_t4_enter"] += 1
         if t5_enter < t4_exit:
             t5_enter = t4_exit
-            monotonic_clamp_count += 1
+            monotonic_clamps_by_stage["t5_enter_lt_t4_exit"] += 1
         if t5_exit < t5_enter:
             t5_exit = t5_enter
-            monotonic_clamp_count += 1
+            monotonic_clamps_by_stage["t5_exit_lt_t5_enter"] += 1
         # Inline synchronous TX (Linux send()->net_dev_xmit and ntcp
         # write()->rte_eth_tx_burst) legitimately fires t6 inside
         # [t5_enter, t5_exit], whereas split-process / queued TX (e.g.
@@ -1551,7 +1599,7 @@ def join_trace(
         # is a true monotonic violation.
         if t6 < t5_enter:
             t6 = t5_enter
-            monotonic_clamp_count += 1
+            monotonic_clamps_by_stage["t6_lt_t5_enter"] += 1
 
         use_t0 = (dpdk_hw_rx_ts if rx_pkt.source == "dpdk" else ebpf_hw_rx_ts) and (t0 is not None)
         t_start = t0 if use_t0 and t0 is not None else t1
@@ -1667,6 +1715,28 @@ def join_trace(
                         p_pre = prev_exec_preempt_ivs(p, ov_lo, ov_hi)
                         if p_pre:
                             preempt_indirect_raw.extend(p_pre)
+                    # For same-thread RTC stacks (e.g. ntcp), an earlier burst's inline
+                    # Network::drive() span [p.t1, p.t3) also keeps the worker busy while
+                    # this packet is waiting in the NIC RX ring [t_start, r.t1).
+                    if (
+                        t_start < r.t1
+                        and p.source == "dpdk"
+                        and p.rx_pkt.pid == p.mux.pid
+                        and p.rx_pkt.tid == p.mux.tid
+                        and p.mux.tid != 0
+                        and p.t3 is not None
+                        and p.t3 > p.t1
+                        and p.t1 < r.t1
+                    ):
+                        drv_lo = max(t_start, p.t1)
+                        drv_hi = min(r.t1, p.t3)
+                        if drv_hi > drv_lo:
+                            if not preceding_ids or preceding_ids[-1] != p.request_id:
+                                preceding_ids.append(p.request_id)
+                            prev_busy_raw.append((drv_lo, drv_hi))
+                            p_pre_drv = prev_exec_preempt_ivs(p, drv_lo, drv_hi)
+                            if p_pre_drv:
+                                preempt_indirect_raw.extend(p_pre_drv)
                     j -= 1
 
             preceding_ids.reverse()
@@ -1693,22 +1763,49 @@ def join_trace(
             mux_idle = slice_intervals(mux_idle_full, t_start, r.t4_enter)
             wake_ivs = slice_intervals(wakeup_by_tid.get(r.mux.tid, []), t_start, r.t4_enter)
 
-            # Bucket 3: exec ([T4_enter, T6) + non-queued Linux kernel RX [T1, T2))
-            # Note: on Linux, [T1, T2) is kernel softirq/TCP RX stack execution
-            # while the mux worker is still sleeping in epoll_wait (mux_idle), so
-            # mux_idle must NOT mask kernel RX execution.
+            # Bucket 3: exec ([T4_enter, T6) + non-queued RX stack execution)
+            # - On Linux: [T1, T2) is kernel softirq/TCP RX stack execution while the
+            #   mux worker may still sleep in epoll_wait (mux_idle), so mux_idle must
+            #   NOT mask kernel RX execution.
+            # - On same-thread run-to-completion DPDK stacks (e.g. ntcp, where
+            #   rx_pkt.pid/tid == mux.pid/tid): [T2, T3) is inline TCP RX processing
+            #   (Network::drive()) on the worker thread itself with zero cross-thread
+            #   notification. For a burst of B packets, 1/B of [T2, T3) is this
+            #   request's RX exec and (B-1)/B is intra-burst queueing; when not queued
+            #   behind preceding requests, [T3, T4_enter) is userspace epoll dispatch.
             exec_tail = intersect_intervals(rem, [(r.t4_enter, t6)]) if t6 > r.t4_enter else []
             rx_exec: list[Interval] = []
             is_linux = (r.source == "ebpf")
+            is_same_thread_rtc = (
+                r.source == "dpdk"
+                and r.rx_pkt.pid == r.mux.pid
+                and r.rx_pkt.tid == r.mux.tid
+                and r.mux.tid != 0
+            )
+            t3_eff = r.t3 if r.t3 is not None else r.t4_enter
             if is_linux and r.t2 > r.t1:
                 rx_exec = subtract_intervals(
                     intersect_intervals(rem, [(r.t1, r.t2)]),
                     prev_busy,
                 )
+            elif is_same_thread_rtc:
+                rtc_parts: list[Interval] = []
+                if t3_eff > r.t2:
+                    rtc_rx_free = subtract_intervals(
+                        intersect_intervals(rem, [(r.t2, t3_eff)]),
+                        prev_busy,
+                    )
+                    batch_len = max(1, r.rx_pkt.batch_len)
+                    free_len = total_interval_len(rtc_rx_free)
+                    if free_len > 0:
+                        rtc_parts.extend(take_interval_prefix(rtc_rx_free, free_len // batch_len))
+                if r.t3 is not None and r.t4_enter > r.t3 and not prev_busy:
+                    rtc_parts.extend(intersect_intervals(rem, [(r.t3, r.t4_enter)]))
+                rx_exec = merge_intervals(rtc_parts)
             exec_ivs = union_intervals(exec_tail, rx_exec)
             rem_wait = subtract_intervals(rem, exec_ivs)
 
-            # Bucket 4: notify_sync (idle / wakeup / handoff intervals in wait_span)
+            # Bucket 4: notify_sync (idle / wakeup / cross-boundary handoff in wait_span)
             notify_parts: list[Interval] = []
             if r.t1 > t_start:
                 if is_linux:
@@ -1721,21 +1818,21 @@ def join_trace(
                         )
                     )
 
-            t3_eff = r.t3 if r.t3 is not None else r.t4_enter
-            if t3_eff > r.t2:
-                span_23 = [(r.t2, t3_eff)]
-                if has_mux_idle:
-                    notify_parts.extend(
-                        subtract_intervals(
-                            intersect_intervals(span_23, union_intervals(mux_idle, wake_ivs)),
-                            prev_busy,
+            if not is_same_thread_rtc:
+                if t3_eff > r.t2:
+                    span_23 = [(r.t2, t3_eff)]
+                    if has_mux_idle:
+                        notify_parts.extend(
+                            subtract_intervals(
+                                intersect_intervals(span_23, union_intervals(mux_idle, wake_ivs)),
+                                prev_busy,
+                            )
                         )
-                    )
-                else:
-                    notify_parts.extend(subtract_intervals(span_23, prev_busy))
+                    else:
+                        notify_parts.extend(subtract_intervals(span_23, prev_busy))
 
-            if r.t3 is not None and r.t4_enter > r.t3:
-                notify_parts.extend(subtract_intervals([(r.t3, r.t4_enter)], prev_busy))
+                if r.t3 is not None and r.t4_enter > r.t3:
+                    notify_parts.extend(subtract_intervals([(r.t3, r.t4_enter)], prev_busy))
 
             notify_mask = merge_intervals(notify_parts)
             notify_sync_ivs = intersect_intervals(rem_wait, notify_mask)
@@ -1847,6 +1944,8 @@ def join_trace(
             }
         )
 
+    monotonic_clamp_count = sum(monotonic_clamps_by_stage.values())
+
     return {
         "metadata": {
             "stack": stack,
@@ -1861,6 +1960,8 @@ def join_trace(
             "clock_bit_width": detected_bit_width if has_dpdk_pkts else 64,
             "t0_invalid_count": t0_invalid_count,
             "monotonic_clamp_count": monotonic_clamp_count,
+            "stale_t3_dropped_count": stale_t3_dropped_count,
+            "monotonic_clamps_by_stage": dict(sorted(monotonic_clamps_by_stage.items())),
         },
         "stages_ns": stages_ns,
         "buckets_ns": buckets_ns,

@@ -710,8 +710,8 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(w0["stages_ns"]["t5_enter_to_t5_exit"], 500)
             self.assertEqual(w0["stages_ns"]["t5_exit_to_t6"], 1_100)
             self.assertEqual(w0["buckets_ns"], {
-                "exec": 5_000,
-                "notify_sync": 2_500,
+                "exec": 6_000,
+                "notify_sync": 1_500,
                 "queue": 0,
                 "preempt_direct": 0,
                 "preempt_indirect": 0,
@@ -1090,8 +1090,8 @@ class LatencyTraceTest(unittest.TestCase):
             wf = report["waterfalls"][0]
             self.assertNotIn("t0_to_t1", wf["stages_ns"])
             self.assertEqual(wf["total_ns"], t6 - t1)
-            self.assertEqual(wf["buckets_ns"]["exec"], (t6 - t4e))
-            self.assertEqual(wf["buckets_ns"]["notify_sync"], (t4e - t1))
+            self.assertEqual(wf["buckets_ns"]["exec"], (t6 - t1))
+            self.assertEqual(wf["buckets_ns"]["notify_sync"], 0)
             self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
 
     def test_4_linux_ebpf_with_phc_t0_and_all_5_buckets(self) -> None:
@@ -1611,8 +1611,141 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(w1["total_ns"], r1_t6 - r1_t1)
             self.assertEqual(w1["preceding_requests"], [0])
             self.assertEqual(w1["buckets_ns"]["queue"], r0_t5x - r1_t1)  # 1,200 ns queued behind r0's send() return
-            self.assertEqual(w1["buckets_ns"]["exec"], r1_t6 - r1_t4e)
-            self.assertEqual(w1["buckets_ns"]["notify_sync"], r1_t4e - r0_t5x)  # 100 ns
+            self.assertEqual(w1["buckets_ns"]["exec"], (r1_t4e - r0_t5x) + (r1_t6 - r1_t4e))
+            self.assertEqual(w1["buckets_ns"]["notify_sync"], 0)
+
+    def test_5c_split_process_shared_tsc_and_stale_t3(self) -> None:
+        """Split-process Caladan: shared host TSC avoids cross-ring skew and stale t3 < t2 is dropped cleanly."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t5c_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 60_000_000_000
+            mono_end = mono_base + 150_000_000
+            tsc = lambda m: 2 * m  # 2 GHz shared hardware invariant TSC
+            cli, srv = ip4("10.60.0.2"), ip4("10.60.0.1")
+            cport, sport = 53000, 2117
+            cli_isn, srv_isn = 90_000, 120_000
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+
+            r_t3_stale = mono_base + 2_000_000
+            r_t1 = r_t3_stale + 5_000
+            r_t4e = r_t1 + 3_000
+            r_t4x = r_t4e + 120
+            r_t5e = r_t4x + 550
+            r_t6 = r_t5e + 180
+            r_t5x = r_t5e + 220
+
+            dpdk_rx_recs = [
+                rec_clock_sync(flags=0, cpu=2, tid=6001, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base) + 40),
+                rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=2, tid=6001, ts=tsc(mono_base + 100), cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn),
+                rec_dpdk_pkt(is_rx=True, flags=0, cpu=2, tid=6001, rdtsc=tsc(r_t1), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn, payload_len=64),
+                rec_clock_sync(flags=0, cpu=2, tid=6001, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end) + 40),
+            ]
+            dpdk_tx_recs = [
+                rec_clock_sync(flags=0, cpu=2, tid=6001, rdtsc_lo=tsc(mono_base + 1_000), mono_ns=mono_base + 1_000 - 250, rdtsc_mid=tsc(mono_base + 1_000) + 600),
+                rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=2, tid=6001, ts=tsc(mono_base + 100), cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
+                rec_dpdk_pkt(is_rx=False, flags=0, cpu=2, tid=6001, rdtsc=tsc(r_t6), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn, payload_len=64),
+                rec_clock_sync(flags=0, cpu=2, tid=6001, rdtsc_lo=tsc(mono_end + 1_000), mono_ns=mono_end + 1_000 - 250, rdtsc_mid=tsc(mono_end + 1_000) + 600),
+            ]
+            mux_recs = [
+                rec_clock_sync(flags=0, cpu=4, tid=6002, rdtsc_lo=tsc(mono_base + 2_000), mono_ns=mono_base + 2_000, rdtsc_mid=tsc(mono_base + 2_000) + 20),
+                rec_mux_req(
+                    cpu=4, tid=6002, t5_send_exit=tsc(r_t5x),
+                    dt3_epoll_ret=tsc(r_t5x) - tsc(r_t3_stale),
+                    dt4_recv_enter=tsc(r_t5x) - tsc(r_t4e),
+                    dt4_recv_exit=tsc(r_t5x) - tsc(r_t4x),
+                    dt5_send_enter=tsc(r_t5x) - tsc(r_t5e),
+                    cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                    rx_bytes_end=64, tx_bytes_end=64, rx_len=64, tx_len=64,
+                    worker_id=0, has_t3=True,
+                ),
+                rec_clock_sync(flags=0, cpu=4, tid=6002, rdtsc_lo=tsc(mono_end + 2_000), mono_ns=mono_end + 2_000, rdtsc_mid=tsc(mono_end + 2_000) + 20),
+            ]
+
+            write_ring_file(tdir / "dpdk_6000_rx_p0_q0.ring", kind=join.SB_RING_DPDK_RX, pid=6000, tid=6001, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="net_ixgbe", records=dpdk_rx_recs)
+            write_ring_file(tdir / "dpdk_6000_tx_p0_q0.ring", kind=join.SB_RING_DPDK_TX, pid=6000, tid=6001, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="net_ixgbe", records=dpdk_tx_recs)
+            write_ring_file(tdir / "mux_6001_w0.ring", kind=join.SB_RING_MUX, pid=6001, tid=6002, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="caladan", records=mux_recs)
+
+            report = join.join_trace(tdir, stack="caladan", waterfalls_k=5)
+            validate_report_schema(self, report)
+
+            meta = report["metadata"]
+            self.assertEqual(meta["matched_requests"], 1)
+            self.assertEqual(meta["monotonic_clamp_count"], 0)
+            self.assertEqual(meta["stale_t3_dropped_count"], 1)
+            self.assertEqual(meta["monotonic_clamps_by_stage"], {})
+            self.assertEqual(meta["conservation_max_err_ns"], 0)
+
+            wf = report["waterfalls"][0]
+            self.assertNotIn("t2_to_t3", wf["stages_ns"])
+            self.assertNotIn("t3_to_t4_enter", wf["stages_ns"])
+            self.assertEqual(wf["stages_ns"]["t5_enter_to_t6"], 180)
+            self.assertEqual(wf["stages_ns"]["t5_enter_to_t5_exit"], 220)
+            self.assertEqual(wf["stages_ns"]["t5_exit_to_t6"], 0)
+            self.assertEqual(wf["total_ns"], r_t6 - r_t1)
+
+    def test_5d_ntcp_same_thread_rtc_burst_attribution(self) -> None:
+        """Same-thread RTC DPDK (ntcp) multi-packet rx_burst splits [T2,T3) into 1/B exec + (B-1)/B queue, with notify_sync == 0."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t5d_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 70_000_000_000
+            mono_end = mono_base + 100_000_000
+            tsc = lambda m: 2 * m
+            cli, srv = ip4("10.70.0.2"), ip4("10.70.0.1")
+            cport, sport = 54000, 2117
+            cli_isn, srv_isn = 10_000, 20_000
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+
+            # Burst of B=4 packets pulled in one rte_eth_rx_burst at t1; Network::drive() takes 12,000 ns
+            # -> 3,000 ns (1/4) RX exec + 9,000 ns (3/4) intra-burst queue, and 0 notify_sync.
+            t1 = mono_base + 1_000_000
+            t3 = t1 + 12_000
+            t4e = t3 + 200
+            t4x = t4e + 500
+            t5e = t4x + 600
+            t6 = t5e + 2_400
+            t5x = t6 + 400
+
+            dpdk_rx_recs = [
+                rec_clock_sync(flags=0, cpu=1, tid=7001, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=1, tid=7001, ts=tsc(mono_base + 100), cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn),
+                rec_dpdk_pkt(is_rx=True, flags=0, cpu=1, tid=7001, rdtsc=tsc(t1), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn, payload_len=64, batch_len=4, batch_idx=2),
+                rec_clock_sync(flags=0, cpu=1, tid=7001, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end)),
+            ]
+            dpdk_tx_recs = [
+                rec_clock_sync(flags=0, cpu=1, tid=7001, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=1, tid=7001, ts=tsc(mono_base + 100), cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
+                rec_dpdk_pkt(is_rx=False, flags=0, cpu=1, tid=7001, rdtsc=tsc(t6), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn, payload_len=64),
+                rec_clock_sync(flags=0, cpu=1, tid=7001, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end)),
+            ]
+            mux_recs = [
+                rec_clock_sync(flags=0, cpu=1, tid=7001, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_mux_req(
+                    cpu=1, tid=7001, t5_send_exit=tsc(t5x),
+                    dt3_epoll_ret=tsc(t5x) - tsc(t3),
+                    dt4_recv_enter=tsc(t5x) - tsc(t4e),
+                    dt4_recv_exit=tsc(t5x) - tsc(t4x),
+                    dt5_send_enter=tsc(t5x) - tsc(t5e),
+                    cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                    rx_bytes_end=64, tx_bytes_end=64, rx_len=64, tx_len=64,
+                    worker_id=0, has_t3=True,
+                ),
+                rec_clock_sync(flags=0, cpu=1, tid=7001, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end)),
+            ]
+
+            write_ring_file(tdir / "dpdk_7000_rx_p0_q0.ring", kind=join.SB_RING_DPDK_RX, pid=7000, tid=7001, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="net_ixgbe", records=dpdk_rx_recs)
+            write_ring_file(tdir / "dpdk_7000_tx_p0_q0.ring", kind=join.SB_RING_DPDK_TX, pid=7000, tid=7001, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="net_ixgbe", records=dpdk_tx_recs)
+            write_ring_file(tdir / "mux_7000_w0.ring", kind=join.SB_RING_MUX, pid=7000, tid=7001, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="ntcp", records=mux_recs)
+
+            report = join.join_trace(tdir, stack="ntcp", waterfalls_k=5)
+            validate_report_schema(self, report)
+
+            wf = report["waterfalls"][0]
+            self.assertEqual(wf["buckets_ns"]["notify_sync"], 0)
+            self.assertEqual(wf["buckets_ns"]["queue"], 9_000)  # 3/4 of 12,000 ns burst
+            self.assertEqual(wf["buckets_ns"]["exec"], 3_000 + 200 + (t6 - t4e))
+            self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
 
     def test_6_cli_ctrl_and_join_end_to_end(self) -> None:
         """End-to-end CLI integration: stackbench-trace-ctrl (init/open/close/pulse) + stackbench-trace-join."""
