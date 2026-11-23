@@ -27,7 +27,7 @@ let
           else
             libs.makeDPDK ({
               inherit profiling build_type compiler sanitizer;
-            } // pkgs.lib.optionalAttrs (latency_trace && backend != "linux" && backend != "lyco" && backend != "epoll_uring") {
+            } // pkgs.lib.optionalAttrs (latency_trace && backend != "linux" && backend != "lyco" && backend != "epoll_uring" && backend != "gvisor") {
               inherit latency_trace;
             });
 
@@ -62,7 +62,8 @@ let
               // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "vpp" then
             assert vpp != null;
-            vpp.makeVPP { inherit profiling sanitizer build_type compiler; }
+            vpp.makeVPP ({ inherit profiling sanitizer build_type compiler; }
+              // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "seastar" then
             seastar.makeSeastar
               ({
@@ -82,7 +83,9 @@ let
               ({ inherit profiling tracepoint sanitizer build_type compiler; }
                 // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else if backend == "tas" then
-            tas.makeTAS { inherit profiling tracepoint sanitizer build_type compiler; }
+            tas.makeTAS
+              ({ inherit profiling tracepoint sanitizer build_type compiler; }
+                // pkgs.lib.optionalAttrs latency_trace { inherit latency_trace; })
           else
             "";
 

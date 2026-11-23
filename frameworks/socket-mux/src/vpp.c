@@ -1,5 +1,8 @@
 #if defined(USE_VPP)
 #include "socket_mux.h"
+#ifdef MUX_LATENCY_TRACE
+#include "mux_trace.h"
+#endif
 #include <vcl/vppcom.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -16,6 +19,10 @@ static atomic_uint workers;
 static pthread_t controller;
 static _Thread_local int worker_index = -1;
 static _Thread_local int registered;
+#ifdef MUX_LATENCY_TRACE
+static _Thread_local struct mux_trace_worker *mux_trace_tls;
+static _Thread_local int mux_trace_suppress;
+#endif
 
 static int fail(int error) { errno = error; return -1; }
 static int result(int rv) { return rv < 0 ? fail(-rv) : rv; }
@@ -56,6 +63,15 @@ int mux_fini(void)
     if (!atomic_load(&initialized)) return 0;
     if (!pthread_equal(controller, pthread_self())) return fail(EPERM);
     if (atomic_load(&workers)) return fail(EBUSY);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls) {
+        int saved_errno = errno;
+        mux_trace_worker_fini(mux_trace_tls);
+        mux_trace_tls = NULL;
+        errno = saved_errno;
+    }
+    mux_trace_suppress = 0;
+#endif
     /* VCL resets its worker pool; its registered atexit handler then no-ops. */
     vppcom_app_destroy();
     atomic_store(&initialized, 0);
@@ -84,11 +100,25 @@ int mux_thread_init(BACKEND_THREAD_INITIALIZER *init)
     }
     worker_index = init->index;
     atomic_fetch_add(&workers, 1);
+#ifdef MUX_LATENCY_TRACE
+    int saved_errno = errno;
+    mux_trace_tls = mux_trace_worker_init((uint32_t)init->index, "vpp");
+    errno = saved_errno;
+#endif
     return 0;
 }
 int mux_vpp_worker_fini(void)
 {
     if (worker_index < 0) return 0;
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls) {
+        int saved_errno = errno;
+        mux_trace_worker_fini(mux_trace_tls);
+        mux_trace_tls = NULL;
+        errno = saved_errno;
+    }
+    mux_trace_suppress = 0;
+#endif
     /* TLS, not stack_worker_local: executor frees locals before this hook.
      * Native unregister releases resources; it does not confirm TCP drain. */
     if (registered) vppcom_worker_unregister();
@@ -131,7 +161,21 @@ int mux_socket(int domain, int type, int protocol)
     }
     return fd;
 }
-int mux_close(int fd) { return owner(fd) ? -1 : result(vppcom_session_close(fd)); }
+int mux_close(int fd)
+{
+    if (owner(fd)) return -1;
+#ifdef MUX_LATENCY_TRACE
+    int rc = result(vppcom_session_close(fd));
+    if (rc == 0 && mux_trace_tls) {
+        int saved_errno = errno;
+        mux_trace_on_close(mux_trace_tls, fd);
+        errno = saved_errno;
+    }
+    return rc;
+#else
+    return result(vppcom_session_close(fd));
+#endif
+}
 int mux_shutdown(int fd, int how)
 {
     if (how != SHUT_RD && how != SHUT_WR && how != SHUT_RDWR) return fail(EINVAL);
@@ -183,7 +227,17 @@ int mux_bind(int fd, const struct sockaddr *addr, socklen_t len)
 {
     uint8_t ip[16]; vppcom_endpt_t ep;
     if (endpoint(addr, len, &ep, ip) || owner(fd)) return -1;
+#ifdef MUX_LATENCY_TRACE
+    int rc = result(vppcom_session_bind(fd, &ep));
+    if (rc == 0 && mux_trace_tls) {
+        int saved_errno = errno;
+        mux_trace_on_bind(mux_trace_tls, fd, addr, len);
+        errno = saved_errno;
+    }
+    return rc;
+#else
     return result(vppcom_session_bind(fd, &ep));
+#endif
 }
 int mux_connect(int fd, const struct sockaddr *addr, socklen_t len)
 {
@@ -201,9 +255,37 @@ int mux_accept(int fd, struct sockaddr *addr, socklen_t *len)
     if (owner(fd)) return -1;
     uint8_t ip[16]; vppcom_endpt_t ep = {.ip = ip};
     /* Accepted reactor sockets are nonblocking, like other userspace backends. */
+#ifdef MUX_LATENCY_TRACE
+    int want_peer = (addr != NULL) || (mux_trace_tls != NULL);
+    if (want_peer) memset(ip, 0, sizeof(ip));
+    int accepted = result(vppcom_session_accept(fd, want_peer ? &ep : NULL, O_NONBLOCK));
+    if (accepted >= 0) {
+        if (addr) address(&ep, addr, len);
+        if (mux_trace_tls) {
+            int saved_errno = errno;
+            struct sockaddr_storage peer_ss = {0}, local_ss = {0};
+            socklen_t peer_len = sizeof(peer_ss), local_len = sizeof(local_ss);
+            address(&ep, (struct sockaddr *)&peer_ss, &peer_len);
+            const struct sockaddr *local_p = NULL;
+            uint8_t lip[16] = {0};
+            vppcom_endpt_t lep = {.ip = lip};
+            uint32_t lsize = sizeof(lep);
+            if (vppcom_session_attr(accepted, VPPCOM_ATTR_GET_LCL_ADDR, &lep, &lsize) == 0) {
+                address(&lep, (struct sockaddr *)&local_ss, &local_len);
+                local_p = (const struct sockaddr *)&local_ss;
+            }
+            mux_trace_on_accept(mux_trace_tls, fd, accepted,
+                                (const struct sockaddr *)&peer_ss, peer_len,
+                                local_p, local_p ? local_len : 0);
+            errno = saved_errno;
+        }
+    }
+    return accepted;
+#else
     int accepted = result(vppcom_session_accept(fd, addr ? &ep : NULL, O_NONBLOCK));
     if (accepted >= 0 && addr) address(&ep, addr, len);
     return accepted;
+#endif
 }
 static int getname(int fd, struct sockaddr *addr, socklen_t *len, unsigned op)
 {
@@ -326,13 +408,37 @@ ssize_t mux_recv(int fd, void *buf, size_t len, int flags)
 {
     if (io_check(fd, buf, len, flags & ~MSG_DONTWAIT, MSG_PEEK)) return -1;
     if (!len) return 0;
+#ifdef MUX_LATENCY_TRACE
+    int do_trace = mux_trace_tls && !mux_trace_suppress && !(flags & MSG_PEEK);
+    uint64_t t_enter = do_trace ? mux_trace_rdtsc() : 0;
+    ssize_t rc = result(vppcom_session_recvfrom(fd, buf, len, flags, NULL));
+    if (do_trace && rc > 0) {
+        int saved_errno = errno;
+        mux_trace_on_recv(mux_trace_tls, fd, rc, t_enter);
+        errno = saved_errno;
+    }
+    return rc;
+#else
     return result(vppcom_session_recvfrom(fd, buf, len, flags, NULL));
+#endif
 }
 ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
 {
     if (io_check(fd, buf, len, flags, MSG_DONTWAIT | MSG_NOSIGNAL)) return -1;
     if (!len) return 0;
+#ifdef MUX_LATENCY_TRACE
+    int do_trace = mux_trace_tls && !mux_trace_suppress;
+    uint64_t t_enter = do_trace ? mux_trace_rdtsc() : 0;
+    ssize_t rc = result(vppcom_session_write(fd, (void *)buf, len));
+    if (do_trace && rc > 0) {
+        int saved_errno = errno;
+        mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
+        errno = saved_errno;
+    }
+    return rc;
+#else
     return result(vppcom_session_write(fd, (void *)buf, len));
+#endif
 }
 ssize_t mux_read(int fd, void *buf, size_t len) { return mux_recv(fd, buf, len, 0); }
 ssize_t mux_write(int fd, const void *buf, size_t len) { return mux_send(fd, buf, len, 0); }
@@ -348,16 +454,42 @@ static ssize_t vector_io(int fd, const struct iovec *iov, int count, int flags, 
     }
     if (io_check(fd, iov, 0, writing ? flags : flags & ~MSG_DONTWAIT,
                  MSG_DONTWAIT | (writing ? MSG_NOSIGNAL : 0))) return -1;
+#ifdef MUX_LATENCY_TRACE
+    int do_trace = mux_trace_tls && !mux_trace_suppress && (writing || !(flags & MSG_PEEK));
+    uint64_t t_enter = do_trace ? mux_trace_rdtsc() : 0;
+    int prev_suppress = mux_trace_suppress;
+    if (mux_trace_tls) mux_trace_suppress = 1;
+#endif
     ssize_t total = 0;
     for (int i = 0; i < count; ++i) {
         if (!iov[i].iov_len) continue;
         ssize_t n = writing ? mux_send(fd, iov[i].iov_base, iov[i].iov_len, flags) :
                               mux_recv(fd, iov[i].iov_base, iov[i].iov_len,
                                        flags | (total ? MSG_DONTWAIT : 0));
-        if (n < 0) return total ? total : -1;
+        if (n < 0) {
+#ifdef MUX_LATENCY_TRACE
+            mux_trace_suppress = prev_suppress;
+            if (do_trace && total > 0) {
+                int saved_errno = errno;
+                if (writing) mux_trace_on_send(mux_trace_tls, fd, total, t_enter);
+                else mux_trace_on_recv(mux_trace_tls, fd, total, t_enter);
+                errno = saved_errno;
+            }
+#endif
+            return total ? total : -1;
+        }
         total += n;
         if ((size_t)n < iov[i].iov_len) break;
     }
+#ifdef MUX_LATENCY_TRACE
+    mux_trace_suppress = prev_suppress;
+    if (do_trace && total > 0) {
+        int saved_errno = errno;
+        if (writing) mux_trace_on_send(mux_trace_tls, fd, total, t_enter);
+        else mux_trace_on_recv(mux_trace_tls, fd, total, t_enter);
+        errno = saved_errno;
+    }
+#endif
     return total;
 }
 ssize_t mux_readv(int fd, const struct iovec *iov, int count) { return vector_io(fd, iov, count, 0, 0); }
@@ -409,7 +541,26 @@ int mux_epoll_wait(int ep, struct epoll_event *events, int maxevents, int timeou
     if (owner(ep)) return -1;
     /* Native timeout is milliseconds. Zero without use-mq-eventfd polls FIFOs;
      * no Linux descriptor or secondary poller is added by this adapter. */
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls && timeout != 0) {
+        int saved_errno = errno;
+        mux_trace_idle_enter(mux_trace_tls);
+        errno = saved_errno;
+    }
+#endif
     int n = result(vppcom_epoll_wait(ep, events, maxevents, timeout < 0 ? -1 : timeout));
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls) {
+        int saved_errno = errno;
+        if (timeout != 0) {
+            mux_trace_idle_exit(mux_trace_tls);
+            if (n > 0) mux_trace_on_epoll_ret(mux_trace_tls, n);
+        } else if (n >= 0) {
+            mux_trace_on_epoll_poll_ret(mux_trace_tls, n);
+        }
+        errno = saved_errno;
+    }
+#endif
     /* VCL (stacks/vpp vppcom.c) reports per registered interest:
      * - Peer FIN while we can still send (half-closed, vppcom.c:3023-3028):
      *   EPOLLIN|EPOLLRDHUP, never HUP, nothing with OUT-only interest. The

@@ -9,11 +9,17 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include "stack_exec.h"
+#ifdef MUX_LATENCY_TRACE
+#include "mux_trace.h"
+#endif
 
 static int initialized;
 static pthread_t controller;
 static atomic_uint workers;
 static _Thread_local int worker_index = -1;
+#ifdef MUX_LATENCY_TRACE
+static _Thread_local struct mux_trace_worker *mux_trace_tls = NULL;
+#endif
 static int fail(int error) { errno = error; return -1; }
 static ssize_t result(ssize_t rc)
 { if (rc < 0) { errno = (int)-rc; return -1; } return rc; }
@@ -24,6 +30,14 @@ static int global_fini(void)
     if (!initialized) return 0;
     if (!pthread_equal(controller, pthread_self())) return fail(EPERM);
     if (atomic_load(&workers)) return fail(EBUSY);
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls) {
+        int saved_errno = errno;
+        mux_trace_worker_fini(mux_trace_tls);
+        mux_trace_tls = NULL;
+        errno = saved_errno;
+    }
+#endif
     int rc = result(gvisor_fini());
     if (!rc) initialized = 0;
     return rc;
@@ -49,10 +63,23 @@ static int worker_init(unsigned index)
     if (worker_index >= 0) return worker_index == (int)index ? 0 : fail(EBUSY);
     worker_index = (int)index;
     atomic_fetch_add(&workers, 1);
+#ifdef MUX_LATENCY_TRACE
+    int saved_errno = errno;
+    mux_trace_tls = mux_trace_worker_init(index, "gvisor");
+    errno = saved_errno;
+#endif
     return 0;
 }
 static int worker_fini(void)
 {
+#ifdef MUX_LATENCY_TRACE
+    if (mux_trace_tls) {
+        int saved_errno = errno;
+        mux_trace_worker_fini(mux_trace_tls);
+        mux_trace_tls = NULL;
+        errno = saved_errno;
+    }
+#endif
     if (worker_index >= 0) {
         worker_index = -1;
         atomic_fetch_sub(&workers, 1);
@@ -64,17 +91,83 @@ static int worker_fini(void)
 int mux_socket(int domain, int type, int protocol)
 { return CALL(gvisor_socket(domain, type, protocol)); }
 int mux_close(int fd)
-{ return CALL(gvisor_close(fd)); }
+{
+#ifdef MUX_LATENCY_TRACE
+    int rc = CALL(gvisor_close(fd));
+    if (rc == 0 && mux_trace_tls) {
+        int saved_errno = errno;
+        mux_trace_on_close(mux_trace_tls, fd);
+        errno = saved_errno;
+    }
+    return rc;
+#else
+    return CALL(gvisor_close(fd));
+#endif
+}
 int mux_shutdown(int fd, int how)
 { return CALL(gvisor_shutdown(fd, how)); }
 int mux_bind(int fd, const struct sockaddr *addr, socklen_t len)
-{ return CALL(gvisor_bind(fd, (struct sockaddr *)addr, len)); }
+{
+#ifdef MUX_LATENCY_TRACE
+    int rc = CALL(gvisor_bind(fd, (struct sockaddr *)addr, len));
+    if (rc == 0 && mux_trace_tls) {
+        int saved_errno = errno;
+        mux_trace_on_bind(mux_trace_tls, fd, addr, len);
+        errno = saved_errno;
+    }
+    return rc;
+#else
+    return CALL(gvisor_bind(fd, (struct sockaddr *)addr, len));
+#endif
+}
 int mux_connect(int fd, const struct sockaddr *addr, socklen_t len)
 { return CALL(gvisor_connect(fd, (struct sockaddr *)addr, len)); }
 int mux_listen(int fd, int backlog)
 { return CALL(gvisor_listen(fd, backlog)); }
 int mux_accept(int fd, struct sockaddr *addr, socklen_t *len)
-{ return CALL(gvisor_accept(fd, addr, len)); }
+{
+#ifdef MUX_LATENCY_TRACE
+    if (owner()) return -1;
+    struct sockaddr_storage peer_ss = {0};
+    socklen_t peer_ss_len = sizeof(peer_ss);
+    struct sockaddr *use_addr = addr;
+    socklen_t *use_len = len;
+    if (!addr && mux_trace_tls) {
+        use_addr = (struct sockaddr *)&peer_ss;
+        use_len = &peer_ss_len;
+    }
+    int rc = result(gvisor_accept(fd, use_addr, use_len));
+    if (rc >= 0 && mux_trace_tls) {
+        int saved_errno = errno;
+        const struct sockaddr *peer_p = NULL;
+        socklen_t peer_len = 0;
+        if (use_addr && use_len && *use_len >= (socklen_t)sizeof(sa_family_t) &&
+            use_addr->sa_family != AF_UNSPEC) {
+            peer_p = use_addr;
+            peer_len = *use_len;
+        } else {
+            peer_ss_len = sizeof(peer_ss);
+            if (gvisor_getpeername(rc, (struct sockaddr *)&peer_ss, &peer_ss_len) == 0) {
+                peer_p = (const struct sockaddr *)&peer_ss;
+                peer_len = peer_ss_len;
+            }
+        }
+        struct sockaddr_storage local_ss = {0};
+        socklen_t local_len = sizeof(local_ss);
+        const struct sockaddr *local_p = NULL;
+        if (gvisor_getsockname(rc, (struct sockaddr *)&local_ss, &local_len) == 0) {
+            local_p = (const struct sockaddr *)&local_ss;
+        } else {
+            local_len = 0;
+        }
+        mux_trace_on_accept(mux_trace_tls, fd, rc, peer_p, peer_len, local_p, local_len);
+        errno = saved_errno;
+    }
+    return rc;
+#else
+    return CALL(gvisor_accept(fd, addr, len));
+#endif
+}
 int mux_getsockname(int fd, struct sockaddr *addr, socklen_t *len)
 { return CALL(gvisor_getsockname(fd, addr, len)); }
 int mux_getpeername(int fd, struct sockaddr *addr, socklen_t *len)
@@ -84,25 +177,168 @@ int mux_getsockopt(int fd, int level, int name, void *value, socklen_t *len)
 int mux_setsockopt(int fd, int level, int name, const void *value, socklen_t len)
 { return CALL(gvisor_setsockopt(fd, level, name, (void *)value, len)); }
 ssize_t mux_read(int fd, void *buf, size_t len)
-{ return CALL(gvisor_recv(fd, buf, len, 0)); }
+{
+#ifdef MUX_LATENCY_TRACE
+    if (owner()) return -1;
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+    ssize_t rc = result(gvisor_recv(fd, buf, len, 0));
+    if (mux_trace_tls && rc > 0) {
+        int saved_errno = errno;
+        mux_trace_on_recv(mux_trace_tls, fd, rc, t_enter);
+        errno = saved_errno;
+    }
+    return rc;
+#else
+    return CALL(gvisor_recv(fd, buf, len, 0));
+#endif
+}
 ssize_t mux_write(int fd, const void *buf, size_t len)
-{ return CALL(gvisor_send(fd, (void *)buf, len, 0)); }
+{
+#ifdef MUX_LATENCY_TRACE
+    if (owner()) return -1;
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+    ssize_t rc = result(gvisor_send(fd, (void *)buf, len, 0));
+    if (mux_trace_tls && rc > 0) {
+        int saved_errno = errno;
+        mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
+        errno = saved_errno;
+    }
+    return rc;
+#else
+    return CALL(gvisor_send(fd, (void *)buf, len, 0));
+#endif
+}
 ssize_t mux_recv(int fd, void *buf, size_t len, int flags)
-{ return CALL(gvisor_recv(fd, buf, len, flags)); }
+{
+#ifdef MUX_LATENCY_TRACE
+    if (owner()) return -1;
+    int do_trace = mux_trace_tls && !(flags & MSG_PEEK);
+    uint64_t t_enter = do_trace ? mux_trace_rdtsc() : 0;
+    ssize_t rc = result(gvisor_recv(fd, buf, len, flags));
+    if (do_trace && rc > 0) {
+        int saved_errno = errno;
+        mux_trace_on_recv(mux_trace_tls, fd, rc, t_enter);
+        errno = saved_errno;
+    }
+    return rc;
+#else
+    return CALL(gvisor_recv(fd, buf, len, flags));
+#endif
+}
 ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
-{ return CALL(gvisor_send(fd, (void *)buf, len, flags)); }
+{
+#ifdef MUX_LATENCY_TRACE
+    if (owner()) return -1;
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+    ssize_t rc = result(gvisor_send(fd, (void *)buf, len, flags));
+    if (mux_trace_tls && rc > 0) {
+        int saved_errno = errno;
+        mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
+        errno = saved_errno;
+    }
+    return rc;
+#else
+    return CALL(gvisor_send(fd, (void *)buf, len, flags));
+#endif
+}
 ssize_t mux_readv(int fd, const struct iovec *iov, int count)
-{ return CALL(gvisor_readv(fd, (struct iovec *)iov, count)); }
+{
+#ifdef MUX_LATENCY_TRACE
+    if (owner()) return -1;
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+    ssize_t rc = result(gvisor_readv(fd, (struct iovec *)iov, count));
+    if (mux_trace_tls && rc > 0) {
+        int saved_errno = errno;
+        mux_trace_on_recv(mux_trace_tls, fd, rc, t_enter);
+        errno = saved_errno;
+    }
+    return rc;
+#else
+    return CALL(gvisor_readv(fd, (struct iovec *)iov, count));
+#endif
+}
 ssize_t mux_writev(int fd, const struct iovec *iov, int count)
-{ return CALL(gvisor_writev(fd, (struct iovec *)iov, count)); }
+{
+#ifdef MUX_LATENCY_TRACE
+    if (owner()) return -1;
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+    ssize_t rc = result(gvisor_writev(fd, (struct iovec *)iov, count));
+    if (mux_trace_tls && rc > 0) {
+        int saved_errno = errno;
+        mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
+        errno = saved_errno;
+    }
+    return rc;
+#else
+    return CALL(gvisor_writev(fd, (struct iovec *)iov, count));
+#endif
+}
 ssize_t mux_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *addr, socklen_t *addrlen)
-{ return CALL(gvisor_recvfrom(fd, buf, len, flags, addr, addrlen)); }
+{
+#ifdef MUX_LATENCY_TRACE
+    if (owner()) return -1;
+    int do_trace = mux_trace_tls && !(flags & MSG_PEEK);
+    uint64_t t_enter = do_trace ? mux_trace_rdtsc() : 0;
+    ssize_t rc = result(gvisor_recvfrom(fd, buf, len, flags, addr, addrlen));
+    if (do_trace && rc > 0) {
+        int saved_errno = errno;
+        mux_trace_on_recv(mux_trace_tls, fd, rc, t_enter);
+        errno = saved_errno;
+    }
+    return rc;
+#else
+    return CALL(gvisor_recvfrom(fd, buf, len, flags, addr, addrlen));
+#endif
+}
 ssize_t mux_sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *addr, socklen_t addrlen)
-{ return CALL(gvisor_sendto(fd, (void *)buf, len, flags, (struct sockaddr *)addr, addrlen)); }
+{
+#ifdef MUX_LATENCY_TRACE
+    if (owner()) return -1;
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+    ssize_t rc = result(gvisor_sendto(fd, (void *)buf, len, flags, (struct sockaddr *)addr, addrlen));
+    if (mux_trace_tls && rc > 0) {
+        int saved_errno = errno;
+        mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
+        errno = saved_errno;
+    }
+    return rc;
+#else
+    return CALL(gvisor_sendto(fd, (void *)buf, len, flags, (struct sockaddr *)addr, addrlen));
+#endif
+}
 ssize_t mux_recvmsg(int fd, struct msghdr *msg, int flags)
-{ return CALL(gvisor_recvmsg(fd, msg, flags)); }
+{
+#ifdef MUX_LATENCY_TRACE
+    if (owner()) return -1;
+    int do_trace = mux_trace_tls && !(flags & MSG_PEEK);
+    uint64_t t_enter = do_trace ? mux_trace_rdtsc() : 0;
+    ssize_t rc = result(gvisor_recvmsg(fd, msg, flags));
+    if (do_trace && rc > 0) {
+        int saved_errno = errno;
+        mux_trace_on_recv(mux_trace_tls, fd, rc, t_enter);
+        errno = saved_errno;
+    }
+    return rc;
+#else
+    return CALL(gvisor_recvmsg(fd, msg, flags));
+#endif
+}
 ssize_t mux_sendmsg(int fd, const struct msghdr *msg, int flags)
-{ return CALL(gvisor_sendmsg(fd, (struct msghdr *)msg, flags)); }
+{
+#ifdef MUX_LATENCY_TRACE
+    if (owner()) return -1;
+    uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
+    ssize_t rc = result(gvisor_sendmsg(fd, (struct msghdr *)msg, flags));
+    if (mux_trace_tls && rc > 0) {
+        int saved_errno = errno;
+        mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
+        errno = saved_errno;
+    }
+    return rc;
+#else
+    return CALL(gvisor_sendmsg(fd, (struct msghdr *)msg, flags));
+#endif
+}
 int mux_fcntl(int fd, int cmd, ...)
 {
     if (owner()) return -1;
@@ -144,6 +380,28 @@ int mux_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
 int mux_epoll_wait(int epfd, struct epoll_event *events, int count, int timeout)
 {
     /* C signals cannot interrupt cgo waits; bound them to revisit shutdown/control planes. */
+#ifdef MUX_LATENCY_TRACE
+    if (owner()) return -1;
+    int eff_timeout = mux_epoll_timeout(timeout);
+    if (mux_trace_tls && eff_timeout != 0) {
+        int saved_errno = errno;
+        mux_trace_idle_enter(mux_trace_tls);
+        errno = saved_errno;
+    }
+    int rc = result(gvisor_epoll_wait(epfd, events, count, eff_timeout));
+    if (mux_trace_tls) {
+        int saved_errno = errno;
+        if (eff_timeout != 0) {
+            mux_trace_idle_exit(mux_trace_tls);
+            if (rc > 0) mux_trace_on_epoll_ret(mux_trace_tls, rc);
+        } else if (rc >= 0) {
+            mux_trace_on_epoll_poll_ret(mux_trace_tls, rc);
+        }
+        errno = saved_errno;
+    }
+    return rc;
+#else
     return CALL(gvisor_epoll_wait(epfd, events, count, mux_epoll_timeout(timeout)));
+#endif
 }
 #endif

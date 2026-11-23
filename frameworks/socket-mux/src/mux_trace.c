@@ -370,9 +370,8 @@ static void emit_idle_edge(struct mux_trace_worker *w, uint8_t state,
     ring_commit(w);
 }
 
-static inline int check_ctrl_active(struct mux_trace_worker *w, uint64_t now_tsc)
+static inline int check_ctrl_active(struct mux_trace_worker *w, uint32_t active, uint64_t now_tsc)
 {
-    uint32_t active = __atomic_load_n(&w->ctrl->active, __ATOMIC_ACQUIRE);
     if (__builtin_expect(active != w->last_active, 0)) {
         w->last_active = active;
         w->in_idle = 0;
@@ -683,8 +682,17 @@ void mux_trace_on_recv(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t
     if (!w || n <= 0)
         return;
 
+    uint32_t raw_active = __atomic_load_n(&w->ctrl->active, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(raw_active == 0 && w->last_active == 0, 1)) {
+        struct mux_trace_conn *c = conn_find(w, fd);
+        if (c && !c->is_listener) {
+            c->rx_bytes_total += (uint64_t)n;
+        }
+        return;
+    }
+
     uint64_t t_exit = mux_trace_rdtsc();
-    check_ctrl_active(w, t_exit);
+    int active = check_ctrl_active(w, raw_active, t_exit);
 
     struct mux_trace_conn *c = conn_find(w, fd);
     if (!c || c->is_listener)
@@ -692,6 +700,8 @@ void mux_trace_on_recv(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t
 
     /* Always track cumulative RX bytes even when ctrl->active == 0. */
     c->rx_bytes_total += (uint64_t)n;
+    if (!active)
+        return;
 
     if (!c->has_pending_req) {
         c->has_pending_req = 1;
@@ -717,9 +727,21 @@ void mux_trace_on_send(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t
     if (!w || n <= 0)
         return;
 
+    uint32_t raw_active = __atomic_load_n(&w->ctrl->active, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(raw_active == 0 && w->last_active == 0, 1)) {
+        struct mux_trace_conn *c = conn_find(w, fd);
+        if (c && !c->is_listener) {
+            c->tx_bytes_total += (uint64_t)n;
+            c->has_pending_req = 0;
+            c->has_t3 = 0;
+            c->req_rx_bytes = 0;
+        }
+        return;
+    }
+
     uint16_t cpu = 0;
     uint64_t t5_exit = mux_trace_rdtscp(&cpu);
-    int active = check_ctrl_active(w, t5_exit);
+    int active = check_ctrl_active(w, raw_active, t5_exit);
 
     struct mux_trace_conn *c = conn_find(w, fd);
     if (!c || c->is_listener)
@@ -764,9 +786,12 @@ void mux_trace_idle_enter(struct mux_trace_worker *w)
 {
     if (!w)
         return;
+    uint32_t raw_active = __atomic_load_n(&w->ctrl->active, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(raw_active == 0 && w->last_active == 0, 1))
+        return;
     uint16_t cpu = 0;
     uint64_t ts = mux_trace_rdtscp(&cpu);
-    if (!check_ctrl_active(w, ts))
+    if (!check_ctrl_active(w, raw_active, ts))
         return;
     if (!w->in_idle) {
         w->in_idle = 1;
@@ -778,9 +803,12 @@ void mux_trace_idle_exit(struct mux_trace_worker *w)
 {
     if (!w)
         return;
+    uint32_t raw_active = __atomic_load_n(&w->ctrl->active, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(raw_active == 0 && w->last_active == 0, 1))
+        return;
     uint16_t cpu = 0;
     uint64_t ts = mux_trace_rdtscp(&cpu);
-    if (!check_ctrl_active(w, ts))
+    if (!check_ctrl_active(w, raw_active, ts))
         return;
     if (w->in_idle) {
         w->in_idle = 0;
@@ -792,19 +820,25 @@ void mux_trace_on_epoll_ret(struct mux_trace_worker *w, int rc)
 {
     if (!w || rc <= 0)
         return;
+    uint32_t raw_active = __atomic_load_n(&w->ctrl->active, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(raw_active == 0 && w->last_active == 0, 1))
+        return;
     uint64_t ts = mux_trace_rdtsc();
     w->last_epoll_ret = ts;
     w->has_epoll_ret = 1;
-    check_ctrl_active(w, ts);
+    check_ctrl_active(w, raw_active, ts);
 }
 
 void mux_trace_on_epoll_poll_ret(struct mux_trace_worker *w, int rc)
 {
     if (!w || rc < 0)
         return;
+    uint32_t raw_active = __atomic_load_n(&w->ctrl->active, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(raw_active == 0 && w->last_active == 0, 1))
+        return;
     uint16_t cpu = 0;
     uint64_t ts = mux_trace_rdtscp(&cpu);
-    int active = check_ctrl_active(w, ts);
+    int active = check_ctrl_active(w, raw_active, ts);
     if (rc > 0) {
         w->last_epoll_ret = ts;
         w->has_epoll_ret = 1;

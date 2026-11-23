@@ -42,22 +42,24 @@ static inline struct mux_trace_worker *epoll_uring_trace_worker(void) {
 
 enum uring_trace_op_kind {
     URING_TRACE_RECV = 1,
-    URING_TRACE_SEND = 2,
-    URING_TRACE_ACCEPT = 3,
+    URING_TRACE_ACCEPT = 2,
 };
 
 struct uring_trace_op {
     void *user_data;
     struct sockaddr *accept_addr;
     socklen_t *accept_addrlen;
-    uint64_t t_submit;
     int real_fd;
     int listen_fd;
     int flags;
+    uint32_t next_free;
     uint8_t kind;
     uint8_t reaped;
-    uint32_t next_free;
+    uint8_t pad[22];
 };
+
+_Static_assert(sizeof(struct uring_trace_op) == 64,
+               "uring_trace_op must be 64 bytes");
 #endif
 
 struct mux_ring {
@@ -97,7 +99,7 @@ static inline struct uring_trace_op *uring_trace_op_from_ptr(struct mux_ring *ri
     uintptr_t p = (uintptr_t)ptr;
     uintptr_t base = (uintptr_t)ring->ops;
     uintptr_t end = (uintptr_t)(ring->ops + ring->ops_cap);
-    if (p >= base && p < end && ((p - base) % sizeof(*ring->ops)) == 0)
+    if (p >= base && p < end && ((p - base) & (sizeof(*ring->ops) - 1U)) == 0)
         return (struct uring_trace_op *)ptr;
     return NULL;
 }
@@ -340,7 +342,9 @@ int mux_close(int sockfd) {
     int rc = close(sockfd);
 #ifdef MUX_LATENCY_TRACE
     if (rc == 0 && mux_trace_tls) {
+        int saved_errno = errno;
         mux_trace_on_close(mux_trace_tls, sockfd);
+        errno = saved_errno;
     }
 #endif
     return rc;
@@ -354,10 +358,12 @@ int mux_bind(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     int rc = bind(sockfd, addr, addrlen);
 #ifdef MUX_LATENCY_TRACE
     if (rc == 0) {
+        int saved_errno = errno;
         struct mux_trace_worker *tw = epoll_uring_trace_worker();
         if (tw) {
             mux_trace_on_bind(tw, sockfd, addr, addrlen);
         }
+        errno = saved_errno;
     }
 #endif
     return rc;
@@ -380,6 +386,7 @@ int mux_accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
     socklen_t *use_len = addr ? addrlen : (tw ? &peer_len : NULL);
     int rc = accept(sockfd, use_addr, use_len);
     if (rc >= 0 && tw) {
+        int saved_errno = errno;
         struct sockaddr_storage local_ss;
         socklen_t local_len = sizeof(local_ss);
         const struct sockaddr *local_p = NULL;
@@ -388,6 +395,7 @@ int mux_accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen) {
         }
         mux_trace_on_accept(tw, sockfd, rc, use_addr, use_len ? *use_len : 0,
                             local_p, local_len);
+        errno = saved_errno;
     }
     return rc;
 #else
@@ -463,10 +471,12 @@ int mux_epoll_wait(int epfd, EPOLL_EVENT_TYPE *events, int maxevents, int timeou
 #ifdef MUX_LATENCY_TRACE
     if (tw) {
         if (effective_timeout != 0) {
+            int saved_errno = errno;
             mux_trace_idle_exit(tw);
             if (rc > 0) {
                 mux_trace_on_epoll_ret(tw, rc);
             }
+            errno = saved_errno;
         } else if (rc >= 0) {
             mux_trace_on_epoll_poll_ret(tw, rc);
         }
@@ -719,7 +729,6 @@ int mux_submit_recv(struct mux_ring *ring, int fd, void *buf, size_t len,
         op->listen_fd = -1;
         op->flags = flags;
         op->kind = URING_TRACE_RECV;
-        op->t_submit = !(flags & MSG_PEEK) ? mux_trace_rdtsc() : 0;
         io_uring_sqe_set_data(sqe, op);
     } else {
         io_uring_sqe_set_data(sqe, user_data);
@@ -736,27 +745,21 @@ int mux_submit_send(struct mux_ring *ring, int fd, const void *buf, size_t len,
     if (!sqe)
         return -EAGAIN;
 
+#ifdef MUX_LATENCY_TRACE
+    struct mux_trace_worker *tw = ring->ops ? epoll_uring_trace_worker() : NULL;
+    uint64_t t_enter = (tw && len > 0) ? mux_trace_rdtsc() : 0;
+#endif
     io_uring_prep_send(sqe, fd, buf, len, flags);
     if (fixed_file)
         sqe->flags |= IOSQE_FIXED_FILE;
-#ifdef MUX_LATENCY_TRACE
-    struct mux_trace_worker *tw = ring->ops ? epoll_uring_trace_worker() : NULL;
-    struct uring_trace_op *op = tw ? uring_trace_op_alloc(ring) : NULL;
-    if (op) {
-        op->user_data = user_data;
-        op->accept_addr = NULL;
-        op->accept_addrlen = NULL;
-        op->real_fd = uring_trace_resolve_fd(ring, fd, fixed_file);
-        op->listen_fd = -1;
-        op->flags = flags;
-        op->kind = URING_TRACE_SEND;
-        op->t_submit = mux_trace_rdtsc();
-        io_uring_sqe_set_data(sqe, op);
-    } else {
-        io_uring_sqe_set_data(sqe, user_data);
-    }
-#else
     io_uring_sqe_set_data(sqe, user_data);
+#ifdef MUX_LATENCY_TRACE
+    if (tw && len > 0) {
+        int real_fd = uring_trace_resolve_fd(ring, fd, fixed_file);
+        if (real_fd >= 0) {
+            mux_trace_on_send(tw, real_fd, (ssize_t)len, t_enter);
+        }
+    }
 #endif
     return 0;
 }
@@ -780,7 +783,6 @@ int mux_submit_accept(struct mux_ring *ring, int fd,
         op->listen_fd = fd;
         op->flags = flags;
         op->kind = URING_TRACE_ACCEPT;
-        op->t_submit = 0;
         io_uring_sqe_set_data(sqe, op);
     } else {
         io_uring_sqe_set_data(sqe, user_data);
@@ -813,11 +815,8 @@ int mux_ring_poll(struct mux_ring *ring, struct mux_cqe *cqes, unsigned max_cqes
                 if (tw) {
                     if (op->kind == URING_TRACE_RECV) {
                         if (cqe->res > 0 && !(op->flags & MSG_PEEK)) {
-                            mux_trace_on_recv(tw, op->real_fd, cqe->res, op->t_submit);
-                        }
-                    } else if (op->kind == URING_TRACE_SEND) {
-                        if (cqe->res > 0) {
-                            mux_trace_on_send(tw, op->real_fd, cqe->res, op->t_submit);
+                            uint64_t t_reap = mux_trace_rdtsc();
+                            mux_trace_on_recv(tw, op->real_fd, cqe->res, t_reap);
                         }
                     } else if (op->kind == URING_TRACE_ACCEPT) {
                         if (cqe->res >= 0) {
