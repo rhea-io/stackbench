@@ -1165,7 +1165,10 @@ class PacketIndex:
 # Scheduler / Idle Interval Builders
 # ============================================================================
 
-def build_sched_intervals(sched_recs: list[SchedRec]) -> tuple[
+def build_sched_intervals(
+    sched_recs: list[SchedRec],
+    internal_tids: Optional[set[int]] = None,
+) -> tuple[
     dict[int, list[Interval]],  # involuntary preempt intervals by tid
     dict[int, list[Interval]],  # hard irq + non-NET_RX softirq intervals by cpu
     dict[int, list[Interval]],  # NET_RX_SOFTIRQ (vec=3) intervals by cpu
@@ -1188,10 +1191,17 @@ def build_sched_intervals(sched_recs: list[SchedRec]) -> tuple[
         st = r.subtype
         if st == SB_SCHED_SWITCH:
             # Prev task switched out: switching to swapper (next_pid == 0) is idle,
-            # never involuntary preemption.
+            # never involuntary preemption. Switching between two threads belonging
+            # to the traced stack/benchmark processes (internal_tids) is internal
+            # protocol-stack execution/queueing, not external OS preemption.
             if r.prev_pid != 0 and r.next_pid != 0 and r.prev_state == 0:
-                # TASK_RUNNING -> involuntary preemption by another runnable task
-                if r.prev_pid not in preempt_open:
+                is_internal_switch = (
+                    internal_tids is not None
+                    and r.prev_pid in internal_tids
+                    and r.next_pid in internal_tids
+                )
+                # TASK_RUNNING -> involuntary preemption by another external runnable task
+                if not is_internal_switch and r.prev_pid not in preempt_open:
                     preempt_open[r.prev_pid] = r.mono_ns
             # Next task switched in
             if r.next_pid != 0:
@@ -1653,7 +1663,25 @@ def join_trace(
         )
 
     # 7. Build scheduler & idle intervals for 5-bucket conservation attribution
-    preempt_by_tid, irq_by_cpu, net_rx_softirq_by_cpu, wakeup_by_tid = build_sched_intervals(all_sched_recs)
+    stack_tids: set[int] = (
+        {
+            h.pid
+            for h in headers
+            if h.kind in (SB_RING_DPDK_RX, SB_RING_DPDK_TX, SB_RING_MUX) and h.pid != 0
+        }
+        | {
+            h.tid
+            for h in headers
+            if h.kind in (SB_RING_DPDK_RX, SB_RING_DPDK_TX, SB_RING_MUX) and h.tid != 0
+        }
+        | {m.tid for m in all_mux_reqs if m.tid != 0}
+        | {p.tid for p in all_rx_pkts if p.source == "dpdk" and p.tid != 0}
+        | {p.tid for p in all_tx_pkts if p.source == "dpdk" and p.tid != 0}
+    )
+    preempt_by_tid, irq_by_cpu, net_rx_softirq_by_cpu, wakeup_by_tid = build_sched_intervals(
+        all_sched_recs,
+        internal_tids=stack_tids,
+    )
     dpdk_idle_by_pq, mux_idle_by_pw, mux_idle_by_tid = build_idle_intervals(all_idle_edges)
 
     # Group matched requests by worker (mux pid, worker_id) to find preceding requests

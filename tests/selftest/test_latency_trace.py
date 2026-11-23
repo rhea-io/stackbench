@@ -1931,6 +1931,130 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(wf["buckets_ns"]["queue"], 0)
             self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
 
+    def test_5g_multithreaded_stack_internal_switch_not_preempt(self) -> None:
+        """Multi-threaded in-process stack (mtcp: mtd tid=9502 <-> mtcp_run_thread tid=9501) internal sched_switch is NOT preempt, while external task 9999 IS preempt."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t5g_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 95_000_000_000
+            mono_end = mono_base + 50_000_000
+            tsc = lambda m: 2 * m
+            cli, srv = ip4("10.95.0.2"), ip4("10.95.0.1")
+            cport, sport = 57000, 2117
+            cli_isn, srv_isn = 80_000, 90_000
+
+            stack_pid = 9500
+            mtcp_tid = 9501
+            worker_tid = 9502
+            ext_tid = 9999
+            cpu = 0
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+            (tdir / "ebpf_meta.json").write_text(
+                json.dumps(
+                    {
+                        "mode": "dpdk",
+                        "pid": 9590,
+                        "iface": "",
+                        "driver_name": "",
+                        "hw_rx_ts": False,
+                        "phc_index": -1,
+                        "phc_sync": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Request 0: internal switch worker_tid (9502) -> mtcp_tid (9501) during exec -> preempt_direct == 0
+            r0_t1 = mono_base + 5_000_000
+            r0_t3 = r0_t1 + 2_000
+            r0_t4e = r0_t3 + 200
+            r0_t4x = r0_t4e + 500
+            r0_t5e = r0_t4x + 2_000
+            r0_t5x = r0_t5e + 500
+            r0_t6 = r0_t5x + 1_000
+
+            # Request 1: external switch worker_tid (9502) -> ext_tid (9999) for 1,200 ns during exec -> preempt_direct == 1,200
+            r1_t1 = mono_base + 10_000_000
+            r1_t3 = r1_t1 + 2_000
+            r1_t4e = r1_t3 + 200
+            r1_t4x = r1_t4e + 500
+            r1_t5e = r1_t4x + 2_500
+            r1_t5x = r1_t5e + 500
+            r1_t6 = r1_t5x + 1_000
+
+            dpdk_rx_recs = [
+                rec_clock_sync(flags=0, cpu=cpu, tid=mtcp_tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=cpu, tid=mtcp_tid, ts=tsc(mono_base + 100), cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn),
+                rec_dpdk_pkt(is_rx=True, flags=0, cpu=cpu, tid=mtcp_tid, rdtsc=tsc(r0_t1), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn, payload_len=64),
+                rec_dpdk_pkt(is_rx=True, flags=0, cpu=cpu, tid=mtcp_tid, rdtsc=tsc(r1_t1), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=cli_isn + 64, payload_len=64),
+                rec_clock_sync(flags=0, cpu=cpu, tid=mtcp_tid, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end)),
+            ]
+            dpdk_tx_recs = [
+                rec_clock_sync(flags=0, cpu=cpu, tid=mtcp_tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=cpu, tid=mtcp_tid, ts=tsc(mono_base + 100), cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
+                rec_dpdk_pkt(is_rx=False, flags=0, cpu=cpu, tid=mtcp_tid, rdtsc=tsc(r0_t6), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn, payload_len=64),
+                rec_dpdk_pkt(is_rx=False, flags=0, cpu=cpu, tid=mtcp_tid, rdtsc=tsc(r1_t6), t0_nic_raw=0, cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, tcp_seq=srv_isn + 64, payload_len=64),
+                rec_clock_sync(flags=0, cpu=cpu, tid=mtcp_tid, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end)),
+            ]
+            mux_recs = [
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_mux_req(
+                    cpu=cpu, tid=worker_tid, t5_send_exit=tsc(r0_t5x),
+                    dt3_epoll_ret=tsc(r0_t5x) - tsc(r0_t3),
+                    dt4_recv_enter=tsc(r0_t5x) - tsc(r0_t4e),
+                    dt4_recv_exit=tsc(r0_t5x) - tsc(r0_t4x),
+                    dt5_send_enter=tsc(r0_t5x) - tsc(r0_t5e),
+                    cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                    rx_bytes_end=64, tx_bytes_end=64, rx_len=64, tx_len=64,
+                    worker_id=0, has_t3=True,
+                ),
+                rec_mux_req(
+                    cpu=cpu, tid=worker_tid, t5_send_exit=tsc(r1_t5x),
+                    dt3_epoll_ret=tsc(r1_t5x) - tsc(r1_t3),
+                    dt4_recv_enter=tsc(r1_t5x) - tsc(r1_t4e),
+                    dt4_recv_exit=tsc(r1_t5x) - tsc(r1_t4x),
+                    dt5_send_enter=tsc(r1_t5x) - tsc(r1_t5e),
+                    cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport,
+                    rx_bytes_end=128, tx_bytes_end=128, rx_len=64, tx_len=64,
+                    worker_id=0, has_t3=True,
+                ),
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_end), mono_ns=mono_end, rdtsc_mid=tsc(mono_end)),
+            ]
+            ebpf_recs = [
+                # Internal switch during R0: mtd (9502) -> mtcp_run_thread (9501) -> mtd (9502)
+                rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=worker_tid, mono_ns=r0_t4x + 300, prev_pid=worker_tid, next_pid=mtcp_tid, prev_state=0),
+                rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=mtcp_tid, mono_ns=r0_t4x + 1_300, prev_pid=mtcp_tid, next_pid=worker_tid, prev_state=0),
+                # External preemption during R1: mtd (9502) -> external (9999) -> mtd (9502) for 1,200 ns
+                rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=worker_tid, mono_ns=r1_t4x + 400, prev_pid=worker_tid, next_pid=ext_tid, prev_state=0),
+                rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=ext_tid, mono_ns=r1_t4x + 1_600, prev_pid=ext_tid, next_pid=worker_tid, prev_state=0),
+            ]
+
+            write_ring_file(tdir / "dpdk_9500_rx_p0_q0.ring", kind=join.SB_RING_DPDK_RX, pid=stack_pid, tid=mtcp_tid, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="net_ixgbe", records=dpdk_rx_recs)
+            write_ring_file(tdir / "dpdk_9500_tx_p0_q0.ring", kind=join.SB_RING_DPDK_TX, pid=stack_pid, tid=mtcp_tid, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="net_ixgbe", records=dpdk_tx_recs)
+            write_ring_file(tdir / "mux_9500_w0.ring", kind=join.SB_RING_MUX, pid=stack_pid, tid=worker_tid, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="mtcp", records=mux_recs)
+            write_ring_file(tdir / "ebpf_9590.ring", kind=join.SB_RING_EBPF, pid=9590, tid=9590, port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="", records=ebpf_recs)
+
+            report = join.join_trace(tdir, stack="mtcp", waterfalls_k=10)
+            validate_report_schema(self, report)
+
+            self.assertEqual(report["metadata"]["matched_requests"], 2)
+            self.assertEqual(report["metadata"]["conservation_max_err_ns"], 0)
+
+            wf_by_id = {w["request_id"]: w for w in report["waterfalls"]}
+            w0 = wf_by_id[0]
+            self.assertEqual(w0["total_ns"], r0_t6 - r0_t1)
+            self.assertEqual(w0["buckets_ns"]["preempt_direct"], 0)
+            self.assertEqual(w0["buckets_ns"]["preempt_indirect"], 0)
+            self.assertEqual(w0["buckets_ns"]["exec"], r0_t5x - r0_t4e)
+            self.assertEqual(sum(w0["buckets_ns"].values()), r0_t6 - r0_t1)
+
+            w1 = wf_by_id[1]
+            self.assertEqual(w1["total_ns"], r1_t6 - r1_t1)
+            self.assertEqual(w1["buckets_ns"]["preempt_direct"], 1_200)
+            self.assertEqual(w1["buckets_ns"]["preempt_indirect"], 0)
+            self.assertEqual(w1["buckets_ns"]["exec"], (r1_t5x - r1_t4e) - 1_200)
+            self.assertEqual(sum(w1["buckets_ns"].values()), r1_t6 - r1_t1)
+
     def test_6_cli_ctrl_and_join_end_to_end(self) -> None:
         """End-to-end CLI integration: stackbench-trace-ctrl (init/open/close/pulse) + stackbench-trace-join."""
         with tempfile.TemporaryDirectory(prefix="sb_trace_t6_") as tmp:
