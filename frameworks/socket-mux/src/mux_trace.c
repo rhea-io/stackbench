@@ -479,6 +479,8 @@ struct mux_trace_worker *mux_trace_worker_init(uint32_t worker_id, const char *b
     struct mux_trace_worker *w = calloc(1, sizeof(*w));
     if (!w) {
         trace_preempt_enable(in_rt);
+        fprintf(stderr, "mux_trace: worker %u calloc failed: %s\n",
+                worker_id, strerror(errno));
         return NULL;
     }
 
@@ -486,6 +488,8 @@ struct mux_trace_worker *mux_trace_worker_init(uint32_t worker_id, const char *b
     if (!w->table) {
         free(w);
         trace_preempt_enable(in_rt);
+        fprintf(stderr, "mux_trace: worker %u table calloc failed: %s\n",
+                worker_id, strerror(errno));
         return NULL;
     }
     w->table_cap = MUX_TRACE_INIT_CAP;
@@ -501,6 +505,7 @@ struct mux_trace_worker *mux_trace_worker_init(uint32_t worker_id, const char *b
         free(w->table);
         free(w);
         trace_preempt_enable(in_rt);
+        fprintf(stderr, "mux_trace: ctrl path too long for dir=%s\n", dir);
         return NULL;
     }
 
@@ -561,6 +566,7 @@ struct mux_trace_worker *mux_trace_worker_init(uint32_t worker_id, const char *b
         free(w->table);
         free(w);
         trace_preempt_enable(in_rt);
+        fprintf(stderr, "mux_trace: ring path too long for dir=%s\n", dir);
         return NULL;
     }
 
@@ -639,6 +645,9 @@ struct mux_trace_worker *mux_trace_worker_init(uint32_t worker_id, const char *b
 
     /* Emit initial CLOCK_SYNC at worker init. */
     emit_clock_sync(w);
+    fprintf(stderr, "mux_trace: worker %u (%s) mapped %s (cap=%llu)\n",
+            worker_id, (backend_name && backend_name[0]) ? backend_name : "unknown",
+            ring_path, (unsigned long long)w->capacity);
     return w;
 }
 
