@@ -36,7 +36,7 @@ pkgs.stdenv.mkDerivation {
     # 1. Compile CO-RE eBPF object (no vmlinux.h / no /sys/kernel/btf/vmlinux required)
     ${pkgs.llvmPackages.clang-unwrapped}/bin/clang \
       -O2 -g -Wall -Wextra -Werror \
-      -target bpf -D__TARGET_ARCH_x86 \
+      -target bpf -mcpu=v3 -D__TARGET_ARCH_x86 \
       -Iebpf \
       -I${pkgs.libbpf}/include \
       -I${pkgs.linuxHeaders}/include \
@@ -59,6 +59,13 @@ pkgs.stdenv.mkDerivation {
       ebpf/stackbench_trace_ctrl.c \
       -o stackbench-trace-ctrl
 
+    # 5. Compile -O3 C11 offline trace joiner
+    $CC -O3 -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -pthread \
+      -Iebpf \
+      ebpf/stackbench_trace_join.c \
+      -o stackbench-trace-join \
+      -lm
+
     runHook postBuild
   '';
 
@@ -68,13 +75,8 @@ pkgs.stdenv.mkDerivation {
     mkdir -p $out/bin $out/libexec
     install -m 0755 stackbench-ebpf-trace $out/bin/stackbench-ebpf-trace
     install -m 0755 stackbench-trace-ctrl $out/bin/stackbench-trace-ctrl
+    install -m 0755 stackbench-trace-join $out/bin/stackbench-trace-join
     install -m 0755 join.py $out/libexec/stackbench-trace-join.py
-
-    cat > $out/bin/stackbench-trace-join <<EOF
-    #!${pkgs.runtimeShell}
-    exec ${pkgs.python3}/bin/python3 -B -E -s $out/libexec/stackbench-trace-join.py "\$@"
-    EOF
-    chmod 0755 $out/bin/stackbench-trace-join
 
     runHook postInstall
   '';

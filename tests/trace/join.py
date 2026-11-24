@@ -80,6 +80,8 @@ SB_SCHED_IRQ_ENTRY = 3
 SB_SCHED_IRQ_EXIT = 4
 SB_SCHED_SOFTIRQ_ENTRY = 5
 SB_SCHED_SOFTIRQ_EXIT = 6
+SB_SCHED_IRQ_SPAN = 7
+SB_SCHED_SOFTIRQ_SPAN = 8
 
 LINUX_NET_RX_SOFTIRQ = 3  # enum { HI, TIMER, NET_TX, NET_RX, ... }
 
@@ -218,6 +220,7 @@ class PktRec:
     t0_mono_ns: Optional[int] = None
     t1_mono_ns: int = 0
     t2_or_t6_mono_ns: int = 0
+    t1_sw_valid: bool = False
 
 
 @dataclass
@@ -1354,6 +1357,17 @@ def build_sched_intervals(
                     net_rx_softirq_by_cpu[r.cpu].append((t0, r.mono_ns))
                 else:
                     irq_by_cpu[r.cpu].append((t0, r.mono_ns))
+        elif st == SB_SCHED_IRQ_SPAN:
+            t0 = r.prev_state
+            if r.mono_ns > t0:
+                irq_by_cpu[r.cpu].append((t0, r.mono_ns))
+        elif st == SB_SCHED_SOFTIRQ_SPAN:
+            t0 = r.prev_state
+            if r.mono_ns > t0:
+                if r.prev_pid == LINUX_NET_RX_SOFTIRQ:
+                    net_rx_softirq_by_cpu[r.cpu].append((t0, r.mono_ns))
+                else:
+                    irq_by_cpu[r.cpu].append((t0, r.mono_ns))
 
     return (
         {tid: merge_intervals(ivs) for tid, ivs in preempt_by_tid.items()},
@@ -1435,6 +1449,23 @@ def join_trace(
     all_sched_recs: list[SchedRec] = []
     all_tx_submits: list[TxSubmitRec] = []
 
+    ebpf_records_by_type: dict[str, int] = {
+        "conn_isn": 0,
+        "ebpf_rx": 0,
+        "ebpf_tx": 0,
+        "ebpf_sched": 0,
+    }
+    ebpf_sched_by_subtype: dict[str, int] = {
+        "sched_switch": 0,
+        "sched_waking": 0,
+        "irq_entry": 0,
+        "irq_exit": 0,
+        "softirq_entry": 0,
+        "softirq_exit": 0,
+    }
+    ebpf_irq_span_count = 0
+    ebpf_softirq_span_count = 0
+
     for ridx, rpath in enumerate(ring_paths):
         hdr, cs, isns, rxs, txs, idles, muxs, scheds, tx_subs = read_ring_file(rpath, ridx)
         headers.append(hdr)
@@ -1446,6 +1477,32 @@ def join_trace(
         all_mux_reqs.extend(muxs)
         all_sched_recs.extend(scheds)
         all_tx_submits.extend(tx_subs)
+        if hdr.kind == SB_RING_EBPF:
+            ebpf_records_by_type["conn_isn"] += len(isns)
+            ebpf_records_by_type["ebpf_rx"] += sum(1 for p in rxs if p.source == "ebpf")
+            ebpf_records_by_type["ebpf_tx"] += sum(1 for p in txs if p.source == "ebpf")
+            ebpf_records_by_type["ebpf_sched"] += len(scheds)
+            for s in scheds:
+                if s.subtype == SB_SCHED_SWITCH:
+                    ebpf_sched_by_subtype["sched_switch"] += 1
+                elif s.subtype == SB_SCHED_WAKING:
+                    ebpf_sched_by_subtype["sched_waking"] += 1
+                elif s.subtype == SB_SCHED_IRQ_ENTRY:
+                    ebpf_sched_by_subtype["irq_entry"] += 1
+                elif s.subtype == SB_SCHED_IRQ_EXIT:
+                    ebpf_sched_by_subtype["irq_exit"] += 1
+                elif s.subtype == SB_SCHED_SOFTIRQ_ENTRY:
+                    ebpf_sched_by_subtype["softirq_entry"] += 1
+                elif s.subtype == SB_SCHED_SOFTIRQ_EXIT:
+                    ebpf_sched_by_subtype["softirq_exit"] += 1
+                elif s.subtype == SB_SCHED_IRQ_SPAN:
+                    ebpf_irq_span_count += 1
+                elif s.subtype == SB_SCHED_SOFTIRQ_SPAN:
+                    ebpf_softirq_span_count += 1
+    if ebpf_irq_span_count > 0:
+        ebpf_sched_by_subtype["irq_span"] = ebpf_irq_span_count
+    if ebpf_softirq_span_count > 0:
+        ebpf_sched_by_subtype["softirq_span"] = ebpf_softirq_span_count
 
     # 1. Build RDTSC -> CLOCK_MONOTONIC calibrators (per-ring, per-PID, global)
     ring_anchors: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
@@ -1577,10 +1634,12 @@ def join_trace(
             if (p.flags & SB_EBPF_FLAG_HAS_T1_SW) and p.t1_sw_raw != 0:
                 if abs(t2 - p.t1_sw_raw) <= MAX_SKB_TS_DIFF_NS:
                     t1 = p.t1_sw_raw
+                    p.t1_sw_valid = True
                 elif mono_minus_rt_ns is not None:
                     cand = p.t1_sw_raw + mono_minus_rt_ns
                     if abs(t2 - cand) <= MAX_SKB_TS_DIFF_NS:
                         t1 = cand
+                        p.t1_sw_valid = True
             if t1 > t2:
                 t1 = t2
             p.t1_mono_ns = t1
@@ -2266,6 +2325,8 @@ def join_trace(
     ebpf_records_dropped = sum(h.dropped for h in headers if h.kind == SB_RING_EBPF)
     dpdk_records_dropped = sum(h.dropped for h in headers if h.kind in (SB_RING_DPDK_RX, SB_RING_DPDK_TX))
     tx_submit_count = len(all_tx_submits)
+    t1_sw_matched_count = sum(1 for r in matched if r.rx_pkt.source == "ebpf" and r.rx_pkt.t1_sw_valid)
+    ebpf_bpf_dropped = int(ebpf_meta.get("bpf_dropped") or 0)
 
     if mux_ring_count == 0 or len(all_clock_syncs) == 0:
         print(
@@ -2299,6 +2360,10 @@ def join_trace(
             "ebpf_records_dropped": ebpf_records_dropped,
             "dpdk_records_dropped": dpdk_records_dropped,
             "tx_submit_count": tx_submit_count,
+            "t1_sw_matched_count": t1_sw_matched_count,
+            "ebpf_bpf_dropped": ebpf_bpf_dropped,
+            "ebpf_records_by_type": ebpf_records_by_type,
+            "ebpf_sched_by_subtype": ebpf_sched_by_subtype,
         },
         "stages_ns": stages_ns,
         "buckets_ns": buckets_ns,

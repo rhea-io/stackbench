@@ -22,6 +22,11 @@ typedef long long          int64_t;
 #define SB_CTRL_MAGIC   0x53425443U /* "SBTC" */
 #define SB_CTRL_VERSION 1U
 
+#define SB_EBPF_REQ_INIT_SYN 0U
+#define SB_EBPF_REQ_OPEN     1U
+#define SB_EBPF_REQ_CLOSED   2U
+#define SB_EBPF_REQ_STOP_BIT (1U << 31)
+
 struct sb_trace_ctrl {
     uint32_t magic;
     uint32_t version;
@@ -29,7 +34,11 @@ struct sb_trace_ctrl {
     uint32_t window_id;
     uint64_t open_mono_ns;
     uint64_t close_mono_ns;
-    uint8_t  pad[32];
+    uint32_t collector_pid; /* 0 if no eBPF collector attached */
+    uint32_t ebpf_req;      /* cross-process futex word: SB_EBPF_REQ_* */
+    uint32_t ebpf_ack;      /* cross-process futex word: last acked state */
+    uint32_t ebpf_status;   /* 0=ok, nonzero=error reported by collector */
+    uint8_t  pad[16];
 };
 
 /* ============================================================================
@@ -110,6 +119,8 @@ enum sb_rec_type {
 #define SB_SCHED_IRQ_EXIT          4U
 #define SB_SCHED_SOFTIRQ_ENTRY     5U
 #define SB_SCHED_SOFTIRQ_EXIT      6U
+#define SB_SCHED_IRQ_SPAN          7U
+#define SB_SCHED_SOFTIRQ_SPAN      8U
 
 struct sb_rec_clock_sync {
     uint8_t  type;          /* SB_REC_CLOCK_SYNC (1) */
@@ -269,9 +280,31 @@ struct sb_ebpf_cfg {
     uint32_t target_ifindex;
     uint32_t target_srv_port;
     uint32_t filter_cpus;   /* 0=all CPUs, 1=apply cpu_mask */
-    uint32_t pad0;
+    uint32_t hw_rx_ts;      /* 0=skip shinfo->hwtstamps, 1=read shinfo->hwtstamps */
     uint64_t cpu_mask[SB_EBPF_CPU_MASK_WORDS];
 };
+
+/* Lockless per-CPU partitioned BPF_F_MMAPABLE log_map & span collapse state */
+#define SB_MAX_CPUS      256U
+#define SB_MAX_LOG_PARTS 128U
+#define SB_ISN_MAP_CAP   65536U
+
+struct sb_log_part {
+    uint32_t write_idx;
+    uint32_t dropped;
+    uint32_t base;
+    uint32_t cap;
+    uint8_t  pad[48];
+} __attribute__((aligned(64)));
+
+struct sb_cpu_sched_state {
+    uint64_t irq_enter_ns;
+    uint64_t softirq_enter_ns;
+    uint32_t irq_depth;
+    uint32_t irq_vec;
+    uint32_t softirq_vec;
+    uint8_t  pad[36];
+} __attribute__((aligned(64)));
 
 /* Compile-time layout assertions */
 _Static_assert(sizeof(struct sb_trace_ctrl) == 64, "sb_trace_ctrl must be 64 bytes");
@@ -285,5 +318,7 @@ _Static_assert(sizeof(struct sb_rec_ebpf_pkt) == 64, "sb_rec_ebpf_pkt must be 64
 _Static_assert(sizeof(struct sb_rec_ebpf_sched) == 64, "sb_rec_ebpf_sched must be 64 bytes");
 _Static_assert(sizeof(struct sb_rec_tx_submit) == 64, "sb_rec_tx_submit must be 64 bytes");
 _Static_assert(sizeof(union sb_trace_rec) == 64, "sb_trace_rec must be 64 bytes");
+_Static_assert(sizeof(struct sb_log_part) == 64, "sb_log_part must be 64 bytes");
+_Static_assert(sizeof(struct sb_cpu_sched_state) == 64, "sb_cpu_sched_state must be 64 bytes");
 
 #endif /* SB_TRACE_WIRE_H */

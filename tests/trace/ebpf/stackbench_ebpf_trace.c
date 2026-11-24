@@ -6,6 +6,7 @@
 #include <getopt.h>
 #include <limits.h>
 #include <linux/ethtool.h>
+#include <linux/futex.h>
 #include <linux/net_tstamp.h>
 #include <linux/ptp_clock.h>
 #include <linux/sockios.h>
@@ -39,7 +40,8 @@
 #endif
 
 #define MAX_PHC_SYNC_SAMPLES 4096
-#define DEFAULT_RING_MB      64U
+#define DEFAULT_EBPF_RING_MB 384U
+#define FLUSH_BATCH_RECS     16384U /* 1 MiB staging buffer */
 
 struct phc_sync_sample {
     uint64_t phc_ns;
@@ -48,19 +50,35 @@ struct phc_sync_sample {
     const char *method;
 };
 
-struct ring_writer {
+struct ring_file_writer {
     int fd;
-    size_t map_size;
-    struct sb_ring_header *hdr;
-    union sb_trace_rec *recs;
+    uint64_t write_idx;
+    uint64_t capacity;
+    struct sb_ring_header hdr;
 };
 
 static volatile sig_atomic_t g_stop = 0;
+static struct sb_trace_ctrl *g_ctrl_ptr = NULL;
 
 static void on_signal(int sig)
 {
     (void)sig;
     g_stop = 1;
+    struct sb_trace_ctrl *ctrl = g_ctrl_ptr;
+    if (ctrl) {
+        __atomic_fetch_or(&ctrl->ebpf_req, SB_EBPF_REQ_STOP_BIT, __ATOMIC_RELEASE);
+        (void)syscall(SYS_futex, &ctrl->ebpf_req, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+    }
+}
+
+static void sleep_us(uint64_t us)
+{
+    struct timespec req, rem;
+    req.tv_sec = (time_t)(us / 1000000ULL);
+    req.tv_nsec = (long)((us % 1000000ULL) * 1000ULL);
+    while (nanosleep(&req, &rem) != 0 && errno == EINTR) {
+        req = rem;
+    }
 }
 
 static uint64_t clock_ns(clockid_t cid)
@@ -259,16 +277,6 @@ static int ensure_dir(const char *path)
     return mkdir(path, 0755);
 }
 
-static void prefault_ring_pages(void *map, size_t len)
-{
-    long page_sz = sysconf(_SC_PAGESIZE);
-    size_t step = (page_sz > 0) ? (size_t)page_sz : 4096U;
-    volatile uint8_t *p = (volatile uint8_t *)map;
-    for (size_t off = 0; off < len; off += step) {
-        p[off] = 0;
-    }
-}
-
 static struct sb_trace_ctrl *open_or_create_ctrl(const char *trace_dir, int *fd_out)
 {
     char path[PATH_MAX];
@@ -320,87 +328,215 @@ static struct sb_trace_ctrl *open_or_create_ctrl(const char *trace_dir, int *fd_
     return ctrl;
 }
 
-static bool init_ring_writer(struct ring_writer *rw,
-                             const char *trace_dir,
-                             uint32_t pid,
-                             uint32_t ifindex,
-                             uint32_t hw_rx_ts,
-                             uint32_t ring_mb,
-                             const char *driver_name)
+static int pwrite_all(int fd, const void *buf, size_t len, off_t off)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t w = pwrite(fd, p + done, len - done, off + (off_t)done);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return errno ? errno : EIO;
+        }
+        if (w == 0)
+            return EIO;
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+static bool init_ring_file(struct ring_file_writer *rw,
+                           const char *trace_dir,
+                           uint32_t pid,
+                           uint32_t ifindex,
+                           uint32_t hw_rx_ts,
+                           const char *driver_name)
 {
     char path[PATH_MAX];
     int n = snprintf(path, sizeof(path), "%s/ebpf_%u.ring", trace_dir, pid);
     if (n < 0 || (size_t)n >= sizeof(path))
         return false;
 
-    uint64_t capacity = ((uint64_t)ring_mb * 1024ULL * 1024ULL) / sizeof(union sb_trace_rec);
-    if (capacity == 0)
-        capacity = 1024;
-    size_t map_size = sizeof(struct sb_ring_header) + (size_t)capacity * sizeof(union sb_trace_rec);
-
     int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         fprintf(stderr, "stackbench-ebpf-trace: open(%s) failed: %s\n", path, strerror(errno));
         return false;
     }
-    if (ftruncate(fd, (off_t)map_size) != 0) {
-        fprintf(stderr, "stackbench-ebpf-trace: ftruncate(%s, %zu) failed: %s\n",
-                path, map_size, strerror(errno));
-        close(fd);
-        return false;
-    }
-    (void)posix_fallocate(fd, 0, (off_t)map_size);
 
-    void *mem = mmap(NULL, map_size, PROT_READ | PROT_WRITE,
-                     MAP_SHARED | MAP_POPULATE, fd, 0);
-    if (mem == MAP_FAILED) {
-        mem = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    }
-    if (mem == MAP_FAILED) {
-        fprintf(stderr, "stackbench-ebpf-trace: mmap(%s) failed: %s\n", path, strerror(errno));
-        close(fd);
-        return false;
-    }
-
-    prefault_ring_pages(mem, map_size);
-
-    struct sb_ring_header *hdr = (struct sb_ring_header *)mem;
-    memset(hdr, 0, sizeof(*hdr));
-    hdr->version = SB_RING_VERSION;
-    hdr->kind = SB_RING_EBPF;
-    hdr->pid = pid;
-    hdr->tid = (uint32_t)syscall(SYS_gettid);
-    hdr->port_or_worker = ifindex;
-    hdr->queue_id = 0;
-    hdr->hw_rx_ts = hw_rx_ts;
-    hdr->capacity = capacity;
-    hdr->write_idx = 0;
-    hdr->dropped = 0;
-    hdr->tsc_hz_hint = 0;
+    memset(&rw->hdr, 0, sizeof(rw->hdr));
+    rw->hdr.magic = SB_RING_MAGIC;
+    rw->hdr.version = SB_RING_VERSION;
+    rw->hdr.kind = SB_RING_EBPF;
+    rw->hdr.pid = pid;
+    rw->hdr.tid = (uint32_t)syscall(SYS_gettid);
+    rw->hdr.port_or_worker = ifindex;
+    rw->hdr.queue_id = 0;
+    rw->hdr.hw_rx_ts = hw_rx_ts;
+    rw->hdr.capacity = 0;
+    rw->hdr.write_idx = 0;
+    rw->hdr.dropped = 0;
+    rw->hdr.tsc_hz_hint = 0;
     if (driver_name && driver_name[0] != '\0') {
-        snprintf(hdr->driver_name, sizeof(hdr->driver_name), "%s", driver_name);
+        snprintf(rw->hdr.driver_name, sizeof(rw->hdr.driver_name), "%s", driver_name);
     }
-    __atomic_store_n(&hdr->magic, SB_RING_MAGIC, __ATOMIC_RELEASE);
+
+    int err = pwrite_all(fd, &rw->hdr, sizeof(rw->hdr), 0);
+    if (err != 0) {
+        fprintf(stderr, "stackbench-ebpf-trace: write header to %s failed: %s\n",
+                path, strerror(err));
+        close(fd);
+        return false;
+    }
 
     rw->fd = fd;
-    rw->map_size = map_size;
-    rw->hdr = hdr;
-    rw->recs = (union sb_trace_rec *)((uint8_t *)mem + sizeof(struct sb_ring_header));
+    rw->write_idx = 0;
+    rw->capacity = 0;
     return true;
 }
 
-static int handle_rb_event(void *ctx, void *data, size_t data_sz)
-{
-    struct ring_writer *rw = (struct ring_writer *)ctx;
-    if (data_sz < sizeof(union sb_trace_rec))
-        return 0;
+struct flush_buf_ctx {
+    struct ring_file_writer *rw;
+    union sb_trace_rec *buf;
+    size_t count;
+    int err;
+};
 
-    uint64_t idx = rw->hdr->write_idx;
-    if (idx < rw->hdr->capacity) {
-        memcpy(&rw->recs[idx], data, sizeof(union sb_trace_rec));
-        __atomic_store_n(&rw->hdr->write_idx, idx + 1ULL, __ATOMIC_RELEASE);
-    } else {
-        __atomic_add_fetch(&rw->hdr->dropped, 1ULL, __ATOMIC_RELAXED);
+static void flush_buf_drain(struct flush_buf_ctx *fb)
+{
+    if (fb->count == 0 || fb->err != 0)
+        return;
+    off_t off = (off_t)(sizeof(struct sb_ring_header) +
+                        fb->rw->write_idx * sizeof(union sb_trace_rec));
+    int err = pwrite_all(fb->rw->fd, fb->buf, fb->count * sizeof(union sb_trace_rec), off);
+    if (err != 0) {
+        fb->err = err;
+        return;
+    }
+    fb->rw->write_idx += fb->count;
+    fb->count = 0;
+}
+
+static void flush_buf_push(struct flush_buf_ctx *fb, const union sb_trace_rec *rec)
+{
+    if (fb->err != 0)
+        return;
+    fb->buf[fb->count++] = *rec;
+    if (fb->count == FLUSH_BATCH_RECS)
+        flush_buf_drain(fb);
+}
+
+static void flush_emit_record(struct flush_buf_ctx *fb, const union sb_trace_rec *rec)
+{
+    if (rec->type == 0)
+        return;
+
+    if (rec->type == SB_REC_EBPF_SCHED &&
+        (rec->ebpf_sched.subtype == SB_SCHED_IRQ_SPAN ||
+         rec->ebpf_sched.subtype == SB_SCHED_SOFTIRQ_SPAN)) {
+        bool is_irq = (rec->ebpf_sched.subtype == SB_SCHED_IRQ_SPAN);
+        union sb_trace_rec entry_rec;
+        union sb_trace_rec exit_rec;
+
+        memset(&entry_rec, 0, sizeof(entry_rec));
+        entry_rec.ebpf_sched.type = SB_REC_EBPF_SCHED;
+        entry_rec.ebpf_sched.subtype = is_irq ? SB_SCHED_IRQ_ENTRY : SB_SCHED_SOFTIRQ_ENTRY;
+        entry_rec.ebpf_sched.cpu = rec->ebpf_sched.cpu;
+        entry_rec.ebpf_sched.tid = 0U;
+        entry_rec.ebpf_sched.mono_ns = rec->ebpf_sched.prev_state; /* enter_ns */
+        entry_rec.ebpf_sched.prev_pid = rec->ebpf_sched.prev_pid;  /* irq/softirq vec */
+
+        memset(&exit_rec, 0, sizeof(exit_rec));
+        exit_rec.ebpf_sched.type = SB_REC_EBPF_SCHED;
+        exit_rec.ebpf_sched.subtype = is_irq ? SB_SCHED_IRQ_EXIT : SB_SCHED_SOFTIRQ_EXIT;
+        exit_rec.ebpf_sched.cpu = rec->ebpf_sched.cpu;
+        exit_rec.ebpf_sched.tid = 0U;
+        exit_rec.ebpf_sched.mono_ns = rec->ebpf_sched.mono_ns;    /* exit_ns */
+        exit_rec.ebpf_sched.prev_pid = rec->ebpf_sched.prev_pid;  /* irq/softirq vec */
+
+        flush_buf_push(fb, &entry_rec);
+        flush_buf_push(fb, &exit_rec);
+        return;
+    }
+
+    flush_buf_push(fb, rec);
+}
+
+static int flush_ebpf_logs(struct ring_file_writer *rw,
+                           struct collector_bpf *skel,
+                           const union sb_trace_rec *log_recs,
+                           uint64_t log_total_slots,
+                           const union sb_trace_rec *isn_recs,
+                           uint32_t n_parts,
+                           uint32_t *last_isn_flushed,
+                           uint64_t *total_log_dropped)
+{
+    union sb_trace_rec *staging = malloc(FLUSH_BATCH_RECS * sizeof(union sb_trace_rec));
+    if (!staging)
+        return ENOMEM;
+
+    struct flush_buf_ctx fb = {
+        .rw = rw,
+        .buf = staging,
+        .count = 0,
+        .err = 0,
+    };
+
+    /* 1. Flush new CONN_ISN entries from dedicated isn_map */
+    uint32_t cur_isn = __atomic_load_n(&skel->bss->g_isn_write_idx, __ATOMIC_ACQUIRE);
+    if (cur_isn > SB_ISN_MAP_CAP)
+        cur_isn = SB_ISN_MAP_CAP;
+
+    uint32_t isn_i = *last_isn_flushed;
+    for (; isn_i < cur_isn; isn_i++) {
+        uint8_t rtype = __atomic_load_n(&isn_recs[isn_i].type, __ATOMIC_ACQUIRE);
+        if (rtype == 0)
+            break; /* concurrent cold-path writer still populating this slot */
+        flush_emit_record(&fb, &isn_recs[isn_i]);
+        if (fb.err != 0)
+            break;
+    }
+    if (fb.err == 0)
+        *last_isn_flushed = isn_i;
+
+    /* 2. Flush all per-CPU log_map partitions (expanding IRQ/SOFTIRQ spans) */
+    for (uint32_t p = 0; p < n_parts && fb.err == 0; p++) {
+        uint32_t base = skel->bss->g_log_parts[p].base;
+        uint32_t cap = skel->bss->g_log_parts[p].cap;
+        uint32_t used = __atomic_load_n(&skel->bss->g_log_parts[p].write_idx, __ATOMIC_ACQUIRE);
+        uint32_t dropped = __atomic_load_n(&skel->bss->g_log_parts[p].dropped, __ATOMIC_ACQUIRE);
+
+        if (used > cap)
+            used = cap;
+        if ((uint64_t)base + (uint64_t)used > log_total_slots) {
+            used = (base < log_total_slots) ? (uint32_t)(log_total_slots - base) : 0U;
+        }
+
+        for (uint32_t j = 0; j < used && fb.err == 0; j++) {
+            flush_emit_record(&fb, &log_recs[base + j]);
+        }
+
+        *total_log_dropped += (uint64_t)dropped;
+        skel->bss->g_log_parts[p].write_idx = 0U;
+        skel->bss->g_log_parts[p].dropped = 0U;
+    }
+
+    flush_buf_drain(&fb);
+    free(staging);
+
+    if (fb.err != 0) {
+        fprintf(stderr, "stackbench-ebpf-trace: flush write error: %s\n", strerror(fb.err));
+        return fb.err;
+    }
+
+    rw->capacity = rw->write_idx;
+    rw->hdr.capacity = rw->capacity;
+    rw->hdr.write_idx = rw->write_idx;
+    rw->hdr.dropped = 0ULL;
+    int hdr_err = pwrite_all(rw->fd, &rw->hdr, sizeof(rw->hdr), 0);
+    if (hdr_err != 0) {
+        fprintf(stderr, "stackbench-ebpf-trace: header update failed: %s\n", strerror(hdr_err));
+        return hdr_err;
     }
     return 0;
 }
@@ -462,7 +598,8 @@ static void probe_nic_hw_ts(const char *iface, struct nic_probe_state *st)
     snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", iface);
     ifr.ifr_data = (char *)&ts_info;
     if (ioctl(sock, SIOCETHTOOL, &ifr) != 0) {
-        fprintf(stderr, "stackbench-ebpf-trace: ETHTOOL_GET_TS_INFO on %s failed (%s); hw_rx_ts=0\n",
+        fprintf(stderr,
+                "stackbench-ebpf-trace: ETHTOOL_GET_TS_INFO on %s failed (%s); hw_rx_ts=false\n",
                 iface, strerror(errno));
         close(sock);
         return;
@@ -476,7 +613,7 @@ static void probe_nic_hw_ts(const char *iface, struct nic_probe_state *st)
     if (!has_rx_hw || !has_filter_all || !has_phc) {
         fprintf(stderr,
                 "stackbench-ebpf-trace: NIC %s (driver=%s) lacks full HW RX timestamping "
-                "(rx_hw=%d filter_all=%d phc=%d); continuing with hw_rx_ts=0\n",
+                "(rx_hw=%d filter_all=%d phc=%d); continuing with hw_rx_ts=false\n",
                 iface, st->driver_name[0] ? st->driver_name : "unknown",
                 has_rx_hw ? 1 : 0, has_filter_all ? 1 : 0, ts_info.phc_index);
         close(sock);
@@ -501,7 +638,7 @@ static void probe_nic_hw_ts(const char *iface, struct nic_probe_state *st)
     if (ioctl(sock, SIOCSHWTSTAMP, &ifr) != 0) {
         fprintf(stderr,
                 "stackbench-ebpf-trace: SIOCSHWTSTAMP(HWTSTAMP_FILTER_ALL) on %s failed (%s); "
-                "continuing with hw_rx_ts=0\n",
+                "continuing with hw_rx_ts=false\n",
                 iface, strerror(errno));
         close(sock);
         return;
@@ -514,9 +651,8 @@ static void probe_nic_hw_ts(const char *iface, struct nic_probe_state *st)
     st->ptp_fd = open(ptp_path, O_RDONLY);
     if (st->ptp_fd < 0) {
         fprintf(stderr,
-                "stackbench-ebpf-trace: open(%s) failed (%s); restoring HWTSTAMP and hw_rx_ts=0\n",
+                "stackbench-ebpf-trace: open(%s) failed (%s); restoring HWTSTAMP and hw_rx_ts=false\n",
                 ptp_path, strerror(errno));
-        /* Restore immediately */
         struct hwtstamp_config restore = st->saved_hwtstamp;
         if (!st->has_saved_hwtstamp) {
             memset(&restore, 0, sizeof(restore));
@@ -583,6 +719,43 @@ static void write_json_escaped(FILE *fp, const char *s)
     fputc('"', fp);
 }
 
+static void clear_cpulist_from_set(const char *spec, cpu_set_t *mask, bool *changed)
+{
+    if (!spec)
+        return;
+    const char *p = spec;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+            p++;
+        if (*p == '\0')
+            break;
+        char *end = NULL;
+        unsigned long a = strtoul(p, &end, 10);
+        if (end == p)
+            break;
+        unsigned long b = a;
+        if (*end == '-') {
+            p = end + 1;
+            b = strtoul(p, &end, 10);
+            if (end == p || b < a)
+                break;
+        }
+        for (unsigned long c = a; c <= b && c < (unsigned long)CPU_SETSIZE; c++) {
+            if (CPU_ISSET((int)c, mask)) {
+                CPU_CLR((int)c, mask);
+                *changed = true;
+            }
+        }
+        while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')
+            end++;
+        if (*end == ',') {
+            p = end + 1;
+        } else {
+            break;
+        }
+    }
+}
+
 static void exclude_monitored_cpus(const struct sb_ebpf_cfg *cfg)
 {
     if (!cfg || !cfg->filter_cpus)
@@ -599,35 +772,131 @@ static void exclude_monitored_cpus(const struct sb_ebpf_cfg *cfg)
         limit = (unsigned int)CPU_SETSIZE;
 
     for (unsigned int cpu = 0; cpu < limit; cpu++) {
-        if (((cfg->cpu_mask[cpu >> 6] >> (cpu & 63U)) & 1ULL) && CPU_ISSET((int)cpu, &mask)) {
+        if (!((cfg->cpu_mask[cpu >> 6] >> (cpu & 63U)) & 1ULL))
+            continue;
+
+        if (CPU_ISSET((int)cpu, &mask)) {
             CPU_CLR((int)cpu, &mask);
             changed = true;
         }
+
+        /* Also exclude all SMT siblings of each monitored CPU. */
+        char sib_path[128];
+        snprintf(sib_path, sizeof(sib_path),
+                 "/sys/devices/system/cpu/cpu%u/topology/thread_siblings_list", cpu);
+        int sfd = open(sib_path, O_RDONLY);
+        if (sfd >= 0) {
+            char buf[256];
+            ssize_t r = read(sfd, buf, sizeof(buf) - 1);
+            close(sfd);
+            if (r > 0) {
+                buf[r] = '\0';
+                clear_cpulist_from_set(buf, &mask, &changed);
+            }
+        }
     }
+
     if (changed && CPU_COUNT(&mask) > 0) {
         (void)sched_setaffinity(0, sizeof(mask), &mask);
     }
 }
 
-static uint32_t sync_mux_target_tids(const char *trace_dir, struct collector_bpf *skel)
+static uint32_t configure_log_partitions(struct collector_bpf *skel,
+                                         const struct sb_ebpf_cfg *cfg,
+                                         uint64_t total_slots)
+{
+    memset((void *)skel->bss->g_cpu_to_part, 0, sizeof(skel->bss->g_cpu_to_part));
+    memset((void *)skel->bss->g_log_parts, 0, sizeof(skel->bss->g_log_parts));
+
+    if (cfg->filter_cpus) {
+        uint32_t mon_cpus[SB_MAX_CPUS];
+        bool is_monitored[SB_MAX_CPUS];
+        memset(is_monitored, 0, sizeof(is_monitored));
+        uint32_t k = 0U;
+
+        for (uint32_t c = 0; c < SB_MAX_CPUS; c++) {
+            if ((cfg->cpu_mask[c >> 6] >> (c & 63U)) & 1ULL) {
+                mon_cpus[k++] = c;
+                is_monitored[c] = true;
+            }
+        }
+
+        if (k >= 1U && k < SB_MAX_LOG_PARTS) {
+            uint64_t mon_total = (total_slots * 9ULL) / 10ULL;
+            uint32_t per_cpu = (uint32_t)(mon_total / (uint64_t)k);
+            uint32_t offset = 0U;
+
+            for (uint32_t i = 0; i < k; i++) {
+                uint32_t cpu = mon_cpus[i];
+                skel->bss->g_cpu_to_part[cpu] = (uint8_t)i;
+                skel->bss->g_log_parts[i].base = offset;
+                skel->bss->g_log_parts[i].cap = per_cpu;
+                skel->bss->g_log_parts[i].write_idx = 0U;
+                skel->bss->g_log_parts[i].dropped = 0U;
+                offset += per_cpu;
+            }
+
+            uint32_t fallback_part = k;
+            for (uint32_t c = 0; c < SB_MAX_CPUS; c++) {
+                if (!is_monitored[c])
+                    skel->bss->g_cpu_to_part[c] = (uint8_t)fallback_part;
+            }
+            skel->bss->g_log_parts[fallback_part].base = offset;
+            skel->bss->g_log_parts[fallback_part].cap = (uint32_t)(total_slots - (uint64_t)offset);
+            skel->bss->g_log_parts[fallback_part].write_idx = 0U;
+            skel->bss->g_log_parts[fallback_part].dropped = 0U;
+            return k + 1U;
+        }
+    }
+
+    long ncpus_l = sysconf(_SC_NPROCESSORS_CONF);
+    uint32_t n_parts = (ncpus_l > 0) ? (uint32_t)ncpus_l : 1U;
+    if (n_parts > SB_MAX_LOG_PARTS)
+        n_parts = SB_MAX_LOG_PARTS;
+
+    uint32_t per_part = (uint32_t)(total_slots / (uint64_t)n_parts);
+    uint32_t rem = (uint32_t)(total_slots % (uint64_t)n_parts);
+    uint32_t offset = 0U;
+
+    for (uint32_t i = 0; i < n_parts; i++) {
+        uint32_t cap = per_part + (i < rem ? 1U : 0U);
+        skel->bss->g_log_parts[i].base = offset;
+        skel->bss->g_log_parts[i].cap = cap;
+        skel->bss->g_log_parts[i].write_idx = 0U;
+        skel->bss->g_log_parts[i].dropped = 0U;
+        offset += cap;
+    }
+    for (uint32_t c = 0; c < SB_MAX_CPUS; c++) {
+        skel->bss->g_cpu_to_part[c] = (uint8_t)(c % n_parts);
+    }
+    return n_parts;
+}
+
+static int sync_mux_target_tids(const char *trace_dir, struct collector_bpf *skel)
 {
     if (!trace_dir || !skel || !skel->bss)
-        return 0U;
+        return -1;
 
     DIR *dir = opendir(trace_dir);
-    if (!dir)
-        return 0U;
+    if (!dir) {
+        fprintf(stderr, "stackbench-ebpf-trace: opendir(%s) failed: %s\n",
+                trace_dir, strerror(errno));
+        return -1;
+    }
 
     uint32_t tids[1024];
     uint32_t n_tids = 0U;
+    uint32_t mux_files_seen = 0U;
     struct dirent *ent;
 
-    while ((ent = readdir(dir)) != NULL && n_tids < 1024U) {
+    while ((ent = readdir(dir)) != NULL) {
         const char *name = ent->d_name;
         size_t len = strlen(name);
         if (len <= 9U || strncmp(name, "mux_", 4) != 0 ||
             strcmp(name + len - 5U, ".ring") != 0)
             continue;
+
+        mux_files_seen++;
 
         char path[PATH_MAX];
         int n = snprintf(path, sizeof(path), "%s/%s", trace_dir, name);
@@ -655,28 +924,37 @@ static uint32_t sync_mux_target_tids(const char *trace_dir, struct collector_bpf
                 break;
             }
         }
-        if (!dup)
+        if (!dup && n_tids < 1024U)
             tids[n_tids++] = hdr.tid;
     }
     closedir(dir);
 
+    if (mux_files_seen > 0U && n_tids == 0U) {
+        fprintf(stderr,
+                "stackbench-ebpf-trace: found %u mux_*.ring file(s) in %s but 0 valid TIDs "
+                "(corrupt header or tid==0); refusing unfiltered fallback\n",
+                mux_files_seen, trace_dir);
+        return -1;
+    }
+
     if (n_tids == 0U) {
         skel->bss->g_single_target_tid = 0U;
+        __atomic_store_n(&skel->bss->g_single_target_flags, 0U, __ATOMIC_RELEASE);
         __atomic_store_n(&skel->bss->g_target_tid_count, 0U, __ATOMIC_RELEASE);
-        return 0U;
+        return 0;
     }
 
     if (n_tids == 1U) {
         skel->bss->g_single_target_tid = tids[0];
+        __atomic_store_n(&skel->bss->g_single_target_flags, 0U, __ATOMIC_RELEASE);
         __atomic_store_n(&skel->bss->g_target_tid_count, 1U, __ATOMIC_RELEASE);
-        return 1U;
+        return 1;
     }
 
     int map_fd = bpf_map__fd(skel->maps.target_tid_map);
     if (map_fd < 0) {
-        skel->bss->g_single_target_tid = 0U;
-        __atomic_store_n(&skel->bss->g_target_tid_count, 0U, __ATOMIC_RELEASE);
-        return 0U;
+        fprintf(stderr, "stackbench-ebpf-trace: target_tid_map fd invalid\n");
+        return -1;
     }
 
     /* Clear any stale entries from an earlier pulse before populating. */
@@ -686,24 +964,42 @@ static uint32_t sync_mux_target_tids(const char *trace_dir, struct collector_bpf
         (void)bpf_map_delete_elem(map_fd, &cur_key);
     }
 
-    uint8_t one = 1U;
+    uint32_t val = 1U; /* bit0=tracked; bits 1|2 cleared for fresh window */
     uint32_t inserted = 0U;
+    uint32_t last_tid = 0U;
     for (uint32_t i = 0; i < n_tids; i++) {
-        if (bpf_map_update_elem(map_fd, &tids[i], &one, BPF_ANY) == 0)
+        if (bpf_map_update_elem(map_fd, &tids[i], &val, BPF_ANY) == 0) {
             inserted++;
+            last_tid = tids[i];
+        }
+    }
+
+    if (inserted == 0U) {
+        fprintf(stderr,
+                "stackbench-ebpf-trace: failed to insert any target TIDs into target_tid_map\n");
+        return -1;
+    }
+    if (inserted == 1U) {
+        skel->bss->g_single_target_tid = last_tid;
+        __atomic_store_n(&skel->bss->g_single_target_flags, 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&skel->bss->g_target_tid_count, 1U, __ATOMIC_RELEASE);
+        return 1;
     }
 
     skel->bss->g_single_target_tid = 0U;
+    __atomic_store_n(&skel->bss->g_single_target_flags, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&skel->bss->g_target_tid_count, inserted, __ATOMIC_RELEASE);
-    return inserted;
+    return (int)inserted;
 }
 
 static void write_ebpf_meta_json(const char *trace_dir,
                                  const char *mode,
                                  uint32_t pid,
                                  const struct nic_probe_state *nic,
-                                 const struct ring_writer *rw,
+                                 const struct ring_file_writer *rw,
                                  uint32_t target_tid_count,
+                                 uint64_t bpf_dropped,
+                                 bool sw_rx_ts,
                                  int64_t mono_minus_rt_ns,
                                  const struct phc_sync_sample *samples,
                                  size_t n_samples)
@@ -733,11 +1029,11 @@ static void write_ebpf_meta_json(const char *trace_dir,
     fprintf(fp, ",\n");
     fprintf(fp, "  \"phc_index\": %d,\n", nic->phc_index);
     fprintf(fp, "  \"hw_rx_ts\": %s,\n", nic->hw_rx_ts ? "true" : "false");
+    fprintf(fp, "  \"sw_rx_ts\": %s,\n", sw_rx_ts ? "true" : "false");
     fprintf(fp, "  \"mono_minus_realtime_ns\": %lld,\n", (long long)mono_minus_rt_ns);
-    fprintf(fp, "  \"records_written\": %llu,\n",
-            (unsigned long long)(rw->hdr ? rw->hdr->write_idx : 0ULL));
-    fprintf(fp, "  \"dropped\": %llu,\n",
-            (unsigned long long)(rw->hdr ? rw->hdr->dropped : 0ULL));
+    fprintf(fp, "  \"records_written\": %llu,\n", (unsigned long long)rw->write_idx);
+    fprintf(fp, "  \"dropped\": %llu,\n", (unsigned long long)rw->hdr.dropped);
+    fprintf(fp, "  \"bpf_dropped\": %llu,\n", (unsigned long long)bpf_dropped);
     fprintf(fp, "  \"target_tid_count\": %u,\n", target_tid_count);
     fprintf(fp, "  \"phc_sync\": [\n");
     for (size_t i = 0; i < n_samples; i++) {
@@ -759,9 +1055,14 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
             "Usage: %s --trace-dir <dir> --mode <linux|dpdk|afpacket> "
-            "[--iface <dev>] [--cpus <list>] [--srv-port <port>] [--ring-mb <N>]\n",
+            "[--iface <dev>] [--cpus <list>] [--srv-port <port>] "
+            "[--ebpf-ring-mb <N>] [--ring-mb <N>]\n",
             prog);
 }
+
+enum {
+    OPT_EBPF_RING_MB = 256,
+};
 
 int main(int argc, char **argv)
 {
@@ -770,16 +1071,17 @@ int main(int argc, char **argv)
     const char *iface = NULL;
     const char *cpus_spec = NULL;
     uint32_t srv_port = 0;
-    uint32_t ring_mb = DEFAULT_RING_MB;
+    uint32_t ebpf_ring_mb = DEFAULT_EBPF_RING_MB;
 
     static const struct option long_opts[] = {
-        { "trace-dir", required_argument, NULL, 'd' },
-        { "mode",      required_argument, NULL, 'm' },
-        { "iface",     required_argument, NULL, 'i' },
-        { "cpus",      required_argument, NULL, 'c' },
-        { "srv-port",  required_argument, NULL, 'p' },
-        { "ring-mb",   required_argument, NULL, 'r' },
-        { "help",      no_argument,       NULL, 'h' },
+        { "trace-dir",    required_argument, NULL, 'd' },
+        { "mode",         required_argument, NULL, 'm' },
+        { "iface",        required_argument, NULL, 'i' },
+        { "cpus",         required_argument, NULL, 'c' },
+        { "srv-port",     required_argument, NULL, 'p' },
+        { "ring-mb",      required_argument, NULL, 'r' },
+        { "ebpf-ring-mb", required_argument, NULL, OPT_EBPF_RING_MB },
+        { "help",         no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
 
@@ -808,12 +1110,21 @@ int main(int argc, char **argv)
             break;
         }
         case 'r': {
+            /* Accepted for CLI compatibility; ebpf_<pid>.ring is dynamically sized on flush. */
             unsigned long v = strtoul(optarg, NULL, 10);
             if (v == 0 || v > 4096UL) {
                 fprintf(stderr, "Invalid --ring-mb: %s\n", optarg);
                 return 2;
             }
-            ring_mb = (uint32_t)v;
+            break;
+        }
+        case OPT_EBPF_RING_MB: {
+            unsigned long v = strtoul(optarg, NULL, 10);
+            if (v == 0 || v > 4096UL) {
+                fprintf(stderr, "Invalid --ebpf-ring-mb: %s\n", optarg);
+                return 2;
+            }
+            ebpf_ring_mb = (uint32_t)v;
             break;
         }
         case 'h':
@@ -862,24 +1173,49 @@ int main(int argc, char **argv)
         probe_nic_hw_ts(iface, &nic);
         cfg.target_ifindex = nic.ifindex;
     }
+    cfg.hw_rx_ts = nic.hw_rx_ts ? 1U : 0U;
+
+    /* Enable kernel RX software timestamps (skb->tstamp) in linux mode when no NIC HW RX TS */
+    int sw_ts_sock = -1;
+    bool sw_rx_ts = false;
+    if (linux_mode && !nic.hw_rx_ts) {
+        sw_ts_sock = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sw_ts_sock >= 0) {
+            int ts_flags = SOF_TIMESTAMPING_RX_SOFTWARE;
+            if (setsockopt(sw_ts_sock, SOL_SOCKET, SO_TIMESTAMPING,
+                           &ts_flags, sizeof(ts_flags)) == 0) {
+                sw_rx_ts = true;
+            } else {
+                fprintf(stderr,
+                        "stackbench-ebpf-trace: warning: setsockopt(SO_TIMESTAMPING, "
+                        "SOF_TIMESTAMPING_RX_SOFTWARE) failed: %s\n", strerror(errno));
+                close(sw_ts_sock);
+                sw_ts_sock = -1;
+            }
+        }
+    }
 
     int ctrl_fd = -1;
     struct sb_trace_ctrl *ctrl = open_or_create_ctrl(trace_dir, &ctrl_fd);
     if (!ctrl) {
         fprintf(stderr, "stackbench-ebpf-trace: failed to open ctrl in %s: %s\n",
                 trace_dir, strerror(errno));
+        if (sw_ts_sock >= 0)
+            close(sw_ts_sock);
         restore_nic_hw_ts(&nic);
         return 1;
     }
 
     uint32_t pid = (uint32_t)getpid();
-    struct ring_writer rw;
+    struct ring_file_writer rw;
     memset(&rw, 0, sizeof(rw));
     rw.fd = -1;
-    if (!init_ring_writer(&rw, trace_dir, pid, nic.ifindex, nic.hw_rx_ts ? 1U : 0U,
-                          ring_mb, nic.driver_name)) {
+    if (!init_ring_file(&rw, trace_dir, pid, nic.ifindex, nic.hw_rx_ts ? 1U : 0U,
+                        nic.driver_name)) {
         munmap(ctrl, sizeof(*ctrl));
         close(ctrl_fd);
+        if (sw_ts_sock >= 0)
+            close(sw_ts_sock);
         restore_nic_hw_ts(&nic);
         return 1;
     }
@@ -890,10 +1226,21 @@ int main(int argc, char **argv)
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
+    uint64_t total_slots = ((uint64_t)ebpf_ring_mb * 1024ULL * 1024ULL) / sizeof(union sb_trace_rec);
+    total_slots &= ~63ULL;
+    if (total_slots < 64ULL)
+        total_slots = 64ULL;
+
     struct collector_bpf *skel = collector_bpf__open();
     if (!skel) {
         fprintf(stderr, "stackbench-ebpf-trace: collector_bpf__open() failed\n");
         goto err_ring;
+    }
+
+    if (bpf_map__set_max_entries(skel->maps.log_map, (uint32_t)total_slots) != 0) {
+        fprintf(stderr, "stackbench-ebpf-trace: bpf_map__set_max_entries(log_map, %llu) failed\n",
+                (unsigned long long)total_slots);
+        goto err_skel;
     }
 
     if (linux_mode) {
@@ -923,6 +1270,10 @@ int main(int argc, char **argv)
             fprintf(stderr, "stackbench-ebpf-trace: collector_bpf__open() fallback failed\n");
             goto err_ring;
         }
+        if (bpf_map__set_max_entries(skel->maps.log_map, (uint32_t)total_slots) != 0) {
+            fprintf(stderr, "stackbench-ebpf-trace: fallback set_max_entries failed\n");
+            goto err_skel;
+        }
         bpf_program__set_autoload(skel->progs.handle_netif_receive_skb, false);
         bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv, false);
         err = collector_bpf__load(skel);
@@ -942,17 +1293,39 @@ int main(int argc, char **argv)
     skel->bss->g_capture_syn = afpacket_mode ? 1U : 0U;
     skel->bss->g_target_tid_count = 0U;
     skel->bss->g_single_target_tid = 0U;
+    skel->bss->g_single_target_flags = 0U;
+    skel->bss->g_isn_write_idx = 0U;
+    skel->bss->g_isn_dropped = 0U;
+    memset((void *)skel->bss->g_cpu_sched, 0, sizeof(skel->bss->g_cpu_sched));
+
+    uint32_t n_parts = configure_log_partitions(skel, &cfg, total_slots);
+
+    size_t log_map_bytes = (size_t)total_slots * sizeof(union sb_trace_rec);
+    int log_map_fd = bpf_map__fd(skel->maps.log_map);
+    void *log_map_mem = mmap(NULL, log_map_bytes, PROT_READ, MAP_SHARED, log_map_fd, 0);
+    if (log_map_mem == MAP_FAILED) {
+        fprintf(stderr, "stackbench-ebpf-trace: mmap(log_map, %zu bytes) failed: %s\n",
+                log_map_bytes, strerror(errno));
+        goto err_skel;
+    }
+    const union sb_trace_rec *log_recs = (const union sb_trace_rec *)log_map_mem;
+
+    size_t isn_map_bytes = (size_t)SB_ISN_MAP_CAP * sizeof(union sb_trace_rec);
+    int isn_map_fd = bpf_map__fd(skel->maps.isn_map);
+    void *isn_map_mem = mmap(NULL, isn_map_bytes, PROT_READ, MAP_SHARED, isn_map_fd, 0);
+    if (isn_map_mem == MAP_FAILED) {
+        fprintf(stderr, "stackbench-ebpf-trace: mmap(isn_map, %zu bytes) failed: %s\n",
+                isn_map_bytes, strerror(errno));
+        munmap(log_map_mem, log_map_bytes);
+        goto err_skel;
+    }
+    const union sb_trace_rec *isn_recs = (const union sb_trace_rec *)isn_map_mem;
 
     err = collector_bpf__attach(skel);
     if (err != 0) {
         fprintf(stderr, "stackbench-ebpf-trace: collector_bpf__attach() failed: %d\n", err);
-        goto err_skel;
-    }
-
-    struct ring_buffer *rb = ring_buffer__new(bpf_map__fd(skel->maps.rb),
-                                              handle_rb_event, &rw, NULL);
-    if (!rb) {
-        fprintf(stderr, "stackbench-ebpf-trace: ring_buffer__new() failed\n");
+        munmap(isn_map_mem, isn_map_bytes);
+        munmap(log_map_mem, log_map_bytes);
         goto err_skel;
     }
 
@@ -966,114 +1339,154 @@ int main(int argc, char **argv)
             n_phc_samples++;
     }
 
+    /* Register futex handshake state BEFORE writing initial ebpf_meta.json (readiness signal) */
+    __atomic_store_n(&ctrl->ebpf_req, SB_EBPF_REQ_INIT_SYN, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctrl->ebpf_ack, SB_EBPF_REQ_INIT_SYN, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctrl->ebpf_status, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctrl->collector_pid, pid, __ATOMIC_RELEASE);
+    g_ctrl_ptr = ctrl;
+
     uint32_t target_tid_count = 0U;
-    write_ebpf_meta_json(trace_dir, mode, pid, &nic, &rw, target_tid_count,
+    uint32_t last_isn_flushed = 0U;
+    uint64_t total_log_dropped = 0ULL;
+
+    write_ebpf_meta_json(trace_dir, mode, pid, &nic, &rw,
+                         target_tid_count, 0ULL, sw_rx_ts,
                          mono_minus_rt_ns, phc_samples, n_phc_samples);
 
-    uint32_t last_active = 0;
-    uint64_t close_deadline_ns = 0;
-    uint64_t last_phc_sample_ns = clock_ns(CLOCK_MONOTONIC);
+    /* Zero-wakeup futex control loop: sleeps silently during the entire active window */
+    uint32_t last_req = SB_EBPF_REQ_INIT_SYN;
+    bool window_active = false;
 
     while (!g_stop) {
-        uint32_t cur_active = __atomic_load_n(&ctrl->active, __ATOMIC_ACQUIRE) ? 1U : 0U;
-        uint64_t now_ns = clock_ns(CLOCK_MONOTONIC);
+        uint32_t cur_req = __atomic_load_n(&ctrl->ebpf_req, __ATOMIC_ACQUIRE);
+        if (cur_req & SB_EBPF_REQ_STOP_BIT)
+            break;
 
-        if (cur_active && !last_active) {
-            /* Window just opened: load mux worker TIDs before activating eBPF. */
-            close_deadline_ns = 0;
-            target_tid_count = sync_mux_target_tids(trace_dir, skel);
+        if (cur_req == last_req) {
+            (void)syscall(SYS_futex, &ctrl->ebpf_req, FUTEX_WAIT, last_req, NULL, NULL, 0);
+            continue;
+        }
+
+        if (cur_req == SB_EBPF_REQ_OPEN) {
+            last_req = cur_req;
+            int tids_rc = sync_mux_target_tids(trace_dir, skel);
+            if (tids_rc < 0) {
+                __atomic_store_n(&ctrl->ebpf_status, (uint32_t)EINVAL, __ATOMIC_RELEASE);
+                __atomic_store_n(&ctrl->ebpf_ack, SB_EBPF_REQ_OPEN, __ATOMIC_RELEASE);
+                (void)syscall(SYS_futex, &ctrl->ebpf_ack, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+                continue;
+            }
+            target_tid_count = (uint32_t)tids_rc;
+
+            memset((void *)skel->bss->g_cpu_sched, 0, sizeof(skel->bss->g_cpu_sched));
+            for (uint32_t p = 0; p < n_parts; p++) {
+                skel->bss->g_log_parts[p].write_idx = 0U;
+                skel->bss->g_log_parts[p].dropped = 0U;
+            }
+
+            if (nic.hw_rx_ts && phc_samples && n_phc_samples < MAX_PHC_SYNC_SAMPLES) {
+                if (sample_phc_sync(nic.ptp_fd, &phc_samples[n_phc_samples], &mono_minus_rt_ns))
+                    n_phc_samples++;
+            }
+
+            __atomic_store_n(&skel->bss->g_capture_syn, 0U, __ATOMIC_RELEASE);
             cfg.active = 1U;
             skel->bss->g_cfg.active = 1U;
             __atomic_store_n(&skel->bss->g_active, 1U, __ATOMIC_RELEASE);
-            last_active = 1U;
-            if (nic.hw_rx_ts && phc_samples && n_phc_samples < MAX_PHC_SYNC_SAMPLES) {
-                if (sample_phc_sync(nic.ptp_fd, &phc_samples[n_phc_samples], &mono_minus_rt_ns)) {
-                    n_phc_samples++;
-                    last_phc_sample_ns = clock_ns(CLOCK_MONOTONIC);
-                }
-            }
-        } else if (!cur_active && last_active) {
-            /* Brief 2 ms close grace so in-flight TX packets right at window close are captured. */
-            if (close_deadline_ns == 0) {
-                close_deadline_ns = now_ns + 2000000ULL;
-            } else if (now_ns >= close_deadline_ns) {
-                close_deadline_ns = 0;
+            window_active = true;
+
+            __atomic_store_n(&ctrl->ebpf_status, 0U, __ATOMIC_RELEASE);
+            __atomic_store_n(&ctrl->ebpf_ack, SB_EBPF_REQ_OPEN, __ATOMIC_RELEASE);
+            (void)syscall(SYS_futex, &ctrl->ebpf_ack, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+        } else if (cur_req == SB_EBPF_REQ_CLOSED) {
+            last_req = cur_req;
+            if (window_active) {
+                /* 2 ms TX close grace so in-flight TX packets right at window close are captured */
+                sleep_us(2000ULL);
                 __atomic_store_n(&skel->bss->g_active, 0U, __ATOMIC_RELEASE);
                 cfg.active = 0U;
                 skel->bss->g_cfg.active = 0U;
-                last_active = 0U;
-                if (nic.hw_rx_ts && phc_samples && n_phc_samples < MAX_PHC_SYNC_SAMPLES) {
-                    if (sample_phc_sync(nic.ptp_fd, &phc_samples[n_phc_samples], &mono_minus_rt_ns)) {
-                        n_phc_samples++;
-                        last_phc_sample_ns = clock_ns(CLOCK_MONOTONIC);
-                    }
-                }
+                window_active = false;
+                /* 500 us quiesce so any in-flight BPF handler finishes its slot write */
+                sleep_us(500ULL);
+            } else {
+                __atomic_store_n(&skel->bss->g_active, 0U, __ATOMIC_RELEASE);
+                cfg.active = 0U;
+                skel->bss->g_cfg.active = 0U;
             }
-        } else if (cur_active && last_active) {
-            close_deadline_ns = 0;
-            if (nic.hw_rx_ts && phc_samples && n_phc_samples < MAX_PHC_SYNC_SAMPLES &&
-                now_ns >= last_phc_sample_ns + 50000000ULL) { /* ~50 ms */
+
+            if (nic.hw_rx_ts && phc_samples && n_phc_samples < MAX_PHC_SYNC_SAMPLES) {
                 if (sample_phc_sync(nic.ptp_fd, &phc_samples[n_phc_samples], &mono_minus_rt_ns))
                     n_phc_samples++;
-                last_phc_sample_ns = now_ns;
             }
-        }
 
-        if (!last_active) {
-            /* While waiting for window open, poll ctrl every 200 us and drain any
-             * pre-window CONN_ISN records without arming kernel ringbuf wakeups. */
-            int rc = ring_buffer__consume(rb);
-            if (rc < 0 && rc != -EINTR) {
-                fprintf(stderr, "stackbench-ebpf-trace: ring_buffer__consume() error: %d\n", rc);
-                break;
-            }
-            struct timespec ts = { .tv_sec = 0, .tv_nsec = 200000L };
-            (void)nanosleep(&ts, NULL);
+            int flush_err = flush_ebpf_logs(&rw, skel, log_recs, total_slots, isn_recs,
+                                            n_parts, &last_isn_flushed, &total_log_dropped);
+            uint64_t bpf_dropped = total_log_dropped +
+                (uint64_t)__atomic_load_n(&skel->bss->g_isn_dropped, __ATOMIC_ACQUIRE);
+
+            write_ebpf_meta_json(trace_dir, mode, pid, &nic, &rw,
+                                 target_tid_count, bpf_dropped, sw_rx_ts,
+                                 mono_minus_rt_ns, phc_samples, n_phc_samples);
+
+            __atomic_store_n(&ctrl->ebpf_status, (uint32_t)(flush_err ? flush_err : 0), __ATOMIC_RELEASE);
+            __atomic_store_n(&ctrl->ebpf_ack, SB_EBPF_REQ_CLOSED, __ATOMIC_RELEASE);
+            (void)syscall(SYS_futex, &ctrl->ebpf_ack, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
         } else {
-            /* Active window: BPF submits with BPF_RB_NO_WAKEUP to prevent irq_work
-             * self-IPI storms on server CPUs; drain the 16 MiB ringbuf every 500 us. */
-            int rc = ring_buffer__consume(rb);
-            if (rc < 0 && rc != -EINTR) {
-                fprintf(stderr, "stackbench-ebpf-trace: ring_buffer__consume() error: %d\n", rc);
-                break;
-            }
-            struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000L };
-            (void)nanosleep(&ts, NULL);
+            last_req = cur_req;
         }
     }
 
-    /* Clean shutdown: pause BPF emission, drain remaining ringbuf, final PHC sync & metadata */
+    /* Clean shutdown: disarm BPF emission, quiesce, flush remaining records, final metadata */
+    bool was_armed = window_active ||
+                     (__atomic_load_n(&skel->bss->g_capture_syn, __ATOMIC_ACQUIRE) != 0U);
     __atomic_store_n(&skel->bss->g_active, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&skel->bss->g_capture_syn, 0U, __ATOMIC_RELEASE);
-    cfg.active = 0;
+    cfg.active = 0U;
     skel->bss->g_cfg.active = 0U;
-    (void)ring_buffer__consume(rb);
+    if (was_armed)
+        sleep_us(500ULL);
+
+    (void)flush_ebpf_logs(&rw, skel, log_recs, total_slots, isn_recs,
+                          n_parts, &last_isn_flushed, &total_log_dropped);
+    uint64_t final_bpf_dropped = total_log_dropped +
+        (uint64_t)__atomic_load_n(&skel->bss->g_isn_dropped, __ATOMIC_ACQUIRE);
 
     if (nic.hw_rx_ts && phc_samples && n_phc_samples < MAX_PHC_SYNC_SAMPLES) {
         if (sample_phc_sync(nic.ptp_fd, &phc_samples[n_phc_samples], &mono_minus_rt_ns))
             n_phc_samples++;
     }
 
-    write_ebpf_meta_json(trace_dir, mode, pid, &nic, &rw, target_tid_count,
+    write_ebpf_meta_json(trace_dir, mode, pid, &nic, &rw,
+                         target_tid_count, final_bpf_dropped, sw_rx_ts,
                          mono_minus_rt_ns, phc_samples, n_phc_samples);
 
+    uint32_t expected_pid = pid;
+    (void)__atomic_compare_exchange_n(&ctrl->collector_pid, &expected_pid, 0U,
+                                      false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    g_ctrl_ptr = NULL;
+
     free(phc_samples);
-    ring_buffer__free(rb);
+    munmap(isn_map_mem, isn_map_bytes);
+    munmap(log_map_mem, log_map_bytes);
     collector_bpf__destroy(skel);
-    munmap(rw.hdr, rw.map_size);
     close(rw.fd);
     munmap(ctrl, sizeof(*ctrl));
     close(ctrl_fd);
+    if (sw_ts_sock >= 0)
+        close(sw_ts_sock);
     restore_nic_hw_ts(&nic);
     return 0;
 
 err_skel:
     collector_bpf__destroy(skel);
 err_ring:
-    munmap(rw.hdr, rw.map_size);
     close(rw.fd);
     munmap(ctrl, sizeof(*ctrl));
     close(ctrl_fd);
+    if (sw_ts_sock >= 0)
+        close(sw_ts_sock);
     restore_nic_hw_ts(&nic);
     return 1;
 }

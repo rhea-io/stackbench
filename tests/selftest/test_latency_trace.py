@@ -395,6 +395,10 @@ def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
         "ebpf_records_dropped",
         "dpdk_records_dropped",
         "tx_submit_count",
+        "t1_sw_matched_count",
+        "ebpf_bpf_dropped",
+        "ebpf_records_by_type",
+        "ebpf_sched_by_subtype",
     ):
         tc.assertIn(key, meta)
     tc.assertIsInstance(meta["hw_rx_ts"], bool)
@@ -407,8 +411,12 @@ def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
         "ebpf_records_dropped",
         "dpdk_records_dropped",
         "tx_submit_count",
+        "t1_sw_matched_count",
+        "ebpf_bpf_dropped",
     ):
         tc.assertIsInstance(meta[int_key], int)
+    tc.assertIsInstance(meta["ebpf_records_by_type"], dict)
+    tc.assertIsInstance(meta["ebpf_sched_by_subtype"], dict)
     tc.assertEqual(meta["conservation_max_err_ns"], 0)
 
     stages = report["stages_ns"]
@@ -3125,6 +3133,196 @@ class LatencyTraceTest(unittest.TestCase):
             validate_report_schema(self, no_mux_report)
             self.assertEqual(no_mux_report["metadata"]["mux_ring_count"], 0)
             self.assertEqual(no_mux_report["metadata"]["ebpf_ring_count"], 1)
+
+    def test_22_ebpf_span_provenance_and_c_joiner_parity(self) -> None:
+        """SB_SCHED_IRQ_SPAN/SOFTIRQ_SPAN attribution, provenance metadata, and C-vs-Python exact parity."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t22_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 20_000_000_000
+            tsc = lambda m: 2 * m
+            cli_ip = 0x0A000002
+            srv_ip = 0x0A000001
+            srv_port = 11211
+            cli_port = 44000
+            req_len = 64
+            resp_len = 32
+            tid = 501
+            tgid = 500
+            cpu = 4
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_base + 50_000_000)
+            (tdir / "ebpf_meta.json").write_text(
+                json.dumps(
+                    {
+                        "driver_name": "mlx5_core",
+                        "hw_rx_ts": False,
+                        "sw_rx_ts": True,
+                        "bpf_dropped": 42,
+                        "mono_minus_realtime_ns": 0,
+                        "phc_sync": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            t1 = mono_base + 1_000_000
+            t2 = t1 + 4_000
+            t3 = t2 + 6_000
+            t4_en = t3 + 1_000
+            t4_ex = t4_en + 2_000
+            t5_en = t4_ex + 5_000
+            t5_ex = t5_en + 2_000
+            t6 = t5_ex + 3_000
+
+            mux_recs = [
+                rec_clock_sync(flags=0, cpu=cpu, tid=tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base, rdtsc_mid=tsc(mono_base)),
+                rec_mux_req(
+                    cpu=cpu,
+                    tid=tid,
+                    t5_send_exit=tsc(t5_ex),
+                    dt3_epoll_ret=tsc(t5_ex) - tsc(t3),
+                    dt4_recv_enter=tsc(t5_ex) - tsc(t4_en),
+                    dt4_recv_exit=tsc(t5_ex) - tsc(t4_ex),
+                    dt5_send_enter=tsc(t5_ex) - tsc(t5_en),
+                    cli_ip=cli_ip,
+                    srv_ip=srv_ip,
+                    cli_port=cli_port,
+                    srv_port=srv_port,
+                    rx_bytes_end=req_len,
+                    tx_bytes_end=resp_len,
+                    rx_len=req_len,
+                    tx_len=resp_len,
+                    worker_id=0,
+                    has_t3=True,
+                ),
+                rec_clock_sync(
+                    flags=0,
+                    cpu=cpu,
+                    tid=tid,
+                    rdtsc_lo=tsc(mono_base + 50_000_000),
+                    mono_ns=mono_base + 50_000_000,
+                    rdtsc_mid=tsc(mono_base + 50_000_000),
+                ),
+            ]
+            write_ring_file(
+                tdir / "mux_500_w0.ring",
+                kind=join.SB_RING_MUX,
+                pid=tgid,
+                tid=tid,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="linux",
+                records=mux_recs,
+            )
+
+            # Collapsed IRQ span [t4_ex+1000, t4_ex+2500] (dur=1500ns -> irq_preempt)
+            # Collapsed NET_RX softirq span [t1+500, t1+2500] (dur=2000ns -> net_rx_softirq)
+            # Collapsed non-NET_RX softirq span [t4_ex+3000, t4_ex+3800] (dur=800ns -> other_softirq)
+            ebpf_recs = [
+                rec_conn_isn(direction=0, cpu=cpu, tid=tid, ts=mono_base + 100, cli_ip=cli_ip, srv_ip=srv_ip, cli_port=cli_port, srv_port=srv_port, first_data_seq=1000),
+                rec_conn_isn(direction=1, cpu=cpu, tid=tid, ts=mono_base + 100, cli_ip=cli_ip, srv_ip=srv_ip, cli_port=cli_port, srv_port=srv_port, first_data_seq=2000),
+                rec_ebpf_pkt(
+                    is_rx=True,
+                    flags=join.SB_EBPF_FLAG_HAS_T1_SW,
+                    cpu=cpu,
+                    tid=tid,
+                    t2_or_t6_mono_ns=t2,
+                    t0_hwtstamp_ns=0,
+                    t1_skb_tstamp_ns=t1,
+                    cli_ip=cli_ip,
+                    srv_ip=srv_ip,
+                    cli_port=cli_port,
+                    srv_port=srv_port,
+                    tcp_seq=1000,
+                    payload_len=req_len,
+                ),
+                rec_ebpf_pkt(
+                    is_rx=False,
+                    flags=0,
+                    cpu=cpu,
+                    tid=tid,
+                    t2_or_t6_mono_ns=t6,
+                    t0_hwtstamp_ns=0,
+                    t1_skb_tstamp_ns=0,
+                    cli_ip=cli_ip,
+                    srv_ip=srv_ip,
+                    cli_port=cli_port,
+                    srv_port=srv_port,
+                    tcp_seq=2000,
+                    payload_len=resp_len,
+                ),
+                rec_ebpf_sched(
+                    subtype=join.SB_SCHED_SOFTIRQ_SPAN,
+                    cpu=cpu,
+                    tid=0,
+                    mono_ns=t1 + 2500,
+                    prev_pid=join.LINUX_NET_RX_SOFTIRQ,
+                    next_pid=0,
+                    prev_state=t1 + 500,
+                ),
+                rec_ebpf_sched(
+                    subtype=join.SB_SCHED_IRQ_SPAN,
+                    cpu=cpu,
+                    tid=tid,
+                    mono_ns=t4_ex + 2500,
+                    prev_pid=42,
+                    next_pid=0,
+                    prev_state=t4_ex + 1000,
+                ),
+                rec_ebpf_sched(
+                    subtype=join.SB_SCHED_SOFTIRQ_SPAN,
+                    cpu=cpu,
+                    tid=tid,
+                    mono_ns=t4_ex + 3800,
+                    prev_pid=1,  # TIMER_SOFTIRQ (non-NET_RX)
+                    next_pid=0,
+                    prev_state=t4_ex + 3000,
+                ),
+            ]
+            write_ring_file(
+                tdir / "ebpf_600.ring",
+                kind=join.SB_RING_EBPF,
+                pid=600,
+                tid=600,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="mlx5_core",
+                records=ebpf_recs,
+            )
+
+            py_report = join.join_trace(tdir, stack="linux", waterfalls_k=5)
+            validate_report_schema(self, py_report)
+
+            meta = py_report["metadata"]
+            self.assertEqual(meta["matched_requests"], 1)
+            self.assertEqual(meta["t1_sw_matched_count"], 1)
+            self.assertEqual(meta["ebpf_bpf_dropped"], 42)
+            self.assertEqual(
+                meta["ebpf_records_by_type"],
+                {"conn_isn": 2, "ebpf_rx": 1, "ebpf_tx": 1, "ebpf_sched": 3},
+            )
+            self.assertEqual(meta["ebpf_sched_by_subtype"]["irq_span"], 1)
+            self.assertEqual(meta["ebpf_sched_by_subtype"]["softirq_span"], 2)
+
+            wf = py_report["waterfalls"][0]
+            # 1500 ns IRQ span + 800 ns non-NET_RX softirq span during app exec -> 2300 ns preempt_direct
+            self.assertEqual(wf["buckets_ns"]["preempt_direct"], 2300)
+            # 2000 ns NET_RX softirq span during T1->T2 -> part of stack_exec
+            self.assertEqual(wf["stages_ns"]["t1_to_t2"], 4000)
+
+            join_bin = _find_trace_tool("stackbench-trace-join")
+            if join_bin is not None:
+                out_json = tdir / "c_report.json"
+                res = subprocess.run(
+                    [join_bin, "--trace-dir", str(tdir), "--stack", "linux", "--out", str(out_json)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                c_report = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(c_report, py_report)
 
 
 class TestLatencyTraceHarnessIntegration(unittest.TestCase):
