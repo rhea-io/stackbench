@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
@@ -9,6 +10,7 @@
 #include <linux/ptp_clock.h>
 #include <linux/sockios.h>
 #include <net/if.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -581,11 +583,127 @@ static void write_json_escaped(FILE *fp, const char *s)
     fputc('"', fp);
 }
 
+static void exclude_monitored_cpus(const struct sb_ebpf_cfg *cfg)
+{
+    if (!cfg || !cfg->filter_cpus)
+        return;
+
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) != 0)
+        return;
+
+    bool changed = false;
+    unsigned int limit = SB_EBPF_CPU_MASK_WORDS * 64U;
+    if (limit > (unsigned int)CPU_SETSIZE)
+        limit = (unsigned int)CPU_SETSIZE;
+
+    for (unsigned int cpu = 0; cpu < limit; cpu++) {
+        if (((cfg->cpu_mask[cpu >> 6] >> (cpu & 63U)) & 1ULL) && CPU_ISSET((int)cpu, &mask)) {
+            CPU_CLR((int)cpu, &mask);
+            changed = true;
+        }
+    }
+    if (changed && CPU_COUNT(&mask) > 0) {
+        (void)sched_setaffinity(0, sizeof(mask), &mask);
+    }
+}
+
+static uint32_t sync_mux_target_tids(const char *trace_dir, struct collector_bpf *skel)
+{
+    if (!trace_dir || !skel || !skel->bss)
+        return 0U;
+
+    DIR *dir = opendir(trace_dir);
+    if (!dir)
+        return 0U;
+
+    uint32_t tids[1024];
+    uint32_t n_tids = 0U;
+    struct dirent *ent;
+
+    while ((ent = readdir(dir)) != NULL && n_tids < 1024U) {
+        const char *name = ent->d_name;
+        size_t len = strlen(name);
+        if (len <= 9U || strncmp(name, "mux_", 4) != 0 ||
+            strcmp(name + len - 5U, ".ring") != 0)
+            continue;
+
+        char path[PATH_MAX];
+        int n = snprintf(path, sizeof(path), "%s/%s", trace_dir, name);
+        if (n <= 0 || (size_t)n >= sizeof(path))
+            continue;
+
+        int fd = open(path, O_RDONLY);
+        if (fd < 0)
+            continue;
+
+        struct sb_ring_header hdr;
+        ssize_t r = read(fd, &hdr, sizeof(hdr));
+        close(fd);
+
+        if (r != (ssize_t)sizeof(hdr))
+            continue;
+        if (hdr.magic != SB_RING_MAGIC || hdr.version != SB_RING_VERSION ||
+            hdr.kind != SB_RING_MUX || hdr.tid == 0U)
+            continue;
+
+        bool dup = false;
+        for (uint32_t i = 0; i < n_tids; i++) {
+            if (tids[i] == hdr.tid) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup)
+            tids[n_tids++] = hdr.tid;
+    }
+    closedir(dir);
+
+    if (n_tids == 0U) {
+        skel->bss->g_single_target_tid = 0U;
+        __atomic_store_n(&skel->bss->g_target_tid_count, 0U, __ATOMIC_RELEASE);
+        return 0U;
+    }
+
+    if (n_tids == 1U) {
+        skel->bss->g_single_target_tid = tids[0];
+        __atomic_store_n(&skel->bss->g_target_tid_count, 1U, __ATOMIC_RELEASE);
+        return 1U;
+    }
+
+    int map_fd = bpf_map__fd(skel->maps.target_tid_map);
+    if (map_fd < 0) {
+        skel->bss->g_single_target_tid = 0U;
+        __atomic_store_n(&skel->bss->g_target_tid_count, 0U, __ATOMIC_RELEASE);
+        return 0U;
+    }
+
+    /* Clear any stale entries from an earlier pulse before populating. */
+    uint32_t cur_key = 0, next_key = 0;
+    while (bpf_map_get_next_key(map_fd, NULL, &next_key) == 0) {
+        cur_key = next_key;
+        (void)bpf_map_delete_elem(map_fd, &cur_key);
+    }
+
+    uint8_t one = 1U;
+    uint32_t inserted = 0U;
+    for (uint32_t i = 0; i < n_tids; i++) {
+        if (bpf_map_update_elem(map_fd, &tids[i], &one, BPF_ANY) == 0)
+            inserted++;
+    }
+
+    skel->bss->g_single_target_tid = 0U;
+    __atomic_store_n(&skel->bss->g_target_tid_count, inserted, __ATOMIC_RELEASE);
+    return inserted;
+}
+
 static void write_ebpf_meta_json(const char *trace_dir,
                                  const char *mode,
                                  uint32_t pid,
                                  const struct nic_probe_state *nic,
                                  const struct ring_writer *rw,
+                                 uint32_t target_tid_count,
                                  int64_t mono_minus_rt_ns,
                                  const struct phc_sync_sample *samples,
                                  size_t n_samples)
@@ -620,6 +738,7 @@ static void write_ebpf_meta_json(const char *trace_dir,
             (unsigned long long)(rw->hdr ? rw->hdr->write_idx : 0ULL));
     fprintf(fp, "  \"dropped\": %llu,\n",
             (unsigned long long)(rw->hdr ? rw->hdr->dropped : 0ULL));
+    fprintf(fp, "  \"target_tid_count\": %u,\n", target_tid_count);
     fprintf(fp, "  \"phc_sync\": [\n");
     for (size_t i = 0; i < n_samples; i++) {
         fprintf(fp, "    {\"phc_ns\": %llu, \"mono_ns\": %llu, \"bracket_ns\": %lld, \"method\": ",
@@ -727,6 +846,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "Invalid --cpus specification: %s\n", cpus_spec);
         return 2;
     }
+    exclude_monitored_cpus(&cfg);
 
     if (ensure_dir(trace_dir) != 0) {
         fprintf(stderr, "stackbench-ebpf-trace: cannot create %s: %s\n",
@@ -812,17 +932,16 @@ int main(int argc, char **argv)
         goto err_skel;
     }
 
-    if (skel->bss) {
-        skel->bss->g_active = 0U;
-        skel->bss->g_capture_syn = afpacket_mode ? 1U : 0U;
-    }
-
-    int cfg_fd = bpf_map__fd(skel->maps.cfg_map);
-    uint32_t cfg_key = 0;
-    if (bpf_map_update_elem(cfg_fd, &cfg_key, &cfg, BPF_ANY) != 0) {
-        fprintf(stderr, "stackbench-ebpf-trace: cfg_map update failed: %s\n", strerror(errno));
+    if (!skel->bss) {
+        fprintf(stderr, "stackbench-ebpf-trace: collector skeleton missing .bss section\n");
         goto err_skel;
     }
+
+    skel->bss->g_cfg = cfg;
+    skel->bss->g_active = 0U;
+    skel->bss->g_capture_syn = afpacket_mode ? 1U : 0U;
+    skel->bss->g_target_tid_count = 0U;
+    skel->bss->g_single_target_tid = 0U;
 
     err = collector_bpf__attach(skel);
     if (err != 0) {
@@ -847,8 +966,9 @@ int main(int argc, char **argv)
             n_phc_samples++;
     }
 
-    write_ebpf_meta_json(trace_dir, mode, pid, &nic, &rw, mono_minus_rt_ns,
-                         phc_samples, n_phc_samples);
+    uint32_t target_tid_count = 0U;
+    write_ebpf_meta_json(trace_dir, mode, pid, &nic, &rw, target_tid_count,
+                         mono_minus_rt_ns, phc_samples, n_phc_samples);
 
     uint32_t last_active = 0;
     uint64_t close_deadline_ns = 0;
@@ -859,12 +979,12 @@ int main(int argc, char **argv)
         uint64_t now_ns = clock_ns(CLOCK_MONOTONIC);
 
         if (cur_active && !last_active) {
-            /* Window just opened: activate eBPF immediately. */
+            /* Window just opened: load mux worker TIDs before activating eBPF. */
             close_deadline_ns = 0;
+            target_tid_count = sync_mux_target_tids(trace_dir, skel);
             cfg.active = 1U;
-            (void)bpf_map_update_elem(cfg_fd, &cfg_key, &cfg, BPF_ANY);
-            if (skel->bss)
-                __atomic_store_n(&skel->bss->g_active, 1U, __ATOMIC_RELEASE);
+            skel->bss->g_cfg.active = 1U;
+            __atomic_store_n(&skel->bss->g_active, 1U, __ATOMIC_RELEASE);
             last_active = 1U;
             if (nic.hw_rx_ts && phc_samples && n_phc_samples < MAX_PHC_SYNC_SAMPLES) {
                 if (sample_phc_sync(nic.ptp_fd, &phc_samples[n_phc_samples], &mono_minus_rt_ns)) {
@@ -878,10 +998,9 @@ int main(int argc, char **argv)
                 close_deadline_ns = now_ns + 2000000ULL;
             } else if (now_ns >= close_deadline_ns) {
                 close_deadline_ns = 0;
-                if (skel->bss)
-                    __atomic_store_n(&skel->bss->g_active, 0U, __ATOMIC_RELEASE);
+                __atomic_store_n(&skel->bss->g_active, 0U, __ATOMIC_RELEASE);
                 cfg.active = 0U;
-                (void)bpf_map_update_elem(cfg_fd, &cfg_key, &cfg, BPF_ANY);
+                skel->bss->g_cfg.active = 0U;
                 last_active = 0U;
                 if (nic.hw_rx_ts && phc_samples && n_phc_samples < MAX_PHC_SYNC_SAMPLES) {
                     if (sample_phc_sync(nic.ptp_fd, &phc_samples[n_phc_samples], &mono_minus_rt_ns)) {
@@ -901,8 +1020,8 @@ int main(int argc, char **argv)
         }
 
         if (!last_active) {
-            /* While waiting for window open, poll ctrl every 200 us instead of blocking 5 ms
-             * in ring_buffer__poll(), eliminating open-boundary lag vs shared-mmap mux rings. */
+            /* While waiting for window open, poll ctrl every 200 us and drain any
+             * pre-window CONN_ISN records without arming kernel ringbuf wakeups. */
             int rc = ring_buffer__consume(rb);
             if (rc < 0 && rc != -EINTR) {
                 fprintf(stderr, "stackbench-ebpf-trace: ring_buffer__consume() error: %d\n", rc);
@@ -911,21 +1030,23 @@ int main(int argc, char **argv)
             struct timespec ts = { .tv_sec = 0, .tv_nsec = 200000L };
             (void)nanosleep(&ts, NULL);
         } else {
-            int rc = ring_buffer__poll(rb, 1);
+            /* Active window: BPF submits with BPF_RB_NO_WAKEUP to prevent irq_work
+             * self-IPI storms on server CPUs; drain the 16 MiB ringbuf every 500 us. */
+            int rc = ring_buffer__consume(rb);
             if (rc < 0 && rc != -EINTR) {
-                fprintf(stderr, "stackbench-ebpf-trace: ring_buffer__poll() error: %d\n", rc);
+                fprintf(stderr, "stackbench-ebpf-trace: ring_buffer__consume() error: %d\n", rc);
                 break;
             }
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 500000L };
+            (void)nanosleep(&ts, NULL);
         }
     }
 
     /* Clean shutdown: pause BPF emission, drain remaining ringbuf, final PHC sync & metadata */
-    if (skel->bss) {
-        __atomic_store_n(&skel->bss->g_active, 0U, __ATOMIC_RELEASE);
-        __atomic_store_n(&skel->bss->g_capture_syn, 0U, __ATOMIC_RELEASE);
-    }
+    __atomic_store_n(&skel->bss->g_active, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&skel->bss->g_capture_syn, 0U, __ATOMIC_RELEASE);
     cfg.active = 0;
-    (void)bpf_map_update_elem(cfg_fd, &cfg_key, &cfg, BPF_ANY);
+    skel->bss->g_cfg.active = 0U;
     (void)ring_buffer__consume(rb);
 
     if (nic.hw_rx_ts && phc_samples && n_phc_samples < MAX_PHC_SYNC_SAMPLES) {
@@ -933,8 +1054,8 @@ int main(int argc, char **argv)
             n_phc_samples++;
     }
 
-    write_ebpf_meta_json(trace_dir, mode, pid, &nic, &rw, mono_minus_rt_ns,
-                         phc_samples, n_phc_samples);
+    write_ebpf_meta_json(trace_dir, mode, pid, &nic, &rw, target_tid_count,
+                         mono_minus_rt_ns, phc_samples, n_phc_samples);
 
     free(phc_samples);
     ring_buffer__free(rb);

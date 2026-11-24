@@ -140,20 +140,23 @@ struct trace_event_raw_inet_sock_set_state {
  * Fast-path .bss gate & BPF Maps
  * ============================================================================ */
 
-/* Direct .bss flags toggled by userspace via skel->bss->g_active / g_capture_syn.
+/* Direct .bss flags & config written by userspace via skel->bss->*.
  * Checked as the first instruction of every hot-path hook to avoid even a
- * bpf_map_lookup_elem() helper call while the trace window is closed.
+ * bpf_map_lookup_elem() helper call while the trace window is closed or open.
  * g_capture_syn is 1 ONLY in --mode afpacket so SYN/SYN-ACK ISNs are captured
  * even before the measurement window opens, without impacting --mode linux. */
 volatile uint32_t g_active = 0;
 volatile uint32_t g_capture_syn = 0;
+volatile uint32_t g_target_tid_count = 0;
+volatile uint32_t g_single_target_tid = 0;
+struct sb_ebpf_cfg g_cfg = {};
 
 struct {
-    __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 1);
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
     __type(key, uint32_t);
-    __type(value, struct sb_ebpf_cfg);
-} cfg_map SEC(".maps");
+    __type(value, uint8_t);
+} target_tid_map SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -164,24 +167,28 @@ struct {
  * Helpers
  * ============================================================================ */
 
-static __always_inline const struct sb_ebpf_cfg *get_cfg(void)
+static __always_inline int cpu_allowed(uint32_t cpu)
 {
-    uint32_t key = 0;
-    return bpf_map_lookup_elem(&cfg_map, &key);
-}
-
-static __always_inline int cpu_allowed(const struct sb_ebpf_cfg *cfg, uint32_t cpu)
-{
-    if (!cfg->filter_cpus)
+    if (!g_cfg.filter_cpus)
         return 1;
     uint32_t word = cpu >> 6;
     if (word >= SB_EBPF_CPU_MASK_WORDS)
         return 0;
     /* Prevent Clang from folding the bounds check onto a separate register
-     * copy and indexing cfg->cpu_mask[] with an unbounded register. */
+     * copy and indexing g_cfg.cpu_mask[] with an unbounded register. */
     barrier_var(word);
     word &= (SB_EBPF_CPU_MASK_WORDS - 1U);
-    return (cfg->cpu_mask[word] >> (cpu & 63U)) & 1ULL ? 1 : 0;
+    return (g_cfg.cpu_mask[word] >> (cpu & 63U)) & 1ULL ? 1 : 0;
+}
+
+static __always_inline int tid_is_target(uint32_t tid)
+{
+    uint32_t cnt = g_target_tid_count;
+    if (cnt == 1U)
+        return tid == g_single_target_tid;
+    if (cnt == 0U)
+        return 1;
+    return bpf_map_lookup_elem(&target_tid_map, &tid) != NULL;
 }
 
 static __always_inline uint32_t current_tid(void)
@@ -212,7 +219,7 @@ static __always_inline void emit_sched_rec(uint8_t subtype,
     rec->ebpf_sched.prev_state = prev_state;
     rec->ebpf_sched.prev_tgid = prev_tgid;
     rec->ebpf_sched.next_tgid = next_tgid;
-    bpf_ringbuf_submit(rec, 0);
+    bpf_ringbuf_submit(rec, BPF_RB_NO_WAKEUP);
 }
 
 static __always_inline void emit_conn_isn(uint8_t dir,
@@ -240,7 +247,7 @@ static __always_inline void emit_conn_isn(uint8_t dir,
     rec->conn_isn.srv_port = srv_port;
     rec->conn_isn.first_data_seq = first_data_seq;
     rec->conn_isn.byte_offset = byte_offset;
-    bpf_ringbuf_submit(rec, 0);
+    bpf_ringbuf_submit(rec, BPF_RB_NO_WAKEUP);
 }
 
 /* ============================================================================
@@ -257,18 +264,28 @@ int BPF_PROG(handle_sched_switch, _Bool preempt,
     if (!g_active)
         return 0;
 
-    const struct sb_ebpf_cfg *cfg = get_cfg();
-    if (!cfg)
-        return 0;
-
     uint32_t cpu = bpf_get_smp_processor_id();
-    if (!cpu_allowed(cfg, cpu))
+    if (!cpu_allowed(cpu))
         return 0;
 
     uint32_t prev_pid = (uint32_t)BPF_CORE_READ(prev, pid);
     uint32_t next_pid = (uint32_t)BPF_CORE_READ(next, pid);
     uint32_t prev_tgid = (uint32_t)BPF_CORE_READ(prev, tgid);
     uint32_t next_tgid = (uint32_t)BPF_CORE_READ(next, tgid);
+
+    if (g_target_tid_count != 0U) {
+        if (!tid_is_target(next_pid)) {
+            /* join.py only consumes a switch-OUT of a tracked worker when it
+             * is an involuntary preemption (prev_state == 0) by an external
+             * non-idle task (next_pid != 0 && prev_tgid != next_tgid). */
+            if (next_pid == 0U || prev_state != 0U)
+                return 0;
+            if (prev_tgid != 0U && prev_tgid == next_tgid)
+                return 0;
+            if (!tid_is_target(prev_pid))
+                return 0;
+        }
+    }
 
     emit_sched_rec(SB_SCHED_SWITCH, (uint16_t)cpu, current_tid(),
                    prev_pid, next_pid, (uint64_t)prev_state,
@@ -283,17 +300,18 @@ int BPF_PROG(handle_sched_waking, struct task_struct *p)
     if (!g_active)
         return 0;
 
-    const struct sb_ebpf_cfg *cfg = get_cfg();
-    if (!cfg)
-        return 0;
-
-    uint32_t cpu = bpf_get_smp_processor_id();
-    uint32_t target_cpu = BPF_CORE_READ(p, thread_info.cpu);
-
-    if (!cpu_allowed(cfg, cpu) && !cpu_allowed(cfg, target_cpu))
-        return 0;
-
     uint32_t target_pid = (uint32_t)BPF_CORE_READ(p, pid);
+    uint32_t target_cpu;
+    if (g_target_tid_count != 0U) {
+        if (!tid_is_target(target_pid))
+            return 0;
+        target_cpu = BPF_CORE_READ(p, thread_info.cpu);
+    } else {
+        target_cpu = BPF_CORE_READ(p, thread_info.cpu);
+        if (!cpu_allowed(target_cpu))
+            return 0;
+    }
+
     emit_sched_rec(SB_SCHED_WAKING, (uint16_t)target_cpu, current_tid(),
                    0, target_pid, 0, 0, 0);
     return 0;
@@ -307,12 +325,8 @@ int BPF_PROG(handle_irq_entry, int irq, void *action)
     if (!g_active)
         return 0;
 
-    const struct sb_ebpf_cfg *cfg = get_cfg();
-    if (!cfg)
-        return 0;
-
     uint32_t cpu = bpf_get_smp_processor_id();
-    if (!cpu_allowed(cfg, cpu))
+    if (!cpu_allowed(cpu))
         return 0;
 
     emit_sched_rec(SB_SCHED_IRQ_ENTRY, (uint16_t)cpu, current_tid(),
@@ -329,12 +343,8 @@ int BPF_PROG(handle_irq_exit, int irq, void *action, int ret)
     if (!g_active)
         return 0;
 
-    const struct sb_ebpf_cfg *cfg = get_cfg();
-    if (!cfg)
-        return 0;
-
     uint32_t cpu = bpf_get_smp_processor_id();
-    if (!cpu_allowed(cfg, cpu))
+    if (!cpu_allowed(cpu))
         return 0;
 
     emit_sched_rec(SB_SCHED_IRQ_EXIT, (uint16_t)cpu, current_tid(),
@@ -349,12 +359,8 @@ int BPF_PROG(handle_softirq_entry, unsigned int vec)
     if (!g_active)
         return 0;
 
-    const struct sb_ebpf_cfg *cfg = get_cfg();
-    if (!cfg)
-        return 0;
-
     uint32_t cpu = bpf_get_smp_processor_id();
-    if (!cpu_allowed(cfg, cpu))
+    if (!cpu_allowed(cpu))
         return 0;
 
     emit_sched_rec(SB_SCHED_SOFTIRQ_ENTRY, (uint16_t)cpu, current_tid(),
@@ -369,12 +375,8 @@ int BPF_PROG(handle_softirq_exit, unsigned int vec)
     if (!g_active)
         return 0;
 
-    const struct sb_ebpf_cfg *cfg = get_cfg();
-    if (!cfg)
-        return 0;
-
     uint32_t cpu = bpf_get_smp_processor_id();
-    if (!cpu_allowed(cfg, cpu))
+    if (!cpu_allowed(cpu))
         return 0;
 
     emit_sched_rec(SB_SCHED_SOFTIRQ_EXIT, (uint16_t)cpu, current_tid(),
@@ -397,8 +399,7 @@ int handle_inet_sock_set_state(struct trace_event_raw_inet_sock_set_state *ctx)
     if (ctx->family != AF_INET)
         return 0;
 
-    const struct sb_ebpf_cfg *cfg = get_cfg();
-    if (!cfg || !cfg->enable_net)
+    if (!g_cfg.enable_net)
         return 0;
 
     const struct sock *sk = (const struct sock *)ctx->skaddr;
@@ -406,7 +407,7 @@ int handle_inet_sock_set_state(struct trace_event_raw_inet_sock_set_state *ctx)
         return 0;
 
     uint16_t srv_port = BPF_CORE_READ(sk, __sk_common.skc_num);
-    if (cfg->target_srv_port != 0 && srv_port != (uint16_t)cfg->target_srv_port)
+    if (g_cfg.target_srv_port != 0 && srv_port != (uint16_t)g_cfg.target_srv_port)
         return 0;
 
     uint32_t srv_ip = bpf_ntohl(BPF_CORE_READ(sk, __sk_common.skc_rcv_saddr));
@@ -434,8 +435,7 @@ static __always_inline int do_tcp_queue_rcv(struct sock *sk, struct sk_buff *skb
     if (!g_active)
         return 0;
 
-    const struct sb_ebpf_cfg *cfg = get_cfg();
-    if (!cfg || !cfg->enable_net || !sk || !skb)
+    if (!g_cfg.enable_net || !sk || !skb)
         return 0;
 
     unsigned short family = BPF_CORE_READ(sk, __sk_common.skc_family);
@@ -443,12 +443,12 @@ static __always_inline int do_tcp_queue_rcv(struct sock *sk, struct sk_buff *skb
         return 0;
 
     uint16_t srv_port = BPF_CORE_READ(sk, __sk_common.skc_num);
-    if (cfg->target_srv_port != 0 && srv_port != (uint16_t)cfg->target_srv_port)
+    if (g_cfg.target_srv_port != 0 && srv_port != (uint16_t)g_cfg.target_srv_port)
         return 0;
 
-    if (cfg->target_ifindex != 0) {
+    if (g_cfg.target_ifindex != 0) {
         int ifindex = BPF_CORE_READ(skb, dev, ifindex);
-        if (ifindex != 0 && (uint32_t)ifindex != cfg->target_ifindex)
+        if (ifindex != 0 && (uint32_t)ifindex != g_cfg.target_ifindex)
             return 0;
     }
 
@@ -511,7 +511,7 @@ static __always_inline int do_tcp_queue_rcv(struct sock *sk, struct sk_buff *skb
     rec->ebpf_pkt.srv_port = srv_port;
     rec->ebpf_pkt.tcp_seq = tcp_seq;
     rec->ebpf_pkt.payload_len = payload_len;
-    bpf_ringbuf_submit(rec, 0);
+    bpf_ringbuf_submit(rec, BPF_RB_NO_WAKEUP);
     return 0;
 }
 
@@ -530,6 +530,17 @@ int handle_tcp_queue_rcv_kprobe(struct pt_regs *ctx)
     return do_tcp_queue_rcv(sk, skb);
 }
 
+struct __attribute__((packed)) sb_ipv4_tcp_hdr {
+    struct iphdr  ip;
+    struct tcphdr tcp;
+};
+
+struct __attribute__((packed)) sb_eth_ipv4_tcp_hdr {
+    struct ethhdr eth;
+    struct iphdr  ip;
+    struct tcphdr tcp;
+};
+
 /* Parse IPv4 + TCP header from skb. Returns 1 on success, 0 otherwise. */
 static __always_inline int parse_skb_ipv4_tcp(struct sk_buff *skb,
                                               int use_data_first,
@@ -545,28 +556,34 @@ static __always_inline int parse_skb_ipv4_tcp(struct sk_buff *skb,
     if (!head)
         return 0;
 
+    struct sb_ipv4_tcp_hdr hdr;
     const unsigned char *ip_ptr = use_data_first && data ? data : (head + net_hdr);
-    if (bpf_probe_read_kernel(iph_out, sizeof(*iph_out), ip_ptr) != 0)
+    if (bpf_probe_read_kernel(&hdr, sizeof(hdr), ip_ptr) != 0)
         return 0;
 
-    if (iph_out->version != 4) {
+    if (hdr.ip.version != 4) {
         if (use_data_first) {
             ip_ptr = head + net_hdr;
-            if (bpf_probe_read_kernel(iph_out, sizeof(*iph_out), ip_ptr) != 0)
+            if (bpf_probe_read_kernel(&hdr, sizeof(hdr), ip_ptr) != 0)
                 return 0;
-            if (iph_out->version != 4)
+            if (hdr.ip.version != 4)
                 return 0;
         } else {
             return 0;
         }
     }
 
-    if (iph_out->protocol != IPPROTO_TCP || iph_out->ihl < 5)
+    if (hdr.ip.protocol != IPPROTO_TCP || hdr.ip.ihl < 5)
         return 0;
 
-    uint32_t ip_hdr_len = (uint32_t)iph_out->ihl * 4U;
-    if (bpf_probe_read_kernel(tcph_out, sizeof(*tcph_out), ip_ptr + ip_hdr_len) != 0)
-        return 0;
+    *iph_out = hdr.ip;
+    uint32_t ip_hdr_len = (uint32_t)hdr.ip.ihl * 4U;
+    if (hdr.ip.ihl == 5) {
+        *tcph_out = hdr.tcp;
+    } else {
+        if (bpf_probe_read_kernel(tcph_out, sizeof(*tcph_out), ip_ptr + ip_hdr_len) != 0)
+            return 0;
+    }
 
     if (tcph_out->doff < 5)
         return 0;
@@ -599,24 +616,26 @@ static __always_inline int parse_eth_ipv4_tcp(struct sk_buff *skb,
 {
     unsigned char *data = BPF_CORE_READ(skb, data);
     unsigned int skb_len = BPF_CORE_READ(skb, len);
-    if (!data || skb_len < ETH_HLEN + sizeof(struct iphdr) + sizeof(struct tcphdr))
+    if (!data || skb_len < sizeof(struct sb_eth_ipv4_tcp_hdr))
         return 0;
 
-    struct ethhdr eth;
-    if (bpf_probe_read_kernel(&eth, sizeof(eth), data) != 0)
+    struct sb_eth_ipv4_tcp_hdr hdr;
+    if (bpf_probe_read_kernel(&hdr, sizeof(hdr), data) != 0)
         return 0;
-    if (eth.h_proto != bpf_htons(ETH_P_IP))
+    if (hdr.eth.h_proto != bpf_htons(ETH_P_IP))
         return 0;
-
-    const unsigned char *ip_ptr = data + ETH_HLEN;
-    if (bpf_probe_read_kernel(iph_out, sizeof(*iph_out), ip_ptr) != 0)
-        return 0;
-    if (iph_out->version != 4 || iph_out->protocol != IPPROTO_TCP || iph_out->ihl < 5)
+    if (hdr.ip.version != 4 || hdr.ip.protocol != IPPROTO_TCP || hdr.ip.ihl < 5)
         return 0;
 
-    uint32_t ip_hdr_len = (uint32_t)iph_out->ihl * 4U;
-    if (bpf_probe_read_kernel(tcph_out, sizeof(*tcph_out), ip_ptr + ip_hdr_len) != 0)
-        return 0;
+    *iph_out = hdr.ip;
+    uint32_t ip_hdr_len = (uint32_t)hdr.ip.ihl * 4U;
+    if (hdr.ip.ihl == 5) {
+        *tcph_out = hdr.tcp;
+    } else {
+        if (bpf_probe_read_kernel(tcph_out, sizeof(*tcph_out), data + ETH_HLEN + ip_hdr_len) != 0)
+            return 0;
+    }
+
     if (tcph_out->doff < 5)
         return 0;
 
@@ -643,16 +662,19 @@ SEC("tp_btf/netif_receive_skb")
 int BPF_PROG(handle_netif_receive_skb, struct sk_buff *skb)
 {
     (void)ctx;
-    if (!g_active && !g_capture_syn)
+    uint32_t active = g_active;
+    if (!active && !g_capture_syn)
         return 0;
 
-    const struct sb_ebpf_cfg *cfg = get_cfg();
-    if (!cfg || cfg->enable_net != SB_EBPF_NET_AFPACKET || !skb)
+    if (g_cfg.enable_net != SB_EBPF_NET_AFPACKET || !skb)
         return 0;
 
-    if (cfg->target_ifindex != 0) {
+    if (!active && BPF_CORE_READ(skb, len) > 128U)
+        return 0;
+
+    if (g_cfg.target_ifindex != 0) {
         int ifindex = BPF_CORE_READ(skb, dev, ifindex);
-        if ((uint32_t)ifindex != cfg->target_ifindex)
+        if ((uint32_t)ifindex != g_cfg.target_ifindex)
             return 0;
     }
 
@@ -665,8 +687,11 @@ int BPF_PROG(handle_netif_receive_skb, struct sk_buff *skb)
     if (!parse_skb_ipv4_tcp(skb, 1, &iph, &tcph, &payload_len))
         return 0;
 
+    if (!active && !(tcph.syn && !tcph.ack))
+        return 0;
+
     uint16_t srv_port = bpf_ntohs(tcph.dest);
-    if (cfg->target_srv_port != 0 && srv_port != (uint16_t)cfg->target_srv_port)
+    if (g_cfg.target_srv_port != 0 && srv_port != (uint16_t)g_cfg.target_srv_port)
         return 0;
 
     uint32_t cli_ip = bpf_ntohl(iph.saddr);
@@ -682,7 +707,7 @@ int BPF_PROG(handle_netif_receive_skb, struct sk_buff *skb)
         return 0;
     }
 
-    if (!g_active || payload_len == 0)
+    if (!active || payload_len == 0)
         return 0;
 
     uint64_t t2_mono_ns = bpf_ktime_get_ns();
@@ -725,7 +750,7 @@ int BPF_PROG(handle_netif_receive_skb, struct sk_buff *skb)
     rec->ebpf_pkt.srv_port = srv_port;
     rec->ebpf_pkt.tcp_seq = bpf_ntohl(tcph.seq);
     rec->ebpf_pkt.payload_len = payload_len;
-    bpf_ringbuf_submit(rec, 0);
+    bpf_ringbuf_submit(rec, BPF_RB_NO_WAKEUP);
     return 0;
 }
 
@@ -735,17 +760,19 @@ int BPF_PROG(handle_net_dev_xmit, struct sk_buff *skb, int rc,
 {
     (void)ctx;
     (void)rc;
-    (void)len;
-    if (!g_active && !g_capture_syn)
+    uint32_t active = g_active;
+    if (!active && !g_capture_syn)
         return 0;
 
-    const struct sb_ebpf_cfg *cfg = get_cfg();
-    if (!cfg || !cfg->enable_net || !skb)
+    if (!active && len > 144U)
         return 0;
 
-    if (cfg->target_ifindex != 0) {
+    if (!g_cfg.enable_net || !skb)
+        return 0;
+
+    if (g_cfg.target_ifindex != 0) {
         int ifindex = dev ? BPF_CORE_READ(dev, ifindex) : BPF_CORE_READ(skb, dev, ifindex);
-        if ((uint32_t)ifindex != cfg->target_ifindex)
+        if ((uint32_t)ifindex != g_cfg.target_ifindex)
             return 0;
     }
 
@@ -759,7 +786,7 @@ int BPF_PROG(handle_net_dev_xmit, struct sk_buff *skb, int rc,
         parsed = parse_skb_ipv4_tcp(skb, 0, &iph, &tcph, &payload_len);
         if (!parsed)
             parsed = parse_eth_ipv4_tcp(skb, &iph, &tcph, &payload_len);
-    } else if (cfg->enable_net == SB_EBPF_NET_AFPACKET && proto == ETH_P_ALL) {
+    } else if (g_cfg.enable_net == SB_EBPF_NET_AFPACKET && proto == ETH_P_ALL) {
         parsed = parse_eth_ipv4_tcp(skb, &iph, &tcph, &payload_len);
     } else {
         return 0;
@@ -768,15 +795,18 @@ int BPF_PROG(handle_net_dev_xmit, struct sk_buff *skb, int rc,
     if (!parsed)
         return 0;
 
+    if (!active && !(tcph.syn && tcph.ack))
+        return 0;
+
     uint16_t srv_port = bpf_ntohs(tcph.source);
-    if (cfg->target_srv_port != 0 && srv_port != (uint16_t)cfg->target_srv_port)
+    if (g_cfg.target_srv_port != 0 && srv_port != (uint16_t)g_cfg.target_srv_port)
         return 0;
 
     uint32_t srv_ip = bpf_ntohl(iph.saddr);
     uint32_t cli_ip = bpf_ntohl(iph.daddr);
     uint16_t cli_port = bpf_ntohs(tcph.dest);
 
-    if (cfg->enable_net == SB_EBPF_NET_AFPACKET && tcph.syn && tcph.ack) {
+    if (g_cfg.enable_net == SB_EBPF_NET_AFPACKET && tcph.syn && tcph.ack) {
         emit_conn_isn(SB_CONN_ISN_SRV_SYNACK,
                       (uint16_t)bpf_get_smp_processor_id(),
                       current_tid(),
@@ -785,7 +815,7 @@ int BPF_PROG(handle_net_dev_xmit, struct sk_buff *skb, int rc,
         return 0;
     }
 
-    if (!g_active || payload_len == 0)
+    if (!active || payload_len == 0)
         return 0;
 
     union sb_trace_rec *rec = bpf_ringbuf_reserve(&rb, sizeof(*rec), 0);
@@ -803,6 +833,6 @@ int BPF_PROG(handle_net_dev_xmit, struct sk_buff *skb, int rc,
     rec->ebpf_pkt.srv_port = srv_port;
     rec->ebpf_pkt.tcp_seq = bpf_ntohl(tcph.seq);
     rec->ebpf_pkt.payload_len = payload_len;
-    bpf_ringbuf_submit(rec, 0);
+    bpf_ringbuf_submit(rec, BPF_RB_NO_WAKEUP);
     return 0;
 }
