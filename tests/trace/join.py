@@ -68,6 +68,7 @@ SB_IDLE_LAYER_DPDK_RX = 0
 SB_IDLE_LAYER_MUX_EPOLL = 1
 SB_IDLE_STATE_EXIT = 0
 SB_IDLE_STATE_ENTER = 1
+SB_IDLE_STATE_SPAN = 2
 
 SB_MUX_FLAG_HAS_T3 = 1 << 0
 
@@ -92,7 +93,7 @@ REC_SIZE = 64
 REC_CLOCK_SYNC_STRUCT = struct.Struct("<BBHIQQQQQQ8s")
 REC_CONN_ISN_STRUCT = struct.Struct("<BBHIQIIHHIQ24s")
 REC_DPDK_PKT_STRUCT = struct.Struct("<BBHIQQIIHHIIHHHH12s")
-REC_IDLE_EDGE_STRUCT = struct.Struct("<BBBBHHQIIII32s")
+REC_IDLE_EDGE_STRUCT = struct.Struct("<BBBBHHQIIIIQ24s")
 REC_MUX_REQ_STRUCT = struct.Struct("<BBHIQIIIIIIHHIIIII")
 REC_EBPF_PKT_STRUCT = struct.Struct("<BBHIQQQIIHHII12s")
 REC_EBPF_SCHED_STRUCT = struct.Struct("<BBHIQIIQII24x")
@@ -235,6 +236,8 @@ class IdleEdgeRec:
     port_or_worker: int
     queue_id: int
     mono_ns: int = 0
+    enter_raw_ts: int = 0
+    enter_mono_ns: int = 0
 
 
 @dataclass
@@ -963,6 +966,7 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
                 pow_id,
                 qid,
                 _pad2,
+                enter_ts,
                 _,
             ) = REC_IDLE_EDGE_STRUCT.unpack_from(mv, off)
             idle_edges.append(
@@ -976,6 +980,7 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
                     tid=rtid,
                     port_or_worker=pow_id,
                     queue_id=qid,
+                    enter_raw_ts=enter_ts,
                 )
             )
         elif rtype == SB_REC_MUX_REQ:
@@ -1403,6 +1408,9 @@ def build_idle_intervals(idle_edges: list[IdleEdgeRec]) -> tuple[
                 t0 = dpdk_open.pop(key, None)
                 if t0 is not None and e.mono_ns > t0:
                     dpdk_idle[key].append((t0, e.mono_ns))
+            elif e.state == SB_IDLE_STATE_SPAN:
+                if e.mono_ns > e.enter_mono_ns:
+                    dpdk_idle[key].append((e.enter_mono_ns, e.mono_ns))
         elif e.layer == SB_IDLE_LAYER_MUX_EPOLL:
             key_pw = (e.pid, e.port_or_worker)
             if e.state == SB_IDLE_STATE_ENTER:
@@ -1418,6 +1426,11 @@ def build_idle_intervals(idle_edges: list[IdleEdgeRec]) -> tuple[
                     t0_tid = mux_tid_open.pop(e.tid, None)
                     if t0_tid is not None and e.mono_ns > t0_tid:
                         mux_tid_idle[e.tid].append((t0_tid, e.mono_ns))
+            elif e.state == SB_IDLE_STATE_SPAN:
+                if e.mono_ns > e.enter_mono_ns:
+                    mux_pw_idle[key_pw].append((e.enter_mono_ns, e.mono_ns))
+                    if e.tid != 0:
+                        mux_tid_idle[e.tid].append((e.enter_mono_ns, e.mono_ns))
 
     return (
         {k: merge_intervals(v) for k, v in dpdk_idle.items()},
@@ -1686,6 +1699,8 @@ def join_trace(
     for e in all_idle_edges:
         cal = get_tsc_cal(e.ring_idx, e.pid)
         e.mono_ns = cal.to_mono_ns(e.raw_ts)
+        if e.state == SB_IDLE_STATE_SPAN:
+            e.enter_mono_ns = cal.to_mono_ns(e.enter_raw_ts)
 
     _tx_sub_pw_raw: dict[tuple[int, int], list[Interval]] = defaultdict(list)
     _tx_sub_tid_raw: dict[int, list[Interval]] = defaultdict(list)

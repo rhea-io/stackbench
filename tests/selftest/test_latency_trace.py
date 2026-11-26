@@ -227,6 +227,7 @@ def rec_idle_edge(
     tid: int,
     port_or_worker: int,
     queue_id: int = 0,
+    enter_ts: int = 0,
 ) -> bytes:
     return join.REC_IDLE_EDGE_STRUCT.pack(
         join.SB_REC_IDLE_EDGE,
@@ -240,7 +241,8 @@ def rec_idle_edge(
         port_or_worker,
         queue_id,
         0,
-        b"\x00" * 32,
+        enter_ts,
+        b"\x00" * 24,
     )
 
 
@@ -3317,6 +3319,407 @@ class LatencyTraceTest(unittest.TestCase):
                 out_json = tdir / "c_report.json"
                 res = subprocess.run(
                     [join_bin, "--trace-dir", str(tdir), "--stack", "linux", "--out", str(out_json)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                c_report = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(c_report, py_report)
+
+    def test_23_idle_state_span_and_c_parity(self) -> None:
+        """Stage 2 SB_IDLE_STATE_SPAN wire layout, equivalence to ENTER/EXIT pairs, and C joiner parity."""
+        self.assertEqual(join.REC_IDLE_EDGE_STRUCT.size, 64)
+        sentinel_enter_ts = 0x1122334455667788
+        packed = rec_idle_edge(
+            layer=join.SB_IDLE_LAYER_DPDK_RX,
+            state=join.SB_IDLE_STATE_SPAN,
+            cpu=33,
+            ts=sentinel_enter_ts + 1000,
+            tid=1001,
+            port_or_worker=0,
+            queue_id=0,
+            enter_ts=sentinel_enter_ts,
+        )
+        self.assertEqual(len(packed), 64)
+        self.assertEqual(struct.unpack_from("<Q", packed, 32)[0], sentinel_enter_ts)
+
+        mono_base = 10_000_000_000_000
+        tsc_base = 50_000_000_000_000
+        tsc_hz = 2_000_000_000  # 2 ticks/ns
+        nic_base = 8_000_000_000_000
+
+        def tsc(m: int) -> int:
+            return tsc_base + (m - mono_base) * 2
+
+        def nic(m: int) -> int:
+            return nic_base + (m - mono_base)
+
+        cli = ip4("10.0.0.2")
+        srv = ip4("10.0.0.1")
+        cport, sport = 41000, 2117
+        cli_isn = 0x10000000
+        srv_isn = 0x20000000
+
+        r0_t0 = mono_base + 10_000_000
+        r0_t1 = r0_t0 + 1_500
+        r0_t3 = r0_t1 + 800
+        r0_t4e = r0_t3 + 200
+        r0_t4x = r0_t4e + 400
+        r0_t5e = r0_t4x + 3_000
+        r0_t5x = r0_t5e + 500
+        r0_t6 = r0_t5x + 1_100
+        # The mux worker wakes 300 ns into [t2, t3); a separate DPDK poller thread
+        # (not run-to-completion) makes both idle layers drive notify_sync.
+        r0_mux_idle_exit = r0_t1 + 300
+        poll_tid = 2002
+
+        r1_t0 = r0_t4x + 1_000
+        r1_t1 = r1_t0 + 600
+        r1_t3 = r0_t6 + 100
+        r1_t4e = r0_t6 + 300
+        r1_t4x = r1_t4e + 400
+        r1_t5e = r1_t4x + 2_000
+        r1_t5x = r1_t5e + 400
+        r1_t6 = r1_t5x + 900
+
+        def build_trace(tdir: Path, use_span: bool) -> None:
+            tdir.mkdir(parents=True, exist_ok=True)
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_base + 100_000_000)
+
+            rx_recs: list[bytes] = []
+            tx_recs: list[bytes] = []
+            mux_recs: list[bytes] = []
+
+            for off in (0, 50_000_000, 100_000_000):
+                m = mono_base + off
+                rx_recs.append(
+                    rec_clock_sync(
+                        flags=join.SB_CLOCK_SYNC_HAS_NIC_CLK,
+                        cpu=33,
+                        tid=poll_tid,
+                        rdtsc_lo=tsc(m) - 20,
+                        mono_ns=m,
+                        rdtsc_mid=tsc(m) + 20,
+                        nic_clk_ticks=nic(m + 20),
+                        rdtsc_hi=tsc(m) + 60,
+                    )
+                )
+                mux_recs.append(
+                    rec_clock_sync(
+                        flags=0,
+                        cpu=33,
+                        tid=1001,
+                        rdtsc_lo=tsc(m) - 10,
+                        mono_ns=m,
+                        rdtsc_mid=tsc(m) + 10,
+                    )
+                )
+
+            rx_recs.append(
+                rec_conn_isn(
+                    direction=join.SB_CONN_ISN_CLI_SYN,
+                    cpu=33,
+                    tid=poll_tid,
+                    ts=tsc(mono_base + 1_000),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    first_data_seq=cli_isn,
+                )
+            )
+            tx_recs.append(
+                rec_conn_isn(
+                    direction=join.SB_CONN_ISN_SRV_SYNACK,
+                    cpu=33,
+                    tid=poll_tid,
+                    ts=tsc(mono_base + 2_000),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    first_data_seq=srv_isn,
+                )
+            )
+
+            if use_span:
+                rx_recs.append(
+                    rec_idle_edge(
+                        layer=join.SB_IDLE_LAYER_DPDK_RX,
+                        state=join.SB_IDLE_STATE_SPAN,
+                        cpu=33,
+                        ts=tsc(r0_t1),
+                        tid=poll_tid,
+                        port_or_worker=0,
+                        queue_id=0,
+                        enter_ts=tsc(r0_t0 - 500),
+                    )
+                )
+                mux_recs.append(
+                    rec_idle_edge(
+                        layer=join.SB_IDLE_LAYER_MUX_EPOLL,
+                        state=join.SB_IDLE_STATE_SPAN,
+                        cpu=33,
+                        ts=tsc(r0_mux_idle_exit),
+                        tid=1001,
+                        port_or_worker=0,
+                        enter_ts=tsc(r0_t0 - 200),
+                    )
+                )
+            else:
+                rx_recs.append(
+                    rec_idle_edge(
+                        layer=join.SB_IDLE_LAYER_DPDK_RX,
+                        state=join.SB_IDLE_STATE_ENTER,
+                        cpu=33,
+                        ts=tsc(r0_t0 - 500),
+                        tid=poll_tid,
+                        port_or_worker=0,
+                        queue_id=0,
+                    )
+                )
+                rx_recs.append(
+                    rec_idle_edge(
+                        layer=join.SB_IDLE_LAYER_DPDK_RX,
+                        state=join.SB_IDLE_STATE_EXIT,
+                        cpu=33,
+                        ts=tsc(r0_t1),
+                        tid=poll_tid,
+                        port_or_worker=0,
+                        queue_id=0,
+                    )
+                )
+                mux_recs.append(
+                    rec_idle_edge(
+                        layer=join.SB_IDLE_LAYER_MUX_EPOLL,
+                        state=join.SB_IDLE_STATE_ENTER,
+                        cpu=33,
+                        ts=tsc(r0_t0 - 200),
+                        tid=1001,
+                        port_or_worker=0,
+                    )
+                )
+                mux_recs.append(
+                    rec_idle_edge(
+                        layer=join.SB_IDLE_LAYER_MUX_EPOLL,
+                        state=join.SB_IDLE_STATE_EXIT,
+                        cpu=33,
+                        ts=tsc(r0_mux_idle_exit),
+                        tid=1001,
+                        port_or_worker=0,
+                    )
+                )
+
+            # Request 0 (idle DPDK RX + idle mux epoll)
+            rx_recs.append(
+                rec_dpdk_pkt(
+                    is_rx=True,
+                    flags=join.SB_DPDK_FLAG_HAS_T0_HW,
+                    cpu=33,
+                    tid=poll_tid,
+                    rdtsc=tsc(r0_t1),
+                    t0_nic_raw=nic(r0_t0),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=cli_isn,
+                    payload_len=64,
+                )
+            )
+            tx_recs.append(
+                rec_dpdk_pkt(
+                    is_rx=False,
+                    flags=0,
+                    cpu=33,
+                    tid=poll_tid,
+                    rdtsc=tsc(r0_t6),
+                    t0_nic_raw=0,
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=srv_isn,
+                    payload_len=128,
+                )
+            )
+            mux_recs.append(
+                rec_mux_req(
+                    cpu=33,
+                    tid=1001,
+                    t5_send_exit=tsc(r0_t5x),
+                    dt3_epoll_ret=tsc(r0_t5x) - tsc(r0_t3),
+                    dt4_recv_enter=tsc(r0_t5x) - tsc(r0_t4e),
+                    dt4_recv_exit=tsc(r0_t5x) - tsc(r0_t4x),
+                    dt5_send_enter=tsc(r0_t5x) - tsc(r0_t5e),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    rx_bytes_end=64,
+                    tx_bytes_end=128,
+                    rx_len=64,
+                    tx_len=128,
+                    worker_id=0,
+                )
+            )
+
+            # Request 1 (busy worker -> non-zero queue + exec)
+            rx_recs.append(
+                rec_dpdk_pkt(
+                    is_rx=True,
+                    flags=join.SB_DPDK_FLAG_HAS_T0_HW,
+                    cpu=33,
+                    tid=poll_tid,
+                    rdtsc=tsc(r1_t1),
+                    t0_nic_raw=nic(r1_t0),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=cli_isn + 64,
+                    payload_len=64,
+                )
+            )
+            tx_recs.append(
+                rec_dpdk_pkt(
+                    is_rx=False,
+                    flags=0,
+                    cpu=33,
+                    tid=poll_tid,
+                    rdtsc=tsc(r1_t6),
+                    t0_nic_raw=0,
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    tcp_seq=srv_isn + 128,
+                    payload_len=128,
+                )
+            )
+            mux_recs.append(
+                rec_mux_req(
+                    cpu=33,
+                    tid=1001,
+                    t5_send_exit=tsc(r1_t5x),
+                    dt3_epoll_ret=tsc(r1_t5x) - tsc(r1_t3),
+                    dt4_recv_enter=tsc(r1_t5x) - tsc(r1_t4e),
+                    dt4_recv_exit=tsc(r1_t5x) - tsc(r1_t4x),
+                    dt5_send_enter=tsc(r1_t5x) - tsc(r1_t5e),
+                    cli_ip=cli,
+                    srv_ip=srv,
+                    cli_port=cport,
+                    srv_port=sport,
+                    rx_bytes_end=128,
+                    tx_bytes_end=256,
+                    rx_len=64,
+                    tx_len=128,
+                    worker_id=0,
+                )
+            )
+
+            write_ring_file(
+                tdir / "dpdk_1001_rx_p0_q0.ring",
+                kind=join.SB_RING_DPDK_RX,
+                pid=1001,
+                tid=poll_tid,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=True,
+                driver_name="mlx5_pci",
+                records=rx_recs,
+                tsc_hz_hint=tsc_hz,
+            )
+            write_ring_file(
+                tdir / "dpdk_1001_tx_p0_q0.ring",
+                kind=join.SB_RING_DPDK_TX,
+                pid=1001,
+                tid=poll_tid,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=True,
+                driver_name="mlx5_pci",
+                records=tx_recs,
+                tsc_hz_hint=tsc_hz,
+            )
+            write_ring_file(
+                tdir / "mux_1001_w0.ring",
+                kind=join.SB_RING_MUX,
+                pid=1001,
+                tid=1001,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="ntcp",
+                records=mux_recs,
+                tsc_hz_hint=tsc_hz,
+            )
+
+        # One SPAN per idle period yields the same intervals as its ENTER+EXIT pair,
+        # per layer and key, and two back-to-back periods stay two intervals.
+        def idle(layer: int, state: int, mono: int, enter_mono: int = 0) -> "join.IdleEdgeRec":
+            return join.IdleEdgeRec(
+                ring_idx=0, pid=1001, layer=layer, state=state, cpu=33, raw_ts=0,
+                tid=1001, port_or_worker=0, queue_id=0, mono_ns=mono, enter_mono_ns=enter_mono,
+            )
+
+        periods = [(1_000, 2_000), (2_500, 4_000)]
+        edge_recs = []
+        span_recs = []
+        for layer in (join.SB_IDLE_LAYER_DPDK_RX, join.SB_IDLE_LAYER_MUX_EPOLL):
+            for lo, hi in periods:
+                edge_recs.append(idle(layer, join.SB_IDLE_STATE_ENTER, lo))
+                edge_recs.append(idle(layer, join.SB_IDLE_STATE_EXIT, hi))
+                span_recs.append(idle(layer, join.SB_IDLE_STATE_SPAN, hi, lo))
+        span_ivs = join.build_idle_intervals(span_recs)
+        self.assertEqual(span_ivs, join.build_idle_intervals(edge_recs))
+        self.assertEqual(
+            span_ivs,
+            ({(0, 0): periods}, {(1001, 0): periods}, {1001: periods}),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            edge_dir = root / "edge"
+            span_dir = root / "span"
+            build_trace(edge_dir, use_span=False)
+            build_trace(span_dir, use_span=True)
+
+            edge_py_report = join.join_trace(edge_dir, stack="ntcp", waterfalls_k=10)
+            span_py_report = join.join_trace(span_dir, stack="ntcp", waterfalls_k=10)
+            validate_report_schema(self, span_py_report)
+            # The mux ring holds one SPAN record where the edge trace holds ENTER+EXIT;
+            # everything else, attribution included, is identical.
+            self.assertEqual(span_py_report["metadata"]["mux_records_total"], 6)
+            self.assertEqual(edge_py_report["metadata"]["mux_records_total"], 7)
+            edge_py_same = json.loads(json.dumps(edge_py_report))
+            edge_py_same["metadata"]["mux_records_total"] = 6
+            self.assertEqual(span_py_report, edge_py_same)
+
+            # Both idle layers drive attribution: request 0's notify_sync is the
+            # DPDK idle [t0, t1) 1500 + mux idle [t2, t2 + 300) 300 + [t3, t4_enter) 200;
+            # the rest of [t2, t3) (500) and [t5_exit, t6) (1100) are queue. Dropping
+            # the DPDK span would remove 1500 ns of notify_sync, dropping the mux span
+            # would turn all 800 ns of [t2, t3) into notify_sync.
+            self.assertEqual(span_py_report["metadata"]["matched_requests"], 2)
+            wfs = sorted(span_py_report["waterfalls"], key=lambda w: w["request_id"])
+            self.assertEqual(len(wfs), 2)
+            self.assertEqual(
+                wfs[0]["buckets_ns"],
+                {"exec": 3900, "notify_sync": 2000, "queue": 1600, "preempt_direct": 0, "preempt_indirect": 0},
+            )
+            self.assertEqual(
+                wfs[1]["buckets_ns"],
+                {"exec": 2800, "notify_sync": 200, "queue": 4600, "preempt_direct": 0, "preempt_indirect": 0},
+            )
+
+            join_bin = _find_trace_tool("stackbench-trace-join")
+            if join_bin is None:
+                self.skipTest("stackbench-trace-join not found: C joiner parity not checked")
+            for tdir, py_report in ((span_dir, span_py_report), (edge_dir, edge_py_report)):
+                out_json = root / f"c_report_{tdir.name}.json"
+                res = subprocess.run(
+                    [join_bin, "--trace-dir", str(tdir), "--stack", "ntcp", "--out", str(out_json)],
                     capture_output=True,
                     text=True,
                 )

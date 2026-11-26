@@ -289,10 +289,12 @@ typedef struct {
     uint8_t state;
     uint16_t cpu;
     uint64_t raw_ts;
+    uint64_t enter_raw_ts;
     uint32_t tid;
     uint32_t port_or_worker;
     uint32_t queue_id;
     int64_t mono_ns;
+    int64_t enter_mono_ns;
 } IdleEdgeRec;
 VEC_DEFINE(IdleEdgeVec, IdleEdgeRec)
 
@@ -798,9 +800,9 @@ static void *ring_chunk_decode_fn(void *arg) {
             *oidle++ = (IdleEdgeRec){
                 .ring_idx = ring_idx, .pid = hdr_pid,
                 .layer = e->layer, .state = e->state, .cpu = e->cpu,
-                .raw_ts = e->ts, .tid = e->tid,
+                .raw_ts = e->ts, .enter_raw_ts = e->enter_ts, .tid = e->tid,
                 .port_or_worker = e->port_or_worker, .queue_id = e->queue_id,
-                .mono_ns = 0
+                .mono_ns = 0, .enter_mono_ns = 0
             };
             break;
         }
@@ -1086,9 +1088,9 @@ static void read_ring_file(
             IdleEdgeVec_push(all_idle, (IdleEdgeRec){
                 .ring_idx = ring_idx, .pid = hdr.pid,
                 .layer = e->layer, .state = e->state, .cpu = e->cpu,
-                .raw_ts = e->ts, .tid = e->tid,
+                .raw_ts = e->ts, .enter_raw_ts = e->enter_ts, .tid = e->tid,
                 .port_or_worker = e->port_or_worker, .queue_id = e->queue_id,
-                .mono_ns = 0
+                .mono_ns = 0, .enter_mono_ns = 0
             });
             break;
         }
@@ -2726,6 +2728,10 @@ static void build_idle_intervals(
                 if (u64_i64_pop(&dpdk_open, k, &t0) && e->mono_ns > t0) {
                     IvVec_push(iv_map_get_or_create(dpdk_idle_by_pq, k), (Interval){t0, e->mono_ns});
                 }
+            } else if (e->state == SB_IDLE_STATE_SPAN) {
+                if (e->mono_ns > e->enter_mono_ns) {
+                    IvVec_push(iv_map_get_or_create(dpdk_idle_by_pq, k), (Interval){e->enter_mono_ns, e->mono_ns});
+                }
             }
         } else if (e->layer == SB_IDLE_LAYER_MUX_EPOLL) {
             uint64_t k_pw = ((uint64_t)e->pid << 32) | (uint64_t)e->port_or_worker;
@@ -2743,6 +2749,13 @@ static void build_idle_intervals(
                     int64_t t0_t = 0;
                     if (u64_i64_pop(&mux_tid_open, (uint64_t)e->tid, &t0_t) && e->mono_ns > t0_t) {
                         IvVec_push(iv_map_get_or_create(mux_idle_by_tid, (uint64_t)e->tid), (Interval){t0_t, e->mono_ns});
+                    }
+                }
+            } else if (e->state == SB_IDLE_STATE_SPAN) {
+                if (e->mono_ns > e->enter_mono_ns) {
+                    IvVec_push(iv_map_get_or_create(mux_idle_by_pw, k_pw), (Interval){e->enter_mono_ns, e->mono_ns});
+                    if (e->tid != 0) {
+                        IvVec_push(iv_map_get_or_create(mux_idle_by_tid, (uint64_t)e->tid), (Interval){e->enter_mono_ns, e->mono_ns});
                     }
                 }
             }
@@ -5001,6 +5014,9 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         IdleEdgeRec *e = &all_idle.data[i];
         const TscCalibrator *cal = select_tsc_cal(e->ring_idx, e->pid, &global_cal, ring_cals, n_rings, &pid_cals, &fallback_cal, &headers, global_tsc_hint);
         e->mono_ns = tsc_cal_to_mono(cal, e->raw_ts);
+        if (e->state == SB_IDLE_STATE_SPAN) {
+            e->enter_mono_ns = tsc_cal_to_mono(cal, e->enter_raw_ts);
+        }
     }
 
     IvMap tx_submit_by_pw, tx_submit_by_tid;

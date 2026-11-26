@@ -12,6 +12,7 @@ typedef short              int16_t;
 typedef int                int32_t;
 typedef long long          int64_t;
 #else
+#include <stddef.h>
 #include <stdint.h>
 #endif
 
@@ -107,6 +108,7 @@ enum sb_rec_type {
 #define SB_IDLE_LAYER_MUX_EPOLL    1U
 #define SB_IDLE_STATE_EXIT         0U
 #define SB_IDLE_STATE_ENTER        1U
+#define SB_IDLE_STATE_SPAN         2U
 
 #define SB_MUX_FLAG_HAS_T3         (1U << 0)
 
@@ -174,16 +176,17 @@ struct sb_rec_dpdk_pkt {
 struct sb_rec_idle_edge {
     uint8_t  type;          /* SB_REC_IDLE_EDGE (5) */
     uint8_t  layer;         /* 0=dpdk_rx, 1=mux_epoll */
-    uint8_t  state;         /* 1=enter_idle, 0=exit_idle */
+    uint8_t  state;         /* 1=enter_idle, 0=exit_idle, 2=span [enter_ts, ts] */
     uint8_t  pad0;
     uint16_t cpu;
     uint16_t pad1;
-    uint64_t ts;
+    uint64_t ts;            /* edge timestamp, or span exit timestamp when state == SB_IDLE_STATE_SPAN */
     uint32_t tid;
     uint32_t port_or_worker;
     uint32_t queue_id;
     uint32_t pad2;
-    uint8_t  pad[32];
+    uint64_t enter_ts;      /* span enter timestamp when state == SB_IDLE_STATE_SPAN, else 0 */
+    uint8_t  pad[24];
 };
 
 struct sb_rec_mux_req {
@@ -320,5 +323,8 @@ _Static_assert(sizeof(struct sb_rec_tx_submit) == 64, "sb_rec_tx_submit must be 
 _Static_assert(sizeof(union sb_trace_rec) == 64, "sb_trace_rec must be 64 bytes");
 _Static_assert(sizeof(struct sb_log_part) == 64, "sb_log_part must be 64 bytes");
 _Static_assert(sizeof(struct sb_cpu_sched_state) == 64, "sb_cpu_sched_state must be 64 bytes");
+#ifndef __bpf__
+_Static_assert(offsetof(struct sb_rec_idle_edge, enter_ts) == 32, "sb_rec_idle_edge.enter_ts must be at offset 32");
+#endif
 
 #endif /* SB_TRACE_WIRE_H */
