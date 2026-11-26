@@ -37,7 +37,7 @@
 
 #define SB_DEFAULT_RING_MB 16UL
 #define SB_MIN_RING_MB     1UL
-#define SB_MAX_RING_MB     256UL
+#define SB_MAX_RING_MB     4096UL
 
 struct sb_parsed_tcp {
 	uint32_t src_ip;      /* host byte order */
@@ -68,6 +68,7 @@ struct sb_queue_ctx {
 	uint8_t        tid_set;
 	int            ts_off;
 	uint64_t       ts_flag_mask;
+	uint64_t       idle_enter_tsc;
 	uint64_t       last_sync_tsc;
 	uint64_t       sync_interval_tsc;
 };
@@ -164,8 +165,11 @@ sb_trace_dir_if_enabled(void)
 static uint64_t
 sb_ring_bytes_from_env(void)
 {
-	const char *val = getenv("STACKBENCH_TRACE_RING_MB");
+	const char *val = getenv("STACKBENCH_DPDK_RING_MB");
 	unsigned long mb = SB_DEFAULT_RING_MB;
+
+	if (val == NULL || val[0] == '\0')
+		val = getenv("STACKBENCH_TRACE_RING_MB");
 
 	if (val != NULL && val[0] != '\0') {
 		char *end = NULL;
@@ -524,20 +528,21 @@ sb_emit_conn_isn(struct sb_queue_ctx *q, uint8_t dir, uint16_t cpu,
 }
 
 static inline void
-sb_emit_idle_edge(struct sb_queue_ctx *q, uint8_t state, uint16_t cpu,
-		  uint32_t tid, uint64_t ts)
+sb_emit_idle_span(struct sb_queue_ctx *q, uint16_t cpu, uint32_t tid,
+		  uint64_t enter_ts, uint64_t exit_ts)
 {
 	union sb_trace_rec rec;
 
 	memset(&rec, 0, sizeof(rec));
 	rec.idle_edge.type = SB_REC_IDLE_EDGE;
 	rec.idle_edge.layer = SB_IDLE_LAYER_DPDK_RX;
-	rec.idle_edge.state = state;
+	rec.idle_edge.state = SB_IDLE_STATE_SPAN;
 	rec.idle_edge.cpu = cpu;
-	rec.idle_edge.ts = ts;
+	rec.idle_edge.ts = exit_ts;
 	rec.idle_edge.tid = tid;
 	rec.idle_edge.port_or_worker = q->port_id;
 	rec.idle_edge.queue_id = q->queue_id;
+	rec.idle_edge.enter_ts = enter_ts;
 
 	sb_ring_write(&q->ring, &rec);
 }
@@ -604,9 +609,10 @@ sb_dpdk_rx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
 		return nb_pkts;
 	}
 
-	/* Steady-state active idle empty poll: use plain rte_rdtsc() to avoid
-	 * rdtscp serialization when nothing arrived. */
-	if (is_active && q->was_active && nb_pkts == 0U && q->is_idle) {
+	/* Steady-state active empty poll: use plain rte_rdtsc() to avoid
+	 * rdtscp serialization when nothing arrived and no idle transition
+	 * needs to be recorded. */
+	if (is_active && q->was_active && nb_pkts == 0U && (!q->hw_rx_ts || q->is_idle)) {
 		t1 = rte_rdtsc();
 		if (sb_unlikely(t1 > q->last_sync_tsc &&
 				(t1 - q->last_sync_tsc) >= q->sync_interval_tsc)) {
@@ -630,10 +636,13 @@ sb_dpdk_rx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
 
 	/* Window open/close or periodic ~50 ms clock sync while active. */
 	if (sb_unlikely(is_active != q->was_active)) {
+		if (!is_active) {
+			if (q->hw_rx_ts && q->is_idle)
+				sb_emit_idle_span(q, cpu, tid, q->idle_enter_tsc, t1);
+			q->is_idle = 0U;
+		}
 		sb_emit_clock_sync(q, tid, cpu);
 		q->was_active = is_active;
-		if (!is_active)
-			q->is_idle = 0U;
 	} else if (is_active &&
 		   sb_unlikely(t1 > q->last_sync_tsc &&
 			       (t1 - q->last_sync_tsc) >= q->sync_interval_tsc)) {
@@ -641,16 +650,21 @@ sb_dpdk_rx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
 	}
 
 	if (is_active) {
-		if (nb_pkts == 0U) {
-			if (!q->is_idle) {
-				q->is_idle = 1U;
-				sb_emit_idle_edge(q, 1U, cpu, tid, t1);
+		if (!q->hw_rx_ts) {
+			if (nb_pkts == 0U)
+				return 0U;
+		} else {
+			if (nb_pkts == 0U) {
+				if (!q->is_idle) {
+					q->idle_enter_tsc = t1;
+					q->is_idle = 1U;
+				}
+				return 0U;
 			}
-			return 0U;
-		}
-		if (q->is_idle) {
-			q->is_idle = 0U;
-			sb_emit_idle_edge(q, 0U, cpu, tid, t1);
+			if (q->is_idle) {
+				q->is_idle = 0U;
+				sb_emit_idle_span(q, cpu, tid, q->idle_enter_tsc, t1);
+			}
 		}
 	} else if (nb_pkts == 0U) {
 		return 0U;

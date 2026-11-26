@@ -139,23 +139,30 @@ _Static_assert(sizeof(struct sb_rec_dpdk_pkt) == 64,
 #define SB_IDLE_LAYER_DPDK_RX   0U
 #define SB_IDLE_LAYER_MUX_EPOLL 1U
 
+#define SB_IDLE_STATE_EXIT  0U
+#define SB_IDLE_STATE_ENTER 1U
+#define SB_IDLE_STATE_SPAN  2U
+
 struct sb_rec_idle_edge {
 	uint8_t  type;            /* SB_REC_IDLE_EDGE */
 	uint8_t  layer;           /* 0=dpdk_rx, 1=mux_epoll */
-	uint8_t  state;           /* 1=enter_idle, 0=exit_idle */
+	uint8_t  state;           /* 1=enter_idle, 0=exit_idle, 2=span [enter_ts, ts] */
 	uint8_t  pad0;
 	uint16_t cpu;
 	uint16_t pad1;
-	uint64_t ts;              /* rdtsc */
+	uint64_t ts;              /* rdtsc (exit_ts when state == SB_IDLE_STATE_SPAN) */
 	uint32_t tid;
 	uint32_t port_or_worker;
 	uint32_t queue_id;
 	uint32_t pad2;
-	uint8_t  pad[32];
+	uint64_t enter_ts;        /* rdtsc enter_ts when state == SB_IDLE_STATE_SPAN, else 0 */
+	uint8_t  pad[24];
 };
 
 _Static_assert(sizeof(struct sb_rec_idle_edge) == 64,
 	       "struct sb_rec_idle_edge must be 64 bytes");
+_Static_assert(offsetof(struct sb_rec_idle_edge, enter_ts) == 32,
+	       "sb_rec_idle_edge.enter_ts must be at offset 32");
 
 union sb_trace_rec {
 	uint8_t                  raw[64];
