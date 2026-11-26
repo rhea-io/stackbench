@@ -531,15 +531,35 @@ class TscCalibrator:
     """
 
     MIN_ANCHOR_SPACING_NS = 10_000_000  # 10 ms between piecewise knots
+    MAX_BRACKET_MEDIAN_FACTOR = 2
+    MIN_BRACKET_SLACK_NS = 1_000
 
     def __init__(self, anchors: list[tuple[int, int, int]], tsc_hz_hint: int = 0):
         # anchors: (tsc_mid_x2, mono_ns, bracket_tsc)
         self.tsc_hz_hint = tsc_hz_hint
         self.tscs_x2: list[int] = []
         self.monos: list[int] = []
+        self.dropped_wide = 0
 
         if not anchors:
             return
+
+        # The anchor places mono_ns at the midpoint of its [rdtsc_lo, rdtsc_mid]
+        # bracket, so its error is up to half the bracket. An IRQ or softirq that
+        # hits the emitting CPU inside the bracket widens it to several us, and as
+        # a knot that anchor bends both adjacent segments (T5 lands after T6).
+        # Drop anchors wider than max(2 x median, median + 1 us).
+        brackets = sorted(a[2] for a in anchors)
+        median = brackets[len(brackets) // 2]
+        if tsc_hz_hint > 0:
+            slack = (tsc_hz_hint * self.MIN_BRACKET_SLACK_NS) // 1_000_000_000
+        else:
+            slack = self.MIN_BRACKET_SLACK_NS
+        limit = max(self.MAX_BRACKET_MEDIAN_FACTOR * median, median + slack)
+        tight = [a for a in anchors if a[2] <= limit]
+        if len(tight) >= 2:
+            self.dropped_wide = len(anchors) - len(tight)
+            anchors = tight
 
         # Sort by tsc_mid_x2; on ties prefer smaller bracket
         sorted_a = sorted(anchors, key=lambda x: (x[0], x[2]))
@@ -2361,6 +2381,7 @@ def join_trace(
             "unmatched_mux_requests": unmatched_count,
             "unmatched_rate": unmatched_rate,
             "clock_sync_pairs": len(all_clock_syncs) + len(phc_pairs),
+            "clock_sync_dropped_wide": global_cal.dropped_wide,
             "conservation_max_err_ns": conservation_max_err_ns,
             "clock_bit_width": detected_bit_width if has_dpdk_pkts else 64,
             "t0_invalid_count": t0_invalid_count,

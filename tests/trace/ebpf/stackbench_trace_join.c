@@ -1229,6 +1229,7 @@ typedef struct {
     int64_t *monos;
     size_t len;
     uint64_t tsc_hz_hint;
+    size_t dropped_wide;
 } TscCalibrator;
 
 static int cmp_tsc_anchor(const void *a, const void *b) {
@@ -1241,13 +1242,43 @@ static int cmp_tsc_anchor(const void *a, const void *b) {
     return 0;
 }
 
+static int cmp_tsc_bracket(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a;
+    int64_t y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
 static void tsc_cal_init(TscCalibrator *cal, const TscAnchor *anchors, size_t n, uint64_t tsc_hz_hint) {
     memset(cal, 0, sizeof(*cal));
     cal->tsc_hz_hint = tsc_hz_hint;
     if (n == 0) return;
 
+    /* The anchor places mono_ns at the midpoint of its [rdtsc_lo, rdtsc_mid]
+     * bracket, so its error is up to half the bracket. An IRQ or softirq that
+     * hits the emitting CPU inside the bracket widens it to several us, and as
+     * a knot that anchor bends both adjacent segments (T5 lands after T6).
+     * Drop anchors wider than max(2 x median, median + 1 us). */
+    int64_t *brackets = (int64_t *)xmalloc(n * sizeof(int64_t));
+    for (size_t i = 0; i < n; i++) brackets[i] = anchors[i].bracket;
+    qsort(brackets, n, sizeof(int64_t), cmp_tsc_bracket);
+    int64_t median = brackets[n / 2];
+    free(brackets);
+    int64_t slack = (tsc_hz_hint > 0)
+        ? (int64_t)(((__int128)tsc_hz_hint * 1000) / 1000000000)
+        : 1000;
+    int64_t limit = (2 * median > median + slack) ? 2 * median : median + slack;
+
     TscAnchor *sorted_a = (TscAnchor *)xmalloc(n * sizeof(TscAnchor));
-    memcpy(sorted_a, anchors, n * sizeof(TscAnchor));
+    size_t n_tight = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (anchors[i].bracket <= limit) sorted_a[n_tight++] = anchors[i];
+    }
+    if (n_tight >= 2) {
+        cal->dropped_wide = n - n_tight;
+        n = n_tight;
+    } else {
+        memcpy(sorted_a, anchors, n * sizeof(TscAnchor));
+    }
     qsort(sorted_a, n, sizeof(TscAnchor), cmp_tsc_anchor);
 
     TscAnchor *buckets = (TscAnchor *)xmalloc(n * sizeof(TscAnchor));
@@ -4861,6 +4892,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     }
     TscCalibrator global_cal;
     tsc_cal_init(&global_cal, global_anchors.data, global_anchors.len, global_tsc_hint);
+    size_t clock_sync_dropped_wide = global_cal.dropped_wide;
     TscAnchorVec_free(&global_anchors);
 
     /* 2. Build DPDK NIC clock calibrators */
@@ -5586,6 +5618,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     fprintf(out, "    \"unmatched_mux_requests\": %" PRId64 ",\n", unmatched_count);
     fputs("    \"unmatched_rate\": ", out); fprint_round(out, unmatched_rate, 6); fputs(",\n", out);
     fprintf(out, "    \"clock_sync_pairs\": %zu,\n", all_cs.len + ebpf_meta.phc_sync.len);
+    fprintf(out, "    \"clock_sync_dropped_wide\": %zu,\n", clock_sync_dropped_wide);
     fprintf(out, "    \"conservation_max_err_ns\": %" PRId64 ",\n", conservation_max_err_ns);
     fprintf(out, "    \"clock_bit_width\": %d,\n", has_dpdk_pkts ? detected_bit_width : 64);
     fprintf(out, "    \"t0_invalid_count\": %" PRId64 ",\n", t0_invalid_count);

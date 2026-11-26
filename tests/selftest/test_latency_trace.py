@@ -387,6 +387,7 @@ def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
         "unmatched_mux_requests",
         "unmatched_rate",
         "clock_sync_pairs",
+        "clock_sync_dropped_wide",
         "conservation_max_err_ns",
         "clock_bit_width",
         "mux_ring_count",
@@ -405,6 +406,7 @@ def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
         tc.assertIn(key, meta)
     tc.assertIsInstance(meta["hw_rx_ts"], bool)
     for int_key in (
+        "clock_sync_dropped_wide",
         "mux_ring_count",
         "ebpf_ring_count",
         "dpdk_ring_count",
@@ -3726,6 +3728,175 @@ class LatencyTraceTest(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 c_report = json.loads(out_json.read_text(encoding="utf-8"))
                 self.assertEqual(c_report, py_report)
+
+    def test_24_wide_bracket_clock_sync_dropped_and_c_parity(self) -> None:
+        """A CLOCK_SYNC whose bracket an IRQ widened is not a calibration knot: no T6 < T5_enter clamp, C parity."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t24_") as tmp:
+            tdir = Path(tmp)
+            mono_base = 20_000_000_000
+            tsc = lambda m: 2 * m  # tsc_hz_hint 2 GHz
+            cli_ip = 0x0A000002
+            srv_ip = 0x0A000001
+            srv_port = 11211
+            cli_port = 44000
+            req_len = 64
+            resp_len = 32
+            tid = 501
+            tgid = 500
+            cpu = 4
+            bad_m = mono_base + 100_000_000
+
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_base + 200_000_000)
+            (tdir / "ebpf_meta.json").write_text(
+                json.dumps(
+                    {
+                        "driver_name": "mlx5_core",
+                        "hw_rx_ts": False,
+                        "sw_rx_ts": True,
+                        "bpf_dropped": 0,
+                        "mono_minus_realtime_ns": 0,
+                        "phc_sync": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # The request ends 1 us after the wide anchor's true read time.
+            t1 = bad_m - 20_000
+            t2 = t1 + 4_000
+            t3 = t2 + 6_000
+            t4_en = t3 + 1_000
+            t4_ex = t4_en + 2_000
+            t5_en = t4_ex + 5_000
+            t5_ex = t5_en + 2_000
+            t6 = t5_ex + 1_000
+
+            mux_recs: list[bytes] = []
+            for off in (0, 50_000_000, 100_000_000, 150_000_000, 200_000_000):
+                m = mono_base + off
+                if m == bad_m:
+                    # An IRQ hit before clock_gettime: 23,000-cycle (11.5 us)
+                    # bracket with mono_ns read 1,000 cycles before its end, so
+                    # its midpoint sits 5.25 us before the true read time.
+                    lo, mid = tsc(m) - 22_000, tsc(m) + 1_000
+                else:
+                    lo, mid = tsc(m) - 1_000, tsc(m) + 1_000
+                mux_recs.append(rec_clock_sync(flags=0, cpu=cpu, tid=tid, rdtsc_lo=lo, mono_ns=m, rdtsc_mid=mid))
+            mux_recs.append(
+                rec_mux_req(
+                    cpu=cpu,
+                    tid=tid,
+                    t5_send_exit=tsc(t5_ex),
+                    dt3_epoll_ret=tsc(t5_ex) - tsc(t3),
+                    dt4_recv_enter=tsc(t5_ex) - tsc(t4_en),
+                    dt4_recv_exit=tsc(t5_ex) - tsc(t4_ex),
+                    dt5_send_enter=tsc(t5_ex) - tsc(t5_en),
+                    cli_ip=cli_ip,
+                    srv_ip=srv_ip,
+                    cli_port=cli_port,
+                    srv_port=srv_port,
+                    rx_bytes_end=req_len,
+                    tx_bytes_end=resp_len,
+                    rx_len=req_len,
+                    tx_len=resp_len,
+                    worker_id=0,
+                    has_t3=True,
+                )
+            )
+            write_ring_file(
+                tdir / "mux_500_w0.ring",
+                kind=join.SB_RING_MUX,
+                pid=tgid,
+                tid=tid,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="linux",
+                records=mux_recs,
+            )
+
+            ebpf_recs = [
+                rec_conn_isn(direction=0, cpu=cpu, tid=tid, ts=mono_base + 100, cli_ip=cli_ip, srv_ip=srv_ip, cli_port=cli_port, srv_port=srv_port, first_data_seq=1000),
+                rec_conn_isn(direction=1, cpu=cpu, tid=tid, ts=mono_base + 100, cli_ip=cli_ip, srv_ip=srv_ip, cli_port=cli_port, srv_port=srv_port, first_data_seq=2000),
+                rec_ebpf_pkt(
+                    is_rx=True,
+                    flags=join.SB_EBPF_FLAG_HAS_T1_SW,
+                    cpu=cpu,
+                    tid=tid,
+                    t2_or_t6_mono_ns=t2,
+                    t0_hwtstamp_ns=0,
+                    t1_skb_tstamp_ns=t1,
+                    cli_ip=cli_ip,
+                    srv_ip=srv_ip,
+                    cli_port=cli_port,
+                    srv_port=srv_port,
+                    tcp_seq=1000,
+                    payload_len=req_len,
+                ),
+                rec_ebpf_pkt(
+                    is_rx=False,
+                    flags=0,
+                    cpu=cpu,
+                    tid=tid,
+                    t2_or_t6_mono_ns=t6,
+                    t0_hwtstamp_ns=0,
+                    t1_skb_tstamp_ns=0,
+                    cli_ip=cli_ip,
+                    srv_ip=srv_ip,
+                    cli_port=cli_port,
+                    srv_port=srv_port,
+                    tcp_seq=2000,
+                    payload_len=resp_len,
+                ),
+            ]
+            write_ring_file(
+                tdir / "ebpf_600.ring",
+                kind=join.SB_RING_EBPF,
+                pid=600,
+                tid=600,
+                port_or_worker=0,
+                queue_id=0,
+                hw_rx_ts=False,
+                driver_name="mlx5_core",
+                records=ebpf_recs,
+            )
+
+            py_report = join.join_trace(tdir, stack="linux", waterfalls_k=5)
+            validate_report_schema(self, py_report)
+
+            meta = py_report["metadata"]
+            self.assertEqual(meta["matched_requests"], 1)
+            # Median bracket 2,000 cycles -> limit max(4,000, 2,000 + 2,000) = 4,000.
+            self.assertEqual(meta["clock_sync_dropped_wide"], 1)
+            self.assertEqual(meta["monotonic_clamp_count"], 0)
+            self.assertEqual(meta["monotonic_clamps_by_stage"], {})
+            self.assertEqual(
+                py_report["waterfalls"][0]["stages_ns"],
+                {
+                    "total": 21_000,
+                    "t1_to_t2": 4_000,
+                    "t2_to_t3": 6_000,
+                    "t3_to_t4_enter": 1_000,
+                    "t4_enter_to_t4_exit": 2_000,
+                    "t4_exit_to_t5_enter": 5_000,
+                    "t5_enter_to_t5_exit": 2_000,
+                    "t5_enter_to_t6": 3_000,
+                    "t5_exit_to_t6": 1_000,
+                },
+            )
+
+            join_bin = _find_trace_tool("stackbench-trace-join")
+            if join_bin is None:
+                self.skipTest("stackbench-trace-join not found: C joiner parity not checked")
+            out_json = tdir / "c_report.json"
+            res = subprocess.run(
+                [join_bin, "--trace-dir", str(tdir), "--stack", "linux", "--out", str(out_json)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            c_report = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(c_report, py_report)
 
 
 class TestLatencyTraceHarnessIntegration(unittest.TestCase):
