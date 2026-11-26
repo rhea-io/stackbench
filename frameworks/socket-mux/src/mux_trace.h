@@ -89,19 +89,26 @@ struct sb_rec_clock_sync {
     uint8_t  pad[8];
 };
 
+#define SB_IDLE_LAYER_DPDK_RX   0U
+#define SB_IDLE_LAYER_MUX_EPOLL 1U
+#define SB_IDLE_STATE_EXIT      0U
+#define SB_IDLE_STATE_ENTER     1U
+#define SB_IDLE_STATE_SPAN      2U
+
 struct sb_rec_idle_edge {
     uint8_t  type;            /* SB_REC_IDLE_EDGE */
     uint8_t  layer;           /* 1=mux_epoll */
-    uint8_t  state;           /* 1=enter_idle, 0=exit_idle */
+    uint8_t  state;           /* 1=enter_idle, 0=exit_idle, 2=span [enter_ts, ts] */
     uint8_t  pad0;
     uint16_t cpu;
     uint16_t pad1;
-    uint64_t ts;              /* rdtsc */
+    uint64_t ts;              /* rdtsc (exit_ts when state == SB_IDLE_STATE_SPAN) */
     uint32_t tid;
     uint32_t port_or_worker;  /* worker_id */
     uint32_t queue_id;        /* 0 */
     uint32_t pad2;
-    uint8_t  pad[32];
+    uint64_t enter_ts;        /* rdtsc enter_ts when state == SB_IDLE_STATE_SPAN, else 0 */
+    uint8_t  pad[24];
 };
 
 /* Sentinel for missing/overflow delta in sb_rec_mux_req */
@@ -155,6 +162,7 @@ _Static_assert(sizeof(struct sb_trace_ctrl) == 64, "sb_trace_ctrl must be 64 byt
 _Static_assert(sizeof(struct sb_ring_header) == 128, "sb_ring_header must be 128 bytes");
 _Static_assert(sizeof(struct sb_rec_clock_sync) == 64, "sb_rec_clock_sync must be 64 bytes");
 _Static_assert(sizeof(struct sb_rec_idle_edge) == 64, "sb_rec_idle_edge must be 64 bytes");
+_Static_assert(offsetof(struct sb_rec_idle_edge, enter_ts) == 32, "sb_rec_idle_edge.enter_ts must be at offset 32");
 _Static_assert(sizeof(struct sb_rec_mux_req) == 64, "sb_rec_mux_req must be 64 bytes");
 _Static_assert(sizeof(struct sb_rec_tx_submit) == 64, "sb_rec_tx_submit must be 64 bytes");
 _Static_assert(sizeof(union sb_trace_rec) == 64, "sb_trace_rec must be 64 bytes");
@@ -163,6 +171,7 @@ static_assert(sizeof(struct sb_trace_ctrl) == 64, "sb_trace_ctrl must be 64 byte
 static_assert(sizeof(struct sb_ring_header) == 128, "sb_ring_header must be 128 bytes");
 static_assert(sizeof(struct sb_rec_clock_sync) == 64, "sb_rec_clock_sync must be 64 bytes");
 static_assert(sizeof(struct sb_rec_idle_edge) == 64, "sb_rec_idle_edge must be 64 bytes");
+static_assert(offsetof(struct sb_rec_idle_edge, enter_ts) == 32, "sb_rec_idle_edge.enter_ts must be at offset 32");
 static_assert(sizeof(struct sb_rec_mux_req) == 64, "sb_rec_mux_req must be 64 bytes");
 static_assert(sizeof(struct sb_rec_tx_submit) == 64, "sb_rec_tx_submit must be 64 bytes");
 static_assert(sizeof(union sb_trace_rec) == 64, "sb_trace_rec must be 64 bytes");

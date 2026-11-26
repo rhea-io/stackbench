@@ -42,8 +42,8 @@ static inline void trace_preempt_enable(int was_in_rt) { (void)was_in_rt; }
 #define MUX_TRACE_INIT_CAP      4096U
 #define MUX_TRACE_DEFAULT_MB    16L
 #define MUX_TRACE_MIN_MB        1L
-#define MUX_TRACE_MAX_MB        256L
-#define MUX_TRACE_IDLE_LAYER    1U /* 1 = mux_epoll */
+#define MUX_TRACE_MAX_MB        4096L
+#define MUX_TRACE_IDLE_LAYER    SB_IDLE_LAYER_MUX_EPOLL
 
 enum conn_slot_state {
     SLOT_EMPTY     = 0,
@@ -355,8 +355,8 @@ static void emit_clock_sync(struct mux_trace_worker *w)
     ring_commit(w);
 }
 
-static void emit_idle_edge(struct mux_trace_worker *w, uint8_t state,
-                           uint64_t ts, uint16_t cpu)
+static void emit_idle_span(struct mux_trace_worker *w, uint64_t enter_ts,
+                           uint64_t exit_ts, uint16_t cpu)
 {
     union sb_trace_rec *slot = ring_reserve(w);
     if (!slot)
@@ -366,12 +366,13 @@ static void emit_idle_edge(struct mux_trace_worker *w, uint8_t state,
     memset(r, 0, sizeof(*r));
     r->type = SB_REC_IDLE_EDGE;
     r->layer = MUX_TRACE_IDLE_LAYER;
-    r->state = state;
+    r->state = SB_IDLE_STATE_SPAN;
     r->cpu = cpu;
-    r->ts = ts;
+    r->ts = exit_ts;
     r->tid = w->tid;
     r->port_or_worker = w->worker_id;
     r->queue_id = 0;
+    r->enter_ts = enter_ts;
     ring_commit(w);
 }
 
@@ -379,8 +380,7 @@ static void flush_pending_idle(struct mux_trace_worker *w)
 {
     if (!w->has_pending_idle)
         return;
-    emit_idle_edge(w, 1, w->pending_idle_enter, w->pending_idle_cpu);
-    emit_idle_edge(w, 0, w->pending_idle_exit, w->pending_idle_cpu);
+    emit_idle_span(w, w->pending_idle_enter, w->pending_idle_exit, w->pending_idle_cpu);
     w->has_pending_idle = 0;
 }
 
@@ -436,12 +436,19 @@ static inline uint32_t calc_delta(uint64_t anchor, uint64_t earlier)
 
 static long parse_ring_mb(void)
 {
-    const char *env = getenv("STACKBENCH_TRACE_RING_MB");
+    const char *env = getenv("STACKBENCH_MUX_RING_MB");
+    if (!env || !env[0])
+        env = getenv("STACKBENCH_TRACE_RING_MB");
     if (!env || !env[0])
         return MUX_TRACE_DEFAULT_MB;
+    errno = 0;
     char *end = NULL;
     long val = strtol(env, &end, 10);
-    if (end == env || val <= 0)
+    if (end == env || *end != '\0')
+        return MUX_TRACE_DEFAULT_MB;
+    if (errno == ERANGE)
+        return (val == LONG_MAX) ? MUX_TRACE_MAX_MB : MUX_TRACE_DEFAULT_MB;
+    if (val <= 0)
         return MUX_TRACE_DEFAULT_MB;
     if (val < MUX_TRACE_MIN_MB)
         val = MUX_TRACE_MIN_MB;

@@ -196,7 +196,8 @@ if(BACKEND STREQUAL "ntcp")
 endif()
 
 if(MUX_LATENCY_TRACE)
-    add_executable(mux_trace_test mux_trace_test.c ../src/mux_trace.c)
+    # mux_trace_test.c #includes ../src/mux_trace.c to reach its static helpers.
+    add_executable(mux_trace_test mux_trace_test.c)
     target_compile_definitions(mux_trace_test PRIVATE MUX_LATENCY_TRACE=1)
     target_compile_options(mux_trace_test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
     target_include_directories(mux_trace_test PRIVATE ../src)
