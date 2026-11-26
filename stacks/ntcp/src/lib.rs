@@ -940,6 +940,20 @@ fn build_owner(global: &Global, index: usize, seed: Seed) -> Result<Started, (i3
                     format!("attach DPDK queue {index}: {e}"),
                 )
             })?;
+            // Whether the queue sends payload by extbuf, and why not.
+            eprintln!(
+                "ntcp: port {} q{} tx_zero_copy={} ({})",
+                queue.port_id(),
+                queue.queue(),
+                if queue.zero_copy_error().is_none() {
+                    "on"
+                } else {
+                    "off"
+                },
+                queue
+                    .zero_copy_error()
+                    .map_or("-".to_owned(), |e| e.to_string()),
+            );
             network.link = ntcp_native::Link::Ethernet {
                 local_mac: port.neighbors.local_mac(),
                 next_hop: ntcp_native::EthernetNextHop::Arp {
@@ -1132,6 +1146,12 @@ pub extern "C" fn ntcp_mux_thread_fini() -> c_int {
         return -libc::ENOTSUP;
     };
     current.owner.flush();
+    if let Some(tx) = current.owner.tx_external() {
+        eprintln!(
+            "ntcp: port {} q{} tx_external={}",
+            tx.port, tx.queue, tx.packets
+        );
+    }
     let counts = (
         status::counters(&current.owner.counters(), &current.owner.icmp_counters()),
         status::refusals(current.owner.refusals()),
@@ -2510,6 +2530,9 @@ mod tests {
         fn rx_timestamps(&self) -> Option<std::io::Result<engine::RxTimestamps>> {
             self.net.rx_timestamps()
         }
+        fn tx_external(&self) -> Option<engine::TxExternal> {
+            self.net.tx_external()
+        }
         fn shutdown_write(&mut self, id: ntcp_native::ConnId) -> ntcp_native::Result<()> {
             self.net.shutdown_write(id)
         }
@@ -2749,6 +2772,9 @@ mod tests {
         }
         fn rx_timestamps(&self) -> Option<std::io::Result<engine::RxTimestamps>> {
             Engine::rx_timestamps(&self.net)
+        }
+        fn tx_external(&self) -> Option<engine::TxExternal> {
+            Engine::tx_external(&self.net)
         }
         fn shutdown_write(&mut self, id: ConnId) -> ntcp_native::Result<()> {
             Engine::shutdown_write(&mut self.net, id)
@@ -3383,6 +3409,7 @@ mod tests {
             -> ntcp_native::DrainReport);
         uncounted!(ref read_device_clock() -> Option<std::io::Result<u64>>);
         uncounted!(ref rx_timestamps() -> Option<std::io::Result<engine::RxTimestamps>>);
+        uncounted!(ref tx_external() -> Option<engine::TxExternal>);
         uncounted!(mut shutdown_write(id: ConnId) -> ntcp_native::Result<()>);
         uncounted!(mut close(id: ConnId) -> ntcp_native::Result<()>);
         uncounted!(mut abort(id: ConnId) -> ntcp_native::Result<()>);

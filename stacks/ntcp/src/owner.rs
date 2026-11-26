@@ -1104,6 +1104,10 @@ impl Owner {
         self.net.icmp_counters()
     }
 
+    pub fn tx_external(&self) -> Option<crate::engine::TxExternal> {
+        self.net.tx_external()
+    }
+
     /// Whether a listener opened or closed since the last call.
     pub fn take_listeners_changed(&mut self) -> bool {
         std::mem::take(&mut self.listeners_changed)
@@ -2873,6 +2877,9 @@ mod tests {
         }
         fn icmp_counters(&self) -> ntcp_native::IcmpOutputCounters {
             ntcp_native::IcmpOutputCounters::default()
+        }
+        fn tx_external(&self) -> Option<crate::engine::TxExternal> {
+            None
         }
         fn set_wake_fd(&mut self, _: OwnedFd) -> ntcp_native::Result<()> {
             unimplemented!()

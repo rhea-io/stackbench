@@ -29,6 +29,12 @@ pub trait Backend: PacketIo + 'static {
     fn rx_timestamps(&self) -> Option<io::Result<RxTimestamps>> {
         None
     }
+
+    /// The packets its queue sent with payload attached as external
+    /// buffers, not copied; None for a backend with no such queue.
+    fn tx_external(&self) -> Option<TxExternal> {
+        None
+    }
 }
 
 /// A queue's hardware RX timestamps (ntcp-io-dpdk's RxTimestampStatus).
@@ -36,6 +42,14 @@ pub trait Backend: PacketIo + 'static {
 pub struct RxTimestamps {
     pub supported: bool,
     pub queue_enabled: Option<bool>,
+}
+
+/// A DPDK queue's packets sent by extbuf (HostedQueue::tx_external).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TxExternal {
+    pub port: u16,
+    pub queue: u16,
+    pub packets: u64,
 }
 
 pub trait Engine {
@@ -60,6 +74,8 @@ pub trait Engine {
     fn read_device_clock(&self) -> Option<io::Result<u64>>;
     /// Backend::rx_timestamps of the Network's backend.
     fn rx_timestamps(&self) -> Option<io::Result<RxTimestamps>>;
+    /// Backend::tx_external of the Network's backend.
+    fn tx_external(&self) -> Option<TxExternal>;
     fn shutdown_write(&mut self, id: ConnId) -> Result<()>;
     fn close(&mut self, id: ConnId) -> Result<()>;
     fn abort(&mut self, id: ConnId) -> Result<()>;
@@ -141,6 +157,9 @@ impl<P: Backend> Engine for Network<P> {
     }
     fn rx_timestamps(&self) -> Option<io::Result<RxTimestamps>> {
         self.backend().rx_timestamps()
+    }
+    fn tx_external(&self) -> Option<TxExternal> {
+        self.backend().tx_external()
     }
     fn shutdown_write(&mut self, id: ConnId) -> Result<()> {
         Network::shutdown_write(self, id)
@@ -339,6 +358,13 @@ impl Backend for ntcp_io_dpdk::HostedQueue {
                     supported: status.supported,
                     queue_enabled: status.queue_enabled,
                 })
+        })
+    }
+    fn tx_external(&self) -> Option<TxExternal> {
+        Some(TxExternal {
+            port: self.port_id(),
+            queue: self.queue(),
+            packets: ntcp_io_dpdk::HostedQueue::tx_external(self),
         })
     }
 }
