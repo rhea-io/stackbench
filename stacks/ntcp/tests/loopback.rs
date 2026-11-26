@@ -1122,17 +1122,35 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
                 assert_eq!(set_linger(fd, 1, 0, LINGER_LEN), 0);
                 assert_eq!(ntcp_mux_close(fd), 0);
             }
-            let left = own_counters(file, 1, "one-left");
-            let (peak, left) = (
-                counter(&held, "buffer_bytes"),
-                counter(&left, "buffer_bytes"),
-            );
-            // Its reserve, whatever it was, published downward since.
-            assert!(
-                peak - left >= 2 * batch,
-                "owner 1's charge fell only {} from {peak}",
-                peak - left
-            );
+            // An abort only asks for one (Network::abort, ntcp-native
+            // lib.rs:2406-2417). The next drive carries it out, Closed with
+            // its reset pending (Connection::abort), and polls the reset out
+            // (connection.rs:14073-14077); the connection's send ring,
+            // chunks and ledgers return only when ntcp releases it, once the
+            // shim drained its Closed event, a drive later (driver.rs:
+            // 3038-3047; Endpoint::release, refresh_walk, reclaim,
+            // recycle_connection: endpoint.rs:4678-4684, 4219-4258). An
+            // owner answers a snapshot from a drive at most every
+            // SNAPSHOT_POLL_NS: once owner 1 sat that long unscheduled, the
+            // first answer may come from the drive that carried the aborts
+            // out, and a reset the backend refused (WouldBlock) waits for a
+            // later one. So owner 1 drives, asking again, until its reserve,
+            // whatever it was, published downward since.
+            let peak = counter(&held, "buffer_bytes");
+            let (start, mut look) = (Instant::now(), 0);
+            let left = loop {
+                look += 1;
+                let now = own_counters(file, 1, &format!("one-left-{look}"));
+                let now = counter(&now, "buffer_bytes");
+                if now + 2 * batch <= peak {
+                    break now;
+                }
+                assert!(
+                    start.elapsed() < PATIENCE,
+                    "owner 1's charge fell only {} from {peak} to {now}",
+                    peak.saturating_sub(now)
+                );
+            };
             left_tx.send(left).unwrap();
             wait(&gone_rx);
             assert_eq!(ntcp_mux_thread_fini(), 0);
@@ -1141,8 +1159,6 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
         s.spawn(move || {
             assert_eq!(ntcp_mux_thread_init(0), 0);
             zero_listening_rx.recv().unwrap();
-            // Step 1: both floors, a batch and owner 1's writes fit high.
-            assert!(floor(0) + floor(1) + batch + (ONE + SPARE) as u64 * GROWTH <= high);
             let left = {
                 let start = Instant::now();
                 loop {
@@ -1154,6 +1170,11 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
                     std::thread::sleep(Duration::from_micros(100));
                 }
             };
+            // Step 1: both floors, a batch and owner 1's writes fit high.
+            // A member's floor is in the status file from its
+            // ntcp_mux_thread_init (Status::running): owner 1's, which the
+            // peer's listening does not wait for, once owner 1 wrote.
+            assert!(floor(0) + floor(1) + batch + (ONE + SPARE) as u64 * GROWTH <= high);
             let own = |token: String| own_counters(file, 0, &token);
             let fds: Vec<i32> = (0..ROOM).map(|_| dial()).collect();
             let opened = own("zero-opened".into());
