@@ -713,18 +713,37 @@ fn a_malformed_configuration_is_einval() {
 #[test]
 fn an_owner_whose_memory_share_is_below_its_floor_does_not_start() {
     let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    // tcp_init_mem's least cap, 192 pages, cannot open 256 connections:
-    // their output reservations and open charges, about 4.5 KB each (since
-    // ntcp 239fc292 an open charge holds no receive ring), need about
-    // 1.16 MB.
-    let text = LOOPBACK
-        .replace("\"max_connections\": 8", "\"max_connections\": 256")
-        .replace("\"mtu\"", "\"memory_bytes\": 1, \"mtu\"");
-    assert_eq!(init("memory-floor", &text), 0);
-    let _stack = Stack;
-    std::thread::scope(|s| {
-        s.spawn(|| assert_eq!(ntcp_mux_thread_init(0), -libc::EINVAL));
-    });
+    // tcp_init_mem's least cap, 192 pages (786,432 B), against ntcp's
+    // buffer_budget of n connections (ntcp-native config.rs): n open
+    // charges of 160 B, the ledgers' first entries (since ntcp 8cca3caa no
+    // MSS scratch segment, Connection::open_bytes), n + 1 output
+    // reservations of 1,536 B, a header and 16 chunk references with no
+    // packet bytes (EndpointConfig::output_reservations_charge), and 64
+    // ICMP slots of 160 B: 1,696 n + 11,776. The cap opens 256 connections
+    // (445,952 B) and not 1024 (1,748,480 B).
+    let start = |connections: usize| {
+        let text = LOOPBACK
+            .replace(
+                "\"max_connections\": 8",
+                &format!("\"max_connections\": {connections}"),
+            )
+            .replace("\"mtu\"", "\"memory_bytes\": 1, \"mtu\"");
+        assert_eq!(init("memory-floor", &text), 0);
+        let _stack = Stack;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let started = ntcp_mux_thread_init(0);
+                if started == 0 {
+                    assert_eq!(ntcp_mux_thread_fini(), 0);
+                }
+                started
+            })
+            .join()
+            .unwrap()
+        })
+    };
+    assert_eq!(start(256), 0);
+    assert_eq!(start(1024), -libc::EINVAL);
 }
 
 /// Over a stack whose owner has `MEMORY` bytes (a cap of 1.5 MiB), owner 0
@@ -894,86 +913,80 @@ fn a_small_memory_share_gives_pressure_and_throttled_writes_never_enomem() {
     );
 }
 
-/// Owners 0 and 1 share one buffer memory, memory_cap_for of 160 MiB (high
-/// about 15.7 MB; pressure and low below it): owner 1's holds peak at about
-/// 12 MB and keep about 9.7 MB, and each of owner 0's fills adds about
-/// 140 KB, so the refusal comes at about fill 39 of ROOM. (Up to ntcp
-/// ad6f234 each connection's open charge also held its receive ring, about
-/// 90 KB, and 256 MiB put the refusal near fill 36; since 239fc292 the
-/// open charge is about 1.6 KB, and at 256 MiB all ROOM fills stayed
-/// about 6.7 MB below high.) Each owner sees the cap with the
-/// other's unpublished reserve missing: at most (members - 1) × batch
-/// (1 MiB). The peer does not read. Owner 1 holds ONE + SPARE connections,
-/// each written until the peer's receive window is full and its send buffer
-/// too, so that ACKs free none of its storage and its charge stays (`hold`),
-/// and aborts the SPARE ones. Owner 0 opens ROOM connections, the rest of
-/// the peer's table, then fills them in turn (`fill`: one burst up to the
-/// send buffer, its initial 64 KiB, never past the peer's initial 64 KiB
-/// receive window) until a burst is refused for memory
-/// (memory_throttled_writes), connection X. A hold would not do for owner
-/// 0: its send limit grows with cwnd past the peer's window, and a refusal
-/// part-way through it leaves X with unacknowledged bytes the moderated
-/// limit holds, which no ACK frees while the peer does not read (a zero
-/// window, on Linux too), so step 2 would never come. A burst alone does
-/// not keep its charge, though: whether the peer's window covers all of it
-/// depends on which of the peer's ACKs the sender's flights meet (the
-/// window's right edge is rounded down to its scale unit, ntcp's
-/// advertised_window), and a burst acknowledged whole gives its send ring
-/// and ledgers back to the budget (Connection::send_ring_reclaimable,
-/// ledgers_reclaimable), so that the fills might run out of the peer's
-/// room before a refusal. So each burst that succeeded is topped up, as
-/// ACKs free room, to one byte past the peer's window, which the peer's
-/// receive ring bounds while it reads nothing: an unsent tail stays queued,
-/// and the fill keeps its charge, whatever the ACKs. The top-up takes no
-/// memory (the burst's ring holds it), so no top-up is refused. Every fill
-/// that succeeded kept both owners' charges within high plus the lag, and
-/// the refusal came no later than the cap allows (the last fill's charges
-/// within high, an upper bound only: see there). Under pressure the refusal
-/// moderated X's send limit to what X had queued, as Linux's
-/// sk_stream_moderate_sndbuf lowers sk_sndbuf (net/core/stream.c); X is
-/// writable again only once ACKs free queued space (sk_stream_wspace >=
-/// sk_stream_min_wspace), and only once memory is there. So:
-/// 1. while owner 1 holds its memory, owner 0 holds X until it stays
-///    unwritable (500 ms) or a write it is offered takes nothing because
-///    memory refused it, every write it takes within the cap. Not "X is
-///    not writable": the refused write arms a retry after a random delay,
-///    as sk_stream_wait_memory retries after vm_wait, and the growth up to
-///    the moderated limit may then fit the room left (a refusal of a
-///    doubling step part-way through X's hold), so X may take some bytes
-///    first, though never past what a fill takes, so that its queue stays
-///    within the peer's receive window. And not "X stays unwritable":
-///    writability does not ask whether memory is there (ntcp 8523e67,
-///    Linux's tcp_poll and __sk_stream_is_writeable), so an X refused with
-///    nothing queued is writable while every write it is offered takes
-///    nothing (EAGAIN), and level-triggered EPOLLOUT reports it on every
-///    wait;
-/// 2. owner 1 finishes (ntcp_mux_thread_fini): its Network leaves the group
-///    with its charge. X's queue, less than the peer's receive window, was
-///    ACKed meanwhile, so X becomes writable without the peer reading; the
-///    group's pressure is on exactly while owner 0's charge is above low
-///    (tcp_mem hysteresis: entered above tcp_mem[1], left only at or below
-///    tcp_mem[0], __sk_mem_raise_allocated / __sk_mem_reduce_allocated);
-/// 3. owner 0 fills X until it is not writable (500 ms), memory refusing
-///    nothing: the peer's window is full;
-/// 4. the peer reads X, its ACKs free X's queue, X is writable and its next
-///    write succeeds, the peer reading those bytes too.
+/// Owners 0 and 1 share one buffer memory, memory_cap_for of 96 MiB (low
+/// 4,718,592 B, pressure 6,291,456 B, high 9,437,184 B), each publishing its
+/// charge in batches of 1 MiB, so that each sees the group's charge with the
+/// other's unpublished reserve, in (-batch, batch), missing
+/// (SharedBufferMemory). The peer reads nothing until the end, and its
+/// listener's SO_RCVBUF locks each connection's receive window at WINDOW
+/// bytes (Network::set_listener_receive_buffer, size_from_memory): the right
+/// edge it offers stays within byte WINDOW of the stream while it reads
+/// nothing (Connection::advertised_window offers the free space,
+/// receive_free: the window less what the held frames take at the scaling
+/// ratio, a full-size segment's, at least their payload). Each write is a fresh connection's only one, 64 KiB: it takes
+/// SEND, its initial 64 KiB send buffer in whole segments of 1448 B
+/// (Connection::calculate_send_space), copied into a chunk of its own of four
+/// 16 KiB units, UNIT (TxPool::append_into, HeapChunkSource::
+/// allocate_for_write). No whole write leaves the pool a shared tail; a
+/// refused one may, which the next write fills before its own chunk of at
+/// least three units. A chunk is freed only once its last byte is ACKed, and
+/// a connection's entries and ledgers only once its queue is empty
+/// (send_ring_reclaimable, ledgers_reclaimable): while the peer reads
+/// nothing, every write keeps all it was charged. A connection below its
+/// send floor is held to the hard cap alone, under pressure too
+/// (Endpoint::send_growth_room, send_below_min), so a write is refused only
+/// if its peak growth, at most GROWTH (Connection::send_growth_cost_in:
+/// UNIT, 8 send entries of 56 B, the ledgers' 128 RACK entries of 64 B and
+/// 68 scoreboard ranges of 8 B, and an arena page of 64 slots of 56 B with
+/// its tables, at most 3,920 B up to 8 pages: TxPool::growth_bytes,
+/// ChunkArena::growth_bytes), does not fit what the cap leaves of the charge
+/// its owner sees. Each owner's charge with its connections open is at most
+/// its floor (buffer_budget: 445,952 B for 256 connections). So:
+/// 1. owner 1 writes ONE + SPARE connections, each whole, as both floors,
+///    a batch and (ONE + SPARE) GROWTH fit high, and aborts the SPARE ones,
+///    which return at least SPARE UNIT, 2 batches: its reserve is then in
+///    (-batch, 0], and owner 0 sees at least both charges;
+/// 2. owner 0 writes its connections in turn until the cap refuses one,
+///    connection X: once owner 1's ONE units and X - 1 of its own pass high
+///    less a UNIT, at connection high / UNIT - ONE + 1 (121) at the latest.
+///    Every write the cap took left both charges within high, and the one
+///    it refused found them past high less a batch and a GROWTH;
+/// 3. owner 1 finishes (ntcp_mux_thread_fini): its Network leaves the group
+///    with its charge (Budget::leave_group). Owner 0's, above high less
+///    owner 1's (at most its floor and ONE GROWTH), a batch and a GROWTH,
+///    stays above low by more than its own reserve, so the group's
+///    pressure, which X's refused growth entered, holds (tcp_mem hysteresis:
+///    entered above tcp_mem[1], left only at or below tcp_mem[0],
+///    __sk_mem_raise_allocated / __sk_mem_reduce_allocated);
+/// 4. owner 0 writes the rest in turn until the cap refuses one again, now
+///    with its own charge alone, within a GROWTH of high: owner 0 grew by
+///    more than owner 1's charge less a GROWTH. It takes at most (owner 1's
+///    charge, a batch and a GROWTH) / 3 units more writes (70) and the one
+///    refused, within ROOM with those of step 2;
+/// 5. the peer reads the last connection owner 0 wrote whole, its bytes
+///    intact.
 /// Owner 1 is the one that goes: the loopback peer sends every frame to
 /// owner 0, which hands owner 1 its own.
 #[test]
 fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
-    const MEMORY: usize = 160 << 20;
-    const MAX_CONNECTIONS: usize = 128;
+    const MEMORY: usize = 96 << 20;
+    const MAX_CONNECTIONS: usize = 256;
     const CHUNK: usize = 64 * 1024;
-    const ONE: usize = 56;
-    // Owner 1's connections it aborts: each releases at least its send ring,
-    // 128 KiB (its 64 KiB send buffer and their marks), so SPARE of them at
-    // least 16 × 128 KiB = 2 MiB, two batches.
-    const SPARE: usize = 16;
+    const SEND: isize = 45 * 1448;
+    const UNIT: u64 = 4 * 16 * 1024;
+    // 78,640 B.
+    const GROWTH: u64 = UNIT + 8 * 56 + 128 * 64 + 68 * 8 + 3920;
+    // The peer's SO_RCVBUF: 8192 B of Linux's socket memory, a 4096 B
+    // window, far short of the last byte of any chunk a write allocates
+    // (byte 65,160 of its stream; a write after a refused one: its chunk
+    // holds no fewer than the last 48,776).
+    const WINDOW: i32 = 4096;
+    const ONE: usize = 24;
+    // Owner 1's connections it aborts: SPARE UNIT is 2 batches.
+    const SPARE: usize = 32;
     // Owner 0's connections, the rest of the peer's table: its
     // max_connections and backlog are MAX_CONNECTIONS.
     const ROOM: usize = MAX_CONNECTIONS - ONE - SPARE;
-    // How long a held connection stays unwritable before it counts as held.
-    const STALL_MS: i32 = 200;
     let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let path = status_path("leave");
     let text = shared(2, MAX_CONNECTIONS, &path).replace(
@@ -987,51 +1000,30 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
     let header = status(file);
     let threshold = |name: &str| header["buffer_memory"][name].as_u64().unwrap();
     let (low, high, batch) = (threshold("low"), threshold("max"), threshold("batch_bytes"));
+    assert_eq!(
+        (low, threshold("pressure"), high, batch),
+        (4_718_592, 6_291_456, 9_437_184, 1 << 20)
+    );
     let members = header["owners"].as_u64().unwrap();
     // What a member's view of the group's charge may miss: the others'
     // unpublished reserves, each below a batch.
     let lag = (members - 1) * batch;
     let (one_listening_tx, one_listening_rx) = channel::<()>();
     let (zero_listening_tx, zero_listening_rx) = channel::<()>();
-    let (full_tx, full_rx) = channel::<u64>();
+    let (left_tx, left_rx) = channel::<u64>();
     let (gone_tx, gone_rx) = channel::<()>();
-    let (drain_tx, drain_rx) = channel::<(u16, usize)>();
+    let (drain_tx, drain_rx) = channel::<u16>();
     let (drained_tx, drained_rx) = channel::<()>();
-    let (more_tx, more_rx) = channel::<usize>();
-    let (read_tx, read_rx) = channel::<()>();
     let done = &Barrier::new(2);
-    // Write from byte `sent` on until EAGAIN or byte `end`; the bytes
-    // written in all.
-    let fill_to = |fd: i32, mut sent: usize, end: usize| -> usize {
-        while sent < end {
-            let data: Vec<u8> = (sent..end.min(sent + CHUNK))
-                .map(|i| pattern(5, i))
-                .collect();
-            let n = write(fd, &data);
-            if n == EAGAIN {
-                return sent;
-            }
-            assert!(n > 0, "write: {n} after {sent} bytes");
-            sent += n as usize;
-        }
-        sent
+    let data: &Vec<u8> = &(0..CHUNK).map(|i| pattern(5, i)).collect();
+    // Write `fd` once: whether the write took SEND, else memory refused it
+    // whole or in part.
+    let write_once = |fd: i32| -> bool {
+        let n = write(fd, data);
+        assert!(n == EAGAIN || (n > 0 && n <= SEND), "write: {n}");
+        n == SEND
     };
-    // Write from byte `sent` on until EAGAIN; the bytes written in all.
-    let fill = |fd: i32, sent: usize| fill_to(fd, sent, usize::MAX);
-    // Write `fd` full and again whenever ACKs free room, until it is not
-    // writable for STALL_MS: the peer's window and the send buffer are full.
-    // The bytes written.
-    let hold = |fd: i32| -> usize {
-        let epfd = ntcp_mux_epoll_create();
-        assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLOUT, 1), 0);
-        let mut sent = fill(fd, 0);
-        while !epoll_wait(epfd, STALL_MS).is_empty() {
-            sent = fill(fd, sent);
-        }
-        assert_eq!(ntcp_mux_close(epfd), 0);
-        sent
-    };
-    // Wait for a message while driving, for as long as the holds may take.
+    // Wait for a message while driving, for as long as the writes may take.
     let wait = |rx: &Receiver<()>| {
         let start = Instant::now();
         while rx.try_recv().is_err() {
@@ -1047,20 +1039,30 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
         fd
     };
     let counter = |counters: &serde_json::Value, name: &str| counters[name].as_u64().unwrap();
+    let floor = |owner: usize| {
+        status(file)["members"][owner]["buffer_floor"]
+            .as_u64()
+            .unwrap()
+    };
     std::thread::scope(|s| {
         // The peer: accepts every connection, reads none until owner 0 asks
-        // it to drain X, then reads X only.
+        // it to drain one, then reads that one only.
         s.spawn(move || {
             assert_eq!(ntcp_mux_thread_init(2), 0);
             let listener = tcp_socket(libc::SOCK_NONBLOCK);
             assert_eq!(bind(listener, Ipv4Addr::UNSPECIFIED, 7041), 0);
+            assert_eq!(
+                setsockopt(listener, libc::SOL_SOCKET, libc::SO_RCVBUF, WINDOW),
+                0
+            );
             assert_eq!(ntcp_mux_listen(listener, MAX_CONNECTIONS as i32), 0);
             one_listening_tx.send(()).unwrap();
             zero_listening_tx.send(()).unwrap();
             let mut accepted: Vec<(i32, u16)> = Vec::new();
             // Every connection, up to a full table, where accept fails
             // EMFILE (as Linux's takes a descriptor first) whatever is
-            // queued.
+            // queued. Each has the listener's window, reported as Linux's
+            // sk_rcvbuf, twice it.
             let take = |accepted: &mut Vec<(i32, u16)>| loop {
                 if accepted.len() == MAX_CONNECTIONS {
                     return;
@@ -1070,13 +1072,17 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
                     return;
                 }
                 assert!(fd >= 0, "accept: {fd}");
+                assert_eq!(
+                    getsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVBUF),
+                    Ok(2 * WINDOW)
+                );
                 accepted.push((fd, port));
             };
             let start = Instant::now();
-            let (port, sent) = loop {
+            let port = loop {
                 take(&mut accepted);
-                if let Ok(asked) = drain_rx.try_recv() {
-                    break asked;
+                if let Ok(port) = drain_rx.try_recv() {
+                    break port;
                 }
                 assert_eq!(ntcp_mux_sync(), 0);
                 assert!(
@@ -1087,23 +1093,11 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
             };
             take(&mut accepted);
             let &(zero, _) = accepted.iter().find(|a| a.1 == port).unwrap();
-            let data = read_exact(zero, sent);
-            for (i, &b) in data.iter().enumerate() {
-                assert_eq!(b, pattern(5, i), "byte {i} of {sent}");
+            let read = read_exact(zero, SEND as usize);
+            for (i, &b) in read.iter().enumerate() {
+                assert_eq!(b, pattern(5, i), "byte {i} of {SEND}");
             }
             drained_tx.send(()).unwrap();
-            let more = pump(&more_rx);
-            let data = read_exact(zero, more);
-            for (i, &b) in data.iter().enumerate() {
-                assert_eq!(
-                    b,
-                    pattern(5, sent + i),
-                    "byte {} of {}",
-                    sent + i,
-                    sent + more
-                );
-            }
-            read_tx.send(()).unwrap();
             done.wait();
             for (fd, _) in accepted {
                 assert_eq!(ntcp_mux_close(fd), 0);
@@ -1111,170 +1105,105 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
             assert_eq!(ntcp_mux_close(listener), 0);
             assert_eq!(ntcp_mux_thread_fini(), 0);
         });
-        // Owner 1 holds its connections, aborts the spare ones, reports
-        // its charge at its peak, then goes.
+        // Owner 1 writes its connections, aborts the spare ones, reports
+        // its charge at its peak and after, then goes.
         s.spawn(move || {
             assert_eq!(ntcp_mux_thread_init(1), 0);
             one_listening_rx.recv().unwrap();
             let mut fds: Vec<i32> = (0..ONE + SPARE).map(|_| dial()).collect();
+            let opened = own_counters(file, 1, "one-opened");
+            assert!(counter(&opened, "buffer_bytes") <= floor(1));
             for &fd in &fds {
-                assert!(hold(fd) > 0);
+                assert!(write_once(fd), "owner 1's write was refused");
             }
             let held = own_counters(file, 1, "one-held");
+            assert_eq!(counter(&held, "memory_throttled_writes"), 0);
             for fd in fds.split_off(ONE) {
                 assert_eq!(set_linger(fd, 1, 0, LINGER_LEN), 0);
                 assert_eq!(ntcp_mux_close(fd), 0);
             }
-            full_tx.send(counter(&held, "buffer_bytes")).unwrap();
+            let left = own_counters(file, 1, "one-left");
+            let (peak, left) = (
+                counter(&held, "buffer_bytes"),
+                counter(&left, "buffer_bytes"),
+            );
+            // Its reserve, whatever it was, published downward since.
+            assert!(
+                peak - left >= 2 * batch,
+                "owner 1's charge fell only {} from {peak}",
+                peak - left
+            );
+            left_tx.send(left).unwrap();
             wait(&gone_rx);
             assert_eq!(ntcp_mux_thread_fini(), 0);
         });
-        // Owner 0: refused, then throttled until owner 1 has gone, then
-        // blocked by the peer's window until the peer reads.
+        // Owner 0: refused beside owner 1, then alone, nearer the cap.
         s.spawn(move || {
             assert_eq!(ntcp_mux_thread_init(0), 0);
             zero_listening_rx.recv().unwrap();
-            // Owner 1's charge held, the highest it reported.
-            let mut peak = {
+            // Step 1: both floors, a batch and owner 1's writes fit high.
+            assert!(floor(0) + floor(1) + batch + (ONE + SPARE) as u64 * GROWTH <= high);
+            let left = {
                 let start = Instant::now();
                 loop {
-                    if let Ok(peak) = full_rx.try_recv() {
-                        break peak;
+                    if let Ok(left) = left_rx.try_recv() {
+                        break left;
                     }
                     assert_eq!(ntcp_mux_sync(), 0);
-                    assert!(start.elapsed() < 6 * PATIENCE, "owner 1 never held");
+                    assert!(start.elapsed() < 6 * PATIENCE, "owner 1 never wrote");
                     std::thread::sleep(Duration::from_micros(100));
                 }
             };
             let own = |token: String| own_counters(file, 0, &token);
-            // The peer's receive window: its initial receive ring, which it
-            // grows only for connections it reads.
-            let window = status(file)["members"][2]["buffers"]["receive"]["initial"]
-                .as_u64()
-                .unwrap() as usize;
             let fds: Vec<i32> = (0..ROOM).map(|_| dial()).collect();
             let opened = own("zero-opened".into());
             assert_eq!(counter(&opened, "memory_throttled_writes"), 0);
             assert_eq!(counter(&opened, "memory_refused_opens"), 0);
-            // Owner 0's charge with every connection open.
-            let base = counter(&opened, "buffer_bytes");
-            // What owner 0's view of the group lets both owners' charges
-            // reach.
-            let cap = high + lag;
-            // Both owners' charges after the last fill that succeeded.
+            assert!(counter(&opened, "buffer_bytes") <= floor(0));
+            let throttled = |counters: &serde_json::Value| counter(counters, "memory_throttled_writes");
+            // 2. Beside owner 1, until refused. Both owners' charges after
+            // the last write the cap took.
             let mut last = None;
-            // The bytes a fill that succeeded took.
-            let mut full = 0;
-            let mut held = 0;
-            let topping = ntcp_mux_epoll_create();
-            let (fd, sent) = loop {
+            let mut written = 0;
+            loop {
                 assert!(
-                    held < ROOM,
+                    written < ROOM,
                     "the peer's room of {ROOM} connections ran out before a refusal"
                 );
-                let fd = fds[held];
-                held += 1;
-                let sent = fill(fd, 0);
-                let [zero, one] = both_counters(file, &format!("zero-{held}"));
-                peak = peak.max(counter(&one, "buffer_bytes"));
-                if counter(&zero, "memory_throttled_writes") > 0 {
-                    break (fd, sent);
-                }
-                assert!(sent <= window, "a burst of {sent} past the peer's window {window}");
-                // Topped up past the peer's window as ACKs free room.
-                assert_eq!(epoll_ctl(topping, libc::EPOLL_CTL_ADD, fd, EPOLLOUT, 1), 0);
-                let mut topped = sent;
-                let start = Instant::now();
-                while topped <= window {
-                    assert_eq!(wait_for(topping, 1) & EPOLLOUT, EPOLLOUT);
-                    topped = fill_to(fd, topped, window + 1);
-                    assert!(start.elapsed() < PATIENCE, "connection {held} never topped up");
-                }
-                assert_eq!(epoll_ctl(topping, libc::EPOLL_CTL_DEL, fd, 0, 0), 0);
-                let [zero, one] = both_counters(file, &format!("zero-{held}-topped"));
+                let whole = write_once(fds[written]);
+                written += 1;
+                let [zero, one] = both_counters(file, &format!("zero-{written}"));
                 let (c0, c1) = (counter(&zero, "buffer_bytes"), counter(&one, "buffer_bytes"));
-                peak = peak.max(c1);
-                assert_eq!(
-                    counter(&zero, "memory_throttled_writes"),
-                    0,
-                    "connection {held}'s top-up was refused"
-                );
-                // A fill that succeeded fit the cap as owner 0 saw the
-                // group, which misses at most `lag`.
+                // Owner 1 writes nothing more: its charge only falls.
+                assert!(c1 <= left, "owner 1's charge rose to {c1} from {left}");
+                if !whole {
+                    assert_eq!(throttled(&zero), 1, "connection {written}: a short write");
+                    break;
+                }
+                assert_eq!(throttled(&zero), 0, "connection {written} took all");
+                // As owner 0 saw the group, missing at most `lag`.
                 assert!(
-                    c0 + c1 <= cap,
-                    "connection {held}: owners' charges {c0} + {c1} past high {high} + lag {lag} unrefused"
+                    c0 + c1 <= high + lag,
+                    "connection {written}: owners' charges {c0} + {c1} past high {high} + lag {lag}"
                 );
-                last = Some((held, c0, c1));
-                full = full.max(sent);
-            };
-            assert_eq!(ntcp_mux_close(topping), 0);
+                last = Some((written, c0, c1));
+            }
             let (last_fill, charged, other) = last.expect("the first connection was refused");
-            // Owner 1 writes nothing after its holds; its charge only fell,
-            // by its aborts. A fall of 2 batches or more since its peak
-            // published at least one negative reserve and left the rest in
-            // (-batch, 0]: from then on the group's count holds at least its
-            // charge. So once owner 1 had fallen that far by connection
-            // `last_fill`, the last fill that succeeded, owner 0's view then was
-            // at least `charged + other`, and that fill's growth fit the cap
-            // only if `charged + other` stayed within high: the refusal came
-            // no later than the cap allows. The charges measured bound what
-            // each fill was admitted against. Only an upper bound: owner
-            // 0's view of owner 1 is its published charge, above `other` by
-            // its reserve, up to a batch, and a member's view of the group's
-            // charge is crate-private (Budget;
-            // SharedBufferMemory::buffer_bytes is the published sum alone),
-            // so the refusal may come earlier.
-            assert!(
-                peak - other >= 2 * batch,
-                "owner 1's charge fell only {} since its peak {peak} by connection {last_fill}: \
-                 its unpublished reserve may be positive, so the refusal bound does not hold",
-                peak - other
-            );
+            // Owner 0 saw at least both charges, and at most a batch more
+            // (owner 1's reserve in (-batch, 0]): the cap took connection
+            // `last_fill` within high, and refused the next one, its growth
+            // at most GROWTH, past it.
             assert!(
                 charged + other <= high,
-                "connection {last_fill} filled unrefused with owners' charges {charged} + {other} \
-                 past high {high}, refused only at connection {held} (base {base})"
+                "connection {last_fill} written with owners' charges {charged} + {other} past high {high}"
             );
-            let throttled = |counters: &serde_json::Value| counter(counters, "memory_throttled_writes");
-            let epfd = ntcp_mux_epoll_create();
-            assert_eq!(epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, EPOLLOUT, 1), 0);
-            // 1. Held beside owner 1 until unwritable, within the cap, and
-            // never past what a fill of the others took (`full`, within the
-            // peer's window): a retry that finds room lets X grow up to its
-            // moderated limit, and bytes past the peer's window would hold
-            // that limit with nothing for an ACK to free while the peer does
-            // not read, so X would never be writable in step 2.
-            let mut before = sent;
-            // Owner 0's writes memory refused so far; only X writes now.
-            let mut refused = throttled(&own("x-0".into()));
-            let start = Instant::now();
-            for write in 1.. {
-                if before >= full || epoll_wait(epfd, 500).is_empty() {
-                    break;
-                }
-                let offered = before;
-                before = fill_to(fd, before, full);
-                let [zero, one] = both_counters(file, &format!("x-{write}"));
-                let (c0, c1) = (counter(&zero, "buffer_bytes"), counter(&one, "buffer_bytes"));
-                assert!(
-                    c0 + c1 <= cap,
-                    "X beside owner 1: owners' charges {c0} + {c1} past high {high} + lag {lag}"
-                );
-                // Writable, and its write took nothing: held, if memory
-                // refused that write.
-                if before == offered {
-                    assert!(
-                        throttled(&zero) > refused,
-                        "X was writable and took nothing of write {write}, but memory refused none"
-                    );
-                    break;
-                }
-                refused = throttled(&zero);
-                assert!(start.elapsed() < PATIENCE, "X never stalled beside owner 1");
-            }
-            // 2. Owner 1 goes; X, its queue ACKed, becomes writable, and the
-            // group's pressure holds exactly while owner 0 is above low.
+            assert!(
+                charged + other + batch + GROWTH > high,
+                "connection {written} refused with owners' charges {charged} + {other} \
+                 more than a batch and {GROWTH} below high {high}"
+            );
+            assert!(written <= (high / UNIT) as usize - ONE + 1, "refused at {written}");
+            // 3. Owner 1 goes; the group's pressure holds.
             gone_tx.send(()).unwrap();
             let start = Instant::now();
             while status(file)["members"][1]["state"] == "running" {
@@ -1282,35 +1211,46 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
                 assert!(start.elapsed() < PATIENCE, "owner 1 never finished");
                 std::thread::sleep(Duration::from_millis(1));
             }
-            assert_eq!(wait_for(epfd, 1) & EPOLLOUT, EPOLLOUT);
             let alone = own("zero-alone".into());
-            assert_eq!(
-                alone["memory_pressure"].as_bool(),
-                Some(counter(&alone, "buffer_bytes") > low),
-                "owner 0 alone: {alone}"
-            );
-            // 3. Filled until not writable: the peer's window is full, as
-            // memory refused nothing more.
-            let start = Instant::now();
+            let mut before = counter(&alone, "buffer_bytes");
+            assert!(before > low + batch, "owner 0 alone: {alone}");
+            assert_eq!(alone["memory_pressure"].as_bool(), Some(true), "owner 0 alone: {alone}");
+            // 4. Alone, until refused again: within a GROWTH of high. Its
+            // first write fits, as owner 1's charge is more than two
+            // GROWTH.
+            let mut kept = None;
             loop {
-                before = fill(fd, before);
-                if epoll_wait(epfd, 500).is_empty() {
+                assert!(
+                    written < ROOM,
+                    "the peer's room of {ROOM} connections ran out before owner 0 alone was refused"
+                );
+                let fd = fds[written];
+                let whole = write_once(fd);
+                written += 1;
+                let now = own(format!("alone-{written}"));
+                if !whole {
+                    assert_eq!(throttled(&now), 2, "connection {written}: a short write");
                     break;
                 }
-                assert!(start.elapsed() < PATIENCE, "the peer's window never filled");
+                assert_eq!(throttled(&now), 1, "connection {written} took all");
+                before = counter(&now, "buffer_bytes");
+                assert!(before <= high, "connection {written}: owner 0's charge {before} past high {high}");
+                kept = Some(fd);
             }
-            assert_eq!(throttled(&own("zero-full".into())), throttled(&alone));
-            // 4. The peer reads; X is writable and writes on.
-            drain_tx.send((name(fd, false).1, before)).unwrap();
+            assert!(
+                before + GROWTH > high,
+                "owner 0 alone refused with its charge {before} more than {GROWTH} below high {high}"
+            );
+            assert!(
+                before - charged + GROWTH > other,
+                "owner 0 grew by only {} after owner 1 returned {other}",
+                before - charged
+            );
+            // 5. The peer reads the last connection written whole.
+            let fd = kept.expect("owner 0 alone wrote nothing whole");
+            drain_tx.send(name(fd, false).1).unwrap();
             pump(&drained_rx);
-            assert_eq!(wait_for(epfd, 1) & EPOLLOUT, EPOLLOUT);
-            let data: Vec<u8> = (before..before + CHUNK).map(|i| pattern(5, i)).collect();
-            let n = write(fd, &data);
-            assert!(n > 0, "write after the peer read: {n}");
-            more_tx.send(n as usize).unwrap();
-            pump(&read_rx);
             done.wait();
-            assert_eq!(ntcp_mux_close(epfd), 0);
             for fd in fds {
                 assert_eq!(ntcp_mux_close(fd), 0);
             }
@@ -1320,11 +1260,11 @@ fn an_owner_that_finishes_returns_its_memory_and_another_owner_grows() {
     let end = status(&path);
     let counter =
         |owner: usize, name: &str| end["members"][owner]["counters"][name].as_u64().unwrap();
-    assert!(counter(0, "memory_throttled_writes") > 0);
+    assert_eq!(counter(0, "memory_throttled_writes"), 2);
     assert_eq!(counter(1, "memory_throttled_writes"), 0);
-    // Owner 1's charge when it went held every connection's send ring.
+    // Owner 1's charge when it went held every chunk it wrote.
     assert!(
-        counter(1, "buffer_bytes") > ONE as u64 * 2 * 65536,
+        counter(1, "buffer_bytes") >= ONE as u64 * UNIT,
         "{}",
         counter(1, "buffer_bytes")
     );
