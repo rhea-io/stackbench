@@ -212,6 +212,8 @@
 
           tools = {
             latency-trace = release.tests.traceTools;
+            # The in-kernel latency tracer's patch series for Ubuntu's Noble kernel, as a plain store path.
+            latency-trace-kernel-patches = builtins.path { path = ./tests/trace/kernel; name = "latency-trace-kernel-patches"; };
           };
 
           # nix build .#buildTypes.relwithdebinfo.benchmarks.h2o.ntcp
