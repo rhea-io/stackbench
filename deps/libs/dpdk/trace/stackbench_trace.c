@@ -35,6 +35,30 @@
 #define sb_likely(x)   __builtin_expect(!!(x), 1)
 #define sb_unlikely(x) __builtin_expect(!!(x), 0)
 
+/* How record bytes reach a compact ring. 0: plain stores; 1: plain stores and
+ * a prefetchw of the next record's line after each commit; 2: non-temporal stores (movnti), with an sfence
+ * before each publish of write_idx. */
+#define SB_TRACE_STORE 0
+#if defined(STACKBENCH_TRACE_MOCK_DPDK) || !defined(__x86_64__)
+#undef SB_TRACE_STORE
+#define SB_TRACE_STORE 0
+#endif
+#if SB_TRACE_STORE == 2
+#include <immintrin.h>
+#endif
+
+typedef uint64_t __attribute__((may_alias)) sb_u64_alias;
+
+static inline void
+sb_put64(void *p, unsigned int i, uint64_t v)
+{
+#if SB_TRACE_STORE == 2
+	_mm_stream_si64((long long *)p + i, (long long)v);
+#else
+	((sb_u64_alias *)p)[i] = v;
+#endif
+}
+
 #define SB_DEFAULT_RING_MB 16UL
 #define SB_MIN_RING_MB     1UL
 #define SB_MAX_RING_MB     4096UL
@@ -51,11 +75,14 @@ struct sb_parsed_tcp {
 
 struct sb_ring {
 	struct sb_ring_header *hdr;
-	union sb_trace_rec    *slots;
-	uint64_t               capacity;
-	uint64_t               local_write_idx;
+	uint8_t               *area;            /* compact records (byte stream) */
+	uint64_t               capacity;        /* bytes */
+	uint64_t               local_write_idx; /* bytes */
+	uint64_t               published;       /* the write_idx last stored to the header */
 	uint64_t               local_dropped;
 	size_t                 map_size;
+	uint16_t               hdr_cpu;
+	uint8_t                cpu_set;         /* hdr_cpu is in the header (SB_RING2_F_CPU) */
 };
 
 struct sb_queue_ctx {
@@ -170,6 +197,36 @@ sb_read_tsc_and_cpu(uint16_t *cpu_out)
 		}
 	}
 	return sb_read_tsc_and_cpu_slow(cpu_out);
+}
+
+/*
+ * The cpu field of a compact record written on `cpu` by the calling thread:
+ * 0 without SB_REC2_F_CPU while the thread is pinned to the ring's header CPU
+ * (its first record while pinned puts that CPU in the header), else `cpu`
+ * with SB_REC2_F_CPU. Call after sb_read_tsc_and_cpu(), which keeps
+ * sb_tls_cpu.pinned current.
+ */
+static inline uint8_t
+sb_ring_cpu_flag(struct sb_ring *r, uint16_t cpu, uint16_t *rec_cpu)
+{
+	if (sb_likely(sb_tls_cpu.pinned)) {
+		if (sb_likely(r->cpu_set && cpu == r->hdr_cpu)) {
+			*rec_cpu = 0U;
+			return 0U;
+		}
+		if (!r->cpu_set) {
+			struct sb_ring2_hdr_tail *tail = (struct sb_ring2_hdr_tail *)r->hdr->reserved;
+
+			r->hdr_cpu = cpu;
+			r->cpu_set = 1U;
+			tail->cpu2 = cpu;
+			__atomic_store_n(&tail->flags2, (uint16_t)SB_RING2_F_CPU, __ATOMIC_RELEASE);
+			*rec_cpu = 0U;
+			return 0U;
+		}
+	}
+	*rec_cpu = cpu;
+	return SB_REC2_F_CPU;
 }
 
 static void
@@ -337,8 +394,7 @@ sb_ring_open(struct sb_ring *r, const char *path, uint32_t kind,
 		return -1;
 	}
 
-	capacity = (ring_bytes - sizeof(struct sb_ring_header)) /
-		   sizeof(union sb_trace_rec);
+	capacity = (ring_bytes - sizeof(struct sb_ring_header)) & ~(uint64_t)7U;
 
 	fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
 	if (fd < 0) {
@@ -372,7 +428,7 @@ sb_ring_open(struct sb_ring *r, const char *path, uint32_t kind,
 
 	hdr = (struct sb_ring_header *)map;
 	memset(hdr, 0, sizeof(*hdr));
-	hdr->version = SB_RING_VERSION;
+	hdr->version = SB_RING_VERSION_COMPACT;
 	hdr->kind = kind;
 	hdr->pid = pid;
 	hdr->tid = tid;
@@ -387,9 +443,10 @@ sb_ring_open(struct sb_ring *r, const char *path, uint32_t kind,
 	__atomic_store_n(&hdr->magic, SB_RING_MAGIC, __ATOMIC_RELEASE);
 
 	r->hdr = hdr;
-	r->slots = (union sb_trace_rec *)((uint8_t *)map + sizeof(struct sb_ring_header));
+	r->area = (uint8_t *)map + sizeof(struct sb_ring_header);
 	r->capacity = capacity;
 	r->local_write_idx = 0ULL;
+	r->published = 0ULL;
 	r->local_dropped = 0ULL;
 	r->map_size = (size_t)ring_bytes;
 	return 0;
@@ -403,37 +460,90 @@ sb_ring_close(struct sb_ring *r)
 	memset(r, 0, sizeof(*r));
 }
 
-static inline union sb_trace_rec *
-sb_ring_reserve(struct sb_ring *r)
+static inline uint8_t *
+sb_ring_reserve(struct sb_ring *r, uint32_t n)
 {
 	uint64_t idx = r->local_write_idx;
 
-	if (sb_unlikely(idx >= r->capacity)) {
+	if (sb_unlikely(idx + n > r->capacity)) {
 		r->local_dropped++;
 		__atomic_store_n(&r->hdr->dropped, r->local_dropped,
 				 __ATOMIC_RELAXED);
 		return NULL;
 	}
-	return &r->slots[idx];
+	return r->area + idx;
+}
+
+/* Takes n reserved bytes; the reader sees them at the next sb_ring_publish(). */
+static inline void
+sb_ring_commit(struct sb_ring *r, uint32_t n)
+{
+	r->local_write_idx += n;
+#if SB_TRACE_STORE == 1
+	if (sb_likely(r->local_write_idx < r->capacity))
+		__asm__ __volatile__("prefetchw %0" : : "m"(r->area[r->local_write_idx]));
+#endif
+}
+
+/* Stores write_idx once for every record committed since the last call (one per burst). */
+static inline void
+sb_ring_publish(struct sb_ring *r)
+{
+	if (r->local_write_idx != r->published) {
+#if SB_TRACE_STORE == 2
+		_mm_sfence();
+#endif
+		r->published = r->local_write_idx;
+		__atomic_store_n(&r->hdr->write_idx, r->published, __ATOMIC_RELEASE);
+	}
 }
 
 static inline void
-sb_ring_commit(struct sb_ring *r)
+sb_ring_write(struct sb_ring *r, const void *rec, uint32_t n)
 {
-	r->local_write_idx++;
-	__atomic_store_n(&r->hdr->write_idx, r->local_write_idx,
-			 __ATOMIC_RELEASE);
-}
-
-static inline void
-sb_ring_write(struct sb_ring *r, const union sb_trace_rec *rec)
-{
-	union sb_trace_rec *slot = sb_ring_reserve(r);
+	uint8_t *slot = sb_ring_reserve(r, n);
+	uint32_t i;
 
 	if (sb_unlikely(slot == NULL))
 		return;
-	*slot = *rec;
-	sb_ring_commit(r);
+	for (i = 0U; i < n / 8U; i++) {
+		uint64_t v;
+
+		memcpy(&v, (const uint8_t *)rec + 8U * i, sizeof(v));
+		sb_put64(slot, i, v);
+	}
+	sb_ring_commit(r, n);
+}
+
+/* One DPDK packet record (32 B), and an EXT record (16 B) after it when flags has SB_REC2_F_EXT. */
+static inline void
+sb_put_pkt(struct sb_ring *r, uint8_t type, uint8_t flags, uint16_t rec_cpu,
+	   uint32_t tcp_seq, uint64_t ts, uint32_t cli_ip, uint32_t srv_ip,
+	   uint16_t cli_port, uint16_t srv_port, uint32_t payload_len,
+	   uint16_t batch_len, uint64_t t0_raw)
+{
+	uint32_t n = 32U;
+	uint8_t *p;
+
+	if (sb_unlikely(payload_len >= 0xFFFFU))
+		flags |= SB_REC2_F_EXT;
+	if (sb_unlikely((flags & SB_REC2_F_EXT) != 0U))
+		n += 16U;
+	p = sb_ring_reserve(r, n);
+	if (sb_unlikely(p == NULL))
+		return;
+	sb_put64(p, 0, (uint64_t)type | (uint64_t)flags << 8 |
+			  (uint64_t)rec_cpu << 16 | (uint64_t)tcp_seq << 32);
+	sb_put64(p, 1, ts);
+	sb_put64(p, 2, (uint64_t)cli_ip | (uint64_t)srv_ip << 32);
+	sb_put64(p, 3, (uint64_t)cli_port | (uint64_t)srv_port << 16 |
+			  (uint64_t)(payload_len >= 0xFFFFU ? 0xFFFFU : payload_len) << 32 |
+			  (uint64_t)batch_len << 48);
+	if (sb_unlikely(n > 32U)) {
+		sb_put64(p, 4, (uint64_t)SB_REC_DPDK_EXT | (uint64_t)payload_len << 32);
+		sb_put64(p, 5, t0_raw);
+	}
+	sb_ring_commit(r, n);
 }
 
 /*
@@ -601,7 +711,7 @@ sb_emit_clock_sync(struct sb_queue_ctx *q, uint32_t tid, uint16_t cpu)
 	rec.clock_sync.rdtsc_hi = r2;
 	rec.clock_sync.aux = 0ULL;
 
-	sb_ring_write(&q->ring, &rec);
+	sb_ring_write(&q->ring, &rec, 64U);
 	q->last_sync_tsc = r2;
 }
 
@@ -610,46 +720,43 @@ sb_emit_conn_isn(struct sb_queue_ctx *q, uint8_t dir, uint16_t cpu,
 		 uint32_t tid, uint64_t ts, uint32_t cli_ip, uint32_t srv_ip,
 		 uint16_t cli_port, uint16_t srv_port, uint32_t tcp_seq)
 {
-	union sb_trace_rec rec;
+	struct sb_rec2_conn_isn rec;
 
+	(void)tid;
 	memset(&rec, 0, sizeof(rec));
-	rec.conn_isn.type = SB_REC_CONN_ISN;
-	rec.conn_isn.dir = dir;
-	rec.conn_isn.cpu = cpu;
-	rec.conn_isn.tid = tid;
-	rec.conn_isn.ts = ts;
-	rec.conn_isn.cli_ip = cli_ip;
-	rec.conn_isn.srv_ip = srv_ip;
-	rec.conn_isn.cli_port = cli_port;
-	rec.conn_isn.srv_port = srv_port;
-	rec.conn_isn.first_data_seq = tcp_seq + 1U;
-	rec.conn_isn.byte_offset = 0ULL;
+	rec.type = SB_REC_CONN_ISN;
+	rec.dir = dir;
+	rec.flags = sb_ring_cpu_flag(&q->ring, cpu, &rec.cpu);
+	rec.ts = ts;
+	rec.cli_ip = cli_ip;
+	rec.srv_ip = srv_ip;
+	rec.cli_port = cli_port;
+	rec.srv_port = srv_port;
+	rec.first_data_seq = tcp_seq + 1U;
 
-	sb_ring_write(&q->ring, &rec);
+	sb_ring_write(&q->ring, &rec, sizeof(rec));
 }
 
 static inline void
 sb_emit_idle_span(struct sb_queue_ctx *q, uint16_t cpu, uint32_t tid,
 		  uint64_t enter_ts, uint64_t exit_ts)
 {
-	union sb_trace_rec rec;
+	struct sb_rec2_idle_edge rec;
 
+	(void)tid;
 	memset(&rec, 0, sizeof(rec));
-	rec.idle_edge.type = SB_REC_IDLE_EDGE;
-	rec.idle_edge.layer = SB_IDLE_LAYER_DPDK_RX;
-	rec.idle_edge.state = SB_IDLE_STATE_SPAN;
-	rec.idle_edge.cpu = cpu;
-	rec.idle_edge.ts = exit_ts;
-	rec.idle_edge.tid = tid;
-	rec.idle_edge.port_or_worker = q->port_id;
-	rec.idle_edge.queue_id = q->queue_id;
-	rec.idle_edge.enter_ts = enter_ts;
+	rec.type = SB_REC_IDLE_EDGE;
+	rec.layer = SB_IDLE_LAYER_DPDK_RX;
+	rec.state = SB_IDLE_STATE_SPAN;
+	rec.flags = sb_ring_cpu_flag(&q->ring, cpu, &rec.cpu);
+	rec.ts = exit_ts;
+	rec.enter_ts = enter_ts;
 
-	sb_ring_write(&q->ring, &rec);
+	sb_ring_write(&q->ring, &rec, sizeof(rec));
 }
 
-static uint16_t
-sb_dpdk_rx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
+static inline __attribute__((always_inline)) uint16_t
+sb_dpdk_rx_cb_body(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
 	      uint16_t nb_pkts, uint16_t max_pkts, void *user_param)
 {
 	struct sb_queue_ctx *q = (struct sb_queue_ctx *)user_param;
@@ -657,9 +764,13 @@ sb_dpdk_rx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
 	uint64_t t1 = 0ULL;
 	uint32_t tid = 0U;
 	uint16_t cpu = 0U;
+	uint16_t rec_cpu = 0U;
+	uint8_t rec_flags;
 	uint16_t i;
 
 	(void)max_pkts;
+	(void)port_id;
+	(void)queue_id;
 	if (sb_unlikely(q == NULL || q->ring.hdr == NULL))
 		return nb_pkts;
 
@@ -771,6 +882,7 @@ sb_dpdk_rx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
 		return 0U;
 	}
 
+	rec_flags = sb_ring_cpu_flag(&q->ring, cpu, &rec_cpu);
 	for (i = 0U; i < nb_pkts; i++) {
 		struct rte_mbuf *m = pkts[i];
 		struct sb_parsed_tcp pkt;
@@ -794,44 +906,24 @@ sb_dpdk_rx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
 		}
 
 		if (is_active && pkt.payload_len > 0U) {
-			union sb_trace_rec *rec = sb_ring_reserve(&q->ring);
+			uint8_t flags = rec_flags;
+			uint64_t t0_raw = 0ULL;
 
-			if (sb_likely(rec != NULL)) {
-				uint8_t flags = 0U;
-				uint64_t t0_raw = 0ULL;
-
-				if (q->hw_rx_ts && (m->ol_flags & q->ts_flag_mask) != 0ULL) {
-					t0_raw = *RTE_MBUF_DYNFIELD(m, q->ts_off, uint64_t *);
-					flags |= SB_DPDK_PKT_F_T0_HW;
-				}
-
-				rec->dpdk_pkt.type = SB_REC_DPDK_RX;
-				rec->dpdk_pkt.flags = flags;
-				rec->dpdk_pkt.cpu = cpu;
-				rec->dpdk_pkt.tid = tid;
-				rec->dpdk_pkt.rdtsc = t1;
-				rec->dpdk_pkt.t0_nic_raw = t0_raw;
-				rec->dpdk_pkt.cli_ip = pkt.src_ip;
-				rec->dpdk_pkt.srv_ip = pkt.dst_ip;
-				rec->dpdk_pkt.cli_port = pkt.src_port;
-				rec->dpdk_pkt.srv_port = pkt.dst_port;
-				rec->dpdk_pkt.tcp_seq = pkt.tcp_seq;
-				rec->dpdk_pkt.payload_len = pkt.payload_len;
-				rec->dpdk_pkt.port_id = port_id;
-				rec->dpdk_pkt.queue_id = queue_id;
-				rec->dpdk_pkt.batch_len = nb_pkts;
-				memset(rec->dpdk_pkt.pad, 0, sizeof(rec->dpdk_pkt.pad));
-
-				sb_ring_commit(&q->ring);
+			if (q->hw_rx_ts && (m->ol_flags & q->ts_flag_mask) != 0ULL) {
+				t0_raw = *RTE_MBUF_DYNFIELD(m, q->ts_off, uint64_t *);
+				flags |= SB_DPDK_PKT_F_T0_HW | SB_REC2_F_EXT;
 			}
+			sb_put_pkt(&q->ring, SB_REC_DPDK_RX, flags, rec_cpu, pkt.tcp_seq, t1,
+				   pkt.src_ip, pkt.dst_ip, pkt.src_port, pkt.dst_port,
+				   pkt.payload_len, nb_pkts, t0_raw);
 		}
 	}
 
 	return nb_pkts;
 }
 
-static uint16_t
-sb_dpdk_tx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
+static inline __attribute__((always_inline)) uint16_t
+sb_dpdk_tx_cb_body(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
 	      uint16_t nb_pkts, void *user_param)
 {
 	struct sb_queue_ctx *q = (struct sb_queue_ctx *)user_param;
@@ -839,8 +931,12 @@ sb_dpdk_tx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
 	uint64_t t6 = 0ULL;
 	uint32_t tid = 0U;
 	uint16_t cpu = 0U;
+	uint16_t rec_cpu = 0U;
+	uint8_t rec_flags;
 	uint16_t i;
 
+	(void)port_id;
+	(void)queue_id;
 	if (sb_unlikely(q == NULL || q->ring.hdr == NULL))
 		return nb_pkts;
 
@@ -925,6 +1021,7 @@ sb_dpdk_tx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
 	if (nb_pkts == 0U)
 		return 0U;
 
+	rec_flags = sb_ring_cpu_flag(&q->ring, cpu, &rec_cpu);
 	for (i = 0U; i < nb_pkts; i++) {
 		struct rte_mbuf *m = pkts[i];
 		struct sb_parsed_tcp pkt;
@@ -947,33 +1044,38 @@ sb_dpdk_tx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
 					 pkt.tcp_seq);
 		}
 
-		if (is_active && pkt.payload_len > 0U) {
-			union sb_trace_rec *rec = sb_ring_reserve(&q->ring);
-
-			if (sb_likely(rec != NULL)) {
-				rec->dpdk_pkt.type = SB_REC_DPDK_TX;
-				rec->dpdk_pkt.flags = 0U;
-				rec->dpdk_pkt.cpu = cpu;
-				rec->dpdk_pkt.tid = tid;
-				rec->dpdk_pkt.rdtsc = t6;
-				rec->dpdk_pkt.t0_nic_raw = 0ULL;
-				rec->dpdk_pkt.cli_ip = pkt.dst_ip;
-				rec->dpdk_pkt.srv_ip = pkt.src_ip;
-				rec->dpdk_pkt.cli_port = pkt.dst_port;
-				rec->dpdk_pkt.srv_port = pkt.src_port;
-				rec->dpdk_pkt.tcp_seq = pkt.tcp_seq;
-				rec->dpdk_pkt.payload_len = pkt.payload_len;
-				rec->dpdk_pkt.port_id = port_id;
-				rec->dpdk_pkt.queue_id = queue_id;
-				rec->dpdk_pkt.batch_len = nb_pkts;
-				memset(rec->dpdk_pkt.pad, 0, sizeof(rec->dpdk_pkt.pad));
-
-				sb_ring_commit(&q->ring);
-			}
-		}
+		if (is_active && pkt.payload_len > 0U)
+			sb_put_pkt(&q->ring, SB_REC_DPDK_TX, rec_flags, rec_cpu, pkt.tcp_seq, t6,
+				   pkt.dst_ip, pkt.src_ip, pkt.dst_port, pkt.src_port,
+				   pkt.payload_len, nb_pkts, 0ULL);
 	}
 
 	return nb_pkts;
+}
+
+/* The registered callbacks: the body, then one publish of write_idx for the burst. */
+static uint16_t
+sb_dpdk_rx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
+	      uint16_t nb_pkts, uint16_t max_pkts, void *user_param)
+{
+	struct sb_queue_ctx *q = (struct sb_queue_ctx *)user_param;
+	uint16_t n = sb_dpdk_rx_cb_body(port_id, queue_id, pkts, nb_pkts, max_pkts, user_param);
+
+	if (sb_likely(q != NULL && q->ring.hdr != NULL))
+		sb_ring_publish(&q->ring);
+	return n;
+}
+
+static uint16_t
+sb_dpdk_tx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
+	      uint16_t nb_pkts, void *user_param)
+{
+	struct sb_queue_ctx *q = (struct sb_queue_ctx *)user_param;
+	uint16_t n = sb_dpdk_tx_cb_body(port_id, queue_id, pkts, nb_pkts, user_param);
+
+	if (sb_likely(q != NULL && q->ring.hdr != NULL))
+		sb_ring_publish(&q->ring);
+	return n;
 }
 
 static int
@@ -1142,6 +1244,7 @@ stackbench_trace_on_start(uint16_t port_id)
 					if (ctx->ring.hdr != NULL)
 						ctx->ring.hdr->hw_rx_ts = hw_rx_ts;
 					sb_emit_clock_sync(ctx, tid, cpu);
+					sb_ring_publish(&ctx->ring);
 					continue;
 				}
 
@@ -1180,6 +1283,7 @@ stackbench_trace_on_start(uint16_t port_id)
 				ctx->sync_interval_tsc = sync_interval_tsc;
 
 				sb_emit_clock_sync(ctx, tid, cpu);
+				sb_ring_publish(&ctx->ring);
 
 				cb = rte_eth_add_rx_callback(port_id, q, sb_dpdk_rx_cb, ctx);
 				if (cb == NULL) {
@@ -1218,6 +1322,7 @@ stackbench_trace_on_start(uint16_t port_id)
 
 				if (port->tx_cb[q] != NULL) {
 					sb_emit_clock_sync(port->tx_q[q], tid, cpu);
+					sb_ring_publish(&port->tx_q[q]->ring);
 					continue;
 				}
 
@@ -1254,6 +1359,7 @@ stackbench_trace_on_start(uint16_t port_id)
 				ctx->sync_interval_tsc = sync_interval_tsc;
 
 				sb_emit_clock_sync(ctx, tid, cpu);
+				sb_ring_publish(&ctx->ring);
 
 				cb = rte_eth_add_tx_callback(port_id, q, sb_dpdk_tx_cb, ctx);
 				if (cb == NULL) {

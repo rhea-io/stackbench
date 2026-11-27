@@ -196,6 +196,140 @@ rte_eth_add_tx_callback(uint16_t port_id, uint16_t queue_id,
 /* Include implementation under test directly with mocked DPDK. */
 #include "stackbench_trace.c"
 
+/*
+ * A compact ring read back as version-1 slots, as the joiners read it (the
+ * header's tid, port, queue and cpu filled in, an EXT record folded into its packet), so the version-1
+ * assertions check the same fields. expand() appends the records published since its last call for that ring
+ * (rings only grow) and returns its buffer; nrec() is the number of expanded records (version 1's write_idx).
+ */
+#define EXPAND_RINGS 4
+#define EXPAND_MAX   4096U
+
+struct expanded {
+	const struct sb_ring_header *hdr;
+	uint64_t off, n;
+	union sb_trace_rec recs[EXPAND_MAX];
+};
+
+static struct expanded g_expanded[EXPAND_RINGS];
+
+static struct expanded *
+expanded_of(const struct sb_ring_header *hdr)
+{
+	int k;
+
+	for (k = 0; k < EXPAND_RINGS; k++)
+		if (g_expanded[k].hdr == hdr)
+			return &g_expanded[k];
+	for (k = 0; k < EXPAND_RINGS; k++)
+		if (g_expanded[k].hdr == NULL) {
+			g_expanded[k].hdr = hdr;
+			return &g_expanded[k];
+		}
+	assert(!"more rings than EXPAND_RINGS");
+	return NULL;
+}
+
+static const union sb_trace_rec *
+expand(const struct sb_ring_header *hdr)
+{
+	const struct sb_ring2_hdr_tail *tail = (const struct sb_ring2_hdr_tail *)hdr->reserved;
+	const uint8_t *area = (const uint8_t *)hdr + sizeof(*hdr);
+	uint64_t end = __atomic_load_n(&hdr->write_idx, __ATOMIC_ACQUIRE);
+	struct expanded *x = expanded_of(hdr);
+
+	assert(hdr->version == SB_RING_VERSION_COMPACT);
+	while (x->off < end) {
+		const uint8_t *r = area + x->off;
+		uint32_t size = sb_rec2_size(r[0]);
+		union sb_trace_rec *o = &x->recs[x->n];
+
+		assert(size != 0 && x->off + size <= end && x->n < EXPAND_MAX);
+		switch (r[0]) {
+		case SB_REC_CLOCK_SYNC:
+			memcpy(o, r, 64);
+			x->n++;
+			break;
+		case SB_REC_CONN_ISN: {
+			const struct sb_rec2_conn_isn *c = (const struct sb_rec2_conn_isn *)r;
+
+			assert((c->flags & SB_REC2_F_CPU) || (tail->flags2 & SB_RING2_F_CPU));
+			o->conn_isn.type = c->type;
+			o->conn_isn.dir = c->dir;
+			o->conn_isn.cpu = (c->flags & SB_REC2_F_CPU) ? c->cpu : tail->cpu2;
+			o->conn_isn.tid = hdr->tid;
+			o->conn_isn.ts = c->ts;
+			o->conn_isn.cli_ip = c->cli_ip;
+			o->conn_isn.srv_ip = c->srv_ip;
+			o->conn_isn.cli_port = c->cli_port;
+			o->conn_isn.srv_port = c->srv_port;
+			o->conn_isn.first_data_seq = c->first_data_seq;
+			x->n++;
+			break;
+		}
+		case SB_REC_DPDK_RX:
+		case SB_REC_DPDK_TX: {
+			const struct sb_rec2_dpdk_pkt *d = (const struct sb_rec2_dpdk_pkt *)r;
+
+			assert((d->flags & SB_REC2_F_CPU) || (tail->flags2 & SB_RING2_F_CPU));
+			o->dpdk_pkt.type = d->type;
+			o->dpdk_pkt.flags = (uint8_t)(d->flags & ~(SB_REC2_F_CPU | SB_REC2_F_EXT));
+			o->dpdk_pkt.cpu = (d->flags & SB_REC2_F_CPU) ? d->cpu : tail->cpu2;
+			o->dpdk_pkt.tid = hdr->tid;
+			o->dpdk_pkt.rdtsc = d->rdtsc;
+			o->dpdk_pkt.cli_ip = d->cli_ip;
+			o->dpdk_pkt.srv_ip = d->srv_ip;
+			o->dpdk_pkt.cli_port = d->cli_port;
+			o->dpdk_pkt.srv_port = d->srv_port;
+			o->dpdk_pkt.tcp_seq = d->tcp_seq;
+			o->dpdk_pkt.payload_len = d->payload_len;
+			o->dpdk_pkt.port_id = (uint16_t)hdr->port_or_worker;
+			o->dpdk_pkt.queue_id = (uint16_t)hdr->queue_id;
+			o->dpdk_pkt.batch_len = d->batch_len;
+			if (d->flags & SB_REC2_F_EXT) {
+				const struct sb_rec2_dpdk_ext *e = (const struct sb_rec2_dpdk_ext *)(r + size);
+
+				assert(x->off + size + sizeof(*e) <= end && e->type == SB_REC_DPDK_EXT);
+				o->dpdk_pkt.payload_len = e->payload_len;
+				o->dpdk_pkt.t0_nic_raw = e->t0_nic_raw;
+				size += (uint32_t)sizeof(*e);
+			} else {
+				assert(d->payload_len != 0xFFFFU);
+			}
+			x->n++;
+			break;
+		}
+		case SB_REC_IDLE_EDGE: {
+			const struct sb_rec2_idle_edge *e = (const struct sb_rec2_idle_edge *)r;
+
+			assert((e->flags & SB_REC2_F_CPU) || (tail->flags2 & SB_RING2_F_CPU));
+			o->idle_edge.type = e->type;
+			o->idle_edge.layer = e->layer;
+			o->idle_edge.state = e->state;
+			o->idle_edge.cpu = (e->flags & SB_REC2_F_CPU) ? e->cpu : tail->cpu2;
+			o->idle_edge.ts = e->ts;
+			o->idle_edge.tid = hdr->tid;
+			o->idle_edge.port_or_worker = hdr->port_or_worker;
+			o->idle_edge.queue_id = hdr->queue_id;
+			o->idle_edge.enter_ts = e->enter_ts;
+			x->n++;
+			break;
+		}
+		default:
+			assert(!"record type a compact DPDK ring never holds");
+		}
+		x->off += size;
+	}
+	return x->recs;
+}
+
+static uint64_t
+nrec(const struct sb_ring_header *hdr)
+{
+	expand(hdr);
+	return expanded_of(hdr)->n;
+}
+
 /* ---------------- Packet builder helpers ---------------- */
 
 static void
@@ -642,31 +776,37 @@ test_stop_on_full_ring(const char *tmp_dir)
 {
 	char path[PATH_MAX];
 	struct sb_ring ring;
-	union sb_trace_rec rec;
+	struct sb_rec2_conn_isn rec;
+	const struct sb_rec2_conn_isn *recs2;
 	uint64_t i;
 
 	snprintf(path, sizeof(path), "%s/stop_full.ring", tmp_dir);
-	/* Header (128B) + 4 slots (256B) = 384B */
+	/* Header (128B) + 256B: room for 8 compact 32-byte CONN_ISN records */
 	assert(sb_ring_open(&ring, path, SB_RING_DPDK_RX, 123, 456, 0, 0,
 			    1, 2000000000ULL, "net_mlx5",
 			    sizeof(struct sb_ring_header) + 4 * sizeof(union sb_trace_rec)) == 0);
-	assert(ring.capacity == 4ULL);
+	assert(ring.capacity == 256ULL);
 	assert(ring.hdr->magic == SB_RING_MAGIC);
-	assert(ring.hdr->version == SB_RING_VERSION);
+	assert(ring.hdr->version == SB_RING_VERSION_COMPACT);
 	assert(strcmp(ring.hdr->driver_name, "net_mlx5") == 0);
 
-	for (i = 0; i < 9; i++) {
+	for (i = 0; i < 11; i++) {
 		memset(&rec, 0, sizeof(rec));
-		rec.conn_isn.type = SB_REC_CONN_ISN;
-		rec.conn_isn.first_data_seq = (uint32_t)(1000U + i);
-		sb_ring_write(&ring, &rec);
+		rec.type = SB_REC_CONN_ISN;
+		rec.flags = SB_REC2_F_CPU;
+		rec.first_data_seq = (uint32_t)(1000U + i);
+		sb_ring_write(&ring, &rec, sizeof(rec));
 	}
+	/* write_idx is the published count: nothing until the publish */
+	assert(ring.hdr->write_idx == 0ULL);
+	sb_ring_publish(&ring);
 
-	assert(ring.hdr->write_idx == 4ULL);
-	assert(ring.hdr->dropped == 5ULL);
+	assert(ring.hdr->write_idx == 256ULL);
+	assert(ring.hdr->dropped == 3ULL);
 	/* Earliest records (pre-window CONN_ISN) must never be overwritten. */
-	assert(ring.slots[0].conn_isn.first_data_seq == 1000U);
-	assert(ring.slots[3].conn_isn.first_data_seq == 1003U);
+	recs2 = (const struct sb_rec2_conn_isn *)ring.area;
+	assert(recs2[0].first_data_seq == 1000U);
+	assert(recs2[7].first_data_seq == 1007U);
 
 	sb_ring_close(&ring);
 }
@@ -751,8 +891,8 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	assert(rx0_hdr->hw_rx_ts == 1U);
 	assert(strcmp(rx0_hdr->driver_name, "net_mlx5") == 0);
 	/* Two initial CLOCK_SYNC records (one per start). */
-	assert(rx0_hdr->write_idx == 2ULL);
-	recs = (const union sb_trace_rec *)((const uint8_t *)rx0_hdr + sizeof(*rx0_hdr));
+	assert(nrec(rx0_hdr) == 2ULL);
+	recs = expand(rx0_hdr);
 	assert(recs[0].clock_sync.type == SB_REC_CLOCK_SYNC);
 	assert((recs[0].clock_sync.flags & SB_CLOCK_SYNC_F_NIC_CLK) != 0U);
 	assert(recs[0].clock_sync.nic_clk_ticks > 0ULL);
@@ -761,10 +901,9 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	rx1_hdr = map_ring_ro(ring_path, &map_sz);
 	assert(rx1_hdr->hw_rx_ts == 0U);
 	assert(strcmp(rx1_hdr->driver_name, "net_virtio") == 0);
-	assert(rx1_hdr->write_idx == 1ULL);
+	assert(nrec(rx1_hdr) == 1ULL);
 	{
-		const union sb_trace_rec *r1 =
-			(const union sb_trace_rec *)((const uint8_t *)rx1_hdr + sizeof(*rx1_hdr));
+		const union sb_trace_rec *r1 = expand(rx1_hdr);
 		assert(r1[0].clock_sync.type == SB_REC_CLOCK_SYNC);
 		assert(r1[0].clock_sync.flags == 0U);
 		assert(r1[0].clock_sync.nic_clk_ticks == 0ULL);
@@ -778,7 +917,7 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	/* Pre-window (active == 0): empty poll -> no IDLE_EDGE. */
 	assert(g_mock_ports[0].rx_cbs[0].rx_fn(0, 0, burst, 0, 32,
 					       g_mock_ports[0].rx_cbs[0].param) == 0);
-	assert(rx0_hdr->write_idx == 2ULL);
+	assert(nrec(rx0_hdr) == 2ULL);
 
 	/* Pre-window: client SYN on RX -> CONN_ISN(dir=0, first_data_seq=seq+1) emitted! */
 	memset(&m0, 0, sizeof(m0));
@@ -799,7 +938,7 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	burst[1] = &m1;
 	assert(g_mock_ports[0].rx_cbs[0].rx_fn(0, 0, burst, 2, 32,
 					       g_mock_ports[0].rx_cbs[0].param) == 2);
-	assert(rx0_hdr->write_idx == 3ULL);
+	assert(nrec(rx0_hdr) == 3ULL);
 	assert(recs[2].conn_isn.type == SB_REC_CONN_ISN);
 	assert(recs[2].conn_isn.dir == 0U);
 	assert(recs[2].conn_isn.cli_ip == 0x0A000001U);
@@ -809,7 +948,7 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	assert(recs[2].conn_isn.first_data_seq == 0U); /* uint32 wrap: 0xFFFFFFFF + 1 == 0 */
 
 	/* Pre-window: server SYN-ACK on TX -> CONN_ISN(dir=1, cli=dst, srv=src) emitted! */
-	uint64_t tx_before = tx0_hdr->write_idx;
+	uint64_t tx_before = nrec(tx0_hdr);
 	memset(&m2, 0, sizeof(m2));
 	m2.buf_addr = pkt2;
 	m2.data_len = (uint16_t)build_tcp_pkt(pkt2, 1, 0x8100U, 0x0A000002U, 0x0A000001U,
@@ -820,10 +959,9 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	burst[0] = &m2;
 	assert(g_mock_ports[0].tx_cbs[0].tx_fn(0, 0, burst, 1,
 					       g_mock_ports[0].tx_cbs[0].param) == 1);
-	assert(tx0_hdr->write_idx == tx_before + 1ULL);
+	assert(nrec(tx0_hdr) == tx_before + 1ULL);
 	{
-		const union sb_trace_rec *trecs =
-			(const union sb_trace_rec *)((const uint8_t *)tx0_hdr + sizeof(*tx0_hdr));
+		const union sb_trace_rec *trecs = expand(tx0_hdr);
 		assert(trecs[tx_before].conn_isn.type == SB_REC_CONN_ISN);
 		assert(trecs[tx_before].conn_isn.dir == 1U);
 		assert(trecs[tx_before].conn_isn.cli_ip == 0x0A000001U);
@@ -840,13 +978,13 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	 * idle enter is buffered until burst or window close. */
 	assert(g_mock_ports[0].rx_cbs[0].rx_fn(0, 0, burst, 0, 32,
 					       g_mock_ports[0].rx_cbs[0].param) == 0);
-	assert(rx0_hdr->write_idx == 4ULL);
+	assert(nrec(rx0_hdr) == 4ULL);
 	assert(recs[3].clock_sync.type == SB_REC_CLOCK_SYNC);
 
 	/* Second empty poll while idle: fast path, no record written. */
 	assert(g_mock_ports[0].rx_cbs[0].rx_fn(0, 0, burst, 0, 32,
 					       g_mock_ports[0].rx_cbs[0].param) == 0);
-	assert(rx0_hdr->write_idx == 4ULL);
+	assert(nrec(rx0_hdr) == 4ULL);
 
 	/* Non-empty RX burst: emits 1 IDLE_EDGE(SPAN) + 2 DPDK_RX records. */
 	memset(&m0, 0, sizeof(m0));
@@ -873,7 +1011,7 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	burst[1] = &m1;
 	assert(g_mock_ports[0].rx_cbs[0].rx_fn(0, 0, burst, 2, 32,
 					       g_mock_ports[0].rx_cbs[0].param) == 2);
-	assert(rx0_hdr->write_idx == 7ULL);
+	assert(nrec(rx0_hdr) == 7ULL);
 	assert(recs[4].idle_edge.type == SB_REC_IDLE_EDGE);
 	assert(recs[4].idle_edge.layer == SB_IDLE_LAYER_DPDK_RX);
 	assert(recs[4].idle_edge.state == SB_IDLE_STATE_SPAN);
@@ -905,7 +1043,7 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	g_mock_tsc += g_mock_tsc_hz / 20ULL + 100ULL;
 	assert(g_mock_ports[0].rx_cbs[0].rx_fn(0, 0, burst, 0, 32,
 					       g_mock_ports[0].rx_cbs[0].param) == 0);
-	assert(rx0_hdr->write_idx == 8ULL);
+	assert(nrec(rx0_hdr) == 8ULL);
 	assert(recs[7].clock_sync.type == SB_REC_CLOCK_SYNC);
 
 	/* Second idle -> burst transition: emits a distinct SB_IDLE_STATE_SPAN
@@ -913,7 +1051,7 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	burst[0] = &m0;
 	assert(g_mock_ports[0].rx_cbs[0].rx_fn(0, 0, burst, 1, 32,
 					       g_mock_ports[0].rx_cbs[0].param) == 1);
-	assert(rx0_hdr->write_idx == 10ULL);
+	assert(nrec(rx0_hdr) == 10ULL);
 	assert(recs[8].idle_edge.type == SB_REC_IDLE_EDGE);
 	assert(recs[8].idle_edge.layer == SB_IDLE_LAYER_DPDK_RX);
 	assert(recs[8].idle_edge.state == SB_IDLE_STATE_SPAN);
@@ -925,7 +1063,7 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	 * emits 0 IDLE_EDGE records across empty polls and bursts. */
 	assert(g_mock_ports[0].rx_cbs[0].rx_fn(0, 0, burst, 0, 32,
 					       g_mock_ports[0].rx_cbs[0].param) == 0);
-	assert(rx0_hdr->write_idx == 10ULL);
+	assert(nrec(rx0_hdr) == 10ULL);
 
 	assert(g_mock_ports[1].rx_cbs[0].rx_fn(1, 0, burst, 0, 32,
 					       g_mock_ports[1].rx_cbs[0].param) == 0);
@@ -938,7 +1076,7 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 					       g_mock_ports[1].rx_cbs[0].param) == 0);
 
 	/* Active TX burst: emits CLOCK_SYNC(window open) + DPDK_TX with cli=dst, srv=src. */
-	tx_before = tx0_hdr->write_idx;
+	tx_before = nrec(tx0_hdr);
 	memset(&m2, 0, sizeof(m2));
 	m2.buf_addr = pkt2;
 	m2.data_len = (uint16_t)build_tcp_pkt(pkt2, 0, 0, 0x0A000002U, 0x0A000001U,
@@ -949,10 +1087,9 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	burst[0] = &m2;
 	assert(g_mock_ports[0].tx_cbs[0].tx_fn(0, 0, burst, 1,
 					       g_mock_ports[0].tx_cbs[0].param) == 1);
-	assert(tx0_hdr->write_idx == tx_before + 2ULL);
+	assert(nrec(tx0_hdr) == tx_before + 2ULL);
 	{
-		const union sb_trace_rec *trecs =
-			(const union sb_trace_rec *)((const uint8_t *)tx0_hdr + sizeof(*tx0_hdr));
+		const union sb_trace_rec *trecs = expand(tx0_hdr);
 		assert(trecs[tx_before].clock_sync.type == SB_REC_CLOCK_SYNC);
 		assert(trecs[tx_before + 1].dpdk_pkt.type == SB_REC_DPDK_TX);
 		assert(trecs[tx_before + 1].dpdk_pkt.flags == 0U);
@@ -973,7 +1110,7 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	burst[0] = &m0;
 	assert(g_mock_ports[0].rx_cbs[0].rx_fn(0, 0, burst, 1, 32,
 					       g_mock_ports[0].rx_cbs[0].param) == 1);
-	assert(rx0_hdr->write_idx == 12ULL);
+	assert(nrec(rx0_hdr) == 12ULL);
 	assert(recs[10].idle_edge.type == SB_REC_IDLE_EDGE);
 	assert(recs[10].idle_edge.layer == SB_IDLE_LAYER_DPDK_RX);
 	assert(recs[10].idle_edge.state == SB_IDLE_STATE_SPAN);
@@ -984,12 +1121,11 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	assert(g_mock_ports[1].rx_cbs[0].rx_fn(1, 0, burst, 0, 32,
 					       g_mock_ports[1].rx_cbs[0].param) == 0);
 	{
-		const union sb_trace_rec *r1 =
-			(const union sb_trace_rec *)((const uint8_t *)rx1_hdr + sizeof(*rx1_hdr));
+		const union sb_trace_rec *r1 = expand(rx1_hdr);
 		uint64_t idx;
 
-		assert(rx1_hdr->write_idx == 4ULL); /* start + open + 1 pkt + close */
-		for (idx = 0ULL; idx < rx1_hdr->write_idx; idx++)
+		assert(nrec(rx1_hdr) == 4ULL); /* start + open + 1 pkt + close */
+		for (idx = 0ULL; idx < nrec(rx1_hdr); idx++)
 			assert(r1[idx].type != SB_REC_IDLE_EDGE);
 	}
 
