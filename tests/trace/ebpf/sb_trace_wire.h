@@ -54,7 +54,16 @@ enum sb_ring_kind {
     SB_RING_DPDK_TX = 2,
     SB_RING_MUX     = 3,
     SB_RING_EBPF    = 4,
+    SB_RING_KTRACE  = 5,   /* in-kernel tracer (/dev/sb_ktrace): EBPF_RX/TX/SCHED spans, CLOCK_SYNC */
 };
+
+/* sb_ring_header.reserved[0..3] (little-endian uint32): the clock of every
+ * record timestamp of the ring that is not a CLOCK_SYNC anchor. EBPF_RX/TX
+ * t2_or_t6 and EBPF_SCHED mono_ns (and a span's enter in prev_state) are raw
+ * TSC values under SB_RING_CLOCK_TSC, mapped to CLOCK_MONOTONIC with the
+ * CLOCK_SYNC anchors like every other rdtsc stamp. */
+#define SB_RING_CLOCK_MONO_NS 0U
+#define SB_RING_CLOCK_TSC     1U
 
 struct sb_ring_header {
     uint32_t magic;
@@ -114,6 +123,7 @@ enum sb_rec_type {
 
 #define SB_EBPF_FLAG_HAS_T0_HW     (1U << 0)
 #define SB_EBPF_FLAG_HAS_T1_SW     (1U << 1)
+#define SB_EBPF_FLAG_T1_TSC        (1U << 2)  /* t1_skb_tstamp_ns is a TSC value (SB_RING_CLOCK_TSC rings) */
 
 #define SB_SCHED_SWITCH            1U
 #define SB_SCHED_WAKING            2U
@@ -309,6 +319,54 @@ struct sb_cpu_sched_state {
     uint8_t  pad[36];
 } __attribute__((aligned(64)));
 
+/* ============================================================================
+ * 5. In-kernel tracer ABI (/dev/sb_ktrace), mirroring the kernel's
+ *    include/uapi/linux/sb_ktrace.h (tests/trace/kernel/0001-*.patch)
+ * ============================================================================ */
+
+#define SB_KTRACE_ABI_VERSION    1U
+#define SB_KTRACE_SHM_MAGIC      0x53424b54U /* "SBKT" */
+#define SB_KTRACE_MAX_PARTS      256U
+#define SB_KTRACE_CPU_MASK_WORDS 16U
+#define SB_KTRACE_F_RX_TSC       (1U << 0)   /* T1 = rdtsc at the netif RX point (required) */
+
+struct sb_ktrace_cfg {
+    uint32_t abi_version;
+    uint32_t flags;
+    uint32_t target_ifindex;
+    uint32_t target_srv_port;
+    uint64_t cpu_mask[SB_KTRACE_CPU_MASK_WORDS];
+    uint64_t buf_bytes;
+};
+
+struct sb_ktrace_part {
+    uint32_t write_idx;
+    uint32_t dropped;
+    uint32_t base;
+    uint32_t cap;
+    uint32_t netif_stamps;
+    uint8_t  pad[44];
+};
+
+struct sb_ktrace_shm {
+    uint32_t magic;
+    uint32_t abi_version;
+    uint32_t n_parts;
+    uint32_t rec_size;
+    uint64_t rec_offset;
+    uint64_t n_recs;
+    uint64_t tsc_khz;
+    uint64_t rx_tstamp_overwritten;
+    uint64_t rx_hwtstamp_seen;
+    uint64_t rx_no_t1;
+    uint8_t  pad[64];
+    struct sb_ktrace_part parts[SB_KTRACE_MAX_PARTS];
+};
+
+#define SB_KTRACE_IOC_CONFIG _IOW(0xB5, 1, struct sb_ktrace_cfg)
+#define SB_KTRACE_IOC_START  _IO(0xB5, 2)
+#define SB_KTRACE_IOC_STOP   _IO(0xB5, 3)
+
 /* Compile-time layout assertions */
 _Static_assert(sizeof(struct sb_trace_ctrl) == 64, "sb_trace_ctrl must be 64 bytes");
 _Static_assert(sizeof(struct sb_ring_header) == 128, "sb_ring_header must be 128 bytes");
@@ -323,6 +381,9 @@ _Static_assert(sizeof(struct sb_rec_tx_submit) == 64, "sb_rec_tx_submit must be 
 _Static_assert(sizeof(union sb_trace_rec) == 64, "sb_trace_rec must be 64 bytes");
 _Static_assert(sizeof(struct sb_log_part) == 64, "sb_log_part must be 64 bytes");
 _Static_assert(sizeof(struct sb_cpu_sched_state) == 64, "sb_cpu_sched_state must be 64 bytes");
+_Static_assert(sizeof(struct sb_ktrace_cfg) == 152, "sb_ktrace_cfg must be 152 bytes");
+_Static_assert(sizeof(struct sb_ktrace_part) == 64, "sb_ktrace_part must be 64 bytes");
+_Static_assert(sizeof(struct sb_ktrace_shm) == 128 + 64 * SB_KTRACE_MAX_PARTS, "sb_ktrace_shm layout");
 #ifndef __bpf__
 _Static_assert(offsetof(struct sb_rec_idle_edge, enter_ts) == 32, "sb_rec_idle_edge.enter_ts must be at offset 32");
 #endif

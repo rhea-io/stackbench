@@ -95,6 +95,7 @@ def write_ring_file(
     driver_name: str = "",
     capacity: int | None = None,
     dropped: int = 0,
+    clock_domain: int = 0,
 ) -> Path:
     cap = capacity if capacity is not None else max(len(records), 16)
     assert cap >= len(records)
@@ -113,7 +114,7 @@ def write_ring_file(
         dropped,
         tsc_hz_hint,
         drv,
-        b"\x00" * 32,
+        clock_domain.to_bytes(4, "little") + b"\x00" * 28,
     )
     body = b"".join(records) + b"\x00" * ((cap - len(records)) * join.REC_SIZE)
     path.write_bytes(hdr + body)
@@ -402,6 +403,9 @@ def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
         "ebpf_bpf_dropped",
         "ebpf_records_by_type",
         "ebpf_sched_by_subtype",
+        "ktrace_ring_count",
+        "ktrace_records_dropped",
+        "ktrace_records_by_type",
     ):
         tc.assertIn(key, meta)
     tc.assertIsInstance(meta["hw_rx_ts"], bool)
@@ -3897,6 +3901,141 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             c_report = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(c_report, py_report)
+
+    def test_25_ktrace_tsc_ring_and_c_parity(self) -> None:
+        """An in-kernel tracer ring (SB_RING_KTRACE, SB_RING_CLOCK_TSC): RX/TX records and irq/softirq
+        spans stamped with rdtsc, mapped with the CLOCK_SYNC anchors; T1 a TSC value (SB_EBPF_FLAG_T1_TSC,
+        netstamp off). It attributes like test_22's eBPF records, with exact C-vs-Python parity; the same
+        ring without the TSC clock domain does not."""
+        mono_base = 20_000_000_000
+        tsc = lambda m: 2 * m
+        cli_ip, srv_ip, srv_port, cli_port = 0x0A000002, 0x0A000001, 11211, 44000
+        req_len, resp_len, tid, tgid, cpu = 64, 32, 501, 500, 4
+        t1 = mono_base + 1_000_000
+        t2 = t1 + 4_000
+        t3 = t2 + 6_000
+        t4_en = t3 + 1_000
+        t4_ex = t4_en + 2_000
+        t5_en = t4_ex + 5_000
+        t5_ex = t5_en + 2_000
+        t6 = t5_ex + 3_000
+
+        def build(tdir: Path, clock_domain: int) -> None:
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_base + 50_000_000)
+            (tdir / "ebpf_meta.json").write_text(
+                json.dumps({"driver_name": "mlx5_core", "hw_rx_ts": False, "sw_rx_ts": False,
+                            "mono_minus_realtime_ns": 0, "phc_sync": [], "ktrace": {"windows": 1, "dropped": 3}}),
+                encoding="utf-8",
+            )
+            write_ring_file(
+                tdir / "mux_500_w0.ring", kind=join.SB_RING_MUX, pid=tgid, tid=tid, port_or_worker=0,
+                queue_id=0, hw_rx_ts=False, driver_name="linux",
+                records=[
+                    rec_clock_sync(flags=0, cpu=cpu, tid=tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base,
+                                   rdtsc_mid=tsc(mono_base)),
+                    rec_mux_req(cpu=cpu, tid=tid, t5_send_exit=tsc(t5_ex), dt3_epoll_ret=tsc(t5_ex) - tsc(t3),
+                                dt4_recv_enter=tsc(t5_ex) - tsc(t4_en), dt4_recv_exit=tsc(t5_ex) - tsc(t4_ex),
+                                dt5_send_enter=tsc(t5_ex) - tsc(t5_en), cli_ip=cli_ip, srv_ip=srv_ip,
+                                cli_port=cli_port, srv_port=srv_port, rx_bytes_end=req_len, tx_bytes_end=resp_len,
+                                rx_len=req_len, tx_len=resp_len, worker_id=0),
+                    rec_clock_sync(flags=0, cpu=cpu, tid=tid, rdtsc_lo=tsc(mono_base + 50_000_000),
+                                   mono_ns=mono_base + 50_000_000, rdtsc_mid=tsc(mono_base + 50_000_000)),
+                ],
+            )
+            # The eBPF collector keeps the per-connection ISN tracepoint (and the sched probes).
+            write_ring_file(
+                tdir / "ebpf_600.ring", kind=join.SB_RING_EBPF, pid=600, tid=600, port_or_worker=0, queue_id=0,
+                hw_rx_ts=False, driver_name="mlx5_core",
+                records=[
+                    rec_conn_isn(direction=0, cpu=cpu, tid=tid, ts=mono_base + 100, cli_ip=cli_ip, srv_ip=srv_ip,
+                                 cli_port=cli_port, srv_port=srv_port, first_data_seq=1000),
+                    rec_conn_isn(direction=1, cpu=cpu, tid=tid, ts=mono_base + 100, cli_ip=cli_ip, srv_ip=srv_ip,
+                                 cli_port=cli_port, srv_port=srv_port, first_data_seq=2000),
+                ],
+            )
+            rx_flags, t1_raw = join.SB_EBPF_FLAG_HAS_T1_SW | join.SB_EBPF_FLAG_T1_TSC, tsc(t1)
+            write_ring_file(
+                tdir / "ktrace_600.ring", kind=join.SB_RING_KTRACE, pid=600, tid=600, port_or_worker=0,
+                queue_id=0, hw_rx_ts=False, driver_name="mlx5_core", dropped=3, clock_domain=clock_domain,
+                records=[
+                    rec_clock_sync(flags=0, cpu=8, tid=600, rdtsc_lo=tsc(mono_base + 1_000),
+                                   mono_ns=mono_base + 1_000, rdtsc_mid=tsc(mono_base + 1_000)),
+                    rec_ebpf_pkt(is_rx=True, flags=rx_flags, cpu=cpu, tid=0, t2_or_t6_mono_ns=tsc(t2),
+                                 t0_hwtstamp_ns=0, t1_skb_tstamp_ns=t1_raw, cli_ip=cli_ip, srv_ip=srv_ip,
+                                 cli_port=cli_port, srv_port=srv_port, tcp_seq=1000, payload_len=req_len),
+                    rec_ebpf_pkt(is_rx=False, flags=0, cpu=cpu, tid=tid, t2_or_t6_mono_ns=tsc(t6),
+                                 t0_hwtstamp_ns=0, t1_skb_tstamp_ns=0, cli_ip=cli_ip, srv_ip=srv_ip,
+                                 cli_port=cli_port, srv_port=srv_port, tcp_seq=2000, payload_len=resp_len),
+                    rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_SPAN, cpu=cpu, tid=0, mono_ns=tsc(t1 + 2500),
+                                   prev_pid=join.LINUX_NET_RX_SOFTIRQ, prev_state=tsc(t1 + 500)),
+                    rec_ebpf_sched(subtype=join.SB_SCHED_IRQ_SPAN, cpu=cpu, tid=0, mono_ns=tsc(t4_ex + 2500),
+                                   prev_pid=42, prev_state=tsc(t4_ex + 1000)),
+                    rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_SPAN, cpu=cpu, tid=0, mono_ns=tsc(t4_ex + 3800),
+                                   prev_pid=1, prev_state=tsc(t4_ex + 3000)),
+                    rec_clock_sync(flags=0, cpu=8, tid=600, rdtsc_lo=tsc(mono_base + 49_000_000),
+                                   mono_ns=mono_base + 49_000_000, rdtsc_mid=tsc(mono_base + 49_000_000)),
+                ],
+            )
+
+        join_bin = _find_trace_tool("stackbench-trace-join")
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t25_") as tmp:
+            tdir = Path(tmp)
+            build(tdir, join.SB_RING_CLOCK_TSC)
+            py_report = join.join_trace(tdir, stack="linux", waterfalls_k=5)
+            validate_report_schema(self, py_report)
+            meta = py_report["metadata"]
+            self.assertEqual(meta["matched_requests"], 1)
+            self.assertEqual(meta["t1_sw_matched_count"], 1)
+            self.assertEqual(meta["monotonic_clamp_count"], 0)
+            self.assertEqual(meta["ktrace_ring_count"], 1)
+            self.assertEqual(meta["ktrace_records_dropped"], 3)
+            self.assertEqual(meta["ktrace_records_by_type"],
+                             {"clock_sync": 2, "rx": 1, "tx": 1, "irq_span": 1, "softirq_span": 2})
+            self.assertEqual(meta["ebpf_records_by_type"],
+                             {"conn_isn": 2, "ebpf_rx": 0, "ebpf_tx": 0, "ebpf_sched": 0})
+            wf = py_report["waterfalls"][0]
+            self.assertEqual(wf["total_ns"], t6 - t1)
+            self.assertEqual(wf["stages_ns"]["t1_to_t2"], 4000)
+            self.assertEqual(wf["stages_ns"]["t5_exit_to_t6"], 3000)
+            # 1500 ns irq span + 800 ns TIMER softirq span during app exec, as test_22.
+            self.assertEqual(wf["buckets_ns"]["preempt_direct"], 2300)
+
+            if join_bin is not None:
+                out_json = tdir / "c_report.json"
+                res = subprocess.run(
+                    [join_bin, "--trace-dir", str(tdir), "--stack", "linux", "--out", str(out_json)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(json.loads(out_json.read_text(encoding="utf-8")), py_report)
+
+        # Negative control: the same records read as CLOCK_MONOTONIC ns are not the request.
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t25n_") as tmp:
+            tdir = Path(tmp)
+            build(tdir, join.SB_RING_CLOCK_MONO_NS)
+            report = join.join_trace(tdir, stack="linux", waterfalls_k=5)
+            totals = [wf["total_ns"] for wf in report["waterfalls"]]
+            self.assertNotIn(t6 - t1, totals)
+        if join_bin is None:
+            self.skipTest("stackbench-trace-join not found: C joiner parity not checked")
+
+    def test_26_collector_ktrace_without_device_fails_loud(self) -> None:
+        """--ktrace tsc on a kernel without /dev/sb_ktrace exits 1 naming the device, before anything
+        else; --ktrace netstamp (not offered) is a usage error."""
+        collector = _find_trace_tool("stackbench-ebpf-trace")
+        if collector is None:
+            self.skipTest("stackbench-ebpf-trace not found")
+        if os.path.exists("/dev/sb_ktrace"):
+            self.skipTest("/dev/sb_ktrace exists on this host")
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t26_") as tmp:
+            base = [collector, "--trace-dir", tmp, "--mode", "linux", "--ktrace"]
+            res = subprocess.run([*base, "tsc"], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertIn("--ktrace: /dev/sb_ktrace: No such file or directory", res.stderr)
+            self.assertEqual(os.listdir(tmp), [])
+            res = subprocess.run([*base, "netstamp"], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertIn("Invalid --ktrace: netstamp", res.stderr)
 
 
 class TestLatencyTraceHarnessIntegration(unittest.TestCase):

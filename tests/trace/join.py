@@ -8,6 +8,7 @@ Reads binary trace files produced in STACKBENCH_TRACE_DIR:
   - dpdk_<pid>_tx_p<port>_q<q>.ring
   - mux_<pid>_w<wid>.ring
   - ebpf_<pid>.ring
+  - ktrace_<pid>.ring              (in-kernel tracer, TSC clock domain)
 
 Pure Python 3.10+ stdlib only. Executable as CLI and importable as a module.
 """
@@ -39,6 +40,10 @@ SB_RING_DPDK_RX = 1
 SB_RING_DPDK_TX = 2
 SB_RING_MUX = 3
 SB_RING_EBPF = 4
+SB_RING_KTRACE = 5
+
+SB_RING_CLOCK_MONO_NS = 0
+SB_RING_CLOCK_TSC = 1
 
 SB_REC_NONE = 0
 SB_REC_CLOCK_SYNC = 1
@@ -74,6 +79,7 @@ SB_MUX_FLAG_HAS_T3 = 1 << 0
 
 SB_EBPF_FLAG_HAS_T0_HW = 1 << 0
 SB_EBPF_FLAG_HAS_T1_SW = 1 << 1
+SB_EBPF_FLAG_T1_TSC = 1 << 2
 
 SB_SCHED_SWITCH = 1
 SB_SCHED_WAKING = 2
@@ -163,6 +169,7 @@ class RingHeader:
     dropped: int
     tsc_hz_hint: int
     driver_name: str
+    clock_domain: int = SB_RING_CLOCK_MONO_NS
 
 
 @dataclass
@@ -280,6 +287,8 @@ class SchedRec:
     prev_state: int
     prev_tgid: int = 0
     next_tgid: int = 0
+    ring_idx: int = 0
+    pid: int = 0
 
 
 @dataclass
@@ -827,7 +836,7 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
         dropped,
         tsc_hz_hint,
         driver_bytes,
-        _reserved,
+        reserved,
     ) = RING_HDR_STRUCT.unpack_from(raw, 0)
 
     if magic != SB_RING_MAGIC or version != SB_RING_VERSION:
@@ -847,6 +856,7 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
         dropped=dropped,
         tsc_hz_hint=tsc_hz_hint,
         driver_name=driver_name,
+        clock_domain=int.from_bytes(reserved[:4], "little"),
     )
 
     max_file_slots = (len(raw) - RING_HDR_STRUCT.size) // REC_SIZE
@@ -1110,6 +1120,8 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
                     prev_state=prev_state,
                     prev_tgid=prev_tgid,
                     next_tgid=next_tgid,
+                    ring_idx=ring_idx,
+                    pid=pid,
                 )
             )
         elif rtype == SB_REC_TX_SUBMIT:
@@ -1498,6 +1510,13 @@ def join_trace(
     }
     ebpf_irq_span_count = 0
     ebpf_softirq_span_count = 0
+    ktrace_records_by_type: dict[str, int] = {
+        "clock_sync": 0,
+        "rx": 0,
+        "tx": 0,
+        "irq_span": 0,
+        "softirq_span": 0,
+    }
 
     for ridx, rpath in enumerate(ring_paths):
         hdr, cs, isns, rxs, txs, idles, muxs, scheds, tx_subs = read_ring_file(rpath, ridx)
@@ -1532,6 +1551,12 @@ def join_trace(
                     ebpf_irq_span_count += 1
                 elif s.subtype == SB_SCHED_SOFTIRQ_SPAN:
                     ebpf_softirq_span_count += 1
+        elif hdr.kind == SB_RING_KTRACE:
+            ktrace_records_by_type["clock_sync"] += len(cs)
+            ktrace_records_by_type["rx"] += len(rxs)
+            ktrace_records_by_type["tx"] += len(txs)
+            ktrace_records_by_type["irq_span"] += sum(1 for s in scheds if s.subtype == SB_SCHED_IRQ_SPAN)
+            ktrace_records_by_type["softirq_span"] += sum(1 for s in scheds if s.subtype == SB_SCHED_SOFTIRQ_SPAN)
     if ebpf_irq_span_count > 0:
         ebpf_sched_by_subtype["irq_span"] = ebpf_irq_span_count
     if ebpf_softirq_span_count > 0:
@@ -1645,6 +1670,21 @@ def join_trace(
 
     # 4. Calibrate all packet, mux, and idle-edge timestamps to CLOCK_MONOTONIC ns
     t0_invalid_count = 0
+
+    # Records of TSC-domain rings (the in-kernel tracer) to CLOCK_MONOTONIC first: from
+    # here on they are eBPF records like any other (T1 of a netstamp skb stays realtime ns).
+    for p in (*all_rx_pkts, *all_tx_pkts):
+        if p.source == "ebpf" and headers[p.ring_idx].clock_domain == SB_RING_CLOCK_TSC:
+            cal = get_tsc_cal(p.ring_idx, p.pid)
+            p.raw_ts = cal.to_mono_ns(p.raw_ts)
+            if (p.flags & SB_EBPF_FLAG_T1_TSC) and p.t1_sw_raw != 0:
+                p.t1_sw_raw = cal.to_mono_ns(p.t1_sw_raw)
+    for s in all_sched_recs:
+        if headers[s.ring_idx].clock_domain == SB_RING_CLOCK_TSC:
+            cal = get_tsc_cal(s.ring_idx, s.pid)
+            s.mono_ns = cal.to_mono_ns(s.mono_ns)
+            if s.subtype in (SB_SCHED_IRQ_SPAN, SB_SCHED_SOFTIRQ_SPAN):
+                s.prev_state = cal.to_mono_ns(s.prev_state)
 
     for p in all_rx_pkts:
         if p.source == "dpdk":
@@ -2358,6 +2398,8 @@ def join_trace(
     mux_records_total = sum(h.write_idx for h in headers if h.kind == SB_RING_MUX)
     mux_records_dropped = sum(h.dropped for h in headers if h.kind == SB_RING_MUX)
     ebpf_records_dropped = sum(h.dropped for h in headers if h.kind == SB_RING_EBPF)
+    ktrace_ring_count = sum(1 for h in headers if h.kind == SB_RING_KTRACE)
+    ktrace_records_dropped = sum(h.dropped for h in headers if h.kind == SB_RING_KTRACE)
     dpdk_records_dropped = sum(h.dropped for h in headers if h.kind in (SB_RING_DPDK_RX, SB_RING_DPDK_TX))
     tx_submit_count = len(all_tx_submits)
     t1_sw_matched_count = sum(1 for r in matched if r.rx_pkt.source == "ebpf" and r.rx_pkt.t1_sw_valid)
@@ -2400,6 +2442,9 @@ def join_trace(
             "ebpf_bpf_dropped": ebpf_bpf_dropped,
             "ebpf_records_by_type": ebpf_records_by_type,
             "ebpf_sched_by_subtype": ebpf_sched_by_subtype,
+            "ktrace_ring_count": ktrace_ring_count,
+            "ktrace_records_dropped": ktrace_records_dropped,
+            "ktrace_records_by_type": ktrace_records_by_type,
         },
         "stages_ns": stages_ns,
         "buckets_ns": buckets_ns,

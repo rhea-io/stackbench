@@ -199,6 +199,7 @@ typedef struct {
     uint64_t dropped;
     uint64_t tsc_hz_hint;
     char driver_name[33];
+    uint32_t clock_domain;
 } RingHeader;
 VEC_DEFINE(RingHdrVec, RingHeader)
 
@@ -337,6 +338,8 @@ typedef struct {
     uint64_t prev_state;
     uint32_t prev_tgid;
     uint32_t next_tgid;
+    uint32_t ring_idx;
+    uint32_t pid;
 } SchedRec;
 VEC_DEFINE(SchedVec, SchedRec)
 
@@ -670,6 +673,12 @@ typedef struct {
     int64_t softirq_exit;
     int64_t irq_span;
     int64_t softirq_span;
+    /* SB_RING_KTRACE rings */
+    int64_t kt_clock_sync;
+    int64_t kt_rx;
+    int64_t kt_tx;
+    int64_t kt_irq_span;
+    int64_t kt_softirq_span;
 } EbpfCounters;
 
 typedef struct {
@@ -853,7 +862,8 @@ static void *ring_chunk_decode_fn(void *arg) {
                 .mono_ns = (int64_t)s->mono_ns,
                 .prev_pid = s->prev_pid, .next_pid = s->next_pid,
                 .prev_state = s->prev_state,
-                .prev_tgid = s->prev_tgid, .next_tgid = s->next_tgid
+                .prev_tgid = s->prev_tgid, .next_tgid = s->next_tgid,
+                .ring_idx = ring_idx, .pid = hdr_pid
             };
             break;
         }
@@ -933,6 +943,7 @@ static void read_ring_file(
     hdr.tsc_hz_hint = rh->tsc_hz_hint;
     memcpy(hdr.driver_name, rh->driver_name, 32);
     hdr.driver_name[32] = '\0';
+    memcpy(&hdr.clock_domain, rh->reserved, sizeof(hdr.clock_domain));
     RingHdrVec_push(headers, hdr);
 
     uint64_t max_file_slots = (fsize - RING_HDR_SIZE) / REC_SIZE;
@@ -942,6 +953,20 @@ static void read_ring_file(
 
     const union sb_trace_rec *recs = (const union sb_trace_rec *)((const uint8_t *)map + RING_HDR_SIZE);
     bool is_ebpf_ring = (hdr.kind == SB_RING_EBPF);
+    if (hdr.kind == SB_RING_KTRACE) {
+        for (uint64_t i = 0; i < n_slots; i++) {
+            switch (recs[i].type) {
+            case SB_REC_CLOCK_SYNC: ec->kt_clock_sync++; break;
+            case SB_REC_EBPF_RX: ec->kt_rx++; break;
+            case SB_REC_EBPF_TX: ec->kt_tx++; break;
+            case SB_REC_EBPF_SCHED:
+                if (recs[i].ebpf_sched.subtype == SB_SCHED_IRQ_SPAN) ec->kt_irq_span++;
+                else if (recs[i].ebpf_sched.subtype == SB_SCHED_SOFTIRQ_SPAN) ec->kt_softirq_span++;
+                break;
+            default: break;
+            }
+        }
+    }
     uint32_t cs_port = (hdr.kind == SB_RING_DPDK_RX || hdr.kind == SB_RING_DPDK_TX) ? hdr.port_or_worker : 0;
 
     int nt = get_num_threads();
@@ -1165,7 +1190,8 @@ static void read_ring_file(
                 .mono_ns = (int64_t)s->mono_ns,
                 .prev_pid = s->prev_pid, .next_pid = s->next_pid,
                 .prev_state = s->prev_state,
-                .prev_tgid = s->prev_tgid, .next_tgid = s->next_tgid
+                .prev_tgid = s->prev_tgid, .next_tgid = s->next_tgid,
+                .ring_idx = ring_idx, .pid = hdr.pid
             });
             if (is_ebpf_ring) {
                 ec->ebpf_sched++;
@@ -4957,6 +4983,31 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
 
     /* 4. Calibrate all packet, mux, idle-edge, and tx_submit timestamps */
     int64_t t0_invalid_count = 0;
+
+    /* Records of TSC-domain rings (the in-kernel tracer) to CLOCK_MONOTONIC first: from
+     * here on they are eBPF records like any other (T1 of a netstamp skb stays realtime ns). */
+    for (int dir = 0; dir < 2; dir++) {
+        PktVec *v = dir == 0 ? &all_rx : &all_tx;
+        for (size_t i = 0; i < v->len; i++) {
+            PktRec *p = &v->data[i];
+            if (p->source != PKT_SRC_EBPF || headers.data[p->ring_idx].clock_domain != SB_RING_CLOCK_TSC) continue;
+            const TscCalibrator *cal = select_tsc_cal(p->ring_idx, p->pid, &global_cal, ring_cals, n_rings, &pid_cals, &fallback_cal, &headers, global_tsc_hint);
+            int64_t ts = tsc_cal_to_mono(cal, p->raw_ts);
+            p->raw_ts = (uint64_t)ts;
+            p->t1_mono_ns = ts;
+            p->t2_or_t6_mono_ns = ts;
+            if ((p->flags & SB_EBPF_FLAG_T1_TSC) && p->t1_sw_raw != 0)
+                p->t1_sw_raw = (uint64_t)tsc_cal_to_mono(cal, p->t1_sw_raw);
+        }
+    }
+    for (size_t i = 0; i < all_sched.len; i++) {
+        SchedRec *sr = &all_sched.data[i];
+        if (headers.data[sr->ring_idx].clock_domain != SB_RING_CLOCK_TSC) continue;
+        const TscCalibrator *cal = select_tsc_cal(sr->ring_idx, sr->pid, &global_cal, ring_cals, n_rings, &pid_cals, &fallback_cal, &headers, global_tsc_hint);
+        sr->mono_ns = tsc_cal_to_mono(cal, (uint64_t)sr->mono_ns);
+        if (sr->subtype == SB_SCHED_IRQ_SPAN || sr->subtype == SB_SCHED_SOFTIRQ_SPAN)
+            sr->prev_state = (uint64_t)tsc_cal_to_mono(cal, sr->prev_state);
+    }
     bool has_dpdk_pkts = false;
     int nt = get_num_threads();
 
@@ -5579,6 +5630,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
 
     uint64_t mux_ring_count = 0, ebpf_ring_count = 0, dpdk_ring_count = 0;
     uint64_t mux_records_total = 0, mux_records_dropped = 0, ebpf_records_dropped = 0, dpdk_records_dropped = 0;
+    uint64_t ktrace_ring_count = 0, ktrace_records_dropped = 0;
     for (size_t i = 0; i < headers.len; i++) {
         uint32_t k = headers.data[i].kind;
         if (k == SB_RING_MUX) {
@@ -5591,6 +5643,9 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         } else if (k == SB_RING_DPDK_RX || k == SB_RING_DPDK_TX) {
             dpdk_ring_count++;
             dpdk_records_dropped += headers.data[i].dropped;
+        } else if (k == SB_RING_KTRACE) {
+            ktrace_ring_count++;
+            ktrace_records_dropped += headers.data[i].dropped;
         }
     }
 
@@ -5664,7 +5719,17 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     fprintf(out, "      \"softirq_exit\": %" PRId64, ec.softirq_exit);
     if (ec.irq_span > 0) fprintf(out, ",\n      \"irq_span\": %" PRId64, ec.irq_span);
     if (ec.softirq_span > 0) fprintf(out, ",\n      \"softirq_span\": %" PRId64, ec.softirq_span);
-    fputs("\n    }\n  },\n", out);
+    fputs("\n    },\n", out);
+    fprintf(out, "    \"ktrace_ring_count\": %" PRIu64 ",\n", ktrace_ring_count);
+    fprintf(out, "    \"ktrace_records_dropped\": %" PRIu64 ",\n", ktrace_records_dropped);
+    fprintf(out, "    \"ktrace_records_by_type\": {\n"
+                 "      \"clock_sync\": %" PRId64 ",\n"
+                 "      \"rx\": %" PRId64 ",\n"
+                 "      \"tx\": %" PRId64 ",\n"
+                 "      \"irq_span\": %" PRId64 ",\n"
+                 "      \"softirq_span\": %" PRId64 "\n"
+                 "    }\n  },\n",
+            ec.kt_clock_sync, ec.kt_rx, ec.kt_tx, ec.kt_irq_span, ec.kt_softirq_span);
 
     /* stages_ns: use precomputed parallel min/max/sum/count */
     fputs("  \"stages_ns\": {\n", out);

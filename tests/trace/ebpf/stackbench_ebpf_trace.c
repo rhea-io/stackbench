@@ -348,13 +348,17 @@ static int pwrite_all(int fd, const void *buf, size_t len, off_t off)
 
 static bool init_ring_file(struct ring_file_writer *rw,
                            const char *trace_dir,
+                           const char *prefix,
+                           uint32_t kind,
+                           uint32_t clock_domain,
+                           uint64_t tsc_hz_hint,
                            uint32_t pid,
                            uint32_t ifindex,
                            uint32_t hw_rx_ts,
                            const char *driver_name)
 {
     char path[PATH_MAX];
-    int n = snprintf(path, sizeof(path), "%s/ebpf_%u.ring", trace_dir, pid);
+    int n = snprintf(path, sizeof(path), "%s/%s_%u.ring", trace_dir, prefix, pid);
     if (n < 0 || (size_t)n >= sizeof(path))
         return false;
 
@@ -367,7 +371,7 @@ static bool init_ring_file(struct ring_file_writer *rw,
     memset(&rw->hdr, 0, sizeof(rw->hdr));
     rw->hdr.magic = SB_RING_MAGIC;
     rw->hdr.version = SB_RING_VERSION;
-    rw->hdr.kind = SB_RING_EBPF;
+    rw->hdr.kind = kind;
     rw->hdr.pid = pid;
     rw->hdr.tid = (uint32_t)syscall(SYS_gettid);
     rw->hdr.port_or_worker = ifindex;
@@ -376,7 +380,8 @@ static bool init_ring_file(struct ring_file_writer *rw,
     rw->hdr.capacity = 0;
     rw->hdr.write_idx = 0;
     rw->hdr.dropped = 0;
-    rw->hdr.tsc_hz_hint = 0;
+    rw->hdr.tsc_hz_hint = tsc_hz_hint;
+    memcpy(rw->hdr.reserved, &clock_domain, sizeof(clock_domain));
     if (driver_name && driver_name[0] != '\0') {
         snprintf(rw->hdr.driver_name, sizeof(rw->hdr.driver_name), "%s", driver_name);
     }
@@ -541,6 +546,172 @@ static int flush_ebpf_logs(struct ring_file_writer *rw,
     return 0;
 }
 
+/* ============================================================================
+ * In-kernel tracer (/dev/sb_ktrace, tests/trace/kernel): configured at start,
+ * started on window open, stopped on window close, its per-CPU parts appended
+ * to ktrace_<pid>.ring (SB_RING_CLOCK_TSC) with CLOCK_SYNC anchors taken right
+ * before START and right after STOP.
+ * ============================================================================ */
+
+#define KTRACE_SYNC_TRIES 8
+
+struct ktrace_state {
+    int fd;
+    struct sb_ktrace_shm *shm;
+    size_t map_bytes;
+    const union sb_trace_rec *recs;
+    struct ring_file_writer rw;
+    uint64_t dropped;
+    uint64_t netif_stamps;
+    uint64_t rx_tstamp_overwritten;
+    uint64_t rx_hwtstamp_seen;
+    uint64_t rx_no_t1;
+    uint32_t windows;
+};
+
+static inline uint64_t rdtsc_ordered(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("lfence; rdtsc; lfence" : "=a"(lo), "=d"(hi) : : "memory");
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static int ktrace_open(struct ktrace_state *kt, const struct sb_ebpf_cfg *cfg, uint32_t mb)
+{
+    memset(kt, 0, sizeof(*kt));
+    kt->fd = open("/dev/sb_ktrace", O_RDWR | O_CLOEXEC);
+    if (kt->fd < 0) {
+        fprintf(stderr, "stackbench-ebpf-trace: open(/dev/sb_ktrace) failed: %s "
+                "(--ktrace needs a guest kernel with tests/trace/kernel's patches)\n", strerror(errno));
+        return -1;
+    }
+    struct sb_ktrace_cfg kc;
+    memset(&kc, 0, sizeof(kc));
+    kc.abi_version = SB_KTRACE_ABI_VERSION;
+    kc.flags = SB_KTRACE_F_RX_TSC;
+    kc.target_ifindex = cfg->target_ifindex;
+    kc.target_srv_port = cfg->target_srv_port;
+    for (uint32_t w = 0; w < SB_KTRACE_CPU_MASK_WORDS; w++)
+        kc.cpu_mask[w] = cfg->filter_cpus ? cfg->cpu_mask[w] : ~0ULL;
+    kc.buf_bytes = (uint64_t)mb * 1024ULL * 1024ULL;
+    if (ioctl(kt->fd, SB_KTRACE_IOC_CONFIG, &kc) != 0) {
+        fprintf(stderr, "stackbench-ebpf-trace: SB_KTRACE_IOC_CONFIG failed: %s\n", strerror(errno));
+        return -1;
+    }
+    long page = sysconf(_SC_PAGESIZE);
+    size_t hdr_bytes = (sizeof(struct sb_ktrace_shm) + (size_t)page - 1) & ~((size_t)page - 1);
+    void *hdr = mmap(NULL, hdr_bytes, PROT_READ, MAP_SHARED, kt->fd, 0);
+    if (hdr == MAP_FAILED) {
+        fprintf(stderr, "stackbench-ebpf-trace: mmap(/dev/sb_ktrace header) failed: %s\n", strerror(errno));
+        return -1;
+    }
+    const struct sb_ktrace_shm *h = hdr;
+    if (h->magic != SB_KTRACE_SHM_MAGIC || h->abi_version != SB_KTRACE_ABI_VERSION ||
+        h->rec_size != sizeof(union sb_trace_rec) || h->n_parts > SB_KTRACE_MAX_PARTS ||
+        h->rec_offset != hdr_bytes) {
+        fprintf(stderr, "stackbench-ebpf-trace: /dev/sb_ktrace: unexpected header (magic 0x%08x abi %u "
+                "rec_size %u n_parts %u rec_offset %llu)\n", h->magic, h->abi_version, h->rec_size,
+                h->n_parts, (unsigned long long)h->rec_offset);
+        munmap(hdr, hdr_bytes);
+        errno = EPROTO;
+        return -1;
+    }
+    kt->map_bytes = (size_t)h->rec_offset + (size_t)h->n_recs * sizeof(union sb_trace_rec);
+    munmap(hdr, hdr_bytes);
+    void *mem = mmap(NULL, kt->map_bytes, PROT_READ, MAP_SHARED, kt->fd, 0);
+    if (mem == MAP_FAILED) {
+        fprintf(stderr, "stackbench-ebpf-trace: mmap(/dev/sb_ktrace, %zu bytes) failed: %s\n",
+                kt->map_bytes, strerror(errno));
+        return -1;
+    }
+    kt->shm = mem;
+    kt->recs = (const union sb_trace_rec *)((const uint8_t *)mem + kt->shm->rec_offset);
+    return 0;
+}
+
+static void ktrace_close(struct ktrace_state *kt)
+{
+    if (kt->shm)
+        munmap(kt->shm, kt->map_bytes);
+    if (kt->fd >= 0)
+        close(kt->fd);
+    if (kt->rw.fd > 0)
+        close(kt->rw.fd);
+    kt->shm = NULL;
+    kt->fd = -1;
+}
+
+static int ktrace_append(struct ktrace_state *kt, const union sb_trace_rec *recs, uint64_t n)
+{
+    if (n == 0)
+        return 0;
+    off_t off = (off_t)(sizeof(struct sb_ring_header) + kt->rw.write_idx * sizeof(union sb_trace_rec));
+    int err = pwrite_all(kt->rw.fd, recs, (size_t)n * sizeof(union sb_trace_rec), off);
+    if (err == 0)
+        kt->rw.write_idx += n;
+    return err;
+}
+
+/* The tightest of KTRACE_SYNC_TRIES rdtsc / CLOCK_MONOTONIC / rdtsc brackets. */
+static int ktrace_clock_sync(struct ktrace_state *kt)
+{
+    union sb_trace_rec rec;
+    uint64_t best = UINT64_MAX;
+    memset(&rec, 0, sizeof(rec));
+    for (int i = 0; i < KTRACE_SYNC_TRIES; i++) {
+        struct timespec ts;
+        uint64_t lo = rdtsc_ordered();
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t mid = rdtsc_ordered();
+        if (mid - lo < best) {
+            best = mid - lo;
+            rec.clock_sync.type = SB_REC_CLOCK_SYNC;
+            rec.clock_sync.cpu = (uint16_t)sched_getcpu();
+            rec.clock_sync.tid = (uint32_t)syscall(SYS_gettid);
+            rec.clock_sync.rdtsc_lo = lo;
+            rec.clock_sync.mono_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+            rec.clock_sync.rdtsc_mid = mid;
+            rec.clock_sync.rdtsc_hi = mid;
+        }
+    }
+    return ktrace_append(kt, &rec, 1);
+}
+
+static int ktrace_start(struct ktrace_state *kt)
+{
+    int err = ktrace_clock_sync(kt);
+    if (err != 0)
+        return err;
+    if (ioctl(kt->fd, SB_KTRACE_IOC_START, 0) != 0)
+        return errno;
+    return 0;
+}
+
+/* STOP (the kernel waits until no hook still writes), anchor, then every part's records. */
+static int ktrace_stop_flush(struct ktrace_state *kt)
+{
+    if (ioctl(kt->fd, SB_KTRACE_IOC_STOP, 0) != 0)
+        return errno;
+    int err = ktrace_clock_sync(kt);
+    const struct sb_ktrace_shm *shm = kt->shm;
+    for (uint32_t p = 0; p < shm->n_parts && err == 0; p++) {
+        const struct sb_ktrace_part *part = &shm->parts[p];
+        uint64_t used = part->write_idx < part->cap ? part->write_idx : part->cap;
+        err = ktrace_append(kt, kt->recs + part->base, used);
+        kt->dropped += part->dropped;
+        kt->netif_stamps += part->netif_stamps;
+    }
+    kt->rx_tstamp_overwritten += shm->rx_tstamp_overwritten;
+    kt->rx_hwtstamp_seen += shm->rx_hwtstamp_seen;
+    kt->rx_no_t1 += shm->rx_no_t1;
+    kt->windows++;
+    kt->rw.hdr.capacity = kt->rw.write_idx;
+    kt->rw.hdr.write_idx = kt->rw.write_idx;
+    kt->rw.hdr.dropped = kt->dropped;
+    int hdr_err = pwrite_all(kt->rw.fd, &kt->rw.hdr, sizeof(kt->rw.hdr), 0);
+    return err ? err : hdr_err;
+}
+
 struct nic_probe_state {
     char driver_name[32];
     uint32_t ifindex;
@@ -553,7 +724,7 @@ struct nic_probe_state {
     char iface[IFNAMSIZ];
 };
 
-static void probe_nic_hw_ts(const char *iface, struct nic_probe_state *st)
+static void probe_nic_hw_ts(const char *iface, struct nic_probe_state *st, bool enable_hw)
 {
     memset(st, 0, sizeof(*st));
     st->phc_index = -1;
@@ -588,6 +759,11 @@ static void probe_nic_hw_ts(const char *iface, struct nic_probe_state *st)
     } else {
         fprintf(stderr, "stackbench-ebpf-trace: ETHTOOL_GDRVINFO on %s failed: %s\n",
                 iface, strerror(errno));
+    }
+    if (!enable_hw) {
+        /* --ktrace: leave the device's RX timestamping as it is. */
+        close(sock);
+        return;
     }
 
     /* 2. ETHTOOL_GET_TS_INFO -> check RX HW timestamping + HWTSTAMP_FILTER_ALL + PHC */
@@ -1002,7 +1178,8 @@ static void write_ebpf_meta_json(const char *trace_dir,
                                  bool sw_rx_ts,
                                  int64_t mono_minus_rt_ns,
                                  const struct phc_sync_sample *samples,
-                                 size_t n_samples)
+                                 size_t n_samples,
+                                 const struct ktrace_state *kt)
 {
     char tmp_path[PATH_MAX];
     char final_path[PATH_MAX];
@@ -1035,6 +1212,16 @@ static void write_ebpf_meta_json(const char *trace_dir,
     fprintf(fp, "  \"dropped\": %llu,\n", (unsigned long long)rw->hdr.dropped);
     fprintf(fp, "  \"bpf_dropped\": %llu,\n", (unsigned long long)bpf_dropped);
     fprintf(fp, "  \"target_tid_count\": %u,\n", target_tid_count);
+    if (kt) {
+        fprintf(fp, "  \"ktrace\": {\"windows\": %u, \"records_written\": %llu, "
+                "\"dropped\": %llu, \"netif_stamps\": %llu, \"rx_tstamp_overwritten\": %llu, "
+                "\"rx_hwtstamp_seen\": %llu, \"rx_no_t1\": %llu, \"tsc_khz\": %llu},\n",
+                kt->windows,
+                (unsigned long long)kt->rw.write_idx, (unsigned long long)kt->dropped,
+                (unsigned long long)kt->netif_stamps, (unsigned long long)kt->rx_tstamp_overwritten,
+                (unsigned long long)kt->rx_hwtstamp_seen, (unsigned long long)kt->rx_no_t1,
+                (unsigned long long)kt->shm->tsc_khz);
+    }
     fprintf(fp, "  \"phc_sync\": [\n");
     for (size_t i = 0; i < n_samples; i++) {
         fprintf(fp, "    {\"phc_ns\": %llu, \"mono_ns\": %llu, \"bracket_ns\": %lld, \"method\": ",
@@ -1056,13 +1243,18 @@ static void usage(const char *prog)
     fprintf(stderr,
             "Usage: %s --trace-dir <dir> --mode <linux|dpdk|afpacket> "
             "[--iface <dev>] [--cpus <list>] [--srv-port <port>] "
-            "[--ebpf-ring-mb <N>] [--ring-mb <N>]\n",
+            "[--ebpf-ring-mb <N>] [--ring-mb <N>] "
+            "[--ktrace tsc] [--ktrace-mb <N>]\n",
             prog);
 }
 
 enum {
     OPT_EBPF_RING_MB = 256,
+    OPT_KTRACE,
+    OPT_KTRACE_MB,
 };
+
+#define DEFAULT_KTRACE_MB 384U
 
 int main(int argc, char **argv)
 {
@@ -1072,6 +1264,8 @@ int main(int argc, char **argv)
     const char *cpus_spec = NULL;
     uint32_t srv_port = 0;
     uint32_t ebpf_ring_mb = DEFAULT_EBPF_RING_MB;
+    bool ktrace_on = false;
+    uint32_t ktrace_mb = DEFAULT_KTRACE_MB;
 
     static const struct option long_opts[] = {
         { "trace-dir",    required_argument, NULL, 'd' },
@@ -1081,6 +1275,8 @@ int main(int argc, char **argv)
         { "srv-port",     required_argument, NULL, 'p' },
         { "ring-mb",      required_argument, NULL, 'r' },
         { "ebpf-ring-mb", required_argument, NULL, OPT_EBPF_RING_MB },
+        { "ktrace",       required_argument, NULL, OPT_KTRACE },
+        { "ktrace-mb",    required_argument, NULL, OPT_KTRACE_MB },
         { "help",         no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
@@ -1127,6 +1323,23 @@ int main(int argc, char **argv)
             ebpf_ring_mb = (uint32_t)v;
             break;
         }
+        case OPT_KTRACE:
+            /* T1 = rdtsc at the netif RX point: the in-kernel tracer's only T1. */
+            if (strcmp(optarg, "tsc") != 0) {
+                fprintf(stderr, "Invalid --ktrace: %s (tsc)\n", optarg);
+                return 2;
+            }
+            ktrace_on = true;
+            break;
+        case OPT_KTRACE_MB: {
+            unsigned long v = strtoul(optarg, NULL, 10);
+            if (v == 0 || v > 4096UL) {
+                fprintf(stderr, "Invalid --ktrace-mb: %s\n", optarg);
+                return 2;
+            }
+            ktrace_mb = (uint32_t)v;
+            break;
+        }
         case 'h':
             usage(argv[0]);
             return 0;
@@ -1146,6 +1359,15 @@ int main(int argc, char **argv)
     bool linux_mode = (strcmp(mode, "linux") == 0);
     bool afpacket_mode = (strcmp(mode, "afpacket") == 0);
     bool net_mode = linux_mode || afpacket_mode;
+    if (ktrace_on && !linux_mode) {
+        fprintf(stderr, "stackbench-ebpf-trace: --ktrace needs --mode linux\n");
+        return 2;
+    }
+    if (ktrace_on && access("/dev/sb_ktrace", F_OK) != 0) {
+        fprintf(stderr, "stackbench-ebpf-trace: --ktrace: /dev/sb_ktrace: %s (needs a kernel built with "
+                "tests/trace/kernel's patches and CONFIG_SB_KTRACE=y)\n", strerror(errno));
+        return 1;
+    }
 
     struct sb_ebpf_cfg cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -1170,7 +1392,8 @@ int main(int argc, char **argv)
     nic.phc_index = -1;
     nic.ptp_fd = -1;
     if (net_mode && iface && iface[0] != '\0') {
-        probe_nic_hw_ts(iface, &nic);
+        /* The kernel tracer reads no hardware timestamp: never switch them on for it. */
+        probe_nic_hw_ts(iface, &nic, !ktrace_on);
         cfg.target_ifindex = nic.ifindex;
     }
     cfg.hw_rx_ts = nic.hw_rx_ts ? 1U : 0U;
@@ -1178,7 +1401,8 @@ int main(int argc, char **argv)
     /* Enable kernel RX software timestamps (skb->tstamp) in linux mode when no NIC HW RX TS */
     int sw_ts_sock = -1;
     bool sw_rx_ts = false;
-    if (linux_mode && !nic.hw_rx_ts) {
+    /* Not for the kernel tracer: its T1 = TSC comes without netstamp's ktime_get_real(). */
+    if (linux_mode && !nic.hw_rx_ts && !ktrace_on) {
         sw_ts_sock = socket(AF_INET, SOCK_DGRAM, 0);
         if (sw_ts_sock >= 0) {
             int ts_flags = SOF_TIMESTAMPING_RX_SOFTWARE;
@@ -1210,8 +1434,8 @@ int main(int argc, char **argv)
     struct ring_file_writer rw;
     memset(&rw, 0, sizeof(rw));
     rw.fd = -1;
-    if (!init_ring_file(&rw, trace_dir, pid, nic.ifindex, nic.hw_rx_ts ? 1U : 0U,
-                        nic.driver_name)) {
+    if (!init_ring_file(&rw, trace_dir, "ebpf", SB_RING_EBPF, SB_RING_CLOCK_MONO_NS, 0,
+                        pid, nic.ifindex, nic.hw_rx_ts ? 1U : 0U, nic.driver_name)) {
         munmap(ctrl, sizeof(*ctrl));
         close(ctrl_fd);
         if (sw_ts_sock >= 0)
@@ -1243,7 +1467,18 @@ int main(int argc, char **argv)
         goto err_skel;
     }
 
-    if (linux_mode) {
+    if (ktrace_on) {
+        /* The kernel tracer writes the RX/TX records and the irq/softirq spans; the
+         * collector keeps the sched programs and the per-connection ISN tracepoint. */
+        bpf_program__set_autoload(skel->progs.handle_netif_receive_skb, false);
+        bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv, false);
+        bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv_kprobe, false);
+        bpf_program__set_autoload(skel->progs.handle_net_dev_xmit, false);
+        bpf_program__set_autoload(skel->progs.handle_irq_entry, false);
+        bpf_program__set_autoload(skel->progs.handle_irq_exit, false);
+        bpf_program__set_autoload(skel->progs.handle_softirq_entry, false);
+        bpf_program__set_autoload(skel->progs.handle_softirq_exit, false);
+    } else if (linux_mode) {
         /* Prefer low-overhead fentry/tcp_queue_rcv; kprobe fallback only if fentry fails. */
         bpf_program__set_autoload(skel->progs.handle_netif_receive_skb, false);
         bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv_kprobe, false);
@@ -1260,7 +1495,7 @@ int main(int argc, char **argv)
     }
 
     int err = collector_bpf__load(skel);
-    if (err != 0 && linux_mode) {
+    if (err != 0 && linux_mode && !ktrace_on) {
         fprintf(stderr,
                 "stackbench-ebpf-trace: fentry/tcp_queue_rcv load failed (%d), falling back to kprobe\n",
                 err);
@@ -1329,6 +1564,23 @@ int main(int argc, char **argv)
         goto err_skel;
     }
 
+    struct ktrace_state kt;
+    struct ktrace_state *ktp = NULL;
+    bool kt_running = false;
+    memset(&kt, 0, sizeof(kt));
+    kt.fd = -1;
+    if (ktrace_on) {
+        if (ktrace_open(&kt, &cfg, ktrace_mb) != 0 ||
+            !init_ring_file(&kt.rw, trace_dir, "ktrace", SB_RING_KTRACE, SB_RING_CLOCK_TSC,
+                            kt.shm->tsc_khz * 1000ULL, pid, nic.ifindex, 0U, nic.driver_name)) {
+            ktrace_close(&kt);
+            munmap(isn_map_mem, isn_map_bytes);
+            munmap(log_map_mem, log_map_bytes);
+            goto err_skel;
+        }
+        ktp = &kt;
+    }
+
     struct phc_sync_sample *phc_samples =
         calloc(MAX_PHC_SYNC_SAMPLES, sizeof(struct phc_sync_sample));
     size_t n_phc_samples = 0;
@@ -1352,7 +1604,7 @@ int main(int argc, char **argv)
 
     write_ebpf_meta_json(trace_dir, mode, pid, &nic, &rw,
                          target_tid_count, 0ULL, sw_rx_ts,
-                         mono_minus_rt_ns, phc_samples, n_phc_samples);
+                         mono_minus_rt_ns, phc_samples, n_phc_samples, ktp);
 
     /* Zero-wakeup futex control loop: sleeps silently during the entire active window */
     uint32_t last_req = SB_EBPF_REQ_INIT_SYN;
@@ -1390,13 +1642,24 @@ int main(int argc, char **argv)
                     n_phc_samples++;
             }
 
+            uint32_t open_status = 0U;
+            if (ktp && !kt_running) {
+                int kerr = ktrace_start(ktp);
+                if (kerr != 0) {
+                    fprintf(stderr, "stackbench-ebpf-trace: /dev/sb_ktrace start failed: %s\n", strerror(kerr));
+                    open_status = (uint32_t)kerr;
+                } else {
+                    kt_running = true;
+                }
+            }
+
             __atomic_store_n(&skel->bss->g_capture_syn, 0U, __ATOMIC_RELEASE);
             cfg.active = 1U;
             skel->bss->g_cfg.active = 1U;
             __atomic_store_n(&skel->bss->g_active, 1U, __ATOMIC_RELEASE);
             window_active = true;
 
-            __atomic_store_n(&ctrl->ebpf_status, 0U, __ATOMIC_RELEASE);
+            __atomic_store_n(&ctrl->ebpf_status, open_status, __ATOMIC_RELEASE);
             __atomic_store_n(&ctrl->ebpf_ack, SB_EBPF_REQ_OPEN, __ATOMIC_RELEASE);
             (void)syscall(SYS_futex, &ctrl->ebpf_ack, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
         } else if (cur_req == SB_EBPF_REQ_CLOSED) {
@@ -1423,12 +1686,21 @@ int main(int argc, char **argv)
 
             int flush_err = flush_ebpf_logs(&rw, skel, log_recs, total_slots, isn_recs,
                                             n_parts, &last_isn_flushed, &total_log_dropped);
+            if (kt_running) {
+                int kerr = ktrace_stop_flush(ktp);
+                kt_running = false;
+                if (kerr != 0) {
+                    fprintf(stderr, "stackbench-ebpf-trace: /dev/sb_ktrace stop/flush failed: %s\n", strerror(kerr));
+                    if (flush_err == 0)
+                        flush_err = kerr;
+                }
+            }
             uint64_t bpf_dropped = total_log_dropped +
                 (uint64_t)__atomic_load_n(&skel->bss->g_isn_dropped, __ATOMIC_ACQUIRE);
 
             write_ebpf_meta_json(trace_dir, mode, pid, &nic, &rw,
                                  target_tid_count, bpf_dropped, sw_rx_ts,
-                                 mono_minus_rt_ns, phc_samples, n_phc_samples);
+                                 mono_minus_rt_ns, phc_samples, n_phc_samples, ktp);
 
             __atomic_store_n(&ctrl->ebpf_status, (uint32_t)(flush_err ? flush_err : 0), __ATOMIC_RELEASE);
             __atomic_store_n(&ctrl->ebpf_ack, SB_EBPF_REQ_CLOSED, __ATOMIC_RELEASE);
@@ -1450,6 +1722,10 @@ int main(int argc, char **argv)
 
     (void)flush_ebpf_logs(&rw, skel, log_recs, total_slots, isn_recs,
                           n_parts, &last_isn_flushed, &total_log_dropped);
+    if (kt_running) {
+        (void)ktrace_stop_flush(ktp);
+        kt_running = false;
+    }
     uint64_t final_bpf_dropped = total_log_dropped +
         (uint64_t)__atomic_load_n(&skel->bss->g_isn_dropped, __ATOMIC_ACQUIRE);
 
@@ -1460,7 +1736,7 @@ int main(int argc, char **argv)
 
     write_ebpf_meta_json(trace_dir, mode, pid, &nic, &rw,
                          target_tid_count, final_bpf_dropped, sw_rx_ts,
-                         mono_minus_rt_ns, phc_samples, n_phc_samples);
+                         mono_minus_rt_ns, phc_samples, n_phc_samples, ktp);
 
     uint32_t expected_pid = pid;
     (void)__atomic_compare_exchange_n(&ctrl->collector_pid, &expected_pid, 0U,
@@ -1468,6 +1744,8 @@ int main(int argc, char **argv)
     g_ctrl_ptr = NULL;
 
     free(phc_samples);
+    if (ktp)
+        ktrace_close(ktp);
     munmap(isn_map_mem, isn_map_bytes);
     munmap(log_map_mem, log_map_bytes);
     collector_bpf__destroy(skel);
