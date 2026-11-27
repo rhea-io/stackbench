@@ -131,8 +131,8 @@ struct sb_rec_mux_req {
     uint16_t srv_port;
     uint32_t rx_bytes_end;    /* cumulative accepted-conn RX bytes (mod 2^32) */
     uint32_t tx_bytes_end;    /* cumulative accepted-conn TX bytes (mod 2^32) */
-    uint32_t rx_len;          /* bytes assembled for this request */
-    uint32_t tx_len;          /* bytes sent for this response */
+    uint32_t rx_len;          /* not written: 0 (ring slots start zeroed, never reused) */
+    uint32_t tx_len;          /* not written: 0 */
     uint32_t worker_id;
 };
 

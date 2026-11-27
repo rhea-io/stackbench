@@ -204,11 +204,72 @@ static void test_ring_mb_env_and_ceiling(void)
     unsetenv("STACKBENCH_TRACE_DIR");
 }
 
+/* Cut 3: the per-thread CPU cache serves rdtsc + cached CPU only while the
+ * thread's affinity is that single CPU, and re-checks after the interval. */
+static void test_cpu_cache(void)
+{
+    cpu_set_t orig, one;
+    uint16_t cpu = 0xFFFF;
+    assert(sched_getaffinity(0, sizeof(orig), &orig) == 0);
+    __atomic_store_n(&cpu_check_interval_tsc, 200000ULL, __ATOMIC_RELAXED);
+    memset(&mux_trace_tls_cpu, 0, sizeof(mux_trace_tls_cpu));
+
+    int c0 = sched_getcpu();
+    assert(c0 >= 0 && CPU_ISSET(c0, &orig));
+    CPU_ZERO(&one);
+    CPU_SET(c0, &one);
+    assert(sched_setaffinity(0, sizeof(one), &one) == 0);
+
+    uint64_t t = mux_trace_tsc_cpu(&cpu);
+    assert(cpu == (uint16_t)c0);
+    assert(mux_trace_tls_cpu.pinned == 1 && mux_trace_tls_cpu.cpu == (uint16_t)c0);
+    assert(mux_trace_tls_cpu.check_tsc == t + 200000ULL);
+    uint64_t check = mux_trace_tls_cpu.check_tsc;
+    cpu = 0xFFFF;
+    t = mux_trace_tsc_cpu(&cpu);
+    assert(t < check && cpu == (uint16_t)c0 && mux_trace_tls_cpu.check_tsc == check);
+
+    int c1 = -1;
+    for (int i = 0; i < CPU_SETSIZE; i++) {
+        if (i != c0 && CPU_ISSET(i, &orig)) {
+            c1 = i;
+            break;
+        }
+    }
+    if (c1 >= 0) {
+        /* Re-pinned to c1: picked up at the first hook after the deadline. */
+        CPU_ZERO(&one);
+        CPU_SET(c1, &one);
+        assert(sched_setaffinity(0, sizeof(one), &one) == 0);
+        while (mux_trace_rdtsc() < check)
+            __asm__ __volatile__("" ::: "memory");
+        t = mux_trace_tsc_cpu(&cpu);
+        assert(cpu == (uint16_t)c1);
+        assert(mux_trace_tls_cpu.pinned == 1 && mux_trace_tls_cpu.cpu == (uint16_t)c1);
+
+        /* Several CPUs allowed: not pinned, rdtscp until the next check. */
+        assert(sched_setaffinity(0, sizeof(orig), &orig) == 0);
+        check = mux_trace_tls_cpu.check_tsc;
+        while (mux_trace_rdtsc() < check)
+            __asm__ __volatile__("" ::: "memory");
+        t = mux_trace_tsc_cpu(&cpu);
+        assert(mux_trace_tls_cpu.pinned == 0 && CPU_ISSET(cpu, &orig));
+        assert(mux_trace_tls_cpu.check_tsc == t + 200000ULL);
+    } else {
+        printf("test_cpu_cache: one allowed CPU, re-pin and unpinned cases skipped\n");
+    }
+
+    assert(sched_setaffinity(0, sizeof(orig), &orig) == 0);
+    memset(&mux_trace_tls_cpu, 0, sizeof(mux_trace_tls_cpu));
+    __atomic_store_n(&cpu_check_interval_tsc, 1ULL, __ATOMIC_RELAXED);
+}
+
 int main(void)
 {
     test_wire_layout();
     test_disabled_without_env();
     test_ring_mb_env_and_ceiling();
+    test_cpu_cache();
 
     char dir_tmpl[] = "/tmp/mux_trace_test_XXXXXX";
     char *dir = mkdtemp(dir_tmpl);
@@ -391,8 +452,9 @@ int main(void)
     /* Cumulative byte offsets include warmup (100+25=125 RX, 60+15=75 TX) + this req (30+40=70 RX, 50 TX) */
     assert(req->rx_bytes_end == 195U);
     assert(req->tx_bytes_end == 125U);
-    assert(req->rx_len == 70U);
-    assert(req->tx_len == 50U);
+    /* rx_len/tx_len are not written (bytes stay zero). */
+    assert(req->rx_len == 0U);
+    assert(req->tx_len == 0U);
 
     /* Monotonic delta ordering: dt3 > dt4_enter > dt4_exit > dt5_enter > 0 */
     assert(req->dt3_epoll_ret != SB_DELTA_NONE);
@@ -423,8 +485,8 @@ int main(void)
     assert(req2->srv_port == 2117U);
     assert(req2->rx_bytes_end == 16U);
     assert(req2->tx_bytes_end == 24U);
-    assert(req2->rx_len == 16U);
-    assert(req2->tx_len == 24U);
+    assert(req2->rx_len == 0U);
+    assert(req2->tx_len == 0U);
 
     /* Exercise hash table rehash (> 4096 active fds). */
     for (int fd = 1000; fd < 6000; fd++) {
@@ -496,8 +558,8 @@ int main(void)
     assert(req4->type == SB_REC_MUX_REQ);
     assert(req4->rx_bytes_end == 8U + 10U + 5U);
     assert(req4->tx_bytes_end == 9U + 11U + 6U);
-    assert(req4->rx_len == 5U);
-    assert(req4->tx_len == 6U);
+    assert(req4->rx_len == 0U);
+    assert(req4->tx_len == 0U);
 
     /* (g) Window-close flush with OPEN in_idle (1 -> 0) on next hook call. */
     uint64_t idx_open_close = hdr->write_idx;
