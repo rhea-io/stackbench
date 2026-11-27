@@ -4459,7 +4459,9 @@ static void *cal_rx_fn(void *arg) {
                     }
                 }
             }
-            if (t1 > t2) t1 = t2;
+            /* A TSC T1 beside a CLOCK_MONOTONIC T2 (afpacket under --ktrace) is not clamped
+             * here: the join counts T2 < T1 as a monotonic clamp. */
+            if (t1 > t2 && !(p->flags & SB_EBPF_FLAG_T1_TSC)) t1 = t2;
             p->t1_mono_ns = t1;
             if (c->ebpf_hw_rx_ts && (p->flags & SB_EBPF_FLAG_HAS_T0_HW) && p->t0_raw != 0) {
                 int64_t t0 = 0;
@@ -4877,6 +4879,24 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     }
     free(ring_names);
 
+    /* The in-kernel tracer replaces eBPF programs, never runs beside them: one record kind
+     * from both sources would count every packet or interrupt twice. */
+    {
+        int64_t ebpf_irq = ec.irq_entry + ec.irq_exit + ec.softirq_entry + ec.softirq_exit + ec.irq_span + ec.softirq_span;
+        const struct { const char *kind; int64_t n_ebpf, n_kt; } dup[] = {
+            {"RX", ec.ebpf_rx, ec.kt_rx},
+            {"TX", ec.ebpf_tx, ec.kt_tx},
+            {"irq/softirq", ebpf_irq, ec.kt_irq_span + ec.kt_softirq_span},
+        };
+        for (size_t i = 0; i < sizeof(dup) / sizeof(dup[0]); i++) {
+            if (dup[i].n_ebpf && dup[i].n_kt) {
+                fprintf(stderr, "ERROR: %s records from both the eBPF collector (%" PRId64 ") and the in-kernel tracer (%" PRId64 ")\n",
+                        dup[i].kind, dup[i].n_ebpf, dup[i].n_kt);
+                exit(1);
+            }
+        }
+    }
+
     /* 1. Build RDTSC -> CLOCK_MONOTONIC calibrators */
     TscAnchorVec *ring_anchors = (TscAnchorVec *)xcalloc(n_rings ? n_rings : 1, sizeof(TscAnchorVec));
     PidCalMap pid_cals;
@@ -4984,19 +5004,25 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     /* 4. Calibrate all packet, mux, idle-edge, and tx_submit timestamps */
     int64_t t0_invalid_count = 0;
 
-    /* Records of TSC-domain rings (the in-kernel tracer) to CLOCK_MONOTONIC first: from
-     * here on they are eBPF records like any other (T1 of a netstamp skb stays realtime ns). */
+    /* Records of TSC-domain rings (the in-kernel tracer) and the tracer's TSC T1 (also in
+     * eBPF afpacket RX records under --ktrace) to CLOCK_MONOTONIC first: from here on they
+     * are eBPF records like any other (T1 of a netstamp skb stays realtime ns). */
     for (int dir = 0; dir < 2; dir++) {
         PktVec *v = dir == 0 ? &all_rx : &all_tx;
         for (size_t i = 0; i < v->len; i++) {
             PktRec *p = &v->data[i];
-            if (p->source != PKT_SRC_EBPF || headers.data[p->ring_idx].clock_domain != SB_RING_CLOCK_TSC) continue;
+            if (p->source != PKT_SRC_EBPF) continue;
+            bool tsc_ring = headers.data[p->ring_idx].clock_domain == SB_RING_CLOCK_TSC;
+            bool tsc_t1 = (p->flags & SB_EBPF_FLAG_T1_TSC) && p->t1_sw_raw != 0;
+            if (!tsc_ring && !tsc_t1) continue;
             const TscCalibrator *cal = select_tsc_cal(p->ring_idx, p->pid, &global_cal, ring_cals, n_rings, &pid_cals, &fallback_cal, &headers, global_tsc_hint);
-            int64_t ts = tsc_cal_to_mono(cal, p->raw_ts);
-            p->raw_ts = (uint64_t)ts;
-            p->t1_mono_ns = ts;
-            p->t2_or_t6_mono_ns = ts;
-            if ((p->flags & SB_EBPF_FLAG_T1_TSC) && p->t1_sw_raw != 0)
+            if (tsc_ring) {
+                int64_t ts = tsc_cal_to_mono(cal, p->raw_ts);
+                p->raw_ts = (uint64_t)ts;
+                p->t1_mono_ns = ts;
+                p->t2_or_t6_mono_ns = ts;
+            }
+            if (tsc_t1)
                 p->t1_sw_raw = (uint64_t)tsc_cal_to_mono(cal, p->t1_sw_raw);
         }
     }

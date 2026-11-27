@@ -4036,6 +4036,170 @@ class LatencyTraceTest(unittest.TestCase):
             res = subprocess.run([*base, "netstamp"], capture_output=True, text=True)
             self.assertEqual(res.returncode, 2, res.stderr)
             self.assertIn("Invalid --ktrace: netstamp", res.stderr)
+            # afpacket (gVisor) takes the in-kernel tracer too; dpdk has no kernel datapath to trace.
+            res = subprocess.run([collector, "--trace-dir", tmp, "--mode", "afpacket", "--ktrace", "tsc"],
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertIn("--ktrace: /dev/sb_ktrace: No such file or directory", res.stderr)
+            res = subprocess.run([collector, "--trace-dir", tmp, "--mode", "dpdk", "--ktrace", "tsc"],
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertIn("--ktrace needs --mode linux or --mode afpacket", res.stderr)
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_27_ktrace_afpacket_hybrid_and_c_parity(self) -> None:
+        """afpacket (gVisor) under --ktrace: the eBPF ring keeps the ISNs and the netif_receive_skb RX
+        record (T2 CLOCK_MONOTONIC, T1 the tracer's rdtsc from skb->tstamp, SB_EBPF_FLAG_T1_TSC); the
+        ktrace ring has the TX record and the irq/softirq spans. It attributes like test_5i, with exact
+        C-vs-Python parity. Negative controls: the TSC T1 read as ns is rejected; a TSC T1 after T2 is
+        a counted clamp in both joiners; RX or TX records from both sources fail both joiners."""
+        mono_base = 97_000_000_000
+        mono_end = mono_base + 50_000_000
+        tsc = lambda m: 2 * m
+        cli, srv = ip4("10.97.0.2"), ip4("10.97.0.1")
+        cport, sport = 57200, 2117
+        cli_isn, srv_isn = 300_000, 400_000
+        gvisor_pid, worker_tid, go_tx_tid, cpu = 8100, 8102, 8110, 3
+        t1 = mono_base + 5_000_000
+        t2 = t1 + 500
+        t3 = t2 + 2_000
+        t4e = t3 + 150
+        t4x = t4e + 600
+        t5e = t4x + 2_500
+        t5x = t5e + 500
+        t6 = t5x + 400
+        rx_flags = join.SB_EBPF_FLAG_HAS_T1_SW | join.SB_EBPF_FLAG_T1_TSC
+
+        def build(tdir: Path, *, flags: int = rx_flags, t1_raw: int = tsc(t1), dup: str = "") -> None:
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+            (tdir / "ebpf_meta.json").write_text(
+                json.dumps({"mode": "afpacket", "pid": 8900, "iface": "enp3s0f0", "driver_name": "iavf",
+                            "hw_rx_ts": False, "sw_rx_ts": False, "mono_minus_realtime_ns": 0, "phc_sync": [],
+                            "ktrace": {"windows": 1, "dropped": 0}}),
+                encoding="utf-8",
+            )
+            pkt = dict(cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, t0_hwtstamp_ns=0)
+            ebpf_recs = [
+                rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=cpu, tid=0, ts=mono_base + 100, cli_ip=cli,
+                             srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn),
+                rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=cpu, tid=go_tx_tid, ts=mono_base + 200,
+                             cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
+                rec_ebpf_pkt(is_rx=True, flags=flags, cpu=cpu, tid=0, t2_or_t6_mono_ns=t2, t1_skb_tstamp_ns=t1_raw,
+                             tcp_seq=cli_isn, payload_len=64, **pkt),
+            ]
+            tx = dict(is_rx=False, flags=0, cpu=cpu, tid=go_tx_tid, t1_skb_tstamp_ns=0, tcp_seq=srv_isn,
+                      payload_len=80, **pkt)
+            if dup == "tx":
+                ebpf_recs.append(rec_ebpf_pkt(t2_or_t6_mono_ns=t6, **tx))
+            kt_recs = [
+                rec_clock_sync(flags=0, cpu=8, tid=8900, rdtsc_lo=tsc(mono_base + 1_000), mono_ns=mono_base + 1_000,
+                               rdtsc_mid=tsc(mono_base + 1_000)),
+                # Own NET_RX_SOFTIRQ wraps [t1 - 200, t2 + 600): own delivery up to t3, as test_5i.
+                rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_SPAN, cpu=cpu, tid=0, mono_ns=tsc(t2 + 600),
+                               prev_pid=join.LINUX_NET_RX_SOFTIRQ, prev_state=tsc(t1 - 200)),
+                # A second NET_RX_SOFTIRQ during [T4_exit, T5_enter) (800 ns) is preempt_direct.
+                rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_SPAN, cpu=cpu, tid=worker_tid, mono_ns=tsc(t4x + 1_100),
+                               prev_pid=join.LINUX_NET_RX_SOFTIRQ, prev_state=tsc(t4x + 300)),
+                rec_ebpf_pkt(t2_or_t6_mono_ns=tsc(t6), **tx),
+                rec_clock_sync(flags=0, cpu=8, tid=8900, rdtsc_lo=tsc(mono_end - 1_000), mono_ns=mono_end - 1_000,
+                               rdtsc_mid=tsc(mono_end - 1_000)),
+            ]
+            if dup == "rx":
+                kt_recs.append(rec_ebpf_pkt(is_rx=True, flags=rx_flags, cpu=cpu, tid=0, t2_or_t6_mono_ns=tsc(t2),
+                                            t1_skb_tstamp_ns=tsc(t1), tcp_seq=cli_isn, payload_len=64, **pkt))
+            mux_recs = [
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base,
+                               rdtsc_mid=tsc(mono_base)),
+                rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_ENTER, cpu=cpu,
+                              ts=tsc(t1 - 3_000), tid=worker_tid, port_or_worker=0),
+                rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_EXIT, cpu=cpu,
+                              ts=tsc(t3), tid=worker_tid, port_or_worker=0),
+                rec_mux_req(cpu=cpu, tid=worker_tid, t5_send_exit=tsc(t5x), dt3_epoll_ret=tsc(t5x) - tsc(t3),
+                            dt4_recv_enter=tsc(t5x) - tsc(t4e), dt4_recv_exit=tsc(t5x) - tsc(t4x),
+                            dt5_send_enter=tsc(t5x) - tsc(t5e), cli_ip=cli, srv_ip=srv, cli_port=cport,
+                            srv_port=sport, rx_bytes_end=64, tx_bytes_end=80, rx_len=64, tx_len=80,
+                            worker_id=0, has_t3=True),
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_end), mono_ns=mono_end,
+                               rdtsc_mid=tsc(mono_end)),
+            ]
+            write_ring_file(tdir / "ebpf_8900.ring", kind=join.SB_RING_EBPF, pid=8900, tid=8900, port_or_worker=0,
+                            queue_id=0, hw_rx_ts=False, driver_name="iavf", records=ebpf_recs)
+            write_ring_file(tdir / "ktrace_8900.ring", kind=join.SB_RING_KTRACE, pid=8900, tid=8900,
+                            port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="iavf",
+                            clock_domain=join.SB_RING_CLOCK_TSC, records=kt_recs)
+            write_ring_file(tdir / "mux_8100_w0.ring", kind=join.SB_RING_MUX, pid=gvisor_pid, tid=worker_tid,
+                            port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="gvisor", records=mux_recs)
+
+        join_bin = _find_trace_tool("stackbench-trace-join")
+
+        def c_join(tdir: Path) -> subprocess.CompletedProcess:
+            return subprocess.run([join_bin, "--trace-dir", str(tdir), "--stack", "gvisor",
+                                   "--out", str(tdir / "c_report.json")], capture_output=True, text=True)
+
+        def assert_parity(tdir: Path, py_report: dict) -> None:
+            if join_bin is None:
+                return
+            res = c_join(tdir)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(json.loads((tdir / "c_report.json").read_text(encoding="utf-8")), py_report)
+
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t27_") as tmp:
+            tdir = Path(tmp)
+            build(tdir)
+            report = join.join_trace(tdir, stack="gvisor", waterfalls_k=5)
+            validate_report_schema(self, report)
+            meta = report["metadata"]
+            self.assertEqual(meta["matched_requests"], 1)
+            self.assertEqual(meta["unmatched_mux_requests"], 0)
+            self.assertEqual(meta["conservation_max_err_ns"], 0)
+            self.assertEqual(meta["monotonic_clamp_count"], 0)
+            self.assertEqual(meta["t1_sw_matched_count"], 1)
+            self.assertEqual(meta["ktrace_records_by_type"],
+                             {"clock_sync": 2, "rx": 0, "tx": 1, "irq_span": 0, "softirq_span": 2})
+            self.assertEqual(meta["ebpf_records_by_type"],
+                             {"conn_isn": 2, "ebpf_rx": 1, "ebpf_tx": 0, "ebpf_sched": 0})
+            wf = report["waterfalls"][0]
+            self.assertEqual(wf["total_ns"], t6 - t1)
+            self.assertEqual(wf["stages_ns"]["t1_to_t2"], t2 - t1)
+            self.assertEqual(wf["buckets_ns"]["preempt_direct"], 800)
+            self.assertEqual(wf["buckets_ns"]["preempt_indirect"], 0)
+            self.assertEqual(wf["buckets_ns"]["exec"], (t2 - t1) + (t5x - t4e) - 800)
+            self.assertEqual(wf["buckets_ns"]["notify_sync"], t4e - t2)
+            self.assertEqual(wf["buckets_ns"]["queue"], t6 - t5x)
+            self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
+            assert_parity(tdir, report)
+
+        # Negative control: the tracer's TSC T1 without SB_EBPF_FLAG_T1_TSC (read as ns) is no T1.
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t27n_") as tmp:
+            tdir = Path(tmp)
+            build(tdir, flags=join.SB_EBPF_FLAG_HAS_T1_SW)
+            report = join.join_trace(tdir, stack="gvisor", waterfalls_k=5)
+            self.assertEqual(report["metadata"]["t1_sw_matched_count"], 0)
+            self.assertEqual(report["waterfalls"][0]["total_ns"], t6 - t2)
+            assert_parity(tdir, report)
+
+        # A TSC T1 after the CLOCK_MONOTONIC T2 is a counted clamp, not silently moved.
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t27c_") as tmp:
+            tdir = Path(tmp)
+            build(tdir, t1_raw=tsc(t2 + 100))
+            report = join.join_trace(tdir, stack="gvisor", waterfalls_k=5)
+            self.assertEqual(report["metadata"]["monotonic_clamps_by_stage"], {"t2_lt_t1": 1})
+            self.assertEqual(report["waterfalls"][0]["total_ns"], t6 - (t2 + 100))
+            assert_parity(tdir, report)
+
+        # One record kind from both sources fails both joiners.
+        for dup in ("rx", "tx"):
+            with tempfile.TemporaryDirectory(prefix=f"sb_trace_t27{dup}_") as tmp:
+                tdir = Path(tmp)
+                build(tdir, dup=dup)
+                with self.assertRaisesRegex(ValueError, f"{dup.upper()} records from both the eBPF collector"):
+                    join.join_trace(tdir, stack="gvisor", waterfalls_k=5)
+                if join_bin is not None:
+                    res = c_join(tdir)
+                    self.assertEqual(res.returncode, 1, res.stderr)
+                    self.assertIn(f"{dup.upper()} records from both the eBPF collector", res.stderr)
+        if join_bin is None:
+            self.skipTest("stackbench-trace-join not found: C joiner parity not checked")
 
 
 class TestLatencyTraceHarnessIntegration(unittest.TestCase):

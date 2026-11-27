@@ -156,6 +156,9 @@ volatile uint32_t g_capture_syn = 0;
 volatile uint32_t g_target_tid_count = 0;
 volatile uint32_t g_single_target_tid = 0;
 uint32_t g_single_target_flags = 0;
+/* --ktrace in afpacket mode: the in-kernel tracer writes T1 = rdtsc into skb->tstamp
+ * and the TX records; the AF_PACKET probes keep RX records and ISN capture. */
+uint32_t g_ktrace = 0;
 struct sb_ebpf_cfg g_cfg = {};
 
 uint8_t g_cpu_to_part[SB_MAX_CPUS] = {};
@@ -895,11 +898,15 @@ int BPF_PROG(handle_netif_receive_skb, struct sk_buff *skb)
         }
     }
 
+    /* The netstamp point runs before this tracepoint: under the in-kernel tracer
+     * skb->tstamp of the target device is its rdtsc T1, not a ktime. */
     __s64 skb_ts = skb->tstamp;
     uint64_t t1_sw = t2_mono_ns;
     if (skb_ts > 0) {
         t1_sw = (uint64_t)skb_ts;
         flags |= SB_EBPF_FLAG_HAS_T1_SW;
+        if (g_ktrace)
+            flags |= SB_EBPF_FLAG_T1_TSC;
     }
 
     uint32_t cpu = bpf_get_smp_processor_id();
@@ -933,7 +940,9 @@ int BPF_PROG(handle_net_dev_xmit, struct sk_buff *skb, int rc,
     if (!active && !g_capture_syn)
         return 0;
 
-    if (!active && len > 144U)
+    /* Only SYN-ACKs from here on when not recording TX (the kernel tracer writes them). */
+    uint32_t syn_only = !active || g_ktrace;
+    if (syn_only && len > 144U)
         return 0;
 
     if (!g_cfg.enable_net || !skb)
@@ -969,7 +978,7 @@ int BPF_PROG(handle_net_dev_xmit, struct sk_buff *skb, int rc,
     if (!parsed)
         return 0;
 
-    if (!active && !(tcph.syn && tcph.ack))
+    if (syn_only && !(tcph.syn && tcph.ack))
         return 0;
 
     uint16_t srv_port = bpf_ntohs(tcph.source);
@@ -989,7 +998,7 @@ int BPF_PROG(handle_net_dev_xmit, struct sk_buff *skb, int rc,
         return 0;
     }
 
-    if (!active || payload_len == 0)
+    if (syn_only || payload_len == 0)
         return 0;
 
     uint32_t cpu = bpf_get_smp_processor_id();

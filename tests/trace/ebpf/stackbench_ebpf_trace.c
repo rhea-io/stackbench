@@ -1359,8 +1359,8 @@ int main(int argc, char **argv)
     bool linux_mode = (strcmp(mode, "linux") == 0);
     bool afpacket_mode = (strcmp(mode, "afpacket") == 0);
     bool net_mode = linux_mode || afpacket_mode;
-    if (ktrace_on && !linux_mode) {
-        fprintf(stderr, "stackbench-ebpf-trace: --ktrace needs --mode linux\n");
+    if (ktrace_on && !net_mode) {
+        fprintf(stderr, "stackbench-ebpf-trace: --ktrace needs --mode linux or --mode afpacket\n");
         return 2;
     }
     if (ktrace_on && access("/dev/sb_ktrace", F_OK) != 0) {
@@ -1467,7 +1467,19 @@ int main(int argc, char **argv)
         goto err_skel;
     }
 
-    if (ktrace_on) {
+    if (ktrace_on && afpacket_mode) {
+        /* The kernel tracer writes the TX records and the irq/softirq spans, but no RX
+         * record: AF_PACKET traffic never reaches tcp_queue_rcv(). The collector keeps
+         * the netif_receive_skb RX records (T1 the tracer's rdtsc in skb->tstamp), the
+         * net_dev_xmit probe for SYN-ACK ISNs only (g_ktrace), and the sched programs. */
+        bpf_program__set_autoload(skel->progs.handle_inet_sock_set_state, false);
+        bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv, false);
+        bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv_kprobe, false);
+        bpf_program__set_autoload(skel->progs.handle_irq_entry, false);
+        bpf_program__set_autoload(skel->progs.handle_irq_exit, false);
+        bpf_program__set_autoload(skel->progs.handle_softirq_entry, false);
+        bpf_program__set_autoload(skel->progs.handle_softirq_exit, false);
+    } else if (ktrace_on) {
         /* The kernel tracer writes the RX/TX records and the irq/softirq spans; the
          * collector keeps the sched programs and the per-connection ISN tracepoint. */
         bpf_program__set_autoload(skel->progs.handle_netif_receive_skb, false);
@@ -1526,6 +1538,7 @@ int main(int argc, char **argv)
     skel->bss->g_cfg = cfg;
     skel->bss->g_active = 0U;
     skel->bss->g_capture_syn = afpacket_mode ? 1U : 0U;
+    skel->bss->g_ktrace = (ktrace_on && afpacket_mode) ? 1U : 0U;
     skel->bss->g_target_tid_count = 0U;
     skel->bss->g_single_target_tid = 0U;
     skel->bss->g_single_target_flags = 0U;

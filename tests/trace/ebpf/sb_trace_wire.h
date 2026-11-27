@@ -123,7 +123,7 @@ enum sb_rec_type {
 
 #define SB_EBPF_FLAG_HAS_T0_HW     (1U << 0)
 #define SB_EBPF_FLAG_HAS_T1_SW     (1U << 1)
-#define SB_EBPF_FLAG_T1_TSC        (1U << 2)  /* t1_skb_tstamp_ns is a TSC value (SB_RING_CLOCK_TSC rings) */
+#define SB_EBPF_FLAG_T1_TSC        (1U << 2)  /* t1_skb_tstamp_ns is the in-kernel tracer's TSC T1 (any ring) */
 
 #define SB_SCHED_SWITCH            1U
 #define SB_SCHED_WAKING            2U

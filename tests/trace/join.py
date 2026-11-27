@@ -1557,6 +1557,17 @@ def join_trace(
             ktrace_records_by_type["tx"] += len(txs)
             ktrace_records_by_type["irq_span"] += sum(1 for s in scheds if s.subtype == SB_SCHED_IRQ_SPAN)
             ktrace_records_by_type["softirq_span"] += sum(1 for s in scheds if s.subtype == SB_SCHED_SOFTIRQ_SPAN)
+    # The in-kernel tracer replaces eBPF programs, never runs beside them: one record kind
+    # from both sources would count every packet or interrupt twice.
+    ebpf_irq_recs = (sum(ebpf_sched_by_subtype[k] for k in ("irq_entry", "irq_exit", "softirq_entry", "softirq_exit"))
+                     + ebpf_irq_span_count + ebpf_softirq_span_count)
+    for kind, n_ebpf, n_kt in (
+        ("RX", ebpf_records_by_type["ebpf_rx"], ktrace_records_by_type["rx"]),
+        ("TX", ebpf_records_by_type["ebpf_tx"], ktrace_records_by_type["tx"]),
+        ("irq/softirq", ebpf_irq_recs, ktrace_records_by_type["irq_span"] + ktrace_records_by_type["softirq_span"]),
+    ):
+        if n_ebpf and n_kt:
+            raise ValueError(f"{kind} records from both the eBPF collector ({n_ebpf}) and the in-kernel tracer ({n_kt})")
     if ebpf_irq_span_count > 0:
         ebpf_sched_by_subtype["irq_span"] = ebpf_irq_span_count
     if ebpf_softirq_span_count > 0:
@@ -1671,13 +1682,19 @@ def join_trace(
     # 4. Calibrate all packet, mux, and idle-edge timestamps to CLOCK_MONOTONIC ns
     t0_invalid_count = 0
 
-    # Records of TSC-domain rings (the in-kernel tracer) to CLOCK_MONOTONIC first: from
-    # here on they are eBPF records like any other (T1 of a netstamp skb stays realtime ns).
+    # Records of TSC-domain rings (the in-kernel tracer) and the tracer's TSC T1 (also in
+    # eBPF afpacket RX records under --ktrace) to CLOCK_MONOTONIC first: from here on they
+    # are eBPF records like any other (T1 of a netstamp skb stays realtime ns).
     for p in (*all_rx_pkts, *all_tx_pkts):
-        if p.source == "ebpf" and headers[p.ring_idx].clock_domain == SB_RING_CLOCK_TSC:
+        if p.source != "ebpf":
+            continue
+        tsc_ring = headers[p.ring_idx].clock_domain == SB_RING_CLOCK_TSC
+        tsc_t1 = bool(p.flags & SB_EBPF_FLAG_T1_TSC) and p.t1_sw_raw != 0
+        if tsc_ring or tsc_t1:
             cal = get_tsc_cal(p.ring_idx, p.pid)
-            p.raw_ts = cal.to_mono_ns(p.raw_ts)
-            if (p.flags & SB_EBPF_FLAG_T1_TSC) and p.t1_sw_raw != 0:
+            if tsc_ring:
+                p.raw_ts = cal.to_mono_ns(p.raw_ts)
+            if tsc_t1:
                 p.t1_sw_raw = cal.to_mono_ns(p.t1_sw_raw)
     for s in all_sched_recs:
         if headers[s.ring_idx].clock_domain == SB_RING_CLOCK_TSC:
@@ -1713,7 +1730,9 @@ def join_trace(
                     if abs(t2 - cand) <= MAX_SKB_TS_DIFF_NS:
                         t1 = cand
                         p.t1_sw_valid = True
-            if t1 > t2:
+            # A TSC T1 beside a CLOCK_MONOTONIC T2 (afpacket under --ktrace) is not clamped
+            # here: the join counts T2 < T1 as a monotonic clamp.
+            if t1 > t2 and not (p.flags & SB_EBPF_FLAG_T1_TSC):
                 t1 = t2
             p.t1_mono_ns = t1
             if ebpf_hw_rx_ts and (p.flags & SB_EBPF_FLAG_HAS_T0_HW) and p.t0_raw != 0:
