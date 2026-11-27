@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: minhuw <wangmh15@gmail.com>
+Date: Fri, 27 Nov 2026 09:36:06 +0000
+Subject: [PATCH 3/3] net: Stackbench latency tracer: RX records at
+ netif_receive_skb
+
+Stacks on AF_PACKET (gVisor) never reach tcp_queue_rcv(), so the tracer
+wrote no RX record for them and Stackbench took it from an eBPF probe
+at the netif_receive_skb tracepoint, with T1 the tracer's rdtsc in
+skb->tstamp beside a bpf_ktime_get_ns() T2: two clock domains.
+
+SB_KTRACE_F_NETIF_RX in the CONFIG ioctl enables a second static key,
+sb_ktrace_netif_rec_key, whose hook right after trace_netif_receive_skb()
+in __netif_receive_skb_core() writes the RX record the probe wrote:
+4-tuple, seq and payload length from the IPv4/TCP headers (skb->sk is
+not used), the target device and server port only, no client SYN and no
+skb without payload, T1 = skb->tstamp and T2 = rdtsc. Without the flag
+the key stays off and every other hook is unchanged.
+---
+ include/linux/sb_ktrace.h      | 14 ++++++
+ include/uapi/linux/sb_ktrace.h |  4 ++
+ net/Kconfig                    |  5 +-
+ net/core/dev.c                 |  1 +
+ net/core/sb_ktrace.c           | 86 +++++++++++++++++++++++++++++++++-
+ 5 files changed, 107 insertions(+), 3 deletions(-)
+
+diff --git a/include/linux/sb_ktrace.h b/include/linux/sb_ktrace.h
+index 5c6d815cf..1491f6650 100644
+--- a/include/linux/sb_ktrace.h
++++ b/include/linux/sb_ktrace.h
+@@ -29,9 +29,11 @@ struct sb_ktrace_xmit {
+ #include <asm/msr.h>
+ 
+ DECLARE_STATIC_KEY_FALSE(sb_ktrace_key);
++DECLARE_STATIC_KEY_FALSE(sb_ktrace_netif_rec_key);
+ extern unsigned long sb_ktrace_span_cpus[];
+ 
+ void __sb_ktrace_netif_rx(struct sk_buff *skb);
++void __sb_ktrace_netif_rec(const struct sk_buff *skb);
+ void __sb_ktrace_tcp_rcv(const struct sock *sk, const struct sk_buff *skb);
+ bool __sb_ktrace_xmit_begin(struct sb_ktrace_xmit *x, const struct sk_buff *skb,
+ 			    const struct net_device *dev);
+@@ -45,6 +47,17 @@ static __always_inline void sb_ktrace_netif_rx(bool cond, struct sk_buff *skb)
+ 		__sb_ktrace_netif_rx(skb);
+ }
+ 
++/*
++ * __netif_receive_skb_core(), at the netif_receive_skb tracepoint: one RX record
++ * per IPv4/TCP data skb, for traffic that never reaches tcp_queue_rcv() (AF_PACKET
++ * stacks). Its own key, on only with SB_KTRACE_F_NETIF_RX.
++ */
++static __always_inline void sb_ktrace_netif_rec(const struct sk_buff *skb)
++{
++	if (static_branch_unlikely(&sb_ktrace_netif_rec_key))
++		__sb_ktrace_netif_rec(skb);
++}
++
+ /* tcp_queue_rcv(): one RX record per in-order data skb. */
+ static __always_inline void sb_ktrace_tcp_rcv(const struct sock *sk, const struct sk_buff *skb)
+ {
+@@ -85,6 +98,7 @@ static __always_inline void sb_ktrace_span_exit(u8 subtype, u32 vec, u64 enter_t
+ #else /* !CONFIG_SB_KTRACE */
+ 
+ static inline void sb_ktrace_netif_rx(bool cond, struct sk_buff *skb) { }
++static inline void sb_ktrace_netif_rec(const struct sk_buff *skb) { }
+ static inline void sb_ktrace_tcp_rcv(const struct sock *sk, const struct sk_buff *skb) { }
+ static inline bool sb_ktrace_xmit_begin(struct sb_ktrace_xmit *x, const struct sk_buff *skb,
+ 					const struct net_device *dev) { return false; }
+diff --git a/include/uapi/linux/sb_ktrace.h b/include/uapi/linux/sb_ktrace.h
+index 5bbb3144e..17831bbf2 100644
+--- a/include/uapi/linux/sb_ktrace.h
++++ b/include/uapi/linux/sb_ktrace.h
+@@ -24,6 +24,10 @@
+ /* T1 = rdtsc at the netif RX point (net_timestamp_check), carried in
+  * skb->tstamp. Required: the netstamp (ktime_get_real()) T1 is not offered. */
+ #define SB_KTRACE_F_RX_TSC	(1U << 0)
++/* RX records at the netif_receive_skb tracepoint of __netif_receive_skb_core(),
++ * from the IPv4/TCP headers of the skb, for stacks on AF_PACKET (no socket, no
++ * tcp_queue_rcv()): T1 as above, T2 = rdtsc there. Optional. */
++#define SB_KTRACE_F_NETIF_RX	(1U << 1)
+ 
+ struct sb_ktrace_cfg {
+ 	__u32 abi_version;	/* SB_KTRACE_ABI_VERSION */
+diff --git a/net/Kconfig b/net/Kconfig
+index 73255519b..982b9edc8 100644
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -364,8 +364,9 @@ config SB_KTRACE
+ 	default n
+ 	help
+ 	  Per-request latency trace hooks for Stackbench (/dev/sb_ktrace):
+-	  T1 at the netif RX point, TCP RX records at tcp_queue_rcv(), TX
+-	  records at xmit_one() and irq/softirq spans, each stamped with rdtsc
++	  T1 at the netif RX point, TCP RX records at tcp_queue_rcv() (or,
++	  for AF_PACKET stacks, at netif_receive_skb), TX records at
++	  xmit_one() and irq/softirq spans, each stamped with rdtsc
+ 	  and gated by a static key, so the hooks are NOPs while tracing is
+ 	  stopped.
+ 
+diff --git a/net/core/dev.c b/net/core/dev.c
+index 372f91c1d..0e31b5158 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -5521,6 +5521,7 @@ static int __netif_receive_skb_core(struct sk_buff **pskb, bool pfmemalloc,
+ 	net_timestamp_check(!READ_ONCE(netdev_tstamp_prequeue), skb);
+ 
+ 	trace_netif_receive_skb(skb);
++	sb_ktrace_netif_rec(skb);
+ 
+ 	orig_dev = skb->dev;
+ 
+diff --git a/net/core/sb_ktrace.c b/net/core/sb_ktrace.c
+index fe3feed7d..45aeb4ec7 100644
+--- a/net/core/sb_ktrace.c
++++ b/net/core/sb_ktrace.c
+@@ -29,12 +29,14 @@
+ #include <uapi/linux/sb_ktrace.h>
+ 
+ DEFINE_STATIC_KEY_FALSE(sb_ktrace_key);
++DEFINE_STATIC_KEY_FALSE(sb_ktrace_netif_rec_key);
+ unsigned long sb_ktrace_span_cpus[BITS_TO_LONGS(NR_CPUS)];
+ 
+ static struct sb_ktrace_shm *sbk_shm __read_mostly;
+ static u8 *sbk_recs __read_mostly;
+ static u32 sbk_ifindex __read_mostly;
+ static u16 sbk_port __read_mostly;
++static bool sbk_netif_rec;
+ 
+ static DEFINE_MUTEX(sbk_lock);
+ static unsigned long sbk_busy;
+@@ -124,6 +126,83 @@ void __sb_ktrace_tcp_rcv(const struct sock *sk, const struct sk_buff *skb)
+ 	put_cpu();
+ }
+ 
++/*
++ * Stackbench's AF_PACKET RX record (its eBPF collector's netif_receive_skb probe)
++ * in the TSC domain. The device has pulled the Ethernet header (skb->data is the
++ * IPv4 header, skb->protocol its ethertype) and no socket owns the skb yet. A
++ * client SYN or a skb without payload is no record.
++ */
++void __sb_ktrace_netif_rec(const struct sk_buff *skb)
++{
++	const struct iphdr *iph;
++	const struct tcphdr *th;
++	struct iphdr _iph;
++	struct tcphdr _th;
++	struct sb_ktrace_rec_pkt *r;
++	u32 hdr_len, tot_len, payload;
++	unsigned int cpu;
++	u16 srv_port;
++	u8 flags = 0;
++	u64 t1, t2;
++
++	if (sbk_ifindex && (!skb->dev || skb->dev->ifindex != sbk_ifindex))
++		return;
++	if (skb->protocol != htons(ETH_P_IP))
++		return;
++	iph = skb_header_pointer(skb, 0, sizeof(_iph), &_iph);
++	if (!iph || iph->version != 4 || iph->protocol != IPPROTO_TCP || iph->ihl < 5)
++		return;
++	th = skb_header_pointer(skb, iph->ihl * 4, sizeof(_th), &_th);
++	if (!th || th->doff < 5 || (th->syn && !th->ack))
++		return;
++	srv_port = ntohs(th->dest);
++	if (sbk_port && srv_port != sbk_port)
++		return;
++
++	hdr_len = iph->ihl * 4 + th->doff * 4;
++	tot_len = ntohs(iph->tot_len);
++	if (tot_len >= hdr_len)
++		payload = tot_len - hdr_len;
++	else if (tot_len == 0)	/* BIG TCP GRO packet: no IPv4 length. */
++		payload = skb->len > hdr_len ? skb->len - hdr_len : 0;
++	else
++		payload = 0;
++	if (!payload)
++		return;
++
++	t2 = rdtsc();
++	t1 = (u64)skb->tstamp;
++	if (t1)
++		flags = SB_KTRACE_PKT_HAS_T1 | SB_KTRACE_PKT_T1_TSC;
++
++	cpu = get_cpu();
++	/* netif_receive_skb() may run preemptible: STOP waits for preempt-off sections only. */
++	if (!static_key_enabled(&sb_ktrace_netif_rec_key))
++		goto out;
++	if (!t1)
++		atomic64_inc((atomic64_t *)&sbk_shm->rx_no_t1);
++	if (unlikely(skb_shinfo(skb)->hwtstamps.hwtstamp))
++		atomic64_inc((atomic64_t *)&sbk_shm->rx_hwtstamp_seen);
++	r = sbk_reserve(cpu);
++	if (!r)
++		goto out;
++	*r = (struct sb_ktrace_rec_pkt){
++		.type = SB_KTRACE_REC_RX,
++		.flags = flags,
++		.cpu = cpu,
++		.t2_or_t6 = t2,
++		.t1 = t1,
++		.cli_ip = ntohl(iph->saddr),
++		.srv_ip = ntohl(iph->daddr),
++		.cli_port = ntohs(th->source),
++		.srv_port = srv_port,
++		.tcp_seq = ntohl(th->seq),
++		.payload_len = payload,
++	};
++out:
++	put_cpu();
++}
++
+ bool __sb_ktrace_xmit_begin(struct sb_ktrace_xmit *x, const struct sk_buff *skb,
+ 			    const struct net_device *dev)
+ {
+@@ -234,7 +313,8 @@ static long sbk_config(const struct sb_ktrace_cfg __user *arg)
+ 
+ 	if (copy_from_user(&cfg, arg, sizeof(cfg)))
+ 		return -EFAULT;
+-	if (cfg.abi_version != SB_KTRACE_ABI_VERSION || cfg.flags != SB_KTRACE_F_RX_TSC ||
++	if (cfg.abi_version != SB_KTRACE_ABI_VERSION ||
++	    (cfg.flags & ~SB_KTRACE_F_NETIF_RX) != SB_KTRACE_F_RX_TSC ||
+ 	    cfg.target_srv_port > U16_MAX)
+ 		return -EINVAL;
+ 	if (nr_cpu_ids > SB_KTRACE_MAX_PARTS || nr_cpu_ids > SB_KTRACE_CPU_MASK_WORDS * 64)
+@@ -281,6 +361,7 @@ static long sbk_config(const struct sb_ktrace_cfg __user *arg)
+ 
+ 	sbk_ifindex = cfg.target_ifindex;
+ 	sbk_port = cfg.target_srv_port;
++	sbk_netif_rec = cfg.flags & SB_KTRACE_F_NETIF_RX;
+ 	return 0;
+ }
+ 
+@@ -302,6 +383,8 @@ static long sbk_start(void)
+ 	sbk_shm->rx_no_t1 = 0;
+ 	smp_wmb();
+ 	static_branch_enable(&sb_ktrace_key);
++	if (sbk_netif_rec)
++		static_branch_enable(&sb_ktrace_netif_rec_key);
+ 	sbk_running = true;
+ 	return 0;
+ }
+@@ -310,6 +393,7 @@ static void sbk_stop(void)
+ {
+ 	if (!sbk_running)
+ 		return;
++	static_branch_disable(&sb_ktrace_netif_rec_key);
+ 	static_branch_disable(&sb_ktrace_key);
+ 	synchronize_rcu();
+ 	sbk_running = false;
