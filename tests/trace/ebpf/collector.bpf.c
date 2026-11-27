@@ -156,8 +156,8 @@ volatile uint32_t g_capture_syn = 0;
 volatile uint32_t g_target_tid_count = 0;
 volatile uint32_t g_single_target_tid = 0;
 uint32_t g_single_target_flags = 0;
-/* --ktrace in afpacket mode: the in-kernel tracer writes T1 = rdtsc into skb->tstamp
- * and the TX records; the AF_PACKET probes keep RX records and ISN capture. */
+/* --ktrace in afpacket mode: the in-kernel tracer writes the RX and TX records; the
+ * AF_PACKET probes keep ISN capture only. */
 uint32_t g_ktrace = 0;
 struct sb_ebpf_cfg g_cfg = {};
 
@@ -826,7 +826,8 @@ static __always_inline int parse_eth_ipv4_tcp(struct sk_buff *skb,
 
 /* AF_PACKET RX probe (attached ONLY in --mode afpacket, e.g. gVisor):
  * captures client SYN ISNs even while !g_active (g_capture_syn == 1) and
- * emits SB_REC_EBPF_RX with hardware/software RX timestamps while g_active. */
+ * emits SB_REC_EBPF_RX with hardware/software RX timestamps while g_active,
+ * unless the in-kernel tracer writes them (g_ktrace). */
 SEC("tp_btf/netif_receive_skb")
 int BPF_PROG(handle_netif_receive_skb, struct sk_buff *skb)
 {
@@ -838,7 +839,9 @@ int BPF_PROG(handle_netif_receive_skb, struct sk_buff *skb)
     if (g_cfg.enable_net != SB_EBPF_NET_AFPACKET || !skb)
         return 0;
 
-    if (!active && skb->len > 128U)
+    /* Only client SYNs from here on when not recording RX (the kernel tracer writes them). */
+    uint32_t syn_only = !active || g_ktrace;
+    if (syn_only && skb->len > 128U)
         return 0;
 
     if (g_cfg.target_ifindex != 0) {
@@ -857,7 +860,7 @@ int BPF_PROG(handle_netif_receive_skb, struct sk_buff *skb)
     if (!parse_skb_ipv4_tcp(skb, 1, &iph, &tcph, &payload_len))
         return 0;
 
-    if (!active && !(tcph.syn && !tcph.ack))
+    if (syn_only && !(tcph.syn && !tcph.ack))
         return 0;
 
     uint16_t srv_port = bpf_ntohs(tcph.dest);
@@ -877,7 +880,7 @@ int BPF_PROG(handle_netif_receive_skb, struct sk_buff *skb)
         return 0;
     }
 
-    if (!active || payload_len == 0)
+    if (syn_only || payload_len == 0)
         return 0;
 
     uint64_t t2_mono_ns = bpf_ktime_get_ns();
@@ -898,15 +901,11 @@ int BPF_PROG(handle_netif_receive_skb, struct sk_buff *skb)
         }
     }
 
-    /* The netstamp point runs before this tracepoint: under the in-kernel tracer
-     * skb->tstamp of the target device is its rdtsc T1, not a ktime. */
     __s64 skb_ts = skb->tstamp;
     uint64_t t1_sw = t2_mono_ns;
     if (skb_ts > 0) {
         t1_sw = (uint64_t)skb_ts;
         flags |= SB_EBPF_FLAG_HAS_T1_SW;
-        if (g_ktrace)
-            flags |= SB_EBPF_FLAG_T1_TSC;
     }
 
     uint32_t cpu = bpf_get_smp_processor_id();

@@ -566,6 +566,7 @@ struct ktrace_state {
     uint64_t rx_tstamp_overwritten;
     uint64_t rx_hwtstamp_seen;
     uint64_t rx_no_t1;
+    uint32_t flags;
     uint32_t windows;
 };
 
@@ -576,7 +577,8 @@ static inline uint64_t rdtsc_ordered(void)
     return ((uint64_t)hi << 32) | lo;
 }
 
-static int ktrace_open(struct ktrace_state *kt, const struct sb_ebpf_cfg *cfg, uint32_t mb)
+/* netif_rx (afpacket): the kernel writes the RX records at netif_receive_skb too. */
+static int ktrace_open(struct ktrace_state *kt, const struct sb_ebpf_cfg *cfg, uint32_t mb, bool netif_rx)
 {
     memset(kt, 0, sizeof(*kt));
     kt->fd = open("/dev/sb_ktrace", O_RDWR | O_CLOEXEC);
@@ -588,14 +590,18 @@ static int ktrace_open(struct ktrace_state *kt, const struct sb_ebpf_cfg *cfg, u
     struct sb_ktrace_cfg kc;
     memset(&kc, 0, sizeof(kc));
     kc.abi_version = SB_KTRACE_ABI_VERSION;
-    kc.flags = SB_KTRACE_F_RX_TSC;
+    kc.flags = SB_KTRACE_F_RX_TSC | (netif_rx ? SB_KTRACE_F_NETIF_RX : 0U);
+    kt->flags = kc.flags;
     kc.target_ifindex = cfg->target_ifindex;
     kc.target_srv_port = cfg->target_srv_port;
     for (uint32_t w = 0; w < SB_KTRACE_CPU_MASK_WORDS; w++)
         kc.cpu_mask[w] = cfg->filter_cpus ? cfg->cpu_mask[w] : ~0ULL;
     kc.buf_bytes = (uint64_t)mb * 1024ULL * 1024ULL;
     if (ioctl(kt->fd, SB_KTRACE_IOC_CONFIG, &kc) != 0) {
-        fprintf(stderr, "stackbench-ebpf-trace: SB_KTRACE_IOC_CONFIG failed: %s\n", strerror(errno));
+        int e = errno;
+        fprintf(stderr, "stackbench-ebpf-trace: SB_KTRACE_IOC_CONFIG (flags 0x%x) failed: %s%s\n", kc.flags,
+                strerror(e), netif_rx && e == EINVAL ?
+                " (--mode afpacket needs a kernel with SB_KTRACE_F_NETIF_RX, tests/trace/kernel's 0003 patch)" : "");
         return -1;
     }
     long page = sysconf(_SC_PAGESIZE);
@@ -1213,6 +1219,7 @@ static void write_ebpf_meta_json(const char *trace_dir,
     fprintf(fp, "  \"bpf_dropped\": %llu,\n", (unsigned long long)bpf_dropped);
     fprintf(fp, "  \"target_tid_count\": %u,\n", target_tid_count);
     if (kt) {
+        fprintf(fp, "  \"ktrace_flags\": %u,\n", kt->flags);
         fprintf(fp, "  \"ktrace\": {\"windows\": %u, \"records_written\": %llu, "
                 "\"dropped\": %llu, \"netif_stamps\": %llu, \"rx_tstamp_overwritten\": %llu, "
                 "\"rx_hwtstamp_seen\": %llu, \"rx_no_t1\": %llu, \"tsc_khz\": %llu},\n",
@@ -1468,10 +1475,11 @@ int main(int argc, char **argv)
     }
 
     if (ktrace_on && afpacket_mode) {
-        /* The kernel tracer writes the TX records and the irq/softirq spans, but no RX
-         * record: AF_PACKET traffic never reaches tcp_queue_rcv(). The collector keeps
-         * the netif_receive_skb RX records (T1 the tracer's rdtsc in skb->tstamp), the
-         * net_dev_xmit probe for SYN-ACK ISNs only (g_ktrace), and the sched programs. */
+        /* The kernel tracer writes the RX records at netif_receive_skb (AF_PACKET traffic
+         * never reaches tcp_queue_rcv(); SB_KTRACE_F_NETIF_RX), the TX records and the
+         * irq/softirq spans. The collector keeps the netif_receive_skb probe for CLI_SYN
+         * ISNs only and the net_dev_xmit probe for SRV_SYNACK ISNs only (g_ktrace), and
+         * the sched programs. */
         bpf_program__set_autoload(skel->progs.handle_inet_sock_set_state, false);
         bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv, false);
         bpf_program__set_autoload(skel->progs.handle_tcp_queue_rcv_kprobe, false);
@@ -1583,7 +1591,7 @@ int main(int argc, char **argv)
     memset(&kt, 0, sizeof(kt));
     kt.fd = -1;
     if (ktrace_on) {
-        if (ktrace_open(&kt, &cfg, ktrace_mb) != 0 ||
+        if (ktrace_open(&kt, &cfg, ktrace_mb, afpacket_mode) != 0 ||
             !init_ring_file(&kt.rw, trace_dir, "ktrace", SB_RING_KTRACE, SB_RING_CLOCK_TSC,
                             kt.shm->tsc_khz * 1000ULL, pid, nic.ifindex, 0U, nic.driver_name)) {
             ktrace_close(&kt);

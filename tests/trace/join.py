@@ -81,6 +81,9 @@ SB_EBPF_FLAG_HAS_T0_HW = 1 << 0
 SB_EBPF_FLAG_HAS_T1_SW = 1 << 1
 SB_EBPF_FLAG_T1_TSC = 1 << 2
 
+SB_KTRACE_F_RX_TSC = 1 << 0
+SB_KTRACE_F_NETIF_RX = 1 << 1
+
 SB_SCHED_SWITCH = 1
 SB_SCHED_WAKING = 2
 SB_SCHED_IRQ_ENTRY = 3
@@ -1568,6 +1571,18 @@ def join_trace(
     ):
         if n_ebpf and n_kt:
             raise ValueError(f"{kind} records from both the eBPF collector ({n_ebpf}) and the in-kernel tracer ({n_kt})")
+    # The in-kernel tracer writes the RX records of AF_PACKET traffic only with SB_KTRACE_F_NETIF_RX,
+    # and with it in linux mode two per packet (netif_receive_skb and tcp_queue_rcv). A collector
+    # without ktrace_flags configured SB_KTRACE_F_RX_TSC alone.
+    if any(h.kind == SB_RING_KTRACE for h in headers):
+        ktrace_flags = int(ebpf_meta.get("ktrace_flags", SB_KTRACE_F_RX_TSC))
+        afpacket = ebpf_meta.get("mode") == "afpacket"
+        if afpacket and not ktrace_flags & SB_KTRACE_F_NETIF_RX:
+            raise ValueError(f"afpacket mode with the in-kernel tracer but without SB_KTRACE_F_NETIF_RX "
+                             f"(ktrace_flags {ktrace_flags:#x}): no RX record of AF_PACKET traffic")
+        if not afpacket and ktrace_flags & SB_KTRACE_F_NETIF_RX:
+            raise ValueError(f"SB_KTRACE_F_NETIF_RX outside afpacket mode (ktrace_flags {ktrace_flags:#x}): "
+                             f"two kernel RX records per packet")
     if ebpf_irq_span_count > 0:
         ebpf_sched_by_subtype["irq_span"] = ebpf_irq_span_count
     if ebpf_softirq_span_count > 0:
@@ -1682,19 +1697,13 @@ def join_trace(
     # 4. Calibrate all packet, mux, and idle-edge timestamps to CLOCK_MONOTONIC ns
     t0_invalid_count = 0
 
-    # Records of TSC-domain rings (the in-kernel tracer) and the tracer's TSC T1 (also in
-    # eBPF afpacket RX records under --ktrace) to CLOCK_MONOTONIC first: from here on they
-    # are eBPF records like any other (T1 of a netstamp skb stays realtime ns).
+    # Records of TSC-domain rings (the in-kernel tracer) to CLOCK_MONOTONIC first: from
+    # here on they are eBPF records like any other (T1 of a netstamp skb stays realtime ns).
     for p in (*all_rx_pkts, *all_tx_pkts):
-        if p.source != "ebpf":
-            continue
-        tsc_ring = headers[p.ring_idx].clock_domain == SB_RING_CLOCK_TSC
-        tsc_t1 = bool(p.flags & SB_EBPF_FLAG_T1_TSC) and p.t1_sw_raw != 0
-        if tsc_ring or tsc_t1:
+        if p.source == "ebpf" and headers[p.ring_idx].clock_domain == SB_RING_CLOCK_TSC:
             cal = get_tsc_cal(p.ring_idx, p.pid)
-            if tsc_ring:
-                p.raw_ts = cal.to_mono_ns(p.raw_ts)
-            if tsc_t1:
+            p.raw_ts = cal.to_mono_ns(p.raw_ts)
+            if (p.flags & SB_EBPF_FLAG_T1_TSC) and p.t1_sw_raw != 0:
                 p.t1_sw_raw = cal.to_mono_ns(p.t1_sw_raw)
     for s in all_sched_recs:
         if headers[s.ring_idx].clock_domain == SB_RING_CLOCK_TSC:
@@ -1730,8 +1739,8 @@ def join_trace(
                     if abs(t2 - cand) <= MAX_SKB_TS_DIFF_NS:
                         t1 = cand
                         p.t1_sw_valid = True
-            # A TSC T1 beside a CLOCK_MONOTONIC T2 (afpacket under --ktrace) is not clamped
-            # here: the join counts T2 < T1 as a monotonic clamp.
+            # The in-kernel tracer's TSC T1 shares its T2's clock: T2 < T1 is not moved here,
+            # the join counts it as a monotonic clamp.
             if t1 > t2 and not (p.flags & SB_EBPF_FLAG_T1_TSC):
                 t1 = t2
             p.t1_mono_ns = t1

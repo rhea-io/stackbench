@@ -123,7 +123,7 @@ enum sb_rec_type {
 
 #define SB_EBPF_FLAG_HAS_T0_HW     (1U << 0)
 #define SB_EBPF_FLAG_HAS_T1_SW     (1U << 1)
-#define SB_EBPF_FLAG_T1_TSC        (1U << 2)  /* t1_skb_tstamp_ns is the in-kernel tracer's TSC T1 (any ring) */
+#define SB_EBPF_FLAG_T1_TSC        (1U << 2)  /* t1_skb_tstamp_ns is a TSC value (SB_RING_CLOCK_TSC rings) */
 
 #define SB_SCHED_SWITCH            1U
 #define SB_SCHED_WAKING            2U
@@ -329,6 +329,7 @@ struct sb_cpu_sched_state {
 #define SB_KTRACE_MAX_PARTS      256U
 #define SB_KTRACE_CPU_MASK_WORDS 16U
 #define SB_KTRACE_F_RX_TSC       (1U << 0)   /* T1 = rdtsc at the netif RX point (required) */
+#define SB_KTRACE_F_NETIF_RX     (1U << 1)   /* RX records at netif_receive_skb, for AF_PACKET stacks */
 
 struct sb_ktrace_cfg {
     uint32_t abi_version;
