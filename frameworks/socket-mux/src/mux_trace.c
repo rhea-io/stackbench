@@ -46,6 +46,29 @@ static inline void trace_preempt_enable(int was_in_rt) { (void)was_in_rt; }
 #define MUX_TRACE_MAX_MB        4096L
 #define MUX_TRACE_IDLE_LAYER    SB_IDLE_LAYER_MUX_EPOLL
 
+/* How record bytes reach the compact ring. 0: plain stores; 1: plain stores and
+ * a prefetchw of the next record's line after each commit; 2: non-temporal stores (movnti), with an sfence
+ * before each publish of write_idx. */
+#define MUX_TRACE_STORE 0
+#if !defined(__x86_64__)
+#undef MUX_TRACE_STORE
+#define MUX_TRACE_STORE 0
+#endif
+#if MUX_TRACE_STORE == 2
+#include <immintrin.h>
+#endif
+
+typedef uint64_t __attribute__((may_alias)) mux_u64_alias;
+
+static inline void put64(void *p, unsigned int i, uint64_t v)
+{
+#if MUX_TRACE_STORE == 2
+    _mm_stream_si64((long long *)p + i, (long long)v);
+#else
+    ((mux_u64_alias *)p)[i] = v;
+#endif
+}
+
 enum conn_slot_state {
     SLOT_EMPTY     = 0,
     SLOT_OCCUPIED  = 1,
@@ -62,6 +85,7 @@ struct mux_trace_conn {
     uint32_t srv_ip;
     uint16_t cli_port;
     uint16_t srv_port;
+    uint32_t conn_id;         /* the CONN record's id, 1.. per worker ring */
     uint64_t rx_bytes_total;
     uint64_t tx_bytes_total;
     uint64_t t3_epoll_ret;
@@ -74,11 +98,15 @@ struct mux_trace_worker {
     uint32_t              tid;
     struct sb_trace_ctrl *ctrl;
     struct sb_ring_header *hdr;
-    union sb_trace_rec   *recs;
+    uint8_t              *area;            /* compact records (byte stream) */
     size_t                ring_bytes;
-    uint64_t              capacity;
-    uint64_t              local_write_idx;
+    uint64_t              capacity;        /* bytes */
+    uint64_t              local_write_idx; /* bytes */
+    uint64_t              published;       /* the write_idx last stored to the header */
     uint64_t              local_dropped;
+    uint32_t              next_conn_id;
+    uint16_t              hdr_cpu;
+    uint8_t               cpu_set;         /* hdr_cpu is in the header (SB_RING2_F_CPU) */
     uint64_t              sync_interval_tsc;
     uint64_t              last_sync_tsc;
     uint64_t              last_epoll_ret;
@@ -358,21 +386,76 @@ static int sockaddr_to_ip4(const struct sockaddr *sa, socklen_t len,
     return 0;
 }
 
-static inline union sb_trace_rec *ring_reserve(struct mux_trace_worker *w)
+static inline uint8_t *ring_reserve(struct mux_trace_worker *w, uint32_t n)
 {
     uint64_t idx = w->local_write_idx;
-    if (__builtin_expect(idx >= w->capacity, 0)) {
+    if (__builtin_expect(idx + n > w->capacity, 0)) {
         w->local_dropped++;
         __atomic_store_n(&w->hdr->dropped, w->local_dropped, __ATOMIC_RELAXED);
         return NULL;
     }
-    return &w->recs[idx];
+    return w->area + idx;
 }
 
-static inline void ring_commit(struct mux_trace_worker *w)
+/* Takes n reserved bytes; the reader sees them at the next ring_publish(). */
+static inline void ring_commit(struct mux_trace_worker *w, uint32_t n)
 {
-    w->local_write_idx++;
-    __atomic_store_n(&w->hdr->write_idx, w->local_write_idx, __ATOMIC_RELEASE);
+    w->local_write_idx += n;
+#if MUX_TRACE_STORE == 1
+    if (__builtin_expect(w->local_write_idx < w->capacity, 1))
+        __asm__ __volatile__("prefetchw %0" : : "m"(w->area[w->local_write_idx]));
+#endif
+}
+
+/* Stores write_idx once for every record committed since the last call (one per hook call). */
+static inline void ring_publish(struct mux_trace_worker *w)
+{
+    if (w->local_write_idx != w->published) {
+#if MUX_TRACE_STORE == 2
+        _mm_sfence();
+#endif
+        w->published = w->local_write_idx;
+        __atomic_store_n(&w->hdr->write_idx, w->published, __ATOMIC_RELEASE);
+    }
+}
+
+static inline void ring_write(struct mux_trace_worker *w, const void *rec, uint32_t n)
+{
+    uint8_t *slot = ring_reserve(w, n);
+    if (!slot)
+        return;
+    for (uint32_t i = 0; i < n / 8U; i++) {
+        uint64_t v;
+        memcpy(&v, (const uint8_t *)rec + 8U * i, sizeof(v));
+        put64(slot, i, v);
+    }
+    ring_commit(w, n);
+}
+
+/*
+ * The cpu field of a compact record written on `cpu` by the calling thread: 0 without SB_REC2_F_CPU while the
+ * thread is pinned to the ring's header CPU (its first record while pinned puts that CPU in the header), else
+ * `cpu` with SB_REC2_F_CPU. mux_trace_tsc_cpu() keeps mux_trace_tls_cpu.pinned current.
+ */
+static inline uint8_t ring_cpu_flag(struct mux_trace_worker *w, uint16_t cpu, uint16_t *rec_cpu)
+{
+    if (__builtin_expect(mux_trace_tls_cpu.pinned, 1)) {
+        if (__builtin_expect(w->cpu_set && cpu == w->hdr_cpu, 1)) {
+            *rec_cpu = 0;
+            return 0;
+        }
+        if (!w->cpu_set) {
+            struct sb_ring2_hdr_tail *tail = (struct sb_ring2_hdr_tail *)w->hdr->reserved;
+            w->hdr_cpu = cpu;
+            w->cpu_set = 1;
+            tail->cpu2 = cpu;
+            __atomic_store_n(&tail->flags2, (uint16_t)SB_RING2_F_CPU, __ATOMIC_RELEASE);
+            *rec_cpu = 0;
+            return 0;
+        }
+    }
+    *rec_cpu = cpu;
+    return SB_REC2_F_CPU;
 }
 
 static void emit_clock_sync(struct mux_trace_worker *w)
@@ -386,11 +469,7 @@ static void emit_clock_sync(struct mux_trace_worker *w)
 
     w->last_sync_tsc = t_mid;
 
-    union sb_trace_rec *slot = ring_reserve(w);
-    if (!slot)
-        return;
-
-    struct sb_rec_clock_sync *r = &slot->clock_sync;
+    struct sb_rec_clock_sync rec, *r = &rec;
     memset(r, 0, sizeof(*r));
     r->type = SB_REC_CLOCK_SYNC;
     r->flags = 0;
@@ -402,28 +481,22 @@ static void emit_clock_sync(struct mux_trace_worker *w)
     r->nic_clk_ticks = 0;
     r->rdtsc_hi = t_mid;
     r->aux = 0;
-    ring_commit(w);
+    ring_write(w, &rec, sizeof(rec));
 }
 
 static void emit_idle_span(struct mux_trace_worker *w, uint64_t enter_ts,
                            uint64_t exit_ts, uint16_t cpu)
 {
-    union sb_trace_rec *slot = ring_reserve(w);
-    if (!slot)
+    uint8_t *p = ring_reserve(w, sizeof(struct sb_rec2_idle_edge));
+    if (!p)
         return;
-
-    struct sb_rec_idle_edge *r = &slot->idle_edge;
-    memset(r, 0, sizeof(*r));
-    r->type = SB_REC_IDLE_EDGE;
-    r->layer = MUX_TRACE_IDLE_LAYER;
-    r->state = SB_IDLE_STATE_SPAN;
-    r->cpu = cpu;
-    r->ts = exit_ts;
-    r->tid = w->tid;
-    r->port_or_worker = w->worker_id;
-    r->queue_id = 0;
-    r->enter_ts = enter_ts;
-    ring_commit(w);
+    uint16_t rec_cpu;
+    uint8_t flags = ring_cpu_flag(w, cpu, &rec_cpu);
+    put64(p, 0, (uint64_t)SB_REC_IDLE_EDGE | (uint64_t)MUX_TRACE_IDLE_LAYER << 8 |
+                (uint64_t)SB_IDLE_STATE_SPAN << 16 | (uint64_t)flags << 24 | (uint64_t)rec_cpu << 32);
+    put64(p, 1, exit_ts);
+    put64(p, 2, enter_ts);
+    ring_commit(w, sizeof(struct sb_rec2_idle_edge));
 }
 
 static void flush_pending_idle(struct mux_trace_worker *w)
@@ -674,13 +747,14 @@ struct mux_trace_worker *mux_trace_worker_init(uint32_t worker_id, const char *b
 
     w->ring_bytes = ring_bytes;
     w->hdr = (struct sb_ring_header *)ring_map;
-    w->recs = (union sb_trace_rec *)((uint8_t *)ring_map + sizeof(struct sb_ring_header));
-    w->capacity = (ring_bytes - sizeof(struct sb_ring_header)) / sizeof(union sb_trace_rec);
+    w->area = (uint8_t *)ring_map + sizeof(struct sb_ring_header);
+    w->capacity = (ring_bytes - sizeof(struct sb_ring_header)) & ~(uint64_t)7U;
     w->local_write_idx = 0;
+    w->published = 0;
     w->local_dropped = 0;
 
     memset(w->hdr, 0, sizeof(*w->hdr));
-    w->hdr->version = SB_RING_VERSION;
+    w->hdr->version = SB_RING_VERSION_COMPACT;
     w->hdr->kind = SB_RING_MUX;
     w->hdr->pid = pid;
     w->hdr->tid = w->tid;
@@ -703,6 +777,7 @@ struct mux_trace_worker *mux_trace_worker_init(uint32_t worker_id, const char *b
 
     /* Emit initial CLOCK_SYNC at worker init. */
     emit_clock_sync(w);
+    ring_publish(w);
     fprintf(stderr, "mux_trace: worker %u (%s) mapped %s (cap=%llu)\n",
             worker_id, (backend_name && backend_name[0]) ? backend_name : "unknown",
             ring_path, (unsigned long long)w->capacity);
@@ -723,6 +798,7 @@ void mux_trace_worker_fini(struct mux_trace_worker *w)
         if (w->has_pending_idle) {
             flush_pending_idle(w);
         }
+        ring_publish(w);
     }
 
     int in_rt = trace_preempt_disable();
@@ -792,6 +868,19 @@ void mux_trace_on_accept_ip4(struct mux_trace_worker *w, int listen_fd, int clie
     c->cli_port = cli_port;
     c->srv_ip = srv_ip;
     c->srv_port = srv_port;
+    c->conn_id = ++w->next_conn_id;
+
+    /* The request records name this connection by conn_id from here on. */
+    struct sb_rec2_conn rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.type = SB_REC_CONN;
+    rec.conn_id = c->conn_id;
+    rec.cli_ip = cli_ip;
+    rec.srv_ip = srv_ip;
+    rec.cli_port = cli_port;
+    rec.srv_port = srv_port;
+    ring_write(w, &rec, sizeof(rec));
+    ring_publish(w);
 }
 
 void mux_trace_on_accept(struct mux_trace_worker *w, int listen_fd, int client_fd,
@@ -819,7 +908,7 @@ void mux_trace_on_close(struct mux_trace_worker *w, int fd)
     conn_remove(w, fd);
 }
 
-void mux_trace_on_recv(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t_enter)
+static inline __attribute__((always_inline)) void mux_trace_on_recv_body(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t_enter)
 {
     /* EAGAIN guard: n <= 0 must never touch t4_recv_enter, t4_recv_exit, or has_pending_req. */
     if (!w || n <= 0)
@@ -865,7 +954,7 @@ void mux_trace_on_recv(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t
     }
 }
 
-void mux_trace_on_send(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t_enter)
+static inline __attribute__((always_inline)) void mux_trace_on_send_body(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t_enter)
 {
     if (!w || n <= 0)
         return;
@@ -895,27 +984,21 @@ void mux_trace_on_send(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t
     c->tx_bytes_total += (uint64_t)n;
 
     if (active && c->has_pending_req) {
-        union sb_trace_rec *slot = ring_reserve(w);
-        if (slot) {
-            struct sb_rec_mux_req *r = &slot->mux_req;
+        uint8_t *p = ring_reserve(w, sizeof(struct sb_rec2_mux_req));
+        if (p) {
+            uint16_t rec_cpu;
+            uint8_t flags = ring_cpu_flag(w, cpu, &rec_cpu);
             uint32_t dt3 = c->has_t3 ? calc_delta(t5_exit, c->t3_epoll_ret) : SB_DELTA_NONE;
-            r->type = SB_REC_MUX_REQ;
-            r->flags = (dt3 != SB_DELTA_NONE) ? SB_MUX_FLAG_T3 : 0;
-            r->cpu = cpu;
-            r->tid = w->tid;
-            r->t5_send_exit = t5_exit;
-            r->dt3_epoll_ret = dt3;
-            r->dt4_recv_enter = calc_delta(t5_exit, c->t4_recv_enter);
-            r->dt4_recv_exit = calc_delta(t5_exit, c->t4_recv_exit);
-            r->dt5_send_enter = calc_delta(t5_exit, t_enter);
-            r->cli_ip = c->cli_ip;
-            r->srv_ip = c->srv_ip;
-            r->cli_port = c->cli_port;
-            r->srv_port = c->srv_port;
-            r->rx_bytes_end = (uint32_t)c->rx_bytes_total;
-            r->tx_bytes_end = (uint32_t)c->tx_bytes_total;
-            r->worker_id = w->worker_id;
-            ring_commit(w);
+            if (dt3 != SB_DELTA_NONE)
+                flags |= SB_MUX_FLAG_T3;
+            put64(p, 0, (uint64_t)SB_REC_MUX_REQ | (uint64_t)flags << 8 | (uint64_t)rec_cpu << 16 |
+                        (uint64_t)c->conn_id << 32);
+            put64(p, 1, t5_exit);
+            put64(p, 2, (uint64_t)dt3 | (uint64_t)calc_delta(t5_exit, c->t4_recv_enter) << 32);
+            put64(p, 3, (uint64_t)calc_delta(t5_exit, c->t4_recv_exit) |
+                        (uint64_t)calc_delta(t5_exit, t_enter) << 32);
+            put64(p, 4, (uint64_t)(uint32_t)c->rx_bytes_total | (uint64_t)(uint32_t)c->tx_bytes_total << 32);
+            ring_commit(w, sizeof(struct sb_rec2_mux_req));
         }
     }
 
@@ -923,7 +1006,7 @@ void mux_trace_on_send(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t
     c->has_t3 = 0;
 }
 
-void mux_trace_on_tx_submit(struct mux_trace_worker *w, uint64_t enter_ts, uint32_t submitted)
+static inline __attribute__((always_inline)) void mux_trace_on_tx_submit_body(struct mux_trace_worker *w, uint64_t enter_ts, uint32_t submitted)
 {
     if (!w || submitted == 0)
         return;
@@ -940,23 +1023,19 @@ void mux_trace_on_tx_submit(struct mux_trace_worker *w, uint64_t enter_ts, uint3
     if (__builtin_expect(w->has_pending_idle, 0))
         flush_pending_idle(w);
 
-    union sb_trace_rec *slot = ring_reserve(w);
-    if (slot) {
-        struct sb_rec_tx_submit *r = &slot->tx_submit;
-        r->type = SB_REC_TX_SUBMIT;
-        r->flags = 0;
-        r->cpu = cpu;
-        r->tid = w->tid;
-        r->enter_ts = enter_ts;
-        r->exit_ts = exit_ts;
-        r->worker_id = w->worker_id;
-        r->submitted = submitted;
-        memset(r->pad, 0, sizeof(r->pad));
-        ring_commit(w);
+    uint8_t *p = ring_reserve(w, sizeof(struct sb_rec2_tx_submit));
+    if (p) {
+        uint16_t rec_cpu;
+        uint8_t flags = ring_cpu_flag(w, cpu, &rec_cpu);
+        put64(p, 0, (uint64_t)SB_REC_TX_SUBMIT | (uint64_t)flags << 8 | (uint64_t)rec_cpu << 16 |
+                    (uint64_t)submitted << 32);
+        put64(p, 1, enter_ts);
+        put64(p, 2, exit_ts);
+        ring_commit(w, sizeof(struct sb_rec2_tx_submit));
     }
 }
 
-void mux_trace_idle_enter(struct mux_trace_worker *w)
+static inline __attribute__((always_inline)) void mux_trace_idle_enter_body(struct mux_trace_worker *w)
 {
     if (!w)
         return;
@@ -972,7 +1051,7 @@ void mux_trace_idle_enter(struct mux_trace_worker *w)
     }
 }
 
-void mux_trace_idle_exit(struct mux_trace_worker *w)
+static inline __attribute__((always_inline)) void mux_trace_idle_exit_body(struct mux_trace_worker *w)
 {
     if (!w)
         return;
@@ -990,7 +1069,7 @@ void mux_trace_idle_exit(struct mux_trace_worker *w)
     }
 }
 
-void mux_trace_on_epoll_ret(struct mux_trace_worker *w, int rc)
+static inline __attribute__((always_inline)) void mux_trace_on_epoll_ret_body(struct mux_trace_worker *w, int rc)
 {
     if (!w || rc <= 0)
         return;
@@ -1005,7 +1084,7 @@ void mux_trace_on_epoll_ret(struct mux_trace_worker *w, int rc)
         flush_pending_idle(w);
 }
 
-void mux_trace_on_epoll_poll_ret(struct mux_trace_worker *w, int rc)
+static inline __attribute__((always_inline)) void mux_trace_on_epoll_poll_ret_body(struct mux_trace_worker *w, int rc)
 {
     if (!w || rc < 0)
         return;
@@ -1034,6 +1113,57 @@ void mux_trace_on_epoll_poll_ret(struct mux_trace_worker *w, int rc)
             enter_idle_or_coalesce(w, ts, cpu);
         }
     }
+}
+
+/* The hooks: the body, then one publish of write_idx for the call. */
+
+void mux_trace_on_recv(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t_enter)
+{
+    mux_trace_on_recv_body(w, fd, n, t_enter);
+    if (w)
+        ring_publish(w);
+}
+
+void mux_trace_on_send(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t_enter)
+{
+    mux_trace_on_send_body(w, fd, n, t_enter);
+    if (w)
+        ring_publish(w);
+}
+
+void mux_trace_on_tx_submit(struct mux_trace_worker *w, uint64_t enter_ts, uint32_t submitted)
+{
+    mux_trace_on_tx_submit_body(w, enter_ts, submitted);
+    if (w)
+        ring_publish(w);
+}
+
+void mux_trace_idle_enter(struct mux_trace_worker *w)
+{
+    mux_trace_idle_enter_body(w);
+    if (w)
+        ring_publish(w);
+}
+
+void mux_trace_idle_exit(struct mux_trace_worker *w)
+{
+    mux_trace_idle_exit_body(w);
+    if (w)
+        ring_publish(w);
+}
+
+void mux_trace_on_epoll_ret(struct mux_trace_worker *w, int rc)
+{
+    mux_trace_on_epoll_ret_body(w, rc);
+    if (w)
+        ring_publish(w);
+}
+
+void mux_trace_on_epoll_poll_ret(struct mux_trace_worker *w, int rc)
+{
+    mux_trace_on_epoll_poll_ret_body(w, rc);
+    if (w)
+        ring_publish(w);
 }
 
 #endif /* MUX_LATENCY_TRACE */
