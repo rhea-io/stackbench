@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: minhuw <wangmh15@gmail.com>
+Date: Fri, 27 Nov 2026 05:35:27 +0000
+Subject: [PATCH 2/2] net, irq, softirq: hook the Stackbench latency tracer
+
+- net_timestamp_check(): T1 = rdtsc into skb->tstamp at the netstamp
+  point of the target device;
+- tcp_queue_rcv(): one RX record per in-order data skb (T1, T2, seq);
+- xmit_one(): parse the IPv4/TCP header before netdev_start_xmit(), stamp
+  T6 and write the TX record after it;
+- __handle_irq_event_percpu() and handle_softirqs(): one span record per
+  irq action / softirq vector on monitored CPUs, held in a local between
+  entry and exit.
+
+Each hook is behind sb_ktrace_key.
+---
+ kernel/irq/handle.c  | 4 ++++
+ kernel/softirq.c     | 4 ++++
+ net/core/dev.c       | 6 ++++++
+ net/ipv4/tcp_input.c | 2 ++
+ 4 files changed, 16 insertions(+)
+
+diff --git a/kernel/irq/handle.c b/kernel/irq/handle.c
+index 9489f93b3..f8f290fb9 100644
+--- a/kernel/irq/handle.c
++++ b/kernel/irq/handle.c
+@@ -13,6 +13,7 @@
+ #include <linux/sched.h>
+ #include <linux/interrupt.h>
+ #include <linux/kernel_stat.h>
++#include <linux/sb_ktrace.h>
+ 
+ #include <asm/irq_regs.h>
+ 
+@@ -146,6 +147,7 @@ irqreturn_t __handle_irq_event_percpu(struct irq_desc *desc)
+ 
+ 	for_each_action_of_desc(desc, action) {
+ 		irqreturn_t res;
++		u64 sb_enter;
+ 
+ 		/*
+ 		 * If this IRQ would be threaded under force_irqthreads, mark it so.
+@@ -155,7 +157,9 @@ irqreturn_t __handle_irq_event_percpu(struct irq_desc *desc)
+ 			lockdep_hardirq_threaded();
+ 
+ 		trace_irq_handler_entry(irq, action);
++		sb_enter = sb_ktrace_span_enter();
+ 		res = action->handler(irq, action->dev_id);
++		sb_ktrace_span_exit(SB_KTRACE_SPAN_IRQ, irq, sb_enter);
+ 		trace_irq_handler_exit(irq, action, res);
+ 
+ 		if (WARN_ONCE(!irqs_disabled(),"irq %u handler %pS enabled interrupts\n",
+diff --git a/kernel/softirq.c b/kernel/softirq.c
+index d9e37f3fa..9244b3406 100644
+--- a/kernel/softirq.c
++++ b/kernel/softirq.c
+@@ -27,6 +27,7 @@
+ #include <linux/tick.h>
+ #include <linux/irq.h>
+ #include <linux/wait_bit.h>
++#include <linux/sb_ktrace.h>
+ 
+ #include <asm/softirq_stack.h>
+ 
+@@ -566,6 +567,7 @@ static void handle_softirqs(bool ksirqd)
+ 	while ((softirq_bit = ffs(pending))) {
+ 		unsigned int vec_nr;
+ 		int prev_count;
++		u64 sb_enter;
+ 
+ 		h += softirq_bit - 1;
+ 
+@@ -575,7 +577,9 @@ static void handle_softirqs(bool ksirqd)
+ 		kstat_incr_softirqs_this_cpu(vec_nr);
+ 
+ 		trace_softirq_entry(vec_nr);
++		sb_enter = sb_ktrace_span_enter();
+ 		h->action(h);
++		sb_ktrace_span_exit(SB_KTRACE_SPAN_SOFTIRQ, vec_nr, sb_enter);
+ 		trace_softirq_exit(vec_nr);
+ 		if (unlikely(prev_count != preempt_count())) {
+ 			pr_err("huh, entered softirq %u %s %p with preempt_count %08x, exited with %08x?\n",
+diff --git a/net/core/dev.c b/net/core/dev.c
+index 9e2125f6e..372f91c1d 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -152,6 +152,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/prandom.h>
+ #include <linux/once_lite.h>
++#include <linux/sb_ktrace.h>
+ #include <net/netdev_rx_queue.h>
+ #include <net/page_pool/types.h>
+ #include <net/page_pool/helpers.h>
+@@ -2226,6 +2227,7 @@ static inline void net_timestamp_set(struct sk_buff *skb)
+ 		if ((COND) && !(SKB)->tstamp)			\
+ 			(SKB)->tstamp = ktime_get_real();	\
+ 	}							\
++	sb_ktrace_netif_rx((COND), (SKB))
+ 
+ bool is_skb_forwardable(const struct net_device *dev, const struct sk_buff *skb)
+ {
+@@ -3669,16 +3671,20 @@ EXPORT_SYMBOL(netif_skb_features);
+ static int xmit_one(struct sk_buff *skb, struct net_device *dev,
+ 		    struct netdev_queue *txq, bool more)
+ {
++	struct sb_ktrace_xmit sbx;
+ 	unsigned int len;
++	bool sb_traced;
+ 	int rc;
+ 
+ 	if (dev_nit_active(dev))
+ 		dev_queue_xmit_nit(skb, dev);
+ 
+ 	len = skb->len;
++	sb_traced = sb_ktrace_xmit_begin(&sbx, skb, dev);
+ 	trace_net_dev_start_xmit(skb, dev);
+ 	rc = netdev_start_xmit(skb, dev, txq, more);
+ 	trace_net_dev_xmit(skb, rc, dev, len);
++	sb_ktrace_xmit_end(sb_traced, &sbx);
+ 
+ 	return rc;
+ }
+diff --git a/net/ipv4/tcp_input.c b/net/ipv4/tcp_input.c
+index 34e534381..354bd57bb 100644
+--- a/net/ipv4/tcp_input.c
++++ b/net/ipv4/tcp_input.c
+@@ -81,6 +81,7 @@
+ #include <linux/jump_label_ratelimit.h>
+ #include <net/busy_poll.h>
+ #include <net/mptcp.h>
++#include <linux/sb_ktrace.h>
+ 
+ int sysctl_tcp_max_orphans __read_mostly = NR_FILE;
+ 
+@@ -5213,6 +5214,7 @@ static int __must_check tcp_queue_rcv(struct sock *sk, struct sk_buff *skb,
+ 	int eaten;
+ 	struct sk_buff *tail = skb_peek_tail(&sk->sk_receive_queue);
+ 
++	sb_ktrace_tcp_rcv(sk, skb);
+ 	eaten = (tail &&
+ 		 tcp_try_coalesce(sk, tail,
+ 				  skb, fragstolen)) ? 1 : 0;

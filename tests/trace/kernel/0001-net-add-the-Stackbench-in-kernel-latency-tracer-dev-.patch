@@ -1,0 +1,684 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: minhuw <wangmh15@gmail.com>
+Date: Thu, 26 Nov 2026 18:03:30 +0000
+Subject: [PATCH 1/2] net: add the Stackbench in-kernel latency tracer
+ (/dev/sb_ktrace)
+
+A misc device whose CONFIG ioctl allocates one buffer userspace maps
+read-only (a header with one record part per possible CPU, then 64-byte
+records), START enables the hooks behind one static key and STOP
+disables it and waits in synchronize_rcu() until no hook still writes.
+Records use the Stackbench trace wire format with rdtsc stamps; T1 is
+an rdtsc value carried in skb->tstamp from the netif RX point, so the
+CONFIG ioctl requires SB_KTRACE_F_RX_TSC.
+---
+ include/linux/sb_ktrace.h      | 100 +++++++++
+ include/uapi/linux/sb_ktrace.h | 109 +++++++++
+ net/Kconfig                    |  13 ++
+ net/core/Makefile              |   1 +
+ net/core/sb_ktrace.c           | 397 +++++++++++++++++++++++++++++++++
+ 5 files changed, 620 insertions(+)
+ create mode 100644 include/linux/sb_ktrace.h
+ create mode 100644 include/uapi/linux/sb_ktrace.h
+ create mode 100644 net/core/sb_ktrace.c
+
+diff --git a/include/linux/sb_ktrace.h b/include/linux/sb_ktrace.h
+new file mode 100644
+index 000000000..5c6d815cf
+--- /dev/null
++++ b/include/linux/sb_ktrace.h
+@@ -0,0 +1,100 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Stackbench in-kernel latency tracer hooks. Every hook is behind a static
++ * key: with tracing stopped each hook site is a NOP.
++ */
++#ifndef _LINUX_SB_KTRACE_H
++#define _LINUX_SB_KTRACE_H
++
++#include <linux/types.h>
++
++struct sk_buff;
++struct sock;
++struct net_device;
++
++/* What xmit_one() parses before the driver owns the skb. */
++struct sb_ktrace_xmit {
++	u32 cli_ip;
++	u32 srv_ip;
++	u16 cli_port;
++	u16 srv_port;
++	u32 seq;
++	u32 len;
++};
++
++#ifdef CONFIG_SB_KTRACE
++#include <linux/jump_label.h>
++#include <linux/bitops.h>
++#include <linux/smp.h>
++#include <asm/msr.h>
++
++DECLARE_STATIC_KEY_FALSE(sb_ktrace_key);
++extern unsigned long sb_ktrace_span_cpus[];
++
++void __sb_ktrace_netif_rx(struct sk_buff *skb);
++void __sb_ktrace_tcp_rcv(const struct sock *sk, const struct sk_buff *skb);
++bool __sb_ktrace_xmit_begin(struct sb_ktrace_xmit *x, const struct sk_buff *skb,
++			    const struct net_device *dev);
++void __sb_ktrace_xmit_end(const struct sb_ktrace_xmit *x);
++void __sb_ktrace_span(u8 subtype, u32 vec, u64 enter_tsc);
++
++/* At the netstamp point (net_timestamp_check): T1 = rdtsc into skb->tstamp. */
++static __always_inline void sb_ktrace_netif_rx(bool cond, struct sk_buff *skb)
++{
++	if (static_branch_unlikely(&sb_ktrace_key) && cond)
++		__sb_ktrace_netif_rx(skb);
++}
++
++/* tcp_queue_rcv(): one RX record per in-order data skb. */
++static __always_inline void sb_ktrace_tcp_rcv(const struct sock *sk, const struct sk_buff *skb)
++{
++	if (static_branch_unlikely(&sb_ktrace_key))
++		__sb_ktrace_tcp_rcv(sk, skb);
++}
++
++/* xmit_one(): parse before netdev_start_xmit(), stamp and record after it. */
++static __always_inline bool sb_ktrace_xmit_begin(struct sb_ktrace_xmit *x, const struct sk_buff *skb,
++						 const struct net_device *dev)
++{
++	if (static_branch_unlikely(&sb_ktrace_key))
++		return __sb_ktrace_xmit_begin(x, skb, dev);
++	return false;
++}
++
++static __always_inline void sb_ktrace_xmit_end(bool traced, const struct sb_ktrace_xmit *x)
++{
++	if (unlikely(traced))
++		__sb_ktrace_xmit_end(x);
++}
++
++/* Around one irq action or softirq vector: enter TSC on a monitored CPU, else 0. */
++static __always_inline u64 sb_ktrace_span_enter(void)
++{
++	if (static_branch_unlikely(&sb_ktrace_key) &&
++	    test_bit(raw_smp_processor_id(), sb_ktrace_span_cpus))
++		return rdtsc();
++	return 0;
++}
++
++static __always_inline void sb_ktrace_span_exit(u8 subtype, u32 vec, u64 enter_tsc)
++{
++	if (unlikely(enter_tsc))
++		__sb_ktrace_span(subtype, vec, enter_tsc);
++}
++
++#else /* !CONFIG_SB_KTRACE */
++
++static inline void sb_ktrace_netif_rx(bool cond, struct sk_buff *skb) { }
++static inline void sb_ktrace_tcp_rcv(const struct sock *sk, const struct sk_buff *skb) { }
++static inline bool sb_ktrace_xmit_begin(struct sb_ktrace_xmit *x, const struct sk_buff *skb,
++					const struct net_device *dev) { return false; }
++static inline void sb_ktrace_xmit_end(bool traced, const struct sb_ktrace_xmit *x) { }
++static inline u64 sb_ktrace_span_enter(void) { return 0; }
++static inline void sb_ktrace_span_exit(u8 subtype, u32 vec, u64 enter_tsc) { }
++
++#endif /* CONFIG_SB_KTRACE */
++
++#define SB_KTRACE_SPAN_IRQ	7	/* SB_KTRACE_IRQ_SPAN */
++#define SB_KTRACE_SPAN_SOFTIRQ	8	/* SB_KTRACE_SOFTIRQ_SPAN */
++
++#endif /* _LINUX_SB_KTRACE_H */
+diff --git a/include/uapi/linux/sb_ktrace.h b/include/uapi/linux/sb_ktrace.h
+new file mode 100644
+index 000000000..5bbb3144e
+--- /dev/null
++++ b/include/uapi/linux/sb_ktrace.h
+@@ -0,0 +1,109 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Stackbench in-kernel latency tracer (/dev/sb_ktrace): ioctl ABI and the
++ * layout of the shared buffer userspace maps read-only.
++ *
++ * Records are 64 bytes in Stackbench's trace wire format
++ * (tests/trace/ebpf/sb_trace_wire.h, which mirrors this header): RX/TX packet
++ * records in the sb_rec_ebpf_pkt layout and irq/softirq spans in the
++ * sb_rec_ebpf_sched layout, with every timestamp a raw TSC (rdtsc) value.
++ */
++#ifndef _UAPI_LINUX_SB_KTRACE_H
++#define _UAPI_LINUX_SB_KTRACE_H
++
++#include <linux/types.h>
++#include <linux/ioctl.h>
++
++#define SB_KTRACE_ABI_VERSION	1U
++#define SB_KTRACE_SHM_MAGIC	0x53424b54U	/* "SBKT" */
++#define SB_KTRACE_REC_SIZE	64U
++#define SB_KTRACE_MAX_PARTS	256U
++#define SB_KTRACE_CPU_MASK_WORDS 16U
++
++/* sb_ktrace_cfg.flags */
++/* T1 = rdtsc at the netif RX point (net_timestamp_check), carried in
++ * skb->tstamp. Required: the netstamp (ktime_get_real()) T1 is not offered. */
++#define SB_KTRACE_F_RX_TSC	(1U << 0)
++
++struct sb_ktrace_cfg {
++	__u32 abi_version;	/* SB_KTRACE_ABI_VERSION */
++	__u32 flags;		/* SB_KTRACE_F_* */
++	__u32 target_ifindex;	/* RX/TX records and RX TSC stamps of this device only; 0: any */
++	__u32 target_srv_port;	/* local TCP port (host order) of RX/TX records; 0: any */
++	__u64 cpu_mask[SB_KTRACE_CPU_MASK_WORDS]; /* irq/softirq spans on these CPUs only */
++	__u64 buf_bytes;	/* record area size in bytes */
++};
++
++/* Record types and fields (values of Stackbench's wire format). */
++#define SB_KTRACE_REC_RX	7U	/* SB_REC_EBPF_RX */
++#define SB_KTRACE_REC_TX	8U	/* SB_REC_EBPF_TX */
++#define SB_KTRACE_REC_SCHED	9U	/* SB_REC_EBPF_SCHED */
++#define SB_KTRACE_IRQ_SPAN	7U	/* SB_SCHED_IRQ_SPAN */
++#define SB_KTRACE_SOFTIRQ_SPAN	8U	/* SB_SCHED_SOFTIRQ_SPAN */
++#define SB_KTRACE_PKT_HAS_T1	(1U << 1)	/* SB_EBPF_FLAG_HAS_T1_SW */
++#define SB_KTRACE_PKT_T1_TSC	(1U << 2)	/* SB_EBPF_FLAG_T1_TSC */
++
++struct sb_ktrace_rec_pkt {	/* sb_rec_ebpf_pkt */
++	__u8  type;
++	__u8  flags;
++	__u16 cpu;
++	__u32 tid;
++	__u64 t2_or_t6;		/* TSC */
++	__u64 t0_hw;		/* always 0 */
++	__u64 t1;		/* skb->tstamp: TSC (SB_KTRACE_PKT_T1_TSC) */
++	__u32 cli_ip;		/* host order */
++	__u32 srv_ip;
++	__u16 cli_port;
++	__u16 srv_port;
++	__u32 tcp_seq;
++	__u32 payload_len;
++	__u8  pad[12];
++};
++
++struct sb_ktrace_rec_span {	/* sb_rec_ebpf_sched */
++	__u8  type;
++	__u8  subtype;
++	__u16 cpu;
++	__u32 tid;
++	__u64 exit_tsc;
++	__u32 vec;
++	__u32 zero;
++	__u64 enter_tsc;
++	__u8  pad[32];
++};
++
++/* One CPU's slice of the record area (sb_log_part). */
++struct sb_ktrace_part {
++	__u32 write_idx;	/* may run past cap; records [0, min(write_idx, cap)) */
++	__u32 dropped;
++	__u32 base;		/* first record index of this CPU */
++	__u32 cap;
++	__u32 netif_stamps;	/* SB_KTRACE_F_RX_TSC rdtsc stamps at the netif RX point */
++	__u8  pad[44];
++};
++
++/* Offset 0 of the mapping; records start at rec_offset. */
++struct sb_ktrace_shm {
++	__u32 magic;
++	__u32 abi_version;
++	__u32 n_parts;		/* one per possible CPU */
++	__u32 rec_size;
++	__u64 rec_offset;
++	__u64 n_recs;
++	__u64 tsc_khz;
++	__u64 rx_tstamp_overwritten;	/* RX_TSC stamps over a non-zero skb->tstamp */
++	__u64 rx_hwtstamp_seen;		/* RX records of skbs with a hardware timestamp */
++	__u64 rx_no_t1;			/* RX records of skbs with skb->tstamp == 0 */
++	__u8  pad[64];
++	struct sb_ktrace_part parts[SB_KTRACE_MAX_PARTS];
++};
++
++#define SB_KTRACE_IOC_MAGIC	0xB5
++/* Configure and (re)allocate the buffer; only while stopped. */
++#define SB_KTRACE_IOC_CONFIG	_IOW(SB_KTRACE_IOC_MAGIC, 1, struct sb_ktrace_cfg)
++/* Reset every part and counter, then enable the hooks. */
++#define SB_KTRACE_IOC_START	_IO(SB_KTRACE_IOC_MAGIC, 2)
++/* Disable the hooks and wait until no hook is still writing. */
++#define SB_KTRACE_IOC_STOP	_IO(SB_KTRACE_IOC_MAGIC, 3)
++
++#endif /* _UAPI_LINUX_SB_KTRACE_H */
+diff --git a/net/Kconfig b/net/Kconfig
+index 4adc47d0c..73255519b 100644
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -358,6 +358,19 @@ config NET_FLOW_LIMIT
+ 	  with many clients some protection against DoS by a single (spoofed)
+ 	  flow that greatly exceeds average workload.
+ 
++config SB_KTRACE
++	bool "Stackbench in-kernel latency tracer"
++	depends on INET && X86_64
++	default n
++	help
++	  Per-request latency trace hooks for Stackbench (/dev/sb_ktrace):
++	  T1 at the netif RX point, TCP RX records at tcp_queue_rcv(), TX
++	  records at xmit_one() and irq/softirq spans, each stamped with rdtsc
++	  and gated by a static key, so the hooks are NOPs while tracing is
++	  stopped.
++
++	  If unsure, say N.
++
+ menu "Network testing"
+ 
+ config NET_PKTGEN
+diff --git a/net/core/Makefile b/net/core/Makefile
+index 821aec06a..a7036652f 100644
+--- a/net/core/Makefile
++++ b/net/core/Makefile
+@@ -8,6 +8,7 @@ obj-y := sock.o request_sock.o skbuff.o datagram.o stream.o scm.o \
+ 	 flow_dissector.o
+ 
+ obj-$(CONFIG_SYSCTL) += sysctl_net_core.o
++obj-$(CONFIG_SB_KTRACE) += sb_ktrace.o
+ 
+ obj-y		     += dev.o dev_addr_lists.o dst.o netevent.o \
+ 			neighbour.o rtnetlink.o utils.o link_watch.o filter.o \
+diff --git a/net/core/sb_ktrace.c b/net/core/sb_ktrace.c
+new file mode 100644
+index 000000000..fe3feed7d
+--- /dev/null
++++ b/net/core/sb_ktrace.c
+@@ -0,0 +1,397 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Stackbench in-kernel latency tracer.
++ *
++ * /dev/sb_ktrace: CONFIG allocates one buffer (struct sb_ktrace_shm, then the
++ * record area split into one part per possible CPU), which userspace maps
++ * read-only; START enables the hooks, STOP disables them and waits until no
++ * hook still writes. Each hook writes a 64-byte record into its CPU's part,
++ * reserving the slot with a non-locked xadd (a part is written by its own CPU
++ * only, from task, softirq or hardirq context). Every stamp is rdtsc().
++ */
++#include <linux/atomic.h>
++#include <linux/bitmap.h>
++#include <linux/fs.h>
++#include <linux/ip.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/netdevice.h>
++#include <linux/sb_ktrace.h>
++#include <linux/skbuff.h>
++#include <linux/tcp.h>
++#include <linux/uaccess.h>
++#include <linux/vmalloc.h>
++#include <net/sock.h>
++#include <net/tcp.h>
++#include <asm/tsc.h>
++#include <uapi/linux/sb_ktrace.h>
++
++DEFINE_STATIC_KEY_FALSE(sb_ktrace_key);
++unsigned long sb_ktrace_span_cpus[BITS_TO_LONGS(NR_CPUS)];
++
++static struct sb_ktrace_shm *sbk_shm __read_mostly;
++static u8 *sbk_recs __read_mostly;
++static u32 sbk_ifindex __read_mostly;
++static u16 sbk_port __read_mostly;
++
++static DEFINE_MUTEX(sbk_lock);
++static unsigned long sbk_busy;
++static bool sbk_running;
++
++static_assert(sizeof(struct sb_ktrace_rec_pkt) == SB_KTRACE_REC_SIZE);
++static_assert(sizeof(struct sb_ktrace_rec_span) == SB_KTRACE_REC_SIZE);
++static_assert(sizeof(struct sb_ktrace_part) == 64);
++static_assert(offsetof(struct sb_ktrace_shm, parts) == 128);
++
++static __always_inline void *sbk_reserve(unsigned int cpu)
++{
++	struct sb_ktrace_part *p = &sbk_shm->parts[cpu];
++	u32 idx = 1;
++
++	asm volatile("xaddl %0, %1" : "+r" (idx), "+m" (p->write_idx) : : "memory");
++	if (unlikely(idx >= p->cap)) {
++		asm volatile("incl %0" : "+m" (p->dropped));
++		return NULL;
++	}
++	return sbk_recs + (size_t)(p->base + idx) * SB_KTRACE_REC_SIZE;
++}
++
++void __sb_ktrace_netif_rx(struct sk_buff *skb)
++{
++	if (sbk_ifindex && (!skb->dev || skb->dev->ifindex != sbk_ifindex))
++		return;
++	if (unlikely(skb->tstamp))
++		atomic64_inc((atomic64_t *)&sbk_shm->rx_tstamp_overwritten);
++	skb->tstamp = rdtsc();
++	asm volatile("incl %0" : "+m" (sbk_shm->parts[raw_smp_processor_id()].netif_stamps));
++}
++
++void __sb_ktrace_tcp_rcv(const struct sock *sk, const struct sk_buff *skb)
++{
++	const struct tcp_skb_cb *cb = TCP_SKB_CB(skb);
++	struct sb_ktrace_rec_pkt *r;
++	unsigned int cpu;
++	u8 flags = 0;
++	u64 t1, t2;
++	s32 len;
++
++	if (sk->sk_family != AF_INET)
++		return;
++	if (sbk_port && sk->sk_num != sbk_port)
++		return;
++	if (sbk_ifindex && skb->dev && skb->dev->ifindex && skb->dev->ifindex != sbk_ifindex)
++		return;
++	len = (s32)(cb->end_seq - cb->seq);
++	if (cb->tcp_flags & TCPHDR_SYN)
++		len--;
++	if (cb->tcp_flags & TCPHDR_FIN)
++		len--;
++	if (len <= 0)
++		return;
++
++	t2 = rdtsc();
++	t1 = (u64)skb->tstamp;
++	if (t1)
++		flags = SB_KTRACE_PKT_HAS_T1 | SB_KTRACE_PKT_T1_TSC;
++
++	cpu = get_cpu();
++	/* tcp_queue_rcv() may run preemptible (backlog): STOP waits for preempt-off sections only. */
++	if (!static_key_enabled(&sb_ktrace_key))
++		goto out;
++	if (!t1)
++		atomic64_inc((atomic64_t *)&sbk_shm->rx_no_t1);
++	if (unlikely(skb_shinfo(skb)->hwtstamps.hwtstamp))
++		atomic64_inc((atomic64_t *)&sbk_shm->rx_hwtstamp_seen);
++	r = sbk_reserve(cpu);
++	if (!r)
++		goto out;
++	*r = (struct sb_ktrace_rec_pkt){
++		.type = SB_KTRACE_REC_RX,
++		.flags = flags,
++		.cpu = cpu,
++		.t2_or_t6 = t2,
++		.t1 = t1,
++		.cli_ip = ntohl(sk->sk_daddr),
++		.srv_ip = ntohl(sk->sk_rcv_saddr),
++		.cli_port = ntohs(sk->sk_dport),
++		.srv_port = sk->sk_num,
++		.tcp_seq = cb->seq,
++		.payload_len = len,
++	};
++out:
++	put_cpu();
++}
++
++bool __sb_ktrace_xmit_begin(struct sb_ktrace_xmit *x, const struct sk_buff *skb,
++			    const struct net_device *dev)
++{
++	const struct iphdr *iph;
++	const struct tcphdr *th;
++	u32 hdr_len, tot_len, payload;
++	u16 srv_port;
++
++	if (sbk_ifindex && dev->ifindex != sbk_ifindex)
++		return false;
++	if (skb->protocol != htons(ETH_P_IP))
++		return false;
++	iph = ip_hdr(skb);
++	if ((const u8 *)iph < skb->data || (const u8 *)iph + sizeof(*iph) > skb_tail_pointer(skb) ||
++	    iph->version != 4 || iph->protocol != IPPROTO_TCP || iph->ihl < 5)
++		return false;
++	th = (const struct tcphdr *)((const u8 *)iph + iph->ihl * 4);
++	if ((const u8 *)th + sizeof(*th) > skb_tail_pointer(skb) || th->doff < 5)
++		return false;
++	srv_port = ntohs(th->source);
++	if (sbk_port && srv_port != sbk_port)
++		return false;
++
++	hdr_len = iph->ihl * 4 + th->doff * 4;
++	tot_len = ntohs(iph->tot_len);
++	if (tot_len >= hdr_len) {
++		payload = tot_len - hdr_len;
++	} else if (tot_len == 0) {
++		/* GSO packet: tot_len filled in by the device. */
++		u32 l2_len = (const u8 *)iph - skb->data;
++
++		payload = skb->len > l2_len + hdr_len ? skb->len - l2_len - hdr_len : 0;
++	} else {
++		payload = 0;
++	}
++	if (!payload)
++		return false;
++
++	x->cli_ip = ntohl(iph->daddr);
++	x->srv_ip = ntohl(iph->saddr);
++	x->cli_port = ntohs(th->dest);
++	x->srv_port = srv_port;
++	x->seq = ntohl(th->seq);
++	x->len = payload;
++	return true;
++}
++
++void __sb_ktrace_xmit_end(const struct sb_ktrace_xmit *x)
++{
++	struct sb_ktrace_rec_pkt *r;
++	unsigned int cpu;
++	u64 t6 = rdtsc();
++
++	cpu = get_cpu();
++	if (!static_key_enabled(&sb_ktrace_key))
++		goto out;
++	r = sbk_reserve(cpu);
++	if (!r)
++		goto out;
++	*r = (struct sb_ktrace_rec_pkt){
++		.type = SB_KTRACE_REC_TX,
++		.cpu = cpu,
++		.tid = current->pid,
++		.t2_or_t6 = t6,
++		.cli_ip = x->cli_ip,
++		.srv_ip = x->srv_ip,
++		.cli_port = x->cli_port,
++		.srv_port = x->srv_port,
++		.tcp_seq = x->seq,
++		.payload_len = x->len,
++	};
++out:
++	put_cpu();
++}
++
++/* Hardirq or softirq context: no preemption, STOP's synchronize_rcu() covers it. */
++void __sb_ktrace_span(u8 subtype, u32 vec, u64 enter_tsc)
++{
++	unsigned int cpu = raw_smp_processor_id();
++	u64 exit_tsc = rdtsc();
++	struct sb_ktrace_rec_span *r = sbk_reserve(cpu);
++
++	if (!r)
++		return;
++	*r = (struct sb_ktrace_rec_span){
++		.type = SB_KTRACE_REC_SCHED,
++		.subtype = subtype,
++		.cpu = cpu,
++		.exit_tsc = exit_tsc,
++		.vec = vec,
++		.enter_tsc = enter_tsc,
++	};
++}
++
++static void sbk_free(void)
++{
++	vfree(sbk_shm);
++	sbk_shm = NULL;
++	sbk_recs = NULL;
++}
++
++static long sbk_config(const struct sb_ktrace_cfg __user *arg)
++{
++	struct sb_ktrace_cfg cfg;
++	unsigned int cpu, n_mon = 0, n_other = 0;
++	u64 n_recs, mon_recs, per_mon, per_other, off = 0;
++	size_t hdr_bytes;
++
++	if (copy_from_user(&cfg, arg, sizeof(cfg)))
++		return -EFAULT;
++	if (cfg.abi_version != SB_KTRACE_ABI_VERSION || cfg.flags != SB_KTRACE_F_RX_TSC ||
++	    cfg.target_srv_port > U16_MAX)
++		return -EINVAL;
++	if (nr_cpu_ids > SB_KTRACE_MAX_PARTS || nr_cpu_ids > SB_KTRACE_CPU_MASK_WORDS * 64)
++		return -E2BIG;
++	n_recs = cfg.buf_bytes / SB_KTRACE_REC_SIZE;
++	if (n_recs < (u64)nr_cpu_ids * 64 || n_recs > U32_MAX)
++		return -EINVAL;
++	if (sbk_running || sbk_shm)
++		return -EBUSY;
++
++	hdr_bytes = PAGE_ALIGN(sizeof(struct sb_ktrace_shm));
++	sbk_shm = vmalloc_user(hdr_bytes + n_recs * SB_KTRACE_REC_SIZE);
++	if (!sbk_shm)
++		return -ENOMEM;
++	sbk_recs = (u8 *)sbk_shm + hdr_bytes;
++	sbk_shm->magic = SB_KTRACE_SHM_MAGIC;
++	sbk_shm->abi_version = SB_KTRACE_ABI_VERSION;
++	sbk_shm->n_parts = nr_cpu_ids;
++	sbk_shm->rec_size = SB_KTRACE_REC_SIZE;
++	sbk_shm->rec_offset = hdr_bytes;
++	sbk_shm->n_recs = n_recs;
++	sbk_shm->tsc_khz = tsc_khz;
++
++	bitmap_zero(sb_ktrace_span_cpus, NR_CPUS);
++	for (cpu = 0; cpu < nr_cpu_ids; cpu++) {
++		if ((cfg.cpu_mask[cpu / 64] >> (cpu % 64)) & 1) {
++			__set_bit(cpu, sb_ktrace_span_cpus);
++			n_mon++;
++		} else {
++			n_other++;
++		}
++	}
++	/* Monitored CPUs share 90% of the records, the others the rest. */
++	mon_recs = (n_mon && n_other) ? n_recs * 9 / 10 : (n_mon ? n_recs : 0);
++	per_mon = n_mon ? mon_recs / n_mon : 0;
++	per_other = n_other ? (n_recs - mon_recs) / n_other : 0;
++	for (cpu = 0; cpu < nr_cpu_ids; cpu++) {
++		struct sb_ktrace_part *p = &sbk_shm->parts[cpu];
++
++		p->base = off;
++		p->cap = test_bit(cpu, sb_ktrace_span_cpus) ? per_mon : per_other;
++		off += p->cap;
++	}
++
++	sbk_ifindex = cfg.target_ifindex;
++	sbk_port = cfg.target_srv_port;
++	return 0;
++}
++
++static long sbk_start(void)
++{
++	unsigned int cpu;
++
++	if (!sbk_shm)
++		return -ENODEV;
++	if (sbk_running)
++		return -EBUSY;
++	for (cpu = 0; cpu < sbk_shm->n_parts; cpu++) {
++		sbk_shm->parts[cpu].write_idx = 0;
++		sbk_shm->parts[cpu].dropped = 0;
++		sbk_shm->parts[cpu].netif_stamps = 0;
++	}
++	sbk_shm->rx_tstamp_overwritten = 0;
++	sbk_shm->rx_hwtstamp_seen = 0;
++	sbk_shm->rx_no_t1 = 0;
++	smp_wmb();
++	static_branch_enable(&sb_ktrace_key);
++	sbk_running = true;
++	return 0;
++}
++
++static void sbk_stop(void)
++{
++	if (!sbk_running)
++		return;
++	static_branch_disable(&sb_ktrace_key);
++	synchronize_rcu();
++	sbk_running = false;
++}
++
++static long sbk_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	long ret;
++
++	mutex_lock(&sbk_lock);
++	switch (cmd) {
++	case SB_KTRACE_IOC_CONFIG:
++		ret = sbk_config((const struct sb_ktrace_cfg __user *)arg);
++		break;
++	case SB_KTRACE_IOC_START:
++		ret = sbk_start();
++		break;
++	case SB_KTRACE_IOC_STOP:
++		sbk_stop();
++		ret = 0;
++		break;
++	default:
++		ret = -ENOTTY;
++	}
++	mutex_unlock(&sbk_lock);
++	return ret;
++}
++
++static int sbk_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	int ret;
++
++	if (vma->vm_flags & VM_WRITE)
++		return -EPERM;
++	mutex_lock(&sbk_lock);
++	if (!sbk_shm) {
++		ret = -ENODEV;
++	} else {
++		vm_flags_clear(vma, VM_MAYWRITE);
++		ret = remap_vmalloc_range(vma, sbk_shm, vma->vm_pgoff);
++	}
++	mutex_unlock(&sbk_lock);
++	return ret;
++}
++
++static int sbk_open(struct inode *inode, struct file *file)
++{
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (test_and_set_bit(0, &sbk_busy))
++		return -EBUSY;
++	return 0;
++}
++
++/* Last reference: every mapping of the buffer is gone. */
++static int sbk_release(struct inode *inode, struct file *file)
++{
++	mutex_lock(&sbk_lock);
++	sbk_stop();
++	sbk_free();
++	mutex_unlock(&sbk_lock);
++	clear_bit(0, &sbk_busy);
++	return 0;
++}
++
++static const struct file_operations sbk_fops = {
++	.owner = THIS_MODULE,
++	.open = sbk_open,
++	.release = sbk_release,
++	.unlocked_ioctl = sbk_ioctl,
++	.mmap = sbk_mmap,
++};
++
++static struct miscdevice sbk_dev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "sb_ktrace",
++	.fops = &sbk_fops,
++	.mode = 0600,
++};
++
++static int __init sbk_init(void)
++{
++	return misc_register(&sbk_dev);
++}
++device_initcall(sbk_init);
