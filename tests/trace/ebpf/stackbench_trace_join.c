@@ -200,6 +200,8 @@ typedef struct {
     uint64_t tsc_hz_hint;
     char driver_name[33];
     uint32_t clock_domain;
+    uint32_t version;
+    uint64_t records;  /* records in the ring (write_idx for version 1, which counts slots) */
 } RingHeader;
 VEC_DEFINE(RingHdrVec, RingHeader)
 
@@ -890,6 +892,191 @@ static void *ring_chunk_decode_fn(void *arg) {
     return NULL;
 }
 
+/*
+ * read_ring_file() of a compact (version 2) ring, as join.py's read_compact_ring():
+ * the same records, the per-ring constants (tid, port or worker id, queue, the CPU of a pinned thread) from the
+ * header, a request's 4-tuple from its connection's CONN record. Exits 1 on a record type the format lacks, a
+ * zero type below write_idx, an EXT record that follows no packet flagged for one (or a missing one), a record
+ * without a cpu in a ring without a header CPU, or a request without its CONN record in a ring that dropped
+ * nothing. Returns the number of records.
+ */
+typedef struct { uint32_t cli_ip, srv_ip; uint16_t cli_port, srv_port; uint8_t known; } CompactConn;
+
+static void compact_fail(const char *path, const char *what, uint64_t off) {
+    fprintf(stderr, "ERROR: %s: compact ring: %s at byte %" PRIu64 "\n", path, what, off);
+    exit(1);
+}
+
+static uint64_t read_compact_ring(
+    const char *path, const uint8_t *area, uint64_t n_bytes, const struct sb_ring_header *rh, uint32_t ring_idx,
+    ClockSyncVec *all_cs, ConnIsnVec *all_isn, PktVec *all_rx, PktVec *all_tx, IdleEdgeVec *all_idle,
+    MuxReqVec *all_mux, TxSubmitVec *all_tx_sub
+) {
+    const struct sb_ring2_hdr_tail *tail = (const struct sb_ring2_hdr_tail *)rh->reserved;
+    bool has_hdr_cpu = (tail->flags2 & SB_RING2_F_CPU) != 0;
+    uint16_t hdr_cpu = tail->cpu2;
+    uint32_t pid = rh->pid, tid = rh->tid, pow_id = rh->port_or_worker, qid = rh->queue_id;
+    uint32_t cs_port = (rh->kind == SB_RING_DPDK_RX || rh->kind == SB_RING_DPDK_TX) ? pow_id : 0;
+    CompactConn *conns = NULL;
+    size_t conns_cap = 0;
+    size_t mux_first = all_mux->len;
+    U32Vec req_conn = {0};
+    PktRec *last_pkt = NULL;
+    PktVec *last_vec = NULL;
+    size_t last_at = 0;
+    uint64_t off = 0, records = 0;
+
+#define COMPACT_CPU(flags, cpu) \
+    (((flags) & SB_REC2_F_CPU) ? (cpu) : (has_hdr_cpu ? hdr_cpu : (compact_fail(path, "record without cpu, header without one", off), 0)))
+
+    while (off < n_bytes) {
+        const uint8_t *r = area + off;
+        uint8_t rtype = r[0];
+        uint32_t size = sb_rec2_size(rtype);
+        if (size == 0 || off + size > n_bytes) compact_fail(path, "unknown, zero or cut record type", off);
+        records++;
+        if (rtype == SB_REC_DPDK_EXT) {
+            const struct sb_rec2_dpdk_ext *e = (const struct sb_rec2_dpdk_ext *)r;
+            if (last_vec == NULL) compact_fail(path, "EXT record after no packet flagged for one", off);
+            last_pkt = &last_vec->data[last_at];
+            last_pkt->payload_len = e->payload_len;
+            last_pkt->t0_raw = e->t0_nic_raw;
+            last_vec = NULL;
+            off += size;
+            continue;
+        }
+        if (last_vec != NULL) compact_fail(path, "packet flagged for an EXT record without one", off);
+        switch (rtype) {
+        case SB_REC_CLOCK_SYNC: {
+            const struct sb_rec_clock_sync *c = (const struct sb_rec_clock_sync *)r;
+            ClockSyncVec_push(all_cs, (ClockSyncRec){
+                .ring_idx = ring_idx, .pid = pid, .port_id = cs_port,
+                .flags = c->flags, .cpu = c->cpu, .tid = c->tid,
+                .rdtsc_lo = c->rdtsc_lo, .mono_ns = c->mono_ns,
+                .rdtsc_mid = c->rdtsc_mid, .nic_clk_ticks = c->nic_clk_ticks,
+                .rdtsc_hi = c->rdtsc_hi, .aux = c->aux
+            });
+            break;
+        }
+        case SB_REC_CONN_ISN: {
+            const struct sb_rec2_conn_isn *c = (const struct sb_rec2_conn_isn *)r;
+            ConnIsnVec_push(all_isn, (ConnIsnRec){
+                .dir = c->dir, .cpu = COMPACT_CPU(c->flags, c->cpu), .tid = tid, .ts = c->ts,
+                .cli_ip = c->cli_ip, .srv_ip = c->srv_ip,
+                .cli_port = c->cli_port, .srv_port = c->srv_port,
+                .first_data_seq = c->first_data_seq, .byte_offset = 0
+            });
+            break;
+        }
+        case SB_REC_DPDK_RX:
+        case SB_REC_DPDK_TX: {
+            const struct sb_rec2_dpdk_pkt *p = (const struct sb_rec2_dpdk_pkt *)r;
+            PktVec *dst = (rtype == SB_REC_DPDK_RX) ? all_rx : all_tx;
+            PktRec pr;
+            memset(&pr, 0, sizeof(pr));
+            pr.source = PKT_SRC_DPDK;
+            pr.is_rx = (rtype == SB_REC_DPDK_RX) ? 1 : 0;
+            pr.ring_idx = ring_idx;
+            pr.pid = pid;
+            pr.flags = (uint8_t)(p->flags & ~(SB_REC2_F_CPU | SB_REC2_F_EXT));
+            pr.cpu = COMPACT_CPU(p->flags, p->cpu);
+            pr.tid = tid;
+            pr.raw_ts = p->rdtsc;
+            pr.cli_ip = p->cli_ip;
+            pr.srv_ip = p->srv_ip;
+            pr.cli_port = p->cli_port;
+            pr.srv_port = p->srv_port;
+            pr.tcp_seq = p->tcp_seq;
+            pr.payload_len = p->payload_len;
+            pr.port_id = (uint16_t)pow_id;
+            pr.queue_id = (uint16_t)qid;
+            pr.batch_len = p->batch_len;
+            PktVec_push(dst, pr);
+            if (p->flags & SB_REC2_F_EXT) {
+                last_vec = dst;
+                last_at = dst->len - 1;
+            } else if (p->payload_len == 0xFFFFU) {
+                compact_fail(path, "payload_len 0xFFFF without an EXT record", off);
+            }
+            break;
+        }
+        case SB_REC_IDLE_EDGE: {
+            const struct sb_rec2_idle_edge *e = (const struct sb_rec2_idle_edge *)r;
+            IdleEdgeVec_push(all_idle, (IdleEdgeRec){
+                .ring_idx = ring_idx, .pid = pid,
+                .layer = e->layer, .state = e->state, .cpu = COMPACT_CPU(e->flags, e->cpu),
+                .raw_ts = e->ts, .enter_raw_ts = e->enter_ts, .tid = tid,
+                .port_or_worker = pow_id, .queue_id = qid,
+                .mono_ns = 0, .enter_mono_ns = 0
+            });
+            break;
+        }
+        case SB_REC_MUX_REQ: {
+            const struct sb_rec2_mux_req *m = (const struct sb_rec2_mux_req *)r;
+            MuxReqRec mr;
+            memset(&mr, 0, sizeof(mr));
+            mr.ring_idx = ring_idx;
+            mr.pid = pid;
+            mr.flags = (uint8_t)(m->flags & ~SB_REC2_F_CPU);
+            mr.cpu = COMPACT_CPU(m->flags, m->cpu);
+            mr.tid = tid;
+            mr.t5_send_exit_raw = m->t5_send_exit;
+            mr.dt3_epoll_ret = m->dt3_epoll_ret;
+            mr.dt4_recv_enter = m->dt4_recv_enter;
+            mr.dt4_recv_exit = m->dt4_recv_exit;
+            mr.dt5_send_enter = m->dt5_send_enter;
+            mr.rx_bytes_end = m->rx_bytes_end;
+            mr.tx_bytes_end = m->tx_bytes_end;
+            mr.worker_id = pow_id;
+            MuxReqVec_push(all_mux, mr);
+            U32Vec_push(&req_conn, m->conn_id);
+            break;
+        }
+        case SB_REC_CONN: {
+            const struct sb_rec2_conn *c = (const struct sb_rec2_conn *)r;
+            if ((size_t)c->conn_id >= conns_cap) {
+                size_t nc = conns_cap ? conns_cap : 1024;
+                while (nc <= (size_t)c->conn_id) nc *= 2;
+                conns = (CompactConn *)xrealloc(conns, nc * sizeof(*conns));
+                memset(conns + conns_cap, 0, (nc - conns_cap) * sizeof(*conns));
+                conns_cap = nc;
+            }
+            conns[c->conn_id] = (CompactConn){c->cli_ip, c->srv_ip, c->cli_port, c->srv_port, 1};
+            break;
+        }
+        case SB_REC_TX_SUBMIT: {
+            const struct sb_rec2_tx_submit *t = (const struct sb_rec2_tx_submit *)r;
+            TxSubmitVec_push(all_tx_sub, (TxSubmitRec){
+                .ring_idx = ring_idx, .pid = pid, .cpu = COMPACT_CPU(t->flags, t->cpu), .tid = tid,
+                .enter_ts = t->enter_ts, .exit_ts = t->exit_ts,
+                .worker_id = pow_id, .submitted = t->submitted
+            });
+            break;
+        }
+        default:
+            compact_fail(path, "record type a compact ring never holds", off);
+        }
+        off += size;
+    }
+#undef COMPACT_CPU
+    if (last_vec != NULL) compact_fail(path, "last packet flagged for an EXT record without one", off);
+    for (size_t i = 0; i < req_conn.len; i++) {
+        uint32_t id = req_conn.data[i];
+        MuxReqRec *mr = &all_mux->data[mux_first + i];
+        if ((size_t)id >= conns_cap || !conns[id].known) {
+            if (rh->dropped == 0) compact_fail(path, "request without its CONN record", 0);
+            continue;
+        }
+        mr->cli_ip = conns[id].cli_ip;
+        mr->srv_ip = conns[id].srv_ip;
+        mr->cli_port = conns[id].cli_port;
+        mr->srv_port = conns[id].srv_port;
+    }
+    free(conns);
+    free(req_conn.data);
+    return records;
+}
+
 static void read_ring_file(
     const char *path,
     uint32_t ring_idx,
@@ -930,7 +1117,8 @@ static void read_ring_file(
     }
     madvise(map, fsize, MADV_SEQUENTIAL);
     const struct sb_ring_header *rh = (const struct sb_ring_header *)map;
-    if (rh->magic != SB_RING_MAGIC || rh->version != SB_RING_VERSION) {
+    if (rh->magic != SB_RING_MAGIC ||
+        (rh->version != SB_RING_VERSION && rh->version != SB_RING_VERSION_COMPACT)) {
         fprintf(stderr, "ERROR: Invalid ring header in %s: magic=0x%08x ver=%u\n",
                 path, rh->magic, rh->version);
         munmap(map, fsize);
@@ -952,6 +1140,18 @@ static void read_ring_file(
     memcpy(hdr.driver_name, rh->driver_name, 32);
     hdr.driver_name[32] = '\0';
     memcpy(&hdr.clock_domain, rh->reserved, sizeof(hdr.clock_domain));
+    hdr.version = rh->version;
+    hdr.records = rh->write_idx;
+    if (rh->version == SB_RING_VERSION_COMPACT) {
+        uint64_t n_bytes = rh->write_idx;
+        if (rh->capacity < n_bytes) n_bytes = rh->capacity;
+        if (fsize - RING_HDR_SIZE < n_bytes) n_bytes = fsize - RING_HDR_SIZE;
+        hdr.records = read_compact_ring(path, (const uint8_t *)map + RING_HDR_SIZE, n_bytes, rh, ring_idx,
+                                        all_cs, all_isn, all_rx, all_tx, all_idle, all_mux, all_tx_sub);
+        RingHdrVec_push(headers, hdr);
+        munmap(map, fsize);
+        return;
+    }
     RingHdrVec_push(headers, hdr);
 
     uint64_t max_file_slots = (fsize - RING_HDR_SIZE) / REC_SIZE;
@@ -5683,7 +5883,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         uint32_t k = headers.data[i].kind;
         if (k == SB_RING_MUX) {
             mux_ring_count++;
-            mux_records_total += headers.data[i].write_idx;
+            mux_records_total += headers.data[i].records;
             mux_records_dropped += headers.data[i].dropped;
         } else if (k == SB_RING_EBPF) {
             ebpf_ring_count++;

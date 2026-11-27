@@ -276,6 +276,146 @@ union sb_trace_rec {
     struct sb_rec_tx_submit  tx_submit;
 };
 
+/* ----------------------------------------------------------------------------
+ * Compact ring, version SB_RING_VERSION_COMPACT
+ * (DPDK RX/TX and socket-mux rings; the eBPF ring stays version 1).
+ * The record area is a byte stream of whole records, each 8-byte aligned and
+ * sized by its type (sb_rec2_size()); capacity and write_idx count bytes, and
+ * write_idx is published once per DPDK burst or socket-mux hook call and at
+ * fini, so every byte below it belongs to a whole record. Per-ring constants
+ * sit in the header: tid, port_or_worker (DPDK port or mux worker id),
+ * queue_id, driver_name, and, once the ring's thread is found pinned to one
+ * CPU, that CPU (cpu2, with SB_RING2_F_CPU in flags2). A record carries its
+ * own cpu, with SB_REC2_F_CPU in its flags, whenever its thread was not
+ * pinned to the header's CPU. A socket-mux request names its connection by a
+ * per-ring conn id, whose 4-tuple a CONN record gave once at accept; a DPDK
+ * packet record carries its 4-tuple (a conn-id lookup per packet measured
+ * dearer than writing it). CLOCK_SYNC keeps its 64-byte version-1 layout.
+ * ------------------------------------------------------------------------- */
+#define SB_RING_VERSION_COMPACT 2U
+#define SB_RING2_F_CPU          (1U << 0)
+#define SB_REC_CONN             11 /* mux: conn id -> 4-tuple, at accept */
+#define SB_REC_DPDK_EXT         12 /* follows a DPDK packet record flagged SB_REC2_F_EXT */
+#define SB_REC2_F_CPU           0x80U /* the record's cpu field is valid */
+#define SB_REC2_F_EXT           0x40U /* DPDK packet: an SB_REC_DPDK_EXT record follows */
+
+struct sb_ring2_hdr_tail {    /* sb_ring_header bytes 96..127 (reserved[]) */
+    uint32_t clock_domain;    /* reserved[0..3]: SB_RING_CLOCK_* (0 in DPDK and socket-mux rings) */
+    uint16_t cpu2;
+    uint16_t flags2;
+    uint8_t  reserved[24];
+};
+
+struct sb_rec2_conn_isn {     /* SB_REC_CONN_ISN, 32 B */
+    uint8_t  type;
+    uint8_t  dir;
+    uint16_t cpu;
+    uint32_t first_data_seq;
+    uint64_t ts;
+    uint32_t cli_ip;
+    uint32_t srv_ip;
+    uint16_t cli_port;
+    uint16_t srv_port;
+    uint8_t  flags;
+    uint8_t  pad[3];
+};
+
+struct sb_rec2_dpdk_pkt {     /* SB_REC_DPDK_RX / SB_REC_DPDK_TX, 32 B */
+    uint8_t  type;
+    uint8_t  flags;           /* bit0 has_t0_hw (t0 in the EXT record), F_EXT, F_CPU */
+    uint16_t cpu;
+    uint32_t tcp_seq;
+    uint64_t rdtsc;
+    uint32_t cli_ip;
+    uint32_t srv_ip;
+    uint16_t cli_port;
+    uint16_t srv_port;
+    uint16_t payload_len;     /* 0xFFFF: the EXT record's payload_len */
+    uint16_t batch_len;
+};
+
+struct sb_rec2_dpdk_ext {     /* SB_REC_DPDK_EXT, 16 B */
+    uint8_t  type;
+    uint8_t  flags;
+    uint16_t pad;
+    uint32_t payload_len;
+    uint64_t t0_nic_raw;
+};
+
+struct sb_rec2_idle_edge {    /* SB_REC_IDLE_EDGE, 24 B */
+    uint8_t  type;
+    uint8_t  layer;
+    uint8_t  state;
+    uint8_t  flags;
+    uint16_t cpu;
+    uint16_t pad;
+    uint64_t ts;
+    uint64_t enter_ts;
+};
+
+struct sb_rec2_mux_req {      /* SB_REC_MUX_REQ, 40 B */
+    uint8_t  type;
+    uint8_t  flags;           /* bit0 has_t3, F_CPU */
+    uint16_t cpu;
+    uint32_t conn_id;
+    uint64_t t5_send_exit;
+    uint32_t dt3_epoll_ret;
+    uint32_t dt4_recv_enter;
+    uint32_t dt4_recv_exit;
+    uint32_t dt5_send_enter;
+    uint32_t rx_bytes_end;
+    uint32_t tx_bytes_end;
+};
+
+struct sb_rec2_conn {         /* SB_REC_CONN, 24 B */
+    uint8_t  type;
+    uint8_t  flags;
+    uint16_t pad;
+    uint32_t conn_id;
+    uint32_t cli_ip;
+    uint32_t srv_ip;
+    uint16_t cli_port;
+    uint16_t srv_port;
+    uint32_t pad2;
+};
+
+struct sb_rec2_tx_submit {    /* SB_REC_TX_SUBMIT, 24 B */
+    uint8_t  type;
+    uint8_t  flags;
+    uint16_t cpu;
+    uint32_t submitted;
+    uint64_t enter_ts;
+    uint64_t exit_ts;
+};
+
+/* A compact record's size from its type byte; 0 for a type a compact ring never holds. */
+static inline uint32_t sb_rec2_size(uint8_t type)
+{
+    switch (type) {
+    case 1:  return 64; /* SB_REC_CLOCK_SYNC, version-1 layout */
+    case 2:  return 32; /* SB_REC_CONN_ISN */
+    case 3:
+    case 4:  return 32; /* SB_REC_DPDK_RX / TX */
+    case 5:  return 24; /* SB_REC_IDLE_EDGE */
+    case 6:  return 40; /* SB_REC_MUX_REQ */
+    case 10: return 24; /* SB_REC_TX_SUBMIT */
+    case 11: return 24; /* SB_REC_CONN */
+    case 12: return 16; /* SB_REC_DPDK_EXT */
+    default: return 0;
+    }
+}
+
+#ifndef __cplusplus
+_Static_assert(sizeof(struct sb_ring2_hdr_tail) == 32, "sb_ring2_hdr_tail must be 32 bytes");
+_Static_assert(sizeof(struct sb_rec2_conn_isn) == 32, "sb_rec2_conn_isn must be 32 bytes");
+_Static_assert(sizeof(struct sb_rec2_dpdk_pkt) == 32, "sb_rec2_dpdk_pkt must be 32 bytes");
+_Static_assert(sizeof(struct sb_rec2_dpdk_ext) == 16, "sb_rec2_dpdk_ext must be 16 bytes");
+_Static_assert(sizeof(struct sb_rec2_idle_edge) == 24, "sb_rec2_idle_edge must be 24 bytes");
+_Static_assert(sizeof(struct sb_rec2_mux_req) == 40, "sb_rec2_mux_req must be 40 bytes");
+_Static_assert(sizeof(struct sb_rec2_conn) == 24, "sb_rec2_conn must be 24 bytes");
+_Static_assert(sizeof(struct sb_rec2_tx_submit) == 24, "sb_rec2_tx_submit must be 24 bytes");
+#endif
+
 /* ============================================================================
  * 4. eBPF collector runtime configuration map value
  * ============================================================================ */

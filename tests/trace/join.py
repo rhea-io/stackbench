@@ -35,6 +35,12 @@ SB_CTRL_VERSION = 1
 
 SB_RING_MAGIC = 0x53425247  # "SBRG"
 SB_RING_VERSION = 1
+# Compact rings (DPDK and socket-mux; sb_trace_wire.h's version-2 block): a byte
+# stream of whole records, each sized by its type, with the per-ring constants in the header.
+SB_RING_VERSION_COMPACT = 2
+SB_RING2_F_CPU = 1 << 0
+SB_REC2_F_CPU = 0x80
+SB_REC2_F_EXT = 0x40
 
 SB_RING_DPDK_RX = 1
 SB_RING_DPDK_TX = 2
@@ -56,6 +62,8 @@ SB_REC_EBPF_RX = 7
 SB_REC_EBPF_TX = 8
 SB_REC_EBPF_SCHED = 9
 SB_REC_TX_SUBMIT = 10
+SB_REC_CONN = 11
+SB_REC_DPDK_EXT = 12
 
 SB_DELTA_NONE = 0xFFFFFFFF
 
@@ -107,6 +115,25 @@ REC_MUX_REQ_STRUCT = struct.Struct("<BBHIQIIIIIIHHIIIII")
 REC_EBPF_PKT_STRUCT = struct.Struct("<BBHIQQQIIHHII12s")
 REC_EBPF_SCHED_STRUCT = struct.Struct("<BBHIQIIQII24x")
 REC_TX_SUBMIT_STRUCT = struct.Struct("<BBHIQQII32s")
+RING2_TAIL_STRUCT = struct.Struct("<4xHH24x")
+REC2_CONN_ISN_STRUCT = struct.Struct("<BBHIQIIHHB3x")
+REC2_DPDK_PKT_STRUCT = struct.Struct("<BBHIQIIHHHH")
+REC2_DPDK_EXT_STRUCT = struct.Struct("<BBHIQ")
+REC2_IDLE_EDGE_STRUCT = struct.Struct("<BBBBHHQQ")
+REC2_MUX_REQ_STRUCT = struct.Struct("<BBHIQIIIIII")
+REC2_CONN_STRUCT = struct.Struct("<BBHIIIHHI")
+REC2_TX_SUBMIT_STRUCT = struct.Struct("<BBHIQQ")
+REC2_SIZE = {
+    SB_REC_CLOCK_SYNC: 64,
+    SB_REC_CONN_ISN: REC2_CONN_ISN_STRUCT.size,
+    SB_REC_DPDK_RX: REC2_DPDK_PKT_STRUCT.size,
+    SB_REC_DPDK_TX: REC2_DPDK_PKT_STRUCT.size,
+    SB_REC_IDLE_EDGE: REC2_IDLE_EDGE_STRUCT.size,
+    SB_REC_MUX_REQ: REC2_MUX_REQ_STRUCT.size,
+    SB_REC_TX_SUBMIT: REC2_TX_SUBMIT_STRUCT.size,
+    SB_REC_CONN: REC2_CONN_STRUCT.size,
+    SB_REC_DPDK_EXT: REC2_DPDK_EXT_STRUCT.size,
+}
 
 assert CTRL_STRUCT.size == 64
 assert RING_HDR_STRUCT.size == 128
@@ -173,6 +200,8 @@ class RingHeader:
     tsc_hz_hint: int
     driver_name: str
     clock_domain: int = SB_RING_CLOCK_MONO_NS
+    version: int = SB_RING_VERSION
+    records: int = 0  # records in the ring (write_idx for version 1, which counts slots)
 
 
 @dataclass
@@ -842,7 +871,7 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
         reserved,
     ) = RING_HDR_STRUCT.unpack_from(raw, 0)
 
-    if magic != SB_RING_MAGIC or version != SB_RING_VERSION:
+    if magic != SB_RING_MAGIC or version not in (SB_RING_VERSION, SB_RING_VERSION_COMPACT):
         raise ValueError(f"Invalid ring header in {path}: magic=0x{magic:08x} ver={version}")
 
     driver_name = driver_bytes.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
@@ -860,7 +889,11 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
         tsc_hz_hint=tsc_hz_hint,
         driver_name=driver_name,
         clock_domain=int.from_bytes(reserved[:4], "little"),
+        version=version,
+        records=write_idx,
     )
+    if version == SB_RING_VERSION_COMPACT:
+        return read_compact_ring(path, raw, hdr, ring_idx, reserved)
 
     max_file_slots = (len(raw) - RING_HDR_STRUCT.size) // REC_SIZE
     n_slots = min(write_idx, capacity, max_file_slots)
@@ -1153,6 +1186,118 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
             )
 
     return hdr, clock_syncs, conn_isns, rx_pkts, tx_pkts, idle_edges, mux_reqs, sched_recs, tx_submits
+
+
+def read_compact_ring(path: Path, raw: bytes, hdr: RingHeader, ring_idx: int, tail: bytes):
+    """read_ring_file() of a compact (version 2) ring: the same records, the per-ring constants (tid, port or
+    worker id, queue, and the CPU of a pinned thread) taken from the header, a request's 4-tuple from its
+    connection's CONN record. A record type the format lacks, a zero type below write_idx, an EXT record that
+    does not follow a packet flagged for one, a record without a cpu in a ring without a header CPU, or a
+    request whose CONN record is missing from a ring that dropped nothing raises ValueError."""
+    cpu2, flags2 = RING2_TAIL_STRUCT.unpack(tail)
+    hdr_cpu = cpu2 if flags2 & SB_RING2_F_CPU else None
+    pid, tid, pow_id, qid, kind = hdr.pid, hdr.tid, hdr.port_or_worker, hdr.queue_id, hdr.kind
+
+    def cpu_of(flags: int, cpu: int, off: int) -> int:
+        if flags & SB_REC2_F_CPU:
+            return cpu
+        if hdr_cpu is None:
+            raise ValueError(f"{path}: record at byte {off} has no cpu and the header none")
+        return hdr_cpu
+
+    clock_syncs: list[ClockSyncRec] = []
+    conn_isns: list[ConnIsnRec] = []
+    rx_pkts: list[PktRec] = []
+    tx_pkts: list[PktRec] = []
+    idle_edges: list[IdleEdgeRec] = []
+    mux_reqs: list[MuxReqRec] = []
+    tx_submits: list[TxSubmitRec] = []
+    conns: dict[int, tuple[int, int, int, int]] = {}
+    req_conn: list[int] = []
+
+    n_bytes = min(hdr.write_idx, hdr.capacity, len(raw) - RING_HDR_STRUCT.size)
+    mv = memoryview(raw)
+    base = RING_HDR_STRUCT.size
+    off, records, last_pkt = 0, 0, None
+    while off < n_bytes:
+        at = base + off
+        rtype = mv[at]
+        size = REC2_SIZE.get(rtype)
+        if size is None or off + size > n_bytes:
+            raise ValueError(f"{path}: compact record of type {rtype} at byte {off} (write_idx {n_bytes})")
+        records += 1
+        if rtype == SB_REC_DPDK_EXT:
+            _t, _f, _p, payload_len, t0_raw = REC2_DPDK_EXT_STRUCT.unpack_from(mv, at)
+            if last_pkt is None:
+                raise ValueError(f"{path}: EXT record at byte {off} follows no packet flagged for one")
+            last_pkt.payload_len = payload_len
+            last_pkt.t0_raw = t0_raw
+            last_pkt = None
+            off += size
+            continue
+        if last_pkt is not None:
+            raise ValueError(f"{path}: packet before byte {off} is flagged for an EXT record that is missing")
+        if rtype == SB_REC_CLOCK_SYNC:
+            (_t, flags, cpu, rtid, rdtsc_lo, mono_ns, rdtsc_mid, nic_clk_ticks, rdtsc_hi, aux,
+             _) = REC_CLOCK_SYNC_STRUCT.unpack_from(mv, at)
+            clock_syncs.append(ClockSyncRec(
+                ring_idx=ring_idx, pid=pid, port_id=pow_id if kind in (SB_RING_DPDK_RX, SB_RING_DPDK_TX) else 0,
+                flags=flags, cpu=cpu, tid=rtid, rdtsc_lo=rdtsc_lo, mono_ns=mono_ns, rdtsc_mid=rdtsc_mid,
+                nic_clk_ticks=nic_clk_ticks, rdtsc_hi=rdtsc_hi, aux=aux))
+        elif rtype == SB_REC_CONN_ISN:
+            (_t, direction, cpu, first_data_seq, ts, cli_ip, srv_ip, cli_port, srv_port,
+             flags) = REC2_CONN_ISN_STRUCT.unpack_from(mv, at)
+            conn_isns.append(ConnIsnRec(
+                dir=direction, cpu=cpu_of(flags, cpu, off), tid=tid, ts=ts, cli_ip=cli_ip, srv_ip=srv_ip,
+                cli_port=cli_port, srv_port=srv_port, first_data_seq=first_data_seq, byte_offset=0))
+        elif rtype in (SB_REC_DPDK_RX, SB_REC_DPDK_TX):
+            (_t, flags, cpu, tcp_seq, rdtsc, cli_ip, srv_ip, cli_port, srv_port, payload_len,
+             batch_len) = REC2_DPDK_PKT_STRUCT.unpack_from(mv, at)
+            pkt = PktRec(
+                source="dpdk", is_rx=(rtype == SB_REC_DPDK_RX), ring_idx=ring_idx, pid=pid,
+                flags=flags & ~(SB_REC2_F_CPU | SB_REC2_F_EXT) & 0xFF, cpu=cpu_of(flags, cpu, off), tid=tid,
+                raw_ts=rdtsc, t0_raw=0, t1_sw_raw=0, cli_ip=cli_ip, srv_ip=srv_ip, cli_port=cli_port,
+                srv_port=srv_port, tcp_seq=tcp_seq, payload_len=payload_len, port_id=pow_id, queue_id=qid,
+                batch_len=batch_len, batch_idx=0)
+            (rx_pkts if pkt.is_rx else tx_pkts).append(pkt)
+            if flags & SB_REC2_F_EXT:
+                last_pkt = pkt
+            elif payload_len == 0xFFFF:
+                raise ValueError(f"{path}: packet at byte {off} has payload_len 0xFFFF and no EXT record")
+        elif rtype == SB_REC_IDLE_EDGE:
+            (_t, layer, state, flags, cpu, _p, ts, enter_ts) = REC2_IDLE_EDGE_STRUCT.unpack_from(mv, at)
+            idle_edges.append(IdleEdgeRec(
+                ring_idx=ring_idx, pid=pid, layer=layer, state=state, cpu=cpu_of(flags, cpu, off), raw_ts=ts,
+                tid=tid, port_or_worker=pow_id, queue_id=qid, enter_raw_ts=enter_ts))
+        elif rtype == SB_REC_MUX_REQ:
+            (_t, flags, cpu, conn_id, t5_send_exit, dt3, dt4_enter, dt4_exit, dt5_enter, rx_bytes_end,
+             tx_bytes_end) = REC2_MUX_REQ_STRUCT.unpack_from(mv, at)
+            mux_reqs.append(MuxReqRec(
+                ring_idx=ring_idx, pid=pid, flags=flags & ~SB_REC2_F_CPU & 0xFF, cpu=cpu_of(flags, cpu, off),
+                tid=tid, t5_send_exit_raw=t5_send_exit, dt3_epoll_ret=dt3, dt4_recv_enter=dt4_enter,
+                dt4_recv_exit=dt4_exit, dt5_send_enter=dt5_enter, cli_ip=0, srv_ip=0, cli_port=0, srv_port=0,
+                rx_bytes_end=rx_bytes_end, tx_bytes_end=tx_bytes_end, rx_len=0, tx_len=0, worker_id=pow_id))
+            req_conn.append(conn_id)
+        elif rtype == SB_REC_CONN:
+            (_t, _f, _p, conn_id, cli_ip, srv_ip, cli_port, srv_port, _p2) = REC2_CONN_STRUCT.unpack_from(mv, at)
+            conns[conn_id] = (cli_ip, srv_ip, cli_port, srv_port)
+        elif rtype == SB_REC_TX_SUBMIT:
+            (_t, flags, cpu, submitted, enter_ts, exit_ts) = REC2_TX_SUBMIT_STRUCT.unpack_from(mv, at)
+            tx_submits.append(TxSubmitRec(
+                ring_idx=ring_idx, pid=pid, cpu=cpu_of(flags, cpu, off), tid=tid, enter_ts=enter_ts,
+                exit_ts=exit_ts, worker_id=pow_id, submitted=submitted))
+        off += size
+    if last_pkt is not None:
+        raise ValueError(f"{path}: the last packet is flagged for an EXT record that is missing")
+    for req, conn_id in zip(mux_reqs, req_conn):
+        tup = conns.get(conn_id)
+        if tup is None:
+            if hdr.dropped == 0:
+                raise ValueError(f"{path}: request of conn id {conn_id} without its CONN record")
+            continue
+        req.cli_ip, req.srv_ip, req.cli_port, req.srv_port = tup
+    hdr.records = records
+    return hdr, clock_syncs, conn_isns, rx_pkts, tx_pkts, idle_edges, mux_reqs, [], tx_submits
 
 
 # ============================================================================
@@ -2423,7 +2568,7 @@ def join_trace(
     mux_ring_count = sum(1 for h in headers if h.kind == SB_RING_MUX)
     ebpf_ring_count = sum(1 for h in headers if h.kind == SB_RING_EBPF)
     dpdk_ring_count = sum(1 for h in headers if h.kind in (SB_RING_DPDK_RX, SB_RING_DPDK_TX))
-    mux_records_total = sum(h.write_idx for h in headers if h.kind == SB_RING_MUX)
+    mux_records_total = sum(h.records for h in headers if h.kind == SB_RING_MUX)
     mux_records_dropped = sum(h.dropped for h in headers if h.kind == SB_RING_MUX)
     ebpf_records_dropped = sum(h.dropped for h in headers if h.kind == SB_RING_EBPF)
     ktrace_ring_count = sum(1 for h in headers if h.kind == SB_RING_KTRACE)

@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections import Counter
 
 TESTS_ROOT = Path(__file__).resolve().parents[1]
 for _p in (TESTS_ROOT, TESTS_ROOT / "guest" / "agent", TESTS_ROOT / "harness"):
@@ -81,6 +82,101 @@ def write_ctrl_file(
     return path
 
 
+# CompactRingTest sets COMPACT_RINGS, and write_ring_file() then writes every DPDK and
+# socket-mux ring in the compact format (version 2) instead, converted by compact_ring(); COMPACTED counts them.
+COMPACT_RINGS = False
+COMPACTED = Counter()
+# CONN records the compact socket-mux rings of a trace directory hold beyond its version-1 records (the
+# expected mux_records_total of a scenario grows by these in CompactRingTest)
+CONN_ADDED: Counter = Counter()
+
+
+class NotCompactable(Exception):
+    """A version-1 ring compact_ring() cannot express (a record of another thread, port, queue or worker than the
+    header's: compact rings keep those in the header only)."""
+
+
+def compact_ring(records: list[bytes], *, kind: int, tid: int, port_or_worker: int,
+                 queue_id: int) -> tuple[bytes, int, int, int]:
+    """Version-1 64-byte records of a DPDK or socket-mux ring as a compact ring's record bytes, header cpu2 and
+    flags2, and the number of compact records, as the tracers write them: the header CPU is the commonest CPU of
+    the per-request records (records on another CPU carry theirs, flagged), a socket-mux request names its
+    4-tuple by a conn id whose CONN record comes before its first request, a DPDK packet with a HW timestamp or
+    a payload of 0xFFFF bytes or more is followed by an EXT record, empty (type 0) slots are left out."""
+    cpus = Counter()
+    for rec in records:
+        if rec[0] in (join.SB_REC_DPDK_RX, join.SB_REC_DPDK_TX, join.SB_REC_MUX_REQ, join.SB_REC_IDLE_EDGE,
+                      join.SB_REC_CONN_ISN, join.SB_REC_TX_SUBMIT):
+            cpus[struct.unpack_from("<H", rec, 2)[0]] += 1
+    hdr_cpu = cpus.most_common(1)[0][0] if cpus else 0
+
+    def cpu_flag(cpu: int) -> tuple[int, int]:
+        return (0, 0) if cpu == hdr_cpu else (cpu, join.SB_REC2_F_CPU)
+
+    def same(what: str, got: int, want: int) -> None:
+        if got != want:
+            raise NotCompactable(f"{what} {got} != header's {want}")
+
+    out: list[bytes] = []
+    conn_ids: dict[tuple[int, int, int, int], int] = {}
+    for rec in records:
+        rtype = rec[0]
+        if rtype == join.SB_REC_NONE:
+            continue
+        if rtype == join.SB_REC_CLOCK_SYNC:
+            out.append(rec)
+        elif rtype == join.SB_REC_CONN_ISN:
+            (_t, direction, cpu, rtid, ts, cli_ip, srv_ip, cli_port, srv_port, first_data_seq, byte_offset,
+             _) = join.REC_CONN_ISN_STRUCT.unpack(rec)
+            same("tid", rtid, tid)
+            same("byte_offset", byte_offset, 0)
+            c, f = cpu_flag(cpu)
+            out.append(join.REC2_CONN_ISN_STRUCT.pack(rtype, direction, c, first_data_seq, ts, cli_ip, srv_ip,
+                                                      cli_port, srv_port, f))
+        elif rtype in (join.SB_REC_DPDK_RX, join.SB_REC_DPDK_TX):
+            (_t, flags, cpu, rtid, rdtsc, t0_raw, cli_ip, srv_ip, cli_port, srv_port, tcp_seq, payload_len,
+             port_id, qid, batch_len, _batch_idx, _) = join.REC_DPDK_PKT_STRUCT.unpack(rec)
+            same("tid", rtid, tid)
+            same("port", port_id, port_or_worker)
+            same("queue", qid, queue_id)
+            c, f = cpu_flag(cpu)
+            ext = bool(flags & 1) or t0_raw != 0 or payload_len >= 0xFFFF
+            out.append(join.REC2_DPDK_PKT_STRUCT.pack(rtype, flags | f | (join.SB_REC2_F_EXT if ext else 0), c,
+                                                      tcp_seq, rdtsc, cli_ip, srv_ip, cli_port, srv_port,
+                                                      min(payload_len, 0xFFFF), batch_len))
+            if ext:
+                out.append(join.REC2_DPDK_EXT_STRUCT.pack(join.SB_REC_DPDK_EXT, 0, 0, payload_len, t0_raw))
+        elif rtype == join.SB_REC_IDLE_EDGE:
+            (_t, layer, state, _p0, cpu, _p1, ts, rtid, pow_id, qid, _p2, enter_ts,
+             _) = join.REC_IDLE_EDGE_STRUCT.unpack(rec)
+            same("tid", rtid, tid)
+            same("port_or_worker", pow_id, port_or_worker)
+            same("queue", qid, queue_id)
+            c, f = cpu_flag(cpu)
+            out.append(join.REC2_IDLE_EDGE_STRUCT.pack(rtype, layer, state, f, c, 0, ts, enter_ts))
+        elif rtype == join.SB_REC_MUX_REQ:
+            (_t, flags, cpu, rtid, t5, dt3, dt4e, dt4x, dt5, cli_ip, srv_ip, cli_port, srv_port, rx_end, tx_end,
+             _rx_len, _tx_len, worker_id) = join.REC_MUX_REQ_STRUCT.unpack(rec)
+            same("tid", rtid, tid)
+            same("worker", worker_id, port_or_worker)
+            key = (cli_ip, srv_ip, cli_port, srv_port)
+            if key not in conn_ids:
+                conn_ids[key] = len(conn_ids) + 1
+                out.append(join.REC2_CONN_STRUCT.pack(join.SB_REC_CONN, 0, 0, conn_ids[key], *key, 0))
+            c, f = cpu_flag(cpu)
+            out.append(join.REC2_MUX_REQ_STRUCT.pack(rtype, flags | f, c, conn_ids[key], t5, dt3, dt4e, dt4x, dt5,
+                                                     rx_end, tx_end))
+        elif rtype == join.SB_REC_TX_SUBMIT:
+            (_t, _f, cpu, rtid, enter_ts, exit_ts, worker_id, submitted, _) = join.REC_TX_SUBMIT_STRUCT.unpack(rec)
+            same("tid", rtid, tid)
+            same("worker", worker_id, port_or_worker)
+            c, f = cpu_flag(cpu)
+            out.append(join.REC2_TX_SUBMIT_STRUCT.pack(rtype, f, c, submitted, enter_ts, exit_ts))
+        else:
+            raise NotCompactable(f"record type {rtype}")
+    return b"".join(out), hdr_cpu, join.SB_RING2_F_CPU if cpus else 0, len(out)
+
+
 def write_ring_file(
     path: Path,
     *,
@@ -100,6 +196,24 @@ def write_ring_file(
     cap = capacity if capacity is not None else max(len(records), 16)
     assert cap >= len(records)
     drv = driver_name.encode("utf-8")[:31].ljust(32, b"\x00")
+    if COMPACT_RINGS and kind in (join.SB_RING_DPDK_RX, join.SB_RING_DPDK_TX, join.SB_RING_MUX):
+        try:
+            body, cpu2, flags2, _n = compact_ring(records, kind=kind, tid=tid, port_or_worker=port_or_worker,
+                                                  queue_id=queue_id)
+        except NotCompactable as why:
+            COMPACTED["kept version 1: " + str(why).split(" ")[0]] += 1
+        else:
+            COMPACTED["compact"] += 1
+            if kind == join.SB_RING_MUX:
+                CONN_ADDED[Path(path).parent] += _n - sum(1 for rec in records if rec[0] != join.SB_REC_NONE)
+            # capacity in bytes; a full version-1 ring (cap == len(records)) stays full
+            cap_bytes = len(body) + (cap - len(records)) * 32
+            hdr = join.RING_HDR_STRUCT.pack(
+                join.SB_RING_MAGIC, join.SB_RING_VERSION_COMPACT, kind, pid, tid, port_or_worker, queue_id,
+                1 if hw_rx_ts else 0, cap_bytes, len(body), dropped, tsc_hz_hint, drv,
+                join.RING2_TAIL_STRUCT.pack(cpu2, flags2))
+            path.write_bytes(hdr + body + b"\x00" * (cap_bytes - len(body)))
+            return path
     hdr = join.RING_HDR_STRUCT.pack(
         join.SB_RING_MAGIC,
         join.SB_RING_VERSION,
@@ -2642,7 +2756,7 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(meta["mux_ring_count"], 1)
             self.assertEqual(meta["ebpf_ring_count"], 1)
             self.assertEqual(meta["dpdk_ring_count"], 0)
-            self.assertEqual(meta["mux_records_total"], len(mux_recs))
+            self.assertEqual(meta["mux_records_total"], len(mux_recs) + CONN_ADDED[tdir])
             self.assertEqual(meta["mux_records_dropped"], 0)
             self.assertEqual(meta["ebpf_records_dropped"], 0)
             self.assertEqual(meta["dpdk_records_dropped"], 0)
@@ -2948,7 +3062,7 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(report["metadata"]["mux_ring_count"], 1)
             self.assertEqual(report["metadata"]["ebpf_ring_count"], 1)
             self.assertEqual(report["metadata"]["dpdk_ring_count"], 0)
-            self.assertEqual(report["metadata"]["mux_records_total"], 3)
+            self.assertEqual(report["metadata"]["mux_records_total"], 3 + CONN_ADDED[tdir])
             self.assertEqual(report["metadata"]["mux_records_dropped"], 0)
             self.assertEqual(report["metadata"]["ebpf_records_dropped"], 0)
             self.assertEqual(report["metadata"]["dpdk_records_dropped"], 0)
@@ -3696,10 +3810,10 @@ class LatencyTraceTest(unittest.TestCase):
             validate_report_schema(self, span_py_report)
             # The mux ring holds one SPAN record where the edge trace holds ENTER+EXIT;
             # everything else, attribution included, is identical.
-            self.assertEqual(span_py_report["metadata"]["mux_records_total"], 6)
-            self.assertEqual(edge_py_report["metadata"]["mux_records_total"], 7)
+            self.assertEqual(span_py_report["metadata"]["mux_records_total"], 6 + CONN_ADDED[span_dir])
+            self.assertEqual(edge_py_report["metadata"]["mux_records_total"], 7 + CONN_ADDED[edge_dir])
             edge_py_same = json.loads(json.dumps(edge_py_report))
-            edge_py_same["metadata"]["mux_records_total"] = 6
+            edge_py_same["metadata"]["mux_records_total"] = 6 + CONN_ADDED[span_dir]
             self.assertEqual(span_py_report, edge_py_same)
 
             # Both idle layers drive attribution: request 0's notify_sync is the
@@ -4511,6 +4625,93 @@ class TestLatencyTraceHarnessIntegration(unittest.TestCase):
             sess_fail.start()
             _, fail_problems = sess_fail.finish()
             self.assertTrue(any("stackbench-trace-join failed" in p for p in fail_problems), fail_problems)
+
+
+class CompactRingTest(LatencyTraceTest):
+    """Every LatencyTraceTest scenario again with its DPDK and socket-mux rings
+    compact (version 2): the same exact stage times, buckets and C-vs-Python parity. mux_records_total counts
+    the CONN records too."""
+
+    def setUp(self) -> None:
+        global COMPACT_RINGS
+        COMPACT_RINGS = True
+
+    def tearDown(self) -> None:
+        global COMPACT_RINGS
+        COMPACT_RINGS = False
+
+    def test_zz_compact_rings_written(self) -> None:
+        """Some scenario wrote compact rings (unittest runs this class's tests in name order, this one last)."""
+        self.assertGreater(COMPACTED["compact"], 0, COMPACTED)
+        print(f"compact rings: {dict(COMPACTED)}", file=sys.stderr)
+
+
+class CompactRingFormatTest(unittest.TestCase):
+    """The compact format's own rules in both joiners: the header CPU, EXT records
+    (HW timestamp, payload of 0xFFFF bytes or more), CONN records, and a malformed ring refused (negative
+    controls: each joiner exits non-zero or raises)."""
+
+    def _ring(self, tdir: Path, name: str, kind: int, body: bytes, *, tid: int = 7, pow_id: int = 0,
+              cpu2: int = 3, flags2: int = 1, dropped: int = 0) -> Path:
+        hdr = join.RING_HDR_STRUCT.pack(join.SB_RING_MAGIC, join.SB_RING_VERSION_COMPACT, kind, 70, tid, pow_id, 0,
+                                        0, len(body), len(body), dropped, 2_000_000_000, b"x".ljust(32, b"\x00"),
+                                        join.RING2_TAIL_STRUCT.pack(cpu2, flags2))
+        path = tdir / name
+        path.write_bytes(hdr + body)
+        return path
+
+    def test_decode(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sb_trace_c2_") as tmp:
+            tdir = Path(tmp)
+            pkt = join.REC2_DPDK_PKT_STRUCT.pack(join.SB_REC_DPDK_RX, 1 | join.SB_REC2_F_EXT, 0, 100, 5000,
+                                                 ip4("10.0.0.2"), ip4("10.0.0.1"), 40000, 80, 0xFFFF, 4)
+            ext = join.REC2_DPDK_EXT_STRUCT.pack(join.SB_REC_DPDK_EXT, 0, 0, 70000, 123456)
+            pkt2 = join.REC2_DPDK_PKT_STRUCT.pack(join.SB_REC_DPDK_RX, join.SB_REC2_F_CPU, 9, 200, 6000,
+                                                  ip4("10.0.0.2"), ip4("10.0.0.1"), 40000, 80, 64, 1)
+            path = self._ring(tdir, "dpdk_70_rx_p2_q0.ring", join.SB_RING_DPDK_RX, pkt + ext + pkt2, pow_id=2)
+            hdr, _cs, _isn, rx, _tx, _idle, _mux, _s, _ts = join.read_ring_file(path, 0)
+            self.assertEqual(hdr.records, 3)
+            self.assertEqual([(p.payload_len, p.t0_raw, p.flags, p.cpu, p.tid, p.port_id, p.batch_len) for p in rx],
+                             [(70000, 123456, 1, 3, 7, 2, 4), (64, 0, 0, 9, 7, 2, 1)])
+            conn = join.REC2_CONN_STRUCT.pack(join.SB_REC_CONN, 0, 0, 5, ip4("10.0.0.2"), ip4("10.0.0.1"), 40000,
+                                              80, 0)
+            req = join.REC2_MUX_REQ_STRUCT.pack(join.SB_REC_MUX_REQ, 1, 0, 5, 9000, 10, 20, 30, 40, 64, 128)
+            path = self._ring(tdir, "mux_70_w4.ring", join.SB_RING_MUX, conn + req, pow_id=4)
+            hdr, _cs, _isn, _rx, _tx, _idle, mux, _s, _ts = join.read_ring_file(path, 1)
+            m = mux[0]
+            self.assertEqual((m.cli_ip, m.srv_ip, m.cli_port, m.srv_port, m.worker_id, m.tid, m.cpu, m.flags,
+                              m.rx_bytes_end, m.tx_bytes_end, hdr.records),
+                             (ip4("10.0.0.2"), ip4("10.0.0.1"), 40000, 80, 4, 7, 3, 1, 64, 128, 2))
+
+    def test_malformed_refused(self) -> None:
+        req = join.REC2_MUX_REQ_STRUCT.pack(join.SB_REC_MUX_REQ, 1, 0, 5, 9000, 10, 20, 30, 40, 64, 128)
+        pkt_ext = join.REC2_DPDK_PKT_STRUCT.pack(join.SB_REC_DPDK_RX, join.SB_REC2_F_EXT, 0, 1, 2, 3, 4, 5, 6, 7, 1)
+        pkt = join.REC2_DPDK_PKT_STRUCT.pack(join.SB_REC_DPDK_RX, 0, 0, 1, 2, 3, 4, 5, 6, 7, 1)
+        cases = {
+            "request without its CONN record": (join.SB_RING_MUX, req, 1),
+            "EXT flag without an EXT record": (join.SB_RING_DPDK_RX, pkt_ext + pkt, 1),
+            "no cpu anywhere": (join.SB_RING_DPDK_RX, pkt, 0),
+            "zero type below write_idx": (join.SB_RING_DPDK_RX, pkt + b"\x00" * 32, 1),
+        }
+        join_bin = _find_trace_tool("stackbench-trace-join")
+        for what, (kind, body, flags2) in cases.items():
+            with self.subTest(what), tempfile.TemporaryDirectory(prefix="sb_trace_c2_bad_") as tmp:
+                tdir = Path(tmp)
+                write_ctrl_file(tdir, open_mono_ns=0, close_mono_ns=1)
+                name = "mux_70_w0.ring" if kind == join.SB_RING_MUX else "dpdk_70_rx_p0_q0.ring"
+                path = self._ring(tdir, name, kind, body, flags2=flags2)
+                with self.assertRaises(ValueError):
+                    join.read_ring_file(path, 0)
+                if join_bin is not None:
+                    res = subprocess.run([join_bin, "--trace-dir", str(tdir), "--stack", "ix", "--out",
+                                          str(tdir / "out.json")], capture_output=True, text=True)
+                    self.assertNotEqual(res.returncode, 0, what)
+                    self.assertIn("compact ring", res.stderr)
+        # the same request with its ring's drops counted is kept, 4-tuple unknown
+        with tempfile.TemporaryDirectory(prefix="sb_trace_c2_drop_") as tmp:
+            path = self._ring(Path(tmp), "mux_70_w0.ring", join.SB_RING_MUX, req, dropped=1)
+            mux = join.read_ring_file(path, 0)[6]
+            self.assertEqual((len(mux), mux[0].cli_port), (1, 0))
 
 
 if __name__ == "__main__":
