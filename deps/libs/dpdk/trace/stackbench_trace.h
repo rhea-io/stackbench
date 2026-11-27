@@ -110,12 +110,12 @@ _Static_assert(sizeof(struct sb_rec_conn_isn) == 64,
 	       "struct sb_rec_conn_isn must be 64 bytes");
 
 #define SB_DPDK_PKT_F_T0_HW   (1U << 0)
-#define SB_DPDK_PKT_F_TCP_FIN (1U << 2)
-#define SB_DPDK_PKT_F_TCP_PSH (1U << 3)
 
+/* Ring slots start zeroed (a new file) and are never reused, so a field the
+ * tracer does not write reads 0. */
 struct sb_rec_dpdk_pkt {
 	uint8_t  type;            /* SB_REC_DPDK_RX or SB_REC_DPDK_TX */
-	uint8_t  flags;           /* bit0 = has_t0_hw, bit2 = tcp_fin, bit3 = tcp_psh */
+	uint8_t  flags;           /* bit0 = has_t0_hw; other bits 0 */
 	uint16_t cpu;
 	uint32_t tid;
 	uint64_t rdtsc;           /* T1 for RX, T6 for TX */
@@ -129,7 +129,7 @@ struct sb_rec_dpdk_pkt {
 	uint16_t port_id;
 	uint16_t queue_id;
 	uint16_t batch_len;
-	uint16_t batch_idx;
+	uint16_t batch_idx;       /* not written: 0 */
 	uint8_t  pad[12];
 };
 

@@ -426,6 +426,217 @@ test_parser(void)
 	assert(sb_parse_eth_ipv4_tcp(buf, (uint32_t)(len - 1), (uint32_t)(len - 1), &parsed) == 0);
 }
 
+/* Cut 4: the fast path returns exactly what the slow parser returns. */
+static int
+parse_parity(const uint8_t *buf, uint32_t data_len, uint32_t pkt_len)
+{
+	struct sb_parsed_tcp f, sl;
+	int rf, rs;
+
+	memset(&f, 0xA5, sizeof(f));
+	memset(&sl, 0xA5, sizeof(sl));
+	rf = sb_parse_eth_ipv4_tcp(buf, data_len, pkt_len, &f);
+	rs = sb_parse_eth_ipv4_tcp_slow(buf, data_len, pkt_len, &sl);
+	assert(rf == rs);
+	if (rf == 1) {
+		assert(f.src_ip == sl.src_ip && f.dst_ip == sl.dst_ip);
+		assert(f.src_port == sl.src_port && f.dst_port == sl.dst_port);
+		assert(f.tcp_seq == sl.tcp_seq && f.payload_len == sl.payload_len);
+		assert(f.tcp_flags == sl.tcp_flags);
+	}
+	return rf;
+}
+
+/* The fast path's own eligibility (no VLAN, IHL 5, first fragment, TCP, the
+ * TCP header in data_len, total length covering both headers). */
+static int
+fast_eligible(const uint8_t *b, uint32_t data_len)
+{
+	uint32_t thl;
+
+	if (data_len < 54U || b[12] != 0x08U || b[13] != 0x00U || b[14] != 0x45U ||
+	    b[23] != 6U || (((uint32_t)b[20] << 8 | b[21]) & 0x1FFFU) != 0U)
+		return 0;
+	thl = (uint32_t)(b[46] >> 4) * 4U;
+	return thl >= 20U && 34U + thl <= data_len &&
+	       ((uint32_t)b[16] << 8 | b[17]) >= 20U + thl;
+}
+
+static void
+test_parser_fast_slow_parity(void)
+{
+	uint8_t buf[256];
+	struct sb_parsed_tcp parsed;
+	uint32_t len, i;
+	uint64_t x = 0x9E3779B97F4A7C15ULL;
+	unsigned fast = 0U, slow_ok = 0U, rejected = 0U;
+
+	/* Plain frame: fast path, the slow parser's fields. */
+	len = (uint32_t)build_tcp_pkt(buf, 0, 0, 0x0A000001U, 0x0A000002U, 40000U, 8080U,
+				      0x11223344U, RTE_TCP_PSH_FLAG | RTE_TCP_ACK_FLAG,
+				      0, 12, 64, 0);
+	assert(fast_eligible(buf, len) && parse_parity(buf, len, len) == 1);
+	assert(sb_parse_eth_ipv4_tcp(buf, len, len, &parsed) == 1 && parsed.payload_len == 64U);
+	/* Exactly 54 B (no payload, no options): fast path. */
+	len = (uint32_t)build_tcp_pkt(buf, 0, 0, 1, 2, 3, 4, 5, RTE_TCP_SYN_FLAG, 0, 0, 0, 0);
+	assert(len == 54U && fast_eligible(buf, len) && parse_parity(buf, len, len) == 1);
+	/* One byte short of the TCP header: both reject. */
+	assert(!fast_eligible(buf, 53U) && parse_parity(buf, 53U, 53U) == 0);
+	/* IP options (IHL 6), VLAN, QinQ: slow path accepts. */
+	len = (uint32_t)build_tcp_pkt(buf, 0, 0, 1, 2, 3, 4, 5, 0, 4, 0, 10, 0);
+	assert(!fast_eligible(buf, len) && parse_parity(buf, len, len) == 1);
+	len = (uint32_t)build_tcp_pkt(buf, 1, 0x8100U, 1, 2, 3, 4, 5, 0, 0, 0, 10, 0);
+	assert(!fast_eligible(buf, len) && parse_parity(buf, len, len) == 1);
+	len = (uint32_t)build_tcp_pkt(buf, 2, 0x88A8U, 1, 2, 3, 4, 5, 0, 0, 8, 10, 0);
+	assert(!fast_eligible(buf, len) && parse_parity(buf, len, len) == 1);
+	/* TSO total length 0: falls back, payload from pkt_len. */
+	len = (uint32_t)build_tcp_pkt(buf, 0, 0, 1, 2, 3, 4, 5, 0, 0, 0, 100, 1);
+	assert(!fast_eligible(buf, len) && parse_parity(buf, len, len + 400U) == 1);
+	assert(sb_parse_eth_ipv4_tcp(buf, len, len + 400U, &parsed) == 1 &&
+	       parsed.payload_len == 500U);
+	/* Total length below both headers (not 0): both reject. */
+	len = (uint32_t)build_tcp_pkt(buf, 0, 0, 1, 2, 3, 4, 5, 0, 0, 0, 10, 0);
+	put_be16(buf + 16, 39U);
+	assert(!fast_eligible(buf, len) && parse_parity(buf, len, len) == 0);
+	/* Non-first fragment: both reject; MF with offset 0: both accept. */
+	len = (uint32_t)build_tcp_pkt(buf, 0, 0, 1, 2, 3, 4, 5, 0, 0, 0, 10, 0);
+	put_be16(buf + 20, 0x0001U);
+	assert(parse_parity(buf, len, len) == 0);
+	put_be16(buf + 20, 0x2000U);
+	assert(fast_eligible(buf, len) && parse_parity(buf, len, len) == 1);
+	/* UDP, IPv6 version nibble, TCP data offset 4, ARP: both reject. */
+	len = (uint32_t)build_tcp_pkt(buf, 0, 0, 1, 2, 3, 4, 5, 0, 0, 0, 10, 0);
+	buf[23] = 17U;
+	assert(parse_parity(buf, len, len) == 0);
+	buf[23] = 6U;
+	buf[14] = 0x65U;
+	assert(parse_parity(buf, len, len) == 0);
+	buf[14] = 0x45U;
+	buf[46] = 0x40U;
+	assert(parse_parity(buf, len, len) == 0);
+	buf[46] = 0x50U;
+	put_be16(buf + 12, 0x0806U);
+	assert(parse_parity(buf, len, len) == 0);
+	/* NULL and short buffers. */
+	assert(parse_parity(NULL, 0U, 0U) == 0);
+	assert(parse_parity(buf, 13U, 13U) == 0);
+
+	/* Random frames, then random header bytes and lengths. */
+	for (i = 0U; i < 200000U; i++) {
+		uint32_t r, data_len, pkt_len;
+		int k;
+
+		x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+		r = (uint32_t)x;
+		/* A quarter tagged, a quarter with IP options. */
+		len = (uint32_t)build_tcp_pkt(buf, (r & 3U) == 0U ? 1 + (int)((r >> 2) & 1U) : 0,
+					      (r >> 2) & 1U ? 0x88A8U : 0x8100U,
+					      (uint32_t)(x >> 32), (uint32_t)(x >> 16),
+					      (uint16_t)(x >> 8), (uint16_t)(x >> 24),
+					      (uint32_t)(x >> 20), (uint8_t)(x >> 40),
+					      (uint16_t)(((r >> 3) & 3U) == 0U ? ((r >> 5) % 10U + 1U) * 4U : 0U),
+					      (uint16_t)(((r >> 7) % 11U) * 4U),
+					      (uint16_t)((r >> 11) % 101U), ((r >> 18) % 8U) == 0U);
+		data_len = len;
+		pkt_len = len;
+		for (k = 0; k < (int)((r >> 21) % 4U); k++) {
+			x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+			switch ((x >> 8) % 8U) {
+			case 0: buf[12U + (x >> 16) % 2U] = (uint8_t)(x >> 24); break;
+			case 1: buf[14] = (uint8_t)(x >> 24); break;
+			case 2: buf[23] = (x >> 24) & 1U ? 6U : (uint8_t)(x >> 32); break;
+			case 3: buf[20U + (x >> 16) % 2U] = (uint8_t)(x >> 24); break;
+			case 4: buf[16U + (x >> 16) % 2U] = (uint8_t)(x >> 24); break;
+			case 5: buf[46] = (uint8_t)(x >> 24); break;
+			case 6: data_len = (uint32_t)((x >> 24) % (len + 1U)); break;
+			default: pkt_len = (uint32_t)((x >> 24) % 600U); break;
+			}
+		}
+		if (fast_eligible(buf, data_len))
+			fast++;
+		if (parse_parity(buf, data_len, pkt_len) == 1) {
+			if (!fast_eligible(buf, data_len))
+				slow_ok++;
+		} else {
+			assert(!fast_eligible(buf, data_len));
+			rejected++;
+		}
+	}
+	fprintf(stderr, "parser parity: %u fast, %u slow-only accepts, %u rejects\n", fast, slow_ok, rejected);
+	/* Each outcome must be well covered. */
+	assert(fast > 20000U && slow_ok > 20000U && rejected > 20000U);
+}
+
+/* Cut 3: the per-thread CPU cache serves rdtsc + cached CPU only while the
+ * thread's affinity is that single CPU, and re-checks after the interval. */
+static void
+test_cpu_cache(void)
+{
+	cpu_set_t orig, one;
+	uint16_t cpu = 0xFFFFU;
+	uint64_t t, check;
+	int c0, c1 = -1, i;
+
+	assert(sched_getaffinity(0, sizeof(orig), &orig) == 0);
+	__atomic_store_n(&g_cpu_check_interval_tsc, 1000ULL, __ATOMIC_RELAXED);
+	memset(&sb_tls_cpu, 0, sizeof(sb_tls_cpu));
+
+	c0 = sched_getcpu();
+	assert(c0 >= 0 && CPU_ISSET(c0, &orig));
+	CPU_ZERO(&one);
+	CPU_SET(c0, &one);
+	assert(sched_setaffinity(0, sizeof(one), &one) == 0);
+
+	/* First call: rdtscp + affinity check -> pinned to c0. */
+	t = sb_read_tsc_and_cpu(&cpu);
+	assert(cpu == (uint16_t)c0);
+	assert(sb_tls_cpu.pinned == 1U && sb_tls_cpu.cpu == (uint16_t)c0);
+	assert(sb_tls_cpu.check_tsc == t + 1000ULL);
+	check = sb_tls_cpu.check_tsc;
+
+	/* Before the deadline: cached CPU, no re-check. */
+	cpu = 0xFFFFU;
+	t = sb_read_tsc_and_cpu(&cpu);
+	assert(t < check && cpu == (uint16_t)c0 && sb_tls_cpu.check_tsc == check);
+
+	for (i = 0; i < CPU_SETSIZE; i++) {
+		if (i != c0 && CPU_ISSET(i, &orig)) {
+			c1 = i;
+			break;
+		}
+	}
+	if (c1 >= 0) {
+		/* Re-pinned to c1: picked up at the first call after the deadline. */
+		CPU_ZERO(&one);
+		CPU_SET(c1, &one);
+		assert(sched_setaffinity(0, sizeof(one), &one) == 0);
+		g_mock_tsc = check;
+		t = sb_read_tsc_and_cpu(&cpu);
+		assert(cpu == (uint16_t)c1);
+		assert(sb_tls_cpu.pinned == 1U && sb_tls_cpu.cpu == (uint16_t)c1);
+		assert(sb_tls_cpu.check_tsc == t + 1000ULL);
+
+		/* Several CPUs allowed: not pinned, each call takes rdtscp's CPU
+		 * (getcpu here) until the next check. */
+		assert(sched_setaffinity(0, sizeof(orig), &orig) == 0);
+		g_mock_tsc = sb_tls_cpu.check_tsc;
+		t = sb_read_tsc_and_cpu(&cpu);
+		assert(sb_tls_cpu.pinned == 0U);
+		check = sb_tls_cpu.check_tsc;
+		assert(check == t + 1000ULL);
+		for (i = 0; i < 8; i++) {
+			t = sb_read_tsc_and_cpu(&cpu);
+			assert(t < check && CPU_ISSET(cpu, &orig));
+			assert(sb_tls_cpu.pinned == 0U && sb_tls_cpu.check_tsc == check);
+		}
+	} else {
+		printf("test_cpu_cache: one allowed CPU, re-pin and unpinned cases skipped\n");
+	}
+
+	assert(sched_setaffinity(0, sizeof(orig), &orig) == 0);
+	memset(&sb_tls_cpu, 0, sizeof(sb_tls_cpu));
+}
+
 static void
 test_stop_on_full_ring(const char *tmp_dir)
 {
@@ -672,7 +883,8 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	assert(recs[4].idle_edge.queue_id == 0U);
 
 	assert(recs[5].dpdk_pkt.type == SB_REC_DPDK_RX);
-	assert(recs[5].dpdk_pkt.flags == (SB_DPDK_PKT_F_T0_HW | SB_DPDK_PKT_F_TCP_PSH));
+	/* Only bit0 (has_t0_hw) is written; batch_idx stays zero. */
+	assert(recs[5].dpdk_pkt.flags == SB_DPDK_PKT_F_T0_HW);
 	assert(recs[5].dpdk_pkt.t0_nic_raw == 987654321ULL);
 	assert(recs[5].dpdk_pkt.tcp_seq == 1000U);
 	assert(recs[5].dpdk_pkt.payload_len == 40U);
@@ -680,12 +892,12 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 	assert(recs[5].dpdk_pkt.batch_idx == 0U);
 
 	assert(recs[6].dpdk_pkt.type == SB_REC_DPDK_RX);
-	assert(recs[6].dpdk_pkt.flags == SB_DPDK_PKT_F_TCP_FIN);
+	assert(recs[6].dpdk_pkt.flags == 0U);
 	assert(recs[6].dpdk_pkt.t0_nic_raw == 0ULL);
 	assert(recs[6].dpdk_pkt.tcp_seq == 1040U);
 	assert(recs[6].dpdk_pkt.payload_len == 20U);
 	assert(recs[6].dpdk_pkt.batch_len == 2U);
-	assert(recs[6].dpdk_pkt.batch_idx == 1U);
+	assert(recs[6].dpdk_pkt.batch_idx == 0U);
 	assert(recs[5].dpdk_pkt.rdtsc == recs[6].dpdk_pkt.rdtsc);
 
 	/* Advance TSC by >= 50ms -> periodic CLOCK_SYNC emitted on active empty poll;
@@ -743,7 +955,8 @@ test_dpdk_lifecycle_and_window(const char *tmp_dir)
 			(const union sb_trace_rec *)((const uint8_t *)tx0_hdr + sizeof(*tx0_hdr));
 		assert(trecs[tx_before].clock_sync.type == SB_REC_CLOCK_SYNC);
 		assert(trecs[tx_before + 1].dpdk_pkt.type == SB_REC_DPDK_TX);
-		assert(trecs[tx_before + 1].dpdk_pkt.flags == SB_DPDK_PKT_F_TCP_PSH);
+		assert(trecs[tx_before + 1].dpdk_pkt.flags == 0U);
+		assert(trecs[tx_before + 1].dpdk_pkt.batch_idx == 0U);
 		assert(trecs[tx_before + 1].dpdk_pkt.cli_ip == 0x0A000001U);
 		assert(trecs[tx_before + 1].dpdk_pkt.srv_ip == 0x0A000002U);
 		assert(trecs[tx_before + 1].dpdk_pkt.cli_port == 50000U);
@@ -797,6 +1010,8 @@ main(void)
 	test_wire_layout();
 	test_ring_bytes_from_env();
 	test_parser();
+	test_parser_fast_slow_parity();
+	test_cpu_cache();
 	test_stop_on_full_ring(tmp_dir);
 	test_dpdk_lifecycle_and_window(tmp_dir);
 

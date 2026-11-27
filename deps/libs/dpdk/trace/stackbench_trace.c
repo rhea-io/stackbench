@@ -106,20 +106,70 @@ sb_getcpu(void)
 }
 
 static inline uint64_t
-sb_read_tsc_and_cpu(uint16_t *cpu_out)
+sb_rdtscp(uint16_t *cpu_out)
 {
 #if !defined(STACKBENCH_TRACE_MOCK_DPDK) && (defined(__x86_64__) || defined(__i386__))
 	uint32_t lo, hi, aux;
 
 	__asm__ __volatile__("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux));
-	if (cpu_out != NULL)
-		*cpu_out = (uint16_t)(aux & 0xFFFU);
+	*cpu_out = (uint16_t)(aux & 0xFFFU);
 	return ((uint64_t)hi << 32) | (uint64_t)lo;
 #else
-	if (cpu_out != NULL)
-		*cpu_out = sb_getcpu();
+	*cpu_out = sb_getcpu();
 	return rte_rdtsc();
 #endif
+}
+
+/*
+ * Per-thread CPU cache. While the calling thread's affinity mask is exactly
+ * the CPU rdtscp reports, a record takes that CPU and a plain rdtsc; any
+ * other thread (unpinned, or a mask of several CPUs) keeps rdtscp. Each
+ * thread re-checks its mask with sched_getaffinity() on its first call after
+ * check_tsc, one clock-sync interval (~50 ms) after the last check, so a
+ * thread re-pinned elsewhere is picked up within one interval.
+ */
+struct sb_cpu_cache {
+	uint64_t check_tsc;
+	uint16_t cpu;
+	uint8_t  pinned;
+};
+
+static __thread struct sb_cpu_cache sb_tls_cpu;
+static uint64_t g_cpu_check_interval_tsc = 1ULL;
+
+static __attribute__((noinline)) uint64_t
+sb_read_tsc_and_cpu_slow(uint16_t *cpu_out)
+{
+	struct sb_cpu_cache *c = &sb_tls_cpu;
+	uint64_t t = sb_rdtscp(cpu_out);
+
+	if (t >= c->check_tsc) {
+		cpu_set_t set;
+
+		c->pinned = (sched_getaffinity(0, sizeof(set), &set) == 0 &&
+			     CPU_COUNT(&set) == 1 && CPU_ISSET(*cpu_out, &set))
+			    ? 1U : 0U;
+		c->cpu = *cpu_out;
+		c->check_tsc = t + __atomic_load_n(&g_cpu_check_interval_tsc,
+						   __ATOMIC_RELAXED);
+	}
+	return t;
+}
+
+static inline uint64_t
+sb_read_tsc_and_cpu(uint16_t *cpu_out)
+{
+	const struct sb_cpu_cache *c = &sb_tls_cpu;
+
+	if (sb_likely(c->pinned)) {
+		uint64_t t = rte_rdtsc();
+
+		if (sb_likely(t < c->check_tsc)) {
+			*cpu_out = c->cpu;
+			return t;
+		}
+	}
+	return sb_read_tsc_and_cpu_slow(cpu_out);
 }
 
 static void
@@ -391,9 +441,9 @@ sb_ring_write(struct sb_ring *r, const union sb_trace_rec *rec)
  * All IP/port/seq fields are returned in host byte order.
  * Returns 1 if valid IPv4 TCP packet, 0 otherwise.
  */
-static int
-sb_parse_eth_ipv4_tcp(const uint8_t *data, uint32_t data_len, uint32_t pkt_len,
-		      struct sb_parsed_tcp *out)
+static __attribute__((noinline)) int
+sb_parse_eth_ipv4_tcp_slow(const uint8_t *data, uint32_t data_len, uint32_t pkt_len,
+			   struct sb_parsed_tcp *out)
 {
 	uint32_t off;
 	uint16_t eth_type;
@@ -467,6 +517,57 @@ sb_parse_eth_ipv4_tcp(const uint8_t *data, uint32_t data_len, uint32_t pkt_len,
 	}
 
 	return 1;
+}
+
+static inline uint16_t
+sb_load_be16(const uint8_t *p)
+{
+	uint16_t v;
+
+	memcpy(&v, p, sizeof(v));
+	return __builtin_bswap16(v);
+}
+
+static inline uint32_t
+sb_load_be32(const uint8_t *p)
+{
+	uint32_t v;
+
+	memcpy(&v, p, sizeof(v));
+	return __builtin_bswap32(v);
+}
+
+/*
+ * sb_parse_eth_ipv4_tcp_slow() with a fast path for the common frame: no VLAN
+ * tag, IPv4 with IHL 5, not a non-first fragment, TCP, the TCP header within
+ * data_len and an IPv4 total length that covers both headers. Such a frame
+ * gets exactly the slow parser's result; any other (tags, IP options, TSO's
+ * total length 0, truncation, rejects) goes to the slow parser.
+ */
+static inline int
+sb_parse_eth_ipv4_tcp(const uint8_t *data, uint32_t data_len, uint32_t pkt_len,
+		      struct sb_parsed_tcp *out)
+{
+	if (sb_likely(data != NULL && data_len >= 54U &&
+		      sb_load_be16(data + 12U) == 0x0800U && data[14] == 0x45U &&
+		      data[23] == 6U &&
+		      (sb_load_be16(data + 20U) & 0x1FFFU) == 0U)) {
+		uint32_t tcp_hdr_len = (uint32_t)(data[46] >> 4) * 4U;
+		uint32_t ip_total_len = sb_load_be16(data + 16U);
+
+		if (sb_likely(tcp_hdr_len >= 20U && 34U + tcp_hdr_len <= data_len &&
+			      ip_total_len >= 20U + tcp_hdr_len)) {
+			out->src_ip = sb_load_be32(data + 26U);
+			out->dst_ip = sb_load_be32(data + 30U);
+			out->src_port = sb_load_be16(data + 34U);
+			out->dst_port = sb_load_be16(data + 36U);
+			out->tcp_seq = sb_load_be32(data + 38U);
+			out->tcp_flags = data[47];
+			out->payload_len = ip_total_len - 20U - tcp_hdr_len;
+			return 1;
+		}
+	}
+	return sb_parse_eth_ipv4_tcp_slow(data, data_len, pkt_len, out);
 }
 
 static void
@@ -703,10 +804,6 @@ sb_dpdk_rx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
 					t0_raw = *RTE_MBUF_DYNFIELD(m, q->ts_off, uint64_t *);
 					flags |= SB_DPDK_PKT_F_T0_HW;
 				}
-				if ((pkt.tcp_flags & RTE_TCP_FIN_FLAG) != 0U)
-					flags |= SB_DPDK_PKT_F_TCP_FIN;
-				if ((pkt.tcp_flags & RTE_TCP_PSH_FLAG) != 0U)
-					flags |= SB_DPDK_PKT_F_TCP_PSH;
 
 				rec->dpdk_pkt.type = SB_REC_DPDK_RX;
 				rec->dpdk_pkt.flags = flags;
@@ -723,7 +820,6 @@ sb_dpdk_rx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
 				rec->dpdk_pkt.port_id = port_id;
 				rec->dpdk_pkt.queue_id = queue_id;
 				rec->dpdk_pkt.batch_len = nb_pkts;
-				rec->dpdk_pkt.batch_idx = i;
 				memset(rec->dpdk_pkt.pad, 0, sizeof(rec->dpdk_pkt.pad));
 
 				sb_ring_commit(&q->ring);
@@ -855,15 +951,8 @@ sb_dpdk_tx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
 			union sb_trace_rec *rec = sb_ring_reserve(&q->ring);
 
 			if (sb_likely(rec != NULL)) {
-				uint8_t flags = 0U;
-
-				if ((pkt.tcp_flags & RTE_TCP_FIN_FLAG) != 0U)
-					flags |= SB_DPDK_PKT_F_TCP_FIN;
-				if ((pkt.tcp_flags & RTE_TCP_PSH_FLAG) != 0U)
-					flags |= SB_DPDK_PKT_F_TCP_PSH;
-
 				rec->dpdk_pkt.type = SB_REC_DPDK_TX;
-				rec->dpdk_pkt.flags = flags;
+				rec->dpdk_pkt.flags = 0U;
 				rec->dpdk_pkt.cpu = cpu;
 				rec->dpdk_pkt.tid = tid;
 				rec->dpdk_pkt.rdtsc = t6;
@@ -877,7 +966,6 @@ sb_dpdk_tx_cb(uint16_t port_id, uint16_t queue_id, struct rte_mbuf *pkts[],
 				rec->dpdk_pkt.port_id = port_id;
 				rec->dpdk_pkt.queue_id = queue_id;
 				rec->dpdk_pkt.batch_len = nb_pkts;
-				rec->dpdk_pkt.batch_idx = i;
 				memset(rec->dpdk_pkt.pad, 0, sizeof(rec->dpdk_pkt.pad));
 
 				sb_ring_commit(&q->ring);
@@ -1027,6 +1115,7 @@ stackbench_trace_on_start(uint16_t port_id)
 
 	tsc_hz = rte_get_tsc_hz();
 	sync_interval_tsc = (tsc_hz >= 20ULL) ? (tsc_hz / 20ULL) : 1ULL;
+	__atomic_store_n(&g_cpu_check_interval_tsc, sync_interval_tsc, __ATOMIC_RELAXED);
 	ring_bytes = sb_ring_bytes_from_env();
 	pid = (uint32_t)getpid();
 	tid = sb_gettid_cached();
