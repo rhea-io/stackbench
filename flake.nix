@@ -103,6 +103,46 @@
             benchmarks-trace = {
               masstree = masstree-trace;
             };
+            # ntcp's Release shim with line tables and inline info, unstripped, for perf's
+            # srcline/annotate views of its fat-LTO hot path; the code is Release's. Overrides
+            # here: an option in stacks/ntcp, socket-mux or masstree would change their sources
+            # (cleanSource ./.), and with them every default build.
+            ntcpSymbols = ntcpStack // {
+              makeNtcp = options:
+                let shim = ntcpStack.makeNtcp options; in
+                assert pkgs.lib.assertMsg (build_type == "Release" && shim.CARGO_PROFILE_RELEASE_DEBUG == "0" && !(shim ? RUSTFLAGS))
+                  "benchmarks-symbols: ntcp's line tables are for Release only";
+                shim.overrideAttrs (old: {
+                  # Not the profile's debug level: Cargo hashes that into -C metadata (crate
+                  # disambiguators, so symbol names and the fat-LTO object's function order)
+                  # and sets DEBUG, for which cc-rs builds ntcp-io-dpdk's shim.c with frame
+                  # pointers. RUSTFLAGS reach the target's crates only and stay out of the hash;
+                  # the status file's "build" still reports Cargo's profile (debug false).
+                  # They replace the target's rustflags of cargoSetupHook's config: its own first.
+                  RUSTFLAGS = "-C target-feature=-crt-static -C debuginfo=line-tables-only";
+                  dontStrip = true;
+                  postBuild = old.postBuild + ''
+                    $AR p "$archive" "$(cat rust-objects)" > lto.o
+                    $READELF -S -W lto.o | grep -q ' \.debug_info ' || { echo "the fat-LTO object has no debug info" >&2; exit 1; }
+                    rm lto.o
+                  '';
+                  passthru = old.passthru // {
+                    stackbenchBuild = old.passthru.stackbenchBuild // {
+                      debug = true;
+                      source = old.passthru.stackbenchBuild.source + ", overridden: RUSTFLAGS=-C target-feature=-crt-static -C debuginfo=line-tables-only, unstripped (flake.nix benchmarks-symbols)";
+                    };
+                  };
+                });
+            };
+            socket-mux-symbols = import ./frameworks/socket-mux {
+              inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor build_type;
+              ntcp = ntcpSymbols;
+            };
+            masstree-symbols = import ./benchmarks/masstree { inherit pkgs libs evalsync build_type; socket-mux = socket-mux-symbols; };
+            benchmarks-symbols = {
+              # mtd keeps the shim's DWARF.
+              masstree.ntcp = masstree-symbols.ntcp.overrideAttrs { dontStrip = true; };
+            };
             h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux build_type; };
             spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux build_type; };
             memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync libevent-mux build_type; };
@@ -124,7 +164,7 @@
             ntcpBuild = ntcpStack.makeBuild { inherit build_type; };
           in
           {
-            inherit tests benchmarks-trace;
+            inherit tests benchmarks-trace benchmarks-symbols;
 
             stacks = {
               gvisor = stackOf gvisor.makeGvisor;
@@ -208,7 +248,7 @@
       {
         # Use legacyPackages for nested structure (nix build .#stacks.ix, etc.)
         legacyPackages = {
-          inherit (release) stacks frameworks tests benchmarks benchmarks-trace;
+          inherit (release) stacks frameworks tests benchmarks benchmarks-trace benchmarks-symbols;
 
           tools = {
             latency-trace = release.tests.traceTools;
