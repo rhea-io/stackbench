@@ -7,6 +7,10 @@
 
     # ntcp's source, Rust toolchain and DPDK recipe, with ntcp's own nixpkgs.
     ntcp.url = "github:minhuw/ntcp/34725777c8d8a8393a9a79e86cb714fa2f3f2113";
+    # Other ntcp revs' sources, for benchmarks-ntcpfix-<arm> alone (flake.nix ntcpArms):
+    # ntcp master and its perf/tx-reclaim fix.
+    ntcp-base = { url = "github:minhuw/ntcp/18c1f4772f5a1aa89fc2f5a98bcc5adbafb59b71"; flake = false; };
+    ntcp-reclaim = { url = "github:minhuw/ntcp/ce468c7c4aac8a03b7f4e1d83e5c4b48a5feefaf"; flake = false; };
 
     # Python packaging
     pyproject-nix = {
@@ -33,7 +37,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, flake-utils, ntcp, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
+  outputs = { self, nixpkgs, flake-utils, ntcp, ntcp-base, ntcp-reclaim, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
@@ -143,6 +147,45 @@
               # mtd keeps the shim's DWARF.
               masstree.ntcp = masstree-symbols.ntcp.overrideAttrs { dontStrip = true; };
             };
+            # benchmarks-ntcpfix-<arm>: the masstree ntcp with ntcp's crates from the arm's
+            # source, an A/B between ntcp revs; DPDK and the Rust toolchain stay the pinned
+            # ntcp input's. Overrides, as benchmarks-symbols: the shim's Cargo.toml and
+            # Cargo.lock name the arm's rev in place of the pinned one.
+            ntcpArms = { base = ntcp-base; reclaim = ntcp-reclaim; };
+            ntcpAt = src:
+              let
+                pinned = ntcp.rev;
+                lock = builtins.readFile ./stacks/ntcp/Cargo.lock;
+                ntcpPkgs = ntcp.inputs.nixpkgs.legacyPackages.${system};
+              in
+              assert pkgs.lib.assertMsg (pkgs.lib.hasInfix pinned lock && pkgs.lib.hasInfix pinned (builtins.readFile ./stacks/ntcp/Cargo.toml))
+                "benchmarks-ntcpfix: stacks/ntcp does not pin the ntcp input's rev";
+              ntcpStack // {
+                makeNtcp = options: (ntcpStack.makeNtcp options).overrideAttrs (old: {
+                  cargoDeps = (pkgs.makeRustPlatform { inherit (ntcpPkgs) rustc cargo; }).importCargoLock {
+                    lockFileContents = builtins.replaceStrings [ pinned ] [ src.rev ] lock;
+                    outputHashes = { "ntcp-native-0.0.1" = src.narHash; };
+                  };
+                  postPatch = (old.postPatch or "") + ''
+                    substituteInPlace Cargo.toml Cargo.lock --replace-fail ${pinned} ${src.rev}
+                  '';
+                  passthru = old.passthru // {
+                    stackbenchBuild = old.passthru.stackbenchBuild // {
+                      source = old.passthru.stackbenchBuild.source + ", overridden: ntcp crates at ${src.rev} (flake.nix benchmarks-ntcpfix)";
+                    };
+                  };
+                });
+              };
+            benchmarks-ntcpfix = builtins.mapAttrs
+              (_: src:
+                let
+                  socket-mux-at = import ./frameworks/socket-mux {
+                    inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor build_type;
+                    ntcp = ntcpAt src;
+                  };
+                in
+                { masstree.ntcp = (import ./benchmarks/masstree { inherit pkgs libs evalsync build_type; socket-mux = socket-mux-at; }).ntcp; })
+              ntcpArms;
             h2o = import ./benchmarks/h2o { inherit pkgs libs evalsync socket-mux build_type; };
             spdk = import ./benchmarks/spdk { inherit pkgs libs evalsync socket-mux build_type; };
             memcached = import ./benchmarks/memcached { inherit pkgs libs evalsync libevent-mux build_type; };
@@ -164,7 +207,7 @@
             ntcpBuild = ntcpStack.makeBuild { inherit build_type; };
           in
           {
-            inherit tests benchmarks-trace benchmarks-symbols;
+            inherit tests benchmarks-trace benchmarks-symbols benchmarks-ntcpfix;
 
             stacks = {
               gvisor = stackOf gvisor.makeGvisor;
@@ -263,7 +306,7 @@
           deps = {
             dpdk = libs.dpdk;
           };
-        };
+        } // pkgs.lib.mapAttrs' (arm: pkgs.lib.nameValuePair "benchmarks-ntcpfix-${arm}") release.benchmarks-ntcpfix;
 
         # packages must contain only derivations (for nix flake check)
         packages = {

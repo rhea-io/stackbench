@@ -105,6 +105,40 @@
         "type": "github"
       }
     },
+    "ntcp-base": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795770596,
+        "narHash": "sha256-QJIFDKFBD2Bwo2GJjwbBegwB7pL2s7nN5XyqEkMKiOs=",
+        "owner": "minhuw",
+        "repo": "ntcp",
+        "rev": "18c1f4772f5a1aa89fc2f5a98bcc5adbafb59b71",
+        "type": "github"
+      },
+      "original": {
+        "owner": "minhuw",
+        "repo": "ntcp",
+        "rev": "18c1f4772f5a1aa89fc2f5a98bcc5adbafb59b71",
+        "type": "github"
+      }
+    },
+    "ntcp-reclaim": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795899490,
+        "narHash": "sha256-ay9IbiC8p4OPmk+1fKYyJTK1xBNgTm6hgs61209Mx30=",
+        "owner": "minhuw",
+        "repo": "ntcp",
+        "rev": "ce468c7c4aac8a03b7f4e1d83e5c4b48a5feefaf",
+        "type": "github"
+      },
+      "original": {
+        "owner": "minhuw",
+        "repo": "ntcp",
+        "rev": "ce468c7c4aac8a03b7f4e1d83e5c4b48a5feefaf",
+        "type": "github"
+      }
+    },
     "packetdrill": {
       "flake": false,
       "locked": {
@@ -173,6 +207,8 @@
         "flake-utils": "flake-utils",
         "nixpkgs": "nixpkgs",
         "ntcp": "ntcp",
+        "ntcp-base": "ntcp-base",
+        "ntcp-reclaim": "ntcp-reclaim",
         "pyproject-build-systems": "pyproject-build-systems",
         "pyproject-nix": "pyproject-nix",
         "uv2nix": "uv2nix",
