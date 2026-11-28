@@ -8,9 +8,10 @@
     # ntcp's source, Rust toolchain and DPDK recipe, with ntcp's own nixpkgs.
     ntcp.url = "github:minhuw/ntcp/34725777c8d8a8393a9a79e86cb714fa2f3f2113";
     # Other ntcp revs' sources, for benchmarks-ntcpfix-<arm> alone (flake.nix ntcpArms):
-    # ntcp master and its perf/tx-reclaim fix.
+    # ntcp master, its perf/tx-reclaim fix and perf/tx-burst on top of that.
     ntcp-base = { url = "github:minhuw/ntcp/18c1f4772f5a1aa89fc2f5a98bcc5adbafb59b71"; flake = false; };
     ntcp-reclaim = { url = "github:minhuw/ntcp/ce468c7c4aac8a03b7f4e1d83e5c4b48a5feefaf"; flake = false; };
+    ntcp-burst = { url = "github:minhuw/ntcp/61caf29aaa70d3855d84ceaa8863b595af0f2f99"; flake = false; };
 
     # Python packaging
     pyproject-nix = {
@@ -37,7 +38,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, flake-utils, ntcp, ntcp-base, ntcp-reclaim, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
+  outputs = { self, nixpkgs, flake-utils, ntcp, ntcp-base, ntcp-reclaim, ntcp-burst, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
@@ -151,7 +152,7 @@
             # source, an A/B between ntcp revs; DPDK and the Rust toolchain stay the pinned
             # ntcp input's. Overrides, as benchmarks-symbols: the shim's Cargo.toml and
             # Cargo.lock name the arm's rev in place of the pinned one.
-            ntcpArms = { base = ntcp-base; reclaim = ntcp-reclaim; };
+            ntcpArms = { base = ntcp-base; reclaim = ntcp-reclaim; burst = ntcp-burst; };
             ntcpAt = src:
               let
                 pinned = ntcp.rev;

@@ -122,6 +122,23 @@
         "type": "github"
       }
     },
+    "ntcp-burst": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795901189,
+        "narHash": "sha256-0Nn9/JMKnICMcxEl00s8+nEKLCVtVMpQ6lPCD5BJONw=",
+        "owner": "minhuw",
+        "repo": "ntcp",
+        "rev": "61caf29aaa70d3855d84ceaa8863b595af0f2f99",
+        "type": "github"
+      },
+      "original": {
+        "owner": "minhuw",
+        "repo": "ntcp",
+        "rev": "61caf29aaa70d3855d84ceaa8863b595af0f2f99",
+        "type": "github"
+      }
+    },
     "ntcp-reclaim": {
       "flake": false,
       "locked": {
@@ -208,6 +225,7 @@
         "nixpkgs": "nixpkgs",
         "ntcp": "ntcp",
         "ntcp-base": "ntcp-base",
+        "ntcp-burst": "ntcp-burst",
         "ntcp-reclaim": "ntcp-reclaim",
         "pyproject-build-systems": "pyproject-build-systems",
         "pyproject-nix": "pyproject-nix",
