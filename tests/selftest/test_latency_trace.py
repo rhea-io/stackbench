@@ -4341,6 +4341,263 @@ class LatencyTraceTest(unittest.TestCase):
         if join_bin is None:
             self.skipTest("stackbench-trace-join not found: C joiner parity not checked")
 
+    def assert_k2_ring_versions(self, tdir: Path, mux_ring: str) -> None:
+        """K2 keeps the kernel rings at version 1 (ktrace, eBPF) and writes the socket-mux ring in the
+        format of the run: version 2 under CompactRingTest."""
+        version = lambda name: struct.unpack_from("<II", (tdir / name).read_bytes())[1]
+        self.assertEqual(version("ktrace_600.ring"), join.SB_RING_VERSION)
+        self.assertEqual(version("ebpf_600.ring"), join.SB_RING_VERSION)
+        self.assertEqual(version(mux_ring), join.SB_RING_VERSION_COMPACT if COMPACT_RINGS else join.SB_RING_VERSION)
+
+    def test_28_linux_k2_mixed_rings_and_c_parity(self) -> None:
+        """Linux K2: the in-kernel tracer ring (version 1, TSC: RX/TX, irq/softirq spans), the eBPF ring
+        (version 1, ns: the ISNs and sched_switch) and the socket-mux ring (version 2 under
+        CompactRingTest) join into one request with no clamp and exact C-vs-Python parity. A sched_switch
+        to another tgid during app exec adds its 600 ns to test_25's 2300 ns preempt_direct; without the
+        eBPF sched records (negative control) it does not."""
+        mono_base = 21_000_000_000
+        mono_end = mono_base + 50_000_000
+        tsc = lambda m: 2 * m
+        cli_ip, srv_ip, srv_port, cli_port = 0x0A000002, 0x0A000001, 11211, 44100
+        req_len, resp_len, tid, tgid, cpu, ext_tid = 64, 32, 501, 500, 4, 9999
+        t1 = mono_base + 1_000_000
+        t2 = t1 + 4_000
+        t3 = t2 + 6_000
+        t4_en = t3 + 1_000
+        t4_ex = t4_en + 2_000
+        t5_en = t4_ex + 5_000
+        t5_ex = t5_en + 2_000
+        t6 = t5_ex + 3_000
+
+        def build(tdir: Path, *, sched: bool = True) -> None:
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+            (tdir / "ebpf_meta.json").write_text(
+                json.dumps({"mode": "linux", "driver_name": "mlx5_core", "hw_rx_ts": False, "sw_rx_ts": False,
+                            "mono_minus_realtime_ns": 0, "phc_sync": [], "ktrace": {"windows": 1, "dropped": 0},
+                            "ktrace_flags": join.SB_KTRACE_F_RX_TSC}),
+                encoding="utf-8",
+            )
+            write_ring_file(
+                tdir / "mux_500_w0.ring", kind=join.SB_RING_MUX, pid=tgid, tid=tid, port_or_worker=0,
+                queue_id=0, hw_rx_ts=False, driver_name="linux",
+                records=[
+                    rec_clock_sync(flags=0, cpu=cpu, tid=tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base,
+                                   rdtsc_mid=tsc(mono_base)),
+                    rec_mux_req(cpu=cpu, tid=tid, t5_send_exit=tsc(t5_ex), dt3_epoll_ret=tsc(t5_ex) - tsc(t3),
+                                dt4_recv_enter=tsc(t5_ex) - tsc(t4_en), dt4_recv_exit=tsc(t5_ex) - tsc(t4_ex),
+                                dt5_send_enter=tsc(t5_ex) - tsc(t5_en), cli_ip=cli_ip, srv_ip=srv_ip,
+                                cli_port=cli_port, srv_port=srv_port, rx_bytes_end=req_len, tx_bytes_end=resp_len,
+                                rx_len=req_len, tx_len=resp_len, worker_id=0, has_t3=True),
+                    rec_clock_sync(flags=0, cpu=cpu, tid=tid, rdtsc_lo=tsc(mono_end), mono_ns=mono_end,
+                                   rdtsc_mid=tsc(mono_end)),
+                ],
+            )
+            ebpf_recs = [
+                rec_conn_isn(direction=0, cpu=cpu, tid=tid, ts=mono_base + 100, cli_ip=cli_ip, srv_ip=srv_ip,
+                             cli_port=cli_port, srv_port=srv_port, first_data_seq=1000),
+                rec_conn_isn(direction=1, cpu=cpu, tid=tid, ts=mono_base + 100, cli_ip=cli_ip, srv_ip=srv_ip,
+                             cli_port=cli_port, srv_port=srv_port, first_data_seq=2000),
+            ]
+            if sched:
+                # Worker (tgid 500) preempted by a runnable task of another tgid for 600 ns of app exec.
+                ebpf_recs += [
+                    rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=tid, mono_ns=t4_ex + 4_000,
+                                   prev_pid=tid, next_pid=ext_tid, prev_state=0, prev_tgid=tgid, next_tgid=ext_tid),
+                    rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=ext_tid, mono_ns=t4_ex + 4_600,
+                                   prev_pid=ext_tid, next_pid=tid, prev_state=0, prev_tgid=ext_tid, next_tgid=tgid),
+                ]
+            write_ring_file(
+                tdir / "ebpf_600.ring", kind=join.SB_RING_EBPF, pid=600, tid=600, port_or_worker=0, queue_id=0,
+                hw_rx_ts=False, driver_name="mlx5_core", records=ebpf_recs,
+            )
+            rx_flags = join.SB_EBPF_FLAG_HAS_T1_SW | join.SB_EBPF_FLAG_T1_TSC
+            write_ring_file(
+                tdir / "ktrace_600.ring", kind=join.SB_RING_KTRACE, pid=600, tid=600, port_or_worker=0,
+                queue_id=0, hw_rx_ts=False, driver_name="mlx5_core", clock_domain=join.SB_RING_CLOCK_TSC,
+                records=[
+                    rec_clock_sync(flags=0, cpu=8, tid=600, rdtsc_lo=tsc(mono_base + 1_000),
+                                   mono_ns=mono_base + 1_000, rdtsc_mid=tsc(mono_base + 1_000)),
+                    rec_ebpf_pkt(is_rx=True, flags=rx_flags, cpu=cpu, tid=0, t2_or_t6_mono_ns=tsc(t2),
+                                 t0_hwtstamp_ns=0, t1_skb_tstamp_ns=tsc(t1), cli_ip=cli_ip, srv_ip=srv_ip,
+                                 cli_port=cli_port, srv_port=srv_port, tcp_seq=1000, payload_len=req_len),
+                    rec_ebpf_pkt(is_rx=False, flags=0, cpu=cpu, tid=tid, t2_or_t6_mono_ns=tsc(t6),
+                                 t0_hwtstamp_ns=0, t1_skb_tstamp_ns=0, cli_ip=cli_ip, srv_ip=srv_ip,
+                                 cli_port=cli_port, srv_port=srv_port, tcp_seq=2000, payload_len=resp_len),
+                    rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_SPAN, cpu=cpu, tid=0, mono_ns=tsc(t1 + 2500),
+                                   prev_pid=join.LINUX_NET_RX_SOFTIRQ, prev_state=tsc(t1 + 500)),
+                    rec_ebpf_sched(subtype=join.SB_SCHED_IRQ_SPAN, cpu=cpu, tid=0, mono_ns=tsc(t4_ex + 2500),
+                                   prev_pid=42, prev_state=tsc(t4_ex + 1000)),
+                    rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_SPAN, cpu=cpu, tid=0, mono_ns=tsc(t4_ex + 3800),
+                                   prev_pid=1, prev_state=tsc(t4_ex + 3000)),
+                    rec_clock_sync(flags=0, cpu=8, tid=600, rdtsc_lo=tsc(mono_end - 1_000),
+                                   mono_ns=mono_end - 1_000, rdtsc_mid=tsc(mono_end - 1_000)),
+                ],
+            )
+
+        join_bin = _find_trace_tool("stackbench-trace-join")
+        for sched, preempt in ((True, 2300 + 600), (False, 2300)):
+            with tempfile.TemporaryDirectory(prefix="sb_trace_t28_") as tmp:
+                tdir = Path(tmp)
+                build(tdir, sched=sched)
+                self.assert_k2_ring_versions(tdir, "mux_500_w0.ring")
+                report = join.join_trace(tdir, stack="linux", waterfalls_k=5)
+                validate_report_schema(self, report)
+                meta = report["metadata"]
+                self.assertEqual(meta["matched_requests"], 1)
+                self.assertEqual(meta["unmatched_mux_requests"], 0)
+                self.assertEqual(meta["conservation_max_err_ns"], 0)
+                self.assertEqual(meta["monotonic_clamp_count"], 0)
+                self.assertEqual(meta["monotonic_clamps_by_stage"], {})
+                self.assertEqual(meta["t1_sw_matched_count"], 1)
+                self.assertEqual(meta["ktrace_records_by_type"],
+                                 {"clock_sync": 2, "rx": 1, "tx": 1, "irq_span": 1, "softirq_span": 2})
+                self.assertEqual(meta["ebpf_records_by_type"],
+                                 {"conn_isn": 2, "ebpf_rx": 0, "ebpf_tx": 0, "ebpf_sched": 2 if sched else 0})
+                wf = report["waterfalls"][0]
+                self.assertEqual(wf["total_ns"], t6 - t1)
+                self.assertEqual(wf["stages_ns"]["t1_to_t2"], t2 - t1)
+                self.assertEqual(wf["stages_ns"]["t5_exit_to_t6"], t6 - t5_ex)
+                self.assertEqual(wf["buckets_ns"]["preempt_direct"], preempt)
+                self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
+                if join_bin is not None:
+                    res = subprocess.run([join_bin, "--trace-dir", str(tdir), "--stack", "linux",
+                                          "--out", str(tdir / "c_report.json")], capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(json.loads((tdir / "c_report.json").read_text(encoding="utf-8")), report)
+        if join_bin is None:
+            self.skipTest("stackbench-trace-join not found: C joiner parity not checked")
+
+    def test_29_afpacket_k2_mixed_rings_and_c_parity(self) -> None:
+        """gVisor afpacket K2: the in-kernel tracer ring (version 1, TSC, SB_KTRACE_F_NETIF_RX: the
+        netif_receive_skb RX record, TX, softirq spans), the eBPF ring (version 1, ns: the ISNs and
+        sched_switch) and the socket-mux ring (version 2 under CompactRingTest) join as test_27, with no
+        clamp and exact C-vs-Python parity. A sched_switch to another tgid during app exec adds its 500 ns
+        to test_27's 800 ns preempt_direct; one to a thread of the same tgid (a Go M thread) adds
+        nothing; without the eBPF sched records (negative control) it stays 800 ns."""
+        mono_base = 98_000_000_000
+        mono_end = mono_base + 50_000_000
+        tsc = lambda m: 2 * m
+        cli, srv = ip4("10.98.0.2"), ip4("10.98.0.1")
+        cport, sport = 57300, 2117
+        cli_isn, srv_isn = 310_000, 410_000
+        gvisor_pid, worker_tid, go_tx_tid, ext_tid, cpu = 8100, 8102, 8110, 9999, 3
+        t1 = mono_base + 5_000_000
+        t2 = t1 + 500
+        t3 = t2 + 2_000
+        t4e = t3 + 150
+        t4x = t4e + 600
+        t5e = t4x + 2_500
+        t5x = t5e + 500
+        t6 = t5x + 400
+        rx_flags = join.SB_EBPF_FLAG_HAS_T1_SW | join.SB_EBPF_FLAG_T1_TSC
+
+        def build(tdir: Path, *, sched: bool = True) -> None:
+            write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_end)
+            meta = {"mode": "afpacket", "pid": 600, "iface": "enp3s0f0", "driver_name": "iavf", "hw_rx_ts": False,
+                    "sw_rx_ts": False, "mono_minus_realtime_ns": 0, "phc_sync": [],
+                    "ktrace": {"windows": 1, "dropped": 0},
+                    "ktrace_flags": join.SB_KTRACE_F_RX_TSC | join.SB_KTRACE_F_NETIF_RX}
+            (tdir / "ebpf_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            pkt = dict(cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, t0_hwtstamp_ns=0)
+            ebpf_recs = [
+                rec_conn_isn(direction=join.SB_CONN_ISN_CLI_SYN, cpu=cpu, tid=0, ts=mono_base + 100, cli_ip=cli,
+                             srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=cli_isn),
+                rec_conn_isn(direction=join.SB_CONN_ISN_SRV_SYNACK, cpu=cpu, tid=go_tx_tid, ts=mono_base + 200,
+                             cli_ip=cli, srv_ip=srv, cli_port=cport, srv_port=sport, first_data_seq=srv_isn),
+            ]
+            if sched:
+                ebpf_recs += [
+                    # The worker switches to a Go M thread of its own tgid: not preemption.
+                    rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=worker_tid, mono_ns=t4x + 1_200,
+                                   prev_pid=worker_tid, next_pid=go_tx_tid, prev_state=0, prev_tgid=gvisor_pid,
+                                   next_tgid=gvisor_pid),
+                    rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=go_tx_tid, mono_ns=t4x + 1_400,
+                                   prev_pid=go_tx_tid, next_pid=worker_tid, prev_state=0, prev_tgid=gvisor_pid,
+                                   next_tgid=gvisor_pid),
+                    # Preempted by a runnable task of another tgid for 500 ns.
+                    rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=worker_tid, mono_ns=t4x + 1_600,
+                                   prev_pid=worker_tid, next_pid=ext_tid, prev_state=0, prev_tgid=gvisor_pid,
+                                   next_tgid=ext_tid),
+                    rec_ebpf_sched(subtype=join.SB_SCHED_SWITCH, cpu=cpu, tid=ext_tid, mono_ns=t4x + 2_100,
+                                   prev_pid=ext_tid, next_pid=worker_tid, prev_state=0, prev_tgid=ext_tid,
+                                   next_tgid=gvisor_pid),
+                ]
+            tx = dict(is_rx=False, flags=0, cpu=cpu, tid=go_tx_tid, t1_skb_tstamp_ns=0, tcp_seq=srv_isn,
+                      payload_len=80, **pkt)
+            kt_recs = [
+                rec_clock_sync(flags=0, cpu=8, tid=600, rdtsc_lo=tsc(mono_base + 1_000), mono_ns=mono_base + 1_000,
+                               rdtsc_mid=tsc(mono_base + 1_000)),
+                # Own NET_RX_SOFTIRQ wraps [t1 - 200, t2 + 600): own delivery up to t3, as test_27.
+                rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_SPAN, cpu=cpu, tid=0, mono_ns=tsc(t2 + 600),
+                               prev_pid=join.LINUX_NET_RX_SOFTIRQ, prev_state=tsc(t1 - 200)),
+                rec_ebpf_pkt(is_rx=True, flags=rx_flags, cpu=cpu, tid=0, t2_or_t6_mono_ns=tsc(t2),
+                             t1_skb_tstamp_ns=tsc(t1), tcp_seq=cli_isn, payload_len=64, **pkt),
+                # A second NET_RX_SOFTIRQ during [T4_exit, T5_enter) (800 ns) is preempt_direct.
+                rec_ebpf_sched(subtype=join.SB_SCHED_SOFTIRQ_SPAN, cpu=cpu, tid=worker_tid, mono_ns=tsc(t4x + 1_100),
+                               prev_pid=join.LINUX_NET_RX_SOFTIRQ, prev_state=tsc(t4x + 300)),
+                rec_ebpf_pkt(t2_or_t6_mono_ns=tsc(t6), **tx),
+                rec_clock_sync(flags=0, cpu=8, tid=600, rdtsc_lo=tsc(mono_end - 1_000), mono_ns=mono_end - 1_000,
+                               rdtsc_mid=tsc(mono_end - 1_000)),
+            ]
+            mux_recs = [
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base,
+                               rdtsc_mid=tsc(mono_base)),
+                rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_ENTER, cpu=cpu,
+                              ts=tsc(t1 - 3_000), tid=worker_tid, port_or_worker=0),
+                rec_idle_edge(layer=join.SB_IDLE_LAYER_MUX_EPOLL, state=join.SB_IDLE_STATE_EXIT, cpu=cpu,
+                              ts=tsc(t3), tid=worker_tid, port_or_worker=0),
+                rec_mux_req(cpu=cpu, tid=worker_tid, t5_send_exit=tsc(t5x), dt3_epoll_ret=tsc(t5x) - tsc(t3),
+                            dt4_recv_enter=tsc(t5x) - tsc(t4e), dt4_recv_exit=tsc(t5x) - tsc(t4x),
+                            dt5_send_enter=tsc(t5x) - tsc(t5e), cli_ip=cli, srv_ip=srv, cli_port=cport,
+                            srv_port=sport, rx_bytes_end=64, tx_bytes_end=80, rx_len=64, tx_len=80,
+                            worker_id=0, has_t3=True),
+                rec_clock_sync(flags=0, cpu=cpu, tid=worker_tid, rdtsc_lo=tsc(mono_end), mono_ns=mono_end,
+                               rdtsc_mid=tsc(mono_end)),
+            ]
+            write_ring_file(tdir / "ebpf_600.ring", kind=join.SB_RING_EBPF, pid=600, tid=600, port_or_worker=0,
+                            queue_id=0, hw_rx_ts=False, driver_name="iavf", records=ebpf_recs)
+            write_ring_file(tdir / "ktrace_600.ring", kind=join.SB_RING_KTRACE, pid=600, tid=600,
+                            port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="iavf",
+                            clock_domain=join.SB_RING_CLOCK_TSC, records=kt_recs)
+            write_ring_file(tdir / "mux_8100_w0.ring", kind=join.SB_RING_MUX, pid=gvisor_pid, tid=worker_tid,
+                            port_or_worker=0, queue_id=0, hw_rx_ts=False, driver_name="gvisor", records=mux_recs)
+
+        join_bin = _find_trace_tool("stackbench-trace-join")
+        for sched, preempt in ((True, 800 + 500), (False, 800)):
+            with tempfile.TemporaryDirectory(prefix="sb_trace_t29_") as tmp:
+                tdir = Path(tmp)
+                build(tdir, sched=sched)
+                self.assert_k2_ring_versions(tdir, "mux_8100_w0.ring")
+                report = join.join_trace(tdir, stack="gvisor", waterfalls_k=5)
+                validate_report_schema(self, report)
+                meta = report["metadata"]
+                self.assertEqual(meta["matched_requests"], 1)
+                self.assertEqual(meta["unmatched_mux_requests"], 0)
+                self.assertEqual(meta["conservation_max_err_ns"], 0)
+                self.assertEqual(meta["monotonic_clamp_count"], 0)
+                self.assertEqual(meta["monotonic_clamps_by_stage"], {})
+                self.assertEqual(meta["t1_sw_matched_count"], 1)
+                self.assertEqual(meta["ktrace_records_by_type"],
+                                 {"clock_sync": 2, "rx": 1, "tx": 1, "irq_span": 0, "softirq_span": 2})
+                self.assertEqual(meta["ebpf_records_by_type"],
+                                 {"conn_isn": 2, "ebpf_rx": 0, "ebpf_tx": 0, "ebpf_sched": 4 if sched else 0})
+                wf = report["waterfalls"][0]
+                self.assertEqual(wf["total_ns"], t6 - t1)
+                self.assertEqual(wf["stages_ns"]["t1_to_t2"], t2 - t1)
+                self.assertEqual(wf["buckets_ns"]["preempt_direct"], preempt)
+                self.assertEqual(wf["buckets_ns"]["preempt_indirect"], 0)
+                self.assertEqual(wf["buckets_ns"]["exec"], (t2 - t1) + (t5x - t4e) - preempt)
+                self.assertEqual(wf["buckets_ns"]["notify_sync"], t4e - t2)
+                self.assertEqual(wf["buckets_ns"]["queue"], t6 - t5x)
+                self.assertEqual(sum(wf["buckets_ns"].values()), t6 - t1)
+                if join_bin is not None:
+                    res = subprocess.run([join_bin, "--trace-dir", str(tdir), "--stack", "gvisor",
+                                          "--out", str(tdir / "c_report.json")], capture_output=True, text=True)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertEqual(json.loads((tdir / "c_report.json").read_text(encoding="utf-8")), report)
+        if join_bin is None:
+            self.skipTest("stackbench-trace-join not found: C joiner parity not checked")
+
 
 class TestLatencyTraceHarnessIntegration(unittest.TestCase):
     """Offline tests for Phase 1D wiring: plan/root_requests, bare.check_timestamps,
