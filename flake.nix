@@ -8,10 +8,12 @@
     # ntcp's source, Rust toolchain and DPDK recipe, with ntcp's own nixpkgs.
     ntcp.url = "github:minhuw/ntcp/34725777c8d8a8393a9a79e86cb714fa2f3f2113";
     # Other ntcp revs' sources, for benchmarks-ntcpfix-<arm> alone (flake.nix ntcpArms):
-    # ntcp master, its perf/tx-reclaim fix and perf/tx-burst on top of that.
+    # ntcp master, its perf/tx-reclaim fix, perf/tx-burst on top of that and
+    # perf/tx-fastpath (Tier A) on top of perf/tx-burst.
     ntcp-base = { url = "github:minhuw/ntcp/18c1f4772f5a1aa89fc2f5a98bcc5adbafb59b71"; flake = false; };
     ntcp-reclaim = { url = "github:minhuw/ntcp/ce468c7c4aac8a03b7f4e1d83e5c4b48a5feefaf"; flake = false; };
     ntcp-burst = { url = "github:minhuw/ntcp/61caf29aaa70d3855d84ceaa8863b595af0f2f99"; flake = false; };
+    ntcp-fastA = { url = "github:minhuw/ntcp/318d1639bb7d77768dba6f2d780288f8c5c80b6f"; flake = false; };
 
     # Python packaging
     pyproject-nix = {
@@ -38,7 +40,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, flake-utils, ntcp, ntcp-base, ntcp-reclaim, ntcp-burst, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
+  outputs = { self, nixpkgs, flake-utils, ntcp, ntcp-base, ntcp-reclaim, ntcp-burst, ntcp-fastA, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
@@ -151,13 +153,24 @@
             # benchmarks-ntcpfix-<arm>: the masstree ntcp with ntcp's crates from the arm's
             # source, an A/B between ntcp revs; DPDK and the Rust toolchain stay the pinned
             # ntcp input's. Overrides, as benchmarks-symbols: the shim's Cargo.toml and
-            # Cargo.lock name the arm's rev in place of the pinned one.
-            ntcpArms = { base = ntcp-base; reclaim = ntcp-reclaim; burst = ntcp-burst; };
-            ntcpAt = src:
+            # Cargo.lock name the arm's rev in place of the pinned one; an arm's `patches`
+            # (stacks/ntcp-relative, kept outside its source) apply to the shim too.
+            ntcpArms = {
+              base.src = ntcp-base;
+              reclaim.src = ntcp-reclaim;
+              burst.src = ntcp-burst;
+              # ntcp's Tier A alone.
+              fastA.src = ntcp-fastA;
+              # Tier A, and the shim skips a level-triggered EPOLLIN listing's poll after a
+              # read that drained the socket (A4).
+              fastA4 = { src = ntcp-fastA; patches = [ ./nix/patches/ntcp-shim-a4.patch ]; };
+            };
+            ntcpAt = { src, patches ? [ ] }:
               let
                 pinned = ntcp.rev;
                 lock = builtins.readFile ./stacks/ntcp/Cargo.lock;
                 ntcpPkgs = ntcp.inputs.nixpkgs.legacyPackages.${system};
+                applied = pkgs.lib.concatMapStrings (p: ", ${baseNameOf p} applied") patches;
               in
               assert pkgs.lib.assertMsg (pkgs.lib.hasInfix pinned lock && pkgs.lib.hasInfix pinned (builtins.readFile ./stacks/ntcp/Cargo.toml))
                 "benchmarks-ntcpfix: stacks/ntcp does not pin the ntcp input's rev";
@@ -172,17 +185,19 @@
                   '';
                   passthru = old.passthru // {
                     stackbenchBuild = old.passthru.stackbenchBuild // {
-                      source = old.passthru.stackbenchBuild.source + ", overridden: ntcp crates at ${src.rev} (flake.nix benchmarks-ntcpfix)";
+                      source = old.passthru.stackbenchBuild.source + ", overridden: ntcp crates at ${src.rev}${applied} (flake.nix benchmarks-ntcpfix)";
                     };
                   };
+                } // pkgs.lib.optionalAttrs (patches != [ ]) {
+                  patches = (old.patches or [ ]) ++ patches;
                 });
               };
             benchmarks-ntcpfix = builtins.mapAttrs
-              (_: src:
+              (_: arm:
                 let
                   socket-mux-at = import ./frameworks/socket-mux {
                     inherit pkgs libs ix mtcp tas caladan seastar iip vpp fstack demikernel gvisor stack-executor build_type;
-                    ntcp = ntcpAt src;
+                    ntcp = ntcpAt arm;
                   };
                 in
                 { masstree.ntcp = (import ./benchmarks/masstree { inherit pkgs libs evalsync build_type; socket-mux = socket-mux-at; }).ntcp; })
