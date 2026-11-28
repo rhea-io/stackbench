@@ -164,6 +164,17 @@ int network_init(unsigned n_threads)
     port_conf.rx_adv_conf.rss_conf.rss_key_len = 0;
   }
 
+  /* ethdev rejects a key whose length differs from the NIC's (i40e: 52). The
+   * key only seeds the NIC's hash; flows are steered through the RETA. */
+  if (port_conf.rx_adv_conf.rss_conf.rss_key != NULL &&
+      eth_devinfo.hash_key_size != sizeof(mlx5_rss_hash_default_key))
+  {
+    fprintf(stderr, "Note: NIC RSS key size %u != %zu, using the PMD default "
+        "key\n", eth_devinfo.hash_key_size, sizeof(mlx5_rss_hash_default_key));
+    port_conf.rx_adv_conf.rss_conf.rss_key = NULL;
+    port_conf.rx_adv_conf.rss_conf.rss_key_len = 0;
+  }
+
   /* mask unsupported RSS hash functions */
   if ((port_conf.rx_adv_conf.rss_conf.rss_hf &
        eth_devinfo.flow_type_rss_offloads) !=
