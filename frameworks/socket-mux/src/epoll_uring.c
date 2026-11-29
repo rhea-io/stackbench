@@ -43,6 +43,7 @@ static inline struct mux_trace_worker *epoll_uring_trace_worker(void) {
 enum uring_trace_op_kind {
     URING_TRACE_RECV = 1,
     URING_TRACE_ACCEPT = 2,
+    URING_TRACE_SEND = 3,
 };
 
 struct uring_trace_op {
@@ -55,7 +56,9 @@ struct uring_trace_op {
     uint32_t next_free;
     uint8_t kind;
     uint8_t reaped;
-    uint8_t pad[22];
+    uint8_t pad[2];
+    uint32_t send_len;  /* URING_TRACE_SEND: the bytes the send hook counted at SQE prep */
+    uint8_t pad2[16];
 };
 
 _Static_assert(sizeof(struct uring_trace_op) == 64,
@@ -104,6 +107,8 @@ static inline struct uring_trace_op *uring_trace_op_from_ptr(struct mux_ring *ri
         return (struct uring_trace_op *)ptr;
     return NULL;
 }
+
+static uint64_t uring_trace_send_untracked;
 
 static inline int uring_trace_resolve_fd(struct mux_ring *ring, int fd, int fixed_file) {
     if (!fixed_file)
@@ -753,8 +758,26 @@ int mux_submit_send(struct mux_ring *ring, int fd, const void *buf, size_t len,
     io_uring_prep_send(sqe, fd, buf, len, flags);
     if (fixed_file)
         sqe->flags |= IOSQE_FIXED_FILE;
-    io_uring_sqe_set_data(sqe, user_data);
 #ifdef MUX_LATENCY_TRACE
+    /* The send hook counts len now; the completion takes back what a short or failed send left unsent
+     * (the application resubmits it, counted again then). */
+    struct uring_trace_op *op = (tw && len > 0 && len <= UINT32_MAX) ? uring_trace_op_alloc(ring) : NULL;
+    if (op) {
+        op->user_data = user_data;
+        op->accept_addr = NULL;
+        op->accept_addrlen = NULL;
+        op->real_fd = uring_trace_resolve_fd(ring, fd, fixed_file);
+        op->listen_fd = -1;
+        op->flags = flags;
+        op->kind = URING_TRACE_SEND;
+        op->send_len = (uint32_t)len;
+        io_uring_sqe_set_data(sqe, op);
+    } else {
+        io_uring_sqe_set_data(sqe, user_data);
+        if (tw && len > 0 && !uring_trace_send_untracked++)
+            fprintf(stderr, "epoll_uring: no trace slot for a send: a short send of it would leave "
+                    "the tracer's TX count %zu bytes high\n", len);
+    }
     if (tw && len > 0) {
         int real_fd = uring_trace_resolve_fd(ring, fd, fixed_file);
         if (real_fd >= 0) {
@@ -762,6 +785,8 @@ int mux_submit_send(struct mux_ring *ring, int fd, const void *buf, size_t len,
         }
         ring->pending_sends++;
     }
+#else
+    io_uring_sqe_set_data(sqe, user_data);
 #endif
     return 0;
 }
@@ -834,6 +859,10 @@ int mux_ring_poll(struct mux_ring *ring, struct mux_cqe *cqes, unsigned max_cqes
                             uint64_t t_reap = mux_trace_rdtsc();
                             mux_trace_on_recv(tw, op->real_fd, cqe->res, t_reap);
                         }
+                    } else if (op->kind == URING_TRACE_SEND) {
+                        if (op->real_fd >= 0 && cqe->res < (int32_t)op->send_len)
+                            mux_trace_on_send_unsent(tw, op->real_fd,
+                                                     op->send_len - (uint32_t)(cqe->res > 0 ? cqe->res : 0));
                     } else if (op->kind == URING_TRACE_ACCEPT) {
                         if (cqe->res >= 0) {
                             struct sockaddr_storage peer_ss, local_ss;
