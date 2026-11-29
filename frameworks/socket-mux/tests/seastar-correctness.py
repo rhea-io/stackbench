@@ -380,6 +380,7 @@ def main():
             subprocess.run(shlex.split(os.environ.get("CXX", "c++")) + ["-std=c++20", "-Wall", "-Wextra",
                             "-Wno-unused-parameter", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                             "-DUSE_SEASTAR", "-DSEASTAR_ASSERT=assert", "-I", str(tests.parent / "src/include"),
+                            "-I", str(tests.parent / "src"),  # the adapter's "mux_trace.h"
                             "-g", str(path), "-o", str(binary)], check=True)
             print(f"{name}: running ASan/UBSan checks", flush=True)
             subprocess.run([str(binary)], check=True)
