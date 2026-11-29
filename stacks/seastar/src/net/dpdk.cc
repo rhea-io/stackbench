@@ -2503,10 +2503,14 @@ dpdk_options::dpdk_options(program_options::option_group* parent_group)
     , hw_fc(*this, "hw-fc",
                 "on",
                 "Enable HW Flow Control (on / off)")
+    , dpdk_allow(*this, "dpdk-allow",
+                {},
+                "The one device EAL probes, EAL's -a value (<pci>[,devargs])")
 #else
     : program_options::option_group(parent_group, "DPDK net options", program_options::unused{})
     , dpdk_port_index(*this, "dpdk-port-index", program_options::unused{})
     , hw_fc(*this, "hw-fc", program_options::unused{})
+    , dpdk_allow(*this, "dpdk-allow", program_options::unused{})
 #endif
 #if 0
     opts.add_options()

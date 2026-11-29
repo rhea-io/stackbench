@@ -4671,7 +4671,11 @@ void smp::configure(const smp_options& smp_opts, const reactor_options& reactor_
         for (auto&& a : allocations) {
             cpus[a.cpu_id] = true;
         }
-        dpdk::eal::init(cpus, reactor_opts._argv0, hugepages_path, native_stack ? bool(native_stack->dpdk_pmd) : false);
+        std::optional<std::string> allow;
+        if (native_stack && native_stack->dpdk_opts.dpdk_allow) {
+            allow = native_stack->dpdk_opts.dpdk_allow.get_value();
+        }
+        dpdk::eal::init(cpus, reactor_opts._argv0, hugepages_path, native_stack ? bool(native_stack->dpdk_pmd) : false, allow);
     }
 #endif
 

@@ -30,7 +30,8 @@ namespace dpdk {
 
 bool eal::initialized = false;
 
-void eal::init(cpuset cpus, const std::string& argv0, const std::optional<std::string>& hugepages_path, bool dpdk_pmd)
+void eal::init(cpuset cpus, const std::string& argv0, const std::optional<std::string>& hugepages_path, bool dpdk_pmd,
+               const std::optional<std::string>& allow)
 {
     if (initialized) {
         return;
@@ -52,6 +53,13 @@ void eal::init(cpuset cpus, const std::string& argv0, const std::optional<std::s
         string2vector("-c"), string2vector(mask_str),
         string2vector("-n"), string2vector("1")
     };
+
+    // Without -a EAL probes every device; a bifurcated mlx5 port takes the
+    // traffic of every port it probes from the kernel.
+    if (allow) {
+        args.push_back(string2vector("-a"));
+        args.push_back(string2vector(allow.value()));
+    }
 
     // If "hugepages" is not provided and DPDK PMD drivers mode is requested -
     // use the default DPDK huge tables configuration.

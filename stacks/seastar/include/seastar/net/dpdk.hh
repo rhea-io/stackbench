@@ -41,6 +41,10 @@ struct dpdk_options : public program_options::option_group {
     ///
     /// Default: \p on.
     program_options::value<std::string> hw_fc;
+    /// \brief The one device EAL probes: EAL's \p -a value (<pci>[,devargs]).
+    ///
+    /// Default: none (EAL probes every device).
+    program_options::value<std::string> dpdk_allow;
 
     /// \cond internal
     dpdk_options(program_options::option_group* parent_group);
