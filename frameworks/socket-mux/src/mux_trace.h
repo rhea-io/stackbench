@@ -200,11 +200,28 @@ static_assert(sizeof(union sb_trace_rec) == 64, "sb_trace_rec must be 64 bytes")
 #define SB_REC2_F_CPU           0x80U /* the record's cpu field is valid */
 #define SB_REC2_F_EXT           0x40U /* DPDK packet: an SB_REC_DPDK_EXT record follows */
 
+/*
+ * Compact ring version 3: the socket-mux ring of a framed worker, one whose
+ * application marks where each request and response ends
+ * (mux_trace_request_end() / mux_trace_response_end()). It holds the version-2
+ * records except SB_REC_MUX_REQ, and one SB_REC_MUX_REQ_FRAMED per request:
+ * the sb_rec2_mux_req layout with rx_bytes_end and tx_bytes_end the exact
+ * stream offsets after the request and after its response; t4 the recv that
+ * returned the request's first byte (enter, and t3 before it) and the one
+ * that returned its last byte (exit); t5 the first send of a response byte
+ * (enter) and the send of its last byte (exit, the anchor). A request whose
+ * stamps the tracer lost (stamp_alloc_fail) has no record and counts in
+ * dropped. A worker whose application never marks a request keeps version 2.
+ */
+#define SB_RING_VERSION_FRAMED  3U
+#define SB_REC_MUX_REQ_FRAMED   13
+
 struct sb_ring2_hdr_tail {    /* sb_ring_header bytes 96..127 (reserved[]) */
     uint32_t clock_domain;    /* reserved[0..3]: SB_RING_CLOCK_* (0 in DPDK and socket-mux rings) */
     uint16_t cpu2;
     uint16_t flags2;
-    uint8_t  reserved[24];
+    uint64_t stamp_alloc_fail; /* version 3: stamps not stored for want of memory (0 in version 2) */
+    uint8_t  reserved[16];
 };
 
 struct sb_rec2_conn_isn {     /* SB_REC_CONN_ISN, 32 B */
@@ -302,12 +319,14 @@ static inline uint32_t sb_rec2_size(uint8_t type)
     case 10: return 24; /* SB_REC_TX_SUBMIT */
     case 11: return 24; /* SB_REC_CONN */
     case 12: return 16; /* SB_REC_DPDK_EXT */
+    case 13: return 40; /* SB_REC_MUX_REQ_FRAMED, version 3 */
     default: return 0;
     }
 }
 
 #ifndef __cplusplus
 _Static_assert(sizeof(struct sb_ring2_hdr_tail) == 32, "sb_ring2_hdr_tail must be 32 bytes");
+_Static_assert(offsetof(struct sb_ring2_hdr_tail, stamp_alloc_fail) == 8, "stamp_alloc_fail at header byte 104");
 _Static_assert(sizeof(struct sb_rec2_conn_isn) == 32, "sb_rec2_conn_isn must be 32 bytes");
 _Static_assert(sizeof(struct sb_rec2_dpdk_pkt) == 32, "sb_rec2_dpdk_pkt must be 32 bytes");
 _Static_assert(sizeof(struct sb_rec2_dpdk_ext) == 16, "sb_rec2_dpdk_ext must be 16 bytes");
@@ -348,7 +367,13 @@ void mux_trace_on_close(struct mux_trace_worker *w, int fd);
 
 void mux_trace_on_recv(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t_enter);
 void mux_trace_on_send(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t_enter);
+/* A send counted by mux_trace_on_send() before it completed left `unsent` bytes unsent (epoll_uring). */
+void mux_trace_on_send_unsent(struct mux_trace_worker *w, int fd, uint64_t unsent);
 void mux_trace_on_tx_submit(struct mux_trace_worker *w, uint64_t enter_ts, uint32_t submitted);
+
+/* The application's framing hooks, also declared in include/socket_mux.h (keep the two in step). */
+void mux_trace_request_end(int fd, uint64_t rx_offset);
+void mux_trace_response_end(int fd, uint64_t tx_offset);
 
 void mux_trace_idle_enter(struct mux_trace_worker *w);
 void mux_trace_idle_exit(struct mux_trace_worker *w);
@@ -405,6 +430,10 @@ static inline void mux_trace_on_recv(struct mux_trace_worker *w, int fd, ssize_t
 static inline void mux_trace_on_send(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t_enter)
 {
     (void)w; (void)fd; (void)n; (void)t_enter;
+}
+static inline void mux_trace_on_send_unsent(struct mux_trace_worker *w, int fd, uint64_t unsent)
+{
+    (void)w; (void)fd; (void)unsent;
 }
 static inline void mux_trace_on_tx_submit(struct mux_trace_worker *w, uint64_t enter_ts, uint32_t submitted)
 {

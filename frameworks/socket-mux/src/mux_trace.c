@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "mux_trace.h"
 
 #ifdef MUX_LATENCY_TRACE
@@ -75,12 +77,51 @@ enum conn_slot_state {
     SLOT_TOMBSTONE = 2,
 };
 
+/*
+ * A framed worker's per-connection stamps (see mux_trace_request_end()): R one
+ * per recv (ts enter, end the RX offset after it, d1 exit - enter, d2 enter -
+ * t3), Q one per request (ts its first recv's enter, end the RX offset after
+ * the request, d1 its last recv's exit - ts, d2 the first recv's d2; ts 0 for
+ * a request that started before its connection's stamps did), S one per send
+ * (ts exit, end the TX offset after it, d1 exit - enter, d2 the CPU). Offsets
+ * are mod 2^32 and compared as signed differences.
+ */
+struct mux_stamp {
+    uint64_t ts;
+    uint32_t end;
+    uint32_t d1;
+    uint32_t d2;
+} __attribute__((packed));
+
+/* A FIFO of stamps; cap is a power of two (0 before the first push), doubled when full. */
+struct mux_stamp_ring {
+    struct mux_stamp *buf;
+    uint32_t head;
+    uint32_t count;
+    uint32_t cap;
+};
+
+struct mux_trace_frames {
+    struct mux_stamp_ring r, q, s;
+    uint32_t q_base;         /* requests below this index have no Q stamp (parsed before the window opened) */
+    uint32_t lost_lo;        /* requests [lost_lo, lost_hi) lost their stamps: no record, counted dropped */
+    uint32_t lost_hi;
+    uint32_t rx_from;        /* every recv of RX bytes from here on has an R stamp, or a lost range */
+    uint32_t tx_from;        /* the same for sends and TX bytes */
+    uint32_t rx_lost_lo;     /* RX bytes [rx_lost_lo, rx_lost_hi) came in recvs whose stamps were lost */
+    uint32_t rx_lost_hi;
+    uint32_t tx_lost_lo;     /* the same for TX bytes and sends */
+    uint32_t tx_lost_hi;
+    uint8_t  rx_lost;        /* the RX lost range is set */
+    uint8_t  tx_lost;
+};
+
 struct mux_trace_conn {
     int      fd;
     uint8_t  state;
     uint8_t  is_listener;
-    uint8_t  has_pending_req;
-    uint8_t  has_t3;
+    uint8_t  has_pending_req; /* unframed worker */
+    uint8_t  has_t3;          /* unframed worker */
     uint32_t cli_ip;
     uint32_t srv_ip;
     uint16_t cli_port;
@@ -88,10 +129,42 @@ struct mux_trace_conn {
     uint32_t conn_id;         /* the CONN record's id, 1.. per worker ring */
     uint64_t rx_bytes_total;
     uint64_t tx_bytes_total;
-    uint64_t t3_epoll_ret;
-    uint64_t t4_recv_enter;
-    uint64_t t4_recv_exit;
+    union {
+        struct {              /* unframed worker: the pending request */
+            uint64_t t3_epoll_ret;
+            uint64_t t4_recv_enter;
+            uint64_t t4_recv_exit;
+        };
+        struct {              /* framed worker */
+            struct mux_trace_frames *fr; /* NULL when its allocation failed: requests counted dropped */
+            uint32_t nreq;    /* requests ended (the next request's index) */
+            uint32_t nresp;   /* responses ended */
+            uint32_t req_end; /* RX offset after the last request */
+            uint32_t resp_end; /* TX offset after the last response */
+        };
+    };
 };
+
+/*
+ * A framed worker's per-connection counters while the window is paused. A paused hook of a framed worker does
+ * not look up its connection: it counts in pcount[fd], a per-worker array indexed by the descriptor, which
+ * grows at accept up to MUX_PCOUNT_MAX entries (a descriptor above counts in its connection, as before). At
+ * every moment one place holds a connection's counters: pcount[fd] while the window is paused and fd is below
+ * pcount_cap, else the connection. Every hook updates that place, and each change of place copies them
+ * (frames_window() when the window opens or closes, pcount_cover() when the array grows, framing_enable()), so
+ * a pause loses no byte, request or response. A descriptor without a connection counts into an entry nothing
+ * reads; accept zeroes the entry.
+ */
+struct mux_fd_counts {
+    uint32_t rx, tx;          /* rx_bytes_total and tx_bytes_total, mod 2^32 */
+    uint32_t nreq, nresp;
+    uint32_t req_end, resp_end;
+};
+#define MUX_PCOUNT_MIN 1024U
+#define MUX_PCOUNT_MAX (1U << 16)
+
+_Static_assert(sizeof(struct mux_stamp) == 20, "mux_stamp must be 20 bytes");
+_Static_assert(sizeof(struct mux_trace_conn) == 64, "mux_trace_conn must be 64 bytes");
 
 struct mux_trace_worker {
     uint32_t              worker_id;
@@ -118,11 +191,51 @@ struct mux_trace_worker {
     uint8_t               has_epoll_ret;
     uint8_t               in_idle;
     uint8_t               has_pending_idle;
+    uint8_t               framed;          /* the application marks requests: version-3 ring */
+    uint8_t               framing_refused; /* a framing hook came after an unframed MUX_REQ */
+    uint64_t              unframed_reqs;   /* SB_REC_MUX_REQ records attempted */
+    uint64_t              stamp_alloc_fail;
+    uint64_t              frame_errors;    /* framing hook offsets the stamps contradict */
+    struct mux_trace_conn *cache_conn;     /* the framing hooks' last connection */
+    int                   cache_fd;
+    uint32_t              pcount_cap;      /* entries of pcount: descriptors below count there while paused */
+    uint32_t              pcount_failed;   /* pcount growths without memory */
+    struct mux_fd_counts  *pcount;
     struct mux_trace_conn *table;
     uint32_t              table_cap;
     uint32_t              table_count;
     uint32_t              table_tombstones;
 };
+
+/*
+ * The worker of the calling thread's last recv or send hook, which the
+ * application's framing hooks act on. Caladan's uthreads move between
+ * kthreads; their worker is the uthread's.
+ */
+static __thread struct mux_trace_worker *mux_trace_tls_worker;
+#if defined(USE_CALADAN)
+extern struct mux_trace_worker *mux_caladan_trace_worker(void);
+static inline struct mux_trace_worker *app_worker(void) { return mux_caladan_trace_worker(); }
+#else
+static inline struct mux_trace_worker *app_worker(void) { return mux_trace_tls_worker; }
+#endif
+static inline void app_worker_set(struct mux_trace_worker *w)
+{
+#if defined(USE_CALADAN)
+    (void)w;
+#else
+    mux_trace_tls_worker = w;
+#endif
+}
+
+/* Stamp ring and paused-counter storage; the unit test substitutes allocators that fail on demand. */
+#ifndef MUX_TRACE_STAMP_ALLOC
+#define MUX_TRACE_STAMP_ALLOC(n) malloc(n)
+#endif
+#ifndef MUX_TRACE_PCOUNT_ALLOC
+#define MUX_TRACE_PCOUNT_ALLOC(n) calloc(1, (n))
+#endif
+#define MUX_STAMP_INIT_CAP 4U
 
 static inline uint64_t mux_trace_rdtsc_serialized(void)
 {
@@ -280,6 +393,7 @@ static int table_rehash(struct mux_trace_worker *w, uint32_t new_cap)
     w->table = new_tbl;
     w->table_cap = new_cap;
     w->table_tombstones = 0;
+    w->cache_conn = NULL;
 
     in_rt = trace_preempt_disable();
     free(old_tbl);
@@ -345,14 +459,177 @@ static struct mux_trace_conn *conn_upsert(struct mux_trace_worker *w, int fd)
     }
 }
 
+static void frames_free(struct mux_trace_frames *fr)
+{
+    if (!fr)
+        return;
+    int in_rt = trace_preempt_disable();
+    free(fr->r.buf);
+    free(fr->q.buf);
+    free(fr->s.buf);
+    free(fr);
+    trace_preempt_enable(in_rt);
+}
+
+/* Before a connection's slot is cleared or reused: its stamps go, the framing hooks' cache forgets it. */
+static void conn_release(struct mux_trace_worker *w, struct mux_trace_conn *c)
+{
+    if (w->framed && !c->is_listener) {
+        frames_free(c->fr);
+        c->fr = NULL;
+    }
+    if (w->cache_conn == c)
+        w->cache_conn = NULL;
+}
+
+static inline void conn_cache(struct mux_trace_worker *w, int fd, struct mux_trace_conn *c)
+{
+    w->cache_conn = c;
+    w->cache_fd = fd;
+}
+
+/* conn_find() for the framing hooks, which mostly follow a recv or send hook on the same connection. */
+static inline struct mux_trace_conn *conn_cached(struct mux_trace_worker *w, int fd)
+{
+    if (__builtin_expect(w->cache_conn != NULL && w->cache_fd == fd, 1))
+        return w->cache_conn;
+    struct mux_trace_conn *c = conn_find(w, fd);
+    if (c)
+        conn_cache(w, fd, c);
+    return c;
+}
+
+/*
+ * A stamp the tracer had no memory for: counted in the header (stamp_alloc_fail), one line on stderr the first
+ * time; the requests it would have timed get no record and count in dropped.
+ */
+static void note_alloc_fail(struct mux_trace_worker *w, const char *what, size_t bytes)
+{
+    struct sb_ring2_hdr_tail *tail = (struct sb_ring2_hdr_tail *)w->hdr->reserved;
+    if (w->stamp_alloc_fail++ == 0)
+        fprintf(stderr, "mux_trace: worker %u: no memory for %s (%zu B): the requests it would time get no "
+                "record (stamp_alloc_fail and dropped count them)\n", w->worker_id, what, bytes);
+    __atomic_store_n(&tail->stamp_alloc_fail, w->stamp_alloc_fail, __ATOMIC_RELAXED);
+}
+
+/* A new connection's stamps, empty (its byte and request counts start at 0 too). */
+static struct mux_trace_frames *frames_new(struct mux_trace_worker *w)
+{
+    int in_rt = trace_preempt_disable();
+    struct mux_trace_frames *fr = MUX_TRACE_STAMP_ALLOC(sizeof(*fr));
+    trace_preempt_enable(in_rt);
+    if (!fr) {
+        note_alloc_fail(w, "a connection's stamps", sizeof(*fr));
+        return NULL;
+    }
+    memset(fr, 0, sizeof(*fr));
+    return fr;
+}
+
 static void conn_remove(struct mux_trace_worker *w, int fd)
 {
     struct mux_trace_conn *c = conn_find(w, fd);
     if (!c)
         return;
+    conn_release(w, c);
     c->state = SLOT_TOMBSTONE;
     w->table_count--;
     w->table_tombstones++;
+}
+
+static inline void counts_to_pcount(struct mux_trace_worker *w, const struct mux_trace_conn *c)
+{
+    struct mux_fd_counts *p = &w->pcount[c->fd];
+    p->rx = (uint32_t)c->rx_bytes_total;
+    p->tx = (uint32_t)c->tx_bytes_total;
+    p->nreq = c->nreq;
+    p->nresp = c->nresp;
+    p->req_end = c->req_end;
+    p->resp_end = c->resp_end;
+}
+
+static inline void counts_from_pcount(const struct mux_trace_worker *w, struct mux_trace_conn *c)
+{
+    const struct mux_fd_counts *p = &w->pcount[c->fd];
+    c->rx_bytes_total += (uint32_t)(p->rx - (uint32_t)c->rx_bytes_total);
+    c->tx_bytes_total += (uint32_t)(p->tx - (uint32_t)c->tx_bytes_total);
+    c->nreq = p->nreq;
+    c->nresp = p->nresp;
+    c->req_end = p->req_end;
+    c->resp_end = p->resp_end;
+}
+
+/*
+ * pcount covers descriptor fd from here on (a framed worker's accept and framing_enable()): the descriptors it
+ * newly covers take their counters from their connections. Without memory pcount stays as it was, and those
+ * descriptors keep counting in their connections while paused, as descriptors above MUX_PCOUNT_MAX do.
+ */
+static void pcount_cover(struct mux_trace_worker *w, int fd)
+{
+    if (fd < 0 || (uint32_t)fd < w->pcount_cap || (uint32_t)fd >= MUX_PCOUNT_MAX)
+        return;
+    uint32_t old = w->pcount_cap, cap = old ? old : MUX_PCOUNT_MIN;
+    while (cap <= (uint32_t)fd)
+        cap *= 2U;
+    int in_rt = trace_preempt_disable();
+    struct mux_fd_counts *p = MUX_TRACE_PCOUNT_ALLOC((size_t)cap * sizeof(*p));
+    if (p) {
+        if (old)
+            memcpy(p, w->pcount, (size_t)old * sizeof(*p));
+        free(w->pcount);
+    }
+    trace_preempt_enable(in_rt);
+    if (!p) {
+        if (w->pcount_failed++ == 0)
+            fprintf(stderr, "mux_trace: worker %u: no memory for %u paused counters: descriptors from %u count "
+                    "in their connections while paused\n", w->worker_id, cap, old);
+        return;
+    }
+    w->pcount = p;
+    w->pcount_cap = cap;
+    for (uint32_t i = 0; i < w->table_cap; i++) {
+        const struct mux_trace_conn *c = &w->table[i];
+        if (c->state == SLOT_OCCUPIED && !c->is_listener && (uint32_t)c->fd >= old && (uint32_t)c->fd < cap)
+            counts_to_pcount(w, c);
+    }
+}
+
+/* A connection's stamps start over: the requests and responses before have no record. */
+static void frames_reset(struct mux_trace_conn *c)
+{
+    struct mux_trace_frames *fr = c->fr;
+    if (!fr)
+        return;
+    fr->r.head = fr->r.count = 0;
+    fr->q.head = fr->q.count = 0;
+    fr->s.head = fr->s.count = 0;
+    fr->q_base = c->nreq;
+    fr->lost_lo = fr->lost_hi = 0;
+    fr->rx_from = (uint32_t)c->rx_bytes_total;
+    fr->tx_from = (uint32_t)c->tx_bytes_total;
+    fr->rx_lost = fr->tx_lost = 0;
+}
+
+/*
+ * A framed worker's window opens (active) or closes, before last_active changes: the counters move between
+ * pcount and the connections, and on opening every connection's stamps start over. Once per change of the
+ * window, so no hook checks a connection's stamps against it.
+ */
+static __attribute__((noinline)) void frames_window(struct mux_trace_worker *w, uint32_t active)
+{
+    for (uint32_t i = 0; i < w->table_cap; i++) {
+        struct mux_trace_conn *c = &w->table[i];
+        if (c->state != SLOT_OCCUPIED || c->is_listener)
+            continue;
+        int counted_in_pcount = (uint32_t)c->fd < w->pcount_cap;
+        if (active) {
+            if (counted_in_pcount)
+                counts_from_pcount(w, c);
+            frames_reset(c);
+        } else if (counted_in_pcount) {
+            counts_to_pcount(w, c);
+        }
+    }
 }
 
 static int sockaddr_to_ip4(const struct sockaddr *sa, socklen_t len,
@@ -535,6 +812,8 @@ static inline int check_ctrl_active(struct mux_trace_worker *w, uint32_t active,
                 flush_pending_idle(w);
             }
         }
+        if (w->framed)
+            frames_window(w, active);
         w->last_active = active;
         w->in_idle = 0;
         w->has_pending_idle = 0;
@@ -778,6 +1057,7 @@ struct mux_trace_worker *mux_trace_worker_init(uint32_t worker_id, const char *b
     /* Emit initial CLOCK_SYNC at worker init. */
     emit_clock_sync(w);
     ring_publish(w);
+    app_worker_set(w);
     fprintf(stderr, "mux_trace: worker %u (%s) mapped %s (cap=%llu)\n",
             worker_id, (backend_name && backend_name[0]) ? backend_name : "unknown",
             ring_path, (unsigned long long)w->capacity);
@@ -801,12 +1081,22 @@ void mux_trace_worker_fini(struct mux_trace_worker *w)
         ring_publish(w);
     }
 
+    if (w->framed) {
+        for (uint32_t i = 0; i < w->table_cap; i++) {
+            if (w->table[i].state == SLOT_OCCUPIED)
+                conn_release(w, &w->table[i]);
+        }
+    }
+    if (mux_trace_tls_worker == w)
+        mux_trace_tls_worker = NULL;
+
     int in_rt = trace_preempt_disable();
     if (w->hdr)
         munmap(w->hdr, w->ring_bytes);
     if (w->ctrl)
         munmap(w->ctrl, sizeof(struct sb_trace_ctrl));
     free(w->table);
+    free(w->pcount);
     free(w);
     trace_preempt_enable(in_rt);
 }
@@ -819,6 +1109,7 @@ void mux_trace_on_bind_ip4(struct mux_trace_worker *w, int fd,
     struct mux_trace_conn *c = conn_upsert(w, fd);
     if (!c)
         return;
+    conn_release(w, c);
     memset(c, 0, sizeof(*c));
     c->fd = fd;
     c->state = SLOT_OCCUPIED;
@@ -860,6 +1151,7 @@ void mux_trace_on_accept_ip4(struct mux_trace_worker *w, int listen_fd, int clie
     struct mux_trace_conn *c = conn_upsert(w, client_fd);
     if (!c)
         return;
+    conn_release(w, c);
     memset(c, 0, sizeof(*c));
     c->fd = client_fd;
     c->state = SLOT_OCCUPIED;
@@ -869,6 +1161,12 @@ void mux_trace_on_accept_ip4(struct mux_trace_worker *w, int listen_fd, int clie
     c->srv_ip = srv_ip;
     c->srv_port = srv_port;
     c->conn_id = ++w->next_conn_id;
+    if (w->framed) {
+        c->fr = frames_new(w);
+        pcount_cover(w, client_fd);
+        if ((uint32_t)client_fd < w->pcount_cap)
+            memset(&w->pcount[client_fd], 0, sizeof(w->pcount[client_fd]));
+    }
 
     /* The request records name this connection by conn_id from here on. */
     struct sb_rec2_conn rec;
@@ -908,6 +1206,425 @@ void mux_trace_on_close(struct mux_trace_worker *w, int fd)
     conn_remove(w, fd);
 }
 
+/* ---------------------------------------------------------------------------
+ * Framed workers: per-request records from the application's framing hooks.
+ * ------------------------------------------------------------------------ */
+
+static inline int32_t sdiff(uint32_t a, uint32_t b)
+{
+    return (int32_t)(a - b);
+}
+
+static inline struct mux_stamp *stamp_at(const struct mux_stamp_ring *r, uint32_t i)
+{
+    return &r->buf[(r->head + i) & (r->cap - 1U)];
+}
+
+static inline void stamp_pop(struct mux_stamp_ring *r)
+{
+    r->head = (r->head + 1U) & (r->cap - 1U);
+    r->count--;
+}
+
+/* Drops the stamps whose stream offset is at most `end`: no later request or response starts before it. */
+static inline void stamps_prune(struct mux_stamp_ring *r, uint32_t end)
+{
+    while (r->count && sdiff(stamp_at(r, 0)->end, end) <= 0)
+        stamp_pop(r);
+}
+
+static __attribute__((noinline)) int stamp_grow(struct mux_trace_worker *w, struct mux_stamp_ring *r)
+{
+    if (r->cap >= (1U << 26)) {
+        note_alloc_fail(w, "a stamp ring past 2^26 stamps", (size_t)r->cap * 2U * sizeof(struct mux_stamp));
+        return -1;
+    }
+    uint32_t cap = r->cap ? r->cap * 2U : MUX_STAMP_INIT_CAP;
+    size_t bytes = (size_t)cap * sizeof(struct mux_stamp);
+    int in_rt = trace_preempt_disable();
+    struct mux_stamp *buf = MUX_TRACE_STAMP_ALLOC(bytes);
+    if (buf) {
+        uint32_t first = r->cap - r->head;
+        if (first > r->count)
+            first = r->count;
+        if (r->count) {
+            memcpy(buf, r->buf + r->head, first * sizeof(*buf));
+            memcpy(buf + first, r->buf, (r->count - first) * sizeof(*buf));
+        }
+        free(r->buf);
+    }
+    trace_preempt_enable(in_rt);
+    if (!buf) {
+        note_alloc_fail(w, "a stamp ring", bytes);
+        return -1;
+    }
+    r->buf = buf;
+    r->head = 0;
+    r->cap = cap;
+    return 0;
+}
+
+/* 0 when the ring was full and could not grow: the stamp is not stored. */
+static inline int stamp_push(struct mux_trace_worker *w, struct mux_stamp_ring *r,
+                             uint64_t ts, uint32_t end, uint32_t d1, uint32_t d2)
+{
+    if (__builtin_expect(r->count == r->cap, 0) && stamp_grow(w, r) < 0)
+        return 0;
+    struct mux_stamp *s = stamp_at(r, r->count);
+    s->ts = ts;
+    s->end = end;
+    s->d1 = d1;
+    s->d2 = d2;
+    r->count++;
+    return 1;
+}
+
+/* Stream bytes [a, b) into the lost range [*lo, *hi) (its hull when one is set). */
+static inline void range_add(uint8_t *set, uint32_t *lo, uint32_t *hi, uint32_t a, uint32_t b)
+{
+    if (!*set) {
+        *set = 1;
+        *lo = a;
+        *hi = b;
+        return;
+    }
+    if (sdiff(a, *lo) < 0)
+        *lo = a;
+    if (sdiff(b, *hi) > 0)
+        *hi = b;
+}
+
+static inline int range_hits(uint8_t set, uint32_t lo, uint32_t hi, uint32_t a, uint32_t b)
+{
+    return set && sdiff(b, lo) > 0 && sdiff(hi, a) > 0;
+}
+
+/*
+ * Request `idx` lost its stamps. The lost requests stay one range: requests stored since the range's end sit
+ * at Q's tail and join it (popped there, never from another request), unless every earlier lost request has
+ * had its response.
+ */
+static void lost_add(struct mux_trace_frames *fr, uint32_t idx, uint32_t nresp)
+{
+    if (fr->lost_lo == fr->lost_hi || sdiff(fr->lost_hi, nresp) <= 0) {
+        fr->lost_lo = idx;
+        fr->lost_hi = idx + 1U;
+        return;
+    }
+    fr->q.count -= idx - fr->lost_hi;
+    fr->lost_hi = idx + 1U;
+}
+
+static inline void drop_record(struct mux_trace_worker *w)
+{
+    w->local_dropped++;
+    __atomic_store_n(&w->hdr->dropped, w->local_dropped, __ATOMIC_RELAXED);
+}
+
+static __attribute__((noinline)) void frame_error(struct mux_trace_worker *w, const struct mux_trace_conn *c,
+                                                  const char *what, uint32_t start, uint32_t end, uint64_t total)
+{
+    if (w->frame_errors++ == 0)
+        fprintf(stderr, "mux_trace: worker %u conn %u: %s [%u, %u) against %llu bytes the tracer saw: "
+                "its record is dropped\n", w->worker_id, c->conn_id, what, start, end, (unsigned long long)total);
+}
+
+/* A paused hook's RX or TX bytes (see struct mux_fd_counts). */
+static inline void paused_rx(struct mux_trace_worker *w, int fd, uint32_t n)
+{
+    if (__builtin_expect((uint32_t)fd < w->pcount_cap, 1)) {
+        w->pcount[fd].rx += n;
+        return;
+    }
+    struct mux_trace_conn *c = conn_find(w, fd);
+    if (c && !c->is_listener)
+        c->rx_bytes_total += n;
+}
+
+static inline void paused_tx(struct mux_trace_worker *w, int fd, uint32_t n)
+{
+    if (__builtin_expect((uint32_t)fd < w->pcount_cap, 1)) {
+        w->pcount[fd].tx += n;
+        return;
+    }
+    struct mux_trace_conn *c = conn_find(w, fd);
+    if (c && !c->is_listener)
+        c->tx_bytes_total += n;
+}
+
+static inline void recv_stamp(struct mux_trace_worker *w, struct mux_trace_conn *c, uint32_t n,
+                              uint64_t t_enter, uint64_t t_exit)
+{
+    struct mux_trace_frames *fr = c->fr;
+    if (!fr)
+        return;
+    uint32_t end = (uint32_t)c->rx_bytes_total;
+    if (t_enter == 0)
+        t_enter = t_exit;
+    uint32_t dt3 = (w->has_epoll_ret && w->last_epoll_ret <= t_enter)
+        ? calc_delta(t_enter, w->last_epoll_ret) : SB_DELTA_NONE;
+    if (!stamp_push(w, &fr->r, t_enter, end, calc_delta(t_exit, t_enter), dt3))
+        range_add(&fr->rx_lost, &fr->rx_lost_lo, &fr->rx_lost_hi, end - n, end);
+}
+
+static inline void send_stamp(struct mux_trace_worker *w, struct mux_trace_conn *c, uint32_t n,
+                              uint64_t t_enter, uint64_t t_exit, uint16_t cpu)
+{
+    struct mux_trace_frames *fr = c->fr;
+    if (!fr)
+        return;
+    uint32_t end = (uint32_t)c->tx_bytes_total;
+    if (!stamp_push(w, &fr->s, t_exit, end, calc_delta(t_exit, t_enter), cpu))
+        range_add(&fr->tx_lost, &fr->tx_lost_lo, &fr->tx_lost_hi, end - n, end);
+}
+
+/*
+ * Stream bytes [start, end) against a FIFO of recv or send stamps: pops, in order, every stamp ending at or
+ * before `end` (each stamp is popped once, so a call costs O(1) amortised) and copies the stamp holding byte
+ * `start` to *first and the one holding byte end - 1 to *last. 0 when the stamps end before `end`.
+ */
+static inline int stamps_cover(struct mux_stamp_ring *r, uint32_t start, uint32_t end,
+                               struct mux_stamp *first, struct mux_stamp *last)
+{
+    uint32_t mask = r->cap - 1U, h = r->head, n = r->count;
+    int found = 0;
+    /* Mostly one stamp holds every byte: a response in one send, a request in one recv. */
+    if (__builtin_expect(n != 0, 1)) {
+        const struct mux_stamp *s = &r->buf[h];
+        if (sdiff(s->end, start) > 0 && sdiff(s->end, end) >= 0) {
+            *first = *s;
+            *last = *s;
+            if (s->end == end) {
+                r->head = (h + 1U) & mask;
+                r->count = n - 1U;
+            }
+            return 1;
+        }
+    }
+    while (n && sdiff(r->buf[h].end, start) <= 0) {
+        h = (h + 1U) & mask;
+        n--;
+    }
+    if (n) {
+        *first = r->buf[h];
+        while (n && sdiff(r->buf[h].end, end) < 0) {
+            h = (h + 1U) & mask;
+            n--;
+        }
+        if (n) {
+            *last = r->buf[h];
+            found = 1;
+            if (r->buf[h].end == end) {
+                h = (h + 1U) & mask;
+                n--;
+            }
+        }
+    }
+    r->head = h;
+    r->count = n;
+    return found;
+}
+
+static inline uint32_t clamp_delta(uint64_t d)
+{
+    return d >= (uint64_t)SB_DELTA_NONE ? SB_DELTA_NONE : (uint32_t)d;
+}
+
+/* The Q stamp of a request from its first (`first`) and last (`last`) recv; 0 when Q could not grow. */
+static inline int request_push(struct mux_trace_worker *w, struct mux_trace_frames *fr, uint32_t end,
+                               const struct mux_stamp *first, const struct mux_stamp *last)
+{
+    uint32_t d1 = (last->d1 != SB_DELTA_NONE) ? clamp_delta(last->ts + last->d1 - first->ts) : SB_DELTA_NONE;
+    return stamp_push(w, &fr->q, first->ts, end, d1, first->d2);
+}
+
+/* request_stamp() off its steady state: offsets the stamps contradict, lost recv stamps, a request that began
+ * before the window. */
+static __attribute__((noinline)) void request_stamp_slow(struct mux_trace_worker *w, struct mux_trace_conn *c,
+                                                         struct mux_trace_frames *fr, uint32_t idx,
+                                                         uint32_t start, uint32_t end)
+{
+    if (sdiff(end, start) <= 0 || sdiff((uint32_t)c->rx_bytes_total, end) < 0) {
+        frame_error(w, c, "request", start, end, c->rx_bytes_total);
+        lost_add(fr, idx, c->nresp);
+        return;
+    }
+    int lost = range_hits(fr->rx_lost, fr->rx_lost_lo, fr->rx_lost_hi, start, end);
+    if (fr->rx_lost && sdiff(end, fr->rx_lost_hi) >= 0)
+        fr->rx_lost = 0;
+    if (!lost && sdiff(start, fr->rx_from) >= 0) {
+        struct mux_stamp first, last;
+        if (!stamps_cover(&fr->r, start, end, &first, &last)) {
+            frame_error(w, c, "request without its recv", start, end, c->rx_bytes_total);
+            lost_add(fr, idx, c->nresp);
+        } else if (!request_push(w, fr, end, &first, &last)) {
+            lost_add(fr, idx, c->nresp);
+        }
+        return;
+    }
+    stamps_prune(&fr->r, end);
+    /* A request that began before the window holds its place in Q, with no stamp (ts 0). */
+    if (lost || !stamp_push(w, &fr->q, 0, end, SB_DELTA_NONE, SB_DELTA_NONE))
+        lost_add(fr, idx, c->nresp);
+}
+
+/* Request `idx`, RX bytes [start, end): its Q stamp from the recvs that returned its first and last byte. */
+static inline void request_stamp(struct mux_trace_worker *w, struct mux_trace_conn *c,
+                                 struct mux_trace_frames *fr, uint32_t idx, uint32_t start, uint32_t end)
+{
+    if (__builtin_expect(sdiff(end, start) <= 0 || sdiff((uint32_t)c->rx_bytes_total, end) < 0 || fr->rx_lost ||
+                         sdiff(start, fr->rx_from) < 0, 0)) {
+        request_stamp_slow(w, c, fr, idx, start, end);
+        return;
+    }
+    struct mux_stamp first, last;
+    if (__builtin_expect(!stamps_cover(&fr->r, start, end, &first, &last), 0)) {
+        frame_error(w, c, "request without its recv", start, end, c->rx_bytes_total);
+        lost_add(fr, idx, c->nresp);
+        return;
+    }
+    if (!request_push(w, fr, end, &first, &last))
+        lost_add(fr, idx, c->nresp);
+}
+
+static inline void emit_framed(struct mux_trace_worker *w, const struct mux_trace_conn *c, const struct mux_stamp *q,
+                               const struct mux_stamp *first, const struct mux_stamp *last, uint32_t tx_end)
+{
+    if (__builtin_expect(w->has_pending_idle, 0))
+        flush_pending_idle(w);
+    uint8_t *p = ring_reserve(w, sizeof(struct sb_rec2_mux_req));
+    if (!p)
+        return;
+    /* Deltas back from t5 exit, the anchor: each the t5_exit - t of calc_delta(), SB_DELTA_NONE past 32 bits. */
+    uint64_t t5_exit = last->ts;
+    uint32_t dt5 = (first->d1 != SB_DELTA_NONE) ? clamp_delta(t5_exit - first->ts + first->d1) : SB_DELTA_NONE;
+    uint32_t dt4_enter = clamp_delta(t5_exit - q->ts);
+    uint32_t dt4_exit = (q->d1 != SB_DELTA_NONE) ? clamp_delta(t5_exit - q->ts - q->d1) : SB_DELTA_NONE;
+    uint32_t dt3 = (q->d2 != SB_DELTA_NONE) ? clamp_delta(t5_exit - q->ts + q->d2) : SB_DELTA_NONE;
+    uint16_t rec_cpu;
+    uint8_t flags = ring_cpu_flag(w, (uint16_t)last->d2, &rec_cpu);
+    if (dt3 != SB_DELTA_NONE)
+        flags |= SB_MUX_FLAG_T3;
+    put64(p, 0, (uint64_t)SB_REC_MUX_REQ_FRAMED | (uint64_t)flags << 8 | (uint64_t)rec_cpu << 16 |
+                (uint64_t)c->conn_id << 32);
+    put64(p, 1, t5_exit);
+    put64(p, 2, (uint64_t)dt3 | (uint64_t)dt4_enter << 32);
+    put64(p, 3, (uint64_t)dt4_exit | (uint64_t)dt5 << 32);
+    put64(p, 4, (uint64_t)q->end | (uint64_t)tx_end << 32);
+    ring_commit(w, sizeof(struct sb_rec2_mux_req));
+}
+
+/* response_emit() off its steady state: no stamps, a request before the window or lost, offsets the stamps
+ * contradict, lost send stamps, a response that began before the window. */
+static __attribute__((noinline)) void response_emit_slow(struct mux_trace_worker *w, struct mux_trace_conn *c,
+                                                         uint32_t idx, uint32_t start, uint32_t end)
+{
+    struct mux_trace_frames *fr = c->fr;
+    if (!fr) {
+        drop_record(w);
+        return;
+    }
+    if (sdiff(idx, fr->q_base) < 0) {
+        stamps_prune(&fr->s, end); /* its request came before the window */
+        return;
+    }
+    if ((uint32_t)(idx - fr->lost_lo) < (uint32_t)(fr->lost_hi - fr->lost_lo)) {
+        stamps_prune(&fr->s, end);
+        drop_record(w);
+        return;
+    }
+    if (fr->q.count == 0) {
+        frame_error(w, c, "response without its request", start, end, c->tx_bytes_total);
+        stamps_prune(&fr->s, end);
+        drop_record(w);
+        return;
+    }
+    struct mux_stamp q = *stamp_at(&fr->q, 0);
+    stamp_pop(&fr->q);
+    if (sdiff(end, start) <= 0 || sdiff((uint32_t)c->tx_bytes_total, end) < 0) {
+        frame_error(w, c, "response", start, end, c->tx_bytes_total);
+        drop_record(w);
+        return;
+    }
+    int lost = range_hits(fr->tx_lost, fr->tx_lost_lo, fr->tx_lost_hi, start, end);
+    if (fr->tx_lost && sdiff(end, fr->tx_lost_hi) >= 0)
+        fr->tx_lost = 0;
+    if (q.ts == 0 || (!lost && sdiff(start, fr->tx_from) < 0)) {
+        stamps_prune(&fr->s, end); /* the request or its response began before the window */
+        return;
+    }
+    if (lost) {
+        stamps_prune(&fr->s, end);
+        drop_record(w);
+        return;
+    }
+    struct mux_stamp first, last;
+    if (stamps_cover(&fr->s, start, end, &first, &last)) {
+        emit_framed(w, c, &q, &first, &last, end);
+    } else {
+        frame_error(w, c, "response without its send", start, end, c->tx_bytes_total);
+        drop_record(w);
+    }
+}
+
+/* Response `idx`, TX bytes [start, end): its request's record, from the sends of its first and last byte. */
+static inline void response_emit(struct mux_trace_worker *w, struct mux_trace_conn *c, uint32_t idx,
+                                 uint32_t start, uint32_t end)
+{
+    struct mux_trace_frames *fr = c->fr;
+    if (__builtin_expect(!fr || sdiff(idx, fr->q_base) < 0 ||
+                         (uint32_t)(idx - fr->lost_lo) < (uint32_t)(fr->lost_hi - fr->lost_lo) ||
+                         fr->q.count == 0 || fr->q.buf[fr->q.head].ts == 0 || sdiff(end, start) <= 0 ||
+                         sdiff((uint32_t)c->tx_bytes_total, end) < 0 || fr->tx_lost ||
+                         sdiff(start, fr->tx_from) < 0, 0)) {
+        response_emit_slow(w, c, idx, start, end);
+        return;
+    }
+    struct mux_stamp q = fr->q.buf[fr->q.head];
+    stamp_pop(&fr->q);
+    struct mux_stamp first, last;
+    if (__builtin_expect(!stamps_cover(&fr->s, start, end, &first, &last), 0)) {
+        frame_error(w, c, "response without its send", start, end, c->tx_bytes_total);
+        drop_record(w);
+        return;
+    }
+    emit_framed(w, c, &q, &first, &last, end);
+}
+
+/*
+ * The first framing hook of a worker frames it: its ring turns version 3 and its connections get stamps,
+ * starting from their current counts. A worker that already wrote an unframed MUX_REQ stays unframed, so one
+ * ring never holds both record types.
+ */
+static __attribute__((noinline)) int framing_enable(struct mux_trace_worker *w)
+{
+    if (w->framing_refused)
+        return 0;
+    if (w->unframed_reqs) {
+        w->framing_refused = 1;
+        fprintf(stderr, "mux_trace: worker %u: framing hook after %llu unframed MUX_REQ records: "
+                "the worker stays unframed\n", w->worker_id, (unsigned long long)w->unframed_reqs);
+        return 0;
+    }
+    int max_fd = -1;
+    for (uint32_t i = 0; i < w->table_cap; i++) {
+        struct mux_trace_conn *c = &w->table[i];
+        if (c->state != SLOT_OCCUPIED || c->is_listener)
+            continue;
+        c->has_pending_req = 0;
+        c->has_t3 = 0;
+        c->t3_epoll_ret = c->t4_recv_enter = c->t4_recv_exit = 0;
+        c->fr = frames_new(w);
+        frames_reset(c);
+        if (c->fd > max_fd && (uint32_t)c->fd < MUX_PCOUNT_MAX)
+            max_fd = c->fd;
+    }
+    w->framed = 1;
+    pcount_cover(w, max_fd);
+    __atomic_store_n(&w->hdr->version, SB_RING_VERSION_FRAMED, __ATOMIC_RELEASE);
+    return 1;
+}
+
 static inline __attribute__((always_inline)) void mux_trace_on_recv_body(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t_enter)
 {
     /* EAGAIN guard: n <= 0 must never touch t4_recv_enter, t4_recv_exit, or has_pending_req. */
@@ -916,10 +1633,13 @@ static inline __attribute__((always_inline)) void mux_trace_on_recv_body(struct 
 
     uint32_t raw_active = __atomic_load_n(&w->ctrl->active, __ATOMIC_ACQUIRE);
     if (__builtin_expect(raw_active == 0 && w->last_active == 0, 1)) {
-        struct mux_trace_conn *c = conn_find(w, fd);
-        if (c && !c->is_listener) {
-            c->rx_bytes_total += (uint64_t)n;
+        if (w->framed) {
+            paused_rx(w, fd, (uint32_t)n);
+            return;
         }
+        struct mux_trace_conn *c = conn_find(w, fd);
+        if (c && !c->is_listener)
+            c->rx_bytes_total += (uint64_t)n;
         return;
     }
 
@@ -927,6 +1647,20 @@ static inline __attribute__((always_inline)) void mux_trace_on_recv_body(struct 
     int active = check_ctrl_active(w, raw_active, t_exit);
     if (active && __builtin_expect(w->has_pending_idle, 0))
         flush_pending_idle(w);
+
+    if (w->framed) {
+        if (!active) {
+            paused_rx(w, fd, (uint32_t)n);
+            return;
+        }
+        struct mux_trace_conn *c = conn_find(w, fd);
+        if (!c || c->is_listener)
+            return;
+        c->rx_bytes_total += (uint64_t)n;
+        conn_cache(w, fd, c);
+        recv_stamp(w, c, (uint32_t)n, t_enter, t_exit);
+        return;
+    }
 
     struct mux_trace_conn *c = conn_find(w, fd);
     if (!c || c->is_listener)
@@ -961,6 +1695,10 @@ static inline __attribute__((always_inline)) void mux_trace_on_send_body(struct 
 
     uint32_t raw_active = __atomic_load_n(&w->ctrl->active, __ATOMIC_ACQUIRE);
     if (__builtin_expect(raw_active == 0 && w->last_active == 0, 1)) {
+        if (w->framed) {
+            paused_tx(w, fd, (uint32_t)n);
+            return;
+        }
         struct mux_trace_conn *c = conn_find(w, fd);
         if (c && !c->is_listener) {
             c->tx_bytes_total += (uint64_t)n;
@@ -976,6 +1714,20 @@ static inline __attribute__((always_inline)) void mux_trace_on_send_body(struct 
     if (active && __builtin_expect(w->has_pending_idle, 0))
         flush_pending_idle(w);
 
+    if (w->framed) {
+        if (!active) {
+            paused_tx(w, fd, (uint32_t)n);
+            return;
+        }
+        /* A response's send mostly follows its request's framing hook on the same connection. */
+        struct mux_trace_conn *c = conn_cached(w, fd);
+        if (!c || c->is_listener)
+            return;
+        c->tx_bytes_total += (uint64_t)n;
+        send_stamp(w, c, (uint32_t)n, t_enter, t5_exit, cpu);
+        return;
+    }
+
     struct mux_trace_conn *c = conn_find(w, fd);
     if (!c || c->is_listener)
         return;
@@ -984,6 +1736,7 @@ static inline __attribute__((always_inline)) void mux_trace_on_send_body(struct 
     c->tx_bytes_total += (uint64_t)n;
 
     if (active && c->has_pending_req) {
+        w->unframed_reqs++;
         uint8_t *p = ring_reserve(w, sizeof(struct sb_rec2_mux_req));
         if (p) {
             uint16_t rec_cpu;
@@ -1120,15 +1873,40 @@ static inline __attribute__((always_inline)) void mux_trace_on_epoll_poll_ret_bo
 void mux_trace_on_recv(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t_enter)
 {
     mux_trace_on_recv_body(w, fd, n, t_enter);
-    if (w)
+    if (w) {
+        app_worker_set(w);
         ring_publish(w);
+    }
 }
 
 void mux_trace_on_send(struct mux_trace_worker *w, int fd, ssize_t n, uint64_t t_enter)
 {
     mux_trace_on_send_body(w, fd, n, t_enter);
-    if (w)
+    if (w) {
+        app_worker_set(w);
         ring_publish(w);
+    }
+}
+
+void mux_trace_on_send_unsent(struct mux_trace_worker *w, int fd, uint64_t unsent)
+{
+    if (!w || fd < 0 || unsent == 0)
+        return;
+    if (w->framed && !w->last_active && (uint32_t)fd < w->pcount_cap) {
+        w->pcount[fd].tx -= (uint32_t)unsent;
+        return;
+    }
+    struct mux_trace_conn *c = conn_find(w, fd);
+    if (!c || c->is_listener)
+        return;
+    uint32_t counted = (uint32_t)c->tx_bytes_total;
+    c->tx_bytes_total -= unsent;
+    /* A framed connection's stamp of that send ends where its bytes did. */
+    if (w->framed && c->fr && c->fr->s.count) {
+        struct mux_stamp *s = stamp_at(&c->fr->s, c->fr->s.count - 1U);
+        if (s->end == counted)
+            s->end = (uint32_t)c->tx_bytes_total;
+    }
 }
 
 void mux_trace_on_tx_submit(struct mux_trace_worker *w, uint64_t enter_ts, uint32_t submitted)
@@ -1164,6 +1942,66 @@ void mux_trace_on_epoll_poll_ret(struct mux_trace_worker *w, int rc)
     mux_trace_on_epoll_poll_ret_body(w, rc);
     if (w)
         ring_publish(w);
+}
+
+/*
+ * The application's framing hooks. Every request of a framed connection gets
+ * mux_trace_request_end() with the RX stream offset after it, in order, and
+ * every response mux_trace_response_end() with the TX offset after it once
+ * its last byte was sent (both offsets count from the connection's accept).
+ * They follow the window as the worker's last recv, send or epoll hook saw it
+ * (last_active): while it is paused they only count (in pcount, see struct
+ * mux_fd_counts), while it is open each response writes its request's
+ * SB_REC_MUX_REQ_FRAMED.
+ */
+void mux_trace_request_end(int fd, uint64_t rx_offset)
+{
+    struct mux_trace_worker *w = app_worker();
+    if (!w || fd < 0)
+        return;
+    if (__builtin_expect(!w->framed, 0) && !framing_enable(w))
+        return;
+    uint32_t end = (uint32_t)rx_offset;
+    if (!w->last_active && __builtin_expect((uint32_t)fd < w->pcount_cap, 1)) {
+        struct mux_fd_counts *p = &w->pcount[fd];
+        p->nreq++;
+        p->req_end = end;
+        return;
+    }
+    struct mux_trace_conn *c = conn_cached(w, fd);
+    if (!c || c->is_listener)
+        return;
+    uint32_t idx = c->nreq, start = c->req_end;
+    c->nreq = idx + 1U;
+    c->req_end = end;
+    if (w->last_active && c->fr)
+        request_stamp(w, c, c->fr, idx, start, end);
+}
+
+void mux_trace_response_end(int fd, uint64_t tx_offset)
+{
+    struct mux_trace_worker *w = app_worker();
+    if (!w || fd < 0)
+        return;
+    if (__builtin_expect(!w->framed, 0) && !framing_enable(w))
+        return;
+    uint32_t end = (uint32_t)tx_offset;
+    if (!w->last_active && __builtin_expect((uint32_t)fd < w->pcount_cap, 1)) {
+        struct mux_fd_counts *p = &w->pcount[fd];
+        p->nresp++;
+        p->resp_end = end;
+        return;
+    }
+    struct mux_trace_conn *c = conn_cached(w, fd);
+    if (!c || c->is_listener)
+        return;
+    uint32_t idx = c->nresp, start = c->resp_end;
+    c->nresp = idx + 1U;
+    c->resp_end = end;
+    if (w->last_active) {
+        response_emit(w, c, idx, start, end);
+        ring_publish(w);
+    }
 }
 
 #endif /* MUX_LATENCY_TRACE */

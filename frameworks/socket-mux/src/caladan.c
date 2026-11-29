@@ -80,6 +80,14 @@ static struct worker_context *context(void)
     if (!mux_caladan_in_runtime()) return NULL;
     return (void *)(uintptr_t)get_uthread_specific();
 }
+#ifdef MUX_LATENCY_TRACE
+/* The latency tracer's worker of the calling uthread, for the application's framing hooks. */
+struct mux_trace_worker *mux_caladan_trace_worker(void)
+{
+    struct worker_context *w = context();
+    return w ? w->trace : NULL;
+}
+#endif
 void *mux_caladan_execution_worker(void)
 {
     struct worker_context *w = context();

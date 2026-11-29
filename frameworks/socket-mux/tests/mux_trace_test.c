@@ -13,6 +13,32 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Stamp storage that fails on demand: the next g_alloc_fail stamp allocations return NULL. */
+static unsigned g_alloc_fail;
+static unsigned g_alloc_failed;
+static void *test_stamp_alloc(size_t n)
+{
+    if (g_alloc_fail) {
+        g_alloc_fail--;
+        g_alloc_failed++;
+        return NULL;
+    }
+    return malloc(n);
+}
+#define MUX_TRACE_STAMP_ALLOC(n) test_stamp_alloc(n)
+
+/* Paused-counter storage that fails on demand (zeroed, as calloc's). */
+static unsigned g_pcount_fail;
+static void *test_pcount_alloc(size_t n)
+{
+    if (g_pcount_fail) {
+        g_pcount_fail--;
+        return NULL;
+    }
+    return calloc(1, n);
+}
+#define MUX_TRACE_PCOUNT_ALLOC(n) test_pcount_alloc(n)
+
 /* Included (not linked) so static helpers such as parse_ring_mb() are testable. */
 #include "mux_trace.c"
 
@@ -36,7 +62,7 @@ static const union sb_trace_rec *expand(const struct sb_ring_header *hdr)
     const uint8_t *area = (const uint8_t *)hdr + sizeof(*hdr);
     uint64_t end = __atomic_load_n(&hdr->write_idx, __ATOMIC_ACQUIRE);
 
-    assert(hdr->version == SB_RING_VERSION_COMPACT);
+    assert(hdr->version == SB_RING_VERSION_COMPACT || hdr->version == SB_RING_VERSION_FRAMED);
     if (hdr != g_expand_hdr) {
         memset(g_expanded, 0, sizeof(g_expanded));
         g_nexpanded = g_expand_off = 0;
@@ -82,8 +108,11 @@ static const union sb_trace_rec *expand(const struct sb_ring_header *hdr)
             n++;
             break;
         }
-        case SB_REC_MUX_REQ: {
+        case SB_REC_MUX_REQ:
+        case SB_REC_MUX_REQ_FRAMED: {
             const struct sb_rec2_mux_req *m = (const struct sb_rec2_mux_req *)r;
+            /* One ring holds one of the two: version 3 the framed records, version 2 the others. */
+            assert((r[0] == SB_REC_MUX_REQ_FRAMED) == (hdr->version == SB_RING_VERSION_FRAMED));
             assert(m->conn_id < 65536U);
             o->mux_req.type = m->type;
             o->mux_req.flags = (uint8_t)(m->flags & ~SB_REC2_F_CPU);
@@ -382,12 +411,672 @@ static void test_cpu_cache(void)
     __atomic_store_n(&cpu_check_interval_tsc, 1ULL, __ATOMIC_RELAXED);
 }
 
+/* ---------------------------------------------------------------------------
+ * Framed workers (mux_trace_request_end / mux_trace_response_end): one record
+ * per request with its exact stream offsets and stamps.
+ * ------------------------------------------------------------------------ */
+
+struct fx {
+    char dir[64];
+    uint32_t wid;
+    struct mux_trace_worker *w;
+    struct sb_trace_ctrl *ctrl;
+    void *mem;
+    size_t sz;
+    const struct sb_ring_header *hdr;
+};
+
+static void fx_open(struct fx *f, uint32_t wid)
+{
+    memset(f, 0, sizeof(*f));
+    strcpy(f->dir, "/tmp/mux_trace_framed_XXXXXX");
+    assert(mkdtemp(f->dir) != NULL);
+    setenv("STACKBENCH_TRACE_DIR", f->dir, 1);
+    setenv("STACKBENCH_TRACE_RING_MB", "4", 1);
+    f->wid = wid;
+    f->w = mux_trace_worker_init(wid, "linux");
+    assert(f->w != NULL);
+    f->ctrl = map_ctrl(f->dir);
+    f->mem = map_ring(f->dir, wid, &f->sz);
+    f->hdr = (const struct sb_ring_header *)f->mem;
+    mux_trace_on_bind_ip4(f->w, 3, 0x0A000002U, 2117);
+}
+
+static void fx_close(struct fx *f)
+{
+    mux_trace_worker_fini(f->w);
+    munmap(f->mem, f->sz);
+    g_expand_hdr = NULL; /* the next ring may map at the same address */
+    munmap(f->ctrl, sizeof(*f->ctrl));
+    char path[512];
+    snprintf(path, sizeof(path), "%s/ctrl", f->dir);
+    assert(unlink(path) == 0);
+    snprintf(path, sizeof(path), "%s/mux_%u_w%u.ring", f->dir, (unsigned)getpid(), f->wid);
+    assert(unlink(path) == 0);
+    assert(rmdir(f->dir) == 0);
+    unsetenv("STACKBENCH_TRACE_DIR");
+    unsetenv("STACKBENCH_TRACE_RING_MB");
+}
+
+static uint64_t stamp_alloc_fail_of(const struct sb_ring_header *hdr)
+{
+    return ((const struct sb_ring2_hdr_tail *)hdr->reserved)->stamp_alloc_fail;
+}
+
+/* A hook's own rdtsc lies within [lo, hi]; enter is the t_enter it was given. */
+struct ev {
+    uint64_t enter, lo, hi;
+};
+
+static struct ev do_recv(struct mux_trace_worker *w, int fd, ssize_t n)
+{
+    struct ev e;
+    spin_cycles(300);
+    e.enter = mux_trace_rdtsc();
+    spin_cycles(300);
+    e.lo = mux_trace_rdtsc();
+    mux_trace_on_recv(w, fd, n, e.enter);
+    e.hi = mux_trace_rdtsc();
+    return e;
+}
+
+static struct ev do_send(struct mux_trace_worker *w, int fd, ssize_t n)
+{
+    struct ev e;
+    spin_cycles(300);
+    e.enter = mux_trace_rdtsc();
+    spin_cycles(300);
+    e.lo = mux_trace_rdtsc();
+    mux_trace_on_send(w, fd, n, e.enter);
+    e.hi = mux_trace_rdtsc();
+    return e;
+}
+
+static struct ev do_epoll(struct mux_trace_worker *w)
+{
+    struct ev e;
+    spin_cycles(300);
+    e.enter = 0;
+    e.lo = mux_trace_rdtsc();
+    mux_trace_on_epoll_ret(w, 1);
+    e.hi = mux_trace_rdtsc();
+    return e;
+}
+
+/* The framed records of the ring from expanded record `from` on, in order. */
+static uint32_t framed_recs(const struct sb_ring_header *hdr, uint64_t from,
+                            const struct sb_rec_mux_req **out, uint32_t max)
+{
+    const union sb_trace_rec *recs = expand(hdr);
+    uint32_t n = 0;
+    for (uint64_t i = from; i < g_nexpanded; i++) {
+        assert(recs[i].type != SB_REC_MUX_REQ);
+        if (recs[i].type == SB_REC_MUX_REQ_FRAMED) {
+            assert(n < max);
+            out[n++] = &recs[i].mux_req;
+        }
+    }
+    return n;
+}
+
+/*
+ * A request's record: RX/TX offsets exact, t4 enter of the recv of its first byte (and t3 the epoll return
+ * before it, or none), t4 exit of the recv of its last byte, t5 enter of the send of its response's first
+ * byte, t5 exit (the anchor) of the send of its last byte.
+ */
+static void check_rec(const struct sb_rec_mux_req *r, uint32_t rx_end, uint32_t tx_end,
+                      const struct ev *first_recv, const struct ev *last_recv, const struct ev *t3,
+                      const struct ev *first_send, const struct ev *last_send)
+{
+    assert(r->type == SB_REC_MUX_REQ_FRAMED);
+    assert(r->rx_bytes_end == rx_end);
+    assert(r->tx_bytes_end == tx_end);
+    uint64_t t5x = r->t5_send_exit;
+    assert(t5x >= last_send->lo && t5x <= last_send->hi);
+    assert(t5x - r->dt5_send_enter == first_send->enter);
+    assert(t5x - r->dt4_recv_enter == first_recv->enter);
+    uint64_t t4x = t5x - r->dt4_recv_exit;
+    assert(t4x >= last_recv->lo && t4x <= last_recv->hi);
+    if (t3) {
+        assert(r->flags & SB_MUX_FLAG_T3);
+        uint64_t t = t5x - r->dt3_epoll_ret;
+        assert(t >= t3->lo && t <= t3->hi);
+    } else {
+        assert(!(r->flags & SB_MUX_FLAG_T3) && r->dt3_epoll_ret == SB_DELTA_NONE);
+    }
+}
+
+#define MAXREQ 2048U
+static struct ev g_recv[MAXREQ], g_send[MAXREQ];
+static uint32_t g_rx_end[MAXREQ], g_tx_end[MAXREQ];
+static const struct sb_rec_mux_req *g_out[MAXREQ];
+
+/* k requests (sizes 10 + i % 7) in one recv, each answered (20 + i % 5 bytes) before the next is parsed. */
+static void run_batch(struct fx *f, int fd, uint32_t k, uint32_t *rx, uint32_t *tx)
+{
+    uint32_t bytes = 0;
+    for (uint32_t i = 0; i < k; i++)
+        bytes += 10U + i % 7U;
+    uint64_t from = nrec(f->hdr);
+    struct ev ep = do_epoll(f->w);
+    struct ev rv = do_recv(f->w, fd, bytes);
+    for (uint32_t i = 0; i < k; i++) {
+        *rx += 10U + i % 7U;
+        g_rx_end[i] = *rx;
+        mux_trace_request_end(fd, *rx);
+        g_send[i] = do_send(f->w, fd, 20 + i % 5U);
+        *tx += 20U + i % 5U;
+        g_tx_end[i] = *tx;
+        mux_trace_response_end(fd, *tx);
+    }
+    assert(framed_recs(f->hdr, from, g_out, MAXREQ) == k);
+    for (uint32_t i = 0; i < k; i++)
+        check_rec(g_out[i], g_rx_end[i], g_tx_end[i], &rv, &rv, &ep, &g_send[i], &g_send[i]);
+}
+
+static void test_framed(void)
+{
+    struct fx f;
+    fx_open(&f, 20);
+    __atomic_store_n(&f.ctrl->active, 1U, __ATOMIC_RELEASE);
+    assert(f.hdr->version == SB_RING_VERSION_COMPACT);
+    /* The first framing hook frames the worker (an fd it does not know). */
+    mux_trace_request_end(999, 1);
+    assert(f.w->framed && f.hdr->version == SB_RING_VERSION_FRAMED);
+
+    mux_trace_on_accept_ip4(f.w, 3, 40, 0x0A000001U, 40000, 0, 0);
+    mux_trace_on_accept_ip4(f.w, 3, 41, 0x0A000001U, 40001, 0, 0);
+    uint32_t rx = 0, tx = 0;
+
+    /* (a) Depth-k batches: k requests in one recv, one record each, each at its own exact offsets. */
+    const uint32_t ks[] = {1, 2, 8, 32, 200};
+    for (size_t i = 0; i < sizeof(ks) / sizeof(ks[0]); i++)
+        run_batch(&f, 40, ks[i], &rx, &tx);
+
+    /* (b) A request split over three recvs, its response over two sends (a short write). */
+    uint64_t from = nrec(f.hdr);
+    struct ev ep = do_epoll(f.w);
+    struct ev r1 = do_recv(f.w, 40, 5);
+    do_epoll(f.w);
+    do_recv(f.w, 40, 5);
+    struct ev r3 = do_recv(f.w, 40, 5);
+    rx += 15;
+    mux_trace_request_end(40, rx);
+    struct ev s1 = do_send(f.w, 40, 7);
+    struct ev s2 = do_send(f.w, 40, 9);
+    tx += 16;
+    mux_trace_response_end(40, tx);
+    assert(framed_recs(f.hdr, from, g_out, MAXREQ) == 1);
+    check_rec(g_out[0], rx, tx, &r1, &r3, &ep, &s1, &s2);
+
+    /* (c) One recv ends inside a request: the next recv completes it, and carries the next one whole. */
+    from = nrec(f.hdr);
+    ep = do_epoll(f.w);
+    r1 = do_recv(f.w, 40, 10 + 4);           /* request A (10) + 4 bytes of B */
+    mux_trace_request_end(40, rx + 10);
+    s1 = do_send(f.w, 40, 30);
+    mux_trace_response_end(40, tx + 30);
+    struct ev ep2 = do_epoll(f.w);
+    struct ev r2 = do_recv(f.w, 40, 8 + 12);  /* the rest of B (8) + C (12) */
+    mux_trace_request_end(40, rx + 22);
+    s2 = do_send(f.w, 40, 31);
+    mux_trace_response_end(40, tx + 61);
+    mux_trace_request_end(40, rx + 34);
+    struct ev s3 = do_send(f.w, 40, 32);
+    mux_trace_response_end(40, tx + 93);
+    assert(framed_recs(f.hdr, from, g_out, MAXREQ) == 3);
+    check_rec(g_out[0], rx + 10, tx + 30, &r1, &r1, &ep, &s1, &s1);
+    check_rec(g_out[1], rx + 22, tx + 61, &r1, &r2, &ep, &s2, &s2);
+    check_rec(g_out[2], rx + 34, tx + 93, &r2, &r2, &ep2, &s3, &s3);
+    rx += 34;
+    tx += 93;
+
+    /* (d) Three requests parsed before any reply; one send carries all three responses. */
+    from = nrec(f.hdr);
+    ep = do_epoll(f.w);
+    r1 = do_recv(f.w, 40, 33);
+    mux_trace_request_end(40, rx + 11);
+    mux_trace_request_end(40, rx + 22);
+    mux_trace_request_end(40, rx + 33);
+    s1 = do_send(f.w, 40, 60);
+    mux_trace_response_end(40, tx + 20);
+    mux_trace_response_end(40, tx + 40);
+    mux_trace_response_end(40, tx + 60);
+    assert(framed_recs(f.hdr, from, g_out, MAXREQ) == 3);
+    for (uint32_t i = 0; i < 3; i++)
+        check_rec(g_out[i], rx + 11 * (i + 1), tx + 20 * (i + 1), &r1, &r1, &ep, &s1, &s1);
+    rx += 33;
+    tx += 60;
+
+    /* (e) Two connections interleaved, each request on its own connection's stamps. */
+    from = nrec(f.hdr);
+    uint32_t rx2 = 0, tx2 = 0;
+    ep = do_epoll(f.w);
+    r1 = do_recv(f.w, 40, 10);
+    r2 = do_recv(f.w, 41, 20);
+    mux_trace_request_end(41, rx2 + 20);
+    mux_trace_request_end(40, rx + 10);
+    s1 = do_send(f.w, 40, 5);
+    s2 = do_send(f.w, 41, 6);
+    mux_trace_response_end(41, tx2 + 6);
+    mux_trace_response_end(40, tx + 5);
+    assert(framed_recs(f.hdr, from, g_out, MAXREQ) == 2);
+    check_rec(g_out[0], rx2 + 20, tx2 + 6, &r2, &r2, &ep, &s2, &s2);
+    check_rec(g_out[1], rx + 10, tx + 5, &r1, &r1, &ep, &s1, &s1);
+    assert(g_out[0]->cli_port == 40001 && g_out[1]->cli_port == 40000);
+    rx += 10;
+    tx += 5;
+    rx2 += 20;
+    tx2 += 6;
+
+    /* (f) Depth 1024: 1024 recvs, then 1024 requests, 1024 sends, 1024 responses: all three rings grow. */
+    from = nrec(f.hdr);
+    ep = do_epoll(f.w);
+    for (uint32_t i = 0; i < 1024; i++)
+        g_recv[i] = do_recv(f.w, 40, 3);
+    for (uint32_t i = 0; i < 1024; i++)
+        mux_trace_request_end(40, rx + 3 * (i + 1));
+    for (uint32_t i = 0; i < 1024; i++)
+        g_send[i] = do_send(f.w, 40, 4);
+    const struct mux_trace_conn *c40 = conn_find(f.w, 40);
+    assert(c40 && c40->fr && c40->fr->r.cap == 1024 && c40->fr->q.cap == 1024 && c40->fr->s.cap == 1024);
+    assert(c40->fr->r.count == 0 && c40->fr->q.count == 1024 && c40->fr->s.count == 1024);
+    for (uint32_t i = 0; i < 1024; i++)
+        mux_trace_response_end(40, tx + 4 * (i + 1));
+    assert(c40->fr->q.count == 0 && c40->fr->s.count == 0);
+    assert(framed_recs(f.hdr, from, g_out, MAXREQ) == 1024);
+    for (uint32_t i = 0; i < 1024; i++)
+        check_rec(g_out[i], rx + 3 * (i + 1), tx + 4 * (i + 1), &g_recv[i], &g_recv[i], &ep,
+                  &g_send[i], &g_send[i]);
+    rx += 3 * 1024;
+    tx += 4 * 1024;
+
+    /* (g) Paused mid-request: the request whose recv the pause missed gets no record; the next one does. */
+    from = nrec(f.hdr);
+    __atomic_store_n(&f.ctrl->active, 0U, __ATOMIC_RELEASE);
+    do_recv(f.w, 40, 10);
+    __atomic_store_n(&f.ctrl->active, 1U, __ATOMIC_RELEASE);
+    mux_trace_request_end(40, rx + 10);
+    do_send(f.w, 40, 10);
+    mux_trace_response_end(40, tx + 10);
+    ep = do_epoll(f.w);
+    r1 = do_recv(f.w, 40, 10);
+    mux_trace_request_end(40, rx + 20);
+    s1 = do_send(f.w, 40, 10);
+    mux_trace_response_end(40, tx + 20);
+    assert(framed_recs(f.hdr, from, g_out, MAXREQ) == 1);
+    check_rec(g_out[0], rx + 20, tx + 20, &r1, &r1, &ep, &s1, &s1);
+    rx += 20;
+    tx += 20;
+
+    /* (h) Paused hooks only count: their requests leave no record and no stamp. */
+    from = nrec(f.hdr);
+    __atomic_store_n(&f.ctrl->active, 0U, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < 5; i++) {
+        do_recv(f.w, 40, 10);
+        mux_trace_request_end(40, rx + 10 * (i + 1));
+        do_send(f.w, 40, 10);
+        mux_trace_response_end(40, tx + 10 * (i + 1));
+    }
+    rx += 50;
+    tx += 50;
+    __atomic_store_n(&f.ctrl->active, 1U, __ATOMIC_RELEASE);
+    run_batch(&f, 40, 4, &rx, &tx);
+    assert(framed_recs(f.hdr, from, g_out, MAXREQ) == 4);
+
+    /* (i) An epoll_uring short send: the tracer counted 50, 20 went; the rest resubmitted. */
+    from = nrec(f.hdr);
+    ep = do_epoll(f.w);
+    r1 = do_recv(f.w, 40, 12);
+    mux_trace_request_end(40, rx + 12);
+    s1 = do_send(f.w, 40, 50);
+    mux_trace_on_send_unsent(f.w, 40, 30);
+    assert(c40->tx_bytes_total == (uint64_t)tx + 20);
+    s2 = do_send(f.w, 40, 30);
+    mux_trace_response_end(40, tx + 50);
+    assert(framed_recs(f.hdr, from, g_out, MAXREQ) == 1);
+    check_rec(g_out[0], rx + 12, tx + 50, &r1, &r1, &ep, &s1, &s2);
+    rx += 12;
+    tx += 50;
+
+    /* (j) Offsets the stamps contradict (past the received bytes): no record, counted, never misattributed. */
+    from = nrec(f.hdr);
+    uint64_t dropped0 = f.hdr->dropped;
+    assert(dropped0 == 0);
+    do_recv(f.w, 40, 10);
+    mux_trace_request_end(40, rx + 11);
+    do_send(f.w, 40, 10);
+    mux_trace_response_end(40, tx + 10);
+    assert(f.w->frame_errors == 1 && f.hdr->dropped == dropped0 + 1);
+    assert(framed_recs(f.hdr, from, g_out, MAXREQ) == 0);
+
+    assert(f.hdr->dropped == dropped0 + 1 && stamp_alloc_fail_of(f.hdr) == 0);
+    /* A closed connection's stamps are freed (ASan's leak check sees the rest at fini). */
+    mux_trace_on_close(f.w, 41);
+    assert(conn_find(f.w, 41) == NULL);
+    fx_close(&f);
+}
+
+/* An application that frames after an unframed record was written: the worker stays unframed. */
+static void test_framing_refused(void)
+{
+    struct fx f;
+    fx_open(&f, 21);
+    __atomic_store_n(&f.ctrl->active, 1U, __ATOMIC_RELEASE);
+    mux_trace_on_accept_ip4(f.w, 3, 40, 0x0A000001U, 40000, 0, 0);
+    do_recv(f.w, 40, 10);
+    do_send(f.w, 40, 10);
+    mux_trace_request_end(40, 20);
+    mux_trace_response_end(40, 20);
+    do_recv(f.w, 40, 10);
+    do_send(f.w, 40, 10);
+    assert(!f.w->framed && f.w->framing_refused && f.hdr->version == SB_RING_VERSION_COMPACT);
+    const union sb_trace_rec *recs = expand(f.hdr);
+    uint32_t n = 0;
+    for (uint64_t i = 0; i < g_nexpanded; i++) {
+        assert(recs[i].type != SB_REC_MUX_REQ_FRAMED);
+        n += recs[i].type == SB_REC_MUX_REQ;
+    }
+    assert(n == 2);
+    fx_close(&f);
+}
+
+static int g_err_fd = -1, g_saved_err = -1;
+static char g_err_path[64];
+
+static void capture_stderr(void)
+{
+    fflush(stderr);
+    strcpy(g_err_path, "/tmp/mux_trace_stderr_XXXXXX");
+    g_err_fd = mkstemp(g_err_path);
+    assert(g_err_fd >= 0);
+    g_saved_err = dup(2);
+    assert(dup2(g_err_fd, 2) == 2);
+}
+
+/* The lines containing `needle` written to stderr since capture_stderr(). */
+static unsigned release_stderr(const char *needle)
+{
+    fflush(stderr);
+    assert(dup2(g_saved_err, 2) == 2);
+    close(g_saved_err);
+    char buf[8192];
+    ssize_t n = pread(g_err_fd, buf, sizeof(buf) - 1, 0);
+    assert(n >= 0);
+    buf[n] = '\0';
+    close(g_err_fd);
+    unlink(g_err_path);
+    fputs(buf, stderr);
+    unsigned lines = 0;
+    for (char *p = buf; (p = strstr(p, needle)) != NULL; p++)
+        lines++;
+    return lines;
+}
+
+/*
+ * Stamp growth that fails: the stamps are not stored, every request they would have timed is dropped (counted
+ * in dropped, the failures in stamp_alloc_fail, one stderr line), and no other request takes their stamps.
+ */
+static void test_framed_alloc_fail(void)
+{
+    struct fx f;
+    fx_open(&f, 22);
+    __atomic_store_n(&f.ctrl->active, 1U, __ATOMIC_RELEASE);
+    mux_trace_request_end(999, 1);
+    mux_trace_on_accept_ip4(f.w, 3, 40, 0x0A000001U, 40000, 0, 0);
+    uint32_t rx = 0, tx = 0;
+    run_batch(&f, 40, 1, &rx, &tx); /* Q, R and S hold 4 each */
+    capture_stderr();
+
+    /* (a) Q: 12 requests parsed before any reply. Request 4 finds Q (4 stamps) full and cannot grow it; 5
+     * grows it to 8; 9 finds it full again and cannot: 5..8, stored since the lost range began, join it
+     * (popped from Q's tail) and [4, 10) is dropped; 10 and 11 are stored again. */
+    uint64_t from = nrec(f.hdr);
+    struct ev ep = do_epoll(f.w);
+    struct ev rv = do_recv(f.w, 40, 120);
+    for (uint32_t i = 0; i < 12; i++) {
+        if (i == 4 || i == 9)
+            g_alloc_fail = 1;
+        mux_trace_request_end(40, rx + 10 * (i + 1));
+        assert(g_alloc_fail == 0);
+    }
+    assert(g_alloc_failed == 2 && stamp_alloc_fail_of(f.hdr) == 2);
+    for (uint32_t i = 0; i < 12; i++) {
+        g_send[i] = do_send(f.w, 40, 10);
+        mux_trace_response_end(40, tx + 10 * (i + 1));
+    }
+    assert(f.hdr->dropped == 6);
+    assert(framed_recs(f.hdr, from, g_out, MAXREQ) == 6);
+    for (uint32_t i = 0; i < 6; i++) {
+        uint32_t r = i < 4 ? i : i + 6;
+        check_rec(g_out[i], rx + 10 * (r + 1), tx + 10 * (r + 1), &rv, &rv, &ep, &g_send[r], &g_send[r]);
+    }
+    rx += 120;
+    tx += 120;
+
+    /* (b) R: the fifth of five recvs before any parse is lost: the requests in its bytes are dropped. */
+    from = nrec(f.hdr);
+    uint64_t dropped0 = f.hdr->dropped;
+    ep = do_epoll(f.w);
+    for (uint32_t i = 0; i < 5; i++) {
+        if (i == 4)
+            g_alloc_fail = 1;
+        g_recv[i] = do_recv(f.w, 40, i == 4 ? 20 : 10);
+    }
+    /* Requests: [0,10) [10,20) [20,30) [30,45) spans recv 3 and the lost recv 4, [45,60) in recv 4. */
+    const uint32_t ends[] = {10, 20, 30, 45, 60};
+    for (uint32_t i = 0; i < 5; i++)
+        mux_trace_request_end(40, rx + ends[i]);
+    for (uint32_t i = 0; i < 5; i++) {
+        g_send[i] = do_send(f.w, 40, 7);
+        mux_trace_response_end(40, tx + 7 * (i + 1));
+    }
+    assert(stamp_alloc_fail_of(f.hdr) == 3 && f.hdr->dropped == dropped0 + 2);
+    assert(framed_recs(f.hdr, from, g_out, MAXREQ) == 3);
+    for (uint32_t i = 0; i < 3; i++)
+        check_rec(g_out[i], rx + ends[i], tx + 7 * (i + 1), &g_recv[i], &g_recv[i], &ep,
+                  &g_send[i], &g_send[i]);
+    rx += 60;
+    tx += 35;
+
+    /* (c) S: the fifth of five sends before any response end is lost: the responses in its bytes drop. */
+    from = nrec(f.hdr);
+    dropped0 = f.hdr->dropped;
+    ep = do_epoll(f.w);
+    rv = do_recv(f.w, 40, 25);
+    for (uint32_t i = 0; i < 5; i++)
+        mux_trace_request_end(40, rx + 5 * (i + 1));
+    for (uint32_t i = 0; i < 5; i++) {
+        if (i == 4)
+            g_alloc_fail = 1;
+        g_send[i] = do_send(f.w, 40, 10);
+    }
+    for (uint32_t i = 0; i < 5; i++)
+        mux_trace_response_end(40, tx + 10 * (i + 1));
+    assert(stamp_alloc_fail_of(f.hdr) == 4 && f.hdr->dropped == dropped0 + 1);
+    assert(framed_recs(f.hdr, from, g_out, MAXREQ) == 4);
+    for (uint32_t i = 0; i < 4; i++)
+        check_rec(g_out[i], rx + 5 * (i + 1), tx + 10 * (i + 1), &rv, &rv, &ep, &g_send[i], &g_send[i]);
+    rx += 25;
+    tx += 50;
+
+    /* (d) After the failures the connection traces as before. */
+    run_batch(&f, 40, 8, &rx, &tx);
+
+    /* (e) A connection whose stamps could not be allocated at accept: its requests are dropped. */
+    g_alloc_fail = 1;
+    mux_trace_on_accept_ip4(f.w, 3, 41, 0x0A000001U, 40001, 0, 0);
+    assert(g_alloc_fail == 0 && conn_find(f.w, 41)->fr == NULL);
+    from = nrec(f.hdr);
+    dropped0 = f.hdr->dropped;
+    for (uint32_t i = 0; i < 3; i++) {
+        do_recv(f.w, 41, 10);
+        mux_trace_request_end(41, 10 * (i + 1));
+        do_send(f.w, 41, 10);
+        mux_trace_response_end(41, 10 * (i + 1));
+    }
+    assert(stamp_alloc_fail_of(f.hdr) == 5 && f.hdr->dropped == dropped0 + 3);
+    assert(framed_recs(f.hdr, from, g_out, MAXREQ) == 0);
+
+    assert(release_stderr("no memory for") == 1);
+    fx_close(&f);
+}
+
+/* The conn's framed counters as a tuple, wherever they are kept (see struct mux_fd_counts). */
+static void counts_of(const struct mux_trace_worker *w, int fd, uint32_t out[6])
+{
+    if (!w->last_active && (uint32_t)fd < w->pcount_cap) {
+        const struct mux_fd_counts *p = &w->pcount[fd];
+        uint32_t v[6] = {p->rx, p->tx, p->nreq, p->nresp, p->req_end, p->resp_end};
+        memcpy(out, v, sizeof(v));
+        return;
+    }
+    const struct mux_trace_conn *c = conn_find((struct mux_trace_worker *)w, fd);
+    assert(c);
+    uint32_t v[6] = {(uint32_t)c->rx_bytes_total, (uint32_t)c->tx_bytes_total, c->nreq, c->nresp, c->req_end,
+                     c->resp_end};
+    memcpy(out, v, sizeof(v));
+}
+
+/* One paused request and response on fd: counted where the counters are kept, the connection untouched when
+ * that is pcount. */
+static void paused_request(struct fx *f, int fd, uint32_t *rx, uint32_t *tx, uint32_t nrx, uint32_t ntx)
+{
+    const struct mux_trace_conn *c = conn_find(f->w, fd);
+    struct mux_trace_conn before = *c;
+    uint32_t want[6], got[6];
+    counts_of(f->w, fd, want);
+    do_recv(f->w, fd, nrx);
+    *rx += nrx;
+    mux_trace_request_end(fd, *rx);
+    do_send(f->w, fd, ntx);
+    *tx += ntx;
+    mux_trace_response_end(fd, *tx);
+    want[0] += nrx;
+    want[1] += ntx;
+    want[2]++;
+    want[3]++;
+    want[4] = *rx;
+    want[5] = *tx;
+    counts_of(f->w, fd, got);
+    assert(memcmp(got, want, sizeof(got)) == 0);
+    if ((uint32_t)fd < f->w->pcount_cap)
+        assert(memcmp(c, &before, sizeof(before)) == 0);
+}
+
+/*
+ * A paused window: framed hooks count in pcount without touching their connection (in the connection for a
+ * descriptor pcount does not cover), and when the window opens again every record has its exact offsets; a
+ * request whose response crossed the pause, either way, has none; nothing is dropped or misattributed.
+ */
+static void test_framed_pause(void)
+{
+    struct fx f;
+    fx_open(&f, 23);
+    __atomic_store_n(&f.ctrl->active, 1U, __ATOMIC_RELEASE);
+    mux_trace_request_end(999, 1);
+    mux_trace_on_accept_ip4(f.w, 3, 40, 0x0A000001U, 40000, 0, 0);
+    assert(f.w->pcount_cap == MUX_PCOUNT_MIN);
+    uint32_t rx = 0, tx = 0;
+    uint64_t from0 = nrec(f.hdr);
+    run_batch(&f, 40, 4, &rx, &tx);
+
+    /* (a) A request parsed before the pause, answered during it; one parsed during it, answered after. */
+    do_epoll(f.w);
+    do_recv(f.w, 40, 10);
+    rx += 10;
+    mux_trace_request_end(40, rx);
+    __atomic_store_n(&f.ctrl->active, 0U, __ATOMIC_RELEASE);
+    do_send(f.w, 40, 30); /* closes the window, then counts in pcount */
+    tx += 30;
+    mux_trace_response_end(40, tx);
+    for (uint32_t i = 0; i < 3; i++)
+        paused_request(&f, 40, &rx, &tx, 10 + i, 20 + i);
+    do_recv(f.w, 40, 12);
+    rx += 12;
+    mux_trace_request_end(40, rx);
+    __atomic_store_n(&f.ctrl->active, 1U, __ATOMIC_RELEASE);
+    do_epoll(f.w); /* opens it */
+    do_send(f.w, 40, 25);
+    tx += 25;
+    mux_trace_response_end(40, tx);
+    run_batch(&f, 40, 2, &rx, &tx);
+    assert(framed_recs(f.hdr, from0, g_out, MAXREQ) == 4 + 2);
+
+    /* (b) A descriptor above MUX_PCOUNT_MAX counts in its connection while paused, as exactly. */
+    const int big = (int)MUX_PCOUNT_MAX + 4464;
+    mux_trace_on_accept_ip4(f.w, 3, big, 0x0A000001U, 40002, 0, 0);
+    assert((uint32_t)big >= f.w->pcount_cap);
+    uint32_t brx = 0, btx = 0;
+    run_batch(&f, big, 3, &brx, &btx);
+    __atomic_store_n(&f.ctrl->active, 0U, __ATOMIC_RELEASE);
+    do_epoll(f.w);
+    for (uint32_t i = 0; i < 4; i++)
+        paused_request(&f, big, &brx, &btx, 7, 9);
+    __atomic_store_n(&f.ctrl->active, 1U, __ATOMIC_RELEASE);
+    run_batch(&f, big, 3, &brx, &btx);
+
+    /* (c) pcount cannot grow for fd 2000 (paused): it counts in its connection. Fd 3000 grows pcount to 4096,
+     * which takes fd 2000's counters from its connection; from then on fd 2000 counts in pcount. */
+    __atomic_store_n(&f.ctrl->active, 0U, __ATOMIC_RELEASE);
+    do_epoll(f.w);
+    g_pcount_fail = 1;
+    capture_stderr();
+    mux_trace_on_accept_ip4(f.w, 3, 2000, 0x0A000001U, 40003, 0, 0);
+    assert(release_stderr("paused counters") == 1);
+    assert(g_pcount_fail == 0 && f.w->pcount_cap == MUX_PCOUNT_MIN && f.w->pcount_failed == 1);
+    uint32_t crx = 0, ctx = 0;
+    paused_request(&f, 2000, &crx, &ctx, 15, 16);
+    const struct mux_trace_conn *c2000 = conn_find(f.w, 2000);
+    assert(c2000->rx_bytes_total == 15 && c2000->nreq == 1);
+    mux_trace_on_accept_ip4(f.w, 3, 3000, 0x0A000001U, 40004, 0, 0);
+    assert(f.w->pcount_cap == 4096);
+    paused_request(&f, 2000, &crx, &ctx, 15, 16);
+    paused_request(&f, 3000, &(uint32_t){0}, &(uint32_t){0}, 5, 6);
+    paused_request(&f, 40, &rx, &tx, 11, 12);
+    __atomic_store_n(&f.ctrl->active, 1U, __ATOMIC_RELEASE);
+    run_batch(&f, 2000, 5, &crx, &ctx);
+    run_batch(&f, 40, 5, &rx, &tx);
+
+    assert(f.hdr->dropped == 0 && f.w->frame_errors == 0 && stamp_alloc_fail_of(f.hdr) == 0);
+    fx_close(&f);
+}
+
+/* A worker framed while paused: pcount starts from the bytes its connections counted unframed. */
+static void test_framed_while_paused(void)
+{
+    struct fx f;
+    fx_open(&f, 24);
+    mux_trace_on_accept_ip4(f.w, 3, 40, 0x0A000001U, 40000, 0, 0);
+    mux_trace_on_accept_ip4(f.w, 3, 41, 0x0A000001U, 40001, 0, 0);
+    do_recv(f.w, 40, 100);
+    do_send(f.w, 40, 60);
+    do_recv(f.w, 41, 7);
+    assert(!f.w->framed && f.w->pcount_cap == 0);
+    uint32_t rx = 100, tx = 60;
+    mux_trace_request_end(40, rx);
+    mux_trace_response_end(40, tx);
+    assert(f.w->framed && f.w->pcount_cap == MUX_PCOUNT_MIN);
+    assert(f.w->pcount[40].rx == 100 && f.w->pcount[40].tx == 60 && f.w->pcount[41].rx == 7);
+    for (uint32_t i = 0; i < 3; i++)
+        paused_request(&f, 40, &rx, &tx, 30, 40);
+    __atomic_store_n(&f.ctrl->active, 1U, __ATOMIC_RELEASE);
+    run_batch(&f, 40, 8, &rx, &tx);
+    assert(f.hdr->dropped == 0 && f.w->frame_errors == 0);
+    fx_close(&f);
+}
+
 int main(void)
 {
     test_wire_layout();
     test_disabled_without_env();
     test_ring_mb_env_and_ceiling();
     test_cpu_cache();
+    test_framed();
+    test_framing_refused();
+    test_framed_alloc_fail();
+    test_framed_pause();
+    test_framed_while_paused();
 
     char dir_tmpl[] = "/tmp/mux_trace_test_XXXXXX";
     char *dir = mkdtemp(dir_tmpl);

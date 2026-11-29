@@ -145,6 +145,21 @@ ssize_t mux_send(int sockfd, const void *buf, size_t len, int flags);
 ssize_t mux_sendto(int sockfd, const void *buf, size_t len, int flags, const struct sockaddr *dest_addr, socklen_t addrlen);
 ssize_t mux_sendmsg(int sockfd, const struct msghdr *msg, int flags);
 
+/* Latency-trace framing (MUX_LATENCY_TRACE builds; no code otherwise): an
+ * application that knows its protocol's message boundaries calls
+ * mux_trace_request_end() after parsing each request with the RX stream
+ * offset after it, and mux_trace_response_end() after each response's last
+ * byte was sent with the TX stream offset after it; both count bytes from the
+ * accept, in order, on the worker's thread. The tracer then writes one record
+ * per request with its exact byte offsets. Also declared in src/mux_trace.h. */
+#ifdef MUX_LATENCY_TRACE
+void mux_trace_request_end(int fd, uint64_t rx_offset);
+void mux_trace_response_end(int fd, uint64_t tx_offset);
+#else
+static inline void mux_trace_request_end(int fd, uint64_t rx_offset) { (void)fd; (void)rx_offset; }
+static inline void mux_trace_response_end(int fd, uint64_t tx_offset) { (void)fd; (void)tx_offset; }
+#endif
+
 /* ============================================================
  * Completion-based API (proactor pattern)
  *
