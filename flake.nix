@@ -9,11 +9,12 @@
     ntcp.url = "github:minhuw/ntcp/34725777c8d8a8393a9a79e86cb714fa2f3f2113";
     # Other ntcp revs' sources, for benchmarks-ntcpfix-<arm> alone (flake.nix ntcpArms):
     # ntcp master, its perf/tx-reclaim fix, perf/tx-burst on top of that and
-    # perf/tx-fastpath (Tier A) on top of perf/tx-burst.
+    # perf/tx-fastpath (Tier A) on top of perf/tx-burst, perf/tierb (Tier B) on top of that.
     ntcp-base = { url = "github:minhuw/ntcp/18c1f4772f5a1aa89fc2f5a98bcc5adbafb59b71"; flake = false; };
     ntcp-reclaim = { url = "github:minhuw/ntcp/ce468c7c4aac8a03b7f4e1d83e5c4b48a5feefaf"; flake = false; };
     ntcp-burst = { url = "github:minhuw/ntcp/61caf29aaa70d3855d84ceaa8863b595af0f2f99"; flake = false; };
     ntcp-fastA = { url = "github:minhuw/ntcp/318d1639bb7d77768dba6f2d780288f8c5c80b6f"; flake = false; };
+    ntcp-fastB = { url = "github:minhuw/ntcp/79e906919e51d0cbc94c701cf42c93625fbc71c2"; flake = false; };
 
     # Python packaging
     pyproject-nix = {
@@ -40,7 +41,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, flake-utils, ntcp, ntcp-base, ntcp-reclaim, ntcp-burst, ntcp-fastA, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
+  outputs = { self, nixpkgs, flake-utils, ntcp, ntcp-base, ntcp-reclaim, ntcp-burst, ntcp-fastA, ntcp-fastB, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
@@ -164,6 +165,8 @@
               # Tier A, and the shim skips a level-triggered EPOLLIN listing's poll after a
               # read that drained the socket (A4).
               fastA4 = { src = ntcp-fastA; patches = [ ./nix/patches/ntcp-shim-a4.patch ]; };
+              # Tier A and Tier B, with A4.
+              fastB4 = { src = ntcp-fastB; patches = [ ./nix/patches/ntcp-shim-a4.patch ]; };
             };
             ntcpAt = { src, patches ? [ ] }:
               let
