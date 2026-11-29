@@ -541,7 +541,10 @@ error_exit:
  */
 static int reta_mlx5_resize(void)
 {
-  if (!strcmp(eth_devinfo.driver_name, "net_mlx5")) {
+  /* the mlx5 PMD's names (DPDK drivers/common/mlx5/mlx5_common.h): a PCI
+   * device's, and a sub-function's on the auxiliary bus */
+  if (!strcmp(eth_devinfo.driver_name, "mlx5_pci") ||
+      !strcmp(eth_devinfo.driver_name, "mlx5_auxiliary")) {
     /* for mlx5 we can increase the size with a call to
      * rte_eth_dev_rss_reta_update with the target size, so just up the
      * reta_sizeo in devinfo so that the reta_setup() call increases it.
