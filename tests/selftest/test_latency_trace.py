@@ -4902,6 +4902,21 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertGreater(meta["phc_fit_residual_ns"], 900)
         self._skip_without_c_joiner()
 
+    def test_33_rounding_matches_python_round_and_c_parity(self) -> None:
+        """A summary value whose double lies just above a decimal tie (window 4680.2565 ms, as r4-lk2's
+        exec tail_p99_mean 28081539 / 6000) rounds up in both joiners, as Python's round() does; the C
+        joiner's former rint(v x 1000) took the exact product 4680256.5 to the even 4680.256."""
+        self.assertEqual(round(4_680_256_500 / 1_000_000.0, 3), 4680.257)
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t33_") as tmp:
+            tdir = Path(tmp)
+            mb = self.K2_MONO_BASE
+            self._k2_hw_build(tdir, t0s=[None], hw_flag=False, phc_anchors=[])
+            write_ctrl_file(tdir, open_mono_ns=mb, close_mono_ns=mb + 4_680_256_500)
+            meta = self._join_both(tdir, "linux")["metadata"]
+            self.assertEqual(meta["window_ms"], 4680.257)
+            self.assertEqual(meta["matched_requests"], 1)
+        self._skip_without_c_joiner()
+
 class TestLatencyTraceHarnessIntegration(unittest.TestCase):
     """Offline tests for Phase 1D wiring: plan/root_requests, bare.check_timestamps,
     and guest LatencyTraceSession / LatencyTraceHook lifecycle."""

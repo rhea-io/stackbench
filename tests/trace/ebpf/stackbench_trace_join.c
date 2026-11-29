@@ -4404,12 +4404,14 @@ static int64_t run_5bucket_attribution(
  * Statistics, JSON Output & Main Pipeline
  * ============================================================================ */
 
+/* Python's round(val, decimals): glibc's %.*f rounds the double's exact binary value (ties to even), as
+ * round() does. rint(val * 10^decimals) does not: the product itself rounds, e.g. 4680.2565 (just above
+ * the tie) x 1000 = 4680256.5 exactly, which rint takes to 4680.256 where round() gives 4680.257. */
 static void fprint_round(FILE *f, double val, int decimals) {
-    double scale = (decimals == 6) ? 1000000.0 : 1000.0;
-    double r = rint(val * scale) / scale;
-    if (r == 0.0) r = 0.0; /* avoid -0.0 */
     char buf[64];
-    snprintf(buf, sizeof(buf), "%.*f", decimals, r);
+    snprintf(buf, sizeof(buf), "%.*f", decimals, val);
+    if (buf[0] == '-' && strspn(buf + 1, "0.") == strlen(buf + 1))
+        memmove(buf, buf + 1, strlen(buf)); /* avoid -0.0 */
     char *dot = strchr(buf, '.');
     if (dot) {
         char *end = buf + strlen(buf) - 1;
