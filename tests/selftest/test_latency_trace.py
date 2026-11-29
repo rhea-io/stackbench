@@ -22,6 +22,7 @@ import tempfile
 import time
 import unittest
 from collections import Counter
+from fractions import Fraction
 
 TESTS_ROOT = Path(__file__).resolve().parents[1]
 for _p in (TESTS_ROOT, TESTS_ROOT / "guest" / "agent", TESTS_ROOT / "harness"):
@@ -913,6 +914,41 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(w1["preceding_requests"], [0])
             self.assertGreater(w1["buckets_ns"]["queue"], 0)
             self.assertEqual(sum(w1["buckets_ns"].values()), expected_r1_total)
+
+            # The DPDK hw_rx_ts ring starts both requests at T0, with the same rule as K2's, and reports the
+            # NIC-tick calibration: three anchors, read_clock bracket [tsc + 20, tsc + 60] = 20 ns, all on one
+            # line. --t-start sw starts them at T1 and keeps the T0 information.
+            self.assertEqual(meta["t_start_source"], {"nic": 2, "sw": 0})
+            self.assertEqual(meta["t0_to_t1_ns"], {"p50": 1_050.0, "p90": 1_410.0})
+            self.assertEqual((meta["nic_cal_anchor_count"], meta["nic_cal_width_min_ns"],
+                              meta["nic_cal_fit_residual_ns"]), (3, 20, 0))
+            self.assertEqual((meta["phc_anchor_count"], meta["phc_width_min_ns"], meta["phc_fit_residual_ns"]),
+                             (0, None, None))
+            self.assertEqual(self._join_both(tdir, "ntcp"), report)
+            sw = self._join_both(tdir, "ntcp", "sw")
+            self.assertEqual(sw["metadata"]["t_start_source"], {"nic": 0, "sw": 2})
+            for key in ("t0_to_t1_ns", "nic_cal_anchor_count", "nic_cal_width_min_ns", "nic_cal_fit_residual_ns"):
+                self.assertEqual(sw["metadata"][key], meta[key], key)
+            self.assertEqual({w["request_id"]: w["total_ns"] for w in sw["waterfalls"]},
+                             {0: r0_t6 - r0_t1, 1: r1_t6 - r1_t1})
+
+            # The 50 ms anchor's NIC clock read 300 ticks late: its distance from the least-squares line.
+            m = mono_base + 50_000_000
+            rx_recs[1] = rec_clock_sync(flags=join.SB_CLOCK_SYNC_HAS_NIC_CLK, cpu=33, tid=1001,
+                                        rdtsc_lo=tsc(m) - 20, mono_ns=m, rdtsc_mid=tsc(m) + 20,
+                                        nic_clk_ticks=nic(m + 20) + 300, rdtsc_hi=tsc(m) + 60)
+            write_ring_file(tdir / "dpdk_1001_rx_p0_q0.ring", kind=join.SB_RING_DPDK_RX, pid=1001, tid=1001,
+                            port_or_worker=0, queue_id=0, hw_rx_ts=True, driver_name="mlx5_pci", records=rx_recs)
+            xs = [Fraction(0), Fraction(50_000_300), Fraction(100_000_000)]
+            ys = [Fraction(0), Fraction(50_000_000), Fraction(100_000_000)]
+            mx, my = sum(xs) / 3, sum(ys) / 3
+            b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
+            worst = max(abs(y - (my + b * (x - mx))) for x, y in zip(xs, ys))
+            skewed = self._join_both(tdir, "ntcp")["metadata"]
+            self.assertEqual(skewed["nic_cal_fit_residual_ns"], round(worst))
+            self.assertEqual(skewed["nic_cal_fit_residual_ns"], 200)
+            self.assertEqual(skewed["t_start_source"], {"nic": 2, "sw": 0})
+        self._skip_without_c_joiner()
 
     def test_2_dpdk_e810_40bit_wrap_and_split_process(self) -> None:
         """Split-process Caladan/DPDK (different PIDs) with Intel E810 40-bit counter crossing (1 << 40)."""
@@ -4612,6 +4648,259 @@ class LatencyTraceTest(unittest.TestCase):
         if join_bin is None:
             self.skipTest("stackbench-trace-join not found: C joiner parity not checked")
 
+    # --- K2 NIC hardware RX stamps: PHC -> TSC -> CLOCK_MONOTONIC T0 -------------------------------------
+
+    K2_MONO_BASE = 22_000_000_000
+    K2_PHC_OFF = 1_700_000_000_000_000_000  # epoch-scale PHC ns
+    K2_PHC_SKEW_PPM = 50  # the PHC runs 50 ppm fast against CLOCK_MONOTONIC
+    K2_PHC_LAG_NS = 20_000  # PHC sample midpoint (rdtsc_hi) after the anchor's clock_gettime bracket
+
+    @classmethod
+    def _k2_phc(cls, m: int) -> int:
+        rel = m - cls.K2_MONO_BASE
+        assert rel % 20_000 == 0, rel  # 50 ppm of a multiple of 20 us is a whole ns: exact expectations
+        return cls.K2_PHC_OFF + rel + rel * cls.K2_PHC_SKEW_PPM // 1_000_000
+
+    def _k2_hw_build(self, tdir: Path, *, t0s: list[int | None], hw_flag: bool,
+                     phc_anchors: list[tuple[int, int, int]]) -> list[dict[str, int]]:
+        """One connection, len(t0s) requests 2 ms apart (test_25's stage times), in the K2 ring (TSC = 2 x
+        CLOCK_MONOTONIC). t0s[i]: request i's NIC stamp as CLOCK_MONOTONIC ns, written as PHC ns with
+        SB_KTRACE_PKT_HAS_T0_HW; None: no stamp. phc_anchors: (mono ns, width ns, rdtsc_hi offset ticks) of
+        SB_CLOCK_SYNC_HAS_PHC_NS anchors. Returns each request's T1 and T6."""
+        mono_base = self.K2_MONO_BASE
+        tsc = lambda m: 2 * m
+        cli_ip, srv_ip, srv_port, cli_port = 0x0A000002, 0x0A000001, 11211, 44200
+        req_len, resp_len, tid, tgid, cpu = 64, 32, 501, 500, 4
+        write_ctrl_file(tdir, open_mono_ns=mono_base, close_mono_ns=mono_base + 50_000_000)
+        (tdir / "ebpf_meta.json").write_text(
+            json.dumps({"mode": "linux", "driver_name": "mlx5_core", "hw_rx_ts": False, "sw_rx_ts": False,
+                        "mono_minus_realtime_ns": 0, "phc_sync": [], "ktrace": {"windows": 1, "dropped": 0},
+                        "ktrace_flags": join.SB_KTRACE_F_RX_TSC,
+                        "phc_tsc_sync": {"samples": len(phc_anchors),
+                                         "width_ns": [w for _, w, _ in phc_anchors]},
+                        "hwtstamp_config": {"rx_filter": 1, "tx_type": 0}}),
+            encoding="utf-8",
+        )
+        mux_recs = [rec_clock_sync(flags=0, cpu=cpu, tid=tid, rdtsc_lo=tsc(mono_base), mono_ns=mono_base,
+                                   rdtsc_mid=tsc(mono_base))]
+        kt_recs = [rec_clock_sync(flags=0, cpu=8, tid=600, rdtsc_lo=tsc(mono_base + 1_000),
+                                  mono_ns=mono_base + 1_000, rdtsc_mid=tsc(mono_base + 1_000))]
+        for m, width, hi_off in phc_anchors:
+            kt_recs.append(rec_clock_sync(
+                flags=join.SB_CLOCK_SYNC_HAS_PHC_NS, cpu=8, tid=600, rdtsc_lo=tsc(m), mono_ns=m,
+                rdtsc_mid=tsc(m), nic_clk_ticks=self._k2_phc(m + self.K2_PHC_LAG_NS),
+                rdtsc_hi=tsc(m + self.K2_PHC_LAG_NS) + hi_off, aux=width))
+        reqs: list[dict[str, int]] = []
+        for i, t0 in enumerate(t0s):
+            t1 = mono_base + 1_000_000 + i * 2_000_000
+            t2 = t1 + 4_000
+            t3 = t2 + 6_000
+            t4_en = t3 + 1_000
+            t4_ex = t4_en + 2_000
+            t5_en = t4_ex + 5_000
+            t5_ex = t5_en + 2_000
+            t6 = t5_ex + 3_000
+            reqs.append({"t1": t1, "t6": t6})
+            mux_recs.append(rec_mux_req(
+                cpu=cpu, tid=tid, t5_send_exit=tsc(t5_ex), dt3_epoll_ret=tsc(t5_ex) - tsc(t3),
+                dt4_recv_enter=tsc(t5_ex) - tsc(t4_en), dt4_recv_exit=tsc(t5_ex) - tsc(t4_ex),
+                dt5_send_enter=tsc(t5_ex) - tsc(t5_en), cli_ip=cli_ip, srv_ip=srv_ip, cli_port=cli_port,
+                srv_port=srv_port, rx_bytes_end=(i + 1) * req_len, tx_bytes_end=(i + 1) * resp_len,
+                rx_len=req_len, tx_len=resp_len, worker_id=0))
+            rx_flags = join.SB_EBPF_FLAG_HAS_T1_SW | join.SB_EBPF_FLAG_T1_TSC
+            if t0 is not None:
+                rx_flags |= join.SB_KTRACE_PKT_HAS_T0_HW
+            kt_recs.append(rec_ebpf_pkt(
+                is_rx=True, flags=rx_flags, cpu=cpu, tid=0, t2_or_t6_mono_ns=tsc(t2),
+                t0_hwtstamp_ns=self._k2_phc(t0) if t0 is not None else 0, t1_skb_tstamp_ns=tsc(t1),
+                cli_ip=cli_ip, srv_ip=srv_ip, cli_port=cli_port, srv_port=srv_port,
+                tcp_seq=1000 + i * req_len, payload_len=req_len))
+            kt_recs.append(rec_ebpf_pkt(
+                is_rx=False, flags=0, cpu=cpu, tid=tid, t2_or_t6_mono_ns=tsc(t6), t0_hwtstamp_ns=0,
+                t1_skb_tstamp_ns=0, cli_ip=cli_ip, srv_ip=srv_ip, cli_port=cli_port, srv_port=srv_port,
+                tcp_seq=2000 + i * resp_len, payload_len=resp_len))
+        mux_recs.append(rec_clock_sync(flags=0, cpu=cpu, tid=tid, rdtsc_lo=tsc(mono_base + 50_000_000),
+                                       mono_ns=mono_base + 50_000_000, rdtsc_mid=tsc(mono_base + 50_000_000)))
+        kt_recs.append(rec_clock_sync(flags=0, cpu=8, tid=600, rdtsc_lo=tsc(mono_base + 49_000_000),
+                                      mono_ns=mono_base + 49_000_000, rdtsc_mid=tsc(mono_base + 49_000_000)))
+        write_ring_file(tdir / "mux_500_w0.ring", kind=join.SB_RING_MUX, pid=tgid, tid=tid, port_or_worker=0,
+                        queue_id=0, hw_rx_ts=False, driver_name="linux", records=mux_recs)
+        write_ring_file(
+            tdir / "ebpf_600.ring", kind=join.SB_RING_EBPF, pid=600, tid=600, port_or_worker=0, queue_id=0,
+            hw_rx_ts=False, driver_name="mlx5_core",
+            records=[
+                rec_conn_isn(direction=0, cpu=cpu, tid=tid, ts=mono_base + 100, cli_ip=cli_ip, srv_ip=srv_ip,
+                             cli_port=cli_port, srv_port=srv_port, first_data_seq=1000),
+                rec_conn_isn(direction=1, cpu=cpu, tid=tid, ts=mono_base + 100, cli_ip=cli_ip, srv_ip=srv_ip,
+                             cli_port=cli_port, srv_port=srv_port, first_data_seq=2000),
+            ],
+        )
+        write_ring_file(tdir / "ktrace_600.ring", kind=join.SB_RING_KTRACE, pid=600, tid=600, port_or_worker=0,
+                        queue_id=0, hw_rx_ts=hw_flag, driver_name="mlx5_core", clock_domain=join.SB_RING_CLOCK_TSC,
+                        records=kt_recs)
+        return reqs
+
+    def _join_both(self, tdir: Path, stack: str, t_start: str = "auto") -> dict:
+        """The Python report, checked against the C joiner's when that is built (else the caller skips)."""
+        py_report = join.join_trace(tdir, stack=stack, waterfalls_k=10, t_start_mode=t_start)
+        validate_report_schema(self, py_report)
+        self.assertEqual(py_report["metadata"]["t_start_mode"], t_start)
+        join_bin = _find_trace_tool("stackbench-trace-join")
+        if join_bin is not None:
+            out_json = tdir / f"c_report_{t_start}.json"
+            res = subprocess.run([join_bin, "--trace-dir", str(tdir), "--stack", stack, "--out", str(out_json),
+                                  "--t-start", t_start], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(json.loads(out_json.read_text(encoding="utf-8")), py_report)
+        return py_report
+
+    def _skip_without_c_joiner(self) -> None:
+        if _find_trace_tool("stackbench-trace-join") is None:
+            self.skipTest("stackbench-trace-join not found: C joiner parity not checked")
+
+    def test_30_k2_without_hw_stamps_all_sw_and_c_parity(self) -> None:
+        """K2 without NIC stamps: every request starts at T1 (t_start_source all sw), nothing counts as
+        t0_invalid and the PHC keys are empty. Gate control: stamps and PHC anchors in a ring whose header
+        hw flag (and the meta file's) is off give the same: the ktrace header flag opens the gate."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t30_") as tmp:
+            tdir = Path(tmp)
+            reqs = self._k2_hw_build(tdir, t0s=[None, None, None], hw_flag=False, phc_anchors=[])
+            meta = self._join_both(tdir, "linux")["metadata"]
+            self.assertEqual(meta["matched_requests"], 3)
+            self.assertEqual(meta["t_start_source"], {"nic": 0, "sw": 3})
+            self.assertEqual(meta["t0_invalid_count"], 0)
+            self.assertFalse(meta["hw_rx_ts"])
+            self.assertEqual(meta["t0_to_t1_ns"], {"p50": None, "p90": None})
+            self.assertEqual((meta["phc_anchor_count"], meta["phc_width_min_ns"], meta["phc_fit_residual_ns"]),
+                             (0, None, None))
+            self.assertEqual((meta["nic_cal_anchor_count"], meta["nic_cal_width_min_ns"],
+                              meta["nic_cal_fit_residual_ns"]), (0, None, None))
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t30g_") as tmp:
+            tdir = Path(tmp)
+            mb = self.K2_MONO_BASE
+            reqs = self._k2_hw_build(
+                tdir, t0s=[mb + 960_000, mb + 2_960_000, mb + 4_960_000], hw_flag=False,
+                phc_anchors=[(mb + 20_000, 500, 0), (mb + 49_000_000, 500, 0)])
+            report = self._join_both(tdir, "linux")
+            meta = report["metadata"]
+            self.assertEqual(meta["t_start_source"], {"nic": 0, "sw": 3})
+            self.assertEqual(meta["t0_invalid_count"], 0)
+            self.assertEqual(meta["t0_to_t1_ns"], {"p50": None, "p90": None})
+            self.assertEqual(meta["phc_anchor_count"], 2)
+            self.assertEqual(sorted(wf["total_ns"] for wf in report["waterfalls"]),
+                             sorted(r["t6"] - r["t1"] for r in reqs))
+        self._skip_without_c_joiner()
+
+    def test_31_k2_hw_stamps_phc_anchors_exact_t0_and_c_parity(self) -> None:
+        """K2 NIC stamps in PHC ns (offset 1.7e18 ns, 50 ppm fast) with three PHC anchors (least squares):
+        each T0 lands exactly on its CLOCK_MONOTONIC ns, the request starts there and notify_sync grows by
+        T1 - T0 over the T1-start join; t0_to_t1_ns, the PHC width and the zero fit residual are reported.
+        --t-start sw on the same ring starts every request at T1 again and still reports t0_to_t1_ns.
+        Negative control: T0 read at the anchors' rdtsc_mid instead of rdtsc_hi would be 20 us early."""
+        mb = self.K2_MONO_BASE
+        ds = [20_000, 40_000, 60_000, 80_000]
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t31_") as tmp:
+            tdir = Path(tmp)
+            t1s = [mb + 1_000_000 + i * 2_000_000 for i in range(len(ds))]
+            reqs = self._k2_hw_build(
+                tdir, t0s=[t1 - d for t1, d in zip(t1s, ds)], hw_flag=True,
+                phc_anchors=[(mb + 20_000, 600, 0), (mb + 25_000_000, 450, 0), (mb + 49_000_000, 700, 0)])
+            nic = self._join_both(tdir, "linux", "auto")
+            sw = self._join_both(tdir, "linux", "sw")
+            meta = nic["metadata"]
+            self.assertEqual(meta["matched_requests"], 4)
+            self.assertTrue(meta["hw_rx_ts"])
+            self.assertEqual(meta["t_start_source"], {"nic": 4, "sw": 0})
+            self.assertEqual(meta["t0_invalid_count"], 0)
+            self.assertEqual(meta["monotonic_clamp_count"], 0)
+            # percentile p50 of 20/40/60/80 us: midway 40 and 60; p90: 60 + 0.7 x 20
+            self.assertEqual(meta["t0_to_t1_ns"], {"p50": 50_000.0, "p90": 74_000.0})
+            self.assertEqual((meta["phc_anchor_count"], meta["phc_width_min_ns"], meta["phc_fit_residual_ns"]),
+                             (3, 450, 0))
+            self.assertEqual(nic["stages_ns"]["t0_to_t1"]["count"], 4)
+            sw_meta = sw["metadata"]
+            self.assertFalse(sw_meta["hw_rx_ts"])
+            self.assertEqual(sw_meta["t_start_source"], {"nic": 0, "sw": 4})
+            self.assertEqual(sw_meta["t0_invalid_count"], 0)
+            for key in ("t0_to_t1_ns", "phc_anchor_count", "phc_width_min_ns", "phc_fit_residual_ns"):
+                self.assertEqual(sw_meta[key], meta[key], key)
+            self.assertEqual(sw["stages_ns"]["t0_to_t1"]["count"], 0)
+            nic_wf = {wf["request_id"]: wf for wf in nic["waterfalls"]}
+            sw_wf = {wf["request_id"]: wf for wf in sw["waterfalls"]}
+            self.assertEqual(sorted(nic_wf), [0, 1, 2, 3])
+            for i, (r, d) in enumerate(zip(reqs, ds)):
+                self.assertEqual(nic_wf[i]["stages_ns"]["t0_to_t1"], d)
+                self.assertEqual(nic_wf[i]["total_ns"], r["t6"] - (r["t1"] - d))
+                self.assertEqual(sw_wf[i]["total_ns"], r["t6"] - r["t1"])
+                self.assertNotIn("t0_to_t1", sw_wf[i]["stages_ns"])
+                expected = dict(sw_wf[i]["buckets_ns"])
+                expected["notify_sync"] += d
+                self.assertEqual(nic_wf[i]["buckets_ns"], expected)
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t31n_") as tmp:
+            tdir = Path(tmp)
+            # rdtsc_hi shifted back to rdtsc_mid (the PHC sample's lag dropped): every T0 is 20 us early
+            self._k2_hw_build(
+                tdir, t0s=[t1 - d for t1, d in zip(t1s, ds)], hw_flag=True,
+                phc_anchors=[(m, w, -2 * self.K2_PHC_LAG_NS)
+                             for m, w in ((mb + 20_000, 600), (mb + 25_000_000, 450), (mb + 49_000_000, 700))])
+            report = self._join_both(tdir, "linux")
+            got = sorted(wf["stages_ns"]["t0_to_t1"] for wf in report["waterfalls"])
+            self.assertEqual(got, [d + self.K2_PHC_LAG_NS for d in ds])
+        self._skip_without_c_joiner()
+
+    def test_32_k2_mixed_stamps_sanity_and_no_anchor_and_c_parity(self) -> None:
+        """K2 with two PHC anchors (the exact two-point line): two stamped requests start at T0, an
+        unstamped one and one whose T0 converts 60 ms before T1 (past MAX_T0_SANITY_NS) at T1, the latter
+        counted in t0_invalid. Stamps without any PHC anchor: every request at T1, each stamp t0_invalid.
+        Three anchors with the middle one's TSC 3000 ticks late: the residual is that anchor's distance
+        from the least-squares line, in ns."""
+        mb = self.K2_MONO_BASE
+        t1s = [mb + 1_000_000 + i * 2_000_000 for i in range(4)]
+        t0s = [t1s[0] - 40_000, t1s[1] - 20_000, None, t1s[3] - 60_000_000]
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t32_") as tmp:
+            tdir = Path(tmp)
+            reqs = self._k2_hw_build(tdir, t0s=t0s, hw_flag=True,
+                                     phc_anchors=[(mb + 20_000, 800, 0), (mb + 49_000_000, 650, 0)])
+            report = self._join_both(tdir, "linux")
+            meta = report["metadata"]
+            self.assertEqual(meta["matched_requests"], 4)
+            self.assertEqual(meta["t_start_source"], {"nic": 2, "sw": 2})
+            self.assertEqual(meta["t0_invalid_count"], 1)
+            self.assertEqual(meta["t0_to_t1_ns"], {"p50": 30_000.0, "p90": 38_000.0})
+            self.assertEqual((meta["phc_anchor_count"], meta["phc_width_min_ns"], meta["phc_fit_residual_ns"]),
+                             (2, 650, 0))
+            wf = {w["request_id"]: w for w in report["waterfalls"]}
+            self.assertEqual([wf[i]["total_ns"] for i in range(4)],
+                             [reqs[0]["t6"] - t0s[0], reqs[1]["t6"] - t0s[1],
+                              reqs[2]["t6"] - reqs[2]["t1"], reqs[3]["t6"] - reqs[3]["t1"]])
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t32a_") as tmp:
+            tdir = Path(tmp)
+            reqs = self._k2_hw_build(tdir, t0s=t0s[:2], hw_flag=True, phc_anchors=[])
+            report = self._join_both(tdir, "linux")
+            meta = report["metadata"]
+            self.assertEqual(meta["t_start_source"], {"nic": 0, "sw": 2})
+            self.assertEqual(meta["t0_invalid_count"], 2)
+            self.assertFalse(meta["hw_rx_ts"])
+            self.assertEqual(meta["t0_to_t1_ns"], {"p50": None, "p90": None})
+            self.assertEqual((meta["phc_anchor_count"], meta["phc_width_min_ns"], meta["phc_fit_residual_ns"]),
+                             (0, None, None))
+            self.assertEqual(sorted(w["total_ns"] for w in report["waterfalls"]),
+                             sorted(r["t6"] - r["t1"] for r in reqs))
+        with tempfile.TemporaryDirectory(prefix="sb_trace_t32r_") as tmp:
+            tdir = Path(tmp)
+            anchors = [(mb + 20_000, 500, 0), (mb + 25_000_000, 500, 3_000), (mb + 49_000_000, 500, 0)]
+            self._k2_hw_build(tdir, t0s=t0s[:2], hw_flag=True, phc_anchors=anchors)
+            meta = self._join_both(tdir, "linux")["metadata"]
+            self.assertEqual(meta["t_start_source"], {"nic": 2, "sw": 0})
+            # Exact least squares of TSC on PHC: the largest residual (ticks) over the slope (ticks/ns).
+            xs = [Fraction(self._k2_phc(m + self.K2_PHC_LAG_NS)) for m, _, _ in anchors]
+            ys = [Fraction(2 * (m + self.K2_PHC_LAG_NS) + off) for m, _, off in anchors]
+            mx, my = sum(xs) / 3, sum(ys) / 3
+            b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
+            worst = max(abs(y - (my + b * (x - mx))) for x, y in zip(xs, ys))
+            self.assertEqual(meta["phc_fit_residual_ns"], round(worst / b))
+            self.assertGreater(meta["phc_fit_residual_ns"], 900)
+        self._skip_without_c_joiner()
 
 class TestLatencyTraceHarnessIntegration(unittest.TestCase):
     """Offline tests for Phase 1D wiring: plan/root_requests, bare.check_timestamps,

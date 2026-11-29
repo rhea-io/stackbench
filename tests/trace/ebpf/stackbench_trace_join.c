@@ -31,6 +31,9 @@
 #define RING_HDR_SIZE 128U
 
 #define MAX_T0_SANITY_NS 50000000LL
+
+/* The join reads K2's t0 flag where it reads the eBPF one. */
+_Static_assert(SB_KTRACE_PKT_HAS_T0_HW == SB_EBPF_FLAG_HAS_T0_HW, "K2 and eBPF T0 flags differ");
 #define MAX_SKB_TS_DIFF_NS 60000000000LL
 
 static int get_num_threads(void) {
@@ -265,6 +268,7 @@ typedef struct {
     uint8_t flags;
     uint8_t t1_sw_valid;
     uint8_t has_t0;
+    uint8_t has_t0_tsc;  /* TSC-domain rings: t0_tsc_mono_ns holds t0_raw mapped PHC -> TSC -> MONO */
     uint16_t cpu;
     uint16_t cli_port;
     uint16_t srv_port;
@@ -285,6 +289,7 @@ typedef struct {
     int64_t t0_mono_ns;
     int64_t t1_mono_ns;
     int64_t t2_or_t6_mono_ns;
+    int64_t t0_tsc_mono_ns;
 } PktRec;
 VEC_DEFINE(PktVec, PktRec)
 
@@ -1382,6 +1387,8 @@ static void read_ring_file(
             pr->flags = p->flags;
             pr->t1_sw_valid = 0;
             pr->has_t0 = 0;
+            pr->has_t0_tsc = 0;
+            pr->t0_tsc_mono_ns = 0;
             pr->cpu = p->cpu;
             pr->cli_port = p->cli_port;
             pr->srv_port = p->srv_port;
@@ -1812,6 +1819,134 @@ static bool phc_cal_convert(const PhcCalibrator *cal, int64_t t0_phc_ns, int64_t
     if (diff < 0 || diff > MAX_T0_SANITY_NS) return false;
     *out_t0 = t0_mono;
     return true;
+}
+
+/* Least-squares line y = my + b * (x - mx) over small integer deltas. Plain double operations in
+ * join.py's lsq_line order (the build is ISO C: no FMA contraction), so both joiners agree bit for bit. */
+static void lsq_line(const int64_t *xs, const int64_t *ys, size_t n, double *mx, double *my, double *b) {
+    double sx = 0.0, sy = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        sx += (double)xs[i];
+        sy += (double)ys[i];
+    }
+    *mx = sx / (double)n;
+    *my = sy / (double)n;
+    double sxx = 0.0, sxy = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double dx = (double)xs[i] - *mx;
+        sxx += dx * dx;
+        sxy += dx * ((double)ys[i] - *my);
+    }
+    *b = sxy / sxx;
+}
+
+static double lsq_max_residual(const int64_t *xs, const int64_t *ys, size_t n, double mx, double my, double b) {
+    double worst = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double r = fabs((double)ys[i] - (my + b * ((double)xs[i] - mx)));
+        if (r > worst) worst = r;
+    }
+    return worst;
+}
+
+/* Linux PHC ns -> RDTSC over one TSC-domain ring's SB_CLOCK_SYNC_HAS_PHC_NS anchors (nic_clk_ticks =
+ * PHC ns, rdtsc_hi = TSC at the PHC sample's midpoint). Two anchors: the exact line through both.
+ * Three or more: a least-squares line. Fewer than two: none (join.py's PhcTscCalibrator). */
+typedef struct {
+    uint64_t phc_ns;
+    uint64_t tsc;
+} PhcTscAnchor;
+VEC_DEFINE(PhcTscAnchorVec, PhcTscAnchor)
+
+typedef struct {
+    PhcTscAnchor *anchors;
+    size_t len;
+    bool has_fit;
+    double mx, my, b;
+    bool has_residual;
+    int64_t residual_ns;
+} PhcTscCalibrator;
+
+static int cmp_phc_tsc_anchor(const void *a, const void *b) {
+    const PhcTscAnchor *x = (const PhcTscAnchor *)a;
+    const PhcTscAnchor *y = (const PhcTscAnchor *)b;
+    if (x->phc_ns != y->phc_ns) return (x->phc_ns > y->phc_ns) - (x->phc_ns < y->phc_ns);
+    return (x->tsc > y->tsc) - (x->tsc < y->tsc);
+}
+
+static void phc_tsc_cal_init(PhcTscCalibrator *cal, const PhcTscAnchor *anchors, size_t n) {
+    memset(cal, 0, sizeof(*cal));
+    if (n == 0) return;
+    PhcTscAnchor *s = (PhcTscAnchor *)xmalloc(n * sizeof(PhcTscAnchor));
+    memcpy(s, anchors, n * sizeof(PhcTscAnchor));
+    qsort(s, n, sizeof(PhcTscAnchor), cmp_phc_tsc_anchor);
+    size_t nf = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (nf == 0 || (s[i].phc_ns > s[nf - 1].phc_ns && s[i].tsc > s[nf - 1].tsc)) s[nf++] = s[i];
+    }
+    cal->anchors = s;
+    cal->len = nf;
+    if (nf < 2) return;
+    cal->has_residual = true;
+    if (nf == 2) return;
+    int64_t *xs = (int64_t *)xmalloc(nf * sizeof(int64_t));
+    int64_t *ys = (int64_t *)xmalloc(nf * sizeof(int64_t));
+    for (size_t i = 0; i < nf; i++) {
+        xs[i] = (int64_t)(s[i].phc_ns - s[0].phc_ns);
+        ys[i] = (int64_t)(s[i].tsc - s[0].tsc);
+    }
+    lsq_line(xs, ys, nf, &cal->mx, &cal->my, &cal->b);
+    cal->has_fit = true;
+    /* residual in TSC ticks, over the slope (ticks per PHC ns) to ns */
+    cal->residual_ns = (int64_t)rint(lsq_max_residual(xs, ys, nf, cal->mx, cal->my, cal->b) / cal->b);
+    free(xs);
+    free(ys);
+}
+
+static void phc_tsc_cal_free(PhcTscCalibrator *cal) {
+    free(cal->anchors);
+    memset(cal, 0, sizeof(*cal));
+}
+
+static bool phc_tsc_cal_to_tsc_x2(const PhcTscCalibrator *cal, uint64_t phc_ns, __int128 *out_tsc_x2) {
+    if (cal->len < 2) return false;
+    __int128 x = (__int128)phc_ns - (__int128)cal->anchors[0].phc_ns;
+    __int128 tsc0_x2 = 2 * (__int128)cal->anchors[0].tsc;
+    if (!cal->has_fit) {
+        __int128 dtsc = (__int128)cal->anchors[1].tsc - (__int128)cal->anchors[0].tsc;
+        __int128 dphc = (__int128)cal->anchors[1].phc_ns - (__int128)cal->anchors[0].phc_ns;
+        *out_tsc_x2 = tsc0_x2 + div_round_half_even_i128(2 * x * dtsc, dphc);
+    } else {
+        *out_tsc_x2 = tsc0_x2 + (__int128)rint(2.0 * (cal->my + cal->b * ((double)x - cal->mx)));
+    }
+    return true;
+}
+
+/* Largest deviation (ns) of a port's NIC-tick anchors from one least-squares line; false below 2 anchors. */
+static bool nic_cal_fit_residual_ns(const NicClockCalibrator *cal, int64_t *out) {
+    size_t n = cal->len;
+    if (n < 2) return false;
+    if (n == 2) { *out = 0; return true; }
+    int64_t *xs = (int64_t *)xmalloc(n * sizeof(int64_t));
+    int64_t *ys = (int64_t *)xmalloc(n * sizeof(int64_t));
+    xs[0] = 0;
+    ys[0] = 0;
+    int64_t xmin = 0, xmax = 0;
+    for (size_t i = 1; i < n; i++) {
+        xs[i] = xs[i - 1] + mod_signed_diff(cal->anchors[i].nic_ticks, cal->anchors[i - 1].nic_ticks, cal->width_bits);
+        ys[i] = cal->anchors[i].mono_ns - cal->anchors[0].mono_ns;
+        if (xs[i] < xmin) xmin = xs[i];
+        if (xs[i] > xmax) xmax = xs[i];
+    }
+    bool ok = xmin != xmax;
+    if (ok) {
+        double mx, my, b;
+        lsq_line(xs, ys, n, &mx, &my, &b);
+        *out = (int64_t)rint(lsq_max_residual(xs, ys, n, mx, my, b));
+    }
+    free(xs);
+    free(ys);
+    return ok;
 }
 
 /* ============================================================================
@@ -3092,7 +3227,8 @@ static const char *CLAMP_NAMES[NUM_CLAMPS] = {
 typedef struct {
     uint32_t request_id;
     uint8_t source;
-    uint8_t has_t0;
+    uint8_t has_t0;  /* the request starts at t0 */
+    uint8_t nic_t0;  /* t0 converted: t1 - t0 enters t0_to_t1_ns whatever the start */
     uint8_t has_t3;
     uint8_t rx_t1_sw_valid;
     uint16_t cli_port;
@@ -4692,7 +4828,14 @@ static void *cal_rx_fn(void *arg) {
             p->t1_mono_ns = t1;
             if (c->ebpf_hw_rx_ts && (p->flags & SB_EBPF_FLAG_HAS_T0_HW) && p->t0_raw != 0) {
                 int64_t t0 = 0;
-                if (phc_cal_convert(c->phc_cal, (int64_t)p->t0_raw, t1, &t0)) {
+                bool ok;
+                if (c->headers->data[p->ring_idx].clock_domain == SB_RING_CLOCK_TSC) {
+                    t0 = p->t0_tsc_mono_ns;
+                    ok = p->has_t0_tsc && t1 - t0 >= 0 && t1 - t0 <= MAX_T0_SANITY_NS;
+                } else {
+                    ok = phc_cal_convert(c->phc_cal, (int64_t)p->t0_raw, t1, &t0);
+                }
+                if (ok) {
                     p->has_t0 = 1;
                     p->t0_mono_ns = t0;
                 } else {
@@ -4774,6 +4917,7 @@ typedef struct {
     const PacketIndex *rx_index;
     const PacketIndex *tx_index;
     bool dpdk_hw_rx_ts, ebpf_hw_rx_ts;
+    bool t_start_sw;
     MatchedRequest *out_buf;
     uint8_t *status; /* 0 = needs fallback, 1 = fast-matched */
     int64_t stale_t3;
@@ -4896,7 +5040,8 @@ static void *join_chunk_fn(void *arg) {
         if (t5_exit < t5_enter) { t5_exit = t5_enter; clamps[CLAMP_T5_EXIT_LT_T5_ENTER]++; }
         if (t6 < t5_enter) { t6 = t5_enter; clamps[CLAMP_T6_LT_T5_ENTER]++; }
 
-        bool use_t0 = ((rx_pkt->source == PKT_SRC_DPDK) ? c->dpdk_hw_rx_ts : c->ebpf_hw_rx_ts) && has_t0;
+        bool nic_t0 = ((rx_pkt->source == PKT_SRC_DPDK) ? c->dpdk_hw_rx_ts : c->ebpf_hw_rx_ts) && has_t0;
+        bool use_t0 = nic_t0 && !c->t_start_sw;
         int64_t t_start = use_t0 ? t0 : t1;
         int64_t total_ns = t6 - t_start;
 
@@ -4904,6 +5049,7 @@ static void *join_chunk_fn(void *arg) {
         mr->request_id = 0;
         mr->source = rx_pkt->source;
         mr->has_t0 = use_t0 ? 1 : 0;
+        mr->nic_t0 = nic_t0 ? 1 : 0;
         mr->has_t3 = has_t3 ? 1 : 0;
         mr->rx_t1_sw_valid = rx_pkt->t1_sw_valid;
         mr->cli_ip = m->cli_ip;
@@ -5158,7 +5304,8 @@ static void count_packet_claims(const PktRec *pkts, size_t n, const uint8_t *hit
     *n_unclaimed = unclaimed;
 }
 
-static int run_join(const char *trace_dir, const char *stack_name, const char *out_path, int waterfalls_k) {
+static int run_join(const char *trace_dir, const char *stack_name, const char *out_path, int waterfalls_k,
+                    bool t_start_sw) {
     CtrlState ctrl = read_ctrl(trace_dir);
     EbpfMeta ebpf_meta;
     read_ebpf_meta(trace_dir, &ebpf_meta);
@@ -5294,6 +5441,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     for (size_t i = 0; i < headers.len; i++) {
         if (headers.data[i].kind == SB_RING_DPDK_RX && headers.data[i].hw_rx_ts) dpdk_hw_rx_ts = true;
         if (headers.data[i].kind == SB_RING_EBPF && headers.data[i].hw_rx_ts) ebpf_hw_rx_ts = true;
+        if (headers.data[i].kind == SB_RING_KTRACE && headers.data[i].hw_rx_ts) ebpf_hw_rx_ts = true;
     }
 
     PortNicMap port_nics;
@@ -5301,6 +5449,9 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     NicAnchorVec nic_anc_all = {0};
     U64Vec dpdk_t0_all = {0};
     TscCalibrator fallback_cal = {0};
+    /* [rdtsc_mid, rdtsc_hi] brackets rte_eth_read_clock: its width bounds the anchor's error */
+    bool has_nic_cal_width = false;
+    int64_t nic_cal_width_min_ns = 0;
 
     for (size_t i = 0; i < all_cs.len; i++) {
         const ClockSyncRec *cs = &all_cs.data[i];
@@ -5309,6 +5460,12 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
             int64_t nic_mono = (cs->rdtsc_hi > cs->rdtsc_mid && cal->len >= 2)
                 ? tsc_cal_to_mono_x2(cal, (__int128)cs->rdtsc_mid + (__int128)cs->rdtsc_hi)
                 : (int64_t)cs->mono_ns;
+            if (cs->rdtsc_hi > cs->rdtsc_mid && cal->len >= 2) {
+                int64_t width = tsc_cal_to_mono_x2(cal, 2 * (__int128)cs->rdtsc_hi)
+                              - tsc_cal_to_mono_x2(cal, 2 * (__int128)cs->rdtsc_mid);
+                if (!has_nic_cal_width || width < nic_cal_width_min_ns) nic_cal_width_min_ns = width;
+                has_nic_cal_width = true;
+            }
             NicAnchor pair = {nic_mono, cs->nic_clk_ticks};
             NicAnchorVec_push(&port_nic_get_or_create(&port_nics, cs->port_id)->anchors, pair);
             NicAnchorVec_push(&nic_anc_all, pair);
@@ -5341,8 +5498,45 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         nic_cal_init(&nic_cal_global, nic_anc_all.data, nic_anc_all.len, detected_bit_width);
         has_nic_cal_global = true;
     }
+    size_t nic_cal_anchor_count = nic_anc_all.len;
     NicAnchorVec_free(&nic_anc_all);
     U64Vec_free(&dpdk_t0_all);
+    bool has_nic_cal_residual = false;
+    int64_t nic_cal_fit_residual = 0;
+    for (size_t i = 0; i < port_nics.cap; i++) {
+        int64_t res;
+        if (port_nics.slots[i].used && nic_cal_fit_residual_ns(&port_nics.slots[i].cal, &res)) {
+            if (!has_nic_cal_residual || res > nic_cal_fit_residual) nic_cal_fit_residual = res;
+            has_nic_cal_residual = true;
+        }
+    }
+
+    /* 2b. Linux PHC -> TSC calibrators of the TSC-domain rings (the in-kernel tracer's PHC anchors) */
+    PhcTscCalibrator *phc_tsc_cals = (PhcTscCalibrator *)xcalloc(n_rings ? n_rings : 1, sizeof(PhcTscCalibrator));
+    size_t phc_anchor_count = 0;
+    bool has_phc_width = false, has_phc_residual = false;
+    int64_t phc_width_min_ns = 0, phc_fit_residual = 0;
+    {
+        PhcTscAnchorVec *phc_anchors = (PhcTscAnchorVec *)xcalloc(n_rings ? n_rings : 1, sizeof(PhcTscAnchorVec));
+        for (size_t i = 0; i < all_cs.len; i++) {
+            const ClockSyncRec *cs = &all_cs.data[i];
+            if (!(cs->flags & SB_CLOCK_SYNC_HAS_PHC_NS) || headers.data[cs->ring_idx].clock_domain != SB_RING_CLOCK_TSC) continue;
+            PhcTscAnchor a = {cs->nic_clk_ticks, cs->rdtsc_hi};
+            PhcTscAnchorVec_push(&phc_anchors[cs->ring_idx], a);
+            phc_anchor_count++;
+            if (!has_phc_width || (int64_t)cs->aux < phc_width_min_ns) phc_width_min_ns = (int64_t)cs->aux;
+            has_phc_width = true;
+        }
+        for (size_t i = 0; i < n_rings; i++) {
+            phc_tsc_cal_init(&phc_tsc_cals[i], phc_anchors[i].data, phc_anchors[i].len);
+            PhcTscAnchorVec_free(&phc_anchors[i]);
+            if (phc_tsc_cals[i].has_residual) {
+                if (!has_phc_residual || phc_tsc_cals[i].residual_ns > phc_fit_residual) phc_fit_residual = phc_tsc_cals[i].residual_ns;
+                has_phc_residual = true;
+            }
+        }
+        free(phc_anchors);
+    }
 
     /* 3. Build Linux PHC calibrator */
     PhcCalibrator phc_cal;
@@ -5365,6 +5559,15 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
             p->t2_or_t6_mono_ns = ts;
             if ((p->flags & SB_EBPF_FLAG_T1_TSC) && p->t1_sw_raw != 0)
                 p->t1_sw_raw = (uint64_t)tsc_cal_to_mono(cal, p->t1_sw_raw);
+            /* The NIC stamp (PHC ns) to TSC with the ring's PHC anchors, then with the TSC calibrator of
+             * T1 and T2: the TSC -> CLOCK_MONOTONIC error cancels in T1 - T0. The sanity check follows T1. */
+            if (p->is_rx && ebpf_hw_rx_ts && (p->flags & SB_KTRACE_PKT_HAS_T0_HW) && p->t0_raw != 0) {
+                __int128 tsc_x2;
+                if (phc_tsc_cal_to_tsc_x2(&phc_tsc_cals[p->ring_idx], p->t0_raw, &tsc_x2)) {
+                    p->t0_tsc_mono_ns = tsc_cal_to_mono_x2(cal, tsc_x2);
+                    p->has_t0_tsc = 1;
+                }
+            }
         }
     }
     for (size_t i = 0; i < all_sched.len; i++) {
@@ -5496,6 +5699,8 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     port_nic_free(&port_nics);
     if (has_nic_cal_global) nic_cal_free(&nic_cal_global);
     phc_cal_free(&phc_cal);
+    for (size_t i = 0; i < n_rings; i++) phc_tsc_cal_free(&phc_tsc_cals[i]);
+    free(phc_tsc_cals);
 
     /* 5. Build CONN_ISN maps and PacketIndex */
     IsnMap rx_isn_4t, rx_isn_3t, tx_isn_4t, tx_isn_3t;
@@ -5610,6 +5815,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
             jctx[t].tx_index = &tx_index;
             jctx[t].dpdk_hw_rx_ts = dpdk_hw_rx_ts;
             jctx[t].ebpf_hw_rx_ts = ebpf_hw_rx_ts;
+            jctx[t].t_start_sw = t_start_sw;
             jctx[t].out_buf = matched.data;
             jctx[t].status = status;
         }
@@ -5664,12 +5870,14 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
             if (t5_enter < t4_exit) { t5_enter = t4_exit; clamp_counts[CLAMP_T5_ENTER_LT_T4_EXIT]++; }
             if (t5_exit < t5_enter) { t5_exit = t5_enter; clamp_counts[CLAMP_T5_EXIT_LT_T5_ENTER]++; }
             if (t6 < t5_enter) { t6 = t5_enter; clamp_counts[CLAMP_T6_LT_T5_ENTER]++; }
-            bool use_t0 = ((rx_pkt->source == PKT_SRC_DPDK) ? dpdk_hw_rx_ts : ebpf_hw_rx_ts) && has_t0;
+            bool nic_t0 = ((rx_pkt->source == PKT_SRC_DPDK) ? dpdk_hw_rx_ts : ebpf_hw_rx_ts) && has_t0;
+            bool use_t0 = nic_t0 && !t_start_sw;
             int64_t t_start = use_t0 ? t0 : t1;
             MatchedRequest *mr = &matched.data[w];
             memset(mr, 0, sizeof(*mr));
             mr->request_id = (uint32_t)w;
-            mr->source = rx_pkt->source; mr->has_t0 = use_t0 ? 1 : 0; mr->has_t3 = has_t3 ? 1 : 0;
+            mr->source = rx_pkt->source; mr->has_t0 = use_t0 ? 1 : 0; mr->nic_t0 = nic_t0 ? 1 : 0;
+            mr->has_t3 = has_t3 ? 1 : 0;
             mr->rx_t1_sw_valid = rx_pkt->t1_sw_valid;
             mr->cli_ip = m->cli_ip; mr->cli_port = m->cli_port;
             mr->srv_ip = (m->srv_ip != 0) ? m->srv_ip : rx_pkt->srv_ip; mr->srv_port = m->srv_port;
@@ -5825,7 +6033,8 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         if (t5_exit < t5_enter) { t5_exit = t5_enter; clamp_counts[CLAMP_T5_EXIT_LT_T5_ENTER]++; }
         if (t6 < t5_enter) { t6 = t5_enter; clamp_counts[CLAMP_T6_LT_T5_ENTER]++; }
 
-        bool use_t0 = ((rx_pkt->source == PKT_SRC_DPDK) ? dpdk_hw_rx_ts : ebpf_hw_rx_ts) && has_t0;
+        bool nic_t0 = ((rx_pkt->source == PKT_SRC_DPDK) ? dpdk_hw_rx_ts : ebpf_hw_rx_ts) && has_t0;
+        bool use_t0 = nic_t0 && !t_start_sw;
         int64_t t_start = use_t0 ? t0 : t1;
         int64_t total_ns = t6 - t_start;
 
@@ -5834,6 +6043,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         mr.request_id = (uint32_t)matched.len;
         mr.source = rx_pkt->source;
         mr.has_t0 = use_t0 ? 1 : 0;
+        mr.nic_t0 = nic_t0 ? 1 : 0;
         mr.has_t3 = has_t3 ? 1 : 0;
         mr.rx_t1_sw_valid = rx_pkt->t1_sw_valid;
         mr.cli_ip = m->cli_ip;
@@ -6071,6 +6281,50 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     fprintf(out, "    \"conservation_max_err_ns\": %" PRId64 ",\n", conservation_max_err_ns);
     fprintf(out, "    \"clock_bit_width\": %d,\n", has_dpdk_pkts ? detected_bit_width : 64);
     fprintf(out, "    \"t0_invalid_count\": %" PRId64 ",\n", t0_invalid_count);
+    {
+        size_t t_start_nic = 0, n_nic_t0 = 0;
+        for (size_t i = 0; i < matched.len; i++) {
+            if (matched.data[i].has_t0) t_start_nic++;
+            if (matched.data[i].nic_t0) n_nic_t0++;
+        }
+        fprintf(out, "    \"t_start_mode\": \"%s\",\n", t_start_sw ? "sw" : "auto");
+        fprintf(out, "    \"t_start_source\": {\"nic\": %zu, \"sw\": %zu},\n", t_start_nic, matched.len - t_start_nic);
+        /* T1 - T0 of the requests whose NIC stamp converted, whether or not they start at it */
+        fputs("    \"t0_to_t1_ns\": ", out);
+        if (n_nic_t0 == 0) {
+            fputs("{\"p50\": null, \"p90\": null},\n", out);
+        } else {
+            int64_t *d = (int64_t *)xmalloc(n_nic_t0 * sizeof(int64_t));
+            size_t k = 0;
+            for (size_t i = 0; i < matched.len; i++) {
+                if (matched.data[i].nic_t0) d[k++] = matched.data[i].t1 - matched.data[i].t0;
+            }
+            size_t lb = 0;
+            double p50 = percentile_select_i64(d, n_nic_t0, 0.50, &lb);
+            double p90 = percentile_select_i64(d, n_nic_t0, 0.90, &lb);
+            free(d);
+            fputs("{\"p50\": ", out); fprint_round(out, p50, 3);
+            fputs(", \"p90\": ", out); fprint_round(out, p90, 3); fputs("},\n", out);
+        }
+        fprintf(out, "    \"phc_anchor_count\": %zu,\n", phc_anchor_count);
+        const struct { const char *key; bool has; int64_t val; } opt[] = {
+            {"phc_width_min_ns", has_phc_width, phc_width_min_ns},
+            {"phc_fit_residual_ns", has_phc_residual, phc_fit_residual},
+        };
+        for (size_t i = 0; i < sizeof(opt) / sizeof(opt[0]); i++) {
+            if (opt[i].has) fprintf(out, "    \"%s\": %" PRId64 ",\n", opt[i].key, opt[i].val);
+            else fprintf(out, "    \"%s\": null,\n", opt[i].key);
+        }
+        fprintf(out, "    \"nic_cal_anchor_count\": %zu,\n", nic_cal_anchor_count);
+        const struct { const char *key; bool has; int64_t val; } nopt[] = {
+            {"nic_cal_width_min_ns", has_nic_cal_width, nic_cal_width_min_ns},
+            {"nic_cal_fit_residual_ns", has_nic_cal_residual, nic_cal_fit_residual},
+        };
+        for (size_t i = 0; i < sizeof(nopt) / sizeof(nopt[0]); i++) {
+            if (nopt[i].has) fprintf(out, "    \"%s\": %" PRId64 ",\n", nopt[i].key, nopt[i].val);
+            else fprintf(out, "    \"%s\": null,\n", nopt[i].key);
+        }
+    }
     fprintf(out, "    \"monotonic_clamp_count\": %" PRId64 ",\n", monotonic_clamp_count);
     fprintf(out, "    \"stale_t3_dropped_count\": %" PRId64 ",\n", stale_t3_dropped_count);
 
@@ -6365,6 +6619,7 @@ int main(int argc, char **argv) {
     const char *stack_name = NULL;
     const char *out_path = NULL;
     int waterfalls_k = 10;
+    const char *t_start = "auto";
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--trace-dir") == 0 && i + 1 < argc) {
@@ -6383,8 +6638,12 @@ int main(int argc, char **argv) {
             waterfalls_k = atoi(argv[++i]);
         } else if (strncmp(argv[i], "--waterfalls=", 13) == 0) {
             waterfalls_k = atoi(argv[i] + 13);
+        } else if (strcmp(argv[i], "--t-start") == 0 && i + 1 < argc) {
+            t_start = argv[++i];
+        } else if (strncmp(argv[i], "--t-start=", 10) == 0) {
+            t_start = argv[i] + 10;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            fprintf(stderr, "Usage: stackbench-trace-join --trace-dir <dir> --stack <name> --out <path> [--waterfalls <K>]\n");
+            fprintf(stderr, "Usage: stackbench-trace-join --trace-dir <dir> --stack <name> --out <path> [--waterfalls <K>] [--t-start auto|sw]\n");
             return 0;
         } else {
             fprintf(stderr, "stackbench-trace-join: unknown argument: %s\n", argv[i]);
@@ -6393,7 +6652,13 @@ int main(int argc, char **argv) {
     }
 
     if (!trace_dir || !stack_name || !out_path) {
-        fprintf(stderr, "Usage: stackbench-trace-join --trace-dir <dir> --stack <name> --out <path> [--waterfalls <K>]\n");
+        fprintf(stderr, "Usage: stackbench-trace-join --trace-dir <dir> --stack <name> --out <path> [--waterfalls <K>] [--t-start auto|sw]\n");
+        return 2;
+    }
+    /* auto: a request starts at its NIC stamp T0 when that converted, else at T1; sw: at T1 always
+     * (T0 still converts and is reported, it only stays out of the request). */
+    if (strcmp(t_start, "auto") != 0 && strcmp(t_start, "sw") != 0) {
+        fprintf(stderr, "stackbench-trace-join: --t-start must be auto or sw: %s\n", t_start);
         return 2;
     }
 
@@ -6403,5 +6668,5 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    return run_join(trace_dir, stack_name, out_path, waterfalls_k);
+    return run_join(trace_dir, stack_name, out_path, waterfalls_k, strcmp(t_start, "sw") == 0);
 }

@@ -95,6 +95,12 @@ SB_EBPF_FLAG_T1_TSC = 1 << 2
 
 SB_KTRACE_F_RX_TSC = 1 << 0
 SB_KTRACE_F_NETIF_RX = 1 << 1
+# K2 RX / netif-RX record flag: t0_hw holds the skb's NIC hardware stamp (PHC ns); the same bit as
+# SB_EBPF_FLAG_HAS_T0_HW.
+SB_KTRACE_PKT_HAS_T0_HW = 1 << 0
+assert SB_KTRACE_PKT_HAS_T0_HW == SB_EBPF_FLAG_HAS_T0_HW
+
+T_START_MODES = ("auto", "sw")
 
 SB_SCHED_SWITCH = 1
 SB_SCHED_WAKING = 2
@@ -268,6 +274,8 @@ class PktRec:
     t1_mono_ns: int = 0
     t2_or_t6_mono_ns: int = 0
     t1_sw_valid: bool = False
+    # TSC-domain rings: t0_raw (PHC ns) mapped PHC -> TSC -> CLOCK_MONOTONIC, before the sanity check
+    t0_tsc_mono_ns: Optional[int] = None
 
 
 @dataclass
@@ -362,6 +370,8 @@ class MatchedRequest:
     t6: int
     t_start: int
     total_ns: int
+    # T1 - T0 of a request whose NIC stamp converted (the start under --t-start auto), else None
+    nic_t0_to_t1_ns: Optional[int] = None
     stages_ns: dict[str, Optional[int]] = field(default_factory=dict)
     buckets_ns: dict[str, int] = field(default_factory=dict)
     preceding_requests: list[int] = field(default_factory=list)
@@ -814,6 +824,109 @@ class PhcCalibrator:
         if diff < 0 or diff > MAX_T0_SANITY_NS:
             return None
         return t0_mono
+
+
+def div_round_half_even(num: int, den: int) -> int:
+    """Exact num / den rounded half to even (den > 0), as the C joiner's div_round_half_even_i128."""
+    q, r = divmod(num, den)
+    if 2 * r > den or (2 * r == den and q & 1):
+        q += 1
+    return q
+
+
+def lsq_line(xs: list[int], ys: list[int]) -> tuple[float, float, float]:
+    """Least-squares line y = my + b * (x - mx) over small integer deltas; returns (mx, my, b).
+
+    Plain float64 operations in a fixed order (no sum(): Python 3.12 compensates it), so the C
+    joiner's lsq_line gives bit-identical results.
+    """
+    n = len(xs)
+    sx = 0.0
+    sy = 0.0
+    for x, y in zip(xs, ys):
+        sx += float(x)
+        sy += float(y)
+    mx = sx / n
+    my = sy / n
+    sxx = 0.0
+    sxy = 0.0
+    for x, y in zip(xs, ys):
+        dx = float(x) - mx
+        sxx += dx * dx
+        sxy += dx * (float(y) - my)
+    return mx, my, sxy / sxx
+
+
+def lsq_max_residual(xs: list[int], ys: list[int], mx: float, my: float, b: float) -> float:
+    worst = 0.0
+    for x, y in zip(xs, ys):
+        r = abs(float(y) - (my + b * (float(x) - mx)))
+        if r > worst:
+            worst = r
+    return worst
+
+
+class PhcTscCalibrator:
+    """Linux PHC ns -> RDTSC calibrator over one TSC-domain ring's SB_CLOCK_SYNC_HAS_PHC_NS anchors.
+
+    An anchor pairs nic_clk_ticks (PHC ns) with rdtsc_hi (the TSC at the PHC sample's midpoint);
+    aux is the sample's width in ns. Two anchors: the exact line through both. Three or more: a
+    least-squares line (sampling noise averages out, the residual measures it). Fewer than two: none.
+    """
+
+    def __init__(self, anchors: list[tuple[int, int]]):
+        # anchors: (phc_ns, tsc)
+        filtered: list[tuple[int, int]] = []
+        for phc, tsc in sorted(anchors):
+            if not filtered or (phc > filtered[-1][0] and tsc > filtered[-1][1]):
+                filtered.append((phc, tsc))
+        self.anchors = filtered
+        self.fit: Optional[tuple[float, float, float]] = None
+        self.residual_ns: Optional[int] = None
+        if len(filtered) < 2:
+            return
+        phc0, tsc0 = filtered[0]
+        xs = [p - phc0 for p, _ in filtered]
+        ys = [t - tsc0 for _, t in filtered]
+        if len(filtered) == 2:
+            self.residual_ns = 0
+            return
+        mx, my, b = lsq_line(xs, ys)
+        self.fit = (mx, my, b)
+        # residual in TSC ticks, over the slope (ticks per PHC ns) to ns
+        self.residual_ns = int(round(lsq_max_residual(xs, ys, mx, my, b) / b))
+
+    def to_tsc_x2(self, phc_ns: int) -> Optional[int]:
+        if len(self.anchors) < 2:
+            return None
+        phc0, tsc0 = self.anchors[0]
+        x = phc_ns - phc0
+        if self.fit is None:
+            phc1, tsc1 = self.anchors[1]
+            return 2 * tsc0 + div_round_half_even(2 * x * (tsc1 - tsc0), phc1 - phc0)
+        mx, my, b = self.fit
+        return 2 * tsc0 + int(round(2.0 * (my + b * (float(x) - mx))))
+
+
+def nic_cal_fit_residual_ns(cal: NicClockCalibrator) -> Optional[int]:
+    """Largest deviation (ns) of a port's NIC-tick anchors from one least-squares line; None below 2 anchors."""
+    n = len(cal.anchors)
+    if n < 2:
+        return None
+    if n == 2:
+        return 0
+    m0, c0 = cal.anchors[0]
+    xs = [0]
+    ys = [0]
+    prev_c = c0
+    for m, c in cal.anchors[1:]:
+        xs.append(xs[-1] + mod_signed_diff(c, prev_c, cal.width_bits))
+        ys.append(m - m0)
+        prev_c = c
+    if min(xs) == max(xs):
+        return None
+    mx, my, b = lsq_line(xs, ys)
+    return int(round(lsq_max_residual(xs, ys, mx, my, b)))
 
 
 # ============================================================================
@@ -1691,7 +1804,12 @@ def join_trace(
     trace_dir: Path,
     stack: str,
     waterfalls_k: int = 10,
+    t_start_mode: str = "auto",
 ) -> dict[str, Any]:
+    # auto: a request starts at its NIC stamp T0 when that converted, else at T1; sw: at T1 always
+    # (T0 still converts and is reported, it only stays out of the request).
+    if t_start_mode not in T_START_MODES:
+        raise ValueError(f"t_start_mode {t_start_mode!r} not in {T_START_MODES}")
     ctrl = read_ctrl(trace_dir)
     ebpf_meta = read_ebpf_meta(trace_dir)
 
@@ -1854,15 +1972,22 @@ def join_trace(
     ebpf_headers = [h for h in headers if h.kind == SB_RING_EBPF]
 
     dpdk_hw_rx_ts = any(h.hw_rx_ts for h in dpdk_rx_headers)
-    ebpf_hw_rx_ts = bool(ebpf_meta.get("hw_rx_ts", False)) or any(h.hw_rx_ts for h in ebpf_headers)
+    ktrace_headers = [h for h in headers if h.kind == SB_RING_KTRACE]
+    ebpf_hw_rx_ts = (bool(ebpf_meta.get("hw_rx_ts", False)) or any(h.hw_rx_ts for h in ebpf_headers)
+                     or any(h.hw_rx_ts for h in ktrace_headers))
 
     nic_anchors_by_port: dict[int, list[tuple[int, int]]] = defaultdict(list)
     nic_anchors_all: list[tuple[int, int]] = []
+    # [rdtsc_mid, rdtsc_hi] brackets rte_eth_read_clock: its width bounds the anchor's error
+    nic_cal_width_min_ns: Optional[int] = None
     for cs in all_clock_syncs:
         if cs.flags & SB_CLOCK_SYNC_HAS_NIC_CLK:
             cal = get_tsc_cal(cs.ring_idx, cs.pid)
             if cs.rdtsc_hi > cs.rdtsc_mid and len(cal.tscs_x2) >= 2:
                 nic_mono = cal.to_mono_ns_from_x2(cs.rdtsc_mid + cs.rdtsc_hi)
+                width = cal.to_mono_ns_from_x2(2 * cs.rdtsc_hi) - cal.to_mono_ns_from_x2(2 * cs.rdtsc_mid)
+                if nic_cal_width_min_ns is None or width < nic_cal_width_min_ns:
+                    nic_cal_width_min_ns = width
             else:
                 nic_mono = cs.mono_ns
             pair = (nic_mono, cs.nic_clk_ticks)
@@ -1889,6 +2014,28 @@ def join_trace(
         )
     else:
         nic_cal_global = None
+    nic_cal_fit_residual: Optional[int] = None
+    for ncal in nic_cal_by_port.values():
+        res = nic_cal_fit_residual_ns(ncal)
+        if res is not None and (nic_cal_fit_residual is None or res > nic_cal_fit_residual):
+            nic_cal_fit_residual = res
+
+    # 2b. Linux PHC -> TSC calibrators of the TSC-domain rings (the in-kernel tracer's PHC anchors)
+    phc_anchors_by_ring: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    phc_width_min_ns: Optional[int] = None
+    for cs in all_clock_syncs:
+        if (cs.flags & SB_CLOCK_SYNC_HAS_PHC_NS) and headers[cs.ring_idx].clock_domain == SB_RING_CLOCK_TSC:
+            phc_anchors_by_ring[cs.ring_idx].append((cs.nic_clk_ticks, cs.rdtsc_hi))
+            if phc_width_min_ns is None or cs.aux < phc_width_min_ns:
+                phc_width_min_ns = cs.aux
+    phc_anchor_count = sum(len(a) for a in phc_anchors_by_ring.values())
+    phc_tsc_cal: dict[int, PhcTscCalibrator] = {
+        idx: PhcTscCalibrator(ancs) for idx, ancs in phc_anchors_by_ring.items()
+    }
+    phc_fit_residual: Optional[int] = None
+    for pcal in phc_tsc_cal.values():
+        if pcal.residual_ns is not None and (phc_fit_residual is None or pcal.residual_ns > phc_fit_residual):
+            phc_fit_residual = pcal.residual_ns
 
     # 3. Build Linux PHC calibrator from ebpf_meta.json
     phc_samples_raw = ebpf_meta.get("phc_sync", []) or []
@@ -1914,6 +2061,13 @@ def join_trace(
             p.raw_ts = cal.to_mono_ns(p.raw_ts)
             if (p.flags & SB_EBPF_FLAG_T1_TSC) and p.t1_sw_raw != 0:
                 p.t1_sw_raw = cal.to_mono_ns(p.t1_sw_raw)
+            # The NIC stamp (PHC ns) to TSC with the ring's PHC anchors, then with the TSC calibrator of
+            # T1 and T2: the TSC -> CLOCK_MONOTONIC error cancels in T1 - T0. The sanity check follows T1.
+            if p.is_rx and ebpf_hw_rx_ts and (p.flags & SB_KTRACE_PKT_HAS_T0_HW) and p.t0_raw != 0:
+                pcal = phc_tsc_cal.get(p.ring_idx)
+                tsc_x2 = pcal.to_tsc_x2(p.t0_raw) if pcal is not None else None
+                if tsc_x2 is not None:
+                    p.t0_tsc_mono_ns = cal.to_mono_ns_from_x2(tsc_x2)
     for s in all_sched_recs:
         if headers[s.ring_idx].clock_domain == SB_RING_CLOCK_TSC:
             cal = get_tsc_cal(s.ring_idx, s.pid)
@@ -1954,7 +2108,12 @@ def join_trace(
                 t1 = t2
             p.t1_mono_ns = t1
             if ebpf_hw_rx_ts and (p.flags & SB_EBPF_FLAG_HAS_T0_HW) and p.t0_raw != 0:
-                t0 = phc_cal.convert(p.t0_raw, t1)
+                if headers[p.ring_idx].clock_domain == SB_RING_CLOCK_TSC:
+                    t0 = p.t0_tsc_mono_ns
+                    if t0 is not None and not 0 <= t1 - t0 <= MAX_T0_SANITY_NS:
+                        t0 = None
+                else:
+                    t0 = phc_cal.convert(p.t0_raw, t1)
                 if t0 is None:
                     t0_invalid_count += 1
                 p.t0_mono_ns = t0
@@ -2135,7 +2294,8 @@ def join_trace(
             t6 = t5_enter
             monotonic_clamps_by_stage["t6_lt_t5_enter"] += 1
 
-        use_t0 = (dpdk_hw_rx_ts if rx_pkt.source == "dpdk" else ebpf_hw_rx_ts) and (t0 is not None)
+        nic_t0 = (dpdk_hw_rx_ts if rx_pkt.source == "dpdk" else ebpf_hw_rx_ts) and (t0 is not None)
+        use_t0 = nic_t0 and t_start_mode == "auto"
         t_start = t0 if use_t0 and t0 is not None else t1
         total_ns = t6 - t_start
 
@@ -2173,6 +2333,7 @@ def join_trace(
                 t6=t6,
                 t_start=t_start,
                 total_ns=total_ns,
+                nic_t0_to_t1_ns=(t1 - t0) if nic_t0 and t0 is not None else None,
                 stages_ns=stages,
             )
         )
@@ -2629,6 +2790,13 @@ def join_trace(
 
     monotonic_clamp_count = sum(monotonic_clamps_by_stage.values())
 
+    t_start_nic = sum(1 for r in matched if r.t0 is not None)
+    nic_t0_to_t1 = sorted(r.nic_t0_to_t1_ns for r in matched if r.nic_t0_to_t1_ns is not None)
+    t0_to_t1_ns: dict[str, Optional[float]] = {
+        "p50": round(percentile(nic_t0_to_t1, 0.50), 3) if nic_t0_to_t1 else None,
+        "p90": round(percentile(nic_t0_to_t1, 0.90), 3) if nic_t0_to_t1 else None,
+    }
+
     mux_ring_count = sum(1 for h in headers if h.kind == SB_RING_MUX)
     ebpf_ring_count = sum(1 for h in headers if h.kind == SB_RING_EBPF)
     dpdk_ring_count = sum(1 for h in headers if h.kind in (SB_RING_DPDK_RX, SB_RING_DPDK_TX))
@@ -2670,6 +2838,16 @@ def join_trace(
             "conservation_max_err_ns": conservation_max_err_ns,
             "clock_bit_width": detected_bit_width if has_dpdk_pkts else 64,
             "t0_invalid_count": t0_invalid_count,
+            "t_start_mode": t_start_mode,
+            "t_start_source": {"nic": t_start_nic, "sw": len(matched) - t_start_nic},
+            # T1 - T0 of the requests whose NIC stamp converted, whether or not they start at it
+            "t0_to_t1_ns": t0_to_t1_ns,
+            "phc_anchor_count": phc_anchor_count,
+            "phc_width_min_ns": phc_width_min_ns,
+            "phc_fit_residual_ns": phc_fit_residual,
+            "nic_cal_anchor_count": len(nic_anchors_all),
+            "nic_cal_width_min_ns": nic_cal_width_min_ns,
+            "nic_cal_fit_residual_ns": nic_cal_fit_residual,
             "monotonic_clamp_count": monotonic_clamp_count,
             "stale_t3_dropped_count": stale_t3_dropped_count,
             "monotonic_clamps_by_stage": dict(sorted(monotonic_clamps_by_stage.items())),
@@ -2717,6 +2895,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=10,
         help="Number of slowest request waterfalls to emit (default: 10)",
     )
+    parser.add_argument(
+        "--t-start",
+        choices=T_START_MODES,
+        default="auto",
+        help="Request start: auto = NIC stamp T0 when it converted, else T1; sw = T1 always (default: auto)",
+    )
     args = parser.parse_args(argv)
 
     trace_dir = Path(args.trace_dir)
@@ -2724,7 +2908,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"stackbench-trace-join: trace directory not found: {trace_dir}", file=sys.stderr)
         return 1
 
-    report = join_trace(trace_dir=trace_dir, stack=args.stack, waterfalls_k=args.waterfalls)
+    report = join_trace(trace_dir=trace_dir, stack=args.stack, waterfalls_k=args.waterfalls,
+                        t_start_mode=args.t_start)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
