@@ -230,6 +230,10 @@ struct Socket {
     /// find it empty, or after its accept (0: none): a Readable that drain
     /// hands out is the read's or the accept's own.
     read_drain: u64,
+    /// One more than the owner's full drives (drives_service) when a
+    /// nonblocking write last returned EAGAIN (0: none since a write
+    /// tried): the next write drives first while it is current.
+    blocked_write: u64,
     /// The last read returned data, fewer bytes than asked, and no event
     /// that may make the socket readable came since: ntcp's read drained the
     /// connection with Readable armed (try_read), so the next data or end
@@ -267,6 +271,7 @@ impl Socket {
             sizes: None,
             error: 0,
             read_drain: 0,
+            blocked_write: 0,
             drained: false,
             eof: false,
             read_shut: false,
@@ -2065,6 +2070,7 @@ impl Owner {
         }
         let mut total = 0usize;
         loop {
+            let service = self.shim.drives_service;
             let socket = self.socket_mut(fd)?;
             let id = match socket.state {
                 State::Connected(id) => id,
@@ -2086,6 +2092,20 @@ impl Owner {
                 };
             }
             let nonblocking = socket.nonblocking;
+            // A full send buffer frees only as the network takes the peer's
+            // ACKs in, and a caller that retries a write without an
+            // epoll_wait (mtd's usleep loop) never drives it: a write after
+            // one that returned EAGAIN with no full drive since drives once
+            // first, as a wait would. Each call tries ntcp once, so each
+            // refused one is one memory_throttled_writes.
+            if socket.blocked_write != 0 {
+                let stale = socket.blocked_write == service + 1;
+                socket.blocked_write = 0;
+                if stale {
+                    self.service();
+                    continue;
+                }
+            }
             let mut failure = None;
             let mut skip = total;
             // A call of several slices (writev, sendmsg) is one send, as
@@ -2156,6 +2176,8 @@ impl Owner {
                 return Ok(total as isize);
             }
             if nonblocking {
+                let stamp = self.shim.drives_service + 1;
+                self.socket_mut(fd)?.blocked_write = stamp;
                 return Err(libc::EAGAIN);
             }
             self.block();

@@ -4315,6 +4315,40 @@ mod tests {
     }
 
     #[test]
+    fn a_nonblocking_write_into_a_full_send_buffer_takes_the_peers_acks_in() {
+        use owner::Direction::Send;
+        let mut relay = Relay::new(CONNECTIONS * 70 * 65536);
+        let listener = listening(&mut relay, 7000);
+        let (fd, _) = relay.connect(listener, 7000);
+        relay.client.epoll_wait(relay.client_epoll, 8, 0).unwrap();
+        relay.client.set_buffer(fd, Send, Ok(8192)).unwrap();
+        let chunk = [7u8; 4096];
+        let mut total = 0;
+        while let Ok(n) = relay.client.write(fd, &[&chunk]) {
+            total += n as usize;
+            assert!(total <= 16384, "queued {total}");
+        }
+        // The write after EAGAIN drives first: nothing acknowledged, it
+        // frees nothing.
+        assert_eq!(relay.client.write(fd, &[&chunk]), Err(libc::EAGAIN));
+        // The server takes the data in and acknowledges it; the client is
+        // not driven, by epoll_wait or otherwise, until its next write.
+        for packet in received(&relay.client_far) {
+            relay.server_far.send(&packet).unwrap();
+        }
+        relay.server.epoll_wait(relay.server_epoll, 8, 0).unwrap();
+        let acks = received(&relay.server_far);
+        assert!(!acks.is_empty(), "the server acknowledged nothing");
+        for packet in acks {
+            relay.client_far.send(&packet).unwrap();
+        }
+        assert!(
+            matches!(relay.client.write(fd, &[&chunk]), Ok(n) if n > 0),
+            "the write never took the ACKs in"
+        );
+    }
+
+    #[test]
     fn sizes_set_on_a_connection_are_live_and_kept_once_a_connect_fails() {
         use owner::Direction::{Receive, Send};
         let mut relay = Relay::new(CONNECTIONS * 70 * 65536);
