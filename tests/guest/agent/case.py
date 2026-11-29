@@ -11,7 +11,9 @@ this phase. It
      owner count, pins the server VF's completion IRQs to the owners' CPUs;
      for every stack it pins the client VF's completion IRQs one per peer CPU
      and its async IRQ to all of them (both VFs' pins checked again after the
-     client phase); userspace stacks then lose the kernel address (their
+     client phase); a kernel stack's server VF gets RX hardware timestamps of
+     every packet (hwtstamp.py; set back at cleanup), unless ethtool -T lists
+     no hardware-receive; userspace stacks then lose the kernel address (their
      native configuration has it);
   3. sets up the stack's platform, writes its native configuration, runs the
      plugin's before_daemon and starts the stack's daemon, ready, before the
@@ -56,6 +58,7 @@ import time
 import traceback
 
 import bare_node
+import hwtstamp
 import latency_trace
 import observe
 import plugin as interface
@@ -172,6 +175,10 @@ class System:
 
     def path(self, text):
         return self.root / str(text).lstrip("/")
+
+    def hwtstamp(self, interface, config=None):
+        """SIOCGHWTSTAMP of <interface>, or SIOCSHWTSTAMP of <config> (hwtstamp.ioctl())."""
+        return hwtstamp.ioctl(interface, config)
 
     def call(self, argv, name="command", seconds=30, check=True):
         return self.cmd.output(argv, name, seconds, check=check)[1]
@@ -446,6 +453,8 @@ class CaseRunner:
             call(["ip", "addr", "flush", "dev", name], "ip-addr")
         self.system.path(f"/proc/sys/net/ipv6/conf/{server}/disable_ipv6").write_text("1\n")
         stack_platform.server_interface(self.stack, self.case["owners"], self.system, server)
+        if self.stack in hwtstamp.STACKS:
+            self.record["hwtstamp"] = hwtstamp.rx_all(self.system, server)
         self.system.add_namespace(CLIENT_NAMESPACE)
         call(["ip", "link", "set", client, "netns", CLIENT_NAMESPACE], "ip-link")
         call([*ns, "sysctl", "-w", f"net.ipv6.conf.{client}.disable_ipv6=1"], "sysctl")
