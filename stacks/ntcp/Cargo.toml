@@ -24,10 +24,10 @@ dpdk = ["dep:ntcp-io-dpdk"]
 
 # The flake input "ntcp" pins the same rev.
 [dependencies]
-ntcp = { git = "https://github.com/minhuw/ntcp", rev = "34725777c8d8a8393a9a79e86cb714fa2f3f2113" }
-ntcp-native = { git = "https://github.com/minhuw/ntcp", rev = "34725777c8d8a8393a9a79e86cb714fa2f3f2113" }
-ntcp-io = { git = "https://github.com/minhuw/ntcp", rev = "34725777c8d8a8393a9a79e86cb714fa2f3f2113" }
-ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "34725777c8d8a8393a9a79e86cb714fa2f3f2113", features = ["native"], optional = true }
+ntcp = { git = "https://github.com/minhuw/ntcp", rev = "db9b6ed6e60d4a71166f39f7582704b363d27a18" }
+ntcp-native = { git = "https://github.com/minhuw/ntcp", rev = "db9b6ed6e60d4a71166f39f7582704b363d27a18" }
+ntcp-io = { git = "https://github.com/minhuw/ntcp", rev = "db9b6ed6e60d4a71166f39f7582704b363d27a18" }
+ntcp-io-dpdk = { git = "https://github.com/minhuw/ntcp", rev = "db9b6ed6e60d4a71166f39f7582704b363d27a18", features = ["native"], optional = true }
 libc = "0.2"
 serde_json = "1"
 

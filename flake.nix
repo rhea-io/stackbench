@@ -6,7 +6,7 @@
     flake-utils.url = "github:numtide/flake-utils";
 
     # ntcp's source, Rust toolchain and DPDK recipe, with ntcp's own nixpkgs.
-    ntcp.url = "github:minhuw/ntcp/34725777c8d8a8393a9a79e86cb714fa2f3f2113";
+    ntcp.url = "github:minhuw/ntcp/db9b6ed6e60d4a71166f39f7582704b363d27a18";
     # Other ntcp revs' sources, for benchmarks-ntcpfix-<arm> alone (flake.nix ntcpArms):
     # ntcp master, its perf/tx-reclaim fix, perf/tx-burst on top of that and
     # perf/tx-fastpath (Tier A) on top of perf/tx-burst, perf/tierb (Tier B) on top of that,
