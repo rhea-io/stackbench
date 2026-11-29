@@ -8,8 +8,10 @@
     # ntcp's source, Rust toolchain and DPDK recipe, with ntcp's own nixpkgs.
     ntcp.url = "github:minhuw/ntcp/98d747ed5f9663e516b4204b5b7ad8fc7e471f02";
     # Other ntcp revs' sources, for benchmarks-ntcpfix-<arm> alone (flake.nix ntcpArms):
-    # ntcp master, on top of the pinned rev.
+    # ntcp 46689566, on top of the pinned rev.
     ntcp-rack = { url = "github:minhuw/ntcp/4668956615bbd87968e221169872ae2887f3f7ce"; flake = false; };
+    # ntcp master, on top of rack: the in-order segment path's field layout.
+    ntcp-layout = { url = "github:minhuw/ntcp/9248ff420570734d5021537a6a24364be1a608b7"; flake = false; };
 
     # Python packaging
     pyproject-nix = {
@@ -36,7 +38,7 @@
     };
   };
 
-  outputs = { self, nixpkgs, flake-utils, ntcp, ntcp-rack, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
+  outputs = { self, nixpkgs, flake-utils, ntcp, ntcp-rack, ntcp-layout, pyproject-nix, uv2nix, pyproject-build-systems, xylem }:
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
@@ -152,6 +154,7 @@
             # Cargo.lock name the arm's rev in place of the pinned one.
             ntcpArms = {
               rack.src = ntcp-rack;
+              layout.src = ntcp-layout;
             };
             ntcpAt = { src }:
               let
