@@ -21,6 +21,7 @@ mod status;
 
 use config::{Config, Io};
 use engine::{Engine, Hub, Wire};
+use errno::KeepErrno;
 use ntcp_native::{
     DEFAULT_FLOW_KEY, FlowOwnership, Network, NetworkConfig, SharedFlowLimits, SharedFlows,
 };
@@ -124,25 +125,6 @@ fn global() -> MutexGuard<'static, Option<Arc<Global>>> {
     GLOBAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Restores the calling thread's errno when dropped: the backends' system
-/// calls (a loopback recv finding no packet, sched_setaffinity, ...) set
-/// it, and no exported function may.
-struct KeepErrno(c_int);
-
-impl KeepErrno {
-    fn new() -> Self {
-        // SAFETY: the calling thread's errno.
-        Self(unsafe { *libc::__errno_location() })
-    }
-}
-
-impl Drop for KeepErrno {
-    fn drop(&mut self) {
-        // SAFETY: the calling thread's errno.
-        unsafe { *libc::__errno_location() = self.0 };
-    }
-}
-
 fn diagnose(what: &str, why: impl std::fmt::Display) {
     eprintln!("ntcp_mux: {what}: {why}");
 }
@@ -166,6 +148,12 @@ fn ret_size(result: owner::Result<isize>) -> isize {
 /// (failing the call if the status file cannot be written).
 fn with_owner<T>(f: impl FnOnce(&mut Owner) -> owner::Result<T>) -> owner::Result<T> {
     let _errno = KeepErrno::new();
+    on_owner(true, f)
+}
+
+/// `with_owner` for a read or a write, which opens and closes no listener:
+/// nothing to publish. The caller keeps errno if the call may set it.
+fn on_owner<T>(publish: bool, f: impl FnOnce(&mut Owner) -> owner::Result<T>) -> owner::Result<T> {
     CURRENT
         .try_with(|current| {
             let mut current = current.try_borrow_mut().map_err(|_| libc::EBUSY)?;
@@ -176,7 +164,9 @@ fn with_owner<T>(f: impl FnOnce(&mut Owner) -> owner::Result<T>) -> owner::Resul
             if let Err(errno) = result {
                 current.owner.refused(errno);
             }
-            current.publish_listening()?;
+            if publish {
+                current.publish_listening()?;
+            }
             result
         })
         .unwrap_or(Err(libc::ENOTSUP))
@@ -1342,7 +1332,9 @@ unsafe fn iovecs<'a>(iov: *const libc::iovec, count: c_int) -> owner::Result<&'a
 /// `buffer` points to `len` writable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_mux_read(fd: c_int, buffer: *mut c_void, len: usize) -> isize {
-    ret_size(with_owner(|o| {
+    // A read enters the OS only to block, which keeps errno itself
+    // (Owner::block): the call takes no slices, so nothing allocates.
+    ret_size(on_owner(false, |o| {
         if buffer.is_null() && len != 0 {
             return Err(libc::EFAULT);
         }
@@ -1360,7 +1352,8 @@ pub unsafe extern "C" fn ntcp_mux_read(fd: c_int, buffer: *mut c_void, len: usiz
 /// `iov` points to `count` iovecs of writable buffers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_mux_readv(fd: c_int, iov: *const libc::iovec, count: c_int) -> isize {
-    ret_size(with_owner(|o| {
+    let _errno = KeepErrno::new();
+    ret_size(on_owner(false, |o| {
         // SAFETY: the caller's contract.
         unsafe { readv(o, fd, iovecs(iov, count)?) }
     }))
@@ -1406,7 +1399,8 @@ unsafe fn writev(o: &mut Owner, fd: c_int, iov: &[libc::iovec]) -> owner::Result
 /// `buffer` points to `len` readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ntcp_mux_write(fd: c_int, buffer: *const c_void, len: usize) -> isize {
-    ret_size(with_owner(|o| {
+    let _errno = KeepErrno::new();
+    ret_size(on_owner(false, |o| {
         if buffer.is_null() && len != 0 {
             return Err(libc::EFAULT);
         }
@@ -1428,7 +1422,8 @@ pub unsafe extern "C" fn ntcp_mux_writev(
     iov: *const libc::iovec,
     count: c_int,
 ) -> isize {
-    ret_size(with_owner(|o| {
+    let _errno = KeepErrno::new();
+    ret_size(on_owner(false, |o| {
         // SAFETY: the caller's contract.
         unsafe { writev(o, fd, iovecs(iov, count)?) }
     }))

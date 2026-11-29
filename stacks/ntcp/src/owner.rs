@@ -1425,7 +1425,10 @@ impl Owner {
     }
 
     /// One step of a blocking call: drive, and wait if there is nothing to do.
+    /// It keeps errno, which the backend's system calls set, for a caller
+    /// that does not (ntcp_mux_read).
     fn block(&mut self) {
+        let _errno = errno::KeepErrno::new();
         let (report, more) = self.service();
         if !more && !report.is_some_and(|r| r.more_work) {
             self.idle(report, None);

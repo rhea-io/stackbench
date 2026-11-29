@@ -4,6 +4,25 @@
 use ntcp::{EndpointError, Error as TcpError};
 use ntcp_native::{CloseReason, Error};
 
+/// Restores the calling thread's errno when dropped: the backends' system
+/// calls (a loopback recv finding no packet, sched_setaffinity, ...) set
+/// it, and no exported function may.
+pub struct KeepErrno(libc::c_int);
+
+impl KeepErrno {
+    pub fn new() -> Self {
+        // SAFETY: the calling thread's errno.
+        Self(unsafe { *libc::__errno_location() })
+    }
+}
+
+impl Drop for KeepErrno {
+    fn drop(&mut self) {
+        // SAFETY: the calling thread's errno.
+        unsafe { *libc::__errno_location() = self.0 };
+    }
+}
+
 /// The errno of an ended connection's operation: a read or write after
 /// the connection closed, and SO_ERROR once it was established.
 pub fn closed(reason: Option<CloseReason>) -> i32 {
