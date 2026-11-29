@@ -89,6 +89,11 @@ if(BACKEND STREQUAL "fstack")
     target_link_libraries(fstack_events_simulated PRIVATE PkgConfig::FSTACK Threads::Threads)
     add_test(NAME fstack_simulated_event_conversion COMMAND fstack_events_simulated)
     set_tests_properties(fstack_simulated_event_conversion PROPERTIES TIMEOUT 30)
+    # SIMULATED back-to-back sends through every send entry point on a full
+    # so_snd that only a native run drains.
+    add_test(NAME fstack_simulated_pipelined_send COMMAND fstack_events_simulated pipeline)
+    set_tests_properties(fstack_simulated_pipelined_send PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "SIMULATED: pipelined send cases passed")
 endif()
 
 if(BACKEND STREQUAL "demikernel")

@@ -294,6 +294,9 @@ static int message_flags(int flags, int sending)
            ((flags & MSG_NOSIGNAL) ? 0x20000 : 0) |
            ((flags & MSG_PEEK) ? 2 : 0);
 }
+/* A full so_snd drains only when the stack runs: on EAGAIN run it once, so
+ * the send can be retried once; a failed run leaves its own errno. */
+static int drained(ssize_t rc) { return rc < 0 && errno == EAGAIN && !mux_sync(); }
 static int buffer(const void *buf, size_t len)
 {
     if (len > INT_MAX) return fail(EINVAL);
@@ -320,11 +323,13 @@ ssize_t mux_send(int fd, const void *buf, size_t len, int flags)
 #ifdef MUX_LATENCY_TRACE
     uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
     ssize_t rc = ff_send(fd, buf, len, native);
+    if (drained(rc)) rc = ff_send(fd, buf, len, native);
     if (mux_trace_tls && rc > 0)
         mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
     return rc;
 #else
-    return ff_send(fd, buf, len, native);
+    ssize_t rc = ff_send(fd, buf, len, native);
+    return drained(rc) ? ff_send(fd, buf, len, native) : rc;
 #endif
 }
 ssize_t mux_read(int fd, void *buf, size_t len)
@@ -346,11 +351,13 @@ ssize_t mux_write(int fd, const void *buf, size_t len)
 #ifdef MUX_LATENCY_TRACE
     uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
     ssize_t rc = ff_write(fd, buf, len);
+    if (drained(rc)) rc = ff_write(fd, buf, len);
     if (mux_trace_tls && rc > 0)
         mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
     return rc;
 #else
-    return ff_write(fd, buf, len);
+    ssize_t rc = ff_write(fd, buf, len);
+    return drained(rc) ? ff_write(fd, buf, len) : rc;
 #endif
 }
 static int vectors(const struct iovec *iov, size_t count)
@@ -376,13 +383,21 @@ static ssize_t vector_io(int fd, const struct iovec *iov, int count, int sending
 #ifdef MUX_LATENCY_TRACE
     uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
     ssize_t rc = sending ? ff_writev(fd, copy, count) : ff_readv(fd, copy, count);
+    if (sending && drained(rc)) {
+        if (count) memcpy(copy, iov, count * sizeof(*iov));
+        rc = ff_writev(fd, copy, count);
+    }
     if (mux_trace_tls && rc > 0) {
         if (sending) mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
         else mux_trace_on_recv(mux_trace_tls, fd, rc, t_enter);
     }
     return rc;
 #else
-    return sending ? ff_writev(fd, copy, count) : ff_readv(fd, copy, count);
+    if (!sending) return ff_readv(fd, copy, count);
+    ssize_t rc = ff_writev(fd, copy, count);
+    if (!drained(rc)) return rc;
+    if (count) memcpy(copy, iov, count * sizeof(*iov));
+    return ff_writev(fd, copy, count);
 #endif
 }
 ssize_t mux_readv(int fd, const struct iovec *iov, int count) { return vector_io(fd, iov, count, 0); }
@@ -397,11 +412,13 @@ ssize_t mux_sendto(int fd, const void *buf, size_t len, int flags, const struct 
 #ifdef MUX_LATENCY_TRACE
     uint64_t t_enter = mux_trace_tls ? mux_trace_rdtsc() : 0;
     ssize_t rc = ff_sendto(fd, buf, len, native, (const struct linux_sockaddr *)addr, size);
+    if (drained(rc)) rc = ff_sendto(fd, buf, len, native, (const struct linux_sockaddr *)addr, size);
     if (mux_trace_tls && rc > 0)
         mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);
     return rc;
 #else
-    return ff_sendto(fd, buf, len, native, (const struct linux_sockaddr *)addr, size);
+    ssize_t rc = ff_sendto(fd, buf, len, native, (const struct linux_sockaddr *)addr, size);
+    return drained(rc) ? ff_sendto(fd, buf, len, native, (const struct linux_sockaddr *)addr, size) : rc;
 #endif
 }
 ssize_t mux_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *addr, socklen_t *size)
@@ -446,6 +463,10 @@ static ssize_t message_io(int fd, struct msghdr *msg, int flags, int sending)
     uint64_t t_enter = (mux_trace_tls && (sending || !(flags & MSG_PEEK))) ? mux_trace_rdtsc() : 0;
 #endif
     ssize_t rc = sending ? ff_sendmsg(fd, &copy, native) : ff_recvmsg(fd, &copy, native);
+    if (sending && drained(rc)) {
+        if (msg->msg_iovlen) memcpy(iov, msg->msg_iov, msg->msg_iovlen * sizeof(*iov));
+        rc = ff_sendmsg(fd, &copy, native);
+    }
 #ifdef MUX_LATENCY_TRACE
     if (mux_trace_tls && rc > 0) {
         if (sending) mux_trace_on_send(mux_trace_tls, fd, rc, t_enter);

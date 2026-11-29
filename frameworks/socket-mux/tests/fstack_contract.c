@@ -8,6 +8,11 @@
 #define ff_run_once simulated_run_once
 #define ff_epoll_ctl simulated_epoll_ctl
 #define ff_kevent_do_each simulated_kevent_do_each
+#define ff_send simulated_send
+#define ff_write simulated_write
+#define ff_writev simulated_writev
+#define ff_sendto simulated_sendto
+#define ff_sendmsg simulated_sendmsg
 #define pcurthread simulated_curthread
 #include "../src/fstack.c"
 #include <assert.h>
@@ -24,9 +29,48 @@ static char thread_marker;
 static int runs, waits, ctls, native_op, native_null, crafted_count;
 static struct epoll_event native_event;
 static struct kevent *crafted;
+/* One connection's so_snd of SNDBUF bytes. Only a native run drains it to the
+ * wire (transmitted and acknowledged), unless the peer's window is closed. */
+enum { SNDBUF = 8 };
+static char so_snd[SNDBUF], wire[64];
+static size_t queued, sent;
+static int window_closed, run_error;
 
 int simulated_init_single(int argc, char *const argv[]) { (void)argc; (void)argv; return 0; }
-int simulated_run_once(void) { ++runs; return 0; }
+int simulated_run_once(void)
+{
+    ++runs;
+    if (run_error) return run_error;
+    if (window_closed) return 0;
+    assert(sent + queued <= sizeof(wire));
+    memcpy(wire + sent, so_snd, queued);
+    sent += queued; queued = 0;
+    return 0;
+}
+/* A nonblocking stream send takes what fits in so_snd, or fails with EAGAIN
+ * when it is full (sosend_generic). */
+static ssize_t enqueue(int fd, const struct iovec *iov, int count)
+{
+    assert(fd == FD);
+    if (queued == SNDBUF) { errno = EAGAIN; return -1; }
+    size_t done = 0;
+    for (int i = 0; i < count && queued < SNDBUF; ++i) {
+        size_t n = iov[i].iov_len < SNDBUF - queued ? iov[i].iov_len : SNDBUF - queued;
+        memcpy(so_snd + queued, iov[i].iov_base, n);
+        queued += n; done += n;
+    }
+    return done;
+}
+ssize_t simulated_send(int s, const void *buf, size_t len, int flags)
+{ (void)flags; struct iovec v = {(void *)buf, len}; return enqueue(s, &v, 1); }
+ssize_t simulated_write(int fd, const void *buf, size_t nbytes)
+{ struct iovec v = {(void *)buf, nbytes}; return enqueue(fd, &v, 1); }
+ssize_t simulated_writev(int fd, const struct iovec *iov, int iovcnt) { return enqueue(fd, iov, iovcnt); }
+ssize_t simulated_sendto(int s, const void *buf, size_t len, int flags,
+                         const struct linux_sockaddr *to, socklen_t tolen)
+{ assert(!to && !tolen); return simulated_send(s, buf, len, flags); }
+ssize_t simulated_sendmsg(int s, const struct msghdr *msg, int flags)
+{ (void)flags; return enqueue(s, msg->msg_iov, (int)msg->msg_iovlen); }
 int simulated_epoll_ctl(int ep, int op, int fd, struct epoll_event *event)
 {
     assert(ep == EP && fd == FD);
@@ -138,12 +182,73 @@ static void check_wait(void)
     assert(!memcmp(&out[N], &sentinel, sizeof(sentinel)));
 }
 
+enum { VIA_SEND, VIA_WRITE, VIA_WRITEV, VIA_SENDTO, VIA_SENDMSG, VIAS };
+static const char *const via_names[VIAS] = {"send", "write", "writev", "sendto", "sendmsg"};
+static ssize_t send_via(int via, const char *data, size_t len)
+{
+    struct iovec iov[2] = {{(void *)data, len / 2}, {(void *)(data + len / 2), len - len / 2}};
+    struct msghdr msg = {.msg_iov = iov, .msg_iovlen = 2};
+    switch (via) {
+    case VIA_SEND: return mux_send(FD, data, len, MSG_NOSIGNAL);
+    case VIA_WRITE: return mux_write(FD, data, len);
+    case VIA_WRITEV: return mux_writev(FD, iov, 2);
+    case VIA_SENDTO: return mux_sendto(FD, data, len, MSG_NOSIGNAL, NULL, 0);
+    default: return mux_sendmsg(FD, &msg, MSG_NOSIGNAL);
+    }
+}
+/* mtd's kvflush: on EAGAIN only retry, with nothing else driving the stack.
+ * Every retry that cannot make progress is the livelock. */
+static void flush(int via, const char *data, size_t len)
+{
+    enum { RETRIES = 100000 };
+    for (int retries = 0; len; ) {
+        ssize_t rc = send_via(via, data, len);
+        if (rc < 0) {
+            assert(errno == EAGAIN);
+            if (++retries == RETRIES) {
+                fprintf(stderr, "SIMULATED livelock: mux_%s still EAGAIN after %d retries\n",
+                        via_names[via], RETRIES);
+                abort();
+            }
+            continue;
+        }
+        data += rc; len -= (size_t)rc;
+    }
+}
+/* Two responses back to back on one connection, as for two pipelined
+ * requests in one recv: the first fills so_snd, the second needs a run. */
+static void check_pipelined_send(void)
+{
+    for (int via = 0; via < VIAS; ++via) {
+        sent = queued = 0;
+        int before = runs;
+        flush(via, "resp-one", SNDBUF);
+        assert(runs == before && queued == SNDBUF); /* no run while so_snd has room */
+        flush(via, "resp-two", SNDBUF);
+        assert(runs == before + 1 && queued == SNDBUF); /* one run, one retry */
+        assert(mux_sync() == 0);
+        assert(sent == 2 * SNDBUF && !memcmp(wire, "resp-oneresp-two", 2 * SNDBUF));
+        /* A run that cannot drain so_snd still ends the send with EAGAIN. */
+        flush(via, "resp-3rd", SNDBUF);
+        window_closed = 1; before = runs;
+        ERROR(send_via(via, "x", 1), EAGAIN);
+        assert(runs == before + 1 && queued == SNDBUF);
+        window_closed = 0;
+        /* A failed run reports its own error. */
+        run_error = -EIO;
+        ERROR(send_via(via, "x", 1), EIO);
+        run_error = 0;
+        assert(mux_sync() == 0 && !queued);
+    }
+}
+
 int main(int argc, char **argv)
 {
-    (void)argv;
-    assert(argc == 1);
-    puts("SIMULATED: F-Stack socket-mux readiness conversion fed with crafted kevents "
-         "(adapter source with native hooks replaced; no EAL, no native wait)");
+    assert(argc == 1 || (argc == 2 && !strcmp(argv[1], "pipeline")));
+    if (argc == 2) puts("SIMULATED: F-Stack socket-mux pipelined sends on a bounded so_snd double "
+                        "(adapter source with native hooks replaced; no EAL, no native stack)");
+    else puts("SIMULATED: F-Stack socket-mux readiness conversion fed with crafted kevents "
+              "(adapter source with native hooks replaced; no EAL, no native wait)");
     struct epoll_event ev = {.events = EPOLLIN | EPOLLRDHUP};
     ERROR(mux_epoll_ctl(EP, EPOLL_CTL_ADD, FD, &ev), ENODEV); /* accepted, then lifecycle */
     ev.events = EPOLLRDHUP;
@@ -154,6 +259,11 @@ int main(int argc, char **argv)
     assert(mux_init(&init) == 0);
     struct fstack_thread_initializer worker = {.index = 0};
     assert(mux_thread_init(&worker) == 0);
+    if (argc == 2) {
+        check_pipelined_send();
+        puts("SIMULATED: pipelined send cases passed");
+        return 0;
+    }
     check_ctl();
     check_wait();
     puts("SIMULATED: EPOLLRDHUP ctl (EPOLLRDHUP without EPOLLIN refused with EOPNOTSUPP)"
