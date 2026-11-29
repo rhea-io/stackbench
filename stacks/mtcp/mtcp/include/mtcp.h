@@ -225,6 +225,9 @@ struct mtcp_config
 	char target_hint_ip[32];
 	char target_hint_port[16];
 
+	/* EAL's -a value (<pci>[,devargs]); empty: EAL probes every device */
+	char eal_allow[256];
+
 #if USE_CCP
     char     cc[CC_NAME];
 #endif

@@ -205,6 +205,12 @@ SetNetEnv(char *dev_name_list, char *port_stat_list)
 #ifdef ENABLE_STATS_IOCTL
 		ret = probe_all_rte_devices(argv, &argc, dev_name_list);
 #endif
+		/* probe only the configured device (a bifurcated mlx5 port
+		 * takes the traffic of every port EAL probes from the kernel) */
+		if (CONFIG.eal_allow[0]) {
+			argv[argc++] = "-a";
+			argv[argc++] = CONFIG.eal_allow;
+		}
 
 		/* STEP 4: build up socket mem parameter */
 		sprintf(socket_mem_str, "%d", socket_mem);

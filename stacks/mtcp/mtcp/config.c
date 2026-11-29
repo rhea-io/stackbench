@@ -645,6 +645,15 @@ ParseConfiguration(char *line)
 			strcpy(CONFIG.target_hint_ip, q);
 	} else if (strcmp(p, "target_hint_port") == 0) {
 			strcpy(CONFIG.target_hint_port, q);
+	} else if (strcmp(p, "eal_allow") == 0) {
+		/* the whole value: devargs hold '=' */
+		q = line + strlen(p);
+		q += strspn(q, " \t=");
+		if (strlen(q) >= sizeof(CONFIG.eal_allow)) {
+			TRACE_CONFIG("eal_allow value too long: %s\n", q);
+			return -1;
+		}
+		strcpy(CONFIG.eal_allow, q);
 	} else {
 		TRACE_CONFIG("Unknown option type: %s\n", line);
 		return -1;
