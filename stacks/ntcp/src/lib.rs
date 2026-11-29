@@ -4059,7 +4059,8 @@ mod tests {
     fn a_short_read_leaves_its_level_triggered_epollin_unpolled_until_an_event() {
         // A read that returns fewer bytes than asked drained the connection
         // in ESTABLISHED with Readable armed: the next wait drops the listing
-        // without asking readiness, and the next arrival lists it again.
+        // without asking readiness, and the next arrival lists it again. A
+        // Readable since the last read reports EPOLLIN without asking.
         let hooks = Rc::new(RefCell::new(Hooks::default()));
         let mut relay = Relay::hooked(ROOM, hooks.clone());
         let listener = listening(&mut relay, 7000);
@@ -4078,18 +4079,18 @@ mod tests {
             .unwrap();
         assert_eq!(relay.client.write(client, &[b"abc"]), Ok(3));
         to_server(&mut relay);
-        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 1));
+        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 0));
         let mut buffer = [0u8; 8];
-        // A full buffer: polled again, still readable.
+        // A full buffer: the read's own Readable, still readable.
         assert_eq!(relay.server.read(server, &mut [&mut buffer[..1]]), Ok(1));
-        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 1));
+        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 0));
         // A short read, then data before the next wait: the arrival's
-        // Readable lists it, polled and reported.
+        // Readable lists it, reported.
         assert_eq!(relay.server.read(server, &mut [&mut buffer]), Ok(2));
         assert_eq!(&buffer[..2], b"bc");
         assert_eq!(relay.client.write(client, &[b"d"]), Ok(1));
         to_server(&mut relay);
-        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 1));
+        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 0));
         // A short read with nothing after it: dropped unpolled, then not
         // listed.
         assert_eq!(relay.server.read(server, &mut [&mut buffer]), Ok(1));
@@ -4099,21 +4100,22 @@ mod tests {
         // nothing) leaves the listing polled, as before.
         assert_eq!(relay.client.write(client, &[b"e"]), Ok(1));
         to_server(&mut relay);
-        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 1));
+        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 0));
         let (one, more) = buffer.split_at_mut(1);
         assert_eq!(relay.server.read(server, &mut [one, more]), Ok(1));
         assert_eq!(waited(&mut relay, &hooks), (vec![], 1));
         // The peer's FIN after a short read is reported, and the end of the
-        // stream, which is no short read, stays reported, polled.
+        // stream, which is no short read, stays reported: its read's own
+        // Readable.
         assert_eq!(relay.client.write(client, &[b"f"]), Ok(1));
         to_server(&mut relay);
-        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 1));
+        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 0));
         assert_eq!(relay.server.read(server, &mut [&mut buffer]), Ok(1));
         assert_eq!(relay.client.shutdown(client, libc::SHUT_WR), Ok(0));
         to_server(&mut relay);
-        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 1));
+        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 0));
         assert_eq!(relay.server.read(server, &mut [&mut buffer]), Ok(0));
-        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 1));
+        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 0));
     }
 
     #[test]
@@ -4148,8 +4150,9 @@ mod tests {
         assert_eq!(relay.client.write(client_a, &[b"x"]), Ok(1));
         assert_eq!(relay.client.write(client_b, &[b"y"]), Ok(1));
         to_server(&mut relay);
+        // a's Readable reports it unpolled; b, wanting EPOLLOUT, is polled.
         let (ready, asks) = waited(&mut relay, &hooks);
-        assert_eq!(asks, 2);
+        assert_eq!(asks, 1);
         assert!(ready.contains(&(level, 1)), "{ready:?}");
         assert!(ready.contains(&(both, 2)), "{ready:?}");
         let mut buffer = [0u8; 8];
@@ -4170,6 +4173,117 @@ mod tests {
             .find(|&&(_, data)| data == 1)
             .unwrap_or_else(|| panic!("a not reported: {ready:?}"));
         assert_ne!(reset.0 & libc::EPOLLERR as u32, 0, "{ready:?}");
+    }
+
+    #[test]
+    fn a_drained_read_then_data_the_fin_a_reset_or_epollout_is_reported() {
+        // A level-triggered listing after a drained read (owner.rs
+        // ReadState): new data reports EPOLLIN unpolled; what a Readable
+        // does not tell is polled: the peer's FIN for EPOLLRDHUP, a reset's
+        // EPOLLERR (also with a Readable after its Closed), EPOLLOUT.
+        let hooks = Rc::new(RefCell::new(Hooks::default()));
+        let mut relay = Relay::hooked(ROOM, hooks.clone());
+        let listener = listening(&mut relay, 7000);
+        let (level, rdhup, both, out, err) = (
+            libc::EPOLLIN as u32,
+            (libc::EPOLLIN | libc::EPOLLRDHUP) as u32,
+            (libc::EPOLLIN | libc::EPOLLOUT) as u32,
+            libc::EPOLLOUT as u32,
+            libc::EPOLLERR as u32,
+        );
+        let mut buffer = [0u8; 8];
+        // A connection whose server socket `relay`'s server epoll watches
+        // for `events`, with the socket as data.
+        let open = |relay: &mut Relay, events: u32| {
+            let (client, server) = relay.connect(listener, 7000);
+            nodelay(relay, client);
+            let event = Some((events, server as u64));
+            let epoll = relay.server_epoll;
+            relay
+                .server
+                .epoll_ctl(epoll, libc::EPOLL_CTL_ADD, server, event)
+                .unwrap();
+            (client, server)
+        };
+        // A drained read, then new data: EPOLLIN, unpolled.
+        let (client, a) = open(&mut relay, level);
+        assert_eq!(relay.client.write(client, &[b"ab"]), Ok(2));
+        to_server(&mut relay);
+        assert_eq!(waited(&mut relay, &hooks), (vec![(level, a as u64)], 0));
+        assert_eq!(relay.server.read(a, &mut [&mut buffer]), Ok(2));
+        assert_eq!(waited(&mut relay, &hooks), (vec![], 0));
+        assert_eq!(relay.client.write(client, &[b"c"]), Ok(1));
+        to_server(&mut relay);
+        assert_eq!(waited(&mut relay, &hooks), (vec![(level, a as u64)], 0));
+        // A drained read, then a reset: EPOLLERR, polled.
+        assert_eq!(relay.server.read(a, &mut [&mut buffer]), Ok(1));
+        assert_eq!(waited(&mut relay, &hooks), (vec![], 0));
+        relay.client.set_linger(client, Ok([1, 0])).unwrap();
+        relay.client.close(client).unwrap();
+        to_server(&mut relay);
+        let (ready, asks) = waited(&mut relay, &hooks);
+        assert_eq!((ready.len(), asks), (1, 1), "{ready:?}");
+        assert_ne!(ready[0].0 & err, 0, "{ready:?}");
+        // A Readable after the Closed: still polled, still EPOLLERR.
+        let id = relay.server.connection_of(a);
+        relay.server.raise(Event::Readable(id));
+        let (ready, asks) = waited(&mut relay, &hooks);
+        assert_eq!((ready.len(), asks), (1, 1), "{ready:?}");
+        assert_ne!(ready[0].0 & err, 0, "{ready:?}");
+        relay.server.close(a).unwrap();
+        // A drained read, then the peer's FIN: EPOLLRDHUP, polled, and the
+        // end of the stream.
+        let (client, r) = open(&mut relay, rdhup);
+        assert_eq!(relay.client.write(client, &[b"ab"]), Ok(2));
+        to_server(&mut relay);
+        assert_eq!(waited(&mut relay, &hooks), (vec![(level, r as u64)], 1));
+        assert_eq!(relay.server.read(r, &mut [&mut buffer]), Ok(2));
+        assert_eq!(waited(&mut relay, &hooks), (vec![], 0));
+        assert_eq!(relay.client.shutdown(client, libc::SHUT_WR), Ok(0));
+        to_server(&mut relay);
+        assert_eq!(waited(&mut relay, &hooks), (vec![(rdhup, r as u64)], 1));
+        assert_eq!(relay.server.read(r, &mut [&mut buffer]), Ok(0));
+        relay.server.close(r).unwrap();
+        // The same for EPOLLIN alone: EPOLLIN, unpolled, and the end.
+        let (client, f) = open(&mut relay, level);
+        assert_eq!(relay.client.write(client, &[b"ab"]), Ok(2));
+        to_server(&mut relay);
+        assert_eq!(waited(&mut relay, &hooks), (vec![(level, f as u64)], 0));
+        assert_eq!(relay.server.read(f, &mut [&mut buffer]), Ok(2));
+        assert_eq!(waited(&mut relay, &hooks), (vec![], 0));
+        assert_eq!(relay.client.shutdown(client, libc::SHUT_WR), Ok(0));
+        to_server(&mut relay);
+        assert_eq!(waited(&mut relay, &hooks), (vec![(level, f as u64)], 0));
+        assert_eq!(relay.server.read(f, &mut [&mut buffer]), Ok(0));
+        relay.server.close(f).unwrap();
+        // After shutdown(SHUT_WR), a drained read, then the peer's FIN:
+        // both directions finished, EPOLLHUP, polled.
+        let (client, h) = open(&mut relay, level);
+        assert_eq!(relay.server.shutdown(h, libc::SHUT_WR), Ok(0));
+        for _ in 0..5 {
+            relay.step();
+        }
+        assert_eq!(relay.client.write(client, &[b"ab"]), Ok(2));
+        to_server(&mut relay);
+        assert_eq!(waited(&mut relay, &hooks), (vec![(level, h as u64)], 1));
+        assert_eq!(relay.server.read(h, &mut [&mut buffer]), Ok(2));
+        assert_eq!(waited(&mut relay, &hooks), (vec![], 0));
+        assert_eq!(relay.client.shutdown(client, libc::SHUT_WR), Ok(0));
+        to_server(&mut relay);
+        let (ready, asks) = waited(&mut relay, &hooks);
+        assert_eq!((ready.len(), asks), (1, 1), "{ready:?}");
+        let hup = level | libc::EPOLLHUP as u32;
+        assert_eq!(ready[0].0 & hup, hup, "{ready:?}");
+        relay.server.close(h).unwrap();
+        // A registration that also wants EPOLLOUT: polled, writable, before
+        // and after a drained read.
+        let (client, b) = open(&mut relay, both);
+        assert_eq!(waited(&mut relay, &hooks), (vec![(out, b as u64)], 1));
+        assert_eq!(relay.client.write(client, &[b"ab"]), Ok(2));
+        to_server(&mut relay);
+        assert_eq!(waited(&mut relay, &hooks), (vec![(both, b as u64)], 1));
+        assert_eq!(relay.server.read(b, &mut [&mut buffer]), Ok(2));
+        assert_eq!(waited(&mut relay, &hooks), (vec![(out, b as u64)], 1));
     }
 
     /// A listener of `relay`'s server on `port`.

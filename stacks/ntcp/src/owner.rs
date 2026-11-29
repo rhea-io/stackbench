@@ -16,7 +16,10 @@
 //! of a socket list its registrations, and epoll_wait polls the listed
 //! ones again, drops those not ready (the poll armed them), reports the
 //! rest and keeps a level-triggered one listed while it is ready; an
-//! EPOLLET one is reported once per event. Every read re-arms Readable,
+//! EPOLLET one is reported once per event. A level-triggered listing skips
+//! the poll where the socket's events since its last read tell the answer
+//! (`ReadState`): readable after a Readable, not after a draining read.
+//! Every read re-arms Readable,
 //! so a read that leaves something to read has ntcp raise Readable for
 //! its own sake: that event wakes no EPOLLET registration, which Linux
 //! wakes for arrivals only. ntcp raises Readable on every arrival of data
@@ -234,13 +237,8 @@ struct Socket {
     /// nonblocking write last returned EAGAIN (0: none since a write
     /// tried): the next write drives first while it is current.
     blocked_write: u64,
-    /// The last read returned data, fewer bytes than asked, and no event
-    /// that may make the socket readable came since: ntcp's read drained the
-    /// connection with Readable armed (try_read), so the next data or end
-    /// raises Readable, whose notify clears this (ntcp-native db9b6ed6
-    /// lib.rs:149, 2134, 2178). A level-triggered EPOLLIN listing needs no
-    /// poll meanwhile.
-    drained: bool,
+    /// What the events since the last read tell of its readability.
+    read: ReadState,
     /// A read returned the end of the stream.
     eof: bool,
     /// shutdown(SHUT_RD): reads return 0.
@@ -272,7 +270,7 @@ impl Socket {
             error: 0,
             read_drain: 0,
             blocked_write: 0,
-            drained: false,
+            read: ReadState::Unknown,
             eof: false,
             read_shut: false,
             write_shut: false,
@@ -285,6 +283,29 @@ impl Socket {
         std::mem::take(&mut self.error)
     }
 }
+
+/// What the shim knows of a socket's readability without asking ntcp, from
+/// its last read and the events since; a level-triggered EPOLLIN listing
+/// (`Owner::collect`) needs no poll while it knows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReadState {
+    /// Ask readiness.
+    Unknown,
+    /// A Readable came since the last read, and nothing else that may change
+    /// the socket's readability (a Closed, a shutdown, ...): ntcp raises
+    /// Readable when data or the end arrives or a read leaves something to
+    /// read (try_read, Connection::raised), and only a read takes it away.
+    Readable,
+    /// The last read returned data, fewer bytes than asked, and no event
+    /// that may make the socket readable came since: ntcp's read drained the
+    /// connection with Readable armed (try_read), so the next data or end
+    /// raises Readable, whose notify ends this (ntcp-native db9b6ed6
+    /// lib.rs:149, 2134, 2178).
+    Drained,
+}
+
+/// The conditions a Readable event may change (`Owner::notify`'s key).
+const READABLE: u32 = EPOLLIN | EPOLLRDHUP;
 
 /// SO_LINGER as Linux's net/core/sock.c keeps it: SOCK_LINGER and
 /// sk_lingertime apart, so that clearing l_onoff leaves the time getsockopt
@@ -1485,7 +1506,7 @@ impl Owner {
                     {
                         probe.arrived(id, self.last_tick);
                     }
-                    self.notify(fd, EPOLLIN | EPOLLRDHUP, arrival);
+                    self.notify(fd, READABLE, arrival);
                 }
             }
             Event::Writable(id) => {
@@ -1610,6 +1631,11 @@ impl Owner {
         let Some(Some(Descriptor::Socket(socket))) = self.descriptors.get(fd) else {
             return 0;
         };
+        Self::poll(&mut *self.net, socket)
+    }
+
+    /// `readiness` of `socket`, whose ntcp handles `net` holds.
+    fn poll(net: &mut dyn Engine, socket: &Socket) -> u32 {
         let (state, error) = (socket.state, socket.error);
         let mut mask = 0;
         // Set only on connections.
@@ -1621,13 +1647,13 @@ impl Owner {
         }
         mask |= match state {
             State::Fresh | State::Failed => EPOLLOUT | EPOLLHUP,
-            State::Listening(listener) => match self.net.acceptable(listener) {
+            State::Listening(listener) => match net.acceptable(listener) {
                 Ok(true) => EPOLLIN,
                 _ => 0,
             },
             // Connected tells of its writability.
             State::Connecting(_) => 0,
-            State::Connected(id) => match self.net.readiness(id) {
+            State::Connected(id) => match net.readiness(id) {
                 Ok(readiness) => {
                     let mut mask = 0;
                     if readiness.readable {
@@ -1663,7 +1689,13 @@ impl Owner {
         let Ok(socket) = self.socket_mut(fd) else {
             return;
         };
-        socket.drained &= key & EPOLLIN == 0;
+        // A Readable makes the socket readable until its next read; any
+        // other event that may change its readability leaves it to readiness.
+        if key == READABLE {
+            socket.read = ReadState::Readable;
+        } else if key & EPOLLIN != 0 {
+            socket.read = ReadState::Unknown;
+        }
         if socket.watchers.is_empty() {
             return;
         }
@@ -2024,8 +2056,14 @@ impl Owner {
             let socket = self.socket_mut(fd)?;
             socket.read_drain = if empty { 0 } else { next };
             // Data alone, fewer bytes than asked: no end, error or empty read.
-            socket.drained =
-                !empty && failure.is_none() && !socket.eof && total > 0 && total < wanted;
+            // Any other read leaves it to readiness, or to the read's own
+            // Readable, which the next drain hands out.
+            let drained = !empty && failure.is_none() && !socket.eof && total > 0 && total < wanted;
+            socket.read = if drained {
+                ReadState::Drained
+            } else {
+                ReadState::Unknown
+            };
             self.read_left |= !empty;
             if total > 0 {
                 return Ok(total as isize);
@@ -2590,8 +2628,16 @@ impl Owner {
             let Some(fd) = epoll.ready.pop_front() else {
                 break;
             };
-            let Some(Some(Descriptor::Epoll(epoll))) = self.descriptors.get_mut(epfd) else {
-                unreachable!("epoll");
+            // Close and EPOLL_CTL_DEL take a descriptor off the lists it is
+            // on: a listed one is a registered socket.
+            let Ok(
+                [
+                    Some(Descriptor::Epoll(epoll)),
+                    Some(Descriptor::Socket(socket)),
+                ],
+            ) = self.descriptors.get_disjoint_mut([epfd, fd])
+            else {
+                unreachable!("epoll {epfd} lists descriptor {fd}, which is no socket");
             };
             let Some(registration) = epoll.registration(fd) else {
                 continue;
@@ -2602,15 +2648,10 @@ impl Owner {
                 continue;
             }
             let events = registration.events;
-            // A level-triggered EPOLLIN listing of a socket its last read
-            // drained is dropped unpolled: its next Readable or Closed lists
-            // it again (Socket::drained). One that wants EPOLLOUT is polled.
-            if events & (EPOLLET | EPOLLOUT) == 0 && self.socket_mut(fd).is_ok_and(|s| s.drained) {
-                continue;
-            }
-            let mask = self.readiness(fd) & (events | EPOLLERR | EPOLLHUP);
-            let epoll = self.epoll_mut(epfd).expect("epoll");
-            let registration = epoll.registration(fd).expect("registration");
+            let mask = match Self::known(socket, events) {
+                Some(mask) => mask,
+                None => Self::poll(&mut *self.net, socket) & (events | EPOLLERR | EPOLLHUP),
+            };
             if mask != 0 {
                 out.push((mask, registration.data));
                 if events & EPOLLONESHOT != 0 {
@@ -2621,8 +2662,34 @@ impl Owner {
                     epoll.ready.push_back(fd);
                 }
             }
-            // Otherwise not listed: the poll armed what it waits for, and
-            // its next event lists it.
+            // Otherwise not listed: the poll (or a draining read) armed what
+            // it waits for, and its next event lists it.
+        }
+    }
+
+    /// What a registration wanting `events` of `socket` reports, if the
+    /// socket's ReadState tells it without a poll.
+    fn known(socket: &Socket, events: u32) -> Option<u32> {
+        match socket.read {
+            // A level-triggered listing of a socket its last read drained is
+            // dropped unpolled: its next Readable or Closed lists it again.
+            // One that wants EPOLLOUT is polled.
+            ReadState::Drained if events & (EPOLLET | EPOLLOUT) == 0 => Some(0),
+            // Level-triggered EPOLLIN alone (EPOLLERR and EPOLLHUP are always
+            // reported): readable, as readiness reports it. EPOLLERR and
+            // EPOLLHUP need an error, the end of the connection or the end
+            // of both directions, which a Readable may follow (a reset's,
+            // the peer's FIN after shutdown(SHUT_WR)): those are polled.
+            ReadState::Readable
+                if events & !(EPOLLONESHOT | EPOLLERR | EPOLLHUP) == EPOLLIN
+                    && matches!(socket.state, State::Connected(_))
+                    && socket.error == 0
+                    && !socket.closed
+                    && !socket.write_shut =>
+            {
+                Some(EPOLLIN)
+            }
+            _ => None,
         }
     }
 
