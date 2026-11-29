@@ -45,6 +45,10 @@ let
               ${libs.buildType.check { record = dpdkRecord; }}
             '';
             passthru = (old.passthru or { }) // { stackbenchBuild = dpdkRecord; };
+            # As deps/libs/dpdk: NIC RX timestamps on every port that offers
+            # them, so that traced and untraced builds configure one RX path.
+            patches = (old.patches or [ ]) ++ [ ../../deps/libs/dpdk/patches/rx-timestamp-offload.patch ]
+              ++ pkgs.lib.optional latency_trace ../../deps/libs/dpdk/patches/stackbench-latency-trace.patch;
             # As ntcp's flake: net/sfc's 128-bit atomics need libatomic, which
             # libdpdk.pc must name for links without the C driver's implicit
             # libraries (rustc's -nodefaultlibs).
@@ -61,8 +65,6 @@ let
               install -m 644 ${../../deps/libs/dpdk/trace/stackbench_trace.h} lib/ethdev/stackbench_trace.h
               install -m 644 ${../../deps/libs/dpdk/trace/stackbench_trace.c} lib/ethdev/stackbench_trace.c
             '';
-          } // pkgs.lib.optionalAttrs latency_trace {
-            patches = (old.patches or [ ]) ++ [ ../../deps/libs/dpdk/patches/stackbench-latency-trace.patch ];
           });
 
         # Libraries libdpdk.pc names only for static linking (Requires.private
