@@ -31,7 +31,7 @@ template<class F> struct invocation final : call {
 };
 inline std::deque<std::unique_ptr<call>> tasks;
 inline bool inline_ready = false;
-inline int live_states = 0, signals = 0, live_owners = 0;
+inline int live_states = 0, signals = 0, live_owners = 0, yields = 0;
 template<class F> void schedule(F f) {
     tasks.push_back(std::make_unique<invocation<F>>(std::move(f)));
 }
@@ -139,6 +139,10 @@ struct connection_control {
     promise<> write;
     bool read_borrowed = false, write_borrowed = false, cancel_read = true;
     bool destroyed = false, close_requested = false;
+    // native_puts: each put gets a fresh write promise, which the native stack
+    // completes, putting the bytes on the wire, only when the reactor runs.
+    bool native_puts = false;
+    std::string wire;
     int input_closes = 0, output_closes = 0, ack_waiters = 0;
     void shutdown_input() {
         ++input_closes;
@@ -174,6 +178,10 @@ struct sink_impl {
     ~sink_impl() { assert(!borrowed); --live_sinks; }
     future<> put(temporary_buffer<char> buffer) {
         assert(!borrowed); borrowed = conn->control->write_borrowed = true;
+        if (auto c = conn->control; c->native_puts) {
+            c->write = promise<>();
+            deferred::schedule([c, bytes = buffer.bytes] { c->wire += bytes; c->write.succeed(); });
+        }
         return conn->control->write.get_future().then_wrapped([this, buffer = std::move(buffer)](future<> f) {
             assert(buffer.size());
             borrowed = conn->control->write_borrowed = false;
@@ -268,7 +276,7 @@ struct network {
 struct reactor { network net() { return {}; } };
 inline reactor engine() { return {}; }
 inline unsigned this_shard_id() { return 0; }
-struct thread { static void yield() { deferred::all(); } };
+struct thread { static void yield() { ++deferred::yields; deferred::all(); } };
 using steady_clock_type = std::chrono::steady_clock;
 struct condition_variable_timed_out {};
 struct condition_variable {

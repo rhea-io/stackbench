@@ -304,7 +304,12 @@ ssize_t vector_io(int fd, const iovec* iov, size_t count, int flags, bool write)
     if (write) {
         if (h.error) reject(h.error);
         if (!h.sink || h.write_shutdown) reject(EPIPE);
-        if (h.writing) return fail(EAGAIN);
+        if (h.writing) {
+            // The put completes only in the reactor: run it once.
+            ss::thread::yield();
+            if (h.error) reject(h.error);
+            if (h.writing) return fail(EAGAIN);
+        }
         // One bounded owned copy per socket; future completion restores OUT.
         total = std::min(total, size_t(64 * 1024));
         ss::temporary_buffer<char> buffer(total);

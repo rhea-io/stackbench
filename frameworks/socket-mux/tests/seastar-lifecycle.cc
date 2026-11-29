@@ -1,5 +1,6 @@
 // Appended to the actual adapter translation unit by seastar-correctness.py.
 #include <cstdio>
+#include <cstdlib>
 static void start_worker() {
     seastar_thread_initializer init{0};
     assert(mux_thread_init(&init) == 0);
@@ -80,6 +81,49 @@ static void completed_io(bool exceptional) {
     // call, scheduler turn, worker teardown or sweep over other closed sockets.
     assert(c->destroyed && c->output_closes == 2 && c->ack_waiters == 1);
     assert(deferred::tasks.empty()); assert(!mux_seastar_worker_fini());
+}
+// mtd's kvflush: on EAGAIN only retry, with nothing else running the reactor.
+// Every retry that cannot make progress is the livelock.
+static void flush(int fd, const char* data) {
+    constexpr int retries = 100000;
+    for (int n = 0, left = int(std::strlen(data)); left; ) {
+        auto rc = mux_send(fd, data, left, MSG_NOSIGNAL);
+        if (rc < 0) {
+            assert(mux_errno() == EAGAIN);
+            if (++n == retries) {
+                std::fprintf(stderr, "livelock: mux_send still EAGAIN after %d retries\n", retries);
+                std::abort();
+            }
+            continue;
+        }
+        data += rc; left -= int(rc);
+    }
+}
+// Two responses back to back on one connection, as for two pipelined
+// requests in one recv: the second put waits for the first, which completes
+// only when the reactor runs.
+static void pipelined_send() {
+    start_worker(); int fd = new_socket();
+    auto c = std::make_shared<ss::connection_control>(); c->native_puts = true;
+    attach_connection(fd, c);
+    int before = deferred::yields;
+    flush(fd, "resp-one");
+    assert(lookup(fd).writing && deferred::yields == before); // no yield while idle
+    flush(fd, "resp-two");
+    assert(deferred::yields == before + 1); // one reactor turn, one retry
+    deferred::all(); assert(!lookup(fd).writing && c->wire == "resp-oneresp-two");
+    // A reactor turn that does not complete the put still ends with EAGAIN.
+    c->native_puts = false; c->write = ss::promise<>();
+    assert(mux_send(fd, "x", 1, 0) == 1);
+    before = deferred::yields;
+    assert(mux_send(fd, "y", 1, 0) == -1 && mux_errno() == EAGAIN);
+    assert(deferred::yields == before + 1 && lookup(fd).writing);
+    // A put the turn fails is the connection's error.
+    c->write.fail(EPIPE);
+    assert(mux_send(fd, "y", 1, 0) == -1 && mux_errno() == EPIPE);
+    assert(!lookup(fd).writing && lookup(fd).error == EPIPE);
+    assert(!mux_close(fd)); deferred::all(); assert(c->destroyed);
+    assert(!mux_seastar_worker_fini());
 }
 static void pending_io(bool exceptional) {
     start_worker(); int ep = mux_epoll_create1(0), fd = new_socket();
@@ -482,6 +526,8 @@ int main() {
         deferred::inline_ready = inline_ready;
         std::fprintf(stderr, "lifecycle: inline_ready=%d, epoll ready-list contracts\n", inline_ready);
         epoll_ready_list(); idle();
+        std::fprintf(stderr, "lifecycle: inline_ready=%d, pipelined sends\n", inline_ready);
+        pipelined_send(); idle();
         std::fprintf(stderr, "lifecycle: inline_ready=%d, 70000 ordinary connections\n", inline_ready);
         churn(); idle();
         std::fprintf(stderr, "lifecycle: 5000 completed native refusals\n");
