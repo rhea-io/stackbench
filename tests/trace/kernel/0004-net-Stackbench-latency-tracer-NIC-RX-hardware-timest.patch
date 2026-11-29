@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: minhuw <wangmh15@gmail.com>
+Date: Sun, 29 Nov 2026 18:02:48 +0000
+Subject: [PATCH 4/4] net: Stackbench latency tracer: NIC RX hardware timestamps
+
+The RX records at tcp_queue_rcv() and netif_receive_skb only counted
+skbs that carried a hardware timestamp (rx_hwtstamp_seen) and left
+t0_hw at 0. They now carry it: t0_hw = skb_hwtstamps(skb)->hwtstamp in
+ns, the NIC's PHC timescale, with SB_KTRACE_PKT_HAS_T0_HW (the wire
+format's SB_EBPF_FLAG_HAS_T0_HW) when it is non-zero. Userspace maps it
+to TSC with its own PHC samples. The record layout is unchanged, so the
+ABI version stays 1; the driver stamps only while its hwtstamp config
+has an RX filter, which the tracer neither sets nor checks.
+---
+ include/uapi/linux/sb_ktrace.h |  5 +++--
+ net/core/sb_ktrace.c           | 18 ++++++++++++++----
+ 2 files changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/include/uapi/linux/sb_ktrace.h b/include/uapi/linux/sb_ktrace.h
+index 17831bbf2..0f456d4eb 100644
+--- a/include/uapi/linux/sb_ktrace.h
++++ b/include/uapi/linux/sb_ktrace.h
+@@ -44,6 +44,7 @@ struct sb_ktrace_cfg {
+ #define SB_KTRACE_REC_SCHED	9U	/* SB_REC_EBPF_SCHED */
+ #define SB_KTRACE_IRQ_SPAN	7U	/* SB_SCHED_IRQ_SPAN */
+ #define SB_KTRACE_SOFTIRQ_SPAN	8U	/* SB_SCHED_SOFTIRQ_SPAN */
++#define SB_KTRACE_PKT_HAS_T0_HW	(1U << 0)	/* SB_EBPF_FLAG_HAS_T0_HW */
+ #define SB_KTRACE_PKT_HAS_T1	(1U << 1)	/* SB_EBPF_FLAG_HAS_T1_SW */
+ #define SB_KTRACE_PKT_T1_TSC	(1U << 2)	/* SB_EBPF_FLAG_T1_TSC */
+ 
+@@ -53,7 +54,7 @@ struct sb_ktrace_rec_pkt {	/* sb_rec_ebpf_pkt */
+ 	__u16 cpu;
+ 	__u32 tid;
+ 	__u64 t2_or_t6;		/* TSC */
+-	__u64 t0_hw;		/* always 0 */
++	__u64 t0_hw;		/* RX: skb hardware stamp, ns (NIC PHC); 0: none */
+ 	__u64 t1;		/* skb->tstamp: TSC (SB_KTRACE_PKT_T1_TSC) */
+ 	__u32 cli_ip;		/* host order */
+ 	__u32 srv_ip;
+@@ -96,7 +97,7 @@ struct sb_ktrace_shm {
+ 	__u64 n_recs;
+ 	__u64 tsc_khz;
+ 	__u64 rx_tstamp_overwritten;	/* RX_TSC stamps over a non-zero skb->tstamp */
+-	__u64 rx_hwtstamp_seen;		/* RX records of skbs with a hardware timestamp */
++	__u64 rx_hwtstamp_seen;		/* RX records with SB_KTRACE_PKT_HAS_T0_HW */
+ 	__u64 rx_no_t1;			/* RX records of skbs with skb->tstamp == 0 */
+ 	__u8  pad[64];
+ 	struct sb_ktrace_part parts[SB_KTRACE_MAX_PARTS];
+diff --git a/net/core/sb_ktrace.c b/net/core/sb_ktrace.c
+index 45aeb4ec7..8c5b312dc 100644
+--- a/net/core/sb_ktrace.c
++++ b/net/core/sb_ktrace.c
+@@ -76,7 +76,7 @@ void __sb_ktrace_tcp_rcv(const struct sock *sk, const struct sk_buff *skb)
+ 	struct sb_ktrace_rec_pkt *r;
+ 	unsigned int cpu;
+ 	u8 flags = 0;
+-	u64 t1, t2;
++	u64 t0, t1, t2;
+ 	s32 len;
+ 
+ 	if (sk->sk_family != AF_INET)
+@@ -97,6 +97,10 @@ void __sb_ktrace_tcp_rcv(const struct sock *sk, const struct sk_buff *skb)
+ 	t1 = (u64)skb->tstamp;
+ 	if (t1)
+ 		flags = SB_KTRACE_PKT_HAS_T1 | SB_KTRACE_PKT_T1_TSC;
++	/* The NIC's RX stamp (PHC timescale, ns), if the driver set one. */
++	t0 = ktime_to_ns(skb_shinfo(skb)->hwtstamps.hwtstamp);
++	if (t0)
++		flags |= SB_KTRACE_PKT_HAS_T0_HW;
+ 
+ 	cpu = get_cpu();
+ 	/* tcp_queue_rcv() may run preemptible (backlog): STOP waits for preempt-off sections only. */
+@@ -104,7 +108,7 @@ void __sb_ktrace_tcp_rcv(const struct sock *sk, const struct sk_buff *skb)
+ 		goto out;
+ 	if (!t1)
+ 		atomic64_inc((atomic64_t *)&sbk_shm->rx_no_t1);
+-	if (unlikely(skb_shinfo(skb)->hwtstamps.hwtstamp))
++	if (t0)
+ 		atomic64_inc((atomic64_t *)&sbk_shm->rx_hwtstamp_seen);
+ 	r = sbk_reserve(cpu);
+ 	if (!r)
+@@ -114,6 +118,7 @@ void __sb_ktrace_tcp_rcv(const struct sock *sk, const struct sk_buff *skb)
+ 		.flags = flags,
+ 		.cpu = cpu,
+ 		.t2_or_t6 = t2,
++		.t0_hw = t0,
+ 		.t1 = t1,
+ 		.cli_ip = ntohl(sk->sk_daddr),
+ 		.srv_ip = ntohl(sk->sk_rcv_saddr),
+@@ -143,7 +148,7 @@ void __sb_ktrace_netif_rec(const struct sk_buff *skb)
+ 	unsigned int cpu;
+ 	u16 srv_port;
+ 	u8 flags = 0;
+-	u64 t1, t2;
++	u64 t0, t1, t2;
+ 
+ 	if (sbk_ifindex && (!skb->dev || skb->dev->ifindex != sbk_ifindex))
+ 		return;
+@@ -174,6 +179,10 @@ void __sb_ktrace_netif_rec(const struct sk_buff *skb)
+ 	t1 = (u64)skb->tstamp;
+ 	if (t1)
+ 		flags = SB_KTRACE_PKT_HAS_T1 | SB_KTRACE_PKT_T1_TSC;
++	/* The NIC's RX stamp (PHC timescale, ns), if the driver set one. */
++	t0 = ktime_to_ns(skb_shinfo(skb)->hwtstamps.hwtstamp);
++	if (t0)
++		flags |= SB_KTRACE_PKT_HAS_T0_HW;
+ 
+ 	cpu = get_cpu();
+ 	/* netif_receive_skb() may run preemptible: STOP waits for preempt-off sections only. */
+@@ -181,7 +190,7 @@ void __sb_ktrace_netif_rec(const struct sk_buff *skb)
+ 		goto out;
+ 	if (!t1)
+ 		atomic64_inc((atomic64_t *)&sbk_shm->rx_no_t1);
+-	if (unlikely(skb_shinfo(skb)->hwtstamps.hwtstamp))
++	if (t0)
+ 		atomic64_inc((atomic64_t *)&sbk_shm->rx_hwtstamp_seen);
+ 	r = sbk_reserve(cpu);
+ 	if (!r)
+@@ -191,6 +200,7 @@ void __sb_ktrace_netif_rec(const struct sk_buff *skb)
+ 		.flags = flags,
+ 		.cpu = cpu,
+ 		.t2_or_t6 = t2,
++		.t0_hw = t0,
+ 		.t1 = t1,
+ 		.cli_ip = ntohl(iph->saddr),
+ 		.srv_ip = ntohl(iph->daddr),

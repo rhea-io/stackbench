@@ -1,3 +1,4 @@
 0001-net-add-the-Stackbench-in-kernel-latency-tracer-dev-.patch
 0002-net-irq-softirq-hook-the-Stackbench-latency-tracer.patch
 0003-net-Stackbench-latency-tracer-RX-records-at-netif_re.patch
+0004-net-Stackbench-latency-tracer-NIC-RX-hardware-timest.patch
