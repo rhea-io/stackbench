@@ -6294,7 +6294,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         /* T1 - T0 of the requests whose NIC stamp converted, whether or not they start at it */
         fputs("    \"t0_to_t1_ns\": ", out);
         if (n_nic_t0 == 0) {
-            fputs("{\"p50\": null, \"p90\": null},\n", out);
+            fputs("{\"p50\": null, \"p90\": null, \"p99\": null},\n", out);
         } else {
             int64_t *d = (int64_t *)xmalloc(n_nic_t0 * sizeof(int64_t));
             size_t k = 0;
@@ -6304,9 +6304,11 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
             size_t lb = 0;
             double p50 = percentile_select_i64(d, n_nic_t0, 0.50, &lb);
             double p90 = percentile_select_i64(d, n_nic_t0, 0.90, &lb);
+            double p99 = percentile_select_i64(d, n_nic_t0, 0.99, &lb);
             free(d);
             fputs("{\"p50\": ", out); fprint_round(out, p50, 3);
-            fputs(", \"p90\": ", out); fprint_round(out, p90, 3); fputs("},\n", out);
+            fputs(", \"p90\": ", out); fprint_round(out, p90, 3);
+            fputs(", \"p99\": ", out); fprint_round(out, p99, 3); fputs("},\n", out);
         }
         fprintf(out, "    \"phc_anchor_count\": %zu,\n", phc_anchor_count);
         const struct { const char *key; bool has; int64_t val; } opt[] = {

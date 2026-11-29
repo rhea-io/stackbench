@@ -2795,6 +2795,7 @@ def join_trace(
     t0_to_t1_ns: dict[str, Optional[float]] = {
         "p50": round(percentile(nic_t0_to_t1, 0.50), 3) if nic_t0_to_t1 else None,
         "p90": round(percentile(nic_t0_to_t1, 0.90), 3) if nic_t0_to_t1 else None,
+        "p99": round(percentile(nic_t0_to_t1, 0.99), 3) if nic_t0_to_t1 else None,
     }
 
     mux_ring_count = sum(1 for h in headers if h.kind == SB_RING_MUX)

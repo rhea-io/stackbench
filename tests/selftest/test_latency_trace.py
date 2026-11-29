@@ -919,7 +919,7 @@ class LatencyTraceTest(unittest.TestCase):
             # NIC-tick calibration: three anchors, read_clock bracket [tsc + 20, tsc + 60] = 20 ns, all on one
             # line. --t-start sw starts them at T1 and keeps the T0 information.
             self.assertEqual(meta["t_start_source"], {"nic": 2, "sw": 0})
-            self.assertEqual(meta["t0_to_t1_ns"], {"p50": 1_050.0, "p90": 1_410.0})
+            self.assertEqual(meta["t0_to_t1_ns"], {"p50": 1_050.0, "p90": 1_410.0, "p99": 1_491.0})
             self.assertEqual((meta["nic_cal_anchor_count"], meta["nic_cal_width_min_ns"],
                               meta["nic_cal_fit_residual_ns"]), (3, 20, 0))
             self.assertEqual((meta["phc_anchor_count"], meta["phc_width_min_ns"], meta["phc_fit_residual_ns"]),
@@ -4770,7 +4770,7 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(meta["t_start_source"], {"nic": 0, "sw": 3})
             self.assertEqual(meta["t0_invalid_count"], 0)
             self.assertFalse(meta["hw_rx_ts"])
-            self.assertEqual(meta["t0_to_t1_ns"], {"p50": None, "p90": None})
+            self.assertEqual(meta["t0_to_t1_ns"], {"p50": None, "p90": None, "p99": None})
             self.assertEqual((meta["phc_anchor_count"], meta["phc_width_min_ns"], meta["phc_fit_residual_ns"]),
                              (0, None, None))
             self.assertEqual((meta["nic_cal_anchor_count"], meta["nic_cal_width_min_ns"],
@@ -4785,7 +4785,7 @@ class LatencyTraceTest(unittest.TestCase):
             meta = report["metadata"]
             self.assertEqual(meta["t_start_source"], {"nic": 0, "sw": 3})
             self.assertEqual(meta["t0_invalid_count"], 0)
-            self.assertEqual(meta["t0_to_t1_ns"], {"p50": None, "p90": None})
+            self.assertEqual(meta["t0_to_t1_ns"], {"p50": None, "p90": None, "p99": None})
             self.assertEqual(meta["phc_anchor_count"], 2)
             self.assertEqual(sorted(wf["total_ns"] for wf in report["waterfalls"]),
                              sorted(r["t6"] - r["t1"] for r in reqs))
@@ -4813,8 +4813,8 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(meta["t_start_source"], {"nic": 4, "sw": 0})
             self.assertEqual(meta["t0_invalid_count"], 0)
             self.assertEqual(meta["monotonic_clamp_count"], 0)
-            # percentile p50 of 20/40/60/80 us: midway 40 and 60; p90: 60 + 0.7 x 20
-            self.assertEqual(meta["t0_to_t1_ns"], {"p50": 50_000.0, "p90": 74_000.0})
+            # percentile p50 of 20/40/60/80 us: midway 40 and 60; p90: 60 + 0.7 x 20; p99: 60 + 0.97 x 20
+            self.assertEqual(meta["t0_to_t1_ns"], {"p50": 50_000.0, "p90": 74_000.0, "p99": 79_400.0})
             self.assertEqual((meta["phc_anchor_count"], meta["phc_width_min_ns"], meta["phc_fit_residual_ns"]),
                              (3, 450, 0))
             self.assertEqual(nic["stages_ns"]["t0_to_t1"]["count"], 4)
@@ -4866,7 +4866,7 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(meta["matched_requests"], 4)
             self.assertEqual(meta["t_start_source"], {"nic": 2, "sw": 2})
             self.assertEqual(meta["t0_invalid_count"], 1)
-            self.assertEqual(meta["t0_to_t1_ns"], {"p50": 30_000.0, "p90": 38_000.0})
+            self.assertEqual(meta["t0_to_t1_ns"], {"p50": 30_000.0, "p90": 38_000.0, "p99": 39_800.0})
             self.assertEqual((meta["phc_anchor_count"], meta["phc_width_min_ns"], meta["phc_fit_residual_ns"]),
                              (2, 650, 0))
             wf = {w["request_id"]: w for w in report["waterfalls"]}
@@ -4881,7 +4881,7 @@ class LatencyTraceTest(unittest.TestCase):
             self.assertEqual(meta["t_start_source"], {"nic": 0, "sw": 2})
             self.assertEqual(meta["t0_invalid_count"], 2)
             self.assertFalse(meta["hw_rx_ts"])
-            self.assertEqual(meta["t0_to_t1_ns"], {"p50": None, "p90": None})
+            self.assertEqual(meta["t0_to_t1_ns"], {"p50": None, "p90": None, "p99": None})
             self.assertEqual((meta["phc_anchor_count"], meta["phc_width_min_ns"], meta["phc_fit_residual_ns"]),
                              (0, None, None))
             self.assertEqual(sorted(w["total_ns"] for w in report["waterfalls"]),
