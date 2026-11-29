@@ -550,10 +550,13 @@ static int flush_ebpf_logs(struct ring_file_writer *rw,
  * In-kernel tracer (/dev/sb_ktrace, tests/trace/kernel): configured at start,
  * started on window open, stopped on window close, its per-CPU parts appended
  * to ktrace_<pid>.ring (SB_RING_CLOCK_TSC) with CLOCK_SYNC anchors taken right
- * before START and right after STOP.
+ * before START and right after STOP (and every --phc-sync-ms in a window). With
+ * hw_rx_ts each anchor also maps the NIC's PHC to TSC (SB_CLOCK_SYNC_HAS_PHC_NS),
+ * for the t0_hw of the RX records.
  * ============================================================================ */
 
 #define KTRACE_SYNC_TRIES 8
+#define PHC_SYNC_SAMPLES  25   /* PTP_MAX_SAMPLES */
 
 struct ktrace_state {
     int fd;
@@ -568,6 +571,9 @@ struct ktrace_state {
     uint64_t rx_no_t1;
     uint32_t flags;
     uint32_t windows;
+    int ptp_fd;                 /* the port's PHC with hw_rx_ts, else -1 */
+    uint64_t *phc_widths;       /* width_ns of every PHC anchor */
+    size_t n_phc, cap_phc;
 };
 
 static inline uint64_t rdtsc_ordered(void)
@@ -581,6 +587,7 @@ static inline uint64_t rdtsc_ordered(void)
 static int ktrace_open(struct ktrace_state *kt, const struct sb_ebpf_cfg *cfg, uint32_t mb, bool netif_rx)
 {
     memset(kt, 0, sizeof(*kt));
+    kt->ptp_fd = -1;
     kt->fd = open("/dev/sb_ktrace", O_RDWR | O_CLOEXEC);
     if (kt->fd < 0) {
         fprintf(stderr, "stackbench-ebpf-trace: open(/dev/sb_ktrace) failed: %s "
@@ -643,6 +650,8 @@ static void ktrace_close(struct ktrace_state *kt)
         close(kt->fd);
     if (kt->rw.fd > 0)
         close(kt->rw.fd);
+    free(kt->phc_widths);
+    kt->phc_widths = NULL;
     kt->shm = NULL;
     kt->fd = -1;
 }
@@ -658,27 +667,101 @@ static int ktrace_append(struct ktrace_state *kt, const union sb_trace_rec *recs
     return err;
 }
 
-/* The tightest of KTRACE_SYNC_TRIES rdtsc / CLOCK_MONOTONIC / rdtsc brackets. */
-static int ktrace_clock_sync(struct ktrace_state *kt)
+/* The tightest of KTRACE_SYNC_TRIES rdtsc / clock / rdtsc brackets: *tsc = its rdtsc midpoint. */
+static uint64_t tsc_bracket(clockid_t cid, uint64_t *tsc, uint64_t *lo_out, uint64_t *mid_out)
 {
-    union sb_trace_rec rec;
-    uint64_t best = UINT64_MAX;
-    memset(&rec, 0, sizeof(rec));
+    uint64_t best = UINT64_MAX, ns = 0;
     for (int i = 0; i < KTRACE_SYNC_TRIES; i++) {
         struct timespec ts;
         uint64_t lo = rdtsc_ordered();
-        clock_gettime(CLOCK_MONOTONIC, &ts);
+        clock_gettime(cid, &ts);
         uint64_t mid = rdtsc_ordered();
         if (mid - lo < best) {
             best = mid - lo;
-            rec.clock_sync.type = SB_REC_CLOCK_SYNC;
-            rec.clock_sync.cpu = (uint16_t)sched_getcpu();
-            rec.clock_sync.tid = (uint32_t)syscall(SYS_gettid);
-            rec.clock_sync.rdtsc_lo = lo;
-            rec.clock_sync.mono_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-            rec.clock_sync.rdtsc_mid = mid;
-            rec.clock_sync.rdtsc_hi = mid;
+            ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+            *tsc = lo + (mid - lo) / 2;
+            if (lo_out)
+                *lo_out = lo;
+            if (mid_out)
+                *mid_out = mid;
         }
+    }
+    return ns;
+}
+
+/*
+ * PHC -> TSC: PTP_SYS_OFFSET_EXTENDED with PHC_SYNC_SAMPLES (CLOCK_REALTIME,
+ * PHC, CLOCK_REALTIME) samples between two rdtsc / CLOCK_REALTIME / rdtsc
+ * brackets; the narrowest sample's REALTIME midpoint goes to TSC on the line
+ * through the two brackets. *phc_ns = its PHC reading, *width_ns = its width.
+ */
+static int sample_phc_tsc(int ptp_fd, uint64_t *phc_ns, uint64_t *tsc, uint64_t *width_ns)
+{
+    struct ptp_sys_offset_extended ext;
+    uint64_t tsc_a, tsc_b;
+    memset(&ext, 0, sizeof(ext));
+    ext.n_samples = PHC_SYNC_SAMPLES;
+    uint64_t rt_a = tsc_bracket(CLOCK_REALTIME, &tsc_a, NULL, NULL);
+    int rc = ioctl(ptp_fd, PTP_SYS_OFFSET_EXTENDED, &ext);
+    int e = errno;
+    uint64_t rt_b = tsc_bracket(CLOCK_REALTIME, &tsc_b, NULL, NULL);
+    if (rc != 0)
+        return e;
+    if (rt_b <= rt_a || tsc_b <= tsc_a)
+        return ERANGE;
+    uint64_t best = UINT64_MAX, best_rt = 0, best_phc = 0;
+    for (unsigned int i = 0; i < ext.n_samples; i++) {
+        uint64_t pre = ptp_time_to_ns(&ext.ts[i][0]);
+        uint64_t post = ptp_time_to_ns(&ext.ts[i][2]);
+        if (post < pre || post - pre >= best)
+            continue;
+        best = post - pre;
+        best_rt = pre + best / 2;
+        best_phc = ptp_time_to_ns(&ext.ts[i][1]);
+    }
+    if (best == UINT64_MAX || best_rt < rt_a || best_rt > rt_b)
+        return ERANGE;
+    *phc_ns = best_phc;
+    *tsc = tsc_a + (uint64_t)((long double)(best_rt - rt_a) * (long double)(tsc_b - tsc_a) /
+                              (long double)(rt_b - rt_a));
+    *width_ns = best;
+    return 0;
+}
+
+/* One CLOCK_SYNC: the TSC/MONO anchor, plus the PHC anchor when the port's PHC is open. */
+static int ktrace_clock_sync(struct ktrace_state *kt)
+{
+    union sb_trace_rec rec;
+    uint64_t tsc_mono, lo = 0, mid = 0;
+    memset(&rec, 0, sizeof(rec));
+    rec.clock_sync.type = SB_REC_CLOCK_SYNC;
+    rec.clock_sync.cpu = (uint16_t)sched_getcpu();
+    rec.clock_sync.tid = (uint32_t)syscall(SYS_gettid);
+    rec.clock_sync.mono_ns = tsc_bracket(CLOCK_MONOTONIC, &tsc_mono, &lo, &mid);
+    rec.clock_sync.rdtsc_lo = lo;
+    rec.clock_sync.rdtsc_mid = mid;
+    rec.clock_sync.rdtsc_hi = mid;
+    if (kt->ptp_fd >= 0) {
+        uint64_t phc_ns, tsc, width;
+        int e = sample_phc_tsc(kt->ptp_fd, &phc_ns, &tsc, &width);
+        if (e != 0) {
+            fprintf(stderr, "stackbench-ebpf-trace: PHC sample (PTP_SYS_OFFSET_EXTENDED) failed: %s\n",
+                    strerror(e));
+            return e;
+        }
+        if (kt->n_phc == kt->cap_phc) {
+            size_t cap = kt->cap_phc ? kt->cap_phc * 2 : 256;
+            uint64_t *w = realloc(kt->phc_widths, cap * sizeof(*w));
+            if (!w)
+                return ENOMEM;
+            kt->phc_widths = w;
+            kt->cap_phc = cap;
+        }
+        kt->phc_widths[kt->n_phc++] = width;
+        rec.clock_sync.flags = SB_CLOCK_SYNC_HAS_PHC_NS;
+        rec.clock_sync.nic_clk_ticks = phc_ns;
+        rec.clock_sync.rdtsc_hi = tsc;
+        rec.clock_sync.aux = width;
     }
     return ktrace_append(kt, &rec, 1);
 }
@@ -724,13 +807,18 @@ struct nic_probe_state {
     int phc_index;
     int ptp_fd;
     bool hw_rx_ts;
-    bool hwtstamp_modified;
-    bool has_saved_hwtstamp;
-    struct hwtstamp_config saved_hwtstamp;
+    bool has_hwtstamp_config;
+    struct hwtstamp_config hwtstamp;   /* SIOCGHWTSTAMP, as the port's owner set it */
     char iface[IFNAMSIZ];
 };
 
-static void probe_nic_hw_ts(const char *iface, struct nic_probe_state *st, bool enable_hw)
+/*
+ * Check, never set, the port's RX hardware timestamping: whoever owns the port
+ * (the guest's hwtstamp step, Rhea's knob) sets rx_filter. hw_rx_ts = the
+ * filter is HWTSTAMP_FILTER_ALL, the port has a PHC and /dev/ptp<phc_index>
+ * opens (kept open in ptp_fd for the PHC samples).
+ */
+static void probe_nic_hw_ts(const char *iface, struct nic_probe_state *st)
 {
     memset(st, 0, sizeof(*st));
     st->phc_index = -1;
@@ -766,123 +854,62 @@ static void probe_nic_hw_ts(const char *iface, struct nic_probe_state *st, bool 
         fprintf(stderr, "stackbench-ebpf-trace: ETHTOOL_GDRVINFO on %s failed: %s\n",
                 iface, strerror(errno));
     }
-    if (!enable_hw) {
-        /* --ktrace: leave the device's RX timestamping as it is. */
-        close(sock);
-        return;
-    }
 
-    /* 2. ETHTOOL_GET_TS_INFO -> check RX HW timestamping + HWTSTAMP_FILTER_ALL + PHC */
+    /* 2. ETHTOOL_GET_TS_INFO -> phc_index */
     struct ethtool_ts_info ts_info;
     memset(&ts_info, 0, sizeof(ts_info));
     ts_info.cmd = ETHTOOL_GET_TS_INFO;
     memset(&ifr, 0, sizeof(ifr));
     snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", iface);
     ifr.ifr_data = (char *)&ts_info;
-    if (ioctl(sock, SIOCETHTOOL, &ifr) != 0) {
-        fprintf(stderr,
-                "stackbench-ebpf-trace: ETHTOOL_GET_TS_INFO on %s failed (%s); hw_rx_ts=false\n",
+    if (ioctl(sock, SIOCETHTOOL, &ifr) == 0) {
+        st->phc_index = ts_info.phc_index;
+    } else {
+        fprintf(stderr, "stackbench-ebpf-trace: ETHTOOL_GET_TS_INFO on %s failed: %s\n",
                 iface, strerror(errno));
-        close(sock);
-        return;
     }
 
-    st->phc_index = ts_info.phc_index;
-    bool has_rx_hw = (ts_info.so_timestamping & SOF_TIMESTAMPING_RX_HARDWARE) != 0;
-    bool has_filter_all = (ts_info.rx_filters & (1U << HWTSTAMP_FILTER_ALL)) != 0;
-    bool has_phc = (ts_info.phc_index >= 0);
-
-    if (!has_rx_hw || !has_filter_all || !has_phc) {
-        fprintf(stderr,
-                "stackbench-ebpf-trace: NIC %s (driver=%s) lacks full HW RX timestamping "
-                "(rx_hw=%d filter_all=%d phc=%d); continuing with hw_rx_ts=false\n",
-                iface, st->driver_name[0] ? st->driver_name : "unknown",
-                has_rx_hw ? 1 : 0, has_filter_all ? 1 : 0, ts_info.phc_index);
-        close(sock);
-        return;
-    }
-
-    /* 3. Save previous SIOCGHWTSTAMP and enable HWTSTAMP_FILTER_ALL */
+    /* 3. SIOCGHWTSTAMP -> the port's rx_filter / tx_type */
     memset(&ifr, 0, sizeof(ifr));
     snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", iface);
-    ifr.ifr_data = (char *)&st->saved_hwtstamp;
+    ifr.ifr_data = (char *)&st->hwtstamp;
     if (ioctl(sock, SIOCGHWTSTAMP, &ifr) == 0) {
-        st->has_saved_hwtstamp = true;
-    }
-
-    struct hwtstamp_config cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.tx_type = st->has_saved_hwtstamp ? st->saved_hwtstamp.tx_type : HWTSTAMP_TX_OFF;
-    cfg.rx_filter = HWTSTAMP_FILTER_ALL;
-    memset(&ifr, 0, sizeof(ifr));
-    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", iface);
-    ifr.ifr_data = (char *)&cfg;
-    if (ioctl(sock, SIOCSHWTSTAMP, &ifr) != 0) {
-        fprintf(stderr,
-                "stackbench-ebpf-trace: SIOCSHWTSTAMP(HWTSTAMP_FILTER_ALL) on %s failed (%s); "
-                "continuing with hw_rx_ts=false\n",
+        st->has_hwtstamp_config = true;
+    } else {
+        fprintf(stderr, "stackbench-ebpf-trace: SIOCGHWTSTAMP on %s failed: %s\n",
                 iface, strerror(errno));
-        close(sock);
+    }
+    close(sock);
+
+    bool filter_all = st->has_hwtstamp_config && st->hwtstamp.rx_filter == HWTSTAMP_FILTER_ALL;
+    if (!filter_all || st->phc_index < 0) {
+        fprintf(stderr,
+                "stackbench-ebpf-trace: NIC %s (driver=%s): rx_filter %d (ALL=%d) phc_index %d; "
+                "hw_rx_ts=false\n",
+                iface, st->driver_name[0] ? st->driver_name : "unknown",
+                st->has_hwtstamp_config ? st->hwtstamp.rx_filter : -1, HWTSTAMP_FILTER_ALL,
+                st->phc_index);
         return;
     }
-    st->hwtstamp_modified = true;
 
     /* 4. Open /dev/ptp<phc_index> */
     char ptp_path[64];
     snprintf(ptp_path, sizeof(ptp_path), "/dev/ptp%d", st->phc_index);
-    st->ptp_fd = open(ptp_path, O_RDONLY);
+    st->ptp_fd = open(ptp_path, O_RDONLY | O_CLOEXEC);
     if (st->ptp_fd < 0) {
-        fprintf(stderr,
-                "stackbench-ebpf-trace: open(%s) failed (%s); restoring HWTSTAMP and hw_rx_ts=false\n",
+        fprintf(stderr, "stackbench-ebpf-trace: open(%s) failed (%s); hw_rx_ts=false\n",
                 ptp_path, strerror(errno));
-        struct hwtstamp_config restore = st->saved_hwtstamp;
-        if (!st->has_saved_hwtstamp) {
-            memset(&restore, 0, sizeof(restore));
-            restore.tx_type = HWTSTAMP_TX_OFF;
-            restore.rx_filter = HWTSTAMP_FILTER_NONE;
-        }
-        memset(&ifr, 0, sizeof(ifr));
-        snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", iface);
-        ifr.ifr_data = (char *)&restore;
-        (void)ioctl(sock, SIOCSHWTSTAMP, &ifr);
-        st->hwtstamp_modified = false;
-        close(sock);
         return;
     }
-
     st->hw_rx_ts = true;
-    close(sock);
 }
 
-static void restore_nic_hw_ts(struct nic_probe_state *st)
+static void close_nic_ptp(struct nic_probe_state *st)
 {
     if (st->ptp_fd >= 0) {
         close(st->ptp_fd);
         st->ptp_fd = -1;
     }
-    if (!st->hwtstamp_modified || st->iface[0] == '\0')
-        return;
-
-    int sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock < 0)
-        return;
-
-    struct hwtstamp_config restore = st->saved_hwtstamp;
-    if (!st->has_saved_hwtstamp) {
-        memset(&restore, 0, sizeof(restore));
-        restore.tx_type = HWTSTAMP_TX_OFF;
-        restore.rx_filter = HWTSTAMP_FILTER_NONE;
-    }
-    struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
-    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", st->iface);
-    ifr.ifr_data = (char *)&restore;
-    if (ioctl(sock, SIOCSHWTSTAMP, &ifr) != 0) {
-        fprintf(stderr, "stackbench-ebpf-trace: warning: failed to restore HWTSTAMP on %s: %s\n",
-                st->iface, strerror(errno));
-    }
-    close(sock);
-    st->hwtstamp_modified = false;
 }
 
 static void write_json_escaped(FILE *fp, const char *s)
@@ -1176,6 +1203,35 @@ static int sync_mux_target_tids(const char *trace_dir, struct collector_bpf *ske
     return (int)inserted;
 }
 
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* "phc_tsc_sync": the ktrace PHC anchors' count and width distribution (nearest rank). */
+static void write_phc_tsc_sync(FILE *fp, const struct ktrace_state *kt)
+{
+    size_t n = kt->n_phc;
+    fprintf(fp, "  \"phc_tsc_sync\": {\"n\": %zu", n);
+    uint64_t *w = n ? malloc(n * sizeof(*w)) : NULL;
+    if (w) {
+        memcpy(w, kt->phc_widths, n * sizeof(*w));
+        qsort(w, n, sizeof(*w), cmp_u64);
+        static const unsigned int pct[] = { 50, 90, 99 };
+        fprintf(fp, ", \"width_ns\": {\"min\": %llu", (unsigned long long)w[0]);
+        for (size_t i = 0; i < sizeof(pct) / sizeof(pct[0]); i++) {
+            size_t rank = (n * pct[i] + 99) / 100;
+            fprintf(fp, ", \"p%u\": %llu", pct[i], (unsigned long long)w[rank ? rank - 1 : 0]);
+        }
+        fprintf(fp, ", \"max\": %llu}", (unsigned long long)w[n - 1]);
+        free(w);
+    } else {
+        fprintf(fp, ", \"width_ns\": null");
+    }
+    fprintf(fp, "},\n");
+}
+
 static void write_ebpf_meta_json(const char *trace_dir,
                                  const char *mode,
                                  uint32_t pid,
@@ -1214,6 +1270,11 @@ static void write_ebpf_meta_json(const char *trace_dir,
     fprintf(fp, ",\n");
     fprintf(fp, "  \"phc_index\": %d,\n", nic->phc_index);
     fprintf(fp, "  \"hw_rx_ts\": %s,\n", nic->hw_rx_ts ? "true" : "false");
+    if (nic->has_hwtstamp_config)
+        fprintf(fp, "  \"hwtstamp_config\": {\"rx_filter\": %d, \"tx_type\": %d},\n",
+                nic->hwtstamp.rx_filter, nic->hwtstamp.tx_type);
+    else
+        fprintf(fp, "  \"hwtstamp_config\": null,\n");
     fprintf(fp, "  \"sw_rx_ts\": %s,\n", sw_rx_ts ? "true" : "false");
     fprintf(fp, "  \"mono_minus_realtime_ns\": %lld,\n", (long long)mono_minus_rt_ns);
     fprintf(fp, "  \"records_written\": %llu,\n", (unsigned long long)rw->write_idx);
@@ -1230,6 +1291,7 @@ static void write_ebpf_meta_json(const char *trace_dir,
                 (unsigned long long)kt->netif_stamps, (unsigned long long)kt->rx_tstamp_overwritten,
                 (unsigned long long)kt->rx_hwtstamp_seen, (unsigned long long)kt->rx_no_t1,
                 (unsigned long long)kt->shm->tsc_khz);
+        write_phc_tsc_sync(fp, kt);
     }
     fprintf(fp, "  \"phc_sync\": [\n");
     for (size_t i = 0; i < n_samples; i++) {
@@ -1253,7 +1315,7 @@ static void usage(const char *prog)
             "Usage: %s --trace-dir <dir> --mode <linux|dpdk|afpacket> "
             "[--iface <dev>] [--cpus <list>] [--srv-port <port>] "
             "[--ebpf-ring-mb <N>] [--ring-mb <N>] "
-            "[--ktrace tsc] [--ktrace-mb <N>]\n",
+            "[--ktrace tsc] [--ktrace-mb <N>] [--phc-sync-ms <N>]\n",
             prog);
 }
 
@@ -1261,6 +1323,7 @@ enum {
     OPT_EBPF_RING_MB = 256,
     OPT_KTRACE,
     OPT_KTRACE_MB,
+    OPT_PHC_SYNC_MS,
 };
 
 #define DEFAULT_KTRACE_MB 384U
@@ -1275,6 +1338,7 @@ int main(int argc, char **argv)
     uint32_t ebpf_ring_mb = DEFAULT_EBPF_RING_MB;
     bool ktrace_on = false;
     uint32_t ktrace_mb = DEFAULT_KTRACE_MB;
+    uint32_t phc_sync_ms = 0;   /* 0: PHC anchors at START and STOP only */
 
     static const struct option long_opts[] = {
         { "trace-dir",    required_argument, NULL, 'd' },
@@ -1286,6 +1350,7 @@ int main(int argc, char **argv)
         { "ebpf-ring-mb", required_argument, NULL, OPT_EBPF_RING_MB },
         { "ktrace",       required_argument, NULL, OPT_KTRACE },
         { "ktrace-mb",    required_argument, NULL, OPT_KTRACE_MB },
+        { "phc-sync-ms",  required_argument, NULL, OPT_PHC_SYNC_MS },
         { "help",         no_argument,       NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
@@ -1349,6 +1414,17 @@ int main(int argc, char **argv)
             ktrace_mb = (uint32_t)v;
             break;
         }
+        case OPT_PHC_SYNC_MS: {
+            /* Mid-window ktrace anchors (validation): the control loop then wakes every N ms. */
+            char *end = NULL;
+            unsigned long v = strtoul(optarg, &end, 10);
+            if (!end || *end != '\0' || v > 60000UL) {
+                fprintf(stderr, "Invalid --phc-sync-ms: %s\n", optarg);
+                return 2;
+            }
+            phc_sync_ms = (uint32_t)v;
+            break;
+        }
         case 'h':
             usage(argv[0]);
             return 0;
@@ -1370,6 +1446,10 @@ int main(int argc, char **argv)
     bool net_mode = linux_mode || afpacket_mode;
     if (ktrace_on && !net_mode) {
         fprintf(stderr, "stackbench-ebpf-trace: --ktrace needs --mode linux or --mode afpacket\n");
+        return 2;
+    }
+    if (phc_sync_ms && !ktrace_on) {
+        fprintf(stderr, "stackbench-ebpf-trace: --phc-sync-ms needs --ktrace\n");
         return 2;
     }
     if (ktrace_on && access("/dev/sb_ktrace", F_OK) != 0) {
@@ -1401,8 +1481,7 @@ int main(int argc, char **argv)
     nic.phc_index = -1;
     nic.ptp_fd = -1;
     if (net_mode && iface && iface[0] != '\0') {
-        /* The kernel tracer reads no hardware timestamp: never switch them on for it. */
-        probe_nic_hw_ts(iface, &nic, !ktrace_on);
+        probe_nic_hw_ts(iface, &nic);
         cfg.target_ifindex = nic.ifindex;
     }
     cfg.hw_rx_ts = nic.hw_rx_ts ? 1U : 0U;
@@ -1435,7 +1514,7 @@ int main(int argc, char **argv)
                 trace_dir, strerror(errno));
         if (sw_ts_sock >= 0)
             close(sw_ts_sock);
-        restore_nic_hw_ts(&nic);
+        close_nic_ptp(&nic);
         return 1;
     }
 
@@ -1449,7 +1528,7 @@ int main(int argc, char **argv)
         close(ctrl_fd);
         if (sw_ts_sock >= 0)
             close(sw_ts_sock);
-        restore_nic_hw_ts(&nic);
+        close_nic_ptp(&nic);
         return 1;
     }
 
@@ -1595,12 +1674,14 @@ int main(int argc, char **argv)
     if (ktrace_on) {
         if (ktrace_open(&kt, &cfg, ktrace_mb, afpacket_mode) != 0 ||
             !init_ring_file(&kt.rw, trace_dir, "ktrace", SB_RING_KTRACE, SB_RING_CLOCK_TSC,
-                            kt.shm->tsc_khz * 1000ULL, pid, nic.ifindex, 0U, nic.driver_name)) {
+                            kt.shm->tsc_khz * 1000ULL, pid, nic.ifindex, nic.hw_rx_ts ? 1U : 0U,
+                            nic.driver_name)) {
             ktrace_close(&kt);
             munmap(isn_map_mem, isn_map_bytes);
             munmap(log_map_mem, log_map_bytes);
             goto err_skel;
         }
+        kt.ptp_fd = nic.ptp_fd;
         ktp = &kt;
     }
 
@@ -1629,9 +1710,12 @@ int main(int argc, char **argv)
                          target_tid_count, 0ULL, sw_rx_ts,
                          mono_minus_rt_ns, phc_samples, n_phc_samples, ktp);
 
-    /* Zero-wakeup futex control loop: sleeps silently during the entire active window */
+    /* Zero-wakeup futex control loop: sleeps silently during the entire active window,
+     * unless --phc-sync-ms asks for PHC anchors in it. */
     uint32_t last_req = SB_EBPF_REQ_INIT_SYN;
     bool window_active = false;
+    bool phc_sync_mid = phc_sync_ms && ktp && ktp->ptp_fd >= 0;
+    uint64_t next_phc_sync_ns = 0;
 
     while (!g_stop) {
         uint32_t cur_req = __atomic_load_n(&ctrl->ebpf_req, __ATOMIC_ACQUIRE);
@@ -1639,6 +1723,22 @@ int main(int argc, char **argv)
             break;
 
         if (cur_req == last_req) {
+            if (phc_sync_mid && kt_running) {
+                uint64_t now = clock_ns(CLOCK_MONOTONIC);
+                if (now >= next_phc_sync_ns) {
+                    int kerr = ktrace_clock_sync(ktp);
+                    if (kerr != 0)
+                        fprintf(stderr, "stackbench-ebpf-trace: mid-window PHC anchor failed: %s\n",
+                                strerror(kerr));
+                    next_phc_sync_ns = now + (uint64_t)phc_sync_ms * 1000000ULL;
+                    continue;
+                }
+                uint64_t left = next_phc_sync_ns - now;
+                struct timespec to = { .tv_sec = (time_t)(left / 1000000000ULL),
+                                       .tv_nsec = (long)(left % 1000000000ULL) };
+                (void)syscall(SYS_futex, &ctrl->ebpf_req, FUTEX_WAIT, last_req, &to, NULL, 0);
+                continue;
+            }
             (void)syscall(SYS_futex, &ctrl->ebpf_req, FUTEX_WAIT, last_req, NULL, NULL, 0);
             continue;
         }
@@ -1673,6 +1773,7 @@ int main(int argc, char **argv)
                     open_status = (uint32_t)kerr;
                 } else {
                     kt_running = true;
+                    next_phc_sync_ns = clock_ns(CLOCK_MONOTONIC) + (uint64_t)phc_sync_ms * 1000000ULL;
                 }
             }
 
@@ -1777,7 +1878,7 @@ int main(int argc, char **argv)
     close(ctrl_fd);
     if (sw_ts_sock >= 0)
         close(sw_ts_sock);
-    restore_nic_hw_ts(&nic);
+    close_nic_ptp(&nic);
     return 0;
 
 err_skel:
@@ -1788,6 +1889,6 @@ err_ring:
     close(ctrl_fd);
     if (sw_ts_sock >= 0)
         close(sw_ts_sock);
-    restore_nic_hw_ts(&nic);
+    close_nic_ptp(&nic);
     return 1;
 }

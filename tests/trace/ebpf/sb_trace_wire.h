@@ -104,6 +104,10 @@ enum sb_rec_type {
 #define SB_DELTA_NONE              0xFFFFFFFFU
 
 #define SB_CLOCK_SYNC_HAS_NIC_CLK  (1U << 0)
+/* SB_RING_KTRACE: a PHC anchor besides the TSC/MONO one (rdtsc_lo, mono_ns,
+ * rdtsc_mid): nic_clk_ticks = the NIC's PHC in ns, rdtsc_hi = TSC at the
+ * midpoint of the narrowest PTP_SYS_OFFSET_EXTENDED sample, aux = that
+ * sample's width in ns. */
 #define SB_CLOCK_SYNC_HAS_PHC_NS   (1U << 1)
 
 #define SB_CONN_ISN_CLI_SYN        0U
@@ -480,7 +484,7 @@ struct sb_cpu_sched_state {
 
 /* ============================================================================
  * 5. In-kernel tracer ABI (/dev/sb_ktrace), mirroring the kernel's
- *    include/uapi/linux/sb_ktrace.h (tests/trace/kernel/0001-*.patch)
+ *    include/uapi/linux/sb_ktrace.h (tests/trace/kernel's patches)
  * ============================================================================ */
 
 #define SB_KTRACE_ABI_VERSION    1U
@@ -489,6 +493,7 @@ struct sb_cpu_sched_state {
 #define SB_KTRACE_CPU_MASK_WORDS 16U
 #define SB_KTRACE_F_RX_TSC       (1U << 0)   /* T1 = rdtsc at the netif RX point (required) */
 #define SB_KTRACE_F_NETIF_RX     (1U << 1)   /* RX records at netif_receive_skb, for AF_PACKET stacks */
+#define SB_KTRACE_PKT_HAS_T0_HW  (1U << 0)   /* RX record: t0 = skb hardware stamp, ns of the NIC's PHC (0004) */
 
 struct sb_ktrace_cfg {
     uint32_t abi_version;
