@@ -29,8 +29,15 @@
 //! budget receives nothing), so the first drain after a read, which runs
 //! before the next full drive, hands out its own and no arrival of it: a
 //! Readable that drain hands out for a socket read since the last drain
-//! is the read's own. The shim does not ask ntcp whether the read left
-//! something. These are ntcp-native's guarantees since 911b4d7 (lines as at
+//! is the read's own. A read that drained its socket (data, fewer bytes
+//! than asked) skips that drain where nothing tells the two apart: no
+//! probe, and only level-triggered registrations, which every Readable
+//! lists alike (`Owner::level_only`; an EPOLLET registration made before
+//! the next drain asks for it again). Its own Readable, queued only for the
+//! end of the stream, then comes with the next drive's events, and an
+//! arrival of that drive may be taken for it, which changes nothing they
+//! report. The shim does not ask ntcp whether the read left something.
+//! These are ntcp-native's guarantees since 911b4d7 (lines as at
 //! f8fabc1): try_read's doc (lib.rs:1837-1854: a read leaves its Readable
 //! queued iff readiness would report it readable, also while the
 //! connection's output is reserved), Connection::raised (lib.rs:68-87) and
@@ -999,8 +1006,9 @@ pub struct Owner {
     call_slices: Scratch,
     /// The IoSlices a vectored write hands ntcp.
     vectored: Scratch,
-    /// A read since the last drain did not find its socket empty, or an
-    /// accept: drain before the next full drive.
+    /// A read since the last drain may have left its socket something to
+    /// read (it neither found it empty nor drained it), or an accept: drain
+    /// before the next full drive.
     read_left: bool,
     /// A full drive ran whose events no drain has handed out yet (one that
     /// reported none pending without a probe left nothing to hand out).
@@ -2064,7 +2072,10 @@ impl Owner {
             } else {
                 ReadState::Unknown
             };
-            self.read_left |= !empty;
+            // A read that drained a socket without a probe or an EPOLLET
+            // registration needs no drain before the next drive (module
+            // docs).
+            self.read_left |= !empty && !(drained && self.level_only(fd));
             if total > 0 {
                 return Ok(total as isize);
             }
@@ -2599,8 +2610,16 @@ impl Owner {
                     epoll.ready.push_back(fd);
                 }
                 epoll.register(fd, registration);
+                let drain = self.drains + 1;
+                let socket = self.socket_mut(fd)?;
                 if !exists {
-                    self.socket_mut(fd)?.watchers.push(epfd);
+                    socket.watchers.push(epfd);
+                }
+                // A read that skipped its drain (level_only) since the last:
+                // an EPOLLET registration tells its own Readable from an
+                // arrival.
+                if events & EPOLLET != 0 && socket.read_drain == drain {
+                    self.read_left = true;
                 }
             }
             libc::EPOLL_CTL_DEL => {
@@ -2665,6 +2684,27 @@ impl Owner {
             // Otherwise not listed: the poll (or a draining read) armed what
             // it waits for, and its next event lists it.
         }
+    }
+
+    /// Whether only level-triggered registrations watch socket `fd` and the
+    /// owner has no probe: whether its arrivals' Readables and its reads'
+    /// own may be taken for each other.
+    fn level_only(&self, fd: Fd) -> bool {
+        let Some(Some(Descriptor::Socket(socket))) = self.descriptors.get(fd) else {
+            return false;
+        };
+        self.probe.is_none()
+            && socket
+                .watchers
+                .iter()
+                .all(|&epfd| match &self.descriptors[epfd] {
+                    Some(Descriptor::Epoll(epoll)) => epoll
+                        .registrations
+                        .get(fd)
+                        .and_then(Option::as_ref)
+                        .is_none_or(|r| r.events & EPOLLET == 0),
+                    _ => unreachable!("socket {fd} is watched by {epfd}, which is no epoll"),
+                })
     }
 
     /// What a registration wanting `events` of `socket` reports, if the
@@ -2777,7 +2817,8 @@ impl Owner {
     /// Drain as before the next full drive: whether it handed out a
     /// Readable of socket `fd` read since the last drain (the read's own).
     pub(crate) fn drain_takes_own_readable(&mut self, fd: i32) -> bool {
-        assert!(self.read_left, "no read since the last drain");
+        let drained = self.socket(fd).unwrap().1.read == ReadState::Drained;
+        assert!(self.read_left || drained, "no read since the last drain");
         assert_ne!(self.socket(fd).unwrap().1.read_drain, 0, "not read");
         self.drain();
         self.socket(fd).unwrap().1.read_drain == 0

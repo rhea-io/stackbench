@@ -4176,6 +4176,41 @@ mod tests {
     }
 
     #[test]
+    fn an_epollet_registration_after_a_drained_read_is_woken_by_the_next_arrival() {
+        // A drained read of a socket only level-triggered registrations
+        // watch skips its drain before the next drive (owner.rs
+        // level_only); one made EPOLLET before that drive has it drained
+        // again, so that the next arrival is no read's own Readable.
+        let hooks = Rc::new(RefCell::new(Hooks::default()));
+        let mut relay = Relay::hooked(ROOM, hooks.clone());
+        let listener = listening(&mut relay, 7000);
+        let (client, server) = relay.connect(listener, 7000);
+        nodelay(&mut relay, client);
+        let (level, edge) = (libc::EPOLLIN as u32, (libc::EPOLLIN | libc::EPOLLET) as u32);
+        let epoll = relay.server_epoll;
+        let ctl = |relay: &mut Relay, op, events| {
+            relay
+                .server
+                .epoll_ctl(epoll, op, server, Some((events, 1)))
+                .unwrap()
+        };
+        ctl(&mut relay, libc::EPOLL_CTL_ADD, level);
+        assert_eq!(relay.client.write(client, &[b"ab"]), Ok(2));
+        to_server(&mut relay);
+        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 0));
+        let mut buffer = [0u8; 8];
+        assert_eq!(relay.server.read(server, &mut [&mut buffer]), Ok(2));
+        // Dropped unpolled, no longer listed.
+        assert_eq!(waited(&mut relay, &hooks), (vec![], 0));
+        ctl(&mut relay, libc::EPOLL_CTL_MOD, edge);
+        assert_eq!(relay.client.write(client, &[b"c"]), Ok(1));
+        to_server(&mut relay);
+        assert_eq!(waited(&mut relay, &hooks), (vec![(level, 1)], 1));
+        assert_eq!(relay.server.read(server, &mut [&mut buffer]), Ok(1));
+        assert_eq!(&buffer[..1], b"c");
+    }
+
+    #[test]
     fn a_drained_read_then_data_the_fin_a_reset_or_epollout_is_reported() {
         // A level-triggered listing after a drained read (owner.rs
         // ReadState): new data reports EPOLLIN unpolled; what a Readable
