@@ -789,7 +789,12 @@ static ssize_t io(int fd, const struct iovec *iov, size_t count, int flags, int 
     size_t n = total;
     void *data;
     if (sending) {
-        if (s->tx.sga_buf || s->push.pending) return fail(EAGAIN);
+        if (s->tx.sga_buf || s->push.pending) {
+            /* The push completes only in demi_poll: drive the stack once. */
+            if (mux_sync()) return -1;
+            if (s->terminal) return io_error(s, 1);
+            if (s->tx.sga_buf || s->push.pending) return fail(EAGAIN);
+        }
         size_t mss;
         if (result(demi_tcp_mss(fd, &mss))) return -1;
         if (!mss || mss > 65535) return fail(EPROTO);

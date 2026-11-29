@@ -1,5 +1,5 @@
-/* SIMULATED write half-close, readiness and release, NOT real-backend
- * evidence: the actual adapter compiled against link-local doubles of the
+/* SIMULATED write half-close, readiness, release and pipelined sends, NOT
+ * real-backend evidence: the actual adapter compiled against link-local doubles of the
  * native C ABI. The doubles model the native close/shutdown semantics (close
  * frees a connection's qd and ends its pop with ECANCELED, a listener keeps
  * its qd, SHUT_WR queues a FIN, SO_LINGER {1, 0} aborts at close, and freed
@@ -70,7 +70,20 @@ static void complete(demi_qtoken_t qt, int error)
         .qr_opcode = error ? DEMI_OPC_FAILED : fake[qt].op, .qr_ret = error};
 }
 int demi_init(int argc, char *const argv[]) { (void)argc; (void)argv; abort(); }
-int demi_poll(void) { assert(is_owner); return 0; }
+/* Pipeline cases: demi_poll, the only call that runs the stack, completes
+ * every outstanding push, with poll_push_error as its result. */
+static int poll_completes_pushes, poll_push_error, polls;
+int demi_poll(void)
+{
+    assert(is_owner);
+    ++polls;
+    for (unsigned t = first_live_token; poll_completes_pushes && t <= next_token; ++t)
+        if (fake[t].op == DEMI_OPC_PUSH && !fake[t].ready && !fake[t].consumed) {
+            if (!poll_push_error) note(fake[t].fd, fake[t].data);
+            complete(t, poll_push_error);
+        }
+    return 0;
+}
 int demi_try_wait(demi_qresult_t *qr, demi_qtoken_t qt)
 {
     assert(is_owner && qr != NULL);
@@ -749,6 +762,75 @@ static void reuse_cases(void)
     }
     assert(reused && next_qd == QLIMIT && admitted == 1 && allocs == frees);
 }
+enum { VIA_SEND, VIA_WRITE, VIA_WRITEV, VIA_SENDTO, VIA_SENDMSG, VIAS };
+static const char *const via_names[VIAS] = {"send", "write", "writev", "sendto", "sendmsg"};
+static ssize_t send_via(int fd, int via, const char *data, size_t len)
+{
+    struct iovec iov[2] = {{(void *)data, len / 2}, {(void *)(data + len / 2), len - len / 2}};
+    struct msghdr msg = {.msg_iov = iov, .msg_iovlen = 2};
+    switch (via) {
+    case VIA_SEND: return mux_send(fd, data, len, MSG_NOSIGNAL);
+    case VIA_WRITE: return mux_write(fd, data, len);
+    case VIA_WRITEV: return mux_writev(fd, iov, 2);
+    case VIA_SENDTO: return mux_sendto(fd, data, len, MSG_NOSIGNAL, NULL, 0);
+    default: return mux_sendmsg(fd, &msg, MSG_NOSIGNAL);
+    }
+}
+/* mtd's kvflush: on EAGAIN only retry, with nothing else driving the stack.
+ * Every retry that cannot make progress is the livelock. */
+static void flush(int fd, int via, const char *data, size_t len)
+{
+    enum { RETRIES = 100000 };
+    for (int retries = 0; len; ) {
+        ssize_t rc = send_via(fd, via, data, len);
+        if (rc < 0) {
+            assert(errno == EAGAIN);
+            if (++retries == RETRIES) {
+                fprintf(stderr, "SIMULATED livelock: mux_%s still EAGAIN after %d retries\n",
+                        via_names[via], RETRIES);
+                abort();
+            }
+            continue;
+        }
+        data += rc; len -= (size_t)rc;
+    }
+}
+/* Two responses back to back on one connection, as for two pipelined
+ * requests in one recv. Each takes two MSS-sized pushes, and the adapter
+ * holds one push at a time: every push after the first needs a poll. */
+static void pipeline_cases(void)
+{
+    poll_completes_pushes = 1;
+    int fd = connected();
+    for (int via = 0; via < VIAS; ++via) {
+        native[fd].log[0] = 0;
+        int before = polls;
+        flush(fd, via, "resp-one", 8);
+        flush(fd, via, "resp-two", 8);
+        assert(polls == before + 3); /* one poll, one retry per busy push slot */
+        assert(!mux_sync() && !sockets[fd].push.pending && !sockets[fd].tx.sga_buf);
+        assert(!strcmp(native[fd].log, "resp-oneresp-two"));
+    }
+    /* A poll that does not complete the push still ends the send with EAGAIN. */
+    poll_completes_pushes = 0;
+    native[fd].log[0] = 0;
+    assert(mux_write(fd, "abcd", 4) == MSS);
+    int before = polls;
+    ERROR(mux_write(fd, "efgh", 4), EAGAIN);
+    assert(polls == before + 1 && sockets[fd].push.pending);
+    finish_push(fd, 0); /* A completion already there needs no poll. */
+    assert(mux_write(fd, "efgh", 4) == MSS && polls == before + 1);
+    finish_push(fd, 0);
+    assert(!mux_sync() && !strcmp(native[fd].log, "abcdefgh"));
+    /* A push the poll fails is the connection's error, reported once. */
+    poll_completes_pushes = 1; poll_push_error = ECONNRESET;
+    assert(mux_write(fd, "ijkl", 4) == MSS);
+    ERROR(mux_write(fd, "mnop", 4), ECONNRESET);
+    ERROR(mux_write(fd, "mnop", 4), EPIPE);
+    poll_completes_pushes = poll_push_error = 0;
+    assert(!mux_close(fd) && !strcmp(native[fd].log, "abcdefgh|FIN|close"));
+    assert(allocs == frees);
+}
 int main(int argc, char **argv)
 {
     const char *name = argc > 1 ? argv[1] : "";
@@ -762,6 +844,7 @@ int main(int argc, char **argv)
     else if (!strcmp(name, "close")) close_cases();
     else if (!strcmp(name, "capacity")) capacity_cases();
     else if (!strcmp(name, "reuse")) reuse_cases();
+    else if (!strcmp(name, "pipeline")) pipeline_cases();
     else return 2;
     printf("SIMULATED: %s cases passed\n", name);
     return 0;

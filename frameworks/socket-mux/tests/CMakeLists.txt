@@ -171,6 +171,12 @@ if(BACKEND STREQUAL "demikernel")
         set_tests_properties(demikernel_simulated_half_close_${case} PROPERTIES TIMEOUT 30
             PASS_REGULAR_EXPRESSION "SIMULATED: ${case} cases passed")
     endforeach()
+    # SIMULATED back-to-back sends through every send entry point while the
+    # one push slot waits for a completion that only demi_poll delivers.
+    add_test(NAME demikernel_simulated_pipelined_send
+        COMMAND demikernel_half_close_simulated pipeline)
+    set_tests_properties(demikernel_simulated_pipelined_send PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "SIMULATED: pipeline cases passed")
 endif()
 
 if(BACKEND STREQUAL "ntcp")
