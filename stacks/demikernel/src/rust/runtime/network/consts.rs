@@ -22,4 +22,5 @@ pub const DEFAULT_MSS: usize = 1450;
 /// Length of a [crate::memory::DemiBuffer] batch.
 ///
 /// TODO: This Should be Generic
-pub const RECEIVE_BATCH_SIZE: usize = 4;
+// Vector RX PMDs return nothing for bursts below their per-loop count (i40e AVX2 needs >= 8).
+pub const RECEIVE_BATCH_SIZE: usize = 32;
