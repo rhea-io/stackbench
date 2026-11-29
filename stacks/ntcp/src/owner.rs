@@ -76,11 +76,13 @@
 //! every read of the clock it makes (`Shim::clock_reads`).
 //!
 //! Clock. Every drive, a flush's too, and every push reads the clock afresh
-//! for the tick it gives ntcp (`Owner::now`), never one taken before. An
-//! epoll_wait reads it once more on entry for the base of its timeout and of
-//! its wait_ns; each pass of its loop then reads it only for the pass's
-//! drive, whose tick also tells whether the timeout passed and, for the pass
-//! that finds events, ends the wait: one read per pass, as Linux's busy poll
+//! for the tick it gives ntcp (`Owner::now`), never one taken before: a
+//! push's tick is no older than the write it sends, as ntcp's RTT samples,
+//! RACK and timers take it for the segments' send time. An epoll_wait reads
+//! it only for each pass's drive: the first drive's tick is the base of its
+//! timeout (which so starts no earlier than the call) and of its wait_ns,
+//! and each pass's tells whether the timeout passed and, for the pass that
+//! finds events, ends the wait: one read per pass, as Linux's busy poll
 //! reads the time once per iteration. A backend with a descriptor reads it
 //! again before it sleeps, for how long.
 //!
@@ -753,11 +755,11 @@ pub struct Shim {
     /// Closes with SO_LINGER on and a zero time that aborted their
     /// connection (a reset, not a FIN).
     pub aborts: u64,
-    /// Nanoseconds inside epoll_waits: from an epoll_wait's entry to the
-    /// tick of the drive
-    /// that found the events it returned or the first at or past its
-    /// timeout (that drive's own work and the collection of the events
-    /// after its tick are not in it).
+    /// Nanoseconds inside epoll_waits: from the tick of an epoll_wait's
+    /// first service drive (no clock read marks its entry) to the tick of
+    /// the drive that found the events it returned or the first at or past
+    /// its timeout (that drive's own work and the collection of the events
+    /// after its tick are not in it). The same span as spin_ns.
     pub wait_ns: u64,
     /// Nanoseconds of those in which nothing was ready: from the tick of an
     /// epoll_wait's first service drive to the tick of the one that found
@@ -767,8 +769,8 @@ pub struct Shim {
     /// finds events.
     pub spin_ns: u64,
     /// Reads of CLOCK_MONOTONIC (Owner::now): one per drive, one per push,
-    /// one per epoll_wait's entry, one per sleep on a backend's descriptor and those
-    /// of a lingering close's deadline. Not the thread CPU time read when a
+    /// one per sleep on a backend's descriptor and those of a lingering
+    /// close's deadline. Not the thread CPU time read when a
     /// counter snapshot is answered, nor the residence diagnostic's own.
     pub clock_reads: u64,
     /// Drives with the flush budget (transmit only): connect's SYN, listen's
@@ -2744,32 +2746,35 @@ impl Owner {
         if max == 0 {
             return Err(libc::EINVAL);
         }
-        // Its first drive sends what the pushes since the last left.
-        let entered = self.now();
-        let deadline = u64::try_from(timeout_ms)
-            .ok()
-            .map(|ms| entered.saturating_add(ms.saturating_mul(1_000_000)));
         let mut out = std::mem::take(&mut self.ready);
         out.clear();
-        // The tick of the first service drive: nothing was ready from there
-        // until a drive finds events (its own tick) or the timeout.
+        // The tick of the first service drive, which sends what the pushes
+        // since the last left: the base of the timeout, which so starts no
+        // earlier than the call, and of the spin; nothing was ready from
+        // there until a drive finds events (its own tick) or the timeout.
         let mut first = None;
+        let mut deadline = None;
         loop {
             let (report, more) = self.service();
             // The tick the pass's drive read and gave ntcp (neither drain nor
             // collect reads the clock): the pass's one read.
             let tick = self.last_tick;
-            let first = *first.get_or_insert(tick);
+            let first = *first.get_or_insert_with(|| {
+                deadline = u64::try_from(timeout_ms)
+                    .ok()
+                    .map(|ms| tick.saturating_add(ms.saturating_mul(1_000_000)));
+                tick
+            });
             self.collect(epfd, &mut out, max);
             if !out.is_empty() {
                 self.shim.events_per_wait[event_bucket(out.len())] += 1;
-                self.waited(entered, first, tick);
+                self.waited(first, tick);
                 self.ready = out;
                 return Ok(&self.ready);
             }
             if deadline.is_some_and(|d| tick >= d) {
                 self.shim.empty_epoll_waits += 1;
-                self.waited(entered, first, tick);
+                self.waited(first, tick);
                 self.ready = out;
                 return Ok(&self.ready);
             }
@@ -2779,10 +2784,11 @@ impl Owner {
         }
     }
 
-    /// Count an epoll_wait entered at `entered` that spun from `first` to
-    /// `last`, the tick of the drive that ended it.
-    fn waited(&mut self, entered: u64, first: u64, last: u64) {
-        self.shim.wait_ns += last.saturating_sub(entered);
+    /// Count an epoll_wait that spun from `first`, its first drive's tick, to
+    /// `last`, the tick of the drive that ended it: no clock read marks its
+    /// entry, so its time is its spin.
+    fn waited(&mut self, first: u64, last: u64) {
+        self.shim.wait_ns += last.saturating_sub(first);
         self.shim.spin_ns += last.saturating_sub(first);
     }
 
@@ -3215,29 +3221,25 @@ mod tests {
         let (mut owner, drives) = busy_counted(0);
         let epfd = owner.epoll_create().unwrap();
         assert!(owner.epoll_wait(epfd, 8, 1).unwrap().is_empty());
-        // Entry: reading 1, the timeout's base; then one reading per pass,
-        // its drive's, until a drive's tick reaches the 1 ms timeout.
-        let entered = STEP;
-        let passes = 1_000_000 / STEP;
-        let ticks: Vec<(u64, bool)> = (1..=passes).map(|i| (entered + i * STEP, false)).collect();
+        // One reading per pass, its drive's, the first's the timeout's
+        // base (no reading on entry), until a drive's tick reaches the 1 ms
+        // timeout.
+        let passes = 1 + 1_000_000 / STEP;
+        let ticks: Vec<(u64, bool)> = (1..=passes).map(|i| (i * STEP, false)).collect();
         assert_eq!(drives.borrow().ticks, ticks);
         let shim = owner.shim();
-        assert_eq!(shim.clock_reads, 1 + passes);
+        assert_eq!(shim.clock_reads, passes);
         assert_eq!(readings(), shim.clock_reads);
         assert_eq!(shim.empty_epoll_waits, 1);
-        // The wait ends at the tick of the first drive at its deadline, the
-        // spin from the first drive's tick to that one.
-        assert_eq!(shim.wait_ns, 1_000_000);
-        assert_eq!(shim.spin_ns, (passes - 1) * STEP);
+        // The wait and its spin, from the first drive's tick to that of the
+        // first drive at its deadline.
+        assert_eq!((shim.wait_ns, shim.spin_ns), (1_000_000, 1_000_000));
         // A zero timeout: one pass, whatever the tick.
         assert!(owner.epoll_wait(epfd, 8, 0).unwrap().is_empty());
         let shim = owner.shim();
-        assert_eq!(shim.clock_reads, 1 + passes + 2);
+        assert_eq!(shim.clock_reads, passes + 1);
         assert_eq!(shim.drives_service, passes + 1);
-        assert_eq!(
-            (shim.wait_ns, shim.spin_ns),
-            (1_000_000 + STEP, (passes - 1) * STEP)
-        );
+        assert_eq!((shim.wait_ns, shim.spin_ns), (1_000_000, 1_000_000));
     }
 
     #[test]
@@ -3266,28 +3268,28 @@ mod tests {
         let ready = owner.epoll_wait(epfd, 8, 1000).unwrap();
         assert_eq!(ready, [(EPOLLOUT | EPOLLHUP, 7)]);
         assert!(!owner.push_work);
-        // Readings 1-3 the flush drives', 4 the entry, 5 the service drive's:
-        // each drive its own, none a tick another drive or the entry took.
+        // Readings 1-3 the flush drives', 4 the service drive's (no reading
+        // on entry): each drive its own, none a tick another drive took.
         assert_eq!(
             drives.borrow().ticks,
             [
                 (STEP, true),
                 (2 * STEP, true),
                 (3 * STEP, true),
-                (5 * STEP, false)
+                (4 * STEP, false)
             ]
         );
         let shim = owner.shim();
-        assert_eq!((shim.clock_reads, readings()), (5, 5));
+        assert_eq!((shim.clock_reads, readings()), (4, 4));
         assert_eq!((shim.drives_flush, shim.drives_service), (3, 1));
-        // From the entry to the finding drive's tick.
-        assert_eq!((shim.wait_ns, shim.spin_ns), (STEP, 0));
+        // The first drive found the events: no time from its tick.
+        assert_eq!((shim.wait_ns, shim.spin_ns), (0, 0));
         // sync: one service drive and its reading.
         assert_eq!(owner.sync(), Ok(0));
-        assert_eq!(drives.borrow().ticks.last(), Some(&(6 * STEP, false)));
-        assert_eq!(owner.shim().clock_reads, 6);
+        assert_eq!(drives.borrow().ticks.last(), Some(&(5 * STEP, false)));
+        assert_eq!(owner.shim().clock_reads, 5);
         // The status file names the count.
-        assert_eq!(owner.shim_status(0)["clock_reads"], 6);
+        assert_eq!(owner.shim_status(0)["clock_reads"], 5);
     }
 
     #[test]
@@ -3708,7 +3710,9 @@ mod tests {
         let shim = owner.shim();
         assert_eq!(shim.epoll_waits(), 100);
         assert_eq!(shim.spin_ns, 0, "{shim:?}");
-        assert!(shim.wait_ns > 0, "{shim:?}");
+        // A wait runs from its first drive's tick (no reading on entry),
+        // which ends it here: no time either.
+        assert_eq!(shim.wait_ns, 0, "{shim:?}");
         // One full drive a wait, no flush.
         assert_eq!((shim.drives_service, drives.borrow().full), (100, 100));
         assert_eq!((shim.drives_flush, drives.borrow().flush), (0, 0));

@@ -3887,15 +3887,15 @@ fn the_shim_defers_no_write_and_counts_the_events_of_each_epoll_wait() {
         shim["spin_ns"].as_u64().unwrap() <= shim["wait_ns"].as_u64().unwrap(),
         "{shim}"
     );
-    // Each drive reads the clock, and each epoll_wait at least once more on
-    // entry.
+    // Each drive reads the clock, and each epoll_wait reads it for its
+    // drives alone, at least one service drive each.
     let count = |name: &str| shim[name].as_u64().unwrap();
     assert!(
-        count("clock_reads")
-            >= count("drives_flush")
-                + count("drives_service")
-                + count("epoll_waits")
-                + count("empty_epoll_waits"),
+        count("clock_reads") >= count("drives_flush") + count("drives_service"),
+        "{shim}"
+    );
+    assert!(
+        count("drives_service") >= count("epoll_waits") + count("empty_epoll_waits"),
         "{shim}"
     );
     let mut counts = shim.clone();
@@ -4203,19 +4203,20 @@ fn the_shim_counts_the_time_and_the_drives_of_each_epoll_wait() {
     assert_eq!(count(&grown, "epoll_waits"), 1, "{grown}");
     assert_eq!(grown["events_per_wait"]["2"], 1, "{grown}");
     assert_eq!(count(&grown, "empty_epoll_waits"), 0, "{grown}");
+    // No time either: the wait runs from its first drive's tick, which
+    // ends it.
     assert_eq!(count(&grown, "spin_ns"), 0, "{grown}");
-    assert!(count(&grown, "wait_ns") > 0, "{grown}");
+    assert_eq!(count(&grown, "wait_ns"), 0, "{grown}");
     assert_eq!(count(&grown, "drives_service"), 1, "{grown}");
     assert_eq!(count(&grown, "drives_flush"), 0, "{grown}");
-    // Two clock reads: the entry's, the timeout's base too, and that
-    // drive's, which ends the wait.
-    assert_eq!(count(&grown, "clock_reads"), 2, "{grown}");
+    // One clock read: that drive's, the timeout's base too, no entry's.
+    assert_eq!(count(&grown, "clock_reads"), 1, "{grown}");
     // The replies: a push each (no drive, a clock read each), and the
-    // epoll_wait's full drive (its entry's and its drive's reads).
+    // epoll_wait's full drive (its drive's read).
     let grown = shim_growth(&woken.1, &replied.0);
     assert_eq!(count(&grown, "drives_flush"), 0, "{grown}");
     assert_eq!(count(&grown, "drives_service"), 1, "{grown}");
-    assert_eq!(count(&grown, "clock_reads"), 4, "{grown}");
+    assert_eq!(count(&grown, "clock_reads"), 3, "{grown}");
     assert_eq!(count(&grown, "empty_epoll_waits"), 1, "{grown}");
     assert!(
         count(&grown, "spin_ns") <= count(&grown, "wait_ns"),
