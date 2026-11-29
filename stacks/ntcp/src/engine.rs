@@ -411,6 +411,12 @@ impl<P: PacketIo> PacketIo for Stamped<P> {
     fn tx_submissions_completed(&self) -> u64 {
         self.0.tx_submissions_completed()
     }
+    // Its device's stage, which every egress pass flushes (ntcp 61caf29a):
+    // a wrapper that answered the default (nothing staged) would leave
+    // staged frames until the stage filled.
+    fn flush_transmit(&mut self) -> io::Result<usize> {
+        self.0.flush_transmit()
+    }
     fn timestamp_capabilities(&self) -> ntcp_io::TimestampCapabilities {
         ntcp_io::TimestampCapabilities {
             rx_hardware: true,
@@ -460,6 +466,8 @@ mod tests {
     struct Device {
         completion: TxCompletion,
         completed: u64,
+        /// Frames transmit staged and no flush handed over yet.
+        staged: usize,
     }
 
     impl PacketIo for Device {
@@ -470,7 +478,12 @@ mod tests {
             Ok(None)
         }
         fn transmit(&mut self, _: &[u8]) -> io::Result<TxOutcome> {
+            self.staged += 1;
             Ok(TxOutcome::Submitted)
+        }
+        fn flush_transmit(&mut self) -> io::Result<usize> {
+            self.staged = 0;
+            Ok(0)
         }
         fn tx_completion(&self) -> TxCompletion {
             self.completion
@@ -491,6 +504,7 @@ mod tests {
             let stamped = Stamped(Device {
                 completion,
                 completed: 7,
+                staged: 0,
             });
             assert_eq!(stamped.tx_completion(), completion);
             assert_eq!(stamped.tx_submissions_completed(), 7);
@@ -499,6 +513,21 @@ mod tests {
         // synchronous.
         let (a, _b) = UnixDatagram::pair().unwrap();
         assert_eq!(Stamped(Wire(a)).tx_completion(), TxCompletion::Synchronous);
+    }
+
+    #[cfg(feature = "dpdk")]
+    #[test]
+    fn stamped_flushes_its_inner_devices_stage() {
+        let mut stamped = Stamped(Device {
+            completion: TxCompletion::NextPoll,
+            completed: 0,
+            staged: 0,
+        });
+        assert_eq!(stamped.transmit(&[1]).unwrap(), TxOutcome::Submitted);
+        assert_eq!(stamped.transmit(&[2]).unwrap(), TxOutcome::Submitted);
+        assert_eq!(stamped.0.staged, 2);
+        assert_eq!(stamped.flush_transmit().unwrap(), 0);
+        assert_eq!(stamped.0.staged, 0);
     }
 
     /// The loopback link's ends copy each packet into the kernel's socket
