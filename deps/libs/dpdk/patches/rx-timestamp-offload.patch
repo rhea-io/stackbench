@@ -1,0 +1,16 @@
+--- a/lib/ethdev/rte_ethdev.c
++++ b/lib/ethdev/rte_ethdev.c
+@@ -1395,6 +1395,13 @@
+ 	if (ret != 0)
+ 		goto rollback;
+ 
++	/*
++	 * Stackbench: NIC RX timestamps on every port that offers them, so that
++	 * traced and untraced builds configure the same RX path.
++	 */
++	if (dev_info.rx_offload_capa & RTE_ETH_RX_OFFLOAD_TIMESTAMP)
++		dev->data->dev_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_TIMESTAMP;
++
+ 	/* If number of queues specified by application for both Rx and Tx is
+ 	 * zero, use driver preferred values. This cannot be done individually
+ 	 * as it is valid for either Tx or Rx (but not both) to be zero.
