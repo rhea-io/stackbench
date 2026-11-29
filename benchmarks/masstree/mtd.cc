@@ -1664,6 +1664,9 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                         network_error("request receive");
                     goto closed;
                 }
+#if defined(MASSTREE_TRACE_FRAMES)
+                mux_trace_request_end(c->fd, c->xposition());
+#endif
 
                 if (!c->is_handshake_done()) {
                     if (!request.is_a() || request.size() < 2 || !request[1].is_i() || request[1].as_i() != Cmd_Handshake) {
@@ -1672,7 +1675,12 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                     }
                     int ret = handshake(request, *ti);
                     msgpack::unparse(*c->kvout, request);
+#if defined(MASSTREE_TRACE_FRAMES)
+                    if (kvflush(c->kvout) >= 0)
+                        mux_trace_response_end(c->fd, c->kvout->trace_tx);
+#else
                     kvflush(c->kvout);
+#endif
                     if (ret < 0) {
                         goto closed;
                     }
@@ -1707,6 +1715,9 @@ void tcp_threadfunc(mux_worker* worker, void* x) {
                         network_error("socket write");
                         goto closed;
                     }
+#if defined(MASSTREE_TRACE_FRAMES)
+                    mux_trace_response_end(c->fd, c->kvout->trace_tx);
+#endif
                     response++;
                     if (c->check(0)) {
                         ready.push_back(c);

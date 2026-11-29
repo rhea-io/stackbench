@@ -137,6 +137,9 @@ int kvflush(kvout* kv) {
             return -1;
         }
         sent += cc;
+#if defined(MASSTREE_TRACE_FRAMES)
+        kv->trace_tx += cc;
+#endif
     }
     kv->n = 0;
     return sent;

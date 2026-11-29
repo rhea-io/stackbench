@@ -31,6 +31,12 @@ enum FLOW_URING_STATE {
 };
 #endif
 
+// A latency-traced build tells socket-mux's tracer where each request and response ends
+// (mux_trace_request_end/response_end). The completion build's flushes complete out of line: not framed.
+#if defined(MUX_LATENCY_TRACE) && !defined(SOCKET_MUX_USE_COMPLETION)
+#define MASSTREE_TRACE_FRAMES 1
+#endif
+
 struct kvout {
     int fd;
     char* buf;
@@ -43,6 +49,9 @@ struct kvout {
     FLOW_URING_STATE state;
     int opc;
     int sent;
+#endif
+#if defined(MASSTREE_TRACE_FRAMES)
+    uint64_t trace_tx; // bytes sent since the connection began: the TX stream offset
 #endif
 
     inline void append(char c);
