@@ -38,6 +38,9 @@ SB_RING_VERSION = 1
 # Compact rings (DPDK and socket-mux; sb_trace_wire.h's version-2 block): a byte
 # stream of whole records, each sized by its type, with the per-ring constants in the header.
 SB_RING_VERSION_COMPACT = 2
+# Version 3: the socket-mux ring of a framed worker (sb_trace_wire.h): version 2's records but SB_REC_MUX_REQ_FRAMED
+# for SB_REC_MUX_REQ (one per request, exact byte offsets), stamp_alloc_fail in the header.
+SB_RING_VERSION_FRAMED = 3
 SB_RING2_F_CPU = 1 << 0
 SB_REC2_F_CPU = 0x80
 SB_REC2_F_EXT = 0x40
@@ -64,6 +67,7 @@ SB_REC_EBPF_SCHED = 9
 SB_REC_TX_SUBMIT = 10
 SB_REC_CONN = 11
 SB_REC_DPDK_EXT = 12
+SB_REC_MUX_REQ_FRAMED = 13
 
 SB_DELTA_NONE = 0xFFFFFFFF
 
@@ -116,6 +120,7 @@ REC_EBPF_PKT_STRUCT = struct.Struct("<BBHIQQQIIHHII12s")
 REC_EBPF_SCHED_STRUCT = struct.Struct("<BBHIQIIQII24x")
 REC_TX_SUBMIT_STRUCT = struct.Struct("<BBHIQQII32s")
 RING2_TAIL_STRUCT = struct.Struct("<4xHH24x")
+RING3_TAIL_STRUCT = struct.Struct("<4xHHQ16x")
 REC2_CONN_ISN_STRUCT = struct.Struct("<BBHIQIIHHB3x")
 REC2_DPDK_PKT_STRUCT = struct.Struct("<BBHIQIIHHHH")
 REC2_DPDK_EXT_STRUCT = struct.Struct("<BBHIQ")
@@ -133,6 +138,7 @@ REC2_SIZE = {
     SB_REC_TX_SUBMIT: REC2_TX_SUBMIT_STRUCT.size,
     SB_REC_CONN: REC2_CONN_STRUCT.size,
     SB_REC_DPDK_EXT: REC2_DPDK_EXT_STRUCT.size,
+    SB_REC_MUX_REQ_FRAMED: REC2_MUX_REQ_STRUCT.size,
 }
 
 assert CTRL_STRUCT.size == 64
@@ -202,6 +208,7 @@ class RingHeader:
     clock_domain: int = SB_RING_CLOCK_MONO_NS
     version: int = SB_RING_VERSION
     records: int = 0  # records in the ring (write_idx for version 1, which counts slots)
+    stamp_alloc_fail: int = 0  # version 3: stamps the tracer had no memory for
 
 
 @dataclass
@@ -306,6 +313,7 @@ class MuxReqRec:
     t4_exit_mono_ns: int = 0
     t5_enter_mono_ns: int = 0
     t5_exit_mono_ns: int = 0
+    framed: bool = False  # SB_REC_MUX_REQ_FRAMED: one request, its exact offsets
 
 
 @dataclass
@@ -871,7 +879,7 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
         reserved,
     ) = RING_HDR_STRUCT.unpack_from(raw, 0)
 
-    if magic != SB_RING_MAGIC or version not in (SB_RING_VERSION, SB_RING_VERSION_COMPACT):
+    if magic != SB_RING_MAGIC or version not in (SB_RING_VERSION, SB_RING_VERSION_COMPACT, SB_RING_VERSION_FRAMED):
         raise ValueError(f"Invalid ring header in {path}: magic=0x{magic:08x} ver={version}")
 
     driver_name = driver_bytes.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
@@ -892,7 +900,7 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
         version=version,
         records=write_idx,
     )
-    if version == SB_RING_VERSION_COMPACT:
+    if version in (SB_RING_VERSION_COMPACT, SB_RING_VERSION_FRAMED):
         return read_compact_ring(path, raw, hdr, ring_idx, reserved)
 
     max_file_slots = (len(raw) - RING_HDR_STRUCT.size) // REC_SIZE
@@ -1189,12 +1197,20 @@ def read_ring_file(path: Path, ring_idx: int) -> tuple[
 
 
 def read_compact_ring(path: Path, raw: bytes, hdr: RingHeader, ring_idx: int, tail: bytes):
-    """read_ring_file() of a compact (version 2) ring: the same records, the per-ring constants (tid, port or
+    """read_ring_file() of a compact (version 2 or 3) ring: the same records, the per-ring constants (tid, port or
     worker id, queue, and the CPU of a pinned thread) taken from the header, a request's 4-tuple from its
     connection's CONN record. A record type the format lacks, a zero type below write_idx, an EXT record that
-    does not follow a packet flagged for one, a record without a cpu in a ring without a header CPU, or a
-    request whose CONN record is missing from a ring that dropped nothing raises ValueError."""
-    cpu2, flags2 = RING2_TAIL_STRUCT.unpack(tail)
+    does not follow a packet flagged for one, a record without a cpu in a ring without a header CPU, a
+    request whose CONN record is missing from a ring that dropped nothing, a version-3 ring not of socket-mux,
+    or a request record of the other version (SB_REC_MUX_REQ in version 3, SB_REC_MUX_REQ_FRAMED in version 2)
+    raises ValueError."""
+    if hdr.version == SB_RING_VERSION_FRAMED:
+        if hdr.kind != SB_RING_MUX:
+            raise ValueError(f"{path}: version-3 ring of kind {hdr.kind}, not socket-mux")
+        cpu2, flags2, hdr.stamp_alloc_fail = RING3_TAIL_STRUCT.unpack(tail)
+    else:
+        cpu2, flags2 = RING2_TAIL_STRUCT.unpack(tail)
+    framed = hdr.version == SB_RING_VERSION_FRAMED
     hdr_cpu = cpu2 if flags2 & SB_RING2_F_CPU else None
     pid, tid, pow_id, qid, kind = hdr.pid, hdr.tid, hdr.port_or_worker, hdr.queue_id, hdr.kind
 
@@ -1269,14 +1285,17 @@ def read_compact_ring(path: Path, raw: bytes, hdr: RingHeader, ring_idx: int, ta
             idle_edges.append(IdleEdgeRec(
                 ring_idx=ring_idx, pid=pid, layer=layer, state=state, cpu=cpu_of(flags, cpu, off), raw_ts=ts,
                 tid=tid, port_or_worker=pow_id, queue_id=qid, enter_raw_ts=enter_ts))
-        elif rtype == SB_REC_MUX_REQ:
+        elif rtype in (SB_REC_MUX_REQ, SB_REC_MUX_REQ_FRAMED):
+            if (rtype == SB_REC_MUX_REQ_FRAMED) != framed:
+                raise ValueError(f"{path}: MUX_REQ type {rtype} in a version-{hdr.version} ring at byte {off}")
             (_t, flags, cpu, conn_id, t5_send_exit, dt3, dt4_enter, dt4_exit, dt5_enter, rx_bytes_end,
              tx_bytes_end) = REC2_MUX_REQ_STRUCT.unpack_from(mv, at)
             mux_reqs.append(MuxReqRec(
                 ring_idx=ring_idx, pid=pid, flags=flags & ~SB_REC2_F_CPU & 0xFF, cpu=cpu_of(flags, cpu, off),
                 tid=tid, t5_send_exit_raw=t5_send_exit, dt3_epoll_ret=dt3, dt4_recv_enter=dt4_enter,
                 dt4_recv_exit=dt4_exit, dt5_send_enter=dt5_enter, cli_ip=0, srv_ip=0, cli_port=0, srv_port=0,
-                rx_bytes_end=rx_bytes_end, tx_bytes_end=tx_bytes_end, rx_len=0, tx_len=0, worker_id=pow_id))
+                rx_bytes_end=rx_bytes_end, tx_bytes_end=tx_bytes_end, rx_len=0, tx_len=0, worker_id=pow_id,
+                framed=framed))
             req_conn.append(conn_id)
         elif rtype == SB_REC_CONN:
             (_t, _f, _p, conn_id, cli_ip, srv_ip, cli_port, srv_port, _p2) = REC2_CONN_STRUCT.unpack_from(mv, at)
@@ -1622,6 +1641,51 @@ def build_idle_intervals(idle_edges: list[IdleEdgeRec]) -> tuple[
 # ============================================================================
 # Main Join & 5-Bucket Analysis Pipeline
 # ============================================================================
+
+def count_packet_claims(
+    pkts: list[PktRec],
+    claimed: set[int],
+    end_offsets: dict[tuple[int, int, int], list[int]],
+    isn_4t: dict[tuple[int, int, int, int], tuple[int, int]],
+    isn_3t: dict[tuple[int, int, int], tuple[int, int]],
+) -> tuple[int, int]:
+    """The data segments (4-tuple, sequence number and length: a retransmission, or a second kernel record of
+    one segment, counts once) that matched requests took as their RX or TX packet (`claimed` holds the ids of
+    those records), and the segments none took that hold a request record's end byte: the stream offsets
+    `end_offsets` lists per (client IP, client port, server port), sorted, which a segment's sequence number
+    meets through its connection's ISN (isn_4t, else isn_3t). A segment of several requests' bytes, or one of
+    the segments a request spans, holds no unclaimed end when every request matched; an unclaimed end is a
+    request whose record matched another segment, or none."""
+    segs: dict[tuple[int, int, int, int, int, int], bool] = {}
+    for p in pkts:
+        if p.payload_len <= 0:
+            continue
+        key = (p.cli_ip, p.cli_port, p.srv_ip, p.srv_port, p.tcp_seq, p.payload_len)
+        segs[key] = segs.get(key, False) or id(p) in claimed
+    n_claimed = n_unclaimed = 0
+    for (cli_ip, cli_port, srv_ip, srv_port, seq, plen), hit in segs.items():
+        if hit:
+            n_claimed += 1
+            continue
+        offs = end_offsets.get((cli_ip, cli_port, srv_port))
+        entry = isn_4t.get((cli_ip, cli_port, srv_ip, srv_port)) or isn_3t.get((cli_ip, cli_port, srv_port))
+        if not offs or entry is None:
+            continue
+        lo = (seq - entry[1]) & 0xFFFFFFFF
+        i = bisect_left(offs, lo)
+        if i < len(offs) and offs[i] < lo + plen:
+            n_unclaimed += 1
+    return n_claimed, n_unclaimed
+
+
+def end_byte_offsets(mux_reqs: list[MuxReqRec], tx: bool) -> dict[tuple[int, int, int], list[int]]:
+    """Each request record's last request byte (or, tx, its response's last byte) as a stream offset, sorted per
+    (client IP, client port, server port)."""
+    ends: dict[tuple[int, int, int], set[int]] = defaultdict(set)
+    for m in mux_reqs:
+        ends[(m.cli_ip, m.cli_port, m.srv_port)].add(((m.tx_bytes_end if tx else m.rx_bytes_end) - 1) & 0xFFFFFFFF)
+    return {k: sorted(v) for k, v in ends.items()}
+
 
 def join_trace(
     trace_dir: Path,
@@ -2570,6 +2634,12 @@ def join_trace(
     dpdk_ring_count = sum(1 for h in headers if h.kind in (SB_RING_DPDK_RX, SB_RING_DPDK_TX))
     mux_records_total = sum(h.records for h in headers if h.kind == SB_RING_MUX)
     mux_records_dropped = sum(h.dropped for h in headers if h.kind == SB_RING_MUX)
+    mux_stamp_alloc_fail = sum(h.stamp_alloc_fail for h in headers if h.kind == SB_RING_MUX)
+    mux_framed_requests = sum(1 for m in all_mux_reqs if m.framed)
+    rx_packets_claimed, rx_end_packets_unclaimed = count_packet_claims(
+        all_rx_pkts, {id(r.rx_pkt) for r in matched}, end_byte_offsets(all_mux_reqs, False), rx_isn_4t, rx_isn_3t)
+    tx_packets_claimed, tx_end_packets_unclaimed = count_packet_claims(
+        all_tx_pkts, {id(r.tx_pkt) for r in matched}, end_byte_offsets(all_mux_reqs, True), tx_isn_4t, tx_isn_3t)
     ebpf_records_dropped = sum(h.dropped for h in headers if h.kind == SB_RING_EBPF)
     ktrace_ring_count = sum(1 for h in headers if h.kind == SB_RING_KTRACE)
     ktrace_records_dropped = sum(h.dropped for h in headers if h.kind == SB_RING_KTRACE)
@@ -2608,6 +2678,14 @@ def join_trace(
             "dpdk_ring_count": dpdk_ring_count,
             "mux_records_total": mux_records_total,
             "mux_records_dropped": mux_records_dropped,
+            "mux_framed_requests": mux_framed_requests,
+            "mux_stamp_alloc_fail": mux_stamp_alloc_fail,
+            # Requests the tracer lost for want of stamp memory: matched_requests undercounts the window.
+            "degraded": mux_stamp_alloc_fail > 0,
+            "rx_packets_claimed": rx_packets_claimed,
+            "rx_end_packets_unclaimed": rx_end_packets_unclaimed,
+            "tx_packets_claimed": tx_packets_claimed,
+            "tx_end_packets_unclaimed": tx_end_packets_unclaimed,
             "ebpf_records_dropped": ebpf_records_dropped,
             "dpdk_records_dropped": dpdk_records_dropped,
             "tx_submit_count": tx_submit_count,

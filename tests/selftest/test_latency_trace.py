@@ -520,9 +520,17 @@ def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
         "ktrace_ring_count",
         "ktrace_records_dropped",
         "ktrace_records_by_type",
+        "mux_framed_requests",
+        "mux_stamp_alloc_fail",
+        "degraded",
+        "rx_packets_claimed",
+        "rx_end_packets_unclaimed",
+        "tx_packets_claimed",
+        "tx_end_packets_unclaimed",
     ):
         tc.assertIn(key, meta)
     tc.assertIsInstance(meta["hw_rx_ts"], bool)
+    tc.assertIsInstance(meta["degraded"], bool)
     for int_key in (
         "clock_sync_dropped_wide",
         "mux_ring_count",
@@ -535,6 +543,12 @@ def validate_report_schema(tc: unittest.TestCase, report: dict) -> None:
         "tx_submit_count",
         "t1_sw_matched_count",
         "ebpf_bpf_dropped",
+        "mux_framed_requests",
+        "mux_stamp_alloc_fail",
+        "rx_packets_claimed",
+        "rx_end_packets_unclaimed",
+        "tx_packets_claimed",
+        "tx_end_packets_unclaimed",
     ):
         tc.assertIsInstance(meta[int_key], int)
     tc.assertIsInstance(meta["ebpf_records_by_type"], dict)
@@ -4969,6 +4983,406 @@ class CompactRingFormatTest(unittest.TestCase):
             path = self._ring(Path(tmp), "mux_70_w0.ring", join.SB_RING_MUX, req, dropped=1)
             mux = join.read_ring_file(path, 0)[6]
             self.assertEqual((len(mux), mux[0].cli_port), (1, 0))
+
+
+class FramedTrace:
+    """A synthetic trace of one socket-mux worker over DPDK, as the tracers write it: compact (version 2) DPDK RX
+    and TX rings, and the worker's ring, version 3 with one SB_REC_MUX_REQ_FRAMED per request (a framed worker)
+    or version 2 with SB_REC_MUX_REQ. Times are ns (TSC = 2 * ns); a connection's byte offsets count from its
+    first data byte, as the tracer's do. total() is a request's expected latency: from the RX packet holding
+    its last byte to the TX packet holding its response's last byte."""
+
+    BASE = 30_000_000_000
+    SRV = ip4("10.0.2.1")
+    SPORT = 2117
+    CPU = 41
+    PID = 4001
+
+    def __init__(self) -> None:
+        self.rx: list[bytes] = []
+        self.tx: list[bytes] = []
+        self.mux: list[bytes] = []
+        self.conns: list[dict] = []
+        self.requests: list[tuple[int, int, int]] = []  # (conn id, rx_end, tx_end) of each record
+
+    @staticmethod
+    def tsc(ns: int) -> int:
+        return 2 * ns
+
+    def conn(self) -> int:
+        cid = len(self.conns) + 1
+        c = {"cli": ip4("10.0.2.9"), "cport": 40000 + cid, "isn": {True: 1000 * cid, False: 7_000_000 * cid},
+             "off": {True: 0, False: 0}, "pkts": {True: [], False: []}}
+        self.conns.append(c)
+        t = self.BASE + 100 * cid
+        for is_rx, direction in ((True, join.SB_CONN_ISN_CLI_SYN), (False, join.SB_CONN_ISN_SRV_SYNACK)):
+            (self.rx if is_rx else self.tx).append(join.REC2_CONN_ISN_STRUCT.pack(
+                join.SB_REC_CONN_ISN, direction, 0, c["isn"][is_rx], self.tsc(t), c["cli"], self.SRV, c["cport"],
+                self.SPORT, 0))
+        self.mux.append(join.REC2_CONN_STRUCT.pack(join.SB_REC_CONN, 0, 0, cid, c["cli"], self.SRV, c["cport"],
+                                                   self.SPORT, 0))
+        return cid
+
+    def pkt(self, cid: int, is_rx: bool, t: int, n: int) -> None:
+        """The connection's next n data bytes in one direction, in one packet at time t."""
+        c = self.conns[cid - 1]
+        off = c["off"][is_rx]
+        (self.rx if is_rx else self.tx).append(join.REC2_DPDK_PKT_STRUCT.pack(
+            join.SB_REC_DPDK_RX if is_rx else join.SB_REC_DPDK_TX, 0, 0, (c["isn"][is_rx] + off) & 0xFFFFFFFF,
+            self.tsc(t), c["cli"], self.SRV, c["cport"], self.SPORT, n, 1))
+        c["pkts"][is_rx].append((off, off + n, t))
+        c["off"][is_rx] = off + n
+
+    def req(self, cid: int, rx_end: int, tx_end: int, *, t3: int | None, t4e: int, t4x: int, t5e: int, t5x: int,
+            framed: bool = True) -> None:
+        t = self.tsc
+        self.mux.append(join.REC2_MUX_REQ_STRUCT.pack(
+            join.SB_REC_MUX_REQ_FRAMED if framed else join.SB_REC_MUX_REQ,
+            join.SB_MUX_FLAG_HAS_T3 if t3 is not None else 0, 0, cid, t(t5x),
+            t(t5x) - t(t3) if t3 is not None else join.SB_DELTA_NONE, t(t5x) - t(t4e), t(t5x) - t(t4x),
+            t(t5x) - t(t5e), rx_end & 0xFFFFFFFF, tx_end & 0xFFFFFFFF))
+        self.requests.append((cid, rx_end, tx_end))
+
+    def conn_name(self, cid: int) -> str:
+        c = self.conns[cid - 1]
+        return join.format_conn((c["cli"], c["cport"], self.SRV, self.SPORT))
+
+    def total(self, cid: int, rx_end: int, tx_end: int) -> int:
+        c = self.conns[cid - 1]
+        t1 = next(t for lo, hi, t in c["pkts"][True] if lo < rx_end <= hi)
+        t6 = next(t for lo, hi, t in c["pkts"][False] if lo < tx_end <= hi)
+        return t6 - t1
+
+    def _ring(self, path: Path, kind: int, version: int, recs: list[bytes], *, dropped: int = 0,
+              stamp_alloc_fail: int = 0) -> None:
+        body = b"".join(recs)
+        tail = (join.RING3_TAIL_STRUCT.pack(self.CPU, join.SB_RING2_F_CPU, stamp_alloc_fail)
+                if version == join.SB_RING_VERSION_FRAMED else join.RING2_TAIL_STRUCT.pack(self.CPU, join.SB_RING2_F_CPU))
+        drv = (b"ntcp" if kind == join.SB_RING_MUX else b"net_ice").ljust(32, b"\x00")
+        path.write_bytes(join.RING_HDR_STRUCT.pack(join.SB_RING_MAGIC, version, kind, self.PID, self.PID, 0, 0, 0,
+                                                   len(body), len(body), dropped, 2_000_000_000, drv, tail) + body)
+
+    def write(self, tdir: Path, *, mux_version: int = 3, dropped: int = 0, stamp_alloc_fail: int = 0,
+              dpdk_version: int = 2) -> None:
+        end = self.BASE + 100_000_000
+        write_ctrl_file(tdir, open_mono_ns=self.BASE, close_mono_ns=end)
+        cs = [join.REC_CLOCK_SYNC_STRUCT.pack(join.SB_REC_CLOCK_SYNC, 0, self.CPU, self.PID, self.tsc(m), m,
+                                              self.tsc(m), 0, self.tsc(m), 0, b"\x00" * 8) for m in (self.BASE, end)]
+        self._ring(tdir / f"dpdk_{self.PID}_rx_p0_q0.ring", join.SB_RING_DPDK_RX, dpdk_version, cs + self.rx)
+        self._ring(tdir / f"dpdk_{self.PID}_tx_p0_q0.ring", join.SB_RING_DPDK_TX, dpdk_version, self.tx)
+        self._ring(tdir / f"mux_{self.PID}_w0.ring", join.SB_RING_MUX, mux_version, cs + self.mux, dropped=dropped,
+                   stamp_alloc_fail=stamp_alloc_fail)
+
+
+class FramedRingTest(unittest.TestCase):
+    """Version-3 socket-mux rings (a framed worker's: one record per request at its exact stream offsets) in both
+    joiners, with exact C-vs-Python parity: pipelined batches of depth 2 to 200, requests split over recvs and
+    packets, several requests per RX packet and responses per TX packet, interleaved connections, requests the
+    tracer lost for want of stamp memory (degraded), requests and responses spanning several packets, and a
+    version-2 ring joined as before. Negative controls: the unframed records of the same pipelined traffic match
+    one request per batch; a request whose response packet is missing leaves its RX end packet unclaimed; a
+    ring holding the other version's request records, a version-3 DPDK ring and an unknown version are refused
+    by both."""
+
+    def setUp(self) -> None:
+        self.join_bin = _find_trace_tool("stackbench-trace-join")
+
+    def tearDown(self) -> None:
+        if self.join_bin is None:
+            self.skipTest("stackbench-trace-join not found: C joiner parity not checked")
+
+    def join_both(self, tdir: Path, waterfalls: int = 1000) -> dict:
+        report = join.join_trace(tdir, stack="ntcp", waterfalls_k=waterfalls)
+        validate_report_schema(self, report)
+        if self.join_bin is not None:
+            res = subprocess.run([self.join_bin, "--trace-dir", str(tdir), "--stack", "ntcp", "--out",
+                                  str(tdir / "c_report.json"), "--waterfalls", str(waterfalls)],
+                                 capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(json.loads((tdir / "c_report.json").read_text(encoding="utf-8")), report)
+        return report
+
+    def assert_both_fail(self, tdir: Path, message: str) -> None:
+        with self.assertRaises(ValueError) as cm:
+            join.join_trace(tdir, stack="ntcp", waterfalls_k=5)
+        self.assertIn(message, str(cm.exception))
+        if self.join_bin is not None:
+            res = subprocess.run([self.join_bin, "--trace-dir", str(tdir), "--stack", "ntcp", "--out",
+                                  str(tdir / "c_report.json")], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 1, res.stderr)
+            self.assertIn(message, res.stderr)
+
+    def assert_requests(self, report: dict, ft: FramedTrace, requests: list[tuple[int, int, int]] | None = None):
+        """Every request matched to its own packets: each (connection, latency) once, none other."""
+        requests = ft.requests if requests is None else requests
+        got = Counter((wf["conn"], wf["total_ns"]) for wf in report["waterfalls"])
+        want = Counter((ft.conn_name(c), ft.total(c, r, t)) for c, r, t in requests)
+        self.assertEqual(report["metadata"]["matched_requests"], len(requests))
+        self.assertEqual(got, want)
+
+    @staticmethod
+    def batches(ft: FramedTrace, cid: int, k: int, n_batches: int, *, framed: bool = True) -> None:
+        """n_batches times: the client sends k requests, one packet each; one recv returns them all; the server
+        answers each (one send, one TX packet) before it parses the next. Unframed (framed=False), the old
+        tracer's view of it: one record per batch, its RX offset the batch's end, its TX offset and t5 those of
+        the batch's first response."""
+        c = ft.conns[cid - 1]
+        t = ft.BASE + 1_000_000 + c["off"][True] * 1000
+        rx_end, tx_end = c["off"][True], c["off"][False]
+        for _b in range(n_batches):
+            sizes = [20 + i % 5 for i in range(k)]
+            for i in range(k):
+                t += 100 + i
+                ft.pkt(cid, True, t, sizes[i])
+            t3 = t + 500
+            t4e, t4x = t3 + 100, t3 + 300
+            tcur = t4x
+            batch_rx_end = rx_end + sum(sizes)
+            for i in range(k):
+                rx_end += sizes[i]
+                t5e = tcur + 300 + 7 * i
+                t5x = t5e + 150
+                ft.pkt(cid, False, t5x + 50 + i, 40 + i % 3)
+                tx_end += 40 + i % 3
+                if framed:
+                    ft.req(cid, rx_end, tx_end, t3=t3, t4e=t4e, t4x=t4x, t5e=t5e, t5x=t5x)
+                elif i == 0:
+                    ft.req(cid, batch_rx_end, tx_end, t3=t3, t4e=t4e, t4x=t4x, t5e=t5e, t5x=t5x, framed=False)
+                tcur = t5x
+            t = tcur + 10_000
+
+    def assert_clean(self, meta: dict, n: int, rx_pkts: int, tx_pkts: int) -> None:
+        self.assertEqual(meta["unmatched_mux_requests"], 0)
+        self.assertEqual(meta["monotonic_clamp_count"], 0)
+        self.assertEqual(meta["stale_t3_dropped_count"], 0)
+        self.assertEqual(meta["mux_framed_requests"], n)
+        self.assertEqual((meta["degraded"], meta["mux_stamp_alloc_fail"], meta["mux_records_dropped"]), (False, 0, 0))
+        self.assertEqual((meta["rx_packets_claimed"], meta["rx_end_packets_unclaimed"]), (rx_pkts, 0))
+        self.assertEqual((meta["tx_packets_claimed"], meta["tx_end_packets_unclaimed"]), (tx_pkts, 0))
+
+    def test_depth_k_batches(self) -> None:
+        """k requests in one recv: k records, each at its own RX and TX packet, every packet claimed once.
+        The negative control, the same traffic as the unframed tracer recorded it (one record per batch),
+        matches one request per batch; the end packets of its records are all claimed, so the end-packet counter
+        cannot see the requests it never recorded."""
+        for k in (2, 8, 32, 200):
+            with self.subTest(k=k), tempfile.TemporaryDirectory(prefix="sb_trace_fr_k_") as tmp:
+                tdir = Path(tmp)
+                ft = FramedTrace()
+                self.batches(ft, ft.conn(), k, 3)
+                ft.write(tdir)
+                report = self.join_both(tdir)
+                self.assert_requests(report, ft)
+                self.assert_clean(report["metadata"], 3 * k, 3 * k, 3 * k)
+            with self.subTest(k=k, unframed=True), tempfile.TemporaryDirectory(prefix="sb_trace_fr_h1_") as tmp:
+                tdir = Path(tmp)
+                ft = FramedTrace()
+                self.batches(ft, ft.conn(), k, 3, framed=False)
+                ft.write(tdir, mux_version=join.SB_RING_VERSION_COMPACT)
+                meta = self.join_both(tdir)["metadata"]
+                self.assertEqual((meta["matched_requests"], meta["unmatched_mux_requests"]), (3, 0))
+                self.assertEqual(meta["conservation_max_err_ns"], 0)
+                self.assertEqual(meta["mux_framed_requests"], 0)
+                self.assertEqual((meta["rx_packets_claimed"], meta["rx_end_packets_unclaimed"]), (3, 0))
+                self.assertEqual((meta["tx_packets_claimed"], meta["tx_end_packets_unclaimed"]), (3, 0))
+
+    def test_split_requests_and_shared_packets(self) -> None:
+        """A request split over two RX packets and two recvs; three requests in one RX packet; three
+        responses in one send and one TX packet. Each request anchors at the packet of its last byte."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_fr_split_") as tmp:
+            tdir = Path(tmp)
+            ft = FramedTrace()
+            cid = ft.conn()
+            t = ft.BASE + 2_000_000
+            # P1: A (10) and B's first 4 bytes; recv 1; A answered.
+            ft.pkt(cid, True, t, 14)
+            t3a, t4ea, t4xa = t + 400, t + 500, t + 700
+            ft.pkt(cid, False, t + 1250, 30)
+            ft.req(cid, 10, 30, t3=t3a, t4e=t4ea, t4x=t4xa, t5e=t + 1000, t5x=t + 1200)
+            # P2: B's last 6 bytes and C (12); recv 2 completes B (its t3 and t4 enter from recv 1, before P2).
+            t += 5000
+            ft.pkt(cid, True, t, 18)
+            t3b, t4eb, t4xb = t + 400, t + 500, t + 700
+            ft.pkt(cid, False, t + 1250, 31)
+            ft.req(cid, 20, 61, t3=t3a, t4e=t4ea, t4x=t4xb, t5e=t + 1000, t5x=t + 1200)
+            ft.pkt(cid, False, t + 1650, 32)
+            ft.req(cid, 32, 93, t3=t3b, t4e=t4eb, t4x=t4xb, t5e=t + 1400, t5x=t + 1600)
+            # P3: D, E, F (10 each) in one packet, one recv, each answered on its own.
+            t += 5000
+            ft.pkt(cid, True, t, 30)
+            t3, t4e, t4x = t + 400, t + 500, t + 700
+            tx_end = 93
+            for i in range(3):
+                t5e = t + 1000 + 400 * i
+                ft.pkt(cid, False, t5e + 250, 20)
+                tx_end += 20
+                ft.req(cid, 42 + 10 * i, tx_end, t3=t3, t4e=t4e, t4x=t4x, t5e=t5e, t5x=t5e + 200)
+            # P4: G, H, I in one packet, all parsed before one send carries their three responses.
+            t += 5000
+            ft.pkt(cid, True, t, 30)
+            t3, t4e, t4x = t + 400, t + 500, t + 700
+            ft.pkt(cid, False, t + 1250, 45)
+            for i in range(3):
+                ft.req(cid, 72 + 10 * i, tx_end + 15 * (i + 1), t3=t3, t4e=t4e, t4x=t4x, t5e=t + 1000, t5x=t + 1200)
+            ft.write(tdir)
+            report = self.join_both(tdir)
+            self.assert_requests(report, ft)
+            meta = report["metadata"]
+            # B's recv 1 (t3, t4 enter) came before its last packet: one stale t3, one clamp, as for any request
+            # split over recvs.
+            self.assertEqual(meta["stale_t3_dropped_count"], 1)
+            self.assertEqual(meta["monotonic_clamps_by_stage"], {"t4_enter_lt_t2": 1})
+            self.assertEqual((meta["matched_requests"], meta["unmatched_mux_requests"]), (9, 0))
+            self.assertEqual((meta["rx_packets_claimed"], meta["rx_end_packets_unclaimed"]), (4, 0))
+            self.assertEqual((meta["tx_packets_claimed"], meta["tx_end_packets_unclaimed"]), (7, 0))
+
+    def test_interleaved_connections(self) -> None:
+        """Two connections' batches of 4 arrive and are served interleaved: each request on its own
+        connection's offsets and packets."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_fr_conns_") as tmp:
+            tdir = Path(tmp)
+            ft = FramedTrace()
+            cids = (ft.conn(), ft.conn())
+            t = ft.BASE + 3_000_000
+            rx = {c: 0 for c in cids}
+            tx = {c: 0 for c in cids}
+            for _b in range(3):
+                for i in range(4):
+                    for c in cids:
+                        t += 90 + 3 * c + i
+                        ft.pkt(c, True, t, 25 + c)
+                t3 = t + 300
+                t4 = {c: (t3 + 100 * c, t3 + 100 * c + 50) for c in cids}
+                tcur = t3 + 400
+                for i in range(4):
+                    for c in cids:
+                        rx[c] += 25 + c
+                        tcur += 300 + c
+                        ft.pkt(c, False, tcur + 60, 50 + c)
+                        tx[c] += 50 + c
+                        ft.req(c, rx[c], tx[c], t3=t3, t4e=t4[c][0], t4x=t4[c][1], t5e=tcur - 100, t5x=tcur)
+                t = tcur + 10_000
+            ft.write(tdir)
+            report = self.join_both(tdir)
+            self.assert_requests(report, ft)
+            self.assert_clean(report["metadata"], 24, 24, 24)
+
+    def test_stamp_alloc_failure_degraded(self) -> None:
+        """The tracer had no memory for the stamps of requests 3 and 4 of a batch of 8: no records for them,
+        dropped 2, stamp_alloc_fail counted. degraded is set and the other six match their own packets; the
+        lost requests' packets hold no record's end, so no end packet is unclaimed."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_fr_fail_") as tmp:
+            tdir = Path(tmp)
+            ft = FramedTrace()
+            cid = ft.conn()
+            self.batches(ft, cid, 8, 1)
+            kept = [r for i, r in enumerate(ft.requests) if i not in (3, 4)]
+            reqs = [rec for rec in ft.mux if rec[0] == join.SB_REC_MUX_REQ_FRAMED]
+            ft.mux = [rec for rec in ft.mux if rec[0] != join.SB_REC_MUX_REQ_FRAMED]
+            ft.mux += [rec for i, rec in enumerate(reqs) if i not in (3, 4)]
+            ft.write(tdir, dropped=2, stamp_alloc_fail=3)
+            report = self.join_both(tdir)
+            self.assert_requests(report, ft, kept)
+            meta = report["metadata"]
+            self.assertEqual((meta["degraded"], meta["mux_stamp_alloc_fail"], meta["mux_records_dropped"]),
+                             (True, 3, 2))
+            self.assertEqual((meta["mux_framed_requests"], meta["unmatched_mux_requests"]), (6, 0))
+            self.assertEqual((meta["rx_packets_claimed"], meta["rx_end_packets_unclaimed"]), (6, 0))
+            self.assertEqual((meta["tx_packets_claimed"], meta["tx_end_packets_unclaimed"]), (6, 0))
+
+    def test_requests_and_responses_spanning_packets(self) -> None:
+        """Each of 5 requests arrives in 3 RX packets and its response leaves in 3 TX packets: each matches the
+        packets of its last request and response byte, and no packet holding a request's end is unclaimed (the
+        two before it in each direction hold none)."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_fr_span_") as tmp:
+            tdir = Path(tmp)
+            ft = FramedTrace()
+            cid = ft.conn()
+            t = ft.BASE + 5_000_000
+            rx_end = tx_end = 0
+            for i in range(5):
+                for j, n in enumerate((1448, 1448, 300 + i)):
+                    ft.pkt(cid, True, t + 100 * j, n)
+                    rx_end += n
+                t3, t4e, t4x = t + 600, t + 700, t + 900
+                t5e, t5x = t + 2000, t + 2600
+                for j, n in enumerate((1448, 1448, 500 + i)):
+                    ft.pkt(cid, False, t5x + 50 + 40 * j, n)
+                    tx_end += n
+                ft.req(cid, rx_end, tx_end, t3=t3, t4e=t4e, t4x=t4x, t5e=t5e, t5x=t5x)
+                t += 20_000
+            ft.write(tdir)
+            report = self.join_both(tdir)
+            self.assert_requests(report, ft)
+            self.assert_clean(report["metadata"], 5, 5, 5)
+
+    def test_unmatched_request_leaves_its_end_unclaimed(self) -> None:
+        """Negative control of the end-packet counter: the TX packet of request 2's response is missing from a
+        batch of 4, so request 2 is unmatched and the RX packet holding its last byte, which no matched request
+        took, counts once (its response's end packet is not there to count)."""
+        with tempfile.TemporaryDirectory(prefix="sb_trace_fr_miss_") as tmp:
+            tdir = Path(tmp)
+            ft = FramedTrace()
+            cid = ft.conn()
+            self.batches(ft, cid, 4, 1)
+            c = ft.conns[cid - 1]
+            lo, _hi, _t = c["pkts"][False][2]
+            seq = (c["isn"][False] + lo) & 0xFFFFFFFF
+            txs = [rec for rec in ft.tx if rec[0] == join.SB_REC_DPDK_TX and
+                   join.REC2_DPDK_PKT_STRUCT.unpack(rec)[3] == seq]
+            self.assertEqual(len(txs), 1)
+            ft.tx.remove(txs[0])
+            ft.write(tdir)
+            report = self.join_both(tdir)
+            self.assert_requests(report, ft, [r for i, r in enumerate(ft.requests) if i != 2])
+            meta = report["metadata"]
+            self.assertEqual(meta["unmatched_mux_requests"], 1)
+            self.assertEqual((meta["rx_packets_claimed"], meta["rx_end_packets_unclaimed"]), (3, 1))
+            self.assertEqual((meta["tx_packets_claimed"], meta["tx_end_packets_unclaimed"]), (3, 0))
+
+    def test_version2_ring_joins_as_before(self) -> None:
+        """Unpipelined traffic, where the unframed tracer's records are per-request too: the version-2 ring of
+        type-6 records and the version-3 ring of type-13 records with the same fields join to the same report
+        (but for mux_framed_requests), every request matched."""
+        reports = {}
+        for framed in (False, True):
+            with tempfile.TemporaryDirectory(prefix="sb_trace_fr_v2_") as tmp:
+                tdir = Path(tmp)
+                ft = FramedTrace()
+                cid = ft.conn()
+                t = ft.BASE + 4_000_000
+                for i in range(20):
+                    ft.pkt(cid, True, t, 30 + i)
+                    ft.pkt(cid, False, t + 2100 + 3 * i, 60 + i)
+                    ft.req(cid, ft.conns[0]["off"][True], ft.conns[0]["off"][False], t3=t + 300, t4e=t + 400,
+                           t4x=t + 600, t5e=t + 1500, t5x=t + 2000 + i, framed=framed)
+                    t += 20_000
+                ft.write(tdir, mux_version=join.SB_RING_VERSION_FRAMED if framed else join.SB_RING_VERSION_COMPACT)
+                report = self.join_both(tdir)
+                self.assert_requests(report, ft)
+                self.assert_clean(report["metadata"], 20 if framed else 0, 20, 20)
+                report["metadata"].pop("mux_framed_requests")
+                reports[framed] = report
+        self.assertEqual(reports[False], reports[True])
+
+    def test_mixed_or_unknown_versions_refused(self) -> None:
+        """A version-3 ring holding an unframed record, a version-2 ring holding a framed one, a version-3 DPDK
+        ring and a ring of an unknown version: both joiners refuse each."""
+        def trace(framed: bool) -> FramedTrace:
+            ft = FramedTrace()
+            self.batches(ft, ft.conn(), 2, 1, framed=framed)
+            return ft
+        cases = (
+            ("MUX_REQ type 6 in a version-3 ring", trace(False), {"mux_version": join.SB_RING_VERSION_FRAMED}),
+            ("MUX_REQ type 13 in a version-2 ring", trace(True), {"mux_version": join.SB_RING_VERSION_COMPACT}),
+            ("version-3 ring of kind 1, not socket-mux", trace(True), {"dpdk_version": join.SB_RING_VERSION_FRAMED}),
+            ("Invalid ring header in", trace(True), {"mux_version": 4}),
+        )
+        for message, ft, kw in cases:
+            with self.subTest(message), tempfile.TemporaryDirectory(prefix="sb_trace_fr_bad_") as tmp:
+                tdir = Path(tmp)
+                ft.write(tdir, **kw)
+                self.assert_both_fail(tdir, message)
 
 
 if __name__ == "__main__":

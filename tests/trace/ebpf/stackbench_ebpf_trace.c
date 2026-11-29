@@ -1096,7 +1096,8 @@ static int sync_mux_target_tids(const char *trace_dir, struct collector_bpf *ske
         if (r != (ssize_t)sizeof(hdr))
             continue;
         if (hdr.magic != SB_RING_MAGIC ||
-            (hdr.version != SB_RING_VERSION && hdr.version != SB_RING_VERSION_COMPACT) ||
+            (hdr.version != SB_RING_VERSION && hdr.version != SB_RING_VERSION_COMPACT &&
+             hdr.version != SB_RING_VERSION_FRAMED) ||
             hdr.kind != SB_RING_MUX || hdr.tid == 0U)
             continue;
 

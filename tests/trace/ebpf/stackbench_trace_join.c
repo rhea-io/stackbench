@@ -202,6 +202,7 @@ typedef struct {
     uint32_t clock_domain;
     uint32_t version;
     uint64_t records;  /* records in the ring (write_idx for version 1, which counts slots) */
+    uint64_t stamp_alloc_fail;  /* version 3: stamps the tracer had no memory for */
 } RingHeader;
 VEC_DEFINE(RingHdrVec, RingHeader)
 
@@ -308,6 +309,7 @@ typedef struct {
     uint32_t pid;
     uint8_t flags;
     uint8_t has_t3;
+    uint8_t framed;  /* SB_REC_MUX_REQ_FRAMED: one request, its exact offsets */
     uint16_t cpu;
     uint32_t tid;
     uint64_t t5_send_exit_raw;
@@ -913,6 +915,11 @@ static uint64_t read_compact_ring(
     MuxReqVec *all_mux, TxSubmitVec *all_tx_sub
 ) {
     const struct sb_ring2_hdr_tail *tail = (const struct sb_ring2_hdr_tail *)rh->reserved;
+    bool framed = (rh->version == SB_RING_VERSION_FRAMED);
+    if (framed && rh->kind != SB_RING_MUX) {
+        fprintf(stderr, "ERROR: %s: version-3 ring of kind %u, not socket-mux\n", path, rh->kind);
+        exit(1);
+    }
     bool has_hdr_cpu = (tail->flags2 & SB_RING2_F_CPU) != 0;
     uint16_t hdr_cpu = tail->cpu2;
     uint32_t pid = rh->pid, tid = rh->tid, pow_id = rh->port_or_worker, qid = rh->queue_id;
@@ -1011,10 +1018,17 @@ static uint64_t read_compact_ring(
             });
             break;
         }
-        case SB_REC_MUX_REQ: {
+        case SB_REC_MUX_REQ:
+        case SB_REC_MUX_REQ_FRAMED: {
             const struct sb_rec2_mux_req *m = (const struct sb_rec2_mux_req *)r;
+            if ((rtype == SB_REC_MUX_REQ_FRAMED) != framed) {
+                fprintf(stderr, "ERROR: %s: MUX_REQ type %u in a version-%u ring at byte %" PRIu64 "\n",
+                        path, (unsigned)rtype, rh->version, off);
+                exit(1);
+            }
             MuxReqRec mr;
             memset(&mr, 0, sizeof(mr));
+            mr.framed = framed ? 1 : 0;
             mr.ring_idx = ring_idx;
             mr.pid = pid;
             mr.flags = (uint8_t)(m->flags & ~SB_REC2_F_CPU);
@@ -1118,7 +1132,8 @@ static void read_ring_file(
     madvise(map, fsize, MADV_SEQUENTIAL);
     const struct sb_ring_header *rh = (const struct sb_ring_header *)map;
     if (rh->magic != SB_RING_MAGIC ||
-        (rh->version != SB_RING_VERSION && rh->version != SB_RING_VERSION_COMPACT)) {
+        (rh->version != SB_RING_VERSION && rh->version != SB_RING_VERSION_COMPACT &&
+         rh->version != SB_RING_VERSION_FRAMED)) {
         fprintf(stderr, "ERROR: Invalid ring header in %s: magic=0x%08x ver=%u\n",
                 path, rh->magic, rh->version);
         munmap(map, fsize);
@@ -1142,7 +1157,9 @@ static void read_ring_file(
     memcpy(&hdr.clock_domain, rh->reserved, sizeof(hdr.clock_domain));
     hdr.version = rh->version;
     hdr.records = rh->write_idx;
-    if (rh->version == SB_RING_VERSION_COMPACT) {
+    if (rh->version == SB_RING_VERSION_FRAMED)
+        hdr.stamp_alloc_fail = ((const struct sb_ring2_hdr_tail *)rh->reserved)->stamp_alloc_fail;
+    if (rh->version == SB_RING_VERSION_COMPACT || rh->version == SB_RING_VERSION_FRAMED) {
         uint64_t n_bytes = rh->write_idx;
         if (rh->capacity < n_bytes) n_bytes = rh->capacity;
         if (fsize - RING_HDR_SIZE < n_bytes) n_bytes = fsize - RING_HDR_SIZE;
@@ -3111,6 +3128,8 @@ typedef struct {
     /* Compact slice into worker's sorted request-id array for preceding_requests */
     uint32_t prec_off;
     uint32_t prec_len;
+    uint32_t rx_pkt_idx;  /* the RX and TX packets' indices in all_rx / all_tx */
+    uint32_t tx_pkt_idx;
 } MatchedRequest;
 VEC_DEFINE(MatchedVec, MatchedRequest)
 
@@ -4910,6 +4929,8 @@ static void *join_chunk_fn(void *arg) {
         mr->t5_enter = t5_enter; mr->t5_exit = t5_exit;
         mr->t6 = t6; mr->t_start = t_start; mr->total_ns = total_ns;
         mr->prec_off = 0; mr->prec_len = 0;
+        mr->rx_pkt_idx = (uint32_t)(rx_pkt - rx_index->pkts);
+        mr->tx_pkt_idx = (uint32_t)(tx_pkt - tx_index->pkts);
         c->status[i] = 1;
     }
     c->stale_t3 = stale_t3;
@@ -5037,6 +5058,104 @@ static void *bucket_pct_fn(void *arg) {
     c->p99 = percentile_select_i64(buf, c->n, 0.99, &lb);
     free(buf);
     return NULL;
+}
+
+typedef struct {
+    uint32_t cli_ip, srv_ip, seq, len;
+    uint16_t cli_port, srv_port;
+    uint8_t hit;
+} ClaimSeg;
+
+/* A request record's end byte as a stream offset, under its (client IP, client port, server port). */
+typedef struct {
+    uint32_t cli_ip;
+    uint16_t cli_port, srv_port;
+    uint32_t off;
+} ClaimEnd;
+
+static int cmp_claim_seg(const void *a, const void *b) {
+    const ClaimSeg *x = (const ClaimSeg *)a, *y = (const ClaimSeg *)b;
+    if (x->cli_ip != y->cli_ip) return x->cli_ip < y->cli_ip ? -1 : 1;
+    if (x->cli_port != y->cli_port) return x->cli_port < y->cli_port ? -1 : 1;
+    if (x->srv_ip != y->srv_ip) return x->srv_ip < y->srv_ip ? -1 : 1;
+    if (x->srv_port != y->srv_port) return x->srv_port < y->srv_port ? -1 : 1;
+    if (x->seq != y->seq) return x->seq < y->seq ? -1 : 1;
+    if (x->len != y->len) return x->len < y->len ? -1 : 1;
+    return 0;
+}
+
+static int cmp_claim_end(const void *a, const void *b) {
+    const ClaimEnd *x = (const ClaimEnd *)a, *y = (const ClaimEnd *)b;
+    if (x->cli_ip != y->cli_ip) return x->cli_ip < y->cli_ip ? -1 : 1;
+    if (x->cli_port != y->cli_port) return x->cli_port < y->cli_port ? -1 : 1;
+    if (x->srv_port != y->srv_port) return x->srv_port < y->srv_port ? -1 : 1;
+    if (x->off != y->off) return x->off < y->off ? -1 : 1;
+    return 0;
+}
+
+/* join.py's end_byte_offsets(): each request record's last request byte (or, tx, its response's last byte),
+ * sorted by connection and offset (duplicates kept: they change no count). */
+static ClaimEnd *end_byte_offsets(const MuxReqVec *mux, bool tx) {
+    ClaimEnd *e = (ClaimEnd *)xmalloc((mux->len ? mux->len : 1) * sizeof(*e));
+    for (size_t i = 0; i < mux->len; i++) {
+        const MuxReqRec *m = &mux->data[i];
+        e[i] = (ClaimEnd){m->cli_ip, m->cli_port, m->srv_port, (tx ? m->tx_bytes_end : m->rx_bytes_end) - 1U};
+    }
+    qsort(e, mux->len, sizeof(*e), cmp_claim_end);
+    return e;
+}
+
+/*
+ * join.py's count_packet_claims(): the data segments (4-tuple, sequence number and length: a retransmission,
+ * or a second kernel record of one segment, counts once) that matched requests took as their RX or TX packet
+ * (hit[i] for pkts[i]), and the segments none took that hold a request record's end byte (ends, n_ends sorted
+ * by end_byte_offsets()), which a segment's sequence number meets through its connection's ISN (isn_4t, else
+ * isn_3t). A segment of several requests' bytes, or one of the segments a request spans, holds no unclaimed
+ * end when every request matched; an unclaimed end is a request whose record matched another segment, or none.
+ */
+static void count_packet_claims(const PktRec *pkts, size_t n, const uint8_t *hit, const ClaimEnd *ends,
+                                size_t n_ends, const IsnMap *isn_4t, const IsnMap *isn_3t,
+                                int64_t *n_claimed, int64_t *n_unclaimed) {
+    ClaimSeg *v = (ClaimSeg *)xmalloc((n ? n : 1) * sizeof(*v));
+    size_t m = 0;
+    for (size_t i = 0; i < n; i++) {
+        const PktRec *p = &pkts[i];
+        if (p->payload_len == 0) continue;
+        v[m++] = (ClaimSeg){p->cli_ip, p->srv_ip, p->tcp_seq, p->payload_len, p->cli_port, p->srv_port, hit[i]};
+    }
+    qsort(v, m, sizeof(*v), cmp_claim_seg);
+    int64_t claimed = 0, unclaimed = 0;
+    for (size_t i = 0; i < m;) {
+        size_t j = i;
+        uint8_t h = 0;
+        while (j < m && cmp_claim_seg(&v[i], &v[j]) == 0) {
+            h |= v[j].hit;
+            j++;
+        }
+        const ClaimSeg *g = &v[i];
+        i = j;
+        if (h) {
+            claimed++;
+            continue;
+        }
+        uint32_t base = 0;
+        if (!isn_map_get(isn_4t, g->cli_ip, g->cli_port, g->srv_ip, g->srv_port, &base) &&
+            !isn_map_get(isn_3t, g->cli_ip, g->cli_port, 0, g->srv_port, &base))
+            continue;
+        ClaimEnd key = {g->cli_ip, g->cli_port, g->srv_port, g->seq - base};
+        size_t lo = 0, hi = n_ends; /* the first end at or after key */
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (cmp_claim_end(&ends[mid], &key) < 0) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < n_ends && ends[lo].cli_ip == key.cli_ip && ends[lo].cli_port == key.cli_port &&
+            ends[lo].srv_port == key.srv_port && (uint64_t)ends[lo].off < (uint64_t)key.off + g->len)
+            unclaimed++;
+    }
+    free(v);
+    *n_claimed = claimed;
+    *n_unclaimed = unclaimed;
 }
 
 static int run_join(const char *trace_dir, const char *stack_name, const char *out_path, int waterfalls_k) {
@@ -5565,6 +5684,8 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
             mr->t4_enter = t4_enter; mr->t4_exit = t4_exit;
             mr->t5_enter = t5_enter; mr->t5_exit = t5_exit;
             mr->t6 = t6; mr->t_start = t_start; mr->total_ns = t6 - t_start;
+            mr->rx_pkt_idx = (uint32_t)(rx_pkt - rx_index.pkts);
+            mr->tx_pkt_idx = (uint32_t)(tx_pkt - tx_index.pkts);
             w++;
         }
         matched.len = w;
@@ -5744,10 +5865,32 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
         mr.t6 = t6;
         mr.t_start = t_start;
         mr.total_ns = total_ns;
+        mr.rx_pkt_idx = (uint32_t)(rx_pkt - rx_index.pkts);
+        mr.tx_pkt_idx = (uint32_t)(tx_pkt - tx_index.pkts);
         MatchedVec_push(&matched, mr);
     }
     } /* end serial join_mux */
     free(msort);
+
+    int64_t rx_packets_claimed = 0, rx_end_packets_unclaimed = 0, tx_packets_claimed = 0, tx_end_packets_unclaimed = 0;
+    {
+        uint8_t *rx_hit = (uint8_t *)xcalloc(all_rx.len ? all_rx.len : 1, 1);
+        uint8_t *tx_hit = (uint8_t *)xcalloc(all_tx.len ? all_tx.len : 1, 1);
+        for (size_t i = 0; i < matched.len; i++) {
+            rx_hit[matched.data[i].rx_pkt_idx] = 1;
+            tx_hit[matched.data[i].tx_pkt_idx] = 1;
+        }
+        ClaimEnd *rx_ends = end_byte_offsets(&all_mux, false);
+        ClaimEnd *tx_ends = end_byte_offsets(&all_mux, true);
+        count_packet_claims(all_rx.data, all_rx.len, rx_hit, rx_ends, all_mux.len, &rx_isn_4t, &rx_isn_3t,
+                            &rx_packets_claimed, &rx_end_packets_unclaimed);
+        count_packet_claims(all_tx.data, all_tx.len, tx_hit, tx_ends, all_mux.len, &tx_isn_4t, &tx_isn_3t,
+                            &tx_packets_claimed, &tx_end_packets_unclaimed);
+        free(rx_ends);
+        free(tx_ends);
+        free(rx_hit);
+        free(tx_hit);
+    }
     pkt_index_free(&rx_index);
     pkt_index_free(&tx_index);
     isn_map_free(&rx_isn_4t);
@@ -5878,6 +6021,8 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
 
     uint64_t mux_ring_count = 0, ebpf_ring_count = 0, dpdk_ring_count = 0;
     uint64_t mux_records_total = 0, mux_records_dropped = 0, ebpf_records_dropped = 0, dpdk_records_dropped = 0;
+    uint64_t mux_stamp_alloc_fail = 0, mux_framed_requests = 0;
+    for (size_t i = 0; i < all_mux.len; i++) mux_framed_requests += all_mux.data[i].framed;
     uint64_t ktrace_ring_count = 0, ktrace_records_dropped = 0;
     for (size_t i = 0; i < headers.len; i++) {
         uint32_t k = headers.data[i].kind;
@@ -5885,6 +6030,7 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
             mux_ring_count++;
             mux_records_total += headers.data[i].records;
             mux_records_dropped += headers.data[i].dropped;
+            mux_stamp_alloc_fail += headers.data[i].stamp_alloc_fail;
         } else if (k == SB_RING_EBPF) {
             ebpf_ring_count++;
             ebpf_records_dropped += headers.data[i].dropped;
@@ -5944,6 +6090,14 @@ static int run_join(const char *trace_dir, const char *stack_name, const char *o
     fprintf(out, "    \"dpdk_ring_count\": %" PRIu64 ",\n", dpdk_ring_count);
     fprintf(out, "    \"mux_records_total\": %" PRIu64 ",\n", mux_records_total);
     fprintf(out, "    \"mux_records_dropped\": %" PRIu64 ",\n", mux_records_dropped);
+    fprintf(out, "    \"mux_framed_requests\": %" PRIu64 ",\n", mux_framed_requests);
+    fprintf(out, "    \"mux_stamp_alloc_fail\": %" PRIu64 ",\n", mux_stamp_alloc_fail);
+    /* Requests the tracer lost for want of stamp memory: matched_requests undercounts the window. */
+    fprintf(out, "    \"degraded\": %s,\n", mux_stamp_alloc_fail ? "true" : "false");
+    fprintf(out, "    \"rx_packets_claimed\": %" PRId64 ",\n", rx_packets_claimed);
+    fprintf(out, "    \"rx_end_packets_unclaimed\": %" PRId64 ",\n", rx_end_packets_unclaimed);
+    fprintf(out, "    \"tx_packets_claimed\": %" PRId64 ",\n", tx_packets_claimed);
+    fprintf(out, "    \"tx_end_packets_unclaimed\": %" PRId64 ",\n", tx_end_packets_unclaimed);
     fprintf(out, "    \"ebpf_records_dropped\": %" PRIu64 ",\n", ebpf_records_dropped);
     fprintf(out, "    \"dpdk_records_dropped\": %" PRIu64 ",\n", dpdk_records_dropped);
     fprintf(out, "    \"tx_submit_count\": %zu,\n", all_tx_sub.len);
