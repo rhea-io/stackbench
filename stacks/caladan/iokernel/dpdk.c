@@ -127,10 +127,17 @@ static inline int dpdk_port_init(uint8_t port, struct rte_mempool *mbuf_pool)
 		dp.dataplane_mode = IOK_NET_MODE_DPDK_BNXT;
 	}
 
+	/*
+	 * No NIC loopback (lpbk_mode) on mlx5: the PMD maps it to a self-
+	 * loopback TIR under DevX (mlx5_devx.c) but to a dummy loopback QP
+	 * under Verbs (linux/mlx5_verbs.c), and nothing here needs it. Every
+	 * runtime shares the port MAC, packets between runtimes are looped in
+	 * software (tx.c, dp.loopback_en), and DirectPath runtimes, the only
+	 * other senders on this port, are not built.
+	 */
 	if (dp.dataplane_mode == IOK_NET_MODE_DPDK_MLX5) {
 		nb_rxd = MLX5_RX_RING_SIZE;
 		nb_txd = MLX5_TX_RING_SIZE;
-		port_conf.lpbk_mode = 1;
 	}
 
 	if (dp.dataplane_mode == IOK_NET_MODE_DPDK_MANA) {
