@@ -32,6 +32,7 @@ static int ibv_device_to_pci_addr(const struct ibv_device *device,
 {
 	FILE *file;
 	char line[32];
+	bool found = false;
 	char path[strlen(device->ibdev_path) + strlen("/device/uevent") + 1];
 	snprintf(path, sizeof(path), "%s/device/uevent", device->ibdev_path);
 
@@ -61,12 +62,13 @@ static int ibv_device_to_pci_addr(const struct ibv_device *device,
 			   &pci_addr->bus,
 			   &pci_addr->slot,
 			   &pci_addr->func) == 4) {
+			found = true;
 			break;
 		}
 #pragma GCC diagnostic pop
 	}
 	fclose(file);
-	return 0;
+	return found ? 0 : -ENOENT;
 }
 
 
@@ -100,6 +102,15 @@ int hw_timestamp_init(void)
 		return 0;
 	}
 
+	/*
+	 * Open the IB device of the DPDK port's PCI function only: the host's
+	 * other mlx5 functions (e.g. a control NIC) must not be touched.
+	 */
+	if (!nic_pci_addr_str) {
+		log_err("hw_timestamp_init: the NIC's PCI address is unknown");
+		return -ENODEV;
+	}
+
 	dev_list = ibv_get_device_list(NULL);
 	if (!dev_list) {
 		perror("Failed to get IB devices list");
@@ -109,9 +120,6 @@ int hw_timestamp_init(void)
 	for (i = 0; dev_list[i]; i++) {
 		if (strncmp(ibv_get_device_name(dev_list[i]), "mlx5", 4))
 			continue;
-
-		if (!nic_pci_addr_str)
-			break;
 
 		if (ibv_device_to_pci_addr(dev_list[i], &pci_addr)) {
 			log_warn("failed to read pci addr for %s, skipping",
@@ -124,8 +132,11 @@ int hw_timestamp_init(void)
 	}
 
 	if (!dev_list[i]) {
-		log_err("hw_timestamp_init: IB device not found");
-		return -1;
+		log_err("hw_timestamp_init: no mlx5 IB device at PCI "
+			"%04x:%02x:%02x.%d", nic_pci_addr.domain,
+			nic_pci_addr.bus, nic_pci_addr.slot, nic_pci_addr.func);
+		ibv_free_device_list(dev_list);
+		return -ENODEV;
 	}
 
 	/* grab a copy of the device name */
