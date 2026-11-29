@@ -230,6 +230,13 @@ struct Socket {
     /// find it empty, or after its accept (0: none): a Readable that drain
     /// hands out is the read's or the accept's own.
     read_drain: u64,
+    /// The last read returned data, fewer bytes than asked, and no event
+    /// that may make the socket readable came since: ntcp's read drained the
+    /// connection with Readable armed (try_read), so the next data or end
+    /// raises Readable, whose notify clears this (ntcp-native db9b6ed6
+    /// lib.rs:149, 2134, 2178). A level-triggered EPOLLIN listing needs no
+    /// poll meanwhile.
+    drained: bool,
     /// A read returned the end of the stream.
     eof: bool,
     /// shutdown(SHUT_RD): reads return 0.
@@ -260,6 +267,7 @@ impl Socket {
             sizes: None,
             error: 0,
             read_drain: 0,
+            drained: false,
             eof: false,
             read_shut: false,
             write_shut: false,
@@ -1650,6 +1658,7 @@ impl Owner {
         let Ok(socket) = self.socket_mut(fd) else {
             return;
         };
+        socket.drained &= key & EPOLLIN == 0;
         if socket.watchers.is_empty() {
             return;
         }
@@ -1951,6 +1960,7 @@ impl Owner {
             self.socket_mut(fd)?;
             return Ok(0);
         }
+        let wanted: usize = buffers.iter().map(|b| b.len()).sum();
         loop {
             let socket = self.socket_mut(fd)?;
             let id = match socket.state {
@@ -2006,7 +2016,11 @@ impl Owner {
             // its own Readable if it left something to read: the next drain
             // hands it out, before the next full drive (module docs).
             let next = self.drains + 1;
-            self.socket_mut(fd)?.read_drain = if empty { 0 } else { next };
+            let socket = self.socket_mut(fd)?;
+            socket.read_drain = if empty { 0 } else { next };
+            // Data alone, fewer bytes than asked: no end, error or empty read.
+            socket.drained =
+                !empty && failure.is_none() && !socket.eof && total > 0 && total < wanted;
             self.read_left |= !empty;
             if total > 0 {
                 return Ok(total as isize);
@@ -2566,6 +2580,12 @@ impl Owner {
                 continue;
             }
             let events = registration.events;
+            // A level-triggered EPOLLIN listing of a socket its last read
+            // drained is dropped unpolled: its next Readable or Closed lists
+            // it again (Socket::drained). One that wants EPOLLOUT is polled.
+            if events & (EPOLLET | EPOLLOUT) == 0 && self.socket_mut(fd).is_ok_and(|s| s.drained) {
+                continue;
+            }
             let mask = self.readiness(fd) & (events | EPOLLERR | EPOLLHUP);
             let epoll = self.epoll_mut(epfd).expect("epoll");
             let registration = epoll.registration(fd).expect("registration");
