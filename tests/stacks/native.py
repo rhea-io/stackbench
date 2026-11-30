@@ -1220,10 +1220,16 @@ def shim_counts(shim, whose):
     the clock for its tick), polls_empty at most drives_service and
     the received buckets' "0", which they sum to at most drives_service. They are recorded, never judged."""
     # The residence diagnostic's record beside them is residence_record()'s, the connections
-    # shim_connections()'.
+    # shim_connections()'. A DPDK owner's "tx" is its queue's {"zero_copy": bool, "external": packets sent by
+    # extbuf} (stacks/ntcp/src/status.rs), recorded, never judged.
     histograms = NTCP_SHIM_HISTOGRAMS
-    require(isinstance(shim, dict) and set(shim) - {"residence", "connections"} == {*NTCP_SHIM_COUNTS, *histograms},
+    require(isinstance(shim, dict)
+            and set(shim) - {"residence", "connections", "tx"} == {*NTCP_SHIM_COUNTS, *histograms},
             f"{whose}: shim counts {shim!r} are not {[*NTCP_SHIM_COUNTS, *histograms]}")
+    tx = shim.get("tx", {"zero_copy": False, "external": 0})
+    require(isinstance(tx, dict) and set(tx) == {"zero_copy", "external"} and isinstance(tx["zero_copy"], bool)
+            and isinstance(tx["external"], int) and not isinstance(tx["external"], bool) and tx["external"] >= 0,
+            f"{whose}: shim tx {tx!r} is not {{'zero_copy': bool, 'external': a non-negative integer}}")
     for name, buckets in histograms.items():
         require(isinstance(shim[name], dict) and set(shim[name]) == set(buckets),
                 f"{whose}: {name} {shim[name]!r} has not the buckets {list(buckets)}")

@@ -1152,6 +1152,14 @@ class StatusFileTest(unittest.TestCase):
         self.assertEqual(native.shim_counts(dict(shim(epoll_waits=0), residence=residence(1)), "o"),
                          native.shim_counts(shim(epoll_waits=0), "o"))
 
+    def test_a_dpdk_owners_tx_record_is_recorded_not_judged(self):
+        tx = dict(zero_copy=True, external=7)
+        self.assertEqual(native.shim_counts(dict(shim(epoll_waits=0), tx=tx), "o"),
+                         native.shim_counts(shim(epoll_waits=0), "o"))
+        for bad in (dict(zero_copy=1, external=7), dict(zero_copy=True, external=-1), dict(zero_copy=True)):
+            with self.subTest(tx=bad), self.assertRaisesRegex(stacks.StackError, "o: shim tx"):
+                native.shim_counts(dict(shim(epoll_waits=0), tx=bad), "o")
+
     def test_the_snapshot_is_judged_not_the_counters_at_stop(self):
         # handoffs dropped and refusals during the shutdown, after the snapshot, are only recorded
         shutdown = ntcp_status(finished(final=dict(handoffs_dropped=4)), dict(finished(), refusals=dict(emfile=2)))
